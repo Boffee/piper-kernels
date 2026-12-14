@@ -24,9 +24,9 @@ from piper_kernels.weights.trellis._nvidia import gemm_w8a8_launch_opts
 from .._splitk_reduce import launch_w8a8_splitk_reduce
 from ..contracts import MAX_MULTI_GEMV_PROJS, TrellisMultiGemvOperands
 from .kernels import (
-    trellis_dp4a_w8a8_gemv_kernel,
-    trellis_dp4a_w8a8_multi_gemv_kernel,
-    trellis_gluon_w8a8_kernel,
+    trellis_dp4a_w8a8_gemv_nvidia_kernel,
+    trellis_dp4a_w8a8_multi_gemv_nvidia_kernel,
+    trellis_w8a8_gemm_nvidia_kernel,
 )
 
 
@@ -205,7 +205,7 @@ def launch_gemv(
             if is_splitk
             else None
         )
-        trellis_dp4a_w8a8_gemv_kernel[grid](
+        trellis_dp4a_w8a8_gemv_nvidia_kernel[grid](
             input_qdata.view(-1).view(torch.uint32),
             input_scale.view(-1),
             bitstreams,
@@ -247,7 +247,7 @@ def compile_gemv(
 ) -> triton.compiler.CompiledKernel:
     """Compile the SM80+ ``dp4a`` W8A8 GEMV kernel offline."""
     return _compile_gluon(
-        trellis_dp4a_w8a8_gemv_kernel,
+        trellis_dp4a_w8a8_gemv_nvidia_kernel,
         _single_w8a8_signature(
             "x_u32_ptr", "*u32", "x_scale_ptr", input_dtype, bias_dtype, is_splitk=spec.split_k > 1
         ),
@@ -288,7 +288,7 @@ def launch_gemv_multi(
         )
     ]
     with device_context(input_qdata.device):
-        trellis_dp4a_w8a8_multi_gemv_kernel[(total_tiles,)](
+        trellis_dp4a_w8a8_multi_gemv_nvidia_kernel[(total_tiles,)](
             input_qdata.view(-1).view(torch.uint32),
             input_scale.view(-1),
             *proj_args,
@@ -329,7 +329,7 @@ def compile_gemv_multi(
     sig.update({"m": "i32", "blocks_per_row": "i32"})
     bias_mask = ((1 << num_projs) - 1) if bias_dtype is not None else 0
     return _compile_gluon(
-        trellis_dp4a_w8a8_multi_gemv_kernel,
+        trellis_dp4a_w8a8_multi_gemv_nvidia_kernel,
         sig,
         _gemv_multi_constexprs(
             spec, num_projs=num_projs, block_size=block_size, bias_mask=bias_mask
@@ -370,7 +370,7 @@ def launch_gemm(
             if is_splitk
             else None
         )
-        trellis_gluon_w8a8_kernel[grid](
+        trellis_w8a8_gemm_nvidia_kernel[grid](
             input_qdata,
             input_scale,
             bitstreams,
@@ -412,7 +412,7 @@ def compile_gemm(
 ) -> triton.compiler.CompiledKernel:
     """Compile the SM80+ SMEM W8A8 ``mma_v2`` GEMM kernel offline."""
     return _compile_gluon(
-        trellis_gluon_w8a8_kernel,
+        trellis_w8a8_gemm_nvidia_kernel,
         _single_w8a8_signature(
             "a_ptr", "*i8", "a_scale_ptr", input_dtype, bias_dtype, is_splitk=spec.split_k > 1
         ),

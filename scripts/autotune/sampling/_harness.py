@@ -16,14 +16,14 @@ from piper_kernels.ops._sampling.dispatch import (
     launch_top_k_top_p_sample,
 )
 from piper_kernels.ops._sampling.kernels import (
-    sample_stage5_fallback_kernel,
-    verify_stage4b_fallback_kernel,
-    verify_stage5_accept_and_sample_kernel,
-    verify_stage5b_fallback_sample_kernel,
-    vocab_stage1_reduce_kernel,
-    vocab_stage1_stats_kernel,
-    vocab_stage3_compact_kernel,
-    vocab_stage4_top64_kernel,
+    sampling_stage5_fallback_kernel,
+    sampling_verify_stage4b_fallback_kernel,
+    sampling_verify_stage5_accept_and_sample_kernel,
+    sampling_verify_stage5b_fallback_sample_kernel,
+    sampling_vocab_stage1_reduce_kernel,
+    sampling_vocab_stage1_stats_kernel,
+    sampling_vocab_stage3_compact_kernel,
+    sampling_vocab_stage4_top64_kernel,
 )
 from piper_kernels.ops._sampling.validation import ValidatedSamplingControls
 
@@ -279,11 +279,11 @@ def build_pipeline_harness(
         )
         both = (sample_wl, verify_wl)
         return (
-            (vocab_stage1_stats_kernel, both),
-            (vocab_stage1_reduce_kernel, both),
-            (vocab_stage3_compact_kernel, both),
-            (vocab_stage4_top64_kernel, both),
-            (verify_stage5_accept_and_sample_kernel, (verify_wl,)),
+            (sampling_vocab_stage1_stats_kernel, both),
+            (sampling_vocab_stage1_reduce_kernel, both),
+            (sampling_vocab_stage3_compact_kernel, both),
+            (sampling_vocab_stage4_top64_kernel, both),
+            (sampling_verify_stage5_accept_and_sample_kernel, (verify_wl,)),
         )
 
     return _build_sampling_stage_harness(
@@ -347,9 +347,9 @@ def build_fallback_harness(
             seed=802,
         )
         return (
-            (sample_stage5_fallback_kernel, (sample_wl,)),
-            (verify_stage4b_fallback_kernel, (verify_wl,)),
-            (verify_stage5b_fallback_sample_kernel, (verify_wl,)),
+            (sampling_stage5_fallback_kernel, (sample_wl,)),
+            (sampling_verify_stage4b_fallback_kernel, (verify_wl,)),
+            (sampling_verify_stage5b_fallback_sample_kernel, (verify_wl,)),
         )
 
     return _build_sampling_stage_harness(

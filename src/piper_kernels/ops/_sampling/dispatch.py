@@ -285,7 +285,7 @@ def run_vocab_pipeline(
     has_valid_len = step.valid_len is not None
 
     with device_context(device):
-        kernels.vocab_stage1_stats_kernel[(rows, plan.num_chunks)](
+        kernels.sampling_vocab_stage1_stats_kernel[(rows, plan.num_chunks)](
             valid_len_ptr=step.valid_len,
             chunk_max_ptr=chunk_max,
             chunk_sum_ptr=chunk_sum,
@@ -304,7 +304,7 @@ def run_vocab_pipeline(
             num_warps=plan.stage1_warps,
             **step_kwargs,
         )
-        kernels.vocab_stage1_reduce_kernel[(rows,)](
+        kernels.sampling_vocab_stage1_reduce_kernel[(rows,)](
             chunk_max,
             chunk_sum,
             chunk_arg,
@@ -349,7 +349,7 @@ def run_vocab_pipeline(
         )
 
         if need_stoch:
-            kernels.vocab_stage3_compact_kernel[(rows, plan.num_chunks)](
+            kernels.sampling_vocab_stage3_compact_kernel[(rows, plan.num_chunks)](
                 tau_ptr=tau_buf,
                 cnt_ptr=cnt_buf,
                 cand_keys_ptr=cand_keys,
@@ -361,7 +361,7 @@ def run_vocab_pipeline(
                 num_warps=plan.compact_warps,
                 **step_kwargs,
             )
-            kernels.vocab_stage4_top64_kernel[(rows,)](
+            kernels.sampling_vocab_stage4_top64_kernel[(rows,)](
                 cand_keys,
                 cnt_buf,
                 tau_buf,
@@ -470,7 +470,7 @@ def launch_top_k_top_p_sample(
     assert pipe.out_probs is not None
     if ctrl.need_stochastic:
         with device_context(device):
-            kernels.sample_stage5_fallback_kernel[(num_rows,)](
+            kernels.sampling_stage5_fallback_kernel[(num_rows,)](
                 topk_ptr=ctrl.topk_t,
                 topp_ptr=ctrl.topp_t,
                 minp_ptr=ctrl.minp_t,
@@ -578,7 +578,7 @@ def launch_speculative_verify(  # noqa: PLR0913 - validated verify operand surfa
             fb_i64 = torch.empty((total_steps, 3), device=device, dtype=torch.int64)
             fb_f32 = torch.empty((total_steps, 3), device=device, dtype=torch.float32)
             sample_done_buf = torch.empty((batch_size,), device=device, dtype=torch.int32)
-            kernels.verify_stage4b_fallback_kernel[(total_steps,)](
+            kernels.sampling_verify_stage4b_fallback_kernel[(total_steps,)](
                 valid_len_ptr=vl_t,
                 topk_ptr=ctrl.topk_t,
                 topp_ptr=ctrl.topp_t,
@@ -604,7 +604,7 @@ def launch_speculative_verify(  # noqa: PLR0913 - validated verify operand surfa
         else:
             fb_i64 = fb_f32 = sample_done_buf = None
 
-        kernels.verify_stage5_accept_and_sample_kernel[(batch_size,)](
+        kernels.sampling_verify_stage5_accept_and_sample_kernel[(batch_size,)](
             dt_t,
             dp_t,
             vl_t,
@@ -637,7 +637,7 @@ def launch_speculative_verify(  # noqa: PLR0913 - validated verify operand surfa
         )
 
         if ctrl.need_stochastic:
-            kernels.verify_stage5b_fallback_sample_kernel[(batch_size,)](
+            kernels.sampling_verify_stage5b_fallback_sample_kernel[(batch_size,)](
                 draft_probs_ptr=dp_t,
                 valid_len_ptr=vl_t,
                 topp_ptr=ctrl.topp_t,

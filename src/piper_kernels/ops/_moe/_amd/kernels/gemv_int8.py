@@ -30,7 +30,7 @@ from piper_kernels.weights.trellis._amd.gemv_int8 import (
     gluon_step_bits_v2_2,
 )
 
-from ...kernels._gluon_helpers import (
+from ...kernels._tile_helpers import (
     _gluon_resolve_slot,
     _gluon_unpack_2d_tile_pid,
     _load_tile_lane,
@@ -97,7 +97,7 @@ def _store_moe_int8_row(
         "split_k",
     ]
 )
-def trellis_moe_int8_dot4_gemv_kernel(
+def moe_trellis_int8_dot4_gemv_amd_kernel(
     xq_u32_ptr,
     x_scale_ptr,
     bitstreams_ptr,
@@ -270,7 +270,7 @@ def trellis_moe_int8_dot4_gemv_kernel(
         "top_k",
     ]
 )
-def trellis_moe_int8_dot4_down_fused_kernel(
+def moe_trellis_int8_dot4_down_fused_amd_kernel(
     xq_u32_ptr,
     x_scale_ptr,
     bitstreams_ptr,
@@ -617,7 +617,7 @@ def _epilogue_1bar_4rows(
         "top_k",
     ]
 )
-def trellis_moe_int8_dot4_down_fused_coop_kernel(
+def moe_trellis_int8_dot4_down_fused_coop_amd_kernel(
     xq_u32_ptr,
     x_scale_ptr,
     bitstreams_ptr,
@@ -839,7 +839,7 @@ def _decode_pipelined_row(
         "up_bias",
     ]
 )
-def trellis_moe_int8_dot4_up_swiglu_kernel(
+def moe_trellis_int8_dot4_up_swiglu_amd_kernel(
     xq_u32_ptr,
     x_scale_ptr,
     bitstreams_ptr,

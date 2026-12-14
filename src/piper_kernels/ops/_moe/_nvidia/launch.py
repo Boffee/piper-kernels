@@ -34,10 +34,10 @@ from .kernels import (
     FUSED_DOWN_ROWS_PER_WARP,
     FUSED_DOWN_WARPS_K,
     FUSED_UP_SWIGLU_WARPS,
-    trellis_moe_dp4a_w8a8_down_fused_kernel,
-    trellis_moe_dp4a_w8a8_gemv_kernel,
-    trellis_moe_dp4a_w8a8_up_swiglu_kernel,
-    trellis_moe_gluon_w8a8_kernel,
+    moe_trellis_dp4a_w8a8_down_fused_nvidia_kernel,
+    moe_trellis_dp4a_w8a8_gemv_nvidia_kernel,
+    moe_trellis_dp4a_w8a8_up_swiglu_nvidia_kernel,
+    moe_trellis_w8a8_gemm_nvidia_kernel,
 )
 
 
@@ -242,7 +242,7 @@ def launch_trellis_proj(
         operands.pdl_launch_dependents,
     )
     with device_context(operands.x_q.device):
-        trellis_moe_dp4a_w8a8_gemv_kernel[grid](
+        moe_trellis_dp4a_w8a8_gemv_nvidia_kernel[grid](
             operands.x_q.view(-1).view(torch.uint32), operands.x_scale.view(-1), operands.qdata,
             operands.block_scales, operands.row_scale, operands.row_offsets, operands.slot_offsets,
             None if operands.batched else r.topk_ids_flat,
@@ -285,7 +285,7 @@ def launch_trellis_up_swiglu(
         operands.pdl_launch_dependents,
     )
     with device_context(operands.x_q.device):
-        trellis_moe_dp4a_w8a8_up_swiglu_kernel[grid](
+        moe_trellis_dp4a_w8a8_up_swiglu_nvidia_kernel[grid](
             operands.x_q.view(-1).view(torch.uint32), operands.x_scale.view(-1), operands.qdata,
             operands.block_scales, operands.row_scale, operands.row_offsets, operands.slot_offsets,
             r.topk_ids_flat, r.expert_to_slot, operands.output, operands.inter_size,
@@ -321,7 +321,7 @@ def launch_trellis_down_fused(
         operands.pdl_wait,
     )
     with device_context(operands.x_q.device):
-        trellis_moe_dp4a_w8a8_down_fused_kernel[grid](
+        moe_trellis_dp4a_w8a8_down_fused_nvidia_kernel[grid](
             operands.x_q.view(-1).view(torch.uint32), operands.x_scale.view(-1), operands.qdata,
             operands.block_scales, operands.row_scale, operands.row_offsets, operands.slot_offsets,
             r.topk_ids_flat, operands.topk_weights_flat, r.expert_to_slot, operands.output,
@@ -340,7 +340,7 @@ def launch_trellis_gluon(operands: TrellisGluonOperands, *, spec: NvidiaTrellisG
     )
     const, opts = _gluon_opts(spec, operands.gather_free)
     with device_context(operands.x_q.device):
-        trellis_moe_gluon_w8a8_kernel[grid](
+        moe_trellis_w8a8_gemm_nvidia_kernel[grid](
             operands.x_q, operands.x_scale, operands.qdata, operands.block_scales,
             operands.row_scale, operands.row_offsets, operands.slot_offsets, b.tile_slots,
             b.tile_m_start, b.tile_m_len, operands.output,
@@ -374,7 +374,7 @@ def compile_trellis_gemv(
         "*i32" if (spec.is_down or inp.is_splitk) else TRITON_FLOAT_POINTER_TYPES[logical_dtype]
     )
     return compile_gluon(
-        trellis_moe_dp4a_w8a8_gemv_kernel,
+        moe_trellis_dp4a_w8a8_gemv_nvidia_kernel,
         target,
         constexprs=const,
         overrides={
@@ -409,7 +409,7 @@ def compile_trellis_up_swiglu(
         spec.use_pdl,
     )
     return compile_gluon(
-        trellis_moe_dp4a_w8a8_up_swiglu_kernel,
+        moe_trellis_dp4a_w8a8_up_swiglu_nvidia_kernel,
         target,
         constexprs=const,
         overrides={
@@ -436,7 +436,7 @@ def compile_trellis_down_fused(
         spec, inp.block_size, inp.has_slot_map, inp.accumulate, False, spec.use_pdl
     )
     return compile_gluon(
-        trellis_moe_dp4a_w8a8_down_fused_kernel,
+        moe_trellis_dp4a_w8a8_down_fused_nvidia_kernel,
         target,
         constexprs=const,
         overrides={
@@ -462,7 +462,7 @@ def compile_trellis_gluon(
     """Compile the SM80+ Gluon SMEM W8A8 MoE grouped ``mma_v2`` kernel offline."""
     const, opts = _gluon_opts(spec, gather_free)
     return compile_gluon(
-        trellis_moe_gluon_w8a8_kernel,
+        moe_trellis_w8a8_gemm_nvidia_kernel,
         target,
         constexprs=const,
         overrides={

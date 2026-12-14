@@ -44,17 +44,17 @@ from .contracts import (
 )
 from .dispatch import select_backend
 from .kernels import (
-    int8_moe_activate_quant_kernel,
-    int8_moe_grouped_gemm_kernel,
-    int8_moe_quantize_split_kernel,
     moe_activate_kernel,
     moe_bucket_tokens_kernel,
+    moe_int8_activate_quant_kernel,
+    moe_int8_grouped_gemm_kernel,
+    moe_int8_quantize_split_kernel,
     moe_m1_weighted_reduce_kernel,
     moe_prefill_bucket_count_kernel,
     moe_prefill_bucket_scan_kernel,
     moe_prefill_bucket_scatter_kernel,
     moe_splitk_reduce_kernel,
-    unquantized_moe_grouped_gemm_kernel,
+    moe_unquantized_grouped_gemm_kernel,
 )
 from .validation import validate_convrot_widths, validate_moe_activation
 
@@ -208,7 +208,7 @@ def _compile_int8_activate_quant(
     compiled = {
         key: _compile_kernel(
             cfg,
-            int8_moe_activate_quant_kernel,
+            moe_int8_activate_quant_kernel,
             constexprs=_launch.int8_activate_quant_constexprs(
                 plan, cfg.group_size, act, eff_slot_map, use_compact_map, cfg.accel.backend
             ),
@@ -227,7 +227,7 @@ def _compile_int8_activate_quant(
     if plan.split_i:
         compiled[f"{key}_split"] = _compile_kernel(
             cfg,
-            int8_moe_quantize_split_kernel,
+            moe_int8_quantize_split_kernel,
             constexprs={
                 "block_k": plan.block_k,
                 "reduce_block": INT8_ACTIVATE_SPLIT_REDUCE_BLOCK,
@@ -349,7 +349,7 @@ def _compile_int8_prefill(
         )
         compiled[key] = _compile_kernel(
             cfg,
-            int8_moe_grouped_gemm_kernel,
+            moe_int8_grouped_gemm_kernel,
             constexprs=const,
             overrides={
                 "input_ptr": "*i8",
@@ -503,7 +503,7 @@ def _compile_unquantized(
         )
         compiled[key] = _compile_kernel(
             cfg,
-            unquantized_moe_grouped_gemm_kernel,
+            moe_unquantized_grouped_gemm_kernel,
             constexprs=const,
             overrides={
                 "input_ptr": cfg.out_ty,

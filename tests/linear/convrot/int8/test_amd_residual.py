@@ -160,7 +160,7 @@ def test_amd_residual_projection_preserves_math_and_storage(
     if residual.reusable is not None:
         torch.testing.assert_close(residual.base, original_base, rtol=0, atol=0)
     if fused:
-        assert "amd_int8_residual_gemm_kernel" in launched
+        assert "int8_residual_gemm_amd_kernel" in launched
         assert "residual_add_kernel" not in launched
     else:
         assert "residual_add_kernel" in launched

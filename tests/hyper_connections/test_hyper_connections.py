@@ -1406,9 +1406,9 @@ def test_hc_prepare_convrot_int8_parity_and_launch_paths(
     target = AcceleratorTarget.from_device(torch.device(device))
     if rows == 1 and target.is_nvidia_cuda and target.is_supported:
         assert launches == [
-            "hc_down_int8_m1_kernel",
+            "hc_down_int8_m1_nvidia_kernel",
             "hc_reduce_rot_quant_kernel",
-            "hc_up_mix_int8_m1_kernel",
+            "hc_up_mix_int8_m1_nvidia_kernel",
         ]
     elif rows == 1 and target.is_amd_hip and target.is_supported:
         assert launches == [
@@ -1975,9 +1975,9 @@ def _assert_fused_prologue_launches(
             if target.is_amd_hip
             else [
                 "rms_norm_kernel",
-                "hc_down_int8_m1_kernel",
+                "hc_down_int8_m1_nvidia_kernel",
                 "hc_reduce_rot_quant_kernel",
-                "hc_up_mix_int8_m1_kernel",
+                "hc_up_mix_int8_m1_nvidia_kernel",
             ]
         )
         assert launches[: len(expected_m1)] == expected_m1

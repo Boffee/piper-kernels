@@ -378,7 +378,7 @@ def _tma_matmul_source(
     group_m: int,
     divisible_stride: bool,
 ):
-    kernel = gluon_tma.int8_tma_gemm_kernel
+    kernel = gluon_tma.int8_tma_gemm_nvidia_kernel
     signature = {
         "input_descriptor": _TMA_A_DESCRIPTOR,
         "weight_descriptor": _TMA_B_DESCRIPTOR,
@@ -541,7 +541,7 @@ def test_autotuned_nvidia_production_gemm_rules_compile_without_spills(
         )
         options = {"num_warps": cfg.num_warps}
     elif cfg.kernel == "gluon_async_copy":
-        kernel = gluon.int8_async_copy_gemm_kernel
+        kernel = gluon.int8_async_copy_gemm_nvidia_kernel
         aligned = ("input_ptr", "weight_ptr", "second_weight_ptr", "k")
         source = GluonASTSource(
             kernel,
@@ -599,7 +599,7 @@ def _tma_residual_source(
     stages: int,
     tail_refills: int,
 ):
-    kernel = gluon_tma.int8_tma_residual_gemm_kernel
+    kernel = gluon_tma.int8_tma_residual_gemm_nvidia_kernel
     signature = {
         "input_descriptor": _TMA_A_DESCRIPTOR,
         "weight_descriptor": _TMA_B_DESCRIPTOR,
@@ -699,7 +699,7 @@ def _tma_swiglu_source(
     is_clamped: bool = False,
     has_affine: bool = False,
 ):
-    kernel = gluon_tma.int8_tma_swiglu_gemm_kernel
+    kernel = gluon_tma.int8_tma_swiglu_gemm_nvidia_kernel
     signature = {
         "input_descriptor": _TMA_A_DESCRIPTOR,
         "weight_descriptor": _TMA_A_DESCRIPTOR,
@@ -836,7 +836,7 @@ def _async_copy_swiglu_source(  # noqa: PLR0913 - mirrors kernel constexpr test 
     warps_m: int = gluon.ASYNC_COPY_SWIGLU_WARPS_M,
     warps_n: int = gluon.ASYNC_COPY_WARPS_N,
 ):
-    kernel = gluon.int8_async_copy_swiglu_gemm_kernel
+    kernel = gluon.int8_async_copy_swiglu_gemm_nvidia_kernel
     signature = {
         "input_ptr": "*i8",
         "weight_ptr": "*i8",
@@ -1059,7 +1059,7 @@ def _compile_int8_matmul(
     if plan.gemm_kernel == "gluon_async_copy":
         # Runtime specialization marks 16-byte-aligned INT8 operands and K, which the
         # launcher requires before selecting the Gluon GEMM.
-        kernel = gluon.int8_async_copy_gemm_kernel
+        kernel = gluon.int8_async_copy_gemm_nvidia_kernel
         aligned = ("input_ptr", "weight_ptr", "second_weight_ptr", "k")
         source = GluonASTSource(
             kernel,
@@ -1424,7 +1424,7 @@ _ASYNC_COPY_RESIDUAL_CASES = (
 def test_async_copy_residual_compiles_without_spills(
     architecture, block_m, block_n, stages, group_m, reusable
 ):
-    kernel = gluon.int8_async_copy_residual_gemm_kernel
+    kernel = gluon.int8_async_copy_residual_gemm_nvidia_kernel
     warps_m, warps_n = block_m // 64, block_n // 64
     signature = {
         "input_ptr": "*i8",
@@ -1486,7 +1486,7 @@ def test_async_copy_residual_compiles_without_spills(
 )
 def test_sm8x_dp4a_gemv_kernels_compile_without_spills(architecture, paired, k_masked):
     target = GPUTarget("cuda", architecture, 32)
-    kernel = gemv.int8_dp4a_gemv_kernel
+    kernel = gemv.int8_dp4a_gemv_nvidia_kernel
     sig = {
         "x_u32_ptr": "*u32",
         "w_u32_ptr": "*u32",
@@ -1528,7 +1528,7 @@ def test_sm8x_dp4a_gemv_kernels_compile_without_spills(architecture, paired, k_m
     assert spills == 0
 
     if not paired:
-        m_kern = gemv.int8_dp4a_multi_gemv_kernel
+        m_kern = gemv.int8_dp4a_multi_gemv_nvidia_kernel
         m_sig = {
             "x_u32_ptr": "*u32",
             "x_scale_ptr": "*fp32",

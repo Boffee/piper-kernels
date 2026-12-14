@@ -50,19 +50,19 @@ from .contracts import (
     use_int8_activate_split,
 )
 from .kernels import (
-    int8_moe_activate_quant_kernel,
-    int8_moe_down_fused_kernel,
-    int8_moe_gemv_kernel,
-    int8_moe_grouped_gemm_kernel,
-    int8_moe_quantize_split_kernel,
     moe_activate_kernel,
     moe_bucket_tokens_kernel,
+    moe_int8_activate_quant_kernel,
+    moe_int8_down_fused_kernel,
+    moe_int8_gemv_kernel,
+    moe_int8_grouped_gemm_kernel,
+    moe_int8_quantize_split_kernel,
     moe_m1_weighted_reduce_kernel,
     moe_prefill_bucket_count_kernel,
     moe_prefill_bucket_scan_kernel,
     moe_prefill_bucket_scatter_kernel,
     moe_splitk_reduce_kernel,
-    unquantized_moe_grouped_gemm_kernel,
+    moe_unquantized_grouped_gemm_kernel,
 )
 
 
@@ -168,7 +168,7 @@ def compile_gluon(
 
 
 def int8_prefill_compiler_options(schedule: Int8PrefillPlan) -> dict[str, object]:
-    """Return backend compiler attributes for ``int8_moe_grouped_gemm_kernel``."""
+    """Return backend compiler attributes for ``moe_int8_grouped_gemm_kernel``."""
     fence_attrs = amd_compiler_workarounds.lds_only_fence_options(schedule.lds_only_fences).get(
         "llvm_fn_attrs", ()
     )
@@ -192,7 +192,7 @@ def resolve_int8_activate_plan(
     allow_pdl: bool,
     lds_only_fences: bool,
 ) -> Int8ActivatePlan:
-    """Return shared runtime/offline launch options for ``int8_moe_activate_quant_kernel``."""
+    """Return shared runtime/offline launch options for ``moe_int8_activate_quant_kernel``."""
     single_tile, block_k, num_warps = select_int8_activate_schedule(
         intermediate_size,
         use_compact_map=use_compact_map,
@@ -265,7 +265,7 @@ def int8_activate_quant_constexprs(
     use_compact_map: bool,
     backend: str,
 ) -> dict[str, object]:
-    """Build shared constexpr dict for ``int8_moe_activate_quant_kernel``."""
+    """Build shared constexpr dict for ``moe_int8_activate_quant_kernel``."""
     return {
         "block_k": plan.block_k,
         "group_size": group_size,
@@ -286,7 +286,7 @@ def int8_activate_quant_constexprs(
 def unquantized_grouped_gemm_opts(
     sched: UnquantizedPrefillPlan, out_f: int, in_f: int, use_ieee: bool, gather_free: bool
 ) -> tuple[dict[str, object], dict[str, object]]:
-    """Build shared constexprs and launch options for ``unquantized_moe_grouped_gemm_kernel``."""
+    """Build shared constexprs and launch options for ``moe_unquantized_grouped_gemm_kernel``."""
     return (
         {
             "block_m": sched.block_m,
@@ -309,7 +309,7 @@ def int8_grouped_gemm_opts(
     gather_free: bool,
     compiler_options: Mapping[str, object],
 ) -> tuple[dict[str, object], dict[str, object]]:
-    """Build shared constexprs and launch options for ``int8_moe_grouped_gemm_kernel``."""
+    """Build shared constexprs and launch options for ``moe_int8_grouped_gemm_kernel``."""
     return (
         {
             "block_m": sched.block_m,
@@ -545,7 +545,7 @@ def launch_unquantized_grouped_gemm(
         schedule, out_features, in_features, x.dtype is torch.float32, gather_free
     )
     with device_context(x.device):
-        unquantized_moe_grouped_gemm_kernel[grid](
+        moe_unquantized_grouped_gemm_kernel[grid](
             x, w, buckets.tile_slots, buckets.tile_m_start, buckets.tile_m_len,
             buckets.compact_to_pair if gather_free else None, output, buckets.max_tiles,
             out_features, in_features, w.stride(0), x.shape[0], top_k, **const, **opts,
@@ -589,14 +589,14 @@ def launch_int8_activate_quant(  # noqa: PLR0913 - launches ConvRot INT8 activat
     else:
         num_tiles, rot_buf, partial_amax, grid, q_arg = 1, None, None, (plan.grid_x,), q_out
     with device_context(mid.device):
-        int8_moe_activate_quant_kernel[grid](
+        moe_int8_activate_quant_kernel[grid](
             mid, routing_ids, expert_to_slot, q_arg, scale_out, rot_buf, partial_amax,
             intermediate_size, num_experts, num_slots, num_pairs, num_tiles,
             activation.gate_bound_value, activation.up_bound_value, activation.gate_alpha_value,
             activation.up_bias_value, **const, num_warps=plan.num_warps, **plan.fence_opts,
         )  # fmt: skip
         if plan.split_i:
-            int8_moe_quantize_split_kernel[(num_pairs, num_tiles)](
+            moe_int8_quantize_split_kernel[(num_pairs, num_tiles)](
                 rot_buf, partial_amax, q_out, scale_out, intermediate_size, num_pairs, num_tiles,
                 block_k=plan.block_k, reduce_block=INT8_ACTIVATE_SPLIT_REDUCE_BLOCK,
                 accelerator_backend=target.backend, num_warps=plan.num_warps, **plan.fence_opts,
@@ -633,7 +633,7 @@ def launch_int8_grouped_gemm(  # noqa: PLR0913 - launches grouped INT8 MoE GEMM
         schedule, aligned_nk, accumulator_seed, slot_window, gather_free, compiler_options
     )
     with device_context(x_q.device):
-        int8_moe_grouped_gemm_kernel[grid](
+        moe_int8_grouped_gemm_kernel[grid](
             x_q, w_q, buckets.tile_slots, buckets.tile_m_start, buckets.tile_m_len,
             buckets.compact_to_pair if gather_free else None, in_scale, w_scale, output,
             buckets.max_tiles, out_features, in_features, w_q.stride(0), w_scale.stride(0),
@@ -698,7 +698,7 @@ def launch_int8_gemv(  # noqa: PLR0913 - launches shared Gluon INT8 GEMV
         schedule, vec_u32, batched, routing.has_slot_map, per_expert_input, is_splitk, is_amd_hip
     )
     with device_context(x_q.device):
-        int8_moe_gemv_kernel[grid](
+        moe_int8_gemv_kernel[grid](
             x_u32, x_scale.reshape(-1), w_q, w_scale,
             None if batched else routing.topk_ids_flat,
             None if batched else routing.expert_to_slot,
@@ -731,7 +731,7 @@ def launch_int8_down_fused(  # noqa: PLR0913 - launches fused INT8 down_proj + r
     grid = (triton.cdiv(out_features, schedule.warps_n * schedule.rows_per_warp), output.shape[0])
     const = _int8_down_fused_const(schedule, vec_u32, routing.has_slot_map, accumulate, is_amd_hip)
     with device_context(x_q.device):
-        int8_moe_down_fused_kernel[grid](
+        moe_int8_down_fused_kernel[grid](
             x_u32, x_scale.reshape(-1), w_q, w_scale, routing.topk_ids_flat, topk_weights_flat,
             routing.expert_to_slot, output, out_features, output.stride(0), k_vec, w_stride,
             w_scale.stride(0), routing.num_experts, num_slots, routing.top_k,
@@ -762,7 +762,7 @@ def compile_int8_gemv(
         target.backend == "hip",
     )
     return compile_gluon(
-        int8_moe_gemv_kernel,
+        moe_int8_gemv_kernel,
         target,
         constexprs=const,
         overrides={
@@ -797,7 +797,7 @@ def compile_int8_down_fused(
         target.backend == "hip",
     )
     return compile_gluon(
-        int8_moe_down_fused_kernel,
+        moe_int8_down_fused_kernel,
         target,
         constexprs=const,
         overrides={

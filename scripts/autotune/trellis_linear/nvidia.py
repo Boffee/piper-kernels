@@ -161,7 +161,7 @@ def _prepare_nv_gemm(
                             spec=s,
                         )
                     )
-        return triton_spills(nv_kernels.trellis_gluon_w8a8_kernel, probes)
+        return triton_spills(nv_kernels.trellis_w8a8_gemm_nvidia_kernel, probes)
 
     def runners(rows: int) -> list[Callable[[nv_tuning.NvidiaGemmRegimeConfig], torch.Tensor]]:
         out: list[Callable[[nv_tuning.NvidiaGemmRegimeConfig], torch.Tensor]] = []
@@ -403,7 +403,7 @@ def _prepare_nv_gemv(
             )
             for probe_bias, spec in probe_cases
         ]
-        single_spills = triton_spills(nv_kernels.trellis_dp4a_w8a8_gemv_kernel, probes)
+        single_spills = triton_spills(nv_kernels.trellis_dp4a_w8a8_gemv_nvidia_kernel, probes)
         return max(single_spills, multi_spills(bs, rows, num_warps, cfg.rows_per_warp, cfg.warps_k))
 
     def runners(
@@ -557,7 +557,7 @@ def _prepare_nv_use_pdl(dev: torch.device, target: AcceleratorTarget) -> StageHa
                 worst_multi,
                 multi_spills(bs, rows, num_warps, cfg.rows_per_warp, cfg.warps_k),
             )
-        single_spills = triton_spills(nv_kernels.trellis_dp4a_w8a8_gemv_kernel, probes)
+        single_spills = triton_spills(nv_kernels.trellis_dp4a_w8a8_gemv_nvidia_kernel, probes)
         return max(single_spills, worst_multi)
 
     def runners(_shape: str) -> list[Callable[[bool], torch.Tensor]]:

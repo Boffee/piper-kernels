@@ -35,7 +35,7 @@ from ._storage import same_tensor_storage
 from .convrot.int8 import dispatch as int8_backend
 from .convrot.int8 import ops as int8_ops
 from .convrot.trellis import ops as trellis_ops
-from .kernels import unquantized_multi_gemv_kernel
+from .kernels import linear_unquantized_multi_gemv_kernel
 from .validation import (
     CollectiveSpec,
     NormSpec,
@@ -152,7 +152,7 @@ def _launch_chunk_gemv(
         for i in range(_MAX_CHUNK_PROJS)
     )
     with device_context(device):
-        unquantized_multi_gemv_kernel[grid](
+        linear_unquantized_multi_gemv_kernel[grid](
             x_2d,
             *p0,
             *p1,

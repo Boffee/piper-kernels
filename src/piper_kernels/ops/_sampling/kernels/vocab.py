@@ -13,7 +13,7 @@ import triton.language as tl
 
 from piper_kernels._triton.primitives import f32_to_sortable_u32, splitk_tile_bounds
 
-from .common import (
+from ._primitives import (
     _filter_top64_distribution,
     _load_ctrl_f32,
     _load_ctrl_i64,
@@ -30,7 +30,7 @@ from .common import (
 
 
 @triton.jit
-def vocab_stage1_stats_kernel(
+def sampling_vocab_stage1_stats_kernel(
     logits_ptr,
     draft_tokens_ptr,
     valid_len_ptr,
@@ -218,7 +218,7 @@ def vocab_stage1_stats_kernel(
 
 
 @triton.jit
-def vocab_stage1_reduce_kernel(
+def sampling_vocab_stage1_reduce_kernel(
     chunk_max_ptr,
     chunk_sum_ptr,
     chunk_arg_ptr,
@@ -426,7 +426,7 @@ def vocab_stage1_reduce_kernel(
 
 
 @triton.jit
-def vocab_stage3_compact_kernel(
+def sampling_vocab_stage3_compact_kernel(
     logits_ptr,
     draft_tokens_ptr,
     logit_offsets_ptr,
@@ -556,7 +556,7 @@ def vocab_stage3_compact_kernel(
 
 
 @triton.jit
-def vocab_stage4_top64_kernel(
+def sampling_vocab_stage4_top64_kernel(
     cand_keys_ptr,
     cnt_ptr,
     tau_ptr,

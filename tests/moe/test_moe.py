@@ -2813,8 +2813,8 @@ def test_gpu_launch_canary_int8() -> None:
     _assert_matches_reference(
         int8_first, ref_int8_up, weight_format="convrot_int8", dtype=torch.bfloat16
     )
-    assert "int8_moe_gemv_kernel" in int8_launches
-    assert "int8_moe_down_fused_kernel" in int8_launches
+    assert "moe_int8_gemv_kernel" in int8_launches
+    assert "moe_int8_down_fused_kernel" in int8_launches
     w_narrow_sk = _make_moe_weights(
         2,
         16384,
@@ -2828,9 +2828,9 @@ def test_gpu_launch_canary_int8() -> None:
     sk_out, sk_launches = _record_triton_launches(
         lambda: _call_moe(x_up, w_narrow_sk, ids, wts, active_slots_hint=1)
     )
-    assert "int8_moe_gemv_kernel" in sk_launches
+    assert "moe_int8_gemv_kernel" in sk_launches
     assert "moe_splitk_reduce_kernel" in sk_launches
-    assert "int8_moe_down_fused_kernel" in sk_launches
+    assert "moe_int8_down_fused_kernel" in sk_launches
     _assert_matches_reference(
         sk_out,
         _reference_for_weights(x_up, w_narrow_sk, ids, wts),
@@ -3621,10 +3621,10 @@ def test_gpu_small_batch_edge_cases_and_launch_counts() -> None:
         use_gemv = (_is_rdna4_gpu() or sm80_plus_available()) and rows_cnt <= 4
         if use_gemv:
             assert launches.count("moe_bucket_tokens_kernel") == 1
-            assert launches.count("int8_moe_gemv_kernel") == 2
+            assert launches.count("moe_int8_gemv_kernel") == 2
         else:
             assert launches.count("moe_prefill_bucket_count_kernel") == 1
-            assert launches.count("int8_moe_grouped_gemm_kernel") == 2
+            assert launches.count("moe_int8_grouped_gemm_kernel") == 2
         assert launches.count("moe_m1_weighted_reduce_kernel") == 1
 
 
@@ -3751,9 +3751,9 @@ def test_gpu_small_batch_splitk_with_misses() -> None:
             )
         )
         if (_is_rdna4_gpu() or sm80_plus_available()) and rows <= 2:
-            assert "int8_moe_gemv_kernel" in launches
+            assert "moe_int8_gemv_kernel" in launches
         else:
-            assert "int8_moe_grouped_gemm_kernel" in launches
+            assert "moe_int8_grouped_gemm_kernel" in launches
         expected = _reference_for_weights(x, weights, ids, wts, expert_to_slot=slot_map)
         _assert_matches_reference(actual, expected, weight_format=weight_format, dtype=dtype)
 
@@ -3776,7 +3776,7 @@ def test_gpu_small_batch_splitk_with_misses() -> None:
                 x2, w_narrow, ids2, wts2, expert_to_slot=slot_map, active_slots_hint=1
             )
         )
-        assert "int8_moe_gemv_kernel" in launches2
+        assert "moe_int8_gemv_kernel" in launches2
         assert "moe_splitk_reduce_kernel" in launches2
         _assert_matches_reference(
             actual2,
@@ -4170,8 +4170,8 @@ def _assert_prefill_launch_counts(launches: list[str]) -> None:
         "moe_m1_weighted_reduce_kernel",
     ):
         assert launches.count(k_name) == 1
-    assert launches.count("int8_moe_grouped_gemm_kernel") == 2
-    assert "int8_moe_gemv_kernel" not in launches
+    assert launches.count("moe_int8_grouped_gemm_kernel") == 2
+    assert "moe_int8_gemv_kernel" not in launches
 
 
 @pytest.mark.gpu
@@ -4695,9 +4695,9 @@ def test_offline_nvidia_trellis_compile_zero_spills(
 
 
 _RDNA4_TRELLIS_GEMV_EXPECTED_SHARED: dict[str, tuple[int, ...]] = {
-    "trellis_moe_int8_dot4_down_fused_coop_kernel": (128,),
-    "trellis_moe_int8_dot4_up_swiglu_kernel": (1024, 2048, 4096),
-    "trellis_moe_int8_batched_kernel": (0, 512, 2048, 4096, 8192, 16384),
+    "moe_trellis_int8_dot4_down_fused_coop_amd_kernel": (128,),
+    "moe_trellis_int8_dot4_up_swiglu_amd_kernel": (1024, 2048, 4096),
+    "moe_trellis_int8_batched_amd_kernel": (0, 512, 2048, 4096, 8192, 16384),
 }
 
 
@@ -5323,19 +5323,19 @@ def test_gpu_trellis_m1_and_batched_parity(
 
     expected_gemv = (
         (
-            "trellis_moe_dp4a_w8a8_up_swiglu_kernel"
+            "moe_trellis_dp4a_w8a8_up_swiglu_nvidia_kernel"
             if rows == 1
-            else "trellis_moe_dp4a_w8a8_gemv_kernel"
+            else "moe_trellis_dp4a_w8a8_gemv_nvidia_kernel"
         )
         if sm80_plus_available()
         else (
             (
-                "trellis_moe_int8_dot4_gemv_kernel"
+                "moe_trellis_int8_dot4_gemv_amd_kernel"
                 if rows == 1
-                else "trellis_moe_int8_batched_kernel"
+                else "moe_trellis_int8_batched_amd_kernel"
             )
             if _is_rdna4_gpu()
-            else "int8_moe_grouped_gemm_kernel"
+            else "moe_int8_grouped_gemm_kernel"
         )
     )
     out, launches = _record_triton_launches(
@@ -5428,9 +5428,9 @@ def test_gpu_trellis_m1_and_batched_parity(
             )
             expected_sk_gemv = (
                 (
-                    "trellis_moe_int8_dot4_gemv_kernel"
+                    "moe_trellis_int8_dot4_gemv_amd_kernel"
                     if splitk_rows == 1
-                    else "trellis_moe_int8_batched_kernel"
+                    else "moe_trellis_int8_batched_amd_kernel"
                 )
                 if _is_rdna4_gpu() and not sm80_plus_available()
                 else expected_gemv
@@ -5480,9 +5480,13 @@ def test_gpu_trellis_single_slot_high_tile_batched_parity() -> None:
     wts_hi = torch.ones((16, 1), device="cuda", dtype=torch.bfloat16)
     # avg_m = 16 > 2 (SM80+) and > 8 (RDNA4): both use Gluon W8A8; other AMD uses scratch.
     expected_kernel = (
-        "trellis_moe_gluon_w8a8_kernel"
+        (
+            "moe_trellis_w8a8_gemm_amd_kernel"
+            if _is_rdna4_gpu()
+            else "moe_trellis_w8a8_gemm_nvidia_kernel"
+        )
         if (sm80_plus_available() or _is_rdna4_gpu())
-        else "int8_moe_grouped_gemm_kernel"
+        else "moe_int8_grouped_gemm_kernel"
     )
     out_hi, launches_hi = _record_triton_launches(lambda: _call_moe(x_hi, w_hi, ids_hi, wts_hi))
     assert any(expected_kernel in name for name in launches_hi)
@@ -5505,8 +5509,8 @@ def _assert_trellis_prefill_multiwindow_dispatch() -> None:
     wts_m = torch.rand((24, 2), device="cuda", dtype=torch.bfloat16) + 0.1
     out_m, launches_m = _record_triton_launches(lambda: _call_moe(x_m, w_multi, ids_m, wts_m))
     decode_launches = [name for name in launches_m if "trellis_decode_slots_int8_kernel" in name]
-    grouped_launches = [name for name in launches_m if "int8_moe_grouped_gemm_kernel" in name]
-    gluon_launches = [name for name in launches_m if "trellis_moe_gluon_w8a8_kernel" in name]
+    grouped_launches = [name for name in launches_m if "moe_int8_grouped_gemm_kernel" in name]
+    gluon_launches = [name for name in launches_m if "moe_trellis_w8a8_gemm_" in name]
     if sm80_plus_available() or _is_rdna4_gpu():
         # SM80+ and RDNA4 route both gate_up and down through fused Gluon W8A8.
         assert len(decode_launches) == 0
@@ -5530,7 +5534,7 @@ def _assert_trellis_prefill_multiwindow_dispatch() -> None:
         x_s = torch.randn((24, 2016), device="cuda", dtype=torch.bfloat16)
         out_s, launches_s = _record_triton_launches(lambda: _call_moe(x_s, w_scratch, ids_m, wts_m))
         assert sum("trellis_decode_slots_int8_kernel" in name for name in launches_s) >= 3
-        assert sum("int8_moe_grouped_gemm_kernel" in name for name in launches_s) >= 3
+        assert sum("moe_int8_grouped_gemm_kernel" in name for name in launches_s) >= 3
         _assert_trellis_prefill_matches_oracle(out_s, x_s, w_scratch, ids_m, wts_m)
 
 
@@ -5736,8 +5740,8 @@ def test_gpu_trellis_prefill_intra_expert_row_windowing() -> None:
     peak_delta = torch.cuda.max_memory_allocated() - baseline
 
     decode_launches = [name for name in launches if "trellis_decode_slots_int8_kernel" in name]
-    grouped_launches = [name for name in launches if "int8_moe_grouped_gemm_kernel" in name]
-    gluon_launches = [name for name in launches if "trellis_moe_gluon_w8a8_kernel" in name]
+    grouped_launches = [name for name in launches if "moe_int8_grouped_gemm_kernel" in name]
+    gluon_launches = [name for name in launches if "moe_trellis_w8a8_gemm_" in name]
     if _INT8_MOE_GPU_AVAILABLE and (sm80_plus_available() or _is_rdna4_gpu()):
         assert len(gluon_launches) == 2
         assert len(decode_launches) == 0
@@ -5758,9 +5762,9 @@ def test_gpu_trellis_prefill_intra_expert_row_windowing() -> None:
         )
         torch.cuda.synchronize()
         peak_delta_hi = torch.cuda.max_memory_allocated() - baseline_hi
-        assert not any("trellis_moe_gluon_w8a8_kernel" in name for name in launches_hi)
+        assert not any("moe_trellis_w8a8_gemm_" in name for name in launches_hi)
         dec_hi = [name for name in launches_hi if "trellis_decode_slots_int8_kernel" in name]
-        grp_hi = [name for name in launches_hi if "int8_moe_grouped_gemm_kernel" in name]
+        grp_hi = [name for name in launches_hi if "moe_int8_grouped_gemm_kernel" in name]
         assert len(dec_hi) > 2
         assert len(grp_hi) == len(dec_hi)
         assert peak_delta_hi < (88 if exact_sm120_available() else 56) * 1024 * 1024
@@ -5840,7 +5844,7 @@ def test_gpu_rdna4_trellis_prefill_gluon_w8a8_bit_exact() -> None:
             lambda x=x, w=w, ids=ids, wts=wts: _call_moe(x, w, ids, wts)
         )
         expected = _call_moe(x, w_i8, ids, wts)
-        gluon_launches = [name for name in launches if "trellis_moe_gluon_w8a8_kernel" in name]
+        gluon_launches = [name for name in launches if "moe_trellis_w8a8_gemm_amd_kernel" in name]
         assert len(gluon_launches) == 2
         assert not any("trellis_decode_slots_int8_kernel" in name for name in launches)
         assert torch.equal(actual, expected)
@@ -5883,9 +5887,9 @@ def test_gpu_rdna4_trellis_prefill_gluon_w8a8_bit_exact() -> None:
     wts_fb = torch.rand((1040, 2), device="cuda", dtype=torch.bfloat16) + 0.1
     actual_fb, launches_fb = _record_triton_launches(lambda: _call_moe(x_fb, w_acc, ids_fb, wts_fb))
     expected_fb = _call_moe(x_fb, w_acc_i8, ids_fb, wts_fb)
-    assert not any("trellis_moe_gluon_w8a8_kernel" in name for name in launches_fb)
+    assert not any("moe_trellis_w8a8_gemm_amd_kernel" in name for name in launches_fb)
     assert sum("trellis_decode_slots_int8_kernel" in name for name in launches_fb) >= 2
-    assert sum("int8_moe_grouped_gemm_kernel" in name for name in launches_fb) >= 2
+    assert sum("moe_int8_grouped_gemm_kernel" in name for name in launches_fb) >= 2
     assert torch.equal(actual_fb, expected_fb)
 
 
@@ -5930,7 +5934,7 @@ def test_gpu_convrot_int8_gather_free_prefill_tiers_and_trellis_parity() -> None
                 )
             )
             assert res is out_actual
-            assert launches.count("int8_moe_grouped_gemm_kernel") == 2
+            assert launches.count("moe_int8_grouped_gemm_kernel") == 2
             expected = _reference_for_weights(
                 x, w_i8, ids, wts, expert_to_slot=slot_map, out=out_expected, accumulate=True
             )
@@ -6002,16 +6006,18 @@ def test_gpu_rdna4_trellis_decode_int8_dot4_edge_cases() -> None:
                 )
             )
             if rows == 1:
-                assert any("trellis_moe_int8_dot4_gemv_kernel" in name for name in launches)
-                assert any("trellis_moe_int8_dot4_down_fused_kernel" in name for name in launches)
+                assert any("moe_trellis_int8_dot4_gemv_amd_kernel" in name for name in launches)
+                assert any(
+                    "moe_trellis_int8_dot4_down_fused_amd_kernel" in name for name in launches
+                )
             else:
                 eff_dn_bs = 128 if dn_bs is None else dn_bs
                 exp_dn = (
-                    "trellis_moe_int8_dot4_gemv_kernel"
+                    "moe_trellis_int8_dot4_gemv_amd_kernel"
                     if eff_dn_bs < 64
-                    else "trellis_moe_int8_batched_kernel"
+                    else "moe_trellis_int8_batched_amd_kernel"
                 )
-                assert "trellis_moe_int8_batched_kernel" in launches
+                assert "moe_trellis_int8_batched_amd_kernel" in launches
                 assert exp_dn in launches
             expected_i8 = _call_moe(x, w_int8, ids, wts)
             if dtype != torch.float32:
@@ -6136,9 +6142,9 @@ def test_gpu_rdna4_sparse_decode_unbatched_and_fused_down() -> None:
         assert launches == [
             "convrot_int8_rotate_quantize_rows_kernel",
             "moe_bucket_tokens_kernel",
-            "trellis_moe_int8_batched_kernel",
-            "int8_moe_activate_quant_kernel",
-            "trellis_moe_int8_batched_kernel",
+            "moe_trellis_int8_batched_amd_kernel",
+            "moe_int8_activate_quant_kernel",
+            "moe_trellis_int8_batched_amd_kernel",
             "moe_m1_weighted_reduce_kernel",
         ]
         expected_i8 = _call_moe(
@@ -6167,8 +6173,8 @@ def test_gpu_rdna4_sparse_decode_unbatched_and_fused_down() -> None:
             )
         )
         assert ("moe_bucket_tokens_kernel" in launches) is expect_bucket
-        assert any("int8_moe_gemv_kernel" in name for name in launches)
-        assert any("int8_moe_down_fused_kernel" in name for name in launches)
+        assert any("moe_int8_gemv_kernel" in name for name in launches)
+        assert any("moe_int8_down_fused_kernel" in name for name in launches)
         assert "moe_m1_weighted_reduce_kernel" not in launches
         assert torch.signbit(actual[0]).all()
         _assert_matches_reference(
@@ -6344,17 +6350,24 @@ def test_gpu_sm120_trellis_w8a8_decode_and_prefill_bit_exact() -> None:
             )
             if rows == 1:
                 expected_up = (
-                    "trellis_moe_dp4a_w8a8_up_swiglu_kernel"
+                    "moe_trellis_dp4a_w8a8_up_swiglu_nvidia_kernel"
                     if act == "swiglu"
-                    else "trellis_moe_dp4a_w8a8_gemv_kernel"
+                    else "moe_trellis_dp4a_w8a8_gemv_nvidia_kernel"
                 )
                 assert sum(expected_up in name for name in launches) == 1
                 assert (
-                    sum("trellis_moe_dp4a_w8a8_down_fused_kernel" in name for name in launches) == 1
+                    sum(
+                        "moe_trellis_dp4a_w8a8_down_fused_nvidia_kernel" in name
+                        for name in launches
+                    )
+                    == 1
                 )
                 assert not any("moe_m1_weighted_reduce_kernel" in name for name in launches)
             else:
-                assert sum("trellis_moe_dp4a_w8a8_gemv_kernel" in name for name in launches) >= 2
+                assert (
+                    sum("moe_trellis_dp4a_w8a8_gemv_nvidia_kernel" in name for name in launches)
+                    >= 2
+                )
             if prep is not None:
                 assert not any("rotate" in name or "quantize_rows" in name for name in launches)
             assert torch.equal(actual, _call_moe(x, w_int8, ids, wts)), f"{label} rows={rows}"
@@ -6393,7 +6406,7 @@ def test_gpu_sm120_trellis_w8a8_decode_and_prefill_bit_exact() -> None:
         actual, launches = _record_triton_launches(
             lambda x=x, w=w, ids=ids, wts=wts: _call_moe(x, w, ids, wts)
         )
-        assert sum("trellis_moe_gluon_w8a8_kernel" in name for name in launches) == 2
+        assert sum("moe_trellis_w8a8_gemm_nvidia_kernel" in name for name in launches) == 2
         assert not any("trellis_decode_slots_int8_kernel" in name for name in launches)
         assert torch.equal(actual, _call_moe(x, w_int8, ids, wts)), f"prefill idx={idx} rows={rows}"
         if idx in (0, 3):
@@ -6402,7 +6415,7 @@ def test_gpu_sm120_trellis_w8a8_decode_and_prefill_bit_exact() -> None:
             actual_prep, prep_launches = _record_triton_launches(
                 lambda x=x, w=w, ids=ids, wts=wts, prep=prep: _call_moe(prep, w, ids, wts)
             )
-            assert sum("trellis_moe_gluon_w8a8_kernel" in name for name in prep_launches) == 2
+            assert sum("moe_trellis_w8a8_gemm_nvidia_kernel" in name for name in prep_launches) == 2
             assert not any("rotate" in name or "quantize_rows" in name for name in prep_launches)
             assert torch.equal(actual_prep, actual), f"prefill prep idx={idx} rows={rows}"
 
@@ -6426,9 +6439,9 @@ def test_gpu_sm120_trellis_w8a8_cuda_graph_shifted_offsets_and_fallback() -> Non
     )
     w_graph_i8 = _decode_trellis_moe_weights_to_int8(w_graph)
     for rows, expect_kernel in (
-        (1, "trellis_moe_dp4a_w8a8_up_swiglu_kernel"),
-        (4, "trellis_moe_dp4a_w8a8_gemv_kernel"),
-        (32, "trellis_moe_gluon_w8a8_kernel"),
+        (1, "moe_trellis_dp4a_w8a8_up_swiglu_nvidia_kernel"),
+        (4, "moe_trellis_dp4a_w8a8_gemv_nvidia_kernel"),
+        (32, "moe_trellis_w8a8_gemm_nvidia_kernel"),
     ):
         sx = torch.randn((rows, 256), device="cuda", dtype=torch.bfloat16) * 0.25
         sids = torch.randint(0, 4, (rows, 2), device="cuda", dtype=torch.int64)
@@ -6442,7 +6455,8 @@ def test_gpu_sm120_trellis_w8a8_cuda_graph_shifted_offsets_and_fallback() -> Non
         if rows == 1:
             assert sum(expect_kernel in name for name in g_launches) == 1
             assert (
-                sum("trellis_moe_dp4a_w8a8_down_fused_kernel" in name for name in g_launches) == 1
+                sum("moe_trellis_dp4a_w8a8_down_fused_nvidia_kernel" in name for name in g_launches)
+                == 1
             )
         else:
             assert sum(expect_kernel in name for name in g_launches) >= 2
@@ -6477,8 +6491,8 @@ def test_gpu_sm120_trellis_w8a8_cuda_graph_shifted_offsets_and_fallback() -> Non
         down_block_size=64,
     )
     for rows, expect_kernel in (
-        (2, "trellis_moe_dp4a_w8a8_gemv_kernel"),
-        (32, "trellis_moe_gluon_w8a8_kernel"),
+        (2, "moe_trellis_dp4a_w8a8_gemv_nvidia_kernel"),
+        (32, "moe_trellis_w8a8_gemm_nvidia_kernel"),
     ):
         x_sh = torch.randn((rows, 256), device="cuda", dtype=torch.bfloat16) * 0.25
         ids_sh = torch.randint(0, 4, (rows, 2), device="cuda", dtype=torch.int64)
@@ -6516,8 +6530,8 @@ def test_gpu_sm120_trellis_w8a8_cuda_graph_shifted_offsets_and_fallback() -> Non
             lambda x_fb=x_fb, ids_fb=ids_fb, wts_fb=wts_fb: _call_moe(x_fb, w_32, ids_fb, wts_fb)
         )
         assert any("trellis_decode_slots_int8_kernel" in name for name in launches_fb)
-        assert not any("trellis_moe_dp4a_w8a8_gemv_kernel" in name for name in launches_fb)
-        assert not any("trellis_moe_gluon_w8a8_kernel" in name for name in launches_fb)
+        assert not any("moe_trellis_dp4a_w8a8_gemv_nvidia_kernel" in name for name in launches_fb)
+        assert not any("moe_trellis_w8a8_gemm_nvidia_kernel" in name for name in launches_fb)
         assert torch.equal(out_fb, _call_moe(x_fb, w_32_i8, ids_fb, wts_fb))
         prep_fb = _prep_moe(x_fb, w_32)
         _assert_trellis_int8_prepared(prep_fb, rows, 256)
@@ -6988,9 +7002,9 @@ def _assert_m1_grid_y_splitk(ids: torch.Tensor, wts: torch.Tensor, top_k: int) -
     )
     torch.cuda.synchronize()
     peak_delta = torch.cuda.max_memory_allocated() - baseline
-    assert "int8_moe_gemv_kernel" in launches_sk
+    assert "moe_int8_gemv_kernel" in launches_sk
     assert "moe_splitk_reduce_kernel" in launches_sk
-    assert "int8_moe_activate_quant_kernel" in launches_sk
+    assert "moe_int8_activate_quant_kernel" in launches_sk
     # Guard against overlapping up_partial and down_partial allocations in _run_w8a8_chunk.
     up_partial_bytes = max(2, est_split_k_up) * top_k * (2 * sk_i) * 4
     down_partial_bytes = top_k * sk_h * 4
@@ -7011,16 +7025,16 @@ def _assert_m1_grid_y_splitk(ids: torch.Tensor, wts: torch.Tensor, top_k: int) -
 def test_gpu_m1_top_k_exceeds_cuda_grid_y_limit() -> None:
     torch.manual_seed(1001)
     expected_trellis_gemv = (
-        "trellis_moe_dp4a_w8a8_up_swiglu_kernel"
+        "moe_trellis_dp4a_w8a8_up_swiglu_nvidia_kernel"
         if sm80_plus_available()
         else (
-            "trellis_moe_int8_dot4_gemv_kernel"
+            "moe_trellis_int8_dot4_gemv_amd_kernel"
             if _is_rdna4_gpu()
-            else "int8_moe_grouped_gemm_kernel"
+            else "moe_int8_grouped_gemm_kernel"
         )
     )
     expected_trellis_wide = (
-        "trellis_moe_int8_dot4_up_swiglu_kernel"
+        "moe_trellis_int8_dot4_up_swiglu_amd_kernel"
         if _is_rdna4_gpu() and not sm80_plus_available()
         else expected_trellis_gemv
     )
@@ -7030,7 +7044,7 @@ def test_gpu_m1_top_k_exceeds_cuda_grid_y_limit() -> None:
         ("convrot_trellis", 64, 2048, 256, expected_trellis_wide),
     ]
     if _INT8_MOE_GPU_AVAILABLE:
-        formats.append(("convrot_int8", 64, 64, 64, "int8_moe_gemv_kernel"))
+        formats.append(("convrot_int8", 64, 64, 64, "moe_int8_gemv_kernel"))
 
     top_k = 70_000
     hit_cols = torch.tensor([0, 35_000, 69_999], device="cuda", dtype=torch.int64)
@@ -7056,14 +7070,14 @@ def test_gpu_m1_top_k_exceeds_cuda_grid_y_limit() -> None:
         )
         assert expected_kernel in launches
         if _is_rdna4_gpu() and weight_format == "convrot_trellis":
-            assert "trellis_moe_int8_dot4_down_fused_coop_kernel" in launches
+            assert "moe_trellis_int8_dot4_down_fused_coop_amd_kernel" in launches
         elif sm80_plus_available() and weight_format == "convrot_trellis":
-            assert "trellis_moe_dp4a_w8a8_down_fused_kernel" in launches
+            assert "moe_trellis_dp4a_w8a8_down_fused_nvidia_kernel" in launches
         elif (_is_rdna4_gpu() or sm80_plus_available()) and weight_format == "convrot_int8":
-            assert "int8_moe_down_fused_kernel" in launches
+            assert "moe_int8_down_fused_kernel" in launches
         else:
             assert "moe_m1_weighted_reduce_kernel" in launches
-        assert "int8_moe_activate_quant_kernel" in launches
+        assert "moe_int8_activate_quant_kernel" in launches
         if weight_format == "convrot_trellis":
             _assert_trellis_decode_matches_oracle(actual, x, weights, ids, wts)
         else:
@@ -7094,8 +7108,8 @@ def test_gpu_m1_top_k_exceeds_cuda_grid_y_limit() -> None:
         actual_two, launches_two = _record_triton_launches(
             lambda: _call_moe(x_two, w_int8, ids_two, wts_two, active_slots_hint=2)
         )
-        assert "int8_moe_gemv_kernel" in launches_two
-        assert "int8_moe_down_fused_kernel" in launches_two
+        assert "moe_int8_gemv_kernel" in launches_two
+        assert "moe_int8_down_fused_kernel" in launches_two
         _assert_matches_reference(
             actual_two,
             _independent_moe_oracle(x_two, w_int8, ids_two, wts_two),
@@ -7878,8 +7892,8 @@ def test_gpu_int8_decoupled_wide_tiled_misses_splitk_compile_and_cuda_graph() ->
             actual_w, launches_w = _record_triton_launches(
                 lambda xw=xw, w_wide=w_wide, idsw=idsw, wtsw=wtsw: _call_moe(xw, w_wide, idsw, wtsw)
             )
-            assert "int8_moe_activate_quant_kernel" in launches_w
-            assert ("int8_moe_quantize_split_kernel" in launches_w) == (rows * 2 <= 128)
+            assert "moe_int8_activate_quant_kernel" in launches_w
+            assert ("moe_int8_quantize_split_kernel" in launches_w) == (rows * 2 <= 128)
             assert "convrot_int8_rotate_quantize_rows_kernel" not in launches_w[1:]
             expected_w = _reference_for_weights(xw, w_wide, idsw, wtsw)
             _assert_matches_reference(
@@ -8006,7 +8020,7 @@ def test_gpu_int8_wide_split_i_partial_tail_misses_trellis_and_cuda_graph() -> N
                 xt, w_tail, ids_miss, wtst, expert_to_slot=slot_map
             )
         )
-        assert "int8_moe_quantize_split_kernel" in launches
+        assert "moe_int8_quantize_split_kernel" in launches
         expected = _reference_for_weights(xt, w_tail, ids_miss, wtst, expert_to_slot=slot_map)
         _assert_matches_reference(
             actual, expected, weight_format="convrot_int8", dtype=torch.bfloat16
@@ -8072,7 +8086,7 @@ def test_gpu_int8_wide_split_i_partial_tail_misses_trellis_and_cuda_graph() -> N
             actual_tr, launches_tr = _record_triton_launches(
                 lambda xtr=xtr, idstr=idstr, wtstr=wtstr: _call_moe(xtr, w_trellis, idstr, wtstr)
             )
-            assert "int8_moe_quantize_split_kernel" in launches_tr
+            assert "moe_int8_quantize_split_kernel" in launches_tr
             expected_tr = _reference_for_weights(xtr, int8_equiv, idstr, wtstr)
             _assert_matches_reference(
                 actual_tr, expected_tr, weight_format="convrot_int8", dtype=torch.bfloat16
@@ -9576,9 +9590,9 @@ def test_gpu_trellis_var1d_aligned_and_batched_single_warp() -> None:
         )
         assert launches == [
             "moe_bucket_tokens_kernel",
-            "trellis_moe_dp4a_w8a8_gemv_kernel",
-            "int8_moe_activate_quant_kernel",
-            "trellis_moe_dp4a_w8a8_gemv_kernel",
+            "moe_trellis_dp4a_w8a8_gemv_nvidia_kernel",
+            "moe_int8_activate_quant_kernel",
+            "moe_trellis_dp4a_w8a8_gemv_nvidia_kernel",
             "moe_m1_weighted_reduce_kernel",
         ]
 
@@ -9713,23 +9727,23 @@ def test_gpu_sm80_trellis_midbatch_avgm_dispatch_parity_compile_and_cudagraph() 
     x20, ids20, wts20 = _make_batch(20)
     out20, launches20 = _record_triton_launches(lambda: _call_moe(x20, weights, ids20, wts20))
     assert "moe_bucket_tokens_kernel" in launches20
-    assert sum("trellis_moe_dp4a_w8a8_gemv_kernel" in name for name in launches20) == 2
-    assert not any("trellis_moe_gluon_w8a8_kernel" in name for name in launches20)
+    assert sum("moe_trellis_dp4a_w8a8_gemv_nvidia_kernel" in name for name in launches20) == 2
+    assert not any("moe_trellis_w8a8_gemm_nvidia_kernel" in name for name in launches20)
     assert torch.equal(out20, _call_moe(x20, w_i8, ids20, wts20))
 
     # active_slots_hint=8 raises avg_m to 7.5 -> routes to Gluon prefill while staying bit-exact.
     out20_hint, launches20_hint = _record_triton_launches(
         lambda: _call_moe(x20, weights, ids20, wts20, active_slots_hint=8)
     )
-    assert sum("trellis_moe_gluon_w8a8_kernel" in name for name in launches20_hint) == 2
-    assert not any("trellis_moe_dp4a_w8a8_gemv_kernel" in name for name in launches20_hint)
+    assert sum("moe_trellis_w8a8_gemm_nvidia_kernel" in name for name in launches20_hint) == 2
+    assert not any("moe_trellis_dp4a_w8a8_gemv_nvidia_kernel" in name for name in launches20_hint)
     assert torch.equal(out20_hint, out20)
 
     # rows=24 -> pairs=72 > 64 switches to Gluon prefill and matches INT8 bit-exact.
     x24, ids24, wts24 = _make_batch(24)
     out24, launches24 = _record_triton_launches(lambda: _call_moe(x24, weights, ids24, wts24))
-    assert sum("trellis_moe_gluon_w8a8_kernel" in name for name in launches24) == 2
-    assert not any("trellis_moe_dp4a_w8a8_gemv_kernel" in name for name in launches24)
+    assert sum("moe_trellis_w8a8_gemm_nvidia_kernel" in name for name in launches24) == 2
+    assert not any("moe_trellis_dp4a_w8a8_gemv_nvidia_kernel" in name for name in launches24)
     assert torch.equal(out24, _call_moe(x24, w_i8, ids24, wts24))
 
     # Dynamic torch.compile(fullgraph=True, dynamic=True) stays single-frame across M=5..36.
@@ -9875,8 +9889,8 @@ def _assert_nvidia_dp4a_strided_slabs(w_base: _MoEFixture, x_m1: torch.Tensor) -
         out_s, s_launches = _record_triton_launches(
             lambda w_s=w_strided: _call_moe(x_m1, w_s, ids_hit, wts_hit)
         )
-        assert "int8_moe_gemv_kernel" in s_launches
-        assert "int8_moe_down_fused_kernel" in s_launches
+        assert "moe_int8_gemv_kernel" in s_launches
+        assert "moe_int8_down_fused_kernel" in s_launches
         assert torch.equal(out_s, expected)
 
     # Unaligned slot stride (stride(0) % 4 != 0) falls back cleanly to grouped GEMM.
@@ -9897,8 +9911,8 @@ def _assert_nvidia_dp4a_strided_slabs(w_base: _MoEFixture, x_m1: torch.Tensor) -
     out_u, u_launches = _record_triton_launches(
         lambda: _call_moe(x_m1, w_unaligned, ids_hit, wts_hit)
     )
-    assert u_launches.count("int8_moe_grouped_gemm_kernel") == 2
-    assert "int8_moe_gemv_kernel" not in u_launches
+    assert u_launches.count("moe_int8_grouped_gemm_kernel") == 2
+    assert "moe_int8_gemv_kernel" not in u_launches
     _assert_matches_reference(
         out_u,
         _reference_for_weights(x_m1, w_unaligned, ids_hit, wts_hit),
@@ -9940,11 +9954,11 @@ def test_gpu_nvidia_int8_dp4a_gemv_tails_misses_and_slabs() -> None:
             actual, launches = _record_triton_launches(
                 lambda x=x, w=w, ids=ids, wts=wts: _call_moe(x, w, ids, wts)
             )
-            assert "int8_moe_gemv_kernel" in launches
+            assert "moe_int8_gemv_kernel" in launches
             if rows == 1:
-                assert "int8_moe_down_fused_kernel" in launches
+                assert "moe_int8_down_fused_kernel" in launches
             else:
-                assert launches.count("int8_moe_gemv_kernel") == 2
+                assert launches.count("moe_int8_gemv_kernel") == 2
             _assert_matches_reference(
                 actual,
                 _reference_for_weights(x, w, ids, wts),
@@ -9981,7 +9995,7 @@ def test_gpu_nvidia_int8_dp4a_gemv_tails_misses_and_slabs() -> None:
             accumulate=True,
         )
     )
-    assert "int8_moe_down_fused_kernel" in miss_launches
+    assert "moe_int8_down_fused_kernel" in miss_launches
     assert torch.signbit(out_view).all()
     assert (out_view == 0).all()
     assert torch.isnan(backing[:, 256:]).all()
@@ -10042,8 +10056,8 @@ def test_gpu_nvidia_int8_dp4a_gemv_regimes_splitk_and_compile() -> None:
         out_dn_sk, dn_sk_launches = _record_triton_launches(
             lambda: _call_moe(x_dn_sk, w_dn_sk, ids_dn, wts_dn, active_slots_hint=1)
         )
-        assert dn_sk_launches.count("int8_moe_gemv_kernel") == 2
-        assert "int8_moe_down_fused_kernel" not in dn_sk_launches
+        assert dn_sk_launches.count("moe_int8_gemv_kernel") == 2
+        assert "moe_int8_down_fused_kernel" not in dn_sk_launches
         assert "moe_m1_weighted_reduce_kernel" in dn_sk_launches
         _assert_matches_reference(
             out_dn_sk,
@@ -10079,14 +10093,14 @@ def test_gpu_nvidia_int8_dp4a_gemv_regimes_splitk_and_compile() -> None:
         )
         eager_outs[rows] = out_b
         if rows == 1:
-            assert "int8_moe_gemv_kernel" in launches_b
-            assert "int8_moe_down_fused_kernel" in launches_b
+            assert "moe_int8_gemv_kernel" in launches_b
+            assert "moe_int8_down_fused_kernel" in launches_b
         elif rows <= 32:
-            assert launches_b.count("int8_moe_gemv_kernel") == 2
-            assert "int8_moe_grouped_gemm_kernel" not in launches_b
+            assert launches_b.count("moe_int8_gemv_kernel") == 2
+            assert "moe_int8_grouped_gemm_kernel" not in launches_b
         else:
-            assert launches_b.count("int8_moe_grouped_gemm_kernel") == 2
-            assert "int8_moe_gemv_kernel" not in launches_b
+            assert launches_b.count("moe_int8_grouped_gemm_kernel") == 2
+            assert "moe_int8_gemv_kernel" not in launches_b
         _assert_matches_reference(
             out_b,
             _reference_for_weights(xb, w_reg, idsb, wtsb),
@@ -10114,7 +10128,7 @@ def test_gpu_nvidia_int8_dp4a_gemv_regimes_splitk_and_compile() -> None:
                 x_e, w_e, i_e, wt_e
             )
         )
-        assert extra_launches.count("int8_moe_grouped_gemm_kernel") == 2
+        assert extra_launches.count("moe_int8_grouped_gemm_kernel") == 2
         _assert_matches_reference(
             out_extra,
             _reference_for_weights(x_extra, w_extra, ids_extra, wts_extra),
@@ -10822,7 +10836,7 @@ def test_gpu_rdna4_trellis_adaptive_m_tiles_bit_exact() -> None:
             lambda x=x, w=w, ids=ids, wts=wts: _call_moe(x, w, ids, wts)
         )
         expected = _call_moe(x, w_i8, ids, wts)
-        assert sum("trellis_moe_gluon_w8a8_kernel" in name for name in launches) == 2
+        assert sum("moe_trellis_w8a8_gemm_amd_kernel" in name for name in launches) == 2
         assert torch.equal(actual, expected)
         # Also verify aligned 128-row ConvRot INT8 adaptive M-tiles against CPU reference.
         if idx == 1:
@@ -10848,10 +10862,10 @@ def test_gpu_prefill_exceeds_65535_rows_and_pairs() -> None:
     # rows=70_000, top_k=1 exercises packed 2-D grid in moe_m1_weighted_reduce_kernel (>65,535 rows)
     # and >65,535 pairs in a single chunk for unquantized and ConvRot INT8.
     formats_hi: list[tuple[MoEFormat, int, str]] = [
-        ("unquantized", 0, "unquantized_moe_grouped_gemm_kernel"),
+        ("unquantized", 0, "moe_unquantized_grouped_gemm_kernel"),
     ]
     if _INT8_MOE_GPU_AVAILABLE:
-        formats_hi.append(("convrot_int8", 64, "int8_moe_grouped_gemm_kernel"))
+        formats_hi.append(("convrot_int8", 64, "moe_int8_grouped_gemm_kernel"))
 
     for weight_format, group_size, expected_gemm in formats_hi:
         w = _make_moe_weights(
@@ -10912,7 +10926,7 @@ def test_gpu_prefill_exceeds_65535_rows_and_pairs() -> None:
         assert launches_tr.count("moe_prefill_bucket_count_kernel") == 1
         assert launches_tr.count("moe_m1_weighted_reduce_kernel") == 1
         if _is_rdna4_gpu() or sm80_plus_available():
-            assert sum("trellis_moe_gluon_w8a8_kernel" in name for name in launches_tr) == 2
+            assert sum("moe_trellis_w8a8_gemm_" in name for name in launches_tr) == 2
         assert torch.all(actual_tr[32_768] == 0)
         assert torch.equal(actual_tr, expected_tr)
         ref_tr = _reference_for_weights(
@@ -10965,9 +10979,9 @@ def test_gpu_sm80_plus_trellis_w8a8_m1_fused_down_contracts() -> None:
             lambda x=x, w=w, ids=ids, wts=wts, prep=prep: _call_moe(prep, w, ids, wts)
         )
         assert launches == [
-            "trellis_moe_dp4a_w8a8_up_swiglu_kernel",
-            "int8_moe_activate_quant_kernel",
-            "trellis_moe_dp4a_w8a8_down_fused_kernel",
+            "moe_trellis_dp4a_w8a8_up_swiglu_nvidia_kernel",
+            "moe_int8_activate_quant_kernel",
+            "moe_trellis_dp4a_w8a8_down_fused_nvidia_kernel",
         ]
         _assert_matches_reference(
             actual,
@@ -11070,7 +11084,7 @@ def test_gpu_sm80_plus_trellis_w8a8_m1_fused_down_strided_compile_and_graph() ->
     ids_s = torch.tensor([[0, 1, 2, 3]], device=device, dtype=torch.int64)
     wts_s = torch.tensor([[0.1, 0.2, 0.3, 0.4]], device=device, dtype=torch.bfloat16)
     out_s, launches_s = _record_triton_launches(lambda: _call_moe(x_s, w_strided, ids_s, wts_s))
-    assert "trellis_moe_dp4a_w8a8_down_fused_kernel" in launches_s
+    assert "moe_trellis_dp4a_w8a8_down_fused_nvidia_kernel" in launches_s
     _assert_matches_reference(
         out_s,
         _reference_for_weights(x_s, _decode_trellis_moe_weights_to_int8(w_strided), ids_s, wts_s),
@@ -11083,7 +11097,7 @@ def test_gpu_sm80_plus_trellis_w8a8_m1_fused_down_strided_compile_and_graph() ->
     ids_k1 = torch.tensor([[2]], device=device, dtype=torch.int64)
     wts_k1 = torch.tensor([[0.75]], device=device, dtype=torch.bfloat16)
     out_k1, launches_k1 = _record_triton_launches(lambda: _call_moe(x_s, w_full, ids_k1, wts_k1))
-    assert "trellis_moe_dp4a_w8a8_down_fused_kernel" not in launches_k1
+    assert "moe_trellis_dp4a_w8a8_down_fused_nvidia_kernel" not in launches_k1
     assert "moe_m1_weighted_reduce_kernel" in launches_k1
     _assert_matches_reference(
         out_k1,
@@ -11169,7 +11183,7 @@ def test_gpu_sm80_plus_trellis_w8a8_mtp_batched_adaptive_tiles() -> None:
                 actual, launches = _record_triton_launches(
                     lambda x=x, w=w, ids=ids, wts=wts, prep=prep: _call_moe(prep, w, ids, wts)
                 )
-                assert sum("trellis_moe_dp4a_w8a8_gemv_kernel" in n for n in launches) >= 2
+                assert sum("moe_trellis_dp4a_w8a8_gemv_nvidia_kernel" in n for n in launches) >= 2
                 assert torch.equal(actual, _call_moe(x, w_i8, ids, wts)), (
                     f"bs={bs} rows={rows} {name}"
                 )
@@ -11244,9 +11258,9 @@ def test_gpu_sm80_plus_trellis_w8a8_m1_fused_down_variable_row_tail_coop() -> No
                 )
             )
             assert launches == [
-                "trellis_moe_dp4a_w8a8_up_swiglu_kernel",
-                "int8_moe_activate_quant_kernel",
-                "trellis_moe_dp4a_w8a8_down_fused_kernel",
+                "moe_trellis_dp4a_w8a8_up_swiglu_nvidia_kernel",
+                "moe_int8_activate_quant_kernel",
+                "moe_trellis_dp4a_w8a8_down_fused_nvidia_kernel",
             ]
             _assert_matches_reference(
                 actual,
@@ -11408,14 +11422,14 @@ def test_offline_rdna4_trellis_down_fused_coop_dispatch_and_zero_spills(
             )
         # Compile representative non-coop boundary + gfx1200 canary.
         for tgt, tk, bs, inter_c, exp_name in (
-            (gfx1201, 3, 256, 512, "trellis_moe_int8_dot4_down_fused_kernel"),
-            (gfx1201, 9, 256, 1024, "trellis_moe_int8_dot4_down_fused_kernel"),
+            (gfx1201, 3, 256, 512, "moe_trellis_int8_dot4_down_fused_amd_kernel"),
+            (gfx1201, 9, 256, 1024, "moe_trellis_int8_dot4_down_fused_amd_kernel"),
             (
                 GPUTarget("hip", "gfx1200", 32),
                 9,
                 256,
                 512,
-                "trellis_moe_int8_dot4_down_fused_coop_kernel",
+                "moe_trellis_int8_dot4_down_fused_coop_amd_kernel",
             ),
         ):
             compiled = compile_moe_kernels(
@@ -11458,7 +11472,7 @@ def test_offline_rdna4_trellis_down_fused_coop_dispatch_and_zero_spills(
             accumulate=accumulate,
         )
         down_k = compiled["trellis_int8_gemv_down_fused"]
-        assert down_k.metadata.name == "trellis_moe_int8_dot4_down_fused_coop_kernel"
+        assert down_k.metadata.name == "moe_trellis_int8_dot4_down_fused_coop_amd_kernel"
         amdgcn = down_k.asm["amdgcn"]
         spill_match = re.search(r"\.vgpr_spill_count:\s*(\d+)", amdgcn)
         vgpr_match = re.search(r"\.vgpr_count:\s*(\d+)", amdgcn)
@@ -11511,9 +11525,9 @@ def test_gpu_rdna4_trellis_m1_fused_down_coop_shapes() -> None:
         x = torch.randn((1, hidden), device=device, dtype=dtype) * 0.25
         prep = _prep_moe(x, w)
         expected_down = (
-            "trellis_moe_int8_dot4_down_fused_coop_kernel"
+            "moe_trellis_int8_dot4_down_fused_coop_amd_kernel"
             if expect_coop
-            else "trellis_moe_int8_dot4_down_fused_kernel"
+            else "moe_trellis_int8_dot4_down_fused_amd_kernel"
         )
         for top_k in top_ks:
             ids = torch.arange(top_k, device=device, dtype=torch.int64).unsqueeze(0)
@@ -11526,13 +11540,13 @@ def test_gpu_rdna4_trellis_m1_fused_down_coop_shapes() -> None:
                 )
             )
             expected_up = (
-                "trellis_moe_int8_dot4_up_swiglu_kernel"
+                "moe_trellis_int8_dot4_up_swiglu_amd_kernel"
                 if (bs == 256 and hidden in (1024, 2048, 3072, 4096))
-                else "trellis_moe_int8_dot4_gemv_kernel"
+                else "moe_trellis_int8_dot4_gemv_amd_kernel"
             )
             assert launches == [
                 expected_up,
-                "int8_moe_activate_quant_kernel",
+                "moe_int8_activate_quant_kernel",
                 expected_down,
             ]
             _assert_matches_reference(
@@ -11574,8 +11588,8 @@ def _assert_rdna4_4b_aligned_down_falls_back(
     ids9 = torch.arange(9, device=device, dtype=torch.int64).unsqueeze(0)
     wts9 = torch.softmax(torch.randn((1, 9), device=device, dtype=torch.float32), dim=-1).to(dtype)
     actual_4b, launches_4b = _record_triton_launches(lambda: _call_moe(x1, w_4b, ids9, wts9))
-    assert "trellis_moe_int8_dot4_down_fused_kernel" in launches_4b
-    assert "trellis_moe_int8_dot4_down_fused_coop_kernel" not in launches_4b
+    assert "moe_trellis_int8_dot4_down_fused_amd_kernel" in launches_4b
+    assert "moe_trellis_int8_dot4_down_fused_coop_amd_kernel" not in launches_4b
     _assert_matches_reference(
         actual_4b,
         _reference_for_weights(x1, w_q4_i8, ids9, wts9),
@@ -11608,7 +11622,7 @@ def _assert_rdna4_m1_coop_slot_map_and_acc(
             accumulate=True,
         )
     )
-    assert "trellis_moe_int8_dot4_down_fused_coop_kernel" in launches_m1_miss
+    assert "moe_trellis_int8_dot4_down_fused_coop_amd_kernel" in launches_m1_miss
     assert torch.equal(
         out_m1_miss[0].view(torch.uint8),
         torch.full_like(out_m1_miss[0], -0.0).view(torch.uint8),
@@ -11627,7 +11641,7 @@ def _assert_rdna4_m1_coop_slot_map_and_acc(
             accumulate=True,
         )
     )
-    assert "trellis_moe_int8_dot4_down_fused_coop_kernel" in launches_m1_part
+    assert "moe_trellis_int8_dot4_down_fused_coop_amd_kernel" in launches_m1_part
     ref_m1_part = base1[0].to(torch.float32) + _reference_for_weights(
         x2[1:2], w_q4_i8, ids2[1:2], wts2[1:2], expert_to_slot=slot_map
     )[0].to(device=device, dtype=torch.float32)
@@ -11695,7 +11709,7 @@ def test_gpu_rdna4_trellis_m1_fused_down_coop_edges_and_compile() -> None:
                 accumulate=True,
             )
         )
-        assert launches_acc.count("trellis_moe_int8_batched_kernel") == 2
+        assert launches_acc.count("moe_trellis_int8_batched_amd_kernel") == 2
         assert "moe_m1_weighted_reduce_kernel" in launches_acc
         assert torch.equal(
             out_acc[0].view(torch.uint8), torch.full_like(out_acc[0], -0.0).view(torch.uint8)
@@ -11971,9 +11985,9 @@ def _assert_nvidia_up_swiglu_strided_and_misses(device: torch.device) -> None:
         )
     )
     assert launches == [
-        "trellis_moe_dp4a_w8a8_up_swiglu_kernel",
-        "int8_moe_activate_quant_kernel",
-        "trellis_moe_dp4a_w8a8_down_fused_kernel",
+        "moe_trellis_dp4a_w8a8_up_swiglu_nvidia_kernel",
+        "moe_int8_activate_quant_kernel",
+        "moe_trellis_dp4a_w8a8_down_fused_nvidia_kernel",
     ]
     expected_i8 = _call_moe(x, w_strided_i8, ids, wts, expert_to_slot=slot_map)
     assert torch.equal(actual, expected_i8)
@@ -12048,9 +12062,9 @@ def test_gpu_sm80_plus_trellis_w8a8_m1_fused_up_swiglu_variable_row() -> None:
             lambda x=x, w=w, ids=ids, wts=wts, prep=prep: _call_moe(prep, w, ids, wts)
         )
         assert launches == [
-            "trellis_moe_dp4a_w8a8_up_swiglu_kernel",
-            "int8_moe_activate_quant_kernel",
-            "trellis_moe_dp4a_w8a8_down_fused_kernel",
+            "moe_trellis_dp4a_w8a8_up_swiglu_nvidia_kernel",
+            "moe_int8_activate_quant_kernel",
+            "moe_trellis_dp4a_w8a8_down_fused_nvidia_kernel",
         ]
         expected_i8 = _call_moe(x, w_i8, ids, wts)
         if dtype in (torch.bfloat16, torch.float16) or top_k <= 2:
@@ -12086,9 +12100,9 @@ def test_gpu_sm80_plus_trellis_w8a8_m1_fused_up_swiglu_variable_row() -> None:
     prep_g = _prep_moe(x_g, w_gelu)
     actual_g, launches_g = _record_triton_launches(lambda: _call_moe(prep_g, w_gelu, ids_g, wts_g))
     assert launches_g == [
-        "trellis_moe_dp4a_w8a8_gemv_kernel",
-        "int8_moe_activate_quant_kernel",
-        "trellis_moe_dp4a_w8a8_down_fused_kernel",
+        "moe_trellis_dp4a_w8a8_gemv_nvidia_kernel",
+        "moe_int8_activate_quant_kernel",
+        "moe_trellis_dp4a_w8a8_down_fused_nvidia_kernel",
     ]
     assert torch.equal(actual_g, _call_moe(x_g, w_gelu_i8, ids_g, wts_g))
 
@@ -12247,10 +12261,10 @@ def test_gpu_sm80_plus_trellis_w8a8_bs256_align8_and_4b_fallback() -> None:
             lambda x=x, ids=ids, wts=wts: _call_moe(x, w_gap8, ids, wts)
         )
         if rows == 1:
-            assert "trellis_moe_dp4a_w8a8_up_swiglu_kernel" in launches
-            assert "trellis_moe_dp4a_w8a8_down_fused_kernel" in launches
+            assert "moe_trellis_dp4a_w8a8_up_swiglu_nvidia_kernel" in launches
+            assert "moe_trellis_dp4a_w8a8_down_fused_nvidia_kernel" in launches
         else:
-            assert "trellis_moe_dp4a_w8a8_gemv_kernel" in launches
+            assert "moe_trellis_dp4a_w8a8_gemv_nvidia_kernel" in launches
         assert torch.equal(actual, _call_moe(x, w_i8, ids, wts))
 
     # 2. 4B-not-8B qdata base pointers fall back cleanly without misaligned-address faults.
@@ -12275,8 +12289,8 @@ def test_gpu_sm80_plus_trellis_w8a8_bs256_align8_and_4b_fallback() -> None:
     ids1 = torch.tensor([[0, 1, 2, 3]], device=device, dtype=torch.int64)
     wts1 = torch.full((1, 4), 0.25, device=device, dtype=torch.bfloat16)
     out_q4, launches_q4 = _record_triton_launches(lambda: _call_moe(x1, w_q4, ids1, wts1))
-    assert "trellis_moe_dp4a_w8a8_up_swiglu_kernel" not in launches_q4
-    assert "trellis_moe_dp4a_w8a8_down_fused_kernel" not in launches_q4
+    assert "moe_trellis_dp4a_w8a8_up_swiglu_nvidia_kernel" not in launches_q4
+    assert "moe_trellis_dp4a_w8a8_down_fused_nvidia_kernel" not in launches_q4
     _assert_matches_reference(
         out_q4,
         _reference_for_weights(x1, w_i8, ids1, wts1),
@@ -12465,9 +12479,9 @@ def test_gpu_sm80_plus_trellis_w8a8_batched_pdl_router_graph_and_edge_cases() ->
             )
             assert launches == [
                 "moe_bucket_tokens_kernel",
-                "trellis_moe_dp4a_w8a8_gemv_kernel",
-                "int8_moe_activate_quant_kernel",
-                "trellis_moe_dp4a_w8a8_gemv_kernel",
+                "moe_trellis_dp4a_w8a8_gemv_nvidia_kernel",
+                "moe_int8_activate_quant_kernel",
+                "moe_trellis_dp4a_w8a8_gemv_nvidia_kernel",
                 "moe_m1_weighted_reduce_kernel",
             ]
             expected_i8 = _call_moe(x, w_i8, ids, wts)
@@ -12739,9 +12753,9 @@ def _assert_rdna4_up_swiglu_strided_and_4b(device: torch.device) -> None:
         lambda: _call_moe(prep, w_strided, ids, wts, expert_to_slot=slot_map)
     )
     assert launches == [
-        "trellis_moe_int8_dot4_up_swiglu_kernel",
-        "int8_moe_activate_quant_kernel",
-        "trellis_moe_int8_dot4_down_fused_coop_kernel",
+        "moe_trellis_int8_dot4_up_swiglu_amd_kernel",
+        "moe_int8_activate_quant_kernel",
+        "moe_trellis_int8_dot4_down_fused_coop_amd_kernel",
     ]
     _assert_matches_reference(
         actual,
@@ -12789,10 +12803,10 @@ def _assert_rdna4_up_swiglu_strided_and_4b(device: torch.device) -> None:
     w_full_i8 = _decode_trellis_moe_weights_to_int8(w_full)
     ids4 = torch.tensor([[0, 2, 4, 6, 1, 3]], device=device, dtype=torch.int64)
     actual_4b, launches_4b = _record_triton_launches(lambda: _call_moe(x, w_4b, ids4, wts))
-    assert "trellis_moe_int8_dot4_gemv_kernel" in launches_4b
-    assert "trellis_moe_int8_dot4_up_swiglu_kernel" not in launches_4b
+    assert "moe_trellis_int8_dot4_gemv_amd_kernel" in launches_4b
+    assert "moe_trellis_int8_dot4_up_swiglu_amd_kernel" not in launches_4b
     actual_full, launches_full = _record_triton_launches(lambda: _call_moe(x, w_full, ids4, wts))
-    assert "trellis_moe_int8_dot4_up_swiglu_kernel" in launches_full
+    assert "moe_trellis_int8_dot4_up_swiglu_amd_kernel" in launches_full
     assert torch.equal(actual_full, actual_4b)
     _assert_matches_reference(
         actual_4b,
@@ -12914,21 +12928,21 @@ def test_gpu_rdna4_trellis_fused_up_swiglu_variable_row() -> None:
         )
         if rows == 1:
             expected_down = (
-                "trellis_moe_int8_dot4_down_fused_coop_kernel"
+                "moe_trellis_int8_dot4_down_fused_coop_amd_kernel"
                 if top_k >= 4
-                else "trellis_moe_int8_dot4_down_fused_kernel"
+                else "moe_trellis_int8_dot4_down_fused_amd_kernel"
             )
             assert launches == [
-                "trellis_moe_int8_dot4_up_swiglu_kernel",
-                "int8_moe_activate_quant_kernel",
+                "moe_trellis_int8_dot4_up_swiglu_amd_kernel",
+                "moe_int8_activate_quant_kernel",
                 expected_down,
             ]
         else:
             assert launches == [
                 "moe_bucket_tokens_kernel",
-                "trellis_moe_int8_batched_kernel",
-                "int8_moe_activate_quant_kernel",
-                "trellis_moe_int8_batched_kernel",
+                "moe_trellis_int8_batched_amd_kernel",
+                "moe_int8_activate_quant_kernel",
+                "moe_trellis_int8_batched_amd_kernel",
                 "moe_m1_weighted_reduce_kernel",
             ]
         expected_i8 = _call_moe(x, w_i8, ids, wts)
@@ -12967,9 +12981,9 @@ def test_gpu_rdna4_trellis_fused_up_swiglu_variable_row() -> None:
     prep_g = _prep_moe(x_g, w_gelu)
     actual_g, launches_g = _record_triton_launches(lambda: _call_moe(prep_g, w_gelu, ids_g, wts_g))
     assert launches_g == [
-        "trellis_moe_int8_dot4_gemv_kernel",
-        "int8_moe_activate_quant_kernel",
-        "trellis_moe_int8_dot4_down_fused_coop_kernel",
+        "moe_trellis_int8_dot4_gemv_amd_kernel",
+        "moe_int8_activate_quant_kernel",
+        "moe_trellis_int8_dot4_down_fused_coop_amd_kernel",
     ]
     _assert_matches_reference(
         actual_g,
@@ -13000,9 +13014,9 @@ def test_gpu_rdna4_trellis_fused_up_swiglu_variable_row() -> None:
     prep_a = _prep_moe(x_a, w_asym)
     actual_a, launches_a = _record_triton_launches(lambda: _call_moe(prep_a, w_asym, ids_a, wts_a))
     assert launches_a == [
-        "trellis_moe_int8_dot4_up_swiglu_kernel",
-        "int8_moe_activate_quant_kernel",
-        "trellis_moe_int8_dot4_down_fused_kernel",
+        "moe_trellis_int8_dot4_up_swiglu_amd_kernel",
+        "moe_int8_activate_quant_kernel",
+        "moe_trellis_int8_dot4_down_fused_amd_kernel",
     ]
     assert torch.equal(actual_a, _call_moe(x_a, w_asym_i8, ids_a, wts_a))
 
@@ -13127,8 +13141,8 @@ def test_offline_rdna4_trellis_batched_multiwarp_zero_spills() -> None:
         )
         up_k = compiled["trellis_int8_gemv_up"]
         dn_k = compiled["trellis_int8_gemv_down"]
-        assert up_k.metadata.name == "trellis_moe_int8_batched_kernel"
-        assert dn_k.metadata.name == "trellis_moe_int8_batched_kernel"
+        assert up_k.metadata.name == "moe_trellis_int8_batched_amd_kernel"
+        assert dn_k.metadata.name == "moe_trellis_int8_batched_amd_kernel"
         assert up_k.metadata.shared == exp_up_sh
         assert dn_k.metadata.shared == exp_dn_sh
         for k_obj, vgpr_cap in ((up_k, max_up_v), (dn_k, max_dn_v)):
@@ -13244,7 +13258,7 @@ def _assert_rdna4_batched_edges_compile_and_graph(device: torch.device) -> None:
     strided4, launches_strided = _record_triton_launches(
         lambda: _call_moe(x4, w_strided, ids4, wts4)
     )
-    assert launches_strided.count("trellis_moe_int8_batched_kernel") == 2
+    assert launches_strided.count("moe_trellis_int8_batched_amd_kernel") == 2
     assert torch.equal(strided4, eager4)
 
     # 4B-aligned (non-8B) qdata cleanly falls back to 1w dot4_gemv on batched M=4.
@@ -13273,7 +13287,7 @@ def _assert_rdna4_batched_edges_compile_and_graph(device: torch.device) -> None:
         down_block_size=256,
     )
     out_4b, launches_4b = _record_triton_launches(lambda: _call_moe(x4, w_4b, ids4, wts4))
-    assert launches_4b.count("trellis_moe_int8_dot4_gemv_kernel") == 2
+    assert launches_4b.count("moe_trellis_int8_dot4_gemv_amd_kernel") == 2
     assert torch.equal(out_4b, eager4)
 
     # torch.compile(fullgraph=True, dynamic=True) across changing M in (1, 2, 4, 8).
@@ -13371,9 +13385,9 @@ def test_gpu_rdna4_trellis_batched_multiwarp_parity_and_edges() -> None:
         assert launches == [
             "convrot_int8_rotate_quantize_rows_kernel",
             "moe_bucket_tokens_kernel",
-            "trellis_moe_int8_batched_kernel",
-            "int8_moe_activate_quant_kernel",
-            "trellis_moe_int8_batched_kernel",
+            "moe_trellis_int8_batched_amd_kernel",
+            "moe_int8_activate_quant_kernel",
+            "moe_trellis_int8_batched_amd_kernel",
             "moe_m1_weighted_reduce_kernel",
         ], f"case {idx} (M={rows}, H={hidden}, I={inter}, bs={bs}): {launches}"
         expected_i8 = _call_moe(x, w_i8, ids, wts)
@@ -13544,7 +13558,7 @@ def _assert_rdna4_bs256_invalid_slot_offsets_zeroed(
                 out_fb, launches_fb = _record_triton_launches(
                     lambda: _call_moe(x4, w_4b_fb, ids_m4_k2, wts_m4)
                 )
-                assert launches_fb.count("trellis_moe_int8_dot4_gemv_kernel") == 2
+                assert launches_fb.count("moe_trellis_int8_dot4_gemv_amd_kernel") == 2
                 assert torch.equal(out_fb, ref_m4)
 
 
@@ -13584,19 +13598,19 @@ def test_gpu_rdna4_trellis_slot_offsets_align_and_bounds_guards() -> None:
             1,
             5,
             (
-                "trellis_moe_int8_dot4_up_swiglu_kernel",
-                "trellis_moe_int8_dot4_down_fused_coop_kernel",
+                "moe_trellis_int8_dot4_up_swiglu_amd_kernel",
+                "moe_trellis_int8_dot4_down_fused_coop_amd_kernel",
             ),
         ),
         (
             1,
             2,
             (
-                "trellis_moe_int8_dot4_up_swiglu_kernel",
-                "trellis_moe_int8_dot4_down_fused_kernel",
+                "moe_trellis_int8_dot4_up_swiglu_amd_kernel",
+                "moe_trellis_int8_dot4_down_fused_amd_kernel",
             ),
         ),
-        (4, 4, ("trellis_moe_int8_batched_kernel",)),
+        (4, 4, ("moe_trellis_int8_batched_amd_kernel",)),
     )
     for rows, top_k, exp_kernels in valid_cases:
         x = torch.randn((rows, 1024), device=device, dtype=dtype) * 0.25
@@ -13649,7 +13663,7 @@ def test_gpu_rdna4_trellis_slot_offsets_align_and_bounds_guards() -> None:
     actual_128, launches_128 = _record_triton_launches(
         lambda: _call_moe(x_128, w_128_g4, ids_128, wts_128)
     )
-    assert launches_128.count("trellis_moe_int8_batched_kernel") == 2
+    assert launches_128.count("moe_trellis_int8_batched_amd_kernel") == 2
     assert torch.equal(actual_128, _call_moe(x_128, w_128_i8, ids_128, wts_128))
 
     slot_map_128 = torch.arange(6, device=device, dtype=torch.int64)

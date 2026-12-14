@@ -22,7 +22,7 @@ from piper_kernels._triton.primitives import (
 from piper_kernels.weights.trellis._nvidia.gemv_w8a8 import dp4a_w8a8_gemv_accumulate
 from piper_kernels.weights.trellis._nvidia.isa import gluon_decode_row_bounds
 
-from ...kernels._gluon_helpers import (
+from ...kernels._tile_helpers import (
     _gluon_resolve_slot,
     _gluon_unpack_2d_tile_pid,
     _load_tile_lane_i32,
@@ -213,7 +213,7 @@ def _run_moe_w8a8_gemv_branch(
         "split_k",
     ]
 )
-def trellis_moe_dp4a_w8a8_gemv_kernel(
+def moe_trellis_dp4a_w8a8_gemv_nvidia_kernel(
     x_u32_ptr,
     x_scale_ptr,
     bs_ptr,
@@ -422,7 +422,7 @@ def trellis_moe_dp4a_w8a8_gemv_kernel(
         "up_bias",
     ]
 )
-def trellis_moe_dp4a_w8a8_up_swiglu_kernel(
+def moe_trellis_dp4a_w8a8_up_swiglu_nvidia_kernel(
     x_u32_ptr,
     x_scale_ptr,
     bs_ptr,
@@ -645,7 +645,7 @@ def _down_fused_pass_step(
         "top_k",
     ]
 )
-def trellis_moe_dp4a_w8a8_down_fused_kernel(
+def moe_trellis_dp4a_w8a8_down_fused_nvidia_kernel(
     x_u32_ptr,
     x_scale_ptr,
     bs_ptr,

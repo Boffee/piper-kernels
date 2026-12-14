@@ -23,7 +23,7 @@ from piper_kernels.weights.trellis._amd.gemv_int8 import (
     gluon_step_bits_v2_2,
 )
 
-from ...kernels._gluon_helpers import _load_tile_lane_i32
+from ...kernels._tile_helpers import _load_tile_lane_i32
 
 BATCHED_SHORT_WARPS = 4
 BATCHED_SHORT_ROWS_PER_WARP = 4
@@ -498,7 +498,7 @@ def _dispatch_batched_mode(
         "split_k",
     ]
 )
-def trellis_moe_int8_batched_kernel(
+def moe_trellis_int8_batched_amd_kernel(
     xq_u32_ptr,
     x_scale_ptr,
     bitstreams_ptr,

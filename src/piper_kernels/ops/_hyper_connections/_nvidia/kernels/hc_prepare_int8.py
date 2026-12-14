@@ -4,7 +4,7 @@ Eliminates a separate input ConvRot launch by issuing cold ``down_weight`` loads
 first and running in-register ``rotate_hadamard_warp32`` + packed INT8
 ``dp4a.s32.s32`` inside the GDDR7 latency shadow. On ``sm120``/``sm121``, chains
 with shared ``hc_reduce_rot_quant_kernel`` via native PDL so
-``hc_up_mix_int8_m1_kernel`` prefetches cold ``up_weight`` streams in parallel
+``hc_up_mix_int8_m1_nvidia_kernel`` prefetches cold ``up_weight`` streams in parallel
 with the bottleneck reduction.
 """
 
@@ -65,7 +65,7 @@ def _down_int8_chunk(
 
 
 @triton.jit
-def hc_down_int8_m1_kernel(
+def hc_down_int8_m1_nvidia_kernel(
     x_ptr,
     wq_u32_ptr,
     ws_ptr,
@@ -181,7 +181,7 @@ def hc_down_int8_m1_kernel(
 
 
 @triton.jit
-def hc_up_mix_int8_m1_kernel(
+def hc_up_mix_int8_m1_nvidia_kernel(
     hq_u32_ptr,
     hs_ptr,
     wq_u32_ptr,

@@ -49,7 +49,7 @@ def _amd_fast_swiglu(
 
 
 @triton.jit(do_not_specialize=["m", "gate_bound", "up_bound", "gate_alpha_log2e", "up_bias"])
-def amd_paired_int8_gemm_kernel(
+def int8_paired_gemm_amd_kernel(
     input_ptr,
     weight_ptr,
     output_ptr,
@@ -145,5 +145,5 @@ def amd_paired_int8_gemm_kernel(
 
 __all__ = [
     "LOG2E_FLOAT",
-    "amd_paired_int8_gemm_kernel",
+    "int8_paired_gemm_amd_kernel",
 ]

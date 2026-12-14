@@ -24,7 +24,7 @@ _GROUP_M = gl.constexpr(8)
         "split_k",
     ]
 )
-def trellis_gluon_w8a8_kernel(
+def trellis_w8a8_gemm_nvidia_kernel(
     a_ptr,
     a_scale_ptr,
     bs_ptr,
@@ -107,4 +107,4 @@ def trellis_gluon_w8a8_kernel(
     )
 
 
-__all__ = ["trellis_gluon_w8a8_kernel"]
+__all__ = ["trellis_w8a8_gemm_nvidia_kernel"]

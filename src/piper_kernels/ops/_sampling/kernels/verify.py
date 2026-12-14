@@ -11,7 +11,7 @@ from __future__ import annotations
 import triton
 import triton.language as tl
 
-from .common import (
+from ._primitives import (
     _load_ctrl_f32,
     _load_ctrl_i64,
     _load_draft_id_i32,
@@ -26,7 +26,7 @@ from .common import (
 
 
 @triton.jit
-def verify_stage4b_fallback_kernel(
+def sampling_verify_stage4b_fallback_kernel(
     logits_ptr,
     draft_tokens_ptr,
     valid_len_ptr,
@@ -218,7 +218,7 @@ def verify_stage4b_fallback_kernel(
 
 
 @triton.jit
-def verify_stage5_accept_and_sample_kernel(
+def sampling_verify_stage5_accept_and_sample_kernel(
     draft_tokens_ptr,
     draft_probs_ptr,
     valid_len_ptr,
@@ -364,7 +364,7 @@ def verify_stage5_accept_and_sample_kernel(
 
 
 @triton.jit
-def verify_stage5b_fallback_sample_kernel(
+def sampling_verify_stage5b_fallback_sample_kernel(
     logits_ptr,
     draft_tokens_ptr,
     draft_probs_ptr,

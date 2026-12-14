@@ -193,15 +193,15 @@ def _nvidia_spill_groups(
     cfg: nv_tuning.NvidiaGemmConfig,
 ) -> tuple[Sequence[KernelProbeGroup], bool]:
     if cfg.kernel == "gluon_tma":
-        return ((nv_kernels.int8_tma_gemm_kernel, ((256, 512, 256),)),), False
+        return ((nv_kernels.int8_tma_gemm_nvidia_kernel, ((256, 512, 256),)),), False
     if cfg.kernel == "gluon_async_copy":
         return (
-            (nv_kernels.int8_async_copy_gemm_kernel, ((256, 512, 256), (256, 512, 272))),
+            (nv_kernels.int8_async_copy_gemm_nvidia_kernel, ((256, 512, 256), (256, 512, 272))),
         ), False
     kernel = (
         shared_kernels.int8_gemm_kernel
         if cfg.specialize_m
-        else shared_kernels.dynamic_m_int8_gemm_kernel
+        else shared_kernels.int8_dynamic_m_gemm_kernel
     )
     # Probe both aligned and ragged M/N/K plus biased/unbiased specializations.
     m_vals = (cfg.block_m, cfg.block_m + 1) if cfg.specialize_m else (max(32, cfg.block_m),)
@@ -382,7 +382,7 @@ def _prepare_nv_gemv(
             lambda ops=o: nv_launch.launch_dp4a_gemv(ops)
             for o in (spill_fix.operands, spill_fix.bias_operands)
         ]
-        return triton_spills(nv_kernels.int8_dp4a_gemv_kernel, probes)
+        return triton_spills(nv_kernels.int8_dp4a_gemv_nvidia_kernel, probes)
 
     def runners(_shape: str) -> list[Callable[[nv_tuning.NvidiaGemvTuning], torch.Tensor]]:
         out: list[Callable[[nv_tuning.NvidiaGemvTuning], torch.Tensor]] = []

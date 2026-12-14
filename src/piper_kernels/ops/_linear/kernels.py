@@ -16,7 +16,7 @@ import triton.language as tl
         "n3",
     ]
 )
-def unquantized_multi_gemv_kernel(
+def linear_unquantized_multi_gemv_kernel(
     x_ptr,
     w0_ptr,
     b0_ptr,
@@ -116,4 +116,4 @@ def unquantized_multi_gemv_kernel(
     )
 
 
-__all__ = ["unquantized_multi_gemv_kernel"]
+__all__ = ["linear_unquantized_multi_gemv_kernel"]

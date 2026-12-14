@@ -2,26 +2,26 @@
 
 from __future__ import annotations
 
-from .pipeline import (
-    vocab_stage1_reduce_kernel,
-    vocab_stage1_stats_kernel,
-    vocab_stage3_compact_kernel,
-    vocab_stage4_top64_kernel,
-)
-from .sample import sample_stage5_fallback_kernel
+from .sample import sampling_stage5_fallback_kernel
 from .verify import (
-    verify_stage4b_fallback_kernel,
-    verify_stage5_accept_and_sample_kernel,
-    verify_stage5b_fallback_sample_kernel,
+    sampling_verify_stage4b_fallback_kernel,
+    sampling_verify_stage5_accept_and_sample_kernel,
+    sampling_verify_stage5b_fallback_sample_kernel,
+)
+from .vocab import (
+    sampling_vocab_stage1_reduce_kernel,
+    sampling_vocab_stage1_stats_kernel,
+    sampling_vocab_stage3_compact_kernel,
+    sampling_vocab_stage4_top64_kernel,
 )
 
 __all__ = [
-    "sample_stage5_fallback_kernel",
-    "verify_stage4b_fallback_kernel",
-    "verify_stage5_accept_and_sample_kernel",
-    "verify_stage5b_fallback_sample_kernel",
-    "vocab_stage1_reduce_kernel",
-    "vocab_stage1_stats_kernel",
-    "vocab_stage3_compact_kernel",
-    "vocab_stage4_top64_kernel",
+    "sampling_stage5_fallback_kernel",
+    "sampling_verify_stage4b_fallback_kernel",
+    "sampling_verify_stage5_accept_and_sample_kernel",
+    "sampling_verify_stage5b_fallback_sample_kernel",
+    "sampling_vocab_stage1_reduce_kernel",
+    "sampling_vocab_stage1_stats_kernel",
+    "sampling_vocab_stage3_compact_kernel",
+    "sampling_vocab_stage4_top64_kernel",
 ]

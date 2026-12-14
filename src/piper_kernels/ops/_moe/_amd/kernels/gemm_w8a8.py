@@ -11,7 +11,7 @@ from triton.experimental.gluon import language as gl
 
 from piper_kernels.weights.trellis._amd.gemm_w8a8 import gemm_w8a8_tile_matmul
 
-from ...kernels._gluon_helpers import _gluon_unpack_2d_tile_pid
+from ...kernels._tile_helpers import _gluon_unpack_2d_tile_pid
 
 
 @gluon.jit(
@@ -25,7 +25,7 @@ from ...kernels._gluon_helpers import _gluon_unpack_2d_tile_pid
         "top_k",
     ]
 )
-def amd_trellis_moe_gluon_w8a8_kernel(
+def moe_trellis_w8a8_gemm_amd_kernel(
     a_ptr,
     a_scale_ptr,
     bs_ptr,

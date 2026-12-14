@@ -39,12 +39,12 @@ from .kernels import (
     FUSED_DOWN_COOP_ROWS_PER_CTA,
     FUSED_DOWN_COOP_WARPS_K,
     FUSED_UP_SWIGLU_WARPS,
-    amd_trellis_moe_gluon_w8a8_kernel,
-    trellis_moe_int8_batched_kernel,
-    trellis_moe_int8_dot4_down_fused_coop_kernel,
-    trellis_moe_int8_dot4_down_fused_kernel,
-    trellis_moe_int8_dot4_gemv_kernel,
-    trellis_moe_int8_dot4_up_swiglu_kernel,
+    moe_trellis_int8_batched_amd_kernel,
+    moe_trellis_int8_dot4_down_fused_amd_kernel,
+    moe_trellis_int8_dot4_down_fused_coop_amd_kernel,
+    moe_trellis_int8_dot4_gemv_amd_kernel,
+    moe_trellis_int8_dot4_up_swiglu_amd_kernel,
+    moe_trellis_w8a8_gemm_amd_kernel,
 )
 
 _MODE_SHORT, _MODE_LDS, _MODE_GENERAL = 0, 1, 2
@@ -258,7 +258,7 @@ def _launch_trellis_batched(
     )
     grid = (grid_n, grid_tiles, operands.split_k) if is_splitk else (grid_n, grid_tiles)
     with device_context(x_q.device):
-        trellis_moe_int8_batched_kernel[grid](
+        moe_trellis_int8_batched_amd_kernel[grid](
             x_q.view(torch.uint32), operands.x_scale.reshape(-1), operands.qdata, bscales,
             operands.row_scale, operands.row_offsets, operands.slot_offsets, r.tile_slots,
             r.tile_pair_ids, operands.output, operands.out_features, operands.qdata.numel(),
@@ -291,7 +291,7 @@ def launch_trellis_proj(operands: TrellisProjLaunchOperands, *, spec: AmdTrellis
     )
     const = _gemv_1w_const(spec, operands.block_size, r.has_slot_map, operands.split_k > 1)
     with device_context(x_q.device):
-        trellis_moe_int8_dot4_gemv_kernel[grid](
+        moe_trellis_int8_dot4_gemv_amd_kernel[grid](
             x_q.view(torch.uint32), operands.x_scale.reshape(-1), operands.qdata,
             operands.block_scales, operands.row_scale, operands.row_offsets, operands.slot_offsets,
             None if operands.batched else r.topk_ids_flat,
@@ -330,7 +330,7 @@ def launch_trellis_up_swiglu(
     act = operands.activation
     const, opts = _up_swiglu_opts(bpr, r.has_slot_map, act, operands.logical_dtype)
     with device_context(x_q.device):
-        trellis_moe_int8_dot4_up_swiglu_kernel[(grid_n, grid_y, grid_z)](
+        moe_trellis_int8_dot4_up_swiglu_amd_kernel[(grid_n, grid_y, grid_z)](
             x_q.view(torch.uint32), operands.x_scale.reshape(-1), operands.qdata, bscales,
             operands.row_scale, operands.row_offsets, operands.slot_offsets, r.topk_ids_flat,
             r.expert_to_slot, operands.output, operands.inter_size, operands.qdata.numel(),
@@ -370,7 +370,7 @@ def launch_trellis_down_fused(
             operands.out_features, pad_ctas=spec.coop_grid_pad_ctas
         )
         with device_context(x_q.device):
-            trellis_moe_int8_dot4_down_fused_coop_kernel[(grid_n, operands.output.shape[0])](
+            moe_trellis_int8_dot4_down_fused_coop_amd_kernel[(grid_n, operands.output.shape[0])](
                 *head, *tail, **const, **opts
             )
         return
@@ -382,7 +382,7 @@ def launch_trellis_down_fused(
         else operands.out_features
     )
     with device_context(x_q.device):
-        trellis_moe_int8_dot4_down_fused_kernel[(grid_n, operands.output.shape[0])](
+        moe_trellis_int8_dot4_down_fused_amd_kernel[(grid_n, operands.output.shape[0])](
             *head, bpr, *tail, **const, **opts
         )
 
@@ -396,7 +396,7 @@ def launch_trellis_gluon(operands: TrellisGluonOperands, *, spec: AmdTrellisGluo
     )
     const, opts = _gluon_opts(spec, operands.accumulator_seed, operands.gather_free)
     with device_context(operands.x_q.device):
-        amd_trellis_moe_gluon_w8a8_kernel[grid](
+        moe_trellis_w8a8_gemm_amd_kernel[grid](
             operands.x_q, operands.x_scale, operands.qdata, operands.block_scales,
             operands.row_scale, operands.row_offsets, operands.slot_offsets, b.tile_slots,
             b.tile_m_start, b.tile_m_len, operands.output, b.compact_to_pair, b.max_tiles, out_f,
@@ -421,7 +421,7 @@ def compile_trellis_gemv(
     if spec.batched and spec.kind != "1w":
         const, opts, _, _, _ = _batched_opts(spec, inp.block_size, bpr, inp.is_splitk)
         return compile_gluon(
-            trellis_moe_int8_batched_kernel,
+            moe_trellis_int8_batched_amd_kernel,
             target,
             constexprs=const,
             overrides={"tile_slots_ptr": "*i32", "tile_pair_ids_ptr": "*i32", "output_ptr": out_ty},
@@ -429,7 +429,7 @@ def compile_trellis_gemv(
             compile_fn=compile_fn,
         )
     return compile_gluon(
-        trellis_moe_int8_dot4_gemv_kernel,
+        moe_trellis_int8_dot4_gemv_amd_kernel,
         target,
         constexprs=_gemv_1w_const(spec, inp.block_size, inp.has_slot_map, inp.is_splitk),
         overrides={
@@ -458,7 +458,7 @@ def compile_trellis_up_swiglu(
         inp.hidden_size // inp.block_size, inp.has_slot_map, inp.activation, logical_dtype
     )
     return compile_gluon(
-        trellis_moe_int8_dot4_up_swiglu_kernel,
+        moe_trellis_int8_dot4_up_swiglu_amd_kernel,
         target,
         constexprs=const,
         overrides={"expert_to_slot_ptr": opt_ptr(inp.has_slot_map, "*i64"), "output_ptr": "*fp32"},
@@ -486,9 +486,9 @@ def compile_trellis_down_fused(
         inp.accumulate,
     )
     kernel = (
-        trellis_moe_int8_dot4_down_fused_coop_kernel
+        moe_trellis_int8_dot4_down_fused_coop_amd_kernel
         if spec.use_coop
-        else trellis_moe_int8_dot4_down_fused_kernel
+        else moe_trellis_int8_dot4_down_fused_amd_kernel
     )
     return compile_gluon(
         kernel,
@@ -515,7 +515,7 @@ def compile_trellis_gluon(
     """Compile the RDNA4 Gluon LDS W8A8 MoE grouped WMMA kernel offline."""
     const, opts = _gluon_opts(spec, spec.accumulator_seed, gather_free)
     return compile_gluon(
-        amd_trellis_moe_gluon_w8a8_kernel,
+        moe_trellis_w8a8_gemm_amd_kernel,
         target,
         constexprs=const,
         overrides={"out_ptr": TRITON_FLOAT_POINTER_TYPES[out_dtype]},

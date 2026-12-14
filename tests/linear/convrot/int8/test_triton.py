@@ -771,7 +771,7 @@ def test_sm120_tma_gemm_matches_baseline_across_tails_dtypes_and_paired(
         assert actual is out
         assert torch.equal(actual, expected)
         assert torch.all(storage[:, width:] == 42)
-    assert launched.count("int8_tma_gemm_kernel") == len(group_ms)
+    assert launched.count("int8_tma_gemm_nvidia_kernel") == len(group_ms)
 
 
 @pytest.mark.gpu
@@ -783,7 +783,7 @@ def test_sm120_tma_gemm_compiles_once_across_row_counts(monkeypatch):
     def record(metadata):
         nonlocal launches
         meta = metadata.get()
-        if meta["name"] == "int8_tma_gemm_kernel":
+        if meta["name"] == "int8_tma_gemm_nvidia_kernel":
             launches += 1
             functions.add(meta["function"])
 
@@ -867,8 +867,8 @@ def test_sm120_tma_gemm_falls_back_for_unaligned_operands(monkeypatch, case):
         plan,
         second_projection=second,
     )
-    assert [name for name in launched if name == "int8_tma_gemm_kernel"] == (
-        ["int8_tma_gemm_kernel"] if case == "aligned" else []
+    assert [name for name in launched if name == "int8_tma_gemm_nvidia_kernel"] == (
+        ["int8_tma_gemm_nvidia_kernel"] if case == "aligned" else []
     )
     assert torch.equal(actual, expected)
 
@@ -929,7 +929,7 @@ def test_sm120_tma_gemm_supports_cuda_graph_capture_and_replay(monkeypatch):
             out=out_paired,
             second_projection=second,
         )
-    assert launched.count("int8_tma_gemm_kernel") == 4
+    assert launched.count("int8_tma_gemm_nvidia_kernel") == 4
     out_plain.zero_()
     out_paired.zero_()
     value.random_(-127, 128)
@@ -1062,7 +1062,7 @@ def test_sm8x_layer_compiles_at_most_three_gemms_across_row_counts(monkeypatch, 
         )
         tiles.add((plan.gemm_block_m, plan.gemm_block_n))
     unsplit_compiled = len(launched.get("int8_gemm_kernel", ())) + len(
-        launched.get("int8_async_copy_gemm_kernel", ())
+        launched.get("int8_async_copy_gemm_nvidia_kernel", ())
     )
     splitk_compiled = len(launched.get("int8_gemm_splitk_kernel", ()))
     reduce_compiled = len(launched.get("int8_splitk_reduce_kernel", ()))
@@ -1132,7 +1132,7 @@ def test_sm8x_gluon_gemm_falls_back_for_unaligned_operands(monkeypatch, offset, 
     actual = int8_nvidia.execute_prepared_linear(*args, plan)
 
     assert plan.gemm_kernel == "gluon_async_copy"
-    assert ("int8_async_copy_gemm_kernel" in launched) is (offset == 0 and k % 16 == 0)
+    assert ("int8_async_copy_gemm_nvidia_kernel" in launched) is (offset == 0 and k % 16 == 0)
     assert torch.equal(actual, int8_nvidia.execute_prepared_linear(*args, base))
 
 
@@ -1299,7 +1299,7 @@ def test_sm8x_async_copy_swiglu_dispatches_medium_large_and_auto_target(monkeypa
         actual = int8_nvidia.linear_prepared_swiglu(
             qdata, scale, w[0], s[0], None, second, dtype, execution_plan=plan, target=target
         )
-        assert "int8_async_copy_swiglu_gemm_kernel" in launched
+        assert "int8_async_copy_swiglu_gemm_nvidia_kernel" in launched
         paired = int8_nvidia.execute_prepared_linear(
             qdata, scale, w[0], s[0], None, dtype, plan, second_projection=second, target=target
         )
@@ -1319,7 +1319,7 @@ def test_sm8x_async_copy_swiglu_dispatches_medium_large_and_auto_target(monkeypa
         auto_actual = int8_nvidia.linear_prepared_swiglu(
             qdata, scale, w[0], s[0], None, second, dtype, execution_plan=plan
         )
-        assert "int8_async_copy_swiglu_gemm_kernel" in launched
+        assert "int8_async_copy_swiglu_gemm_nvidia_kernel" in launched
         torch.testing.assert_close(auto_actual, actual, rtol=0, atol=0)
 
 
@@ -1381,7 +1381,7 @@ def test_sm8x_async_copy_swiglu_falls_back_on_fp32_and_unaligned_operands(monkey
             execution_plan=plan,
             target=target,
         )
-        assert "int8_async_copy_swiglu_gemm_kernel" not in launched
+        assert "int8_async_copy_swiglu_gemm_nvidia_kernel" not in launched
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
     assert_fallback(qdata, weights[0], weights[1], torch.float32)

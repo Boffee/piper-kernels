@@ -226,7 +226,7 @@ def select_int8_activate_schedule(
     use_compact_map: bool = False,
     prefill_narrow_warps: int = 4,
 ) -> tuple[bool, int, int]:
-    """Return ``(single_tile, block_k, num_warps)`` for ``int8_moe_activate_quant_kernel``."""
+    """Return ``(single_tile, block_k, num_warps)`` for ``moe_int8_activate_quant_kernel``."""
     if intermediate_size <= 4096:
         block_k = 1 << (max(256, intermediate_size) - 1).bit_length()
         num_warps = (
@@ -800,7 +800,7 @@ class Int8MoEPlan:
 
 @dataclass(frozen=True, slots=True)
 class Int8ActivatePlan:
-    """Resolved launch/compile schedule for ``int8_moe_activate_quant_kernel``."""
+    """Resolved launch/compile schedule for ``moe_int8_activate_quant_kernel``."""
 
     single_tile: bool
     block_k: int

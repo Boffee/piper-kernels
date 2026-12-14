@@ -496,7 +496,7 @@ def _project_async_copy_tile(
 
 
 @gluon.jit(do_not_specialize=["m"])
-def int8_async_copy_gemm_kernel(
+def int8_async_copy_gemm_nvidia_kernel(
     input_ptr,
     weight_ptr,
     output_ptr,
@@ -565,7 +565,7 @@ def int8_async_copy_gemm_kernel(
 
 
 @gluon.jit(do_not_specialize=["m", "residual_row_offset"])
-def int8_async_copy_residual_gemm_kernel(
+def int8_async_copy_residual_gemm_nvidia_kernel(
     input_ptr,
     weight_ptr,
     output_ptr,
@@ -650,7 +650,7 @@ def int8_async_copy_residual_gemm_kernel(
 
 
 @gluon.jit(do_not_specialize=["m", "gate_bound", "up_bound", "gate_alpha", "up_bias"])
-def int8_async_copy_swiglu_gemm_kernel(
+def int8_async_copy_swiglu_gemm_nvidia_kernel(
     input_ptr,
     weight_ptr,
     second_weight_ptr,
@@ -786,7 +786,7 @@ __all__ = [
     "ASYNC_COPY_SWIGLU_WIDE_WARPS_M",
     "ASYNC_COPY_SWIGLU_WIDE_WARPS_N",
     "ASYNC_COPY_WARPS_N",
-    "int8_async_copy_gemm_kernel",
-    "int8_async_copy_residual_gemm_kernel",
-    "int8_async_copy_swiglu_gemm_kernel",
+    "int8_async_copy_gemm_nvidia_kernel",
+    "int8_async_copy_residual_gemm_nvidia_kernel",
+    "int8_async_copy_swiglu_gemm_nvidia_kernel",
 ]

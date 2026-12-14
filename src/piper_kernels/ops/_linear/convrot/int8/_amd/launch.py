@@ -23,8 +23,8 @@ from ..contracts import (
 )
 from .kernels import (
     LOG2E_FLOAT,
-    amd_int8_residual_gemm_kernel,
-    amd_paired_int8_gemm_kernel,
+    int8_paired_gemm_amd_kernel,
+    int8_residual_gemm_amd_kernel,
 )
 
 
@@ -87,7 +87,7 @@ def launch_paired_gemm(operands: GemmOperands | SwigluOperands, spec: AmdPairedL
     )
     output_tiles = triton.cdiv(m, 128) * (n // 128)
     with device_context(operands.input_qdata.device):
-        amd_paired_int8_gemm_kernel[(output_tiles,)](
+        int8_paired_gemm_amd_kernel[(output_tiles,)](
             operands.input_qdata,
             operands.weight_qdata,
             operands.output,
@@ -129,7 +129,7 @@ def launch_residual_gemm(operands: ResidualOperands, spec: AmdResidualLaunch) ->
     reusable = residual_add.reusable
     reusable_gate = gate if reusable is None else reusable.gate
     with device_context(operands.input_qdata.device):
-        amd_int8_residual_gemm_kernel[(output_tiles,)](
+        int8_residual_gemm_amd_kernel[(output_tiles,)](
             operands.input_qdata,
             operands.weight_qdata,
             operands.output,

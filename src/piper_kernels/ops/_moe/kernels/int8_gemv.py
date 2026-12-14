@@ -12,7 +12,7 @@ import triton.language as tl
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
-from ._gluon_helpers import (
+from ._tile_helpers import (
     _gluon_resolve_slot,
     _gluon_unpack_2d_tile_pid,
     _load_tile_lane,
@@ -249,7 +249,7 @@ def _store_down_fused_row(out_row_ptr, n_acc, n_valid, tot, had_hit, accumulate:
         "split_k",
     ]
 )
-def int8_moe_gemv_kernel(
+def moe_int8_gemv_kernel(
     xq_u32_ptr, x_scale_ptr, wq_i8_ptr, w_scale_ptr,
     topk_ids_ptr, expert_to_slot_ptr, tile_slots_ptr, tile_pair_ids_ptr, output_ptr,
     out_features, k_vec, w_slot_stride_vec, w_scale_slot_stride,
@@ -418,7 +418,7 @@ def int8_moe_gemv_kernel(
         "top_k",
     ]
 )
-def int8_moe_down_fused_kernel(
+def moe_int8_down_fused_kernel(
     xq_u32_ptr, x_scale_ptr, wq_i8_ptr, w_scale_ptr,
     topk_ids_ptr, topk_weights_ptr, expert_to_slot_ptr, output_ptr,
     out_features, out_row_stride, k_vec, w_slot_stride_vec, w_scale_slot_stride,

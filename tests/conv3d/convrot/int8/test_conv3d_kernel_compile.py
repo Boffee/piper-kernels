@@ -91,12 +91,12 @@ def _conv3d_source(
         out_rows = frames * height * width if causal else (height - 2) * (width - 2)
         div16_indices = (0, 1, 2, 3, 4, 5, 6, 7) if out_rows % 16 == 0 else (0, 1, 2, 3, 4, 5, 7)
         return ASTSource(
-            kernels.conv3d_kernel,
+            kernels.conv3d_int8_kernel,
             signature,
             constexprs=constexprs,
             attrs={(i,): [["tt.divisibility", 16]] for i in div16_indices},
         )
-    return ASTSource(kernels.conv3d_kernel, signature, constexprs=constexprs)
+    return ASTSource(kernels.conv3d_int8_kernel, signature, constexprs=constexprs)
 
 
 def _prepare_source(
@@ -172,9 +172,14 @@ def _prepare_source(
         )
     if runtime_specialized:
         return ASTSource(
-            kernels.prepare_channelwise_kernel, signature, constexprs=constants, attrs=attrs
+            kernels.conv3d_int8_prepare_channelwise_kernel,
+            signature,
+            constexprs=constants,
+            attrs=attrs,
         )
-    return ASTSource(kernels.prepare_channelwise_kernel, signature, constexprs=constants)
+    return ASTSource(
+        kernels.conv3d_int8_prepare_channelwise_kernel, signature, constexprs=constants
+    )
 
 
 def _compile_conv3d(

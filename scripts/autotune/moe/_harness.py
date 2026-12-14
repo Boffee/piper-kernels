@@ -17,8 +17,8 @@ from piper_kernels.ops._moe._tuning import (
 )
 from piper_kernels.ops._moe.contracts import MoEBackend, MoEOperands, MoEWeightOperands
 from piper_kernels.ops._moe.kernels import (
-    int8_moe_activate_quant_kernel,
-    int8_moe_grouped_gemm_kernel,
+    moe_int8_activate_quant_kernel,
+    moe_int8_grouped_gemm_kernel,
     moe_m1_weighted_reduce_kernel,
 )
 from piper_kernels.weights import ConvRotTrellisTensor
@@ -369,13 +369,13 @@ def build_int8_prefill_harness(
     seed_spill: int,
     include_amd_sgpr: bool = False,
 ) -> StageHarness[int, Int8PrefillConfig]:
-    """Build the shared ``moe.int8_prefill`` harness probing ``int8_moe_grouped_gemm_kernel``."""
+    """Build the shared ``moe.int8_prefill`` harness probing ``moe_int8_grouped_gemm_kernel``."""
     spill_fix = make_moe_fixture(dev, int8_prefill_workloads(spill_avg_m)[0], seed=seed_spill)
 
     def spills(_avg_m: int, cfg: Int8PrefillConfig) -> int:
         be = make_be(cfg)
         return triton_spills(
-            int8_moe_grouped_gemm_kernel,
+            moe_int8_grouped_gemm_kernel,
             [lambda: moe_dispatch.run_moe_ffn(spill_fix.operands, backend=be)],
             include_amd_sgpr=include_amd_sgpr,
         )
@@ -485,7 +485,7 @@ def build_epilogue_harness(
         workloads=EPILOGUE_WORKLOADS,
         spill_pairs=(
             (moe_m1_weighted_reduce_kernel, EPILOGUE_SPILL_SPECS),
-            (int8_moe_activate_quant_kernel, EPILOGUE_SPILL_SPECS),
+            (moe_int8_activate_quant_kernel, EPILOGUE_SPILL_SPECS),
         ),
         make_be=make_be,
         seed_base=500,
@@ -506,7 +506,7 @@ def build_trellis_scratch_harness(
         dev,
         target,
         workloads=(*TRELLIS_SCRATCH_BASE_WORKLOADS, *extra_workloads),
-        spill_pairs=((int8_moe_grouped_gemm_kernel, (TRELLIS_SCRATCH_BASE_WORKLOADS[0],)),),
+        spill_pairs=((moe_int8_grouped_gemm_kernel, (TRELLIS_SCRATCH_BASE_WORKLOADS[0],)),),
         make_be=make_be,
         seed_base=550,
         include_amd_sgpr=include_amd_sgpr,

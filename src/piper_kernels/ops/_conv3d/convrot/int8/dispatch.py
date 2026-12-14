@@ -132,7 +132,7 @@ def _launch_prepare_channelwise(
         norm_groups = 1
         affine_weight_stride = affine_bias_stride = 1
     with device_context(input.device):
-        kernels.prepare_channelwise_kernel[(triton.cdiv(token_count, plan.block_m),)](
+        kernels.conv3d_int8_prepare_channelwise_kernel[(triton.cdiv(token_count, plan.block_m),)](
             input,
             qdata,
             token_count,
@@ -210,7 +210,7 @@ def prepare_group_norm_silu_input(
     mean = torch.empty(stats_rows, device=input.device, dtype=torch.float32)
     rstd = torch.empty_like(mean)
     with device_context(input.device):
-        kernels.group_norm_partial_stats_kernel[(stats_rows, chunk_count)](
+        kernels.conv3d_int8_group_norm_partial_stats_kernel[(stats_rows, chunk_count)](
             input,
             partial_mean,
             partial_m2,
@@ -228,7 +228,7 @@ def prepare_group_norm_silu_input(
             num_warps=8,
         )
         finalize_block = triton.next_power_of_2(chunk_count)
-        kernels.group_norm_finalize_stats_kernel[(stats_rows,)](
+        kernels.conv3d_int8_group_norm_finalize_stats_kernel[(stats_rows,)](
             partial_mean,
             partial_m2,
             mean,
@@ -286,7 +286,7 @@ def conv3d_prepared(
             if use_weight_descriptor
             else operands.weight_qdata
         )
-        kernels.conv3d_kernel[
+        kernels.conv3d_int8_kernel[
             (triton.cdiv(rows, conv_plan.block_m), triton.cdiv(output_channels, conv_plan.block_n))
         ](
             input_qdata,

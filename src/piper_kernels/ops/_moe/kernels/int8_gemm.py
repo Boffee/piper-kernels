@@ -30,7 +30,7 @@ from .routing import _load_activate_rotate_tile, _resolve_slot
         "up_bias",
     ]
 )
-def int8_moe_activate_quant_kernel(
+def moe_int8_activate_quant_kernel(
     mid_ptr,
     routing_ids_ptr,
     expert_to_slot_ptr,
@@ -216,7 +216,7 @@ def int8_moe_activate_quant_kernel(
 
 
 @triton.jit(do_not_specialize=["num_pairs", "num_tiles"])
-def int8_moe_quantize_split_kernel(
+def moe_int8_quantize_split_kernel(
     rot_ptr,
     partial_amax_ptr,
     q_out_ptr,
@@ -267,7 +267,7 @@ def int8_moe_quantize_split_kernel(
         "n_rows",
     ]
 )
-def int8_moe_grouped_gemm_kernel(
+def moe_int8_grouped_gemm_kernel(
     input_ptr,
     weight_ptr,
     tile_slots_ptr,

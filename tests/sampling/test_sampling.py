@@ -211,10 +211,10 @@ def test_gpu_sample_fast_path_parity_and_launches(dtype: torch.dtype, vocab_size
     )
     assert torch.equal(tok_g, ref_tok_g)
     torch.testing.assert_close(prob_g, ref_prob_g, atol=1e-5, rtol=1e-5)
-    assert "vocab_stage1_stats_kernel" in launches_g
-    assert "vocab_stage1_reduce_kernel" in launches_g
-    assert "vocab_stage3_compact_kernel" not in launches_g
-    assert "sample_stage5_fallback_kernel" not in launches_g
+    assert "sampling_vocab_stage1_stats_kernel" in launches_g
+    assert "sampling_vocab_stage1_reduce_kernel" in launches_g
+    assert "sampling_vocab_stage3_compact_kernel" not in launches_g
+    assert "sampling_stage5_fallback_kernel" not in launches_g
 
     # Bounded top_k = 20 + top_p = 0.8 + min_p = 0.05: 2 launches only, bit-exact token parity.
     with _capture_triton_launches() as launches_s:
@@ -240,7 +240,7 @@ def test_gpu_sample_fast_path_parity_and_launches(dtype: torch.dtype, vocab_size
     )
     assert torch.equal(tok_s, ref_tok_s)
     torch.testing.assert_close(prob_s, ref_prob_s, atol=1e-5, rtol=1e-5)
-    assert "vocab_stage4_top64_kernel" in launches_s
+    assert "sampling_vocab_stage4_top64_kernel" in launches_s
     assert torch.equal(logits, logits_orig)
 
 
@@ -257,7 +257,7 @@ def test_gpu_sample_stage3_unbounded_ties_and_all_neginf() -> None:
     rtok, rprob = top_k_top_p_sample_reference(
         flat, temperature=1.0, top_k=None, top_p=0.95, seed=123, pos=4, return_probs=True
     )
-    assert "sample_stage5_fallback_kernel" in launches
+    assert "sampling_stage5_fallback_kernel" in launches
     assert torch.equal(tok, rtok)
     torch.testing.assert_close(prob, rprob, atol=1e-5, rtol=1e-5)
 

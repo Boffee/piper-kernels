@@ -1034,7 +1034,9 @@ def test_containment_detectors_catch_violations() -> None:
     assert not _is_exempt_test_import("piper_kernels.attention._trellis_kv", "_launch")
     assert not _is_exempt_test_import("piper_kernels.attention._trellis_kv._amd", "launch")
     assert _is_exempt_test_import(
-        "piper_kernels.ops._conv3d.convrot.int8.kernels", "conv3d_kernel", allow_compile_seams=True
+        "piper_kernels.ops._conv3d.convrot.int8.kernels",
+        "conv3d_int8_kernel",
+        allow_compile_seams=True,
     )
     assert _is_exempt_test_import(
         "piper_kernels.ops._moe._compile", "compile_moe_kernels", allow_compile_seams=True
