@@ -1,93 +1,21 @@
-"""Host-side specialization policy tests for Piper Attention."""
+"""Host-side specialization policy tests for Trellis KV Attention."""
 
-from dataclasses import fields, replace
+from dataclasses import replace
 
 import pytest
-import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.attention._piper import dispatch as _piper_dispatch
-from piper_kernels.attention._piper.contracts import PiperAttentionExecutionPlan
 from piper_kernels.attention._trellis_kv._amd import backend as _trellis_kv_amd_backend
 from piper_kernels.attention._trellis_kv._amd import tuning as _trellis_kv_amd_tuning
 from piper_kernels.attention._trellis_kv._nvidia import backend as _trellis_kv_nv_backend
 from piper_kernels.attention._trellis_kv._nvidia import tuning as _trellis_kv_nv_tuning
 from piper_kernels.attention._trellis_kv.contracts import AttentionInputs
 
-select_execution_plan = _piper_dispatch.select_execution_plan
-default_execution_plan = _piper_dispatch.default_execution_plan
-
 _SM80 = AcceleratorTarget(backend="cuda", architecture="sm80")
 _SM86 = AcceleratorTarget(backend="cuda", architecture="sm86")
 _SM89 = AcceleratorTarget(backend="cuda", architecture="sm89")
 _SM120 = AcceleratorTarget(backend="cuda", architecture="sm120")
 _SM121 = AcceleratorTarget(backend="cuda", architecture="sm121")
-
-
-def _select(
-    target: AcceleratorTarget,
-    *,
-    head_dim: int = 128,
-    is_causal: bool = False,
-    quantized_query: bool = False,
-    window_mode=None,
-) -> PiperAttentionExecutionPlan:
-    return select_execution_plan(
-        target,
-        head_dim=head_dim,
-        is_causal=is_causal,
-        quantized_query=quantized_query,
-        window_mode=window_mode,
-    )
-
-
-@pytest.mark.parametrize("target", [_SM80, _SM86, _SM89, _SM120, _SM121])
-@pytest.mark.parametrize("head_dim", [64, 128])
-@pytest.mark.parametrize("is_causal", [False, True])
-def test_execution_plan_is_sequence_length_invariant(
-    target: AcceleratorTarget,
-    head_dim: int,
-    is_causal: bool,
-) -> None:
-    plans = [
-        default_execution_plan(
-            torch.empty((1, 8, sequence, head_dim), device="meta"), is_causal, target=target
-        )
-        for sequence in (1, 65, 1024, 8192, 131073)
-    ]
-    assert all(plan == plans[0] for plan in plans)
-
-
-def test_execution_plan_serializes_all_launch_choices() -> None:
-    plan = replace(
-        _select(_SM120, is_causal=False),
-        block_m=128,
-        max_registers=232,
-        fuse_query_quantization=True,
-    )
-    serialized = plan.as_dict()
-    expected_keys = {field_info.name for field_info in fields(PiperAttentionExecutionPlan)}
-    assert set(serialized) == expected_keys
-    for key in expected_keys:
-        assert serialized[key] == getattr(plan, key)
-
-
-@pytest.mark.parametrize(
-    "changes",
-    [
-        {"block_m": 16},
-        {"max_registers": 32},
-        {"max_registers": 256},
-        {"max_registers": True},
-        {"output_ctas_per_sm": -1},
-        {"output_ctas_per_sm": True},
-    ],
-)
-def test_execution_plan_rejects_invalid_launch_choices(
-    changes: dict[str, object],
-) -> None:
-    with pytest.raises(ValueError, match="must be"):
-        replace(_select(_SM120), **changes)
 
 
 def test_trellis_kv_nvidia_encoder_l2_budget_monotonic() -> None:

@@ -10,9 +10,15 @@ import torch
 from _accelerators import rdna4_available, sparse_piper_native_available
 
 from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels.attention._projected.convrot.int8_sparse_piper.contracts import (
+    SparseProjectionInputs,
+)
 from piper_kernels.attention._sparse_piper import contracts
 from piper_kernels.attention._sparse_piper._nvidia import tuning as nv_tuning
 from scripts.autotune import engine
+from scripts.autotune.convrot_int8_sparse_piper import _harness as sparse_proj_harness
+from scripts.autotune.convrot_int8_sparse_piper import amd as amd_sparse_proj_stages
+from scripts.autotune.convrot_int8_sparse_piper import nvidia as nv_sparse_proj_stages
 from scripts.autotune.sparse_piper import _harness as sp_harness
 from scripts.autotune.sparse_piper import amd as amd_stages
 from scripts.autotune.sparse_piper import nvidia as nv_stages
@@ -261,3 +267,56 @@ def test_sparse_piper_autotune_live_gpu_harness_and_spill_probes() -> None:
         assert spill_bytes >= 0
         if rdna4_available() and stage_defn.stage_id == "sparse_piper.attention":
             assert spill_bytes == 0
+
+
+def test_convrot_int8_sparse_piper_autotune_stages_and_distinct_plans(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify every active sparse ConvRot projection candidate produces a distinct plan on CPU."""
+    cpu = torch.device("cpu")
+    targets = (
+        (
+            AcceleratorTarget("cuda", "sm89"),
+            (nv_sparse_proj_stages.QUERY, nv_sparse_proj_stages.KEY, nv_sparse_proj_stages.VALUE),
+        ),
+        (
+            AcceleratorTarget("cuda", "sm120"),
+            (nv_sparse_proj_stages.QUERY, nv_sparse_proj_stages.KEY, nv_sparse_proj_stages.VALUE),
+        ),
+        (
+            AcceleratorTarget("hip", "gfx1201"),
+            (
+                amd_sparse_proj_stages.QUERY,
+                amd_sparse_proj_stages.KEY,
+                amd_sparse_proj_stages.VALUE,
+            ),
+        ),
+    )
+
+    for target, stages in targets:
+        captured: list[Any] = []
+
+        def _capture_run(
+            fix: sparse_proj_harness.ProjectionFixture,
+            backend: Any,
+            *,
+            target: AcceleratorTarget,
+            _out: list[Any] = captured,
+        ) -> torch.Tensor:
+            spec = fix.spec
+            inputs = SparseProjectionInputs(
+                operation=spec.operation,
+                head_dim=spec.head_dim,
+                input_features=spec.input_features,
+                heads=spec.heads,
+                rotary_dim=spec.rotary_dim,
+                operands_aligned=True,
+                value_format=spec.value_format,
+            )
+            _out.append(backend.plan_projection(target, inputs))
+            return fix.primary_output
+
+        monkeypatch.setattr(sparse_proj_harness, "run_projection_fixture", _capture_run)
+
+        for stage_defn in stages:
+            assert_stage_distinguishes_all_candidates(stage_defn, target, captured, device=cpu)

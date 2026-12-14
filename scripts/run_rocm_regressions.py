@@ -16,7 +16,7 @@ sys.path.insert(0, str(_ROOT / "src"))
 
 _SUITE = (
     "tests/attention/piper_attention/test_amd.py",
-    "tests/attention/piper_attention/test_trellis_kv.py",
+    "tests/attention/trellis_kv/test_trellis_kv.py",
     "tests/attention/test_gqa.py",
     "tests/attention/test_prepare_attention_qkv.py",
     "tests/attention/test_projected_attention.py",
@@ -25,10 +25,10 @@ _SUITE = (
     "tests/cache",
     "tests/conv3d",
     "tests/linear/convrot/int8/test_amd.py",
-    "tests/linear/convrot/int8/test_amd_residual.py",
+    "tests/linear/convrot/int8/test_residual.py",
     "tests/linear/convrot/int8/test_paired_projection.py",
     "tests/linear/convrot/int8/test_splitk.py",
-    "tests/linear/convrot/int8/test_static_input.py",
+    "tests/linear/convrot/int8/test_generic.py",
     "tests/linear/convrot/trellis/test_trellis_linear.py",
     "tests/linear/test_multi_projections.py",
     "tests/moe/test_moe.py",
@@ -41,12 +41,11 @@ _SUITE = (
     "tests/attention/sparse_piper_attention/test_dispatch.py",
     "tests/attention/sparse_piper_attention/test_amd_attention.py",
     "tests/attention/convrot_int8_sparse_piper/test_amd.py",
-    "tests/attention/convrot_int8_sparse_piper/test_residual_add.py",
+    "tests/attention/convrot_int8_sparse_piper/test_output.py",
     "tests/attention/convrot_int8_piper/test_query.py",
     "tests/attention/convrot_int8_piper/test_context.py",
     "tests/attention/convrot_int8_piper/test_amd.py",
     "tests/attention/convrot_int8_piper/test_output.py",
-    "tests/attention/convrot_int8_piper/test_residual_add.py",
 )
 
 

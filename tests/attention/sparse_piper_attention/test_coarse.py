@@ -1,12 +1,15 @@
-"""Policy-independent Sparse Piper coarse-attention residual tests."""
+"""Policy-independent Sparse Piper coarse-attention residual and portable reference tests."""
 
 import pytest
 import torch
 
 from piper_kernels.attention import SparsePiperAttention, sparse_piper_coarse_residual
+from piper_kernels.attention._sparse_piper import _budget, _routing, contracts
 from piper_kernels.attention._sparse_piper.reference import (
     coarse_attention_residual,
     mean_pool_block_values,
+    reference_exact_sparse_attention,
+    reference_sparse_piper_attention,
 )
 
 
@@ -657,3 +660,98 @@ def test_sparse_piper_coarse_residual_empty_batch_returns_empty_output(
     out = sparse_piper_coarse_residual(q, k, v, gate, routing="mean", coarse_scale=0.5)
     assert out.shape == q.shape
     assert out.dtype is q.dtype
+
+
+# --- Portable Sparse Piper reference tests ---
+
+
+def _reference_inputs() -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    _routing.PackedRoutes,
+]:
+    generator = torch.Generator().manual_seed(55)
+    shape = (1, 3 * 64, 2, 128)
+    query = torch.randn(shape, dtype=torch.bfloat16, generator=generator)
+    key = torch.randn(shape, dtype=torch.bfloat16, generator=generator)
+    value = torch.randn(shape, dtype=torch.bfloat16, generator=generator)
+    layout = _budget._resolve_route_layout(
+        _budget._normalize_head_keep_ratios((0.5, 1.0)),
+        2,
+        torch.device("cpu"),
+    )
+    sparse_key = key[:, :128]
+    routes = _routing.packed_routes_from_sequences(
+        query.transpose(1, 2),
+        sparse_key.transpose(1, 2),
+        layout,
+        contracts.MINMAX_ROUTING,
+    )
+    return query, key, value, routes
+
+
+def test_quantized_reference_stays_within_the_selected_exact_quality_gate() -> None:
+    query, key, value, routes = _reference_inputs()
+
+    actual = reference_sparse_piper_attention(
+        query,
+        key,
+        value,
+        routes,
+        sparse_key_blocks=2,
+        scale=128**-0.5,
+    )
+    exact = reference_exact_sparse_attention(
+        query,
+        key,
+        value,
+        routes,
+        sparse_key_blocks=2,
+        scale=128**-0.5,
+    )
+
+    relative_l2 = (actual.float() - exact.float()).norm() / exact.float().norm()
+    assert relative_l2 < 0.025
+
+
+def test_quantized_reference_restores_constant_value_exactly() -> None:
+    query, key, value, routes = _reference_inputs()
+    value_row = value[:, :1]
+    value = value_row.expand_as(value).contiguous()
+
+    actual = reference_sparse_piper_attention(
+        query,
+        key,
+        value,
+        routes,
+        sparse_key_blocks=2,
+        scale=128**-0.5,
+    )
+
+    torch.testing.assert_close(actual, value, atol=0, rtol=0)
+
+
+def test_quantized_reference_restores_large_constant_value() -> None:
+    layout = _budget._resolve_route_layout(
+        _budget._normalize_head_keep_ratios((1.0,)), 2, torch.device("cpu")
+    )
+    query = torch.zeros((1, 128, 1, 64), dtype=torch.bfloat16)
+    key = torch.zeros_like(query)
+    routes = _routing.packed_routes_from_sequences(
+        query.transpose(1, 2),
+        key.transpose(1, 2),
+        layout,
+        contracts.MINMAX_ROUTING,
+    )
+    for constant in (2.0**100, -(2.0**100)):
+        value = torch.full_like(query, constant)
+        actual = reference_sparse_piper_attention(
+            query,
+            key,
+            value,
+            routes,
+            sparse_key_blocks=2,
+            scale=64**-0.5,
+        )
+        torch.testing.assert_close(actual, value, atol=0, rtol=0)

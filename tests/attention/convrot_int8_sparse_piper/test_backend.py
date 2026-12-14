@@ -45,6 +45,7 @@ from piper_kernels.attention._projected.convrot.int8_sparse_piper._nvidia import
 from piper_kernels.attention._projected.convrot.int8_sparse_piper._nvidia import (
     tuning as nvidia_tuning,
 )
+from piper_kernels.ops._linear.convrot.int8 import reference as linear_reference
 
 _ = ops
 _MEAN_ROUTING = 1
@@ -898,3 +899,104 @@ def test_projection_rejects_invalid_bias_before_backend_selection(operation, inv
         bias = torch.empty_strided((384,), (2,), device="cpu")
     with pytest.raises(ValueError, match=r"bias|device|contiguous"):
         _call(operation, operands, bias=bias)
+
+
+def _linear_operations():
+    # Deliberately exposes no target, execution plan, or vendor kernel utilities.
+    def prepare(input, group_size, input_scale=None, *, out=None):  # noqa: A002
+        prepared = linear_reference.prepare_input(input, group_size, input_scale=input_scale)
+        if out is None:
+            return prepared
+        for destination, source in zip(out, prepared, strict=True):
+            destination.copy_(source)
+        return out
+
+    def project(qdata, scale, weight, weight_scale, bias, dtype, *, out):
+        result = linear_reference.linear_prepared(qdata, scale, weight, weight_scale, dtype, bias)
+        out.copy_(result)
+        return out
+
+    return SimpleNamespace(
+        prepare_input=Mock(side_effect=prepare),
+        linear_prepared=Mock(side_effect=project),
+    )
+
+
+def _int8_weight(rows, width, offset=0):
+    return (
+        ((torch.arange(rows * width).reshape(rows, width) + offset) % 7 - 3).to(torch.int8),
+        torch.full((rows, 1), 0.03),
+        torch.linspace(-0.1, 0.1, rows),
+    )
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_sparse_output_uses_operations_and_preserves_output_views(monkeypatch, dtype):
+    forbid_device_probes(monkeypatch, "sparse output projection probed hardware")
+    backend = _linear_operations()
+    sequence = 65
+    value = torch.linspace(-1, 1, 2 * sequence * 128).reshape(2, sequence, 128).to(dtype)
+    weight, scale, bias = _int8_weight(7, 128)
+    width = validation.projection_output.validate_output_projection(
+        weight,
+        scale,
+        bias,
+        16,
+        input_features=128,
+        device=value.device,
+        output_dtype=dtype,
+        name="fused sparse Piper output",
+    )
+    project, prepared = validation.projection_output.prepare_chunk_projector(
+        sequence,
+        64,
+        weight,
+        scale,
+        bias,
+        16,
+        backend=backend,
+    )
+    assert width == 7
+    backing = torch.full((2, sequence, 9), -999, dtype=dtype)
+    output = backing[..., 1:-1]
+    chunk = torch.empty(2, 64, 1, 128, dtype=dtype)
+    for start, rows in ((0, 64), (64, 1)):
+        chunk[:, :rows, 0].copy_(value[:, start : start + rows])
+        project(chunk, output, start, rows)
+    expected = linear_reference.linear(value, weight, scale, 16, bias)
+    torch.testing.assert_close(output, expected, rtol=0, atol=0)
+    assert torch.all(backing[..., 0] == -999)
+    assert torch.all(backing[..., -1] == -999)
+    assert backend.prepare_input.call_count == backend.linear_prepared.call_count == 4
+    for call in backend.prepare_input.call_args_list:
+        assert call.kwargs["out"][0].data_ptr() == prepared[0].data_ptr()
+        assert call.kwargs["out"][1].data_ptr() == prepared[1].data_ptr()
+
+
+def test_sparse_gate_uses_selected_projection_operation(monkeypatch):
+    forbid_device_probes(monkeypatch, "sparse gate projection probed hardware")
+    backend = _linear_operations()
+    value = torch.linspace(-1, 1, 2 * 5 * 16).reshape(2, 5, 16).to(torch.bfloat16)
+    qdata, scale = linear_reference.prepare_input(value, 16)
+    weight, weight_scale, bias = _int8_weight(128, 16)
+    assert validation.validate_optional_gate_projection(
+        qdata,
+        scale,
+        weight,
+        weight_scale,
+        bias,
+        batch=2,
+        sequence_length=5,
+        output_features=128,
+        device=qdata.device,
+    )
+    gate = dispatch._GateProjection(qdata, scale, weight, weight_scale, bias, backend)
+    output = torch.full((2, 3, 1, 128), -999, dtype=torch.bfloat16)
+    gate.project(output, 2, 2)
+    expected = linear_reference.linear_prepared(
+        qdata[:, 2:4], scale[:, 2:4], weight, weight_scale, torch.bfloat16, bias
+    )
+    torch.testing.assert_close(output[:, :2, 0], expected, rtol=0, atol=0)
+    assert torch.all(output[:, 2] == -999)
+    assert backend.prepare_input.call_count == 0
+    assert backend.linear_prepared.call_count == 2

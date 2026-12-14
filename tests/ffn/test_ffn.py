@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -19,7 +21,7 @@ from _accelerators import (
     sm80_plus_available,
 )
 from _compile_capture import AotTargetCapture, FunctionalTargetCapturePass, TargetCapturePass
-from _oracles import InputCastCounter
+from _oracles import InputCastCounter, apply_activation
 from _trellis_fixtures import make_trellis_2d
 from _triton_inspection import capture_triton_launches
 from torch._dynamo.testing import CompileCounterWithBackend
@@ -38,6 +40,7 @@ from piper_kernels.ops import (
     prepare_input,
 )
 from piper_kernels.ops._ffn.reference import apply_residual, dense_ffn_slice
+from piper_kernels.ops._linear.convrot.int8 import dispatch as int8_linear_dispatch
 from piper_kernels.ops._linear.convrot.int8 import reference as int8_reference
 from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor, QuantizedWeight
 from piper_kernels.weights.trellis import TrellisLayout
@@ -2117,3 +2120,212 @@ def test_chunked_noncontiguous_ffn_flattens_input_once_cpu() -> None:
     assert len(seen_gate_up_storages) == 4
     assert len({s.data_ptr() for s in seen_gate_up_storages}) == 1
     torch.testing.assert_close(out_prep_chunked, out_prep_ref, rtol=1e-5, atol=1e-5)
+
+
+@pytest.fixture
+def operations(monkeypatch):
+    # Deliberately exposes no target, execution plan, or vendor kernel utilities.
+    def prepare(
+        input,  # noqa: A002
+        group_size,
+        activation_fn=None,
+        input_scale=None,
+        *,
+        out=None,
+        up_first=False,
+        gate_bound=None,
+        up_bound=None,
+        gate_alpha=None,
+        up_bias=None,
+    ):
+        del gate_bound, up_bound, gate_alpha, up_bias
+        prepared = int8_reference.prepare_input(
+            apply_activation(input, activation_fn, up_first=up_first),
+            group_size,
+            input_scale=input_scale,
+        )
+        if out is None:
+            return prepared
+        for destination, source in zip(out, prepared, strict=True):
+            destination.copy_(source)
+        return out
+
+    def project(qdata, scale, weight, weight_scale, bias, dtype, *, out, second_projection=None):
+        result = int8_reference.linear_prepared(qdata, scale, weight, weight_scale, dtype, bias)
+        if second_projection is not None:
+            second_weight, second_scale, second_bias = second_projection
+            second = int8_reference.linear_prepared(
+                qdata, scale, second_weight, second_scale, dtype, second_bias
+            )
+            result = torch.cat((result, second), dim=-1)
+        out.copy_(result)
+        return out
+
+    backend = SimpleNamespace(
+        prepare_input=Mock(side_effect=prepare),
+        linear_prepared=Mock(side_effect=project),
+        supports_prepared_swiglu=Mock(return_value=False),
+    )
+    select = Mock(return_value=backend)
+    monkeypatch.setattr(int8_linear_dispatch, "require_linear_backend", select)
+    return backend, select
+
+
+def _weight(rows, width, offset=0):
+    return (
+        ((torch.arange(rows * width).reshape(rows, width) + offset) % 7 - 3).to(torch.int8),
+        torch.full((rows, 1), 0.03),
+        torch.linspace(-0.1, 0.1, rows),
+    )
+
+
+@pytest.mark.parametrize("chunk_rows", [1, 4, 16])
+@pytest.mark.parametrize("up_first", [False, True])
+def test_ffn_uses_operations_with_fused_gate_up_and_reused_buffers(
+    operations, chunk_rows, up_first
+):
+    backend, select = operations
+    value = torch.linspace(-1, 1, 160).reshape(2, 5, 16)
+    gate_up, down = _weight(64, 16), _weight(20, 32)
+    actual = torch.ops.piper_kernels.convrot_int8_ffn(
+        value,
+        *gate_up,
+        16,
+        *down,
+        16,
+        "swiglu",
+        chunk_rows,
+        None,
+        None,
+        up_first,
+    )
+    projected = int8_reference.linear(value, *gate_up[:2], 16, gate_up[2])
+    expected = int8_reference.linear(
+        projected, *down[:2], 16, down[2], activation_fn="swiglu", up_first=up_first
+    )
+    # Chunked and full-batch CPU arithmetic can differ by FP32 roundoff.
+    # Numerical agreement is approximate; dispatch and storage checks below stay exact.
+    torch.testing.assert_close(actual, expected, rtol=1e-6, atol=1e-8)
+    select.assert_called_once_with(value)
+    chunks = (10 + chunk_rows - 1) // chunk_rows
+    assert backend.prepare_input.call_count == backend.linear_prepared.call_count == 2 * chunks
+    preparations = backend.prepare_input.call_args_list
+    assert [call.kwargs.get("activation_fn") for call in preparations] == [None, "swiglu"] * chunks
+    assert [call.kwargs.get("up_first", False) for call in preparations[1::2]] == [
+        up_first
+    ] * chunks
+    assert len({call.kwargs["out"][0].data_ptr() for call in preparations}) == 1
+    assert len({call.kwargs["out"][1].data_ptr() for call in preparations}) == 1
+    for index, call in enumerate(backend.linear_prepared.call_args_list):
+        if index % 2 == 0:
+            assert call.args[2] is gate_up[0]
+            assert call.kwargs["out"].shape[-1] == 64
+        else:
+            assert call.args[2] is down[0]
+
+
+@pytest.mark.parametrize("chunk_rows", [1, 4, 16])
+@pytest.mark.parametrize("up_first", [False, True])
+def test_ffn_uses_fused_swiglu_operation_and_halves_projection_workspace(
+    operations, chunk_rows, up_first
+):
+    backend, select = operations
+    value = torch.linspace(-1, 1, 160).reshape(2, 5, 16)
+    gate_up, down = _weight(64, 16), _weight(20, 32)
+
+    def project_swiglu(
+        qdata,
+        scale,
+        weight,
+        weight_scale,
+        bias,
+        second_projection,
+        dtype,
+        *,
+        activation=None,
+        out,
+    ):
+        second_weight, second_scale, second_bias = second_projection
+        up_result = int8_reference.linear_prepared(qdata, scale, weight, weight_scale, dtype, bias)
+        gate_result = int8_reference.linear_prepared(
+            qdata, scale, second_weight, second_scale, dtype, second_bias
+        )
+        paired = torch.cat((gate_result, up_result), dim=-1)
+        act_fn = "swiglu" if activation is None else activation.activation_fn
+        out.copy_(apply_activation(paired, act_fn, dtype=dtype))
+        return out
+
+    backend.supports_prepared_swiglu = Mock(return_value=True)
+    backend.linear_prepared_swiglu = Mock(side_effect=project_swiglu)
+
+    actual = torch.ops.piper_kernels.convrot_int8_ffn(
+        value,
+        *gate_up,
+        16,
+        *down,
+        16,
+        "swiglu",
+        chunk_rows,
+        None,
+        None,
+        up_first,
+    )
+    projected = int8_reference.linear(value, *gate_up[:2], 16, gate_up[2])
+    expected = int8_reference.linear(
+        projected, *down[:2], 16, down[2], activation_fn="swiglu", up_first=up_first
+    )
+    torch.testing.assert_close(actual, expected, rtol=1e-6, atol=1e-8)
+    select.assert_called_once_with(value)
+    backend.supports_prepared_swiglu.assert_called_once()
+    chunks = (10 + chunk_rows - 1) // chunk_rows
+    assert backend.linear_prepared_swiglu.call_count == chunks
+    assert backend.linear_prepared.call_count == chunks
+    assert [call.kwargs.get("activation_fn") for call in backend.prepare_input.call_args_list] == [
+        None,
+        None,
+    ] * chunks
+    assert all(
+        call.kwargs["out"].shape[-1] == 32 for call in backend.linear_prepared_swiglu.call_args_list
+    )
+    assert all(call.args[2] is down[0] for call in backend.linear_prepared.call_args_list)
+
+
+def test_ffn_rejects_missing_backend_before_allocating_workspace(monkeypatch):
+    value = torch.ones(5, 16)
+    gate_up, down = _weight(64, 16), _weight(20, 32)
+    forbid_device_probes(monkeypatch, "CPU FFN probed GPU hardware")
+    allocate = Mock(side_effect=AssertionError("workspace allocated without a backend"))
+    monkeypatch.setattr(torch, "empty", allocate)
+    with pytest.raises(ValueError, match="optimized linear is unavailable"):
+        torch.ops.piper_kernels.convrot_int8_ffn(value, *gate_up, 16, *down, 16, "swiglu", 4)
+    allocate.assert_not_called()
+
+
+@pytest.mark.parametrize("chunk_rows", [1, 4, 16])
+def test_ffn_core_supports_one_source_gelu_topology(operations, chunk_rows):
+    backend, select = operations
+    value = torch.linspace(-1, 1, 160).reshape(2, 5, 16)
+    up, down = _weight(32, 16), _weight(20, 32)
+    actual = torch.ops.piper_kernels.convrot_int8_ffn(
+        value, *up, 16, *down, 16, "gelu_tanh", chunk_rows
+    )
+    projected = int8_reference.linear(value, *up[:2], 16, up[2])
+    expected = int8_reference.linear(
+        projected,
+        *down[:2],
+        16,
+        down[2],
+        activation_fn="gelu_tanh",
+    )
+    torch.testing.assert_close(actual, expected, rtol=1e-6, atol=1e-8)
+    select.assert_called_once_with(value)
+    chunks = (10 + chunk_rows - 1) // chunk_rows
+    assert backend.prepare_input.call_count == backend.linear_prepared.call_count == 2 * chunks
+    preparations = backend.prepare_input.call_args_list
+    assert [call.kwargs.get("activation_fn") for call in preparations] == [
+        None,
+        "gelu_tanh",
+    ] * chunks
+    assert all(
+        call.kwargs["out"].shape[-1] == 32 for call in backend.linear_prepared.call_args_list[::2]
+    )

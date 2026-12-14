@@ -1,25 +1,30 @@
-"""CPU tests for dense Piper Attention declarative tuning tables and backend plans."""
+"""CPU tests for dense Piper Attention tuning tables, backend plans, and execution plans."""
 
 from __future__ import annotations
 
 import sys
-from dataclasses import replace
+from dataclasses import fields, replace
 
 import pytest
+import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels.attention._piper import dispatch as _piper_dispatch
 from piper_kernels.attention._piper._amd import backend as amd_backend
 from piper_kernels.attention._piper._amd import tuning as amd_tuning
 from piper_kernels.attention._piper._nvidia import backend as nv_backend
 from piper_kernels.attention._piper._nvidia import tuning as nv_tuning
 from piper_kernels.attention._piper.contracts import (
     WINDOW_MODES,
+    PiperAttentionExecutionPlan,
     PiperAttentionInputs,
     WindowMode,
 )
 
 _NV_ARCHES = ("sm80", "sm86", "sm89", "sm120", "sm121")
 _AMD_ARCHES = ("gfx1200", "gfx1201")
+_NV_TARGETS = tuple(AcceleratorTarget(backend="cuda", architecture=arch) for arch in _NV_ARCHES)
+_SM120 = AcceleratorTarget(backend="cuda", architecture="sm120")
 
 
 @pytest.mark.parametrize("arch", _NV_ARCHES)
@@ -212,3 +217,69 @@ def test_pinned_backend_overrides_are_respected() -> None:
     )
     assert amd_plan.peel_boundary is False
     assert amd_plan.wgp_mode is False
+
+
+def _select_execution_plan(
+    target: AcceleratorTarget,
+    *,
+    head_dim: int = 128,
+    is_causal: bool = False,
+    quantized_query: bool = False,
+    window_mode: WindowMode | None = None,
+) -> PiperAttentionExecutionPlan:
+    return _piper_dispatch.select_execution_plan(
+        target,
+        head_dim=head_dim,
+        is_causal=is_causal,
+        quantized_query=quantized_query,
+        window_mode=window_mode,
+    )
+
+
+@pytest.mark.parametrize("target", list(_NV_TARGETS))
+@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize("is_causal", [False, True])
+def test_execution_plan_is_sequence_length_invariant(
+    target: AcceleratorTarget,
+    head_dim: int,
+    is_causal: bool,
+) -> None:
+    plans = [
+        _piper_dispatch.default_execution_plan(
+            torch.empty((1, 8, sequence, head_dim), device="meta"), is_causal, target=target
+        )
+        for sequence in (1, 65, 1024, 8192, 131073)
+    ]
+    assert all(plan == plans[0] for plan in plans)
+
+
+def test_execution_plan_serializes_all_launch_choices() -> None:
+    plan = replace(
+        _select_execution_plan(_SM120, is_causal=False),
+        block_m=128,
+        max_registers=232,
+        fuse_query_quantization=True,
+    )
+    serialized = plan.as_dict()
+    expected_keys = {field_info.name for field_info in fields(PiperAttentionExecutionPlan)}
+    assert set(serialized) == expected_keys
+    for key in expected_keys:
+        assert serialized[key] == getattr(plan, key)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"block_m": 16},
+        {"max_registers": 32},
+        {"max_registers": 256},
+        {"max_registers": True},
+        {"output_ctas_per_sm": -1},
+        {"output_ctas_per_sm": True},
+    ],
+)
+def test_execution_plan_rejects_invalid_launch_choices(
+    changes: dict[str, object],
+) -> None:
+    with pytest.raises(ValueError, match="must be"):
+        replace(_select_execution_plan(_SM120), **changes)
