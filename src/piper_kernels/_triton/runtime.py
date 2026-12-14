@@ -183,6 +183,8 @@ class GraphWorkspace:
         if counter_capacity < 1:
             raise ValueError(f"counter_capacity must be >= 1, got {counter_capacity}")
         raw_device = torch.device(device)
+        if not supports_device(raw_device):
+            raise ValueError(f"GraphWorkspace requires a supported GPU device, got {raw_device}")
         concrete_device, device_module = _resolve_concrete_device(raw_device)
         capturing_fn = (
             None
@@ -205,7 +207,7 @@ class GraphWorkspace:
 
     @property
     def device(self) -> torch.device:
-        """Concrete accelerator or host device owning this workspace."""
+        """Concrete supported GPU device owning this workspace."""
         return self._device
 
     @property

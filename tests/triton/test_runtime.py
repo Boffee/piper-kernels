@@ -184,23 +184,28 @@ def test_runtime_reexports_triton_free_device_sm_count() -> None:
 
 def _make_fake_counter_device(monkeypatch, *, base_dev_idx: int, zeros_hook=None):
     """Build a mock accelerator module backed by CPU tensors for deterministic pool tests."""
+    tls = threading.local()
     state = SimpleNamespace(
         current_dev=base_dev_idx,
         streams={base_dev_idx: 0},
         capturing=False,
         omit_stream_handle=False,
         zeros_calls=[],
+        arch=120,
     )
     real_zeros = torch.zeros
 
+    def current_dev() -> int:
+        return getattr(tls, "current_dev", state.current_dev)
+
     @contextmanager
     def guard(device):
-        prev = state.current_dev
-        state.current_dev = prev if device.index is None else int(device.index)
+        prev = current_dev()
+        tls.current_dev = prev if device.index is None else int(device.index)
         try:
             yield
         finally:
-            state.current_dev = prev
+            tls.current_dev = prev
 
     def fake_zeros(size, *, dtype=None, device=None, **kwargs):
         if zeros_hook is not None:
@@ -211,17 +216,22 @@ def _make_fake_counter_device(monkeypatch, *, base_dev_idx: int, zeros_hook=None
     def fake_current_stream(dev_idx=None):
         if state.omit_stream_handle:
             return SimpleNamespace()
-        resolved = state.current_dev if dev_idx is None else int(dev_idx)
+        resolved = current_dev() if dev_idx is None else int(dev_idx)
         return SimpleNamespace(cuda_stream=state.streams.get(resolved, 0))
 
     dev_mod = SimpleNamespace(
         device=guard,
-        current_device=lambda: state.current_dev,
+        current_device=current_dev,
         current_stream=fake_current_stream,
         is_current_stream_capturing=lambda: state.capturing,
     )
+    driver = SimpleNamespace(
+        get_active_torch_device=lambda: torch.device("cuda", current_dev()),
+        get_current_target=lambda: SimpleNamespace(backend="cuda", arch=state.arch),
+    )
     monkeypatch.setattr(torch, "get_device_module", lambda _device: dev_mod)
     monkeypatch.setattr(torch, "zeros", fake_zeros)
+    monkeypatch.setattr(triton.runtime, "driver", SimpleNamespace(active=driver))
     return state
 
 
@@ -338,6 +348,25 @@ def test_acquire_last_cta_counters_never_aliases_eager_ring_during_capture(monke
     no_handle_b = runtime.acquire_last_cta_counters(dev, 64)
     assert len(state.zeros_calls) == 6
     assert no_handle_a.untyped_storage().data_ptr() != no_handle_b.untyped_storage().data_ptr()
+
+
+def test_graph_workspace_rejects_cpu_meta_and_unsupported_devices_before_allocating(
+    monkeypatch, devices
+) -> None:
+    unexpected_zeros = Mock(side_effect=AssertionError("must not allocate on unsupported device"))
+    monkeypatch.setattr(torch, "zeros", unexpected_zeros)
+
+    for bad_device in ("cpu", torch.device("cpu"), "meta", torch.device("meta"), "xpu:0"):
+        with pytest.raises(ValueError, match="requires a supported GPU device"):
+            GraphWorkspace(bad_device)
+
+    # Device 0 in the `devices` fixture is unsupported SM60; device 1 is SM120.
+    with pytest.raises(ValueError, match="requires a supported GPU device"):
+        GraphWorkspace("cuda:0")
+    devices.targets[1] = SimpleNamespace(backend="hip", arch="gfx1100")
+    with pytest.raises(ValueError, match="requires a supported GPU device"):
+        GraphWorkspace("cuda:1")
+    unexpected_zeros.assert_not_called()
 
 
 def test_graph_workspace_provides_zero_memset_reentrant_capture_lane(monkeypatch) -> None:
@@ -477,8 +506,13 @@ def test_acquire_last_cta_counters_is_thread_safe_across_distinct_streams(monkey
         current_stream=lambda _dev_idx=None: SimpleNamespace(cuda_stream=getattr(tls, "sid", 0)),
         is_current_stream_capturing=lambda: False,
     )
+    driver = SimpleNamespace(
+        get_active_torch_device=lambda: torch.device("cuda", dev_idx),
+        get_current_target=lambda: SimpleNamespace(backend="cuda", arch=120),
+    )
     monkeypatch.setattr(torch, "get_device_module", lambda _device: dev_mod)
     monkeypatch.setattr(torch, "zeros", fake_zeros)
+    monkeypatch.setattr(triton.runtime, "driver", SimpleNamespace(active=driver))
     dev = torch.device("cuda", dev_idx)
 
     def worker(sid: int) -> tuple[int, set[int]]:
