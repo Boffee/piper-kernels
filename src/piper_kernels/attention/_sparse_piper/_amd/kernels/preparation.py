@@ -9,6 +9,7 @@ from __future__ import annotations
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
+from piper_kernels._triton.primitives import gluon_round_to_int8
 from piper_kernels.attention._kernels.piper._amd import quantization as amd_quantization
 
 
@@ -29,10 +30,10 @@ def _store_key_centers(
     if head_dim == 64:
         center_heads = gl.reshape(center, [2, 64])
         center_scale_0 = amd_quantization.compute_int8_scale(gl.max(gl.abs(center_heads), axis=1))
-        center_codes_0 = amd_quantization.round_to_int8(center_heads / center_scale_0[:, None])
+        center_codes_0 = gluon_round_to_int8(center_heads / center_scale_0[:, None], symmetric=True)
         residual = center_heads - center_codes_0.to(gl.float32) * center_scale_0[:, None]
         center_scale_1 = amd_quantization.compute_int8_scale(gl.max(gl.abs(residual), axis=1))
-        center_codes_1 = amd_quantization.round_to_int8(residual / center_scale_1[:, None])
+        center_codes_1 = gluon_round_to_int8(residual / center_scale_1[:, None], symmetric=True)
         center_layout: gl.constexpr = center_codes_0.type.layout
         center_head_offsets = gl.arange(0, 2, gl.SliceLayout(1, center_layout))
         feature_offsets = gl.arange(0, 64, gl.SliceLayout(0, center_layout))
@@ -64,10 +65,10 @@ def _store_key_centers(
             gl.store(key_center_scale_ptr + center_scale_offsets + 1, center_scale_1)
         return
     center_scale_0 = amd_quantization.compute_int8_scale(gl.max(gl.abs(center), axis=0))
-    center_codes_0 = amd_quantization.round_to_int8(center / center_scale_0)
+    center_codes_0 = gluon_round_to_int8(center / center_scale_0, symmetric=True)
     residual = center - center_codes_0.to(gl.float32) * center_scale_0
     center_scale_1 = amd_quantization.compute_int8_scale(gl.max(gl.abs(residual), axis=0))
-    center_codes_1 = amd_quantization.round_to_int8(residual / center_scale_1)
+    center_codes_1 = gluon_round_to_int8(residual / center_scale_1, symmetric=True)
     feature_offsets = gl.arange(0, 128, center_codes_0.type.layout)
     center_offsets = (batch_head_64 * storage_tiles_64 + tile_index_64) * 256 + feature_offsets
     gl.store(key_center_ptr + center_offsets, center_codes_0)
@@ -197,7 +198,8 @@ def sparse_piper_prepare_key_amd_kernel(
             gl.max(gl.max(gl.abs(centered_heads), axis=2), axis=0)
         )
         key_codes = gl.reshape(
-            amd_quantization.round_to_int8(centered_heads / key_scale[None, :, None]), [64, 128]
+            gluon_round_to_int8(centered_heads / key_scale[None, :, None], symmetric=True),
+            [64, 128],
         )
         amd_quantization.store_head_major_vec(
             key_int8_ptr,
@@ -226,7 +228,7 @@ def sparse_piper_prepare_key_amd_kernel(
         key_scale = amd_quantization.compute_int8_scale(
             gl.max(gl.max(gl.abs(centered), axis=1), axis=0)
         )
-        key_codes = amd_quantization.round_to_int8(centered / key_scale)
+        key_codes = gluon_round_to_int8(centered / key_scale, symmetric=True)
         amd_quantization.store_head_major_vec(
             key_int8_ptr,
             key_codes,
@@ -323,7 +325,8 @@ def sparse_piper_prepare_value_amd_kernel(
             residual_scale, mean_magnitude * amd_quantization.GL_VALUE_MEAN_SCALE_FLOOR
         )
         value_codes = gl.reshape(
-            amd_quantization.round_to_int8(centered_heads / value_scale[None, :, None]), [64, 128]
+            gluon_round_to_int8(centered_heads / value_scale[None, :, None], symmetric=True),
+            [64, 128],
         )
         scale_head_offsets = gl.arange(0, 2, value_scale.type.layout)
         value_scale_offsets = (
@@ -348,7 +351,7 @@ def sparse_piper_prepare_value_amd_kernel(
         value_scale = gl.maximum(
             residual_scale, mean_magnitude * amd_quantization.GL_VALUE_MEAN_SCALE_FLOOR
         )
-        value_codes = amd_quantization.round_to_int8(centered / value_scale)
+        value_codes = gluon_round_to_int8(centered / value_scale, symmetric=True)
         gl.store(
             value_scale_ptr + batch_head_64 * storage_tiles_64 + tile_index_64,
             value_scale * amd_quantization.GL_P_UINT8_RANGE,

@@ -14,9 +14,9 @@ from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
 from piper_kernels._triton.amd_compiler_workarounds import LDS_ONLY_FENCE_ATTRS
+from piper_kernels._triton.primitives import gluon_round_to_int8
 from piper_kernels._triton.runtime import device_context
 from piper_kernels.attention._kernels._grid import select_block_grid
-from piper_kernels.attention._kernels.piper.gluon import round_to_int8
 from piper_kernels.attention._kernels.qk_quantization.int8.sage._rotation import (
     SIGNED_HADAMARD_MASK,
 )
@@ -536,7 +536,9 @@ def piper_prepare_query_amd_kernel(
             mask_block_lengths=False,
             two_heads=True,
         )
-        query_codes = gl.reshape(round_to_int8(grouped / raw_scale[:, None, :, None]), [64, 128])
+        query_codes = gl.reshape(
+            gluon_round_to_int8(grouped / raw_scale[:, None, :, None], symmetric=True), [64, 128]
+        )
         scale_offsets = (batch_head_64 + head_offsets[None, :].to(gl.int64)) * (
             storage_tiles_64 * 2
         ) + (tile_index_64 * 2 + group_offsets[:, None])
@@ -563,7 +565,9 @@ def piper_prepare_query_amd_kernel(
             mask_block_lengths=False,
             two_heads=False,
         )
-        query_codes = gl.reshape(round_to_int8(grouped / raw_scale[:, None, None]), [64, 128])
+        query_codes = gl.reshape(
+            gluon_round_to_int8(grouped / raw_scale[:, None, None], symmetric=True), [64, 128]
+        )
         scale_offsets = batch_head_64 * (storage_tiles_64 * 2) + (tile_index_64 * 2 + group_offsets)
         gl.store(query_scale_ptr + scale_offsets, stored_scale)
 
@@ -788,7 +792,10 @@ def _quantize_key_k1024_tile(
     if head_dim == 64:
         rotated_heads = gl.reshape(rotated, [64, 2, 64])
         key_scale = compute_int8_scale(gl.max(gl.max(gl.abs(rotated_heads), axis=2), axis=0))
-        key_codes = gl.reshape(round_to_int8(rotated_heads / key_scale[None, :, None]), [64, 128])
+        key_codes = gl.reshape(
+            gluon_round_to_int8(rotated_heads / key_scale[None, :, None], symmetric=True),
+            [64, 128],
+        )
         scale_heads = gl.arange(0, 2, key_scale.type.layout)
         scale_offsets = scale_base + (head_base + scale_heads).to(gl.int64) * stride_sh.to(gl.int64)
         if tile_64 < scale_groups.to(gl.int64):
@@ -802,7 +809,7 @@ def _quantize_key_k1024_tile(
                 gl.store(scale_ptr + scale_offsets, key_scale)
     else:
         key_scale = compute_int8_scale(gl.max(gl.max(gl.abs(rotated), axis=1), axis=0))
-        key_codes = round_to_int8(rotated / key_scale)
+        key_codes = gluon_round_to_int8(rotated / key_scale, symmetric=True)
         scale_offset = scale_base + head_base.to(gl.int64) * stride_sh.to(gl.int64)
         if tile_64 < scale_groups.to(gl.int64):
             gl.store(scale_ptr + scale_offset, key_scale)
@@ -950,7 +957,9 @@ def _quantize_value_k1024_tile(
         residual_scale = compute_int8_scale(gl.max(gl.abs(centered_heads), axis=2))
         floor_local = gl.convert_layout(scale_floor, gl.SliceLayout(0, residual_scale.type.layout))
         value_scale = gl.maximum(residual_scale, floor_local[None, :])
-        value_codes = gl.reshape(round_to_int8(centered_heads / value_scale[:, :, None]), [64, 128])
+        value_codes = gl.reshape(
+            gluon_round_to_int8(centered_heads / value_scale[:, :, None], symmetric=True), [64, 128]
+        )
         scale_layout: gl.constexpr = value_scale.type.layout
         meta_rows = gl.arange(0, 64, gl.SliceLayout(1, scale_layout))
         scale_heads = gl.arange(0, 2, gl.SliceLayout(0, scale_layout))
@@ -977,7 +986,7 @@ def _quantize_value_k1024_tile(
     else:
         residual_scale = compute_int8_scale(gl.max(gl.abs(centered), axis=1))
         value_scale = gl.maximum(residual_scale, scale_floor)
-        value_codes = round_to_int8(centered / value_scale[:, None])
+        value_codes = gluon_round_to_int8(centered / value_scale[:, None], symmetric=True)
         meta_rows = gl.arange(0, 64, value_scale.type.layout)
         out_rows = tile_64 * GL_TILE_ROWS + meta_rows
         scale_offsets = meta_base + head_base.to(gl.int64) * stride_mh.to(gl.int64) + meta_rows

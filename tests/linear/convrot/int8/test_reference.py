@@ -47,7 +47,6 @@ def test_int8_normalization_avoids_bfloat16_double_rounding(device) -> None:
             2,
             block_size=128,
             reciprocal_scale=torch.version.hip is not None,
-            accelerator_backend="hip" if torch.version.hip is not None else "cuda",
         )
         assert torch.equal(output, expected)
         torch.testing.assert_close(output_scale, scale)

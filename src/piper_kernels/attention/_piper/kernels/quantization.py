@@ -27,6 +27,7 @@ Numerical boundaries:
 import triton
 import triton.language as tl
 
+from piper_kernels._triton.primitives import round_to_int8
 from piper_kernels.attention._kernels.qk_quantization.int8.sage import (
     triton as qk_quantization,
 )
@@ -50,7 +51,7 @@ def quantize_value_rows(value, scale_floor=None):
     value_scale = tl.max(tl.abs(value), axis=1) / _INT8_RANGE + _SCALE_EPSILON
     if scale_floor is not None:
         value_scale = tl.maximum(value_scale, scale_floor)
-    return qk_quantization.round_to_int8(value / value_scale[:, None]), value_scale
+    return round_to_int8(value / value_scale[:, None], symmetric=tl.constexpr(True)), value_scale
 
 
 @triton.jit
@@ -110,7 +111,7 @@ def _quantize_key_k1024_body(
         if grouped_qk:
             maximum = tl.max(tl.max(tl.abs(rotated), axis=1), axis=0)
             tile_scale = maximum / _INT8_RANGE + _SCALE_EPSILON
-            quantized = qk_quantization.round_to_int8(rotated / tile_scale)
+            quantized = round_to_int8(rotated / tile_scale, symmetric=tl.constexpr(True))
             tl.store(scale_base + tile, tile_scale, mask=tile < scale_groups)
         else:
             grouped = tl.reshape(rotated, (8, 4, 2, head_dim))
@@ -120,7 +121,7 @@ def _quantize_key_k1024_body(
                 tl.broadcast_to(thread_scale[None, :, None], (8, 4, 2)),
                 (_TL_BLOCK_N,),
             )
-            quantized = qk_quantization.round_to_int8(rotated / row_scales[:, None])
+            quantized = round_to_int8(rotated / row_scales[:, None], symmetric=tl.constexpr(True))
             tl.store(scale_base + rows, row_scales, mask=rows < scale_groups)
         tl.store(
             out_base + rows[:, None] * stride_on + offsets_d[None, :],

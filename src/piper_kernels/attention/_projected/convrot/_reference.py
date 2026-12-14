@@ -7,13 +7,9 @@ import torch
 _INT8_MAX = 127.0
 
 
-def round_half_away_to_int8(values: torch.Tensor) -> torch.Tensor:
-    """Round floating-point values half-away-from-zero and clamp to symmetric INT8."""
-    return (
-        torch.trunc(values + 0.5 * torch.where(values >= 0, 1.0, -1.0))
-        .clamp(-_INT8_MAX, _INT8_MAX)
-        .to(torch.int8)
-    )
+def round_symmetric_int8(values: torch.Tensor) -> torch.Tensor:
+    """Round floating-point values to nearest-even and clamp to symmetric INT8."""
+    return values.round().clamp(-_INT8_MAX, _INT8_MAX).to(torch.int8)
 
 
 def reference_convrot_linear(
@@ -69,5 +65,5 @@ def reference_qk_rmsnorm_rope(
 __all__ = [
     "reference_convrot_linear",
     "reference_qk_rmsnorm_rope",
-    "round_half_away_to_int8",
+    "round_symmetric_int8",
 ]

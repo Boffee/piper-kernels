@@ -258,13 +258,12 @@ def _store_quant_chunk_warp32(
     rot,
     scale,
     block_size: tl.constexpr,
-    accelerator_backend: tl.constexpr,
 ):
     """Quantize one rotated ``block_size`` chunk to INT8 and store to ``q_row_ptr``."""
     k_idx = chunk_idx * block_size + tl.arange(0, block_size)
     tl.store(
         q_row_ptr + k_idx,
-        round_to_int8(normalize_for_int8(rot, scale), accelerator_backend),
+        round_to_int8(normalize_for_int8(rot, scale)),
         mask=k_idx < hidden_size,
     )
 
@@ -321,7 +320,6 @@ def _quant_chunks_warp32_rec(
         rot,
         scale,
         block_size=block_size,
-        accelerator_backend=accelerator_backend,
     )
     return scale
 
@@ -377,7 +375,6 @@ def convrot_quantize_row_warp32(
                 rot,
                 scale,
                 block_size=block_size,
-                accelerator_backend=accelerator_backend,
             )
         tl.store(scale_ptr + row, scale)
         return

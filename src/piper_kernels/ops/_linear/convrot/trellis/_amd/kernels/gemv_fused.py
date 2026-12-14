@@ -17,9 +17,9 @@ from __future__ import annotations
 
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
-from triton.language.extra import libdevice
 
 from piper_kernels._triton._amd.gluon_wave32 import gluon_wave32_basis
+from piper_kernels._triton.primitives import gluon_round_to_int8
 from piper_kernels.weights.trellis._amd.b64 import (
     decode_lds_half,
     load_b64_evict,
@@ -162,13 +162,8 @@ def _load8_as_f32(x_ptr, base_elem):
 
 @gluon.jit
 def _quant_i8_byte(v, x_scale):
-    """Quantize one FP32 value with HIP ``rint`` semantics into a low-byte uint32."""
-    return (
-        gl.clamp(libdevice.rint(v / x_scale), -128.0, 127.0)
-        .to(gl.int8)
-        .to(gl.uint8, bitcast=True)
-        .to(gl.uint32)
-    )
+    """Quantize one FP32 value to nearest-even INT8 into a low-byte uint32."""
+    return gluon_round_to_int8(v / x_scale).to(gl.uint8, bitcast=True).to(gl.uint32)
 
 
 @gluon.jit

@@ -111,7 +111,6 @@ def _launch_prepare_channelwise(
     input_scale: torch.Tensor,
     *,
     plan: PreparationPlan,
-    accelerator_backend: str,
     norm_stats: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int] | None = None,
 ) -> torch.Tensor:
     batch, channels, frames, height, width = input.shape
@@ -147,7 +146,6 @@ def _launch_prepare_channelwise(
             channels=channels,
             group_size=group_size,
             input_scale=input_scale,
-            accelerator_backend=accelerator_backend,
             block_m=plan.block_m,
             has_group_norm_silu=has_group_norm,
             affine_weight_ptr=norm_weight,
@@ -170,7 +168,6 @@ def prepare_input(
     input_scale: torch.Tensor,
     *,
     plan: PreparationPlan,
-    accelerator_backend: str,
 ) -> torch.Tensor:
     """Convert NCTHW activations to rotated, quantized NTHWC INT8 storage."""
     return _launch_prepare_channelwise(
@@ -178,7 +175,6 @@ def prepare_input(
         group_size,
         input_scale,
         plan=plan,
-        accelerator_backend=accelerator_backend,
     )
 
 
@@ -192,7 +188,6 @@ def prepare_group_norm_silu_input(
     input_scale: torch.Tensor,
     *,
     plan: PreparationPlan,
-    accelerator_backend: str,
 ) -> torch.Tensor:
     """Run framewise GroupNorm + SiLU fused with Hadamard rotation and INT8 quantization."""
     batch, channels, frames, height, width = input.shape
@@ -245,7 +240,6 @@ def prepare_group_norm_silu_input(
         group_size,
         input_scale,
         plan=plan,
-        accelerator_backend=accelerator_backend,
         norm_stats=(norm_weight, norm_bias, mean, rstd, norm_groups),
     )
 
@@ -373,7 +367,6 @@ def conv3d(
             group_size,
             operands.input_scale,
             plan=plan.preparation,
-            accelerator_backend=resolved.backend,
         )
     else:
         prepared = prepare_input(
@@ -381,7 +374,6 @@ def conv3d(
             group_size,
             operands.input_scale,
             plan=plan.preparation,
-            accelerator_backend=resolved.backend,
         )
     return conv3d_prepared(prepared, operands, execution_plan=plan)
 

@@ -30,6 +30,7 @@ from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 from triton.experimental.gluon.language.nvidia.ampere import async_copy, mma_v2
 
+from piper_kernels._triton.primitives import gluon_round_to_int8
 from piper_kernels.attention._kernels.piper._nvidia.fragments import (
     packed_float32_to_uint8,
     rescale_packed,
@@ -41,7 +42,6 @@ from piper_kernels.attention._kernels.piper.gluon import (
     conservative_value_log_scale_bound,
     fold_attention_sink_log2,
     max_propagate_nan,
-    round_to_int8,
 )
 from piper_kernels.attention._kernels.qk_quantization.int8.sage._rotation import (
     SIGNED_HADAMARD_MASK,
@@ -126,7 +126,7 @@ def _quantize_query_rows(values, softmax_scale, head_dim: gl.constexpr, final_la
     scale = gl.max(grouped_max, axis=1) / 127.0 + _GL_SCALE_EPSILON  # pyright: ignore[reportOperatorIssue]
     row_scale, _ = gl.broadcast(gl.expand_dims(scale, 1), grouped_max)
     row_scale = gl.convert_layout(gl.reshape(row_scale, [rows]), row_max.type.layout)
-    quantized = round_to_int8(values / row_scale[:, None])
+    quantized = gluon_round_to_int8(values / row_scale[:, None], symmetric=True)
     return quantized, row_scale * (softmax_scale * _GL_LOG2_E)
 
 

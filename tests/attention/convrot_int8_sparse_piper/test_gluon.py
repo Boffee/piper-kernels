@@ -384,15 +384,6 @@ _POINTER_TYPES = {
 }
 
 
-# Spill stores measured past the budget and accepted, keyed by architecture, operation,
-# and variant. SM80's instruction order spills masked Q's K loop when a bias replaces the
-# norm weight, a rare configuration that every tile reaches only with block lengths. K32
-# slices spill SM89's full-tile K mean-routing epilogue after the K loop; K64 slices
-# avoided it but spilled SM120's full tiles, and one slice width serves every target.
-_ACCEPTED_SPILL_STORES = {
-    (80, "query", "bias_without_norm"): 104,
-}
-
 _QK_COMPILE_VARIANTS = (
     "full_tiles",
     "full_tiles_mean_routing",
@@ -484,9 +475,7 @@ def test_gluon_kernels_compile_for_two_programs_per_sm(architecture, operation, 
     spill_stores = _compile_sparse_kernel(
         architecture, operation, variant, input_features=_INPUT_FEATURES, use_tma=False
     )
-    assert spill_stores <= _ACCEPTED_SPILL_STORES.get(
-        (architecture, operation, variant), PROJECTION_SPILL_STORE_BUDGET_BYTES
-    )
+    assert spill_stores <= PROJECTION_SPILL_STORE_BUDGET_BYTES
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="offline compiler coverage on Linux")

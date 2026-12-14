@@ -31,9 +31,6 @@ from piper_kernels._triton._nvidia import gluon_int8 as linear_gluon
 from piper_kernels._triton._nvidia.gluon_int8 import (
     _accumulate as _accumulate_tiles,
 )
-from piper_kernels.attention._kernels.piper.gluon import (
-    round_to_int8,  # noqa: F401 - re-exported for downstream fusion kernels
-)
 from piper_kernels.attention._kernels.qk_quantization.int8.sage._rotation import (
     SIGNED_HADAMARD_MASK,
 )

@@ -43,7 +43,6 @@ def conv3d_int8_prepare_channelwise_kernel(
     channels: tl.constexpr,
     group_size: tl.constexpr,
     input_scale,
-    accelerator_backend: tl.constexpr,
     block_m: tl.constexpr,
     has_group_norm_silu: tl.constexpr = False,
     affine_weight_ptr=None,
@@ -91,7 +90,7 @@ def conv3d_int8_prepare_channelwise_kernel(
     )
     values = tl.reshape(values, (block_m, channels))
     values = values * (group_size**-0.5)
-    quantized = int8_kernels._quantize_int8(values, tl.load(input_scale), accelerator_backend)
+    quantized = int8_kernels._quantize_int8(values, tl.load(input_scale))
     tl.store(
         output_ptr + token_offsets[:, None].to(tl.int64) * channels + channel_offsets[None, :],
         quantized,

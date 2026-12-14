@@ -20,7 +20,7 @@ from piper_kernels.attention._sparse_piper.contracts import MEAN_ROUTING
 from .._reference import (
     reference_convrot_linear,
     reference_qk_rmsnorm_rope,
-    round_half_away_to_int8,
+    round_symmetric_int8,
 )
 from .contracts import KeyOutput, QueryOutput, ValueOutput
 
@@ -153,7 +153,7 @@ def reference_project_query(  # noqa: PLR0913
         0.0,
     )
     query_codes = (
-        round_half_away_to_int8(grouped / raw_scale[..., None, None]).flatten(2, 3).contiguous()
+        round_symmetric_int8(grouped / raw_scale[..., None, None]).flatten(2, 3).contiguous()
     )
     return query_codes, stored_scale.contiguous(), query_summary.contiguous()
 
@@ -212,14 +212,14 @@ def reference_project_key(  # noqa: PLR0913
     centered = (rotated - center[:, :, :, None, :]).masked_fill(~valid_4d, 0.0)
     key_scale = centered.abs().amax(dim=(-1, -2)) / _INT8_MAX + _SCALE_EPS
     key_codes = (
-        round_half_away_to_int8(centered / key_scale[..., None, None]).flatten(2, 3).contiguous()
+        round_symmetric_int8(centered / key_scale[..., None, None]).flatten(2, 3).contiguous()
     )
 
     center_scale_0 = center.abs().amax(dim=-1) / _INT8_MAX + _SCALE_EPS
-    center_0 = round_half_away_to_int8(center / center_scale_0[..., None])
+    center_0 = round_symmetric_int8(center / center_scale_0[..., None])
     residual = center - center_0.float() * center_scale_0[..., None]
     center_scale_1 = residual.abs().amax(dim=-1) / _INT8_MAX + _SCALE_EPS
-    center_1 = round_half_away_to_int8(residual / center_scale_1[..., None])
+    center_1 = round_symmetric_int8(residual / center_scale_1[..., None])
     key_center = torch.stack((center_0, center_1), dim=-2).contiguous()
     key_center_scale = torch.stack((center_scale_0, center_scale_1), dim=-1).contiguous()
     return (
@@ -264,7 +264,7 @@ def reference_project_value(
         centered.abs().amax(dim=(-1, -2)) / _INT8_MAX + _SCALE_EPS,
         value_mean.float().abs().amax(dim=-1) * _VALUE_MEAN_SCALE_FLOOR,
     )
-    quantized = round_half_away_to_int8(centered / value_scale[..., None, None])
+    quantized = round_symmetric_int8(centered / value_scale[..., None, None])
     transposed = quantized.flatten(2, 3).permute(0, 1, 3, 2).contiguous()
     packed = pack_value_storage(transposed, value_format)
     return (

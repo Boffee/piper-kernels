@@ -301,13 +301,8 @@ def update_sparse_indexer_keys_reference_(  # noqa: PLR0912, PLR0915
                         scales = amax / 127.0
                         inv_scales = torch.where(amax > 0.0, 127.0 / amax, torch.zeros_like(amax))
                         scaled = vals * inv_scales.unsqueeze(-1)
-                        rounded = torch.where(
-                            scaled >= 0.0,
-                            torch.floor(scaled + 0.5),
-                            torch.ceil(scaled - 0.5),
-                        )
-                        cache.pooled_keys[b, ob:write_end] = rounded.clamp(-127.0, 127.0).to(
-                            torch.int8
+                        cache.pooled_keys[b, ob:write_end] = (
+                            scaled.round().clamp(-127.0, 127.0).to(torch.int8)
                         )
                         assert cache.key_scales is not None
                         cache.key_scales[b, ob:write_end] = scales

@@ -1132,7 +1132,6 @@ def test_trellis_kv_nvidia_quantize_convrot_groups_zero_spills(
             constexprs={
                 "NUM_HEADS_PAD": heads_pad,
                 "D": head_dim,
-                "ACCEL_BACKEND": "cuda",
                 "RECIP_SCALE": False,
                 "PDL_WAIT": pdl,
                 "PDL_LAUNCH_DEPENDENTS": pdl,
@@ -1172,7 +1171,6 @@ def test_trellis_kv_nvidia_quantize_convrot_stride64_zero_spills(
             constexprs={
                 "NUM_GROUPS_PAD": groups_pad,
                 "HAS_STATIC_SCALE": static_scale,
-                "ACCEL_BACKEND": "cuda",
                 "RECIP_SCALE": False,
                 "PDL_WAIT": pdl,
                 "PDL_LAUNCH_DEPENDENTS": pdl,

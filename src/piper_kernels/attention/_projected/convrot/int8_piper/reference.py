@@ -16,7 +16,7 @@ from piper_kernels.attention._kernels.qk_quantization.int8.sage.reference import
 from .._reference import (
     reference_convrot_linear,
     reference_qk_rmsnorm_rope,
-    round_half_away_to_int8,
+    round_symmetric_int8,
 )
 from .contracts import KeyOutput, QueryOutput, ValueOutput
 
@@ -42,18 +42,18 @@ def _quantize_qk_groups(
         if group_rows == 32:
             groups = padded.reshape(batch, heads, storage // 32, 4, 8, head_dim)
             scale = groups.abs().amax((-1, -3), keepdim=True) / 127.0 + _SCALE_EPSILON
-            codes = round_half_away_to_int8(groups / scale)
+            codes = round_symmetric_int8(groups / scale)
             row_scale = scale.expand(-1, -1, -1, 4, -1, 1).reshape(batch, heads, storage).clone()
             row_scale[:, :, sequence:] = 0.0
         else:
             groups = padded.reshape(batch, heads, storage // 64, 8, 4, 2, head_dim)
             scale = groups.abs().amax((-1, -2, -4), keepdim=True) / 127.0 + _SCALE_EPSILON
-            codes = round_half_away_to_int8(groups / scale)
+            codes = round_symmetric_int8(groups / scale)
             row_scale = scale.expand(-1, -1, -1, 8, -1, 2, 1).reshape(batch, heads, storage).clone()
         return codes.reshape_as(padded), (row_scale * scale_factor).float()
     groups = padded.reshape(batch, heads, storage // group_rows, group_rows, head_dim)
     scale = groups.abs().amax((-1, -2)) / 127.0 + _SCALE_EPSILON
-    codes = round_half_away_to_int8(groups / scale[..., None, None])
+    codes = round_symmetric_int8(groups / scale[..., None, None])
     if group_rows == 32:
         valid_groups = (sequence + group_rows - 1) // group_rows
         scale[:, :, valid_groups:] = 0.0
@@ -252,7 +252,7 @@ def reference_project_value(
     padded[:, :, :sequence] = centered
     residual_scale = padded.abs().amax(dim=-1) / 127.0 + _SCALE_EPSILON
     value_scale = torch.maximum(residual_scale, scale_floor)
-    codes_bhsd = round_half_away_to_int8(padded / value_scale[..., None])
+    codes_bhsd = round_symmetric_int8(padded / value_scale[..., None])
     codes = (
         _pack_amd_value_codes(codes_bhsd) if packed_amd else codes_bhsd.transpose(2, 3).contiguous()
     )

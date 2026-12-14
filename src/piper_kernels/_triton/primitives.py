@@ -10,7 +10,6 @@ import triton.language as tl
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 from triton.experimental.gluon.language import _core as gl_core
-from triton.language.extra import libdevice
 
 
 @triton.jit
@@ -117,12 +116,21 @@ def normalize_for_int8(values, scale):
     return values.to(tl.float32) / scale
 
 
+# Adding 1.5 * 2**23 (0x4B400000) to a value in [-128, 127] places the sum in the
+# unit-ULP FP32 binade [2**23, 2**24), so IEEE-754 fadd rounds to nearest-even and
+# the low 8 mantissa bits hold the exact two's-complement int8 code.
 @triton.jit
-def round_to_int8(scaled, accelerator_backend: tl.constexpr):
-    """Saturate and round once to nearest-even INT8 using the target's conversion."""
-    if accelerator_backend == "cuda":
-        return libdevice.float2int_rn(tl.clamp(scaled, -128.0, 127.0)).to(tl.int8)
-    return tl.clamp(libdevice.rint(scaled), -128.0, 127.0).to(tl.int8)
+def round_to_int8(scaled, symmetric: tl.constexpr = False):
+    """Round to nearest-even INT8 (``[-127, 127]`` if ``symmetric``, else ``[-128, 127]``)."""
+    clamped = tl.clamp(scaled, -127.0, 127.0) if symmetric else tl.clamp(scaled, -128.0, 127.0)
+    return (clamped + 12582912.0).to(tl.int32, bitcast=True).to(tl.int8)
+
+
+@gluon.jit
+def gluon_round_to_int8(scaled, symmetric: gl.constexpr = False):
+    """Round to nearest-even INT8 (``[-127, 127]`` if ``symmetric``, else ``[-128, 127]``)."""
+    clamped = gl.clamp(scaled, -127.0, 127.0) if symmetric else gl.clamp(scaled, -128.0, 127.0)
+    return (clamped + 12582912.0).to(gl.int32, bitcast=True).to(gl.int8)
 
 
 @gl_core.builtin
@@ -158,6 +166,7 @@ __all__ = [
     "gdc_wait",
     "gluon_gdc_launch_dependents",
     "gluon_gdc_wait",
+    "gluon_round_to_int8",
     "int8_scale_from_max",
     "normalize_for_int8",
     "round_to_int8",

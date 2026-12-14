@@ -25,6 +25,11 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels.attention`: unified INT8 Q/K/V, projected ConvRot epilogue, sparse-indexer
+  key/query, and Trellis KV query quantization onto Layer 0 hardware IEEE-754 round-to-nearest-even
+  (matching `torch.round()`) via `_triton/primitives.py` instead of hand-rolled half-away-from-zero
+  or floor rounding, reducing Gluon epilogue instruction counts and spill stores with zero public
+  API or storage changes.
 - `piper_kernels.weights`: unified `RowSlicePlan`, `ColSlicePlan`, and `ColSliceSlot` into
   `SlicePlan` and `SliceSpan` (`SlotSpan | StridedSlotSpan | GatherSlotSpan | None`) across
   `row_slice_plan`, `col_slice_plan`, and `slot_slice_plans` (#710).

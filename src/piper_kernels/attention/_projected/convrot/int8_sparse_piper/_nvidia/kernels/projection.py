@@ -18,6 +18,7 @@ from __future__ import annotations
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
+from piper_kernels._triton.primitives import gluon_round_to_int8
 from piper_kernels.attention._kernels.sparse_piper.layout import (
     QUERY_SCALE_ROWS,
     TILE_ROWS,
@@ -250,7 +251,7 @@ def int8_sparse_piper_project_query_nvidia_kernel(
         stored_scale = gl.where(group_valid, raw_scale * (softmax_scale * _GL_LOG2_E), 0.0)
     else:
         stored_scale = raw_scale * (softmax_scale * _GL_LOG2_E)
-    quantized = fragments.round_to_int8(smoothed / raw_scale[:, None, None])
+    quantized = gluon_round_to_int8(smoothed / raw_scale[:, None, None], symmetric=True)
 
     storage_rows = storage_tiles * _GL_TILE_ROWS
     storage_groups = storage_rows // _GL_QUERY_SCALE_ROWS
@@ -436,7 +437,7 @@ def int8_sparse_piper_project_key_nvidia_kernel(
     if mask_rows:
         centered = gl.where(tile_row_valid, centered, 0.0)
     key_scale = fragments.int8_scale(gl.max(gl.max(gl.abs(centered), axis=2), axis=1))
-    quantized = fragments.round_to_int8(centered / key_scale[:, None, None])
+    quantized = gluon_round_to_int8(centered / key_scale[:, None, None], symmetric=True)
 
     storage_rows = storage_tiles * _GL_TILE_ROWS
     fragments.store_rows(
@@ -456,10 +457,10 @@ def int8_sparse_piper_project_key_nvidia_kernel(
 
     # Encode and store the 2-term rotated midpoint after freeing the 128-reg tile buffer.
     center_scale_0 = fragments.int8_scale(gl.max(gl.abs(rotated_center), axis=1))
-    center_0 = fragments.round_to_int8(rotated_center / center_scale_0[:, None])
+    center_0 = gluon_round_to_int8(rotated_center / center_scale_0[:, None], symmetric=True)
     residual = rotated_center - center_0.to(gl.float32) * center_scale_0[:, None]
     center_scale_1 = fragments.int8_scale(gl.max(gl.abs(residual), axis=1))
-    center_1 = fragments.round_to_int8(residual / center_scale_1[:, None])
+    center_1 = gluon_round_to_int8(residual / center_scale_1[:, None], symmetric=True)
     _store_key_centers(
         key_center_ptr,
         key_center_scale_ptr,
@@ -544,7 +545,7 @@ def int8_sparse_piper_project_value_nvidia_kernel(
         residual_scale,
         mean_magnitude * _GL_VALUE_MEAN_SCALE_FLOOR,
     )
-    quantized = fragments.round_to_int8(centered / value_scale[:, None, None])
+    quantized = gluon_round_to_int8(centered / value_scale[:, None, None], symmetric=True)
 
     storage_rows = storage_tiles * _GL_TILE_ROWS
     fragments.store_value_codes(

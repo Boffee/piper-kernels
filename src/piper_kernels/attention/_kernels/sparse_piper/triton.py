@@ -8,6 +8,7 @@ from __future__ import annotations
 import triton
 import triton.language as tl
 
+from piper_kernels._triton.primitives import round_to_int8
 from piper_kernels.attention._kernels.piper.triton import pack_amd_wmma_token
 from piper_kernels.attention._kernels.qk_quantization.int8.sage import (
     triton as qk_quantization,
@@ -81,7 +82,9 @@ def quantize_value_tile(
         maximum / _V_INT8_RANGE + _SCALE_EPSILON,
         mean_magnitude * _VALUE_MEAN_SCALE_FLOOR,
     )
-    quantized = qk_quantization.round_to_int8(centered / value_scale[:, :, None, None])
+    quantized = round_to_int8(
+        centered / value_scale[:, :, None, None], symmetric=tl.constexpr(True)
+    )
     return (
         tl.reshape(quantized, (heads_per_program, block_m, head_dim)),
         value_scale * _P_UINT8_RANGE,

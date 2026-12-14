@@ -68,9 +68,9 @@ def _use_pdl(target: AcceleratorTarget) -> bool:
 
 
 @triton.jit
-def _quantize_int8(values, scale, accelerator_backend: tl.constexpr):
+def _quantize_int8(values, scale):
     """Apply terminal INT8 rounding after FP32 normalization."""
-    return round_to_int8(normalize_for_int8(values, scale), accelerator_backend)
+    return round_to_int8(normalize_for_int8(values, scale))
 
 
 @triton.jit
@@ -124,12 +124,11 @@ def _store_quantized_chunk(
     chunk_size: tl.constexpr,
     values,
     scale,
-    accelerator_backend: tl.constexpr,
 ):
     offsets = chunk_idx * chunk_size + tl.arange(0, chunk_size)
     tl.store(
         q_ptr + output_row_offset + offsets,
-        _quantize_int8(values, scale, accelerator_backend),
+        _quantize_int8(values, scale),
         mask=offsets < aligned_width,
     )
 
@@ -209,7 +208,6 @@ def _quant_activated_chunks_rec(
         chunk_size,
         rot,
         scale,
-        accelerator_backend,
     )
     return scale
 
@@ -302,7 +300,6 @@ def convrot_int8_rotate_quantize_rows_kernel(
                 chunk_size,
                 rot,
                 scale,
-                accelerator_backend,
             )
         tl.store(scale_ptr + row_i64, scale)
         return
@@ -354,7 +351,6 @@ def convrot_int8_quantize_rows_kernel(
     scale_ptr,
     row_width,
     block_size: tl.constexpr,
-    accelerator_backend: tl.constexpr,
     reciprocal_scale: tl.constexpr = False,
     static_scale_ptr=None,
 ):
@@ -371,7 +367,7 @@ def convrot_int8_quantize_rows_kernel(
         )
     else:
         scale = tl.load(static_scale_ptr)
-    quantized = _quantize_int8(values, scale, accelerator_backend)
+    quantized = _quantize_int8(values, scale)
     tl.store(q_ptr + row_offset + offsets, quantized, mask=mask)
     tl.store(scale_ptr + row_i64, scale)
 
@@ -439,7 +435,7 @@ def convrot_int8_rotate_quantize_split_k_kernel(
     out_offset = row * width_i64 + offsets.to(tl.int64)
     if has_static_scale:
         scale = tl.load(static_scale_ptr)
-        quantized = _quantize_int8(values, scale, accelerator_backend)
+        quantized = _quantize_int8(values, scale)
         tl.store(q_out_ptr + out_offset, quantized, mask=valid)
         if tile == 0:
             tl.store(scale_out_ptr + row, scale)
@@ -490,7 +486,7 @@ def convrot_int8_quantize_split_k_rows_kernel(
     valid = offsets < row_width
     elem_offset = row * width_i64 + offsets.to(tl.int64)
     values = tl.load(rot_ptr + elem_offset, mask=valid, other=0.0)
-    quantized = _quantize_int8(values, row_scale, accelerator_backend)
+    quantized = _quantize_int8(values, row_scale)
     tl.store(q_out_ptr + elem_offset, quantized, mask=valid)
 
 
@@ -580,7 +576,7 @@ def convrot_int8_rotate_quantize_streaming_rows_kernel(
         )
         offsets = chunk_start + chunk_offsets
         valid = offsets < aligned_width
-        quantized = _quantize_int8(values, row_scale, accelerator_backend)
+        quantized = _quantize_int8(values, row_scale)
         tl.store(q_out_ptr + out_row_offset + offsets.to(tl.int64), quantized, mask=valid)
 
 
@@ -857,7 +853,6 @@ def quantize_input(
             row_scales,
             k,
             block_size=max(128, triton.next_power_of_2(k)),
-            accelerator_backend=resolved.backend,
             reciprocal_scale=resolved.is_amd_hip,
             static_scale_ptr=input_scale,
             num_warps=num_warps,
@@ -1003,7 +998,7 @@ def _norm_rotate_quantize_tile(
     else:
         row_amax = tl.max(tl.abs(rotated), axis=0)
         scale = tl.maximum(int8_scale_from_max(row_amax, reciprocal_scale), 1e-30)
-    quantized = _quantize_int8(rotated, scale, accelerator_backend)
+    quantized = _quantize_int8(rotated, scale)
     tl.store(q_ptr + out_row_off + offs_i64, quantized, mask=mask)
     tl.store(scale_ptr + row, scale)
 
@@ -1140,7 +1135,7 @@ def _rms_norm_rotate_quantize_two_pass(
             use_warp32=use_warp32,
             accelerator_backend=accelerator_backend,
         )
-        quantized = _quantize_int8(rot, scale, accelerator_backend)
+        quantized = _quantize_int8(rot, scale)
         tl.store(q_ptr + out_row_off + offs_i64, quantized, mask=mask)
 
 
@@ -1233,7 +1228,7 @@ def _grouped_in_row_single_pass(
     else:
         row_amax = tl.max(tl.abs(rotated))
         scale = tl.maximum(int8_scale_from_max(row_amax, reciprocal_scale), 1e-30)
-    quantized = _quantize_int8(rotated, scale, accelerator_backend)
+    quantized = _quantize_int8(rotated, scale)
     tl.store(q_ptr + out_row_off + elem_off, quantized, mask=mask)
     tl.store(scale_ptr + row, scale)
 
@@ -1995,7 +1990,6 @@ def convrot_int8_requantize_update_rows_kernel(
     has_base: tl.constexpr,
     has_update: tl.constexpr,
     stochastic: tl.constexpr,
-    accelerator_backend: tl.constexpr,
     reciprocal_scale: tl.constexpr = False,
 ):
     row = tl.program_id(0)
@@ -2024,7 +2018,7 @@ def convrot_int8_requantize_update_rows_kernel(
         int8_scale_from_max(tl.max(tl.abs(values).to(tl.float32), axis=0), reciprocal_scale),
         1e-30,
     )
-    quantized = _quantize_int8(values, scale, accelerator_backend)
+    quantized = _quantize_int8(values, scale)
     if stochastic:
         stochastic_scaled = values.to(tl.float32) / scale
         logical_offsets = (row_i64 + start_row) * row_width + offsets_i64
@@ -2128,7 +2122,7 @@ def convrot_int8_merge_lora_tiles_kernel(
             )
         else:
             scale = tl.load(new_scale_ptr + rows, rows < rows_count, 1.0)
-        quantized = _quantize_int8(values, scale[:, None], accelerator_backend)
+        quantized = _quantize_int8(values, scale[:, None])
         if stochastic:
             quantized = stochastic_round_to_int(
                 values / scale[:, None],
@@ -2332,7 +2326,6 @@ def _requantize_update_(
             has_update=has_update,
             stochastic=rounding_seed is not None,
             reciprocal_scale=resolved.is_amd_hip,
-            accelerator_backend=resolved.backend,
             num_warps=8,
         )
 

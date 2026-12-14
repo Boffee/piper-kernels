@@ -13,9 +13,10 @@ from piper_kernels._triton.primitives import (
     f32_to_sortable_u32,
     gdc_launch_dependents,
     gdc_wait,
+    round_to_int8,
 )
 
-from ._bounds import _as_i64, _load_row_bounds, _round_symmetric_i8, _row_visibility_bounds
+from ._bounds import _as_i64, _load_row_bounds, _row_visibility_bounds
 
 _SORTABLE_ZERO_U32 = tl.constexpr(0x80000000)
 
@@ -62,7 +63,7 @@ def sparse_indexer_quantize_q_int8_kernel(
     x = tl.load(q_base + d_i64, mask=d_mask, other=0.0).to(tl.float32)
     amax = tl.max(tl.where(d_mask, tl.abs(x), 0.0), axis=0)
     inv_sc = tl.where(amax > 0.0, 127.0 / amax, 0.0)
-    x_i8 = _round_symmetric_i8(x * inv_sc)
+    x_i8 = round_to_int8(x * inv_sc, symmetric=True)
 
     out_base = q_i8_ptr + b_i64 * stride_qib + q_i64 * stride_qiq + h_i64 * stride_qih
     tl.store(out_base + d_i64, x_i8, mask=d_mask)
@@ -595,7 +596,7 @@ def sparse_indexer_score_hist_kernel(
         )
         amax = tl.max(tl.abs(q_f), axis=1)
         inv_sc = tl.where(amax > 0.0, 127.0 / amax, 0.0)
-        qt0 = _round_symmetric_i8(q_f * inv_sc[:, None])
+        qt0 = round_to_int8(q_f * inv_sc[:, None], symmetric=True)
     else:
         # Four BLOCK_D=64 chunks (128 < D <= 256): stream one FP32 chunk at a time for amax
         # then quantize into four compact INT8 register tiles (zero spills across all targets).
@@ -610,24 +611,27 @@ def sparse_indexer_score_hist_kernel(
         )
         amax = tl.maximum(amax, tl.max(tl.abs(qf3), axis=1))
         inv_sc = tl.where(amax > 0.0, 127.0 / amax, 0.0)
-        qt3 = _round_symmetric_i8(qf3 * inv_sc[:, None])
-        qt0 = _round_symmetric_i8(
+        qt3 = round_to_int8(qf3 * inv_sc[:, None], symmetric=True)
+        qt0 = round_to_int8(
             _load_q_chunk_f32(
                 q_p0, d_offs, h_mask, D_idx, OFFSET=0, EXACT_H=EXACT_H, EXACT_D=EXACT_D
             )
-            * inv_sc[:, None]
+            * inv_sc[:, None],
+            symmetric=True,
         )
-        qt1 = _round_symmetric_i8(
+        qt1 = round_to_int8(
             _load_q_chunk_f32(
                 q_p0, d_offs, h_mask, D_idx, OFFSET=BLOCK_D, EXACT_H=EXACT_H, EXACT_D=EXACT_D
             )
-            * inv_sc[:, None]
+            * inv_sc[:, None],
+            symmetric=True,
         )
-        qt2 = _round_symmetric_i8(
+        qt2 = round_to_int8(
             _load_q_chunk_f32(
                 q_p0, d_offs, h_mask, D_idx, OFFSET=2 * BLOCK_D, EXACT_H=EXACT_H, EXACT_D=EXACT_D
             )
-            * inv_sc[:, None]
+            * inv_sc[:, None],
+            symmetric=True,
         )
 
     q_sc = (amax / 127.0) * scale

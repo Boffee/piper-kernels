@@ -9,7 +9,9 @@ from __future__ import annotations
 import triton
 import triton.language as tl
 
-from ._bounds import _as_f32, _as_i64, _round_symmetric_i8
+from piper_kernels._triton.primitives import round_to_int8
+
+from ._bounds import _as_f32, _as_i64
 
 
 @triton.jit
@@ -107,7 +109,7 @@ def _compress_one_group(
         amax = tl.max(tl.where(d_mask, tl.abs(pooled), 0.0), axis=0)
         k_sc = amax / 127.0
         inv_sc = tl.where(amax > 0.0, 127.0 / amax, 0.0)
-        tl.store(out_base + d_i64, _round_symmetric_i8(pooled * inv_sc), mask=d_mask)
+        tl.store(out_base + d_i64, round_to_int8(pooled * inv_sc, symmetric=True), mask=d_mask)
         tl.store(key_scales_ptr + b_i64 * stride_ksb + _as_i64(dest_block), k_sc)
     else:
         tl.store(out_base + d_i64, pooled.to(pooled_k_ptr.dtype.element_ty), mask=d_mask)
