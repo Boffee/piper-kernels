@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from typing import Any
 
@@ -45,6 +45,13 @@ def capture_triton_launches() -> Iterator[list[str]]:
         yield names
     finally:
         triton.knobs.runtime.launch_enter_hook.remove(_on_launch)
+
+
+def record_triton_launches[T](fn: Callable[[], T]) -> tuple[T, list[str]]:
+    """Run ``fn()`` and return ``(result, launched_kernel_names)``."""
+    with capture_triton_launches() as launched:
+        result = fn()
+    return result, launched
 
 
 def compiled_artifact(
