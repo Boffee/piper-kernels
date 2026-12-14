@@ -1064,7 +1064,7 @@ def test_sm8x_layer_compiles_at_most_three_gemms_across_row_counts(k, n):
         assert reduce_compiled == 0
     else:
         assert splitk_compiled <= 1
-        assert reduce_compiled <= 1
+        assert reduce_compiled == 0
         assert unsplit_compiled + splitk_compiled <= 4
 
 

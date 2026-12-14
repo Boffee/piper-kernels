@@ -9,7 +9,7 @@ import triton
 import triton.language as tl
 
 from piper_kernels._residual.kernels import add_residual
-from piper_kernels._triton.primitives import splitk_tile_bounds
+from piper_kernels._triton.primitives import arrive_last_cta, splitk_tile_bounds
 
 INT8_SPLITK_REDUCE_BLOCK_N = 256
 
@@ -591,26 +591,40 @@ def int8_gemm_splitk_kernel(
     weight_ptr,
     second_weight_ptr,
     partial_ptr,
+    done_cnt_ptr,
+    input_scale_ptr,
+    weight_scale_ptr,
+    bias_ptr,
+    second_scale_ptr,
+    second_bias_ptr,
+    output_ptr,
     m,
     n,
     k,
     split_k,
+    output_row_stride,
     block_m: tl.constexpr,
     block_n: tl.constexpr,
     block_k: tl.constexpr,
+    has_bias: tl.constexpr,
     paired: tl.constexpr,
+    second_has_bias: tl.constexpr,
     aligned_nk: tl.constexpr,
+    explicit_bias_fma: tl.constexpr,
+    accelerator_backend: tl.constexpr,
     accumulator_seed: tl.constexpr = 0,
 ):
-    """Accumulate K-sliced INT32 partial sums across one or two paired weights."""
+    """Accumulate K-sliced INT32 partials and deterministically reduce on the last CTA."""
     pid_m = tl.program_id(0)
-    pid_n = tl.program_id(1)
+    pid_n_raw = tl.program_id(1)
     pid_k = tl.program_id(2)
     n_tiles = tl.cdiv(n, block_n)
-    second = pid_n >= n_tiles
+    total_n_tiles = n_tiles * (2 if paired else 1)
+    second = pid_n_raw >= n_tiles
+    pid_n = pid_n_raw % n_tiles if paired else pid_n_raw
     if paired:
-        pid_n %= n_tiles
         weight_ptr = tl.where(second, second_weight_ptr, weight_ptr)
+        weight_scale_ptr = tl.where(second, second_scale_ptr, weight_scale_ptr)
 
     offs_m = pid_m * block_m + tl.arange(0, block_m)
     offs_n = pid_n * block_n + tl.arange(0, block_n)
@@ -637,14 +651,57 @@ def int8_gemm_splitk_kernel(
 
     m_i64 = offs_m.to(tl.int64)
     n_i64 = offs_n.to(tl.int64)
+    tile_mask = (offs_m[:, None] < m) & (offs_n[None, :] < n)
     out_cols = tl.full((), n, tl.int64) * (2 if paired else 1)
     col_offs = n_i64 + (second.to(tl.int64) * n if paired else 0)
-    out_base = (pid_k.to(tl.int64) * m + m_i64[:, None]) * out_cols + col_offs[None, :]
+    tile_base = m_i64[:, None] * out_cols + col_offs[None, :]
+    split_stride = tl.full((), m, tl.int64) * out_cols
     tl.store(
-        partial_ptr + out_base,
+        partial_ptr + pid_k.to(tl.int64) * split_stride + tile_base,
         acc - accumulator_seed,
-        mask=(offs_m[:, None] < m) & (offs_n[None, :] < n),
+        mask=tile_mask,
+        cache_modifier=".cg",
     )
+
+    tile_id = pid_m * total_n_tiles + pid_n_raw
+    if arrive_last_cta(done_cnt_ptr + tile_id, split_k, accelerator_backend, reset_on_last=True):
+        total_acc = tl.zeros((block_m, block_n), tl.int32)
+        partial_tile_ptr = partial_ptr + tile_base
+        for _ in range(split_k):
+            total_acc += tl.load(partial_tile_ptr, mask=tile_mask, other=0, cache_modifier=".cg")
+            partial_tile_ptr += split_stride
+
+        input_scale = tl.load(input_scale_ptr + m_i64, mask=offs_m < m, other=0.0)
+        weight_scale = tl.load(weight_scale_ptr + n_i64, mask=offs_n < n, other=0.0)
+        row_scaled = total_acc.to(tl.float32) * input_scale[:, None]
+        result = _scale_and_add_bias(
+            row_scaled,
+            weight_scale,
+            bias_ptr,
+            second_bias_ptr,
+            offs_n,
+            second,
+            n,
+            block_n,
+            has_bias,
+            paired,
+            second_has_bias,
+            aligned_nk,
+            explicit_bias_fma,
+            True,
+        )
+        _store_tile(
+            output_ptr,
+            result,
+            offs_m,
+            offs_n,
+            m,
+            n,
+            output_row_stride,
+            second,
+            paired,
+            False,
+        )
 
 
 @triton.jit(do_not_specialize=["m", "split_k"])

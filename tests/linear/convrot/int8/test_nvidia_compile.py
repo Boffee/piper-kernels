@@ -1096,11 +1096,13 @@ def _compile_int8_matmul(
 
 
 def _splitk_attrs(out_features: int, in_features: int, *, paired: bool) -> tuple[dict, dict]:
-    matmul_divisible = [0, 1, 2, 3]
+    matmul_divisible = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
     if out_features % 16 == 0:
-        matmul_divisible.append(5)
+        matmul_divisible.append(12)
     if in_features % 16 == 0:
-        matmul_divisible.append(6)
+        matmul_divisible.append(13)
+    if (out_features * (2 if paired else 1)) % 16 == 0:
+        matmul_divisible.append(15)
     reduce_divisible = [0, 1, 2, 3, 4, 5, 6]
     if out_features % 16 == 0:
         reduce_divisible.append(8)
@@ -1144,6 +1146,11 @@ def _compile_nvidia_splitk_kernels(
     )
     if split_k <= 1:
         return {}
+    has_bias = bias_ty is not None
+    second_has_bias = paired and second_bias_ty is not None
+    second_bias_ptr = (
+        second_bias_ty if second_has_bias and second_bias_ty is not None else output_ty
+    )
     matmul_attrs, reduce_attrs = _splitk_attrs(out_features, in_features, paired=paired)
     matmul_compiled = compile_and_assert_zero_spills(
         ASTSource(
@@ -1153,30 +1160,37 @@ def _compile_nvidia_splitk_kernels(
                 "weight_ptr": "*i8",
                 "second_weight_ptr": "*i8",
                 "partial_ptr": "*i32",
+                "done_cnt_ptr": "*i32",
+                "input_scale_ptr": "*fp32",
+                "weight_scale_ptr": "*fp32",
+                "bias_ptr": output_ty if bias_ty is None else bias_ty,
+                "second_scale_ptr": "*fp32",
+                "second_bias_ptr": second_bias_ptr,
+                "output_ptr": output_ty,
                 "m": "i32",
                 "n": "i32",
                 "k": "i32",
                 "split_k": "i32",
+                "output_row_stride": "i32",
             },
             attrs=matmul_attrs,
             constexprs={
                 "block_m": plan.gemm_block_m,
                 "block_n": plan.gemm_block_n,
                 "block_k": plan.gemm_block_k,
+                "has_bias": has_bias,
                 "paired": paired,
+                "second_has_bias": second_has_bias,
                 "aligned_nk": (
                     out_features % plan.gemm_block_n == 0 and in_features % plan.gemm_block_k == 0
                 ),
+                "explicit_bias_fma": plan.gemm_explicit_bias_fma,
+                "accelerator_backend": "cuda",
                 "accumulator_seed": 0,
             },
         ),
         target,
         {"num_warps": plan.gemm_num_warps, "num_stages": plan.gemm_num_stages},
-    )
-    has_bias = bias_ty is not None
-    second_has_bias = paired and second_bias_ty is not None
-    second_bias_ptr = (
-        second_bias_ty if second_has_bias and second_bias_ty is not None else output_ty
     )
     reduce_compiled = compile_and_assert_zero_spills(
         ASTSource(
