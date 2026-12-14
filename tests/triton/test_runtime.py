@@ -13,6 +13,7 @@ import triton
 from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
 
 from piper_kernels._triton import runtime, targets
+from piper_kernels.ops import GraphWorkspace
 
 
 @pytest.fixture
@@ -339,52 +340,61 @@ def test_acquire_last_cta_counters_never_aliases_eager_ring_during_capture(monke
     assert no_handle_a.untyped_storage().data_ptr() != no_handle_b.untyped_storage().data_ptr()
 
 
-def test_last_cta_counter_pool_provides_zero_memset_capture_lane(monkeypatch) -> None:
+def test_graph_workspace_provides_zero_memset_reentrant_capture_lane(monkeypatch) -> None:
     dev_idx = 24
     state = _make_fake_counter_device(monkeypatch, base_dev_idx=dev_idx)
     dev = torch.device("cuda", dev_idx)
 
     for bad in (True, False, 1.5, "4"):
-        with pytest.raises(TypeError, match="capacity must be an integer"):
-            runtime.LastCtaCounterPool(dev, capacity=bad)  # type: ignore[arg-type]
-    with pytest.raises(ValueError, match="capacity must be >= 1"):
-        runtime.LastCtaCounterPool(dev, capacity=0)
+        with pytest.raises(TypeError, match="counter_capacity must be an integer"):
+            GraphWorkspace(dev, counter_capacity=bad)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="counter_capacity must be >= 1"):
+        GraphWorkspace(dev, counter_capacity=0)
 
-    # Creating a pool inside capture is rejected immediately.
+    # Creating a workspace inside capture is rejected immediately.
     state.capturing = True
     with pytest.raises(RuntimeError, match="outside CUDA/HIP Graph capture"):
-        runtime.LastCtaCounterPool(dev, capacity=128)
+        GraphWorkspace(dev, counter_capacity=128)
     state.capturing = False
 
-    pool = runtime.LastCtaCounterPool(dev, capacity=128)
-    assert len(state.zeros_calls) == 1
+    ws_a = GraphWorkspace(f"cuda:{dev_idx}", counter_capacity=128)
+    ws_b = GraphWorkspace(dev, counter_capacity=64)
+    assert len(state.zeros_calls) == 2
     assert state.zeros_calls[0][0] == (4, 128)
-    assert pool.device == dev
-    assert pool.capacity == 128
+    assert state.zeros_calls[1][0] == (4, 64)
+    assert ws_a.device == dev
+    assert ws_a.counter_capacity == 128
 
-    # During capture under last_cta_counter_pool(pool), zero new allocations occur.
+    # During capture under `with ws_a:`, zero new allocations occur and nesting restores LIFO.
     state.capturing = True
-    with runtime.last_cta_counter_pool(pool):
+    with ws_a as entered:
+        assert entered is ws_a
         cap_slices = [runtime.acquire_last_cta_counters(dev, 32) for _ in range(5)]
-        assert len(state.zeros_calls) == 1
+        assert len(state.zeros_calls) == 2
         assert len({s.storage_offset() for s in cap_slices[:4]}) == 4
         assert cap_slices[4].storage_offset() == cap_slices[0].storage_offset()
 
-        # Over-capacity or wrong-device requests fall back cleanly without touching pool.
-        over = runtime.acquire_last_cta_counters(dev, 256)
+        # Re-entrant and nested workspaces shadow and restore cleanly.
+        with ws_a, ws_b:
+            nested = runtime.acquire_last_cta_counters(dev, 32)
+            assert len(state.zeros_calls) == 2
+            assert nested.untyped_storage().data_ptr() != cap_slices[0].untyped_storage().data_ptr()
+        restored = runtime.acquire_last_cta_counters(dev, 32)
         assert len(state.zeros_calls) == 2
+        assert restored.untyped_storage().data_ptr() == cap_slices[0].untyped_storage().data_ptr()
+
+        # Over-capacity or wrong-device requests fall back cleanly without touching ws_a.
+        over = runtime.acquire_last_cta_counters(dev, 256)
+        assert len(state.zeros_calls) == 3
         assert over.shape == (256,)
         other_dev = runtime.acquire_last_cta_counters(torch.device("cuda", dev_idx + 1), 32)
-        assert len(state.zeros_calls) == 3
+        assert len(state.zeros_calls) == 4
         assert other_dev.shape == (32,)
 
-        # Passing None temporarily unbinds the pool.
-        with runtime.last_cta_counter_pool(None):
-            unbound = runtime.acquire_last_cta_counters(dev, 32)
-            assert len(state.zeros_calls) == 4
-            assert (
-                unbound.untyped_storage().data_ptr() != cap_slices[0].untyped_storage().data_ptr()
-            )
+    # After exiting `with ws_a:`, capture falls back to graph-local zeros again.
+    after_exit = runtime.acquire_last_cta_counters(dev, 32)
+    assert len(state.zeros_calls) == 5
+    assert after_exit.untyped_storage().data_ptr() != cap_slices[0].untyped_storage().data_ptr()
 
 
 def test_acquire_last_cta_counters_caps_pooled_streams_per_device(monkeypatch) -> None:

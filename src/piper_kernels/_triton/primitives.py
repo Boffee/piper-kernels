@@ -84,8 +84,8 @@ def arrive_last_cta(
     When ``reset_on_last=True``, the winning last CTA resets ``counter_ptr`` back to ``0``
     via a GPU-scope ``relaxed`` atomic exchange so reusable counter rings from
     :func:`piper_kernels._triton.runtime.acquire_last_cta_counters` (or an explicit
-    :class:`piper_kernels._triton.runtime.LastCtaCounterPool` for zero-memset CUDA/HIP
-    Graph lanes) require no per-op ``torch.zeros`` memset launch. Because all other CTAs
+    :class:`piper_kernels.ops.GraphWorkspace` for zero-memset CUDA/HIP Graph lanes)
+    require no per-op ``torch.zeros`` memset launch. Because all other CTAs
     in the launch have already completed their ``atomic_add`` before the last CTA observes
     ``expected_arrivals - 1``, self-resetting is race-free whenever overlapping launches
     use disjoint counter slots.

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
+
 import pytest
 import torch
 from _accelerators import (
@@ -13,7 +15,7 @@ from _triton_inspection import capture_triton_launches
 from torch.nn import functional as F  # noqa: N812
 
 import piper_kernels.ops  # noqa: F401 - register ConvRot custom ops
-from piper_kernels._triton.runtime import LastCtaCounterPool, last_cta_counter_pool
+from piper_kernels.ops import GraphWorkspace
 from piper_kernels.ops._linear._splitk import select_int8_split_k
 from piper_kernels.ops._linear.convrot.int8 import reference
 from piper_kernels.weights import ConvRotInt8Tensor
@@ -276,9 +278,9 @@ def test_gpu_splitk_graph_capture_and_replay(use_explicit_pool: bool) -> None:
     )
     torch.cuda.synchronize(dev)
 
-    pool = LastCtaCounterPool(dev, capacity=256) if use_explicit_pool else None
+    workspace = GraphWorkspace(dev, counter_capacity=256) if use_explicit_pool else None
     graph = torch.cuda.CUDAGraph()
-    with last_cta_counter_pool(pool), torch.cuda.graph(graph):
+    with workspace if workspace is not None else nullcontext(), torch.cuda.graph(graph):
         out = torch.ops.piper_kernels.convrot_int8_linear_prepared(
             input_q, input_scale, weight_q, weight_scale, bias, torch.bfloat16
         )

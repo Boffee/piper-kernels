@@ -166,6 +166,12 @@ def collective_mailbox_specs(world_size: int, *, transport: CollectiveTransport 
 def reduce_scatter(tensor: torch.Tensor, mailbox: CollectiveMailbox, *, dim: int = 0, out: torch.Tensor | None = None, timeout_ns: int | None = None) -> torch.Tensor
 
 [piper_kernels.ops]
+class GraphWorkspace:
+  def __enter__(self) -> typing.Self
+  def __exit__(self, exc_type: object, exc_value: object, traceback: object) -> None
+  def __init__(self, device: torch.device | str, *, counter_capacity: int = 16384) -> None
+  property counter_capacity -> int
+  property device -> torch.device
 type InputActivation = Literal['gelu_tanh', 'swiglu']
 type LinearProjectionSpec = torch.Tensor | tuple[torch.Tensor, torch.Tensor | None]
 type MoERouterScoring = Literal['softmax', 'sigmoid']

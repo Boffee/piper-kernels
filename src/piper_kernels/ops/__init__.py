@@ -8,6 +8,7 @@ from piper_kernels._input_activations import (
     PreparedActivationFormat,
 )
 from piper_kernels._rms_norm import NormGateType, ResidualScaleMode, rms_norm
+from piper_kernels._triton.runtime import GraphWorkspace
 
 from ._conv3d import SpatialPaddingMode, conv3d
 from ._ffn import ffn
@@ -24,6 +25,7 @@ from ._recurrent import causal_conv1d, gated_delta_net, softplus_decay_gates
 from ._sampling import speculative_verify, top_k_top_p_sample
 
 __all__ = [
+    "GraphWorkspace",
     "InputActivation",
     "LinearProjectionSpec",
     "MoERouterScoring",
