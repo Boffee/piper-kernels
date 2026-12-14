@@ -1,9 +1,27 @@
 """PyTorch ``custom_op`` registrations and fake implementations for dense ConvRot Piper."""
 
+from collections.abc import Mapping
+from dataclasses import fields
+from typing import Any
+
 import torch
 
 from . import dispatch, validation
 from .contracts import DenseOutputOperands
+
+_DENSE_OUTPUT_FIELDS: tuple[str, ...] = tuple(
+    field.name for field in fields(DenseOutputOperands) if field.name != "output_dtype"
+)
+
+
+def _pack_dense_output_operands(
+    namespace: Mapping[str, Any],
+    *,
+    output_dtype: torch.dtype,
+) -> DenseOutputOperands:
+    """Pack explicit ``custom_op`` arguments into ``DenseOutputOperands``."""
+    values: dict[str, Any] = {name: namespace[name] for name in _DENSE_OUTPUT_FIELDS}
+    return DenseOutputOperands(output_dtype=output_dtype, **values)
 
 
 @torch.library.custom_op("piper_kernels::convrot_int8_piper_project_key", mutates_args=())
@@ -174,36 +192,7 @@ def projected_query_attention_output_op(  # noqa: PLR0913, PLR0917 - public cust
     query_chunk_rows: int | None = None,
 ) -> torch.Tensor:
     """Pipeline Q through attention and output projection in bounded query windows."""
-    operands = DenseOutputOperands(
-        input_qdata,
-        input_scale,
-        query_weight,
-        query_weight_scale,
-        norm_weight,
-        cos,
-        sin,
-        norm_epsilon,
-        softmax_scale,
-        query_bias,
-        key,
-        key_scale,
-        key_center,
-        value,
-        multiplier,
-        value_mean,
-        key_length,
-        is_causal,
-        output_dtype,
-        weight_qdata,
-        weight_scale,
-        bias,
-        group_size,
-        output_input_scale,
-        head_dim,
-        query_chunk_rows,
-        sinks,
-        attn_gate,
-    )
+    operands = _pack_dense_output_operands(locals(), output_dtype=output_dtype)
     shape = validation.validate_dense_output_operands(operands)
     if shape[0] == 0:
         return input_qdata.new_empty((0, shape[2], weight_qdata.shape[0]), dtype=output_dtype)
@@ -242,36 +231,7 @@ def _projected_query_attention_output_op_fake(  # noqa: PLR0913, PLR0917 - match
     head_dim: int,
     query_chunk_rows: int | None = None,
 ) -> torch.Tensor:
-    operands = DenseOutputOperands(
-        input_qdata,
-        input_scale,
-        query_weight,
-        query_weight_scale,
-        norm_weight,
-        cos,
-        sin,
-        norm_epsilon,
-        softmax_scale,
-        query_bias,
-        key,
-        key_scale,
-        key_center,
-        value,
-        multiplier,
-        value_mean,
-        key_length,
-        is_causal,
-        output_dtype,
-        weight_qdata,
-        weight_scale,
-        bias,
-        group_size,
-        output_input_scale,
-        head_dim,
-        query_chunk_rows,
-        sinks,
-        attn_gate,
-    )
+    operands = _pack_dense_output_operands(locals(), output_dtype=output_dtype)
     batch, _, sequence, _ = validation.validate_dense_output_operands(operands)
     return input_qdata.new_empty((batch, sequence, weight_qdata.shape[0]), dtype=output_dtype)
 
@@ -321,36 +281,7 @@ def projected_query_attention_residual_add_op(  # noqa: PLR0913, PLR0917 - publi
     the output dtype is ``base``'s. The linear backend adds each window's projection
     into its ``base`` rows in FP32.
     """
-    operands = DenseOutputOperands(
-        input_qdata,
-        input_scale,
-        query_weight,
-        query_weight_scale,
-        norm_weight,
-        cos,
-        sin,
-        norm_epsilon,
-        softmax_scale,
-        query_bias,
-        key,
-        key_scale,
-        key_center,
-        value,
-        multiplier,
-        value_mean,
-        key_length,
-        is_causal,
-        base.dtype,
-        weight_qdata,
-        weight_scale,
-        bias,
-        group_size,
-        output_input_scale,
-        head_dim,
-        query_chunk_rows,
-        sinks,
-        attn_gate,
-    )
+    operands = _pack_dense_output_operands(locals(), output_dtype=base.dtype)
     shape, residual_add = validation.validate_dense_output_residual_add(
         operands, (base, gate, gate_indices, python_indexing)
     )
@@ -394,36 +325,7 @@ def _projected_query_attention_residual_add_op_fake(  # noqa: PLR0913, PLR0917 -
     head_dim: int,
     query_chunk_rows: int | None = None,
 ) -> None:
-    operands = DenseOutputOperands(
-        input_qdata,
-        input_scale,
-        query_weight,
-        query_weight_scale,
-        norm_weight,
-        cos,
-        sin,
-        norm_epsilon,
-        softmax_scale,
-        query_bias,
-        key,
-        key_scale,
-        key_center,
-        value,
-        multiplier,
-        value_mean,
-        key_length,
-        is_causal,
-        base.dtype,
-        weight_qdata,
-        weight_scale,
-        bias,
-        group_size,
-        output_input_scale,
-        head_dim,
-        query_chunk_rows,
-        sinks,
-        attn_gate,
-    )
+    operands = _pack_dense_output_operands(locals(), output_dtype=base.dtype)
     validation.validate_dense_output_residual_add(
         operands, (base, gate, gate_indices, python_indexing)
     )
