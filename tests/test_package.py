@@ -78,6 +78,7 @@ def test_public_package_exports_and_canonical_identities() -> None:
         "piper_attention",
         "prepare_attention_qkv",
         "projected_attention",
+        "sparse_indexer_storage_specs",
         "sparse_indexer_topk",
         "sparse_piper_coarse_residual",
         "trellis_attention_decode",

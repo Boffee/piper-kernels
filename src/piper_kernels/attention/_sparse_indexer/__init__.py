@@ -16,11 +16,12 @@ Module map:
 
 from __future__ import annotations
 
-from ._cache import SparseIndexerKeyCache
+from ._cache import SparseIndexerKeyCache, sparse_indexer_storage_specs
 from .ops import sparse_indexer_topk, update_sparse_indexer_keys_
 
 __all__ = [
     "SparseIndexerKeyCache",
+    "sparse_indexer_storage_specs",
     "sparse_indexer_topk",
     "update_sparse_indexer_keys_",
 ]

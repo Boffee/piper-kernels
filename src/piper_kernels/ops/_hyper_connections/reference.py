@@ -68,6 +68,7 @@ def hc_prepare_reference(
     inject_weight: None = None,
     inject_bias: None = None,
     activation: Literal["silu"] | None = "silu",
+    down_scale: float | None = None,
     residual: torch.Tensor | None = None,
     residual_scale: torch.Tensor | None = None,
     residual_scale_mode: ResidualScaleMode = "identity",
@@ -90,6 +91,7 @@ def hc_prepare_reference(
     inject_weight: torch.Tensor,
     inject_bias: torch.Tensor | None = None,
     activation: Literal["silu"] | None = "silu",
+    down_scale: float | None = None,
     residual: torch.Tensor | None = None,
     residual_scale: torch.Tensor | None = None,
     residual_scale_mode: ResidualScaleMode = "identity",
@@ -112,6 +114,7 @@ def hc_prepare_reference(
     inject_weight: torch.Tensor | None = None,
     inject_bias: torch.Tensor | None = None,
     activation: Literal["silu"] | None = "silu",
+    down_scale: float | None = None,
     residual: torch.Tensor | None = None,
     residual_scale: torch.Tensor | None = None,
     residual_scale_mode: ResidualScaleMode = "identity",
@@ -133,6 +136,7 @@ def hc_prepare_reference(  # noqa: PLR0913
     inject_weight: torch.Tensor | None = None,
     inject_bias: torch.Tensor | None = None,
     activation: Literal["silu"] | None = "silu",
+    down_scale: float | None = None,
     residual: torch.Tensor | None = None,
     residual_scale: torch.Tensor | None = None,
     residual_scale_mode: ResidualScaleMode = "identity",
@@ -181,7 +185,11 @@ def hc_prepare_reference(  # noqa: PLR0913
         flat_dim = num_streams * hidden_dim
         x_flat = x_f32.reshape(*leading, flat_dim)
 
-        h_low = torch.matmul(x_flat, _weight_as_fp32(down_weight).transpose(-1, -2))
+        resolved_down_scale = 1.0 if down_scale is None else down_scale
+        h_low = (
+            torch.matmul(x_flat, _weight_as_fp32(down_weight).transpose(-1, -2))
+            * resolved_down_scale
+        )
         if down_bias is not None:
             h_low = h_low + down_bias.to(torch.float32)
         if activation == "silu":

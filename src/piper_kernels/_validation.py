@@ -19,6 +19,7 @@ from torch._guards import detect_fake_mode
 from torch._subclasses.fake_tensor import FakeTensor
 from torch.autograd import forward_ad
 
+_CONCRETE_ADDRESS_SPACE = object()
 _MAX_FINITE_FLOAT_INT = (1 << 1024) - (1 << 970) - 1
 INT64_MAX = (1 << 63) - 1
 
@@ -311,23 +312,113 @@ def spans_overlap(a: tuple[int, int, int] | None, b: tuple[int, int, int] | None
     return bool(a[1] < b[2] and b[1] < a[2])
 
 
-def tensors_may_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
-    """Conservatively check whether two concrete strided tensors share overlapping storage."""
+def _overlap_storage_identity(tensor: torch.Tensor) -> tuple[object, int] | None:
+    if torch.compiler.is_compiling():
+        return None
+    storage = tensor.untyped_storage()
+    if isinstance(tensor, FakeTensor) or tensor.device.type == "meta":
+        return storage._cdata, 0
+    ptr = storage.data_ptr()
+    if ptr == 0:
+        return None
+    return _CONCRETE_ADDRESS_SPACE, ptr
+
+
+def _tensor_byte_geometry(
+    tensor: torch.Tensor, base_ptr: int
+) -> tuple[int, int, tuple[tuple[int, int], ...]] | None:
+    """Return ``(start_byte, end_byte, periodic_reps)`` or ``None`` if symbolic."""
+    shape = tensor.shape
+    strides = tensor.stride()
+    offset = tensor.storage_offset()
     if (
-        torch.compiler.is_compiling()
-        or isinstance(a, FakeTensor)
-        or isinstance(b, FakeTensor)
-        or a.device != b.device
-        or a.device.type == "meta"
-        or a.numel() == 0
-        or b.numel() == 0
+        isinstance(offset, torch.SymInt)
+        or any(isinstance(s, torch.SymInt) for s in shape)
+        or any(isinstance(st, torch.SymInt) for st in strides)
     ):
+        return None
+    elem_size = tensor.element_size()
+    start = base_ptr + int(offset) * elem_size
+    if tensor.is_contiguous():
+        length = int(tensor.numel()) * elem_size
+        return start, start + length, ((length, 0),)
+
+    active: list[tuple[int, int]] = []
+    for size, stride in zip(shape, strides, strict=True):
+        if size <= 1:
+            continue
+        st = int(stride)
+        if st < 0:
+            return start, start, ()
+        if st > 0:
+            active.append((st, int(size)))
+    active.sort()
+
+    block_elems = 1
+    split_idx = 0
+    for stride, size in active:
+        if stride != block_elems:
+            break
+        block_elems *= size
+        split_idx += 1
+    block_bytes = block_elems * elem_size
+    outer = active[split_idx:]
+    end = start + (sum((size - 1) * stride for stride, size in active) + 1) * elem_size
+    if not outer:
+        return start, end, ((block_bytes, 0),)
+    fine_mod = math.gcd(*(stride * elem_size for stride, _ in outer))
+    if len(outer) == 1:
+        return start, end, ((block_bytes, fine_mod),)
+    outer_step = outer[-1][0] * elem_size
+    coarse_len = (end - start) - (outer[-1][1] - 1) * outer_step
+    return start, end, ((block_bytes, fine_mod), (coarse_len, outer_step))
+
+
+def _periodic_mod_disjoint(
+    a_start: int,
+    a_len: int,
+    a_mod: int,
+    b_start: int,
+    b_len: int,
+    b_mod: int,
+) -> bool:
+    period = math.gcd(a_mod, b_mod)
+    if period <= 0:
         return False
-    pa = int(a.untyped_storage().data_ptr())
-    pb = int(b.untyped_storage().data_ptr())
-    if pa == 0 or pa != pb:
+    rem = (b_start - a_start) % period
+    return rem >= a_len and (period - rem) >= b_len
+
+
+def tensors_may_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
+    """Check whether two strided tensors may share overlapping storage bytes.
+
+    Exits in O(1) when allocations or bounding boxes are disjoint, and proves
+    disjointness for periodic interleaved layouts (such as AoS ``PageCache`` slabs
+    and inner-dimension strided arenas) whose bounding boxes overlap.
+    """
+    if a.numel() == 0 or b.numel() == 0 or a.device != b.device:
         return False
-    return spans_overlap(_byte_span_for_key(a, pa), _byte_span_for_key(b, pb))
+    a_id = _overlap_storage_identity(a)
+    b_id = _overlap_storage_identity(b)
+    if a_id is None or b_id is None or a_id[0] != b_id[0]:
+        return False
+    a_geom = _tensor_byte_geometry(a, a_id[1])
+    b_geom = _tensor_byte_geometry(b, b_id[1])
+    if a_geom is None or b_geom is None:
+        return False
+    a_start, a_end, a_reps = a_geom
+    b_start, b_end, b_reps = b_geom
+    if not a_reps or not b_reps:
+        return True
+    return (
+        a_end > b_start
+        and b_end > a_start
+        and not any(
+            _periodic_mod_disjoint(a_start, a_len, a_mod, b_start, b_len, b_mod)
+            for a_len, a_mod in a_reps
+            for b_len, b_mod in b_reps
+        )
+    )
 
 
 __all__ = [

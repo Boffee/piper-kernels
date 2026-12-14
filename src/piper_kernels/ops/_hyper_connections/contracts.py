@@ -111,6 +111,7 @@ class HcPrepareInt8M1Operands:
     up_has_static_scale: bool
     down_group_size: int
     up_group_size: int
+    down_proj_scale: float = 1.0
 
 
 @dataclass(frozen=True, slots=True)

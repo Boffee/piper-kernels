@@ -13,8 +13,7 @@ from piper_kernels._validation import (
     check_tensor_mutability,
     reject_autograd,
     require_strided,
-    spans_overlap,
-    strided_byte_span,
+    tensors_may_overlap,
     validate_finite_float,
     validate_positive_finite_float,
 )
@@ -274,21 +273,16 @@ def _validate_cache_inputs(  # noqa: C901, PLR0912
         _check_mutable_cache_layout(v_cache, name="v_cache")
 
     if not torch.compiler.is_compiling():
-        k_span = strided_byte_span(k_cache)
-        mutated: list[tuple[str, tuple[int, int, int] | None]] = [("k_cache", k_span)]
+        mutated: list[tuple[str, torch.Tensor]] = [("k_cache", k_cache)]
         if v_cache is not None:
-            v_span = strided_byte_span(v_cache)
-            mutated.append(("v_cache", v_span))
-            if spans_overlap(k_span, v_span):
+            mutated.append(("v_cache", v_cache))
+            if tensors_may_overlap(k_cache, v_cache):
                 raise ValueError("k_cache and v_cache must not overlap in storage")
         for in_name, in_tensor in read_inputs:
             if in_tensor is None:
                 continue
-            in_span = strided_byte_span(in_tensor)
-            if in_span is None:
-                continue
-            for mut_name, mut_span in mutated:
-                if spans_overlap(in_span, mut_span):
+            for mut_name, mut_tensor in mutated:
+                if tensors_may_overlap(in_tensor, mut_tensor):
                     raise ValueError(f"{in_name} must not overlap {mut_name} in storage")
 
 

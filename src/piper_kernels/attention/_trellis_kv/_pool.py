@@ -6,13 +6,9 @@ from dataclasses import dataclass
 
 import torch
 
-from piper_kernels._validation import require_int_in_range
+from piper_kernels._validation import require_int_in_range, tensors_may_overlap
 
-from ._overlap import (
-    _slot_spans_overlap,
-    _SymInt,
-    _validate_slot_strided,
-)
+from ._overlap import _SymInt, _validate_slot_strided
 from .contracts import (
     TRELLIS_KV_CIRCULAR_OVERLAP_SPANS,
     TRELLIS_KV_CODE_DIVISOR,
@@ -231,7 +227,7 @@ def _validate_trellis_pool_tensors(  # noqa: PLR0912
     if check_disjoint and not torch.compiler.is_compiling():
         for i, (name_a, tensor_a) in enumerate(tensors):
             for name_b, tensor_b in tensors[i + 1 :]:
-                if _slot_spans_overlap(tensor_a, tensor_b):
+                if tensors_may_overlap(tensor_a, tensor_b):
                     raise ValueError(
                         f"TrellisKVPagePool buffers {name_a} and {name_b} must not overlap "
                         "in storage"

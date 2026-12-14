@@ -108,6 +108,7 @@ def _hc_prepare_int8_linear_fallback(
     inject_weight: torch.Tensor | None,
     inject_bias: torch.Tensor | None,
     use_silu: bool,
+    down_scale: float | None,
     gate_mix_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Prefill / general fallback using ``F.linear`` and ``hc_gate_mix``."""
@@ -132,17 +133,28 @@ def _hc_prepare_int8_linear_fallback(
                 act_per_tensor_scale=up_weight.act_per_tensor_scale,
             )
             x_f32 = x.to(torch.float32)
-            h_low = F.linear(
-                x_f32.reshape(*leading_shape, flat_dim),
-                down_f32,
-                None if down_bias is None else down_bias.to(torch.float32),
-            )
+            x_f32_flat = x_f32.reshape(*leading_shape, flat_dim)
+            if down_scale is None:
+                h_low = F.linear(
+                    x_f32_flat,
+                    down_f32,
+                    None if down_bias is None else down_bias.to(torch.float32),
+                )
+            else:
+                h_low = F.linear(x_f32_flat, down_f32, None) * down_scale
+                if down_bias is not None:
+                    h_low = h_low + down_bias.to(torch.float32)
             if use_silu:
                 h_low = F.silu(h_low)
             gate = F.linear(h_low, up_f32, None if up_bias is None else up_bias.to(torch.float32))
             branch_in = gate_mix_fn(gate, x_f32).to(torch.float16)
         else:
-            h_low = F.linear(x_flat, down_weight, down_bias)
+            if down_scale is None:
+                h_low = F.linear(x_flat, down_weight, down_bias)
+            else:
+                h_low = F.linear(x_flat, down_weight, None).to(torch.float32) * down_scale
+                if down_bias is not None:
+                    h_low = h_low + down_bias.to(torch.float32)
             if use_silu:
                 h_low = F.silu(h_low)
             if h_low.dtype is not x.dtype:
@@ -333,6 +345,7 @@ def _launch_int8_m1(  # noqa: PLR0913
     inject_weight: torch.Tensor | None,
     inject_bias: torch.Tensor | None,
     use_silu: bool,
+    down_scale: float,
     inject_mode: int,
     external_inj: bool,
     m1_plan_launch: Callable[[HcPrepareInt8M1Operands], None],
@@ -394,6 +407,7 @@ def _launch_int8_m1(  # noqa: PLR0913
         up_has_static_scale=up_weight.act_per_tensor_scale is not None,
         down_group_size=down_weight.group_size,
         up_group_size=up_weight.group_size,
+        down_proj_scale=down_scale,
     )
     m1_plan_launch(operands)
     return _finalize_inject_output(
@@ -419,6 +433,7 @@ def _launch_int8_tc(  # noqa: PLR0913
     inject_weight: torch.Tensor | None,
     inject_bias: torch.Tensor | None,
     use_silu: bool,
+    down_scale: float,
     prologue: HcPrologue | None,
     target: AcceleratorTarget,
     plan: HcPrepareTcPlan,
@@ -601,6 +616,7 @@ def _launch_int8_tc(  # noqa: PLR0913
             num_streams,
             n_down,
             plan.split_k,
+            down_scale,
             use_silu=use_silu,
             has_down_bias=down_bias is not None,
             has_inj=has_fused_inj,
@@ -669,6 +685,7 @@ def run_hc_prepare_int8(  # noqa: PLR0913
     inject_weight: torch.Tensor | None,
     inject_bias: torch.Tensor | None,
     use_silu: bool,
+    down_scale: float | None = None,
     gate_mix_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
     prologue: HcPrologue | None,
     target: AcceleratorTarget,
@@ -697,6 +714,7 @@ def run_hc_prepare_int8(  # noqa: PLR0913
             inject_weight=inject_weight,
             inject_bias=inject_bias,
             use_silu=use_silu,
+            down_scale=down_scale,
             gate_mix_fn=gate_mix_fn,
         )
 
@@ -762,6 +780,7 @@ def run_hc_prepare_int8(  # noqa: PLR0913
                 inject_weight=inject_weight,
                 inject_bias=inject_bias,
                 use_silu=use_silu,
+                down_scale=1.0 if down_scale is None else down_scale,
                 inject_mode=m1_inject_mode,
                 external_inj=m1_external_inj,
                 m1_plan_launch=m1_plan.launch,
@@ -780,6 +799,7 @@ def run_hc_prepare_int8(  # noqa: PLR0913
             inject_weight=inject_weight,
             inject_bias=inject_bias,
             use_silu=use_silu,
+            down_scale=down_scale,
             gate_mix_fn=gate_mix_fn,
         )
 
@@ -793,6 +813,7 @@ def run_hc_prepare_int8(  # noqa: PLR0913
         inject_weight=inject_weight,
         inject_bias=inject_bias,
         use_silu=use_silu,
+        down_scale=1.0 if down_scale is None else down_scale,
         prologue=prologue,
         target=target,
         plan=plan,

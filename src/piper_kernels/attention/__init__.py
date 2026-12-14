@@ -7,6 +7,7 @@ from ._projected import ProjectedAttentionBackend, projected_attention
 from ._qkv_prepare import prepare_attention_qkv
 from ._sparse_indexer import (
     SparseIndexerKeyCache,
+    sparse_indexer_storage_specs,
     sparse_indexer_topk,
     update_sparse_indexer_keys_,
 )
@@ -29,6 +30,7 @@ __all__ = [
     "piper_attention",
     "prepare_attention_qkv",
     "projected_attention",
+    "sparse_indexer_storage_specs",
     "sparse_indexer_topk",
     "sparse_piper_coarse_residual",
     "trellis_attention_decode",

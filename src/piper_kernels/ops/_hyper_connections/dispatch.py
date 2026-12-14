@@ -190,16 +190,32 @@ def _linear_bf16_or_fp32_bias(
     x_flat: torch.Tensor,
     weight: torch.Tensor,
     bias: torch.Tensor | None,
+    scale: float | None = None,
 ) -> torch.Tensor:
-    """Compute ``x_flat @ weight^T + bias``, staying in FP32 when ``bias`` is FP32."""
-    if bias is not None and bias.dtype is torch.float32:
-        out_2d = torch.mm(
+    """Compute ``(x_flat @ weight^T) * scale + bias`` in FP32 when scaling or FP32 bias."""
+    if scale is None:
+        if bias is not None and bias.dtype is torch.float32:
+            out_2d = torch.mm(
+                x_flat.reshape(-1, x_flat.shape[-1]),
+                weight.transpose(0, 1),
+                out_dtype=torch.float32,
+            )
+            return (out_2d + bias).reshape(*x_flat.shape[:-1], weight.shape[0])
+        return F.linear(x_flat, weight, bias)
+    if x_flat.dtype is torch.float32:
+        out = F.linear(x_flat, weight, None) * scale
+        return out if bias is None else out + bias
+    out_2d = (
+        torch.mm(
             x_flat.reshape(-1, x_flat.shape[-1]),
             weight.transpose(0, 1),
             out_dtype=torch.float32,
         )
-        return (out_2d + bias).reshape(*x_flat.shape[:-1], weight.shape[0])
-    return F.linear(x_flat, weight, bias)
+        * scale
+    )
+    if bias is not None:
+        out_2d = out_2d + bias.to(torch.float32)
+    return out_2d.reshape(*x_flat.shape[:-1], weight.shape[0])
 
 
 def _hc_prepare_blas_prefill(
@@ -212,6 +228,7 @@ def _hc_prepare_blas_prefill(
     inject_weight: torch.Tensor | None,
     inject_bias: torch.Tensor | None,
     use_silu: bool,
+    down_scale: float | None,
     gate_mix_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Compute-bound prefill path delegating GEMMs to BLAS and mixing via ``hc_gate_mix``."""
@@ -224,6 +241,8 @@ def _hc_prepare_blas_prefill(
             # dynamic rescaling so values > 65,504 never overflow before up_proj / sigmoid.
             x_2d = x.reshape(-1, flat_dim)
             h_low = torch.mm(x_2d, down_weight.transpose(0, 1), out_dtype=torch.float32)
+            if down_scale is not None:
+                h_low = h_low * down_scale
             if down_bias is not None:
                 h_low = h_low + down_bias.to(torch.float32)
             if use_silu:
@@ -242,7 +261,7 @@ def _hc_prepare_blas_prefill(
             return branch_in, inject_logits.to(x.dtype).reshape(*leading_shape, num_streams)
 
         x_flat = x.reshape(*leading_shape, flat_dim)
-        h_low = _linear_bf16_or_fp32_bias(x_flat, down_weight, down_bias)
+        h_low = _linear_bf16_or_fp32_bias(x_flat, down_weight, down_bias, scale=down_scale)
         if use_silu:
             h_low = F.silu(h_low)
         if h_low.dtype is not x.dtype:
@@ -257,7 +276,7 @@ def _hc_prepare_blas_prefill(
         return branch_in, inject_logits
 
 
-def hc_prepare_triton(
+def hc_prepare_triton(  # noqa: PLR0913
     x: torch.Tensor,
     down_weight: torch.Tensor,
     up_weight: torch.Tensor,
@@ -267,6 +286,7 @@ def hc_prepare_triton(
     inject_weight: torch.Tensor | None,
     inject_bias: torch.Tensor | None,
     use_silu: bool,
+    down_scale: float | None = None,
     gate_mix_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
     backend: HyperConnectionsBackend | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
@@ -296,6 +316,7 @@ def hc_prepare_triton(
     down_b_arg = down_bias if down_bias is not None else x
     up_b_arg = up_bias if up_bias is not None else x
     inj_b_arg = inject_bias if inject_bias is not None else x
+    down_scale_val = 1.0 if down_scale is None else down_scale
 
     inputs = HcPrepareInputs(
         num_streams=num_streams,
@@ -348,6 +369,7 @@ def hc_prepare_triton(
                 hidden_dim,
                 n_down,
                 up_weight.stride(0),
+                down_scale_val,
                 num_streams=num_streams,
                 block_g=block_g,
                 use_silu=use_silu,
@@ -377,6 +399,7 @@ def hc_prepare_triton(
             inject_weight=inject_weight,
             inject_bias=inject_bias,
             use_silu=use_silu,
+            down_scale=down_scale,
             gate_mix_fn=gate_mix_fn,
         )
 
@@ -441,6 +464,7 @@ def hc_prepare_triton(
             rank,
             num_streams,
             n_down,
+            down_scale_val,
             use_silu=use_silu,
             has_down_bias=down_bias is not None,
             has_inj=has_inj,
@@ -488,6 +512,7 @@ def hc_prepare_int8_triton(  # noqa: PLR0913
     inject_weight: torch.Tensor | None,
     inject_bias: torch.Tensor | None,
     use_silu: bool,
+    down_scale: float | None = None,
     gate_mix_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
     prologue: HcPrologue | None = None,
     backend: HyperConnectionsBackend | None = None,
@@ -504,6 +529,7 @@ def hc_prepare_int8_triton(  # noqa: PLR0913
         inject_weight=inject_weight,
         inject_bias=inject_bias,
         use_silu=use_silu,
+        down_scale=down_scale,
         gate_mix_fn=gate_mix_fn,
         prologue=prologue,
         target=target,

@@ -549,13 +549,15 @@ q, k, v = linear_projections(x, [(w_q, b_q), (w_k, b_k), (w_v, b_v)])
   `piper_kernels.ops.hc_gate_mix(gate, input)` computes FP32-accumulated
   `(sigmoid(gate) * input).mean(dim=-2)` over `[..., G, H]` streams (accepting `[..., G, H]` or
   flattened `[..., G * H]` gates), and
-  `piper_kernels.ops.hc_prepare(input, down_weight, up_weight, *, down_bias=None, up_bias=None, inject_weight=None, inject_bias=None, activation="silu", residual=None, residual_scale=None, residual_scale_mode="identity", residual_aux=None, residual_aux_gate=None, norm_weight=None, norm_eps=None, norm_weight_offset=None)`
+  `piper_kernels.ops.hc_prepare(input, down_weight, up_weight, *, down_bias=None, up_bias=None, inject_weight=None, inject_bias=None, activation="silu", down_scale=None, residual=None, residual_scale=None, residual_scale_mode="identity", residual_aux=None, residual_aux_gate=None, norm_weight=None, norm_eps=None, norm_weight_offset=None)`
   optionally fuses the same in-place stream `residual` combine (`residual_scale`,
   `residual_scale_mode` in `{"identity", "hc_sigmoid"}`, `residual_aux`, `residual_aux_gate`)
   and per-stream `RMSNorm` (`norm_weight` 1-D `[H]` or grouped 2-D `[G, H]`, `norm_eps`,
   `norm_weight_offset`) prologue as `rms_norm` into the low-rank bottleneck projection
-  (`[R, G * H]` -> optional SiLU -> `[G * H, R]`), `sigmoid` gating, stream mean reduction,
-  and optional residual write-gate projection (`inject_weight: [G, G * H]`) without
+  (`[R, G * H]` multiplied in FP32 by finite `down_scale` before `down_bias` and optional
+  SiLU -> `[G * H, R]`), `sigmoid` gating, stream mean reduction,
+  and optional residual write-gate projection (`inject_weight: [G, G * H]`, unscaled by
+  `down_scale`) without
   materializing the `[..., G * H]` gate buffer on decode and small-batch paths (returning
   `branch_in` or `(branch_in, inject_logits)` when `inject_weight` is provided). Both
   `down_weight` and `up_weight` may be dense tensors (matching `x.dtype` or `float32`) or both
