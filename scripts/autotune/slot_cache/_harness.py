@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Hashable
-from dataclasses import asdict, dataclass
-from functools import cache
-from types import ModuleType
+from collections.abc import Callable
+from dataclasses import dataclass
 
 import torch
 
@@ -48,8 +46,8 @@ from ..engine import (
     Refine,
     StageDefinition,
     StageHarness,
-    register_stage,
-    triton_spills,
+    VendorPlugin,
+    max_kernel_spills,
 )
 
 EWMA_SPACE: tuple[CandidateFamily[EwmaConfig], ...] = (
@@ -634,21 +632,12 @@ def run_stage_wave(
     return fix.wave_to_slot
 
 
-def _max_spills(
-    is_amd: bool,
-    *probes: tuple[object, Callable[[], object] | list[Callable[[], object]]],
-) -> int:
-    return max(triton_spills(kernel, fn, include_amd_sgpr=is_amd) for kernel, fn in probes)
-
-
 def build_ewma_harness(
     dev: torch.device,
     target: AcceleratorTarget,
-    *,
     make_be: Callable[[EwmaConfig], SlotCacheBackend],
 ) -> StageHarness[str, EwmaConfig]:
     """Build a Model C harness covering small/large EWMA fetch, rebalance, and wave planning."""
-    is_amd = target.is_amd_hip
     fix_small = make_ewma_fixture(
         dev, num_items=256, num_resident=64, num_scratch=8, num_requested=16, seed=101
     )
@@ -661,23 +650,28 @@ def build_ewma_harness(
 
     def spills(_shape: str, cfg: EwmaConfig) -> int:
         be = make_be(cfg)
-        return _max_spills(
-            is_amd,
-            (
-                slot_cache_ewma_fetch_kernel,
-                [
-                    lambda: run_ewma_fetch(fix_small, target, be),
-                    lambda: run_ewma_fetch(fix_large, target, be),
-                ],
-            ),
-            (slot_cache_ewma_rebalance_kernel, lambda: run_ewma_rebalance(fix_rebal, target, be)),
-            (
-                slot_cache_plan_waves_kernel,
-                [
-                    lambda: run_plan_waves(fix_small, target, be),
-                    lambda: run_plan_waves(fix_large, target, be),
-                ],
-            ),
+        return max_kernel_spills(
+            target,
+            [
+                (
+                    slot_cache_ewma_fetch_kernel,
+                    [
+                        lambda: run_ewma_fetch(fix_small, target, be),
+                        lambda: run_ewma_fetch(fix_large, target, be),
+                    ],
+                ),
+                (
+                    slot_cache_ewma_rebalance_kernel,
+                    lambda: run_ewma_rebalance(fix_rebal, target, be),
+                ),
+                (
+                    slot_cache_plan_waves_kernel,
+                    [
+                        lambda: run_plan_waves(fix_small, target, be),
+                        lambda: run_plan_waves(fix_large, target, be),
+                    ],
+                ),
+            ],
         )
 
     def runners(_shape: str) -> list[Callable[[EwmaConfig], torch.Tensor]]:
@@ -695,11 +689,9 @@ def build_ewma_harness(
 def build_s3_fifo_harness(
     dev: torch.device,
     target: AcceleratorTarget,
-    *,
     make_be: Callable[[S3FifoConfig], SlotCacheBackend],
 ) -> StageHarness[str, S3FifoConfig]:
     """Build a Model C harness covering S3-FIFO fetch and write-through put."""
-    is_amd = target.is_amd_hip
     fix_fetch = make_s3_fifo_fixture(
         dev, num_items=512, num_resident=128, num_scratch=16, num_ids=128, seed=201
     )
@@ -709,10 +701,12 @@ def build_s3_fifo_harness(
 
     def spills(_shape: str, cfg: S3FifoConfig) -> int:
         be = make_be(cfg)
-        return _max_spills(
-            is_amd,
-            (slot_cache_s3_fifo_fetch_kernel, lambda: run_s3_fifo_fetch(fix_fetch, target, be)),
-            (slot_cache_s3_fifo_put_kernel, lambda: run_s3_fifo_put(fix_put, target, be)),
+        return max_kernel_spills(
+            target,
+            [
+                (slot_cache_s3_fifo_fetch_kernel, lambda: run_s3_fifo_fetch(fix_fetch, target, be)),
+                (slot_cache_s3_fifo_put_kernel, lambda: run_s3_fifo_put(fix_put, target, be)),
+            ],
         )
 
     def runners(_shape: str) -> list[Callable[[S3FifoConfig], torch.Tensor]]:
@@ -727,11 +721,9 @@ def build_s3_fifo_harness(
 def build_transfer_harness(
     dev: torch.device,
     target: AcceleratorTarget,
-    *,
     make_be: Callable[[TransferConfig], SlotCacheBackend],
 ) -> StageHarness[str, TransferConfig]:
     """Build a Model C harness covering small, medium, large UVA gather and write-through put."""
-    is_amd = target.is_amd_hip
     fix_small = make_transfer_fixture(dev, num_slots=16, slot_bytes=2048, with_src=False, seed=301)
     fix_med = make_transfer_fixture(dev, num_slots=32, slot_bytes=16384, with_src=False, seed=302)
     # 260 slots * 4 tiles (at block_words=4096) = 1040 tiles > 1024 so max_grid 256/512/1024 differ.
@@ -742,17 +734,19 @@ def build_transfer_harness(
 
     def spills(_shape: str, cfg: TransferConfig) -> int:
         be = make_be(cfg)
-        return _max_spills(
-            is_amd,
-            (
-                slot_cache_uva_transfer_u32_kernel,
-                [
-                    lambda: run_uva_transfer(fix_small, target, be),
-                    lambda: run_uva_transfer(fix_med, target, be),
-                    lambda: run_uva_transfer(fix_large, target, be),
-                ],
-            ),
-            (slot_cache_uva_put_u32_kernel, lambda: run_uva_put(fix_put, target, be)),
+        return max_kernel_spills(
+            target,
+            [
+                (
+                    slot_cache_uva_transfer_u32_kernel,
+                    [
+                        lambda: run_uva_transfer(fix_small, target, be),
+                        lambda: run_uva_transfer(fix_med, target, be),
+                        lambda: run_uva_transfer(fix_large, target, be),
+                    ],
+                ),
+                (slot_cache_uva_put_u32_kernel, lambda: run_uva_put(fix_put, target, be)),
+            ],
         )
 
     def runners(_shape: str) -> list[Callable[[TransferConfig], torch.Tensor]]:
@@ -769,18 +763,16 @@ def build_transfer_harness(
 def build_waves_harness(
     dev: torch.device,
     target: AcceleratorTarget,
-    *,
     make_be: Callable[[WavesConfig], SlotCacheBackend],
 ) -> StageHarness[str, WavesConfig]:
     """Build a Model C harness covering transient scratch wave staging."""
-    is_amd = target.is_amd_hip
     fix_stage = make_waves_fixture(dev, num_items=512, num_resident=128, num_scratch=32)
 
     def spills(_shape: str, cfg: WavesConfig) -> int:
         be = make_be(cfg)
-        return _max_spills(
-            is_amd,
-            (slot_cache_stage_wave_plan_kernel, lambda: run_stage_wave(fix_stage, target, be)),
+        return max_kernel_spills(
+            target,
+            [(slot_cache_stage_wave_plan_kernel, lambda: run_stage_wave(fix_stage, target, be))],
         )
 
     def runners(_shape: str) -> list[Callable[[WavesConfig], torch.Tensor]]:
@@ -792,11 +784,9 @@ def build_waves_harness(
 def build_pdl_harness(
     dev: torch.device,
     target: AcceleratorTarget,
-    *,
     make_be: Callable[[bool], SlotCacheBackend],
 ) -> StageHarness[str, bool]:
     """Build a Model C harness covering coupled planner -> transfer PDL launch overlap."""
-    is_amd = target.is_amd_hip
     fix_ewma = make_ewma_fixture(
         dev, num_items=256, num_resident=64, num_scratch=16, num_requested=64, seed=501
     )
@@ -845,20 +835,22 @@ def build_pdl_harness(
 
     def spills(_shape: str, on: bool) -> int:
         be = make_be(on)
-        return _max_spills(
-            is_amd,
-            (
-                slot_cache_ewma_fetch_kernel,
-                lambda: run_ewma_fetch(fix_ewma, target, be, use_pdl=True),
-            ),
-            (
-                slot_cache_s3_fifo_fetch_kernel,
-                lambda: run_s3_fifo_fetch(fix_s3, target, be, use_pdl=True),
-            ),
-            (
-                slot_cache_uva_transfer_u32_kernel,
-                lambda: run_uva_transfer(fix_tr, target, be, use_pdl=True),
-            ),
+        return max_kernel_spills(
+            target,
+            [
+                (
+                    slot_cache_ewma_fetch_kernel,
+                    lambda: run_ewma_fetch(fix_ewma, target, be, use_pdl=True),
+                ),
+                (
+                    slot_cache_s3_fifo_fetch_kernel,
+                    lambda: run_s3_fifo_fetch(fix_s3, target, be, use_pdl=True),
+                ),
+                (
+                    slot_cache_uva_transfer_u32_kernel,
+                    lambda: run_uva_transfer(fix_tr, target, be, use_pdl=True),
+                ),
+            ],
         )
 
     def runners(_shape: str) -> list[Callable[[bool], torch.Tensor]]:
@@ -870,66 +862,10 @@ def build_pdl_harness(
     return StageHarness(runners=runners, spills=spills, check=exact_tensor_parity)
 
 
-def make_stage_prepare[CfgT](
+def register_shared_stages[ArchT, BackendT: SlotCacheBackend](
+    vendor: VendorPlugin[ArchT, BackendT],
     *,
-    field: str,
-    bind_target: Callable[[AcceleratorTarget], Callable[[str, object], SlotCacheBackend]],
-    build_harness: Callable[
-        [torch.device, AcceleratorTarget, Callable[[CfgT], SlotCacheBackend]],
-        StageHarness[str, CfgT],
-    ],
-) -> Callable[[torch.device, AcceleratorTarget], StageHarness[str, CfgT]]:
-    """Create a lazy Model C ``prepare`` callback overriding ``field`` on a vendor tuning table."""
-
-    def _prepare(dev: torch.device, target: AcceleratorTarget) -> StageHarness[str, CfgT]:
-        override = bind_target(target)
-        make_be: Callable[[CfgT], SlotCacheBackend] = cache(lambda cfg: override(field, cfg))
-        return build_harness(dev, target, make_be)
-
-    return _prepare
-
-
-def _register_dataclass_stage[CfgT: EwmaConfig | S3FifoConfig | TransferConfig | WavesConfig](
-    *,
-    field: str,
-    backends: tuple[str, ...],
-    description: str,
-    tuning: ModuleType,
-    space: tuple[CandidateFamily[CfgT], ...],
-    bind_target: Callable[[AcceleratorTarget], Callable[[str, object], SlotCacheBackend]],
-    build_harness: Callable[
-        [torch.device, AcceleratorTarget, Callable[[CfgT], SlotCacheBackend]],
-        StageHarness[str, CfgT],
-    ],
-    spill_key: Callable[[str, CfgT], Hashable] = lambda _s, c: c,
-) -> StageDefinition[str, CfgT]:
-    return register_stage(
-        StageDefinition[str, CfgT](
-            stage_id=f"slot_cache.{field}",
-            backends=backends,
-            description=description,
-            tuning=tuning,
-            patch_field=field,
-            shapes=(field,),
-            space=space,
-            spill_key=spill_key,
-            prod_cfg=lambda arch, _s: getattr(arch, field),
-            build_patch=lambda rep: asdict(rep.results[0].winner),
-            candidate_patch=lambda _s, cfg: asdict(cfg),
-            prepare=make_stage_prepare(
-                field=field, bind_target=bind_target, build_harness=build_harness
-            ),
-            coarse_anchor_only=False,
-        )
-    )
-
-
-def register_shared_stages(
-    *,
-    backends: tuple[str, ...],
     vendor_label: str,
-    tuning: ModuleType,
-    bind_target: Callable[[AcceleratorTarget], Callable[[str, object], SlotCacheBackend]],
 ) -> tuple[
     StageDefinition[str, EwmaConfig],
     StageDefinition[str, S3FifoConfig],
@@ -938,57 +874,49 @@ def register_shared_stages(
 ]:
     """Register the 4 cross-vendor ``SlotCache`` Model C stages for one accelerator backend."""
     return (
-        _register_dataclass_stage(
-            field="ewma",
-            backends=backends,
+        vendor.register_field_stage(
+            stage_id="slot_cache.ewma",
             description=(
                 f"Tune {vendor_label} EWMA fetch, rebalance, and wave planner scan blocks and "
                 "warps."
             ),
-            tuning=tuning,
+            patch_field="ewma",
             space=EWMA_SPACE,
-            bind_target=bind_target,
-            build_harness=lambda dev, tgt, be: build_ewma_harness(dev, tgt, make_be=be),
+            prepare=vendor.prepare_field("ewma", build_ewma_harness),
         ),
-        _register_dataclass_stage(
-            field="s3_fifo",
-            backends=backends,
+        vendor.register_field_stage(
+            stage_id="slot_cache.s3_fifo",
             description=(
                 f"Tune {vendor_label} S3-FIFO fetch and put directory planner width and warps."
             ),
-            tuning=tuning,
+            patch_field="s3_fifo",
             space=S3_FIFO_SPACE,
-            bind_target=bind_target,
-            build_harness=lambda dev, tgt, be: build_s3_fifo_harness(dev, tgt, make_be=be),
+            prepare=vendor.prepare_field("s3_fifo", build_s3_fifo_harness),
         ),
-        _register_dataclass_stage(
-            field="transfer",
-            backends=backends,
+        vendor.register_field_stage(
+            stage_id="slot_cache.transfer",
             description=(
                 f"Tune {vendor_label} UVA byte-slab transfer and write-through block widths, "
                 "warps, and grid."
             ),
-            tuning=tuning,
+            patch_field="transfer",
             space=TRANSFER_SPACE,
-            bind_target=bind_target,
-            build_harness=lambda dev, tgt, be: build_transfer_harness(dev, tgt, make_be=be),
             spill_key=lambda _s, c: (
                 c.small_warps,
                 c.medium_block_words,
                 c.large_block_words,
                 c.large_warps,
             ),
+            prepare=vendor.prepare_field("transfer", build_transfer_harness),
         ),
-        _register_dataclass_stage(
-            field="waves",
-            backends=backends,
+        vendor.register_field_stage(
+            stage_id="slot_cache.waves",
             description=(
                 f"Tune {vendor_label} transient scratch wave staging block size and warps."
             ),
-            tuning=tuning,
+            patch_field="waves",
             space=WAVES_SPACE,
-            bind_target=bind_target,
-            build_harness=lambda dev, tgt, be: build_waves_harness(dev, tgt, make_be=be),
+            prepare=vendor.prepare_field("waves", build_waves_harness),
         ),
     )
 
@@ -1010,7 +938,6 @@ __all__ = [
     "exact_tensor_parity",
     "make_ewma_fixture",
     "make_s3_fifo_fixture",
-    "make_stage_prepare",
     "make_transfer_fixture",
     "make_waves_fixture",
     "register_shared_stages",

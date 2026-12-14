@@ -14,6 +14,7 @@ from piper_kernels._triton.targets import (
 )
 from piper_kernels.cache._slot_cache._nvidia import backend as nv_backend
 from piper_kernels.cache._slot_cache.contracts import SlotCacheInputs
+from scripts.autotune import engine
 from scripts.autotune.slot_cache import _harness as cache_harness
 from scripts.autotune.slot_cache import amd as amd_cache_stages
 from scripts.autotune.slot_cache import nvidia as nv_cache_stages
@@ -298,7 +299,7 @@ def test_slot_cache_spill_probes_invoke_expected_kernels(
     ):
         probed_kernels: list[tuple[str, bool, int]] = []
         monkeypatch.setattr(
-            cache_harness,
+            engine,
             "triton_spills",
             make_fake_triton_spills(
                 expected_include_amd_sgpr=target.is_amd_hip, log=probed_kernels

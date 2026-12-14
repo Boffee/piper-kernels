@@ -130,7 +130,7 @@ def test_sparse_indexer_stage_spill_probes(monkeypatch: pytest.MonkeyPatch) -> N
         return empty_i32, empty_i32, empty_i32, empty_i32
 
     monkeypatch.setattr(indexer_harness, "sparse_indexer_topk_dispatch", _noop_dispatch)
-    monkeypatch.setattr(indexer_harness, "triton_spills", make_fake_triton_spills(log=probed))
+    monkeypatch.setattr(engine, "triton_spills", make_fake_triton_spills(log=probed))
 
     pdl_harness = nv_stages.USE_PDL.prepare(cpu, sm120)
     assert pdl_harness.spills is not None

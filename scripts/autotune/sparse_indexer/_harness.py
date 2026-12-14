@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from functools import cache
 
 import torch
 
@@ -12,7 +11,7 @@ from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention._sparse_indexer.contracts import SparseIndexerBackend
 from piper_kernels.attention._sparse_indexer.dispatch import sparse_indexer_topk_dispatch
 
-from ..engine import StageHarness, triton_spills
+from ..engine import StageHarness, build_workload_stage_harness
 
 
 @dataclass(frozen=True, slots=True)
@@ -151,40 +150,19 @@ def build_sparse_indexer_stage_harness[CfgT](
     seed_base: int = 100,
 ) -> StageHarness[str, CfgT]:
     """Build a Model C harness running ``workloads`` and probing ``spill_pairs``."""
-    is_amd = target.is_amd_hip
-
-    @cache
-    def _spill_fixture(spec: SparseIndexerWorkloadSpec) -> SparseIndexerFixture:
-        return make_sparse_indexer_fixture(
-            dev,
-            spec,
-            seed=seed_base + 500 + spec.seq_q + spec.k_blocks + spec.h_idx + spec.d_idx,
-        )
-
-    def spills(_shape: str, cfg: CfgT) -> int:
-        be = make_be(cfg)
-        pairs = spill_pairs(cfg) if callable(spill_pairs) else spill_pairs
-        worst = 0
-        for kernel, specs in pairs:
-            probes: list[Callable[[], object]] = []
-            for spec in specs:
-                fix = _spill_fixture(spec)
-                probes.append(lambda _fix=fix, _be=be: run_sparse_indexer_fixture(_fix, _be))
-            worst = max(worst, triton_spills(kernel, probes, include_amd_sgpr=is_amd))
-        return worst
-
-    def runners(_shape: str) -> list[Callable[[CfgT], torch.Tensor]]:
-        out: list[Callable[[CfgT], torch.Tensor]] = []
-        for idx, spec in enumerate(workloads):
-            fix = make_sparse_indexer_fixture(dev, spec, seed=seed_base + idx)
-
-            def _make_runner(f: SparseIndexerFixture = fix) -> Callable[[CfgT], torch.Tensor]:
-                return lambda cfg, _f=f: run_sparse_indexer_fixture(_f, make_be(cfg))
-
-            out.append(_make_runner())
-        return out
-
-    return StageHarness(runners=runners, spills=spills, check=exact_topk_parity)
+    return build_workload_stage_harness(
+        target,
+        workloads=workloads,
+        spill_pairs=spill_pairs,
+        make_be=make_be,
+        make_fixture=lambda spec, seed: make_sparse_indexer_fixture(dev, spec, seed=seed),
+        run_fixture=run_sparse_indexer_fixture,
+        seed_base=seed_base,
+        spill_seed=lambda spec: (
+            seed_base + 500 + spec.seq_q + spec.k_blocks + spec.h_idx + spec.d_idx
+        ),
+        check=exact_topk_parity,
+    )
 
 
 __all__ = [

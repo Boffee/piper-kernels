@@ -4,57 +4,38 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import replace
-from functools import cache
+from functools import cache, partial
 
 import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget, device_sm_count
 from piper_kernels.attention._qkv_prepare._nvidia import backend as nv_backend
 from piper_kernels.attention._qkv_prepare._nvidia import tuning as nv_tuning
-from piper_kernels.attention._qkv_prepare._tuning import (
-    PrepareConfig,
-    PrepareRule,
-    match_prepare_config,
-)
 from piper_kernels.attention._qkv_prepare.contracts import QKVPreparePlan
 from piper_kernels.attention._qkv_prepare.dispatch import launch_prepare_attention_qkv
 from piper_kernels.attention._qkv_prepare.kernels import qkv_prepare_kernel
 
 from ..engine import (
-    FixedCandidate,
-    Guard,
     StageDefinition,
     StageHarness,
     compress_crossover_threshold,
+    max_kernel_spills,
+    pdl_toggle_space,
     register_stage,
-    triton_spills,
+    resolve_prod_tuning,
 )
 from ._harness import (
     HEAD_DIMS,
-    PREPARE_SPACE,
-    QKV_PREPARE_SHAPES,
     TOKEN_TIERS,
     QkvFixture,
-    build_prepare_harness,
-    build_prepare_rules,
     make_qkv_fixture,
     qkv_workloads,
+    register_prepare_stage,
 )
 
 
-def _prepare_nv(
-    dev: torch.device, target: AcceleratorTarget
-) -> StageHarness[tuple[int, int], PrepareConfig]:
-    prod = nv_tuning.resolve_arch_tuning(target)
-    if prod is None:
-        raise ValueError(f"Unsupported NVIDIA target {target}")
-    return build_prepare_harness(dev, target, pdl_max_tokens=prod.prepare.pdl_max_tokens)
-
-
 def _prepare_nv_pdl(dev: torch.device, target: AcceleratorTarget) -> StageHarness[int, bool]:
-    prod = nv_tuning.resolve_arch_tuning(target)
-    if prod is None:
-        raise ValueError(f"Unsupported NVIDIA target {target}")
+    resolve_prod_tuning(nv_tuning.resolve_arch_tuning, target)
     sms = device_sm_count(dev)
 
     @cache
@@ -72,10 +53,11 @@ def _prepare_nv_pdl(dev: torch.device, target: AcceleratorTarget) -> StageHarnes
         )
 
     def spills(tokens: int, use_pdl: bool) -> int:
-        probes: list[Callable[[], object]] = []
-        for head_dim in HEAD_DIMS:
-            for qh, kvh, rope_dim in qkv_workloads(head_dim):
-                plan = replace(
+        probes = [
+            partial(
+                launch_prepare_attention_qkv,
+                _spill_fixture(tokens, qh, kvh, head_dim, rope_dim).operands,
+                replace(
                     nv_backend.BACKEND.select_plan(
                         target,
                         total_tokens=tokens,
@@ -84,16 +66,22 @@ def _prepare_nv_pdl(dev: torch.device, target: AcceleratorTarget) -> StageHarnes
                         num_sms=sms,
                     ),
                     use_pdl=use_pdl,
-                )
-                fix = _spill_fixture(tokens, qh, kvh, head_dim, rope_dim)
-                probes.append(lambda f=fix, p=plan: launch_prepare_attention_qkv(f.operands, p))
-        return triton_spills(qkv_prepare_kernel, probes)
+                ),
+            )
+            for head_dim in HEAD_DIMS
+            for qh, kvh, rope_dim in qkv_workloads(head_dim)
+        ]
+        return max_kernel_spills(target, ((qkv_prepare_kernel, probes),))
+
+    def _run_one(fix: QkvFixture, plan_base: QKVPreparePlan, use_pdl: bool) -> torch.Tensor:
+        launch_prepare_attention_qkv(fix.operands, replace(plan_base, use_pdl=use_pdl))
+        return fix.operands.q_out
 
     def runners(tokens: int) -> list[Callable[[bool], torch.Tensor]]:
-        out: list[Callable[[bool], torch.Tensor]] = []
-        for head_dim in HEAD_DIMS:
-            for idx, (qh, kvh, rope_dim) in enumerate(qkv_workloads(head_dim)):
-                fix = make_qkv_fixture(
+        return [
+            partial(
+                _run_one,
+                make_qkv_fixture(
                     dev,
                     tokens=tokens,
                     q_heads=qh,
@@ -101,53 +89,31 @@ def _prepare_nv_pdl(dev: torch.device, target: AcceleratorTarget) -> StageHarnes
                     head_dim=head_dim,
                     rope_dim=rope_dim,
                     seed=300 + tokens + head_dim + idx,
-                )
-                base_plan = nv_backend.BACKEND.select_plan(
+                ),
+                nv_backend.BACKEND.select_plan(
                     target,
                     total_tokens=tokens,
                     total_heads=qh + 2 * kvh,
                     head_dim=head_dim,
                     num_sms=sms,
-                )
-
-                def _make_runner(
-                    f: QkvFixture = fix, plan_base: QKVPreparePlan = base_plan
-                ) -> Callable[[bool], torch.Tensor]:
-                    def _run(use_pdl: bool) -> torch.Tensor:
-                        launch_prepare_attention_qkv(
-                            f.operands, replace(plan_base, use_pdl=use_pdl)
-                        )
-                        return f.operands.q_out
-
-                    return _run
-
-                out.append(_make_runner())
-        return out
+                ),
+            )
+            for head_dim in HEAD_DIMS
+            for idx, (qh, kvh, rope_dim) in enumerate(qkv_workloads(head_dim))
+        ]
 
     return StageHarness(runners=runners, spills=spills)
 
 
-PREPARE = register_stage(
-    StageDefinition[tuple[int, int], PrepareConfig](
-        stage_id="qkv_prepare.prepare",
-        backends=("cuda",),
-        description=(
-            "Tune NVIDIA SM8x/SM12x prepare_attention_qkv (num_warps, tokens_per_cta) rules "
-            "across head_dim 64..1024 and token counts 1..4096."
-        ),
-        tuning=nv_tuning,
-        rules_field="prepare",
-        shapes=QKV_PREPARE_SHAPES,
-        space=PREPARE_SPACE,
-        spill_key=lambda s, c: (s[0], c.num_warps, c.tokens_per_cta == 1),
-        prod_cfg=lambda arch, s: match_prepare_config(
-            arch.prepare.rules, head_dim=s[0], total_tokens=s[1]
-        ),
-        build_rules=build_prepare_rules,
-        candidate_rule=lambda s, c: PrepareRule(max_head_dim=s[0], max_tokens=s[1], cfg=c),
-        prepare=_prepare_nv,
-        coarse_anchor_only=False,
-    )
+PREPARE = register_prepare_stage(
+    backends=("cuda",),
+    description=(
+        "Tune NVIDIA SM8x/SM12x prepare_attention_qkv (num_warps, tokens_per_cta) rules "
+        "across head_dim 64..1024 and token counts 1..4096."
+    ),
+    tuning=nv_tuning,
+    resolve_arch_tuning=nv_tuning.resolve_arch_tuning,
+    pdl_max_tokens=lambda prod: prod.prepare.pdl_max_tokens,
 )
 
 PREPARE_PDL = register_stage(
@@ -158,14 +124,7 @@ PREPARE_PDL = register_stage(
         tuning=nv_tuning,
         patch_field="prepare",
         shapes=TOKEN_TIERS,
-        space=(
-            FixedCandidate(False, reason="standard launch (PDL disabled)"),
-            FixedCandidate(
-                True,
-                reason="PDL gdc_wait + gdc_launch_dependents",
-                when=Guard("requires hardware PDL support", lambda t, _s: t.supports_pdl),
-            ),
-        ),
+        space=pdl_toggle_space(),
         spill_key=lambda tok, use_pdl: (tok, use_pdl),
         prod_cfg=lambda arch, tok: 0 < tok <= arch.prepare.pdl_max_tokens,
         build_patch=lambda rep: {

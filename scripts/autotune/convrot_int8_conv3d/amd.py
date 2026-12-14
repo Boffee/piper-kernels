@@ -7,7 +7,7 @@ import torch
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.ops._conv3d.convrot.int8._amd import backend as amd_backend
 from piper_kernels.ops._conv3d.convrot.int8._amd import tuning as amd_tuning
-from piper_kernels.ops._conv3d.convrot.int8.contracts import PreparationPlan, tile_count
+from piper_kernels.ops._conv3d.convrot.int8.contracts import tile_count
 
 from ..engine import (
     CandidateFamily,
@@ -16,51 +16,49 @@ from ..engine import (
     StageDefinition,
     StageHarness,
     StageReport,
-    collapse_interior_ties,
     collapse_runs,
-    prune_identical_tiers,
     register_stage,
+    resolve_prod_tuning,
 )
-from ._harness import build_convolution_harness, build_preparation_harness
+from ._harness import (
+    ConvolutionShape,
+    build_convolution_harness,
+    build_preparation_harness,
+    compress_convolution_tiers,
+    probe_outputs,
+)
 
 type AmdPreparationShape = int | None
-type AmdConvolutionShape = tuple[int, int | None]
 
 _AMD_PREPARATION_SHAPES: tuple[AmdPreparationShape, ...] = (128, 256, 512, 1024, 2048, None)
 
 _AMD_CONVOLUTION_ROW_TIERS: tuple[int, ...] = (96, 1280, 5040, 20160, 40800)
 _AMD_CONVOLUTION_OUT_TIERS: tuple[int | None, ...] = (64, 128, 256, 512, None)
-_AMD_CONVOLUTION_SHAPES: tuple[AmdConvolutionShape, ...] = tuple(
+_AMD_CONVOLUTION_SHAPES: tuple[ConvolutionShape, ...] = tuple(
     (rows, out_tier)
     for out_tier in _AMD_CONVOLUTION_OUT_TIERS
     for rows in _AMD_CONVOLUTION_ROW_TIERS
 )
 
+_AMD_PREPARATION_WORKLOADS: dict[int, tuple[tuple[int, int], ...]] = {
+    128: ((64, 40800), (128, 40800)),
+    256: ((256, 40800), (256, 293760)),
+    512: ((512, 20160),),
+    1024: ((1024, 5120),),
+    2048: ((2048, 2048),),
+}
+
+_AMD_CONVOLUTION_WORKLOADS: dict[int | None, tuple[tuple[int, int], ...]] = {
+    None: ((1024, 512),),
+    512: ((512, 256), (512, 512)),
+    256: ((256, 256),),
+    128: ((128, 128), (128, 256)),
+    64: ((64, 64), (64, 128)),
+}
+
 
 def _amd_preparation_probe_channels(shape: AmdPreparationShape) -> int:
     return 4096 if shape is None else shape
-
-
-def _amd_preparation_workloads(channels: int) -> tuple[tuple[int, int], ...]:
-    if channels <= 128:
-        return ((64, 40800), (128, 40800))
-    if channels == 256:
-        return ((256, 40800), (256, 293760))
-    if channels == 512:
-        return ((512, 20160),)
-    if channels == 1024:
-        return ((1024, 5120),)
-    if channels == 2048:
-        return ((2048, 2048),)
-    return ((channels, 1024),)
-
-
-def _match_amd_preparation_prod(
-    arch: amd_tuning.AmdArchTuning, shape: AmdPreparationShape
-) -> amd_tuning.AmdPreparationConfig:
-    return amd_tuning.match_preparation_config(
-        arch, channels=_amd_preparation_probe_channels(shape)
-    )
 
 
 def build_amd_preparation_rules(
@@ -76,43 +74,23 @@ def build_amd_preparation_rules(
 def _prepare_amd_preparation(
     dev: torch.device, target: AcceleratorTarget
 ) -> StageHarness[AmdPreparationShape, amd_tuning.AmdPreparationConfig]:
-    if amd_tuning.resolve_arch_tuning(target) is None:
-        raise ValueError(f"Unsupported AMD target {target}")
+    resolve_prod_tuning(amd_tuning.resolve_arch_tuning, target)
+
+    def _workloads(shape: AmdPreparationShape) -> list[tuple[int, int, bool]]:
+        channels = _amd_preparation_probe_channels(shape)
+        pairs = _AMD_PREPARATION_WORKLOADS.get(max(128, channels), ((channels, 1024),))
+        return [(ch, rows, gn) for ch, rows in pairs for gn in (False, True)]
+
     return build_preparation_harness(
         dev,
         target,
-        to_plan=lambda c: PreparationPlan(block_m=c.block_m, num_warps=c.num_warps),
         spill_specs=lambda s: (
             (_amd_preparation_probe_channels(s), False),
             (_amd_preparation_probe_channels(s), True),
         ),
-        workload_specs=lambda s: [
-            (ch, rows, gn)
-            for ch, rows in _amd_preparation_workloads(_amd_preparation_probe_channels(s))
-            for gn in (False, True)
-        ],
+        workload_specs=_workloads,
         seed_base=120,
     )
-
-
-def _amd_convolution_workloads(out_tier: int | None) -> tuple[tuple[int, int], ...]:
-    if out_tier is None:
-        return ((1024, 512),)
-    if out_tier == 512:
-        return ((512, 256), (512, 512))
-    if out_tier == 256:
-        return ((256, 256),)
-    if out_tier == 128:
-        return ((128, 128), (128, 256))
-    return ((64, 64), (64, 128))
-
-
-def _match_amd_convolution_prod(
-    arch: amd_tuning.AmdArchTuning, shape: AmdConvolutionShape
-) -> amd_tuning.AmdConvolutionConfig:
-    rows, out_tier = shape
-    outputs = 1024 if out_tier is None else out_tier
-    return amd_tuning.match_convolution_config(arch, rows=rows, outputs=outputs)
 
 
 def _amd_convolution_rule(
@@ -142,7 +120,7 @@ def _is_guarded_convolution_rule(rule: amd_tuning.AmdConvolutionRule) -> bool:
 
 def _append_amd_convolution_fallbacks(
     rules: list[amd_tuning.AmdConvolutionRule],
-    report: StageReport[AmdConvolutionShape, amd_tuning.AmdConvolutionConfig],
+    report: StageReport[ConvolutionShape, amd_tuning.AmdConvolutionConfig],
 ) -> None:
     if rules[-1].require_aligned_n:
         unaligned_cfg = next(
@@ -178,36 +156,13 @@ def _append_amd_convolution_fallbacks(
         rules.append(amd_tuning.AmdConvolutionRule(cfg=fallback_cfg))
 
 
-def _smooth_amd_convolution_tier(
-    entries: list[tuple[int, amd_tuning.AmdConvolutionConfig]],
-) -> list[tuple[int, amd_tuning.AmdConvolutionConfig]]:
-    """Collapse isolated 1-point interior tie flip-flops across adjacent row tiers."""
-    ordered = sorted(entries, key=lambda item: item[0])
-    return list(
-        zip(
-            (bound for bound, _ in ordered),
-            collapse_interior_ties([cfg for _, cfg in ordered]),
-            strict=True,
-        )
-    )
-
-
 def build_amd_convolution_rules(
-    report: StageReport[AmdConvolutionShape, amd_tuning.AmdConvolutionConfig],
+    report: StageReport[ConvolutionShape, amd_tuning.AmdConvolutionConfig],
 ) -> tuple[amd_tuning.AmdConvolutionRule, ...]:
     """Compress AMD RDNA4 Conv3D winners into minimal validated first-match rules."""
-    raw_by_tier: dict[int | None, list[tuple[int, amd_tuning.AmdConvolutionConfig]]] = {}
-    for res in report.results:
-        rows, out_tier = res.shape
-        raw_by_tier.setdefault(out_tier, []).append((rows, res.winner))
-
-    by_tier = {
-        out_tier: collapse_runs(_smooth_amd_convolution_tier(entries), min_bound=127)
-        for out_tier, entries in raw_by_tier.items()
-    }
-
+    raw_by_tier, by_tier, tiers = compress_convolution_tiers(report)
     rules: list[amd_tuning.AmdConvolutionRule] = []
-    for tier in prune_identical_tiers(by_tier):
+    for tier in tiers:
         for max_rows, cfg in by_tier[tier]:
             rules.append(_amd_convolution_rule(max_rows, tier, cfg))
         if tier == 64 and rules and _is_guarded_convolution_rule(rules[-1]):
@@ -229,10 +184,8 @@ def build_amd_convolution_rules(
 
 def _prepare_amd_convolution(
     dev: torch.device, target: AcceleratorTarget
-) -> StageHarness[AmdConvolutionShape, amd_tuning.AmdConvolutionConfig]:
-    prod = amd_tuning.resolve_arch_tuning(target)
-    if prod is None:
-        raise ValueError(f"Unsupported AMD target {target}")
+) -> StageHarness[ConvolutionShape, amd_tuning.AmdConvolutionConfig]:
+    prod = resolve_prod_tuning(amd_tuning.resolve_arch_tuning, target)
 
     def spill_specs(
         cfg: amd_tuning.AmdConvolutionConfig,
@@ -249,7 +202,7 @@ def _prepare_amd_convolution(
         target,
         backend=amd_backend.BACKEND,
         spill_probe_specs=spill_specs,
-        workloads_for_tier=_amd_convolution_workloads,
+        workloads_for_tier=lambda tier: _AMD_CONVOLUTION_WORKLOADS.get(tier, ((64, 64), (64, 128))),
         epilogue_on_second_workload=True,
         seed_base=220,
     )
@@ -276,7 +229,9 @@ PREPARATION = register_stage(
             ),
         ),
         spill_key=lambda s, c: (_amd_preparation_probe_channels(s), c),
-        prod_cfg=_match_amd_preparation_prod,
+        prod_cfg=lambda arch, s: amd_tuning.match_preparation_config(
+            arch, channels=_amd_preparation_probe_channels(s)
+        ),
         build_rules=build_amd_preparation_rules,
         candidate_rule=lambda s, c: amd_tuning.AmdPreparationRule(max_channels=s, cfg=c),
         prepare=_prepare_amd_preparation,
@@ -284,7 +239,7 @@ PREPARATION = register_stage(
 )
 
 CONVOLUTION = register_stage(
-    StageDefinition[AmdConvolutionShape, amd_tuning.AmdConvolutionConfig](
+    StageDefinition[ConvolutionShape, amd_tuning.AmdConvolutionConfig](
         stage_id="convrot_int8_conv3d.convolution",
         backends=("hip",),
         description=(
@@ -325,17 +280,16 @@ CONVOLUTION = register_stage(
                         "block_m=128 requires >= 64 full-grid output tiles",
                         lambda _t, s, c: (
                             c.block_m < 128
-                            or tile_count(
-                                s[0], 1024 if s[1] is None else s[1], c.block_m, c.block_n
-                            )
-                            >= 64
+                            or tile_count(s[0], probe_outputs(s[1]), c.block_m, c.block_n) >= 64
                         ),
                     ),
                 ),
             ),
         ),
         spill_key=lambda _s, c: c,
-        prod_cfg=_match_amd_convolution_prod,
+        prod_cfg=lambda arch, s: amd_tuning.match_convolution_config(
+            arch, rows=s[0], outputs=probe_outputs(s[1])
+        ),
         build_rules=build_amd_convolution_rules,
         candidate_rule=lambda s, c: _amd_convolution_rule(s[0], s[1], c),
         prepare=_prepare_amd_convolution,

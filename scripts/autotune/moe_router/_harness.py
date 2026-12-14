@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from functools import cache
 
 import torch
 
@@ -14,7 +13,13 @@ from piper_kernels.ops._moe_router.contracts import MoERouterBackend
 from piper_kernels.ops._moe_router.dispatch import moe_router_dispatch
 from piper_kernels.ops._moe_router.kernels import moe_router_reduce_topk_kernel
 
-from ..engine import CandidateFamily, StageHarness, triton_spills
+from ..engine import (
+    CandidateFamily,
+    StageDefinition,
+    StageHarness,
+    VendorPlugin,
+    build_workload_stage_harness,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -203,45 +208,21 @@ def build_router_stage_harness[CfgT](
     seed_base: int = 100,
 ) -> StageHarness[str, CfgT]:
     """Build a Model C harness running ``workloads`` and probing ``spill_pairs``."""
-    is_amd = target.is_amd_hip
-
-    @cache
-    def _spill_fixture(spec: RouterWorkloadSpec) -> RouterFixture:
-        return make_router_fixture(
-            dev,
-            spec,
-            seed=seed_base + 500 + spec.rows + spec.num_experts + spec.hidden_size,
-        )
-
-    def spills(_shape: str, cfg: CfgT) -> int:
-        be = make_be(cfg)
-        worst = 0
-        for kernel, specs in spill_pairs:
-            probes: list[Callable[[], object]] = []
-            for spec in specs:
-                fix = _spill_fixture(spec)
-                probes.append(lambda _fix=fix, _be=be: run_router_fixture(_fix, _be))
-            worst = max(worst, triton_spills(kernel, probes, include_amd_sgpr=is_amd))
-        return worst
-
-    def runners(_shape: str) -> list[Callable[[CfgT], torch.Tensor]]:
-        out: list[Callable[[CfgT], torch.Tensor]] = []
-        for idx, spec in enumerate(workloads):
-            fix = make_router_fixture(dev, spec, seed=seed_base + idx)
-
-            def _make_runner(f: RouterFixture = fix) -> Callable[[CfgT], torch.Tensor]:
-                return lambda cfg, _f=f: run_router_fixture(_f, make_be(cfg))
-
-            out.append(_make_runner())
-        return out
-
-    return StageHarness(runners=runners, spills=spills)
+    return build_workload_stage_harness(
+        target,
+        workloads=workloads,
+        spill_pairs=spill_pairs,
+        make_be=make_be,
+        make_fixture=lambda spec, seed: make_router_fixture(dev, spec, seed=seed),
+        run_fixture=run_router_fixture,
+        seed_base=seed_base,
+        spill_seed=lambda spec: seed_base + 500 + spec.rows + spec.num_experts + spec.hidden_size,
+    )
 
 
 def build_topk_harness(
     dev: torch.device,
     target: AcceleratorTarget,
-    *,
     make_be: Callable[[TopKConfig], MoERouterBackend],
 ) -> StageHarness[str, TopKConfig]:
     """Build a Model C harness for Stage-2 ``moe_router.topk`` across ``E=256`` and ``E=2048``."""
@@ -255,6 +236,21 @@ def build_topk_harness(
     )
 
 
+def register_topk_stage[ArchT, BackendT: MoERouterBackend](
+    vendor: VendorPlugin[ArchT, BackendT],
+    *,
+    description: str,
+) -> StageDefinition[str, TopKConfig]:
+    """Register the Stage-2 ``moe_router.topk`` autotuning stage for one accelerator backend."""
+    return vendor.register_field_stage(
+        stage_id="moe_router.topk",
+        description=description,
+        patch_field="topk",
+        space=TOPK_SPACE,
+        prepare=vendor.prepare_field("topk", build_topk_harness),
+    )
+
+
 __all__ = [
     "TOPK_SPACE",
     "TOPK_SPILL_SPECS",
@@ -264,5 +260,6 @@ __all__ = [
     "build_router_stage_harness",
     "build_topk_harness",
     "make_router_fixture",
+    "register_topk_stage",
     "run_router_fixture",
 ]

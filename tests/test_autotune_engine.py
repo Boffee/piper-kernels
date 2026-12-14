@@ -1393,3 +1393,152 @@ def test_patch_contract_rejects_dataclasses_and_preserves_inherits_default_overr
             whole_prepare,
             dest_override=qkv_dest,
         )
+
+
+def test_vendor_plugin_and_pdl_helpers() -> None:
+    """Verify VendorPlugin backend/rule builders, prepare_field, and PDL space helpers."""
+
+    @dataclass(frozen=True)
+    class _Cfg:
+        val: int
+
+    @dataclass(frozen=True)
+    class _Rule:
+        key: int | None = None
+        cfg: _Cfg = _Cfg(0)
+
+    @dataclass(frozen=True)
+    class _RuleStage:
+        rules: tuple[_Rule, ...]
+        cap: int = 10
+
+    @dataclass(frozen=True)
+    class _Arch:
+        scalar: bool
+        field_cfg: _Cfg
+        ruled: _RuleStage
+
+    sm80 = AcceleratorTarget("cuda", "sm80")
+    sm120 = AcceleratorTarget("cuda", "sm120")
+    base = _Arch(scalar=False, field_cfg=_Cfg(1), ruled=_RuleStage(rules=(_Rule(cfg=_Cfg(1)),)))
+
+    def _resolve(target: AcceleratorTarget) -> _Arch | None:
+        return base if target == sm120 else None
+
+    built_arch: list[_Arch] = []
+    vendor = engine.VendorPlugin(
+        ("cuda",),
+        nv_linear_stages.nv_tuning,
+        _resolve,
+        lambda arch: (built_arch.append(arch), arch)[1],
+    )
+
+    assert engine.resolve_prod_tuning(_resolve, sm120) is base
+    assert vendor.resolve_prod(sm120) is base
+    with pytest.raises(ValueError, match="Unsupported CUDA target"):
+        vendor.resolve_prod(sm80)
+
+    make_field_be = vendor.field_backend(sm120, "field_cfg")
+    be_a = make_field_be(_Cfg(7))
+    assert make_field_be(_Cfg(7)) is be_a
+    assert be_a.field_cfg == _Cfg(7)
+    assert len(built_arch) == 1
+
+    make_single_be = vendor.rules_backend(
+        sm120, "ruled", lambda cfg: _Rule(cfg=cfg), stage_overrides={"cap": 0}
+    )
+    rep_a = make_single_be(_Cfg(9))
+    assert make_single_be(_Cfg(9)) is rep_a
+    assert rep_a.ruled.rules == (_Rule(cfg=_Cfg(9)),)
+    assert rep_a.ruled.cap == 0
+
+    make_prepend_be = vendor.rules_backend(
+        sm120,
+        "ruled",
+        lambda key, cfg: (_Rule(key=key, cfg=cfg), _Rule(key=key + 1, cfg=cfg)),
+        prepend=True,
+    )
+    prep = make_prepend_be(64, _Cfg(5))
+    assert prep.ruled.rules == (
+        _Rule(key=64, cfg=_Cfg(5)),
+        _Rule(key=65, cfg=_Cfg(5)),
+        _Rule(cfg=_Cfg(1)),
+    )
+
+    seen_prepared: list[int] = []
+    prep_cb = vendor.prepare_field(
+        "field_cfg",
+        lambda _dev, _tgt, make_be: engine.StageHarness(
+            runners=lambda _s: (
+                lambda cfg: (seen_prepared.append(make_be(cfg).field_cfg.val), None)[1]
+            )
+        ),
+    )
+    prepared_harness = prep_cb(torch.device("cpu"), sm120)
+    runner = prepared_harness.runners("field_cfg")
+    assert callable(runner)
+    runner(_Cfg(42))
+    assert seen_prepared == [42]
+
+    pdl_space = engine.pdl_toggle_space("custom overlap")
+    sm80_core, _ = engine.expand_coarse_space(pdl_space, sm80, "use_pdl")
+    sm120_core, _ = engine.expand_coarse_space(pdl_space, sm120, "use_pdl")
+    assert sm80_core == [False]
+    assert sm120_core == [False, True]
+    assert pdl_space[1].when is engine.PDL_SUPPORT_GUARD
+
+
+def test_workload_stage_harness_and_max_kernel_spills(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify max_kernel_spills and build_workload_stage_harness cache fixtures & set AMD SGPR."""
+
+    @dataclass(frozen=True)
+    class _Cfg:
+        val: int
+
+    gfx1201 = AcceleratorTarget("hip", "gfx1201")
+    spill_calls: list[tuple[object, int, bool]] = []
+
+    def _fake_spills(
+        kernel: object,
+        run_once: object,
+        *,
+        include_amd_sgpr: bool = False,
+    ) -> int:
+        probes = (run_once,) if callable(run_once) else tuple(run_once)  # type: ignore[arg-type]
+        for p in probes:
+            p()
+        spill_calls.append((kernel, len(probes), include_amd_sgpr))
+        return len(probes)
+
+    monkeypatch.setattr(engine, "triton_spills", _fake_spills)
+    made_seeds: list[tuple[str, int]] = []
+    ran: list[tuple[str, int]] = []
+
+    def _make_fix(spec: str, seed: int) -> str:
+        made_seeds.append((spec, seed))
+        return f"{spec}:{seed}"
+
+    def _run_fix(fix: str, be: int) -> torch.Tensor:
+        ran.append((fix, be))
+        return torch.tensor([be])
+
+    harness = engine.build_workload_stage_harness(
+        gfx1201,
+        workloads=("w0", "w1"),
+        spill_pairs=lambda cfg: (
+            (("k_a", ("w0", "w1")), ("k_b", ("w0",))) if cfg.val > 0 else (("k_a", ("w0",)),)
+        ),
+        make_be=lambda cfg: cfg.val,
+        make_fixture=_make_fix,
+        run_fixture=_run_fix,
+        seed_base=10,
+    )
+    assert harness.spills is not None
+    assert harness.spills("s", _Cfg(3)) == 2
+    assert harness.spills("s", _Cfg(0)) == 1
+    assert spill_calls == [("k_a", 2, True), ("k_b", 1, True), ("k_a", 1, True)]
+    assert made_seeds == [("w0", 510), ("w1", 511)]
+    r_list = harness.runners("s")
+    assert not callable(r_list)
+    assert [int(r(_Cfg(5)).item()) for r in r_list] == [5, 5]
+    assert ran[-2:] == [("w0:10", 5), ("w1:11", 5)]

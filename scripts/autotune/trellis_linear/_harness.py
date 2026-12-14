@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Hashable, Sequence
 from dataclasses import dataclass
 from functools import cache
 
 import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels.ops._linear.convrot.trellis import dispatch as trellis_dispatch
 from piper_kernels.ops._linear.convrot.trellis.contracts import (
     LinearPlanInputs,
     PreparedLaunchFn,
@@ -16,6 +17,13 @@ from piper_kernels.ops._linear.convrot.trellis.contracts import (
     align16,
 )
 from piper_kernels.weights.trellis import TrellisLayout
+
+from ..engine import (
+    SpaceEntry,
+    StageDefinition,
+    StageHarness,
+    VendorPlugin,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -133,9 +141,65 @@ def make_cached_plan_runner[CfgT](
     return _run
 
 
+def register_scratch_stage[ArchT, BackendT: TrellisLinearBackend, CfgT: Hashable](
+    vendor: VendorPlugin[ArchT, BackendT],
+    *,
+    description: str,
+    space: tuple[SpaceEntry[CfgT], ...],
+    workloads: Sequence[tuple[int, int, int, int]],
+    seed_base: int,
+) -> StageDefinition[str, CfgT]:
+    """Register a vendor ``trellis_linear.scratch`` stage backed by ``vendor.field_backend``."""
+
+    def _prepare(dev: torch.device, target: AcceleratorTarget) -> StageHarness[str, CfgT]:
+        make_be = vendor.field_backend(target, "scratch")
+
+        def runners(_shape: str) -> list[Callable[[CfgT], torch.Tensor]]:
+            out: list[Callable[[CfgT], torch.Tensor]] = []
+            for idx, (rows, n, k, bs) in enumerate(workloads):
+                fix = make_prepared_fixture(
+                    dev,
+                    rows=rows,
+                    out_features=n,
+                    in_features=k,
+                    block_size=bs,
+                    seed=seed_base + idx,
+                )
+
+                def _run(cfg: CfgT, f: PreparedLinearFixture = fix) -> torch.Tensor:
+                    return trellis_dispatch.linear_prepared(
+                        f.input_qdata,
+                        f.input_scale,
+                        f.bitstreams,
+                        f.block_scales,
+                        f.scale,
+                        f.row_offsets,
+                        None,
+                        f.block_size,
+                        f.output.dtype,
+                        target=target,
+                        backend=make_be(cfg),
+                    )
+
+                out.append(_run)
+            return out
+
+        return StageHarness(runners=runners)
+
+    return vendor.register_field_stage(
+        stage_id="trellis_linear.scratch",
+        description=description,
+        patch_field="scratch",
+        space=space,
+        spill_key=None,
+        prepare=_prepare,
+    )
+
+
 __all__ = [
     "PreparedLinearFixture",
     "fixture_plan_inputs",
     "make_cached_plan_runner",
     "make_prepared_fixture",
+    "register_scratch_stage",
 ]

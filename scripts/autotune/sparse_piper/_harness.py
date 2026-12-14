@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from functools import cache
+from typing import Any, Protocol
 
 import torch
 
@@ -19,6 +20,12 @@ from piper_kernels.attention._sparse_piper._routing import (
     packed_routes_from_sequences,
     routing_scores,
 )
+from piper_kernels.attention._sparse_piper._tuning import (
+    MinmaxScoreConfig,
+    MinmaxScoreRule,
+    MinmaxScoreTuning,
+    match_minmax_score_config,
+)
 from piper_kernels.attention._sparse_piper.contracts import (
     MINMAX_ROUTING,
     AttentionInputs,
@@ -29,9 +36,20 @@ from piper_kernels.attention._sparse_piper.contracts import (
     SparsePiperBackend,
 )
 from piper_kernels.attention._sparse_piper.dispatch import run_sparse_piper_attention
+from piper_kernels.attention._sparse_piper.kernels import sparse_piper_minmax_scores_kernel
 from piper_kernels.attention._sparse_piper.reference import reference_sparse_piper_attention
 
-from ..engine import StageHarness, triton_spills
+from ..engine import (
+    SpaceEntry,
+    StageDefinition,
+    StageHarness,
+    StageReport,
+    VendorPlugin,
+    build_workload_stage_harness,
+    collapse_runs,
+    max_kernel_spills,
+    register_stage,
+)
 
 _BLOCK_ROWS = 64
 _REF_PARITY_MAX_SEQ = 512
@@ -394,7 +412,6 @@ def build_minmax_score_harness[CfgT](
     seed_base: int = 100,
 ) -> StageHarness[int, CfgT]:
     """Build a Model C harness for the ``minmax_score`` stage."""
-    is_amd = target.is_amd_hip
 
     @cache
     def _fixture(query_blocks: int) -> MinmaxScoreFixture:
@@ -405,10 +422,9 @@ def build_minmax_score_harness[CfgT](
             return 0
         fix = _fixture(query_blocks)
         be = make_be(cfg)
-        return triton_spills(
-            kernel,
-            (lambda _fix=fix, _be=be: run_minmax_score_fixture(_fix, _be),),
-            include_amd_sgpr=is_amd,
+        return max_kernel_spills(
+            target,
+            [(kernel, lambda _fix=fix, _be=be: run_minmax_score_fixture(_fix, _be))],
         )
 
     def runners(query_blocks: int) -> Callable[[CfgT], torch.Tensor]:
@@ -429,7 +445,6 @@ def build_attention_harness[ShapeT, CfgT](
     seed_base: int = 200,
 ) -> StageHarness[ShapeT, CfgT]:
     """Build a Model C harness timing pre-prepared sparse attention kernel launches only."""
-    is_amd = target.is_amd_hip
     bound_cache: dict[tuple[int, int], BoundAttentionBackend] = {}
     raw_by_ptr: dict[int, AttentionFixture] = {}
 
@@ -445,15 +460,16 @@ def build_attention_harness[ShapeT, CfgT](
 
     def spills(shape: ShapeT, cfg: CfgT) -> int:
         be = make_be(cfg)
-        probes: list[Callable[[], object]] = []
-        for spec in workloads_for_shape(shape):
-            fix = _fixture(spec)
-            probes.append(
+        probes: list[Callable[[], object]] = [
+            (
                 lambda _fix=fix, _be=be: launch_prepared_attention_fixture(
                     _fix, _be, target, bound_cache
                 )
             )
-        return triton_spills(kernel, probes, include_amd_sgpr=is_amd)
+            for spec in workloads_for_shape(shape)
+            for fix in (_fixture(spec),)
+        ]
+        return max_kernel_spills(target, [(kernel, probes)])
 
     def runners(shape: ShapeT) -> list[Callable[[CfgT], torch.Tensor]]:
         out: list[Callable[[CfgT], torch.Tensor]] = []
@@ -477,10 +493,14 @@ def build_attention_harness[ShapeT, CfgT](
 
 def build_prep_harness[CfgT](
     dev: torch.device,
+    target: AcceleratorTarget,
     *,
     workloads: Sequence[AttentionWorkloadSpec],
+    spill_pairs: (
+        Sequence[tuple[object, Sequence[AttentionWorkloadSpec]]]
+        | Callable[[CfgT], Sequence[tuple[object, Sequence[AttentionWorkloadSpec]]]]
+    ),
     make_be: Callable[[CfgT], SparsePiperBackend],
-    spills_fn: Callable[[str, CfgT, Callable[[AttentionWorkloadSpec], AttentionFixture]], int],
     seed_base: int = 300,
 ) -> StageHarness[str, CfgT]:
     """Build a Model C harness timing end-to-end preparation + routing + attention."""
@@ -488,32 +508,91 @@ def build_prep_harness[CfgT](
 
     @cache
     def _fixture(spec: AttentionWorkloadSpec) -> AttentionFixture:
-        return make_attention_fixture(
+        fix = make_attention_fixture(
             dev,
             spec,
             seed=seed_base + spec.seq + spec.head_dim + int(spec.keep_ratio * 1000),
         )
+        if spec.seq <= _REF_PARITY_MAX_SEQ:
+            raw_by_shape[tuple(fix.query.shape)] = fix
+        return fix
 
-    def spills(shape: str, cfg: CfgT) -> int:
-        return spills_fn(shape, cfg, _fixture)
-
-    def runners(_shape: str) -> list[Callable[[CfgT], torch.Tensor]]:
-        out: list[Callable[[CfgT], torch.Tensor]] = []
-        for spec in workloads:
-            fix = _fixture(spec)
-            if spec.seq <= _REF_PARITY_MAX_SEQ:
-                raw_by_shape[tuple(fix.query.shape)] = fix
-
-            def _run(cfg: CfgT, _fix: AttentionFixture = fix) -> torch.Tensor:
-                return run_attention_fixture(_fix, make_be(cfg))
-
-            out.append(_run)
-        return out
-
-    return StageHarness(
-        runners=runners,
-        spills=spills,
+    return build_workload_stage_harness(
+        target,
+        workloads=workloads,
+        spill_pairs=spill_pairs,
+        make_be=make_be,
+        make_fixture=lambda spec, _seed: _fixture(spec),
+        run_fixture=run_attention_fixture,
+        seed_base=seed_base,
         check=_make_lazy_reference_checker(raw_by_shape, lambda t: tuple(t.shape)),
+    )
+
+
+def _build_minmax_score_rules(
+    rep: StageReport[int, MinmaxScoreConfig | None],
+) -> tuple[MinmaxScoreRule, ...]:
+    runs = collapse_runs([(r.shape, r.winner) for r in rep.results])
+    return tuple(MinmaxScoreRule(max_query_blocks=bound, cfg=cfg) for bound, cfg in runs)
+
+
+class _HasMinmaxScore(Protocol):
+    @property
+    def minmax_score(self) -> MinmaxScoreTuning: ...
+
+
+def register_minmax_score_stage[ArchT: _HasMinmaxScore, BackendT: SparsePiperBackend](
+    vendor: VendorPlugin[ArchT, BackendT],
+    *,
+    description: str,
+    shapes: tuple[int, ...],
+    space: tuple[SpaceEntry[Any], ...],
+    seed_base: int,
+    allow_none: bool = False,
+) -> StageDefinition[int, MinmaxScoreConfig | None]:
+    """Register one vendor ``sparse_piper.minmax_score`` stage."""
+
+    def _prod_cfg(arch: ArchT, q_blocks: int) -> MinmaxScoreConfig | None:
+        cfg = match_minmax_score_config(arch.minmax_score, query_blocks=q_blocks)
+        if cfg is None and not allow_none:
+            raise ValueError(
+                f"{vendor.backends[0]} minmax_score rule returned None for query_blocks={q_blocks}"
+            )
+        return cfg
+
+    def _prepare(
+        dev: torch.device,
+        target: AcceleratorTarget,
+    ) -> StageHarness[int, MinmaxScoreConfig | None]:
+        make_be = vendor.rules_backend(
+            target,
+            "minmax_score",
+            lambda cfg: MinmaxScoreRule(cfg=cfg),
+        )
+        return build_minmax_score_harness(
+            dev,
+            target,
+            kernel=sparse_piper_minmax_scores_kernel,
+            make_be=make_be,
+            seed_base=seed_base,
+        )
+
+    return register_stage(
+        StageDefinition[int, MinmaxScoreConfig | None](
+            stage_id="sparse_piper.minmax_score",
+            backends=vendor.backends,
+            description=description,
+            tuning=vendor.tuning,
+            rules_field="minmax_score",
+            shapes=shapes,
+            space=space,
+            spill_key=lambda _s, c: c,
+            prod_cfg=_prod_cfg,
+            build_rules=_build_minmax_score_rules,
+            candidate_rule=lambda shape, cfg: MinmaxScoreRule(max_query_blocks=shape, cfg=cfg),
+            prepare=_prepare,
+            coarse_anchor_only=False,
+        )
     )
 
 
@@ -532,6 +611,7 @@ __all__ = [
     "make_minmax_score_fixture",
     "make_prepared_attention_fixture",
     "minmax_score_parity",
+    "register_minmax_score_stage",
     "run_attention_fixture",
     "run_minmax_score_fixture",
     "run_prepared_attention_fixture",

@@ -5,7 +5,6 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import replace
-from functools import cache
 
 import torch
 
@@ -29,12 +28,11 @@ from ..engine import (
     StageHarness,
     StageReport,
     register_stage,
-    triton_spills,
+    resolve_prod_tuning,
 )
 from ._harness import (
     AttentionFixture,
-    attention_workloads,
-    make_attention_checker,
+    build_attention_harness,
     make_attention_fixture,
 )
 
@@ -105,132 +103,93 @@ def _plan_from_cfg(cfg: nv_tuning.NvidiaAttentionConfig) -> PiperAttentionExecut
     )
 
 
+def _prepare_nvidia_context(fix: AttentionFixture) -> PreparedContextOperands:
+    wl = fix.workload
+    return nv_launch.prepare_context(
+        fix.key_bhsd,
+        fix.value_bhsd,
+        is_causal=wl.is_causal,
+        execution_plan=PiperAttentionExecutionPlan(block_m=64),
+        window_left=wl.window_left,
+        window_right=wl.window_right,
+    )
+
+
 def _prepare_nvidia_attention(
     dev: torch.device,
     target: AcceleratorTarget,
 ) -> StageHarness[NvidiaAttentionShape, nv_tuning.NvidiaAttentionConfig]:
-    prod = nv_tuning.resolve_arch_tuning(target)
-    if prod is None:
-        raise ValueError(f"Unsupported NVIDIA target {target}")
+    resolve_prod_tuning(nv_tuning.resolve_arch_tuning, target)
+    spill_ctx_cache: dict[tuple[int, WindowMode], PreparedContextOperands] = {}
+    spill_q_cache: dict[tuple[int, WindowMode, int, bool], PreparedQueryOperands] = {}
 
-    reference_by_shape: dict[tuple[int, ...], torch.Tensor] = {}
-
-    @cache
-    def _spill_fixture(head_dim: int, window_mode: WindowMode) -> AttentionFixture:
-        wl = attention_workloads(head_dim, window_mode)[0]
-        return make_attention_fixture(
-            dev,
-            wl,
-            seed=500 + head_dim + WINDOW_MODES.index(window_mode),
-            qk_quantization="per_thread",
-            compute_reference=False,
-        )
-
-    @cache
-    def _spill_context(head_dim: int, window_mode: WindowMode) -> PreparedContextOperands:
-        fix = _spill_fixture(head_dim, window_mode)
-        return nv_launch.prepare_context(
-            fix.key_bhsd,
-            fix.value_bhsd,
-            is_causal=fix.workload.is_causal,
-            execution_plan=PiperAttentionExecutionPlan(block_m=64),
-            window_left=fix.workload.window_left,
-            window_right=fix.workload.window_right,
-        )
-
-    @cache
-    def _spill_query(
-        head_dim: int,
-        window_mode: WindowMode,
-        block_m: int,
-        fuse_q: bool,
-    ) -> PreparedQueryOperands:
-        fix = _spill_fixture(head_dim, window_mode)
-        return nv_launch.prepare_query(
-            fix.query_bhsd,
-            fix.scale,
-            execution_plan=PiperAttentionExecutionPlan(
-                block_m=block_m,
-                fuse_query_quantization=fuse_q,
-            ),
-        )
-
-    def spills(shape: NvidiaAttentionShape, cfg: nv_tuning.NvidiaAttentionConfig) -> int:
-        head_dim, window_mode, _ = shape
-        fix = _spill_fixture(head_dim, window_mode)
-        plan = _plan_from_cfg(cfg)
-        ctx = replace(_spill_context(head_dim, window_mode), execution_plan=plan)
-        pq = _spill_query(head_dim, window_mode, cfg.block_m, cfg.fuse_query_quantization)
-        out = torch.empty_like(fix.query_bhsd)
-        lse = torch.empty(fix.query_bhsd.shape[:3], device=dev, dtype=torch.float32)
-        probes: list[Callable[[], object]] = [
-            lambda: nv_launch.launch_attention_into(ctx, pq, out),
-            lambda: nv_launch.launch_attention_into(ctx, pq, out, lse=lse),
-        ]
-        return triton_spills(piper_attention_nvidia_kernel, probes)
-
-    def runners(
+    def _make_spill_launcher(
         shape: NvidiaAttentionShape,
-    ) -> list[Callable[[nv_tuning.NvidiaAttentionConfig], torch.Tensor]]:
-        head_dim, window_mode, quantized_query = shape
-        out_runners: list[Callable[[nv_tuning.NvidiaAttentionConfig], torch.Tensor]] = []
-        for idx, wl in enumerate(attention_workloads(head_dim, window_mode)):
-            fix = make_attention_fixture(
-                dev,
-                wl,
-                seed=100 + head_dim + WINDOW_MODES.index(window_mode) * 10 + idx,
-                qk_quantization="per_thread",
-                compute_reference=(idx == 0),
+        cfg: nv_tuning.NvidiaAttentionConfig,
+        get_fixture: Callable[[int, WindowMode], AttentionFixture],
+    ) -> Callable[[torch.Tensor, torch.Tensor | None], object]:
+        key = (shape[0], shape[1])
+        if key not in spill_ctx_cache:
+            spill_ctx_cache[key] = _prepare_nvidia_context(get_fixture(*key))
+        q_key = (*key, cfg.block_m, cfg.fuse_query_quantization)
+        if q_key not in spill_q_cache:
+            fix = get_fixture(*key)
+            spill_q_cache[q_key] = nv_launch.prepare_query(
+                fix.query_bhsd,
+                fix.scale,
+                execution_plan=PiperAttentionExecutionPlan(
+                    block_m=cfg.block_m,
+                    fuse_query_quantization=cfg.fuse_query_quantization,
+                ),
             )
-            if fix.reference_bhsd is not None:
-                reference_by_shape[tuple(fix.reference_bhsd.shape)] = fix.reference_bhsd
-            base_ctx = nv_launch.prepare_context(
-                fix.key_bhsd,
-                fix.value_bhsd,
-                is_causal=wl.is_causal,
-                execution_plan=PiperAttentionExecutionPlan(block_m=64),
-                window_left=wl.window_left,
-                window_right=wl.window_right,
+        ctx = replace(spill_ctx_cache[key], execution_plan=_plan_from_cfg(cfg))
+        pq = spill_q_cache[q_key]
+        return lambda out, lse: nv_launch.launch_attention_into(ctx, pq, out, lse=lse)
+
+    def _make_runner(
+        shape: NvidiaAttentionShape,
+        fix: AttentionFixture,
+        output: torch.Tensor,
+    ) -> Callable[[nv_tuning.NvidiaAttentionConfig], torch.Tensor]:
+        quantized_query = shape[2]
+        base_ctx = _prepare_nvidia_context(fix)
+        prequant_queries = (
+            {
+                bm: nv_launch.prepare_query(
+                    fix.query_bhsd,
+                    fix.scale,
+                    execution_plan=PiperAttentionExecutionPlan(
+                        block_m=bm,
+                        fuse_query_quantization=False,
+                    ),
+                )
+                for bm in (64, 128)
+            }
+            if quantized_query
+            else {}
+        )
+
+        def _run(cfg: nv_tuning.NvidiaAttentionConfig) -> torch.Tensor:
+            plan = _plan_from_cfg(cfg)
+            ctx = replace(base_ctx, execution_plan=plan)
+            pq = (
+                prequant_queries[cfg.block_m]
+                if quantized_query
+                else nv_launch.prepare_query(fix.query_bhsd, fix.scale, execution_plan=plan)
             )
-            prequant_queries: dict[int, PreparedQueryOperands] = {}
-            if quantized_query:
-                for bm in (64, 128):
-                    prequant_queries[bm] = nv_launch.prepare_query(
-                        fix.query_bhsd,
-                        fix.scale,
-                        execution_plan=PiperAttentionExecutionPlan(
-                            block_m=bm,
-                            fuse_query_quantization=False,
-                        ),
-                    )
-            output = torch.empty_like(fix.query_bhsd)
+            return nv_launch.launch_attention_into(ctx, pq, output)
 
-            def _make_runner(
-                f: AttentionFixture = fix,
-                ctx_base: PreparedContextOperands = base_ctx,
-                pq_map: dict[int, PreparedQueryOperands] = prequant_queries,
-                out_buf: torch.Tensor = output,
-                qq: bool = quantized_query,
-            ) -> Callable[[nv_tuning.NvidiaAttentionConfig], torch.Tensor]:
-                def _run(cfg: nv_tuning.NvidiaAttentionConfig) -> torch.Tensor:
-                    plan = _plan_from_cfg(cfg)
-                    ctx = replace(ctx_base, execution_plan=plan)
-                    pq = (
-                        pq_map[cfg.block_m]
-                        if qq
-                        else nv_launch.prepare_query(f.query_bhsd, f.scale, execution_plan=plan)
-                    )
-                    return nv_launch.launch_attention_into(ctx, pq, out_buf)
+        return _run
 
-                return _run
-
-            out_runners.append(_make_runner())
-        return out_runners
-
-    return StageHarness(
-        runners=runners,
-        spills=spills,
-        check=make_attention_checker(reference_by_shape),
+    return build_attention_harness(
+        dev,
+        target,
+        kernel=piper_attention_nvidia_kernel,
+        qk_quantization="per_thread",
+        seed_base=100,
+        make_runner=_make_runner,
+        make_spill_launcher=_make_spill_launcher,
+        make_fixture=make_attention_fixture,
     )
 
 

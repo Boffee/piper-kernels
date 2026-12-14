@@ -6,7 +6,8 @@ import importlib
 import pkgutil
 from collections import defaultdict
 from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, fields, is_dataclass, replace
+from dataclasses import asdict, dataclass, fields, is_dataclass, replace
+from functools import cache
 from pathlib import Path
 from types import MappingProxyType, ModuleType
 from typing import Any
@@ -21,6 +22,7 @@ from ._space import (
     CandidateFamily,
     CandidateValidator,
     FixedCandidate,
+    Guard,
     SpaceEntry,
     expand_coarse_space,
     expand_refine_space,
@@ -394,6 +396,34 @@ def resolve_tuning_arch(tuning_mod: ModuleType, target: AcceleratorTarget) -> st
     raise KeyError(f"Unsupported tuning target {target} in {tuning_mod.__name__}")
 
 
+def resolve_prod_tuning[ArchT](
+    resolve_arch_tuning: Callable[[AcceleratorTarget], ArchT | None],
+    target: AcceleratorTarget,
+) -> ArchT:
+    """Resolve ``target``'s production arch tuning table or raise ``ValueError``."""
+    prod = resolve_arch_tuning(target)
+    if prod is None:
+        raise ValueError(f"Unsupported {target.backend.upper()} target {target}")
+    return prod
+
+
+PDL_SUPPORT_GUARD: Guard[Callable[[AcceleratorTarget, object], bool]] = Guard(
+    "requires hardware PDL support", lambda t, _s: t.supports_pdl
+)
+
+
+def pdl_toggle_space(
+    enable_reason: str = "PDL gdc_wait + gdc_launch_dependents",
+    *,
+    disable_reason: str = "standard launch (PDL disabled)",
+) -> tuple[FixedCandidate[bool], FixedCandidate[bool]]:
+    """Return the standard ``(False, True)`` PDL space guarded by ``target.supports_pdl``."""
+    return (
+        FixedCandidate(False, reason=disable_reason),
+        FixedCandidate(True, reason=enable_reason, when=PDL_SUPPORT_GUARD),
+    )
+
+
 def apply_stage_patch[ArchT](base_table: ArchT, field_name: str, patch: object) -> ArchT:
     """Return a copy of ``base_table`` with ``patch`` applied to ``field_name``."""
     if not hasattr(base_table, field_name):
@@ -742,6 +772,138 @@ def register_stage[ShapeT, CfgT](
     return normalized
 
 
+def _single_field_patch(val: object) -> object:
+    return asdict(val) if is_dataclass(val) and not isinstance(val, type) else val
+
+
+def _identity_spill_key(_shape: str, cfg: Hashable) -> Hashable:
+    return cfg
+
+
+@dataclass(frozen=True, slots=True)
+class VendorPlugin[ArchT, BackendT]:
+    """Bound vendor tuning/backend surface for one autotune ``amd.py`` / ``nvidia.py`` module."""
+
+    backends: tuple[str, ...]
+    tuning: ModuleType
+    resolve: Callable[[AcceleratorTarget], ArchT | None]
+    make_backend: Callable[[ArchT], BackendT]
+
+    def resolve_prod(self, target: AcceleratorTarget) -> ArchT:
+        """Resolve ``target``'s production arch tuning table or raise ``ValueError``."""
+        return resolve_prod_tuning(self.resolve, target)
+
+    def field_backend(
+        self, target: AcceleratorTarget, field_name: str
+    ) -> Callable[[object], BackendT]:
+        """Return a cached ``cfg -> BackendT`` builder overriding ``field_name`` on ``target``."""
+        prod = self.resolve_prod(target)
+
+        @cache
+        def _make(cfg: object) -> BackendT:
+            return self.make_backend(replace(prod, **{field_name: cfg}))  # type: ignore[type-var]
+
+        return _make
+
+    def rules_backend[*Args](
+        self,
+        target: AcceleratorTarget,
+        rules_field: str,
+        build_rules: Callable[[*Args], object],
+        *,
+        prepend: bool = False,
+        stage_overrides: Mapping[str, object] | None = None,
+    ) -> Callable[[*Args], BackendT]:
+        """Return a cached backend builder overriding ``rules_field.rules`` on ``target``.
+
+        ``build_rules`` may return either a single rule object or a ``tuple``/``list`` of rules.
+        """
+        prod = self.resolve_prod(target)
+        base_stage = getattr(prod, rules_field)
+        tail_rules: tuple[object, ...] = tuple(base_stage.rules) if prepend else ()
+        overrides = dict(stage_overrides) if stage_overrides is not None else {}
+
+        @cache
+        def _make(*args: *Args) -> BackendT:
+            built = build_rules(*args)
+            new_rules: tuple[object, ...] = (
+                tuple(built) if isinstance(built, (tuple, list)) else (built,)
+            )
+            patched_stage = replace(base_stage, rules=(*new_rules, *tail_rules), **overrides)
+            return self.make_backend(replace(prod, **{rules_field: patched_stage}))  # type: ignore[type-var]
+
+        return _make
+
+    def prepare_field[CfgT](
+        self,
+        field_name: str,
+        build: Callable[
+            [torch.device, AcceleratorTarget, Callable[[CfgT], BackendT]],
+            StageHarness[str, CfgT],
+        ],
+    ) -> Callable[[torch.device, AcceleratorTarget], StageHarness[str, CfgT]]:
+        """Build a lazy ``prepare`` callback wired to ``self.field_backend(target, field_name)``."""
+
+        def _prepare(dev: torch.device, target: AcceleratorTarget) -> StageHarness[str, CfgT]:
+            return build(dev, target, self.field_backend(target, field_name))
+
+        return _prepare
+
+    def register_field_stage[CfgT: Hashable](
+        self,
+        *,
+        stage_id: str,
+        description: str,
+        patch_field: str,
+        space: tuple[SpaceEntry[CfgT], ...],
+        prepare: Callable[[torch.device, AcceleratorTarget], StageHarness[str, CfgT]],
+        shape: str | None = None,
+        spill_key: Callable[[str, CfgT], Hashable] | None = _identity_spill_key,
+        coarse_anchor_only: bool = False,
+    ) -> StageDefinition[str, CfgT]:
+        """Register a single-shape scalar or dataclass ``patch_field`` stage for this vendor."""
+        shape_label = patch_field if shape is None else shape
+        return register_stage(
+            StageDefinition[str, CfgT](
+                stage_id=stage_id,
+                backends=self.backends,
+                description=description,
+                tuning=self.tuning,
+                patch_field=patch_field,
+                shapes=(shape_label,),
+                space=space,
+                spill_key=spill_key,
+                prod_cfg=lambda arch, _s: getattr(arch, patch_field),
+                build_patch=lambda rep: _single_field_patch(rep.results[0].winner),
+                candidate_patch=lambda _s, cfg: _single_field_patch(cfg),
+                prepare=prepare,
+                coarse_anchor_only=coarse_anchor_only,
+            )
+        )
+
+    def register_pdl_stage(
+        self,
+        *,
+        stage_id: str,
+        description: str,
+        enable_reason: str,
+        prepare: Callable[[torch.device, AcceleratorTarget], StageHarness[str, bool]],
+        patch_field: str = "use_pdl",
+        shape: str | None = None,
+        disable_reason: str = "standard launch (PDL disabled)",
+    ) -> StageDefinition[str, bool]:
+        """Register a standard NVIDIA boolean PDL toggle stage for this vendor."""
+        return self.register_field_stage(
+            stage_id=stage_id,
+            description=description,
+            patch_field=patch_field,
+            shape=shape,
+            space=pdl_toggle_space(enable_reason, disable_reason=disable_reason),
+            spill_key=lambda _s, on: on,
+            prepare=prepare,
+        )
+
+
 def discover_plugins() -> tuple[StageDefinition[Any, Any], ...]:
     """Auto-import every flat plugin or plugin subpackage under ``scripts/autotune/`` once."""
     global _DISCOVERED  # noqa: PLW0603
@@ -799,11 +961,13 @@ def select_stages(
 
 
 __all__ = [
+    "PDL_SUPPORT_GUARD",
     "CandidateRunner",
     "PatchBuilder",
     "RulesBuilder",
     "StageDefinition",
     "StageHarness",
+    "VendorPlugin",
     "apply_stage_patch",
     "bound_sort_key",
     "build_stage_patch",
@@ -817,9 +981,11 @@ __all__ = [
     "enforce_monotonic_key",
     "make_candidate_validator",
     "match_stage_selectors",
+    "pdl_toggle_space",
     "prune_identical_tiers",
     "prune_subsumed_rules",
     "register_stage",
+    "resolve_prod_tuning",
     "resolve_tuning_arch",
     "select_stages",
     "stage_coverage_summary",

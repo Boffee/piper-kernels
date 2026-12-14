@@ -10,6 +10,7 @@ import torch
 from _accelerators import rdna4_available
 
 from piper_kernels._triton.targets import AcceleratorTarget
+from scripts.autotune import engine
 from scripts.autotune.piper_attention import _harness as piper_harness
 from scripts.autotune.piper_attention import amd as amd_stages
 from scripts.autotune.piper_attention import nvidia as nv_stages
@@ -40,8 +41,9 @@ def test_piper_attention_spill_probes_wire_exact_kernels_and_flags(
             reference_bhsd=None,
         )
 
+    monkeypatch.setattr(engine, "triton_spills", _fake_triton_spills)
+
     # 1. NVIDIA attention spill probe
-    monkeypatch.setattr(nv_stages, "triton_spills", _fake_triton_spills)
     monkeypatch.setattr(nv_stages, "make_attention_fixture", _fake_attn_fixture)
     monkeypatch.setattr(
         nv_stages.nv_launch,
@@ -74,7 +76,6 @@ def test_piper_attention_spill_probes_wire_exact_kernels_and_flags(
 
     # 2. AMD attention spill probe
     launched_args.clear()
-    monkeypatch.setattr(amd_stages, "triton_spills", _fake_triton_spills)
     monkeypatch.setattr(amd_stages, "make_attention_fixture", _fake_attn_fixture)
     monkeypatch.setattr(
         amd_stages.amd_launch, "prepare_context", lambda *_a, **_kw: SimpleNamespace()

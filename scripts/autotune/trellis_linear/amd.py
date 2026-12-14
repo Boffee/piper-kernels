@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import asdict, replace
+from dataclasses import replace
 from functools import cache
 
 import torch
@@ -13,7 +13,6 @@ from piper_kernels._triton.targets import (
     AcceleratorTarget,
     device_sm_count,
 )
-from piper_kernels.ops._linear.convrot.trellis import dispatch as trellis_dispatch
 from piper_kernels.ops._linear.convrot.trellis._amd import backend as amd_backend
 from piper_kernels.ops._linear.convrot.trellis._amd import kernels as amd_kernels
 from piper_kernels.ops._linear.convrot.trellis._amd import launch as amd_launch
@@ -31,8 +30,10 @@ from ..engine import (
     StageDefinition,
     StageHarness,
     StageReport,
+    VendorPlugin,
     bound_sort_key,
     compress_rules,
+    max_kernel_spills,
     prune_subsumed_rules,
     register_stage,
     triton_spills,
@@ -42,6 +43,14 @@ from ._harness import (
     fixture_plan_inputs,
     make_cached_plan_runner,
     make_prepared_fixture,
+    register_scratch_stage,
+)
+
+_AMD = VendorPlugin(
+    backends=("hip",),
+    tuning=amd_tuning,
+    resolve=amd_tuning.resolve_arch_tuning,
+    make_backend=amd_backend.make_backend,
 )
 
 # (rows, tier) mirroring the 14 rule tiers in _amd/tuning.json:
@@ -179,19 +188,9 @@ def _amd_gemm_workloads(rows: int, tier: str) -> tuple[tuple[int, int, int], ...
 def _prepare_amd_gemm(
     dev: torch.device, target: AcceleratorTarget
 ) -> StageHarness[tuple[int, str], amd_tuning.AmdGemmTileConfig]:
-    prod = amd_tuning.resolve_arch_tuning(target)
-    if prod is None:
-        raise ValueError(f"Unsupported AMD target {target}")
+    prod = _AMD.resolve_prod(target)
     num_sms = max(1, device_sm_count(dev))
-
-    @cache
-    def make_be(cfg: amd_tuning.AmdGemmTileConfig) -> amd_backend.AmdBackend:
-        return amd_backend.make_backend(
-            replace(
-                prod,
-                gemm=replace(prod.gemm, rules=(amd_tuning.AmdGemmTileRule(cfg=cfg),)),
-            )
-        )
+    make_be = _AMD.rules_backend(target, "gemm", lambda cfg: amd_tuning.AmdGemmTileRule(cfg=cfg))
 
     spill_fixtures: dict[int, PreparedLinearFixture] = {
         bs: make_prepared_fixture(
@@ -240,9 +239,7 @@ def _prepare_amd_gemm(
                             spec=s,
                         )
                     )
-        return triton_spills(
-            amd_kernels.trellis_w8a8_gemm_amd_kernel, probes, include_amd_sgpr=True
-        )
+        return max_kernel_spills(target, [(amd_kernels.trellis_w8a8_gemm_amd_kernel, probes)])
 
     def runners(
         shape: tuple[int, str],
@@ -582,23 +579,20 @@ def _probe_amd_gemv_spills(
     )
 
 
+def _amd_gemv_rules(cfg: amd_tuning.AmdGemvConfig) -> tuple[amd_tuning.AmdGemvRule, ...]:
+    if isinstance(cfg, amd_tuning.AmdGemvWaveConfig):
+        return (amd_tuning.AmdGemvRule(cfg=cfg),)
+    return (
+        amd_tuning.AmdGemvRule(block_size=256, max_rows=4, cfg=cfg),
+        amd_tuning.AmdGemvRule(cfg=amd_tuning.AmdGemvWaveConfig()),
+    )
+
+
 def _prepare_amd_gemv(
     dev: torch.device, target: AcceleratorTarget
 ) -> StageHarness[_AmdGemvShape, amd_tuning.AmdGemvConfig]:
-    prod = amd_tuning.resolve_arch_tuning(target)
-    if prod is None:
-        raise ValueError(f"Unsupported AMD target {target}")
+    make_be = _AMD.rules_backend(target, "gemv", _amd_gemv_rules)
     num_sms = max(1, device_sm_count(dev))
-
-    @cache
-    def make_be(cfg: amd_tuning.AmdGemvConfig) -> amd_backend.AmdBackend:
-        catchall = amd_tuning.AmdGemvRule(cfg=amd_tuning.AmdGemvWaveConfig())
-        rules: tuple[amd_tuning.AmdGemvRule, ...] = (
-            (amd_tuning.AmdGemvRule(cfg=cfg),)
-            if isinstance(cfg, amd_tuning.AmdGemvWaveConfig)
-            else (amd_tuning.AmdGemvRule(block_size=256, max_rows=4, cfg=cfg), catchall)
-        )
-        return amd_backend.make_backend(replace(prod, gemv=replace(prod.gemv, rules=rules)))
 
     @cache
     def _spill_fixture(bs: int, rows: int, k: int) -> tuple[PreparedLinearFixture, torch.Tensor]:
@@ -777,19 +771,15 @@ def _make_fused_runner(
 def _prepare_amd_gemv_fused(
     dev: torch.device, target: AcceleratorTarget
 ) -> StageHarness[tuple[int, int, int | None], amd_tuning.AmdGemvFusedConfig]:
-    prod = amd_tuning.resolve_arch_tuning(target)
-    if prod is None:
-        raise ValueError(f"Unsupported AMD target {target}")
+    make_be = _AMD.rules_backend(
+        target,
+        "gemv_fused",
+        lambda in_features, rows, cfg: amd_tuning.AmdGemvFusedRule(
+            in_features=in_features, max_rows=rows, cfg=cfg
+        ),
+        prepend=True,
+    )
     num_sms = max(1, device_sm_count(dev))
-
-    @cache
-    def make_be(
-        in_features: int, rows: int, cfg: amd_tuning.AmdGemvFusedConfig
-    ) -> amd_backend.AmdBackend:
-        rule = amd_tuning.AmdGemvFusedRule(in_features=in_features, max_rows=rows, cfg=cfg)
-        return amd_backend.make_backend(
-            replace(prod, gemv_fused=replace(prod.gemv_fused, rules=(rule, *prod.gemv_fused.rules)))
-        )
 
     @cache
     def _spill_fixture(
@@ -897,99 +887,41 @@ _AMD_SCRATCH_WORKLOADS: tuple[tuple[int, int, int, int], ...] = (
 )
 
 
-def _prepare_amd_scratch(
-    dev: torch.device, target: AcceleratorTarget
-) -> StageHarness[str, amd_tuning.AmdScratchTuning]:
-    prod = amd_tuning.resolve_arch_tuning(target)
-    if prod is None:
-        raise ValueError(f"Unsupported AMD target {target}")
-
-    @cache
-    def make_be(cfg: amd_tuning.AmdScratchTuning) -> amd_backend.AmdBackend:
-        return amd_backend.make_backend(replace(prod, scratch=cfg))
-
-    def runners(_shape: str) -> list[Callable[[amd_tuning.AmdScratchTuning], torch.Tensor]]:
-        out: list[Callable[[amd_tuning.AmdScratchTuning], torch.Tensor]] = []
-        for idx, (rows, n, k, bs) in enumerate(_AMD_SCRATCH_WORKLOADS):
-            fix = make_prepared_fixture(
-                dev,
-                rows=rows,
-                out_features=n,
-                in_features=k,
-                block_size=bs,
-                seed=780 + idx,
-            )
-
-            def _make_runner(
-                f: PreparedLinearFixture = fix,
-            ) -> Callable[[amd_tuning.AmdScratchTuning], torch.Tensor]:
-                def _run(cfg: amd_tuning.AmdScratchTuning) -> torch.Tensor:
-                    return trellis_dispatch.linear_prepared(
-                        f.input_qdata,
-                        f.input_scale,
-                        f.bitstreams,
-                        f.block_scales,
-                        f.scale,
-                        f.row_offsets,
-                        None,
-                        f.block_size,
-                        f.output.dtype,
-                        target=target,
-                        backend=make_be(cfg),
-                    )
-
-                return _run
-
-            out.append(_make_runner())
-        return out
-
-    return StageHarness(runners=runners)
-
-
-SCRATCH = register_stage(
-    StageDefinition[str, amd_tuning.AmdScratchTuning](
-        stage_id="trellis_linear.scratch",
-        backends=("hip",),
-        description=(
-            "Tune AMD scratch decode-budget sizing for Infinity Cache chunked fallback workloads."
-        ),
-        tuning=amd_tuning,
-        patch_field="scratch",
-        shapes=("scratch",),
-        space=(
-            CandidateFamily(
-                amd_tuning.AmdScratchTuning,
-                name="AmdScratchTuning[uniform]",
-                axes={
-                    "default_bytes": (16 * 1024 * 1024, 32 * 1024 * 1024, 64 * 1024 * 1024),
-                    "large_bytes": (16 * 1024 * 1024, 32 * 1024 * 1024, 64 * 1024 * 1024),
-                    "large_min_rows": None,
-                    "large_min_in_features": 0,
-                },
-                where=(
-                    Guard(
-                        "uniform budget keeps large_bytes == default_bytes",
-                        lambda _t, _s, c: c.large_bytes == c.default_bytes,
-                    ),
+SCRATCH = register_scratch_stage(
+    _AMD,
+    description=(
+        "Tune AMD scratch decode-budget sizing for Infinity Cache chunked fallback workloads."
+    ),
+    space=(
+        CandidateFamily(
+            amd_tuning.AmdScratchTuning,
+            name="AmdScratchTuning[uniform]",
+            axes={
+                "default_bytes": (16 * 1024 * 1024, 32 * 1024 * 1024, 64 * 1024 * 1024),
+                "large_bytes": (16 * 1024 * 1024, 32 * 1024 * 1024, 64 * 1024 * 1024),
+                "large_min_rows": None,
+                "large_min_in_features": 0,
+            },
+            where=(
+                Guard(
+                    "uniform budget keeps large_bytes == default_bytes",
+                    lambda _t, _s, c: c.large_bytes == c.default_bytes,
                 ),
             ),
-            CandidateFamily(
-                amd_tuning.AmdScratchTuning,
-                name="AmdScratchTuning[tiered]",
-                axes={
-                    "default_bytes": (16 * 1024 * 1024, 32 * 1024 * 1024),
-                    "large_bytes": (64 * 1024 * 1024,),
-                    "large_min_rows": (256, 512, 1024),
-                    "large_min_in_features": (0, 4096, 8192),
-                },
-            ),
         ),
-        prod_cfg=lambda arch, _s: arch.scratch,
-        build_patch=lambda rep: asdict(rep.results[0].winner),
-        candidate_patch=lambda _s, cfg: asdict(cfg),
-        prepare=_prepare_amd_scratch,
-        coarse_anchor_only=False,
-    )
+        CandidateFamily(
+            amd_tuning.AmdScratchTuning,
+            name="AmdScratchTuning[tiered]",
+            axes={
+                "default_bytes": (16 * 1024 * 1024, 32 * 1024 * 1024),
+                "large_bytes": (64 * 1024 * 1024,),
+                "large_min_rows": (256, 512, 1024),
+                "large_min_in_features": (0, 4096, 8192),
+            },
+        ),
+    ),
+    workloads=_AMD_SCRATCH_WORKLOADS,
+    seed_base=780,
 )
 
 __all__ = [

@@ -11,20 +11,14 @@ import torch
 
 from piper_kernels._triton.runtime import device_sm_count
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.attention import TrellisKVPagePool
 from piper_kernels.attention._trellis_kv import kernels as trellis_kernels
 from piper_kernels.attention._trellis_kv._nvidia import backend as nv_backend
 from piper_kernels.attention._trellis_kv._nvidia import kernels as nv_kernels
 from piper_kernels.attention._trellis_kv._nvidia import tuning as nv_tuning
-from piper_kernels.attention._trellis_kv._tuning import (
-    ReduceRule,
-    Rule,
-    SparseUnionConfig,
-    TailConfig,
-)
-from piper_kernels.attention._trellis_kv.dispatch import freeze_trellis_kv_pages_dispatch
+from piper_kernels.attention._trellis_kv._tuning import Rule, TailConfig
 
 from ..engine import (
+    PDL_SUPPORT_GUARD,
     CandidateFamily,
     FixedCandidate,
     Guard,
@@ -32,30 +26,33 @@ from ..engine import (
     StageDefinition,
     StageHarness,
     StageReport,
+    VendorPlugin,
+    build_workload_stage_harness,
     collapse_runs,
+    max_kernel_spills,
     register_stage,
-    triton_spills,
 )
 from ._harness import (
     KV_HEADS,
-    REDUCE_SHAPES,
-    SPARSE_UNION_SHAPES,
-    TAIL_SHAPES,
     build_dm_rules,
     build_reduce_rules,
-    build_sparse_union_rules,
-    build_sparse_union_space,
+    make_encoder_runner,
     make_frozen_spill_probe,
     make_pool,
-    match_sparse_union_prod,
     prepare_frozen_stage,
-    prepare_reduce_stage,
-    prepare_sparse_union_stage,
-    prepare_tail_stage,
+    register_reduce_stage,
+    register_sparse_union_stage,
+    register_tail_stage,
     run_attn,
 )
 
-_HASH_UCAP = nv_tuning.NVIDIA_SPARSE_UNION_HASH_MAX_UCAP_64K
+_NV = VendorPlugin(
+    backends=("cuda",),
+    tuning=nv_tuning,
+    resolve=nv_tuning.resolve_arch_tuning,
+    make_backend=nv_backend.make_backend,
+)
+
 _ENCODER_SHAPES: tuple[tuple[str, int, int], ...] = (
     tuple(("smem", bpw, d) for bpw in (2, 3, 4, 5, 6) for d in (128, 256))
     + tuple(("small_1pair", bpw, 128) for bpw in (2, 3, 4, 5, 6))
@@ -88,16 +85,8 @@ def _frozen_kernel(cfg: nv_tuning.NvidiaFrozenConfig) -> object:
 def _prepare_frozen(
     dev: torch.device, target: AcceleratorTarget
 ) -> StageHarness[tuple[int, int], nv_tuning.NvidiaFrozenConfig]:
-    prod = nv_tuning.resolve_arch_tuning(target)
-    assert prod is not None
-
-    @cache
-    def make_be(d: int, cfg: nv_tuning.NvidiaFrozenConfig) -> nv_backend.NvidiaBackend:
-        return nv_backend.make_backend(
-            replace(prod, frozen=replace(prod.frozen, rules=(Rule(d=d, cfg=cfg),)))
-        )
-
-    spills = make_frozen_spill_probe(dev, kernel_for_cfg=_frozen_kernel, make_be=make_be)
+    make_be = _NV.rules_backend(target, "frozen", lambda d, cfg: Rule(d=d, cfg=cfg))
+    spills = make_frozen_spill_probe(dev, target, kernel_for_cfg=_frozen_kernel, make_be=make_be)
     return prepare_frozen_stage(dev, make_be=make_be, spills_fn=spills)
 
 
@@ -170,136 +159,51 @@ FROZEN = register_stage(
 
 
 # ---------------------------------------------------------------------------
-# NVIDIA live-tail attention (writable -> tail.rules)
+# NVIDIA live-tail, Split-KV reduction, and sparse block union
 # ---------------------------------------------------------------------------
 
-
-def _prepare_tail(
-    dev: torch.device, target: AcceleratorTarget
-) -> StageHarness[tuple[int, int], TailConfig]:
-    prod = nv_tuning.resolve_arch_tuning(target)
-    assert prod is not None
-    return prepare_tail_stage(
-        dev,
-        target,
-        make_be=cache(
-            lambda d, cfg: nv_backend.make_backend(
-                replace(prod, tail=replace(prod.tail, fused_max_cap=0, rules=(Rule(d=d, cfg=cfg),)))
-            )
-        ),
-    )
-
-
-TAIL = register_stage(
-    StageDefinition(
-        stage_id="trellis_kv.tail",
-        backends=("cuda",),
-        description="Tune NVIDIA tail.rules across tail_len=64/256 with 3-regime spill checks.",
-        tuning=nv_tuning,
-        rules_field="tail",
-        shapes=TAIL_SHAPES,
-        space=(
-            CandidateFamily(
-                TailConfig,
-                axes={
-                    "bm": (16, 32, 64),
-                    "bn": lambda _t, s: (32, 64) if s[0] == 128 else (16, 32),
-                    "warps": (4, 8),
-                    "stages": (2, 3),
-                },
-                where=(
-                    Guard(
-                        "tile area <=4096 (D=128) or <=1024 (D=256) to fit SMEM budget",
-                        lambda _t, s, c: c.bm * c.bn <= (4096 if s[0] == 128 else 1024),
-                    ),
+TAIL = register_tail_stage(
+    _NV,
+    vendor_name="NVIDIA",
+    space=(
+        CandidateFamily(
+            TailConfig,
+            axes={
+                "bm": (16, 32, 64),
+                "bn": lambda _t, s: (32, 64) if s[0] == 128 else (16, 32),
+                "warps": (4, 8),
+                "stages": (2, 3),
+            },
+            where=(
+                Guard(
+                    "tile area <=4096 (D=128) or <=1024 (D=256) to fit SMEM budget",
+                    lambda _t, s, c: c.bm * c.bn <= (4096 if s[0] == 128 else 1024),
                 ),
             ),
         ),
-        spill_key=lambda s, c: (s[0], s[1] <= 64, c),
-        prod_cfg=lambda arch, s: nv_tuning.match_rule(arch.tail.rules, head_dim=s[0], m=s[1]),
-        build_rules=build_dm_rules,
-        candidate_rule=lambda s, c: Rule(d=s[0], max_m=s[1], cfg=c),
-        prepare=_prepare_tail,
-    )
+    ),
+    spill_key=lambda s, c: (s[0], s[1] <= 64, c),
+    tail_overrides={"fused_max_cap": 0},
 )
 
-
-# ---------------------------------------------------------------------------
-# NVIDIA Split-KV reduction (writable -> reduce.rules)
-# ---------------------------------------------------------------------------
-
-
-REDUCE = register_stage(
-    StageDefinition(
-        stage_id="trellis_kv.reduce",
-        backends=("cuda",),
-        description="Tune NVIDIA reduce.rules across decode+prefill and D=128/256 with spills.",
-        tuning=nv_tuning,
-        rules_field="reduce",
-        shapes=REDUCE_SHAPES,
-        space=(
-            CandidateFamily(
-                nv_tuning.NvidiaReduceConfig,
-                axes={"block_s": (4, 8, 16, 32), "warps": (1, 2, 4, 8)},
-            ),
+REDUCE = register_reduce_stage(
+    _NV,
+    description="Tune NVIDIA reduce.rules across decode+prefill and D=128/256 with spills.",
+    space=(
+        CandidateFamily(
+            nv_tuning.NvidiaReduceConfig,
+            axes={"block_s": (4, 8, 16, 32), "warps": (1, 2, 4, 8)},
         ),
-        spill_key=lambda _s, c: c,
-        prod_cfg=lambda arch, sk: nv_tuning.match_split_k_rule(
-            arch.reduce.rules, has_frozen=True, split_k=sk
-        ),
-        build_rules=build_reduce_rules,
-        candidate_rule=lambda sk, c: ReduceRule(max_split_k=sk, cfg=c),
-        prepare=prepare_reduce_stage,
-    )
+    ),
 )
 
-
-# ---------------------------------------------------------------------------
-# NVIDIA sparse block union (writable -> sparse_union.rules)
-# ---------------------------------------------------------------------------
-
-
-def _prepare_sparse_union(
-    dev: torch.device, target: AcceleratorTarget
-) -> StageHarness[tuple[bool, int, int, int, int], SparseUnionConfig]:
-    prod = nv_tuning.resolve_arch_tuning(target)
-    assert prod is not None
-    return prepare_sparse_union_stage(
-        dev,
-        make_be=cache(
-            lambda pq, cfg: nv_backend.make_backend(
-                replace(
-                    prod,
-                    sparse_union=replace(
-                        prod.sparse_union,
-                        rules=(nv_tuning.SparseUnionRule(per_query=pq, cfg=cfg),),
-                    ),
-                )
-            )
-        ),
-    )
-
-
-SPARSE_UNION = register_stage(
-    StageDefinition(
-        stage_id="trellis_kv.sparse_union",
-        backends=("cuda",),
-        description="Tune NVIDIA per-query and shared sparse_union.rules across gqa=4/8/16.",
-        tuning=nv_tuning,
-        rules_field="sparse_union",
-        shapes=SPARSE_UNION_SHAPES,
-        space=build_sparse_union_space(
-            vendor="NVIDIA",
-            allowed_bms=(64, 128),
-            max_hash_ucap=_HASH_UCAP,
-            bitonic_max_pad=_bitonic_pad,
-            bitonic_pad_label="4096 SM80 / 8192 other",
-        ),
-        prod_cfg=match_sparse_union_prod,
-        build_rules=build_sparse_union_rules,
-        candidate_rule=lambda s, c: nv_tuning.SparseUnionRule(per_query=s[0], cfg=c),
-        prepare=_prepare_sparse_union,
-    )
+SPARSE_UNION = register_sparse_union_stage(
+    _NV,
+    vendor_name="NVIDIA",
+    allowed_bms=(64, 128),
+    max_hash_ucap=nv_tuning.NVIDIA_SPARSE_UNION_HASH_MAX_UCAP_64K,
+    bitonic_max_pad=_bitonic_pad,
+    bitonic_pad_label="4096 SM80 / 8192 other",
 )
 
 
@@ -365,8 +269,7 @@ def _validate_encoder_cand(
     cfg: nv_tuning.NvidiaEncoderConfig,
 ) -> None:
     tier, bpw, d = shape
-    base = nv_tuning.resolve_arch_tuning(target)
-    assert base is not None
+    base = _NV.resolve_prod(target)
     if tier == "smem":
         rules = (
             nv_tuning.NvidiaEncoderRule(bpw=bpw, d=d, max_pps=cfg.ctas, cfg=cfg),
@@ -391,51 +294,25 @@ def _validate_encoder_cand(
 def _prepare_encoder(
     dev: torch.device, target: AcceleratorTarget
 ) -> StageHarness[tuple[str, int, int], nv_tuning.NvidiaEncoderConfig]:
-    prod = nv_tuning.resolve_arch_tuning(target)
-    assert prod is not None
+    make_be = _NV.rules_backend(
+        target, "encoder", lambda bpw, cfg: nv_tuning.NvidiaEncoderRule(bpw=bpw, cfg=cfg)
+    )
     sms = max(1, device_sm_count(dev))
 
     def _pages_for_pps(pps: int, floor: int) -> int:
         return max(floor, (pps * sms + 127) // 128)
 
-    @cache
-    def make_be(bpw: int, cfg: nv_tuning.NvidiaEncoderConfig) -> nv_backend.NvidiaBackend:
-        return nv_backend.make_backend(
-            replace(
-                prod,
-                encoder=replace(
-                    prod.encoder, rules=(nv_tuning.NvidiaEncoderRule(bpw=bpw, cfg=cfg),)
-                ),
-            )
-        )
-
     def _runner(
         num_pages: int, d: int, bpw: int
     ) -> Callable[[nv_tuning.NvidiaEncoderConfig], torch.Tensor]:
-        gen = torch.Generator(device=dev).manual_seed(500 + num_pages + d + bpw)
-        k = torch.randn((num_pages, 64, 2, d), generator=gen, device=dev, dtype=torch.bfloat16)
-        v = torch.randn((num_pages, 64, 2, d), generator=gen, device=dev, dtype=torch.bfloat16)
-        pids = torch.arange(num_pages, dtype=torch.int32, device=dev)
-        pool = TrellisKVPagePool.empty(
-            num_pages, 2, d, page_tokens=64, key_bpw=bpw, value_bpw=bpw, device=dev
+        return make_encoder_runner(
+            dev,
+            num_pages=num_pages,
+            d=d,
+            bpw=bpw,
+            seed_base=500,
+            make_be=lambda cfg, b=bpw: make_be(b, cfg),
         )
-
-        def _run(cfg: nv_tuning.NvidiaEncoderConfig) -> torch.Tensor:
-            freeze_trellis_kv_pages_dispatch(
-                k,
-                v,
-                pids,
-                pool.key_bitstreams,
-                pool.key_scale,
-                pool.value_bitstreams,
-                pool.value_scale,
-                key_bpw=bpw,
-                value_bpw=bpw,
-                backend=make_be(bpw, cfg),
-            )
-            return pool.key_bitstreams
-
-        return _run
 
     @cache
     def _spill_runner(d: int, bpw: int) -> Callable[[nv_tuning.NvidiaEncoderConfig], torch.Tensor]:
@@ -453,8 +330,8 @@ def _prepare_encoder(
 
     def spills(shape: tuple[str, int, int], cfg: nv_tuning.NvidiaEncoderConfig) -> int:
         run = _spill_runner(shape[2], shape[1])
-        return triton_spills(
-            nv_kernels.trellis_kv_viterbi_encode_paged_nvidia_kernel, lambda: run(cfg)
+        return max_kernel_spills(
+            target, [(nv_kernels.trellis_kv_viterbi_encode_paged_nvidia_kernel, lambda: run(cfg))]
         )
 
     return StageHarness(
@@ -566,242 +443,125 @@ def _make_nv_pdl_q(dev: torch.device, seq_q: int, seed: int, *, batch: int = 1) 
 
 
 def _prepare_pdl_epilogue(dev: torch.device, target: AcceleratorTarget) -> StageHarness[str, bool]:
-    prod = nv_tuning.resolve_arch_tuning(target)
-    assert prod is not None
     pools = {pages: make_pool(dev, 128, pages) for pages in (32, 128, 512)}
     np_by_pages = {
         pages: torch.tensor([pages], dtype=torch.int32, device=dev) for pages in (32, 128, 512)
     }
-
-    @cache
-    def make_be(on: bool) -> nv_backend.NvidiaBackend:
-        return nv_backend.make_backend(replace(prod, pdl_epilogue=on))
-
-    q_probe = _make_nv_pdl_q(dev, 1, 700)
-
-    def runners(_shape: str) -> list[Callable[[bool], torch.Tensor]]:
-        out: list[Callable[[bool], torch.Tensor]] = []
-        for idx, (seq_q, gs, pages) in enumerate(_NV_PDL_EPILOGUE_WORKLOADS):
-            q = _make_nv_pdl_q(dev, seq_q, 710 + idx)
-
-            def _make_runner(
-                q_in: torch.Tensor = q,
-                group_size: int = gs,
-                num_pages: int = pages,
-            ) -> Callable[[bool], torch.Tensor]:
-                def _run(on: bool) -> torch.Tensor:
-                    return run_attn(
-                        q_in,
-                        backend=make_be(on),
-                        pool=pools[num_pages],
-                        pages=(None, np_by_pages[num_pages], num_pages),
-                        convrot_group_size=group_size,
-                    )
-
-                return _run
-
-            out.append(_make_runner())
-        return out
-
-    def spills(_shape: str, on: bool) -> int:
-        if not on:
-            return 0
-        be = make_be(True)
-        probes: list[Callable[[], object]] = [
-            lambda group_size=gs: run_attn(
-                q_probe,
-                backend=be,
-                pool=pools[32],
-                pages=(None, np_by_pages[32], 32),
-                convrot_group_size=group_size,
+    return build_workload_stage_harness(
+        target,
+        workloads=_NV_PDL_EPILOGUE_WORKLOADS,
+        spill_pairs=lambda on: (
+            (
+                (
+                    trellis_kernels.trellis_kv_split_reduce_unrotate_kernel,
+                    ((1, 128, 32), (1, 256, 32)),
+                ),
             )
-            for gs in (128, 256)
-        ]
-        return triton_spills(trellis_kernels.trellis_kv_split_reduce_unrotate_kernel, probes)
-
-    return StageHarness(runners=runners, spills=spills)
-
-
-PDL_EPILOGUE = register_stage(
-    StageDefinition[str, bool](
-        stage_id="trellis_kv.pdl_epilogue",
-        backends=("cuda",),
-        description="Tune NVIDIA pdl_epilogue flag for Split-KV reduce -> ConvRot quant overlap.",
-        tuning=nv_tuning,
-        patch_field="pdl_epilogue",
-        shapes=("pdl_epilogue",),
-        space=(
-            FixedCandidate(False, reason="standard epilogue launch (PDL disabled)"),
-            FixedCandidate(
-                True,
-                reason="PDL gdc_wait + gdc_launch_dependents epilogue",
-                when=Guard("requires hardware PDL support", lambda t, _s: t.supports_pdl),
-            ),
+            if on
+            else ()
         ),
-        spill_key=lambda _s, on: on,
-        prod_cfg=lambda arch, _s: arch.pdl_epilogue,
-        build_patch=lambda rep: rep.results[0].winner,
-        candidate_patch=lambda _s, on: on,
-        prepare=_prepare_pdl_epilogue,
-        coarse_anchor_only=False,
+        make_be=_NV.field_backend(target, "pdl_epilogue"),
+        make_fixture=lambda spec, seed: (_make_nv_pdl_q(dev, spec[0], seed), spec[1], spec[2]),
+        run_fixture=lambda fix, be: run_attn(
+            fix[0],
+            backend=be,
+            pool=pools[fix[2]],
+            pages=(None, np_by_pages[fix[2]], fix[2]),
+            convrot_group_size=fix[1],
+        ),
+        seed_base=710,
     )
+
+
+PDL_EPILOGUE = _NV.register_pdl_stage(
+    stage_id="trellis_kv.pdl_epilogue",
+    description="Tune NVIDIA pdl_epilogue flag for Split-KV reduce -> ConvRot quant overlap.",
+    patch_field="pdl_epilogue",
+    disable_reason="standard epilogue launch (PDL disabled)",
+    enable_reason="PDL gdc_wait + gdc_launch_dependents epilogue",
+    prepare=_prepare_pdl_epilogue,
 )
 
 
 def _prepare_pdl_max_prep_grid_x(
     dev: torch.device, target: AcceleratorTarget
 ) -> StageHarness[str, int]:
-    prod = nv_tuning.resolve_arch_tuning(target)
-    assert prod is not None
     pool = make_pool(dev, 128, 64)
     np_by_batch = {
         batch: torch.full((batch,), 64, dtype=torch.int32, device=dev)
         for batch in _NV_PDL_PREP_BATCHES
     }
-
-    @cache
-    def make_be(cap: int) -> nv_backend.NvidiaBackend:
-        return nv_backend.make_backend(replace(prod, pdl_max_prep_grid_x=cap))
-
-    q_probe = _make_nv_pdl_q(dev, 1, 740)
-
-    def runners(_shape: str) -> list[Callable[[int], torch.Tensor]]:
-        out: list[Callable[[int], torch.Tensor]] = []
-        for idx, batch in enumerate(_NV_PDL_PREP_BATCHES):
-            q = _make_nv_pdl_q(dev, 1, 750 + idx, batch=batch)
-            np_ = np_by_batch[batch]
-
-            def _make_runner(
-                q_in: torch.Tensor = q,
-                np_in: torch.Tensor = np_,
-            ) -> Callable[[int], torch.Tensor]:
-                def _run(cap: int) -> torch.Tensor:
-                    return run_attn(q_in, backend=make_be(cap), pool=pool, pages=(None, np_in, 64))
-
-                return _run
-
-            out.append(_make_runner())
-        return out
-
-    def spills(_shape: str, cap: int) -> int:
-        if not target.supports_pdl:
-            return 0
-        be = make_be(cap)
-        return triton_spills(
-            trellis_kernels.trellis_kv_prep_query_int8_kernel,
-            lambda: run_attn(q_probe, backend=be, pool=pool, pages=(None, np_by_batch[1], 64)),
-        )
-
-    return StageHarness(runners=runners, spills=spills)
-
-
-PDL_MAX_PREP_GRID_X = register_stage(
-    StageDefinition[str, int](
-        stage_id="trellis_kv.pdl_max_prep_grid_x",
-        backends=("cuda",),
-        description="Tune NVIDIA pdl_max_prep_grid_x cutoff for query-prep PDL overlap.",
-        tuning=nv_tuning,
-        patch_field="pdl_max_prep_grid_x",
-        shapes=("pdl_max_prep_grid_x",),
-        space=(
-            FixedCandidate(256, reason="default single-wave prep PDL grid cap"),
-            *(
-                FixedCandidate(
-                    v,
-                    reason=f"prep PDL grid cap {v}",
-                    when=Guard("requires hardware PDL support", lambda t, _s: t.supports_pdl),
-                )
-                for v in (64, 128, 512)
-            ),
+    return build_workload_stage_harness(
+        target,
+        workloads=_NV_PDL_PREP_BATCHES,
+        spill_pairs=(
+            ((trellis_kernels.trellis_kv_prep_query_int8_kernel, (1,)),)
+            if target.supports_pdl
+            else ()
         ),
-        spill_key=lambda _s, _v: True,
-        prod_cfg=lambda arch, _s: arch.pdl_max_prep_grid_x,
-        build_patch=lambda rep: rep.results[0].winner,
-        candidate_patch=lambda _s, v: v,
-        prepare=_prepare_pdl_max_prep_grid_x,
-        coarse_anchor_only=False,
+        make_be=_NV.field_backend(target, "pdl_max_prep_grid_x"),
+        make_fixture=lambda batch, seed: (
+            _make_nv_pdl_q(dev, 1, seed, batch=batch),
+            np_by_batch[batch],
+        ),
+        run_fixture=lambda fix, be: run_attn(
+            fix[0], backend=be, pool=pool, pages=(None, fix[1], 64)
+        ),
+        seed_base=750,
     )
+
+
+PDL_MAX_PREP_GRID_X = _NV.register_field_stage(
+    stage_id="trellis_kv.pdl_max_prep_grid_x",
+    description="Tune NVIDIA pdl_max_prep_grid_x cutoff for query-prep PDL overlap.",
+    patch_field="pdl_max_prep_grid_x",
+    space=(
+        FixedCandidate(256, reason="default single-wave prep PDL grid cap"),
+        *(
+            FixedCandidate(v, reason=f"prep PDL grid cap {v}", when=PDL_SUPPORT_GUARD)
+            for v in (64, 128, 512)
+        ),
+    ),
+    spill_key=lambda _s, _v: True,
+    prepare=_prepare_pdl_max_prep_grid_x,
 )
 
 
 def _prepare_pdl_max_epilogue_tokens(
     dev: torch.device, target: AcceleratorTarget
 ) -> StageHarness[str, int]:
-    prod = nv_tuning.resolve_arch_tuning(target)
-    assert prod is not None
     pool = make_pool(dev, 128, 64)
     np_ = torch.tensor([64], dtype=torch.int32, device=dev)
-
-    @cache
-    def make_be(cap: int) -> nv_backend.NvidiaBackend:
-        return nv_backend.make_backend(replace(prod, pdl_max_epilogue_tokens=cap))
-
-    q_probe = _make_nv_pdl_q(dev, 1, 780)
-
-    def runners(_shape: str) -> list[Callable[[int], torch.Tensor]]:
-        out: list[Callable[[int], torch.Tensor]] = []
-        for idx, seq_q in enumerate((1, 4, 8, 16, 32)):
-            q = _make_nv_pdl_q(dev, seq_q, 790 + idx)
-
-            def _make_runner(q_in: torch.Tensor = q) -> Callable[[int], torch.Tensor]:
-                def _run(cap: int) -> torch.Tensor:
-                    return run_attn(
-                        q_in,
-                        backend=make_be(cap),
-                        pool=pool,
-                        pages=(None, np_, 64),
-                        convrot_group_size=128,
-                    )
-
-                return _run
-
-            out.append(_make_runner())
-        return out
-
-    def spills(_shape: str, cap: int) -> int:
-        if not target.supports_pdl:
-            return 0
-        be = make_be(cap)
-        return triton_spills(
-            trellis_kernels.trellis_kv_split_reduce_unrotate_kernel,
-            lambda: run_attn(
-                q_probe,
-                backend=be,
-                pool=pool,
-                pages=(None, np_, 64),
-                convrot_group_size=128,
-            ),
-        )
-
-    return StageHarness(runners=runners, spills=spills)
-
-
-PDL_MAX_EPILOGUE_TOKENS = register_stage(
-    StageDefinition[str, int](
-        stage_id="trellis_kv.pdl_max_epilogue_tokens",
-        backends=("cuda",),
-        description="Tune NVIDIA pdl_max_epilogue_tokens cutoff for ConvRot epilogue PDL overlap.",
-        tuning=nv_tuning,
-        patch_field="pdl_max_epilogue_tokens",
-        shapes=("pdl_max_epilogue_tokens",),
-        space=(
-            FixedCandidate(8, reason="default decode/MTP epilogue PDL token cap"),
-            *(
-                FixedCandidate(
-                    v,
-                    reason=f"epilogue PDL token cap {v}",
-                    when=Guard("requires hardware PDL support", lambda t, _s: t.supports_pdl),
-                )
-                for v in (4, 16, 32)
-            ),
+    return build_workload_stage_harness(
+        target,
+        workloads=(1, 4, 8, 16, 32),
+        spill_pairs=(
+            ((trellis_kernels.trellis_kv_split_reduce_unrotate_kernel, (1,)),)
+            if target.supports_pdl
+            else ()
         ),
-        spill_key=lambda _s, _v: True,
-        prod_cfg=lambda arch, _s: arch.pdl_max_epilogue_tokens,
-        build_patch=lambda rep: rep.results[0].winner,
-        candidate_patch=lambda _s, v: v,
-        prepare=_prepare_pdl_max_epilogue_tokens,
-        coarse_anchor_only=False,
+        make_be=_NV.field_backend(target, "pdl_max_epilogue_tokens"),
+        make_fixture=lambda seq_q, seed: _make_nv_pdl_q(dev, seq_q, seed),
+        run_fixture=lambda q_in, be: run_attn(
+            q_in, backend=be, pool=pool, pages=(None, np_, 64), convrot_group_size=128
+        ),
+        seed_base=790,
     )
+
+
+PDL_MAX_EPILOGUE_TOKENS = _NV.register_field_stage(
+    stage_id="trellis_kv.pdl_max_epilogue_tokens",
+    description="Tune NVIDIA pdl_max_epilogue_tokens cutoff for ConvRot epilogue PDL overlap.",
+    patch_field="pdl_max_epilogue_tokens",
+    space=(
+        FixedCandidate(8, reason="default decode/MTP epilogue PDL token cap"),
+        *(
+            FixedCandidate(v, reason=f"epilogue PDL token cap {v}", when=PDL_SUPPORT_GUARD)
+            for v in (4, 16, 32)
+        ),
+    ),
+    spill_key=lambda _s, _v: True,
+    prepare=_prepare_pdl_max_epilogue_tokens,
 )
 
 __all__ = [
@@ -814,4 +574,5 @@ __all__ = [
     "SPARSE_UNION",
     "TAIL",
     "build_encoder_rules",
+    "build_reduce_rules",
 ]

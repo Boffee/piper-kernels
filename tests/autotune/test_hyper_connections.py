@@ -10,6 +10,7 @@ import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.ops._hyper_connections.contracts import HcPrepareInputs, MhcRmsProjInputs
+from scripts.autotune import engine
 from scripts.autotune.hyper_connections import _harness as hc_harness
 from scripts.autotune.hyper_connections import amd as amd_hc_stages
 from scripts.autotune.hyper_connections import nvidia as nv_hc_stages
@@ -235,7 +236,7 @@ def test_dense_tc_spill_probes_respect_max_fused_rows_cutoff(
             _cur.append(rows)
             return torch.empty((rows, hidden_dim), dtype=x.dtype)
 
-        monkeypatch.setattr(hc_harness, "triton_spills", _fake_triton_spills)
+        monkeypatch.setattr(engine, "triton_spills", _fake_triton_spills)
         monkeypatch.setattr(hc_harness, "hc_prepare_triton", _fake_hc_prepare_triton)
 
         harness = stage_defn.prepare(cpu, target)

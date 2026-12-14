@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import asdict, replace
-from functools import cache
 
 import torch
 
@@ -20,10 +18,18 @@ from ..engine import (
     StageDefinition,
     StageHarness,
     StageReport,
+    VendorPlugin,
     compress_rules,
     register_stage,
 )
 from ._harness import KernelProbeGroup, build_gemm_harness, build_multi_gemm_harness
+
+_AMD = VendorPlugin(
+    backends=("hip",),
+    tuning=amd_tuning,
+    resolve=amd_tuning.resolve_arch_tuning,
+    make_backend=amd_backend.make_backend,
+)
 
 # (rows, wide_k_8192) sweep grid matching AmdGemmRule axes:
 # - rows <= 64 short batches (including M=1..16 Split-K decode)
@@ -111,15 +117,8 @@ def build_amd_gemm_rules(
 def _prepare_amd_gemm(
     dev: torch.device, target: AcceleratorTarget
 ) -> StageHarness[tuple[int, bool], amd_tuning.AmdGemmConfig]:
-    prod = amd_tuning.resolve_arch_tuning(target)
-    if prod is None:
-        raise ValueError(f"Unsupported AMD target {target}")
-
-    @cache
-    def make_be(cfg: amd_tuning.AmdGemmConfig) -> amd_backend.AmdBackend:
-        return amd_backend.make_backend(
-            replace(prod, gemm=replace(prod.gemm, rules=(amd_tuning.AmdGemmRule(cfg=cfg),)))
-        )
+    prod = _AMD.resolve_prod(target)
+    make_be = _AMD.rules_backend(target, "gemm", lambda cfg: amd_tuning.AmdGemmRule(cfg=cfg))
 
     def spill_groups(
         cfg: amd_tuning.AmdGemmConfig,
@@ -198,50 +197,31 @@ GEMM = register_stage(
 # ---------------------------------------------------------------------------
 
 
-def _prepare_amd_multi_gemm(
-    dev: torch.device, target: AcceleratorTarget
-) -> StageHarness[str, amd_tuning.AmdMultiGemmTuning]:
-    prod = amd_tuning.resolve_arch_tuning(target)
-    if prod is None:
-        raise ValueError(f"Unsupported AMD target {target}")
-
-    @cache
-    def make_vendor(cfg: amd_tuning.AmdMultiGemmTuning) -> amd_backend.AmdBackend:
-        return amd_backend.make_backend(replace(prod, multi_gemm=cfg))
-
-    return build_multi_gemm_harness(dev, target, make_backend_for_cfg=make_vendor, seed_base=840)
-
-
-MULTI_GEMM = register_stage(
-    StageDefinition[str, amd_tuning.AmdMultiGemmTuning](
-        stage_id="convrot_int8_linear.multi_gemm",
-        backends=("hip",),
-        description=(
-            "Tune AMD RDNA4 2..4-projection INT8 small-batch multi_gemm tiles with spill checks."
+MULTI_GEMM = _AMD.register_field_stage(
+    stage_id="convrot_int8_linear.multi_gemm",
+    description=(
+        "Tune AMD RDNA4 2..4-projection INT8 small-batch multi_gemm tiles with spill checks."
+    ),
+    patch_field="multi_gemm",
+    space=(
+        CandidateFamily(
+            amd_tuning.AmdMultiGemmTuning,
+            axes={
+                "block_m": (16, 32),
+                "block_n": (32, 64, 128),
+                "block_k": (64, 128, 256),
+                "num_warps": (4, 8),
+                "num_stages": (1, 2, 3),
+                "explicit_bias_fma": False,
+            },
         ),
-        tuning=amd_tuning,
-        patch_field="multi_gemm",
-        shapes=("multi_gemm",),
-        space=(
-            CandidateFamily(
-                amd_tuning.AmdMultiGemmTuning,
-                axes={
-                    "block_m": (16, 32),
-                    "block_n": (32, 64, 128),
-                    "block_k": (64, 128, 256),
-                    "num_warps": (4, 8),
-                    "num_stages": (1, 2, 3),
-                    "explicit_bias_fma": False,
-                },
-            ),
+    ),
+    prepare=_AMD.prepare_field(
+        "multi_gemm",
+        lambda dev, target, make_be: build_multi_gemm_harness(
+            dev, target, make_backend_for_cfg=make_be, seed_base=840
         ),
-        spill_key=lambda _s, c: c,
-        prod_cfg=lambda arch, _s: arch.multi_gemm,
-        build_patch=lambda rep: asdict(rep.results[0].winner),
-        candidate_patch=lambda _s, cfg: asdict(cfg),
-        prepare=_prepare_amd_multi_gemm,
-        coarse_anchor_only=False,
-    )
+    ),
 )
 
 __all__ = [

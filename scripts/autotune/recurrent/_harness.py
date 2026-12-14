@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from functools import cache
+from functools import cache, partial
 
 import torch
 
@@ -15,6 +15,8 @@ from piper_kernels.ops._recurrent._tuning import (
     Conv1dRule,
     GdnChunkConfig,
     GdnChunkRule,
+    match_conv1d_config,
+    match_gdn_chunk_config,
 )
 from piper_kernels.ops._recurrent.contracts import RecurrentBackend
 from piper_kernels.ops._recurrent.dispatch import launch_causal_conv1d, launch_gated_delta_net
@@ -32,12 +34,16 @@ from piper_kernels.ops._recurrent.kernels import (
 )
 
 from ..engine import (
+    SpaceEntry,
+    StageDefinition,
     StageHarness,
     StageReport,
+    VendorPlugin,
     collapse_runs,
     compress_rules,
+    max_kernel_spills,
     prune_subsumed_rules,
-    triton_spills,
+    register_stage,
 )
 
 CONV1D_SHAPES: tuple[int, ...] = (256, 1024)
@@ -304,7 +310,6 @@ def build_conv1d_harness(
     make_be: Callable[[int, Conv1dConfig], RecurrentBackend],
 ) -> StageHarness[int, Conv1dConfig]:
     """Build a Model C harness covering step, prefill, and commit ``causal_conv1d`` kernels."""
-    is_amd = target.is_amd_hip
 
     @cache
     def _fixtures(channels: int) -> tuple[Conv1dFixture, Conv1dFixture]:
@@ -319,30 +324,23 @@ def build_conv1d_harness(
     def spills(channels: int, cfg: Conv1dConfig) -> int:
         be = make_be(channels, cfg)
         step_fix, prefill_fix = _fixtures(channels)
-        return max(
-            triton_spills(
-                causal_conv1d_step_kernel,
-                lambda: run_conv1d_fixture(step_fix, be),
-                include_amd_sgpr=is_amd,
-            ),
-            triton_spills(
-                causal_conv1d_prefill_kernel,
-                lambda: run_conv1d_fixture(prefill_fix, be),
-                include_amd_sgpr=is_amd,
-            ),
-            triton_spills(
-                causal_conv1d_commit_state_kernel,
-                lambda: run_conv1d_fixture(prefill_fix, be),
-                include_amd_sgpr=is_amd,
-            ),
+        step_probe = partial(run_conv1d_fixture, step_fix, be)
+        prefill_probe = partial(run_conv1d_fixture, prefill_fix, be)
+        return max_kernel_spills(
+            target,
+            [
+                (causal_conv1d_step_kernel, step_probe),
+                (causal_conv1d_prefill_kernel, prefill_probe),
+                (causal_conv1d_commit_state_kernel, prefill_probe),
+            ],
         )
+
+    def _run(fix: Conv1dFixture, channels: int, cfg: Conv1dConfig) -> torch.Tensor:
+        return run_conv1d_fixture(fix, make_be(channels, cfg))
 
     def runners(channels: int) -> list[Callable[[Conv1dConfig], torch.Tensor]]:
         step_fix, prefill_fix = _fixtures(channels)
-        return [
-            lambda cfg, _f=step_fix, _c=channels: run_conv1d_fixture(_f, make_be(_c, cfg)),
-            lambda cfg, _f=prefill_fix, _c=channels: run_conv1d_fixture(_f, make_be(_c, cfg)),
-        ]
+        return [partial(_run, step_fix, channels), partial(_run, prefill_fix, channels)]
 
     return StageHarness(runners=runners, spills=spills)
 
@@ -357,7 +355,6 @@ def build_gdn_recurrent_harness[ShapeT, CfgT](
     seed_base: int,
 ) -> StageHarness[ShapeT, CfgT]:
     """Build a Model C harness for recurrent GDN decode stages."""
-    is_amd = target.is_amd_hip
 
     @cache
     def _spill_fixture(spec: GdnWorkloadSpec) -> GdnFixture:
@@ -369,24 +366,24 @@ def build_gdn_recurrent_harness[ShapeT, CfgT](
 
     def spills(shape: ShapeT, cfg: CfgT) -> int:
         be = make_be(shape, cfg)
-        probes: list[Callable[[], object]] = []
-        for spec in spill_specs_for_shape(shape):
-            fix = _spill_fixture(spec)
-            probes.append(lambda _f=fix, _be=be: run_gdn_fixture(_f, _be))
-        return triton_spills(gdn_recurrent_kernel, probes, include_amd_sgpr=is_amd)
+        probes = [
+            partial(run_gdn_fixture, _spill_fixture(spec), be)
+            for spec in spill_specs_for_shape(shape)
+        ]
+        return max_kernel_spills(target, [(gdn_recurrent_kernel, probes)])
+
+    def _run(fix: GdnFixture, shape: ShapeT, cfg: CfgT) -> torch.Tensor:
+        return run_gdn_fixture(fix, make_be(shape, cfg))
 
     def runners(shape: ShapeT) -> list[Callable[[CfgT], torch.Tensor]]:
-        out: list[Callable[[CfgT], torch.Tensor]] = []
-        for idx, spec in enumerate(workloads_for_shape(shape)):
-            fix = make_gdn_fixture(dev, spec, seed=seed_base + idx * 17 + spec.d_k + spec.seq_len)
-
-            def _make_runner(
-                f: GdnFixture = fix, s: ShapeT = shape
-            ) -> Callable[[CfgT], torch.Tensor]:
-                return lambda cfg, _f=f, _s=s: run_gdn_fixture(_f, make_be(_s, cfg))
-
-            out.append(_make_runner())
-        return out
+        return [
+            partial(
+                _run,
+                make_gdn_fixture(dev, spec, seed=seed_base + idx * 17 + spec.d_k + spec.seq_len),
+                shape,
+            )
+            for idx, spec in enumerate(workloads_for_shape(shape))
+        ]
 
     return StageHarness(runners=runners, spills=spills, check=gdn_parity_check)
 
@@ -409,7 +406,6 @@ def build_gdn_chunk_harness(
     probe_fp16_with_bf16: bool = False,
 ) -> StageHarness[tuple[str, int, int], GdnChunkConfig]:
     """Build a Model C harness covering all 6 chunked GDN prefill kernels."""
-    is_amd = target.is_amd_hip
 
     @cache
     def _spill_fixture(dtype_key: str, block_k: int, d_v: int) -> GdnFixture:
@@ -437,14 +433,13 @@ def build_gdn_chunk_harness(
             if (probe_fp16_with_bf16 and dtype_key == "bfloat16")
             else (dtype_key,)
         )
-        fixtures = [_spill_fixture(dt, block_k, d_v) for dt in probe_dtypes]
-        worst = 0
-        for kernel in _CHUNK_KERNELS:
-            probes: list[Callable[[], object]] = [
-                lambda _f=fix, _be=be: run_gdn_fixture(_f, _be) for fix in fixtures
-            ]
-            worst = max(worst, triton_spills(kernel, probes, include_amd_sgpr=is_amd))
-        return worst
+        probes = [
+            partial(run_gdn_fixture, _spill_fixture(dt, block_k, d_v), be) for dt in probe_dtypes
+        ]
+        return max_kernel_spills(target, [(kernel, probes) for kernel in _CHUNK_KERNELS])
+
+    def _run(fix: GdnFixture, shape: tuple[str, int, int], cfg: GdnChunkConfig) -> torch.Tensor:
+        return run_gdn_fixture(fix, make_be(shape, cfg))
 
     def runners(shape: tuple[str, int, int]) -> list[Callable[[GdnChunkConfig], torch.Tensor]]:
         dtype_key, block_k, d_v = shape
@@ -463,9 +458,84 @@ def build_gdn_chunk_harness(
             ),
             seed=700 + block_k + d_v + len(dtype_key),
         )
-        return [lambda cfg, _f=fix, _s=shape: run_gdn_fixture(_f, make_be(_s, cfg))]
+        return [partial(_run, fix, shape)]
 
     return StageHarness(runners=runners, spills=spills, check=gdn_parity_check)
+
+
+def register_conv1d_stage[ArchT, BackendT: RecurrentBackend](
+    vendor: VendorPlugin[ArchT, BackendT],
+    *,
+    description: str,
+    space: tuple[SpaceEntry[Conv1dConfig], ...],
+) -> StageDefinition[int, Conv1dConfig]:
+    """Register the shared ``recurrent.conv1d`` stage for one vendor backend."""
+
+    def _prepare(dev: torch.device, target: AcceleratorTarget) -> StageHarness[int, Conv1dConfig]:
+        make_be = vendor.rules_backend(target, "conv1d", lambda _c, cfg: Conv1dRule(cfg=cfg))
+        return build_conv1d_harness(dev, target, make_be=make_be)
+
+    return register_stage(
+        StageDefinition[int, Conv1dConfig](
+            stage_id="recurrent.conv1d",
+            backends=vendor.backends,
+            description=description,
+            tuning=vendor.tuning,
+            rules_field="conv1d",
+            shapes=CONV1D_SHAPES,
+            space=space,
+            spill_key=lambda _channels, cfg: cfg,
+            prod_cfg=lambda arch, channels: match_conv1d_config(
+                arch.conv1d.rules, channels=channels
+            ),
+            build_rules=build_conv1d_rules,
+            candidate_rule=lambda channels, cfg: Conv1dRule(max_channels=channels, cfg=cfg),
+            prepare=_prepare,
+            coarse_anchor_only=False,
+        )
+    )
+
+
+def register_gdn_chunk_stage[ArchT, BackendT: RecurrentBackend](
+    vendor: VendorPlugin[ArchT, BackendT],
+    *,
+    description: str,
+    shapes: Sequence[tuple[str, int, int]],
+    dtype_order: Sequence[str],
+    space: tuple[SpaceEntry[GdnChunkConfig], ...],
+    probe_fp16_with_bf16: bool = False,
+) -> StageDefinition[tuple[str, int, int], GdnChunkConfig]:
+    """Register the shared ``recurrent.gdn_chunk`` stage for one vendor backend."""
+
+    def _prepare(
+        dev: torch.device, target: AcceleratorTarget
+    ) -> StageHarness[tuple[str, int, int], GdnChunkConfig]:
+        make_be = vendor.rules_backend(target, "gdn_chunk", lambda _s, cfg: GdnChunkRule(cfg=cfg))
+        return build_gdn_chunk_harness(
+            dev, target, make_be=make_be, probe_fp16_with_bf16=probe_fp16_with_bf16
+        )
+
+    return register_stage(
+        StageDefinition[tuple[str, int, int], GdnChunkConfig](
+            stage_id="recurrent.gdn_chunk",
+            backends=vendor.backends,
+            description=description,
+            tuning=vendor.tuning,
+            rules_field="gdn_chunk",
+            shapes=shapes,
+            space=space,
+            spill_key=lambda s, cfg: (s[0], s[1], cfg),
+            prod_cfg=lambda arch, s: match_gdn_chunk_config(
+                arch.gdn_chunk.rules, dtype=s[0], block_k=s[1], d_v=s[2]
+            ),
+            build_rules=lambda report: build_gdn_chunk_rules(report, dtype_order=dtype_order),
+            candidate_rule=lambda s, cfg: GdnChunkRule(
+                dtype=s[0], max_block_k=s[1], max_d_v=s[2], cfg=cfg
+            ),
+            prepare=_prepare,
+            coarse_anchor_only=False,
+        )
+    )
 
 
 __all__ = [
@@ -481,6 +551,8 @@ __all__ = [
     "gdn_parity_check",
     "make_conv1d_fixture",
     "make_gdn_fixture",
+    "register_conv1d_stage",
+    "register_gdn_chunk_stage",
     "run_conv1d_fixture",
     "run_gdn_fixture",
 ]

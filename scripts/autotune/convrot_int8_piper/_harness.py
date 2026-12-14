@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from functools import cache
+from typing import Any, Protocol
 
 import torch
 
@@ -11,6 +13,7 @@ from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention._kernels.qk_quantization.int8.sage.reference import (
     QKQuantizationGranularity,
 )
+from piper_kernels.attention._projected.convrot.int8_piper import kernels as shared_kernels
 from piper_kernels.attention._projected.convrot.int8_piper.contracts import (
     DenseKeyOperands,
     DenseProjectionBackend,
@@ -34,7 +37,43 @@ from piper_kernels.attention._projected.convrot.int8_piper.validation import (
     allocate_value_outputs,
 )
 
-from ..engine import default_int8_parity
+from ..engine import (
+    RulesBuilder,
+    SpaceEntry,
+    StageDefinition,
+    StageHarness,
+    VendorPlugin,
+    default_int8_parity,
+    max_kernel_spills,
+    register_stage,
+)
+
+type ProjectionShape = tuple[int, bool]
+
+_TRITON_KERNELS: dict[ProjectionOperation, object] = {
+    "query": shared_kernels.int8_piper_project_query_kernel,
+    "key": shared_kernels.int8_piper_project_key_kernel,
+    "value": shared_kernels.int8_piper_project_value_kernel,
+}
+
+
+class _ProjectionConfig(Protocol):
+    @property
+    def kernel(self) -> str: ...
+
+
+@dataclass(frozen=True, slots=True)
+class DenseProjectionVendor[ArchT, BackendT: DenseProjectionBackend, CfgT: _ProjectionConfig]:
+    """Vendor-specific hooks shared across dense ConvRot INT8 Q/K/V projection stages."""
+
+    plugin: VendorPlugin[ArchT, BackendT]
+    gluon_kernels: Mapping[ProjectionOperation, object]
+    qk_quantization: QKQuantizationGranularity
+    shapes: tuple[ProjectionShape, ...]
+    match_rule: Callable[[Any, int, bool], CfgT]
+    build_rules: RulesBuilder
+    candidate_rule: Callable[[ProjectionShape, CfgT], object]
+    description: Callable[[ProjectionOperation], str]
 
 
 @dataclass(frozen=True, slots=True)
@@ -404,12 +443,152 @@ def make_projection_checker(
     return _check
 
 
+def make_projection_prepare[ArchT, BackendT: DenseProjectionBackend, CfgT: _ProjectionConfig](
+    operation: ProjectionOperation,
+    *,
+    vendor: DenseProjectionVendor[ArchT, BackendT, CfgT],
+    seed_base: int,
+) -> Callable[[torch.device, AcceleratorTarget], StageHarness[ProjectionShape, CfgT]]:
+    """Build a lazy Model C ``prepare`` harness for one dense ConvRot projection stage."""
+
+    def _prepare(
+        dev: torch.device,
+        target: AcceleratorTarget,
+    ) -> StageHarness[ProjectionShape, CfgT]:
+        is_amd = target.is_amd_hip
+        reference_by_shape: dict[tuple[int, ...], torch.Tensor] = {}
+
+        make_be = vendor.plugin.rules_backend(
+            target,
+            operation,
+            vendor.candidate_rule,
+            prepend=True,
+        )
+
+        @cache
+        def _backend_and_plan(
+            shape: ProjectionShape,
+            cfg: CfgT,
+        ) -> tuple[DenseProjectionBackend, DenseProjectionPlan]:
+            head_dim, gluon_eligible = shape
+            be = make_be(shape, cfg)
+            wl = projection_workloads(
+                head_dim, gluon_eligible, qk_quantization=vendor.qk_quantization
+            )[0]
+            plan = be.plan_projection(
+                target,
+                workload_plan_inputs(wl, operation, operands_aligned=gluon_eligible),
+            )
+            return be, plan
+
+        @cache
+        def _spill_fixtures(shape: ProjectionShape) -> tuple[ProjectionFixture, ...]:
+            head_dim, gluon_eligible = shape
+            return tuple(
+                make_projection_fixture(
+                    dev,
+                    wl,
+                    operation,
+                    seed=seed_base + 500 + head_dim + int(gluon_eligible) * 10 + idx,
+                    packed_amd=is_amd,
+                    compute_reference=False,
+                )
+                for idx, wl in enumerate(
+                    spill_probe_workloads(
+                        head_dim, gluon_eligible, qk_quantization=vendor.qk_quantization
+                    )
+                )
+            )
+
+        def spills(shape: ProjectionShape, cfg: CfgT) -> int:
+            be, plan = _backend_and_plan(shape, cfg)
+            fixtures = _spill_fixtures(shape)
+            kernel = (
+                _TRITON_KERNELS[operation]
+                if cfg.kernel == "triton"
+                else vendor.gluon_kernels[operation]
+            )
+            probes: list[Callable[[], object]] = [
+                (lambda f=fix: f.run_with(be, target=target, plan=plan)) for fix in fixtures
+            ]
+            return max_kernel_spills(target, [(kernel, probes)])
+
+        def runners(shape: ProjectionShape) -> list[Callable[[CfgT], torch.Tensor]]:
+            head_dim, gluon_eligible = shape
+            out_runners: list[Callable[[CfgT], torch.Tensor]] = []
+            for idx, wl in enumerate(
+                projection_workloads(
+                    head_dim, gluon_eligible, qk_quantization=vendor.qk_quantization
+                )
+            ):
+                fix = make_projection_fixture(
+                    dev,
+                    wl,
+                    operation,
+                    seed=seed_base + head_dim + int(gluon_eligible) * 10 + idx,
+                    packed_amd=is_amd,
+                    compute_reference=(idx == 0),
+                )
+                if fix.reference_codes is not None:
+                    reference_by_shape[tuple(fix.reference_codes.shape)] = fix.reference_codes
+
+                def _run(
+                    cfg: CfgT,
+                    f: ProjectionFixture = fix,
+                    sh: ProjectionShape = shape,
+                ) -> torch.Tensor:
+                    be, plan = _backend_and_plan(sh, cfg)
+                    return f.run_with(be, target=target, plan=plan)
+
+                out_runners.append(_run)
+            return out_runners
+
+        return StageHarness(
+            runners=runners,
+            spills=spills,
+            check=make_projection_checker(reference_by_shape),
+        )
+
+    return _prepare
+
+
+def register_projection_stage[ArchT, BackendT: DenseProjectionBackend, CfgT: _ProjectionConfig](
+    operation: ProjectionOperation,
+    *,
+    vendor: DenseProjectionVendor[ArchT, BackendT, CfgT],
+    space: tuple[SpaceEntry[CfgT], ...],
+    seed_base: int,
+) -> StageDefinition[ProjectionShape, CfgT]:
+    """Register one dense ConvRot INT8 projection stage (query, key, or value)."""
+    return register_stage(
+        StageDefinition[ProjectionShape, CfgT](
+            stage_id=f"convrot_int8_piper.{operation}",
+            backends=vendor.plugin.backends,
+            description=vendor.description(operation),
+            tuning=vendor.plugin.tuning,
+            rules_field=operation,
+            shapes=vendor.shapes,
+            space=space,
+            spill_key=lambda s, c: (s[0], c),
+            prod_cfg=lambda arch, s, op=operation: vendor.match_rule(getattr(arch, op), s[0], s[1]),
+            build_rules=vendor.build_rules,
+            candidate_rule=vendor.candidate_rule,
+            prepare=make_projection_prepare(operation, vendor=vendor, seed_base=seed_base),
+            coarse_anchor_only=False,
+        )
+    )
+
+
 __all__ = [
+    "DenseProjectionVendor",
     "ProjectionFixture",
+    "ProjectionShape",
     "ProjectionWorkload",
     "make_projection_checker",
     "make_projection_fixture",
+    "make_projection_prepare",
     "projection_workloads",
+    "register_projection_stage",
     "spill_probe_workloads",
     "workload_plan_inputs",
 ]

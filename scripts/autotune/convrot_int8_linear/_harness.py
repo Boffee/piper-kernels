@@ -19,7 +19,7 @@ from piper_kernels.ops._linear.convrot.int8.contracts import (
     LinearExecutionPlan,
 )
 
-from ..engine import StageHarness, triton_spills
+from ..engine import StageHarness, max_kernel_spills
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,7 +112,6 @@ def build_gemm_harness[ShapeT, CfgT: GemmConfigLike](
 ) -> StageHarness[ShapeT, CfgT]:
     """Build a shared GPU GEMM harness parameterized by vendor backend, probes, and workloads."""
     num_sms = device_sm_count(dev)
-    include_amd_sgpr = target.is_amd_hip
 
     @cache
     def resolve_plan(cfg: CfgT, in_features: int) -> LinearExecutionPlan:
@@ -144,14 +143,9 @@ def build_gemm_harness[ShapeT, CfgT: GemmConfigLike](
     def spills(_shape: ShapeT, cfg: CfgT) -> int:
         be = make_backend_for_cfg(cfg)
         groups, check_splitk = spill_probe_groups(cfg)
-        worst = max(
-            triton_spills(
-                kernel,
-                _launch_probes(be, cfg, mnks),
-                include_amd_sgpr=include_amd_sgpr,
-            )
-            for kernel, mnks in groups
-        )
+        probe_pairs: list[tuple[object, list[Callable[[], object]]]] = [
+            (kernel, _launch_probes(be, cfg, mnks)) for kernel, mnks in groups
+        ]
         if (
             check_splitk
             and cfg.block_m <= 16
@@ -168,15 +162,13 @@ def build_gemm_harness[ShapeT, CfgT: GemmConfigLike](
             )
             > 1
         ):
-            worst = max(
-                worst,
-                triton_spills(
+            probe_pairs.append(
+                (
                     shared_kernels.int8_gemm_splitk_kernel,
                     _launch_probes(be, cfg, ((1, 512, 16384),)),
-                    include_amd_sgpr=include_amd_sgpr,
-                ),
+                )
             )
-        return worst
+        return max_kernel_spills(target, probe_pairs)
 
     def runners(shape: ShapeT) -> list[Callable[[CfgT], torch.Tensor]]:
         out: list[Callable[[CfgT], torch.Tensor]] = []
@@ -189,21 +181,16 @@ def build_gemm_harness[ShapeT, CfgT: GemmConfigLike](
                 seed=runner_seed_base + m + n + k,
             )
 
-            def _make_runner(
-                f: PreparedLinearFixture = fix, width: int = k
-            ) -> Callable[[CfgT], torch.Tensor]:
-                def _run(cfg: CfgT) -> torch.Tensor:
-                    make_backend_for_cfg(cfg).launch_prepared_linear(
-                        f.operands,
-                        logical_dtype=f.dtype,
-                        execution_plan=resolve_plan(cfg, width),
-                        target=target,
-                    )
-                    return f.operands.output
+            def _run(cfg: CfgT, f: PreparedLinearFixture = fix, width: int = k) -> torch.Tensor:
+                make_backend_for_cfg(cfg).launch_prepared_linear(
+                    f.operands,
+                    logical_dtype=f.dtype,
+                    execution_plan=resolve_plan(cfg, width),
+                    target=target,
+                )
+                return f.operands.output
 
-                return _run
-
-            out.append(_make_runner())
+            out.append(_run)
         return out
 
     return StageHarness(runners=runners, spills=spills)
@@ -226,7 +213,6 @@ def build_multi_gemm_harness[CfgT](
     seed_base: int = 800,
 ) -> StageHarness[str, CfgT]:
     """Build a shared GPU harness for 2..4-projection INT8 small-batch multi-GEMM tuning."""
-    include_amd_sgpr = target.is_amd_hip
 
     @cache
     def linear_be(cfg: CfgT) -> int8_dispatch.LinearBackend:
@@ -280,11 +266,7 @@ def build_multi_gemm_harness[CfgT](
                         )
                     )
                 )
-        return triton_spills(
-            shared_kernels.int8_multi_gemm_kernel,
-            probes,
-            include_amd_sgpr=include_amd_sgpr,
-        )
+        return max_kernel_spills(target, [(shared_kernels.int8_multi_gemm_kernel, probes)])
 
     def runners(_shape: str) -> list[Callable[[CfgT], torch.Tensor]]:
         out: list[Callable[[CfgT], torch.Tensor]] = []
@@ -293,22 +275,20 @@ def build_multi_gemm_harness[CfgT](
                 rows, dims, k, seed_base + 50 + idx
             )
 
-            def _make_runner(
+            def _run(
+                cfg: CfgT,
                 q_in: torch.Tensor = q,
                 s_in: torch.Tensor = s,
                 w_in: list[torch.Tensor] = ws,
                 ws_in: list[torch.Tensor] = w_scales,
                 b_in: list[torch.Tensor | None] = no_biases,
-            ) -> Callable[[CfgT], torch.Tensor]:
-                def _run(cfg: CfgT) -> torch.Tensor:
-                    outs = linear_be(cfg).linear_prepared_multi(
-                        q_in, s_in, w_in, ws_in, b_in, torch.bfloat16, target=target
-                    )
-                    return outs[0]
+            ) -> torch.Tensor:
+                outs = linear_be(cfg).linear_prepared_multi(
+                    q_in, s_in, w_in, ws_in, b_in, torch.bfloat16, target=target
+                )
+                return outs[0]
 
-                return _run
-
-            out.append(_make_runner())
+            out.append(_run)
         return out
 
     return StageHarness(runners=runners, spills=spills)

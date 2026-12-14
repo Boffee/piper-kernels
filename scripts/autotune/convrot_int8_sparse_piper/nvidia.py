@@ -2,12 +2,6 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
-from functools import cache
-
-import torch
-
-from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention._kernels.sparse_piper.layout import ValueFormat
 from piper_kernels.attention._projected.convrot.int8_sparse_piper._nvidia import (
     backend as nv_backend,
@@ -23,22 +17,9 @@ from piper_kernels.attention._projected.convrot.int8_sparse_piper._nvidia.kernel
 from piper_kernels.attention._projected.convrot.int8_sparse_piper.contracts import (
     ProjectionOperation,
 )
-from piper_kernels.attention._projected.convrot.int8_sparse_piper.kernels import (
-    int8_sparse_piper_project_key_kernel,
-    int8_sparse_piper_project_query_kernel,
-    int8_sparse_piper_project_value_kernel,
-)
 
-from ..engine import (
-    CandidateFamily,
-    Guard,
-    Refine,
-    StageDefinition,
-    StageHarness,
-    StageReport,
-    register_stage,
-)
-from ._harness import SparseProjectionShape, build_projection_harness
+from ..engine import CandidateFamily, Guard, Refine, StageReport, VendorPlugin
+from ._harness import SparseProjectionShape, SparseProjectionVendor, register_projection_stage
 
 _NV_SHAPES: tuple[SparseProjectionShape, ...] = (
     (64, False),
@@ -46,11 +27,6 @@ _NV_SHAPES: tuple[SparseProjectionShape, ...] = (
     (128, False),
 )
 
-_TRITON_KERNELS: dict[ProjectionOperation, object] = {
-    "query": int8_sparse_piper_project_query_kernel,
-    "key": int8_sparse_piper_project_key_kernel,
-    "value": int8_sparse_piper_project_value_kernel,
-}
 _GLUON_KERNELS: dict[ProjectionOperation, object] = {
     "query": int8_sparse_piper_project_query_nvidia_kernel,
     "key": int8_sparse_piper_project_key_nvidia_kernel,
@@ -58,23 +34,15 @@ _GLUON_KERNELS: dict[ProjectionOperation, object] = {
 }
 
 
-def _stage_tuning(
-    arch: nv_tuning.NvidiaArchTuning,
-    operation: ProjectionOperation,
-) -> nv_tuning.NvidiaProjectionTuning:
-    if operation == "query":
-        return arch.query
-    if operation == "key":
-        return arch.key
-    return arch.value
-
-
-def _nv_candidate_rule(
-    shape: SparseProjectionShape,
+def _nv_override_rules(
     cfg: nv_tuning.NvidiaProjectionConfig,
-) -> nv_tuning.NvidiaProjectionRule:
-    head_dim, gluon_eligible = shape
-    return nv_tuning.NvidiaProjectionRule(head_dim=head_dim, gluon_eligible=gluon_eligible, cfg=cfg)
+) -> nv_tuning.NvidiaProjectionRule | tuple[nv_tuning.NvidiaProjectionRule, ...]:
+    if cfg.kernel == "triton":
+        return (
+            nv_tuning.NvidiaProjectionRule(head_dim=64, cfg=cfg),
+            nv_tuning.NvidiaProjectionRule(head_dim=128, cfg=cfg),
+        )
+    return nv_tuning.NvidiaProjectionRule(head_dim=128, gluon_eligible=True, cfg=cfg)
 
 
 def _build_nv_rules(
@@ -152,82 +120,33 @@ def _nv_space(
     )
 
 
-def _prepare_nv_stage(
-    operation: ProjectionOperation,
-    dev: torch.device,
-    target: AcceleratorTarget,
-    *,
-    seed_base: int,
-) -> StageHarness[SparseProjectionShape, nv_tuning.NvidiaProjectionConfig]:
-    prod = nv_tuning.resolve_arch_tuning(target)
-    if prod is None:
-        raise ValueError(f"Unsupported NVIDIA target {target}")
-    base_stage = _stage_tuning(prod, operation)
+_NV_VENDOR = SparseProjectionVendor(
+    plugin=VendorPlugin(
+        backends=("cuda",),
+        tuning=nv_tuning,
+        resolve=nv_tuning.resolve_arch_tuning,
+        make_backend=nv_backend.make_backend,
+    ),
+    gluon_kernels=_GLUON_KERNELS,
+    value_format=ValueFormat.TRANSPOSED,
+    shapes=_NV_SHAPES,
+    space=_nv_space,
+    match_rule=lambda stage, d, g: nv_tuning.match_projection_rule(
+        stage, head_dim=d, gluon_eligible=g
+    ),
+    make_rules=_nv_override_rules,
+    build_rules=_build_nv_rules,
+    candidate_rule=lambda s, c: nv_tuning.NvidiaProjectionRule(
+        head_dim=s[0], gluon_eligible=s[1], cfg=c
+    ),
+    description=lambda op: (
+        f"Tune NVIDIA SM8x/SM12x ConvRot INT8 sparse-Piper {op} projection "
+        "between Gluon TMA/cp.async and Triton fallback schedules."
+    ),
+)
 
-    def _make_be(
-        cfg: nv_tuning.NvidiaProjectionConfig,
-    ) -> nv_backend.NvidiaSparseProjectionBackend:
-        if cfg.kernel == "triton":
-            rules = (
-                nv_tuning.NvidiaProjectionRule(head_dim=64, cfg=cfg),
-                nv_tuning.NvidiaProjectionRule(head_dim=128, cfg=cfg),
-            )
-        else:
-            rules = (
-                nv_tuning.NvidiaProjectionRule(head_dim=128, gluon_eligible=True, cfg=cfg),
-                *base_stage.rules,
-            )
-        patched = replace(prod, **{operation: nv_tuning.NvidiaProjectionTuning(rules=rules)})
-        return nv_backend.make_backend(patched)
-
-    return build_projection_harness(
-        dev,
-        target,
-        operation=operation,
-        value_format=ValueFormat.TRANSPOSED,
-        triton_kernel=_TRITON_KERNELS[operation],
-        gluon_kernel=_GLUON_KERNELS[operation],
-        uses_gluon=lambda cfg: cfg.kernel != "triton",
-        make_be=cache(_make_be),
-        seed_base=seed_base,
-    )
-
-
-def _register_nv_stage(
-    operation: ProjectionOperation,
-    *,
-    seed_base: int,
-) -> StageDefinition[SparseProjectionShape, nv_tuning.NvidiaProjectionConfig]:
-    return register_stage(
-        StageDefinition[SparseProjectionShape, nv_tuning.NvidiaProjectionConfig](
-            stage_id=f"convrot_int8_sparse_piper.{operation}",
-            backends=("cuda",),
-            description=(
-                f"Tune NVIDIA SM8x/SM12x ConvRot INT8 sparse-Piper {operation} projection "
-                "between Gluon TMA/cp.async and Triton fallback schedules."
-            ),
-            tuning=nv_tuning,
-            rules_field=operation,
-            shapes=_NV_SHAPES,
-            space=_nv_space(operation),
-            spill_key=lambda s, c: (s[0], c),
-            prod_cfg=lambda arch, s, _op=operation: nv_tuning.match_projection_rule(
-                _stage_tuning(arch, _op),
-                head_dim=s[0],
-                gluon_eligible=s[1],
-            ),
-            build_rules=_build_nv_rules,
-            candidate_rule=_nv_candidate_rule,
-            prepare=lambda dev, target, _op=operation, _seed=seed_base: _prepare_nv_stage(
-                _op, dev, target, seed_base=_seed
-            ),
-            coarse_anchor_only=False,
-        )
-    )
-
-
-QUERY = _register_nv_stage("query", seed_base=1100)
-KEY = _register_nv_stage("key", seed_base=1200)
-VALUE = _register_nv_stage("value", seed_base=1300)
+QUERY = register_projection_stage("query", vendor=_NV_VENDOR, seed_base=1100)
+KEY = register_projection_stage("key", vendor=_NV_VENDOR, seed_base=1200)
+VALUE = register_projection_stage("value", vendor=_NV_VENDOR, seed_base=1300)
 
 __all__ = ["KEY", "QUERY", "VALUE"]

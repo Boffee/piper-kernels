@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Hashable, Mapping
 from dataclasses import replace
 from typing import Any, Protocol
 
@@ -27,7 +27,9 @@ from piper_kernels.attention._trellis_kv._tuning import (
     SparseUnionSharedConfig,
     SparseUnionTuning,
     TailConfig,
+    match_rule,
     match_sparse_union_config,
+    match_split_k_rule,
 )
 from piper_kernels.attention._trellis_kv.contracts import TrellisKVBackend
 from piper_kernels.attention._trellis_kv.dispatch import (
@@ -41,11 +43,14 @@ from ..engine import (
     Guard,
     Refine,
     SpaceEntry,
+    StageDefinition,
     StageHarness,
     StageReport,
+    VendorPlugin,
     compiled_spills,
     compress_rules,
-    triton_spills,
+    max_kernel_spills,
+    register_stage,
 )
 
 KV_HEADS = 4
@@ -520,6 +525,7 @@ def run_attn(
 
 def make_frozen_spill_probe[CfgT](
     dev: torch.device,
+    target: AcceleratorTarget,
     *,
     kernel_for_cfg: Callable[[CfgT], object],
     make_be: Callable[[int, CfgT], TrellisKVBackend],
@@ -535,15 +541,20 @@ def make_frozen_spill_probe[CfgT](
 
     def spills(shape: tuple[int, int], cfg: CfgT) -> int:
         d = shape[0]
-        return triton_spills(
-            kernel_for_cfg(cfg),
-            lambda: run_attn(
-                probe_q[d],
-                pool=pools_bpw6[d],
-                pages=probe_pages,
-                window=(64, 0),
-                backend=make_be(d, cfg),
-            ),
+        return max_kernel_spills(
+            target,
+            [
+                (
+                    kernel_for_cfg(cfg),
+                    lambda: run_attn(
+                        probe_q[d],
+                        pool=pools_bpw6[d],
+                        pages=probe_pages,
+                        window=(64, 0),
+                        backend=make_be(d, cfg),
+                    ),
+                )
+            ],
         )
 
     return spills
@@ -721,18 +732,23 @@ def prepare_tail_stage(
 
     def spills(shape: tuple[int, int], cfg: TailConfig) -> int:
         be = make_be(shape[0], cfg)
-        rt_spills = triton_spills(
-            trellis_kernels.trellis_kv_live_tail_attn_kernel,
+        rt_spills = max_kernel_spills(
+            target,
             [
-                lambda q_p=q_p, tail_p=tail_p, sparse_p=sparse_p: run_attn(
-                    q_p,
-                    backend=be,
-                    pages=empty_pages,
-                    tail=tail_p,
-                    sparse=sparse_p,
-                    window=(128, 128),
+                (
+                    trellis_kernels.trellis_kv_live_tail_attn_kernel,
+                    [
+                        lambda q_p=q_p, tail_p=tail_p, sparse_p=sparse_p: run_attn(
+                            q_p,
+                            backend=be,
+                            pages=empty_pages,
+                            tail=tail_p,
+                            sparse=sparse_p,
+                            window=(128, 128),
+                        )
+                        for q_p, tail_p, sparse_p in probe_inputs[shape[0]]
+                    ],
                 )
-                for q_p, tail_p, sparse_p in probe_inputs[shape[0]]
             ],
         )
         return max(rt_spills, _tail_i64_spills(target, shape, cfg))
@@ -905,9 +921,163 @@ def prepare_reduce_stage(
         return [_make_runner(split_k, seq_q, d) for seq_q in (1, 16) for d in (128, 256)]
 
     def spills(_split_k: int, cfg: _ReduceCfg) -> int:
-        return triton_spills(reduce_kernel, [lambda fn=fn: fn(cfg) for fn in spill_probes.values()])
+        return max_kernel_spills(
+            target,
+            [(reduce_kernel, [lambda fn=fn: fn(cfg) for fn in spill_probes.values()])],
+        )
 
     return StageHarness(runners=runners, spills=spills)
+
+
+def make_encoder_runner[CfgT](
+    dev: torch.device,
+    *,
+    num_pages: int,
+    d: int,
+    bpw: int,
+    seed_base: int,
+    make_be: Callable[[CfgT], TrellisKVBackend],
+    freeze_fn: Callable[..., object] = freeze_trellis_kv_pages_dispatch,
+) -> Callable[[CfgT], torch.Tensor]:
+    """Build a deterministic Viterbi page-encoder benchmark runner for ``(num_pages, d, bpw)``."""
+    gen = torch.Generator(device=dev).manual_seed(seed_base + num_pages + d + bpw)
+    k = torch.randn((num_pages, 64, 2, d), generator=gen, device=dev, dtype=torch.bfloat16)
+    v = torch.randn((num_pages, 64, 2, d), generator=gen, device=dev, dtype=torch.bfloat16)
+    pids = torch.arange(num_pages, dtype=torch.int32, device=dev)
+    pool = TrellisKVPagePool.empty(
+        num_pages, 2, d, page_tokens=64, key_bpw=bpw, value_bpw=bpw, device=dev
+    )
+
+    def _run(cfg: CfgT) -> torch.Tensor:
+        freeze_fn(
+            k,
+            v,
+            pids,
+            pool.key_bitstreams,
+            pool.key_scale,
+            pool.value_bitstreams,
+            pool.value_scale,
+            key_bpw=bpw,
+            value_bpw=bpw,
+            backend=make_be(cfg),
+        )
+        return pool.key_bitstreams
+
+    return _run
+
+
+def register_tail_stage[ArchT, BackendT: TrellisKVBackend](
+    vendor: VendorPlugin[ArchT, BackendT],
+    *,
+    vendor_name: str,
+    space: tuple[SpaceEntry[TailConfig], ...],
+    spill_key: Callable[[tuple[int, int], TailConfig], Hashable],
+    tail_overrides: Mapping[str, object],
+) -> StageDefinition[tuple[int, int], TailConfig]:
+    """Register a vendor ``trellis_kv.tail`` stage backed by ``vendor.rules_backend``."""
+
+    def _prepare(
+        dev: torch.device, target: AcceleratorTarget
+    ) -> StageHarness[tuple[int, int], TailConfig]:
+        make_be = vendor.rules_backend(
+            target,
+            "tail",
+            lambda d, cfg: Rule(d=d, cfg=cfg),
+            stage_overrides=tail_overrides,
+        )
+        return prepare_tail_stage(dev, target, make_be=make_be)
+
+    return register_stage(
+        StageDefinition(
+            stage_id="trellis_kv.tail",
+            backends=vendor.backends,
+            description=(
+                f"Tune {vendor_name} tail.rules across tail_len=64/256 with 3-regime spill checks."
+            ),
+            tuning=vendor.tuning,
+            rules_field="tail",
+            shapes=TAIL_SHAPES,
+            space=space,
+            spill_key=spill_key,
+            prod_cfg=lambda arch, s: match_rule(arch.tail.rules, head_dim=s[0], m=s[1]),
+            build_rules=build_dm_rules,
+            candidate_rule=lambda s, c: Rule(d=s[0], max_m=s[1], cfg=c),
+            prepare=_prepare,
+        )
+    )
+
+
+def register_reduce_stage[ArchT, BackendT, CfgT: Hashable](
+    vendor: VendorPlugin[ArchT, BackendT],
+    *,
+    description: str,
+    space: tuple[SpaceEntry[CfgT], ...],
+) -> StageDefinition[int, CfgT]:
+    """Register a vendor ``trellis_kv.reduce`` stage."""
+    return register_stage(
+        StageDefinition(
+            stage_id="trellis_kv.reduce",
+            backends=vendor.backends,
+            description=description,
+            tuning=vendor.tuning,
+            rules_field="reduce",
+            shapes=REDUCE_SHAPES,
+            space=space,
+            spill_key=lambda _s, c: c,
+            prod_cfg=lambda arch, sk: match_split_k_rule(
+                arch.reduce.rules, has_frozen=True, split_k=sk
+            ),
+            build_rules=build_reduce_rules,
+            candidate_rule=lambda sk, c: ReduceRule(max_split_k=sk, cfg=c),
+            prepare=prepare_reduce_stage,
+        )
+    )
+
+
+def register_sparse_union_stage[ArchT, BackendT: TrellisKVBackend](
+    vendor: VendorPlugin[ArchT, BackendT],
+    *,
+    vendor_name: str,
+    allowed_bms: tuple[int, ...],
+    max_hash_ucap: int,
+    bitonic_max_pad: int | Callable[[AcceleratorTarget], int],
+    bitonic_pad_label: str,
+) -> StageDefinition[tuple[bool, int, int, int, int], SparseUnionConfig]:
+    """Register a vendor ``trellis_kv.sparse_union`` stage backed by ``vendor.rules_backend``."""
+
+    def _prepare(
+        dev: torch.device, target: AcceleratorTarget
+    ) -> StageHarness[tuple[bool, int, int, int, int], SparseUnionConfig]:
+        make_be = vendor.rules_backend(
+            target,
+            "sparse_union",
+            lambda pq, cfg: SparseUnionRule(per_query=pq, cfg=cfg),
+        )
+        return prepare_sparse_union_stage(dev, make_be=make_be)
+
+    return register_stage(
+        StageDefinition(
+            stage_id="trellis_kv.sparse_union",
+            backends=vendor.backends,
+            description=(
+                f"Tune {vendor_name} per-query and shared sparse_union.rules across gqa=4/8/16."
+            ),
+            tuning=vendor.tuning,
+            rules_field="sparse_union",
+            shapes=SPARSE_UNION_SHAPES,
+            space=build_sparse_union_space(
+                vendor=vendor_name,
+                allowed_bms=allowed_bms,
+                max_hash_ucap=max_hash_ucap,
+                bitonic_max_pad=bitonic_max_pad,
+                bitonic_pad_label=bitonic_pad_label,
+            ),
+            prod_cfg=match_sparse_union_prod,
+            build_rules=build_sparse_union_rules,
+            candidate_rule=lambda s, c: SparseUnionRule(per_query=s[0], cfg=c),
+            prepare=_prepare,
+        )
+    )
 
 
 __all__ = [
@@ -923,6 +1093,7 @@ __all__ = [
     "build_reduce_rules",
     "build_sparse_union_rules",
     "build_sparse_union_space",
+    "make_encoder_runner",
     "make_frozen_spill_probe",
     "make_pool",
     "make_q",
@@ -931,5 +1102,8 @@ __all__ = [
     "prepare_reduce_stage",
     "prepare_sparse_union_stage",
     "prepare_tail_stage",
+    "register_reduce_stage",
+    "register_sparse_union_stage",
+    "register_tail_stage",
     "run_attn",
 ]

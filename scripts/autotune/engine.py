@@ -18,6 +18,7 @@ from collections import Counter
 from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
+from functools import cache, partial
 from types import MappingProxyType
 from typing import Any
 
@@ -49,11 +50,13 @@ from ._precompile import (
     is_capturing,
 )
 from ._registry import (
+    PDL_SUPPORT_GUARD,
     CandidateRunner,
     PatchBuilder,
     RulesBuilder,
     StageDefinition,
     StageHarness,
+    VendorPlugin,
     apply_stage_patch,
     bound_sort_key,
     build_stage_patch,
@@ -67,9 +70,11 @@ from ._registry import (
     enforce_monotonic_key,
     make_candidate_validator,
     match_stage_selectors,
+    pdl_toggle_space,
     prune_identical_tiers,
     prune_subsumed_rules,
     register_stage,
+    resolve_prod_tuning,
     resolve_tuning_arch,
     select_stages,
     stage_coverage_summary,
@@ -229,6 +234,72 @@ def triton_spills(
             *(compiled_spills(c, include_amd_sgpr=include_amd_sgpr) for c in launched),
         )
     return worst
+
+
+def max_kernel_spills(
+    target: AcceleratorTarget,
+    probes: Sequence[tuple[object, Callable[[], object] | Sequence[Callable[[], object]]]],
+) -> int:
+    """Return max observed register/scratch spills across ``(kernel, probe_or_probes)`` pairs.
+
+    Automatically enables AMDGPU SGPR spill inspection when ``target.is_amd_hip``.
+    """
+    is_amd = target.is_amd_hip
+    return max(
+        (triton_spills(kernel, fn, include_amd_sgpr=is_amd) for kernel, fn in probes),
+        default=0,
+    )
+
+
+def build_workload_stage_harness[SpecT: Hashable, FixtureT, CfgT, BackendT](
+    target: AcceleratorTarget,
+    *,
+    workloads: Sequence[SpecT],
+    spill_pairs: (
+        Sequence[tuple[object, Sequence[SpecT]]]
+        | Callable[[CfgT], Sequence[tuple[object, Sequence[SpecT]]]]
+    ),
+    make_be: Callable[[CfgT], BackendT],
+    make_fixture: Callable[[SpecT, int], FixtureT],
+    run_fixture: Callable[[FixtureT, BackendT], torch.Tensor],
+    seed_base: int = 100,
+    spill_seed: Callable[[SpecT], int] | None = None,
+    check: Callable[[torch.Tensor, torch.Tensor], bool] | None = None,
+) -> StageHarness[str, CfgT]:
+    """Build a single-shape harness over ``workloads`` with cached ``spill_pairs`` probes."""
+    next_spill_seed = seed_base + 500
+
+    @cache
+    def _spill_fixture(spec: SpecT) -> FixtureT:
+        nonlocal next_spill_seed
+        if spill_seed is not None:
+            seed = spill_seed(spec)
+        else:
+            seed = next_spill_seed
+            next_spill_seed += 1
+        return make_fixture(spec, seed)
+
+    def spills(_shape: str, cfg: CfgT) -> int:
+        be = make_be(cfg)
+        pairs = spill_pairs(cfg) if callable(spill_pairs) else spill_pairs
+        return max_kernel_spills(
+            target,
+            [
+                (kernel, [partial(run_fixture, _spill_fixture(spec), be) for spec in specs])
+                for kernel, specs in pairs
+            ],
+        )
+
+    def _run_one(fix: FixtureT, cfg: CfgT) -> torch.Tensor:
+        return run_fixture(fix, make_be(cfg))
+
+    def runners(_shape: str) -> list[Callable[[CfgT], torch.Tensor]]:
+        return [
+            partial(_run_one, make_fixture(spec, seed_base + idx))
+            for idx, spec in enumerate(workloads)
+        ]
+
+    return StageHarness(runners=runners, spills=spills, check=check)
 
 
 def _bench_ms(fn: Callable[[], object], *, warmup_ms: int, rep_ms: int) -> float:
@@ -657,6 +728,7 @@ def format_report[ShapeT, CfgT](report: StageReport[ShapeT, CfgT]) -> str:
 
 
 __all__ = [
+    "PDL_SUPPORT_GUARD",
     "CandidateFamily",
     "CandidateRunner",
     "FixedCandidate",
@@ -672,9 +744,11 @@ __all__ = [
     "StageReport",
     "TournamentConfig",
     "UnsupportedCandidateError",
+    "VendorPlugin",
     "apply_stage_patch",
     "bound_sort_key",
     "build_stage_patch",
+    "build_workload_stage_harness",
     "cap_tier_keys",
     "collapse_interior_ties",
     "collapse_runs",
@@ -695,11 +769,14 @@ __all__ = [
     "load_arch_tunings",
     "make_provenance",
     "match_stage_selectors",
+    "max_kernel_spills",
+    "pdl_toggle_space",
     "prune_identical_tiers",
     "prune_subsumed_rules",
     "register_stage",
     "replace",
     "report_to_dict",
+    "resolve_prod_tuning",
     "resolve_tuning_arch",
     "run_stage",
     "select_stages",

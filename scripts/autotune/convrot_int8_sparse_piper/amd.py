@@ -2,12 +2,6 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
-from functools import cache
-
-import torch
-
-from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention._kernels.sparse_piper.layout import ValueFormat
 from piper_kernels.attention._projected.convrot.int8_sparse_piper._amd import (
     backend as amd_backend,
@@ -23,22 +17,9 @@ from piper_kernels.attention._projected.convrot.int8_sparse_piper._amd.kernels i
 from piper_kernels.attention._projected.convrot.int8_sparse_piper.contracts import (
     ProjectionOperation,
 )
-from piper_kernels.attention._projected.convrot.int8_sparse_piper.kernels import (
-    int8_sparse_piper_project_key_kernel,
-    int8_sparse_piper_project_query_kernel,
-    int8_sparse_piper_project_value_kernel,
-)
 
-from ..engine import (
-    CandidateFamily,
-    Guard,
-    Refine,
-    StageDefinition,
-    StageHarness,
-    StageReport,
-    register_stage,
-)
-from ._harness import SparseProjectionShape, build_projection_harness
+from ..engine import CandidateFamily, Guard, Refine, StageReport, VendorPlugin
+from ._harness import SparseProjectionShape, SparseProjectionVendor, register_projection_stage
 
 _AMD_SHAPES: tuple[SparseProjectionShape, ...] = (
     (64, True),
@@ -47,11 +28,6 @@ _AMD_SHAPES: tuple[SparseProjectionShape, ...] = (
     (128, False),
 )
 
-_TRITON_KERNELS: dict[ProjectionOperation, object] = {
-    "query": int8_sparse_piper_project_query_kernel,
-    "key": int8_sparse_piper_project_key_kernel,
-    "value": int8_sparse_piper_project_value_kernel,
-}
 _GLUON_KERNELS: dict[ProjectionOperation, object] = {
     "query": int8_sparse_piper_project_query_amd_kernel,
     "key": int8_sparse_piper_project_key_amd_kernel,
@@ -59,23 +35,17 @@ _GLUON_KERNELS: dict[ProjectionOperation, object] = {
 }
 
 
-def _stage_tuning(
-    arch: amd_tuning.AmdArchTuning,
-    operation: ProjectionOperation,
-) -> amd_tuning.AmdProjectionTuning:
-    if operation == "query":
-        return arch.query
-    if operation == "key":
-        return arch.key
-    return arch.value
-
-
-def _amd_candidate_rule(
-    shape: SparseProjectionShape,
+def _amd_override_rules(
     cfg: amd_tuning.AmdProjectionConfig,
-) -> amd_tuning.AmdProjectionRule:
-    head_dim, gluon_eligible = shape
-    return amd_tuning.AmdProjectionRule(head_dim=head_dim, gluon_eligible=gluon_eligible, cfg=cfg)
+) -> amd_tuning.AmdProjectionRule | tuple[amd_tuning.AmdProjectionRule, ...]:
+    if cfg.kernel == "triton":
+        return (
+            amd_tuning.AmdProjectionRule(head_dim=64, cfg=cfg),
+            amd_tuning.AmdProjectionRule(head_dim=128, cfg=cfg),
+        )
+    return amd_tuning.AmdProjectionRule(
+        head_dim=128 // cfg.heads_per_program, gluon_eligible=True, cfg=cfg
+    )
 
 
 def _build_amd_rules(
@@ -134,83 +104,33 @@ def _amd_space(
     )
 
 
-def _prepare_amd_stage(
-    operation: ProjectionOperation,
-    dev: torch.device,
-    target: AcceleratorTarget,
-    *,
-    seed_base: int,
-) -> StageHarness[SparseProjectionShape, amd_tuning.AmdProjectionConfig]:
-    prod = amd_tuning.resolve_arch_tuning(target)
-    if prod is None:
-        raise ValueError(f"Unsupported AMD target {target}")
-    base_stage = _stage_tuning(prod, operation)
+_AMD_VENDOR = SparseProjectionVendor(
+    plugin=VendorPlugin(
+        backends=("hip",),
+        tuning=amd_tuning,
+        resolve=amd_tuning.resolve_arch_tuning,
+        make_backend=amd_backend.make_backend,
+    ),
+    gluon_kernels=_GLUON_KERNELS,
+    value_format=ValueFormat.AMD_WMMA,
+    shapes=_AMD_SHAPES,
+    space=_amd_space,
+    match_rule=lambda stage, d, g: amd_tuning.match_projection_rule(
+        stage, head_dim=d, gluon_eligible=g
+    ),
+    make_rules=_amd_override_rules,
+    build_rules=_build_amd_rules,
+    candidate_rule=lambda s, c: amd_tuning.AmdProjectionRule(
+        head_dim=s[0], gluon_eligible=s[1], cfg=c
+    ),
+    description=lambda op: (
+        f"Tune AMD RDNA4 ConvRot INT8 sparse-Piper {op} projection "
+        "between Gluon wave32 and Triton fallback schedules."
+    ),
+)
 
-    def _make_be(
-        cfg: amd_tuning.AmdProjectionConfig,
-    ) -> amd_backend.AmdSparseProjectionBackend:
-        if cfg.kernel == "triton":
-            rules = (
-                amd_tuning.AmdProjectionRule(head_dim=64, cfg=cfg),
-                amd_tuning.AmdProjectionRule(head_dim=128, cfg=cfg),
-            )
-        else:
-            d = 128 // cfg.heads_per_program
-            rules = (
-                amd_tuning.AmdProjectionRule(head_dim=d, gluon_eligible=True, cfg=cfg),
-                *base_stage.rules,
-            )
-        patched = replace(prod, **{operation: amd_tuning.AmdProjectionTuning(rules=rules)})
-        return amd_backend.make_backend(patched)
-
-    return build_projection_harness(
-        dev,
-        target,
-        operation=operation,
-        value_format=ValueFormat.AMD_WMMA,
-        triton_kernel=_TRITON_KERNELS[operation],
-        gluon_kernel=_GLUON_KERNELS[operation],
-        uses_gluon=lambda cfg: cfg.kernel == "gluon",
-        make_be=cache(_make_be),
-        seed_base=seed_base,
-    )
-
-
-def _register_amd_stage(
-    operation: ProjectionOperation,
-    *,
-    seed_base: int,
-) -> StageDefinition[SparseProjectionShape, amd_tuning.AmdProjectionConfig]:
-    return register_stage(
-        StageDefinition[SparseProjectionShape, amd_tuning.AmdProjectionConfig](
-            stage_id=f"convrot_int8_sparse_piper.{operation}",
-            backends=("hip",),
-            description=(
-                f"Tune AMD RDNA4 ConvRot INT8 sparse-Piper {operation} projection "
-                "between Gluon wave32 and Triton fallback schedules."
-            ),
-            tuning=amd_tuning,
-            rules_field=operation,
-            shapes=_AMD_SHAPES,
-            space=_amd_space(operation),
-            spill_key=lambda s, c: (s[0], c),
-            prod_cfg=lambda arch, s, _op=operation: amd_tuning.match_projection_rule(
-                _stage_tuning(arch, _op),
-                head_dim=s[0],
-                gluon_eligible=s[1],
-            ),
-            build_rules=_build_amd_rules,
-            candidate_rule=_amd_candidate_rule,
-            prepare=lambda dev, target, _op=operation, _seed=seed_base: _prepare_amd_stage(
-                _op, dev, target, seed_base=_seed
-            ),
-            coarse_anchor_only=False,
-        )
-    )
-
-
-QUERY = _register_amd_stage("query", seed_base=2100)
-KEY = _register_amd_stage("key", seed_base=2200)
-VALUE = _register_amd_stage("value", seed_base=2300)
+QUERY = register_projection_stage("query", vendor=_AMD_VENDOR, seed_base=2100)
+KEY = register_projection_stage("key", vendor=_AMD_VENDOR, seed_base=2200)
+VALUE = register_projection_stage("value", vendor=_AMD_VENDOR, seed_base=2300)
 
 __all__ = ["KEY", "QUERY", "VALUE"]
