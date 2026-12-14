@@ -526,7 +526,6 @@ class AmdBackend:
                             blocks_per_row=blocks_per_row,
                         ),
                         wave,
-                        reduce_key="gemv_reduce" if wave.split_k > 1 else None,
                     )
                 )
 
@@ -547,7 +546,6 @@ class AmdBackend:
                     "gemm",
                     partial(compile_gemm, spec=gemm, block_size=inp.block_size),
                     gemm,
-                    reduce_key="gemm_reduce" if gemm.split_k > 1 else None,
                 )
             )
 

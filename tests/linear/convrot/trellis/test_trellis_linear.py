@@ -33,6 +33,7 @@ from torch.autograd import forward_ad
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
 from torch.nn import functional as F  # noqa: N812
 
+from piper_kernels._triton.runtime import LastCtaCounterPool, last_cta_counter_pool
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.ops import linear, linear_projections, prepare_input
 from piper_kernels.ops._linear.convrot.trellis import reference as trellis_reference
@@ -778,7 +779,7 @@ def _assert_nvidia_splitk_launch(
     )
     planned_sk = planned is not None and planned.split_k > 1
     assert not require_splitk or planned_sk
-    assert ("int8_splitk_reduce_kernel" in launched) is planned_sk
+    assert "int8_splitk_reduce_kernel" not in launched
 
 
 def test_sm12x_gluon_w8a8_policy_is_bounded() -> None:
@@ -2861,7 +2862,94 @@ def test_gpu_rdna4_gluon_w8a8_splitk_matches_int8(
         assert torch.equal(actual, expected)
         if rdna4_available():
             assert "trellis_w8a8_gemm_amd_kernel" in launched
-            assert "int8_splitk_reduce_kernel" in launched
+            assert "int8_splitk_reduce_kernel" not in launched
+
+
+@pytest.mark.gpu
+@_gpu
+@pytest.mark.parametrize("use_explicit_pool", [False, True], ids=["unpooled", "pooled"])
+@pytest.mark.parametrize(
+    ("rows", "out_features", "in_features", "block_size"),
+    [
+        pytest.param(1, 128, 32768, 128, id="gemv-m1-sk"),
+        pytest.param(4, 128, 32768, 128, id="gemv-m4-sk"),
+        pytest.param(32, 1024, 16384, 256, id="gemm-m32-sk"),
+    ],
+)
+def test_gpu_trellis_splitk_single_launch_graph_replay(
+    use_explicit_pool: bool,
+    rows: int,
+    out_features: int,
+    in_features: int,
+    block_size: int,
+) -> None:
+    """Verify fused Trellis Split-K GEMV/GEMM matches INT8 across CUDA/HIP Graph replays."""
+    if not (rdna4_available() or sm80_plus_available()):
+        pytest.skip("requires RDNA4 or SM80+ GPU")
+    bitstreams, block_scales, scale, offsets = make_trellis_2d_components(
+        out_features,
+        in_features,
+        block_size=block_size,
+        seed=910 + rows + out_features,
+    )
+    gpu_bs = bitstreams.cuda()
+    gpu_sc = block_scales.cuda()
+    gpu_scale = scale.cuda()
+    gpu_offsets = offsets.cuda()
+    w_trellis = ConvRotTrellisTensor.from_quantized(
+        gpu_bs,
+        gpu_sc,
+        gpu_scale,
+        gpu_offsets,
+        block_size=block_size,
+        group_size=256,
+        logical_dtype=torch.bfloat16,
+    )
+    w_int8 = decode_trellis_to_int8(
+        gpu_bs,
+        gpu_sc,
+        gpu_scale,
+        gpu_offsets,
+        block_size=block_size,
+        group_size=256,
+        logical_dtype=torch.bfloat16,
+    )
+    torch.manual_seed(920 + rows)
+    x = torch.randn(rows, in_features, dtype=torch.bfloat16, device="cuda") * 0.05
+    bias = torch.randn(out_features, dtype=torch.bfloat16, device="cuda") * 0.05
+    x_buf = x.clone()
+
+    # Warm up compilation and verify single-launch fused Split-K (no separate reduce kernel).
+    _ = F.linear(x_buf, w_trellis, bias)
+    with capture_triton_launches() as launched:
+        eager_out = F.linear(x_buf, w_trellis, bias)
+    if rdna4_available():
+        expected_kernel = (
+            "trellis_int8_dot4_gemv_amd_kernel" if rows <= 8 else "trellis_w8a8_gemm_amd_kernel"
+        )
+        assert expected_kernel in launched
+    assert "int8_splitk_reduce_kernel" not in launched
+    expected_0 = F.linear(x_buf, w_int8, bias)
+    torch.testing.assert_close(eager_out, expected_0, rtol=1e-2, atol=1e-2)
+
+    graph = torch.cuda.CUDAGraph()
+    out_buf: torch.Tensor
+    if use_explicit_pool:
+        pool = LastCtaCounterPool(x_buf.device)
+        with last_cta_counter_pool(pool), torch.cuda.graph(graph):
+            out_buf = F.linear(x_buf, w_trellis, bias)
+    else:
+        with torch.cuda.graph(graph):
+            out_buf = F.linear(x_buf, w_trellis, bias)
+
+    for step in range(4):
+        x_next = torch.randn(rows, in_features, dtype=torch.bfloat16, device="cuda") * 0.05
+        x_buf.copy_(x_next)
+        graph.replay()
+        expected = F.linear(x_buf, w_int8, bias)
+        torch.testing.assert_close(
+            out_buf, expected, rtol=1e-2, atol=1e-2, msg=f"graph replay mismatch at step {step}"
+        )
 
 
 @pytest.mark.gpu

@@ -33,6 +33,8 @@ def trellis_w8a8_gemm_nvidia_kernel(
     row_offsets_ptr,
     bias_ptr,
     out_ptr,
+    partial_ptr,
+    done_cnt_ptr,
     m,
     n,
     blocks_per_row,
@@ -72,9 +74,7 @@ def trellis_w8a8_gemm_nvidia_kernel(
     b_per_split = (blocks_per_row + split_k - 1) // split_k if is_splitk else blocks_per_row
     b_start = pid_k * b_per_split if is_splitk else 0
     b_end = gl.minimum(b_start + b_per_split, blocks_per_row) if is_splitk else blocks_per_row
-    out_ptr_slice = (
-        out_ptr + pid_k.to(gl.int64) * (m.to(gl.int64) * n.to(gl.int64)) if is_splitk else out_ptr
-    )
+    split_stride = m.to(gl.int64) * n.to(gl.int64) if is_splitk else 0
 
     gemm_w8a8_tile_matmul(
         a_ptr,
@@ -83,7 +83,7 @@ def trellis_w8a8_gemm_nvidia_kernel(
         b_scale_ptr,
         r_scale_ptr,
         bias_ptr,
-        out_ptr_slice,
+        out_ptr,
         row_offsets_ptr,
         None,
         pid_n,
@@ -102,8 +102,14 @@ def trellis_w8a8_gemm_nvidia_kernel(
         warps_n=warps_n,
         block_size=block_size,
         has_bias=has_bias,
-        write_raw_int32=is_splitk,
+        is_splitk=is_splitk,
         gather_free=False,
+        partial_ptr=partial_ptr,
+        done_cnt_ptr=done_cnt_ptr,
+        pid_k=pid_k,
+        split_k=split_k,
+        tile_id=pid,
+        split_stride=split_stride,
     )
 
 

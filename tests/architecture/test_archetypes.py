@@ -60,7 +60,6 @@ FOUR_ROLE_EXTRA_PRIVATE_FILES: dict[str, frozenset[str]] = {
     ),
     "attention/_trellis_kv": frozenset({"_overlap.py", "_pool.py"}),
     "ops/_hyper_connections": frozenset({"_hc_int8_dispatch.py"}),
-    "ops/_linear/convrot/trellis": frozenset({"_splitk_reduce.py"}),
 }
 _FOUR_ROLE_VENDOR_DIRS: frozenset[str] = frozenset({"kernels", "launch", "tuning"})
 _FOUR_ROLE_VENDOR_FILES: frozenset[str] = frozenset(

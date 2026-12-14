@@ -3,13 +3,15 @@
 # Gluon exposes low-level layouts and inline PTX signatures not modeled by static type checkers.
 # pyright: reportArgumentType=false, reportAssignmentType=false, reportAttributeAccessIssue=false
 # pyright: reportCallIssue=false, reportGeneralTypeIssues=false
-# pyright: reportIndexIssue=false, reportOperatorIssue=false
+# pyright: reportIndexIssue=false, reportOperatorIssue=false, reportOptionalOperand=false
 
 from __future__ import annotations
 
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 from triton.experimental.gluon.language.nvidia.ampere import async_copy, mma_v2
+
+from piper_kernels._triton.primitives import arrive_last_cta
 
 from .isa import (
     gluon_decode_row_bounds,
@@ -293,6 +295,41 @@ def _loop_single_subtile(
 
 
 @gluon.jit
+def _finalize_and_store(
+    acc,
+    a_scale_ptr,
+    r_scale_ptr,
+    bias_ptr,
+    out_ptr,
+    compact_to_pair_ptr,
+    rm_out,
+    rn_out,
+    out_off,
+    m_mask,
+    n_mask,
+    out_mask,
+    top_k,
+    has_bias: gl.constexpr,
+    gather_free: gl.constexpr,
+):
+    if gather_free:
+        orig_pair_out = gl.load(compact_to_pair_ptr + rm_out, mask=m_mask, other=-1)
+        pair_valid_out = m_mask & (orig_pair_out >= 0)
+        safe_tok_out = gl.where(pair_valid_out, orig_pair_out, 0) // top_k
+        a_sc = gl.load(a_scale_ptr + safe_tok_out, mask=pair_valid_out, other=0.0)
+    else:
+        a_sc = gl.load(a_scale_ptr + rm_out, mask=m_mask, other=0.0)
+    r_sc = gl.load(r_scale_ptr + rn_out, mask=n_mask, other=0.0)
+    row_scaled = acc.to(gl.float32) * a_sc[:, None]
+    if has_bias:
+        bias = gl.load(bias_ptr + rn_out, mask=n_mask, other=0.0).to(gl.float32)
+        out = gl.fma(row_scaled, r_sc[None, :], bias[None, :])
+    else:
+        out = row_scaled * r_sc[None, :]
+    gl.store(out_ptr + out_off, out.to(out_ptr.dtype.element_ty), mask=out_mask)
+
+
+@gluon.jit
 def gemm_w8a8_tile_matmul(
     a_ptr,
     a_scale_ptr,
@@ -319,8 +356,14 @@ def gemm_w8a8_tile_matmul(
     warps_n: gl.constexpr,
     block_size: gl.constexpr,
     has_bias: gl.constexpr,
-    write_raw_int32: gl.constexpr,
+    is_splitk: gl.constexpr = False,
     gather_free: gl.constexpr = False,
+    partial_ptr=None,
+    done_cnt_ptr=None,
+    pid_k=0,
+    split_k=1,
+    tile_id=0,
+    split_stride=0,
 ):
     """Decode variable-row Trellis v4 blocks into SMEM and run SM80+ ``mma_v2``."""
     num_warps_cfg: gl.constexpr = warps_m * warps_n
@@ -463,27 +506,54 @@ def gemm_w8a8_tile_matmul(
     n_mask = rn_out < n
     rm_out = m_start + offs_m_out
     out_off = rm_out.to(gl.int64)[:, None] * n.to(gl.int64) + rn_out.to(gl.int64)[None, :]
-    if write_raw_int32:
-        gl.store(out_ptr + out_off, acc, mask=m_mask[:, None] & n_mask[None, :])
-    else:
-        if gather_free:
-            orig_pair_out = gl.load(compact_to_pair_ptr + rm_out, mask=m_mask, other=-1)
-            pair_valid_out = m_mask & (orig_pair_out >= 0)
-            safe_tok_out = gl.where(pair_valid_out, orig_pair_out, 0) // top_k
-            a_sc = gl.load(a_scale_ptr + safe_tok_out, mask=pair_valid_out, other=0.0)
-        else:
-            a_sc = gl.load(a_scale_ptr + rm_out, mask=m_mask, other=0.0)
-        r_sc = gl.load(r_scale_ptr + rn_out, mask=n_mask, other=0.0)
-        row_scaled = acc.to(gl.float32) * a_sc[:, None]
-        if has_bias:
-            bias = gl.load(bias_ptr + rn_out, mask=n_mask, other=0.0).to(gl.float32)
-            out = gl.fma(row_scaled, r_sc[None, :], bias[None, :])
-        else:
-            out = row_scaled * r_sc[None, :]
+    out_mask = m_mask[:, None] & n_mask[None, :]
+    if is_splitk:
         gl.store(
-            out_ptr + out_off,
-            out.to(out_ptr.dtype.element_ty),
-            mask=m_mask[:, None] & n_mask[None, :],
+            partial_ptr + pid_k.to(gl.int64) * split_stride + out_off,
+            acc,
+            mask=out_mask,
+            cache_modifier=".cg",
+        )
+        if arrive_last_cta(done_cnt_ptr + tile_id, split_k, "cuda", reset_on_last=True):
+            total = gl.zeros([block_m, block_n], gl.int32, layout=mma_layout)
+            p_base = partial_ptr
+            for _ in range(split_k):
+                total += gl.load(p_base + out_off, mask=out_mask, other=0, cache_modifier=".cg")
+                p_base += split_stride
+            _finalize_and_store(
+                total,
+                a_scale_ptr,
+                r_scale_ptr,
+                bias_ptr,
+                out_ptr,
+                compact_to_pair_ptr,
+                rm_out,
+                rn_out,
+                out_off,
+                m_mask,
+                n_mask,
+                out_mask,
+                top_k,
+                has_bias=has_bias,
+                gather_free=gather_free,
+            )
+    else:
+        _finalize_and_store(
+            acc,
+            a_scale_ptr,
+            r_scale_ptr,
+            bias_ptr,
+            out_ptr,
+            compact_to_pair_ptr,
+            rm_out,
+            rn_out,
+            out_off,
+            m_mask,
+            n_mask,
+            out_mask,
+            top_k,
+            has_bias=has_bias,
+            gather_free=gather_free,
         )
 
 

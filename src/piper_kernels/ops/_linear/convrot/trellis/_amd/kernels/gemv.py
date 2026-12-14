@@ -10,6 +10,7 @@ from __future__ import annotations
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
+from piper_kernels._triton.primitives import arrive_last_cta
 from piper_kernels.weights.trellis._amd.gemv_int8 import (
     gluon_int8_dot4_gemv_accumulate_k_blocks,
 )
@@ -26,20 +27,14 @@ def _store_int8_row(
     rows,
     out_features,
     col_n,
-    pid_k,
-    is_splitk: gl.constexpr,
 ):
-    """Finalize one linear output scalar for ``(row_m, col_n)`` or store Split-K INT32 partial."""
+    """Finalize one linear output scalar for ``(row_m, col_n)``."""
     total_i32 = gl.sum(acc, axis=0)
     m_in = row_m < rows
-    if is_splitk:
-        off = (pid_k.to(gl.int64) * rows.to(gl.int64) + row_m.to(gl.int64)) * out_features + col_n
-        gl.store(out_ptr + off, total_i32, mask=m_in)
-    else:
-        xs = gl.load(x_scale_ptr + row_m, mask=m_in, other=0.0)
-        val = (total_i32.to(gl.float32) * xs) * rscale + bias_val
-        off = row_m.to(gl.int64) * out_features + col_n
-        gl.store(out_ptr + off, val.to(out_ptr.dtype.element_ty), mask=m_in)
+    xs = gl.load(x_scale_ptr + row_m, mask=m_in, other=0.0)
+    val = (total_i32.to(gl.float32) * xs) * rscale + bias_val
+    off = row_m.to(gl.int64) * out_features + col_n
+    gl.store(out_ptr + off, val.to(out_ptr.dtype.element_ty), mask=m_in)
 
 
 @gluon.jit
@@ -52,6 +47,8 @@ def _run_int8_gemv_row(
     bias_ptr,
     row_offsets_ptr,
     out_ptr,
+    partial_ptr,
+    done_cnt_ptr,
     local_n,
     out_features,
     pid_m,
@@ -119,20 +116,52 @@ def _run_int8_gemv_row(
         fast_bpr2=fast_bpr2,
     )
 
-    rs0 = gl.load(rscale_ptr + local_n) if not is_splitk else 0.0
-    if has_bias and not is_splitk:
-        bi0 = gl.load(bias_ptr + local_n, mask=has_bias_active, other=0.0).to(gl.float32)
+    if is_splitk:
+        split_stride = rows.to(gl.int64) * out_features.to(gl.int64)
+        split_base = partial_ptr + pid_k.to(gl.int64) * split_stride
+        for mi in gl.static_range(block_m):
+            acc0 = (
+                a0_0 if mi == 0 else a0_1 if mi == 1 else a0_2 if mi == 2 else a0_3 if mi == 3 else
+                a0_4 if mi == 4 else a0_5 if mi == 5 else a0_6 if mi == 6 else a0_7
+            )  # fmt: skip
+            total_i32 = gl.sum(acc0, axis=0)
+            row_m = m0 + mi
+            m_in = row_m < rows
+            row_off = row_m.to(gl.int64) * out_features + local_n
+            gl.store(split_base + row_off, total_i32, mask=m_in, cache_modifier=".cg")
+        tile_id = pid_m.to(gl.int64) * out_features + local_n
+        if arrive_last_cta(done_cnt_ptr + tile_id, split_k, "hip", reset_on_last=True):
+            rs0 = gl.load(rscale_ptr + local_n)
+            if has_bias:
+                bi0 = gl.load(bias_ptr + local_n, mask=has_bias_active, other=0.0).to(gl.float32)
+            else:
+                bi0 = 0.0
+            for mi in gl.static_range(block_m):
+                row_m = m0 + mi
+                m_in = row_m < rows
+                row_off = row_m.to(gl.int64) * out_features + local_n
+                p_base = partial_ptr
+                acc_sum = gl.full((), 0, gl.int32)
+                for _ in range(split_k):
+                    acc_sum += gl.load(p_base + row_off, mask=m_in, other=0, cache_modifier=".cg")
+                    p_base += split_stride
+                xs = gl.load(x_scale_ptr + row_m, mask=m_in, other=0.0)
+                val = (acc_sum.to(gl.float32) * xs) * rs0 + bi0
+                gl.store(out_ptr + row_off, val.to(out_ptr.dtype.element_ty), mask=m_in)
     else:
-        bi0 = 0.0
-    for mi in gl.static_range(block_m):
-        acc0 = (
-            a0_0 if mi == 0 else a0_1 if mi == 1 else a0_2 if mi == 2 else a0_3 if mi == 3 else
-            a0_4 if mi == 4 else a0_5 if mi == 5 else a0_6 if mi == 6 else a0_7
-        )  # fmt: skip
-        _store_int8_row(
-            acc0, x_scale_ptr, out_ptr, rs0, bi0, m0 + mi, rows, out_features, local_n, pid_k,
-            is_splitk,
-        )  # fmt: skip
+        rs0 = gl.load(rscale_ptr + local_n)
+        if has_bias:
+            bi0 = gl.load(bias_ptr + local_n, mask=has_bias_active, other=0.0).to(gl.float32)
+        else:
+            bi0 = 0.0
+        for mi in gl.static_range(block_m):
+            acc0 = (
+                a0_0 if mi == 0 else a0_1 if mi == 1 else a0_2 if mi == 2 else a0_3 if mi == 3 else
+                a0_4 if mi == 4 else a0_5 if mi == 5 else a0_6 if mi == 6 else a0_7
+            )  # fmt: skip
+            _store_int8_row(
+                acc0, x_scale_ptr, out_ptr, rs0, bi0, m0 + mi, rows, out_features, local_n
+            )
 
 
 @gluon.jit(
@@ -152,6 +181,8 @@ def trellis_int8_dot4_gemv_amd_kernel(
     bias_ptr,
     row_offsets_ptr,
     out_ptr,
+    partial_ptr,
+    done_cnt_ptr,
     rows,
     out_features,
     blocks_per_row,
@@ -180,6 +211,8 @@ def trellis_int8_dot4_gemv_amd_kernel(
         bias_ptr,
         row_offsets_ptr,
         out_ptr,
+        partial_ptr,
+        done_cnt_ptr,
         pid_n,
         out_features,
         pid_m,
@@ -395,6 +428,8 @@ def trellis_int8_dot4_multi_gemv_amd_kernel(
         bias_ptr,
         roff_ptr,
         out_ptr,
+        None,
+        None,
         local_n,
         out_n,
         pid_m,

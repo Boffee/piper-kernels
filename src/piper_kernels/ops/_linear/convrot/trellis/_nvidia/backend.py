@@ -275,7 +275,7 @@ def _with_maxnreg(spec: NvidiaGemvLaunch, maxnreg: int | None) -> NvidiaGemvLaun
 
 
 def _gemv_effective_spec(spec: NvidiaGemvLaunch, *, has_bias: bool) -> NvidiaGemvLaunch:
-    return _with_maxnreg(spec, spec.maxnreg if (spec.split_k > 1 or not has_bias) else None)
+    return _with_maxnreg(spec, spec.maxnreg if not has_bias else None)
 
 
 def _multi_gemv_effective_spec(spec: NvidiaGemvLaunch) -> NvidiaGemvLaunch:
@@ -355,7 +355,6 @@ class NvidiaBackend:
                             block_size=inp.block_size,
                         ),
                         spec,
-                        explicit_bias_fma=True,
                     )
                 )
             return tuple(candidates)
@@ -368,8 +367,6 @@ class NvidiaBackend:
                     "gemv",
                     partial(compile_gemv, spec=spec, block_size=inp.block_size),
                     spec,
-                    reduce_key="gemv_reduce" if spec.split_k > 1 else None,
-                    explicit_bias_fma=True,
                 )
             )
 
@@ -380,8 +377,6 @@ class NvidiaBackend:
                     "gemm",
                     partial(compile_gemm, spec=gemm, block_size=inp.block_size),
                     gemm,
-                    reduce_key="gemm_reduce" if gemm.split_k > 1 else None,
-                    explicit_bias_fma=True,
                 )
             )
 

@@ -106,6 +106,5 @@ def moe_trellis_w8a8_gemm_nvidia_kernel(
         warps_n=warps_n,
         block_size=block_size,
         has_bias=False,
-        write_raw_int32=False,
         gather_free=gather_free,
     )
