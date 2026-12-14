@@ -102,8 +102,9 @@ def merge_act_per_tensor_scales(
     scales: Sequence[torch.Tensor | None],
     *,
     prefix: str,
+    clone: bool = True,
 ) -> torch.Tensor | None:
-    """Validate shared optional ``act_per_tensor_scale`` storage and clone once."""
+    """Validate shared optional ``act_per_tensor_scale`` storage and optionally clone once."""
     first = scales[0]
     if first is None:
         if any(scale is not None for scale in scales[1:]):
@@ -120,7 +121,7 @@ def merge_act_per_tensor_scales(
             raise ValueError(
                 f"{prefix} cat requires weights with act_per_tensor_scale to share storage"
             )
-    return first.clone(memory_format=torch.contiguous_format)
+    return first.clone(memory_format=torch.contiguous_format) if clone else first
 
 
 def dequantize_weight(

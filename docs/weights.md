@@ -631,10 +631,11 @@ qkv_weight = torch.cat([w_q, w_k, w_v], dim=0)
 
 Both quantized weight formats subclass `piper_kernels.weights.QuantizedWeight`,
 which exposes a format-independent zero-copy transport, metadata leaf codec, capability,
-row/column/slot-slicing, layout-alignment, and transcoding boundary (exporting `QuantizedWeight`,
-`WeightCapabilities`, `WeightFormatId`, `WeightMetadataSpec`, `SUPPORTED_WEIGHT_FORMATS`,
-`resolve_weight_format`, `encode_weight_metadata`, `decode_weight_metadata`, `SlotSpan`,
-`StridedSlotSpan`, `GatherSlotSpan`, `SliceSpan`, and `SlicePlan` from `piper_kernels.weights`):
+row/column/slot-slicing, concatenation, layout-alignment, and transcoding boundary (exporting
+`QuantizedWeight`, `WeightCapabilities`, `WeightFormatId`, `WeightMetadataSpec`,
+`SUPPORTED_WEIGHT_FORMATS`, `resolve_weight_format`, `encode_weight_metadata`,
+`decode_weight_metadata`, `SlotSpan`, `StridedSlotSpan`, `GatherSlotSpan`, `SliceSpan`,
+`ConcatSlotSpan`, `StorageSlotSpec`, and `StoragePlan` from `piper_kernels.weights`):
 
 - `tensors, metadata = weight.as_storage()` validates untransposed contiguous
   (or, for 3-D stacked weights, slot-contiguous) storage and returns a dictionary of raw storage
@@ -662,15 +663,22 @@ row/column/slot-slicing, layout-alignment, and transcoding boundary (exporting `
   host-resident metadata slots (such as `ConvRotTrellisTensor` `row_offsets` and 3-D
   `slot_offsets`),
   `weight.row_slice_plan(start, end, cpu_slots=...)` computes a contiguous per-slot
-  `SlicePlan` (`SlotSpan` / `None`) and `from_storage`-compatible metadata for 2-D untransposed
+  `StoragePlan` (`SlotSpan` / `None`) and `from_storage`-compatible metadata for 2-D untransposed
   row slices (including empty intervals; layouts requiring repacking raise `NotImplementedError`),
-  `weight.col_slice_plan(start, end, cpu_slots=...)` computes a per-slot `SlicePlan`
+  `weight.col_slice_plan(start, end, cpu_slots=...)` computes a per-slot `StoragePlan`
   (`SlotSpan` / `StridedSlotSpan` / `GatherSlotSpan` / `None` shared unmodified)
   for aligned 2-D untransposed input-channel column slices across `ConvRotInt8Tensor`
   and `ConvRotTrellisTensor`, and `weight.slot_slice_plans(indices=None, cpu_slots=...)`
-  computes contiguous 3-D→2-D `SlicePlan`s for all slots (`indices=None`) or any requested
+  computes contiguous 3-D→2-D `StoragePlan`s for all slots (`indices=None`) or any requested
   slot-index sequence (validating `cpu_slots` once and omitting 3-D-only offset slots such as
   `slot_offsets`) on contiguous 3-D stacked weights.
+- `QuantizedWeight.cat_plan(weights, dim=0, cpu_slots=...)` computes a declarative `StoragePlan`
+  (`ConcatSlotSpan` / `SlotSpan` / `None` / synthesized metadata `torch.Tensor` such as merged
+  `row_offsets`) for dim-0 concatenation of 2-D `meta` or real weights without reading payload
+  slots, and `weight.align_storage_layout_plan(target)` returns `None` when already aligned or a
+  declarative `StoragePlan` (e.g. uniform→variable-row `row_offsets` synthesis for
+  `ConvRotTrellisTensor`) so loaders can concatenate and align disk-backed checkpoints with zero
+  payload I/O.
 - `weight.align_storage_layout(target)` validates format, metadata, and storage-layout
   compatibility against another untransposed `QuantizedWeight` (including cross-device `meta`
   targets) and returns a weight sharing `weight`'s underlying storage aligned to `target`'s

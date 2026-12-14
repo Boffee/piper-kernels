@@ -3,17 +3,28 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from typing import Any, Protocol, Self
+from typing import Any, Protocol, Self, cast
 
 import torch
 from torch._guards import detect_fake_mode
 from torch._subclasses.fake_tensor import FakeTensor
 
 from piper_kernels.weights._convrot._quantization import merge_act_per_tensor_scales
+from piper_kernels.weights._dispatch import (
+    ConcatSlotSpan,
+    QuantizedWeight,
+    SliceSpan,
+    SlotSpan,
+    StoragePlan,
+    StorageSlotSpec,
+    validate_cpu_slot_mapping,
+)
+from piper_kernels.weights.trellis._layout import stored_bytes_bounds
 
 from .validation import (
     _materialize_uniform_row_offsets,
     row_slice_byte_range,
+    validate_cpu_row_offsets,
     validate_row_offsets_values,
     validate_storage,
 )
@@ -39,6 +50,8 @@ class _TrellisWeightLike(Protocol):
     def shape(self) -> torch.Size: ...
 
     def __tensor_flatten__(self) -> tuple[list[str], dict[str, Any]]: ...
+
+    def _export_metadata(self) -> dict[str, object]: ...
 
     @classmethod
     def __tensor_unflatten__(
@@ -301,7 +314,7 @@ def _fetch_offsets_cpu(
     weights: Sequence[_TrellisWeightLike],
     device: torch.device,
 ) -> list[torch.Tensor]:
-    if device.type == "cpu" or len(weights) == 1:
+    if device.type == "cpu" or len(weights) <= 1:
         return [w.row_offsets.detach().to(device="cpu", dtype=torch.int64) for w in weights]
     lengths = [int(w.row_offsets.shape[0]) for w in weights]
     batched = (
@@ -310,6 +323,42 @@ def _fetch_offsets_cpu(
         .to(device="cpu", dtype=torch.int64)
     )
     return list(batched.split(lengths))
+
+
+def _merge_varrow_entries(
+    entries: Sequence[tuple[torch.Tensor, int, int]],
+    *,
+    total_rows: int,
+    blocks_per_row: int,
+) -> tuple[torch.Tensor, list[int], int]:
+    """Merge per-weight ``(rel_row_ends, width_span, byte_len)`` into concatenated offsets."""
+    out_offsets = torch.empty((total_rows + 1,), dtype=torch.int32)
+    out_offsets[0] = 0
+    byte_lens: list[int] = []
+    running_offset = 0
+    row_cursor = 0
+    for rel_ends, span, byte_len in entries:
+        if running_offset + span > _INT32_MAX:
+            raise ValueError("ConvRot Trellis concatenated row_offsets exceed int32 range")
+        rows = int(rel_ends.numel())
+        if rows > 0:
+            out_offsets[row_cursor + 1 : row_cursor + rows + 1] = rel_ends + running_offset
+        byte_lens.append(byte_len)
+        row_cursor += rows
+        running_offset += span
+    total_bytes = running_offset * blocks_per_row
+    if total_bytes % 4 != 0:
+        raise ValueError(
+            f"ConvRot Trellis bitstreams byte length must be a multiple of 4, got {total_bytes}"
+        )
+    return out_offsets, byte_lens, total_bytes
+
+
+def _shared_uniform_width(weights: Sequence[_TrellisWeightLike]) -> int | None:
+    first_w = weights[0]._uniform_bytes_per_block
+    if first_w is not None and all(w._uniform_bytes_per_block == first_w for w in weights[1:]):
+        return first_w
+    return None
 
 
 def concat_trellis_rows[T: _TrellisWeightLike](
@@ -326,12 +375,7 @@ def concat_trellis_rows[T: _TrellisWeightLike](
     first = weights[0]
     device = first.device
     _, metadata = first.__tensor_flatten__()
-    uniform_widths = {w._uniform_bytes_per_block for w in weights}
-    shared_uniform_w: int | None = (
-        first._uniform_bytes_per_block
-        if len(uniform_widths) == 1 and first._uniform_bytes_per_block is not None
-        else None
-    )
+    shared_uniform_w = _shared_uniform_width(weights)
     act_scale = merge_act_per_tensor_scales(
         [w.act_per_tensor_scale for w in weights], prefix=cls.__name__
     )
@@ -354,12 +398,14 @@ def concat_trellis_rows[T: _TrellisWeightLike](
         row_offsets = first.row_offsets.new_empty((total_rows + 1,))
     else:
         blocks_per_row = int(first.block_scales.shape[1])
-        out_offsets = torch.empty((total_rows + 1,), dtype=torch.int32)
-        out_offsets[0] = 0
-        bitstream_parts: list[torch.Tensor] = []
-        running_offset = 0
-        row_cursor = 0
-        for weight, offsets_cpu in zip(weights, _fetch_offsets_cpu(weights, device), strict=True):
+        var_weights = [w for w in weights if w._uniform_bytes_per_block is None]
+        var_offsets_iter = iter(_fetch_offsets_cpu(var_weights, device))
+        entries: list[tuple[torch.Tensor, int, int]] = []
+        for weight in weights:
+            if weight._uniform_bytes_per_block is not None:
+                entries.append(_uniform_varrow_entry(weight, blocks_per_row=blocks_per_row))
+                continue
+            offsets_cpu = next(var_offsets_iter)
             validate_row_offsets_values(
                 offsets_cpu,
                 block_size=None,
@@ -368,22 +414,13 @@ def concat_trellis_rows[T: _TrellisWeightLike](
             )
             base = int(offsets_cpu[0].item())
             span = int(offsets_cpu[-1].item()) - base
-            if running_offset + span > _INT32_MAX:
-                raise ValueError("ConvRot Trellis concatenated row_offsets exceed int32 range")
-            rows = int(weight.shape[0])
-            if rows > 0:
-                out_offsets[row_cursor + 1 : row_cursor + rows + 1] = (
-                    offsets_cpu[1:] - base + running_offset
-                )
-            row_cursor += rows
-            running_offset += span
-            bitstream_parts.append(weight.bitstreams.narrow(0, 0, span * blocks_per_row))
-        total_bytes = running_offset * blocks_per_row
-        if total_bytes % 4 != 0:
-            raise ValueError(
-                f"ConvRot Trellis bitstreams byte length must be a multiple of 4, got {total_bytes}"
-            )
-        bitstreams = _cat_or_clone(bitstream_parts)
+            entries.append(((offsets_cpu[1:] - base).to(torch.int32), span, span * blocks_per_row))
+        out_offsets, byte_lens, _ = _merge_varrow_entries(
+            entries, total_rows=total_rows, blocks_per_row=blocks_per_row
+        )
+        bitstreams = _cat_or_clone(
+            [w.bitstreams.narrow(0, 0, nb) for w, nb in zip(weights, byte_lens, strict=True)]
+        )
         row_offsets = out_offsets.to(device=device)
 
     tensors: dict[str, torch.Tensor] = {
@@ -400,4 +437,118 @@ def concat_trellis_rows[T: _TrellisWeightLike](
     return cls.__tensor_unflatten__(tensors, metadata, None, None)
 
 
-__all__ = ["concat_trellis_rows", "shard_trellis_weight"]
+def _uniform_varrow_entry(
+    weight: _TrellisWeightLike,
+    *,
+    blocks_per_row: int,
+) -> tuple[torch.Tensor, int, int]:
+    """Promote a uniform Trellis input to a relative variable-row entry."""
+    rows = int(weight.shape[0])
+    w_bpb = weight._uniform_bytes_per_block
+    assert w_bpb is not None
+    eff_w = stored_bytes_bounds(weight.block_size)[0] if w_bpb == 0 and rows > 0 else w_bpb
+    if rows * eff_w > _INT32_MAX:
+        raise ValueError("ConvRot Trellis concatenated row_offsets exceed int32 range")
+    rel_ends = torch.arange(1, rows + 1, dtype=torch.int32) * eff_w
+    return rel_ends, rows * eff_w, rows * w_bpb * blocks_per_row
+
+
+def _plan_varrow_concat_entry(
+    weight: _TrellisWeightLike,
+    cs: Mapping[str, torch.Tensor] | None,
+    *,
+    blocks_per_row: int,
+) -> tuple[torch.Tensor, int, int]:
+    """Return ``(relative_row_ends, width_span, bitstream_byte_len)`` for one cat_plan input."""
+    rows = int(weight.shape[0])
+    if weight._uniform_bytes_per_block is not None:
+        validate_cpu_slot_mapping(
+            cast(QuantizedWeight, weight), {} if cs is None else cs, operation="cat_plan"
+        )
+        return _uniform_varrow_entry(weight, blocks_per_row=blocks_per_row)
+
+    if (
+        cs is None
+        and weight.row_offsets.device.type == "cpu"
+        and not isinstance(weight.row_offsets, FakeTensor)
+    ):
+        cs = {"row_offsets": weight.row_offsets}
+    resolved_cs = validate_cpu_slot_mapping(
+        cast(QuantizedWeight, weight),
+        {} if cs is None else cs,
+        expected_names=("row_offsets",),
+        operation="cat_plan",
+    )
+    offsets_cpu = validate_cpu_row_offsets(
+        resolved_cs["row_offsets"],
+        rows=rows,
+        block_size=weight.block_size,
+        blocks_per_row=blocks_per_row,
+        bitstream_bytes=int(weight.bitstreams.numel()),
+        operation="cat_plan",
+    )
+    base = int(offsets_cpu[0].item())
+    span = int(offsets_cpu[-1].item()) - base
+    return (offsets_cpu[1:] - base).to(torch.int32), span, span * blocks_per_row
+
+
+def plan_concat_trellis_rows[T: _TrellisWeightLike](
+    cls: type[T],
+    weights: Sequence[T],
+    *,
+    cpu_slots: Sequence[Mapping[str, torch.Tensor] | None] | None,
+) -> StoragePlan:
+    """Compute a zero-payload-I/O :class:`StoragePlan` concatenating 2-D Trellis rows."""
+    first = weights[0]
+    shared_uniform_w = _shared_uniform_width(weights)
+    act_scale = merge_act_per_tensor_scales(
+        [w.act_per_tensor_scale for w in weights], prefix=cls.__name__, clone=False
+    )
+    total_rows = sum(int(w.shape[0]) for w in weights)
+    blocks_per_row = int(first.block_scales.shape[1])
+    parts_all: tuple[tuple[int, SliceSpan], ...] = tuple((i, None) for i in range(len(weights)))
+
+    if shared_uniform_w is not None:
+        for idx, weight in enumerate(weights):
+            cs = None if cpu_slots is None else cpu_slots[idx]
+            validate_cpu_slot_mapping(
+                cast(QuantizedWeight, weight), {} if cs is None else cs, operation="cat_plan"
+            )
+        if total_rows * shared_uniform_w > _INT32_MAX:
+            raise ValueError("ConvRot Trellis concatenated row_offsets exceed int32 range")
+        row_bytes = shared_uniform_w * blocks_per_row
+        slots: dict[str, StorageSlotSpec] = {
+            "bitstreams": ConcatSlotSpan(parts_all, (total_rows, row_bytes)),
+            "block_scales": ConcatSlotSpan(parts_all, (total_rows, blocks_per_row)),
+            "scale": ConcatSlotSpan(parts_all, (total_rows, *first.scale.shape[1:])),
+        }
+        if act_scale is not None:
+            slots["act_per_tensor_scale"] = None
+        return StoragePlan(slots=slots, metadata=first._export_metadata())
+
+    entries = [
+        _plan_varrow_concat_entry(
+            weight,
+            None if cpu_slots is None else cpu_slots[idx],
+            blocks_per_row=blocks_per_row,
+        )
+        for idx, weight in enumerate(weights)
+    ]
+    out_offsets, byte_lens, total_bytes = _merge_varrow_entries(
+        entries, total_rows=total_rows, blocks_per_row=blocks_per_row
+    )
+    bs_parts: tuple[tuple[int, SliceSpan], ...] = tuple(
+        (idx, SlotSpan(0, (nb,))) for idx, nb in enumerate(byte_lens)
+    )
+    slots = {
+        "bitstreams": ConcatSlotSpan(bs_parts, (total_bytes,)),
+        "block_scales": ConcatSlotSpan(parts_all, (total_rows, blocks_per_row)),
+        "scale": ConcatSlotSpan(parts_all, (total_rows, *first.scale.shape[1:])),
+        "row_offsets": out_offsets,
+    }
+    if act_scale is not None:
+        slots["act_per_tensor_scale"] = None
+    return StoragePlan(slots=slots, metadata=first._export_metadata())
+
+
+__all__ = ["concat_trellis_rows", "plan_concat_trellis_rows", "shard_trellis_weight"]

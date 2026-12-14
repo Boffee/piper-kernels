@@ -23,12 +23,13 @@ import piper_kernels
 import piper_kernels.weights as weights_pkg
 from piper_kernels.weights import (
     SUPPORTED_WEIGHT_FORMATS,
+    ConcatSlotSpan,
     ConvRotInt8Tensor,
     ConvRotTrellisTensor,
     GatherSlotSpan,
     QuantizedWeight,
-    SlicePlan,
     SlotSpan,
+    StoragePlan,
     StridedSlotSpan,
     WeightCapabilities,
     WeightMetadataSpec,
@@ -439,7 +440,7 @@ def test_nonfoldable_3d_activation_views_cuda(
 
 def _apply_slice_plan(
     weight: QuantizedWeight,
-    plan: SlicePlan,
+    plan: StoragePlan,
     *,
     exact_keys: bool = True,
 ) -> QuantizedWeight:
@@ -520,15 +521,17 @@ def _make_meta_trellis(
 
 def test_weights_public_contract_exports_and_meta_no_cuda_init() -> None:
     assert set(weights_pkg.__all__) == {
+        "ConcatSlotSpan",
         "ConvRotInt8Tensor",
         "ConvRotTrellisTensor",
         "GatherSlotSpan",
         "QuantizedWeight",
         "SUPPORTED_GROUP_SIZES",
         "SUPPORTED_WEIGHT_FORMATS",
-        "SlicePlan",
         "SliceSpan",
         "SlotSpan",
+        "StoragePlan",
+        "StorageSlotSpec",
         "StridedSlotSpan",
         "WeightCapabilities",
         "WeightFormatId",
@@ -3057,3 +3060,246 @@ def test_slot_slice_plan_and_align_storage_layout_gpu() -> None:
             moe_ffn(h, gu_var, dn_var, topk_ids, topk_weights),
             moe_ffn(h, gu_u, dn_u, topk_ids, topk_weights),
         )
+
+
+def _extract_plan_span(
+    source: torch.Tensor, span: SlotSpan | StridedSlotSpan | GatherSlotSpan
+) -> torch.Tensor:
+    flat = source.reshape(-1)
+    if isinstance(span, SlotSpan):
+        return flat.narrow(0, span.offset, math.prod(span.shape)).view(span.shape)
+    if isinstance(span, StridedSlotSpan):
+        chunks = [
+            flat.narrow(0, span.offset + idx * span.stride, span.chunk)
+            for idx in range(span.num_chunks)
+        ]
+        return (torch.cat(chunks, dim=0) if chunks else flat.new_empty((0,))).view(span.shape)
+    chunks = [
+        flat.narrow(0, int(off), int(length))
+        for off, length in zip(span.offsets.tolist(), span.lengths.tolist(), strict=True)
+    ]
+    return (torch.cat(chunks, dim=0) if chunks else flat.new_empty((0,))).view(span.shape)
+
+
+def _apply_storage_plan(
+    weights: list[QuantizedWeight],
+    plan: StoragePlan,
+) -> QuantizedWeight:
+    exported_list = [w.as_storage()[0] for w in weights]
+    out_slots: dict[str, torch.Tensor] = {}
+    for name, spec in plan.slots.items():
+        if isinstance(spec, torch.Tensor):
+            out_slots[name] = spec.to(device=weights[0].device)
+        elif isinstance(spec, ConcatSlotSpan):
+            pieces: list[torch.Tensor] = []
+            for idx, span in spec.parts:
+                src = exported_list[idx][name]
+                pieces.append(src if span is None else _extract_plan_span(src, span))
+            out_slots[name] = torch.cat(pieces, dim=0).reshape(spec.shape)
+        elif spec is None:
+            out_slots[name] = exported_list[0][name]
+        else:
+            out_slots[name] = _extract_plan_span(exported_list[0][name], spec)
+    return type(weights[0]).from_storage(out_slots, dict(plan.metadata))
+
+
+def test_cat_plan_and_align_storage_layout_plan_int8() -> None:
+    i8_a = _make_int8_2d(device="cpu", static_act=False)
+    i8_b = ConvRotInt8Tensor.from_hp(torch.randn(16, 64, dtype=torch.bfloat16) * 0.2, group_size=16)
+    i8_3d = _make_int8_3d(num_slots=2, out_features=48, in_features=64, group_size=16)
+
+    i8_plan = QuantizedWeight.cat_plan([i8_a.to("meta"), i8_b.to("meta")], dim=0)
+    assert i8_plan == ConvRotInt8Tensor.cat_plan([i8_a, i8_b], dim=0)
+    assert i8_plan.slots["qdata"] == ConcatSlotSpan(((0, None), (1, None)), (48, 64))
+    assert i8_plan.slots["scale"] == ConcatSlotSpan(((0, None), (1, None)), (48, 1))
+    rebuilt_i8 = _apply_storage_plan([i8_a, i8_b], i8_plan)
+    torch.testing.assert_close(
+        rebuilt_i8.dequantize(), torch.cat([i8_a, i8_b], dim=0).dequantize(), rtol=0, atol=0
+    )
+    assert i8_a.to("meta").align_storage_layout_plan(i8_3d.to("meta")) is None
+
+    i8_static = _make_int8_2d(device="cpu", static_act=True)
+    i8_s0 = _apply_slice_plan(i8_static, i8_static.row_slice_plan(0, 16))
+    i8_s1 = _apply_slice_plan(i8_static, i8_static.row_slice_plan(16, 32))
+    assert isinstance(i8_s0, ConvRotInt8Tensor)
+    assert isinstance(i8_s1, ConvRotInt8Tensor)
+    assert i8_static.act_per_tensor_scale is not None
+    shared_meta_act = torch.empty_like(i8_static.act_per_tensor_scale, device="meta")
+    s0_m = ConvRotInt8Tensor.from_storage(
+        {
+            "qdata": torch.empty_like(i8_s0.qdata, device="meta"),
+            "scale": torch.empty_like(i8_s0.scale, device="meta"),
+            "act_per_tensor_scale": shared_meta_act,
+        },
+        i8_s0.as_storage()[1],
+    )
+    s1_m = ConvRotInt8Tensor.from_storage(
+        {
+            "qdata": torch.empty_like(i8_s1.qdata, device="meta"),
+            "scale": torch.empty_like(i8_s1.scale, device="meta"),
+            "act_per_tensor_scale": shared_meta_act,
+        },
+        i8_s1.as_storage()[1],
+    )
+    static_plan = QuantizedWeight.cat_plan([s0_m, s1_m], dim=0)
+    assert static_plan.slots["act_per_tensor_scale"] is None
+    rebuilt_static = _apply_storage_plan([i8_s0, i8_s1], static_plan)
+    torch.testing.assert_close(rebuilt_static.dequantize(), i8_static.dequantize(), rtol=0, atol=0)
+
+
+def test_cat_plan_and_align_storage_layout_plan_trellis() -> None:
+    u_a, _ = _make_uniform_trellis_2d(
+        rows=8, blocks_per_row=1, block_size=256, group_size=64, bytes_per_block=112
+    )
+    u_b, _ = _make_uniform_trellis_2d(
+        rows=12, blocks_per_row=1, block_size=256, group_size=64, bytes_per_block=112
+    )
+    u_wide, _ = _make_uniform_trellis_2d(
+        rows=8, blocks_per_row=1, block_size=256, group_size=64, bytes_per_block=128
+    )
+    v_3d = _make_trellis_3d(
+        num_slots=2,
+        out_features=8,
+        blocks=1,
+        block_size=256,
+        group_size=64,
+        widths_per_slot=((64, 96, 112, 128), (96, 112, 64, 80)),
+    )
+    v_a = _apply_slice_plan(v_3d, v_3d.slot_slice_plans([0])[0], exact_keys=False)
+    assert isinstance(v_a, ConvRotTrellisTensor)
+    u_3d = _make_uniform_trellis_3d(
+        num_slots=2, rows=20, blocks_per_row=1, block_size=256, group_size=64, bytes_per_block=112
+    )
+    i8_a = _make_int8_2d(device="cpu", static_act=False)
+    i8_3d = _make_int8_3d(num_slots=2, out_features=20, in_features=256, group_size=64)
+
+    u_plan = QuantizedWeight.cat_plan([u_a.to("meta"), u_b.to("meta")], dim=0)
+    assert "row_offsets" not in u_plan.slots
+    rebuilt_u = _apply_storage_plan([u_a, u_b], u_plan)
+    assert "row_offsets" not in rebuilt_u.as_storage()[0]
+    torch.testing.assert_close(
+        rebuilt_u.dequantize(), torch.cat([u_a, u_b], dim=0).dequantize(), rtol=0, atol=0
+    )
+
+    mixed_u_plan = QuantizedWeight.cat_plan([u_a.to("meta"), u_wide.to("meta")], dim=0)
+    assert isinstance(mixed_u_plan.slots["row_offsets"], torch.Tensor)
+    assert mixed_u_plan.slots["row_offsets"].device.type == "cpu"
+    rebuilt_mixed_u = _apply_storage_plan([u_a, u_wide], mixed_u_plan)
+    torch.testing.assert_close(
+        rebuilt_mixed_u.dequantize(),
+        torch.cat([u_a, u_wide], dim=0).dequantize(),
+        rtol=0,
+        atol=0,
+    )
+
+    mix_uv_plan = QuantizedWeight.cat_plan(
+        [u_a.to("meta"), v_a.to("meta")],
+        dim=0,
+        cpu_slots=[None, {"row_offsets": v_a.row_offsets.cpu()}],
+    )
+    assert mix_uv_plan == QuantizedWeight.cat_plan([u_a, v_a], dim=0)
+    rebuilt_uv = _apply_storage_plan([u_a, v_a], mix_uv_plan)
+    torch.testing.assert_close(
+        rebuilt_uv.dequantize(), torch.cat([u_a, v_a], dim=0).dequantize(), rtol=0, atol=0
+    )
+
+    assert u_a.to("meta").align_storage_layout_plan(u_3d.to("meta")) is None
+    assert v_a.to("meta").align_storage_layout_plan(v_3d.to("meta")) is None
+    align_2d = u_a.to("meta").align_storage_layout_plan(v_3d.to("meta"))
+    assert align_2d is not None
+    assert isinstance(align_2d.slots["row_offsets"], torch.Tensor)
+    assert align_2d.slots["bitstreams"] == SlotSpan(0, (int(u_a.bitstreams.numel()),))
+    rebuilt_align_2d = _apply_storage_plan([u_a], align_2d)
+    assert "row_offsets" in rebuilt_align_2d.as_storage()[0]
+    torch.testing.assert_close(rebuilt_align_2d.dequantize(), u_a.dequantize(), rtol=0, atol=0)
+
+    align_3d = u_3d.to("meta").align_storage_layout_plan(v_3d.to("meta"))
+    assert align_3d is not None
+    assert isinstance(align_3d.slots["row_offsets"], torch.Tensor)
+    assert isinstance(align_3d.slots["slot_offsets"], torch.Tensor)
+    rebuilt_align_3d = _apply_storage_plan([u_3d], align_3d)
+    assert "slot_offsets" in rebuilt_align_3d.as_storage()[0]
+    torch.testing.assert_close(rebuilt_align_3d.dequantize(), u_3d.dequantize(), rtol=0, atol=0)
+
+    for bad_call, exc_type, match in (
+        (
+            lambda: u_wide.to("meta").align_storage_layout_plan(u_3d.to("meta")),
+            ValueError,
+            "uniform target",
+        ),
+        (
+            lambda: v_a.to("meta").align_storage_layout_plan(u_3d.to("meta")),
+            ValueError,
+            "variable-row weight",
+        ),
+        (
+            lambda: u_a.to("meta").align_storage_layout_plan(i8_3d.to("meta")),
+            ValueError,
+            "matching weight format",
+        ),
+        (
+            lambda: QuantizedWeight.cat_plan([u_a.to("meta"), u_b.to("meta")], dim=1),
+            NotImplementedError,
+            "dim=0",
+        ),
+        (
+            lambda: QuantizedWeight.cat_plan([u_a.to("meta"), i8_a.to("meta")], dim=0),
+            NotImplementedError,
+            "cannot concatenate",
+        ),
+        (
+            lambda: QuantizedWeight.cat_plan([u_a.to("meta"), v_a.to("meta")], cpu_slots=[None]),
+            ValueError,
+            "cpu_slots length",
+        ),
+        (
+            lambda: QuantizedWeight.cat_plan([u_a.to("meta"), v_a.to("meta")]),
+            ValueError,
+            "row_offsets",
+        ),
+    ):
+        with pytest.raises(exc_type, match=match):
+            bad_call()
+
+
+def test_cat_trellis_zero_col_uniform_plus_varrow_and_fake_tensor_guard() -> None:
+    u_zero = ConvRotTrellisTensor.from_storage(
+        {
+            "bitstreams": torch.empty((4, 0), dtype=torch.uint8),
+            "block_scales": torch.empty((4, 0), dtype=torch.uint8),
+            "scale": torch.ones((4, 1), dtype=torch.float32),
+        },
+        {"block_size": 256, "group_size": 64, "dtype": torch.bfloat16},
+    )
+    min_b, _ = (32, 256)
+    v_zero = ConvRotTrellisTensor.from_storage(
+        {
+            "bitstreams": torch.empty((0,), dtype=torch.uint8),
+            "block_scales": torch.empty((4, 0), dtype=torch.uint8),
+            "scale": torch.ones((4, 1), dtype=torch.float32),
+            "row_offsets": torch.arange(0, 4 * min_b + 1, min_b, dtype=torch.int32),
+        },
+        {"block_size": 256, "group_size": 64, "dtype": torch.bfloat16},
+    )
+    merged = torch.cat([u_zero, v_zero], dim=0)
+    plan = QuantizedWeight.cat_plan([u_zero, v_zero], dim=0)
+    rebuilt = _apply_storage_plan([u_zero, v_zero], plan)
+    assert torch.equal(merged.row_offsets, rebuilt.row_offsets)
+    merged.validate_cpu_slots({"row_offsets": merged.row_offsets})
+    assert merged.row_slice_plan(0, 8) == rebuilt.row_slice_plan(0, 8)
+
+    # FakeTensor CPU variable-row weight without cpu_slots must raise ValueError,
+    # not DataDependentOutputException.
+    v_3d = _make_trellis_3d(
+        num_slots=1,
+        out_features=4,
+        blocks=1,
+        block_size=256,
+        group_size=64,
+        widths_per_slot=((64, 96),),
+    )
+    v_2d = _apply_slice_plan(v_3d, v_3d.slot_slice_plans([0])[0], exact_keys=False)
+    with FakeTensorMode() as mode:
+        v_fake = mode.from_tensor(v_2d)
+        with pytest.raises(ValueError, match="row_offsets"):
+            QuantizedWeight.cat_plan([v_fake, v_fake], dim=0)
