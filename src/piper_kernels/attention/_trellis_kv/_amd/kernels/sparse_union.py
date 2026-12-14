@@ -10,8 +10,9 @@ from __future__ import annotations
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
-from ...kernels._sparse_union import (
+from ...kernels._window_bounds import (
     _EMPTY_HASH_KEY,
+    _ID_SHARED,
     _compute_union_window_bounds,
     _count_valid_8keys,
     _load_union_item,
@@ -19,7 +20,6 @@ from ...kernels._sparse_union import (
     _store_union_8slots,
 )
 from ._attention_helpers import (
-    _ID_SHARED,
     _lds_load_4u32,
     _lds_store_b32_nowait,
     _wait_dscnt0,

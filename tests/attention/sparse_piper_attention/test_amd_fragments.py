@@ -14,7 +14,7 @@ from piper_kernels.attention._sparse_piper import _prepared, contracts
 from piper_kernels.attention._sparse_piper._amd import backend as amd_backend
 
 _MMA_LAYOUT = amd_fragments.MMA_LAYOUT
-_pack_probabilities = amd_fragments.pack_probabilities
+_pack_probabilities = amd_fragments._pack_probabilities
 _pack_scaled_probabilities = amd_fragments.pack_scaled_probabilities
 _pv_tiles = amd_fragments.pv_tiles
 _qk_tiles = amd_fragments.qk_tiles

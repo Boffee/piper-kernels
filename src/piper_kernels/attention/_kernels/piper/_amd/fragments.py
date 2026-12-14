@@ -386,11 +386,11 @@ def softmax_fragment(scores, maximum, scale, inverse_multiplier, log_multiplier,
         offset = log_multiplier[:, None] + k_bias_local - maximum
     probability = gl.exp2(gl.fma(scores, scale[:, :, None], offset[:, :, None]))
     total = gl.convert_layout(gl.sum(probability, 2) * inverse_multiplier[:, None], row_layout)
-    return pack_probabilities(probability), total
+    return _pack_probabilities(probability), total
 
 
 @gluon.jit
-def pack_probabilities(probability):
+def _pack_probabilities(probability):
     """Round and saturate FP32 probabilities directly into eight-byte PV words."""
     layout: gl.constexpr = gl.BlockedLayout([1, 1, 8], [1, 16, 2], [1, 4, 1], [1, 2, 0])
     codes = gl.convert_layout(probability, layout)

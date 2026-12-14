@@ -25,12 +25,14 @@ from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 from triton.experimental.gluon.language.nvidia.hopper import mbarrier
 
-from ._attention_helpers import (
+from ...kernels._window_bounds import (
     _ID_SHARED,
     _compute_sparse_window_bounds,
+    _resolve_eff_max_pages,
+)
+from ._attention_helpers import (
     _compute_tile_window_bounds,
     _epilogue_coords,
-    _resolve_eff_max_pages,
     _store_direct_epilogue,
 )
 from ._prefill_helpers import (

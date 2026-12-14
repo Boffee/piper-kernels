@@ -10,15 +10,15 @@ from __future__ import annotations
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
-from ...kernels._sparse_union import (
+from ...kernels._window_bounds import (
     _EMPTY_HASH_KEY,
+    _ID_SHARED,
     _compute_union_window_bounds,
     _count_valid_8keys,
     _load_union_item,
     _resolve_union_max_valid_blk,
     _store_union_8slots,
 )
-from ._attention_helpers import _ID_SHARED
 from .isa import lds_v4_u32, shared_address, sts_u32, sts_v4_u32
 
 

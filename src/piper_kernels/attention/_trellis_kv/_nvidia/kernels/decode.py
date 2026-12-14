@@ -15,14 +15,16 @@ from piper_kernels._triton.primitives import (
     gluon_gdc_wait,
 )
 
-from ._attention_helpers import (
+from ...kernels._window_bounds import (
     _ID_SHARED,
     _compute_sparse_window_bounds,
+    _resolve_eff_max_pages,
+)
+from ._attention_helpers import (
     _compute_tile_window_bounds,
     _epilogue_coords,
     _load_q_chunk,
     _pv_update_128d,
-    _resolve_eff_max_pages,
     _resolve_tok8,
     _scale_mask_qk4,
     _softmax_pack_tile,

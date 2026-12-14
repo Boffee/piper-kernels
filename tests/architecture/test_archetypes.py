@@ -1,0 +1,389 @@
+"""Closed-world src/piper_kernels/ package archetypes and directory layout invariants."""
+
+from __future__ import annotations
+
+import functools
+import types
+import typing
+from pathlib import Path
+
+from ._helpers import (
+    SRC_ROOT,
+    has_non_pycache_files,
+    read_text,
+    vendor_init_docstring_only_violations,
+)
+
+# ---------------------------------------------------------------------------
+# Closed-world src/piper_kernels/ package archetype registries
+# ---------------------------------------------------------------------------
+
+FOUR_ROLE_FEATURES: frozenset[str] = frozenset(
+    {
+        "attention/_piper",
+        "attention/_projected/convrot/int8_piper",
+        "attention/_projected/convrot/int8_sparse_piper",
+        "attention/_qkv_prepare",
+        "attention/_sparse_indexer",
+        "attention/_sparse_piper",
+        "attention/_trellis_kv",
+        "cache/_slot_cache",
+        "ops/_conv3d/convrot/int8",
+        "ops/_hyper_connections",
+        "ops/_linear/convrot/int8",
+        "ops/_linear/convrot/trellis",
+        "ops/_moe",
+        "ops/_moe_router",
+        "ops/_recurrent",
+        "ops/_sampling",
+    }
+)
+_FOUR_ROLE_ALLOWED_DIRS: frozenset[str] = frozenset({"_amd", "_nvidia", "kernels"})
+_FOUR_ROLE_PUBLIC_FILES: frozenset[str] = frozenset(
+    {
+        "__init__.py",
+        "contracts.py",
+        "dispatch.py",
+        "kernels.py",
+        "ops.py",
+        "reference.py",
+        "validation.py",
+    }
+)
+_FOUR_ROLE_COMMON_PRIVATE_FILES: frozenset[str] = frozenset(
+    {"_compile.py", "_launch.py", "_planning.py", "_tuning.py"}
+)
+FOUR_ROLE_EXTRA_PRIVATE_FILES: dict[str, frozenset[str]] = {
+    "attention/_sparse_indexer": frozenset({"_cache.py"}),
+    "attention/_sparse_piper": frozenset(
+        {"_budget.py", "_coarse.py", "_prepared.py", "_routing.py"}
+    ),
+    "attention/_trellis_kv": frozenset({"_overlap.py", "_pool.py"}),
+    "ops/_hyper_connections": frozenset({"_hc_int8_dispatch.py"}),
+    "ops/_linear/convrot/trellis": frozenset({"_splitk_reduce.py"}),
+}
+_FOUR_ROLE_VENDOR_DIRS: frozenset[str] = frozenset({"kernels", "launch", "tuning"})
+_FOUR_ROLE_VENDOR_FILES: frozenset[str] = frozenset(
+    {"__init__.py", "backend.py", "launch.py", "tuning.json", "tuning.py"}
+)
+
+# Tuning-free 3-role features / format routers: rel -> (allowed_subdirs, extra_private_files).
+THREE_ROLE_FEATURES: dict[str, tuple[frozenset[str], frozenset[str]]] = {
+    "collectives/_collectives": (frozenset(), frozenset()),
+    "ops/_ffn": (frozenset(), frozenset()),
+    "ops/_conv3d": (frozenset({"convrot"}), frozenset()),
+    "ops/_linear": (frozenset({"convrot"}), frozenset({"_splitk.py", "_storage.py"})),
+    "attention/_projected": (frozenset({"convrot"}), frozenset({"_pipeline.py"})),
+}
+_THREE_ROLE_REQUIRED_FILES: frozenset[str] = frozenset(
+    {"__init__.py", "ops.py", "validation.py", "dispatch.py"}
+)
+_THREE_ROLE_OPTIONAL_FILES: frozenset[str] = frozenset({"kernels.py", "reference.py"})
+
+# Remaining non-feature directories under src/piper_kernels/: rel -> (archetype, expected_subdirs).
+# File legality is enforced by archetype rules rather than hardcoded toolbox filename snapshots.
+PACKAGE_ARCHETYPES: dict[str, tuple[str, frozenset[str]]] = {
+    ".": (
+        "root",
+        frozenset(
+            {
+                "_input_activations",
+                "_residual",
+                "_rms_norm",
+                "_stochastic_quantization",
+                "_triton",
+                "attention",
+                "cache",
+                "collectives",
+                "ops",
+                "weights",
+            }
+        ),
+    ),
+    "attention": (
+        "domain_root",
+        frozenset(
+            {
+                "_kernels",
+                "_piper",
+                "_projected",
+                "_qkv_prepare",
+                "_sparse_indexer",
+                "_sparse_piper",
+                "_trellis_kv",
+            }
+        ),
+    ),
+    "cache": ("domain_root", frozenset({"_slot_cache"})),
+    "collectives": ("domain_root", frozenset({"_collectives"})),
+    "ops": (
+        "domain_root",
+        frozenset(
+            {
+                "_conv3d",
+                "_ffn",
+                "_hyper_connections",
+                "_linear",
+                "_moe",
+                "_moe_router",
+                "_recurrent",
+                "_sampling",
+            }
+        ),
+    ),
+    "weights": ("domain_root", frozenset({"_convrot", "trellis"})),
+    "ops/_conv3d/convrot": ("format_namespace", frozenset({"int8"})),
+    "ops/_linear/convrot": ("format_namespace", frozenset({"int8", "trellis"})),
+    "attention/_kernels/qk_quantization": ("format_namespace", frozenset({"int8"})),
+    "attention/_kernels/qk_quantization/int8": ("format_namespace", frozenset({"sage"})),
+    "_residual": ("l0_role_toolbox", frozenset()),
+    "_rms_norm": ("l0_role_toolbox", frozenset()),
+    "_input_activations": ("l0_toolbox", frozenset()),
+    "_stochastic_quantization": ("l0_toolbox", frozenset()),
+    "_triton": ("l0_toolbox", frozenset({"_amd", "_nvidia"})),
+    "_triton/_amd": ("l0_vendor_toolbox", frozenset()),
+    "_triton/_nvidia": ("l0_vendor_toolbox", frozenset()),
+    "attention/_kernels": (
+        "shared_toolbox",
+        frozenset({"piper", "qk_quantization", "sparse_piper"}),
+    ),
+    "attention/_kernels/piper": ("shared_toolbox", frozenset({"_amd", "_nvidia"})),
+    "attention/_kernels/piper/_amd": ("shared_vendor_toolbox", frozenset()),
+    "attention/_kernels/piper/_nvidia": ("shared_vendor_toolbox", frozenset()),
+    "attention/_kernels/qk_quantization/int8/sage": ("shared_toolbox", frozenset()),
+    "attention/_kernels/sparse_piper": ("shared_toolbox", frozenset()),
+    "attention/_projected/convrot": (
+        "shared_toolbox",
+        frozenset({"_amd", "_nvidia", "int8_piper", "int8_sparse_piper"}),
+    ),
+    "attention/_projected/convrot/_amd": ("shared_vendor_toolbox", frozenset()),
+    "attention/_projected/convrot/_nvidia": ("shared_vendor_toolbox", frozenset()),
+    "weights/_convrot": ("weight_format", frozenset({"int8", "trellis"})),
+    "weights/_convrot/int8": ("weight_format", frozenset({"_nvidia"})),
+    "weights/_convrot/int8/_nvidia": ("weight_vendor_toolbox", frozenset()),
+    "weights/_convrot/trellis": ("weight_format", frozenset()),
+    "weights/trellis": ("weight_format", frozenset({"_amd", "_nvidia"})),
+    "weights/trellis/_amd": ("weight_vendor_toolbox", frozenset()),
+    "weights/trellis/_nvidia": ("weight_vendor_toolbox", frozenset()),
+}
+_ROOT_EXACT_FILES: frozenset[str] = frozenset(
+    {"__init__.py", "_source_hash.py", "_tuning_io.py", "_validation.py", "py.typed"}
+)
+_L0_ROLE_REQUIRED_FILES: frozenset[str] = frozenset(
+    {"__init__.py", "validation.py", "dispatch.py", "kernels.py"}
+)
+_L0_ROLE_ALLOWED_FILES: frozenset[str] = _L0_ROLE_REQUIRED_FILES | {"reference.py"}
+_EXACT_ARCHETYPE_FILES: dict[str, frozenset[str]] = {
+    "root": _ROOT_EXACT_FILES,
+    "format_namespace": frozenset({"__init__.py"}),
+}
+
+
+@functools.lru_cache(maxsize=1)
+def four_role_vendor_tuning_modules() -> typing.Mapping[Path, typing.Mapping[str, str]]:
+    """Derive ``{feature_rel: {vendor: tuning_mod}}`` directly from closed-world registry."""
+    features: dict[Path, typing.Mapping[str, str]] = {}
+    for feat_rel in sorted(FOUR_ROLE_FEATURES):
+        rel_path = Path(feat_rel)
+        features[rel_path] = types.MappingProxyType(
+            {
+                vendor: "piper_kernels." + ".".join((*rel_path.parts, vendor, "tuning"))
+                for vendor in ("_amd", "_nvidia")
+            }
+        )
+    return types.MappingProxyType(features)
+
+
+def _dir_entries(directory: Path) -> tuple[set[str], set[str]]:
+    subdirs = {
+        c.name
+        for c in directory.iterdir()
+        if c.is_dir() and c.name != "__pycache__" and has_non_pycache_files(c)
+    }
+    files = {c.name for c in directory.iterdir() if c.is_file()}
+    return subdirs, files
+
+
+def _check_four_role_leaf_dir(subdirs: set[str], files: set[str]) -> list[str]:
+    issues: list[str] = []
+    if subdirs:
+        issues.append(f"unexpected nested subdirectories {sorted(subdirs)}")
+    if "__init__.py" not in files:
+        issues.append("missing __init__.py")
+    if bad_files := sorted(f for f in files if not f.endswith(".py")):
+        issues.append(f"unexpected non-Python files {bad_files}")
+    return issues
+
+
+def _check_four_role_dir(directory: Path, feat_rel: str, feat_path: Path) -> list[str]:
+    subdirs, files = _dir_entries(directory)
+    parts = directory.relative_to(feat_path).parts
+    if not parts:
+        allowed_files = (
+            _FOUR_ROLE_PUBLIC_FILES
+            | _FOUR_ROLE_COMMON_PRIVATE_FILES
+            | FOUR_ROLE_EXTRA_PRIVATE_FILES.get(feat_rel, frozenset())
+        )
+        issues: list[str] = []
+        if bad_dirs := sorted(subdirs - _FOUR_ROLE_ALLOWED_DIRS):
+            issues.append(f"unexpected subdirectories {bad_dirs}")
+        if bad_files := sorted(files - allowed_files):
+            issues.append(f"unexpected files {bad_files}")
+        if (directory / "kernels.py").exists() and (directory / "kernels").exists():
+            issues.append("define either kernels.py or kernels/, not both")
+        return issues
+    if len(parts) == 1 and parts[0] in ("_amd", "_nvidia"):
+        issues = []
+        if bad_dirs := sorted(subdirs - _FOUR_ROLE_VENDOR_DIRS):
+            issues.append(f"unexpected {parts[0]} subdirectories {bad_dirs}")
+        if bad_files := sorted(files - _FOUR_ROLE_VENDOR_FILES):
+            issues.append(f"unexpected {parts[0]} files {bad_files}")
+        issues.extend(
+            f"{parts[0]}: define either {role}.py or {role}/, not both"
+            for role in ("tuning", "launch")
+            if (directory / f"{role}.py").exists() and (directory / role).exists()
+        )
+        return issues
+    is_leaf = (len(parts) == 1 and parts[0] == "kernels") or (
+        len(parts) == 2
+        and parts[0] in ("_amd", "_nvidia")
+        and parts[1] in ("kernels", "launch", "tuning")
+    )
+    return (
+        _check_four_role_leaf_dir(subdirs, files)
+        if is_leaf
+        else ["unexpected nested directory inside 4-role feature"]
+    )
+
+
+def _check_l0_toolbox_files(
+    directory: Path, rel: str, archetype: str, files: set[str]
+) -> list[str]:
+    issues: list[str] = []
+    if bad := sorted(f for f in files if not f.endswith(".py")):
+        issues.append(f"{archetype}: unexpected non-Python files {bad}")
+    for name in sorted(files):
+        stem = name.removesuffix(".py")
+        if stem.endswith(("_host", "_kernels")):
+            issues.append(f"{archetype}: disallowed ad-hoc filename {name!r}")
+        if (
+            rel == "_triton"
+            and name not in ("__init__.py", "amd_compiler_workarounds.py")
+            and ("nvidia" in stem.lower() or "amd" in stem.lower())
+        ):
+            issues.append(f"{archetype}: flat vendor filename {name!r} at _triton/ root")
+    if archetype == "l0_vendor_toolbox" and (directory / "__init__.py").is_file():
+        issues.extend(
+            vendor_init_docstring_only_violations(
+                read_text(directory / "__init__.py"), f"{rel}/__init__.py"
+            )
+        )
+    return issues
+
+
+def _check_non_feature_archetype_dir(
+    directory: Path, rel: str, archetype: str, expected_subdirs: frozenset[str]
+) -> list[str]:
+    subdirs, files = _dir_entries(directory)
+    issues: list[str] = []
+    if subdirs != expected_subdirs:
+        issues.append(
+            f"{archetype}: subdirectories {sorted(subdirs)} != expected {sorted(expected_subdirs)}"
+        )
+    if "__init__.py" not in files:
+        issues.append(f"{archetype}: missing __init__.py")
+    if "tuning.py" in files or "tuning.json" in files or "tuning" in subdirs:
+        issues.append(f"{archetype}: tuned package must be registered in FOUR_ROLE_FEATURES")
+    if archetype in _EXACT_ARCHETYPE_FILES:
+        expected = _EXACT_ARCHETYPE_FILES[archetype]
+        if files != expected:
+            issues.append(f"{archetype}: files {sorted(files)} != {sorted(expected)}")
+    elif archetype == "domain_root":
+        if bad := sorted(
+            f for f in files if f != "__init__.py" and not (f.startswith("_") and f.endswith(".py"))
+        ):
+            issues.append(f"domain_root: unexpected files {bad}")
+    elif archetype == "l0_role_toolbox":
+        if missing := sorted(_L0_ROLE_REQUIRED_FILES - files):
+            issues.append(f"l0_role_toolbox: missing {missing}")
+        if bad := sorted(files - _L0_ROLE_ALLOWED_FILES):
+            issues.append(f"l0_role_toolbox: unexpected files {bad}")
+    elif archetype in ("l0_toolbox", "l0_vendor_toolbox"):
+        issues.extend(_check_l0_toolbox_files(directory, rel, archetype, files))
+    elif bad := sorted(f for f in files if f != "README.md" and not f.endswith(".py")):
+        issues.append(f"{archetype}: unexpected files {bad}")
+    return issues
+
+
+def test_closed_world_src_package_archetypes() -> None:
+    """Enforce closed-world archetype coverage for 100% of directories and files in src/."""
+    four_role_paths = {rel: SRC_ROOT / rel for rel in FOUR_ROLE_FEATURES}
+    all_dirs = [
+        SRC_ROOT,
+        *(p for p in sorted(SRC_ROOT.rglob("*")) if p.is_dir() and "__pycache__" not in p.parts),
+    ]
+    offenders: dict[str, list[str]] = {}
+    seen_archetypes: set[str] = set()
+    for directory in all_dirs:
+        if not has_non_pycache_files(directory):
+            continue
+        rel = "." if directory == SRC_ROOT else directory.relative_to(SRC_ROOT).as_posix()
+        owner_4 = next(
+            (
+                (r, p)
+                for r, p in four_role_paths.items()
+                if directory == p or directory.is_relative_to(p)
+            ),
+            None,
+        )
+        if owner_4 is not None:
+            issues = _check_four_role_dir(directory, *owner_4)
+        elif rel in THREE_ROLE_FEATURES:
+            exp_subdirs, extra_priv = THREE_ROLE_FEATURES[rel]
+            subdirs, files = _dir_entries(directory)
+            allowed = _THREE_ROLE_REQUIRED_FILES | _THREE_ROLE_OPTIONAL_FILES | extra_priv
+            issues = []
+            if subdirs != exp_subdirs:
+                issues.append(f"3-role: subdirs {sorted(subdirs)} != {sorted(exp_subdirs)}")
+            if missing := sorted(_THREE_ROLE_REQUIRED_FILES - files):
+                issues.append(f"3-role: missing {missing}")
+            if bad := sorted(files - allowed):
+                issues.append(f"3-role: unexpected files {bad}")
+        elif rel in PACKAGE_ARCHETYPES:
+            seen_archetypes.add(rel)
+            issues = _check_non_feature_archetype_dir(directory, rel, *PACKAGE_ARCHETYPES[rel])
+        else:
+            issues = ["unclassified directory (assign an archetype in test_archetypes.py)"]
+        if issues:
+            offenders[rel] = issues
+
+    if stale := sorted(set(PACKAGE_ARCHETYPES) - seen_archetypes):
+        offenders["<registry>"] = [f"stale PACKAGE_ARCHETYPES entries: {stale}"]
+    assert not offenders, f"Closed-world src/ package archetype violations: {offenders}"
+
+
+def test_archetype_layout_detectors_catch_regressions(tmp_path: Path) -> None:
+    """Verify archetype layout detectors reject rogue files, dual roles, and unregistered tuning."""
+    bad_feat = tmp_path / "bad_feat"
+    (bad_feat / "_generic").mkdir(parents=True)
+    (bad_feat / "_generic" / "__init__.py").write_text("", encoding="utf-8")
+    (bad_feat / "_nvidia" / "tuning").mkdir(parents=True)
+    (bad_feat / "_nvidia" / "tuning" / "__init__.py").write_text("", encoding="utf-8")
+    (bad_feat / "_nvidia" / "tuning.py").write_text("", encoding="utf-8")
+    (bad_feat / "triton.py").write_text("", encoding="utf-8")
+    (bad_feat / "_random.py").write_text("", encoding="utf-8")
+    assert len(_check_four_role_dir(bad_feat, "ops/_bad", bad_feat)) >= 2
+    assert any(
+        "not both" in m for m in _check_four_role_dir(bad_feat / "_nvidia", "ops/_bad", bad_feat)
+    )
+    unregistered_tuned = tmp_path / "rogue_vendor"
+    unregistered_tuned.mkdir()
+    (unregistered_tuned / "__init__.py").write_text("", encoding="utf-8")
+    (unregistered_tuned / "tuning.py").write_text("", encoding="utf-8")
+    assert any(
+        "FOUR_ROLE_FEATURES" in m
+        for m in _check_non_feature_archetype_dir(
+            unregistered_tuned, "weights/trellis/_amd", "weight_vendor_toolbox", frozenset()
+        )
+    )
+    assert vendor_init_docstring_only_violations("from . import backend\n")

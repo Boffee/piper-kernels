@@ -16,6 +16,7 @@ from triton.experimental.gluon import language as gl
 from piper_kernels._triton.amd_compiler_workarounds import LDS_ONLY_FENCE_ATTRS
 from piper_kernels._triton.runtime import device_context
 from piper_kernels.attention._kernels._grid import select_block_grid
+from piper_kernels.attention._kernels.piper.gluon import round_to_int8
 from piper_kernels.attention._kernels.qk_quantization.int8.sage._rotation import (
     SIGNED_HADAMARD_MASK,
 )
@@ -184,13 +185,6 @@ def resolve_vec_tile_ids(heads, heads_inner, head_dim: gl.constexpr):
     head_base = column_block * heads_per_program
     batch_head_index = batch_index * heads + head_base
     return batch_index, tile_index, head_base, batch_head_index
-
-
-@gluon.jit
-def round_to_int8(values):
-    """Round symmetrically and clamp to INT8 codes in ``[-127, 127]``."""
-    rounded = values + 0.5 * gl.where(values >= 0, 1.0, -1.0)
-    return gl.maximum(-GL_INT8_RANGE, gl.minimum(GL_INT8_RANGE, rounded)).to(gl.int8)
 
 
 @gluon.jit

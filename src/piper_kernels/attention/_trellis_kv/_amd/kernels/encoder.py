@@ -10,8 +10,8 @@ from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
 from ...contracts import TRELLIS_KV_CODE_HASH_MULTIPLIER
+from ...kernels._window_bounds import _ID_SHARED
 
-_ID_SHARED = gl.constexpr(gl.SwizzledSharedLayout(1, 1, 1, [0]))
 _CODE_HASH_MUL = gl.constexpr(TRELLIS_KV_CODE_HASH_MULTIPLIER)
 
 

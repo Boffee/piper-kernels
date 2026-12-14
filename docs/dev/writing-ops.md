@@ -45,7 +45,7 @@ src/piper_kernels/<domain>/_<feature>/
   own folder whenever a file grows large. Public root modules in 4-role features are locked
   to `__init__.py`, `ops.py`, `validation.py`, `contracts.py`, `dispatch.py`, `reference.py`,
   and `kernels.py`; any extra feature-root helper or state file must be explicitly allowlisted
-  in `tests/architecture/test_roles.py` (unapproved files fail closed).
+  in `tests/architecture/test_archetypes.py` (unapproved files fail closed).
 - **Stick to canonical names:** Use `ops.py`, `validation.py`, `contracts.py`,
   `dispatch.py`, `reference.py`, `kernels/`, and `_nvidia`/`_amd` with `backend.py`,
   `tuning.py`, and `isa.py` for new and refactored features instead of inventing synonyms

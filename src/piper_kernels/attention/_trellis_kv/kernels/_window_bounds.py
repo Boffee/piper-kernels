@@ -1,4 +1,4 @@
-"""Shared Gluon helpers for NVIDIA and AMD lock-free hash-table sparse block union kernels."""
+"""Shared Gluon window-bounds, page-cap, and hash-table union helpers for Trellis KV."""
 
 # Gluon JIT helpers use uppercase constexpr conventions, wide pointer signatures, and
 # untyped Gluon tensor locals.
@@ -10,7 +10,81 @@ from __future__ import annotations
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
+_ID_SHARED = gl.constexpr(gl.SwizzledSharedLayout(1, 1, 1, [0]))
 _EMPTY_HASH_KEY = gl.constexpr(0xFFFFFFFF)
+
+
+@gluon.jit
+def _resolve_eff_max_pages(
+    num_pages_ptr,
+    b,
+    max_pages,
+    IS_SPARSE_BLK4: gl.constexpr,
+    HAS_FROZEN_PAGE_CAP: gl.constexpr,
+):
+    """Clamp frozen logical page limit to ``num_pages[b]`` in sparse mode when capped."""
+    return (
+        gl.maximum(0, gl.minimum(gl.load(num_pages_ptr + b.to(gl.int64)).to(gl.int32), max_pages))
+        if (IS_SPARSE_BLK4 and HAS_FROZEN_PAGE_CAP)
+        else max_pages
+    )
+
+
+@gluon.jit
+def _compute_sparse_window_bounds(
+    b,
+    q_idx,
+    q_offsets_ptr,
+    q_offset_scalar,
+    window_left,
+    window_right,
+    HAS_SPARSE_WINDOW: gl.constexpr,
+    HAS_Q_OFFSETS: gl.constexpr,
+    HAS_WIN_LEFT: gl.constexpr,
+    HAS_WIN_RIGHT: gl.constexpr,
+):
+    """Compute ``(blk_lo, rem_lo, blk_hi, rem_hi)`` int32 bounds for MODE 0 sparse windows."""
+    zero32 = gl.zeros((), dtype=gl.int32)
+    if not HAS_SPARSE_WINDOW:
+        return zero32, zero32, zero32, zero32
+
+    zero64 = gl.zeros((), dtype=gl.int64)
+    q_off64 = (
+        gl.load(q_offsets_ptr + b.to(gl.int64)).to(gl.int64)
+        if HAS_Q_OFFSETS
+        else (zero64 + q_offset_scalar)
+    )
+    q_pos64 = q_off64 + q_idx.to(gl.int64)
+    max_blk64 = zero64 + 0x7FFFFFFF
+    max_tok64 = (max_blk64 << 2) | 3
+
+    if HAS_WIN_LEFT:
+        wl64 = zero64 + window_left
+        lo_all = q_pos64 <= 0
+        k_lo64 = gl.where(lo_all, zero64, q_pos64 - wl64)
+        lo_clamped = gl.maximum(zero64, k_lo64)
+        lo_oob = k_lo64 > max_tok64
+        sp_blk_lo = gl.where(lo_oob, max_blk64, lo_clamped >> 2).to(gl.int32)
+        sp_rem_lo = gl.where(lo_oob, zero64 + 4, lo_clamped & 3).to(gl.int32)
+    else:
+        sp_blk_lo = zero32
+        sp_rem_lo = zero32
+
+    if HAS_WIN_RIGHT:
+        wr64 = zero64 + window_right
+        hi_above_max = q_pos64 > max_tok64
+        headroom = gl.where(hi_above_max, zero64, max_tok64 - q_pos64)
+        hi_all = hi_above_max | (wr64 >= headroom)
+        k_hi64 = gl.where(hi_all, max_tok64, q_pos64 + wr64)
+        hi_neg = k_hi64 < 0
+        hi_clamped = gl.maximum(zero64, k_hi64)
+        sp_blk_hi = gl.where(hi_neg, zero64 - 1, hi_clamped >> 2).to(gl.int32)
+        sp_rem_hi = gl.where(hi_neg, zero64 - 1, hi_clamped & 3).to(gl.int32)
+    else:
+        sp_blk_hi = zero32
+        sp_rem_hi = zero32
+
+    return sp_blk_lo, sp_rem_lo, sp_blk_hi, sp_rem_hi
 
 
 @gluon.jit
