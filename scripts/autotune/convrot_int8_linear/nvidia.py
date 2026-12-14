@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from dataclasses import asdict, replace
+from dataclasses import replace
 from functools import cache
 
 import torch
@@ -24,13 +24,14 @@ from ..engine import (
     StageDefinition,
     StageHarness,
     StageReport,
+    VendorPlugin,
     cap_tier_keys,
     collapse_interior_ties,
     collapse_runs,
     enforce_monotonic_key,
+    max_kernel_spills,
     prune_identical_tiers,
     register_stage,
-    triton_spills,
 )
 from ._harness import (
     KernelProbeGroup,
@@ -39,6 +40,22 @@ from ._harness import (
     build_multi_gemm_harness,
     make_prepared_fixture,
 )
+
+_NV = VendorPlugin(
+    backends=("cuda",),
+    tuning=nv_tuning,
+    resolve=nv_tuning.resolve_arch_tuning,
+    make_backend=nv_backend.make_backend,
+)
+
+
+def _resolve_no_gemv(target: AcceleratorTarget) -> nv_tuning.NvidiaArchTuning:
+    # Disable dp4a GEMV interception so GEMM and multi-GEMM sweeps measure pure GEMM kernels.
+    prod = _NV.resolve_prod(target)
+    return replace(prod, gemv=replace(prod.gemv, max_rows=0))
+
+
+_NV_NO_GEMV = replace(_NV, resolve=_resolve_no_gemv)
 
 # (rows, max_out_features) 2-D sweep grid:
 # - finite max_out_features tiers cover narrow routers (64), GQA K/V (1024), and hidden (4096)
@@ -212,20 +229,9 @@ def _nvidia_spill_groups(
 def _prepare_nv_gemm(
     dev: torch.device, target: AcceleratorTarget
 ) -> StageHarness[tuple[int, int | None], nv_tuning.NvidiaGemmConfig]:
-    prod = nv_tuning.resolve_arch_tuning(target)
-    if prod is None:
-        raise ValueError(f"Unsupported NVIDIA target {target}")
-
-    @cache
-    def make_be(cfg: nv_tuning.NvidiaGemmConfig) -> nv_backend.NvidiaBackend:
-        # Disable dp4a GEMV interception so GEMM sweeps measure pure GEMM configs.
-        return nv_backend.make_backend(
-            replace(
-                prod,
-                gemv=replace(prod.gemv, max_rows=0),
-                gemm=replace(prod.gemm, rules=(nv_tuning.NvidiaGemmRule(cfg=cfg),)),
-            )
-        )
+    make_be = _NV_NO_GEMV.rules_backend(
+        target, "gemm", lambda cfg: nv_tuning.NvidiaGemmRule(cfg=cfg)
+    )
 
     return build_gemm_harness(
         dev,
@@ -365,13 +371,11 @@ _NVIDIA_GEMV_WORKLOADS: tuple[tuple[int, int, int], ...] = (
 def _prepare_nv_gemv(
     dev: torch.device, target: AcceleratorTarget
 ) -> StageHarness[str, nv_tuning.NvidiaGemvTuning]:
-    prod = nv_tuning.resolve_arch_tuning(target)
-    if prod is None:
-        raise ValueError(f"Unsupported NVIDIA target {target}")
+    make_vendor = _NV.field_backend(target, "gemv")
 
     @cache
     def make_be(cfg: nv_tuning.NvidiaGemvTuning) -> int8_dispatch.LinearBackend:
-        return int8_dispatch.LinearBackend(nv_backend.make_backend(replace(prod, gemv=cfg)))
+        return int8_dispatch.LinearBackend(make_vendor(cfg))
 
     spill_fix = make_prepared_fixture(dev, rows=1, out_features=4096, in_features=4096, seed=760)
 
@@ -382,7 +386,7 @@ def _prepare_nv_gemv(
             lambda ops=o: nv_launch.launch_dp4a_gemv(ops)
             for o in (spill_fix.operands, spill_fix.bias_operands)
         ]
-        return triton_spills(nv_kernels.int8_dp4a_gemv_nvidia_kernel, probes)
+        return max_kernel_spills(target, [(nv_kernels.int8_dp4a_gemv_nvidia_kernel, probes)])
 
     def runners(_shape: str) -> list[Callable[[nv_tuning.NvidiaGemvTuning], torch.Tensor]]:
         out: list[Callable[[nv_tuning.NvidiaGemvTuning], torch.Tensor]] = []
@@ -391,65 +395,53 @@ def _prepare_nv_gemv(
                 dev, rows=rows, out_features=n, in_features=k, seed=640 + idx
             )
 
-            def _make_runner(
-                f: PreparedLinearFixture = fix,
-            ) -> Callable[[nv_tuning.NvidiaGemvTuning], torch.Tensor]:
-                def _run(cfg: nv_tuning.NvidiaGemvTuning) -> torch.Tensor:
-                    return make_be(cfg).linear_prepared(
-                        f.operands.input_qdata,
-                        f.operands.input_scale,
-                        f.operands.weight_qdata,
-                        f.operands.weight_scale,
-                        None,
-                        f.dtype,
-                        target=target,
-                    )
+            def _run(
+                cfg: nv_tuning.NvidiaGemvTuning, f: PreparedLinearFixture = fix
+            ) -> torch.Tensor:
+                return make_be(cfg).linear_prepared(
+                    f.operands.input_qdata,
+                    f.operands.input_scale,
+                    f.operands.weight_qdata,
+                    f.operands.weight_scale,
+                    None,
+                    f.dtype,
+                    target=target,
+                )
 
-                return _run
-
-            out.append(_make_runner())
+            out.append(_run)
         return out
 
     return StageHarness(runners=runners, spills=spills)
 
 
-GEMV = register_stage(
-    StageDefinition[str, nv_tuning.NvidiaGemvTuning](
-        stage_id="convrot_int8_linear.gemv",
-        backends=("cuda",),
-        description=(
-            "Tune NVIDIA zero-SMEM Gluon dp4a decode GEMV activation thresholds with spill checks."
-        ),
-        tuning=nv_tuning,
-        patch_field="gemv",
-        shapes=("gemv",),
-        space=(
-            FixedCandidate(
-                nv_tuning.NvidiaGemvTuning(
-                    max_rows=0, min_out_features=2048, min_weight_bytes=8 * 1024 * 1024
-                ),
-                reason="dp4a GEMV disabled (use GEMM schedule)",
+GEMV = _NV.register_field_stage(
+    stage_id="convrot_int8_linear.gemv",
+    description=(
+        "Tune NVIDIA zero-SMEM Gluon dp4a decode GEMV activation thresholds with spill checks."
+    ),
+    patch_field="gemv",
+    space=(
+        FixedCandidate(
+            nv_tuning.NvidiaGemvTuning(
+                max_rows=0, min_out_features=2048, min_weight_bytes=8 * 1024 * 1024
             ),
-            CandidateFamily(
-                nv_tuning.NvidiaGemvTuning,
-                when=Guard(
-                    "dp4a GEMV targets non-TMA CUDA schedules",
-                    lambda t, _s: not t.supports_tma,
-                ),
-                axes={
-                    "max_rows": (1, 2, 4),
-                    "min_out_features": (1024, 2048, 4096),
-                    "min_weight_bytes": (4 * 1024 * 1024, 8 * 1024 * 1024, 16 * 1024 * 1024),
-                },
-            ),
+            reason="dp4a GEMV disabled (use GEMM schedule)",
         ),
-        spill_key=lambda _s, c: c.max_rows > 0,
-        prod_cfg=lambda arch, _s: arch.gemv,
-        build_patch=lambda rep: asdict(rep.results[0].winner),
-        candidate_patch=lambda _s, cfg: asdict(cfg),
-        prepare=_prepare_nv_gemv,
-        coarse_anchor_only=False,
-    )
+        CandidateFamily(
+            nv_tuning.NvidiaGemvTuning,
+            when=Guard(
+                "dp4a GEMV targets non-TMA CUDA schedules",
+                lambda t, _s: not t.supports_tma,
+            ),
+            axes={
+                "max_rows": (1, 2, 4),
+                "min_out_features": (1024, 2048, 4096),
+                "min_weight_bytes": (4 * 1024 * 1024, 8 * 1024 * 1024, 16 * 1024 * 1024),
+            },
+        ),
+    ),
+    spill_key=lambda _s, c: c.max_rows > 0,
+    prepare=_prepare_nv_gemv,
 )
 
 
@@ -458,53 +450,29 @@ GEMV = register_stage(
 # ---------------------------------------------------------------------------
 
 
-def _prepare_nv_multi_gemm(
-    dev: torch.device, target: AcceleratorTarget
-) -> StageHarness[str, nv_tuning.NvidiaMultiGemmTuning]:
-    prod = nv_tuning.resolve_arch_tuning(target)
-    if prod is None:
-        raise ValueError(f"Unsupported NVIDIA target {target}")
-
-    @cache
-    def make_vendor(cfg: nv_tuning.NvidiaMultiGemmTuning) -> nv_backend.NvidiaBackend:
-        # Disable dp4a multi-GEMV interception so sweeps always measure int8_multi_gemm_kernel.
-        return nv_backend.make_backend(
-            replace(prod, gemv=replace(prod.gemv, max_rows=0), multi_gemm=cfg)
-        )
-
-    return build_multi_gemm_harness(dev, target, make_backend_for_cfg=make_vendor, seed_base=800)
-
-
-MULTI_GEMM = register_stage(
-    StageDefinition[str, nv_tuning.NvidiaMultiGemmTuning](
-        stage_id="convrot_int8_linear.multi_gemm",
-        backends=("cuda",),
-        description=(
-            "Tune NVIDIA 2..4-projection INT8 small-batch multi_gemm tiles with spill checks."
+MULTI_GEMM = _NV_NO_GEMV.register_field_stage(
+    stage_id="convrot_int8_linear.multi_gemm",
+    description="Tune NVIDIA 2..4-projection INT8 small-batch multi_gemm tiles with spill checks.",
+    patch_field="multi_gemm",
+    space=(
+        CandidateFamily(
+            nv_tuning.NvidiaMultiGemmTuning,
+            axes={
+                "block_m": (16, 32),
+                "block_n": (32, 64, 128),
+                "block_k": (64, 128),
+                "num_warps": (2, 4, 8),
+                "num_stages": (2, 3, 4),
+                "explicit_bias_fma": lambda t, _s: (False,) if t.supports_tma else (True,),
+            },
         ),
-        tuning=nv_tuning,
-        patch_field="multi_gemm",
-        shapes=("multi_gemm",),
-        space=(
-            CandidateFamily(
-                nv_tuning.NvidiaMultiGemmTuning,
-                axes={
-                    "block_m": (16, 32),
-                    "block_n": (32, 64, 128),
-                    "block_k": (64, 128),
-                    "num_warps": (2, 4, 8),
-                    "num_stages": (2, 3, 4),
-                    "explicit_bias_fma": lambda t, _s: (False,) if t.supports_tma else (True,),
-                },
-            ),
+    ),
+    prepare=_NV_NO_GEMV.prepare_field(
+        "multi_gemm",
+        lambda dev, target, make_be: build_multi_gemm_harness(
+            dev, target, make_backend_for_cfg=make_be, seed_base=800
         ),
-        spill_key=lambda _s, c: c,
-        prod_cfg=lambda arch, _s: arch.multi_gemm,
-        build_patch=lambda rep: asdict(rep.results[0].winner),
-        candidate_patch=lambda _s, cfg: asdict(cfg),
-        prepare=_prepare_nv_multi_gemm,
-        coarse_anchor_only=False,
-    )
+    ),
 )
 
 __all__ = [

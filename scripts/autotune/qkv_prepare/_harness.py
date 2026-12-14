@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from functools import cache
+from functools import cache, partial
+from types import ModuleType
 
 import torch
 
@@ -22,12 +23,15 @@ from piper_kernels.attention._qkv_prepare.kernels import qkv_prepare_kernel
 
 from ..engine import (
     CandidateFamily,
+    StageDefinition,
     StageHarness,
     StageReport,
     collapse_interior_ties,
     collapse_runs,
+    max_kernel_spills,
     prune_subsumed_rules,
-    triton_spills,
+    register_stage,
+    resolve_prod_tuning,
 )
 
 HEAD_DIMS: tuple[int, ...] = (64, 128, 256, 512, 1024)
@@ -186,49 +190,82 @@ def build_prepare_harness(
             tokens_per_cta=cfg.tokens_per_cta,
             use_pdl=0 < probe_tokens <= pdl_max_tokens,
         )
-        probes: list[Callable[[], object]] = []
-        for qh, kvh, rope_dim in qkv_workloads(head_dim):
-            fix = _spill_fixture(probe_tokens, qh, kvh, head_dim, rope_dim)
-            probes.append(lambda f=fix, p=plan: launch_prepare_attention_qkv(f.operands, p))
-        return triton_spills(qkv_prepare_kernel, probes, include_amd_sgpr=target.is_amd_hip)
+        probes = [
+            partial(
+                launch_prepare_attention_qkv,
+                _spill_fixture(probe_tokens, qh, kvh, head_dim, rope_dim).operands,
+                plan,
+            )
+            for qh, kvh, rope_dim in qkv_workloads(head_dim)
+        ]
+        return max_kernel_spills(target, ((qkv_prepare_kernel, probes),))
 
-    def runners(
-        shape: tuple[int, int],
-    ) -> list[Callable[[PrepareConfig], torch.Tensor]]:
+    def _run_one(fix: QkvFixture, pdl: bool, cfg: PrepareConfig) -> torch.Tensor:
+        launch_prepare_attention_qkv(
+            fix.operands,
+            QKVPreparePlan(num_warps=cfg.num_warps, tokens_per_cta=cfg.tokens_per_cta, use_pdl=pdl),
+        )
+        return fix.operands.q_out
+
+    def runners(shape: tuple[int, int]) -> list[Callable[[PrepareConfig], torch.Tensor]]:
         head_dim, tokens = shape
         use_pdl = 0 < tokens <= pdl_max_tokens
-        out: list[Callable[[PrepareConfig], torch.Tensor]] = []
-        for idx, (qh, kvh, rope_dim) in enumerate(qkv_workloads(head_dim)):
-            fix = make_qkv_fixture(
-                dev,
-                tokens=tokens,
-                q_heads=qh,
-                kv_heads=kvh,
-                head_dim=head_dim,
-                rope_dim=rope_dim,
-                seed=100 + tokens + head_dim + idx,
+        return [
+            partial(
+                _run_one,
+                make_qkv_fixture(
+                    dev,
+                    tokens=tokens,
+                    q_heads=qh,
+                    kv_heads=kvh,
+                    head_dim=head_dim,
+                    rope_dim=rope_dim,
+                    seed=100 + tokens + head_dim + idx,
+                ),
+                use_pdl,
             )
-
-            def _make_runner(
-                f: QkvFixture = fix, pdl: bool = use_pdl
-            ) -> Callable[[PrepareConfig], torch.Tensor]:
-                def _run(cfg: PrepareConfig) -> torch.Tensor:
-                    launch_prepare_attention_qkv(
-                        f.operands,
-                        QKVPreparePlan(
-                            num_warps=cfg.num_warps,
-                            tokens_per_cta=cfg.tokens_per_cta,
-                            use_pdl=pdl,
-                        ),
-                    )
-                    return f.operands.q_out
-
-                return _run
-
-            out.append(_make_runner())
-        return out
+            for idx, (qh, kvh, rope_dim) in enumerate(qkv_workloads(head_dim))
+        ]
 
     return StageHarness(runners=runners, spills=spills)
+
+
+def register_prepare_stage[ArchT](
+    *,
+    backends: tuple[str, ...],
+    description: str,
+    tuning: ModuleType,
+    resolve_arch_tuning: Callable[[AcceleratorTarget], ArchT | None],
+    pdl_max_tokens: Callable[[ArchT], int] | None = None,
+) -> StageDefinition[tuple[int, int], PrepareConfig]:
+    """Register the ``qkv_prepare.prepare`` rule stage for one accelerator backend."""
+
+    def _prepare(
+        dev: torch.device, target: AcceleratorTarget
+    ) -> StageHarness[tuple[int, int], PrepareConfig]:
+        prod = resolve_prod_tuning(resolve_arch_tuning, target)
+        limit = 0 if pdl_max_tokens is None else pdl_max_tokens(prod)
+        return build_prepare_harness(dev, target, pdl_max_tokens=limit)
+
+    return register_stage(
+        StageDefinition[tuple[int, int], PrepareConfig](
+            stage_id="qkv_prepare.prepare",
+            backends=backends,
+            description=description,
+            tuning=tuning,
+            rules_field="prepare",
+            shapes=QKV_PREPARE_SHAPES,
+            space=PREPARE_SPACE,
+            spill_key=lambda s, c: (s[0], c.num_warps, c.tokens_per_cta == 1),
+            prod_cfg=lambda arch, s: match_prepare_config(
+                arch.prepare.rules, head_dim=s[0], total_tokens=s[1]
+            ),
+            build_rules=build_prepare_rules,
+            candidate_rule=lambda s, c: PrepareRule(max_head_dim=s[0], max_tokens=s[1], cfg=c),
+            prepare=_prepare,
+            coarse_anchor_only=False,
+        )
+    )
 
 
 __all__ = [
@@ -244,4 +281,5 @@ __all__ = [
     "make_qkv_fixture",
     "match_prepare_config",
     "qkv_workloads",
+    "register_prepare_stage",
 ]

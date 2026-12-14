@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from functools import cache
+from functools import cache, partial
 
 import torch
 
@@ -27,7 +27,14 @@ from piper_kernels.ops._sampling.kernels import (
 )
 from piper_kernels.ops._sampling.validation import ValidatedSamplingControls
 
-from ..engine import CandidateFamily, StageHarness, triton_spills
+from ..engine import (
+    CandidateFamily,
+    Refine,
+    StageDefinition,
+    StageHarness,
+    VendorPlugin,
+    max_kernel_spills,
+)
 
 PIPELINE_VOCAB_SIZE = 128_256
 FALLBACK_VOCAB_SIZE = 32_768
@@ -193,21 +200,23 @@ def _build_sampling_stage_harness[CfgT](
     make_be: Callable[[CfgT], SamplingBackend],
 ) -> StageHarness[str, CfgT]:
     """Shared Model C harness builder for sampling pipeline and fallback stages."""
-    is_amd = target.is_amd_hip
     cached_spill_pairs = cache(make_spill_pairs)
 
     def spills(_shape: str, cfg: CfgT) -> int:
         be = make_be(cfg)
-        worst = 0
-        for kernel, wls in cached_spill_pairs():
-            probes: list[Callable[[], object]] = [
-                lambda _wl=wl, _be=be: _run_workload(_wl, _be) for wl in wls
-            ]
-            worst = max(worst, triton_spills(kernel, probes, include_amd_sgpr=is_amd))
-        return worst
+        return max_kernel_spills(
+            target,
+            [
+                (kernel, [partial(_run_workload, wl, be) for wl in wls])
+                for kernel, wls in cached_spill_pairs()
+            ],
+        )
+
+    def _run_one(wl: _SamplingWorkload, cfg: CfgT) -> torch.Tensor:
+        return _run_workload(wl, make_be(cfg))
 
     def runners(_shape: str) -> list[Callable[[CfgT], torch.Tensor]]:
-        return [lambda cfg, _wl=wl: _run_workload(_wl, make_be(cfg)) for wl in make_workloads()]
+        return [partial(_run_one, wl) for wl in make_workloads()]
 
     return StageHarness(runners=runners, spills=spills, check=check_sampling_tokens)
 
@@ -215,7 +224,6 @@ def _build_sampling_stage_harness[CfgT](
 def build_pipeline_harness(
     dev: torch.device,
     target: AcceleratorTarget,
-    *,
     make_be: Callable[[PipelineConfig], SamplingBackend],
 ) -> StageHarness[str, PipelineConfig]:
     """Build a Model C harness for ``sampling.pipeline`` across greedy, stochastic, and verify."""
@@ -297,7 +305,6 @@ def build_pipeline_harness(
 def build_fallback_harness(
     dev: torch.device,
     target: AcceleratorTarget,
-    *,
     make_be: Callable[[FallbackConfig], SamplingBackend],
 ) -> StageHarness[str, FallbackConfig]:
     """Build a Model C harness for ``sampling.fallback`` using flat zero-logit tie workloads."""
@@ -360,6 +367,50 @@ def build_fallback_harness(
     )
 
 
+def register_shared_stages[ArchT, BackendT: SamplingBackend](
+    vendor: VendorPlugin[ArchT, BackendT],
+    *,
+    vendor_label: str,
+    ctas_per_sm: tuple[int, ...],
+) -> tuple[StageDefinition[str, PipelineConfig], StageDefinition[str, FallbackConfig]]:
+    """Register ``sampling.pipeline`` and ``sampling.fallback`` for one accelerator backend."""
+    return (
+        vendor.register_field_stage(
+            stage_id="sampling.pipeline",
+            description=(
+                f"Tune {vendor_label} sampling pipeline (block_v, ctas_per_sm, "
+                "stage1/compact/reduce warps) across greedy, stochastic top-k/top-p, and "
+                "speculative verify workloads."
+            ),
+            patch_field="pipeline",
+            space=(
+                CandidateFamily(
+                    PipelineConfig,
+                    axes={
+                        "block_v": (1024, 2048, 4096),
+                        "ctas_per_sm": ctas_per_sm,
+                        "stage1_warps": (4, 8),
+                        "compact_warps": Refine((4, 8), coarse=4),
+                        "reduce_warps": Refine((4, 8), coarse=4),
+                    },
+                ),
+            ),
+            spill_key=lambda _s, c: (c.block_v, c.stage1_warps, c.compact_warps, c.reduce_warps),
+            prepare=vendor.prepare_field("pipeline", build_pipeline_harness),
+        ),
+        vendor.register_field_stage(
+            stage_id="sampling.fallback",
+            description=(
+                f"Tune {vendor_label} exact radix/CDF fallback (block_v, warps) on flat-tie "
+                "workloads exercising sample_stage5 and verify_stage4b/5b fallback kernels."
+            ),
+            patch_field="fallback",
+            space=FALLBACK_SPACE,
+            prepare=vendor.prepare_field("fallback", build_fallback_harness),
+        ),
+    )
+
+
 __all__ = [
     "FALLBACK_SAMPLE_BATCHES",
     "FALLBACK_SPACE",
@@ -375,4 +426,5 @@ __all__ = [
     "make_controls",
     "make_sample_workload",
     "make_verify_workload",
+    "register_shared_stages",
 ]

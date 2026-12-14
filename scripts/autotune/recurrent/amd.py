@@ -4,21 +4,13 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import replace
-from functools import cache
 
 import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.ops._recurrent._amd import backend as amd_backend
 from piper_kernels.ops._recurrent._amd import tuning as amd_tuning
-from piper_kernels.ops._recurrent._tuning import (
-    Conv1dConfig,
-    Conv1dRule,
-    GdnChunkConfig,
-    GdnChunkRule,
-    match_conv1d_config,
-    match_gdn_chunk_config,
-)
+from piper_kernels.ops._recurrent._tuning import Conv1dConfig, GdnChunkConfig
 
 from ..engine import (
     CandidateFamily,
@@ -27,19 +19,19 @@ from ..engine import (
     StageDefinition,
     StageHarness,
     StageReport,
+    VendorPlugin,
     collapse_runs,
     prune_subsumed_rules,
     register_stage,
 )
 from ._harness import (
-    CONV1D_SHAPES,
     GdnWorkloadSpec,
-    build_conv1d_harness,
-    build_conv1d_rules,
-    build_gdn_chunk_harness,
-    build_gdn_chunk_rules,
     build_gdn_recurrent_harness,
+    register_conv1d_stage,
+    register_gdn_chunk_stage,
 )
+
+_AMD = VendorPlugin(("hip",), amd_tuning, amd_tuning.resolve_arch_tuning, amd_backend.make_backend)
 
 _AMD_GDN_RECURRENT_SHAPES: tuple[tuple[int, int | None], ...] = (
     (64, None),
@@ -63,36 +55,9 @@ def _amd_gdn_recurrent_seq_len(max_seq_len: int | None) -> int:
     return max_seq_len if max_seq_len is not None else 4
 
 
-def _amd_gdn_recurrent_workloads(shape: tuple[int, int | None]) -> tuple[GdnWorkloadSpec, ...]:
-    block_k, max_seq_len = shape
-    seq_len = 1 if max_seq_len is not None else 4
-    plain = GdnWorkloadSpec(
-        batch=1,
-        seq_len=seq_len,
-        h_k=4,
-        h_v=16,
-        d_k=block_k,
-        d_v=128,
-        has_state=False,
-        commit=True,
-    )
-    if block_k != 128:
-        return (plain,)
-    norm = GdnWorkloadSpec(
-        batch=1,
-        seq_len=seq_len,
-        h_k=4,
-        h_v=16,
-        d_k=block_k,
-        d_v=128,
-        has_state=False,
-        commit=True,
-        has_rms_norm=True,
-    )
-    return (plain, norm)
-
-
-def _amd_gdn_recurrent_spill_specs(shape: tuple[int, int | None]) -> tuple[GdnWorkloadSpec, ...]:
+def _amd_gdn_recurrent_specs(
+    shape: tuple[int, int | None], *, has_state: bool
+) -> tuple[GdnWorkloadSpec, ...]:
     block_k, max_seq_len = shape
     seq_len = 1 if max_seq_len is not None else 4
     base = GdnWorkloadSpec(
@@ -102,23 +67,12 @@ def _amd_gdn_recurrent_spill_specs(shape: tuple[int, int | None]) -> tuple[GdnWo
         h_v=16,
         d_k=block_k,
         d_v=128,
-        has_state=True,
+        has_state=has_state,
         commit=True,
     )
     if block_k != 128:
         return (base,)
-    norm = GdnWorkloadSpec(
-        batch=1,
-        seq_len=seq_len,
-        h_k=4,
-        h_v=16,
-        d_k=block_k,
-        d_v=128,
-        has_state=True,
-        commit=True,
-        has_rms_norm=True,
-    )
-    return (base, norm)
+    return (base, replace(base, has_rms_norm=True))
 
 
 def _build_amd_gdn_recurrent_rules(
@@ -151,107 +105,51 @@ def _build_amd_gdn_recurrent_rules(
     )
 
 
-def _build_amd_gdn_chunk_rules(
-    report: StageReport[tuple[str, int, int], GdnChunkConfig],
-) -> tuple[GdnChunkRule, ...]:
-    return build_gdn_chunk_rules(report, dtype_order=_AMD_GDN_CHUNK_DTYPE_ORDER)
-
-
-def _prepare_amd_conv1d(
-    dev: torch.device, target: AcceleratorTarget
-) -> StageHarness[int, Conv1dConfig]:
-    prod = amd_tuning.resolve_arch_tuning(target)
-    if prod is None:
-        raise ValueError(f"Unsupported AMD target {target}")
-    make_be = cache(
-        lambda _channels, cfg: amd_backend.make_backend(
-            replace(prod, conv1d=replace(prod.conv1d, rules=(Conv1dRule(cfg=cfg),)))
-        )
-    )
-    return build_conv1d_harness(dev, target, make_be=make_be)
-
-
 def _prepare_amd_gdn_recurrent(
     dev: torch.device, target: AcceleratorTarget
 ) -> StageHarness[tuple[int, int | None], amd_tuning.AmdGdnRecurrentConfig]:
-    prod = amd_tuning.resolve_arch_tuning(target)
-    if prod is None:
-        raise ValueError(f"Unsupported AMD target {target}")
-    make_be = cache(
-        lambda _shape, cfg: amd_backend.make_backend(
-            replace(
-                prod,
-                gdn_recurrent=replace(
-                    prod.gdn_recurrent,
-                    rules=(amd_tuning.AmdGdnRecurrentRule(cfg=cfg),),
-                ),
-            )
-        )
-    )
     return build_gdn_recurrent_harness(
         dev,
         target,
-        workloads_for_shape=_amd_gdn_recurrent_workloads,
-        spill_specs_for_shape=_amd_gdn_recurrent_spill_specs,
-        make_be=make_be,
+        workloads_for_shape=lambda s: _amd_gdn_recurrent_specs(s, has_state=False),
+        spill_specs_for_shape=lambda s: _amd_gdn_recurrent_specs(s, has_state=True),
+        make_be=_AMD.rules_backend(
+            target,
+            "gdn_recurrent",
+            lambda _s, cfg: amd_tuning.AmdGdnRecurrentRule(cfg=cfg),
+        ),
         seed_base=350,
     )
 
 
-def _prepare_amd_gdn_chunk(
-    dev: torch.device, target: AcceleratorTarget
-) -> StageHarness[tuple[str, int, int], GdnChunkConfig]:
-    prod = amd_tuning.resolve_arch_tuning(target)
-    if prod is None:
-        raise ValueError(f"Unsupported AMD target {target}")
-    make_be = cache(
-        lambda _shape, cfg: amd_backend.make_backend(
-            replace(prod, gdn_chunk=replace(prod.gdn_chunk, rules=(GdnChunkRule(cfg=cfg),)))
-        )
-    )
-    return build_gdn_chunk_harness(dev, target, make_be=make_be, probe_fp16_with_bf16=True)
-
-
-CONV1D = register_stage(
-    StageDefinition[int, Conv1dConfig](
-        stage_id="recurrent.conv1d",
-        backends=("hip",),
-        description=(
-            "Tune AMD RDNA4 causal_conv1d channel tiles, step warps, and prefill block_t/warps "
-            "across narrow (C=256) and wide (C=1024) channel tiers."
+CONV1D = register_conv1d_stage(
+    _AMD,
+    description=(
+        "Tune AMD RDNA4 causal_conv1d channel tiles, step warps, and prefill block_t/warps "
+        "across narrow (C=256) and wide (C=1024) channel tiers."
+    ),
+    space=(
+        CandidateFamily(
+            Conv1dConfig,
+            axes={
+                "block_c": (64, 128),
+                "step_warps": (2, 4),
+                "prefill_block_t": (16, 32),
+                "prefill_warps": Refine((2, 4, 8), coarse=4),
+            },
         ),
-        tuning=amd_tuning,
-        rules_field="conv1d",
-        shapes=CONV1D_SHAPES,
-        space=(
-            CandidateFamily(
-                Conv1dConfig,
-                axes={
-                    "block_c": (64, 128),
-                    "step_warps": (2, 4),
-                    "prefill_block_t": (16, 32),
-                    "prefill_warps": Refine((2, 4, 8), coarse=4),
-                },
-            ),
-        ),
-        spill_key=lambda _channels, cfg: cfg,
-        prod_cfg=lambda arch, channels: match_conv1d_config(arch.conv1d.rules, channels=channels),
-        build_rules=build_conv1d_rules,
-        candidate_rule=lambda channels, cfg: Conv1dRule(max_channels=channels, cfg=cfg),
-        prepare=_prepare_amd_conv1d,
-        coarse_anchor_only=False,
-    )
+    ),
 )
 
 GDN_RECURRENT = register_stage(
     StageDefinition[tuple[int, int | None], amd_tuning.AmdGdnRecurrentConfig](
         stage_id="recurrent.gdn_recurrent",
-        backends=("hip",),
+        backends=_AMD.backends,
         description=(
             "Tune AMD RDNA4 recurrent GDN decode (block_v, num_warps, prefer_full_rms_norm) "
             "rules across block_k=64, 128 (short/multi-step), and 256."
         ),
-        tuning=amd_tuning,
+        tuning=_AMD.tuning,
         rules_field="gdn_recurrent",
         shapes=_AMD_GDN_RECURRENT_SHAPES,
         space=(
@@ -310,74 +208,61 @@ GDN_RECURRENT = register_stage(
     )
 )
 
-GDN_CHUNK = register_stage(
-    StageDefinition[tuple[str, int, int], GdnChunkConfig](
-        stage_id="recurrent.gdn_chunk",
-        backends=("hip",),
-        description=(
-            "Tune AMD RDNA4 chunked GDN prefill prep, WY, scan, and output tiling/warps "
-            "across FP32 and 16-bit (BF16/FP16) buckets."
-        ),
-        tuning=amd_tuning,
-        rules_field="gdn_chunk",
-        shapes=_AMD_GDN_CHUNK_SHAPES,
-        space=(
-            CandidateFamily(
-                GdnChunkConfig,
-                name="GdnChunkConfig[rdna4_fp32]",
-                when=Guard(
-                    "RDNA4 FP32 chunked prefill uses single-stage FP32 tiles",
-                    lambda _t, s: s[0] == "float32",
-                ),
-                axes={
-                    "prep_block_t": (8, 16),
-                    "tril_warps": 2,
-                    "wy_block_d": 64,
-                    "wy_warps": (4, 8),
-                    "scan_block_v": (16, 32),
-                    "scan_warps": Refine((4, 8), coarse=8),
-                    "scan_stages": 1,
-                    "out_pre_decay_q": False,
-                    "out_block_k": (32, 64),
-                    "out_block_v": (32, 64),
-                    "out_warps": Refine((4, 8), coarse=8),
-                    "out_stages": 1,
-                },
+GDN_CHUNK = register_gdn_chunk_stage(
+    _AMD,
+    description=(
+        "Tune AMD RDNA4 chunked GDN prefill prep, WY, scan, and output tiling/warps "
+        "across FP32 and 16-bit (BF16/FP16) buckets."
+    ),
+    shapes=_AMD_GDN_CHUNK_SHAPES,
+    dtype_order=_AMD_GDN_CHUNK_DTYPE_ORDER,
+    space=(
+        CandidateFamily(
+            GdnChunkConfig,
+            name="GdnChunkConfig[rdna4_fp32]",
+            when=Guard(
+                "RDNA4 FP32 chunked prefill uses single-stage FP32 tiles",
+                lambda _t, s: s[0] == "float32",
             ),
-            CandidateFamily(
-                GdnChunkConfig,
-                name="GdnChunkConfig[rdna4_16bit]",
-                when=Guard(
-                    "RDNA4 16-bit chunked prefill tunes WY, scan, and output tiles/warps",
-                    lambda _t, s: s[0] != "float32",
-                ),
-                axes={
-                    "prep_block_t": Refine((8, 16), coarse=8),
-                    "tril_warps": 2,
-                    "wy_block_d": (64, 128),
-                    "wy_warps": Refine((4, 8), coarse=8),
-                    "scan_block_v": (16, 32, 64),
-                    "scan_warps": (4, 8),
-                    "scan_stages": 1,
-                    "out_pre_decay_q": False,
-                    "out_block_k": Refine((32, 64), coarse=64),
-                    "out_block_v": (64, 128),
-                    "out_warps": (4, 8),
-                    "out_stages": 1,
-                },
+            axes={
+                "prep_block_t": (8, 16),
+                "tril_warps": 2,
+                "wy_block_d": 64,
+                "wy_warps": (4, 8),
+                "scan_block_v": (16, 32),
+                "scan_warps": Refine((4, 8), coarse=8),
+                "scan_stages": 1,
+                "out_pre_decay_q": False,
+                "out_block_k": (32, 64),
+                "out_block_v": (32, 64),
+                "out_warps": Refine((4, 8), coarse=8),
+                "out_stages": 1,
+            },
+        ),
+        CandidateFamily(
+            GdnChunkConfig,
+            name="GdnChunkConfig[rdna4_16bit]",
+            when=Guard(
+                "RDNA4 16-bit chunked prefill tunes WY, scan, and output tiles/warps",
+                lambda _t, s: s[0] != "float32",
             ),
+            axes={
+                "prep_block_t": Refine((8, 16), coarse=8),
+                "tril_warps": 2,
+                "wy_block_d": (64, 128),
+                "wy_warps": Refine((4, 8), coarse=8),
+                "scan_block_v": (16, 32, 64),
+                "scan_warps": (4, 8),
+                "scan_stages": 1,
+                "out_pre_decay_q": False,
+                "out_block_k": Refine((32, 64), coarse=64),
+                "out_block_v": (64, 128),
+                "out_warps": (4, 8),
+                "out_stages": 1,
+            },
         ),
-        spill_key=lambda s, cfg: (s[0], s[1], cfg),
-        prod_cfg=lambda arch, s: match_gdn_chunk_config(
-            arch.gdn_chunk.rules, dtype=s[0], block_k=s[1], d_v=s[2]
-        ),
-        build_rules=_build_amd_gdn_chunk_rules,
-        candidate_rule=lambda s, cfg: GdnChunkRule(
-            dtype=s[0], max_block_k=s[1], max_d_v=s[2], cfg=cfg
-        ),
-        prepare=_prepare_amd_gdn_chunk,
-        coarse_anchor_only=False,
-    )
+    ),
+    probe_fp16_with_bf16=True,
 )
 
 __all__ = ["CONV1D", "GDN_CHUNK", "GDN_RECURRENT"]

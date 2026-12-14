@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from functools import cache
 
 import torch
 
@@ -25,12 +24,11 @@ from ..engine import (
     StageHarness,
     StageReport,
     register_stage,
-    triton_spills,
+    resolve_prod_tuning,
 )
 from ._harness import (
     AttentionFixture,
-    attention_workloads,
-    make_attention_checker,
+    build_attention_harness,
     make_attention_fixture,
 )
 
@@ -73,103 +71,68 @@ def build_amd_attention_rules(
     return tuple(rules)
 
 
+def _prepare_amd_operands(
+    fix: AttentionFixture,
+) -> tuple[PreparedContextOperands, PreparedQueryOperands]:
+    wl = fix.workload
+    ctx = amd_launch.prepare_context(
+        fix.key_bhsd,
+        fix.value_bhsd,
+        is_causal=wl.is_causal,
+        window_left=wl.window_left,
+        window_right=wl.window_right,
+    )
+    return ctx, amd_launch.prepare_query(fix.query_bhsd, fix.scale)
+
+
 def _prepare_amd_attention(
     dev: torch.device,
     target: AcceleratorTarget,
 ) -> StageHarness[AmdAttentionShape, amd_tuning.AmdAttentionConfig]:
-    prod = amd_tuning.resolve_arch_tuning(target)
-    if prod is None:
-        raise ValueError(f"Unsupported AMD target {target}")
+    resolve_prod_tuning(amd_tuning.resolve_arch_tuning, target)
+    spill_cache: dict[AmdAttentionShape, tuple[PreparedContextOperands, PreparedQueryOperands]] = {}
 
-    reference_by_shape: dict[tuple[int, ...], torch.Tensor] = {}
-
-    @cache
-    def _spill_bundle(
-        head_dim: int, window_mode: WindowMode
-    ) -> tuple[AttentionFixture, PreparedContextOperands, PreparedQueryOperands]:
-        wl = attention_workloads(head_dim, window_mode)[0]
-        fix = make_attention_fixture(
-            dev,
-            wl,
-            seed=600 + head_dim + WINDOW_MODES.index(window_mode),
-            qk_quantization="per_warp",
-            compute_reference=False,
-        )
-        ctx = amd_launch.prepare_context(
-            fix.key_bhsd,
-            fix.value_bhsd,
-            is_causal=wl.is_causal,
-            window_left=wl.window_left,
-            window_right=wl.window_right,
-        )
-        pq = amd_launch.prepare_query(fix.query_bhsd, fix.scale)
-        return fix, ctx, pq
-
-    def spills(shape: AmdAttentionShape, cfg: amd_tuning.AmdAttentionConfig) -> int:
-        head_dim, window_mode = shape
-        fix, ctx, pq = _spill_bundle(head_dim, window_mode)
+    def _make_spill_launcher(
+        shape: AmdAttentionShape,
+        cfg: amd_tuning.AmdAttentionConfig,
+        get_fixture: Callable[[int, WindowMode], AttentionFixture],
+    ) -> Callable[[torch.Tensor, torch.Tensor | None], object]:
+        if shape not in spill_cache:
+            spill_cache[shape] = _prepare_amd_operands(get_fixture(shape[0], shape[1]))
+        ctx, pq = spill_cache[shape]
         launch = amd_launch.AmdAttentionLaunch(
             peel_boundary=cfg.peel_boundary,
             wgp_mode=cfg.wgp_mode,
         )
-        out = torch.empty_like(fix.query_bhsd)
-        lse = torch.empty(fix.query_bhsd.shape[:3], device=dev, dtype=torch.float32)
-        probes: list[Callable[[], object]] = [
-            lambda: amd_launch.launch_attention_into(ctx, pq, out, launch=launch),
-            lambda: amd_launch.launch_attention_into(ctx, pq, out, lse=lse, launch=launch),
-        ]
-        return triton_spills(
-            piper_attention_amd_kernel,
-            probes,
-            include_amd_sgpr=True,
+        return lambda out, lse: amd_launch.launch_attention_into(
+            ctx, pq, out, lse=lse, launch=launch
         )
 
-    def runners(
-        shape: AmdAttentionShape,
-    ) -> list[Callable[[amd_tuning.AmdAttentionConfig], torch.Tensor]]:
-        head_dim, window_mode = shape
-        out_runners: list[Callable[[amd_tuning.AmdAttentionConfig], torch.Tensor]] = []
-        for idx, wl in enumerate(attention_workloads(head_dim, window_mode)):
-            fix = make_attention_fixture(
-                dev,
-                wl,
-                seed=200 + head_dim + WINDOW_MODES.index(window_mode) * 10 + idx,
-                qk_quantization="per_warp",
-                compute_reference=(idx == 0),
+    def _make_runner(
+        _shape: AmdAttentionShape,
+        fix: AttentionFixture,
+        output: torch.Tensor,
+    ) -> Callable[[amd_tuning.AmdAttentionConfig], torch.Tensor]:
+        ctx, pq = _prepare_amd_operands(fix)
+
+        def _run(cfg: amd_tuning.AmdAttentionConfig) -> torch.Tensor:
+            launch = amd_launch.AmdAttentionLaunch(
+                peel_boundary=cfg.peel_boundary,
+                wgp_mode=cfg.wgp_mode,
             )
-            if fix.reference_bhsd is not None:
-                reference_by_shape[tuple(fix.reference_bhsd.shape)] = fix.reference_bhsd
-            ctx = amd_launch.prepare_context(
-                fix.key_bhsd,
-                fix.value_bhsd,
-                is_causal=wl.is_causal,
-                window_left=wl.window_left,
-                window_right=wl.window_right,
-            )
-            pq = amd_launch.prepare_query(fix.query_bhsd, fix.scale)
-            output = torch.empty_like(fix.query_bhsd)
+            return amd_launch.launch_attention_into(ctx, pq, output, launch=launch)
 
-            def _make_runner(
-                c: PreparedContextOperands = ctx,
-                q: PreparedQueryOperands = pq,
-                out_buf: torch.Tensor = output,
-            ) -> Callable[[amd_tuning.AmdAttentionConfig], torch.Tensor]:
-                def _run(cfg: amd_tuning.AmdAttentionConfig) -> torch.Tensor:
-                    launch = amd_launch.AmdAttentionLaunch(
-                        peel_boundary=cfg.peel_boundary,
-                        wgp_mode=cfg.wgp_mode,
-                    )
-                    return amd_launch.launch_attention_into(c, q, out_buf, launch=launch)
+        return _run
 
-                return _run
-
-            out_runners.append(_make_runner())
-        return out_runners
-
-    return StageHarness(
-        runners=runners,
-        spills=spills,
-        check=make_attention_checker(reference_by_shape),
+    return build_attention_harness(
+        dev,
+        target,
+        kernel=piper_attention_amd_kernel,
+        qk_quantization="per_warp",
+        seed_base=200,
+        make_runner=_make_runner,
+        make_spill_launcher=_make_spill_launcher,
+        make_fixture=make_attention_fixture,
     )
 
 

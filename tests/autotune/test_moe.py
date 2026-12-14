@@ -332,9 +332,7 @@ def test_all_moe_spill_probes_match_dispatched_kernels(
                 _records.append((kernel_name, dispatched, meta))
             return 0
 
-        monkeypatch.setattr(moe_harness, "triton_spills", _capture_spills)
-        monkeypatch.setattr(nv_moe_stages, "triton_spills", _capture_spills)
-        monkeypatch.setattr(amd_moe_stages, "triton_spills", _capture_spills)
+        monkeypatch.setattr(engine, "triton_spills", _capture_spills)
         monkeypatch.setattr(moe_harness.moe_dispatch, "run_moe_ffn", _capture_run)
         monkeypatch.setattr(nv_moe_stages.moe_dispatch, "run_moe_ffn", _capture_run)
         monkeypatch.setattr(amd_moe_stages.moe_dispatch, "run_moe_ffn", _capture_run)

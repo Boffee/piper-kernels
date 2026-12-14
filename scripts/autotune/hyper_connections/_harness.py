@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from functools import cache
+from functools import cache, partial
 
 import torch
 
@@ -12,6 +12,7 @@ from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.ops._hyper_connections._tuning import (
     MhcProjConfig,
     MhcProjRule,
+    match_mhc_proj_config,
 )
 from piper_kernels.ops._hyper_connections.contracts import HyperConnectionsBackend
 from piper_kernels.ops._hyper_connections.dispatch import (
@@ -27,10 +28,14 @@ from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
 from ..engine import (
     CandidateFamily,
     Refine,
+    StageDefinition,
     StageHarness,
     StageReport,
+    VendorPlugin,
+    build_workload_stage_harness,
     compress_rules,
-    triton_spills,
+    max_kernel_spills,
+    register_stage,
 )
 
 MHC_PROJ_SHAPES: tuple[tuple[bool, bool, int], ...] = (
@@ -300,50 +305,16 @@ def run_mhc_prepare_fixture(
     return branch_in
 
 
-def _build_hc_stage_harness[FixT, CfgT](
-    target: AcceleratorTarget,
-    *,
-    workloads: Sequence[HcPrepareWorkloadSpec],
+def _active_hc_spill_pairs(
     spill_pairs: Sequence[tuple[object, Sequence[HcPrepareWorkloadSpec]]],
-    make_be: Callable[[CfgT], HyperConnectionsBackend],
-    make_fixture: Callable[[HcPrepareWorkloadSpec, int], FixT],
-    run_fixture: Callable[[FixT, HyperConnectionsBackend], torch.Tensor],
-    seed_base: int,
-) -> StageHarness[str, CfgT]:
-    """Build a Model C harness for dense or ConvRot INT8 ``hc_prepare`` stages."""
-    is_amd = target.is_amd_hip
-
-    @cache
-    def _spill_fixture(spec: HcPrepareWorkloadSpec) -> FixT:
-        return make_fixture(spec, seed_base + 500 + spec.rows + spec.hidden_dim + spec.rank)
-
-    def spills(_shape: str, cfg: CfgT) -> int:
-        be = make_be(cfg)
-        max_rows: int | None = getattr(cfg, "max_fused_rows", None)
-        worst = 0
-        for kernel, specs in spill_pairs:
-            active_specs = [s for s in specs if max_rows is None or s.rows <= max_rows]
-            if not active_specs:
-                continue
-            probes: list[Callable[[], object]] = []
-            for spec in active_specs:
-                fix = _spill_fixture(spec)
-                probes.append(lambda _f=fix, _be=be: run_fixture(_f, _be))
-            worst = max(worst, triton_spills(kernel, probes, include_amd_sgpr=is_amd))
-        return worst
-
-    def runners(_shape: str) -> list[Callable[[CfgT], torch.Tensor]]:
-        out: list[Callable[[CfgT], torch.Tensor]] = []
-        for idx, spec in enumerate(workloads):
-            fix = make_fixture(spec, seed_base + idx)
-
-            def _make_runner(f: FixT = fix) -> Callable[[CfgT], torch.Tensor]:
-                return lambda cfg, _f=f: run_fixture(_f, make_be(cfg))
-
-            out.append(_make_runner())
-        return out
-
-    return StageHarness(runners=runners, spills=spills)
+    cfg: object,
+) -> list[tuple[object, list[HcPrepareWorkloadSpec]]]:
+    max_rows: int | None = getattr(cfg, "max_fused_rows", None)
+    return [
+        (kernel, active)
+        for kernel, specs in spill_pairs
+        if (active := [s for s in specs if max_rows is None or s.rows <= max_rows])
+    ]
 
 
 def build_dense_stage_harness[CfgT](
@@ -356,14 +327,15 @@ def build_dense_stage_harness[CfgT](
     seed_base: int = 100,
 ) -> StageHarness[str, CfgT]:
     """Build a Model C harness for dense ``hc_prepare`` stages."""
-    return _build_hc_stage_harness(
+    return build_workload_stage_harness(
         target,
         workloads=workloads,
-        spill_pairs=spill_pairs,
+        spill_pairs=partial(_active_hc_spill_pairs, spill_pairs),
         make_be=make_be,
         make_fixture=lambda spec, seed: make_hc_prepare_dense_fixture(dev, spec, seed=seed),
         run_fixture=run_hc_prepare_dense_fixture,
         seed_base=seed_base,
+        spill_seed=lambda spec: seed_base + 500 + spec.rows + spec.hidden_dim + spec.rank,
     )
 
 
@@ -377,14 +349,15 @@ def build_int8_stage_harness[CfgT](
     seed_base: int = 200,
 ) -> StageHarness[str, CfgT]:
     """Build a Model C harness for ConvRot INT8 ``hc_prepare`` stages."""
-    return _build_hc_stage_harness(
+    return build_workload_stage_harness(
         target,
         workloads=workloads,
-        spill_pairs=spill_pairs,
+        spill_pairs=partial(_active_hc_spill_pairs, spill_pairs),
         make_be=make_be,
         make_fixture=lambda spec, seed: make_hc_prepare_int8_fixture(dev, spec, seed=seed),
         run_fixture=run_hc_prepare_int8_fixture,
         seed_base=seed_base,
+        spill_seed=lambda spec: seed_base + 500 + spec.rows + spec.hidden_dim + spec.rank,
     )
 
 
@@ -418,7 +391,6 @@ def build_mhc_proj_harness(
     seed_base: int = 500,
 ) -> StageHarness[tuple[bool, bool, int], MhcProjConfig]:
     """Build a Model C harness for ``hyper_connections.mhc_proj`` rules."""
-    is_amd = target.is_amd_hip
 
     @cache
     def _fixture(shape: tuple[bool, bool, int], rows: int) -> MhcPrepareFixture:
@@ -433,31 +405,64 @@ def build_mhc_proj_harness(
         )
 
     def spills(shape: tuple[bool, bool, int], cfg: MhcProjConfig) -> int:
-        be = make_be(shape, cfg)
-        fix = _fixture(shape, 128)
-        return triton_spills(
-            mhc_rms_proj_kernel,
-            [lambda _f=fix, _be=be: run_mhc_prepare_fixture(_f, _be)],
-            include_amd_sgpr=is_amd,
-        )
+        probe = partial(run_mhc_prepare_fixture, _fixture(shape, 128), make_be(shape, cfg))
+        return max_kernel_spills(target, [(mhc_rms_proj_kernel, probe)])
+
+    def _run(
+        fix: MhcPrepareFixture, shape: tuple[bool, bool, int], cfg: MhcProjConfig
+    ) -> torch.Tensor:
+        return run_mhc_prepare_fixture(fix, make_be(shape, cfg))
 
     def runners(
         shape: tuple[bool, bool, int],
     ) -> list[Callable[[MhcProjConfig], torch.Tensor]]:
-        out: list[Callable[[MhcProjConfig], torch.Tensor]] = []
-        for rows in (64, 256):
-            fix = _fixture(shape, rows)
-
-            def _make_runner(
-                f: MhcPrepareFixture = fix,
-                s: tuple[bool, bool, int] = shape,
-            ) -> Callable[[MhcProjConfig], torch.Tensor]:
-                return lambda cfg, _f=f, _s=s: run_mhc_prepare_fixture(_f, make_be(_s, cfg))
-
-            out.append(_make_runner())
-        return out
+        return [partial(_run, _fixture(shape, rows), shape) for rows in (64, 256)]
 
     return StageHarness(runners=runners, spills=spills)
+
+
+def _mhc_proj_rule(shape: tuple[bool, bool, int], cfg: MhcProjConfig) -> MhcProjRule:
+    return MhcProjRule(
+        use_ieee_dot=shape[0],
+        split_fp32_w=shape[1],
+        max_block_n=shape[2],
+        cfg=cfg,
+    )
+
+
+def register_mhc_proj_stage[ArchT, BackendT: HyperConnectionsBackend](
+    vendor: VendorPlugin[ArchT, BackendT],
+    *,
+    description: str,
+    seed_base: int,
+) -> StageDefinition[tuple[bool, bool, int], MhcProjConfig]:
+    """Register the shared ``hyper_connections.mhc_proj`` stage for one vendor backend."""
+
+    def _prepare(
+        dev: torch.device, target: AcceleratorTarget
+    ) -> StageHarness[tuple[bool, bool, int], MhcProjConfig]:
+        make_be = vendor.rules_backend(target, "mhc_proj", _mhc_proj_rule, prepend=True)
+        return build_mhc_proj_harness(dev, target, make_be=make_be, seed_base=seed_base)
+
+    return register_stage(
+        StageDefinition[tuple[bool, bool, int], MhcProjConfig](
+            stage_id="hyper_connections.mhc_proj",
+            backends=vendor.backends,
+            description=description,
+            tuning=vendor.tuning,
+            rules_field="mhc_proj",
+            shapes=MHC_PROJ_SHAPES,
+            space=MHC_PROJ_SPACE,
+            spill_key=lambda s, c: (s, c),
+            prod_cfg=lambda arch, s: match_mhc_proj_config(
+                arch.mhc_proj, use_ieee_dot=s[0], split_fp32_w=s[1], block_n=s[2]
+            ),
+            build_rules=build_mhc_proj_rules,
+            candidate_rule=_mhc_proj_rule,
+            prepare=_prepare,
+            coarse_anchor_only=False,
+        )
+    )
 
 
 __all__ = [
@@ -474,6 +479,7 @@ __all__ = [
     "make_hc_prepare_dense_fixture",
     "make_hc_prepare_int8_fixture",
     "make_mhc_prepare_fixture",
+    "register_mhc_proj_stage",
     "run_hc_prepare_dense_fixture",
     "run_hc_prepare_int8_fixture",
     "run_mhc_prepare_fixture",

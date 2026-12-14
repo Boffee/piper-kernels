@@ -206,7 +206,7 @@ def test_nvidia_prep_spill_probes_only_probe_fused_kernel_when_enabled(
         return 0
 
     monkeypatch.setattr(sp_harness, "run_sparse_piper_attention", _fake_run)
-    monkeypatch.setattr(nv_stages, "triton_spills", _fake_spills)
+    monkeypatch.setattr(engine, "triton_spills", _fake_spills)
 
     harness = nv_stages.PREP.prepare(cpu, sm120)
     assert harness.spills is not None

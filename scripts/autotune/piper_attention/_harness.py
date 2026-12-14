@@ -5,14 +5,18 @@ from __future__ import annotations
 import math
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import cache
 
 import torch
 
+from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention._kernels.qk_quantization.int8.sage.reference import (
     QKQuantizationGranularity,
 )
-from piper_kernels.attention._piper.contracts import WindowMode
+from piper_kernels.attention._piper.contracts import WINDOW_MODES, WindowMode
 from piper_kernels.attention._piper.reference import reference_piper_attention
+
+from ..engine import StageHarness, max_kernel_spills
 
 
 @dataclass(frozen=True, slots=True)
@@ -149,10 +153,75 @@ def make_attention_checker(
     return _check
 
 
+def build_attention_harness[
+    ShapeT: (tuple[int, WindowMode], tuple[int, WindowMode, bool]),
+    CfgT,
+](
+    dev: torch.device,
+    target: AcceleratorTarget,
+    *,
+    kernel: object,
+    qk_quantization: QKQuantizationGranularity,
+    seed_base: int,
+    make_runner: Callable[[ShapeT, AttentionFixture, torch.Tensor], Callable[[CfgT], torch.Tensor]],
+    make_spill_launcher: Callable[
+        [ShapeT, CfgT, Callable[[int, WindowMode], AttentionFixture]],
+        Callable[[torch.Tensor, torch.Tensor | None], object],
+    ],
+    make_fixture: Callable[..., AttentionFixture] = make_attention_fixture,
+) -> StageHarness[ShapeT, CfgT]:
+    """Build a dense Piper Attention Model C harness with spill and reference parity checks."""
+    reference_by_shape: dict[tuple[int, ...], torch.Tensor] = {}
+
+    @cache
+    def _spill_fixture(head_dim: int, window_mode: WindowMode) -> AttentionFixture:
+        wl = attention_workloads(head_dim, window_mode)[0]
+        return make_fixture(
+            dev,
+            wl,
+            seed=seed_base + 400 + head_dim + WINDOW_MODES.index(window_mode),
+            qk_quantization=qk_quantization,
+            compute_reference=False,
+        )
+
+    def spills(shape: ShapeT, cfg: CfgT) -> int:
+        fix = _spill_fixture(shape[0], shape[1])
+        launch = make_spill_launcher(shape, cfg, _spill_fixture)
+        out = torch.empty_like(fix.query_bhsd)
+        lse = torch.empty(fix.query_bhsd.shape[:3], device=dev, dtype=torch.float32)
+        return max_kernel_spills(
+            target,
+            [(kernel, (lambda: launch(out, None), lambda: launch(out, lse)))],
+        )
+
+    def runners(shape: ShapeT) -> list[Callable[[CfgT], torch.Tensor]]:
+        head_dim, window_mode = shape[0], shape[1]
+        out_runners: list[Callable[[CfgT], torch.Tensor]] = []
+        for idx, wl in enumerate(attention_workloads(head_dim, window_mode)):
+            fix = make_fixture(
+                dev,
+                wl,
+                seed=seed_base + head_dim + WINDOW_MODES.index(window_mode) * 10 + idx,
+                qk_quantization=qk_quantization,
+                compute_reference=(idx == 0),
+            )
+            if fix.reference_bhsd is not None:
+                reference_by_shape[tuple(fix.reference_bhsd.shape)] = fix.reference_bhsd
+            out_runners.append(make_runner(shape, fix, torch.empty_like(fix.query_bhsd)))
+        return out_runners
+
+    return StageHarness(
+        runners=runners,
+        spills=spills,
+        check=make_attention_checker(reference_by_shape),
+    )
+
+
 __all__ = [
     "AttentionFixture",
     "AttentionWorkload",
     "attention_workloads",
+    "build_attention_harness",
     "make_attention_checker",
     "make_attention_fixture",
 ]

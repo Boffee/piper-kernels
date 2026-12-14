@@ -7,7 +7,6 @@ import torch
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.ops._conv3d.convrot.int8._nvidia import backend as nv_backend
 from piper_kernels.ops._conv3d.convrot.int8._nvidia import tuning as nv_tuning
-from piper_kernels.ops._conv3d.convrot.int8.contracts import PreparationPlan
 
 from ..engine import (
     CandidateFamily,
@@ -22,14 +21,20 @@ from ..engine import (
     enforce_monotonic_key,
     prune_identical_tiers,
     register_stage,
+    resolve_prod_tuning,
 )
-from ._harness import build_convolution_harness, build_preparation_harness
+from ._harness import (
+    ConvolutionShape,
+    build_convolution_harness,
+    build_preparation_harness,
+    compress_convolution_tiers,
+    probe_outputs,
+)
 
 # (channels_tier, max_rows_tier, group_norm):
 # - channels_tier=None probes the 4096-channel catch-all tier
 # - max_rows_tier=None probes the large-volume regime for that channel tier
 type NvidiaPreparationShape = tuple[int | None, int | None, bool]
-type NvidiaConvolutionShape = tuple[int, int | None]
 type _PreparationRun = tuple[int | None, nv_tuning.NvidiaPreparationConfig]
 type _PreparationEntry = tuple[int | None, bool | None, nv_tuning.NvidiaPreparationConfig]
 
@@ -54,7 +59,7 @@ _NVIDIA_PREPARATION_SHAPES: tuple[NvidiaPreparationShape, ...] = (
 
 _NVIDIA_CONVOLUTION_ROW_TIERS: tuple[int, ...] = (96, 1280, 5040, 20160, 40800, 80640)
 _NVIDIA_CONVOLUTION_OUT_TIERS: tuple[int | None, ...] = (64, 256, 512, None)
-_NVIDIA_CONVOLUTION_SHAPES: tuple[NvidiaConvolutionShape, ...] = tuple(
+_NVIDIA_CONVOLUTION_SHAPES: tuple[ConvolutionShape, ...] = tuple(
     (rows, out_tier)
     for out_tier in _NVIDIA_CONVOLUTION_OUT_TIERS
     for rows in _NVIDIA_CONVOLUTION_ROW_TIERS
@@ -67,6 +72,13 @@ _NVIDIA_PREPARATION_DEFAULT_ROWS: dict[int, int] = {
     512: 20160,
     1024: 5120,
     2048: 2048,
+}
+
+_NVIDIA_CONVOLUTION_WORKLOADS: dict[int | None, tuple[tuple[int, int], ...]] = {
+    None: ((1024, 512),),
+    512: ((512, 256), (512, 512)),
+    256: ((256, 128), (256, 256)),
+    64: ((64, 64), (64, 128)),
 }
 
 
@@ -140,37 +152,16 @@ def build_nvidia_preparation_rules(
 def _prepare_nvidia_preparation(
     dev: torch.device, target: AcceleratorTarget
 ) -> StageHarness[NvidiaPreparationShape, nv_tuning.NvidiaPreparationConfig]:
-    if nv_tuning.resolve_arch_tuning(target) is None:
-        raise ValueError(f"Unsupported NVIDIA target {target}")
+    resolve_prod_tuning(nv_tuning.resolve_arch_tuning, target)
     return build_preparation_harness(
         dev,
         target,
-        to_plan=lambda c: PreparationPlan(block_m=c.block_m, num_warps=c.num_warps),
         spill_specs=lambda s: ((_nvidia_preparation_probe_dims(s)[0], s[2]),),
         workload_specs=lambda s: [
             (ch, rows, s[2]) for ch, rows in _nvidia_preparation_workloads(s)
         ],
         seed_base=100,
     )
-
-
-def _nvidia_convolution_workloads(out_tier: int | None) -> tuple[tuple[int, int], ...]:
-    """Return representative ``(outputs, channels)`` pairs for one output-width tier."""
-    if out_tier is None:
-        return ((1024, 512),)
-    if out_tier == 512:
-        return ((512, 256), (512, 512))
-    if out_tier == 256:
-        return ((256, 128), (256, 256))
-    return ((64, 64), (64, 128))
-
-
-def _match_nvidia_convolution_prod(
-    arch: nv_tuning.NvidiaArchTuning, shape: NvidiaConvolutionShape
-) -> nv_tuning.NvidiaConvolutionConfig:
-    rows, out_tier = shape
-    outputs = 1024 if out_tier is None else out_tier
-    return nv_tuning.match_convolution_config(arch, rows=rows, outputs=outputs)
 
 
 def _smooth_nvidia_convolution_tier(
@@ -193,32 +184,17 @@ def _smooth_nvidia_convolution_tier(
 
 
 def build_nvidia_convolution_rules(
-    report: StageReport[NvidiaConvolutionShape, nv_tuning.NvidiaConvolutionConfig],
+    report: StageReport[ConvolutionShape, nv_tuning.NvidiaConvolutionConfig],
 ) -> tuple[nv_tuning.NvidiaConvolutionRule, ...]:
     """Compress 2-D ``(rows, outputs_tier)`` winners into minimal first-match rules."""
-    raw_by_tier: dict[int | None, list[tuple[int, nv_tuning.NvidiaConvolutionConfig]]] = {}
-    for res in report.results:
-        rows, out_tier = res.shape
-        raw_by_tier.setdefault(out_tier, []).append((rows, res.winner))
-
-    by_tier = {
-        out_tier: collapse_runs(
-            _smooth_nvidia_convolution_tier(sorted(entries, key=lambda item: item[0])),
-            min_bound=127,
-        )
-        for out_tier, entries in raw_by_tier.items()
-    }
-
-    rules: list[nv_tuning.NvidiaConvolutionRule] = []
-    for tier in prune_identical_tiers(by_tier):
-        for max_rows, cfg in by_tier[tier]:
-            rules.append(
-                nv_tuning.NvidiaConvolutionRule(
-                    max_rows=max_rows,
-                    max_outputs=tier,
-                    cfg=cfg,
-                )
-            )
+    _raw_by_tier, by_tier, tiers = compress_convolution_tiers(
+        report, smooth_tier=_smooth_nvidia_convolution_tier
+    )
+    rules = [
+        nv_tuning.NvidiaConvolutionRule(max_rows=max_rows, max_outputs=tier, cfg=cfg)
+        for tier in tiers
+        for max_rows, cfg in by_tier[tier]
+    ]
     if not rules:
         raise ValueError("build_nvidia_convolution_rules received empty results")
     rules[-1] = nv_tuning.NvidiaConvolutionRule(cfg=rules[-1].cfg)
@@ -227,10 +203,8 @@ def build_nvidia_convolution_rules(
 
 def _prepare_nvidia_convolution(
     dev: torch.device, target: AcceleratorTarget
-) -> StageHarness[NvidiaConvolutionShape, nv_tuning.NvidiaConvolutionConfig]:
-    prod = nv_tuning.resolve_arch_tuning(target)
-    if prod is None:
-        raise ValueError(f"Unsupported NVIDIA target {target}")
+) -> StageHarness[ConvolutionShape, nv_tuning.NvidiaConvolutionConfig]:
+    prod = resolve_prod_tuning(nv_tuning.resolve_arch_tuning, target)
 
     def spill_specs(
         cfg: nv_tuning.NvidiaConvolutionConfig,
@@ -247,7 +221,9 @@ def _prepare_nvidia_convolution(
         target,
         backend=nv_backend.BACKEND,
         spill_probe_specs=spill_specs,
-        workloads_for_tier=_nvidia_convolution_workloads,
+        workloads_for_tier=lambda tier: _NVIDIA_CONVOLUTION_WORKLOADS.get(
+            tier, ((64, 64), (64, 128))
+        ),
         seed_base=200,
     )
 
@@ -283,7 +259,7 @@ PREPARATION = register_stage(
 )
 
 CONVOLUTION = register_stage(
-    StageDefinition[NvidiaConvolutionShape, nv_tuning.NvidiaConvolutionConfig](
+    StageDefinition[ConvolutionShape, nv_tuning.NvidiaConvolutionConfig](
         stage_id="convrot_int8_conv3d.convolution",
         backends=("cuda",),
         description=(
@@ -323,7 +299,9 @@ CONVOLUTION = register_stage(
             ),
         ),
         spill_key=lambda _s, c: c,
-        prod_cfg=_match_nvidia_convolution_prod,
+        prod_cfg=lambda arch, s: nv_tuning.match_convolution_config(
+            arch, rows=s[0], outputs=probe_outputs(s[1])
+        ),
         build_rules=build_nvidia_convolution_rules,
         candidate_rule=lambda s, c: nv_tuning.NvidiaConvolutionRule(
             max_rows=s[0], max_outputs=s[1], cfg=c

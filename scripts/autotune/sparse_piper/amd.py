@@ -2,21 +2,13 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
-from functools import cache
-
 import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention._sparse_piper._amd import backend as amd_backend
 from piper_kernels.attention._sparse_piper._amd import tuning as amd_tuning
 from piper_kernels.attention._sparse_piper._amd.kernels import sparse_piper_attention_amd_kernel
-from piper_kernels.attention._sparse_piper._tuning import (
-    MinmaxScoreConfig,
-    MinmaxScoreRule,
-    MinmaxScoreTuning,
-)
-from piper_kernels.attention._sparse_piper.kernels import sparse_piper_minmax_scores_kernel
+from piper_kernels.attention._sparse_piper._tuning import MinmaxScoreConfig
 
 from ..engine import (
     CandidateFamily,
@@ -24,13 +16,20 @@ from ..engine import (
     StageDefinition,
     StageHarness,
     StageReport,
-    collapse_runs,
+    VendorPlugin,
     register_stage,
 )
 from ._harness import (
     AttentionWorkloadSpec,
     build_attention_harness,
-    build_minmax_score_harness,
+    register_minmax_score_stage,
+)
+
+_AMD = VendorPlugin(
+    backends=("hip",),
+    tuning=amd_tuning,
+    resolve=amd_tuning.resolve_arch_tuning,
+    make_backend=amd_backend.make_backend,
 )
 
 _AMD_MINMAX_SHAPES: tuple[int, ...] = (16, 64, 127, 128, 256)
@@ -48,35 +47,13 @@ def _amd_attention_workloads(head_dim: int) -> tuple[AttentionWorkloadSpec, ...]
     )
 
 
-def _amd_minmax_prod_cfg(
-    arch: amd_tuning.AmdArchTuning,
-    q_blocks: int,
-) -> MinmaxScoreConfig:
-    cfg = amd_tuning.match_minmax_score_config(arch.minmax_score, query_blocks=q_blocks)
-    if cfg is None:
-        raise ValueError(f"AMD minmax_score rule returned None for query_blocks={q_blocks}")
-    return cfg
-
-
-def _amd_minmax_candidate_rule(
-    shape: int,
-    cfg: MinmaxScoreConfig,
-) -> MinmaxScoreRule:
-    return MinmaxScoreRule(max_query_blocks=shape, cfg=cfg)
-
-
-def _build_amd_minmax_rules(
-    rep: StageReport[int, MinmaxScoreConfig],
-) -> tuple[MinmaxScoreRule, ...]:
-    runs = collapse_runs([(r.shape, r.winner) for r in rep.results])
-    return tuple(MinmaxScoreRule(max_query_blocks=bound, cfg=cfg) for bound, cfg in runs)
-
-
-def _amd_attention_candidate_rule(
-    head_dim: int,
+def _amd_attention_override_rules(
     cfg: amd_tuning.AmdAttentionConfig,
-) -> amd_tuning.AmdAttentionRule:
-    return amd_tuning.AmdAttentionRule(d=head_dim, cfg=cfg)
+) -> tuple[amd_tuning.AmdAttentionRule, ...]:
+    return (
+        amd_tuning.AmdAttentionRule(d=64, cfg=cfg),
+        amd_tuning.AmdAttentionRule(d=128, cfg=cfg),
+    )
 
 
 def _build_amd_attention_rules(
@@ -85,47 +62,11 @@ def _build_amd_attention_rules(
     return tuple(amd_tuning.AmdAttentionRule(d=r.shape, cfg=r.winner) for r in rep.results)
 
 
-def _prepare_amd_minmax(
-    dev: torch.device,
-    target: AcceleratorTarget,
-) -> StageHarness[int, MinmaxScoreConfig]:
-    prod = amd_tuning.resolve_arch_tuning(target)
-    if prod is None:
-        raise ValueError(f"Unsupported AMD target {target}")
-    make_be = cache(
-        lambda cfg: amd_backend.make_backend(
-            replace(prod, minmax_score=MinmaxScoreTuning(rules=(MinmaxScoreRule(cfg=cfg),)))
-        )
-    )
-    return build_minmax_score_harness(
-        dev,
-        target,
-        kernel=sparse_piper_minmax_scores_kernel,
-        make_be=make_be,
-        seed_base=160,
-    )
-
-
 def _prepare_amd_attention(
     dev: torch.device,
     target: AcceleratorTarget,
 ) -> StageHarness[int, amd_tuning.AmdAttentionConfig]:
-    prod = amd_tuning.resolve_arch_tuning(target)
-    if prod is None:
-        raise ValueError(f"Unsupported AMD target {target}")
-    make_be = cache(
-        lambda cfg: amd_backend.make_backend(
-            replace(
-                prod,
-                attention=amd_tuning.AmdAttentionTuning(
-                    rules=(
-                        amd_tuning.AmdAttentionRule(d=64, cfg=cfg),
-                        amd_tuning.AmdAttentionRule(d=128, cfg=cfg),
-                    )
-                ),
-            )
-        )
-    )
+    make_be = _AMD.rules_backend(target, "attention", _amd_attention_override_rules)
     return build_attention_harness(
         dev,
         target,
@@ -137,47 +78,37 @@ def _prepare_amd_attention(
     )
 
 
-MINMAX_SCORE = register_stage(
-    StageDefinition[int, MinmaxScoreConfig](
-        stage_id="sparse_piper.minmax_score",
-        backends=("hip",),
-        description=(
-            "Tune AMD RDNA4 FP32 min/max routing-score tile geometry and LDS-only fence "
-            "policy across query-block regimes."
+MINMAX_SCORE = register_minmax_score_stage(
+    _AMD,
+    description=(
+        "Tune AMD RDNA4 FP32 min/max routing-score tile geometry and LDS-only fence "
+        "policy across query-block regimes."
+    ),
+    shapes=_AMD_MINMAX_SHAPES,
+    space=(
+        CandidateFamily(
+            MinmaxScoreConfig,
+            name="MinmaxScoreConfig[rdna4]",
+            axes={
+                "block_m": (32, 64, 128),
+                "block_n": (32, 64),
+                "block_k": (16, 32),
+                "lds_only_fences": (True, False),
+            },
         ),
-        tuning=amd_tuning,
-        rules_field="minmax_score",
-        shapes=_AMD_MINMAX_SHAPES,
-        space=(
-            CandidateFamily(
-                MinmaxScoreConfig,
-                name="MinmaxScoreConfig[rdna4]",
-                axes={
-                    "block_m": (32, 64, 128),
-                    "block_n": (32, 64),
-                    "block_k": (16, 32),
-                    "lds_only_fences": (True, False),
-                },
-            ),
-        ),
-        spill_key=lambda _s, c: c,
-        prod_cfg=_amd_minmax_prod_cfg,
-        build_rules=_build_amd_minmax_rules,
-        candidate_rule=_amd_minmax_candidate_rule,
-        prepare=_prepare_amd_minmax,
-        coarse_anchor_only=False,
-    )
+    ),
+    seed_base=160,
 )
 
 ATTENTION = register_stage(
     StageDefinition[int, amd_tuning.AmdAttentionConfig](
         stage_id="sparse_piper.attention",
-        backends=("hip",),
+        backends=_AMD.backends,
         description=(
             "Tune AMD RDNA4 wave32 Gluon sparse-attention pipelining, fence policy, and "
             "occupancy hints for D64 and D128."
         ),
-        tuning=amd_tuning,
+        tuning=_AMD.tuning,
         rules_field="attention",
         shapes=_AMD_ATTENTION_SHAPES,
         space=(
@@ -196,7 +127,7 @@ ATTENTION = register_stage(
         spill_key=lambda d, c: (d, c),
         prod_cfg=lambda arch, d: amd_tuning.match_attention_rule(arch.attention, head_dim=d),
         build_rules=_build_amd_attention_rules,
-        candidate_rule=_amd_attention_candidate_rule,
+        candidate_rule=lambda head_dim, cfg: amd_tuning.AmdAttentionRule(d=head_dim, cfg=cfg),
         prepare=_prepare_amd_attention,
         coarse_anchor_only=False,
     )

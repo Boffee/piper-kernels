@@ -118,7 +118,7 @@ def test_amd_gemm_spill_probes_cover_specializations(
     monkeypatch.setattr(amd_linear_stages, "make_prepared_fixture", _fake_fixture)
     monkeypatch.setattr(amd_linear_stages.amd_launch, "launch_gemm", _fake_launch_gemm)
     monkeypatch.setattr(
-        amd_linear_stages,
+        engine,
         "triton_spills",
         make_fake_triton_spills(expected_include_amd_sgpr=True, log=probed),
     )
@@ -370,7 +370,7 @@ def test_nvidia_int8_gemv_spill_probe_and_multi_gemm_gemv_isolation(
     # 1. GEMV spill probes must launch int8_dp4a_gemv_nvidia_kernel even for max_rows=1 candidates.
     gemv_launches: list[object] = []
     monkeypatch.setattr(
-        nv_int8_stages,
+        engine,
         "triton_spills",
         make_fake_triton_spills(
             expected_kernel=nv_int8_stages.nv_kernels.int8_dp4a_gemv_nvidia_kernel,

@@ -106,7 +106,7 @@ def test_trellis_kv_vendor_stage_spill_probes_and_guards(
     monkeypatch.setattr(amd_stages, "make_pool", lambda *_args, **_kwargs: dummy_pool)
     monkeypatch.setattr(amd_stages, "run_attn", _fake_amd_run_attn)
     monkeypatch.setattr(
-        amd_stages,
+        engine,
         "triton_spills",
         make_fake_triton_spills(
             expected_kernel=amd_stages.trellis_kernels.trellis_kv_split_reduce_unrotate_kernel,
@@ -131,7 +131,7 @@ def test_trellis_kv_vendor_stage_spill_probes_and_guards(
     monkeypatch.setattr(nv_stages, "make_pool", lambda *_args, **_kwargs: dummy_pool)
     monkeypatch.setattr(nv_stages, "run_attn", _fake_nv_run_attn)
     monkeypatch.setattr(
-        nv_stages,
+        engine,
         "triton_spills",
         make_fake_triton_spills(
             expected_kernel=nv_stages.trellis_kernels.trellis_kv_split_reduce_unrotate_kernel,

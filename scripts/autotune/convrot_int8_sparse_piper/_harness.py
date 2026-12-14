@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import cache
+from typing import Any, Protocol
 
 import torch
 
@@ -20,6 +21,11 @@ from piper_kernels.attention._projected.convrot.int8_sparse_piper.contracts impo
     SparseValueOperands,
     ValueOutput,
 )
+from piper_kernels.attention._projected.convrot.int8_sparse_piper.kernels import (
+    int8_sparse_piper_project_key_kernel,
+    int8_sparse_piper_project_query_kernel,
+    int8_sparse_piper_project_value_kernel,
+)
 from piper_kernels.attention._projected.convrot.int8_sparse_piper.reference import (
     reconstruct_key_center,
     reference_project_key,
@@ -33,9 +39,49 @@ from piper_kernels.attention._projected.convrot.int8_sparse_piper.validation imp
 )
 from piper_kernels.attention._sparse_piper.contracts import MINMAX_ROUTING
 
-from ..engine import StageHarness, triton_spills
+from ..engine import (
+    RulesBuilder,
+    SpaceEntry,
+    StageDefinition,
+    StageHarness,
+    VendorPlugin,
+    max_kernel_spills,
+    register_stage,
+)
 
 type SparseProjectionShape = tuple[int, bool]
+
+_TRITON_KERNELS: dict[ProjectionOperation, object] = {
+    "query": int8_sparse_piper_project_query_kernel,
+    "key": int8_sparse_piper_project_key_kernel,
+    "value": int8_sparse_piper_project_value_kernel,
+}
+
+
+class _SparseProjectionConfig(Protocol):
+    @property
+    def kernel(self) -> str: ...
+
+
+@dataclass(frozen=True, slots=True)
+class SparseProjectionVendor[
+    ArchT,
+    BackendT: SparseProjectionBackend,
+    CfgT: _SparseProjectionConfig,
+]:
+    """Vendor-specific hooks shared across sparse ConvRot INT8 Q/K/V projection stages."""
+
+    plugin: VendorPlugin[ArchT, BackendT]
+    gluon_kernels: Mapping[ProjectionOperation, object]
+    value_format: ValueFormat
+    shapes: tuple[SparseProjectionShape, ...]
+    space: Callable[[ProjectionOperation], tuple[SpaceEntry[CfgT], ...]]
+    match_rule: Callable[[Any, int, bool], CfgT]
+    make_rules: Callable[[CfgT], object]
+    build_rules: RulesBuilder
+    candidate_rule: Callable[[SparseProjectionShape, CfgT], object]
+    description: Callable[[ProjectionOperation], str]
+
 
 _NORM_EPSILON = 1e-5
 _REF_PARITY_MAX_SEQ = 512
@@ -340,7 +386,6 @@ def build_projection_harness[CfgT](
     seed_base: int = 100,
 ) -> StageHarness[SparseProjectionShape, CfgT]:
     """Build a Model C harness timing sparse projections with spill and reference parity checks."""
-    is_amd = target.is_amd_hip
     fixtures_by_ptr: dict[int, ProjectionFixture] = {}
     ref_cache: dict[int, QueryOutput | KeyOutput | ValueOutput] = {}
 
@@ -360,11 +405,12 @@ def build_projection_harness[CfgT](
     def spills(shape: SparseProjectionShape, cfg: CfgT) -> int:
         be = make_be(cfg)
         kernel = gluon_kernel if uses_gluon(cfg) else triton_kernel
-        probes: list[Callable[[], object]] = []
-        for spec in _workloads(shape):
-            fix = _fixture(spec)
-            probes.append(lambda _fix=fix, _be=be: run_projection_fixture(_fix, _be, target=target))
-        return triton_spills(kernel, probes, include_amd_sgpr=is_amd)
+        probes: list[Callable[[], object]] = [
+            (lambda _fix=fix, _be=be: run_projection_fixture(_fix, _be, target=target))
+            for spec in _workloads(shape)
+            for fix in (_fixture(spec),)
+        ]
+        return max_kernel_spills(target, [(kernel, probes)])
 
     def check(prod_ref: torch.Tensor, cand_out: torch.Tensor) -> bool:
         if not _int8_codes_close(cand_out, prod_ref):
@@ -398,14 +444,69 @@ def build_projection_harness[CfgT](
     return StageHarness(runners=runners, spills=spills, check=check)
 
 
+def register_projection_stage[
+    ArchT,
+    BackendT: SparseProjectionBackend,
+    CfgT: _SparseProjectionConfig,
+](
+    operation: ProjectionOperation,
+    *,
+    vendor: SparseProjectionVendor[ArchT, BackendT, CfgT],
+    seed_base: int,
+) -> StageDefinition[SparseProjectionShape, CfgT]:
+    """Register one sparse ConvRot INT8 projection stage (query, key, or value)."""
+
+    def _prepare(
+        dev: torch.device,
+        target: AcceleratorTarget,
+    ) -> StageHarness[SparseProjectionShape, CfgT]:
+        make_be = vendor.plugin.rules_backend(
+            target,
+            operation,
+            vendor.make_rules,
+            prepend=True,
+        )
+        return build_projection_harness(
+            dev,
+            target,
+            operation=operation,
+            value_format=vendor.value_format,
+            triton_kernel=_TRITON_KERNELS[operation],
+            gluon_kernel=vendor.gluon_kernels[operation],
+            uses_gluon=lambda cfg: cfg.kernel != "triton",
+            make_be=make_be,
+            seed_base=seed_base,
+        )
+
+    return register_stage(
+        StageDefinition[SparseProjectionShape, CfgT](
+            stage_id=f"convrot_int8_sparse_piper.{operation}",
+            backends=vendor.plugin.backends,
+            description=vendor.description(operation),
+            tuning=vendor.plugin.tuning,
+            rules_field=operation,
+            shapes=vendor.shapes,
+            space=vendor.space(operation),
+            spill_key=lambda s, c: (s[0], c),
+            prod_cfg=lambda arch, s, op=operation: vendor.match_rule(getattr(arch, op), s[0], s[1]),
+            build_rules=vendor.build_rules,
+            candidate_rule=vendor.candidate_rule,
+            prepare=_prepare,
+            coarse_anchor_only=False,
+        )
+    )
+
+
 __all__ = [
     "ProjectionFixture",
     "ProjectionWorkloadSpec",
     "SparseProjectionShape",
+    "SparseProjectionVendor",
     "build_projection_harness",
     "compute_reference_projection",
     "make_projection_fixture",
     "projection_outputs_match_reference",
+    "register_projection_stage",
     "run_projection_fixture",
     "workloads_for_shape",
 ]
