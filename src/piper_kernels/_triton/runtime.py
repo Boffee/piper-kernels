@@ -9,10 +9,9 @@ it leaves each device's current stream unchanged.
 import os
 import re
 import threading
-from collections.abc import Iterator
-from contextlib import AbstractContextManager, contextmanager, nullcontext
-from contextvars import ContextVar
-from typing import Any
+from contextlib import AbstractContextManager, nullcontext
+from contextvars import ContextVar, Token
+from typing import Any, Self
 
 import torch
 import triton
@@ -150,30 +149,43 @@ def _resolve_concrete_device(device: torch.device) -> tuple[torch.device, object
     return torch.device(device.type, dev_idx), device_module
 
 
-class LastCtaCounterPool:
-    """Fixed 4-slot self-resetting counter ring for ``arrive_last_cta(..., reset_on_last=True)``.
+class GraphWorkspace:
+    """Reusable pre-zeroed scratch lane for serialized CUDA/HIP Graph capture and replay.
 
-    Allocate once outside CUDA/HIP Graph capture (parallel to
-    ``torch.cuda.graphs.graph_pool_handle``) and bind with :func:`last_cta_counter_pool`
-    around capture/replay on a single serialized execution lane. Graphs sharing one pool must
-    not execute concurrently on different streams, and at most 4 launches on the lane may
-    overlap simultaneously (call ``gdc_wait()`` before ``arrive_last_cta()`` when using PDL).
-    Keep the pool alive as long as any graph captured with it may be replayed.
+    Allocate once outside graph capture (parallel to
+    ``torch.cuda.graphs.graph_pool_handle``) and enter as a context manager around
+    capture::
+
+        workspace = piper_kernels.ops.GraphWorkspace(device)
+        with workspace, torch.cuda.graph(graph, pool=graph_pool):
+            ...
+
+    While bound, matching-device operators draw self-resetting arrival counters from this
+    workspace's 4-slot ping-pong ring instead of recording in-graph ``torch.zeros`` memsets.
+    Graphs captured against the same workspace must execute sequentially (never concurrently
+    on different streams), at most 4 launches on the lane may overlap simultaneously (call
+    ``gdc_wait()`` before ``arrive_last_cta()`` when using PDL), and the workspace must stay
+    alive for as long as any graph captured with it may be replayed.
     """
 
-    __slots__ = ("_cursor", "_lock", "_slab", "capacity", "device")
+    __slots__ = ("_counter_capacity", "_cursor", "_device", "_lock", "_slab")
 
     def __init__(
         self,
-        device: torch.device,
+        device: torch.device | str,
         *,
-        capacity: int = _LAST_CTA_DEFAULT_CAPACITY,
+        counter_capacity: int = _LAST_CTA_DEFAULT_CAPACITY,
     ) -> None:
-        if isinstance(capacity, bool) or not isinstance(capacity, int):
-            raise TypeError(f"capacity must be an integer, got {type(capacity).__name__}")
-        if capacity < 1:
-            raise ValueError(f"capacity must be >= 1, got {capacity}")
-        concrete_device, device_module = _resolve_concrete_device(device)
+        if isinstance(counter_capacity, bool) or not isinstance(counter_capacity, int):
+            raise TypeError(
+                f"counter_capacity must be an integer, got {type(counter_capacity).__name__}"
+            )
+        if counter_capacity < 1:
+            raise ValueError(f"counter_capacity must be >= 1, got {counter_capacity}")
+        raw_device = torch.device(device)
+        if not supports_device(raw_device):
+            raise ValueError(f"GraphWorkspace requires a supported GPU device, got {raw_device}")
+        concrete_device, device_module = _resolve_concrete_device(raw_device)
         capturing_fn = (
             None
             if device_module is None
@@ -181,52 +193,56 @@ class LastCtaCounterPool:
         )
         with device_context(concrete_device):
             if capturing_fn is not None and bool(capturing_fn()):
-                raise RuntimeError(
-                    "LastCtaCounterPool must be created outside CUDA/HIP Graph capture"
-                )
+                raise RuntimeError("GraphWorkspace must be created outside CUDA/HIP Graph capture")
             with torch.inference_mode(False), torch.no_grad():
                 self._slab = torch.zeros(
-                    (_LAST_CTA_RING_SLOTS, capacity), dtype=torch.int32, device=concrete_device
+                    (_LAST_CTA_RING_SLOTS, counter_capacity),
+                    dtype=torch.int32,
+                    device=concrete_device,
                 )
-        self.device = concrete_device
-        self.capacity = capacity
+        self._device = concrete_device
+        self._counter_capacity = counter_capacity
         self._cursor = 0
         self._lock = threading.Lock()
 
-    def acquire(self, count: int) -> torch.Tensor:
-        """Return the next zeroed ``int32[count]`` slot slice from this pool."""
-        if isinstance(count, bool) or not isinstance(count, int):
-            raise TypeError(f"count must be an integer, got {type(count).__name__}")
-        if count < 0 or count > self.capacity:
-            raise ValueError(f"count must be in [0, {self.capacity}], got {count}")
+    @property
+    def device(self) -> torch.device:
+        """Concrete supported GPU device owning this workspace."""
+        return self._device
+
+    @property
+    def counter_capacity(self) -> int:
+        """Maximum self-resetting arrival counters available per ring slot."""
+        return self._counter_capacity
+
+    def __enter__(self) -> Self:
+        token = _ACTIVE_GRAPH_WORKSPACE.set(self)
+        _ACTIVE_WORKSPACE_TOKENS.set((*_ACTIVE_WORKSPACE_TOKENS.get(), token))
+        return self
+
+    def __exit__(self, exc_type: object, exc_value: object, traceback: object) -> None:
+        tokens = _ACTIVE_WORKSPACE_TOKENS.get()
+        token = tokens[-1]
+        _ACTIVE_WORKSPACE_TOKENS.set(tokens[:-1])
+        _ACTIVE_GRAPH_WORKSPACE.reset(token)
+
+    def _acquire_counters(self, count: int) -> torch.Tensor:
         if count == 0:
-            return torch.empty((0,), dtype=torch.int32, device=self.device)
+            return torch.empty((0,), dtype=torch.int32, device=self._device)
         with self._lock:
             slot = self._cursor
             self._cursor = (slot + 1) % _LAST_CTA_RING_SLOTS
             return self._slab[slot, :count]
 
 
-_ACTIVE_LAST_CTA_POOL: ContextVar[LastCtaCounterPool | None] = ContextVar(
-    "_piper_active_last_cta_pool", default=None
+_ACTIVE_GRAPH_WORKSPACE: ContextVar[GraphWorkspace | None] = ContextVar(
+    "_piper_active_graph_workspace", default=None
+)
+_ACTIVE_WORKSPACE_TOKENS: ContextVar[tuple[Token[GraphWorkspace | None], ...]] = ContextVar(
+    "_piper_active_workspace_tokens", default=()
 )
 _LAST_CTA_COUNTERS_LOCK = threading.Lock()
-_LAST_CTA_STREAM_POOLS: dict[tuple[int, int], dict[int, LastCtaCounterPool]] = {}
-
-
-@contextmanager
-def last_cta_counter_pool(pool: LastCtaCounterPool | None) -> Iterator[None]:
-    """Bind an explicit :class:`LastCtaCounterPool` for :func:`acquire_last_cta_counters`.
-
-    While active, matching-device requests within ``pool.capacity`` draw from ``pool``
-    (including during CUDA/HIP Graph capture, avoiding in-graph ``torch.zeros`` memsets)
-    without aliasing any eager stream ring. Pass ``None`` to temporarily unbind.
-    """
-    token = _ACTIVE_LAST_CTA_POOL.set(pool)
-    try:
-        yield
-    finally:
-        _ACTIVE_LAST_CTA_POOL.reset(token)
+_LAST_CTA_STREAM_POOLS: dict[tuple[int, int], dict[int, GraphWorkspace]] = {}
 
 
 def _acquire_stream_pool_counters(
@@ -241,33 +257,33 @@ def _acquire_stream_pool_counters(
         pool = None if dev_pools is None else dev_pools.get(stream_id)
         can_alloc = dev_pools is None or len(dev_pools) < _LAST_CTA_MAX_POOLED_STREAMS_PER_DEVICE
     if pool is not None:
-        return pool.acquire(count)
+        return pool._acquire_counters(count)
     if not can_alloc:
         return torch.zeros((count,), dtype=torch.int32, device=concrete_device)
 
     # Allocate outside _LAST_CTA_COUNTERS_LOCK so CUDACachingAllocator cannot deadlock
     # against another thread launching an unblocking peer kernel on a different GPU.
-    new_pool = LastCtaCounterPool(concrete_device, capacity=_LAST_CTA_DEFAULT_CAPACITY)
+    new_pool = GraphWorkspace(concrete_device, counter_capacity=_LAST_CTA_DEFAULT_CAPACITY)
     with _LAST_CTA_COUNTERS_LOCK:
         dev_pools = _LAST_CTA_STREAM_POOLS.setdefault(dev_key, {})
         pool = dev_pools.get(stream_id)
         if pool is None:
             if len(dev_pools) >= _LAST_CTA_MAX_POOLED_STREAMS_PER_DEVICE:
-                return new_pool.acquire(count)
+                return new_pool._acquire_counters(count)
             pool = new_pool
             dev_pools[stream_id] = pool
-    return pool.acquire(count)
+    return pool._acquire_counters(count)
 
 
 def _acquire_device_counters(device: torch.device, count: int) -> torch.Tensor:
-    active_pool = _ACTIVE_LAST_CTA_POOL.get()
+    active_workspace = _ACTIVE_GRAPH_WORKSPACE.get()
     concrete_device, device_module = _resolve_concrete_device(device)
     if (
-        active_pool is not None
-        and active_pool.device == concrete_device
-        and count <= active_pool.capacity
+        active_workspace is not None
+        and active_workspace.device == concrete_device
+        and count <= active_workspace.counter_capacity
     ):
-        return active_pool.acquire(count)
+        return active_workspace._acquire_counters(count)
 
     current_stream_fn = (
         None if device_module is None else getattr(device_module, "current_stream", None)
@@ -289,17 +305,17 @@ def acquire_last_cta_counters(device: torch.device, count: int) -> torch.Tensor:
     """Return a zeroed ``int32[count]`` slice for ``arrive_last_cta(..., reset_on_last=True)``.
 
     Resolution order:
-    1. If a :class:`LastCtaCounterPool` is bound via :func:`last_cta_counter_pool` for this
-       device and ``count <= pool.capacity``, returns its next 4-slot ping-pong slice
+    1. If a :class:`GraphWorkspace` is active via ``with workspace:`` for this device and
+       ``count <= workspace.counter_capacity``, returns its next 4-slot ping-pong slice
        (safe and zero-memset during CUDA/HIP Graph capture on that serialized lane).
-    2. Outside graph capture on supported GPUs, reuses a per-stream :class:`LastCtaCounterPool`
+    2. Outside graph capture on supported GPUs, reuses a per-stream :class:`GraphWorkspace`
        (up to 33 streams/device, allocated lazily outside the lock; safe for up to 4
        overlapping launches on the same stream, e.g., PDL with ``gdc_wait()`` before
        ``arrive_last_cta()``).
-    3. Otherwise (graph capture without an explicit pool, CPU/meta, FakeTensor/compile tracing,
-       ``count > 16384``, missing stream handle, or beyond the stream cap), returns a fresh
-       ``torch.zeros`` tensor so concurrent/cross-stream graph replays can never alias counters;
-       callers still pass ``reset_on_last=True`` uniformly in all cases.
+    3. Otherwise (graph capture without an active workspace, CPU/meta, FakeTensor/compile
+       tracing, ``count > 16384``, missing stream handle, or beyond the stream cap), returns
+       a fresh ``torch.zeros`` tensor so concurrent/cross-stream graph replays can never alias
+       counters; callers still pass ``reset_on_last=True`` uniformly in all cases.
     """
     if isinstance(count, bool) or not isinstance(count, (int, torch.SymInt)):
         raise TypeError(f"count must be an integer, got {type(count).__name__}")
@@ -316,12 +332,11 @@ def acquire_last_cta_counters(device: torch.device, count: int) -> torch.Tensor:
 
 
 __all__ = [
-    "LastCtaCounterPool",
+    "GraphWorkspace",
     "acquire_last_cta_counters",
     "cdiv",
     "device_context",
     "device_sm_count",
-    "last_cta_counter_pool",
     "launch_serialized_kernel",
     "parse_triton_version",
     "supports_device",

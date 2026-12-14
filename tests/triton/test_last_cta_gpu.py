@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
+
 import pytest
 import torch
 import triton
@@ -9,13 +11,9 @@ import triton.language as tl
 
 from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
 from piper_kernels._triton.primitives import arrive_last_cta
-from piper_kernels._triton.runtime import (
-    LastCtaCounterPool,
-    acquire_last_cta_counters,
-    device_context,
-    last_cta_counter_pool,
-)
+from piper_kernels._triton.runtime import acquire_last_cta_counters, device_context
 from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels.ops import GraphWorkspace
 
 pytestmark = pytest.mark.gpu
 
@@ -136,25 +134,25 @@ def test_arrive_last_cta_self_reset_concurrent_graph_replays_across_streams(
     _launch_split_sum(src_a, part_a, out_a, backend=backend, is_amd=target.is_amd_hip)
     torch.cuda.synchronize(dev)
 
-    pool_a = LastCtaCounterPool(dev, capacity=groups) if use_explicit_pool else None
-    pool_b = LastCtaCounterPool(dev, capacity=groups) if use_explicit_pool else None
+    ws_a = GraphWorkspace(dev, counter_capacity=groups) if use_explicit_pool else None
+    ws_b = GraphWorkspace(dev, counter_capacity=groups) if use_explicit_pool else None
 
     graph_a = torch.cuda.CUDAGraph()
     ptrs_a: list[int] = []
-    with last_cta_counter_pool(pool_a), torch.cuda.graph(graph_a):
+    with ws_a if ws_a is not None else nullcontext(), torch.cuda.graph(graph_a):
         for _ in range(6):
             c = _launch_split_sum(src_a, part_a, out_a, backend=backend, is_amd=target.is_amd_hip)
             ptrs_a.append(c.data_ptr())
 
     graph_b = torch.cuda.CUDAGraph()
     ptrs_b: list[int] = []
-    with last_cta_counter_pool(pool_b), torch.cuda.graph(graph_b):
+    with ws_b if ws_b is not None else nullcontext(), torch.cuda.graph(graph_b):
         for _ in range(6):
             c = _launch_split_sum(src_b, part_b, out_b, backend=backend, is_amd=target.is_amd_hip)
             ptrs_b.append(c.data_ptr())
 
     if use_explicit_pool:
-        # Each explicit pool rotates through 4 zero-memset slots and wraps at call 5.
+        # Each explicit workspace rotates through 4 zero-memset slots and wraps at call 5.
         assert len(set(ptrs_a[:4])) == 4
         assert ptrs_a[0] == ptrs_a[4]
         assert len(set(ptrs_b[:4])) == 4
@@ -178,15 +176,20 @@ def test_arrive_last_cta_self_reset_concurrent_graph_replays_across_streams(
         torch.testing.assert_close(out_a, exp_a, atol=0.0, rtol=0.0)
         torch.testing.assert_close(out_b, exp_b, atol=0.0, rtol=0.0)
 
-    if pool_a is not None and pool_b is not None:
-        # All 4 slots of both pools must be reset back to 0 after replays finish.
-        for _ in range(4):
-            assert torch.equal(
-                pool_a.acquire(groups), torch.zeros((groups,), dtype=torch.int32, device=dev)
-            )
-            assert torch.equal(
-                pool_b.acquire(groups), torch.zeros((groups,), dtype=torch.int32, device=dev)
-            )
+    if ws_a is not None and ws_b is not None:
+        # All 4 slots of both workspaces must be reset back to 0 after replays finish.
+        with ws_a:
+            for _ in range(4):
+                assert torch.equal(
+                    acquire_last_cta_counters(dev, groups),
+                    torch.zeros((groups,), dtype=torch.int32, device=dev),
+                )
+        with ws_b:
+            for _ in range(4):
+                assert torch.equal(
+                    acquire_last_cta_counters(dev, groups),
+                    torch.zeros((groups,), dtype=torch.int32, device=dev),
+                )
 
 
 def test_arrive_last_cta_self_reset_concurrent_streams_isolated() -> None:
