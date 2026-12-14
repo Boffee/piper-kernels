@@ -68,16 +68,34 @@ def wait_global_stores(accelerator_backend: tl.constexpr):
 
 
 @triton.jit
-def arrive_last_cta(counter_ptr, expected_arrivals, accelerator_backend: tl.constexpr):
+def arrive_last_cta(
+    counter_ptr,
+    expected_arrivals,
+    accelerator_backend: tl.constexpr,
+    reset_on_last: tl.constexpr = False,
+):
     """Drain global stores, GPU ``acq_rel``-increment ``counter_ptr``, and return last-CTA bool.
 
     Callers publishing cross-CTA partial buffers before calling :func:`arrive_last_cta` must
-    use ``cache_modifier=".cg"`` on both partial ``tl.store``s and last-CTA ``tl.load``s,
-    and must supply a pre-zeroed counter per arrival group (stream-ordered ``torch.zeros`` or
-    prologue-CTA zeroing — never self-zeroed inside an uncoordinated single-counter race).
+    use ``cache_modifier=".cg"`` on both partial ``tl.store``s and last-CTA ``tl.load``s.
+
+    When ``reset_on_last=False`` (default), callers must supply a pre-zeroed counter per
+    arrival group (for example, stream-ordered ``torch.zeros`` or prologue-CTA zeroing).
+    When ``reset_on_last=True``, the winning last CTA resets ``counter_ptr`` back to ``0``
+    via a GPU-scope ``relaxed`` atomic exchange so reusable counter rings from
+    :func:`piper_kernels._triton.runtime.acquire_last_cta_counters` (or an explicit
+    :class:`piper_kernels._triton.runtime.LastCtaCounterPool` for zero-memset CUDA/HIP
+    Graph lanes) require no per-op ``torch.zeros`` memset launch. Because all other CTAs
+    in the launch have already completed their ``atomic_add`` before the last CTA observes
+    ``expected_arrivals - 1``, self-resetting is race-free whenever overlapping launches
+    use disjoint counter slots.
     """
     wait_global_stores(accelerator_backend)
-    return tl.atomic_add(counter_ptr, 1, sem="acq_rel", scope="gpu") == expected_arrivals - 1
+    is_last = tl.atomic_add(counter_ptr, 1, sem="acq_rel", scope="gpu") == expected_arrivals - 1
+    if reset_on_last:  # noqa: SIM102 - keep constexpr guard outer so disabled emits zero IR
+        if is_last:
+            tl.atomic_xchg(counter_ptr, 0, sem="relaxed", scope="gpu")
+    return is_last
 
 
 @triton.jit
