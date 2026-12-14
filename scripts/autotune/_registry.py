@@ -710,10 +710,8 @@ def stage_coverage_summary() -> list[tuple[str, str, str]]:
         sample = next(iter(arch_tunings.values()))
         label = "/".join(rel.parts[:-1])
         for f in fields(sample):
-            sub = getattr(sample, f.name)
-            if (is_dataclass(sub) and hasattr(sub, "rules")) or (mod_name, f.name) in registered:
-                status = registered.get((mod_name, f.name), "manual-only")
-                rows.append((label, f.name, status))
+            status = registered.get((mod_name, f.name), "manual-only")
+            rows.append((label, f.name, status))
     return rows
 
 

@@ -15,9 +15,11 @@ from piper_kernels.attention._sparse_piper._routing import (
     sequence_block_summaries,
 )
 from piper_kernels.attention._sparse_piper.contracts import MINMAX_ROUTING as _MINMAX_ROUTING
-from piper_kernels.attention._sparse_piper.reference import reference_sparse_piper_attention
-
-from ._coarse_reference import coarse_attention_residual, mean_pool_block_values
+from piper_kernels.attention._sparse_piper.reference import (
+    coarse_attention_residual,
+    mean_pool_block_values,
+    reference_sparse_piper_attention,
+)
 
 
 @pytest.mark.gpu

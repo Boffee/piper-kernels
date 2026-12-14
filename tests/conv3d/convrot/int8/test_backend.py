@@ -1,7 +1,6 @@
 """Convolution dispatch and unified target execution-plan contracts."""
 
 import math
-import sys
 from dataclasses import replace
 from functools import partial
 
@@ -72,33 +71,6 @@ def _plan(
 SM120 = partial(_plan, AcceleratorTarget("cuda", "sm120"))
 SM8X = partial(_plan, AcceleratorTarget("cuda", "sm89"))
 RDNA4 = partial(_plan, AcceleratorTarget("hip", "gfx1201"))
-
-
-@pytest.mark.parametrize(
-    ("target", "supported"),
-    [
-        (AcceleratorTarget("cuda", "sm120"), True),
-        (AcceleratorTarget("cuda", "sm121"), True),
-        (AcceleratorTarget("cuda", "sm89"), True),
-        (AcceleratorTarget("cuda", "sm86"), True),
-        (AcceleratorTarget("cuda", "sm80"), True),
-        (AcceleratorTarget("cuda", "sm87"), False),
-        (AcceleratorTarget("cuda", "sm90"), False),
-        (AcceleratorTarget("cuda", "sm100"), False),
-        (AcceleratorTarget("cuda", "sm75"), False),
-        (AcceleratorTarget("hip", "gfx1200"), True),
-        (AcceleratorTarget("hip", "gfx1201"), True),
-        (AcceleratorTarget("hip", "gfx1100"), False),
-        (AcceleratorTarget("hip", "gfx942"), False),
-        (AcceleratorTarget("hip", "gfx9999"), False),
-        (AcceleratorTarget("cpu", "cpu"), False),
-    ],
-)
-@pytest.mark.parametrize("platform", ["linux", "win32", "darwin"])
-def test_target_support_selection(monkeypatch, target, supported, platform):
-    monkeypatch.setattr(sys, "platform", platform)
-    expected = supported and not (target.is_amd_hip and platform not in ("linux", "win32"))
-    assert _supports_target(target) is expected
 
 
 @pytest.mark.parametrize("fused", [False, True])
@@ -334,11 +306,6 @@ def test_tuning_tile_recomputes_descriptor_eligibility(architecture, aligned, bl
     )
 
 
-def test_amd_tuning_rejects_unsupported_platform(monkeypatch):
-    monkeypatch.setattr(sys, "platform", "darwin")
-    assert amd_tuning.resolve_arch_tuning(AcceleratorTarget("hip", "gfx1201")) is None
-
-
 @pytest.mark.parametrize("channels", [64, 128, 256, 512, 1024, 2048, 4096])
 def test_amd_preparation_bounds_rotation_tile_and_never_uses_descriptors(channels):
     for fused in (False, True):
@@ -473,6 +440,13 @@ def test_make_backend_execution_plan_overrides():
     gfx1201 = AcceleratorTarget("hip", "gfx1201")
     custom_amd = replace(
         amd_tuning.ARCH_TUNINGS["gfx1201"],
+        preparation=amd_tuning.AmdPreparationTuning(
+            rules=(
+                amd_tuning.AmdPreparationRule(
+                    cfg=amd_tuning.AmdPreparationConfig(block_m=1, num_warps=8)
+                ),
+            )
+        ),
         convolution=replace(
             amd_tuning.ARCH_TUNINGS["gfx1201"].convolution,
             use_int8_accumulator_seed=False,
@@ -495,5 +469,6 @@ def test_make_backend_execution_plan_overrides():
             group_norm=False,
         ),
     )
+    assert amd_plan.preparation == contracts.PreparationPlan(1, 8)
     assert amd_plan.accumulator_seed == 0
     assert amd_plan.convolution == contracts.ConvolutionPlan(64, 64, 64, 4, 2)

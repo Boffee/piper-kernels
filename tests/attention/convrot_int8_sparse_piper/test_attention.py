@@ -6,7 +6,12 @@ from dataclasses import dataclass
 
 import pytest
 import torch
-from _accelerators import ensure_convrot_int8_linear_ops
+from _accelerators import (
+    convrot_int8_sparse_projection_available as projection_available,
+)
+from _accelerators import (
+    ensure_convrot_int8_linear_ops,
+)
 from lib.sparse_piper import reference_value_storage
 from torch.nn import functional as F  # noqa: N812
 
@@ -14,8 +19,6 @@ from piper_kernels.attention import SparsePiperAttention
 from piper_kernels.attention._kernels.sparse_piper.layout import ValueFormat
 from piper_kernels.attention._projected.convrot.int8_sparse_piper import dispatch, ops
 from piper_kernels.attention._sparse_piper import dispatch as sparse_dispatch
-
-from ._helpers import projection_available
 
 _ = ops
 _MINMAX_ROUTING = 0

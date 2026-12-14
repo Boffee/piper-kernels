@@ -6,12 +6,13 @@ from dataclasses import dataclass
 
 import pytest
 import torch
+from _accelerators import convrot_int8_sparse_projection_available as projection_available
 
 from piper_kernels.attention._kernels.sparse_piper.layout import padded_sequence_length
 from piper_kernels.attention._projected.convrot.int8_sparse_piper import dispatch as query_fusion
-
-from ._helpers import projection_available
-from ._reference import composed_mean_pool_summary, composed_query_projection
+from piper_kernels.attention._projected.convrot.int8_sparse_piper.reference import (
+    reference_project_query,
+)
 
 _MINMAX_ROUTING = 0
 _MEAN_ROUTING = 1
@@ -147,7 +148,13 @@ def test_fused_query_projection_matches_the_fp32_composed_contract(
         head_dim=head_dim,
         bias=bias,
     )
-    expected = composed_query_projection(*operands.as_tuple(), bias=bias, **options)
+    expected_query, expected_scale, expected_summary = reference_project_query(
+        *operands.as_tuple(),
+        head_dim=head_dim,
+        routing_mode=_MINMAX_ROUTING,
+        bias=bias,
+        **options,
+    )
     storage_length = padded_sequence_length(sequence_length)
 
     assert actual_query.shape == (1, 2, storage_length, head_dim)
@@ -156,16 +163,16 @@ def test_fused_query_projection_matches_the_fp32_composed_contract(
     assert actual_scale.dtype is torch.float32
     assert actual_summary.shape == (1, 2, storage_length // 64, head_dim)
     assert actual_summary.dtype is torch.float32
-    assert int((actual_query.to(torch.int16) - expected.query).abs().max()) <= 1
+    assert int((actual_query.to(torch.int16) - expected_query).abs().max()) <= 1
     torch.testing.assert_close(
         actual_scale,
-        expected.query_scale,
+        expected_scale,
         atol=1e-5,
         rtol=2e-3,
     )
     torch.testing.assert_close(
         actual_summary,
-        expected.query_summary,
+        expected_summary,
         atol=0.125,
         rtol=0.01,
     )
@@ -185,9 +192,12 @@ def test_mean_pool_query_projection_emits_exact_valid_prefix_means(
         128**-0.5,
         _MEAN_ROUTING,
     )
-    expected = composed_mean_pool_summary(
+    _, _, expected = reference_project_query(
         *operands.as_tuple(),
+        head_dim=128,
         norm_epsilon=1e-6,
+        softmax_scale=128**-0.5,
+        routing_mode=_MEAN_ROUTING,
     )
 
     assert actual_query.dtype is torch.int8

@@ -22,32 +22,6 @@ _NV_ARCHES = ("sm80", "sm86", "sm89", "sm120", "sm121")
 _AMD_ARCHES = ("gfx1200", "gfx1201")
 
 
-def test_nvidia_and_amd_target_resolution_gates() -> None:
-    """Verify canonical NVIDIA SM8x/SM12x and AMD RDNA4 target gates."""
-    for arch in _NV_ARCHES:
-        target = AcceleratorTarget("cuda", arch)
-        assert nv_tuning.resolve_arch_tuning(target) is nv_tuning.ARCH_TUNINGS[arch]
-        assert amd_tuning.resolve_arch_tuning(target) is None
-    for arch in _AMD_ARCHES:
-        target = AcceleratorTarget("hip", arch)
-        if sys.platform in ("linux", "win32"):
-            assert amd_tuning.resolve_arch_tuning(target) is amd_tuning.ARCH_TUNINGS[arch]
-        else:
-            assert amd_tuning.resolve_arch_tuning(target) is None
-        assert nv_tuning.resolve_arch_tuning(target) is None
-    for unsupported in (
-        AcceleratorTarget("cpu", "cpu"),
-        AcceleratorTarget("cuda", "sm75"),
-        AcceleratorTarget("cuda", "sm87"),
-        AcceleratorTarget("cuda", "sm90"),
-        AcceleratorTarget("cuda", "sm100"),
-        AcceleratorTarget("hip", "gfx942"),
-        AcceleratorTarget("hip", "gfx1100"),
-    ):
-        assert nv_tuning.resolve_arch_tuning(unsupported) is None
-        assert amd_tuning.resolve_arch_tuning(unsupported) is None
-
-
 @pytest.mark.parametrize("arch", _NV_ARCHES)
 @pytest.mark.parametrize("head_dim", [64, 128])
 @pytest.mark.parametrize("window_mode", WINDOW_MODES)

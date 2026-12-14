@@ -4,8 +4,10 @@ import pytest
 import torch
 
 from piper_kernels.attention import SparsePiperAttention, sparse_piper_coarse_residual
-
-from ._coarse_reference import coarse_attention_residual, mean_pool_block_values
+from piper_kernels.attention._sparse_piper.reference import (
+    coarse_attention_residual,
+    mean_pool_block_values,
+)
 
 
 def test_sparse_piper_coarse_residual_matches_explicit_mean_composition() -> None:

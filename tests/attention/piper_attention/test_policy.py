@@ -58,37 +58,6 @@ def test_execution_plan_is_sequence_length_invariant(
     assert all(plan == plans[0] for plan in plans)
 
 
-@pytest.mark.parametrize("target", [_SM80, _SM86, _SM89, _SM120, _SM121])
-@pytest.mark.parametrize("head_dim", [64, 128])
-@pytest.mark.parametrize("window_mode", ["none", "causal", "windowed"])
-@pytest.mark.parametrize("quantized_query", [False, True])
-def test_all_selected_plans_satisfy_target_invariants(
-    target: AcceleratorTarget,
-    head_dim: int,
-    window_mode: str,
-    quantized_query: bool,
-) -> None:
-    plan = _select(
-        target,
-        head_dim=head_dim,
-        is_causal=(window_mode == "causal"),
-        quantized_query=quantized_query,
-        window_mode=window_mode,
-    )
-    assert plan.block_m in (64, 128)
-    assert plan.fuse_query_quantization is (head_dim == 64 and not quantized_query)
-    if head_dim == 128:
-        assert plan.block_m == 64
-        assert plan.max_registers == (None if target.supports_tma else 232)
-    else:
-        assert plan.max_registers is None
-        if target.supports_tma:
-            assert plan.block_m == (64 if window_mode == "windowed" else 128)
-        else:
-            assert plan.block_m == (64 if window_mode == "causal" and quantized_query else 128)
-    assert plan.output_ctas_per_sm == (2 if target.supports_tma and window_mode == "none" else 0)
-
-
 def test_execution_plan_serializes_all_launch_choices() -> None:
     plan = replace(
         _select(_SM120, is_causal=False),
@@ -119,22 +88,6 @@ def test_execution_plan_rejects_invalid_launch_choices(
 ) -> None:
     with pytest.raises(ValueError, match="must be"):
         replace(_select(_SM120), **changes)
-
-
-def test_trellis_kv_nvidia_target_support() -> None:
-    for arch in ("sm80", "sm86", "sm89", "sm120", "sm121"):
-        target = AcceleratorTarget("cuda", arch)
-        assert _trellis_kv_nv_tuning.resolve_arch_tuning(target) is not None
-    for target in (
-        AcceleratorTarget("cuda", "sm75"),
-        AcceleratorTarget("cuda", "sm87"),
-        AcceleratorTarget("cuda", "sm90"),
-        AcceleratorTarget("cuda", "sm100"),
-        AcceleratorTarget("cpu", "cpu"),
-        AcceleratorTarget("hip", "gfx1201"),
-        AcceleratorTarget("hip", "gfx942"),
-    ):
-        assert _trellis_kv_nv_tuning.resolve_arch_tuning(target) is None
 
 
 def test_trellis_kv_nvidia_encoder_l2_budget_monotonic() -> None:
@@ -348,19 +301,6 @@ def test_trellis_kv_nvidia_sparse_union_schedule_invariants(
         assert shared_sched == (32, 128, 1, False)
     else:
         assert shared_sched == (16, 64, 1, False)
-
-
-def test_trellis_kv_amd_target_support() -> None:
-    for arch in ("gfx1200", "gfx1201"):
-        target = AcceleratorTarget("hip", arch)
-        assert _trellis_kv_amd_tuning.resolve_arch_tuning(target) is not None
-    for target in (
-        AcceleratorTarget("hip", "gfx1100"),
-        AcceleratorTarget("hip", "gfx942"),
-        AcceleratorTarget("cuda", "sm120"),
-        AcceleratorTarget("cpu", "cpu"),
-    ):
-        assert _trellis_kv_amd_tuning.resolve_arch_tuning(target) is None
 
 
 @pytest.mark.parametrize(

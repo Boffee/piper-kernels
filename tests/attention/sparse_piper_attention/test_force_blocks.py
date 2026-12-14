@@ -13,9 +13,8 @@ from piper_kernels.attention._sparse_piper._routing import (
     PackedRouteAndCoarseBuilder,
     PackedRouteBuilder,
 )
+from piper_kernels.attention._sparse_piper.reference import coarse_attention
 from piper_kernels.attention._sparse_piper.validation import validate_force_blocks
-
-from ._coarse_reference import coarse_attention
 
 
 @pytest.fixture(params=["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])

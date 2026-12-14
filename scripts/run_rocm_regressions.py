@@ -47,7 +47,6 @@ _SUITE = (
     "tests/attention/convrot_int8_piper/test_amd.py",
     "tests/attention/convrot_int8_piper/test_output.py",
     "tests/attention/convrot_int8_piper/test_residual_add.py",
-    "tests/test_residual.py",
 )
 
 

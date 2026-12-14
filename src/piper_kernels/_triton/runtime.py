@@ -82,7 +82,7 @@ def supports_device(device: torch.device) -> bool:
 
 
 def launch_serialized_kernel(
-    kernel: Any,
+    kernel: Any,  # noqa: ANN401
     *,
     device: torch.device,
     grid: tuple[int, ...],

@@ -19,8 +19,7 @@ from piper_kernels.attention._sparse_piper import (
     dispatch,
     validation,
 )
-
-from ._coarse_reference import (
+from piper_kernels.attention._sparse_piper.reference import (
     apply_coarse_attention_residual,
     coarse_attention,
     mean_pool_block_values,

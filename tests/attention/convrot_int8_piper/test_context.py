@@ -12,32 +12,22 @@ from piper_kernels.attention._piper import dispatch
 from piper_kernels.attention._piper import validation as piper_validation
 from piper_kernels.attention._piper._nvidia import launch as nvidia
 from piper_kernels.attention._projected.convrot.int8_piper import ops
+from piper_kernels.attention._projected.convrot.int8_piper.reference import (
+    reference_project_value,
+    reference_qk_transform,
+    unpack_amd_value_codes,
+)
 
 from .test_query import _NATIVE, _operands, _qk_quantization
 
 _ = ops
 
 
-def _projected(operands, bias, head_dim):
-    x, xs, w, ws = operands[:4]
-    batch, sequence, _ = x.shape
-    projected = (x.double() @ w.double().T) * xs.double()[..., None] * ws.double()[:, 0]
-    if bias is not None:
-        projected += bias.double()
-    return projected.reshape(batch, sequence, -1, head_dim)
-
-
 def _key_reference(operands, bias, head_dim):
-    projected = _projected(operands, bias, head_dim)
-    norm, cos, sin = operands[4:]
-    normalized = projected * torch.rsqrt(projected.square().mean(-1, keepdim=True) + 1e-6)
-    if norm is not None:
-        normalized *= norm.double()
-    rotary = normalized[..., : cos.shape[1]]
-    first, second = rotary.chunk(2, -1)
-    rotated = torch.cat((-second, first), -1)
-    rotary = rotary * cos.double()[None, :, None] + rotated * sin.double()[None, :, None]
-    return torch.cat((rotary, normalized[..., cos.shape[1] :]), -1).transpose(1, 2).float()
+    x, xs, w, ws, norm, cos, sin = operands
+    return reference_qk_transform(
+        x, xs, w, ws, norm, cos, sin, 1e-6, head_dim=head_dim, bias=bias
+    ).float()
 
 
 @pytest.mark.gpu
@@ -103,38 +93,30 @@ def test_value_uses_per_token_scales_and_correct_centering(head_dim, sequence, c
         head_dim=head_dim,
         is_causal=causal,
     )
-    reference = _projected(operands, bias, head_dim).transpose(1, 2).float()
-    chunk_count = (sequence + 1023) // 1024
-    for chunk in range(chunk_count):
-        start = chunk * 1024
-        end = min(start + 1024, sequence)
-        expected_mean = reference[:, :, start:end].mean(2)
-        torch.testing.assert_close(mean[:, :, chunk], expected_mean, atol=3e-5, rtol=3e-5)
-        reference[:, :, start:end] -= expected_mean[:, :, None]
-    scales = reference.abs().amax(-1) / 127 + 1e-7
-    normalized = reference / scales[..., None]
-    expected_codes = normalized.round().clamp(-127, 127).to(torch.int8)
+    expected_codes_bhds, expected_multipliers, expected_means = reference_project_value(
+        *operands[:4], head_dim=head_dim, bias=bias, packed_amd=False
+    )
+    expected_codes = expected_codes_bhds.transpose(2, 3)[:, :, :sequence]
+    torch.testing.assert_close(mean, expected_means, atol=3e-5, rtol=3e-5)
     if torch.version.hip is not None:
-        # Unpack the RDNA4 tile permutation for the independent reference.
-        packed = codes.view(2, 3, -1, head_dim, 64)
-        token = torch.arange(64, device=codes.device)
-        permutation = (token & ~24) | ((token & 8) << 1) | ((token & 16) >> 1)
-        codes = (
-            packed[..., permutation]
-            .permute(0, 1, 2, 4, 3)
-            .reshape(2, 3, -1, head_dim)
-            .transpose(2, 3)
-        )
-    decoded = (
+        codes = unpack_amd_value_codes(codes, 3, head_dim).transpose(2, 3)
+    scales = expected_multipliers[:, :, :sequence] / 255.0
+    decoded_actual = (
         codes[:, :, :, :sequence].transpose(2, 3).float()
         * (multipliers[:, :, :sequence] / 255)[..., None]
     )
-    assert ((decoded - reference).abs() <= scales[..., None] * 0.51 + 2e-5).all()
+    decoded_expected = expected_codes.float() * scales[..., None]
+    assert ((decoded_actual - decoded_expected).abs() <= scales[..., None] * 1.02 + 2e-5).all()
     if sequence > 1 and sequence % 1024 != 1:
         assert (
             codes[:, :, :, :sequence].transpose(2, 3).int() - expected_codes.int()
         ).abs().max() <= 1
-    torch.testing.assert_close(multipliers[:, :, :sequence], scales * 255, atol=2e-5, rtol=3e-5)
+    torch.testing.assert_close(
+        multipliers[:, :, :sequence],
+        expected_multipliers[:, :, :sequence],
+        atol=2e-5,
+        rtol=3e-5,
+    )
     assert torch.count_nonzero(codes[:, :, :, sequence:]) == 0
 
 

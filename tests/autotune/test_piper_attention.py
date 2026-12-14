@@ -2,9 +2,6 @@
 
 from __future__ import annotations
 
-import json
-import shutil
-from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -13,161 +10,11 @@ import torch
 from _accelerators import rdna4_available
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from scripts.autotune import engine
 from scripts.autotune.piper_attention import _harness as piper_harness
 from scripts.autotune.piper_attention import amd as amd_stages
 from scripts.autotune.piper_attention import nvidia as nv_stages
 
-
-def test_piper_attention_stage_discovery_describe_and_coverage() -> None:
-    """Verify plugin discovery, --describe formatting, and 100% writable stage coverage."""
-    engine.discover_plugins()
-    cuda_stages = engine.select_stages(
-        ["piper_attention"], target=AcceleratorTarget("cuda", "sm120")
-    )
-    hip_stages = engine.select_stages(
-        ["piper_attention"], target=AcceleratorTarget("hip", "gfx1201")
-    )
-
-    assert [s.stage_id for s in cuda_stages] == ["piper_attention.attention"]
-    assert [s.stage_id for s in hip_stages] == ["piper_attention.attention"]
-
-    for stage in (*cuda_stages, *hip_stages):
-        assert stage.is_writable
-        engine.validate_stage_space(stage)
-
-    sm120 = AcceleratorTarget("cuda", "sm120")
-    sm80 = AcceleratorTarget("cuda", "sm80")
-    gfx1201 = AcceleratorTarget("hip", "gfx1201")
-    for stage, tgt, token, cov in (
-        (cuda_stages[0], sm120, "NvidiaAttentionConfig", "12/12"),
-        (cuda_stages[0], sm80, "NvidiaAttentionConfig", "12/12"),
-        (hip_stages[0], gfx1201, "AmdAttentionConfig", "6/6"),
-    ):
-        desc = engine.describe_stage_space(stage, tgt)
-        assert token in desc
-        assert f"Production coverage: {cov}" in desc
-
-    cov = [row for row in engine.stage_coverage_summary() if "attention/_piper/" in row[0]]
-    assert cov == [
-        ("attention/_piper/_amd", "attention", "writable"),
-        ("attention/_piper/_nvidia", "attention", "writable"),
-    ]
-
-
-def test_piper_attention_lossless_rule_roundtrip_and_json_write(tmp_path: Path) -> None:
-    """Verify both NVIDIA and AMD rule builders round-trip production and custom winners cleanly."""
-    # NVIDIA production round-trip & in-place write.
-    nv_dest = tmp_path / "nv_tuning.json"
-    shutil.copy(nv_stages.nv_tuning.TUNING_DATA_PATH, nv_dest)
-    last_nv_rules: tuple[nv_stages.nv_tuning.NvidiaAttentionRule, ...] = ()
-    last_nv_report: engine.StageReport[Any, Any] | None = None
-    for arch_name in ("sm80", "sm86", "sm89", "sm120", "sm121"):
-        target = AcceleratorTarget("cuda", arch_name)
-        arch = nv_stages.nv_tuning.ARCH_TUNINGS[arch_name]
-        results = tuple(
-            engine.ShapeResult(
-                shape,
-                nv_stages.nv_tuning.match_attention_rule(
-                    arch.attention,
-                    head_dim=shape[0],
-                    window_mode=shape[1],
-                    quantized_query=shape[2],
-                ),
-                1.0,
-                0,
-                None,
-                None,
-                1,
-            )
-            for shape in nv_stages.NVIDIA_ATTENTION_SHAPES
-        )
-        nv_report = engine.StageReport("piper_attention.attention", results, 0.0, 0.0, 0.0)
-        rules = nv_stages.build_nvidia_attention_rules(nv_report)
-        last_nv_report = nv_report
-        last_nv_rules = rules
-        engine.validate_stage_rules(nv_stages.ATTENTION, target, rules)
-        rebuilt = nv_stages.nv_tuning.NvidiaAttentionTuning(
-            rules=rules,
-            supports_quantized_query=arch.attention.supports_quantized_query,
-            output_ctas_per_sm=arch.attention.output_ctas_per_sm,
-        )
-        for res in results:
-            assert (
-                nv_stages.nv_tuning.match_attention_rule(
-                    rebuilt,
-                    head_dim=res.shape[0],
-                    window_mode=res.shape[1],
-                    quantized_query=res.shape[2],
-                )
-                == res.winner
-            )
-
-    assert last_nv_report is not None
-    nv_patch = engine.build_stage_patch(nv_stages.ATTENTION, last_nv_report)
-    engine.write_stage_patch(
-        nv_stages.ATTENTION,
-        AcceleratorTarget("cuda", "sm120"),
-        nv_patch,
-        provenance={"source": "test"},
-        dest_override=nv_dest,
-    )
-    assert len(json.loads(nv_dest.read_text(encoding="utf-8"))["sm120"]["attention"]["rules"]) == (
-        len(last_nv_rules)
-    )
-
-    # AMD production round-trip & in-place write.
-    amd_dest = tmp_path / "amd_tuning.json"
-    shutil.copy(amd_stages.amd_tuning.TUNING_DATA_PATH, amd_dest)
-    last_amd_rules: tuple[amd_stages.amd_tuning.AmdAttentionRule, ...] = ()
-    last_amd_report: engine.StageReport[Any, Any] | None = None
-    for arch_name in ("gfx1200", "gfx1201"):
-        target = AcceleratorTarget("hip", arch_name)
-        arch = amd_stages.amd_tuning.ARCH_TUNINGS[arch_name]
-        results = tuple(
-            engine.ShapeResult(
-                shape,
-                amd_stages.amd_tuning.match_attention_rule(
-                    arch.attention,
-                    head_dim=shape[0],
-                    window_mode=shape[1],
-                ),
-                1.0,
-                0,
-                None,
-                None,
-                1,
-            )
-            for shape in amd_stages.AMD_ATTENTION_SHAPES
-        )
-        amd_report = engine.StageReport("piper_attention.attention", results, 0.0, 0.0, 0.0)
-        rules = amd_stages.build_amd_attention_rules(amd_report)
-        last_amd_report = amd_report
-        last_amd_rules = rules
-        engine.validate_stage_rules(amd_stages.ATTENTION, target, rules)
-        rebuilt = amd_stages.amd_tuning.AmdAttentionTuning(rules=rules)
-        for res in results:
-            assert (
-                amd_stages.amd_tuning.match_attention_rule(
-                    rebuilt,
-                    head_dim=res.shape[0],
-                    window_mode=res.shape[1],
-                )
-                == res.winner
-            )
-
-    assert last_amd_report is not None
-    amd_patch = engine.build_stage_patch(amd_stages.ATTENTION, last_amd_report)
-    engine.write_stage_patch(
-        amd_stages.ATTENTION,
-        AcceleratorTarget("hip", "gfx1201"),
-        amd_patch,
-        provenance={"source": "test"},
-        dest_override=amd_dest,
-    )
-    assert len(
-        json.loads(amd_dest.read_text(encoding="utf-8"))["gfx1201"]["attention"]["rules"]
-    ) == len(last_amd_rules)
+from ._helpers import make_fake_triton_spills
 
 
 def test_piper_attention_spill_probes_wire_exact_kernels_and_flags(
@@ -176,18 +23,7 @@ def test_piper_attention_spill_probes_wire_exact_kernels_and_flags(
     """Verify NVIDIA and AMD spill probes invoke the exact target kernels and SGPR flags."""
     probed: list[tuple[str, bool, int]] = []
     launched_args: list[Any] = []
-
-    def _fake_triton_spills(
-        kernel: object,
-        probes: object,
-        *,
-        include_amd_sgpr: bool = False,
-    ) -> int:
-        assert isinstance(probes, list)
-        for p in probes:
-            p()
-        probed.append((getattr(kernel, "__name__", str(kernel)), include_amd_sgpr, len(probes)))
-        return 0
+    _fake_triton_spills = make_fake_triton_spills(log=probed)
 
     def _fake_attn_fixture(
         _dev: torch.device,

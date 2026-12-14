@@ -51,12 +51,6 @@ class TargetCapturePass(CustomInferenceAwareGraphPass):
         self.calls += 1
         self.targets = [node.target for node in graph.nodes if node.op == "call_function"]
 
-    def wrap_options(self, options: dict[str, object]) -> dict[str, object]:
-        """Copy fusion options and append this capture after their post-grad passes."""
-        raw = options.get("post_grad_custom_pre_pass")
-        passes = () if raw is None else tuple(raw) if isinstance(raw, (list, tuple)) else (raw,)
-        return {**options, "post_grad_custom_pre_pass": (*passes, self)}
-
     @property
     def target_names(self) -> list[str]:
         """Qualified names of the recorded targets, for string matching."""

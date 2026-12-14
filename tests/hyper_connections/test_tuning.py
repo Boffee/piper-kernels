@@ -7,34 +7,15 @@ from typing import Any
 
 import pytest
 
-from piper_kernels._triton.targets import (
-    SUPPORTED_AMD_ARCHITECTURES,
-    SUPPORTED_NVIDIA_ARCHITECTURES,
-    AcceleratorTarget,
-)
+from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.ops._hyper_connections._amd import backend as amd_backend
 from piper_kernels.ops._hyper_connections._amd import tuning as amd_tuning
 from piper_kernels.ops._hyper_connections._nvidia import backend as nv_backend
 from piper_kernels.ops._hyper_connections._nvidia import tuning as nv_tuning
 from piper_kernels.ops._hyper_connections.contracts import (
-    SHARED_STAGES,
     HcPrepareInputs,
     MhcRmsProjInputs,
 )
-
-
-def test_canonical_tuning_tables_cover_all_seven_gpus_and_validate() -> None:
-    """Every canonical NVIDIA and AMD GPU has a valid tuning table and stage vocabulary."""
-    assert set(nv_tuning.ARCH_TUNINGS) == set(SUPPORTED_NVIDIA_ARCHITECTURES)
-    assert set(amd_tuning.ARCH_TUNINGS) == set(SUPPORTED_AMD_ARCHITECTURES)
-    assert set(SHARED_STAGES) == {"dense_m1", "dense_tc", "int8_m1", "int8_tc", "mhc_proj"}
-    assert set(nv_tuning.VENDOR_STAGES) == {"use_pdl"}
-    assert not amd_tuning.VENDOR_STAGES
-
-    for arch, table in nv_tuning.ARCH_TUNINGS.items():
-        nv_tuning.validate_tuning(table, arch=arch)
-    for arch, table in amd_tuning.ARCH_TUNINGS.items():
-        amd_tuning.validate_tuning(table, arch=arch)
 
 
 def test_production_plan_parity_across_all_seven_canonical_gpus() -> None:
@@ -106,8 +87,10 @@ def test_production_plan_parity_across_all_seven_canonical_gpus() -> None:
             nv_m1_spec.down_block_k,
             nv_m1_spec.down_num_warps,
             nv_m1_spec.active_split_k,
+            nv_m1_spec.reduce_split_k,
+            nv_m1_spec.down_one_shot,
             nv_m1_spec.use_pdl,
-        ) == (4, 4, 256, 1, 32, exp_pdl)
+        ) == (4, 4, 256, 1, 32, 32, True, exp_pdl)
 
         int8_m16 = nv_backend.BACKEND.plan_int8_tc(
             target,
@@ -288,12 +271,6 @@ def test_hc_prepare_int8_schedules() -> None:
     gfx1200 = AcceleratorTarget(backend="hip", architecture="gfx1200")
     gfx1201 = AcceleratorTarget(backend="hip", architecture="gfx1201")
 
-    m1_8192: Any = nv_backend.BACKEND.plan_int8_m1(
-        sm120, HcPrepareInputs(num_streams=4, hidden_dim=2048, rank=256, n_down=260, total_rows=1)
-    ).spec
-    assert (m1_8192.active_split_k, m1_8192.reduce_split_k, m1_8192.down_block_k) == (32, 32, 256)
-    assert (m1_8192.down_num_warps, m1_8192.down_one_shot, m1_8192.use_pdl) == (1, True, True)
-
     m1_10240: Any = nv_backend.BACKEND.plan_int8_m1(
         sm86, HcPrepareInputs(num_streams=4, hidden_dim=2560, rank=256, n_down=260, total_rows=1)
     ).spec
@@ -341,18 +318,6 @@ def test_hc_prepare_int8_schedules() -> None:
         num_sms=170,
     )
     assert (tc_sm120_m32.block_m, tc_sm120_m32.up_block_h, tc_sm120_m32.up_num_warps) == (32, 8, 4)
-
-    m1_amd_8192: Any = amd_backend.BACKEND.plan_int8_m1(
-        gfx1201, HcPrepareInputs(num_streams=4, hidden_dim=2048, rank=256, n_down=260, total_rows=1)
-    ).spec
-    assert (
-        m1_amd_8192.down_block_n,
-        m1_amd_8192.down_block_k,
-        m1_amd_8192.down_num_warps,
-        m1_amd_8192.up_block_h,
-        m1_amd_8192.up_block_r_u32,
-        m1_amd_8192.up_num_warps,
-    ) == (4, 2048, 8, 8, 64, 1)
 
     m1_amd_g8: Any = amd_backend.BACKEND.plan_int8_m1(
         gfx1201, HcPrepareInputs(num_streams=8, hidden_dim=2048, rank=512, n_down=520, total_rows=1)

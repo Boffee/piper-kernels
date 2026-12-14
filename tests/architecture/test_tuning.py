@@ -8,7 +8,16 @@ import sys
 import typing
 from pathlib import Path
 
+import pytest
+
 from .test_archetypes import four_role_vendor_tuning_modules
+
+# Vendor tuning modules intentionally supporting a strict subset of canonical GPUs.
+_EXPECTED_SUBSET_ARCHS: dict[str, frozenset[str]] = {
+    "piper_kernels.attention._projected.convrot.int8_piper._nvidia.tuning": frozenset(
+        {"sm89", "sm120", "sm121"}
+    ),
+}
 
 
 def _stage_vocabulary_violations(
@@ -67,13 +76,13 @@ def _stage_vocabulary_violations(
     return issues
 
 
-def test_all_tuning_tables_satisfy_invariants() -> None:
+def test_all_tuning_tables_satisfy_invariants(monkeypatch: pytest.MonkeyPatch) -> None:
     """Validate every JSON-backed GPU tuning table, provenance, and resolve_arch_tuning."""
     tuning_io = importlib.import_module("piper_kernels._tuning_io")
     targets_mod = importlib.import_module("piper_kernels._triton.targets")
     target_cls = targets_mod.AcceleratorTarget
-    supported_nv = set(targets_mod.SUPPORTED_NVIDIA_ARCHITECTURES)
-    supported_amd = set(targets_mod.SUPPORTED_AMD_ARCHITECTURES)
+    supported_nv = frozenset(targets_mod.SUPPORTED_NVIDIA_ARCHITECTURES)
+    supported_amd = frozenset(targets_mod.SUPPORTED_AMD_ARCHITECTURES)
     unlisted = (
         target_cls("cpu", "cpu"),
         *(target_cls("cuda", a) for a in ("sm75", "sm87", "sm90", "sm100", "sm122")),
@@ -95,17 +104,33 @@ def test_all_tuning_tables_satisfy_invariants() -> None:
             assert not hasattr(mod, "supports_target"), f"{mod_name}: redundant supports_target"
 
             is_nv = "._nvidia." in mod_name
+            backend = "cuda" if is_nv else "hip"
             allowed_archs = supported_nv if is_nv else supported_amd
-            assert set(arch_tunings) <= allowed_archs, f"{mod_name}: non-canonical arch keys"
+            expected_archs = _EXPECTED_SUBSET_ARCHS.get(mod_name, allowed_archs)
+            assert set(arch_tunings) == expected_archs, (
+                f"{mod_name}: arch keys {sorted(arch_tunings)} != expected {sorted(expected_archs)}"
+            )
+            omitted = tuple(
+                target_cls(backend, arch) for arch in sorted(allowed_archs - expected_archs)
+            )
             other_vendor = target_cls("hip", "gfx1201") if is_nv else target_cls("cuda", "sm120")
-            for unsupported in (*unlisted, other_vendor):
+            for unsupported in (*unlisted, other_vendor, *omitted):
                 assert resolve_arch(unsupported) is None, (
                     f"{mod_name}: expected None for {unsupported}"
                 )
-            if is_nv or sys.platform in targets_mod.SUPPORTED_AMD_PLATFORMS:
-                backend = "cuda" if is_nv else "hip"
+            if is_nv:
                 for arch_name, table in arch_tunings.items():
                     assert resolve_arch(target_cls(backend, arch_name)) is table
+            else:
+                for platform in ("linux", "win32"):
+                    with monkeypatch.context() as mp:
+                        mp.setattr(sys, "platform", platform)
+                        for arch_name, table in arch_tunings.items():
+                            assert resolve_arch(target_cls(backend, arch_name)) is table
+                with monkeypatch.context() as mp:
+                    mp.setattr(sys, "platform", "darwin")
+                    for arch_name in arch_tunings:
+                        assert resolve_arch(target_cls(backend, arch_name)) is None
             raw_tables = tuning_io.read_raw_tuning_tables(data_path)
             assert set(arch_tunings) == set(raw_tables)
             for arch_name, raw_entry in raw_tables.items():

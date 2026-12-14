@@ -28,12 +28,14 @@ from torch.nn import functional as F  # noqa: N812
 from torch.testing._internal.distributed.fake_pg import FakeStore
 from torch.utils._python_dispatch import TorchDispatchMode
 
+from piper_kernels._input_activations import ActivationSpec
 from piper_kernels.ops import (
     PreparedActivation,
     ffn,
     linear,
     prepare_input,
 )
+from piper_kernels.ops._ffn.reference import apply_residual, dense_ffn_slice
 from piper_kernels.ops._linear.convrot.int8 import reference as int8_reference
 from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor, QuantizedWeight
 from piper_kernels.weights.trellis import TrellisLayout
@@ -73,20 +75,15 @@ def _reference_ffn(  # noqa: PLR0913
     if not isinstance(gate_up_weight, (ConvRotInt8Tensor, ConvRotTrellisTensor)) and not isinstance(
         down_weight, (ConvRotInt8Tensor, ConvRotTrellisTensor)
     ):
-        projected = F.linear(x, gate_up_weight, gate_up_bias)
-        if activation == "gelu_tanh":
-            activated = F.gelu(projected.float(), approximate="tanh")
-        else:
-            first, second = projected.float().chunk(2, dim=-1)
-            up, gate = (first, second) if up_first else (second, first)
-            if gate_bound is not None:
-                gate = gate.clamp(max=gate_bound)
-            if up_bound is not None:
-                up = up.clamp(-up_bound, up_bound)
-            eff_alpha = 1.0 if gate_alpha is None else gate_alpha
-            eff_bias = 0.0 if up_bias is None else up_bias
-            activated = (up + eff_bias) * (gate * torch.sigmoid(eff_alpha * gate))
-        output = F.linear(activated.to(projected.dtype), down_weight, down_bias)
+        spec = ActivationSpec(
+            activation_fn=activation,  # type: ignore[arg-type]
+            up_first=up_first,
+            gate_bound=gate_bound,
+            up_bound=up_bound,
+            gate_alpha=gate_alpha,
+            up_bias=up_bias,
+        )
+        output = dense_ffn_slice(x, gate_up_weight, down_weight, gate_up_bias, down_bias, spec)
     else:
         prep_in = prepare_input(x, gate_up_weight)
         projected = linear(prep_in, gate_up_weight, gate_up_bias)
@@ -102,23 +99,14 @@ def _reference_ffn(  # noqa: PLR0913
         )
         output = linear(prep_act, down_weight, down_bias)
 
-    if residual is None:
-        return output
-    if residual_gate is None:
-        return (residual.float() + output.float()).to(output.dtype)
-    if residual_gate_indices is not None:
-        indices = (
-            torch.where(
-                residual_gate_indices < 0,
-                residual_gate_indices + residual_gate.shape[0],
-                residual_gate_indices,
-            )
-            if python_indexing
-            else residual_gate_indices
-        )
-        selected = residual_gate.index_select(0, indices).reshape(output.shape)
-        return (residual.float() + selected.float() * output.float()).to(output.dtype)
-    return (residual.float() + residual_gate.float() * output.float()).to(output.dtype)
+    return apply_residual(
+        output,
+        residual=residual,
+        residual_gate=residual_gate,
+        residual_gate_indices=residual_gate_indices,
+        python_indexing=python_indexing,
+        out=None,
+    )
 
 
 def _make_weight(
@@ -1023,7 +1011,7 @@ def test_gpu_ffn_fullgraph_dynamic_compile_reuses_single_frame(
             lambda inp: ffn(inp, gu, down),
             fullgraph=True,
             dynamic=True,
-            options=capture.wrap_options({}),
+            options={"post_grad_custom_pre_pass": capture},
         )
     else:
         capture = AotTargetCapture()
@@ -1070,7 +1058,7 @@ def test_gpu_ffn_inplace_residual_compile_emits_update_op() -> None:
         ),
         fullgraph=True,
         dynamic=True,
-        options=capture.wrap_options({}),
+        options={"post_grad_custom_pre_pass": capture},
     )
 
     with torch.no_grad():

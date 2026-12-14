@@ -1,298 +1,31 @@
-"""Package-boundary and public-export smoke tests."""
+"""Public-surface behavioral smoke tests (API snapshots live in tests/architecture/)."""
 
-import importlib
 import typing
 
 import pytest
 import torch
 import torch.nn.functional as F  # noqa: N812
+from _accelerators import forbid_device_probes
 
-import piper_kernels
-import piper_kernels.attention
-import piper_kernels.cache
-import piper_kernels.collectives
-import piper_kernels.ops
-import piper_kernels.weights
-import piper_kernels.weights.trellis
-from piper_kernels.attention import (
-    SparseIndexerKeyCache,
-    SparsePiperAttention,
-    merge_attention_lse,
-    piper_attention,
-    projected_attention,
-    sparse_piper_coarse_residual,
-)
+from piper_kernels.attention import SparseIndexerKeyCache, merge_attention_lse
 from piper_kernels.cache import SlotCache
 from piper_kernels.ops import (
     PreparedActivationFormat,
     causal_conv1d,
-    conv3d,
-    ffn,
     gated_delta_net,
     hc_prepare,
-    linear,
-    linear_projections,
-    moe_ffn,
-    moe_router,
     prepare_input,
-    rms_norm,
-    softplus_decay_gates,
 )
 from piper_kernels.weights import (
-    SUPPORTED_GROUP_SIZES,
     SUPPORTED_WEIGHT_FORMATS,
-    ConcatSlotSpan,
     ConvRotInt8Tensor,
     ConvRotTrellisTensor,
-    GatherSlotSpan,
-    QuantizedWeight,
-    SliceSpan,
-    SlotSpan,
-    StoragePlan,
-    StorageSlotSpec,
-    StridedSlotSpan,
-    WeightCapabilities,
     WeightFormatId,
     resolve_weight_format,
-    shard_quantized_weight,
 )
 
 
-def test_public_package_exports_and_canonical_identities() -> None:
-    assert piper_kernels.__name__ == "piper_kernels"
-    assert piper_kernels.__all__ == [
-        "attention",
-        "cache",
-        "collectives",
-        "ops",
-        "weights",
-    ]
-
-    assert piper_kernels.attention.__all__ == [
-        "ProjectedAttentionBackend",
-        "SparseIndexerKeyCache",
-        "SparsePiperAttention",
-        "SparseRouting",
-        "TrellisKVPagePool",
-        "freeze_trellis_kv_pages_",
-        "merge_attention_lse",
-        "piper_attention",
-        "prepare_attention_qkv",
-        "projected_attention",
-        "sparse_indexer_storage_specs",
-        "sparse_indexer_topk",
-        "sparse_piper_coarse_residual",
-        "trellis_attention_decode",
-        "trellis_kv_storage_specs",
-        "update_sparse_indexer_keys_",
-    ]
-    assert piper_kernels.ops.__all__ == [
-        "InputActivation",
-        "LinearProjectionSpec",
-        "MoERouterScoring",
-        "NormGateType",
-        "PreparedActivation",
-        "PreparedActivationFormat",
-        "ResidualScaleMode",
-        "SpatialPaddingMode",
-        "causal_conv1d",
-        "conv3d",
-        "ffn",
-        "gated_delta_net",
-        "hc_gate_mix",
-        "hc_prepare",
-        "linear",
-        "linear_projections",
-        "mhc_combine",
-        "mhc_prepare",
-        "moe_ffn",
-        "moe_router",
-        "prepare_input",
-        "rms_norm",
-        "softplus_decay_gates",
-        "speculative_verify",
-        "top_k_top_p_sample",
-    ]
-    assert piper_kernels.weights.__all__ == [
-        "SUPPORTED_GROUP_SIZES",
-        "SUPPORTED_WEIGHT_FORMATS",
-        "ConcatSlotSpan",
-        "ConvRotInt8Tensor",
-        "ConvRotTrellisTensor",
-        "GatherSlotSpan",
-        "QuantizedWeight",
-        "SliceSpan",
-        "SlotSpan",
-        "StoragePlan",
-        "StorageSlotSpec",
-        "StridedSlotSpan",
-        "WeightCapabilities",
-        "WeightFormatId",
-        "WeightMetadataSpec",
-        "decode_weight_metadata",
-        "encode_weight_metadata",
-        "resolve_weight_format",
-        "shard_quantized_weight",
-        "trellis",
-    ]
-    assert piper_kernels.weights.trellis.__all__ == [
-        "TrellisHessian",
-        "TrellisLayout",
-        "resolve_block_size",
-        "supported_code_bits",
-    ]
-    assert piper_kernels.collectives.__all__ == [
-        "CollectiveCapabilities",
-        "CollectiveMailbox",
-        "CollectiveMailboxSpecs",
-        "CollectiveOp",
-        "CollectiveTransport",
-        "all_gather",
-        "all_reduce",
-        "barrier",
-        "collective_capabilities",
-        "collective_mailbox_specs",
-        "reduce_scatter",
-    ]
-    assert piper_kernels.cache.__all__ == [
-        "CacheMode",
-        "CachePolicy",
-        "SlotCache",
-        "SlotCacheSpecs",
-        "TieredSlab",
-        "WavePlan",
-        "cache_fetch_",
-        "cache_plan_waves_",
-        "cache_put_",
-        "cache_rebalance_",
-        "cache_stage_wave_",
-        "slot_cache_storage_specs",
-    ]
-
-    # Operators live exclusively in their canonical domain modules (no top-level re-exports).
-    for name, obj in (
-        ("SparsePiperAttention", SparsePiperAttention),
-        ("piper_attention", piper_attention),
-        ("projected_attention", projected_attention),
-        ("sparse_piper_coarse_residual", sparse_piper_coarse_residual),
-    ):
-        assert getattr(piper_kernels.attention, name) is obj
-        assert not hasattr(piper_kernels, name)
-
-    for name, obj in (
-        ("causal_conv1d", causal_conv1d),
-        ("conv3d", conv3d),
-        ("ffn", ffn),
-        ("gated_delta_net", gated_delta_net),
-        ("linear", linear),
-        ("linear_projections", linear_projections),
-        ("moe_ffn", moe_ffn),
-        ("moe_router", moe_router),
-        ("prepare_input", prepare_input),
-        ("rms_norm", rms_norm),
-        ("softplus_decay_gates", softplus_decay_gates),
-    ):
-        assert getattr(piper_kernels.ops, name) is obj
-        assert not hasattr(piper_kernels, name)
-
-    for name, obj in (
-        ("ConcatSlotSpan", ConcatSlotSpan),
-        ("ConvRotInt8Tensor", ConvRotInt8Tensor),
-        ("ConvRotTrellisTensor", ConvRotTrellisTensor),
-        ("GatherSlotSpan", GatherSlotSpan),
-        ("QuantizedWeight", QuantizedWeight),
-        ("SUPPORTED_GROUP_SIZES", SUPPORTED_GROUP_SIZES),
-        ("SliceSpan", SliceSpan),
-        ("SlotSpan", SlotSpan),
-        ("StoragePlan", StoragePlan),
-        ("StorageSlotSpec", StorageSlotSpec),
-        ("StridedSlotSpan", StridedSlotSpan),
-        ("WeightCapabilities", WeightCapabilities),
-        ("shard_quantized_weight", shard_quantized_weight),
-    ):
-        assert getattr(piper_kernels.weights, name) is obj
-
-    # Domain-only and retired symbols are not leaked onto root.
-    for non_root in (
-        "PiperKVChunkPool",
-        "ProjectedAttentionBackend",
-        "SparseIndexerKeyCache",
-        "TrellisKVPagePool",
-        "freeze_kv_chunks_",
-        "freeze_trellis_kv_pages_",
-        "kv_chunk_storage_specs",
-        "merge_attention_lse",
-        "piper_attention_decode",
-        "sparse_indexer_topk",
-        "trellis_attention_decode",
-        "trellis_kv_storage_specs",
-        "update_sparse_indexer_keys_",
-        "ConvRotInt8Tensor",
-        "ConvRotTrellisTensor",
-        "GgufTensor",
-        "QuantizedWeight",
-        "MoEWeights",
-        "PreparedActivation",
-        "PreparedInput",
-        "linear_prepared",
-        "HCActivation",
-        "ResidualScaleMode",
-        "hc_gate_mix",
-        "hc_prepare",
-        "mhc_combine",
-        "mhc_prepare",
-        "CollectiveMailbox",
-        "SlotCache",
-        "TieredSlab",
-        "WavePlan",
-        "all_reduce",
-        "barrier",
-        "cache_fetch_",
-        "cache_plan_waves_",
-        "cache_put_",
-        "cache_rebalance_",
-        "cache_stage_wave_",
-        "slot_cache_storage_specs",
-        "compile_options",
-        "sage_attention_2pp",
-        "mean_pool_block_values",
-        "coarse_attention",
-        "apply_coarse_attention_residual",
-        "coarse_attention_residual",
-    ):
-        assert not hasattr(piper_kernels, non_root)
-
-    # Removed legacy attributes on surviving domains.
-    for attr in ("GgufTensor", "gguf"):
-        assert not hasattr(piper_kernels.weights, attr)
-    for attr in ("TrellisStorage", "resolve_layout"):
-        assert not hasattr(piper_kernels.weights.trellis, attr)
-    assert not hasattr(ConvRotTrellisTensor, "from_trellis_storage")
-    for attr in ("MoEWeights", "MoEWeightFormat"):
-        assert not hasattr(piper_kernels.ops, attr)
-    assert not hasattr(QuantizedWeight, "default_active_type")
-    for attr in (
-        "PiperKVChunkPool",
-        "freeze_kv_chunks_",
-        "kv_chunk_storage_specs",
-        "piper_attention_decode",
-        "mean_pool_block_values",
-        "coarse_attention",
-        "apply_coarse_attention_residual",
-        "coarse_attention_residual",
-    ):
-        assert not hasattr(piper_kernels.attention, attr)
-    for attr in (
-        "ConvActivation",
-        "HCActivation",
-        "convrot_int8_linear",
-        "convrot_trellis_linear",
-        "linear_prepared",
-        "PreparedInput",
-        "PreparedInputFormat",
-    ):
-        assert not hasattr(piper_kernels.ops, attr)
-
+def test_public_surface_runtime_contracts() -> None:
     with pytest.raises(TypeError, match=r"SlotCache\.empty"):
         SlotCache()
 
@@ -326,6 +59,15 @@ def test_public_package_exports_and_canonical_identities() -> None:
             conv_activation="none",  # type: ignore[arg-type]
         )
 
+    weight = ConvRotInt8Tensor.from_quantized(
+        torch.ones(4, 16, dtype=torch.int8, device="meta"),
+        torch.ones(4, 1, device="meta"),
+        group_size=16,
+        logical_dtype=torch.bfloat16,
+    )
+    out = F.linear(torch.empty(2, 16, dtype=torch.bfloat16, device="meta"), weight)
+    assert out.shape == (2, 4)
+
 
 def test_import_avoids_cuda_probes_is_torchao_free_and_rejects_cpu_compute(
     monkeypatch: pytest.MonkeyPatch,
@@ -335,16 +77,7 @@ def test_import_avoids_cuda_probes_is_torchao_free_and_rejects_cpu_compute(
     Cold-process import isolation (torchao-free, lazy DTensor, zero CUDA init) is
     verified in tests/triton/test_optional_dependencies.py.
     """
-    monkeypatch.setattr(
-        torch.cuda,
-        "get_device_capability",
-        lambda *_a: (_ for _ in ()).throw(AssertionError("probe")),
-    )
-    monkeypatch.setattr(
-        torch.cuda,
-        "get_device_properties",
-        lambda *_a: (_ for _ in ()).throw(AssertionError("probe")),
-    )
+    forbid_device_probes(monkeypatch, "probe")
     weight = ConvRotInt8Tensor.from_quantized(
         torch.ones(7, 32, dtype=torch.int8),
         torch.ones(7, 1),
@@ -378,74 +111,3 @@ def test_merge_attention_lse_cpu_contract() -> None:
     assert merged_lse.shape == lse.shape
     assert torch.isfinite(merged_out).all()
     assert torch.isfinite(merged_lse).all()
-
-
-def test_removed_legacy_packages_and_ops_are_absent() -> None:
-    removed_modules = (
-        # Replaced top-level domains & legacy packages
-        "piper_kernels.convrot",
-        "piper_kernels.fusions",
-        "piper_kernels.linear",
-        "piper_kernels.ffn",
-        "piper_kernels.moe",
-        "piper_kernels.conv3d",
-        "piper_kernels.recurrent",
-        "piper_kernels.trellis",
-        "piper_kernels.gguf",
-        "piper_kernels.stochastic_quantization",
-        # Replaced nested public paths
-        "piper_kernels.attention.piper_attention",
-        "piper_kernels.attention.sparse_piper_attention",
-        "piper_kernels.attention.kernels",
-        "piper_kernels.attention.scheduling",
-        "piper_kernels.attention.sage_attention_2pp",
-        "piper_kernels.weights.convrot",
-        "piper_kernels.weights.convrot.int8",
-        "piper_kernels.weights.convrot.trellis",
-        "piper_kernels.weights.sharding",
-        "piper_kernels.weights.gguf",
-        "piper_kernels.weights.gguf.tensor",
-        "piper_kernels.collectives.triton",
-        "piper_kernels.collectives.reference",
-        # Removed FX compiler, NVFP4, distributed, and model specializations
-        "piper_kernels.compiler",
-        "piper_kernels._inductor_options",
-        "piper_kernels._fx",
-        "piper_kernels._distributed",
-        "piper_kernels.weights._fsdp",
-        "piper_kernels.weights.nvfp4",
-        "piper_kernels.specializations",
-    )
-    for removed in removed_modules:
-        with pytest.raises(ModuleNotFoundError) as error:
-            importlib.import_module(removed)
-        assert error.value.name is not None
-        assert removed.startswith(error.value.name)
-
-    for op_name in (
-        "residual_add_",
-        "convrot_int8_piper_project_query",
-        "convrot_int8_sparse_piper_project_query",
-        "convrot_int8_sparse_piper_attention_output",
-        "convrot_int8_sparse_piper_projected_query_attention_output_",
-        "piper_attention_from_quantized_query",
-        "piper_attention_from_quantized",
-        "sparse_piper_attention_from_quantized",
-        "sparse_piper_coarse_residual",
-        "convrot_int8_sparse_piper_gather_project_kv",
-        "convrot_int8_group_norm_silu_conv3d",
-        "nvfp4_linear",
-        "nvfp4_ffn",
-        "sage_attention_2pp",
-    ):
-        assert not hasattr(torch.ops.piper_kernels, op_name)
-
-    # Sanity check F.linear dispatch registers cleanly without legacy wrapper exports.
-    weight = ConvRotInt8Tensor.from_quantized(
-        torch.ones(4, 16, dtype=torch.int8, device="meta"),
-        torch.ones(4, 1, device="meta"),
-        group_size=16,
-        logical_dtype=torch.bfloat16,
-    )
-    out = F.linear(torch.empty(2, 16, dtype=torch.bfloat16, device="meta"), weight)
-    assert out.shape == (2, 4)

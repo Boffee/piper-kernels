@@ -6,15 +6,13 @@ from dataclasses import dataclass
 
 import pytest
 import torch
+from _accelerators import convrot_int8_sparse_projection_available as projection_available
 
 from piper_kernels.attention._kernels.sparse_piper.layout import padded_sequence_length
 from piper_kernels.attention._projected.convrot.int8_sparse_piper import ops as key_fusion
-
-from ._helpers import projection_available
-from ._reference import (
-    composed_key_projection,
-    composed_mean_pool_summary,
+from piper_kernels.attention._projected.convrot.int8_sparse_piper.reference import (
     reconstruct_key_center,
+    reference_project_key,
 )
 
 _MINMAX_ROUTING = 0
@@ -157,7 +155,20 @@ def test_fused_key_projection_matches_the_tile_centered_contract(
         head_dim=head_dim,
         bias=bias,
     )
-    expected = composed_key_projection(*operands.as_tuple(), bias=bias, **options)
+    (
+        expected_key,
+        expected_key_scale,
+        expected_key_center,
+        expected_key_center_scale,
+        expected_key_max,
+        expected_key_min,
+    ) = reference_project_key(
+        *operands.as_tuple(),
+        head_dim=head_dim,
+        routing_mode=_MINMAX_ROUTING,
+        bias=bias,
+        **options,
+    )
     storage_length = padded_sequence_length(sequence_length)
     storage_tiles = storage_length // 64
 
@@ -171,24 +182,24 @@ def test_fused_key_projection_matches_the_tile_centered_contract(
     assert actual_center_scale.dtype is torch.float32
     assert actual_max.shape == (1, 2, storage_tiles, head_dim)
     assert actual_min.shape == actual_max.shape
-    expected_scale = expected.key_scale.repeat_interleave(64, dim=2)[..., None]
+    expected_scale = expected_key_scale.repeat_interleave(64, dim=2)[..., None]
     non_trivial = expected_scale > 1e-6
-    code_diff = (actual_key.to(torch.int16) - expected.key).abs()
+    code_diff = (actual_key.to(torch.int16) - expected_key).abs()
     assert int(code_diff.masked_fill(~non_trivial, 0).max()) <= 1
     dequant_actual = actual_key.float() * actual_scale.repeat_interleave(64, dim=2)[..., None]
-    dequant_expected = expected.key.float() * expected_scale
+    dequant_expected = expected_key.float() * expected_scale
     assert torch.all(
         (dequant_actual - dequant_expected).abs() <= torch.clamp(expected_scale * 1.05, min=1e-5)
     )
-    torch.testing.assert_close(actual_scale, expected.key_scale, atol=1e-6, rtol=1e-4)
+    torch.testing.assert_close(actual_scale, expected_key_scale, atol=1e-6, rtol=1e-4)
     torch.testing.assert_close(
         reconstruct_key_center(actual_center, actual_center_scale),
-        reconstruct_key_center(expected.key_center, expected.key_center_scale),
+        reconstruct_key_center(expected_key_center, expected_key_center_scale),
         atol=1e-4,
         rtol=2e-4,
     )
-    torch.testing.assert_close(actual_max, expected.key_max, atol=0.125, rtol=0.01)
-    torch.testing.assert_close(actual_min, expected.key_min, atol=0.125, rtol=0.01)
+    torch.testing.assert_close(actual_max, expected_key_max, atol=0.125, rtol=0.01)
+    torch.testing.assert_close(actual_min, expected_key_min, atol=0.125, rtol=0.01)
 
 
 @pytest.mark.gpu
@@ -206,10 +217,12 @@ def test_mean_pool_key_projection_emits_exact_valid_prefix_means(
             _MEAN_ROUTING,
         )
     )
-    expected = composed_mean_pool_summary(
+    expected = reference_project_key(
         *operands.as_tuple(),
+        head_dim=128,
         norm_epsilon=1e-5,
-    )
+        routing_mode=_MEAN_ROUTING,
+    )[4]
 
     assert actual_key.dtype is torch.int8
     assert actual_scale.dtype is torch.float32
@@ -274,15 +287,16 @@ def test_fused_key_projection_ignores_internal_padding(
     )
 
     assert all(torch.equal(left, right) for left, right in zip(actual, expected, strict=True))
-    reference = composed_key_projection(
-        *operands.as_tuple(), norm_epsilon=1e-5, block_lengths=block_lengths
+    ref_key, ref_scale, *_ = reference_project_key(
+        *operands.as_tuple(),
+        head_dim=128,
+        norm_epsilon=1e-5,
+        routing_mode=routing_mode,
+        block_lengths=block_lengths,
     )
-    non_trivial = (reference.key_scale > 1e-6).repeat_interleave(64, dim=2)[..., None]
-    assert (
-        int((actual[0].short() - reference.key.short()).abs().masked_fill(~non_trivial, 0).max())
-        <= 1
-    )
-    torch.testing.assert_close(actual[1], reference.key_scale, atol=1e-6, rtol=3e-4)
+    non_trivial = (ref_scale > 1e-6).repeat_interleave(64, dim=2)[..., None]
+    assert int((actual[0].short() - ref_key.short()).abs().masked_fill(~non_trivial, 0).max()) <= 1
+    torch.testing.assert_close(actual[1], ref_scale, atol=1e-6, rtol=3e-4)
 
 
 @pytest.mark.gpu

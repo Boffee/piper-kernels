@@ -669,7 +669,7 @@ def test_trellis_swiglu_ffn_compiles_with_trellis_linear_ops() -> None:
     compiled = torch.compile(
         trellis_ffn,
         fullgraph=True,
-        options=capture.wrap_options({}),
+        options={"post_grad_custom_pre_pass": capture},
     )
     actual = compiled(x)
     assert isinstance(actual, torch.Tensor)

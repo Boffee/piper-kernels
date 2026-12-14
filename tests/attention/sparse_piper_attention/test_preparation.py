@@ -16,8 +16,7 @@ from piper_kernels.attention._sparse_piper import (
     contracts,
 )
 from piper_kernels.attention._sparse_piper.kernels import sparse_piper_block_summary_kernel
-
-from ._coarse_reference import mean_pool_block_values
+from piper_kernels.attention._sparse_piper.reference import mean_pool_block_values
 
 
 def test_select_block_grid_respects_strides_and_cuda_grid_y_limit():

@@ -35,8 +35,9 @@ from piper_kernels.attention._projected.convrot.int8_sparse_piper._nvidia import
 from piper_kernels.attention._projected.convrot.int8_sparse_piper._nvidia import (
     launch as nv_launch,
 )
-
-from ._reference import reconstruct_key_center
+from piper_kernels.attention._projected.convrot.int8_sparse_piper.reference import (
+    reconstruct_key_center,
+)
 
 _ = ops
 
