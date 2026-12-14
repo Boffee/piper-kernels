@@ -4,7 +4,6 @@ import pytest
 import torch
 
 from piper_kernels.attention import SparsePiperAttention, sparse_piper_coarse_residual
-from piper_kernels.attention._sparse_piper import _budget, _routing, contracts
 from piper_kernels.attention._sparse_piper.reference import (
     coarse_attention_residual,
     mean_pool_block_values,
@@ -665,50 +664,42 @@ def test_sparse_piper_coarse_residual_empty_batch_returns_empty_output(
 # --- Portable Sparse Piper reference tests ---
 
 
-def _reference_inputs() -> tuple[
-    torch.Tensor,
-    torch.Tensor,
-    torch.Tensor,
-    _routing.PackedRoutes,
-]:
+def _reference_inputs() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     generator = torch.Generator().manual_seed(55)
     shape = (1, 3 * 64, 2, 128)
     query = torch.randn(shape, dtype=torch.bfloat16, generator=generator)
     key = torch.randn(shape, dtype=torch.bfloat16, generator=generator)
     value = torch.randn(shape, dtype=torch.bfloat16, generator=generator)
-    layout = _budget._resolve_route_layout(
-        _budget._normalize_head_keep_ratios((0.5, 1.0)),
-        2,
-        torch.device("cpu"),
-    )
-    sparse_key = key[:, :128]
-    routes = _routing.packed_routes_from_sequences(
-        query.transpose(1, 2),
-        sparse_key.transpose(1, 2),
-        layout,
-        contracts.MINMAX_ROUTING,
-    )
-    return query, key, value, routes
+    return query, key, value
 
 
 def test_quantized_reference_stays_within_the_selected_exact_quality_gate() -> None:
-    query, key, value, routes = _reference_inputs()
+    query, key, value = _reference_inputs()
+    # Head 0 keeps 1 of 2 sparse blocks per query block; head 1 keeps both blocks {0, 1}.
+    force_block_indices = torch.tensor(
+        [[[[0, -1], [1, -1], [0, -1]], [[0, 1], [0, 1], [0, 1]]]],
+        dtype=torch.int32,
+    )
+    force_block_counts = torch.tensor([[[1, 1, 1], [2, 2, 2]]], dtype=torch.int32)
 
     actual = reference_sparse_piper_attention(
         query,
         key,
         value,
-        routes,
         sparse_key_blocks=2,
         scale=128**-0.5,
+        head_keep_ratios=0.0,
+        force_block_indices=force_block_indices,
+        force_block_counts=force_block_counts,
     )
     exact = reference_exact_sparse_attention(
         query,
         key,
         value,
-        routes,
         sparse_key_blocks=2,
         scale=128**-0.5,
+        force_block_indices=force_block_indices,
+        force_block_counts=force_block_counts,
     )
 
     relative_l2 = (actual.float() - exact.float()).norm() / exact.float().norm()
@@ -716,7 +707,7 @@ def test_quantized_reference_stays_within_the_selected_exact_quality_gate() -> N
 
 
 def test_quantized_reference_restores_constant_value_exactly() -> None:
-    query, key, value, routes = _reference_inputs()
+    query, key, value = _reference_inputs()
     value_row = value[:, :1]
     value = value_row.expand_as(value).contiguous()
 
@@ -724,34 +715,25 @@ def test_quantized_reference_restores_constant_value_exactly() -> None:
         query,
         key,
         value,
-        routes,
         sparse_key_blocks=2,
         scale=128**-0.5,
+        head_keep_ratios=(0.5, 1.0),
     )
 
     torch.testing.assert_close(actual, value, atol=0, rtol=0)
 
 
 def test_quantized_reference_restores_large_constant_value() -> None:
-    layout = _budget._resolve_route_layout(
-        _budget._normalize_head_keep_ratios((1.0,)), 2, torch.device("cpu")
-    )
     query = torch.zeros((1, 128, 1, 64), dtype=torch.bfloat16)
     key = torch.zeros_like(query)
-    routes = _routing.packed_routes_from_sequences(
-        query.transpose(1, 2),
-        key.transpose(1, 2),
-        layout,
-        contracts.MINMAX_ROUTING,
-    )
     for constant in (2.0**100, -(2.0**100)):
         value = torch.full_like(query, constant)
         actual = reference_sparse_piper_attention(
             query,
             key,
             value,
-            routes,
             sparse_key_blocks=2,
             scale=64**-0.5,
+            head_keep_ratios=(1.0,),
         )
         torch.testing.assert_close(actual, value, atol=0, rtol=0)

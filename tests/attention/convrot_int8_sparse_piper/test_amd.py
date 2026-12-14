@@ -17,20 +17,14 @@ from piper_kernels.attention._kernels.sparse_piper.layout import (
     ValueFormat,
     padded_sequence_length,
 )
-from piper_kernels.attention._projected.convrot._amd import _isa as amd_isa
-from piper_kernels.attention._projected.convrot.int8_sparse_piper import (
-    _launch as shared_launch,
-)
 from piper_kernels.attention._projected.convrot.int8_sparse_piper import (
     contracts,
     dispatch,
     ops,
+    validation,
 )
 from piper_kernels.attention._projected.convrot.int8_sparse_piper._amd import (
     backend as amd_backend,
-)
-from piper_kernels.attention._projected.convrot.int8_sparse_piper._amd import (
-    launch as amd_launch,
 )
 from piper_kernels.attention._projected.convrot.int8_sparse_piper.reference import (
     reconstruct_key_center,
@@ -40,6 +34,10 @@ from .test_attention import _run_sparse_piper_attention_from_quantized
 
 _ = ops
 _RDNA4_TARGET = AcceleratorTarget("hip", "gfx1201")
+_GLUON_ROTARY_DIMS: dict[int, tuple[int, ...]] = {
+    64: (0, 32, 48, 64),
+    128: (0, 32, 64, 96, 128),
+}
 _MINMAX_ROUTING = 0
 _MEAN_ROUTING = 1
 _SIGNED_HADAMARD_MASK = (0xF62B39F3, 0x802576E6, 0x910D4CFD, 0x4F877B5A)
@@ -146,14 +144,10 @@ def _amd_plan(
     operation,
     head_dim,
     rotary_dim=0,
-    storage_sequence_length=None,
     value_format=ValueFormat.AMD_WMMA,
 ):
-    resolved_storage = (
-        padded_sequence_length(input_qdata.shape[1])
-        if storage_sequence_length is None
-        else storage_sequence_length
-    )
+    assert input_qdata.is_contiguous()
+    assert weight_qdata.is_contiguous()
     return amd_backend.BACKEND.plan_projection(
         _RDNA4_TARGET,
         contracts.SparseProjectionInputs(
@@ -162,13 +156,7 @@ def _amd_plan(
             input_features=input_qdata.shape[2],
             heads=weight_qdata.shape[0] // head_dim,
             rotary_dim=rotary_dim,
-            operands_aligned=amd_launch.check_operands_aligned(
-                input_qdata,
-                weight_qdata,
-                storage_sequence_length=resolved_storage,
-                rotary_dim=rotary_dim,
-                head_dim=head_dim,
-            ),
+            operands_aligned=True,
             value_format=value_format,
         ),
     )
@@ -268,55 +256,98 @@ def _filled_outputs(
 @pytest.mark.parametrize("head_dim", [64, 128])
 @pytest.mark.parametrize(("width", "heads"), [(272, 3), (256, 4)])
 def test_grouped_order_preserves_complete_outputs_with_partial_groups_and_query_window(
-    monkeypatch, head_dim, width, heads
+    head_dim, width, heads
 ):
     torch.manual_seed(137)
     batch, sequence = 2, 1217
+    rotary_dim = head_dim * 3 // 4
     qdata = torch.randint(-128, 128, (batch, sequence, width), device="cuda", dtype=torch.int8)
     scale = torch.rand((batch, sequence), device="cuda") * 0.01 + 0.001
     weight = torch.randint(-128, 128, (heads * head_dim, width), device="cuda", dtype=torch.int8)
     weight_scale = torch.rand((heads * head_dim, 1), device="cuda") * 0.01 + 0.001
     norm = torch.rand(head_dim, dtype=torch.bfloat16, device="cuda") + 0.5
-    angles = torch.rand((sequence, head_dim * 3 // 4), device="cuda")
+    angles = torch.rand((sequence, rotary_dim), device="cuda")
     cos, sin = angles.cos(), angles.sin()
-
-    def run():
-        return (
-            dispatch.launch_query_projection_range(
-                qdata,
-                scale,
-                weight,
-                weight_scale,
-                norm,
-                cos,
-                sin,
-                1e-5,
-                head_dim**-0.5,
-                0,
-                chunk_start=128,
-                chunk_rows=1089,
-            ),
-            torch.ops.piper_kernels.convrot_int8_sparse_piper_project_key.default(
-                qdata, scale, weight, weight_scale, norm, cos, sin, 1e-5, 0, head_dim=head_dim
-            ),
-            torch.ops.piper_kernels.convrot_int8_sparse_piper_project_value.default(
-                qdata,
-                scale,
-                weight,
-                weight_scale,
+    plans = {
+        operation: amd_backend.BACKEND.plan_projection(
+            _RDNA4_TARGET,
+            contracts.SparseProjectionInputs(
+                operation=operation,
                 head_dim=head_dim,
-                value_format=int(ValueFormat.AMD_WMMA),
+                input_features=width,
+                heads=heads,
+                rotary_dim=0 if operation == "value" else rotary_dim,
+                operands_aligned=True,
+                value_format=ValueFormat.AMD_WMMA,
             ),
         )
+        for operation in ("query", "key", "value")
+    }
+    assert all(plan.group_m > 0 for plan in plans.values())
+
+    def run(*, group_m_override=None):
+        def _resolve(operation):
+            plan = plans[operation]
+            return plan if group_m_override is None else replace(plan, group_m=group_m_override)
+
+        q_out = validation.allocate_query_storage(qdata, batch, heads, 1089, head_dim)
+        amd_backend.BACKEND.project_query(
+            contracts.SparseQueryOperands(
+                input_qdata=qdata,
+                input_scale=scale,
+                weight_qdata=weight,
+                weight_scale=weight_scale,
+                norm_weight=norm,
+                cos=cos,
+                sin=sin,
+                norm_epsilon=1e-5,
+                softmax_scale=head_dim**-0.5,
+                routing_mode=_MINMAX_ROUTING,
+                block_lengths=None,
+                chunk_start=128,
+                chunk_rows=1089,
+                out=q_out,
+            ),
+            plan=_resolve("query"),
+        )
+        k_out = validation.allocate_key_storage(
+            qdata, batch, heads, sequence, head_dim, _MINMAX_ROUTING
+        )
+        amd_backend.BACKEND.project_key(
+            contracts.SparseKeyOperands(
+                input_qdata=qdata,
+                input_scale=scale,
+                weight_qdata=weight,
+                weight_scale=weight_scale,
+                norm_weight=norm,
+                cos=cos,
+                sin=sin,
+                norm_epsilon=1e-5,
+                routing_mode=_MINMAX_ROUTING,
+                block_lengths=None,
+                out=k_out,
+            ),
+            plan=_resolve("key"),
+        )
+        v_out = validation.allocate_value_storage(
+            qdata, batch, heads, sequence, head_dim, ValueFormat.AMD_WMMA
+        )
+        amd_backend.BACKEND.project_value(
+            contracts.SparseValueOperands(
+                input_qdata=qdata,
+                input_scale=scale,
+                weight_qdata=weight,
+                weight_scale=weight_scale,
+                block_lengths=None,
+                value_format=ValueFormat.AMD_WMMA,
+                out=v_out,
+            ),
+            plan=_resolve("value"),
+        )
+        return q_out, k_out, v_out
 
     actual = run()
-    orig_match = amd_backend.match_projection_rule
-    monkeypatch.setattr(
-        amd_backend,
-        "match_projection_rule",
-        lambda *args, **kwargs: replace(orig_match(*args, **kwargs), group_m=0),
-    )
-    expected = run()
+    expected = run(group_m_override=0)
     for operation, left, right in zip(("query", "key", "value"), actual, expected, strict=True):
         _assert_projection_matches(operation, left, right)
 
@@ -502,7 +533,7 @@ def test_h3_chunked_output_matches_materialized_boundary_with_bounded_workspace(
 @pytest.mark.skipif(not rdna4_available(), reason="requires Linux RDNA4 ROCm")
 @pytest.mark.parametrize(
     ("head_dim", "rotary_dim"),
-    [(hd, rd) for hd, dims in amd_isa.GLUON_ROTARY_DIMS.items() for rd in dims],
+    [(hd, rd) for hd, dims in _GLUON_ROTARY_DIMS.items() for rd in dims],
 )
 @pytest.mark.parametrize("variant", ["full_minmax", "window_mean_block_lengths"])
 def test_amd_gluon_projections_match_triton_across_rotary_and_edge_modes(
@@ -566,7 +597,6 @@ def test_amd_gluon_projections_match_triton_across_rotary_and_edge_modes(
             operation="query",
             head_dim=head_dim,
             rotary_dim=rotary_dim,
-            storage_sequence_length=storage_q,
         ).kernel
         == "gluon"
     )
@@ -577,7 +607,6 @@ def test_amd_gluon_projections_match_triton_across_rotary_and_edge_modes(
             operation="key",
             head_dim=head_dim,
             rotary_dim=rotary_dim,
-            storage_sequence_length=storage_kv,
         ).kernel
         == "gluon"
     )
@@ -587,7 +616,6 @@ def test_amd_gluon_projections_match_triton_across_rotary_and_edge_modes(
             weights[2],
             operation="value",
             head_dim=head_dim,
-            storage_sequence_length=storage_kv,
             value_format=ValueFormat.AMD_WMMA,
         ).kernel
         == "gluon"
@@ -617,7 +645,7 @@ def test_amd_gluon_projections_match_triton_across_rotary_and_edge_modes(
         bias=bias,
     )
     amd_backend.BACKEND.project_query(q_ops)
-    shared_launch.launch_triton_query(replace(q_ops, out=q_expected), triton_qk)
+    amd_backend.BACKEND.project_query(replace(q_ops, out=q_expected), plan=triton_qk)
     _assert_projection_matches("query", q_actual, q_expected, allow_empty_nan=windowed)
 
     k_actual = _filled_outputs(
@@ -653,10 +681,10 @@ def test_amd_gluon_projections_match_triton_across_rotary_and_edge_modes(
         bias=bias,
     )
     amd_backend.BACKEND.project_key(k_ops)
-    shared_launch.launch_triton_key(replace(k_ops, out=k_expected), triton_qk)
+    amd_backend.BACKEND.project_key(replace(k_ops, out=k_expected), plan=triton_qk)
     _assert_projection_matches("key", k_actual, k_expected, allow_empty_nan=windowed)
 
-    if rotary_dim == amd_isa.GLUON_ROTARY_DIMS[head_dim][0]:
+    if rotary_dim == _GLUON_ROTARY_DIMS[head_dim][0]:
         v_actual = _filled_outputs(
             "value", "cuda", batch=batch, heads=heads, storage=storage_kv, head_dim=head_dim
         )
@@ -674,7 +702,7 @@ def test_amd_gluon_projections_match_triton_across_rotary_and_edge_modes(
             bias=bias,
         )
         amd_backend.BACKEND.project_value(v_ops)
-        shared_launch.launch_triton_value(replace(v_ops, out=v_expected), triton_v)
+        amd_backend.BACKEND.project_value(replace(v_ops, out=v_expected), plan=triton_v)
         _assert_projection_matches("value", v_actual, v_expected)
 
 
@@ -864,7 +892,7 @@ def test_amd_triton_fallbacks_cover_odd_d64_heads_unaligned_width_rotary_and_tra
         expect_k_gluon = (
             width % 64 == 0
             and (head_dim == 128 or heads % 2 == 0)
-            and rotary_dim in amd_isa.GLUON_ROTARY_DIMS[head_dim]
+            and rotary_dim in _GLUON_ROTARY_DIMS[head_dim]
         )
         assert _amd_plan(
             qdata, w, operation="key", head_dim=head_dim, rotary_dim=rotary_dim

@@ -21,7 +21,6 @@ from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention import SparsePiperAttention, sparse_piper_coarse_residual
 from piper_kernels.attention._kernels.sparse_piper.layout import ValueFormat
 from piper_kernels.attention._sparse_piper import (
-    _budget,
     _launch,
     _prepared,
     contracts,
@@ -204,7 +203,7 @@ def _quantized_context_arguments(head_dim=128, *, device="cpu"):
         "value": torch.zeros(1, 1, head_dim, 128, device=device, dtype=torch.int8),
         "value_scale_multiplier": torch.ones(1, 1, 2, 1, device=device),
         "value_mean": torch.zeros(1, 1, 2, head_dim, device=device, dtype=torch.bfloat16),
-        "ratio_profile": _budget._SparsePiperRatioProfile((500_000,)),
+        "ratio_profile": SparsePiperAttention((0.5,))._ratio_profile,
         "sparse_key_blocks": 2,
         "logical_sequence_length": 128,
         "routing_mode": contracts.MINMAX_ROUTING,

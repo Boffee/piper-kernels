@@ -499,7 +499,6 @@ def _call_impl(
 def _capture_projection(
     monkeypatch,
     operation,
-    implementation=None,
     head_dim=128,
     *,
     with_bias=False,
@@ -507,7 +506,6 @@ def _capture_projection(
     sequence=193,
     heads=3,
     input_features=272,
-    execution_plan=None,
 ):
     backend_kind, arch = target_spec
     _mock_target(monkeypatch, backend_kind, arch, platform="linux")
@@ -529,34 +527,14 @@ def _capture_projection(
             input_features=input_features,
         )
         bias = operands[3].new_empty((heads * head_dim,)) if with_bias else None
-        if execution_plan is None:
-            _call_impl(
-                operation,
-                operands,
-                bias=bias,
-                value_format=(
-                    ValueFormat.AMD_WMMA if backend_kind == "hip" else ValueFormat.TRANSPOSED
-                ),
-            )
-        else:
-            assert operation == "value"
-            qdata, scale, weight, weight_scale, *_ = operands
-            out = validation.allocate_value_storage(
-                qdata, qdata.shape[0], heads, sequence, head_dim, ValueFormat.AMD_WMMA
-            )
-            implementation.project_value(
-                contracts.SparseValueOperands(
-                    input_qdata=qdata,
-                    input_scale=scale,
-                    weight_qdata=weight,
-                    weight_scale=weight_scale,
-                    block_lengths=None,
-                    value_format=ValueFormat.AMD_WMMA,
-                    out=out,
-                    bias=bias,
-                ),
-                plan=execution_plan,
-            )
+        _call_impl(
+            operation,
+            operands,
+            bias=bias,
+            value_format=(
+                ValueFormat.AMD_WMMA if backend_kind == "hip" else ValueFormat.TRANSPOSED
+            ),
+        )
     guard.assert_called_once_with(torch.device("cuda:1"))
     for call in kernel.__getitem__.return_value.call_args_list:
         assert call.kwargs["bias_ptr"] is bias
@@ -577,7 +555,7 @@ def test_backend_launch_schedule_and_fp32_math_are_preserved(
     monkeypatch, operation, head_dim, target_spec
 ):
     is_amd = target_spec[0] == "hip"
-    _, kernel = _capture_projection(monkeypatch, operation, None, head_dim, target_spec=target_spec)
+    _, kernel = _capture_projection(monkeypatch, operation, head_dim, target_spec=target_spec)
     rows = 129 if operation == "query" else 193
     calls = kernel.__getitem__.return_value.call_args_list
     assert len(calls) == 2

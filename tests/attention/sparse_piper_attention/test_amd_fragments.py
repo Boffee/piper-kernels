@@ -10,7 +10,7 @@ from triton.experimental.gluon import language as gl
 
 from piper_kernels.attention._kernels.piper._amd import fragments as amd_fragments
 from piper_kernels.attention._kernels.sparse_piper.layout import ValueFormat
-from piper_kernels.attention._sparse_piper import _prepared, contracts
+from piper_kernels.attention._sparse_piper import contracts
 from piper_kernels.attention._sparse_piper._amd import backend as amd_backend
 
 _MMA_LAYOUT = amd_fragments.MMA_LAYOUT
@@ -366,26 +366,30 @@ def _constant_context(batch, heads, sequence, head_dim=128):
     )
     constants = torch.arange(batch * heads, device="cuda").remainder(127).to(torch.int8)
     value.copy_(constants.view(batch, heads, 1, 1, 1))
-    context = _prepared._prepare_sparse_piper_context_from_quantized(
-        value.view(batch, heads, storage, head_dim),
-        torch.ones((batch, heads, tiles), device="cuda"),
-        torch.zeros((batch, heads, tiles, 2, head_dim), dtype=torch.int8, device="cuda"),
-        torch.zeros((batch, heads, tiles, 2), device="cuda"),
-        value,
-        torch.full((batch, heads, tiles, 1), 255.0, device="cuda"),
-        torch.zeros((batch, heads, tiles, head_dim), dtype=torch.bfloat16, device="cuda"),
-        torch.ones(heads, dtype=torch.int32, device="cuda"),
-        torch.arange(heads + 1, dtype=torch.int32, device="cuda"),
-        sparse_key_blocks=sequence // 64,
-        routes_per_query=heads,
+    context = contracts.PreparedContextOperands(
+        key=value.view(batch, heads, storage, head_dim),
+        value=value,
         value_format=ValueFormat.AMD_WMMA,
+        key_scale=torch.ones((batch, heads, tiles), device="cuda"),
+        key_center=torch.zeros((batch, heads, tiles, 2, head_dim), dtype=torch.int8, device="cuda"),
+        key_center_scale=torch.zeros((batch, heads, tiles, 2), device="cuda"),
+        value_scale_multiplier=torch.full((batch, heads, tiles, 1), 255.0, device="cuda"),
+        value_mean=torch.zeros(
+            (batch, heads, tiles, head_dim), dtype=torch.bfloat16, device="cuda"
+        ),
+        route_head_offsets=torch.arange(heads + 1, dtype=torch.int32, device="cuda"),
+        head_keep_blocks=torch.ones(heads, dtype=torch.int32, device="cuda"),
+        routes_per_query=heads,
+        block_lengths=None,
+        sparse_key_blocks=sequence // 64,
+        sparse_query_blocks=None,
         logical_sequence_length=sequence,
+        num_query_heads=heads,
     )
-    query = _prepared._prepare_sparse_piper_query_from_quantized(
-        torch.zeros((batch, heads, 64, head_dim), dtype=torch.int8, device="cuda"),
-        torch.ones((batch, heads, 2), device="cuda"),
-        torch.full((batch, 1, heads), sequence // 64 - 1, dtype=torch.uint16, device="cuda"),
-        context,
+    query = contracts.PreparedQueryOperands(
+        data=torch.zeros((batch, heads, 64, head_dim), dtype=torch.int8, device="cuda"),
+        scale=torch.ones((batch, heads, 2), device="cuda"),
+        routes=torch.full((batch, 1, heads), sequence // 64 - 1, dtype=torch.uint16, device="cuda"),
     )
     return contracts.PreparedBoundOperands(
         amd_backend.BACKEND.bind_context(context), query

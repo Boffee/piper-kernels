@@ -15,6 +15,8 @@ from _accelerators import (
 from _compile_capture import TargetCapturePass
 from _oracles import apply_activation, dynamic_quantize_rows, rotate_groups
 from _triton_inspection import capture_triton_launches
+from torch._subclasses.fake_tensor import FakeTensorMode
+from torch.utils._python_dispatch import TorchDispatchMode
 
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.ops import linear_projections
@@ -23,8 +25,6 @@ from piper_kernels.ops._linear.convrot.int8 import reference
 from piper_kernels.ops._linear.convrot.int8._amd import backend as amd_backend_mod
 from piper_kernels.ops._linear.convrot.int8._amd import tuning as amd_tuning
 from piper_kernels.weights import ConvRotInt8Tensor
-from piper_kernels.weights._convrot.int8 import _update as int8_updates
-from piper_kernels.weights._convrot.int8._packing import fused_preparation_chunks
 
 amd_backend = amd_backend_mod.BACKEND
 
@@ -38,6 +38,34 @@ _gpu = pytest.mark.skipif(
 )
 
 
+def _routes_updates_to_triton(rows: int = 2, width: int = 256) -> bool:
+    """Return whether ``ConvRotInt8Tensor`` updates route ``(rows, width)`` to Triton custom ops."""
+    add_op = torch.ops.piper_kernels.convrot_int8_add_.default
+    addmm_op = torch.ops.piper_kernels.convrot_int8_addmm_.default
+    dispatched: list[object] = []
+
+    class RecordUpdateOps(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            if func in (add_op, addmm_op):
+                dispatched.append(func)
+            return func(*args, **(kwargs or {}))
+
+    with FakeTensorMode():
+        weight = ConvRotInt8Tensor.from_quantized(
+            torch.empty(rows, width, dtype=torch.int8, device="cuda"),
+            torch.ones(rows, 1, dtype=torch.float32, device="cuda"),
+            group_size=64,
+            logical_dtype=torch.bfloat16,
+        )
+        update = torch.empty(rows, width, dtype=torch.bfloat16, device="cuda")
+        mat1 = torch.empty(rows, 4, dtype=torch.bfloat16, device="cuda")
+        mat2 = torch.empty(4, width, dtype=torch.bfloat16, device="cuda")
+        with RecordUpdateOps():
+            weight.add_(update)
+            weight.addmm_(mat1, mat2)
+    return dispatched == [add_op, addmm_op]
+
+
 @pytest.mark.parametrize("architecture", ["gfx1200", "gfx1201"])
 @pytest.mark.parametrize("platform", ["linux", "win32", "darwin"])
 def test_amd_selection_and_independent_auxiliary_support(monkeypatch, architecture, platform):
@@ -47,7 +75,7 @@ def test_amd_selection_and_independent_auxiliary_support(monkeypatch, architectu
     value = SimpleNamespace(device=torch.device("cuda"), shape=(2, 256), numel=lambda: 512)
     supported = platform in ("linux", "win32")
     assert (int8_dispatch.select_linear_backend(value) is not None) is supported
-    assert int8_updates._use_triton(value)
+    assert _routes_updates_to_triton()
 
 
 @pytest.mark.parametrize(
@@ -75,25 +103,31 @@ def test_amd_unvalidated_arch_rejects_linear_and_preparation(monkeypatch):
     assert int8_dispatch.select_linear_backend(value) is None
     with pytest.raises(ValueError, match="optimized linear is unavailable"):
         int8_dispatch.require_linear_backend(value)
-    assert int8_updates._use_triton(value)
+    assert _routes_updates_to_triton()
 
 
 @pytest.mark.parametrize("width", [256, 2048, 4096, 5376, 8192, 9216, 12288, 16384, 32768, 49152])
 def test_rdna4_preparation_policy(width):
+    expected_fused_warps = {
+        256: 1,
+        2048: 8,
+        4096: 16,
+        5376: 8,
+        8192: 16,
+        9216: 16,
+        12288: 16,
+        16384: 16,
+        32768: 16,
+        49152: 4,
+    }[width]
     plan = amd_backend.select_execution_plan(AcceleratorTarget("hip", "gfx1201"), in_features=width)
-    chunks = fused_preparation_chunks(width)
     assert plan.fuse_rotation_quantization is (width <= 32768)
+    assert plan.fused_num_warps == expected_fused_warps
     if width <= 32768:
-        assert chunks is not None
-        chunk_count, chunk_size = chunks
+        chunk_size = plan.fused_num_warps * 256
+        chunk_count = (width + chunk_size - 1) // chunk_size
         assert 1 <= chunk_count <= 8
         assert 256 <= chunk_size <= 4096
-        assert (chunk_size & (chunk_size - 1)) == 0
-        assert chunk_count * chunk_size >= width
-        assert (chunk_count - 1) * chunk_size < width
-        assert plan.fused_num_warps == chunk_size // 256
-    else:
-        assert chunks is None
     assert 1 <= plan.fused_num_warps <= 16
     assert (plan.fused_num_warps & (plan.fused_num_warps - 1)) == 0
     assert plan.gemm_block_m > 0

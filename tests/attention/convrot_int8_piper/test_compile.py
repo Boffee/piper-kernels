@@ -1,12 +1,10 @@
 """Offline compilation checks for dense ConvRot INT8 Piper projection kernels."""
 
 import sys
-from unittest.mock import MagicMock
 
 import pytest
 import torch
 import triton
-from _accelerators import mock_rocm_target
 from _compile_resources import (
     REQUIRES_LINUX_HIP,
     assert_amdgcn_clean,
@@ -21,23 +19,17 @@ from triton.compiler import ASTSource
 from triton.experimental.gluon import language as gl
 from triton.experimental.gluon._runtime import GluonASTSource
 
-from piper_kernels._triton.amd_compiler_workarounds import LDS_ONLY_FENCE_ATTRS
-from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.attention._projected.convrot.int8_piper import (
-    _launch,
-    validation,
+from piper_kernels._triton.amd_compiler_workarounds import (
+    LDS_ONLY_FENCE_ATTRS,
+    lds_only_fence_options,
 )
+from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels.attention._projected.convrot.int8_piper import kernels
 from piper_kernels.attention._projected.convrot.int8_piper._amd import backend as amd_backend
 from piper_kernels.attention._projected.convrot.int8_piper._amd import kernels as amd_kernels
 from piper_kernels.attention._projected.convrot.int8_piper._amd import launch as amd_launch
 from piper_kernels.attention._projected.convrot.int8_piper._nvidia import kernels as nv_kernels
-from piper_kernels.attention._projected.convrot.int8_piper.contracts import (
-    DenseKeyOperands,
-    DenseProjectionInputs,
-    DenseValueOperands,
-)
-
-from .test_query import _launch_query_projection, _operands
+from piper_kernels.attention._projected.convrot.int8_piper.contracts import DenseProjectionInputs
 
 _GFX1201_TARGET = AcceleratorTarget("hip", "gfx1201")
 
@@ -95,55 +87,82 @@ _SM120_TMA_COMPILE_CASES = [
 ]
 
 
-def _compile_rdna4_launch(function, call, arch):
-    arguments = dict(zip(function.arg_names, call.args, strict=False))
-    arguments.update(
-        {name: item for name, item in call.kwargs.items() if name in function.arg_names}
-    )
-    constants, signature = {}, {}
-    types = {torch.int8: "*i8", torch.float32: "*fp32", torch.bfloat16: "*bf16"}
+def _compile_rdna4_triton_kernel(
+    function,
+    *,
+    constants,
+    options,
+    arch="gfx1201",
+    none_ptrs=(),
+):
+    resolved_constants, signature = {}, {}
     for parameter in function.params:
-        argument = arguments[parameter.name]
+        name = parameter.name
         if parameter.is_constexpr:
-            constants[parameter.name] = argument
-        elif argument is None:
-            constants[parameter.name] = None
-            signature[parameter.name] = "constexpr"
+            resolved_constants[name] = constants[name]
+        elif name in none_ptrs:
+            resolved_constants[name] = None
+            signature[name] = "constexpr"
+        elif name.endswith("_ptr"):
+            signature[name] = _GLUON_POINTER_TYPES.get(name, "*fp32")
         else:
-            signature[parameter.name] = (
-                types[argument.dtype] if isinstance(argument, torch.Tensor) else "i32"
-            )
-    compiled = triton.compile(
-        ASTSource(function, signature, constexprs=constants),
+            signature[name] = "i32"
+    return triton.compile(
+        ASTSource(function, signature, constexprs=resolved_constants),
         target=hip_target(arch),
-        options={
-            name: call.kwargs[name]
-            for name in ("num_warps", "num_stages", "llvm_fn_attrs")
-            if name in call.kwargs
-        },
+        options=options,
     )
-    return compiled
 
 
 @REQUIRES_LINUX_HIP
 @pytest.mark.parametrize("head_dim", [64, 128])
 @pytest.mark.parametrize("affine", [False, True])
-def test_production_query_launches_compile_for_rdna4(monkeypatch, head_dim, affine):
-    function = _launch.int8_piper_project_query_kernel
-    kernel = MagicMock()
-    monkeypatch.setattr(_launch, "int8_piper_project_query_kernel", kernel)
-    mock_rocm_target(monkeypatch, "gfx1201")
-    with FakeTensorMode():
-        operands = _operands("cuda:0", sequence=193, head_dim=head_dim, affine=affine)
-        bias = torch.empty(3 * head_dim, device="cuda:0", dtype=torch.bfloat16) if affine else None
-        _launch_query_projection(
-            *operands, 1e-6, head_dim**-0.5, bias, head_dim=head_dim, qk_quantization="per_warp"
+def test_production_query_launches_compile_for_rdna4(head_dim, affine):
+    input_features, heads, rotary_dim = 272, 3, head_dim * 3 // 4
+    plan = amd_backend.BACKEND.plan_projection(
+        _GFX1201_TARGET,
+        DenseProjectionInputs(
+            operation="query",
+            head_dim=head_dim,
+            input_features=input_features,
+            heads=heads,
+            rotary_dim=rotary_dim,
+            operands_aligned=False,
+            per_thread_scales=False,
+        ),
+    )
+    assert plan.kernel == "triton"
+    launches = plan.to_execution_plan().iter_row_block_launches(
+        2, 193, input_features, heads, block_m=64
+    )
+    assert [grid for grid, *_ in launches] == [(3, 3, 2), (1, 3, 2)]
+    none_ptrs = () if affine else ("norm_weight_ptr", "bias_ptr")
+    options = {
+        "num_warps": plan.num_warps,
+        "num_stages": plan.num_stages,
+        **lds_only_fence_options(plan.lds_only_fences),
+    }
+    for _grid, _offset, aligned_rows, aligned_projection in launches:
+        compiled = _compile_rdna4_triton_kernel(
+            kernels.int8_piper_project_query_kernel,
+            constants={
+                "input_features": input_features,
+                "heads": heads,
+                "head_dim": head_dim,
+                "rotary_dim": rotary_dim,
+                "norm_epsilon": 1e-6,
+                "softmax_scale": head_dim**-0.5,
+                "heads_per_program": plan.heads_per_program,
+                "block_k": plan.block_k,
+                "group_m": plan.group_m,
+                "round_rsqrt_to_nearest": plan.round_rsqrt_to_nearest,
+                "aligned_projection": aligned_projection,
+                "mask_ragged_tail": not aligned_rows,
+                "per_thread_scales": False,
+            },
+            options=options,
+            none_ptrs=none_ptrs,
         )
-    calls = kernel.__getitem__.return_value.call_args_list
-    assert len(calls) == 2
-    assert [call.args[0] for call in kernel.__getitem__.call_args_list] == [(3, 3, 2), (1, 3, 2)]
-    for call in calls:
-        compiled = _compile_rdna4_launch(function, call, "gfx1201")
         assert "v_wmma_i32_16x16x16_iu8" in compiled.asm["amdgcn"]
         assert compiled.metadata.shared <= 65536
         assert "arith.truncf" not in compiled.asm["ttgir"]
@@ -153,80 +172,97 @@ def test_production_query_launches_compile_for_rdna4(monkeypatch, head_dim, affi
 @REQUIRES_LINUX_HIP
 @pytest.mark.parametrize("head_dim", [64, 128])
 @pytest.mark.parametrize("operation", ["key", "value"])
-def test_context_launches_compile_for_rdna4(monkeypatch, head_dim, operation):
-    function = (
-        _launch.int8_piper_project_key_kernel
-        if operation == "key"
-        else _launch.int8_piper_project_value_kernel
+def test_context_launches_compile_for_rdna4(head_dim, operation):
+    input_features, heads, rotary_dim = 272, 3, head_dim * 3 // 4
+    plan = amd_backend.BACKEND.plan_projection(
+        _GFX1201_TARGET,
+        DenseProjectionInputs(
+            operation=operation,
+            head_dim=head_dim,
+            input_features=input_features,
+            heads=heads,
+            rotary_dim=0 if operation == "value" else rotary_dim,
+            operands_aligned=False,
+        ),
     )
-    kernel = MagicMock()
-    monkeypatch.setattr(_launch, function.__name__, kernel)
-    mock_rocm_target(monkeypatch, "gfx1201")
-    with FakeTensorMode():
-        operands = _operands("cuda:0", sequence=193, head_dim=head_dim)
-        bias = torch.empty(3 * head_dim, device="cuda:0", dtype=torch.bfloat16)
-        if operation == "key":
-            monkeypatch.setattr(
-                _launch._piper_dispatch,
-                "prepare_chunk_centered_key",
-                lambda *args, **kwargs: validation.allocate_key_outputs(
-                    operands[0], (2, 193, 3, head_dim), "per_warp"
-                ),
+    assert plan.kernel == "triton"
+    execution_plan = plan.to_execution_plan()
+    options = {
+        "num_warps": plan.num_warps,
+        "num_stages": plan.num_stages,
+        **lds_only_fence_options(plan.lds_only_fences),
+    }
+    if operation == "key":
+        launches = execution_plan.iter_row_block_launches(2, 193, input_features, heads)
+        assert len(launches) == 2
+        for _grid, _offset, aligned_rows, aligned_projection in launches:
+            compiled = _compile_rdna4_triton_kernel(
+                kernels.int8_piper_project_key_kernel,
+                constants={
+                    "input_features": input_features,
+                    "heads": heads,
+                    "heads_per_program": plan.heads_per_program,
+                    "head_dim": head_dim,
+                    "rotary_dim": rotary_dim,
+                    "norm_epsilon": 1e-6,
+                    "aligned_projection": aligned_projection,
+                    "mask_ragged_tail": not aligned_rows,
+                    "block_m": plan.block_m,
+                    "block_n": head_dim * plan.heads_per_program,
+                    "block_k": plan.block_k,
+                    "round_rsqrt_to_nearest": plan.round_rsqrt_to_nearest,
+                    "group_m": plan.group_m,
+                },
+                options=options,
             )
-            amd_backend.BACKEND.project_key(
-                DenseKeyOperands(
-                    input_qdata=operands[0],
-                    input_scale=operands[1],
-                    weight_qdata=operands[2],
-                    weight_scale=operands[3],
-                    norm_weight=operands[4],
-                    cos=operands[5],
-                    sin=operands[6],
-                    norm_epsilon=1e-6,
-                    out=validation.allocate_key_outputs(
-                        operands[0], (2, 193, 3, head_dim), "per_warp"
-                    ),
-                    bias=bias,
-                )
+            assert "v_wmma_i32_16x16x16_iu8" in compiled.asm["amdgcn"]
+            assert compiled.metadata.shared <= 65536
+            assert "arith.truncf" in compiled.asm["ttgir"]
+            assert_lds_only_fences(compiled.asm["amdgcn"])
+    else:
+        compiled_chunk = _compile_rdna4_triton_kernel(
+            kernels.int8_piper_chunk_dequantized_input_mean_kernel,
+            constants={"input_features": input_features, "block_k": 128},
+            options={"num_warps": 4},
+        )
+        assert compiled_chunk.metadata.shared <= 65536
+        assert "arith.truncf" not in compiled_chunk.asm["ttgir"]
+        compiled_mean = _compile_rdna4_triton_kernel(
+            kernels.int8_piper_project_prepared_chunk_means_kernel,
+            constants={
+                "input_features": input_features,
+                "output_features": heads * head_dim,
+                "heads": heads,
+                "head_dim": head_dim,
+                "block_n": plan.resolve_value_mean_block_n(head_dim),
+                "block_k": plan.block_k,
+            },
+            options={"num_warps": 4},
+        )
+        assert compiled_mean.metadata.shared <= 65536
+        assert "arith.truncf" not in compiled_mean.asm["ttgir"]
+
+        launches = execution_plan.iter_row_block_launches(2, 193, input_features, heads, block_m=64)
+        assert len(launches) == 2
+        for aligned_projection in dict.fromkeys(launch[3] for launch in launches):
+            compiled = _compile_rdna4_triton_kernel(
+                kernels.int8_piper_project_value_kernel,
+                constants={
+                    "input_features": input_features,
+                    "heads": heads,
+                    "head_dim": head_dim,
+                    "heads_per_program": plan.heads_per_program,
+                    "block_k": plan.block_k,
+                    "group_m": plan.group_m,
+                    "packed_amd": plan.packed_value,
+                    "aligned_projection": aligned_projection,
+                },
+                options=options,
             )
-        else:
-            chunk_function = _launch.int8_piper_chunk_dequantized_input_mean_kernel
-            mean_function = _launch.int8_piper_project_prepared_chunk_means_kernel
-            chunk_mean_kernel = MagicMock()
-            project_mean_kernel = MagicMock()
-            monkeypatch.setattr(
-                _launch, "int8_piper_chunk_dequantized_input_mean_kernel", chunk_mean_kernel
-            )
-            monkeypatch.setattr(
-                _launch, "int8_piper_project_prepared_chunk_means_kernel", project_mean_kernel
-            )
-            amd_backend.BACKEND.project_value(
-                DenseValueOperands(
-                    input_qdata=operands[0],
-                    input_scale=operands[1],
-                    weight_qdata=operands[2],
-                    weight_scale=operands[3],
-                    is_causal=False,
-                    out=validation.allocate_value_outputs(operands[0], (2, 193, 3, head_dim)),
-                    bias=bias,
-                )
-            )
-            chunk_call = chunk_mean_kernel.__getitem__.return_value.call_args
-            compiled_chunk = _compile_rdna4_launch(chunk_function, chunk_call, "gfx1201")
-            assert compiled_chunk.metadata.shared <= 65536
-            assert "arith.truncf" not in compiled_chunk.asm["ttgir"]
-            mean_call = project_mean_kernel.__getitem__.return_value.call_args
-            compiled_mean = _compile_rdna4_launch(mean_function, mean_call, "gfx1201")
-            assert compiled_mean.metadata.shared <= 65536
-            assert "arith.truncf" not in compiled_mean.asm["ttgir"]
-    calls = kernel.__getitem__.return_value.call_args_list
-    assert len(calls) == 2
-    for call in calls:
-        compiled = _compile_rdna4_launch(function, call, "gfx1201")
-        assert "v_wmma_i32_16x16x16_iu8" in compiled.asm["amdgcn"]
-        assert compiled.metadata.shared <= 65536
-        assert ("arith.truncf" in compiled.asm["ttgir"]) is (operation == "key")
-        assert_lds_only_fences(compiled.asm["amdgcn"])
+            assert "v_wmma_i32_16x16x16_iu8" in compiled.asm["amdgcn"]
+            assert compiled.metadata.shared <= 65536
+            assert "arith.truncf" not in compiled.asm["ttgir"]
+            assert_lds_only_fences(compiled.asm["amdgcn"])
 
 
 def _amd_plan_for(

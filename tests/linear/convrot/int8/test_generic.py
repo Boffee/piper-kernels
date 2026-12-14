@@ -1,7 +1,5 @@
 """Shared INT8 preparation, static-input scaling, and weight-update contracts."""
 
-from types import SimpleNamespace
-
 import pytest
 import torch
 from _accelerators import (
@@ -14,6 +12,8 @@ from _accelerators import (
 )
 from _oracles import apply_activation, dynamic_quantize_rows, rotate_groups
 from _triton_inspection import capture_triton_launches
+from torch._subclasses.fake_tensor import FakeTensorMode
+from torch.utils._python_dispatch import TorchDispatchMode
 
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.ops._linear.convrot.int8 import (
@@ -22,7 +22,6 @@ from piper_kernels.ops._linear.convrot.int8 import (
     reference,
 )
 from piper_kernels.weights import ConvRotInt8Tensor
-from piper_kernels.weights._convrot.int8 import _update as int8_updates
 
 _DEVICES = [
     pytest.param(
@@ -47,11 +46,43 @@ _LINEAR_DEVICES = [
 ]
 
 
-@pytest.mark.parametrize("device", ["cuda", "xpu", "mps", "privateuseone"])
+@pytest.mark.parametrize("device", ["cuda", "cpu", "xpu", "mps"])
 def test_generic_update_selection_does_not_query_architecture(monkeypatch, device):
-    value = SimpleNamespace(device=torch.device(device), shape=(2, 256), numel=lambda: 512)
     forbid_device_probes(monkeypatch, "architecture queried")
-    assert int8_updates._use_triton(value)
+    add_op = torch.ops.piper_kernels.convrot_int8_add_.default
+    addmm_op = torch.ops.piper_kernels.convrot_int8_addmm_.default
+
+    class RecordUpdateOps(TorchDispatchMode):
+        def __init__(self) -> None:
+            self.dispatched: list[object] = []
+
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            if func in (add_op, addmm_op):
+                self.dispatched.append(func)
+            return func(*args, **(kwargs or {}))
+
+    with FakeTensorMode():
+        for width in (256, 16640) if device == "cuda" else (256,):
+            weight = ConvRotInt8Tensor.from_quantized(
+                torch.empty(2, width, dtype=torch.int8, device=device),
+                torch.ones(2, 1, dtype=torch.float32, device=device),
+                group_size=64,
+                logical_dtype=torch.bfloat16,
+            )
+            update = torch.empty(2, width, dtype=torch.bfloat16, device=device)
+            mat1 = torch.empty(2, 4, dtype=torch.bfloat16, device=device)
+            mat2 = torch.empty(4, width, dtype=torch.bfloat16, device=device)
+            if device == "cuda":
+                with RecordUpdateOps() as recorder:
+                    weight.add_(update)
+                    weight.addmm_(mat1, mat2)
+                expected = [add_op, addmm_op] if width <= 16384 else []
+                assert recorder.dispatched == expected
+            else:
+                with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
+                    weight.add_(update)
+                with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
+                    weight.addmm_(mat1, mat2)
 
 
 @pytest.mark.gpu
