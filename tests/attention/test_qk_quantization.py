@@ -4,7 +4,7 @@ import pytest
 import torch
 
 from piper_kernels.attention._kernels.qk_quantization.int8.sage import (
-    triton as triton_qk_quantization,
+    dispatch as triton_qk_quantization,
 )
 from piper_kernels.attention._kernels.qk_quantization.int8.sage.reference import (
     encode_residual_int8,

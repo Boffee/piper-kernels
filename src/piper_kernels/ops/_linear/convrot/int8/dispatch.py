@@ -24,8 +24,8 @@ from piper_kernels._residual import ResidualAdd
 from piper_kernels._residual import apply_residual_add_triton as apply_residual_add
 from piper_kernels._triton.targets import AcceleratorTarget, device_sm_count
 from piper_kernels.ops._linear.validation import group_multi_projection_chunks
-from piper_kernels.weights._convrot import triton as _convrot_triton
-from piper_kernels.weights._convrot.int8 import triton as _convrot_int8_triton
+from piper_kernels.weights._convrot import dispatch as _convrot_dispatch
+from piper_kernels.weights._convrot.int8 import dispatch as _convrot_int8_dispatch
 
 from ._amd.tuning import resolve_arch_tuning as _resolve_amd_tuning
 from ._nvidia.tuning import resolve_arch_tuning as _resolve_nvidia_tuning
@@ -287,7 +287,7 @@ class LinearBackend:
         self,
         vendor: Int8LinearBackend,
         *,
-        prep_kernels: _PreparationKernels = _convrot_int8_triton,
+        prep_kernels: _PreparationKernels = _convrot_int8_dispatch,
     ) -> None:
         self.vendor = vendor
         self._prep_kernels = prep_kernels
@@ -378,7 +378,7 @@ class LinearBackend:
                 device=transformed_input.device,
                 dtype=torch.float32,
             )
-            _convrot_triton.rotate_input(
+            _convrot_dispatch.rotate_input(
                 transformed_input,
                 rotated,
                 group_size,

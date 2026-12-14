@@ -39,15 +39,15 @@ from piper_kernels.weights._dispatch import (
 )
 from piper_kernels.weights._matmul import register_matrix_ops
 from piper_kernels.weights._views import register_view_ops
+from piper_kernels.weights.trellis._decode.dispatch import (
+    decode_slots_int8_out,
+    decode_variable_rows_int8_out,
+)
 from piper_kernels.weights.trellis._encode import encode_hp_trellis
 from piper_kernels.weights.trellis._hessian import TrellisHessian
 from piper_kernels.weights.trellis._layout import TrellisLayout, stored_bytes_bounds
 from piper_kernels.weights.trellis._reference import (
     decode_variable_rows_reference,
-)
-from piper_kernels.weights.trellis._triton import (
-    decode_slots_int8_out,
-    decode_variable_rows_int8_out,
 )
 
 from ._structural import concat_trellis_rows, plan_concat_trellis_rows, shard_trellis_weight

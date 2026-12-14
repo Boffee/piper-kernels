@@ -21,12 +21,12 @@ from piper_kernels.attention._kernels.piper._amd.fragments import (
     softmax_fragment,
     split_columns,
 )
-from piper_kernels.attention._kernels.piper.gluon import (
+from piper_kernels.attention._kernels.piper.kernels import (
     fold_attention_sink_log2,
     load_tile_column,
     store_tile_column,
 )
-from piper_kernels.attention._kernels.sparse_piper.gluon import tile_offset
+from piper_kernels.attention._kernels.sparse_piper.kernels import tile_offset
 
 from ...kernels import ATTENTION_DO_NOT_SPECIALIZE
 

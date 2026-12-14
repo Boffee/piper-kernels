@@ -11,9 +11,9 @@ import triton.language as tl
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
-from piper_kernels._input_activations.gluon import (
+from piper_kernels._input_activations.kernels import (
+    gluon_swiglu,
     round_logical_dtype,
-    swiglu,
 )
 from piper_kernels._triton._amd.gluon_wave32 import fence_i32, gluon_wave32_basis, load_xq_smem_m
 from piper_kernels.weights.trellis._amd.b64 import (
@@ -939,7 +939,7 @@ def moe_trellis_int8_dot4_up_swiglu_amd_kernel(
 
     up_val = v0 if up_first else v1
     gate_val = v1 if up_first else v0
-    act = swiglu(
+    act = gluon_swiglu(
         up_val, gate_val, gate_bound, up_bound, gate_alpha, up_bias, is_clamped, has_affine
     )
     gl.store(

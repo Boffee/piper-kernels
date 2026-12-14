@@ -42,7 +42,7 @@ from piper_kernels.attention._kernels.piper._amd.fragments import (
     rescale_numerator,
     scalar_fma,
 )
-from piper_kernels.attention._kernels.piper.gluon import (
+from piper_kernels.attention._kernels.piper.kernels import (
     advance_tile_max,
     advance_tile_max_safe,
     fold_attention_sink_log2,

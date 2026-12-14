@@ -1,45 +1,18 @@
-"""Triton kernels for Sage-style INT8 Q/K quantization."""
+"""Pure Triton kernels and JIT helpers for Sage-style INT8 Q/K quantization."""
 
-# Triton's JIT launcher accepts compile-time options not represented in its
-# Python call signature.
-# pyright: reportCallIssue=false
-
-from dataclasses import dataclass
-
-import torch
 import triton
 import triton.language as tl
 
 from piper_kernels._triton.primitives import round_to_int8
-from piper_kernels._triton.runtime import device_context
-from piper_kernels.attention._kernels._grid import select_block_grid
-from piper_kernels.attention._kernels.piper.triton import piper_int8_scale
+from piper_kernels.attention._kernels.piper.kernels import piper_int8_scale
 
 from ._rotation import SIGNED_HADAMARD_MASK
 
 _LOG2_E = tl.constexpr(1.4426950408889634)
-_QUERY_BLOCK = 32
-_KEY_BLOCK = 64
 _SIGNED_HADAMARD_WORD_0 = tl.constexpr(SIGNED_HADAMARD_MASK[0])
 _SIGNED_HADAMARD_WORD_1 = tl.constexpr(SIGNED_HADAMARD_MASK[1])
 _SIGNED_HADAMARD_WORD_2 = tl.constexpr(SIGNED_HADAMARD_MASK[2])
 _SIGNED_HADAMARD_WORD_3 = tl.constexpr(SIGNED_HADAMARD_MASK[3])
-
-
-@dataclass(frozen=True, slots=True)
-class PreparedInt8QueryKey:
-    """Attention-independent Sage-style INT8 Q/K operands.
-
-    ``query_scale`` includes the attention softmax scale and the conversion
-    from natural exponentials to the base-2 recurrence used by the attention
-    kernels. ``key`` is centered globally (by ``key_mean``) or per tile/chunk
-    before the signed Hadamard transform and quantization.
-    """
-
-    query: torch.Tensor
-    key: torch.Tensor
-    query_scale: torch.Tensor
-    key_scale: torch.Tensor
 
 
 @triton.jit
@@ -496,143 +469,12 @@ def sage_quantize_key_tile_centered_per_block_kernel(
     )
 
 
-def prepare_tile_centered_key(
-    key: torch.Tensor,
-    *,
-    storage_key_length: int,
-    block_lengths: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Quantize K with per-K64 tile centering and emit 2-term rotated midpoints."""
-    batch, heads, key_length, head_dim = key.shape
-    if storage_key_length < key_length:
-        raise ValueError("K storage length cannot be smaller than the logical key length")
-    tile_count = int(triton.cdiv(storage_key_length, _KEY_BLOCK))
-    key_int8 = torch.empty(
-        (batch, heads, storage_key_length, head_dim),
-        device=key.device,
-        dtype=torch.int8,
-    )
-    key_scale = torch.empty((batch, heads, tile_count), device=key.device, dtype=torch.float32)
-    key_center = torch.empty(
-        (batch, heads, tile_count, 2, head_dim),
-        device=key.device,
-        dtype=torch.int8,
-    )
-    key_center_scale = torch.empty(
-        (batch, heads, tile_count, 2),
-        device=key.device,
-        dtype=torch.float32,
-    )
-    lengths_or_placeholder = block_lengths if block_lengths is not None else key_scale
-    grid, heads_inner = select_block_grid(key, tile_count)
-    with device_context(key.device):
-        sage_quantize_key_tile_centered_per_block_kernel[grid](
-            key,
-            key_int8,
-            key_scale,
-            key_center,
-            key_center_scale,
-            lengths_or_placeholder,
-            key_length,
-            storage_key_length,
-            tile_count,
-            key.stride(0),
-            key.stride(1),
-            key.stride(2),
-            key_int8.stride(0),
-            key_int8.stride(1),
-            key_int8.stride(2),
-            key_scale.stride(0),
-            key_scale.stride(1),
-            heads,
-            heads_inner,
-            mask_block_lengths=block_lengths is not None,
-            head_dim=head_dim,
-            block_n=_KEY_BLOCK,
-            num_warps=2 if head_dim == 128 else 1,
-        )
-    return key_int8, key_scale, key_center, key_center_scale
-
-
-def prepare_query(
-    query: torch.Tensor,
-    softmax_scale: float,
-    *,
-    grouped: bool,
-    storage_query_length: int | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Allocate and quantize Q with the selected SageAttention granularity.
-
-    ``storage_query_length`` may pad the INT8 destination beyond the logical
-    input length. Padded rows and scale groups are zero so an aligned attention
-    launch cannot let padding change real-row quantization.
-    """
-    batch, heads, query_length, head_dim = query.shape
-    storage_length = query_length if storage_query_length is None else storage_query_length
-    if storage_length < query_length:
-        raise ValueError("Q storage length cannot be smaller than the logical query length")
-    query_int8 = torch.empty(
-        (batch, heads, storage_length, head_dim),
-        device=query.device,
-        dtype=torch.int8,
-    )
-    if storage_length != query_length:
-        query_int8[:, :, query_length:].zero_()
-    with device_context(query.device):
-        if grouped:
-            logical_scale_groups = int(triton.cdiv(query_length, _QUERY_BLOCK))
-            storage_scale_groups = int(triton.cdiv(storage_length, _QUERY_BLOCK))
-            query_scale = torch.empty(
-                (batch, heads, storage_scale_groups),
-                device=query.device,
-                dtype=torch.float32,
-            )
-            if storage_scale_groups != logical_scale_groups:
-                query_scale[:, :, logical_scale_groups:].zero_()
-            grid, heads_inner = select_block_grid(query, logical_scale_groups)
-            sage_quantize_query_per_warp_kernel[grid](
-                query,
-                query_int8,
-                query_scale,
-                query_length,
-                softmax_scale,
-                query.stride(0),
-                query.stride(1),
-                query.stride(2),
-                query_int8.stride(0),
-                query_int8.stride(1),
-                query_int8.stride(2),
-                query_scale.stride(0),
-                query_scale.stride(1),
-                heads_inner,
-                head_dim=head_dim,
-                num_warps=4,
-            )
-        else:
-            query_scale = torch.empty(
-                (batch, heads, storage_length),
-                device=query.device,
-                dtype=torch.float32,
-            )
-            if storage_length != query_length:
-                query_scale[:, :, query_length:].zero_()
-            sage_quantize_query_per_thread_kernel[
-                (triton.cdiv(query_length, _QUERY_BLOCK) * 8, heads, batch)
-            ](
-                query,
-                query_int8,
-                query_scale,
-                query_length,
-                softmax_scale,
-                query.stride(0),
-                query.stride(1),
-                query.stride(2),
-                query_int8.stride(0),
-                query_int8.stride(1),
-                query_int8.stride(2),
-                query_scale.stride(0),
-                query_scale.stride(1),
-                head_dim=head_dim,
-                num_warps=4,
-            )
-        return query_int8, query_scale
+__all__ = [
+    "quantize_query_per_thread_tile",
+    "quantize_query_tile",
+    "quantize_tile_centered_key_tile",
+    "rotate_signed_hadamard_heads",
+    "sage_quantize_key_tile_centered_per_block_kernel",
+    "sage_quantize_query_per_thread_kernel",
+    "sage_quantize_query_per_warp_kernel",
+]

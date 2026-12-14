@@ -159,11 +159,14 @@ PACKAGE_ARCHETYPES: dict[str, tuple[str, frozenset[str]]] = {
     "attention/_projected/convrot/_amd": ("shared_vendor_toolbox", frozenset()),
     "attention/_projected/convrot/_nvidia": ("shared_vendor_toolbox", frozenset()),
     "weights/_convrot": ("weight_format", frozenset({"int8", "trellis"})),
-    "weights/_convrot/int8": ("weight_format", frozenset({"_nvidia"})),
+    "weights/_convrot/int8": ("weight_format", frozenset({"_nvidia", "kernels"})),
     "weights/_convrot/int8/_nvidia": ("weight_vendor_toolbox", frozenset()),
+    "weights/_convrot/int8/kernels": ("weight_format", frozenset()),
     "weights/_convrot/trellis": ("weight_format", frozenset()),
-    "weights/trellis": ("weight_format", frozenset({"_amd", "_nvidia"})),
+    "weights/trellis": ("weight_format", frozenset({"_amd", "_decode", "_encoder", "_nvidia"})),
     "weights/trellis/_amd": ("weight_vendor_toolbox", frozenset()),
+    "weights/trellis/_decode": ("weight_format", frozenset()),
+    "weights/trellis/_encoder": ("weight_format", frozenset()),
     "weights/trellis/_nvidia": ("weight_vendor_toolbox", frozenset()),
 }
 _ROOT_EXACT_FILES: frozenset[str] = frozenset(

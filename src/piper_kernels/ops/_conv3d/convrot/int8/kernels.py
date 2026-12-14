@@ -21,8 +21,8 @@ from __future__ import annotations
 import triton
 import triton.language as tl
 
-from piper_kernels.weights._convrot import triton as rotation_backend
-from piper_kernels.weights._convrot.int8 import triton as int8_kernels
+from piper_kernels.weights._convrot.int8.kernels import quantize_int8
+from piper_kernels.weights._convrot.kernels import rotate_hadamard_groups
 
 GROUP_NORM_STATS_BLOCK = 4096
 
@@ -83,14 +83,14 @@ def conv3d_int8_prepare_channelwise_kernel(
         values = (values - mean) * rstd * affine_weight[None, :] + affine_bias[None, :]
         values = values * tl.sigmoid(values)
     values = tl.reshape(values, (block_m * channels,))
-    values = rotation_backend.rotate_hadamard_groups(
+    values = rotate_hadamard_groups(
         values,
         block_m * channels,
         group_size,
     )
     values = tl.reshape(values, (block_m, channels))
     values = values * (group_size**-0.5)
-    quantized = int8_kernels._quantize_int8(values, tl.load(input_scale))
+    quantized = quantize_int8(values, tl.load(input_scale))
     tl.store(
         output_ptr + token_offsets[:, None].to(tl.int64) * channels + channel_offsets[None, :],
         quantized,

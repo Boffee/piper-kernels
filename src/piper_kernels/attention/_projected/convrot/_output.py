@@ -7,7 +7,7 @@ import torch
 from piper_kernels._residual import ResidualAdd
 from piper_kernels.ops._linear.convrot.int8.dispatch import LinearBackend
 from piper_kernels.ops._linear.validation import validate_bias_dtype
-from piper_kernels.weights._convrot.int8 import triton as convrot_int8_triton
+from piper_kernels.weights._convrot.int8 import dispatch as convrot_int8_dispatch
 from piper_kernels.weights._convrot.int8._quantization import validate_storage
 
 from .._pipeline import ChunkProjector
@@ -110,7 +110,7 @@ def prepare_chunk_projector(
                     attn_gate[batch_index, start : start + rows],
                     head_dim=chunk_b.shape[2],
                 )
-                convrot_int8_triton.rms_norm_rotate_quantize_input(
+                convrot_int8_dispatch.rms_norm_rotate_quantize_input(
                     chunk_2d,
                     group_size,
                     has_rms_norm=False,

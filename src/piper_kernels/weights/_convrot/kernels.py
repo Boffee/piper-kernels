@@ -1,4 +1,4 @@
-"""ConvRot rotation in Triton and the row loaders that feed it.
+"""Pure Triton ConvRot Hadamard rotation kernels and activated row loaders.
 
 The portable contract is in ``_rotation``. ConvRot weight updates and
 activation preparation share these primitives.
@@ -9,17 +9,10 @@ activation preparation share these primitives.
 
 from __future__ import annotations
 
-import torch
 import triton
 import triton.language as tl
 
-from piper_kernels._input_activations.triton import gelu_tanh, swiglu
-from piper_kernels._triton.grid import (
-    supports_warp32_rotation,
-    warp32_launch_config,
-    warp32_num_warps,
-)
-from piper_kernels._triton.runtime import device_context
+from piper_kernels._input_activations.kernels import gelu_tanh, swiglu
 from piper_kernels._triton.warp32 import rotate_hadamard_warp32
 
 
@@ -171,35 +164,9 @@ def convrot_rotate_groups_kernel(
     tl.store(output_ptr + row_offset + group * group_size + offsets, values)
 
 
-def rotate_input(
-    input: torch.Tensor,  # noqa: A002 - match linear terminology
-    rotated: torch.Tensor,
-    group_size: int,
-    *,
-    num_warps: int,
-) -> None:
-    """Materialize a grouped ConvRot transform into caller-owned storage."""
-    rows, features = input.shape
-    groups_per_row = features // group_size
-    with device_context(input.device):
-        convrot_rotate_groups_kernel[(rows * groups_per_row,)](
-            input,
-            rotated,
-            features,
-            groups_per_row,
-            group_size=group_size,
-            inverse_sqrt_group=group_size**-0.5,
-            num_warps=num_warps,
-        )
-
-
 __all__ = [
     "convrot_rotate_groups_kernel",
     "load_activated_rotated_chunk",
     "rotate_hadamard_groups",
     "rotate_hadamard_stage",
-    "rotate_input",
-    "supports_warp32_rotation",
-    "warp32_launch_config",
-    "warp32_num_warps",
 ]

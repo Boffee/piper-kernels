@@ -12,7 +12,7 @@ import triton
 
 from piper_kernels._triton.mixed_int8 import install_uint8_int8_dot_hook
 from piper_kernels._triton.runtime import device_context
-from piper_kernels.attention._kernels.qk_quantization.int8.sage import triton as qk_quantization
+from piper_kernels.attention._kernels.qk_quantization.int8.sage import dispatch as qk_quantization
 
 from .._launch import prepare_chunk_centered_key, prepare_chunk_centered_value
 from ..contracts import (

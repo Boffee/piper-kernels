@@ -10,9 +10,9 @@ from __future__ import annotations
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
-from piper_kernels._input_activations.gluon import (
+from piper_kernels._input_activations.kernels import (
+    gluon_swiglu,
     round_logical_dtype,
-    swiglu,
 )
 from piper_kernels._triton.primitives import (
     gdc_launch_dependents,
@@ -543,7 +543,7 @@ def moe_trellis_dp4a_w8a8_up_swiglu_nvidia_kernel(
     first, second = gl.split(gl.reshape(val, [num_warps_cfg, 2]))
     up = first if up_first else second
     gate = second if up_first else first
-    act = swiglu(up, gate, gate_bound, up_bound, gate_alpha, up_bias, is_clamped, has_affine)
+    act = gluon_swiglu(up, gate, gate_bound, up_bound, gate_alpha, up_bias, is_clamped, has_affine)
 
     out_layout: gl.constexpr = gl.SliceLayout(
         1, gl.BlockedLayout([1, 1], [1, k_u32], [num_warps_cfg, 1], [1, 0])

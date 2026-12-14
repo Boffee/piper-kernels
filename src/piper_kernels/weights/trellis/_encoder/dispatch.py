@@ -1,4 +1,4 @@
-"""Coarse-to-fine Trellis v4 encoder: rotated FP32 rows to V=2 L=18 trellis blocks.
+"""Coarse-to-fine Trellis v4 encoder dispatch: rotated FP32 rows to V=2 L=18 trellis blocks.
 
 The encoder minimizes each block's squared weight error (data-free, no Hessian)
 against the format's exact fixed-point INT8 decode ``q = (n * m_b + 128) >> 8``
@@ -19,9 +19,8 @@ against the format's exact fixed-point INT8 decode ``q = (n * m_b + 128) >> 8``
    (``radius=8``) for the winning walk.
 """
 
-# Triton's JIT launcher and constexpr arguments are not fully represented by its
-# Python typing surface.
-# pyright: reportCallIssue=false, reportIndexIssue=false, reportArgumentType=false
+# Triton JIT kernel launches pass constexprs and num_warps outside Python signatures.
+# pyright: reportArgumentType=false, reportCallIssue=false
 
 from __future__ import annotations
 
@@ -30,14 +29,11 @@ from collections.abc import Callable
 
 import torch
 import triton
-import triton.language as tl
-from triton.language.extra import libdevice
 
 from piper_kernels._triton.runtime import device_context
 
-from ._layout import (
+from .._layout import (
     BLOCK_SCALE_MASK,
-    BLOCK_SCALE_ROUND,
     BLOCK_SCALE_SHIFT,
     CODE_DIVISOR,
     CODE_RECIPROCAL,
@@ -45,8 +41,13 @@ from ._layout import (
     VECTOR_DIM,
     TrellisLayout,
 )
-from ._nvidia import FP16_SCALE, run_viterbi
-from ._triton import _decode_code_numerator_pair_i32
+from .._nvidia import FP16_SCALE, run_viterbi
+from .kernels import (
+    trellis_encode_estimate_scales_kernel,
+    trellis_encode_pack_states_kernel,
+    trellis_encode_refit_scale_kernel,
+    trellis_encode_score_multipliers_kernel,
+)
 
 _MIN_SCALE = 1e-8
 _OVERLAP_WINDOW = 24
@@ -58,12 +59,6 @@ _MAX_CHUNK_WEIGHTS = 1 << 24
 _MAX_LDLQ_CHUNK_ROWS = 16384
 _MAX_LDLQ_CHUNK_WEIGHTS = 1 << 27
 _MAX_RATE_STREAMS = 11
-
-_MIN_SCALE_TL = tl.constexpr(_MIN_SCALE)
-_BLOCK_SCALE_MASK_TL = tl.constexpr(BLOCK_SCALE_MASK)
-_BLOCK_SCALE_ROUND_TL = tl.constexpr(BLOCK_SCALE_ROUND)
-_BLOCK_SCALE_SHIFT_TL = tl.constexpr(BLOCK_SCALE_SHIFT)
-_STATE_BITS_TL = tl.constexpr(STATE_BITS)
 _MAX_STD_Q = CODE_DIVISOR * (BLOCK_SCALE_MASK / float(1 << BLOCK_SCALE_SHIFT))
 
 
@@ -92,187 +87,6 @@ def _compute_scale_window(codes: torch.Tensor, radius: int) -> torch.Tensor:
     return (
         (codes.to(torch.int32).unsqueeze(-1) + offsets).clamp(1, BLOCK_SCALE_MASK).to(torch.uint8)
     )
-
-
-@triton.jit
-def trellis_encode_estimate_scales_kernel(
-    w_ptr,
-    out_scale_ptr,
-    out_cap_amax_ptr,
-    num_blocks,
-    blocks_per_row,
-    c_q_ptr,
-    block_size: tl.constexpr,
-) -> None:
-    """Per-block 17-point log-grid search of the 4-byte-sum Bennett + tail-clipping proxy."""
-    bid = tl.program_id(0)
-    if bid >= num_blocks:
-        return
-    c_q = tl.load(c_q_ptr + (bid // blocks_per_row)).to(tl.float32)
-    t = tl.arange(0, block_size)
-    w = tl.load(w_ptr + bid.to(tl.int64) * block_size + t).to(tl.float32)
-    w_abs = tl.abs(w)
-    amax = tl.max(w_abs, axis=0)
-    u_scale = tl.maximum(amax, _MIN_SCALE_TL)
-    u_abs = w_abs / u_scale
-    u_amax = amax / u_scale
-    u_rms = tl.sqrt(tl.sum(u_abs * u_abs, axis=0) / block_size)
-    u_floor = _MIN_SCALE_TL / u_scale
-    u_lo = tl.maximum(u_rms * 0.85, u_floor)
-    u_hi = tl.maximum(tl.maximum(u_rms * 1.35, u_amax / 2.7), u_lo)
-    step_mult = tl.exp(tl.log(u_hi / u_lo) * (1.0 / 16.0))
-
-    best_u = tl.maximum(u_rms * 1.05, u_lo)
-    best_e = tl.full((), float("inf"), tl.float32)
-    u = u_lo
-    for _ in range(17):
-        z = tl.minimum(u_abs / u, 3.05)
-        q_term = tl.sum(tl.exp(0.37 * z * z), axis=0)
-        clip = tl.maximum(u_abs - 3.05 * u, 0.0)
-        clip_term = tl.sum(clip * clip, axis=0)
-        e = 0.62 * c_q * (u * u) * q_term + clip_term
-        better = e < best_e
-        best_e = tl.where(better, e, best_e)
-        best_u = tl.where(better, u, best_u)
-        u = u * step_mult
-
-    best_s = tl.maximum(best_u * u_scale, _MIN_SCALE_TL)
-    tl.store(out_scale_ptr + bid, best_s)
-    tl.store(out_cap_amax_ptr + bid, tl.minimum(amax, 3.05 * best_s))
-
-
-@triton.jit
-def trellis_encode_score_multipliers_kernel(
-    w_ptr,
-    sc_ptr,
-    eff_s_ptr,
-    out_err_ptr,
-    num_blocks,
-    blocks_per_row,
-    c_q_ptr,
-    block_size: tl.constexpr,
-    num_mults: tl.constexpr,
-) -> None:
-    """Score all ``num_mults`` candidate row scales per block in registers."""
-    bid = tl.program_id(0)
-    if bid >= num_blocks:
-        return
-    row = bid // blocks_per_row
-    c_q = tl.load(c_q_ptr + row).to(tl.float32)
-    s0 = tl.load(sc_ptr + row.to(tl.int64) * num_mults).to(tl.float32)
-    t = tl.arange(0, block_size)
-    w = tl.load(w_ptr + bid.to(tl.int64) * block_size + t).to(tl.float32)
-    wn = w / s0
-    wn_abs = tl.abs(wn)
-    for m in range(num_mults):
-        sc = tl.load(sc_ptr + row.to(tl.int64) * num_mults + m)
-        eff_s = tl.load(eff_s_ptr + bid.to(tl.int64) * num_mults + m)
-        q = tl.minimum(tl.maximum(libdevice.nearbyint(w / sc), -126.0), 126.0)
-        sc_n = sc / s0
-        eff_n = eff_s / s0
-        d_i8 = wn - q * sc_n
-        i8_e = tl.sum(d_i8 * d_i8, axis=0)
-        z = tl.minimum(wn_abs / eff_n, 3.05)
-        q_term = tl.sum(tl.exp(0.37 * z * z), axis=0)
-        clip = tl.maximum(wn_abs - 3.05 * eff_n, 0.0)
-        clip_term = tl.sum(clip * clip, axis=0)
-        t_e = 0.62 * c_q * (eff_n * eff_n) * q_term + clip_term
-        tl.store(out_err_ptr + bid.to(tl.int64) * num_mults + m, i8_e + t_e)
-
-
-@triton.jit
-def trellis_encode_refit_scale_kernel(
-    w_ptr,
-    states_ptr,
-    p2_ptr,
-    base_codes_ptr,
-    out_codes_ptr,
-    w_orig_ptr,
-    delta_out_ptr,
-    num_blocks,
-    w_orig_row_stride,
-    num_steps: tl.constexpr,
-    radius: tl.constexpr,
-    write_delta: tl.constexpr = False,
-) -> None:
-    """Refit fixed-point ``m_b`` within ``±radius`` and optionally emit Block-LDLQ ``delta``."""
-    bid = tl.program_id(0)
-    if bid >= num_blocks:
-        return
-    bid64 = bid.to(tl.int64)
-    t = tl.arange(0, num_steps)
-    w_base = bid64 * (num_steps * 2)
-    w0 = tl.load(w_ptr + w_base + t * 2).to(tl.float32)
-    w1 = tl.load(w_ptr + w_base + t * 2 + 1).to(tl.float32)
-    st = tl.load(states_ptr + bid64 * num_steps + t).to(tl.uint32)
-    n0, n1 = _decode_code_numerator_pair_i32(st, use_dp4a=True)
-    p2 = tl.load(p2_ptr + bid).to(tl.float32)
-    w0_scaled = w0 / p2
-    w1_scaled = w1 / p2
-
-    base_mb = (tl.load(base_codes_ptr + bid).to(tl.int32)) & _BLOCK_SCALE_MASK_TL
-    best_err = tl.full((), float("inf"), tl.float32)
-    best_mb = base_mb
-    for c in tl.static_range(2 * radius + 1):  # pyright: ignore[reportGeneralTypeIssues]
-        mb = tl.minimum(tl.maximum(base_mb + (c - radius), 1), _BLOCK_SCALE_MASK_TL)
-        q0 = ((n0 * mb + _BLOCK_SCALE_ROUND_TL) >> _BLOCK_SCALE_SHIFT_TL).to(tl.float32)
-        q1 = ((n1 * mb + _BLOCK_SCALE_ROUND_TL) >> _BLOCK_SCALE_SHIFT_TL).to(tl.float32)
-        d0 = w0_scaled - q0
-        d1 = w1_scaled - q1
-        err = tl.sum(d0 * d0 + d1 * d1, axis=0)
-        better = err < best_err
-        best_err = tl.where(better, err, best_err)
-        best_mb = tl.where(better, mb, best_mb)
-    tl.store(out_codes_ptr + bid, best_mb.to(tl.uint8))
-
-    if write_delta:
-        q0 = ((n0 * best_mb + _BLOCK_SCALE_ROUND_TL) >> _BLOCK_SCALE_SHIFT_TL).to(tl.float32)
-        q1 = ((n1 * best_mb + _BLOCK_SCALE_ROUND_TL) >> _BLOCK_SCALE_SHIFT_TL).to(tl.float32)
-        orig_base = bid64 * w_orig_row_stride
-        wo0 = tl.load(w_orig_ptr + orig_base + t * 2).to(tl.float32)
-        wo1 = tl.load(w_orig_ptr + orig_base + t * 2 + 1).to(tl.float32)
-        tl.store(delta_out_ptr + w_base + t * 2, wo0 - q0 * p2)
-        tl.store(delta_out_ptr + w_base + t * 2 + 1, wo1 - q1 * p2)
-
-
-@triton.jit(do_not_specialize=["num_blocks", "block_byte_offset", "blocks_per_row"])
-def trellis_encode_pack_states_kernel(
-    states_ptr,
-    dst_ptr,
-    dst_row_byte_starts_ptr,
-    num_blocks,
-    block_byte_offset,
-    blocks_per_row,
-    num_steps: tl.constexpr,
-    step_bits: tl.constexpr,
-    code_bytes: tl.constexpr,
-    block_bytes_pow2: tl.constexpr,
-) -> None:
-    """Pack 18-bit V=2 ``states`` into little-endian ``uint8`` streams directly into destination."""
-    bid = tl.program_id(0)
-    if bid >= num_blocks:
-        return
-    bid64 = bid.to(tl.int64)
-    byte_idx = tl.arange(0, block_bytes_pow2)
-    valid = byte_idx < code_bytes
-    block_bits: tl.constexpr = code_bytes * 8
-    keep_bits: tl.constexpr = _STATE_BITS_TL - step_bits
-    st_base = bid64 * num_steps
-
-    acc = tl.zeros([block_bytes_pow2], dtype=tl.uint32)
-    for bit in tl.static_range(8):  # pyright: ignore[reportGeneralTypeIssues]
-        pos = byte_idx * 8 + bit
-        rel = (pos + block_bits - keep_bits) % block_bits
-        src_step = rel // step_bits
-        src_shift = keep_bits + (rel - src_step * step_bits)
-        st = tl.load(states_ptr + st_base + src_step, mask=valid, other=0).to(tl.uint32)
-        acc |= ((st >> src_shift) & 1) << bit
-
-    row = bid // blocks_per_row
-    blk = bid - row * blocks_per_row
-    row_start = tl.load(dst_row_byte_starts_ptr + row).to(tl.int64)
-    dst_base = row_start + blk.to(tl.int64) * code_bytes + block_byte_offset
-    tl.store(dst_ptr + dst_base + byte_idx, acc.to(tl.uint8), mask=valid)
 
 
 def _estimate_initial_scales(
@@ -517,11 +331,11 @@ def _encode_ldlq_buckets(
     w_perm: torch.Tensor,
     row_scale_perm: torch.Tensor,
     row_c_q_perm: torch.Tensor,
+    *,
     dst_starts_perm: torch.Tensor,
     bscales_perm: torch.Tensor,
     bitstreams_out: torch.Tensor,
     feedback: torch.Tensor,
-    *,
     buckets: list[_RateBucket],
     block_size: int,
 ) -> None:
@@ -604,11 +418,11 @@ def _encode_buckets_chunk(
     w_perm: torch.Tensor,
     buckets: list[_RateBucket],
     row_c_q_perm: torch.Tensor,
+    *,
     dst_starts_perm: torch.Tensor,
     bitstreams_out: torch.Tensor,
     bscales_out: torch.Tensor,
     scale_out: torch.Tensor,
-    *,
     feedback: torch.Tensor | None = None,
 ) -> None:
     """Encode a rate-grouped FP32 chunk ``[R, K]`` (1 uniform bucket or multiple variable ones)."""
@@ -648,10 +462,10 @@ def _encode_buckets_chunk(
                 w_perm,
                 row_scale,
                 row_c_q_perm,
-                dst_starts_perm,
-                bscales_out,
-                bitstreams_out,
-                feedback,
+                dst_starts_perm=dst_starts_perm,
+                bscales_perm=bscales_out,
+                bitstreams_out=bitstreams_out,
+                feedback=feedback,
                 buckets=buckets,
                 block_size=block_size,
             )
@@ -702,10 +516,10 @@ def encode_variable_matrix(
             rotated,
             buckets,
             row_c_q_perm,
-            row_byte_starts_gpu,
-            bitstreams_out,
-            block_scales_out,
-            scale_out,
+            dst_starts_perm=row_byte_starts_gpu,
+            bitstreams_out=bitstreams_out,
+            bscales_out=block_scales_out,
+            scale_out=scale_out,
             feedback=feedback,
         )
         return
@@ -717,10 +531,10 @@ def encode_variable_matrix(
         rotated.index_select(0, perm_gpu),
         buckets,
         row_c_q_perm,
-        row_byte_starts_gpu.index_select(0, perm_gpu),
-        bitstreams_out,
-        bscales_perm,
-        scale_perm,
+        dst_starts_perm=row_byte_starts_gpu.index_select(0, perm_gpu),
+        bitstreams_out=bitstreams_out,
+        bscales_out=bscales_perm,
+        scale_out=scale_perm,
         feedback=feedback,
     )
     block_scales_out.index_copy_(0, perm_gpu, bscales_perm)
@@ -756,10 +570,10 @@ def encode_matrix(
             rotated[start_row:end_row].contiguous(),
             [(layout, 0, chunk_n)],
             torch.full((chunk_n,), c_q, dtype=torch.float32, device=device),
-            row_starts[start_row:end_row],
-            bitstreams.view(-1),
-            block_scales[start_row:end_row],
-            scale[start_row:end_row],
+            dst_starts_perm=row_starts[start_row:end_row],
+            bitstreams_out=bitstreams.view(-1),
+            bscales_out=block_scales[start_row:end_row],
+            scale_out=scale[start_row:end_row],
             feedback=feedback,
         )
     return bitstreams, block_scales, scale
@@ -771,8 +585,4 @@ __all__ = [
     "max_encode_chunk_rows",
     "pack_states",
     "pack_states_into",
-    "trellis_encode_estimate_scales_kernel",
-    "trellis_encode_pack_states_kernel",
-    "trellis_encode_refit_scale_kernel",
-    "trellis_encode_score_multipliers_kernel",
 ]

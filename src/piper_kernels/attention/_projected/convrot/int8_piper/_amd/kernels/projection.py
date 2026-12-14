@@ -10,7 +10,7 @@ from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
 from piper_kernels._triton.primitives import round_to_int8
-from piper_kernels.attention._kernels.piper.triton import piper_int8_scale
+from piper_kernels.attention._kernels.piper.kernels import piper_int8_scale
 
 from ...._amd import _fragments as fragments
 

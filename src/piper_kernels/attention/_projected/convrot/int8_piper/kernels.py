@@ -7,8 +7,8 @@
 import triton
 import triton.language as tl
 
-from piper_kernels.attention._kernels.piper.triton import pack_amd_wmma_token
-from piper_kernels.attention._kernels.qk_quantization.int8.sage import triton as qk_quantization
+from piper_kernels.attention._kernels.piper.kernels import pack_amd_wmma_token
+from piper_kernels.attention._kernels.qk_quantization.int8.sage import kernels as qk_quantization
 from piper_kernels.attention._piper.kernels import quantization as _piper_quantization
 
 from .._tiles import project_rmsnorm_rope_tile, project_tile, projection_tile_ids

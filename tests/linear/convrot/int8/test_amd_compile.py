@@ -24,7 +24,8 @@ from piper_kernels.ops._linear.convrot.int8 import _compile, kernels
 from piper_kernels.ops._linear.convrot.int8._amd import backend as amd_backend_mod
 from piper_kernels.ops._linear.convrot.int8._amd import launch as amd
 from piper_kernels.ops._linear.convrot.int8._amd import tuning as amd_tuning
-from piper_kernels.weights._convrot.int8 import triton as kernels_weights
+from piper_kernels.weights._convrot.int8 import kernels as kernels_weights
+from piper_kernels.weights._convrot.int8._packing import fused_preparation_chunks
 
 amd_backend = amd_backend_mod.BACKEND
 
@@ -262,8 +263,8 @@ def test_gfx1201_production_gemm_rules_compile_without_spills(
 
 def test_amd_activated_preparation_policy_matches_across_rdna4():
     """Verify gfx1200/gfx1201 fused preparation plans and chunking match across model widths."""
-    assert kernels_weights.fused_preparation_chunks(12288) == (3, 4096)
-    assert kernels_weights.fused_preparation_chunks(9216) == (3, 4096)
+    assert fused_preparation_chunks(12288) == (3, 4096)
+    assert fused_preparation_chunks(9216) == (3, 4096)
     for width in (5376, 8192, 9216, 11008, 12288, 14336, 16384, 32768):
         plan_1200 = amd_backend.select_execution_plan(
             AcceleratorTarget("hip", "gfx1200"), in_features=width
@@ -304,7 +305,7 @@ def test_amd_activated_preparation_compiles(architecture, width, dtype, activati
     plan = amd_backend.select_execution_plan(
         AcceleratorTarget("hip", architecture), in_features=width
     )
-    chunks = kernels_weights.fused_preparation_chunks(width)
+    chunks = fused_preparation_chunks(width)
     assert chunks is not None
     chunk_count, chunk_size = chunks
     parameterized = activation == "swiglu_param"

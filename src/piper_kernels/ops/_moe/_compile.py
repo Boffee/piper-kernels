@@ -16,11 +16,9 @@ from piper_kernels._triton.compiler import (
     default_triton_compile,
 )
 from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels.weights.trellis._decode.dispatch import decode_stream_flags
+from piper_kernels.weights.trellis._decode.kernels import trellis_decode_slots_int8_kernel
 from piper_kernels.weights.trellis._layout import validate_block_size
-from piper_kernels.weights.trellis._triton import (
-    _decode_stream_flags,
-    trellis_decode_slots_int8_kernel,
-)
 
 from . import _launch
 from ._launch import _JitKernel, build_kernel_source
@@ -423,7 +421,7 @@ def _compile_trellis_prefill(
     cfg: _CompileConfig, chunk_rows: int
 ) -> dict[str, triton.compiler.CompiledKernel]:
     compiled = _compile_int8_prefill(cfg, chunk_rows, slot_window=True)
-    use_dp4a, use_rdna4_dot4, num_warps = _decode_stream_flags(cfg.accel)
+    use_dp4a, use_rdna4_dot4, num_warps = decode_stream_flags(cfg.accel)
     compiled["trellis_decode"] = _compile_kernel(
         cfg,
         trellis_decode_slots_int8_kernel,

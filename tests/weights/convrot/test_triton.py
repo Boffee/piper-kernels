@@ -4,8 +4,9 @@ import pytest
 import torch
 from _oracles import rotate_groups
 
-from piper_kernels.weights._convrot import triton as rotation_triton
-from piper_kernels.weights._convrot.int8 import triton as int8_weight_triton
+from piper_kernels._input_activations import ActivationSpec
+from piper_kernels.weights._convrot import dispatch as rotation_triton
+from piper_kernels.weights._convrot.int8 import dispatch as int8_weight_triton
 
 
 @pytest.mark.gpu
@@ -94,7 +95,7 @@ def test_rotate_quantize_rows_multi_chunk_matches_split(
         split_q,
         split_s,
         group_size,
-        activation=int8_weight_triton.ActivationSpec(activation_fn=activation_fn),
+        activation=ActivationSpec(activation_fn=activation_fn),
         input_scale=input_scale,
     )
 

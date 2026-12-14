@@ -35,14 +35,14 @@ from piper_kernels.attention._kernels.piper._nvidia.fragments import (
     rescale_packed,
     uint8_int8_mma,
 )
-from piper_kernels.attention._kernels.piper.gluon import (
+from piper_kernels.attention._kernels.piper.kernels import (
     advance_tile_max,
     advance_tile_max_safe,
     conservative_value_log_scale_bound,
     fold_attention_sink_log2,
     max_propagate_nan,
+    piper_int8_scale,
 )
-from piper_kernels.attention._kernels.piper.triton import piper_int8_scale
 from piper_kernels.attention._kernels.qk_quantization.int8.sage._rotation import (
     SIGNED_HADAMARD_MASK,
 )

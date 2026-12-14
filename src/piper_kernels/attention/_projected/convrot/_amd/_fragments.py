@@ -35,7 +35,7 @@ from piper_kernels.attention._kernels.piper._amd.quantization import (
     compute_hadamard_signs,
     mask_query_group_scales,
 )
-from piper_kernels.attention._kernels.piper.triton import piper_int8_scale
+from piper_kernels.attention._kernels.piper.kernels import piper_int8_scale
 
 TILE_ROWS = 64
 QUERY_SCALE_ROWS = 32

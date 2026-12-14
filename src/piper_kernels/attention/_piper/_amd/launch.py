@@ -13,7 +13,12 @@ import triton
 
 from piper_kernels._triton import amd_compiler_workarounds
 from piper_kernels._triton.runtime import device_context
-from piper_kernels.attention._kernels.piper._amd import quantization as amd_quantization
+from piper_kernels.attention._kernels.piper._amd import (
+    launch as amd_quantization_launch,
+)
+from piper_kernels.attention._kernels.piper._amd import (
+    quantization as amd_quantization,
+)
 
 from .._launch import (
     build_kernel_source,
@@ -95,7 +100,7 @@ def build_llvm_fn_attrs(*, wgp_mode: bool = True) -> tuple[tuple[str, str], ...]
 def launch_prepare_key_k1024(operands: KeyPrepOperands) -> None:
     """Launch the RDNA4 Gluon K1024 key centering and quantization kernel."""
     with device_context(operands.key.device):
-        amd_quantization.launch_prepare_key_k1024(
+        amd_quantization_launch.launch_prepare_key_k1024(
             operands.key,
             operands.key_int8,
             operands.key_scale,
@@ -108,7 +113,7 @@ def launch_prepare_key_k1024(operands: KeyPrepOperands) -> None:
 def launch_prepare_value_k1024(operands: ValuePrepOperands) -> None:
     """Launch the RDNA4 Gluon V1024 value centering and WMMA-packing kernel."""
     with device_context(operands.value.device):
-        amd_quantization.launch_prepare_value_k1024(
+        amd_quantization_launch.launch_prepare_value_k1024(
             operands.value,
             operands.value_int8,
             operands.value_scale_multiplier,
@@ -182,7 +187,7 @@ def prepare_query(
     validate_query_offset(global_row_offset, block_rows=BLOCK_N, name="global_row_offset")
     batch, heads, query_length, head_dim = query.shape
     query_storage = int(triton.cdiv(query_length, BLOCK_N)) * BLOCK_N
-    query_int8, query_scale = amd_quantization.prepare_query(
+    query_int8, query_scale = amd_quantization_launch.prepare_query(
         query,
         scale,
         storage_sequence_length=query_storage,

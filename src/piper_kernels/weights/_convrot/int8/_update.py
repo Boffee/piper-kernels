@@ -14,7 +14,7 @@ from piper_kernels.weights._update import (
 )
 
 from . import _update_reference as reference
-from . import triton as _triton_backend
+from . import dispatch as _triton_backend
 
 
 def _require_triton_device(device: torch.device, operation: str) -> None:

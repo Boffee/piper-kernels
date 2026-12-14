@@ -15,7 +15,7 @@ from piper_kernels._triton.targets import AcceleratorTarget, device_sm_count
 from piper_kernels.ops._linear.convrot.int8 import dispatch as int8_backend_mod
 from piper_kernels.ops._linear.convrot.int8.contracts import LinearExecutionPlan
 from piper_kernels.ops._linear.convrot.int8.dispatch import LinearBackend
-from piper_kernels.weights.trellis._triton import decode_slots_int8_out
+from piper_kernels.weights.trellis._decode.dispatch import decode_slots_int8_out
 
 from . import _launch
 from .contracts import (
