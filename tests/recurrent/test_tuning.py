@@ -56,9 +56,14 @@ def test_gdn_rdna4_production_plans(arch: str) -> None:
     rec_64 = be.plan_gdn_recurrent(target, GdnRecurrentInputs(block_k=64))
     rec_128 = be.plan_gdn_recurrent(target, GdnRecurrentInputs(block_k=128))
     rec_256 = be.plan_gdn_recurrent(target, GdnRecurrentInputs(block_k=256))
-    assert rec_64 == GdnRecurrentPlan(block_v=32, num_warps=2, lds_only_fences=True)
-    assert rec_128 == GdnRecurrentPlan(block_v=64, num_warps=8, lds_only_fences=True)
-    assert rec_256 == GdnRecurrentPlan(block_v=32, num_warps=8, lds_only_fences=True)
+    if arch == "gfx1201":
+        assert rec_64 == GdnRecurrentPlan(block_v=16, num_warps=2, lds_only_fences=True)
+        assert rec_128 == GdnRecurrentPlan(block_v=16, num_warps=2, lds_only_fences=True)
+        assert rec_256 == GdnRecurrentPlan(block_v=16, num_warps=4, lds_only_fences=True)
+    else:
+        assert rec_64 == GdnRecurrentPlan(block_v=32, num_warps=2, lds_only_fences=True)
+        assert rec_128 == GdnRecurrentPlan(block_v=64, num_warps=8, lds_only_fences=True)
+        assert rec_256 == GdnRecurrentPlan(block_v=32, num_warps=8, lds_only_fences=True)
 
     rec_128_norm = be.plan_gdn_recurrent(
         target, GdnRecurrentInputs(block_k=128, d_v=128, has_rms_norm=True)
@@ -69,22 +74,31 @@ def test_gdn_rdna4_production_plans(arch: str) -> None:
     )
     assert rec_64_norm == GdnRecurrentPlan(block_v=64, num_warps=4, lds_only_fences=True)
 
-    # Single-threshold RDNA4 multi-token policy: block_k == 128 switches to (32, 4) at seq_len >= 4;
-    # block_k <= 64 and d_v <= 32 stay full-head fused at any seq_len.
+    # Single-threshold RDNA4 multi-token policy: gfx1200 switches to (32, 4) at seq_len >= 4;
+    # gfx1201 autotuned block_k <= 128 to (16, 2) with full-head RMSNorm fusion across seq_len.
     for seq_len in (1, 2, 3):
         s_norm = be.plan_gdn_recurrent(
             target, GdnRecurrentInputs(block_k=128, d_v=128, has_rms_norm=True, seq_len=seq_len)
         )
         s_plain = be.plan_gdn_recurrent(target, GdnRecurrentInputs(block_k=128, seq_len=seq_len))
         assert s_norm == GdnRecurrentPlan(block_v=128, num_warps=16, lds_only_fences=True)
-        assert s_plain == GdnRecurrentPlan(block_v=64, num_warps=8, lds_only_fences=True)
+        expected_plain = (
+            GdnRecurrentPlan(block_v=16, num_warps=2, lds_only_fences=True)
+            if arch == "gfx1201"
+            else GdnRecurrentPlan(block_v=64, num_warps=8, lds_only_fences=True)
+        )
+        assert s_plain == expected_plain
     for seq_len in (4, 8, 15):
         s_norm = be.plan_gdn_recurrent(
             target, GdnRecurrentInputs(block_k=128, d_v=128, has_rms_norm=True, seq_len=seq_len)
         )
         s_plain = be.plan_gdn_recurrent(target, GdnRecurrentInputs(block_k=128, seq_len=seq_len))
-        assert s_norm == GdnRecurrentPlan(block_v=32, num_warps=4, lds_only_fences=True)
-        assert s_plain == GdnRecurrentPlan(block_v=32, num_warps=4, lds_only_fences=True)
+        if arch == "gfx1201":
+            assert s_norm == GdnRecurrentPlan(block_v=128, num_warps=16, lds_only_fences=True)
+            assert s_plain == GdnRecurrentPlan(block_v=16, num_warps=2, lds_only_fences=True)
+        else:
+            assert s_norm == GdnRecurrentPlan(block_v=32, num_warps=4, lds_only_fences=True)
+            assert s_plain == GdnRecurrentPlan(block_v=32, num_warps=4, lds_only_fences=True)
     for seq_len in (1, 4, 8, 15):
         s_d64 = be.plan_gdn_recurrent(
             target, GdnRecurrentInputs(block_k=64, d_v=64, has_rms_norm=True, seq_len=seq_len)
@@ -137,14 +151,14 @@ def test_gdn_rdna4_production_plans(arch: str) -> None:
         s_fp32_32.wy_warps,
         s_fp32_32.out_block_k,
         s_fp32_32.out_block_v,
-    ) == (True, 4, 32, 32)
+    ) == ((True, 8, 32, 32) if arch == "gfx1201" else (True, 4, 32, 32))
     s_fp32_128 = be.plan_gdn_chunk(target, GdnChunkInputs(dtype="float32", block_k=128, d_v=128))
     assert (
         s_fp32_128.lds_only_fences,
         s_fp32_128.wy_warps,
         s_fp32_128.out_block_k,
         s_fp32_128.out_block_v,
-    ) == (True, 4, 32, 64)
+    ) == ((True, 4, 32, 32) if arch == "gfx1201" else (True, 4, 32, 64))
 
 
 @pytest.mark.parametrize("arch", ["sm80", "sm86", "sm89", "sm120", "sm121"])

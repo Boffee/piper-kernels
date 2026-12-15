@@ -363,7 +363,12 @@ def test_trellis_kv_amd_sparse_union_schedule_invariants(
     shared = _trellis_kv_amd_tuning.match_sparse_union(
         rules, head_dim=head_dim, gqa=8, seq_q=256, max_blocks=1024, per_query=False
     )
-    assert shared == (32, 256, 1, False)
+    expected_shared = (
+        (16, 128, 1, False)
+        if target.architecture == "gfx1201" and head_dim == 128
+        else (32, 256, 1, False)
+    )
+    assert shared == expected_shared
 
 
 def test_trellis_kv_plan_invariants_across_all_arches_and_edge_shapes() -> None:

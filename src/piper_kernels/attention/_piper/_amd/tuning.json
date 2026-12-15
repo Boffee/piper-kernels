@@ -6,36 +6,10 @@
     },
     "attention": {
       "rules": [
-        {
-          "head_dim": 64,
-          "cfg": {
-            "peel_boundary": false,
-            "wgp_mode": true
-          }
-        },
-        {
-          "head_dim": 128,
-          "window_mode": "none",
-          "cfg": {
-            "peel_boundary": true,
-            "wgp_mode": true
-          }
-        },
-        {
-          "head_dim": 128,
-          "window_mode": "causal",
-          "cfg": {
-            "peel_boundary": true,
-            "wgp_mode": true
-          }
-        },
-        {
-          "head_dim": 128,
-          "cfg": {
-            "peel_boundary": false,
-            "wgp_mode": true
-          }
-        }
+        {"head_dim": 64, "cfg": {"peel_boundary": false, "wgp_mode": true}},
+        {"head_dim": 128, "window_mode": "none", "cfg": {"peel_boundary": true, "wgp_mode": true}},
+        {"head_dim": 128, "window_mode": "causal", "cfg": {"peel_boundary": true, "wgp_mode": true}},
+        {"head_dim": 128, "cfg": {"peel_boundary": false, "wgp_mode": true}}
       ]
     }
   },
@@ -44,7 +18,16 @@
     "provenance": {
       "status": "inherited",
       "source": "gfx1200",
-      "notes": "AMD RDNA4 gfx1201 (RX 9070 XT) shares the gfx1200 dense Piper Q64/K64 schedule."
+      "notes": "AMD RDNA4 gfx1201 (RX 9070 XT) shares the gfx1200 dense Piper Q64/K64 schedule.",
+      "attention": {"source": "autotuned", "gpu": "AMD Radeon RX 9070 XT", "arch": "gfx1201", "torch": "2.15.0+rocm10.2.0", "triton": "3.9.0", "git": "a6f68c68"}
+    },
+    "attention": {
+      "rules": [
+        {"head_dim": 64, "cfg": {}},
+        {"head_dim": 128, "window_mode": "none", "cfg": {"peel_boundary": true}},
+        {"head_dim": 128, "window_mode": "causal", "cfg": {"peel_boundary": true}},
+        {"head_dim": 128, "cfg": {}}
+      ]
     }
   }
 }

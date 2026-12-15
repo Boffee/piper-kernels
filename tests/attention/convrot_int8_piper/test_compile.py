@@ -135,7 +135,11 @@ def test_production_query_launches_compile_for_rdna4(head_dim, affine):
     launches = plan.to_execution_plan().iter_row_block_launches(
         2, 193, input_features, heads, block_m=64
     )
-    assert [grid for grid, *_ in launches] == [(3, 3, 2), (1, 3, 2)]
+    expected_head_tiles = 2 if head_dim == 64 else 3
+    assert [grid for grid, *_ in launches] == [
+        (3, expected_head_tiles, 2),
+        (1, expected_head_tiles, 2),
+    ]
     none_ptrs = () if affine else ("norm_weight_ptr", "bias_ptr")
     options = {
         "num_warps": plan.num_warps,

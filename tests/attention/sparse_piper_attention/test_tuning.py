@@ -104,9 +104,20 @@ def test_nvidia_sm12x_production_plans_match_reference_policy(arch: str) -> None
 @pytest.mark.parametrize("arch", ["gfx1200", "gfx1201"])
 def test_amd_rdna4_production_plans_match_reference_policy(arch: str) -> None:
     target = AcceleratorTarget("hip", arch)
-    assert amd_backend.BACKEND.plan_minmax_score(
-        target, contracts.MinmaxScoreInputs(127)
-    ) == contracts.MinmaxScorePlan(32, 64, 16, lds_only_fences=True)
+    if arch == "gfx1201":
+        assert amd_backend.BACKEND.plan_minmax_score(
+            target, contracts.MinmaxScoreInputs(16)
+        ) == contracts.MinmaxScorePlan(32, 32, 32, lds_only_fences=True)
+        assert amd_backend.BACKEND.plan_minmax_score(
+            target, contracts.MinmaxScoreInputs(64)
+        ) == contracts.MinmaxScorePlan(32, 32, 16, lds_only_fences=True)
+        assert amd_backend.BACKEND.plan_minmax_score(
+            target, contracts.MinmaxScoreInputs(127)
+        ) == contracts.MinmaxScorePlan(64, 32, 16, lds_only_fences=True)
+    else:
+        assert amd_backend.BACKEND.plan_minmax_score(
+            target, contracts.MinmaxScoreInputs(127)
+        ) == contracts.MinmaxScorePlan(32, 64, 16, lds_only_fences=True)
     assert amd_backend.BACKEND.plan_minmax_score(
         target, contracts.MinmaxScoreInputs(128)
     ) == contracts.MinmaxScorePlan(64, 32, 16, lds_only_fences=True)

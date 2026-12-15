@@ -43,6 +43,16 @@ def _plan_int8_tc(
     return backend.plan_int8_tc(target, inputs, num_sms=num_sms)
 
 
+def _dense_tc_max_fused_rows(device: str) -> int:
+    target = AcceleratorTarget.from_device(torch.device(device))
+    backend = amd_backend.BACKEND if target.is_amd_hip else nv_backend.BACKEND
+    return backend.plan_dense_tc(
+        target,
+        HcPrepareInputs(num_streams=4, hidden_dim=512, rank=128, n_down=132, total_rows=4),
+        num_sms=32,
+    ).max_fused_rows
+
+
 def _record_triton_launches[T](fn: Callable[[], T]) -> tuple[T, list[str]]:
     with capture_triton_launches() as launched:
         result = fn()
@@ -607,6 +617,7 @@ def test_mhc_validation_aliasing_and_cpu_rejection() -> None:
         pytest.param(16, 4, 2560, 256, torch.bfloat16, False, False, None, id="qwen4-27b-m16-none"),
         pytest.param(32, 4, 512, 128, torch.float16, True, True, "silu", id="m32-fp16"),
         pytest.param(64, 4, 512, 128, torch.bfloat16, True, True, "silu", id="prefill-m64-bf16"),
+        pytest.param(128, 4, 512, 128, torch.bfloat16, True, True, "silu", id="prefill-m128-bf16"),
         pytest.param(1, 4, 256, 384, torch.bfloat16, True, True, "silu", id="m1-wide-rank384"),
         pytest.param(5, 4, 256, 384, torch.bfloat16, True, True, "silu", id="m5-wide-rank384"),
         pytest.param(1, 3, 192, 96, torch.float16, True, True, "silu", id="m1-nonpow2-g3"),
@@ -670,15 +681,16 @@ def test_hc_prepare_parity_and_launch_paths(
             activation=activation,  # type: ignore[arg-type]
         )
 
+    max_fused_rows = _dense_tc_max_fused_rows(device)
     if rows == 1:
         assert launches == ["hc_down_m1_kernel", "hc_up_mix_m1_kernel"]
-    elif dtype in (torch.float16, torch.bfloat16) and rows <= 32:
+    elif dtype in (torch.float16, torch.bfloat16) and rows <= max_fused_rows:
         assert launches == [
             "hc_down_tc_kernel",
             "hc_reduce_act_kernel",
             "hc_up_mix_packed_tc_kernel",
         ]
-    elif dtype in (torch.float16, torch.bfloat16) and rows > 32:
+    elif dtype in (torch.float16, torch.bfloat16) and rows > max_fused_rows:
         assert launches == ["hc_gate_mix_kernel"]
 
     rtol, atol = standard_dtype_tolerance(dtype)
@@ -736,8 +748,9 @@ def test_hc_prepare_strided_mixed_dtype_and_nd_shapes(device: str) -> None:
 @pytest.mark.parametrize("device", _DEVICES)
 def test_hc_prepare_fp16_large_bottleneck_no_overflow(device: str) -> None:
     """Verify FP16 bottleneck values above 65,504 stay finite across M=1, TC, and BLAS prefill."""
-    # Exact single-rank overflow case across M=1 (GEMV), M=2 (TC), and M=64 (BLAS prefill).
-    for rows in (1, 2, 64):
+    # Exact single-rank overflow case across M=1 (GEMV), M=2 (TC), and M=128 (BLAS prefill).
+    max_fused_rows = _dense_tc_max_fused_rows(device)
+    for rows in (1, 2, 128):
         x = torch.ones((rows, 1, 128), device=device, dtype=torch.float16)
         w_down = torch.full((1, 128), 1000.0, device=device, dtype=torch.float16)
         w_up = torch.full((128, 1), 1e-6, device=device, dtype=torch.float16)
@@ -750,7 +763,7 @@ def test_hc_prepare_fp16_large_bottleneck_no_overflow(device: str) -> None:
         assert isinstance(ref, torch.Tensor)
         if rows == 1:
             assert launches == ["hc_down_m1_kernel", "hc_up_mix_m1_kernel"]
-        elif rows <= 32:
+        elif rows <= max_fused_rows:
             assert launches == [
                 "hc_down_tc_kernel",
                 "hc_reduce_act_kernel",
@@ -823,7 +836,8 @@ def test_hc_prepare_ignores_ambient_autocast(device: str) -> None:
         b_inj = torch.randn(num_streams, device=device, dtype=input_dtype) * 0.05
         rtol, atol = standard_dtype_tolerance(input_dtype)
 
-        for rows in (1, 4, 64):
+        max_fused_rows = _dense_tc_max_fused_rows(device)
+        for rows in (1, 4, 128):
             x = torch.randn(rows, num_streams, hidden_dim, device=device, dtype=input_dtype)
             with torch.inference_mode(), torch.autocast("cuda", dtype=autocast_dtype):
                 (out_pair, inj_pair), launches = _record_triton_launches(
@@ -840,7 +854,7 @@ def test_hc_prepare_ignores_ambient_autocast(device: str) -> None:
                     )
                 )
                 out_only = hc_prepare(x, w_down, w_up, down_bias=b_down, up_bias=b_up)
-            if rows > 32:
+            if rows > max_fused_rows:
                 assert launches == ["hc_gate_mix_kernel"]
             assert out_pair.dtype is input_dtype
             assert inj_pair.dtype is input_dtype
@@ -864,7 +878,8 @@ def test_hc_prepare_ignores_ambient_autocast(device: str) -> None:
 def test_hc_prepare_bf16_fp32_bias_precision(device: str) -> None:
     """Verify FP32 down/up/inject biases preserve FP32 precision across M=1, TC, and prefill."""
     # 1. FP32 down_bias cancellation (256.5 rounds to 256.0 if cast to BF16 before addition).
-    for shape in ((1, 1, 128), (4, 1, 128), (64, 1, 128), (2, 32, 1, 128)):
+    max_fused_rows = _dense_tc_max_fused_rows(device)
+    for shape in ((1, 1, 128), (4, 1, 128), (128, 1, 128), (2, 64, 1, 128)):
         x = torch.ones(shape, device=device, dtype=torch.bfloat16)
         w_down = torch.full((1, 128), -2.0, device=device, dtype=torch.bfloat16)
         b_down = torch.full((1,), 256.5, device=device, dtype=torch.float32)
@@ -875,15 +890,15 @@ def test_hc_prepare_bf16_fp32_bias_precision(device: str) -> None:
             )
             ref = hc_prepare_reference(x, w_down, w_up, down_bias=b_down)
         rows = math.prod(shape[:-2])
-        if rows > 32:
+        if rows > max_fused_rows:
             assert launches == ["hc_gate_mix_kernel"]
         assert isinstance(out, torch.Tensor)
         assert isinstance(ref, torch.Tensor)
         assert out.dtype is torch.bfloat16
         torch.testing.assert_close(out, ref, rtol=1e-2, atol=1e-2)
 
-    # 2. FP32 up_bias and inject_bias cancellation on M=1, M=4, and M=64 (prefill).
-    for rows in (1, 4, 64):
+    # 2. FP32 up_bias and inject_bias cancellation on M=1, M=4, and M=128 (prefill).
+    for rows in (1, 4, 128):
         x = torch.ones((rows, 1, 128), device=device, dtype=torch.bfloat16)
         w_down = torch.full((1, 128), 1.0, device=device, dtype=torch.bfloat16)
         w_up = torch.full((128, 1), -2.0, device=device, dtype=torch.bfloat16)
@@ -911,7 +926,7 @@ def test_hc_prepare_bf16_fp32_bias_precision(device: str) -> None:
                 inject_bias=b_inj,
                 activation=None,
             )
-        if rows > 32:
+        if rows > max_fused_rows:
             assert launches == ["hc_gate_mix_kernel"]
         assert out_u.dtype is torch.bfloat16
         assert inj_u.dtype is torch.bfloat16
