@@ -11,8 +11,9 @@
       "rms_norm_max_d_v": 128,
       "rules": [
         {"max_block_k": 64, "cfg": {"block_v": 32, "num_warps": 2}},
-        {"max_block_k": 128, "max_seq_len": 3, "cfg": {"block_v": 64, "num_warps": 8}},
-        {"max_block_k": 128, "cfg": {"block_v": 32, "num_warps": 4, "prefer_full_rms_norm": false}},
+        {"max_block_k": 128, "max_seq_len": 1, "cfg": {"block_v": 64, "num_warps": 8}},
+        {"max_block_k": 128, "max_seq_len": 3, "cfg": {"block_v": 64, "num_warps": 8, "prefer_full_rms_norm": false, "fuse_norm_split_v": true}},
+        {"max_block_k": 128, "cfg": {"block_v": 32, "num_warps": 4, "prefer_full_rms_norm": false, "fuse_norm_split_v": true}},
         {"cfg": {"block_v": 32, "num_warps": 8, "prefer_full_rms_norm": false}}
       ]
     },
@@ -43,7 +44,9 @@
     },
     "gdn_recurrent": {
       "rules": [
-        {"max_block_k": 128, "cfg": {"block_v": 16, "num_warps": 2}},
+        {"max_block_k": 64, "cfg": {"block_v": 16, "num_warps": 2}},
+        {"max_block_k": 128, "max_seq_len": 1, "cfg": {"block_v": 16, "num_warps": 2}},
+        {"max_block_k": 128, "cfg": {"block_v": 16, "num_warps": 2, "prefer_full_rms_norm": false, "fuse_norm_split_v": true}},
         {"cfg": {"block_v": 16, "num_warps": 4, "prefer_full_rms_norm": false}}
       ]
     },

@@ -2,14 +2,21 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass, replace
+
 import pytest
 import torch
 import triton
 from torch._dynamo.testing import CompileCounterWithBackend
 
-from piper_kernels.ops import causal_conv1d, gated_delta_net, softplus_decay_gates
+from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels.ops import GraphWorkspace, causal_conv1d, gated_delta_net, softplus_decay_gates
+from piper_kernels.ops._recurrent._nvidia.backend import make_backend as make_nvidia_backend
+from piper_kernels.ops._recurrent._nvidia.tuning import resolve_arch_tuning as resolve_nvidia_tuning
 from piper_kernels.ops._recurrent.contracts import GDN_FUSED_CONV_MAX_K
+from piper_kernels.ops._recurrent.dispatch import launch_gated_delta_net
 from piper_kernels.ops._recurrent.reference import (
+    causal_conv1d_reference,
     gated_delta_net_reference,
     softplus_decay_gates_reference,
 )
@@ -1529,7 +1536,9 @@ def test_gdn_fused_conv_validation_and_meta() -> None:
             conv_state=torch.zeros(2, 3, c_dim, dtype=torch.bfloat16),
             conv_state_pos=cpos,
         )
-    with pytest.raises(ValueError, match="cannot be combined with pending_"):
+    # Combining conv_weight with pending_* is valid (speculative verify); on CPU it fails at
+    # the GPU device gate before mutating any state buffer.
+    with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
         gated_delta_net(
             q,
             k,
@@ -1537,10 +1546,10 @@ def test_gdn_fused_conv_validation_and_meta() -> None:
             g,
             beta,
             conv_weight=cw,
-            pending_key=k,
-            pending_value=v,
-            pending_g=g,
-            pending_beta=beta,
+            pending_key=k.clone(),
+            pending_value=v.clone(),
+            pending_g=g.clone() if g is not None else None,
+            pending_beta=beta.clone(),
             pending_len=torch.tensor([1, 1], dtype=torch.int32),
         )
     with pytest.raises(ValueError, match="weight channels"):
@@ -2754,3 +2763,1204 @@ def test_gdn_fused_conv_speculative_ring_prefix_preserved(
             torch.testing.assert_close(
                 y_next[b, 0], y_conv_full[b, prefill_len + acc], atol=1e-5, rtol=1e-5
             )
+
+
+def _split_packed_pending(
+    pending_kv: torch.Tensor,
+    pending_ab: torch.Tensor,
+    h_k: int,
+    h_v: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    pk, pv = pending_kv.split((h_k, h_v), dim=2)
+    pa, pb = pending_ab.split((h_v, h_v), dim=2)
+    return pk, pv, pa, pb
+
+
+def _split_qkv_views(
+    qkv: torch.Tensor,
+    h_k: int,
+    h_v: int,
+    d_k: int,
+    d_v: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    batch, seq_len = qkv.shape[0], qkv.shape[1]
+    qk_dim = h_k * d_k
+    return (
+        qkv[:, :, :qk_dim].view(batch, seq_len, h_k, d_k),
+        qkv[:, :, qk_dim : 2 * qk_dim].view(batch, seq_len, h_k, d_k),
+        qkv[:, :, 2 * qk_dim :].view(batch, seq_len, h_v, d_v),
+    )
+
+
+def _make_spec_verify_inputs(
+    batch: int,
+    seq_len: int,
+    dims: tuple[int, int, int, int],
+    *,
+    device: str,
+    dtype: torch.dtype,
+    ring_size: int = 16,
+    pend_cap: int = 6,
+    seed: int = 4100,
+    zero_state: bool = False,
+) -> tuple[
+    tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+    tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+    dict[str, object],
+]:
+    """Build ``(inputs, states, layer_kw)`` for fused speculative-verify tests."""
+    h_k, h_v, d_k, d_v = dims
+    c_dim = 2 * h_k * d_k + h_v * d_v
+    torch.manual_seed(seed)
+    inputs = (
+        torch.randn(batch, seq_len, c_dim, device=device, dtype=dtype) * 0.25,
+        torch.randn(batch, seq_len, h_v, device=device, dtype=torch.float32) * 0.25,
+        torch.randn(batch, seq_len, h_v, device=device, dtype=torch.float32) * 0.25,
+        torch.randn(batch, seq_len, h_v, d_v, device=device, dtype=dtype) * 0.25,
+    )
+    scale = 0.0 if zero_state else 0.1
+    states = (
+        torch.randn(batch, h_v, d_k, d_v, device=device, dtype=torch.float32) * scale,
+        torch.randn(batch, ring_size, c_dim, device=device, dtype=dtype) * scale,
+        torch.randn(batch, pend_cap, h_k + h_v, d_k, device=device, dtype=dtype) * scale,
+        torch.randn(batch, pend_cap, 2 * h_v, device=device, dtype=torch.float32) * scale,
+    )
+    layer_kw: dict[str, object] = {
+        "a_log": torch.randn(h_v, device=device, dtype=torch.float32) * 0.2,
+        "dt_bias": torch.randn(h_v, device=device, dtype=torch.float32) * 0.1,
+        "norm_weight": torch.randn(d_v, device=device, dtype=dtype) * 0.2 + 1.0,
+        "norm_eps": 1e-6,
+        "conv_weight": torch.randn(c_dim, 4, device=device, dtype=dtype) * 0.2,
+        "conv_bias": torch.randn(c_dim, device=device, dtype=dtype) * 0.05,
+    }
+    return inputs, states, layer_kw
+
+
+def _uninterrupted_spec_truth(
+    qkv_full: torch.Tensor,
+    a_full: torch.Tensor,
+    b_full: torch.Tensor,
+    z_full: torch.Tensor,
+    dims: tuple[int, int, int, int],
+    layer_kw: dict[str, object],
+) -> torch.Tensor:
+    h_k, h_v, d_k, d_v = dims
+    cw = layer_kw["conv_weight"]
+    cb = layer_kw["conv_bias"]
+    assert isinstance(cw, torch.Tensor)
+    assert isinstance(cb, torch.Tensor)
+    qkv_conv = causal_conv1d_reference(qkv_full, cw, cb, activation="silu")
+    q_tr, k_tr, v_tr = _split_qkv_views(qkv_conv, h_k, h_v, d_k, d_v)
+    return gated_delta_net_reference(
+        q_tr,
+        k_tr,
+        v_tr,
+        a_full,
+        b_full,
+        a_log=layer_kw["a_log"],  # type: ignore[arg-type]
+        dt_bias=layer_kw["dt_bias"],  # type: ignore[arg-type]
+        norm_weight=layer_kw["norm_weight"],  # type: ignore[arg-type]
+        norm_eps=1e-6,
+        norm_gate=z_full,
+    )
+
+
+def test_gdn_update_pending_validation() -> None:
+    """CPU validation contract checks for fused speculative verify ``update_pending=True``."""
+    batch, seq_len, h_k, h_v, d_k, d_v = 2, 4, 2, 4, 16, 16
+    pend_cap, ring_size = 6, 8
+    c_dim = 2 * h_k * d_k + h_v * d_v
+    q, k, v, g, beta = _make_inputs(
+        batch, seq_len, h_k, h_v, d_k, d_v, device="cpu", dtype=torch.bfloat16
+    )
+    assert g is not None
+    cw = torch.randn(c_dim, 4, dtype=torch.bfloat16)
+    cb = torch.randn(c_dim, dtype=torch.bfloat16)
+    cs = torch.zeros(batch, ring_size, c_dim, dtype=torch.bfloat16)
+    cpos = torch.tensor([0, 3], dtype=torch.int32)
+    state = torch.zeros(batch, h_v, d_k, d_v, dtype=torch.float32)
+    pk = torch.zeros(batch, pend_cap, h_k, d_k, dtype=torch.bfloat16)
+    pv = torch.zeros(batch, pend_cap, h_v, d_v, dtype=torch.bfloat16)
+    pg = torch.zeros(batch, pend_cap, h_v, dtype=torch.float32)
+    pb = torch.zeros(batch, pend_cap, h_v, dtype=torch.float32)
+    plen = torch.tensor([0, 2], dtype=torch.int32)
+
+    with pytest.raises(TypeError, match="update_pending must be a bool"):
+        gated_delta_net(q, k, v, g, beta, commit=False, update_pending=1)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="update_pending=True requires commit=False"):
+        gated_delta_net(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            pending_key=pk,
+            pending_value=pv,
+            pending_g=pg,
+            pending_beta=pb,
+            pending_len=plen,
+            commit=True,
+            update_pending=True,
+        )
+    with pytest.raises(ValueError, match="update_pending=True requires pending_key"):
+        gated_delta_net(q, k, v, g, beta, commit=False, update_pending=True)
+    with pytest.raises(ValueError, match="pending capacity"):
+        gated_delta_net(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            pending_key=pk[:, :3],
+            pending_value=pv[:, :3],
+            pending_g=pg[:, :3],
+            pending_beta=pb[:, :3],
+            pending_len=plen,
+            commit=False,
+            update_pending=True,
+        )
+    with pytest.raises(
+        ValueError, match=r"ring conv_state size \(6\) must be >= state_len \+ seq_len \(7\)"
+    ):
+        gated_delta_net(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            conv_weight=cw,
+            conv_state=torch.zeros(batch, 6, c_dim, dtype=torch.bfloat16),
+            conv_state_pos=cpos,
+            pending_key=pk,
+            pending_value=pv,
+            pending_g=pg,
+            pending_beta=pb,
+            pending_len=plen,
+            commit=False,
+            update_pending=True,
+        )
+    with pytest.raises(ValueError, match=r"broadcast \(stride 0\)"):
+        gated_delta_net(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            pending_key=pk[:, :1].expand(batch, pend_cap, h_k, d_k),
+            pending_value=pv,
+            pending_g=pg,
+            pending_beta=pb,
+            pending_len=plen,
+            commit=False,
+            update_pending=True,
+        )
+    # Self-overlapping non-zero strides across active dims must be rejected for in-place writeback.
+    alias_buf = torch.zeros(batch * pend_cap * h_k * d_k, dtype=torch.bfloat16)
+    aliased_pk = alias_buf.as_strided(
+        (batch, pend_cap, h_k, d_k),
+        (1, h_k * d_k, d_k, 1),
+    )
+    with pytest.raises(ValueError, match="self-overlapping strides"):
+        gated_delta_net(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            pending_key=aliased_pk,
+            pending_value=pv,
+            pending_g=pg,
+            pending_beta=pb,
+            pending_len=plen,
+            commit=False,
+            update_pending=True,
+        )
+    with pytest.raises(ValueError, match="must not overlap"):
+        gated_delta_net(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            pending_key=k,
+            pending_value=pv[:, :seq_len],
+            pending_g=pg[:, :seq_len],
+            pending_beta=pb[:, :seq_len],
+            pending_len=plen,
+            commit=False,
+            update_pending=True,
+        )
+    with pytest.raises(ValueError, match="must not overlap"):
+        gated_delta_net(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            pending_key=pk,
+            pending_value=pv,
+            pending_g=pb,
+            pending_beta=pb,
+            pending_len=plen,
+            commit=False,
+            update_pending=True,
+        )
+    with torch.inference_mode():
+        pk_inf = pk.clone()
+    with pytest.raises(RuntimeError, match="inference tensor pending_key"):
+        gated_delta_net(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            pending_key=pk_inf,
+            pending_value=pv,
+            pending_g=pg,
+            pending_beta=pb,
+            pending_len=plen,
+            commit=False,
+            update_pending=True,
+        )
+
+    # CPU rejection happens before mutating state, conv_state, or any pending_* buffer.
+    state_before, cs_before = state.clone(), cs.clone()
+    pk_before, pv_before, pg_before, pb_before = pk.clone(), pv.clone(), pg.clone(), pb.clone()
+    with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
+        gated_delta_net(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            state=state,
+            conv_weight=cw,
+            conv_bias=cb,
+            conv_state=cs,
+            conv_state_pos=cpos,
+            pending_key=pk,
+            pending_value=pv,
+            pending_g=pg,
+            pending_beta=pb,
+            pending_len=plen,
+            commit=False,
+            update_pending=True,
+        )
+    assert torch.equal(state, state_before)
+    assert torch.equal(cs, cs_before)
+    assert torch.equal(pk, pk_before)
+    assert torch.equal(pv, pv_before)
+    assert torch.equal(pg, pg_before)
+    assert torch.equal(pb, pb_before)
+
+
+def test_gdn_update_pending_meta_and_dynamic_compile() -> None:
+    """Packed ``pending_kv``/``pending_ab`` views trace cleanly on meta and dynamic compile."""
+    batch, seq_len, h_k, h_v, d_k, d_v = 2, 4, 2, 4, 16, 16
+    pend_cap, ring_size = 6, 8
+    c_dim = 2 * h_k * d_k + h_v * d_v
+    m_cw = torch.empty((c_dim, 4), device="meta", dtype=torch.bfloat16)
+    m_cb = torch.empty((c_dim,), device="meta", dtype=torch.bfloat16)
+    m_alog = torch.empty((h_v,), device="meta", dtype=torch.float32)
+    m_dt = torch.empty((h_v,), device="meta", dtype=torch.float32)
+    m_nw = torch.empty((d_v,), device="meta", dtype=torch.bfloat16)
+    m_pkv = torch.empty((batch, pend_cap, h_k + h_v, d_k), device="meta", dtype=torch.bfloat16)
+    m_pab = torch.empty((batch, pend_cap, 2 * h_v), device="meta", dtype=torch.float32)
+    m_pk, m_pv, m_pg, m_pb = _split_packed_pending(m_pkv, m_pab, h_k, h_v)
+
+    for m_seq, with_g in ((seq_len, True), (seq_len, False), (0, True)):
+        m_out = gated_delta_net(
+            torch.empty((batch, m_seq, h_k, d_k), device="meta", dtype=torch.bfloat16),
+            torch.empty((batch, m_seq, h_k, d_k), device="meta", dtype=torch.bfloat16),
+            torch.empty((batch, m_seq, h_v, d_v), device="meta", dtype=torch.bfloat16),
+            torch.empty((batch, m_seq, h_v), device="meta", dtype=torch.float32)
+            if with_g
+            else None,
+            torch.empty((batch, m_seq, h_v), device="meta", dtype=torch.float32),
+            a_log=m_alog if with_g else None,
+            dt_bias=m_dt if with_g else None,
+            norm_weight=m_nw,
+            norm_eps=1e-6,
+            norm_gate=torch.empty((batch, m_seq, h_v, d_v), device="meta", dtype=torch.bfloat16),
+            state=torch.empty((batch, h_v, d_k, d_v), device="meta", dtype=torch.float32),
+            conv_weight=m_cw,
+            conv_bias=m_cb,
+            conv_state=torch.empty((batch, ring_size, c_dim), device="meta", dtype=torch.bfloat16),
+            conv_state_pos=torch.empty((batch,), device="meta", dtype=torch.int32),
+            pending_key=m_pk,
+            pending_value=m_pv,
+            pending_g=m_pg if with_g else None,
+            pending_beta=m_pb,
+            pending_len=torch.empty((batch,), device="meta", dtype=torch.int32),
+            commit=False,
+            update_pending=True,
+        )
+        assert m_out.shape == (batch, m_seq, h_v, d_v)
+        assert m_out.device.type == "meta"
+
+    torch.compiler.reset()
+    counter = CompileCounterWithBackend("aot_eager")
+    compiled_meta = torch.compile(
+        lambda q_, k_, v_, a_, b_, z_, st_, cs_, cp_, pkv_, pab_, pl_: gated_delta_net(
+            q_,
+            k_,
+            v_,
+            a_,
+            b_,
+            a_log=m_alog,
+            dt_bias=m_dt,
+            norm_weight=m_nw,
+            norm_eps=1e-6,
+            norm_gate=z_,
+            state=st_,
+            conv_weight=m_cw,
+            conv_bias=m_cb,
+            conv_state=cs_,
+            conv_state_pos=cp_,
+            pending_key=pkv_.split((h_k, h_v), dim=2)[0],
+            pending_value=pkv_.split((h_k, h_v), dim=2)[1],
+            pending_g=pab_.split((h_v, h_v), dim=2)[0],
+            pending_beta=pab_.split((h_v, h_v), dim=2)[1],
+            pending_len=pl_,
+            commit=False,
+            update_pending=True,
+        ),
+        backend=counter,
+        fullgraph=True,
+        dynamic=True,
+    )
+    with torch.inference_mode():
+        for dyn_b, dyn_t in ((2, 4), (3, 6)):
+            mq = torch.empty((dyn_b, dyn_t, h_k, d_k), device="meta", dtype=torch.bfloat16)
+            mk = torch.empty((dyn_b, dyn_t, h_k, d_k), device="meta", dtype=torch.bfloat16)
+            mv = torch.empty((dyn_b, dyn_t, h_v, d_v), device="meta", dtype=torch.bfloat16)
+            ma = torch.empty((dyn_b, dyn_t, h_v), device="meta", dtype=torch.float32)
+            mb = torch.empty((dyn_b, dyn_t, h_v), device="meta", dtype=torch.float32)
+            mz = torch.empty((dyn_b, dyn_t, h_v, d_v), device="meta", dtype=torch.bfloat16)
+            mst = torch.empty((dyn_b, h_v, d_k, d_v), device="meta", dtype=torch.float32)
+            mcs = torch.empty((dyn_b, 16, c_dim), device="meta", dtype=torch.bfloat16)
+            mcp = torch.empty((dyn_b,), device="meta", dtype=torch.int32)
+            mpkv = torch.empty((dyn_b, 8, h_k + h_v, d_k), device="meta", dtype=torch.bfloat16)
+            mpab = torch.empty((dyn_b, 8, 2 * h_v), device="meta", dtype=torch.float32)
+            mpl = torch.empty((dyn_b,), device="meta", dtype=torch.int32)
+            for t_m in (mq, mk, mv, ma, mb, mz, mst, mcs, mcp, mpkv, mpab, mpl):
+                torch._dynamo.mark_dynamic(t_m, 0)
+            for t_m in (mq, mk, mv, ma, mb, mz):
+                torch._dynamo.mark_dynamic(t_m, 1)
+            out_m = compiled_meta(mq, mk, mv, ma, mb, mz, mst, mcs, mcp, mpkv, mpab, mpl)
+            assert out_m.shape == (dyn_b, dyn_t, h_v, d_v)
+    assert counter.frame_count == 1
+
+
+def test_gdn_speculative_verify_reference_multi_round() -> None:
+    """Multi-round speculative verify reference matches uninterrupted conv + GDN ground truth."""
+    batch, h_k, h_v, d_k, d_v = 3, 2, 6, 16, 16
+    prefill_len, verify_len, total_len = 5, 5, 22
+    (qkv_full, a_full, b_full, z_full), (state, conv_ring, pending_kv, pending_ab), layer_kw = (
+        _make_spec_verify_inputs(
+            batch,
+            total_len,
+            (h_k, h_v, d_k, d_v),
+            device="cpu",
+            dtype=torch.float32,
+            pend_cap=verify_len,
+            seed=4100,
+            zero_state=True,
+        )
+    )
+    out_truth = _uninterrupted_spec_truth(
+        qkv_full, a_full, b_full, z_full, (h_k, h_v, d_k, d_v), layer_kw
+    )
+
+    pk, pv, pa, pb = _split_packed_pending(pending_kv, pending_ab, h_k, h_v)
+    q_pf, k_pf, v_pf = _split_qkv_views(qkv_full[:, :prefill_len], h_k, h_v, d_k, d_v)
+    out_pf = gated_delta_net_reference(
+        q_pf,
+        k_pf,
+        v_pf,
+        a_full[:, :prefill_len],
+        b_full[:, :prefill_len],
+        norm_gate=z_full[:, :prefill_len],
+        state=state,
+        conv_state=conv_ring,
+        conv_state_pos=torch.zeros(batch, dtype=torch.int32),
+        commit=True,
+        **layer_kw,  # type: ignore[arg-type]
+    )
+    torch.testing.assert_close(out_pf, out_truth[:, :prefill_len], atol=1e-5, rtol=1e-5)
+
+    cursors = [prefill_len] * batch
+    pending_len = torch.zeros(batch, dtype=torch.int32)
+    for round_acc in ([0, 2, 5], [3, 1, 4], [2, 3, 1]):
+        qkv_step = torch.stack([qkv_full[b, c : c + verify_len] for b, c in enumerate(cursors)])
+        a_step = torch.stack([a_full[b, c : c + verify_len] for b, c in enumerate(cursors)])
+        b_step = torch.stack([b_full[b, c : c + verify_len] for b, c in enumerate(cursors)])
+        z_step = torch.stack([z_full[b, c : c + verify_len] for b, c in enumerate(cursors)])
+        q_s, k_s, v_s = _split_qkv_views(qkv_step, h_k, h_v, d_k, d_v)
+        out_v = gated_delta_net_reference(
+            q_s,
+            k_s,
+            v_s,
+            a_step,
+            b_step,
+            norm_gate=z_step,
+            state=state,
+            conv_state=conv_ring,
+            conv_state_pos=torch.tensor(cursors, dtype=torch.int32),
+            pending_key=pk,
+            pending_value=pv,
+            pending_g=pa,
+            pending_beta=pb,
+            pending_len=pending_len,
+            commit=False,
+            update_pending=True,
+            **layer_kw,  # type: ignore[arg-type]
+        )
+        for b, c in enumerate(cursors):
+            torch.testing.assert_close(
+                out_v[b], out_truth[b, c : c + verify_len], atol=1e-5, rtol=1e-5
+            )
+            cursors[b] = c + round_acc[b]
+        pending_len = torch.tensor(round_acc, dtype=torch.int32)
+
+
+def test_gdn_speculative_verify_reference_edge_modes() -> None:
+    """CPU reference ``update_pending=True`` handles stateless, no-g, seq_len=0, and guard slots."""
+    torch.manual_seed(4150)
+    batch, h_k, h_v, d_k, d_v, verify_len = 3, 2, 6, 16, 16, 5
+    q0, k0, v0, _g, b0 = _make_inputs(
+        batch, 3, h_k, h_v, d_k, d_v, device="cpu", dtype=torch.float32, with_g=False
+    )
+    pk2 = torch.zeros(batch, verify_len, h_k, d_k, dtype=torch.float32)
+    pv2 = torch.zeros(batch, verify_len, h_v, d_v, dtype=torch.float32)
+    pb2 = torch.zeros(batch, verify_len, h_v, dtype=torch.float32)
+    out_nog = gated_delta_net_reference(
+        q0,
+        k0,
+        v0,
+        None,
+        b0,
+        state=None,
+        pending_key=pk2,
+        pending_value=pv2,
+        pending_g=None,
+        pending_beta=pb2,
+        pending_len=torch.zeros(batch, dtype=torch.int32),
+        commit=False,
+        update_pending=True,
+    )
+    assert out_nog.shape == (batch, 3, h_v, d_v)
+    assert torch.equal(pk2[:, :3], k0)
+    assert torch.equal(pv2[:, :3], v0)
+    assert torch.equal(pb2[:, :3], b0)
+
+    pk2_before = pk2.clone()
+    out_empty = gated_delta_net_reference(
+        q0[:, :0],
+        k0[:, :0],
+        v0[:, :0],
+        None,
+        b0[:, :0],
+        state=None,
+        pending_key=pk2,
+        pending_value=pv2,
+        pending_g=None,
+        pending_beta=pb2,
+        pending_len=torch.tensor([1, 2, 0], dtype=torch.int32),
+        commit=False,
+        update_pending=True,
+    )
+    assert out_empty.shape == (batch, 0, h_v, d_v)
+    assert torch.equal(pk2, pk2_before)
+
+    pool = torch.zeros(2, h_v, d_k, d_v, dtype=torch.float32)
+    pool[0].fill_(3.25)
+    gated_delta_net_reference(
+        q0,
+        k0,
+        v0,
+        None,
+        b0,
+        state=pool,
+        state_indices=torch.tensor([1, -1, 5], dtype=torch.int32),
+        pending_key=pk2,
+        pending_value=pv2,
+        pending_g=None,
+        pending_beta=pb2,
+        pending_len=torch.tensor([2, 2, 2], dtype=torch.int32),
+        commit=False,
+        update_pending=True,
+    )
+    assert torch.equal(pool[0], torch.full_like(pool[0], 3.25))
+
+
+@dataclass(frozen=True, slots=True)
+class _SpecVerifyCase:
+    seq_len: int
+    dims: tuple[int, int, int, int]
+    dtype: torch.dtype
+    ring_size: int
+    with_conv: bool = True
+    with_norm: bool = True
+    with_g: bool = True
+    use_l2norm: bool = True
+    packed_pending: bool = True
+    use_state: bool = True
+
+
+def _make_pending_buffers(
+    batch: int,
+    pend_cap: int,
+    dims: tuple[int, int, int, int],
+    *,
+    device: str,
+    dtype: torch.dtype,
+    with_g: bool,
+    packed: bool,
+) -> tuple[
+    tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor],
+    tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor],
+]:
+    h_k, h_v, d_k, d_v = dims
+    if packed and d_k == d_v:
+        pkv0 = torch.randn(batch, pend_cap, h_k + h_v, d_k, device=device, dtype=dtype) * 0.2
+        pab0 = torch.randn(batch, pend_cap, 2 * h_v, device=device, dtype=torch.float32) * 0.2
+        pk_a, pv_a, pg_a, pb_a = _split_packed_pending(pkv0.clone(), pab0.clone(), h_k, h_v)
+        pk_r, pv_r, pg_r, pb_r = _split_packed_pending(pkv0.clone(), pab0.clone(), h_k, h_v)
+    else:
+        pk_a = torch.randn(batch, pend_cap, h_k, d_k, device=device, dtype=dtype) * 0.2
+        pv_a = torch.randn(batch, pend_cap, h_v, d_v, device=device, dtype=dtype) * 0.2
+        pg_a = torch.randn(batch, pend_cap, h_v, device=device, dtype=torch.float32) * 0.2
+        pb_a = torch.randn(batch, pend_cap, h_v, device=device, dtype=torch.float32) * 0.2
+        pk_r, pv_r, pg_r, pb_r = pk_a.clone(), pv_a.clone(), pg_a.clone(), pb_a.clone()
+    return (
+        (pk_a, pv_a, pg_a if with_g else None, pb_a),
+        (pk_r, pv_r, pg_r if with_g else None, pb_r),
+    )
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param(
+            _SpecVerifyCase(6, (16, 32, 128, 128), torch.bfloat16, 16),
+            id="qwen4-bf16-t6-packed-norm",
+        ),
+        pytest.param(
+            _SpecVerifyCase(1, (4, 8, 128, 128), torch.bfloat16, 8),
+            id="m1-bf16-t1-norm",
+        ),
+        pytest.param(
+            _SpecVerifyCase(4, (4, 8, 128, 128), torch.float16, 11, packed_pending=False),
+            id="fp16-t4-nonpow2-ring11-norm",
+        ),
+        pytest.param(
+            _SpecVerifyCase(2, (2, 4, 64, 96), torch.float32, 8, packed_pending=False),
+            id="fp32-t2-nonpow2-dv96-norm",
+        ),
+        pytest.param(
+            _SpecVerifyCase(4, (4, 4, 64, 32), torch.bfloat16, 8, packed_pending=False),
+            id="gqa1-single-cta-bar-none",
+        ),
+        pytest.param(
+            _SpecVerifyCase(6, (4, 4, 128, 128), torch.bfloat16, 16),
+            id="gqa1-split-v-norm",
+        ),
+        pytest.param(
+            _SpecVerifyCase(
+                4,
+                (2, 4, 64, 64),
+                torch.bfloat16,
+                8,
+                with_norm=False,
+                with_g=False,
+                use_l2norm=False,
+                packed_pending=False,
+            ),
+            id="no-g-no-l2norm",
+        ),
+        pytest.param(
+            _SpecVerifyCase(6, (4, 8, 128, 128), torch.bfloat16, 0, with_conv=False),
+            id="no-conv-update-pending",
+        ),
+        pytest.param(
+            _SpecVerifyCase(20, (4, 8, 64, 64), torch.bfloat16, 32),
+            id="chunked-fallback-t20",
+        ),
+        pytest.param(
+            _SpecVerifyCase(4, (2, 4, 64, 64), torch.bfloat16, 8, use_state=False),
+            id="stateless-update-pending",
+        ),
+    ],
+)
+def test_gdn_speculative_verify_fused_parity(device: str, case: _SpecVerifyCase) -> None:
+    """Verify fused conv1d + pending replay + GDN + conv commit + pending writeback + norm."""
+    h_k, h_v, d_k, d_v = case.dims
+    seq_len, dtype, ring_size = case.seq_len, case.dtype, case.ring_size
+    torch.manual_seed(4200 + seq_len * 13 + h_v * 7 + d_v)
+    batch, pend_cap = 3, max(seq_len + 2, 6)
+    c_dim = 2 * h_k * d_k + h_v * d_v
+    tol = 2.5e-2 if dtype is torch.bfloat16 else (1e-2 if dtype is torch.float16 else 2e-4)
+
+    q, k, v, a_raw, b_raw = _make_inputs(
+        batch,
+        seq_len,
+        h_k,
+        h_v,
+        d_k,
+        d_v,
+        device=device,
+        dtype=dtype,
+        with_g=case.with_g,
+        seed=4300 + seq_len + d_v,
+    )
+    if not case.use_l2norm:
+        k = k * (d_k**-0.5)
+    use_indices = seq_len < 16 and (case.use_state or case.with_conv)
+    slots = 4 if use_indices else batch
+    st0 = (
+        torch.randn(slots, h_v, d_k, d_v, device=device, dtype=torch.float32) * 0.1
+        if case.use_state
+        else None
+    )
+    cs0 = (
+        torch.randn(slots, ring_size, c_dim, device=device, dtype=dtype) * 0.2
+        if case.with_conv
+        else None
+    )
+    (pk_act, pv_act, pg_act, pb_act), (pk_ref, pv_ref, pg_ref, pb_ref) = _make_pending_buffers(
+        batch,
+        pend_cap,
+        case.dims,
+        device=device,
+        dtype=dtype,
+        with_g=case.with_g,
+        packed=case.packed_pending,
+    )
+    st_act = st0.clone() if st0 is not None else None
+    st_ref = st0.clone() if st0 is not None else None
+    cs_act = cs0.clone() if cs0 is not None else None
+    cs_ref = cs0.clone() if cs0 is not None else None
+    shared_kw: dict[str, object] = {
+        "a_log": torch.randn(h_v, device=device, dtype=torch.float32) * 0.2
+        if case.with_g
+        else None,
+        "dt_bias": torch.randn(h_v, device=device, dtype=torch.float32) * 0.1
+        if case.with_g
+        else None,
+        "use_qk_l2norm": case.use_l2norm,
+        "norm_weight": torch.randn(d_v, device=device, dtype=dtype) * 0.2 + 1.0
+        if case.with_norm
+        else None,
+        "norm_eps": 1e-6 if case.with_norm else None,
+        "norm_gate": (
+            torch.randn(batch, seq_len, h_v, d_v, device=device, dtype=dtype) * 0.3
+            if case.with_norm
+            else None
+        ),
+        "state_indices": (
+            torch.tensor([1, -1, 5], device=device, dtype=torch.int32) if use_indices else None
+        ),
+        "conv_weight": torch.randn(c_dim, 4, device=device, dtype=dtype) * 0.2
+        if case.with_conv
+        else None,
+        "conv_bias": torch.randn(c_dim, device=device, dtype=dtype) * 0.05
+        if case.with_conv
+        else None,
+        "conv_state_pos": (
+            torch.tensor([ring_size + 2, 0, 5], device=device, dtype=torch.int32)
+            if case.with_conv
+            else None
+        ),
+        "pending_len": torch.tensor([0, 2, min(4, pend_cap)], device=device, dtype=torch.int32),
+        "commit": False,
+        "update_pending": True,
+    }
+    with torch.inference_mode():
+        out_act, launched = _record_triton_launches(
+            lambda: gated_delta_net(
+                q,
+                k,
+                v,
+                a_raw,
+                b_raw,
+                state=st_act,
+                conv_state=cs_act,
+                pending_key=pk_act,
+                pending_value=pv_act,
+                pending_g=pg_act,
+                pending_beta=pb_act,
+                **shared_kw,  # type: ignore[arg-type]
+            )
+        )
+        out_ref = gated_delta_net_reference(
+            q,
+            k,
+            v,
+            a_raw,
+            b_raw,
+            state=st_ref,
+            conv_state=cs_ref,
+            pending_key=pk_ref,
+            pending_value=pv_ref,
+            pending_g=pg_ref,
+            pending_beta=pb_ref,
+            **shared_kw,  # type: ignore[arg-type]
+        )
+
+    target = AcceleratorTarget.from_device(q.device)
+    if target.is_amd_hip and seq_len < 16 and d_v <= 128:
+        assert launched == ["gdn_recurrent_kernel"], launched
+    elif seq_len < 16 and case.with_conv:
+        assert launched[0] == "gdn_recurrent_kernel", launched
+        assert "causal_conv1d_step_kernel" not in launched, launched
+
+    torch.testing.assert_close(out_act, out_ref, atol=tol, rtol=tol)
+    if st_act is not None and st_ref is not None and st0 is not None:
+        torch.testing.assert_close(st_act, st_ref, atol=tol, rtol=tol)
+        if use_indices:
+            torch.testing.assert_close(st_act[[0, 2, 3]], st0[[0, 2, 3]])
+    if cs_act is not None and cs_ref is not None:
+        assert torch.equal(cs_act, cs_ref)
+    torch.testing.assert_close(pk_act, pk_ref, atol=tol, rtol=tol)
+    torch.testing.assert_close(pv_act, pv_ref, atol=tol, rtol=tol)
+    torch.testing.assert_close(pb_act, pb_ref, atol=tol, rtol=tol)
+    if pg_act is not None and pg_ref is not None:
+        torch.testing.assert_close(pg_act, pg_ref, atol=tol, rtol=tol)
+
+
+def _assert_nvidia_split_v_verify_parity(
+    target: AcceleratorTarget,
+    dims: tuple[int, int, int, int],
+    qkv: torch.Tensor,
+    a_t: torch.Tensor,
+    b_t: torch.Tensor,
+    z_t: torch.Tensor,
+    states: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+    conv_pos: torch.Tensor,
+    pending_len: torch.Tensor,
+    layer_kw: dict[str, object],
+) -> None:
+    """Exercise split-V cooperative RMSNorm on NVIDIA CUDA via backend override."""
+    nv_arch = resolve_nvidia_tuning(target)
+    assert nv_arch is not None
+    nv_split_v = make_nvidia_backend(
+        replace(
+            nv_arch,
+            gdn_recurrent=replace(
+                nv_arch.gdn_recurrent,
+                rules=tuple(
+                    replace(rule, fuse_norm_split_v=True) for rule in nv_arch.gdn_recurrent.rules
+                ),
+            ),
+        )
+    )
+    h_k, h_v, d_k, d_v = dims
+    st_nv, cs_nv, pkv_nv, pab_nv = (t.clone() for t in states)
+    st_ref, cs_ref, pkv_ref, pab_ref = (t.clone() for t in states)
+    pk_nv, pv_nv, pa_nv, pb_nv = _split_packed_pending(pkv_nv, pab_nv, h_k, h_v)
+    pk_r, pv_r, pa_r, pb_r = _split_packed_pending(pkv_ref, pab_ref, h_k, h_v)
+    q_v, k_v, v_v = _split_qkv_views(qkv, h_k, h_v, d_k, d_v)
+    out_nv, launched_nv = _record_triton_launches(
+        lambda: launch_gated_delta_net(
+            q_v,
+            k_v,
+            v_v,
+            a_t,
+            b_t,
+            a_log=layer_kw["a_log"],  # type: ignore[arg-type]
+            dt_bias=layer_kw["dt_bias"],  # type: ignore[arg-type]
+            scale=d_k**-0.5,
+            use_qk_l2norm=True,
+            l2norm_eps=1e-6,
+            norm_weight=layer_kw["norm_weight"],  # type: ignore[arg-type]
+            norm_eps=1e-6,
+            norm_weight_offset=0.0,
+            norm_gate=z_t,
+            norm_gate_type="silu",
+            state=st_nv,
+            state_indices=None,
+            pending_key=pk_nv,
+            pending_value=pv_nv,
+            pending_g=pa_nv,
+            pending_beta=pb_nv,
+            pending_len=pending_len,
+            commit=False,
+            conv_weight=layer_kw["conv_weight"],  # type: ignore[arg-type]
+            conv_bias=layer_kw["conv_bias"],  # type: ignore[arg-type]
+            conv_state=cs_nv,
+            conv_state_pos=conv_pos,
+            update_pending=True,
+            backend=nv_split_v,
+        )
+    )
+    assert isinstance(out_nv, torch.Tensor)
+    assert launched_nv == ["gdn_recurrent_kernel"], launched_nv
+    out_ref = gated_delta_net_reference(
+        q_v,
+        k_v,
+        v_v,
+        a_t,
+        b_t,
+        norm_gate=z_t,
+        state=st_ref,
+        conv_state=cs_ref,
+        conv_state_pos=conv_pos,
+        pending_key=pk_r,
+        pending_value=pv_r,
+        pending_g=pa_r,
+        pending_beta=pb_r,
+        pending_len=pending_len,
+        commit=False,
+        update_pending=True,
+        **layer_kw,  # type: ignore[arg-type]
+    )
+    for act, ref in ((out_nv, out_ref), (st_nv, st_ref), (pkv_nv, pkv_ref), (pab_nv, pab_ref)):
+        torch.testing.assert_close(act, ref, atol=2.5e-2, rtol=2.5e-2)
+    assert torch.equal(cs_nv, cs_ref)
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_gdn_speculative_verify_multi_round_and_nvidia_split_v_norm(device: str) -> None:
+    """Multi-round GPU speculative verify matches uninterrupted truth (+ NVIDIA split-V norm)."""
+    batch, dims = 2, (8, 16, 128, 128)
+    h_k, h_v, d_k, d_v = dims
+    prefill_len, verify_len, total_len = 6, 6, 24
+    (qkv_full, a_full, b_full, z_full), states, layer_kw = _make_spec_verify_inputs(
+        batch,
+        total_len,
+        dims,
+        device=device,
+        dtype=torch.bfloat16,
+        pend_cap=verify_len,
+        seed=4400,
+        zero_state=True,
+    )
+    state, conv_ring, pending_kv, pending_ab = states
+
+    with torch.inference_mode():
+        out_truth = _uninterrupted_spec_truth(qkv_full, a_full, b_full, z_full, dims, layer_kw)
+        pk, pv, pa, pb = _split_packed_pending(pending_kv, pending_ab, h_k, h_v)
+        q_pf, k_pf, v_pf = _split_qkv_views(qkv_full[:, :prefill_len], h_k, h_v, d_k, d_v)
+        gated_delta_net(
+            q_pf,
+            k_pf,
+            v_pf,
+            a_full[:, :prefill_len],
+            b_full[:, :prefill_len],
+            norm_gate=z_full[:, :prefill_len],
+            state=state,
+            conv_state=conv_ring,
+            conv_state_pos=torch.zeros(batch, device=device, dtype=torch.int32),
+            commit=True,
+            **layer_kw,  # type: ignore[arg-type]
+        )
+
+        target = AcceleratorTarget.from_device(qkv_full.device)
+        cursors = [prefill_len] * batch
+        pending_len = torch.zeros(batch, device=device, dtype=torch.int32)
+        conv_pos = torch.tensor(cursors, device=device, dtype=torch.int32)
+        for round_acc in ([0, 3], [4, 2], [2, 5]):
+            conv_pos = torch.tensor(cursors, device=device, dtype=torch.int32)
+            qkv_step = torch.stack([qkv_full[b, c : c + verify_len] for b, c in enumerate(cursors)])
+            a_step = torch.stack([a_full[b, c : c + verify_len] for b, c in enumerate(cursors)])
+            b_step = torch.stack([b_full[b, c : c + verify_len] for b, c in enumerate(cursors)])
+            z_step = torch.stack([z_full[b, c : c + verify_len] for b, c in enumerate(cursors)])
+            q_s, k_s, v_s = _split_qkv_views(qkv_step, h_k, h_v, d_k, d_v)
+
+            def _verify_step(
+                qs: torch.Tensor = q_s,
+                ks: torch.Tensor = k_s,
+                vs: torch.Tensor = v_s,
+                a_: torch.Tensor = a_step,
+                b_: torch.Tensor = b_step,
+                z_: torch.Tensor = z_step,
+                cp: torch.Tensor = conv_pos,
+                pl: torch.Tensor = pending_len,
+            ) -> torch.Tensor:
+                return gated_delta_net(
+                    qs,
+                    ks,
+                    vs,
+                    a_,
+                    b_,
+                    norm_gate=z_,
+                    state=state,
+                    conv_state=conv_ring,
+                    conv_state_pos=cp,
+                    pending_key=pk,
+                    pending_value=pv,
+                    pending_g=pa,
+                    pending_beta=pb,
+                    pending_len=pl,
+                    commit=False,
+                    update_pending=True,
+                    **layer_kw,  # type: ignore[arg-type]
+                )
+
+            out_v, launched = _record_triton_launches(_verify_step)
+            assert isinstance(out_v, torch.Tensor)
+            if target.is_amd_hip:
+                assert launched == ["gdn_recurrent_kernel"], launched
+            for b, c in enumerate(cursors):
+                torch.testing.assert_close(
+                    out_v[b], out_truth[b, c : c + verify_len], atol=3e-2, rtol=3e-2
+                )
+                cursors[b] = c + round_acc[b]
+            pending_len = torch.tensor(round_acc, device=device, dtype=torch.int32)
+
+        if target.is_nvidia_cuda:
+            _assert_nvidia_split_v_verify_parity(
+                target,
+                dims,
+                qkv_full[:, :verify_len],
+                a_full[:, :verify_len],
+                b_full[:, :verify_len],
+                z_full[:, :verify_len],
+                states,
+                conv_pos,
+                pending_len,
+                layer_kw,
+            )
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_gdn_speculative_verify_graph_workspace_cudagraph(device: str) -> None:
+    """Verify fused speculative verify in GraphWorkspace + CUDAGraph wraps 4-slot ring cleanly."""
+    batch, dims, seq_len = 2, (8, 16, 128, 128), 6
+    h_k, h_v, d_k, d_v = dims
+    (static_qkv, static_a, static_b, static_z), states, layer_kw = _make_spec_verify_inputs(
+        batch,
+        seq_len,
+        dims,
+        device=device,
+        dtype=torch.bfloat16,
+        pend_cap=seq_len,
+        seed=4500,
+    )
+    static_state, static_conv, static_pkv, static_pab = states
+    shared_kw: dict[str, object] = {**layer_kw, "commit": False, "update_pending": True}
+
+    with torch.inference_mode():
+        static_pos = torch.zeros(batch, device=device, dtype=torch.int32)
+        static_plen = torch.zeros(batch, device=device, dtype=torch.int32)
+        static_out = torch.empty(batch, seq_len, h_v, d_v, device=device, dtype=torch.bfloat16)
+
+        def _body() -> torch.Tensor:
+            q_v, k_v, v_v = _split_qkv_views(static_qkv, h_k, h_v, d_k, d_v)
+            pk, pv, pa, pb = _split_packed_pending(static_pkv, static_pab, h_k, h_v)
+            return gated_delta_net(
+                q_v,
+                k_v,
+                v_v,
+                static_a,
+                static_b,
+                norm_gate=static_z,
+                state=static_state,
+                conv_state=static_conv,
+                conv_state_pos=static_pos,
+                pending_key=pk,
+                pending_value=pv,
+                pending_g=pa,
+                pending_beta=pb,
+                pending_len=static_plen,
+                **shared_kw,  # type: ignore[arg-type]
+            )
+
+        inits = tuple(t.clone() for t in states)
+        _body()
+        for dst, src in zip(states, inits, strict=True):
+            dst.copy_(src)
+        static_pos.zero_()
+        static_plen.zero_()
+        torch.cuda.synchronize()
+
+        workspace = GraphWorkspace(device)
+        graph = torch.cuda.CUDAGraph()
+        with workspace, torch.cuda.graph(graph):
+            captured_out, launched = _record_triton_launches(_body)
+            assert isinstance(captured_out, torch.Tensor)
+            static_out.copy_(captured_out)
+        if AcceleratorTarget.from_device(static_qkv.device).is_amd_hip:
+            assert launched == ["gdn_recurrent_kernel"], launched
+
+        for dst, src in zip(states, inits, strict=True):
+            dst.copy_(src)
+        ref_state, ref_conv, ref_pkv, ref_pab = (src.clone() for src in inits)
+        pos_cursor, prev_acc = [0, 3], [0, 0]
+
+        # Replay 10 steps (wrapping the 4-slot GraphWorkspace counter ring 2.5x).
+        for step in range(10):
+            torch.manual_seed(4600 + step)
+            for buf in (static_qkv, static_a, static_b, static_z):
+                buf.copy_(torch.randn_like(buf) * 0.2)
+            static_pos.copy_(torch.tensor(pos_cursor, device=device, dtype=torch.int32))
+            static_plen.copy_(torch.tensor(prev_acc, device=device, dtype=torch.int32))
+            graph.replay()
+            torch.cuda.synchronize()
+
+            q_v, k_v, v_v = _split_qkv_views(static_qkv, h_k, h_v, d_k, d_v)
+            pk_r, pv_r, pa_r, pb_r = _split_packed_pending(ref_pkv, ref_pab, h_k, h_v)
+            ref_out = gated_delta_net_reference(
+                q_v,
+                k_v,
+                v_v,
+                static_a,
+                static_b,
+                norm_gate=static_z,
+                state=ref_state,
+                conv_state=ref_conv,
+                conv_state_pos=static_pos,
+                pending_key=pk_r,
+                pending_value=pv_r,
+                pending_g=pa_r,
+                pending_beta=pb_r,
+                pending_len=static_plen,
+                **shared_kw,  # type: ignore[arg-type]
+            )
+            for act, ref in (
+                (static_out, ref_out),
+                (static_state, ref_state),
+                (static_pkv, ref_pkv),
+                (static_pab, ref_pab),
+            ):
+                torch.testing.assert_close(act, ref, atol=2.5e-2, rtol=2.5e-2)
+            assert torch.equal(static_conv, ref_conv)
+            prev_acc = [step % (seq_len + 1), (step * 2 + 1) % (seq_len + 1)]
+            pos_cursor = [pos_cursor[0] + prev_acc[0], pos_cursor[1] + prev_acc[1]]
+
+        assert torch.equal(workspace._slab, torch.zeros_like(workspace._slab))
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_gdn_speculative_verify_opcheck_and_compile(device: str) -> None:
+    """Verify ``opcheck`` and ``torch.compile(fullgraph=True, dynamic=True)`` for update_pending."""
+    dims = (4, 8, 64, 64)
+    h_k, h_v, d_k, d_v = dims
+    (qkv_op, g_op, b_op, z_op), (st_op, cs_op, pkv_op, pab_op), layer_kw = _make_spec_verify_inputs(
+        2, 4, dims, device=device, dtype=torch.bfloat16, pend_cap=6, seed=4700, zero_state=True
+    )
+    q_op, k_op, v_op = _split_qkv_views(qkv_op, h_k, h_v, d_k, d_v)
+
+    with torch.inference_mode():
+        # 1. opcheck on mutated (state, conv_state, pending_*) with packed split views.
+        pk_op, pv_op, pa_op, pb_op = _split_packed_pending(pkv_op, pab_op, h_k, h_v)
+        torch.library.opcheck(
+            torch.ops.piper_kernels.gated_delta_net.default,
+            (
+                q_op,
+                k_op,
+                v_op,
+                g_op,
+                b_op,
+                None,
+                True,
+                1e-6,
+                st_op.clone(),
+                None,
+                pk_op,
+                pv_op,
+                pa_op,
+                pb_op,
+                torch.tensor([0, 2], device=device, dtype=torch.int32),
+                False,
+                layer_kw["a_log"],
+                layer_kw["dt_bias"],
+                layer_kw["norm_weight"],
+                1e-6,
+                0.0,
+                z_op,
+                "silu",
+                layer_kw["conv_weight"],
+                layer_kw["conv_bias"],
+                cs_op.clone(),
+                torch.tensor([0, 3], device=device, dtype=torch.int32),
+                1,
+                "silu",
+                True,
+            ),
+        )
+
+        # 2. torch.compile(fullgraph=True, dynamic=True) with dynamic batch & seq_len.
+        a_log_t = layer_kw["a_log"]
+        dt_bias_t = layer_kw["dt_bias"]
+        norm_w_t = layer_kw["norm_weight"]
+        conv_w_t = layer_kw["conv_weight"]
+        conv_b_t = layer_kw["conv_bias"]
+        torch._dynamo.reset()
+        counter = CompileCounterWithBackend("inductor")
+        compiled_fn = torch.compile(
+            lambda q_, k_, v_, a_, b_, z_, st_, cs_, cp_, pkv_, pab_, pl_: gated_delta_net(
+                q_,
+                k_,
+                v_,
+                a_,
+                b_,
+                a_log=a_log_t,  # type: ignore[arg-type]
+                dt_bias=dt_bias_t,  # type: ignore[arg-type]
+                norm_weight=norm_w_t,  # type: ignore[arg-type]
+                norm_eps=1e-6,
+                norm_gate=z_,
+                state=st_,
+                conv_weight=conv_w_t,  # type: ignore[arg-type]
+                conv_bias=conv_b_t,  # type: ignore[arg-type]
+                conv_state=cs_,
+                conv_state_pos=cp_,
+                pending_key=pkv_.split((h_k, h_v), dim=2)[0],
+                pending_value=pkv_.split((h_k, h_v), dim=2)[1],
+                pending_g=pab_.split((h_v, h_v), dim=2)[0],
+                pending_beta=pab_.split((h_v, h_v), dim=2)[1],
+                pending_len=pl_,
+                commit=False,
+                update_pending=True,
+            ),
+            backend=counter,
+            fullgraph=True,
+            dynamic=True,
+        )
+        for idx_dyn, (batch_dyn, seq_dyn) in enumerate(((2, 4), (3, 6), (1, 1))):
+            (qkv_d, a_d, b_d, z_d), (st_d, cs_d, pkv_d, pab_d), _ = _make_spec_verify_inputs(
+                batch_dyn,
+                seq_dyn,
+                dims,
+                device=device,
+                dtype=torch.bfloat16,
+                pend_cap=8,
+                seed=4710 + idx_dyn,
+            )
+            q_d, k_d, v_d = _split_qkv_views(qkv_d, h_k, h_v, d_k, d_v)
+            cp_d = torch.zeros(batch_dyn, device=device, dtype=torch.int32)
+            pl_d = torch.full((batch_dyn,), 2, device=device, dtype=torch.int32)
+            st_r, cs_r, pkv_r, pab_r = st_d.clone(), cs_d.clone(), pkv_d.clone(), pab_d.clone()
+            if idx_dyn < 2:
+                for t_mark in (q_d, k_d, v_d, a_d, b_d, z_d, st_d, cs_d, cp_d, pkv_d, pab_d, pl_d):
+                    torch._dynamo.mark_dynamic(t_mark, 0)
+                for t_mark in (q_d, k_d, v_d, a_d, b_d, z_d):
+                    torch._dynamo.mark_dynamic(t_mark, 1)
+            out_c = compiled_fn(q_d, k_d, v_d, a_d, b_d, z_d, st_d, cs_d, cp_d, pkv_d, pab_d, pl_d)
+            pk_r, pv_r, pa_r, pb_r = _split_packed_pending(pkv_r, pab_r, h_k, h_v)
+            out_r = gated_delta_net_reference(
+                q_d,
+                k_d,
+                v_d,
+                a_d,
+                b_d,
+                norm_gate=z_d,
+                state=st_r,
+                conv_state=cs_r,
+                conv_state_pos=cp_d,
+                pending_key=pk_r,
+                pending_value=pv_r,
+                pending_g=pa_r,
+                pending_beta=pb_r,
+                pending_len=pl_d,
+                commit=False,
+                update_pending=True,
+                **layer_kw,  # type: ignore[arg-type]
+            )
+            for act, ref in ((out_c, out_r), (st_d, st_r), (pkv_d, pkv_r), (pab_d, pab_r)):
+                torch.testing.assert_close(act, ref, atol=2.5e-2, rtol=2.5e-2)
+            assert torch.equal(cs_d, cs_r)
+            if idx_dyn == 1:
+                assert counter.frame_count == 1

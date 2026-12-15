@@ -64,15 +64,21 @@ class AmdRecurrentBackend:
                 block_v=cfg.block_v, num_warps=cfg.num_warps, lds_only_fences=True
             )
         if inputs.block_k <= 128:
-            if inputs.has_rms_norm and (
-                0 < inputs.d_v <= 32 or (cfg.prefer_full_rms_norm and 0 < inputs.d_v <= rms_max)
-            ):
-                full_v = max(16, next_pow2(inputs.d_v))
-                return GdnRecurrentPlan(
-                    block_v=full_v,
-                    num_warps=16 if full_v > 64 else 8,
-                    lds_only_fences=True,
-                )
+            if inputs.has_rms_norm and 0 < inputs.d_v <= rms_max:
+                if inputs.d_v <= 64 or cfg.prefer_full_rms_norm:
+                    full_v = max(16, next_pow2(inputs.d_v))
+                    return GdnRecurrentPlan(
+                        block_v=full_v,
+                        num_warps=16 if full_v > 64 else 8,
+                        lds_only_fences=True,
+                    )
+                if cfg.fuse_norm_split_v:
+                    return GdnRecurrentPlan(
+                        block_v=32,
+                        num_warps=4,
+                        lds_only_fences=True,
+                        fuse_norm_split_v=True,
+                    )
             return GdnRecurrentPlan(
                 block_v=cfg.block_v, num_warps=cfg.num_warps, lds_only_fences=True
             )

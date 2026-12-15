@@ -252,6 +252,7 @@ def _validate_gdn_call(  # noqa: PLR0913 - mirrors gated_delta_net custom_op sch
     conv_state_pos: torch.Tensor | None,
     conv_dilation: int,
     conv_activation: str | None,
+    update_pending: bool = False,
     check_target: bool | None = None,
     consume_prevalidated: bool = False,
 ) -> tuple[ValidatedGdnArgs, tuple[torch.Tensor | None, ...], bool]:
@@ -312,6 +313,7 @@ def _validate_gdn_call(  # noqa: PLR0913 - mirrors gated_delta_net custom_op sch
         conv_state_pos,
         conv_dilation,
         conv_activation,
+        update_pending,
     )
     fake_or_compiling = (
         is_fake_or_compiling(tensors) if check_target is None else (not check_target)
@@ -324,7 +326,17 @@ def _validate_gdn_call(  # noqa: PLR0913 - mirrors gated_delta_net custom_op sch
     return validated, tensors, fake_or_compiling
 
 
-@torch.library.custom_op("piper_kernels::gated_delta_net", mutates_args=("state", "conv_state"))
+@torch.library.custom_op(
+    "piper_kernels::gated_delta_net",
+    mutates_args=(
+        "state",
+        "conv_state",
+        "pending_key",
+        "pending_value",
+        "pending_g",
+        "pending_beta",
+    ),
+)
 def _gated_delta_net_op(  # noqa: PLR0913, PLR0917 - PyTorch custom_op schema requires flat positional args
     query: torch.Tensor,
     key: torch.Tensor,
@@ -355,6 +367,7 @@ def _gated_delta_net_op(  # noqa: PLR0913, PLR0917 - PyTorch custom_op schema re
     conv_state_pos: torch.Tensor | None = None,
     conv_dilation: int = 1,
     conv_activation: str | None = "silu",
+    update_pending: bool = False,
 ) -> torch.Tensor:
     validated, _, _ = _validate_gdn_call(
         query,
@@ -386,6 +399,7 @@ def _gated_delta_net_op(  # noqa: PLR0913, PLR0917 - PyTorch custom_op schema re
         conv_state_pos=conv_state_pos,
         conv_dilation=conv_dilation,
         conv_activation=conv_activation,
+        update_pending=update_pending,
         consume_prevalidated=True,
     )
 
@@ -430,6 +444,7 @@ def _gated_delta_net_op(  # noqa: PLR0913, PLR0917 - PyTorch custom_op schema re
         conv_state_pos=conv_state_pos,
         conv_dilation=conv_dilation,
         conv_activation=conv_act,
+        update_pending=update_pending,
     )
 
 
@@ -464,6 +479,7 @@ def _gated_delta_net_fake(  # noqa: PLR0913, PLR0917 - mirrors custom_op schema
     conv_state_pos: torch.Tensor | None = None,
     conv_dilation: int = 1,
     conv_activation: str | None = "silu",
+    update_pending: bool = False,
 ) -> torch.Tensor:
     _validate_gdn_call(
         query,
@@ -495,6 +511,7 @@ def _gated_delta_net_fake(  # noqa: PLR0913, PLR0917 - mirrors custom_op schema
         conv_state_pos=conv_state_pos,
         conv_dilation=conv_dilation,
         conv_activation=conv_activation,
+        update_pending=update_pending,
         check_target=False,
     )
     return torch.empty(
@@ -535,6 +552,7 @@ def gated_delta_net(  # noqa: PLR0913 - unified decode/prefill/MTP operator sign
     conv_state_pos: torch.Tensor | None = None,
     conv_dilation: int = 1,
     conv_activation: Literal["silu"] | None = "silu",
+    update_pending: bool = False,
 ) -> torch.Tensor:
     """Apply Gated DeltaNet recurrence across decode, MTP verify, and chunked prefill.
 
@@ -603,26 +621,37 @@ def gated_delta_net(  # noqa: PLR0913 - unified decode/prefill/MTP operator sign
         conv_weight: Optional causal depthwise 1-D convolution weights of shape
             ``[channels, kernel_size]`` or ``[channels, 1, kernel_size]`` where
             ``channels = 2 * h_k * d_k + h_v * d_v`` ordered ``[Q, K, V]``. Enables
-            fused ``causal_conv1d`` directly inside ``M=1`` (and race-free short-seq)
-            recurrent decode, and seamless ring-mode ``causal_conv1d`` + chunked prefill
-            for longer sequences. Cannot be combined with ``pending_*``.
+            fused ``causal_conv1d`` directly inside ``M=1`` (and race-free short-seq /
+            speculative verify) recurrent execution, and seamless ring-mode ``causal_conv1d``
+            + chunked prefill for longer sequences. Can be combined with ``pending_*``
+            (where ``pending_*`` stores already-convolved keys/values and raw gates).
         conv_bias: Optional 1-D bias ``[channels]`` for fused ``causal_conv1d``
             (requires ``conv_weight``).
         conv_state: Optional caller-owned circular ring buffer of shape
             ``[num_slots, ring_size, channels]`` in ``query.dtype`` with
             ``ring_size >= (kernel_size - 1) * conv_dilation + 1`` (e.g., ``ring_size=4``
             for ``kernel_size=4, conv_dilation=1``). Requires ``conv_weight`` and
-            ``conv_state_pos``; mutated in place when ``commit=True`` and ``state_len > 0``.
+            ``conv_state_pos``; mutated in place when ``commit=True`` or
+            ``update_pending=True`` and ``state_len > 0``.
         conv_state_pos: Optional read-only 1-D ``int32`` ring cursor ``[batch]`` (token
             position modulo ``ring_size`` before this step; requires ``conv_state``). When
-            ``commit=True`` and ``ring_size >= state_len + seq_len``, all ``seq_len`` raw
-            tokens are written into disjoint free ring slots ``(pos .. pos + seq_len - 1)``
-            without overwriting prior history. Never mutated by ``gated_delta_net``,
-            enabling single-graph CUDA/HIP Graph decode replay with zero cross-CTA races.
+            ``commit=True`` (or ``update_pending=True``) and
+            ``ring_size >= state_len + seq_len``, all ``seq_len`` raw tokens are written into
+            disjoint free ring slots ``(pos .. pos + seq_len - 1)`` without overwriting prior
+            history. Never mutated by ``gated_delta_net``, enabling single-graph CUDA/HIP
+            Graph decode/verify replay with zero cross-CTA races.
         conv_dilation: Positive integer tap spacing for fused ``causal_conv1d``;
             defaults to ``1``.
         conv_activation: Activation applied after fused ``causal_conv1d`` (``"silu"``
             or ``None``; defaults to ``"silu"``).
+        update_pending: When ``True`` (requires ``commit=False`` and ``pending_*`` with
+            ``pending_cap >= seq_len``), overwrites ``pending_key[:, :seq_len]`` and
+            ``pending_value[:, :seq_len]`` with post-conv keys/values (or raw keys/values if
+            ``conv_weight is None``) and ``pending_g[:, :seq_len]`` /
+            ``pending_beta[:, :seq_len]`` with raw ``g`` / ``beta`` after replaying the prior
+            pending prefix. Also commits all ``seq_len`` raw tokens into disjoint
+            ``conv_state`` ring slots when ``conv_state`` is provided (requiring
+            ``ring_size >= state_len + seq_len`` when ``state_len > 0``).
 
     Returns:
         Output activations of shape ``[batch, seq_len, h_v, d_v]`` in ``query.dtype``.
@@ -661,6 +690,7 @@ def gated_delta_net(  # noqa: PLR0913 - unified decode/prefill/MTP operator sign
         conv_state_pos=conv_state_pos,
         conv_dilation=conv_dilation,
         conv_activation=conv_activation,
+        update_pending=update_pending,
     )
     op_args = (
         query,
@@ -692,6 +722,7 @@ def gated_delta_net(  # noqa: PLR0913 - unified decode/prefill/MTP operator sign
         conv_state_pos,
         conv_dilation,
         conv_activation,
+        update_pending,
     )
     with _PREVALIDATED_GDN.bind(tensors, None if fake_or_compiling else validated):
         return torch.ops.piper_kernels.gated_delta_net.default(*op_args)

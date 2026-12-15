@@ -48,6 +48,7 @@ class GdnRecurrentInputs:
     total_heads: int = 0
     commit: bool = True
     state_contiguous: bool = False
+    has_pending: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,6 +58,7 @@ class GdnRecurrentPlan:
     block_v: int
     num_warps: int
     lds_only_fences: bool = False
+    fuse_norm_split_v: bool = False
 
 
 @dataclass(frozen=True, slots=True)

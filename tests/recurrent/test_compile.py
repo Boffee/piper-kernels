@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import pytest
 from _compile_resources import (
     REQUIRES_LINUX_HIP,
@@ -173,6 +175,272 @@ def test_causal_conv1d_kernels_compile_zero_spills(target: GPUTarget) -> None:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class _ConvRecOpts:
+    bk: int
+    d_v: int = 128
+    has_rms_norm: bool = False
+    seq_len: int = 1
+    use_qk_l2norm: bool = True
+    pow2_ring: bool = True
+    commit_x: bool = True
+    has_pending: bool = False
+    update_pending: bool = False
+    force_split_v_norm: bool = False
+    o_tmp_dtype: str = "*bf16"
+
+
+def _build_conv_rec_spec(
+    target: GPUTarget,
+    accel: AcceleratorTarget,
+    be: RecurrentBackend,
+    rec_sig: dict[str, str],
+    opts: _ConvRecOpts,
+) -> tuple[ASTSource, int, int | None, bool]:
+    sched = be.plan_gdn_recurrent(
+        accel,
+        GdnRecurrentInputs(
+            block_k=opts.bk,
+            d_v=opts.d_v,
+            has_rms_norm=opts.has_rms_norm and opts.use_qk_l2norm,
+            seq_len=opts.seq_len if opts.use_qk_l2norm else max(opts.seq_len, 4),
+            commit=opts.commit_x,
+            has_pending=opts.has_pending,
+        ),
+    )
+    fuse_norm = opts.has_rms_norm and sched.block_v >= opts.d_v
+    grid_v = (opts.d_v + sched.block_v - 1) // sched.block_v
+    fuse_norm_split_v = (
+        opts.has_rms_norm
+        and (not fuse_norm)
+        and (sched.fuse_norm_split_v or opts.force_split_v_norm)
+        and grid_v > 1
+        and opts.d_v <= 256
+    )
+    norm_fused = fuse_norm or fuse_norm_split_v
+    full_v = 1
+    if fuse_norm_split_v:
+        full_v = 16
+        while full_v < opts.d_v:
+            full_v *= 2
+    sig = (
+        {**rec_sig, "o_tmp_ptr": opts.o_tmp_dtype}
+        if (not opts.has_rms_norm or norm_fused)
+        else {**rec_sig, "o_ptr": "*fp32"}
+    )
+    has_bar = fuse_norm_split_v or opts.update_pending
+    return (
+        ASTSource(
+            gdn_recurrent_kernel,
+            sig,
+            constexprs={
+                "has_g": True,
+                "fuse_softplus": True,
+                "has_dt_bias": True,
+                "use_qk_l2norm": opts.use_qk_l2norm,
+                "fuse_norm": fuse_norm,
+                "fuse_norm_split_v": fuse_norm_split_v,
+                "has_norm_weight": norm_fused,
+                "has_norm_gate": norm_fused,
+                "norm_gate_silu": True,
+                "has_state": True,
+                "has_state_indices": True,
+                "has_pending": opts.has_pending,
+                "update_pending": opts.update_pending,
+                "pk_multi_cta": opts.update_pending,
+                "ab_multi_cta": opts.update_pending and grid_v > 1,
+                "has_conv": True,
+                "has_conv_bias": True,
+                "apply_silu": True,
+                "has_conv_state": True,
+                "pow2_ring": opts.pow2_ring,
+                "kernel_size": 4,
+                "commit_x": opts.commit_x,
+                "commit_conv": opts.commit_x or opts.update_pending,
+                "accelerator_backend": target.backend,
+                "block_k": opts.bk,
+                "block_v": sched.block_v,
+                "full_v": full_v,
+                "grid_v": grid_v if has_bar else 1,
+            },
+        ),
+        sched.num_warps,
+        None,
+        sched.lds_only_fences,
+    )
+
+
+def _gdn_conv_spec_groups(
+    target: GPUTarget,
+    accel: AcceleratorTarget,
+    be: RecurrentBackend,
+    rec_sig: dict[str, str],
+) -> dict[str, list[tuple[ASTSource, int, int | None, bool]]]:
+    def _spec(opts: _ConvRecOpts) -> tuple[ASTSource, int, int | None, bool]:
+        return _build_conv_rec_spec(target, accel, be, rec_sig, opts)
+
+    conv_recurrent_d128_specs = [
+        _spec(_ConvRecOpts(128, d_v=128, has_rms_norm=False, pow2_ring=True)),
+        _spec(_ConvRecOpts(128, d_v=128, has_rms_norm=False, pow2_ring=False)),
+        _spec(_ConvRecOpts(128, d_v=128, has_rms_norm=False, pow2_ring=True, commit_x=False)),
+        _spec(_ConvRecOpts(128, d_v=128, has_rms_norm=True, pow2_ring=True)),
+        _spec(_ConvRecOpts(128, d_v=128, has_rms_norm=True, use_qk_l2norm=False)),
+    ]
+    conv_recurrent_aux_specs = [
+        _spec(_ConvRecOpts(64, d_v=64, has_rms_norm=True, pow2_ring=True)),
+        _spec(_ConvRecOpts(64, d_v=64, has_rms_norm=True, use_qk_l2norm=False)),
+        _spec(_ConvRecOpts(64, d_v=64, has_rms_norm=False, pow2_ring=True)),
+        _spec(_ConvRecOpts(64, d_v=32, has_rms_norm=True, pow2_ring=False)),
+        _spec(_ConvRecOpts(256, d_v=128, has_rms_norm=False, pow2_ring=True)),
+    ]
+    if target.backend == "cuda" and accel.architecture in ("sm80", "sm86", "sm89"):
+        sched_h48 = be.plan_gdn_recurrent(
+            accel,
+            GdnRecurrentInputs(
+                block_k=128,
+                d_v=128,
+                has_rms_norm=True,
+                total_heads=48,
+                commit=True,
+                state_contiguous=True,
+            ),
+        )
+        eq1_keys = {
+            "stride_qd",
+            "stride_kd",
+            "stride_vd",
+            "stride_nw",
+            "stride_zd",
+            "stride_wk",
+            "stride_cb",
+            "stride_cp",
+            "stride_sv",
+            "stride_si",
+            "stride_pkd",
+            "stride_pvd",
+            "stride_pl",
+        }
+        contig_sig = {k: v for k, v in rec_sig.items() if k not in eq1_keys}
+        contig_sig["o_ptr"] = "*fp32"
+        arg_names = list(gdn_recurrent_kernel.arg_names)
+        div16_keys = (
+            "state_ptr",
+            "q_ptr",
+            "k_ptr",
+            "v_ptr",
+            "o_ptr",
+            "d_k",
+            "d_v",
+            "stride_sb",
+            "stride_sh",
+            "stride_sk",
+            "stride_ob",
+            "stride_ot",
+            "stride_oh",
+        )
+        contig_attrs = {(arg_names.index(k),): [["tt.divisibility", 16]] for k in div16_keys}
+        conv_recurrent_d128_specs.append(
+            (
+                ASTSource(
+                    gdn_recurrent_kernel,
+                    contig_sig,
+                    constexprs={
+                        "has_g": True,
+                        "fuse_softplus": True,
+                        "has_dt_bias": True,
+                        "use_qk_l2norm": True,
+                        "fuse_norm": False,
+                        "fuse_norm_split_v": False,
+                        "has_norm_weight": False,
+                        "has_norm_gate": False,
+                        "norm_gate_silu": True,
+                        "has_state": True,
+                        "has_state_indices": True,
+                        "has_pending": False,
+                        "update_pending": False,
+                        "pk_multi_cta": False,
+                        "ab_multi_cta": False,
+                        "has_conv": True,
+                        "has_conv_bias": True,
+                        "apply_silu": True,
+                        "has_conv_state": True,
+                        "pow2_ring": True,
+                        "kernel_size": 4,
+                        "commit_x": True,
+                        "commit_conv": True,
+                        "accelerator_backend": "cuda",
+                        "block_k": 128,
+                        "block_v": sched_h48.block_v,
+                        "full_v": 1,
+                        "grid_v": 1,
+                        **dict.fromkeys(eq1_keys, 1),
+                    },
+                    attrs=contig_attrs,
+                ),
+                sched_h48.num_warps,
+                None,
+                sched_h48.lds_only_fences,
+            )
+        )
+    groups: dict[str, list[tuple[ASTSource, int, int | None, bool]]] = {
+        "conv_recurrent_d128": conv_recurrent_d128_specs,
+        "conv_recurrent_aux": conv_recurrent_aux_specs,
+        "conv_recurrent_spec_verify": [
+            _spec(
+                _ConvRecOpts(
+                    128,
+                    d_v=128,
+                    has_rms_norm=True,
+                    seq_len=6,
+                    pow2_ring=True,
+                    commit_x=False,
+                    has_pending=True,
+                    update_pending=True,
+                    force_split_v_norm=True,
+                    o_tmp_dtype="*bf16",
+                )
+            ),
+            _spec(
+                _ConvRecOpts(
+                    128,
+                    d_v=128,
+                    has_rms_norm=True,
+                    seq_len=6,
+                    pow2_ring=False,
+                    commit_x=False,
+                    has_pending=True,
+                    update_pending=True,
+                    force_split_v_norm=True,
+                    o_tmp_dtype="*fp32",
+                )
+            ),
+            _spec(
+                _ConvRecOpts(
+                    128,
+                    d_v=128,
+                    has_rms_norm=False,
+                    seq_len=6,
+                    pow2_ring=True,
+                    commit_x=False,
+                    has_pending=True,
+                    update_pending=True,
+                )
+            ),
+        ],
+    }
+    if target.backend == "hip":
+        groups["conv_recurrent_rdna4_mt"] = [
+            _spec(_ConvRecOpts(128, d_v=128, has_rms_norm=True, seq_len=4, pow2_ring=True)),
+            _spec(_ConvRecOpts(128, d_v=128, has_rms_norm=True, seq_len=4, pow2_ring=False)),
+            _spec(
+                _ConvRecOpts(
+                    128, d_v=128, has_rms_norm=True, seq_len=4, pow2_ring=True, commit_x=False
+                )
+            ),
+        ]
+    return groups
+
+
 def _gdn_zero_spill_spec_groups(
     target: GPUTarget,
 ) -> dict[str, list[tuple[ASTSource, int, int | None, bool]]]:
@@ -206,6 +474,8 @@ def _gdn_zero_spill_spec_groups(
         "pg_ptr": "*fp32",
         "pb_ptr": "*fp32",
         "plen_ptr": "*i32",
+        "bar_ptr": "*i32",
+        "o_tmp_ptr": "*bf16",
         "o_ptr": "*bf16",
         **dict.fromkeys(
             (
@@ -219,6 +489,8 @@ def _gdn_zero_spill_spec_groups(
                 "num_conv_slots",
                 "ring_size",
                 "pend_cap",
+                "ab_bar_off",
+                "norm_bar_off",
             ),
             "i32",
         ),
@@ -280,6 +552,9 @@ def _gdn_zero_spill_spec_groups(
                 "stride_pbt",
                 "stride_pbh",
                 "stride_pl",
+                "stride_otb",
+                "stride_ott",
+                "stride_oth",
                 "stride_ob",
                 "stride_ot",
                 "stride_oh",
@@ -515,10 +790,26 @@ def _gdn_zero_spill_spec_groups(
     ) -> tuple[ASTSource, int, int | None, bool]:
         rec = be.plan_gdn_recurrent(
             accel,
-            GdnRecurrentInputs(block_k=block_k, d_v=d_v, has_rms_norm=fused, seq_len=seq_len),
+            GdnRecurrentInputs(
+                block_k=block_k,
+                d_v=d_v,
+                has_rms_norm=fused,
+                seq_len=seq_len,
+                has_pending=True,
+            ),
         )
         fuse_norm = fused and d_v > 0 and rec.block_v >= d_v
-        sig = {**rec_sig, "o_ptr": "*fp32"} if (fused and not fuse_norm) else rec_sig
+        grid_v = (d_v + rec.block_v - 1) // rec.block_v if d_v > 0 else 1
+        fuse_norm_split_v = (
+            fused and (not fuse_norm) and rec.fuse_norm_split_v and grid_v > 1 and d_v <= 256
+        )
+        norm_fused = fuse_norm or fuse_norm_split_v
+        full_v = 1
+        if fuse_norm_split_v:
+            full_v = 16
+            while full_v < d_v:
+                full_v *= 2
+        sig = {**rec_sig, "o_ptr": "*fp32"} if (fused and not norm_fused) else rec_sig
         return (
             ASTSource(
                 gdn_recurrent_kernel,
@@ -529,12 +820,16 @@ def _gdn_zero_spill_spec_groups(
                     "has_dt_bias": fused,
                     "use_qk_l2norm": True,
                     "fuse_norm": fuse_norm,
-                    "has_norm_weight": fuse_norm,
-                    "has_norm_gate": fuse_norm,
+                    "fuse_norm_split_v": fuse_norm_split_v,
+                    "has_norm_weight": norm_fused,
+                    "has_norm_gate": norm_fused,
                     "norm_gate_silu": True,
                     "has_state": True,
                     "has_state_indices": True,
                     "has_pending": True,
+                    "update_pending": False,
+                    "pk_multi_cta": False,
+                    "ab_multi_cta": False,
                     "has_conv": False,
                     "has_conv_bias": False,
                     "apply_silu": False,
@@ -542,8 +837,12 @@ def _gdn_zero_spill_spec_groups(
                     "pow2_ring": False,
                     "kernel_size": 1,
                     "commit_x": True,
+                    "commit_conv": True,
+                    "accelerator_backend": target.backend,
                     "block_k": block_k,
                     "block_v": rec.block_v,
+                    "full_v": full_v,
+                    "grid_v": grid_v if fuse_norm_split_v else 1,
                 },
             ),
             rec.num_warps,
@@ -699,173 +998,22 @@ def _gdn_zero_spill_spec_groups(
             ]
         )
 
-    def _conv_rec_spec(
-        bk: int,
-        *,
-        d_v: int = 128,
-        has_rms_norm: bool = False,
-        seq_len: int = 1,
-        use_qk_l2norm: bool = True,
-        pow2_ring: bool = True,
-        kernel_size: int = 4,
-        commit_x: bool = True,
-    ) -> tuple[ASTSource, int, int | None, bool]:
-        sched = be.plan_gdn_recurrent(
-            accel,
-            GdnRecurrentInputs(
-                block_k=bk,
-                d_v=d_v,
-                has_rms_norm=has_rms_norm and use_qk_l2norm,
-                seq_len=seq_len if use_qk_l2norm else max(seq_len, 4),
-                commit=commit_x,
-            ),
-        )
-        fuse_norm = has_rms_norm and sched.block_v >= d_v
-        sig = rec_sig if (not has_rms_norm or fuse_norm) else {**rec_sig, "o_ptr": "*fp32"}
-        return (
-            ASTSource(
-                gdn_recurrent_kernel,
-                sig,
-                constexprs={
-                    "has_g": True,
-                    "fuse_softplus": True,
-                    "has_dt_bias": True,
-                    "use_qk_l2norm": use_qk_l2norm,
-                    "fuse_norm": fuse_norm,
-                    "has_norm_weight": fuse_norm,
-                    "has_norm_gate": fuse_norm,
-                    "norm_gate_silu": True,
-                    "has_state": True,
-                    "has_state_indices": True,
-                    "has_pending": False,
-                    "has_conv": True,
-                    "has_conv_bias": True,
-                    "apply_silu": True,
-                    "has_conv_state": True,
-                    "pow2_ring": pow2_ring,
-                    "kernel_size": kernel_size,
-                    "commit_x": commit_x,
-                    "block_k": bk,
-                    "block_v": sched.block_v,
-                },
-            ),
-            sched.num_warps,
-            None,
-            sched.lds_only_fences,
-        )
-
-    conv_recurrent_d128_specs: list[tuple[ASTSource, int, int | None, bool]] = [
-        _conv_rec_spec(128, d_v=128, has_rms_norm=False, pow2_ring=True),
-        _conv_rec_spec(128, d_v=128, has_rms_norm=False, pow2_ring=False),
-        _conv_rec_spec(128, d_v=128, has_rms_norm=False, pow2_ring=True, commit_x=False),
-        _conv_rec_spec(128, d_v=128, has_rms_norm=True, pow2_ring=True),
-        _conv_rec_spec(128, d_v=128, has_rms_norm=True, use_qk_l2norm=False),
-    ]
-    conv_recurrent_aux_specs: list[tuple[ASTSource, int, int | None, bool]] = [
-        _conv_rec_spec(64, d_v=64, has_rms_norm=True, pow2_ring=True),
-        _conv_rec_spec(64, d_v=64, has_rms_norm=True, use_qk_l2norm=False),
-        _conv_rec_spec(64, d_v=64, has_rms_norm=False, pow2_ring=True),
-        _conv_rec_spec(64, d_v=32, has_rms_norm=True, pow2_ring=False),
-        _conv_rec_spec(256, d_v=128, has_rms_norm=False, pow2_ring=True),
-    ]
-    if target.backend == "cuda" and accel.architecture in ("sm80", "sm86", "sm89"):
-        # Wider-head (total_heads >= 48) commit=True path requires contiguous 16-aligned state.
-        sched_h48 = be.plan_gdn_recurrent(
-            accel,
-            GdnRecurrentInputs(
-                block_k=128,
-                d_v=128,
-                has_rms_norm=True,
-                total_heads=48,
-                commit=True,
-                state_contiguous=True,
-            ),
-        )
-        eq1_keys = {
-            "stride_qd",
-            "stride_kd",
-            "stride_vd",
-            "stride_nw",
-            "stride_zd",
-            "stride_wk",
-            "stride_cb",
-            "stride_cp",
-            "stride_sv",
-            "stride_si",
-            "stride_pkd",
-            "stride_pvd",
-            "stride_pl",
-        }
-        contig_sig = {k: v for k, v in rec_sig.items() if k not in eq1_keys}
-        contig_sig["o_ptr"] = "*fp32"
-        arg_names = list(gdn_recurrent_kernel.arg_names)
-        div16_keys = (
-            "state_ptr",
-            "q_ptr",
-            "k_ptr",
-            "v_ptr",
-            "o_ptr",
-            "d_k",
-            "d_v",
-            "stride_sb",
-            "stride_sh",
-            "stride_sk",
-            "stride_ob",
-            "stride_ot",
-            "stride_oh",
-        )
-        contig_attrs = {(arg_names.index(k),): [["tt.divisibility", 16]] for k in div16_keys}
-        conv_recurrent_d128_specs.append(
-            (
-                ASTSource(
-                    gdn_recurrent_kernel,
-                    contig_sig,
-                    constexprs={
-                        "has_g": True,
-                        "fuse_softplus": True,
-                        "has_dt_bias": True,
-                        "use_qk_l2norm": True,
-                        "fuse_norm": False,
-                        "has_norm_weight": False,
-                        "has_norm_gate": False,
-                        "norm_gate_silu": True,
-                        "has_state": True,
-                        "has_state_indices": True,
-                        "has_pending": False,
-                        "has_conv": True,
-                        "has_conv_bias": True,
-                        "apply_silu": True,
-                        "has_conv_state": True,
-                        "pow2_ring": True,
-                        "kernel_size": 4,
-                        "commit_x": True,
-                        "block_k": 128,
-                        "block_v": sched_h48.block_v,
-                        **dict.fromkeys(eq1_keys, 1),
-                    },
-                    attrs=contig_attrs,
-                ),
-                sched_h48.num_warps,
-                None,
-                sched_h48.lds_only_fences,
-            )
-        )
-    groups: dict[str, list[tuple[ASTSource, int, int | None, bool]]] = {
+    return {
         "recurrent": recurrent_specs,
         "chunk_prep": chunk_prep_specs,
         "chunk_scan_out": chunk_scan_out_specs,
-        "conv_recurrent_d128": conv_recurrent_d128_specs,
-        "conv_recurrent_aux": conv_recurrent_aux_specs,
+        **_gdn_conv_spec_groups(target, accel, be, rec_sig),
     }
-    if target.backend == "hip":
-        groups["conv_recurrent_rdna4_mt"] = [
-            _conv_rec_spec(128, d_v=128, has_rms_norm=True, seq_len=4, pow2_ring=True),
-            _conv_rec_spec(128, d_v=128, has_rms_norm=True, seq_len=4, pow2_ring=False),
-            _conv_rec_spec(
-                128, d_v=128, has_rms_norm=True, seq_len=4, pow2_ring=True, commit_x=False
-            ),
-        ]
-    return groups
+
+
+def _uses_last_cta_atomics(source: ASTSource) -> bool:
+    if source.fn is not gdn_recurrent_kernel:
+        return False
+    arg_names = source.fn.arg_names
+    return bool(
+        source.constants.get((arg_names.index("fuse_norm_split_v"),))
+        or source.constants.get((arg_names.index("update_pending"),))
+    )
 
 
 _GDN_COMMON_GROUPS = (
@@ -874,6 +1022,7 @@ _GDN_COMMON_GROUPS = (
     "chunk_scan_out",
     "conv_recurrent_d128",
     "conv_recurrent_aux",
+    "conv_recurrent_spec_verify",
 )
 _GDN_PRIMARY_COMPILE_CASES = [
     *[
@@ -898,12 +1047,32 @@ def test_gdn_and_gate_kernels_compile_zero_spills(target: GPUTarget, group: str)
     for source, num_warps, num_stages, lds_only_fences in _gdn_zero_spill_spec_groups(target)[
         group
     ]:
-        compile_and_assert_zero_spills(
+        uses_bar = _uses_last_cta_atomics(source)
+        compiled = compile_and_assert_zero_spills(
             source,
             target,
             _compile_options(num_warps, num_stages, lds_only_fences),
-            check_lds_only_fences=lds_only_fences,
+            check_global_scratch=target.backend == "hip",
+            check_lds_only_fences=lds_only_fences and (not uses_bar),
         )
+        if uses_bar and target.backend == "hip":
+            amdgcn = compiled.asm["amdgcn"]
+            assert isinstance(amdgcn, str)
+            assert "s_wait_storecnt 0x0" in amdgcn
+            assert "global_atomic_add_u32" in amdgcn
+            assert "global_atomic_swap_b32" in amdgcn
+            assert "scope:SCOPE_DEV" in amdgcn
+            # Only the arrive_last_cta device-scope acq_rel atomics (at most 3) emit global_inv;
+            # inner recurrence reductions remain LDS-only with zero global_inv.
+            assert amdgcn.count("global_inv") <= 3
+        elif uses_bar and target.backend == "cuda":
+            ptx = compiled.asm["ptx"]
+            assert isinstance(ptx, str)
+            assert "atom.global.gpu.acq_rel.add.u32" in ptx
+            assert "atom.global.gpu.relaxed.exch.b32" in ptx
+            if source.constants.get((source.fn.arg_names.index("fuse_norm_split_v"),)):
+                assert "st.global.cg." in ptx
+                assert "ld.global.cg." in ptx
 
 
 @pytest.mark.parametrize(
@@ -932,15 +1101,52 @@ def test_gdn_and_gate_kernels_secondary_targets_smoke_compile_zero_spills(
             and _constexpr(spec[0], "use_qk_l2norm")
             and (_constexpr(spec[0], "fuse_norm") or spec[0].signature["o_ptr"] == "*fp32")
         ),
+        groups["conv_recurrent_spec_verify"][0],
         next(
             spec for spec in groups["chunk_scan_out"] if spec[0].fn is gdn_chunk_state_scan_kernel
         ),
         next(spec for spec in groups["chunk_scan_out"] if spec[0].fn is gdn_chunk_output_kernel),
     ]
     for source, num_warps, num_stages, lds_only_fences in smoke_specs:
+        uses_bar = _uses_last_cta_atomics(source)
         compile_and_assert_zero_spills(
             source,
             target,
             _compile_options(num_warps, num_stages, lds_only_fences),
-            check_lds_only_fences=lds_only_fences,
+            check_global_scratch=target.backend == "hip",
+            check_lds_only_fences=lds_only_fences and (not uses_bar),
         )
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        pytest.param(hip_target("gfx1201"), marks=REQUIRES_LINUX_HIP, id="hip-gfx1201"),
+        pytest.param(hip_target("gfx1200"), marks=REQUIRES_LINUX_HIP, id="hip-gfx1200"),
+    ],
+)
+def test_gdn_rdna4_m1_decode_zero_vgpr_and_sgpr_spills(target: GPUTarget) -> None:
+    """Specialized M=1 fused conv+norm decode compiles with 0 VGPR/SGPR spills and 0 scratch."""
+    base_source, num_warps, num_stages, lds_only_fences = _gdn_zero_spill_spec_groups(target)[
+        "conv_recurrent_d128"
+    ][3]
+    sig = {
+        k: ("i32" if v == "i64" else v) for k, v in base_source.signature.items() if k != "seq_len"
+    }
+    arg_names = gdn_recurrent_kernel.arg_names
+    constants = {arg_names[idx[0]]: val for idx, val in base_source.constants.items()}
+    constants["seq_len"] = 1
+    assert constants["block_v"] == 128
+    assert constants["fuse_norm"] is True
+    assert num_warps == 16
+    compile_and_assert_zero_spills(
+        ASTSource(gdn_recurrent_kernel, sig, constexprs=constants),
+        target,
+        _compile_options(num_warps, num_stages, lds_only_fences),
+        max_vgpr_spills=0,
+        max_sgpr_spills=0,
+        max_private_scratch_bytes=0,
+        check_global_scratch=True,
+        check_lds_only_fences=lds_only_fences,
+        context=f"{target.arch}-m1-decode",
+    )

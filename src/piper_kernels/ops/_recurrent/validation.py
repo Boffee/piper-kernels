@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import torch
@@ -29,11 +30,25 @@ class ValidatedGdnArgs:
     conv_weight_2d: torch.Tensor | None
 
 
+def _check_ge_sym(
+    value: int | torch.SymInt,
+    minimum: int | torch.SymInt,
+    *,
+    sym_msg: str,
+    concrete_msg: Callable[[], str] | None = None,
+) -> None:
+    if (
+        torch.compiler.is_compiling()
+        or isinstance(value, torch.SymInt)
+        or isinstance(minimum, torch.SymInt)
+    ):
+        torch._check(value >= minimum, lambda: sym_msg)
+    elif value < minimum:
+        raise ValueError(concrete_msg() if concrete_msg is not None else f"{sym_msg}, got {value}")
+
+
 def _check_positive_dim(dim: int | torch.SymInt, name: str) -> None:
-    if isinstance(dim, torch.SymInt):
-        torch._check(dim >= 1, lambda: f"{name} must be >= 1")
-    elif dim < 1:
-        raise ValueError(f"{name} must be >= 1, got {dim}")
+    _check_ge_sym(dim, 1, sym_msg=f"{name} must be >= 1")
 
 
 def _validate_int32_1d(
@@ -109,15 +124,15 @@ def _validate_conv_state_shape(
     buf_len = conv_state.shape[1]
     if is_ring:
         min_ring = state_len + 1
-        if isinstance(buf_len, torch.SymInt) or isinstance(min_ring, torch.SymInt):
-            torch._check(
-                buf_len >= min_ring, lambda: f"ring conv_state dim 1 must be >= {min_ring}"
-            )
-        elif buf_len < min_ring:
-            raise ValueError(
+        _check_ge_sym(
+            buf_len,
+            min_ring,
+            sym_msg="ring conv_state dim 1 must be >= state_len + 1",
+            concrete_msg=lambda: (
                 f"ring conv_state must have shape [num_slots, ring_size >= {min_ring}, "
                 f"{channels}], got {tuple(conv_state.shape)}"
-            )
+            ),
+        )
         if conv_state.shape[2] != channels:
             raise ValueError(
                 f"ring conv_state channels ({conv_state.shape[2]}) must match {channels}"
@@ -224,10 +239,7 @@ def validate_causal_conv1d(
     if not isinstance(commit, bool):
         raise TypeError(f"commit must be a bool, got {type(commit).__name__}")
     validate_nonnegative_int(dilation, "causal_conv1d dilation must be a positive integer")
-    if isinstance(dilation, torch.SymInt):
-        torch._check(dilation >= 1, lambda: "causal_conv1d dilation must be >= 1")
-    elif dilation < 1:
-        raise ValueError(f"causal_conv1d dilation must be >= 1, got {dilation}")
+    _check_ge_sym(dilation, 1, sym_msg="causal_conv1d dilation must be >= 1")
     if activation is not None and activation != "silu":
         raise ValueError(f"causal_conv1d activation must be 'silu' or None, got {activation!r}")
 
@@ -361,7 +373,44 @@ def _validate_gdn_qkv_and_gates(
     return batch, seq_len, h_k, d_k, h_v, d_v
 
 
-def _validate_gdn_pending(
+def _validate_pending_writeback_mutability(
+    name: str,
+    tensor: torch.Tensor,
+    seq_len: int | torch.SymInt,
+) -> None:
+    """Validate mutability and stride injectivity over ``[:, :seq_len]`` for ``update_pending``."""
+    if tensor.is_inference() and not torch.is_inference_mode_enabled():
+        raise RuntimeError(
+            f"Inplace update to inference tensor {name} outside InferenceMode is not allowed."
+        )
+    if not (isinstance(seq_len, int) and seq_len > 0 and tensor.numel() > 0):
+        return
+    active_dims: list[tuple[int, int]] = []
+    for dim_idx, (dim_size, stride) in enumerate(zip(tensor.shape, tensor.stride(), strict=True)):
+        eff_size = seq_len if dim_idx == 1 else dim_size
+        if isinstance(eff_size, int) and eff_size > 1:
+            if stride == 0:
+                raise ValueError(
+                    f"{name} must not have broadcast (stride 0) dimensions when update_pending=True"
+                )
+            if stride < 0:
+                raise ValueError(
+                    f"{name} must have positive strides on active dimensions "
+                    f"(got stride {stride} on dim {dim_idx}) when update_pending=True"
+                )
+            active_dims.append((stride, eff_size))
+    active_dims.sort()
+    max_span = 0
+    for stride, eff_size in active_dims:
+        if stride <= max_span:
+            raise ValueError(
+                f"{name} has self-overlapping strides over its active slice "
+                "(stride aliasing is not allowed when update_pending=True)"
+            )
+        max_span += (eff_size - 1) * stride
+
+
+def _validate_gdn_pending(  # noqa: PLR0913 - pending replay + writeback checks
     pending_key: torch.Tensor | None,
     pending_value: torch.Tensor | None,
     pending_g: torch.Tensor | None,
@@ -376,6 +425,8 @@ def _validate_gdn_pending(
         int | torch.SymInt,
         int | torch.SymInt,
     ],
+    seq_len: int | torch.SymInt,
+    update_pending: bool,
     dtype: torch.dtype,
     device: torch.device,
 ) -> None:
@@ -386,6 +437,11 @@ def _validate_gdn_pending(
         if pending_g is not None:
             raise ValueError(
                 "pending_g requires pending_key, pending_value, pending_beta, and pending_len"
+            )
+        if update_pending:
+            raise ValueError(
+                "update_pending=True requires pending_key, pending_value, pending_beta, "
+                "and pending_len"
             )
         return
     if provided != len(core):
@@ -414,6 +470,16 @@ def _validate_gdn_pending(
             f"[{batch}, pending_cap, {h_k}, {d_k}], got {tuple(pending_key.shape)}"
         )
     p_cap = pending_key.shape[1]
+    if update_pending:
+        _check_ge_sym(
+            p_cap,
+            seq_len,
+            sym_msg="pending capacity must be >= seq_len when update_pending=True",
+            concrete_msg=lambda: (
+                f"pending capacity ({p_cap}) must be >= seq_len ({seq_len}) "
+                "when update_pending=True"
+            ),
+        )
 
     require_strided(pending_value, name="pending_value")
     if (
@@ -435,6 +501,15 @@ def _validate_gdn_pending(
             pending_g, name="pending_g", shape=p_gate_shape, dtype=dtype, device=device
         )
     _validate_int32_1d(pending_len, name="pending_len", batch=batch, device=device)
+    if update_pending and not torch.compiler.is_compiling():
+        for name, t in (
+            ("pending_key", pending_key),
+            ("pending_value", pending_value),
+            ("pending_g", pending_g),
+            ("pending_beta", pending_beta),
+        ):
+            if t is not None:
+                _validate_pending_writeback_mutability(name, t, seq_len)
 
 
 def _validate_gdn_state(
@@ -552,7 +627,6 @@ def _validate_gdn_conv(  # noqa: PLR0913 - groups fused conv metadata validation
     conv_dilation: int,
     conv_activation: str | None,
     *,
-    has_pending: bool,
     dims: tuple[
         int | torch.SymInt,
         int | torch.SymInt,
@@ -560,16 +634,15 @@ def _validate_gdn_conv(  # noqa: PLR0913 - groups fused conv metadata validation
         int | torch.SymInt,
         int | torch.SymInt,
     ],
+    seq_len: int | torch.SymInt,
     dtype: torch.dtype,
     device: torch.device,
     state_indices: torch.Tensor | None,
     commit: bool,
+    update_pending: bool,
 ) -> tuple[torch.Tensor | None, bool]:
     validate_nonnegative_int(conv_dilation, "gated_delta_net conv_dilation must be a positive int")
-    if isinstance(conv_dilation, torch.SymInt):
-        torch._check(conv_dilation >= 1, lambda: "gated_delta_net conv_dilation must be >= 1")
-    elif conv_dilation < 1:
-        raise ValueError(f"gated_delta_net conv_dilation must be >= 1, got {conv_dilation}")
+    _check_ge_sym(conv_dilation, 1, sym_msg="gated_delta_net conv_dilation must be >= 1")
     if conv_activation is not None and conv_activation != "silu":
         raise ValueError(
             f"gated_delta_net conv_activation must be 'silu' or None, got {conv_activation!r}"
@@ -580,8 +653,6 @@ def _validate_gdn_conv(  # noqa: PLR0913 - groups fused conv metadata validation
                 "conv_bias, conv_state, and conv_state_pos require conv_weight to be provided"
             )
         return None, False
-    if has_pending:
-        raise ValueError("conv_weight cannot be combined with pending_* replay")
 
     batch, h_k, d_k, h_v, d_v = dims
     conv_channels = 2 * h_k * d_k + h_v * d_v
@@ -590,7 +661,8 @@ def _validate_gdn_conv(  # noqa: PLR0913 - groups fused conv metadata validation
     )
     state_len = (kernel_size - 1) * conv_dilation
     has_state_len = True if isinstance(state_len, torch.SymInt) else state_len > 0
-    will_mutate_conv = conv_state is not None and has_state_len and commit
+    commit_conv = commit or update_pending
+    will_mutate_conv = conv_state is not None and has_state_len and commit_conv
     if conv_state is not None:
         if conv_state_pos is None:
             raise ValueError(
@@ -608,9 +680,69 @@ def _validate_gdn_conv(  # noqa: PLR0913 - groups fused conv metadata validation
             will_mutate=will_mutate_conv,
             is_ring=True,
         )
+        if update_pending and has_state_len:
+            min_ring = state_len + seq_len
+            ring_size = conv_state.shape[1]
+            _check_ge_sym(
+                ring_size,
+                min_ring,
+                sym_msg=(
+                    "ring conv_state dim 1 must be >= state_len + seq_len when update_pending=True"
+                ),
+                concrete_msg=lambda: (
+                    f"ring conv_state size ({ring_size}) must be >= state_len + seq_len "
+                    f"({min_ring}) when update_pending=True"
+                ),
+            )
     elif conv_state_pos is not None:
         raise ValueError("conv_state_pos requires conv_state to be provided")
     return weight_2d, will_mutate_conv
+
+
+def _check_pending_writeback_overlap(
+    update_pending: bool,
+    pending_targets: tuple[tuple[str, torch.Tensor | None], ...],
+    base_others: tuple[tuple[str, torch.Tensor | None], ...],
+) -> None:
+    if not update_pending:
+        return
+    # tensors_may_overlap proves periodic disjointness for packed pending_kv/pending_ab splits
+    # while still catching genuine overlap both against other operands and among pending_* targets.
+    for idx, (name, target) in enumerate(pending_targets):
+        if target is not None:
+            _check_no_storage_overlap(target, name, (*base_others, *pending_targets[idx + 1 :]))
+
+
+def _validate_gdn_scalar_flags(
+    use_qk_l2norm: bool,
+    commit: bool,
+    update_pending: bool,
+    scale: float | None,
+    l2norm_eps: float | None,
+) -> tuple[float | None, float]:
+    if not isinstance(use_qk_l2norm, bool):
+        raise TypeError(f"use_qk_l2norm must be a bool, got {type(use_qk_l2norm).__name__}")
+    if not isinstance(commit, bool):
+        raise TypeError(f"commit must be a bool, got {type(commit).__name__}")
+    if not isinstance(update_pending, bool):
+        raise TypeError(f"update_pending must be a bool, got {type(update_pending).__name__}")
+    if update_pending and commit:
+        raise ValueError("update_pending=True requires commit=False")
+    resolved_scale = (
+        None
+        if scale is None
+        else validate_finite_float(scale, "gated_delta_net scale must be a finite float")
+    )
+    if l2norm_eps is None:
+        return resolved_scale, 1e-6
+    resolved_eps = validate_finite_float(
+        l2norm_eps, "gated_delta_net l2norm_eps must be finite and non-negative"
+    )
+    if torch.compiler.is_compiling() or isinstance(resolved_eps, torch.SymFloat):
+        torch._check(resolved_eps >= 0.0, lambda: "gated_delta_net l2norm_eps must be >= 0")
+    elif resolved_eps < 0.0:
+        raise ValueError(f"gated_delta_net l2norm_eps must be >= 0, got {resolved_eps}")
+    return resolved_scale, resolved_eps
 
 
 def validate_gated_delta_net(  # noqa: PLR0913, PLR0917 - mirrors custom_op schema
@@ -643,29 +775,14 @@ def validate_gated_delta_net(  # noqa: PLR0913, PLR0917 - mirrors custom_op sche
     conv_state_pos: torch.Tensor | None = None,
     conv_dilation: int = 1,
     conv_activation: str | None = "silu",
+    update_pending: bool = False,
 ) -> ValidatedGdnArgs:
     """Validate all ``gated_delta_net`` metadata before mutating any state."""
-    if not isinstance(use_qk_l2norm, bool):
-        raise TypeError(f"use_qk_l2norm must be a bool, got {type(use_qk_l2norm).__name__}")
-    if not isinstance(commit, bool):
-        raise TypeError(f"commit must be a bool, got {type(commit).__name__}")
-    resolved_scale = (
-        None
-        if scale is None
-        else validate_finite_float(scale, "gated_delta_net scale must be a finite float")
+    resolved_scale, resolved_eps = _validate_gdn_scalar_flags(
+        use_qk_l2norm, commit, update_pending, scale, l2norm_eps
     )
-    if l2norm_eps is None:
-        resolved_eps = 1e-6
-    else:
-        resolved_eps = validate_finite_float(
-            l2norm_eps, "gated_delta_net l2norm_eps must be finite and non-negative"
-        )
-        if torch.compiler.is_compiling() or isinstance(resolved_eps, torch.SymFloat):
-            torch._check(resolved_eps >= 0.0, lambda: "gated_delta_net l2norm_eps must be >= 0")
-        elif resolved_eps < 0.0:
-            raise ValueError(f"gated_delta_net l2norm_eps must be >= 0, got {resolved_eps}")
 
-    batch, _seq_len, h_k, d_k, h_v, d_v = _validate_gdn_qkv_and_gates(query, key, value, g, beta)
+    batch, seq_len, h_k, d_k, h_v, d_v = _validate_gdn_qkv_and_gates(query, key, value, g, beta)
     device = query.device
     dtype = query.dtype
 
@@ -687,6 +804,8 @@ def validate_gated_delta_net(  # noqa: PLR0913, PLR0917 - mirrors custom_op sche
         pending_len,
         has_g=g is not None,
         dims=(batch, h_k, d_k, h_v, d_v),
+        seq_len=seq_len,
+        update_pending=update_pending,
         dtype=dtype,
         device=device,
     )
@@ -703,15 +822,16 @@ def validate_gated_delta_net(  # noqa: PLR0913, PLR0917 - mirrors custom_op sche
         conv_state_pos,
         conv_dilation,
         conv_activation,
-        has_pending=pending_key is not None,
         dims=(batch, h_k, d_k, h_v, d_v),
+        seq_len=seq_len,
         dtype=dtype,
         device=device,
         state_indices=state_indices,
         commit=commit,
+        update_pending=update_pending,
     )
 
-    read_tensors: tuple[tuple[str, torch.Tensor | None], ...] = (
+    non_pending_reads: tuple[tuple[str, torch.Tensor | None], ...] = (
         ("query", query),
         ("key", key),
         ("value", value),
@@ -722,14 +842,20 @@ def validate_gated_delta_net(  # noqa: PLR0913, PLR0917 - mirrors custom_op sche
         ("norm_weight", norm_weight),
         ("norm_gate", norm_gate),
         ("state_indices", state_indices),
-        ("pending_key", pending_key),
-        ("pending_value", pending_value),
-        ("pending_g", pending_g),
-        ("pending_beta", pending_beta),
         ("pending_len", pending_len),
         ("conv_weight", conv_weight),
         ("conv_bias", conv_bias),
         ("conv_state_pos", conv_state_pos),
+    )
+    pending_targets: tuple[tuple[str, torch.Tensor | None], ...] = (
+        ("pending_key", pending_key),
+        ("pending_value", pending_value),
+        ("pending_g", pending_g),
+        ("pending_beta", pending_beta),
+    )
+    read_tensors: tuple[tuple[str, torch.Tensor | None], ...] = (
+        *non_pending_reads,
+        *pending_targets,
     )
 
     if state is not None:
@@ -749,6 +875,12 @@ def validate_gated_delta_net(  # noqa: PLR0913, PLR0917 - mirrors custom_op sche
 
     if conv_state is not None and will_mutate_conv:
         _check_no_storage_overlap(conv_state, "conv_state", (*read_tensors, ("state", state)))
+
+    _check_pending_writeback_overlap(
+        update_pending,
+        pending_targets,
+        (*non_pending_reads, ("state", state), ("conv_state", conv_state)),
+    )
 
     return ValidatedGdnArgs(
         scale=resolved_scale,
