@@ -289,7 +289,6 @@ def hc_down_tc_kernel(
     has_down_bias: tl.constexpr,
     has_inj: tl.constexpr,
     has_inj_bias: tl.constexpr,
-    fuse_reduce: tl.constexpr,
     split_k: tl.constexpr,
     block_m: tl.constexpr,
     block_n: tl.constexpr,
@@ -298,10 +297,11 @@ def hc_down_tc_kernel(
 ):
     """Small-batch Tensor-Core/WMMA Split-K ``down_proj`` (+ optional ``inject_proj``).
 
-    When ``fuse_reduce`` is True (BF16 path), fuses Split-K reduction, ``down_scale``,
-    bias, SiLU, and ``inject_out`` into this single launch via :func:`arrive_last_cta`
-    (or stores directly from registers when ``split_k == 1``). When ``fuse_reduce`` is False
-    (FP16 dynamic-scaling path), publishes Split-K partials for :func:`hc_reduce_act_kernel`.
+    Fuses Split-K reduction, ``down_scale``, bias, optional SiLU, and ``inject_out`` into
+    this single launch via :func:`arrive_last_cta` over 16-byte-aligned tile-major partials
+    (or stores directly from FP32 registers when ``split_k == 1``). For FP16 inputs, callers
+    pass an FP32 ``h_act_ptr`` so bottleneck values above 65,504 never overflow before
+    :func:`hc_up_mix_packed_tc_kernel`.
     """
     pid_n = tl.program_id(0)
     pid_m = tl.program_id(1)
@@ -353,7 +353,7 @@ def hc_down_tc_kernel(
     m_i64 = offs_m.to(tl.int64)
     n_i64 = offs_n.to(tl.int64)
 
-    if fuse_reduce and split_k == 1:
+    if split_k == 1:
         _store_hc_down_tile(
             acc,
             down_bias_ptr,
@@ -375,7 +375,7 @@ def hc_down_tc_kernel(
             has_inj_bias=has_inj_bias,
             block_n=block_n,
         )
-    elif fuse_reduce:
+    else:
         tile_id = pid_m.to(tl.int64) * tl.num_programs(0) + pid_n
         tile_elems: tl.constexpr = block_m * block_n
         local_off = (tl.arange(0, block_m)[:, None] * block_n + tl.arange(0, block_n)[None, :]).to(
@@ -420,177 +420,11 @@ def hc_down_tc_kernel(
                 has_inj_bias=has_inj_bias,
                 block_n=block_n,
             )
-    else:
-        total_rows_i64 = tl.cast(total_rows, tl.int64)
-        n_down_i64 = tl.cast(n_down, tl.int64)
-        out_base = (pid_k.to(tl.int64) * total_rows_i64 + m_i64[:, None]) * n_down_i64 + n_i64[
-            None, :
-        ]
-        tl.store(
-            partials_ptr + out_base,
-            acc,
-            mask=m_mask[:, None] & n_mask[None, :],
-        )
-
-
-@triton.jit
-def _reduce_tc_low_chunk(
-    partials_ptr,
-    down_bias_ptr,
-    row,
-    total_rows_i64,
-    n_down,
-    r_i64,
-    r_mask,
-    down_scale,
-    use_silu: tl.constexpr,
-    has_down_bias: tl.constexpr,
-    split_k: tl.constexpr,
-    block_n: tl.constexpr,
-):
-    """Reduce Split-K partials for one ``block_n`` rank slice, scaling and applying bias/SiLU."""
-    acc = tl.zeros((block_n,), dtype=tl.float32)
-    for sk in range(split_k):
-        acc += tl.load(
-            partials_ptr + (sk * total_rows_i64 + row) * n_down + r_i64,
-            mask=r_mask,
-            other=0.0,
-        )
-    acc = acc * down_scale
-    if has_down_bias:
-        acc = acc + tl.load(down_bias_ptr + r_i64, mask=r_mask, other=0.0).to(tl.float32)
-    if use_silu:
-        acc = acc * tl.sigmoid(acc)
-    return tl.where(r_mask, acc, 0.0)
-
-
-@triton.jit(do_not_specialize=["total_rows", "down_scale"])
-def hc_reduce_act_kernel(
-    partials_ptr,
-    down_bias_ptr,
-    inj_bias_ptr,
-    h_act_ptr,
-    h_scale_ptr,
-    inj_out_ptr,
-    total_rows,
-    rank,
-    num_streams,
-    n_down,
-    down_scale,
-    use_silu: tl.constexpr,
-    has_down_bias: tl.constexpr,
-    has_inj: tl.constexpr,
-    has_inj_bias: tl.constexpr,
-    r_fits: tl.constexpr,
-    block_g: tl.constexpr,
-    split_k: tl.constexpr,
-    block_n: tl.constexpr,
-):
-    """Reduce FP16 Split-K ``down_proj`` partials with dynamic per-row rescaling.
-
-    Rescales each token's bottleneck row by ``max(max(|h|) / 32768, 1.0)`` into
-    ``h_scale_ptr`` so finite FP32 values above 65,504 never overflow FP16 before ``up_proj``.
-    """
-    row = tl.program_id(0).to(tl.int64)
-    if row >= total_rows:
-        return
-    total_rows_i64 = tl.cast(total_rows, tl.int64)
-
-    if r_fits:
-        offs_r = tl.arange(0, block_n)
-        r_mask = offs_r < rank
-        r_i64 = offs_r.to(tl.int64)
-        h_val = _reduce_tc_low_chunk(
-            partials_ptr,
-            down_bias_ptr,
-            row,
-            total_rows_i64,
-            n_down,
-            r_i64,
-            r_mask,
-            down_scale,
-            use_silu=use_silu,
-            has_down_bias=has_down_bias,
-            split_k=split_k,
-            block_n=block_n,
-        )
-        row_scale = tl.maximum(tl.max(tl.abs(h_val) * (1.0 / 32768.0), axis=0), 1.0)
-        tl.store(h_scale_ptr + row, row_scale)
-        tl.store(
-            h_act_ptr + row * rank + r_i64,
-            (h_val / row_scale).to(h_act_ptr.dtype.element_ty),
-            mask=r_mask,
-        )
-    else:
-        row_max = tl.full((), 0.0, dtype=tl.float32)
-        for r0 in range(0, rank, block_n):
-            offs_r = r0 + tl.arange(0, block_n)
-            r_mask = offs_r < rank
-            r_i64 = offs_r.to(tl.int64)
-            h_val = _reduce_tc_low_chunk(
-                partials_ptr,
-                down_bias_ptr,
-                row,
-                total_rows_i64,
-                n_down,
-                r_i64,
-                r_mask,
-                down_scale,
-                use_silu=use_silu,
-                has_down_bias=has_down_bias,
-                split_k=split_k,
-                block_n=block_n,
-            )
-            row_max = tl.maximum(row_max, tl.max(tl.abs(h_val), axis=0))
-        row_scale = tl.maximum(row_max * (1.0 / 32768.0), 1.0)
-        tl.store(h_scale_ptr + row, row_scale)
-        for r0 in range(0, rank, block_n):
-            offs_r = r0 + tl.arange(0, block_n)
-            r_mask = offs_r < rank
-            r_i64 = offs_r.to(tl.int64)
-            h_val = _reduce_tc_low_chunk(
-                partials_ptr,
-                down_bias_ptr,
-                row,
-                total_rows_i64,
-                n_down,
-                r_i64,
-                r_mask,
-                down_scale,
-                use_silu=use_silu,
-                has_down_bias=has_down_bias,
-                split_k=split_k,
-                block_n=block_n,
-            )
-            tl.store(
-                h_act_ptr + row * rank + r_i64,
-                (h_val / row_scale).to(h_act_ptr.dtype.element_ty),
-                mask=r_mask,
-            )
-    if has_inj:
-        g_offs = tl.arange(0, block_g)
-        g_mask = g_offs < num_streams
-        g_i64 = g_offs.to(tl.int64)
-        inj_val = tl.zeros((block_g,), dtype=tl.float32)
-        for sk in range(split_k):
-            inj_val += tl.load(
-                partials_ptr + (sk * total_rows_i64 + row) * n_down + rank + g_i64,
-                mask=g_mask,
-                other=0.0,
-            )
-        if has_inj_bias:
-            inj_val = inj_val + tl.load(inj_bias_ptr + g_i64, mask=g_mask, other=0.0).to(tl.float32)
-        tl.store(
-            inj_out_ptr + row * num_streams + g_i64,
-            inj_val.to(inj_out_ptr.dtype.element_ty),
-            mask=g_mask,
-        )
 
 
 @triton.jit(do_not_specialize=["total_rows"])
 def hc_up_mix_packed_tc_kernel(
     h_act_ptr,
-    h_scale_ptr,
     w_up_ptr,
     x_ptr,
     up_bias_ptr,
@@ -602,14 +436,19 @@ def hc_up_mix_packed_tc_kernel(
     sw_up_row,
     num_streams: tl.constexpr,
     block_g: tl.constexpr,
-    has_h_scale: tl.constexpr,
+    scale_h_fp32: tl.constexpr,
     has_up_bias: tl.constexpr,
     r_fits: tl.constexpr,
     block_m: tl.constexpr,
     block_h: tl.constexpr,
     block_r: tl.constexpr,
 ):
-    """Packed Tensor-Core/WMMA ``up_proj`` + ``sigmoid`` gating + stream mean over ``G``."""
+    """Packed Tensor-Core/WMMA ``up_proj`` + ``sigmoid`` gating + stream mean over ``G``.
+
+    When ``scale_h_fp32`` is True (FP16 path), ``h_act_ptr`` holds FP32 bottleneck activations
+    that are dynamically rescaled per row/chunk by ``max(max(|h|) / 32768, 1.0)`` before
+    casting to FP16 for ``tl.dot`` so finite values above 65,504 never overflow.
+    """
     pid_h = tl.program_id(0)
     pid_m = tl.program_id(1)
 
@@ -645,7 +484,12 @@ def hc_up_mix_packed_tc_kernel(
             other=0.0,
             eviction_policy="evict_first",
         )
-        gate = tl.dot(h_act, tl.trans(w_tile), out_dtype=tl.float32)
+        if scale_h_fp32:
+            row_scale = tl.maximum(tl.max(tl.abs(h_act) * (1.0 / 32768.0), axis=1), 1.0)
+            h_scaled = (h_act / row_scale[:, None]).to(w_up_ptr.dtype.element_ty)
+            gate = tl.dot(h_scaled, tl.trans(w_tile), out_dtype=tl.float32) * row_scale[:, None]
+        else:
+            gate = tl.dot(h_act, tl.trans(w_tile), out_dtype=tl.float32)
     else:
         gate = tl.zeros((block_m, gh), dtype=tl.float32)
         for r0 in range(0, rank, block_r):
@@ -663,11 +507,14 @@ def hc_up_mix_packed_tc_kernel(
                 other=0.0,
                 eviction_policy="evict_first",
             )
-            gate = tl.dot(h_act, tl.trans(w_tile), gate, out_dtype=tl.float32)
-
-    if has_h_scale:
-        h_scale = tl.load(h_scale_ptr + m_i64, mask=m_mask, other=1.0)
-        gate = gate * h_scale[:, None]
+            if scale_h_fp32:
+                chunk_scale = tl.maximum(tl.max(tl.abs(h_act) * (1.0 / 32768.0), axis=1), 1.0)
+                h_scaled = (h_act / chunk_scale[:, None]).to(w_up_ptr.dtype.element_ty)
+                gate += (
+                    tl.dot(h_scaled, tl.trans(w_tile), out_dtype=tl.float32) * chunk_scale[:, None]
+                )
+            else:
+                gate = tl.dot(h_act, tl.trans(w_tile), gate, out_dtype=tl.float32)
 
     if has_up_bias:
         b_vals = tl.load(up_bias_ptr + row_ids, mask=gh_mask, other=0.0).to(tl.float32)

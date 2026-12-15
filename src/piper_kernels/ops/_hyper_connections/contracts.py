@@ -68,12 +68,12 @@ class HcPrepareTcPlan:
     down_block_k: int
     down_num_warps: int
     down_num_stages: int
-    reduce_block_n: int
-    reduce_num_warps: int
     up_block_h: int
     up_block_r: int
     up_num_warps: int
     up_num_stages: int
+    reduce_block_n: int = 256
+    reduce_num_warps: int = 4
     prep_default_warps: int = 8
     reduce_num_stages: int = 2
     use_pdl: bool = False

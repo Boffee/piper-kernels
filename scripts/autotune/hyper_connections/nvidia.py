@@ -271,7 +271,7 @@ DENSE_M1 = _NV.register_field_stage(
 DENSE_TC = _NV.register_field_stage(
     stage_id="hyper_connections.dense_tc",
     description=(
-        "Tune NVIDIA 2-kernel BF16 / 3-kernel FP16 dense Tensor-Core hc_prepare prefill cutoff, "
+        "Tune NVIDIA 2-kernel dense Tensor-Core hc_prepare prefill cutoff, "
         "Split-K cap, SM occupancy, small-tile warps, and pipelining."
     ),
     patch_field="dense_tc",

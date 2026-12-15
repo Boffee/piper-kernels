@@ -5,7 +5,6 @@ from __future__ import annotations
 from .hc_prepare import (
     hc_down_m1_kernel,
     hc_down_tc_kernel,
-    hc_reduce_act_kernel,
     hc_up_mix_m1_kernel,
     hc_up_mix_packed_tc_kernel,
 )
@@ -29,7 +28,6 @@ __all__ = [
     "hc_down_tc_kernel",
     "hc_gate_mix_kernel",
     "hc_prep_int8_streams_kernel",
-    "hc_reduce_act_kernel",
     "hc_reduce_rot_quant_kernel",
     "hc_up_mix_int8_tc_kernel",
     "hc_up_mix_m1_kernel",

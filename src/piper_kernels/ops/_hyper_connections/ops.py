@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
-from typing import Literal, overload
+from typing import Literal, cast, overload
 
 import torch
 from torch._guards import detect_fake_mode
+from torch.autograd import forward_ad
 
 from piper_kernels._rms_norm import ResidualScaleMode
+from piper_kernels._validation import PrevalidationSlot, is_fake_or_compiling, reject_autograd
 from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
 
 from . import dispatch
@@ -44,6 +46,13 @@ def _resolve_neg_conj(tensor: torch.Tensor | None) -> torch.Tensor | None:
     if tensor is None:
         return None
     return torch.resolve_neg(torch.resolve_conj(tensor))
+
+
+def _needs_autograd(all_tensors: tuple[torch.Tensor, ...]) -> bool:
+    """Return whether reverse-mode or forward-mode autograd tracks any tensor."""
+    if torch.is_grad_enabled() and any(t.requires_grad for t in all_tensors):
+        return True
+    return any(forward_ad.unpack_dual(t).tangent is not None for t in all_tensors)
 
 
 def _check_runtime_mode(
@@ -88,6 +97,179 @@ def _empty_hc_prepare_output(
     )
 
 
+_PREVALIDATED_HC_PREPARE: PrevalidationSlot[tuple[bool, float | None]] = PrevalidationSlot(
+    "hc_prepare_validated_state"
+)
+
+
+def _alloc_hc_prepare_outputs(
+    x: torch.Tensor,
+    *,
+    has_inject: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    leading = x.shape[:-2]
+    num_streams, hidden_dim = x.shape[-2], x.shape[-1]
+    branch_in = torch.empty((*leading, hidden_dim), dtype=x.dtype, device=x.device)
+    inject_out = (
+        torch.empty((*leading, num_streams), dtype=x.dtype, device=x.device)
+        if has_inject
+        else torch.empty((0,), dtype=x.dtype, device=x.device)
+    )
+    return branch_in, inject_out
+
+
+@torch.library.custom_op("piper_kernels::hc_prepare", mutates_args=())
+def _hc_prepare_op(
+    input: torch.Tensor,  # noqa: A002 - match hc_prepare public API
+    down_weight: torch.Tensor,
+    up_weight: torch.Tensor,
+    down_bias: torch.Tensor | None = None,
+    up_bias: torch.Tensor | None = None,
+    inject_weight: torch.Tensor | None = None,
+    inject_bias: torch.Tensor | None = None,
+    activation: str | None = "silu",
+    down_scale: float | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    tensors = (input, down_weight, up_weight, down_bias, up_bias, inject_weight, inject_bias)
+    cached = _PREVALIDATED_HC_PREPARE.consume(tensors)
+    if cached is None:
+        reject_autograd(*tensors, operator="hc_prepare")
+        spec = validate_hc_prepare(
+            input,
+            down_weight,
+            up_weight,
+            down_bias=down_bias,
+            up_bias=up_bias,
+            inject_weight=inject_weight,
+            inject_bias=inject_bias,
+            activation=activation,
+            down_scale=down_scale,
+        )
+        require_supported_hyper_connections_device(
+            input.device,
+            op_name="hc_prepare",
+            check_target=not is_fake_or_compiling(tensors),
+        )
+        use_silu, resolved_scale = spec.use_silu, spec.down_scale
+    else:
+        use_silu, resolved_scale = cached
+
+    if input.numel() == 0:
+        return _alloc_hc_prepare_outputs(input, has_inject=inject_weight is not None)
+
+    has_neg_conj = any(t is not None and (t.is_neg() or t.is_conj()) for t in tensors)
+    if (not has_neg_conj) and dispatch.can_launch_hc_prepare(
+        input,
+        down_weight,
+        up_weight,
+        down_bias=down_bias,
+        up_bias=up_bias,
+        inject_weight=inject_weight,
+        inject_bias=inject_bias,
+    ):
+        res = dispatch.hc_prepare_triton(
+            input,
+            down_weight,
+            up_weight,
+            down_bias=down_bias,
+            up_bias=up_bias,
+            inject_weight=inject_weight,
+            inject_bias=inject_bias,
+            use_silu=use_silu,
+            down_scale=resolved_scale,
+            gate_mix_fn=_hc_gate_mix_safe,
+        )
+    else:
+        res = _call_hc_prepare_reference(
+            input,
+            down_weight,
+            up_weight,
+            down_bias=down_bias,
+            up_bias=up_bias,
+            inject_weight=inject_weight,
+            inject_bias=inject_bias,
+            activation="silu" if use_silu else None,
+            down_scale=resolved_scale,
+            prologue=None,
+        )
+    if isinstance(res, tuple):
+        return res
+    return res, torch.empty((0,), dtype=input.dtype, device=input.device)
+
+
+@_hc_prepare_op.register_fake
+def _hc_prepare_fake(
+    input: torch.Tensor,  # noqa: A002 - match hc_prepare public API
+    down_weight: torch.Tensor,
+    up_weight: torch.Tensor,
+    down_bias: torch.Tensor | None = None,
+    up_bias: torch.Tensor | None = None,
+    inject_weight: torch.Tensor | None = None,
+    inject_bias: torch.Tensor | None = None,
+    activation: str | None = "silu",
+    down_scale: float | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    reject_autograd(
+        input,
+        down_weight,
+        up_weight,
+        down_bias,
+        up_bias,
+        inject_weight,
+        inject_bias,
+        operator="hc_prepare",
+    )
+    validate_hc_prepare(
+        input,
+        down_weight,
+        up_weight,
+        down_bias=down_bias,
+        up_bias=up_bias,
+        inject_weight=inject_weight,
+        inject_bias=inject_bias,
+        activation=activation,
+        down_scale=down_scale,
+    )
+    require_supported_hyper_connections_device(
+        input.device,
+        op_name="hc_prepare",
+        check_target=False,
+    )
+    return _alloc_hc_prepare_outputs(input, has_inject=inject_weight is not None)
+
+
+@torch.library.impl("piper_kernels::hc_prepare", "Autograd")
+def _hc_prepare_autograd(
+    input: torch.Tensor,  # noqa: A002 - match hc_prepare public API
+    down_weight: torch.Tensor,
+    up_weight: torch.Tensor,
+    down_bias: torch.Tensor | None = None,
+    up_bias: torch.Tensor | None = None,
+    inject_weight: torch.Tensor | None = None,
+    inject_bias: torch.Tensor | None = None,
+    activation: str | None = "silu",
+    down_scale: float | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    tensors = (input, down_weight, up_weight, down_bias, up_bias, inject_weight, inject_bias)
+    if not _PREVALIDATED_HC_PREPARE.matches(tensors):
+        reject_autograd(*tensors, operator="hc_prepare")
+    with torch._C._AutoDispatchBelowAutograd():
+        return cast(
+            tuple[torch.Tensor, torch.Tensor],
+            torch.ops.piper_kernels.hc_prepare.default(
+                input,
+                down_weight,
+                up_weight,
+                down_bias,
+                up_bias,
+                inject_weight,
+                inject_bias,
+                activation,
+                down_scale,
+            ),
+        )
+
+
 def hc_gate_mix(
     gate: torch.Tensor,
     input: torch.Tensor,  # noqa: A002 - match torch.nn.functional input naming
@@ -111,7 +293,7 @@ def hc_gate_mix(
     validate_hc_gate_mix(gate, x)
     out_shape = (*x.shape[:-2], x.shape[-1])
     all_tensors = (gate, x)
-    needs_grad = torch.is_grad_enabled() and any(t.requires_grad for t in all_tensors)
+    needs_grad = _needs_autograd(all_tensors)
     return_empty, is_compiling, can_triton = _check_runtime_mode(
         x.device,
         all_tensors,
@@ -477,7 +659,7 @@ def hc_prepare(  # noqa: PLR0913
         for t in (x, down_weight, up_weight, down_bias, up_bias, inject_weight, inject_bias)
         if t is not None
     ) + (() if prologue is None else prologue.tensors())
-    needs_grad = torch.is_grad_enabled() and any(t.requires_grad for t in all_tensors)
+    needs_grad = _needs_autograd(all_tensors)
     return_empty, is_compiling, can_triton = _check_runtime_mode(
         x.device,
         all_tensors,
@@ -510,18 +692,28 @@ def hc_prepare(  # noqa: PLR0913
             up_bias = _resolve_neg_conj(up_bias)
             inject_weight = _resolve_neg_conj(inject_weight)
             inject_bias = _resolve_neg_conj(inject_bias)
-        return dispatch.hc_prepare_triton(
+        op_tensors = (
             x_streams,
             down_weight,
             up_weight,
-            down_bias=down_bias,
-            up_bias=up_bias,
-            inject_weight=inject_weight,
-            inject_bias=inject_bias,
-            use_silu=spec.use_silu,
-            down_scale=spec.down_scale,
-            gate_mix_fn=_hc_gate_mix_safe,
+            down_bias,
+            up_bias,
+            inject_weight,
+            inject_bias,
         )
+        with _PREVALIDATED_HC_PREPARE.bind(op_tensors, (spec.use_silu, spec.down_scale)):
+            branch_in, inject_out = torch.ops.piper_kernels.hc_prepare.default(
+                x_streams,
+                down_weight,
+                up_weight,
+                down_bias,
+                up_bias,
+                inject_weight,
+                inject_bias,
+                "silu" if spec.use_silu else None,
+                spec.down_scale,
+            )
+        return (branch_in, inject_out) if inject_weight is not None else branch_in
     return _call_hc_prepare_reference(
         x_streams,
         down_weight,
@@ -594,7 +786,7 @@ def mhc_prepare(
     leading = x.shape[:-2]
     num_streams, hidden_dim = x.shape[-2], x.shape[-1]
     all_tensors = (x, weight) if bias is None else (x, weight, bias)
-    needs_grad = torch.is_grad_enabled() and any(t.requires_grad for t in all_tensors)
+    needs_grad = _needs_autograd(all_tensors)
     return_empty, is_compiling, can_triton = _check_runtime_mode(
         x.device,
         all_tensors,
@@ -670,7 +862,7 @@ def mhc_combine(
     validate_mhc_combine(x, branch_out, h_res, h_post, out=out)
 
     all_tensors = tuple(t for t in (x, branch_out, h_res, h_post, out) if t is not None)
-    needs_grad = torch.is_grad_enabled() and any(t.requires_grad for t in all_tensors)
+    needs_grad = _needs_autograd(all_tensors)
     return_empty, is_compiling, can_triton = _check_runtime_mode(
         x.device,
         all_tensors,

@@ -41,7 +41,7 @@ class NvidiaDenseM1Config:
 
 @dataclass(frozen=True, slots=True)
 class NvidiaDenseTcConfig:
-    """NVIDIA 2-kernel BF16 / 3-kernel FP16 dense Tensor-Core ``hc_prepare`` schedule knobs."""
+    """NVIDIA 2-kernel dense Tensor-Core ``hc_prepare`` schedule knobs."""
 
     max_fused_rows: int
     max_split_k: int
