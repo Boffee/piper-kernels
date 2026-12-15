@@ -504,13 +504,19 @@ def _tune_one_shape[ShapeT, CfgT](
     shape: ShapeT,
     prod: CfgT | None,
     core: Sequence[CfgT],
+    *,
+    prebuilt_runners: tuple[Callable[[CfgT], object], ...] | None = None,
 ) -> tuple[ShapeResult[ShapeT, CfgT], float, float, float, float]:
     """Run prep, coarse/refine screening, and fine scoring for a single shape."""
     defn, harness, opts = ctx.defn, ctx.harness, ctx.opts
     pre_s = 0.0
 
     t0 = time.perf_counter()
-    runners = _normalize_runners(harness.runners(shape))
+    runners = (
+        prebuilt_runners
+        if prebuilt_runners is not None
+        else _normalize_runners(harness.runners(shape))
+    )
     refs: list[torch.Tensor | None] = [None] * len(runners)
     if prod is not None:
         for idx, runner in enumerate(runners):
@@ -651,16 +657,22 @@ def tune_stage[ShapeT, CfgT](
     )
 
     results: list[ShapeResult[ShapeT, CfgT]] = []
+    runners_by_shape: dict[ShapeT, tuple[Callable[[CfgT], object], ...]] = {}
     with pool_ctx as active_pool:
         if active_pool is not None:
+            # Materialize runners (and any GPU fixture prep kernels they run) before
+            # PrecompilePool._capture suppresses Triton kernel launches with warmup=True.
+            t_prep = time.perf_counter()
+            for shape, _prod, _core in shape_plans:
+                runners_by_shape[shape] = _normalize_runners(harness.runners(shape))
+            prep_s += time.perf_counter() - t_prep
             t_pre = time.perf_counter()
 
             def _stage_probes() -> Iterator[Callable[[], object]]:
                 seen_spills: set[Hashable] = set()
                 for shape, _prod, core in shape_plans:
-                    runners = _normalize_runners(harness.runners(shape))
                     yield from _iter_candidate_probes(
-                        defn, harness, shape, runners, core, seen_spills
+                        defn, harness, shape, runners_by_shape[shape], core, seen_spills
                     )
 
             active_pool.precompile(
@@ -680,7 +692,13 @@ def tune_stage[ShapeT, CfgT](
             bench_fn=bench_fn,
         )
         for shape, prod, core in shape_plans:
-            res, pre_dt, prep_dt, coarse_dt, fine_dt = _tune_one_shape(ctx, shape, prod, core)
+            res, pre_dt, prep_dt, coarse_dt, fine_dt = _tune_one_shape(
+                ctx,
+                shape,
+                prod,
+                core,
+                prebuilt_runners=runners_by_shape.pop(shape, None),
+            )
             results.append(res)
             precompile_s += pre_dt
             prep_s += prep_dt

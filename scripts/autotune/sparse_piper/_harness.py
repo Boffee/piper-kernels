@@ -39,6 +39,7 @@ from piper_kernels.attention._sparse_piper.dispatch import run_sparse_piper_atte
 from piper_kernels.attention._sparse_piper.kernels import sparse_piper_minmax_scores_kernel
 from piper_kernels.attention._sparse_piper.reference import reference_sparse_piper_attention
 
+from .._precompile import is_capturing
 from ..engine import (
     SpaceEntry,
     StageDefinition,
@@ -326,9 +327,11 @@ def launch_prepared_attention_fixture(
     fix: PreparedAttentionFixture,
     backend: SparsePiperBackend,
     target: AcceleratorTarget,
-    bound_cache: dict[tuple[int, int], BoundAttentionBackend],
+    bound_cache: dict[tuple[int, int], BoundAttentionBackend] | None,
 ) -> torch.Tensor:
     """Bind ``fix.context`` once per ``(fix, backend)`` and launch the attention kernel."""
+    if bound_cache is None or is_capturing():
+        return run_prepared_attention_fixture(fix, backend.bind_context(fix.context, target=target))
     key = (id(fix), id(backend))
     bound = bound_cache.get(key)
     if bound is None:
@@ -463,7 +466,7 @@ def build_attention_harness[ShapeT, CfgT](
         probes: list[Callable[[], object]] = [
             (
                 lambda _fix=fix, _be=be: launch_prepared_attention_fixture(
-                    _fix, _be, target, bound_cache
+                    _fix, _be, target, bound_cache=None
                 )
             )
             for spec in workloads_for_shape(shape)

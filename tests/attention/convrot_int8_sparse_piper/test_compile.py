@@ -76,6 +76,7 @@ _PRODUCTION_COMPILE_CASES = [
     (cuda_target(89), "key", 128, False, False),
     (cuda_target(89), "value", 128, True, False),
     (hip_target("gfx1201"), "query", 128, False, False),
+    (hip_target("gfx1201"), "key", 64, True, False),
     (hip_target("gfx1201"), "key", 128, True, True),
     (hip_target("gfx1201"), "value", 128, True, False),
     (hip_target("gfx1201"), "value", 64, True, True),
@@ -302,6 +303,15 @@ def _compile_amd_gluon_kernel(
         head_dim=head_dim,
         gluon_eligible=True,
     )
+    if gluon_cfg.kernel != "gluon":
+        gluon_cfg = amd_tuning.AmdProjectionConfig(
+            kernel="gluon",
+            block_m=128,
+            block_k=64,
+            heads_per_program=128 // head_dim,
+            num_warps=8,
+            num_stages=2,
+        )
     heads = 56 if head_dim == 128 else 32
     constants = {
         "input_features": input_features,

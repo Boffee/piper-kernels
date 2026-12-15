@@ -588,6 +588,47 @@ def test_backend_launch_schedule_and_fp32_math_are_preserved(
 def test_amd_policy_and_gluon_eligibility_contracts():
     rdna4 = AcceleratorTarget("hip", "gfx1201")
     backend = amd_backend.make_backend(amd_tuning.ARCH_TUNINGS["gfx1201"])
+    gluon_stage = amd_tuning.AmdProjectionTuning(
+        rules=(
+            amd_tuning.AmdProjectionRule(
+                head_dim=64,
+                gluon_eligible=True,
+                cfg=amd_tuning.AmdProjectionConfig(
+                    kernel="gluon",
+                    block_m=128,
+                    block_k=64,
+                    heads_per_program=2,
+                    num_warps=8,
+                    num_stages=2,
+                ),
+            ),
+            amd_tuning.AmdProjectionRule(
+                head_dim=128,
+                gluon_eligible=True,
+                cfg=amd_tuning.AmdProjectionConfig(
+                    kernel="gluon",
+                    block_m=128,
+                    block_k=64,
+                    heads_per_program=1,
+                    num_warps=8,
+                    num_stages=2,
+                ),
+            ),
+            amd_tuning.AmdProjectionRule(
+                cfg=amd_tuning.AmdProjectionConfig(
+                    kernel="triton",
+                    block_m=64,
+                    block_k=64,
+                    heads_per_program=1,
+                    num_warps=4,
+                    num_stages=2,
+                )
+            ),
+        )
+    )
+    gluon_backend = amd_backend.make_backend(
+        amd_tuning.AmdArchTuning(query=gluon_stage, key=gluon_stage, value=gluon_stage)
+    )
 
     def _uses_gluon(
         operation,
@@ -598,8 +639,9 @@ def test_amd_policy_and_gluon_eligibility_contracts():
         rotary_dim=0,
         operands_aligned=True,
         value_format=ValueFormat.AMD_WMMA,
+        be=gluon_backend,
     ):
-        return backend.plan_projection(
+        return be.plan_projection(
             rdna4,
             contracts.SparseProjectionInputs(
                 operation=operation,
@@ -624,7 +666,7 @@ def test_amd_policy_and_gluon_eligibility_contracts():
     assert not _uses_gluon("query", head_dim=64, input_features=256, heads=4, rotary_dim=16)
     assert not _uses_gluon("key", head_dim=128, input_features=256, heads=3, rotary_dim=48)
     with pytest.raises(ValueError, match="No matching AMD sparse projection rule"):
-        _uses_gluon("query", head_dim=32, input_features=256, heads=4)
+        _uses_gluon("query", head_dim=32, input_features=256, heads=4, be=backend)
     assert not _uses_gluon(
         "value", head_dim=128, input_features=256, heads=4, value_format=ValueFormat.TRANSPOSED
     )
@@ -681,15 +723,27 @@ def test_amd_policy_and_gluon_eligibility_contracts():
                 operands_aligned=True,
             ),
         )
-        assert d128_plan.kernel == "gluon"
-        assert d128_plan.block_m == 128
+        assert d128_plan.kernel == "triton"
+        assert d128_plan.block_m == 64
+        assert d128_plan.block_k == 128
         assert d128_plan.heads_per_program == 1
-        assert d128_plan.waves_per_eu == "6,8"
+        assert d128_plan.num_warps == 8
+        assert (
+            backend.partial_row_block_size(
+                q_in,
+                w_d64_even,
+                operation="value",
+                head_dim=64,
+                value_format=ValueFormat.AMD_WMMA,
+                target=rdna4,
+            )
+            == 128
+        )
         assert (
             backend.partial_row_block_size(
                 q_in, w_d64_even, operation="key", head_dim=64, rotary_dim=48, target=rdna4
             )
-            == 128
+            == 64
         )
         assert (
             backend.partial_row_block_size(
@@ -700,7 +754,7 @@ def test_amd_policy_and_gluon_eligibility_contracts():
                 value_format=ValueFormat.AMD_WMMA,
                 target=rdna4,
             )
-            == 128
+            == 64
         )
         assert (
             backend.partial_row_block_size(
@@ -717,7 +771,7 @@ def test_amd_policy_and_gluon_eligibility_contracts():
                 value_format=ValueFormat.TRANSPOSED,
                 target=rdna4,
             )
-            == 128
+            == 64
         )
 
 

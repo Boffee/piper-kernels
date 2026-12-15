@@ -26,6 +26,9 @@ from piper_kernels.attention._projected.convrot.int8_sparse_piper import (
 from piper_kernels.attention._projected.convrot.int8_sparse_piper._amd import (
     backend as amd_backend,
 )
+from piper_kernels.attention._projected.convrot.int8_sparse_piper._amd import (
+    tuning as amd_tuning,
+)
 from piper_kernels.attention._projected.convrot.int8_sparse_piper.reference import (
     reconstruct_key_center,
 )
@@ -137,6 +140,48 @@ def check_value_sample_fp64(projected, output, head, start, rows):
     )
 
 
+def _make_amd_gluon_backend():
+    stage = amd_tuning.AmdProjectionTuning(
+        rules=(
+            amd_tuning.AmdProjectionRule(
+                head_dim=64,
+                gluon_eligible=True,
+                cfg=amd_tuning.AmdProjectionConfig(
+                    kernel="gluon",
+                    block_m=128,
+                    block_k=64,
+                    heads_per_program=2,
+                    num_warps=8,
+                    num_stages=2,
+                ),
+            ),
+            amd_tuning.AmdProjectionRule(
+                head_dim=128,
+                gluon_eligible=True,
+                cfg=amd_tuning.AmdProjectionConfig(
+                    kernel="gluon",
+                    block_m=128,
+                    block_k=64,
+                    heads_per_program=1,
+                    num_warps=8,
+                    num_stages=2,
+                ),
+            ),
+            amd_tuning.AmdProjectionRule(
+                cfg=amd_tuning.AmdProjectionConfig(
+                    kernel="triton",
+                    block_m=64,
+                    block_k=64,
+                    heads_per_program=1,
+                    num_warps=4,
+                    num_stages=2,
+                )
+            ),
+        )
+    )
+    return amd_backend.make_backend(amd_tuning.AmdArchTuning(query=stage, key=stage, value=stage))
+
+
 def _amd_plan(
     input_qdata,
     weight_qdata,
@@ -145,10 +190,11 @@ def _amd_plan(
     head_dim,
     rotary_dim=0,
     value_format=ValueFormat.AMD_WMMA,
+    backend=amd_backend.BACKEND,
 ):
     assert input_qdata.is_contiguous()
     assert weight_qdata.is_contiguous()
-    return amd_backend.BACKEND.plan_projection(
+    return backend.plan_projection(
         _RDNA4_TARGET,
         contracts.SparseProjectionInputs(
             operation=operation,
@@ -283,12 +329,13 @@ def test_grouped_order_preserves_complete_outputs_with_partial_groups_and_query_
         )
         for operation in ("query", "key", "value")
     }
-    assert all(plan.group_m > 0 for plan in plans.values())
 
-    def run(*, group_m_override=None):
+    def run(*, grouped: bool):
         def _resolve(operation):
             plan = plans[operation]
-            return plan if group_m_override is None else replace(plan, group_m=group_m_override)
+            if not grouped:
+                return replace(plan, group_m=0)
+            return plan if plan.group_m > 0 else replace(plan, group_m=8)
 
         q_out = validation.allocate_query_storage(qdata, batch, heads, 1089, head_dim)
         amd_backend.BACKEND.project_query(
@@ -346,8 +393,8 @@ def test_grouped_order_preserves_complete_outputs_with_partial_groups_and_query_
         )
         return q_out, k_out, v_out
 
-    actual = run()
-    expected = run(group_m_override=0)
+    actual = run(grouped=True)
+    expected = run(grouped=False)
     for operation, left, right in zip(("query", "key", "value"), actual, expected, strict=True):
         _assert_projection_matches(operation, left, right)
 
@@ -588,6 +635,7 @@ def test_amd_gluon_projections_match_triton_across_rotary_and_edge_modes(
             value_format=ValueFormat.AMD_WMMA,
         ),
     )
+    gluon_be = _make_amd_gluon_backend()
     assert triton_qk.kernel == "triton"
     assert triton_v.kernel == "triton"
     assert (
@@ -597,6 +645,7 @@ def test_amd_gluon_projections_match_triton_across_rotary_and_edge_modes(
             operation="query",
             head_dim=head_dim,
             rotary_dim=rotary_dim,
+            backend=gluon_be,
         ).kernel
         == "gluon"
     )
@@ -607,6 +656,7 @@ def test_amd_gluon_projections_match_triton_across_rotary_and_edge_modes(
             operation="key",
             head_dim=head_dim,
             rotary_dim=rotary_dim,
+            backend=gluon_be,
         ).kernel
         == "gluon"
     )
@@ -617,6 +667,7 @@ def test_amd_gluon_projections_match_triton_across_rotary_and_edge_modes(
             operation="value",
             head_dim=head_dim,
             value_format=ValueFormat.AMD_WMMA,
+            backend=gluon_be,
         ).kernel
         == "gluon"
     )
@@ -644,7 +695,7 @@ def test_amd_gluon_projections_match_triton_across_rotary_and_edge_modes(
         out=q_actual,
         bias=bias,
     )
-    amd_backend.BACKEND.project_query(q_ops)
+    gluon_be.project_query(q_ops)
     amd_backend.BACKEND.project_query(replace(q_ops, out=q_expected), plan=triton_qk)
     _assert_projection_matches("query", q_actual, q_expected, allow_empty_nan=windowed)
 
@@ -680,7 +731,7 @@ def test_amd_gluon_projections_match_triton_across_rotary_and_edge_modes(
         out=k_actual,
         bias=bias,
     )
-    amd_backend.BACKEND.project_key(k_ops)
+    gluon_be.project_key(k_ops)
     amd_backend.BACKEND.project_key(replace(k_ops, out=k_expected), plan=triton_qk)
     _assert_projection_matches("key", k_actual, k_expected, allow_empty_nan=windowed)
 
@@ -701,7 +752,7 @@ def test_amd_gluon_projections_match_triton_across_rotary_and_edge_modes(
             out=v_actual,
             bias=bias,
         )
-        amd_backend.BACKEND.project_value(v_ops)
+        gluon_be.project_value(v_ops)
         amd_backend.BACKEND.project_value(replace(v_ops, out=v_expected), plan=triton_v)
         _assert_projection_matches("value", v_actual, v_expected)
 
@@ -760,7 +811,7 @@ def test_amd_gluon_public_window_bias_and_partial_kv_contracts(head_dim, heads, 
     for left, right in zip(q_tail, q_masked, strict=True):
         assert torch.equal(left, right)
 
-    # Partial K/V launches preserve block_m=128 overlap and match full launches bitwise.
+    # Partial K/V launches preserve block_m overlap (64 for Triton, 128 for Gluon) bitwise.
     seq_kv = 384
     qk_data = torch.randint(-128, 128, (1, seq_kv, width), device="cuda", dtype=torch.int8)
     kv_scale = torch.rand((1, seq_kv), device="cuda") * 0.01 + 0.001
@@ -770,8 +821,9 @@ def test_amd_gluon_public_window_bias_and_partial_kv_contracts(head_dim, heads, 
         amd_backend.BACKEND.partial_row_block_size(
             qk_data, weights[1], operation="key", head_dim=head_dim, rotary_dim=rotary_dim
         )
-        == 128
+        == 64
     )
+    v_block_m = 128 if head_dim == 64 else 64
     assert (
         amd_backend.BACKEND.partial_row_block_size(
             qk_data,
@@ -780,7 +832,7 @@ def test_amd_gluon_public_window_bias_and_partial_kv_contracts(head_dim, heads, 
             head_dim=head_dim,
             value_format=ValueFormat.AMD_WMMA,
         )
-        == 128
+        == v_block_m
     )
 
     k_full = _filled_outputs("key", "cuda", batch=1, heads=heads, storage=seq_kv, head_dim=head_dim)
@@ -828,7 +880,7 @@ def test_amd_gluon_public_window_bias_and_partial_kv_contracts(head_dim, heads, 
     )
     amd_backend.BACKEND.project_value(v_base)
     amd_backend.BACKEND.project_value(
-        replace(v_base, out=v_split, start_row_block=1, num_row_blocks=2)
+        replace(v_base, out=v_split, start_row_block=1, num_row_blocks=(seq_kv // v_block_m) - 1)
     )
     amd_backend.BACKEND.project_value(
         replace(v_base, out=v_split, start_row_block=0, num_row_blocks=1)
@@ -886,17 +938,14 @@ def test_amd_triton_fallbacks_cover_odd_d64_heads_unaligned_width_rotary_and_tra
         cos, sin = angles.cos(), angles.sin()
         expect_v_gluon = (
             value_format is ValueFormat.AMD_WMMA
+            and head_dim == 64
             and width % 64 == 0
-            and (head_dim == 128 or heads % 2 == 0)
+            and heads % 2 == 0
         )
-        expect_k_gluon = (
-            width % 64 == 0
-            and (head_dim == 128 or heads % 2 == 0)
-            and rotary_dim in _GLUON_ROTARY_DIMS[head_dim]
+        assert (
+            _amd_plan(qdata, w, operation="key", head_dim=head_dim, rotary_dim=rotary_dim).kernel
+            == "triton"
         )
-        assert _amd_plan(
-            qdata, w, operation="key", head_dim=head_dim, rotary_dim=rotary_dim
-        ).kernel == ("gluon" if expect_k_gluon else "triton")
         assert _amd_plan(
             qdata, w, operation="value", head_dim=head_dim, value_format=value_format
         ).kernel == ("gluon" if expect_v_gluon else "triton")

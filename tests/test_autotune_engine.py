@@ -1542,3 +1542,105 @@ def test_workload_stage_harness_and_max_kernel_spills(monkeypatch: pytest.Monkey
     assert not callable(r_list)
     assert [int(r(_Cfg(5)).item()) for r in r_list] == [5, 5]
     assert ran[-2:] == [("w0:10", 5), ("w1:11", 5)]
+
+
+def test_tune_stage_materializes_runners_before_precompile_capture(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify fixture prep runs outside PrecompilePool._capture and bound_cache isn't poisoned."""
+    from scripts.autotune.sparse_piper import _harness as sp_harness  # noqa: PLC0415
+
+    @dataclass(frozen=True)
+    class _Cfg:
+        val: int
+
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    runner_capturing_states: list[bool] = []
+    probe_capturing_states: list[bool] = []
+
+    class _FakePool:
+        def precompile(
+            self,
+            probes: Any,
+            *,
+            skip_errors: tuple[type[BaseException], ...] = (),
+        ) -> int:
+            _ = skip_errors
+            tok = _precompile._CAPTURING.set(True)
+            try:
+                for probe in probes:
+                    probe()
+            finally:
+                _precompile._CAPTURING.reset(tok)
+            return 0
+
+    def _runners(shape: int) -> Any:
+        runner_capturing_states.append(_precompile.is_capturing())
+
+        def _run(cfg: _Cfg) -> torch.Tensor:
+            probe_capturing_states.append(_precompile.is_capturing())
+            return torch.tensor([float(shape + cfg.val)])
+
+        return _run
+
+    monkeypatch.setattr(triton.testing, "do_bench", lambda fn, **_kw: (fn(), 1.0)[1])
+    defn = engine.StageDefinition[int, _Cfg](
+        stage_id="test.precompile_order",
+        backends=("hip",),
+        description="test",
+        shapes=(64, 128),
+        space=(engine.CandidateFamily(_Cfg, axes={"val": (1, 2)}),),
+        spill_key=lambda s, c: (s, c),
+        prod_cfg=None,
+        prepare=lambda _d, _t: engine.StageHarness(runners=_runners),
+    )
+
+    report = engine.tune_stage(
+        defn,
+        engine.StageHarness(runners=_runners),
+        AcceleratorTarget("hip", "gfx1201"),
+        engine.TournamentConfig(compile_workers=2),
+        compile_pool=_FakePool(),  # type: ignore[arg-type]
+    )
+    assert len(report.results) == 2
+    assert runner_capturing_states == [False, False]
+    assert True in probe_capturing_states
+    assert False in probe_capturing_states
+
+    # launch_prepared_attention_fixture never caches bind_context outputs during capture or spills.
+    bind_calls = 0
+
+    class _FakeBackend:
+        def bind_context(self, ctx: object, *, target: object) -> Any:
+            nonlocal bind_calls
+            _ = (ctx, target)
+            bind_calls += 1
+            return lambda _q, _out, **_kw: None
+
+    fake_fix: Any = SimpleNamespace(
+        context=object(),
+        query=object(),
+        output_bshd=torch.empty((1, 2, 1, 4)),
+        coarse_output=None,
+        coarse_gate=None,
+    )
+    fake_be: Any = _FakeBackend()
+    bound_cache: dict[tuple[int, int], Any] = {}
+    target = AcceleratorTarget("hip", "gfx1201")
+
+    tok = _precompile._CAPTURING.set(True)
+    try:
+        sp_harness.launch_prepared_attention_fixture(fake_fix, fake_be, target, bound_cache)
+    finally:
+        _precompile._CAPTURING.reset(tok)
+    assert bound_cache == {}
+    assert bind_calls == 1
+
+    sp_harness.launch_prepared_attention_fixture(fake_fix, fake_be, target, bound_cache=None)
+    assert bound_cache == {}
+    assert bind_calls == 2
+
+    sp_harness.launch_prepared_attention_fixture(fake_fix, fake_be, target, bound_cache)
+    sp_harness.launch_prepared_attention_fixture(fake_fix, fake_be, target, bound_cache)
+    assert len(bound_cache) == 1
+    assert bind_calls == 3
