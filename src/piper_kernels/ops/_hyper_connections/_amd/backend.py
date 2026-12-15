@@ -38,15 +38,15 @@ class AmdHyperConnectionsBackend:
             raise ValueError(f"hyper_connections has no AMD tuning for {target}")
         return resolved if self._arch is None else self._arch
 
-    def plan_dense_m1(
+    def plan_m1(
         self,
         target: AcceleratorTarget,
         inputs: HcPrepareInputs,
         *,
         num_sms: int = 0,
     ) -> HcPrepareM1Plan:
-        """Resolve AMD RDNA4 2-kernel dense ``M=1`` ``hc_prepare`` launch plan."""
-        cfg = self._resolve_arch(target).dense_m1
+        """Resolve AMD RDNA4 2-kernel ``M=1`` ``hc_prepare`` launch plan."""
+        cfg = self._resolve_arch(target).m1
         flat_dim = inputs.num_streams * inputs.hidden_dim
         large_k = flat_dim >= 4096
         block_k = cfg.large_k_block_k if large_k else 256
@@ -74,15 +74,15 @@ class AmdHyperConnectionsBackend:
             up_num_stages=cfg.up_num_stages,
         )
 
-    def plan_dense_tc(
+    def plan_tc(
         self,
         target: AcceleratorTarget,
         inputs: HcPrepareInputs,
         *,
         num_sms: int = 0,
     ) -> HcPrepareTcPlan:
-        """Resolve AMD RDNA4 2-kernel dense WMMA ``hc_prepare`` launch plan."""
-        cfg = self._resolve_arch(target).dense_tc
+        """Resolve AMD RDNA4 2-kernel WMMA ``hc_prepare`` launch plan."""
+        cfg = self._resolve_arch(target).tc
         flat_dim = inputs.num_streams * inputs.hidden_dim
         block_m = 32 if (inputs.total_rows is not None and inputs.total_rows > 16) else 16
         block_n = 16
@@ -175,7 +175,7 @@ class AmdHyperConnectionsBackend:
         cfg = self._resolve_arch(target).int8_tc
         flat_dim = inputs.num_streams * inputs.hidden_dim
         block_m = 32 if (inputs.total_rows is not None and inputs.total_rows > 16) else 16
-        # hc_down_int8_tc_kernel handles dense inject only for whole tiles starting at >= rank.
+        # hc_down_int8_tc_kernel handles unquantized inject only for whole tiles starting >= rank.
         if block_m == 16 and inputs.rank % cfg.m16_down_block_n == 0:
             block_n = cfg.m16_down_block_n
         elif inputs.rank >= 64 and inputs.rank % 32 == 0:

@@ -58,7 +58,7 @@ An optimization must execute the same operation as its comparison baseline.
 
 Input tensors are generated on the CPU with a fixed recipe and transferred to
 the selected device, so a seed does not depend on vendor RNG behavior. Weight
-formats start from the same dense weights. Quantization formats are explicit
+formats start from the same unquantized weights. Quantization formats are explicit
 provider variants, accompanied by quality measurements.
 
 Changing a case's meaning requires a catalog revision. Custom shape experiments

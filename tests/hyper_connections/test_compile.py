@@ -306,12 +306,12 @@ def _assert_hc_prepare_kernels_compile_zero_spills(
     rank = 256 if r_fits else 512
     n_down = rank + (4 if has_inj else 0)
     backend = _backend_for(accel)
-    m1_plan = backend.plan_dense_m1(
+    m1_plan = backend.plan_m1(
         accel,
         HcPrepareInputs(num_streams=4, hidden_dim=2048, rank=rank, n_down=n_down, total_rows=1),
         num_sms=num_sms,
     )
-    tc_plan = backend.plan_dense_tc(
+    tc_plan = backend.plan_tc(
         accel,
         HcPrepareInputs(num_streams=4, hidden_dim=2048, rank=rank, n_down=n_down, total_rows=16),
         num_sms=num_sms,
@@ -389,7 +389,7 @@ def _assert_hc_prepare_kernels_compile_zero_spills(
         bm_plan = (
             tc_plan
             if bm_tc == tc_plan.block_m
-            else backend.plan_dense_tc(
+            else backend.plan_tc(
                 accel,
                 HcPrepareInputs(
                     num_streams=4,
@@ -477,7 +477,7 @@ def _assert_hc_prepare_kernels_compile_zero_spills(
         bm_plan = (
             tc_plan
             if bm_tc == tc_plan.block_m
-            else backend.plan_dense_tc(
+            else backend.plan_tc(
                 accel,
                 HcPrepareInputs(
                     num_streams=4,
@@ -594,7 +594,7 @@ def test_hc_prepare_int8_m1_nvidia_kernels_compile_zero_spills_and_pdl(
             "wq_u32_ptr": "*u32",
             "ws_ptr": "*fp32",
             "act_scale_ptr": "*fp32",
-            "winj_dense_ptr": "*bf16",
+            "winj_unquantized_ptr": "*bf16",
             "winj_q_u32_ptr": "*u32",
             "winj_s_ptr": "*fp32",
             "partials_ptr": "*fp32",
@@ -735,7 +735,7 @@ def test_hc_prepare_int8_m1_amd_kernels_compile_zero_spills_and_isa(
             "wq_i64_ptr": "*i64",
             "ws_ptr": "*fp32",
             "act_scale_ptr": "*fp32",
-            "winj_dense_ptr": "*bf16",
+            "winj_unquantized_ptr": "*bf16",
             "winj_q_i64_ptr": "*i64",
             "winj_s_ptr": "*fp32",
             "h_act_ptr": "*fp32",
@@ -898,7 +898,7 @@ def _assert_hc_prepare_int8_tc_kernels_compile_zero_spills(
             "wq_ptr": "*i8",
             "ws_ptr": "*fp32",
             "x_hp_ptr": "*bf16",
-            "winj_dense_ptr": "*bf16",
+            "winj_unquantized_ptr": "*bf16",
             "winj_q_ptr": "*i8",
             "winj_s_ptr": "*fp32",
             "partials_ptr": "*fp32",

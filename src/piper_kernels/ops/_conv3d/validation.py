@@ -1,4 +1,4 @@
-"""Pure-Python stride, padding, GroupNorm, and dense operand validation for ``conv3d``."""
+"""Pure-Python stride, padding, GroupNorm, and unquantized operand validation for ``conv3d``."""
 
 from __future__ import annotations
 
@@ -118,7 +118,7 @@ def validate_conv3d_options(  # noqa: PLR0913
     return stride_tuple, pads, spatial_reflection
 
 
-def validate_dense_operands(  # noqa: PLR0912, PLR0913
+def validate_unquantized_operands(  # noqa: PLR0912, PLR0913
     input: torch.Tensor,  # noqa: A002
     weight: torch.Tensor,
     bias: torch.Tensor | None,
@@ -132,7 +132,7 @@ def validate_dense_operands(  # noqa: PLR0912, PLR0913
     norm_eps: float,
     residual: torch.Tensor | None,
 ) -> None:
-    """Validate tensor ranks, devices, dtypes, padding, GroupNorm, and residual for dense Conv3D."""
+    """Validate ranks, devices, dtypes, padding, GroupNorm, and residual for unquantized Conv3D."""
     if input.ndim != 5 or input.layout is not torch.strided or not input.is_floating_point():
         raise ValueError(
             f"Conv3D input must be a 5-D strided floating-point tensor, got {tuple(input.shape)} "
@@ -201,7 +201,7 @@ def _validate_framewise_group_norm(
     norm_groups: int,
     norm_eps: float,
 ) -> None:
-    """Validate dense framewise GroupNorm groups, affine tensors, and epsilon."""
+    """Validate unquantized framewise GroupNorm groups, affine tensors, and epsilon."""
     channels = input.shape[1]
     if norm_groups <= 0 or channels % norm_groups != 0:
         raise ValueError(
@@ -223,4 +223,4 @@ def _validate_framewise_group_norm(
     )
 
 
-__all__ = ["SpatialPaddingMode", "validate_conv3d_options", "validate_dense_operands"]
+__all__ = ["SpatialPaddingMode", "validate_conv3d_options", "validate_unquantized_operands"]

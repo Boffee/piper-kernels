@@ -23,25 +23,25 @@ from piper_kernels.ops._hyper_connections.kernels import (
 from ..engine import CandidateFamily, Refine, StageHarness, VendorPlugin
 from ._harness import (
     HcPrepareWorkloadSpec,
-    build_dense_stage_harness,
+    build_hc_stage_harness,
     build_int8_stage_harness,
     register_mhc_proj_stage,
 )
 
 _AMD = VendorPlugin(("hip",), amd_tuning, amd_tuning.resolve_arch_tuning, amd_backend.make_backend)
 
-_AMD_DENSE_M1_WORKLOADS: tuple[HcPrepareWorkloadSpec, ...] = (
+_AMD_M1_WORKLOADS: tuple[HcPrepareWorkloadSpec, ...] = (
     HcPrepareWorkloadSpec(rows=1, num_streams=4, hidden_dim=4096, rank=128, has_inject=False),
     HcPrepareWorkloadSpec(rows=1, num_streams=4, hidden_dim=2048, rank=256, has_inject=True),
     HcPrepareWorkloadSpec(rows=1, num_streams=4, hidden_dim=4096, rank=768, has_inject=False),
 )
 
-_AMD_DENSE_M1_SPILL_SPECS: tuple[HcPrepareWorkloadSpec, ...] = (
+_AMD_M1_SPILL_SPECS: tuple[HcPrepareWorkloadSpec, ...] = (
     HcPrepareWorkloadSpec(rows=1, num_streams=4, hidden_dim=2048, rank=256, has_inject=True),
     HcPrepareWorkloadSpec(rows=1, num_streams=4, hidden_dim=4096, rank=768, has_inject=False),
 )
 
-_AMD_DENSE_TC_WORKLOADS: tuple[HcPrepareWorkloadSpec, ...] = (
+_AMD_TC_WORKLOADS: tuple[HcPrepareWorkloadSpec, ...] = (
     HcPrepareWorkloadSpec(rows=4, num_streams=4, hidden_dim=2048, rank=32, has_inject=False),
     HcPrepareWorkloadSpec(rows=16, num_streams=4, hidden_dim=2048, rank=256, has_inject=True),
     HcPrepareWorkloadSpec(rows=16, num_streams=4, hidden_dim=2048, rank=512, has_inject=False),
@@ -52,7 +52,7 @@ _AMD_DENSE_TC_WORKLOADS: tuple[HcPrepareWorkloadSpec, ...] = (
     HcPrepareWorkloadSpec(rows=48, num_streams=4, hidden_dim=2048, rank=256, has_inject=True),
 )
 
-_AMD_DENSE_TC_SPILL_SPECS: tuple[HcPrepareWorkloadSpec, ...] = (
+_AMD_TC_SPILL_SPECS: tuple[HcPrepareWorkloadSpec, ...] = (
     HcPrepareWorkloadSpec(rows=16, num_streams=4, hidden_dim=2048, rank=256, has_inject=True),
     HcPrepareWorkloadSpec(rows=24, num_streams=4, hidden_dim=2048, rank=256, has_inject=True),
 )
@@ -79,34 +79,34 @@ _AMD_INT8_TC_SPILL_SPECS: tuple[HcPrepareWorkloadSpec, ...] = (
 )
 
 
-def _prepare_amd_dense_m1(
+def _prepare_amd_m1(
     dev: torch.device, target: AcceleratorTarget
-) -> StageHarness[str, amd_tuning.AmdDenseM1Config]:
-    return build_dense_stage_harness(
+) -> StageHarness[str, amd_tuning.AmdM1Config]:
+    return build_hc_stage_harness(
         dev,
         target,
-        workloads=_AMD_DENSE_M1_WORKLOADS,
+        workloads=_AMD_M1_WORKLOADS,
         spill_pairs=(
-            (hc_down_m1_kernel, _AMD_DENSE_M1_SPILL_SPECS),
-            (hc_up_mix_m1_kernel, _AMD_DENSE_M1_SPILL_SPECS),
+            (hc_down_m1_kernel, _AMD_M1_SPILL_SPECS),
+            (hc_up_mix_m1_kernel, _AMD_M1_SPILL_SPECS),
         ),
-        make_be=_AMD.field_backend(target, "dense_m1"),
+        make_be=_AMD.field_backend(target, "m1"),
         seed_base=150,
     )
 
 
-def _prepare_amd_dense_tc(
+def _prepare_amd_tc(
     dev: torch.device, target: AcceleratorTarget
-) -> StageHarness[str, amd_tuning.AmdDenseTcConfig]:
-    return build_dense_stage_harness(
+) -> StageHarness[str, amd_tuning.AmdTcConfig]:
+    return build_hc_stage_harness(
         dev,
         target,
-        workloads=_AMD_DENSE_TC_WORKLOADS,
+        workloads=_AMD_TC_WORKLOADS,
         spill_pairs=(
-            (hc_down_tc_kernel, _AMD_DENSE_TC_SPILL_SPECS),
-            (hc_up_mix_packed_tc_kernel, _AMD_DENSE_TC_SPILL_SPECS),
+            (hc_down_tc_kernel, _AMD_TC_SPILL_SPECS),
+            (hc_up_mix_packed_tc_kernel, _AMD_TC_SPILL_SPECS),
         ),
-        make_be=_AMD.field_backend(target, "dense_tc"),
+        make_be=_AMD.field_backend(target, "tc"),
         seed_base=250,
     )
 
@@ -143,16 +143,16 @@ def _prepare_amd_int8_tc(
     )
 
 
-DENSE_M1 = _AMD.register_field_stage(
-    stage_id="hyper_connections.dense_m1",
+M1 = _AMD.register_field_stage(
+    stage_id="hyper_connections.m1",
     description=(
-        "Tune AMD RDNA4 2-kernel dense M=1 hc_prepare block_k, warps, Split-K caps, "
+        "Tune AMD RDNA4 2-kernel M=1 hc_prepare block_k, warps, Split-K caps, "
         "up_block_h, and pipelining."
     ),
-    patch_field="dense_m1",
+    patch_field="m1",
     space=(
         CandidateFamily(
-            amd_tuning.AmdDenseM1Config,
+            amd_tuning.AmdM1Config,
             axes={
                 "large_k_block_k": (512, 1024),
                 "large_k_down_warps": (2, 4),
@@ -172,19 +172,19 @@ DENSE_M1 = _AMD.register_field_stage(
         c.up_num_warps,
         c.up_num_stages,
     ),
-    prepare=_prepare_amd_dense_m1,
+    prepare=_prepare_amd_m1,
 )
 
-DENSE_TC = _AMD.register_field_stage(
-    stage_id="hyper_connections.dense_tc",
+TC = _AMD.register_field_stage(
+    stage_id="hyper_connections.tc",
     description=(
-        "Tune AMD RDNA4 2-kernel dense WMMA hc_prepare prefill cutoff, "
+        "Tune AMD RDNA4 2-kernel WMMA hc_prepare prefill cutoff, "
         "Split-K cap, CU occupancy, up_proj tile limits, and pipelining."
     ),
-    patch_field="dense_tc",
+    patch_field="tc",
     space=(
         CandidateFamily(
-            amd_tuning.AmdDenseTcConfig,
+            amd_tuning.AmdTcConfig,
             axes={
                 "max_fused_rows": (16, 32, 64),
                 "max_split_k": (4, 8, 16),
@@ -203,7 +203,7 @@ DENSE_TC = _AMD.register_field_stage(
         c.up_target_gh,
         c.up_num_stages,
     ),
-    prepare=_prepare_amd_dense_tc,
+    prepare=_prepare_amd_tc,
 )
 
 INT8_M1 = _AMD.register_field_stage(
@@ -275,9 +275,9 @@ MHC_PROJ = register_mhc_proj_stage(
 )
 
 __all__ = [
-    "DENSE_M1",
-    "DENSE_TC",
     "INT8_M1",
     "INT8_TC",
+    "M1",
     "MHC_PROJ",
+    "TC",
 ]

@@ -53,7 +53,9 @@ SUPPORTED_BIAS_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 _VALID_NORM_GATE_TYPES = frozenset({"silu", "sigmoid"})
 
 type LinearProjectionSpec = torch.Tensor | tuple[torch.Tensor, torch.Tensor | None]
-type PrepDescriptor = tuple[Literal["dense", "convrot_int8"], torch.dtype, int, torch.Tensor | None]
+type PrepDescriptor = tuple[
+    Literal["unquantized", "convrot_int8"], torch.dtype, int, torch.Tensor | None
+]
 type PreparedSpec = tuple[torch.Tensor, torch.Tensor | None, int | torch.SymInt, PrepDescriptor]
 type ValidatedProjectionSpec = tuple[
     torch.Tensor, torch.dtype, torch.Tensor | None, torch.dtype | None, int | torch.SymInt
@@ -208,7 +210,9 @@ def check_norm_options(  # noqa: PLR0913
         if tensor is not None and (
             not isinstance(tensor, torch.Tensor) or isinstance(tensor, QuantizedWeight)
         ):
-            raise TypeError(f"{name} must be a dense torch.Tensor, got {type(tensor).__name__}")
+            raise TypeError(
+                f"{name} must be an unquantized torch.Tensor, got {type(tensor).__name__}"
+            )
     return True, has_rms_norm
 
 
@@ -472,7 +476,7 @@ def parse_collective_spec(
 
 
 def validate_supported_weight(weight: object) -> torch.Tensor:
-    """Validate that ``weight`` is a supported 2-D dense or quantized linear weight."""
+    """Validate that ``weight`` is a supported 2-D unquantized or quantized linear weight."""
     if not isinstance(weight, torch.Tensor):
         raise TypeError(f"Linear weight must be a torch.Tensor, got {type(weight).__name__}")
     if isinstance(weight, QuantizedWeight):
@@ -487,9 +491,9 @@ def validate_supported_weight(weight: object) -> torch.Tensor:
 
 
 def validate_input_metadata(input: object, caller: str) -> torch.Tensor:  # noqa: A002
-    """Validate that ``input`` is a non-scalar strided floating-point dense tensor."""
+    """Validate that ``input`` is a non-scalar strided floating-point unquantized tensor."""
     if not isinstance(input, torch.Tensor) or isinstance(input, QuantizedWeight):
-        raise TypeError(f"{caller} requires a dense tensor input")
+        raise TypeError(f"{caller} requires an unquantized tensor input")
     if input.ndim == 0 or not input.is_floating_point():
         raise ValueError("Linear input must be a non-scalar floating-point tensor")
     if input.layout is not torch.strided:
@@ -581,22 +585,24 @@ def validate_bias_metadata(
     device: torch.device,
     bias_dtype: torch.dtype | None,
     name: str,
-    dense_dtype: torch.dtype | None = None,
+    unquantized_dtype: torch.dtype | None = None,
 ) -> None:
     """Validate optional 1-D linear bias metadata against weight shape, device, and dtype."""
     if bias is None:
         return
     if not isinstance(bias, torch.Tensor) or isinstance(bias, QuantizedWeight):
-        raise TypeError(f"{name} bias must be a dense tensor or None, got {type(bias).__name__}")
+        raise TypeError(
+            f"{name} bias must be an unquantized tensor or None, got {type(bias).__name__}"
+        )
     if tuple(bias.shape) != (out_features,):
         raise ValueError(f"{name} bias must have shape {(out_features,)}, got {tuple(bias.shape)}")
     if bias.device != device:
         raise ValueError(f"{name} bias must share device {device}, got {bias.device}")
     effective_dtype = bias.dtype if bias_dtype is None else bias_dtype
-    if dense_dtype is not None:
-        if effective_dtype is not dense_dtype:
+    if unquantized_dtype is not None:
+        if effective_dtype is not unquantized_dtype:
             raise ValueError(
-                f"{name} bias dtype {effective_dtype} must match weight dtype {dense_dtype}"
+                f"{name} bias dtype {effective_dtype} must match weight dtype {unquantized_dtype}"
             )
     elif effective_dtype not in SUPPORTED_BIAS_DTYPES:
         validate_bias_dtype(bias, name)
@@ -660,15 +666,16 @@ def _validate_prepared_int8_snapshot(
     _reject_autograd(prepared.scale, operator="ConvRot linear")
 
 
-def _validate_prepared_dense_snapshot(prepared: PreparedActivation) -> None:
+def _validate_prepared_unquantized_snapshot(prepared: PreparedActivation) -> None:
     if (
-        prepared.format != "dense"
+        prepared.format != "unquantized"
         or prepared.data.dtype is not prepared.logical_dtype
         or prepared.data.layout is not torch.strided
         or tuple(prepared.data.shape) != (*prepared.leading_shape, prepared.in_features)
     ):
         raise ValueError(
-            f"Prepared activation format {prepared.format!r} is incompatible with dense weight"
+            f"Prepared activation format {prepared.format!r} is incompatible with "
+            "unquantized weight"
         )
 
 
@@ -693,7 +700,7 @@ def validate_prepared_compatibility(
             weight_type_name="ConvRotTrellisTensor",
         )
         return
-    _validate_prepared_dense_snapshot(prepared)
+    _validate_prepared_unquantized_snapshot(prepared)
 
 
 def validate_prepared_linear_operands(
@@ -706,7 +713,9 @@ def validate_prepared_linear_operands(
     if bias is not None and (
         not isinstance(bias, torch.Tensor) or isinstance(bias, QuantizedWeight)
     ):
-        raise TypeError(f"Linear bias must be a dense tensor or None, got {type(bias).__name__}")
+        raise TypeError(
+            f"Linear bias must be an unquantized tensor or None, got {type(bias).__name__}"
+        )
     autocast_dtype = linear_autocast_dtype(weight)
     weight_dtype = autocast_effective_dtype(weight, prepared.data.device.type, autocast_dtype)
     bias_dtype = (
@@ -736,7 +745,7 @@ def validate_prepared_linear_operands(
         device=weight.device,
         bias_dtype=bias_dtype,
         name="Linear",
-        dense_dtype=(None if isinstance(weight, QuantizedWeight) else weight_dtype),
+        unquantized_dtype=(None if isinstance(weight, QuantizedWeight) else weight_dtype),
     )
     validate_weight_contract(prepared.data.device, weight, bias, weight_dtype=weight_dtype)
     return weight, weight_dtype, bias, bias_dtype
@@ -752,7 +761,7 @@ def normalize_projection(spec: LinearProjectionSpec) -> tuple[torch.Tensor, torc
             not isinstance(bias, torch.Tensor) or isinstance(bias, QuantizedWeight)
         ):
             raise TypeError(
-                f"Linear bias must be a dense tensor or None, got {type(bias).__name__}"
+                f"Linear bias must be an unquantized tensor or None, got {type(bias).__name__}"
             )
         return validate_supported_weight(weight), bias
     raise TypeError("Each projection must be a weight tensor or a (weight, bias) pair")
@@ -821,7 +830,7 @@ def validate_projection_siblings(
             device=weight.device,
             bias_dtype=bias_dtype,
             name="Linear",
-            dense_dtype=(None if isinstance(weight, QuantizedWeight) else weight_dtype),
+            unquantized_dtype=(None if isinstance(weight, QuantizedWeight) else weight_dtype),
         )
         validate_weight_contract(validated_input.device, weight, bias, weight_dtype=weight_dtype)
         validated_specs.append((weight, weight_dtype, bias, bias_dtype, in_features))

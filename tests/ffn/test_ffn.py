@@ -39,7 +39,7 @@ from piper_kernels.ops import (
     linear,
     prepare_input,
 )
-from piper_kernels.ops._ffn.reference import apply_residual, dense_ffn_slice
+from piper_kernels.ops._ffn.reference import apply_residual, ffn_slice
 from piper_kernels.ops._linear.convrot.int8 import dispatch as int8_linear_dispatch
 from piper_kernels.ops._linear.convrot.int8 import reference as int8_reference
 from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor, QuantizedWeight
@@ -74,7 +74,7 @@ def _reference_ffn(  # noqa: PLR0913
     residual_gate_indices: torch.Tensor | None = None,
     python_indexing: bool = True,
 ) -> torch.Tensor:
-    """Reference FFN matching the unified operator's quantized/dense contract."""
+    """Reference FFN matching the unified operator's quantized/unquantized contract."""
     if not isinstance(gate_up_weight, (ConvRotInt8Tensor, ConvRotTrellisTensor)) and not isinstance(
         down_weight, (ConvRotInt8Tensor, ConvRotTrellisTensor)
     ):
@@ -86,7 +86,7 @@ def _reference_ffn(  # noqa: PLR0913
             gate_alpha=gate_alpha,
             up_bias=up_bias,
         )
-        output = dense_ffn_slice(x, gate_up_weight, down_weight, gate_up_bias, down_bias, spec)
+        output = ffn_slice(x, gate_up_weight, down_weight, gate_up_bias, down_bias, spec)
     else:
         prep_in = prepare_input(x, gate_up_weight)
         projected = linear(prep_in, gate_up_weight, gate_up_bias)
@@ -517,7 +517,7 @@ def test_validation_errors_and_no_mutation_on_failure() -> None:
     gu = _make_weight("convrot_int8", 128, 64, dtype=torch.bfloat16, device="cpu", seed=501)
     down = _make_weight("convrot_int8", 32, 64, dtype=torch.bfloat16, device="cpu", seed=502)
 
-    with pytest.raises(TypeError, match="dense tensor or PreparedActivation input"):
+    with pytest.raises(TypeError, match="unquantized tensor or PreparedActivation input"):
         ffn(gu, gu, down)
     with pytest.raises(ValueError, match="non-scalar floating-point"):
         ffn(torch.tensor(1.0, dtype=torch.bfloat16), gu, down)

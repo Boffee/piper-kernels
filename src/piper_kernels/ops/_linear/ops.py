@@ -91,7 +91,7 @@ def prepare_input(  # noqa: PLR0913
 ) -> PreparedActivation:
     """Prepare ``input`` once for reuse across compatible linear, FFN, and MoE operators.
 
-    Supports dense floating-point 2-D and 3-D weights, ``ConvRotInt8Tensor``
+    Supports unquantized floating-point 2-D and 3-D weights, ``ConvRotInt8Tensor``
     (2-D and 3-D), and ``ConvRotTrellisTensor`` (2-D and 3-D). 2-D and 3-D
     ``ConvRotTrellisTensor`` weights always emit the exact same rotated INT8
     snapshot as dynamic ``ConvRotInt8Tensor`` with matching ``group_size``,
@@ -106,7 +106,7 @@ def prepare_input(  # noqa: PLR0913
     Alternatively, optional ``input_gate`` (mutually exclusive with ``norm_*`` and
     ``activation``/``up_first``) applies ungated ``x * sigmoid(input_gate)``
     (``input_gate_type="sigmoid"``) or ``x * silu(input_gate)``
-    (``input_gate_type="silu"``) in FP32 (or FP64 for FP64 dense inputs) right
+    (``input_gate_type="silu"``) in FP32 (or FP64 for FP64 unquantized inputs) right
     before encoding, supporting elementwise ``[..., K]`` or per-group scalar
     broadcast ``[..., G]`` (where ``K % G == 0``) gates in a single fused
     ``ConvRot + INT8`` pass on GPU.
@@ -232,7 +232,7 @@ def linear(
     weight: torch.Tensor,
     bias: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Apply ``weight`` (and optional ``bias``) to a dense tensor or :class:`PreparedActivation`."""
+    """Apply ``weight`` (and optional ``bias``) to a tensor or :class:`PreparedActivation`."""
     if isinstance(input, PreparedActivation):
         weight, weight_dtype, bias, bias_dtype = validate_prepared_linear_operands(
             input, weight, bias
@@ -251,7 +251,7 @@ def linear(
         return dispatch.execute_validated_linear_prepared(input, converted_weight, canonical_bias)
     if not isinstance(input, torch.Tensor) or isinstance(input, QuantizedWeight):
         raise TypeError(
-            f"Expected dense torch.Tensor or PreparedActivation, got {type(input).__name__}"
+            f"Expected unquantized torch.Tensor or PreparedActivation, got {type(input).__name__}"
         )
     return F.linear(input, weight, bias)
 
@@ -308,7 +308,7 @@ def linear_projections(  # noqa: PLR0913
 ) -> tuple[torch.Tensor, ...]:
     """Run multiple sibling linear projections sharing ``input`` with shared preparation.
 
-    ``input`` may be a dense floating-point tensor or an already-prepared
+    ``input`` may be an unquantized floating-point tensor or an already-prepared
     :class:`PreparedActivation` (mutually exclusive with ``activation``,
     ``up_first``, ``residual``, ``norm_*``, ``input_gate``, and ``mailbox``).
     Each element of ``projections`` is either a 2-D weight tensor or a

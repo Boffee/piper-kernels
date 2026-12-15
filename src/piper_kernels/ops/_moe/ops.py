@@ -332,7 +332,7 @@ def moe_ffn(  # noqa: PLR0913 - mirrors piper_kernels.ops.ffn activation & routi
 ) -> torch.Tensor:
     """Execute a routed MoE FFN over 3-D unquantized or quantized slot weights.
 
-    ``input`` may be a dense floating-point tensor or a :class:`PreparedActivation`
+    ``input`` may be an unquantized floating-point tensor or a :class:`PreparedActivation`
     (from ``piper_kernels.ops.prepare_input`` or a ``prepare_for=`` producer) matching
     ``gate_up_weight``. ``gate_up_weight`` (``[num_slots, gate_up_out, H]``) and
     ``down_weight`` (``[num_slots, H, I]``) may be plain FP16/BF16/FP32 tensors, 3-D
@@ -374,7 +374,7 @@ def moe_ffn(  # noqa: PLR0913 - mirrors piper_kernels.ops.ffn activation & routi
         op_logical_dtype = None
     else:
         raise TypeError(
-            f"MoE input must be a dense torch.Tensor or PreparedActivation, "
+            f"MoE input must be an unquantized torch.Tensor or PreparedActivation, "
             f"got {type(input).__name__}"
         )
 

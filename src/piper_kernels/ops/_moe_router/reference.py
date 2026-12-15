@@ -219,7 +219,7 @@ def moe_router_reference(  # noqa: PLR0913
                     input,
                     group_size=prep_group_size,
                     input_scale=prep_input_scale,
-                    clone_dense=prepare_for.ndim == 3,
+                    clone_unquantized=prepare_for.ndim == 3,
                 ),
             )
         return ids, wts
@@ -250,7 +250,7 @@ def moe_router_reference(  # noqa: PLR0913
                 input,
                 group_size=prep_group_size,
                 input_scale=prep_input_scale,
-                clone_dense=prepare_for.ndim == 3,
+                clone_unquantized=prepare_for.ndim == 3,
             ),
         )
     return ids, wts

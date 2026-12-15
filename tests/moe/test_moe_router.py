@@ -253,7 +253,7 @@ def test_prepare_for_meta_and_faketensor_contracts() -> None:
     assert ids_md.shape == (2, 5, 4)
     assert wts_md.shape == (2, 5, 4)
     assert isinstance(prep_md, PreparedActivation)
-    assert prep_md.format == "dense"
+    assert prep_md.format == "unquantized"
     assert prep_md.data.shape == (2, 5, 64)
 
     shape_env = ShapeEnv()
@@ -518,11 +518,11 @@ def test_prepare_for_validation_and_reference() -> None:
     assert prep_e.scale is not None
     assert prep_e.scale.shape == (0,)
 
-    # Non-empty 3-D dense prepare_for in reference must own an independent contiguous snapshot.
+    # Non-empty 3-D unquantized prepare_for in reference must own an independent snapshot.
     dense_3d_cpu = torch.randn(4, 32, 64, generator=g, dtype=torch.bfloat16) * 0.1
     x_mut = x_cpu.clone()
     _, _, prep_d_ref = moe_router_reference(x_mut, w_cpu, top_k=2, prepare_for=dense_3d_cpu)
-    assert prep_d_ref.format == "dense"
+    assert prep_d_ref.format == "unquantized"
     assert prep_d_ref.scale is None
     assert prep_d_ref.data.is_contiguous()
     assert prep_d_ref.data.data_ptr() != x_mut.data_ptr()
@@ -1714,11 +1714,11 @@ def test_gpu_prepare_for_parity_and_launches(m: int, hidden_size: int, group_siz
         else:
             assert launched == ["moe_router_reduce_topk_kernel"]
 
-    # Dense 3-D prepare_for returns format="dense" with zero extra rotation.
+    # Unquantized 3-D prepare_for returns format="unquantized" with zero extra rotation.
     ids_d, wts_d, prep_d = moe_router(
         x, w, top_k=top_k, shared_gate_weight=sw, prepare_for=hp_gate_up
     )
-    assert prep_d.format == "dense"
+    assert prep_d.format == "unquantized"
     assert prep_d.scale is None
     assert prep_d.group_size == 0
     if m > 0:
@@ -1915,13 +1915,13 @@ def test_gpu_prepare_for_composes_with_moe_ffn_and_linear() -> None:
     _, _, prep_2d = moe_router(x, w_router, top_k=top_k, prepare_for=w_2d)
     assert torch.equal(linear(prep_2d, w_2d), linear(prepare_input(x, w_2d), w_2d))
 
-    # 3-D dense prepare_for owns an independent contiguous snapshot for out=x safety in moe_ffn.
-    _, _, prep_dense_3d = moe_router(x, w_router, top_k=top_k, prepare_for=hp_gu)
-    assert prep_dense_3d.format == "dense"
-    assert prep_dense_3d.scale is None
-    assert prep_dense_3d.data.is_contiguous()
-    assert prep_dense_3d.data.data_ptr() != x.data_ptr()
-    assert torch.equal(prep_dense_3d.data, x)
+    # 3-D unquantized prepare_for owns an independent snapshot for out=x safety in moe_ffn.
+    _, _, prep_unquantized_3d = moe_router(x, w_router, top_k=top_k, prepare_for=hp_gu)
+    assert prep_unquantized_3d.format == "unquantized"
+    assert prep_unquantized_3d.scale is None
+    assert prep_unquantized_3d.data.is_contiguous()
+    assert prep_unquantized_3d.data.data_ptr() != x.data_ptr()
+    assert torch.equal(prep_unquantized_3d.data, x)
 
 
 @pytest.mark.gpu

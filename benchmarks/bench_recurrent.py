@@ -338,13 +338,13 @@ def _bench_hc_prepare(device: torch.device, dtype: torch.dtype, *, cudagraph: bo
     for h in (2048, 2560):
         flat = 4 * h
         rank = 256
-        dense_slabs = 32
+        float_slabs = 32
         int8_slabs = 64
         w_dns = [
-            torch.randn(rank, flat, device=device, dtype=dtype) * 0.02 for _ in range(dense_slabs)
+            torch.randn(rank, flat, device=device, dtype=dtype) * 0.02 for _ in range(float_slabs)
         ]
         w_ups = [
-            torch.randn(flat, rank, device=device, dtype=dtype) * 0.02 for _ in range(dense_slabs)
+            torch.randn(flat, rank, device=device, dtype=dtype) * 0.02 for _ in range(float_slabs)
         ]
         w_injs = [
             torch.randn(4, flat, device=device, dtype=dtype) * 0.02 for _ in range(int8_slabs)
@@ -362,21 +362,21 @@ def _bench_hc_prepare(device: torch.device, dtype: torch.dtype, *, cudagraph: bo
             for _ in range(int8_slabs)
         ]
         for rows in (1, 4, 16, 32, 64, 128, 512):
-            reps_dense = dense_slabs if rows <= 128 else 4
+            reps_float = float_slabs if rows <= 128 else 4
             reps_int8 = int8_slabs if rows <= 128 else 4
             x4 = torch.randn(rows, 4, h, device=device, dtype=dtype)
             xf = x4.reshape(rows, flat)
             with torch.inference_mode():
                 fused_us = (
                     _bench_us(
-                        lambda x_=x4, r_=reps_dense, wd_=w_dns, wu_=w_ups, wi_=w_injs: [
+                        lambda x_=x4, r_=reps_float, wd_=w_dns, wu_=w_ups, wi_=w_injs: [
                             hc_prepare(x_, wd_[i], wu_[i], inject_weight=wi_[i]) for i in range(r_)
                         ],
                         warmup=5,
                         iters=20,
                         cudagraph=cudagraph,
                     )
-                    / reps_dense
+                    / reps_float
                 )
                 int8_us = (
                     _bench_us(
@@ -391,7 +391,7 @@ def _bench_hc_prepare(device: torch.device, dtype: torch.dtype, *, cudagraph: bo
                 )
                 eager_us = (
                     _bench_us(
-                        lambda x_=x4, xf_=xf, r_=reps_dense, wd_=w_dns, wu_=w_ups, wi_=w_injs: [
+                        lambda x_=x4, xf_=xf, r_=reps_float, wd_=w_dns, wu_=w_ups, wi_=w_injs: [
                             (
                                 hc_gate_mix(
                                     torch.nn.functional.linear(
@@ -410,7 +410,7 @@ def _bench_hc_prepare(device: torch.device, dtype: torch.dtype, *, cudagraph: bo
                         iters=20,
                         cudagraph=cudagraph,
                     )
-                    / reps_dense
+                    / reps_float
                 )
             int8_bytes = (
                 2 * rank * flat
@@ -420,9 +420,9 @@ def _bench_hc_prepare(device: torch.device, dtype: torch.dtype, *, cudagraph: bo
             )
             int8_bw = effective_bandwidth_gbs(int8_bytes, int8_us)
             print(
-                f"  4x{h:4d} M={rows:3d}: dense={fused_us:6.2f}us "
+                f"  4x{h:4d} M={rows:3d}: unquantized={fused_us:6.2f}us "
                 f"({eager_us / fused_us:4.2f}x eager) | int8={int8_us:6.2f}us "
-                f"({fused_us / int8_us:4.2f}x dense, {int8_bw:5.0f} GB/s)"
+                f"({fused_us / int8_us:4.2f}x unquantized, {int8_bw:5.0f} GB/s)"
             )
 
 

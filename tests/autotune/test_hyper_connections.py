@@ -25,7 +25,7 @@ def _install_hc_plan_capture(
 ) -> list[Any]:
     captured: list[Any] = []
 
-    def _capture_dense(
+    def _capture_hc(
         x: torch.Tensor,
         down_weight: torch.Tensor,
         _up_weight: torch.Tensor,
@@ -46,13 +46,13 @@ def _install_hc_plan_capture(
             total_rows=total_rows,
         )
         if total_rows == 1:
-            captured.append(("dense_m1", backend.plan_dense_m1(target, inp, num_sms=num_sms)))
+            captured.append(("m1", backend.plan_m1(target, inp, num_sms=num_sms)))
         else:
-            plan = backend.plan_dense_tc(target, inp, num_sms=num_sms)
+            plan = backend.plan_tc(target, inp, num_sms=num_sms)
             if total_rows > plan.max_fused_rows:
-                captured.append(("dense_blas", total_rows))
+                captured.append(("blas", total_rows))
             else:
-                captured.append(("dense_tc", replace(plan, max_fused_rows=0)))
+                captured.append(("tc", replace(plan, max_fused_rows=0)))
         return torch.empty((total_rows, hidden_dim), dtype=x.dtype)
 
     def _capture_int8(
@@ -112,7 +112,7 @@ def _install_hc_plan_capture(
             torch.empty((rows, num_streams), dtype=torch.float32),
         )
 
-    monkeypatch.setattr(hc_harness, "hc_prepare_triton", _capture_dense)
+    monkeypatch.setattr(hc_harness, "hc_prepare_triton", _capture_hc)
     monkeypatch.setattr(hc_harness, "hc_prepare_int8_triton", _capture_int8)
     monkeypatch.setattr(hc_harness, "mhc_prepare_triton", _capture_mhc)
     return captured
@@ -124,16 +124,16 @@ def test_hyper_connections_autotune_stages_distinguish_all_candidates(
     """Verify every hyper_connections stage distinguishes all active candidates on all 7 GPUs."""
     cpu = torch.device("cpu")
     nv_stages_all = (
-        nv_hc_stages.DENSE_M1,
-        nv_hc_stages.DENSE_TC,
+        nv_hc_stages.M1,
+        nv_hc_stages.TC,
         nv_hc_stages.INT8_M1,
         nv_hc_stages.INT8_TC,
         nv_hc_stages.MHC_PROJ,
         nv_hc_stages.USE_PDL,
     )
     amd_stages_all = (
-        amd_hc_stages.DENSE_M1,
-        amd_hc_stages.DENSE_TC,
+        amd_hc_stages.M1,
+        amd_hc_stages.TC,
         amd_hc_stages.INT8_M1,
         amd_hc_stages.INT8_TC,
         amd_hc_stages.MHC_PROJ,
@@ -154,24 +154,24 @@ def test_hyper_connections_autotune_stages_distinguish_all_candidates(
             assert_stage_distinguishes_all_candidates(stage_defn, target, captured, device=cpu)
 
 
-def test_dense_tc_spill_probes_respect_max_fused_rows_cutoff(
+def test_tc_spill_probes_respect_max_fused_rows_cutoff(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify AMD and NVIDIA dense_tc spill probes skip rows > max_fused_rows and probe rows=24."""
+    """Verify AMD and NVIDIA tc spill probes skip rows > max_fused_rows and probe rows=24."""
     cpu = torch.device("cpu")
     cases = (
         (
             AcceleratorTarget("hip", "gfx1201"),
-            amd_hc_stages.DENSE_TC,
-            amd_hc_stages.amd_tuning.ARCH_TUNINGS["gfx1201"].dense_tc,
+            amd_hc_stages.TC,
+            amd_hc_stages.amd_tuning.ARCH_TUNINGS["gfx1201"].tc,
             [16],
             [16, 24],
             32,
         ),
         (
             AcceleratorTarget("cuda", "sm120"),
-            nv_hc_stages.DENSE_TC,
-            nv_hc_stages.nv_tuning.ARCH_TUNINGS["sm120"].dense_tc,
+            nv_hc_stages.TC,
+            nv_hc_stages.nv_tuning.ARCH_TUNINGS["sm120"].tc,
             [4, 16],
             [4, 16, 24],
             170,
@@ -215,7 +215,7 @@ def test_dense_tc_spill_probes_respect_max_fused_rows_cutoff(
             num_streams, hidden_dim = int(x.shape[-2]), int(x.shape[-1])
             rank = int(down_weight.shape[0])
             n_down = rank + (num_streams if inject_weight is not None else 0)
-            plan = backend.plan_dense_tc(
+            plan = backend.plan_tc(
                 _t,
                 HcPrepareInputs(
                     num_streams=num_streams,
@@ -247,11 +247,11 @@ def test_dense_tc_spill_probes_respect_max_fused_rows_cutoff(
         cfg_64 = replace(base_cfg, max_fused_rows=64)
 
         assert stage_defn.spill_key is not None
-        assert stage_defn.spill_key("dense_tc", cfg_16) != stage_defn.spill_key("dense_tc", cfg_32)
-        assert stage_defn.spill_key("dense_tc", cfg_32) == stage_defn.spill_key("dense_tc", cfg_64)
+        assert stage_defn.spill_key("tc", cfg_16) != stage_defn.spill_key("tc", cfg_32)
+        assert stage_defn.spill_key("tc", cfg_32) == stage_defn.spill_key("tc", cfg_64)
 
         probed_by_kernel.clear()
-        assert harness.spills("dense_tc", cfg_16) == 0
+        assert harness.spills("tc", cfg_16) == 0
         assert len(probed_by_kernel) == 2
         for _kernel, rows_seen in probed_by_kernel:
             assert rows_seen == expected_16
@@ -260,7 +260,7 @@ def test_dense_tc_spill_probes_respect_max_fused_rows_cutoff(
 
         for cutoff_cfg in (cfg_32, cfg_64):
             probed_by_kernel.clear()
-            assert harness.spills("dense_tc", cutoff_cfg) == 0
+            assert harness.spills("tc", cutoff_cfg) == 0
             assert len(probed_by_kernel) == 2
             for _kernel, rows_seen in probed_by_kernel:
                 assert rows_seen == expected_32_64

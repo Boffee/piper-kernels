@@ -6,7 +6,7 @@ bottleneck reduction launch by running direct 8-register/lane
 ``v_dot4_i32_i8`` in two launches:
 
 1. ``hc_down_int8_m1_amd_kernel``: streams cold ``down_weight`` (and optional
-   dense or ConvRot INT8 ``inject_weight``) with ``split_k == 1``, fusing
+   unquantized or ConvRot INT8 ``inject_weight``) with ``split_k == 1``, fusing
    ``down_bias`` + ``SiLU`` into a compact FP32 ``h_act [rank]`` vector and
    storing ``inject_logits`` directly.
 2. ``hc_up_mix_int8_m1_amd_kernel``: issues cold ``up_weight`` ``b64`` loads
@@ -87,7 +87,7 @@ def hc_down_int8_m1_amd_kernel(
     wq_i64_ptr,
     ws_ptr,
     act_scale_ptr,
-    winj_dense_ptr,
+    winj_unquantized_ptr,
     winj_q_i64_ptr,
     winj_s_ptr,
     h_act_ptr,
@@ -111,7 +111,7 @@ def hc_down_int8_m1_amd_kernel(
 ):
     """Single-token RDNA4 ``v_dot4_i32_i8`` ``down_proj`` + bias + SiLU (+ optional ``inject``).
 
-    ``inject_mode``: ``0`` = none, ``1`` = dense FP16/BF16/FP32, ``2`` = ConvRot INT8
+    ``inject_mode``: ``0`` = none, ``1`` = unquantized FP16/BF16/FP32, ``2`` = ConvRot INT8
     matching ``down_weight``'s ``group_size`` and ``act_per_tensor_scale``.
     """
     pid_n = tl.program_id(0)
@@ -126,7 +126,7 @@ def hc_down_int8_m1_amd_kernel(
     t_idx = tl.arange(0, block_k_u64)
     lane = t_idx & 31
 
-    # Dense FP16/BF16/FP32 inject rows (rank is always divisible by 16 >= block_n).
+    # Unquantized FP16/BF16/FP32 inject rows (rank is always divisible by 16 >= block_n).
     if inject_mode == 1 and pid_n * block_n >= rank:
         inj_n = offs_n - rank
         inj_mask = (offs_n >= rank) & n_mask
@@ -136,7 +136,7 @@ def hc_down_int8_m1_amd_kernel(
             offs_k = k0 + tl.arange(0, block_k)
             km = offs_k < flat_dim
             wv = tl.load(
-                winj_dense_ptr + inj_n[:, None].to(tl.int64) * sw_inj_i64 + offs_k[None, :],
+                winj_unquantized_ptr + inj_n[:, None].to(tl.int64) * sw_inj_i64 + offs_k[None, :],
                 mask=inj_mask[:, None] & km[None, :],
                 other=0.0,
                 eviction_policy="evict_first",

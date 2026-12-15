@@ -1,4 +1,4 @@
-"""Dense, Trellis, and bounded-workspace ConvRot INT8 FFN chunk orchestration."""
+"""Unquantized, Trellis, and bounded-workspace ConvRot INT8 FFN chunk orchestration."""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ from piper_kernels.ops._linear.convrot.int8 import dispatch as int8_backend
 from piper_kernels.ops._linear.ops import linear, prepare_input
 from piper_kernels.weights._dispatch import QuantizedWeight
 
-from .reference import apply_residual, dense_ffn_slice
+from .reference import apply_residual, ffn_slice
 from .validation import (
     LinearOperands,
     ValidatedFfn,
@@ -408,7 +408,7 @@ def _flatten_ffn_input(
 ) -> torch.Tensor | PreparedActivation:
     if not isinstance(input, PreparedActivation):
         return input.reshape(rows, input.shape[-1])
-    if input.format == "dense":
+    if input.format == "unquantized":
         return replace(
             input,
             data=input.data.reshape(rows, input.in_features),
@@ -432,7 +432,7 @@ def _slice_ffn_input(
     if not isinstance(flat_input, PreparedActivation):
         return flat_input[start:stop]
     chunk_len = stop - start
-    if flat_input.format == "dense":
+    if flat_input.format == "unquantized":
         return replace(flat_input, data=flat_input.data[start:stop], leading_shape=(chunk_len,))
     assert flat_input.scale is not None
     return replace(
@@ -478,7 +478,7 @@ def _run_generic_ffn_slice(
         effective_input = (
             input_slice.data if isinstance(input_slice, PreparedActivation) else input_slice
         )
-        return dense_ffn_slice(
+        return ffn_slice(
             effective_input,
             gate_up_weight,
             down_weight,
@@ -562,7 +562,7 @@ def run_generic_ffn(  # noqa: PLR0913
     out: torch.Tensor | None,
     chunk_rows: int | None,
 ) -> torch.Tensor:
-    """Execute dense, Trellis, or mixed-format FFN with bounded row chunking."""
+    """Execute unquantized, Trellis, or mixed-format FFN with bounded row chunking."""
     is_compiling = torch.compiler.is_compiling()
     default_chunk = generic_default_chunk_rows(spec.input_dtype, gate_up_weight.shape[0])
     resolved_chunk = default_chunk if chunk_rows is None else chunk_rows

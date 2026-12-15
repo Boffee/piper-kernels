@@ -75,13 +75,13 @@ def projected_attention(  # noqa: PLR0913
     :class:`~piper_kernels.ops.PreparedActivation` (from ``prepare_input`` or a
     ``prepare_for=`` producer) compatible with the primary projection weights.
 
-    Supports dense floating-point ``torch.Tensor`` weights (with autograd when
+    Supports unquantized floating-point ``torch.Tensor`` weights (with autograd when
     ``attention="sdpa"``, ``sparse=None``, and ``out=None``), ``ConvRotInt8Tensor``,
     and ``ConvRotTrellisTensor``, including mixed weight combinations.
 
     Selects the dense attention backend explicitly via ``attention``:
 
-    - ``"piper"`` (default): runs quantized :func:`piper_attention` across dense,
+    - ``"piper"`` (default): runs quantized :func:`piper_attention` across unquantized,
       quantized, and mixed weights (FP16/BF16, ``head_dim`` 64 or 128, inference-only,
       supported NVIDIA SM8x/SM12x or AMD RDNA4 GPU; ``meta`` and CUDA ``FakeTensorMode``
       tracing supported). When all weights are eligible ``ConvRotInt8Tensor`` with
@@ -89,8 +89,8 @@ def projected_attention(  # noqa: PLR0913
       directly to fused direct-to-INT8 Q/K/V projection, bounded ``chunk_rows``
       query-window attention-to-output projection, optional ``head_slices`` K/V slicing,
       and fused in-place gated residual updates (when ``out is residual``).
-    - ``"sdpa"``: runs floating-point PyTorch SDPA (dense, quantized, or mixed weights;
-      CPU/GPU, FP16/BF16/FP32/FP64, arbitrary ``head_dim``, and autograd for dense
+    - ``"sdpa"``: runs floating-point PyTorch SDPA (unquantized, quantized, or mixed weights;
+      CPU/GPU, FP16/BF16/FP32/FP64, arbitrary ``head_dim``, and autograd for unquantized
       weights with ``out=None``). Bypasses the fused ConvRot INT8 attention path and
       cannot be combined with ``sparse``.
 

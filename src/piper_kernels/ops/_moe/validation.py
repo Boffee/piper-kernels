@@ -177,7 +177,7 @@ def extract_weight_storage(
     gate_alpha: float | None,
     up_bias: float | None,
 ) -> tuple[MoEWeightOperands, torch.dtype, int, torch.device, str]:
-    """Validate and unpack dense or quantized 3-D MoE weight tensors."""
+    """Validate and unpack unquantized or quantized 3-D MoE weight tensors."""
     act = validate_moe_activation(
         activation_fn,
         up_first=up_first,
@@ -273,7 +273,7 @@ def unwrap_prepared_activation(
     device: torch.device,
     group_size: int,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.dtype | None]:
-    """Validate and unwrap a ``PreparedActivation`` for dense or quantized MoE weights."""
+    """Validate and unwrap a ``PreparedActivation`` for unquantized or quantized MoE weights."""
     expected_leading = tuple(prepared.leading_shape)
     if (
         len(expected_leading) < 1
@@ -303,7 +303,7 @@ def unwrap_prepared_activation(
         )
         return prepared.data, prep_scale, logical_dtype
 
-    if prepared.format != "dense" or prepared.group_size != 0:
+    if prepared.format != "unquantized" or prepared.group_size != 0:
         raise ValueError("MoE PreparedActivation does not match weights")
     if prepared.scale is not None:
         raise ValueError("MoE PreparedActivation scale must be None")

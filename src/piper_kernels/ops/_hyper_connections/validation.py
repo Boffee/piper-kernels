@@ -273,7 +273,9 @@ def _validate_hc_prepare_quantized_weights(
     )
     if isinstance(inject_weight, QuantizedWeight):
         if not isinstance(inject_weight, ConvRotInt8Tensor):
-            raise ValueError("hc_prepare inject_weight must be a dense tensor or ConvRotInt8Tensor")
+            raise ValueError(
+                "hc_prepare inject_weight must be an unquantized tensor or ConvRotInt8Tensor"
+            )
         _validate_convrot_int8_hc_weight(
             inject_weight,
             name="inject_weight",
@@ -392,7 +394,8 @@ def validate_hc_prepare(  # noqa: PLR0913
     else:
         if isinstance(inject_weight, QuantizedWeight):
             raise ValueError(
-                "hc_prepare requires dense inject_weight when down_weight and up_weight are dense"
+                "hc_prepare requires unquantized inject_weight when down_weight and up_weight "
+                "are unquantized"
             )
         require_strided(down_weight, name="down_weight", allow_neg_conj=True)
         if down_weight.device != device:

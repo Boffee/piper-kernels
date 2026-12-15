@@ -152,8 +152,8 @@ def hc_prep_int8_streams_kernel(
 
 
 @triton.jit
-def _hc_down_dense_inj_accum(
-    winj_dense_ptr,
+def _hc_down_unquantized_inj_accum(
+    winj_unquantized_ptr,
     x_hp_ptr,
     inj_n,
     inj_mask,
@@ -167,13 +167,13 @@ def _hc_down_dense_inj_accum(
     one_shot: tl.constexpr,
     use_pdl: tl.constexpr,
 ):
-    # Prefetch first cold dense inject weight tile BEFORE gdc_wait so DRAM overlaps Stage 1
+    # Prefetch first cold unquantized inject weight tile BEFORE gdc_wait so DRAM overlaps Stage 1
     # (which writes x_hp_ptr when residual or RMSNorm prologue is fused).
     offs_k0 = k_start + tl.arange(0, block_k)
     k_mask0 = offs_k0 < k_end
     k0_i64 = offs_k0.to(tl.int64)
     w0 = tl.load(
-        winj_dense_ptr + inj_n[:, None].to(tl.int64) * sw_i64 + k0_i64[None, :],
+        winj_unquantized_ptr + inj_n[:, None].to(tl.int64) * sw_i64 + k0_i64[None, :],
         mask=inj_mask[:, None] & k_mask0[None, :],
         other=0.0,
         eviction_policy="evict_first",
@@ -191,7 +191,7 @@ def _hc_down_dense_inj_accum(
             k_mask = offs_k < k_end
             k_i64 = offs_k.to(tl.int64)
             w_tile = tl.load(
-                winj_dense_ptr + inj_n[:, None].to(tl.int64) * sw_i64 + k_i64[None, :],
+                winj_unquantized_ptr + inj_n[:, None].to(tl.int64) * sw_i64 + k_i64[None, :],
                 mask=inj_mask[:, None] & k_mask[None, :],
                 other=0.0,
                 eviction_policy="evict_first",
@@ -212,7 +212,7 @@ def hc_down_int8_tc_kernel(
     wq_ptr,
     ws_ptr,
     x_hp_ptr,
-    winj_dense_ptr,
+    winj_unquantized_ptr,
     winj_q_ptr,
     winj_s_ptr,
     partials_ptr,
@@ -260,8 +260,8 @@ def hc_down_int8_tc_kernel(
         return
 
     if inject_mode == 1 and pid_n * block_n >= rank:
-        acc_f = _hc_down_dense_inj_accum(
-            winj_dense_ptr,
+        acc_f = _hc_down_unquantized_inj_accum(
+            winj_unquantized_ptr,
             x_hp_ptr,
             offs_n - rank,
             (offs_n >= rank) & n_mask,

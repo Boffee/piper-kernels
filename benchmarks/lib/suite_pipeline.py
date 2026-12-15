@@ -33,7 +33,7 @@ _GROUP_SIZE = 64
 def _projection(
     inputs: int, outputs: int, *, dtype: torch.dtype, device: torch.device, seed: int
 ) -> torch.nn.Linear:
-    """Create identical packed weights on every device, without a dense GPU copy."""
+    """Create identical packed weights on every device, without an unquantized GPU copy."""
     from piper_kernels.weights import ConvRotInt8Tensor
 
     generator = torch.Generator(device="cpu").manual_seed(seed)

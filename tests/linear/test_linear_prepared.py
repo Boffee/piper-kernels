@@ -144,7 +144,7 @@ def test_linear_prepared_cpu_rejects_quantized_and_fused_norm_without_mutation()
     # Plain dense linear preparation and empty projection sequences remain supported on CPU.
     assert linear_projections(x, ()) == ()
     prep_dense = prepare_input(x, w_dense)
-    assert prep_dense.format == "dense"
+    assert prep_dense.format == "unquantized"
     assert torch.equal(linear(prep_dense, w_dense), F.linear(x, w_dense))
     assert torch.equal(linear(x, w_dense), F.linear(x, w_dense))
     assert torch.equal(linear_projections(prep_dense, [w_dense])[0], F.linear(x, w_dense))
@@ -216,7 +216,7 @@ def test_dense_prepare_linear_and_projections_cpu(
 
     prep = prepare_input(x, w1, activation=activation_fn, up_first=up_first)
     assert isinstance(prep, PreparedActivation)
-    assert prep.format == "dense"
+    assert prep.format == "unquantized"
     assert prep.logical_dtype is dtype
     assert prep.leading_shape == leading_shape
     assert prep.in_features == k
@@ -523,7 +523,7 @@ def test_prepare_operand_and_projection_validation_cpu() -> None:
 
     w_unsupported = _UnsupportedQuantizedWeight()
 
-    with pytest.raises(TypeError, match="dense tensor"):
+    with pytest.raises(TypeError, match="unquantized tensor"):
         prepare_input(w_int8_64, w_dense)
     with pytest.raises(TypeError, match="does not support quantized weight type"):
         prepare_input(x, w_unsupported)
@@ -628,7 +628,7 @@ def test_linear_prepared_incompatibility_errors_cpu() -> None:
         linear(prep_dense, torch.randn(16, 32, dtype=torch.bfloat16))
     with pytest.raises(ValueError, match="logical dtype"):
         linear(prep_dense, torch.randn(16, k, dtype=torch.float32))
-    with pytest.raises(TypeError, match="dense tensor or None"):
+    with pytest.raises(TypeError, match="unquantized tensor or None"):
         linear(prep_int8_64, w_int8_64, w_int8_64)
 
 
@@ -2125,11 +2125,11 @@ def test_prepare_input_fused_norm_validation_and_autograd() -> None:
     with pytest.raises(ValueError, match="Cannot combine"):
         linear_projections(x, [w_dense], activation="gelu_tanh", residual=h)
 
-    with pytest.raises(TypeError, match=r"dense torch\.Tensor"):
+    with pytest.raises(TypeError, match=r"unquantized torch\.Tensor"):
         prepare_input(x, w_dense, residual=w_i8)
-    with pytest.raises(TypeError, match=r"dense torch\.Tensor"):
+    with pytest.raises(TypeError, match=r"unquantized torch\.Tensor"):
         prepare_input(x, w_dense, norm_weight=w_i8)
-    with pytest.raises(TypeError, match=r"dense torch\.Tensor"):
+    with pytest.raises(TypeError, match=r"unquantized torch\.Tensor"):
         prepare_input(x, w_dense, norm_gate=w_i8)
 
     with pytest.raises(ValueError, match="broadcast or negative strides"):

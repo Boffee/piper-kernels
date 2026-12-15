@@ -198,9 +198,9 @@ def wrap_prepared_activation(
     group_size: int = 0,
     scale: torch.Tensor | None = None,
     input_scale_source: torch.Tensor | None = None,
-    clone_dense: bool = False,
+    clone_unquantized: bool = False,
 ) -> PreparedActivation:
-    """Wrap fused ConvRot INT8 or dense activation tensors into a :class:`PreparedActivation`."""
+    """Wrap ConvRot INT8 or unquantized activation tensors into :class:`PreparedActivation`."""
     if group_size > 0:
         if scale is None:
             raise ValueError("ConvRot INT8 PreparedActivation requires a scale tensor")
@@ -215,14 +215,14 @@ def wrap_prepared_activation(
             input_scale_source=input_scale_source,
         )
     resolved = data.resolve_neg().resolve_conj()
-    dense_data = (
+    unquantized_data = (
         resolved.clone(memory_format=torch.contiguous_format)
-        if clone_dense
+        if clone_unquantized
         else resolved.contiguous()
     )
     return PreparedActivation(
-        format="dense",
-        data=dense_data,
+        format="unquantized",
+        data=unquantized_data,
         logical_dtype=logical_dtype,
         leading_shape=leading_shape,
         in_features=in_features,
@@ -234,9 +234,9 @@ def prepare_activation_reference(
     *,
     group_size: int,
     input_scale: torch.Tensor | None = None,
-    clone_dense: bool = False,
+    clone_unquantized: bool = False,
 ) -> PreparedActivation:
-    """Portable FP32 PyTorch reference for ConvRot INT8 or dense ``prepare_for=`` snapshots."""
+    """Portable FP32 PyTorch reference for ConvRot INT8 / unquantized ``prepare_for=`` snapshots."""
     leading = tuple(input.shape[:-1])
     in_features = input.shape[-1]
     if group_size == 0:
@@ -245,7 +245,7 @@ def prepare_activation_reference(
             logical_dtype=input.dtype,
             leading_shape=leading,
             in_features=in_features,
-            clone_dense=clone_dense,
+            clone_unquantized=clone_unquantized,
         )
     if input.numel() == 0:
         return wrap_prepared_activation(

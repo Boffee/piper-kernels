@@ -72,7 +72,7 @@ def _up_group_size(rank: int) -> int:
 
 @dataclass(frozen=True, slots=True)
 class HcPrepareWorkloadSpec:
-    """Declarative shape spec for one dense or ConvRot INT8 ``hc_prepare`` workload."""
+    """Declarative shape spec for one unquantized or ConvRot INT8 ``hc_prepare`` workload."""
 
     rows: int
     num_streams: int
@@ -83,8 +83,8 @@ class HcPrepareWorkloadSpec:
 
 
 @dataclass(frozen=True, slots=True)
-class HcPrepareDenseFixture:
-    """Deterministic synthetic tensors for dense ``hc_prepare_triton`` benchmarking."""
+class HcPrepareFixture:
+    """Deterministic synthetic tensors for ``hc_prepare_triton`` benchmarking."""
 
     x: torch.Tensor
     down_weight: torch.Tensor
@@ -118,13 +118,13 @@ class MhcPrepareFixture:
     bias: torch.Tensor
 
 
-def make_hc_prepare_dense_fixture(
+def make_hc_prepare_fixture(
     dev: torch.device,
     spec: HcPrepareWorkloadSpec,
     *,
     seed: int,
-) -> HcPrepareDenseFixture:
-    """Allocate a deterministic synthetic dense ``hc_prepare`` workload on ``dev``."""
+) -> HcPrepareFixture:
+    """Allocate a deterministic synthetic ``hc_prepare`` workload on ``dev``."""
     gen = torch.Generator(device="cpu").manual_seed(seed)
     flat_dim = spec.num_streams * spec.hidden_dim
     dtype = torch.bfloat16
@@ -151,7 +151,7 @@ def make_hc_prepare_dense_fixture(
         if spec.has_inject
         else None
     )
-    return HcPrepareDenseFixture(
+    return HcPrepareFixture(
         x=x,
         down_weight=down_w,
         up_weight=up_w,
@@ -249,10 +249,8 @@ def make_mhc_prepare_fixture(
     return MhcPrepareFixture(x=x, weight=w, bias=b)
 
 
-def run_hc_prepare_dense_fixture(
-    fix: HcPrepareDenseFixture, backend: HyperConnectionsBackend
-) -> torch.Tensor:
-    """Execute dense ``hc_prepare_triton`` with ``backend`` and return ``branch_in``."""
+def run_hc_prepare_fixture(fix: HcPrepareFixture, backend: HyperConnectionsBackend) -> torch.Tensor:
+    """Execute ``hc_prepare_triton`` with ``backend`` and return ``branch_in``."""
     out = hc_prepare_triton(
         fix.x,
         fix.down_weight,
@@ -317,7 +315,7 @@ def _active_hc_spill_pairs(
     ]
 
 
-def build_dense_stage_harness[CfgT](
+def build_hc_stage_harness[CfgT](
     dev: torch.device,
     target: AcceleratorTarget,
     *,
@@ -326,14 +324,14 @@ def build_dense_stage_harness[CfgT](
     make_be: Callable[[CfgT], HyperConnectionsBackend],
     seed_base: int = 100,
 ) -> StageHarness[str, CfgT]:
-    """Build a Model C harness for dense ``hc_prepare`` stages."""
+    """Build a Model C harness for unquantized ``hc_prepare`` stages."""
     return build_workload_stage_harness(
         target,
         workloads=workloads,
         spill_pairs=partial(_active_hc_spill_pairs, spill_pairs),
         make_be=make_be,
-        make_fixture=lambda spec, seed: make_hc_prepare_dense_fixture(dev, spec, seed=seed),
-        run_fixture=run_hc_prepare_dense_fixture,
+        make_fixture=lambda spec, seed: make_hc_prepare_fixture(dev, spec, seed=seed),
+        run_fixture=run_hc_prepare_fixture,
         seed_base=seed_base,
         spill_seed=lambda spec: seed_base + 500 + spec.rows + spec.hidden_dim + spec.rank,
     )
@@ -468,19 +466,19 @@ def register_mhc_proj_stage[ArchT, BackendT: HyperConnectionsBackend](
 __all__ = [
     "MHC_PROJ_SHAPES",
     "MHC_PROJ_SPACE",
-    "HcPrepareDenseFixture",
+    "HcPrepareFixture",
     "HcPrepareInt8Fixture",
     "HcPrepareWorkloadSpec",
     "MhcPrepareFixture",
-    "build_dense_stage_harness",
+    "build_hc_stage_harness",
     "build_int8_stage_harness",
     "build_mhc_proj_harness",
     "build_mhc_proj_rules",
-    "make_hc_prepare_dense_fixture",
+    "make_hc_prepare_fixture",
     "make_hc_prepare_int8_fixture",
     "make_mhc_prepare_fixture",
     "register_mhc_proj_stage",
-    "run_hc_prepare_dense_fixture",
+    "run_hc_prepare_fixture",
     "run_hc_prepare_int8_fixture",
     "run_mhc_prepare_fixture",
 ]

@@ -117,7 +117,7 @@ def test_unquantized_moe_meta_and_fake_tensor_tracing() -> None:
     _, meta_slab = wrap_in_interleaved_slab(meta_w)
     meta_x = torch.empty((3, 32), device="meta", dtype=torch.bfloat16)
     meta_prep = prep_moe(meta_x, meta_slab)
-    assert meta_prep.format == "dense"
+    assert meta_prep.format == "unquantized"
     assert meta_prep.scale is None
     assert meta_prep.data.device.type == "meta"
     meta_out = call_moe(
@@ -238,7 +238,7 @@ def test_gpu_unquantized_moe_correctness_and_features(dtype: torch.dtype) -> Non
     norm_weight = torch.randn((128,), device=device, dtype=dtype)
     norm_out = torch.empty_like(x1)
     prepared = prep_moe(x1, w_slab, residual=residual, norm_weight=norm_weight, norm_out=norm_out)
-    assert prepared.format == "dense"
+    assert prepared.format == "unquantized"
     assert prepared.scale is None
     assert prepared.data.untyped_storage().data_ptr() != norm_out.untyped_storage().data_ptr()
     assert prepared.data.untyped_storage().data_ptr() != x1.untyped_storage().data_ptr()

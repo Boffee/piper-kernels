@@ -577,7 +577,7 @@ def hc_prepare(  # noqa: PLR0913
             matching ``input.dtype`` or in ``float32``, or a 2-D untransposed
             :class:`~piper_kernels.weights.ConvRotInt8Tensor` with logical dtype ``input.dtype``.
         up_weight: Low-rank up-projection weight ``[num_streams * hidden_dim, rank]``
-            matching ``down_weight``'s format (dense matching ``input.dtype`` / ``float32``,
+            matching ``down_weight``'s format (unquantized matching ``input.dtype`` / ``float32``,
             or :class:`~piper_kernels.weights.ConvRotInt8Tensor` with logical dtype
             ``input.dtype``).
         down_bias: Optional additive bias ``[rank]`` matching ``input.dtype`` or ``float32``.

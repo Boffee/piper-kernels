@@ -457,14 +457,14 @@ def ffn(  # noqa: PLR0913
     out: torch.Tensor | None = None,
     chunk_rows: int | None = None,
 ) -> torch.Tensor:
-    """Run a dense, quantized, or mixed-format feed-forward network with fused ``gate_up``.
+    """Run an unquantized, quantized, or mixed-format feed-forward network with fused ``gate_up``.
 
-    ``input`` may be a dense floating-point tensor or a :class:`PreparedActivation`
+    ``input`` may be an unquantized floating-point tensor or a :class:`PreparedActivation`
     (from ``piper_kernels.ops.prepare_input`` or a ``prepare_for=`` producer) matching
     ``gate_up_weight``, enabling reuse of one prepared activation snapshot across sibling
     projections, shared experts, and MoE waves.
 
-    Supports dense floating-point weights (with autograd when ``out=None``),
+    Supports unquantized floating-point weights (with autograd when ``out=None``),
     ``ConvRotInt8Tensor``, and ``ConvRotTrellisTensor``, including mixed
     ``gate_up`` / ``down`` combinations.
 

@@ -41,12 +41,12 @@ def test_production_plan_parity_across_all_seven_canonical_gpus() -> None:
         exp_pdl,
     ) in nvidia_cases:
         target = AcceleratorTarget(backend="cuda", architecture=arch)
-        m1_small = nv_backend.BACKEND.plan_dense_m1(
+        m1_small = nv_backend.BACKEND.plan_m1(
             target,
             HcPrepareInputs(num_streams=4, hidden_dim=2048, rank=256, n_down=260, total_rows=1),
             num_sms=sms,
         )
-        m1_large = nv_backend.BACKEND.plan_dense_m1(
+        m1_large = nv_backend.BACKEND.plan_m1(
             target,
             HcPrepareInputs(num_streams=4, hidden_dim=2048, rank=512, n_down=516, total_rows=1),
             num_sms=sms,
@@ -62,7 +62,7 @@ def test_production_plan_parity_across_all_seven_canonical_gpus() -> None:
             m1_small.up_num_stages,
         ) == (256, 1, 2, 4, 4, 2)
 
-        tc_small_n = nv_backend.BACKEND.plan_dense_tc(
+        tc_small_n = nv_backend.BACKEND.plan_tc(
             target,
             HcPrepareInputs(num_streams=4, hidden_dim=2048, rank=32, n_down=32, total_rows=4),
             num_sms=sms,
@@ -215,7 +215,7 @@ def test_hc_prepare_amd_schedules() -> None:
     gfx1201 = AcceleratorTarget(backend="hip", architecture="gfx1201")
     gfx1200 = AcceleratorTarget(backend="hip", architecture="gfx1200")
 
-    m1_9070 = amd_backend.BACKEND.plan_dense_m1(
+    m1_9070 = amd_backend.BACKEND.plan_m1(
         gfx1201,
         HcPrepareInputs(num_streams=4, hidden_dim=2048, rank=256, n_down=260, total_rows=1),
         num_sms=32,
@@ -223,13 +223,13 @@ def test_hc_prepare_amd_schedules() -> None:
     assert (m1_9070.split_k, m1_9070.down_block_k, m1_9070.down_num_warps) == (4, 1024, 4)
     assert (m1_9070.up_block_h, m1_9070.up_block_r, m1_9070.up_num_warps) == (8, 256, 2)
 
-    m1_9060 = amd_backend.BACKEND.plan_dense_m1(
+    m1_9060 = amd_backend.BACKEND.plan_m1(
         gfx1200,
         HcPrepareInputs(num_streams=4, hidden_dim=2048, rank=256, n_down=260, total_rows=1),
         num_sms=16,
     )
     assert (m1_9060.split_k, m1_9060.down_block_k, m1_9060.down_num_warps) == (2, 1024, 4)
-    m1_small = amd_backend.BACKEND.plan_dense_m1(
+    m1_small = amd_backend.BACKEND.plan_m1(
         gfx1201,
         HcPrepareInputs(num_streams=4, hidden_dim=256, rank=64, n_down=68, total_rows=1),
         num_sms=32,
@@ -239,7 +239,7 @@ def test_hc_prepare_amd_schedules() -> None:
     for target, sms in ((gfx1201, 32), (gfx1200, 16), (gfx1201, 0)):
         expected_up_r = 128 if target == gfx1201 else 64
         for rows in (4, 16, 32, None):
-            tc = amd_backend.BACKEND.plan_dense_tc(
+            tc = amd_backend.BACKEND.plan_tc(
                 target,
                 HcPrepareInputs(
                     num_streams=4, hidden_dim=2048, rank=256, n_down=260, total_rows=rows
@@ -251,7 +251,7 @@ def test_hc_prepare_amd_schedules() -> None:
             assert tc.block_m == (32 if rows is not None and rows > 16 else 16)
 
     for streams, expected_bh in ((1, 16), (2, 16), (4, 16), (6, 8), (8, 8)):
-        tc_g = amd_backend.BACKEND.plan_dense_tc(
+        tc_g = amd_backend.BACKEND.plan_tc(
             gfx1201,
             HcPrepareInputs(
                 num_streams=streams,
@@ -516,8 +516,8 @@ def test_make_backend_overrides_produce_distinct_plans() -> None:
         replace(
             nv_base,
             use_pdl=False,
-            dense_m1=replace(nv_base.dense_m1, small_n_split_k=16, up_block_h=8),
-            dense_tc=replace(nv_base.dense_tc, max_fused_rows=64, down_small_warps=4),
+            m1=replace(nv_base.m1, small_n_split_k=16, up_block_h=8),
+            tc=replace(nv_base.tc, max_fused_rows=64, down_small_warps=4),
             int8_m1=nv_tuning.NvidiaInt8M1Tuning(
                 rules=(
                     nv_tuning.NvidiaInt8M1Rule(
@@ -546,11 +546,11 @@ def test_make_backend_overrides_produce_distinct_plans() -> None:
             ),
         )
     )
-    assert nv_override.plan_dense_m1(sm120, inp_m1, num_sms=170) != (
-        nv_backend.BACKEND.plan_dense_m1(sm120, inp_m1, num_sms=170)
+    assert nv_override.plan_m1(sm120, inp_m1, num_sms=170) != (
+        nv_backend.BACKEND.plan_m1(sm120, inp_m1, num_sms=170)
     )
-    assert nv_override.plan_dense_tc(sm120, inp_tc, num_sms=170) != (
-        nv_backend.BACKEND.plan_dense_tc(sm120, inp_tc, num_sms=170)
+    assert nv_override.plan_tc(sm120, inp_tc, num_sms=170) != (
+        nv_backend.BACKEND.plan_tc(sm120, inp_tc, num_sms=170)
     )
     assert nv_override.plan_int8_m1(sm120, inp_m1) != nv_backend.BACKEND.plan_int8_m1(sm120, inp_m1)
     assert nv_override.plan_int8_tc(sm120, inp_tc, num_sms=170) != (
@@ -565,8 +565,8 @@ def test_make_backend_overrides_produce_distinct_plans() -> None:
     amd_override = amd_backend.make_backend(
         replace(
             amd_base,
-            dense_m1=replace(amd_base.dense_m1, large_k_block_k=512, large_h_up_block_h=4),
-            dense_tc=replace(amd_base.dense_tc, max_fused_rows=32, up_max_block_r=64),
+            m1=replace(amd_base.m1, large_k_block_k=512, large_h_up_block_h=4),
+            tc=replace(amd_base.tc, max_fused_rows=32, up_max_block_r=64),
             int8_m1=replace(amd_base.int8_m1, large_k_block_k=1024, up_r256_target_gh=16),
             int8_tc=replace(amd_base.int8_tc, m16_down_block_n=64, down_num_warps=8),
             mhc_proj=amd_tuning.MhcProjTuning(
@@ -583,11 +583,11 @@ def test_make_backend_overrides_produce_distinct_plans() -> None:
             ),
         )
     )
-    assert amd_override.plan_dense_m1(gfx1201, inp_m1, num_sms=32) != (
-        amd_backend.BACKEND.plan_dense_m1(gfx1201, inp_m1, num_sms=32)
+    assert amd_override.plan_m1(gfx1201, inp_m1, num_sms=32) != (
+        amd_backend.BACKEND.plan_m1(gfx1201, inp_m1, num_sms=32)
     )
-    assert amd_override.plan_dense_tc(gfx1201, inp_tc, num_sms=32) != (
-        amd_backend.BACKEND.plan_dense_tc(gfx1201, inp_tc, num_sms=32)
+    assert amd_override.plan_tc(gfx1201, inp_tc, num_sms=32) != (
+        amd_backend.BACKEND.plan_tc(gfx1201, inp_tc, num_sms=32)
     )
     assert amd_override.plan_int8_m1(gfx1201, inp_m1) != amd_backend.BACKEND.plan_int8_m1(
         gfx1201, inp_m1
@@ -611,7 +611,7 @@ def test_validate_tuning_rejects_invalid_configs_and_unsupported_targets() -> No
         nv_tuning.validate_tuning(nv_base, arch="sm75")
     with pytest.raises(ValueError, match="large_n_split_k"):
         nv_tuning.validate_tuning(
-            replace(nv_base, dense_m1=replace(nv_base.dense_m1, large_n_split_k=16)),
+            replace(nv_base, m1=replace(nv_base.m1, large_n_split_k=16)),
             arch="sm80",
         )
     with pytest.raises(ValueError, match="catch-all"):
@@ -661,6 +661,6 @@ def test_validate_tuning_rejects_invalid_configs_and_unsupported_targets() -> No
 
     inp = HcPrepareInputs(num_streams=4, hidden_dim=2048, rank=256, n_down=260, total_rows=16)
     with pytest.raises(ValueError, match="no NVIDIA tuning"):
-        nv_backend.BACKEND.plan_dense_tc(AcceleratorTarget("cuda", "sm75"), inp)
+        nv_backend.BACKEND.plan_tc(AcceleratorTarget("cuda", "sm75"), inp)
     with pytest.raises(ValueError, match="no AMD tuning"):
-        amd_backend.BACKEND.plan_dense_tc(AcceleratorTarget("hip", "gfx1100"), inp)
+        amd_backend.BACKEND.plan_tc(AcceleratorTarget("hip", "gfx1100"), inp)

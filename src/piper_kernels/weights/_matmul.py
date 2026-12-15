@@ -26,7 +26,7 @@ def _matrix_product_dispatch(
         or not getattr(weight, "transposed", False)
     ):
         raise NotImplementedError(
-            f"{func} requires a dense activation and a transposed Piper quantized weight"
+            f"{func} requires an unquantized activation and a transposed Piper quantized weight"
         )
     if activation.ndim != 2 and func is not torch.ops.aten.matmul.default:
         raise ValueError(f"{func} requires a 2-D activation")

@@ -120,7 +120,7 @@ def _dense_sdpa(
     return out.to(dtype=query.dtype)
 
 
-def _dense_linear(
+def _unquantized_linear(
     x: torch.Tensor,
     weight: torch.Tensor,
     bias: torch.Tensor | None,
@@ -146,8 +146,8 @@ def _linear_op(
     bias: torch.Tensor | None,
 ) -> torch.Tensor:
     if not isinstance(weight, QuantizedWeight):
-        dense_x = x.data if isinstance(x, PreparedActivation) else x
-        return _dense_linear(dense_x, weight, bias)
+        unquantized_x = x.data if isinstance(x, PreparedActivation) else x
+        return _unquantized_linear(unquantized_x, weight, bias)
     return linear(x, weight, bias)
 
 
@@ -163,9 +163,9 @@ def _project_qkv_general(
         q_in = input.data if isinstance(input, PreparedActivation) else input
         kv_in = kv_source.data if isinstance(kv_source, PreparedActivation) else kv_source
         return (
-            _dense_linear(q_in, weights.q, weights.q_bias),
-            _dense_linear(kv_in, weights.k, weights.k_bias),
-            _dense_linear(kv_in, weights.v, weights.v_bias),
+            _unquantized_linear(q_in, weights.q, weights.q_bias),
+            _unquantized_linear(kv_in, weights.k, weights.k_bias),
+            _unquantized_linear(kv_in, weights.v, weights.v_bias),
         )
     if kv_is_primary:
         q_proj, k_proj, v_proj = linear_projections(
@@ -347,7 +347,7 @@ def run_general_projected_attention(
     input: torch.Tensor | PreparedActivation,  # noqa: A002
     plan: ProjectedAttentionPlan,
 ) -> torch.Tensor:
-    """Run format-polymorphic projected attention across dense, quantized, and mixed weights."""
+    """Run format-polymorphic projected attention across unquantized and quantized weights."""
     if plan.head_slices == 1:
         proj = _run_general_single_slice(
             input,

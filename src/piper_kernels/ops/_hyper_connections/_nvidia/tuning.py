@@ -26,8 +26,8 @@ _WARP_COUNTS = (1, 2, 4, 8)
 
 
 @dataclass(frozen=True, slots=True)
-class NvidiaDenseM1Config:
-    """NVIDIA 2-kernel dense ``M=1`` ``hc_prepare`` schedule knobs."""
+class NvidiaM1Config:
+    """NVIDIA 2-kernel ``M=1`` ``hc_prepare`` schedule knobs."""
 
     small_n_split_k: int
     large_n_split_k: int
@@ -40,8 +40,8 @@ class NvidiaDenseM1Config:
 
 
 @dataclass(frozen=True, slots=True)
-class NvidiaDenseTcConfig:
-    """NVIDIA 2-kernel dense Tensor-Core ``hc_prepare`` schedule knobs."""
+class NvidiaTcConfig:
+    """NVIDIA 2-kernel Tensor-Core ``hc_prepare`` schedule knobs."""
 
     max_fused_rows: int
     max_split_k: int
@@ -98,8 +98,8 @@ class NvidiaArchTuning:
     """Complete per-GPU NVIDIA tuning table for Hyper-Connections."""
 
     use_pdl: bool
-    dense_m1: NvidiaDenseM1Config
-    dense_tc: NvidiaDenseTcConfig
+    m1: NvidiaM1Config
+    tc: NvidiaTcConfig
     int8_m1: NvidiaInt8M1Tuning
     int8_tc: NvidiaInt8TcConfig
     mhc_proj: MhcProjTuning
@@ -113,7 +113,7 @@ def match_int8_m1_config(tuning: NvidiaInt8M1Tuning, *, flat_dim: int) -> Nvidia
     raise ValueError(f"No matching NVIDIA int8_m1 rule for flat_dim={flat_dim}")
 
 
-def _validate_dense_m1(cfg: NvidiaDenseM1Config, *, label: str) -> None:
+def _validate_m1(cfg: NvidiaM1Config, *, label: str) -> None:
     if not is_power_of_two(cfg.small_n_split_k) or not (1 <= cfg.small_n_split_k <= 32):
         raise ValueError(
             f"{label}: small_n_split_k must be a power of two in [1, 32], "
@@ -147,7 +147,7 @@ def _validate_dense_m1(cfg: NvidiaDenseM1Config, *, label: str) -> None:
         raise ValueError(f"{label}: up_num_stages must be in [1, 4], got {cfg.up_num_stages!r}")
 
 
-def _validate_dense_tc(cfg: NvidiaDenseTcConfig, *, label: str) -> None:
+def _validate_tc(cfg: NvidiaTcConfig, *, label: str) -> None:
     if type(cfg.max_fused_rows) is not int or not (16 <= cfg.max_fused_rows <= 256):
         raise ValueError(
             f"{label}: max_fused_rows must be in [16, 256], got {cfg.max_fused_rows!r}"
@@ -248,8 +248,8 @@ def validate_tuning(tuning: NvidiaArchTuning, *, arch: str | None = None) -> Non
         raise ValueError(f"{label}: use_pdl must be a bool, got {tuning.use_pdl!r}")
     if arch is not None and tuning.use_pdl and not AcceleratorTarget("cuda", arch).supports_pdl:
         raise ValueError(f"{label}: use_pdl=True requires hardware PDL support")
-    _validate_dense_m1(tuning.dense_m1, label=f"{label}.dense_m1")
-    _validate_dense_tc(tuning.dense_tc, label=f"{label}.dense_tc")
+    _validate_m1(tuning.m1, label=f"{label}.m1")
+    _validate_tc(tuning.tc, label=f"{label}.tc")
     _validate_int8_m1_tuning(tuning.int8_m1, label=f"{label}.int8_m1")
     _validate_int8_tc(tuning.int8_tc, label=f"{label}.int8_tc")
     validate_mhc_proj_tuning(tuning.mhc_proj, label=f"{label}.mhc_proj")
@@ -273,12 +273,12 @@ __all__ = [
     "MhcProjRule",
     "MhcProjTuning",
     "NvidiaArchTuning",
-    "NvidiaDenseM1Config",
-    "NvidiaDenseTcConfig",
     "NvidiaInt8M1Config",
     "NvidiaInt8M1Rule",
     "NvidiaInt8M1Tuning",
     "NvidiaInt8TcConfig",
+    "NvidiaM1Config",
+    "NvidiaTcConfig",
     "clamp_pow2_split_k",
     "default_up_block_h",
     "floor_pow2",

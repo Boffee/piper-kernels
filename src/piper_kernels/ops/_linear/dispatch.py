@@ -408,7 +408,7 @@ def apply_collective_norm_or_residual(
     return result
 
 
-def _prepare_dense_activation(
+def _prepare_unquantized_activation(
     input: torch.Tensor,  # noqa: A002
     logical_dtype: torch.dtype,
     leading_shape: tuple[int | torch.SymInt, ...],
@@ -419,7 +419,7 @@ def _prepare_dense_activation(
     if activated.dtype is not logical_dtype:
         activated = activated.to(dtype=logical_dtype)
     return PreparedActivation(
-        format="dense",
+        format="unquantized",
         data=activated,
         logical_dtype=logical_dtype,
         leading_shape=leading_shape,
@@ -763,7 +763,7 @@ def _prepare_convrot_int8(
     )
 
 
-def _prepare_stacked_dense_input(
+def _prepare_stacked_unquantized_input(
     converted_input: torch.Tensor,
     logical_dtype: torch.dtype,
     leading_shape: tuple[int | torch.SymInt, ...],
@@ -789,7 +789,7 @@ def _prepare_stacked_dense_input(
     rows = math.prod(leading_shape)
     if (isinstance(rows, int) and rows == 0) or converted_input.device.type == "meta":
         return PreparedActivation(
-            format="dense",
+            format="unquantized",
             data=converted_input.new_empty((*leading_shape, in_features), dtype=logical_dtype),
             logical_dtype=logical_dtype,
             leading_shape=leading_shape,
@@ -798,7 +798,7 @@ def _prepare_stacked_dense_input(
     source = apply_collective_norm_or_residual(converted_input, collective_spec, norm_spec)
     if collective_spec is not None and collective_spec.mailbox._is_warmup_only():
         return PreparedActivation(
-            format="dense",
+            format="unquantized",
             data=converted_input.new_empty((*leading_shape, in_features), dtype=logical_dtype),
             logical_dtype=logical_dtype,
             leading_shape=leading_shape,
@@ -812,7 +812,7 @@ def _prepare_stacked_dense_input(
     )
     data = resolved.clone(memory_format=torch.contiguous_format) if needs_clone else resolved
     return PreparedActivation(
-        format="dense",
+        format="unquantized",
         data=data,
         logical_dtype=logical_dtype,
         leading_shape=leading_shape,
@@ -829,7 +829,7 @@ def prepare_validated_input(
     norm_spec: NormSpec | None = None,
     collective_spec: CollectiveSpec | None = None,
 ) -> PreparedActivation:
-    """Prepare a validated input tensor for dense, stacked-dense, INT8, or Trellis weights."""
+    """Prepare a validated input tensor for unquantized, stacked, INT8, or Trellis weights."""
     if is_convrot_int8(converted_weight):
         return _prepare_convrot_int8(
             converted_input,
@@ -862,7 +862,7 @@ def prepare_validated_input(
         )
 
     if converted_weight.ndim == 3:
-        return _prepare_stacked_dense_input(
+        return _prepare_stacked_unquantized_input(
             converted_input,
             converted_weight.dtype,
             leading_shape,
@@ -874,7 +874,7 @@ def prepare_validated_input(
     converted_input = apply_collective_norm_or_residual(converted_input, collective_spec, norm_spec)
     if collective_spec is not None and collective_spec.mailbox._is_warmup_only():
         return PreparedActivation(
-            format="dense",
+            format="unquantized",
             data=converted_input.new_empty(
                 (*leading_shape, in_features), dtype=converted_weight.dtype
             ),
@@ -883,7 +883,7 @@ def prepare_validated_input(
             in_features=in_features,
         )
 
-    return _prepare_dense_activation(
+    return _prepare_unquantized_activation(
         converted_input,
         converted_weight.dtype,
         leading_shape,
@@ -936,7 +936,7 @@ def execute_validated_linear_prepared(
     weight: torch.Tensor,
     canonical_bias: torch.Tensor | None,
 ) -> torch.Tensor:
-    """Execute one validated prepared linear projection for dense, INT8, or Trellis weight."""
+    """Execute one validated prepared linear projection for unquantized, INT8, or Trellis weight."""
     if is_convrot_int8(weight):
         return _execute_convrot_int8_prepared(prepared, weight, canonical_bias)
 
@@ -959,7 +959,7 @@ def _weight_prep_descriptor(weight: torch.Tensor) -> PrepDescriptor:
         )
     if is_convrot_trellis(weight):
         return ("convrot_int8", weight.dtype, weight.group_size, None)
-    return ("dense", weight.dtype, 0, None)
+    return ("unquantized", weight.dtype, 0, None)
 
 
 def _descriptors_match(left: PrepDescriptor, right: PrepDescriptor) -> bool:

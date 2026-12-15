@@ -18,8 +18,8 @@ from ..contracts import (
 from .launch import INT8_M1_ALIGN_BYTES, NvidiaInt8M1Launch, launch_int8_m1
 from .tuning import (
     NvidiaArchTuning,
-    NvidiaDenseTcConfig,
     NvidiaInt8TcConfig,
+    NvidiaTcConfig,
     clamp_pow2_split_k,
     default_up_block_h,
     match_int8_m1_config,
@@ -30,7 +30,7 @@ from .tuning import (
 
 
 def _select_tc_split_k(
-    cfg: NvidiaDenseTcConfig | NvidiaInt8TcConfig,
+    cfg: NvidiaTcConfig | NvidiaInt8TcConfig,
     *,
     num_sms: int,
     total_rows: int | None,
@@ -63,16 +63,16 @@ class NvidiaHyperConnectionsBackend:
             raise ValueError(f"hyper_connections has no NVIDIA tuning for {target}")
         return resolved if self._arch is None else self._arch
 
-    def plan_dense_m1(
+    def plan_m1(
         self,
         target: AcceleratorTarget,
         inputs: HcPrepareInputs,
         *,
         num_sms: int = 0,
     ) -> HcPrepareM1Plan:
-        """Resolve NVIDIA 2-kernel dense ``M=1`` ``hc_prepare`` launch plan."""
+        """Resolve NVIDIA 2-kernel ``M=1`` ``hc_prepare`` launch plan."""
         del num_sms
-        cfg = self._resolve_arch(target).dense_m1
+        cfg = self._resolve_arch(target).m1
         flat_dim = inputs.num_streams * inputs.hidden_dim
         block_k = cfg.down_block_k
         desired_sk = cfg.small_n_split_k if inputs.n_down <= 512 else cfg.large_n_split_k
@@ -92,15 +92,15 @@ class NvidiaHyperConnectionsBackend:
             up_num_stages=cfg.up_num_stages,
         )
 
-    def plan_dense_tc(
+    def plan_tc(
         self,
         target: AcceleratorTarget,
         inputs: HcPrepareInputs,
         *,
         num_sms: int = 0,
     ) -> HcPrepareTcPlan:
-        """Resolve NVIDIA 2-kernel dense TC ``hc_prepare`` launch plan."""
-        cfg = self._resolve_arch(target).dense_tc
+        """Resolve NVIDIA 2-kernel TC ``hc_prepare`` launch plan."""
+        cfg = self._resolve_arch(target).tc
         flat_dim = inputs.num_streams * inputs.hidden_dim
         block_m = 32 if (inputs.total_rows is not None and inputs.total_rows > 16) else 16
         block_n = 16
