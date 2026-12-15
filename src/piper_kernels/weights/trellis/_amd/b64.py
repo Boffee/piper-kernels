@@ -218,10 +218,7 @@ def decode_b64_pair(
 def decode_b64_dot4_m(
     w01,
     sc,
-    x0,
-    x1,
-    x2,
-    x3,
+    xs,
     le_a,
     lo_a,
     odd_a,
@@ -232,26 +229,18 @@ def decode_b64_dot4_m(
     odd_b,
     r0_b,
     d1_b,
-    acc0,
-    acc1,
-    acc2,
-    acc3,
+    accs,
     active_m: gl.constexpr,
 ):
     """Decode one 256-weight ``b64`` block and accumulate ``v_dot4_i32_i8`` for ``active_m``."""
     pa, pb = decode_b64_pair(w01, sc, le_a, lo_a, odd_a, r0_a, d1_a, le_b, lo_b, odd_b, r0_b, d1_b)
-    acc0 = gluon_dot4_i32_i8(pa, x0.to(gl.uint32), acc0)
-    acc0 = gluon_dot4_i32_i8(pb, (x0 >> 32).to(gl.uint32), acc0)
-    if active_m >= 2:
-        acc1 = gluon_dot4_i32_i8(pa, x1.to(gl.uint32), acc1)
-        acc1 = gluon_dot4_i32_i8(pb, (x1 >> 32).to(gl.uint32), acc1)
-    if active_m >= 3:
-        acc2 = gluon_dot4_i32_i8(pa, x2.to(gl.uint32), acc2)
-        acc2 = gluon_dot4_i32_i8(pb, (x2 >> 32).to(gl.uint32), acc2)
-    if active_m >= 4:
-        acc3 = gluon_dot4_i32_i8(pa, x3.to(gl.uint32), acc3)
-        acc3 = gluon_dot4_i32_i8(pb, (x3 >> 32).to(gl.uint32), acc3)
-    return acc0, acc1, acc2, acc3
+    out = ()
+    for mi in gl.static_range(active_m):
+        x = xs[mi]
+        a = gluon_dot4_i32_i8(pa, x.to(gl.uint32), accs[mi])
+        a = gluon_dot4_i32_i8(pb, (x >> 32).to(gl.uint32), a)
+        out += (a,)
+    return out
 
 
 @gluon.jit
@@ -288,6 +277,7 @@ def decode_lds_half(
     block_m: gl.constexpr,
     fence_every: gl.constexpr,
     fence_all_m: gl.constexpr = True,
+    reset_smem_kb: gl.constexpr = False,
 ):
     """Decode ``n_blks`` (<=16) LDS-cached blocks for any ``block_m`` with 3-block prefetch."""
     for kb in gl.static_range(n_blks):
@@ -302,7 +292,12 @@ def decode_lds_half(
         )
         next_accs = ()
         for mi in gl.static_range(block_m):
-            x = smem_xq.slice(mi * smem_bpr + kb_offset + kb, 1, dim=0).load(acc_layout) + z_u64
+            x = (
+                smem_xq.slice(
+                    mi * smem_bpr + (kb if reset_smem_kb else (kb_offset + kb)), 1, dim=0
+                ).load(acc_layout)
+                + z_u64
+            )
             a = gluon_dot4_i32_i8(pa, x.to(gl.uint32), accs[mi])
             a = gluon_dot4_i32_i8(pb, (x >> 32).to(gl.uint32), a)
             next_accs += (a,)

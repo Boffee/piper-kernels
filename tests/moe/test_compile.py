@@ -743,7 +743,7 @@ def test_offline_nvidia_trellis_compile_zero_spills(
 _RDNA4_TRELLIS_GEMV_EXPECTED_SHARED: dict[str, tuple[int, ...]] = {
     "moe_trellis_int8_dot4_down_fused_coop_amd_kernel": (128,),
     "moe_trellis_int8_dot4_up_swiglu_amd_kernel": (1024, 2048, 4096),
-    "moe_trellis_int8_batched_amd_kernel": (0, 4, 512, 2048, 4096, 8192, 16384),
+    "moe_trellis_int8_batched_amd_kernel": (0, 4, 512, 1024, 2048, 4096, 8192, 16384),
 }
 
 
@@ -2406,6 +2406,31 @@ def test_offline_rdna4_trellis_fused_up_swiglu_and_wave32_activate_quant() -> No
         )
         _assert_amd_trellis_compiled_kernels(compiled, arch)
 
+    # 4. 1w fallback (bs=32) at block_m=8 (split_k=1 and 2): 0 VGPR/SGPR spills.
+    for split_k in (1, 2):
+        compiled_1w = compile_moe_kernels(
+            hip_target("gfx1201"),
+            weight_format="convrot_trellis",
+            logical_dtype=torch.bfloat16,
+            rows=8,
+            top_k=9,
+            num_slots=64,
+            hidden_size=256,
+            intermediate_size=128,
+            group_size=64,
+            split_k=split_k,
+            block_size=32,
+        )
+        for key in ("trellis_int8_gemv_up", "trellis_int8_gemv_down"):
+            k_obj = compiled_1w[key]
+            assert k_obj.metadata.name == "moe_trellis_int8_dot4_gemv_amd_kernel"
+            assert_amdgcn_clean(
+                k_obj,
+                max_sgpr_spills=0,
+                check_global_scratch=True,
+                context=f"gfx1201 1w bm8 sk={split_k} {key}",
+            )
+
         act_k = compiled["int8_activate_quant"]
         act_asm = act_k.asm["amdgcn"]
         assert "ds_bpermute_b32" in act_asm
@@ -2439,19 +2464,24 @@ def test_offline_rdna4_trellis_batched_multiwarp_zero_spills() -> None:
     amd_be = amd_backend.BACKEND
     from_compiler = AcceleratorTarget.from_compiler_target
 
-    # 1. Policy routing across block_m=(2, 4), short/lds/general/1w kinds, and M=2..8 batching.
+    # 1. Policy routing across block_m=(2, 4, 8), short/lds/general/1w kinds, and M=2..8 batching.
     for arch in ("gfx1200", "gfx1201"):
         target = from_compiler(hip_target(arch))
         for rows, hidden, inter, bs, exp_bm, exp_up_kind, exp_dn_kind in (
             (2, 2048, 256, 256, 2, "batched_lds", "batched_short"),
             (3, 2048, 512, 256, 4, "batched_lds", "batched_short"),
-            (8, 1024, 768, 256, 4, "batched_lds", "batched_short"),
+            (5, 2048, 512, 256, 8, "batched_lds", "batched_short"),
+            (8, 1024, 768, 256, 8, "batched_lds", "batched_short"),
             (4, 3072, 1024, 256, 4, "batched_lds", "batched_lds"),
+            (8, 3072, 1024, 256, 8, "batched_lds", "batched_lds"),
             (4, 4096, 512, 256, 4, "batched_lds", "batched_short"),
+            (8, 4096, 512, 256, 8, "batched_lds", "batched_short"),
             (4, 1280, 512, 256, 4, "batched_general", "batched_short"),
+            (8, 1280, 512, 256, 8, "batched_general", "batched_short"),
             (4, 512, 256, 128, 4, "batched_general", "batched_general"),
             (2, 512, 256, 64, 2, "batched_general", "batched_general"),
             (4, 256, 128, 32, 4, "1w", "1w"),
+            (8, 256, 128, 32, 8, "1w", "1w"),
         ):
             plan = amd_be.plan_trellis_moe(
                 moe_contracts.TrellisMoEPlanInputs(
@@ -2512,14 +2542,23 @@ def test_offline_rdna4_trellis_batched_multiwarp_zero_spills() -> None:
     compile_cases = (
         ("gfx1201", 2, 2048, 256, 256, 1, torch.bfloat16, 4096, 512, 64, 64),
         ("gfx1201", 4, 2048, 512, 256, 1, torch.bfloat16, 8192, 512, 64, 64),
+        ("gfx1201", 6, 2048, 512, 256, 1, torch.bfloat16, 16384, 1024, 64, 64),
         ("gfx1201", 4, 1024, 768, 256, 1, torch.float16, 4096, 512, 64, 64),
-        ("gfx1201", 4, 3072, 1024, 256, 1, torch.float32, 16384, 4096, 96, 64),
+        ("gfx1201", 8, 1024, 768, 256, 1, torch.float16, 8192, 1024, 64, 88),
+        ("gfx1201", 4, 3072, 1024, 256, 1, torch.float32, 16384, 4096, 64, 64),
+        ("gfx1201", 8, 3072, 1024, 256, 1, torch.bfloat16, 16384, 8192, 64, 64),
+        ("gfx1201", 8, 3072, 1024, 256, 1, torch.float32, 16384, 8192, 72, 64),
         ("gfx1201", 2, 4096, 512, 256, 1, torch.bfloat16, 8192, 512, 96, 64),
+        ("gfx1201", 8, 4096, 512, 256, 1, torch.bfloat16, 16384, 1024, 72, 64),
         ("gfx1201", 4, 512, 256, 256, 1, torch.float16, 512, 512, 64, 64),
         ("gfx1201", 4, 1280, 512, 256, 2, torch.bfloat16, 4, 0, 64, 64),
+        ("gfx1201", 8, 1280, 512, 256, 2, torch.bfloat16, 4, 0, 64, 64),
         ("gfx1201", 2, 512, 256, 128, 1, torch.bfloat16, 0, 0, 64, 64),
+        ("gfx1201", 8, 512, 256, 128, 1, torch.bfloat16, 0, 0, 64, 64),
         ("gfx1201", 4, 512, 256, 64, 1, torch.float32, 0, 0, 64, 64),
+        ("gfx1201", 8, 512, 256, 64, 1, torch.float32, 0, 0, 64, 64),
         ("gfx1200", 4, 2048, 512, 256, 1, torch.bfloat16, 8192, 512, 64, 64),
+        ("gfx1200", 8, 2048, 512, 256, 1, torch.bfloat16, 16384, 1024, 64, 64),
     )
     for (
         arch,
@@ -2566,6 +2605,31 @@ def test_offline_rdna4_trellis_batched_multiwarp_zero_spills() -> None:
                 f"{arch} {k_obj.metadata.name} vgpr={vgpr_m.group(1)} > {vgpr_cap}"
             )
         _assert_amd_trellis_compiled_kernels(compiled, arch)
+
+    # 4. 1w fallback (bs=32) at block_m=8 (split_k=1 and 2): 0 VGPR/SGPR spills.
+    for split_k in (1, 2):
+        compiled_1w = compile_moe_kernels(
+            hip_target("gfx1201"),
+            weight_format="convrot_trellis",
+            logical_dtype=torch.bfloat16,
+            rows=8,
+            top_k=9,
+            num_slots=64,
+            hidden_size=256,
+            intermediate_size=128,
+            group_size=64,
+            split_k=split_k,
+            block_size=32,
+        )
+        for key in ("trellis_int8_gemv_up", "trellis_int8_gemv_down"):
+            k_obj = compiled_1w[key]
+            assert k_obj.metadata.name == "moe_trellis_int8_dot4_gemv_amd_kernel"
+            assert_amdgcn_clean(
+                k_obj,
+                max_sgpr_spills=0,
+                check_global_scratch=True,
+                context=f"gfx1201 1w bm8 sk={split_k} {key}",
+            )
 
 
 @pytest.mark.parametrize(
