@@ -60,12 +60,17 @@ def trellis_kv_storage_specs(num_pages: int, kv_heads: int, head_dim: int, *, pa
 def update_sparse_indexer_keys_(raw_keys: torch.Tensor, cache: SparseIndexerKeyCache, *, cos: torch.Tensor | None = None, sin: torch.Tensor | None = None, norm_weight: torch.Tensor | None = None, norm_eps: float = 1e-06, norm_weight_offset: float = 0.0, valid_tokens: torch.Tensor | None = None, commit: bool = True) -> torch.Tensor
 
 [piper_kernels.cache]
-type CacheMode = Literal['exclusive', 'inclusive']
 type CachePolicy = Literal['ewma', 's3_fifo']
+class FetchPlan:
+  def __init__(self, slot_ids: torch.Tensor, miss_items: torch.Tensor, dst_slots: torch.Tensor, num_misses: torch.Tensor) -> None
+  field dst_slots: torch.Tensor
+  field miss_items: torch.Tensor
+  field num_misses: torch.Tensor
+  field slot_ids: torch.Tensor
 class SlotCache:
-  classmethod empty(cls, *, slabs: Sequence[TieredSlab], num_items: int, num_resident: int, num_scratch: int = 0, mode: CacheMode = 'exclusive', policy: CachePolicy = 'ewma', slot_base: int = 0, item_to_slot: torch.Tensor | None = None, initial_resident_items: Sequence[int] | torch.Tensor | None = None, initial_host_items: Sequence[int] | torch.Tensor | None = None, tier_resident_counts: Sequence[int] | None = None, tier_host_counts: Sequence[int] | None = None) -> SlotCache
-  classmethod from_tensors(cls, *, slabs: Sequence[TieredSlab], tensors: Mapping[str, torch.Tensor], num_items: int, num_resident: int, num_scratch: int = 0, mode: CacheMode = 'exclusive', policy: CachePolicy = 'ewma', slot_base: int = 0, tier_resident_counts: Sequence[int] | None = None, tier_host_counts: Sequence[int] | None = None) -> SlotCache
-  classmethod storage_specs(cls, *, num_items: int, num_resident: int, num_scratch: int = 0, mode: CacheMode = 'exclusive', policy: CachePolicy = 'ewma') -> SlotCacheSpecs
+  classmethod empty(cls, *, slabs: Sequence[TieredSlab], num_items: int, num_resident: int, num_scratch: int = 0, policy: CachePolicy = 's3_fifo', slot_base: int = 0, item_to_slot: torch.Tensor | None = None, initial_resident_items: Sequence[int] | torch.Tensor | None = None, initial_host_items: Sequence[int] | torch.Tensor | None = None) -> SlotCache
+  classmethod from_tensors(cls, *, slabs: Sequence[TieredSlab], tensors: Mapping[str, torch.Tensor], num_items: int, num_resident: int, num_scratch: int = 0, policy: CachePolicy = 's3_fifo', slot_base: int = 0) -> SlotCache
+  classmethod storage_specs(cls, *, num_items: int, num_resident: int, num_scratch: int = 0, policy: CachePolicy = 's3_fifo') -> SlotCacheSpecs
   def __init__(self) -> None
   def clear_scratch_(self) -> None
   def directory_tensors(self) -> tuple[torch.Tensor, ...]
@@ -73,7 +78,6 @@ class SlotCache:
   def reset_scores_(self) -> None
   field item_to_host: torch.Tensor
   field item_to_slot: torch.Tensor
-  field mode: CacheMode
   field num_host_slots: int
   field num_items: int
   field num_resident: int
@@ -81,26 +85,50 @@ class SlotCache:
   field policy: CachePolicy
   field slabs: tuple[TieredSlab, ...]
   field slot_base: int
-  field tier_host_counts: tuple[int, ...]
+  property device -> torch.device
+class SlotCacheSpecs:
+  def __init__(self, num_items: int, num_resident: int, num_scratch: int, policy: CachePolicy, tensors: dict[str, tuple[tuple[int, ...], torch.dtype]]) -> None
+  field num_items: int
+  field num_resident: int
+  field num_scratch: int
+  field policy: CachePolicy
+  field tensors: dict[str, tuple[tuple[int, ...], torch.dtype]]
+class SlotDirectory:
+  classmethod empty(cls, *, num_items: int, num_resident: int, num_scratch: int = 0, policy: CachePolicy = 'ewma', device: torch.device | str | None = None, slot_base: int = 0, item_to_slot: torch.Tensor | None = None, initial_resident_items: Sequence[int] | torch.Tensor | None = None, tier_resident_counts: Sequence[int] | None = None, item_tier: Sequence[int] | torch.Tensor | None = None) -> SlotDirectory
+  classmethod from_tensors(cls, *, tensors: Mapping[str, torch.Tensor], num_items: int, num_resident: int, num_scratch: int = 0, policy: CachePolicy = 'ewma', slot_base: int = 0, tier_resident_counts: Sequence[int] | None = None, item_tier: torch.Tensor | None = None) -> SlotDirectory
+  classmethod storage_specs(cls, *, num_items: int, num_resident: int, num_scratch: int = 0, policy: CachePolicy = 'ewma') -> SlotDirectorySpecs
+  def __init__(self) -> None
+  def clear_scratch_(self) -> None
+  def commit_resident_(self, items: Sequence[int] | torch.Tensor, resident_slots: Sequence[int] | torch.Tensor) -> None
+  def directory_tensors(self) -> tuple[torch.Tensor, ...]
+  def reset_(self) -> None
+  def reset_scores_(self) -> None
+  field item_tier: torch.Tensor | None
+  field item_to_slot: torch.Tensor
+  field num_items: int
+  field num_resident: int
+  field num_scratch: int
+  field policy: CachePolicy
+  field slot_base: int
   field tier_resident_counts: tuple[int, ...]
   property device -> torch.device
+  property ewma -> torch.Tensor
   property num_tiers -> int
-class SlotCacheSpecs:
-  def __init__(self, num_items: int, num_resident: int, num_scratch: int, mode: CacheMode, policy: CachePolicy, tensors: dict[str, tuple[tuple[int, ...], torch.dtype]]) -> None
-  field mode: CacheMode
+  property slot_to_item -> torch.Tensor
+class SlotDirectorySpecs:
+  def __init__(self, num_items: int, num_resident: int, num_scratch: int, policy: CachePolicy, tensors: dict[str, tuple[tuple[int, ...], torch.dtype]]) -> None
   field num_items: int
   field num_resident: int
   field num_scratch: int
   field policy: CachePolicy
   field tensors: dict[str, tuple[tuple[int, ...], torch.dtype]]
 class TieredSlab:
-  def __init__(self, host: torch.Tensor, device: torch.Tensor, host_offsets: torch.Tensor | None = None, device_offsets: torch.Tensor | None = None, slot_bytes: int | None = None, tier_slot_bytes: tuple[int, ...] | None = None) -> None
+  def __init__(self, host: torch.Tensor, device: torch.Tensor, host_offsets: torch.Tensor | None = None, device_offsets: torch.Tensor | None = None, slot_bytes: int | None = None) -> None
   field device: torch.Tensor
   field device_offsets: torch.Tensor | None
   field host: torch.Tensor
   field host_offsets: torch.Tensor | None
   field slot_bytes: int | None
-  field tier_slot_bytes: tuple[int, ...] | None
   property num_device_slots -> int
   property num_host_slots -> int
   property resolved_slot_bytes -> int
@@ -108,12 +136,14 @@ class WavePlan:
   def __init__(self, miss_items: torch.Tensor, num_misses: torch.Tensor) -> None
   field miss_items: torch.Tensor
   field num_misses: torch.Tensor
-def cache_fetch_(requested_ids: torch.Tensor, cache: SlotCache, *, promote: bool = True, max_promote: int | None = None, decay: float = 0.99, hysteresis: float = 1.05) -> torch.Tensor
-def cache_plan_waves_(requested_ids: torch.Tensor, cache: SlotCache, *, update_stats: bool = True, decay: float = 0.99) -> WavePlan
+def cache_build_wave_map_(plan: WavePlan, directory: SlotDirectory, wave: int, *, out: torch.Tensor | None = None, double_buffer: bool = False) -> torch.Tensor
+def cache_fetch_(requested_ids: torch.Tensor, cache: SlotCache, *, promote: bool = True, max_promote: int | None = None) -> torch.Tensor
+def cache_plan_fetch_(requested_ids: torch.Tensor, directory: SlotDirectory, *, item_offset: int = 0, item_count: int | None = None, promote: bool = True, max_promote: int | None = None, decay: float = 0.99, hysteresis: float = 1.05, out_miss_items: torch.Tensor | None = None, out_dst_slots: torch.Tensor | None = None, out_num_misses: torch.Tensor | None = None) -> FetchPlan
+def cache_plan_waves_(requested_ids: torch.Tensor, directory: SlotDirectory, *, item_offset: int = 0, item_count: int | None = None, update_stats: bool = True, decay: float = 0.99, out_miss_items: torch.Tensor | None = None, out_num_misses: torch.Tensor | None = None) -> WavePlan
 def cache_put_(item_ids: torch.Tensor, cache: SlotCache, sources: Sequence[torch.Tensor], *, admit: bool = True) -> torch.Tensor
-def cache_rebalance_(cache: SlotCache, *, max_swaps: int | None = None, hysteresis: float = 1.0) -> None
-def cache_stage_wave_(plan: WavePlan, cache: SlotCache, wave: int, *, out: torch.Tensor | None = None, double_buffer: bool = False) -> torch.Tensor
-def slot_cache_storage_specs(*, num_items: int, num_resident: int, num_scratch: int = 0, mode: CacheMode = 'exclusive', policy: CachePolicy = 'ewma') -> SlotCacheSpecs
+def cache_scatter_slabs_(src_slabs: Sequence[torch.Tensor], dst_slabs: Sequence[torch.Tensor], *, num_items: torch.Tensor, dst_offsets: Sequence[torch.Tensor | None] | None = None, slot_bytes: Sequence[int] | None = None, item_ids: torch.Tensor | None = None, item_bytes: Sequence[torch.Tensor | None] | None = None, dst_slots: torch.Tensor | None = None, dst_slot_start: int = 0, slice_start: int = 0, slice_len: int | None = None) -> None
+def slot_cache_storage_specs(*, num_items: int, num_resident: int, num_scratch: int = 0, policy: CachePolicy = 's3_fifo') -> SlotCacheSpecs
+def slot_directory_storage_specs(*, num_items: int, num_resident: int, num_scratch: int = 0, policy: CachePolicy = 'ewma') -> SlotDirectorySpecs
 
 [piper_kernels.collectives]
 class CollectiveCapabilities:
@@ -386,12 +416,12 @@ module ops -> piper_kernels.ops
 module weights -> piper_kernels.weights
 
 [custom_ops]
-piper_kernels::cache_ewma_fetch_(Tensor requested_ids, Tensor(a1!)[] hosts, Tensor(a2!)[] devices, Tensor?[] host_offsets, Tensor?[] dev_offsets, SymInt[] slot_bytes, Tensor(a6!) item_to_slot, Tensor(a7!) item_to_host, Tensor(a8!) slot_to_item, Tensor(a9!) scratch_items, Tensor(a10!) ewma, Tensor(a11!) hit_count, Tensor(a12!) step, Tensor(a13!) ewma_state, SymInt slot_base, bool promote, SymInt max_promote, float decay, float hysteresis, bool is_exclusive, Tensor?[]? tier_bytes=None, Tensor? tier_table=None) -> Tensor
-piper_kernels::cache_ewma_rebalance_(Tensor(a0!)[] hosts, Tensor(a1!)[] devices, Tensor?[] host_offsets, Tensor?[] dev_offsets, SymInt[] slot_bytes, Tensor(a5!) item_to_slot, Tensor(a6!) item_to_host, Tensor(a7!) slot_to_item, Tensor(a8!) scratch_items, Tensor ewma, Tensor hit_count, Tensor step, Tensor ewma_state, SymInt slot_base, SymInt max_swaps, float hysteresis, bool is_exclusive, Tensor?[]? tier_bytes=None, Tensor? tier_table=None) -> ()
-piper_kernels::cache_plan_waves_(Tensor requested_ids, Tensor(a1!) item_to_slot, Tensor item_to_host, Tensor(a3!) scratch_items, Tensor(a4!) ewma, Tensor(a5!) hit_count, Tensor(a6!) step, Tensor(a7!) ewma_state, SymInt num_resident, SymInt num_host_slots, SymInt slot_base, bool update_stats, float decay) -> (Tensor, Tensor)
-piper_kernels::cache_s3_fifo_fetch_(Tensor requested_ids, Tensor(a1!)[] hosts, Tensor(a2!)[] devices, Tensor?[] host_offsets, Tensor?[] dev_offsets, SymInt[] slot_bytes, Tensor(a6!) item_to_slot, Tensor(a7!) item_to_host, Tensor(a8!) slot_to_item, Tensor(a9!) scratch_items, Tensor(a10!) step, Tensor(a11!) s3_state, Tensor(a12!) s3_flags, Tensor(a13!) s3_stamp, SymInt slot_base, bool promote, SymInt max_promote, bool is_exclusive) -> Tensor
+piper_kernels::cache_build_wave_map_(Tensor miss_items, Tensor num_misses, Tensor(a2!) wave_to_slot, SymInt num_resident, SymInt num_scratch, SymInt slot_base, SymInt wave, bool double_buffer=False) -> ()
+piper_kernels::cache_plan_fetch_(Tensor requested_ids, Tensor(a1!) item_to_slot, Tensor(a2!) slot_to_item, Tensor(a3!) scratch_items, Tensor(a4!) ewma, Tensor(a5!) ewma_state, Tensor? item_tier, Tensor? tier_ranges, Tensor(a8!) out_miss_items, Tensor(a9!) out_dst_slots, Tensor(a10!) out_num_misses, SymInt slot_base, SymInt item_offset, SymInt item_count, bool promote, SymInt max_promote, float decay, float hysteresis) -> Tensor
+piper_kernels::cache_plan_waves_(Tensor requested_ids, Tensor(a1!) item_to_slot, Tensor(a2!) scratch_items, Tensor(a3!) ewma, Tensor(a4!) ewma_state, Tensor? item_tier, Tensor(a6!) out_miss_items, Tensor(a7!) out_num_misses, SymInt num_resident, SymInt slot_base, SymInt num_tiers, SymInt item_offset, SymInt item_count, bool update_stats, float decay) -> ()
+piper_kernels::cache_s3_fifo_fetch_(Tensor requested_ids, Tensor[] hosts, Tensor(a2!)[] devices, Tensor?[] host_offsets, Tensor?[] dev_offsets, SymInt[] slot_bytes, Tensor(a6!) item_to_slot, Tensor item_to_host, Tensor(a8!) slot_to_item, Tensor(a9!) scratch_items, Tensor(a10!) step, Tensor(a11!) s3_state, Tensor(a12!) s3_flags, Tensor(a13!) s3_stamp, SymInt slot_base, bool promote, SymInt max_promote) -> Tensor
 piper_kernels::cache_s3_fifo_put_(Tensor item_ids, Tensor[] sources, Tensor(a2!)[] hosts, Tensor(a3!)[] devices, Tensor?[] host_offsets, Tensor?[] dev_offsets, SymInt[] slot_bytes, Tensor(a7!) item_to_slot, Tensor item_to_host, Tensor(a9!) slot_to_item, Tensor(a10!) scratch_items, Tensor(a11!) step, Tensor(a12!) s3_state, Tensor(a13!) s3_flags, Tensor(a14!) s3_stamp, SymInt slot_base, bool admit) -> Tensor
-piper_kernels::cache_stage_wave_(Tensor miss_items, Tensor num_misses, Tensor[] hosts, Tensor(a3!)[] devices, Tensor?[] host_offsets, Tensor?[] dev_offsets, SymInt[] slot_bytes, Tensor(a7!) item_to_slot, Tensor item_to_host, Tensor(a9!) scratch_items, Tensor(a10!) wave_to_slot, SymInt num_resident, SymInt slot_base, SymInt wave, Tensor?[]? tier_bytes=None, Tensor? tier_table=None, bool double_buffer=False) -> ()
+piper_kernels::cache_scatter_slabs_(Tensor[] src_slabs, Tensor(a1!)[] dst_slabs, Tensor?[] dst_offsets, SymInt[] slot_bytes, Tensor?[] item_bytes, Tensor? item_ids, Tensor? dst_slots, Tensor num_items, SymInt dst_slot_start, SymInt slice_start, SymInt slice_len) -> ()
 piper_kernels::causal_conv1d(Tensor input, Tensor weight, Tensor? bias, SymInt dilation, str? activation, Tensor(a5!)? conv_state, Tensor? state_indices, bool commit, Tensor? conv_state_pos=None) -> Tensor
 piper_kernels::convrot_int8_add_(Tensor(a0!) qdata, Tensor(a1!) scale, Tensor update, SymInt group_size, float alpha, SymInt? rounding_seed=None, float beta=1.) -> ()
 piper_kernels::convrot_int8_addmm_(Tensor(a0!) qdata, Tensor(a1!) scale, Tensor mat1, Tensor mat2, SymInt group_size, float beta, float alpha, SymInt? rounding_seed=None) -> ()

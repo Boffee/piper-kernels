@@ -1,4 +1,4 @@
-"""Shared Triton-free stage-plan builders bridging ``SlotCache`` tuning tables to launch plans."""
+"""Shared Triton-free stage-plan builders bridging tuning tables to launch plans."""
 
 from __future__ import annotations
 
@@ -10,7 +10,6 @@ from ._tuning import (
     EwmaConfig,
     S3FifoConfig,
     TransferConfig,
-    WavesConfig,
     resolve_query_tile_dims,
     select_transfer_geometry,
 )
@@ -20,7 +19,6 @@ from .contracts import (
     SlotCachePlan,
     SlotCacheS3FifoPlan,
     SlotCacheTransferPlan,
-    SlotCacheWavesPlan,
 )
 
 
@@ -31,8 +29,6 @@ class _SlotCacheArchTable(Protocol):
     def s3_fifo(self) -> S3FifoConfig: ...
     @property
     def transfer(self) -> TransferConfig: ...
-    @property
-    def waves(self) -> WavesConfig: ...
 
 
 def _cache_modifier(num_warps: int, multi_warp_cm: str) -> str:
@@ -47,10 +43,9 @@ def build_ewma_plan(
     ewma_cfg: EwmaConfig,
     inputs: SlotCacheInputs,
     *,
-    use_pdl: bool = False,
     multi_warp_cm: str = "",
 ) -> SlotCacheEwmaPlan:
-    """Resolve an EWMA fetch and rebalance directory planner launch configuration."""
+    """Resolve an EWMA ``SlotDirectory`` fetch, wave-plan, and wave-map launch configuration."""
     fetch_bq, fetch_bscan, fetch_mt, fetch_warps = resolve_query_tile_dims(
         inputs.num_requested,
         small_block_scan=ewma_cfg.small_block_scan,
@@ -64,10 +59,9 @@ def build_ewma_plan(
         fetch_multi_tile=fetch_mt,
         fetch_num_warps=fetch_warps,
         fetch_cache_modifier=_cache_modifier(fetch_warps, multi_warp_cm),
-        rebalance_block=ewma_cfg.rebalance_block,
-        rebalance_num_warps=ewma_cfg.rebalance_warps,
-        rebalance_cache_modifier=_cache_modifier(ewma_cfg.rebalance_warps, multi_warp_cm),
-        use_pdl=_effective_pdl(use_pdl, inputs),
+        wave_map_block=ewma_cfg.large_block_scan,
+        wave_map_num_warps=ewma_cfg.small_warps,
+        wave_map_cache_modifier=_cache_modifier(ewma_cfg.small_warps, multi_warp_cm),
     )
 
 
@@ -93,7 +87,7 @@ def build_transfer_plan(
     *,
     use_pdl: bool = False,
 ) -> SlotCacheTransferPlan:
-    """Resolve a UVA byte-slab transfer and write-through launch configuration."""
+    """Resolve a UVA byte-slab transfer, write-through, and scatter launch configuration."""
     block_w, tiles_per_item, tr_warps = select_transfer_geometry(inputs.max_slot_bytes, tr_cfg)
     return SlotCacheTransferPlan(
         block_words=block_w,
@@ -101,33 +95,7 @@ def build_transfer_plan(
         num_warps=tr_warps,
         max_grid=tr_cfg.max_grid,
         use_pdl=_effective_pdl(use_pdl, inputs),
-    )
-
-
-def build_waves_plan(
-    ewma_cfg: EwmaConfig,
-    waves_cfg: WavesConfig,
-    inputs: SlotCacheInputs,
-    *,
-    multi_warp_cm: str = "",
-) -> SlotCacheWavesPlan:
-    """Resolve wave planning (reusing ``ewma_cfg`` scan tiles) and staging launch config."""
-    plan_bq, plan_bscan, plan_mt, plan_warps = resolve_query_tile_dims(
-        inputs.num_requested,
-        small_block_scan=ewma_cfg.small_block_scan,
-        small_warps=ewma_cfg.small_warps,
-        large_block_scan=ewma_cfg.large_block_scan,
-        large_warps=ewma_cfg.large_warps,
-    )
-    return SlotCacheWavesPlan(
-        plan_block_q=plan_bq,
-        plan_block_scan=plan_bscan,
-        plan_multi_tile=plan_mt,
-        plan_num_warps=plan_warps,
-        plan_cache_modifier=_cache_modifier(plan_warps, multi_warp_cm),
-        stage_block=waves_cfg.stage_block,
-        stage_num_warps=waves_cfg.stage_warps,
-        stage_cache_modifier=_cache_modifier(waves_cfg.stage_warps, multi_warp_cm),
+        scatter_max_grid=tr_cfg.scatter_max_grid,
     )
 
 
@@ -135,7 +103,6 @@ def build_slot_cache_plan(
     ewma_cfg: EwmaConfig,
     s3_cfg: S3FifoConfig,
     tr_cfg: TransferConfig,
-    waves_cfg: WavesConfig,
     inputs: SlotCacheInputs,
     *,
     use_pdl: bool = False,
@@ -143,16 +110,15 @@ def build_slot_cache_plan(
 ) -> SlotCachePlan:
     """Resolve the complete multi-stage ``SlotCachePlan`` for a target GPU."""
     return SlotCachePlan(
-        ewma=build_ewma_plan(ewma_cfg, inputs, use_pdl=use_pdl, multi_warp_cm=multi_warp_cm),
+        ewma=build_ewma_plan(ewma_cfg, inputs, multi_warp_cm=multi_warp_cm),
         s3_fifo=build_s3_fifo_plan(s3_cfg, inputs, use_pdl=use_pdl, multi_warp_cm=multi_warp_cm),
         transfer=build_transfer_plan(tr_cfg, inputs, use_pdl=use_pdl),
-        waves=build_waves_plan(ewma_cfg, waves_cfg, inputs, multi_warp_cm=multi_warp_cm),
         use_pdl=use_pdl,
     )
 
 
 class SlotCachePlannerBase[ArchT: _SlotCacheArchTable]:
-    """Shared per-stage and full-bundle planner mixin for vendor ``SlotCache`` backends."""
+    """Shared per-stage and full-bundle planner mixin for vendor cache backends."""
 
     _multi_warp_cm: str = ""
 
@@ -167,14 +133,9 @@ class SlotCachePlannerBase[ArchT: _SlotCacheArchTable]:
         return False
 
     def plan_ewma(self, target: AcceleratorTarget, inputs: SlotCacheInputs) -> SlotCacheEwmaPlan:
-        """Resolve EWMA fetch and rebalance directory planner config for ``target``."""
+        """Resolve EWMA ``SlotDirectory`` planner config for ``target``."""
         arch = self._resolve_arch(target)
-        return build_ewma_plan(
-            arch.ewma,
-            inputs,
-            use_pdl=self._arch_use_pdl(arch),
-            multi_warp_cm=self._multi_warp_cm,
-        )
+        return build_ewma_plan(arch.ewma, inputs, multi_warp_cm=self._multi_warp_cm)
 
     def plan_s3_fifo(
         self, target: AcceleratorTarget, inputs: SlotCacheInputs
@@ -191,23 +152,17 @@ class SlotCachePlannerBase[ArchT: _SlotCacheArchTable]:
     def plan_transfer(
         self, target: AcceleratorTarget, inputs: SlotCacheInputs
     ) -> SlotCacheTransferPlan:
-        """Resolve UVA byte-slab transfer and write-through config for ``target``."""
+        """Resolve UVA byte-slab transfer, write-through, and scatter config for ``target``."""
         arch = self._resolve_arch(target)
         return build_transfer_plan(arch.transfer, inputs, use_pdl=self._arch_use_pdl(arch))
 
-    def plan_waves(self, target: AcceleratorTarget, inputs: SlotCacheInputs) -> SlotCacheWavesPlan:
-        """Resolve wave planning and transient scratch staging config for ``target``."""
-        arch = self._resolve_arch(target)
-        return build_waves_plan(arch.ewma, arch.waves, inputs, multi_warp_cm=self._multi_warp_cm)
-
     def plan(self, target: AcceleratorTarget, inputs: SlotCacheInputs) -> SlotCachePlan:
-        """Resolve EWMA, S3-FIFO, UVA transfer, and wave stage plans for ``target``."""
+        """Resolve EWMA, S3-FIFO, and transfer/scatter stage plans for ``target``."""
         arch = self._resolve_arch(target)
         return build_slot_cache_plan(
             arch.ewma,
             arch.s3_fifo,
             arch.transfer,
-            arch.waves,
             inputs,
             use_pdl=self._arch_use_pdl(arch),
             multi_warp_cm=self._multi_warp_cm,
@@ -220,5 +175,4 @@ __all__ = [
     "build_s3_fifo_plan",
     "build_slot_cache_plan",
     "build_transfer_plan",
-    "build_waves_plan",
 ]

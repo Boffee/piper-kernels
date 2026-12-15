@@ -6,9 +6,7 @@
       "small_block_scan": 64,
       "small_warps": 1,
       "large_block_scan": 512,
-      "large_warps": 4,
-      "rebalance_block": 512,
-      "rebalance_warps": 8
+      "large_warps": 4
     },
     "s3_fifo": {
       "block_w": 512,
@@ -19,11 +17,8 @@
       "medium_block_words": 1024,
       "large_block_words": 4096,
       "large_warps": 8,
-      "max_grid": 512
-    },
-    "waves": {
-      "stage_block": 512,
-      "stage_warps": 1
+      "max_grid": 512,
+      "scatter_max_grid": 16
     }
   },
   "sm86": {

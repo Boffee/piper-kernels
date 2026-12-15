@@ -1,4 +1,4 @@
-"""NVIDIA tuning schema, invariants, and JSON loader for ``SlotCache``."""
+"""NVIDIA tuning schema, invariants, and JSON loader for ``cache``."""
 
 from __future__ import annotations
 
@@ -13,23 +13,20 @@ from .._tuning import (
     EwmaConfig,
     S3FifoConfig,
     TransferConfig,
-    WavesConfig,
     validate_ewma_config,
     validate_s3_fifo_config,
     validate_transfer_config,
-    validate_waves_config,
 )
 
 
 @dataclass(frozen=True, slots=True)
 class NvidiaArchTuning:
-    """Complete per-GPU NVIDIA tuning table for ``SlotCache``."""
+    """Complete per-GPU NVIDIA tuning table for ``SlotCache`` and ``SlotDirectory``."""
 
     use_pdl: bool
     ewma: EwmaConfig
     s3_fifo: S3FifoConfig
     transfer: TransferConfig
-    waves: WavesConfig
 
 
 def validate_tuning(tuning: NvidiaArchTuning, *, arch: str | None = None) -> None:
@@ -44,7 +41,6 @@ def validate_tuning(tuning: NvidiaArchTuning, *, arch: str | None = None) -> Non
     validate_ewma_config(tuning.ewma, label=f"{label}.ewma")
     validate_s3_fifo_config(tuning.s3_fifo, label=f"{label}.s3_fifo")
     validate_transfer_config(tuning.transfer, label=f"{label}.transfer")
-    validate_waves_config(tuning.waves, label=f"{label}.waves")
 
 
 TUNING_DATA_PATH = Path(__file__).with_name("tuning.json")
@@ -65,7 +61,6 @@ __all__ = [
     "NvidiaArchTuning",
     "S3FifoConfig",
     "TransferConfig",
-    "WavesConfig",
     "resolve_arch_tuning",
     "validate_tuning",
 ]

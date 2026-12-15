@@ -1,18 +1,26 @@
 # GPU Slot Caches
 
-`piper_kernels.cache` provides GPU-driven pinned-host <-> device fixed-slot caches for
-offloading MoE experts, paged/block KV caches, and lookup tables without host readbacks
-or synchronization. All hit/miss resolution, eviction policy updates, and PCIe UVA
-transfers execute directly on the GPU, preserving `torch.compile(fullgraph=True,
-dynamic=True)` and CUDA/HIP Graph capture.
+`piper_kernels.cache` provides two clean, GPU-driven fixed-slot cache abstractions without host
+readbacks or synchronization, preserving `torch.compile(fullgraph=True, dynamic=True)` and
+CUDA/HIP Graph capture:
 
-Native cache execution operators (`cache_fetch_`, `cache_put_`, `cache_rebalance_`,
-`cache_plan_waves_`, `cache_stage_wave_`) require **NVIDIA (`sm80`/`sm86`/`sm89`/`sm120`/`sm121`)** or **AMD RDNA4
-(`gfx1200`/`gfx1201`)** on Linux or 64-bit Windows (see
-[supported accelerators](../README.md#supported-accelerators)) and raise `ValueError` on
-CPU or unsupported GPUs before mutating caller-owned storage.
-`slot_cache_storage_specs`, `TieredSlab`, and `SlotCache` also support `meta` and CUDA
-`FakeTensorMode` shape tracing.
+- **Host-less residency directories + predicated slab scatter (`SlotDirectory` +
+  `cache_plan_fetch_` / `cache_plan_waves_` / `cache_build_wave_map_` /
+  `cache_scatter_slabs_`):** pure GPU-only EWMA residency/eviction planning separated from byte
+  transport for immutable externally staged stores (such as 4-tier VRAM → RAM → NVMe weight
+  offload using small pinned staging buffers).
+- **Inclusive pinned-host ↔ device UVA caches (`SlotCache` + `cache_fetch_` / `cache_put_`):**
+  self-contained S3-FIFO write-through UVA transport for mutable GPU-produced caches (such as
+  paged/sparse KV pools where pinned host RAM holds a backing copy and VRAM caches a hot subset
+  with free evictions).
+
+Native cache execution operators (`cache_fetch_`, `cache_put_`, `cache_plan_fetch_`,
+`cache_plan_waves_`, `cache_build_wave_map_`, `cache_scatter_slabs_`) require **NVIDIA
+(`sm80`/`sm86`/`sm89`/`sm120`/`sm121`)** or **AMD RDNA4 (`gfx1200`/`gfx1201`)** on Linux or
+64-bit Windows (see [supported accelerators](../README.md#supported-accelerators)) and raise
+`ValueError` on CPU or unsupported GPUs before mutating caller-owned storage.
+`slot_cache_storage_specs`, `slot_directory_storage_specs`, `TieredSlab`, `SlotCache`, and
+`SlotDirectory` also support `meta` and CUDA `FakeTensorMode` shape tracing.
 
 ## Public surface
 
@@ -20,114 +28,120 @@ Exported from `piper_kernels.cache`:
 
 | Symbol | Purpose |
 |---|---|
-| `TieredSlab` | Paired `(pinned CPU host, GPU device)` `uint8` byte slab descriptor (2-D fixed-stride or 1-D byte arena with static `int64` GPU offsets and optional per-tier `tier_slot_bytes`) |
-| `SlotCache` | Frozen handle over `1..N` `TieredSlab`s and caller-owned directory tensors (`item_to_slot` and `item_to_host` are the stable public seam), supporting single-tier or multi-tier resident partitions sharing one scratch pool |
-| `SlotCacheSpecs` / `slot_cache_storage_specs` | Exact directory tensor shapes and dtypes for caller-managed allocation |
-| `WavePlan` | GPU active-miss plan (`miss_items` of shape `(min(requested_ids.numel(), num_items),)` padded with `-1`, plus `num_misses`) returned by `cache_plan_waves_` |
-| `cache_fetch_` | Resolve requested item IDs into device slots, pulling misses from pinned host RAM on GPU |
-| `cache_plan_waves_` | Single-launch O(K) GPU planner that clears stale persistent scratch mappings, compacts unique active offloaded misses, and optionally updates EWMA via O(1) inverse-scale decay (`policy="ewma"`) |
-| `cache_stage_wave_` | Stage one wave of misses 1-way into transient scratch (full or ping-pong `double_buffer=True` half) and emit a wave-only `expert_to_slot` (`policy="ewma"`) |
-| `cache_put_` | Single-pass GPU write-through from staging sources to pinned host RAM and VRAM (`policy="s3_fifo"`, `mode="inclusive"`) |
-| `cache_rebalance_` | Swap hot offloaded items with coldest resident victims per tier (`policy="ewma"`) |
-| `CacheMode` / `CachePolicy` | `Literal["exclusive", "inclusive"]` and `Literal["ewma", "s3_fifo"]` |
+| `SlotDirectory` | Pure host-less GPU residency directory handle (`policy="ewma"`), owning zero byte slabs, optional multi-tier `tier_resident_counts` / `item_tier`, read-only `ewma` / `slot_to_item` accessors, and zero-readback `commit_resident_()` |
+| `SlotDirectorySpecs` / `slot_directory_storage_specs` | Exact metadata tensor shapes and dtypes for caller-managed `SlotDirectory` allocation |
+| `FetchPlan` | GPU fetch plan (`slot_ids`, `miss_items`, directory-local `dst_slots`, `num_misses`) returned by `cache_plan_fetch_` |
+| `WavePlan` | GPU active-miss plan (`miss_items` padded with `-1`, plus `num_misses`) returned by `cache_plan_waves_` |
+| `cache_plan_fetch_` | Single-launch O(K) GPU EWMA fetch planner on `SlotDirectory` writing `(miss_items, dst_slots, num_misses)` strictly in VRAM without re-staging active scratch hits |
+| `cache_plan_waves_` | Single-launch O(K) GPU planner on `SlotDirectory` that clears stale persistent scratch mappings, compacts unique active offloaded misses, and optionally updates EWMA via O(1) inverse-scale decay |
+| `cache_build_wave_map_` | Single-CTA GPU wave-only `wave_to_slot` map builder for `SlotDirectory` (supports `double_buffer=True`, zero mutations to `item_to_slot`) |
+| `cache_scatter_slabs_` | Pure GPU-predicated pinned-host → VRAM scatter over 1..N slabs (indexed `dst_slots` or consecutive `dst_slot_start`, optional per-item `item_bytes`, zero PCIe reads on empty chunks) |
+| `TieredSlab` | Paired `(pinned CPU host, GPU device)` `uint8` byte slab descriptor (2-D fixed-stride or 1-D byte arena with static `int64` GPU offsets) |
+| `SlotCache` | Frozen handle over `1..N` `TieredSlab`s and caller-owned inclusive S3-FIFO directory tensors (`item_to_slot` and `item_to_host` are the stable public seam) |
+| `SlotCacheSpecs` / `slot_cache_storage_specs` | Exact directory tensor shapes and dtypes for caller-managed `SlotCache` allocation |
+| `cache_fetch_` | Resolve requested item IDs into device slots, pulling misses H2D from pinned host RAM on GPU (`SlotCache`, `policy="s3_fifo"`) |
+| `cache_put_` | Single-pass GPU write-through from staging sources to pinned host RAM and VRAM (`SlotCache`, `policy="s3_fifo"`) |
+| `CachePolicy` | `Literal["ewma", "s3_fifo"]` |
 
-## Choosing a mode and policy
+## Choosing the right abstraction
 
-| Mode / Policy | Best for | Behavior |
+| Abstraction | Best for | Behavior |
 |---|---|---|
-| `mode="exclusive"`, `policy="ewma"` | **MoE experts** (per-layer or global `N = 10K+` banks, tight VRAM budgets) | Each item exists in exactly one place (VRAM **or** host RAM). Promotions perform in-place full-duplex UVA register swaps (`host[h] <-> device[v]`); `O(1)` global inverse-scale decay + deterministic power-of-32 sampled victims (exact scan for tiers `<= 32` slots) + `hysteresis` + persistent inclusive scratch keep `fetch()` `O(num_requested)` independent of `num_items`/`num_resident` while avoiding swap thrashing and supporting `cache_rebalance_`. |
-| `mode="inclusive"`, `policy="s3_fifo"` | **Paged / sparse KV caches** (`N = 4K–100K+` blocks) | Pinned host RAM holds a full backing copy (`item_to_host[id]`); VRAM caches a hot subset with free evictions (0 PCIe write-back). Fixed 10% Small / 90% Main / 90% Ghost rings with 2-bit CLOCK frequencies run in amortized `O(num_requested + num_scratch)` independent of `num_items` (at most one bounded resident-queue pass per step when heavily hot or pinned). |
-
-`mode="inclusive"` with `policy="ewma"` and `mode="exclusive"` with `policy="s3_fifo"` are
-also supported by `cache_fetch_`. `cache_put_` requires `mode="inclusive"` and
-`policy="s3_fifo"`; `cache_rebalance_`, `cache_plan_waves_`, and `cache_stage_wave_`
-require `policy="ewma"`.
+| `SlotDirectory` (`policy="ewma"`) + `cache_scatter_slabs_` | **Immutable weight offload** (e.g., 4-tier VRAM → RAM → NVMe MoE banks, mixed-bitrate tiers) | Separates GPU residency decisions from byte transport (zero multi-GB pinned slabs, zero D2H writeback swaps). `O(1)` global inverse-scale decay + deterministic power-of-32 sampled victims (exact scan for tiers `<= 32` slots) + `hysteresis` + persistent inclusive scratch keep `cache_plan_fetch_` `O(num_requested)` independent of `num_items`/`num_resident`. |
+| `SlotCache` (`policy="s3_fifo"`) + `cache_fetch_` / `cache_put_` | **Mutable paged / sparse KV caches** (`N = 4K–100K+` blocks) | Inclusive write-through: pinned host RAM holds a full backing copy (`item_to_host[id]`) and VRAM caches a hot subset with free evictions (0 PCIe write-back). Fixed 10% Small / 90% Main / 90% Ghost rings with 2-bit CLOCK frequencies run in amortized `O(num_requested + num_scratch)` independent of `num_items` with zero host syncs. |
 
 ## Quick start
 
-### MoE expert cache (`exclusive` + `ewma`)
+### Host-staged immutable weight offload (`SlotDirectory` + `cache_scatter_slabs_`)
+
+For immutable weights backed by an external host/NVMe store and small pinned staging buffers,
+separate GPU directory planning from predicated slab scatter:
 
 ```python
 import torch
-from piper_kernels.cache import SlotCache, TieredSlab, cache_fetch_, cache_rebalance_
+from piper_kernels.cache import (
+    SlotDirectory,
+    cache_build_wave_map_,
+    cache_plan_fetch_,
+    cache_plan_waves_,
+    cache_scatter_slabs_,
+)
 
 device = torch.device("cuda")
-host_slab = torch.empty((96, 16384), dtype=torch.uint8, pin_memory=True)
-dev_slab = torch.empty((32 + 8, 16384), dtype=torch.uint8, device=device)
-
-cache = SlotCache.empty(
-    slabs=(TieredSlab(host=host_slab, device=dev_slab),),
-    num_items=128,
-    num_resident=32,
-    num_scratch=8,
-    mode="exclusive",
+directory = SlotDirectory.empty(
+    num_items=1024,
+    num_resident=128,
+    num_scratch=16,
     policy="ewma",
-    initial_resident_items=list(range(32)),
-    initial_host_items=list(range(32, 128)),
+    device=device,
+    initial_resident_items=list(range(128)),
 )
 
 with torch.inference_mode():
-    # Decode (M = 1): single fetch + single moe_ffn call
-    slots = cache_fetch_(topk_ids, cache, promote=True, max_promote=2, decay=0.99, hysteresis=1.05)
-    # Pass `cache.item_to_slot` (or `slots`) to `moe_ffn` over views of `dev_slab`.
-    cache_rebalance_(cache, max_swaps=2, hysteresis=1.05)
-```
+    # Pre-allocated GPU buffers (disjoint slices of one control tensor allow 1 tiny D2H copy).
+    ctrl = torch.empty((1 + 16,), dtype=torch.int32, device=device)
+    dst_slots = torch.empty((16,), dtype=torch.int32, device=device)
 
-### MoE wave streaming & ping-pong overlap (`cache_plan_waves_` + `cache_stage_wave_`)
-
-For prefill (`M > 1`) or tight-VRAM decode/MTP where misses stream 1-way through transient
-scratch without swapping exclusive resident slots, run Wave 0 over `cache.item_to_slot` and
-accumulate remaining waves through `cache_stage_wave_`:
-
-```python
-from piper_kernels.cache import cache_plan_waves_, cache_stage_wave_
-from piper_kernels.ops import moe_ffn, prepare_input
-
-with torch.inference_mode():
-    prepared = prepare_input(hidden_states, gate_up_weight)
-    plan = cache_plan_waves_(topk_ids, cache, update_stats=True, decay=0.99)
-
-    # Wave 0: all currently resident experts
-    moe_ffn(
-        prepared,
-        gate_up_weight,
-        down_weight,
+    # Decode: plan on GPU (bounds-checked per-layer subrange), stage misses on host, scatter to VRAM.
+    plan = cache_plan_fetch_(
         topk_ids,
-        topk_weights,
-        expert_to_slot=cache.item_to_slot,
-        out=out,
-        accumulate=False,
+        directory,
+        item_offset=layer_idx * 128,
+        item_count=128,
+        max_promote=2,
+        out_num_misses=ctrl[:1],
+        out_miss_items=ctrl[1:],
+        out_dst_slots=dst_slots,
+    )
+    # Caller copies `ctrl` D2H async, stages chunk into pinned `staging_slabs`, then scatters:
+    cache_scatter_slabs_(
+        staging_slabs,
+        dev_slabs,
+        num_items=plan.num_misses,
+        dst_offsets=dev_offsets,
+        item_ids=plan.miss_items,
+        item_bytes=item_bytes,
+        dst_slots=plan.dst_slots,
+        slice_start=0,
+        slice_len=chunk_slots,
     )
 
-    # Waves 1..W: stream remaining active misses in batches of `cache.num_scratch`
-    num_waves = (int(plan.num_misses.item()) + cache.num_scratch - 1) // cache.num_scratch
-    # (Or loop a fixed `ceil(cache.num_host_slots / cache.num_scratch)` for zero-sync graphs.)
-    wave_map = torch.empty_like(cache.item_to_slot)
-    for w in range(num_waves):
-        cache_stage_wave_(plan, cache, w, out=wave_map)
-        moe_ffn(
-            prepared,
-            gate_up_weight,
-            down_weight,
-            topk_ids,
-            topk_weights,
-            expert_to_slot=wave_map,
-            out=out,
-            accumulate=True,
-        )
+    # Prefill waves: plan misses, build wave map once per wave, scatter chunks into scratch.
+    wave_plan = cache_plan_waves_(
+        topk_ids,
+        directory,
+        item_offset=layer_idx * 128,
+        item_count=128,
+        out_num_misses=ctrl[:1],
+        out_miss_items=ctrl[1:],
+    )
+    wave_map = cache_build_wave_map_(wave_plan, directory, wave=0, double_buffer=True)
+    cache_scatter_slabs_(
+        staging_slabs,
+        dev_slabs,
+        num_items=wave_plan.num_misses,
+        dst_offsets=dev_offsets,
+        item_ids=wave_plan.miss_items,
+        item_bytes=item_bytes,
+        dst_slots=None,
+        dst_slot_start=directory.num_resident,
+        slice_start=0,
+        slice_len=chunk_slots,
+    )
+
+# Step-boundary rebalance: caller transfers hot items to victim VRAM slots, then commits atomically.
+directory.commit_resident_(promoted_items, victim_slots)
 ```
 
-Pass `double_buffer=True` (requires even `cache.num_scratch >= 2`) to alternate between
-scratch halves `[0..H)` and `[H..2H)` (`H = cache.num_scratch // 2`, `base = (wave & 1) * H`)
-and overlap `moe_ffn` on a compute stream with `cache_stage_wave_` on a copy stream using two
-alternating `out=` buffers (`wave_maps[w & 1]`). Because `cache_plan_waves_` unconditionally
-clears any stale persistent scratch mappings (e.g., left by `cache_fetch_`) in-kernel before
-scanning and wave staging never registers new entries into `cache.item_to_slot`, Wave 0 stays
-strictly resident-only and `cache.item_to_slot` remains read-only so Wave 0 can overlap safely
-with staging wave `0` across both eager calls and CUDA/HIP Graph replays. Wait on the prior
-compute wave on the copy stream before reusing the same half on wave `w + 2`.
+Pass `double_buffer=True` to `cache_build_wave_map_` (requires even `directory.num_scratch >= 2`)
+to alternate between scratch halves `[0..H)` and `[H..2H)` (`H = directory.num_scratch // 2`,
+`base = (wave & 1) * H`) and overlap `moe_ffn` on a compute stream with staging/scattering the
+next wave on a copy stream using two alternating `out=` buffers (`wave_maps[w & 1]`). Because
+`cache_plan_waves_` unconditionally clears stale persistent scratch mappings in-kernel before
+scanning and `cache_build_wave_map_` never mutates `directory.item_to_slot`, Wave 0 stays
+strictly resident-only and race-free across eager calls and CUDA/HIP Graph replays.
 
-### Paged / sparse KV cache (`inclusive` + `s3_fifo` + `cache_put_`)
+### Paged / sparse KV cache (`SlotCache` + `s3_fifo` + `cache_put_`)
 
 ```python
 import torch
@@ -143,7 +157,6 @@ kv_cache = SlotCache.empty(
     num_items=65536,
     num_resident=4096,
     num_scratch=64,
-    mode="inclusive",
     policy="s3_fifo",
 )
 
@@ -158,46 +171,49 @@ with torch.inference_mode():
 
 ## Layout, validation, and graph contracts
 
-- **Multi-slab, 1-D byte arenas & mixed-bitrate tiers:** `SlotCache` accepts `1..N`
-  `TieredSlab`s driven by a single directory decision (fused into 1 UVA kernel launch per
-  group of up to 3 slabs, with SM100+ PDL overlap). Each slab side can be a 2-D `uint8`
-  tensor (`[num_slots, slot_bytes]`, contiguous or 4-byte-aligned row stride) or a
-  contiguous 1-D `uint8` arena indexed by a static `int64` GPU `offsets` tensor with
-  explicit 4-byte-aligned `slot_bytes` (supporting mixed-bitrate `ConvRotTrellisTensor`
-  bitstreams). For `policy="ewma"`, a single `SlotCache` may partition resident and host
-  slots across multiple bitrate tiers via `tier_resident_counts` and `tier_host_counts`
-  while sharing one inclusive scratch pool at the end; slabs whose byte width varies by
-  tier pass `tier_slot_bytes=(b0, b1, ...)` so exclusive swaps stay strictly within each
-  expert's home tier and transfers copy only that tier's exact payload bytes.
-- **Shared multi-tier tables:** Multiple `SlotCache` handles may share one caller-owned
-  `item_to_slot` tensor across disjoint `[slot_base, slot_base + num_resident +
-  num_scratch)` ranges (`slot_base + num_resident + num_scratch - 1 <= 2**31 - 1`). Each
-  cache only scores, pins, and mutates items owned by its tier.
-- **Invalid/sentinel IDs & active pinning:** `requested_ids` and `item_ids` accept `int32`
-  or `int64` GPU tensors of any shape. Entries `< 0` or `>= num_items` (checked in 64-bit
-  before narrowing) are GPU-side no-ops returning `-1`. All active hits in a step are
-  pinned against eviction during that step; unpromoted misses spill into `num_scratch`
-  slots. For `policy="ewma"`, `cache_fetch_` keeps scratch slots as a persistent inclusive
-  EWMA cache across `cache_fetch_` and `cache_rebalance_` (delivering zero-PCIe hits on
-  bursty repeats while keeping the backing copy in pinned host RAM), whereas wave streaming
-  treats scratch as transient (`cache_plan_waves_` unconditionally clears stale persistent
-  scratch mappings in-kernel before scanning so Wave 0 is strictly resident-only, and
-  `cache_stage_wave_` exposes wave slots solely through `wave_to_slot` without writing new
-  entries into `cache.item_to_slot`); for
-  `policy="s3_fifo"`, `Small` already provides cross-step caching and scratch slots are
-  transient (cleared at the start of the next call).
-- **Write-through coherence (`cache_put_`):** `sources` must contain one 2-D GPU `uint8`
-  tensor `[item_ids.numel(), slot_bytes]` per slab (disjoint from cache storage). Duplicate
-  valid IDs within a single call use last-write-wins with zero write races. When
-  `admit=False`, already-resident items still update in VRAM alongside pinned host RAM so
-  VRAM never goes stale.
-- **Lifecycle resets:** `cache.clear_scratch_()` clears only scratch slot mappings while
-  preserving resident slots and policy scores (enabling sequential cross-layer sharing of a
-  single global bitstream scratch arena). `cache.reset_scores_()` clears policy metadata
-  (EWMA scores/hits or S3-FIFO frequencies/ghost) while preserving current residency.
-  `cache.reset_()` additionally clears scratch mappings and, in `inclusive` mode, resets
-  resident mappings and S3-FIFO queues.
-- **Safety:** Every op validates dtypes, devices, alignment, pinning, non-aliasing, and
-  target support before mutating caller-owned storage, rejects autograd and
-  negated/conjugated views, and contains zero host readbacks or synchronizations on
-  inference paths.
+- **Host-less `SlotDirectory` contracts:**
+  - `SlotDirectory` owns pure GPU metadata (zero byte slabs) and supports optional multi-tier
+    resident partitions via `tier_resident_counts` + `item_tier: int32[num_items]` (`0..T-1` for
+    evictable tiers, `-1` for unowned or resident-only items excluded from eviction and miss
+    planning).
+  - `cache_plan_fetch_` and `cache_plan_waves_` accept bounds-checked local-to-global ID windows
+    `(item_offset, item_count)` (out-of-range positive IDs `>= item_count` map to `-1` and never
+    touch neighboring partitions) and caller-owned GPU output buffers (`out_miss_items`,
+    `out_dst_slots`, `out_num_misses`), allowing disjoint slices of a single packed control tensor
+    (`ctrl[:1]` + `ctrl[1:]`). When running under `torch.inference_mode()`, allocate any packed
+    control buffer inside `torch.inference_mode()` (or pass separate tensors) so slice views
+    remain mutable.
+  - `cache_plan_fetch_` preserves active scratch hits in-place without emitting them into
+    `miss_items`, and writes directory-local `dst_slots` in `[0, num_resident + num_scratch)`
+    (ready to pass directly to `cache_scatter_slabs_`).
+  - `directory.commit_resident_(items, resident_slots)` atomically updates resident placements,
+    evicts replaced occupants, clears promoted scratch or moved resident entries, and lowers
+    `empty_cursor` without host readbacks.
+- **Predicated multi-slab scatter (`cache_scatter_slabs_`):**
+  - Pure pinned-host → GPU byte transport over `[slice_start, slice_start + slice_len)` with zero
+    directory or wave-map side effects; fuses up to 3 slabs per Triton launch and caps the grid to
+    the vendor-tuned `scatter_max_grid` (16 CTAs by default) to saturate PCIe without hogging SMs.
+  - Supports 2-D `uint8` slabs (4-byte-aligned width/stride) and contiguous 1-D `uint8` arenas
+    with static `int64` GPU `dst_offsets`, indexed (`dst_slots`) or contiguous (`dst_slot_start`)
+    destination placement, and optional per-item `item_bytes[k]` (copying exact byte lengths,
+    including non-4-byte-aligned tails, without touching trailing padding or guard bytes).
+  - Exits immediately with zero PCIe reads and zero VRAM writes when `slice_start >= num_items[0]`.
+- **Inclusive `SlotCache` multi-slab & 1-D byte arenas:**
+  - `SlotCache` accepts `1..N` `TieredSlab`s driven by one S3-FIFO directory decision (fused into
+    1 H2D UVA launch per group of up to 3 slabs, with SM100+ PDL overlap). Each slab side can be a
+    2-D `uint8` tensor (`[num_slots, slot_bytes]`, contiguous or 4-byte-aligned row stride) or a
+    contiguous 1-D `uint8` arena indexed by a static `int64` GPU `offsets` tensor with explicit
+    4-byte-aligned `slot_bytes`.
+  - Multiple `SlotCache` or `SlotDirectory` handles may share one caller-owned `item_to_slot`
+    tensor across disjoint `[slot_base, slot_base + num_resident + num_scratch)` ranges
+    (`slot_base + num_resident + num_scratch - 1 <= 2**31 - 1`).
+  - `cache_put_` accepts one 2-D GPU `uint8` source `[item_ids.numel(), slot_bytes]` per slab
+    (disjoint from cache storage). Duplicate valid IDs within one call use last-write-wins with
+    zero write races; when `admit=False`, already-resident items still update in VRAM alongside
+    pinned host RAM so VRAM never goes stale.
+- **Invalid/sentinel IDs & lifecycle resets:**
+  - `requested_ids` and `item_ids` accept `int32` or `int64` GPU tensors of any shape. Entries
+    `< 0` or out of bounds (checked in 64-bit before narrowing) are GPU-side no-ops returning `-1`.
+  - `clear_scratch_()` clears only scratch mappings while preserving resident slots and policy
+    scores; `reset_scores_()` resets policy metadata while keeping residency intact; `reset_()`
+    additionally clears scratch and resident mappings (and resets S3-FIFO rings / EWMA cursor).

@@ -5,6 +5,26 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ## [Unreleased]
 
+### Added
+
+- `piper_kernels.cache`: added pure host-less `SlotDirectory` (`policy="ewma"`, with
+  `SlotDirectorySpecs`, `slot_directory_storage_specs`, optional multi-tier `item_tier` /
+  `tier_resident_counts`, read-only `ewma` / `slot_to_item` accessors, and zero-readback
+  `commit_resident_()`), GPU-only directory planners (`cache_plan_fetch_` returning `FetchPlan`,
+  `cache_plan_waves_` with bounds-checked `(item_offset, item_count)` and caller-owned output
+  buffers, and single-CTA `cache_build_wave_map_`), and pure predicated pinned-host → VRAM
+  scatter `cache_scatter_slabs_` with optional per-item `item_bytes` and vendor-tuned bounded CTA
+  grid caps (`scatter_max_grid`) for 4-tier `HostStore` offload (#739).
+
+### Removed
+
+- `piper_kernels.cache`: removed the superseded pinned-host EWMA `SlotCache` and exclusive
+  full-duplex UVA swap paths (`CacheMode`, `cache_rebalance_`, `cache_stage_wave_`,
+  `SlotCache(..., mode=..., tier_resident_counts=..., tier_host_counts=...)`,
+  `TieredSlab.tier_slot_bytes`, and `waves` tuning stage). `SlotCache` is now strictly an
+  inclusive S3-FIFO write-through UVA cache (`cache_fetch_` / `cache_put_`), while EWMA weight
+  offload lives cleanly on `SlotDirectory` + `cache_scatter_slabs_` (#739).
+
 ## [0.10.0rc8] - 2026-12-14
 
 Eighth release candidate for `0.10.0` adding zero-payload-I/O 3-D quantized slot stacking and

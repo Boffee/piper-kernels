@@ -1,4 +1,4 @@
-"""AMD RDNA4 tuning schema, invariants, and JSON loader for ``SlotCache``."""
+"""AMD RDNA4 tuning schema, invariants, and JSON loader for ``cache``."""
 
 from __future__ import annotations
 
@@ -13,33 +13,29 @@ from .._tuning import (
     EwmaConfig,
     S3FifoConfig,
     TransferConfig,
-    WavesConfig,
     validate_ewma_config,
     validate_s3_fifo_config,
     validate_transfer_config,
-    validate_waves_config,
 )
 
 
 @dataclass(frozen=True, slots=True)
 class AmdArchTuning:
-    """Complete per-GPU AMD RDNA4 tuning table for ``SlotCache``."""
+    """Complete per-GPU AMD RDNA4 tuning table for ``SlotCache`` and ``SlotDirectory``."""
 
     ewma: EwmaConfig
     s3_fifo: S3FifoConfig
     transfer: TransferConfig
-    waves: WavesConfig
 
 
 def validate_tuning(tuning: AmdArchTuning, *, arch: str | None = None) -> None:
-    """Validate physical and ABI invariants for an AMD RDNA4 ``SlotCache`` table."""
+    """Validate physical and ABI invariants for an AMD RDNA4 cache table."""
     if arch is not None and arch not in SUPPORTED_AMD_ARCHITECTURES:
         raise ValueError(f"Unsupported AMD architecture {arch!r}")
     label = arch or "amd"
     validate_ewma_config(tuning.ewma, label=f"{label}.ewma")
     validate_s3_fifo_config(tuning.s3_fifo, label=f"{label}.s3_fifo")
     validate_transfer_config(tuning.transfer, label=f"{label}.transfer")
-    validate_waves_config(tuning.waves, label=f"{label}.waves")
 
 
 TUNING_DATA_PATH = Path(__file__).with_name("tuning.json")
@@ -60,7 +56,6 @@ __all__ = [
     "EwmaConfig",
     "S3FifoConfig",
     "TransferConfig",
-    "WavesConfig",
     "resolve_arch_tuning",
     "validate_tuning",
 ]

@@ -1,4 +1,4 @@
-"""Pure-CPU tuning schema, validation, and 1-shot backend planner tests for ``SlotCache``."""
+"""Pure-CPU tuning schema, validation, and 1-shot backend planner tests for ``cache``."""
 
 from __future__ import annotations
 
@@ -44,7 +44,6 @@ def test_production_plan_parity_across_all_seven_canonical_gpus() -> None:
             assert nv_backend.BACKEND.plan_ewma(target, inp) == plan.ewma
             assert nv_backend.BACKEND.plan_s3_fifo(target, inp) == plan.s3_fifo
             assert nv_backend.BACKEND.plan_transfer(target, inp) == plan.transfer
-            assert nv_backend.BACKEND.plan_waves(target, inp) == plan.waves
             assert plan.use_pdl is exp_pdl
             assert (
                 plan.ewma.fetch_block_q,
@@ -52,27 +51,16 @@ def test_production_plan_parity_across_all_seven_canonical_gpus() -> None:
                 plan.ewma.fetch_multi_tile,
                 plan.ewma.fetch_num_warps,
                 plan.ewma.fetch_cache_modifier,
-                plan.ewma.rebalance_block,
-                plan.ewma.rebalance_num_warps,
-                plan.ewma.rebalance_cache_modifier,
-                plan.ewma.use_pdl,
-            ) == (exp_bq, exp_bscan, exp_mt, exp_warps, "", 512, 8, "", exp_pdl)
+                plan.ewma.wave_map_block,
+                plan.ewma.wave_map_num_warps,
+                plan.ewma.wave_map_cache_modifier,
+            ) == (exp_bq, exp_bscan, exp_mt, exp_warps, "", 512, 1, "")
             assert (
                 plan.s3_fifo.block_w,
                 plan.s3_fifo.num_warps,
                 plan.s3_fifo.cache_modifier,
                 plan.s3_fifo.use_pdl,
             ) == (512, 8, "", exp_pdl)
-            assert (
-                plan.waves.plan_block_q,
-                plan.waves.plan_block_scan,
-                plan.waves.plan_multi_tile,
-                plan.waves.plan_num_warps,
-                plan.waves.plan_cache_modifier,
-                plan.waves.stage_block,
-                plan.waves.stage_num_warps,
-                plan.waves.stage_cache_modifier,
-            ) == (exp_bq, exp_bscan, exp_mt, exp_warps, "", 512, 1, "")
 
         # Zero copies disables PDL even when arch.use_pdl and inputs.use_pdl are True.
         zero_copy_plan = nv_backend.BACKEND.plan(
@@ -80,11 +68,9 @@ def test_production_plan_parity_across_all_seven_canonical_gpus() -> None:
             SlotCacheInputs(num_requested=16, max_copies=0, max_slot_bytes=4096, use_pdl=True),
         )
         assert zero_copy_plan.use_pdl is exp_pdl
-        assert not zero_copy_plan.ewma.use_pdl
         assert not zero_copy_plan.s3_fifo.use_pdl
         assert not zero_copy_plan.transfer.use_pdl
 
-        # Transfer geometry matches legacy select_transfer_geometry across all byte regimes.
         for slot_bytes, exp_bw, exp_tiles, exp_warps in (
             (128, 64, 1, 4),
             (256, 64, 1, 4),
@@ -99,11 +85,19 @@ def test_production_plan_parity_across_all_seven_canonical_gpus() -> None:
                 target,
                 SlotCacheInputs(max_copies=4, max_slot_bytes=slot_bytes, use_pdl=True),
             ).transfer
-            assert (tr.block_words, tr.tiles_per_item, tr.num_warps, tr.max_grid, tr.use_pdl) == (
+            assert (
+                tr.block_words,
+                tr.tiles_per_item,
+                tr.num_warps,
+                tr.max_grid,
+                tr.scatter_max_grid,
+                tr.use_pdl,
+            ) == (
                 exp_bw,
                 exp_tiles,
                 exp_warps,
                 512,
+                16,
                 exp_pdl,
             )
 
@@ -116,23 +110,18 @@ def test_production_plan_parity_across_all_seven_canonical_gpus() -> None:
         assert amd_backend.BACKEND.plan_ewma(target, amd_small_in) == small.ewma
         assert amd_backend.BACKEND.plan_s3_fifo(target, amd_small_in) == small.s3_fifo
         assert amd_backend.BACKEND.plan_transfer(target, amd_small_in) == small.transfer
-        assert amd_backend.BACKEND.plan_waves(target, amd_small_in) == small.waves
         large = amd_backend.BACKEND.plan(
             target,
             SlotCacheInputs(num_requested=256, max_copies=8, max_slot_bytes=65536, use_pdl=True),
         )
         assert not small.use_pdl
-        assert not small.ewma.use_pdl
         assert not small.s3_fifo.use_pdl
         assert not small.transfer.use_pdl
-        # Single-warp small query omits .cg; multi-warp rebalance/s3_fifo/large query emit .cg.
         assert small.ewma.fetch_cache_modifier == ""
-        assert small.ewma.rebalance_cache_modifier == ".cg"
+        assert small.ewma.wave_map_cache_modifier == ""
         assert small.s3_fifo.cache_modifier == ".cg"
-        assert small.waves.plan_cache_modifier == ""
-        assert small.waves.stage_cache_modifier == ""
         assert large.ewma.fetch_cache_modifier == ".cg"
-        assert large.waves.plan_cache_modifier == ".cg"
+        assert large.transfer.scatter_max_grid == 16
         transfer_key = (
             large.transfer.block_words,
             large.transfer.tiles_per_item,
@@ -149,10 +138,11 @@ def test_make_backend_overrides_produce_distinct_plans() -> None:
         replace(
             nv_base,
             use_pdl=False,
-            ewma=replace(nv_base.ewma, small_block_scan=128, large_warps=8, rebalance_block=256),
+            ewma=replace(nv_base.ewma, small_block_scan=128, large_block_scan=256, large_warps=8),
             s3_fifo=replace(nv_base.s3_fifo, block_w=256, num_warps=4),
-            transfer=replace(nv_base.transfer, large_block_words=2048, max_grid=256),
-            waves=replace(nv_base.waves, stage_block=256, stage_warps=2),
+            transfer=replace(
+                nv_base.transfer, large_block_words=2048, max_grid=256, scatter_max_grid=8
+            ),
         )
     )
     inp_small = SlotCacheInputs(num_requested=16, max_copies=8, max_slot_bytes=65536, use_pdl=True)
@@ -161,9 +151,8 @@ def test_make_backend_overrides_produce_distinct_plans() -> None:
     nv_large = nv_override.plan(sm120, inp_large)
     assert nv_small != nv_backend.BACKEND.plan(sm120, inp_small)
     assert nv_large != nv_backend.BACKEND.plan(sm120, inp_large)
-    # Wave query-scan planning reuses EWMA scan knobs.
-    assert nv_small.waves.plan_block_scan == 128
-    assert nv_large.waves.plan_num_warps == 8
+    assert nv_small.ewma.wave_map_block == 256
+    assert nv_large.transfer.scatter_max_grid == 8
 
     gfx1201 = AcceleratorTarget("hip", "gfx1201")
     amd_base = amd_tuning.ARCH_TUNINGS["gfx1201"]
@@ -173,15 +162,12 @@ def test_make_backend_overrides_produce_distinct_plans() -> None:
             ewma=replace(amd_base.ewma, small_warps=2),
             s3_fifo=replace(amd_base.s3_fifo, num_warps=4),
             transfer=replace(amd_base.transfer, small_warps=2, max_grid=1024),
-            waves=replace(amd_base.waves, stage_warps=2),
         )
     )
     overridden = amd_override.plan(gfx1201, inp_small)
     assert overridden != amd_backend.BACKEND.plan(gfx1201, inp_small)
-    # Multi-warp AMD override enables .cg coherence (including plan_waves via ewma.small_warps).
     assert overridden.ewma.fetch_cache_modifier == ".cg"
-    assert overridden.waves.plan_cache_modifier == ".cg"
-    assert overridden.waves.stage_cache_modifier == ".cg"
+    assert overridden.ewma.wave_map_cache_modifier == ".cg"
 
 
 def test_validate_tuning_rejects_invalid_configs_and_unsupported_targets() -> None:
@@ -200,9 +186,9 @@ def test_validate_tuning_rejects_invalid_configs_and_unsupported_targets() -> No
             replace(nv_base, ewma=replace(nv_base.ewma, small_warps=True)),  # type: ignore[arg-type]
             arch="sm80",
         )
-    with pytest.raises(ValueError, match="rebalance_block"):
+    with pytest.raises(ValueError, match="large_block_scan"):
         nv_tuning.validate_tuning(
-            replace(nv_base, ewma=replace(nv_base.ewma, rebalance_block=48)),
+            replace(nv_base, ewma=replace(nv_base.ewma, large_block_scan=48)),
             arch="sm80",
         )
     with pytest.raises(ValueError, match="block_w"):
@@ -220,9 +206,19 @@ def test_validate_tuning_rejects_invalid_configs_and_unsupported_targets() -> No
             replace(nv_base, transfer=replace(nv_base.transfer, max_grid=True)),  # type: ignore[arg-type]
             arch="sm80",
         )
-    with pytest.raises(ValueError, match="stage_warps"):
+    with pytest.raises(ValueError, match="scatter_max_grid"):
         nv_tuning.validate_tuning(
-            replace(nv_base, waves=replace(nv_base.waves, stage_warps=3)),
+            replace(nv_base, transfer=replace(nv_base.transfer, scatter_max_grid=0)),
+            arch="sm80",
+        )
+    with pytest.raises(ValueError, match="scatter_max_grid"):
+        nv_tuning.validate_tuning(
+            replace(nv_base, transfer=replace(nv_base.transfer, scatter_max_grid=128)),
+            arch="sm80",
+        )
+    with pytest.raises(ValueError, match="scatter_max_grid"):
+        nv_tuning.validate_tuning(
+            replace(nv_base, transfer=replace(nv_base.transfer, scatter_max_grid=True)),  # type: ignore[arg-type]
             arch="sm80",
         )
 
@@ -235,7 +231,7 @@ def test_validate_tuning_rejects_invalid_configs_and_unsupported_targets() -> No
         )
 
     inp = SlotCacheInputs(num_requested=16, max_copies=4, max_slot_bytes=4096)
-    for method in ("plan", "plan_ewma", "plan_s3_fifo", "plan_transfer", "plan_waves"):
+    for method in ("plan", "plan_ewma", "plan_s3_fifo", "plan_transfer"):
         with pytest.raises(ValueError, match="no NVIDIA tuning"):
             getattr(nv_backend.BACKEND, method)(AcceleratorTarget("cuda", "sm75"), inp)
         with pytest.raises(ValueError, match="no AMD RDNA4 tuning"):

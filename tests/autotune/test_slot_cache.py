@@ -1,4 +1,4 @@
-"""CPU unit tests for Model C ``SlotCache`` autotune stages, coverage, and candidate harnesses."""
+"""CPU unit tests for Model C cache autotune stages, coverage, and candidate harnesses."""
 
 from __future__ import annotations
 
@@ -22,87 +22,73 @@ from scripts.autotune.slot_cache import nvidia as nv_cache_stages
 from ._helpers import assert_stage_distinguishes_all_candidates, make_fake_triton_spills
 
 
-def _install_plan_capture(
-    monkeypatch: pytest.MonkeyPatch,
-) -> list[Any]:
+def _install_plan_capture(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
     captured: list[Any] = []
 
-    def _cap_ewma_fetch(
+    def _cap_dir_fetch(
         *,
         requested_ids_flat: torch.Tensor,
         max_promote: int,
         scratch_items: torch.Tensor,
-        use_pdl: bool = False,
         target: AcceleratorTarget,
         backend: Any,
         **_kwargs: Any,
-    ) -> tuple[
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor | None,
-        torch.Tensor | None,
-        torch.Tensor,
-        torch.Tensor,
-        int,
-    ]:
+    ) -> torch.Tensor:
         num_req = int(requested_ids_flat.shape[0])
         max_copies = min(num_req, max_promote + int(scratch_items.shape[0]))
         plan = backend.plan_ewma(
-            target,
-            SlotCacheInputs(num_requested=num_req, max_copies=max_copies, use_pdl=use_pdl),
+            target, SlotCacheInputs(num_requested=num_req, max_copies=max_copies)
         )
         captured.append(
             (
-                "ewma_fetch",
+                "dir_fetch",
                 plan.fetch_block_q,
                 plan.fetch_block_scan,
                 plan.fetch_multi_tile,
                 plan.fetch_num_warps,
                 plan.fetch_cache_modifier,
-                plan.use_pdl,
             )
         )
-        n = max(1, max_copies)
-        z = torch.zeros((n,), dtype=torch.int32)
-        return (
-            z,
-            z,
-            None,
-            None,
-            torch.ones((1,), dtype=torch.int32),
-            torch.zeros((num_req,), dtype=torch.int32),
-            max_copies,
-        )
+        return torch.zeros((num_req,), dtype=torch.int32)
 
-    def _cap_ewma_rebalance(
+    def _cap_dir_waves(
         *,
-        slot_to_item: torch.Tensor,
-        max_swaps: int,
-        use_pdl: bool = False,
+        requested_ids_flat: torch.Tensor,
         target: AcceleratorTarget,
         backend: Any,
         **_kwargs: Any,
-    ) -> tuple[
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor | None,
-        torch.Tensor | None,
-        torch.Tensor,
-        int,
-    ]:
-        eff = min(int(slot_to_item.shape[0]), max_swaps)
-        plan = backend.plan_ewma(target, SlotCacheInputs(max_copies=eff, use_pdl=use_pdl))
+    ) -> None:
+        num_req = int(requested_ids_flat.shape[0])
+        plan = backend.plan_ewma(target, SlotCacheInputs(num_requested=num_req))
         captured.append(
             (
-                "ewma_rebalance",
-                plan.rebalance_block,
-                plan.rebalance_num_warps,
-                plan.rebalance_cache_modifier,
-                plan.use_pdl,
+                "dir_waves",
+                plan.fetch_block_q,
+                plan.fetch_block_scan,
+                plan.fetch_multi_tile,
+                plan.fetch_num_warps,
+                plan.fetch_cache_modifier,
             )
         )
-        z = torch.zeros((max(1, eff),), dtype=torch.int32)
-        return z, z, None, None, torch.ones((1,), dtype=torch.int32), eff
+
+    def _cap_build_wave_map(
+        *,
+        num_scratch: int,
+        double_buffer: bool = False,
+        target: AcceleratorTarget,
+        backend: Any,
+        **_kwargs: Any,
+    ) -> None:
+        buf_size = num_scratch // 2 if double_buffer else num_scratch
+        plan = backend.plan_ewma(target, SlotCacheInputs(max_copies=buf_size))
+        captured.append(
+            (
+                "build_wave_map",
+                plan.wave_map_block,
+                plan.wave_map_num_warps,
+                plan.wave_map_cache_modifier,
+            )
+        )
 
     def _cap_s3_fetch(
         *,
@@ -113,7 +99,7 @@ def _install_plan_capture(
         target: AcceleratorTarget,
         backend: Any,
         **_kwargs: Any,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int]:
         num_req = int(requested_ids_flat.shape[0])
         max_copies = min(num_req, max_promote + int(scratch_items.shape[0]))
         plan = backend.plan_s3_fifo(
@@ -125,7 +111,6 @@ def _install_plan_capture(
         return (
             z,
             z,
-            torch.zeros((max(1, max_copies),), dtype=torch.uint8),
             torch.ones((1,), dtype=torch.int32),
             torch.zeros((num_req,), dtype=torch.int32),
             max_copies,
@@ -154,19 +139,6 @@ def _install_plan_capture(
             torch.zeros((num_put,), dtype=torch.int32),
             num_put,
         )
-
-    monkeypatch.setattr(cache_harness, "launch_ewma_fetch_plan", _cap_ewma_fetch)
-    monkeypatch.setattr(cache_harness, "launch_ewma_rebalance_plan", _cap_ewma_rebalance)
-    monkeypatch.setattr(cache_harness, "launch_s3_fifo_fetch_plan", _cap_s3_fetch)
-    monkeypatch.setattr(cache_harness, "launch_s3_fifo_put_plan", _cap_s3_put)
-    _install_transfer_and_waves_capture(monkeypatch, captured)
-    return captured
-
-
-def _install_transfer_and_waves_capture(
-    monkeypatch: pytest.MonkeyPatch,
-    captured: list[Any],
-) -> None:
 
     def _cap_transfer(
         slabs: Any,
@@ -201,53 +173,30 @@ def _install_transfer_and_waves_capture(
         grid_n = min(max_copies * plan.tiles_per_item, plan.max_grid)
         captured.append(("uva_put", plan.block_words, plan.num_warps, grid_n, plan.use_pdl))
 
-    def _cap_plan_waves(
+    def _cap_scatter(
+        slabs: Any,
         *,
-        requested_ids_flat: torch.Tensor,
+        slice_len: int,
         target: AcceleratorTarget,
         backend: Any,
         **_kwargs: Any,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        num_req = int(requested_ids_flat.shape[0])
-        plan = backend.plan_waves(target, SlotCacheInputs(num_requested=num_req))
-        captured.append(
-            (
-                "plan_waves",
-                plan.plan_block_q,
-                plan.plan_block_scan,
-                plan.plan_multi_tile,
-                plan.plan_num_warps,
-                plan.plan_cache_modifier,
-            )
+    ) -> None:
+        max_bytes = max(int(s.slot_bytes) for s in slabs)
+        plan = backend.plan_transfer(
+            target, SlotCacheInputs(max_copies=slice_len, max_slot_bytes=max_bytes)
         )
-        return torch.zeros((num_req,), dtype=torch.int32), torch.zeros((1,), dtype=torch.int32)
+        grid_n = min(slice_len * plan.tiles_per_item, plan.scatter_max_grid)
+        captured.append(("scatter", plan.block_words, plan.num_warps, grid_n))
 
-    def _cap_stage_wave(
-        *,
-        scratch_items: torch.Tensor,
-        double_buffer: bool = False,
-        target: AcceleratorTarget,
-        backend: Any,
-        **_kwargs: Any,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor, int]:
-        n_scr = int(scratch_items.shape[0])
-        buf_size = n_scr // 2 if double_buffer else n_scr
-        plan = backend.plan_waves(target, SlotCacheInputs(max_copies=buf_size))
-        captured.append(
-            (
-                "stage_wave",
-                plan.stage_block,
-                plan.stage_num_warps,
-                plan.stage_cache_modifier,
-            )
-        )
-        z = torch.zeros((max(1, buf_size),), dtype=torch.int32)
-        return z, z, None, torch.zeros((1,), dtype=torch.int32), buf_size
-
+    monkeypatch.setattr(cache_harness, "launch_directory_plan_fetch", _cap_dir_fetch)
+    monkeypatch.setattr(cache_harness, "launch_directory_plan_waves", _cap_dir_waves)
+    monkeypatch.setattr(cache_harness, "launch_build_wave_map", _cap_build_wave_map)
+    monkeypatch.setattr(cache_harness, "launch_s3_fifo_fetch_plan", _cap_s3_fetch)
+    monkeypatch.setattr(cache_harness, "launch_s3_fifo_put_plan", _cap_s3_put)
     monkeypatch.setattr(cache_harness, "launch_uva_transfer_slabs", _cap_transfer)
     monkeypatch.setattr(cache_harness, "launch_uva_put", _cap_put)
-    monkeypatch.setattr(cache_harness, "launch_plan_waves", _cap_plan_waves)
-    monkeypatch.setattr(cache_harness, "launch_stage_wave_plan", _cap_stage_wave)
+    monkeypatch.setattr(cache_harness, "launch_scatter_slabs", _cap_scatter)
+    return captured
 
 
 def test_slot_cache_autotune_stages_distinguish_all_candidates(
@@ -259,14 +208,12 @@ def test_slot_cache_autotune_stages_distinguish_all_candidates(
         nv_cache_stages.EWMA,
         nv_cache_stages.S3_FIFO,
         nv_cache_stages.TRANSFER,
-        nv_cache_stages.WAVES,
         nv_cache_stages.USE_PDL,
     )
     amd_stages = (
         amd_cache_stages.EWMA,
         amd_cache_stages.S3_FIFO,
         amd_cache_stages.TRANSFER,
-        amd_cache_stages.WAVES,
     )
     targets = (
         *[(AcceleratorTarget("cuda", arch), nv_stages) for arch in SUPPORTED_NVIDIA_ARCHITECTURES],
@@ -289,13 +236,11 @@ def test_slot_cache_spill_probes_invoke_expected_kernels(
     for target, stage_defn, expected_count in (
         (AcceleratorTarget("cuda", "sm120"), nv_cache_stages.EWMA, 3),
         (AcceleratorTarget("cuda", "sm120"), nv_cache_stages.S3_FIFO, 2),
-        (AcceleratorTarget("cuda", "sm120"), nv_cache_stages.TRANSFER, 2),
-        (AcceleratorTarget("cuda", "sm120"), nv_cache_stages.WAVES, 1),
-        (AcceleratorTarget("cuda", "sm120"), nv_cache_stages.USE_PDL, 3),
+        (AcceleratorTarget("cuda", "sm120"), nv_cache_stages.TRANSFER, 3),
+        (AcceleratorTarget("cuda", "sm120"), nv_cache_stages.USE_PDL, 2),
         (AcceleratorTarget("hip", "gfx1201"), amd_cache_stages.EWMA, 3),
         (AcceleratorTarget("hip", "gfx1201"), amd_cache_stages.S3_FIFO, 2),
-        (AcceleratorTarget("hip", "gfx1201"), amd_cache_stages.TRANSFER, 2),
-        (AcceleratorTarget("hip", "gfx1201"), amd_cache_stages.WAVES, 1),
+        (AcceleratorTarget("hip", "gfx1201"), amd_cache_stages.TRANSFER, 3),
     ):
         probed_kernels: list[tuple[str, bool, int]] = []
         monkeypatch.setattr(
@@ -389,7 +334,6 @@ def test_uva_put_harness_resets_and_verifies_host_and_device(
     assert torch.equal(ref_put[0], put_fix.src)
     assert torch.equal(ref_put[1], put_fix.src)
 
-    # Skipping or partially writing host, or skipping device, all fail exact parity.
     for write_device, host_rows in ((True, 0), (True, 2), (False, 4)):
         monkeypatch.setattr(
             cache_harness,

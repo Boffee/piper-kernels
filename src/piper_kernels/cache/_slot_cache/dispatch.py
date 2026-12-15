@@ -1,4 +1,4 @@
-"""Shared host orchestration, lazy vendor backend routing, and Triton launches for ``SlotCache``."""
+"""Shared host orchestration, lazy vendor backend routing, and Triton launches for ``cache``."""
 
 # Triton JITFunction grid launches pass constexprs and compiler kwargs dynamically.
 # pyright: reportArgumentType=false, reportCallIssue=false
@@ -15,6 +15,7 @@ from piper_kernels._triton.targets import AcceleratorTarget
 
 from . import kernels
 from .contracts import (
+    ScatterSlabOperands,
     SlotCacheBackend,
     SlotCacheInputs,
     SlotCachePlan,
@@ -59,235 +60,8 @@ def select_slot_cache_plan(
     *,
     backend: SlotCacheBackend | None = None,
 ) -> SlotCachePlan:
-    """Resolve the vendor ``SlotCache`` execution plan for ``target`` and ``inputs``."""
+    """Resolve the vendor cache execution plan for ``target`` and ``inputs``."""
     return _select_backend(target, backend).plan(target, inputs)
-
-
-def _alloc_copy_workspace(
-    dev: torch.device,
-    *,
-    max_copies: int,
-    multi_tier: bool,
-    is_exclusive: bool,
-    extra_i32: int = 0,
-) -> tuple[torch.Tensor, torch.Tensor | None, int]:
-    """Allocate packed int32 copy-plan workspace and optional uint8 swap flags."""
-    mc_len = _align16(max(1, max_copies))
-    n_mc_vecs = 3 if multi_tier else 2
-    ws = torch.empty((16 + n_mc_vecs * mc_len + extra_i32,), dtype=torch.int32, device=dev)
-    copy_is_swap = (
-        torch.empty((max(1, max_copies),), dtype=torch.uint8, device=dev) if is_exclusive else None
-    )
-    return ws, copy_is_swap, mc_len
-
-
-def _slice_copy_plan(
-    ws: torch.Tensor, *, max_copies: int, mc_len: int, multi_tier: bool
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor]:
-    """Slice ``(copy_host_ids, copy_dev_slots, copy_tier_ids, num_copies)`` from ``ws``."""
-    n_mc = max(1, max_copies)
-    copy_host_ids = ws[16 : 16 + n_mc]
-    copy_dev_slots = ws[16 + mc_len : 16 + mc_len + n_mc]
-    copy_tier_ids = ws[16 + 2 * mc_len : 16 + 2 * mc_len + n_mc] if multi_tier else None
-    return copy_host_ids, copy_dev_slots, copy_tier_ids, ws[:1]
-
-
-def launch_ewma_fetch_plan(  # noqa: PLR0913 - validated EWMA fetch launcher ABI
-    *,
-    requested_ids_flat: torch.Tensor,
-    item_to_slot: torch.Tensor,
-    item_to_host: torch.Tensor,
-    slot_to_item: torch.Tensor,
-    scratch_items: torch.Tensor,
-    ewma: torch.Tensor,
-    hit_count: torch.Tensor,
-    step: torch.Tensor,
-    ewma_state: torch.Tensor,
-    num_host_slots: int,
-    slot_base: int,
-    promote: bool,
-    max_promote: int,
-    decay: float,
-    hysteresis: float,
-    is_exclusive: bool,
-    tier_table: torch.Tensor | None = None,
-    use_pdl: bool = False,
-    target: AcceleratorTarget | None = None,
-    backend: SlotCacheBackend | None = None,
-) -> tuple[
-    torch.Tensor,
-    torch.Tensor,
-    torch.Tensor | None,
-    torch.Tensor | None,
-    torch.Tensor,
-    torch.Tensor,
-    int,
-]:
-    """Run fused 1-launch O(K) GPU EWMA fetch planner and return copy plan + ``out_slots``."""
-    dev = item_to_slot.device
-    num_items = int(item_to_slot.shape[0])
-    num_resident = int(slot_to_item.shape[0])
-    num_scratch = int(scratch_items.shape[0])
-    num_req = int(requested_ids_flat.shape[0])
-    multi_tier = tier_table is not None
-    num_tiers = int(tier_table.shape[1]) if tier_table is not None else 1
-
-    eff_max_promote = min(num_req, max_promote) if (promote and num_resident > 0) else 0
-    max_copies = min(num_req, eff_max_promote + num_scratch)
-
-    resolved_target = AcceleratorTarget.from_device(dev) if target is None else target
-    ewma_plan = _select_backend(resolved_target, backend).plan_ewma(
-        resolved_target,
-        SlotCacheInputs(num_requested=num_req, max_copies=max_copies, use_pdl=use_pdl),
-    )
-
-    ws, copy_is_swap, mc_len = _alloc_copy_workspace(
-        dev,
-        max_copies=max_copies,
-        multi_tier=multi_tier,
-        is_exclusive=is_exclusive,
-        extra_i32=max(1, num_req),
-    )
-    seen_miss = (
-        torch.zeros((max(1, num_items),), dtype=torch.uint8, device=dev)
-        if ewma_plan.fetch_multi_tile
-        else ws
-    )
-    out_slots = torch.empty((num_req,), dtype=torch.int32, device=dev)
-    pdl_opts: dict[str, object] = {"launch_pdl": True} if ewma_plan.use_pdl else {}
-
-    with device_context(dev):
-        kernels.slot_cache_ewma_fetch_kernel[(1,)](
-            requested_ids_flat,
-            item_to_slot,
-            item_to_host,
-            slot_to_item,
-            scratch_items,
-            ewma,
-            hit_count,
-            step,
-            ewma_state,
-            tier_table if tier_table is not None else ws,
-            seen_miss,
-            ws,
-            copy_is_swap if copy_is_swap is not None else ws,
-            out_slots,
-            num_req,
-            num_items,
-            num_resident,
-            num_scratch,
-            num_host_slots,
-            slot_base,
-            eff_max_promote,
-            float(decay),
-            float(hysteresis),
-            num_tiers,
-            mc_len,
-            do_decay=decay != 1.0,
-            promote=promote,
-            is_exclusive=is_exclusive,
-            multi_tier=multi_tier,
-            multi_tile=ewma_plan.fetch_multi_tile,
-            use_pdl=ewma_plan.use_pdl,
-            block_q=ewma_plan.fetch_block_q,
-            block_scan=ewma_plan.fetch_block_scan,
-            cm=ewma_plan.fetch_cache_modifier,
-            num_warps=ewma_plan.fetch_num_warps,
-            **pdl_opts,
-        )
-
-    copy_host_ids, copy_dev_slots, copy_tier_ids, num_copies = _slice_copy_plan(
-        ws, max_copies=max_copies, mc_len=mc_len, multi_tier=multi_tier
-    )
-    return (
-        copy_host_ids,
-        copy_dev_slots,
-        copy_is_swap,
-        copy_tier_ids,
-        num_copies,
-        out_slots,
-        max_copies,
-    )
-
-
-def launch_ewma_rebalance_plan(  # noqa: PLR0913 - validated EWMA rebalance launcher ABI
-    *,
-    item_to_slot: torch.Tensor,
-    item_to_host: torch.Tensor,
-    slot_to_item: torch.Tensor,
-    scratch_items: torch.Tensor,
-    ewma: torch.Tensor,
-    num_host_slots: int,
-    slot_base: int,
-    max_swaps: int,
-    hysteresis: float,
-    is_exclusive: bool,
-    tier_table: torch.Tensor | None = None,
-    use_pdl: bool = False,
-    target: AcceleratorTarget | None = None,
-    backend: SlotCacheBackend | None = None,
-) -> tuple[
-    torch.Tensor,
-    torch.Tensor,
-    torch.Tensor | None,
-    torch.Tensor | None,
-    torch.Tensor,
-    int,
-]:
-    """Run fused 1-launch GPU EWMA rebalance planner and return copy plan + ``max_copies``."""
-    dev = item_to_slot.device
-    num_items = int(item_to_slot.shape[0])
-    num_resident = int(slot_to_item.shape[0])
-    num_scratch = int(scratch_items.shape[0])
-    eff_max_swaps = min(num_resident, max_swaps)
-    multi_tier = tier_table is not None
-    num_tiers = int(tier_table.shape[1]) if tier_table is not None else 1
-
-    resolved_target = AcceleratorTarget.from_device(dev) if target is None else target
-    ewma_plan = _select_backend(resolved_target, backend).plan_ewma(
-        resolved_target,
-        SlotCacheInputs(max_copies=eff_max_swaps, use_pdl=use_pdl),
-    )
-
-    ws, copy_is_swap, mc_len = _alloc_copy_workspace(
-        dev, max_copies=eff_max_swaps, multi_tier=multi_tier, is_exclusive=is_exclusive
-    )
-    touched_u8 = torch.empty((max(1, num_items + num_resident),), dtype=torch.uint8, device=dev)
-    pdl_opts: dict[str, object] = {"launch_pdl": True} if ewma_plan.use_pdl else {}
-
-    with device_context(dev):
-        kernels.slot_cache_ewma_rebalance_kernel[(1,)](
-            item_to_slot,
-            item_to_host,
-            slot_to_item,
-            scratch_items,
-            ewma,
-            tier_table if tier_table is not None else ws,
-            touched_u8,
-            ws,
-            copy_is_swap if copy_is_swap is not None else ws,
-            num_items,
-            num_resident,
-            num_scratch,
-            num_host_slots,
-            slot_base,
-            eff_max_swaps,
-            float(hysteresis),
-            num_tiers,
-            mc_len,
-            is_exclusive=is_exclusive,
-            multi_tier=multi_tier,
-            use_pdl=ewma_plan.use_pdl,
-            block=ewma_plan.rebalance_block,
-            cm=ewma_plan.rebalance_cache_modifier,
-            num_warps=ewma_plan.rebalance_num_warps,
-            **pdl_opts,
-        )
-
-    copy_host_ids, copy_dev_slots, copy_tier_ids, num_copies = _slice_copy_plan(
-        ws, max_copies=eff_max_swaps, mc_len=mc_len, multi_tier=multi_tier
-    )
-    return copy_host_ids, copy_dev_slots, copy_is_swap, copy_tier_ids, num_copies, eff_max_swaps
 
 
 def launch_s3_fifo_fetch_plan(  # noqa: PLR0913 - validated S3-FIFO fetch launcher ABI
@@ -305,11 +79,10 @@ def launch_s3_fifo_fetch_plan(  # noqa: PLR0913 - validated S3-FIFO fetch launch
     slot_base: int,
     promote: bool,
     max_promote: int,
-    is_exclusive: bool,
     use_pdl: bool = False,
     target: AcceleratorTarget | None = None,
     backend: SlotCacheBackend | None = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int]:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int]:
     """Run fused 1-launch GPU S3-FIFO fetch planner and return copy plan + ``out_slots``."""
     dev = item_to_slot.device
     num_items, num_resident = int(item_to_slot.shape[0]), int(slot_to_item.shape[0])
@@ -326,11 +99,6 @@ def launch_s3_fifo_fetch_plan(  # noqa: PLR0913 - validated S3-FIFO fetch launch
     mc_len, nr_len = _align16(max(1, max_copies)), _align16(max(1, num_req))
     work_stride = 4 * s3_plan.block_w
     ws = torch.empty((16 + 2 * mc_len + nr_len + work_stride,), dtype=torch.int32, device=dev)
-    copy_is_swap = (
-        torch.empty((max(1, max_copies),), dtype=torch.uint8, device=dev)
-        if is_exclusive
-        else s3_flags
-    )
     out_slots = torch.empty((num_req,), dtype=torch.int32, device=dev)
     pdl_opts: dict[str, object] = {"launch_pdl": True} if s3_plan.use_pdl else {}
 
@@ -346,7 +114,6 @@ def launch_s3_fifo_fetch_plan(  # noqa: PLR0913 - validated S3-FIFO fetch launch
             s3_flags,
             s3_stamp,
             ws,
-            copy_is_swap,
             out_slots,
             num_req,
             num_items,
@@ -358,7 +125,6 @@ def launch_s3_fifo_fetch_plan(  # noqa: PLR0913 - validated S3-FIFO fetch launch
             mc_len,
             nr_len,
             promote=promote,
-            is_exclusive=is_exclusive,
             cm=s3_plan.cache_modifier,
             use_pdl=s3_plan.use_pdl,
             block=s3_plan.block_w,
@@ -372,7 +138,6 @@ def launch_s3_fifo_fetch_plan(  # noqa: PLR0913 - validated S3-FIFO fetch launch
     return (
         ws[16 : 16 + n_mc],
         ws[16 + mc_len : 16 + mc_len + n_mc],
-        copy_is_swap,
         ws[:1],
         out_slots,
         max_copies,
@@ -455,87 +220,104 @@ def launch_s3_fifo_put_plan(  # noqa: PLR0913 - validated S3-FIFO put launcher A
     )
 
 
-def launch_uva_transfer_slabs(  # noqa: PLR0913 - validated multi-slab UVA transfer ABI
+def _pack_slab_group(
+    group: Sequence[UvaSlabOperands] | Sequence[ScatterSlabOperands],
+    *,
+    block_w: int,
+    fallback: torch.Tensor,
+) -> tuple[list[object], int, int]:
+    """Pack 1..3 slab descriptors into flat kernel args, ``total_tiles``, and ``slab_flags``."""
+    n_slabs = len(group)
+    slab_args: list[object] = []
+    total_tiles = 0
+    slab_flags = 0
+    for i in range(3):
+        active = i < n_slabs
+        s = group[i] if active else group[0]
+        s_bytes = int(s.slot_bytes)
+        s_words = s_bytes // 4
+        tiles_i = (s_words + block_w - 1) // block_w if active else 0
+        total_tiles += tiles_i
+        if isinstance(s, UvaSlabOperands):
+            src_t, dst_t, aux0, aux1 = s.host, s.device, s.host_offsets, s.device_offsets
+            width_arg, src_sw, dst_sw, bit_stride = (
+                s_words,
+                s.host_stride // 4,
+                s.dev_stride // 4,
+                2,
+            )
+        else:
+            src_t, dst_t, aux0, aux1 = s.src, s.dst, s.dst_offsets, s.item_bytes
+            width_arg, src_sw, dst_sw, bit_stride = (
+                s_bytes,
+                s.src_stride // 4,
+                s.dst_stride // 4,
+                3,
+            )
+        if active:
+            if aux0 is not None:
+                slab_flags |= 1 << (bit_stride * i)
+            if aux1 is not None:
+                slab_flags |= 1 << (bit_stride * i + 1)
+        slab_args.extend(
+            (
+                src_t,
+                dst_t,
+                aux0 if aux0 is not None else fallback,
+                aux1 if aux1 is not None else fallback,
+                width_arg,
+                src_sw,
+                dst_sw,
+            )
+        )
+        if i < 2:
+            slab_args.append(tiles_i)
+    return slab_args, total_tiles, slab_flags
+
+
+def launch_uva_transfer_slabs(
     slabs: Sequence[UvaSlabOperands],
     *,
     copy_host_ids: torch.Tensor,
     copy_dev_slots: torch.Tensor,
-    copy_is_swap: torch.Tensor | None,
     num_copies: torch.Tensor,
     max_copies: int,
-    allow_swap: bool,
-    copy_tier_ids: torch.Tensor | None = None,
     use_pdl: bool = False,
     target: AcceleratorTarget | None = None,
     backend: SlotCacheBackend | None = None,
 ) -> None:
-    """Launch fused UVA transfers across ``slabs`` (up to 3 slabs per kernel launch)."""
+    """Launch fused H2D UVA transfers across ``slabs`` (up to 3 slabs per kernel launch)."""
     if max_copies <= 0 or not slabs:
         return
     dev = slabs[0].device.device
     resolved_target = AcceleratorTarget.from_device(dev) if target is None else target
     be = _select_backend(resolved_target, backend)
-    eff_allow_swap = bool(allow_swap and copy_is_swap is not None)
-    swap_arg = copy_is_swap if copy_is_swap is not None else num_copies
-    tier_arg = copy_tier_ids if copy_tier_ids is not None else num_copies
 
     with device_context(dev):
         for start in range(0, len(slabs), 3):
             group = slabs[start : start + 3]
-            n_slabs = len(group)
-            group_max_bytes = max(int(s.slot_bytes) for s in group)
             transfer_plan = be.plan_transfer(
                 resolved_target,
                 SlotCacheInputs(
                     max_copies=max_copies,
-                    max_slot_bytes=group_max_bytes,
+                    max_slot_bytes=max(int(s.slot_bytes) for s in group),
                     use_pdl=bool(use_pdl and start == 0),
                 ),
             )
             block_w = transfer_plan.block_words
-            slab_args: list[object] = []
-            total_tiles = 0
-            slab_flags = 0
-            for i in range(3):
-                active = i < n_slabs
-                s = group[i] if active else group[0]
-                s_words = int(s.slot_bytes) // 4
-                tiles_i = (s_words + block_w - 1) // block_w if active else 0
-                total_tiles += tiles_i
-                if active:
-                    if s.host_offsets is not None:
-                        slab_flags |= 1 << (3 * i)
-                    if s.device_offsets is not None:
-                        slab_flags |= 1 << (3 * i + 1)
-                    if copy_tier_ids is not None and s.tier_bytes is not None:
-                        slab_flags |= 1 << (3 * i + 2)
-                slab_args.extend(
-                    (
-                        s.host,
-                        s.device,
-                        s.host_offsets if s.host_offsets is not None else num_copies,
-                        s.device_offsets if s.device_offsets is not None else num_copies,
-                        s.tier_bytes if s.tier_bytes is not None else num_copies,
-                        s_words,
-                        s.host_stride // 4,
-                        s.dev_stride // 4,
-                    )
-                )
-                if i < 2:
-                    slab_args.append(tiles_i)
+            slab_args, total_tiles, slab_flags = _pack_slab_group(
+                group, block_w=block_w, fallback=num_copies
+            )
             pdl_opts: dict[str, object] = {"launch_pdl": True} if transfer_plan.use_pdl else {}
             grid_n = min(max_copies * total_tiles, transfer_plan.max_grid)
             kernels.slot_cache_uva_transfer_u32_kernel[(grid_n,)](
                 *slab_args,
                 copy_host_ids,
                 copy_dev_slots,
-                swap_arg,
-                tier_arg,
                 num_copies,
                 total_tiles,
-                n_slabs=n_slabs,
+                n_slabs=len(group),
                 slab_flags=slab_flags,
-                allow_swap=eff_allow_swap,
                 block_w=block_w,
                 use_pdl=transfer_plan.use_pdl,
                 num_warps=transfer_plan.num_warps,
@@ -604,156 +386,287 @@ def launch_uva_put(  # noqa: PLR0913 - validated UVA write-through launcher ABI
         )
 
 
-def launch_plan_waves(  # noqa: PLR0913 - validated wave planner launcher ABI
+def launch_directory_plan_fetch(  # noqa: PLR0913 - validated host-less EWMA fetch launcher ABI
     *,
     requested_ids_flat: torch.Tensor,
     item_to_slot: torch.Tensor,
-    item_to_host: torch.Tensor,
+    slot_to_item: torch.Tensor,
     scratch_items: torch.Tensor,
     ewma: torch.Tensor,
-    hit_count: torch.Tensor,
-    step: torch.Tensor,
     ewma_state: torch.Tensor,
-    num_resident: int,
-    num_host_slots: int,
+    item_tier: torch.Tensor | None,
+    tier_ranges: torch.Tensor | None,
+    out_miss_items: torch.Tensor,
+    out_dst_slots: torch.Tensor,
+    out_num_misses: torch.Tensor,
     slot_base: int,
+    item_offset: int,
+    item_count: int,
+    promote: bool,
+    max_promote: int,
+    decay: float,
+    hysteresis: float,
+    target: AcceleratorTarget | None = None,
+    backend: SlotCacheBackend | None = None,
+) -> torch.Tensor:
+    """Run fused 1-launch O(K) host-less EWMA fetch planner and return flat ``out_slots``."""
+    dev = item_to_slot.device
+    num_items = int(item_to_slot.shape[0])
+    num_resident = int(slot_to_item.shape[0])
+    num_scratch = int(scratch_items.shape[0])
+    num_req = int(requested_ids_flat.shape[0])
+    max_plan = int(out_miss_items.shape[0])
+    has_item_tier = item_tier is not None
+    multi_tier = tier_ranges is not None and int(tier_ranges.shape[1]) > 1
+    num_tiers = int(tier_ranges.shape[1]) if tier_ranges is not None else 1
+
+    eff_max_promote = min(num_req, max_promote) if (promote and num_resident > 0) else 0
+    max_copies = min(num_req, eff_max_promote + num_scratch, item_count)
+
+    resolved_target = AcceleratorTarget.from_device(dev) if target is None else target
+    ewma_plan = _select_backend(resolved_target, backend).plan_ewma(
+        resolved_target,
+        SlotCacheInputs(num_requested=num_req, max_copies=max_copies),
+    )
+
+    miss_buf = torch.empty((max(1, min(num_req, item_count)),), dtype=torch.int32, device=dev)
+    seen_miss = (
+        torch.zeros((max(1, item_count),), dtype=torch.uint8, device=dev)
+        if ewma_plan.fetch_multi_tile
+        else miss_buf
+    )
+    out_slots = torch.empty((num_req,), dtype=torch.int32, device=dev)
+    fetch_num_warps = (
+        max(ewma_plan.fetch_num_warps, 8)
+        if ewma_plan.fetch_multi_tile
+        else ewma_plan.fetch_num_warps
+    )
+
+    with device_context(dev):
+        kernels.slot_cache_directory_plan_fetch_kernel[(1,)](
+            requested_ids_flat if num_req > 0 else out_num_misses,
+            item_to_slot,
+            slot_to_item if num_resident > 0 else out_num_misses,
+            scratch_items if num_scratch > 0 else out_num_misses,
+            ewma,
+            ewma_state,
+            item_tier if item_tier is not None else out_num_misses,
+            tier_ranges if tier_ranges is not None else out_num_misses,
+            seen_miss,
+            miss_buf,
+            out_miss_items if max_plan > 0 else out_num_misses,
+            out_dst_slots if max_plan > 0 else out_num_misses,
+            out_num_misses,
+            out_slots if num_req > 0 else out_num_misses,
+            num_req,
+            num_items,
+            item_offset,
+            item_count,
+            num_resident,
+            num_scratch,
+            slot_base,
+            eff_max_promote,
+            max_plan,
+            float(decay),
+            float(hysteresis),
+            num_tiers,
+            do_decay=decay != 1.0,
+            promote=promote,
+            has_item_tier=has_item_tier,
+            multi_tier=multi_tier,
+            multi_tile=ewma_plan.fetch_multi_tile,
+            block_q=ewma_plan.fetch_block_q,
+            block_scan=ewma_plan.fetch_block_scan,
+            cm=ewma_plan.fetch_cache_modifier,
+            num_warps=fetch_num_warps,
+        )
+    return out_slots
+
+
+def launch_directory_plan_waves(  # noqa: PLR0913 - validated host-less wave planner launcher ABI
+    *,
+    requested_ids_flat: torch.Tensor,
+    item_to_slot: torch.Tensor,
+    scratch_items: torch.Tensor,
+    ewma: torch.Tensor,
+    ewma_state: torch.Tensor,
+    item_tier: torch.Tensor | None,
+    out_miss_items: torch.Tensor,
+    out_num_misses: torch.Tensor,
+    num_resident: int,
+    slot_base: int,
+    num_tiers: int,
+    item_offset: int,
+    item_count: int,
     update_stats: bool,
     decay: float,
     target: AcceleratorTarget | None = None,
     backend: SlotCacheBackend | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Run fused 1-launch O(K) GPU wave planner and return ``(miss_items, num_misses)``."""
+) -> None:
+    """Run fused 1-launch O(K) host-less wave planner writing into caller-owned GPU buffers."""
     dev = item_to_slot.device
     num_items = int(item_to_slot.shape[0])
     num_scratch = int(scratch_items.shape[0])
     num_req = int(requested_ids_flat.shape[0])
-    miss_cap = min(num_req, num_items)
+    miss_cap = int(out_miss_items.shape[0])
+    has_item_tier = item_tier is not None
 
     resolved_target = AcceleratorTarget.from_device(dev) if target is None else target
-    waves_plan = _select_backend(resolved_target, backend).plan_waves(
+    ewma_plan = _select_backend(resolved_target, backend).plan_ewma(
         resolved_target,
         SlotCacheInputs(num_requested=num_req),
     )
 
-    miss_items = torch.empty((miss_cap,), dtype=torch.int32, device=dev)
-    num_misses = torch.empty((1,), dtype=torch.int32, device=dev)
     seen_miss = (
-        torch.empty((max(1, num_items),), dtype=torch.uint8, device=dev)
-        if waves_plan.plan_multi_tile
-        else num_misses
+        torch.empty((max(1, item_count),), dtype=torch.uint8, device=dev)
+        if ewma_plan.fetch_multi_tile
+        else out_num_misses
     )
 
     with device_context(dev):
-        kernels.slot_cache_plan_waves_kernel[(1,)](
-            requested_ids_flat,
+        kernels.slot_cache_directory_plan_waves_kernel[(1,)](
+            requested_ids_flat if num_req > 0 else out_num_misses,
             item_to_slot,
-            item_to_host,
-            scratch_items,
+            scratch_items if num_scratch > 0 else out_num_misses,
             ewma,
-            hit_count,
-            step,
             ewma_state,
+            item_tier if item_tier is not None else out_num_misses,
             seen_miss,
-            miss_items,
-            num_misses,
+            out_miss_items if miss_cap > 0 else out_num_misses,
+            out_num_misses,
             num_req,
             num_items,
+            item_offset,
+            item_count,
             num_resident,
             num_scratch,
-            num_host_slots,
             slot_base,
+            num_tiers,
             miss_cap,
             float(decay),
             update_stats=update_stats,
             do_decay=decay != 1.0,
-            multi_tile=waves_plan.plan_multi_tile,
-            block_q=waves_plan.plan_block_q,
-            block_scan=waves_plan.plan_block_scan,
-            cm=waves_plan.plan_cache_modifier,
-            num_warps=waves_plan.plan_num_warps,
+            has_item_tier=has_item_tier,
+            multi_tile=ewma_plan.fetch_multi_tile,
+            block_q=ewma_plan.fetch_block_q,
+            block_scan=ewma_plan.fetch_block_scan,
+            cm=ewma_plan.fetch_cache_modifier,
+            num_warps=ewma_plan.fetch_num_warps,
         )
 
-    return miss_items, num_misses
 
-
-def launch_stage_wave_plan(  # noqa: PLR0913 - validated wave staging launcher ABI
+def launch_build_wave_map(
     *,
     miss_items: torch.Tensor,
     num_misses: torch.Tensor,
-    item_to_slot: torch.Tensor,
-    item_to_host: torch.Tensor,
-    scratch_items: torch.Tensor,
-    tier_table: torch.Tensor | None,
     wave_to_slot: torch.Tensor,
     num_resident: int,
-    num_host_slots: int,
+    num_scratch: int,
     slot_base: int,
     wave: int,
     double_buffer: bool = False,
     target: AcceleratorTarget | None = None,
     backend: SlotCacheBackend | None = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor, int]:
-    """Plan one transient 1-way scratch wave and return copy plan tensors plus ``max_copies``."""
-    dev = item_to_slot.device
-    num_items = int(item_to_slot.shape[0])
+) -> None:
+    """Build one transient wave-only ``wave_to_slot`` mapping in a single GPU CTA launch."""
+    dev = wave_to_slot.device
+    num_items = int(wave_to_slot.shape[0])
     miss_cap = int(miss_items.shape[0])
-    num_scratch = int(scratch_items.shape[0])
     buf_size = num_scratch // 2 if double_buffer else num_scratch
     buf_offset = (int(wave) & 1) * buf_size if double_buffer else 0
-    multi_tier = tier_table is not None
-    num_tiers = int(tier_table.shape[1]) if tier_table is not None else 1
 
     resolved_target = AcceleratorTarget.from_device(dev) if target is None else target
-    waves_plan = _select_backend(resolved_target, backend).plan_waves(
+    ewma_plan = _select_backend(resolved_target, backend).plan_ewma(
         resolved_target,
         SlotCacheInputs(max_copies=buf_size),
     )
 
-    copy_host_ids = torch.empty((max(1, buf_size),), dtype=torch.int32, device=dev)
-    copy_dev_slots = torch.empty((max(1, buf_size),), dtype=torch.int32, device=dev)
-    copy_tier_ids = (
-        torch.empty((max(1, buf_size),), dtype=torch.int32, device=dev) if multi_tier else None
-    )
-    num_copies = torch.empty((1,), dtype=torch.int32, device=dev)
-
     with device_context(dev):
-        kernels.slot_cache_stage_wave_plan_kernel[(1,)](
-            miss_items,
+        kernels.slot_cache_build_wave_map_kernel[(1,)](
+            miss_items if miss_cap > 0 else num_misses,
             num_misses,
-            item_to_slot,
-            item_to_host,
-            scratch_items,
-            tier_table if tier_table is not None else num_copies,
             wave_to_slot,
-            copy_host_ids,
-            copy_dev_slots,
-            copy_tier_ids if copy_tier_ids is not None else num_copies,
-            num_copies,
             num_items,
             miss_cap,
             num_resident,
             buf_offset,
             buf_size,
-            num_host_slots,
             slot_base,
             wave,
-            num_tiers,
-            multi_tier=multi_tier,
-            block=waves_plan.stage_block,
-            cm=waves_plan.stage_cache_modifier,
-            num_warps=waves_plan.stage_num_warps,
+            block=ewma_plan.wave_map_block,
+            cm=ewma_plan.wave_map_cache_modifier,
+            num_warps=ewma_plan.wave_map_num_warps,
         )
 
-    return copy_host_ids, copy_dev_slots, copy_tier_ids, num_copies, buf_size
+
+def launch_scatter_slabs(  # noqa: PLR0913 - validated multi-slab scatter launcher ABI
+    slabs: Sequence[ScatterSlabOperands],
+    *,
+    item_ids: torch.Tensor | None,
+    dst_slots: torch.Tensor | None,
+    num_items: torch.Tensor,
+    num_dst_slots: int,
+    plan_cap: int,
+    num_item_bytes: int,
+    dst_slot_start: int,
+    slice_start: int,
+    slice_len: int,
+    target: AcceleratorTarget | None = None,
+    backend: SlotCacheBackend | None = None,
+) -> None:
+    """Launch predicated pinned-host -> VRAM scatters across ``slabs`` (up to 3 per launch)."""
+    if slice_len <= 0 or not slabs:
+        return
+    dev = slabs[0].dst.device
+    resolved_target = AcceleratorTarget.from_device(dev) if target is None else target
+    be = _select_backend(resolved_target, backend)
+    has_dst_slots = dst_slots is not None
+    item_ids_arg = item_ids if (item_ids is not None and item_ids.numel() > 0) else num_items
+    dst_slots_arg = dst_slots if (dst_slots is not None and dst_slots.numel() > 0) else num_items
+
+    with device_context(dev):
+        for start in range(0, len(slabs), 3):
+            group = slabs[start : start + 3]
+            transfer_plan = be.plan_transfer(
+                resolved_target,
+                SlotCacheInputs(
+                    max_copies=slice_len,
+                    max_slot_bytes=max(int(s.slot_bytes) for s in group),
+                    use_pdl=False,
+                ),
+            )
+            block_w = transfer_plan.block_words
+            slab_args, total_tiles, slab_flags = _pack_slab_group(
+                group, block_w=block_w, fallback=num_items
+            )
+            grid_n = min(slice_len * total_tiles, transfer_plan.scatter_max_grid)
+            kernels.slot_cache_scatter_slabs_u32_kernel[(grid_n,)](
+                *slab_args,
+                item_ids_arg,
+                dst_slots_arg,
+                num_items,
+                plan_cap,
+                num_dst_slots,
+                num_item_bytes,
+                slice_start,
+                slice_len,
+                dst_slot_start,
+                total_tiles,
+                n_slabs=len(group),
+                slab_flags=slab_flags,
+                has_dst_slots=has_dst_slots,
+                block_w=block_w,
+                num_warps=transfer_plan.num_warps,
+            )
 
 
 __all__ = [
-    "launch_ewma_fetch_plan",
-    "launch_ewma_rebalance_plan",
-    "launch_plan_waves",
+    "launch_build_wave_map",
+    "launch_directory_plan_fetch",
+    "launch_directory_plan_waves",
     "launch_s3_fifo_fetch_plan",
     "launch_s3_fifo_put_plan",
-    "launch_stage_wave_plan",
+    "launch_scatter_slabs",
     "launch_uva_put",
     "launch_uva_transfer_slabs",
     "select_slot_cache_plan",

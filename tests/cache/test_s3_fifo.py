@@ -15,12 +15,10 @@ from piper_kernels.attention import (
     trellis_kv_storage_specs,
 )
 from piper_kernels.cache import (
-    CacheMode,
     SlotCache,
     TieredSlab,
     cache_fetch_,
     cache_put_,
-    cache_rebalance_,
     slot_cache_storage_specs,
 )
 from piper_kernels.cache._slot_cache.reference import cache_fetch_reference_, cache_put_reference_
@@ -49,7 +47,6 @@ def _make_s3_pair(
     num_resident: int,
     num_scratch: int,
     slot_bytes: int,
-    mode: CacheMode,
     prepopulate: bool,
     device: torch.device,
     slot_base: int = 0,
@@ -58,9 +55,7 @@ def _make_s3_pair(
     truth = _make_payload(num_items, slot_bytes, seed=seed)
     if prepopulate:
         res_items: list[int] | None = list(range(num_resident))
-        host_items: list[int] | None = (
-            list(range(num_resident, num_items)) if mode == "exclusive" else list(range(num_items))
-        )
+        host_items: list[int] | None = list(range(num_items))
         n_host = len(host_items)
     else:
         res_items = None
@@ -83,7 +78,6 @@ def _make_s3_pair(
             num_items=num_items,
             num_resident=num_resident,
             num_scratch=num_scratch,
-            mode=mode,
             policy="s3_fifo",
             slot_base=slot_base,
             initial_resident_items=res_items,
@@ -113,7 +107,6 @@ def _verify_s3_invariants(cache: SlotCache, truth: torch.Tensor) -> None:
     assert all(x >= 0 for x in scr_items[:scr_used])
     assert all(x == -1 for x in scr_items[scr_used:])
 
-    n_res = cache.num_resident
     dev = cache.slabs[0].device.cpu()
     host = cache.slabs[0].host.cpu()
     sb = cache.slot_base
@@ -124,9 +117,6 @@ def _verify_s3_invariants(cache: SlotCache, truth: torch.Tensor) -> None:
     for e in range(cache.num_items):
         slot = i2s[e]
         h_idx = i2h[e]
-        is_res = sb <= slot < sb + n_res
-        if cache.mode == "exclusive":
-            assert is_res ^ (h_idx >= 0), f"item {e}: slot={slot}, host={h_idx}"
         if h_idx >= 0:
             assert torch.equal(host[h_idx], truth[e])
         if slot >= sb:
@@ -138,7 +128,7 @@ def test_s3_fifo_storage_specs_and_meta_fake_tracing() -> None:
     # Check packed state sizing across num_resident = 0, 1, 2, 20.
     for n_res, exp_rings in ((0, 0), (1, 2), (2, 5), (20, 58)):
         specs = slot_cache_storage_specs(
-            num_items=32, num_resident=n_res, num_scratch=2, mode="inclusive", policy="s3_fifo"
+            num_items=32, num_resident=n_res, num_scratch=2, policy="s3_fifo"
         )
         assert specs.tensors["s3_state"] == ((11 + exp_rings + 32,), torch.int32)
         assert specs.tensors["s3_flags"] == ((32,), torch.uint8)
@@ -152,7 +142,6 @@ def test_s3_fifo_storage_specs_and_meta_fake_tracing() -> None:
         num_items=16,
         num_resident=8,
         num_scratch=2,
-        mode="inclusive",
         policy="s3_fifo",
     )
     req_m = torch.empty((2, 4), dtype=torch.int64, device="meta")
@@ -169,7 +158,7 @@ def test_s3_fifo_storage_specs_and_meta_fake_tracing() -> None:
         h_f = torch.empty((16, 64), dtype=torch.uint8, device="cpu")
         d_f = torch.empty((10, 64), dtype=torch.uint8, device="cuda:0")
         specs = slot_cache_storage_specs(
-            num_items=16, num_resident=8, num_scratch=2, mode="inclusive", policy="s3_fifo"
+            num_items=16, num_resident=8, num_scratch=2, policy="s3_fifo"
         )
         tensors = {
             k: torch.empty(sh, dtype=dt, device="cuda:0") for k, (sh, dt) in specs.tensors.items()
@@ -180,7 +169,6 @@ def test_s3_fifo_storage_specs_and_meta_fake_tracing() -> None:
             num_items=16,
             num_resident=8,
             num_scratch=2,
-            mode="inclusive",
             policy="s3_fifo",
         )
         out_f = cache_fetch_(torch.empty((4,), dtype=torch.int32, device="cuda:0"), f_cache)
@@ -201,7 +189,6 @@ def test_s3_fifo_storage_specs_and_meta_fake_tracing() -> None:
             slabs=(TieredSlab(host=h_big, device=d_big),),
             num_items=8192,
             num_resident=4096,
-            mode="inclusive",
             policy="s3_fifo",
         )
         empty_f.reset_scores_()
@@ -211,7 +198,6 @@ def test_s3_fifo_storage_specs_and_meta_fake_tracing() -> None:
             num_items=16,
             num_resident=8,
             num_scratch=2,
-            mode="inclusive",
             policy="s3_fifo",
             initial_resident_items=[0, 1, 2],
             initial_host_items=list(range(16)),
@@ -225,46 +211,33 @@ def test_s3_fifo_storage_specs_and_meta_fake_tracing() -> None:
                 num_items=16,
                 num_resident=8,
                 num_scratch=2,
-                mode="inclusive",
                 policy="s3_fifo",
                 initial_resident_items=torch.empty((4,), dtype=torch.int32, device="cuda:0"),
             )
 
 
-def test_s3_fifo_policy_and_mode_validation_on_meta() -> None:
-    """Validate policy/mode mismatches and source checks before any mutation."""
+def test_s3_fifo_policy_and_slab_validation_on_meta() -> None:
+    """Validate policy checks, slot_base bounds, and source/slab checks before mutation."""
     h_m = torch.empty((8, 16), dtype=torch.uint8, device="meta")
     d_m = torch.empty((4, 16), dtype=torch.uint8, device="meta")
-    s3_exc = SlotCache.empty(
-        slabs=(TieredSlab(host=h_m, device=d_m),),
-        num_items=8,
-        num_resident=4,
-        mode="exclusive",
-        policy="s3_fifo",
-    )
-    ewma_inc = SlotCache.empty(
-        slabs=(TieredSlab(host=h_m, device=d_m),),
-        num_items=8,
-        num_resident=4,
-        mode="inclusive",
-        policy="ewma",
-    )
+    with pytest.raises(ValueError, match="currently supports"):
+        slot_cache_storage_specs(num_items=8, num_resident=4, policy="ewma")
+    with pytest.raises(ValueError, match="fit in signed int32"):
+        SlotCache.empty(
+            slabs=(TieredSlab(host=h_m, device=d_m),),
+            num_items=8,
+            num_resident=4,
+            slot_base=(1 << 31) - 3,
+        )
     s3_inc = SlotCache.empty(
         slabs=(TieredSlab(host=h_m, device=d_m),),
         num_items=8,
         num_resident=4,
-        mode="inclusive",
         policy="s3_fifo",
     )
     ids = torch.empty((2,), dtype=torch.int32, device="meta")
     src = torch.empty((2, 16), dtype=torch.uint8, device="meta")
 
-    with pytest.raises(ValueError, match="mode='inclusive'"):
-        cache_put_(ids, s3_exc, (src,))
-    with pytest.raises(ValueError, match="policy='s3_fifo'"):
-        cache_put_(ids, ewma_inc, (src,))
-    with pytest.raises(ValueError, match="policy='ewma'"):
-        cache_rebalance_(s3_inc)
     with pytest.raises(TypeError, match="sequence"):
         cache_put_(ids, s3_inc, src)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="sources length"):
@@ -273,13 +246,10 @@ def test_s3_fifo_policy_and_mode_validation_on_meta() -> None:
 
 @pytest.mark.gpu
 @_GPU
-@pytest.mark.parametrize("mode", ["inclusive", "exclusive"])
 @pytest.mark.parametrize("prepopulate", [False, True])
 @pytest.mark.parametrize("num_resident", [0, 1, 2, 12])
-def test_gpu_s3_fifo_fetch_parity_and_invariants(
-    mode: CacheMode, prepopulate: bool, num_resident: int
-) -> None:
-    """Bit-for-bit GPU vs reference parity across modes, warmup/prepop, and edge capacities."""
+def test_gpu_s3_fifo_fetch_parity_and_invariants(prepopulate: bool, num_resident: int) -> None:
+    """Bit-for-bit GPU vs reference parity across warmup/prepop and edge capacities."""
     dev = torch.device("cuda:0")
     num_items = 28
     num_scratch = 4
@@ -288,7 +258,6 @@ def test_gpu_s3_fifo_fetch_parity_and_invariants(
         num_resident=num_resident,
         num_scratch=num_scratch,
         slot_bytes=128,
-        mode=mode,
         prepopulate=prepopulate,
         device=dev,
         seed=17 + num_resident,
@@ -321,7 +290,6 @@ def test_gpu_s3_fifo_ghost_promotion_and_scan_resistance() -> None:
         num_resident=10,
         num_scratch=2,
         slot_bytes=64,
-        mode="inclusive",
         prepopulate=False,
         device=dev,
         seed=55,
@@ -374,7 +342,6 @@ def test_gpu_s3_fifo_all_pinned_spills_to_scratch() -> None:
         num_resident=4,
         num_scratch=3,
         slot_bytes=64,
-        mode="inclusive",
         prepopulate=True,
         device=dev,
         seed=88,
@@ -417,7 +384,6 @@ def test_gpu_s3_fifo_put_parity_coherence_dedup_and_multi_slab() -> None:
             num_items=num_items,
             num_resident=num_res,
             num_scratch=num_scr,
-            mode="inclusive",
             policy="s3_fifo",
         )
 
@@ -488,7 +454,6 @@ def test_gpu_s3_fifo_slot_base_int32_max_and_reset() -> None:
         num_resident=2,
         num_scratch=0,
         slot_bytes=32,
-        mode="inclusive",
         prepopulate=True,
         device=dev,
         slot_base=slot_base,
@@ -521,7 +486,6 @@ def test_gpu_s3_fifo_source_aliasing_and_autograd_guards() -> None:
         num_resident=4,
         num_scratch=0,
         slot_bytes=32,
-        mode="inclusive",
         prepopulate=False,
         device=dev,
         seed=91,
@@ -567,7 +531,6 @@ def test_gpu_s3_fifo_opcheck_compile_and_kernel_launches() -> None:
         num_resident=8,
         num_scratch=2,
         slot_bytes=64,
-        mode="inclusive",
         prepopulate=False,
         device=dev,
         seed=123,
@@ -590,7 +553,6 @@ def test_gpu_s3_fifo_opcheck_compile_and_kernel_launches() -> None:
             0,
             True,
             -1,
-            False,
         ),
         test_utils=opcheck_tests,
     )
@@ -647,7 +609,6 @@ def test_gpu_s3_fifo_cuda_graph_capture_and_replay_with_noop_commits() -> None:
         num_resident=8,
         num_scratch=2,
         slot_bytes=128,
-        mode="inclusive",
         prepopulate=False,
         device=dev,
         seed=404,
@@ -739,7 +700,6 @@ def test_gpu_trellis_kv_page_pool_offload_end_to_end(page_tokens: int) -> None:
         num_items=num_pages,
         num_resident=num_res,
         num_scratch=num_scr,
-        mode="inclusive",
         policy="s3_fifo",
     )
     vram_pool = _wrap_pool(d_slab)
@@ -834,7 +794,6 @@ def test_gpu_s3_fifo_large_kv_scale_64k_blocks() -> None:
         num_items=num_items,
         num_resident=num_res,
         num_scratch=num_scr,
-        mode="inclusive",
         policy="s3_fifo",
     )
     gen = torch.Generator(device="cpu").manual_seed(64000)
@@ -862,7 +821,6 @@ def test_gpu_s3_fifo_all_pinned_main_with_warm_small_short_circuits() -> None:
         num_resident=512,
         num_scratch=8,
         slot_bytes=64,
-        mode="inclusive",
         prepopulate=True,
         device=dev,
         seed=701,
@@ -891,7 +849,6 @@ def test_gpu_s3_fifo_all_pinned_main_with_warm_small_short_circuits() -> None:
         num_resident=64,
         num_scratch=4,
         slot_bytes=64,
-        mode="inclusive",
         prepopulate=True,
         device=dev,
         seed=702,
@@ -928,7 +885,6 @@ def test_gpu_s3_fifo_all_pinned_main_with_warm_small_short_circuits() -> None:
         num_resident=64,
         num_scratch=4,
         slot_bytes=64,
-        mode="inclusive",
         prepopulate=True,
         device=dev,
         seed=703,
@@ -953,7 +909,6 @@ def test_gpu_s3_fifo_all_pinned_main_with_warm_small_short_circuits() -> None:
         num_resident=256,
         num_scratch=0,
         slot_bytes=64,
-        mode="inclusive",
         prepopulate=True,
         device=dev,
         seed=704,
@@ -988,7 +943,6 @@ def test_gpu_s3_fifo_compiled_reset_restores_full_capacity() -> None:
         num_resident=10,
         num_scratch=2,
         slot_bytes=64,
-        mode="inclusive",
         prepopulate=True,
         device=dev,
         seed=808,
@@ -1019,7 +973,6 @@ def test_gpu_s3_fifo_compiled_reset_restores_full_capacity() -> None:
             gpu_c.slot_base,
             True,
             -1,
-            False,
         )
 
     with torch.inference_mode():
@@ -1050,47 +1003,45 @@ def test_gpu_s3_fifo_multitile_dups_and_ghost_hazards() -> None:
     dev = torch.device("cuda:0")
 
     # 1. Multi-tile fetch (K=1200 > BLOCK=512) with cross-tile duplicates, >256 unique misses in
-    #    a single tile (2-byte dedup), sentinels, and both inclusive/exclusive modes.
-    for mode in ("inclusive", "exclusive"):
-        gpu_c, ref_c, truth = _make_s3_pair(
-            num_items=1600,
-            num_resident=400,
-            num_scratch=64,
-            slot_bytes=64,
-            mode=mode,
-            prepopulate=True,
-            device=dev,
-            seed=901 if mode == "inclusive" else 902,
-        )
-        # Tile 0: 320 unique misses (>256 -> 2-byte dedup) + 192 hits; Tile 1+2: cross-tile dups!
-        tile0 = torch.cat(
-            [
-                torch.arange(400, 720, dtype=torch.int32),
-                torch.arange(0, 192, dtype=torch.int32),
-            ]
-        )
-        tile1 = torch.cat(
-            [
-                torch.arange(400, 500, dtype=torch.int32),  # dup misses from tile 0
-                torch.arange(720, 900, dtype=torch.int32),  # new misses
-                torch.arange(720, 760, dtype=torch.int32),  # within-tile dup misses
-                torch.arange(0, 100, dtype=torch.int32),  # dup hits from tile 0
-                torch.full((92,), -1, dtype=torch.int32),  # sentinels
-            ]
-        )
-        tile2 = torch.cat(
-            [
-                torch.arange(900, 1020, dtype=torch.int32),
-                torch.tensor([720, 720, 1605, -5], dtype=torch.int32),
-                torch.arange(10, 62, dtype=torch.int32),
-            ]
-        )
-        req = torch.cat([tile0, tile1, tile2]).to(dev)
-        out_g = cache_fetch_(req, gpu_c)
-        out_r = cache_fetch_reference_(req, ref_c)
-        assert torch.equal(out_g, out_r)
-        _assert_s3_equal(gpu_c, ref_c)
-        _verify_s3_invariants(gpu_c, truth)
+    #    a single tile (2-byte dedup), and sentinels.
+    gpu_c, ref_c, truth = _make_s3_pair(
+        num_items=1600,
+        num_resident=400,
+        num_scratch=64,
+        slot_bytes=64,
+        prepopulate=True,
+        device=dev,
+        seed=901,
+    )
+    # Tile 0: 320 unique misses (>256 -> 2-byte dedup) + 192 hits; Tile 1+2: cross-tile dups!
+    tile0 = torch.cat(
+        [
+            torch.arange(400, 720, dtype=torch.int32),
+            torch.arange(0, 192, dtype=torch.int32),
+        ]
+    )
+    tile1 = torch.cat(
+        [
+            torch.arange(400, 500, dtype=torch.int32),  # dup misses from tile 0
+            torch.arange(720, 900, dtype=torch.int32),  # new misses
+            torch.arange(720, 760, dtype=torch.int32),  # within-tile dup misses
+            torch.arange(0, 100, dtype=torch.int32),  # dup hits from tile 0
+            torch.full((92,), -1, dtype=torch.int32),  # sentinels
+        ]
+    )
+    tile2 = torch.cat(
+        [
+            torch.arange(900, 1020, dtype=torch.int32),
+            torch.tensor([720, 720, 1605, -5], dtype=torch.int32),
+            torch.arange(10, 62, dtype=torch.int32),
+        ]
+    )
+    req = torch.cat([tile0, tile1, tile2]).to(dev)
+    out_g = cache_fetch_(req, gpu_c)
+    out_r = cache_fetch_reference_(req, ref_c)
+    assert torch.equal(out_g, out_r)
+    _assert_s3_equal(gpu_c, ref_c)
+    _verify_s3_invariants(gpu_c, truth)
 
     # 2. Explicit Ghost eviction hazard mid-batch: oldest Ghost entry appears after cold Small
     #    misses in the SAME fetch call, so it gets evicted from Ghost before its turn!
@@ -1099,7 +1050,6 @@ def test_gpu_s3_fifo_multitile_dups_and_ghost_hazards() -> None:
         num_resident=20,
         num_scratch=8,
         slot_bytes=64,
-        mode="inclusive",
         prepopulate=True,
         device=dev,
         seed=903,
@@ -1127,7 +1077,6 @@ def test_gpu_s3_fifo_multitile_dups_and_ghost_hazards() -> None:
         num_resident=300,
         num_scratch=16,
         slot_bytes=64,
-        mode="inclusive",
         prepopulate=False,
         device=dev,
         seed=904,
@@ -1179,7 +1128,6 @@ def test_gpu_s3_fifo_main_fast_forward_and_partial_pin_rollback() -> None:
             num_resident=80,
             num_scratch=16,
             slot_bytes=64,
-            mode="inclusive",
             prepopulate=True,
             device=dev,
             seed=910 + target_freq,
@@ -1204,7 +1152,6 @@ def test_gpu_s3_fifo_main_fast_forward_and_partial_pin_rollback() -> None:
         num_resident=10,
         num_scratch=4,
         slot_bytes=64,
-        mode="inclusive",
         prepopulate=True,
         device=dev,
         seed=920,
@@ -1231,7 +1178,6 @@ def test_gpu_s3_fifo_scratch_used_lifecycle_across_hits_put_and_reset() -> None:
         num_resident=8,
         num_scratch=6,
         slot_bytes=64,
-        mode="inclusive",
         prepopulate=True,
         device=dev,
         seed=930,
@@ -1264,23 +1210,70 @@ def test_gpu_s3_fifo_scratch_used_lifecycle_across_hits_put_and_reset() -> None:
     _assert_s3_equal(gpu_c, ref_c)
     _verify_s3_invariants(gpu_c, truth)
 
-    # 4. Exclusive mode: spill to scratch, then reset_() must clear scratch and zero s3_state[10].
-    exc_g, exc_r, _ = _make_s3_pair(
-        num_items=24,
-        num_resident=8,
-        num_scratch=4,
-        slot_bytes=64,
-        mode="exclusive",
-        prepopulate=True,
-        device=dev,
-        seed=931,
+    # 4. Spill to scratch, then reset_() must clear scratch, resident slots, and zero s3_state[10].
+    assert torch.equal(cache_fetch_(req_spill, gpu_c), cache_fetch_reference_(req_spill, ref_c))
+    assert int(gpu_c.directory_tensors()[5][10].item()) == 4
+    gpu_c.reset_()
+    ref_c.reset_()
+    assert int(gpu_c.directory_tensors()[5][10].item()) == 0
+    _assert_s3_equal(gpu_c, ref_c)
+
+
+@pytest.mark.gpu
+@_GPU
+@pytest.mark.parametrize("num_slabs", [1, 2, 3, 4])
+def test_gpu_s3_fifo_fused_multi_slab_uva_transfer_and_arena_overlap(num_slabs: int) -> None:
+    """Multi-slab UVA transfers fuse 3 slabs/launch and support shared 1-D byte arenas."""
+    dev = torch.device("cuda:0")
+    num_items, num_res, num_scr = 16, 4, 2
+    widths = [64, 128, 256, 512][:num_slabs]
+    slabs_g: list[TieredSlab] = []
+    slabs_r: list[TieredSlab] = []
+    for idx, width in enumerate(widths):
+        h_data = _make_payload(num_items, width, seed=700 + idx)
+        h_g = h_data.clone().pin_memory()
+        h_r = h_data.clone().pin_memory()
+        d_g = torch.zeros((num_res + num_scr, width), dtype=torch.uint8, device=dev)
+        d_r = torch.zeros((num_res + num_scr, width), dtype=torch.uint8, device=dev)
+        slabs_g.append(TieredSlab(host=h_g, device=d_g))
+        slabs_r.append(TieredSlab(host=h_r, device=d_r))
+
+    gpu_c = SlotCache.empty(
+        slabs=slabs_g, num_items=num_items, num_resident=num_res, num_scratch=num_scr
     )
-    assert torch.equal(cache_fetch_(req_spill, exc_g), cache_fetch_reference_(req_spill, exc_r))
-    assert int(exc_g.directory_tensors()[5][10].item()) == 4
-    exc_g.reset_()
-    exc_r.reset_()
-    assert int(exc_g.directory_tensors()[5][10].item()) == 0
-    _assert_s3_equal(exc_g, exc_r)
+    ref_c = SlotCache.empty(
+        slabs=slabs_r, num_items=num_items, num_resident=num_res, num_scratch=num_scr
+    )
+    req = torch.tensor([0, 3, 7, 11, 12, 15], dtype=torch.int32, device=dev)
+    with capture_triton_launches() as launched:
+        out_g = cache_fetch_(req, gpu_c)
+    out_r = cache_fetch_reference_(req, ref_c)
+    assert torch.equal(out_g, out_r)
+    _assert_s3_equal(gpu_c, ref_c)
+    uva_launches = [n for n in launched if "slot_cache_uva_transfer_u32_kernel" in n]
+    assert len(uva_launches) == (num_slabs + 2) // 3
+
+    if num_slabs == 2:
+        # Shared indexed 1-D byte arena is allowed; unindexed 2-D overlap is rejected.
+        arena_h = torch.zeros((2 * num_items * 64,), dtype=torch.uint8, pin_memory=True)
+        arena_d = torch.zeros((2 * (num_res + num_scr) * 64,), dtype=torch.uint8, device=dev)
+        h_off0 = torch.arange(0, num_items * 64, 64, dtype=torch.int64, device=dev)
+        h_off1 = h_off0 + num_items * 64
+        d_off0 = torch.arange(0, (num_res + num_scr) * 64, 64, dtype=torch.int64, device=dev)
+        d_off1 = d_off0 + (num_res + num_scr) * 64
+        s0 = TieredSlab(arena_h, arena_d, h_off0, d_off0, slot_bytes=64)
+        s1 = TieredSlab(arena_h, arena_d, h_off1, d_off1, slot_bytes=64)
+        shared_c = SlotCache.empty(
+            slabs=(s0, s1), num_items=num_items, num_resident=num_res, num_scratch=num_scr
+        )
+        assert len(shared_c.slabs) == 2
+        with pytest.raises(ValueError, match="must not alias"):
+            SlotCache.empty(
+                slabs=(slabs_g[0], slabs_g[0]),
+                num_items=num_items,
+                num_resident=num_res,
+                num_scratch=num_scr,
+            )
 
 
 @pytest.mark.gpu
@@ -1297,7 +1290,6 @@ def test_gpu_s3_fifo_large_k512_residency_regimes_parity(res_frac: float) -> Non
         num_resident=num_resident,
         num_scratch=num_scratch,
         slot_bytes=64,
-        mode="inclusive",
         prepopulate=True,
         device=dev,
         seed=940 + num_resident,

@@ -11,9 +11,32 @@ import triton.language as tl
 from piper_kernels._triton.primitives import gdc_launch_dependents
 
 from ..contracts import S3_FIFO_META_LEN
-from .ewma import _write_out_slots
 
 _META_LEN = tl.constexpr(S3_FIFO_META_LEN)
+
+
+@triton.jit
+def _write_out_slots(
+    ids_ptr,
+    item_to_slot_ptr,
+    out_slots_ptr,
+    num_ids,
+    num_items,
+    block: tl.constexpr,
+    cm: tl.constexpr = "",
+):
+    """Map ``ids_ptr[0..num_ids)`` to ``item_to_slot`` (64-bit bounds check, ``-1`` if invalid)."""
+    offs = tl.arange(0, block)
+    q_base = 0
+    while q_base < num_ids:
+        q_idx = q_base + offs
+        in_q = q_idx < num_ids
+        raw_e = tl.load(ids_ptr + q_idx, mask=in_q, other=-1).to(tl.int64)
+        valid = in_q & (raw_e >= 0) & (raw_e < num_items)
+        e_i32 = tl.where(valid, raw_e, 0).to(tl.int32)
+        slot = tl.load(item_to_slot_ptr + e_i32, mask=valid, other=-1, cache_modifier=cm)
+        tl.store(out_slots_ptr + q_idx, tl.where(valid, slot, -1), mask=in_q)
+        q_base += block
 
 
 @triton.jit
@@ -289,9 +312,7 @@ def _s3_commit_slots_batch(
     s3_stamp_ptr,
     copy_host_ids_ptr,
     copy_dev_slots_ptr,
-    copy_is_swap_ptr,
     emit_fetch_copies: tl.constexpr,
-    is_exclusive: tl.constexpr,
     batch_w: tl.constexpr,
     cm: tl.constexpr,
 ):
@@ -302,11 +323,6 @@ def _s3_commit_slots_batch(
     tl.store(item_to_slot_ptr + safe_occ, -1, mask=occ_valid, cache_modifier=cm)
     if emit_fetch_copies:
         h_b = tl.load(item_to_host_ptr + e_b, mask=in_b, other=-1)
-        if is_exclusive:
-            tl.store(item_to_host_ptr + safe_occ, h_b, mask=occ_valid)
-            tl.store(item_to_host_ptr + e_b, -1, mask=in_b)
-            is_sw = tl.where(occ_valid, 1, 0).to(tl.uint8)
-            tl.store(copy_is_swap_ptr + m_done + b_offs, is_sw, mask=in_b)
         tl.store(copy_host_ids_ptr + m_done + b_offs, h_b, mask=in_b)
         tl.store(copy_dev_slots_ptr + m_done + b_offs, v_b, mask=in_b)
     tl.store(slot_to_item_ptr + v_b, e_b, mask=in_b, cache_modifier=cm)
@@ -330,9 +346,7 @@ def _s3_admit_batch_engine(  # noqa: C901 - fused S3-FIFO admit engine kernel
     work_buf_ptr,
     copy_host_ids_ptr,
     copy_dev_slots_ptr,
-    copy_is_swap_ptr,
     emit_fetch_copies: tl.constexpr,
-    is_exclusive: tl.constexpr,
     batch_w: tl.constexpr,
     scan_w: tl.constexpr,
     cm: tl.constexpr,
@@ -414,9 +428,7 @@ def _s3_admit_batch_engine(  # noqa: C901 - fused S3-FIFO admit engine kernel
             s3_stamp_ptr,
             copy_host_ids_ptr,
             copy_dev_slots_ptr,
-            copy_is_swap_ptr,
             emit_fetch_copies,
-            is_exclusive,
             batch_w,
             cm,
         )
@@ -639,9 +651,7 @@ def _s3_admit_batch_engine(  # noqa: C901 - fused S3-FIFO admit engine kernel
                         s3_stamp_ptr,
                         copy_host_ids_ptr,
                         copy_dev_slots_ptr,
-                        copy_is_swap_ptr,
                         emit_fetch_copies,
-                        is_exclusive,
                         batch_w,
                         cm,
                     )
@@ -673,7 +683,6 @@ def slot_cache_s3_fifo_fetch_kernel(
     s3_flags_ptr,
     s3_stamp_ptr,
     ws_ptr,
-    copy_is_swap_ptr,
     out_slots_ptr,
     num_requested,
     num_items,
@@ -685,7 +694,6 @@ def slot_cache_s3_fifo_fetch_kernel(
     mc_stride,
     nr_stride,
     promote: tl.constexpr,
-    is_exclusive: tl.constexpr,
     cm: tl.constexpr,
     use_pdl: tl.constexpr,
     block: tl.constexpr,
@@ -798,9 +806,7 @@ def slot_cache_s3_fifo_fetch_kernel(
             work_buf_ptr,
             copy_host_ids_ptr,
             copy_dev_slots_ptr,
-            copy_is_swap_ptr,
             True,
-            is_exclusive,
             batch_w,
             scan_w,
             cm,
@@ -819,8 +825,6 @@ def slot_cache_s3_fifo_fetch_kernel(
         tl.store(item_to_slot_ptr + e_s, slot_base + local_s, mask=in_s, cache_modifier=cm)
         tl.store(copy_host_ids_ptr + m_done + s_idx, h_s, mask=in_s)
         tl.store(copy_dev_slots_ptr + m_done + s_idx, local_s, mask=in_s)
-        if is_exclusive:
-            tl.store(copy_is_swap_ptr + m_done + s_idx, tl.cast(0, tl.uint8), mask=in_s)
         s_off += batch_w
     if n_scr > 0:
         tl.store(s3_state_ptr + 10, n_scr, cache_modifier=cm)
@@ -1012,8 +1016,6 @@ def slot_cache_s3_fifo_put_kernel(
                 work_buf_ptr,
                 copy_host_ids_ptr,
                 copy_dev_slots_ptr,
-                s3_flags_ptr,  # unused when EMIT_FETCH_COPIES=False
-                False,
                 False,
                 batch_w,
                 scan_w,
