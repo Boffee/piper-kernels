@@ -71,10 +71,15 @@ class AmdBackend:
 
         tc = arch.tc
         simt = arch.simt
-        use_fused_simt = inputs.rows == 1 or (
-            inputs.rows <= _FUSED_SIMT_MAX_ROWS
-            and inputs.rows * (inputs.num_experts + inputs.num_shared_gates) * inputs.hidden_size
-            <= _FUSED_SIMT_MAX_ELEMS
+        # Only fuse top-k when Stage 2 fits in Stage 1's warp schedule (E <= 1024) so Stage 1
+        # never bumps 2048+ CTAs from 4 to 8 warps for a single top-k CTA.
+        can_fuse_topk = topk_plan.num_warps <= simt.num_warps
+        row_weight_elems = (
+            inputs.rows * (inputs.num_experts + inputs.num_shared_gates) * inputs.hidden_size
+        )
+        use_fused_simt = can_fuse_topk and (
+            inputs.rows == 1
+            or (inputs.rows <= _FUSED_SIMT_MAX_ROWS and row_weight_elems <= _FUSED_SIMT_MAX_ELEMS)
         )
         use_tc = (not use_fused_simt) and inputs.rows >= 2 and inputs.is_same_16bit
         splitk_limit = tc.max_rows if use_tc else simt.max_rows
@@ -131,15 +136,14 @@ class AmdBackend:
                 target_ctas=eff_wgps * simt.ctas_per_wgp,
                 force_block_m_one=use_fused_simt,
             )
-            fuse_topk = block_m == 1
-            simt_warps = max(simt.num_warps, topk_plan.num_warps) if fuse_topk else simt.num_warps
+            fuse_topk = block_m == 1 and can_fuse_topk
             splitk_plan = MoERouterSplitKPlan(
                 mode="simt",
                 block_m=block_m,
                 block_n=1,
                 block_k=block_k,
                 split_k=split_k,
-                num_warps=simt_warps,
+                num_warps=simt.num_warps,
                 num_stages=1,
             )
 

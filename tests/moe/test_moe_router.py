@@ -1492,7 +1492,7 @@ def test_gpu_m1_wide_k_and_paired_shared_gate_regimes(
         if has_corr
         else None
     )
-    # Warm up compilation, then verify single-launch fused Split-K SIMT and reference parity.
+    # Warm up compilation, then verify fused Split-K SIMT (E<=1024) or 2-stage (E>1024) parity.
     moe_router(x, w, top_k=top_k, scoring=scoring, correction_bias=corr, shared_gate_weight=sw)
     torch.cuda.synchronize()
     with capture_triton_launches() as launched:
@@ -1500,7 +1500,12 @@ def test_gpu_m1_wide_k_and_paired_shared_gate_regimes(
             x, w, top_k=top_k, scoring=scoring, correction_bias=corr, shared_gate_weight=sw
         )
         torch.cuda.synchronize()
-    assert launched == ["moe_router_splitk_simt_kernel"]
+    expected = (
+        ["moe_router_splitk_simt_kernel"]
+        if num_experts <= 1024
+        else ["moe_router_splitk_simt_kernel", "moe_router_reduce_topk_kernel"]
+    )
+    assert launched == expected
 
     ref_ids, ref_wts = moe_router_reference(
         x, w, top_k=top_k, scoring=scoring, correction_bias=corr, shared_gate_weight=sw
@@ -2028,21 +2033,32 @@ def test_select_moe_router_plan_fused_simt_policy() -> None:
         rows=8, num_experts=256, hidden_size=2048, top_k=8, num_shared_experts=1, num_shared_gates=1
     )
     dsv3_m2 = MoERouterInputs(rows=2, num_experts=256, hidden_size=7168, top_k=8)
+    e1024_m1 = MoERouterInputs(rows=1, num_experts=1024, hidden_size=2048, top_k=32)
     large_e_m1 = MoERouterInputs(rows=1, num_experts=2048, hidden_size=2048, top_k=64)
+    large_e_m4 = MoERouterInputs(rows=4, num_experts=2048, hidden_size=256, top_k=64)
 
     for arch in ("sm80", "sm86", "sm89", "sm120", "sm121"):
         tgt = AcceleratorTarget("cuda", arch)
-        p1 = select_moe_router_plan(tgt, qwen4_m1)
-        assert p1.splitk is not None
-        assert p1.splitk.mode == "simt"
-        assert p1.splitk.block_m == 1
-        assert p1.fuse_topk is True
-        assert p1.splitk.num_warps == 4
+        for inp in (qwen4_m1, e1024_m1):
+            plan = select_moe_router_plan(tgt, inp)
+            assert plan.splitk is not None
+            assert (
+                plan.splitk.mode,
+                plan.splitk.block_m,
+                plan.splitk.num_warps,
+                plan.fuse_topk,
+            ) == (
+                "simt",
+                1,
+                4,
+                True,
+            )
 
+        # E=2048 requires 8-warp Stage-2 top-k (> 4-warp SIMT), so keep it 2-stage.
         p_big = select_moe_router_plan(tgt, large_e_m1)
         assert p_big.splitk is not None
-        assert p_big.fuse_topk is True
-        assert p_big.splitk.num_warps == 8
+        assert p_big.topk is not None
+        assert (p_big.fuse_topk, p_big.splitk.num_warps, p_big.topk.num_warps) == (False, 4, 8)
 
         p4 = select_moe_router_plan(tgt, qwen4_m4)
         assert p4.splitk is not None
@@ -2050,34 +2066,33 @@ def test_select_moe_router_plan_fused_simt_policy() -> None:
 
     for arch in ("gfx1200", "gfx1201"):
         tgt = AcceleratorTarget("hip", arch)
-        p1 = select_moe_router_plan(tgt, qwen4_m1)
-        assert p1.splitk is not None
-        assert p1.splitk.mode == "simt"
-        assert p1.splitk.block_m == 1
-        assert p1.fuse_topk is True
+        # M=1 (E<=1024) and L2-resident small batches (M=4, 2.11M elems <= 3.2M) stay 1-launch SIMT.
+        for inp in (qwen4_m1, qwen4_m4, e1024_m1):
+            plan = select_moe_router_plan(tgt, inp)
+            assert plan.splitk is not None
+            assert (
+                plan.splitk.mode,
+                plan.splitk.block_m,
+                plan.splitk.num_warps,
+                plan.fuse_topk,
+            ) == (
+                "simt",
+                1,
+                4,
+                True,
+            )
 
-        # L2-resident small batch (M=4, 2.11M elems <= 3.2M) stays on 1-launch fused SIMT.
-        p4 = select_moe_router_plan(tgt, qwen4_m4)
-        assert p4.splitk is not None
-        assert p4.splitk.mode == "simt"
-        assert p4.splitk.block_m == 1
-        assert p4.fuse_topk is True
+        # Larger footprint (M=8 Qwen4, M=2 DSv3) or E=2048 M=4 switches to 2-stage TC.
+        for inp in (qwen4_m8, dsv3_m2, large_e_m4):
+            plan = select_moe_router_plan(tgt, inp)
+            assert plan.splitk is not None
+            assert (plan.splitk.mode, plan.fuse_topk) == ("tc", False)
 
-        # Larger footprint (M=8 Qwen4 or M=2 DSv3) switches to 2-stage TC.
-        p8 = select_moe_router_plan(tgt, qwen4_m8)
-        assert p8.splitk is not None
-        assert p8.splitk.mode == "tc"
-        assert p8.fuse_topk is False
-        pd2 = select_moe_router_plan(tgt, dsv3_m2)
-        assert pd2.splitk is not None
-        assert pd2.splitk.mode == "tc"
-        assert pd2.fuse_topk is False
-
-        # E=2048 fused SIMT bumps warps to 8 so register-resident tl.topk stays 0-spill.
+        # E=2048 M=1 needs 8-warp top-k (> 4-warp SIMT), so keep it 2-stage (4w SIMT + 8w Stage 2).
         p_big = select_moe_router_plan(tgt, large_e_m1)
         assert p_big.splitk is not None
-        assert p_big.fuse_topk is True
-        assert p_big.splitk.num_warps == 8
+        assert p_big.topk is not None
+        assert (p_big.fuse_topk, p_big.splitk.num_warps, p_big.topk.num_warps) == (False, 4, 8)
 
 
 @pytest.mark.gpu

@@ -118,15 +118,17 @@ class NvidiaBackend:
                 multi_row_max_block_k=multi_row_max_bk,
                 target_ctas=eff_sms * simt.ctas_per_sm,
             )
-            fuse_topk = block_m == 1
-            simt_warps = max(simt.num_warps, topk_plan.num_warps) if fuse_topk else simt.num_warps
+            # Only fuse top-k when Stage 2 fits in Stage 1's warp schedule (E <= 1024); E > 1024
+            # needs 8 warps and 2048+ CTAs, where single-counter atomic contention and halved CTA
+            # occupancy lose to 2-stage (4-warp Stage 1 + 8-warp Stage 2).
+            fuse_topk = block_m == 1 and topk_plan.num_warps <= simt.num_warps
             splitk_plan = MoERouterSplitKPlan(
                 mode="simt",
                 block_m=block_m,
                 block_n=1,
                 block_k=block_k,
                 split_k=split_k,
-                num_warps=simt_warps,
+                num_warps=simt.num_warps,
                 num_stages=1,
             )
 

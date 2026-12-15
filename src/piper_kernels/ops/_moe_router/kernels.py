@@ -261,6 +261,7 @@ def _stage1_prep_row(
     has_static_scale: tl.constexpr,
     k_contiguous: tl.constexpr,
     use_pdl: tl.constexpr,
+    launch_dependents: tl.constexpr,
     accelerator_backend: tl.constexpr,
 ):
     """Run one Stage-1 piggybacked ConvRot INT8 prep CTA with PDL wait/signal framing."""
@@ -281,7 +282,7 @@ def _stage1_prep_row(
         k_contiguous=k_contiguous,
         accelerator_backend=accelerator_backend,
     )
-    gdc_launch_dependents(use_pdl)
+    gdc_launch_dependents(launch_dependents)
 
 
 @triton.jit
@@ -426,6 +427,7 @@ def moe_router_splitk_tc_kernel(
                 has_static_scale=has_static_scale,
                 k_contiguous=k_contiguous,
                 use_pdl=use_pdl,
+                launch_dependents=use_pdl,
                 accelerator_backend=accelerator_backend,
             )
             return
@@ -665,6 +667,7 @@ def moe_router_splitk_simt_kernel(
                 has_static_scale=has_static_scale,
                 k_contiguous=k_contiguous,
                 use_pdl=use_pdl,
+                launch_dependents=use_pdl and (not fuse_topk),
                 accelerator_backend=accelerator_backend,
             )
             return

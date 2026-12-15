@@ -57,7 +57,7 @@ _FUSED_SIMT_SIG: dict[str, str] = {
     ("block_e", "block_k_out", "block_s", "num_warps", "prep_chunks"),
     [
         pytest.param(256, 8, 2, 4, 2, id="e256-k8-prep2-w4"),
-        pytest.param(2048, 64, 64, 8, 0, id="e2048-k64-noprep-w8"),
+        pytest.param(1024, 64, 64, 4, 0, id="e1024-k64-noprep-w4"),
     ],
 )
 def test_offline_fused_simt_nvidia_compile_zero_spills(
@@ -113,7 +113,8 @@ def test_offline_fused_simt_nvidia_compile_zero_spills(
     assert ".cg." in ptx
     if use_pdl:
         assert "griddepcontrol.wait" in ptx
-        assert "griddepcontrol.launch_dependents" in ptx
+        # Only the winning last CTA signals dependents (not the prep CTA when prep_chunks > 0).
+        assert ptx.count("griddepcontrol.launch_dependents") == 1
 
 
 @REQUIRES_LINUX_HIP
@@ -121,7 +122,7 @@ def test_offline_fused_simt_nvidia_compile_zero_spills(
     ("block_e", "block_k_out", "block_s", "num_warps", "prep_chunks"),
     [
         pytest.param(256, 8, 2, 4, 2, id="e256-k8-prep2-w4"),
-        pytest.param(2048, 64, 64, 8, 0, id="e2048-k64-noprep-w8"),
+        pytest.param(1024, 64, 64, 4, 0, id="e1024-k64-noprep-w4"),
     ],
 )
 def test_offline_fused_simt_amd_compile_zero_spills(
