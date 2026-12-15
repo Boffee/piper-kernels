@@ -9,6 +9,7 @@ SCAN_BLOCK_SIZES: tuple[int, ...] = (64, 128, 256, 512, 1024)
 S3_BLOCK_SIZES: tuple[int, ...] = (128, 256, 512, 1024)
 TRANSFER_BLOCK_WORDS: tuple[int, ...] = (256, 512, 1024, 2048, 4096, 8192)
 MAX_TRANSFER_GRID_LIMIT = 4096
+MAX_SCATTER_GRID_LIMIT = 64
 
 
 def next_pow2(n: int) -> int:
@@ -18,14 +19,12 @@ def next_pow2(n: int) -> int:
 
 @dataclass(frozen=True, slots=True)
 class EwmaConfig:
-    """Shared EWMA fetch and rebalance directory planner launch knobs."""
+    """Shared EWMA ``SlotDirectory`` fetch, wave-plan, and wave-map launch knobs."""
 
     small_block_scan: int
     small_warps: int
     large_block_scan: int
     large_warps: int
-    rebalance_block: int
-    rebalance_warps: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,21 +37,14 @@ class S3FifoConfig:
 
 @dataclass(frozen=True, slots=True)
 class TransferConfig:
-    """Shared UVA byte-slab transfer and write-through geometry knobs."""
+    """Shared UVA byte-slab transfer, write-through, and scatter geometry knobs."""
 
     small_warps: int
     medium_block_words: int
     large_block_words: int
     large_warps: int
     max_grid: int
-
-
-@dataclass(frozen=True, slots=True)
-class WavesConfig:
-    """Shared transient scratch wave staging launch knobs."""
-
-    stage_block: int
-    stage_warps: int
+    scatter_max_grid: int = 16
 
 
 _DEFAULT_TRANSFER_CONFIG = TransferConfig(
@@ -61,6 +53,7 @@ _DEFAULT_TRANSFER_CONFIG = TransferConfig(
     large_block_words=4096,
     large_warps=8,
     max_grid=512,
+    scatter_max_grid=16,
 )
 
 
@@ -81,8 +74,6 @@ def validate_ewma_config(cfg: EwmaConfig, *, label: str = "ewma") -> None:
     _require_in_ints(cfg.small_warps, WARP_COUNTS, label=label, field="small_warps")
     _require_in_ints(cfg.large_block_scan, SCAN_BLOCK_SIZES, label=label, field="large_block_scan")
     _require_in_ints(cfg.large_warps, WARP_COUNTS, label=label, field="large_warps")
-    _require_in_ints(cfg.rebalance_block, SCAN_BLOCK_SIZES, label=label, field="rebalance_block")
-    _require_in_ints(cfg.rebalance_warps, WARP_COUNTS, label=label, field="rebalance_warps")
 
 
 def validate_s3_fifo_config(cfg: S3FifoConfig, *, label: str = "s3_fifo") -> None:
@@ -112,12 +103,13 @@ def validate_transfer_config(cfg: TransferConfig, *, label: str = "transfer") ->
             f"{label}: max_grid must be an int in [1, {MAX_TRANSFER_GRID_LIMIT}], "
             f"got {cfg.max_grid!r}"
         )
-
-
-def validate_waves_config(cfg: WavesConfig, *, label: str = "waves") -> None:
-    """Validate physical and ABI invariants for a ``WavesConfig``."""
-    _require_in_ints(cfg.stage_block, SCAN_BLOCK_SIZES, label=label, field="stage_block")
-    _require_in_ints(cfg.stage_warps, WARP_COUNTS, label=label, field="stage_warps")
+    if type(cfg.scatter_max_grid) is not int or not (
+        1 <= cfg.scatter_max_grid <= MAX_SCATTER_GRID_LIMIT
+    ):
+        raise ValueError(
+            f"{label}: scatter_max_grid must be an int in [1, {MAX_SCATTER_GRID_LIMIT}], "
+            f"got {cfg.scatter_max_grid!r}"
+        )
 
 
 def resolve_query_tile_dims(
@@ -151,6 +143,7 @@ def select_transfer_geometry(
 
 
 __all__ = [
+    "MAX_SCATTER_GRID_LIMIT",
     "MAX_TRANSFER_GRID_LIMIT",
     "S3_BLOCK_SIZES",
     "SCAN_BLOCK_SIZES",
@@ -159,12 +152,10 @@ __all__ = [
     "EwmaConfig",
     "S3FifoConfig",
     "TransferConfig",
-    "WavesConfig",
     "next_pow2",
     "resolve_query_tile_dims",
     "select_transfer_geometry",
     "validate_ewma_config",
     "validate_s3_fifo_config",
     "validate_transfer_config",
-    "validate_waves_config",
 ]

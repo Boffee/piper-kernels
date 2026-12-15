@@ -46,12 +46,12 @@ from ._helpers import (
 # Explicit manifest of all torch.library.custom_op registrations in src/piper_kernels/.
 REGISTERED_CUSTOM_OPS: frozenset[str] = frozenset(
     {
-        "piper_kernels::cache_ewma_fetch_",
-        "piper_kernels::cache_ewma_rebalance_",
+        "piper_kernels::cache_build_wave_map_",
+        "piper_kernels::cache_plan_fetch_",
         "piper_kernels::cache_plan_waves_",
         "piper_kernels::cache_s3_fifo_fetch_",
         "piper_kernels::cache_s3_fifo_put_",
-        "piper_kernels::cache_stage_wave_",
+        "piper_kernels::cache_scatter_slabs_",
         "piper_kernels::causal_conv1d",
         "piper_kernels::convrot_int8_add_",
         "piper_kernels::convrot_int8_addmm_",

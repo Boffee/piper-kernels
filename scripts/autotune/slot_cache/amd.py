@@ -1,4 +1,4 @@
-"""AMD RDNA4 Model C autotuning stages for ``SlotCache``."""
+"""AMD RDNA4 Model C autotuning stages for ``cache``."""
 
 from __future__ import annotations
 
@@ -10,6 +10,6 @@ from ._harness import register_shared_stages
 
 _AMD = VendorPlugin(("hip",), amd_tuning, amd_tuning.resolve_arch_tuning, amd_backend.make_backend)
 
-EWMA, S3_FIFO, TRANSFER, WAVES = register_shared_stages(_AMD, vendor_label="AMD RDNA4")
+EWMA, S3_FIFO, TRANSFER = register_shared_stages(_AMD, vendor_label="AMD RDNA4")
 
-__all__ = ["EWMA", "S3_FIFO", "TRANSFER", "WAVES"]
+__all__ = ["EWMA", "S3_FIFO", "TRANSFER"]

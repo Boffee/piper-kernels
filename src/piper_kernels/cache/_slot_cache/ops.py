@@ -10,24 +10,43 @@ import torch
 
 from piper_kernels._validation import INT64_MAX
 
-from .._cache import SlotCache
+from .._cache import SlotCache, SlotDirectory
 from . import dispatch
-from .contracts import UvaSlabOperands
 from .validation import (
-    ewma_policy_specs,
+    INT32_MAX,
+    is_fake_or_compiling,
+    reject_autograd,
     require_bool,
     require_int_in_range,
-    s3_policy_specs,
+    require_positive_aligned_bytes,
+    require_strided,
+    validate_build_wave_map_inputs,
     validate_cache_inputs,
     validate_decay,
-    validate_even_scratch,
-    validate_ewma_fetch_args,
+    validate_directory_plan_inputs,
+    validate_directory_tensor,
     validate_hysteresis,
     validate_id_tensor,
     validate_int_in_range,
-    validate_plan_waves_inputs,
-    validate_stage_wave_inputs,
+    validate_item_subrange,
+    validate_scatter_slabs_inputs,
 )
+
+
+@dataclass(frozen=True, slots=True)
+class FetchPlan:
+    """GPU fetch plan produced by :func:`cache_plan_fetch_` for host-staged delivery.
+
+    ``slot_ids`` holds resolved global slots (``slot_base + local_slot``, or ``-1`` for
+    invalid/unmapped IDs). ``miss_items[0:num_misses]`` holds global item IDs to stage,
+    and ``dst_slots[0:num_misses]`` holds directory-local destination slots in
+    ``[0, num_resident + num_scratch)`` (padded with ``-1`` after ``num_misses``).
+    """
+
+    slot_ids: torch.Tensor
+    miss_items: torch.Tensor
+    dst_slots: torch.Tensor
+    num_misses: torch.Tensor
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,233 +76,6 @@ def _make_autograd_guard(op_default: Callable[..., object], operator: str) -> Ca
     return _guard
 
 
-def _transfer_slabs(
-    slabs: tuple[UvaSlabOperands, ...],
-    copy_h: torch.Tensor,
-    copy_v: torch.Tensor,
-    copy_swap: torch.Tensor | None,
-    num_copies: torch.Tensor,
-    max_copies: int,
-    is_exclusive: bool,
-    *,
-    copy_tier_ids: torch.Tensor | None = None,
-    use_pdl: bool = False,
-) -> None:
-    dispatch.launch_uva_transfer_slabs(
-        slabs,
-        copy_host_ids=copy_h,
-        copy_dev_slots=copy_v,
-        copy_is_swap=copy_swap,
-        num_copies=num_copies,
-        max_copies=max_copies,
-        allow_swap=is_exclusive,
-        copy_tier_ids=copy_tier_ids,
-        use_pdl=use_pdl,
-    )
-
-
-def _cache_ewma_fetch_impl(  # noqa: PLR0913, PLR0917 - flat custom_op schema required by torch.library
-    requested_ids: torch.Tensor,
-    hosts: list[torch.Tensor],
-    devices: list[torch.Tensor],
-    host_offsets: list[torch.Tensor | None],
-    dev_offsets: list[torch.Tensor | None],
-    slot_bytes: list[int],
-    item_to_slot: torch.Tensor,
-    item_to_host: torch.Tensor,
-    slot_to_item: torch.Tensor,
-    scratch_items: torch.Tensor,
-    ewma: torch.Tensor,
-    hit_count: torch.Tensor,
-    step: torch.Tensor,
-    ewma_state: torch.Tensor,
-    slot_base: int,
-    promote: bool,
-    max_promote: int,
-    decay: float,
-    hysteresis: float,
-    is_exclusive: bool,
-    tier_bytes: list[torch.Tensor | None] | None = None,
-    tier_table: torch.Tensor | None = None,
-) -> torch.Tensor:
-    validate_ewma_fetch_args(
-        requested_ids, item_to_slot.device, promote, max_promote, decay, hysteresis
-    )
-    n_host, slabs, _, fake = validate_cache_inputs(
-        operator="cache_fetch_",
-        hosts=hosts,
-        devices=devices,
-        host_offsets=host_offsets,
-        dev_offsets=dev_offsets,
-        slot_bytes=slot_bytes,
-        item_to_slot=item_to_slot,
-        item_to_host=item_to_host,
-        slot_to_item=slot_to_item,
-        scratch_items=scratch_items,
-        step=step,
-        policy_specs_fn=ewma_policy_specs(
-            ewma, hit_count, ewma_state, num_scratch=scratch_items.shape[0], mutable=True
-        ),
-        slot_base=slot_base,
-        is_exclusive=is_exclusive,
-        host_mutable=is_exclusive,
-        extra_readonly=(("requested_ids", requested_ids),),
-        tier_bytes=tier_bytes,
-        tier_table=tier_table,
-    )
-    if fake:
-        return torch.empty(requested_ids.shape, dtype=torch.int32, device=item_to_slot.device)
-
-    req_contig = requested_ids.contiguous()
-    eff_max = requested_ids.numel() if max_promote < 0 else max_promote
-    copy_h, copy_v, copy_swap, copy_tier, num_copies, out_flat, max_copies = (
-        dispatch.launch_ewma_fetch_plan(
-            requested_ids_flat=req_contig.view(-1),
-            item_to_slot=item_to_slot,
-            item_to_host=item_to_host,
-            slot_to_item=slot_to_item,
-            scratch_items=scratch_items,
-            ewma=ewma,
-            hit_count=hit_count,
-            step=step,
-            ewma_state=ewma_state,
-            num_host_slots=n_host,
-            slot_base=slot_base,
-            promote=promote,
-            max_promote=eff_max,
-            decay=decay,
-            hysteresis=hysteresis,
-            is_exclusive=is_exclusive,
-            tier_table=tier_table,
-            use_pdl=True,
-        )
-    )
-    _transfer_slabs(
-        slabs,
-        copy_h,
-        copy_v,
-        copy_swap,
-        num_copies,
-        max_copies,
-        is_exclusive,
-        copy_tier_ids=copy_tier,
-        use_pdl=True,
-    )
-    return out_flat.view(requested_ids.shape)
-
-
-_cache_ewma_fetch_op = torch.library.custom_op(
-    "piper_kernels::cache_ewma_fetch_",
-    _cache_ewma_fetch_impl,
-    mutates_args=(
-        "hosts",
-        "devices",
-        "item_to_slot",
-        "item_to_host",
-        "slot_to_item",
-        "scratch_items",
-        "ewma",
-        "hit_count",
-        "step",
-        "ewma_state",
-    ),
-)
-_cache_ewma_fetch_op.register_fake(_cache_ewma_fetch_impl)
-
-
-def _cache_ewma_rebalance_impl(  # noqa: PLR0913, PLR0917 - flat custom_op schema required by torch.library
-    hosts: list[torch.Tensor],
-    devices: list[torch.Tensor],
-    host_offsets: list[torch.Tensor | None],
-    dev_offsets: list[torch.Tensor | None],
-    slot_bytes: list[int],
-    item_to_slot: torch.Tensor,
-    item_to_host: torch.Tensor,
-    slot_to_item: torch.Tensor,
-    scratch_items: torch.Tensor,
-    ewma: torch.Tensor,
-    hit_count: torch.Tensor,
-    step: torch.Tensor,
-    ewma_state: torch.Tensor,
-    slot_base: int,
-    max_swaps: int,
-    hysteresis: float,
-    is_exclusive: bool,
-    tier_bytes: list[torch.Tensor | None] | None = None,
-    tier_table: torch.Tensor | None = None,
-) -> None:
-    validate_int_in_range(max_swaps, name="max_swaps", minimum=-1)
-    validate_hysteresis(hysteresis)
-    n_host, slabs, _, fake = validate_cache_inputs(
-        operator="cache_rebalance_",
-        hosts=hosts,
-        devices=devices,
-        host_offsets=host_offsets,
-        dev_offsets=dev_offsets,
-        slot_bytes=slot_bytes,
-        item_to_slot=item_to_slot,
-        item_to_host=item_to_host,
-        slot_to_item=slot_to_item,
-        scratch_items=scratch_items,
-        step=step,
-        policy_specs_fn=ewma_policy_specs(
-            ewma, hit_count, ewma_state, num_scratch=scratch_items.shape[0], mutable=False
-        ),
-        slot_base=slot_base,
-        is_exclusive=is_exclusive,
-        host_mutable=is_exclusive,
-        check_mutable_step=False,
-        tier_bytes=tier_bytes,
-        tier_table=tier_table,
-    )
-    if fake:
-        return
-
-    eff_max = int(slot_to_item.shape[0]) if max_swaps < 0 else max_swaps
-    copy_h, copy_v, copy_swap, copy_tier, num_copies, max_copies = (
-        dispatch.launch_ewma_rebalance_plan(
-            item_to_slot=item_to_slot,
-            item_to_host=item_to_host,
-            slot_to_item=slot_to_item,
-            scratch_items=scratch_items,
-            ewma=ewma,
-            num_host_slots=n_host,
-            slot_base=slot_base,
-            max_swaps=eff_max,
-            hysteresis=hysteresis,
-            is_exclusive=is_exclusive,
-            tier_table=tier_table,
-            use_pdl=True,
-        )
-    )
-    _transfer_slabs(
-        slabs,
-        copy_h,
-        copy_v,
-        copy_swap,
-        num_copies,
-        max_copies,
-        is_exclusive,
-        copy_tier_ids=copy_tier,
-        use_pdl=True,
-    )
-
-
-_cache_ewma_rebalance_op = torch.library.custom_op(
-    "piper_kernels::cache_ewma_rebalance_",
-    _cache_ewma_rebalance_impl,
-    mutates_args=(
-        "hosts",
-        "devices",
-        "item_to_slot",
-        "item_to_host",
-        "slot_to_item",
-        "scratch_items",
-    ),
-)
-_cache_ewma_rebalance_op.register_fake(_cache_ewma_rebalance_impl)
-
-
 def _cache_s3_fifo_fetch_impl(  # noqa: PLR0913, PLR0917 - flat custom_op schema required by torch.library
     requested_ids: torch.Tensor,
     hosts: list[torch.Tensor],
@@ -302,7 +94,6 @@ def _cache_s3_fifo_fetch_impl(  # noqa: PLR0913, PLR0917 - flat custom_op schema
     slot_base: int,
     promote: bool,
     max_promote: int,
-    is_exclusive: bool,
 ) -> torch.Tensor:
     validate_id_tensor(
         requested_ids, name="requested_ids", operator="cache_fetch_", device=item_to_slot.device
@@ -321,10 +112,11 @@ def _cache_s3_fifo_fetch_impl(  # noqa: PLR0913, PLR0917 - flat custom_op schema
         slot_to_item=slot_to_item,
         scratch_items=scratch_items,
         step=step,
-        policy_specs_fn=s3_policy_specs(s3_state, s3_flags, s3_stamp),
+        s3_state=s3_state,
+        s3_flags=s3_flags,
+        s3_stamp=s3_stamp,
         slot_base=slot_base,
-        is_exclusive=is_exclusive,
-        host_mutable=is_exclusive,
+        host_mutable=False,
         extra_readonly=(("requested_ids", requested_ids),),
     )
     if fake:
@@ -332,27 +124,29 @@ def _cache_s3_fifo_fetch_impl(  # noqa: PLR0913, PLR0917 - flat custom_op schema
 
     req_contig = requested_ids.contiguous()
     eff_max = requested_ids.numel() if max_promote < 0 else max_promote
-    copy_h, copy_v, copy_swap, num_copies, out_flat, max_copies = (
-        dispatch.launch_s3_fifo_fetch_plan(
-            requested_ids_flat=req_contig.view(-1),
-            item_to_slot=item_to_slot,
-            item_to_host=item_to_host,
-            slot_to_item=slot_to_item,
-            scratch_items=scratch_items,
-            step=step,
-            s3_state=s3_state,
-            s3_flags=s3_flags,
-            s3_stamp=s3_stamp,
-            num_host_slots=n_host,
-            slot_base=slot_base,
-            promote=promote,
-            max_promote=eff_max,
-            is_exclusive=is_exclusive,
-            use_pdl=True,
-        )
+    copy_h, copy_v, num_copies, out_flat, max_copies = dispatch.launch_s3_fifo_fetch_plan(
+        requested_ids_flat=req_contig.view(-1),
+        item_to_slot=item_to_slot,
+        item_to_host=item_to_host,
+        slot_to_item=slot_to_item,
+        scratch_items=scratch_items,
+        step=step,
+        s3_state=s3_state,
+        s3_flags=s3_flags,
+        s3_stamp=s3_stamp,
+        num_host_slots=n_host,
+        slot_base=slot_base,
+        promote=promote,
+        max_promote=eff_max,
+        use_pdl=True,
     )
-    _transfer_slabs(
-        slabs, copy_h, copy_v, copy_swap, num_copies, max_copies, is_exclusive, use_pdl=True
+    dispatch.launch_uva_transfer_slabs(
+        slabs,
+        copy_host_ids=copy_h,
+        copy_dev_slots=copy_v,
+        num_copies=num_copies,
+        max_copies=max_copies,
+        use_pdl=True,
     )
     return out_flat.view(requested_ids.shape)
 
@@ -361,10 +155,8 @@ _cache_s3_fifo_fetch_op = torch.library.custom_op(
     "piper_kernels::cache_s3_fifo_fetch_",
     _cache_s3_fifo_fetch_impl,
     mutates_args=(
-        "hosts",
         "devices",
         "item_to_slot",
-        "item_to_host",
         "slot_to_item",
         "scratch_items",
         "step",
@@ -409,9 +201,10 @@ def _cache_s3_fifo_put_impl(  # noqa: PLR0913, PLR0917 - flat custom_op schema r
         slot_to_item=slot_to_item,
         scratch_items=scratch_items,
         step=step,
-        policy_specs_fn=s3_policy_specs(s3_state, s3_flags, s3_stamp),
+        s3_state=s3_state,
+        s3_flags=s3_flags,
+        s3_stamp=s3_stamp,
         slot_base=slot_base,
-        is_exclusive=False,
         host_mutable=True,
         extra_readonly=(("item_ids", item_ids),),
         sources=sources,
@@ -475,132 +268,145 @@ _cache_s3_fifo_put_op = torch.library.custom_op(
 _cache_s3_fifo_put_op.register_fake(_cache_s3_fifo_put_impl)
 
 
-def _cache_stage_wave_impl(  # noqa: PLR0913, PLR0917 - flat custom_op schema required by torch.library
-    miss_items: torch.Tensor,
-    num_misses: torch.Tensor,
-    hosts: list[torch.Tensor],
-    devices: list[torch.Tensor],
-    host_offsets: list[torch.Tensor | None],
-    dev_offsets: list[torch.Tensor | None],
-    slot_bytes: list[int],
+def _cache_plan_fetch_impl(  # noqa: PLR0913, PLR0917 - flat custom_op schema required by torch.library
+    requested_ids: torch.Tensor,
     item_to_slot: torch.Tensor,
-    item_to_host: torch.Tensor,
+    slot_to_item: torch.Tensor,
     scratch_items: torch.Tensor,
-    wave_to_slot: torch.Tensor,
-    num_resident: int,
+    ewma: torch.Tensor,
+    ewma_state: torch.Tensor,
+    item_tier: torch.Tensor | None,
+    tier_ranges: torch.Tensor | None,
+    out_miss_items: torch.Tensor,
+    out_dst_slots: torch.Tensor,
+    out_num_misses: torch.Tensor,
     slot_base: int,
-    wave: int,
-    tier_bytes: list[torch.Tensor | None] | None = None,
-    tier_table: torch.Tensor | None = None,
-    double_buffer: bool = False,
-) -> None:
-    n_host, slabs, fake = validate_stage_wave_inputs(
-        miss_items=miss_items,
-        num_misses=num_misses,
-        hosts=hosts,
-        devices=devices,
-        host_offsets=host_offsets,
-        dev_offsets=dev_offsets,
-        slot_bytes=slot_bytes,
-        tier_bytes=tier_bytes,
+    item_offset: int,
+    item_count: int,
+    promote: bool,
+    max_promote: int,
+    decay: float,
+    hysteresis: float,
+) -> torch.Tensor:
+    req, off, cnt, resolved_decay, resolved_hyst, fake = validate_directory_plan_inputs(
+        operator="cache_plan_fetch_",
+        requested_ids=requested_ids,
         item_to_slot=item_to_slot,
-        item_to_host=item_to_host,
+        slot_to_item=slot_to_item,
         scratch_items=scratch_items,
-        wave_to_slot=wave_to_slot,
-        tier_table=tier_table,
-        num_resident=num_resident,
+        ewma=ewma,
+        ewma_state=ewma_state,
+        item_tier=item_tier,
+        tier_ranges=tier_ranges,
+        out_miss_items=out_miss_items,
+        out_dst_slots=out_dst_slots,
+        out_num_misses=out_num_misses,
         slot_base=slot_base,
-        wave=wave,
-        double_buffer=double_buffer,
+        item_offset=item_offset,
+        item_count=item_count,
+        promote=promote,
+        max_promote=max_promote,
+        decay=decay,
+        hysteresis=hysteresis,
     )
     if fake:
-        return
+        return torch.empty(req.shape, dtype=torch.int32, device=item_to_slot.device)
 
-    copy_h, copy_v, copy_tier, num_copies, max_copies = dispatch.launch_stage_wave_plan(
-        miss_items=miss_items,
-        num_misses=num_misses,
+    req_contig = req.contiguous()
+    eff_max = req.numel() if max_promote < 0 else max_promote
+    out_flat = dispatch.launch_directory_plan_fetch(
+        requested_ids_flat=req_contig.view(-1),
         item_to_slot=item_to_slot,
-        item_to_host=item_to_host,
+        slot_to_item=slot_to_item,
         scratch_items=scratch_items,
-        tier_table=tier_table,
-        wave_to_slot=wave_to_slot,
-        num_resident=num_resident,
-        num_host_slots=n_host,
+        ewma=ewma,
+        ewma_state=ewma_state,
+        item_tier=item_tier,
+        tier_ranges=tier_ranges,
+        out_miss_items=out_miss_items,
+        out_dst_slots=out_dst_slots,
+        out_num_misses=out_num_misses,
         slot_base=slot_base,
-        wave=wave,
-        double_buffer=double_buffer,
+        item_offset=int(off),
+        item_count=int(cnt),
+        promote=promote,
+        max_promote=eff_max,
+        decay=resolved_decay,
+        hysteresis=resolved_hyst,
     )
-    _transfer_slabs(
-        slabs,
-        copy_h,
-        copy_v,
-        None,
-        num_copies,
-        max_copies,
-        is_exclusive=False,
-        copy_tier_ids=copy_tier,
-    )
+    return out_flat.view(req.shape)
 
 
-_cache_stage_wave_op = torch.library.custom_op(
-    "piper_kernels::cache_stage_wave_",
-    _cache_stage_wave_impl,
-    mutates_args=("devices", "item_to_slot", "scratch_items", "wave_to_slot"),
+_cache_plan_fetch_op = torch.library.custom_op(
+    "piper_kernels::cache_plan_fetch_",
+    _cache_plan_fetch_impl,
+    mutates_args=(
+        "item_to_slot",
+        "slot_to_item",
+        "scratch_items",
+        "ewma",
+        "ewma_state",
+        "out_miss_items",
+        "out_dst_slots",
+        "out_num_misses",
+    ),
 )
-_cache_stage_wave_op.register_fake(_cache_stage_wave_impl)
+_cache_plan_fetch_op.register_fake(_cache_plan_fetch_impl)
 
 
 def _cache_plan_waves_impl(  # noqa: PLR0913, PLR0917 - flat custom_op schema required by torch.library
     requested_ids: torch.Tensor,
     item_to_slot: torch.Tensor,
-    item_to_host: torch.Tensor,
     scratch_items: torch.Tensor,
     ewma: torch.Tensor,
-    hit_count: torch.Tensor,
-    step: torch.Tensor,
     ewma_state: torch.Tensor,
+    item_tier: torch.Tensor | None,
+    out_miss_items: torch.Tensor,
+    out_num_misses: torch.Tensor,
     num_resident: int,
-    num_host_slots: int,
     slot_base: int,
+    num_tiers: int,
+    item_offset: int,
+    item_count: int,
     update_stats: bool,
     decay: float,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    req, resolved_decay, fake = validate_plan_waves_inputs(
+) -> None:
+    req, off, cnt, resolved_decay, _, fake = validate_directory_plan_inputs(
+        operator="cache_plan_waves_",
         requested_ids=requested_ids,
         item_to_slot=item_to_slot,
-        item_to_host=item_to_host,
         scratch_items=scratch_items,
         ewma=ewma,
-        hit_count=hit_count,
-        step=step,
         ewma_state=ewma_state,
+        item_tier=item_tier,
+        out_miss_items=out_miss_items,
+        out_num_misses=out_num_misses,
         num_resident=num_resident,
-        num_host_slots=num_host_slots,
         slot_base=slot_base,
+        num_tiers=num_tiers,
+        item_offset=item_offset,
+        item_count=item_count,
         update_stats=update_stats,
         decay=decay,
     )
-    device = item_to_slot.device
     if fake:
-        miss_cap = torch.sym_min(req.numel(), item_to_slot.shape[0])
-        return (
-            torch.empty((miss_cap,), dtype=torch.int32, device=device),
-            torch.empty((1,), dtype=torch.int32, device=device),
-        )
+        return
 
     req_contig = req.contiguous()
-    return dispatch.launch_plan_waves(
+    dispatch.launch_directory_plan_waves(
         requested_ids_flat=req_contig.view(-1),
         item_to_slot=item_to_slot,
-        item_to_host=item_to_host,
         scratch_items=scratch_items,
         ewma=ewma,
-        hit_count=hit_count,
-        step=step,
         ewma_state=ewma_state,
+        item_tier=item_tier,
+        out_miss_items=out_miss_items,
+        out_num_misses=out_num_misses,
         num_resident=num_resident,
-        num_host_slots=num_host_slots,
         slot_base=slot_base,
+        num_tiers=num_tiers,
+        item_offset=int(off),
+        item_count=int(cnt),
         update_stats=update_stats,
         decay=resolved_decay,
     )
@@ -609,21 +415,122 @@ def _cache_plan_waves_impl(  # noqa: PLR0913, PLR0917 - flat custom_op schema re
 _cache_plan_waves_op = torch.library.custom_op(
     "piper_kernels::cache_plan_waves_",
     _cache_plan_waves_impl,
-    mutates_args=("item_to_slot", "scratch_items", "ewma", "hit_count", "step", "ewma_state"),
+    mutates_args=(
+        "item_to_slot",
+        "scratch_items",
+        "ewma",
+        "ewma_state",
+        "out_miss_items",
+        "out_num_misses",
+    ),
 )
 _cache_plan_waves_op.register_fake(_cache_plan_waves_impl)
 
 
+def _cache_build_wave_map_impl(
+    miss_items: torch.Tensor,
+    num_misses: torch.Tensor,
+    wave_to_slot: torch.Tensor,
+    num_resident: int,
+    num_scratch: int,
+    slot_base: int,
+    wave: int,
+    double_buffer: bool = False,
+) -> None:
+    fake = validate_build_wave_map_inputs(
+        miss_items=miss_items,
+        num_misses=num_misses,
+        wave_to_slot=wave_to_slot,
+        num_resident=num_resident,
+        num_scratch=num_scratch,
+        slot_base=slot_base,
+        wave=wave,
+        double_buffer=double_buffer,
+    )
+    if fake:
+        return
+
+    dispatch.launch_build_wave_map(
+        miss_items=miss_items,
+        num_misses=num_misses,
+        wave_to_slot=wave_to_slot,
+        num_resident=num_resident,
+        num_scratch=num_scratch,
+        slot_base=slot_base,
+        wave=wave,
+        double_buffer=double_buffer,
+    )
+
+
+_cache_build_wave_map_op = torch.library.custom_op(
+    "piper_kernels::cache_build_wave_map_",
+    _cache_build_wave_map_impl,
+    mutates_args=("wave_to_slot",),
+)
+_cache_build_wave_map_op.register_fake(_cache_build_wave_map_impl)
+
+
+def _cache_scatter_slabs_impl(  # noqa: PLR0913, PLR0917 - flat custom_op schema required by torch.library
+    src_slabs: list[torch.Tensor],
+    dst_slabs: list[torch.Tensor],
+    dst_offsets: list[torch.Tensor | None],
+    slot_bytes: list[int],
+    item_bytes: list[torch.Tensor | None],
+    item_ids: torch.Tensor | None,
+    dst_slots: torch.Tensor | None,
+    num_items: torch.Tensor,
+    dst_slot_start: int,
+    slice_start: int,
+    slice_len: int,
+) -> None:
+    slabs, num_dst_slots, plan_cap, num_item_bytes, fake = validate_scatter_slabs_inputs(
+        src_slabs=src_slabs,
+        dst_slabs=dst_slabs,
+        dst_offsets=dst_offsets,
+        slot_bytes=slot_bytes,
+        item_bytes=item_bytes,
+        item_ids=item_ids,
+        dst_slots=dst_slots,
+        num_items=num_items,
+        dst_slot_start=dst_slot_start,
+        slice_start=slice_start,
+        slice_len=slice_len,
+    )
+    if fake:
+        return
+
+    dispatch.launch_scatter_slabs(
+        slabs,
+        item_ids=item_ids,
+        dst_slots=dst_slots,
+        num_items=num_items,
+        num_dst_slots=num_dst_slots,
+        plan_cap=plan_cap,
+        num_item_bytes=num_item_bytes,
+        dst_slot_start=dst_slot_start,
+        slice_start=slice_start,
+        slice_len=slice_len,
+    )
+
+
+_cache_scatter_slabs_op = torch.library.custom_op(
+    "piper_kernels::cache_scatter_slabs_",
+    _cache_scatter_slabs_impl,
+    mutates_args=("dst_slabs",),
+)
+_cache_scatter_slabs_op.register_fake(_cache_scatter_slabs_impl)
+
+
 for _op_name, _op_default, _pub_name in (
     (
-        "piper_kernels::cache_ewma_fetch_",
-        torch.ops.piper_kernels.cache_ewma_fetch_.default,
-        "cache_fetch_",
+        "piper_kernels::cache_build_wave_map_",
+        torch.ops.piper_kernels.cache_build_wave_map_.default,
+        "cache_build_wave_map_",
     ),
     (
-        "piper_kernels::cache_ewma_rebalance_",
-        torch.ops.piper_kernels.cache_ewma_rebalance_.default,
-        "cache_rebalance_",
+        "piper_kernels::cache_plan_fetch_",
+        torch.ops.piper_kernels.cache_plan_fetch_.default,
+        "cache_plan_fetch_",
     ),
     (
         "piper_kernels::cache_plan_waves_",
@@ -641,9 +548,9 @@ for _op_name, _op_default, _pub_name in (
         "cache_put_",
     ),
     (
-        "piper_kernels::cache_stage_wave_",
-        torch.ops.piper_kernels.cache_stage_wave_.default,
-        "cache_stage_wave_",
+        "piper_kernels::cache_scatter_slabs_",
+        torch.ops.piper_kernels.cache_scatter_slabs_.default,
+        "cache_scatter_slabs_",
     ),
 ):
     torch.library.impl(_op_name, "Autograd")(_make_autograd_guard(_op_default, _pub_name))
@@ -659,19 +566,20 @@ def _slab_lists(
     list[torch.Tensor | None],
     list[torch.Tensor | None],
     list[int],
-    list[torch.Tensor | None] | None,
 ]:
-    tier_bytes: list[torch.Tensor | None] | None = (
-        [s._tier_bytes_gpu for s in cache.slabs] if cache._tier_table is not None else None
-    )
     return (
         [s.host for s in cache.slabs],
         [s.device for s in cache.slabs],
         [s.host_offsets for s in cache.slabs],
         [s.device_offsets for s in cache.slabs],
         [s.resolved_slot_bytes for s in cache.slabs],
-        tier_bytes,
     )
+
+
+def _require_sequence_arg(value: object, *, name: str, operator: str) -> list[object]:
+    if isinstance(value, (torch.Tensor, str, bytes)) or not isinstance(value, Sequence):
+        raise TypeError(f"{operator} {name} must be a sequence")
+    return list(value)
 
 
 def cache_fetch_(
@@ -680,37 +588,18 @@ def cache_fetch_(
     *,
     promote: bool = True,
     max_promote: int | None = None,
-    decay: float = 0.99,
-    hysteresis: float = 1.05,
 ) -> torch.Tensor:
-    """Resolve ``requested_ids`` into device slots, pulling misses from pinned host RAM on GPU.
-
-    ``decay`` and ``hysteresis`` apply when ``cache.policy == 'ewma'`` and are ignored for
-    ``policy == 's3_fifo'``.
-    """
+    """Resolve ``requested_ids`` into device slots, pulling misses H2D from pinned host RAM."""
     if not isinstance(cache, SlotCache):
         raise TypeError(f"cache_fetch_ cache must be a SlotCache, got {type(cache).__name__}")
+    require_bool(promote, name="promote")
     resolved_max = (
         -1
         if max_promote is None
         else require_int_in_range(max_promote, name="max_promote", minimum=0, maximum=INT64_MAX)
     )
-    hosts, devices, host_offs, dev_offs, sbytes, tbytes = _slab_lists(cache)
-    if cache.policy == "s3_fifo":
-        return torch.ops.piper_kernels.cache_s3_fifo_fetch_.default(
-            requested_ids,
-            hosts,
-            devices,
-            host_offs,
-            dev_offs,
-            sbytes,
-            *cache.directory_tensors(),
-            cache.slot_base,
-            promote,
-            resolved_max,
-            cache.mode == "exclusive",
-        )
-    return torch.ops.piper_kernels.cache_ewma_fetch_.default(
+    hosts, devices, host_offs, dev_offs, sbytes = _slab_lists(cache)
+    return torch.ops.piper_kernels.cache_s3_fifo_fetch_.default(
         requested_ids,
         hosts,
         devices,
@@ -721,11 +610,6 @@ def cache_fetch_(
         cache.slot_base,
         promote,
         resolved_max,
-        validate_decay(decay),
-        validate_hysteresis(hysteresis),
-        cache.mode == "exclusive",
-        tbytes,
-        cache._tier_table,
     )
 
 
@@ -736,7 +620,7 @@ def cache_put_(
     *,
     admit: bool = True,
 ) -> torch.Tensor:
-    """Commit newly produced GPU slab rows into an ``inclusive`` ``s3_fifo`` cache.
+    """Commit newly produced GPU slab rows into an inclusive ``SlotCache`` (S3-FIFO).
 
     In a single GPU pass per slab, copies ``sources[s][i]`` into pinned host RAM (backing store)
     and, when ``admit=True`` (or ``item_ids[i]`` is already resident), into its VRAM slot.
@@ -744,15 +628,12 @@ def cache_put_(
     """
     if not isinstance(cache, SlotCache):
         raise TypeError(f"cache_put_ cache must be a SlotCache, got {type(cache).__name__}")
-    if cache.mode != "inclusive":
-        raise ValueError(f"cache_put_ requires mode='inclusive', got {cache.mode!r}")
-    if cache.policy != "s3_fifo":
-        raise ValueError(f"cache_put_ requires policy='s3_fifo', got {cache.policy!r}")
+    require_bool(admit, name="admit")
     if isinstance(sources, (torch.Tensor, str, bytes)) or not isinstance(sources, Sequence):
         raise TypeError(
             "cache_put_ sources must be a sequence of GPU uint8 tensors matching cache.slabs"
         )
-    hosts, devices, host_offs, dev_offs, sbytes, _ = _slab_lists(cache)
+    hosts, devices, host_offs, dev_offs, sbytes = _slab_lists(cache)
     return torch.ops.piper_kernels.cache_s3_fifo_put_.default(
         item_ids,
         list(sources),
@@ -767,150 +648,328 @@ def cache_put_(
     )
 
 
-def cache_rebalance_(
-    cache: SlotCache,
+def _prepare_directory_plan(
     *,
-    max_swaps: int | None = None,
-    hysteresis: float = 1.0,
-) -> None:
-    """Rebalance resident slots on GPU by swapping hot host items with coldest device victims."""
-    if not isinstance(cache, SlotCache):
-        raise TypeError(f"cache_rebalance_ cache must be a SlotCache, got {type(cache).__name__}")
-    if cache.policy != "ewma":
-        raise ValueError(f"cache_rebalance_ requires policy='ewma', got {cache.policy!r}")
+    operator: str,
+    directory: object,
+    requested_ids: torch.Tensor,
+    item_offset: int,
+    item_count: int | None,
+    decay: float,
+    caller_outputs: tuple[tuple[str, torch.Tensor | None], ...],
+    out_num_misses: torch.Tensor | None,
+) -> tuple[SlotDirectory, int | torch.SymInt, int | torch.SymInt, float, torch.Tensor, bool]:
+    if not isinstance(directory, SlotDirectory):
+        raise TypeError(
+            f"{operator} directory must be a SlotDirectory, got {type(directory).__name__}"
+        )
+    req = require_strided(requested_ids, name="requested_ids")
+    named_outputs = (*caller_outputs, ("out_num_misses", out_num_misses))
+    for out_name, out_t in named_outputs:
+        if out_t is not None:
+            require_strided(out_t, name=out_name)
+    reject_autograd(req, *(t for _, t in named_outputs), operator=operator)
+    resolved_decay = validate_decay(decay)
+    fake = is_fake_or_compiling((req, directory.item_to_slot, *(t for _, t in named_outputs)))
+    off, cnt = validate_item_subrange(
+        item_offset, item_count, num_items=directory.num_items, is_fake=fake
+    )
+    directory._check_disjoint_from(*named_outputs)
+    num_misses = (
+        torch.empty((1,), dtype=torch.int32, device=directory.device)
+        if out_num_misses is None
+        else out_num_misses
+    )
+    return directory, off, cnt, resolved_decay, num_misses, fake
+
+
+def cache_plan_fetch_(  # noqa: PLR0913 - public front door with optional caller-owned output buffers
+    requested_ids: torch.Tensor,
+    directory: SlotDirectory,
+    *,
+    item_offset: int = 0,
+    item_count: int | None = None,
+    promote: bool = True,
+    max_promote: int | None = None,
+    decay: float = 0.99,
+    hysteresis: float = 1.05,
+    out_miss_items: torch.Tensor | None = None,
+    out_dst_slots: torch.Tensor | None = None,
+    out_num_misses: torch.Tensor | None = None,
+) -> FetchPlan:
+    """Plan GPU-only EWMA residency/scratch updates for host-staged delivery.
+
+    Resolves ``requested_ids`` within ``[item_offset, item_offset + item_count)`` (out-of-range
+    or negative IDs map to ``-1`` without aliasing neighboring partitions), updates EWMA
+    scores, preserves active scratch hits in-place without re-staging, promotes up to
+    ``max_promote`` hot misses per tier (O(1) victim eviction, zero D2H swap), and assigns
+    remaining misses to persistent scratch slots.
+    """
+    resolved_dir, off, cnt, resolved_decay, num_misses, fake = _prepare_directory_plan(
+        operator="cache_plan_fetch_",
+        directory=directory,
+        requested_ids=requested_ids,
+        item_offset=item_offset,
+        item_count=item_count,
+        decay=decay,
+        caller_outputs=(("out_miss_items", out_miss_items), ("out_dst_slots", out_dst_slots)),
+        out_num_misses=out_num_misses,
+    )
+    require_bool(promote, name="promote")
     resolved_max = (
         -1
-        if max_swaps is None
-        else require_int_in_range(max_swaps, name="max_swaps", minimum=0, maximum=INT64_MAX)
+        if max_promote is None
+        else require_int_in_range(max_promote, name="max_promote", minimum=0, maximum=INT64_MAX)
     )
-    hosts, devices, host_offs, dev_offs, sbytes, tbytes = _slab_lists(cache)
-    torch.ops.piper_kernels.cache_ewma_rebalance_.default(
-        hosts,
-        devices,
-        host_offs,
-        dev_offs,
-        sbytes,
-        *cache.directory_tensors(),
-        cache.slot_base,
+    resolved_hyst = validate_hysteresis(hysteresis)
+    dev = resolved_dir.device
+    req_numel = requested_ids.numel()
+    if not promote or resolved_dir.num_resident == 0:
+        eff_max: int | torch.SymInt = 0
+    elif resolved_max < 0:
+        eff_max = req_numel
+    else:
+        eff_max = torch.sym_min(req_numel, resolved_max) if fake else min(req_numel, resolved_max)
+    default_cap: int | torch.SymInt = (
+        torch.sym_min(torch.sym_min(req_numel, eff_max + resolved_dir.num_scratch), cnt)
+        if fake
+        else min(int(req_numel), int(eff_max) + resolved_dir.num_scratch, int(cnt))
+    )
+
+    if out_miss_items is None and out_dst_slots is None:
+        miss_items = torch.empty((default_cap,), dtype=torch.int32, device=dev)
+        dst_slots = torch.empty((default_cap,), dtype=torch.int32, device=dev)
+    elif out_miss_items is None:
+        assert out_dst_slots is not None
+        dst_slots = out_dst_slots
+        if dst_slots.ndim != 1:
+            raise ValueError(f"out_dst_slots must be 1-D int32, got shape {tuple(dst_slots.shape)}")
+        miss_items = torch.empty((dst_slots.shape[0],), dtype=torch.int32, device=dev)
+    elif out_dst_slots is None:
+        miss_items = out_miss_items
+        if miss_items.ndim != 1:
+            raise ValueError(
+                f"out_miss_items must be 1-D int32, got shape {tuple(miss_items.shape)}"
+            )
+        dst_slots = torch.empty((miss_items.shape[0],), dtype=torch.int32, device=dev)
+    else:
+        miss_items = out_miss_items
+        dst_slots = out_dst_slots
+    slot_ids = torch.ops.piper_kernels.cache_plan_fetch_.default(
+        requested_ids,
+        *resolved_dir.directory_tensors(),
+        resolved_dir.item_tier,
+        resolved_dir._tier_ranges,
+        miss_items,
+        dst_slots,
+        num_misses,
+        resolved_dir.slot_base,
+        off,
+        cnt,
+        promote,
         resolved_max,
-        validate_hysteresis(hysteresis),
-        cache.mode == "exclusive",
-        tbytes,
-        cache._tier_table,
+        resolved_decay,
+        resolved_hyst,
+    )
+    return FetchPlan(
+        slot_ids=slot_ids,
+        miss_items=miss_items,
+        dst_slots=dst_slots,
+        num_misses=num_misses,
     )
 
 
 def cache_plan_waves_(
     requested_ids: torch.Tensor,
-    cache: SlotCache,
+    directory: SlotDirectory,
     *,
+    item_offset: int = 0,
+    item_count: int | None = None,
     update_stats: bool = True,
     decay: float = 0.99,
+    out_miss_items: torch.Tensor | None = None,
+    out_num_misses: torch.Tensor | None = None,
 ) -> WavePlan:
-    """Plan active offloaded misses in one O(K) GPU launch for wave streaming (``policy='ewma'``).
+    """Plan active offloaded misses on a ``SlotDirectory`` in one O(K) GPU launch.
 
-    Unconditionally clears any stale persistent scratch mappings (e.g. left by
-    :func:`cache_fetch_`) in-kernel before scanning ``requested_ids``, keeping Wave 0 strictly
-    resident-only and 2-stream ``Wave 0 || Stage 0`` overlap race-free across eager calls and
-    CUDA/HIP Graph replays. Compacts unique active items with ``cache.item_to_slot[e] < 0`` and a
-    valid host slot into ``WavePlan.miss_items`` (shape
-    ``(min(requested_ids.numel(), cache.num_items),)``, ascending IDs padded with ``-1``), and
-    when ``update_stats=True`` updates EWMA/hit counts once via O(1) inverse-scale decay.
+    Unconditionally clears any stale persistent scratch mappings in-kernel before scanning
+    ``requested_ids``, keeping Wave 0 strictly resident-only and 2-stream overlap race-free.
+    Compacts unique active offloaded items (ascending global IDs padded with ``-1``) into
+    ``WavePlan.miss_items`` and writes the count to ``WavePlan.num_misses``.
     """
-    operator = "cache_plan_waves_"
-    if not isinstance(cache, SlotCache):
-        raise TypeError(f"{operator} cache must be a SlotCache, got {type(cache).__name__}")
-    if cache.policy != "ewma":
-        raise ValueError(f"{operator} requires policy='ewma', got {cache.policy!r}")
+    resolved_dir, off, cnt, resolved_decay, num_misses, fake = _prepare_directory_plan(
+        operator="cache_plan_waves_",
+        directory=directory,
+        requested_ids=requested_ids,
+        item_offset=item_offset,
+        item_count=item_count,
+        decay=decay,
+        caller_outputs=(("out_miss_items", out_miss_items),),
+        out_num_misses=out_num_misses,
+    )
     require_bool(update_stats, name="update_stats")
-    resolved_decay = validate_decay(decay)
-    ewma, hit_count, ewma_state = cache._policy_tensors
-    miss_items, num_misses = torch.ops.piper_kernels.cache_plan_waves_.default(
+    min_cap = (
+        torch.sym_min(requested_ids.numel(), cnt)
+        if fake
+        else min(int(requested_ids.numel()), int(cnt))
+    )
+    miss_items = (
+        torch.empty((min_cap,), dtype=torch.int32, device=resolved_dir.device)
+        if out_miss_items is None
+        else out_miss_items
+    )
+    ewma, ewma_state = resolved_dir._policy_tensors
+    torch.ops.piper_kernels.cache_plan_waves_.default(
         requested_ids,
-        cache.item_to_slot,
-        cache.item_to_host,
-        cache._scratch_items,
+        resolved_dir.item_to_slot,
+        resolved_dir._scratch_items,
         ewma,
-        hit_count,
-        cache._step,
         ewma_state,
-        cache.num_resident,
-        cache.num_host_slots,
-        cache.slot_base,
+        resolved_dir.item_tier,
+        miss_items,
+        num_misses,
+        resolved_dir.num_resident,
+        resolved_dir.slot_base,
+        resolved_dir.num_tiers,
+        off,
+        cnt,
         update_stats,
         resolved_decay,
     )
     return WavePlan(miss_items=miss_items, num_misses=num_misses)
 
 
-def cache_stage_wave_(
+def cache_build_wave_map_(
     plan: WavePlan,
-    cache: SlotCache,
+    directory: SlotDirectory,
     wave: int,
     *,
     out: torch.Tensor | None = None,
     double_buffer: bool = False,
 ) -> torch.Tensor:
-    """Stage wave ``wave`` of ``plan`` into transient scratch and return ``wave_to_slot``.
-
-    Requires ``cache.policy == 'ewma'`` and ``cache.num_scratch > 0``. When
-    ``double_buffer=False``, copies up to ``cache.num_scratch`` misses 1-way from pinned host
-    RAM into ``scratch[0..num_scratch)``. When ``double_buffer=True`` (requires even
-    ``cache.num_scratch >= 2``), alternates ping-pong halves ``[base, base + half)`` with
-    ``half = cache.num_scratch // 2`` and ``base = (wave & 1) * half`` so compute on wave
-    ``w - 1`` can overlap with staging wave ``w`` on another stream.
-
-    Wave scratch is fully transient: any stale persistent scratch mappings in the active slice
-    are cleared from ``cache.item_to_slot``, staged items are written only to the returned
-    wave-only ``int32[num_items]`` mapping (``-1`` outside the current wave) suitable for
-    ``moe_ffn(..., accumulate=True)``, and ``cache.item_to_slot`` stays untouched once scratch
-    is clear. Waves past ``plan.num_misses`` are zero-copy no-ops returning all ``-1``.
-    """
+    """Build a wave-only ``int32[num_items]`` slot map for ``wave`` without touching slabs."""
+    operator = "cache_build_wave_map_"
     if not isinstance(plan, WavePlan):
-        raise TypeError(f"cache_stage_wave_ plan must be a WavePlan, got {type(plan).__name__}")
-    if not isinstance(cache, SlotCache):
-        raise TypeError(f"cache_stage_wave_ cache must be a SlotCache, got {type(cache).__name__}")
-    if cache.policy != "ewma":
-        raise ValueError(f"cache_stage_wave_ requires policy='ewma', got {cache.policy!r}")
+        raise TypeError(f"{operator} plan must be a WavePlan, got {type(plan).__name__}")
+    if not isinstance(directory, SlotDirectory):
+        raise TypeError(
+            f"{operator} directory must be a SlotDirectory, got {type(directory).__name__}"
+        )
     require_bool(double_buffer, name="double_buffer")
-    if cache.num_scratch < 1:
-        raise ValueError("cache_stage_wave_ requires cache.num_scratch > 0")
-    if double_buffer:
-        validate_even_scratch(cache.num_scratch, operator="cache_stage_wave_")
     resolved_wave = validate_int_in_range(wave, name="wave", minimum=0, maximum=INT64_MAX)
-    wave_to_slot = (
-        torch.empty((cache.num_items,), dtype=torch.int32, device=cache.device)
-        if out is None
-        else out
-    )
-    hosts, devices, host_offs, dev_offs, sbytes, tbytes = _slab_lists(cache)
-    torch.ops.piper_kernels.cache_stage_wave_.default(
+    if out is None:
+        wave_to_slot = torch.empty(
+            (directory.num_items,), dtype=torch.int32, device=directory.device
+        )
+    else:
+        reject_autograd(out, operator=operator)
+        fake = is_fake_or_compiling((out, directory.item_to_slot))
+        wave_to_slot = validate_directory_tensor(
+            out,
+            name="out",
+            device=directory.device,
+            dtype=torch.int32,
+            expected_shape=(directory.num_items,),
+            check_mutable=not fake,
+        )
+        directory._check_disjoint_from(("out", wave_to_slot))
+    torch.ops.piper_kernels.cache_build_wave_map_.default(
         plan.miss_items,
         plan.num_misses,
-        hosts,
-        devices,
-        host_offs,
-        dev_offs,
-        sbytes,
-        cache.item_to_slot,
-        cache.item_to_host,
-        cache._scratch_items,
         wave_to_slot,
-        cache.num_resident,
-        cache.slot_base,
+        directory.num_resident,
+        directory.num_scratch,
+        directory.slot_base,
         resolved_wave,
-        tbytes,
-        cache._tier_table,
         double_buffer,
     )
     return wave_to_slot
 
 
+def cache_scatter_slabs_(  # noqa: PLR0913 - public predicated multi-slab scatter front door
+    src_slabs: Sequence[torch.Tensor],
+    dst_slabs: Sequence[torch.Tensor],
+    *,
+    num_items: torch.Tensor,
+    dst_offsets: Sequence[torch.Tensor | None] | None = None,
+    slot_bytes: Sequence[int] | None = None,
+    item_ids: torch.Tensor | None = None,
+    item_bytes: Sequence[torch.Tensor | None] | None = None,
+    dst_slots: torch.Tensor | None = None,
+    dst_slot_start: int = 0,
+    slice_start: int = 0,
+    slice_len: int | None = None,
+) -> None:
+    """Scatter staged pinned-host rows into GPU slots over a slice of the miss plan.
+
+    Pure byte transport with zero directory or wave-map side effects:
+    - When ``dst_slots`` is provided, copies ``src_slabs[k][j]`` into ``dst_slabs[k]`` at
+      slot ``dst_slots[slice_start + j]`` (invalid/negative slots are GPU-side no-ops).
+    - When ``dst_slots`` is ``None``, copies into consecutive slots ``dst_slot_start + j``.
+    - When ``slice_start >= num_items[0]``, returns immediately with zero PCIe reads and zero
+      VRAM writes.
+    - When ``item_bytes[k]`` is provided (alongside ``item_ids``), copies only
+      ``item_bytes[k][item_ids[slice_start + j]]`` bytes per item (skipping padding over PCIe).
+    """
+    operator = "cache_scatter_slabs_"
+    src_list = _require_sequence_arg(src_slabs, name="src_slabs", operator=operator)
+    dst_list = _require_sequence_arg(dst_slabs, name="dst_slabs", operator=operator)
+    n_slabs = len(src_list)
+    do_list = (
+        [None] * n_slabs
+        if dst_offsets is None
+        else _require_sequence_arg(dst_offsets, name="dst_offsets", operator=operator)
+    )
+    if slot_bytes is None:
+        sb_list: list[object] = [0] * n_slabs
+    else:
+        raw_sb = _require_sequence_arg(slot_bytes, name="slot_bytes", operator=operator)
+        sb_list = [
+            require_positive_aligned_bytes(v, name=f"slot_bytes[{i}]") for i, v in enumerate(raw_sb)
+        ]
+    ib_list = (
+        [None] * n_slabs
+        if item_bytes is None
+        else _require_sequence_arg(item_bytes, name="item_bytes", operator=operator)
+    )
+    resolved_dst_start = validate_int_in_range(
+        dst_slot_start, name="dst_slot_start", minimum=0, maximum=INT32_MAX
+    )
+    resolved_slice_start = validate_int_in_range(
+        slice_start, name="slice_start", minimum=0, maximum=INT32_MAX
+    )
+    if slice_len is None:
+        eff_slice_len: object = (
+            src_list[0].shape[0]
+            if n_slabs > 0 and isinstance(src_list[0], torch.Tensor) and src_list[0].ndim >= 1
+            else 0
+        )
+    else:
+        eff_slice_len = validate_int_in_range(
+            slice_len, name="slice_len", minimum=0, maximum=INT32_MAX
+        )
+    torch.ops.piper_kernels.cache_scatter_slabs_.default(
+        src_list,
+        dst_list,
+        do_list,
+        sb_list,
+        ib_list,
+        item_ids,
+        dst_slots,
+        num_items,
+        resolved_dst_start,
+        resolved_slice_start,
+        eff_slice_len,
+    )
+
+
 __all__ = [
+    "FetchPlan",
     "WavePlan",
+    "cache_build_wave_map_",
     "cache_fetch_",
+    "cache_plan_fetch_",
     "cache_plan_waves_",
     "cache_put_",
-    "cache_rebalance_",
-    "cache_stage_wave_",
+    "cache_scatter_slabs_",
 ]
