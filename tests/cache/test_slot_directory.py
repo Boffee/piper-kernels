@@ -1064,6 +1064,27 @@ def test_directory_and_scatter_gpu_safety_guards() -> None:
         )
     assert torch.equal(res_only.item_to_slot, snap_i2s)
 
+    # Wave planning with update_stats=False must still reject output aliasing with policy state.
+    res_only.ewma.fill_(3.25)
+    snap_ewma = res_only.ewma.clone()
+    snap_state = res_only.directory_tensors()[4].clone()
+    with pytest.raises(ValueError, match="must not alias"):
+        cache_plan_waves_(
+            req4,
+            res_only,
+            update_stats=False,
+            out_miss_items=res_only.ewma.view(torch.int32)[:4],
+        )
+    with pytest.raises(ValueError, match="must not alias"):
+        cache_plan_waves_(
+            req4,
+            res_only,
+            update_stats=False,
+            out_num_misses=res_only.directory_tensors()[4].view(torch.int32)[:1],
+        )
+    assert torch.equal(res_only.ewma, snap_ewma)
+    assert torch.equal(res_only.directory_tensors()[4], snap_state)
+
     unpinned = torch.zeros((2, 64), dtype=torch.uint8)
     dst = torch.full((4, 64), 0x55, dtype=torch.uint8, device=dev)
     num = torch.tensor([2], dtype=torch.int32, device=dev)

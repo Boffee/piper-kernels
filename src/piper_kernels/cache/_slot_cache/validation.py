@@ -715,7 +715,7 @@ def _validate_directory_ewma_tensors(
     mut_dir: bool,
     mut_stats: bool,
     slot_to_item: torch.Tensor | None = None,
-) -> tuple[tuple[str, torch.Tensor, torch.dtype, tuple[int | torch.SymInt, ...], bool], ...]:
+) -> tuple[tuple[str, torch.Tensor], ...]:
     device = item_to_slot.device
     num_items = item_to_slot.shape[0]
     num_scratch = scratch_items.shape[0]
@@ -741,7 +741,7 @@ def _validate_directory_ewma_tensors(
             expected_shape=shape,
             check_mutable=check_mut,
         )
-    return tuple(specs)
+    return tuple((name, tensor) for name, tensor, _, _, _ in specs)
 
 
 def validate_directory_plan_inputs(  # noqa: PLR0913 - unified host-less directory planner validator
@@ -816,7 +816,7 @@ def validate_directory_plan_inputs(  # noqa: PLR0913 - unified host-less directo
     )
 
     mut_dir = not fake
-    dir_specs = _validate_directory_ewma_tensors(
+    dir_tensors = _validate_directory_ewma_tensors(
         item_to_slot=item_to_slot,
         slot_to_item=slot_to_item,
         scratch_items=scratch_items,
@@ -852,12 +852,7 @@ def validate_directory_plan_inputs(  # noqa: PLR0913 - unified host-less directo
             cnt,
             is_fake=fake,
         )
-        _check(
-            miss_cap >= min_cap,
-            f"{operator}: out_miss_items length ({miss_cap}) must be >= "
-            f"max possible misses ({min_cap})",
-            is_fake=fake,
-        )
+        cap_label = "max possible misses"
         validate_directory_tensor(
             out_dst_slots,
             name="out_dst_slots",
@@ -866,27 +861,21 @@ def validate_directory_plan_inputs(  # noqa: PLR0913 - unified host-less directo
             expected_shape=(miss_cap,),
             check_mutable=mut_dir,
         )
-        mut_dirs: tuple[tuple[str, torch.Tensor], ...] = (
-            *((n, t) for n, t, _, _, _ in dir_specs),
-            ("out_miss_items", out_miss_items),
-            ("out_dst_slots", out_dst_slots),
-            ("out_num_misses", out_num_misses),
-        )
     else:
         min_cap = _sym_or_int_min(req_numel, cnt, is_fake=fake)
-        _check(
-            miss_cap >= min_cap,
-            f"{operator}: out_miss_items length ({miss_cap}) must be >= "
-            f"min(requested_ids.numel(), item_count) ({min_cap})",
-            is_fake=fake,
-        )
-        mut_dirs = (
-            *((n, t) for n, t, _, _, mut in dir_specs if mut),
-            ("out_miss_items", out_miss_items),
-            ("out_num_misses", out_num_misses),
-        )
+        cap_label = "min(requested_ids.numel(), item_count)"
+    _check(
+        miss_cap >= min_cap,
+        f"{operator}: out_miss_items length ({miss_cap}) must be >= {cap_label} ({min_cap})",
+        is_fake=fake,
+    )
     validate_cache_storage_disjoint(
-        directories=mut_dirs,
+        directories=(
+            *dir_tensors,
+            ("out_miss_items", out_miss_items),
+            *((("out_dst_slots", out_dst_slots),) if out_dst_slots is not None else ()),
+            ("out_num_misses", out_num_misses),
+        ),
         device_slabs=(),
         offsets=(
             ("requested_ids", req),
