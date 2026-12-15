@@ -1105,6 +1105,24 @@ class SlotDirectory:
         )
         self._policy_tensors[1][2:3].zero_()
 
+    def _check_disjoint_from(self, *named_tensors: tuple[str, torch.Tensor | None]) -> None:
+        """Reject storage overlap between caller tensors and any directory-owned storage."""
+        owned: tuple[tuple[str, torch.Tensor], ...] = (
+            *zip(EWMA_SLOT_DIRECTORY_FIELDS, self.directory_tensors(), strict=True),
+            *(
+                (name, t)
+                for name, t in (("item_tier", self.item_tier), ("tier_ranges", self._tier_ranges))
+                if t is not None
+            ),
+        )
+        fake = is_fake_or_compiling((*(t for _, t in owned), *(t for _, t in named_tensors)))
+        validate_cache_storage_disjoint(
+            directories=owned,
+            device_slabs=(),
+            offsets=named_tensors,
+            is_fake=fake,
+        )
+
     def commit_resident_(
         self,
         items: Sequence[int] | torch.Tensor,
@@ -1128,27 +1146,7 @@ class SlotDirectory:
                 "SlotDirectory.commit_resident_ requires num_resident > 0 when placing items"
             )
         ewma_state = self._policy_tensors[1]
-        fake = is_fake_or_compiling(
-            (
-                items_t,
-                slots_t,
-                self.item_to_slot,
-                self._slot_to_item,
-                self._scratch_items,
-                ewma_state,
-            )
-        )
-        validate_cache_storage_disjoint(
-            directories=(
-                ("item_to_slot", self.item_to_slot),
-                ("slot_to_item", self._slot_to_item),
-                ("scratch_items", self._scratch_items),
-                ("ewma_state", ewma_state),
-            ),
-            device_slabs=(),
-            offsets=(("items", items_t), ("resident_slots", slots_t)),
-            is_fake=fake,
-        )
+        self._check_disjoint_from(("items", items_t), ("resident_slots", slots_t))
 
         items_i64 = items_t.to(torch.int64)
         items_i32 = items_t.to(torch.int32)

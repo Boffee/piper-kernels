@@ -234,6 +234,10 @@ def test_slot_directory_and_scatter_meta_validation_errors() -> None:
         cache_build_wave_map_(wp, no_scr, wave=0)
     with pytest.raises(ValueError, match="even num_scratch >= 2"):
         cache_build_wave_map_(wp, odd_scr, wave=0, double_buffer=True)
+    with pytest.raises(ValueError, match="must have shape"):
+        cache_build_wave_map_(
+            wp, meta_dir, wave=0, out=torch.empty((4,), dtype=torch.int32, device="meta")
+        )
 
     # scatter validation on meta / CPU
     src = torch.empty((4, 64), dtype=torch.uint8, device="cpu")
@@ -1084,6 +1088,21 @@ def test_directory_and_scatter_gpu_safety_guards() -> None:
         )
     assert torch.equal(res_only.ewma, snap_ewma)
     assert torch.equal(res_only.directory_tensors()[4], snap_state)
+
+    # cache_build_wave_map_ must reject out overlapping any directory-owned storage.
+    w_dir = SlotDirectory.empty(
+        num_items=16, num_resident=4, num_scratch=4, device=dev, initial_resident_items=[0, 1, 2, 3]
+    )
+    w_dir.ewma.fill_(2.5)
+    wp_guard = cache_plan_waves_(req4, w_dir, update_stats=False)
+    snap_w_i2s = w_dir.item_to_slot.clone()
+    snap_w_ewma = w_dir.ewma.clone()
+    with pytest.raises(ValueError, match="must not alias"):
+        cache_build_wave_map_(wp_guard, w_dir, wave=0, out=w_dir.item_to_slot)
+    with pytest.raises(ValueError, match="must not alias"):
+        cache_build_wave_map_(wp_guard, w_dir, wave=0, out=w_dir.ewma.view(torch.int32))
+    assert torch.equal(w_dir.item_to_slot, snap_w_i2s)
+    assert torch.equal(w_dir.ewma, snap_w_ewma)
 
     unpinned = torch.zeros((2, 64), dtype=torch.uint8)
     dst = torch.full((4, 64), 0x55, dtype=torch.uint8, device=dev)

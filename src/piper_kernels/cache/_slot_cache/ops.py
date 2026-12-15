@@ -14,12 +14,14 @@ from .._cache import SlotCache, SlotDirectory
 from . import dispatch
 from .validation import (
     is_fake_or_compiling,
+    reject_autograd,
     require_bool,
     require_int_in_range,
     validate_build_wave_map_inputs,
     validate_cache_inputs,
     validate_decay,
     validate_directory_plan_inputs,
+    validate_directory_tensor,
     validate_hysteresis,
     validate_id_tensor,
     validate_int_in_range,
@@ -839,11 +841,22 @@ def cache_build_wave_map_(
         )
     require_bool(double_buffer, name="double_buffer")
     resolved_wave = validate_int_in_range(wave, name="wave", minimum=0, maximum=INT64_MAX)
-    wave_to_slot = (
-        torch.empty((directory.num_items,), dtype=torch.int32, device=directory.device)
-        if out is None
-        else out
-    )
+    if out is None:
+        wave_to_slot = torch.empty(
+            (directory.num_items,), dtype=torch.int32, device=directory.device
+        )
+    else:
+        reject_autograd(out, operator=operator)
+        fake = is_fake_or_compiling((out, directory.item_to_slot))
+        wave_to_slot = validate_directory_tensor(
+            out,
+            name="out",
+            device=directory.device,
+            dtype=torch.int32,
+            expected_shape=(directory.num_items,),
+            check_mutable=not fake,
+        )
+        directory._check_disjoint_from(("out", wave_to_slot))
     torch.ops.piper_kernels.cache_build_wave_map_.default(
         plan.miss_items,
         plan.num_misses,
