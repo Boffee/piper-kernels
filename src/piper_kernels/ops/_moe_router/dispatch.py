@@ -23,7 +23,6 @@ from .contracts import (
     MoERouterBackend,
     MoERouterInputs,
     MoERouterPlan,
-    MoERouterSplitKPlan,
     MoERouterTopKPlan,
 )
 from .reference import moe_router_topk_reference
@@ -122,6 +121,49 @@ def _project_logits_blas(
     return torch.mm(x_f32, w.T), x_f32
 
 
+def _topk_epilogue_args(
+    partials: torch.Tensor,
+    *,
+    rows: int,
+    top_k: int,
+    num_shared_experts: int,
+    bias: torch.Tensor | None,
+    scoring: MoERouterScoring,
+    renormalize: bool,
+    correction_bias: torch.Tensor | None,
+    topk_plan: MoERouterTopKPlan,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    int,
+    int,
+    dict[str, object],
+]:
+    """Allocate top-k outputs and assemble bias/correction pointers and constexpr kwargs."""
+    total_k = top_k + num_shared_experts
+    device = partials.device
+    return (
+        torch.empty((rows, total_k), dtype=torch.int32, device=device),
+        torch.empty((rows, total_k), dtype=torch.float32, device=device),
+        partials if bias is None else bias,
+        partials if correction_bias is None else correction_bias,
+        0 if bias is None else bias.stride(0),
+        0 if correction_bias is None else correction_bias.stride(0),
+        {
+            "block_e": topk_plan.block_e,
+            "block_k_out": topk_plan.block_k,
+            "block_s": topk_plan.block_s,
+            "is_sigmoid": scoring == "sigmoid",
+            "renormalize": renormalize,
+            "has_bias": bias is not None,
+            "has_corr": correction_bias is not None,
+            "has_shared": num_shared_experts > 0,
+        },
+    )
+
+
 def _launch_router_stage2_topk(  # noqa: PLR0913 - validated Stage-2 router ABI
     partials: torch.Tensor,
     *,
@@ -150,11 +192,19 @@ def _launch_router_stage2_topk(  # noqa: PLR0913 - validated Stage-2 router ABI
     rows, split_k, _ = partials.shape
     hidden_size = x_2d.shape[1]
     device = partials.device
-    total_k = top_k + num_shared_experts
-    topk_ids = torch.empty((rows, total_k), dtype=torch.int32, device=device)
-    topk_weights = torch.empty((rows, total_k), dtype=torch.float32, device=device)
-
-    has_shared = num_shared_experts > 0
+    topk_ids, topk_weights, bias_arg, corr_arg, stride_b, stride_c, topk_kwargs = (
+        _topk_epilogue_args(
+            partials,
+            rows=rows,
+            top_k=top_k,
+            num_shared_experts=num_shared_experts,
+            bias=bias,
+            scoring=scoring,
+            renormalize=renormalize,
+            correction_bias=correction_bias,
+            topk_plan=topk_plan,
+        )
+    )
     num_shared_gates = shared_gate_weight.shape[0] if shared_gate_weight is not None else 0
     if shared_gate_weight is None:
         sg_mode = kernels.SG_MODE_NONE
@@ -190,10 +240,6 @@ def _launch_router_stage2_topk(  # noqa: PLR0913 - validated Stage-2 router ABI
         else True
     )
 
-    bias_arg = partials if bias is None else bias
-    corr_arg = partials if correction_bias is None else correction_bias
-    stride_b = 0 if bias is None else bias.stride(0)
-    stride_c = 0 if correction_bias is None else correction_bias.stride(0)
     pdl_opts = {"launch_pdl": True} if use_pdl else {}
     grid_x = (
         rdna4_wave32_grid_x(rows, topk_plan.num_warps)
@@ -227,18 +273,11 @@ def _launch_router_stage2_topk(  # noqa: PLR0913 - validated Stage-2 router ABI
             stride_c,
             float(scaling_factor),
             split_k=split_k,
-            block_e=topk_plan.block_e,
-            block_k_out=topk_plan.block_k,
-            block_s=topk_plan.block_s,
             block_sg_k=block_sg_k,
-            is_sigmoid=scoring == "sigmoid",
-            renormalize=renormalize,
-            has_bias=bias is not None,
-            has_corr=correction_bias is not None,
-            has_shared=has_shared,
             sg_mode=sg_mode,
             sg_k_contiguous=sg_k_contiguous,
             use_pdl=use_pdl,
+            **topk_kwargs,
             **prep_kwargs,
             num_warps=topk_plan.num_warps,
             **pdl_opts,
@@ -247,21 +286,21 @@ def _launch_router_stage2_topk(  # noqa: PLR0913 - validated Stage-2 router ABI
     return topk_ids, topk_weights, prep_chunks > 0
 
 
-def _launch_router_stage1_tc(  # noqa: PLR0913 - validated Stage-1 TC ABI
+def _launch_router_stage1_tc(
     x_2d: torch.Tensor,
     weight: torch.Tensor,
     partials: torch.Tensor,
     *,
-    splitk_plan: MoERouterSplitKPlan,
+    plan: MoERouterPlan,
     q_arg: torch.Tensor,
     sc_arg: torch.Tensor,
     st_arg: torch.Tensor,
     prep_chunks: int,
     prep_kwargs: dict[str, object],
-    use_pdl: bool,
-    pdl_opts: dict[str, object],
     fence_opts: dict[str, object],
 ) -> None:
+    assert plan.splitk is not None
+    splitk_plan = plan.splitk
     rows, hidden_size = x_2d.shape
     num_experts = weight.shape[0]
     num_m_tiles = triton.cdiv(rows, splitk_plan.block_m)
@@ -273,6 +312,7 @@ def _launch_router_stage1_tc(  # noqa: PLR0913 - validated Stage-1 TC ABI
         if prep_chunks > 0
         else (num_e_tiles, splitk_plan.split_k, num_m_tiles)
     )
+    pdl_opts: dict[str, object] = {"launch_pdl": True} if plan.use_pdl else {}
     with device_context(x_2d.device):
         kernels.moe_router_splitk_tc_kernel[grid](
             x_2d,
@@ -295,7 +335,7 @@ def _launch_router_stage1_tc(  # noqa: PLR0913 - validated Stage-1 TC ABI
             block_k=splitk_plan.block_k,
             k_contiguous=k_contiguous,
             k_aligned=k_aligned,
-            use_pdl=use_pdl,
+            use_pdl=plan.use_pdl,
             **prep_kwargs,
             num_warps=splitk_plan.num_warps,
             num_stages=splitk_plan.num_stages,
@@ -311,8 +351,7 @@ def _launch_router_stage1_simt(  # noqa: PLR0913 - validated Stage-1 SIMT ABI
     partials: torch.Tensor,
     *,
     total_cols: int,
-    splitk_plan: MoERouterSplitKPlan,
-    topk_plan: MoERouterTopKPlan,
+    plan: MoERouterPlan,
     top_k: int,
     num_shared_experts: int,
     bias: torch.Tensor | None,
@@ -320,20 +359,19 @@ def _launch_router_stage1_simt(  # noqa: PLR0913 - validated Stage-1 SIMT ABI
     renormalize: bool,
     correction_bias: torch.Tensor | None,
     scaling_factor: float,
-    fuse_topk: bool,
     q_arg: torch.Tensor,
     sc_arg: torch.Tensor,
     st_arg: torch.Tensor,
     prep_chunks: int,
     prep_kwargs: dict[str, object],
-    use_pdl: bool,
-    pdl_opts: dict[str, object],
     fence_opts: dict[str, object],
 ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    assert plan.splitk is not None
+    assert plan.topk is not None
+    splitk_plan = plan.splitk
     rows, hidden_size = x_2d.shape
     num_experts = weight.shape[0]
     has_shared_gate = shared_gate_weight is not None
-    num_shared_gates = shared_gate_weight.shape[0] if shared_gate_weight is not None else 0
     sw_arg = weight if shared_gate_weight is None else shared_gate_weight
     stride_swe = 0 if shared_gate_weight is None else shared_gate_weight.stride(0)
     stride_swk = 0 if shared_gate_weight is None else shared_gate_weight.stride(1)
@@ -347,39 +385,32 @@ def _launch_router_stage1_simt(  # noqa: PLR0913 - validated Stage-1 SIMT ABI
         if prep_chunks > 0
         else (total_cols, splitk_plan.split_k, num_m_tiles)
     )
-    if fuse_topk:
-        total_k = top_k + num_shared_experts
-        topk_ids: torch.Tensor | None = torch.empty(
-            (rows, total_k), dtype=torch.int32, device=x_2d.device
+    if plan.fuse_topk:
+        topk_ids, topk_weights, bias_arg, corr_arg, stride_b, stride_c, topk_kwargs = (
+            _topk_epilogue_args(
+                partials,
+                rows=rows,
+                top_k=top_k,
+                num_shared_experts=num_shared_experts,
+                bias=bias,
+                scoring=scoring,
+                renormalize=renormalize,
+                correction_bias=correction_bias,
+                topk_plan=plan.topk,
+            )
         )
-        topk_weights: torch.Tensor | None = torch.empty(
-            (rows, total_k), dtype=torch.float32, device=x_2d.device
-        )
-        bias_arg = partials if bias is None else bias
-        corr_arg = partials if correction_bias is None else correction_bias
-        stride_b = 0 if bias is None else bias.stride(0)
-        stride_c = 0 if correction_bias is None else correction_bias.stride(0)
-        topk_kwargs: dict[str, object] = {
-            "fuse_topk": True,
-            "block_e": topk_plan.block_e,
-            "block_k_out": topk_plan.block_k,
-            "block_s": topk_plan.block_s,
-            "is_sigmoid": scoring == "sigmoid",
-            "renormalize": renormalize,
-            "has_bias": bias is not None,
-            "has_corr": correction_bias is not None,
-            "has_shared": num_shared_experts > 0,
-        }
+        topk_kwargs["fuse_topk"] = True
     else:
-        topk_ids = None
-        topk_weights = None
-        bias_arg = partials
-        corr_arg = partials
-        stride_b = 0
-        stride_c = 0
+        topk_ids: torch.Tensor | None = None
+        topk_weights: torch.Tensor | None = None
+        bias_arg = corr_arg = partials
+        stride_b = stride_c = 0
         topk_kwargs = {"fuse_topk": False}
+    pdl_opts: dict[str, object] = {"launch_pdl": True} if plan.use_pdl else {}
     with device_context(x_2d.device):
-        done_cnt = acquire_last_cta_counters(x_2d.device, num_m_tiles) if fuse_topk else partials
+        done_cnt = (
+            acquire_last_cta_counters(x_2d.device, num_m_tiles) if plan.fuse_topk else partials
+        )
         kernels.moe_router_splitk_simt_kernel[grid](
             x_2d,
             weight,
@@ -399,7 +430,6 @@ def _launch_router_stage1_simt(  # noqa: PLR0913 - validated Stage-1 SIMT ABI
             hidden_size,
             top_k,
             num_shared_experts,
-            num_shared_gates,
             x_2d.stride(0),
             x_2d.stride(1),
             weight.stride(0),
@@ -415,7 +445,7 @@ def _launch_router_stage1_simt(  # noqa: PLR0913 - validated Stage-1 SIMT ABI
             has_shared_gate=has_shared_gate,
             k_contiguous=k_contiguous,
             k_aligned=k_aligned,
-            use_pdl=use_pdl,
+            use_pdl=plan.use_pdl,
             **prep_kwargs,
             **topk_kwargs,
             num_warps=splitk_plan.num_warps,
@@ -468,21 +498,18 @@ def _launch_router_splitk(  # noqa: PLR0913 - Split-K router orchestration
         num_warps=splitk_plan.num_warps,
         target=target,
     )
-    pdl_opts: dict[str, object] = {"launch_pdl": True} if plan.use_pdl else {}
 
     if splitk_plan.mode == "tc":
         _launch_router_stage1_tc(
             x_2d,
             weight,
             partials,
-            splitk_plan=splitk_plan,
+            plan=plan,
             q_arg=q_arg,
             sc_arg=sc_arg,
             st_arg=st_arg,
             prep_chunks=prep_chunks,
             prep_kwargs=prep_kwargs,
-            use_pdl=plan.use_pdl,
-            pdl_opts=pdl_opts,
             fence_opts=fence_opts,
         )
     else:
@@ -492,8 +519,7 @@ def _launch_router_splitk(  # noqa: PLR0913 - Split-K router orchestration
             shared_gate_weight,
             partials,
             total_cols=total_cols,
-            splitk_plan=splitk_plan,
-            topk_plan=plan.topk,
+            plan=plan,
             top_k=top_k,
             num_shared_experts=num_shared_experts,
             bias=bias,
@@ -501,14 +527,11 @@ def _launch_router_splitk(  # noqa: PLR0913 - Split-K router orchestration
             renormalize=renormalize,
             correction_bias=correction_bias,
             scaling_factor=scaling_factor,
-            fuse_topk=plan.fuse_topk,
             q_arg=q_arg,
             sc_arg=sc_arg,
             st_arg=st_arg,
             prep_chunks=prep_chunks,
             prep_kwargs=prep_kwargs,
-            use_pdl=plan.use_pdl,
-            pdl_opts=pdl_opts,
             fence_opts=fence_opts,
         )
         if fused_ids is not None and fused_wts is not None:

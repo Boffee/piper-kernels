@@ -33,7 +33,6 @@ _FUSED_SIMT_SIG: dict[str, str] = {
     "hidden_size": "i32",
     "top_k": "i32",
     "num_shared_experts": "i32",
-    "num_shared_gates": "i32",
     "stride_xm": "i32",
     "stride_xk": "i32",
     "stride_we": "i32",
