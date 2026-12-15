@@ -422,6 +422,14 @@ def hc_down_tc_kernel(
             )
 
 
+@triton.jit
+def _rescale_h_fp32(h_act, out_dtype: tl.constexpr):
+    """Dynamically rescale an FP32 bottleneck tile per row before casting to ``out_dtype``."""
+    row_scale = tl.maximum(tl.max(tl.abs(h_act), axis=1), 32768.0) * (1.0 / 32768.0)
+    inv_scale = 1.0 / row_scale
+    return (h_act * inv_scale[:, None]).to(out_dtype), row_scale
+
+
 @triton.jit(do_not_specialize=["total_rows"])
 def hc_up_mix_packed_tc_kernel(
     h_act_ptr,
@@ -478,21 +486,26 @@ def hc_up_mix_packed_tc_kernel(
             mask=m_mask[:, None] & r_mask[None, :],
             other=0.0,
         )
+        # Rescale/cast FP32 h_act before loading w_tile so both tiles are not live together.
+        if scale_h_fp32:
+            h_in, row_scale = _rescale_h_fp32(h_act, w_up_ptr.dtype.element_ty)
+        else:
+            h_in, row_scale = h_act, None
         w_tile = tl.load(
             w_up_ptr + row_ids[:, None] * sw_up_i64 + r_i64[None, :],
             mask=gh_mask[:, None] & r_mask[None, :],
             other=0.0,
             eviction_policy="evict_first",
         )
-        if scale_h_fp32:
-            row_scale = tl.maximum(tl.max(tl.abs(h_act) * (1.0 / 32768.0), axis=1), 1.0)
-            h_scaled = (h_act / row_scale[:, None]).to(w_up_ptr.dtype.element_ty)
-            gate = tl.dot(h_scaled, tl.trans(w_tile), out_dtype=tl.float32) * row_scale[:, None]
+        if row_scale is not None:
+            gate = tl.dot(h_in, tl.trans(w_tile), out_dtype=tl.float32) * row_scale[:, None]
         else:
-            gate = tl.dot(h_act, tl.trans(w_tile), out_dtype=tl.float32)
+            gate = tl.dot(h_in, tl.trans(w_tile), out_dtype=tl.float32)
     else:
         gate = tl.zeros((block_m, gh), dtype=tl.float32)
-        for r0 in range(0, rank, block_r):
+        # Keep num_stages=1 when rescaling FP32 h_act so Triton does not multi-buffer
+        # 32-bit h_act tiles in shared memory before the per-row max reduction.
+        for r0 in tl.range(0, rank, block_r, num_stages=1 if scale_h_fp32 else None):
             offs_r = r0 + tl.arange(0, block_r)
             r_mask = offs_r < rank
             r_i64 = offs_r.to(tl.int64)
@@ -501,20 +514,20 @@ def hc_up_mix_packed_tc_kernel(
                 mask=m_mask[:, None] & r_mask[None, :],
                 other=0.0,
             )
+            if scale_h_fp32:
+                h_in, chunk_scale = _rescale_h_fp32(h_act, w_up_ptr.dtype.element_ty)
+            else:
+                h_in, chunk_scale = h_act, None
             w_tile = tl.load(
                 w_up_ptr + row_ids[:, None] * sw_up_i64 + r_i64[None, :],
                 mask=gh_mask[:, None] & r_mask[None, :],
                 other=0.0,
                 eviction_policy="evict_first",
             )
-            if scale_h_fp32:
-                chunk_scale = tl.maximum(tl.max(tl.abs(h_act) * (1.0 / 32768.0), axis=1), 1.0)
-                h_scaled = (h_act / chunk_scale[:, None]).to(w_up_ptr.dtype.element_ty)
-                gate += (
-                    tl.dot(h_scaled, tl.trans(w_tile), out_dtype=tl.float32) * chunk_scale[:, None]
-                )
+            if chunk_scale is not None:
+                gate += tl.dot(h_in, tl.trans(w_tile), out_dtype=tl.float32) * chunk_scale[:, None]
             else:
-                gate = tl.dot(h_act, tl.trans(w_tile), gate, out_dtype=tl.float32)
+                gate = tl.dot(h_in, tl.trans(w_tile), gate, out_dtype=tl.float32)
 
     if has_up_bias:
         b_vals = tl.load(up_bias_ptr + row_ids, mask=gh_mask, other=0.0).to(tl.float32)

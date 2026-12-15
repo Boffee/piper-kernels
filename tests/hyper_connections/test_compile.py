@@ -302,7 +302,6 @@ def _assert_hc_prepare_kernels_compile_zero_spills(
     smoke: bool = False,
 ) -> None:
     accel = AcceleratorTarget.from_compiler_target(target)
-    is_hip = accel.is_amd_hip
     num_sms = _reference_sm_count(accel)
     rank = 256 if r_fits else 512
     n_down = rank + (4 if has_inj else 0)
@@ -317,8 +316,6 @@ def _assert_hc_prepare_kernels_compile_zero_spills(
         HcPrepareInputs(num_streams=4, hidden_dim=2048, rank=rank, n_down=n_down, total_rows=16),
         num_sms=num_sms,
     )
-    br_tc = tc_plan.up_block_r if (is_hip or r_fits) else 128
-    up_tc_warps = 4 if (is_hip or br_tc >= 256) else 2
     ptr = "*bf16"
 
     # 1. hc_down_m1_kernel
@@ -459,10 +456,45 @@ def _assert_hc_prepare_kernels_compile_zero_spills(
             )
 
     # 4. hc_up_mix_packed_tc_kernel (BF16 direct + FP16 dynamic FP32-h_act rescaling)
-    up_block_ms = (16,) if smoke else ((16, 32) if is_hip else (16,))
+    up_aligned = (
+        "h_act_ptr",
+        "w_up_ptr",
+        "x_ptr",
+        "up_bias_ptr",
+        "out_ptr",
+        "rank",
+        "hidden_dim",
+        "sx_row",
+        "sw_up_row",
+    )
+    up_attrs = {
+        (hc_up_mix_packed_tc_kernel.arg_names.index(name),): [["tt.divisibility", 16]]
+        for name in up_aligned
+    }
+    up_block_ms = (16,) if smoke else (16, 32)
     tc_variants = ((ptr, ptr, False),) if smoke else ((ptr, ptr, False), ("*fp16", "*fp32", True))
-    for tc_ptr, h_ptr, scale_h_fp32 in tc_variants:
-        for bm_tc in up_block_ms:
+    for bm_tc in up_block_ms:
+        bm_plan = (
+            tc_plan
+            if bm_tc == tc_plan.block_m
+            else backend.plan_dense_tc(
+                accel,
+                HcPrepareInputs(
+                    num_streams=4,
+                    hidden_dim=2048,
+                    rank=rank,
+                    n_down=n_down,
+                    total_rows=32 if bm_tc == 32 else 16,
+                ),
+                num_sms=num_sms,
+            )
+        )
+        for tc_ptr, h_ptr, scale_h_fp32 in tc_variants:
+            up_br = (
+                min(bm_plan.up_block_r, 128)
+                if (scale_h_fp32 and bm_tc > 16)
+                else bm_plan.up_block_r
+            )
             src_up_tc = ASTSource(
                 fn=hc_up_mix_packed_tc_kernel,
                 signature={
@@ -482,16 +514,17 @@ def _assert_hc_prepare_kernels_compile_zero_spills(
                     "block_g": 4,
                     "scale_h_fp32": scale_h_fp32,
                     "has_up_bias": True,
-                    "r_fits": r_fits,
+                    "r_fits": rank <= up_br,
                     "block_m": bm_tc,
-                    "block_h": tc_plan.up_block_h,
-                    "block_r": br_tc,
+                    "block_h": bm_plan.up_block_h,
+                    "block_r": up_br,
                 },
+                attrs=up_attrs,
             )
             compile_and_assert_zero_spills(
                 src_up_tc,
                 target,
-                {"num_warps": up_tc_warps, "num_stages": tc_plan.up_num_stages},
+                {"num_warps": bm_plan.up_num_warps, "num_stages": bm_plan.up_num_stages},
             )
 
 

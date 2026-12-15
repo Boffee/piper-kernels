@@ -446,6 +446,13 @@ def _launch_hc_prepare_tc(
             num_warps=plan_tc.down_num_warps,
             num_stages=plan_tc.down_num_stages,
         )
+        # FP32 h_act doubles register footprint vs BF16; cap block_r at 128 for block_m > 16
+        # to keep SM occupancy high on wide tiles (AMD already caps up_block_r <= 128).
+        up_block_r = (
+            min(plan_tc.up_block_r, 128)
+            if (scale_h_fp32 and plan_tc.block_m > 16)
+            else plan_tc.up_block_r
+        )
         hc_up_mix_packed_tc_kernel[grid_up](
             h_act,
             ops.up_weight,
@@ -461,10 +468,10 @@ def _launch_hc_prepare_tc(
             block_g=ops.block_g,
             scale_h_fp32=scale_h_fp32,
             has_up_bias=ops.has_up_bias,
-            r_fits=ops.rank <= plan_tc.up_block_r,
+            r_fits=ops.rank <= up_block_r,
             block_m=plan_tc.block_m,
             block_h=plan_tc.up_block_h,
-            block_r=plan_tc.up_block_r,
+            block_r=up_block_r,
             num_warps=plan_tc.up_num_warps,
             num_stages=plan_tc.up_num_stages,
         )
