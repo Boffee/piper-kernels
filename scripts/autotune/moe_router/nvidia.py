@@ -105,7 +105,7 @@ _NV_PDL_WORKLOADS: tuple[RouterWorkloadSpec, ...] = (
 _NV_PDL_SPILL_PAIRS = (
     (moe_router_splitk_simt_kernel, (_NV_PDL_WORKLOADS[0],)),
     (moe_router_splitk_tc_kernel, (_NV_PDL_WORKLOADS[1],)),
-    (moe_router_reduce_topk_kernel, _NV_PDL_WORKLOADS),
+    (moe_router_reduce_topk_kernel, (_NV_PDL_WORKLOADS[1],)),
 )
 
 TC = _NV.register_field_stage(

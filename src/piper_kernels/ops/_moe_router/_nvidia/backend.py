@@ -100,6 +100,7 @@ class NvidiaBackend:
                 num_warps=tc.num_warps,
                 num_stages=num_stages,
             )
+            fuse_topk = False
         else:
             is_fp32_weight = inputs.has_fp32_routed_weight or inputs.has_fp32_shared_gate
             block_m_preview = 1 if inputs.rows == 1 else min(16, next_pow2(inputs.rows))
@@ -117,6 +118,10 @@ class NvidiaBackend:
                 multi_row_max_block_k=multi_row_max_bk,
                 target_ctas=eff_sms * simt.ctas_per_sm,
             )
+            # Only fuse top-k when Stage 2 fits in Stage 1's warp schedule (E <= 1024); E > 1024
+            # needs 8 warps and 2048+ CTAs, where single-counter atomic contention and halved CTA
+            # occupancy lose to 2-stage (4-warp Stage 1 + 8-warp Stage 2).
+            fuse_topk = block_m == 1 and topk_plan.num_warps <= simt.num_warps
             splitk_plan = MoERouterSplitKPlan(
                 mode="simt",
                 block_m=block_m,
@@ -133,6 +138,7 @@ class NvidiaBackend:
             use_pdl=arch.use_pdl,
             lds_only_fences=False,
             wave32_prep_grid=False,
+            fuse_topk=fuse_topk,
         )
 
 

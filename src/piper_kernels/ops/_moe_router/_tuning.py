@@ -78,10 +78,11 @@ def resolve_simt_dims(
     is_fp32_weight: bool,
     multi_row_max_block_k: int,
     target_ctas: int,
+    force_block_m_one: bool = False,
 ) -> tuple[int, int, int]:
     """Resolve ``(block_m, block_k, split_k)`` for Stage-1 Split-K SIMT routing."""
-    block_m = 1 if rows == 1 else min(16, next_pow2(rows))
-    max_block_k = (512 if is_fp32_weight else 1024) if rows == 1 else multi_row_max_block_k
+    block_m = 1 if (rows == 1 or force_block_m_one) else min(16, next_pow2(rows))
+    max_block_k = (512 if is_fp32_weight else 1024) if block_m == 1 else multi_row_max_block_k
     block_k = min(max_block_k, max(64, next_pow2(hidden_size)))
     num_n_tiles = num_experts + num_shared_gates
     max_sk = 8 if (hidden_size >= 4096 and rows <= 16) else (4 if rows <= 16 else 2)

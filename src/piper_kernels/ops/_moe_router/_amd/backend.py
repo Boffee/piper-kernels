@@ -19,6 +19,12 @@ from .tuning import (
     resolve_topk_dims,
 )
 
+# Small-batch 1-launch fused SIMT (block_m=1) keeps every token's top-k parallel across WGPs
+# while avoiding a Stage-2 launch; cap total row-weight element reads so weights stay L2-resident
+# before larger batches cross over to 2-stage Split-K WMMA or multi-row SIMT.
+_FUSED_SIMT_MAX_ROWS = 8
+_FUSED_SIMT_MAX_ELEMS = 3_200_000
+
 
 class AmdBackend:
     """1-shot AMD RDNA4 ``moe_router`` planner bound to ``tuning.json`` or an override."""
@@ -65,7 +71,17 @@ class AmdBackend:
 
         tc = arch.tc
         simt = arch.simt
-        use_tc = inputs.rows >= 2 and inputs.is_same_16bit
+        # Only fuse top-k when Stage 2 fits in Stage 1's warp schedule (E <= 1024) so Stage 1
+        # never bumps 2048+ CTAs from 4 to 8 warps for a single top-k CTA.
+        can_fuse_topk = topk_plan.num_warps <= simt.num_warps
+        row_weight_elems = (
+            inputs.rows * (inputs.num_experts + inputs.num_shared_gates) * inputs.hidden_size
+        )
+        use_fused_simt = can_fuse_topk and (
+            inputs.rows == 1
+            or (inputs.rows <= _FUSED_SIMT_MAX_ROWS and row_weight_elems <= _FUSED_SIMT_MAX_ELEMS)
+        )
+        use_tc = (not use_fused_simt) and inputs.rows >= 2 and inputs.is_same_16bit
         splitk_limit = tc.max_rows if use_tc else simt.max_rows
         if inputs.rows > splitk_limit:
             return MoERouterPlan(
@@ -107,6 +123,7 @@ class AmdBackend:
                 num_warps=tc.num_warps,
                 num_stages=num_stages,
             )
+            fuse_topk = False
         else:
             is_fp32_weight = inputs.has_fp32_routed_weight or inputs.has_fp32_shared_gate
             block_m, block_k, split_k = resolve_simt_dims(
@@ -117,7 +134,9 @@ class AmdBackend:
                 is_fp32_weight=is_fp32_weight,
                 multi_row_max_block_k=simt.multi_row_max_block_k,
                 target_ctas=eff_wgps * simt.ctas_per_wgp,
+                force_block_m_one=use_fused_simt,
             )
+            fuse_topk = block_m == 1 and can_fuse_topk
             splitk_plan = MoERouterSplitKPlan(
                 mode="simt",
                 block_m=block_m,
@@ -134,6 +153,7 @@ class AmdBackend:
             use_pdl=False,
             lds_only_fences=True,
             wave32_prep_grid=True,
+            fuse_topk=fuse_topk,
         )
 
 
