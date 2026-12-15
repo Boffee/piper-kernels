@@ -5,6 +5,15 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ## [Unreleased]
 
+## [0.10.0rc9] - 2026-12-15
+
+Ninth release candidate for `0.10.0` adding host-less `SlotDirectory` and `cache_scatter_slabs_`
+for 4-tier `HostStore` weight offload (retiring pinned-host EWMA `SlotCache` and exclusive UVA
+swap paths), fusing single-launch Split-K reductions across MoE up-projection, MoE router top-k,
+and BF16 `hc_down_tc` via `arrive_last_cta`, unifying `hc_prepare` onto a custom-op TC path,
+extending RDNA4 (`gfx1201`) autotuning and multi-warp / fused Trellis GEMV to `M<=8`, and
+standardizing `unquantized` float-path naming.
+
 ### Added
 
 - `piper_kernels.cache`: added pure host-less `SlotDirectory` (`policy="ewma"`, with
@@ -14,7 +23,24 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
   `cache_plan_waves_` with bounds-checked `(item_offset, item_count)` and caller-owned output
   buffers, and single-CTA `cache_build_wave_map_`), and pure predicated pinned-host → VRAM
   scatter `cache_scatter_slabs_` with optional per-item `item_bytes` and vendor-tuned bounded CTA
-  grid caps (`scatter_max_grid`) for 4-tier `HostStore` offload (#739).
+  grid caps (`scatter_max_grid`) for 4-tier `HostStore` offload (#739, #747).
+
+### Changed
+
+- `piper_kernels.ops`: fused Split-K final reductions via Layer 0 `arrive_last_cta` across MoE
+  up-projection (retiring `moe_splitk_reduce_kernel`), single-launch SIMT `moe_router` top-k, and
+  BF16 `hc_down_tc`; unified `hc_prepare` onto a 2-kernel TC path registered as a `custom_op`
+  (#733, #737, #743, #744).
+- `piper_kernels` (AMD RDNA4 `gfx1201`): autotuned RX 9070 XT tuning tables (including
+  `sparse_indexer` and `slot_cache`) and extended multi-warp and fused Trellis GEMV schedules to
+  `M<=8` (#738, #741, #746).
+- `piper_kernels`: reserved `dense` for dense-vs-sparse paths and renamed float paths to
+  `unquantized` across internal kernels/docs (#745).
+
+### Fixed
+
+- `piper_kernels`: fixed precompile capture order, sparse Piper tuning, and PyTorch 2.15
+  compatibility checks across autotune, AMD, and sampling paths (#740).
 
 ### Removed
 
@@ -23,7 +49,7 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
   `SlotCache(..., mode=..., tier_resident_counts=..., tier_host_counts=...)`,
   `TieredSlab.tier_slot_bytes`, and `waves` tuning stage). `SlotCache` is now strictly an
   inclusive S3-FIFO write-through UVA cache (`cache_fetch_` / `cache_put_`), while EWMA weight
-  offload lives cleanly on `SlotDirectory` + `cache_scatter_slabs_` (#739).
+  offload lives cleanly on `SlotDirectory` + `cache_scatter_slabs_` (#739, #747).
 
 ## [0.10.0rc8] - 2026-12-14
 
@@ -2793,7 +2819,8 @@ RDNA4.
 - Initial ConvRot INT8 tensor, reference implementation, Triton backend, and in-place
   low-rank update support.
 
-[Unreleased]: https://github.com/Boffee/piper-kernels/compare/v0.10.0rc8...HEAD
+[Unreleased]: https://github.com/Boffee/piper-kernels/compare/v0.10.0rc9...HEAD
+[0.10.0rc9]: https://github.com/Boffee/piper-kernels/compare/v0.10.0rc8...v0.10.0rc9
 [0.10.0rc8]: https://github.com/Boffee/piper-kernels/compare/v0.10.0rc7...v0.10.0rc8
 [0.10.0rc7]: https://github.com/Boffee/piper-kernels/compare/v0.10.0rc6...v0.10.0rc7
 [0.10.0rc6]: https://github.com/Boffee/piper-kernels/compare/v0.10.0rc5...v0.10.0rc6
