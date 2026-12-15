@@ -186,13 +186,6 @@ def _is_power_of_2(n: int) -> bool:
     return n > 0 and (n & (n - 1)) == 0
 
 
-def gemv_block_m(rows: int) -> int:
-    """Return the GEMV row tile height (1, 2, 4, 5, 6, or 8) for ``rows >= 1``."""
-    if rows in (5, 6):
-        return rows
-    return 1 << (rows - 1).bit_length()
-
-
 def resolve_splitk_warps(blocks_per_row: int, target_warps_k: int) -> int:
     """Return closest legal ``warps_k`` dividing ``blocks_per_row`` (preferring ``<= target``)."""
     legal = [
@@ -510,7 +503,6 @@ __all__ = [
     "AmdGemvWaveConfig",
     "AmdScratchTuning",
     "clamp_lds_warps",
-    "gemv_block_m",
     "match_gemm_tile",
     "match_gemv_config",
     "match_gemv_fused_config",

@@ -90,12 +90,12 @@ _AMD_GEMV_SHAPES: tuple[_AmdGemvShape, ...] = (
 )
 
 # Unprepared fused ConvRot H4(256) + INT8 quant + GEMV regimes: (in_features, rows, max_n_per_sm).
-# Batch splits follow kernel rotation-pass boundaries (rows_parallel = num_warps // (K // 256)):
-# K=1024 splits at M<=4 (1-pass) vs M<=8 (2-pass); K=2048 at M<=2/4/6/8; K=4096 at M=1/4/6/8.
+# Batch splits follow pass boundaries (rows_parallel = num_warps // (K // 256)):
+# K=1024 splits at M<=4 vs M<=8; K=2048 at M<=2/4/8; K=4096 at M=1/4/8.
 _AMD_GEMV_FUSED_ROWS: dict[int, tuple[int, ...]] = {
     1024: (4, 8),
-    2048: (2, 4, 6, 8),
-    4096: (1, 4, 6, 8),
+    2048: (2, 4, 8),
+    4096: (1, 4, 8),
 }
 _AMD_GEMV_FUSED_SHAPES: tuple[tuple[int, int, int | None], ...] = tuple(
     (k, r, n_tier)
@@ -539,7 +539,7 @@ def _probe_amd_gemv_spills(
     cfg: amd_tuning.AmdGemvConfig,
 ) -> int:
     bs, rows, _, max_k = shape
-    block_m = amd_tuning.gemv_block_m(rows)
+    block_m = rows
     if isinstance(cfg, amd_tuning.AmdGemvSplitkConfig):
         probe_ks: tuple[int, ...] = (
             (2048,)
@@ -828,7 +828,7 @@ def _prepare_amd_gemv_fused(
         x, fix, bias = _spill_fixture(in_features, rows)
         cta_n = cfg.num_warps * cfg.rows_per_warp
         spec = amd_launch.AmdGemvFusedLaunch(
-            block_m=amd_tuning.gemv_block_m(rows),
+            block_m=rows,
             num_warps=cfg.num_warps,
             rows_per_warp=cfg.rows_per_warp,
             grid_n=(256 + cta_n - 1) // cta_n,

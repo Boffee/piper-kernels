@@ -383,20 +383,27 @@ def _run_batched_lds(
     w0 = load_b64_evict(bs_u32, base)
     w1 = load_b64_evict(bs_u32, base + wpb64)
     w2 = load_b64_evict(bs_u32, base + 2 * wpb64)
-    load_xq_smem_m(smem_xq, xq_u64, m0, m1, m2, m3, w_2d, t_2d, bpr, smem_bpr, nw, active_m)
+    load_xq_smem_m(smem_xq, xq_u64, (m0, m1, m2, m3), w_2d, t_2d, bpr, smem_bpr, nw, active_m)
     bs0, bs1, bs2, bs3 = load_bscales_u32_4(bscale_u32, (bs_slot + row_safe * bpr) >> 2, bpr // 4)
     gl.barrier()
 
     le_a, lo_a, odd_a, r0_a, d1_a = gluon_step_bits_v2_2(t_2d * 4, sb, wpb, 256, True, False)
     le_b, lo_b, odd_b, r0_b, d1_b = gluon_step_bits_v2_2(t_2d * 4 + 2, sb, wpb, 256, True, False)
-    _, _, _, a0, a1, a2, a3 = decode_lds_half(
+    init_accs = ()
+    for _ in gl.static_range(active_m):
+        init_accs += (z_i32,)
+    _, _, _, accs = decode_lds_half(
         bs_u32, base, wpb64, smem_xq,
         w0, w1, w2, bs0, bs1, bs2, bs3,
         le_a, lo_a, odd_a, r0_a, d1_a,
         le_b, lo_b, odd_b, r0_b, d1_b,
-        z_i32, z_i32, z_i32, z_i32, z_u8, z_u64,
+        init_accs, z_u8, z_u64,
         acc_layout, smem_bpr, 0, bpr, bpr, active_m, 1, False,
     )  # fmt: skip
+    a0 = accs[0]
+    a1 = accs[1] if active_m >= 2 else a0
+    a2 = accs[2] if active_m >= 3 else a0
+    a3 = accs[3] if active_m >= 4 else a0
 
     zero_i32 = gl.full((), 0, gl.int32)
     _store_row_m(

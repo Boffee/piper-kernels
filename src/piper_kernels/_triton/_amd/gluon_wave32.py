@@ -44,16 +44,12 @@ def fence_i32(acc):
 
 
 @gluon.jit
-def fence_accs(acc0, acc1, acc2, acc3, block_m: gl.constexpr):
-    """Apply scheduling fences across active batch accumulators to bound VGPR lifetimes."""
-    acc0 = fence_i32(acc0)
-    if block_m >= 2:
-        acc1 = fence_i32(acc1)
-    if block_m >= 3:
-        acc2 = fence_i32(acc2)
-    if block_m >= 4:
-        acc3 = fence_i32(acc3)
-    return acc0, acc1, acc2, acc3
+def fence_accs(accs, block_m: gl.constexpr):
+    """Apply scheduling fences across all ``block_m`` batch accumulators to bound VGPR lifetimes."""
+    out = ()
+    for mi in gl.static_range(block_m):
+        out += (fence_i32(accs[mi]),)
+    return out
 
 
 @gluon.jit
@@ -74,37 +70,25 @@ def _store_xq_smem_lane(
 def load_xq_smem_m(
     smem_xq,
     xq_u64,
-    m0,
-    m1,
-    m2,
-    m3,
+    m_safes,
     w_2d,
     t_2d,
     bpr: gl.constexpr,
     smem_bpr: gl.constexpr,
     nw: gl.constexpr,
     active_m: gl.constexpr,
-    dst_m_offset: gl.constexpr = 0,
 ):
-    """Cooperatively stage up to 4 rows of packed ``uint64`` activation blocks into LDS."""
+    """Cooperatively stage ``active_m`` rows of packed ``uint64`` activation blocks into LDS."""
     k_u64: gl.constexpr = bpr * 32
     b_passes: gl.constexpr = (bpr + nw - 1) // nw
     needs_clamp: gl.constexpr = (bpr % nw) != 0
-    m_base: gl.constexpr = dst_m_offset * smem_bpr
     for bp in gl.static_range(b_passes):
         xb_raw = bp * nw + w_2d
         xb = gl.minimum(xb_raw, bpr - 1).to(gl.int64) if needs_clamp else xb_raw.to(gl.int64)
         off_t = xb * 32 + t_2d.to(gl.int64)
-        _store_xq_smem_lane(smem_xq, xq_u64, m0, off_t, m_base + bp * nw, nw, k_u64)
-        if active_m >= 2:
-            _store_xq_smem_lane(smem_xq, xq_u64, m1, off_t, m_base + smem_bpr + bp * nw, nw, k_u64)
-        if active_m >= 3:
+        for mi in gl.static_range(active_m):
             _store_xq_smem_lane(
-                smem_xq, xq_u64, m2, off_t, m_base + 2 * smem_bpr + bp * nw, nw, k_u64
-            )
-        if active_m >= 4:
-            _store_xq_smem_lane(
-                smem_xq, xq_u64, m3, off_t, m_base + 3 * smem_bpr + bp * nw, nw, k_u64
+                smem_xq, xq_u64, m_safes[mi], off_t, mi * smem_bpr + bp * nw, nw, k_u64
             )
 
 
