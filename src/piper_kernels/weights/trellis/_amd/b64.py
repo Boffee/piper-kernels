@@ -177,6 +177,44 @@ def prefetch_row_bscales_and_3blks(
 
 
 @gluon.jit
+def decode_b64_pair(
+    w01,
+    sc,
+    le_a,
+    lo_a,
+    odd_a,
+    r0_a,
+    d1_a,
+    le_b,
+    lo_b,
+    odd_b,
+    r0_b,
+    d1_b,
+):
+    """Decode one 256-weight ``b64`` block into two packed 4xINT8 ``v_dot4`` weight words."""
+    return gluon_decode_row_groups(
+        w01.to(gl.uint32),
+        (w01 >> 32).to(gl.uint32),
+        sc,
+        le_a,
+        lo_a,
+        odd_a,
+        r0_a,
+        d1_a,
+        d1_a,
+        d1_a,
+        le_b,
+        lo_b,
+        odd_b,
+        r0_b,
+        d1_b,
+        True,
+        False,
+        False,
+    )
+
+
+@gluon.jit
 def decode_b64_dot4_m(
     w01,
     sc,
@@ -201,26 +239,7 @@ def decode_b64_dot4_m(
     active_m: gl.constexpr,
 ):
     """Decode one 256-weight ``b64`` block and accumulate ``v_dot4_i32_i8`` for ``active_m``."""
-    pa, pb = gluon_decode_row_groups(
-        w01.to(gl.uint32),
-        (w01 >> 32).to(gl.uint32),
-        sc,
-        le_a,
-        lo_a,
-        odd_a,
-        r0_a,
-        d1_a,
-        d1_a,
-        d1_a,
-        le_b,
-        lo_b,
-        odd_b,
-        r0_b,
-        d1_b,
-        True,
-        False,
-        False,
-    )
+    pa, pb = decode_b64_pair(w01, sc, le_a, lo_a, odd_a, r0_a, d1_a, le_b, lo_b, odd_b, r0_b, d1_b)
     acc0 = gluon_dot4_i32_i8(pa, x0.to(gl.uint32), acc0)
     acc0 = gluon_dot4_i32_i8(pb, (x0 >> 32).to(gl.uint32), acc0)
     if active_m >= 2:
@@ -258,10 +277,7 @@ def decode_lds_half(
     odd_b,
     r0_b,
     d1_b,
-    acc0,
-    acc1,
-    acc2,
-    acc3,
+    accs,
     z_u8,
     z_u64,
     acc_layout: gl.constexpr,
@@ -273,45 +289,39 @@ def decode_lds_half(
     fence_every: gl.constexpr,
     fence_all_m: gl.constexpr = True,
 ):
-    """Decode ``n_blks`` (<=16) LDS-cached blocks from ``kb_offset`` with 3-block prefetch."""
+    """Decode ``n_blks`` (<=16) LDS-cached blocks for any ``block_m`` with 3-block prefetch."""
     for kb in gl.static_range(n_blks):
-        kb_abs = kb_offset + kb
-        wn = load_b64_evict(bs_u32, rbase + (kb_abs + 3) * rwpb64) if kb_abs + 3 < bpr else w0
+        wn = (
+            load_b64_evict(bs_u32, rbase + (kb_offset + kb + 3) * rwpb64)
+            if kb_offset + kb + 3 < bpr
+            else w0
+        )
         sc = extract_u8(bs0, bs1, bs2, bs3, kb)[:, None] + z_u8
-        x0 = smem_xq.slice(kb_offset + kb, 1, dim=0).load(acc_layout) + z_u64
-        x1 = (
-            smem_xq.slice(smem_bpr + kb_offset + kb, 1, dim=0).load(acc_layout) + z_u64
-            if block_m >= 2
-            else x0
+        pa, pb = decode_b64_pair(
+            w0, sc, le_a, lo_a, odd_a, r0_a, d1_a, le_b, lo_b, odd_b, r0_b, d1_b
         )
-        x2 = (
-            smem_xq.slice(2 * smem_bpr + kb_offset + kb, 1, dim=0).load(acc_layout) + z_u64
-            if block_m >= 3
-            else x0
-        )
-        x3 = (
-            smem_xq.slice(3 * smem_bpr + kb_offset + kb, 1, dim=0).load(acc_layout) + z_u64
-            if block_m >= 4
-            else x0
-        )
-        acc0, acc1, acc2, acc3 = decode_b64_dot4_m(
-            w0, sc, x0, x1, x2, x3,
-            le_a, lo_a, odd_a, r0_a, d1_a,
-            le_b, lo_b, odd_b, r0_b, d1_b,
-            acc0, acc1, acc2, acc3,
-            block_m,
-        )  # fmt: skip
-        if ((kb + 1) % fence_every == 0) and (kb_abs < bpr - 1):
+        next_accs = ()
+        for mi in gl.static_range(block_m):
+            x = smem_xq.slice(mi * smem_bpr + kb_offset + kb, 1, dim=0).load(acc_layout) + z_u64
+            a = gluon_dot4_i32_i8(pa, x.to(gl.uint32), accs[mi])
+            a = gluon_dot4_i32_i8(pb, (x >> 32).to(gl.uint32), a)
+            next_accs += (a,)
+        accs = next_accs
+        if ((kb + 1) % fence_every == 0) and (kb_offset + kb < bpr - 1):
             if fence_all_m:
-                acc0, acc1, acc2, acc3 = fence_accs(acc0, acc1, acc2, acc3, block_m)
+                accs = fence_accs(accs, block_m)
             else:
-                acc0 = fence_i32(acc0)
+                fenced = (fence_i32(accs[0]),)
+                for mi in gl.static_range(1, block_m):
+                    fenced += (accs[mi],)
+                accs = fenced
         w0, w1, w2 = w1, w2, wn
-    return w0, w1, w2, acc0, acc1, acc2, acc3
+    return w0, w1, w2, accs
 
 
 __all__ = [
     "decode_b64_dot4_m",
+    "decode_b64_pair",
     "decode_lds_half",
     "extract_u8",
     "load_b64_evict",

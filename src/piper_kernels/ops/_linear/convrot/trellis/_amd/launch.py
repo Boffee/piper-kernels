@@ -234,7 +234,7 @@ def _multiwarp_lds_constexprs(
     return {
         "nw": spec.num_warps,
         "block_m": spec.block_m,
-        "rows_per_warp": spec.rows_per_warp,
+        "multi_row": spec.rows_per_warp > 1,
         "bpr": blocks_per_row,
         "has_bias": has_bias,
     }
@@ -247,7 +247,7 @@ def _multi_lds_constexprs(
         "num_projs": num_projs,
         "nw": spec.num_warps,
         "block_m": spec.block_m,
-        "rows_per_warp": spec.rows_per_warp,
+        "multi_row": spec.rows_per_warp > 1,
         "bpr": blocks_per_row,
         "bias_mask": bias_mask,
     }
@@ -579,6 +579,7 @@ def launch_gemv_multiwarp_lds(
             output,
             input_qdata.shape[0],
             n,
+            spec.rows_per_warp,
             **constexprs,
             num_warps=spec.num_warps,
             **lds_only_fence_options(True),
@@ -596,10 +597,11 @@ def compile_gemv_multiwarp_lds(
 ) -> triton.compiler.CompiledKernel:
     """Compile the AMD multi-warp LDS-cached prepared Trellis GEMV kernel offline."""
     out_ty, bias_ty = _float_tys(input_dtype, bias_dtype)
+    sig = {**_multiwarp_single_signature(out_ty, bias_ty), "rows_per_warp": "i32"}
     return compile_rdna4_lds_gluon_kernel(
         trellis_int8_dot4_lds_gemv_amd_kernel,
         target,
-        _multiwarp_single_signature(out_ty, bias_ty),
+        sig,
         _multiwarp_lds_constexprs(
             spec, blocks_per_row=blocks_per_row, has_bias=bias_dtype is not None
         ),
@@ -631,6 +633,7 @@ def launch_gemv_multi_lds(
             input_scale.reshape(-1),
             *_multi_proj_args(slots),
             slots.m,
+            spec.rows_per_warp,
             **constexprs,
             num_warps=spec.num_warps,
             **lds_only_fence_options(True),
@@ -650,10 +653,11 @@ def compile_gemv_multi_lds(
     """Compile the AMD multi-warp LDS sibling-projection GEMV kernel offline."""
     out_ty, bias_ty = _float_tys(input_dtype, bias_dtype)
     bias_mask = ((1 << num_projs) - 1) if bias_dtype is not None else 0
+    sig = {**_multi_proj_signature(out_ty, bias_ty, include_bpr=False), "rows_per_warp": "i32"}
     return compile_rdna4_lds_gluon_kernel(
         trellis_int8_dot4_multi_lds_gemv_amd_kernel,
         target,
-        _multi_proj_signature(out_ty, bias_ty, include_bpr=False),
+        sig,
         _multi_lds_constexprs(
             spec, num_projs=num_projs, blocks_per_row=blocks_per_row, bias_mask=bias_mask
         ),

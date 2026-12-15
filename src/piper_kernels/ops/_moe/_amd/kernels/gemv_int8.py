@@ -941,10 +941,7 @@ def moe_trellis_int8_dot4_up_swiglu_amd_kernel(
     smem_lay: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [1, 0])
     smem_xq = gl.allocate_shared_memory(gl.uint64, [smem_bpr, 32], smem_lay)
     token_idx = (pair // top_k).to(gl.int64)
-    load_xq_smem_m(
-        smem_xq, xq_u64, token_idx, token_idx, token_idx, token_idx, w_2d, t_2d, bpr, smem_bpr,
-        4, 1,
-    )  # fmt: skip
+    load_xq_smem_m(smem_xq, xq_u64, (token_idx,), w_2d, t_2d, bpr, smem_bpr, 4, 1)
 
     bs_slot = slot * bscale_slot_stride
     bs0 = load_bscales_u32_4(bscale_u32, (bs_slot + col_safe * bpr) >> 2, bpr // 4)

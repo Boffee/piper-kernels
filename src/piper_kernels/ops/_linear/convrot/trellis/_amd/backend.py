@@ -51,7 +51,6 @@ from .tuning import (
     AmdGemvSplitkConfig,
     AmdGemvWaveConfig,
     clamp_lds_warps,
-    gemv_block_m,
     match_gemm_tile,
     match_gemv_config,
     match_gemv_fused_config,
@@ -142,7 +141,7 @@ def _build_wave_launch(
     weight_bytes: int,
     allow_splitk: bool,
 ) -> AmdGemvLaunch:
-    block_m = gemv_block_m(inp.rows)
+    block_m = inp.rows
     max_sk_safe = min(
         cfg.max_split_k,
         max(1, _WAVE_GEMV_MAX_PART_BYTES // max(1, inp.rows * inp.out_features * 4)),
@@ -199,13 +198,13 @@ def _resolve_gemv_spec(
     if isinstance(cfg, AmdGemvSplitkConfig):
         wk = resolve_splitk_warps(blocks_per_row, cfg.warps_k)
         return AmdGemvSplitkLaunch(
-            block_m=gemv_block_m(inp.rows),
+            block_m=inp.rows,
             num_warps=wk,
             bpw_k=blocks_per_row // wk,
         )
     if isinstance(cfg, AmdGemvLdsConfig):
         return AmdGemvLdsLaunch(
-            block_m=gemv_block_m(inp.rows),
+            block_m=inp.rows,
             num_warps=clamp_lds_warps(blocks_per_row, cfg.num_warps),
             rows_per_warp=cfg.rows_per_warp,
         )
@@ -273,7 +272,7 @@ def _select_gemv_fused_launch(
     cta_n = cfg.num_warps * cfg.rows_per_warp
     ctas = (inp.out_features + cta_n - 1) // cta_n
     return AmdGemvFusedLaunch(
-        block_m=gemv_block_m(inp.rows),
+        block_m=inp.rows,
         num_warps=cfg.num_warps,
         rows_per_warp=cfg.rows_per_warp,
         grid_n=dodge_rdna4_wave_cliff(ctas, cfg.num_warps),

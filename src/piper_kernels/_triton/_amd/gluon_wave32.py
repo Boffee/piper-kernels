@@ -44,16 +44,12 @@ def fence_i32(acc):
 
 
 @gluon.jit
-def fence_accs(acc0, acc1, acc2, acc3, block_m: gl.constexpr):
-    """Apply scheduling fences across active batch accumulators to bound VGPR lifetimes."""
-    acc0 = fence_i32(acc0)
-    if block_m >= 2:
-        acc1 = fence_i32(acc1)
-    if block_m >= 3:
-        acc2 = fence_i32(acc2)
-    if block_m >= 4:
-        acc3 = fence_i32(acc3)
-    return acc0, acc1, acc2, acc3
+def fence_accs(accs, block_m: gl.constexpr):
+    """Apply scheduling fences across all ``block_m`` batch accumulators to bound VGPR lifetimes."""
+    out = ()
+    for mi in gl.static_range(block_m):
+        out += (fence_i32(accs[mi]),)
+    return out
 
 
 @gluon.jit
@@ -74,10 +70,7 @@ def _store_xq_smem_lane(
 def load_xq_smem_m(
     smem_xq,
     xq_u64,
-    m0,
-    m1,
-    m2,
-    m3,
+    m_safes,
     w_2d,
     t_2d,
     bpr: gl.constexpr,
@@ -93,13 +86,10 @@ def load_xq_smem_m(
         xb_raw = bp * nw + w_2d
         xb = gl.minimum(xb_raw, bpr - 1).to(gl.int64) if needs_clamp else xb_raw.to(gl.int64)
         off_t = xb * 32 + t_2d.to(gl.int64)
-        _store_xq_smem_lane(smem_xq, xq_u64, m0, off_t, bp * nw, nw, k_u64)
-        if active_m >= 2:
-            _store_xq_smem_lane(smem_xq, xq_u64, m1, off_t, smem_bpr + bp * nw, nw, k_u64)
-        if active_m >= 3:
-            _store_xq_smem_lane(smem_xq, xq_u64, m2, off_t, 2 * smem_bpr + bp * nw, nw, k_u64)
-        if active_m >= 4:
-            _store_xq_smem_lane(smem_xq, xq_u64, m3, off_t, 3 * smem_bpr + bp * nw, nw, k_u64)
+        for mi in gl.static_range(active_m):
+            _store_xq_smem_lane(
+                smem_xq, xq_u64, m_safes[mi], off_t, mi * smem_bpr + bp * nw, nw, k_u64
+            )
 
 
 __all__ = [

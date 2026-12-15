@@ -282,7 +282,7 @@ def test_rdna4_trellis_policy_contract() -> None:
             block_size=128, max_rows=1, cfg=amd_tuning.AmdGemvSplitkConfig(warps_k=8)
         ),
         amd_tuning.AmdGemvRule(
-            block_size=256, max_rows=8, cfg=amd_tuning.AmdGemvSplitkConfig(warps_k=8)
+            block_size=256, max_rows=9, cfg=amd_tuning.AmdGemvSplitkConfig(warps_k=8)
         ),
         amd_tuning.AmdGemvRule(
             block_size=256, max_rows=1, cfg=amd_tuning.AmdGemvSplitkConfig(warps_k=6)
@@ -1255,17 +1255,31 @@ def test_trellis_gemv_excludes_ineligible_configs(
         (1, 2048, 4096, torch.bfloat16, None),
         (2, 2048, 4096, torch.bfloat16, torch.bfloat16),
         (4, 2048, 4096, torch.bfloat16, torch.float32),
+        (5, 2048, 4096, torch.bfloat16, None),
+        (6, 2048, 4096, torch.bfloat16, torch.bfloat16),
+        (8, 2048, 4096, torch.bfloat16, torch.float32),
         (1, 4096, 2048, torch.float16, torch.float16),
         (4, 6144, 2048, torch.float32, torch.float32),
+        (6, 6144, 2048, torch.bfloat16, torch.bfloat16),
+        (8, 1024, 2048, torch.float16, torch.float16),
         (4, 2048, 1024, torch.bfloat16, None),
+        (6, 2048, 1024, torch.bfloat16, torch.bfloat16),
+        (8, 2048, 1024, torch.bfloat16, None),
     ],
     ids=[
         "out-proj-m1-bf16",
         "out-proj-m2-bf16-bias",
         "out-proj-m4-bf16-fp32bias",
+        "out-proj-m5-bf16",
+        "out-proj-m6-bf16-bias",
+        "out-proj-m8-bf16-fp32bias",
         "k2048-n4096-m1-fp16",
         "k2048-n6144-m4-fp32",
+        "k2048-n6144-m6-bf16",
+        "k2048-n1024-m8-fp16",
         "k1024-n2048-m4-bf16",
+        "k1024-n2048-m6-bf16",
+        "k1024-n2048-m8-bf16",
     ],
 )
 def test_rdna4_fused_rotquant_gemv_offline_compile_zero_spills(
@@ -1295,10 +1309,10 @@ def test_rdna4_fused_rotquant_gemv_offline_compile_zero_spills(
 
 def test_rdna4_fused_rotquant_gemv_policy_exclusions() -> None:
     target = hip_target()
-    # Huge N (lm_head), M > 4, non-256 block_size, and unsupported K fall back to prepared GEMV.
+    # Huge N (lm_head), M > 8, non-256 block_size, and unsupported K fall back to prepared GEMV.
     for rows, out_f, in_f, bs in (
         (1, 248320, 2048, 256),
-        (5, 2048, 4096, 256),
+        (9, 2048, 4096, 256),
         (1, 2048, 4096, 128),
         (1, 2048, 512, 256),
         (1, 2048, 8192, 256),
@@ -1322,11 +1336,16 @@ def test_rdna4_fused_rotquant_gemv_policy_exclusions() -> None:
     [
         (1, 256, 8192, torch.bfloat16, None, 1, "gemv_multiwarp"),
         (4, 256, 8192, torch.bfloat16, torch.float32, 1, "gemv_multiwarp"),
+        (6, 256, 8192, torch.bfloat16, torch.bfloat16, 1, "gemv_multiwarp"),
+        (8, 256, 8192, torch.bfloat16, torch.float32, 1, "gemv_multiwarp"),
         (1, 256, 4096, torch.float16, torch.float16, 1, "gemv_multiwarp"),
         (1, 256, 3072, torch.bfloat16, None, 1, "gemv_multiwarp"),
         (1, 256, 16384, torch.bfloat16, torch.bfloat16, 1, "gemv_multiwarp"),
         (1, 2048, 4096, torch.bfloat16, None, 1, "gemv_multiwarp"),
         (4, 2048, 4096, torch.bfloat16, torch.float32, 1, "gemv_multiwarp"),
+        (5, 2048, 4096, torch.bfloat16, None, 1, "gemv_multiwarp"),
+        (6, 2048, 4096, torch.bfloat16, torch.bfloat16, 1, "gemv_multiwarp"),
+        (8, 2048, 4096, torch.bfloat16, torch.float32, 1, "gemv_multiwarp"),
         (1, 2048, 1024, torch.float16, torch.float16, 1, "gemv_multiwarp"),
         (1, 2048, 3072, torch.bfloat16, None, 1, "gemv_multiwarp"),
         (1, 4096, 4096, torch.bfloat16, torch.bfloat16, 1, "gemv_multiwarp"),
@@ -1337,15 +1356,22 @@ def test_rdna4_fused_rotquant_gemv_policy_exclusions() -> None:
         (1, 10240, 2048, torch.bfloat16, torch.bfloat16, 3, "gemv_multi_lds"),
         (1, 9216, 2048, torch.float16, torch.float32, 4, "gemv_multi_lds"),
         (4, 4096, 4096, torch.bfloat16, None, 2, "gemv_multi_lds"),
+        (6, 5120, 2048, torch.bfloat16, torch.bfloat16, 3, "gemv_multi_lds"),
+        (8, 4096, 4096, torch.bfloat16, None, 2, "gemv_multi_lds"),
     ],
     ids=[
         "splitk-256x8192-m1-bf16",
         "splitk-256x8192-m4-fp32bias",
+        "splitk-256x8192-m6-bf16",
+        "splitk-256x8192-m8-fp32bias",
         "splitk-256x4096-m1-fp16bias",
         "splitk-256x3072-bpw3-m1",
         "splitk-256x16384-wk16-m1",
         "lds-r1-2048x4096-m1",
         "lds-r1-2048x4096-m4-fp32bias",
+        "lds-r1-2048x4096-m5",
+        "lds-r1-2048x4096-m6-bias",
+        "lds-r1-2048x4096-m8-fp32bias",
         "lds-r1-2048x1024-nw4-fp16",
         "lds-r1-2048x3072-bpr12-m1",
         "lds-r2-4096x4096-m1-bias",
@@ -1356,6 +1382,8 @@ def test_rdna4_fused_rotquant_gemv_policy_exclusions() -> None:
         "multi-lds-r2-gdn-in-m1",
         "multi-lds-r2-qkvg-fp16-fp32bias",
         "multi-lds-r1-dual-m4",
+        "multi-lds-r1-qsa-qkv-m6",
+        "multi-lds-r1-dual-m8",
     ],
 )
 def test_rdna4_multiwarp_prepared_gemv_offline_compile_zero_spills_and_fences(
@@ -1390,7 +1418,7 @@ def test_rdna4_multiwarp_prepared_gemv_policy_exclusions() -> None:
     target = hip_target()
     for rows, out_f, in_f, bs, num_projs in (
         (1, 248320, 2048, 256, 1),
-        (5, 2048, 4096, 256, 1),
+        (9, 2048, 4096, 256, 1),
         (1, 2048, 4096, 128, 1),
         (1, 2048, 512, 256, 1),
         (1, 2048, 768, 256, 1),

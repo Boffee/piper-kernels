@@ -593,9 +593,9 @@ def test_rdna4_wide_k_trellis_linear_uses_split_k_preparation(rows: int) -> None
         (2048, 512, 4, "trellis_int8_dot4_gemv_amd_kernel", 2304),
         (2048, 512, 8, "trellis_w8a8_gemm_amd_kernel", None),
         (4096, 2048, 1, "trellis_int8_dot4_lds_gemv_amd_kernel", 260),
-        (4096, 2048, 8, "trellis_int8_dot4_gemv_amd_kernel", 4352),
+        (4096, 2048, 8, "trellis_int8_dot4_lds_gemv_amd_kernel", 1032),
         (6144, 2048, 1, "trellis_int8_dot4_lds_gemv_amd_kernel", 384),
-        (6144, 2048, 8, "trellis_int8_dot4_gemv_amd_kernel", 6144),
+        (6144, 2048, 8, "trellis_int8_dot4_lds_gemv_amd_kernel", 1544),
     ],
     ids=[
         "unpadded-1024x512-m1-fast-bpr2",
@@ -603,9 +603,9 @@ def test_rdna4_wide_k_trellis_linear_uses_split_k_preparation(rows: int) -> None
         "padded-2048x512-m4-gemv",
         "shallow-2048x512-m8-wmma",
         "padded-4096x2048-m1-lds-gemv",
-        "padded-4096x2048-m8-gemv",
+        "padded-4096x2048-m8-lds-gemv",
         "unpadded-6144x2048-m1-lds-gemv",
-        "unpadded-6144x2048-m8-gemv",
+        "padded-6144x2048-m8-lds-gemv",
     ],
 )
 def test_gpu_rdna4_padded_grid_dispatch_and_int8_parity(
@@ -649,8 +649,8 @@ def test_gpu_rdna4_padded_grid_dispatch_and_int8_parity(
         return orig_run(self, *args, grid=grid, **kwargs)
 
     monkeypatch.setattr(triton.runtime.JITFunction, "run", _recording_run)
-    # K=2048 M=1 now takes the single-launch fused kernel on F.linear; exercise the
-    # prepared GEMV grid contract explicitly via linear(prepared, ...) there.
+    # K in (1024, 2048, 4096) M<=8 now takes the single-launch fused kernel on F.linear;
+    # exercise the prepared GEMV grid contract explicitly via linear(prepared, ...) there.
     use_prepared = (
         expected_kernel
         in ("trellis_int8_dot4_gemv_amd_kernel", "trellis_int8_dot4_lds_gemv_amd_kernel")
@@ -660,7 +660,7 @@ def test_gpu_rdna4_padded_grid_dispatch_and_int8_parity(
             2048,
             4096,
         )
-        and rows <= 4
+        and rows <= 8
     )
     if use_prepared:
         prepared = prepare_input(x, weight)
@@ -683,24 +683,44 @@ def test_gpu_rdna4_padded_grid_dispatch_and_int8_parity(
         (2048, 4096, 2, torch.bfloat16),
         (2048, 4096, 3, torch.bfloat16),
         (2048, 4096, 4, torch.bfloat16),
+        (2048, 4096, 5, torch.bfloat16),
+        (2048, 4096, 6, torch.bfloat16),
+        (2048, 4096, 7, torch.bfloat16),
+        (2048, 4096, 8, torch.bfloat16),
         (2051, 4096, 1, torch.float16),
         (2051, 4096, 4, torch.float32),
+        (2051, 4096, 6, torch.float16),
         (17, 2048, 4, torch.bfloat16),
+        (17, 2048, 7, torch.bfloat16),
         (6144, 2048, 1, torch.bfloat16),
         (6144, 2048, 4, torch.float16),
+        (6144, 2048, 6, torch.bfloat16),
+        (6144, 2048, 8, torch.float32),
         (2048, 1024, 4, torch.bfloat16),
+        (2048, 1024, 5, torch.bfloat16),
+        (2048, 1024, 8, torch.float16),
     ],
     ids=[
         "out-proj-m1-bf16",
         "out-proj-m2-bf16",
         "out-proj-m3-bf16",
         "out-proj-m4-bf16",
+        "out-proj-m5-bf16",
+        "out-proj-m6-bf16",
+        "out-proj-m7-bf16",
+        "out-proj-m8-bf16",
         "odd-n2051-k4096-m1-fp16",
         "odd-n2051-k4096-m4-fp32",
+        "odd-n2051-k4096-m6-fp16",
         "tiny-n17-k2048-m4-bf16",
+        "tiny-n17-k2048-m7-bf16",
         "wide-n6144-k2048-m1-bf16",
         "wide-n6144-k2048-m4-fp16",
+        "wide-n6144-k2048-m6-bf16",
+        "wide-n6144-k2048-m8-fp32",
         "k1024-n2048-m4-bf16",
+        "k1024-n2048-m5-bf16",
+        "k1024-n2048-m8-fp16",
     ],
 )
 def test_gpu_rdna4_fused_rotquant_gemv_bit_exact_parity(
@@ -808,7 +828,7 @@ def test_gpu_rdna4_fused_rotquant_gemv_edge_cases_compile_and_hip_graph() -> Non
     assert unaligned_launched == ["trellis_fused_rotquant_gemv_amd_kernel"]
     assert torch.equal(unaligned_out, F.linear(unaligned_x, decoded_int8, bias))
 
-    # 3. torch.compile(fullgraph=True, dynamic=True) across M=1..4 (fused) and M=8 (prepared GEMV).
+    # 3. torch.compile(fullgraph=True, dynamic=True) across M=1..8 (fused) and M=12 (WMMA).
     torch._dynamo.reset()
     counter = CompileCounterWithBackend("inductor")
     compiled = torch.compile(
@@ -817,7 +837,7 @@ def test_gpu_rdna4_fused_rotquant_gemv_edge_cases_compile_and_hip_graph() -> Non
         fullgraph=True,
         dynamic=True,
     )
-    for rows in (2, 4, 8):
+    for rows in (2, 6, 8, 12):
         x = torch.randn(rows, in_features, dtype=torch.bfloat16, device="cuda") * 0.1
         torch._dynamo.mark_dynamic(x, 0)
         assert torch.equal(compiled(x), F.linear(x, weight, bias))
@@ -825,8 +845,8 @@ def test_gpu_rdna4_fused_rotquant_gemv_edge_cases_compile_and_hip_graph() -> Non
     x1 = torch.randn(1, in_features, dtype=torch.bfloat16, device="cuda") * 0.1
     assert torch.equal(compiled(x1), F.linear(x1, weight, bias))
 
-    # 4. HIP graph capture and replay for M=1 and M=4 out_proj.
-    for rows in (1, 4):
+    # 4. HIP graph capture and replay for M=1, M=4, M=6, and M=8 out_proj.
+    for rows in (1, 4, 6, 8):
         static_x = torch.randn(rows, in_features, dtype=torch.bfloat16, device="cuda") * 0.1
         static_out = torch.empty(rows, out_features, dtype=torch.bfloat16, device="cuda")
         F.linear(static_x, weight, bias)
@@ -849,38 +869,58 @@ def test_gpu_rdna4_fused_rotquant_gemv_edge_cases_compile_and_hip_graph() -> Non
     [
         (256, 8192, 1, torch.bfloat16),
         (256, 8192, 3, torch.bfloat16),
+        (256, 8192, 5, torch.bfloat16),
+        (256, 8192, 6, torch.float16),
+        (256, 8192, 8, torch.float32),
         (256, 4096, 1, torch.float16),
         (256, 4096, 4, torch.float32),
         (512, 4096, 1, torch.bfloat16),
         (256, 3072, 1, torch.bfloat16),
         (17, 2048, 2, torch.bfloat16),
         (128, 8192, 3, torch.bfloat16),
+        (128, 8192, 7, torch.bfloat16),
         (2048, 4096, 1, torch.bfloat16),
         (2048, 4096, 3, torch.bfloat16),
         (2048, 4096, 4, torch.float16),
+        (2048, 4096, 5, torch.bfloat16),
+        (2048, 4096, 6, torch.bfloat16),
+        (2048, 4096, 7, torch.float16),
+        (2048, 4096, 8, torch.float32),
         (2051, 1024, 1, torch.bfloat16),
+        (517, 1024, 6, torch.bfloat16),
         (1024, 3072, 1, torch.bfloat16),
         (4096, 4096, 1, torch.bfloat16),
         (8192, 2048, 1, torch.float32),
+        (6144, 2048, 6, torch.bfloat16),
         (2048, 8192, 1, torch.bfloat16),
         (2048, 6144, 1, torch.bfloat16),
     ],
     ids=[
         "wgp-scaled-256x8192-m1-bf16",
         "wgp-scaled-256x8192-m3-bf16",
+        "wgp-scaled-256x8192-m5-bf16",
+        "wgp-scaled-256x8192-m6-fp16",
+        "wgp-scaled-256x8192-m8-fp32",
         "wgp-scaled-256x4096-m1-fp16",
         "wgp-scaled-256x4096-m4-fp32",
         "wgp-scaled-512x4096-m1-bf16",
         "wgp-scaled-256x3072-bpw3-bf16",
         "splitk-odd-n17-k2048-m2",
         "splitk-128x8192-m3-bf16",
+        "splitk-128x8192-m7-bf16",
         "lds-r1-2048x4096-m1-bf16",
         "lds-r1-2048x4096-m3-bf16",
         "lds-r1-2048x4096-m4-fp16",
+        "lds-r1-2048x4096-m5-bf16",
+        "lds-r1-2048x4096-m6-bf16",
+        "lds-r1-2048x4096-m7-fp16",
+        "lds-r1-2048x4096-m8-fp32",
         "lds-r1-odd-n2051-k1024-bf16",
+        "lds-r1-odd-n517-k1024-m6-bf16",
         "lds-r1-1024x3072-bpr12-bf16",
         "lds-r2-4096x4096-m1-bf16",
         "lds-r2-8192x2048-m1-fp32",
+        "lds-r1-6144x2048-m6-bf16",
         "lds-r2-2048x8192-bpr32-bf16",
         "lds-r2-2048x6144-bpr24-bf16",
     ],
@@ -1040,12 +1080,15 @@ def test_gpu_rdna4_multiwarp_prepared_edge_cases_and_fallback() -> None:
 @rdna4_mark
 def test_gpu_rdna4_multiwarp_multi_proj_compile_and_hip_graph() -> None:
     # 1. Sibling linear_projections (multi-LDS): partial mixed bias (small b0, None b1, b2)
-    #    and odd projection sizes across M=1 and M=3.
+    #    and odd projection sizes across M=1..8.
     for ns, in_features, rows, bias_flags in (
         ((4096, 512, 512), 2048, 1, (True, False, True)),
         ((517, 1031, 259), 2048, 1, (True, False, False)),
         ((4096, 4096, 2048), 2048, 1, (False, True, False)),
         ((2048, 2048), 4096, 3, (True, True)),
+        ((4096, 512, 512), 2048, 5, (True, False, True)),
+        ((4096, 4096, 2048), 2048, 6, (False, True, False)),
+        ((2048, 2048), 4096, 8, (True, True)),
     ):
         ws = [
             make_weight(
@@ -1122,29 +1165,30 @@ def test_gpu_rdna4_multiwarp_multi_proj_compile_and_hip_graph() -> None:
     x1 = torch.randn(1, 4096, dtype=torch.bfloat16, device="cuda") * 0.1
     assert torch.equal(compiled_prep(x1), linear(prepare_input(x1, w_lds), w_lds, bias_lds))
 
-    # 4. HIP Graph capture and replay on Split-K (256x8192) and LDS (2048x4096).
-    for w_g, bias_g, in_f in ((w_sk, None, 8192), (w_lds, bias_lds, 4096)):
-        decoded_g = decode_trellis_to_int8(
-            w_g.bitstreams,
-            w_g.block_scales,
-            w_g.scale,
-            w_g.row_offsets,
-            block_size=256,
-            group_size=256,
-            logical_dtype=torch.bfloat16,
-        )
-        static_x = torch.randn(1, in_f, dtype=torch.bfloat16, device="cuda") * 0.1
-        static_out = torch.empty(1, w_g.shape[0], dtype=torch.bfloat16, device="cuda")
-        linear(prepare_input(static_x, w_g), w_g, bias_g)
-        torch.cuda.synchronize()
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            static_out.copy_(linear(prepare_input(static_x, w_g), w_g, bias_g))
-        for step in range(2):
-            torch.manual_seed(1770 + in_f + step)
-            static_x.copy_(torch.randn(1, in_f, dtype=torch.bfloat16, device="cuda") * 0.1)
-            graph.replay()
-            assert torch.equal(static_out, F.linear(static_x, decoded_g, bias_g))
+    # 4. HIP Graph capture and replay on Split-K (256x8192) and LDS (2048x4096) at M=1 and M=6.
+    for rows_g in (1, 6):
+        for w_g, bias_g, in_f in ((w_sk, None, 8192), (w_lds, bias_lds, 4096)):
+            decoded_g = decode_trellis_to_int8(
+                w_g.bitstreams,
+                w_g.block_scales,
+                w_g.scale,
+                w_g.row_offsets,
+                block_size=256,
+                group_size=256,
+                logical_dtype=torch.bfloat16,
+            )
+            static_x = torch.randn(rows_g, in_f, dtype=torch.bfloat16, device="cuda") * 0.1
+            static_out = torch.empty(rows_g, w_g.shape[0], dtype=torch.bfloat16, device="cuda")
+            linear(prepare_input(static_x, w_g), w_g, bias_g)
+            torch.cuda.synchronize()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                static_out.copy_(linear(prepare_input(static_x, w_g), w_g, bias_g))
+            for step in range(2):
+                torch.manual_seed(1770 + in_f + rows_g * 10 + step)
+                static_x.copy_(torch.randn(rows_g, in_f, dtype=torch.bfloat16, device="cuda") * 0.1)
+                graph.replay()
+                assert torch.equal(static_out, F.linear(static_x, decoded_g, bias_g))
 
 
 @rdna4_mark

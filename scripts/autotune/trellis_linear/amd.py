@@ -70,8 +70,8 @@ type _AmdGemvShape = tuple[int, int, int | None, int | None]
 
 # Prepared AMD GEMV sweep regimes: (block_size, rows, max_n_per_sm, max_in_features).
 # - bs=256 M=1: shallow-K tiny-N vs wide-N, deep-K mid-N (<=128/SM) vs wide-N
-# - bs=256 M=2..4: LDS-eligible (K<=4096) vs deep-K (K>4096, Split-K vs wave)
-# - wave (bs=256/128/64): tiny-N deep-K Split-K (n_per_sm=4) vs general N catch-all
+# - bs=256 M=2..8: LDS-eligible (K<=4096) vs deep-K (K>4096, Split-K vs wave)
+# - wave (bs=128/64 + bs=256 fallback): tiny-N deep-K Split-K (n_per_sm=4) vs general N catch-all
 _AMD_GEMV_SHAPES: tuple[_AmdGemvShape, ...] = (
     (256, 1, 16, 2048),
     (256, 1, None, 2048),
@@ -80,7 +80,8 @@ _AMD_GEMV_SHAPES: tuple[_AmdGemvShape, ...] = (
     (256, 2, None, 4096),
     (256, 4, None, 4096),
     (256, 4, None, None),
-    (256, 8, 4, None),
+    (256, 6, None, 4096),
+    (256, 8, None, 4096),
     (256, 8, None, None),
     (128, 1, 4, None),
     (128, 1, None, None),
@@ -89,12 +90,12 @@ _AMD_GEMV_SHAPES: tuple[_AmdGemvShape, ...] = (
 )
 
 # Unprepared fused ConvRot H4(256) + INT8 quant + GEMV regimes: (in_features, rows, max_n_per_sm).
-# Batch splits follow kernel rotation-pass boundaries (rows_parallel = num_warps // (K // 256)):
-# K=1024 is 1-pass for M<=4; K=2048 splits at M<=2 vs M<=4; K=4096 splits at M=1 vs M<=4.
+# Batch splits follow pass boundaries (rows_parallel = num_warps // (K // 256)):
+# K=1024 splits at M<=4 vs M<=8; K=2048 at M<=2/4/8; K=4096 at M=1/4/8.
 _AMD_GEMV_FUSED_ROWS: dict[int, tuple[int, ...]] = {
-    1024: (4,),
-    2048: (2, 4),
-    4096: (1, 4),
+    1024: (4, 8),
+    2048: (2, 4, 8),
+    4096: (1, 4, 8),
 }
 _AMD_GEMV_FUSED_SHAPES: tuple[tuple[int, int, int | None], ...] = tuple(
     (k, r, n_tier)
@@ -361,15 +362,11 @@ def _match_amd_gemv_prod(
 def _build_multiwarp_gemv_rules(
     mw_res: list[ShapeResult[_AmdGemvShape, amd_tuning.AmdGemvConfig]],
 ) -> list[amd_tuning.AmdGemvRule]:
-    ordered = sorted(
-        mw_res,
-        key=lambda r: (r.shape[1], bound_sort_key(r.shape[3]), bound_sort_key(r.shape[2])),
-    )
-    # For M>1, LDS is already ABI-restricted to bpr<=16 (K<=4096), so omitting max_in_features=4096
-    # on M>1 LDS rules keeps M>1 K>4096 falling through to Split-K while also giving multi-proj
-    # M=1 K>4096 (allow_splitk=False) a fast LDS match without a separate fallback rule.
-    raw = [
-        amd_tuning.AmdGemvRule(
+    def _to_rule(r: ShapeResult[_AmdGemvShape, amd_tuning.AmdGemvConfig]) -> amd_tuning.AmdGemvRule:
+        # For M>1, LDS is already ABI-restricted to bpr<=16 (K<=4096), so omitting
+        # max_in_features=4096 on M>1 LDS rules keeps M>1 K>4096 falling through to Split-K while
+        # also giving multi-proj M=1 K>4096 (allow_splitk=False) a fast LDS match.
+        return amd_tuning.AmdGemvRule(
             block_size=256,
             max_rows=r.shape[1],
             max_n_per_sm=r.shape[2],
@@ -382,14 +379,35 @@ def _build_multiwarp_gemv_rules(
             ),
             cfg=r.winner,
         )
-        for r in ordered
-    ]
-    return prune_subsumed_rules(
-        raw,
-        exact=lambda r: r.block_size,
-        bounds=lambda r: (r.max_rows, r.max_n_per_sm, r.max_in_features),
-        cfg=lambda r: r.cfg,
+
+    def _prune(rules: list[amd_tuning.AmdGemvRule]) -> list[amd_tuning.AmdGemvRule]:
+        return prune_subsumed_rules(
+            rules,
+            exact=lambda r: r.block_size,
+            bounds=lambda r: (r.max_rows, r.max_n_per_sm, r.max_in_features),
+            cfg=lambda r: r.cfg,
+        )
+
+    m1 = sorted(
+        (r for r in mw_res if r.shape[1] == 1),
+        key=lambda r: (bound_sort_key(r.shape[3]), bound_sort_key(r.shape[2])),
     )
+    # Partition M>1 into K<=4096 and deep-K (K>4096) groups: LDS rules are ABI-ineligible for
+    # M>1 K>4096 and non-LDS K<=4096 rules keep max_in_features=4096, so emitting K<=4096 before
+    # deep-K is shadow-free and lets identical winners collapse across M=2..8.
+    m_gt1_lds_k = sorted(
+        (r for r in mw_res if r.shape[1] > 1 and r.shape[3] is not None),
+        key=lambda r: (r.shape[1], bound_sort_key(r.shape[3]), bound_sort_key(r.shape[2])),
+    )
+    m_gt1_deep_k = sorted(
+        (r for r in mw_res if r.shape[1] > 1 and r.shape[3] is None),
+        key=lambda r: (r.shape[1], bound_sort_key(r.shape[2])),
+    )
+    return [
+        *_prune([_to_rule(r) for r in m1]),
+        *_prune([_to_rule(r) for r in m_gt1_lds_k]),
+        *_prune([_to_rule(r) for r in m_gt1_deep_k]),
+    ]
 
 
 def _build_wave_gemv_rules(
@@ -471,8 +489,9 @@ _AMD_GEMV_WORKLOAD_SPECS: dict[_AmdGemvShape, tuple[tuple[int, int], ...]] = {
     (256, 2, None, 4096): ((64, 3072), (64, 4096), (128, 4096), (256, 4096)),
     (256, 4, None, 4096): ((64, 3072), (64, 4096), (128, 4096), (256, 4096)),
     (256, 4, None, None): ((16, 8192), (64, 8192), (256, 8192), (64, 12288)),
-    (256, 8, 4, None): ((4, 65536),),
-    (256, 8, None, None): ((64, 4096), (256, 4096), (256, 8192)),
+    (256, 6, None, 4096): ((64, 2048), (192, 2048), (64, 4096), (128, 4096), (256, 4096)),
+    (256, 8, None, 4096): ((64, 2048), (192, 2048), (64, 4096), (128, 4096), (256, 4096)),
+    (256, 8, None, None): ((16, 8192), (64, 8192), (256, 8192), (64, 12288)),
     (128, 1, 4, None): ((4, 32768),),
     (128, 1, None, None): ((64, 4096), (256, 4096), (256, 8192)),
     (64, 1, 4, None): ((4, 32768),),
@@ -520,7 +539,7 @@ def _probe_amd_gemv_spills(
     cfg: amd_tuning.AmdGemvConfig,
 ) -> int:
     bs, rows, _, max_k = shape
-    block_m = amd_tuning.gemv_block_m(rows)
+    block_m = rows
     if isinstance(cfg, amd_tuning.AmdGemvSplitkConfig):
         probe_ks: tuple[int, ...] = (
             (2048,)
@@ -583,7 +602,9 @@ def _amd_gemv_rules(cfg: amd_tuning.AmdGemvConfig) -> tuple[amd_tuning.AmdGemvRu
     if isinstance(cfg, amd_tuning.AmdGemvWaveConfig):
         return (amd_tuning.AmdGemvRule(cfg=cfg),)
     return (
-        amd_tuning.AmdGemvRule(block_size=256, max_rows=4, cfg=cfg),
+        amd_tuning.AmdGemvRule(
+            block_size=256, max_rows=amd_tuning.GEMV_MULTIWARP_MAX_ROWS, cfg=cfg
+        ),
         amd_tuning.AmdGemvRule(cfg=amd_tuning.AmdGemvWaveConfig()),
     )
 
@@ -638,7 +659,7 @@ GEMV = register_stage(
                 amd_tuning.AmdGemvSplitkConfig,
                 name="AmdGemvSplitkConfig",
                 when=Guard(
-                    "multi-warp intra-CTA Split-K requires bs=256 and rows <= 4",
+                    "multi-warp intra-CTA Split-K requires bs=256 and rows <= 8",
                     lambda _t, s: s[0] == 256 and s[1] <= amd_tuning.GEMV_MULTIWARP_MAX_ROWS,
                 ),
                 axes={"warps_k": (2, 4, 8, 16)},
@@ -653,7 +674,7 @@ GEMV = register_stage(
                 amd_tuning.AmdGemvLdsConfig,
                 name="AmdGemvLdsConfig",
                 when=Guard(
-                    "multi-warp LDS x_q requires bs=256, rows <= 4, and K <= 4096 when rows > 1",
+                    "multi-warp LDS x_q requires bs=256, rows <= 8, and K <= 4096 when rows > 1",
                     lambda _t, s: (
                         s[0] == 256
                         and s[1] <= amd_tuning.GEMV_MULTIWARP_MAX_ROWS
@@ -702,26 +723,31 @@ def build_amd_gemv_fused_rules(
     report: StageReport[tuple[int, int, int | None], amd_tuning.AmdGemvFusedConfig],
 ) -> tuple[amd_tuning.AmdGemvFusedRule, ...]:
     """Compress winning AMD fused rotquant GEMV configs into minimal ``AmdGemvFusedRule`` rows."""
-    max_r_by_k: dict[int, int] = {}
+    by_k_rows: dict[int, dict[int, list[tuple[int | None, amd_tuning.AmdGemvFusedConfig]]]] = {}
     for res in report.results:
-        max_r_by_k[res.shape[0]] = max(max_r_by_k.get(res.shape[0], 0), res.shape[1])
-    ordered = sorted(
-        report.results,
-        key=lambda r: (
-            r.shape[0],
-            bound_sort_key(None if r.shape[1] == max_r_by_k[r.shape[0]] else r.shape[1]),
-            bound_sort_key(r.shape[2]),
-        ),
-    )
-    raw = [
-        amd_tuning.AmdGemvFusedRule(
-            in_features=r.shape[0],
-            max_rows=None if r.shape[1] == max_r_by_k[r.shape[0]] else r.shape[1],
-            max_n_per_sm=r.shape[2],
-            cfg=r.winner,
-        )
-        for r in ordered
-    ]
+        k, rows, n_tier = res.shape
+        by_k_rows.setdefault(k, {}).setdefault(rows, []).append((n_tier, res.winner))
+    raw: list[amd_tuning.AmdGemvFusedRule] = []
+    for k in sorted(by_k_rows):
+        row_keys = sorted(by_k_rows[k])
+        profiles = {
+            r: tuple(sorted(by_k_rows[k][r], key=lambda item: bound_sort_key(item[0])))
+            for r in row_keys
+        }
+        kept_rows = [
+            r
+            for idx, r in enumerate(row_keys)
+            if idx + 1 == len(row_keys) or profiles[r] != profiles[row_keys[idx + 1]]
+        ]
+        max_r = kept_rows[-1]
+        for r in kept_rows:
+            max_rows = None if r == max_r else r
+            raw.extend(
+                amd_tuning.AmdGemvFusedRule(
+                    in_features=k, max_rows=max_rows, max_n_per_sm=n_tier, cfg=cfg
+                )
+                for n_tier, cfg in profiles[r]
+            )
     return tuple(
         prune_subsumed_rules(
             raw,
@@ -802,7 +828,7 @@ def _prepare_amd_gemv_fused(
         x, fix, bias = _spill_fixture(in_features, rows)
         cta_n = cfg.num_warps * cfg.rows_per_warp
         spec = amd_launch.AmdGemvFusedLaunch(
-            block_m=amd_tuning.gemv_block_m(rows),
+            block_m=rows,
             num_warps=cfg.num_warps,
             rows_per_warp=cfg.rows_per_warp,
             grid_n=(256 + cta_n - 1) // cta_n,
@@ -853,7 +879,7 @@ GEMV_FUSED = register_stage(
         stage_id="trellis_linear.gemv_fused",
         backends=("hip",),
         description=(
-            "Tune AMD gemv_fused.rules across K=1024/2048/4096, M=1..4, and N/SM tiers with spills."
+            "Tune AMD gemv_fused.rules across K=1024/2048/4096, M=1..8, and N/SM tiers with spills."
         ),
         tuning=amd_tuning,
         rules_field="gemv_fused",
