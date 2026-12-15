@@ -11,7 +11,9 @@ from _triton_inspection import capture_triton_launches
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
+from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.ops import (
+    GraphWorkspace,
     MoERouterScoring,
     PreparedActivation,
     ffn,
@@ -21,6 +23,8 @@ from piper_kernels.ops import (
     prepare_input,
     rms_norm,
 )
+from piper_kernels.ops._moe_router.contracts import MoERouterInputs
+from piper_kernels.ops._moe_router.dispatch import select_moe_router_plan
 from piper_kernels.ops._moe_router.reference import (
     moe_router_reference,
     moe_router_topk_reference,
@@ -1063,7 +1067,8 @@ def test_gpu_m1_launches_single_splitk_kernel() -> None:
     x8 = torch.randn(8, 2048, device=device, dtype=torch.bfloat16)
     x12 = torch.randn(12, 2048, device=device, dtype=torch.bfloat16)
     x32 = torch.randn(32, 2048, device=device, dtype=torch.bfloat16)
-    is_sm8x = torch.version.hip is None and torch.cuda.get_device_capability(device)[0] < 12
+    is_hip = torch.version.hip is not None
+    is_sm8x = not is_hip and torch.cuda.get_device_capability(device)[0] < 12
     w = torch.randn(256, 2048, device=device, dtype=torch.bfloat16) * (2048**-0.5)
     sw1 = torch.randn(1, 2048, device=device, dtype=torch.bfloat16) * (2048**-0.5)
     sw3 = torch.randn(3, 2048, device=device, dtype=torch.float32) * (2048**-0.5)
@@ -1086,22 +1091,26 @@ def test_gpu_m1_launches_single_splitk_kernel() -> None:
 
     for fn in m1_calls:
         _, launched = _run_and_capture(fn)
-        assert launched == ["moe_router_splitk_simt_kernel", "moe_router_reduce_topk_kernel"]
+        assert launched == ["moe_router_splitk_simt_kernel"]
 
-    # Multi-token same-dtype BF16: SM8x keeps M<=4 (routed-only) and M<=8 (shared-gate) on
-    # Split-K SIMT and switches to TC above; SM12x and AMD HIP use TC/WMMA from M>=2.
+    # Multi-token same-dtype BF16: AMD keeps L2-resident small batches (M<=8, M*(E+SG)*H<=3.2M,
+    # e.g. x4 here) on 1-launch fused SIMT and switches to 2-stage WMMA above; SM8x keeps M<=4
+    # (routed-only) and M<=8 (shared-gate) on 2-stage SIMT; SM12x uses 2-stage TC from M>=2.
     for xm in (x4, x8, x12, x32):
         for sw in (None, sw1, sw3):
-            sm8x_simt_limit = 8 if sw is not None else 4
-            expected_stage1 = (
-                "moe_router_splitk_simt_kernel"
-                if (is_sm8x and xm.shape[0] <= sm8x_simt_limit)
-                else "moe_router_splitk_tc_kernel"
-            )
             (ids_mt, wts_mt), launched_mt = _run_and_capture(
                 lambda xm=xm, sw=sw: moe_router(xm, w, top_k=8, shared_gate_weight=sw)
             )
-            assert launched_mt == [expected_stage1, "moe_router_reduce_topk_kernel"]
+            sm8x_simt = is_sm8x and xm.shape[0] <= (8 if sw is not None else 4)
+            expected = (
+                ["moe_router_splitk_simt_kernel"]
+                if (is_hip and xm.shape[0] == 4)
+                else [
+                    "moe_router_splitk_simt_kernel" if sm8x_simt else "moe_router_splitk_tc_kernel",
+                    "moe_router_reduce_topk_kernel",
+                ]
+            )
+            assert launched_mt == expected
             ref_ids_mt, ref_wts_mt = moe_router_reference(xm, w, top_k=8, shared_gate_weight=sw)
             assert torch.equal(ids_mt, ref_ids_mt)
             torch.testing.assert_close(wts_mt, ref_wts_mt, atol=2e-4, rtol=2e-4)
@@ -1483,7 +1492,7 @@ def test_gpu_m1_wide_k_and_paired_shared_gate_regimes(
         if has_corr
         else None
     )
-    # Warm up compilation, then verify 2-stage Split-K SIMT + Stage-2 launch and reference parity.
+    # Warm up compilation, then verify single-launch fused Split-K SIMT and reference parity.
     moe_router(x, w, top_k=top_k, scoring=scoring, correction_bias=corr, shared_gate_weight=sw)
     torch.cuda.synchronize()
     with capture_triton_launches() as launched:
@@ -1491,7 +1500,7 @@ def test_gpu_m1_wide_k_and_paired_shared_gate_regimes(
             x, w, top_k=top_k, scoring=scoring, correction_bias=corr, shared_gate_weight=sw
         )
         torch.cuda.synchronize()
-    assert launched == ["moe_router_splitk_simt_kernel", "moe_router_reduce_topk_kernel"]
+    assert launched == ["moe_router_splitk_simt_kernel"]
 
     ref_ids, ref_wts = moe_router_reference(
         x, w, top_k=top_k, scoring=scoring, correction_bias=corr, shared_gate_weight=sw
@@ -1686,8 +1695,14 @@ def test_gpu_prepare_for_parity_and_launches(m: int, hidden_size: int, group_siz
         torch.testing.assert_close(prep.scale, expected_prep.scale, atol=0.0, rtol=0.0)
         assert ref_prep.scale is not None
         torch.testing.assert_close(prep.scale, ref_prep.scale, atol=1e-5, rtol=1e-5)
-        is_sm8x = torch.version.hip is None and torch.cuda.get_device_capability(device)[0] < 12
-        if m == 1 or (is_sm8x and m <= 8):
+        is_hip = torch.version.hip is not None
+        is_sm8x = not is_hip and torch.cuda.get_device_capability(device)[0] < 12
+        amd_fused_simt = is_hip and (
+            m == 1 or (m <= 8 and m * (num_experts + 1) * hidden_size <= 3_200_000)
+        )
+        if m == 1 or amd_fused_simt:
+            assert launched == ["moe_router_splitk_simt_kernel"]
+        elif is_sm8x and m <= 8:
             assert launched == ["moe_router_splitk_simt_kernel", "moe_router_reduce_topk_kernel"]
         elif m <= 64:
             assert launched == ["moe_router_splitk_tc_kernel", "moe_router_reduce_topk_kernel"]
@@ -1999,3 +2014,148 @@ def test_gpu_prepare_for_compile_and_pdl_graph_replay() -> None:
             assert prep_g.scale is not None
             assert exp_prep_g.scale is not None
             torch.testing.assert_close(prep_g.scale, exp_prep_g.scale, atol=0.0, rtol=0.0)
+
+
+def test_select_moe_router_plan_fused_simt_policy() -> None:
+    """Verify pure-CPU single-launch fused SIMT planning across NVIDIA and AMD targets."""
+    qwen4_m1 = MoERouterInputs(
+        rows=1, num_experts=256, hidden_size=2048, top_k=8, num_shared_experts=1, num_shared_gates=1
+    )
+    qwen4_m4 = MoERouterInputs(
+        rows=4, num_experts=256, hidden_size=2048, top_k=8, num_shared_experts=1, num_shared_gates=1
+    )
+    qwen4_m8 = MoERouterInputs(
+        rows=8, num_experts=256, hidden_size=2048, top_k=8, num_shared_experts=1, num_shared_gates=1
+    )
+    dsv3_m2 = MoERouterInputs(rows=2, num_experts=256, hidden_size=7168, top_k=8)
+    large_e_m1 = MoERouterInputs(rows=1, num_experts=2048, hidden_size=2048, top_k=64)
+
+    for arch in ("sm80", "sm86", "sm89", "sm120", "sm121"):
+        tgt = AcceleratorTarget("cuda", arch)
+        p1 = select_moe_router_plan(tgt, qwen4_m1)
+        assert p1.splitk is not None
+        assert p1.splitk.mode == "simt"
+        assert p1.splitk.block_m == 1
+        assert p1.fuse_topk is True
+        assert p1.splitk.num_warps == 4
+
+        p_big = select_moe_router_plan(tgt, large_e_m1)
+        assert p_big.splitk is not None
+        assert p_big.fuse_topk is True
+        assert p_big.splitk.num_warps == 8
+
+        p4 = select_moe_router_plan(tgt, qwen4_m4)
+        assert p4.splitk is not None
+        assert p4.fuse_topk is False
+
+    for arch in ("gfx1200", "gfx1201"):
+        tgt = AcceleratorTarget("hip", arch)
+        p1 = select_moe_router_plan(tgt, qwen4_m1)
+        assert p1.splitk is not None
+        assert p1.splitk.mode == "simt"
+        assert p1.splitk.block_m == 1
+        assert p1.fuse_topk is True
+
+        # L2-resident small batch (M=4, 2.11M elems <= 3.2M) stays on 1-launch fused SIMT.
+        p4 = select_moe_router_plan(tgt, qwen4_m4)
+        assert p4.splitk is not None
+        assert p4.splitk.mode == "simt"
+        assert p4.splitk.block_m == 1
+        assert p4.fuse_topk is True
+
+        # Larger footprint (M=8 Qwen4 or M=2 DSv3) switches to 2-stage TC.
+        p8 = select_moe_router_plan(tgt, qwen4_m8)
+        assert p8.splitk is not None
+        assert p8.splitk.mode == "tc"
+        assert p8.fuse_topk is False
+        pd2 = select_moe_router_plan(tgt, dsv3_m2)
+        assert pd2.splitk is not None
+        assert pd2.splitk.mode == "tc"
+        assert pd2.fuse_topk is False
+
+        # E=2048 fused SIMT bumps warps to 8 so register-resident tl.topk stays 0-spill.
+        p_big = select_moe_router_plan(tgt, large_e_m1)
+        assert p_big.splitk is not None
+        assert p_big.fuse_topk is True
+        assert p_big.splitk.num_warps == 8
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm GPU")
+@pytest.mark.parametrize("m", [1, 4], ids=["m1", "m4"])
+def test_gpu_fused_simt_graph_workspace_replays(m: int) -> None:
+    """Verify GraphWorkspace-pooled 1-launch fused SIMT across 20 replays and multi-row decode."""
+    device = torch.device("cuda")
+    hidden_size, num_experts, top_k = 2048, 256, 8
+    x_buf, w = _make_well_conditioned_inputs(
+        m,
+        num_experts,
+        hidden_size,
+        input_dtype=torch.bfloat16,
+        weight_dtype=torch.bfloat16,
+        seed=2300 + m,
+        device=device,
+    )
+    g = torch.Generator(device="cpu").manual_seed(2310 + m)
+    sw = (torch.randn(1, hidden_size, generator=g) * (hidden_size**-0.5)).to(
+        device=device, dtype=torch.bfloat16
+    )
+    corr = (torch.randn(num_experts, generator=g) * 0.1).to(device=device, dtype=torch.float32)
+    hp_gu = (torch.randn(4, 32, hidden_size, generator=g) * 0.05).to(
+        device=device, dtype=torch.bfloat16
+    )
+    q_gu = ConvRotInt8Tensor.from_hp(hp_gu, group_size=64)
+
+    _ = moe_router(
+        x_buf,
+        w,
+        top_k=top_k,
+        scoring="sigmoid",
+        correction_bias=corr,
+        shared_gate_weight=sw,
+        prepare_for=q_gu,
+    )
+    torch.cuda.synchronize()
+
+    workspace = GraphWorkspace(device)
+    graph = torch.cuda.CUDAGraph()
+    with workspace, torch.cuda.graph(graph), capture_triton_launches() as launched:
+        ids_out, wts_out, prep_out = moe_router(
+            x_buf,
+            w,
+            top_k=top_k,
+            scoring="sigmoid",
+            correction_bias=corr,
+            shared_gate_weight=sw,
+            prepare_for=q_gu,
+        )
+    torch.cuda.synchronize()
+
+    if m == 1 or torch.version.hip is not None:
+        assert launched == ["moe_router_splitk_simt_kernel"]
+    else:
+        assert len(launched) == 2
+
+    for step in range(20):
+        x_step, _ = _make_well_conditioned_inputs(
+            m,
+            num_experts,
+            hidden_size,
+            input_dtype=torch.bfloat16,
+            weight_dtype=torch.bfloat16,
+            seed=2400 + step * 7 + m,
+            device=device,
+        )
+        x_buf.copy_(x_step)
+        graph.replay()
+        torch.cuda.synchronize()
+        ref_ids, ref_wts = moe_router_reference(
+            x_step, w, top_k=top_k, scoring="sigmoid", correction_bias=corr, shared_gate_weight=sw
+        )
+        exp_prep = prepare_input(x_step, q_gu)
+        assert torch.equal(ids_out, ref_ids)
+        torch.testing.assert_close(wts_out, ref_wts, atol=2e-4, rtol=2e-4)
+        assert torch.equal(prep_out.data, exp_prep.data)
+        assert prep_out.scale is not None
+        assert exp_prep.scale is not None
+        torch.testing.assert_close(prep_out.scale, exp_prep.scale, atol=0.0, rtol=0.0)

@@ -62,6 +62,7 @@ class MoERouterPlan:
     use_pdl: bool = False
     lds_only_fences: bool = False
     wave32_prep_grid: bool = False
+    fuse_topk: bool = False
 
 
 class MoERouterBackend(Protocol):

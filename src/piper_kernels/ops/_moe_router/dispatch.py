@@ -12,7 +12,7 @@ import triton
 
 from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
 from piper_kernels._triton.grid import rdna4_wave32_grid_x, warp32_row_chunks
-from piper_kernels._triton.runtime import device_context, supports_device
+from piper_kernels._triton.runtime import acquire_last_cta_counters, device_context, supports_device
 from piper_kernels._triton.targets import AcceleratorTarget, device_sm_count
 from piper_kernels.weights._convrot.int8.dispatch import rotate_quantize_input
 
@@ -90,7 +90,7 @@ def _prep_launch_args(
                 "prep_block_size": 1024,
                 "prep_chunks": 0,
                 "has_static_scale": False,
-                "accelerator_backend": "cuda",
+                "accelerator_backend": target.backend,
             },
         )
     return (
@@ -312,6 +312,15 @@ def _launch_router_stage1_simt(  # noqa: PLR0913 - validated Stage-1 SIMT ABI
     *,
     total_cols: int,
     splitk_plan: MoERouterSplitKPlan,
+    topk_plan: MoERouterTopKPlan,
+    top_k: int,
+    num_shared_experts: int,
+    bias: torch.Tensor | None,
+    scoring: MoERouterScoring,
+    renormalize: bool,
+    correction_bias: torch.Tensor | None,
+    scaling_factor: float,
+    fuse_topk: bool,
     q_arg: torch.Tensor,
     sc_arg: torch.Tensor,
     st_arg: torch.Tensor,
@@ -320,10 +329,11 @@ def _launch_router_stage1_simt(  # noqa: PLR0913 - validated Stage-1 SIMT ABI
     use_pdl: bool,
     pdl_opts: dict[str, object],
     fence_opts: dict[str, object],
-) -> None:
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
     rows, hidden_size = x_2d.shape
     num_experts = weight.shape[0]
     has_shared_gate = shared_gate_weight is not None
+    num_shared_gates = shared_gate_weight.shape[0] if shared_gate_weight is not None else 0
     sw_arg = weight if shared_gate_weight is None else shared_gate_weight
     stride_swe = 0 if shared_gate_weight is None else shared_gate_weight.stride(0)
     stride_swk = 0 if shared_gate_weight is None else shared_gate_weight.stride(1)
@@ -337,12 +347,49 @@ def _launch_router_stage1_simt(  # noqa: PLR0913 - validated Stage-1 SIMT ABI
         if prep_chunks > 0
         else (total_cols, splitk_plan.split_k, num_m_tiles)
     )
+    if fuse_topk:
+        total_k = top_k + num_shared_experts
+        topk_ids: torch.Tensor | None = torch.empty(
+            (rows, total_k), dtype=torch.int32, device=x_2d.device
+        )
+        topk_weights: torch.Tensor | None = torch.empty(
+            (rows, total_k), dtype=torch.float32, device=x_2d.device
+        )
+        bias_arg = partials if bias is None else bias
+        corr_arg = partials if correction_bias is None else correction_bias
+        stride_b = 0 if bias is None else bias.stride(0)
+        stride_c = 0 if correction_bias is None else correction_bias.stride(0)
+        topk_kwargs: dict[str, object] = {
+            "fuse_topk": True,
+            "block_e": topk_plan.block_e,
+            "block_k_out": topk_plan.block_k,
+            "block_s": topk_plan.block_s,
+            "is_sigmoid": scoring == "sigmoid",
+            "renormalize": renormalize,
+            "has_bias": bias is not None,
+            "has_corr": correction_bias is not None,
+            "has_shared": num_shared_experts > 0,
+        }
+    else:
+        topk_ids = None
+        topk_weights = None
+        bias_arg = partials
+        corr_arg = partials
+        stride_b = 0
+        stride_c = 0
+        topk_kwargs = {"fuse_topk": False}
     with device_context(x_2d.device):
+        done_cnt = acquire_last_cta_counters(x_2d.device, num_m_tiles) if fuse_topk else partials
         kernels.moe_router_splitk_simt_kernel[grid](
             x_2d,
             weight,
             sw_arg,
             partials,
+            done_cnt,
+            bias_arg,
+            corr_arg,
+            partials if topk_ids is None else topk_ids,
+            partials if topk_weights is None else topk_weights,
             q_arg,
             sc_arg,
             st_arg,
@@ -350,12 +397,18 @@ def _launch_router_stage1_simt(  # noqa: PLR0913 - validated Stage-1 SIMT ABI
             num_experts,
             total_cols,
             hidden_size,
+            top_k,
+            num_shared_experts,
+            num_shared_gates,
             x_2d.stride(0),
             x_2d.stride(1),
             weight.stride(0),
             weight.stride(1),
             stride_swe,
             stride_swk,
+            stride_b,
+            stride_c,
+            float(scaling_factor),
             split_k=splitk_plan.split_k,
             block_m=splitk_plan.block_m,
             block_k=splitk_plan.block_k,
@@ -364,14 +417,16 @@ def _launch_router_stage1_simt(  # noqa: PLR0913 - validated Stage-1 SIMT ABI
             k_aligned=k_aligned,
             use_pdl=use_pdl,
             **prep_kwargs,
+            **topk_kwargs,
             num_warps=splitk_plan.num_warps,
             num_stages=splitk_plan.num_stages,
             **pdl_opts,
             **fence_opts,
         )
+    return topk_ids, topk_weights
 
 
-def _launch_router_splitk(  # noqa: PLR0913 - 2-stage Split-K router orchestration
+def _launch_router_splitk(  # noqa: PLR0913 - Split-K router orchestration
     x_2d: torch.Tensor,
     weight: torch.Tensor,
     *,
@@ -391,10 +446,11 @@ def _launch_router_splitk(  # noqa: PLR0913 - 2-stage Split-K router orchestrati
     convrot_group_size: int = 0,
     convrot_input_scale: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, bool]:
-    """Launch 2-stage Split-K TC/WMMA or SIMT projection + fused Stage-2 reduction & top-k."""
+    """Launch Split-K TC/WMMA or SIMT projection with fused or Stage-2 reduction & top-k."""
     assert plan.splitk is not None
     assert plan.topk is not None
     splitk_plan = plan.splitk
+    assert not plan.fuse_topk or (splitk_plan.mode == "simt" and splitk_plan.block_m == 1)
     rows, hidden_size = x_2d.shape
     num_experts = weight.shape[0]
     num_shared_gates = shared_gate_weight.shape[0] if shared_gate_weight is not None else 0
@@ -430,13 +486,22 @@ def _launch_router_splitk(  # noqa: PLR0913 - 2-stage Split-K router orchestrati
             fence_opts=fence_opts,
         )
     else:
-        _launch_router_stage1_simt(
+        fused_ids, fused_wts = _launch_router_stage1_simt(
             x_2d,
             weight,
             shared_gate_weight,
             partials,
             total_cols=total_cols,
             splitk_plan=splitk_plan,
+            topk_plan=plan.topk,
+            top_k=top_k,
+            num_shared_experts=num_shared_experts,
+            bias=bias,
+            scoring=scoring,
+            renormalize=renormalize,
+            correction_bias=correction_bias,
+            scaling_factor=scaling_factor,
+            fuse_topk=plan.fuse_topk,
             q_arg=q_arg,
             sc_arg=sc_arg,
             st_arg=st_arg,
@@ -446,6 +511,8 @@ def _launch_router_splitk(  # noqa: PLR0913 - 2-stage Split-K router orchestrati
             pdl_opts=pdl_opts,
             fence_opts=fence_opts,
         )
+        if fused_ids is not None and fused_wts is not None:
+            return fused_ids, fused_wts, prep_chunks > 0
 
     ids_2d, weights_2d, _ = _launch_router_stage2_topk(
         partials,

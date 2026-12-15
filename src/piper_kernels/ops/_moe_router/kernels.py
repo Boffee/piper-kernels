@@ -3,8 +3,8 @@
 Provides the three shared GPU kernels orchestrated by ``dispatch.py``:
 - ``moe_router_splitk_tc_kernel``: Stage-1 routed-only Split-K Tensor Core / WMMA projection
   for same-dtype ``fp16``/``bf16`` multi-token routing with optional piggybacked ConvRot prep.
-- ``moe_router_splitk_simt_kernel``: Stage-1 exact-FP32 Split-K SIMT projection (including
-  optional ``shared_gate_weight`` and piggybacked ConvRot prep).
+- ``moe_router_splitk_simt_kernel``: Exact-FP32 Split-K SIMT projection (including optional
+  ``shared_gate_weight``, piggybacked ConvRot prep, and single-launch fused last-CTA top-k).
 - ``moe_router_reduce_topk_kernel``: Stage-2 register-resident Split-K reduction, FP32 scoring,
   uint64 ``tl.topk``, renormalization/scaling, optional shared experts, and optional ConvRot prep.
 """
@@ -18,6 +18,7 @@ import triton
 import triton.language as tl
 
 from piper_kernels._triton.primitives import (
+    arrive_last_cta,
     f32_to_sortable_u32,
     gdc_launch_dependents,
     gdc_wait,
@@ -59,6 +60,7 @@ def _sum_splitk_partials(
     mask,
     stride_psk,
     split_k: tl.constexpr,
+    use_cg: tl.constexpr = False,
 ):
     """Sum ``split_k`` contiguous-column partial logits along ``col_idx`` for one token."""
     acc = tl.zeros(col_idx.shape, dtype=tl.float32)
@@ -67,6 +69,7 @@ def _sum_splitk_partials(
             row_partials_ptr + sk * stride_psk + col_idx,
             mask=mask,
             other=0.0,
+            cache_modifier=".cg" if use_cg else "",
         ).to(tl.float32)
     return acc
 
@@ -132,6 +135,7 @@ def _store_shared_experts(
     block_sg_k: tl.constexpr,
     sg_mode: tl.constexpr,
     sg_k_contiguous: tl.constexpr,
+    use_cg: tl.constexpr = False,
 ):
     """Append always-on shared-expert IDs and ungated, partial-reduced, or fused-dot weights."""
     offs_s = tl.arange(0, block_s)
@@ -175,7 +179,9 @@ def _store_shared_experts(
                 num_shared_gates > 1, tl.where(mask_s, offs_s, 0), 0
             ).to(tl.int64)
             shared_w = tl.sigmoid(
-                _sum_splitk_partials(row_partials_ptr, col_idx, mask_s, stride_psk, split_k)
+                _sum_splitk_partials(
+                    row_partials_ptr, col_idx, mask_s, stride_psk, split_k, use_cg=use_cg
+                )
             )
         else:
             shared_w = tl.full([block_s], 1.0, dtype=tl.float32)
@@ -262,6 +268,146 @@ def _stage1_prep_row(
         accelerator_backend=accelerator_backend,
     )
     gdc_launch_dependents(use_pdl)
+
+
+@triton.jit
+def _router_reduce_topk_row(
+    partials_ptr,
+    x_ptr,
+    sw_ptr,
+    bias_ptr,
+    corr_ptr,
+    ids_ptr,
+    weights_ptr,
+    row,
+    num_experts,
+    hidden_size,
+    top_k,
+    num_shared_experts,
+    num_shared_gates,
+    stride_xm,
+    stride_xk,
+    stride_swe,
+    stride_swk,
+    stride_b,
+    stride_c,
+    scaling_factor,
+    split_k: tl.constexpr,
+    block_e: tl.constexpr,
+    block_k_out: tl.constexpr,
+    block_s: tl.constexpr,
+    block_sg_k: tl.constexpr,
+    is_sigmoid: tl.constexpr,
+    renormalize: tl.constexpr,
+    has_bias: tl.constexpr,
+    has_corr: tl.constexpr,
+    has_shared: tl.constexpr,
+    sg_mode: tl.constexpr,
+    sg_k_contiguous: tl.constexpr,
+    preload_bias_pdl: tl.constexpr,
+    use_cg: tl.constexpr,
+):
+    """Reduce Split-K partials, score, run uint64 ``tl.topk``, and store one token row."""
+    stride_psk = tl.cast(num_experts + num_shared_gates if sg_mode == 1 else num_experts, tl.int64)
+    row_out_off = row * tl.cast(top_k + num_shared_experts, tl.int64)
+    row_partials_ptr = partials_ptr + row * (split_k * stride_psk)
+    row_ids_ptr, row_weights_ptr = ids_ptr + row_out_off, weights_ptr + row_out_off
+
+    offs_e = tl.arange(0, block_e)
+    offs_e_i64, mask_e = offs_e.to(tl.int64), offs_e < num_experts
+    offs_k_out = tl.arange(0, block_k_out)
+    mask_k_out = offs_k_out < top_k
+
+    # Under standalone Stage-2 PDL, preload read-only bias while Stage 1 finishes without ever
+    # holding bias, corr, and z live simultaneously (preserves 0-spill through E=2048, top_k=64).
+    bias_pre = (
+        tl.load(bias_ptr + offs_e_i64 * stride_b, mask=mask_e, other=0.0).to(tl.float32)
+        if (preload_bias_pdl and has_bias)
+        else tl.zeros([block_e], dtype=tl.float32)
+    )
+    gdc_wait(preload_bias_pdl)
+
+    z = _sum_splitk_partials(
+        row_partials_ptr, offs_e_i64, mask_e, stride_psk, split_k, use_cg=use_cg
+    )
+    if has_bias:
+        z += (
+            bias_pre
+            if preload_bias_pdl
+            else tl.load(bias_ptr + offs_e_i64 * stride_b, mask=mask_e, other=0.0).to(tl.float32)
+        )
+    z = tl.where(mask_e, z, -float("inf"))
+
+    z_max, sum_exp = tl.full((), 0.0, dtype=tl.float32), tl.full((), 1.0, dtype=tl.float32)
+    if has_corr:
+        corr_vec = tl.load(corr_ptr + offs_e_i64 * stride_c, mask=mask_e, other=0.0).to(tl.float32)
+        if is_sigmoid:
+            scores = tl.where(mask_e, tl.sigmoid(z), 0.0)
+        else:
+            z_max = tl.max(z, axis=0)
+            exp_z = tl.where(mask_e, tl.exp(z - z_max), 0.0)
+            sum_exp = tl.sum(exp_z, axis=0)
+            scores = exp_z / sum_exp
+        sel = tl.where(mask_e, scores + corr_vec, -float("inf"))
+    elif is_sigmoid or renormalize:
+        # Monotonic sigmoid and renorm(topk(softmax(z))) == softmax(topk(z)) both
+        # select directly on raw logits, skipping full-E exp/sigmoid.
+        sel = z
+    else:
+        exp_z = tl.where(mask_e, tl.exp(z - tl.max(z, axis=0)), 0.0)
+        sel = exp_z / tl.sum(exp_z, axis=0)
+
+    out_ids, out_vals = _select_topk_u64(sel, mask_e, offs_e, block_k_out)
+    if has_corr:
+        safe_ids = tl.where(mask_k_out, out_ids, 0).to(tl.int64)
+        z_top = _sum_splitk_partials(
+            row_partials_ptr, safe_ids, mask_k_out, stride_psk, split_k, use_cg=use_cg
+        )
+        if has_bias:
+            z_top += tl.load(bias_ptr + safe_ids * stride_b, mask=mask_k_out, other=0.0).to(
+                tl.float32
+            )
+        out_vals = tl.sigmoid(z_top) if is_sigmoid else tl.exp(z_top - z_max) / sum_exp
+    elif is_sigmoid:
+        out_vals = tl.sigmoid(out_vals)
+
+    out_vals = _normalize_topk_weights(
+        out_vals,
+        mask_k_out,
+        scaling_factor,
+        is_sigmoid=is_sigmoid,
+        renormalize=renormalize,
+        has_corr=has_corr,
+    )
+    tl.store(row_ids_ptr + offs_k_out.to(tl.int64), out_ids, mask=mask_k_out)
+    tl.store(row_weights_ptr + offs_k_out.to(tl.int64), out_vals, mask=mask_k_out)
+
+    # All block_e registers are now dead; run shared-expert append with 0 register spills.
+    if has_shared:
+        _store_shared_experts(
+            row_partials_ptr,
+            x_ptr,
+            sw_ptr,
+            row_ids_ptr,
+            row_weights_ptr,
+            row,
+            num_experts,
+            hidden_size,
+            top_k,
+            num_shared_experts,
+            num_shared_gates,
+            stride_psk,
+            stride_xm,
+            stride_xk,
+            stride_swe,
+            stride_swk,
+            split_k=split_k,
+            block_s=block_s,
+            block_sg_k=block_sg_k,
+            sg_mode=sg_mode,
+            sg_k_contiguous=sg_k_contiguous,
+            use_cg=use_cg,
+        )
 
 
 @triton.jit
@@ -443,22 +589,25 @@ def _simt_k_slice(
     acc = tl.zeros((block_m,), dtype=tl.float32)
     x_row_ptrs = x_ptr + offs_m[:, None].to(tl.int64) * stride_xm
     loop_start = k_tile_start
-    if use_pdl and k_tile_start < k_tile_end:
-        acc = _simt_k_step(
-            x_row_ptrs,
-            w_row_ptr,
-            acc,
-            k_tile_start,
-            mask_m,
-            hidden_size,
-            stride_xk,
-            stride_wk,
-            block_k=block_k,
-            k_contiguous=k_contiguous,
-            k_aligned=k_aligned,
-            wait_pdl=True,
-        )
-        loop_start = k_tile_start + 1
+    if use_pdl:
+        if k_tile_start < k_tile_end:
+            acc = _simt_k_step(
+                x_row_ptrs,
+                w_row_ptr,
+                acc,
+                k_tile_start,
+                mask_m,
+                hidden_size,
+                stride_xk,
+                stride_wk,
+                block_k=block_k,
+                k_contiguous=k_contiguous,
+                k_aligned=k_aligned,
+                wait_pdl=True,
+            )
+            loop_start = k_tile_start + 1
+        else:
+            gdc_wait(True)
     for kt in range(loop_start, k_tile_end):
         acc = _simt_k_step(
             x_row_ptrs,
@@ -477,12 +626,17 @@ def _simt_k_slice(
     return acc
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["scaling_factor"])
 def moe_router_splitk_simt_kernel(
     x_ptr,
     w_ptr,
     sw_ptr,
     partials_ptr,
+    done_cnt_ptr,
+    bias_ptr,
+    corr_ptr,
+    ids_ptr,
+    weights_ptr,
     q_ptr,
     scale_ptr,
     static_scale_ptr,
@@ -490,12 +644,18 @@ def moe_router_splitk_simt_kernel(
     num_experts,
     total_cols,
     hidden_size,
+    top_k,
+    num_shared_experts,
+    num_shared_gates,
     stride_xm,
     stride_xk,
     stride_we,
     stride_wk,
     stride_swe,
     stride_swk,
+    stride_b,
+    stride_c,
+    scaling_factor,
     split_k: tl.constexpr,
     block_m: tl.constexpr,
     block_k: tl.constexpr,
@@ -508,8 +668,18 @@ def moe_router_splitk_simt_kernel(
     prep_chunks: tl.constexpr,
     has_static_scale: tl.constexpr,
     accelerator_backend: tl.constexpr,
+    fuse_topk: tl.constexpr = False,
+    block_e: tl.constexpr = 16,
+    block_k_out: tl.constexpr = 2,
+    block_s: tl.constexpr = 2,
+    is_sigmoid: tl.constexpr = False,
+    renormalize: tl.constexpr = True,
+    has_bias: tl.constexpr = False,
+    has_corr: tl.constexpr = False,
+    has_shared: tl.constexpr = False,
 ):
-    """Stage-1 exact FP32 Split-K SIMT projection with optional piggybacked ConvRot prep."""
+    """Exact-FP32 Split-K SIMT projection with optional fused top-k epilogue and ConvRot prep."""
+    tl.static_assert((not fuse_topk) or (block_m == 1))
     if prep_chunks > 0:
         pid = tl.program_id(0)
         if pid < rows:
@@ -589,8 +759,51 @@ def moe_router_splitk_simt_kernel(
         + (offs_m.to(tl.int64) * split_k + pid_k.to(tl.int64)) * tl.cast(total_cols, tl.int64)
         + e_idx
     )
-    tl.store(out_ptrs, acc, mask=mask_m)
-    gdc_launch_dependents(use_pdl)
+    tl.store(out_ptrs, acc, mask=mask_m, cache_modifier=".cg" if fuse_topk else "")
+    if fuse_topk:
+        row = pid_m.to(tl.int64)
+        if arrive_last_cta(
+            done_cnt_ptr + row, total_cols * split_k, accelerator_backend, reset_on_last=True
+        ):
+            gdc_launch_dependents(use_pdl)
+            _router_reduce_topk_row(
+                partials_ptr,
+                x_ptr,
+                sw_ptr,
+                bias_ptr,
+                corr_ptr,
+                ids_ptr,
+                weights_ptr,
+                row,
+                num_experts,
+                hidden_size,
+                top_k,
+                num_shared_experts,
+                num_shared_gates,
+                stride_xm,
+                stride_xk,
+                stride_swe,
+                stride_swk,
+                stride_b,
+                stride_c,
+                scaling_factor,
+                split_k=split_k,
+                block_e=block_e,
+                block_k_out=block_k_out,
+                block_s=block_s,
+                block_sg_k=64,
+                is_sigmoid=is_sigmoid,
+                renormalize=renormalize,
+                has_bias=has_bias,
+                has_corr=has_corr,
+                has_shared=has_shared,
+                sg_mode=1 if has_shared_gate else 0,
+                sg_k_contiguous=True,
+                preload_bias_pdl=False,
+                use_cg=True,
+            )
+    else:
+        gdc_launch_dependents(use_pdl)
 
 
 @triton.jit(do_not_specialize=["scaling_factor"])
@@ -642,101 +855,42 @@ def moe_router_reduce_topk_kernel(
     if row >= rows:
         return
 
-    stride_psk = tl.cast(num_experts + num_shared_gates if sg_mode == 1 else num_experts, tl.int64)
-    row_out_off = row * tl.cast(top_k + num_shared_experts, tl.int64)
-    row_partials_ptr = partials_ptr + row * (split_k * stride_psk)
-    row_ids_ptr, row_weights_ptr = ids_ptr + row_out_off, weights_ptr + row_out_off
-
-    offs_e = tl.arange(0, block_e)
-    offs_e_i64, mask_e = offs_e.to(tl.int64), offs_e < num_experts
-    offs_k_out = tl.arange(0, block_k_out)
-    mask_k_out = offs_k_out < top_k
-
-    # Under PDL, preload read-only bias while Stage 1 finishes without ever holding
-    # bias, corr, and z live simultaneously (preserves 0-spill through E=2048, top_k=64).
-    bias_pre = (
-        tl.load(bias_ptr + offs_e_i64 * stride_b, mask=mask_e, other=0.0).to(tl.float32)
-        if (use_pdl and has_bias)
-        else tl.zeros([block_e], dtype=tl.float32)
-    )
-    gdc_wait(use_pdl)
-
-    z = _sum_splitk_partials(row_partials_ptr, offs_e_i64, mask_e, stride_psk, split_k)
-    if has_bias:
-        z += (
-            bias_pre
-            if use_pdl
-            else tl.load(bias_ptr + offs_e_i64 * stride_b, mask=mask_e, other=0.0).to(tl.float32)
-        )
-    z = tl.where(mask_e, z, -float("inf"))
-
-    z_max, sum_exp = tl.full((), 0.0, dtype=tl.float32), tl.full((), 1.0, dtype=tl.float32)
-    if has_corr:
-        corr_vec = tl.load(corr_ptr + offs_e_i64 * stride_c, mask=mask_e, other=0.0).to(tl.float32)
-        if is_sigmoid:
-            scores = tl.where(mask_e, tl.sigmoid(z), 0.0)
-        else:
-            z_max = tl.max(z, axis=0)
-            exp_z = tl.where(mask_e, tl.exp(z - z_max), 0.0)
-            sum_exp = tl.sum(exp_z, axis=0)
-            scores = exp_z / sum_exp
-        sel = tl.where(mask_e, scores + corr_vec, -float("inf"))
-    elif is_sigmoid or renormalize:
-        # Monotonic sigmoid and renorm(topk(softmax(z))) == softmax(topk(z)) both
-        # select directly on raw logits, skipping full-E exp/sigmoid.
-        sel = z
-    else:
-        exp_z = tl.where(mask_e, tl.exp(z - tl.max(z, axis=0)), 0.0)
-        sel = exp_z / tl.sum(exp_z, axis=0)
-
-    out_ids, out_vals = _select_topk_u64(sel, mask_e, offs_e, block_k_out)
-    if has_corr:
-        safe_ids = tl.where(mask_k_out, out_ids, 0).to(tl.int64)
-        z_top = _sum_splitk_partials(row_partials_ptr, safe_ids, mask_k_out, stride_psk, split_k)
-        if has_bias:
-            z_top += tl.load(bias_ptr + safe_ids * stride_b, mask=mask_k_out, other=0.0).to(
-                tl.float32
-            )
-        out_vals = tl.sigmoid(z_top) if is_sigmoid else tl.exp(z_top - z_max) / sum_exp
-    elif is_sigmoid:
-        out_vals = tl.sigmoid(out_vals)
-
-    out_vals = _normalize_topk_weights(
-        out_vals,
-        mask_k_out,
+    _router_reduce_topk_row(
+        partials_ptr,
+        x_ptr,
+        sw_ptr,
+        bias_ptr,
+        corr_ptr,
+        ids_ptr,
+        weights_ptr,
+        row,
+        num_experts,
+        hidden_size,
+        top_k,
+        num_shared_experts,
+        num_shared_gates,
+        stride_xm,
+        stride_xk,
+        stride_swe,
+        stride_swk,
+        stride_b,
+        stride_c,
         scaling_factor,
+        split_k=split_k,
+        block_e=block_e,
+        block_k_out=block_k_out,
+        block_s=block_s,
+        block_sg_k=block_sg_k,
         is_sigmoid=is_sigmoid,
         renormalize=renormalize,
+        has_bias=has_bias,
         has_corr=has_corr,
+        has_shared=has_shared,
+        sg_mode=sg_mode,
+        sg_k_contiguous=sg_k_contiguous,
+        preload_bias_pdl=use_pdl,
+        use_cg=False,
     )
-    tl.store(row_ids_ptr + offs_k_out.to(tl.int64), out_ids, mask=mask_k_out)
-    tl.store(row_weights_ptr + offs_k_out.to(tl.int64), out_vals, mask=mask_k_out)
-
-    # All block_e registers are now dead; run shared-expert & ConvRot prep with 0 register spills.
-    if has_shared:
-        _store_shared_experts(
-            row_partials_ptr,
-            x_ptr,
-            sw_ptr,
-            row_ids_ptr,
-            row_weights_ptr,
-            row,
-            num_experts,
-            hidden_size,
-            top_k,
-            num_shared_experts,
-            num_shared_gates,
-            stride_psk,
-            stride_xm,
-            stride_xk,
-            stride_swe,
-            stride_swk,
-            split_k=split_k,
-            block_s=block_s,
-            block_sg_k=block_sg_k,
-            sg_mode=sg_mode,
-            sg_k_contiguous=sg_k_contiguous,
-        )
     if prep_chunks > 0:
         convrot_quantize_row_warp32(
             x_ptr,
