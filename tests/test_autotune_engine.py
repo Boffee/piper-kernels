@@ -1547,8 +1547,8 @@ def test_workload_stage_harness_and_max_kernel_spills(monkeypatch: pytest.Monkey
 def test_tune_stage_materializes_runners_before_precompile_capture(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify fixture prep runs outside PrecompilePool._capture and bound_cache isn't poisoned."""
-    from scripts.autotune.sparse_piper import _harness as sp_harness  # noqa: PLC0415
+    """Verify fixture prep runs outside capture, releases per shape, and batches compile."""
+    import weakref  # noqa: PLC0415
 
     @dataclass(frozen=True)
     class _Cfg:
@@ -1557,27 +1557,50 @@ def test_tune_stage_materializes_runners_before_precompile_capture(
     monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
     runner_capturing_states: list[bool] = []
     probe_capturing_states: list[bool] = []
+    live_fixtures = 0
+    peak_live_fixtures = 0
+    compiled_batches: list[int] = []
+    seen_hash_sets: list[set[str] | None] = []
 
     class _FakePool:
-        def precompile(
+        def capture(
             self,
             probes: Any,
             *,
             skip_errors: tuple[type[BaseException], ...] = (),
-        ) -> int:
+            seen_hashes: set[str] | None = None,
+        ) -> list[Any]:
             _ = skip_errors
+            seen_hash_sets.append(seen_hashes)
             tok = _precompile._CAPTURING.set(True)
             try:
                 for probe in probes:
                     probe()
             finally:
                 _precompile._CAPTURING.reset(tok)
-            return 0
+            return ["job"]
+
+        def compile(self, jobs: Any) -> int:
+            compiled_batches.append(len(jobs))
+            return len(jobs)
+
+    class _FixtureToken:
+        pass
+
+    def _on_release() -> None:
+        nonlocal live_fixtures
+        live_fixtures -= 1
 
     def _runners(shape: int) -> Any:
+        nonlocal live_fixtures, peak_live_fixtures
         runner_capturing_states.append(_precompile.is_capturing())
+        token = _FixtureToken()
+        live_fixtures += 1
+        peak_live_fixtures = max(peak_live_fixtures, live_fixtures)
+        weakref.finalize(token, _on_release)
 
-        def _run(cfg: _Cfg) -> torch.Tensor:
+        def _run(cfg: _Cfg, _tok: _FixtureToken = token) -> torch.Tensor:
+            _ = _tok
             probe_capturing_states.append(_precompile.is_capturing())
             return torch.tensor([float(shape + cfg.val)])
 
@@ -1603,11 +1626,20 @@ def test_tune_stage_materializes_runners_before_precompile_capture(
         compile_pool=_FakePool(),  # type: ignore[arg-type]
     )
     assert len(report.results) == 2
-    assert runner_capturing_states == [False, False]
+    assert all(not state for state in runner_capturing_states)
+    assert peak_live_fixtures == 1
+    assert compiled_batches == [2]
+    assert len(seen_hash_sets) == 2
+    assert seen_hash_sets[0] is not None
+    assert seen_hash_sets[0] is seen_hash_sets[1]
     assert True in probe_capturing_states
     assert False in probe_capturing_states
 
-    # launch_prepared_attention_fixture never caches bind_context outputs during capture or spills.
+
+def test_sparse_piper_bound_cache_skips_capture_and_spills() -> None:
+    """Verify launch_prepared_attention_fixture skips caching during capture or spill probes."""
+    from scripts.autotune.sparse_piper import _harness as sp_harness  # noqa: PLC0415
+
     bind_calls = 0
 
     class _FakeBackend:
