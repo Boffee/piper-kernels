@@ -267,6 +267,14 @@ def test_slot_directory_and_scatter_meta_validation_errors() -> None:
         cache_scatter_slabs_([src], [dst_meta], num_items=num_meta, dst_slot_start=6, slice_len=4)
     with pytest.raises(ValueError, match="exceeds src_slabs capacity"):
         cache_scatter_slabs_([src], [dst_meta], num_items=num_meta, slice_len=5)
+    with pytest.raises(ValueError, match="slot_bytes\\[0\\]"):
+        cache_scatter_slabs_([src], [dst_meta], num_items=num_meta, slot_bytes=[0])
+    with pytest.raises(TypeError, match="slice_len must be an integer"):
+        cache_scatter_slabs_([src], [dst_meta], num_items=num_meta, slice_len=True)
+    with pytest.raises(ValueError, match="out_dst_slots must be 1-D int32"):
+        cache_plan_fetch_(
+            req, meta_dir, out_dst_slots=torch.empty((), dtype=torch.int32, device="meta")
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -581,6 +589,37 @@ def test_slot_directory_commit_resident_and_lifecycle() -> None:
     assert torch.all(d.item_to_slot == -1)
     assert torch.all(d.slot_to_item == -1)
     assert torch.all(d.directory_tensors()[4] == 0)
+
+
+@_GPU
+def test_slot_directory_commit_resident_gpu_sentinels() -> None:
+    """Invalid/sentinel GPU tensor entries in commit_resident_ are exact GPU-side no-ops."""
+    dev = torch.device("cuda")
+    d = SlotDirectory.empty(
+        num_items=24,
+        num_resident=4,
+        num_scratch=2,
+        device=dev,
+        slot_base=2,
+        initial_resident_items=[1, 20, 10, 12],
+    )
+    snap_i2s = d.item_to_slot.clone()
+    snap_s2i = d.slot_to_item.clone()
+    d.commit_resident_(
+        torch.tensor([-1, 999, 1 << 35], dtype=torch.int64, device=dev),
+        torch.tensor([-1, 999, 0], dtype=torch.int64, device=dev),
+    )
+    assert torch.equal(d.item_to_slot, snap_i2s)
+    assert torch.equal(d.slot_to_item, snap_s2i)
+
+    d.commit_resident_(
+        torch.tensor([21, -1], dtype=torch.int32, device=dev),
+        torch.tensor([0, -1], dtype=torch.int32, device=dev),
+    )
+    assert d.slot_to_item.cpu().tolist() == [21, 20, 10, 12]
+    assert int(d.item_to_slot[1].item()) == -1
+    assert int(d.item_to_slot[21].item()) == d.slot_base + 0
+    assert int(d.item_to_slot[12].item()) == d.slot_base + 3
 
 
 def _build_five_slab_scatter_fixture(dev: torch.device):
@@ -1086,6 +1125,13 @@ def test_directory_and_scatter_gpu_safety_guards() -> None:
             update_stats=False,
             out_num_misses=res_only.directory_tensors()[4].view(torch.int32)[:1],
         )
+    # Wave planning must also reject output aliasing with hidden directory storage (slot_to_item).
+    snap_s2i = res_only.slot_to_item.clone()
+    with pytest.raises(ValueError, match="must not alias"):
+        cache_plan_waves_(req4, res_only, out_miss_items=res_only.slot_to_item)
+    with pytest.raises(ValueError, match="must not alias"):
+        cache_plan_waves_(req4, res_only, out_num_misses=res_only.slot_to_item[:1])
+    assert torch.equal(res_only.slot_to_item, snap_s2i)
     assert torch.equal(res_only.ewma, snap_ewma)
     assert torch.equal(res_only.directory_tensors()[4], snap_state)
 

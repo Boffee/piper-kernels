@@ -13,10 +13,13 @@ from piper_kernels._validation import INT64_MAX
 from .._cache import SlotCache, SlotDirectory
 from . import dispatch
 from .validation import (
+    INT32_MAX,
     is_fake_or_compiling,
     reject_autograd,
     require_bool,
     require_int_in_range,
+    require_positive_aligned_bytes,
+    require_strided,
     validate_build_wave_map_inputs,
     validate_cache_inputs,
     validate_decay,
@@ -589,6 +592,7 @@ def cache_fetch_(
     """Resolve ``requested_ids`` into device slots, pulling misses H2D from pinned host RAM."""
     if not isinstance(cache, SlotCache):
         raise TypeError(f"cache_fetch_ cache must be a SlotCache, got {type(cache).__name__}")
+    require_bool(promote, name="promote")
     resolved_max = (
         -1
         if max_promote is None
@@ -624,6 +628,7 @@ def cache_put_(
     """
     if not isinstance(cache, SlotCache):
         raise TypeError(f"cache_put_ cache must be a SlotCache, got {type(cache).__name__}")
+    require_bool(admit, name="admit")
     if isinstance(sources, (torch.Tensor, str, bytes)) or not isinstance(sources, Sequence):
         raise TypeError(
             "cache_put_ sources must be a sequence of GPU uint8 tensors matching cache.slabs"
@@ -651,20 +656,25 @@ def _prepare_directory_plan(
     item_offset: int,
     item_count: int | None,
     decay: float,
-    extra_outputs: tuple[torch.Tensor | None, ...],
+    caller_outputs: tuple[tuple[str, torch.Tensor | None], ...],
     out_num_misses: torch.Tensor | None,
 ) -> tuple[SlotDirectory, int | torch.SymInt, int | torch.SymInt, float, torch.Tensor, bool]:
     if not isinstance(directory, SlotDirectory):
         raise TypeError(
             f"{operator} directory must be a SlotDirectory, got {type(directory).__name__}"
         )
+    req = require_strided(requested_ids, name="requested_ids")
+    named_outputs = (*caller_outputs, ("out_num_misses", out_num_misses))
+    for out_name, out_t in named_outputs:
+        if out_t is not None:
+            require_strided(out_t, name=out_name)
+    reject_autograd(req, *(t for _, t in named_outputs), operator=operator)
     resolved_decay = validate_decay(decay)
-    fake = is_fake_or_compiling(
-        (requested_ids, directory.item_to_slot, *extra_outputs, out_num_misses)
-    )
+    fake = is_fake_or_compiling((req, directory.item_to_slot, *(t for _, t in named_outputs)))
     off, cnt = validate_item_subrange(
         item_offset, item_count, num_items=directory.num_items, is_fake=fake
     )
+    directory._check_disjoint_from(*named_outputs)
     num_misses = (
         torch.empty((1,), dtype=torch.int32, device=directory.device)
         if out_num_misses is None
@@ -702,7 +712,7 @@ def cache_plan_fetch_(  # noqa: PLR0913 - public front door with optional caller
         item_offset=item_offset,
         item_count=item_count,
         decay=decay,
-        extra_outputs=(out_miss_items, out_dst_slots),
+        caller_outputs=(("out_miss_items", out_miss_items), ("out_dst_slots", out_dst_slots)),
         out_num_misses=out_num_misses,
     )
     require_bool(promote, name="promote")
@@ -732,9 +742,15 @@ def cache_plan_fetch_(  # noqa: PLR0913 - public front door with optional caller
     elif out_miss_items is None:
         assert out_dst_slots is not None
         dst_slots = out_dst_slots
+        if dst_slots.ndim != 1:
+            raise ValueError(f"out_dst_slots must be 1-D int32, got shape {tuple(dst_slots.shape)}")
         miss_items = torch.empty((dst_slots.shape[0],), dtype=torch.int32, device=dev)
     elif out_dst_slots is None:
         miss_items = out_miss_items
+        if miss_items.ndim != 1:
+            raise ValueError(
+                f"out_miss_items must be 1-D int32, got shape {tuple(miss_items.shape)}"
+            )
         dst_slots = torch.empty((miss_items.shape[0],), dtype=torch.int32, device=dev)
     else:
         miss_items = out_miss_items
@@ -788,7 +804,7 @@ def cache_plan_waves_(
         item_offset=item_offset,
         item_count=item_count,
         decay=decay,
-        extra_outputs=(out_miss_items,),
+        caller_outputs=(("out_miss_items", out_miss_items),),
         out_num_misses=out_num_misses,
     )
     require_bool(update_stats, name="update_stats")
@@ -904,15 +920,23 @@ def cache_scatter_slabs_(  # noqa: PLR0913 - public predicated multi-slab scatte
         if dst_offsets is None
         else _require_sequence_arg(dst_offsets, name="dst_offsets", operator=operator)
     )
-    sb_list = (
-        [0] * n_slabs
-        if slot_bytes is None
-        else _require_sequence_arg(slot_bytes, name="slot_bytes", operator=operator)
-    )
+    if slot_bytes is None:
+        sb_list: list[object] = [0] * n_slabs
+    else:
+        raw_sb = _require_sequence_arg(slot_bytes, name="slot_bytes", operator=operator)
+        sb_list = [
+            require_positive_aligned_bytes(v, name=f"slot_bytes[{i}]") for i, v in enumerate(raw_sb)
+        ]
     ib_list = (
         [None] * n_slabs
         if item_bytes is None
         else _require_sequence_arg(item_bytes, name="item_bytes", operator=operator)
+    )
+    resolved_dst_start = validate_int_in_range(
+        dst_slot_start, name="dst_slot_start", minimum=0, maximum=INT32_MAX
+    )
+    resolved_slice_start = validate_int_in_range(
+        slice_start, name="slice_start", minimum=0, maximum=INT32_MAX
     )
     if slice_len is None:
         eff_slice_len: object = (
@@ -921,7 +945,9 @@ def cache_scatter_slabs_(  # noqa: PLR0913 - public predicated multi-slab scatte
             else 0
         )
     else:
-        eff_slice_len = slice_len
+        eff_slice_len = validate_int_in_range(
+            slice_len, name="slice_len", minimum=0, maximum=INT32_MAX
+        )
     torch.ops.piper_kernels.cache_scatter_slabs_.default(
         src_list,
         dst_list,
@@ -931,8 +957,8 @@ def cache_scatter_slabs_(  # noqa: PLR0913 - public predicated multi-slab scatte
         item_ids,
         dst_slots,
         num_items,
-        dst_slot_start,
-        slice_start,
+        resolved_dst_start,
+        resolved_slice_start,
         eff_slice_len,
     )
 

@@ -423,7 +423,11 @@ def validate_slabs(  # noqa: PLR0913 - flat custom_op slab-bundle validation
     n_host: int | None = None
     for i in range(n_slabs):
         raw_sb = slot_bytes[i]
-        sb = raw_sb if isinstance(raw_sb, torch.SymInt) else (None if raw_sb <= 0 else raw_sb)
+        if isinstance(raw_sb, torch.SymInt):
+            sb: int | torch.SymInt | None = raw_sb
+        else:
+            validate_int_in_range(raw_sb, name=f"slot_bytes[{i}]", minimum=0, maximum=INT64_MAX)
+            sb = None if raw_sb == 0 else raw_sb
         h_t, ho_t, nh, hb, hs = validate_slab_side(
             hosts[i],
             host_offsets[i],
@@ -1006,7 +1010,7 @@ def validate_scatter_slabs_inputs(  # noqa: PLR0913 - flat custom_op slab-scatte
     ):
         raise ValueError(f"{operator}: slab argument lists must be non-empty with equal length")
 
-    device = dst_slabs[0].device
+    device = require_strided(dst_slabs[0], name="dst_slabs[0]").device
     all_t: tuple[torch.Tensor | None, ...] = (
         *src_slabs,
         *dst_slabs,
@@ -1044,7 +1048,11 @@ def validate_scatter_slabs_inputs(  # noqa: PLR0913 - flat custom_op slab-scatte
     num_dst_slots: int | torch.SymInt | None = None
     for i in range(n_slabs):
         raw_sb = slot_bytes[i]
-        sb = raw_sb if isinstance(raw_sb, torch.SymInt) else (None if raw_sb <= 0 else raw_sb)
+        if isinstance(raw_sb, torch.SymInt):
+            sb: int | torch.SymInt | None = raw_sb
+        else:
+            validate_int_in_range(raw_sb, name=f"slot_bytes[{i}]", minimum=0, maximum=INT64_MAX)
+            sb = None if raw_sb == 0 else raw_sb
         s_t, _, n_src, s_bytes, s_stride = validate_slab_side(
             src_slabs[i],
             None,

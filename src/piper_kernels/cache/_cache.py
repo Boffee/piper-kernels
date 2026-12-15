@@ -599,6 +599,8 @@ class SlotCache:
         slab_tuple = tuple(slabs)
         if not slab_tuple:
             raise ValueError("slabs must contain at least 1 TieredSlab")
+        if item_to_slot is not None:
+            require_strided(item_to_slot, name="item_to_slot")
         dev = slab_tuple[0].device.device
         fake_init = is_fake_or_compiling(
             (
@@ -831,14 +833,15 @@ def _validate_commit_indices(
     device: torch.device,
 ) -> torch.Tensor:
     if isinstance(raw, torch.Tensor):
-        reject_autograd(raw, operator="SlotDirectory.commit_resident_")
-        if raw.ndim != 1:
-            raise ValueError(f"{name} must be 1-D, got shape {tuple(raw.shape)}")
-        if raw.dtype not in (torch.int32, torch.int64):
-            raise ValueError(f"{name} must have dtype int32 or int64, got {raw.dtype}")
-        if raw.device != device:
-            raise ValueError(f"{name} must be on {device}, got {raw.device}")
-        return raw.contiguous()
+        checked = require_strided(raw, name=name)
+        reject_autograd(checked, operator="SlotDirectory.commit_resident_")
+        if checked.ndim != 1:
+            raise ValueError(f"{name} must be 1-D, got shape {tuple(checked.shape)}")
+        if checked.dtype not in (torch.int32, torch.int64):
+            raise ValueError(f"{name} must have dtype int32 or int64, got {checked.dtype}")
+        if checked.device != device:
+            raise ValueError(f"{name} must be on {device}, got {checked.device}")
+        return checked.contiguous()
     if isinstance(raw, (str, bytes)) or not isinstance(raw, Sequence):
         raise TypeError(f"{name} must be a 1-D int tensor or sequence of ints")
     seen: set[int] = set()
@@ -1017,6 +1020,8 @@ class SlotDirectory:
             num_scratch=num_scratch,
             policy=policy,
         )
+        if item_to_slot is not None:
+            require_strided(item_to_slot, name="item_to_slot")
         fake_init = is_fake_or_compiling(
             (item_to_slot, item_tier if isinstance(item_tier, torch.Tensor) else None)
         )
@@ -1153,10 +1158,19 @@ class SlotDirectory:
         slots_i64 = slots_t.to(torch.int64)
         slots_i32 = slots_t.to(torch.int32)
 
-        old_occ = self._slot_to_item.index_select(0, slots_i64)
-        old_e_slot = self.item_to_slot.index_select(0, items_i64).to(torch.int64)
+        pair_valid = (
+            (items_i64 >= 0)
+            & (items_i64 < self.num_items)
+            & (slots_i64 >= 0)
+            & (slots_i64 < self.num_resident)
+        )
+        safe_items = torch.where(pair_valid, items_i64, 0)
+        safe_slots = torch.where(pair_valid, slots_i64, 0)
 
-        occ_valid = (old_occ >= 0) & (old_occ < self.num_items)
+        old_occ = self._slot_to_item.index_select(0, safe_slots)
+        old_e_slot = self.item_to_slot.index_select(0, safe_items).to(torch.int64)
+
+        occ_valid = pair_valid & (old_occ >= 0) & (old_occ < self.num_items)
         safe_occ = torch.where(occ_valid, old_occ, 0).to(torch.int64)
         cur_occ_slot = self.item_to_slot.index_select(0, safe_occ)
         evict_vals = torch.where(
@@ -1169,7 +1183,7 @@ class SlotDirectory:
         res_end = self.slot_base + self.num_resident
         if self.num_scratch > 0:
             scr_end = res_end + self.num_scratch
-            was_scr = (old_e_slot >= res_end) & (old_e_slot < scr_end)
+            was_scr = pair_valid & (old_e_slot >= res_end) & (old_e_slot < scr_end)
             safe_scr = torch.where(was_scr, old_e_slot - res_end, 0)
             cur_scr = self._scratch_items.index_select(0, safe_scr)
             scr_vals = torch.where(
@@ -1179,7 +1193,7 @@ class SlotDirectory:
                 0, safe_scr, scr_vals, reduce="amin", include_self=True
             )
 
-        was_res = (old_e_slot >= self.slot_base) & (old_e_slot < res_end)
+        was_res = pair_valid & (old_e_slot >= self.slot_base) & (old_e_slot < res_end)
         old_res_local = old_e_slot - self.slot_base
         safe_res = torch.where(was_res, old_res_local, 0)
         cur_res = self._slot_to_item.index_select(0, safe_res)
@@ -1190,8 +1204,37 @@ class SlotDirectory:
         min_vacated = torch.where(was_res, old_res_local, self.num_resident).amin().view(1)
         ewma_state[2:3].copy_(torch.minimum(ewma_state[2:3], min_vacated))
 
-        self._slot_to_item.index_copy_(0, slots_i64, items_i32)
-        self.item_to_slot.index_copy_(0, items_i64, slots_i32 + self.slot_base)
+        # Clear valid targets to -1 before amax-writing so invalid GPU sentinels stay exact no-ops.
+        cur_target_slots = self._slot_to_item.index_select(0, safe_slots)
+        self._slot_to_item.scatter_reduce_(
+            0,
+            safe_slots,
+            torch.where(pair_valid, torch.full_like(cur_target_slots, -1), cur_target_slots),
+            reduce="amin",
+            include_self=True,
+        )
+        cur_target_items = self.item_to_slot.index_select(0, safe_items)
+        self.item_to_slot.scatter_reduce_(
+            0,
+            safe_items,
+            torch.where(pair_valid, torch.full_like(cur_target_items, -1), cur_target_items),
+            reduce="amin",
+            include_self=True,
+        )
+        self._slot_to_item.scatter_reduce_(
+            0,
+            safe_slots,
+            torch.where(pair_valid, items_i32, torch.full_like(items_i32, -1)),
+            reduce="amax",
+            include_self=True,
+        )
+        self.item_to_slot.scatter_reduce_(
+            0,
+            safe_items,
+            torch.where(pair_valid, slots_i32 + self.slot_base, torch.full_like(slots_i32, -1)),
+            reduce="amax",
+            include_self=True,
+        )
 
     def directory_tensors(self) -> tuple[torch.Tensor, ...]:
         """Return internal directory tensors in canonical op-argument order."""
