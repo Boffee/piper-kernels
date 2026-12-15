@@ -84,22 +84,28 @@ def load_xq_smem_m(
     smem_bpr: gl.constexpr,
     nw: gl.constexpr,
     active_m: gl.constexpr,
+    dst_m_offset: gl.constexpr = 0,
 ):
-    """Cooperatively stage ``active_m`` rows of packed ``uint64`` activation blocks into LDS."""
+    """Cooperatively stage up to 4 rows of packed ``uint64`` activation blocks into LDS."""
     k_u64: gl.constexpr = bpr * 32
     b_passes: gl.constexpr = (bpr + nw - 1) // nw
     needs_clamp: gl.constexpr = (bpr % nw) != 0
+    m_base: gl.constexpr = dst_m_offset * smem_bpr
     for bp in gl.static_range(b_passes):
         xb_raw = bp * nw + w_2d
         xb = gl.minimum(xb_raw, bpr - 1).to(gl.int64) if needs_clamp else xb_raw.to(gl.int64)
         off_t = xb * 32 + t_2d.to(gl.int64)
-        _store_xq_smem_lane(smem_xq, xq_u64, m0, off_t, bp * nw, nw, k_u64)
+        _store_xq_smem_lane(smem_xq, xq_u64, m0, off_t, m_base + bp * nw, nw, k_u64)
         if active_m >= 2:
-            _store_xq_smem_lane(smem_xq, xq_u64, m1, off_t, smem_bpr + bp * nw, nw, k_u64)
+            _store_xq_smem_lane(smem_xq, xq_u64, m1, off_t, m_base + smem_bpr + bp * nw, nw, k_u64)
         if active_m >= 3:
-            _store_xq_smem_lane(smem_xq, xq_u64, m2, off_t, 2 * smem_bpr + bp * nw, nw, k_u64)
+            _store_xq_smem_lane(
+                smem_xq, xq_u64, m2, off_t, m_base + 2 * smem_bpr + bp * nw, nw, k_u64
+            )
         if active_m >= 4:
-            _store_xq_smem_lane(smem_xq, xq_u64, m3, off_t, 3 * smem_bpr + bp * nw, nw, k_u64)
+            _store_xq_smem_lane(
+                smem_xq, xq_u64, m3, off_t, m_base + 3 * smem_bpr + bp * nw, nw, k_u64
+            )
 
 
 __all__ = [

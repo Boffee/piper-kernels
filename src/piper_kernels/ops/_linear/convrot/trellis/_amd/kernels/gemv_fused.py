@@ -20,7 +20,7 @@ from triton.experimental.gluon import language as gl
 from piper_kernels._triton._amd.gluon_wave32 import gluon_wave32_basis
 from piper_kernels._triton.primitives import round_to_int8
 from piper_kernels.weights.trellis._amd.b64 import (
-    decode_lds_half,
+    decode_lds_half_m8,
     load_b64_evict,
     load_bscales_u32_4,
     load_row_meta_2d,
@@ -287,7 +287,8 @@ def trellis_fused_rotquant_gemv_amd_kernel(
     # Phase 1: Register-only wave32 ConvRot H4(256) + INT8 quant into compact LDS.
     smem_lay_2d: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [1, 0])
     smem_lay_1d: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [0])
-    smem_xq = gl.allocate_shared_memory(gl.uint64, [n_passes * nw, 32], smem_lay_2d)
+    smem_rows: gl.constexpr = nw if n_passes == 1 else (2 * nw if n_passes == 2 else 4 * nw)
+    smem_xq = gl.allocate_shared_memory(gl.uint64, [smem_rows, 32], smem_lay_2d)
     smem_wmax0 = gl.allocate_shared_memory(gl.float32, [32], smem_lay_1d)
     smem_wmax1 = gl.allocate_shared_memory(gl.float32, [32], smem_lay_1d)
 
@@ -297,8 +298,9 @@ def trellis_fused_rotquant_gemv_amd_kernel(
         x_ptr, local_row_2d, rows, grp_2d, t_2d, smem_wmax0, in_features, nw, num_groups, t_layout
     )
     smem_xq.slice(0, nw, dim=0).store(p0)
+    xs4, xs5, xs6, xs7 = xs0, xs0, xs0, xs0
     if n_passes >= 2:
-        p1, a_s0, a_s1, _, _ = _rotquant_pass(
+        p1, a_s0, a_s1, a_s2, a_s3 = _rotquant_pass(
             x_ptr,
             local_row_2d + rows_parallel,
             rows,
@@ -313,11 +315,44 @@ def trellis_fused_rotquant_gemv_amd_kernel(
         smem_xq.slice(nw, nw, dim=0).store(p1)
         if rows_parallel == 1:
             xs1 = a_s0
-        else:
+        elif rows_parallel == 2:
             xs2, xs3 = a_s0, a_s1
+        else:
+            xs4, xs5, xs6, xs7 = a_s0, a_s1, a_s2, a_s3
+    if n_passes >= 3:
+        p2, b_s0, b_s1, _, _ = _rotquant_pass(
+            x_ptr,
+            local_row_2d + 2 * rows_parallel,
+            rows,
+            grp_2d,
+            t_2d,
+            smem_wmax0,
+            in_features,
+            nw,
+            num_groups,
+            t_layout,
+        )
+        smem_xq.slice(2 * nw, nw, dim=0).store(p2)
+        xs4, xs5 = b_s0, b_s1
+    if n_passes >= 4:
+        p3, c_s0, c_s1, _, _ = _rotquant_pass(
+            x_ptr,
+            local_row_2d + 3 * rows_parallel,
+            rows,
+            grp_2d,
+            t_2d,
+            smem_wmax1,
+            in_features,
+            nw,
+            num_groups,
+            t_layout,
+        )
+        smem_xq.slice(3 * nw, nw, dim=0).store(p3)
+        xs6, xs7 = c_s0, c_s1
     gl.barrier()
 
     # Phase 2: Each warp decodes rows_per_warp independent output rows reading x_q from LDS.
+    fence_every: gl.constexpr = 1 if block_m > 4 else 4
     out_stride = out_features.to(gl.int64)
     for r in range(rows_per_warp):
         n_valid, n_safe, ne_1d, wpb_2d, wpb64_2d, sb_2d, rbase = load_row_meta_2d(
@@ -346,20 +381,27 @@ def trellis_fused_rotquant_gemv_amd_kernel(
             t_2d * 4 + 2, sb_2d, wpb_2d, 256, True, False
         )
         acc0, acc1, acc2, acc3 = z_i32, z_i32, z_i32, z_i32
-        w0, w1, w2, acc0, acc1, acc2, acc3 = decode_lds_half(
+        acc4, acc5, acc6, acc7 = z_i32, z_i32, z_i32, z_i32
+        w0, w1, w2, acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7 = decode_lds_half_m8(
             bs_u32_ptr, rbase, wpb64_2d, smem_xq,
             w0, w1, w2, bs0, bs1, bs2, bs3,
             le_a, lo_a, odd_a, r0_a, d1_a,
             le_b, lo_b, odd_b, r0_b, d1_b,
-            acc0, acc1, acc2, acc3, z_u8, z_u64,
-            acc_layout, num_groups, 0, num_groups, num_groups, block_m, 4,
+            acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7, z_u8, z_u64,
+            acc_layout, num_groups, 0, num_groups, num_groups, block_m, fence_every,
         )  # fmt: skip
 
         rs0 = gl.load(rscale_ptr + n_safe)
         bias_val = gl.load(bias_ptr + n_safe).to(gl.float32) if has_bias else gl.zeros_like(rs0)
         for mi in gl.static_range(block_m):
-            acc = acc0 if mi == 0 else acc1 if mi == 1 else acc2 if mi == 2 else acc3
-            xs = xs0 if mi == 0 else xs1 if mi == 1 else xs2 if mi == 2 else xs3
+            acc = (
+                acc0 if mi == 0 else acc1 if mi == 1 else acc2 if mi == 2 else acc3 if mi == 3
+                else acc4 if mi == 4 else acc5 if mi == 5 else acc6 if mi == 6 else acc7
+            )  # fmt: skip
+            xs = (
+                xs0 if mi == 0 else xs1 if mi == 1 else xs2 if mi == 2 else xs3 if mi == 3
+                else xs4 if mi == 4 else xs5 if mi == 5 else xs6 if mi == 6 else xs7
+            )  # fmt: skip
             tot = gl.where(ne_1d, gl.sum(acc, axis=1), 0)
             val = (tot.to(gl.float32) * xs) * rs0 + bias_val
             gl.store(

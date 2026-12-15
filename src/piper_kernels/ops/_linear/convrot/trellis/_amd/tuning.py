@@ -27,8 +27,8 @@ _MULTIWARP_SPLITK_WARPS: tuple[int, ...] = (2, 4, 8, 16)
 _MULTIWARP_SPLITK_BPW: tuple[int, ...] = (2, 3, 4)
 
 # Shared RDNA4 GEMV kernel ABI limits imported by planner and autotuner.
-GEMV_MULTIWARP_MAX_ROWS = 4
-GEMV_FUSED_MAX_ROWS = 4
+GEMV_MULTIWARP_MAX_ROWS = 8
+GEMV_FUSED_MAX_ROWS = 8
 GEMV_FUSED_IN_FEATURES: tuple[int, ...] = (1024, 2048, 4096)
 GEMV_FUSED_MAX_OUT_FEATURES = 16384
 
@@ -45,14 +45,14 @@ class AmdGemvMaxRowsRule:
 
 @dataclass(frozen=True, slots=True)
 class AmdGemvSplitkConfig:
-    """Intra-CTA Split-K multi-warp GEMV leaf (``bs=256, M<=4``, single-projection)."""
+    """Intra-CTA Split-K multi-warp GEMV leaf (``bs=256, M<=8``, single-projection)."""
 
     warps_k: int
 
 
 @dataclass(frozen=True, slots=True)
 class AmdGemvLdsConfig:
-    """LDS-cached ``x_q`` multi-warp GEMV leaf (``bs=256, M<=4``, single & multi-proj)."""
+    """LDS-cached ``x_q`` multi-warp GEMV leaf (``bs=256, M<=8``, single & multi-proj)."""
 
     num_warps: int
     rows_per_warp: int = 1
@@ -60,7 +60,7 @@ class AmdGemvLdsConfig:
 
 @dataclass(frozen=True, slots=True)
 class AmdGemvWaveConfig:
-    """Single-warp wave32 ``v_dot4`` GEMV leaf (universal fallback & ``M=5..8``/``bs!=256``)."""
+    """Single-warp wave32 ``v_dot4`` GEMV leaf (universal fallback, ``bs!=256``, ``N>16384``)."""
 
     unroll_k: int = 2
     max_split_k: int = 8
@@ -187,7 +187,9 @@ def _is_power_of_2(n: int) -> bool:
 
 
 def gemv_block_m(rows: int) -> int:
-    """Return the next power-of-two GEMV row tile height (1, 2, 4, or 8) for ``rows >= 1``."""
+    """Return the GEMV row tile height (1, 2, 4, 5, 6, or 8) for ``rows >= 1``."""
+    if rows in (5, 6):
+        return rows
     return 1 << (rows - 1).bit_length()
 
 
@@ -289,8 +291,9 @@ def _validate_gemv_fused(gf: AmdGemvFusedTuning, label: str) -> None:
             raise ValueError(f"{label}: gemv_fused num_warps not divisible by groups: {f_rule}")
         rows_parallel = f_cfg.num_warps // num_groups
         effective_m = GEMV_FUSED_MAX_ROWS if f_rule.max_rows is None else f_rule.max_rows
-        if rows_parallel not in (1, 2, 4) or effective_m > 2 * rows_parallel:
-            raise ValueError(f"{label}: gemv_fused exceeds 2-pass ABI limit: {f_rule}")
+        max_passes = 2 if rows_parallel == 1 else 4
+        if rows_parallel not in (1, 2, 4) or effective_m > max_passes * rows_parallel:
+            raise ValueError(f"{label}: gemv_fused exceeds {max_passes}-pass ABI limit: {f_rule}")
         if f_rule.max_rows is None and f_rule.max_n_per_sm is None:
             fused_catchalls.add(f_rule.in_features)
     missing_fused = set(GEMV_FUSED_IN_FEATURES) - fused_catchalls
