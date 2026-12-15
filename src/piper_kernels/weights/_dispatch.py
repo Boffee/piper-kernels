@@ -1197,7 +1197,7 @@ class QuantizedWeight(torch.Tensor):
     ) -> TargetTensor:
         """Allocate an uninitialized active target tensor compatible with ``transcode_into``.
 
-        ``target_type=torch.Tensor`` denotes a contiguous dense tensor in this weight's
+        ``target_type=torch.Tensor`` denotes a contiguous unquantized tensor in this weight's
         logical dtype. Subclasses raise ``NotImplementedError`` for unsupported targets.
         """
         validate_empty_active_args(self, target_type, device)

@@ -10,7 +10,7 @@ from piper_kernels.weights._dispatch import QuantizedWeight
 
 from .convrot.int8 import ops as convrot_ops
 from .convrot.int8.contracts import Padding
-from .validation import validate_dense_operands
+from .validation import validate_unquantized_operands
 
 
 def _apply_framewise_group_norm_silu(
@@ -40,7 +40,7 @@ def _apply_framewise_group_norm_silu(
     return x_frames.reshape(batch, frames, channels, height, width).permute(0, 2, 1, 3, 4)
 
 
-def _run_dense_conv3d(  # noqa: PLR0913
+def _run_unquantized_conv3d(  # noqa: PLR0913
     input: torch.Tensor,  # noqa: A002
     weight: torch.Tensor,
     bias: torch.Tensor | None,
@@ -54,8 +54,8 @@ def _run_dense_conv3d(  # noqa: PLR0913
     norm_eps: float,
     residual: torch.Tensor | None,
 ) -> torch.Tensor:
-    """Validate dense operands and execute PyTorch Conv3D with optional GroupNorm+SiLU/residual."""
-    validate_dense_operands(
+    """Validate unquantized operands and execute PyTorch Conv3D with optional GroupNorm/residual."""
+    validate_unquantized_operands(
         input,
         weight,
         bias,
@@ -106,7 +106,7 @@ def dispatch_conv3d(  # noqa: PLR0913
     norm_eps: float,
     residual: torch.Tensor | None,
 ) -> torch.Tensor:
-    """Route validated Conv3D calls to ConvRot INT8 or dense PyTorch execution."""
+    """Route validated Conv3D calls to ConvRot INT8 or unquantized PyTorch execution."""
     if isinstance(weight, ConvRotInt8Tensor):
         return convrot_ops.run_convrot_int8_conv3d(
             input,
@@ -125,7 +125,7 @@ def dispatch_conv3d(  # noqa: PLR0913
     if isinstance(weight, QuantizedWeight):
         raise TypeError(f"Conv3D does not support quantized weight type {type(weight).__name__}")
 
-    return _run_dense_conv3d(
+    return _run_unquantized_conv3d(
         input,
         weight,
         bias,

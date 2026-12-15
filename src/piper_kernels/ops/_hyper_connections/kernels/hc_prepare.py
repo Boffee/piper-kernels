@@ -1,4 +1,4 @@
-"""Pure-Triton fused low-rank Hyper-Connections (``hc_prepare``) dense kernels."""
+"""Pure-Triton fused low-rank Hyper-Connections (``hc_prepare``) kernels."""
 
 # Triton JIT kernels do not use Python runtime type annotations or narrow signatures.
 # pyright: reportArgumentType=false, reportAttributeAccessIssue=false, reportCallIssue=false, reportGeneralTypeIssues=false, reportIndexIssue=false

@@ -11,9 +11,7 @@ from piper_kernels._triton.targets import AcceleratorTarget
 if TYPE_CHECKING:
     import torch
 
-SHARED_STAGES: frozenset[str] = frozenset(
-    {"dense_m1", "dense_tc", "int8_m1", "int8_tc", "mhc_proj"}
-)
+SHARED_STAGES: frozenset[str] = frozenset({"m1", "tc", "int8_m1", "int8_tc", "mhc_proj"})
 
 HC_PREPARE_MAX_STREAMS = 8
 HC_PREPARE_INT8_MAX_STREAMS = 8
@@ -24,7 +22,7 @@ MHC_COMBINE_MAX_STREAMS = 8
 
 @dataclass(frozen=True, slots=True)
 class HcPrepareInputs:
-    """CPU shape metadata needed to plan ``hc_prepare`` dense and ConvRot INT8 launches."""
+    """CPU shape metadata needed to plan unquantized and ConvRot INT8 ``hc_prepare`` launches."""
 
     num_streams: int
     hidden_dim: int
@@ -44,7 +42,7 @@ class MhcRmsProjInputs:
 
 @dataclass(frozen=True, slots=True)
 class HcPrepareM1Plan:
-    """Launch plan for the 2-kernel dense ``M=1`` fused ``hc_prepare`` path."""
+    """Launch plan for the 2-kernel ``M=1`` fused ``hc_prepare`` path."""
 
     split_k: int
     down_block_n: int
@@ -59,7 +57,7 @@ class HcPrepareM1Plan:
 
 @dataclass(frozen=True, slots=True)
 class HcPrepareTcPlan:
-    """Launch plan for small-batch dense and ConvRot INT8 TC/WMMA ``hc_prepare``."""
+    """Launch plan for small-batch unquantized and ConvRot INT8 TC/WMMA ``hc_prepare``."""
 
     max_fused_rows: int
     split_k: int
@@ -93,7 +91,7 @@ class HcPrepareInt8M1Operands:
     up_act_scale: torch.Tensor
     down_bias: torch.Tensor | None
     up_bias: torch.Tensor | None
-    inject_dense_weight: torch.Tensor | None
+    inject_unquantized_weight: torch.Tensor | None
     inject_qdata: torch.Tensor | None
     inject_scale: torch.Tensor | None
     inject_bias: torch.Tensor | None
@@ -136,7 +134,7 @@ class MhcRmsProjPlan:
 class HyperConnectionsBackend(Protocol):
     """Vendor planner protocol resolving Hyper-Connections shapes into launch plans."""
 
-    def plan_dense_m1(
+    def plan_m1(
         self,
         target: AcceleratorTarget,
         inputs: HcPrepareInputs,
@@ -144,7 +142,7 @@ class HyperConnectionsBackend(Protocol):
         num_sms: int = 0,
     ) -> HcPrepareM1Plan: ...
 
-    def plan_dense_tc(
+    def plan_tc(
         self,
         target: AcceleratorTarget,
         inputs: HcPrepareInputs,

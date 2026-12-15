@@ -283,7 +283,7 @@ def _hc_prepare_blas_prefill(
 
 
 @dataclass(frozen=True, slots=True)
-class _HcDenseOperands:
+class _HcOperands:
     """Unpacked validated operands shared by ``M=1`` and small-batch TC ``hc_prepare`` launchers."""
 
     x: torch.Tensor
@@ -312,7 +312,7 @@ class _HcDenseOperands:
 
 
 def _launch_hc_prepare_m1(
-    ops: _HcDenseOperands,
+    ops: _HcOperands,
     plan_m1: HcPrepareM1Plan,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Launch 2-kernel zero-SMEM ``M=1`` GEMV + fused ``up_proj``/``hc_gate_mix``."""
@@ -376,7 +376,7 @@ def _launch_hc_prepare_m1(
 
 
 def _launch_hc_prepare_tc(
-    ops: _HcDenseOperands,
+    ops: _HcOperands,
     target: AcceleratorTarget,
     plan_tc: HcPrepareTcPlan,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
@@ -492,7 +492,7 @@ def hc_prepare_triton(  # noqa: PLR0913
     gate_mix_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
     backend: HyperConnectionsBackend | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-    """Launch fused pure-Triton dense ``hc_prepare`` across decode, MTP, and prefill."""
+    """Launch fused pure-Triton ``hc_prepare`` across decode, MTP, and prefill."""
     num_streams = int(x.shape[-2])
     hidden_dim = int(x.shape[-1])
     rank = int(down_weight.shape[0])
@@ -511,7 +511,7 @@ def hc_prepare_triton(  # noqa: PLR0913
     num_sms = 0 if is_dynamic else device_sm_count(device)
     concrete_rows: int | None = None if is_dynamic else int(total_rows)
 
-    operands = _HcDenseOperands(
+    operands = _HcOperands(
         x=x,
         down_weight=down_weight,
         up_weight=up_weight,
@@ -546,10 +546,10 @@ def hc_prepare_triton(  # noqa: PLR0913
 
     if concrete_rows == 1:
         return _launch_hc_prepare_m1(
-            operands, active_backend.plan_dense_m1(target, inputs, num_sms=num_sms)
+            operands, active_backend.plan_m1(target, inputs, num_sms=num_sms)
         )
 
-    plan_tc = active_backend.plan_dense_tc(target, inputs, num_sms=num_sms)
+    plan_tc = active_backend.plan_tc(target, inputs, num_sms=num_sms)
     if concrete_rows is not None and concrete_rows > plan_tc.max_fused_rows:
         return _hc_prepare_blas_prefill(
             x,

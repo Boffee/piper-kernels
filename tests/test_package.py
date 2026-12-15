@@ -32,7 +32,7 @@ def test_public_surface_runtime_contracts() -> None:
     default_idx_cache = SparseIndexerKeyCache.empty(1, 4, 64)
     assert default_idx_cache.device == torch.device("cpu")
     assert typing.get_args(WeightFormatId.__value__) == SUPPORTED_WEIGHT_FORMATS
-    assert typing.get_args(PreparedActivationFormat.__value__) == ("dense", "convrot_int8")
+    assert typing.get_args(PreparedActivationFormat.__value__) == ("unquantized", "convrot_int8")
     assert resolve_weight_format("convrot_int8") is ConvRotInt8Tensor
     assert resolve_weight_format("convrot_trellis") is ConvRotTrellisTensor
 

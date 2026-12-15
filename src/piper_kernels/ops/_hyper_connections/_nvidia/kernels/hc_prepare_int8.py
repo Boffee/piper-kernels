@@ -70,7 +70,7 @@ def hc_down_int8_m1_nvidia_kernel(
     wq_u32_ptr,
     ws_ptr,
     act_scale_ptr,
-    winj_dense_ptr,
+    winj_unquantized_ptr,
     winj_q_u32_ptr,
     winj_s_ptr,
     partials_ptr,
@@ -87,9 +87,9 @@ def hc_down_int8_m1_nvidia_kernel(
     block_k: tl.constexpr,
     one_shot: tl.constexpr,
 ):
-    """Single-token Split-K ConvRot INT8 ``down_proj`` (+ optional dense/INT8 ``inject_proj``).
+    """Single-token Split-K ConvRot INT8 ``down_proj`` (+ optional ``inject_proj``).
 
-    ``inject_mode``: ``0`` = none, ``1`` = dense FP16/BF16/FP32, ``2`` = ConvRot INT8
+    ``inject_mode``: ``0`` = none, ``1`` = unquantized FP16/BF16/FP32, ``2`` = ConvRot INT8
     matching ``down_weight``'s ``group_size`` and ``act_per_tensor_scale``.
     """
     pid_n = tl.program_id(0)
@@ -106,7 +106,7 @@ def hc_down_int8_m1_nvidia_kernel(
     flat_u32 = flat_dim // 4
     block_k_u32: tl.constexpr = block_k // 4
 
-    # Dense BF16/FP16/FP32 inject rows (rank is always divisible by 16 >= block_n).
+    # Unquantized BF16/FP16/FP32 inject rows (rank is always divisible by 16 >= block_n).
     if inject_mode == 1 and pid_n * block_n >= rank:
         inj_n = offs_n - rank
         inj_mask = (offs_n >= rank) & n_mask
@@ -116,7 +116,7 @@ def hc_down_int8_m1_nvidia_kernel(
             offs_k = k0 + tl.arange(0, block_k)
             km = offs_k < k_end
             wv = tl.load(
-                winj_dense_ptr + inj_n[:, None].to(tl.int64) * sw_inj_i64 + offs_k[None, :],
+                winj_unquantized_ptr + inj_n[:, None].to(tl.int64) * sw_inj_i64 + offs_k[None, :],
                 mask=inj_mask[:, None] & km[None, :],
                 other=0.0,
                 eviction_policy="evict_first",

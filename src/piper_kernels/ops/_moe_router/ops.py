@@ -253,7 +253,7 @@ def moe_router(  # noqa: PLR0913
     Args:
         input: Hidden states of shape ``[..., hidden_size]`` in ``float16``,
             ``bfloat16``, or ``float32`` (arbitrary strided layouts supported).
-        weight: Dense router gate weight ``[num_experts, hidden_size]`` matching
+        weight: Unquantized router gate weight ``[num_experts, hidden_size]`` matching
             ``input.dtype`` or in ``float32`` (mixed ``fp16/bf16`` input with
             ``float32`` router weight accumulates natively in FP32).
         top_k: Number of routed experts to select per token (``1 <= top_k <= num_experts``).
@@ -279,7 +279,7 @@ def moe_router(  # noqa: PLR0913
             experts receive FP32 ``sigmoid(input @ shared_gate_weight.T)``.
         prepare_for: Optional downstream 3-D MoE (``[num_slots, out, hidden_size]``) or
             2-D projection (``[out, hidden_size]``) weight (``ConvRotTrellisTensor``,
-            ``ConvRotInt8Tensor``, or dense floating-point tensor matching ``input.dtype``
+            ``ConvRotInt8Tensor``, or unquantized floating-point tensor matching ``input.dtype``
             and ``input.device``). When provided, piggybacks ConvRot INT8 activation
             preparation onto router execution and returns a third element,
             :class:`~piper_kernels.ops.PreparedActivation`, ready to pass directly into
@@ -349,7 +349,7 @@ def moe_router(  # noqa: PLR0913
         group_size=convrot_group_size,
         scale=prep_scale,
         input_scale_source=convrot_input_scale,
-        clone_dense=prepare_for.ndim == 3,
+        clone_unquantized=prepare_for.ndim == 3,
     )
     return topk_ids, topk_weights, prepared
 

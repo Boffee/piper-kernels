@@ -26,8 +26,8 @@ _WARP_COUNTS = (1, 2, 4, 8)
 
 
 @dataclass(frozen=True, slots=True)
-class AmdDenseM1Config:
-    """AMD RDNA4 2-kernel dense ``M=1`` ``hc_prepare`` schedule knobs."""
+class AmdM1Config:
+    """AMD RDNA4 2-kernel ``M=1`` ``hc_prepare`` schedule knobs."""
 
     large_k_block_k: int
     large_k_down_warps: int
@@ -40,8 +40,8 @@ class AmdDenseM1Config:
 
 
 @dataclass(frozen=True, slots=True)
-class AmdDenseTcConfig:
-    """AMD RDNA4 2-kernel dense WMMA ``hc_prepare`` schedule knobs."""
+class AmdTcConfig:
+    """AMD RDNA4 2-kernel WMMA ``hc_prepare`` schedule knobs."""
 
     max_fused_rows: int
     max_split_k: int
@@ -83,14 +83,14 @@ class AmdInt8TcConfig:
 class AmdArchTuning:
     """Complete per-GPU AMD RDNA4 tuning table for Hyper-Connections."""
 
-    dense_m1: AmdDenseM1Config
-    dense_tc: AmdDenseTcConfig
+    m1: AmdM1Config
+    tc: AmdTcConfig
     int8_m1: AmdInt8M1Config
     int8_tc: AmdInt8TcConfig
     mhc_proj: MhcProjTuning
 
 
-def _validate_dense_m1(cfg: AmdDenseM1Config, *, label: str) -> None:
+def _validate_m1(cfg: AmdM1Config, *, label: str) -> None:
     if type(cfg.large_k_block_k) is not int or cfg.large_k_block_k not in (256, 512, 1024, 2048):
         raise ValueError(
             f"{label}: large_k_block_k must be in (256, 512, 1024, 2048), "
@@ -127,7 +127,7 @@ def _validate_dense_m1(cfg: AmdDenseM1Config, *, label: str) -> None:
         raise ValueError(f"{label}: up_num_stages must be in [1, 3], got {cfg.up_num_stages!r}")
 
 
-def _validate_dense_tc(cfg: AmdDenseTcConfig, *, label: str) -> None:
+def _validate_tc(cfg: AmdTcConfig, *, label: str) -> None:
     if type(cfg.max_fused_rows) is not int or not (16 <= cfg.max_fused_rows <= 256):
         raise ValueError(
             f"{label}: max_fused_rows must be in [16, 256], got {cfg.max_fused_rows!r}"
@@ -217,8 +217,8 @@ def validate_tuning(tuning: AmdArchTuning, *, arch: str | None = None) -> None:
     if arch is not None and arch not in SUPPORTED_AMD_ARCHITECTURES:
         raise ValueError(f"Unsupported AMD architecture {arch!r}")
     label = arch or "amd"
-    _validate_dense_m1(tuning.dense_m1, label=f"{label}.dense_m1")
-    _validate_dense_tc(tuning.dense_tc, label=f"{label}.dense_tc")
+    _validate_m1(tuning.m1, label=f"{label}.m1")
+    _validate_tc(tuning.tc, label=f"{label}.tc")
     _validate_int8_m1(tuning.int8_m1, label=f"{label}.int8_m1")
     _validate_int8_tc(tuning.int8_tc, label=f"{label}.int8_tc")
     validate_mhc_proj_tuning(tuning.mhc_proj, label=f"{label}.mhc_proj")
@@ -239,10 +239,10 @@ __all__ = [
     "TUNING_DATA_PATH",
     "VENDOR_STAGES",
     "AmdArchTuning",
-    "AmdDenseM1Config",
-    "AmdDenseTcConfig",
     "AmdInt8M1Config",
     "AmdInt8TcConfig",
+    "AmdM1Config",
+    "AmdTcConfig",
     "MhcProjConfig",
     "MhcProjRule",
     "MhcProjTuning",

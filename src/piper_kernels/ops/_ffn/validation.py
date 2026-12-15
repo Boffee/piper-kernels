@@ -122,7 +122,7 @@ def generic_default_chunk_rows(
     logical_dtype: torch.dtype,
     projection_features: int | torch.SymInt,
 ) -> int:
-    """Return bounded row chunk size for dense, Trellis, and mixed-format FFNs."""
+    """Return bounded row chunk size for unquantized, Trellis, and mixed-format FFNs."""
     if not isinstance(projection_features, int) or projection_features < 1:
         return DEFAULT_CHUNK_ROWS
     bytes_per_row = projection_features * logical_dtype.itemsize
@@ -340,7 +340,7 @@ def _validate_bias(
         return
     if not isinstance(bias, torch.Tensor) or isinstance(bias, QuantizedWeight):
         raise TypeError(
-            f"FFN {label} bias must be a dense tensor or None, got {type(bias).__name__}"
+            f"FFN {label} bias must be an unquantized tensor or None, got {type(bias).__name__}"
         )
     if tuple(bias.shape) != (weight.shape[0],):
         raise ValueError(
@@ -387,7 +387,7 @@ def _validate_residual_and_out(  # noqa: PLR0912
         if tensor is None:
             continue
         if not isinstance(tensor, torch.Tensor) or isinstance(tensor, QuantizedWeight):
-            raise TypeError(f"FFN {label} must be a dense tensor or None")
+            raise TypeError(f"FFN {label} must be an unquantized tensor or None")
         if (
             tuple(tensor.shape) != expected_shape
             or tensor.dtype is not dtype
@@ -403,7 +403,7 @@ def _validate_residual_and_out(  # noqa: PLR0912
         if not isinstance(residual_gate, torch.Tensor) or isinstance(
             residual_gate, QuantizedWeight
         ):
-            raise TypeError("FFN residual_gate must be a dense tensor or None")
+            raise TypeError("FFN residual_gate must be an unquantized tensor or None")
         if (
             residual_gate.dtype is not dtype
             or residual_gate.device != device
@@ -518,7 +518,7 @@ def _validate_ffn_input(
             input_requires_grad,
         )
     if not isinstance(input, torch.Tensor) or isinstance(input, QuantizedWeight):
-        raise TypeError("ffn requires a dense tensor or PreparedActivation input")
+        raise TypeError("ffn requires an unquantized tensor or PreparedActivation input")
     if input.ndim == 0 or not input.is_floating_point():
         raise ValueError("FFN input must be a non-scalar floating-point tensor")
     if input.layout is not torch.strided:

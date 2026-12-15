@@ -45,7 +45,7 @@ def _leaf_tensors(tensor: torch.Tensor) -> tuple[torch.Tensor, ...]:
     return (tensor,)
 
 
-def _dense_tensors_may_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
+def _leaf_tensors_may_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
     if a is b:
         return True
     if a.device != b.device:
@@ -65,7 +65,7 @@ def _dense_tensors_may_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
 def _tensors_may_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
     """Conservatively check whether two strided tensors may share overlapping storage."""
     return any(
-        _dense_tensors_may_overlap(la, lb) for la in _leaf_tensors(a) for lb in _leaf_tensors(b)
+        _leaf_tensors_may_overlap(la, lb) for la in _leaf_tensors(a) for lb in _leaf_tensors(b)
     )
 
 

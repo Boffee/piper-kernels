@@ -67,7 +67,7 @@ def _support(
     return None if supported else "no native ConvRot INT8 backend for this accelerator"
 
 
-def _dense_weight(rows: int, columns: int, dtype: torch.dtype, seed: int) -> torch.Tensor:
+def _unquantized_weight(rows: int, columns: int, dtype: torch.dtype, seed: int) -> torch.Tensor:
     return normal_tensor((rows, columns), dtype=dtype, device=_CPU, seed=seed, scale=columns**-0.5)
 
 
@@ -91,7 +91,7 @@ def _quantized_comparison(actual: torch.Tensor, expected: torch.Tensor) -> Quali
 def _linear(case: LinearCase, device: torch.device, format_name: WeightFormat) -> Operation:
     dtype = getattr(torch, case.dtype)
     source = normal_tensor((case.rows, case.in_features), dtype=dtype, device=_CPU, seed=case.seed)
-    dense = _dense_weight(case.out_features, case.in_features, dtype, case.seed + 1)
+    unquantized = _unquantized_weight(case.out_features, case.in_features, dtype, case.seed + 1)
     bias = (
         normal_tensor((case.out_features,), dtype=dtype, device=_CPU, seed=case.seed + 2, scale=0.1)
         if case.bias
@@ -99,9 +99,9 @@ def _linear(case: LinearCase, device: torch.device, format_name: WeightFormat) -
     )
     selected = sample_indices(case.rows, device=_CPU)
     expected = F.linear(
-        source[selected].double(), dense.double(), None if bias is None else bias.double()
+        source[selected].double(), unquantized.double(), None if bias is None else bias.double()
     )
-    weight = _pack_weight(dense, format_name, device)
+    weight = _pack_weight(unquantized, format_name, device)
     quantized_expected = None
     if format_name == "convrot_int8":
         from piper_kernels.weights import ConvRotInt8Tensor
@@ -204,12 +204,14 @@ def _ffn(case: FFNCase, device: torch.device, format_name: WeightFormat) -> Oper
     dtype = getattr(torch, case.dtype)
     source = normal_tensor((case.rows, case.width), dtype=dtype, device=_CPU, seed=case.seed)
     gate_up_rows = case.intermediate if case.activation == "gelu" else 2 * case.intermediate
-    gate_up_dense = _dense_weight(gate_up_rows, case.width, dtype, case.seed + 1)
-    down_dense = _dense_weight(case.width, case.intermediate, dtype, case.seed + 2)
+    gate_up_unquantized = _unquantized_weight(gate_up_rows, case.width, dtype, case.seed + 1)
+    down_unquantized = _unquantized_weight(case.width, case.intermediate, dtype, case.seed + 2)
     selected = sample_indices(case.rows, device=_CPU)
-    expected = _ffn_reference(source[selected], gate_up_dense, down_dense, case.activation)
-    gate_up = _pack_weight(gate_up_dense, format_name, device)
-    down = _pack_weight(down_dense, format_name, device)
+    expected = _ffn_reference(
+        source[selected], gate_up_unquantized, down_unquantized, case.activation
+    )
+    gate_up = _pack_weight(gate_up_unquantized, format_name, device)
+    down = _pack_weight(down_unquantized, format_name, device)
     quantized_expected = (
         _int8_ffn_reference(source[selected], gate_up, down, case.activation)
         if format_name == "convrot_int8"
@@ -285,7 +287,7 @@ def _conv3d(case: Conv3DCase, device: torch.device, format_name: WeightFormat) -
     dtype = getattr(torch, case.dtype)
     shape = (case.batch, case.channels, case.frames, case.height, case.width)
     source = normal_tensor(shape, dtype=dtype, device=_CPU, seed=case.seed)
-    dense = normal_tensor(
+    unquantized = normal_tensor(
         (case.out_channels, case.channels, 3, 3, 3),
         dtype=dtype,
         device=_CPU,
@@ -295,11 +297,13 @@ def _conv3d(case: Conv3DCase, device: torch.device, format_name: WeightFormat) -
     positions = sample_indices(case.batch * case.frames * case.height * case.width, device=_CPU)
     normalized = _normalize_frames(source.float()) if case.group_norm_silu else source.float()
     patches = _convolution_patches(normalized, positions)
-    expected = patches.flatten(1).double() @ dense.permute(0, 2, 3, 4, 1).flatten(1).double().T
+    expected = (
+        patches.flatten(1).double() @ unquantized.permute(0, 2, 3, 4, 1).flatten(1).double().T
+    )
     activation = source.to(device)
     quantized_expected = None
     if format_name == "torch":
-        weight = dense.to(device)
+        weight = unquantized.to(device)
 
         def run() -> torch.Tensor:
             value = _normalize_frames(activation) if case.group_norm_silu else activation
@@ -312,7 +316,7 @@ def _conv3d(case: Conv3DCase, device: torch.device, format_name: WeightFormat) -
         group = _group_size(case.channels)
         input_scale = torch.tensor(8 / 127, dtype=torch.float32)
         packed = ConvRotInt8Tensor.from_hp(
-            dense, group_size=group, act_per_tensor_scale=input_scale
+            unquantized, group_size=group, act_per_tensor_scale=input_scale
         )
         quantized_patches, _ = _int8_reference().prepare_input(patches, group, input_scale)
         quantized_expected = (

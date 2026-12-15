@@ -155,7 +155,7 @@ def test_validation_errors_leave_caller_out_untouched() -> None:
         assert torch.equal(out.view(torch.uint16), before_bits)
 
     bad_fp16_prep = PreparedActivation(
-        format="dense",
+        format="unquantized",
         data=torch.zeros((1, 128), dtype=torch.float16),
         scale=None,
         logical_dtype=torch.float16,
@@ -542,7 +542,7 @@ def test_cpu_inference_mode_and_direct_custom_ops() -> None:
     with torch.enable_grad(), pytest.raises(ValueError, match="scale must be None"):
         call_moe(
             PreparedActivation(
-                format="dense",
+                format="unquantized",
                 data=torch.zeros((1, 64), dtype=torch.float16),
                 scale=torch.ones((1,), dtype=torch.float32, requires_grad=True),
                 logical_dtype=torch.float16,
@@ -1002,7 +1002,7 @@ def test_cpu_trellis_aliasing_and_autograd_guards() -> None:
             group_size=64,
         ),
         PreparedActivation(
-            format="dense",
+            format="unquantized",
             data=torch.zeros((1, 128), dtype=torch.bfloat16),
             scale=None,
             logical_dtype=torch.bfloat16,

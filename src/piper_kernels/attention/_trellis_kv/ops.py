@@ -656,7 +656,7 @@ def trellis_attention_decode(  # noqa: PLR0913
     (strided FP16/BF16/FP32 ``[B, Q, Hq, 1]`` or ``[B, Q, Hq, D]``).
 
     When ``prepare_for`` is given a 2-D output projection weight (``ConvRotInt8Tensor``,
-    ``ConvRotTrellisTensor``, or dense floating-point ``[out_features, Hq * D]`` matching
+    ``ConvRotTrellisTensor``, or unquantized floating-point ``[out_features, Hq * D]`` matching
     ``query.dtype`` and ``query.device``), fuses ConvRot INT8 rotation/quantization directly
     into the Split-KV reduction epilogue and returns a
     :class:`~piper_kernels.ops.PreparedActivation` ready for

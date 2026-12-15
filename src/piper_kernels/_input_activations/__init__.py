@@ -13,7 +13,7 @@ from piper_kernels._validation import validate_finite_float, validate_positive_f
 from .kernels import GELU_TANH_CUBIC_COEFFICIENT, GELU_TANH_SCALE_COEFFICIENT
 
 type InputActivation = Literal["gelu_tanh", "swiglu"]
-type PreparedActivationFormat = Literal["dense", "convrot_int8"]
+type PreparedActivationFormat = Literal["unquantized", "convrot_int8"]
 
 LOGICAL_DTYPE_KINDS: dict[torch.dtype, str] = {
     torch.float16: "fp16",

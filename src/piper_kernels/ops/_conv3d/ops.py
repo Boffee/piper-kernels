@@ -1,4 +1,4 @@
-"""Public ``conv3d`` front door across dense and quantized weights."""
+"""Public ``conv3d`` front door across unquantized and quantized weights."""
 
 from __future__ import annotations
 
@@ -25,9 +25,9 @@ def conv3d(  # noqa: PLR0913
     activation: Literal["silu"] | None = None,
     residual: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Apply a 3-D convolution across dense floating-point or quantized weights.
+    """Apply a 3-D convolution across unquantized floating-point or quantized weights.
 
-    Supports dense 5-D floating-point ``torch.Tensor`` weights (with autograd) and
+    Supports unquantized 5-D floating-point ``torch.Tensor`` weights (with autograd) and
     static-scale 5-D ``ConvRotInt8Tensor`` weights (inference-only on supported
     CUDA/ROCm GPUs, returning ``float16``).
 

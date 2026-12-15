@@ -58,7 +58,7 @@ def test_input_gate_validation_errors() -> None:
     with pytest.raises(ValueError, match="Cannot combine residual, norm_\\*, or input_gate"):
         linear_projections(x, [w], input_gate=g, up_first=True)
 
-    with pytest.raises(TypeError, match="input_gate must be a dense torch\\.Tensor"):
+    with pytest.raises(TypeError, match="input_gate must be an unquantized torch\\.Tensor"):
         prepare_input(x, w, input_gate=0.5)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="input_gate must use float16, bfloat16, float32"):
         prepare_input(x, w, input_gate=torch.randn(2, 4, 64, dtype=torch.float64))

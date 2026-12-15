@@ -40,7 +40,7 @@ from ..engine import (
 from ._harness import (
     HcPrepareInt8Fixture,
     HcPrepareWorkloadSpec,
-    build_dense_stage_harness,
+    build_hc_stage_harness,
     build_int8_stage_harness,
     make_hc_prepare_int8_fixture,
     register_mhc_proj_stage,
@@ -49,18 +49,18 @@ from ._harness import (
 
 _NV = VendorPlugin(("cuda",), nv_tuning, nv_tuning.resolve_arch_tuning, nv_backend.make_backend)
 
-_NV_DENSE_M1_WORKLOADS: tuple[HcPrepareWorkloadSpec, ...] = (
+_NV_M1_WORKLOADS: tuple[HcPrepareWorkloadSpec, ...] = (
     HcPrepareWorkloadSpec(rows=1, num_streams=4, hidden_dim=2048, rank=256, has_inject=True),
     HcPrepareWorkloadSpec(rows=1, num_streams=4, hidden_dim=4096, rank=256, has_inject=True),
     HcPrepareWorkloadSpec(rows=1, num_streams=4, hidden_dim=4096, rank=512, has_inject=True),
 )
 
-_NV_DENSE_M1_SPILL_SPECS: tuple[HcPrepareWorkloadSpec, ...] = (
+_NV_M1_SPILL_SPECS: tuple[HcPrepareWorkloadSpec, ...] = (
     HcPrepareWorkloadSpec(rows=1, num_streams=4, hidden_dim=2048, rank=256, has_inject=True),
     HcPrepareWorkloadSpec(rows=1, num_streams=4, hidden_dim=4096, rank=512, has_inject=True),
 )
 
-_NV_DENSE_TC_WORKLOADS: tuple[HcPrepareWorkloadSpec, ...] = (
+_NV_TC_WORKLOADS: tuple[HcPrepareWorkloadSpec, ...] = (
     HcPrepareWorkloadSpec(rows=4, num_streams=4, hidden_dim=2048, rank=32, has_inject=False),
     HcPrepareWorkloadSpec(rows=16, num_streams=4, hidden_dim=2048, rank=256, has_inject=True),
     HcPrepareWorkloadSpec(rows=16, num_streams=4, hidden_dim=2048, rank=512, has_inject=False),
@@ -72,7 +72,7 @@ _NV_DENSE_TC_WORKLOADS: tuple[HcPrepareWorkloadSpec, ...] = (
     HcPrepareWorkloadSpec(rows=48, num_streams=4, hidden_dim=2048, rank=256, has_inject=True),
 )
 
-_NV_DENSE_TC_SPILL_SPECS: tuple[HcPrepareWorkloadSpec, ...] = (
+_NV_TC_SPILL_SPECS: tuple[HcPrepareWorkloadSpec, ...] = (
     HcPrepareWorkloadSpec(rows=4, num_streams=4, hidden_dim=2048, rank=32, has_inject=False),
     HcPrepareWorkloadSpec(rows=16, num_streams=4, hidden_dim=2048, rank=256, has_inject=True),
     HcPrepareWorkloadSpec(rows=24, num_streams=4, hidden_dim=2048, rank=256, has_inject=True),
@@ -131,34 +131,34 @@ def _build_nv_int8_m1_rules(
     return tuple(nv_tuning.NvidiaInt8M1Rule(max_flat_dim=bound, cfg=cfg) for bound, cfg in runs)
 
 
-def _prepare_nv_dense_m1(
+def _prepare_nv_m1(
     dev: torch.device, target: AcceleratorTarget
-) -> StageHarness[str, nv_tuning.NvidiaDenseM1Config]:
-    return build_dense_stage_harness(
+) -> StageHarness[str, nv_tuning.NvidiaM1Config]:
+    return build_hc_stage_harness(
         dev,
         target,
-        workloads=_NV_DENSE_M1_WORKLOADS,
+        workloads=_NV_M1_WORKLOADS,
         spill_pairs=(
-            (hc_down_m1_kernel, _NV_DENSE_M1_SPILL_SPECS),
-            (hc_up_mix_m1_kernel, _NV_DENSE_M1_SPILL_SPECS),
+            (hc_down_m1_kernel, _NV_M1_SPILL_SPECS),
+            (hc_up_mix_m1_kernel, _NV_M1_SPILL_SPECS),
         ),
-        make_be=_NV.field_backend(target, "dense_m1"),
+        make_be=_NV.field_backend(target, "m1"),
         seed_base=100,
     )
 
 
-def _prepare_nv_dense_tc(
+def _prepare_nv_tc(
     dev: torch.device, target: AcceleratorTarget
-) -> StageHarness[str, nv_tuning.NvidiaDenseTcConfig]:
-    return build_dense_stage_harness(
+) -> StageHarness[str, nv_tuning.NvidiaTcConfig]:
+    return build_hc_stage_harness(
         dev,
         target,
-        workloads=_NV_DENSE_TC_WORKLOADS,
+        workloads=_NV_TC_WORKLOADS,
         spill_pairs=(
-            (hc_down_tc_kernel, _NV_DENSE_TC_SPILL_SPECS),
-            (hc_up_mix_packed_tc_kernel, _NV_DENSE_TC_SPILL_SPECS),
+            (hc_down_tc_kernel, _NV_TC_SPILL_SPECS),
+            (hc_up_mix_packed_tc_kernel, _NV_TC_SPILL_SPECS),
         ),
-        make_be=_NV.field_backend(target, "dense_tc"),
+        make_be=_NV.field_backend(target, "tc"),
         seed_base=200,
     )
 
@@ -236,16 +236,16 @@ def _prepare_nv_use_pdl(dev: torch.device, target: AcceleratorTarget) -> StageHa
     )
 
 
-DENSE_M1 = _NV.register_field_stage(
-    stage_id="hyper_connections.dense_m1",
+M1 = _NV.register_field_stage(
+    stage_id="hyper_connections.m1",
     description=(
-        "Tune NVIDIA 2-kernel dense M=1 hc_prepare Split-K caps, block_k, up_block_h, "
+        "Tune NVIDIA 2-kernel M=1 hc_prepare Split-K caps, block_k, up_block_h, "
         "warps, and pipelining across small and wide rank/hidden workloads."
     ),
-    patch_field="dense_m1",
+    patch_field="m1",
     space=(
         CandidateFamily(
-            nv_tuning.NvidiaDenseM1Config,
+            nv_tuning.NvidiaM1Config,
             axes={
                 ("small_n_split_k", "large_n_split_k"): ((4, 2), (8, 4), (16, 8)),
                 "down_block_k": (256, 512),
@@ -265,19 +265,19 @@ DENSE_M1 = _NV.register_field_stage(
         c.up_num_warps,
         c.up_num_stages,
     ),
-    prepare=_prepare_nv_dense_m1,
+    prepare=_prepare_nv_m1,
 )
 
-DENSE_TC = _NV.register_field_stage(
-    stage_id="hyper_connections.dense_tc",
+TC = _NV.register_field_stage(
+    stage_id="hyper_connections.tc",
     description=(
-        "Tune NVIDIA 2-kernel dense Tensor-Core hc_prepare prefill cutoff, "
+        "Tune NVIDIA 2-kernel Tensor-Core hc_prepare prefill cutoff, "
         "Split-K cap, SM occupancy, small-tile warps, and pipelining."
     ),
-    patch_field="dense_tc",
+    patch_field="tc",
     space=(
         CandidateFamily(
-            nv_tuning.NvidiaDenseTcConfig,
+            nv_tuning.NvidiaTcConfig,
             axes={
                 "max_fused_rows": (16, 32, 64),
                 "max_split_k": (8, 16, 32),
@@ -305,7 +305,7 @@ DENSE_TC = _NV.register_field_stage(
         c.down_num_stages,
         c.up_num_stages,
     ),
-    prepare=_prepare_nv_dense_tc,
+    prepare=_prepare_nv_tc,
 )
 
 INT8_M1 = register_stage(
@@ -404,10 +404,10 @@ USE_PDL = _NV.register_pdl_stage(
 )
 
 __all__ = [
-    "DENSE_M1",
-    "DENSE_TC",
     "INT8_M1",
     "INT8_TC",
+    "M1",
     "MHC_PROJ",
+    "TC",
     "USE_PDL",
 ]

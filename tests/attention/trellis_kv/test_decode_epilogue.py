@@ -183,7 +183,7 @@ def test_trellis_decode_gate_and_prepare_for_meta() -> None:
         mq, mpool, None, mnp, attn_gate=mgate_scalar, prepare_for=mdense_w, return_lse=True
     )
     assert isinstance(prep_d, PreparedActivation)
-    assert prep_d.format == "dense"
+    assert prep_d.format == "unquantized"
     assert prep_d.data.shape == (2, 3, 8 * 256)
     assert prep_d.data.dtype is torch.bfloat16
     assert prep_d.scale is None
@@ -379,16 +379,16 @@ def test_trellis_decode_prepare_for_weight_and_kv_edge_cases() -> None:
         torch.testing.assert_close(prep_st.scale, prep_st_ref.scale, atol=0, rtol=0)
         _assert_convrot_prep_parity(prep_st, prep_st_ref, o_w_static)
 
-        # 2. Dense 2-D prepare_for (zero-copy flatten).
-        prep_dense = trellis_attention_decode(
+        # 2. Unquantized 2-D prepare_for (zero-copy flatten).
+        prep_unquantized = trellis_attention_decode(
             q, pool, pt, block_indices=bi, num_blocks=nb, attn_gate=gate, prepare_for=w_hp
         )
-        assert prep_dense.format == "dense"
+        assert prep_unquantized.format == "unquantized"
         torch.testing.assert_close(
-            prep_dense.data, out_fp.reshape(2, 4, in_features), atol=0, rtol=0
+            prep_unquantized.data, out_fp.reshape(2, 4, in_features), atol=0, rtol=0
         )
         torch.testing.assert_close(
-            linear(prep_dense, w_hp),
+            linear(prep_unquantized, w_hp),
             torch.nn.functional.linear(out_fp.reshape(2, 4, in_features), w_hp),
             atol=0,
             rtol=0,

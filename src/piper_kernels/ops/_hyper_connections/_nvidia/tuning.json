@@ -2,7 +2,7 @@
   "sm80": {
     "provenance": {"source": "manual"},
     "use_pdl": false,
-    "dense_m1": {
+    "m1": {
       "small_n_split_k": 8,
       "large_n_split_k": 4,
       "down_block_k": 256,
@@ -12,7 +12,7 @@
       "up_num_warps": 4,
       "up_num_stages": 2
     },
-    "dense_tc": {
+    "tc": {
       "max_fused_rows": 32,
       "max_split_k": 32,
       "ctas_per_sm": 3,
@@ -94,11 +94,11 @@
   "sm86": {
     "inherits": "sm80",
     "provenance": {"source": "manual"},
-    "dense_m1": {
+    "m1": {
       "small_n_split_k": 4,
       "large_n_split_k": 2
     },
-    "dense_tc": {
+    "tc": {
       "max_split_k": 16
     },
     "int8_tc": {
@@ -113,7 +113,7 @@
     "inherits": "sm80",
     "provenance": {"source": "manual"},
     "use_pdl": true,
-    "dense_tc": {
+    "tc": {
       "default_target_ctas": 512,
       "down_small_warps": 2
     },

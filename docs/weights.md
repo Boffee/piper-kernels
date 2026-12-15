@@ -1,7 +1,7 @@
 # Quantized weights
 
 Piper weight tensors hold packed values and quantization metadata while exposing
-a logical floating-point shape and dtype. Construct them offline from dense
+a logical floating-point shape and dtype. Construct them offline from unquantized
 weights, or wrap checkpoint storage, then use them with `F.linear`, supported
 `F.conv3d` calls, or an inference module. The application owns checkpoint loading,
 calibration, and model quality.
@@ -26,15 +26,15 @@ import torch.nn.functional as F
 from piper_kernels.weights import ConvRotInt8Tensor
 
 device = "cuda"
-dense_weight = torch.randn(128, 256, device=device, dtype=torch.bfloat16)
+weight = torch.randn(128, 256, device=device, dtype=torch.bfloat16)
 x = torch.randn(2, 256, device=device, dtype=torch.bfloat16)
-int8_weight = ConvRotInt8Tensor.from_hp(dense_weight, group_size=64)
+int8_weight = ConvRotInt8Tensor.from_hp(weight, group_size=64)
 
 with torch.inference_mode():
     output = F.linear(x, int8_weight)
 assert output.shape == (2, 128)
 
-# Install the same storage in a module without initializing another dense weight.
+# Install the same storage in a module without initializing another unquantized weight.
 linear_layer = torch.nn.Linear(256, 128, bias=False, device="meta")
 linear_layer.weight = torch.nn.Parameter(int8_weight, requires_grad=False)
 ```
@@ -116,7 +116,7 @@ renormalization and transposed weights raise `NotImplementedError`.
 
 ## Run a feed-forward network (FFN)
 
-`piper_kernels.ops.ffn` runs a unified feed-forward network across dense floating-point
+`piper_kernels.ops.ffn` runs a unified feed-forward network across unquantized floating-point
 weights, `ConvRotInt8Tensor`, and `ConvRotTrellisTensor`, including mixed `gate_up`/`down`
 weight formats on plain local tensors (callers manage sharding and collectives outside
 `ffn`).
@@ -162,7 +162,7 @@ FFN kernels (both eagerly and under `torch.compile(fullgraph=True, dynamic=True)
 CUDA Graphs) with fused residual epilogues; `ConvRotTrellisTensor` and mixed quantized
 pairs run through the GPU prepared-linear path with optional `chunk_rows` chunking
 (raising `ValueError` on CPU or unsupported GPUs before mutating `out` or `residual`).
-Plain dense `torch.Tensor` weights run standard PyTorch `F.linear` on CPU, GPU, or `meta`
+Plain unquantized `torch.Tensor` weights run standard PyTorch `F.linear` on CPU, GPU, or `meta`
 (with full autograd when `out=None`).
 
 ## Run an unquantized or quantized MoE FFN
@@ -173,7 +173,7 @@ single-token (`M = 1`), small-batch, and prefill (`M > 1`) execution across 3-D 
 plain floating-point `torch.Tensor` (FP16/BF16/FP32), 3-D `ConvRotInt8Tensor`, or 3-D
 `ConvRotTrellisTensor`. Both projections must use the same format, logical dtype, device, and
 (when quantized) `group_size`. Each per-slot storage tensor (`qdata`, `scale`, `block_scales`,
-`row_offsets`, or plain dense weights) may be either contiguous or an outer-strided slab view with
+`row_offsets`, or plain unquantized weights) may be either contiguous or an outer-strided slab view with
 contiguous inner dimensions and `stride(0) >= inner_numel` (such as per-field slices over an
 interleaved `[num_slots, record_stride]` 1-DMA offload pool), wrapped zero-copy with
 `from_quantized` or `from_storage`.
@@ -275,7 +275,7 @@ evaluate `(up + up_bias) * (gate * sigmoid(gate_alpha * gate))` after optional
 or non-default `gate_alpha`/`up_bias` with `"gelu_tanh"` raises `ValueError`). `prepare_input` with
 a 3-D weight (`torch.Tensor`, `ConvRotInt8Tensor`, or `ConvRotTrellisTensor`) returns an independent
 `PreparedActivation` snapshot safe to reuse across waves even when accumulating into `out=input`
-(storing an independent contiguous floating-point snapshot with `format="dense"` for plain 3-D
+(storing an independent contiguous floating-point snapshot with `format="unquantized"` for plain 3-D
 floating-point weights and `(int8, float32)` rotated quantized activations with
 `format="convrot_int8"` for both 3-D `ConvRotInt8Tensor` and 3-D `ConvRotTrellisTensor` across
 FP16, BF16, and FP32 inputs). Calling `moe_ffn` without `out` returns a freshly allocated
@@ -324,7 +324,7 @@ are unsupported (FP16 autocast casts eligible FP32 inputs/bias while keeping FP1
 output). Results approximate floating-point convolution.
 
 For asymmetric or causal padding, spatial reflection borders, optional fused
-framewise GroupNorm + SiLU, or fused residual addition across dense floating-point
+framewise GroupNorm + SiLU, or fused residual addition across unquantized floating-point
 or static-scale `ConvRotInt8Tensor` weights, call `piper_kernels.ops.conv3d` directly:
 
 ```python
@@ -350,7 +350,7 @@ output = conv3d(
 Temporal borders always zero-pad; spatial borders use `spatial_padding_mode`
 (`"zeros"` or `"reflect"`, requiring spatial padding strictly smaller than
 `height`/`width`). `ConvRotInt8Tensor` execution retains FP32 input precision
-under autocast and returns FP16 on supported GPUs; dense `torch.Tensor` weights
+under autocast and returns FP16 on supported GPUs; unquantized `torch.Tensor` weights
 run standard PyTorch ops with autograd. Both `F.conv3d` and
 `piper_kernels.ops.conv3d` work under `torch.compile` directly. See the
 [Conv3D implementation](../src/piper_kernels/ops/_conv3d/convrot/int8/kernels.py).
@@ -501,7 +501,7 @@ v = linear(prepared, w_v, b_v)
 q, k, v = linear_projections(x, [(w_q, b_q), (w_k, b_k), (w_v, b_v)])
 ```
 
-- Supported targets for `prepare_input` are dense floating-point 2-D or 3-D `torch.Tensor`,
+- Supported targets for `prepare_input` are unquantized floating-point 2-D or 3-D `torch.Tensor`,
   2-D or 3-D `ConvRotInt8Tensor`, and 2-D or 3-D `ConvRotTrellisTensor`.
 - `prepare_input` (for 2-D linear weights) and `linear_projections` also accept `activation`
   (`None`, `"gelu_tanh"`, or `"swiglu"`), `up_first: bool = False`, and optional SwiGLU parameters
@@ -516,11 +516,11 @@ q, k, v = linear_projections(x, [(w_q, b_q), (w_k, b_k), (w_v, b_v)])
   `collective_timeout_ns`) for single-node tensor parallelism (`prepare_input` also accepts
   `norm_out` to materialize the pre-rotation normalized hidden state for MoE routers or
   Hyper-Connections stream mixing while emitting the rotated INT8 snapshot for projections).
-  `input_gate` accepts strided `float16`/`bfloat16`/`float32` (plus `float64` for FP64 dense
+  `input_gate` accepts strided `float16`/`bfloat16`/`float32` (plus `float64` for FP64 unquantized
   inputs) tensors matching `input`'s leading shape with last dimension `G` dividing `in_features`
   (`K`)—covering elementwise `[..., K]` (e.g., Qwen3.5 / QSA `o_proj` gating) and per-head/group
   scalar broadcast `[..., G]`—applying `x * sigmoid/silu(input_gate)` in FP32 (or FP64 for FP64
-  dense inputs, differentiable on dense 2-D weights) right before encoding, fused into the single
+  unquantized inputs, differentiable on unquantized 2-D weights) right before encoding, fused into the single
   `ConvRot + INT8` preparation pass on GPU for both `ConvRotInt8Tensor` and `ConvRotTrellisTensor`.
   `norm_weight` may be 1-D `[H]` or grouped 2-D `[G, H]`; grouped `[G, H]` weights normalize each
   group independently over `H` and compose with both per-group weights `[out, H]` and flattened
@@ -560,9 +560,9 @@ q, k, v = linear_projections(x, [(w_q, b_q), (w_k, b_k), (w_v, b_v)])
   `down_scale`) without
   materializing the `[..., G * H]` gate buffer on decode and small-batch paths (returning
   `branch_in` or `(branch_in, inject_logits)` when `inject_weight` is provided). Both
-  `down_weight` and `up_weight` may be dense tensors (matching `x.dtype` or `float32`) or both
+  `down_weight` and `up_weight` may be unquantized floating-point tensors (matching `x.dtype` or `float32`) or both
   standard 2-D untransposed `ConvRotInt8Tensor` weights with logical dtype matching `x.dtype`
-  (in quantized mode, `inject_weight` may be `None`, dense, or `ConvRotInt8Tensor`; autograd
+  (in quantized mode, `inject_weight` may be `None`, unquantized, or `ConvRotInt8Tensor`; autograd
   is rejected, and `residual` is inference-only across all modes and never mutated if validation
   or device checks fail). For Manifold-Constrained Hyper-Connections (mHC),
   `piper_kernels.ops.mhc_prepare(x, weight, bias=None, ...)` fuses flat `RMSNorm(G * H)`,
@@ -633,7 +633,7 @@ experts_with_shared = torch.cat([routed_3d, shared_2d.unsqueeze(0)], dim=0)
 - All `cat` / `stack` inputs must share concrete subclass, `ndim`, `device`, logical `dtype`,
   non-`dim=0` shape, quantization metadata (`group_size`, and Trellis `block_size`), and (for 2-D
   `cat`) optional `act_per_tensor_scale` presence and storage (matching `linear_projections`).
-- Non-`dim=0` axes, `out=`, transposed or 5-D weights, and cross-format or mixed dense/quantized
+- Non-`dim=0` axes, `out=`, transposed or 5-D weights, and cross-format or mixed unquantized/quantized
   lists raise `NotImplementedError`; mixed `ndim` lists raise `ValueError`.
 - Both formats support `device="meta"`, standalone `FakeTensorMode`, and `unsqueeze(0)` inside
   `torch.compile`; `ConvRotInt8Tensor` also supports `torch.cat` and `torch.stack` inside
@@ -702,7 +702,7 @@ row/column/slot-slicing, concatenation, layout-alignment, and transcoding bounda
   `ConvRotTrellisTensor`; raising `ValueError` when layouts are incompatible).
 - `weight.empty_active(target_type, device=...)` allocates an uninitialized target
   representation from `meta` or real sources (`target_type=torch.Tensor` denotes
-  contiguous dense in the logical dtype), and `weight.transcode_into(target)` refills
+  contiguous unquantized in the logical dtype), and `weight.transcode_into(target)` refills
   compatible same-device GPU target storage in place on the active stream while
   retaining no references to source scratch (`ConvRotTrellisTensor → ConvRotInt8Tensor`).
 

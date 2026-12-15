@@ -321,7 +321,7 @@ Pool and operator contract:
   or `[batch, seq_q, q_heads, head_dim]` elementwise, matching `projected_attention`)
   multiplies each head output by `sigmoid(attn_gate)` in FP32 after sinks directly inside
   the Split-KV reduction kernel. Passing `prepare_for=o_proj.weight` (a 2-D
-  `ConvRotInt8Tensor`, `ConvRotTrellisTensor`, or dense floating-point `[out_features,
+  `ConvRotInt8Tensor`, `ConvRotTrellisTensor`, or unquantized floating-point `[out_features,
   q_heads * head_dim]` weight matching `query.dtype` and `query.device`) fuses ConvRot INT8
   rotation and quantization (`group_size` in `{16, 64, 256}`, dynamic or static
   `act_per_tensor_scale`, with zero-LDS 1-CTA/token warp32 fusion for `q_heads * head_dim
@@ -557,7 +557,7 @@ import torch
 from piper_kernels.attention import SparsePiperAttention, projected_attention
 from piper_kernels.ops import prepare_input
 
-# Dense or cross-attention with ConvRotInt8Tensor / ConvRotTrellisTensor / dense weights:
+# Dense or cross-attention with ConvRotInt8Tensor / ConvRotTrellisTensor / unquantized weights:
 prep = prepare_input(hidden, q_weight, norm_weight=attn_norm_weight, norm_eps=1e-5)
 projected_attention(
     prep,  # reuse fused norm+rotation PreparedActivation snapshot directly
@@ -608,15 +608,15 @@ Key contracts:
 - **Explicit dense backend (`attention`):** Selects dense attention explicitly via
   `attention: ProjectedAttentionBackend = "piper"` (exported from
   `piper_kernels.attention`):
-  - `attention="piper"` (default): runs quantized `piper_attention` across dense,
+  - `attention="piper"` (default): runs quantized `piper_attention` across unquantized,
     quantized, and mixed weights (FP16/BF16, `head_dim` 64 or 128, inference-only,
     supported NVIDIA (`sm80`/`sm86`/`sm89`/`sm120`/`sm121`) or AMD RDNA4 GPU; `meta` and CUDA `FakeTensorMode`
     tracing remain supported; CPU and unsupported GPUs/dtypes/head dims raise `ValueError`
     before mutating `out`).
-  - `attention="sdpa"`: runs floating-point PyTorch SDPA across dense, quantized, or mixed
-    weights (CPU or GPU for dense weights; FP16/BF16/FP32/FP64; arbitrary `head_dim`).
+  - `attention="sdpa"`: runs floating-point PyTorch SDPA across unquantized, quantized, or mixed
+    weights (CPU or GPU for unquantized weights; FP16/BF16/FP32/FP64; arbitrary `head_dim`).
     Bypasses the fused ConvRot INT8 attention path and cannot be combined with `sparse`.
-- **Weight formats & autograd:** Accepts dense floating-point `torch.Tensor` weights (with
+- **Weight formats & autograd:** Accepts unquantized floating-point `torch.Tensor` weights (with
   autograd when `attention="sdpa"`, `sparse=None`, and `out=None`), `ConvRotInt8Tensor`,
   and `ConvRotTrellisTensor`, including mixed combinations. `attention="piper"`,
   quantized or sparse calls, and `out != None` are inference-only (`RuntimeError` under

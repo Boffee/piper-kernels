@@ -52,10 +52,10 @@ def _plan_int8_tc(
     return backend.plan_int8_tc(target, inputs, num_sms=num_sms)
 
 
-def _dense_tc_max_fused_rows(device: str) -> int:
+def _tc_max_fused_rows(device: str) -> int:
     target = AcceleratorTarget.from_device(torch.device(device))
     backend = amd_backend.BACKEND if target.is_amd_hip else nv_backend.BACKEND
-    return backend.plan_dense_tc(
+    return backend.plan_tc(
         target,
         HcPrepareInputs(num_streams=4, hidden_dim=512, rank=128, n_down=132, total_rows=4),
         num_sms=32,
@@ -690,7 +690,7 @@ def test_hc_prepare_parity_and_launch_paths(
             activation=activation,  # type: ignore[arg-type]
         )
 
-    max_fused_rows = _dense_tc_max_fused_rows(device)
+    max_fused_rows = _tc_max_fused_rows(device)
     if rows == 1:
         assert launches == ["hc_down_m1_kernel", "hc_up_mix_m1_kernel"]
     elif dtype in (torch.float16, torch.bfloat16) and rows <= max_fused_rows:
@@ -757,7 +757,7 @@ def test_hc_prepare_strided_mixed_dtype_and_nd_shapes(device: str) -> None:
 def test_hc_prepare_fp16_large_bottleneck_no_overflow(device: str) -> None:
     """Verify FP16 bottleneck values above 65,504 stay finite across M=1, TC, and BLAS prefill."""
     # Exact single-rank overflow case across M=1 (GEMV), M=2 (TC), and M=128 (BLAS prefill).
-    max_fused_rows = _dense_tc_max_fused_rows(device)
+    max_fused_rows = _tc_max_fused_rows(device)
     for rows in (1, 2, 128):
         x = torch.ones((rows, 1, 128), device=device, dtype=torch.float16)
         w_down = torch.full((1, 128), 1000.0, device=device, dtype=torch.float16)
@@ -843,7 +843,7 @@ def test_hc_prepare_ignores_ambient_autocast(device: str) -> None:
         b_inj = torch.randn(num_streams, device=device, dtype=input_dtype) * 0.05
         rtol, atol = standard_dtype_tolerance(input_dtype)
 
-        max_fused_rows = _dense_tc_max_fused_rows(device)
+        max_fused_rows = _tc_max_fused_rows(device)
         for rows in (1, 4, 128):
             x = torch.randn(rows, num_streams, hidden_dim, device=device, dtype=input_dtype)
             with torch.inference_mode(), torch.autocast("cuda", dtype=autocast_dtype):
@@ -885,7 +885,7 @@ def test_hc_prepare_ignores_ambient_autocast(device: str) -> None:
 def test_hc_prepare_bf16_fp32_bias_precision(device: str) -> None:
     """Verify FP32 down/up/inject biases preserve FP32 precision across M=1, TC, and prefill."""
     # 1. FP32 down_bias cancellation (256.5 rounds to 256.0 if cast to BF16 before addition).
-    max_fused_rows = _dense_tc_max_fused_rows(device)
+    max_fused_rows = _tc_max_fused_rows(device)
     for shape in ((1, 1, 128), (4, 1, 128), (128, 1, 128), (2, 64, 1, 128)):
         x = torch.ones(shape, device=device, dtype=torch.bfloat16)
         w_down = torch.full((1, 128), -2.0, device=device, dtype=torch.bfloat16)
@@ -1745,7 +1745,7 @@ def test_hc_prepare_convrot_int8_validation_and_empty_cpu() -> None:
         hc_prepare(cx, cwd_q, cwu_dense)
     with pytest.raises(ValueError, match="requires both down_weight and up_weight"):
         hc_prepare(cx, cwd_dense, cwu_q)
-    with pytest.raises(ValueError, match="requires dense inject_weight"):
+    with pytest.raises(ValueError, match="requires unquantized inject_weight"):
         hc_prepare(cx, cwd_dense, cwu_dense, inject_weight=cwi_q)
     with pytest.raises(NotImplementedError, match="transposed"):
         hc_prepare(cx, cwu_q.T, cwu_q)
@@ -1753,7 +1753,9 @@ def test_hc_prepare_convrot_int8_validation_and_empty_cpu() -> None:
         hc_prepare(cx, cwd_q, cwd_q.T)
     with pytest.raises(ValueError, match="requires both down_weight and up_weight"):
         hc_prepare(cx, c_trellis, cwu_q)
-    with pytest.raises(ValueError, match="inject_weight must be a dense tensor or ConvRotInt8"):
+    with pytest.raises(
+        ValueError, match="inject_weight must be an unquantized tensor or ConvRotInt8"
+    ):
         hc_prepare(cx, cwd_q, cwu_q, inject_weight=c_trellis)
     with pytest.raises(ValueError, match="down_weight shape"):
         hc_prepare(cx, bad_wd, cwu_q)

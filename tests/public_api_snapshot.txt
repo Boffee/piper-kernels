@@ -186,7 +186,7 @@ class PreparedActivation:
   field leading_shape: tuple[int | torch.SymInt, ...]
   field logical_dtype: torch.dtype
   field scale: torch.Tensor | None
-type PreparedActivationFormat = Literal['dense', 'convrot_int8']
+type PreparedActivationFormat = Literal['unquantized', 'convrot_int8']
 type ResidualScaleMode = Literal['identity', 'hc_sigmoid']
 type SpatialPaddingMode = Literal['zeros', 'reflect']
 def causal_conv1d(input: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None = None, *, dilation: int = 1, activation: Literal['silu'] | None = None, conv_state: torch.Tensor | None = None, conv_state_pos: torch.Tensor | None = None, state_indices: torch.Tensor | None = None, commit: bool = True) -> torch.Tensor

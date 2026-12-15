@@ -50,9 +50,9 @@ def _resolve_inject_mode(
     down_weight: ConvRotInt8Tensor,
     inject_weight: torch.Tensor | None,
     *,
-    allow_fp32_dense: bool,
+    allow_fp32_unquantized: bool,
 ) -> tuple[int, bool]:
-    """Return ``(inject_mode, external_inj)``: 0=none, 1=dense fused, 2=ConvRot INT8 fused."""
+    """Return ``(inject_mode, external_inj)``: 0=none, 1=unquantized fused, 2=ConvRot INT8 fused."""
     if inject_weight is None:
         return 0, False
     if isinstance(inject_weight, ConvRotInt8Tensor):
@@ -61,10 +61,10 @@ def _resolve_inject_mode(
         ):
             return 2, False
         return 0, True
-    dense_dtype_ok = allow_fp32_dense or (
+    unquantized_dtype_ok = allow_fp32_unquantized or (
         x.dtype in (torch.float16, torch.bfloat16) and inject_weight.dtype is x.dtype
     )
-    if dense_dtype_ok and inject_weight.stride(1) == 1:
+    if unquantized_dtype_ok and inject_weight.stride(1) == 1:
         return 1, False
     return 0, True
 
@@ -389,7 +389,7 @@ def _launch_int8_m1(  # noqa: PLR0913
         up_act_scale=up_act_scale,
         down_bias=down_bias,
         up_bias=up_bias,
-        inject_dense_weight=inject_weight if inject_mode == 1 else None,
+        inject_unquantized_weight=inject_weight if inject_mode == 1 else None,
         inject_qdata=None if q_inj is None else q_inj.qdata,
         inject_scale=None if q_inj is None else q_inj.scale.view(-1),
         inject_bias=inject_bias,
@@ -721,7 +721,7 @@ def run_hc_prepare_int8(  # noqa: PLR0913
     num_streams, hidden_dim = int(stream_source.shape[-2]), int(stream_source.shape[-1])
     rank = int(down_weight.shape[0])
     inject_mode, external_inj = _resolve_inject_mode(
-        stream_source, down_weight, inject_weight, allow_fp32_dense=False
+        stream_source, down_weight, inject_weight, allow_fp32_unquantized=False
     )
     has_fused_inj = inject_mode != 0
     n_down = rank + (num_streams if has_fused_inj else 0)
@@ -754,7 +754,7 @@ def run_hc_prepare_int8(  # noqa: PLR0913
     )
     if is_static_m1 and not prefer_fused_prologue_m1:
         m1_inject_mode, m1_external_inj = _resolve_inject_mode(
-            stream_source, down_weight, inject_weight, allow_fp32_dense=True
+            stream_source, down_weight, inject_weight, allow_fp32_unquantized=True
         )
         m1_n_down = rank + (num_streams if m1_inject_mode != 0 else 0)
         m1_plan = backend.plan_int8_m1(

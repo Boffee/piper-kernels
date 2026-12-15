@@ -70,8 +70,8 @@ def launch_int8_m1(
             down_q_u32,
             operands.down_scale,
             operands.down_act_scale,
-            operands.inject_dense_weight
-            if operands.inject_dense_weight is not None
+            operands.inject_unquantized_weight
+            if operands.inject_unquantized_weight is not None
             else operands.x_flat,
             inj_q_u32,
             inj_s,

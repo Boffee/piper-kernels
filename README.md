@@ -64,7 +64,7 @@ support is retained for weight storage/offload (`ConvRotInt8Tensor.from_hp`,
 `from_quantized`, `from_storage`, `as_storage`, `dequantize`, sharding,
 row-slice planning, pinning), `TrellisKVPagePool` / `trellis_kv_storage_specs`
 and `SlotCache` / `slot_cache_storage_specs` host staging, `merge_attention_lse`, `sparse_piper_coarse_residual`, row-only
-quantized `F.embedding` lookups (including `mmap` host tables), plain dense
+quantized `F.embedding` lookups (including `mmap` host tables), plain unquantized
 `torch.Tensor` linear/FFN/Conv3D calls, and `meta`/`FakeTensorMode` tracing.
 
 ## Quick start
