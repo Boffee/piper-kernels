@@ -81,7 +81,7 @@ class AmdHyperConnectionsBackend:
         *,
         num_sms: int = 0,
     ) -> HcPrepareTcPlan:
-        """Resolve AMD RDNA4 3-kernel dense WMMA ``hc_prepare`` launch plan."""
+        """Resolve AMD RDNA4 2-kernel BF16 / 3-kernel FP16 dense WMMA ``hc_prepare`` launch plan."""
         cfg = self._resolve_arch(target).dense_tc
         flat_dim = inputs.num_streams * inputs.hidden_dim
         block_m = 32 if (inputs.total_rows is not None and inputs.total_rows > 16) else 16

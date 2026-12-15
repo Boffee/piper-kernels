@@ -99,7 +99,7 @@ class NvidiaHyperConnectionsBackend:
         *,
         num_sms: int = 0,
     ) -> HcPrepareTcPlan:
-        """Resolve NVIDIA 3-kernel dense Tensor-Core ``hc_prepare`` launch plan."""
+        """Resolve NVIDIA 2-kernel BF16 / 3-kernel FP16 TC ``hc_prepare`` launch plan."""
         cfg = self._resolve_arch(target).dense_tc
         flat_dim = inputs.num_streams * inputs.hidden_dim
         block_m = 32 if (inputs.total_rows is not None and inputs.total_rows > 16) else 16

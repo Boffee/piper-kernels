@@ -13,7 +13,11 @@ import torch.nn.functional as F  # noqa: N812
 import triton
 
 from piper_kernels._rms_norm import collapse_2d_row_stride
-from piper_kernels._triton.runtime import device_context, supports_device
+from piper_kernels._triton.runtime import (
+    acquire_last_cta_counters,
+    device_context,
+    supports_device,
+)
 from piper_kernels._triton.targets import AcceleratorTarget, device_sm_count
 from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
 
@@ -25,6 +29,7 @@ from .contracts import (
     MHC_COMBINE_MAX_STREAMS,
     MHC_RMS_PROJ_MAX_STREAMS,
     HcPrepareInputs,
+    HcPrepareTcPlan,
     HyperConnectionsBackend,
     MhcRmsProjInputs,
 )
@@ -276,6 +281,152 @@ def _hc_prepare_blas_prefill(
         return branch_in, inject_logits
 
 
+def _launch_hc_prepare_tc(  # noqa: PLR0913
+    x: torch.Tensor,
+    down_weight: torch.Tensor,
+    up_weight: torch.Tensor,
+    *,
+    w_inj_arg: torch.Tensor,
+    sw_inj_row: int,
+    down_b_arg: torch.Tensor,
+    up_b_arg: torch.Tensor,
+    inj_b_arg: torch.Tensor,
+    has_down_bias: bool,
+    has_up_bias: bool,
+    has_inj: bool,
+    has_inj_bias: bool,
+    use_silu: bool,
+    down_scale_val: float,
+    leading_shape: torch.Size,
+    total_rows: int | torch.SymInt,
+    num_streams: int,
+    hidden_dim: int,
+    rank: int,
+    flat_dim: int,
+    n_down: int,
+    sx_row: int | torch.SymInt,
+    block_g: int,
+    target: AcceleratorTarget,
+    plan_tc: HcPrepareTcPlan,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """Launch small-batch / MTP Tensor-Core/WMMA ``hc_prepare`` (2-kernel BF16, 3-kernel FP16)."""
+    device = x.device
+    # PyTorch's TTIR mutation analyzer cannot analyze the non-pure inline asm (s_wait_storecnt)
+    # emitted by arrive_last_cta on AMD HIP, falling back to marking every input tensor mutated.
+    # Keep AMD torch.compile on the 3-kernel path when split_k > 1 (same launch count as a
+    # compile-time counter memset, with exact TTIR write-set tracking and zero weight clones).
+    hip_compile_splitk = target.is_amd_hip and torch.compiler.is_compiling() and plan_tc.split_k > 1
+    fuse_reduce = (x.dtype is not torch.float16) and (not hip_compile_splitk)
+    has_h_scale = not fuse_reduce
+    use_fused_splitk = fuse_reduce and plan_tc.split_k > 1
+    needs_partials = has_h_scale or use_fused_splitk
+
+    h_act = torch.empty((total_rows, rank), dtype=x.dtype, device=device)
+    partials = (
+        torch.empty((plan_tc.split_k, total_rows, n_down), dtype=torch.float32, device=device)
+        if needs_partials
+        else h_act
+    )
+    h_scale = (
+        torch.empty((total_rows,), dtype=torch.float32, device=device) if has_h_scale else h_act
+    )
+    branch_in = torch.empty((*leading_shape, hidden_dim), dtype=x.dtype, device=device)
+    inject_out = (
+        torch.empty((*leading_shape, num_streams), dtype=x.dtype, device=device)
+        if has_inj
+        else branch_in
+    )
+
+    n_tiles = triton.cdiv(n_down, plan_tc.down_block_n)
+    m_tiles = triton.cdiv(total_rows, plan_tc.block_m)
+    grid_down = (n_tiles, m_tiles, plan_tc.split_k)
+    grid_up = (triton.cdiv(hidden_dim, plan_tc.up_block_h), m_tiles)
+
+    with device_context(device):
+        done_cnt = (
+            acquire_last_cta_counters(device, m_tiles * n_tiles) if use_fused_splitk else partials
+        )
+        hc_down_tc_kernel[grid_down](
+            x,
+            down_weight,
+            w_inj_arg,
+            partials,
+            done_cnt,
+            down_b_arg,
+            inj_b_arg,
+            h_act,
+            inject_out,
+            total_rows,
+            rank,
+            num_streams,
+            flat_dim,
+            n_down,
+            sx_row,
+            down_weight.stride(0),
+            sw_inj_row,
+            down_scale_val,
+            use_silu=use_silu,
+            has_down_bias=has_down_bias,
+            has_inj=has_inj,
+            has_inj_bias=has_inj_bias,
+            fuse_reduce=fuse_reduce,
+            split_k=plan_tc.split_k,
+            block_m=plan_tc.block_m,
+            block_n=plan_tc.down_block_n,
+            block_k=plan_tc.down_block_k,
+            accelerator_backend=target.backend,
+            num_warps=plan_tc.down_num_warps,
+            num_stages=plan_tc.down_num_stages,
+        )
+        if has_h_scale:
+            hc_reduce_act_kernel[(total_rows,)](
+                partials,
+                down_b_arg,
+                inj_b_arg,
+                h_act,
+                h_scale,
+                inject_out,
+                total_rows,
+                rank,
+                num_streams,
+                n_down,
+                down_scale_val,
+                use_silu=use_silu,
+                has_down_bias=has_down_bias,
+                has_inj=has_inj,
+                has_inj_bias=has_inj_bias,
+                r_fits=rank <= plan_tc.reduce_block_n,
+                block_g=max(2, block_g),
+                split_k=plan_tc.split_k,
+                block_n=plan_tc.reduce_block_n,
+                num_warps=plan_tc.reduce_num_warps,
+            )
+        hc_up_mix_packed_tc_kernel[grid_up](
+            h_act,
+            h_scale,
+            up_weight,
+            x,
+            up_b_arg,
+            branch_in,
+            total_rows,
+            rank,
+            hidden_dim,
+            sx_row,
+            up_weight.stride(0),
+            num_streams=num_streams,
+            block_g=block_g,
+            has_h_scale=has_h_scale,
+            has_up_bias=has_up_bias,
+            r_fits=rank <= plan_tc.up_block_r,
+            block_m=plan_tc.block_m,
+            block_h=plan_tc.up_block_h,
+            block_r=plan_tc.up_block_r,
+            num_warps=plan_tc.up_num_warps,
+            num_stages=plan_tc.up_num_stages,
+        )
+    return (branch_in, inject_out) if has_inj else branch_in
+
+
 def hc_prepare_triton(  # noqa: PLR0913
     x: torch.Tensor,
     down_weight: torch.Tensor,
@@ -403,103 +554,34 @@ def hc_prepare_triton(  # noqa: PLR0913
             gate_mix_fn=gate_mix_fn,
         )
 
-    # 3. Small-batch / MTP / dynamic torch.compile: 3-kernel packed Tensor-Core/WMMA path.
-    has_h_scale = x.dtype is torch.float16
-    partials = torch.empty(
-        (plan_tc.split_k, total_rows, n_down), dtype=torch.float32, device=device
+    # 3. Small-batch / MTP / dynamic torch.compile: 2-kernel BF16 / 3-kernel FP16 TC/WMMA path.
+    return _launch_hc_prepare_tc(
+        x,
+        down_weight,
+        up_weight,
+        w_inj_arg=w_inj_arg,
+        sw_inj_row=sw_inj_row,
+        down_b_arg=down_b_arg,
+        up_b_arg=up_b_arg,
+        inj_b_arg=inj_b_arg,
+        has_down_bias=down_bias is not None,
+        has_up_bias=up_bias is not None,
+        has_inj=has_inj,
+        has_inj_bias=inject_bias is not None,
+        use_silu=use_silu,
+        down_scale_val=down_scale_val,
+        leading_shape=leading_shape,
+        total_rows=total_rows,
+        num_streams=num_streams,
+        hidden_dim=hidden_dim,
+        rank=rank,
+        flat_dim=flat_dim,
+        n_down=n_down,
+        sx_row=sx_row,
+        block_g=block_g,
+        target=target,
+        plan_tc=plan_tc,
     )
-    h_act = torch.empty((total_rows, rank), dtype=x.dtype, device=device)
-    h_scale = (
-        torch.empty((total_rows,), dtype=torch.float32, device=device) if has_h_scale else partials
-    )
-    branch_in = torch.empty((*leading_shape, hidden_dim), dtype=x.dtype, device=device)
-    inject_out = (
-        torch.empty((*leading_shape, num_streams), dtype=x.dtype, device=device)
-        if has_inj
-        else branch_in
-    )
-
-    grid_down = (
-        triton.cdiv(n_down, plan_tc.down_block_n),
-        triton.cdiv(total_rows, plan_tc.block_m),
-        plan_tc.split_k,
-    )
-    grid_red = (
-        (total_rows,) if has_h_scale else (total_rows, triton.cdiv(n_down, plan_tc.reduce_block_n))
-    )
-    grid_up = (
-        triton.cdiv(hidden_dim, plan_tc.up_block_h),
-        triton.cdiv(total_rows, plan_tc.block_m),
-    )
-
-    with device_context(device):
-        hc_down_tc_kernel[grid_down](
-            x,
-            down_weight,
-            w_inj_arg,
-            partials,
-            total_rows,
-            rank,
-            flat_dim,
-            n_down,
-            sx_row,
-            down_weight.stride(0),
-            sw_inj_row,
-            has_inj=has_inj,
-            split_k=plan_tc.split_k,
-            block_m=plan_tc.block_m,
-            block_n=plan_tc.down_block_n,
-            block_k=plan_tc.down_block_k,
-            num_warps=plan_tc.down_num_warps,
-            num_stages=plan_tc.down_num_stages,
-        )
-        hc_reduce_act_kernel[grid_red](
-            partials,
-            down_b_arg,
-            inj_b_arg,
-            h_act,
-            h_scale,
-            inject_out,
-            total_rows,
-            rank,
-            num_streams,
-            n_down,
-            down_scale_val,
-            use_silu=use_silu,
-            has_down_bias=down_bias is not None,
-            has_inj=has_inj,
-            has_inj_bias=inject_bias is not None,
-            has_h_scale=has_h_scale,
-            r_fits=(rank <= plan_tc.reduce_block_n) if has_h_scale else True,
-            block_g=max(2, block_g) if has_h_scale else 2,
-            split_k=plan_tc.split_k,
-            block_n=plan_tc.reduce_block_n,
-            num_warps=plan_tc.reduce_num_warps,
-        )
-        hc_up_mix_packed_tc_kernel[grid_up](
-            h_act,
-            h_scale,
-            up_weight,
-            x,
-            up_b_arg,
-            branch_in,
-            total_rows,
-            rank,
-            hidden_dim,
-            sx_row,
-            up_weight.stride(0),
-            num_streams=num_streams,
-            block_g=block_g,
-            has_h_scale=has_h_scale,
-            has_up_bias=up_bias is not None,
-            r_fits=rank <= plan_tc.up_block_r,
-            block_m=plan_tc.block_m,
-            block_h=plan_tc.up_block_h,
-            block_r=plan_tc.up_block_r,
-            num_warps=plan_tc.up_num_warps,
-            num_stages=plan_tc.up_num_stages,
-        )
-    return (branch_in, inject_out) if has_inj else branch_in
 
 
 def hc_prepare_int8_triton(  # noqa: PLR0913
