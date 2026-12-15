@@ -93,6 +93,36 @@ def _load_tile_lane_i32(
 
 
 @gluon.jit
+def _load_tile_lanes(
+    tile_pair_ids_ptr,
+    pair_base,
+    p0,
+    m0,
+    top_k,
+    per_expert_input: gl.constexpr,
+    block_m: gl.constexpr,
+    as_i32: gl.constexpr = True,
+):
+    """Load ``block_m`` batched tile lanes as ``(pairs, valids, m_ids)`` tuples."""
+    ps = (p0,)
+    vs = (True,)
+    ms = (m0,)
+    for lane in gl.static_range(1, block_m):
+        if as_i32:
+            pi, vi, mi = _load_tile_lane_i32(
+                tile_pair_ids_ptr, pair_base, lane, m0, top_k, per_expert_input, True
+            )
+        else:
+            pi, vi, mi = _load_tile_lane(
+                tile_pair_ids_ptr, pair_base, lane, m0, top_k, per_expert_input, True
+            )
+        ps += (pi,)
+        vs += (vi,)
+        ms += (mi,)
+    return ps, vs, ms
+
+
+@gluon.jit
 def _gluon_reduce_splitk_rows(
     partial_ptr,
     x_scale_ptr,

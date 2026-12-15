@@ -61,6 +61,7 @@ from .tuning import (
 )
 
 _FUSED_UP_SWIGLU_SUPPORTED_BPR = (4, 8, 12, 16)
+_TRELLIS_GEMV_WIDE_BLOCK_M = 8
 _DEFAULT_EPILOGUE = EpiloguePlan(2, 2)
 
 type _AmdDecodeSpecs = tuple[
@@ -129,15 +130,14 @@ def _select_trellis_gemv_launch(
         block_size=block_size,
         blocks_per_row=in_features // block_size,
     )
-    bm = (
-        1
-        if not batched
-        else (
-            TRELLIS_GEMV_SPARSE_BLOCK_M
-            if chunk_rows <= TRELLIS_GEMV_SPARSE_BLOCK_M
-            else TRELLIS_GEMV_BATCH_BLOCK_M
-        )
-    )
+    if not batched:
+        bm = 1
+    elif chunk_rows <= TRELLIS_GEMV_SPARSE_BLOCK_M:
+        bm = TRELLIS_GEMV_SPARSE_BLOCK_M
+    elif chunk_rows <= TRELLIS_GEMV_BATCH_BLOCK_M:
+        bm = TRELLIS_GEMV_BATCH_BLOCK_M
+    else:
+        bm = _TRELLIS_GEMV_WIDE_BLOCK_M
     return AmdTrellisGemvLaunch(
         block_m=bm,
         block_n=cfg.num_warps * cfg.rows_per_warp,

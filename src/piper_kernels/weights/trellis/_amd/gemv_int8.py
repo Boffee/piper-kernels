@@ -179,149 +179,6 @@ def gluon_decode_row_groups(
 
 
 @gluon.jit
-def _accum_m(
-    pa,
-    pb,
-    x0a,
-    x0b,
-    x1a,
-    x1b,
-    x2a,
-    x2b,
-    x3a,
-    x3b,
-    x4a,
-    x4b,
-    x5a,
-    x5b,
-    x6a,
-    x6b,
-    x7a,
-    x7b,
-    a0,
-    a1,
-    a2,
-    a3,
-    a4,
-    a5,
-    a6,
-    a7,
-    block_m: gl.constexpr,
-    two_groups: gl.constexpr,
-):
-    a0 = gluon_dot4_i32_i8(pa, x0a, a0)
-    if two_groups:
-        a0 = gluon_dot4_i32_i8(pb, x0b, a0)
-    if block_m >= 2:
-        a1 = gluon_dot4_i32_i8(pa, x1a, a1)
-        if two_groups:
-            a1 = gluon_dot4_i32_i8(pb, x1b, a1)
-    if block_m >= 3:
-        a2 = gluon_dot4_i32_i8(pa, x2a, a2)
-        if two_groups:
-            a2 = gluon_dot4_i32_i8(pb, x2b, a2)
-    if block_m >= 4:
-        a3 = gluon_dot4_i32_i8(pa, x3a, a3)
-        if two_groups:
-            a3 = gluon_dot4_i32_i8(pb, x3b, a3)
-    if block_m >= 5:
-        a4 = gluon_dot4_i32_i8(pa, x4a, a4)
-        if two_groups:
-            a4 = gluon_dot4_i32_i8(pb, x4b, a4)
-    if block_m >= 6:
-        a5 = gluon_dot4_i32_i8(pa, x5a, a5)
-        if two_groups:
-            a5 = gluon_dot4_i32_i8(pb, x5b, a5)
-    if block_m >= 7:
-        a6 = gluon_dot4_i32_i8(pa, x6a, a6)
-        if two_groups:
-            a6 = gluon_dot4_i32_i8(pb, x6b, a6)
-    if block_m >= 8:
-        a7 = gluon_dot4_i32_i8(pa, x7a, a7)
-        if two_groups:
-            a7 = gluon_dot4_i32_i8(pb, x7b, a7)
-    return a0, a1, a2, a3, a4, a5, a6, a7
-
-
-@gluon.jit
-def _load_x_all(
-    xq_u32_ptr,
-    m0,
-    m1,
-    m2,
-    m3,
-    m4,
-    m5,
-    m6,
-    m7,
-    b,
-    k_u32,
-    t,
-    num_groups: gl.constexpr,
-    two_groups: gl.constexpr,
-    exact_full: gl.constexpr,
-    block_m: gl.constexpr,
-    nw: gl.constexpr = 1,
-):
-    """Load packed 4xINT8 activation words for up to ``block_m`` rows at K-block ``b``."""
-    b64 = b.to(gl.int64)
-    x0a, x0b = _load_x_row(xq_u32_ptr, m0, b64, k_u32, t, num_groups, two_groups, exact_full, nw)
-    x1a, x1b = (
-        _load_x_row(xq_u32_ptr, m1, b64, k_u32, t, num_groups, two_groups, exact_full, nw)
-        if block_m >= 2
-        else (x0a, x0b)
-    )
-    x2a, x2b = (
-        _load_x_row(xq_u32_ptr, m2, b64, k_u32, t, num_groups, two_groups, exact_full, nw)
-        if block_m >= 3
-        else (x0a, x0b)
-    )
-    x3a, x3b = (
-        _load_x_row(xq_u32_ptr, m3, b64, k_u32, t, num_groups, two_groups, exact_full, nw)
-        if block_m >= 4
-        else (x0a, x0b)
-    )
-    x4a, x4b = (
-        _load_x_row(xq_u32_ptr, m4, b64, k_u32, t, num_groups, two_groups, exact_full, nw)
-        if block_m >= 5
-        else (x0a, x0b)
-    )
-    x5a, x5b = (
-        _load_x_row(xq_u32_ptr, m5, b64, k_u32, t, num_groups, two_groups, exact_full, nw)
-        if block_m >= 6
-        else (x0a, x0b)
-    )
-    x6a, x6b = (
-        _load_x_row(xq_u32_ptr, m6, b64, k_u32, t, num_groups, two_groups, exact_full, nw)
-        if block_m >= 7
-        else (x0a, x0b)
-    )
-    x7a, x7b = (
-        _load_x_row(xq_u32_ptr, m7, b64, k_u32, t, num_groups, two_groups, exact_full, nw)
-        if block_m >= 8
-        else (x0a, x0b)
-    )
-    return (
-        x0a,
-        x0b,
-        x1a,
-        x1b,
-        x2a,
-        x2b,
-        x3a,
-        x3b,
-        x4a,
-        x4b,
-        x5a,
-        x5b,
-        x6a,
-        x6b,
-        x7a,
-        x7b,
-    )
-
-
-@gluon.jit
 def _accum_one_m(
     xq_u32_ptr,
     m_i,
@@ -350,21 +207,8 @@ def _decode_and_accum_step(
     wo0,
     sc0,
     xq_u32_ptr,
-    m0,
-    m1,
-    m2,
-    m3,
-    m4,
-    m5,
-    m6,
-    m7,
-    v1,
-    v2,
-    v3,
-    v4,
-    v5,
-    v6,
-    v7,
+    ms,
+    vs,
     b,
     k_u32,
     t,
@@ -380,14 +224,7 @@ def _decode_and_accum_step(
     odd_b,
     r0_b,
     d1_b,
-    a0_0,
-    a0_1,
-    a0_2,
-    a0_3,
-    a0_4,
-    a0_5,
-    a0_6,
-    a0_7,
+    accs,
     num_groups: gl.constexpr,
     two_groups: gl.constexpr,
     exact_full: gl.constexpr,
@@ -397,11 +234,11 @@ def _decode_and_accum_step(
     win64: gl.constexpr = False,
     nw: gl.constexpr = 1,
 ):
-    """Decode one K-block and accumulate into up to ``block_m`` lanes (prefix-sparse when set)."""
+    """Decode one K-block and accumulate into ``block_m`` lanes (sparse-gated when set)."""
+    b64 = b.to(gl.int64)
     if sparse_m:
-        b64 = b.to(gl.int64)
         x0a, x0b = _load_x_row(
-            xq_u32_ptr, m0, b64, k_u32, t, num_groups, two_groups, exact_full, nw
+            xq_u32_ptr, ms[0], b64, k_u32, t, num_groups, two_groups, exact_full, nw
         )
         p0a, p0b = gluon_decode_row_groups(
             we0, wo0, sc0,
@@ -409,72 +246,41 @@ def _decode_and_accum_step(
             le_b, lo_b, odd_b, r0_b, d1_b,
             two_groups, w128, win64,
         )  # fmt: skip
-        a0_0 = gluon_dot4_i32_i8(p0a, x0a, a0_0)
+        a0 = gluon_dot4_i32_i8(p0a, x0a, accs[0])
         if two_groups:
-            a0_0 = gluon_dot4_i32_i8(p0b, x0b, a0_0)
-        if block_m >= 2:  # noqa: SIM102 - constexpr outer guard
-            if v1:
-                a0_1 = _accum_one_m(
-                    xq_u32_ptr, m1, b64, k_u32, t, p0a, p0b, a0_1,
+            a0 = gluon_dot4_i32_i8(p0b, x0b, a0)
+        out = (a0,)
+        for mi in gl.static_range(1, block_m):
+            ai = accs[mi]
+            if vs[mi]:
+                ai = _accum_one_m(
+                    xq_u32_ptr, ms[mi], b64, k_u32, t, p0a, p0b, ai,
                     num_groups, two_groups, exact_full, nw,
                 )  # fmt: skip
-                if block_m >= 3:  # noqa: SIM102 - constexpr outer guard
-                    if v2:
-                        a0_2 = _accum_one_m(
-                            xq_u32_ptr, m2, b64, k_u32, t, p0a, p0b, a0_2,
-                            num_groups, two_groups, exact_full, nw,
-                        )  # fmt: skip
-                        if block_m >= 4:  # noqa: SIM102 - constexpr outer guard
-                            if v3:
-                                a0_3 = _accum_one_m(
-                                    xq_u32_ptr, m3, b64, k_u32, t, p0a, p0b, a0_3,
-                                    num_groups, two_groups, exact_full, nw,
-                                )  # fmt: skip
-                                if block_m >= 5:  # noqa: SIM102 - constexpr outer guard
-                                    if v4:
-                                        a0_4 = _accum_one_m(
-                                            xq_u32_ptr, m4, b64, k_u32, t, p0a, p0b, a0_4,
-                                            num_groups, two_groups, exact_full, nw,
-                                        )  # fmt: skip
-                                        if block_m >= 6:  # noqa: SIM102 - constexpr outer guard
-                                            if v5:
-                                                a0_5 = _accum_one_m(
-                                                    xq_u32_ptr, m5, b64, k_u32, t, p0a, p0b, a0_5,
-                                                    num_groups, two_groups, exact_full, nw,
-                                                )  # fmt: skip
-                                                if block_m >= 7:  # noqa: SIM102
-                                                    if v6:
-                                                        a0_6 = _accum_one_m(
-                                                            xq_u32_ptr, m6, b64, k_u32, t, p0a, p0b,
-                                                            a0_6, num_groups, two_groups,
-                                                            exact_full, nw,
-                                                        )  # fmt: skip
-                                                        if block_m >= 8:  # noqa: SIM102
-                                                            if v7:
-                                                                a0_7 = _accum_one_m(
-                                                                    xq_u32_ptr, m7, b64, k_u32, t,
-                                                                    p0a, p0b, a0_7, num_groups,
-                                                                    two_groups, exact_full, nw,
-                                                                )  # fmt: skip
-        return a0_0, a0_1, a0_2, a0_3, a0_4, a0_5, a0_6, a0_7
+            out += (ai,)
+        return out
 
-    (
-        x0a, x0b, x1a, x1b, x2a, x2b, x3a, x3b,
-        x4a, x4b, x5a, x5b, x6a, x6b, x7a, x7b,
-    ) = _load_x_all(
-        xq_u32_ptr, m0, m1, m2, m3, m4, m5, m6, m7, b, k_u32, t,
-        num_groups, two_groups, exact_full, block_m, nw,
-    )  # fmt: skip
+    xas = ()
+    xbs = ()
+    for mi in gl.static_range(block_m):
+        xa, xb = _load_x_row(
+            xq_u32_ptr, ms[mi], b64, k_u32, t, num_groups, two_groups, exact_full, nw
+        )
+        xas += (xa,)
+        xbs += (xb,)
     p0a, p0b = gluon_decode_row_groups(
         we0, wo0, sc0,
         le_a, lo_a, odd_a, r0_a, d1_a, d2_a, d3_a,
         le_b, lo_b, odd_b, r0_b, d1_b,
         two_groups, w128, win64,
     )  # fmt: skip
-    return _accum_m(
-        p0a, p0b, x0a, x0b, x1a, x1b, x2a, x2b, x3a, x3b, x4a, x4b, x5a, x5b, x6a, x6b,
-        x7a, x7b, a0_0, a0_1, a0_2, a0_3, a0_4, a0_5, a0_6, a0_7, block_m, two_groups,
-    )  # fmt: skip
+    out = ()
+    for mi in gl.static_range(block_m):
+        ai = gluon_dot4_i32_i8(p0a, xas[mi], accs[mi])
+        if two_groups:
+            ai = gluon_dot4_i32_i8(p0b, xbs[mi], ai)
+        out += (ai,)
+    return out
 
 
 @gluon.jit
@@ -485,21 +291,8 @@ def _run_k_loop(
     row_blk0,
     row0_w,
     wpb,
-    m0,
-    m1,
-    m2,
-    m3,
-    m4,
-    m5,
-    m6,
-    m7,
-    v1,
-    v2,
-    v3,
-    v4,
-    v5,
-    v6,
-    v7,
+    ms,
+    vs,
     blk_start,
     blk_end,
     blocks_per_row,
@@ -552,8 +345,9 @@ def _run_k_loop(
     else:
         z_acc = gl.zeros((32,), dtype=gl.int32, layout=lane_layout)
         z_u8 = gl.full((), 0, gl.uint8)
-    a0_0, a0_1, a0_2, a0_3 = z_acc, z_acc, z_acc, z_acc
-    a0_4, a0_5, a0_6, a0_7 = z_acc, z_acc, z_acc, z_acc
+    accs = ()
+    for _ in gl.static_range(block_m):
+        accs += (z_acc,)
 
     bs_u32_ptr = bs_u8_ptr.to(gl.pointer_type(gl.uint32))
     k_u32 = blocks_per_row.to(gl.int64) * num_groups
@@ -569,13 +363,14 @@ def _run_k_loop(
     single_m_fast: gl.constexpr = (block_m == 1) and (not sparse_m)
 
     if single_m_fast and fast_bpr2:
+        a0 = z_acc
         if blk_start < blk_end:
             x0a, x0b = _load_x_row(
-                xq_u32_ptr, m0, gl.full((), 0, gl.int64), k_u32, t_x,
+                xq_u32_ptr, ms[0], gl.full((), 0, gl.int64), k_u32, t_x,
                 num_groups, two_groups, exact_full, nw,
             )  # fmt: skip
             x1a, x1b = _load_x_row(
-                xq_u32_ptr, m0, gl.full((), 1, gl.int64), k_u32, t_x,
+                xq_u32_ptr, ms[0], gl.full((), 1, gl.int64), k_u32, t_x,
                 num_groups, two_groups, exact_full, nw,
             )  # fmt: skip
             we0_0, wo0_0 = _load_block_fast(bs_u32_ptr, row0_w, lane_off, single_b32)
@@ -588,19 +383,19 @@ def _run_k_loop(
                 le_b, lo_b, odd_b, r0_b, d1_b,
                 two_groups, w128, win64,
             )  # fmt: skip
-            a0_0 = gluon_dot4_i32_i8(p0a, x0a, a0_0)
+            a0 = gluon_dot4_i32_i8(p0a, x0a, a0)
             if two_groups:
-                a0_0 = gluon_dot4_i32_i8(p0b, x0b, a0_0)
+                a0 = gluon_dot4_i32_i8(p0b, x0b, a0)
             p1a, p1b = gluon_decode_row_groups(
                 we0_1, wo0_1, sc0_1,
                 le_a, lo_a, odd_a, r0_a, d1_a, d2_a, d3_a,
                 le_b, lo_b, odd_b, r0_b, d1_b,
                 two_groups, w128, win64,
             )  # fmt: skip
-            a0_0 = gluon_dot4_i32_i8(p1a, x1a, a0_0)
+            a0 = gluon_dot4_i32_i8(p1a, x1a, a0)
             if two_groups:
-                a0_0 = gluon_dot4_i32_i8(p1b, x1b, a0_0)
-        return a0_0, a0_1, a0_2, a0_3, a0_4, a0_5, a0_6, a0_7
+                a0 = gluon_dot4_i32_i8(p1b, x1b, a0)
+        return (a0,)
 
     if blk_start < blk_end:
         we0, wo0 = _load_block_fast(
@@ -610,7 +405,7 @@ def _run_k_loop(
         for b in tl.range(blk_start, blk_end - 1, loop_unroll_factor=unroll_k):
             if single_m_fast:
                 xa, xb = _load_x_row(
-                    xq_u32_ptr, m0, b.to(gl.int64), k_u32, t_x, num_groups, two_groups,
+                    xq_u32_ptr, ms[0], b.to(gl.int64), k_u32, t_x, num_groups, two_groups,
                     exact_full, nw,
                 )  # fmt: skip
                 we0_n, wo0_n = _load_block_fast(
@@ -622,37 +417,32 @@ def _run_k_loop(
                     le_b, lo_b, odd_b, r0_b, d1_b,
                     two_groups, w128, win64,
                 )  # fmt: skip
-                a0_0 = gluon_dot4_i32_i8(p0a, xa, a0_0)
+                a0 = gluon_dot4_i32_i8(p0a, xa, accs[0])
                 if two_groups:
-                    a0_0 = gluon_dot4_i32_i8(p0b, xb, a0_0)
+                    a0 = gluon_dot4_i32_i8(p0b, xb, a0)
+                accs = (a0,)
                 sc0_n = _load_bscale(bscale_u8_ptr, row_blk0 + b + 1, z_u8, nw)
             else:
                 we0_n, wo0_n = _load_block_fast(
                     bs_u32_ptr, row0_w + (b + 1).to(gl.int64) * wpb64, lane_off, single_b32
                 )
-                a0_0, a0_1, a0_2, a0_3, a0_4, a0_5, a0_6, a0_7 = _decode_and_accum_step(
-                    we0, wo0, sc0, xq_u32_ptr,
-                    m0, m1, m2, m3, m4, m5, m6, m7, v1, v2, v3, v4, v5, v6, v7,
-                    b, k_u32, t_x,
+                accs = _decode_and_accum_step(
+                    we0, wo0, sc0, xq_u32_ptr, ms, vs, b, k_u32, t_x,
                     le_a, lo_a, odd_a, r0_a, d1_a, d2_a, d3_a,
                     le_b, lo_b, odd_b, r0_b, d1_b,
-                    a0_0, a0_1, a0_2, a0_3, a0_4, a0_5, a0_6, a0_7,
-                    num_groups, two_groups, exact_full, block_m, sparse_m, w128, win64, nw,
+                    accs, num_groups, two_groups, exact_full, block_m, sparse_m, w128, win64, nw,
                 )  # fmt: skip
                 sc0_n = _load_bscale(bscale_u8_ptr, row_blk0 + b + 1, z_u8, nw)
             we0, wo0, sc0 = we0_n, wo0_n, sc0_n
 
-        a0_0, a0_1, a0_2, a0_3, a0_4, a0_5, a0_6, a0_7 = _decode_and_accum_step(
-            we0, wo0, sc0, xq_u32_ptr,
-            m0, m1, m2, m3, m4, m5, m6, m7, v1, v2, v3, v4, v5, v6, v7,
-            blk_end - 1, k_u32, t_x,
+        accs = _decode_and_accum_step(
+            we0, wo0, sc0, xq_u32_ptr, ms, vs, blk_end - 1, k_u32, t_x,
             le_a, lo_a, odd_a, r0_a, d1_a, d2_a, d3_a,
             le_b, lo_b, odd_b, r0_b, d1_b,
-            a0_0, a0_1, a0_2, a0_3, a0_4, a0_5, a0_6, a0_7,
-            num_groups, two_groups, exact_full, block_m, sparse_m, w128, win64, nw,
+            accs, num_groups, two_groups, exact_full, block_m, sparse_m, w128, win64, nw,
         )  # fmt: skip
 
-    return a0_0, a0_1, a0_2, a0_3, a0_4, a0_5, a0_6, a0_7
+    return accs
 
 
 @gluon.jit
@@ -665,14 +455,7 @@ def gluon_int8_dot4_gemv_accumulate_k_blocks(
     width_bytes,
     step_bits,
     non_empty0,
-    m0,
-    m1,
-    m2,
-    m3,
-    m4,
-    m5,
-    m6,
-    m7,
+    ms,
     pid_k,
     blocks_per_row,
     split_k,
@@ -681,21 +464,15 @@ def gluon_int8_dot4_gemv_accumulate_k_blocks(
     block_m: gl.constexpr,
     is_splitk: gl.constexpr,
     unroll_k: gl.constexpr,
-    v1=True,
-    v2=True,
-    v3=True,
-    v4=True,
-    v5=True,
-    v6=True,
-    v7=True,
+    vs=(),
     sparse_m: gl.constexpr = False,
     fast_bpr2: gl.constexpr = False,
     nw: gl.constexpr = 1,
 ):
     """Run the shared RDNA4 wave32 ``ds_bpermute_b32`` + ``v_dot4_i32_i8`` Trellis v4 loop.
 
-    With ``nw == 1`` (default), returns ``(32,)`` lane accumulators with scalar per-row tier
-    dispatch (``w128`` / ``win64`` / unified ``b64``). With ``nw > 1``, broadcasts per-warp
+    With ``nw == 1`` (default), returns ``block_m`` ``(32,)`` lane accumulators with scalar per-row
+    tier dispatch (``w128`` / ``win64`` / unified ``b64``). With ``nw > 1``, broadcasts per-warp
     row metadata across ``(nw, 32)`` and uses the unified branchless decoder across all warps.
     """
     gl.static_assert((block_m >= 1) & (block_m <= 8))
@@ -715,8 +492,7 @@ def gluon_int8_dot4_gemv_accumulate_k_blocks(
         sb_2d = step_bits[:, None] + z_i32
         res = _run_k_loop(
             xq_u32_ptr, bs_u8_ptr, bscale_u8_ptr,
-            row_blk0, row0_w, wpb_2d,
-            m0, m1, m2, m3, m4, m5, m6, m7, v1, v2, v3, v4, v5, v6, v7,
+            row_blk0, row0_w, wpb_2d, ms, vs,
             blk_start, blk_end_raw, blocks_per_row, t_x, t_lane, sb_2d,
             acc_layout, block_size, block_m, unroll_k, sparse_m, eff_bpr2,
             False, False, nw,
@@ -731,32 +507,28 @@ def gluon_int8_dot4_gemv_accumulate_k_blocks(
         if block_size != 256:
             res = _run_k_loop(
                 xq_u32_ptr, bs_u8_ptr, bscale_u8_ptr,
-                row_blk0, row0_w, wpb,
-                m0, m1, m2, m3, m4, m5, m6, m7, v1, v2, v3, v4, v5, v6, v7,
+                row_blk0, row0_w, wpb, ms, vs,
                 blk_start, blk_end, blocks_per_row, t, t, step_bits,
                 lane_layout, block_size, block_m, unroll_k, sparse_m, eff_bpr2,
             )  # fmt: skip
         elif width_bytes == 128:
             res = _run_k_loop(
                 xq_u32_ptr, bs_u8_ptr, bscale_u8_ptr,
-                row_blk0, row0_w, wpb,
-                m0, m1, m2, m3, m4, m5, m6, m7, v1, v2, v3, v4, v5, v6, v7,
+                row_blk0, row0_w, wpb, ms, vs,
                 blk_start, blk_end, blocks_per_row, t, t, step_bits,
                 lane_layout, block_size, block_m, unroll_k, sparse_m, eff_bpr2, True, False,
             )  # fmt: skip
         elif width_bytes <= 96:
             res = _run_k_loop(
                 xq_u32_ptr, bs_u8_ptr, bscale_u8_ptr,
-                row_blk0, row0_w, wpb,
-                m0, m1, m2, m3, m4, m5, m6, m7, v1, v2, v3, v4, v5, v6, v7,
+                row_blk0, row0_w, wpb, ms, vs,
                 blk_start, blk_end, blocks_per_row, t, t, step_bits,
                 lane_layout, block_size, block_m, unroll_k, sparse_m, eff_bpr2, False, True,
             )  # fmt: skip
         else:
             res = _run_k_loop(
                 xq_u32_ptr, bs_u8_ptr, bscale_u8_ptr,
-                row_blk0, row0_w, wpb,
-                m0, m1, m2, m3, m4, m5, m6, m7, v1, v2, v3, v4, v5, v6, v7,
+                row_blk0, row0_w, wpb, ms, vs,
                 blk_start, blk_end, blocks_per_row, t, t, step_bits,
                 lane_layout, block_size, block_m, unroll_k, sparse_m, eff_bpr2,
             )  # fmt: skip

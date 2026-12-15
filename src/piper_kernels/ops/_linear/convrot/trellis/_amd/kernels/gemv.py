@@ -80,16 +80,11 @@ def _run_int8_gemv_row(
     ne0 = (rel_off >= 0) & (width_bytes > 0)
 
     m0 = pid_m * block_m
-    m0_safe = gl.minimum(m0, rows - 1).to(gl.int64)
-    m1_safe = gl.minimum(m0 + 1, rows - 1).to(gl.int64) if block_m >= 2 else m0_safe
-    m2_safe = gl.minimum(m0 + 2, rows - 1).to(gl.int64) if block_m >= 3 else m0_safe
-    m3_safe = gl.minimum(m0 + 3, rows - 1).to(gl.int64) if block_m >= 4 else m0_safe
-    m4_safe = gl.minimum(m0 + 4, rows - 1).to(gl.int64) if block_m >= 5 else m0_safe
-    m5_safe = gl.minimum(m0 + 5, rows - 1).to(gl.int64) if block_m >= 6 else m0_safe
-    m6_safe = gl.minimum(m0 + 6, rows - 1).to(gl.int64) if block_m >= 7 else m0_safe
-    m7_safe = gl.minimum(m0 + 7, rows - 1).to(gl.int64) if block_m >= 8 else m0_safe
+    ms = ()
+    for mi in gl.static_range(block_m):
+        ms += (gl.minimum(m0 + mi, rows - 1).to(gl.int64),)
 
-    a0_0, a0_1, a0_2, a0_3, a0_4, a0_5, a0_6, a0_7 = gluon_int8_dot4_gemv_accumulate_k_blocks(
+    accs = gluon_int8_dot4_gemv_accumulate_k_blocks(
         xq_u32_ptr,
         bs_u8_ptr,
         bscale_u8_ptr,
@@ -98,14 +93,7 @@ def _run_int8_gemv_row(
         width_bytes,
         eff_sb,
         ne0,
-        m0_safe,
-        m1_safe,
-        m2_safe,
-        m3_safe,
-        m4_safe,
-        m5_safe,
-        m6_safe,
-        m7_safe,
+        ms,
         pid_k,
         blocks_per_row,
         split_k,
@@ -120,11 +108,7 @@ def _run_int8_gemv_row(
         split_stride = rows.to(gl.int64) * out_features.to(gl.int64)
         split_base = partial_ptr + pid_k.to(gl.int64) * split_stride
         for mi in gl.static_range(block_m):
-            acc0 = (
-                a0_0 if mi == 0 else a0_1 if mi == 1 else a0_2 if mi == 2 else a0_3 if mi == 3 else
-                a0_4 if mi == 4 else a0_5 if mi == 5 else a0_6 if mi == 6 else a0_7
-            )  # fmt: skip
-            total_i32 = gl.sum(acc0, axis=0)
+            total_i32 = gl.sum(accs[mi], axis=0)
             row_m = m0 + mi
             m_in = row_m < rows
             row_off = row_m.to(gl.int64) * out_features + local_n
@@ -155,12 +139,8 @@ def _run_int8_gemv_row(
         else:
             bi0 = 0.0
         for mi in gl.static_range(block_m):
-            acc0 = (
-                a0_0 if mi == 0 else a0_1 if mi == 1 else a0_2 if mi == 2 else a0_3 if mi == 3 else
-                a0_4 if mi == 4 else a0_5 if mi == 5 else a0_6 if mi == 6 else a0_7
-            )  # fmt: skip
             _store_int8_row(
-                acc0, x_scale_ptr, out_ptr, rs0, bi0, m0 + mi, rows, out_features, local_n
+                accs[mi], x_scale_ptr, out_ptr, rs0, bi0, m0 + mi, rows, out_features, local_n
             )
 
 

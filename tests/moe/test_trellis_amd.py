@@ -1129,15 +1129,39 @@ def _assert_rdna4_batched_edges_compile_and_graph(device: torch.device) -> None:
         gate_up_block_size=256,
         down_block_size=256,
     )
-    out_4b, launches_4b = record_triton_launches(lambda: call_moe(x4, w_4b, ids4, wts4))
-    assert launches_4b.count("moe_trellis_int8_dot4_gemv_amd_kernel") == 2
-    assert torch.equal(out_4b, eager4)
+    # 4B-aligned (non-8B) qdata cleanly falls back to 1w dot4_gemv on M=4 (bm=4) and M=6 (bm=8),
+    # and HIP Graph capture & replay matches eager on both tiles.
+    x6 = torch.randn((6, 2048), device=device, dtype=torch.bfloat16) * 0.25
+    ids6 = torch.randint(0, 16, (6, 6), device=device, dtype=torch.int64)
+    ids6[:, 0] = 0
+    wts6 = torch.softmax(torch.randn((6, 6), device=device, dtype=torch.float32), dim=-1).to(
+        torch.bfloat16
+    )
+    for xm, idm, wtm, eager_m in (
+        (x4, ids4, wts4, eager4),
+        (x6, ids6, wts6, call_moe(x6, w_full, ids6, wts6)),
+    ):
+        out_4b, launches_4b = record_triton_launches(
+            lambda xm=xm, idm=idm, wtm=wtm: call_moe(xm, w_4b, idm, wtm)
+        )
+        assert launches_4b.count("moe_trellis_int8_dot4_gemv_amd_kernel") == 2
+        assert torch.equal(out_4b, eager_m)
+        prepm = prep_moe(xm, w_full)
+        out_g = torch.empty_like(xm)
+        graph = torch.cuda.CUDAGraph()
+        torch.cuda.synchronize()
+        with torch.cuda.graph(graph):
+            call_moe(prepm, w_full, idm, wtm, out=out_g)
+        out_g.zero_()
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(out_g, eager_m)
 
-    # torch.compile(fullgraph=True, dynamic=True) across changing M in (1, 2, 4, 8).
+    # torch.compile(fullgraph=True, dynamic=True) across changing M in (1, 2, 4, 6, 8).
     compiled_fn = torch.compile(
         lambda a, i, wt: call_moe(a, w_full, i, wt), fullgraph=True, dynamic=True
     )
-    for m_dyn in (1, 2, 4, 8):
+    for m_dyn in (1, 2, 4, 6, 8):
         xm = torch.randn((m_dyn, 2048), device=device, dtype=torch.bfloat16) * 0.25
         idm = torch.randint(0, 16, (m_dyn, 6), device=device, dtype=torch.int64)
         wtm = torch.softmax(torch.randn((m_dyn, 6), device=device, dtype=torch.float32), dim=-1).to(
@@ -1152,38 +1176,34 @@ def _assert_rdna4_batched_edges_compile_and_graph(device: torch.device) -> None:
             dtype=torch.bfloat16,
         )
 
-    # HIP Graph capture & replay on batched M=4.
-    prep4 = prep_moe(x4, w_full)
-    out_g = torch.empty_like(x4)
-    graph = torch.cuda.CUDAGraph()
-    torch.cuda.synchronize()
-    with torch.cuda.graph(graph):
-        call_moe(prep4, w_full, ids4, wts4, out=out_g)
-    out_g.zero_()
-    graph.replay()
-    torch.cuda.synchronize()
-    assert torch.equal(out_g, eager4)
-
 
 def test_gpu_rdna4_trellis_batched_multiwarp_parity_and_edges() -> None:
-    """Verify RDNA4 batched multi-warp parity, active_m=1..4 tiles, edges, compile, & HIP Graph."""
+    """Verify RDNA4 batched multi-warp parity, active_m=1..8 tiles, edges, compile, & HIP Graph."""
     torch.manual_seed(12301)
     device = torch.device("cuda")
 
-    # Realistic MTP/overlapping + shared-expert routing hitting active_m=1..4 and multi-tile
-    # experts across bpr=1..3 (short), bpr=4/8/12/16 (lds), bs=64/128/bpr=5 (general), and
-    # non-pow2 intermediate shapes.
+    # Realistic MTP/overlapping + shared-expert routing hitting active_m=1..8 and multi-tile
+    # experts across bpr=1..3 (short), bpr=4/8/12/16 (lds, including 2-half 16KB staging),
+    # bs=64/128/bpr=5 (general), and non-pow2 intermediate shapes.
     shape_cases = (
         (2, 2048, 256, 256, torch.bfloat16),
         (3, 2048, 512, 256, torch.bfloat16),
+        (5, 2048, 256, 256, torch.bfloat16),
         (6, 1024, 768, 256, torch.float16),
+        (8, 1024, 768, 256, torch.bfloat16),
         (8, 2048, 512, 256, torch.bfloat16),
+        (12, 2048, 512, 256, torch.bfloat16),
         (4, 3072, 1024, 256, torch.bfloat16),
+        (7, 3072, 1024, 256, torch.bfloat16),
         (4, 4096, 512, 256, torch.float32),
+        (8, 4096, 512, 256, torch.float32),
         (4, 512, 320, 256, torch.bfloat16),
         (4, 1280, 512, 256, torch.bfloat16),
+        (8, 1280, 512, 256, torch.bfloat16),
         (4, 512, 256, 128, torch.bfloat16),
+        (6, 512, 256, 128, torch.bfloat16),
         (3, 512, 256, 64, torch.float16),
+        (7, 512, 256, 64, torch.float16),
     )
     for idx, (rows, hidden, inter, bs, dtype) in enumerate(shape_cases):
         down_bs = bs if inter % bs == 0 else 64
@@ -1204,15 +1224,16 @@ def test_gpu_rdna4_trellis_batched_multiwarp_parity_and_edges() -> None:
         )
         w_i8 = decode_trellis_moe_weights_to_int8(w)
         x = torch.randn((rows, hidden), device=device, dtype=dtype) * 0.25
-        # Craft routing so slot 0 is shared by all rows (multi-tile when rows > 4),
-        # slot 1 gets min(3, rows) hits, slot 2 gets min(2, rows), and others get 1 hit.
+        # Craft routing so slot 0 is shared by all rows (active_m=5..8 and multi-tile for rows>8),
+        # slot 1 gets min(5, rows) hits, slot 2 gets min(3, rows), slot 3 gets min(2, rows),
+        # and remaining entries hit distinct 1-row slots.
         ids = torch.zeros((rows, top_k), device=device, dtype=torch.int64)
         for r in range(rows):
             ids[r, 0] = 0
-            ids[r, 1] = 1 if r < 3 else (4 + r) % num_slots
-            ids[r, 2] = 2 if r < 2 else (7 + r) % num_slots
-            ids[r, 3] = (3 + r) % num_slots
-            ids[r, 4] = (10 + r) % num_slots
+            ids[r, 1] = 1 if r < 5 else (6 + r) % num_slots
+            ids[r, 2] = 2 if r < 3 else (9 + r) % num_slots
+            ids[r, 3] = 3 if r < 2 else (12 + r) % num_slots
+            ids[r, 4] = (4 + r) % num_slots
         wts = torch.softmax(
             torch.randn((rows, top_k), device=device, dtype=torch.float32), dim=-1
         ).to(dtype)
