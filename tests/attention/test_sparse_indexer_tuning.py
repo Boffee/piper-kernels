@@ -240,15 +240,20 @@ def test_nvidia_production_radix_and_pdl_plans_across_canonical_gpus() -> None:
 
 
 def test_amd_production_score_and_radix_plans_across_canonical_gpus() -> None:
-    """Verify bit-exact AMD RDNA4 score (8 MiB L2 threshold) and CU-scaled radix plans."""
+    """Verify bit-exact AMD RDNA4 score L2 thresholds and CU-scaled radix plans."""
     for arch, num_wgps in _AMD_ARCH_WGPS:
         target = AcceleratorTarget("hip", arch)
         eff_cus = num_wgps * 2
+        bf16_threshold_blocks = 16384 if arch == "gfx1201" else 32768
+        int8_threshold_blocks = 32768 if arch == "gfx1201" else 65536
+        expected_fp32_warps = 4 if arch == "gfx1201" else 8
 
-        # Exactly 8 MiB key buffer (32768 * 128 * 2 bytes) keeps standard (K, Q) grid order.
+        # Key buffer at threshold (4 MiB gfx1201, 8 MiB gfx1200) keeps standard (K, Q) grid order.
         at_threshold = amd_backend.BACKEND.plan_score(
             target,
-            SparseIndexerScoreInputs(q_chunk=16, k_blocks=32768, h_idx=4, d_idx=128),
+            SparseIndexerScoreInputs(
+                q_chunk=16, k_blocks=bf16_threshold_blocks, h_idx=4, d_idx=128
+            ),
         )
         assert at_threshold == SparseIndexerScorePlan(
             block_q=16,
@@ -259,27 +264,31 @@ def test_amd_production_score_and_radix_plans_across_canonical_gpus() -> None:
             num_stages=2,
             swap_grid=False,
         )
-        # Just above 8 MiB switches to swapped (Q, K) grid order for L2/Infinity-Cache K reuse.
+        # Just above threshold switches to swapped (Q, K) grid order for L2/Infinity-Cache K reuse.
         above_threshold = amd_backend.BACKEND.plan_score(
             target,
-            SparseIndexerScoreInputs(q_chunk=16, k_blocks=32769, h_idx=4, d_idx=128),
+            SparseIndexerScoreInputs(
+                q_chunk=16, k_blocks=bf16_threshold_blocks + 1, h_idx=4, d_idx=128
+            ),
         )
         assert above_threshold.swap_grid is True
 
-        # FP32 uses 8 warps and max BLOCK_D=32; INT8 uses 4 warps and 1-byte key element size.
+        # FP32 uses max BLOCK_D=32 (4w on gfx1201, 8w on gfx1200); INT8 uses 4w and 1-byte keys.
         fp32_plan = amd_backend.BACKEND.plan_score(
             target,
             SparseIndexerScoreInputs(q_chunk=4, k_blocks=1024, h_idx=4, d_idx=128, is_fp32=True),
         )
-        assert fp32_plan.num_warps == 8
+        assert fp32_plan.num_warps == expected_fp32_warps
         assert fp32_plan.block_d == 32
         int8_plan = amd_backend.BACKEND.plan_score(
             target,
-            SparseIndexerScoreInputs(q_chunk=16, k_blocks=65536, h_idx=16, d_idx=128, is_int8=True),
+            SparseIndexerScoreInputs(
+                q_chunk=16, k_blocks=int8_threshold_blocks, h_idx=16, d_idx=128, is_int8=True
+            ),
         )
         assert int8_plan.num_warps == 4
         assert int8_plan.block_d == 64
-        # 65536 * 128 * 1 byte == 8 MiB -> swap_grid=False.
+        # Exact threshold in 1-byte INT8 keys -> swap_grid=False.
         assert int8_plan.swap_grid is False
 
         # Short single-tile decode (K <= 4096): 1-CTA 8-warp, fused_bk=64.
