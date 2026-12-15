@@ -9,11 +9,19 @@ import pytest
 import torch
 from _oracles import standard_dtype_tolerance
 from _triton_inspection import capture_triton_launches
+from torch._dynamo.backends.common import aot_autograd
 from torch._dynamo.testing import CompileCounterWithBackend
 from torch._subclasses.fake_tensor import FakeTensorMode
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.ops import hc_gate_mix, hc_prepare, mhc_combine, mhc_prepare, rms_norm
+from piper_kernels.ops import (
+    GraphWorkspace,
+    hc_gate_mix,
+    hc_prepare,
+    mhc_combine,
+    mhc_prepare,
+    rms_norm,
+)
 from piper_kernels.ops._hyper_connections._amd import backend as amd_backend
 from piper_kernels.ops._hyper_connections._nvidia import backend as nv_backend
 from piper_kernels.ops._hyper_connections.contracts import HcPrepareInputs, HcPrepareTcPlan
@@ -684,7 +692,12 @@ def test_hc_prepare_parity_and_launch_paths(
     max_fused_rows = _dense_tc_max_fused_rows(device)
     if rows == 1:
         assert launches == ["hc_down_m1_kernel", "hc_up_mix_m1_kernel"]
-    elif dtype in (torch.float16, torch.bfloat16) and rows <= max_fused_rows:
+    elif dtype is torch.bfloat16 and rows <= max_fused_rows:
+        assert launches == [
+            "hc_down_tc_kernel",
+            "hc_up_mix_packed_tc_kernel",
+        ]
+    elif dtype is torch.float16 and rows <= max_fused_rows:
         assert launches == [
             "hc_down_tc_kernel",
             "hc_reduce_act_kernel",
@@ -1014,7 +1027,7 @@ def test_hc_prepare_compile_and_cudagraph(device: str) -> None:
         torch.testing.assert_close(inj_1, ref_1i, rtol=1e-2, atol=1e-2)
     assert counter_m1.frame_count == 1
 
-    # CUDA/HIP Graph capture and replay for both M=1 (2-kernel) and M=4 (3-kernel).
+    # CUDA/HIP Graph capture and replay for both M=1 and M=4 (2-kernel BF16).
     for rows in (1, 4):
         with torch.inference_mode():
             gx = torch.randn(rows, num_streams, hidden_dim, device=device, dtype=torch.bfloat16)
@@ -2781,6 +2794,11 @@ def test_hc_prepare_dense_down_scale_parity_and_kernel_routes(
     assert torch.equal(inj, inj_unscaled)
     if rows == 1:
         assert launches == ["hc_down_m1_kernel", "hc_up_mix_m1_kernel"]
+    elif rows == 4 and dtype is torch.bfloat16:
+        assert launches == [
+            "hc_down_tc_kernel",
+            "hc_up_mix_packed_tc_kernel",
+        ]
     elif rows == 4:
         assert launches == [
             "hc_down_tc_kernel",
@@ -2982,3 +3000,246 @@ def test_hc_prepare_down_scale_dynamic_compile(device: str) -> None:
     assert not any(
         node.op == "call_function" and node.target is torch.mm for node in captured[0].graph.nodes
     )
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_hc_prepare_bf16_tc_graph_workspace_replays(
+    device: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify fused BF16 TC hc_prepare uses GraphWorkspace with zero memsets across replays."""
+    torch.manual_seed(4500)
+    rows, num_streams, hidden_dim, rank = 6, 4, 2048, 256
+    flat_dim = num_streams * hidden_dim
+    x_buf = torch.randn(rows, num_streams, hidden_dim, device=device, dtype=torch.bfloat16) * 0.5
+    wd = torch.randn(rank, flat_dim, device=device, dtype=torch.bfloat16) * 0.02
+    wu = torch.randn(flat_dim, rank, device=device, dtype=torch.bfloat16) * 0.02
+    wi = torch.randn(num_streams, flat_dim, device=device, dtype=torch.bfloat16) * 0.02
+    db = torch.randn(rank, device=device, dtype=torch.bfloat16) * 0.1
+    ub = torch.randn(flat_dim, device=device, dtype=torch.bfloat16) * 0.1
+    ib = torch.randn(num_streams, device=device, dtype=torch.bfloat16) * 0.1
+    down_scale = 0.25
+
+    with torch.inference_mode():
+        _ = hc_prepare(
+            x_buf,
+            wd,
+            wu,
+            down_bias=db,
+            up_bias=ub,
+            inject_weight=wi,
+            inject_bias=ib,
+            down_scale=down_scale,
+        )
+    torch.cuda.synchronize()
+
+    workspace = GraphWorkspace(device)
+    graph = torch.cuda.CUDAGraph()
+    zeros_calls = 0
+    real_zeros = torch.zeros
+
+    def _counting_zeros(*args: object, **kwargs: object) -> torch.Tensor:
+        nonlocal zeros_calls
+        zeros_calls += 1
+        return real_zeros(*args, **kwargs)  # type: ignore[call-overload]
+
+    # Capture 5 calls (> 4-slot ping-pong ring) to prove counter ring wraparound & self-reset.
+    monkeypatch.setattr(torch, "zeros", _counting_zeros)
+    try:
+        with (
+            torch.inference_mode(),
+            workspace,
+            torch.cuda.graph(graph),
+            capture_triton_launches() as launched,
+        ):
+            outs = [
+                hc_prepare(
+                    x_buf,
+                    wd,
+                    wu,
+                    down_bias=db,
+                    up_bias=ub,
+                    inject_weight=wi,
+                    inject_bias=ib,
+                    down_scale=down_scale,
+                )
+                for _ in range(5)
+            ]
+    finally:
+        monkeypatch.undo()
+    torch.cuda.synchronize()
+
+    assert zeros_calls == 0
+    assert launched == ["hc_down_tc_kernel", "hc_up_mix_packed_tc_kernel"] * 5
+
+    rtol, atol = standard_dtype_tolerance(torch.bfloat16)
+    with torch.inference_mode():
+        for step in range(10):
+            torch.manual_seed(4600 + step)
+            x_step = (
+                torch.randn(rows, num_streams, hidden_dim, device=device, dtype=torch.bfloat16)
+                * 0.5
+            )
+            x_buf.copy_(x_step)
+            graph.replay()
+            torch.cuda.synchronize()
+            ref_out, ref_inj = hc_prepare_reference(
+                x_step,
+                wd,
+                wu,
+                down_bias=db,
+                up_bias=ub,
+                inject_weight=wi,
+                inject_bias=ib,
+                down_scale=down_scale,
+            )
+            for out, inj in outs:
+                torch.testing.assert_close(out, ref_out, rtol=rtol, atol=atol)
+                torch.testing.assert_close(inj, ref_inj, rtol=rtol, atol=atol)
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+@pytest.mark.parametrize(
+    ("rows", "num_streams", "hidden_dim", "rank"),
+    [
+        # flat_dim=64 == block_k=64 -> planner selects split_k=1 (direct register store).
+        pytest.param(4, 2, 32, 16, id="splitk1-direct"),
+        # rank=20 is not a multiple of block_n=16 -> tile 1 shares rank [16..19] and inj [20..23].
+        pytest.param(6, 4, 256, 20, id="unaligned-rank-shared-tile"),
+    ],
+)
+@pytest.mark.parametrize("activation", ["silu", None], ids=["silu", "no-act"])
+def test_hc_prepare_bf16_tc_splitk1_and_unaligned_rank_inject(
+    device: str,
+    rows: int,
+    num_streams: int,
+    hidden_dim: int,
+    rank: int,
+    activation: str | None,
+) -> None:
+    """Verify fused BF16 TC split_k=1 register epilogue and mixed rank/inject N-tiles."""
+    torch.manual_seed(4700 + rank + (1 if activation == "silu" else 0))
+    flat_dim = num_streams * hidden_dim
+    x = torch.randn(rows, num_streams, hidden_dim, device=device, dtype=torch.bfloat16) * 0.5
+    wd = torch.randn(rank, flat_dim, device=device, dtype=torch.bfloat16) * 0.1
+    wu = torch.randn(flat_dim, rank, device=device, dtype=torch.bfloat16) * 0.1
+    wi = torch.randn(num_streams, flat_dim, device=device, dtype=torch.bfloat16) * 0.1
+    db = torch.randn(rank, device=device, dtype=torch.bfloat16) * 0.1
+    ub = torch.randn(flat_dim, device=device, dtype=torch.bfloat16) * 0.1
+    ib = torch.randn(num_streams, device=device, dtype=torch.bfloat16) * 0.1
+    down_scale = 0.25
+
+    with torch.inference_mode():
+        (out, inj), launches = _record_triton_launches(
+            lambda: hc_prepare(
+                x,
+                wd,
+                wu,
+                down_bias=db,
+                up_bias=ub,
+                inject_weight=wi,
+                inject_bias=ib,
+                activation=activation,  # type: ignore[arg-type]
+                down_scale=down_scale,
+            )
+        )
+        ref_out, ref_inj = hc_prepare_reference(
+            x,
+            wd,
+            wu,
+            down_bias=db,
+            up_bias=ub,
+            inject_weight=wi,
+            inject_bias=ib,
+            activation=activation,  # type: ignore[arg-type]
+            down_scale=down_scale,
+        )
+        _, inj_unscaled = hc_prepare(
+            x,
+            wd,
+            wu,
+            down_bias=db,
+            up_bias=ub,
+            inject_weight=wi,
+            inject_bias=ib,
+            activation=None,
+            down_scale=1.0,
+        )
+
+    assert launches == ["hc_down_tc_kernel", "hc_up_mix_packed_tc_kernel"]
+    rtol, atol = standard_dtype_tolerance(torch.bfloat16)
+    torch.testing.assert_close(out, ref_out, rtol=rtol, atol=atol)
+    torch.testing.assert_close(inj, ref_inj, rtol=rtol, atol=atol)
+    assert torch.equal(inj, inj_unscaled)
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+@pytest.mark.parametrize(
+    ("rows", "num_streams", "hidden_dim", "rank"),
+    [
+        pytest.param(6, 4, 256, 64, id="splitk-gt1"),
+        pytest.param(4, 2, 32, 16, id="splitk1"),
+    ],
+)
+def test_hc_prepare_bf16_tc_compile_no_spurious_input_mutations(
+    device: str,
+    rows: int,
+    num_streams: int,
+    hidden_dim: int,
+    rank: int,
+) -> None:
+    """Verify AOTAutograd TTIR analysis never marks read-only hc_prepare inputs as mutated."""
+    torch.manual_seed(4800 + rank)
+    flat_dim = num_streams * hidden_dim
+    x = torch.randn(rows, num_streams, hidden_dim, device=device, dtype=torch.bfloat16) * 0.5
+    wd = torch.randn(rank, flat_dim, device=device, dtype=torch.bfloat16) * 0.05
+    wu = torch.randn(flat_dim, rank, device=device, dtype=torch.bfloat16) * 0.05
+
+    captured_fw: list[torch.fx.GraphModule] = []
+
+    def _capture_fw(gm: torch.fx.GraphModule, _example_inputs: list[object]) -> object:
+        captured_fw.append(gm)
+        return gm.forward
+
+    torch.compiler.reset()
+    compiled = torch.compile(
+        hc_prepare,
+        fullgraph=True,
+        backend=aot_autograd(fw_compiler=_capture_fw),
+    )
+    with torch.inference_mode():
+        got = compiled(x, wd, wu)
+        ref = hc_prepare_reference(x, wd, wu)
+
+    assert isinstance(got, torch.Tensor)
+    assert isinstance(ref, torch.Tensor)
+    rtol, atol = standard_dtype_tolerance(torch.bfloat16)
+    torch.testing.assert_close(got, ref, rtol=rtol, atol=atol)
+    assert len(captured_fw) == 1
+
+    read_only_names = {
+        "x_ptr",
+        "w_down_ptr",
+        "w_inj_ptr",
+        "w_up_ptr",
+        "down_bias_ptr",
+        "up_bias_ptr",
+        "inj_bias_ptr",
+    }
+    triton_nodes = [
+        node
+        for node in captured_fw[0].graph.nodes
+        if node.op == "call_function"
+        and node.target is torch.ops.higher_order.triton_kernel_wrapper_functional
+    ]
+    assert triton_nodes
+    for node in triton_nodes:
+        mutated_arg = node.kwargs.get("tensors_to_clone", ())
+        assert isinstance(mutated_arg, (list, tuple))
+        mutated = set(mutated_arg)
+        assert mutated.isdisjoint(read_only_names), (
+            f"read-only inputs falsely marked mutated: {mutated & read_only_names}"
+        )
+    output_node = next(n for n in captured_fw[0].graph.nodes if n.op == "output")
+    output_args = output_node.args[0]
+    assert isinstance(output_args, tuple)
+    assert len(output_args) == 1

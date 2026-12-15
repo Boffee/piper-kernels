@@ -178,8 +178,8 @@ DENSE_M1 = _AMD.register_field_stage(
 DENSE_TC = _AMD.register_field_stage(
     stage_id="hyper_connections.dense_tc",
     description=(
-        "Tune AMD RDNA4 3-kernel dense WMMA hc_prepare prefill cutoff, Split-K cap, "
-        "CU occupancy, up_proj tile limits, and pipelining."
+        "Tune AMD RDNA4 2-kernel BF16 / 3-kernel FP16 dense WMMA hc_prepare prefill cutoff, "
+        "Split-K cap, CU occupancy, up_proj tile limits, and pipelining."
     ),
     patch_field="dense_tc",
     space=(
