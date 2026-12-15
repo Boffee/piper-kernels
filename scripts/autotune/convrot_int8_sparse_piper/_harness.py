@@ -84,7 +84,7 @@ class SparseProjectionVendor[
 
 
 _NORM_EPSILON = 1e-5
-_REF_PARITY_MAX_SEQ = 512
+_REF_PARITY_MAX_SEQ = 2048
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,29 +127,57 @@ def workloads_for_shape(
     *,
     value_format: ValueFormat,
 ) -> tuple[ProjectionWorkloadSpec, ...]:
-    """Return representative aligned or unaligned workloads for ``(head_dim, gluon_eligible)``."""
+    """Return representative aligned or unaligned workloads for ``(head_dim, gluon_eligible)``.
+
+    Mirrors ``convrot_int8_piper`` H3/transformer grids so block_m=128 Gluon and
+    block_m=64 Triton schedules are compared at realistic GPU occupancy.
+    """
     head_dim, gluon_eligible = shape
-    input_features = (2048 if head_dim == 64 else 4096) if gluon_eligible else 2064
-    heads = 16 if head_dim == 64 else 8
     rotary_dim = 0 if operation == "value" else (48 if head_dim == 64 else 96)
+    if head_dim == 64:
+        input_features = 2048 if gluon_eligible else 2080
+        return (
+            ProjectionWorkloadSpec(
+                operation=operation,
+                batch=1,
+                seq=2048,
+                heads=32,
+                head_dim=64,
+                input_features=input_features,
+                rotary_dim=rotary_dim,
+                value_format=value_format,
+            ),
+            ProjectionWorkloadSpec(
+                operation=operation,
+                batch=1,
+                seq=4096,
+                heads=32,
+                head_dim=64,
+                input_features=input_features,
+                rotary_dim=rotary_dim,
+                value_format=value_format,
+            ),
+        )
+    in_short = 4096 if gluon_eligible else 4128
+    in_wide = 5376 if gluon_eligible else 5408
     return (
         ProjectionWorkloadSpec(
             operation=operation,
             batch=1,
-            seq=256,
-            heads=heads,
-            head_dim=head_dim,
-            input_features=input_features,
+            seq=2048,
+            heads=28,
+            head_dim=128,
+            input_features=in_short,
             rotary_dim=rotary_dim,
             value_format=value_format,
         ),
         ProjectionWorkloadSpec(
             operation=operation,
             batch=1,
-            seq=2048,
-            heads=heads,
-            head_dim=head_dim,
-            input_features=input_features,
+            seq=4096,
+            heads=56,
+            head_dim=128,
+            input_features=in_wide,
             rotary_dim=rotary_dim,
             value_format=value_format,
         ),
@@ -399,16 +427,56 @@ def build_projection_harness[CfgT](
         fixtures_by_ptr[fix.primary_output.data_ptr()] = fix
         return fix
 
+    @cache
+    def _unaligned_fixture(spec: ProjectionWorkloadSpec) -> ProjectionFixture:
+        fix = _fixture(spec)
+        in_raw = torch.empty(fix.input_qdata.numel() + 16, dtype=torch.int8, device=dev)
+        in_unaligned = in_raw[1 : 1 + fix.input_qdata.numel()].view_as(fix.input_qdata)
+        in_unaligned.copy_(fix.input_qdata)
+        w_raw = torch.empty(fix.weight_qdata.numel() + 16, dtype=torch.int8, device=dev)
+        w_unaligned = w_raw[1 : 1 + fix.weight_qdata.numel()].view_as(fix.weight_qdata)
+        w_unaligned.copy_(fix.weight_qdata)
+        return ProjectionFixture(
+            spec=fix.spec,
+            input_qdata=in_unaligned,
+            input_scale=fix.input_scale,
+            weight_qdata=w_unaligned,
+            weight_scale=fix.weight_scale,
+            norm_weight=fix.norm_weight,
+            cos=fix.cos,
+            sin=fix.sin,
+            out=fix.out,
+        )
+
     def _workloads(shape: SparseProjectionShape) -> tuple[ProjectionWorkloadSpec, ...]:
         return workloads_for_shape(operation, shape, value_format=value_format)
 
     def spills(shape: SparseProjectionShape, cfg: CfgT) -> int:
         be = make_be(cfg)
-        kernel = gluon_kernel if uses_gluon(cfg) else triton_kernel
+        is_gluon = uses_gluon(cfg)
+        kernel = gluon_kernel if is_gluon else triton_kernel
+        spill_fixtures = [_fixture(spec) for spec in _workloads(shape)]
+        if not is_gluon and not shape[1]:
+            # Fallback rules also serve operands_aligned=False with aligned K, which
+            # compiles aligned_projection=True without pointer divisibility=16 hints.
+            head_dim = shape[0]
+            spill_fixtures.append(
+                _unaligned_fixture(
+                    ProjectionWorkloadSpec(
+                        operation=operation,
+                        batch=1,
+                        seq=256,
+                        heads=4,
+                        head_dim=head_dim,
+                        input_features=256,
+                        rotary_dim=0 if operation == "value" else (48 if head_dim == 64 else 96),
+                        value_format=value_format,
+                    )
+                )
+            )
         probes: list[Callable[[], object]] = [
             (lambda _fix=fix, _be=be: run_projection_fixture(_fix, _be, target=target))
-            for spec in _workloads(shape)
-            for fix in (_fixture(spec),)
+            for fix in spill_fixtures
         ]
         return max_kernel_spills(target, [(kernel, probes)])
 
@@ -487,7 +555,7 @@ def register_projection_stage[
             rules_field=operation,
             shapes=vendor.shapes,
             space=vendor.space(operation),
-            spill_key=lambda s, c: (s[0], c),
+            spill_key=lambda s, c: (s, c),
             prod_cfg=lambda arch, s, op=operation: vendor.match_rule(getattr(arch, op), s[0], s[1]),
             build_rules=vendor.build_rules,
             candidate_rule=vendor.candidate_rule,

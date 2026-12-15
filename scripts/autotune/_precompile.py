@@ -19,7 +19,7 @@ import shutil
 import sys
 import tempfile
 import uuid
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from contextlib import contextmanager, redirect_stdout, suppress
 from contextvars import ContextVar
@@ -323,11 +323,15 @@ class PrecompilePool:
         self,
         probes: Iterable[Callable[[], object]],
         skip_errors: tuple[type[BaseException], ...],
+        *,
+        seen_hashes: set[str] | None = None,
     ) -> list[CompileJob]:
         env_vars = get_cache_invalidating_env_vars()
         seen_mem: set[tuple[int, object]] = set()
         jobs: dict[str, CompileJob] = {}
-        skip_hashes = set(self._attempted)
+        skip_hashes = (
+            set(self._attempted) if seen_hashes is None else (self._attempted | seen_hashes)
+        )
 
         jit_cls: Any = JITFunction
         triton_mod: Any = triton
@@ -399,20 +403,27 @@ class PrecompilePool:
 
         return list(jobs.values())
 
-    def precompile(
+    def capture(
         self,
         probes: Iterable[Callable[[], object]],
         *,
         skip_errors: tuple[type[BaseException], ...] = (OutOfResources,),
-    ) -> int:
-        """Capture and compile unique uncached kernels for ``probes``; return count compiled."""
+        seen_hashes: set[str] | None = None,
+    ) -> list[CompileJob]:
+        """Dry-run ``probes`` with zero GPU launches and return unique uncached ``CompileJob``s."""
+        if self.max_workers <= 1 or not _pickleable_stage_hook()[1]:
+            return []
+        jobs = self._capture(probes, skip_errors, seen_hashes=seen_hashes)
+        if seen_hashes is not None:
+            seen_hashes.update(job.cache_hash for job in jobs)
+        return jobs
+
+    def compile(self, jobs: Sequence[CompileJob]) -> int:
+        """Compile previously captured ``jobs`` across spawned pure-CPU workers."""
         if self.max_workers <= 1:
             return 0
         stage_hook, hook_ok = _pickleable_stage_hook()
-        if not hook_ok:
-            return 0
-        jobs = self._capture(probes, skip_errors)
-        if not jobs or (self._executor is None and len(jobs) < 2):
+        if not hook_ok or not jobs or (self._executor is None and len(jobs) < 2):
             return 0
 
         self._attempted.update(job.cache_hash for job in jobs)
@@ -425,6 +436,15 @@ class PrecompilePool:
             )
         futures = [self._executor.submit(_compile_one, job) for job in jobs]
         return sum(1 for fut in as_completed(futures) if fut.result())
+
+    def precompile(
+        self,
+        probes: Iterable[Callable[[], object]],
+        *,
+        skip_errors: tuple[type[BaseException], ...] = (OutOfResources,),
+    ) -> int:
+        """Capture and compile unique uncached kernels for ``probes``; return count compiled."""
+        return self.compile(self.capture(probes, skip_errors=skip_errors))
 
 
 __all__ = [

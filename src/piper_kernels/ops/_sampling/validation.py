@@ -63,7 +63,8 @@ def _is_symbolic(value: object) -> bool:
 
 def _check_min_dim(value: int | torch.SymInt, *, name: str) -> None:
     if torch.compiler.is_compiling() or isinstance(value, torch.SymInt):
-        torch._check(value >= 1, lambda: f"{name} must be >= 1")
+        msg = f"{name} must be >= 1"
+        torch._check(value >= 1, lambda: msg)
     elif value < 1:
         raise ValueError(f"{name} must be >= 1, got {value}")
 
@@ -122,7 +123,8 @@ def _validate_float_control(
             if torch.compiler.is_compiling() or _is_symbolic(scalar):
                 cmp = ">=" if min_inclusive else ">"
                 cond = (scalar >= min_value) if min_inclusive else (scalar > min_value)
-                torch._check(cond, lambda: f"{name} must be {cmp} {min_value}")
+                msg = f"{name} must be {cmp} {min_value}"
+                torch._check(cond, lambda: msg)
             elif (min_inclusive and scalar < min_value) or (
                 not min_inclusive and scalar <= min_value
             ):
@@ -130,7 +132,8 @@ def _validate_float_control(
                 raise ValueError(f"{name} must be {cmp} {min_value}, got {scalar}")
     if max_value is not None:
         if torch.compiler.is_compiling() or _is_symbolic(scalar):
-            torch._check(scalar <= max_value, lambda: f"{name} must be <= {max_value}")
+            msg = f"{name} must be <= {max_value}"
+            torch._check(scalar <= max_value, lambda: msg)
         elif scalar > max_value:
             raise ValueError(f"{name} must be <= {max_value}, got {scalar}")
     return scalar, None

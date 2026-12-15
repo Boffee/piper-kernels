@@ -566,7 +566,18 @@ def test_amd_gluon_projections_match_triton_across_rotary_and_edge_modes(
     storage_q = padded_sequence_length(chunk_rows)
     storage_kv = padded_sequence_length(sequence)
 
-    triton_qk = amd_backend.BACKEND.plan_projection(
+    triton_q = amd_backend.BACKEND.plan_projection(
+        _RDNA4_TARGET,
+        contracts.SparseProjectionInputs(
+            operation="query",
+            head_dim=head_dim,
+            input_features=272,
+            heads=heads,
+            rotary_dim=rotary_dim,
+            operands_aligned=False,
+        ),
+    )
+    triton_k = amd_backend.BACKEND.plan_projection(
         _RDNA4_TARGET,
         contracts.SparseProjectionInputs(
             operation="key",
@@ -588,7 +599,8 @@ def test_amd_gluon_projections_match_triton_across_rotary_and_edge_modes(
             value_format=ValueFormat.AMD_WMMA,
         ),
     )
-    assert triton_qk.kernel == "triton"
+    assert triton_q.kernel == "triton"
+    assert triton_k.kernel == "triton"
     assert triton_v.kernel == "triton"
     assert (
         _amd_plan(
@@ -645,7 +657,7 @@ def test_amd_gluon_projections_match_triton_across_rotary_and_edge_modes(
         bias=bias,
     )
     amd_backend.BACKEND.project_query(q_ops)
-    amd_backend.BACKEND.project_query(replace(q_ops, out=q_expected), plan=triton_qk)
+    amd_backend.BACKEND.project_query(replace(q_ops, out=q_expected), plan=triton_q)
     _assert_projection_matches("query", q_actual, q_expected, allow_empty_nan=windowed)
 
     k_actual = _filled_outputs(
@@ -681,7 +693,7 @@ def test_amd_gluon_projections_match_triton_across_rotary_and_edge_modes(
         bias=bias,
     )
     amd_backend.BACKEND.project_key(k_ops)
-    amd_backend.BACKEND.project_key(replace(k_ops, out=k_expected), plan=triton_qk)
+    amd_backend.BACKEND.project_key(replace(k_ops, out=k_expected), plan=triton_k)
     _assert_projection_matches("key", k_actual, k_expected, allow_empty_nan=windowed)
 
     if rotary_dim == _GLUON_ROTARY_DIMS[head_dim][0]:

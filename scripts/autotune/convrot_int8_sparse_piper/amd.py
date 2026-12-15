@@ -100,6 +100,12 @@ def _amd_space(
                 "lds_only_fences": (True, False),
                 "waves_per_eu": None,
             },
+            where=(
+                Guard(
+                    "RDNA4 wave32 Triton D128 block_n=256 spills VGPRs under 64-bit offsets",
+                    lambda _t, s, c: s[0] * c.heads_per_program <= 128,
+                ),
+            ),
         ),
     )
 

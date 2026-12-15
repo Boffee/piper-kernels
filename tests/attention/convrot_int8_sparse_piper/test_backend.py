@@ -706,7 +706,7 @@ def test_amd_policy_and_gluon_eligibility_contracts():
             backend.partial_row_block_size(
                 q_in, w_d64_odd, operation="key", head_dim=64, target=rdna4
             )
-            == 64
+            == 128
         )
         assert (
             backend.partial_row_block_size(

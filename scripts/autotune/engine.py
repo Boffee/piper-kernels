@@ -43,6 +43,7 @@ from ._io import (
     write_tuning_stage,
 )
 from ._precompile import (
+    CompileJob,
     PrecompilePool,
     cuda_spill_stores,
     default_compile_workers,
@@ -653,19 +654,23 @@ def tune_stage[ShapeT, CfgT](
     results: list[ShapeResult[ShapeT, CfgT]] = []
     with pool_ctx as active_pool:
         if active_pool is not None:
+            # Capture one shape at a time so fixture prep kernels run live outside capture
+            # and uncached per-shape GPU fixtures are released before the next shape.
             t_pre = time.perf_counter()
-
-            def _stage_probes() -> Iterator[Callable[[], object]]:
-                seen_spills: set[Hashable] = set()
-                for shape, _prod, core in shape_plans:
-                    runners = _normalize_runners(harness.runners(shape))
-                    yield from _iter_candidate_probes(
-                        defn, harness, shape, runners, core, seen_spills
+            seen_spills: set[Hashable] = set()
+            seen_hashes: set[str] = set()
+            jobs: list[CompileJob] = []
+            for shape, _prod, core in shape_plans:
+                runners = _normalize_runners(harness.runners(shape))
+                jobs.extend(
+                    active_pool.capture(
+                        _iter_candidate_probes(defn, harness, shape, runners, core, seen_spills),
+                        skip_errors=(OutOfResources, UnsupportedCandidateError),
+                        seen_hashes=seen_hashes,
                     )
-
-            active_pool.precompile(
-                _stage_probes(), skip_errors=(OutOfResources, UnsupportedCandidateError)
-            )
+                )
+                del runners
+            active_pool.compile(jobs)
             precompile_s += time.perf_counter() - t_pre
 
         ctx = _TuneContext(
