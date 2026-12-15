@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Iterable, Sequence
 from typing import Any
 
@@ -63,7 +64,7 @@ REDUCE_SIG: dict[str, str] = {
                 "final_lse_ptr rot_buf_ptr grp_amax_ptr static_scale_ptr scale_ptr",
             ),
             ("*bf16", "final_out_ptr gate_ptr"),
-            ("*i32", "done_cnt_ptr"),
+            ("*i32", "done_cnt_ptr num_pages_ptr"),
             ("i64", "gate_sb gate_sq gate_sh gate_sd"),
             (
                 "i32",
@@ -100,12 +101,11 @@ PREP_Q_SIG: dict[str, str] = build_sig(
         ("*bf16", "q_ptr"),
         ("*i8", "q_int8_ptr"),
         ("*fp32", "q_scale_ptr"),
-        ("*i32", "num_pages_ptr bt_ptr nb_ptr tail_mask_ptr done_cnt_ptr"),
+        ("*i32", "num_pages_ptr bt_ptr nb_ptr tail_mask_ptr"),
         ("i64", "q_sb q_sh q_ss q_prep_ctas bt_sb bt_sh bt_sq nb_sb nb_sq"),
         (
             "i32",
-            "num_q_heads num_kv_heads seq_q m_pad max_pages max_blocks "
-            "tail_mask_words total_tokens",
+            "num_q_heads num_kv_heads seq_q m_pad max_pages max_blocks tail_mask_words",
         ),
         ("fp32", "sm_scale"),
     )
@@ -241,9 +241,36 @@ def reduce_constexprs(
         "sparse_tail": fused_tail,
         "sparse_per_head": fused_tail,
         "sparse_per_query": fused_tail,
+        "tail_mask_words": 1,
+        "has_num_pages": False,
     }
     consts.update(overrides)
     return consts
+
+
+def assert_warp32_lane_layout(compiled: Any, *, expected_instr: str) -> None:
+    """Assert every warp32 butterfly inline-asm op uses a 1:1 32-lane per-warp TTGIR layout."""
+    ttgir: str = compiled.asm["ttgir"]
+    layouts = dict(re.findall(r"#(blocked\d*|linear\d*|slice\d*)\s*=\s*(#ttg\.[^\n]+)", ttgir))
+    hits = [line for line in ttgir.splitlines() if expected_instr in line]
+    assert hits, f"Expected {expected_instr!r} in TTGIR"
+    for line in hits:
+        match = re.search(r"tensor<([^>]+)>", line)
+        assert match is not None, f"Missing tensor type on warp32 op: {line}"
+        ty = match.group(1)
+        assert ty.startswith("32x"), f"Expected 32-lane tensor on warp32 op, got {ty}"
+        lref = re.search(r"#(blocked\d*|linear\d*|slice\d*)", ty)
+        assert lref is not None, f"Missing layout ref on warp32 op: {ty}"
+        ldef = layouts.get(lref.group(1), "")
+        ok_blocked = "sizePerThread = [1]" in ldef and "threadsPerWarp = [32]" in ldef
+        ok_linear = (
+            "register = []" in ldef
+            and "lane = [[1], [2], [4], [8], [16]]" in ldef
+            and "warp = []" in ldef
+        )
+        assert ok_blocked or ok_linear, (
+            f"Unsafe non-1:1 warp32 layout {ldef!r} on {expected_instr!r}: {line}"
+        )
 
 
 def make_attention_inputs(inputs_cls: Any, **overrides: Any) -> Any:

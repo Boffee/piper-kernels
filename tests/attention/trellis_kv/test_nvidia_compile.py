@@ -39,6 +39,7 @@ from ._compile_specs import (
     STAGE1_SIG,
     UNION_ATTRS,
     UNION_SIG,
+    assert_warp32_lane_layout,
     build_sig,
     decode_constexprs,
     div16_attrs,
@@ -570,27 +571,24 @@ def test_trellis_kv_nvidia_live_tail_zero_spills(
 
 
 _TRELLIS_PREP_Q_MODES = (
-    (128, True, False, False, False, False),
-    (128, True, False, False, False, True),
-    (128, True, True, False, False, True),
-    (128, True, True, True, False, False),
-    (128, True, True, True, True, True),
-    (128, False, True, True, True, True),
-    (256, True, False, False, False, True),
-    (256, True, True, True, True, True),
+    (128, True, False, False, False),
+    (128, True, True, False, False),
+    (128, True, True, True, False),
+    (128, True, True, True, True),
+    (128, False, True, True, True),
+    (256, True, False, False, False),
+    (256, True, True, True, True),
 )
 _TRELLIS_PREP_Q_CASES = arch_covering_params(
     _TRELLIS_PREP_Q_MODES,
     primary=120,
-    canaries=[(a, _TRELLIS_PREP_Q_MODES[i]) for a in (80, 89) for i in (1, 5, 7)],
-    id_fn=lambda a, c: (
-        f"sm{a}-d{c[0]}-q{int(c[1])}-tm{int(c[2])}-pq{int(c[3])}-ph{int(c[4])}-z{int(c[5])}"
-    ),
+    canaries=[(a, _TRELLIS_PREP_Q_MODES[i]) for a in (80, 89) for i in (0, 4, 6)],
+    id_fn=lambda a, c: f"sm{a}-d{c[0]}-q{int(c[1])}-tm{int(c[2])}-pq{int(c[3])}-ph{int(c[4])}",
 )
 
 
 @pytest.mark.parametrize(
-    ("architecture", "head_dim", "has_q", "has_tm", "spq", "sph", "zero_done"),
+    ("architecture", "head_dim", "has_q", "has_tm", "spq", "sph"),
     _TRELLIS_PREP_Q_CASES,
 )
 def test_trellis_kv_nvidia_prep_query_zero_spills(
@@ -600,10 +598,9 @@ def test_trellis_kv_nvidia_prep_query_zero_spills(
     has_tm: bool,
     spq: bool,
     sph: bool,
-    zero_done: bool,
 ) -> None:
     pdl = architecture >= 100
-    _assert_nvidia_zero_spills(
+    compiled = _assert_nvidia_zero_spills(
         ASTSource(
             _trellis_triton.trellis_kv_prep_query_int8_kernel,
             PREP_Q_SIG,
@@ -621,7 +618,8 @@ def test_trellis_kv_nvidia_prep_query_zero_spills(
                 "sparse_per_head": sph,
                 "sparse_per_query": spq,
                 "blks4_per_page": 16,
-                "zero_done_cnt": zero_done,
+                "has_num_pages": has_q,
+                "accelerator_backend": "cuda",
             },
             attrs=PREP_Q_ATTRS,
         ),
@@ -629,6 +627,12 @@ def test_trellis_kv_nvidia_prep_query_zero_spills(
         {"num_warps": 1},
         pdl_launch=pdl and has_q,
     )
+    if has_q:
+        assert_warp32_lane_layout(compiled, expected_instr="shfl.sync.bfly.b32")
+        if not has_tm:
+            assert compiled.metadata.shared == 0, (
+                f"Expected 0 B SMEM for warp32 WHT D={head_dim}, got {compiled.metadata.shared}"
+            )
 
 
 _TRELLIS_STAGE1_CASES = arch_covering_params(
@@ -747,6 +751,8 @@ def test_trellis_kv_nvidia_reduce_unrotate_zero_spills(
                 frozen_flat=frozen_flat,
                 has_gate=has_gate,
                 pdl_wait=(frozen_flat or fused_tail) and (architecture >= 100),
+                tail_mask_words=2 if fused_tail else 1,
+                has_num_pages=has_frozen,
             ),
             attrs=REDUCE_ATTRS,
         ),
@@ -887,7 +893,7 @@ def test_trellis_kv_nvidia_convrot_reduce_zero_spills(
     """Audit zero spills and SM12x PDL PTX for ConvRot reduce modes on NVIDIA."""
     pdl = architecture >= 100
     pdl_wait = (frozen_flat or (has_frozen and fused_tail)) and pdl
-    _assert_nvidia_zero_spills(
+    compiled = _assert_nvidia_zero_spills(
         ASTSource(
             _trellis_triton.trellis_kv_split_reduce_unrotate_kernel,
             CONVROT_REDUCE_SIG,
@@ -907,6 +913,8 @@ def test_trellis_kv_nvidia_convrot_reduce_zero_spills(
                 pdl_wait=pdl_wait,
                 pdl_launch_dependents=pdl,
                 pdl_max_grid_x=128,
+                tail_mask_words=2 if fused_tail else 1,
+                has_num_pages=has_frozen,
             ),
             attrs=REDUCE_ATTRS,
         ),
@@ -916,6 +924,8 @@ def test_trellis_kv_nvidia_convrot_reduce_zero_spills(
         pdl_wait=pdl_wait,
         pdl_launch=pdl,
     )
+    if head_dim == 256:
+        assert_warp32_lane_layout(compiled, expected_instr="shfl.sync.bfly.b32")
 
 
 _TRELLIS_BITONIC_UNION_MODES = (

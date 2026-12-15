@@ -448,6 +448,9 @@ def trellis_kv_prefill_m1_amd_kernel(  # noqa: C901 - multi-mode Gluon prefill k
     q_row_local = warp_id * 16 + lane16
     q_row_base = m_row_scalar + q_row_local.to(gl.int64)
 
+    eff_max_pages = _resolve_eff_max_pages(
+        num_pages_ptr, b, max_pages, is_sparse_blk4, has_frozen_page_cap
+    )
     if is_sparse_blk4:
         nb_off = (
             b * nb_sb
@@ -459,6 +462,7 @@ def trellis_kv_prefill_m1_amd_kernel(  # noqa: C901 - multi-mode Gluon prefill k
             if raw_nb < 0:
                 return
         active_items = gl.maximum(0, gl.minimum(raw_nb, max_blocks))
+        active_items = gl.where(eff_max_pages > 0, active_items, 0)
         total_tiles = (active_items + 15) // 16
     else:
         active_pages = gl.maximum(0, gl.minimum(gl.load(num_pages_ptr + b).to(gl.int32), max_pages))
@@ -475,6 +479,14 @@ def trellis_kv_prefill_m1_amd_kernel(  # noqa: C901 - multi-mode Gluon prefill k
         layout, threads, block_m, gqa, pack_gqa, has_window, has_tail_len,
         has_win_left, has_win_right,
     )  # fmt: skip
+    if t_start >= t_end:
+        lse_early = (bh_eff * split_k + split_id) * m_pad + q_row_base
+        gl.store(
+            lse_ptr + lse_early,
+            gl.full([threads], -float("inf"), gl.float32, layout),
+            mask=half == 0,
+        )
+        return
     if has_window:
         k_lo_clamped = k_lo_clamped - half * 8
         k_hi_clamped = k_hi_clamped - half * 8
@@ -578,9 +590,6 @@ def trellis_kv_prefill_m1_amd_kernel(  # noqa: C901 - multi-mode Gluon prefill k
         * mask_words
     )
 
-    eff_max_pages = _resolve_eff_max_pages(
-        num_pages_ptr, b, max_pages, is_sparse_blk4, has_frozen_page_cap
-    )
     blk_lim = gl.maximum(active_items - 1, 0)
     pg_lim = gl.maximum(eff_max_pages - 1, 0)
     if fast_prefetch:

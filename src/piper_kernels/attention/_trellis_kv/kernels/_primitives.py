@@ -8,6 +8,8 @@ from __future__ import annotations
 import triton
 import triton.language as tl
 
+from piper_kernels._triton.warp32 import warp_bfly4_f32
+
 LOG2E: tl.constexpr = tl.constexpr(1.4426950408889634)
 LN2: tl.constexpr = tl.constexpr(0.6931471805599453)
 
@@ -77,6 +79,70 @@ def _wht_inreg_rows(x, rows: tl.constexpr, head_dim: tl.constexpr):
         a, b = tl.split(x)
         x = tl.trans(tl.join(a + b, a - b), (0, 2, 1))
         return tl.reshape(x, (rows, 256)) * 0.0625
+
+
+@triton.jit
+def _wht4_local(v0, v1, v2, v3):
+    """Apply the 2-stage 4-point in-register Walsh-Hadamard butterfly."""
+    v0, v1 = v0 + v1, v0 - v1
+    v2, v3 = v2 + v3, v2 - v3
+    return v0 + v2, v1 + v3, v0 - v2, v1 - v3
+
+
+@triton.jit
+def _wht4_warp_stage(
+    v0, v1, v2, v3, lane, hi, xor_mask: tl.constexpr, accelerator_backend: tl.constexpr
+):
+    """Apply one cross-lane 4-wide Walsh-Hadamard butterfly stage across ``lane ^ xor_mask``."""
+    p0, p1, p2, p3 = warp_bfly4_f32(v0, v1, v2, v3, lane, xor_mask, accelerator_backend)
+    return (
+        tl.where(hi, p0 - v0, v0 + p0),
+        tl.where(hi, p1 - v1, v1 + p1),
+        tl.where(hi, p2 - v2, v2 + p2),
+        tl.where(hi, p3 - v3, v3 + p3),
+    )
+
+
+@triton.jit
+def _wht_warp32(x, head_dim: tl.constexpr, accelerator_backend: tl.constexpr):
+    """Zero-LDS 128/256-point normalized Walsh-Hadamard transform on a 32-lane warp/wave."""
+    lane = tl.arange(0, 32)
+    if head_dim == 128:
+        ev, od = tl.split(tl.reshape(x, (32, 2, 2)))
+        v0, v2 = tl.split(ev)
+        v1, v3 = tl.split(od)
+        v0, v1, v2, v3 = _wht4_local(v0, v1, v2, v3)
+        for sh in tl.static_range(5):
+            hi = (lane & (1 << sh)) != 0
+            v0, v1, v2, v3 = _wht4_warp_stage(
+                v0, v1, v2, v3, lane, hi, 1 << sh, accelerator_backend
+            )
+        return tl.reshape(tl.join(tl.join(v0, v2), tl.join(v1, v3)), (128,)) * 0.08838834764831845
+    else:
+        ev, od = tl.split(tl.reshape(x, (32, 4, 2)))
+        e04, e26 = tl.split(tl.reshape(ev, (32, 2, 2)))
+        o15, o37 = tl.split(tl.reshape(od, (32, 2, 2)))
+        v0, v4 = tl.split(e04)
+        v2, v6 = tl.split(e26)
+        v1, v5 = tl.split(o15)
+        v3, v7 = tl.split(o37)
+        v0, v1, v2, v3 = _wht4_local(v0, v1, v2, v3)
+        v4, v5, v6, v7 = _wht4_local(v4, v5, v6, v7)
+        v0, v4 = v0 + v4, v0 - v4
+        v1, v5 = v1 + v5, v1 - v5
+        v2, v6 = v2 + v6, v2 - v6
+        v3, v7 = v3 + v7, v3 - v7
+        for sh in tl.static_range(5):
+            hi = (lane & (1 << sh)) != 0
+            v0, v1, v2, v3 = _wht4_warp_stage(
+                v0, v1, v2, v3, lane, hi, 1 << sh, accelerator_backend
+            )
+            v4, v5, v6, v7 = _wht4_warp_stage(
+                v4, v5, v6, v7, lane, hi, 1 << sh, accelerator_backend
+            )
+        j_ev = tl.reshape(tl.join(tl.join(v0, v4), tl.join(v2, v6)), (32, 4))
+        j_od = tl.reshape(tl.join(tl.join(v1, v5), tl.join(v3, v7)), (32, 4))
+        return tl.reshape(tl.join(j_ev, j_od), (256,)) * 0.0625
 
 
 @triton.jit

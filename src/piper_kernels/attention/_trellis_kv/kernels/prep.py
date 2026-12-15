@@ -10,7 +10,7 @@ import triton.language as tl
 
 from piper_kernels._triton.primitives import gdc_launch_dependents, round_to_int8
 
-from ._primitives import LOG2E, _signed_hadamard_signs, _wht_inreg_rows
+from ._primitives import LOG2E, _signed_hadamard_signs, _wht_warp32
 
 
 @triton.jit
@@ -58,19 +58,12 @@ def trellis_kv_prep_query_int8_kernel(
     sparse_per_head: tl.constexpr = False,
     sparse_per_query: tl.constexpr = False,
     blks4_per_page: tl.constexpr = 16,
-    done_cnt_ptr=None,
-    total_tokens=0,
-    zero_done_cnt: tl.constexpr = False,
+    has_num_pages: tl.constexpr = False,
+    accelerator_backend: tl.constexpr = "cuda",
 ):
     """Apply signed-RHT INT8 query prep and/or sparse live-tail 4-token block bitmask packing."""
     gdc_launch_dependents(pdl_launch_dependents, pdl_max_grid_x)
     row_global = tl.program_id(0).to(tl.int64)
-
-    if zero_done_cnt:  # noqa: SIM102
-        if row_global == 0:
-            for t0 in range(0, total_tokens, 256):
-                offs = t0 + tl.arange(0, 256)
-                tl.store(done_cnt_ptr + offs, 0, mask=offs < total_tokens)
 
     if has_q_prep:  # noqa: SIM102
         if (not has_tail_mask) or (row_global < q_prep_ctas):
@@ -79,6 +72,9 @@ def trellis_kv_prep_query_int8_kernel(
             num_eff_heads = num_kv_heads if (pack_gqa or pack_per_query) else num_q_heads
             b = bh_eff // num_eff_heads
             h_eff = bh_eff % num_eff_heads
+            if has_num_pages:  # noqa: SIM102 - guard dummy pointer in Triton JIT
+                if tl.load(num_pages_ptr + b).to(tl.int32) <= 0:
+                    return
             d = tl.arange(0, head_dim)
 
             if pack_per_query:
@@ -113,9 +109,7 @@ def trellis_kv_prep_query_int8_kernel(
             else:
                 signs_v = _signed_hadamard_signs(d, head_dim)
                 q_f = tl.load(q_ptr + b * q_sb + hq * q_sh + sq * q_ss + d).to(tl.float32) * signs_v
-                q_rot = tl.reshape(
-                    _wht_inreg_rows(tl.reshape(q_f, (1, head_dim)), 1, head_dim), (head_dim,)
-                )
+                q_rot = _wht_warp32(q_f, head_dim, accelerator_backend)
 
                 amax = tl.max(tl.abs(q_rot), axis=0)
                 q_s = tl.maximum(amax * (1.0 / 127.0), 1e-12)

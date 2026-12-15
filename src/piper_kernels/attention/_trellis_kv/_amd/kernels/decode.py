@@ -394,12 +394,17 @@ def trellis_kv_decode_m0_amd_kernel(
     else:
         q_row_base = m_block * 16 + lane16.to(gl.int64)
 
+    eff_max_pages = _resolve_eff_max_pages(
+        num_pages_ptr, b, max_pages, is_sparse_blk4, has_frozen_page_cap
+    )
     if is_sparse_blk4:
         nb_off = b * nb_sb + (q_idx * nb_sq if sparse_per_query else 0)
         raw_nb = gl.load(num_blocks_ptr + nb_off).to(gl.int32)
         active_items = gl.maximum(0, gl.minimum(raw_nb, max_blocks))
         if has_page_table:
             active_items = gl.where(max_pages > 0, active_items, 0)
+        if has_frozen_page_cap:
+            active_items = gl.where(eff_max_pages > 0, active_items, 0)
         total_tiles = (active_items + tile_blks4 - 1) // tile_blks4
     else:
         active_pages = gl.maximum(0, gl.minimum(gl.load(num_pages_ptr + b).to(gl.int32), max_pages))
@@ -416,6 +421,33 @@ def trellis_kv_decode_m0_amd_kernel(
         layout, threads, block_m, gqa, pack_gqa, has_window, has_tail_len,
         has_win_left, has_win_right, tile_tok,
     )  # fmt: skip
+
+    compact_per_q: gl.constexpr = (not is_fallback_m0) and is_sparse_blk4 and sparse_per_query
+    out_m_step: gl.constexpr = gqa if compact_per_q else block_m
+    m_out_stride = m_pad if is_fallback_m0 else ((gqa * seq_q) if pack_gqa else seq_q)
+    if is_fallback_m0:
+        out_m_row = q_row_base
+        m_limit = gqa
+    elif compact_per_q and (m_blocks_per_q > 1):
+        sub_blk = m_block % m_blocks_per_q
+        out_m_row = (m_block // m_blocks_per_q) * gqa + sub_blk * block_m + lane16.to(gl.int64)
+        m_limit = gqa - sub_blk.to(gl.int32) * block_m
+    elif compact_per_q:
+        out_m_row = m_block * out_m_step + lane16.to(gl.int64)
+        m_limit = gqa
+    else:
+        out_m_row = m_block * out_m_step + lane16.to(gl.int64)
+        m_limit = m_out_stride - m_block.to(gl.int32) * block_m
+    m_ok = lane16 < m_limit
+    lse_split_base = (bh_eff * split_k + split_id) * m_out_stride + out_m_row
+    lse_mask = ((warp_id == 0) & (half == 0) & m_ok) if split_d else ((half == 0) & m_ok)
+    if t_start >= t_end:
+        gl.store(
+            lse_ptr + lse_split_base,
+            gl.full([threads], -float("inf"), gl.float32, layout),
+            mask=lse_mask,
+        )
+        return
 
     s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1, s_p400, s_neginf, s_neg_bias = _hoist_amd_consts(
         l_bits
@@ -467,9 +499,6 @@ def trellis_kv_decode_m0_amd_kernel(
     h_v_bs_off = h_kv * (page_tok * v_wpb)
     h_meta_off = h_kv * page_tok
     pt_row = page_table_ptr + b * pt_sb
-    eff_max_pages = _resolve_eff_max_pages(
-        num_pages_ptr, b, max_pages, is_sparse_blk4, has_frozen_page_cap
-    )
     bt_row = (
         blk_table_ptr
         + b * bt_s0
@@ -583,26 +612,7 @@ def trellis_kv_decode_m0_amd_kernel(
         if split_d:
             _barrier_wait()
 
-    compact_per_q: gl.constexpr = (not is_fallback_m0) and is_sparse_blk4 and sparse_per_query
-    out_m_step: gl.constexpr = gqa if compact_per_q else block_m
-    m_out_stride = m_pad if is_fallback_m0 else ((gqa * seq_q) if pack_gqa else seq_q)
-    if is_fallback_m0:
-        out_m_row = q_row_base
-        m_limit = gqa
-    elif compact_per_q and (m_blocks_per_q > 1):
-        sub_blk = m_block % m_blocks_per_q
-        out_m_row = (m_block // m_blocks_per_q) * gqa + sub_blk * block_m + lane16.to(gl.int64)
-        m_limit = gqa - sub_blk.to(gl.int32) * block_m
-    elif compact_per_q:
-        out_m_row = m_block * out_m_step + lane16.to(gl.int64)
-        m_limit = gqa
-    else:
-        out_m_row = m_block * out_m_step + lane16.to(gl.int64)
-        m_limit = m_out_stride - m_block.to(gl.int32) * block_m
-    m_ok = lane16 < m_limit
-
     out_row_base = ((bh_eff * split_k + split_id) * m_out_stride + out_m_row) * head_dim
-    lse_split_base = (bh_eff * split_k + split_id) * m_out_stride + out_m_row
 
     # Zero-barrier direct store: each warp owns 128 disjoint dims (1w D=128 or 2w Split-D D=256).
     has_any = running_denom > 0.0
@@ -615,7 +625,6 @@ def trellis_kv_decode_m0_amd_kernel(
     _store_direct_acc8_pair(out_rot_ptr, out_row_base, d_base, 1, half, a10, a11, inv_den, m_ok)
     _store_direct_acc8_pair(out_rot_ptr, out_row_base, d_base, 2, half, a20, a21, inv_den, m_ok)
     _store_direct_acc8_pair(out_rot_ptr, out_row_base, d_base, 3, half, a30, a31, inv_den, m_ok)
-    lse_mask = ((warp_id == 0) & (half == 0) & m_ok) if split_d else ((half == 0) & m_ok)
     gl.store(lse_ptr + lse_split_base, lse_val, mask=lse_mask)
 
 

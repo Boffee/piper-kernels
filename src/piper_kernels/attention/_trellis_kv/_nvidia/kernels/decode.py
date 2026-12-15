@@ -406,10 +406,13 @@ def trellis_kv_decode_m0_nvidia_kernel(  # noqa: C901 - multi-mode Gluon decode 
     q_row0 = m_row_base + gid
     q_row1 = q_row0 + 8
 
+    eff_max_pages = _resolve_eff_max_pages(
+        num_pages_ptr, b, max_pages, is_sparse_blk4, has_frozen_page_cap
+    )
     active_items, t_start, t_end, k_lo0, k_lo1, k_hi0, k_hi1 = _compute_tile_window_bounds(
         b, q_idx, m_block, split_id, q_row0, q_row1, zero_i32,
         num_pages_ptr, num_blocks_ptr, tail_len_ptr, nb_sb, nb_sq,
-        seq_q, max_pages, max_blocks, tail_cap, window_left, window_right, split_k,
+        seq_q, eff_max_pages, max_blocks, tail_cap, window_left, window_right, split_k,
         gqa, pack_gqa, is_sparse_blk4, sparse_per_query,
         has_window, has_win_left, has_win_right, has_tail_len,
         block_m, tile_tok, tile_blks4, page_tok,
@@ -427,6 +430,34 @@ def trellis_kv_decode_m0_nvidia_kernel(  # noqa: C901 - multi-mode Gluon decode 
     )  # fmt: skip
     gdc_wait(pdl_wait)
     gdc_launch_dependents(pdl_launch_dependents)
+    if t_start >= t_end:
+        compact_per_q_e: gl.constexpr = (not is_fallback_m0) and is_sparse_blk4 and sparse_per_query
+        compact_multi_blk_e: gl.constexpr = compact_per_q_e and (m_blocks_per_q > 1)
+        out_m_step_e: gl.constexpr = gqa if compact_per_q_e else block_m
+        m_out_stride_e = m_pad if is_fallback_m0 else ((gqa * seq_q) if pack_gqa else seq_q)
+        if is_fallback_m0:
+            m_row_e = m_row_base
+            m_lim_e = gqa
+        elif compact_multi_blk_e:
+            sub_e = m_block % m_blocks_per_q
+            m_row_e = (m_block // m_blocks_per_q) * gqa + sub_e * block_m
+            m_lim_e = gqa - sub_e * block_m
+        elif compact_per_q_e:
+            m_row_e = m_block * out_m_step_e
+            m_lim_e = gqa
+        else:
+            m_row_e = m_block * out_m_step_e
+            m_lim_e = m_out_stride_e - m_block * block_m
+        lse_base_e = (
+            (bh_eff.to(gl.int64) * split_k + split_id.to(gl.int64)) * m_out_stride_e
+            + m_row_e.to(gl.int64)
+            + gid.to(gl.int64)
+        )
+        neg_inf_e = gl.full([threads], -float("inf"), gl.float32, layout)
+        is_w0_t0 = (warp_id == 0) & (tid4 == 0)
+        gl.store(lse_ptr + lse_base_e, neg_inf_e, mask=is_w0_t0 & (gid < m_lim_e))
+        gl.store(lse_ptr + lse_base_e + 8, neg_inf_e, mask=is_w0_t0 & ((gid + 8) < m_lim_e))
+        return
     q_scale0 = zero_f32 if stream_q_scale else gl.load(q_scale_ptr + bh_row0)
     q_scale1 = zero_f32 if stream_q_scale else gl.load(q_scale_ptr + bh_row0 + 8)
 
@@ -456,9 +487,6 @@ def trellis_kv_decode_m0_nvidia_kernel(  # noqa: C901 - multi-mode Gluon decode 
     running_denom1 = zero_f32
 
     pt_row = page_table_ptr + b.to(gl.int64) * pt_sb
-    eff_max_pages = _resolve_eff_max_pages(
-        num_pages_ptr, b, max_pages, is_sparse_blk4, has_frozen_page_cap
-    )
     bt_row = (
         blk_table_ptr
         + b.to(gl.int64) * bt_s0

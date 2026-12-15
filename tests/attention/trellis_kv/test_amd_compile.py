@@ -40,6 +40,7 @@ from ._compile_specs import (
     STAGE1_SIG,
     UNION_ATTRS,
     UNION_SIG,
+    assert_warp32_lane_layout,
     build_sig,
     decode_constexprs,
     div16_attrs,
@@ -243,6 +244,8 @@ def _compile_reduce_convrot_amd(
         has_static_scale=static_scale,
         use_last_cta_quant=(not static_scale) or needs_stride64,
         num_heads_pad=num_heads_pad,
+        tail_mask_words=2 if fused_tail else 1,
+        has_num_pages=has_frozen,
     )
 
 
@@ -290,22 +293,27 @@ def test_trellis_kv_amd_live_tail_zero_spills(
             attrs=LIVE_TAIL_ATTRS,
         ),
         target=hip_target("gfx1201"),
-        options={"num_warps": tail.warps, "num_stages": tail.stages},
+        options={
+            "num_warps": tail.warps,
+            "num_stages": tail.stages,
+            **amd_compiler_workarounds.lds_only_fence_options(True),
+        },
     )
-    assert_amdgcn_clean(compiled, max_sgpr_spills=0, check_global_scratch=True)
+    assert_amdgcn_clean(
+        compiled, max_sgpr_spills=0, check_global_scratch=True, check_lds_only_fences=True
+    )
 
 
 @pytest.mark.parametrize(
-    ("head_dim", "has_q", "has_tm", "spq", "sph", "zero_done"),
+    ("head_dim", "has_q", "has_tm", "spq", "sph"),
     [
-        pytest.param(128, True, False, False, False, False, id="d128-q-only"),
-        pytest.param(128, True, False, False, False, True, id="d128-q-zero"),
-        pytest.param(128, True, True, False, False, True, id="d128-q-tm"),
-        pytest.param(128, True, True, True, False, False, id="d128-q-tm-pq"),
-        pytest.param(128, True, True, True, True, True, id="d128-q-tm-pq-ph-zero"),
-        pytest.param(128, False, True, True, True, True, id="d128-tm-only"),
-        pytest.param(256, True, False, False, False, True, id="d256-q-zero"),
-        pytest.param(256, True, True, True, True, True, id="d256-q-tm-pq-ph-zero"),
+        pytest.param(128, True, False, False, False, id="d128-q-only"),
+        pytest.param(128, True, True, False, False, id="d128-q-tm"),
+        pytest.param(128, True, True, True, False, id="d128-q-tm-pq"),
+        pytest.param(128, True, True, True, True, id="d128-q-tm-pq-ph"),
+        pytest.param(128, False, True, True, True, id="d128-tm-only"),
+        pytest.param(256, True, False, False, False, id="d256-q-only"),
+        pytest.param(256, True, True, True, True, id="d256-q-tm-pq-ph"),
     ],
 )
 def test_trellis_kv_amd_prep_query_zero_spills(
@@ -314,7 +322,6 @@ def test_trellis_kv_amd_prep_query_zero_spills(
     has_tm: bool,
     spq: bool,
     sph: bool,
-    zero_done: bool,
 ) -> None:
     compiled_pq = triton.compile(
         ASTSource(
@@ -334,7 +341,8 @@ def test_trellis_kv_amd_prep_query_zero_spills(
                 "sparse_per_head": sph,
                 "sparse_per_query": spq,
                 "blks4_per_page": 16,
-                "zero_done_cnt": zero_done,
+                "has_num_pages": has_q,
+                "accelerator_backend": "hip",
             },
             attrs=PREP_Q_ATTRS,
         ),
@@ -342,6 +350,12 @@ def test_trellis_kv_amd_prep_query_zero_spills(
         options={"num_warps": 1},
     )
     assert_amdgcn_clean(compiled_pq, max_sgpr_spills=0, check_global_scratch=True)
+    if has_q:
+        assert_warp32_lane_layout(compiled_pq, expected_instr="ds_bpermute_b32")
+        if not has_tm:
+            assert compiled_pq.metadata.shared == 0, (
+                f"Expected 0 B LDS for wave32 WHT D={head_dim}, got {compiled_pq.metadata.shared}"
+            )
 
 
 def test_trellis_kv_amd_sparse_union_hash_zero_spills() -> None:
@@ -425,9 +439,9 @@ def test_trellis_kv_amd_split_kv_stage1_zero_spills(head_dim: int) -> None:
     assert_amdgcn_clean(compiled_s1, max_sgpr_spills=0, check_global_scratch=True)
 
 
-# Full 11-mode float reduce matrix at highest-pressure D=256, plus a 4-case D=128 covering
-# subset spanning all 4 ReduceConfig tiers (BLOCK_S=4/8/16/32), frozen_per_query, frozen_flat,
-# fused_tail, and tail-only mode.
+# Full 12-mode float reduce matrix at highest-pressure D=256, plus a 5-case D=128 covering
+# subset spanning all ReduceConfig tiers (BLOCK_S=4/8/16/32 across gfx1200 & gfx1201),
+# frozen_per_query, frozen_flat, fused_tail (2-word tail mask), has_num_pages, and tail-only.
 _TRELLIS_REDUCE_AMD_MODES = (
     (False, 1, 1, False, 4, 1, False, False, True),
     (False, 1, 1, True, 4, 1, True, False, True),
@@ -435,6 +449,7 @@ _TRELLIS_REDUCE_AMD_MODES = (
     (False, 1, 1, False, 4, 1, True, True, False),
     (False, 1, 1, False, 8, 2, False, False, True),
     (False, 1, 1, True, 8, 2, True, True, True),
+    (False, 1, 1, False, 16, 4, True, True, True),
     (False, 1, 1, False, 16, 8, True, True, True),
     (False, 1, 1, False, 32, 8, True, False, True),
     (False, 1, 1, False, 32, 8, True, True, True),
@@ -444,7 +459,7 @@ _TRELLIS_REDUCE_AMD_MODES = (
 _TRELLIS_REDUCE_AMD_CASES = arch_covering_params(
     _TRELLIS_REDUCE_AMD_MODES,
     primary=256,
-    canaries=[(128, _TRELLIS_REDUCE_AMD_MODES[i]) for i in (3, 5, 6, 10)],
+    canaries=[(128, _TRELLIS_REDUCE_AMD_MODES[i]) for i in (3, 5, 6, 7, 11)],
     id_fn=lambda d, c: (
         f"d{d}-bs{c[4]}-nw{c[5]}-fpq{int(c[0])}-flat{int(c[3])}-"
         f"g{int(c[6])}-ft{int(c[7])}-fr{int(c[8])}"
@@ -491,20 +506,23 @@ def test_trellis_kv_amd_reduce_unrotate_zero_spills(
         frozen_group_q=frozen_group_q,
         frozen_flat=frozen_flat,
         has_gate=has_gate,
+        tail_mask_words=2 if fused_tail else 1,
+        has_num_pages=has_frozen,
     )
     assert_amdgcn_clean(
         compiled_r, max_sgpr_spills=0, check_global_scratch=True, check_lds_only_fences=True
     )
 
 
-# Full 8-mode ConvRot reduce matrix on D=128 (exercises stride-64 handoff across all tiers),
-# plus 4 covering D=256 modes (including static_scale=True with needs_done_cnt=False).
+# Full 9-mode ConvRot reduce matrix on D=128 (exercises stride-64 handoff across all tiers),
+# plus 6 covering D=256 modes (gs=16/64/256 wave32 H4, gfx1201 bs=16 nw=4, static_scale, tail-only).
 _TRELLIS_CONVROT_REDUCE_AMD_MODES = (
     (16, False, 16, 32, 8, False, False, True),
     (64, False, 16, 32, 8, False, True, True),
     (256, False, 16, 32, 8, False, False, True),
     (256, False, 32, 32, 8, False, True, True),
     (256, False, 16, 16, 8, False, True, True),
+    (256, False, 16, 16, 4, False, True, True),
     (256, False, 16, 8, 4, True, True, True),
     (256, True, 16, 32, 8, False, True, True),
     (256, False, 32, 4, 4, False, True, False),
@@ -512,9 +530,10 @@ _TRELLIS_CONVROT_REDUCE_AMD_MODES = (
 _TRELLIS_CONVROT_REDUCE_AMD_CASES = arch_covering_params(
     _TRELLIS_CONVROT_REDUCE_AMD_MODES,
     primary=128,
-    canaries=[(256, _TRELLIS_CONVROT_REDUCE_AMD_MODES[i]) for i in (0, 5, 6, 7)],
+    canaries=[(256, _TRELLIS_CONVROT_REDUCE_AMD_MODES[i]) for i in (0, 1, 5, 6, 7, 8)],
     id_fn=lambda d, c: (
-        f"d{d}-gs{c[0]}-st{int(c[1])}-hp{c[2]}-bs{c[3]}-flat{int(c[5])}-ft{int(c[6])}-fr{int(c[7])}"
+        f"d{d}-gs{c[0]}-st{int(c[1])}-hp{c[2]}-bs{c[3]}-nw{c[4]}-"
+        f"flat{int(c[5])}-ft{int(c[6])}-fr{int(c[7])}"
     ),
 )
 
@@ -564,9 +583,12 @@ def test_trellis_kv_amd_convrot_reduce_zero_spills(
         check_global_scratch=True,
         check_lds_only_fences=not needs_done_cnt,
     )
+    if head_dim == 256:
+        assert_warp32_lane_layout(compiled_c, expected_instr="ds_bpermute_b32")
     if needs_done_cnt:
         assert "s_wait_storecnt 0x0" in amdgcn
         assert "global_atomic_add_u32" in amdgcn
+        assert "global_atomic_swap_b32" in amdgcn
         assert "scope:SCOPE_DEV" in amdgcn
     else:
         assert "global_atomic_add_u32" not in amdgcn
@@ -628,9 +650,9 @@ def test_trellis_kv_amd_quantize_convrot_stride64_zero_spills(
     )
 
 
-@pytest.mark.parametrize("kind", ["m0", "reduce_float", "reduce_convrot"])
+@pytest.mark.parametrize("kind", ["m0", "prep", "reduce_float", "reduce_convrot"])
 def test_trellis_kv_amd_gfx1200_smoke_compilation(kind: str) -> None:
-    """Keep lightweight gfx1200 target smoke coverage for Trellis KV MODE 0 and reduce."""
+    """Keep lightweight gfx1200 target smoke coverage for Trellis KV MODE 0, prep, and reduce."""
     if kind == "m0":
         compiled_m0 = _compile_trellis_m0_amd(
             "gfx1200",
@@ -645,6 +667,37 @@ def test_trellis_kv_amd_gfx1200_smoke_compilation(kind: str) -> None:
             compiled_m0, max_sgpr_spills=0, check_global_scratch=True, check_lds_only_fences=True
         )
         return
+    if kind == "prep":
+        compiled_pq = triton.compile(
+            ASTSource(
+                _trellis_triton.trellis_kv_prep_query_int8_kernel,
+                PREP_Q_SIG,
+                constexprs={
+                    "gqa": 8,
+                    "pack_gqa": True,
+                    "head_dim": 256,
+                    "pack_per_query": False,
+                    "m_pad_per_q": 1,
+                    "frozen_group_q": 1,
+                    "pdl_launch_dependents": False,
+                    "pdl_max_grid_x": 0,
+                    "has_q_prep": True,
+                    "has_tail_mask": False,
+                    "sparse_per_head": False,
+                    "sparse_per_query": False,
+                    "blks4_per_page": 16,
+                    "has_num_pages": True,
+                    "accelerator_backend": "hip",
+                },
+                attrs=PREP_Q_ATTRS,
+            ),
+            target=hip_target("gfx1200"),
+            options={"num_warps": 1},
+        )
+        assert_amdgcn_clean(compiled_pq, max_sgpr_spills=0, check_global_scratch=True)
+        assert compiled_pq.metadata.shared == 0
+        assert_warp32_lane_layout(compiled_pq, expected_instr="ds_bpermute_b32")
+        return
     if kind == "reduce_float":
         compiled_red = _compile_reduce_amd(
             "gfx1200",
@@ -652,6 +705,8 @@ def test_trellis_kv_amd_gfx1200_smoke_compilation(kind: str) -> None:
             block_s=32,
             num_warps=8,
             fused_tail=True,
+            tail_mask_words=2,
+            has_num_pages=True,
         )
         assert_amdgcn_clean(
             compiled_red, max_sgpr_spills=0, check_global_scratch=True, check_lds_only_fences=True
@@ -666,8 +721,10 @@ def test_trellis_kv_amd_gfx1200_smoke_compilation(kind: str) -> None:
         fused_tail=True,
     )
     amdgcn = assert_amdgcn_clean(compiled_conv, max_sgpr_spills=0, check_global_scratch=True)
+    assert_warp32_lane_layout(compiled_conv, expected_instr="ds_bpermute_b32")
     assert "s_wait_storecnt 0x0" in amdgcn
     assert "global_atomic_add_u32" in amdgcn
+    assert "global_atomic_swap_b32" in amdgcn
 
 
 def _compile_trellis_encoder_amd(
@@ -792,21 +849,39 @@ def test_trellis_kv_amd_stage_config() -> None:
     assert m1_plan.use_last_cta_quant is True
     assert m1_plan.run_pre_reduce is None
     assert m1_plan.prep_kwargs == {}
-    assert m1_plan.tail_kwargs == {}
-    assert m1_plan.reduce_block_s == 8
-    assert m1_plan.reduce_num_warps == 4
+    assert m1_plan.tail_kwargs == amd_compiler_workarounds.lds_only_fence_options(True)
+    assert m1_plan.reduce_block_s == 32
+    assert m1_plan.reduce_num_warps == 8
     assert m1_plan.reduce_kwargs == amd_compiler_workarounds.lds_only_fence_options(True)
     assert m1_plan.quant_stride64_kwargs == amd_compiler_workarounds.lds_only_fence_options(True)
     assert m1_plan.quant_groups_kwargs == {}
 
-    # seq_q > 1 caps fused tail at 16, and total_tokens > 16 switches to parallel quant.
+    # Both seq_q=1 and seq_q<=8 fuse tails up to cap=192; cap>192 switches to separate tail,
+    # and total_tokens > 16 switches to parallel quant.
+    verify_fused_plan = amd_be.plan(
+        make_attention_inputs(
+            inputs_cls,
+            batch=1,
+            seq_q=4,
+            max_pages=16,
+            tail_cap=192,
+            has_tail=True,
+            active_pages_hint=16,
+            use_fused_convrot=True,
+            needs_rot_buf=True,
+        ),
+        num_wgps=32,
+    )
+    assert verify_fused_plan.use_fused_small_tail is True
+    assert verify_fused_plan.use_last_cta_quant is True
+
     batch_plan = amd_be.plan(
         make_attention_inputs(
             inputs_cls,
             batch=8,
             seq_q=4,
             max_pages=4,
-            tail_cap=32,
+            tail_cap=256,
             has_tail=True,
             active_pages_hint=4,
             use_fused_convrot=True,
@@ -875,7 +950,7 @@ def test_trellis_kv_amd_stage_config() -> None:
 
 
 def test_trellis_kv_amd_compile_matrices_cover_arch_tunings() -> None:
-    """Guard against silent drift when gfx1201 ARCH_TUNINGS tail rules are autotuned."""
+    """Guard against silent drift when AMD ARCH_TUNINGS tail/reduce rules are autotuned."""
     tail_rules = _trellis_amd_tuning.ARCH_TUNINGS["gfx1201"].tail.rules
     assert {(r.d, r.cfg) for r in tail_rules} == {
         (
@@ -884,3 +959,11 @@ def test_trellis_kv_amd_compile_matrices_cover_arch_tunings() -> None:
         )
         for p in _TRELLIS_LIVE_TAIL_AMD_HEAD_M_CASES
     }
+    covered_float_reduce = {(p.values[5], p.values[6]) for p in _TRELLIS_REDUCE_AMD_CASES}
+    covered_convrot_reduce = {(p.values[4], p.values[5]) for p in _TRELLIS_CONVROT_REDUCE_AMD_CASES}
+    for arch_name in ("gfx1200", "gfx1201"):
+        reduce_rules = _trellis_amd_tuning.ARCH_TUNINGS[arch_name].reduce.rules
+        assert {(r.cfg.block_s, r.cfg.warps) for r in reduce_rules} <= covered_float_reduce
+        assert {(r.cfg.block_s, r.cfg.last_cta_warps) for r in reduce_rules} <= (
+            covered_convrot_reduce
+        )

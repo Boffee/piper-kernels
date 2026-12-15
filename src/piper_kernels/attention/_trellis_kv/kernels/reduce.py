@@ -96,17 +96,20 @@ def _reduce_lse_chunk(
         lse_ptr + (bh_f * split_k + s_idx) * m_pad + m_f, mask=s_mask, other=-float("inf")
     )
     max_lse = tl.max(lse_blk, axis=0)
-    safe_m = tl.where(max_lse > -float("inf"), max_lse, 0.0)
-    w_blk = tl.where(s_mask & (lse_blk > -float("inf")), tl.math.exp2(lse_blk - safe_m), 0.0)
-    den = tl.sum(w_blk, axis=0)
-    o_blk = tl.load(
-        out_rot_ptr + ((bh_f * split_k + s_idx[:, None]) * m_pad + m_f) * head_dim + d[None, :],
-        mask=s_mask[:, None],
-        other=0.0,
-    )
-    acc = tl.sum(o_blk * w_blk[:, None], axis=0)
-    inv_d, lse_out = _finalize_lse(max_lse, den)
-    return acc * inv_d, lse_out
+    acc = tl.zeros((head_dim,), dtype=tl.float32)
+    lse_out = max_lse
+    if max_lse > -float("inf"):
+        valid_s = s_mask & (lse_blk > -float("inf"))
+        w_blk = tl.where(valid_s, tl.math.exp2(lse_blk - max_lse), 0.0)
+        den = tl.sum(w_blk, axis=0)
+        o_blk = tl.load(
+            out_rot_ptr + ((bh_f * split_k + s_idx[:, None]) * m_pad + m_f) * head_dim + d[None, :],
+            mask=valid_s[:, None],
+            other=0.0,
+        )
+        inv_d, lse_out = _finalize_lse(max_lse, den)
+        acc = tl.sum(o_blk * w_blk[:, None], axis=0) * inv_d
+    return acc, lse_out
 
 
 @triton.jit
@@ -209,6 +212,7 @@ def _fused_small_tail_1d(
     has_right: tl.constexpr,
     sparse_tail: tl.constexpr,
     n_blk: tl.constexpr = 8,
+    tail_mask_words: tl.constexpr = 1,
 ):
     """Fused direct BF16/FP16 small live-tail attention for 1-CTA/head reduce."""
     t_lo, t_hi_excl, open_start = _compute_small_tail_bounds(
@@ -220,13 +224,28 @@ def _fused_small_tail_1d(
 
     if t_lo < t_hi_excl:
         q_vec = tl.load(q_row_ptr + d).to(tl.float32) * sm_scale_log2
-        if sparse_tail:
-            tm_word = tl.load(tm_ptr).to(tl.uint32)
+        if sparse_tail and tail_mask_words <= 2:
+            tm_w0 = tl.load(tm_ptr).to(tl.uint32)
+            tm_w1 = tl.load(tm_ptr + 1).to(tl.uint32) if tail_mask_words == 2 else tm_w0
+        else:
+            tm_w0 = tl.full((), 0, dtype=tl.uint32)
+            tm_w1 = tm_w0
 
         for t_base in range(t_lo, t_hi_excl, n_blk):
             t_offs = t_base + tl.arange(0, n_blk)
             valid = t_offs < t_hi_excl
             if sparse_tail:
+                if tail_mask_words <= 1:
+                    tm_word = tm_w0
+                elif tail_mask_words == 2:
+                    tm_word = tl.where(t_offs < 128, tm_w0, tm_w1)
+                else:
+                    w_idx = t_offs >> 7
+                    tm_word = tl.load(
+                        tm_ptr + w_idx.to(tl.int64),
+                        mask=valid & (w_idx < tail_mask_words),
+                        other=0,
+                    ).to(tl.uint32)
                 blk_bit = ((t_offs >> 2) & 31).to(tl.uint32)
                 in_sel_blk = ((tm_word >> blk_bit) & 1) != 0
                 valid = valid & (in_sel_blk | (t_offs >= open_start))
@@ -319,6 +338,7 @@ def _quantize_convrot_token_last_cta(
     needs_stride64: tl.constexpr,
     has_static_scale: tl.constexpr,
     recip_scale: tl.constexpr,
+    accelerator_backend: tl.constexpr = "cuda",
 ):
     """Quantize one token's L2-coherent rotated heads to INT8 inside the last finishing CTA."""
     if needs_stride64:
@@ -336,6 +356,7 @@ def _quantize_convrot_token_last_cta(
             ".cg",
         )
     else:
+        q_blk: tl.constexpr = 4096 if accelerator_backend == "hip" else 1024
         h_idx = tl.arange(0, num_heads_pad)
         amax = tl.max(
             tl.load(
@@ -350,8 +371,8 @@ def _quantize_convrot_token_last_cta(
         safe_scale = tl.where(scale > 0.0, scale, 1.0)
         in_feats = num_q_heads * head_dim
         tok_base = tok * in_feats.to(tl.int64)
-        q_chunk = tl.arange(0, 1024)
-        for off0 in range(0, in_feats, 1024):
+        q_chunk = tl.arange(0, q_blk)
+        for off0 in range(0, in_feats, q_blk):
             col = off0 + q_chunk
             in_col = col < in_feats
             vals = tl.load(
@@ -446,6 +467,9 @@ def trellis_kv_split_reduce_unrotate_kernel(  # noqa: C901 - multi-mode Triton r
     sparse_tail: tl.constexpr = False,
     sparse_per_head: tl.constexpr = False,
     sparse_per_query: tl.constexpr = False,
+    tail_mask_words: tl.constexpr = 1,
+    num_pages_ptr=None,
+    has_num_pages: tl.constexpr = False,
 ):
     """Unified Split-KV reduce + inverse RHT + small tail + sinks + gate + ConvRot INT8."""
     pid = tl.program_id(0).to(tl.int64)
@@ -518,41 +542,51 @@ def trellis_kv_split_reduce_unrotate_kernel(  # noqa: C901 - multi-mode Triton r
             has_right=has_tail_right,
             sparse_tail=sparse_tail,
             n_blk=tail_n_blk,
+            tail_mask_words=tail_mask_words,
         )
 
     gdc_wait(pdl_wait)
     gdc_launch_dependents(pdl_launch_dependents, pdl_max_grid_x)
 
     if has_frozen:
-        if split_k == 1:
-            lse_f = tl.load(lse_ptr + bh_f * m_pad + m_f)
-            acc_f_rot = tl.load(out_rot_ptr + (bh_f * m_pad + m_f) * head_dim + d)
-        else:
-            zero64 = tl.zeros((), dtype=tl.int64)
-            acc_f_rot, lse_f = _reduce_lse_chunk(
-                out_rot_ptr, lse_ptr, bh_f, m_f, m_pad, split_k, zero64, d, block_s, head_dim
-            )
-            for s_base in range(block_s, split_k, block_s):
-                acc_c, lse_c = _reduce_lse_chunk(
-                    out_rot_ptr,
-                    lse_ptr,
-                    bh_f,
-                    m_f,
-                    m_pad,
-                    split_k,
-                    zero64 + s_base,
-                    d,
-                    block_s,
-                    head_dim,
+        lse_f = tl.full((), -float("inf"), dtype=tl.float32)
+        acc_f = tl.zeros((head_dim,), dtype=tl.float32)
+        skip_frozen = tl.load(num_pages_ptr + b).to(tl.int32) <= 0 if has_num_pages else False
+        if not skip_frozen:
+            if split_k == 1:
+                lse_f = tl.load(lse_ptr + bh_f * m_pad + m_f)
+                acc_f_rot = acc_f
+                if lse_f > -float("inf"):
+                    acc_f_rot = tl.load(out_rot_ptr + (bh_f * m_pad + m_f) * head_dim + d)
+            else:
+                zero64 = tl.zeros((), dtype=tl.int64)
+                acc_f_rot, lse_f = _reduce_lse_chunk(
+                    out_rot_ptr, lse_ptr, bh_f, m_f, m_pad, split_k, zero64, d, block_s, head_dim
                 )
-                acc_f_rot, lse_f = _merge_lse_pair(acc_f_rot, lse_f, acc_c, lse_c)
-        signs_v = _signed_hadamard_signs(d, head_dim)
-        acc_f = (
-            tl.reshape(
-                _wht_inreg_rows(tl.reshape(acc_f_rot, (1, head_dim)), 1, head_dim), (head_dim,)
-            )
-            * signs_v
-        )
+                for s_base in range(block_s, split_k, block_s):
+                    acc_c, lse_c = _reduce_lse_chunk(
+                        out_rot_ptr,
+                        lse_ptr,
+                        bh_f,
+                        m_f,
+                        m_pad,
+                        split_k,
+                        zero64 + s_base,
+                        d,
+                        block_s,
+                        head_dim,
+                    )
+                    if lse_c > -float("inf"):
+                        acc_f_rot, lse_f = _merge_lse_pair(acc_f_rot, lse_f, acc_c, lse_c)
+            if lse_f > -float("inf"):
+                signs_v = _signed_hadamard_signs(d, head_dim)
+                acc_f = (
+                    tl.reshape(
+                        _wht_inreg_rows(tl.reshape(acc_f_rot, (1, head_dim)), 1, head_dim),
+                        (head_dim,),
+                    )
+                    * signs_v
+                )
 
     if has_tail and (not tail_before_wait):
         if fused_tail:
@@ -586,6 +620,7 @@ def trellis_kv_split_reduce_unrotate_kernel(  # noqa: C901 - multi-mode Triton r
                 has_right=has_tail_right,
                 sparse_tail=sparse_tail,
                 n_blk=tail_n_blk,
+                tail_mask_words=tail_mask_words,
             )
         elif tail_split_k == 1:
             lse_t = tl.load(tail_lse_ptr + bh_t * m_pad_tail + m_t)
@@ -641,7 +676,19 @@ def trellis_kv_split_reduce_unrotate_kernel(  # noqa: C901 - multi-mode Triton r
     tl.store(final_lse_ptr + pid, lse_ln)
 
     if convrot_h4_groups > 0:
-        out_final = rotate_hadamard_groups(out_final, head_dim, convrot_h4_groups, normalize=True)
+        use_w32_h4: tl.constexpr = head_dim == 256 and (
+            convrot_h4_groups == 16  # noqa: PLR1714 - Triton constexpr avoids set membership
+            or convrot_h4_groups == 64
+            or convrot_h4_groups == 256
+        )
+        out_final = rotate_hadamard_groups(
+            out_final,
+            head_dim,
+            convrot_h4_groups,
+            normalize=True,
+            use_warp32=use_w32_h4,
+            accelerator_backend=accelerator_backend,
+        )
         if has_static_scale and (not needs_stride64):
             scale = tl.load(static_scale_ptr).to(tl.float32)
             safe_scale = tl.where(scale > 0.0, scale, 1.0)
@@ -659,7 +706,9 @@ def trellis_kv_split_reduce_unrotate_kernel(  # noqa: C901 - multi-mode Triton r
                     tl.max(tl.abs(out_final), axis=0),
                     cache_modifier=".cg",
                 )
-            if arrive_last_cta(done_cnt_ptr + tok, num_q_heads, accelerator_backend):
+            if arrive_last_cta(
+                done_cnt_ptr + tok, num_q_heads, accelerator_backend, reset_on_last=True
+            ):
                 _quantize_convrot_token_last_cta(
                     rot_buf_ptr,
                     grp_amax_ptr,
@@ -673,6 +722,7 @@ def trellis_kv_split_reduce_unrotate_kernel(  # noqa: C901 - multi-mode Triton r
                     needs_stride64,
                     has_static_scale,
                     recip_scale,
+                    accelerator_backend,
                 )
         else:
             tl.store(rot_buf_ptr + pid * head_dim + d, out_final)

@@ -12,7 +12,11 @@ from functools import cache
 import torch
 import triton
 
-from piper_kernels._triton.runtime import device_context, supports_device
+from piper_kernels._triton.runtime import (
+    acquire_last_cta_counters,
+    device_context,
+    supports_device,
+)
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.weights._convrot.int8.dispatch import rotate_quantize_input
 
@@ -453,13 +457,13 @@ class _DispatchContext:
     is_sparse: bool
     sparse_per_head: bool
     sparse_per_query: bool
+    has_num_pages: bool
     has_frozen_page_cap: bool
     dummy_i32: torch.Tensor
     np_arg: torch.Tensor
     orig_route: _SparseRouteBuffers
     tail_mask: _SparseTailMask
     done_cnt: torch.Tensor
-    zero_done_in_prep: bool
     plan: AttentionPlan
 
 
@@ -583,22 +587,6 @@ def _alloc_attention_outputs(
     return final_out, final_lse, final_qscale
 
 
-def _alloc_done_cnt(
-    dev: torch.device,
-    total_tokens: int,
-    *,
-    use_last_cta: bool,
-    zero_in_prep: bool,
-    dummy_i32: torch.Tensor,
-) -> torch.Tensor:
-    """Allocate the last-CTA completion counter when fused ConvRot quant is active."""
-    if zero_in_prep:
-        return torch.empty((total_tokens,), dtype=torch.int32, device=dev)
-    if use_last_cta:
-        return torch.zeros((total_tokens,), dtype=torch.int32, device=dev)
-    return dummy_i32
-
-
 def _launch_query_prep(
     ctx: _DispatchContext,
     q_in: torch.Tensor,
@@ -647,9 +635,8 @@ def _launch_query_prep(
             sparse_per_head=tm.per_head,
             sparse_per_query=tm.per_query,
             blks4_per_page=plan.blks4_per_page,
-            done_cnt_ptr=ctx.done_cnt,
-            total_tokens=plan.total_tokens,
-            zero_done_cnt=ctx.zero_done_in_prep,
+            has_num_pages=ctx.has_num_pages,
+            accelerator_backend=plan.accel_backend,
             num_warps=1,
             **plan.prep_kwargs,
         )
@@ -913,6 +900,7 @@ def _build_fused_tail_kwargs(ctx: _DispatchContext, tail: _TailRuntime) -> dict[
         "sparse_tail": tm.active,
         "sparse_per_head": tm.per_head,
         "sparse_per_query": tm.per_query,
+        "tail_mask_words": tm.words if tm.active else 1,
     }
 
 
@@ -1018,6 +1006,8 @@ def _run_reduce_and_epilogue_stage(
             block_s=plan.reduce_block_s,
             accelerator_backend=plan.accel_backend,
             recip_scale=plan.recip_scale,
+            num_pages_ptr=ctx.np_arg,
+            has_num_pages=ctx.has_num_pages,
             num_warps=plan.reduce_num_warps,
             **fused_tail_kwargs,
             **plan.reduce_kwargs,
@@ -1252,13 +1242,10 @@ def run_trellis_kv_attention_dispatch(  # noqa: PLR0913
             per_head=use_sparse_tail_mask and sparse_per_head,
             dummy_i32=dummy_i32,
         )
-        zero_done_in_prep = epilogue.use_last_cta and (has_frozen or tail_mask.active)
-        done_cnt = _alloc_done_cnt(
-            dev,
-            plan.total_tokens,
-            use_last_cta=epilogue.use_last_cta,
-            zero_in_prep=zero_done_in_prep,
-            dummy_i32=dummy_i32,
+        done_cnt = (
+            acquire_last_cta_counters(dev, plan.total_tokens)
+            if epilogue.use_last_cta
+            else dummy_i32
         )
 
         ctx = _DispatchContext(
@@ -1279,13 +1266,13 @@ def run_trellis_kv_attention_dispatch(  # noqa: PLR0913
             is_sparse=is_sparse,
             sparse_per_head=sparse_per_head,
             sparse_per_query=sparse_per_query,
+            has_num_pages=num_pages is not None,
             has_frozen_page_cap=is_sparse and (num_pages is not None),
             dummy_i32=dummy_i32,
             np_arg=num_pages if num_pages is not None else dummy_i32,
             orig_route=orig_route,
             tail_mask=tail_mask,
             done_cnt=done_cnt,
-            zero_done_in_prep=zero_done_in_prep,
             plan=plan,
         )
 

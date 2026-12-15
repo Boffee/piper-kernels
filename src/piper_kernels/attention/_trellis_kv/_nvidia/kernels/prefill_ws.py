@@ -420,6 +420,17 @@ def _m1_ws_consumer(
     row_in_blk0 = m_warp * 16 + gid
     q_row0 = m_block * block_m + row_in_blk0
 
+    if t_start >= t_end:
+        if not skip_cta:
+            lse_base_e = (
+                bh_eff.to(gl.int64) * split_k + split_id.to(gl.int64)
+            ) * m_pad + q_row0.to(gl.int64)
+            neg_inf_e = gl.full([cons_threads], -float("inf"), gl.float32, layout)
+            lse_m_e = ((d_half == 0) & (tid4 == 0)) if split_d else (tid4 == 0)
+            gl.store(lse_ptr + lse_base_e, neg_inf_e, mask=lse_m_e)
+            gl.store(lse_ptr + lse_base_e + 8, neg_inf_e, mask=lse_m_e)
+        return
+
     if has_window:
         _ai, _ts, _te, k_lo0, k_lo1, k_hi0, k_hi1 = _compute_tile_window_bounds(
             b, q_idx, m_block, split_id, q_row0, q_row0 + 8, zero_i32,
@@ -620,6 +631,9 @@ def trellis_kv_prefill_m1_ws_nvidia_kernel(
     )
 
     zero_s = gl.zeros((), gl.int32)
+    eff_max_pages = _resolve_eff_max_pages(
+        num_pages_ptr, b, max_pages, is_sparse_blk4, has_frozen_page_cap
+    )
     if has_union_mask:
         nb_off_u = (
             b.to(gl.int64) * nb_sb
@@ -629,6 +643,7 @@ def trellis_kv_prefill_m1_ws_nvidia_kernel(
         raw_nb_u = gl.load(num_blocks_ptr + nb_off_u).to(gl.int32)
         skip_cta = raw_nb_u < 0
         active_items = gl.maximum(0, gl.minimum(raw_nb_u, max_blocks))
+        active_items = gl.where(eff_max_pages > 0, active_items, 0)
         total_tiles_u = (active_items + _M1_TILE_BLKS4 - 1) // _M1_TILE_BLKS4
         tiles_per_split_u = (total_tiles_u + split_k - 1) // split_k
         t_start = split_id * tiles_per_split_u
@@ -638,7 +653,7 @@ def trellis_kv_prefill_m1_ws_nvidia_kernel(
         active_items, t_start, t_end, _k0, _k1, _k2, _k3 = _compute_tile_window_bounds(
             b, q_idx, m_block, split_id, zero_s, zero_s, zero_s,
             num_pages_ptr, num_blocks_ptr, tail_len_ptr, nb_sb, nb_sq,
-            seq_q, max_pages, max_blocks, tail_cap, window_left, window_right, split_k,
+            seq_q, eff_max_pages, max_blocks, tail_cap, window_left, window_right, split_k,
             gqa, pack_gqa, is_sparse_blk4, sparse_per_query,
             has_window, has_win_left, has_win_right, has_tail_len,
             block_m, _M1_TILE_TOK, _M1_TILE_BLKS4, page_tok,
@@ -649,9 +664,6 @@ def trellis_kv_prefill_m1_ws_nvidia_kernel(
         pt_sb, bt_s0, bt_s1, bt_sq,
         is_sparse_blk4, sparse_per_head, sparse_per_query, has_union_mask, mask_words,
     )  # fmt: skip
-    eff_max_pages = _resolve_eff_max_pages(
-        num_pages_ptr, b, max_pages, is_sparse_blk4, has_frozen_page_cap
-    )
 
     kv_smem = gl.allocate_shared_memory(
         gl.uint32, [kv_alloc_stages * (stage_bytes // 4)], _ID_SHARED

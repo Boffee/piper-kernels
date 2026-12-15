@@ -150,6 +150,7 @@ def _compute_tile_window_bounds(
         active_items = gl.maximum(
             0, gl.minimum(gl.load(num_blocks_ptr + nb_off).to(gl.int32), max_blocks)
         )
+        active_items = gl.where(max_pages > 0, active_items, 0)
         total_tiles = (active_items + tile_blks4 - 1) // tile_blks4
     else:
         active_pages = gl.maximum(0, gl.minimum(gl.load(num_pages_ptr + b).to(gl.int32), max_pages))

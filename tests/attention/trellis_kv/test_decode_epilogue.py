@@ -16,7 +16,7 @@ from piper_kernels.attention import (
 from piper_kernels.attention._trellis_kv.reference import (
     trellis_kv_attention_reference,
 )
-from piper_kernels.ops import PreparedActivation, linear, prepare_input
+from piper_kernels.ops import GraphWorkspace, PreparedActivation, linear, prepare_input
 from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor
 
 from ._helpers import (
@@ -922,4 +922,143 @@ def test_trellis_convrot_large_batch_parallel_quant_parity(head_dim: int) -> Non
             linear(ref_lb_prep, o_w_lb).float(),
             atol=1.5e-1,
             rtol=1.5e-1,
+        )
+
+
+@pytest.mark.gpu
+@REQUIRE_TRELLIS_KV_GPU
+def test_trellis_d256_warp32_h4_last_cta_4096_parity() -> None:
+    """Verify D=256 wave32/warp32 WHT+H4 and 4096-wide last-CTA quant chunk boundaries."""
+    dev = torch.device("cuda:0")
+    torch.manual_seed(9980)
+    kv_heads, head_dim = 2, 256
+    pool, rk = _make_frozen_pool(8, kv_heads, head_dim, page_tokens=64, device=dev, seed=9981)
+    pt = torch.arange(8, dtype=torch.int32, device=dev).unsqueeze(0).expand(2, -1).contiguous()
+    np_t = torch.tensor([8, 5], dtype=torch.int32, device=dev)
+
+    with torch.inference_mode():
+        # Exercise 4096-wide last-CTA quant chunk boundaries at D=256:
+        # - Hq=8  (2048 < 4096, partial chunk masking)
+        # - Hq=16 (4096 == q_blk, exact 1-chunk fast path)
+        # - Hq=24 (6144 > 4096, 2-chunk loop + non-pow2 num_heads_pad=32)
+        for q_heads, group_size in ((8, 16), (16, 64), (16, 256), (24, 256)):
+            in_feats = q_heads * head_dim
+            q = make_peaky_query(rk, 2, q_heads, 2, seed=9982 + q_heads + group_size)
+            gate = torch.randn((2, 2, q_heads, head_dim), dtype=torch.bfloat16, device=dev)
+            o_w = ConvRotInt8Tensor.from_hp(
+                torch.randn((256, in_feats), dtype=torch.bfloat16, device=dev) * 0.03,
+                group_size=group_size,
+            )
+            out_fp, lse_fp = trellis_attention_decode(
+                q, pool, pt, np_t, attn_gate=gate, return_lse=True
+            )
+            ref_fp, rlse_fp = trellis_kv_attention_reference(q, pool, pt, np_t, attn_gate=gate)
+            assert cosine_sim(out_fp, ref_fp) >= 0.9998
+            assert (lse_fp - rlse_fp).abs().max().item() <= 0.05
+
+            prep_fused, lse_fused = trellis_attention_decode(
+                q, pool, pt, np_t, attn_gate=gate, prepare_for=o_w, return_lse=True
+            )
+            assert isinstance(prep_fused, PreparedActivation)
+            torch.testing.assert_close(lse_fused, lse_fp, atol=1e-4, rtol=1e-4)
+            _assert_convrot_prep_parity(
+                prep_fused,
+                prepare_input(out_fp.reshape(2, 2, in_feats), o_w),
+                o_w,
+                check_scale_rel=True,
+            )
+
+
+@pytest.mark.gpu
+@REQUIRE_TRELLIS_KV_GPU
+def test_trellis_tail_only_convrot_graph_workspace() -> None:
+    """Verify tail-only dense ConvRot with GraphWorkspace self-resetting last-CTA counters."""
+    dev = torch.device("cuda:0")
+    torch.manual_seed(9989)
+    kv_heads, q_heads, head_dim = 2, 16, 256
+    empty_pool = TrellisKVPagePool.empty(
+        0, kv_heads, head_dim, page_tokens=64, key_bpw=4, value_bpw=4, device=dev
+    )
+    q_to = torch.randn((2, 1, q_heads, head_dim), dtype=torch.bfloat16, device=dev) * 0.4
+    tk_to = torch.randn((2, 64, kv_heads, head_dim), dtype=torch.bfloat16, device=dev) * 0.3
+    tv_to = torch.randn((2, 64, kv_heads, head_dim), dtype=torch.bfloat16, device=dev) * 0.3
+    tl_to = torch.tensor([23, 41], dtype=torch.int32, device=dev)
+    np_to = torch.zeros((2,), dtype=torch.int32, device=dev)
+    o_w_to = ConvRotInt8Tensor.from_hp(
+        torch.randn((256, q_heads * head_dim), dtype=torch.bfloat16, device=dev) * 0.05,
+        group_size=256,
+    )
+
+    with torch.inference_mode():
+        workspace = GraphWorkspace(dev, counter_capacity=64)
+        p_warm: PreparedActivation | None = None
+        for _ in range(2):
+            p_warm = trellis_attention_decode(
+                q_to,
+                empty_pool,
+                num_pages=np_to,
+                tail_key=tk_to,
+                tail_value=tv_to,
+                tail_len=tl_to,
+                is_causal=True,
+                prepare_for=o_w_to,
+            )
+        assert isinstance(p_warm, PreparedActivation)
+        assert p_warm.scale is not None
+        qdata_buf = torch.empty_like(p_warm.data)
+        qscale_buf = torch.empty_like(p_warm.scale)
+        torch.cuda.synchronize(dev)
+
+        graph = torch.cuda.CUDAGraph()
+        with workspace, torch.cuda.graph(graph):
+            p_cap = trellis_attention_decode(
+                q_to,
+                empty_pool,
+                num_pages=np_to,
+                tail_key=tk_to,
+                tail_value=tv_to,
+                tail_len=tl_to,
+                is_causal=True,
+                prepare_for=o_w_to,
+            )
+            assert isinstance(p_cap, PreparedActivation)
+            assert p_cap.scale is not None
+            qdata_buf.copy_(p_cap.data)
+            qscale_buf.copy_(p_cap.scale)
+
+        graph.replay()
+        torch.cuda.synchronize(dev)
+        base_qd = qdata_buf.clone()
+        base_qs = qscale_buf.clone()
+        for _ in range(19):
+            graph.replay()
+        torch.cuda.synchronize(dev)
+        assert torch.equal(qdata_buf, base_qd)
+        assert torch.equal(qscale_buf, base_qs)
+
+        tl_to.copy_(torch.tensor([7, 59], dtype=torch.int32, device=dev))
+        graph.replay()
+        torch.cuda.synchronize(dev)
+        ref_to, _ = trellis_kv_attention_reference(
+            q_to,
+            empty_pool,
+            num_pages=np_to,
+            tail_key=tk_to,
+            tail_value=tv_to,
+            tail_len=tl_to,
+            is_causal=True,
+        )
+        _assert_convrot_prep_parity(
+            PreparedActivation(
+                data=qdata_buf,
+                scale=qscale_buf,
+                format="convrot_int8",
+                logical_dtype=torch.bfloat16,
+                leading_shape=(2, 1),
+                in_features=q_heads * head_dim,
+                group_size=256,
+            ),
+            prepare_input(ref_to.reshape(2, 1, q_heads * head_dim), o_w_to),
+            o_w_to,
+            check_scale_rel=True,
         )

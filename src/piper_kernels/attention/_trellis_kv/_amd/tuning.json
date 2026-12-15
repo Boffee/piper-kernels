@@ -36,8 +36,8 @@
     },
     "tail": {
       "fused_max_seq_q": 8,
-      "fused_max_cap_m1": 64,
-      "fused_max_cap": 16,
+      "fused_max_cap_m1": 192,
+      "fused_max_cap": 192,
       "ctas_per_wgp": 4,
       "rules": [
         {"d": 128, "max_m": 128, "cfg": {"bm": 16, "bn": 32, "warps": 8, "stages": 1}},
@@ -261,7 +261,7 @@
         {"d": 128, "max_m": 32, "cfg": {"kind": "decode_m0", "bm": 16, "warps": 1, "tile": 32, "ctas_per_wgp": 12}},
         {"d": 128, "cfg": {"kind": "prefill_m1", "bm": 256, "warps": 16, "tile": 64, "ctas_per_wgp": 1}},
         {"d": 256, "max_m": 1, "cfg": {"kind": "decode_m0", "bm": 16, "warps": 2, "tile": 32, "ctas_per_wgp": 4}},
-        {"d": 256, "max_m": 8, "cfg": {"kind": "decode_m0", "bm": 16, "warps": 2, "tile": 32, "ctas_per_wgp": 6}},
+        {"d": 256, "max_m": 8, "cfg": {"kind": "decode_m0", "bm": 16, "warps": 2, "tile": 32, "ctas_per_wgp": 12}},
         {"d": 256, "max_m": 16, "cfg": {"kind": "decode_m0", "bm": 16, "warps": 2, "tile": 32, "ctas_per_wgp": 4}},
         {"d": 256, "max_m": 64, "cfg": {"kind": "prefill_m1", "bm": 64, "warps": 4, "tile": 64, "ctas_per_wgp": 4}},
         {"d": 256, "max_m": 128, "cfg": {"kind": "prefill_m1", "bm": 128, "warps": 8, "tile": 64, "ctas_per_wgp": 2}},
@@ -283,8 +283,8 @@
       "rules": [
         {"max_split_k": 4, "cfg": {"block_s": 4, "warps": 1, "last_cta_warps": 4}},
         {"max_split_k": 8, "cfg": {"block_s": 8, "warps": 2, "last_cta_warps": 4}},
-        {"max_split_k": 16, "cfg": {"block_s": 16, "warps": 1, "last_cta_warps": 4}},
-        {"cfg": {"block_s": 8, "warps": 2, "last_cta_warps": 4}}
+        {"max_split_k": 16, "cfg": {"block_s": 16, "warps": 4, "last_cta_warps": 4}},
+        {"cfg": {"block_s": 32, "warps": 8, "last_cta_warps": 8}}
       ]
     },
     "encoder": {"rht_num_warps": 4, "l2_budget_mb": 32, "wgp_max_threads": 1024},

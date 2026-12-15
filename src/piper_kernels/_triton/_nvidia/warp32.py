@@ -19,7 +19,7 @@ def shfl_bfly4_f32(v0, v1, v2, v3, xor_mask: tl.constexpr):
             f"shfl.sync.bfly.b32 $2, $6, {xor_mask}, 0x1f, 0xffffffff;\n\t"
             f"shfl.sync.bfly.b32 $3, $7, {xor_mask}, 0x1f, 0xffffffff;"
         ),
-        constraints="=f,=f,=f,=f,f,f,f,f",
+        constraints="=&f,=&f,=&f,=&f,f,f,f,f",
         args=[v0, v1, v2, v3],
         dtype=(tl.float32, tl.float32, tl.float32, tl.float32),
         is_pure=True,
