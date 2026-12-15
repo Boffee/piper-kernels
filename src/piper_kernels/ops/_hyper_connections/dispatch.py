@@ -319,14 +319,27 @@ def _launch_hc_prepare_tc(  # noqa: PLR0913
     fuse_reduce = (x.dtype is not torch.float16) and (not hip_compile_splitk)
     has_h_scale = not fuse_reduce
     use_fused_splitk = fuse_reduce and plan_tc.split_k > 1
-    needs_partials = has_h_scale or use_fused_splitk
+
+    n_tiles = triton.cdiv(n_down, plan_tc.down_block_n)
+    m_tiles = triton.cdiv(total_rows, plan_tc.block_m)
+    grid_down = (n_tiles, m_tiles, plan_tc.split_k)
+    grid_up = (triton.cdiv(hidden_dim, plan_tc.up_block_h), m_tiles)
 
     h_act = torch.empty((total_rows, rank), dtype=x.dtype, device=device)
-    partials = (
-        torch.empty((plan_tc.split_k, total_rows, n_down), dtype=torch.float32, device=device)
-        if needs_partials
-        else h_act
-    )
+    if use_fused_splitk:
+        # Tile-major layout keeps each tile's split_k slices contiguous, mask-free, and
+        # compile-time 16-byte aligned for 128-bit coherent partial stores/loads.
+        partials = torch.empty(
+            (m_tiles * n_tiles, plan_tc.split_k, plan_tc.block_m, plan_tc.down_block_n),
+            dtype=torch.float32,
+            device=device,
+        )
+    elif has_h_scale:
+        partials = torch.empty(
+            (plan_tc.split_k, total_rows, n_down), dtype=torch.float32, device=device
+        )
+    else:
+        partials = h_act
     h_scale = (
         torch.empty((total_rows,), dtype=torch.float32, device=device) if has_h_scale else h_act
     )
@@ -336,11 +349,6 @@ def _launch_hc_prepare_tc(  # noqa: PLR0913
         if has_inj
         else branch_in
     )
-
-    n_tiles = triton.cdiv(n_down, plan_tc.down_block_n)
-    m_tiles = triton.cdiv(total_rows, plan_tc.block_m)
-    grid_down = (n_tiles, m_tiles, plan_tc.split_k)
-    grid_up = (triton.cdiv(hidden_dim, plan_tc.up_block_h), m_tiles)
 
     with device_context(device):
         done_cnt = (

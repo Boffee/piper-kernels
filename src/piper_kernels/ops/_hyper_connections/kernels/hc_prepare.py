@@ -375,6 +375,51 @@ def hc_down_tc_kernel(
             has_inj_bias=has_inj_bias,
             block_n=block_n,
         )
+    elif fuse_reduce:
+        tile_id = pid_m.to(tl.int64) * tl.num_programs(0) + pid_n
+        tile_elems: tl.constexpr = block_m * block_n
+        local_off = (tl.arange(0, block_m)[:, None] * block_n + tl.arange(0, block_n)[None, :]).to(
+            tl.int64
+        )
+        tile_base = tile_id * (split_k * tile_elems)
+        tl.store(
+            partials_ptr + tile_base + pid_k.to(tl.int64) * tile_elems + local_off,
+            acc,
+            cache_modifier=".cg",
+        )
+        if arrive_last_cta(
+            done_cnt_ptr + tile_id,
+            split_k,
+            accelerator_backend,
+            reset_on_last=True,
+        ):
+            acc_sum = tl.zeros((block_m, block_n), dtype=tl.float32)
+            for sk in range(split_k):
+                acc_sum += tl.load(
+                    partials_ptr + tile_base + sk * tile_elems + local_off,
+                    cache_modifier=".cg",
+                )
+            _store_hc_down_tile(
+                acc_sum,
+                down_bias_ptr,
+                inj_bias_ptr,
+                h_act_ptr,
+                inj_out_ptr,
+                m_i64,
+                m_mask,
+                col_start,
+                offs_n,
+                n_i64,
+                n_mask,
+                rank,
+                num_streams,
+                down_scale,
+                use_silu=use_silu,
+                has_down_bias=has_down_bias,
+                has_inj=has_inj,
+                has_inj_bias=has_inj_bias,
+                block_n=block_n,
+            )
     else:
         total_rows_i64 = tl.cast(total_rows, tl.int64)
         n_down_i64 = tl.cast(n_down, tl.int64)
@@ -385,46 +430,7 @@ def hc_down_tc_kernel(
             partials_ptr + out_base,
             acc,
             mask=m_mask[:, None] & n_mask[None, :],
-            cache_modifier=".cg" if fuse_reduce else "",
         )
-        if fuse_reduce:
-            tile_id = pid_m.to(tl.int64) * tl.num_programs(0) + pid_n
-            if arrive_last_cta(
-                done_cnt_ptr + tile_id,
-                split_k,
-                accelerator_backend,
-                reset_on_last=True,
-            ):
-                acc_sum = tl.zeros((block_m, block_n), dtype=tl.float32)
-                for sk in range(split_k):
-                    sk_base = (sk * total_rows_i64 + m_i64[:, None]) * n_down_i64 + n_i64[None, :]
-                    acc_sum += tl.load(
-                        partials_ptr + sk_base,
-                        mask=m_mask[:, None] & n_mask[None, :],
-                        other=0.0,
-                        cache_modifier=".cg",
-                    )
-                _store_hc_down_tile(
-                    acc_sum,
-                    down_bias_ptr,
-                    inj_bias_ptr,
-                    h_act_ptr,
-                    inj_out_ptr,
-                    m_i64,
-                    m_mask,
-                    col_start,
-                    offs_n,
-                    n_i64,
-                    n_mask,
-                    rank,
-                    num_streams,
-                    down_scale,
-                    use_silu=use_silu,
-                    has_down_bias=has_down_bias,
-                    has_inj=has_inj,
-                    has_inj_bias=has_inj_bias,
-                    block_n=block_n,
-                )
 
 
 @triton.jit
