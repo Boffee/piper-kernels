@@ -2010,27 +2010,26 @@ def test_prefill_chunk_balance_and_rdna4_schedules() -> None:
     assert gy_hip > 1
     assert gx_hip * 8 * 64 <= 0xFFFF_FFFF
 
-    # RDNA4 prefill uses 2 warps for compact weighted_reduce and narrow activate_quant only.
+    # RDNA4 prefill epilogue warps: gfx1201 autotuned compact weighted_reduce to 4 warps,
+    # gfx1200 keeps 2 warps, and narrow activate_quant uses 2 warps.
+    gfx1200 = AcceleratorTarget(backend="hip", architecture="gfx1200")
     amd_ep = amd_be.epilogue_config(gfx1201)
     nv_ep = nv_backend.BACKEND.epilogue_config(sm120)
     assert (
         sched.select_weighted_reduce_num_warps(
+            use_compact_map=True,
+            prefill_warps=amd_be.epilogue_config(gfx1200).weighted_reduce_prefill_warps,
+        ),
+        sched.select_weighted_reduce_num_warps(
             use_compact_map=True, prefill_warps=amd_ep.weighted_reduce_prefill_warps
-        )
-        == 2
-    )
-    assert (
+        ),
         sched.select_weighted_reduce_num_warps(
             use_compact_map=False, prefill_warps=amd_ep.weighted_reduce_prefill_warps
-        )
-        == 4
-    )
-    assert (
+        ),
         sched.select_weighted_reduce_num_warps(
             use_compact_map=True, prefill_warps=nv_ep.weighted_reduce_prefill_warps
-        )
-        == 4
-    )
+        ),
+    ) == (2, 4, 4, 4)
     assert sched.select_int8_activate_schedule(
         512,
         use_compact_map=True,
@@ -2106,17 +2105,18 @@ def test_prefill_chunk_balance_and_rdna4_schedules() -> None:
             sched.Int8PrefillInputs(
                 target=gfx1201, chunk_rows=24, top_k=2, num_slots=1, active_slots_hint=0
             )
-        ).block_m
-        == 16
-    )
-    assert (
+        ).block_m,
         amd_be.plan_int8_prefill(
             sched.Int8PrefillInputs(
                 target=gfx1201, chunk_rows=32, top_k=2, num_slots=1, active_slots_hint=0
             )
-        ).block_m
-        == 128
-    )
+        ).block_m,
+        amd_be.plan_int8_prefill(
+            sched.Int8PrefillInputs(
+                target=gfx1200, chunk_rows=32, top_k=2, num_slots=1, active_slots_hint=0
+            )
+        ).block_m,
+    ) == (16, 32, 128)
 
 
 def test_nvidia_m1_fused_up_swiglu_schedule_policy() -> None:

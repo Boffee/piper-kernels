@@ -816,9 +816,9 @@ def test_trellis_kv_amd_stage_config() -> None:
     )
     assert batch_plan.use_fused_small_tail is False
     assert batch_plan.use_last_cta_quant is False
-    assert batch_plan.eff_split_k <= 4
-    assert batch_plan.reduce_block_s == 4
-    assert batch_plan.reduce_num_warps == 1
+    assert batch_plan.eff_split_k <= 8
+    assert batch_plan.reduce_block_s == 8
+    assert batch_plan.reduce_num_warps == 2
 
     # Per-query sparse hash union + MODE 0 fallback pass adds 16 trailing guard rows.
     hash_plan = amd_be.plan(

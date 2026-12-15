@@ -15,6 +15,8 @@ from _triton_inspection import record_triton_launches
 from torch._dynamo.testing import CompileCounter
 from torch._subclasses.fake_tensor import FakeTensorMode
 
+from piper_kernels._triton.targets import AcceleratorTarget
+
 from ._helpers import (
     MOE_GPU_AVAILABLE,
     REQUIRE_CUDA_GPU,
@@ -1203,18 +1205,20 @@ def test_gpu_small_batch_edge_cases_and_launch_counts() -> None:
     )
     assert torch.isnan(backing[:, 256:]).all()
 
-    # 3. Single-pass batched launch counts at M=4 and M=8.
+    # 3. Single-pass batched launch counts across decode GEMV and grouped prefill regimes.
     ids_cnt = torch.tensor([[0, 1], [1, 2], [2, 0], [0, 2]], device="cuda", dtype=torch.int64)
     wts_cnt = torch.full((4, 2), 0.5, device="cuda", dtype=torch.bfloat16)
     x_cnt = torch.randn((4, 256), device="cuda", dtype=torch.bfloat16)
-    for rows_cnt in (4, 8):
+    is_gfx1201 = AcceleratorTarget.from_device(torch.device("cuda")).architecture == "gfx1201"
+    max_batched_rows = 8 if is_gfx1201 else 4
+    for rows_cnt in (4, 8, 16):
         ids_r = ids_cnt.repeat(rows_cnt // 4, 1)
         wts_r = wts_cnt.repeat(rows_cnt // 4, 1)
         x_r = x_cnt.repeat(rows_cnt // 4, 1)
         _, launches = record_triton_launches(
             lambda x_r=x_r, ids_r=ids_r, wts_r=wts_r, w=w: call_moe(x_r, w, ids_r, wts_r)
         )
-        use_gemv = (rdna4_available() or sm80_plus_available()) and rows_cnt <= 4
+        use_gemv = (rdna4_available() or sm80_plus_available()) and rows_cnt <= max_batched_rows
         if use_gemv:
             assert launches.count("moe_bucket_tokens_kernel") == 1
             assert launches.count("moe_int8_gemv_kernel") == 2
@@ -1321,7 +1325,7 @@ def test_gpu_small_batch_splitk_with_misses() -> None:
         seed=771 + group_size,
     )
     slot_map = torch.tensor([1, -1, 0], device="cuda", dtype=torch.int64)
-    for rows in (2, 8):
+    for rows in (2, 16):
         x = torch.randn((rows, 16384), device="cuda", dtype=dtype)
         ids = torch.tensor(
             [[0, 1], [1, 2], [2, 0], [1, 1]], device="cuda", dtype=torch.int64

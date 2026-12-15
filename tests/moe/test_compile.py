@@ -284,12 +284,12 @@ def test_offline_compile_validation_and_sm120_routing() -> None:
 
     if sys.platform == "linux":
         gfx1201 = hip_target("gfx1201")
-        # Rows > 4 on RDNA4 route to grouped prefill whose seed tracks expected_bucket_tiles.
+        # Rows > 8 on gfx1201 route to grouped prefill whose seed tracks expected_bucket_tiles.
         grouped_few_slots = compile_moe_kernels(
             gfx1201,
             weight_format="convrot_int8",
             logical_dtype=torch.bfloat16,
-            rows=8,
+            rows=16,
             top_k=4,
             num_slots=2,
             hidden_size=4096,
@@ -300,7 +300,7 @@ def test_offline_compile_validation_and_sm120_routing() -> None:
             gfx1201,
             weight_format="convrot_int8",
             logical_dtype=torch.bfloat16,
-            rows=8,
+            rows=16,
             top_k=4,
             num_slots=64,
             hidden_size=4096,
@@ -378,7 +378,9 @@ def test_offline_nvidia_small_batch_compile_zero_spills(
 
 @REQUIRES_LINUX_HIP
 @pytest.mark.parametrize("target", _AMD_TARGETS)
-@pytest.mark.parametrize(("rows", "split_k", "accumulate"), [(4, 1, False), (8, 2, True)])
+@pytest.mark.parametrize(
+    ("rows", "split_k", "accumulate"), [(4, 1, False), (8, 2, True), (16, 2, True)]
+)
 def test_offline_amd_small_batch_compile_matrix_and_fences(
     target: GPUTarget,
     rows: int,
@@ -398,9 +400,13 @@ def test_offline_amd_small_batch_compile_matrix_and_fences(
         split_k=split_k,
         accumulate=accumulate,
     )
-    expect_rdna4_dot4 = arch in ("gfx1200", "gfx1201") and rows <= 4
-    if expect_rdna4_dot4:
-        assert {"int8_gemv_up", "int8_gemv_down", "bucket"}.issubset(compiled)
+    max_batched_rows = 8 if arch == "gfx1201" else 4
+    unbatched_max_rows = 4 if arch == "gfx1201" else 2
+    if rows <= max_batched_rows:
+        expected = {"int8_gemv_up", "int8_gemv_down"}
+        if rows > unbatched_max_rows:
+            expected.add("bucket")
+        assert expected.issubset(compiled)
     else:
         assert {
             "int8_grouped_up",
@@ -419,15 +425,16 @@ def test_offline_amd_small_batch_compile_matrix_and_fences(
         if name.startswith("int8_grouped"):
             assert "v_wmma_i32" in kernel.asm["amdgcn"]
         elif name in ("int8_gemv_up", "int8_gemv_down", "int8_gemv_down_fused"):
-            assert kernel.metadata.shared == 0
+            expected_shared = 4 if (name == "int8_gemv_up" and split_k > 1) else 0
+            assert kernel.metadata.shared == expected_shared
             assert "v_dot4_i32_i8" in kernel.asm["amdgcn"]
             assert "load_b128" in kernel.asm["amdgcn"]
-    if arch == "gfx1201" and rows == 8 and split_k == 2:
+    if arch == "gfx1201" and rows == 16 and split_k == 2:
         narrow = compile_moe_kernels(
             target,
             weight_format="convrot_int8",
             logical_dtype=torch.bfloat16,
-            rows=8,
+            rows=16,
             top_k=6,
             hidden_size=5120,
             intermediate_size=1024,
@@ -448,7 +455,8 @@ def test_offline_amd_small_batch_compile_matrix_and_fences(
     ("rows", "top_k", "num_slots", "expect_bucket", "expect_fused_down"),
     [
         pytest.param(2, 8, 256, False, True, id="sparse-m2-qwen4"),
-        pytest.param(4, 8, 256, True, True, id="sparse-m4-qwen4"),
+        pytest.param(4, 8, 256, False, True, id="sparse-m4-qwen4"),
+        pytest.param(8, 8, 256, True, True, id="sparse-m8-qwen4"),
         pytest.param(2, 2, 8, False, False, id="mixtral-m2-unbatched-no-fused-down"),
         pytest.param(2, 8, 8, True, False, id="dense-m2-batched"),
     ],

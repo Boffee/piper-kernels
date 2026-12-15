@@ -9,6 +9,7 @@ import torch
 from _triton_inspection import record_triton_launches
 from torch._dynamo.testing import CompileCounter
 
+from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.weights import ConvRotTrellisTensor
 
 from ._helpers import (
@@ -322,9 +323,14 @@ def test_gpu_rdna4_sparse_decode_unbatched_and_fused_down() -> None:
         assert torch.signbit(actual[0]).all()
         assert torch.equal(actual, expected_i8)
 
-    # 2. ConvRot INT8 sparse decode: M=2 (top_k=2 -> P*4=16<=16) unbatched+fused_down,
-    #    M=4 (top_k=1 -> P*4=16<=16) batched+fused_down, preserving -0.0 on all-miss rows.
-    for rows, top_k, expect_bucket in ((2, 2, False), (4, 1, True)):
+    # 2. ConvRot INT8 sparse decode: M=2 (top_k=2 -> P*4=16<=16) and M=4 (top_k=1 -> P*4=16<=16)
+    #    both use fused_down (and M=4 skips bucketing on gfx1201 where unbatched_max_rows=4),
+    #    preserving -0.0 on all-miss rows.
+    unbatched_max_rows = (
+        4 if AcceleratorTarget.from_device(torch.device("cuda")).architecture == "gfx1201" else 2
+    )
+    for rows, top_k in ((2, 2), (4, 1)):
+        expect_bucket = rows > unbatched_max_rows
         x = torch.randn((rows, hidden), device="cuda", dtype=torch.bfloat16) * 0.25
         ids = torch.randint(0, num_slots, (rows, top_k), device="cuda", dtype=torch.int64)
         ids[0] = 3  # all-miss row under slot_map

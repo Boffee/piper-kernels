@@ -114,7 +114,15 @@ def test_amd_production_plans_match_target_schedules(
             gluon_plan.num_stages,
             gluon_plan.group_m,
         ) == (128, 64, expected_hpp, 8, 2, 8)
-        assert gluon_plan.waves_per_eu == ("6,8" if operation == "value" else None)
+        expected_waves = {
+            ("query", 64): "4,8",
+            ("query", 128): "6,8",
+            ("key", 64): None,
+            ("key", 128): None,
+            ("value", 64): "6,8",
+            ("value", 128): "6,8",
+        }[(operation, head_dim)]
+        assert gluon_plan.waves_per_eu == expected_waves
         assert gluon_plan.lds_only_fences is True
         assert gluon_plan.packed_value is True
 
@@ -132,6 +140,14 @@ def test_amd_production_plans_match_target_schedules(
         )
         assert triton_plan.kernel == "triton"
         assert not triton_plan.uses_gluon
+        expected_triton = {
+            ("query", 64): (64, 64, 2, 8, 2, 8),
+            ("query", 128): (64, 64, 1, 8, 2, 8),
+            ("key", 64): (64, 128, 2, 4, 1, 8),
+            ("key", 128): (64, 128, 2, 8, 1, 0),
+            ("value", 64): (64, 128, 2, 4, 2, 0),
+            ("value", 128): (64, 128, 2, 8, 2, 8),
+        }[(operation, head_dim)]
         assert (
             triton_plan.block_m,
             triton_plan.block_k,
@@ -139,7 +155,7 @@ def test_amd_production_plans_match_target_schedules(
             triton_plan.num_warps,
             triton_plan.num_stages,
             triton_plan.group_m,
-        ) == (64, 64, 1, 4, 2, 8)
+        ) == expected_triton
         assert triton_plan.waves_per_eu is None
         assert triton_plan.packed_value is True
 

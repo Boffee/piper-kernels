@@ -188,7 +188,7 @@ GDN_RECURRENT = register_stage(
                 ),
                 axes={
                     "block_v": (16, 32, 64),
-                    "num_warps": (2, 4, 8),
+                    "num_warps": (4, 8),
                     "prefer_full_rms_norm": False,
                 },
             ),

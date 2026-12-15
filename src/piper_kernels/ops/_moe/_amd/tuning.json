@@ -1,245 +1,121 @@
 {
   "gfx1200": {
-    "provenance": {
-      "source": "migrated-production-baseline",
-      "arch": "gfx1200"
-    },
+    "provenance": {"source": "migrated-production-baseline", "arch": "gfx1200"},
     "use_int8_accumulator_seed": false,
-    "coop_decode": {
-      "max_avg_m": 8,
-      "coop_grid_pad_ctas": 4,
-      "fused_down_coop_min_top_k": 4,
-      "fused_down_coop_max_bpr": 3
-    },
+    "coop_decode": {"max_avg_m": 8, "coop_grid_pad_ctas": 4, "fused_down_coop_min_top_k": 4, "fused_down_coop_max_bpr": 3},
     "int8_prefill": {
       "rules": [
-        {
-          "max_avg_m": 48,
-          "cfg": {
-            "block_m": 16,
-            "block_n": 64,
-            "block_k": 256,
-            "num_warps": 4,
-            "num_stages": 2,
-            "lds_only_fences": true,
-            "use_iterative_ilp": true
-          }
-        },
-        {
-          "cfg": {
-            "block_m": 128,
-            "block_n": 128,
-            "block_k": 128,
-            "num_warps": 8,
-            "num_stages": 2,
-            "lds_only_fences": true,
-            "use_iterative_ilp": true
-          }
-        }
+        {"max_avg_m": 48, "cfg": {"block_m": 16, "block_n": 64, "block_k": 256, "num_warps": 4, "num_stages": 2, "lds_only_fences": true, "use_iterative_ilp": true}},
+        {"cfg": {"block_m": 128, "block_n": 128, "block_k": 128, "num_warps": 8, "num_stages": 2, "lds_only_fences": true, "use_iterative_ilp": true}}
       ]
     },
-    "int8_gemv": {
-      "max_batched_rows": 4,
-      "unbatched_max_rows": 2,
-      "fused_down_max_pair_ratio_denom": 4,
-      "warps_n": 4,
-      "fused_down_rows_per_warp": 2,
-      "batched_block_m": 4
-    },
+    "int8_gemv": {"max_batched_rows": 4, "unbatched_max_rows": 2, "fused_down_max_pair_ratio_denom": 4, "warps_n": 4, "fused_down_rows_per_warp": 2, "batched_block_m": 4},
     "trellis_gemv": {
       "rules": [
-        {
-          "batched": false,
-          "cfg": {
-            "kind": "1w",
-            "num_warps": 1,
-            "rows_per_warp": 1,
-            "unroll_k": 1
-          }
-        },
+        {"batched": false, "cfg": {"kind": "1w", "num_warps": 1, "rows_per_warp": 1, "unroll_k": 1}},
         {
           "batched": true,
           "block_size": 256,
           "bpr_values": [1, 2, 3],
-          "cfg": {
-            "kind": "batched_short",
-            "num_warps": 4,
-            "rows_per_warp": 4,
-            "unroll_k": 1
-          }
+          "cfg": {"kind": "batched_short", "num_warps": 4, "rows_per_warp": 4, "unroll_k": 1}
         },
         {
           "batched": true,
           "block_size": 256,
           "bpr_values": [4],
-          "cfg": {
-            "kind": "batched_lds",
-            "num_warps": 4,
-            "rows_per_warp": 1,
-            "unroll_k": 1
-          }
+          "cfg": {"kind": "batched_lds", "num_warps": 4, "rows_per_warp": 1, "unroll_k": 1}
         },
         {
           "batched": true,
           "block_size": 256,
           "bpr_values": [8, 12, 16],
-          "cfg": {
-            "kind": "batched_lds",
-            "num_warps": 8,
-            "rows_per_warp": 1,
-            "unroll_k": 1
-          }
+          "cfg": {"kind": "batched_lds", "num_warps": 8, "rows_per_warp": 1, "unroll_k": 1}
         },
-        {
-          "batched": true,
-          "block_size": 256,
-          "cfg": {
-            "kind": "batched_general",
-            "num_warps": 4,
-            "rows_per_warp": 1,
-            "unroll_k": 1
-          }
-        },
-        {
-          "batched": true,
-          "block_size": 128,
-          "cfg": {
-            "kind": "batched_general",
-            "num_warps": 4,
-            "rows_per_warp": 1,
-            "unroll_k": 1
-          }
-        },
-        {
-          "batched": true,
-          "block_size": 64,
-          "cfg": {
-            "kind": "batched_general",
-            "num_warps": 4,
-            "rows_per_warp": 1,
-            "unroll_k": 1
-          }
-        },
-        {
-          "cfg": {
-            "kind": "1w",
-            "num_warps": 1,
-            "rows_per_warp": 1,
-            "unroll_k": 1
-          }
-        }
+        {"batched": true, "block_size": 256, "cfg": {"kind": "batched_general", "num_warps": 4, "rows_per_warp": 1, "unroll_k": 1}},
+        {"batched": true, "block_size": 128, "cfg": {"kind": "batched_general", "num_warps": 4, "rows_per_warp": 1, "unroll_k": 1}},
+        {"batched": true, "block_size": 64, "cfg": {"kind": "batched_general", "num_warps": 4, "rows_per_warp": 1, "unroll_k": 1}},
+        {"cfg": {"kind": "1w", "num_warps": 1, "rows_per_warp": 1, "unroll_k": 1}}
       ]
     },
     "trellis_gluon": {
       "rules": [
-        {
-          "div128": true,
-          "max_avg_m": 0,
-          "cfg": {
-            "block_m": 16,
-            "block_n": 32,
-            "warps_m": 1,
-            "num_warps": 4,
-            "block_k": 128,
-            "num_stages": 2
-          }
-        },
-        {
-          "div128": true,
-          "max_avg_m": 24,
-          "cfg": {
-            "block_m": 32,
-            "block_n": 32,
-            "warps_m": 2,
-            "num_warps": 4,
-            "block_k": 128,
-            "num_stages": 2
-          }
-        },
-        {
-          "div128": true,
-          "max_avg_m": 192,
-          "cfg": {
-            "block_m": 128,
-            "block_n": 64,
-            "warps_m": 4,
-            "num_warps": 8,
-            "block_k": 128,
-            "num_stages": 1
-          }
-        },
-        {
-          "div128": true,
-          "cfg": {
-            "block_m": 256,
-            "block_n": 64,
-            "warps_m": 8,
-            "num_warps": 16,
-            "block_k": 128,
-            "num_stages": 1
-          }
-        },
-        {
-          "div128": false,
-          "max_avg_m": 0,
-          "cfg": {
-            "block_m": 16,
-            "block_n": 64,
-            "warps_m": 1,
-            "num_warps": 4,
-            "block_k": 64,
-            "num_stages": 2
-          }
-        },
-        {
-          "div128": false,
-          "max_avg_m": 24,
-          "cfg": {
-            "block_m": 32,
-            "block_n": 64,
-            "warps_m": 2,
-            "num_warps": 4,
-            "block_k": 64,
-            "num_stages": 2
-          }
-        },
-        {
-          "div128": false,
-          "max_avg_m": 192,
-          "cfg": {
-            "block_m": 128,
-            "block_n": 64,
-            "warps_m": 4,
-            "num_warps": 8,
-            "block_k": 64,
-            "num_stages": 2
-          }
-        },
-        {
-          "div128": false,
-          "cfg": {
-            "block_m": 256,
-            "block_n": 64,
-            "warps_m": 8,
-            "num_warps": 16,
-            "block_k": 64,
-            "num_stages": 1
-          }
-        }
+        {"div128": true, "max_avg_m": 0, "cfg": {"block_m": 16, "block_n": 32, "warps_m": 1, "num_warps": 4, "block_k": 128, "num_stages": 2}},
+        {"div128": true, "max_avg_m": 24, "cfg": {"block_m": 32, "block_n": 32, "warps_m": 2, "num_warps": 4, "block_k": 128, "num_stages": 2}},
+        {"div128": true, "max_avg_m": 192, "cfg": {"block_m": 128, "block_n": 64, "warps_m": 4, "num_warps": 8, "block_k": 128, "num_stages": 1}},
+        {"div128": true, "cfg": {"block_m": 256, "block_n": 64, "warps_m": 8, "num_warps": 16, "block_k": 128, "num_stages": 1}},
+        {"div128": false, "max_avg_m": 0, "cfg": {"block_m": 16, "block_n": 64, "warps_m": 1, "num_warps": 4, "block_k": 64, "num_stages": 2}},
+        {"div128": false, "max_avg_m": 24, "cfg": {"block_m": 32, "block_n": 64, "warps_m": 2, "num_warps": 4, "block_k": 64, "num_stages": 2}},
+        {"div128": false, "max_avg_m": 192, "cfg": {"block_m": 128, "block_n": 64, "warps_m": 4, "num_warps": 8, "block_k": 64, "num_stages": 2}},
+        {"div128": false, "cfg": {"block_m": 256, "block_n": 64, "warps_m": 8, "num_warps": 16, "block_k": 64, "num_stages": 1}}
       ]
     },
-    "epilogue": {
-      "weighted_reduce_prefill_warps": 2,
-      "activate_prefill_narrow_warps": 2
-    },
+    "epilogue": {"weighted_reduce_prefill_warps": 2, "activate_prefill_narrow_warps": 2},
     "trellis_scratch_bytes": 33554432
   },
   "gfx1201": {
     "inherits": "gfx1200",
     "provenance": {
       "source": "migrated-production-baseline",
-      "arch": "gfx1201"
+      "arch": "gfx1201",
+      "int8_prefill": {"source": "autotuned", "gpu": "AMD Radeon RX 9070 XT", "arch": "gfx1201", "torch": "2.15.0+rocm10.2.0", "triton": "3.9.0", "git": "a6f68c68"},
+      "int8_gemv": {"source": "autotuned", "gpu": "AMD Radeon RX 9070 XT", "arch": "gfx1201", "torch": "2.15.0+rocm10.2.0", "triton": "3.9.0", "git": "a6f68c68"},
+      "trellis_gemv": {"source": "autotuned", "gpu": "AMD Radeon RX 9070 XT", "arch": "gfx1201", "torch": "2.15.0+rocm10.2.0", "triton": "3.9.0", "git": "a6f68c68"},
+      "trellis_gluon": {"source": "autotuned", "gpu": "AMD Radeon RX 9070 XT", "arch": "gfx1201", "torch": "2.15.0+rocm10.2.0", "triton": "3.9.0", "git": "a6f68c68"},
+      "epilogue": {"source": "autotuned", "gpu": "AMD Radeon RX 9070 XT", "arch": "gfx1201", "torch": "2.15.0+rocm10.2.0", "triton": "3.9.0", "git": "a6f68c68"},
+      "trellis_scratch_bytes": {"source": "autotuned", "gpu": "AMD Radeon RX 9070 XT", "arch": "gfx1201", "torch": "2.15.0+rocm10.2.0", "triton": "3.9.0", "git": "a6f68c68"},
+      "coop_decode": {"source": "autotuned", "gpu": "AMD Radeon RX 9070 XT", "arch": "gfx1201", "torch": "2.15.0+rocm10.2.0", "triton": "3.9.0", "git": "a6f68c68"},
+      "use_int8_accumulator_seed": {"source": "autotuned", "gpu": "AMD Radeon RX 9070 XT", "arch": "gfx1201", "torch": "2.15.0+rocm10.2.0", "triton": "3.9.0", "git": "a6f68c68"}
     },
-    "use_int8_accumulator_seed": true
+    "use_int8_accumulator_seed": true,
+    "int8_prefill": {
+      "rules": [
+        {"max_avg_m": 16, "cfg": {"block_m": 16, "block_n": 64, "block_k": 256, "num_warps": 8, "num_stages": 1, "lds_only_fences": true, "use_iterative_ilp": true}},
+        {"max_avg_m": 48, "cfg": {"block_m": 16, "block_n": 64, "block_k": 256, "num_warps": 4, "num_stages": 2, "lds_only_fences": true, "use_iterative_ilp": true}},
+        {"cfg": {"block_m": 32, "block_n": 64, "block_k": 256, "num_warps": 4, "num_stages": 2, "lds_only_fences": true, "use_iterative_ilp": true}}
+      ]
+    },
+    "int8_gemv": {"max_batched_rows": 8, "unbatched_max_rows": 4, "fused_down_max_pair_ratio_denom": 4, "warps_n": 4, "fused_down_rows_per_warp": 2, "batched_block_m": 4},
+    "trellis_gemv": {
+      "rules": [
+        {"batched": false, "cfg": {"kind": "1w", "num_warps": 1}},
+        {
+          "batched": true,
+          "block_size": 256,
+          "bpr_values": [1, 2, 3],
+          "cfg": {"kind": "batched_short", "num_warps": 4, "rows_per_warp": 4}
+        },
+        {
+          "batched": true,
+          "block_size": 256,
+          "bpr_values": [4],
+          "cfg": {"kind": "batched_lds", "num_warps": 4}
+        },
+        {
+          "batched": true,
+          "block_size": 256,
+          "bpr_values": [8, 12, 16],
+          "cfg": {"kind": "batched_lds", "num_warps": 8}
+        },
+        {"batched": true, "block_size": 256, "cfg": {"kind": "batched_general", "num_warps": 4}},
+        {"batched": true, "block_size": 128, "cfg": {"kind": "batched_general", "num_warps": 4}},
+        {"batched": true, "block_size": 64, "cfg": {"kind": "batched_general", "num_warps": 4}},
+        {"cfg": {"kind": "1w", "num_warps": 1}}
+      ]
+    },
+    "trellis_gluon": {
+      "rules": [
+        {"div128": true, "max_avg_m": 0, "cfg": {"block_m": 16, "block_n": 32, "warps_m": 1, "num_warps": 8, "block_k": 128, "num_stages": 2}},
+        {"div128": true, "max_avg_m": 24, "cfg": {"block_m": 32, "block_n": 64, "warps_m": 2, "num_warps": 8, "block_k": 128, "num_stages": 2}},
+        {"div128": true, "max_avg_m": 192, "cfg": {"block_m": 128, "block_n": 64, "warps_m": 4, "num_warps": 8, "block_k": 128}},
+        {"div128": true, "cfg": {"block_m": 256, "block_n": 64, "warps_m": 8, "num_warps": 16, "block_k": 128}},
+        {"div128": false, "max_avg_m": 0, "cfg": {"block_m": 16, "block_n": 32, "warps_m": 1, "num_warps": 8, "num_stages": 2}},
+        {"div128": false, "max_avg_m": 24, "cfg": {"block_m": 32, "block_n": 32, "warps_m": 2, "num_warps": 8}},
+        {"div128": false, "max_avg_m": 192, "cfg": {"block_m": 128, "block_n": 64, "warps_m": 4, "num_warps": 8, "num_stages": 2}},
+        {"div128": false, "cfg": {"block_m": 256, "block_n": 64, "warps_m": 8, "num_warps": 16}}
+      ]
+    },
+    "epilogue": {"weighted_reduce_prefill_warps": 4, "activate_prefill_narrow_warps": 2},
+    "trellis_scratch_bytes": 33554432,
+    "coop_decode": {"max_avg_m": 8, "coop_grid_pad_ctas": 4, "fused_down_coop_min_top_k": 4, "fused_down_coop_max_bpr": 3}
   }
 }

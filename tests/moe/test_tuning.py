@@ -86,7 +86,8 @@ def test_amd_arch_tuning_invariants_and_rejections() -> None:
 
     assert gfx1200.use_int8_accumulator_seed is False
     assert gfx1201.use_int8_accumulator_seed is True
-    assert gfx1201.epilogue.weighted_reduce_prefill_warps == 2
+    assert gfx1200.epilogue.weighted_reduce_prefill_warps == 2
+    assert gfx1201.epilogue.weighted_reduce_prefill_warps == 4
     assert gfx1201.epilogue.activate_prefill_narrow_warps == 2
     assert gfx1200.trellis_scratch_bytes == 32 * 1024 * 1024
     assert gfx1201.trellis_scratch_bytes == 32 * 1024 * 1024
@@ -106,7 +107,13 @@ def test_amd_arch_tuning_invariants_and_rejections() -> None:
         amd_tuning.validate_tuning(bad_bpr, arch="gfx1201")
 
     # Reject unbatched_max_rows > max_batched_rows.
-    bad_int8 = replace(gfx1201, int8_gemv=replace(gfx1201.int8_gemv, unbatched_max_rows=8))
+    bad_int8 = replace(
+        gfx1201,
+        int8_gemv=replace(
+            gfx1201.int8_gemv,
+            unbatched_max_rows=gfx1201.int8_gemv.max_batched_rows + 1,
+        ),
+    )
     with pytest.raises(ValueError, match="AmdInt8GemvConfig"):
         amd_tuning.validate_tuning(bad_int8, arch="gfx1201")
 

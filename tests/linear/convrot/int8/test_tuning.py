@@ -700,9 +700,8 @@ def test_multi_gemm_tuning_loaded_from_json_and_validated() -> None:
     assert amd_tuning.ARCH_TUNINGS["gfx1200"].multi_gemm == amd_tuning.AmdMultiGemmTuning(
         16, 64, 256, 4, 2, False
     )
-    assert (
-        amd_tuning.ARCH_TUNINGS["gfx1201"].multi_gemm
-        == amd_tuning.ARCH_TUNINGS["gfx1200"].multi_gemm
+    assert amd_tuning.ARCH_TUNINGS["gfx1201"].multi_gemm == amd_tuning.AmdMultiGemmTuning(
+        32, 32, 256, 8, 3, False
     )
 
     sm120_arch = nvidia_tuning.ARCH_TUNINGS["sm120"]

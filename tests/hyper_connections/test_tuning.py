@@ -194,18 +194,20 @@ def test_production_plan_parity_across_all_seven_canonical_gpus() -> None:
         proj_split_64 = amd_backend.BACKEND.plan_mhc_rms_proj(
             target, MhcRmsProjInputs(use_ieee_dot=False, split_fp32_w=True, block_n=64)
         )
+        expected_split_32 = (32, 64, 4, 1) if arch == "gfx1201" else (32, 64, 2, 1)
+        expected_split_64 = (16, 64, 4, 1) if arch == "gfx1201" else (32, 32, 4, 1)
         assert (
             proj_split_32.block_m,
             proj_split_32.block_k,
             proj_split_32.num_warps,
             proj_split_32.num_stages,
-        ) == (32, 64, 2, 1)
+        ) == expected_split_32
         assert (
             proj_split_64.block_m,
             proj_split_64.block_k,
             proj_split_64.num_warps,
             proj_split_64.num_stages,
-        ) == (32, 32, 4, 1)
+        ) == expected_split_64
 
 
 def test_hc_prepare_amd_schedules() -> None:
@@ -219,7 +221,7 @@ def test_hc_prepare_amd_schedules() -> None:
         num_sms=32,
     )
     assert (m1_9070.split_k, m1_9070.down_block_k, m1_9070.down_num_warps) == (4, 1024, 4)
-    assert (m1_9070.up_block_h, m1_9070.up_block_r, m1_9070.up_num_warps) == (8, 256, 4)
+    assert (m1_9070.up_block_h, m1_9070.up_block_r, m1_9070.up_num_warps) == (8, 256, 2)
 
     m1_9060 = amd_backend.BACKEND.plan_dense_m1(
         gfx1200,
@@ -235,6 +237,7 @@ def test_hc_prepare_amd_schedules() -> None:
     assert (m1_small.down_block_k, m1_small.down_num_warps, m1_small.up_block_h) == (256, 1, 2)
 
     for target, sms in ((gfx1201, 32), (gfx1200, 16), (gfx1201, 0)):
+        expected_up_r = 128 if target == gfx1201 else 64
         for rows in (4, 16, 32, None):
             tc = amd_backend.BACKEND.plan_dense_tc(
                 target,
@@ -244,7 +247,7 @@ def test_hc_prepare_amd_schedules() -> None:
                 num_sms=sms,
             )
             assert (tc.split_k, tc.down_block_k, tc.down_num_warps) == (8, 128, 4)
-            assert (tc.up_block_h, tc.up_block_r, tc.up_num_warps) == (16, 64, 4)
+            assert (tc.up_block_h, tc.up_block_r, tc.up_num_warps) == (16, expected_up_r, 4)
             assert tc.block_m == (32 if rows is not None and rows > 16 else 16)
 
     for streams, expected_bh in ((1, 16), (2, 16), (4, 16), (6, 8), (8, 8)):
@@ -339,7 +342,7 @@ def test_hc_prepare_int8_schedules() -> None:
         tc_amd_m16.down_num_stages,
         tc_amd_m16.up_num_stages,
         tc_amd_m16.use_pdl,
-    ) == (128, 64, 128, 32, 4, 256, 1, 1, False)
+    ) == (128, 32, 256, 32, 4, 256, 1, 2, False)
 
     tc_amd_h2560_m16 = amd_backend.BACKEND.plan_int8_tc(
         gfx1201,
@@ -351,7 +354,7 @@ def test_hc_prepare_int8_schedules() -> None:
         tc_amd_h2560_m16.down_block_k,
         tc_amd_h2560_m16.split_k,
         tc_amd_h2560_m16.down_num_warps,
-    ) == (64, 128, 20, 4)
+    ) == (32, 256, 20, 4)
 
     tc_amd_r96_m16 = amd_backend.BACKEND.plan_int8_tc(
         gfx1201,
@@ -389,7 +392,7 @@ def test_hc_prepare_int8_schedules() -> None:
         tc_amd_m64.down_block_k,
         tc_amd_m64.split_k,
         tc_amd_m64.up_block_r,
-    ) == (32, 32, 256, 8, 128)
+    ) == (32, 32, 256, 16, 64)
 
     tc_gfx1200_m32 = amd_backend.BACKEND.plan_int8_tc(
         gfx1200,
@@ -563,9 +566,9 @@ def test_make_backend_overrides_produce_distinct_plans() -> None:
         replace(
             amd_base,
             dense_m1=replace(amd_base.dense_m1, large_k_block_k=512, large_h_up_block_h=4),
-            dense_tc=replace(amd_base.dense_tc, max_fused_rows=64, up_max_block_r=128),
+            dense_tc=replace(amd_base.dense_tc, max_fused_rows=32, up_max_block_r=64),
             int8_m1=replace(amd_base.int8_m1, large_k_block_k=1024, up_r256_target_gh=16),
-            int8_tc=replace(amd_base.int8_tc, m16_down_block_n=32, down_num_warps=8),
+            int8_tc=replace(amd_base.int8_tc, m16_down_block_n=64, down_num_warps=8),
             mhc_proj=amd_tuning.MhcProjTuning(
                 rules=(
                     amd_tuning.MhcProjRule(

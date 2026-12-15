@@ -109,9 +109,10 @@
     "inherits": "gfx1200",
     "provenance": {
       "source": "manual",
-      "gemm": {"source": "autotuned", "gpu": "AMD Radeon RX 9070 XT", "arch": "gfx1201", "torch": "2.15.0+rocm10.2.0", "triton": "3.9.0", "git": "fea07f75"},
-      "gemv": {"source": "autotuned", "gpu": "AMD Radeon RX 9070 XT", "arch": "gfx1201", "torch": "2.15.0+rocm10.2.0", "triton": "3.9.0", "git": "efb5d75b"},
-      "gemv_fused": {"source": "autotuned", "gpu": "AMD Radeon RX 9070 XT", "arch": "gfx1201", "torch": "2.15.0+rocm10.2.0", "triton": "3.9.0", "git": "efb5d75b"}
+      "gemm": {"source": "autotuned", "gpu": "AMD Radeon RX 9070 XT", "arch": "gfx1201", "torch": "2.15.0+rocm10.2.0", "triton": "3.9.0", "git": "a6f68c68"},
+      "gemv": {"source": "autotuned", "gpu": "AMD Radeon RX 9070 XT", "arch": "gfx1201", "torch": "2.15.0+rocm10.2.0", "triton": "3.9.0", "git": "a6f68c68"},
+      "gemv_fused": {"source": "autotuned", "gpu": "AMD Radeon RX 9070 XT", "arch": "gfx1201", "torch": "2.15.0+rocm10.2.0", "triton": "3.9.0", "git": "a6f68c68"},
+      "scratch": {"source": "autotuned", "gpu": "AMD Radeon RX 9070 XT", "arch": "gfx1201", "torch": "2.15.0+rocm10.2.0", "triton": "3.9.0", "git": "a6f68c68"}
     },
     "gemm": {
       "use_int8_accumulator_seed": true,
@@ -150,7 +151,7 @@
         {
           "max_rows": 128,
           "div128": true,
-          "cfg": {"block_m": 128, "block_n": 32, "warps_m": 4, "num_warps": 8, "block_k": 128, "num_stages": 1, "evict_b": true, "group_m": 0}
+          "cfg": {"block_m": 64, "block_n": 64, "warps_m": 2, "num_warps": 8, "block_k": 128, "num_stages": 2, "evict_b": true, "group_m": 8}
         },
         {
           "max_rows": 128,
@@ -185,7 +186,7 @@
         {"cfg": {"block_m": 256, "block_n": 64, "warps_m": 4, "num_warps": 8, "block_k": 64, "num_stages": 1, "evict_b": true, "group_m": 4}}
       ]
     },
-    "scratch": {"large_bytes": 67108864, "large_min_rows": 256, "large_min_in_features": 8192},
+    "scratch": {"large_bytes": 67108864, "large_min_rows": 256, "large_min_in_features": 8192, "default_bytes": 33554432},
     "gemv": {
       "rules": [
         {"block_size": 256, "max_rows": 1, "max_n_per_sm": 16, "max_in_features": 2048, "cfg": {"kind": "splitk", "warps_k": 8}},
