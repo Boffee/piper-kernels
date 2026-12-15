@@ -41,7 +41,7 @@ class AmdDenseM1Config:
 
 @dataclass(frozen=True, slots=True)
 class AmdDenseTcConfig:
-    """AMD RDNA4 2-kernel BF16 / 3-kernel FP16 dense WMMA ``hc_prepare`` schedule knobs."""
+    """AMD RDNA4 2-kernel dense WMMA ``hc_prepare`` schedule knobs."""
 
     max_fused_rows: int
     max_split_k: int

@@ -12,6 +12,7 @@ from _triton_inspection import capture_triton_launches
 from torch._dynamo.backends.common import aot_autograd
 from torch._dynamo.testing import CompileCounterWithBackend
 from torch._subclasses.fake_tensor import FakeTensorMode
+from torch.autograd import forward_ad
 
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.ops import (
@@ -692,15 +693,9 @@ def test_hc_prepare_parity_and_launch_paths(
     max_fused_rows = _dense_tc_max_fused_rows(device)
     if rows == 1:
         assert launches == ["hc_down_m1_kernel", "hc_up_mix_m1_kernel"]
-    elif dtype is torch.bfloat16 and rows <= max_fused_rows:
+    elif dtype in (torch.float16, torch.bfloat16) and rows <= max_fused_rows:
         assert launches == [
             "hc_down_tc_kernel",
-            "hc_up_mix_packed_tc_kernel",
-        ]
-    elif dtype is torch.float16 and rows <= max_fused_rows:
-        assert launches == [
-            "hc_down_tc_kernel",
-            "hc_reduce_act_kernel",
             "hc_up_mix_packed_tc_kernel",
         ]
     elif dtype in (torch.float16, torch.bfloat16) and rows > max_fused_rows:
@@ -779,7 +774,6 @@ def test_hc_prepare_fp16_large_bottleneck_no_overflow(device: str) -> None:
         elif rows <= max_fused_rows:
             assert launches == [
                 "hc_down_tc_kernel",
-                "hc_reduce_act_kernel",
                 "hc_up_mix_packed_tc_kernel",
             ]
         else:
@@ -787,7 +781,7 @@ def test_hc_prepare_fp16_large_bottleneck_no_overflow(device: str) -> None:
         assert torch.isfinite(out).all()
         torch.testing.assert_close(out, ref, rtol=2e-3, atol=2e-3)
 
-    # Wide rank (>256, 2-pass rescale in hc_reduce_act_kernel) + biases + inject + strided prefill.
+    # Wide rank (>block_r, chunked FP32 rescale in hc_up_mix_packed_tc_kernel) + biases + inject.
     torch.manual_seed(2125)
     for rows, rank, strided in ((4, 384, False), (64, 64, False), (40, 64, True)):
         num_streams, hidden_dim = 4, 128
@@ -2794,15 +2788,9 @@ def test_hc_prepare_dense_down_scale_parity_and_kernel_routes(
     assert torch.equal(inj, inj_unscaled)
     if rows == 1:
         assert launches == ["hc_down_m1_kernel", "hc_up_mix_m1_kernel"]
-    elif rows == 4 and dtype is torch.bfloat16:
-        assert launches == [
-            "hc_down_tc_kernel",
-            "hc_up_mix_packed_tc_kernel",
-        ]
     elif rows == 4:
         assert launches == [
             "hc_down_tc_kernel",
-            "hc_reduce_act_kernel",
             "hc_up_mix_packed_tc_kernel",
         ]
     else:
@@ -3003,20 +2991,23 @@ def test_hc_prepare_down_scale_dynamic_compile(device: str) -> None:
 
 
 @pytest.mark.parametrize("device", _DEVICES)
-def test_hc_prepare_bf16_tc_graph_workspace_replays(
-    device: str, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+def test_hc_prepare_tc_graph_workspace_replays(
+    device: str,
+    dtype: torch.dtype,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify fused BF16 TC hc_prepare uses GraphWorkspace with zero memsets across replays."""
+    """Verify fused BF16 & FP16 TC hc_prepare uses GraphWorkspace with zero memsets."""
     torch.manual_seed(4500)
     rows, num_streams, hidden_dim, rank = 6, 4, 2048, 256
     flat_dim = num_streams * hidden_dim
-    x_buf = torch.randn(rows, num_streams, hidden_dim, device=device, dtype=torch.bfloat16) * 0.5
-    wd = torch.randn(rank, flat_dim, device=device, dtype=torch.bfloat16) * 0.02
-    wu = torch.randn(flat_dim, rank, device=device, dtype=torch.bfloat16) * 0.02
-    wi = torch.randn(num_streams, flat_dim, device=device, dtype=torch.bfloat16) * 0.02
-    db = torch.randn(rank, device=device, dtype=torch.bfloat16) * 0.1
-    ub = torch.randn(flat_dim, device=device, dtype=torch.bfloat16) * 0.1
-    ib = torch.randn(num_streams, device=device, dtype=torch.bfloat16) * 0.1
+    x_buf = torch.randn(rows, num_streams, hidden_dim, device=device, dtype=dtype) * 0.5
+    wd = torch.randn(rank, flat_dim, device=device, dtype=dtype) * 0.02
+    wu = torch.randn(flat_dim, rank, device=device, dtype=dtype) * 0.02
+    wi = torch.randn(num_streams, flat_dim, device=device, dtype=dtype) * 0.02
+    db = torch.randn(rank, device=device, dtype=dtype) * 0.1
+    ub = torch.randn(flat_dim, device=device, dtype=dtype) * 0.1
+    ib = torch.randn(num_streams, device=device, dtype=dtype) * 0.1
     down_scale = 0.25
 
     with torch.inference_mode():
@@ -3071,14 +3062,11 @@ def test_hc_prepare_bf16_tc_graph_workspace_replays(
     assert zeros_calls == 0
     assert launched == ["hc_down_tc_kernel", "hc_up_mix_packed_tc_kernel"] * 5
 
-    rtol, atol = standard_dtype_tolerance(torch.bfloat16)
+    rtol, atol = standard_dtype_tolerance(dtype)
     with torch.inference_mode():
         for step in range(10):
             torch.manual_seed(4600 + step)
-            x_step = (
-                torch.randn(rows, num_streams, hidden_dim, device=device, dtype=torch.bfloat16)
-                * 0.5
-            )
+            x_step = torch.randn(rows, num_streams, hidden_dim, device=device, dtype=dtype) * 0.5
             x_buf.copy_(x_step)
             graph.replay()
             torch.cuda.synchronize()
@@ -3098,6 +3086,7 @@ def test_hc_prepare_bf16_tc_graph_workspace_replays(
 
 
 @pytest.mark.parametrize("device", _DEVICES)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
 @pytest.mark.parametrize(
     ("rows", "num_streams", "hidden_dim", "rank"),
     [
@@ -3108,24 +3097,25 @@ def test_hc_prepare_bf16_tc_graph_workspace_replays(
     ],
 )
 @pytest.mark.parametrize("activation", ["silu", None], ids=["silu", "no-act"])
-def test_hc_prepare_bf16_tc_splitk1_and_unaligned_rank_inject(
+def test_hc_prepare_tc_splitk1_and_unaligned_rank_inject(
     device: str,
+    dtype: torch.dtype,
     rows: int,
     num_streams: int,
     hidden_dim: int,
     rank: int,
     activation: str | None,
 ) -> None:
-    """Verify fused BF16 TC split_k=1 register epilogue and mixed rank/inject N-tiles."""
+    """Verify fused BF16 & FP16 TC split_k=1 register epilogue and mixed rank/inject N-tiles."""
     torch.manual_seed(4700 + rank + (1 if activation == "silu" else 0))
     flat_dim = num_streams * hidden_dim
-    x = torch.randn(rows, num_streams, hidden_dim, device=device, dtype=torch.bfloat16) * 0.5
-    wd = torch.randn(rank, flat_dim, device=device, dtype=torch.bfloat16) * 0.1
-    wu = torch.randn(flat_dim, rank, device=device, dtype=torch.bfloat16) * 0.1
-    wi = torch.randn(num_streams, flat_dim, device=device, dtype=torch.bfloat16) * 0.1
-    db = torch.randn(rank, device=device, dtype=torch.bfloat16) * 0.1
-    ub = torch.randn(flat_dim, device=device, dtype=torch.bfloat16) * 0.1
-    ib = torch.randn(num_streams, device=device, dtype=torch.bfloat16) * 0.1
+    x = torch.randn(rows, num_streams, hidden_dim, device=device, dtype=dtype) * 0.5
+    wd = torch.randn(rank, flat_dim, device=device, dtype=dtype) * 0.1
+    wu = torch.randn(flat_dim, rank, device=device, dtype=dtype) * 0.1
+    wi = torch.randn(num_streams, flat_dim, device=device, dtype=dtype) * 0.1
+    db = torch.randn(rank, device=device, dtype=dtype) * 0.1
+    ub = torch.randn(flat_dim, device=device, dtype=dtype) * 0.1
+    ib = torch.randn(num_streams, device=device, dtype=dtype) * 0.1
     down_scale = 0.25
 
     with torch.inference_mode():
@@ -3166,13 +3156,14 @@ def test_hc_prepare_bf16_tc_splitk1_and_unaligned_rank_inject(
         )
 
     assert launches == ["hc_down_tc_kernel", "hc_up_mix_packed_tc_kernel"]
-    rtol, atol = standard_dtype_tolerance(torch.bfloat16)
+    rtol, atol = standard_dtype_tolerance(dtype)
     torch.testing.assert_close(out, ref_out, rtol=rtol, atol=atol)
     torch.testing.assert_close(inj, ref_inj, rtol=rtol, atol=atol)
     assert torch.equal(inj, inj_unscaled)
 
 
 @pytest.mark.parametrize("device", _DEVICES)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
 @pytest.mark.parametrize(
     ("rows", "num_streams", "hidden_dim", "rank"),
     [
@@ -3180,19 +3171,22 @@ def test_hc_prepare_bf16_tc_splitk1_and_unaligned_rank_inject(
         pytest.param(4, 2, 32, 16, id="splitk1"),
     ],
 )
-def test_hc_prepare_bf16_tc_compile_no_spurious_input_mutations(
+def test_hc_prepare_custom_op_aot_and_opcheck(
     device: str,
+    dtype: torch.dtype,
     rows: int,
     num_streams: int,
     hidden_dim: int,
     rank: int,
 ) -> None:
-    """Verify AOTAutograd TTIR analysis never marks read-only hc_prepare inputs as mutated."""
+    """Verify piper_kernels::hc_prepare emits 1 non-mutating AOT node, 2 kernels, and opcheck."""
     torch.manual_seed(4800 + rank)
     flat_dim = num_streams * hidden_dim
-    x = torch.randn(rows, num_streams, hidden_dim, device=device, dtype=torch.bfloat16) * 0.5
-    wd = torch.randn(rank, flat_dim, device=device, dtype=torch.bfloat16) * 0.05
-    wu = torch.randn(flat_dim, rank, device=device, dtype=torch.bfloat16) * 0.05
+    x = torch.randn(rows, num_streams, hidden_dim, device=device, dtype=dtype) * 0.5
+    wd = torch.randn(rank, flat_dim, device=device, dtype=dtype) * 0.05
+    wu = torch.randn(flat_dim, rank, device=device, dtype=dtype) * 0.05
+    wi = torch.randn(num_streams, flat_dim, device=device, dtype=dtype) * 0.05
+    db = torch.randn(rank, device=device, dtype=dtype) * 0.05
 
     captured_fw: list[torch.fx.GraphModule] = []
 
@@ -3207,39 +3201,151 @@ def test_hc_prepare_bf16_tc_compile_no_spurious_input_mutations(
         backend=aot_autograd(fw_compiler=_capture_fw),
     )
     with torch.inference_mode():
-        got = compiled(x, wd, wu)
+        got, launches = _record_triton_launches(lambda: compiled(x, wd, wu))
         ref = hc_prepare_reference(x, wd, wu)
 
     assert isinstance(got, torch.Tensor)
     assert isinstance(ref, torch.Tensor)
-    rtol, atol = standard_dtype_tolerance(torch.bfloat16)
+    rtol, atol = standard_dtype_tolerance(dtype)
     torch.testing.assert_close(got, ref, rtol=rtol, atol=atol)
+    assert launches == ["hc_down_tc_kernel", "hc_up_mix_packed_tc_kernel"]
     assert len(captured_fw) == 1
 
-    read_only_names = {
-        "x_ptr",
-        "w_down_ptr",
-        "w_inj_ptr",
-        "w_up_ptr",
-        "down_bias_ptr",
-        "up_bias_ptr",
-        "inj_bias_ptr",
-    }
-    triton_nodes = [
+    op_nodes = [
         node
         for node in captured_fw[0].graph.nodes
-        if node.op == "call_function"
-        and node.target is torch.ops.higher_order.triton_kernel_wrapper_functional
+        if node.op == "call_function" and node.target is torch.ops.piper_kernels.hc_prepare.default
     ]
-    assert triton_nodes
-    for node in triton_nodes:
-        mutated_arg = node.kwargs.get("tensors_to_clone", ())
-        assert isinstance(mutated_arg, (list, tuple))
-        mutated = set(mutated_arg)
-        assert mutated.isdisjoint(read_only_names), (
-            f"read-only inputs falsely marked mutated: {mutated & read_only_names}"
-        )
+    assert len(op_nodes) == 1
+    assert not any(
+        node.op == "call_function" and node.target is torch.ops.aten.zeros.default
+        for node in captured_fw[0].graph.nodes
+    )
     output_node = next(n for n in captured_fw[0].graph.nodes if n.op == "output")
     output_args = output_node.args[0]
     assert isinstance(output_args, tuple)
     assert len(output_args) == 1
+
+    # Verify schema, autograd registration, fake impl, aliasing, and dynamic dispatch via opcheck.
+    with torch.inference_mode():
+        torch.library.opcheck(
+            torch.ops.piper_kernels.hc_prepare.default,
+            (x, wd, wu, db, None, wi, None, "silu", 0.25),
+            test_utils=(
+                "test_schema",
+                "test_autograd_registration",
+                "test_faketensor",
+                "test_aot_dispatch_dynamic",
+            ),
+        )
+
+
+def test_hc_prepare_custom_op_direct_validation_and_autograd() -> None:
+    """Verify Tier-1 custom_op rejects reverse/forward AD, CPU, and invalid metadata directly."""
+    op = torch.ops.piper_kernels.hc_prepare.default
+    num_streams, hidden_dim, rank = 4, 64, 16
+    flat_dim = num_streams * hidden_dim
+
+    # Direct CPU call rejects with ValueError; reverse-mode AD rejects with RuntimeError first.
+    cx = torch.randn(2, num_streams, hidden_dim, dtype=torch.float32)
+    cwd = torch.randn(rank, flat_dim, dtype=torch.float32)
+    cwu = torch.randn(flat_dim, rank, dtype=torch.float32)
+    with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
+        op(cx, cwd, cwu)
+    with pytest.raises(RuntimeError, match="inference-only"):
+        op(cx.detach().requires_grad_(True), cwd, cwu)
+
+    # Meta tracing works for valid inputs and rejects reverse & forward AD (including no_grad).
+    mx = torch.empty((2, num_streams, hidden_dim), device="meta", dtype=torch.bfloat16)
+    mwd = torch.empty((rank, flat_dim), device="meta", dtype=torch.bfloat16)
+    mwu = torch.empty((flat_dim, rank), device="meta", dtype=torch.bfloat16)
+    mb, mi = op(mx, mwd, mwu)
+    assert mb.shape == (2, hidden_dim)
+    assert mi.shape == (0,)
+    with pytest.raises(RuntimeError, match="inference-only"):
+        op(mx.detach().requires_grad_(True), mwd, mwu)
+    with forward_ad.dual_level():
+        dual_mx = forward_ad.make_dual(mx, torch.empty_like(mx))
+        with pytest.raises(RuntimeError, match="inference-only"):
+            op(dual_mx, mwd, mwu)
+        with torch.no_grad(), pytest.raises(RuntimeError, match="inference-only"):
+            op(dual_mx, mwd, mwu)
+
+    # FakeTensorMode rejects CPU, autograd, and invalid metadata.
+    with FakeTensorMode():
+        fx_cpu = torch.empty((2, num_streams, hidden_dim), dtype=torch.bfloat16)
+        fwd_cpu = torch.empty((rank, flat_dim), dtype=torch.bfloat16)
+        fwu_cpu = torch.empty((flat_dim, rank), dtype=torch.bfloat16)
+        with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
+            op(fx_cpu, fwd_cpu, fwu_cpu)
+
+        fx_gpu = torch.empty((2, num_streams, hidden_dim), device="cuda", dtype=torch.bfloat16)
+        fwd_gpu = torch.empty((rank, flat_dim), device="cuda", dtype=torch.bfloat16)
+        fwu_gpu = torch.empty((flat_dim, rank), device="cuda", dtype=torch.bfloat16)
+        with pytest.raises(RuntimeError, match="inference-only"):
+            op(fx_gpu.detach().requires_grad_(True), fwd_gpu, fwu_gpu)
+        with forward_ad.dual_level():
+            dual_fg = forward_ad.make_dual(fx_gpu, torch.empty_like(fx_gpu))
+            with torch.no_grad(), pytest.raises(RuntimeError, match="inference-only"):
+                op(dual_fg, fwd_gpu, fwu_gpu)
+        with pytest.raises(ValueError, match="activation"):
+            op(fx_gpu, fwd_gpu, fwu_gpu, None, None, None, None, "gelu", None)
+        with pytest.raises(ValueError, match="down_scale"):
+            op(fx_gpu, fwd_gpu, fwu_gpu, None, None, None, None, "silu", math.nan)
+        with pytest.raises(ValueError, match="inject_bias requires inject_weight"):
+            op(
+                fx_gpu,
+                fwd_gpu,
+                fwu_gpu,
+                None,
+                None,
+                None,
+                torch.empty((num_streams,), device="cuda", dtype=torch.bfloat16),
+            )
+
+
+def test_hc_prepare_forward_ad_preserves_jvp_and_direct_gpu_empty() -> None:
+    """Verify public hc_prepare preserves forward-mode AD JVP and direct GPU empty/AD checks."""
+    num_streams, hidden_dim, rank = 4, 64, 16
+    flat_dim = num_streams * hidden_dim
+
+    mx = torch.empty((2, num_streams, hidden_dim), device="meta", dtype=torch.bfloat16)
+    mwd = torch.empty((rank, flat_dim), device="meta", dtype=torch.bfloat16)
+    mwu = torch.empty((flat_dim, rank), device="meta", dtype=torch.bfloat16)
+    with forward_ad.dual_level():
+        dual_mx = forward_ad.make_dual(mx, torch.empty_like(mx))
+        meta_out = hc_prepare(dual_mx, mwd, mwu)
+        assert isinstance(meta_out, torch.Tensor)
+        assert forward_ad.unpack_dual(meta_out).tangent is not None
+
+    if not torch.cuda.is_available():
+        return
+
+    torch.manual_seed(4850)
+    gx = torch.randn(4, num_streams, hidden_dim, device="cuda", dtype=torch.float32) * 0.5
+    gt = torch.randn_like(gx)
+    gwd = torch.randn(rank, flat_dim, device="cuda", dtype=torch.float32) * 0.1
+    gwu = torch.randn(flat_dim, rank, device="cuda", dtype=torch.float32) * 0.1
+    with forward_ad.dual_level():
+        dual_gx = forward_ad.make_dual(gx, gt)
+        got = hc_prepare(dual_gx, gwd, gwu)
+        ref = hc_prepare_reference(dual_gx, gwd, gwu)
+        assert isinstance(got, torch.Tensor)
+        assert isinstance(ref, torch.Tensor)
+        got_p, got_t = forward_ad.unpack_dual(got)
+        ref_p, ref_t = forward_ad.unpack_dual(ref)
+        assert got_t is not None
+        assert ref_t is not None
+        torch.testing.assert_close(got_p, ref_p, rtol=1e-4, atol=1e-4)
+        torch.testing.assert_close(got_t, ref_t, rtol=1e-4, atol=1e-4)
+
+    op = torch.ops.piper_kernels.hc_prepare.default
+    ex = torch.empty((0, num_streams, hidden_dim), device="cuda", dtype=torch.bfloat16)
+    ewd = torch.randn(rank, flat_dim, device="cuda", dtype=torch.bfloat16)
+    ewu = torch.randn(flat_dim, rank, device="cuda", dtype=torch.bfloat16)
+    with torch.inference_mode():
+        eb, ei = op(ex, ewd, ewu)
+        assert eb.shape == (0, hidden_dim)
+        assert ei.shape == (0,)
+    with pytest.raises(RuntimeError, match="inference-only"):
+        op(gx.to(torch.bfloat16).requires_grad_(True), ewd, ewu)

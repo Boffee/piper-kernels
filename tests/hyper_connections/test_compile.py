@@ -39,7 +39,6 @@ from piper_kernels.ops._hyper_connections.kernels import (
     hc_down_tc_kernel,
     hc_gate_mix_kernel,
     hc_prep_int8_streams_kernel,
-    hc_reduce_act_kernel,
     hc_reduce_rot_quant_kernel,
     hc_up_mix_int8_tc_kernel,
     hc_up_mix_m1_kernel,
@@ -303,7 +302,6 @@ def _assert_hc_prepare_kernels_compile_zero_spills(
     smoke: bool = False,
 ) -> None:
     accel = AcceleratorTarget.from_compiler_target(target)
-    is_hip = accel.is_amd_hip
     num_sms = _reference_sm_count(accel)
     rank = 256 if r_fits else 512
     n_down = rank + (4 if has_inj else 0)
@@ -318,8 +316,6 @@ def _assert_hc_prepare_kernels_compile_zero_spills(
         HcPrepareInputs(num_streams=4, hidden_dim=2048, rank=rank, n_down=n_down, total_rows=16),
         num_sms=num_sms,
     )
-    br_tc = tc_plan.up_block_r if (is_hip or r_fits) else 128
-    up_tc_warps = 4 if (is_hip or br_tc >= 256) else 2
     ptr = "*bf16"
 
     # 1. hc_down_m1_kernel
@@ -387,7 +383,7 @@ def _assert_hc_prepare_kernels_compile_zero_spills(
         {"num_warps": m1_plan.up_num_warps, "num_stages": m1_plan.up_num_stages},
     )
 
-    # 3. hc_down_tc_kernel (fused BF16 Split-K + split_k=1 direct store + FP16 partial store)
+    # 3. hc_down_tc_kernel (unified fused Split-K + split_k=1 direct store for BF16 & FP16)
     tc_block_ms = (16,) if smoke else (16, 32)
     for bm_tc in tc_block_ms:
         bm_plan = (
@@ -405,27 +401,31 @@ def _assert_hc_prepare_kernels_compile_zero_spills(
                 num_sms=num_sms,
             )
         )
-        down_variants: list[tuple[str, bool, int]] = [(ptr, True, bm_plan.split_k)]
+        # Tuples of (io_ptr, h_act_ptr, split_k, block_k).
+        down_variants: list[tuple[str, str, int, int]] = [
+            (ptr, ptr, bm_plan.split_k, bm_plan.down_block_k),
+        ]
         if not smoke:
-            down_variants.append((ptr, True, 1))
-            if is_hip or bm_tc == 16 or has_inj:
-                down_variants.append(("*fp16", False, bm_plan.split_k))
-        for dn_ptr, fuse_reduce, split_k in down_variants:
+            down_variants.extend(
+                [
+                    (ptr, ptr, 1, bm_plan.down_block_k),
+                    ("*fp16", "*fp32", bm_plan.split_k, bm_plan.down_block_k),
+                    # Small-flat_dim split_k=1 path uses block_k=64 on both vendors.
+                    ("*fp16", "*fp32", 1, 64),
+                ]
+            )
+        for dn_ptr, h_ptr, split_k, block_k in down_variants:
             src_dn_tc = ASTSource(
                 fn=hc_down_tc_kernel,
                 signature={
                     "x_ptr": dn_ptr,
                     "w_down_ptr": dn_ptr,
                     "w_inj_ptr": dn_ptr,
-                    "partials_ptr": "*fp32" if (not fuse_reduce or split_k > 1) else dn_ptr,
-                    "done_cnt_ptr": (
-                        "*i32"
-                        if (fuse_reduce and split_k > 1)
-                        else ("*fp32" if not fuse_reduce else dn_ptr)
-                    ),
+                    "partials_ptr": "*fp32" if split_k > 1 else h_ptr,
+                    "done_cnt_ptr": "*i32" if split_k > 1 else h_ptr,
                     "down_bias_ptr": dn_ptr,
                     "inj_bias_ptr": dn_ptr,
-                    "h_act_ptr": dn_ptr,
+                    "h_act_ptr": h_ptr,
                     "inj_out_ptr": dn_ptr,
                     "total_rows": "i32",
                     "rank": "i32",
@@ -442,11 +442,10 @@ def _assert_hc_prepare_kernels_compile_zero_spills(
                     "has_down_bias": True,
                     "has_inj": has_inj,
                     "has_inj_bias": has_inj,
-                    "fuse_reduce": fuse_reduce,
                     "split_k": split_k,
                     "block_m": bm_tc,
                     "block_n": bm_plan.down_block_n,
-                    "block_k": bm_plan.down_block_k,
+                    "block_k": block_k,
                     "accelerator_backend": accel.backend,
                 },
             )
@@ -456,47 +455,50 @@ def _assert_hc_prepare_kernels_compile_zero_spills(
                 {"num_warps": bm_plan.down_num_warps, "num_stages": bm_plan.down_num_stages},
             )
 
-    # 4. hc_reduce_act_kernel (FP16 dynamic rescaling + HIP torch.compile BF16 fallback)
-    red_ptrs = ("*fp16", ptr) if (is_hip and not smoke) else ("*fp16",)
-    for red_ptr in red_ptrs:
-        src_red = ASTSource(
-            fn=hc_reduce_act_kernel,
-            signature={
-                "partials_ptr": "*fp32",
-                "down_bias_ptr": red_ptr,
-                "inj_bias_ptr": red_ptr,
-                "h_act_ptr": red_ptr,
-                "h_scale_ptr": "*fp32",
-                "inj_out_ptr": red_ptr,
-                "total_rows": "i32",
-                "rank": "i32",
-                "num_streams": "i32",
-                "n_down": "i32",
-                "down_scale": "fp32",
-            },
-            constexprs={
-                "use_silu": True,
-                "has_down_bias": True,
-                "has_inj": has_inj,
-                "has_inj_bias": has_inj,
-                "r_fits": r_fits,
-                "block_g": 4,
-                "split_k": tc_plan.split_k,
-                "block_n": tc_plan.reduce_block_n,
-            },
+    # 4. hc_up_mix_packed_tc_kernel (BF16 direct + FP16 dynamic FP32-h_act rescaling)
+    up_aligned = (
+        "h_act_ptr",
+        "w_up_ptr",
+        "x_ptr",
+        "up_bias_ptr",
+        "out_ptr",
+        "rank",
+        "hidden_dim",
+        "sx_row",
+        "sw_up_row",
+    )
+    up_attrs = {
+        (hc_up_mix_packed_tc_kernel.arg_names.index(name),): [["tt.divisibility", 16]]
+        for name in up_aligned
+    }
+    up_block_ms = (16,) if smoke else (16, 32)
+    tc_variants = ((ptr, ptr, False),) if smoke else ((ptr, ptr, False), ("*fp16", "*fp32", True))
+    for bm_tc in up_block_ms:
+        bm_plan = (
+            tc_plan
+            if bm_tc == tc_plan.block_m
+            else backend.plan_dense_tc(
+                accel,
+                HcPrepareInputs(
+                    num_streams=4,
+                    hidden_dim=2048,
+                    rank=rank,
+                    n_down=n_down,
+                    total_rows=32 if bm_tc == 32 else 16,
+                ),
+                num_sms=num_sms,
+            )
         )
-        compile_and_assert_zero_spills(src_red, target, {"num_warps": tc_plan.reduce_num_warps})
-
-    # 5. hc_up_mix_packed_tc_kernel (both BF16 and scaled FP16)
-    up_block_ms = (16,) if smoke else ((16, 32) if is_hip else (16,))
-    tc_variants = ((ptr, False),) if smoke else ((ptr, False), ("*fp16", True))
-    for tc_ptr, has_h_scale in tc_variants:
-        for bm_tc in up_block_ms:
+        for tc_ptr, h_ptr, scale_h_fp32 in tc_variants:
+            up_br = (
+                min(bm_plan.up_block_r, 128)
+                if (scale_h_fp32 and bm_tc > 16)
+                else bm_plan.up_block_r
+            )
             src_up_tc = ASTSource(
                 fn=hc_up_mix_packed_tc_kernel,
                 signature={
-                    "h_act_ptr": tc_ptr,
-                    "h_scale_ptr": "*fp32" if has_h_scale else tc_ptr,
+                    "h_act_ptr": h_ptr,
                     "w_up_ptr": tc_ptr,
                     "x_ptr": tc_ptr,
                     "up_bias_ptr": tc_ptr,
@@ -510,18 +512,19 @@ def _assert_hc_prepare_kernels_compile_zero_spills(
                 constexprs={
                     "num_streams": 4,
                     "block_g": 4,
-                    "has_h_scale": has_h_scale,
+                    "scale_h_fp32": scale_h_fp32,
                     "has_up_bias": True,
-                    "r_fits": r_fits,
+                    "r_fits": rank <= up_br,
                     "block_m": bm_tc,
-                    "block_h": tc_plan.up_block_h,
-                    "block_r": br_tc,
+                    "block_h": bm_plan.up_block_h,
+                    "block_r": up_br,
                 },
+                attrs=up_attrs,
             )
             compile_and_assert_zero_spills(
                 src_up_tc,
                 target,
-                {"num_warps": up_tc_warps, "num_stages": tc_plan.up_num_stages},
+                {"num_warps": bm_plan.up_num_warps, "num_stages": bm_plan.up_num_stages},
             )
 
 
@@ -545,7 +548,7 @@ def test_hc_prepare_kernels_compile_zero_spills(
     "target", _SECONDARY_COMPILE_TARGETS, ids=lambda t: f"{t.backend}-{t.arch}"
 )
 def test_hc_prepare_kernels_secondary_targets_smoke_compile_zero_spills(target: GPUTarget) -> None:
-    """Smoke-check identical-ISA secondary targets across all 5 hc_prepare kernel families."""
+    """Smoke-check identical-ISA secondary targets across all 4 hc_prepare kernel families."""
     _assert_hc_prepare_kernels_compile_zero_spills(target, has_inj=True, r_fits=True, smoke=True)
 
 

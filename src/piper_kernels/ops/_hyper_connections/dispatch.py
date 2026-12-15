@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable
+from dataclasses import dataclass
 
 import torch
 import torch.nn.functional as F  # noqa: N812
@@ -29,6 +30,7 @@ from .contracts import (
     MHC_COMBINE_MAX_STREAMS,
     MHC_RMS_PROJ_MAX_STREAMS,
     HcPrepareInputs,
+    HcPrepareM1Plan,
     HcPrepareTcPlan,
     HyperConnectionsBackend,
     MhcRmsProjInputs,
@@ -37,7 +39,6 @@ from .kernels import (
     hc_down_m1_kernel,
     hc_down_tc_kernel,
     hc_gate_mix_kernel,
-    hc_reduce_act_kernel,
     hc_up_mix_m1_kernel,
     hc_up_mix_packed_tc_kernel,
     mhc_combine_kernel,
@@ -281,52 +282,121 @@ def _hc_prepare_blas_prefill(
         return branch_in, inject_logits
 
 
-def _launch_hc_prepare_tc(  # noqa: PLR0913
-    x: torch.Tensor,
-    down_weight: torch.Tensor,
-    up_weight: torch.Tensor,
-    *,
-    w_inj_arg: torch.Tensor,
-    sw_inj_row: int,
-    down_b_arg: torch.Tensor,
-    up_b_arg: torch.Tensor,
-    inj_b_arg: torch.Tensor,
-    has_down_bias: bool,
-    has_up_bias: bool,
-    has_inj: bool,
-    has_inj_bias: bool,
-    use_silu: bool,
-    down_scale_val: float,
-    leading_shape: torch.Size,
-    total_rows: int | torch.SymInt,
-    num_streams: int,
-    hidden_dim: int,
-    rank: int,
-    flat_dim: int,
-    n_down: int,
-    sx_row: int | torch.SymInt,
-    block_g: int,
+@dataclass(frozen=True, slots=True)
+class _HcDenseOperands:
+    """Unpacked validated operands shared by ``M=1`` and small-batch TC ``hc_prepare`` launchers."""
+
+    x: torch.Tensor
+    down_weight: torch.Tensor
+    up_weight: torch.Tensor
+    w_inj_arg: torch.Tensor
+    sw_inj_row: int
+    down_b_arg: torch.Tensor
+    up_b_arg: torch.Tensor
+    inj_b_arg: torch.Tensor
+    has_down_bias: bool
+    has_up_bias: bool
+    has_inj: bool
+    has_inj_bias: bool
+    use_silu: bool
+    down_scale_val: float
+    leading_shape: torch.Size
+    total_rows: int | torch.SymInt
+    num_streams: int
+    hidden_dim: int
+    rank: int
+    flat_dim: int
+    n_down: int
+    sx_row: int | torch.SymInt
+    block_g: int
+
+
+def _launch_hc_prepare_m1(
+    ops: _HcDenseOperands,
+    plan_m1: HcPrepareM1Plan,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """Launch 2-kernel zero-SMEM ``M=1`` GEMV + fused ``up_proj``/``hc_gate_mix``."""
+    device = ops.x.device
+    partials = torch.empty((plan_m1.split_k, ops.n_down), dtype=torch.float32, device=device)
+    branch_in = torch.empty((*ops.leading_shape, ops.hidden_dim), dtype=ops.x.dtype, device=device)
+    inject_out = (
+        torch.empty((*ops.leading_shape, ops.num_streams), dtype=ops.x.dtype, device=device)
+        if ops.has_inj
+        else branch_in
+    )
+    grid_down = (triton.cdiv(ops.n_down, plan_m1.down_block_n), plan_m1.split_k)
+    grid_up = (triton.cdiv(ops.hidden_dim, plan_m1.up_block_h),)
+    with device_context(device):
+        hc_down_m1_kernel[grid_down](
+            ops.x,
+            ops.down_weight,
+            ops.w_inj_arg,
+            partials,
+            ops.rank,
+            ops.flat_dim,
+            ops.n_down,
+            ops.down_weight.stride(0),
+            ops.sw_inj_row,
+            has_inj=ops.has_inj,
+            split_k=plan_m1.split_k,
+            block_n=plan_m1.down_block_n,
+            block_k=plan_m1.down_block_k,
+            num_warps=plan_m1.down_num_warps,
+            num_stages=plan_m1.down_num_stages,
+        )
+        hc_up_mix_m1_kernel[grid_up](
+            partials,
+            ops.up_weight,
+            ops.x,
+            ops.down_b_arg,
+            ops.up_b_arg,
+            ops.inj_b_arg,
+            branch_in,
+            inject_out,
+            ops.rank,
+            ops.hidden_dim,
+            ops.n_down,
+            ops.up_weight.stride(0),
+            ops.down_scale_val,
+            num_streams=ops.num_streams,
+            block_g=ops.block_g,
+            use_silu=ops.use_silu,
+            has_down_bias=ops.has_down_bias,
+            has_up_bias=ops.has_up_bias,
+            has_inj=ops.has_inj,
+            has_inj_bias=ops.has_inj_bias,
+            split_k=plan_m1.split_k,
+            r_fits=ops.rank <= plan_m1.up_block_r,
+            block_h=plan_m1.up_block_h,
+            block_r=plan_m1.up_block_r,
+            num_warps=plan_m1.up_num_warps,
+            num_stages=plan_m1.up_num_stages,
+        )
+    return (branch_in, inject_out) if ops.has_inj else branch_in
+
+
+def _launch_hc_prepare_tc(
+    ops: _HcDenseOperands,
     target: AcceleratorTarget,
     plan_tc: HcPrepareTcPlan,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-    """Launch small-batch / MTP Tensor-Core/WMMA ``hc_prepare`` (2-kernel BF16, 3-kernel FP16)."""
-    device = x.device
-    # PyTorch's TTIR mutation analyzer cannot analyze the non-pure inline asm (s_wait_storecnt)
-    # emitted by arrive_last_cta on AMD HIP, falling back to marking every input tensor mutated.
-    # Keep AMD torch.compile on the 3-kernel path when split_k > 1 (same launch count as a
-    # compile-time counter memset, with exact TTIR write-set tracking and zero weight clones).
-    hip_compile_splitk = target.is_amd_hip and torch.compiler.is_compiling() and plan_tc.split_k > 1
-    fuse_reduce = (x.dtype is not torch.float16) and (not hip_compile_splitk)
-    has_h_scale = not fuse_reduce
-    use_fused_splitk = fuse_reduce and plan_tc.split_k > 1
+    """Launch unified 2-kernel Tensor-Core/WMMA ``hc_prepare`` for both BF16 and FP16."""
+    device = ops.x.device
+    scale_h_fp32 = ops.x.dtype is torch.float16
+    use_splitk = plan_tc.split_k > 1
 
-    n_tiles = triton.cdiv(n_down, plan_tc.down_block_n)
-    m_tiles = triton.cdiv(total_rows, plan_tc.block_m)
+    n_tiles = triton.cdiv(ops.n_down, plan_tc.down_block_n)
+    m_tiles = triton.cdiv(ops.total_rows, plan_tc.block_m)
     grid_down = (n_tiles, m_tiles, plan_tc.split_k)
-    grid_up = (triton.cdiv(hidden_dim, plan_tc.up_block_h), m_tiles)
+    grid_up = (triton.cdiv(ops.hidden_dim, plan_tc.up_block_h), m_tiles)
 
-    h_act = torch.empty((total_rows, rank), dtype=x.dtype, device=device)
-    if use_fused_splitk:
+    # Keep FP16 bottleneck activations in FP32 so values > 65,504 rescale cleanly inside up_proj.
+    h_act = torch.empty(
+        (ops.total_rows, ops.rank),
+        dtype=torch.float32 if scale_h_fp32 else ops.x.dtype,
+        device=device,
+    )
+    if use_splitk:
         # Tile-major layout keeps each tile's split_k slices contiguous, mask-free, and
         # compile-time 16-byte aligned for 128-bit coherent partial stores/loads.
         partials = torch.empty(
@@ -334,50 +404,40 @@ def _launch_hc_prepare_tc(  # noqa: PLR0913
             dtype=torch.float32,
             device=device,
         )
-    elif has_h_scale:
-        partials = torch.empty(
-            (plan_tc.split_k, total_rows, n_down), dtype=torch.float32, device=device
-        )
     else:
         partials = h_act
-    h_scale = (
-        torch.empty((total_rows,), dtype=torch.float32, device=device) if has_h_scale else h_act
-    )
-    branch_in = torch.empty((*leading_shape, hidden_dim), dtype=x.dtype, device=device)
+    branch_in = torch.empty((*ops.leading_shape, ops.hidden_dim), dtype=ops.x.dtype, device=device)
     inject_out = (
-        torch.empty((*leading_shape, num_streams), dtype=x.dtype, device=device)
-        if has_inj
+        torch.empty((*ops.leading_shape, ops.num_streams), dtype=ops.x.dtype, device=device)
+        if ops.has_inj
         else branch_in
     )
 
     with device_context(device):
-        done_cnt = (
-            acquire_last_cta_counters(device, m_tiles * n_tiles) if use_fused_splitk else partials
-        )
+        done_cnt = acquire_last_cta_counters(device, m_tiles * n_tiles) if use_splitk else partials
         hc_down_tc_kernel[grid_down](
-            x,
-            down_weight,
-            w_inj_arg,
+            ops.x,
+            ops.down_weight,
+            ops.w_inj_arg,
             partials,
             done_cnt,
-            down_b_arg,
-            inj_b_arg,
+            ops.down_b_arg,
+            ops.inj_b_arg,
             h_act,
             inject_out,
-            total_rows,
-            rank,
-            num_streams,
-            flat_dim,
-            n_down,
-            sx_row,
-            down_weight.stride(0),
-            sw_inj_row,
-            down_scale_val,
-            use_silu=use_silu,
-            has_down_bias=has_down_bias,
-            has_inj=has_inj,
-            has_inj_bias=has_inj_bias,
-            fuse_reduce=fuse_reduce,
+            ops.total_rows,
+            ops.rank,
+            ops.num_streams,
+            ops.flat_dim,
+            ops.n_down,
+            ops.sx_row,
+            ops.down_weight.stride(0),
+            ops.sw_inj_row,
+            ops.down_scale_val,
+            use_silu=ops.use_silu,
+            has_down_bias=ops.has_down_bias,
+            has_inj=ops.has_inj,
+            has_inj_bias=ops.has_inj_bias,
             split_k=plan_tc.split_k,
             block_m=plan_tc.block_m,
             block_n=plan_tc.down_block_n,
@@ -386,53 +446,36 @@ def _launch_hc_prepare_tc(  # noqa: PLR0913
             num_warps=plan_tc.down_num_warps,
             num_stages=plan_tc.down_num_stages,
         )
-        if has_h_scale:
-            hc_reduce_act_kernel[(total_rows,)](
-                partials,
-                down_b_arg,
-                inj_b_arg,
-                h_act,
-                h_scale,
-                inject_out,
-                total_rows,
-                rank,
-                num_streams,
-                n_down,
-                down_scale_val,
-                use_silu=use_silu,
-                has_down_bias=has_down_bias,
-                has_inj=has_inj,
-                has_inj_bias=has_inj_bias,
-                r_fits=rank <= plan_tc.reduce_block_n,
-                block_g=max(2, block_g),
-                split_k=plan_tc.split_k,
-                block_n=plan_tc.reduce_block_n,
-                num_warps=plan_tc.reduce_num_warps,
-            )
+        # FP32 h_act doubles register footprint vs BF16; cap block_r at 128 for block_m > 16
+        # to keep SM occupancy high on wide tiles (AMD already caps up_block_r <= 128).
+        up_block_r = (
+            min(plan_tc.up_block_r, 128)
+            if (scale_h_fp32 and plan_tc.block_m > 16)
+            else plan_tc.up_block_r
+        )
         hc_up_mix_packed_tc_kernel[grid_up](
             h_act,
-            h_scale,
-            up_weight,
-            x,
-            up_b_arg,
+            ops.up_weight,
+            ops.x,
+            ops.up_b_arg,
             branch_in,
-            total_rows,
-            rank,
-            hidden_dim,
-            sx_row,
-            up_weight.stride(0),
-            num_streams=num_streams,
-            block_g=block_g,
-            has_h_scale=has_h_scale,
-            has_up_bias=has_up_bias,
-            r_fits=rank <= plan_tc.up_block_r,
+            ops.total_rows,
+            ops.rank,
+            ops.hidden_dim,
+            ops.sx_row,
+            ops.up_weight.stride(0),
+            num_streams=ops.num_streams,
+            block_g=ops.block_g,
+            scale_h_fp32=scale_h_fp32,
+            has_up_bias=ops.has_up_bias,
+            r_fits=ops.rank <= up_block_r,
             block_m=plan_tc.block_m,
             block_h=plan_tc.up_block_h,
-            block_r=plan_tc.up_block_r,
+            block_r=up_block_r,
             num_warps=plan_tc.up_num_warps,
             num_stages=plan_tc.up_num_stages,
         )
-    return (branch_in, inject_out) if has_inj else branch_in
+    return (branch_in, inject_out) if ops.has_inj else branch_in
 
 
 def hc_prepare_triton(  # noqa: PLR0913
@@ -465,18 +508,34 @@ def hc_prepare_triton(  # noqa: PLR0913
     target = _resolve_target(device, op_name="hc_prepare")
     active_backend = resolve_backend(target, backend)
     is_dynamic = torch.compiler.is_compiling() or isinstance(total_rows, torch.SymInt)
-    # Avoid mutating _SM_COUNT_CACHE during Dynamo tracing (which would add a cold-miss guard).
     num_sms = 0 if is_dynamic else device_sm_count(device)
     concrete_rows: int | None = None if is_dynamic else int(total_rows)
 
-    block_g = triton.next_power_of_2(num_streams)
-    w_inj_arg = inject_weight if inject_weight is not None else down_weight
-    sw_inj_row = inject_weight.stride(0) if inject_weight is not None else down_weight.stride(0)
-    down_b_arg = down_bias if down_bias is not None else x
-    up_b_arg = up_bias if up_bias is not None else x
-    inj_b_arg = inject_bias if inject_bias is not None else x
-    down_scale_val = 1.0 if down_scale is None else down_scale
-
+    operands = _HcDenseOperands(
+        x=x,
+        down_weight=down_weight,
+        up_weight=up_weight,
+        w_inj_arg=inject_weight if inject_weight is not None else down_weight,
+        sw_inj_row=inject_weight.stride(0) if inject_weight is not None else down_weight.stride(0),
+        down_b_arg=down_bias if down_bias is not None else x,
+        up_b_arg=up_bias if up_bias is not None else x,
+        inj_b_arg=inject_bias if inject_bias is not None else x,
+        has_down_bias=down_bias is not None,
+        has_up_bias=up_bias is not None,
+        has_inj=has_inj,
+        has_inj_bias=inject_bias is not None,
+        use_silu=use_silu,
+        down_scale_val=1.0 if down_scale is None else down_scale,
+        leading_shape=leading_shape,
+        total_rows=total_rows,
+        num_streams=num_streams,
+        hidden_dim=hidden_dim,
+        rank=rank,
+        flat_dim=flat_dim,
+        n_down=n_down,
+        sx_row=sx_row,
+        block_g=triton.next_power_of_2(num_streams),
+    )
     inputs = HcPrepareInputs(
         num_streams=num_streams,
         hidden_dim=hidden_dim,
@@ -485,69 +544,12 @@ def hc_prepare_triton(  # noqa: PLR0913
         total_rows=concrete_rows,
     )
 
-    # 1. Single-token decode (M=1): 2-kernel zero-SMEM GEMV + fused up_proj/gate_mix.
     if concrete_rows == 1:
-        plan_m1 = active_backend.plan_dense_m1(target, inputs, num_sms=num_sms)
-        partials = torch.empty((plan_m1.split_k, n_down), dtype=torch.float32, device=device)
-        branch_in = torch.empty((*leading_shape, hidden_dim), dtype=x.dtype, device=device)
-        inject_out = (
-            torch.empty((*leading_shape, num_streams), dtype=x.dtype, device=device)
-            if has_inj
-            else branch_in
+        return _launch_hc_prepare_m1(
+            operands, active_backend.plan_dense_m1(target, inputs, num_sms=num_sms)
         )
-        grid_down = (triton.cdiv(n_down, plan_m1.down_block_n), plan_m1.split_k)
-        grid_up = (triton.cdiv(hidden_dim, plan_m1.up_block_h),)
-        with device_context(device):
-            hc_down_m1_kernel[grid_down](
-                x,
-                down_weight,
-                w_inj_arg,
-                partials,
-                rank,
-                flat_dim,
-                n_down,
-                down_weight.stride(0),
-                sw_inj_row,
-                has_inj=has_inj,
-                split_k=plan_m1.split_k,
-                block_n=plan_m1.down_block_n,
-                block_k=plan_m1.down_block_k,
-                num_warps=plan_m1.down_num_warps,
-                num_stages=plan_m1.down_num_stages,
-            )
-            hc_up_mix_m1_kernel[grid_up](
-                partials,
-                up_weight,
-                x,
-                down_b_arg,
-                up_b_arg,
-                inj_b_arg,
-                branch_in,
-                inject_out,
-                rank,
-                hidden_dim,
-                n_down,
-                up_weight.stride(0),
-                down_scale_val,
-                num_streams=num_streams,
-                block_g=block_g,
-                use_silu=use_silu,
-                has_down_bias=down_bias is not None,
-                has_up_bias=up_bias is not None,
-                has_inj=has_inj,
-                has_inj_bias=inject_bias is not None,
-                split_k=plan_m1.split_k,
-                r_fits=rank <= plan_m1.up_block_r,
-                block_h=plan_m1.up_block_h,
-                block_r=plan_m1.up_block_r,
-                num_warps=plan_m1.up_num_warps,
-                num_stages=plan_m1.up_num_stages,
-            )
-        return (branch_in, inject_out) if has_inj else branch_in
 
     plan_tc = active_backend.plan_dense_tc(target, inputs, num_sms=num_sms)
-
-    # 2. Compute-bound prefill (M > max_fused_rows): BLAS GEMMs + fused hc_gate_mix.
     if concrete_rows is not None and concrete_rows > plan_tc.max_fused_rows:
         return _hc_prepare_blas_prefill(
             x,
@@ -561,35 +563,7 @@ def hc_prepare_triton(  # noqa: PLR0913
             down_scale=down_scale,
             gate_mix_fn=gate_mix_fn,
         )
-
-    # 3. Small-batch / MTP / dynamic torch.compile: 2-kernel BF16 / 3-kernel FP16 TC/WMMA path.
-    return _launch_hc_prepare_tc(
-        x,
-        down_weight,
-        up_weight,
-        w_inj_arg=w_inj_arg,
-        sw_inj_row=sw_inj_row,
-        down_b_arg=down_b_arg,
-        up_b_arg=up_b_arg,
-        inj_b_arg=inj_b_arg,
-        has_down_bias=down_bias is not None,
-        has_up_bias=up_bias is not None,
-        has_inj=has_inj,
-        has_inj_bias=inject_bias is not None,
-        use_silu=use_silu,
-        down_scale_val=down_scale_val,
-        leading_shape=leading_shape,
-        total_rows=total_rows,
-        num_streams=num_streams,
-        hidden_dim=hidden_dim,
-        rank=rank,
-        flat_dim=flat_dim,
-        n_down=n_down,
-        sx_row=sx_row,
-        block_g=block_g,
-        target=target,
-        plan_tc=plan_tc,
-    )
+    return _launch_hc_prepare_tc(operands, target, plan_tc)
 
 
 def hc_prepare_int8_triton(  # noqa: PLR0913
