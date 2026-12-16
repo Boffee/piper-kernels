@@ -6,11 +6,11 @@ Architecture and codegen behavior:
 - Accumulators stay pinned in even/odd VGPR banks `v[16:47]` (D=64), `v[16:79]` (D=128),
   or `v[16:143]` (D=256), updated in 12 VOPD cycles per 8 channels via `upd_acc8_vopd`
   over `uint8_int8_wmma(..., biased_init=True)` for all head dimensions.
-- QK uses `int8_wmma(..., biased_init=True)` + `debias_scale_acc8_vopd` for D=64/128
-  (exact within the `0x3e22f983` FP32 binade) and `biased_init=False` +
-  `cvt_scale_acc8_vopd` for D=256 (where max dot sum ±4.13M exceeds the biased binade).
-- Q stays in registers for D<=128 and streams through L1 cache for D=256 to avoid
-  spills and preserve high wave occupancy.
+- QK uses `int8_wmma(..., biased_init=True)` + VOPD de-bias for D=64/128 (exact within
+  the `0x3e22f983` FP32 binade) and `biased_init=False` + int32->f32 for D=256 (where max
+  dot sum +/-4.13M exceeds the biased binade).
+- Q stays in registers for D<=128 and streams through L1 cache for D=256 to avoid spills
+  and preserve high wave occupancy.
 - Per-token `key_scale`, `value_scale * 255.0`, and `log2(value_scale)` are staged per
   512-token (8-tile) half-chunk into 8 KB LDS (`smem`), preserving full occupancy across
   D=64/128/256 with fused `q_scale` VOPD FMAC softmax on interior tiles.
@@ -31,26 +31,15 @@ from triton.experimental.gluon import language as gl
 
 from piper_kernels.attention._kernels.piper._amd._wmma import int8_wmma, uint8_int8_wmma
 from piper_kernels.attention._kernels.piper._amd.isa import (
-    cvt_acc8_vopd,
-    cvt_scale_acc8_vopd,
-    debias_acc8_vopd,
-    debias_scale_acc8_vopd,
     f32_hi,
     f32_lo,
-    fmac_acc8_pinned,
     init_acc8_pinned,
-    lds_load_2b128_pinned,
-    lds_load_2b128_pinned_dep,
     lds_store_b32_nowait,
     pack_u32x2,
     sched_barrier,
     swizzle_xor16_f32,
     upd_acc8_vopd,
-    vopd_fmac_max8_pinned,
-    vopd_mul_pinned8,
     wait_dscnt0,
-    wait_dscnt_pinned8,
-    wait_dscnt_pinned8_dep,
 )
 from piper_kernels.attention._kernels.piper.kernels import (
     advance_tile_max,
@@ -60,6 +49,14 @@ from piper_kernels.attention._kernels.piper.kernels import (
 )
 
 from ...kernels import TILES_PER_CHUNK
+from ._isa import (
+    fmac_acc8_pinned,
+    lds_load_2b128_pinned,
+    prepare_qk_bank_vopd,
+    vopd_fmac_max8_pinned,
+    vopd_mul_pinned8,
+    wait_dscnt_pinned8,
+)
 
 _GL_TILES_PER_CHUNK = gl.constexpr(TILES_PER_CHUNK)
 _GL_LN2 = gl.constexpr(math.log(2.0))
@@ -90,38 +87,29 @@ def _max2(a, b, safe_softmax: gl.constexpr):
 
 
 @gluon.jit
-def _max8(s0, s1, s2, s3, s4, s5, s6, s7, safe_softmax: gl.constexpr):
-    m01 = _max2(s0, s1, safe_softmax)
-    m23 = _max2(s2, s3, safe_softmax)
-    m45 = _max2(s4, s5, safe_softmax)
-    m67 = _max2(s6, s7, safe_softmax)
+def _max8(vals, safe_softmax: gl.constexpr):
+    m01 = _max2(vals[0], vals[1], safe_softmax)
+    m23 = _max2(vals[2], vals[3], safe_softmax)
+    m45 = _max2(vals[4], vals[5], safe_softmax)
+    m67 = _max2(vals[6], vals[7], safe_softmax)
     return _max2(_max2(m01, m23, safe_softmax), _max2(m45, m67, safe_softmax), safe_softmax)
 
 
 @gluon.jit
 def _load_q_regs(q_u64_ptr, q_row_u64, head_dim: gl.constexpr):
     """Preload Q int8 fragments into VGPRs for D=64 (4 u64) or D=128 (8 u64)."""
-    qa0 = gl.load(q_u64_ptr + q_row_u64 + 0)
-    qb0 = gl.load(q_u64_ptr + q_row_u64 + 1)
-    qa1 = gl.load(q_u64_ptr + q_row_u64 + 4)
-    qb1 = gl.load(q_u64_ptr + q_row_u64 + 5)
-    if head_dim == 64:
-        return (qa0, qb0, qa1, qb1)
-    qa2 = gl.load(q_u64_ptr + q_row_u64 + 8)
-    qb2 = gl.load(q_u64_ptr + q_row_u64 + 9)
-    qa3 = gl.load(q_u64_ptr + q_row_u64 + 12)
-    qb3 = gl.load(q_u64_ptr + q_row_u64 + 13)
-    return (qa0, qb0, qa1, qb1, qa2, qb2, qa3, qb3)
+    out = ()
+    for kp in gl.static_range(head_dim // 32):
+        out += (
+            gl.load(q_u64_ptr + q_row_u64 + kp * 4 + 0),
+            gl.load(q_u64_ptr + q_row_u64 + kp * 4 + 1),
+        )
+    return out
 
 
 @gluon.jit
 def _qk_fp32_center_bias_1d(
-    q_u32_ptr,
-    q_row_u32,
-    key_center_ptr,
-    q_scale,
-    half,
-    head_dim: gl.constexpr,
+    q_u32_ptr, q_row_u32, key_center_ptr, q_scale, half, head_dim: gl.constexpr
 ):
     """Compute per-chunk ``(Q_int8 * q_scale) @ key_center`` split across both half-waves."""
     half_words: gl.constexpr = head_dim // 8
@@ -154,7 +142,6 @@ def _qk_pair_wmma(
 ):
     """Compute two adjacent 16-column QK WMMA banks (32 keys) for one K64 tile."""
     offset_type: gl.constexpr = gl.int64 if wide_context_offsets else gl.uint32
-    n_kpairs: gl.constexpr = head_dim // 32
     row0 = (tile.to(offset_type) * 64 + (col_base + lane16).to(offset_type)) * head_dim + (
         half * 16
     ).to(offset_type)
@@ -165,7 +152,7 @@ def _qk_pair_wmma(
     k1_u64 = (key_base_ptr + row1).to(gl.pointer_type(gl.uint64))
     a0 = None
     a1 = None
-    for kp in gl.static_range(n_kpairs):
+    for kp in gl.static_range(head_dim // 32):
         if q_in_reg:
             qa = q_regs[2 * kp]
             qb = q_regs[2 * kp + 1]
@@ -195,108 +182,24 @@ def _mask_8_scores(
 ):
     """Apply boundary/window mask to an 8-score tuple."""
     neg_inf: gl.constexpr = -float("inf")
-    s0, s1, s2, s3, s4, s5, s6, s7 = s
-    if boundary_mode == "always":
-        if has_left:
-            s0 = gl.where(((tok_base + 0) >= rel_lo) & ((tok_base + 0) <= rel_hi), s0, neg_inf)
-            s1 = gl.where(((tok_base + 1) >= rel_lo) & ((tok_base + 1) <= rel_hi), s1, neg_inf)
-            s2 = gl.where(((tok_base + 2) >= rel_lo) & ((tok_base + 2) <= rel_hi), s2, neg_inf)
-            s3 = gl.where(((tok_base + 3) >= rel_lo) & ((tok_base + 3) <= rel_hi), s3, neg_inf)
-            s4 = gl.where(((tok_base + 4) >= rel_lo) & ((tok_base + 4) <= rel_hi), s4, neg_inf)
-            s5 = gl.where(((tok_base + 5) >= rel_lo) & ((tok_base + 5) <= rel_hi), s5, neg_inf)
-            s6 = gl.where(((tok_base + 6) >= rel_lo) & ((tok_base + 6) <= rel_hi), s6, neg_inf)
-            s7 = gl.where(((tok_base + 7) >= rel_lo) & ((tok_base + 7) <= rel_hi), s7, neg_inf)
-        else:
-            s0 = gl.where((tok_base + 0) <= rel_hi, s0, neg_inf)
-            s1 = gl.where((tok_base + 1) <= rel_hi, s1, neg_inf)
-            s2 = gl.where((tok_base + 2) <= rel_hi, s2, neg_inf)
-            s3 = gl.where((tok_base + 3) <= rel_hi, s3, neg_inf)
-            s4 = gl.where((tok_base + 4) <= rel_hi, s4, neg_inf)
-            s5 = gl.where((tok_base + 5) <= rel_hi, s5, neg_inf)
-            s6 = gl.where((tok_base + 6) <= rel_hi, s6, neg_inf)
-            s7 = gl.where((tok_base + 7) <= rel_hi, s7, neg_inf)
-    elif has_left:
-        s0 = gl.where(
-            (~is_boundary) | (((tok_base + 0) >= rel_lo) & ((tok_base + 0) <= rel_hi)),
-            s0,
-            neg_inf,
-        )
-        s1 = gl.where(
-            (~is_boundary) | (((tok_base + 1) >= rel_lo) & ((tok_base + 1) <= rel_hi)),
-            s1,
-            neg_inf,
-        )
-        s2 = gl.where(
-            (~is_boundary) | (((tok_base + 2) >= rel_lo) & ((tok_base + 2) <= rel_hi)),
-            s2,
-            neg_inf,
-        )
-        s3 = gl.where(
-            (~is_boundary) | (((tok_base + 3) >= rel_lo) & ((tok_base + 3) <= rel_hi)),
-            s3,
-            neg_inf,
-        )
-        s4 = gl.where(
-            (~is_boundary) | (((tok_base + 4) >= rel_lo) & ((tok_base + 4) <= rel_hi)),
-            s4,
-            neg_inf,
-        )
-        s5 = gl.where(
-            (~is_boundary) | (((tok_base + 5) >= rel_lo) & ((tok_base + 5) <= rel_hi)),
-            s5,
-            neg_inf,
-        )
-        s6 = gl.where(
-            (~is_boundary) | (((tok_base + 6) >= rel_lo) & ((tok_base + 6) <= rel_hi)),
-            s6,
-            neg_inf,
-        )
-        s7 = gl.where(
-            (~is_boundary) | (((tok_base + 7) >= rel_lo) & ((tok_base + 7) <= rel_hi)),
-            s7,
-            neg_inf,
-        )
-    else:
-        s0 = gl.where((~is_boundary) | ((tok_base + 0) <= rel_hi), s0, neg_inf)
-        s1 = gl.where((~is_boundary) | ((tok_base + 1) <= rel_hi), s1, neg_inf)
-        s2 = gl.where((~is_boundary) | ((tok_base + 2) <= rel_hi), s2, neg_inf)
-        s3 = gl.where((~is_boundary) | ((tok_base + 3) <= rel_hi), s3, neg_inf)
-        s4 = gl.where((~is_boundary) | ((tok_base + 4) <= rel_hi), s4, neg_inf)
-        s5 = gl.where((~is_boundary) | ((tok_base + 5) <= rel_hi), s5, neg_inf)
-        s6 = gl.where((~is_boundary) | ((tok_base + 6) <= rel_hi), s6, neg_inf)
-        s7 = gl.where((~is_boundary) | ((tok_base + 7) <= rel_hi), s7, neg_inf)
-    return (s0, s1, s2, s3, s4, s5, s6, s7)
+    out = ()
+    for i in gl.static_range(8):
+        pos = tok_base + i
+        in_win = ((pos >= rel_lo) & (pos <= rel_hi)) if has_left else (pos <= rel_hi)
+        keep = in_win if boundary_mode == "always" else ((~is_boundary) | in_win)
+        out += (gl.where(keep, s[i], neg_inf),)
+    return out
 
 
 @gluon.jit
-def _add_log_and_max_8(
-    s,
-    lg,
-    safe_softmax: gl.constexpr,
-):
+def _add_log_and_max_8(s, lg, safe_softmax: gl.constexpr):
     """Add ``log2(v_scale)`` to scores and return 8-element max for boundary/safe paths."""
-    if safe_softmax:
-        neg_inf: gl.constexpr = -float("inf")
-        sh0 = gl.where(s[0] != neg_inf, s[0] + lg[0], neg_inf)
-        sh1 = gl.where(s[1] != neg_inf, s[1] + lg[1], neg_inf)
-        sh2 = gl.where(s[2] != neg_inf, s[2] + lg[2], neg_inf)
-        sh3 = gl.where(s[3] != neg_inf, s[3] + lg[3], neg_inf)
-        sh4 = gl.where(s[4] != neg_inf, s[4] + lg[4], neg_inf)
-        sh5 = gl.where(s[5] != neg_inf, s[5] + lg[5], neg_inf)
-        sh6 = gl.where(s[6] != neg_inf, s[6] + lg[6], neg_inf)
-        sh7 = gl.where(s[7] != neg_inf, s[7] + lg[7], neg_inf)
-        return _max8(sh0, sh1, sh2, sh3, sh4, sh5, sh6, sh7, True)
-    return _max8(
-        s[0] + lg[0],
-        s[1] + lg[1],
-        s[2] + lg[2],
-        s[3] + lg[3],
-        s[4] + lg[4],
-        s[5] + lg[5],
-        s[6] + lg[6],
-        s[7] + lg[7],
-        False,
-    )
+    neg_inf: gl.constexpr = -float("inf")
+    shifted = ()
+    for i in gl.static_range(8):
+        val = gl.where(s[i] != neg_inf, s[i] + lg[i], neg_inf) if safe_softmax else (s[i] + lg[i])
+        shifted += (val,)
+    return _max8(shifted, safe_softmax)
 
 
 @gluon.jit
@@ -322,28 +225,14 @@ def _scale_pair_shift_mask_16(
 ):
     """Overlap ``ds_load_b128`` of per-token K/log scales with VOPD debias/scale across 2 banks."""
     ks0 = lds_load_2b128_pinned(tile_lds_base, off0, off0 + 16, scratch_slot)
-    if fused_q_scale:
-        d0 = debias_acc8_vopd(qk0, s_neg_bias, 0) if qk_biased else cvt_acc8_vopd(qk0, 0)
-    else:
-        d0 = (
-            debias_scale_acc8_vopd(qk0, q_scale_qk, s_neg_bias, 0)
-            if qk_biased
-            else cvt_scale_acc8_vopd(qk0, q_scale_qk, 0)
-        )
+    d0 = prepare_qk_bank_vopd(qk0, q_scale_qk, s_neg_bias, 0, qk_biased, fused_q_scale)
     ks0 = wait_dscnt_pinned8(ks0, scratch_slot, 0)
     s0 = vopd_mul_pinned8(d0, ks0, 0, scratch_slot)
 
     lg0 = lds_load_2b128_pinned(
         tile_lds_base, _SMEM_LOG_OFF + off0, _SMEM_LOG_OFF + off0 + 16, scratch_slot
     )
-    if fused_q_scale:
-        d1 = debias_acc8_vopd(qk1, s_neg_bias, 1) if qk_biased else cvt_acc8_vopd(qk1, 1)
-    else:
-        d1 = (
-            debias_scale_acc8_vopd(qk1, q_scale_qk, s_neg_bias, 1)
-            if qk_biased
-            else cvt_scale_acc8_vopd(qk1, q_scale_qk, 1)
-        )
+    d1 = prepare_qk_bank_vopd(qk1, q_scale_qk, s_neg_bias, 1, qk_biased, fused_q_scale)
     lg0 = wait_dscnt_pinned8(lg0, scratch_slot, 0)
     if fused_q_scale:
         m0 = vopd_fmac_max8_pinned(lg0, s0, q_scale_qk, 0, scratch_slot)
@@ -382,57 +271,25 @@ def _exp_sum_pack_8_piper_lds(
     fused_q_scale: gl.constexpr,
 ):
     """Pre-issued ``2x ds_load_b128`` into ``v[0:7]`` hidden behind 8 ``v_exp_f32`` ops."""
-    m8, neg_dep = lds_load_2b128_pinned_dep(
+    m8, neg_dep = lds_load_2b128_pinned(
         tile_lds_base,
         _SMEM_MULT_OFF + off_base,
         _SMEM_MULT_OFF + off_base + 16,
         0,
         neg_block_max,
     )
-    if fused_q_scale:
-        p0 = gl.exp2(gl.fma(scores[0], q_scale_qk, neg_dep))
-        p1 = gl.exp2(gl.fma(scores[1], q_scale_qk, neg_dep))
-        p2 = gl.exp2(gl.fma(scores[2], q_scale_qk, neg_dep))
-        p3 = gl.exp2(gl.fma(scores[3], q_scale_qk, neg_dep))
-        p4 = gl.exp2(gl.fma(scores[4], q_scale_qk, neg_dep))
-        p5 = gl.exp2(gl.fma(scores[5], q_scale_qk, neg_dep))
-        p6 = gl.exp2(gl.fma(scores[6], q_scale_qk, neg_dep))
-        p7 = gl.exp2(gl.fma(scores[7], q_scale_qk, neg_dep))
-    else:
-        p0 = gl.exp2(scores[0] + neg_dep)
-        p1 = gl.exp2(scores[1] + neg_dep)
-        p2 = gl.exp2(scores[2] + neg_dep)
-        p3 = gl.exp2(scores[3] + neg_dep)
-        p4 = gl.exp2(scores[4] + neg_dep)
-        p5 = gl.exp2(scores[5] + neg_dep)
-        p6 = gl.exp2(scores[6] + neg_dep)
-        p7 = gl.exp2(scores[7] + neg_dep)
-    s_loc = ((p0 + p1) + (p2 + p3)) + ((p4 + p5) + (p6 + p7))
-    m8, s_loc = wait_dscnt_pinned8_dep(m8, 0, s_loc, 0)
-    r0 = gl.minimum(gl.fma(p0, m8[0], _GL_MAGIC_ROUND_ZERO), _GL_MAGIC_ROUND_MAX).to(
-        gl.uint32, bitcast=True
-    )
-    r1 = gl.minimum(gl.fma(p1, m8[1], _GL_MAGIC_ROUND_ZERO), _GL_MAGIC_ROUND_MAX).to(
-        gl.uint32, bitcast=True
-    )
-    r2 = gl.minimum(gl.fma(p2, m8[2], _GL_MAGIC_ROUND_ZERO), _GL_MAGIC_ROUND_MAX).to(
-        gl.uint32, bitcast=True
-    )
-    r3 = gl.minimum(gl.fma(p3, m8[3], _GL_MAGIC_ROUND_ZERO), _GL_MAGIC_ROUND_MAX).to(
-        gl.uint32, bitcast=True
-    )
-    r4 = gl.minimum(gl.fma(p4, m8[4], _GL_MAGIC_ROUND_ZERO), _GL_MAGIC_ROUND_MAX).to(
-        gl.uint32, bitcast=True
-    )
-    r5 = gl.minimum(gl.fma(p5, m8[5], _GL_MAGIC_ROUND_ZERO), _GL_MAGIC_ROUND_MAX).to(
-        gl.uint32, bitcast=True
-    )
-    r6 = gl.minimum(gl.fma(p6, m8[6], _GL_MAGIC_ROUND_ZERO), _GL_MAGIC_ROUND_MAX).to(
-        gl.uint32, bitcast=True
-    )
-    r7 = gl.minimum(gl.fma(p7, m8[7], _GL_MAGIC_ROUND_ZERO), _GL_MAGIC_ROUND_MAX).to(
-        gl.uint32, bitcast=True
-    )
+    ps = ()
+    for i in gl.static_range(8):
+        arg = gl.fma(scores[i], q_scale_qk, neg_dep) if fused_q_scale else (scores[i] + neg_dep)
+        ps += (gl.exp2(arg),)
+    s_loc = ((ps[0] + ps[1]) + (ps[2] + ps[3])) + ((ps[4] + ps[5]) + (ps[6] + ps[7]))
+    m8, s_loc = wait_dscnt_pinned8(m8, 0, 0, s_loc)
+    rs = ()
+    for i in gl.static_range(8):
+        r = gl.minimum(gl.fma(ps[i], m8[i], _GL_MAGIC_ROUND_ZERO), _GL_MAGIC_ROUND_MAX).to(
+            gl.uint32, bitcast=True
+        )
+        rs += (r,)
     lo, hi, _, _ = gl.inline_asm_elementwise(
         "v_perm_b32 $0, $5, $4, $12;\n\t"
         "v_perm_b32 $2, $7, $6, $12;\n\t"
@@ -441,7 +298,7 @@ def _exp_sum_pack_8_piper_lds(
         "v_perm_b32 $0, $2, $0, $13;\n\t"
         "v_perm_b32 $1, $3, $1, $13;",
         "=&v,=&v,=&v,=&v,v,v,v,v,v,v,v,v,s,s",
-        [r0, r1, r2, r3, r4, r5, r6, r7, s_p400, s_p5410],
+        [rs[0], rs[1], rs[2], rs[3], rs[4], rs[5], rs[6], rs[7], s_p400, s_p5410],
         dtype=(gl.uint32,) * 4,
         is_pure=True,
         pack=1,
@@ -507,99 +364,8 @@ def _pv_pair_pipelined(
 
 
 @gluon.jit
-def _fold_value_mean_bank(acc8, vm_u64_ptr, half, weight, idx: gl.constexpr):
-    """Load 8 FP32 ``value_mean`` channels via 4 u64 loads and fold into pinned ``acc8``."""
-    base = vm_u64_ptr + idx * 8 + half * 4
-    w01 = gl.load(base + 0)
-    w23 = gl.load(base + 1)
-    w45 = gl.load(base + 2)
-    w67 = gl.load(base + 3)
-    return fmac_acc8_pinned(
-        acc8,
-        f32_lo(w01),
-        f32_hi(w01),
-        f32_lo(w23),
-        f32_hi(w23),
-        f32_lo(w45),
-        f32_hi(w45),
-        f32_lo(w67),
-        f32_hi(w67),
-        weight,
-        idx,
-    )
-
-
-@gluon.jit
-def _store_acc8_bank(
-    out_row_ptr,
-    acc8,
-    row_scale,
-    half,
-    row_ok,
-    idx: gl.constexpr,
-    aligned_out: gl.constexpr,
-):
-    """Scale and cast one 8-channel pinned accumulator bank to FP16/BF16 output."""
-    out_dtype: gl.constexpr = out_row_ptr.dtype.element_ty
-    col_base = idx * 16 + half * 8
-    v0 = (acc8[0] * row_scale).to(out_dtype)
-    v1 = (acc8[1] * row_scale).to(out_dtype)
-    v2 = (acc8[2] * row_scale).to(out_dtype)
-    v3 = (acc8[3] * row_scale).to(out_dtype)
-    v4 = (acc8[4] * row_scale).to(out_dtype)
-    v5 = (acc8[5] * row_scale).to(out_dtype)
-    v6 = (acc8[6] * row_scale).to(out_dtype)
-    v7 = (acc8[7] * row_scale).to(out_dtype)
-    if aligned_out:
-        p01 = v0.to(gl.uint16, bitcast=True).to(gl.uint32) | (
-            v1.to(gl.uint16, bitcast=True).to(gl.uint32) << 16
-        )
-        p23 = v2.to(gl.uint16, bitcast=True).to(gl.uint32) | (
-            v3.to(gl.uint16, bitcast=True).to(gl.uint32) << 16
-        )
-        p45 = v4.to(gl.uint16, bitcast=True).to(gl.uint32) | (
-            v5.to(gl.uint16, bitcast=True).to(gl.uint32) << 16
-        )
-        p67 = v6.to(gl.uint16, bitcast=True).to(gl.uint32) | (
-            v7.to(gl.uint16, bitcast=True).to(gl.uint32) << 16
-        )
-        out_u64 = (out_row_ptr + col_base).to(gl.pointer_type(gl.uint64))
-        gl.store(out_u64 + 0, pack_u32x2(p01, p23), mask=row_ok)
-        gl.store(out_u64 + 1, pack_u32x2(p45, p67), mask=row_ok)
-    else:
-        gl.store(out_row_ptr + col_base + 0, v0, mask=row_ok)
-        gl.store(out_row_ptr + col_base + 1, v1, mask=row_ok)
-        gl.store(out_row_ptr + col_base + 2, v2, mask=row_ok)
-        gl.store(out_row_ptr + col_base + 3, v3, mask=row_ok)
-        gl.store(out_row_ptr + col_base + 4, v4, mask=row_ok)
-        gl.store(out_row_ptr + col_base + 5, v5, mask=row_ok)
-        gl.store(out_row_ptr + col_base + 6, v6, mask=row_ok)
-        gl.store(out_row_ptr + col_base + 7, v7, mask=row_ok)
-
-
-@gluon.jit
 def _fold_value_mean_all(
-    vm_u64_ptr,
-    half,
-    chunk_denom,
-    a00,
-    a01,
-    a10,
-    a11,
-    a20,
-    a21,
-    a30,
-    a31,
-    a40,
-    a41,
-    a50,
-    a51,
-    a60,
-    a61,
-    a70,
-    a71,
-    head_dim: gl.constexpr,
-    safe_softmax: gl.constexpr,
+    vm_u64_ptr, half, chunk_denom, accs, head_dim: gl.constexpr, safe_softmax: gl.constexpr
 ):
     """Fold one V1024 chunk's FP32 ``value_mean`` into all active pinned accumulator banks."""
     vm_weight = (
@@ -607,25 +373,39 @@ def _fold_value_mean_all(
         if safe_softmax
         else (chunk_denom * 255.0)
     )
-    a00 = _fold_value_mean_bank(a00, vm_u64_ptr, half, vm_weight, 0)
-    a01 = _fold_value_mean_bank(a01, vm_u64_ptr, half, vm_weight, 1)
-    a10 = _fold_value_mean_bank(a10, vm_u64_ptr, half, vm_weight, 2)
-    a11 = _fold_value_mean_bank(a11, vm_u64_ptr, half, vm_weight, 3)
-    if head_dim >= 128:
-        a20 = _fold_value_mean_bank(a20, vm_u64_ptr, half, vm_weight, 4)
-        a21 = _fold_value_mean_bank(a21, vm_u64_ptr, half, vm_weight, 5)
-        a30 = _fold_value_mean_bank(a30, vm_u64_ptr, half, vm_weight, 6)
-        a31 = _fold_value_mean_bank(a31, vm_u64_ptr, half, vm_weight, 7)
-    if head_dim == 256:
-        a40 = _fold_value_mean_bank(a40, vm_u64_ptr, half, vm_weight, 8)
-        a41 = _fold_value_mean_bank(a41, vm_u64_ptr, half, vm_weight, 9)
-        a50 = _fold_value_mean_bank(a50, vm_u64_ptr, half, vm_weight, 10)
-        a51 = _fold_value_mean_bank(a51, vm_u64_ptr, half, vm_weight, 11)
-        a60 = _fold_value_mean_bank(a60, vm_u64_ptr, half, vm_weight, 12)
-        a61 = _fold_value_mean_bank(a61, vm_u64_ptr, half, vm_weight, 13)
-        a70 = _fold_value_mean_bank(a70, vm_u64_ptr, half, vm_weight, 14)
-        a71 = _fold_value_mean_bank(a71, vm_u64_ptr, half, vm_weight, 15)
-    return a00, a01, a10, a11, a20, a21, a30, a31, a40, a41, a50, a51, a60, a61, a70, a71
+    out = ()
+    for idx in gl.static_range(head_dim // 16):
+        base = vm_u64_ptr + idx * 8 + half * 4
+        vm8 = ()
+        for w in gl.static_range(4):
+            u64 = gl.load(base + w)
+            vm8 += (f32_lo(u64), f32_hi(u64))
+        out += (fmac_acc8_pinned(accs[idx], vm8, vm_weight, idx),)
+    return out
+
+
+@gluon.jit
+def _store_acc8_bank(
+    out_row_ptr, acc8, row_scale, half, row_ok, idx: gl.constexpr, aligned_out: gl.constexpr
+):
+    """Scale and cast one 8-channel pinned accumulator bank to FP16/BF16 output."""
+    out_dtype: gl.constexpr = out_row_ptr.dtype.element_ty
+    col_base = idx * 16 + half * 8
+    vals = ()
+    for i in gl.static_range(8):
+        vals += ((acc8[i] * row_scale).to(out_dtype),)
+    if aligned_out:
+        ps = ()
+        for j in gl.static_range(4):
+            lo = vals[2 * j].to(gl.uint16, bitcast=True).to(gl.uint32)
+            hi = vals[2 * j + 1].to(gl.uint16, bitcast=True).to(gl.uint32)
+            ps += (lo | hi << 16,)
+        out_u64 = (out_row_ptr + col_base).to(gl.pointer_type(gl.uint64))
+        gl.store(out_u64 + 0, pack_u32x2(ps[0], ps[1]), mask=row_ok)
+        gl.store(out_u64 + 1, pack_u32x2(ps[2], ps[3]), mask=row_ok)
+    else:
+        for i in gl.static_range(8):
+            gl.store(out_row_ptr + col_base + i, vals[i], mask=row_ok)
 
 
 @gluon.jit
@@ -645,25 +425,8 @@ def _finalize_and_store_output(
     stride_lh,
     stride_lm,
     stride_s,
-    running_max,
-    running_bias,
-    denominator,
-    a00,
-    a01,
-    a10,
-    a11,
-    a20,
-    a21,
-    a30,
-    a31,
-    a40,
-    a41,
-    a50,
-    a51,
-    a60,
-    a61,
-    a70,
-    a71,
+    sm_state,
+    accs,
     head_dim: gl.constexpr,
     safe_softmax: gl.constexpr,
     store_lse: gl.constexpr,
@@ -671,6 +434,7 @@ def _finalize_and_store_output(
     aligned_output: gl.constexpr,
 ):
     """Fold optional sink + LSE, divide pinned accumulators, and store output."""
+    running_max, running_bias, denominator, _chunk_denom = sm_state
     row_ok = output_row < query_rows
     if safe_softmax or has_sink:
         has_any = running_max != -float("inf")
@@ -703,24 +467,8 @@ def _finalize_and_store_output(
     out_row_ptr = (
         output_ptr + batch * stride_ob + head * stride_oh + output_row.to(gl.int64) * stride_om
     )
-    _store_acc8_bank(out_row_ptr, a00, row_scale, half, row_ok, 0, aligned_output)
-    _store_acc8_bank(out_row_ptr, a01, row_scale, half, row_ok, 1, aligned_output)
-    _store_acc8_bank(out_row_ptr, a10, row_scale, half, row_ok, 2, aligned_output)
-    _store_acc8_bank(out_row_ptr, a11, row_scale, half, row_ok, 3, aligned_output)
-    if head_dim >= 128:
-        _store_acc8_bank(out_row_ptr, a20, row_scale, half, row_ok, 4, aligned_output)
-        _store_acc8_bank(out_row_ptr, a21, row_scale, half, row_ok, 5, aligned_output)
-        _store_acc8_bank(out_row_ptr, a30, row_scale, half, row_ok, 6, aligned_output)
-        _store_acc8_bank(out_row_ptr, a31, row_scale, half, row_ok, 7, aligned_output)
-    if head_dim == 256:
-        _store_acc8_bank(out_row_ptr, a40, row_scale, half, row_ok, 8, aligned_output)
-        _store_acc8_bank(out_row_ptr, a41, row_scale, half, row_ok, 9, aligned_output)
-        _store_acc8_bank(out_row_ptr, a50, row_scale, half, row_ok, 10, aligned_output)
-        _store_acc8_bank(out_row_ptr, a51, row_scale, half, row_ok, 11, aligned_output)
-        _store_acc8_bank(out_row_ptr, a60, row_scale, half, row_ok, 12, aligned_output)
-        _store_acc8_bank(out_row_ptr, a61, row_scale, half, row_ok, 13, aligned_output)
-        _store_acc8_bank(out_row_ptr, a70, row_scale, half, row_ok, 14, aligned_output)
-        _store_acc8_bank(out_row_ptr, a71, row_scale, half, row_ok, 15, aligned_output)
+    for idx in gl.static_range(head_dim // 16):
+        _store_acc8_bank(out_row_ptr, accs[idx], row_scale, half, row_ok, idx, aligned_output)
 
 
 @gluon.jit
@@ -739,26 +487,8 @@ def _dense_tile_step(
     half,
     k_lo_row,
     k_hi_row,
-    running_max,
-    running_bias,
-    denominator,
-    chunk_denom,
-    a00,
-    a01,
-    a10,
-    a11,
-    a20,
-    a21,
-    a30,
-    a31,
-    a40,
-    a41,
-    a50,
-    a51,
-    a60,
-    a61,
-    a70,
-    a71,
+    sm_state,
+    accs,
     s_p400,
     s_p5410,
     s_neg_bias,
@@ -772,6 +502,7 @@ def _dense_tile_step(
     boundary_mode: gl.constexpr,
 ):
     """Run QK WMMA, hidden-LDS shifted softmax + packing, and pinned-VOPD PV for one K64 tile."""
+    running_max, running_bias, denominator, chunk_denom = sm_state
     offset_type: gl.constexpr = gl.int64 if wide_context_offsets else gl.int32
     scratch_slot: gl.constexpr = 1 if head_dim == 64 else (2 if head_dim == 128 else 3)
     fused_q_scale: gl.constexpr = (boundary_mode == "none") and (not safe_softmax)
@@ -787,19 +518,9 @@ def _dense_tile_step(
 
     # Pass 1: keys 0..31
     qk0, qk1 = _qk_pair_wmma(
-        q_regs,
-        q_u64_ptr,
-        q_row_u64,
-        key_base_ptr,
-        tile,
-        lane16,
-        half,
-        0,
-        head_dim,
-        wide_context_offsets,
-        q_in_reg,
-        qk_biased,
-    )
+        q_regs, q_u64_ptr, q_row_u64, key_base_ptr, tile, lane16, half, 0,
+        head_dim, wide_context_offsets, q_in_reg, qk_biased,
+    )  # fmt: skip
     with gl.amd.warp_pipeline_stage("qk", priority=3):
         pass
     sa, m0, sb, m1 = _scale_pair_shift_mask_16(
@@ -819,19 +540,9 @@ def _dense_tile_step(
 
     # Pass 2: keys 32..63
     qk2, qk3 = _qk_pair_wmma(
-        q_regs,
-        q_u64_ptr,
-        q_row_p2,
-        key_base_ptr,
-        tile,
-        lane16,
-        half,
-        32,
-        head_dim,
-        wide_context_offsets,
-        q_in_reg,
-        qk_biased,
-    )
+        q_regs, q_u64_ptr, q_row_p2, key_base_ptr, tile, lane16, half, 32,
+        head_dim, wide_context_offsets, q_in_reg, qk_biased,
+    )  # fmt: skip
     with gl.amd.warp_pipeline_stage("qk", priority=3):
         pass
     sc, m2, sd, m3 = _scale_pair_shift_mask_16(
@@ -862,28 +573,20 @@ def _dense_tile_step(
             gl.where(has_block, -block_max, 0.0) if (boundary_mode != "none") else -block_max
         )
 
-    p0, sl0 = _exp_sum_pack_8_piper_lds(
-        sa, q_scale_qk, neg_block_max, tile_lds_base, 0, s_p400, s_p5410, fused_q_scale
-    )
-    with gl.amd.warp_pipeline_stage("softmax", priority=0):
-        pass
-    p1, sl1 = _exp_sum_pack_8_piper_lds(
-        sb, q_scale_qk, neg_block_max, tile_lds_base, 64, s_p400, s_p5410, fused_q_scale
-    )
-    with gl.amd.warp_pipeline_stage("softmax", priority=0):
-        pass
-    p2, sl2 = _exp_sum_pack_8_piper_lds(
-        sc, q_scale_qk, neg_block_max, tile_lds_base, 128, s_p400, s_p5410, fused_q_scale
-    )
-    with gl.amd.warp_pipeline_stage("softmax", priority=0):
-        pass
-    p3, sl3 = _exp_sum_pack_8_piper_lds(
-        sd, q_scale_qk, neg_block_max, tile_lds_base, 192, s_p400, s_p5410, fused_q_scale
-    )
-    with gl.amd.warp_pipeline_stage("softmax", priority=0):
-        pass
+    score_groups = (sa, sb, sc, sd)
+    ps_packed = ()
+    sum_locs = ()
+    for g in gl.static_range(4):
+        pg, sg = _exp_sum_pack_8_piper_lds(
+            score_groups[g], q_scale_qk, neg_block_max, tile_lds_base, g * 64,
+            s_p400, s_p5410, fused_q_scale,
+        )  # fmt: skip
+        with gl.amd.warp_pipeline_stage("softmax", priority=0):
+            pass
+        ps_packed += (pg,)
+        sum_locs += (sg,)
 
-    sum_loc = (sl0 + sl1) + (sl2 + sl3)
+    sum_loc = (sum_locs[0] + sum_locs[1]) + (sum_locs[2] + sum_locs[3])
     total = sum_loc + swizzle_xor16_f32(sum_loc)
     row_sum = (
         gl.where(has_block, total * current_weight, 0.0)
@@ -899,63 +602,18 @@ def _dense_tile_step(
     pv_s_mul = current_weight * _GL_SCALE_2P26
     v0a, v1a, v0b, v1b = _load_v_half_pair(v_tile_u64, lane16, half, 0, False)
     sched_barrier()
-    a00, a01, v0a, v1a, v0b, v1b = _pv_pair_pipelined(
-        p0, p1, p2, p3, v0a, v1a, v0b, v1b, v_tile_u64, lane16, half,
-        a00, a01, old_weight, pv_s_mul, s_neg_bias, 0, True,
-    )  # fmt: skip
-    a10, a11, v0a, v1a, v0b, v1b = _pv_pair_pipelined(
-        p0, p1, p2, p3, v0a, v1a, v0b, v1b, v_tile_u64, lane16, half,
-        a10, a11, old_weight, pv_s_mul, s_neg_bias, 1, head_dim >= 128,
-    )  # fmt: skip
-    if head_dim >= 128:
-        a20, a21, v0a, v1a, v0b, v1b = _pv_pair_pipelined(
-            p0, p1, p2, p3, v0a, v1a, v0b, v1b, v_tile_u64, lane16, half,
-            a20, a21, old_weight, pv_s_mul, s_neg_bias, 2, True,
+    n_kpairs: gl.constexpr = head_dim // 32
+    new_accs = ()
+    for kp in gl.static_range(n_kpairs):
+        alo, ahi, v0a, v1a, v0b, v1b = _pv_pair_pipelined(
+            ps_packed[0], ps_packed[1], ps_packed[2], ps_packed[3],
+            v0a, v1a, v0b, v1b, v_tile_u64, lane16, half,
+            accs[2 * kp], accs[2 * kp + 1], old_weight, pv_s_mul, s_neg_bias,
+            kp, kp + 1 < n_kpairs,
         )  # fmt: skip
-        a30, a31, v0a, v1a, v0b, v1b = _pv_pair_pipelined(
-            p0, p1, p2, p3, v0a, v1a, v0b, v1b, v_tile_u64, lane16, half,
-            a30, a31, old_weight, pv_s_mul, s_neg_bias, 3, head_dim == 256,
-        )  # fmt: skip
-    if head_dim == 256:
-        a40, a41, v0a, v1a, v0b, v1b = _pv_pair_pipelined(
-            p0, p1, p2, p3, v0a, v1a, v0b, v1b, v_tile_u64, lane16, half,
-            a40, a41, old_weight, pv_s_mul, s_neg_bias, 4, True,
-        )  # fmt: skip
-        a50, a51, v0a, v1a, v0b, v1b = _pv_pair_pipelined(
-            p0, p1, p2, p3, v0a, v1a, v0b, v1b, v_tile_u64, lane16, half,
-            a50, a51, old_weight, pv_s_mul, s_neg_bias, 5, True,
-        )  # fmt: skip
-        a60, a61, v0a, v1a, v0b, v1b = _pv_pair_pipelined(
-            p0, p1, p2, p3, v0a, v1a, v0b, v1b, v_tile_u64, lane16, half,
-            a60, a61, old_weight, pv_s_mul, s_neg_bias, 6, True,
-        )  # fmt: skip
-        a70, a71, v0a, v1a, v0b, v1b = _pv_pair_pipelined(
-            p0, p1, p2, p3, v0a, v1a, v0b, v1b, v_tile_u64, lane16, half,
-            a70, a71, old_weight, pv_s_mul, s_neg_bias, 7, False,
-        )  # fmt: skip
+        new_accs += (alo, ahi)
 
-    return (
-        next_max,
-        next_bias,
-        denominator,
-        chunk_denom,
-        a00,
-        a01,
-        a10,
-        a11,
-        a20,
-        a21,
-        a30,
-        a31,
-        a40,
-        a41,
-        a50,
-        a51,
-        a60,
-        a61,
-        a70,
-        a71,
-    )
+    return (next_max, next_bias, denominator, chunk_denom), new_accs
 
 
 @gluon.jit(
@@ -1053,50 +711,21 @@ def piper_attention_amd_kernel(
 
     q_u64_ptr = query_base_ptr.to(gl.pointer_type(gl.uint64))
     q_row_u64 = q_row_stored * (head_dim // 8) + (half * 2).to(q_off_type)
-    if q_in_reg:
-        q_regs = _load_q_regs(q_u64_ptr, q_row_u64, head_dim)
-    else:
-        q_regs = (gl.zeros([128], gl.uint64, layout),)
+    q_regs = (
+        _load_q_regs(q_u64_ptr, q_row_u64, head_dim)
+        if q_in_reg
+        else (gl.zeros([128], gl.uint64, layout),)
+    )
 
     s_p400, s_p5410, s_neg_bias = _hoist_piper_consts()
 
     # Pinned FP32 accumulators in v[16:47] (D=64), v[16:79] (D=128), v[16:143] (D=256).
-    a00 = init_acc8_pinned(0, tid)
-    a01 = init_acc8_pinned(1, tid)
-    a10 = init_acc8_pinned(2, tid)
-    a11 = init_acc8_pinned(3, tid)
-    if head_dim >= 128:
-        a20 = init_acc8_pinned(4, tid)
-        a21 = init_acc8_pinned(5, tid)
-        a30 = init_acc8_pinned(6, tid)
-        a31 = init_acc8_pinned(7, tid)
-    else:
-        a20 = a00
-        a21 = a01
-        a30 = a10
-        a31 = a11
-    if head_dim == 256:
-        a40 = init_acc8_pinned(8, tid)
-        a41 = init_acc8_pinned(9, tid)
-        a50 = init_acc8_pinned(10, tid)
-        a51 = init_acc8_pinned(11, tid)
-        a60 = init_acc8_pinned(12, tid)
-        a61 = init_acc8_pinned(13, tid)
-        a70 = init_acc8_pinned(14, tid)
-        a71 = init_acc8_pinned(15, tid)
-    else:
-        a40 = a00
-        a41 = a01
-        a50 = a10
-        a51 = a11
-        a60 = a00
-        a61 = a01
-        a70 = a10
-        a71 = a11
+    accs = ()
+    for idx in gl.static_range(head_dim // 16):
+        accs += (init_acc8_pinned(idx, tid),)
 
-    denominator = gl.zeros([128], gl.float32, layout)
-    running_max = gl.full([128], -float("inf"), gl.float32, layout)
-    running_bias = gl.zeros([128], gl.float32, layout)
+    zero_f32 = gl.zeros([128], gl.float32, layout)
+    sm_state = (gl.full([128], -float("inf"), gl.float32, layout), zero_f32, zero_f32, zero_f32)
 
     first_tile = 0
     tile_count = gl.cdiv(key_length, 64)
@@ -1171,7 +800,6 @@ def piper_attention_amd_kernel(
     multiplier_base_ptr = multiplier_ptr + kv_batch_head * key_storage
 
     # 8 KB LDS (single power-of-2 buffer staged per 512-token / 8-tile half-chunk):
-    # preserves full 10 waves/SIMD on D=64 (8 KB x 5 WGs <= 64 KB CU / 10 WGs <= 128 KB WGP):
     # [0..511]=key_scale, [512..1023]=v_mult, [1024..1535]=log2(v_scale).
     smem = gl.allocate_shared_memory(gl.uint32, [2048], _ID_SHARED)
     smem_addr = gl.inline_asm("v_mov_b32 $0, $1;", ("=v", "v"), [smem], gl.int32, is_pure=False)
@@ -1187,7 +815,7 @@ def piper_attention_amd_kernel(
             half,
             head_dim,
         )
-        chunk_denom = gl.zeros([128], gl.float32, layout)
+        sm_state = (sm_state[0], sm_state[1], sm_state[2], zero_f32)
         chunk_tile_base = chunk * _GL_TILES_PER_CHUNK
         tile_start = gl.maximum(chunk_tile_base, first_tile)
         tile_stop = gl.minimum(chunk_tile_base + _GL_TILES_PER_CHUNK, tile_count)
@@ -1219,143 +847,23 @@ def piper_attention_amd_kernel(
             if peel_boundary:
                 interior_stop = gl.maximum(sub_t_start, gl.minimum(sub_t_stop, full_tile_end))
                 for tile in range(sub_t_start, interior_stop):
-                    (
-                        running_max,
-                        running_bias,
-                        denominator,
-                        chunk_denom,
-                        a00,
-                        a01,
-                        a10,
-                        a11,
-                        a20,
-                        a21,
-                        a30,
-                        a31,
-                        a40,
-                        a41,
-                        a50,
-                        a51,
-                        a60,
-                        a61,
-                        a70,
-                        a71,
-                    ) = _dense_tile_step(
-                        q_regs,
-                        q_u64_ptr,
-                        q_row_u64,
-                        key_base_ptr,
-                        value_base_ptr,
-                        smem_addr,
-                        q_scale_qk,
-                        k_bias,
-                        tile,
-                        tile - sub_tile_base,
-                        lane16,
-                        half,
-                        k_lo_row,
-                        k_hi_row,
-                        running_max,
-                        running_bias,
-                        denominator,
-                        chunk_denom,
-                        a00,
-                        a01,
-                        a10,
-                        a11,
-                        a20,
-                        a21,
-                        a30,
-                        a31,
-                        a40,
-                        a41,
-                        a50,
-                        a51,
-                        a60,
-                        a61,
-                        a70,
-                        a71,
-                        s_p400,
-                        s_p5410,
-                        s_neg_bias,
-                        False,
-                        head_dim,
-                        wide_context_offsets,
-                        q_in_reg,
-                        qk_biased,
-                        False,
-                        safe_softmax,
-                        "none",
-                    )
+                    sm_state, accs = _dense_tile_step(
+                        q_regs, q_u64_ptr, q_row_u64, key_base_ptr, value_base_ptr,
+                        smem_addr, q_scale_qk, k_bias, tile, tile - sub_tile_base,
+                        lane16, half, k_lo_row, k_hi_row, sm_state, accs,
+                        s_p400, s_p5410, s_neg_bias, False,
+                        head_dim, wide_context_offsets, q_in_reg, qk_biased, False,
+                        safe_softmax, "none",
+                    )  # fmt: skip
                 for tile in range(interior_stop, sub_t_stop):
-                    (
-                        running_max,
-                        running_bias,
-                        denominator,
-                        chunk_denom,
-                        a00,
-                        a01,
-                        a10,
-                        a11,
-                        a20,
-                        a21,
-                        a30,
-                        a31,
-                        a40,
-                        a41,
-                        a50,
-                        a51,
-                        a60,
-                        a61,
-                        a70,
-                        a71,
-                    ) = _dense_tile_step(
-                        q_regs,
-                        q_u64_ptr,
-                        q_row_u64,
-                        key_base_ptr,
-                        value_base_ptr,
-                        smem_addr,
-                        q_scale_qk,
-                        k_bias,
-                        tile,
-                        tile - sub_tile_base,
-                        lane16,
-                        half,
-                        k_lo_row,
-                        k_hi_row,
-                        running_max,
-                        running_bias,
-                        denominator,
-                        chunk_denom,
-                        a00,
-                        a01,
-                        a10,
-                        a11,
-                        a20,
-                        a21,
-                        a30,
-                        a31,
-                        a40,
-                        a41,
-                        a50,
-                        a51,
-                        a60,
-                        a61,
-                        a70,
-                        a71,
-                        s_p400,
-                        s_p5410,
-                        s_neg_bias,
-                        True,
-                        head_dim,
-                        wide_context_offsets,
-                        q_in_reg,
-                        qk_biased,
-                        False,
-                        safe_softmax,
-                        "always",
-                    )
+                    sm_state, accs = _dense_tile_step(
+                        q_regs, q_u64_ptr, q_row_u64, key_base_ptr, value_base_ptr,
+                        smem_addr, q_scale_qk, k_bias, tile, tile - sub_tile_base,
+                        lane16, half, k_lo_row, k_hi_row, sm_state, accs,
+                        s_p400, s_p5410, s_neg_bias, True,
+                        head_dim, wide_context_offsets, q_in_reg, qk_biased, False,
+                        safe_softmax, "always",
+                    )  # fmt: skip
             else:
                 for tile in range(sub_t_start, sub_t_stop):
                     is_boundary = (tile + 1) * 64 > key_length
@@ -1365,120 +873,20 @@ def piper_attention_amd_kernel(
                         is_boundary = (
                             is_boundary | (tile < boundary_tile_lo) | (tile >= boundary_tile_hi)
                         )
-                    (
-                        running_max,
-                        running_bias,
-                        denominator,
-                        chunk_denom,
-                        a00,
-                        a01,
-                        a10,
-                        a11,
-                        a20,
-                        a21,
-                        a30,
-                        a31,
-                        a40,
-                        a41,
-                        a50,
-                        a51,
-                        a60,
-                        a61,
-                        a70,
-                        a71,
-                    ) = _dense_tile_step(
-                        q_regs,
-                        q_u64_ptr,
-                        q_row_u64,
-                        key_base_ptr,
-                        value_base_ptr,
-                        smem_addr,
-                        q_scale_qk,
-                        k_bias,
-                        tile,
-                        tile - sub_tile_base,
-                        lane16,
-                        half,
-                        k_lo_row,
-                        k_hi_row,
-                        running_max,
-                        running_bias,
-                        denominator,
-                        chunk_denom,
-                        a00,
-                        a01,
-                        a10,
-                        a11,
-                        a20,
-                        a21,
-                        a30,
-                        a31,
-                        a40,
-                        a41,
-                        a50,
-                        a51,
-                        a60,
-                        a61,
-                        a70,
-                        a71,
-                        s_p400,
-                        s_p5410,
-                        s_neg_bias,
-                        is_boundary,
-                        head_dim,
-                        wide_context_offsets,
-                        q_in_reg,
-                        qk_biased,
-                        is_windowed_mode,
-                        safe_softmax,
-                        "dynamic",
-                    )
+                    sm_state, accs = _dense_tile_step(
+                        q_regs, q_u64_ptr, q_row_u64, key_base_ptr, value_base_ptr,
+                        smem_addr, q_scale_qk, k_bias, tile, tile - sub_tile_base,
+                        lane16, half, k_lo_row, k_hi_row, sm_state, accs,
+                        s_p400, s_p5410, s_neg_bias, is_boundary,
+                        head_dim, wide_context_offsets, q_in_reg, qk_biased, is_windowed_mode,
+                        safe_softmax, "dynamic",
+                    )  # fmt: skip
             gl.barrier()
 
-        # Fold per-chunk value_mean into pinned accumulators.
         vm_u64_ptr = (value_mean_ptr + (kv_batch_head * key_chunks + chunk) * head_dim).to(
             gl.pointer_type(gl.uint64)
         )
-        (
-            a00,
-            a01,
-            a10,
-            a11,
-            a20,
-            a21,
-            a30,
-            a31,
-            a40,
-            a41,
-            a50,
-            a51,
-            a60,
-            a61,
-            a70,
-            a71,
-        ) = _fold_value_mean_all(
-            vm_u64_ptr,
-            half,
-            chunk_denom,
-            a00,
-            a01,
-            a10,
-            a11,
-            a20,
-            a21,
-            a30,
-            a31,
-            a40,
-            a41,
-            a50,
-            a51,
-            a60,
-            a61,
-            a70,
-            a71,
-            head_dim,
-            safe_softmax,
-        )
+        accs = _fold_value_mean_all(vm_u64_ptr, half, sm_state[3], accs, head_dim, safe_softmax)
 
     output_row = (
         query_block.to(gl.int64) * 64 + q_row_local.to(gl.int64)
@@ -1486,46 +894,10 @@ def piper_attention_amd_kernel(
         else query_block * 64 + q_row_local
     )
     _finalize_and_store_output(
-        output_ptr,
-        lse_ptr,
-        sinks_ptr,
-        batch,
-        head,
-        output_row,
-        query_rows,
-        half,
-        stride_ob,
-        stride_oh,
-        stride_om,
-        stride_lb,
-        stride_lh,
-        stride_lm,
-        stride_s,
-        running_max,
-        running_bias,
-        denominator,
-        a00,
-        a01,
-        a10,
-        a11,
-        a20,
-        a21,
-        a30,
-        a31,
-        a40,
-        a41,
-        a50,
-        a51,
-        a60,
-        a61,
-        a70,
-        a71,
-        head_dim,
-        safe_softmax,
-        store_lse,
-        has_sink,
-        aligned_output,
-    )
+        output_ptr, lse_ptr, sinks_ptr, batch, head, output_row, query_rows, half,
+        stride_ob, stride_oh, stride_om, stride_lb, stride_lh, stride_lm, stride_s,
+        sm_state, accs, head_dim, safe_softmax, store_lse, has_sink, aligned_output,
+    )  # fmt: skip
 
 
 __all__ = ["piper_attention_amd_kernel"]

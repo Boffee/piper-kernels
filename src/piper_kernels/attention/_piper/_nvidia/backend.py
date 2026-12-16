@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 from functools import partial
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 from piper_kernels._triton.targets import AcceleratorTarget
 
 from ..contracts import (
-    NvidiaKernelVariant,
     PiperAttentionExecutionPlan,
     PiperAttentionInputs,
     PiperAttentionPlan,
@@ -49,12 +48,10 @@ class NvidiaBackend:
             arch.attention,
             head_dim=inputs.head_dim,
             window_mode=inputs.window_mode,
-            quantized_query=inputs.quantized_query,
         )
         ctas_per_sm = arch.attention.output_ctas_per_sm if inputs.window_mode == "none" else 0
         return PiperAttentionExecutionPlan(
             block_m=cfg.block_m,
-            kernel=cast(NvidiaKernelVariant, cfg.kernel),
             num_stages=cfg.num_stages,
             max_registers=cfg.max_registers,
             output_ctas_per_sm=ctas_per_sm,
@@ -87,11 +84,7 @@ class NvidiaBackend:
         window_mode = "causal" if context.is_causal else "none"
         plan = self.plan_attention(
             target,
-            PiperAttentionInputs(
-                head_dim=context.key.shape[-1],
-                window_mode=window_mode,
-                quantized_query=True,
-            ),
+            PiperAttentionInputs(head_dim=context.key.shape[-1], window_mode=window_mode),
         )
         assert plan.execution_plan is not None
         return prepare_quantized_context(context, execution_plan=plan.execution_plan)

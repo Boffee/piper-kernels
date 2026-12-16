@@ -30,22 +30,16 @@ _SM120 = AcceleratorTarget(backend="cuda", architecture="sm120")
 @pytest.mark.parametrize("arch", _NV_ARCHES)
 @pytest.mark.parametrize("head_dim", [64, 128, 256])
 @pytest.mark.parametrize("window_mode", WINDOW_MODES)
-@pytest.mark.parametrize("quantized_query", [False, True])
 def test_nvidia_production_schedule_parity(
     arch: str,
     head_dim: int,
     window_mode: WindowMode,
-    quantized_query: bool,
 ) -> None:
-    """Verify JSON-backed NVIDIA schedules match the direct-MMA sync and SM12x WS policy."""
+    """Verify JSON-backed NVIDIA schedules match the direct-MMA cp.async policy."""
     target = AcceleratorTarget("cuda", arch)
     plan = nv_backend.BACKEND.plan_attention(
         target,
-        PiperAttentionInputs(
-            head_dim=head_dim,
-            window_mode=window_mode,
-            quantized_query=quantized_query,
-        ),
+        PiperAttentionInputs(head_dim=head_dim, window_mode=window_mode),
     )
     assert plan.accel_backend == "cuda"
     assert plan.qk_granularity == "per_token"
@@ -54,17 +48,15 @@ def test_nvidia_production_schedule_parity(
     ep = plan.execution_plan
     is_sm12x = arch in ("sm120", "sm121")
     if is_sm12x:
-        if head_dim == 64 and window_mode == "windowed":
-            expected_kernel, expected_block_m, expected_stages = "sync", 64, 3
+        if head_dim == 256:
+            expected_block_m, expected_stages = 64, 2
+        elif head_dim == 64 and window_mode == "windowed":
+            expected_block_m, expected_stages = 64, 3
         else:
-            expected_kernel = "ws"
-            expected_block_m = 128
-            expected_stages = 2 if head_dim == 256 else 3
+            expected_block_m, expected_stages = 128, 3
     else:
-        expected_kernel = "sync"
         expected_block_m = 128 if (head_dim == 64 and window_mode != "causal") else 64
         expected_stages = 2
-    assert ep.kernel == expected_kernel
     assert ep.block_m == expected_block_m
     assert plan.block_m == expected_block_m
     assert ep.num_stages == expected_stages
@@ -88,11 +80,7 @@ def test_amd_production_schedule_parity(
     target = AcceleratorTarget("hip", arch)
     plan = amd_backend.BACKEND.plan_attention(
         target,
-        PiperAttentionInputs(
-            head_dim=head_dim,
-            window_mode=window_mode,
-            quantized_query=False,
-        ),
+        PiperAttentionInputs(head_dim=head_dim, window_mode=window_mode),
     )
     assert plan.accel_backend == "hip"
     assert plan.block_m == 64
@@ -105,31 +93,31 @@ def test_amd_production_schedule_parity(
 
 
 def test_nvidia_validate_tuning_rejects_invalid_tables() -> None:
-    """Verify NVIDIA validator catches illegal WS combos, bounds, and missing rules."""
+    """Verify NVIDIA validator catches D=256 SMEM overflows, bounds, and missing rules."""
     sm120 = nv_tuning.ARCH_TUNINGS["sm120"]
 
-    bad_ws_bm = nv_tuning.NvidiaAttentionRule(
-        head_dim=64,
+    bad_d256_bm = nv_tuning.NvidiaAttentionRule(
+        head_dim=256,
         window_mode="none",
-        cfg=nv_tuning.NvidiaAttentionConfig(block_m=64, kernel="ws"),
+        cfg=nv_tuning.NvidiaAttentionConfig(block_m=128, num_stages=2),
     )
-    bad_ws_bm_tbl = replace(
+    bad_d256_bm_tbl = replace(
         sm120,
-        attention=replace(sm120.attention, rules=(bad_ws_bm, *sm120.attention.rules)),
+        attention=replace(sm120.attention, rules=(bad_d256_bm, *sm120.attention.rules)),
     )
-    with pytest.raises(ValueError, match="kernel='ws' requires block_m=128"):
-        nv_tuning.validate_tuning(bad_ws_bm_tbl, arch="sm120")
+    with pytest.raises(ValueError, match="head_dim=256 requires block_m=64 and num_stages=2"):
+        nv_tuning.validate_tuning(bad_d256_bm_tbl, arch="sm120")
 
-    bad_ws_arch = nv_tuning.NvidiaAttentionRule(
-        head_dim=128,
-        cfg=nv_tuning.NvidiaAttentionConfig(block_m=128, kernel="ws"),
+    bad_d256_stages = nv_tuning.NvidiaAttentionRule(
+        head_dim=256,
+        cfg=nv_tuning.NvidiaAttentionConfig(block_m=64, num_stages=3),
     )
-    bad_ws_arch_tbl = replace(
+    bad_d256_stages_tbl = replace(
         sm120,
-        attention=replace(sm120.attention, rules=(bad_ws_arch, *sm120.attention.rules)),
+        attention=replace(sm120.attention, rules=(bad_d256_stages, *sm120.attention.rules)),
     )
-    with pytest.raises(ValueError, match="kernel='ws' requires SM12x"):
-        nv_tuning.validate_tuning(bad_ws_arch_tbl, arch="sm89")
+    with pytest.raises(ValueError, match="head_dim=256 requires block_m=64 and num_stages=2"):
+        nv_tuning.validate_tuning(bad_d256_stages_tbl, arch="sm120")
 
     bad_stages = nv_tuning.NvidiaAttentionRule(
         head_dim=128,
@@ -237,14 +225,12 @@ def _select_execution_plan(
     *,
     head_dim: int = 128,
     is_causal: bool = False,
-    quantized_query: bool = False,
     window_mode: WindowMode | None = None,
 ) -> PiperAttentionExecutionPlan:
     return _piper_dispatch.select_execution_plan(
         target,
         head_dim=head_dim,
         is_causal=is_causal,
-        quantized_query=quantized_query,
         window_mode=window_mode,
     )
 
@@ -270,7 +256,6 @@ def test_execution_plan_serializes_all_launch_choices() -> None:
     plan = replace(
         _select_execution_plan(_SM120, is_causal=False),
         block_m=128,
-        kernel="ws",
         num_stages=3,
         max_registers=232,
     )
@@ -285,8 +270,6 @@ def test_execution_plan_serializes_all_launch_choices() -> None:
     "changes",
     [
         {"block_m": 16},
-        {"kernel": "invalid"},
-        {"kernel": "ws", "block_m": 64},
         {"num_stages": 1},
         {"num_stages": 5},
         {"max_registers": 32},

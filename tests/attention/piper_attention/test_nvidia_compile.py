@@ -1,4 +1,4 @@
-"""Offline smoke coverage for NVIDIA dense Piper sync and SM12x TMA WS kernels."""
+"""Offline smoke coverage for NVIDIA dense Piper direct-MMA ``cp.async`` kernels."""
 
 import sys
 from collections.abc import Callable
@@ -15,16 +15,12 @@ from _nvidia_resources import (
 )
 from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
-from triton.experimental.gluon import language as gl
 from triton.experimental.gluon._runtime import GluonASTSource
 
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention._piper import dispatch as _piper_dispatch
 from piper_kernels.attention._piper import kernels as _piper_kernels
-from piper_kernels.attention._piper._nvidia.kernels import (
-    piper_attention_nvidia_kernel,
-    piper_attention_ws_nvidia_kernel,
-)
+from piper_kernels.attention._piper._nvidia.kernels import piper_attention_nvidia_kernel
 from piper_kernels.attention._piper.dispatch import select_execution_plan
 
 pytestmark = pytest.mark.skipif(
@@ -117,87 +113,6 @@ def _compile_nvidia_sync_dense(
     return ptx
 
 
-def _compile_nvidia_ws_dense(
-    architecture: int,
-    head_dim: int,
-    window_mode: str,
-    store_lse: bool,
-    *,
-    n_stages: int | None = None,
-    has_sink: bool = False,
-    aligned_output: bool = True,
-    dtype: str = "bf16",
-) -> str:
-    plan = select_execution_plan(
-        AcceleratorTarget("cuda", f"sm{architecture}"),
-        head_dim=head_dim,
-        is_causal=window_mode == "causal",
-        window_mode=window_mode,
-    )
-    resolved_stages = (2 if head_dim == 256 else plan.num_stages) if n_stages is None else n_stages
-    constants = {
-        "query_heads_per_kv_head": 3,
-        "head_dim": head_dim,
-        "window_mode": window_mode,
-        "n_stages": resolved_stages,
-        "aligned_output": aligned_output,
-        "store_lse": store_lse,
-        "has_sink": has_sink,
-    }
-    if not store_lse:
-        constants["lse_ptr"] = None
-    if not has_sink:
-        constants["sinks_ptr"] = None
-    k_cols = 64 if head_dim == 64 else 128
-    k_layout = gl.NVMMASharedLayout.get_default_for([64, k_cols], gl.int8)
-    v_layout = gl.NVMMASharedLayout.get_default_for([head_dim, 64], gl.int8)
-    kernel = piper_attention_ws_nvidia_kernel
-    signature = {name: "i32" for name in kernel.arg_names if name not in constants}
-    signature.update(
-        query_ptr="*i8",
-        k_desc=f"tensordesc<i8[64,{k_cols}],{k_layout!r}>",
-        v_desc=f"tensordesc<i8[{head_dim},64],{v_layout!r}>",
-        query_scale_ptr="*fp32",
-        key_scale_ptr="*fp32",
-        key_center_ptr="*fp32",
-        multiplier_ptr="*fp32",
-        value_mean_ptr="*fp32",
-        output_ptr=f"*{dtype}",
-        stride_ob="i64",
-        stride_oh="i64",
-        stride_om="i64",
-        stride_lb="i64",
-        stride_lh="i64",
-        stride_lm="i64",
-        stride_s="i64",
-        window_left="i64",
-        window_right="i64",
-    )
-    signature["lse_ptr"] = "*fp32" if store_lse else "constexpr"
-    signature["sinks_ptr"] = "*fp32" if has_sink else "constexpr"
-    attrs = {
-        (kernel.arg_names.index(name),): [["tt.divisibility", 16]]
-        for name in signature
-        if name not in constants and name.endswith("_ptr")
-    }
-    compiled = triton.compile(
-        GluonASTSource(kernel, signature, constexprs=constants, attrs=attrs),
-        target=cuda_target(architecture),
-        options={"num_warps": 8, "num_stages": 1},
-    )
-    assert compiled.asm["cubin"]
-    assert compiled.metadata.shared <= _NVIDIA_SMEM_LIMIT_BYTES
-    ptx = compiled.asm["ptx"]
-    assert ".s32.s8.s8.s32" in ptx
-    assert ".s32.u8.s8.s32" in ptx
-    assert "cp.async.bulk.tensor" in ptx
-    assert "setmaxnreg" in ptx
-    assert "piper_attention_u8s8_dot_marker" not in ptx
-    stack_bytes = stack_frame_bytes(compiled)
-    assert stack_bytes <= (0 if head_dim in (64, 128) else min(48, ATTENTION_STACK_BUDGET_BYTES))
-    return ptx
-
-
 _DENSE_WINDOW_MODES = (("none", False), ("causal", False), ("windowed", True))
 _NVIDIA_SYNC_DENSE_CASES = [
     pytest.param(
@@ -223,20 +138,10 @@ def test_nvidia_sync_gluon_kernel_retains_signed_and_mixed_mma(
     _compile_nvidia_sync_dense(architecture, head_dim, window_mode, store_lse)
 
 
-@pytest.mark.parametrize("architecture", [120, 121])
-@pytest.mark.parametrize("head_dim", [64, 128, 256])
-@pytest.mark.parametrize(("window_mode", "store_lse"), _DENSE_WINDOW_MODES)
-def test_nvidia_sm12x_ws_tma_kernel_compiles_cleanly(
-    architecture, head_dim, window_mode, store_lse
-):
-    if architecture == 121 and head_dim != 256:
-        pytest.skip("SM121 smoke canary runs D256; SM120 covers the full WS matrix")
-    _compile_nvidia_ws_dense(architecture, head_dim, window_mode, store_lse)
-
-
-def test_nvidia_gluon_dense_sm86_smoke():
-    """Keep lightweight SM86 target coverage without duplicating SM89's identical-PTX matrix."""
-    _compile_nvidia_sync_dense(86, 256, "windowed", store_lse=True)
+@pytest.mark.parametrize("architecture", [86, 121])
+def test_nvidia_gluon_dense_identical_isa_smoke(architecture):
+    """Keep SM86/SM121 canaries without duplicating SM89/SM120's identical-PTX matrix."""
+    _compile_nvidia_sync_dense(architecture, 256, "windowed", store_lse=True)
 
 
 @pytest.mark.parametrize("architecture", [89, 120])
@@ -261,7 +166,7 @@ def test_nvidia_unaligned_output_falls_back_cleanly(head_dim):
     assert "st.global.b16" in ptx
 
 
-# Covering matrix across SM89/SM120 sync and SM120 WS, D64/D128/D256, all window modes, sinks+LSE.
+# Covering matrix across SM89/SM120, D64/D128/D256, all window modes, sinks+LSE.
 _NVIDIA_DENSE_SINK_CASES = arch_covering_params(
     (
         (64, "none", False),
@@ -296,14 +201,6 @@ def test_nvidia_dense_sinks_compile(architecture, head_dim, window_mode, store_l
         store_lse=store_lse,
         has_sink=True,
     )
-    if architecture == 120:
-        _compile_nvidia_ws_dense(
-            architecture,
-            head_dim,
-            window_mode,
-            store_lse=store_lse,
-            has_sink=True,
-        )
 
 
 @pytest.mark.parametrize("architecture", [89, 120])

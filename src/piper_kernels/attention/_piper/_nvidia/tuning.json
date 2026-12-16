@@ -13,7 +13,6 @@
           "window_mode": "causal",
           "cfg": {
             "block_m": 64,
-            "kernel": "sync",
             "num_stages": 2,
             "max_registers": null
           }
@@ -22,7 +21,6 @@
           "head_dim": 64,
           "cfg": {
             "block_m": 128,
-            "kernel": "sync",
             "num_stages": 2,
             "max_registers": null
           }
@@ -31,7 +29,6 @@
           "head_dim": 128,
           "cfg": {
             "block_m": 64,
-            "kernel": "sync",
             "num_stages": 2,
             "max_registers": null
           }
@@ -40,7 +37,6 @@
           "head_dim": 256,
           "cfg": {
             "block_m": 64,
-            "kernel": "sync",
             "num_stages": 2,
             "max_registers": null
           }
@@ -70,7 +66,7 @@
   "sm120": {
     "provenance": {
       "status": "initial-offline",
-      "notes": "Blackwell SM120 dense Piper direct-MMA schedule (TMA warp_specialize ring for BM=128, cp.async sync for BM=64; pending live SM120 autotune)."
+      "notes": "Blackwell SM120 dense Piper direct-MMA cp.async schedule for D=64/128/256 (pending live SM120 autotune)."
     },
     "attention": {
       "supports_quantized_query": true,
@@ -81,7 +77,6 @@
           "window_mode": "windowed",
           "cfg": {
             "block_m": 64,
-            "kernel": "sync",
             "num_stages": 3,
             "max_registers": null
           }
@@ -90,7 +85,6 @@
           "head_dim": 64,
           "cfg": {
             "block_m": 128,
-            "kernel": "ws",
             "num_stages": 3,
             "max_registers": null
           }
@@ -99,7 +93,6 @@
           "head_dim": 128,
           "cfg": {
             "block_m": 128,
-            "kernel": "ws",
             "num_stages": 3,
             "max_registers": null
           }
@@ -107,8 +100,7 @@
         {
           "head_dim": 256,
           "cfg": {
-            "block_m": 128,
-            "kernel": "ws",
+            "block_m": 64,
             "num_stages": 2,
             "max_registers": null
           }

@@ -1,9 +1,8 @@
 """Triton-free NVIDIA SM8x/SM12x tuning schemas and tables for dense Piper Attention.
 
-Supported NVIDIA targets run direct-MMA Gluon kernels (multi-stage ``cp.async``
-sync across SM8x/SM12x and TMA ``warp_specialize`` ring on SM12x) with unified
-per-token Q/K scales, 5-D tile-packed V, per-chunk FP32 ``k_bias``, and packed
-UINT8 probability conversion. Ragged lengths reuse one compiled kernel.
+Supported NVIDIA targets run the multi-stage ``cp.async`` direct-MMA Gluon kernel
+with unified per-token Q/K scales, 5-D tile-packed V, per-chunk FP32 ``k_bias``,
+and packed UINT8 probability conversion. Ragged lengths reuse one compiled kernel.
 """
 
 from __future__ import annotations
@@ -22,14 +21,12 @@ from .._tuning import (
 )
 from ..contracts import (
     BLOCK_M_VALUES,
-    KERNEL_VARIANTS,
     WINDOW_MODES,
     WindowMode,
 )
 
 TUNING_DATA_PATH = Path(__file__).with_name("tuning.json")
 VENDOR_STAGES: frozenset[str] = frozenset()
-_WS_ARCHES: frozenset[str] = frozenset({"sm120", "sm121"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,19 +34,17 @@ class NvidiaAttentionConfig:
     """Leaf NVIDIA dense Piper Gluon launch choices for one workload regime."""
 
     block_m: int
-    kernel: str = "sync"
     num_stages: int = 2
     max_registers: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class NvidiaAttentionRule:
-    """First-match rule over ``(head_dim, window_mode, quantized_query)``."""
+    """First-match rule over ``(head_dim, window_mode)``."""
 
     head_dim: int
     cfg: NvidiaAttentionConfig
     window_mode: str | None = None
-    quantized_query: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,12 +68,9 @@ def _rule_matches(
     *,
     head_dim: int,
     window_mode: WindowMode,
-    quantized_query: bool,
 ) -> bool:
-    return (
-        rule.head_dim == head_dim
-        and (rule.window_mode is None or rule.window_mode == window_mode)
-        and (rule.quantized_query is None or rule.quantized_query is quantized_query)
+    return rule.head_dim == head_dim and (
+        rule.window_mode is None or rule.window_mode == window_mode
     )
 
 
@@ -87,40 +79,33 @@ def match_attention_rule(
     *,
     head_dim: int,
     window_mode: WindowMode,
-    quantized_query: bool,
 ) -> NvidiaAttentionConfig:
-    """Return the first matching ``NvidiaAttentionConfig`` for ``(head_dim, window_mode, qq)``."""
+    """Return the first matching ``NvidiaAttentionConfig`` for ``(head_dim, window_mode)``."""
     for rule in tuning.rules:
-        if _rule_matches(
-            rule,
-            head_dim=head_dim,
-            window_mode=window_mode,
-            quantized_query=quantized_query,
-        ):
+        if _rule_matches(rule, head_dim=head_dim, window_mode=window_mode):
             return rule.cfg
     raise ValueError(
         "No matching NVIDIA dense Piper attention rule for "
-        f"(head_dim={head_dim}, window_mode={window_mode!r}, quantized_query={quantized_query})"
+        f"(head_dim={head_dim}, window_mode={window_mode!r})"
     )
 
 
 def validate_attention_config(
     cfg: NvidiaAttentionConfig,
     *,
-    arch: str | None = None,
+    head_dim: int | None = None,
     label: str = "nvidia",
 ) -> None:
-    """Validate register cap, tile size, pipeline depth, and kernel variant for one config."""
+    """Validate register cap, tile size, and pipeline depth for one config."""
     if type(cfg.block_m) is not int or cfg.block_m not in BLOCK_M_VALUES:
         raise ValueError(f"{label}: block_m must be in {BLOCK_M_VALUES}, got {cfg.block_m!r}")
-    if type(cfg.kernel) is not str or cfg.kernel not in KERNEL_VARIANTS:
-        raise ValueError(f"{label}: kernel must be in {KERNEL_VARIANTS}, got {cfg.kernel!r}")
-    if cfg.kernel == "ws" and cfg.block_m != 128:
-        raise ValueError(f"{label}: kernel='ws' requires block_m=128, got {cfg.block_m!r}")
-    if cfg.kernel == "ws" and arch is not None and arch not in _WS_ARCHES:
-        raise ValueError(f"{label}: kernel='ws' requires SM12x (sm120/sm121), got arch={arch!r}")
     if type(cfg.num_stages) is not int or not (2 <= cfg.num_stages <= 4):
         raise ValueError(f"{label}: num_stages must be int in 2..4, got {cfg.num_stages!r}")
+    if head_dim == 256 and (cfg.block_m != 64 or cfg.num_stages != 2):
+        raise ValueError(
+            f"{label}: head_dim=256 requires block_m=64 and num_stages=2 to fit 99 KB SMEM, "
+            f"got block_m={cfg.block_m!r}, num_stages={cfg.num_stages!r}"
+        )
     if cfg.max_registers is not None and (
         type(cfg.max_registers) is not int or not (64 <= cfg.max_registers <= 255)
     ):
@@ -148,24 +133,10 @@ def validate_tuning(arch_tuning: NvidiaArchTuning, *, arch: str | None = None) -
         rule_label = f"{label}.attention.rules[{idx}]"
         validate_head_dim(rule.head_dim, label=rule_label)
         validate_window_mode(rule.window_mode, label=rule_label)
-        if rule.quantized_query is not None and type(rule.quantized_query) is not bool:
-            raise ValueError(
-                f"{rule_label}: quantized_query must be None or bool, got {rule.quantized_query!r}"
-            )
-        validate_attention_config(
-            rule.cfg,
-            arch=arch,
-            label=rule_label,
-        )
+        validate_attention_config(rule.cfg, head_dim=rule.head_dim, label=rule_label)
     for head_dim in HEAD_DIM_VALUES:
         for window_mode in WINDOW_MODES:
-            for quantized_query in (False, True):
-                match_attention_rule(
-                    attn,
-                    head_dim=head_dim,
-                    window_mode=window_mode,
-                    quantized_query=quantized_query,
-                )
+            match_attention_rule(attn, head_dim=head_dim, window_mode=window_mode)
 
 
 ARCH_TUNINGS: Mapping[str, NvidiaArchTuning] = load_arch_tunings(TUNING_DATA_PATH, NvidiaArchTuning)

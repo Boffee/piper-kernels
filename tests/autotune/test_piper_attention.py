@@ -66,19 +66,8 @@ def test_piper_attention_spill_probes_wire_targets_and_lse_variants(
 
     h_nv = nv_stages.ATTENTION.prepare(torch.device("cpu"), AcceleratorTarget("cuda", "sm120"))
     assert h_nv.spills is not None
-    nv_sync_cfg = nv_stages.nv_tuning.NvidiaAttentionConfig(
-        block_m=64, kernel="sync", num_stages=2, max_registers=232
-    )
-    assert h_nv.spills((128, "causal", False), nv_sync_cfg) == 0
-    assert probed[-1] == ("None", False, 2)
-    assert len(launched_args) == 2
-    assert {has_lse for _, has_lse in launched_args} == {False, True}
-
-    launched_args.clear()
-    nv_ws_cfg = nv_stages.nv_tuning.NvidiaAttentionConfig(
-        block_m=128, kernel="ws", num_stages=2, max_registers=None
-    )
-    assert h_nv.spills((256, "causal", False), nv_ws_cfg) == 0
+    nv_cfg = nv_stages.nv_tuning.NvidiaAttentionConfig(block_m=64, num_stages=2, max_registers=232)
+    assert h_nv.spills((128, "causal"), nv_cfg) == 0
     assert probed[-1] == ("None", False, 2)
     assert len(launched_args) == 2
     assert {has_lse for _, has_lse in launched_args} == {False, True}
@@ -131,7 +120,7 @@ def test_live_rdna4_autotune_smoke_spills_and_reference_parity() -> None:
 
 
 def test_piper_attention_autotune_space_describes_sm89_sm120_and_rdna4() -> None:
-    """Verify Model C space expansion covers SM120 WS, SM89 sync-only, and RDNA4."""
+    """Verify Model C space expansion covers SM120, SM89, and RDNA4 across all 9 shapes."""
     sm120_desc = engine.describe_stage_space(
         nv_stages.ATTENTION, AcceleratorTarget("cuda", "sm120")
     )
@@ -139,8 +128,8 @@ def test_piper_attention_autotune_space_describes_sm89_sm120_and_rdna4() -> None
     rdna4_desc = engine.describe_stage_space(
         amd_stages.ATTENTION, AcceleratorTarget("hip", "gfx1201")
     )
-    assert "NvidiaAttentionConfig[ws] (active on 18/18 shapes)" in sm120_desc
-    assert "Production coverage: 18/18 shapes inside declared space" in sm120_desc
-    assert "NvidiaAttentionConfig[ws] (active on 0/18 shapes)" in sm89_desc
-    assert "Production coverage: 18/18 shapes inside declared space" in sm89_desc
+    assert "NvidiaAttentionConfig (active on 9/9 shapes)" in sm120_desc
+    assert "Production coverage: 9/9 shapes inside declared space" in sm120_desc
+    assert "NvidiaAttentionConfig (active on 9/9 shapes)" in sm89_desc
+    assert "Production coverage: 9/9 shapes inside declared space" in sm89_desc
     assert "Production coverage: 9/9 shapes inside declared space" in rdna4_desc

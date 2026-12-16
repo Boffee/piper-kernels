@@ -38,15 +38,7 @@ _quantized_dispatch = _piper_dispatch
 _launch_piper_attention = _backend.launch_attention
 _prepare_piper_attention = _backend.prepare_attention
 default_execution_plan = _piper_dispatch.default_execution_plan
-_DENSE_NVIDIA_KERNEL_NAMES = (
-    "piper_attention_nvidia_kernel",
-    "piper_attention_ws_nvidia_kernel",
-)
-
-
-def _skip_if_ws_unsupported(plan: PiperAttentionExecutionPlan) -> None:
-    if plan.kernel == "ws" and torch.cuda.get_device_capability()[0] < 12:
-        pytest.skip("SM12x TMA warp-specialized kernel requires SM12x GPU")
+_DENSE_NVIDIA_KERNEL_NAMES = ("piper_attention_nvidia_kernel",)
 
 
 def _run_piper_attention(  # noqa: PLR0913 - test compatibility helper
@@ -70,7 +62,6 @@ def _run_piper_attention(  # noqa: PLR0913 - test compatibility helper
         if execution_plan is not None
         else default_execution_plan(query, is_causal, window_mode=window_mode)
     )
-    _skip_if_ws_unsupported(plan)
     return _backend.run_attention(
         PiperAttentionOperands(
             query=query,
@@ -334,7 +325,6 @@ def test_sync_and_sm12x_ws_kernels_match_reference(
     value = torch.randn_like(key)
     sync_plan = PiperAttentionExecutionPlan(
         block_m=64,
-        kernel="sync",
         num_stages=2,
         max_registers=None,
     )
@@ -356,20 +346,6 @@ def test_sync_and_sm12x_ws_kernels_match_reference(
     error = (sync_out.float() - expected.float()).abs()
     assert error.mean().item() < 0.003
     assert error.max().item() < 0.12
-
-    if torch.cuda.get_device_capability()[0] >= 12:
-        ws_plan = PiperAttentionExecutionPlan(
-            block_m=128,
-            kernel="ws",
-            num_stages=2 if head_dim == 256 else 3,
-            max_registers=None,
-        )
-        with torch.no_grad():
-            ws_out = _run_piper_attention(*arguments, execution_plan=ws_plan)
-        assert ws_out.shape == query.shape
-        assert ws_out.dtype is dtype
-        assert torch.isfinite(ws_out).all()
-        torch.testing.assert_close(ws_out, sync_out, atol=1e-2, rtol=1e-2)
 
 
 def test_gluon_ragged_lengths_reuse_one_specialization() -> None:
@@ -1162,11 +1138,7 @@ def test_sm120_bhsd_and_bshd_outputs_share_vectorized_kernel(
     plan = default_execution_plan(query, is_causal)
     out_bhsd = torch.empty((1, heads, query_rows, head_dim), device="cuda", dtype=torch.bfloat16)
     out_bshd = torch.empty((1, query_rows, heads, head_dim), device="cuda", dtype=torch.bfloat16)
-    kernel_fn = (
-        _nvidia_attention_kernels.piper_attention_ws_nvidia_kernel
-        if plan.kernel == "ws" and query_rows > 64
-        else _nvidia_attention_kernels.piper_attention_nvidia_kernel
-    )
+    kernel_fn = _nvidia_attention_kernels.piper_attention_nvidia_kernel
     with torch.no_grad():
         ctx = _backend.prepare_context(key, value, is_causal=is_causal, execution_plan=plan)
         pq = _backend.prepare_query(query, head_dim**-0.5, execution_plan=plan)

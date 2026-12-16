@@ -9,20 +9,12 @@ from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
 from piper_kernels.attention._kernels.piper._amd.isa import (  # noqa: F401
-    _ADD_QK8_ASM,
-    _ADD_QK8_CON,
     _CVT_SCALE_ASM,
     _CVT_SCALE_CON,
     _INIT_ACC8_ASM,
     _INIT_ACC8_CON,
     _UPD_ACC8_VOPD_ASM,
     _UPD_ACC8_VOPD_CON,
-)
-from piper_kernels.attention._kernels.piper._amd.isa import (  # noqa: F401
-    barrier_signal as _barrier_signal,
-)
-from piper_kernels.attention._kernels.piper._amd.isa import (  # noqa: F401
-    barrier_wait as _barrier_wait,
 )
 from piper_kernels.attention._kernels.piper._amd.isa import (
     f32_hi as _f32_hi,
@@ -33,32 +25,8 @@ from piper_kernels.attention._kernels.piper._amd.isa import (
 from piper_kernels.attention._kernels.piper._amd.isa import (  # noqa: F401
     init_acc8_pinned as _init_acc8_pinned,
 )
-from piper_kernels.attention._kernels.piper._amd.isa import (
-    lds_load_2u64 as _lds_load_2u64,
-)
-from piper_kernels.attention._kernels.piper._amd.isa import (  # noqa: F401
-    lds_load_4u32 as _lds_load_4u32,
-)
-from piper_kernels.attention._kernels.piper._amd.isa import (
-    lds_load_4u64 as _lds_load_4u64,
-)
-from piper_kernels.attention._kernels.piper._amd.isa import (  # noqa: F401
-    lds_load_quad_256 as _lds_load_quad_256,
-)
-from piper_kernels.attention._kernels.piper._amd.isa import (  # noqa: F401
-    lds_store_4u64 as _lds_store_4u64,
-)
 from piper_kernels.attention._kernels.piper._amd.isa import (  # noqa: F401
     lds_store_b32_nowait as _lds_store_b32_nowait,
-)
-from piper_kernels.attention._kernels.piper._amd.isa import (
-    lds_store_pair_32_nowait as _lds_store_pair_32_nowait,
-)
-from piper_kernels.attention._kernels.piper._amd.isa import (  # noqa: F401
-    lds_store_pair_256_nowait as _lds_store_pair_256_nowait,
-)
-from piper_kernels.attention._kernels.piper._amd.isa import (  # noqa: F401
-    pack_f32x2 as _pack_f32x2,
 )
 from piper_kernels.attention._kernels.piper._amd.isa import (
     pack_u32x2 as _pack_u32x2,
@@ -70,41 +38,39 @@ from piper_kernels.attention._kernels.piper._amd.isa import (
     swizzle_xor16_f32 as _swizzle_xor16_f32,
 )
 from piper_kernels.attention._kernels.piper._amd.isa import (  # noqa: F401
-    swizzle_xor16_u32 as _swizzle_xor16_u32,
-)
-from piper_kernels.attention._kernels.piper._amd.isa import (  # noqa: F401
-    swizzle_xor_f32 as _swizzle_xor_f32,
-)
-from piper_kernels.attention._kernels.piper._amd.isa import (  # noqa: F401
     upd_acc8_vopd as _upd_acc8_vopd,
 )
 from piper_kernels.attention._kernels.piper._amd.isa import (  # noqa: F401
     wait_dscnt0 as _wait_dscnt0,
 )
-from piper_kernels.attention._kernels.piper._amd.isa import (  # noqa: F401
-    wait_dscnt_2u64 as _wait_dscnt_2u64,
+
+# In-place int32 add into pinned v[0:7] / v[8:15] for 2-warp Split-D QK partial merge.
+_ADD_QK8_ASM = gl.constexpr(
+    tuple(
+        "\n\t".join(f"v_add_nc_u32 v{b + i}, v{b + i}, ${16 + i};" for i in range(8))
+        for b in (0, 8)
+    )
 )
-from piper_kernels.attention._kernels.piper._amd.isa import (
-    wait_dscnt_4u64 as _wait_dscnt_4u64,
-)
-from piper_kernels.attention._kernels.piper._amd.isa import (
-    wait_dscnt_6u64 as _wait_dscnt_6u64,
-)
-from piper_kernels.attention._kernels.piper._amd.isa import (
-    wait_dscnt_8u64 as _wait_dscnt_8u64,
-)
-from piper_kernels.attention._kernels.piper._amd.isa import (  # noqa: F401
-    warp16_max_f32 as _warp16_max_f32,
+_ADD_QK8_CON = gl.constexpr(
+    tuple(
+        ",".join(f"={{v{b + i}}}" for i in range(8)) + ",0,1,2,3,4,5,6,7,v,v,v,v,v,v,v,v"
+        for b in (0, 8)
+    )
 )
 
 
 # ---------------------------------------------------------------------------
-# Bit-Packing Helpers (Trellis-specific)
+# Bit-Packing, Barriers, and LDS Load/Store Primitives (Trellis-specific)
 # ---------------------------------------------------------------------------
 @gluon.jit
 def _alignbit(hi, lo, shift):
     """Extract low 32 bits of ``(hi:lo) >> shift`` (lowers to v_alignbit_b32)."""
     return (((hi.to(gl.uint64) << 32) | lo.to(gl.uint64)) >> shift).to(gl.uint32)
+
+
+@gluon.jit
+def _pack_f32x2(lo, hi):
+    return _pack_u32x2(lo.to(gl.uint32, bitcast=True), hi.to(gl.uint32, bitcast=True))
 
 
 @gluon.jit
@@ -114,6 +80,207 @@ def _gload_b128_u32x4(base_ptr, word_off):
     lo = gl.load(p64)
     hi = gl.load(p64 + 1)
     return lo.to(gl.uint32), (lo >> 32).to(gl.uint32), hi.to(gl.uint32), (hi >> 32).to(gl.uint32)
+
+
+@gluon.jit
+def _barrier_signal():
+    """Split-phase AMD gfx1200/gfx1201 workgroup barrier signal (overlaps compute before wait)."""
+    gl.inline_asm("s_barrier_signal -1;", (), [], (), is_pure=False)
+
+
+@gluon.jit
+def _barrier_wait():
+    """Split-phase AMD gfx1200/gfx1201 workgroup barrier wait."""
+    gl.inline_asm("s_barrier_wait -1;", (), [], (), is_pure=False)
+
+
+@gluon.jit
+def _wait_dscnt_2u64(a, b, cnt: gl.constexpr = 0):
+    return gl.inline_asm_elementwise(
+        f"s_wait_dscnt 0x{cnt:x};",
+        "=v,=v,0,1",
+        [a, b],
+        dtype=(gl.uint64, gl.uint64),
+        is_pure=False,
+        pack=1,
+    )
+
+
+@gluon.jit
+def _wait_dscnt_4u64(a, b, c, d, cnt: gl.constexpr = 0):
+    return gl.inline_asm_elementwise(
+        f"s_wait_dscnt 0x{cnt:x};",
+        "=v,=v,=v,=v,0,1,2,3",
+        [a, b, c, d],
+        dtype=(gl.uint64,) * 4,
+        is_pure=False,
+        pack=1,
+    )
+
+
+@gluon.jit
+def _wait_dscnt_6u64(a, b, c, d, e, f):
+    return gl.inline_asm_elementwise(
+        "s_wait_dscnt 0x0;",
+        "=v,=v,=v,=v,=v,=v,0,1,2,3,4,5",
+        [a, b, c, d, e, f],
+        dtype=(gl.uint64,) * 6,
+        is_pure=False,
+        pack=1,
+    )
+
+
+@gluon.jit
+def _wait_dscnt_8u64(a, b, c, d, e, f, g, h):
+    return gl.inline_asm_elementwise(
+        "s_wait_dscnt 0x0;",
+        "=v,=v,=v,=v,=v,=v,=v,=v,0,1,2,3,4,5,6,7",
+        [a, b, c, d, e, f, g, h],
+        dtype=(gl.uint64,) * 8,
+        is_pure=False,
+        pack=1,
+    )
+
+
+@gluon.jit
+def _lds_load_4u64(
+    base_addr,
+    o0: gl.constexpr,
+    o1: gl.constexpr,
+    o2: gl.constexpr,
+    o3: gl.constexpr,
+    wait: gl.constexpr,
+):
+    tail: gl.constexpr = "\n\ts_wait_dscnt 0x0;" if wait else ""
+    return gl.inline_asm_elementwise(
+        f"ds_load_b64 $0, $4 offset:{o0};\n\t"
+        f"ds_load_b64 $1, $4 offset:{o1};\n\t"
+        f"ds_load_b64 $2, $4 offset:{o2};\n\t"
+        f"ds_load_b64 $3, $4 offset:{o3};{tail}",
+        "=&v,=&v,=&v,=&v,v",
+        [base_addr],
+        dtype=(gl.uint64,) * 4,
+        is_pure=False,
+        pack=1,
+    )
+
+
+@gluon.jit
+def _lds_load_quad_256(base_addr, off0: gl.constexpr):
+    return _lds_load_4u64(base_addr, off0, off0 + 256, off0 + 512, off0 + 768, False)
+
+
+@gluon.jit
+def _lds_load_2u64(base_addr, o0: gl.constexpr, o1: gl.constexpr, wait: gl.constexpr = False):
+    tail: gl.constexpr = "\n\ts_wait_dscnt 0x0;" if wait else ""
+    return gl.inline_asm_elementwise(
+        f"ds_load_b64 $0, $2 offset:{o0};\n\tds_load_b64 $1, $2 offset:{o1};{tail}",
+        "=&v,=&v,v",
+        [base_addr],
+        dtype=(gl.uint64, gl.uint64),
+        is_pure=False,
+        pack=1,
+    )
+
+
+@gluon.jit
+def _lds_load_4u32(
+    base_addr, o0: gl.constexpr, o1: gl.constexpr, o2: gl.constexpr, o3: gl.constexpr
+):
+    return gl.inline_asm_elementwise(
+        f"ds_load_b32 $0, $4 offset:{o0};\n\t"
+        f"ds_load_b32 $1, $4 offset:{o1};\n\t"
+        f"ds_load_b32 $2, $4 offset:{o2};\n\t"
+        f"ds_load_b32 $3, $4 offset:{o3};\n\t"
+        "s_wait_dscnt 0x0;",
+        "=&v,=&v,=&v,=&v,v",
+        [base_addr],
+        dtype=(gl.uint32,) * 4,
+        is_pure=False,
+        pack=1,
+    )
+
+
+@gluon.jit
+def _lds_store_4u64(
+    base_addr,
+    v0,
+    v1,
+    v2,
+    v3,
+    o0: gl.constexpr,
+    o1: gl.constexpr,
+    o2: gl.constexpr,
+    o3: gl.constexpr,
+    wait: gl.constexpr,
+):
+    tail: gl.constexpr = "\n\ts_wait_dscnt 0x0;" if wait else ""
+    gl.inline_asm(
+        f"ds_store_b64 $0, $1 offset:{o0};\n\t"
+        f"ds_store_b64 $0, $2 offset:{o1};\n\t"
+        f"ds_store_b64 $0, $3 offset:{o2};\n\t"
+        f"ds_store_b64 $0, $4 offset:{o3};{tail}",
+        ("v", "v", "v", "v", "v"),
+        [base_addr, v0, v1, v2, v3],
+        (),
+        is_pure=False,
+    )
+
+
+@gluon.jit
+def _lds_store_pair_256_nowait(base_addr, v0, v1, off0: gl.constexpr):
+    gl.inline_asm(
+        f"ds_store_b64 $0, $1 offset:{off0};\n\tds_store_b64 $0, $2 offset:{off0 + 256};",
+        ("v", "v", "v"),
+        [base_addr, v0, v1],
+        (),
+        is_pure=False,
+    )
+
+
+@gluon.jit
+def _lds_store_pair_32_nowait(base_addr, v0, v1, off0: gl.constexpr):
+    gl.inline_asm(
+        f"ds_store_b64 $0, $1 offset:{off0};\n\tds_store_b64 $0, $2 offset:{off0 + 32};",
+        ("v", "v", "v"),
+        [base_addr, v0, v1],
+        (),
+        is_pure=False,
+    )
+
+
+@gluon.jit
+def _swizzle_xor_f32(x, mask_hex: gl.constexpr):
+    return gl.inline_asm_elementwise(
+        f"ds_swizzle_b32 $0, $1 offset:{mask_hex};\n\ts_wait_dscnt 0x0;",
+        "=v,v",
+        [x],
+        dtype=gl.float32,
+        is_pure=False,
+        pack=1,
+    )
+
+
+@gluon.jit
+def _swizzle_xor16_u32(x):
+    return gl.inline_asm_elementwise(
+        "ds_swizzle_b32 $0, $1 offset:0x401f;\n\ts_wait_dscnt 0x0;",
+        "=v,v",
+        [x],
+        dtype=gl.uint32,
+        is_pure=True,
+        pack=1,
+    )
+
+
+@gluon.jit
+def _warp16_max_f32(v):
+    """Reduce max across lane16 = 0..15 within each half-wave (4 ds_swizzle instructions)."""
+    v = gl.maximum(v, _swizzle_xor_f32(v, "0x041f"))
+    v = gl.maximum(v, _swizzle_xor_f32(v, "0x081f"))
+    v = gl.maximum(v, _swizzle_xor_f32(v, "0x101f"))
+    v = gl.maximum(v, _swizzle_xor_f32(v, "0x201f"))
+    return v
 
 
 # ---------------------------------------------------------------------------

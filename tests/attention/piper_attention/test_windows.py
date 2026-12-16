@@ -32,15 +32,12 @@ def _assert_window_close(actual: torch.Tensor, expected: torch.Tensor) -> None:
     torch.testing.assert_close(actual, expected, atol=0, rtol=torch.finfo(expected.dtype).eps)
 
 
-def _operands(head_dim, causal, *, architecture="sm120", quantized_query=False):
+def _operands(head_dim, causal, *, architecture="sm120"):
     plan = piper_dispatch.select_execution_plan(
         AcceleratorTarget("cuda", architecture),
         head_dim=head_dim,
         is_causal=causal,
-        quantized_query=quantized_query,
     )
-    if plan.kernel == "ws" and torch.cuda.get_device_capability()[0] < 12:
-        pytest.skip("SM12x TMA warp-specialized kernel requires SM12x GPU")
     block_m = plan.block_m
     sequence = 2 * block_m + 17
     torch.manual_seed(529)
@@ -82,13 +79,8 @@ def _guarded_output(rows, head_dim, layout):
 @pytest.mark.parametrize("architecture", ["sm89", "sm120"])
 @pytest.mark.parametrize("head_dim", [64, 128, 256])
 @pytest.mark.parametrize("causal", [False, True])
-@pytest.mark.parametrize("quantized_query", [False, True])
-def test_query_windows_and_independent_chunks_match_full_attention(
-    architecture, head_dim, causal, quantized_query
-):
-    query, key, value, plan = _operands(
-        head_dim, causal, architecture=architecture, quantized_query=quantized_query
-    )
+def test_query_windows_and_independent_chunks_match_full_attention(architecture, head_dim, causal):
+    query, key, value, plan = _operands(head_dim, causal, architecture=architecture)
     block_m = plan.block_m
     with torch.no_grad():
         prepared = backend.prepare_attention(

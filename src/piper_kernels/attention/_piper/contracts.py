@@ -13,11 +13,9 @@ if TYPE_CHECKING:
 
 type WindowMode = Literal["none", "causal", "windowed"]
 type QKGranularity = Literal["per_token"]
-type NvidiaKernelVariant = Literal["sync", "ws"]
 
 WINDOW_MODES: tuple[WindowMode, ...] = ("none", "causal", "windowed")
 BLOCK_M_VALUES: tuple[int, ...] = (64, 128)
-KERNEL_VARIANTS: tuple[NvidiaKernelVariant, ...] = ("sync", "ws")
 SHARED_STAGES: frozenset[str] = frozenset({"attention"})
 
 
@@ -32,7 +30,6 @@ class PiperAttentionInputs:
 
     head_dim: int
     window_mode: WindowMode = "none"
-    quantized_query: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,7 +37,6 @@ class PiperAttentionExecutionPlan:
     """Host-side launch choices for NVIDIA dense Piper Attention."""
 
     block_m: int
-    kernel: NvidiaKernelVariant = "sync"
     num_stages: int = 2
     max_registers: int | None = None
     output_ctas_per_sm: int = 0
@@ -48,10 +44,6 @@ class PiperAttentionExecutionPlan:
     def __post_init__(self) -> None:
         if self.block_m not in BLOCK_M_VALUES:
             raise ValueError("Piper Attention block_m must be 64 or 128")
-        if self.kernel not in KERNEL_VARIANTS:
-            raise ValueError("Piper Attention kernel must be 'sync' or 'ws'")
-        if self.kernel == "ws" and self.block_m != 128:
-            raise ValueError("Piper Attention kernel='ws' requires block_m=128")
         if (
             isinstance(self.num_stages, bool)
             or not isinstance(self.num_stages, int)
@@ -213,12 +205,10 @@ class KeyValuePrepBackend(PiperAttentionBackend, Protocol):
 
 __all__ = [
     "BLOCK_M_VALUES",
-    "KERNEL_VARIANTS",
     "SHARED_STAGES",
     "WINDOW_MODES",
     "KeyPrepOperands",
     "KeyValuePrepBackend",
-    "NvidiaKernelVariant",
     "PiperAttentionBackend",
     "PiperAttentionExecutionPlan",
     "PiperAttentionInputs",

@@ -1,4 +1,4 @@
-"""Thin NVIDIA SM8x/SM12x host launcher for dense Piper Attention (sync ``cp.async`` & SM12x WS)."""
+"""Thin NVIDIA SM8x/SM12x host launcher for dense Piper Attention (multi-stage ``cp.async``)."""
 
 # Gluon JITFunction grid launches pass constexprs and compiler kwargs dynamically.
 # pyright: reportArgumentType=false, reportCallIssue=false
@@ -10,8 +10,6 @@ from dataclasses import replace
 import torch
 import triton
 from torch._subclasses.fake_tensor import is_fake
-from triton.experimental.gluon import language as gl
-from triton.experimental.gluon.nvidia.hopper import TensorDescriptor
 
 from piper_kernels._triton.runtime import device_context
 from piper_kernels.attention._kernels.qk_quantization.int8.sage import dispatch as qk_quantization
@@ -31,25 +29,7 @@ from ..validation import (
     validate_attention_launch,
     validate_query_offset,
 )
-from .kernels import piper_attention_nvidia_kernel, piper_attention_ws_nvidia_kernel
-
-_TMA_MAX_ROWS = 1 << 31
-
-
-def _can_use_ws_tma(context: PreparedContextOperands, *, rows: int, head_dim: int) -> bool:
-    """Return whether K/V operands and rows satisfy SM12x TMA warp-specialized launch bounds."""
-    if rows <= BLOCK_N:
-        return False
-    key = context.key
-    value = context.value
-    return (
-        key.is_contiguous()
-        and value.is_contiguous()
-        and (is_fake(key) or key.data_ptr() % 16 == 0)
-        and (is_fake(value) or value.data_ptr() % 16 == 0)
-        and (key.numel() // head_dim) < _TMA_MAX_ROWS
-        and (value.numel() // BLOCK_N) < _TMA_MAX_ROWS
-    )
+from .kernels import piper_attention_nvidia_kernel
 
 
 def prepare_context(
@@ -195,111 +175,51 @@ def launch_attention_into(
         context.is_causal, context.window_left, context.window_right
     )
     query_heads_per_kv_head = heads // context.key.shape[1]
-    use_ws = plan.kernel == "ws" and _can_use_ws_tma(context, rows=rows, head_dim=head_dim)
+    n_stages = min(plan.num_stages, 2) if head_dim == 256 else plan.num_stages
+    compile_options = {} if plan.max_registers is None else {"maxnreg": plan.max_registers}
 
     with device_context(output.device):
-        if use_ws:
-            k_cols = 64 if head_dim == 64 else 128
-            k_layout = gl.NVMMASharedLayout.get_default_for([BLOCK_N, k_cols], gl.int8)
-            v_layout = gl.NVMMASharedLayout.get_default_for([head_dim, BLOCK_N], gl.int8)
-            k_desc = TensorDescriptor(
-                context.key,
-                [context.key.numel() // head_dim, head_dim],
-                [head_dim, 1],
-                [BLOCK_N, k_cols],
-                k_layout,
-            )
-            v_desc = TensorDescriptor(
-                context.value,
-                [context.value.numel() // BLOCK_N, BLOCK_N],
-                [BLOCK_N, 1],
-                [head_dim, BLOCK_N],
-                v_layout,
-            )
-            piper_attention_ws_nvidia_kernel[(triton.cdiv(rows, 128), heads, batch)](
-                query.data,
-                k_desc,
-                v_desc,
-                query.scale,
-                context.key_scale,
-                context.key_center,
-                context.value_scale_multiplier,
-                context.value_mean,
-                output,
-                rows,
-                context.key_length,
-                query_storage,
-                key_storage,
-                heads,
-                key_chunks,
-                query_start,
-                global_query_start,
-                output.stride(0),
-                output.stride(1),
-                output.stride(2),
-                query_heads_per_kv_head,
-                head_dim,
-                window_mode,
-                plan.num_stages,
-                aligned_output,
-                lse_ptr=lse,
-                stride_lb=0 if lse is None else lse.stride(0),
-                stride_lh=0 if lse is None else lse.stride(1),
-                stride_lm=1 if lse is None else lse.stride(2),
-                window_left=-1 if eff_left is None else eff_left,
-                window_right=-1 if eff_right is None else eff_right,
-                store_lse=lse is not None,
-                sinks_ptr=sinks,
-                stride_s=0 if sinks is None else sinks.stride(0),
-                has_sink=sinks is not None,
-                num_warps=8,
-                num_stages=1,
-            )
-        else:
-            block_m = BLOCK_N if (plan.kernel == "ws" and rows <= BLOCK_N) else plan.block_m
-            n_stages = min(plan.num_stages, 2) if head_dim == 256 else plan.num_stages
-            compile_options = {} if plan.max_registers is None else {"maxnreg": plan.max_registers}
-            piper_attention_nvidia_kernel[(triton.cdiv(rows, block_m), heads, batch)](
-                query.data,
-                context.key,
-                context.value,
-                query.scale,
-                context.key_scale,
-                context.key_center,
-                context.value_scale_multiplier,
-                context.value_mean,
-                output,
-                rows,
-                context.key_length,
-                query_storage,
-                key_storage,
-                heads,
-                key_chunks,
-                query_start,
-                global_query_start,
-                output.stride(0),
-                output.stride(1),
-                output.stride(2),
-                query_heads_per_kv_head,
-                head_dim,
-                window_mode,
-                block_m,
-                n_stages,
-                aligned_output,
-                lse_ptr=lse,
-                stride_lb=0 if lse is None else lse.stride(0),
-                stride_lh=0 if lse is None else lse.stride(1),
-                stride_lm=1 if lse is None else lse.stride(2),
-                window_left=-1 if eff_left is None else eff_left,
-                window_right=-1 if eff_right is None else eff_right,
-                store_lse=lse is not None,
-                sinks_ptr=sinks,
-                stride_s=0 if sinks is None else sinks.stride(0),
-                has_sink=sinks is not None,
-                num_warps=block_m // 16,
-                num_stages=1,
-                **compile_options,
-            )
+        piper_attention_nvidia_kernel[(triton.cdiv(rows, plan.block_m), heads, batch)](
+            query.data,
+            context.key,
+            context.value,
+            query.scale,
+            context.key_scale,
+            context.key_center,
+            context.value_scale_multiplier,
+            context.value_mean,
+            output,
+            rows,
+            context.key_length,
+            query_storage,
+            key_storage,
+            heads,
+            key_chunks,
+            query_start,
+            global_query_start,
+            output.stride(0),
+            output.stride(1),
+            output.stride(2),
+            query_heads_per_kv_head,
+            head_dim,
+            window_mode,
+            plan.block_m,
+            n_stages,
+            aligned_output,
+            lse_ptr=lse,
+            stride_lb=0 if lse is None else lse.stride(0),
+            stride_lh=0 if lse is None else lse.stride(1),
+            stride_lm=1 if lse is None else lse.stride(2),
+            window_left=-1 if eff_left is None else eff_left,
+            window_right=-1 if eff_right is None else eff_right,
+            store_lse=lse is not None,
+            sinks_ptr=sinks,
+            stride_s=0 if sinks is None else sinks.stride(0),
+            has_sink=sinks is not None,
+            num_warps=plan.block_m // 16,
+            num_stages=1,
+            **compile_options,
+        )
     return output
 
 

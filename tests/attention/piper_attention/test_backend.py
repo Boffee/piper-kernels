@@ -95,22 +95,6 @@ def test_native_quantized_query_target_gate(architecture):
     )
 
 
-@pytest.mark.parametrize(
-    "target",
-    [
-        AcceleratorTarget("cuda", "sm80"),
-        AcceleratorTarget("cuda", "sm86"),
-        AcceleratorTarget("cuda", "sm89"),
-        AcceleratorTarget("cuda", "sm120"),
-        AcceleratorTarget("cuda", "sm121"),
-        AcceleratorTarget("hip", "gfx1200"),
-        AcceleratorTarget("hip", "gfx1201"),
-    ],
-)
-def test_select_qk_quantization_is_unified_per_token(target):
-    assert _dispatch.select_qk_quantization(target) == "per_token"
-
-
 @pytest.mark.parametrize("architecture", ["gfx1200", "gfx1201", "gfx1100", "gfx942"])
 @pytest.mark.parametrize("platform", ["linux", "win32", "darwin"])
 def test_native_amd_target_gate(monkeypatch, architecture, platform):

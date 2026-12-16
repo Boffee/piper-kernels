@@ -88,11 +88,7 @@ class AmdBackend:
         window_mode = "causal" if context.is_causal else "none"
         launch = self._build_launch(
             arch,
-            PiperAttentionInputs(
-                head_dim=context.key.shape[-1],
-                window_mode=window_mode,
-                quantized_query=True,
-            ),
+            PiperAttentionInputs(head_dim=context.key.shape[-1], window_mode=window_mode),
         )
         return replace(
             context,

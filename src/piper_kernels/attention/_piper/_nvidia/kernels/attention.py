@@ -1,19 +1,14 @@
-"""Pure NVIDIA SM80+ multi-stage ``cp.async`` direct-MMA Gluon kernel for dense Piper Attention.
+"""Pure NVIDIA SM80+/SM12x multi-stage ``cp.async`` direct-MMA dense Piper Attention kernel.
 
-Architecture:
-- Supports ``D in {64, 128, 256}``, ``block_m in {64, 128}`` (4 or 8 warps),
-  and ``num_stages in {2, 3}`` across SM80, SM86, SM89, SM120, and SM121.
-- Uses direct ``mma.sync.aligned.m16n8k32`` (``s8.s8`` for QK, ``u8.s8`` for PV)
-  with in-place tied FP32 accumulator updates (``acc4_update_inplace``) and zero
-  LLVM patch hooks.
-- Unified contracts: per-token FP32 Q/K scales, explicit 5-D tile-packed V
-  ``[B, H_kv, T, D, 64]``, K1024/V1024 per-chunk centering, exact per-token
-  ``log2(value_scale)`` shifted softmax, sliding window, attention sinks, and LSE.
-- ``K`` and ``V`` tiles are staged into bank-conflict-free 64B/128B XOR-swizzled
-  SMEM via unpredicated 16-byte ``cp.async.cg`` copies matching ``ldmatrix.x4``.
-- For ``D == 256``, dims ``0..127`` of Q stay in registers while dims ``128..255``
-  are staged once into warp-private 2 KB/warp SMEM (hybrid Q) to stay zero-spill
-  within the 99 KB SMEM budget.
+Architecture and codegen behavior:
+- Works uniformly across Ampere (SM80/SM86), Ada (SM89), and Blackwell (SM120/SM121)
+  for ``head_dim in {64, 128, 256}``, ``block_m in {64, 128}`` (4 or 8 warps), and
+  configurable ``n_stages in {2, 3}`` within the 99 KB shared-memory budget.
+- Issues unpredicated 16B ``cp.async.cg`` copies for K64-padded INT8 K and explicit
+  5-D tile-packed ``[D, 64]`` INT8 V with bank-conflict-free 64B/128B XOR swizzles,
+  overlapping global loads against Tensor Core QK (``s8.s8``) and PV (``u8.s8``) MMAs.
+- Stores unified per-token ``key_scale``, ``multiplier``, and exact ``log2(value_scale)``
+  in a compact 1 KB metadata slot per pipeline stage.
 """
 
 # Gluon JIT kernels use inline-PTX signatures and untyped Gluon tensor locals.
@@ -26,20 +21,14 @@ from __future__ import annotations
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
-from piper_kernels.attention._kernels.piper._nvidia.isa import (
-    cp_async_cg_16,
-    cp_async_commit,
-    cp_async_wait,
-    shared_address,
-)
+from piper_kernels.attention._kernels.piper._nvidia.isa import shared_address
 
 from ...kernels import TILES_PER_CHUNK
 from ._tile_helpers import (
     ID_SHARED,
     META_STAGE_BYTES,
     compute_chunk_k_bias,
-    compute_cta_tile_range,
-    compute_lane_window_bounds,
+    compute_window_bounds,
     fold_value_mean_chunk,
     kv_ldm_offsets,
     load_q_tile,
@@ -49,6 +38,30 @@ from ._tile_helpers import (
 )
 
 _GL_TILES_PER_CHUNK = gl.constexpr(TILES_PER_CHUNK)
+
+
+@gluon.jit
+def _cp_async_cg_16(smem_addr, gmem_ptr):
+    """Issue a 16-byte L2-cached asynchronous global->shared copy (``cp.async.cg``)."""
+    gl.inline_asm(
+        "cp.async.cg.shared.global [$0], [$1], 16;",
+        ("r", "l"),
+        [smem_addr, gmem_ptr],
+        (),
+        is_pure=False,
+    )
+
+
+@gluon.jit
+def _cp_async_commit():
+    """Commit prior ``cp.async`` instructions into one wait group."""
+    gl.inline_asm("cp.async.commit_group;", (), [], (), is_pure=False)
+
+
+@gluon.jit
+def _cp_async_wait(pending: gl.constexpr):
+    """Wait until at most ``pending`` ``cp.async`` commit groups remain in flight."""
+    gl.inline_asm(f"cp.async.wait_group {pending};", (), [], (), is_pure=False)
 
 
 @gluon.jit
@@ -81,40 +94,34 @@ def _cp_async_kv_tile(
 
     # K copy: 64B swizzle for D=64, 128B swizzle for D=128 and each half of D=256.
     if head_dim == 64:
-        n_k_steps: gl.constexpr = 256 // threads
-        for s in range(n_k_steps):
+        for s in range(256 // threads):
             idx = s * threads + tid_c
             row = idx >> 2
             c = idx & 3
-            smem = k_slot_addr + row * 64 + (c ^ ((row >> 1) & 3)) * 16
-            cp_async_cg_16(smem, k_tile_ptr + (idx * 16).to(gl.int64))
-    elif head_dim == 128:
-        n_k_steps: gl.constexpr = 512 // threads
-        for s in range(n_k_steps):
-            idx = s * threads + tid_c
-            row = idx >> 3
-            c = idx & 7
-            smem = k_slot_addr + row * 128 + (c ^ (row & 7)) * 16
-            cp_async_cg_16(smem, k_tile_ptr + (idx * 16).to(gl.int64))
+            _cp_async_cg_16(
+                k_slot_addr + row * 64 + (c ^ ((row >> 1) & 3)) * 16,
+                k_tile_ptr + (idx * 16).to(gl.int64),
+            )
     else:
-        n_k_steps: gl.constexpr = 512 // threads
-        for s in range(n_k_steps):
+        for s in range(512 // threads):
             idx = s * threads + tid_c
             row = idx >> 3
             c = idx & 7
             sw_off = row * 128 + (c ^ (row & 7)) * 16
-            g_off = (row * 256 + c * 16).to(gl.int64)
-            cp_async_cg_16(k_slot_addr + sw_off, k_tile_ptr + g_off)
-            cp_async_cg_16(k_slot_addr + 8192 + sw_off, k_tile_ptr + g_off + 128)
+            g_off = (row * head_dim + c * 16).to(gl.int64)
+            _cp_async_cg_16(k_slot_addr + sw_off, k_tile_ptr + g_off)
+            if head_dim == 256:
+                _cp_async_cg_16(k_slot_addr + 8192 + sw_off, k_tile_ptr + g_off + 128)
 
     # V copy: 5-D tile-packed [D, 64] -> 64B swizzle for all head dimensions.
-    n_v_steps: gl.constexpr = (head_dim * 4) // threads
-    for s in range(n_v_steps):
+    for s in range((head_dim * 4) // threads):
         idx = s * threads + tid_c
         d = idx >> 2
         c = idx & 3
-        smem = v_slot_addr + d * 64 + (c ^ ((d >> 1) & 3)) * 16
-        cp_async_cg_16(smem, v_tile_ptr + (idx * 16).to(gl.int64))
+        _cp_async_cg_16(
+            v_slot_addr + d * 64 + (c ^ ((d >> 1) & 3)) * 16,
+            v_tile_ptr + (idx * 16).to(gl.int64),
+        )
 
     stage_tile_meta(meta_slot_addr, key_scale_base, multiplier_base, tile64 * 64, key_length, tid_c)
 
@@ -182,7 +189,6 @@ def piper_attention_nvidia_kernel(
     is_causal_mode: gl.constexpr = window_mode == "causal"
     is_windowed_mode: gl.constexpr = window_mode == "windowed"
     safe_softmax: gl.constexpr = store_lse or is_windowed_mode
-    q_all_smem: gl.constexpr = head_dim == 256
     n_warps: gl.constexpr = block_m // 16
     threads: gl.constexpr = n_warps * 32
     tile_bytes: gl.constexpr = 64 * head_dim
@@ -209,13 +215,13 @@ def piper_attention_nvidia_kernel(
     zero_f32 = gl.zeros([threads], gl.float32, layout)
     neg_inf = gl.full([threads], -float("inf"), gl.float32, layout)
 
-    # Power-of-2 shared memory buffers: KV stages (K + V contiguous per stage), metadata, Q_hi.
+    # Power-of-2 shared memory buffers: KV stages (K + V contiguous per stage), metadata, Q SMEM.
     kv_smem = gl.allocate_shared_memory(gl.uint32, [alloc_stages * (stage_bytes // 4)], ID_SHARED)
     meta_smem = gl.allocate_shared_memory(
         gl.uint32, [alloc_stages * (META_STAGE_BYTES // 4)], ID_SHARED
     )
     aux_smem = gl.allocate_shared_memory(
-        gl.uint32, [n_warps * 1024 if q_all_smem else 4], ID_SHARED
+        gl.uint32, [n_warps * 1024 if head_dim == 256 else 4], ID_SHARED
     )
     kv_addr = shared_address(kv_smem)
     meta_base = shared_address(meta_smem)
@@ -223,24 +229,21 @@ def piper_attention_nvidia_kernel(
 
     q_scales, q_frags, q_ldm_addr = load_q_tile(
         query_ptr, query_scale_ptr, aux_addr, batch_head, query_start, query_storage,
-        query_block, m_warp, lane, gid, tid4, zero_i32, block_m, head_dim, q_all_smem,
+        query_block, m_warp, lane, gid, tid4, zero_i32, block_m, head_dim,
     )  # fmt: skip
 
-    first_tile, tile_count, _full_tile_end, boundary_lo, boundary_hi = compute_cta_tile_range(
-        query_block, global_query_start, query_rows, key_length,
-        window_left, window_right, block_m, window_mode,
-    )  # fmt: skip
-    k_lo0, k_hi0, k_lo1, k_hi1 = compute_lane_window_bounds(
-        query_block, global_query_start, query_rows, key_length,
-        window_left, window_right, m_warp, gid, tid4, zero_i32, block_m, window_mode,
+    first_tile, tile_count, boundary_lo, boundary_hi, k_lo0, k_hi0, k_lo1, k_hi1 = (
+        compute_window_bounds(
+            query_block, global_query_start, query_rows, key_length,
+            window_left, window_right, m_warp, gid, tid4, zero_i32, block_m, window_mode,
+        )
     )  # fmt: skip
 
     k_off0, v_off = kv_ldm_offsets(lane, head_dim)
     zero_mask = gl.where(query_rows < 0, 1, 0).to(gl.int32)
 
     z16 = (zero_f32,) * 16
-    accs = (z16, z16) if head_dim == 64 else (z16, z16, z16, z16)
-    accs_hi = (z16, z16, z16, z16) if head_dim == 256 else (z16,)
+    accs = (z16,) * (head_dim // 32)
     sm_state = (neg_inf, neg_inf, zero_f32, zero_f32, zero_f32, zero_f32, zero_f32, zero_f32)
 
     if first_tile < tile_count:
@@ -249,24 +252,21 @@ def piper_attention_nvidia_kernel(
             pf_tile = first_tile + pf
             if pf_tile < tile_count:
                 k_slot = kv_addr + pf * stage_bytes
-                v_slot = k_slot + tile_bytes
-                m_slot = meta_base + pf * META_STAGE_BYTES
                 _cp_async_kv_tile(
                     key_ptr, value_ptr, key_scale_ptr, multiplier_ptr,
                     kv_batch_head, key_storage,
-                    k_slot, v_slot, m_slot, pf_tile, key_length, tid, zero_mask,
-                    threads, head_dim,
+                    k_slot, k_slot + tile_bytes, meta_base + pf * META_STAGE_BYTES,
+                    pf_tile, key_length, tid, zero_mask, threads, head_dim,
                 )  # fmt: skip
-            cp_async_commit()
+            _cp_async_commit()
 
         first_chunk = first_tile // _GL_TILES_PER_CHUNK
         chunk_count = gl.cdiv(tile_count, _GL_TILES_PER_CHUNK)
         for chunk in range(first_chunk, chunk_count):
             kc_base = key_center_ptr + kv_batch_head * key_chunks.to(gl.int64) * head_dim
             k_bias0, k_bias1 = compute_chunk_k_bias(
-                q_frags, q_ldm_addr, q_scales, kc_base, chunk, tid4, zero_f32, head_dim,
-                q_all_smem,
-            )  # fmt: skip
+                q_frags, q_ldm_addr, q_scales, kc_base, chunk, tid4, zero_f32, head_dim
+            )
             sm_state = (
                 sm_state[0], sm_state[1], sm_state[2], sm_state[3],
                 sm_state[4], sm_state[5], zero_f32, zero_f32,
@@ -283,16 +283,14 @@ def piper_attention_nvidia_kernel(
                 if pf_tile < tile_count:
                     pf_slot = (pf_it & 1) if n_stages == 2 else (pf_it % n_stages)
                     k_pf = kv_addr + pf_slot * stage_bytes
-                    v_pf = k_pf + tile_bytes
-                    m_pf = meta_base + pf_slot * META_STAGE_BYTES
                     _cp_async_kv_tile(
                         key_ptr, value_ptr, key_scale_ptr, multiplier_ptr,
                         kv_batch_head, key_storage,
-                        k_pf, v_pf, m_pf, pf_tile, key_length, tid, zero_mask,
-                        threads, head_dim,
+                        k_pf, k_pf + tile_bytes, meta_base + pf_slot * META_STAGE_BYTES,
+                        pf_tile, key_length, tid, zero_mask, threads, head_dim,
                     )  # fmt: skip
-                cp_async_commit()
-                cp_async_wait(n_stages - 1)
+                _cp_async_commit()
+                _cp_async_wait(n_stages - 1)
                 gl.barrier()
 
                 cur_kv = kv_addr + cur_slot * stage_bytes
@@ -304,28 +302,26 @@ def piper_attention_nvidia_kernel(
                 elif is_windowed_mode:
                     is_boundary = is_boundary | (tile < boundary_lo) | (tile >= boundary_hi)
 
-                sm_state, accs, accs_hi = run_dense_tile_step(
+                sm_state, accs = run_dense_tile_step(
                     q_frags, q_ldm_addr, q_scales, cur_kv, cur_kv + tile_bytes,
-                    k_off0, v_off, meta_addr,
-                    k_bias0, k_bias1, tile, tid4, zero_i32, zero_mask,
-                    k_lo0, k_hi0, k_lo1, k_hi1, is_boundary, sm_state, accs, accs_hi,
-                    head_dim, "dynamic", is_windowed_mode, safe_softmax, q_all_smem,
+                    k_off0, v_off, meta_addr, k_bias0, k_bias1, tile, tid4, zero_i32, zero_mask,
+                    k_lo0, k_hi0, k_lo1, k_hi1, is_boundary, sm_state, accs,
+                    head_dim, is_windowed_mode, safe_softmax,
                 )  # fmt: skip
                 gl.barrier()
 
             vm_base = value_mean_ptr + kv_batch_head * key_chunks.to(gl.int64) * head_dim
-            accs, accs_hi = fold_value_mean_chunk(
-                accs, accs_hi, vm_base, chunk, sm_state[6], sm_state[7],
-                tid4, head_dim, safe_softmax,
-            )  # fmt: skip
-        cp_async_wait(0)
+            accs = fold_value_mean_chunk(
+                accs, vm_base, chunk, sm_state[6], sm_state[7], tid4, head_dim, safe_softmax
+            )
+        _cp_async_wait(0)
 
     # Keep aux_smem live across the tile loop so Triton allocates disjoint SMEM offsets.
-    if q_all_smem:
+    if head_dim == 256:
         gl.inline_asm("", ("r", "r", "r"), [kv_smem, meta_smem, aux_smem], (), is_pure=False)
 
     store_epilogue(
-        output_ptr, lse_ptr, sinks_ptr, accs, accs_hi, sm_state, query_rows,
+        output_ptr, lse_ptr, sinks_ptr, accs, sm_state, query_rows,
         stride_ob, stride_oh, stride_om, stride_lb, stride_lh, stride_lm, stride_s,
         block_m, head_dim, window_mode, aligned_output, safe_softmax, store_lse, has_sink,
     )  # fmt: skip

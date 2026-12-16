@@ -76,9 +76,8 @@ need no cross-chunk state and future tokens in later chunks never affect earlier
 (tokens sharing a causal chunk share its local statistics).
 
 Dense Piper requires NVIDIA (`sm80`/`sm86`/`sm89`/`sm120`/`sm121`, running direct-MMA
-multi-stage `cp.async` kernels across SM8x/SM12x and TMA `warp_specialize` ring kernels on
-SM12x) or AMD RDNA4 (`gfx1200`/`gfx1201`, running pinned-VOPD Gluon kernels). CPU and
-unsupported GPUs raise `ValueError`. See
+multi-stage `cp.async` Gluon kernels) or AMD RDNA4 (`gfx1200`/`gfx1201`, running pinned-VOPD
+Gluon kernels). CPU and unsupported GPUs raise `ValueError`. See
 [`kernels/quantization.py`](../src/piper_kernels/attention/_piper/kernels/quantization.py),
 [`_nvidia/tuning.py`](../src/piper_kernels/attention/_piper/_nvidia/tuning.py),
 and [`_amd/kernels/attention.py`](../src/piper_kernels/attention/_piper/_amd/kernels/attention.py)

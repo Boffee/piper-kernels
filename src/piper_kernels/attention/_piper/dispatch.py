@@ -33,7 +33,6 @@ from .contracts import (
     PiperAttentionPlan,
     PreparedContextOperands,
     PreparedQueryOperands,
-    QKGranularity,
     WindowMode,
     resolve_window_mode,
 )
@@ -83,29 +82,18 @@ def supports_quantized_query(target: AcceleratorTarget) -> bool:
     return _resolve_amd_tuning(target) is not None
 
 
-def select_qk_quantization(target: AcceleratorTarget) -> QKGranularity:
-    """Return dense Piper's unified per-token Q/K scale granularity."""
-    del target
-    return "per_token"
-
-
 def select_execution_plan(
     target: AcceleratorTarget,
     *,
     head_dim: int,
     is_causal: bool = False,
-    quantized_query: bool = False,
     window_mode: WindowMode | None = None,
 ) -> PiperAttentionExecutionPlan:
     """Resolve the NVIDIA dense Piper execution plan from target, head width, and window mode."""
     resolved_mode = resolve_window_mode(is_causal, window_mode)
     plan = _get_nvidia_backend().plan_attention(
         target,
-        PiperAttentionInputs(
-            head_dim=head_dim,
-            window_mode=resolved_mode,
-            quantized_query=quantized_query,
-        ),
+        PiperAttentionInputs(head_dim=head_dim, window_mode=resolved_mode),
     )
     assert plan.execution_plan is not None
     return plan.execution_plan
@@ -164,11 +152,7 @@ def run_piper_attention(  # noqa: PLR0913 - validated dense attention dispatch f
     eff_left, eff_right, window_mode = normalize_window_bounds(is_causal, window_left, window_right)
     plan = backend.plan_attention(
         target,
-        PiperAttentionInputs(
-            head_dim=query.shape[3],
-            window_mode=window_mode,
-            quantized_query=False,
-        ),
+        PiperAttentionInputs(head_dim=query.shape[3], window_mode=window_mode),
     )
     return plan.run_attention(
         PiperAttentionOperands(
@@ -357,7 +341,6 @@ __all__ = [
     "run_piper_attention",
     "select_backend",
     "select_execution_plan",
-    "select_qk_quantization",
     "supports_amd_target",
     "supports_quantized_query",
     "supports_target",
