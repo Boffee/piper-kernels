@@ -467,7 +467,7 @@ def _run_sparse_slices(
     w = plan.weights
     sp = plan.sparse
     assert isinstance(w.o, ConvRotInt8Tensor)
-    assert sp.module is not None
+    assert sp.config is not None
     assert sp.key_blocks is not None
     assert sp.coarse_gate_weight is None or isinstance(sp.coarse_gate_weight, ConvRotInt8Tensor)
 
@@ -475,8 +475,8 @@ def _run_sparse_slices(
     k_norm = _optional_contiguous(plan.transform.k_norm_weight)
     cg_bias = _optional_contiguous(sp.coarse_gate_bias)
     slices = plan.head_slices
-    routing_mode = sp.module._routing_mode
-    ratio_profile = sp.module._ratio_profile
+    routing_mode = sp.config._routing_mode
+    ratio_profile = sp.config._ratio_profile
     coarse_key_blocks = _resolve_coarse_key_blocks(plan)
     gate_q = None if fast.gate_in is None else fast.gate_in[0]
     gate_s = None if fast.gate_in is None else fast.gate_in[1]
@@ -697,7 +697,7 @@ def dispatch_projected_attention(
     """Route a validated plan to fused ConvRot INT8 fast paths or general execution."""
     ref_tensor = input.data if isinstance(input, PreparedActivation) else input
     if (
-        plan.sparse.module is None
+        plan.sparse.config is None
         and plan.attention == "piper"
         and ref_tensor.device.type != "meta"
         and (torch.compiler.is_compiling() or detect_fake_mode((ref_tensor,)) is None)
@@ -717,7 +717,7 @@ def dispatch_projected_attention(
         and is_convrot_int8(w.o)
     ):
         fast_out: torch.Tensor | None = None
-        if plan.sparse.module is not None:
+        if plan.sparse.config is not None:
             fast_out = _try_run_sparse(input, plan)
         elif plan.attention == "piper":
             fast_out = _try_run_dense(input, plan)

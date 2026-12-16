@@ -14,7 +14,7 @@ from _oracles import make_rope
 from _triton_inspection import capture_triton_launches
 from torch._subclasses.fake_tensor import FakeTensorMode
 
-from piper_kernels.attention import SparsePiperAttention, projected_attention
+from piper_kernels.attention import SparsePiperConfig, projected_attention, sparse_piper_attention
 from piper_kernels.attention._sparse_piper.reference import (
     reference_exact_sparse_attention,
     reference_sparse_piper_attention,
@@ -72,30 +72,37 @@ def _make_variable_routes(
 
 def test_zero_keep_and_4d_route_metadata_validation_on_meta() -> None:
     """Validate scalar/zero profiles and 4-D route broadcasting without tensor reads."""
-    sp_zero = SparsePiperAttention(0.0)
-    sp_scalar = SparsePiperAttention(0.5)
+    sp_zero = SparsePiperConfig(0.0)
+    sp_scalar = SparsePiperConfig(0.5)
     qm = torch.empty((2, 193, 6, 64), device="meta", dtype=torch.bfloat16)
     km = torch.empty((2, 193, 2, 64), device="meta", dtype=torch.bfloat16)
 
     # Zero keep requires force_block_indices and force_block_counts.
     with pytest.raises(ValueError, match="zero keep ratio requires"):
-        sp_zero(qm, km, km, sparse_key_blocks=3)
+        sparse_piper_attention(qm, km, km, sp_zero, sparse_key_blocks=3)
 
     # Valid 2-D shorthand and 4-D batch/head/GQA broadcasts trace cleanly on meta.
     for shape in ((4, 3), (1, 1, 4, 3), (2, 1, 4, 3), (1, 2, 4, 3), (2, 2, 4, 3), (2, 6, 4, 3)):
         ids = torch.empty(shape, device="meta", dtype=torch.int32)
         counts = torch.empty(shape[:-1], device="meta", dtype=torch.int32)
-        out = sp_zero(
-            qm, km, km, sparse_key_blocks=3, force_block_indices=ids, force_block_counts=counts
+        out = sparse_piper_attention(
+            qm,
+            km,
+            km,
+            sp_zero,
+            sparse_key_blocks=3,
+            force_block_indices=ids,
+            force_block_counts=counts,
         )
         assert out.shape == qm.shape
         assert out.dtype == qm.dtype
 
     # Capacity 0 traces cleanly.
-    out_zero_cap = sp_zero(
+    out_zero_cap = sparse_piper_attention(
         qm,
         km,
         km,
+        sp_zero,
         sparse_key_blocks=3,
         force_block_indices=torch.empty((4, 0), device="meta", dtype=torch.int32),
         force_block_counts=torch.empty((4,), device="meta", dtype=torch.int32),
@@ -106,24 +113,29 @@ def test_zero_keep_and_4d_route_metadata_validation_on_meta() -> None:
     for heads in (2, 4, 6):
         q_any = torch.empty((1, 128, heads, 64), device="meta", dtype=torch.bfloat16)
         k_any = torch.empty((1, 128, 2, 64), device="meta", dtype=torch.bfloat16)
-        assert sp_scalar(q_any, k_any, k_any, sparse_key_blocks=2).shape == q_any.shape
+        assert (
+            sparse_piper_attention(q_any, k_any, k_any, sp_scalar, sparse_key_blocks=2).shape
+            == q_any.shape
+        )
 
     # Per-batch / per-head 4-D routes are rejected when keep_ratio > 0.
     with pytest.raises(ValueError, match="requires zero keep ratio"):
-        sp_scalar(
+        sparse_piper_attention(
             qm,
             km,
             km,
+            sp_scalar,
             sparse_key_blocks=3,
             force_block_indices=torch.empty((2, 2, 4, 2), device="meta", dtype=torch.int32),
             force_block_counts=torch.empty((2, 2, 4), device="meta", dtype=torch.int32),
         )
 
     # Broadcast [1, 1, Q, cap] works even when keep_ratio > 0.
-    out_bcast = sp_scalar(
+    out_bcast = sparse_piper_attention(
         qm,
         km,
         km,
+        sp_scalar,
         sparse_key_blocks=3,
         force_block_indices=torch.empty((1, 1, 4, 1), device="meta", dtype=torch.int32),
         force_block_counts=torch.empty((1, 1, 4), device="meta", dtype=torch.int32),
@@ -132,19 +144,21 @@ def test_zero_keep_and_4d_route_metadata_validation_on_meta() -> None:
 
     # Invalid batch or non-divisible head route shapes fail cleanly.
     with pytest.raises(ValueError, match="batch dimension"):
-        sp_zero(
+        sparse_piper_attention(
             qm,
             km,
             km,
+            sp_zero,
             sparse_key_blocks=3,
             force_block_indices=torch.empty((3, 1, 4, 2), device="meta", dtype=torch.int32),
             force_block_counts=torch.empty((3, 1, 4), device="meta", dtype=torch.int32),
         )
     with pytest.raises(ValueError, match="head dimension"):
-        sp_zero(
+        sparse_piper_attention(
             qm,
             km,
             km,
+            sp_zero,
             sparse_key_blocks=3,
             force_block_indices=torch.empty((2, 4, 4, 2), device="meta", dtype=torch.int32),
             force_block_counts=torch.empty((2, 4, 4), device="meta", dtype=torch.int32),
@@ -290,12 +304,13 @@ def test_gpu_zero_keep_caller_routes_variable_counts_and_gqa_parity(
         ids = base_ids.expand(batch, kv_heads, query_blocks, 5)
         counts = base_counts.expand(batch, kv_heads, query_blocks)
 
-    attention = SparsePiperAttention(0.0)
+    config = SparsePiperConfig(0.0)
     with torch.inference_mode():
-        actual = attention(
+        actual = sparse_piper_attention(
             q,
             k,
             v,
+            config,
             sparse_key_blocks=sparse_key_blocks,
             sparse_query_blocks=6,
             force_block_indices=ids,
@@ -341,13 +356,14 @@ def test_gpu_magi2_refiner_layout_block_lengths_empty_rows_and_no_scoring_launch
     )
     ids, counts = ids4[0, 0].contiguous(), counts3[0, 0].contiguous()
 
-    attention = SparsePiperAttention(0.0)
+    config = SparsePiperConfig(0.0)
     with torch.inference_mode():
         with capture_triton_launches() as launched:
-            actual = attention(
+            actual = sparse_piper_attention(
                 q,
                 k,
                 v,
+                config,
                 sparse_key_blocks=sparse_key_blocks,
                 sparse_query_blocks=sparse_key_blocks,
                 block_lengths=block_lengths,
@@ -395,10 +411,11 @@ def test_gpu_magi2_refiner_layout_block_lengths_empty_rows_and_no_scoring_launch
         [1.5, -math.inf, float("nan"), float("inf"), 0.0, 2.0, -1.0, 5.0], device=device
     )
     with torch.inference_mode():
-        out_empty = attention(
+        out_empty = sparse_piper_attention(
             q,
             k,
             v,
+            config,
             sparse_key_blocks=total_blocks,
             block_lengths=block_lengths,
             force_block_indices=ids,
@@ -411,10 +428,11 @@ def test_gpu_magi2_refiner_layout_block_lengths_empty_rows_and_no_scoring_launch
 
     # Capacity == 0 with dense suffix runs cleanly with zero OOB reads.
     with torch.inference_mode():
-        out_zero_cap = attention(
+        out_zero_cap = sparse_piper_attention(
             q,
             k,
             v,
+            config,
             sparse_key_blocks=sparse_key_blocks,
             block_lengths=block_lengths,
             force_block_indices=torch.empty((total_blocks, 0), device=device, dtype=torch.int32),
@@ -441,17 +459,17 @@ def test_gpu_scalar_keep_ratio_matches_per_head_profile_and_compiles() -> None:
     """Scalar keep_ratio broadcasts cleanly across varying head counts and compiles once."""
     device = torch.device("cuda", 0)
     gen = torch.Generator(device=device).manual_seed(701)
-    scalar = SparsePiperAttention(0.5, routing="minmax")
+    scalar = SparsePiperConfig(0.5, routing="minmax")
 
     for heads, kv_heads in ((2, 1), (4, 2)):
         q = torch.randn((1, 257, heads, 64), device=device, dtype=torch.bfloat16, generator=gen)
         k = torch.randn((1, 257, kv_heads, 64), device=device, dtype=torch.bfloat16, generator=gen)
         v = torch.randn_like(k)
-        per_head = SparsePiperAttention((0.5,) * heads, routing="minmax")
+        per_head = SparsePiperConfig((0.5,) * heads, routing="minmax")
         with torch.inference_mode():
             torch.testing.assert_close(
-                scalar(q, k, v, sparse_key_blocks=4),
-                per_head(q, k, v, sparse_key_blocks=4),
+                sparse_piper_attention(q, k, v, scalar, sparse_key_blocks=4),
+                sparse_piper_attention(q, k, v, per_head, sparse_key_blocks=4),
                 atol=0,
                 rtol=0,
             )
@@ -463,7 +481,7 @@ def test_gpu_zero_keep_compile_dynamic_and_graph_replay() -> None:
     """Zero-keep direct routes compile once under dynamic=True and replay mutated CUDA graphs."""
     device = torch.device("cuda", 0)
     torch._dynamo.reset()
-    attention = SparsePiperAttention(0.0)
+    config = SparsePiperConfig(0.0)
     compile_count = 0
     inductor = torch._dynamo.lookup_backend("inductor")
 
@@ -481,10 +499,11 @@ def test_gpu_zero_keep_compile_dynamic_and_graph_replay() -> None:
         ids: torch.Tensor,
         counts: torch.Tensor,
     ) -> torch.Tensor:
-        return attention(
+        return sparse_piper_attention(
             q,
             k,
             v,
+            config,
             sparse_key_blocks=sparse_key_blocks,
             force_block_indices=ids,
             force_block_counts=counts,
@@ -501,10 +520,11 @@ def test_gpu_zero_keep_compile_dynamic_and_graph_replay() -> None:
                     1, 2, q_blocks, skb, capacity=capacity, device=device
                 )
                 actual = run_compiled(q, k, v, skb, ids, counts)
-                expected = attention(
+                expected = sparse_piper_attention(
                     q,
                     k,
                     v,
+                    config,
                     sparse_key_blocks=skb,
                     force_block_indices=ids,
                     force_block_counts=counts,
@@ -521,8 +541,8 @@ def test_gpu_zero_keep_compile_dynamic_and_graph_replay() -> None:
     ids, counts = _make_variable_routes(1, 2, 5, 4, capacity=4, device=device, seed=808)
 
     def run_eager() -> torch.Tensor:
-        return attention(
-            q, k, v, sparse_key_blocks=4, force_block_indices=ids, force_block_counts=counts
+        return sparse_piper_attention(
+            q, k, v, config, sparse_key_blocks=4, force_block_indices=ids, force_block_counts=counts
         )
 
     stream = torch.cuda.Stream()
@@ -580,7 +600,7 @@ def test_gpu_fused_convrot_int8_projected_attention_zero_keep_routes(
         ids, counts = ids4[0, 0].contiguous(), counts3[0, 0].contiguous()
     else:
         ids, counts = _make_variable_routes(1, hkv, 4, 3, capacity=3, device=device, seed=912)
-    sp = SparsePiperAttention(0.0)
+    sp = SparsePiperConfig(0.0)
 
     with torch.inference_mode():
         res_fast = residual.clone()
@@ -677,7 +697,7 @@ def test_gpu_fused_convrot_int8_zero_keep_routes_compile_dynamic() -> None:
     )
     qn = torch.ones(head_dim, device=device, dtype=torch.bfloat16)
     kn = torch.ones(head_dim, device=device, dtype=torch.bfloat16)
-    sp = SparsePiperAttention(0.0)
+    sp = SparsePiperConfig(0.0)
 
     @torch.compile(fullgraph=True, dynamic=True)
     def run_compiled(
@@ -759,7 +779,7 @@ def test_gpu_fused_convrot_int8_zero_keep_routes_with_coarse_residual() -> None:
     cos, sin = make_rope(seq, head_dim, device=device, dtype=x.dtype)
     coarse_gate = torch.randn((batch, seq, hq, head_dim), device=device, dtype=torch.bfloat16) * 0.3
     ids, counts = _make_variable_routes(1, hkv, 4, 4, capacity=2, device=device, seed=971)
-    sp = SparsePiperAttention(0.0)
+    sp = SparsePiperConfig(0.0)
 
     with torch.inference_mode():
         with capture_triton_launches() as launched:
@@ -860,8 +880,8 @@ def test_gpu_fused_convrot_int8_scalar_keep_ratio_head_slices_global_rounding() 
     cos, sin = make_rope(seq, head_dim, device=device, dtype=x.dtype)
 
     # 4 heads, keep_ratio=0.5, sparse_key_blocks=3 -> global (2, 2, 1, 1), not (2, 1, 2, 1).
-    sp_scalar = SparsePiperAttention(0.5)
-    sp_vector = SparsePiperAttention([0.5] * hq)
+    sp_scalar = SparsePiperConfig(0.5)
+    sp_vector = SparsePiperConfig([0.5] * hq)
     assert sp_scalar.resolve_head_keep_blocks(3, num_heads=hq) == (2, 2, 1, 1)
 
     with torch.inference_mode():

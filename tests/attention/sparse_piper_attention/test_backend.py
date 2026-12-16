@@ -18,7 +18,11 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.utils._python_dispatch import TorchDispatchMode
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.attention import SparsePiperAttention, sparse_piper_coarse_residual
+from piper_kernels.attention import (
+    SparsePiperConfig,
+    sparse_piper_attention,
+    sparse_piper_coarse_residual,
+)
 from piper_kernels.attention._kernels.sparse_piper.layout import ValueFormat
 from piper_kernels.attention._sparse_piper import (
     _launch,
@@ -91,10 +95,10 @@ def test_attention_selection_uses_operand_target(monkeypatch, head_dim, backend,
 
 def test_fake_dispatch_avoids_hardware_probes(monkeypatch):
     forbid_device_probes(monkeypatch, "fake dispatch must not inspect hardware")
-    attention = SparsePiperAttention((0.5,))
+    config = SparsePiperConfig((0.5,))
     with forbid_triton_driver("fake dispatch must not launch Triton"), FakeTensorMode():
         query = torch.empty(1, 128, 1, 128, device="cuda:0", dtype=torch.bfloat16)
-        output = attention(query, query, query, sparse_key_blocks=2)
+        output = sparse_piper_attention(query, query, query, config, sparse_key_blocks=2)
         assert output.shape == query.shape
         assert output.dtype == query.dtype
         assert output.is_contiguous()
@@ -102,14 +106,14 @@ def test_fake_dispatch_avoids_hardware_probes(monkeypatch):
 
 def test_fake_cpu_dispatch_rejects_without_hardware_probes(monkeypatch):
     forbid_device_probes(monkeypatch, "CPU fake dispatch must not inspect hardware")
-    attention = SparsePiperAttention((0.5,))
+    config = SparsePiperConfig((0.5,))
     with (
         forbid_triton_driver("CPU fake dispatch must not launch Triton"),
         FakeTensorMode(),
     ):
         query = torch.empty(1, 128, 1, 128, device="cpu", dtype=torch.bfloat16)
         with pytest.raises(ValueError, match="requires a supported"):
-            attention(query, query, query, sparse_key_blocks=2)
+            sparse_piper_attention(query, query, query, config, sparse_key_blocks=2)
 
 
 @pytest.mark.parametrize("is_hip", [False, True])
@@ -144,10 +148,10 @@ def test_cpu_attention_rejected_without_device_probes_or_triton_launch(monkeypat
         forbid_triton_driver("CPU rejection must not launch Triton"),
         pytest.raises(ValueError, match="requires a supported"),
     ):
-        SparsePiperAttention((0.5,))(query, key, value, sparse_key_blocks=2)
+        sparse_piper_attention(query, key, value, (0.5,), sparse_key_blocks=2)
     with forbid_triton_driver("meta dispatch must not launch Triton"):
         meta = torch.empty(1, 128, 1, 128, device="meta", dtype=torch.bfloat16)
-        meta_out = SparsePiperAttention((0.5,))(meta, meta, meta, sparse_key_blocks=2)
+        meta_out = sparse_piper_attention(meta, meta, meta, (0.5,), sparse_key_blocks=2)
     assert meta_out.device.type == "meta"
     assert meta_out.shape == meta.shape
     assert meta_out.dtype == meta.dtype
@@ -174,22 +178,22 @@ def test_unsupported_gpu_rejects_attention_without_triton_launch(routing, sequen
         torch.randn(1, sequence_length, 1, 128, device="cuda", dtype=torch.bfloat16)
         for _ in range(3)
     ]
-    attention = SparsePiperAttention((0.5,), routing=routing)
+    config = SparsePiperConfig((0.5,), routing=routing)
     with (
         forbid_triton_driver("unsupported GPU rejection must not launch Triton"),
         pytest.raises(ValueError, match="requires a supported"),
     ):
-        attention(*operands, sparse_key_blocks=2, sparse_query_blocks=1)
+        sparse_piper_attention(*operands, config, sparse_key_blocks=2, sparse_query_blocks=1)
 
 
 def test_empty_sparse_key_and_non_divisible_gqa_rejected_without_launch():
-    attention = SparsePiperAttention((0.5, 1.0))
+    config = SparsePiperConfig((0.5, 1.0))
     query = torch.empty(1, 128, 2, 128, dtype=torch.bfloat16)
     kv_three_heads = torch.empty(1, 128, 3, 128, dtype=torch.bfloat16)
     with pytest.raises(ValueError, match="fit the sequence block count"):
-        attention(query, query, query, sparse_key_blocks=0)
+        sparse_piper_attention(query, query, query, config, sparse_key_blocks=0)
     with pytest.raises(ValueError, match="divisible"):
-        attention(query, kv_three_heads, kv_three_heads, sparse_key_blocks=2)
+        sparse_piper_attention(query, kv_three_heads, kv_three_heads, config, sparse_key_blocks=2)
 
 
 def _quantized_context_arguments(head_dim=128, *, device="cpu"):
@@ -203,7 +207,7 @@ def _quantized_context_arguments(head_dim=128, *, device="cpu"):
         "value": torch.zeros(1, 1, head_dim, 128, device=device, dtype=torch.int8),
         "value_scale_multiplier": torch.ones(1, 1, 2, 1, device=device),
         "value_mean": torch.zeros(1, 1, 2, head_dim, device=device, dtype=torch.bfloat16),
-        "ratio_profile": SparsePiperAttention((0.5,))._ratio_profile,
+        "ratio_profile": SparsePiperConfig((0.5,))._ratio_profile,
         "sparse_key_blocks": 2,
         "logical_sequence_length": 128,
         "routing_mode": contracts.MINMAX_ROUTING,
@@ -728,26 +732,26 @@ def test_amd_rejects_unsupported_context_before_parameters_or_launch(monkeypatch
 
 
 def test_h3_ratio_profile_resolves_exact_physical_budget() -> None:
-    attention = SparsePiperAttention((0.2, 0.4, 0.6))
+    config = SparsePiperConfig((0.2, 0.4, 0.6))
 
-    assert attention.resolve_head_keep_blocks(1036) == (207, 414, 622)
+    assert config.resolve_head_keep_blocks(1036) == (207, 414, 622)
 
 
 def test_ratio_rounding_is_consistent_across_head_profiles() -> None:
-    assert SparsePiperAttention((0.3,) * 4).resolve_head_keep_blocks(8) == (3, 3, 2, 2)
-    assert SparsePiperAttention((0.3,) * 2).resolve_head_keep_blocks(8) == (3, 2)
+    assert SparsePiperConfig((0.3,) * 4).resolve_head_keep_blocks(8) == (3, 3, 2, 2)
+    assert SparsePiperConfig((0.3,) * 2).resolve_head_keep_blocks(8) == (3, 2)
 
 
 def test_largest_remainder_rounding_preserves_nearest_total() -> None:
-    attention = SparsePiperAttention((0.5, 0.5))
+    config = SparsePiperConfig((0.5, 0.5))
 
-    assert attention.resolve_head_keep_blocks(3) == (2, 1)
+    assert config.resolve_head_keep_blocks(3) == (2, 1)
 
 
 def test_minimum_route_does_not_reduce_a_dense_head() -> None:
-    attention = SparsePiperAttention((0.001, 1.0))
+    config = SparsePiperConfig((0.001, 1.0))
 
-    assert attention.resolve_head_keep_blocks(100) == (1, 100)
+    assert config.resolve_head_keep_blocks(100) == (1, 100)
 
 
 def test_budget_query_uses_host_configuration_only() -> None:
@@ -755,23 +759,23 @@ def test_budget_query_uses_host_configuration_only() -> None:
         def __torch_dispatch__(self, func, types, args=(), kwargs=None):
             raise AssertionError(f"budget query performed a tensor operation: {func}")
 
-    attention = SparsePiperAttention((0.2, 0.4, 0.6))
+    config = SparsePiperConfig((0.2, 0.4, 0.6))
     with NoTensorOperations():
-        assert attention.resolve_head_keep_blocks(1036) == (207, 414, 622)
-        assert attention.resolve_head_keep_blocks(1) == (1, 1, 1)
-        assert attention.resolve_head_keep_blocks(65536) == (13107, 26214, 39322)
+        assert config.resolve_head_keep_blocks(1036) == (207, 414, 622)
+        assert config.resolve_head_keep_blocks(1) == (1, 1, 1)
+        assert config.resolve_head_keep_blocks(65536) == (13107, 26214, 39322)
 
 
 @pytest.mark.parametrize("sparse_key_blocks", [0, 65537])
 def test_budget_query_rejects_out_of_range_prefix(sparse_key_blocks):
     with pytest.raises(ValueError, match="sparse key block count"):
-        SparsePiperAttention((0.5,)).resolve_head_keep_blocks(sparse_key_blocks)
+        SparsePiperConfig((0.5,)).resolve_head_keep_blocks(sparse_key_blocks)
 
 
 @pytest.mark.parametrize("sparse_key_blocks", [True, 1.5])
 def test_budget_query_requires_integer_prefix(sparse_key_blocks):
     with pytest.raises(TypeError, match="must be an integer"):
-        SparsePiperAttention((0.5,)).resolve_head_keep_blocks(sparse_key_blocks)
+        SparsePiperConfig((0.5,)).resolve_head_keep_blocks(sparse_key_blocks)
 
 
 @pytest.mark.parametrize(
@@ -780,31 +784,31 @@ def test_budget_query_requires_integer_prefix(sparse_key_blocks):
 )
 def test_ratio_profile_rejects_invalid_values(ratios: tuple[float, ...]) -> None:
     with pytest.raises(ValueError, match="head keep ratios"):
-        SparsePiperAttention(ratios)
+        SparsePiperConfig(ratios)
 
 
 @pytest.mark.parametrize("bad_ratio", [True, False, "0.5"])
 def test_ratio_profile_rejects_non_numeric_scalars(bad_ratio: object) -> None:
     with pytest.raises(TypeError, match="head keep ratios"):
-        SparsePiperAttention(bad_ratio)  # type: ignore[arg-type]
+        SparsePiperConfig(bad_ratio)  # type: ignore[arg-type]
 
 
 def test_scalar_and_zero_ratio_profiles_resolve_budgets() -> None:
-    scalar = SparsePiperAttention(0.5)
+    scalar = SparsePiperConfig(0.5)
     assert scalar.head_keep_ratios == (0.5,)
     assert scalar.resolve_head_keep_blocks(10) == (5,)
     assert scalar.resolve_head_keep_blocks(10, num_heads=4) == (5, 5, 5, 5)
-    assert SparsePiperAttention(torch.tensor(0.25)).resolve_head_keep_blocks(8, num_heads=2) == (
+    assert SparsePiperConfig(torch.tensor(0.25)).resolve_head_keep_blocks(8, num_heads=2) == (
         2,
         2,
     )
 
-    zero_scalar = SparsePiperAttention(0.0)
+    zero_scalar = SparsePiperConfig(0.0)
     assert zero_scalar.head_keep_ratios == (0.0,)
     assert zero_scalar.resolve_head_keep_blocks(100_000) == (0,)
     assert zero_scalar.resolve_head_keep_blocks(100_000, num_heads=32) == (0,) * 32
 
-    zero_heads = SparsePiperAttention((0.0, 0.0))
+    zero_heads = SparsePiperConfig((0.0, 0.0))
     assert zero_heads.resolve_head_keep_blocks(8048) == (0, 0)
     with pytest.raises(ValueError, match="one value per head"):
         zero_heads.resolve_head_keep_blocks(8048, num_heads=4)
@@ -812,7 +816,7 @@ def test_scalar_and_zero_ratio_profiles_resolve_budgets() -> None:
 
 def test_ratio_profile_rejects_integer_tensor() -> None:
     with pytest.raises(TypeError, match="floating-point"):
-        SparsePiperAttention(torch.tensor([1], dtype=torch.int32))
+        SparsePiperConfig(torch.tensor([1], dtype=torch.int32))
 
 
 @pytest.mark.gpu
@@ -822,16 +826,19 @@ def test_route_metadata_survives_graph_capture_and_host_allocation_reuse() -> No
     query = torch.randn((1, 5 * 64, 2, 64), device="cuda", dtype=torch.bfloat16)
     key = torch.randn_like(query)
     value = torch.randn_like(query)
-    attentions = (SparsePiperAttention((0.25, 0.5)), SparsePiperAttention((0.75, 1.0)))
-    assert attentions[0].resolve_head_keep_blocks(4) == (1, 2)
-    assert attentions[1].resolve_head_keep_blocks(4) == (3, 4)
+    configs = (SparsePiperConfig((0.25, 0.5)), SparsePiperConfig((0.75, 1.0)))
+    assert configs[0].resolve_head_keep_blocks(4) == (1, 2)
+    assert configs[1].resolve_head_keep_blocks(4) == (3, 4)
 
-    expected = [attn(query, key, value, sparse_key_blocks=4).clone() for attn in attentions]
+    expected = [
+        sparse_piper_attention(query, key, value, cfg, sparse_key_blocks=4).clone()
+        for cfg in configs
+    ]
     graphs, outputs = [], []
-    for attn in attentions:
+    for cfg in configs:
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
-            outputs.append(attn(query, key, value, sparse_key_blocks=4))
+            outputs.append(sparse_piper_attention(query, key, value, cfg, sparse_key_blocks=4))
         graphs.append(graph)
     for _ in range(16):
         torch.empty(5, dtype=torch.int32, pin_memory=True).fill_(-1)

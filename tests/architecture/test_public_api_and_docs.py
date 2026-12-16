@@ -286,7 +286,6 @@ def test_public_api_signatures_are_self_contained() -> None:
         "Iterator",
         "Literal",
         "Mapping",
-        "Module",
         "None",
         "NoneType",
         "Self",

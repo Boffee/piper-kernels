@@ -10,7 +10,7 @@ from torch._subclasses.fake_tensor import FakeTensor
 
 from piper_kernels._input_activations import PreparedActivation
 from piper_kernels._validation import tensors_may_overlap, validate_positive_finite_float
-from piper_kernels.attention._sparse_piper import SparsePiperAttention
+from piper_kernels.attention._sparse_piper import SparsePiperConfig
 from piper_kernels.attention._sparse_piper.validation import (
     validate_block_lengths,
     validate_force_blocks,
@@ -35,8 +35,8 @@ SDPA_SINK_DTYPES = (torch.float16, torch.bfloat16, torch.float32, torch.float64)
 _ATTENTION_BACKENDS = ("piper", "sdpa")
 
 
-def _is_sparse_piper(value: object) -> TypeGuard[SparsePiperAttention]:
-    return isinstance(value, SparsePiperAttention)
+def _is_sparse_piper(value: object) -> TypeGuard[SparsePiperConfig]:
+    return isinstance(value, SparsePiperConfig)
 
 
 def _leaf_tensors(tensor: torch.Tensor) -> tuple[torch.Tensor, ...]:
@@ -127,7 +127,7 @@ class TransformSpec:
 class SparseSpec:
     """Validated sparse routing and optional coarse-residual parameters."""
 
-    module: SparsePiperAttention | None
+    config: SparsePiperConfig | None
     key_blocks: int | None
     query_blocks: int | None
     block_lengths: torch.Tensor | None
@@ -417,12 +417,11 @@ def _validate_sparse_routing(
         raise ValueError("Sparse projected_attention requires head_dim=64 or 128")
     if isinstance(seq_q, int) and seq_q < 64:
         raise ValueError("Sparse projected_attention requires at least 64 sequence rows")
-    assert spec.module is not None
-    profile = spec.module._ratio_profile
+    assert spec.config is not None
+    profile = spec.config._ratio_profile
     if not profile.is_scalar and profile.num_heads != q_heads:
         raise ValueError(
-            f"SparsePiperAttention profile has {profile.num_heads} heads, "
-            f"but q_weight has {q_heads}"
+            f"SparsePiperConfig profile has {profile.num_heads} heads, but q_weight has {q_heads}"
         )
 
     if spec.block_lengths is not None:
@@ -589,7 +588,7 @@ def _validate_attention_mode(  # noqa: PLR0913
         raise ValueError("projected_attention window_left must be None or a nonnegative integer")
     if window_right is not None and not _is_nonnegative_int(window_right):
         raise ValueError("projected_attention window_right must be None or a nonnegative integer")
-    if spec.module is None:
+    if spec.config is None:
         sparse_only = (
             spec.key_blocks,
             spec.query_blocks,
@@ -604,7 +603,7 @@ def _validate_attention_mode(  # noqa: PLR0913
         )
         if any(arg is not None for arg in sparse_only):
             raise ValueError(
-                "projected_attention sparse/coarse arguments require a SparsePiperAttention module"
+                "projected_attention sparse/coarse arguments require a SparsePiperConfig"
             )
         if is_causal and primary.seq_q != seq_kv:
             raise ValueError(
@@ -616,8 +615,8 @@ def _validate_attention_mode(  # noqa: PLR0913
                 primary.ref_tensor, dtype=primary.dtype, head_dim=head_dim
             )
         return resolved_attention, False
-    if not _is_sparse_piper(spec.module):
-        raise TypeError("projected_attention sparse must be a SparsePiperAttention instance")
+    if not _is_sparse_piper(spec.config):
+        raise TypeError("projected_attention sparse must be a SparsePiperConfig instance")
     if resolved_attention != "piper":
         raise ValueError("Sparse projected_attention cannot be combined with attention='sdpa'")
     if kv_input is not None or kv_cos is not None:
@@ -938,7 +937,7 @@ def validate_projected_attention(  # noqa: PLR0913
     )
     allowed_extra_dtypes = (
         SDPA_SINK_DTYPES
-        if resolved_attention == "sdpa" and sparse_spec.module is None
+        if resolved_attention == "sdpa" and sparse_spec.config is None
         else SINK_DTYPES
     )
     validate_attention_sinks(
@@ -1014,7 +1013,7 @@ def validate_projected_attention(  # noqa: PLR0913
         residual_gate_indices,
     )
     if (
-        (has_quantized_weight or sparse_spec.module is not None or resolved_attention == "piper")
+        (has_quantized_weight or sparse_spec.config is not None or resolved_attention == "piper")
         and torch.is_grad_enabled()
         and any(
             tensor is not None and tensor.requires_grad

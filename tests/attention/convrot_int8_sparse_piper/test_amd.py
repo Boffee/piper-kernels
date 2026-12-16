@@ -10,7 +10,7 @@ from _accelerators import ensure_convrot_int8_linear_ops, mock_rocm_target, rdna
 from _triton_inspection import capture_triton_launches
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.attention import SparsePiperAttention
+from piper_kernels.attention import SparsePiperConfig
 from piper_kernels.attention._kernels.sparse_piper.layout import (
     QUERY_SCALE_ROWS,
     TILE_ROWS,
@@ -470,7 +470,7 @@ def test_h3_chunked_output_matches_materialized_boundary_with_bounded_workspace(
         head_dim=head_dim,
         value_format=int(ValueFormat.AMD_WMMA),
     )
-    sparse_attention = SparsePiperAttention((0.25,) * heads)
+    sparse_attention = SparsePiperConfig((0.25,) * heads)
     attention_tail = *k, *v, sparse_attention._ratio_profile, sequence // 64, sequence, 0
     attention = _run_sparse_piper_attention_from_quantized(
         q,

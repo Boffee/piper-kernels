@@ -17,7 +17,7 @@ from _accelerators import (
 from torch._subclasses.fake_tensor import FakeTensorMode
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.attention import SparsePiperAttention
+from piper_kernels.attention import SparsePiperConfig
 from piper_kernels.attention._kernels.sparse_piper.layout import ValueFormat
 from piper_kernels.attention._projected.convrot._launch import resolve_row_block_launches
 from piper_kernels.attention._projected.convrot.int8_sparse_piper import (
@@ -50,7 +50,7 @@ from piper_kernels.ops._linear.convrot.int8 import reference as linear_reference
 _ = ops
 _MEAN_ROUTING = 1
 _MINMAX_ROUTING = 0
-_DEFAULT_PROFILE = SparsePiperAttention((0.5, 0.75, 1.0))._ratio_profile
+_DEFAULT_PROFILE = SparsePiperConfig((0.5, 0.75, 1.0))._ratio_profile
 
 
 def _mock_target(

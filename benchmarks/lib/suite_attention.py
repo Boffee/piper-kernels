@@ -8,7 +8,7 @@ from typing import Protocol
 import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.attention import SparsePiperAttention, piper_attention
+from piper_kernels.attention import SparsePiperConfig, piper_attention, sparse_piper_attention
 from piper_kernels.attention._sparse_piper.reference import prepare_reference_sparse_attention
 
 from .attention import (
@@ -149,11 +149,13 @@ def _sparse_operation(case: AttentionCase, device: torch.device) -> Operation:
     query_bshd = query.transpose(1, 2).contiguous()
     key_bshd = key.transpose(1, 2).contiguous()
     value_bshd = value.transpose(1, 2).contiguous()
-    attention = SparsePiperAttention(ratios, routing="minmax")
+    config = SparsePiperConfig(ratios, routing="minmax")
     blocks = case.sequence // 64
 
     def run() -> torch.Tensor:
-        return attention(query_bshd, key_bshd, value_bshd, sparse_key_blocks=blocks)
+        return sparse_piper_attention(
+            query_bshd, key_bshd, value_bshd, config, sparse_key_blocks=blocks
+        )
 
     def check(output: torch.Tensor) -> QualityCheck:
         validate_output_metadata(output, query_bshd.shape, query.dtype)

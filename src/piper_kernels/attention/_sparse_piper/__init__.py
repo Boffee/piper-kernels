@@ -1,8 +1,9 @@
 """Internal implementation of Sparse Piper Attention.
 
 Module map:
-- ``ops.py``: Public ``SparsePiperAttention``, ``sparse_piper_coarse_residual``, and
-  ``piper_kernels::sparse_piper_attention`` custom_op registration.
+- ``ops.py``: Public ``SparsePiperConfig``, ``sparse_piper_attention``,
+  ``sparse_piper_coarse_residual``, and ``piper_kernels::sparse_piper_attention``
+  custom_op registration.
 - ``validation.py``: Pure-Python metadata, budget, route, coarse, and block-length validation.
 - ``contracts.py``: Pure-CPU (runtime ``torch``-free) plans, stage vocabulary, and protocols.
 - ``dispatch.py``: Host orchestration, quantized-operand dispatch, and lazy vendor backend doors.
@@ -18,10 +19,11 @@ Module map:
 from __future__ import annotations
 
 from .contracts import SparseRouting
-from .ops import SparsePiperAttention, sparse_piper_coarse_residual
+from .ops import SparsePiperConfig, sparse_piper_attention, sparse_piper_coarse_residual
 
 __all__ = [
-    "SparsePiperAttention",
+    "SparsePiperConfig",
     "SparseRouting",
+    "sparse_piper_attention",
     "sparse_piper_coarse_residual",
 ]

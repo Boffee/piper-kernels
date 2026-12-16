@@ -327,7 +327,7 @@ def validate_attention_inputs(
     block_lengths: torch.Tensor | None,
     sinks: torch.Tensor | None = None,
 ) -> float:
-    """Validate public ``SparsePiperAttention.forward`` tensors and scalar parameters."""
+    """Validate public ``sparse_piper_attention`` tensors and scalar parameters."""
     tensors = (query, key, value)
     if any(tensor.ndim != 4 for tensor in tensors):
         raise ValueError("sparse Piper Q/K/V must use [batch,sequence,heads,features]")

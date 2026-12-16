@@ -12,7 +12,7 @@ from _accelerators import (
 )
 from torch.utils._python_dispatch import TorchDispatchMode
 
-from piper_kernels.attention import SparsePiperAttention
+from piper_kernels.attention import SparsePiperConfig
 from piper_kernels.attention._projected.convrot.int8_sparse_piper import ops as output_fusion
 
 from .test_attention import (
@@ -79,7 +79,7 @@ def _arguments(
 ) -> tuple[tuple[object, ...], tuple[object, ...], torch.Tensor]:
     operands = _operands(batch=batch, sequence_length=sequence_length)
     prepared_query, prepared_key, prepared_value = _prepare(operands, block_lengths=block_lengths)
-    attention = SparsePiperAttention((0.5, 1.0))
+    attention = SparsePiperConfig((0.5, 1.0))
     sparse_key_blocks = max(1, sequence_length // 64)
     weight, scale, projected_bias = _projection(bias=bias, bias_dtype=bias_dtype)
     query_prefix = (
@@ -158,7 +158,7 @@ def _padded_arguments(
     )
     coarse_scale = 0.125 if coarse else None
     coarse_key_blocks = sequence_length // 64 if coarse else None
-    attention = SparsePiperAttention((0.5, 1.0))
+    attention = SparsePiperConfig((0.5, 1.0))
     prepared_query = attention_arguments[:3]
     prepared_key = attention_arguments[3:9]
     prepared_value = attention_arguments[9:12]
@@ -257,7 +257,7 @@ def test_projected_query_attention_output_matches_multiple_materialized_q_window
     sequence_length = 193
     operands = _operands(batch=1, sequence_length=sequence_length)
     prepared_query, prepared_key, prepared_value = _prepare(operands)
-    attention = SparsePiperAttention((0.5, 1.0))
+    attention = SparsePiperConfig((0.5, 1.0))
     sparse_key_blocks = sequence_length // 64
     weight, scale, bias = _projection(bias=True)
     attention_tail = (
@@ -407,7 +407,7 @@ def test_projected_query_attention_output_projects_a_bounded_coarse_gate(
         attention_arguments[:3],  # type: ignore[arg-type]
         attention_arguments[3:9],  # type: ignore[arg-type]
         attention_arguments[9:12],  # type: ignore[arg-type]
-        SparsePiperAttention((0.5, 1.0)),
+        SparsePiperConfig((0.5, 1.0)),
         logical_sequence_length=sequence_length,
         sparse_key_blocks=max(1, sequence_length // 64),
         coarse_gate=coarse_gate,
@@ -517,7 +517,7 @@ def _meta_projected_query_arguments(
         torch.empty((2, kv_heads, 128, 192), dtype=torch.int8, **meta),
         torch.empty((2, kv_heads, 3, 1), dtype=torch.float32, **meta),
         torch.empty((2, kv_heads, 3, 128), dtype=torch.bfloat16, **meta),
-        SparsePiperAttention((0.5,) * q_heads)._ratio_profile,
+        SparsePiperConfig((0.5,) * q_heads)._ratio_profile,
         2,
         logical_sequence_length,
         0,
@@ -628,7 +628,7 @@ def test_projected_query_attention_output_gqa_parity_and_opcheck(
         base_ops.sin,
     )
     prepared_query, prepared_key, prepared_value = _prepare(gqa_ops)
-    attention = SparsePiperAttention((0.5, 1.0, 0.5, 1.0))
+    attention = SparsePiperConfig((0.5, 1.0, 0.5, 1.0))
     sparse_key_blocks = sequence_length // 64
     q_width = q_heads * _HEAD_DIM
     group_size = 256
@@ -790,7 +790,7 @@ def test_projected_query_attention_output_gqa_validation_rejects_mismatches() ->
             _HEAD_DIM**-0.5,
             *prepared_key,
             *prepared_value,
-            SparsePiperAttention((0.5, 1.0))._ratio_profile,
+            SparsePiperConfig((0.5, 1.0))._ratio_profile,
             2,
             sequence_length,
             0,
@@ -815,7 +815,7 @@ def test_projected_query_attention_output_gqa_validation_rejects_mismatches() ->
             _HEAD_DIM**-0.5,
             *prepared_key,
             *prepared_value,
-            SparsePiperAttention((0.5, 1.0))._ratio_profile,
+            SparsePiperConfig((0.5, 1.0))._ratio_profile,
             2,
             sequence_length,
             0,
@@ -848,7 +848,7 @@ def test_projected_query_attention_output_gqa_validation_rejects_mismatches() ->
             _HEAD_DIM**-0.5,
             *prepared_key,
             *prepared_value,
-            SparsePiperAttention((0.5, 1.0))._ratio_profile,
+            SparsePiperConfig((0.5, 1.0))._ratio_profile,
             2,
             sequence_length,
             0,
@@ -878,7 +878,7 @@ def test_projected_query_attention_output_gqa_validation_rejects_mismatches() ->
             _HEAD_DIM**-0.5,
             *prepared_key,
             *prepared_value,
-            SparsePiperAttention((0.5, 1.0, 0.5, 1.0))._ratio_profile,
+            SparsePiperConfig((0.5, 1.0, 0.5, 1.0))._ratio_profile,
             2,
             sequence_length,
             0,
@@ -931,7 +931,7 @@ def test_residual_add_matches_materialized_projected_query_output(
 ) -> None:
     operands = _operands(batch=1, sequence_length=sequence_length)
     _prepared_query, prepared_key, prepared_value = _prepare(operands)
-    attention = SparsePiperAttention((0.5, 1.0))
+    attention = SparsePiperConfig((0.5, 1.0))
     weight, scale, bias = _projection(bias=True)
     attention_operands = (
         operands.input_qdata,
@@ -1010,7 +1010,7 @@ def _fake_arguments(base: torch.Tensor) -> tuple[object, ...]:
         torch.empty((2, 3, 128, 192), dtype=torch.int8, **meta),
         torch.empty((2, 3, 3, 1), dtype=torch.float32, **meta),
         torch.empty((2, 3, 3, 128), dtype=torch.bfloat16, **meta),
-        SparsePiperAttention((0.5, 1.0, 0.75))._ratio_profile,
+        SparsePiperConfig((0.5, 1.0, 0.75))._ratio_profile,
         2,
         132,
         0,
@@ -1049,7 +1049,7 @@ def _fake_slice_arguments(profile_heads: int) -> tuple[object, ...]:
     """The padded fake arguments with a profile of ``profile_heads`` 50% heads."""
     base = torch.empty((2, 192, _OUTPUT_FEATURES), device="meta", dtype=torch.bfloat16)
     arguments = list(_fake_arguments(base))
-    arguments[22] = SparsePiperAttention((0.5,) * profile_heads)._ratio_profile
+    arguments[22] = SparsePiperConfig((0.5,) * profile_heads)._ratio_profile
     return tuple(arguments)
 
 

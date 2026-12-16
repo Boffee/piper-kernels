@@ -11,7 +11,7 @@ from _accelerators import sparse_piper_native_available as projection_available
 from lib.sparse_piper import reference_value_storage
 from torch.nn import functional as F  # noqa: N812
 
-from piper_kernels.attention import SparsePiperAttention
+from piper_kernels.attention import SparsePiperConfig, sparse_piper_attention
 from piper_kernels.attention._kernels.sparse_piper.layout import ValueFormat
 from piper_kernels.attention._projected.convrot.int8_sparse_piper import dispatch, ops
 from piper_kernels.attention._sparse_piper import dispatch as sparse_dispatch
@@ -159,7 +159,7 @@ def _run_sparse_piper_attention_from_quantized(  # noqa: PLR0913
     prepared_query: _QuantizedQueryOperands,
     prepared_key: _QuantizedKeyOperands,
     prepared_value: _QuantizedValueOperands,
-    attention: SparsePiperAttention,
+    attention: SparsePiperConfig,
     *,
     logical_sequence_length: int,
     sparse_key_blocks: int,
@@ -251,7 +251,7 @@ def _materialize_value(operands: _Operands) -> torch.Tensor:
 def test_quantized_sparse_piper_writes_engine_layout() -> None:
     operands = _operands()
     query, key, value = _prepare(operands)
-    attention = SparsePiperAttention((0.5, 1.0))
+    attention = SparsePiperConfig((0.5, 1.0))
 
     with torch.no_grad():
         output = _run_sparse_piper_attention_from_quantized(
@@ -287,13 +287,14 @@ def test_quantized_sparse_piper_matches_the_materialized_path() -> None:
         operands.key_norm,
     )
     materialized_value = _materialize_value(operands)
-    attention = SparsePiperAttention((1.0, 1.0))
+    attention = SparsePiperConfig((1.0, 1.0))
 
     with torch.no_grad():
-        expected = attention(
+        expected = sparse_piper_attention(
             materialized_query,
             materialized_key,
             materialized_value,
+            attention,
             sparse_key_blocks=_SPARSE_KEY_BLOCKS,
         )
         actual = _run_sparse_piper_attention_from_quantized(
@@ -351,12 +352,13 @@ def test_ragged_fused_projection_matches_materialized_attention(
     materialized_value = _materialize_value(operands)
 
     sparse_key_blocks = sequence_length // 64
-    attention = SparsePiperAttention((1.0, 1.0))
+    attention = SparsePiperConfig((1.0, 1.0))
     with torch.no_grad():
-        expected = attention(
+        expected = sparse_piper_attention(
             materialized_query,
             materialized_key,
             materialized_value,
+            attention,
             sparse_key_blocks=sparse_key_blocks,
         )
         actual = _run_sparse_piper_attention_from_quantized(

@@ -21,6 +21,12 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels.attention` (**breaking pre-1.0**): replaced the `SparsePiperAttention`
+  `torch.nn.Module` wrapper with the functional `sparse_piper_attention(query, key, value, config, ...)`
+  operator paired with the immutable `SparsePiperConfig(head_keep_ratios, *, routing="minmax")`
+  value object (and updated `projected_attention(..., sparse=...)` to accept `SparsePiperConfig`),
+  preserving single-graph `torch.compile(fullgraph=True, dynamic=True)` reuse across layers with
+  different per-head keep ratios while allowing inline keep ratios for eager calls.
 - `piper_kernels.attention` (**breaking pre-1.0**, #752): rewrote dense `piper_attention` and
   dense ConvRot INT8 `projected_attention` across NVIDIA (`sm80`–`sm121`) and AMD RDNA4
   (`gfx1200`/`gfx1201`) to add first-class `head_dim=256` support alongside `64`/`128`, unify

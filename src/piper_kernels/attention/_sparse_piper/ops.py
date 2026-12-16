@@ -32,13 +32,19 @@ from .validation import (
 _COARSE_ONLY_RATIO_PROFILE = _SparsePiperRatioProfile(())
 
 
-class SparsePiperAttention(torch.nn.Module):
-    """Sparse attention with an immutable per-query-head ratio profile.
+class SparsePiperConfig:
+    """Immutable per-head keep-ratio and routing configuration for sparse Piper Attention.
 
-    Replacing this module with another profile of the same head count and routing
-    policy reuses compiled graphs, including compatible projection/output fusions.
-    Ratios are runtime operator inputs; other shape and model guards still apply.
+    Construct once outside compiled regions and pass to :func:`sparse_piper_attention`
+    or :func:`projected_attention` so layers with different per-head keep ratios reuse
+    a single ``torch.compile`` graph (guarded only on head count, scalar/zero mode,
+    and routing policy).
     """
+
+    __slots__ = ("_ratio_profile", "_routing")
+
+    _ratio_profile: _SparsePiperRatioProfile
+    _routing: SparseRouting
 
     def __init__(
         self,
@@ -46,9 +52,38 @@ class SparsePiperAttention(torch.nn.Module):
         *,
         routing: SparseRouting = "minmax",
     ) -> None:
-        super().__init__()
-        self._ratio_profile = _normalize_ratio_profile(head_keep_ratios)
-        self._routing_mode = routing_mode_from_name(routing)
+        ratio_profile = _normalize_ratio_profile(head_keep_ratios)
+        routing_mode = routing_mode_from_name(routing)
+        object.__setattr__(self, "_ratio_profile", ratio_profile)
+        object.__setattr__(self, "_routing", ROUTING_NAME_BY_MODE[routing_mode])
+
+    def __setattr__(self, name: str, value: object) -> None:
+        raise AttributeError("SparsePiperConfig is immutable")
+
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError("SparsePiperConfig is immutable")
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, SparsePiperConfig):
+            return NotImplemented
+        return (
+            self._ratio_profile.units == other._ratio_profile.units
+            and self._ratio_profile.is_scalar == other._ratio_profile.is_scalar
+            and self._routing == other._routing
+        )
+
+    def __hash__(self) -> int:
+        return hash((self._ratio_profile.units, self._ratio_profile.is_scalar, self._routing))
+
+    def __repr__(self) -> str:
+        ratios: float | tuple[float, ...] = (
+            self.head_keep_ratios[0] if self._ratio_profile.is_scalar else self.head_keep_ratios
+        )
+        return f"SparsePiperConfig({ratios!r}, routing={self._routing!r})"
+
+    @property
+    def _routing_mode(self) -> int:
+        return routing_mode_from_name(self._routing)
 
     @property
     def head_keep_ratios(self) -> tuple[float, ...]:
@@ -57,8 +92,8 @@ class SparsePiperAttention(torch.nn.Module):
 
     @property
     def routing(self) -> SparseRouting:
-        """Return the block-routing policy selected for this module."""
-        return ROUTING_NAME_BY_MODE[self._routing_mode]
+        """Return the block-routing policy selected for this configuration."""
+        return self._routing
 
     def resolve_head_keep_blocks(
         self,
@@ -76,8 +111,8 @@ class SparsePiperAttention(torch.nn.Module):
         for a 1-tuple).
 
         Call this host-only configuration query outside compiled forward calls,
-        using the current module and a concrete sparse prefix size. It allocates
-        no tensors and accesses no device state.
+        using the current configuration and a concrete sparse prefix size. It
+        allocates no tensors and accesses no device state.
         """
         if num_heads is not None:
             if isinstance(num_heads, bool) or not isinstance(num_heads, int):
@@ -89,85 +124,103 @@ class SparsePiperAttention(torch.nn.Module):
             units = self._ratio_profile.units
         return _resolve_head_keep_blocks(units, sparse_key_blocks)
 
-    def forward(
-        self,
-        query: torch.Tensor,
-        key: torch.Tensor,
-        value: torch.Tensor,
-        *,
-        sparse_key_blocks: int,
-        sparse_query_blocks: int | None = None,
-        scale: float | None = None,
-        block_lengths: torch.Tensor | None = None,
-        force_block_indices: torch.Tensor | None = None,
-        force_block_counts: torch.Tensor | None = None,
-        sinks: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        """Route leading query blocks over a sparse K64 prefix and dense suffix.
 
-        Without ``block_lengths``, Q/K/V use compact FP16, BF16, or FP32
-        ``[batch, sequence, heads, head_dim]`` storage (matching
-        :func:`piper_attention`) and output is returned as contiguous
-        ``[batch, sequence, heads, head_dim]``.
-        Supplying one valid-prefix length per physical K64 block selects
-        internally padded storage and returns that same physical layout; padded
-        query outputs are unspecified.
-        ``sparse_query_blocks`` optionally limits routing to the leading query
-        blocks; all later query blocks attend every key block densely. Query heads
-        may be an integer multiple of the shared K/V head count. Keep ratios and
-        routes belong to query heads; K/V preparation and storage remain shared.
+def sparse_piper_attention(  # noqa: PLR0913 - public sparse attention entry point
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    config: SparsePiperConfig | float | Sequence[float] | torch.Tensor,
+    *,
+    sparse_key_blocks: int,
+    sparse_query_blocks: int | None = None,
+    routing: SparseRouting | None = None,
+    scale: float | None = None,
+    block_lengths: torch.Tensor | None = None,
+    force_block_indices: torch.Tensor | None = None,
+    force_block_counts: torch.Tensor | None = None,
+    sinks: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Route leading query blocks over a sparse K64 prefix and dense suffix.
 
-        Experimental fixed-budget forced routing takes contiguous device INT32
-        ``force_block_indices[query_blocks, capacity]`` and
-        ``force_block_counts[query_blocks]``. Each row's active prefix is shared
-        across batches and heads. Counts must lie in [0, capacity]; active block
-        indices must be unique and in [0, sparse_key_blocks). The active count
-        must fit every head's budget from ``resolve_head_keep_blocks``. These
-        value requirements are caller preconditions, not runtime tensor-content
-        checks. Forced blocks consume the existing budget; the remainder is
-        selected by score. Index/count contents may change at fixed shapes without
-        recompiling. Compatible projection/output fusions preserve these runtime
-        inputs, including chunked query execution and the independent coarse
-        residual. Optional ``sinks`` (strided 1-D FP16/BF16/FP32 ``[heads]``)
-        folds natural-log attention sinks into the final FP32 epilogue before any
-        optional coarse residual.
-        """
-        converted_scale = validate_attention_inputs(
-            query,
-            key,
-            value,
-            self._ratio_profile,
-            sparse_key_blocks=sparse_key_blocks,
-            sparse_query_blocks=sparse_query_blocks,
-            scale=scale,
-            block_lengths=block_lengths,
-            sinks=sinks,
-        )
-        validate_force_blocks(
-            force_block_indices,
-            force_block_counts,
-            query_blocks=(query.shape[1] + _BLOCK_ROWS - 1) // _BLOCK_ROWS,
-            device=query.device,
-            batch=query.shape[0],
-            heads=query.shape[2],
-            allow_per_query_routes=self._ratio_profile.is_zero,
-            required=self._ratio_profile.is_zero,
-        )
-        return _sparse_piper_attention_op(
-            query,
-            key,
-            value,
-            self._ratio_profile,
-            sparse_key_blocks,
-            converted_scale,
-            self._routing_mode,
-            block_lengths,
-            sparse_query_blocks,
-            force_block_indices,
-            force_block_counts,
-            False,
-            sinks,
-        )
+    ``config`` may be a pre-built :class:`SparsePiperConfig` (required under
+    ``torch.compile`` so layers with different keep ratios share one graph) or
+    inline ``head_keep_ratios`` (a scalar float, sequence, or 1-D float tensor,
+    with optional ``routing`` defaulting to ``"minmax"``) for eager calls.
+
+    Without ``block_lengths``, Q/K/V use compact FP16, BF16, or FP32
+    ``[batch, sequence, heads, head_dim]`` storage (matching
+    :func:`piper_attention`) and output is returned as contiguous
+    ``[batch, sequence, heads, head_dim]``.
+    Supplying one valid-prefix length per physical K64 block selects
+    internally padded storage and returns that same physical layout; padded
+    query outputs are unspecified.
+    ``sparse_query_blocks`` optionally limits routing to the leading query
+    blocks; all later query blocks attend every key block densely. Query heads
+    may be an integer multiple of the shared K/V head count. Keep ratios and
+    routes belong to query heads; K/V preparation and storage remain shared.
+
+    Experimental fixed-budget forced routing takes contiguous device INT32
+    ``force_block_indices[query_blocks, capacity]`` and
+    ``force_block_counts[query_blocks]``. Each row's active prefix is shared
+    across batches and heads. Counts must lie in [0, capacity]; active block
+    indices must be unique and in [0, sparse_key_blocks). The active count
+    must fit every head's budget from ``config.resolve_head_keep_blocks``.
+    These value requirements are caller preconditions, not runtime
+    tensor-content checks. Forced blocks consume the existing budget; the
+    remainder is selected by score. Index/count contents may change at fixed
+    shapes without recompiling. Compatible projection/output fusions preserve
+    these runtime inputs, including chunked query execution and the
+    independent coarse residual. Optional ``sinks`` (strided 1-D
+    FP16/BF16/FP32 ``[heads]``) folds natural-log attention sinks into the
+    final FP32 epilogue before any optional coarse residual.
+    """
+    if isinstance(config, SparsePiperConfig):
+        if routing is not None:
+            raise ValueError("pass routing inside SparsePiperConfig, not alongside config")
+        resolved = config
+    else:
+        if torch.compiler.is_compiling():
+            raise ValueError(
+                "sparse_piper_attention requires a pre-constructed SparsePiperConfig "
+                "inside torch.compile"
+            )
+        resolved = SparsePiperConfig(config, routing="minmax" if routing is None else routing)
+    converted_scale = validate_attention_inputs(
+        query,
+        key,
+        value,
+        resolved._ratio_profile,
+        sparse_key_blocks=sparse_key_blocks,
+        sparse_query_blocks=sparse_query_blocks,
+        scale=scale,
+        block_lengths=block_lengths,
+        sinks=sinks,
+    )
+    validate_force_blocks(
+        force_block_indices,
+        force_block_counts,
+        query_blocks=(query.shape[1] + _BLOCK_ROWS - 1) // _BLOCK_ROWS,
+        device=query.device,
+        batch=query.shape[0],
+        heads=query.shape[2],
+        allow_per_query_routes=resolved._ratio_profile.is_zero,
+        required=resolved._ratio_profile.is_zero,
+    )
+    return _sparse_piper_attention_op(
+        query,
+        key,
+        value,
+        resolved._ratio_profile,
+        sparse_key_blocks,
+        converted_scale,
+        resolved._routing_mode,
+        block_lengths,
+        sparse_query_blocks,
+        force_block_indices,
+        force_block_counts,
+        False,
+        sinks,
+    )
 
 
 def sparse_piper_coarse_residual(
@@ -184,7 +237,7 @@ def sparse_piper_coarse_residual(
     """Return a gated coarse branch using the selected block-summary policy.
 
     All tensors use ``[batch,sequence,heads,features]`` (matching
-    :class:`SparsePiperAttention` and :func:`piper_attention`). Query heads may be
+    :func:`sparse_piper_attention` and :func:`piper_attention`). Query heads may be
     an integer multiple of the shared K/V head count (grouped-query attention);
     ``coarse_gate`` must match ``query``'s shape. Compact storage may end in one
     partial block. With ``block_lengths``, storage instead holds complete
@@ -324,6 +377,7 @@ def _sparse_piper_attention_op_fake(
 
 
 __all__ = [
-    "SparsePiperAttention",
+    "SparsePiperConfig",
+    "sparse_piper_attention",
     "sparse_piper_coarse_residual",
 ]
