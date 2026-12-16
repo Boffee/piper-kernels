@@ -74,7 +74,7 @@ def test_amd_production_schedule_parity(
     head_dim: int,
     window_mode: WindowMode,
 ) -> None:
-    """Verify JSON-backed AMD schedules match the RDNA4 peeled-boundary & CU-mode policy."""
+    """Verify JSON-backed AMD schedules match the zero-spill RDNA4 WGP-mode policy."""
     monkeypatch.setattr(sys, "platform", "linux")
     target = AcceleratorTarget("hip", arch)
     plan = amd_backend.BACKEND.plan_attention(
@@ -86,8 +86,7 @@ def test_amd_production_schedule_parity(
     assert plan.supports_quantized_query is True
     assert plan.execution_plan is None
     assert plan.output_ctas_per_sm == 0
-    assert plan.peel_boundary is (window_mode != "windowed")
-    assert plan.wgp_mode is False
+    assert plan.wgp_mode is (head_dim == 256 or window_mode == "windowed")
 
 
 def test_nvidia_validate_tuning_rejects_invalid_tables() -> None:
@@ -123,32 +122,20 @@ def test_nvidia_validate_tuning_rejects_invalid_tables() -> None:
 
 
 def test_amd_validate_tuning_rejects_invalid_tables() -> None:
-    """Verify AMD tuning validator catches illegal windowed peel_boundary and missing rules."""
+    """Verify AMD tuning validator catches invalid wgp_mode and missing rules."""
     gfx1201 = amd_tuning.ARCH_TUNINGS["gfx1201"]
 
-    bad_windowed = amd_tuning.AmdAttentionRule(
+    bad_wgp = amd_tuning.AmdAttentionRule(
         head_dim=128,
-        window_mode="windowed",
-        cfg=amd_tuning.AmdAttentionConfig(peel_boundary=True, wgp_mode=True),
+        window_mode="causal",
+        cfg=amd_tuning.AmdAttentionConfig(wgp_mode=1),  # type: ignore[arg-type]
     )
-    bad_windowed_tbl = replace(
+    bad_wgp_tbl = replace(
         gfx1201,
-        attention=replace(gfx1201.attention, rules=(bad_windowed, *gfx1201.attention.rules)),
+        attention=replace(gfx1201.attention, rules=(bad_wgp, *gfx1201.attention.rules)),
     )
-    with pytest.raises(ValueError, match="peel_boundary=True"):
-        amd_tuning.validate_tuning(bad_windowed_tbl, arch="gfx1201")
-
-    bad_catchall = amd_tuning.AmdAttentionRule(
-        head_dim=128,
-        window_mode=None,
-        cfg=amd_tuning.AmdAttentionConfig(peel_boundary=True, wgp_mode=True),
-    )
-    bad_catchall_tbl = replace(
-        gfx1201,
-        attention=replace(gfx1201.attention, rules=(bad_catchall, *gfx1201.attention.rules)),
-    )
-    with pytest.raises(ValueError, match="peel_boundary=True"):
-        amd_tuning.validate_tuning(bad_catchall_tbl, arch="gfx1201")
+    with pytest.raises(ValueError, match="wgp_mode must be bool"):
+        amd_tuning.validate_tuning(bad_wgp_tbl, arch="gfx1201")
 
     only_d64 = tuple(r for r in gfx1201.attention.rules if r.head_dim == 64)
     only_d64_tbl = replace(gfx1201, attention=replace(gfx1201.attention, rules=only_d64))
@@ -177,11 +164,11 @@ def test_pinned_backend_overrides_are_respected() -> None:
             rules=(
                 amd_tuning.AmdAttentionRule(
                     head_dim=64,
-                    cfg=amd_tuning.AmdAttentionConfig(peel_boundary=False, wgp_mode=False),
+                    cfg=amd_tuning.AmdAttentionConfig(wgp_mode=False),
                 ),
                 amd_tuning.AmdAttentionRule(
                     head_dim=128,
-                    cfg=amd_tuning.AmdAttentionConfig(peel_boundary=False, wgp_mode=False),
+                    cfg=amd_tuning.AmdAttentionConfig(wgp_mode=False),
                 ),
             )
         ),
@@ -191,7 +178,6 @@ def test_pinned_backend_overrides_are_respected() -> None:
         AcceleratorTarget("hip", "gfx1201"),
         PiperAttentionInputs(head_dim=128, window_mode="causal"),
     )
-    assert amd_plan.peel_boundary is False
     assert amd_plan.wgp_mode is False
 
 

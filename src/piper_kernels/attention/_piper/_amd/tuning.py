@@ -24,7 +24,6 @@ VENDOR_STAGES: frozenset[str] = frozenset()
 class AmdAttentionConfig:
     """Leaf AMD RDNA4 dense Piper Gluon launch choices for one workload regime."""
 
-    peel_boundary: bool = False
     wgp_mode: bool = True
 
 
@@ -81,19 +80,11 @@ def match_attention_rule(
 def validate_attention_config(
     cfg: AmdAttentionConfig,
     *,
-    window_mode: str | None = None,
     label: str = "amd",
 ) -> None:
-    """Validate peeled-boundary and WGP-mode invariants for one config."""
-    if type(cfg.peel_boundary) is not bool:
-        raise ValueError(f"{label}: peel_boundary must be bool, got {cfg.peel_boundary!r}")
+    """Validate WGP-mode launch invariants for one config."""
     if type(cfg.wgp_mode) is not bool:
         raise ValueError(f"{label}: wgp_mode must be bool, got {cfg.wgp_mode!r}")
-    if cfg.peel_boundary and window_mode not in ("none", "causal"):
-        raise ValueError(
-            f"{label}: peel_boundary=True requires window_mode 'none' or 'causal' "
-            f"(got window_mode={window_mode!r})"
-        )
 
 
 def validate_tuning(arch_tuning: AmdArchTuning, *, arch: str | None = None) -> None:
@@ -106,15 +97,10 @@ def validate_tuning(arch_tuning: AmdArchTuning, *, arch: str | None = None) -> N
         rule_label = f"{label}.attention.rules[{idx}]"
         validate_head_dim(rule.head_dim, label=rule_label)
         validate_window_mode(rule.window_mode, label=rule_label)
-        validate_attention_config(rule.cfg, window_mode=rule.window_mode, label=rule_label)
+        validate_attention_config(rule.cfg, label=rule_label)
     for head_dim in HEAD_DIM_VALUES:
         for window_mode in WINDOW_MODES:
-            cfg = match_attention_rule(attn, head_dim=head_dim, window_mode=window_mode)
-            if window_mode == "windowed" and cfg.peel_boundary:
-                raise ValueError(
-                    f"{label}: matched peel_boundary=True for window_mode='windowed' "
-                    f"at head_dim={head_dim}"
-                )
+            match_attention_rule(attn, head_dim=head_dim, window_mode=window_mode)
 
 
 ARCH_TUNINGS: Mapping[str, AmdArchTuning] = load_arch_tunings(TUNING_DATA_PATH, AmdArchTuning)

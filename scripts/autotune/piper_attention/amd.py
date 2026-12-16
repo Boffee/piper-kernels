@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Callable
 
 import torch
@@ -40,10 +41,7 @@ AMD_ATTENTION_SHAPES: tuple[AmdAttentionShape, ...] = tuple(
 AMD_ATTENTION_SPACE = (
     CandidateFamily(
         amd_tuning.AmdAttentionConfig,
-        axes={
-            "peel_boundary": (False, True),
-            "wgp_mode": (True, False),
-        },
+        axes={"wgp_mode": (True, False)},
     ),
 )
 
@@ -55,18 +53,15 @@ def build_amd_attention_rules(
     winners = {res.shape: res.winner for res in report.results}
     rules: list[amd_tuning.AmdAttentionRule] = []
     for head_dim in HEAD_DIM_VALUES:
-        windowed_cfg = winners[(head_dim, "windowed")]
-        for wm in ("none", "causal"):
-            wm_cfg = winners[(head_dim, wm)]
-            if wm_cfg != windowed_cfg:
+        wm_winners = [(wm, winners[(head_dim, wm)]) for wm in WINDOW_MODES]
+        counts = Counter(cfg for _, cfg in wm_winners)
+        default_cfg = max((cfg for _, cfg in wm_winners), key=lambda c: counts[c])
+        for wm, cfg in wm_winners:
+            if cfg != default_cfg:
                 rules.append(
-                    amd_tuning.AmdAttentionRule(
-                        head_dim=head_dim,
-                        window_mode=wm,
-                        cfg=wm_cfg,
-                    )
+                    amd_tuning.AmdAttentionRule(head_dim=head_dim, window_mode=wm, cfg=cfg)
                 )
-        rules.append(amd_tuning.AmdAttentionRule(head_dim=head_dim, cfg=windowed_cfg))
+        rules.append(amd_tuning.AmdAttentionRule(head_dim=head_dim, cfg=default_cfg))
     return tuple(rules)
 
 
@@ -99,10 +94,7 @@ def _prepare_amd_attention(
         if shape not in spill_cache:
             spill_cache[shape] = _prepare_amd_operands(get_fixture(shape[0], shape[1]))
         ctx, pq = spill_cache[shape]
-        launch = amd_launch.AmdAttentionLaunch(
-            peel_boundary=cfg.peel_boundary,
-            wgp_mode=cfg.wgp_mode,
-        )
+        launch = amd_launch.AmdAttentionLaunch(wgp_mode=cfg.wgp_mode)
         return lambda out, lse: amd_launch.launch_attention_into(
             ctx, pq, out, lse=lse, launch=launch
         )
@@ -115,10 +107,7 @@ def _prepare_amd_attention(
         ctx, pq = _prepare_amd_operands(fix)
 
         def _run(cfg: amd_tuning.AmdAttentionConfig) -> torch.Tensor:
-            launch = amd_launch.AmdAttentionLaunch(
-                peel_boundary=cfg.peel_boundary,
-                wgp_mode=cfg.wgp_mode,
-            )
+            launch = amd_launch.AmdAttentionLaunch(wgp_mode=cfg.wgp_mode)
             return amd_launch.launch_attention_into(ctx, pq, output, launch=launch)
 
         return _run
@@ -138,7 +127,7 @@ ATTENTION = register_stage(
         stage_id="piper_attention.attention",
         backends=("hip",),
         description=(
-            "Tune AMD RDNA4 dense Piper Attention (peel_boundary, wgp_mode) rules across "
+            "Tune AMD RDNA4 dense Piper Attention wgp_mode rules across "
             "head_dim 64/128/256 and all window modes with AMDGPU VGPR+SGPR spill verification."
         ),
         tuning=amd_tuning,

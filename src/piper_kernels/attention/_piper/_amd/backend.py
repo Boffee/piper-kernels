@@ -53,10 +53,7 @@ class AmdBackend:
             head_dim=inputs.head_dim,
             window_mode=inputs.window_mode,
         )
-        return AmdAttentionLaunch(
-            peel_boundary=cfg.peel_boundary,
-            wgp_mode=cfg.wgp_mode,
-        )
+        return AmdAttentionLaunch(wgp_mode=cfg.wgp_mode)
 
     def plan_attention(
         self,
@@ -73,7 +70,6 @@ class AmdBackend:
             execution_plan=None,
             output_ctas_per_sm=0,
             run_attention=partial(run_attention, launch=launch),
-            peel_boundary=launch.peel_boundary,
             wgp_mode=launch.wgp_mode,
         )
 
@@ -92,7 +88,6 @@ class AmdBackend:
         return replace(
             context,
             execution_plan=None,
-            peel_boundary=launch.peel_boundary,
             wgp_mode=launch.wgp_mode,
         )
 

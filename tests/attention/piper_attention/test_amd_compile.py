@@ -7,10 +7,8 @@ from _compile_resources import REQUIRES_LINUX_HIP, assert_amdgcn_clean, hip_targ
 from triton.experimental.gluon._runtime import GluonASTSource
 
 from piper_kernels._triton import amd_compiler_workarounds
-from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention._piper._amd import kernels as amd_kernels
 from piper_kernels.attention._piper._amd import launch as amd_launch
-from piper_kernels.attention._piper._amd import tuning as amd_tuning
 
 pytestmark = REQUIRES_LINUX_HIP
 
@@ -31,13 +29,6 @@ def _compile_dense_kernel(
     llvm_fn_attrs=amd_launch.LLVM_FN_ATTRS,
 ):
     resolved_mode = ("causal" if causal else "none") if window_mode is None else window_mode
-    arch = amd_tuning.resolve_arch_tuning(AcceleratorTarget("hip", architecture))
-    assert arch is not None
-    cfg = amd_tuning.match_attention_rule(
-        arch.attention,
-        head_dim=head_dim,
-        window_mode=resolved_mode,
-    )
     constants = {
         "query_heads_per_kv_head": 3,
         "head_dim": head_dim,
@@ -46,7 +37,6 @@ def _compile_dense_kernel(
         "wide_context_offsets": wide,
         "store_lse": store_lse,
         "has_sink": has_sink,
-        "peel_boundary": cfg.peel_boundary,
         "aligned_output": aligned_output,
     }
     if not store_lse:

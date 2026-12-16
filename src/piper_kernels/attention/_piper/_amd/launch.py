@@ -89,7 +89,6 @@ _VALUE_DIV16_STRIDES = frozenset(
 class AmdAttentionLaunch:
     """Resolved AMD RDNA4 dense Piper Gluon launch parameters."""
 
-    peel_boundary: bool = False
     wgp_mode: bool = True
 
 
@@ -172,7 +171,6 @@ def prepare_context(
         is_causal=is_causal,
         window_left=eff_left,
         window_right=eff_right,
-        peel_boundary=None if launch is None else launch.peel_boundary,
         wgp_mode=True if launch is None else launch.wgp_mode,
     )
 
@@ -245,16 +243,7 @@ def _launch_window_into(
     eff_left, eff_right, window_mode = normalize_window_bounds(
         context.is_causal, context.window_left, context.window_right
     )
-    if launch is not None:
-        peel_boundary = launch.peel_boundary
-        wgp_mode = launch.wgp_mode
-    else:
-        peel_boundary = (
-            context.peel_boundary
-            if context.peel_boundary is not None
-            else (head_dim >= 128 and window_mode != "windowed")
-        )
-        wgp_mode = context.wgp_mode
+    wgp_mode = context.wgp_mode if launch is None else launch.wgp_mode
     aligned_output = (
         output.stride(3) == 1
         and (output.shape[0] == 1 or output.stride(0) % 8 == 0)
@@ -299,7 +288,6 @@ def _launch_window_into(
             sinks_ptr=sinks,
             stride_s=0 if sinks is None else sinks.stride(0),
             has_sink=sinks is not None,
-            peel_boundary=peel_boundary,
             aligned_output=aligned_output,
             num_warps=4,
             num_stages=1,

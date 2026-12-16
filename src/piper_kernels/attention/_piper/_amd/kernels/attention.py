@@ -9,11 +9,12 @@ Architecture and codegen behavior:
 - QK uses `int8_wmma(..., biased_init=True)` + VOPD de-bias for D=64/128 (exact within
   the `0x3e22f983` FP32 binade) and `biased_init=False` + int32->f32 for D=256 (where max
   dot sum +/-4.13M exceeds the biased binade).
-- Q stays in registers for D<=128 and streams through L1 cache for D=256 to avoid spills
-  and preserve high wave occupancy.
+- Q stays in registers across D=64/128/256 for standard 32-bit offsets and streams through
+  L1 cache only for wide 64-bit D=256 contexts to avoid spills and preserve wave occupancy.
 - Per-token `key_scale`, `value_scale * 255.0`, and `log2(value_scale)` are staged per
   512-token (8-tile) half-chunk into 8 KB LDS (`smem`), preserving full occupancy across
-  D=64/128/256 with fused `q_scale` VOPD FMAC softmax on interior tiles.
+  D=64/128/256 with peeled interior tiles and fused `q_scale` VOPD FMAC softmax whenever
+  `safe_softmax` is disabled (`window_mode in {"none", "causal"}` without LSE).
 - `gfx1201` has live hardware coverage on RX 9070 XT; `gfx1200` has offline compile
   coverage only.
 """
@@ -97,7 +98,7 @@ def _max8(vals, safe_softmax: gl.constexpr):
 
 @gluon.jit
 def _load_q_regs(q_u64_ptr, q_row_u64, head_dim: gl.constexpr):
-    """Preload Q int8 fragments into VGPRs for D=64 (4 u64) or D=128 (8 u64)."""
+    """Preload Q int8 fragments into VGPRs for D=64 (4 u64), D=128 (8 u64), or D=256 (16 u64)."""
     out = ()
     for kp in gl.static_range(head_dim // 32):
         out += (
@@ -673,14 +674,16 @@ def piper_attention_amd_kernel(
     sinks_ptr=None,
     stride_s=0,
     has_sink: gl.constexpr = False,
-    peel_boundary: gl.constexpr = False,
     aligned_output: gl.constexpr = False,
 ):
     """Fused UINT8-P/INT8-V RDNA4 online attention with per-token Q/K scales and D=64/128/256."""
     is_causal_mode: gl.constexpr = window_mode == "causal"
     is_windowed_mode: gl.constexpr = window_mode == "windowed"
     safe_softmax: gl.constexpr = store_lse or is_windowed_mode
-    q_in_reg: gl.constexpr = head_dim <= 128
+    peel_boundary: gl.constexpr = not safe_softmax
+    q_in_reg: gl.constexpr = (head_dim <= 128) or (
+        (not wide_query_offsets) and (not wide_context_offsets)
+    )
     qk_biased: gl.constexpr = head_dim <= 128
     offset_type: gl.constexpr = gl.int64 if wide_context_offsets else gl.int32
     q_off_type: gl.constexpr = gl.int64 if wide_query_offsets else gl.int32

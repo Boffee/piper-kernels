@@ -91,7 +91,7 @@ def test_piper_attention_spill_probes_wire_targets_and_lse_variants(
 
     h_amd = amd_stages.ATTENTION.prepare(torch.device("cpu"), AcceleratorTarget("hip", "gfx1201"))
     assert h_amd.spills is not None
-    amd_cfg = amd_stages.amd_tuning.AmdAttentionConfig(peel_boundary=True, wgp_mode=True)
+    amd_cfg = amd_stages.amd_tuning.AmdAttentionConfig(wgp_mode=True)
     assert h_amd.spills((128, "causal"), amd_cfg) == 0
     assert probed[-1] == ("None", True, 2)
     assert len(launched_args) == 2
@@ -108,8 +108,8 @@ def test_live_rdna4_autotune_smoke_spills_and_reference_parity() -> None:
     h_attn = amd_stages.ATTENTION.prepare(dev, target)
     assert h_attn.spills is not None
     assert h_attn.check is not None
-    prod_cfg = amd_stages.amd_tuning.AmdAttentionConfig(peel_boundary=True, wgp_mode=False)
-    alt_cfg = amd_stages.amd_tuning.AmdAttentionConfig(peel_boundary=False, wgp_mode=False)
+    prod_cfg = amd_stages.amd_tuning.AmdAttentionConfig(wgp_mode=False)
+    alt_cfg = amd_stages.amd_tuning.AmdAttentionConfig(wgp_mode=True)
     assert h_attn.spills((128, "causal"), prod_cfg) == 0
     assert h_attn.spills((256, "causal"), alt_cfg) == 0
     runners = h_attn.runners((256, "causal"))

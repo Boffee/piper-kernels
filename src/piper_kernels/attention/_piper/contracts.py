@@ -106,8 +106,7 @@ class PreparedContextOperands:
     """Reusable K/V operands shared by NVIDIA and AMD dense Piper backends.
 
     ``execution_plan`` is set for NVIDIA contexts and ``None`` for AMD RDNA4
-    contexts. ``peel_boundary`` and ``wgp_mode`` carry AMD launch choices when
-    set.
+    contexts. ``wgp_mode`` carries the AMD RDNA4 CU/WGP launch choice.
     """
 
     key: torch.Tensor
@@ -121,7 +120,6 @@ class PreparedContextOperands:
     execution_plan: PiperAttentionExecutionPlan | None = None
     window_left: int | None = None
     window_right: int | None = None
-    peel_boundary: bool | None = None
     wgp_mode: bool = True
 
 
@@ -157,7 +155,6 @@ class PiperAttentionPlan:
     run_attention: Callable[
         [PiperAttentionOperands], torch.Tensor | tuple[torch.Tensor, torch.Tensor]
     ]
-    peel_boundary: bool = False
     wgp_mode: bool = True
 
 
