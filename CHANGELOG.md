@@ -5,6 +5,27 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ## [Unreleased]
 
+### Added
+
+- `scripts/autotune`: added read-only L2-flushed single-replay CUDA Graph benchmarking
+  (`bench_cudagraph_cold_ms`, `cold_l2=True` default on `use_cuda_graph` stages, with
+  `cold_l2=False` opt-out for `ColdWeightRing` linear GEMVs and `moe.{trellis_gemv,int8_gemv}`
+  enabled), enabled zero-spill enforcement by default on the CLI (`--allow-spills` opt-out),
+  upgraded `Refine` screening under `coarse_anchor_only` to evaluate seeds and neighbors across
+  all workload runners apples-to-apples, and added recursive `leaf_coverage_summary()` reporting
+  (`writable` / `invariant` / `untuned`) in `--list`.
+
+### Changed
+
+- `piper_kernels` (NVIDIA `sm120` RTX 5090): refreshed `moe.trellis_gemv`, `moe.int8_gemv`, and
+  `trellis_linear.scratch` under the upgraded cold-L2 CUDA Graph + full-runner `Refine` engine
+  (+4–6% on 3 `moe.trellis_gemv` buckets, 0 B spills).
+
+### Fixed
+
+- `scripts/autotune`: added `bs=32` small-batch (`rows=64/128/256`) workloads to
+  `trellis_linear.scratch` so `tma_large_weight_max_small_batch` is exercised during tuning.
+
 ## [0.10.0rc10] - 2026-12-16
 
 Tenth release candidate for `0.10.0` adding fused GDN speculative verify (`update_pending=True`)
