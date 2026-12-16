@@ -82,6 +82,70 @@ def is_capturing() -> bool:
 
 
 @dataclass(frozen=True, slots=True)
+class CapturedKernelAST:
+    """Live Triton/Gluon kernel specialization captured with zero GPU launches."""
+
+    kernel: Any
+    signature: dict[str, Any]
+    constexprs: dict[Any, Any]
+    attrs: dict[Any, Any]
+    target: GPUTarget
+    options: dict[str, Any]
+
+
+def capture_kernel_asts(
+    run_fn: Callable[[], object],
+    *,
+    kernels: Sequence[object] | None = None,
+) -> list[CapturedKernelAST]:
+    """Dry-run ``run_fn`` with zero GPU launches and capture live Triton/Gluon AST specs."""
+    wanted = None if kernels is None else {id(k) for k in kernels}
+    captured: list[CapturedKernelAST] = []
+    jit_cls: Any = JITFunction
+    orig_run = jit_cls.run
+
+    def _record_run(
+        jit_self: object,
+        *args: object,
+        grid: object,
+        warmup: bool,
+        **kwargs: object,
+    ) -> None:
+        del grid, warmup
+        if wanted is not None and id(jit_self) not in wanted:
+            return None
+        jit_any: Any = jit_self
+        kwargs["debug"] = kwargs.get("debug", jit_any.debug) or knobs.runtime.debug
+        kwargs["instrumentation_mode"] = knobs.compilation.instrumentation_mode
+        kwargs["fpsan_homomorphic_casts"] = knobs.compilation.fpsan_homomorphic_casts
+        active_driver: Any = triton.runtime.driver.active
+        device = active_driver.get_current_device()
+        _, _, target, backend, binder = jit_any.device_caches[device]
+        bound_args, specialization, options = binder(*args, **kwargs)
+        options, signature, constexprs, attrs = jit_any._pack_args(
+            backend, kwargs, bound_args, specialization, options
+        )
+        captured.append(
+            CapturedKernelAST(
+                kernel=jit_any,
+                signature=dict(signature),
+                constexprs=dict(constexprs),
+                attrs=dict(attrs),
+                target=target,
+                options=dict(options.__dict__),
+            )
+        )
+        return None
+
+    jit_cls.run = _record_run
+    try:
+        run_fn()
+    finally:
+        jit_cls.run = orig_run
+    return captured
+
+
+@dataclass(frozen=True, slots=True)
 class CompileJob:
     """Pickleable specification of one uncached Triton/Gluon kernel specialization."""
 
@@ -174,7 +238,14 @@ def _compile_cuda_with_spill_sidecar(
         return _compile_cuda_with_spill_sidecar(src_any, target_any, options, force=True)
     if spills is not None:
         _write_cuda_spill_stores(compiled.hash, spills)
-    return spills
+        return spills
+    if force:
+        name = getattr(compiled, "name", getattr(src_any, "name", "<unknown>"))
+        raise RuntimeError(
+            f"Failed to parse ptxas spill-store bytes for CUDA kernel {name!r} "
+            f"(ptxas log length={len(log.getvalue())})"
+        )
+    return None
 
 
 def cuda_spill_stores(compiled: object) -> int | None:
@@ -448,8 +519,10 @@ class PrecompilePool:
 
 
 __all__ = [
+    "CapturedKernelAST",
     "CompileJob",
     "PrecompilePool",
+    "capture_kernel_asts",
     "cuda_spill_stores",
     "default_compile_workers",
     "ephemeral_triton_cache",

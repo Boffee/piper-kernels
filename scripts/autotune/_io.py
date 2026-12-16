@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import subprocess
 from collections.abc import Mapping, Sequence
 from dataclasses import MISSING, dataclass, field, fields, is_dataclass
 from pathlib import Path
-from types import MappingProxyType
+from types import MappingProxyType, ModuleType
 from typing import Any
 
 import torch
@@ -33,6 +34,7 @@ class TournamentConfig:
     require_zero_spill: bool = False
     coarse_anchor_only: bool = True
     compile_workers: int | None = None
+    cuda_graph: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -279,8 +281,44 @@ def _git_sha(cwd: Path) -> str | None:
         return None
 
 
-def make_provenance(*, gpu_name: str, target: AcceleratorTarget) -> dict[str, Any]:
-    """Build a compact provenance stamp recording hardware, runtime versions, and git SHA."""
+def compute_source_hash(tuning_mod: ModuleType | None) -> str | None:
+    """Compute a short deterministic SHA-256 digest of the operator's Python sources."""
+    if tuning_mod is None:
+        return None
+    mod_file = getattr(tuning_mod, "__file__", None)
+    if not mod_file:
+        return None
+    tuning_path = Path(mod_file).resolve()
+    # Feature root is the parent of ``_nvidia`` / ``_amd`` when present, else the module's dir.
+    feature_dir = (
+        tuning_path.parents[1]
+        if tuning_path.parent.name in ("_nvidia", "_amd")
+        else tuning_path.parent
+    )
+    hasher = hashlib.sha256()
+    py_files = sorted(
+        p for p in feature_dir.rglob("*.py") if "__pycache__" not in p.parts and p.is_file()
+    )
+    if not py_files:
+        return None
+    for path in py_files:
+        rel = path.relative_to(feature_dir).as_posix()
+        hasher.update(rel.encode("utf-8"))
+        hasher.update(b"\0")
+        hasher.update(path.read_bytes())
+        hasher.update(b"\0")
+    return hasher.hexdigest()[:12]
+
+
+def make_provenance(
+    *,
+    gpu_name: str,
+    target: AcceleratorTarget,
+    source_hash: str | None = None,
+    require_zero_spill: bool | None = None,
+    cuda_graph: bool | None = None,
+) -> dict[str, Any]:
+    """Build a compact provenance stamp recording hardware, runtime, git SHA, and source hash."""
     prov: dict[str, Any] = {
         "source": "autotuned",
         "gpu": gpu_name,
@@ -290,6 +328,12 @@ def make_provenance(*, gpu_name: str, target: AcceleratorTarget) -> dict[str, An
     }
     if sha := _git_sha(Path(__file__).resolve().parents[2]):
         prov["git"] = sha
+    if source_hash is not None:
+        prov["src_hash"] = source_hash
+    if require_zero_spill is not None:
+        prov["zero_spill"] = require_zero_spill
+    if cuda_graph:
+        prov["cuda_graph"] = True
     return prov
 
 
@@ -361,6 +405,7 @@ __all__ = [
     "ShapeResult",
     "StageReport",
     "TournamentConfig",
+    "compute_source_hash",
     "format_dataclass_literal",
     "format_tuning_json",
     "make_provenance",
