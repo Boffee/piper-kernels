@@ -40,20 +40,19 @@ def _bench_us(
 def _bench_conv1d(device: torch.device, dtype: torch.dtype, *, cudagraph: bool = False) -> None:
     print(f"\n=== causal_conv1d ({dtype}) ===")
     cases = [
-        ("GDN decode M=1", 1, 1, 8192, 4, 1, "silu", 0),
+        ("GDN decode M=1 (ring4)", 1, 1, 8192, 4, 1, "silu", 4),
         ("GDN MTP verify K=4 (ring8)", 1, 4, 8192, 4, 1, "silu", 8),
-        ("GDN prefill T=2048", 1, 2048, 8192, 4, 1, "silu", 0),
-        ("PLE decode M=1 (d=3)", 1, 1, 160, 4, 3, None, 0),
+        ("GDN prefill T=2048 (ring4)", 1, 2048, 8192, 4, 1, "silu", 4),
+        ("PLE decode M=1 (d=3, ring16)", 1, 1, 160, 4, 3, None, 16),
         ("PLE MTP verify K=4 (d=3, r16)", 1, 4, 160, 4, 3, None, 16),
-        ("PLE prefill T=2048 (d=3)", 1, 2048, 160, 4, 3, None, 0),
+        ("PLE prefill T=2048 (d=3, r16)", 1, 2048, 160, 4, 3, None, 16),
     ]
     for label, batch, seq_len, channels, k, d, act, ring_size in cases:
         state_len = (k - 1) * d
         x = torch.randn(batch, seq_len, channels, device=device, dtype=dtype)
         w = torch.randn(channels, k, device=device, dtype=dtype)
-        buf_len = ring_size if ring_size > 0 else state_len
-        state = torch.randn(batch, buf_len, channels, device=device, dtype=dtype)
-        cpos = torch.zeros((batch,), device=device, dtype=torch.int32) if ring_size > 0 else None
+        state = torch.randn(batch, ring_size, channels, device=device, dtype=dtype)
+        cpos = torch.zeros((batch,), device=device, dtype=torch.int32)
 
         with torch.inference_mode():
             triton_us = _bench_us(

@@ -997,7 +997,9 @@ def _make_gdn_unfused_call(
     norm_eps = 1e-6 if case.with_norm else None
 
     def _call() -> torch.Tensor:
-        y = causal_conv1d(inp.qkv, cw, cb, conv_state=cs, commit=case.commit)
+        y = causal_conv1d(
+            inp.qkv, cw, cb, conv_state=cs, conv_state_pos=inp.cpos, commit=case.commit
+        )
         q = y[:, :, :qk_dim].view(case.batch, case.seq_len, case.h_k, case.d_k)
         k = y[:, :, qk_dim : 2 * qk_dim].view(case.batch, case.seq_len, case.h_k, case.d_k)
         v = y[:, :, 2 * qk_dim :].view(case.batch, case.seq_len, case.h_v, case.d_v)
@@ -1080,7 +1082,6 @@ def _bench_gdn_conv(cfg: _BenchConfig) -> None:
 
     for case in _gdn_conv_cases_for_tokens(tokens):
         c_dim = 2 * case.h_k * case.d_k + case.h_v * case.d_v
-        state_len = case.kernel_size - 1
         total_bytes, per_slot_bytes = _gdn_conv_traffic_bytes(case)
         pool_size = cfg.pool_size(per_slot_bytes, min_cold=4, warm_pool=16)
         alloc_count = pool_size if cold else 1
@@ -1101,10 +1102,6 @@ def _bench_gdn_conv(cfg: _BenchConfig) -> None:
             * 0.05
             for _ in range(alloc_count)
         ]
-        cs_shift_pool = [
-            torch.randn((case.batch, state_len, c_dim), device=device, dtype=torch.bfloat16) * 0.1
-            for _ in range(alloc_count)
-        ]
         cs_ring_pool = [
             torch.randn((case.batch, case.ring_size, c_dim), device=device, dtype=torch.bfloat16)
             * 0.1
@@ -1116,7 +1113,7 @@ def _bench_gdn_conv(cfg: _BenchConfig) -> None:
                 inp,
                 cw_pool[s if cold else 0],
                 cb_pool[s if cold else 0],
-                cs_shift_pool[s if cold else 0],
+                cs_ring_pool[s if cold else 0],
                 state_pool[s if cold else 0],
             )
             for s in range(pool_size)
@@ -1140,7 +1137,7 @@ def _bench_gdn_conv(cfg: _BenchConfig) -> None:
             f"{case.label:44s} {pool_size:4d} {total_bytes / MIB:6.2f}MB "
             f"{unf_us:8.2f} {fus_us:8.2f} {speedup:5.2f}x {bw_gbs:7.1f}  {kernel_summary}"
         )
-        del cw_pool, cb_pool, state_pool, cs_shift_pool, cs_ring_pool, unfused_fns, fused_fns
+        del cw_pool, cb_pool, state_pool, cs_ring_pool, unfused_fns, fused_fns
 
 
 @dataclass(frozen=True, slots=True)

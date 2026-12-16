@@ -1,10 +1,9 @@
 """Pure Triton JIT kernels for parameterized causal depthwise 1-D convolution.
 
 Supports arbitrary ``kernel_size >= 1``, ``dilation >= 1``, optional bias and
-SiLU activation, strided ``[B, T, C]`` inputs, and optional ``conv_state`` in
-either shift-buffer (``[slots, state_len, C]``) or circular ring-buffer
-(``[slots, ring_size, C]`` with read-only ``conv_state_pos``) layout, including
-speculative full-prefix ring commits without host readbacks.
+SiLU activation, strided ``[B, T, C]`` inputs, and optional circular ring-buffer
+``conv_state`` (``[slots, ring_size, C]`` with read-only ``conv_state_pos``),
+including speculative full-prefix ring commits without host readbacks.
 """
 
 # Triton JIT kernels do not use Python runtime type annotations or narrow signatures.
@@ -26,7 +25,34 @@ def _ring_wrap(idx, ring_size, pow2_ring: tl.constexpr):
 
 
 @triton.jit
-def _load_virtual_1d(
+def _resolve_conv_slot(
+    b,
+    cpos_ptr,
+    state_idx_ptr,
+    num_slots,
+    stride_cp,
+    stride_si,
+    has_state: tl.constexpr,
+    has_state_indices: tl.constexpr,
+):
+    """Resolve batch row ``b`` to ``(slot, valid_slot, ring_pos)`` for ring ``conv_state``."""
+    if has_state:
+        if has_state_indices:
+            slot = tl.load(state_idx_ptr + b * stride_si).to(tl.int64)
+            valid_slot = (slot >= 0) & (slot < num_slots)
+        else:
+            slot = b
+            valid_slot = True
+        ring_pos = tl.load(cpos_ptr + b * stride_cp).to(tl.int64)
+    else:
+        slot = tl.full((), 0, dtype=tl.int64)
+        valid_slot = False
+        ring_pos = tl.full((), 0, dtype=tl.int64)
+    return slot, valid_slot, ring_pos
+
+
+@triton.jit
+def _load_virtual_1d_f32(
     v_idx,
     b,
     slot,
@@ -45,39 +71,24 @@ def _load_virtual_1d(
     stride_xt,
     stride_xc,
     has_state: tl.constexpr,
-    has_ring_pos: tl.constexpr,
     pow2_ring: tl.constexpr,
-    to_f32: tl.constexpr,
     block_c: tl.constexpr,
 ):
     if v_idx < state_len:
         if has_state and valid_slot:
-            state_t = (
-                _ring_wrap(ring_pos - state_len + v_idx, ring_size, pow2_ring=pow2_ring)
-                if has_ring_pos
-                else v_idx
-            )
-            val = tl.load(
+            state_t = _ring_wrap(ring_pos - state_len + v_idx, ring_size, pow2_ring=pow2_ring)
+            return tl.load(
                 state_ptr + slot * stride_sb + state_t * stride_st + offs_c * stride_sc,
                 mask=c_mask,
                 other=0.0,
-            )
-            if to_f32:
-                val = val.to(tl.float32)
-        elif to_f32:
-            val = tl.zeros([block_c], dtype=tl.float32)
-        else:
-            val = tl.zeros([block_c], dtype=state_ptr.dtype.element_ty)
-    else:
-        x_idx = v_idx - state_len
-        val = tl.load(
-            x_ptr + b * stride_xb + x_idx * stride_xt + offs_c * stride_xc,
-            mask=c_mask,
-            other=0.0,
-        )
-        if to_f32:
-            val = val.to(tl.float32)
-    return val
+            ).to(tl.float32)
+        return tl.zeros([block_c], dtype=tl.float32)
+    x_idx = v_idx - state_len
+    return tl.load(
+        x_ptr + b * stride_xb + x_idx * stride_xt + offs_c * stride_xc,
+        mask=c_mask,
+        other=0.0,
+    ).to(tl.float32)
 
 
 @triton.jit
@@ -103,7 +114,6 @@ def _load_virtual_2d_f32(
     stride_xt,
     stride_xc,
     has_state: tl.constexpr,
-    has_ring_pos: tl.constexpr,
     pow2_ring: tl.constexpr,
 ):
     if tile_t_start + tap_shift >= state_len:
@@ -125,11 +135,7 @@ def _load_virtual_2d_f32(
     ).to(tl.float32)
     if has_state and valid_slot:
         is_s = v_idx < state_len
-        state_t = (
-            _ring_wrap(ring_pos - state_len + v_idx, ring_size, pow2_ring=pow2_ring)
-            if has_ring_pos
-            else v_idx
-        )
+        state_t = _ring_wrap(ring_pos - state_len + v_idx, ring_size, pow2_ring=pow2_ring)
         s_tok = tl.load(
             state_ptr
             + slot * stride_sb
@@ -161,64 +167,33 @@ def _commit_conv_state(
     stride_xb,
     stride_xt,
     stride_xc,
-    has_ring_pos: tl.constexpr,
     pow2_ring: tl.constexpr,
-    block_c: tl.constexpr,
 ):
-    """Advance ``conv_state[slot]`` in place (ascending shift or ring-buffer write)."""
+    """Write newly committed tokens into circular ring ``conv_state[slot]`` in place."""
     if valid_slot:
-        if has_ring_pos:
-            # When all newly committed tokens fit in the (ring_size - state_len) free ring
-            # slots without overwriting prior history, write every token so callers can advance
-            # conv_state_pos by any accepted speculative prefix 0..seq_len. Otherwise (e.g.,
-            # prefill or tight rings), write only the final state_len tokens.
-            max_prefix = tl.maximum(state_len, ring_size - state_len)
-            k_write = tl.where(seq_len <= max_prefix, seq_len, state_len)
-            start_j = seq_len - k_write
-            for step in range(k_write):
-                j = start_j + step
-                tok_raw = tl.load(
-                    x_ptr + b * stride_xb + j * stride_xt + offs_c * stride_xc,
-                    mask=c_mask,
-                    other=0.0,
-                )
-                dst_t = _ring_wrap(ring_pos + j, ring_size, pow2_ring=pow2_ring)
-                tl.store(
-                    state_ptr + slot * stride_sb + dst_t * stride_st + offs_c * stride_sc,
-                    tok_raw,
-                    mask=c_mask,
-                )
-        else:
-            for s in range(state_len):
-                tok_raw = _load_virtual_1d(
-                    seq_len + s,
-                    b,
-                    slot,
-                    valid_slot,
-                    state_len,
-                    ring_pos,
-                    ring_size,
-                    offs_c,
-                    c_mask,
-                    state_ptr,
-                    stride_sb,
-                    stride_st,
-                    stride_sc,
-                    x_ptr,
-                    stride_xb,
-                    stride_xt,
-                    stride_xc,
-                    has_state=True,
-                    has_ring_pos=False,
-                    pow2_ring=False,
-                    to_f32=False,
-                    block_c=block_c,
-                )
-                tl.store(
-                    state_ptr + slot * stride_sb + s * stride_st + offs_c * stride_sc,
-                    tok_raw,
-                    mask=c_mask,
-                )
+        # When all newly committed tokens fit in the (ring_size - state_len) free ring
+        # slots without overwriting prior history, write every token so callers can advance
+        # conv_state_pos by any accepted speculative prefix 0..seq_len. Otherwise (e.g.,
+        # prefill or tight rings), write only the final state_len tokens.
+        max_prefix = tl.maximum(state_len, ring_size - state_len)
+        k_write = tl.where(seq_len <= max_prefix, seq_len, state_len)
+        start_j = seq_len - k_write
+        dst_t = _ring_wrap(ring_pos + start_j, ring_size, pow2_ring=pow2_ring)
+        zero_i64 = tl.full((), 0, dtype=tl.int64)
+        for step in range(k_write):
+            j = start_j + step
+            tok_raw = tl.load(
+                x_ptr + b * stride_xb + j * stride_xt + offs_c * stride_xc,
+                mask=c_mask,
+                other=0.0,
+            )
+            tl.store(
+                state_ptr + slot * stride_sb + dst_t * stride_st + offs_c * stride_sc,
+                tok_raw,
+                mask=c_mask,
+            )
+            next_dst = dst_t + 1
+            dst_t = tl.where(next_dst < ring_size, next_dst, zero_i64)
 
 
 @triton.jit
@@ -254,34 +229,27 @@ def causal_conv1d_step_kernel(
     has_bias: tl.constexpr,
     apply_silu: tl.constexpr,
     has_state: tl.constexpr,
-    has_ring_pos: tl.constexpr,
     pow2_ring: tl.constexpr,
     has_state_indices: tl.constexpr,
     commit_x: tl.constexpr,
     block_c: tl.constexpr,
 ):
-    """Single-CTA decode, speculative verify, and in-place state update (shift or ring) kernel."""
+    """Single-CTA decode, speculative verify, and in-place circular ring update kernel."""
     b = tl.program_id(0).to(tl.int64)
     pid_c = tl.program_id(1).to(tl.int64)
     offs_c = pid_c * block_c + tl.arange(0, block_c).to(tl.int64)
     c_mask = offs_c < channels
 
-    if has_state:
-        if has_state_indices:
-            slot = tl.load(state_idx_ptr + b * stride_si).to(tl.int64)
-            valid_slot = (slot >= 0) & (slot < num_slots)
-        else:
-            slot = b
-            valid_slot = True
-        ring_pos = (
-            tl.load(cpos_ptr + b * stride_cp).to(tl.int64)
-            if has_ring_pos
-            else tl.full((), 0, dtype=tl.int64)
-        )
-    else:
-        slot = tl.full((), 0, dtype=tl.int64)
-        valid_slot = False
-        ring_pos = tl.full((), 0, dtype=tl.int64)
+    slot, valid_slot, ring_pos = _resolve_conv_slot(
+        b,
+        cpos_ptr,
+        state_idx_ptr,
+        num_slots,
+        stride_cp,
+        stride_si,
+        has_state=has_state,
+        has_state_indices=has_state_indices,
+    )
 
     bias_vals = (
         tl.load(bias_ptr + offs_c * stride_bias, mask=c_mask, other=0.0).to(tl.float32)
@@ -298,7 +266,7 @@ def causal_conv1d_step_kernel(
                 mask=c_mask,
                 other=0.0,
             ).to(tl.float32)
-            tok = _load_virtual_1d(
+            tok = _load_virtual_1d_f32(
                 t + tap * dilation,
                 b,
                 slot,
@@ -317,9 +285,7 @@ def causal_conv1d_step_kernel(
                 stride_xt,
                 stride_xc,
                 has_state=has_state,
-                has_ring_pos=has_ring_pos,
                 pow2_ring=pow2_ring,
-                to_f32=True,
                 block_c=block_c,
             )
             acc += w_val * tok
@@ -331,7 +297,6 @@ def causal_conv1d_step_kernel(
             mask=c_mask,
         )
 
-    # Commit state in ascending order (shift) or into free ring slots (ring mode).
     if has_state and commit_x:
         _commit_conv_state(
             b,
@@ -351,9 +316,7 @@ def causal_conv1d_step_kernel(
             stride_xb,
             stride_xt,
             stride_xc,
-            has_ring_pos=has_ring_pos,
             pow2_ring=pow2_ring,
-            block_c=block_c,
         )
 
 
@@ -390,13 +353,12 @@ def causal_conv1d_prefill_kernel(
     has_bias: tl.constexpr,
     apply_silu: tl.constexpr,
     has_state: tl.constexpr,
-    has_ring_pos: tl.constexpr,
     pow2_ring: tl.constexpr,
     has_state_indices: tl.constexpr,
     block_t: tl.constexpr,
     block_c: tl.constexpr,
 ):
-    """Multi-CTA time-parallel causal depthwise conv1d prefill kernel (read-only state)."""
+    """Multi-CTA time-parallel causal depthwise conv1d prefill kernel (read-only ring state)."""
     # Pack (chan_tiles, batch) into gridDim.x with chan_tiles fastest so contiguous channel
     # rows stay adjacent in launch order while large batches avoid CUDA's 65,535 y/z limit.
     num_c_tiles = tl.cdiv(channels, block_c)
@@ -410,22 +372,16 @@ def causal_conv1d_prefill_kernel(
     mask_2d = (offs_t < seq_len)[:, None] & (offs_c < channels)[None, :]
     c_mask = offs_c < channels
 
-    if has_state:
-        if has_state_indices:
-            slot = tl.load(state_idx_ptr + b * stride_si).to(tl.int64)
-            valid_slot = (slot >= 0) & (slot < num_slots)
-        else:
-            slot = b
-            valid_slot = True
-        ring_pos = (
-            tl.load(cpos_ptr + b * stride_cp).to(tl.int64)
-            if has_ring_pos
-            else tl.full((), 0, dtype=tl.int64)
-        )
-    else:
-        slot = tl.full((), 0, dtype=tl.int64)
-        valid_slot = False
-        ring_pos = tl.full((), 0, dtype=tl.int64)
+    slot, valid_slot, ring_pos = _resolve_conv_slot(
+        b,
+        cpos_ptr,
+        state_idx_ptr,
+        num_slots,
+        stride_cp,
+        stride_si,
+        has_state=has_state,
+        has_state_indices=has_state_indices,
+    )
 
     if has_bias:
         bias_vals = tl.load(bias_ptr + offs_c * stride_bias, mask=c_mask, other=0.0).to(tl.float32)
@@ -462,7 +418,6 @@ def causal_conv1d_prefill_kernel(
             stride_xt,
             stride_xc,
             has_state=has_state,
-            has_ring_pos=has_ring_pos,
             pow2_ring=pow2_ring,
         )
         acc += tok * w_val[None, :]
@@ -495,27 +450,25 @@ def causal_conv1d_commit_state_kernel(
     stride_sc,
     stride_cp,
     stride_si,
-    has_ring_pos: tl.constexpr,
     pow2_ring: tl.constexpr,
     has_state_indices: tl.constexpr,
     block_c: tl.constexpr,
 ):
-    """Race-free follow-up state update kernel launched after multi-CTA prefill."""
+    """Race-free follow-up circular ring update kernel launched after multi-CTA prefill."""
     b = tl.program_id(0).to(tl.int64)
     pid_c = tl.program_id(1).to(tl.int64)
     offs_c = pid_c * block_c + tl.arange(0, block_c).to(tl.int64)
     c_mask = offs_c < channels
 
-    if has_state_indices:
-        slot = tl.load(state_idx_ptr + b * stride_si).to(tl.int64)
-        valid_slot = (slot >= 0) & (slot < num_slots)
-    else:
-        slot = b
-        valid_slot = True
-    ring_pos = (
-        tl.load(cpos_ptr + b * stride_cp).to(tl.int64)
-        if has_ring_pos
-        else tl.full((), 0, dtype=tl.int64)
+    slot, valid_slot, ring_pos = _resolve_conv_slot(
+        b,
+        cpos_ptr,
+        state_idx_ptr,
+        num_slots,
+        stride_cp,
+        stride_si,
+        has_state=True,
+        has_state_indices=has_state_indices,
     )
 
     _commit_conv_state(
@@ -536,7 +489,5 @@ def causal_conv1d_commit_state_kernel(
         stride_xb,
         stride_xt,
         stride_xc,
-        has_ring_pos=has_ring_pos,
         pow2_ring=pow2_ring,
-        block_c=block_c,
     )

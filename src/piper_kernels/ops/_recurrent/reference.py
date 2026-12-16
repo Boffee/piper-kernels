@@ -123,38 +123,38 @@ def _read_conv_state(
     int,
     torch.Tensor | None,
 ]:
-    """Read initial shift-buffer or ring-buffer conv history without host readbacks."""
-    if conv_state is not None and conv_state_pos is not None:
-        ring_size = conv_state.shape[1]
-        old_ring, valid_slot, safe_slots, num_slots = _read_state_rows(
-            batch,
-            (ring_size, channels),
-            dtype=dtype,
-            device=device,
-            state=conv_state,
-            state_indices=state_indices,
+    """Read initial circular ring-buffer conv history without host readbacks."""
+    if conv_state is None:
+        return (
+            torch.zeros((batch, state_len, channels), dtype=dtype, device=device),
+            None,
+            None,
+            None,
+            0,
+            None,
         )
-        pos_i64 = conv_state_pos.to(torch.int64)
-        if state_len > 0:
-            s_offs = torch.arange(state_len, device=device, dtype=torch.int64)
-            read_idx = torch.remainder(
-                pos_i64.unsqueeze(1) - state_len + s_offs.unsqueeze(0), ring_size
-            )
-            old_state = torch.gather(
-                old_ring, 1, read_idx.unsqueeze(-1).expand(batch, state_len, channels)
-            )
-        else:
-            old_state = torch.zeros((batch, 0, channels), dtype=dtype, device=device)
-        return old_state, valid_slot, safe_slots, old_ring, num_slots, pos_i64
-    old_state, valid_slot, safe_slots, num_slots = _read_state_rows(
+    assert conv_state_pos is not None
+    ring_size = conv_state.shape[1]
+    old_ring, valid_slot, safe_slots, num_slots = _read_state_rows(
         batch,
-        (state_len, channels),
+        (ring_size, channels),
         dtype=dtype,
         device=device,
         state=conv_state,
         state_indices=state_indices,
     )
-    return old_state, valid_slot, safe_slots, None, num_slots, None
+    pos_i64 = conv_state_pos.to(torch.int64)
+    if state_len > 0:
+        s_offs = torch.arange(state_len, device=device, dtype=torch.int64)
+        read_idx = torch.remainder(
+            pos_i64.unsqueeze(1) - state_len + s_offs.unsqueeze(0), ring_size
+        )
+        old_state = torch.gather(
+            old_ring, 1, read_idx.unsqueeze(-1).expand(batch, state_len, channels)
+        )
+    else:
+        old_state = torch.zeros((batch, 0, channels), dtype=dtype, device=device)
+    return old_state, valid_slot, safe_slots, old_ring, num_slots, pos_i64
 
 
 def _write_conv_ring_state(
@@ -238,27 +238,16 @@ def causal_conv1d_reference(
         output = acc.to(x.dtype)
 
         if conv_state is not None and state_len > 0 and commit:
-            if old_ring is not None and pos_i64 is not None:
-                _write_conv_ring_state(
-                    conv_state,
-                    old_ring,
-                    x,
-                    pos_i64=pos_i64,
-                    state_len=state_len,
-                    slot_meta=(state_indices, valid_slot, safe_slots, num_slots),
-                )
-            else:
-                s_offs = torch.arange(state_len, device=device, dtype=torch.int64)
-                state_pos = (seq_len + s_offs).unsqueeze(0).expand(batch, state_len)
-                new_state = _gather_virtual_tokens(state_pos, old_state, x, state_len=state_len)
-                _write_state_rows(
-                    conv_state,
-                    new_state,
-                    state_indices,
-                    valid_slot=valid_slot,
-                    safe_slots=safe_slots,
-                    num_slots=num_slots,
-                )
+            assert old_ring is not None
+            assert pos_i64 is not None
+            _write_conv_ring_state(
+                conv_state,
+                old_ring,
+                x,
+                pos_i64=pos_i64,
+                state_len=state_len,
+                slot_meta=(state_indices, valid_slot, safe_slots, num_slots),
+            )
 
     return output
 
