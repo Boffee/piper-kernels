@@ -58,6 +58,7 @@ from ._structural import (
     shard_trellis_weight,
 )
 from .validation import (
+    _INT32_MAX,
     _canonicalize_storage_tensor,
     _materialize_uniform_row_offsets,
     _materialize_uniform_slot_offsets,
@@ -958,17 +959,29 @@ class ConvRotTrellisTensor(QuantizedWeight):
             )
         return self._uniform_bytes_per_block is not None
 
+    def _validated_align_width(self) -> tuple[int, int, int]:
+        uniform_w = self._uniform_bytes_per_block
+        assert uniform_w is not None
+        rows = int(self.shape[-2])
+        effective_w = (
+            stored_bytes_bounds(self.block_size)[0] if uniform_w == 0 and rows > 0 else uniform_w
+        )
+        if rows * effective_w > _INT32_MAX:
+            raise ValueError(
+                f"ConvRot Trellis uniform row_offsets exceed int32 range ({rows} * {effective_w})"
+            )
+        return uniform_w, rows, effective_w
+
     def _align_storage_layout(self, target: QuantizedWeight) -> Self:
         assert isinstance(target, ConvRotTrellisTensor)
         if not self._needs_align_promotion(target, operation="align_storage_layout"):
             return self
+        uniform_w, rows, effective_w = self._validated_align_width()
         row_offsets = self.row_offsets
-        rows = int(self.shape[-2])
-        if self._uniform_bytes_per_block == 0 and rows > 0:
-            min_bytes, _ = stored_bytes_bounds(self.block_size)
+        if uniform_w == 0 and rows > 0:
             num_slots = int(self.shape[0]) if self.ndim == 3 else None
             row_offsets = _materialize_uniform_row_offsets(
-                rows, min_bytes, like=self.bitstreams, num_slots=num_slots
+                rows, effective_w, like=self.bitstreams, num_slots=num_slots
             )
         return cast(
             Self,
@@ -991,13 +1004,8 @@ class ConvRotTrellisTensor(QuantizedWeight):
         assert isinstance(target, ConvRotTrellisTensor)
         if not self._needs_align_promotion(target, operation="align_storage_layout_plan"):
             return None
-        uniform_w = self._uniform_bytes_per_block
-        assert uniform_w is not None
-        rows = int(self.shape[-2])
+        uniform_w, rows, effective_w = self._validated_align_width()
         blocks_per_row = int(self.block_scales.shape[-1])
-        effective_w = (
-            stored_bytes_bounds(self.block_size)[0] if uniform_w == 0 and rows > 0 else uniform_w
-        )
         num_slots = int(self.shape[0]) if self.ndim == 3 else None
         cpu_anchor = torch.empty(0, device="cpu")
         row_offsets = _materialize_uniform_row_offsets(

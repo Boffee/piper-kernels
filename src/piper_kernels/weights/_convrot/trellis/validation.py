@@ -62,7 +62,6 @@ def validate_bitstream_alignment(bitstreams: torch.Tensor, *, prefix: str) -> No
 
 def _derive_uniform_bytes_per_block(
     block_size: int,
-    rows: int,
     blocks_per_row: int,
     row_bytes: int,
     *,
@@ -83,10 +82,6 @@ def _derive_uniform_bytes_per_block(
         )
     bytes_per_block = row_bytes // blocks_per_row
     TrellisLayout.from_storage(resolved, bytes_per_block)
-    if rows * bytes_per_block > _INT32_MAX:
-        raise ValueError(
-            f"{prefix} uniform row_offsets exceed int32 range ({rows} * {bytes_per_block})"
-        )
     return bytes_per_block
 
 
@@ -97,13 +92,13 @@ def _materialize_uniform_row_offsets(
     like: torch.Tensor,
     num_slots: int | None = None,
 ) -> torch.Tensor:
+    if like.device.type == "meta" or isinstance(like, FakeTensor):
+        shape = (rows + 1,) if num_slots is None else (num_slots, rows + 1)
+        return like.new_empty(shape, dtype=torch.int32)
     if rows * bytes_per_block > _INT32_MAX:
         raise ValueError(
             f"ConvRot Trellis uniform row_offsets exceed int32 range ({rows} * {bytes_per_block})"
         )
-    if like.device.type == "meta" or isinstance(like, FakeTensor):
-        shape = (rows + 1,) if num_slots is None else (num_slots, rows + 1)
-        return like.new_empty(shape, dtype=torch.int32)
     base = (
         torch.zeros((rows + 1,), dtype=torch.int32, device=like.device)
         if bytes_per_block == 0
@@ -201,19 +196,19 @@ def _unpack_uniform_bitstreams(
         int(bitstreams.shape[-1]),
     )
     bytes_per_block = _derive_uniform_bytes_per_block(
-        block_size, rows, blocks_per_row, row_bytes, prefix=prefix
+        block_size, blocks_per_row, row_bytes, prefix=prefix
+    )
+    num_slots = int(leading[0]) if is_stacked else None
+    row_offsets = _materialize_uniform_row_offsets(
+        rows, bytes_per_block, like=bitstreams, num_slots=num_slots
     )
     canonical_bs = bitstreams if is_canon else bitstreams.contiguous()
-    num_slots = int(leading[0]) if is_stacked else None
     if num_slots is None:
         flat_bs, slot_offsets = canonical_bs.reshape(-1), None
     else:
         flat_bs, slot_offsets = _unpack_uniform_3d_bitstreams(
             canonical_bs, num_slots=num_slots, slot_bytes=rows * row_bytes, block_size=block_size
         )
-    row_offsets = _materialize_uniform_row_offsets(
-        rows, bytes_per_block, like=flat_bs, num_slots=num_slots
-    )
     return bytes_per_block, flat_bs, row_offsets, slot_offsets
 
 

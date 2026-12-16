@@ -24,6 +24,7 @@ from piper_kernels.weights._dispatch import (
 from piper_kernels.weights.trellis._layout import stored_bytes_bounds
 
 from .validation import (
+    _INT32_MAX,
     _materialize_uniform_row_offsets,
     _materialize_uniform_slot_offsets,
     row_slice_byte_range,
@@ -74,7 +75,6 @@ class _TrellisWeightLike(Protocol):
 
 
 _GPU_GATHER_CHUNK_BYTES = 2 * 1024 * 1024
-_INT32_MAX = (1 << 31) - 1
 
 
 def _read_row_offsets_cpu(
@@ -424,12 +424,10 @@ def concat_trellis_rows[T: _TrellisWeightLike](
     total_rows = sum(int(w.shape[0]) for w in weights)
 
     if shared_uniform_w is not None:
-        if total_rows * shared_uniform_w > _INT32_MAX:
-            raise ValueError("ConvRot Trellis concatenated row_offsets exceed int32 range")
-        bitstreams = _cat_or_clone([w.bitstreams for w in weights])
         row_offsets = _materialize_uniform_row_offsets(
-            total_rows, shared_uniform_w, like=bitstreams
+            total_rows, shared_uniform_w, like=first.bitstreams
         )
+        bitstreams = _cat_or_clone([w.bitstreams for w in weights])
     elif _is_unmaterialized_weights(weights):
         bitstreams = _cat_or_clone([w.bitstreams for w in weights])
         row_offsets = first.row_offsets.new_empty((total_rows + 1,))
@@ -548,8 +546,6 @@ def plan_concat_trellis_rows[T: _TrellisWeightLike](
         validate_empty_cpu_slots(
             cast("Sequence[QuantizedWeight]", weights), cpu_slots, operation="cat_plan"
         )
-        if total_rows * shared_uniform_w > _INT32_MAX:
-            raise ValueError("ConvRot Trellis concatenated row_offsets exceed int32 range")
         slots: dict[str, StorageSlotSpec] = {
             "bitstreams": merge_slot_spec(
                 len(weights),
