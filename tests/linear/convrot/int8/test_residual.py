@@ -279,7 +279,7 @@ def test_sm120_tma_residual_compiles_once_across_row_counts_and_offsets():
     bias = torch.randn(features, device="cuda", dtype=torch.float32)
     dispatch = int8_dispatch.require_linear_backend(weight)
     with capture_triton_launch_metadata() as launches:
-        for rows, row_offset in ((1024, 0), (1025, 17), (2048, 1024), (2049, 4096)):
+        for rows, row_offset in ((1536, 0), (1025, 17), (2048, 1024), (2049, 4096)):
             total = row_offset + rows + 9
             qdata = torch.randint(-127, 128, (rows, width), device="cuda", dtype=torch.int8)
             scales = torch.rand(rows, device="cuda") * 0.02

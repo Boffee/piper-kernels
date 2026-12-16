@@ -25,6 +25,12 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
   `build_shaped_workload_harness` / `build_workload_stage_harness(..., spill_workloads=...)`,
   removing manual kernel-list spill wiring, duplicate multi-kernel probe passes, and superseded
   `max_kernel_spills` / `spill_pairs` machinery.
+- `piper_kernels` (NVIDIA `sm120` RTX 5090): refreshed the remaining 23 LLM stages under the
+  upgraded cold-L2 CUDA Graph + full-runner `Refine` engine (0 B spills): `trellis_kv.sparse_union`
+  (+12–20% on D=256 sparse prefill), `hyper_connections.int8_m1` (+14% on 20480-wide hidden),
+  `convrot_int8_linear.gemm` (+2–8% across 8 regimes), `trellis_linear.{gemv,gemm}` (+2–7%),
+  `trellis_kv.frozen` (+3% on D=128 M<=8 and D=256 M<=32), and `moe_router.simt` (+2%, enabling
+  1-launch fused SIMT at M=2 on SM12x).
 - `piper_kernels` (NVIDIA `sm120` RTX 5090): refreshed `moe.trellis_gemv`, `moe.int8_gemv`, and
   `trellis_linear.scratch` under the upgraded cold-L2 CUDA Graph + full-runner `Refine` engine
   (+4–6% on 3 `moe.trellis_gemv` buckets, 0 B spills).

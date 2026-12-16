@@ -75,7 +75,7 @@
         "arch": "sm120",
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
-        "git": "6a9e1a83",
+        "git": "9e40af89",
         "src_hash": "3ca6a9ff5ca3",
         "zero_spill": true,
         "cuda_graph": true
@@ -96,7 +96,7 @@
         "arch": "sm120",
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
-        "git": "6a9e1a83",
+        "git": "9e40af89",
         "src_hash": "3ca6a9ff5ca3",
         "zero_spill": true,
         "cuda_graph": true
@@ -127,7 +127,7 @@
         "arch": "sm120",
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
-        "git": "6a9e1a83",
+        "git": "9e40af89",
         "src_hash": "3ca6a9ff5ca3",
         "zero_spill": true,
         "cuda_graph": true
@@ -160,7 +160,7 @@
       "rules": [
         {"max_flat_dim": 8192, "cfg": {"down_block_n": 8, "down_block_k": 1024, "max_split_k": 32, "up_block_h": 4, "up_num_warps": 2}},
         {"max_flat_dim": 16384, "cfg": {"down_block_n": 4, "down_block_k": 1024, "max_split_k": 32, "up_block_h": 4, "up_num_warps": 2}},
-        {"cfg": {"down_block_n": 8, "down_block_k": 1024, "max_split_k": 16, "up_block_h": 4, "up_num_warps": 2}}
+        {"cfg": {"down_block_n": 8, "down_block_k": 512, "max_split_k": 32, "up_block_h": 4, "up_num_warps": 4}}
       ]
     },
     "int8_tc": {

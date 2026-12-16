@@ -345,7 +345,7 @@ def test_hc_prepare_int8_schedules() -> None:
     m1_wide: Any = nv_backend.BACKEND.plan_int8_m1(
         sm120, HcPrepareInputs(num_streams=4, hidden_dim=5120, rank=512, n_down=516, total_rows=1)
     ).spec
-    assert (m1_wide.down_block_k, m1_wide.down_block_n, m1_wide.down_num_warps) == (1024, 8, 4)
+    assert (m1_wide.down_block_k, m1_wide.down_block_n, m1_wide.down_num_warps) == (512, 8, 2)
     assert m1_wide.up_block_r_u32 == 64
 
     tc_sm120_m16 = nv_backend.BACKEND.plan_int8_tc(

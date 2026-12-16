@@ -11,7 +11,8 @@ from ._harness import RouterWorkloadSpec, build_router_stage_harness, register_t
 _NV = VendorPlugin(("cuda",), nv_tuning, nv_tuning.resolve_arch_tuning, nv_backend.make_backend)
 
 _NV_TC_WORKLOADS: tuple[RouterWorkloadSpec, ...] = (
-    RouterWorkloadSpec(rows=2, num_experts=256, hidden_size=4096, top_k=8, num_shared_gates=0),
+    # Use E=1536 (block_e=2048 > 1024) so M=2 bypasses fused SIMT and exercises tc.min_rows_routed.
+    RouterWorkloadSpec(rows=2, num_experts=1536, hidden_size=4096, top_k=8, num_shared_gates=0),
     RouterWorkloadSpec(rows=4, num_experts=256, hidden_size=2048, top_k=8, num_shared_gates=0),
     RouterWorkloadSpec(rows=8, num_experts=256, hidden_size=2048, top_k=8, num_shared_gates=1),
     RouterWorkloadSpec(
