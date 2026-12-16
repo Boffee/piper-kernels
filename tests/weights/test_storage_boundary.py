@@ -2127,7 +2127,7 @@ def test_trellis_uniform_3d_contiguous_and_strided_slab_cpu(
 
 
 def test_trellis_uniform_rejects_invalid_inputs() -> None:
-    uniform, _ = _make_uniform_trellis_2d(
+    uniform, variable = _make_uniform_trellis_2d(
         rows=8, blocks_per_row=2, block_size=256, bytes_per_block=112
     )
     u_tensors, u_meta = uniform.as_storage()
@@ -2164,17 +2164,21 @@ def test_trellis_uniform_rejects_invalid_inputs() -> None:
             },
             u_meta,
         )
-    # int32 row_offsets overflow rejected on meta.
+    # Large uniform meta shells above int32 are valid for disk-backed row planning,
+    # but promoting them to variable-row (materialized int32 row_offsets) is rejected.
     huge_rows = (1 << 31) // 112 + 1
+    huge_meta = ConvRotTrellisTensor.from_storage(
+        {
+            "bitstreams": torch.empty((huge_rows, 224), dtype=torch.uint8, device="meta"),
+            "block_scales": torch.empty((huge_rows, 2), dtype=torch.uint8, device="meta"),
+            "scale": torch.empty((huge_rows, 1), dtype=torch.float32, device="meta"),
+        },
+        u_meta,
+    )
     with pytest.raises(ValueError, match="exceed int32 range"):
-        ConvRotTrellisTensor.from_storage(
-            {
-                "bitstreams": torch.empty((huge_rows, 224), dtype=torch.uint8, device="meta"),
-                "block_scales": torch.empty((huge_rows, 2), dtype=torch.uint8, device="meta"),
-                "scale": torch.empty((huge_rows, 1), dtype=torch.float32, device="meta"),
-            },
-            u_meta,
-        )
+        huge_meta.align_storage_layout_plan(variable.to("meta"))
+    with pytest.raises(ValueError, match="exceed int32 range"):
+        huge_meta.align_storage_layout(variable.to("meta"))
     # Misaligned storage_offset rejected.
     raw = torch.zeros(8 * 224 + 4, dtype=torch.uint8)
     unaligned_2d = raw[1 : 1 + 8 * 224].view(8, 224)
@@ -3436,3 +3440,107 @@ def test_3d_cat_plan_and_stack_plan_zero_dims_and_errors() -> None:
         v_3d_fake = mode.from_tensor(v_3d)
         with pytest.raises(ValueError, match="slot_offsets"):
             QuantizedWeight.cat_plan([v_3d_fake, v_3d_fake], dim=0)
+
+
+def test_trellis_uniform_large_meta_table_and_int32_guard() -> None:
+    """Large uniform meta tables (>int32 row_offsets span) support planning and slicing,
+    while any materialized int32 row_offsets path still fails closed."""
+    meta = {"block_size": 128, "group_size": 64, "dtype": torch.bfloat16}
+    bpb = 80  # 5 bpw at block_size=128
+    shard_rows = 20_000_000  # 20M * 80 = 1.6 GB (< INT32_MAX per shard)
+    total_rows = 2 * shard_rows  # 40M * 80 = 3.2 GB (> INT32_MAX combined)
+    assert shard_rows * bpb < (1 << 31) - 1
+    assert total_rows * bpb > (1 << 31) - 1
+
+    def _meta_uniform(rows: int, blocks: int = 1, width: int = bpb) -> ConvRotTrellisTensor:
+        return ConvRotTrellisTensor.from_storage(
+            {
+                "bitstreams": torch.empty((rows, blocks * width), dtype=torch.uint8, device="meta"),
+                "block_scales": torch.empty((rows, blocks), dtype=torch.uint8, device="meta"),
+                "scale": torch.empty((rows, 1), dtype=torch.float32, device="meta"),
+            },
+            meta,
+        )
+
+    # Shards below int32 concatenate cleanly via cat_plan and torch.cat on meta.
+    shard_a = _meta_uniform(shard_rows)
+    shard_b = _meta_uniform(shard_rows)
+    cat_plan = QuantizedWeight.cat_plan([shard_a, shard_b], dim=0)
+    assert "row_offsets" not in cat_plan.slots
+    assert cat_plan.slots["bitstreams"] == ConcatSlotSpan(
+        parts=((0, None), (1, None)), shape=(total_rows, bpb)
+    )
+    merged = torch.cat([shard_a, shard_b], dim=0)
+    assert merged.shape == (total_rows, 128)
+    assert "row_offsets" not in merged.as_storage()[0]
+
+    # Direct from_storage on meta supports >int32 uniform tables (e.g. 160M-row PLE tables).
+    ple_rows = 160_003_584
+    huge = _meta_uniform(ple_rows)
+    assert huge.shape == (ple_rows, 128)
+    huge_storage, huge_meta = huge.as_storage()
+    assert "row_offsets" not in huge_storage
+    assert huge_storage["bitstreams"].shape == (ple_rows, bpb)
+    assert huge_meta == meta
+    huge.validate_cpu_slots({})
+
+    # 64-bit row_slice_plan and col_slice_plan work past int32 byte offsets.
+    p0 = huge.row_slice_plan(0, 1)
+    p1 = huge.row_slice_plan(1, 2)
+    p_tail = huge.row_slice_plan(ple_rows - 16, ple_rows)
+    assert p0.slots["bitstreams"] == SlotSpan(0, (1, bpb))
+    assert p1.slots["bitstreams"] == SlotSpan(bpb, (1, bpb))
+    assert p_tail.slots["bitstreams"] == SlotSpan((ple_rows - 16) * bpb, (16, bpb))
+    assert "row_offsets" not in p_tail.slots
+
+    huge_2blk = _meta_uniform(total_rows, blocks=2)
+    col_plan = huge_2blk.col_slice_plan(0, 128)
+    assert col_plan.slots["bitstreams"] == StridedSlotSpan(
+        offset=0, chunk=bpb, stride=2 * bpb, num_chunks=total_rows, shape=(total_rows, bpb)
+    )
+
+    # Row-sharding on meta stays uniform and preserves shape.
+    tail_shard = shard_quantized_weight(huge, dim=0, start=ple_rows - 16, length=16)
+    assert tail_shard.shape == (16, 128)
+    assert "row_offsets" not in tail_shard.as_storage()[0]
+
+    # FakeTensor uniform construction and cat_plan also succeed past int32.
+    with FakeTensorMode():
+        fake_a = ConvRotTrellisTensor.from_storage(
+            {
+                "bitstreams": torch.empty((shard_rows, bpb), dtype=torch.uint8),
+                "block_scales": torch.empty((shard_rows, 1), dtype=torch.uint8),
+                "scale": torch.empty((shard_rows, 1), dtype=torch.float32),
+            },
+            meta,
+        )
+        fake_b = ConvRotTrellisTensor.from_storage(
+            {
+                "bitstreams": torch.empty((shard_rows, bpb), dtype=torch.uint8),
+                "block_scales": torch.empty((shard_rows, 1), dtype=torch.uint8),
+                "scale": torch.empty((shard_rows, 1), dtype=torch.float32),
+            },
+            meta,
+        )
+        fake_plan = QuantizedWeight.cat_plan([fake_a, fake_b], dim=0)
+        assert "row_offsets" not in fake_plan.slots
+        fake_merged = torch.cat([fake_a, fake_b], dim=0)
+        assert fake_merged.shape == (total_rows, 128)
+
+    # Materializing int32 row_offsets (promotion to variable-row or mixed cat/stack_plan)
+    # must still fail closed with ValueError.
+    v_small = make_trellis_2d(4, 128, block_size=128, group_size=64, widths=(64, 80))
+    v_meta = v_small.to("meta")
+    other_width = _meta_uniform(shard_rows, width=64)
+    other_width_total = _meta_uniform(total_rows, width=64)
+    for bad_call in (
+        lambda: huge.align_storage_layout_plan(v_meta),
+        lambda: huge.align_storage_layout(v_meta),
+        lambda: QuantizedWeight.cat_plan([shard_a, other_width], dim=0),
+        lambda: QuantizedWeight.cat_plan(
+            [huge, v_meta], dim=0, cpu_slots=[None, {"row_offsets": v_small.row_offsets}]
+        ),
+        lambda: QuantizedWeight.stack_plan([merged, other_width_total], dim=0),
+    ):
+        with pytest.raises(ValueError, match="exceed int32 range"):
+            bad_call()
