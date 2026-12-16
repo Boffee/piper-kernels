@@ -262,6 +262,7 @@ def test_write_stage_rules_validates_and_updates_json_in_place(tmp_path: Path) -
         )
     assert dest.read_text(encoding="utf-8") == before
 
+    before_sm120_prov = json.loads(before)["sm120"].get("provenance")
     sm120_rules = nv_t.ARCH_TUNINGS["sm120"].frozen.rules
     out_path, changed = engine.write_stage_rules(
         nv_frozen,
@@ -275,7 +276,7 @@ def test_write_stage_rules_validates_and_updates_json_in_place(tmp_path: Path) -
     written = json.loads(dest.read_text(encoding="utf-8"))
     assert written["sm121"]["inherits"] == "sm120"
     assert written["sm121"]["provenance"]["frozen"]["gpu"] == "DGX Spark"
-    assert "frozen" not in written["sm120"].get("provenance", {})
+    assert written["sm120"].get("provenance") == before_sm120_prov
 
     _, changed_again = engine.write_stage_rules(
         nv_frozen,
@@ -838,7 +839,7 @@ def test_all_registered_autotune_search_spaces_are_valid_on_cpu() -> None:
 
     # Partial-shape subsets must not drop candidates on missing catch-all dims.
     partial_frozen = engine.replace(nv_stages.FROZEN, shapes=((128, 16),))
-    assert "28 coarse / 84 total candidates" in engine.describe_stage_space(partial_frozen, sm120)
+    assert "28 coarse / 132 total candidates" in engine.describe_stage_space(partial_frozen, sm120)
 
     # Every field across all 32 vendor ArchTuning tables is writable (0 manual/report-only).
     coverage = engine.stage_coverage_summary()
@@ -1676,3 +1677,227 @@ def test_sparse_piper_bound_cache_skips_capture_and_spills() -> None:
     sp_harness.launch_prepared_attention_fixture(fake_fix, fake_be, target, bound_cache)
     assert len(bound_cache) == 1
     assert bind_calls == 3
+
+
+def test_max_spill_bytes_benchmarking_context_and_provenance_status(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify per-stage spill budget, is_benchmarking() contextvar, and provenance status."""
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    target = AcceleratorTarget("cuda", "sm120")
+
+    seen_bench_states: list[bool] = []
+    c_clean = _SampleCfg(bm=16, warps=2)
+    c_budget = _SampleCfg(bm=32, warps=4)
+    c_over = _SampleCfg(bm=64, warps=8)
+    spills_by_cfg = {c_clean: 0, c_budget: 24, c_over: 32}
+    lat_by_cfg = {c_clean: 5.0, c_budget: 2.0, c_over: 1.0}
+
+    def _runner(cfg: _SampleCfg) -> torch.Tensor:
+        seen_bench_states.append(engine.is_benchmarking())
+        return torch.ones(4, dtype=torch.float32)
+
+    last_cfg: list[_SampleCfg] = []
+
+    def _tracking_runner(cfg: _SampleCfg) -> torch.Tensor:
+        last_cfg.append(cfg)
+        return _runner(cfg)
+
+    def _fake_bench(fn: object, _warmup: int, _rep: int) -> float:
+        assert callable(fn)
+        assert engine.is_benchmarking() is True
+        fn()
+        return lat_by_cfg[last_cfg[-1]]
+
+    defn = engine.StageDefinition(
+        stage_id="synthetic.spill_budget",
+        backends=("cuda",),
+        description="Per-stage spill budget test",
+        shapes=(1,),
+        space=(
+            engine.CandidateFamily(
+                _SampleCfg,
+                axes={("bm", "warps"): ((16, 2), (32, 4), (64, 8))},
+            ),
+        ),
+        prepare=lambda _d, _t: engine.StageHarness(runners=lambda _s: _tracking_runner),
+        max_spill_bytes=24,
+    )
+    harness = engine.StageHarness(
+        runners=lambda _s: _tracking_runner,
+        spills=lambda _s, cfg: spills_by_cfg[cfg],
+    )
+    assert engine.is_benchmarking() is False
+    report = engine.tune_stage(
+        defn,
+        harness,
+        target,
+        engine.TournamentConfig(require_zero_spill=True),
+        bench_fn=_fake_bench,
+    )
+    assert engine.is_benchmarking() is False
+    assert report.results[0].winner == c_budget
+    assert dict(report.results[0].rejected) == {"spill": 1}
+    assert False in seen_bench_states
+    assert True in seen_bench_states
+
+    # Source hash is deterministic 12-char hex and provenance status covers registered SM120 stages.
+    src_hash = engine.compute_source_hash(nv_stages.nv_tuning)
+    assert src_hash is not None
+    assert len(src_hash) == 12
+    assert src_hash == engine.compute_source_hash(nv_stages.nv_tuning)
+    prov = engine.make_provenance(
+        gpu_name="Fake GPU",
+        target=target,
+        source_hash=src_hash,
+        require_zero_spill=True,
+        cuda_graph=True,
+    )
+    assert prov["src_hash"] == src_hash
+    assert prov["zero_spill"] is True
+    assert prov["cuda_graph"] is True
+
+    statuses = engine.stage_provenance_status("sm120", selectors=["trellis_kv.frozen"])
+    assert len(statuses) == 1
+    assert statuses[0]["stage_id"] == "trellis_kv.frozen"
+    assert statuses[0]["status"] in ("FRESH", "STALE", "MANUAL", "INHERITED")
+
+
+def test_cold_weight_ring_views_and_benchmarking_rotation() -> None:
+    """Verify ColdWeightRing 16B-aligned disjoint views and is_benchmarking() rotation."""
+    ring_i8 = engine.ColdWeightRing(
+        torch.device("cpu"), dtype=torch.int8, seed=7, min_bytes=4096, max_bytes=4096
+    )
+    primary = torch.zeros((13, 17), dtype=torch.int8)  # 221 B -> 224 B aligned stride
+    views = ring_i8.views(primary, max_slots=8, align_bytes=16)
+    assert len(views) == 8
+    assert views[0] is primary
+    offsets = [v.storage_offset() for v in views[1:]]
+    assert offsets == [i * 224 for i in range(7)]
+    assert all(v.shape == primary.shape and v.dtype is torch.int8 for v in views)
+
+    ring_u8 = engine.ColdWeightRing(
+        torch.device("cpu"), dtype=torch.uint8, seed=9, min_bytes=1024, max_bytes=1024
+    )
+    bs_primary = torch.zeros(300, dtype=torch.uint8)  # 300 B -> 304 B stride -> floor(1024/304)=3
+    bs_views = ring_u8.views(bs_primary, max_slots=16, align_bytes=16)
+    assert len(bs_views) == 3
+    assert bs_views[0] is bs_primary
+
+    seen_parity: list[torch.Tensor] = []
+    out_parity = engine.run_cold_weight_ring(
+        views, lambda w: (seen_parity.append(w), int(w.numel()))[1]
+    )
+    assert out_parity == primary.numel()
+    assert len(seen_parity) == 1
+    assert seen_parity[0] is primary
+
+    seen_bench: list[torch.Tensor] = []
+    tok = engine._BENCHMARKING.set(True)
+    try:
+        out_bench = engine.run_cold_weight_ring(views, lambda w: (seen_bench.append(w), id(w))[1])
+    finally:
+        engine._BENCHMARKING.reset(tok)
+    assert len(seen_bench) == len(views)
+    assert all(a is b for a, b in zip(seen_bench, views, strict=True))
+    assert out_bench == id(views[-1])
+
+
+def test_unaligned_spills_widens_strides_strips_attrs_and_applies_variants(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify unaligned_spills widens i32/==1 strides, strips attrs, and handles variants."""
+
+    class _FakeParam:
+        def __init__(self, name: str, *, is_constexpr: bool = False) -> None:
+            self.name = name
+            self.is_constexpr = is_constexpr
+
+    recorded: list[tuple[dict[str, Any], dict[Any, Any], dict[Any, Any], dict[str, Any]]] = []
+
+    def _make_ast(
+        _fn: object,
+        sig: dict[str, Any],
+        constexprs: dict[Any, Any],
+        attrs: dict[Any, Any],
+    ) -> tuple[dict[str, Any], dict[Any, Any], dict[Any, Any]]:
+        return (dict(sig), dict(constexprs), dict(attrs))
+
+    class _FakeKernel:
+        params = (
+            _FakeParam("x_ptr"),
+            _FakeParam("opt_ptr"),
+            _FakeParam("stride_x"),
+            _FakeParam("stride_unit"),
+            _FakeParam("n"),
+            _FakeParam("block_k", is_constexpr=True),
+        )
+        ASTSource = staticmethod(_make_ast)
+
+    fake_cap = _precompile.CapturedKernelAST(
+        kernel=_FakeKernel,
+        signature={
+            "x_ptr": "*bf16",
+            "opt_ptr": "constexpr",
+            "stride_x": "i32",
+            "stride_unit": "constexpr",
+            "n": "i32",
+            "block_k": "constexpr",
+        },
+        constexprs={(1,): None, (3,): 1, (5,): 32},
+        attrs={(0,): [["tt.divisibility", 16]], (2,): [["tt.divisibility", 16]]},
+        target=GPUTarget("cuda", 120, 32),
+        options={"num_warps": 4},
+    )
+
+    def _fake_compile(
+        src: tuple[dict[str, Any], dict[Any, Any], dict[Any, Any]],
+        *,
+        target: object,
+        options: dict[str, Any],
+    ) -> dict[str, Any]:
+        del target
+        recorded.append((src[0], src[1], src[2], dict(options)))
+        return {"spills": 16 if src[1].get((5,)) == 64 else 0}
+
+    monkeypatch.setattr(engine, "capture_kernel_asts", lambda _fn, kernels=None: [fake_cap])
+    monkeypatch.setattr(engine.triton, "compile", _fake_compile)
+    monkeypatch.setattr(
+        engine, "compiled_spills", lambda compiled, include_amd_sgpr=False: int(compiled["spills"])
+    )
+
+    tgt = AcceleratorTarget("cuda", "sm120")
+    sp = engine.unaligned_spills(
+        tgt,
+        lambda: None,
+        keep_ptr_div16=True,
+        variants=(({}, {}), ({"opt_ptr": "*i32"}, {"block_k": 64})),
+    )
+    assert sp == 16
+    assert len(recorded) == 2
+
+    sig0, const0, attrs0, opts0 = recorded[0]
+    assert sig0["stride_x"] == "i64"
+    assert sig0["stride_unit"] == "i64"
+    assert sig0["n"] == "i32"
+    assert (3,) not in const0  # stride_unit == 1 auto-specialization popped
+    assert const0[(1,)] is None
+    assert const0[(5,)] == 32
+    assert attrs0 == {(0,): [["tt.divisibility", 16]]}  # only *bf16 pointer keeps div16
+    assert opts0 == {"num_warps": 4}
+
+    sig1, const1, attrs1, _ = recorded[1]
+    assert sig1["opt_ptr"] == "*i32"
+    assert (1,) not in const1  # opt_ptr promoted out of constexprs
+    assert const1[(5,)] == 64
+    assert attrs1 == {(0,): [["tt.divisibility", 16]]}
+
+    # keep_ptr_div16=False strips all attrs completely.
+    recorded.clear()
+    engine.unaligned_spills(tgt, lambda: None, keep_ptr_div16=False)
+    assert recorded[0][2] == {}
+
+    # Empty capture raises RuntimeError rather than silently returning 0 spills.
+    monkeypatch.setattr(engine, "capture_kernel_asts", lambda _fn, kernels=None: [])
+    with pytest.raises(RuntimeError, match="without invoking target kernels"):
+        engine.unaligned_spills(tgt, lambda: None)

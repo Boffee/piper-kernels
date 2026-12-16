@@ -8,7 +8,12 @@ from functools import partial
 from piper_kernels._triton.targets import AcceleratorTarget, int8_accumulator_seed_for_width
 from piper_kernels.weights.trellis._layout import VALID_BLOCK_SIZES
 
-from .._planning import resolve_epilogue_plan, resolve_int8_prefill_plan
+from .._planning import (
+    resolve_epilogue_plan,
+    resolve_int8_gemv_routing,
+    resolve_int8_gemv_rows_per_warp,
+    resolve_int8_prefill_plan,
+)
 from ..contracts import (
     BATCH_BLOCK_M,
     TRELLIS_GEMV_BATCH_BLOCK_M,
@@ -93,10 +98,12 @@ def _select_int8_gemv_tile(
         or (batched and chunk_rows > gv.max_batched_rows)
     ):
         return None
-    rpw = (
-        gv.fused_down_rows_per_warp
-        if (is_down and use_fused_down and out_features >= gv.fused_down_rows_per_warp * gv.warps_n)
-        else 1
+    rpw = resolve_int8_gemv_rows_per_warp(
+        is_down=is_down,
+        use_fused_down=use_fused_down,
+        out_features=out_features,
+        warps_n=gv.warps_n,
+        fused_down_rows_per_warp=gv.fused_down_rows_per_warp,
     )
     return Int8GemvTilePlan(gv.batched_block_m if batched else 1, gv.warps_n, rpw)
 
@@ -349,12 +356,13 @@ class AmdMoEBackend:
         if arch is not None and inp.weights_aligned and regime != "prefill":
             gv = arch.int8_gemv
             eff_chunk = min(inp.rows, chunk_rows)
-            num_pairs = eff_chunk * inp.top_k
-            eff_batched = (regime == "batched") and not (
-                eff_chunk <= gv.unbatched_max_rows and num_pairs <= max(1, expected_slots)
-            )
-            use_fused_down = (eff_chunk == 1) or (
-                num_pairs * gv.fused_down_max_pair_ratio_denom <= max(1, expected_slots)
+            eff_batched, use_fused_down = resolve_int8_gemv_routing(
+                is_batched_regime=regime == "batched",
+                eff_chunk=eff_chunk,
+                top_k=inp.top_k,
+                expected_slots=expected_slots,
+                unbatched_max_rows=gv.unbatched_max_rows,
+                fused_down_max_pair_ratio_denom=gv.fused_down_max_pair_ratio_denom,
             )
 
             def _tile(out_f: int, in_f: int, is_down: bool) -> Int8GemvTilePlan | None:

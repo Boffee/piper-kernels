@@ -631,7 +631,7 @@ def test_sm12x_gluon_w8a8_policy_is_bounded() -> None:
             (170, 512, 3072, 4, False),
             (170, 256, 1792, 1, False),
             (170, 2048, 1792, 1, False),
-            (170, 64, 65536, 16, True),
+            (170, 64, 65536, 16, accel.architecture not in ("sm120", "sm121")),
             (80, 4096, 4096, 1, False),
         ):
             sched_k = plan_nvidia_gemv(
@@ -783,10 +783,10 @@ def test_nvidia_tuning_invariants_and_effective_maxnreg() -> None:
     assert biased_cfg.maxnreg is None
 
     biased_splitk_cfg = plan_nvidia_gemv(
-        sm120, 170, 8, out_features=5120, in_features=16384, block_size=128, has_bias=True
+        sm120, 170, 8, out_features=256, in_features=16384, block_size=128, has_bias=True
     )
     nobias_splitk_cfg = plan_nvidia_gemv(
-        sm120, 170, 8, out_features=5120, in_features=16384, block_size=128, has_bias=False
+        sm120, 170, 8, out_features=256, in_features=16384, block_size=128, has_bias=False
     )
     assert biased_splitk_cfg is not None
     assert nobias_splitk_cfg is not None

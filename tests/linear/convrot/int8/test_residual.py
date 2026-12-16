@@ -223,7 +223,7 @@ def test_fused_residual_preserves_projection_rounding(dtype):
 def test_backend_fallback_keeps_residual_semantics(kind, monkeypatch):
     args, residual, start = _case(torch.bfloat16, 129, 192, 97, kind, torch.float32)
     dispatch = int8_dispatch.require_linear_backend(args[0])
-    mock_cuda_target(monkeypatch, (9, 0))
+    mock_cuda_target(monkeypatch, (8, 0))
     reference = _clone_residual(residual)
     projection = dispatch.linear_prepared(*args)
     _residual.apply_residual_add_triton(projection, reference, start)

@@ -1122,16 +1122,30 @@ def test_gpu_m1_launches_single_splitk_kernel() -> None:
     )
     assert launched_simt == ["moe_router_splitk_simt_kernel", "moe_router_reduce_topk_kernel"]
 
-    # Large-batch prefill uses BLAS + single fused-SG Stage-2 launch (no separate shared-gate mm).
-    x128 = torch.randn(128, 2048, device=device, dtype=torch.bfloat16)
-    for sw in (None, sw1, sw3):
-        (ids_128, wts_128), launched_128 = _run_and_capture(
-            lambda sw=sw: moe_router(x128, w, top_k=8, shared_gate_weight=sw)
-        )
-        assert launched_128 == ["moe_router_reduce_topk_kernel"]
-        ref_ids_128, ref_wts_128 = moe_router_reference(x128, w, top_k=8, shared_gate_weight=sw)
-        assert torch.equal(ids_128, ref_ids_128)
-        torch.testing.assert_close(wts_128, ref_wts_128, atol=2e-4, rtol=2e-4)
+    # M=2 (1-launch SIMT on AMD, 2-stage TC on SM12x, 2-stage SIMT on SM8x) and large-batch BLAS.
+    blas_m = 256 if (not is_hip and not is_sm8x) else 128
+    for rows, exp_launch in (
+        (
+            2,
+            ["moe_router_splitk_simt_kernel"]
+            if is_hip
+            else (
+                ["moe_router_splitk_simt_kernel", "moe_router_reduce_topk_kernel"]
+                if is_sm8x
+                else ["moe_router_splitk_tc_kernel", "moe_router_reduce_topk_kernel"]
+            ),
+        ),
+        (blas_m, ["moe_router_reduce_topk_kernel"]),
+    ):
+        xr = torch.randn(rows, 2048, device=device, dtype=torch.bfloat16)
+        for sw in (None, sw1, sw3):
+            (ids_r, wts_r), launched_r = _run_and_capture(
+                lambda xr=xr, sw=sw: moe_router(xr, w, top_k=8, shared_gate_weight=sw)
+            )
+            assert launched_r == exp_launch
+            ref_ids_r, ref_wts_r = moe_router_reference(xr, w, top_k=8, shared_gate_weight=sw)
+            assert torch.equal(ids_r, ref_ids_r)
+            torch.testing.assert_close(wts_r, ref_wts_r, atol=2e-4, rtol=2e-4)
 
     # Strided-K (stride(1) == 2) input and shared_gate on SIMT/TC (M=4, 12) and BLAS (M=72) paths.
     for m in (4, 12, 72):
@@ -1705,11 +1719,12 @@ def test_gpu_prepare_for_parity_and_launches(m: int, hidden_size: int, group_siz
         amd_fused_simt = is_hip and (
             m == 1 or (m <= 8 and m * (num_experts + 1) * hidden_size <= 3_200_000)
         )
+        tc_max_rows = 128 if (not is_hip and not is_sm8x) else 64
         if m == 1 or amd_fused_simt:
             assert launched == ["moe_router_splitk_simt_kernel"]
         elif is_sm8x and m <= 8:
             assert launched == ["moe_router_splitk_simt_kernel", "moe_router_reduce_topk_kernel"]
-        elif m <= 64:
+        elif m <= tc_max_rows:
             assert launched == ["moe_router_splitk_tc_kernel", "moe_router_reduce_topk_kernel"]
         else:
             assert launched == ["moe_router_reduce_topk_kernel"]

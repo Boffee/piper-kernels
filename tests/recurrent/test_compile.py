@@ -1102,7 +1102,11 @@ def test_gdn_and_gate_kernels_secondary_targets_smoke_compile_zero_spills(
             for spec in groups["conv_recurrent_d128"]
             if _constexpr(spec[0], "has_conv")
             and _constexpr(spec[0], "use_qk_l2norm")
-            and (_constexpr(spec[0], "fuse_norm") or spec[0].signature["o_ptr"] == "*fp32")
+            and (
+                _constexpr(spec[0], "fuse_norm")
+                or _constexpr(spec[0], "fuse_norm_split_v")
+                or spec[0].signature["o_ptr"] == "*fp32"
+            )
         ),
         groups["conv_recurrent_spec_verify"][0],
         next(

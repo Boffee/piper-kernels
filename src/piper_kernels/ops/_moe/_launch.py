@@ -347,6 +347,8 @@ def _int8_gemv_const(
     per_expert: bool,
     is_splitk: bool,
     is_amd_hip: bool,
+    pdl_wait: bool = False,
+    pdl_launch_dependents: bool = False,
 ) -> dict[str, object]:
     return {
         "block_m": sched.block_m,
@@ -357,11 +359,18 @@ def _int8_gemv_const(
         "per_expert_input": per_expert,
         "is_splitk": is_splitk,
         "is_amd_hip": is_amd_hip,
+        "pdl_wait": pdl_wait,
+        "pdl_launch_dependents": pdl_launch_dependents,
     }
 
 
 def _int8_down_fused_const(
-    sched: Int8GemvTilePlan, vec_u32: int, slot_map: bool, acc: bool, is_amd_hip: bool
+    sched: Int8GemvTilePlan,
+    vec_u32: int,
+    slot_map: bool,
+    acc: bool,
+    is_amd_hip: bool,
+    pdl_wait: bool = False,
 ) -> dict[str, object]:
     return {
         "warps_n": sched.warps_n,
@@ -370,6 +379,7 @@ def _int8_down_fused_const(
         "has_slot_map": slot_map,
         "accumulate": acc,
         "is_amd_hip": is_amd_hip,
+        "pdl_wait": pdl_wait,
     }
 
 
@@ -660,6 +670,8 @@ def launch_int8_gemv(  # noqa: PLR0913 - launches shared Gluon INT8 GEMV
     is_splitk: bool,
     is_amd_hip: bool,
     schedule: Int8GemvTilePlan,
+    pdl_wait: bool = False,
+    pdl_launch_dependents: bool = False,
 ) -> None:
     """Launch shared zero-SMEM Gluon ConvRot INT8 MoE GEMV."""
     if out_features <= 0 or in_features <= 0:
@@ -682,8 +694,17 @@ def launch_int8_gemv(  # noqa: PLR0913 - launches shared Gluon INT8 GEMV
         split_k=split_k,
     )
     const = _int8_gemv_const(
-        schedule, vec_u32, batched, routing.has_slot_map, per_expert_input, is_splitk, is_amd_hip
+        schedule,
+        vec_u32,
+        batched,
+        routing.has_slot_map,
+        per_expert_input,
+        is_splitk,
+        is_amd_hip,
+        pdl_wait,
+        pdl_launch_dependents,
     )
+    pdl_opts: dict[str, object] = {"launch_pdl": True} if pdl_wait else {}
     dev = x_q.device
     with device_context(dev):
         partial, done_cnt = alloc_fused_splitk_scratch(
@@ -700,7 +721,7 @@ def launch_int8_gemv(  # noqa: PLR0913 - launches shared Gluon INT8 GEMV
             None if batched else routing.expert_to_slot,
             routing.tile_slots, routing.tile_pair_ids, output, partial, done_cnt, out_features,
             k_vec, w_stride, w_scale.stride(0), routing.num_experts, num_slots, routing.num_pairs,
-            routing.top_k, grid_tiles, split_k, **const, num_warps=schedule.warps_n,
+            routing.top_k, grid_tiles, split_k, **const, num_warps=schedule.warps_n, **pdl_opts,
         )  # fmt: skip
 
 
@@ -719,19 +740,23 @@ def launch_int8_down_fused(  # noqa: PLR0913 - launches fused INT8 down_proj + r
     accumulate: bool,
     is_amd_hip: bool,
     schedule: Int8GemvTilePlan,
+    pdl_wait: bool = False,
 ) -> None:
     """Launch shared fused sparse-decode Gluon ConvRot INT8 ``down_proj`` + weighted reduce."""
     if out_features <= 0 or in_features <= 0 or output.shape[0] <= 0:
         return
     x_u32, vec_u32, k_vec, w_stride = _prepare_gemv_u32_args(x_q, w_q, in_features)
     grid = (triton.cdiv(out_features, schedule.warps_n * schedule.rows_per_warp), output.shape[0])
-    const = _int8_down_fused_const(schedule, vec_u32, routing.has_slot_map, accumulate, is_amd_hip)
+    const = _int8_down_fused_const(
+        schedule, vec_u32, routing.has_slot_map, accumulate, is_amd_hip, pdl_wait
+    )
+    pdl_opts: dict[str, object] = {"launch_pdl": True} if pdl_wait else {}
     with device_context(x_q.device):
         moe_int8_down_fused_kernel[grid](
             x_u32, x_scale.reshape(-1), w_q, w_scale, routing.topk_ids_flat, topk_weights_flat,
             routing.expert_to_slot, output, out_features, output.stride(0), k_vec, w_stride,
             w_scale.stride(0), routing.num_experts, num_slots, routing.top_k,
-            **const, num_warps=schedule.warps_n,
+            **const, num_warps=schedule.warps_n, **pdl_opts,
         )  # fmt: skip
 
 
@@ -745,9 +770,11 @@ def compile_int8_gemv(
     batched: bool,
     per_expert_input: bool,
     is_splitk: bool,
+    use_pdl: bool = False,
     compile_fn: TritonCompileFn = default_triton_compile,
 ) -> triton.compiler.CompiledKernel:
     """Compile the shared Gluon ConvRot INT8 MoE GEMV kernel offline."""
+    pdl_wait = use_pdl and (per_expert_input or batched)
     const = _int8_gemv_const(
         schedule,
         resolve_int8_vec_u32(in_features),
@@ -756,6 +783,8 @@ def compile_int8_gemv(
         per_expert_input,
         is_splitk,
         target.backend == "hip",
+        pdl_wait=pdl_wait,
+        pdl_launch_dependents=use_pdl,
     )
     fuse_splitk = (not per_expert_input) and is_splitk
     return compile_gluon(
@@ -771,6 +800,7 @@ def compile_int8_gemv(
             "partial_ptr": opt_ptr(fuse_splitk, "*i32"),
             "done_cnt_ptr": opt_ptr(fuse_splitk, "*i32"),
         },
+        options={"launch_pdl": True} if pdl_wait else None,
         num_warps=schedule.warps_n,
         compile_fn=compile_fn,
     )
@@ -784,6 +814,7 @@ def compile_int8_down_fused(
     logical_dtype: torch.dtype,
     has_slot_map: bool,
     accumulate: bool,
+    use_pdl: bool = False,
     compile_fn: TritonCompileFn = default_triton_compile,
 ) -> triton.compiler.CompiledKernel:
     """Compile shared fused sparse-decode Gluon ConvRot INT8 ``down_proj`` + reduce offline."""
@@ -794,6 +825,7 @@ def compile_int8_down_fused(
         has_slot_map,
         accumulate,
         target.backend == "hip",
+        pdl_wait=use_pdl,
     )
     return compile_gluon(
         moe_int8_down_fused_kernel,
@@ -805,6 +837,7 @@ def compile_int8_down_fused(
             "output_ptr": out_ty,
             "out_row_stride": "i64",
         },
+        options={"launch_pdl": True} if use_pdl else None,
         num_warps=schedule.warps_n,
         compile_fn=compile_fn,
     )

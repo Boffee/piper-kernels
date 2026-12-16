@@ -16,6 +16,7 @@ from .._tuning import (
     Int8PrefillTuning,
     match_int8_prefill_config,
     validate_epilogue_config,
+    validate_int8_gemv_common,
     validate_int8_prefill_tuning,
     validate_trellis_scratch_bytes,
 )
@@ -23,8 +24,6 @@ from .._tuning import (
 VENDOR_STAGES: frozenset[str] = frozenset({"use_int8_accumulator_seed", "coop_decode"})
 
 _VALID_BLOCK_SIZES = (16, 32, 64, 128, 256)
-_VALID_INT8_GEMV_WARPS = (2, 4, 8)
-_VALID_INT8_GEMV_BLOCK_M = (4, 8)
 _VALID_TRELLIS_GEMV_KINDS = ("1w", "batched_short", "batched_lds", "batched_general")
 _VALID_SHORT_BPR = frozenset({1, 2, 3})
 _VALID_LDS_BPR = frozenset({4, 8, 12, 16})
@@ -152,21 +151,19 @@ def _validate_coop_decode(cfg: AmdCoopDecodeConfig, *, label: str) -> None:
 
 
 def _validate_int8_gemv(cfg: AmdInt8GemvConfig, *, label: str) -> None:
-    if (
-        not _is_exact_int(cfg.max_batched_rows)
-        or not 1 <= cfg.max_batched_rows <= 16
-        or not _is_exact_int(cfg.unbatched_max_rows)
-        or not 1 <= cfg.unbatched_max_rows <= cfg.max_batched_rows
-        or not _is_exact_int(cfg.fused_down_max_pair_ratio_denom)
-        or cfg.fused_down_max_pair_ratio_denom <= 0
-        or not _is_exact_int(cfg.warps_n)
-        or cfg.warps_n not in _VALID_INT8_GEMV_WARPS
-        or not _is_exact_int(cfg.fused_down_rows_per_warp)
-        or cfg.fused_down_rows_per_warp not in (1, 2)
-        or not _is_exact_int(cfg.batched_block_m)
-        or cfg.batched_block_m not in _VALID_INT8_GEMV_BLOCK_M
-    ):
+    if not _is_exact_int(cfg.max_batched_rows) or not 1 <= cfg.max_batched_rows <= 16:
         raise ValueError(f"{label}: invalid AmdInt8GemvConfig: {cfg}")
+    validate_int8_gemv_common(
+        warps=(cfg.warps_n,),
+        batched_block_m=cfg.batched_block_m,
+        unbatched_max_rows=cfg.unbatched_max_rows,
+        max_unbatched_rows=cfg.max_batched_rows,
+        fused_down_max_pair_ratio_denom=cfg.fused_down_max_pair_ratio_denom,
+        allow_zero_ratio_denom=False,
+        fused_down_rows_per_warp=cfg.fused_down_rows_per_warp,
+        label=label,
+        cfg=cfg,
+    )
 
 
 def _validate_trellis_gemv(tg: AmdTrellisGemvTuning, *, label: str) -> None:

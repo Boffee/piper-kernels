@@ -211,34 +211,32 @@ class NvidiaBackend:
         arch = self._resolve_arch(target)
         return arch is not None and plan.gemm_kernel in arch.gemm.swiglu_kernels
 
-    def _can_use_dp4a_gemv(
+    def _resolve_dp4a_gemv_arch(
         self,
         target: AcceleratorTarget | None,
         plan: LinearExecutionPlan,
         operands: GemmOperands,
-    ) -> bool:
+    ) -> NvidiaArchTuning | None:
         m, k = operands.input_qdata.shape
         if (
             not plan.allow_dp4a_gemv
             or plan.gemm_kernel != "triton"
-            or plan.gemm_specialize_m
-            or not plan.gemm_explicit_bias_fma
             or operands.input_qdata.device.type != "cuda"
         ):
-            return False
+            return None
         resolved = (
             AcceleratorTarget.from_device(operands.input_qdata.device) if target is None else target
         )
         arch = self._resolve_arch(resolved)
         total_n = operands.weight_qdata.shape[0] * (2 if operands.paired else 1)
         if arch is None or not _dp4a_shape_eligible(arch.gemv, m, total_n, k):
-            return False
+            return None
         tensors = (
             (operands.input_qdata, operands.weight_qdata, operands.second_weight)
             if operands.paired
             else (operands.input_qdata, operands.weight_qdata)
         )
-        return launch.dp4a_operands_aligned(*tensors)
+        return arch if launch.dp4a_operands_aligned(*tensors) else None
 
     def launch_prepared_linear(
         self,
@@ -251,8 +249,9 @@ class NvidiaBackend:
         """Launch the plan's NVIDIA GEMM kernel, falling back to grouped Triton if unaligned."""
         del logical_dtype
         plan = execution_plan
-        if self._can_use_dp4a_gemv(target, plan, operands):
-            launch.launch_dp4a_gemv(operands)
+        gemv_arch = self._resolve_dp4a_gemv_arch(target, plan, operands)
+        if gemv_arch is not None:
+            launch.launch_dp4a_gemv(operands, use_pdl=gemv_arch.use_pdl)
             return
         if plan.gemm_kernel != "triton":
             aligned_tensors = (
@@ -267,7 +266,17 @@ class NvidiaBackend:
                 else:
                     launch.launch_gluon_async_copy_gemm(operands, spec)
                 return
-            plan = self.grouped_triton_plan(plan)
+            resolved = (
+                AcceleratorTarget.from_device(operands.input_qdata.device)
+                if target is None
+                else target
+            )
+            arch = self._resolve_arch(resolved)
+            plan = (
+                self.grouped_triton_plan(plan)
+                if arch is None
+                else _replace_gemm_config(plan, arch.gemm.fallback)
+            )
         launch.launch_triton_gemm(operands, plan)
 
     def supports_prepared_swiglu(
@@ -351,7 +360,7 @@ class NvidiaBackend:
         if _dp4a_shape_eligible(arch.gemv, m, total_n, k) and launch.dp4a_operands_aligned(
             operands.input_qdata, *weight_qdata
         ):
-            launch.launch_dp4a_multi_gemv(operands)
+            launch.launch_dp4a_multi_gemv(operands, use_pdl=arch.use_pdl)
             return True
         plan = self.multi_gemm_plan(target)
         return False if plan is None else try_launch_int8_multi(operands, plan)

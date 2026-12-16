@@ -305,8 +305,8 @@ def test_default_int8_parity() -> None:
 def test_convrot_int8_sm8x_tier_smoothing_caps_distinct_configs() -> None:
     """Verify SM8x dynamic-M smoothing caps configs, preserves steady, and maps N<=128."""
     sm89_desc = engine.describe_stage_space(nv_int8_stages.GEMM, AcceleratorTarget("cuda", "sm89"))
-    assert "Production coverage: 40/40" in sm89_desc
-    assert "NvidiaGemmConfig[gluon_tma] (active on 0/40 shapes)" in sm89_desc
+    assert "Production coverage: 44/44" in sm89_desc
+    assert "NvidiaGemmConfig[gluon_tma] (active on 0/44 shapes)" in sm89_desc
 
     cfg_cls = nv_int8_stages.nv_tuning.NvidiaGemmConfig
     c_16_a = cfg_cls("triton", 16, 64, 128, 4, 4, 0, False, True)
@@ -383,7 +383,11 @@ def test_nvidia_int8_gemv_spill_probe_and_multi_gemm_gemv_isolation(
             expected_include_amd_sgpr=False,
         ),
     )
-    monkeypatch.setattr(nv_int8_stages.nv_launch, "launch_dp4a_gemv", gemv_launches.append)
+    monkeypatch.setattr(
+        nv_int8_stages.nv_launch,
+        "launch_dp4a_gemv",
+        lambda ops, **_kw: gemv_launches.append(ops),
+    )
 
     gemv_harness = nv_int8_stages.GEMV.prepare(cpu, sm80)
     assert gemv_harness.spills is not None

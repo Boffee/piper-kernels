@@ -30,20 +30,22 @@ _RECURRENT_BLOCK_K_VALUES: tuple[int, ...] = (16, 32, 64, 128, 256)
 
 @dataclass(frozen=True, slots=True)
 class NvidiaGdnRecurrentConfig:
-    """NVIDIA leaf launch knobs for one ``block_k`` bucket of ``gdn_recurrent_kernel``."""
+    """NVIDIA leaf knobs for one ``(block_k, seq_len)`` bucket of ``gdn_recurrent_kernel``."""
 
     block_v: int
     num_warps: int
     wide_v_verify_or_many_heads: bool = False
+    prefer_full_rms_norm: bool = False
     fuse_norm_split_v: bool = False
 
 
 @dataclass(frozen=True, slots=True)
 class NvidiaGdnRecurrentRule:
-    """First-match ``block_k <= max_block_k`` rule selecting an ``NvidiaGdnRecurrentConfig``."""
+    """First-match ``(block_k, seq_len)`` rule selecting an ``NvidiaGdnRecurrentConfig``."""
 
     cfg: NvidiaGdnRecurrentConfig
     max_block_k: int | None = None
+    max_seq_len: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,6 +75,10 @@ def _validate_recurrent_config(cfg: NvidiaGdnRecurrentConfig, *, label: str) -> 
             f"{label}: wide_v_verify_or_many_heads must be a bool, "
             f"got {cfg.wide_v_verify_or_many_heads!r}"
         )
+    if not isinstance(cfg.prefer_full_rms_norm, bool):
+        raise ValueError(
+            f"{label}: prefer_full_rms_norm must be a bool, got {cfg.prefer_full_rms_norm!r}"
+        )
     if not isinstance(cfg.fuse_norm_split_v, bool):
         raise ValueError(
             f"{label}: fuse_norm_split_v must be a bool, got {cfg.fuse_norm_split_v!r}"
@@ -100,8 +106,15 @@ def _validate_recurrent_tuning(tuning: NvidiaGdnRecurrentTuning, *, label: str) 
                 f"{label}: max_block_k must be in {_RECURRENT_BLOCK_K_VALUES} or None, "
                 f"got {rule.max_block_k!r}"
             )
+        if rule.max_seq_len is not None and (
+            type(rule.max_seq_len) is not int or rule.max_seq_len < 1
+        ):
+            raise ValueError(
+                f"{label}: max_seq_len must be a positive int or None, got {rule.max_seq_len!r}"
+            )
         _validate_recurrent_config(rule.cfg, label=label)
-    if tuning.rules[-1].max_block_k is not None:
+    last = tuning.rules[-1]
+    if last.max_block_k is not None or last.max_seq_len is not None:
         raise ValueError(f"{label}: rules must end with an unconditional catch-all rule")
 
 
@@ -109,10 +122,13 @@ def match_gdn_recurrent_config(
     rules: tuple[NvidiaGdnRecurrentRule, ...],
     *,
     block_k: int,
+    seq_len: int = 1,
 ) -> NvidiaGdnRecurrentConfig:
-    """Match the first ``NvidiaGdnRecurrentRule`` covering ``block_k``."""
+    """Match the first ``NvidiaGdnRecurrentRule`` covering ``(block_k, seq_len)``."""
     for rule in rules:
-        if rule.max_block_k is None or block_k <= rule.max_block_k:
+        if (rule.max_block_k is None or block_k <= rule.max_block_k) and (
+            rule.max_seq_len is None or seq_len <= rule.max_seq_len
+        ):
             return rule.cfg
     return rules[-1].cfg
 

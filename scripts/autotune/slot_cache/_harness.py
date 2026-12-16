@@ -43,6 +43,7 @@ from ..engine import (
     StageDefinition,
     StageHarness,
     VendorPlugin,
+    is_benchmarking,
     max_kernel_spills,
 )
 
@@ -460,7 +461,8 @@ def run_uva_transfer(
     use_pdl: bool = False,
 ) -> torch.Tensor:
     """Reset device slab on-stream, run ``launch_uva_transfer_slabs``, and return device slab."""
-    fix.slab.device.zero_()
+    if not is_benchmarking():
+        fix.slab.device.zero_()
     launch_uva_transfer_slabs(
         (fix.slab,),
         copy_host_ids=fix.copy_host_ids,
@@ -485,8 +487,10 @@ def run_uva_put(
     assert fix.src is not None
     assert fix.copy_src_ids is not None
     assert fix.host_verify is not None
-    fix.slab.device.zero_()
-    fix.slab.host.copy_(fix.dev_zeros, non_blocking=True)
+    verifying = not is_benchmarking()
+    if verifying:
+        fix.slab.device.zero_()
+        fix.slab.host.copy_(fix.dev_zeros, non_blocking=True)
     launch_uva_put(
         src=fix.src,
         host=fix.slab.host,
@@ -506,8 +510,10 @@ def run_uva_put(
         target=target,
         backend=backend,
     )
-    fix.host_verify.copy_(fix.slab.host, non_blocking=True)
-    return torch.stack((fix.slab.device, fix.host_verify))
+    if verifying:
+        fix.host_verify.copy_(fix.slab.host, non_blocking=True)
+        return torch.stack((fix.slab.device, fix.host_verify))
+    return fix.slab.device
 
 
 def run_scatter_slabs(
@@ -516,7 +522,8 @@ def run_scatter_slabs(
     backend: SlotCacheBackend,
 ) -> torch.Tensor:
     """Reset device slab on-stream, run ``launch_scatter_slabs``, and return device slab."""
-    fix.slab.device.zero_()
+    if not is_benchmarking():
+        fix.slab.device.zero_()
     scatter_op = ScatterSlabOperands(
         src=fix.slab.host,
         dst=fix.slab.device,
@@ -680,11 +687,14 @@ def build_pdl_harness(
     target: AcceleratorTarget,
     make_be: Callable[[bool], SlotCacheBackend],
 ) -> StageHarness[str, bool]:
-    """Build a Model C harness covering S3-FIFO planner -> UVA transfer PDL overlap."""
+    """Build a Model C harness covering S3-FIFO -> UVA transfer and wave-plan -> wave-map PDL."""
     fix_s3 = make_s3_fifo_fixture(
         dev, num_items=256, num_resident=64, num_scratch=16, num_ids=64, seed=502
     )
     fix_tr = make_transfer_fixture(dev, num_slots=256, slot_bytes=16384, with_src=False, seed=503)
+    fix_ewma = make_ewma_fixture(
+        dev, num_items=512, num_resident=128, num_scratch=16, num_requested=128, seed=504
+    )
 
     def _run_s3_pair(be: SlotCacheBackend) -> torch.Tensor:
         copy_h, copy_v, num_copies, out_slots, max_copies = _s3_fifo_fetch(
@@ -702,6 +712,22 @@ def build_pdl_harness(
         )
         return out_slots
 
+    def _run_waves_pair(be: SlotCacheBackend) -> torch.Tensor:
+        run_directory_plan_waves(fix_ewma, target, be)
+        launch_build_wave_map(
+            miss_items=fix_ewma.out_miss_items,
+            num_misses=fix_ewma.out_num_misses,
+            wave_to_slot=fix_ewma.wave_to_slot,
+            num_resident=int(fix_ewma.slot_to_item.shape[0]),
+            num_scratch=int(fix_ewma.scratch_items.shape[0]),
+            slot_base=0,
+            wave=0,
+            double_buffer=False,
+            target=target,
+            backend=be,
+        )
+        return fix_ewma.wave_to_slot
+
     def spills(_shape: str, on: bool) -> int:
         be = make_be(on)
         return max_kernel_spills(
@@ -715,11 +741,22 @@ def build_pdl_harness(
                     slot_cache_uva_transfer_u32_kernel,
                     lambda: run_uva_transfer(fix_tr, target, be, use_pdl=True),
                 ),
+                (
+                    slot_cache_directory_plan_waves_kernel,
+                    lambda: run_directory_plan_waves(fix_ewma, target, be),
+                ),
+                (
+                    slot_cache_build_wave_map_kernel,
+                    lambda: run_build_wave_map(fix_ewma, target, be),
+                ),
             ],
         )
 
     def runners(_shape: str) -> list[Callable[[bool], torch.Tensor]]:
-        return [lambda on: _run_s3_pair(make_be(on))]
+        return [
+            lambda on: _run_s3_pair(make_be(on)),
+            lambda on: _run_waves_pair(make_be(on)),
+        ]
 
     return StageHarness(runners=runners, spills=spills, check=exact_tensor_parity)
 

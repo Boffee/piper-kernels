@@ -11,7 +11,7 @@ import triton.language as tl
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
-from piper_kernels._triton.primitives import arrive_last_cta
+from piper_kernels._triton.primitives import arrive_last_cta, gdc_launch_dependents, gdc_wait
 
 from ._tile_helpers import (
     _gluon_reduce_splitk_rows,
@@ -164,6 +164,23 @@ def _gemv_k_step(
 
     # Load weights once and stream active inputs one at a time to stay spill-free up to block_m=8.
     w0 = _load_u32_vec(wq_u32_ptr + w_row_base + kb, kb, z_w, k64, masked, True)
+    return _gemv_accum_w_lanes(
+        w0, xq_u32_ptr, z_w, kb, k64,
+        m0, m1, m2, m3, m4, m5, m6, m7, v1, v2, v3, v4, v5, v6, v7,
+        a0, a1, a2, a3, a4, a5, a6, a7,
+        acc_layout, warps_n, vec_u32, block_m, masked, is_amd_hip,
+    )  # fmt: skip
+
+
+@gluon.jit
+def _gemv_accum_w_lanes(
+    w0, xq_u32_ptr, z_w, kb, k64,
+    m0, m1, m2, m3, m4, m5, m6, m7, v1, v2, v3, v4, v5, v6, v7,
+    a0, a1, a2, a3, a4, a5, a6, a7,
+    acc_layout: gl.constexpr, warps_n: gl.constexpr, vec_u32: gl.constexpr,
+    block_m: gl.constexpr, masked: gl.constexpr, is_amd_hip: gl.constexpr,
+):  # fmt: skip
+    """Stream active inputs one at a time against already-loaded ``w0`` to stay spill-free."""
     a0 = _accum_lane(
         w0, xq_u32_ptr, m0, True, a0, z_w, kb, k64, acc_layout, warps_n, vec_u32, masked, is_amd_hip
     )
@@ -203,23 +220,48 @@ def _gemv_k_step(
 
 
 @gluon.jit
+def _down_fused_accum_w(
+    w0, w1, xq_u32_ptr, x_row_base, z_w, kb, k64, a0, a1,
+    acc_layout: gl.constexpr, warps_n: gl.constexpr, rows_per_warp: gl.constexpr,
+    vec_u32: gl.constexpr, masked: gl.constexpr, is_amd_hip: gl.constexpr,
+):  # fmt: skip
+    """Load one K-slice of input and accumulate INT8 dot products against ``(w0, w1)``."""
+    xv = _load_u32_vec(xq_u32_ptr + x_row_base + z_w + kb, kb, z_w, k64, masked, False)
+    a0 = _dot4_vec_multi(w0, xv, a0, acc_layout, warps_n, vec_u32, is_amd_hip)
+    if rows_per_warp == 2:
+        a1 = _dot4_vec_multi(w1, xv, a1, acc_layout, warps_n, vec_u32, is_amd_hip)
+    return a0, a1
+
+
+@gluon.jit
+def _load_down_scales(w_scale_ptr, slot_scale_base, n0_acc, n1_acc, rows_per_warp: gl.constexpr):
+    """Load 1-2 per-row weight scales for ``moe_int8_down_fused_kernel``."""
+    ws0 = gl.load(w_scale_ptr + slot_scale_base + n0_acc).to(gl.float32)
+    ws1 = (
+        gl.load(w_scale_ptr + slot_scale_base + n1_acc).to(gl.float32)
+        if rows_per_warp == 2
+        else ws0
+    )
+    return ws0, ws1
+
+
+@gluon.jit
 def _down_fused_k_step(
     xq_u32_ptr, wq_u32_ptr, x_row_base, w0_base, w1_base, z_w, kb, k64, a0, a1,
     acc_layout: gl.constexpr, warps_n: gl.constexpr, rows_per_warp: gl.constexpr,
     vec_u32: gl.constexpr, masked: gl.constexpr, is_amd_hip: gl.constexpr,
 ):  # fmt: skip
     """Load one K-slice of input and 1-2 down_proj rows and accumulate INT8 dot products."""
-    xv = _load_u32_vec(xq_u32_ptr + x_row_base + z_w + kb, kb, z_w, k64, masked, False)
     w0 = _load_u32_vec(wq_u32_ptr + w0_base + kb, kb, z_w, k64, masked, True)
     w1 = (
         _load_u32_vec(wq_u32_ptr + w1_base + kb, kb, z_w, k64, masked, True)
         if rows_per_warp == 2
         else w0
     )
-    a0 = _dot4_vec_multi(w0, xv, a0, acc_layout, warps_n, vec_u32, is_amd_hip)
-    if rows_per_warp == 2:
-        a1 = _dot4_vec_multi(w1, xv, a1, acc_layout, warps_n, vec_u32, is_amd_hip)
-    return a0, a1
+    return _down_fused_accum_w(
+        w0, w1, xq_u32_ptr, x_row_base, z_w, kb, k64, a0, a1,
+        acc_layout, warps_n, rows_per_warp, vec_u32, masked, is_amd_hip,
+    )  # fmt: skip
 
 
 @gluon.jit
@@ -244,6 +286,55 @@ def _store_lane(
             xs = gl.load(x_scale_ptr + m_i.to(gl.int64)).to(gl.float32)
             val = ((s.to(gl.float32) * xs) * w_scale_vec).to(output_ptr.dtype.element_ty)
             gl.store(output_ptr + pair64 * out64 + n_idx_acc, val, mask=n_valid_acc)
+
+
+@gluon.jit
+def _store_all_lanes(
+    a0, a1, a2, a3, a4, a5, a6, a7,
+    v1, v2, v3, v4, v5, v6, v7,
+    m0, m1, m2, m3, m4, m5, m6, m7,
+    p0, p1, p2, p3, p4, p5, p6, p7,
+    x_scale_ptr, ws, store_ptr, pid_k, n_idx_acc, n_valid_acc, num_pairs, out64,
+    block_m: gl.constexpr, write_raw_int32: gl.constexpr,
+    is_splitk: gl.constexpr, fuse_splitk: gl.constexpr,
+):  # fmt: skip
+    """Store all active lanes' reduced INT32/scaled outputs for ``moe_int8_gemv_kernel``."""
+    _store_lane(
+        a0, True, x_scale_ptr, ws, store_ptr, m0, p0, pid_k, n_idx_acc, n_valid_acc,
+        num_pairs, out64, write_raw_int32, is_splitk, fuse_splitk,
+    )  # fmt: skip
+    if block_m >= 4:  # noqa: SIM102 - constexpr outer guard
+        if v1:
+            _store_lane(
+                a1, True, x_scale_ptr, ws, store_ptr, m1, p1, pid_k, n_idx_acc, n_valid_acc,
+                num_pairs, out64, write_raw_int32, is_splitk, fuse_splitk,
+            )  # fmt: skip
+            _store_lane(
+                a2, v2, x_scale_ptr, ws, store_ptr, m2, p2, pid_k, n_idx_acc, n_valid_acc,
+                num_pairs, out64, write_raw_int32, is_splitk, fuse_splitk,
+            )  # fmt: skip
+            _store_lane(
+                a3, v3, x_scale_ptr, ws, store_ptr, m3, p3, pid_k, n_idx_acc, n_valid_acc,
+                num_pairs, out64, write_raw_int32, is_splitk, fuse_splitk,
+            )  # fmt: skip
+            if block_m >= 8:  # noqa: SIM102 - constexpr outer guard
+                if v4:
+                    _store_lane(
+                        a4, True, x_scale_ptr, ws, store_ptr, m4, p4, pid_k, n_idx_acc,
+                        n_valid_acc, num_pairs, out64, write_raw_int32, is_splitk, fuse_splitk,
+                    )  # fmt: skip
+                    _store_lane(
+                        a5, v5, x_scale_ptr, ws, store_ptr, m5, p5, pid_k, n_idx_acc,
+                        n_valid_acc, num_pairs, out64, write_raw_int32, is_splitk, fuse_splitk,
+                    )  # fmt: skip
+                    _store_lane(
+                        a6, v6, x_scale_ptr, ws, store_ptr, m6, p6, pid_k, n_idx_acc,
+                        n_valid_acc, num_pairs, out64, write_raw_int32, is_splitk, fuse_splitk,
+                    )  # fmt: skip
+                    _store_lane(
+                        a7, v7, x_scale_ptr, ws, store_ptr, m7, p7, pid_k, n_idx_acc,
+                        n_valid_acc, num_pairs, out64, write_raw_int32, is_splitk, fuse_splitk,
+                    )  # fmt: skip
 
 
 @gluon.jit
@@ -280,10 +371,14 @@ def moe_int8_gemv_kernel(
     block_m: gl.constexpr, warps_n: gl.constexpr, vec_u32: gl.constexpr,
     batched: gl.constexpr, has_slot_map: gl.constexpr, per_expert_input: gl.constexpr,
     is_splitk: gl.constexpr, is_amd_hip: gl.constexpr,
+    pdl_wait: gl.constexpr = False, pdl_launch_dependents: gl.constexpr = False,
 ):  # fmt: skip
     """Zero-SMEM multi-warp-N warp32/wave32 ConvRot INT8 MoE GEMV (NVIDIA SM80+ & AMD RDNA4)."""
     gl.static_assert((block_m == 1) | (block_m == 4) | (block_m == 8))
     gl.static_assert((vec_u32 == 1) | (vec_u32 == 2) | (vec_u32 == 4))
+
+    wait_before_bucket: gl.constexpr = pdl_wait and batched and (not per_expert_input)
+    wait_before_x: gl.constexpr = pdl_wait and (not wait_before_bucket)
 
     n_tiles = tl.cdiv(out_features, warps_n)
     pid_n, pid_tile = _gluon_unpack_2d_tile_pid(n_tiles)
@@ -293,6 +388,7 @@ def moe_int8_gemv_kernel(
     zero_i32 = gl.full((), 0, gl.int32)
 
     if batched:
+        gdc_wait(wait_before_bucket)
         slot = gl.load(tile_slots_ptr + pid_tile).to(gl.int64)
         if slot < 0:
             return
@@ -369,7 +465,24 @@ def moe_int8_gemv_kernel(
     n_full = k_vec // 32
     it_start, it_end = _gluon_splitk_bounds(tl.cdiv(k_vec, 32), pid_k, split_k, is_splitk)
     full_end = gl.maximum(it_start, gl.minimum(it_end, n_full))
-    for it in tl.range(it_start, full_end, loop_unroll_factor=1):
+    if wait_before_x:
+        if it_start < full_end:
+            kb0 = (it_start.to(gl.int64) * step_u32 + k_offs)[None, :]
+            w_pre = _load_u32_vec(wq_u32_ptr + w_row_base + kb0, kb0, z_w, k64, False, True)
+            gdc_wait(True)
+            a0, a1, a2, a3, a4, a5, a6, a7 = _gemv_accum_w_lanes(
+                w_pre, xq_u32_ptr, z_w, kb0, k64,
+                m0, m1, m2, m3, m4, m5, m6, m7, v1, v2, v3, v4, v5, v6, v7,
+                a0, a1, a2, a3, a4, a5, a6, a7,
+                acc_layout, warps_n, vec_u32, block_m, False, is_amd_hip,
+            )  # fmt: skip
+            loop_start = it_start + 1
+        else:
+            gdc_wait(True)
+            loop_start = it_start
+    else:
+        loop_start = it_start
+    for it in tl.range(loop_start, full_end, loop_unroll_factor=1):
         kb = (it.to(gl.int64) * step_u32 + k_offs)[None, :]
         a0, a1, a2, a3, a4, a5, a6, a7 = _gemv_k_step(
             xq_u32_ptr, wq_u32_ptr, w_row_base, z_w, kb, k64,
@@ -407,47 +520,22 @@ def moe_int8_gemv_kernel(
         if write_raw_int32
         else gl.load(w_scale_ptr + slot * w_scale_slot_stride + n_idx_acc).to(gl.float32)
     )
-    _store_lane(
-        a0, True, x_scale_ptr, ws, store_ptr, m0, p0, pid_k, n_idx_acc, n_valid_acc,
-        num_pairs, out64, write_raw_int32, is_splitk, fuse_splitk,
+    if not fuse_splitk:
+        gdc_launch_dependents(pdl_launch_dependents)
+    _store_all_lanes(
+        a0, a1, a2, a3, a4, a5, a6, a7,
+        v1, v2, v3, v4, v5, v6, v7,
+        m0, m1, m2, m3, m4, m5, m6, m7,
+        p0, p1, p2, p3, p4, p5, p6, p7,
+        x_scale_ptr, ws, store_ptr, pid_k, n_idx_acc, n_valid_acc, num_pairs, out64,
+        block_m, write_raw_int32, is_splitk, fuse_splitk,
     )  # fmt: skip
-    if block_m >= 4:  # noqa: SIM102 - constexpr outer guard
-        if v1:
-            _store_lane(
-                a1, True, x_scale_ptr, ws, store_ptr, m1, p1, pid_k, n_idx_acc, n_valid_acc,
-                num_pairs, out64, write_raw_int32, is_splitk, fuse_splitk,
-            )  # fmt: skip
-            _store_lane(
-                a2, v2, x_scale_ptr, ws, store_ptr, m2, p2, pid_k, n_idx_acc, n_valid_acc,
-                num_pairs, out64, write_raw_int32, is_splitk, fuse_splitk,
-            )  # fmt: skip
-            _store_lane(
-                a3, v3, x_scale_ptr, ws, store_ptr, m3, p3, pid_k, n_idx_acc, n_valid_acc,
-                num_pairs, out64, write_raw_int32, is_splitk, fuse_splitk,
-            )  # fmt: skip
-            if block_m >= 8:  # noqa: SIM102 - constexpr outer guard
-                if v4:
-                    _store_lane(
-                        a4, True, x_scale_ptr, ws, store_ptr, m4, p4, pid_k, n_idx_acc,
-                        n_valid_acc, num_pairs, out64, write_raw_int32, is_splitk, fuse_splitk,
-                    )  # fmt: skip
-                    _store_lane(
-                        a5, v5, x_scale_ptr, ws, store_ptr, m5, p5, pid_k, n_idx_acc,
-                        n_valid_acc, num_pairs, out64, write_raw_int32, is_splitk, fuse_splitk,
-                    )  # fmt: skip
-                    _store_lane(
-                        a6, v6, x_scale_ptr, ws, store_ptr, m6, p6, pid_k, n_idx_acc,
-                        n_valid_acc, num_pairs, out64, write_raw_int32, is_splitk, fuse_splitk,
-                    )  # fmt: skip
-                    _store_lane(
-                        a7, v7, x_scale_ptr, ws, store_ptr, m7, p7, pid_k, n_idx_acc,
-                        n_valid_acc, num_pairs, out64, write_raw_int32, is_splitk, fuse_splitk,
-                    )  # fmt: skip
     if fuse_splitk:
         tile_id = pid_tile.to(gl.int64) * n_tiles + pid_n
         accel_backend: gl.constexpr = "hip" if is_amd_hip else "cuda"
         if arrive_last_cta(done_cnt_ptr + tile_id, split_k, accel_backend, reset_on_last=True):
             ws_last = gl.load(w_scale_ptr + slot * w_scale_slot_stride + n_idx_acc).to(gl.float32)
+            gdc_launch_dependents(pdl_launch_dependents)
             split_stride = num_pairs.to(gl.int64) * out64
             zero_acc = gl.zeros((warps_n, 32), dtype=gl.int32, layout=acc_layout)
             _gluon_reduce_splitk_rows(
@@ -484,6 +572,7 @@ def moe_int8_down_fused_kernel(
     num_experts, num_slots, top_k,
     warps_n: gl.constexpr, rows_per_warp: gl.constexpr, vec_u32: gl.constexpr,
     has_slot_map: gl.constexpr, accumulate: gl.constexpr, is_amd_hip: gl.constexpr,
+    pdl_wait: gl.constexpr = False,
 ):  # fmt: skip
     """Fused M=1 zero-SMEM Gluon ConvRot INT8 ``down_proj`` + weighted reduce."""
     gl.static_assert((rows_per_warp == 1) | (rows_per_warp == 2))
@@ -523,6 +612,34 @@ def moe_int8_down_fused_kernel(
     t1 = gl.zeros((warps_n,), dtype=gl.float32, layout=acc_row_layout)
     had_hit = gl.full((), 0, gl.int32)
 
+    if pdl_wait:
+        has_pre = (top_k > 0) & (n_full > 0)
+        slot0 = (
+            _gluon_resolve_slot(
+                topk_ids_ptr, expert_to_slot_ptr, pair_base, num_experts, num_slots, has_slot_map
+            )
+            if has_pre
+            else gl.full((), -1, gl.int64)
+        )
+        pre_ok = has_pre & (slot0 >= 0)
+        s0_safe = gl.where(pre_ok, slot0, 0)
+        w0_pre_base = (s0_safe * w_slot_stride_u32 + n0_64 * k64)[:, None]
+        w1_pre_base = (s0_safe * w_slot_stride_u32 + n1_64 * k64)[:, None]
+        kb0 = k_offs[None, :]
+        w0_pre = _load_u32_vec(wq_u32_ptr + w0_pre_base + kb0, kb0, z_w, k64, False, True)
+        w1_pre = (
+            _load_u32_vec(wq_u32_ptr + w1_pre_base + kb0, kb0, z_w, k64, False, True)
+            if rows_per_warp == 2
+            else w0_pre
+        )
+        ws0_pre, ws1_pre = _load_down_scales(
+            w_scale_ptr, s0_safe * w_scale_slot_stride, n0_acc, n1_acc, rows_per_warp
+        )
+        gdc_wait(True)
+    else:
+        pre_ok = False
+        w0_pre, w1_pre, ws0_pre, ws1_pre = 0, 0, 0, 0
+
     for k in tl.range(top_k):
         pair_idx = pair_base + k.to(gl.int64)
         slot = _gluon_resolve_slot(
@@ -533,12 +650,13 @@ def moe_int8_down_fused_kernel(
             in_scale = gl.load(x_scale_ptr + pair_idx).to(gl.float32)
             router_w = gl.load(topk_weights_ptr + pair_idx).to(gl.float32)
             slot_scale_base = slot * w_scale_slot_stride
-            ws0 = gl.load(w_scale_ptr + slot_scale_base + n0_acc).to(gl.float32)
-            ws1 = (
-                gl.load(w_scale_ptr + slot_scale_base + n1_acc).to(gl.float32)
-                if rows_per_warp == 2
-                else ws0
-            )
+            use_pre = (k == 0) & pre_ok if pdl_wait else False
+            if pdl_wait and use_pre:
+                ws0, ws1 = ws0_pre, ws1_pre
+            else:
+                ws0, ws1 = _load_down_scales(
+                    w_scale_ptr, slot_scale_base, n0_acc, n1_acc, rows_per_warp
+                )
             slot_w_base = slot * w_slot_stride_u32
             w0_base = (slot_w_base + n0_64 * k64)[:, None]
             w1_base = (slot_w_base + n1_64 * k64)[:, None]
@@ -546,7 +664,15 @@ def moe_int8_down_fused_kernel(
 
             a0 = gl.zeros((warps_n, 32), dtype=gl.int32, layout=acc_layout)
             a1 = gl.zeros((warps_n, 32), dtype=gl.int32, layout=acc_layout)
-            for it in tl.range(0, n_full, loop_unroll_factor=1):
+            if pdl_wait and use_pre:
+                a0, a1 = _down_fused_accum_w(
+                    w0_pre, w1_pre, xq_u32_ptr, x_row_base, z_w, k_offs[None, :], k64, a0, a1,
+                    acc_layout, warps_n, rows_per_warp, vec_u32, False, is_amd_hip,
+                )  # fmt: skip
+                it_first = 1
+            else:
+                it_first = 0
+            for it in tl.range(it_first, n_full, loop_unroll_factor=1):
                 kb = (it.to(gl.int64) * step_u32 + k_offs)[None, :]
                 a0, a1 = _down_fused_k_step(
                     xq_u32_ptr, wq_u32_ptr, x_row_base, w0_base, w1_base, z_w,

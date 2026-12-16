@@ -16,6 +16,7 @@ from ._harness import RouterWorkloadSpec, build_router_stage_harness, register_t
 _NV = VendorPlugin(("cuda",), nv_tuning, nv_tuning.resolve_arch_tuning, nv_backend.make_backend)
 
 _NV_TC_WORKLOADS: tuple[RouterWorkloadSpec, ...] = (
+    RouterWorkloadSpec(rows=2, num_experts=256, hidden_size=4096, top_k=8, num_shared_gates=0),
     RouterWorkloadSpec(rows=4, num_experts=256, hidden_size=2048, top_k=8, num_shared_gates=0),
     RouterWorkloadSpec(rows=8, num_experts=256, hidden_size=2048, top_k=8, num_shared_gates=1),
     RouterWorkloadSpec(
@@ -28,10 +29,12 @@ _NV_TC_WORKLOADS: tuple[RouterWorkloadSpec, ...] = (
     ),
     RouterWorkloadSpec(rows=32, num_experts=1024, hidden_size=4096, top_k=8, num_shared_gates=1),
     RouterWorkloadSpec(rows=64, num_experts=256, hidden_size=4096, top_k=8, num_shared_gates=1),
+    RouterWorkloadSpec(rows=128, num_experts=256, hidden_size=4096, top_k=8, num_shared_gates=0),
 )
 
 _NV_TC_SPILL_SPECS: tuple[RouterWorkloadSpec, ...] = (
     RouterWorkloadSpec(rows=16, num_experts=256, hidden_size=4096, top_k=8),
+    RouterWorkloadSpec(rows=32, num_experts=256, hidden_size=4096, top_k=8),
     RouterWorkloadSpec(rows=16, num_experts=512, hidden_size=4096, top_k=8, convrot_group_size=256),
 )
 
@@ -49,6 +52,7 @@ _NV_SIMT_WORKLOADS: tuple[RouterWorkloadSpec, ...] = (
         num_shared_gates=1,
         convrot_group_size=256,
     ),
+    RouterWorkloadSpec(rows=2, num_experts=256, hidden_size=4096, top_k=8, num_shared_gates=0),
     RouterWorkloadSpec(rows=4, num_experts=256, hidden_size=2048, top_k=8, num_shared_gates=1),
     RouterWorkloadSpec(rows=8, num_experts=256, hidden_size=2048, top_k=8, num_shared_gates=1),
     RouterWorkloadSpec(
@@ -119,16 +123,16 @@ TC = _NV.register_field_stage(
         CandidateFamily(
             nv_tuning.NvidiaTcConfig,
             axes={
-                ("min_rows_routed", "min_rows_shared_gate"): ((2, 2), (5, 5), (5, 9)),
-                "max_rows": (32, 64),
-                "block_m": (16, 32),
+                ("min_rows_routed", "min_rows_shared_gate"): ((2, 2), (3, 3), (5, 5), (5, 9)),
+                "max_rows": (32, 64, 128),
+                ("block_m", "large_block_m"): ((16, 16), (16, 32), (32, 32)),
                 "ctas_per_sm": (2, 4),
                 "max_stages": (1, 2),
                 "num_warps": Refine((4, 8), coarse=4),
             },
         ),
     ),
-    spill_key=lambda _s, c: (c.block_m, c.num_warps, c.max_stages),
+    spill_key=lambda _s, c: (c.block_m, c.large_block_m, c.num_warps, c.max_stages),
     prepare=lambda dev, tgt: build_router_stage_harness(
         dev,
         tgt,
@@ -137,6 +141,7 @@ TC = _NV.register_field_stage(
         make_be=_NV.field_backend(tgt, "tc"),
         seed_base=100,
     ),
+    use_cuda_graph=True,
 )
 
 SIMT = _NV.register_field_stage(
@@ -159,6 +164,7 @@ SIMT = _NV.register_field_stage(
                 "ctas_per_sm": (4, 6, 8),
                 "num_warps": (4, 8),
                 "multi_row_512_max_bm": 0,
+                "fused_max_rows": (1, 2),
             },
         ),
         CandidateFamily(
@@ -173,10 +179,11 @@ SIMT = _NV.register_field_stage(
                 "ctas_per_sm": (4, 6, 8),
                 "num_warps": (4, 8),
                 "multi_row_512_max_bm": (0, 4, 8),
+                "fused_max_rows": 1,
             },
         ),
     ),
-    spill_key=lambda _s, c: (c.num_warps, c.multi_row_512_max_bm),
+    spill_key=lambda _s, c: (c.num_warps, c.multi_row_512_max_bm, c.fused_max_rows),
     prepare=lambda dev, tgt: build_router_stage_harness(
         dev,
         tgt,
@@ -185,6 +192,7 @@ SIMT = _NV.register_field_stage(
         make_be=_NV.field_backend(tgt, "simt"),
         seed_base=200,
     ),
+    use_cuda_graph=True,
 )
 
 TOPK = register_topk_stage(

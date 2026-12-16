@@ -10,7 +10,7 @@
     "gdn_recurrent": {
       "rms_norm_max_d_v": 64,
       "rules": [
-        {"max_block_k": 64, "cfg": {"block_v": 32, "num_warps": 2}},
+        {"max_block_k": 64, "cfg": {"block_v": 32, "num_warps": 2, "prefer_full_rms_norm": true}},
         {"max_block_k": 128, "cfg": {"block_v": 16, "num_warps": 2, "wide_v_verify_or_many_heads": true}},
         {"cfg": {"block_v": 16, "num_warps": 4}}
       ]
@@ -18,10 +18,26 @@
     "gdn_chunk": {
       "rules": [
         {"dtype": "float32", "cfg": {"prep_block_t": 16, "wy_warps": 4, "out_block_v": 32}},
-        {"dtype": "bfloat16", "max_block_k": 64, "max_d_v": 64, "cfg": {"prep_block_t": 16, "scan_block_v": 32, "scan_warps": 4, "scan_stages": 2, "out_pre_decay_q": true, "out_block_k": 32, "out_block_v": 64, "out_stages": 3}},
-        {"dtype": "bfloat16", "max_block_k": 64, "cfg": {"prep_block_t": 16, "scan_block_v": 32, "scan_warps": 4, "scan_stages": 2, "out_pre_decay_q": true, "out_block_k": 32, "out_block_v": 128, "out_stages": 3}},
-        {"dtype": "bfloat16", "max_d_v": 64, "cfg": {"prep_block_t": 16, "scan_block_v": 16, "scan_warps": 4, "scan_stages": 2, "out_pre_decay_q": true, "out_block_k": 32, "out_block_v": 64, "out_stages": 3}},
-        {"dtype": "bfloat16", "cfg": {"prep_block_t": 16, "scan_block_v": 16, "scan_warps": 4, "scan_stages": 2, "out_pre_decay_q": true, "out_block_k": 32, "out_block_v": 128, "out_stages": 3}},
+        {
+          "dtype": "bfloat16",
+          "max_block_k": 64,
+          "max_d_v": 64,
+          "cfg": {"prep_block_t": 16, "scan_block_v": 32, "scan_warps": 4, "scan_stages": 2, "out_pre_decay_q": true, "out_block_k": 32, "out_block_v": 64, "out_stages": 3}
+        },
+        {
+          "dtype": "bfloat16",
+          "max_block_k": 64,
+          "cfg": {"prep_block_t": 16, "scan_block_v": 32, "scan_warps": 4, "scan_stages": 2, "out_pre_decay_q": true, "out_block_k": 32, "out_block_v": 128, "out_stages": 3}
+        },
+        {
+          "dtype": "bfloat16",
+          "max_d_v": 64,
+          "cfg": {"prep_block_t": 16, "scan_block_v": 16, "scan_warps": 4, "scan_stages": 2, "out_pre_decay_q": true, "out_block_k": 32, "out_block_v": 64, "out_stages": 3}
+        },
+        {
+          "dtype": "bfloat16",
+          "cfg": {"prep_block_t": 16, "scan_block_v": 16, "scan_warps": 4, "scan_stages": 2, "out_pre_decay_q": true, "out_block_k": 32, "out_block_v": 128, "out_stages": 3}
+        },
         {"max_block_k": 64, "cfg": {"prep_block_t": 16, "scan_block_v": 32, "scan_warps": 4, "scan_stages": 2, "out_block_k": 32, "out_block_v": 64, "out_stages": 2}},
         {"cfg": {"prep_block_t": 16, "scan_block_v": 16, "scan_warps": 4, "scan_stages": 2, "out_block_k": 32, "out_block_v": 64, "out_stages": 2}}
       ]
@@ -33,10 +49,26 @@
     "gdn_chunk": {
       "rules": [
         {"dtype": "float32", "cfg": {"prep_block_t": 16, "wy_warps": 4, "out_block_v": 32}},
-        {"dtype": "bfloat16", "max_block_k": 64, "max_d_v": 64, "cfg": {"prep_block_t": 16, "scan_block_v": 32, "scan_warps": 4, "scan_stages": 2, "out_pre_decay_q": true, "out_block_k": 32, "out_block_v": 64, "out_stages": 3}},
-        {"dtype": "bfloat16", "max_block_k": 64, "cfg": {"prep_block_t": 16, "scan_block_v": 32, "scan_warps": 4, "scan_stages": 2, "out_pre_decay_q": true, "out_block_k": 32, "out_block_v": 128, "out_stages": 3}},
-        {"dtype": "bfloat16", "max_d_v": 64, "cfg": {"prep_block_t": 16, "scan_block_v": 16, "scan_warps": 4, "scan_stages": 1, "out_pre_decay_q": true, "out_block_k": 32, "out_block_v": 64, "out_stages": 3}},
-        {"dtype": "bfloat16", "cfg": {"prep_block_t": 16, "scan_block_v": 16, "scan_warps": 4, "scan_stages": 1, "out_pre_decay_q": true, "out_block_k": 32, "out_block_v": 128, "out_stages": 3}},
+        {
+          "dtype": "bfloat16",
+          "max_block_k": 64,
+          "max_d_v": 64,
+          "cfg": {"prep_block_t": 16, "scan_block_v": 32, "scan_warps": 4, "scan_stages": 2, "out_pre_decay_q": true, "out_block_k": 32, "out_block_v": 64, "out_stages": 3}
+        },
+        {
+          "dtype": "bfloat16",
+          "max_block_k": 64,
+          "cfg": {"prep_block_t": 16, "scan_block_v": 32, "scan_warps": 4, "scan_stages": 2, "out_pre_decay_q": true, "out_block_k": 32, "out_block_v": 128, "out_stages": 3}
+        },
+        {
+          "dtype": "bfloat16",
+          "max_d_v": 64,
+          "cfg": {"prep_block_t": 16, "scan_block_v": 16, "scan_warps": 4, "scan_stages": 1, "out_pre_decay_q": true, "out_block_k": 32, "out_block_v": 64, "out_stages": 3}
+        },
+        {
+          "dtype": "bfloat16",
+          "cfg": {"prep_block_t": 16, "scan_block_v": 16, "scan_warps": 4, "scan_stages": 1, "out_pre_decay_q": true, "out_block_k": 32, "out_block_v": 128, "out_stages": 3}
+        },
         {"max_block_k": 64, "cfg": {"prep_block_t": 16, "scan_block_v": 32, "scan_warps": 4, "scan_stages": 2, "out_block_k": 32, "out_block_v": 64, "out_stages": 2}},
         {"cfg": {"prep_block_t": 16, "scan_block_v": 16, "scan_warps": 4, "scan_stages": 1, "out_block_k": 32, "out_block_v": 64, "out_stages": 2}}
       ]
@@ -48,12 +80,73 @@
   },
   "sm120": {
     "inherits": "sm86",
-    "provenance": {"source": "manual"},
+    "provenance": {
+      "source": "manual",
+      "conv1d": {
+        "source": "autotuned",
+        "gpu": "NVIDIA GeForce RTX 5090",
+        "arch": "sm120",
+        "torch": "2.15.0+cu132",
+        "triton": "3.9.0",
+        "git": "6a9e1a83",
+        "src_hash": "a4bff6236313",
+        "zero_spill": true
+      },
+      "gdn_recurrent": {
+        "source": "autotuned",
+        "gpu": "NVIDIA GeForce RTX 5090",
+        "arch": "sm120",
+        "torch": "2.15.0+cu132",
+        "triton": "3.9.0",
+        "git": "6a9e1a83",
+        "src_hash": "a4bff6236313",
+        "zero_spill": true,
+        "cuda_graph": true
+      },
+      "gdn_chunk": {
+        "source": "autotuned",
+        "gpu": "NVIDIA GeForce RTX 5090",
+        "arch": "sm120",
+        "torch": "2.15.0+cu132",
+        "triton": "3.9.0",
+        "git": "6a9e1a83",
+        "src_hash": "a4bff6236313",
+        "zero_spill": true
+      }
+    },
     "gdn_recurrent": {
       "rules": [
-        {"max_block_k": 64, "cfg": {"block_v": 32, "num_warps": 2}},
-        {"max_block_k": 128, "cfg": {"block_v": 32, "num_warps": 4}},
+        {"max_block_k": 64, "max_seq_len": 1, "cfg": {"block_v": 16, "num_warps": 2, "fuse_norm_split_v": true}},
+        {"max_block_k": 64, "cfg": {"block_v": 16, "num_warps": 4}},
+        {"max_block_k": 128, "max_seq_len": 1, "cfg": {"block_v": 16, "num_warps": 2, "fuse_norm_split_v": true}},
+        {"max_block_k": 128, "cfg": {"block_v": 16, "num_warps": 2}},
+        {"max_seq_len": 1, "cfg": {"block_v": 16, "num_warps": 4, "fuse_norm_split_v": true}},
         {"cfg": {"block_v": 16, "num_warps": 4}}
+      ]
+    },
+    "conv1d": {
+      "rules": [
+        {"max_channels": 256, "cfg": {"block_c": 64, "step_warps": 2, "prefill_block_t": 16, "prefill_warps": 4}},
+        {"cfg": {"block_c": 128, "step_warps": 4, "prefill_block_t": 16, "prefill_warps": 4}}
+      ]
+    },
+    "gdn_chunk": {
+      "rules": [
+        {"dtype": "float32", "cfg": {"wy_warps": 4, "out_block_k": 32}},
+        {
+          "dtype": "bfloat16",
+          "max_block_k": 64,
+          "max_d_v": 64,
+          "cfg": {"prep_block_t": 16, "scan_block_v": 32, "scan_warps": 4, "scan_stages": 2, "out_pre_decay_q": true, "out_block_k": 32, "out_stages": 3}
+        },
+        {
+          "dtype": "bfloat16",
+          "max_block_k": 64,
+          "cfg": {"prep_block_t": 16, "scan_block_v": 32, "scan_warps": 4, "out_pre_decay_q": true, "out_block_k": 32, "out_stages": 3}
+        },
+        {"dtype": "bfloat16", "cfg": {"scan_warps": 4, "out_pre_decay_q": true, "out_stages": 3}},
+        {"max_block_k": 64, "cfg": {"prep_block_t": 16, "scan_block_v": 32, "scan_warps": 4, "out_pre_decay_q": true, "out_stages": 2}},
+        {"cfg": {"prep_block_t": 16, "scan_warps": 4, "out_pre_decay_q": true, "out_block_k": 32, "out_stages": 3}}
       ]
     }
   },

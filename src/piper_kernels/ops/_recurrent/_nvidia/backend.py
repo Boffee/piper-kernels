@@ -49,15 +49,24 @@ class NvidiaRecurrentBackend:
     ) -> GdnRecurrentPlan:
         """Resolve zero-spill recurrent GDN decode schedule for ``target``."""
         arch = self._resolve_arch(target)
+        cfg = match_gdn_recurrent_config(
+            arch.gdn_recurrent.rules,
+            block_k=inputs.block_k,
+            seq_len=inputs.seq_len,
+        )
         rms_max = arch.gdn_recurrent.rms_norm_max_d_v
-        if inputs.has_rms_norm and inputs.block_k <= 64 and 0 < inputs.d_v <= rms_max:
+        if (
+            cfg.prefer_full_rms_norm
+            and inputs.has_rms_norm
+            and inputs.block_k <= 64
+            and 0 < inputs.d_v <= rms_max
+        ):
             full_v = max(16, next_pow2(inputs.d_v))
             return GdnRecurrentPlan(
                 block_v=full_v,
                 num_warps=8 if full_v > 32 else 2,
                 lds_only_fences=False,
             )
-        cfg = match_gdn_recurrent_config(arch.gdn_recurrent.rules, block_k=inputs.block_k)
         split_v_norm = cfg.fuse_norm_split_v and inputs.has_rms_norm and 0 < inputs.d_v <= 256
         if (
             cfg.wide_v_verify_or_many_heads

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import json
 import pkgutil
 from collections import defaultdict
 from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
@@ -13,11 +14,18 @@ from types import MappingProxyType, ModuleType
 from typing import Any
 
 import torch
+import triton
 
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels._tuning_io import load_arch_tunings
 
-from ._io import ShapeResult, StageReport, _validate_atomic_patch_value, write_tuning_patch
+from ._io import (
+    ShapeResult,
+    StageReport,
+    _validate_atomic_patch_value,
+    compute_source_hash,
+    write_tuning_patch,
+)
 from ._space import (
     CandidateFamily,
     CandidateValidator,
@@ -65,6 +73,8 @@ class StageDefinition[ShapeT, CfgT]:
     candidate_patch: Callable[[ShapeT, CfgT], object] | None = None
     validate_candidate: Callable[[AcceleratorTarget, ShapeT, CfgT], None] | None = None
     coarse_anchor_only: bool = True
+    use_cuda_graph: bool = False
+    max_spill_bytes: int = 0
 
     def _validate_field_bindings(self) -> None:
         if self.rules_field is not None and self.patch_field is not None:
@@ -157,6 +167,10 @@ class StageDefinition[ShapeT, CfgT]:
         self._validate_field_bindings()
         if self.is_writable:
             self._validate_writable_tuning()
+        if self.max_spill_bytes < 0:
+            raise ValueError(
+                f"stage {self.stage_id!r}: max_spill_bytes must be >= 0, got {self.max_spill_bytes}"
+            )
         if not isinstance(self.space, tuple) or not self.space:
             raise ValueError(f"stage {self.stage_id!r}: space must be a non-empty tuple")
         for entry in self.space:
@@ -745,6 +759,80 @@ def stage_coverage_summary() -> list[tuple[str, str, str]]:
     return rows
 
 
+def _read_raw_arch_entry(source: Path, arch: str) -> dict[str, Any] | None:
+    if source.is_dir():
+        target_file = source / f"{arch}.json"
+        if not target_file.is_file():
+            return None
+        loaded = json.loads(target_file.read_text(encoding="utf-8"))
+        return loaded if isinstance(loaded, dict) else None
+    if not source.is_file():
+        return None
+    root = json.loads(source.read_text(encoding="utf-8"))
+    entry = root.get(arch) if isinstance(root, dict) else None
+    return entry if isinstance(entry, dict) else None
+
+
+def stage_provenance_status(
+    arch: str,
+    *,
+    selectors: Sequence[str] = (),
+) -> list[dict[str, Any]]:
+    """Inspect provenance freshness for every registered stage supporting ``arch``."""
+    all_stages = discover_plugins()
+    matched = match_stage_selectors(all_stages, selectors) if selectors else list(all_stages)
+    cur_torch = torch.__version__
+    cur_triton = triton.__version__
+    out: list[dict[str, Any]] = []
+    for defn in matched:
+        if defn.tuning is None:
+            continue
+        mod: Any = defn.tuning
+        arch_tunings: Any = getattr(mod, "ARCH_TUNINGS", None)
+        if not isinstance(arch_tunings, Mapping) or arch not in arch_tunings:
+            continue
+        dest: Path = mod.TUNING_DATA_PATH
+        raw = _read_raw_arch_entry(dest, arch) or {}
+        raw_prov = raw.get("provenance")
+        prov: dict[str, Any] = raw_prov if isinstance(raw_prov, dict) else {}
+        stage_prov = prov.get(defn.stage_name)
+        if not isinstance(stage_prov, dict) and defn.target_field:
+            stage_prov = prov.get(defn.target_field)
+        cur_hash = compute_source_hash(defn.tuning)
+
+        if isinstance(stage_prov, dict) and stage_prov.get("source") == "autotuned":
+            reasons: list[str] = []
+            saved_hash = stage_prov.get("src_hash")
+            if not saved_hash:
+                reasons.append("no src_hash")
+            elif cur_hash is not None and saved_hash != cur_hash:
+                reasons.append(f"src_hash {saved_hash}->{cur_hash}")
+            if stage_prov.get("triton") != cur_triton:
+                reasons.append(f"triton {stage_prov.get('triton')}->{cur_triton}")
+            if stage_prov.get("torch") != cur_torch:
+                reasons.append(f"torch {stage_prov.get('torch')}->{cur_torch}")
+            status = "STALE" if reasons else "FRESH"
+            detail = ", ".join(reasons) if reasons else f"git={stage_prov.get('git', '?')}"
+        elif raw.get("inherits") and defn.target_field not in raw:
+            status = "INHERITED"
+            detail = f"from {raw['inherits']}"
+        else:
+            status = "MANUAL"
+            detail = str(prov.get("source", "manual"))
+
+        out.append(
+            {
+                "stage_id": defn.stage_id,
+                "arch": arch,
+                "status": status,
+                "detail": detail,
+                "src_hash": cur_hash,
+                "use_cuda_graph": defn.use_cuda_graph,
+            }
+        )
+    return out
+
+
 _REGISTRY: list[StageDefinition[Any, Any]] = []
 _REGISTERED_KEYS: set[tuple[str, str]] = set()
 _DISCOVERED = False
@@ -860,6 +948,8 @@ class VendorPlugin[ArchT, BackendT]:
         shape: str | None = None,
         spill_key: Callable[[str, CfgT], Hashable] | None = _identity_spill_key,
         coarse_anchor_only: bool = False,
+        use_cuda_graph: bool = False,
+        max_spill_bytes: int = 0,
     ) -> StageDefinition[str, CfgT]:
         """Register a single-shape scalar or dataclass ``patch_field`` stage for this vendor."""
         shape_label = patch_field if shape is None else shape
@@ -878,6 +968,8 @@ class VendorPlugin[ArchT, BackendT]:
                 candidate_patch=lambda _s, cfg: _single_field_patch(cfg),
                 prepare=prepare,
                 coarse_anchor_only=coarse_anchor_only,
+                use_cuda_graph=use_cuda_graph,
+                max_spill_bytes=max_spill_bytes,
             )
         )
 
@@ -891,6 +983,8 @@ class VendorPlugin[ArchT, BackendT]:
         patch_field: str = "use_pdl",
         shape: str | None = None,
         disable_reason: str = "standard launch (PDL disabled)",
+        use_cuda_graph: bool = True,
+        max_spill_bytes: int = 0,
     ) -> StageDefinition[str, bool]:
         """Register a standard NVIDIA boolean PDL toggle stage for this vendor."""
         return self.register_field_stage(
@@ -901,6 +995,8 @@ class VendorPlugin[ArchT, BackendT]:
             space=pdl_toggle_space(enable_reason, disable_reason=disable_reason),
             spill_key=lambda _s, on: on,
             prepare=prepare,
+            use_cuda_graph=use_cuda_graph,
+            max_spill_bytes=max_spill_bytes,
         )
 
 
@@ -989,6 +1085,7 @@ __all__ = [
     "resolve_tuning_arch",
     "select_stages",
     "stage_coverage_summary",
+    "stage_provenance_status",
     "validate_stage_patch",
     "validate_stage_rules",
     "validate_stage_space",

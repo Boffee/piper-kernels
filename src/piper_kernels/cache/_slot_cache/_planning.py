@@ -43,6 +43,7 @@ def build_ewma_plan(
     ewma_cfg: EwmaConfig,
     inputs: SlotCacheInputs,
     *,
+    use_pdl: bool = False,
     multi_warp_cm: str = "",
 ) -> SlotCacheEwmaPlan:
     """Resolve an EWMA ``SlotDirectory`` fetch, wave-plan, and wave-map launch configuration."""
@@ -62,6 +63,7 @@ def build_ewma_plan(
         wave_map_block=ewma_cfg.large_block_scan,
         wave_map_num_warps=ewma_cfg.small_warps,
         wave_map_cache_modifier=_cache_modifier(ewma_cfg.small_warps, multi_warp_cm),
+        use_pdl=use_pdl,
     )
 
 
@@ -110,7 +112,7 @@ def build_slot_cache_plan(
 ) -> SlotCachePlan:
     """Resolve the complete multi-stage ``SlotCachePlan`` for a target GPU."""
     return SlotCachePlan(
-        ewma=build_ewma_plan(ewma_cfg, inputs, multi_warp_cm=multi_warp_cm),
+        ewma=build_ewma_plan(ewma_cfg, inputs, use_pdl=use_pdl, multi_warp_cm=multi_warp_cm),
         s3_fifo=build_s3_fifo_plan(s3_cfg, inputs, use_pdl=use_pdl, multi_warp_cm=multi_warp_cm),
         transfer=build_transfer_plan(tr_cfg, inputs, use_pdl=use_pdl),
         use_pdl=use_pdl,
@@ -135,7 +137,9 @@ class SlotCachePlannerBase[ArchT: _SlotCacheArchTable]:
     def plan_ewma(self, target: AcceleratorTarget, inputs: SlotCacheInputs) -> SlotCacheEwmaPlan:
         """Resolve EWMA ``SlotDirectory`` planner config for ``target``."""
         arch = self._resolve_arch(target)
-        return build_ewma_plan(arch.ewma, inputs, multi_warp_cm=self._multi_warp_cm)
+        return build_ewma_plan(
+            arch.ewma, inputs, use_pdl=self._arch_use_pdl(arch), multi_warp_cm=self._multi_warp_cm
+        )
 
     def plan_s3_fifo(
         self, target: AcceleratorTarget, inputs: SlotCacheInputs

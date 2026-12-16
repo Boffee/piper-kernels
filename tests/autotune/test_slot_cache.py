@@ -237,7 +237,7 @@ def test_slot_cache_spill_probes_invoke_expected_kernels(
         (AcceleratorTarget("cuda", "sm120"), nv_cache_stages.EWMA, 3),
         (AcceleratorTarget("cuda", "sm120"), nv_cache_stages.S3_FIFO, 2),
         (AcceleratorTarget("cuda", "sm120"), nv_cache_stages.TRANSFER, 3),
-        (AcceleratorTarget("cuda", "sm120"), nv_cache_stages.USE_PDL, 2),
+        (AcceleratorTarget("cuda", "sm120"), nv_cache_stages.USE_PDL, 4),
         (AcceleratorTarget("hip", "gfx1201"), amd_cache_stages.EWMA, 3),
         (AcceleratorTarget("hip", "gfx1201"), amd_cache_stages.S3_FIFO, 2),
         (AcceleratorTarget("hip", "gfx1201"), amd_cache_stages.TRANSFER, 3),

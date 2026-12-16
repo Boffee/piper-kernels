@@ -418,12 +418,13 @@ def launch_gluon_tma_swiglu_gemm(operands: SwigluOperands, spec: NvidiaGemmLaunc
         )
 
 
-def launch_dp4a_gemv(operands: GemmOperands) -> None:
+def launch_dp4a_gemv(operands: GemmOperands, *, use_pdl: bool = False) -> None:
     """Launch NVIDIA zero-SMEM Gluon ``dp4a`` GEMV for ``M = 1..4``."""
     m, k = operands.input_qdata.shape
     n = operands.weight_qdata.shape[0]
     k_u32 = k // 4
     grid = (triton.cdiv(n, GEMV_WARPS_N) * (2 if operands.paired else 1),)
+    pdl_kw = {"launch_pdl": True} if use_pdl else {}
     with device_context(operands.input_qdata.device):
         int8_dp4a_gemv_nvidia_kernel[grid](
             operands.input_qdata.view(torch.uint32),
@@ -444,17 +445,20 @@ def launch_dp4a_gemv(operands: GemmOperands) -> None:
             operands.second_bias is not None,
             n % GEMV_WARPS_N != 0,
             k_u32 % GEMV_STEP_U32 != 0,
+            use_pdl,
             num_warps=GEMV_WARPS_N,
+            **pdl_kw,
         )
 
 
-def launch_dp4a_multi_gemv(operands: MultiGemmOperands) -> None:
+def launch_dp4a_multi_gemv(operands: MultiGemmOperands, *, use_pdl: bool = False) -> None:
     """Launch NVIDIA zero-SMEM Gluon ``dp4a`` multi-projection GEMV for ``M = 1..4``."""
     m, k = operands.input_qdata.shape
     k_u32 = k // 4
     total_tiles = sum(triton.cdiv(n, GEMV_WARPS_N) for n in operands.ns[: operands.num_projs])
     u32_packed = tuple((w.view(torch.uint32), s, b, o, n) for w, s, b, o, n in operands.packed)
     p0, p1, p2, p3 = u32_packed
+    pdl_kw = {"launch_pdl": True} if use_pdl else {}
     with device_context(operands.input_qdata.device):
         int8_dp4a_multi_gemv_nvidia_kernel[(total_tiles,)](
             operands.input_qdata.view(torch.uint32),
@@ -468,7 +472,9 @@ def launch_dp4a_multi_gemv(operands: MultiGemmOperands) -> None:
             operands.num_projs,
             operands.bias_mask,
             k_u32 % GEMV_STEP_U32 != 0,
+            use_pdl,
             num_warps=GEMV_WARPS_N,
+            **pdl_kw,
         )
 
 

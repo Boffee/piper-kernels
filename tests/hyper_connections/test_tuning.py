@@ -21,20 +21,83 @@ from piper_kernels.ops._hyper_connections.contracts import (
 def test_production_plan_parity_across_all_seven_canonical_gpus() -> None:
     """Verify bit-exact production plans across sm80/sm86/sm89/sm120/sm121 and gfx1200/gfx1201."""
     nvidia_cases = (
-        # (arch, num_sms, expected_m1_sk_small, expected_m1_sk_large, expected_tc_max_sk,
-        #  expected_int8_m16_bn, expected_int8_m16_warps, expected_int8_m32_bk, expected_use_pdl)
-        ("sm80", 108, 8, 4, 32, 32, 4, 256, False),
-        ("sm86", 82, 4, 2, 16, 32, 4, 256, False),
-        ("sm89", 128, 8, 4, 32, 32, 4, 256, False),
-        ("sm120", 170, 8, 4, 32, 16, 2, 128, True),
-        ("sm121", 48, 8, 4, 32, 16, 2, 128, True),
+        # (arch, num_sms, expected_m1_sk_small, expected_m1_sk_large, expected_m1_cfg,
+        #  expected_tc_max_sk, expected_int8_m1_cfg, expected_int8_m16_bn,
+        #  expected_int8_m16_warps, expected_int8_m32_bk, expected_use_pdl)
+        (
+            "sm80",
+            108,
+            8,
+            4,
+            (1, 256, 1, 2, 4, 4, 2),
+            32,
+            (4, 256, 1, 32, 32, True),
+            32,
+            4,
+            256,
+            False,
+        ),
+        (
+            "sm86",
+            82,
+            4,
+            2,
+            (1, 256, 1, 2, 4, 4, 2),
+            16,
+            (4, 256, 1, 32, 32, True),
+            32,
+            4,
+            256,
+            False,
+        ),
+        (
+            "sm89",
+            128,
+            8,
+            4,
+            (1, 256, 1, 2, 4, 4, 2),
+            32,
+            (4, 256, 1, 32, 32, True),
+            32,
+            4,
+            256,
+            False,
+        ),
+        (
+            "sm120",
+            170,
+            4,
+            2,
+            (1, 512, 4, 2, 4, 4, 2),
+            32,
+            (8, 1024, 4, 8, 8, True),
+            32,
+            2,
+            128,
+            True,
+        ),
+        (
+            "sm121",
+            48,
+            4,
+            2,
+            (1, 512, 4, 2, 4, 4, 2),
+            32,
+            (8, 1024, 4, 8, 8, True),
+            32,
+            2,
+            128,
+            True,
+        ),
     )
     for (
         arch,
         sms,
         exp_m1_small,
         exp_m1_large,
+        exp_m1_cfg,
         exp_tc_max_sk,
+        exp_int8_m1_cfg,
         exp_int8_m16_bn,
         exp_int8_m16_warps,
         exp_int8_m32_bk,
@@ -54,13 +117,15 @@ def test_production_plan_parity_across_all_seven_canonical_gpus() -> None:
         assert m1_small.split_k == exp_m1_small
         assert m1_large.split_k == exp_m1_large
         assert (
+            m1_small.down_block_n,
             m1_small.down_block_k,
             m1_small.down_num_warps,
             m1_small.down_num_stages,
             m1_small.up_block_h,
             m1_small.up_num_warps,
             m1_small.up_num_stages,
-        ) == (256, 1, 2, 4, 4, 2)
+        ) == exp_m1_cfg
+        assert m1_small.use_pdl is exp_pdl
 
         tc_small_n = nv_backend.BACKEND.plan_tc(
             target,
@@ -74,7 +139,7 @@ def test_production_plan_parity_across_all_seven_canonical_gpus() -> None:
             tc_small_n.reduce_num_stages,
             tc_small_n.lds_only_fences,
             tc_small_n.use_pdl,
-        ) == (8, 2, False, False)
+        ) == (8, 2, False, exp_pdl)
 
         int8_m1 = nv_backend.BACKEND.plan_int8_m1(
             target,
@@ -90,7 +155,7 @@ def test_production_plan_parity_across_all_seven_canonical_gpus() -> None:
             nv_m1_spec.reduce_split_k,
             nv_m1_spec.down_one_shot,
             nv_m1_spec.use_pdl,
-        ) == (4, 4, 256, 1, 32, 32, True, exp_pdl)
+        ) == (4, *exp_int8_m1_cfg, exp_pdl)
 
         int8_m16 = nv_backend.BACKEND.plan_int8_tc(
             target,
@@ -128,35 +193,28 @@ def test_production_plan_parity_across_all_seven_canonical_gpus() -> None:
         proj_ieee = nv_backend.BACKEND.plan_mhc_rms_proj(
             target, MhcRmsProjInputs(use_ieee_dot=True, split_fp32_w=False, block_n=64)
         )
+        is_sm12x = arch in ("sm120", "sm121")
         assert (proj_16.block_m, proj_16.block_k, proj_16.num_warps, proj_16.num_stages) == (
-            32,
-            64,
-            4,
-            2,
+            (16, 64, 4, 2) if is_sm12x else (32, 64, 4, 2)
         )
         assert (
             proj_split_32.block_m,
             proj_split_32.block_k,
             proj_split_32.num_warps,
             proj_split_32.num_stages,
-        ) == (32, 64, 4, 2)
+        ) == ((16, 64, 4, 1) if is_sm12x else (32, 64, 4, 2))
         assert (
             proj_split_64.block_m,
             proj_split_64.block_k,
             proj_split_64.num_warps,
             proj_split_64.num_stages,
-        ) == (32, 32, 4, 2)
+        ) == ((16, 64, 4, 1) if is_sm12x else (32, 32, 4, 2))
         assert (
             proj_ieee.block_m,
             proj_ieee.block_k,
             proj_ieee.num_warps,
             proj_ieee.num_stages,
-        ) == (
-            32,
-            32,
-            4,
-            1,
-        )
+        ) == ((16, 32, 4, 2) if is_sm12x else (32, 32, 4, 1))
 
     for arch, wgps in (("gfx1200", 16), ("gfx1201", 32)):
         target = AcceleratorTarget(backend="hip", architecture=arch)
@@ -287,7 +345,7 @@ def test_hc_prepare_int8_schedules() -> None:
     m1_wide: Any = nv_backend.BACKEND.plan_int8_m1(
         sm120, HcPrepareInputs(num_streams=4, hidden_dim=5120, rank=512, n_down=516, total_rows=1)
     ).spec
-    assert (m1_wide.down_block_k, m1_wide.down_block_n, m1_wide.down_num_warps) == (1024, 2, 4)
+    assert (m1_wide.down_block_k, m1_wide.down_block_n, m1_wide.down_num_warps) == (1024, 8, 4)
     assert m1_wide.up_block_r_u32 == 64
 
     tc_sm120_m16 = nv_backend.BACKEND.plan_int8_tc(
@@ -302,7 +360,7 @@ def test_hc_prepare_int8_schedules() -> None:
         tc_sm120_m16.down_num_warps,
         tc_sm120_m16.use_pdl,
     ) == (16, 256, 32, 2, True)
-    assert tc_sm120_m16.max_fused_rows == 128
+    assert tc_sm120_m16.max_fused_rows == 256
 
     tc_sm120_h2560_m16 = nv_backend.BACKEND.plan_int8_tc(
         sm120,
@@ -320,7 +378,14 @@ def test_hc_prepare_int8_schedules() -> None:
         HcPrepareInputs(num_streams=4, hidden_dim=2048, rank=256, n_down=260, total_rows=32),
         num_sms=170,
     )
-    assert (tc_sm120_m32.block_m, tc_sm120_m32.up_block_h, tc_sm120_m32.up_num_warps) == (32, 8, 4)
+    assert (
+        tc_sm120_m32.block_m,
+        tc_sm120_m32.down_block_n,
+        tc_sm120_m32.down_num_warps,
+        tc_sm120_m32.up_block_h,
+        tc_sm120_m32.up_block_r,
+        tc_sm120_m32.up_num_warps,
+    ) == (32, 32, 8, 16, 256, 4)
 
     m1_amd_g8: Any = amd_backend.BACKEND.plan_int8_m1(
         gfx1201, HcPrepareInputs(num_streams=8, hidden_dim=2048, rank=512, n_down=520, total_rows=1)
@@ -531,7 +596,7 @@ def test_make_backend_overrides_produce_distinct_plans() -> None:
                     ),
                 )
             ),
-            int8_tc=replace(nv_base.int8_tc, one_shot_wide_block_n=32, down_small_warps=4),
+            int8_tc=replace(nv_base.int8_tc, one_shot_wide_block_n=16, down_small_warps=4),
             mhc_proj=nv_tuning.MhcProjTuning(
                 rules=(
                     nv_tuning.MhcProjRule(

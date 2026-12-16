@@ -53,6 +53,7 @@ class HcPrepareM1Plan:
     up_block_r: int
     up_num_warps: int
     up_num_stages: int
+    use_pdl: bool = False
 
 
 @dataclass(frozen=True, slots=True)

@@ -52,16 +52,55 @@ _NV = VendorPlugin(
 
 _NV_INT8_PREFILL_SHAPES: tuple[int, ...] = (16, 32, 128)
 
-_NV_INT8_GEMV_WORKLOADS: tuple[MoEWorkloadSpec, ...] = tuple(
+_NV_INT8_GEMV_WORKLOADS: tuple[MoEWorkloadSpec, ...] = (
     MoEWorkloadSpec(
-        rows=rows,
+        rows=1,
         num_slots=8,
         hidden_size=2048,
         intermediate_size=1024,
         top_k=2,
         weight_kind="convrot_int8",
-    )
-    for rows in (1, 8, 16, 32)
+    ),
+    MoEWorkloadSpec(
+        rows=2,
+        num_slots=16,
+        hidden_size=2048,
+        intermediate_size=1024,
+        top_k=2,
+        weight_kind="convrot_int8",
+    ),
+    MoEWorkloadSpec(
+        rows=4,
+        num_slots=32,
+        hidden_size=2048,
+        intermediate_size=1024,
+        top_k=2,
+        weight_kind="convrot_int8",
+    ),
+    MoEWorkloadSpec(
+        rows=8,
+        num_slots=8,
+        hidden_size=2048,
+        intermediate_size=1024,
+        top_k=2,
+        weight_kind="convrot_int8",
+    ),
+    MoEWorkloadSpec(
+        rows=16,
+        num_slots=8,
+        hidden_size=2048,
+        intermediate_size=1024,
+        top_k=2,
+        weight_kind="convrot_int8",
+    ),
+    MoEWorkloadSpec(
+        rows=32,
+        num_slots=8,
+        hidden_size=2048,
+        intermediate_size=1024,
+        top_k=2,
+        weight_kind="convrot_int8",
+    ),
 )
 
 type _NvTrellisGemvShape = tuple[bool, bool, int]
@@ -145,20 +184,30 @@ INT8_GEMV = _NV.register_field_stage(
                 "batched_max_avg_m": (2, 4, 8),
                 "batched_block_m": (4, 8),
                 "batched_warps_n": (2, 4, 8),
+                "unbatched_max_rows": (1, 2, 4),
+                "fused_down_max_pair_ratio_denom": (0, 4),
+                "fused_down_rows_per_warp": (1, 2),
             },
         ),
     ),
-    spill_key=lambda _s, c: (c.m1_warps_n, c.batched_block_m, c.batched_warps_n),
+    spill_key=lambda _s, c: (
+        c.m1_warps_n,
+        c.batched_block_m,
+        c.batched_warps_n,
+        c.fused_down_rows_per_warp,
+    ),
     prepare=make_moe_field_prepare(
         _NV,
         "int8_gemv",
         workloads=_NV_INT8_GEMV_WORKLOADS,
         spill_pairs=(
-            (moe_int8_gemv_kernel, (_NV_INT8_GEMV_WORKLOADS[0], _NV_INT8_GEMV_WORKLOADS[1])),
+            (moe_int8_gemv_kernel, (_NV_INT8_GEMV_WORKLOADS[0], _NV_INT8_GEMV_WORKLOADS[3])),
             (moe_int8_down_fused_kernel, (_NV_INT8_GEMV_WORKLOADS[0],)),
         ),
         seed_base=200,
     ),
+    # Weight-streaming MoE GEMV crossover needs L2-flushed do_bench, not warm-L2 CUDA Graph.
+    use_cuda_graph=False,
 )
 
 
@@ -351,6 +400,8 @@ TRELLIS_GEMV = register_stage(
         build_rules=build_nvidia_trellis_gemv_rules,
         candidate_rule=_nv_trellis_gemv_candidate_rule,
         prepare=_prepare_nv_trellis_gemv,
+        # Weight-streaming MoE Trellis GEMV needs L2-flushed do_bench, not warm-L2 CUDA Graph.
+        use_cuda_graph=False,
     )
 )
 

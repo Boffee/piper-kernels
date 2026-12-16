@@ -13,10 +13,12 @@ from __future__ import annotations
 
 import math
 import re
+import sys
 import time
 from collections import Counter
-from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
 from contextlib import nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from functools import cache, partial
 from types import MappingProxyType
@@ -28,6 +30,7 @@ import triton.testing
 from triton.runtime.errors import OutOfResources
 from triton.runtime.jit import JITFunction
 
+from piper_kernels._triton.runtime import GraphWorkspace
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels._tuning_io import load_arch_tunings
 
@@ -35,6 +38,7 @@ from ._io import (
     ShapeResult,
     StageReport,
     TournamentConfig,
+    compute_source_hash,
     format_dataclass_literal,
     make_provenance,
     report_to_dict,
@@ -45,6 +49,7 @@ from ._io import (
 from ._precompile import (
     CompileJob,
     PrecompilePool,
+    capture_kernel_asts,
     cuda_spill_stores,
     default_compile_workers,
     ephemeral_triton_cache,
@@ -79,6 +84,7 @@ from ._registry import (
     resolve_tuning_arch,
     select_stages,
     stage_coverage_summary,
+    stage_provenance_status,
     validate_stage_patch,
     validate_stage_rules,
     validate_stage_space,
@@ -97,6 +103,7 @@ from ._space import (
 )
 
 _EMPTY_COUNTS: Mapping[str, int] = MappingProxyType({})
+_BENCHMARKING: ContextVar[bool] = ContextVar("autotune_benchmarking", default=False)
 # Track real AMDGPU VGPR/scratch spills: LLVM spills excess SGPRs into free VGPR lanes with
 # zero scratch memory (``amdhsa_private_segment_fixed_size == 0``), whereas any SGPR spill to
 # scratch raises ``amdhsa_private_segment_fixed_size > 0``.
@@ -105,6 +112,72 @@ _AMD_SPILL_PATTERNS = (
     r"amdhsa_private_segment_fixed_size\s+(\d+)",
 )
 _AMD_SGPR_SPILL_PATTERN = r"sgpr_spill[^:]*:\s*(\d+)"
+
+
+def is_benchmarking() -> bool:
+    """Return True inside timed benchmark loops (False during parity checks and unit tests)."""
+    return _BENCHMARKING.get()
+
+
+class ColdWeightRing:
+    """Shared L2-overflowing slab producing cold weight views for CUDA-Graph GEMV loops."""
+
+    def __init__(
+        self,
+        dev: torch.device,
+        *,
+        dtype: torch.dtype,
+        seed: int = 399,
+        max_bytes: int = 256 * 1024 * 1024,
+        min_bytes: int = 64 * 1024 * 1024,
+    ) -> None:
+        l2_bytes = torch.cuda.get_device_properties(dev).L2_cache_size if dev.type == "cuda" else 0
+        self.ring_bytes = max(min_bytes, min(max_bytes, int(l2_bytes * 2.7)))
+        elem_bytes = torch.empty((), dtype=dtype).element_size()
+        n_elems = self.ring_bytes // elem_bytes
+        low, high = (-127, 128) if dtype.is_signed else (0, 256)
+        self._slab = torch.randint(
+            low,
+            high,
+            (n_elems,),
+            generator=torch.Generator(device=dev).manual_seed(seed),
+            device=dev,
+            dtype=dtype,
+        )
+
+    def views(
+        self,
+        primary: torch.Tensor,
+        *,
+        max_slots: int = 64,
+        align_bytes: int = 16,
+    ) -> tuple[torch.Tensor, ...]:
+        """Return ``(primary, cold_view_1, ...)`` matching ``primary.shape`` across the slab."""
+        elem_bytes = primary.element_size()
+        n_elems = primary.numel()
+        align_elems = max(1, align_bytes // elem_bytes)
+        stride = ((n_elems + align_elems - 1) // align_elems) * align_elems
+        ring_len = max(1, min(max_slots, self._slab.numel() // max(align_elems, stride)))
+        return (
+            primary,
+            *(
+                self._slab[i * stride : i * stride + n_elems].view(primary.shape)
+                for i in range(ring_len - 1)
+            ),
+        )
+
+
+def run_cold_weight_ring[OutT](
+    weights: Sequence[torch.Tensor],
+    step: Callable[[torch.Tensor], OutT],
+) -> OutT:
+    """Execute slot 0 outside timed loops; rotate across all cold views inside benchmarking."""
+    if not is_benchmarking():
+        return step(weights[0])
+    out = step(weights[0])
+    for w in weights[1:]:
+        out = step(w)
+    return out
 
 
 class UnsupportedCandidateError(ValueError):
@@ -237,6 +310,84 @@ def triton_spills(
     return worst
 
 
+def _is_stride_param(name: str) -> bool:
+    return name.startswith("stride_") or name.endswith(
+        ("_stride", "_s0", "_sb", "_sh", "_ss", "_st", "_sq")
+    )
+
+
+def _never_widen(_name: str) -> bool:
+    return False
+
+
+def unaligned_spills(
+    target: AcceleratorTarget,
+    run_fn: Callable[[], object],
+    *,
+    kernels: Sequence[object] | None = None,
+    keep_ptr_div16: bool = False,
+    widen_i64: Callable[[str], bool] | Iterable[str] | None = _is_stride_param,
+    variants: Sequence[tuple[Mapping[str, str], Mapping[str, object]]] = (({}, {}),),
+) -> int:
+    """Compile captured kernel ASTs with stripped alignment / i64 strides and report max spills.
+
+    Captures live Triton/Gluon ``ASTSource``s directly from ``run_fn`` (zero GPU launches, immune
+    to manual signature drift), strips divisibility attributes (optionally retaining 16-byte
+    pointer alignment via ``keep_ptr_div16``), widens matching ``i32`` parameters to ``i64``, and
+    compiles each ``(sig_overrides, constexpr_overrides)`` variant through ``triton.compile``.
+    """
+    is_hip = target.is_amd_hip
+    should_widen: Callable[[str], bool]
+    if widen_i64 is None:
+        should_widen = _never_widen
+    elif callable(widen_i64):
+        should_widen = widen_i64
+    else:
+        should_widen = frozenset(widen_i64).__contains__
+
+    captured = capture_kernel_asts(run_fn, kernels=kernels)
+    if not captured:
+        raise RuntimeError(
+            f"unaligned_spills probe completed without invoking target kernels {kernels!r}"
+        )
+    worst = 0
+    for cap in captured:
+        param_idx = {p.name: idx for idx, p in enumerate(cap.kernel.params)}
+        non_const = {p.name for p in cap.kernel.params if not p.is_constexpr}
+        base_sig = {
+            k: ("i64" if k in non_const and v in ("i32", "constexpr") and should_widen(k) else v)
+            for k, v in cap.signature.items()
+        }
+        base_constexprs = {
+            path: val
+            for path, val in cap.constexprs.items()
+            if not (len(path) == 1 and base_sig.get(cap.kernel.params[path[0]].name) != "constexpr")
+        }
+        base_attrs = (
+            {
+                (param_idx[k],): [["tt.divisibility", 16]]
+                for k, v in base_sig.items()
+                if isinstance(v, str) and v.startswith("*")
+            }
+            if keep_ptr_div16
+            else {}
+        )
+        for sig_ovr, const_ovr in variants:
+            sig = {**base_sig, **sig_ovr} if sig_ovr else base_sig
+            constexprs = dict(base_constexprs)
+            for sname, sval in sig_ovr.items():
+                if sname in param_idx and sval != "constexpr":
+                    constexprs.pop((param_idx[sname],), None)
+            for cname, cval in const_ovr.items():
+                if cname in param_idx:
+                    constexprs[(param_idx[cname],)] = cval
+            src = cap.kernel.ASTSource(cap.kernel, sig, constexprs, base_attrs)
+            compiled = triton.compile(src, target=cap.target, options=cap.options)
+            if compiled is not None:
+                worst = max(worst, compiled_spills(compiled, include_amd_sgpr=is_hip))
+    return worst
+
+
 def max_kernel_spills(
     target: AcceleratorTarget,
     probes: Sequence[tuple[object, Callable[[], object] | Sequence[Callable[[], object]]]],
@@ -303,8 +454,26 @@ def build_workload_stage_harness[SpecT: Hashable, FixtureT, CfgT, BackendT](
     return StageHarness(runners=runners, spills=spills, check=check)
 
 
-def _bench_ms(fn: Callable[[], object], *, warmup_ms: int, rep_ms: int) -> float:
-    measured = triton.testing.do_bench(fn, warmup=warmup_ms, rep=rep_ms, return_mode="median")
+def _bench_ms(
+    fn: Callable[[], object],
+    *,
+    warmup_ms: int,
+    rep_ms: int,
+    use_cuda_graph: bool = False,
+) -> float:
+    if use_cuda_graph and torch.cuda.is_available():
+        try:
+            with GraphWorkspace(torch.device("cuda")):
+                measured = triton.testing.do_bench_cudagraph(fn, rep=rep_ms, return_mode="median")
+        except RuntimeError as exc:
+            sys.stderr.write(
+                f"[autotune] CUDA graph capture failed ({exc}); falling back to eager do_bench\n"
+            )
+            measured = triton.testing.do_bench(
+                fn, warmup=warmup_ms, rep=rep_ms, return_mode="median"
+            )
+    else:
+        measured = triton.testing.do_bench(fn, warmup=warmup_ms, rep=rep_ms, return_mode="median")
     if isinstance(measured, list):
         return float(measured[0])
     if measured is None:
@@ -318,14 +487,23 @@ def _score[CfgT](
     *,
     warmup_ms: int,
     rep_ms: int,
+    use_cuda_graph: bool = False,
     bench_fn: Callable[[Callable[[], object], int, int], float] | None = None,
 ) -> float:
     measure = (
-        (lambda fn: _bench_ms(fn, warmup_ms=warmup_ms, rep_ms=rep_ms))
+        (
+            lambda fn: _bench_ms(
+                fn, warmup_ms=warmup_ms, rep_ms=rep_ms, use_cuda_graph=use_cuda_graph
+            )
+        )
         if bench_fn is None
         else (lambda fn: bench_fn(fn, warmup_ms, rep_ms))
     )
-    times = [measure(lambda r=r: r(cfg)) for r in runners]
+    tok = _BENCHMARKING.set(True)
+    try:
+        times = [measure(lambda r=r: r(cfg)) for r in runners]
+    finally:
+        _BENCHMARKING.reset(tok)
     if len(times) == 1:
         return times[0]
     return math.exp(sum(math.log(max(t, 1e-9)) for t in times) / len(times))
@@ -424,7 +602,7 @@ def _screen[ShapeT, CfgT](
             else:
                 sp = harness.spills(shape, c)
             state.spills[c] = sp
-            if opts.require_zero_spill and sp is not None and sp > 0:
+            if opts.require_zero_spill and sp is not None and sp > defn.max_spill_bytes:
                 _reject(state, c, "spill")
                 return
             if not _verify_candidate(runners, refs, c, check_fn):
@@ -435,6 +613,7 @@ def _screen[ShapeT, CfgT](
                 c,
                 warmup_ms=opts.coarse_warmup_ms,
                 rep_ms=opts.coarse_rep_ms,
+                use_cuda_graph=ctx.use_cuda_graph,
                 bench_fn=ctx.bench_fn,
             )
 
@@ -498,6 +677,7 @@ class _TuneContext[ShapeT, CfgT]:
     pool: PrecompilePool | None
     opts: TournamentConfig
     bench_fn: Callable[[Callable[[], object], int, int], float] | None
+    use_cuda_graph: bool = False
 
 
 def _tune_one_shape[ShapeT, CfgT](
@@ -585,6 +765,7 @@ def _tune_one_shape[ShapeT, CfgT](
             c,
             warmup_ms=opts.fine_warmup_ms,
             rep_ms=opts.fine_rep_ms,
+            use_cuda_graph=ctx.use_cuda_graph,
             bench_fn=ctx.bench_fn,
         )
         for c in finalists
@@ -673,6 +854,11 @@ def tune_stage[ShapeT, CfgT](
             active_pool.compile(jobs)
             precompile_s += time.perf_counter() - t_pre
 
+        effective_cuda_graph = (
+            target.is_nvidia_cuda
+            and bench_fn is None
+            and (defn.use_cuda_graph if opts.cuda_graph is None else opts.cuda_graph)
+        )
         ctx = _TuneContext(
             defn=defn,
             harness=harness,
@@ -683,6 +869,7 @@ def tune_stage[ShapeT, CfgT](
             pool=active_pool,
             opts=opts,
             bench_fn=bench_fn,
+            use_cuda_graph=effective_cuda_graph,
         )
         for shape, prod, core in shape_plans:
             res, pre_dt, prep_dt, coarse_dt, fine_dt = _tune_one_shape(ctx, shape, prod, core)
@@ -736,6 +923,7 @@ __all__ = [
     "PDL_SUPPORT_GUARD",
     "CandidateFamily",
     "CandidateRunner",
+    "ColdWeightRing",
     "FixedCandidate",
     "Guard",
     "PatchBuilder",
@@ -760,6 +948,7 @@ __all__ = [
     "compiled_spills",
     "compress_crossover_threshold",
     "compress_rules",
+    "compute_source_hash",
     "default_allclose",
     "default_compile_workers",
     "default_int8_parity",
@@ -771,6 +960,7 @@ __all__ = [
     "expand_refine_space",
     "format_dataclass_literal",
     "format_report",
+    "is_benchmarking",
     "load_arch_tunings",
     "make_provenance",
     "match_stage_selectors",
@@ -783,11 +973,14 @@ __all__ = [
     "report_to_dict",
     "resolve_prod_tuning",
     "resolve_tuning_arch",
+    "run_cold_weight_ring",
     "run_stage",
     "select_stages",
     "stage_coverage_summary",
+    "stage_provenance_status",
     "triton_spills",
     "tune_stage",
+    "unaligned_spills",
     "validate_stage_patch",
     "validate_stage_rules",
     "validate_stage_space",

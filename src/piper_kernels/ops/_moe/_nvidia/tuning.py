@@ -16,6 +16,7 @@ from .._tuning import (
     Int8PrefillTuning,
     match_int8_prefill_config,
     validate_epilogue_config,
+    validate_int8_gemv_common,
     validate_int8_prefill_tuning,
     validate_trellis_scratch_bytes,
 )
@@ -23,8 +24,6 @@ from .._tuning import (
 VENDOR_STAGES: frozenset[str] = frozenset({"use_pdl"})
 
 _NON_PDL_ARCHS = frozenset({"sm80", "sm86", "sm89"})
-_VALID_INT8_GEMV_WARPS = (2, 4, 8)
-_VALID_INT8_GEMV_BLOCK_M = (4, 8)
 _VALID_TRELLIS_BLOCK_SIZES = (64, 128, 256)
 _VALID_TRELLIS_GEMV_WARPS = (1, 2, 4)
 _VALID_TRELLIS_GEMV_RPW = (1, 2, 4)
@@ -50,6 +49,9 @@ class NvidiaInt8GemvConfig:
     batched_max_avg_m: int
     batched_block_m: int
     batched_warps_n: int
+    unbatched_max_rows: int = 1
+    fused_down_max_pair_ratio_denom: int = 0
+    fused_down_rows_per_warp: int = 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,17 +122,19 @@ class NvidiaArchTuning:
 
 
 def _validate_int8_gemv(cfg: NvidiaInt8GemvConfig, *, label: str) -> None:
-    if (
-        not _is_exact_int(cfg.m1_warps_n)
-        or cfg.m1_warps_n not in _VALID_INT8_GEMV_WARPS
-        or not _is_exact_int(cfg.batched_max_avg_m)
-        or cfg.batched_max_avg_m <= 0
-        or not _is_exact_int(cfg.batched_block_m)
-        or cfg.batched_block_m not in _VALID_INT8_GEMV_BLOCK_M
-        or not _is_exact_int(cfg.batched_warps_n)
-        or cfg.batched_warps_n not in _VALID_INT8_GEMV_WARPS
-    ):
+    if not _is_exact_int(cfg.batched_max_avg_m) or cfg.batched_max_avg_m <= 0:
         raise ValueError(f"{label}: invalid NvidiaInt8GemvConfig: {cfg}")
+    validate_int8_gemv_common(
+        warps=(cfg.m1_warps_n, cfg.batched_warps_n),
+        batched_block_m=cfg.batched_block_m,
+        unbatched_max_rows=cfg.unbatched_max_rows,
+        max_unbatched_rows=16,
+        fused_down_max_pair_ratio_denom=cfg.fused_down_max_pair_ratio_denom,
+        allow_zero_ratio_denom=True,
+        fused_down_rows_per_warp=cfg.fused_down_rows_per_warp,
+        label=label,
+        cfg=cfg,
+    )
 
 
 def _validate_trellis_gemv(tg: NvidiaTrellisGemvTuning, *, label: str) -> None:

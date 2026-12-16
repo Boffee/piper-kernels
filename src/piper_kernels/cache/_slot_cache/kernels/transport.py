@@ -44,9 +44,14 @@ def _copy_slab_tile(
     )
 
     offs = tile_base + tl.arange(0, block_w).to(tl.int64)
-    mask = offs < item_words
     h_addr = host_ptr.to(tl.pointer_type(tl.uint32)) + h_word_base + offs
     v_addr = dev_ptr.to(tl.pointer_type(tl.uint32)) + v_word_base + offs
+    # Full interior tiles use unmasked loads/stores so Triton emits 128-bit ld.global.v4.b32
+    # over PCIe even when words_per_slot is not a multiple of block_w.
+    if tile_base + block_w <= item_words:
+        tl.store(v_addr, tl.load(h_addr))
+        return
+    mask = offs < item_words
     tl.store(v_addr, tl.load(h_addr, mask=mask, other=0), mask=mask)
 
 
@@ -152,6 +157,30 @@ def slot_cache_uva_transfer_u32_kernel(
 
 
 @triton.jit
+def _store_slot_u32_tile(
+    dst_ptr,
+    offsets_ptr,
+    slot_id,
+    stride_words,
+    offs,
+    val,
+    mask,
+    has_offsets: tl.constexpr,
+    masked: tl.constexpr,
+):
+    """Store one uint32 tile to ``dst_ptr`` when ``slot_id >= 0`` (unmasked on interior tiles)."""
+    if slot_id >= 0:
+        word_base = (
+            (tl.load(offsets_ptr + slot_id) >> 2) if has_offsets else (slot_id * stride_words)
+        )
+        addr = dst_ptr.to(tl.pointer_type(tl.uint32)) + word_base + offs
+        if masked:
+            tl.store(addr, val, mask=mask)
+        else:
+            tl.store(addr, val)
+
+
+@triton.jit
 def slot_cache_uva_put_u32_kernel(
     src_ptr,
     host_ptr,
@@ -188,26 +217,29 @@ def slot_cache_uva_put_u32_kernel(
         h_id = tl.load(copy_host_ids_ptr + item).to(tl.int64)
         v_id = tl.load(copy_dev_slots_ptr + item).to(tl.int64)
 
-        offs = tile.to(tl.int64) * block_w + tl.arange(0, block_w).to(tl.int64)
-        mask = offs < words_per_slot
+        tile_base = tile.to(tl.int64) * block_w
+        item_words = tl.cast(words_per_slot, tl.int64)
+        offs = tile_base + tl.arange(0, block_w).to(tl.int64)
         src_addr = src_ptr.to(tl.pointer_type(tl.uint32)) + (s_id * src_stride_words) + offs
-        val = tl.load(src_addr, mask=mask, other=0)
-
-        if v_id >= 0:
-            v_word_base = (
-                (tl.load(dev_offsets_ptr + v_id) >> 2)
-                if has_dev_offsets
-                else (v_id * dev_stride_words)
-            )
-            v_addr = dev_ptr.to(tl.pointer_type(tl.uint32)) + v_word_base + offs
-            tl.store(v_addr, val, mask=mask)
-
-        if h_id >= 0:
-            h_word_base = (
-                (tl.load(host_offsets_ptr + h_id) >> 2)
-                if has_host_offsets
-                else (h_id * host_stride_words)
-            )
-            h_addr = host_ptr.to(tl.pointer_type(tl.uint32)) + h_word_base + offs
-            tl.store(h_addr, val, mask=mask)
+        if tile_base + block_w <= item_words:
+            val = tl.load(src_addr)
+            _store_slot_u32_tile(
+                dev_ptr, dev_offsets_ptr, v_id, dev_stride_words, offs, val, None,
+                has_offsets=has_dev_offsets, masked=False,
+            )  # fmt: skip
+            _store_slot_u32_tile(
+                host_ptr, host_offsets_ptr, h_id, host_stride_words, offs, val, None,
+                has_offsets=has_host_offsets, masked=False,
+            )  # fmt: skip
+        else:
+            mask = offs < item_words
+            val = tl.load(src_addr, mask=mask, other=0)
+            _store_slot_u32_tile(
+                dev_ptr, dev_offsets_ptr, v_id, dev_stride_words, offs, val, mask,
+                has_offsets=has_dev_offsets, masked=True,
+            )  # fmt: skip
+            _store_slot_u32_tile(
+                host_ptr, host_offsets_ptr, h_id, host_stride_words, offs, val, mask,
+                has_offsets=has_host_offsets, masked=True,
+            )  # fmt: skip
         work_id += num_progs

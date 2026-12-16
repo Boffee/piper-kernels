@@ -54,7 +54,11 @@ _SUPPORTED_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 # (up to 50 MB), while narrow siblings (total_n <= 512, e.g. GDN in_proj_a + in_proj_b) win up to
 # M <= 8. A single narrow projection (e.g. merged GDN in_proj_ab [64, 2048]) beats BLAS for
 # K <= 4096 when (M <= 4, N <= 256) or (M <= 8, N <= 128).
+# On CUDA (measured on RTX 5090 sm120), cuBLAS already wins wide multi-projections at M >= 3 and
+# single projections at N > 128, while fused GEMV beats cuBLAS 1.23-1.28x for wide M <= 2 and
+# 2.8-8.8x for narrow siblings (total_n <= 512, M <= 8) and single narrow (N <= 128, M <= 8).
 _MAX_FUSED_ROWS = 4
+_CUDA_MAX_FUSED_ROWS = 2
 _MAX_NARROW_FUSED_ROWS = 8
 _MAX_NARROW_TOTAL_N = 512
 _MAX_SINGLE_NARROW_N = 256
@@ -79,10 +83,24 @@ def _is_single_narrow_gemv_eligible(weight: torch.Tensor) -> bool:
     )
 
 
-def _should_fuse_chunk(chunk_len: int, rows: int, total_n: int, hidden_size: int) -> bool:
+def _should_fuse_chunk(
+    chunk_len: int,
+    rows: int,
+    total_n: int,
+    hidden_size: int,
+    *,
+    is_cuda: bool = False,
+) -> bool:
+    wide_max_rows = _CUDA_MAX_FUSED_ROWS if is_cuda else _MAX_FUSED_ROWS
     if chunk_len >= 2:
-        return rows <= _MAX_FUSED_ROWS or (
+        return rows <= wide_max_rows or (
             rows <= _MAX_NARROW_FUSED_ROWS and total_n <= _MAX_NARROW_TOTAL_N
+        )
+    if is_cuda:
+        return (
+            hidden_size <= _MAX_SINGLE_NARROW_K
+            and rows <= _MAX_NARROW_FUSED_ROWS
+            and total_n <= _MAX_SINGLE_NARROW_M8_N
         )
     return hidden_size <= _MAX_SINGLE_NARROW_K and (
         (rows <= _MAX_FUSED_ROWS and total_n <= _MAX_SINGLE_NARROW_N)
@@ -215,7 +233,9 @@ def dispatch_unquantized_linear_projections(
         chunk_ws = [resolved_ws[i] for i in chunk]
         chunk_bs = [resolved_bs[i] for i in chunk]
         total_n = sum(w.shape[0] for w in chunk_ws)
-        if _should_fuse_chunk(len(chunk), rows, total_n, hidden_size):
+        if _should_fuse_chunk(
+            len(chunk), rows, total_n, hidden_size, is_cuda=target.is_nvidia_cuda
+        ):
             chunk_outs = _launch_chunk_gemv(
                 x_2d,
                 chunk_ws,

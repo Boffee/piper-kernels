@@ -767,6 +767,9 @@ def _dispatch_w8a8_gemv_chunks(  # noqa: PLR0913 - shared GEMV input-prep and ch
 def _build_int8_gemv_launchers(
     ctx: _MoERunContext,
     gemv_plan: Int8GemvPlan,
+    *,
+    use_pdl: bool,
+    up_pdl_wait: bool,
 ) -> tuple[
     Callable[[bool, torch.Tensor, torch.Tensor, ChunkRoutingOperands, torch.Tensor, int], None],
     Callable[[torch.Tensor, torch.Tensor, ChunkRoutingOperands, torch.Tensor, torch.Tensor], None]
@@ -805,6 +808,8 @@ def _build_int8_gemv_launchers(
             is_splitk=split_k > 1,
             is_amd_hip=is_amd_hip,
             schedule=down_sched if per_expert_input else up_sched,
+            pdl_wait=use_pdl if per_expert_input else up_pdl_wait,
+            pdl_launch_dependents=use_pdl,
         )
 
     def _launch_fused_down(
@@ -828,6 +833,7 @@ def _build_int8_gemv_launchers(
             accumulate=ctx.accumulate,
             is_amd_hip=is_amd_hip,
             schedule=down_sched,
+            pdl_wait=use_pdl,
         )
 
     return _launch_step, (_launch_fused_down if gemv_plan.use_fused_down else None)
@@ -872,7 +878,13 @@ def _dispatch_int8_moe(
         dn_cta_n = down_sched.warps_n * (
             down_sched.rows_per_warp if gemv_plan.use_fused_down else 1
         )
-        launch_step, fused_down_cb = _build_int8_gemv_launchers(ctx, gemv_plan)
+        use_pdl = ctx.backend.use_pdl(ctx.target)
+        up_pdl_wait = use_pdl and (
+            gemv_plan.batched or (prepared_scale is None and input_2d.shape[0] == 1)
+        )
+        launch_step, fused_down_cb = _build_int8_gemv_launchers(
+            ctx, gemv_plan, use_pdl=use_pdl, up_pdl_wait=up_pdl_wait
+        )
         _dispatch_w8a8_gemv_chunks(
             ctx,
             input_2d,
@@ -896,6 +908,8 @@ def _dispatch_int8_moe(
             ),
             launch_proj=launch_step,
             fused_down_cb=fused_down_cb,
+            bucket_pdl=use_pdl and gemv_plan.batched,
+            reduce_pdl=use_pdl,
         )
         return
     _dispatch_int8_prefill_chunks(

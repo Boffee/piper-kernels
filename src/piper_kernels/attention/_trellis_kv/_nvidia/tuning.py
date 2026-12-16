@@ -77,6 +77,7 @@ class NvidiaPrefillM1Config:
     ctas: int
     maxnreg: int | None = None
     max_splits: int = 256
+    min_tiles_per_split: int = 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,6 +90,7 @@ class NvidiaPrefillM1WSConfig:
     ctas: int
     maxnreg: int | None = None
     max_splits: int = 256
+    min_tiles_per_split: int = 1
 
 
 type NvidiaFrozenConfig = NvidiaDecodeM0Config | NvidiaPrefillM1Config | NvidiaPrefillM1WSConfig
@@ -287,13 +289,25 @@ def select_split_k(
     bytes_per_split: int,
 ) -> int:
     """Compute wave-aligned Split-KV count bounded by SM residency and ``workspace_bytes``."""
+    target_ctas = max(1, num_sms * frozen.ctas)
+    desired_splits: int | None = None
+    if (
+        isinstance(frozen, (NvidiaPrefillM1Config, NvidiaPrefillM1WSConfig))
+        and frozen.min_tiles_per_split > 1
+        and base_ctas > 0
+    ):
+        desired_splits = min(
+            max(1, target_ctas // base_ctas),
+            max(1, total_tiles // frozen.min_tiles_per_split),
+        )
     return wave_align_split_k(
         total_tiles=total_tiles,
         base_ctas=base_ctas,
-        target_ctas=max(1, num_sms * frozen.ctas),
+        target_ctas=target_ctas,
         max_cfg_splits=frozen.max_splits,
         workspace_bytes=workspace_bytes,
         bytes_per_split=bytes_per_split,
+        desired_splits=desired_splits,
     )
 
 
@@ -365,11 +379,21 @@ def _validate_nvidia_frozen_cfg(
         if target is not None and not target.supports_tma:
             raise ValueError(f"NvidiaPrefillM1WSConfig requires TMA, invalid for {arch}")
         expected_warps = 4 if (d == 128 and cfg.bm == 64) else 8
-        if cfg.bm not in (64, 128) or cfg.warps != expected_warps or cfg.tile != 64:
+        if (
+            cfg.bm not in (64, 128)
+            or cfg.warps != expected_warps
+            or cfg.tile != 64
+            or cfg.min_tiles_per_split < 1
+        ):
             raise ValueError(f"Invalid NVIDIA NvidiaPrefillM1WSConfig for d={d}: {cfg}")
     else:
         expected_warps = 4 if (d == 128 and cfg.bm == 64) else 8
-        if cfg.bm not in (64, 128) or cfg.warps != expected_warps or cfg.tile != 64:
+        if (
+            cfg.bm not in (64, 128)
+            or cfg.warps != expected_warps
+            or cfg.tile != 64
+            or cfg.min_tiles_per_split < 1
+        ):
             raise ValueError(f"Invalid NVIDIA NvidiaPrefillM1Config for d={d}: {cfg}")
 
 

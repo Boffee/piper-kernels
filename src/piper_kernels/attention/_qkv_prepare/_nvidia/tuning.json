@@ -27,9 +27,45 @@
   },
   "sm120": {
     "inherits": "sm80",
-    "provenance": {"source": "manual"},
+    "provenance": {
+      "source": "manual",
+      "prepare": {
+        "source": "autotuned",
+        "gpu": "NVIDIA GeForce RTX 5090",
+        "arch": "sm120",
+        "torch": "2.15.0+cu132",
+        "triton": "3.9.0",
+        "git": "6a9e1a83",
+        "src_hash": "52a0b00b2e93",
+        "zero_spill": true
+      },
+      "prepare_pdl": {
+        "source": "autotuned",
+        "gpu": "NVIDIA GeForce RTX 5090",
+        "arch": "sm120",
+        "torch": "2.15.0+cu132",
+        "triton": "3.9.0",
+        "git": "6a9e1a83",
+        "src_hash": "52a0b00b2e93",
+        "zero_spill": true,
+        "cuda_graph": true
+      }
+    },
     "prepare": {
-      "pdl_max_tokens": 16
+      "pdl_max_tokens": 16,
+      "rules": [
+        {"max_head_dim": 64, "max_tokens": 64, "cfg": {"num_warps": 1}},
+        {"max_head_dim": 64, "max_tokens": 256, "cfg": {"num_warps": 1, "tokens_per_cta": 2}},
+        {"max_head_dim": 64, "cfg": {"num_warps": 1, "tokens_per_cta": 8}},
+        {"max_head_dim": 128, "max_tokens": 16, "cfg": {"num_warps": 1}},
+        {"max_head_dim": 128, "max_tokens": 64, "cfg": {"num_warps": 2, "tokens_per_cta": 2}},
+        {"max_head_dim": 128, "cfg": {"num_warps": 1, "tokens_per_cta": 4}},
+        {"max_head_dim": 256, "max_tokens": 16, "cfg": {"num_warps": 1}},
+        {"max_head_dim": 256, "cfg": {"num_warps": 1, "tokens_per_cta": 2}},
+        {"max_head_dim": 512, "max_tokens": 1, "cfg": {"num_warps": 1}},
+        {"max_head_dim": 512, "cfg": {"num_warps": 2}},
+        {"cfg": {"num_warps": 4}}
+      ]
     }
   },
   "sm121": {

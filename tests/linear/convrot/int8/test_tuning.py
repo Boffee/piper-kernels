@@ -663,7 +663,7 @@ def test_allow_dp4a_gemv_decoupled_from_entry_gemm_tile() -> None:
     sm120_plan = nvidia_backend.BACKEND.select_execution_plan(
         _SM120, in_features=4096, rows=4, out_features=4096
     )
-    assert sm120_plan.allow_dp4a_gemv is False
+    assert sm120_plan.allow_dp4a_gemv is True
     assert nvidia_backend.BACKEND.baseline_execution_plan(in_features=4096).allow_dp4a_gemv is False
     assert nvidia_backend.BACKEND.grouped_triton_plan(entry_plan).allow_dp4a_gemv is False
     with pytest.raises(ValueError, match="allow_dp4a_gemv must be boolean"):

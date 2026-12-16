@@ -2,24 +2,9 @@
   "sm80": {
     "provenance": {"source": "manual"},
     "use_pdl": false,
-    "ewma": {
-      "small_block_scan": 64,
-      "small_warps": 1,
-      "large_block_scan": 512,
-      "large_warps": 4
-    },
-    "s3_fifo": {
-      "block_w": 512,
-      "num_warps": 8
-    },
-    "transfer": {
-      "small_warps": 4,
-      "medium_block_words": 1024,
-      "large_block_words": 4096,
-      "large_warps": 8,
-      "max_grid": 512,
-      "scatter_max_grid": 16
-    }
+    "ewma": {"small_block_scan": 64, "small_warps": 1, "large_block_scan": 512, "large_warps": 4},
+    "s3_fifo": {"block_w": 512, "num_warps": 8},
+    "transfer": {"small_warps": 4, "medium_block_words": 1024, "large_block_words": 4096, "large_warps": 8, "max_grid": 512, "scatter_max_grid": 16}
   },
   "sm86": {
     "inherits": "sm80",
@@ -31,8 +16,53 @@
   },
   "sm120": {
     "inherits": "sm80",
-    "provenance": {"source": "manual"},
-    "use_pdl": true
+    "provenance": {
+      "source": "manual",
+      "ewma": {
+        "source": "autotuned",
+        "gpu": "NVIDIA GeForce RTX 5090",
+        "arch": "sm120",
+        "torch": "2.15.0+cu132",
+        "triton": "3.9.0",
+        "git": "6a9e1a83",
+        "src_hash": "69e2c477b08b",
+        "zero_spill": true
+      },
+      "s3_fifo": {
+        "source": "autotuned",
+        "gpu": "NVIDIA GeForce RTX 5090",
+        "arch": "sm120",
+        "torch": "2.15.0+cu132",
+        "triton": "3.9.0",
+        "git": "6a9e1a83",
+        "src_hash": "69e2c477b08b",
+        "zero_spill": true
+      },
+      "transfer": {
+        "source": "autotuned",
+        "gpu": "NVIDIA GeForce RTX 5090",
+        "arch": "sm120",
+        "torch": "2.15.0+cu132",
+        "triton": "3.9.0",
+        "git": "6a9e1a83",
+        "src_hash": "69e2c477b08b",
+        "zero_spill": true
+      },
+      "use_pdl": {
+        "source": "autotuned",
+        "gpu": "NVIDIA GeForce RTX 5090",
+        "arch": "sm120",
+        "torch": "2.15.0+cu132",
+        "triton": "3.9.0",
+        "git": "6a9e1a83",
+        "src_hash": "69e2c477b08b",
+        "zero_spill": true
+      }
+    },
+    "use_pdl": true,
+    "ewma": {"small_block_scan": 64, "small_warps": 1, "large_block_scan": 512, "large_warps": 4},
+    "s3_fifo": {"block_w": 512, "num_warps": 8},
+    "transfer": {"small_warps": 2, "medium_block_words": 1024, "large_block_words": 2048, "large_warps": 8, "max_grid": 512, "scatter_max_grid": 16}
   },
   "sm121": {
     "inherits": "sm120",

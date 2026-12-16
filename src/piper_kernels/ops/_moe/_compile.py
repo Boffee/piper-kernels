@@ -84,6 +84,10 @@ class _CompileConfig:
     def is_splitk(self) -> bool:
         return self.split_k > 1
 
+    @property
+    def use_pdl(self) -> bool:
+        return self.backend.use_pdl(self.accel)
+
     def to_compile_inputs(self) -> MoECompileInputs:
         return MoECompileInputs(
             self.accel,
@@ -362,6 +366,7 @@ def _compile_int8_gemv(
             batched=gemv_plan.batched,
             per_expert_input=False,
             is_splitk=cfg.is_splitk,
+            use_pdl=cfg.use_pdl,
             compile_fn=cfg.compile_fn,
         ),
     }
@@ -373,6 +378,7 @@ def _compile_int8_gemv(
             logical_dtype=cfg.logical_dtype,
             has_slot_map=cfg.has_slot_map,
             accumulate=cfg.accumulate,
+            use_pdl=cfg.use_pdl,
             compile_fn=cfg.compile_fn,
         )
     else:
@@ -385,6 +391,7 @@ def _compile_int8_gemv(
             batched=gemv_plan.batched,
             per_expert_input=True,
             is_splitk=cfg.is_splitk,
+            use_pdl=cfg.use_pdl,
             compile_fn=cfg.compile_fn,
         )
     compiled.update(
@@ -393,6 +400,7 @@ def _compile_int8_gemv(
             num_pairs=chunk_rows * cfg.top_k,
             batched=gemv_plan.batched,
             bucket_block_m=up_s.block_m,
+            use_pdl=cfg.use_pdl,
         )
     )
     return compiled

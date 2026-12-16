@@ -175,27 +175,67 @@ def test_gdn_nvidia_production_plans(arch: str) -> None:
     be = nv_backend.BACKEND
     is_ampere_ada = arch in ("sm80", "sm86", "sm89")
 
-    # Full-head RMSNorm fusion at block_k <= 64, split-V at block_k >= 128.
+    # Ampere/Ada use full-head RMSNorm at block_k <= 64 and wide-V (32, 2) on verify/many-heads;
+    # Blackwell (sm120/sm121) uses 0-spill (16, 4) for verify/multi-step block_k <= 64 and
+    # wait-free split-V RMSNorm (16, 2) on M=1 decode.
     nv_64 = be.plan_gdn_recurrent(
         target, GdnRecurrentInputs(block_k=64, d_v=64, has_rms_norm=True, seq_len=8)
     )
-    assert nv_64 == GdnRecurrentPlan(block_v=64, num_warps=8, lds_only_fences=False)
+    assert nv_64 == (
+        GdnRecurrentPlan(block_v=64, num_warps=8, lds_only_fences=False)
+        if is_ampere_ada
+        else GdnRecurrentPlan(block_v=16, num_warps=4, lds_only_fences=False)
+    )
+    nv_64_m1 = be.plan_gdn_recurrent(
+        target, GdnRecurrentInputs(block_k=64, d_v=64, has_rms_norm=True, seq_len=1)
+    )
+    assert nv_64_m1 == (
+        GdnRecurrentPlan(block_v=64, num_warps=8, lds_only_fences=False)
+        if is_ampere_ada
+        else GdnRecurrentPlan(
+            block_v=16, num_warps=2, lds_only_fences=False, fuse_norm_split_v=True
+        )
+    )
     nv_64_32 = be.plan_gdn_recurrent(
         target, GdnRecurrentInputs(block_k=64, d_v=32, has_rms_norm=True)
     )
-    assert nv_64_32 == GdnRecurrentPlan(block_v=32, num_warps=2, lds_only_fences=False)
-    expected_128 = (16, 2) if is_ampere_ada else (32, 4)
+    assert nv_64_32 == (
+        GdnRecurrentPlan(block_v=32, num_warps=2, lds_only_fences=False)
+        if is_ampere_ada
+        else GdnRecurrentPlan(
+            block_v=16, num_warps=2, lds_only_fences=False, fuse_norm_split_v=True
+        )
+    )
+    expected_128 = (16, 2)
     nv_128 = be.plan_gdn_recurrent(
         target, GdnRecurrentInputs(block_k=128, d_v=128, has_rms_norm=True, seq_len=8)
     )
     assert nv_128 == GdnRecurrentPlan(
         block_v=expected_128[0], num_warps=expected_128[1], lds_only_fences=False
     )
+    nv_128_m1 = be.plan_gdn_recurrent(
+        target, GdnRecurrentInputs(block_k=128, d_v=128, has_rms_norm=True, seq_len=1)
+    )
+    assert nv_128_m1 == GdnRecurrentPlan(
+        block_v=16,
+        num_warps=2,
+        lds_only_fences=False,
+        fuse_norm_split_v=not is_ampere_ada,
+    )
     nv_256 = be.plan_gdn_recurrent(target, GdnRecurrentInputs(block_k=256))
     assert nv_256 == GdnRecurrentPlan(block_v=16, num_warps=4, lds_only_fences=False)
+    nv_256_m1_norm = be.plan_gdn_recurrent(
+        target, GdnRecurrentInputs(block_k=256, d_v=128, has_rms_norm=True, seq_len=1)
+    )
+    assert nv_256_m1_norm == GdnRecurrentPlan(
+        block_v=16,
+        num_warps=4,
+        lds_only_fences=False,
+        fuse_norm_split_v=not is_ampere_ada,
+    )
 
-    # Wide-V (32, 2) applies on sm80/sm86/sm89; sm120/sm121 use (32, 4) across block_k=128.
-    expected_wide = (32, 2) if is_ampere_ada else (32, 4)
+    # Wide-V (32, 2) applies on sm80/sm86/sm89; sm120/sm121 stay on (16, 2) across block_k=128.
+    expected_wide = (32, 2) if is_ampere_ada else (16, 2)
     s_ro = be.plan_gdn_recurrent(
         target,
         GdnRecurrentInputs(
@@ -244,7 +284,7 @@ def test_gdn_nvidia_production_plans(arch: str) -> None:
         ),
     )
     assert (s_dv32.block_v, s_dv32.num_warps) == expected_128
-    # Pending replay disables sm80..sm89 wide-V (32, 2) for 0-spill; sm120/sm121 (32, 4) is 0-spill.
+    # Pending replay disables sm80..sm89 wide-V (32, 2) for 0-spill; sm120/sm121 (16, 2) is 0-spill.
     s_pend = be.plan_gdn_recurrent(
         target,
         GdnRecurrentInputs(
@@ -266,7 +306,7 @@ def test_gdn_nvidia_production_plans(arch: str) -> None:
     expected_scan_stages_128 = 2 if arch == "sm80" else 1
     bf16_128 = be.plan_gdn_chunk(target, GdnChunkInputs(dtype="bfloat16", block_k=128, d_v=128))
     assert bf16_128 == GdnChunkPlan(
-        prep_block_t=16,
+        prep_block_t=16 if is_ampere_ada else 8,
         tril_warps=2,
         wy_block_d=64,
         wy_warps=8,
@@ -274,8 +314,8 @@ def test_gdn_nvidia_production_plans(arch: str) -> None:
         scan_warps=4,
         scan_stages=expected_scan_stages_128,
         out_pre_decay_q=True,
-        out_block_k=32,
-        out_block_v=128,
+        out_block_k=32 if is_ampere_ada else 64,
+        out_block_v=128 if is_ampere_ada else 64,
         out_warps=8,
         out_stages=3,
         lds_only_fences=False,
@@ -289,9 +329,15 @@ def test_gdn_nvidia_production_plans(arch: str) -> None:
         fp16_128.out_pre_decay_q,
         fp16_128.out_block_v,
         fp16_128.out_stages,
-    ) == (16, expected_scan_stages_128, False, 64, 2)
+    ) == (
+        (16, expected_scan_stages_128, False, 64, 2)
+        if is_ampere_ada
+        else (16, expected_scan_stages_128, True, 64, 3)
+    )
     fp32_128 = be.plan_gdn_chunk(target, GdnChunkInputs(dtype="float32", block_k=128, d_v=128))
-    assert (fp32_128.prep_block_t, fp32_128.wy_warps, fp32_128.out_block_v) == (16, 4, 32)
+    assert (fp32_128.prep_block_t, fp32_128.wy_warps, fp32_128.out_block_v) == (
+        (16, 4, 32) if is_ampere_ada else (8, 4, 64)
+    )
 
 
 def test_make_backend_overrides_produce_distinct_plans() -> None:

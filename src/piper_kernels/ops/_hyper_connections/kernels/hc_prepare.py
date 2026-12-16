@@ -8,7 +8,7 @@ from __future__ import annotations
 import triton
 import triton.language as tl
 
-from piper_kernels._triton.primitives import arrive_last_cta
+from piper_kernels._triton.primitives import arrive_last_cta, gdc_launch_dependents, gdc_wait
 
 
 @triton.jit
@@ -26,6 +26,7 @@ def hc_down_m1_kernel(
     split_k: tl.constexpr,
     block_n: tl.constexpr,
     block_k: tl.constexpr,
+    use_pdl: tl.constexpr = False,
 ):
     """Single-token Split-K GEMV for ``down_proj`` (+ optional ``inject_proj``)."""
     pid_n = tl.program_id(0)
@@ -66,6 +67,7 @@ def hc_down_m1_kernel(
         acc += wv * xv[None, :]
 
     res = tl.sum(acc, axis=1)
+    gdc_launch_dependents(use_pdl, 0)
     tl.store(partials_ptr + pid_k.to(tl.int64) * n_down + n_i64, res, mask=n_mask)
 
 
@@ -94,6 +96,48 @@ def _reduce_m1_low_chunk(
     return tl.where(r_mask, h_low, 0.0)
 
 
+@triton.jit
+def _reduce_m1_inject(
+    partials_ptr,
+    inj_bias_ptr,
+    inj_out_ptr,
+    rank,
+    n_down,
+    num_streams: tl.constexpr,
+    block_g: tl.constexpr,
+    has_inj_bias: tl.constexpr,
+    split_k: tl.constexpr,
+):
+    """Reduce Split-K inject-gate partials for M=1 and store ``inj_out``."""
+    g_offs = tl.arange(0, block_g)
+    g_mask = g_offs < num_streams
+    g_i64 = g_offs.to(tl.int64)
+    inj_acc = tl.zeros((block_g,), dtype=tl.float32)
+    for sk in tl.static_range(0, split_k):
+        inj_acc += tl.load(partials_ptr + sk * n_down + rank + g_i64, mask=g_mask, other=0.0)
+    if has_inj_bias:
+        inj_acc += tl.load(inj_bias_ptr + g_i64, mask=g_mask, other=0.0).to(tl.float32)
+    tl.store(inj_out_ptr + g_i64, inj_acc.to(inj_out_ptr.dtype.element_ty), mask=g_mask)
+
+
+@triton.jit
+def _m1_mix_stream_from_w(
+    w_tile,
+    h_low,
+    up_bias_ptr,
+    x_ptr,
+    row_ids,
+    h_mask,
+    has_up_bias: tl.constexpr,
+):
+    """Compute one stream's gated contribution ``sigmoid(w @ h_low + b) * x`` for M=1."""
+    gate = tl.sum(w_tile * h_low[None, :], axis=1)
+    if has_up_bias:
+        gate += tl.load(up_bias_ptr + row_ids, mask=h_mask, other=0.0).to(tl.float32)
+    xv = tl.load(x_ptr + row_ids, mask=h_mask, other=0.0).to(tl.float32)
+    return tl.sigmoid(gate) * xv
+
+
 @triton.jit(do_not_specialize=["down_scale"])
 def hc_up_mix_m1_kernel(
     partials_ptr,
@@ -120,6 +164,7 @@ def hc_up_mix_m1_kernel(
     r_fits: tl.constexpr,
     block_h: tl.constexpr,
     block_r: tl.constexpr,
+    use_pdl: tl.constexpr = False,
 ):
     """Single-token fused partial reduction + activation + ``up_proj`` + ``hc_gate_mix``."""
     pid_h = tl.program_id(0)
@@ -129,39 +174,73 @@ def hc_up_mix_m1_kernel(
     h_dim_i64 = tl.cast(hidden_dim, tl.int64)
     sw_up_i64 = tl.cast(sw_up_row, tl.int64)
 
-    if has_inj and pid_h == 0:
-        g_offs = tl.arange(0, block_g)
-        g_mask = g_offs < num_streams
-        g_i64 = g_offs.to(tl.int64)
-        inj_acc = tl.zeros((block_g,), dtype=tl.float32)
-        for sk in tl.static_range(0, split_k):
-            inj_acc += tl.load(
-                partials_ptr + sk * n_down + rank + g_i64,
-                mask=g_mask,
-                other=0.0,
-            )
-        if has_inj_bias:
-            inj_acc += tl.load(inj_bias_ptr + g_i64, mask=g_mask, other=0.0).to(tl.float32)
-        tl.store(inj_out_ptr + g_i64, inj_acc.to(inj_out_ptr.dtype.element_ty), mask=g_mask)
-
     mix_acc = tl.zeros((block_h,), dtype=tl.float32)
     if r_fits:
         offs_r = tl.arange(0, block_r)
         r_mask = offs_r < rank
         r_i64 = offs_r.to(tl.int64)
-        h_low = _reduce_m1_low_chunk(
-            partials_ptr,
-            down_bias_ptr,
-            r_i64,
-            r_mask,
-            n_down,
-            down_scale,
-            use_silu=use_silu,
-            has_down_bias=has_down_bias,
-            split_k=split_k,
-            block_r=block_r,
-        )
-        for g in tl.static_range(0, num_streams):
+        if use_pdl:
+            # Prefetch stream-0 cold up_weight BEFORE gdc_wait to overlap with down_proj tail.
+            w_tile0 = tl.load(
+                w_up_ptr + h_i64[:, None] * sw_up_i64 + r_i64[None, :],
+                mask=h_mask[:, None] & r_mask[None, :],
+                other=0.0,
+                eviction_policy="evict_first",
+            ).to(tl.float32)
+            gdc_wait(use_pdl)
+            if has_inj and pid_h == 0:
+                _reduce_m1_inject(
+                    partials_ptr,
+                    inj_bias_ptr,
+                    inj_out_ptr,
+                    rank,
+                    n_down,
+                    num_streams=num_streams,
+                    block_g=block_g,
+                    has_inj_bias=has_inj_bias,
+                    split_k=split_k,
+                )
+            h_low = _reduce_m1_low_chunk(
+                partials_ptr,
+                down_bias_ptr,
+                r_i64,
+                r_mask,
+                n_down,
+                down_scale,
+                use_silu=use_silu,
+                has_down_bias=has_down_bias,
+                split_k=split_k,
+                block_r=block_r,
+            )
+            mix_acc += _m1_mix_stream_from_w(
+                w_tile0, h_low, up_bias_ptr, x_ptr, h_i64, h_mask, has_up_bias=has_up_bias
+            )
+        else:
+            if has_inj and pid_h == 0:
+                _reduce_m1_inject(
+                    partials_ptr,
+                    inj_bias_ptr,
+                    inj_out_ptr,
+                    rank,
+                    n_down,
+                    num_streams=num_streams,
+                    block_g=block_g,
+                    has_inj_bias=has_inj_bias,
+                    split_k=split_k,
+                )
+            h_low = _reduce_m1_low_chunk(
+                partials_ptr,
+                down_bias_ptr,
+                r_i64,
+                r_mask,
+                n_down,
+                down_scale,
+                use_silu=use_silu,
+                has_down_bias=has_down_bias,
+                split_k=split_k,
+                block_r=block_r,
+            )
+        for g in tl.static_range(1 if use_pdl else 0, num_streams):
             row_ids = g * h_dim_i64 + h_i64
             w_tile = tl.load(
                 w_up_ptr + row_ids[:, None] * sw_up_i64 + r_i64[None, :],
@@ -169,12 +248,23 @@ def hc_up_mix_m1_kernel(
                 other=0.0,
                 eviction_policy="evict_first",
             ).to(tl.float32)
-            gate = tl.sum(w_tile * h_low[None, :], axis=1)
-            if has_up_bias:
-                gate += tl.load(up_bias_ptr + row_ids, mask=h_mask, other=0.0).to(tl.float32)
-            xv = tl.load(x_ptr + row_ids, mask=h_mask, other=0.0).to(tl.float32)
-            mix_acc += tl.sigmoid(gate) * xv
+            mix_acc += _m1_mix_stream_from_w(
+                w_tile, h_low, up_bias_ptr, x_ptr, row_ids, h_mask, has_up_bias=has_up_bias
+            )
     else:
+        gdc_wait(use_pdl)
+        if has_inj and pid_h == 0:
+            _reduce_m1_inject(
+                partials_ptr,
+                inj_bias_ptr,
+                inj_out_ptr,
+                rank,
+                n_down,
+                num_streams=num_streams,
+                block_g=block_g,
+                has_inj_bias=has_inj_bias,
+                split_k=split_k,
+            )
         for g in tl.static_range(0, num_streams):
             row_ids = g * h_dim_i64 + h_i64
             gate = tl.zeros((block_h,), dtype=tl.float32)
@@ -294,6 +384,7 @@ def hc_down_tc_kernel(
     block_n: tl.constexpr,
     block_k: tl.constexpr,
     accelerator_backend: tl.constexpr,
+    use_pdl: tl.constexpr = False,
 ):
     """Small-batch Tensor-Core/WMMA Split-K ``down_proj`` (+ optional ``inject_proj``).
 
@@ -354,6 +445,7 @@ def hc_down_tc_kernel(
     n_i64 = offs_n.to(tl.int64)
 
     if split_k == 1:
+        gdc_launch_dependents(use_pdl, 0)
         _store_hc_down_tile(
             acc,
             down_bias_ptr,
@@ -393,6 +485,7 @@ def hc_down_tc_kernel(
             accelerator_backend,
             reset_on_last=True,
         ):
+            gdc_launch_dependents(use_pdl, 0)
             acc_sum = tl.zeros((block_m, block_n), dtype=tl.float32)
             for sk in range(split_k):
                 acc_sum += tl.load(
@@ -430,6 +523,74 @@ def _rescale_h_fp32(h_act, out_dtype: tl.constexpr):
     return (h_act * inv_scale[:, None]).to(out_dtype), row_scale
 
 
+@triton.jit
+def _tc_dot_from_w(
+    h_act_ptr,
+    w_tile,
+    m_i64,
+    m_mask,
+    r_i64,
+    r_mask,
+    rank_i64,
+    out_elem_ty: tl.constexpr,
+    scale_h_fp32: tl.constexpr,
+):
+    """Load one ``h_act`` R-chunk, optionally rescale FP32, and dot against ``w_tile``."""
+    h_act = tl.load(
+        h_act_ptr + m_i64[:, None] * rank_i64 + r_i64[None, :],
+        mask=m_mask[:, None] & r_mask[None, :],
+        other=0.0,
+    )
+    if scale_h_fp32:
+        h_in, row_scale = _rescale_h_fp32(h_act, out_elem_ty)
+        res = tl.dot(h_in, tl.trans(w_tile), out_dtype=tl.float32) * row_scale[:, None]
+    else:
+        res = tl.dot(h_act, tl.trans(w_tile), out_dtype=tl.float32)
+    return res
+
+
+@triton.jit
+def _tc_accum_r_chunk(
+    gate,
+    h_act_ptr,
+    w_up_ptr,
+    m_i64,
+    m_mask,
+    row_ids,
+    gh_mask,
+    r_i64,
+    r_mask,
+    rank_i64,
+    sw_up_i64,
+    scale_h_fp32: tl.constexpr,
+    accumulate: tl.constexpr,
+):
+    """Load/rescale ``h_act`` before ``w_tile`` so FP32 tiles are not live together, then dot."""
+    h_act = tl.load(
+        h_act_ptr + m_i64[:, None] * rank_i64 + r_i64[None, :],
+        mask=m_mask[:, None] & r_mask[None, :],
+        other=0.0,
+    )
+    if scale_h_fp32:
+        h_in, chunk_scale = _rescale_h_fp32(h_act, w_up_ptr.dtype.element_ty)
+    else:
+        h_in, chunk_scale = h_act, None
+    w_tile = tl.load(
+        w_up_ptr + row_ids[:, None] * sw_up_i64 + r_i64[None, :],
+        mask=gh_mask[:, None] & r_mask[None, :],
+        other=0.0,
+        eviction_policy="evict_first",
+    )
+    if chunk_scale is not None:
+        prod = tl.dot(h_in, tl.trans(w_tile), out_dtype=tl.float32) * chunk_scale[:, None]
+        res = (gate + prod) if accumulate else prod
+    elif accumulate:
+        res = tl.dot(h_in, tl.trans(w_tile), gate, out_dtype=tl.float32)
+    else:
+        res = tl.dot(h_in, tl.trans(w_tile), out_dtype=tl.float32)
+    return res
+
+
 @triton.jit(do_not_specialize=["total_rows"])
 def hc_up_mix_packed_tc_kernel(
     h_act_ptr,
@@ -450,6 +611,7 @@ def hc_up_mix_packed_tc_kernel(
     block_m: tl.constexpr,
     block_h: tl.constexpr,
     block_r: tl.constexpr,
+    use_pdl: tl.constexpr = False,
 ):
     """Packed Tensor-Core/WMMA ``up_proj`` + ``sigmoid`` gating + stream mean over ``G``.
 
@@ -477,60 +639,98 @@ def hc_up_mix_packed_tc_kernel(
     sw_up_i64 = tl.cast(sw_up_row, tl.int64)
     row_ids = g_idx.to(tl.int64) * h_dim_i64 + h_abs.to(tl.int64)
 
-    if r_fits:
-        offs_r = tl.arange(0, block_r)
-        r_mask = offs_r < rank
-        r_i64 = offs_r.to(tl.int64)
-        h_act = tl.load(
-            h_act_ptr + m_i64[:, None] * rank_i64 + r_i64[None, :],
-            mask=m_mask[:, None] & r_mask[None, :],
-            other=0.0,
-        )
-        # Rescale/cast FP32 h_act before loading w_tile so both tiles are not live together.
-        if scale_h_fp32:
-            h_in, row_scale = _rescale_h_fp32(h_act, w_up_ptr.dtype.element_ty)
-        else:
-            h_in, row_scale = h_act, None
-        w_tile = tl.load(
-            w_up_ptr + row_ids[:, None] * sw_up_i64 + r_i64[None, :],
-            mask=gh_mask[:, None] & r_mask[None, :],
+    if use_pdl:
+        # Prefetch chunk-0 cold up_weight + optional bias BEFORE gdc_wait to overlap down_proj.
+        offs_r0 = tl.arange(0, block_r)
+        r_mask0 = offs_r0 < rank
+        r0_i64 = offs_r0.to(tl.int64)
+        w0 = tl.load(
+            w_up_ptr + row_ids[:, None] * sw_up_i64 + r0_i64[None, :],
+            mask=gh_mask[:, None] & r_mask0[None, :],
             other=0.0,
             eviction_policy="evict_first",
         )
-        if row_scale is not None:
-            gate = tl.dot(h_in, tl.trans(w_tile), out_dtype=tl.float32) * row_scale[:, None]
-        else:
-            gate = tl.dot(h_in, tl.trans(w_tile), out_dtype=tl.float32)
+        b_vals = (
+            tl.load(up_bias_ptr + row_ids, mask=gh_mask, other=0.0).to(tl.float32)
+            if has_up_bias
+            else None
+        )
+        gdc_wait(use_pdl)
+        gate = _tc_dot_from_w(
+            h_act_ptr,
+            w0,
+            m_i64,
+            m_mask,
+            r0_i64,
+            r_mask0,
+            rank_i64,
+            out_elem_ty=w_up_ptr.dtype.element_ty,
+            scale_h_fp32=scale_h_fp32,
+        )
+        if not r_fits:
+            for r0 in tl.range(block_r, rank, block_r, num_stages=1 if scale_h_fp32 else None):
+                offs_r = r0 + tl.arange(0, block_r)
+                gate = _tc_accum_r_chunk(
+                    gate,
+                    h_act_ptr,
+                    w_up_ptr,
+                    m_i64,
+                    m_mask,
+                    row_ids,
+                    gh_mask,
+                    offs_r.to(tl.int64),
+                    offs_r < rank,
+                    rank_i64,
+                    sw_up_i64,
+                    scale_h_fp32=scale_h_fp32,
+                    accumulate=True,
+                )
     else:
-        gate = tl.zeros((block_m, gh), dtype=tl.float32)
-        # Keep num_stages=1 when rescaling FP32 h_act so Triton does not multi-buffer
-        # 32-bit h_act tiles in shared memory before the per-row max reduction.
-        for r0 in tl.range(0, rank, block_r, num_stages=1 if scale_h_fp32 else None):
-            offs_r = r0 + tl.arange(0, block_r)
-            r_mask = offs_r < rank
-            r_i64 = offs_r.to(tl.int64)
-            h_act = tl.load(
-                h_act_ptr + m_i64[:, None] * rank_i64 + r_i64[None, :],
-                mask=m_mask[:, None] & r_mask[None, :],
-                other=0.0,
+        if r_fits:
+            offs_r = tl.arange(0, block_r)
+            gate = _tc_accum_r_chunk(
+                0.0,
+                h_act_ptr,
+                w_up_ptr,
+                m_i64,
+                m_mask,
+                row_ids,
+                gh_mask,
+                offs_r.to(tl.int64),
+                offs_r < rank,
+                rank_i64,
+                sw_up_i64,
+                scale_h_fp32=scale_h_fp32,
+                accumulate=False,
             )
-            if scale_h_fp32:
-                h_in, chunk_scale = _rescale_h_fp32(h_act, w_up_ptr.dtype.element_ty)
-            else:
-                h_in, chunk_scale = h_act, None
-            w_tile = tl.load(
-                w_up_ptr + row_ids[:, None] * sw_up_i64 + r_i64[None, :],
-                mask=gh_mask[:, None] & r_mask[None, :],
-                other=0.0,
-                eviction_policy="evict_first",
-            )
-            if chunk_scale is not None:
-                gate += tl.dot(h_in, tl.trans(w_tile), out_dtype=tl.float32) * chunk_scale[:, None]
-            else:
-                gate = tl.dot(h_in, tl.trans(w_tile), gate, out_dtype=tl.float32)
+        else:
+            gate = tl.zeros((block_m, gh), dtype=tl.float32)
+            # Keep num_stages=1 when rescaling FP32 h_act so Triton does not multi-buffer
+            # 32-bit h_act tiles in shared memory before the per-row max reduction.
+            for r0 in tl.range(0, rank, block_r, num_stages=1 if scale_h_fp32 else None):
+                offs_r = r0 + tl.arange(0, block_r)
+                gate = _tc_accum_r_chunk(
+                    gate,
+                    h_act_ptr,
+                    w_up_ptr,
+                    m_i64,
+                    m_mask,
+                    row_ids,
+                    gh_mask,
+                    offs_r.to(tl.int64),
+                    offs_r < rank,
+                    rank_i64,
+                    sw_up_i64,
+                    scale_h_fp32=scale_h_fp32,
+                    accumulate=True,
+                )
+        b_vals = (
+            tl.load(up_bias_ptr + row_ids, mask=gh_mask, other=0.0).to(tl.float32)
+            if has_up_bias
+            else None
+        )
 
-    if has_up_bias:
-        b_vals = tl.load(up_bias_ptr + row_ids, mask=gh_mask, other=0.0).to(tl.float32)
+    if b_vals is not None:
         gate = gate + b_vals[None, :]
 
     xv = tl.load(

@@ -10,6 +10,8 @@ _VALID_PREFILL_BLOCK_K = (64, 128, 256)
 _VALID_PREFILL_WARPS = (2, 4, 8, 16)
 _VALID_PREFILL_STAGES = (1, 2, 3, 4)
 _VALID_EPILOGUE_WARPS = (2, 4)
+_VALID_INT8_GEMV_WARPS = (2, 4, 8)
+_VALID_INT8_GEMV_BLOCK_M = (4, 8)
 _MIN_SCRATCH_BYTES = 1024 * 1024
 
 
@@ -107,6 +109,34 @@ def validate_epilogue_config(cfg: EpilogueConfig, *, label: str) -> None:
         raise ValueError(f"{label}: invalid EpilogueConfig: {cfg}")
 
 
+def validate_int8_gemv_common(
+    *,
+    warps: tuple[int, ...],
+    batched_block_m: int,
+    unbatched_max_rows: int,
+    max_unbatched_rows: int,
+    fused_down_max_pair_ratio_denom: int,
+    allow_zero_ratio_denom: bool,
+    fused_down_rows_per_warp: int,
+    label: str,
+    cfg: object,
+) -> None:
+    """Validate shared ConvRot INT8 MoE GEMV tile/routing invariants across NVIDIA and AMD."""
+    min_denom = 0 if allow_zero_ratio_denom else 1
+    if (
+        any(not _is_exact_int(w) or w not in _VALID_INT8_GEMV_WARPS for w in warps)
+        or not _is_exact_int(batched_block_m)
+        or batched_block_m not in _VALID_INT8_GEMV_BLOCK_M
+        or not _is_exact_int(unbatched_max_rows)
+        or not (1 <= unbatched_max_rows <= max_unbatched_rows)
+        or not _is_exact_int(fused_down_max_pair_ratio_denom)
+        or fused_down_max_pair_ratio_denom < min_denom
+        or not _is_exact_int(fused_down_rows_per_warp)
+        or fused_down_rows_per_warp not in (1, 2)
+    ):
+        raise ValueError(f"{label}: invalid {type(cfg).__name__}: {cfg}")
+
+
 def validate_trellis_scratch_bytes(value: int, *, label: str) -> None:
     """Validate MoE Trellis prefill INT8 scratch decode budget (at least 1 MiB)."""
     if not _is_exact_int(value) or value < _MIN_SCRATCH_BYTES:
@@ -122,6 +152,7 @@ __all__ = [
     "Int8PrefillTuning",
     "match_int8_prefill_config",
     "validate_epilogue_config",
+    "validate_int8_gemv_common",
     "validate_int8_prefill_tuning",
     "validate_trellis_scratch_bytes",
 ]

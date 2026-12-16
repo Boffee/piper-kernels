@@ -64,8 +64,43 @@ def resolve_int8_prefill_plan(
     )
 
 
+def resolve_int8_gemv_routing(
+    *,
+    is_batched_regime: bool,
+    eff_chunk: int,
+    top_k: int,
+    expected_slots: int,
+    unbatched_max_rows: int,
+    fused_down_max_pair_ratio_denom: int,
+) -> tuple[bool, bool]:
+    """Return ``(eff_batched, use_fused_down)`` for ConvRot INT8 MoE GEMV decode."""
+    slots = max(1, expected_slots)
+    num_pairs = eff_chunk * top_k
+    eff_batched = is_batched_regime and not (eff_chunk <= unbatched_max_rows and num_pairs <= slots)
+    use_fused_down = (not is_batched_regime) or (
+        fused_down_max_pair_ratio_denom > 0 and num_pairs * fused_down_max_pair_ratio_denom <= slots
+    )
+    return eff_batched, use_fused_down
+
+
+def resolve_int8_gemv_rows_per_warp(
+    *,
+    is_down: bool,
+    use_fused_down: bool,
+    out_features: int,
+    warps_n: int,
+    fused_down_rows_per_warp: int,
+) -> int:
+    """Return effective ``rows_per_warp`` (2 only on eligible fused-down tiles)."""
+    if is_down and use_fused_down and out_features >= fused_down_rows_per_warp * warps_n:
+        return fused_down_rows_per_warp
+    return 1
+
+
 __all__ = [
     "default_int8_prefill_plan",
     "resolve_epilogue_plan",
+    "resolve_int8_gemv_routing",
+    "resolve_int8_gemv_rows_per_warp",
     "resolve_int8_prefill_plan",
 ]

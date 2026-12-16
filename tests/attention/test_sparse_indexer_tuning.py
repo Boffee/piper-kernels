@@ -88,14 +88,17 @@ def test_nvidia_production_score_plans_across_canonical_gpus() -> None:
             swap_grid=True,
         )
 
-        # Single-H BF16 H=32 prefill: 8 warps on sm89 vs 4 warps on sm80/sm86/sm120/sm121.
+        # Single-H BF16 H=32 prefill: 8 warps on sm89 vs 4 warps on sm80/sm86/sm120/sm121;
+        # sm120/sm121 autotune single_h_block_k=64 for long-context K=16384 throughput.
+        is_sm12x = arch in ("sm120", "sm121")
+        exp_single_bk = 64 if is_sm12x else 128
         assert nv_backend.BACKEND.plan_score(
             target,
             SparseIndexerScoreInputs(q_chunk=16, k_blocks=1024, h_idx=32, d_idx=128),
         ) == SparseIndexerScorePlan(
             block_q=2,
             block_h=32,
-            block_k=128,
+            block_k=exp_single_bk,
             block_d=32,
             num_warps=expected_h32_warps,
             num_stages=3,
@@ -108,14 +111,14 @@ def test_nvidia_production_score_plans_across_canonical_gpus() -> None:
         ) == SparseIndexerScorePlan(
             block_q=2,
             block_h=32,
-            block_k=128,
+            block_k=exp_single_bk,
             block_d=64,
             num_warps=expected_h32_warps,
             num_stages=3,
             swap_grid=True,
         )
 
-        # INT8 H=64 K-reuse Q_SUBS ladder (2, 4, 8, 16) for D <= 128.
+        # INT8 H=64 K-reuse Q_SUBS ladder (2, 4, 8, 16) on sm8x; sm12x disables H=64 Q_SUBS.
         for q_chunk, expected_q_subs in ((2, 2), (3, 2), (4, 4), (7, 4), (8, 8), (15, 8), (32, 16)):
             assert nv_backend.BACKEND.plan_score(
                 target,
@@ -125,12 +128,12 @@ def test_nvidia_production_score_plans_across_canonical_gpus() -> None:
             ) == SparseIndexerScorePlan(
                 block_q=1,
                 block_h=64,
-                block_k=128,
-                block_d=128,
+                block_k=exp_single_bk,
+                block_d=64 if is_sm12x else 128,
                 num_warps=4,
-                num_stages=2,
+                num_stages=3 if is_sm12x else 2,
                 swap_grid=True,
-                q_subs=expected_q_subs,
+                q_subs=1 if is_sm12x else expected_q_subs,
             )
 
         # INT8 H=4 Qwen4 K-reuse Q_SUBS=2 at q_chunk >= 32, D <= 128.
@@ -140,7 +143,7 @@ def test_nvidia_production_score_plans_across_canonical_gpus() -> None:
         ) == SparseIndexerScorePlan(
             block_q=16,
             block_h=4,
-            block_k=128,
+            block_k=exp_single_bk,
             block_d=128,
             num_warps=4,
             num_stages=2,
@@ -148,16 +151,16 @@ def test_nvidia_production_score_plans_across_canonical_gpus() -> None:
             q_subs=2,
         )
 
-        # INT8 H=16 prefill expands block_q to 8 (M=128 -> 8 warps).
+        # INT8 H=16 prefill expands block_q to 8 on sm8x (M=128 -> 8w); sm12x uses block_q=4 (4w).
         assert nv_backend.BACKEND.plan_score(
             target,
             SparseIndexerScoreInputs(q_chunk=8, k_blocks=1024, h_idx=16, d_idx=128, is_int8=True),
         ) == SparseIndexerScorePlan(
-            block_q=8,
+            block_q=4 if is_sm12x else 8,
             block_h=16,
-            block_k=128,
+            block_k=exp_single_bk,
             block_d=64,
-            num_warps=8,
+            num_warps=4 if is_sm12x else 8,
             num_stages=3,
             swap_grid=True,
         )
@@ -169,7 +172,7 @@ def test_nvidia_production_score_plans_across_canonical_gpus() -> None:
         ) == SparseIndexerScorePlan(
             block_q=16,
             block_h=4,
-            block_k=128,
+            block_k=exp_single_bk,
             block_d=64,
             num_warps=4,
             num_stages=3,

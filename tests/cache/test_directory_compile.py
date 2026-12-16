@@ -89,6 +89,7 @@ def test_directory_plan_waves_and_build_wave_map_compile_zero_spills(
     """Compile host-less wave planner and wave-map builder offline on NVIDIA and AMD RDNA4."""
     cm = ".cg" if target.backend == "hip" and multi_tile else ""
     num_warps = 8 if multi_tile else 1
+    use_pdl = target.backend == "cuda" and int(target.arch) >= 120
     waves_sig = {
         "requested_ids_ptr": "*i32",
         "item_to_slot_ptr": "*i32",
@@ -116,6 +117,7 @@ def test_directory_plan_waves_and_build_wave_map_compile_zero_spills(
         "block_q": "constexpr",
         "block_scan": "constexpr",
         "cm": "constexpr",
+        "use_pdl": "constexpr",
     }
     waves_src = ASTSource(
         cache_kernels.slot_cache_directory_plan_waves_kernel,
@@ -128,6 +130,7 @@ def test_directory_plan_waves_and_build_wave_map_compile_zero_spills(
             "block_q": 512 if multi_tile else 64,
             "block_scan": 512 if multi_tile else 64,
             "cm": cm,
+            "use_pdl": use_pdl,
         },
         attrs={},
     )
@@ -147,11 +150,12 @@ def test_directory_plan_waves_and_build_wave_map_compile_zero_spills(
             "wave_idx": "i32",
             "block": "constexpr",
             "cm": "constexpr",
+            "use_pdl": "constexpr",
         }
         map_src = ASTSource(
             cache_kernels.slot_cache_build_wave_map_kernel,
             map_sig,
-            constexprs={"block": 512, "cm": ""},
+            constexprs={"block": 512, "cm": "", "use_pdl": use_pdl},
             attrs={},
         )
         compile_and_assert_zero_spills(map_src, target, options={"num_warps": 1})

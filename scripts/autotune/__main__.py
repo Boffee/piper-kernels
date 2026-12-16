@@ -33,6 +33,7 @@ from .engine import (
     StageDefinition,
     StageReport,
     TournamentConfig,
+    compute_source_hash,
     default_compile_workers,
     describe_stage_space,
     discover_plugins,
@@ -44,6 +45,7 @@ from .engine import (
     run_stage,
     select_stages,
     stage_coverage_summary,
+    stage_provenance_status,
     write_json_run,
     write_stage_patch,
     write_stage_rules,
@@ -127,10 +129,39 @@ def _print_describe(selectors: Sequence[str], *, arch: str | None, run_all: bool
         sys.stdout.write(describe_stage_space(defn, target) + "\n")
 
 
+def _print_status(selectors: Sequence[str], *, arch: str | None) -> None:
+    active = _active_gpu()
+    resolved_arch = arch or (
+        active[1].architecture if active and active[1].architecture else "sm120"
+    )
+    try:
+        rows = stage_provenance_status(resolved_arch, selectors=selectors)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+    if not rows:
+        raise SystemExit(
+            f"No stages found for arch {resolved_arch!r} (selectors={list(selectors)!r})."
+        )
+    counts: dict[str, int] = {}
+    sys.stdout.write(f"Autotune provenance status for {resolved_arch}:\n\n")
+    for row in rows:
+        st = str(row["status"])
+        counts[st] = counts.get(st, 0) + 1
+        cg = " [cudagraph]" if row["use_cuda_graph"] else ""
+        sys.stdout.write(f"  {row['stage_id']:<34s} {st:<10s} ({row['detail']}){cg}\n")
+    summary = ", ".join(f"{k}={v}" for k, v in sorted(counts.items()))
+    sys.stdout.write(f"\nSummary ({len(rows)} stages): {summary}\n")
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="python -m scripts.autotune")
     parser.add_argument("selectors", nargs="*", help="Op or stage names (e.g. trellis_kv.tail).")
     parser.add_argument("--list", action="store_true", help="List registered stages and exit.")
+    parser.add_argument(
+        "--status",
+        action="store_true",
+        help="Show provenance freshness (FRESH/STALE/MANUAL/INHERITED) for --arch or active GPU.",
+    )
     parser.add_argument(
         "--describe",
         action="store_true",
@@ -140,12 +171,26 @@ def _build_parser() -> argparse.ArgumentParser:
         "--arch",
         type=str,
         default=None,
-        help="Target architecture key for --describe (e.g. sm120, sm86, gfx1201).",
+        help="Target architecture key for --describe/--status (e.g. sm120, sm86, gfx1201).",
     )
     parser.add_argument("--all", action="store_true", help="Tune/describe all compatible stages.")
     parser.add_argument("--write", action="store_true", help="Update tuning JSON table in place.")
     parser.add_argument(
         "--require-zero-spill", action="store_true", help="Drop spilling candidates."
+    )
+    cg_group = parser.add_mutually_exclusive_group()
+    cg_group.add_argument(
+        "--cuda-graph",
+        dest="cuda_graph",
+        action="store_true",
+        default=None,
+        help="Force CUDA Graph timing across all selected NVIDIA stages.",
+    )
+    cg_group.add_argument(
+        "--no-cuda-graph",
+        dest="cuda_graph",
+        action="store_false",
+        help="Disable CUDA Graph timing and use eager do_bench for all stages.",
     )
     parser.add_argument(
         "--workers",
@@ -218,6 +263,9 @@ def main(argv: Sequence[str] | None = None) -> None:
     if args.list:
         _print_list()
         return
+    if args.status:
+        _print_status(args.selectors, arch=args.arch)
+        return
     if args.describe:
         _print_describe(args.selectors, arch=args.arch, run_all=args.all)
         return
@@ -233,6 +281,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         require_zero_spill=args.require_zero_spill,
         coarse_anchor_only=not args.exhaustive_coarse,
         compile_workers=workers,
+        cuda_graph=args.cuda_graph,
     )
     try:
         stages = select_stages(args.selectors, target=target, run_all=args.all)
@@ -249,7 +298,6 @@ def main(argv: Sequence[str] | None = None) -> None:
     )
 
     t0 = time.perf_counter()
-    prov = make_provenance(gpu_name=gpu_name, target=target)
     json_stages: list[dict[str, Any]] = []
     with (
         torch.inference_mode(),
@@ -257,13 +305,24 @@ def main(argv: Sequence[str] | None = None) -> None:
         PrecompilePool(max_workers=workers) as compile_pool,
     ):
         cache_tag = "ephemeral" if use_ephemeral else "persistent"
+        cg_tag = "auto" if opts.cuda_graph is None else str(opts.cuda_graph)
         sys.stdout.write(
             f"Autotuning {[s.stage_id for s in stages]} on {gpu_name} "
             f"({target.backend}:{target.architecture}, zero_spill={opts.require_zero_spill}, "
-            f"workers={workers}, anchor_coarse={opts.coarse_anchor_only}, "
+            f"cuda_graph={cg_tag}, workers={workers}, anchor_coarse={opts.coarse_anchor_only}, "
             f"cache={cache_tag}:{cache_dir}, write={args.write})\n\n"
         )
         for defn in stages:
+            effective_cg = target.is_nvidia_cuda and (
+                defn.use_cuda_graph if opts.cuda_graph is None else opts.cuda_graph
+            )
+            prov = make_provenance(
+                gpu_name=gpu_name,
+                target=target,
+                source_hash=compute_source_hash(defn.tuning),
+                require_zero_spill=opts.require_zero_spill,
+                cuda_graph=effective_cg,
+            )
             report = run_stage(defn, dev, target, opts, compile_pool=compile_pool)
             json_stages.append(
                 _emit_stage_result(defn, report, target, write=args.write, provenance=prov)

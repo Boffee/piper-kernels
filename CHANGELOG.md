@@ -5,6 +5,35 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ## [Unreleased]
 
+### Added
+
+- `scripts/autotune`: added CUDA Graph + `GraphWorkspace` benchmarking (`use_cuda_graph`,
+  `--cuda-graph` / `--no-cuda-graph`), per-stage `max_spill_bytes`, strict CUDA `ptxas` spill
+  parsing, `src_hash` provenance freshness checks (`--status`), cold-weight rotating ring +
+  L2-hot activation harnesses for `convrot_int8_linear.gemv` and `trellis_linear.gemv`, and
+  unaligned / multi-head-dim spill probes (`mhc_proj`, `gdn_chunk`, `trellis_kv.encoder`).
+
+### Changed
+
+- `piper_kernels` (NVIDIA `sm120` / Blackwell): closed cross-vendor kernel gaps across
+  `recurrent` (wait-free split-V RMSNorm on M=1 decode), `hyper_connections` (PDL across BF16/INT8
+  paths, wider SM120 tiling, raised `max_fused_rows=256`), `moe` & `moe_router` (Trellis MoE
+  `cta_win64` + wider batched decode gate, INT8 MoE PDL + `batched_warps_n=8`, single-launch fused
+  SIMT router decoupled from 8-warp standalone top-k + TMA TC `large_block_m=32` up to `M=128`), `trellis_kv` (`l2_budget_mb=512`,
+  `min_tiles_per_split=2` on WS prefill, `pdl_epilogue=True`), `convrot_int8_linear` & `weights`
+  (DP4A GEMV + PDL, `use_warp32`, `evict_first` Trellis decode), and `slot_cache` (unmasked
+  interior-tile fast path + PDL `plan_waves -> build_wave_map`).
+- `piper_kernels` (NVIDIA `sm120` RTX 5090): autotuned all 48 LLM inference stages across 11
+  operator families with zero register spills enforced (`sampling`, `slot_cache`, `qkv_prepare`,
+  `moe_router`, `recurrent`, `hyper_connections`, `sparse_indexer`, `trellis_kv`,
+  `convrot_int8_linear`, `trellis_linear`, `moe`).
+
+### Fixed
+
+- `scripts/autotune`: fixed `trellis_linear.use_pdl` passing Trellis `block_size=128` as ConvRot
+  `group_size`, added `d=256` spill probing to `trellis_kv.encoder`, and aligned
+  `trellis_kv.sparse_union` search-space guards with `test_policy.py` full-tile invariants.
+
 ## [0.10.0rc9] - 2026-12-15
 
 Ninth release candidate for `0.10.0` adding host-less `SlotDirectory` and `cache_scatter_slabs_`
