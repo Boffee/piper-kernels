@@ -446,8 +446,9 @@ GEMV = _NV.register_field_stage(
     ),
     spill_key=lambda _s, c: c.max_rows > 0,
     prepare=_prepare_nv_gemv,
-    # Cold-weight rotating ring + hot shared activation inside CUDA Graph mirrors LLM decode.
+    # Cold-weight rotating ring + hot shared activation inside unrolled CUDA Graph mirrors decode.
     use_cuda_graph=True,
+    cold_l2=False,
 )
 
 

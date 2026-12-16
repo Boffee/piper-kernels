@@ -206,8 +206,8 @@ INT8_GEMV = _NV.register_field_stage(
         ),
         seed_base=200,
     ),
-    # Weight-streaming MoE GEMV crossover needs L2-flushed do_bench, not warm-L2 CUDA Graph.
-    use_cuda_graph=False,
+    # Cold-L2 CUDA Graph eliminates Python dispatch gaps while reading cold weights from DRAM.
+    use_cuda_graph=True,
 )
 
 
@@ -400,8 +400,8 @@ TRELLIS_GEMV = register_stage(
         build_rules=build_nvidia_trellis_gemv_rules,
         candidate_rule=_nv_trellis_gemv_candidate_rule,
         prepare=_prepare_nv_trellis_gemv,
-        # Weight-streaming MoE Trellis GEMV needs L2-flushed do_bench, not warm-L2 CUDA Graph.
-        use_cuda_graph=False,
+        # Cold-L2 CUDA Graph eliminates Python dispatch gaps while reading cold weights from DRAM.
+        use_cuda_graph=True,
     )
 )
 

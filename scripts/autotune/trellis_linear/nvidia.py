@@ -484,8 +484,9 @@ GEMV = register_stage(
             block_size=s[0], max_rows=s[1], max_n_per_sm=s[2], cfg=c
         ),
         prepare=_prepare_nv_gemv,
-        # Cold-weight rotating ring + hot shared activation inside CUDA Graph mirrors LLM decode.
+        # Cold-weight rotating ring + hot activation in unrolled CUDA Graph mirrors LLM decode.
         use_cuda_graph=True,
+        cold_l2=False,
     )
 )
 
@@ -719,11 +720,16 @@ GEMM_L2_CROSSOVER = register_stage(
 # ---------------------------------------------------------------------------
 
 # 96 MiB (12288x8192) and 192 MiB (16384x12288) weights cross both 64 MiB and 128 MiB TMA
-# thresholds and all tma_min_row_tile_product tiers (4608, 9216, 18432) for rows 384..768.
-_NVIDIA_SCRATCH_WORKLOADS: tuple[tuple[int, int, int, int], ...] = tuple(
-    (rows, n, k, bs)
-    for rows in (384, 512, 768)
-    for n, k, bs in ((12288, 8192, 256), (16384, 12288, 256))
+# thresholds and all tma_min_row_tile_product tiers (4608, 9216, 18432) for rows 384..768,
+# while bs=32 small-batch rows 64..256 bypass fused GEMM to exercise
+# tma_large_weight_max_small_batch (64, 128, 256).
+_NVIDIA_SCRATCH_WORKLOADS: tuple[tuple[int, int, int, int], ...] = (
+    *(
+        (rows, n, k, bs)
+        for rows in (384, 512, 768)
+        for n, k, bs in ((12288, 8192, 256), (16384, 12288, 256))
+    ),
+    *((rows, 16384, 12288, 32) for rows in (64, 128, 256)),
 )
 
 

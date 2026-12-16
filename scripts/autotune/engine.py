@@ -74,6 +74,7 @@ from ._registry import (
     describe_stage_space,
     discover_plugins,
     enforce_monotonic_key,
+    leaf_coverage_summary,
     make_candidate_validator,
     match_stage_selectors,
     pdl_toggle_space,
@@ -454,15 +455,85 @@ def build_workload_stage_harness[SpecT: Hashable, FixtureT, CfgT, BackendT](
     return StageHarness(runners=runners, spills=spills, check=check)
 
 
+_RO_FLUSH_CACHE: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+
+
+def _readonly_l2_flush_buffer(dev: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return a cached ``(slab, out_scalar)`` pair for read-only L2 eviction (>2.6x L2)."""
+    idx = 0 if dev.index is None else int(dev.index)
+    cached = _RO_FLUSH_CACHE.get(idx)
+    if cached is not None:
+        return cached
+    l2_bytes = torch.cuda.get_device_properties(dev).L2_cache_size
+    min_bytes = max(256 * 1024 * 1024, int(l2_bytes * 2.65))
+    driver_active: Any = triton.runtime.driver.active
+    buf: torch.Tensor = driver_active.get_empty_cache_for_benchmark()
+    if buf.device != dev or buf.numel() * buf.element_size() < min_bytes:
+        buf = torch.zeros(min_bytes // 4, device=dev, dtype=torch.int32)
+    out = torch.empty((), device=dev, dtype=torch.int64)
+    _RO_FLUSH_CACHE[idx] = (buf, out)
+    return buf, out
+
+
+def bench_cudagraph_cold_ms(
+    fn: Callable[[], object],
+    *,
+    warmup_ms: int,
+    rep_ms: int,
+) -> float:
+    """Time a single captured CUDA Graph replay preceded by a read-only L2 cache flush.
+
+    Unlike ``triton.testing.do_bench_cudagraph`` (which unrolls replays L2-hot) and
+    ``do_bench`` (which clears L2 via a 256 MiB memset whose writebacks stall short kernels),
+    this preserves zero-CPU-gap multi-kernel/PDL chains while reading cold weights from DRAM.
+    """
+    dev = torch.device("cuda", torch.cuda.current_device())
+    buf, out_scalar = _readonly_l2_flush_buffer(dev)
+    with GraphWorkspace(dev):
+        stream = torch.cuda.Stream(device=dev)
+        with torch.cuda.stream(stream):
+            fn()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                fn()
+        torch.cuda.synchronize()
+        est_start = torch.cuda.Event(enable_timing=True)
+        est_end = torch.cuda.Event(enable_timing=True)
+        est_start.record()
+        for _ in range(5):
+            torch.sum(buf, dim=0, out=out_scalar)
+            graph.replay()
+        est_end.record()
+        torch.cuda.synchronize()
+        est_ms = max(0.01, est_start.elapsed_time(est_end) / 5.0)
+        n_warmup = max(2, min(20, int(warmup_ms / est_ms)))
+        n_repeat = max(10, min(200, int(rep_ms / est_ms)))
+        for _ in range(n_warmup):
+            graph.replay()
+        starts = [torch.cuda.Event(enable_timing=True) for _ in range(n_repeat)]
+        ends = [torch.cuda.Event(enable_timing=True) for _ in range(n_repeat)]
+        for i in range(n_repeat):
+            torch.sum(buf, dim=0, out=out_scalar)
+            starts[i].record()
+            graph.replay()
+            ends[i].record()
+        torch.cuda.synchronize()
+        times = sorted(s.elapsed_time(e) for s, e in zip(starts, ends, strict=True))
+        return float(times[len(times) // 2])
+
+
 def _bench_ms(
     fn: Callable[[], object],
     *,
     warmup_ms: int,
     rep_ms: int,
     use_cuda_graph: bool = False,
+    cold_l2: bool = True,
 ) -> float:
     if use_cuda_graph and torch.cuda.is_available():
         try:
+            if cold_l2:
+                return bench_cudagraph_cold_ms(fn, warmup_ms=warmup_ms, rep_ms=rep_ms)
             with GraphWorkspace(torch.device("cuda")):
                 measured = triton.testing.do_bench_cudagraph(fn, rep=rep_ms, return_mode="median")
         except RuntimeError as exc:
@@ -488,12 +559,17 @@ def _score[CfgT](
     warmup_ms: int,
     rep_ms: int,
     use_cuda_graph: bool = False,
+    cold_l2: bool = True,
     bench_fn: Callable[[Callable[[], object], int, int], float] | None = None,
 ) -> float:
     measure = (
         (
             lambda fn: _bench_ms(
-                fn, warmup_ms=warmup_ms, rep_ms=rep_ms, use_cuda_graph=use_cuda_graph
+                fn,
+                warmup_ms=warmup_ms,
+                rep_ms=rep_ms,
+                use_cuda_graph=use_cuda_graph,
+                cold_l2=cold_l2,
             )
         )
         if bench_fn is None
@@ -614,6 +690,7 @@ def _screen[ShapeT, CfgT](
                 warmup_ms=opts.coarse_warmup_ms,
                 rep_ms=opts.coarse_rep_ms,
                 use_cuda_graph=ctx.use_cuda_graph,
+                cold_l2=ctx.cold_l2,
                 bench_fn=ctx.bench_fn,
             )
 
@@ -678,6 +755,57 @@ class _TuneContext[ShapeT, CfgT]:
     opts: TournamentConfig
     bench_fn: Callable[[Callable[[], object], int, int], float] | None
     use_cuda_graph: bool = False
+    cold_l2: bool = True
+
+
+def _run_refine_pass[ShapeT, CfgT](
+    ctx: _TuneContext[ShapeT, CfgT],
+    shape: ShapeT,
+    runners: Sequence[CandidateRunner[CfgT]],
+    refs: Sequence[torch.Tensor | None],
+    *,
+    prod: CfgT | None,
+    anchor_idx: int | None,
+    state: _ScreenState[CfgT],
+) -> tuple[_ScreenState[CfgT], int | None, float]:
+    """Expand and screen ``Refine`` neighbors around coarse seeds across all runners."""
+    defn, harness, opts = ctx.defn, ctx.harness, ctx.opts
+    valid = sorted(
+        ((ms, c) for c, ms in state.coarse.items() if ms is not None),
+        key=lambda x: x[0],
+    )
+    seeds = [c for _, c in valid[: opts.top_k]]
+    if prod is not None and state.coarse.get(prod) is not None and prod not in seeds:
+        seeds.append(prod)
+    refined = expand_refine_space(
+        defn.space,
+        ctx.target,
+        shape,
+        seeds,
+        validator=ctx.validator,
+    )
+    unseen = [c for c in refined if c not in state.coarse]
+    pre_dt = 0.0
+    if ctx.pool is not None and unseen:
+        tp = time.perf_counter()
+        ctx.pool.precompile(
+            _iter_candidate_probes(
+                defn, harness, shape, runners, unseen, set(ctx.spill_memo.keys())
+            ),
+            skip_errors=(OutOfResources, UnsupportedCandidateError),
+        )
+        pre_dt = time.perf_counter() - tp
+    if anchor_idx is None:
+        _screen(ctx, shape, runners, refs, refined, state)
+        return state, None, pre_dt
+    # Score coarse seeds + refined neighbors apples-to-apples across ALL runners so
+    # single-anchor bias cannot eliminate multi-workload winners during Refine.
+    refine_state: _ScreenState[CfgT] = _ScreenState(spills=state.spills, rejected=state.rejected)
+    refine_pool = list(dict.fromkeys([*seeds, *refined]))
+    _screen(ctx, shape, runners, refs, refine_pool, refine_state)
+    if any(ms is not None for ms in refine_state.coarse.values()):
+        return refine_state, None, pre_dt
+    return state, anchor_idx, pre_dt
 
 
 def _tune_one_shape[ShapeT, CfgT](
@@ -712,36 +840,19 @@ def _tune_one_shape[ShapeT, CfgT](
     coarse_refs = (refs[anchor_idx],) if anchor_idx is not None else refs
     _screen(ctx, shape, coarse_runners, coarse_refs, core, state)
 
+    rank_state = state
+    finalist_anchor_idx = anchor_idx
     if defn.has_refine:
-        valid = sorted(
-            ((ms, c) for c, ms in state.coarse.items() if ms is not None),
-            key=lambda x: x[0],
+        rank_state, finalist_anchor_idx, pre_dt = _run_refine_pass(
+            ctx, shape, runners, refs, prod=prod, anchor_idx=anchor_idx, state=state
         )
-        refined = expand_refine_space(
-            defn.space,
-            ctx.target,
-            shape,
-            [c for _, c in valid[: opts.top_k]],
-            validator=ctx.validator,
-        )
-        unseen = [c for c in refined if c not in state.coarse]
-        if ctx.pool is not None and unseen:
-            tp = time.perf_counter()
-            ctx.pool.precompile(
-                _iter_candidate_probes(
-                    defn, harness, shape, runners, unseen, set(ctx.spill_memo.keys())
-                ),
-                skip_errors=(OutOfResources, UnsupportedCandidateError),
-            )
-            pre_dt = time.perf_counter() - tp
-            pre_s += pre_dt
-            t1 += pre_dt
-        _screen(ctx, shape, coarse_runners, coarse_refs, refined, state)
+        pre_s += pre_dt
+        t1 += pre_dt
     coarse_s = time.perf_counter() - t1
 
     t2 = time.perf_counter()
     ranked = sorted(
-        ((ms, c) for c, ms in state.coarse.items() if ms is not None),
+        ((ms, c) for c, ms in rank_state.coarse.items() if ms is not None),
         key=lambda x: x[0],
     )
     finalists = _select_finalists(
@@ -749,9 +860,9 @@ def _tune_one_shape[ShapeT, CfgT](
         runners,
         refs,
         prod=prod,
-        anchor_idx=anchor_idx,
+        anchor_idx=finalist_anchor_idx,
         check_fn=harness.check or default_allclose,
-        state=state,
+        state=rank_state,
         opts=opts,
     )
     if not finalists:
@@ -766,6 +877,7 @@ def _tune_one_shape[ShapeT, CfgT](
             warmup_ms=opts.fine_warmup_ms,
             rep_ms=opts.fine_rep_ms,
             use_cuda_graph=ctx.use_cuda_graph,
+            cold_l2=ctx.cold_l2,
             bench_fn=ctx.bench_fn,
         )
         for c in finalists
@@ -778,6 +890,7 @@ def _tune_one_shape[ShapeT, CfgT](
     if prod is not None and prod_ms is not None and prod_ms <= best_ms * (1.0 + opts.stability_pct):
         best_cfg, best_ms = prod, prod_ms
 
+    evaluated = len(set(state.coarse) | set(rank_state.coarse))
     result = ShapeResult(
         shape=shape,
         winner=best_cfg,
@@ -785,7 +898,7 @@ def _tune_one_shape[ShapeT, CfgT](
         winner_spills=state.spills.get(best_cfg),
         prod_cfg=prod,
         prod_ms=prod_ms,
-        evaluated=len(state.coarse),
+        evaluated=evaluated,
         rejected=MappingProxyType(dict(state.rejected)) if state.rejected else _EMPTY_COUNTS,
     )
     return result, pre_s, prep_s, coarse_s, fine_s
@@ -870,6 +983,7 @@ def tune_stage[ShapeT, CfgT](
             opts=opts,
             bench_fn=bench_fn,
             use_cuda_graph=effective_cuda_graph,
+            cold_l2=defn.cold_l2,
         )
         for shape, prod, core in shape_plans:
             res, pre_dt, prep_dt, coarse_dt, fine_dt = _tune_one_shape(ctx, shape, prod, core)
@@ -939,6 +1053,7 @@ __all__ = [
     "UnsupportedCandidateError",
     "VendorPlugin",
     "apply_stage_patch",
+    "bench_cudagraph_cold_ms",
     "bound_sort_key",
     "build_stage_patch",
     "build_workload_stage_harness",
@@ -961,6 +1076,7 @@ __all__ = [
     "format_dataclass_literal",
     "format_report",
     "is_benchmarking",
+    "leaf_coverage_summary",
     "load_arch_tunings",
     "make_provenance",
     "match_stage_selectors",

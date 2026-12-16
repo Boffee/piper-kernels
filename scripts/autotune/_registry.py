@@ -31,6 +31,7 @@ from ._space import (
     CandidateValidator,
     FixedCandidate,
     Guard,
+    Refine,
     SpaceEntry,
     expand_coarse_space,
     expand_refine_space,
@@ -74,6 +75,7 @@ class StageDefinition[ShapeT, CfgT]:
     validate_candidate: Callable[[AcceleratorTarget, ShapeT, CfgT], None] | None = None
     coarse_anchor_only: bool = True
     use_cuda_graph: bool = False
+    cold_l2: bool = True
     max_spill_bytes: int = 0
 
     def _validate_field_bindings(self) -> None:
@@ -729,19 +731,10 @@ def describe_stage_space(defn: StageDefinition[Any, Any], target: AcceleratorTar
     )
 
 
-def stage_coverage_summary() -> list[tuple[str, str, str]]:
-    """Return ``(module_label, stage_name, status)`` across all modern ``tuning.py`` modules."""
-    stages = discover_plugins()
-    registered: dict[tuple[str, str], str] = {}
-    for s in stages:
-        if s.tuning is not None:
-            key = (s.tuning.__name__, s.target_field or s.stage_name)
-            status = "writable" if s.is_writable else "report-only"
-            if registered.get(key) != "writable":
-                registered[key] = status
-
+def _iter_vendor_tuning_modules() -> list[tuple[str, str, Any]]:
+    """Discover all vendor ``tuning.py`` modules with non-empty ``ARCH_TUNINGS``."""
     src_root = Path(__file__).resolve().parents[2] / "src" / "piper_kernels"
-    rows: list[tuple[str, str, str]] = []
+    modules: list[tuple[str, str, Any]] = []
     for path in sorted(src_root.rglob("tuning.py")):
         rel = path.relative_to(src_root)
         if len(rel.parts) < 2 or rel.parts[-2] not in ("_nvidia", "_amd"):
@@ -749,13 +742,166 @@ def stage_coverage_summary() -> list[tuple[str, str, str]]:
         mod_name = "piper_kernels." + ".".join((*rel.parts[:-1], "tuning"))
         mod: Any = importlib.import_module(mod_name)
         arch_tunings = getattr(mod, "ARCH_TUNINGS", None)
-        if not isinstance(arch_tunings, Mapping) or not arch_tunings:
+        if isinstance(arch_tunings, Mapping) and arch_tunings:
+            modules.append(("/".join(rel.parts[:-1]), mod_name, next(iter(arch_tunings.values()))))
+    return modules
+
+
+def stage_coverage_summary() -> list[tuple[str, str, str]]:
+    """Return ``(module_label, stage_name, status)`` across all modern ``tuning.py`` modules."""
+    registered: dict[tuple[str, str], str] = {}
+    for s in discover_plugins():
+        if s.tuning is not None:
+            key = (s.tuning.__name__, s.target_field or s.stage_name)
+            status = "writable" if s.is_writable else "report-only"
+            if registered.get(key) != "writable":
+                registered[key] = status
+
+    return [
+        (label, f.name, registered.get((mod_name, f.name), "manual-only"))
+        for label, mod_name, sample in _iter_vendor_tuning_modules()
+        for f in fields(sample)
+    ]
+
+
+# Static hardware/ABI/layout policy fields that live inside tuning dataclasses for validation
+# or CPU-fallback tests and are intentionally not swept as runtime performance knobs.
+_INVARIANT_LEAF_FIELDS: frozenset[str] = frozenset(
+    {
+        "boundaries",
+        "default_sm_count",
+        "default_target_ctas",
+        "enable_128m_fast_path",
+        "fallback",
+        "lds_only_fences",
+        "residual_kernels",
+        "supports_quantized_query",
+        "swiglu_kernels",
+        "use_int8_accumulator_seed",
+    }
+)
+
+
+def _axis_distinct_values(
+    raw: object,
+    targets_and_shapes: Sequence[tuple[AcceleratorTarget, Any]],
+) -> set[Any]:
+    """Collect distinct candidate values offered by one axis specification across targets/shapes."""
+    spec = raw.values if isinstance(raw, Refine) else raw
+    if callable(spec):
+        out: set[Any] = set()
+        for tgt, sh in targets_and_shapes:
+            resolved = spec(tgt, sh)
+            if isinstance(resolved, Sequence) and not isinstance(resolved, str):
+                out.update(resolved)
+            else:
+                out.add(resolved)
+        return out
+    if isinstance(spec, Sequence) and not isinstance(spec, str):
+        return set(spec)
+    return {spec}
+
+
+def _tuned_fields_from_space(
+    defn: StageDefinition[Any, Any],
+    targets_and_shapes: Sequence[tuple[AcceleratorTarget, Any]],
+    section_fields: tuple[str, ...],
+) -> set[str]:
+    """Infer dataclass leaf fields that vary across ``defn.space``."""
+    values_by_field: dict[str, set[Any]] = {name: set() for name in section_fields}
+    for entry in defn.space:
+        if isinstance(entry, FixedCandidate) and is_dataclass(entry.value):
+            for name in section_fields:
+                if hasattr(entry.value, name):
+                    values_by_field[name].add(getattr(entry.value, name))
+        elif isinstance(entry, CandidateFamily):
+            for axis_key, raw in entry.axes.items():
+                vals = _axis_distinct_values(raw, targets_and_shapes)
+                names = axis_key if isinstance(axis_key, tuple) else (axis_key,)
+                for idx, name in enumerate(names):
+                    if name in values_by_field:
+                        if isinstance(axis_key, tuple):
+                            values_by_field[name].update(
+                                row[idx] for row in vals if isinstance(row, Sequence)
+                            )
+                        else:
+                            values_by_field[name].update(vals)
+    return {name for name, vals in values_by_field.items() if len(vals) > 1}
+
+
+def _collect_patch_stage_leaves(defn: StageDefinition[Any, Any]) -> set[str]:
+    """Return the set of leaf field names swept by a writable ``patch_field`` stage."""
+    assert defn.tuning is not None
+    assert defn.target_field is not None
+    arch_tunings: Any = getattr(defn.tuning, "ARCH_TUNINGS", None)
+    if not isinstance(arch_tunings, Mapping) or not arch_tunings:
+        return set()
+    section_val = getattr(next(iter(arch_tunings.values())), defn.target_field)
+    if not is_dataclass(section_val):
+        return set()
+    section_fields = tuple(f.name for f in fields(section_val))
+    targets_and_shapes = [
+        (tgt, sh)
+        for arch_name in arch_tunings
+        for tgt in (AcceleratorTarget(defn.backends[0], str(arch_name)),)
+        for sh in defn.resolve_shapes(tgt)
+    ]
+    first_tgt = targets_and_shapes[0][0]
+    first_shapes = defn.resolve_shapes(first_tgt)
+    validator = make_candidate_validator(defn, first_tgt)
+    sample_results = tuple(
+        ShapeResult(
+            sh,
+            expand_coarse_space(defn.space, first_tgt, sh, validator=validator)[0][0],
+            1.0,
+            0,
+            None,
+            None,
+            1,
+        )
+        for sh in first_shapes
+    )
+    patch = build_stage_patch(defn, StageReport(defn.stage_id, sample_results, 0.0, 0.0, 0.0))
+    if isinstance(patch, Mapping):
+        return {str(k) for k in patch}
+    if is_dataclass(patch):
+        return _tuned_fields_from_space(defn, targets_and_shapes, section_fields) or set(
+            section_fields
+        )
+    return set()
+
+
+def leaf_coverage_summary() -> list[tuple[str, str, str, str]]:
+    """Return ``(module_label, section_name, field_name, status)`` across all tuning dataclasses.
+
+    Classifies every leaf inside dataclass sections across all vendor ``tuning.py`` modules as:
+    - ``"writable"``: swept by a registered writable rule or patch stage,
+    - ``"invariant"``: static hardware/ABI/layout policy field intentionally excluded from tuning,
+    - ``"untuned"``: runtime performance/crossover knob not currently swept by any stage.
+    """
+    tuned_leaves: dict[tuple[str, str], set[str]] = {}
+    for s in discover_plugins():
+        if s.tuning is None or not s.is_writable or s.target_field is None:
             continue
-        sample = next(iter(arch_tunings.values()))
-        label = "/".join(rel.parts[:-1])
+        bucket = tuned_leaves.setdefault((s.tuning.__name__, s.target_field), set())
+        bucket.add("rules") if s.rules_field is not None else bucket.update(
+            _collect_patch_stage_leaves(s)
+        )
+
+    rows: list[tuple[str, str, str, str]] = []
+    for label, mod_name, sample in _iter_vendor_tuning_modules():
         for f in fields(sample):
-            status = registered.get((mod_name, f.name), "manual-only")
-            rows.append((label, f.name, status))
+            val = getattr(sample, f.name)
+            if not is_dataclass(val):
+                continue
+            tuned = tuned_leaves.get((mod_name, f.name), set())
+            for sf in fields(val):
+                status = (
+                    "writable"
+                    if sf.name in tuned
+                    else ("invariant" if sf.name in _INVARIANT_LEAF_FIELDS else "untuned")
+                )
+                rows.append((label, f.name, sf.name, status))
     return rows
 
 
@@ -947,8 +1093,8 @@ class VendorPlugin[ArchT, BackendT]:
         prepare: Callable[[torch.device, AcceleratorTarget], StageHarness[str, CfgT]],
         shape: str | None = None,
         spill_key: Callable[[str, CfgT], Hashable] | None = _identity_spill_key,
-        coarse_anchor_only: bool = False,
         use_cuda_graph: bool = False,
+        cold_l2: bool = True,
         max_spill_bytes: int = 0,
     ) -> StageDefinition[str, CfgT]:
         """Register a single-shape scalar or dataclass ``patch_field`` stage for this vendor."""
@@ -967,8 +1113,9 @@ class VendorPlugin[ArchT, BackendT]:
                 build_patch=lambda rep: _single_field_patch(rep.results[0].winner),
                 candidate_patch=lambda _s, cfg: _single_field_patch(cfg),
                 prepare=prepare,
-                coarse_anchor_only=coarse_anchor_only,
+                coarse_anchor_only=False,
                 use_cuda_graph=use_cuda_graph,
+                cold_l2=cold_l2,
                 max_spill_bytes=max_spill_bytes,
             )
         )
@@ -1075,6 +1222,7 @@ __all__ = [
     "describe_stage_space",
     "discover_plugins",
     "enforce_monotonic_key",
+    "leaf_coverage_summary",
     "make_candidate_validator",
     "match_stage_selectors",
     "pdl_toggle_space",
