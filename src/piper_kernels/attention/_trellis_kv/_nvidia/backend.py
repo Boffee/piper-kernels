@@ -118,7 +118,13 @@ def _build_pdl_kwargs(
     reduce_pdl_wait = (needs_stage1 and pdl_epilogue) or decode_pdl_to_reduce
 
     prep_kw: Mapping[str, object] = (
-        {"pdl_launch_dependents": True, "pdl_max_grid_x": max_prep_grid_x}
+        {
+            "pdl_launch_dependents": True,
+            "pdl_max_grid_x": max_prep_grid_x,
+            # Keep 0-SMEM warp32 prep in the >=16 KB SMEM carveout tier (32 CTAs/SM * 512 B)
+            # so SM12x PDL chains into decode/live_tail avoid a ~3.2 us L1/SMEM carveout flush.
+            "min_shared_mem": 512,
+        }
         if use_decode_pdl
         else EMPTY_KWARGS
     )

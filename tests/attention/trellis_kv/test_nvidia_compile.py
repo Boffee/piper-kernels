@@ -893,7 +893,7 @@ def test_trellis_kv_nvidia_convrot_reduce_zero_spills(
     """Audit zero spills and SM12x PDL PTX for ConvRot reduce modes on NVIDIA."""
     pdl = architecture >= 100
     pdl_wait = (frozen_flat or (has_frozen and fused_tail)) and pdl
-    compiled = _assert_nvidia_zero_spills(
+    _assert_nvidia_zero_spills(
         ASTSource(
             _trellis_triton.trellis_kv_split_reduce_unrotate_kernel,
             CONVROT_REDUCE_SIG,
@@ -924,8 +924,42 @@ def test_trellis_kv_nvidia_convrot_reduce_zero_spills(
         pdl_wait=pdl_wait,
         pdl_launch=pdl,
     )
-    if head_dim == 256:
-        assert_warp32_lane_layout(compiled, expected_instr="shfl.sync.bfly.b32")
+
+
+def test_trellis_kv_nvidia_convrot_reduce_dense_qwen4_zero_spills() -> None:
+    """Guard dense D=256 gated ConvRot reduce (split_k=div16, w=4) against SM120 stack spills."""
+    dense_attrs = {**REDUCE_ATTRS, (12,): [["tt.divisibility", 16]]}
+    _assert_nvidia_zero_spills(
+        ASTSource(
+            _trellis_triton.trellis_kv_split_reduce_unrotate_kernel,
+            CONVROT_REDUCE_SIG,
+            constexprs=reduce_constexprs(
+                backend="cuda",
+                head_dim=256,
+                block_s=32,
+                fused_tail=False,
+                has_frozen=True,
+                has_tail=True,
+                has_sinks=False,
+                has_gate=True,
+                frozen_per_query=False,
+                frozen_flat=False,
+                convrot_h4_groups=256,
+                needs_stride64=False,
+                has_static_scale=False,
+                pdl_wait=False,
+                pdl_launch_dependents=True,
+                pdl_max_grid_x=128,
+                has_num_pages=True,
+            ),
+            attrs=dense_attrs,
+        ),
+        120,
+        {"num_warps": 4},
+        forbid_ptx=("atom.global.",),
+        pdl_wait=False,
+        pdl_launch=True,
+    )
 
 
 _TRELLIS_BITONIC_UNION_MODES = (
@@ -1269,7 +1303,11 @@ def test_trellis_kv_nvidia_stage_config_pdl_and_stage1() -> None:
     assert sm12_fused.run_pre_reduce is None
     assert sm12_fused.reduce_block_s == 32
     assert sm12_fused.reduce_num_warps == 4
-    assert sm12_fused.prep_kwargs == {"pdl_launch_dependents": True, "pdl_max_grid_x": 256}
+    assert sm12_fused.prep_kwargs == {
+        "pdl_launch_dependents": True,
+        "pdl_max_grid_x": 256,
+        "min_shared_mem": 512,
+    }
     assert sm12_fused.frozen_pass is not None
     assert sm12_fused.frozen_pass.kwargs["pdl_wait"] is True
     assert sm12_fused.frozen_pass.kwargs["pdl_launch_dependents"] is True

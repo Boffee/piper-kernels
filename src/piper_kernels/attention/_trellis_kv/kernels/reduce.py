@@ -96,20 +96,20 @@ def _reduce_lse_chunk(
         lse_ptr + (bh_f * split_k + s_idx) * m_pad + m_f, mask=s_mask, other=-float("inf")
     )
     max_lse = tl.max(lse_blk, axis=0)
-    acc = tl.zeros((head_dim,), dtype=tl.float32)
-    lse_out = max_lse
-    if max_lse > -float("inf"):
-        valid_s = s_mask & (lse_blk > -float("inf"))
-        w_blk = tl.where(valid_s, tl.math.exp2(lse_blk - max_lse), 0.0)
-        den = tl.sum(w_blk, axis=0)
-        o_blk = tl.load(
-            out_rot_ptr + ((bh_f * split_k + s_idx[:, None]) * m_pad + m_f) * head_dim + d[None, :],
-            mask=valid_s[:, None],
-            other=0.0,
-        )
-        inv_d, lse_out = _finalize_lse(max_lse, den)
-        acc = tl.sum(o_blk * w_blk[:, None], axis=0) * inv_d
-    return acc, lse_out
+    safe_m = tl.where(max_lse > -float("inf"), max_lse, 0.0)
+    valid_s = s_mask & (lse_blk > -float("inf"))
+    w_blk = tl.where(valid_s, tl.math.exp2(lse_blk - safe_m), 0.0)
+    den = tl.sum(w_blk, axis=0)
+    # Load with s_mask (independent of lse_blk) so o_blk prefetches in parallel with lse_blk,
+    # then select 0.0 for empty splits (lse == -inf) to remain NaN-safe on uninitialized out_rot.
+    o_blk = tl.load(
+        out_rot_ptr + ((bh_f * split_k + s_idx[:, None]) * m_pad + m_f) * head_dim + d[None, :],
+        mask=s_mask[:, None],
+        other=0.0,
+    )
+    acc = tl.sum(tl.where(valid_s[:, None], o_blk * w_blk[:, None], 0.0), axis=0)
+    inv_d, lse_out = _finalize_lse(max_lse, den)
+    return acc * inv_d, lse_out
 
 
 @triton.jit
@@ -477,6 +477,11 @@ def trellis_kv_split_reduce_unrotate_kernel(  # noqa: C901 - multi-mode Triton r
     tok = pid // num_q_heads
     b = tok // seq_q
     sq = tok % seq_q
+    # Hoist read-only num_pages load ahead of index math and gdc_wait(pdl_wait) so
+    # its latency hides behind PDL / tail work instead of serializing frozen loads.
+    skip_frozen = (
+        tl.load(num_pages_ptr + b).to(tl.int32) <= 0 if (has_frozen and has_num_pages) else False
+    )
     if pack_gqa:
         h_eff_t = hq // gqa
         g_t = hq % gqa
@@ -549,15 +554,17 @@ def trellis_kv_split_reduce_unrotate_kernel(  # noqa: C901 - multi-mode Triton r
     gdc_launch_dependents(pdl_launch_dependents, pdl_max_grid_x)
 
     if has_frozen:
-        lse_f = tl.full((), -float("inf"), dtype=tl.float32)
-        acc_f = tl.zeros((head_dim,), dtype=tl.float32)
-        skip_frozen = tl.load(num_pages_ptr + b).to(tl.int32) <= 0 if has_num_pages else False
-        if not skip_frozen:
+        if skip_frozen:
+            lse_f = tl.full((), -float("inf"), dtype=tl.float32)
+            acc_f = tl.zeros((head_dim,), dtype=tl.float32)
+        else:
             if split_k == 1:
                 lse_f = tl.load(lse_ptr + bh_f * m_pad + m_f)
-                acc_f_rot = acc_f
-                if lse_f > -float("inf"):
-                    acc_f_rot = tl.load(out_rot_ptr + (bh_f * m_pad + m_f) * head_dim + d)
+                acc_f_rot = tl.load(
+                    out_rot_ptr + (bh_f * m_pad + m_f) * head_dim + d,
+                    mask=lse_f > -float("inf"),
+                    other=0.0,
+                )
             else:
                 zero64 = tl.zeros((), dtype=tl.int64)
                 acc_f_rot, lse_f = _reduce_lse_chunk(
@@ -576,17 +583,15 @@ def trellis_kv_split_reduce_unrotate_kernel(  # noqa: C901 - multi-mode Triton r
                         block_s,
                         head_dim,
                     )
-                    if lse_c > -float("inf"):
-                        acc_f_rot, lse_f = _merge_lse_pair(acc_f_rot, lse_f, acc_c, lse_c)
-            if lse_f > -float("inf"):
-                signs_v = _signed_hadamard_signs(d, head_dim)
-                acc_f = (
-                    tl.reshape(
-                        _wht_inreg_rows(tl.reshape(acc_f_rot, (1, head_dim)), 1, head_dim),
-                        (head_dim,),
-                    )
-                    * signs_v
+                    acc_f_rot, lse_f = _merge_lse_pair(acc_f_rot, lse_f, acc_c, lse_c)
+            signs_v = _signed_hadamard_signs(d, head_dim)
+            acc_f = (
+                tl.reshape(
+                    _wht_inreg_rows(tl.reshape(acc_f_rot, (1, head_dim)), 1, head_dim),
+                    (head_dim,),
                 )
+                * signs_v
+            )
 
     if has_tail and (not tail_before_wait):
         if fused_tail:
@@ -676,10 +681,17 @@ def trellis_kv_split_reduce_unrotate_kernel(  # noqa: C901 - multi-mode Triton r
     tl.store(final_lse_ptr + pid, lse_ln)
 
     if convrot_h4_groups > 0:
-        use_w32_h4: tl.constexpr = head_dim == 256 and (
-            convrot_h4_groups == 16  # noqa: PLR1714 - Triton constexpr avoids set membership
-            or convrot_h4_groups == 64
-            or convrot_h4_groups == 256
+        # On NVIDIA CUDA, _wht_inreg_rows already allocates SMEM and multi-warp reduce
+        # (num_warps > 1) violates rotate_hadamard_warp32's 1-warp/256-elem contract,
+        # causing register spills and occupancy loss; keep warp32 H4 on AMD HIP only.
+        use_w32_h4: tl.constexpr = (
+            accelerator_backend == "hip"
+            and head_dim == 256
+            and (
+                convrot_h4_groups == 16  # noqa: PLR1714 - Triton constexpr avoids set membership
+                or convrot_h4_groups == 64
+                or convrot_h4_groups == 256
+            )
         )
         out_final = rotate_hadamard_groups(
             out_final,
