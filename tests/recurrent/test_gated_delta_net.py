@@ -3551,7 +3551,8 @@ def _assert_nvidia_split_v_verify_parity(
             gdn_recurrent=replace(
                 nv_arch.gdn_recurrent,
                 rules=tuple(
-                    replace(rule, fuse_norm_split_v=True) for rule in nv_arch.gdn_recurrent.rules
+                    replace(rule, cfg=replace(rule.cfg, fuse_norm_split_v=True))
+                    for rule in nv_arch.gdn_recurrent.rules
                 ),
             ),
         )

@@ -184,15 +184,18 @@ def test_gdn_nvidia_production_plans(arch: str) -> None:
         target, GdnRecurrentInputs(block_k=64, d_v=32, has_rms_norm=True)
     )
     assert nv_64_32 == GdnRecurrentPlan(block_v=32, num_warps=2, lds_only_fences=False)
+    expected_128 = (16, 2) if is_ampere_ada else (32, 4)
     nv_128 = be.plan_gdn_recurrent(
         target, GdnRecurrentInputs(block_k=128, d_v=128, has_rms_norm=True, seq_len=8)
     )
-    assert nv_128 == GdnRecurrentPlan(block_v=16, num_warps=2, lds_only_fences=False)
+    assert nv_128 == GdnRecurrentPlan(
+        block_v=expected_128[0], num_warps=expected_128[1], lds_only_fences=False
+    )
     nv_256 = be.plan_gdn_recurrent(target, GdnRecurrentInputs(block_k=256))
     assert nv_256 == GdnRecurrentPlan(block_v=16, num_warps=4, lds_only_fences=False)
 
-    # Wide-V verify/many-heads specialization applies on sm80/sm86/sm89 only.
-    expected_wide_v = 32 if is_ampere_ada else 16
+    # Wide-V (32, 2) applies on sm80/sm86/sm89; sm120/sm121 use (32, 4) across block_k=128.
+    expected_wide = (32, 2) if is_ampere_ada else (32, 4)
     s_ro = be.plan_gdn_recurrent(
         target,
         GdnRecurrentInputs(
@@ -204,7 +207,7 @@ def test_gdn_nvidia_production_plans(arch: str) -> None:
             state_contiguous=False,
         ),
     )
-    assert (s_ro.block_v, s_ro.num_warps) == (expected_wide_v, 2)
+    assert (s_ro.block_v, s_ro.num_warps) == expected_wide
     s_h48 = be.plan_gdn_recurrent(
         target,
         GdnRecurrentInputs(
@@ -216,7 +219,7 @@ def test_gdn_nvidia_production_plans(arch: str) -> None:
             state_contiguous=True,
         ),
     )
-    assert (s_h48.block_v, s_h48.num_warps) == (expected_wide_v, 2)
+    assert (s_h48.block_v, s_h48.num_warps) == expected_wide
     s_h48_strided = be.plan_gdn_recurrent(
         target,
         GdnRecurrentInputs(
@@ -228,7 +231,7 @@ def test_gdn_nvidia_production_plans(arch: str) -> None:
             state_contiguous=False,
         ),
     )
-    assert (s_h48_strided.block_v, s_h48_strided.num_warps) == (16, 2)
+    assert (s_h48_strided.block_v, s_h48_strided.num_warps) == expected_128
     s_dv32 = be.plan_gdn_recurrent(
         target,
         GdnRecurrentInputs(
@@ -240,8 +243,8 @@ def test_gdn_nvidia_production_plans(arch: str) -> None:
             state_contiguous=True,
         ),
     )
-    assert (s_dv32.block_v, s_dv32.num_warps) == (16, 2)
-    # Pending replay disables wide-V (block_v=32, num_warps=2) so sm80/sm86/sm89 stay 0-spill.
+    assert (s_dv32.block_v, s_dv32.num_warps) == expected_128
+    # Pending replay disables sm80..sm89 wide-V (32, 2) for 0-spill; sm120/sm121 (32, 4) is 0-spill.
     s_pend = be.plan_gdn_recurrent(
         target,
         GdnRecurrentInputs(
@@ -255,7 +258,9 @@ def test_gdn_nvidia_production_plans(arch: str) -> None:
             has_pending=True,
         ),
     )
-    assert s_pend == GdnRecurrentPlan(block_v=16, num_warps=2, lds_only_fences=False)
+    assert s_pend == GdnRecurrentPlan(
+        block_v=expected_128[0], num_warps=expected_128[1], lds_only_fences=False
+    )
 
     # Chunked GDN prefill: sm80 uses scan_stages=2 at block_k=128; sm86/sm89/sm120/sm121 use 1.
     expected_scan_stages_128 = 2 if arch == "sm80" else 1

@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import pytest
+from _accelerators import rocm_fences_only_lds
 from _compile_resources import (
     REQUIRES_LINUX_HIP,
     compile_and_assert_zero_spills,
@@ -1063,8 +1064,10 @@ def test_gdn_and_gate_kernels_compile_zero_spills(target: GPUTarget, group: str)
             assert "global_atomic_swap_b32" in amdgcn
             assert "scope:SCOPE_DEV" in amdgcn
             # Only the arrive_last_cta device-scope acq_rel atomics (at most 3) emit global_inv;
-            # inner recurrence reductions remain LDS-only with zero global_inv.
-            assert amdgcn.count("global_inv") <= 3
+            # inner recurrence reductions remain LDS-only with zero global_inv when ROCm enables
+            # LDS-only barrier fences.
+            if lds_only_fences and rocm_fences_only_lds():
+                assert amdgcn.count("global_inv") <= 3
         elif uses_bar and target.backend == "cuda":
             ptx = compiled.asm["ptx"]
             assert isinstance(ptx, str)
