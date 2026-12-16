@@ -28,11 +28,6 @@ from .contracts import (
 # saturates all CUs/SMs (Q_chunk=64 at 262K blocks) while staying inside L2/Infinity Cache.
 _MAX_SCORE_WORKSPACE_BYTES = 64 * 1024 * 1024
 
-# Keep small decode/MTP commit updates on the single-launch fused kernel instead of paying a
-# second finalize launch (covers S<=8 for k_group=4 and S<=2 for k_group=1; above 2 blocks,
-# parallel block compression + finalize wins even on small batches).
-_SMALL_COMMIT_MAX_NEW_BLOCKS = 2
-
 
 def _require_sparse_indexer_target(
     device: torch.device, *, operator: str = "sparse_indexer_topk"
@@ -557,22 +552,21 @@ def sparse_indexer_topk_dispatch(  # noqa: PLR0912, PLR0913, PLR0915
 def update_sparse_indexer_keys_dispatch_(  # noqa: PLR0913
     raw_keys: torch.Tensor,
     pooled_keys: torch.Tensor,
-    num_tokens: torch.Tensor,
     *,
     k_group: int,
     tail_keys: torch.Tensor | None,
     tail_cos: torch.Tensor | None,
     tail_sin: torch.Tensor | None,
     key_scales: torch.Tensor | None,
+    start_pos: torch.Tensor | None,
+    start_pos_scalar: int,
     cos: torch.Tensor | None,
     sin: torch.Tensor | None,
     norm_weight: torch.Tensor | None,
     norm_eps: float,
     norm_weight_offset: float,
-    valid_tokens: torch.Tensor | None,
-    commit: bool,
 ) -> torch.Tensor:
-    """Launch fused Qwen4 block-key compression and open-tail maintenance kernels on GPU."""
+    """Launch fused Qwen4 block-key compression and circular tail-ring updates on GPU."""
     device = raw_keys.device
     if not torch.compiler.is_compiling():
         _require_sparse_indexer_target(device, operator="update_sparse_indexer_keys_")
@@ -587,11 +581,13 @@ def update_sparse_indexer_keys_dispatch_(  # noqa: PLR0913
     has_tail = k_group > 1 and tail_keys is not None
     has_norm = norm_weight is not None
     has_rope = cos is not None and sin is not None
-    has_valid = valid_tokens is not None
+    has_start_pos_tensor = start_pos is not None
     is_int8 = pooled_keys.dtype is torch.int8
 
     d_rope = int(cos.shape[-1]) if has_rope and cos is not None else 0
     block_d = max(16, next_power_of_2(d_idx))
+    tail_ring_size = int(tail_keys.shape[1]) if has_tail and tail_keys is not None else 1
+    num_rope_slots = tail_ring_size // k_group if has_tail else 1
 
     tk_buf = tail_keys if has_tail and tail_keys is not None else raw_keys
     stride_tkb = tail_keys.stride(0) if has_tail and tail_keys is not None else 0
@@ -609,25 +605,24 @@ def update_sparse_indexer_keys_dispatch_(  # noqa: PLR0913
     tc_buf = tail_cos if has_tail and has_rope and tail_cos is not None else c_buf
     ts_buf = tail_sin if has_tail and has_rope and tail_sin is not None else s_buf
     stride_tcb = tail_cos.stride(0) if has_tail and has_rope and tail_cos is not None else 0
+    stride_tcs = tail_cos.stride(1) if has_tail and has_rope and tail_cos is not None else 0
     stride_tsb = tail_sin.stride(0) if has_tail and has_rope and tail_sin is not None else 0
+    stride_tss = tail_sin.stride(1) if has_tail and has_rope and tail_sin is not None else 0
 
     nw_buf = norm_weight if has_norm and norm_weight is not None else raw_keys
-    vt_buf = valid_tokens if has_valid and valid_tokens is not None else num_tokens
+    sp_buf = start_pos if has_start_pos_tensor and start_pos is not None else out_num_blocks
+    stride_sp = start_pos.stride(0) if has_start_pos_tensor and start_pos is not None else 0
 
-    # Upper bound on newly completed blocks (worst case: tail_len = k_group - 1).
-    # Under Dynamo, SymNodeVariable reports isinstance(..., torch.SymInt) == False, so gate
-    # concrete-only small-commit dispatch and sym_max on torch.compiler.is_compiling() too.
+    # Upper bound on newly completed blocks (worst case: old_tail_len = k_group - 1).
+    # Single launch for all sequence lengths (decode, MTP, dynamic compile, and long prefill):
+    # CTA g_idx == 0 compresses block 0 (if any) and then updates the circular tail ring.
     is_symbolic_seq = torch.compiler.is_compiling() or isinstance(seq_len, torch.SymInt)
     raw_max_new_blocks = (seq_len + k_group - 1) // k_group
     max_new_blocks = (
         torch.sym_max(1, raw_max_new_blocks) if is_symbolic_seq else max(1, raw_max_new_blocks)
     )
-    use_small_commit = (
-        commit and not is_symbolic_seq and max_new_blocks <= _SMALL_COMMIT_MAX_NEW_BLOCKS
-    )
-    compress_grid = (1, batch) if use_small_commit else (max_new_blocks, batch)
     with device_context(device):
-        kernels.sparse_indexer_compress_keys_kernel[compress_grid](
+        kernels.sparse_indexer_compress_keys_kernel[(max_new_blocks, batch)](
             raw_keys,
             tk_buf,
             pooled_keys,
@@ -637,8 +632,7 @@ def update_sparse_indexer_keys_dispatch_(  # noqa: PLR0913
             tc_buf,
             ts_buf,
             nw_buf,
-            num_tokens,
-            vt_buf,
+            sp_buf,
             out_num_blocks,
             raw_keys.stride(0),
             raw_keys.stride(1),
@@ -652,11 +646,16 @@ def update_sparse_indexer_keys_dispatch_(  # noqa: PLR0913
             stride_sb,
             stride_ss,
             stride_tcb,
+            stride_tcs,
             stride_tsb,
-            num_tokens.stride(0),
+            stride_tss,
+            stride_sp,
+            start_pos_scalar,
             seq_len,
             max_blocks,
             k_group,
+            tail_ring_size,
+            num_rope_slots,
             d_idx,
             d_rope,
             norm_eps,
@@ -664,46 +663,11 @@ def update_sparse_indexer_keys_dispatch_(  # noqa: PLR0913
             has_tail=has_tail,
             has_norm=has_norm,
             has_rope=has_rope,
-            has_valid_tokens=has_valid,
-            fused_commit=use_small_commit,
-            write_out_num_blocks=not commit,
+            has_start_pos_tensor=has_start_pos_tensor,
             quantize_int8=is_int8,
             block_d=block_d,
             num_warps=4,
         )
-        if commit and not use_small_commit:
-            kernels.sparse_indexer_finalize_tail_and_counts_kernel[(batch,)](
-                raw_keys,
-                tk_buf,
-                c_buf,
-                s_buf,
-                tc_buf,
-                ts_buf,
-                num_tokens,
-                vt_buf,
-                out_num_blocks,
-                raw_keys.stride(0),
-                raw_keys.stride(1),
-                stride_tkb,
-                stride_tks,
-                stride_cb,
-                stride_cs,
-                stride_sb,
-                stride_ss,
-                stride_tcb,
-                stride_tsb,
-                num_tokens.stride(0),
-                seq_len,
-                max_blocks,
-                k_group,
-                d_idx,
-                d_rope,
-                has_tail=has_tail,
-                has_rope=has_rope,
-                has_valid_tokens=has_valid,
-                block_d=block_d,
-                num_warps=4,
-            )
 
     return out_num_blocks
 

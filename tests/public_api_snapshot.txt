@@ -1,16 +1,14 @@
 [piper_kernels.attention]
 type ProjectedAttentionBackend = Literal['piper', 'sdpa']
 class SparseIndexerKeyCache:
-  classmethod empty(cls, batch_size: int, max_blocks: int, head_dim: int, *, k_group: int = 4, rope_dim: int | None = None, dtype: torch.dtype = torch.bfloat16, tail_dtype: torch.dtype | None = None, rope_dtype: torch.dtype | None = None, device: torch.device | str | None = None) -> SparseIndexerKeyCache
-  classmethod from_tensors(cls, pooled_keys: torch.Tensor, num_tokens: torch.Tensor, *, k_group: int = 4, tail_keys: torch.Tensor | None = None, tail_cos: torch.Tensor | None = None, tail_sin: torch.Tensor | None = None, key_scales: torch.Tensor | None = None) -> SparseIndexerKeyCache
-  classmethod storage_specs(cls, batch_size: int, max_blocks: int, head_dim: int, *, k_group: int = 4, rope_dim: int | None = None, dtype: torch.dtype = torch.bfloat16, tail_dtype: torch.dtype | None = None, rope_dtype: torch.dtype | None = None) -> dict[str, tuple[tuple[int, ...], torch.dtype]]
-  def __init__(self, pooled_keys: torch.Tensor, num_tokens: torch.Tensor, k_group: int, tail_keys: torch.Tensor | None = None, tail_cos: torch.Tensor | None = None, tail_sin: torch.Tensor | None = None, key_scales: torch.Tensor | None = None) -> None
-  def reset_(self) -> None
+  classmethod empty(cls, batch_size: int, max_blocks: int, head_dim: int, *, k_group: int = 4, tail_ring_size: int | None = None, rope_dim: int | None = None, dtype: torch.dtype = torch.bfloat16, tail_dtype: torch.dtype | None = None, rope_dtype: torch.dtype | None = None, device: torch.device | str | None = None) -> SparseIndexerKeyCache
+  classmethod from_tensors(cls, pooled_keys: torch.Tensor, *, k_group: int = 4, tail_keys: torch.Tensor | None = None, tail_cos: torch.Tensor | None = None, tail_sin: torch.Tensor | None = None, key_scales: torch.Tensor | None = None) -> SparseIndexerKeyCache
+  classmethod storage_specs(cls, batch_size: int, max_blocks: int, head_dim: int, *, k_group: int = 4, tail_ring_size: int | None = None, rope_dim: int | None = None, dtype: torch.dtype = torch.bfloat16, tail_dtype: torch.dtype | None = None, rope_dtype: torch.dtype | None = None) -> dict[str, tuple[tuple[int, ...], torch.dtype]]
+  def __init__(self, pooled_keys: torch.Tensor, k_group: int, tail_keys: torch.Tensor | None = None, tail_cos: torch.Tensor | None = None, tail_sin: torch.Tensor | None = None, key_scales: torch.Tensor | None = None) -> None
   def slice(self, start: int, end: int) -> SparseIndexerKeyCache
   def tensors(self) -> dict[str, torch.Tensor]
   field k_group: int
   field key_scales: torch.Tensor | None
-  field num_tokens: torch.Tensor
   field pooled_keys: torch.Tensor
   field tail_cos: torch.Tensor | None
   field tail_keys: torch.Tensor | None
@@ -20,9 +18,8 @@ class SparseIndexerKeyCache:
   property dtype -> torch.dtype
   property head_dim -> int
   property max_blocks -> int
-  property num_blocks -> torch.Tensor
   property rope_dim -> int | None
-  property tail_lengths -> torch.Tensor
+  property tail_ring_size -> int
 class SparsePiperAttention(Module):
   def __init__(self, head_keep_ratios: float | Sequence[float] | torch.Tensor, *, routing: SparseRouting = 'minmax') -> None
   def forward(self, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, *, sparse_key_blocks: int, sparse_query_blocks: int | None = None, scale: float | None = None, block_lengths: torch.Tensor | None = None, force_block_indices: torch.Tensor | None = None, force_block_counts: torch.Tensor | None = None, sinks: torch.Tensor | None = None) -> torch.Tensor
@@ -52,12 +49,12 @@ def merge_attention_lse(outputs: Sequence[torch.Tensor], lses: Sequence[torch.Te
 def piper_attention(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, *, scale: float | None = None, is_causal: bool = False, window_left: int | None = None, window_right: int | None = None, sinks: torch.Tensor | None = None, return_lse: bool = False) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]
 def prepare_attention_qkv(query: torch.Tensor | None, key: torch.Tensor | None = None, *, cos: torch.Tensor, sin: torch.Tensor, value: torch.Tensor | None = None, q_norm_weight: torch.Tensor | None = None, k_norm_weight: torch.Tensor | None = None, norm_eps: float = 1e-06, norm_weight_offset: float = 0.0, positions: torch.Tensor | None = None, k_cache: torch.Tensor | None = None, v_cache: torch.Tensor | None = None, slot_indices: torch.Tensor | None = None, paged: bool = False, return_k: bool = False) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None
 def projected_attention(input: torch.Tensor | PreparedActivation, q_weight: torch.Tensor, k_weight: torch.Tensor, v_weight: torch.Tensor, o_weight: torch.Tensor, *, head_dim: int, kv_input: torch.Tensor | None = None, q_bias: torch.Tensor | None = None, k_bias: torch.Tensor | None = None, v_bias: torch.Tensor | None = None, o_bias: torch.Tensor | None = None, q_norm_weight: torch.Tensor | None = None, k_norm_weight: torch.Tensor | None = None, qk_norm: bool = False, norm_eps: float = 1e-05, cos: torch.Tensor | None = None, sin: torch.Tensor | None = None, kv_cos: torch.Tensor | None = None, kv_sin: torch.Tensor | None = None, scale: float | None = None, attention: ProjectedAttentionBackend = 'piper', is_causal: bool = False, window_left: int | None = None, window_right: int | None = None, sparse: SparsePiperAttention | None = None, sparse_key_blocks: int | None = None, sparse_query_blocks: int | None = None, block_lengths: torch.Tensor | None = None, force_block_indices: torch.Tensor | None = None, force_block_counts: torch.Tensor | None = None, coarse_gate: torch.Tensor | None = None, coarse_gate_weight: torch.Tensor | None = None, coarse_gate_bias: torch.Tensor | None = None, coarse_scale: float | None = None, coarse_key_blocks: int | None = None, residual: torch.Tensor | None = None, residual_gate: torch.Tensor | None = None, residual_gate_indices: torch.Tensor | None = None, python_indexing: bool = True, out: torch.Tensor | None = None, chunk_rows: int | None = None, head_slices: int = 1, sinks: torch.Tensor | None = None, attn_gate: torch.Tensor | None = None) -> torch.Tensor
-def sparse_indexer_storage_specs(batch_size: int, max_blocks: int, head_dim: int, *, k_group: int = 4, rope_dim: int | None = None, dtype: torch.dtype = torch.bfloat16, tail_dtype: torch.dtype | None = None, rope_dtype: torch.dtype | None = None) -> dict[str, tuple[tuple[int, ...], torch.dtype]]
+def sparse_indexer_storage_specs(batch_size: int, max_blocks: int, head_dim: int, *, k_group: int = 4, tail_ring_size: int | None = None, rope_dim: int | None = None, dtype: torch.dtype = torch.bfloat16, tail_dtype: torch.dtype | None = None, rope_dtype: torch.dtype | None = None) -> dict[str, tuple[tuple[int, ...], torch.dtype]]
 def sparse_indexer_topk(query: torch.Tensor, key: torch.Tensor, top_k: int, *, head_weights: torch.Tensor | None = None, k_group: int = 1, scale: float | None = None, is_causal: bool = True, window_left: int | None = None, window_right: int | None = None, query_offset: int | torch.Tensor | None = None, num_key_blocks: torch.Tensor | None = None, return_open_tail: bool = False, key_scales: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
 def sparse_piper_coarse_residual(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, coarse_gate: torch.Tensor, *, routing: SparseRouting, coarse_key_blocks: int | None = None, coarse_scale: float, block_lengths: torch.Tensor | None = None) -> torch.Tensor
 def trellis_attention_decode(query: torch.Tensor, pool: TrellisKVPagePool, page_table: torch.Tensor | None = None, num_pages: torch.Tensor | None = None, *, block_indices: torch.Tensor | None = None, num_blocks: torch.Tensor | None = None, tail_key: torch.Tensor | None = None, tail_value: torch.Tensor | None = None, tail_len: torch.Tensor | None = None, sinks: torch.Tensor | None = None, attn_gate: torch.Tensor | None = None, scale: float | None = None, is_causal: bool = True, window_left: int | None = None, window_right: int | None = None, return_lse: bool = False, active_pages_hint: int = 0, query_offset: int | torch.Tensor | None = None, prepare_for: torch.Tensor | None = None) -> torch.Tensor | PreparedActivation | tuple[torch.Tensor | PreparedActivation, torch.Tensor]
 def trellis_kv_storage_specs(num_pages: int, kv_heads: int, head_dim: int, *, page_tokens: int = 64, key_bpw: int = 4, value_bpw: int = 4) -> dict[str, tuple[tuple[int, ...], torch.dtype]]
-def update_sparse_indexer_keys_(raw_keys: torch.Tensor, cache: SparseIndexerKeyCache, *, cos: torch.Tensor | None = None, sin: torch.Tensor | None = None, norm_weight: torch.Tensor | None = None, norm_eps: float = 1e-06, norm_weight_offset: float = 0.0, valid_tokens: torch.Tensor | None = None, commit: bool = True) -> torch.Tensor
+def update_sparse_indexer_keys_(raw_keys: torch.Tensor, cache: SparseIndexerKeyCache, *, start_pos: int | torch.Tensor = 0, cos: torch.Tensor | None = None, sin: torch.Tensor | None = None, norm_weight: torch.Tensor | None = None, norm_eps: float = 1e-06, norm_weight_offset: float = 0.0) -> torch.Tensor
 
 [piper_kernels.cache]
 type CachePolicy = Literal['ewma', 's3_fifo']

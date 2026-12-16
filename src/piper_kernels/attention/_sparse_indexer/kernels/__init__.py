@@ -8,10 +8,7 @@
 
 from __future__ import annotations
 
-from .compress import (
-    sparse_indexer_compress_keys_kernel,
-    sparse_indexer_finalize_tail_and_counts_kernel,
-)
+from .compress import sparse_indexer_compress_keys_kernel
 from .radix import (
     sparse_indexer_radix_1cta_kernel,
     sparse_indexer_radix_filter_kernel,
@@ -28,7 +25,6 @@ from .score import (
 
 __all__ = [
     "sparse_indexer_compress_keys_kernel",
-    "sparse_indexer_finalize_tail_and_counts_kernel",
     "sparse_indexer_quantize_q_int8_kernel",
     "sparse_indexer_radix_1cta_kernel",
     "sparse_indexer_radix_filter_kernel",

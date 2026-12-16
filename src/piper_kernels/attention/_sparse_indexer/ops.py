@@ -449,13 +449,12 @@ def update_sparse_indexer_keys_(
     raw_keys: torch.Tensor,
     cache: SparseIndexerKeyCache,
     *,
+    start_pos: int | torch.Tensor = 0,
     cos: torch.Tensor | None = None,
     sin: torch.Tensor | None = None,
     norm_weight: torch.Tensor | None = None,
     norm_eps: float = 1e-6,
     norm_weight_offset: float = 0.0,
-    valid_tokens: torch.Tensor | None = None,
-    commit: bool = True,
 ) -> torch.Tensor:
     """Compress raw indexer keys in ``k_group``-token blocks into ``cache`` in place.
 
@@ -464,16 +463,21 @@ def update_sparse_indexer_keys_(
     ``norm_weight_offset=0.0``; pass ``1.0`` for zero-centered ``1 + weight``) and optional
     group-start split-half M-RoPE using the first token's ``(cos, sin)`` of that block.
 
-    Maintains the ``0..k_group - 1`` partial open-group raw keys and group-start ``(cos, sin)``
-    in ``cache`` across incremental decode steps. For speculative MTP verification, pass
-    ``commit=False`` to write newly completed speculative blocks into ``cache.pooled_keys``
-    without advancing ``cache.num_tokens`` or overwriting ``cache.tail_*``; once accepted token
-    counts are known, call again with ``valid_tokens=accepted_counts`` and ``commit=True``.
+    Maintains open-group raw keys and group-start ``(cos, sin)`` in ``cache``'s circular tail
+    rings indexed by ``pos % tail_ring_size`` and
+    ``(pos // k_group) % (tail_ring_size // k_group)`` using the caller-owned read-only
+    ``start_pos`` cursor. Sizing ``tail_ring_size >= (k_group - 1) + max_verify`` gives
+    zero-rollback CUDA/HIP-Graph speculative verification: advancing ``start_pos`` by accepted
+    tokens commits accepted ring slots and completed blocks automatically while rejected entries
+    at ``>= new_pos`` are overwritten on the next step.
 
     Args:
         raw_keys: Incoming raw indexer keys of shape ``[batch, seq_len, head_dim]`` matching
             ``cache`` device, dtype, batch size, and ``head_dim`` with contiguous last dim.
         cache: Target ``SparseIndexerKeyCache`` updated in place.
+        start_pos: Read-only logical token position of ``raw_keys[:, 0]``, either a nonnegative
+            Python ``int`` (default ``0``) or a 1-D ``int32`` device tensor of shape ``[batch]``
+            (never mutated by ``update_sparse_indexer_keys_``).
         cos: Optional rotary cosines of shape ``[batch_or_1, seq_len, rope_dim]`` (even
             ``rope_dim <= head_dim``). Must be paired with ``sin``.
         sin: Optional rotary sines matching ``cos`` in shape, dtype, and device.
@@ -481,58 +485,51 @@ def update_sparse_indexer_keys_(
         norm_eps: Nonnegative finite RMSNorm epsilon (default ``1e-6``).
         norm_weight_offset: Additive offset applied to ``norm_weight`` (default ``0.0`` for
             standard RMSNorm; pass ``1.0`` for zero-centered ``1 + weight``).
-        valid_tokens: Optional contiguous 1-D ``int32`` tensor of shape ``[batch]`` on
-            ``cache.device`` giving per-batch valid token counts in ``[0, seq_len]`` (useful
-            for CUDA-Graph-safe MTP acceptance commits).
-        commit: When ``True`` (default), updates ``cache.tail_*`` and advances
-            ``cache.num_tokens``. When ``False``, writes speculative completed blocks beyond
-            ``cache.num_blocks`` while leaving committed prefix and tail state untouched.
 
     Returns:
         Contiguous 1-D ``int32`` tensor of shape ``[batch]`` giving the effective number of
-        complete pooled blocks available in ``cache.pooled_keys`` (clamped to
-        ``cache.max_blocks``), ready to pass as ``num_key_blocks`` to ``sparse_indexer_topk``.
+        complete pooled blocks available in ``cache.pooled_keys``
+        (``clamp((start_pos + seq_len) // k_group, max=cache.max_blocks)``), ready to pass as
+        ``num_key_blocks`` to ``sparse_indexer_topk``.
     """
     if not isinstance(cache, SparseIndexerKeyCache):
         raise TypeError(f"cache must be a SparseIndexerKeyCache, got {type(cache).__name__}")
 
-    resolved_eps, resolved_offset = validate_update_keys_inputs(
+    start_pos_tensor, start_pos_scalar, resolved_eps, resolved_offset = validate_update_keys_inputs(
         raw_keys,
         pooled_keys=cache.pooled_keys,
-        num_tokens=cache.num_tokens,
         k_group=cache.k_group,
         tail_keys=cache.tail_keys,
         tail_cos=cache.tail_cos,
         tail_sin=cache.tail_sin,
         key_scales=cache.key_scales,
+        start_pos=start_pos,
         cos=cos,
         sin=sin,
         norm_weight=norm_weight,
         norm_eps=norm_eps,
         norm_weight_offset=norm_weight_offset,
-        valid_tokens=valid_tokens,
-        commit=commit,
     )
 
     all_tensors = (
         raw_keys,
         cache.pooled_keys,
         cache.key_scales,
-        cache.num_tokens,
         cache.tail_keys,
         cache.tail_cos,
         cache.tail_sin,
+        start_pos_tensor,
         cos,
         sin,
         norm_weight,
-        valid_tokens,
     )
     reject_autograd(*all_tensors, operator="update_sparse_indexer_keys_")
 
     device = cache.device
     batch = cache.batch_size
     is_compiling = torch.compiler.is_compiling()
-    is_fake_eager = not is_compiling and is_fake_or_compiling((raw_keys,))
+    fake_check = (raw_keys,) if start_pos_tensor is None else (raw_keys, start_pos_tensor)
+    is_fake_eager = not is_compiling and is_fake_or_compiling(fake_check)
 
     require_supported_sparse_indexer_device(
         device,
@@ -546,19 +543,18 @@ def update_sparse_indexer_keys_(
     return dispatch.update_sparse_indexer_keys_dispatch_(
         raw_keys,
         cache.pooled_keys,
-        cache.num_tokens,
         k_group=cache.k_group,
         tail_keys=cache.tail_keys,
         tail_cos=cache.tail_cos,
         tail_sin=cache.tail_sin,
         key_scales=cache.key_scales,
+        start_pos=start_pos_tensor,
+        start_pos_scalar=start_pos_scalar,
         cos=cos,
         sin=sin,
         norm_weight=norm_weight,
         norm_eps=resolved_eps,
         norm_weight_offset=resolved_offset,
-        valid_tokens=valid_tokens,
-        commit=commit,
     )
 
 

@@ -21,6 +21,14 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels.attention` (**breaking pre-1.0**, #758): replaced `SparseIndexerKeyCache`'s
+  fixed `[k_group - 1]` open tail, `num_tokens`/`num_blocks`/`tail_lengths`/`reset_()`, and
+  `update_sparse_indexer_keys_(..., valid_tokens=..., commit=...)` with a counter-free circular
+  tail ring (`tail_ring_size`, defaulting to `k_group`; 3-D `[B, tail_ring_size // k_group,
+  rope_dim]` group-start RoPE ring) driven by a read-only `start_pos: int | torch.Tensor = 0`
+  cursor, unifying block compression and tail-ring updates into a single GPU launch across
+  decode, speculative MTP verification, dynamic `torch.compile`, and long prefill with zero
+  replay or rollback buffers.
 - `scripts/autotune`: migrated all NVIDIA and AMD autotune plugins onto `all_launched_spills` and
   `build_shaped_workload_harness` / `build_workload_stage_harness(..., spill_workloads=...)`,
   removing manual kernel-list spill wiring, duplicate multi-kernel probe passes, and superseded
