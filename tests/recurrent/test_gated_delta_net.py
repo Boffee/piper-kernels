@@ -1668,6 +1668,7 @@ def _run_unfused_conv_gdn(
     cb: torch.Tensor,
     dilation: int,
     conv_state: torch.Tensor,
+    conv_state_pos: torch.Tensor,
     gdn_kw: dict[str, object],
 ) -> torch.Tensor:
     h_k, h_v, d_k, d_v = dims
@@ -1680,6 +1681,7 @@ def _run_unfused_conv_gdn(
         dilation=dilation,
         activation="silu",
         conv_state=conv_state,
+        conv_state_pos=conv_state_pos,
         state_indices=gdn_kw["state_indices"],  # type: ignore[arg-type]
     )
     return gated_delta_net(
@@ -1727,7 +1729,6 @@ def test_gdn_fused_conv_m1_and_prefill_to_decode_parity(
     torch.manual_seed(1900 + h_v + d_k + kernel_size)
     batch, total_t = 2, 24
     qk_dim, c_dim = h_k * d_k, 2 * h_k * d_k + h_v * d_v
-    state_len = (kernel_size - 1) * dilation
 
     qkv_full = torch.randn(batch, total_t, c_dim, device=device, dtype=dtype) * 0.3
     a_full = torch.randn(batch, total_t, h_v, device=device, dtype=dtype) * 0.3
@@ -1749,11 +1750,10 @@ def test_gdn_fused_conv_m1_and_prefill_to_decode_parity(
 
     state_pool = torch.zeros(4, h_v, d_k, d_v, device=device, dtype=torch.float32)
     conv_pool = torch.zeros(4, ring_size, c_dim, device=device, dtype=dtype)
-    conv_unfused = torch.zeros(4, state_len, c_dim, device=device, dtype=dtype)
     state_pool[1].fill_(2.5)
     conv_pool[1].fill_(1.75)
-    conv_unfused[1].fill_(1.75)
-    state_ref, conv_ref, state_unfused = state_pool.clone(), conv_pool.clone(), state_pool.clone()
+    state_ref, conv_ref = state_pool.clone(), conv_pool.clone()
+    state_unfused, conv_unfused = state_pool.clone(), conv_pool.clone()
     state_indices = torch.tensor([2, -1], device=device, dtype=torch.int32)
     pos = torch.tensor([0, 5], device=device, dtype=torch.int32)
     atol, rtol = (1e-4, 1e-4) if dtype is torch.float32 else (2e-2, 2e-2)
@@ -1815,6 +1815,7 @@ def test_gdn_fused_conv_m1_and_prefill_to_decode_parity(
             cb=cb,
             dilation=dilation,
             conv_state=conv_unfused,
+            conv_state_pos=pos,
             gdn_kw={**shared, "norm_gate": z0, "state": state_unfused},
         )
 
@@ -1866,6 +1867,7 @@ def test_gdn_fused_conv_m1_and_prefill_to_decode_parity(
                 cb=cb,
                 dilation=dilation,
                 conv_state=conv_unfused,
+                conv_state_pos=step_pos,
                 gdn_kw={**shared, "norm_gate": zt, "state": state_unfused},
             )
             torch.testing.assert_close(out_t, out_ut, atol=atol, rtol=rtol)
@@ -2296,7 +2298,7 @@ def test_gdn_fused_conv_single_graph_multi_step_replay(device: str) -> None:
         static_pos.zero_()
 
         ref_state = torch.zeros_like(static_state)
-        ref_conv = torch.zeros(1, 3, c_dim, device=device, dtype=torch.bfloat16)
+        ref_conv = torch.zeros(1, 4, c_dim, device=device, dtype=torch.bfloat16)
         for step in range(8):
             torch.manual_seed(2100 + step)
             qkv_step = torch.randn(1, 1, c_dim, device=device, dtype=torch.bfloat16) * 0.3
@@ -2308,7 +2310,9 @@ def test_gdn_fused_conv_single_graph_multi_step_replay(device: str) -> None:
             static_pos.fill_(step)
             graph.replay()
 
-            qkv_c = causal_conv1d(qkv_step, cw, cb, activation="silu", conv_state=ref_conv)
+            qkv_c = causal_conv1d(
+                qkv_step, cw, cb, activation="silu", conv_state=ref_conv, conv_state_pos=static_pos
+            )
             out_ref = gated_delta_net(
                 qkv_c[:, :, :qk_dim].view(1, 1, h_k, d_k),
                 qkv_c[:, :, qk_dim : 2 * qk_dim].view(1, 1, h_k, d_k),

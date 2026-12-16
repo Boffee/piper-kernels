@@ -21,6 +21,10 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels.ops` (**breaking pre-1.0**): retired `causal_conv1d`'s legacy shift-buffer
+  `conv_state` layout (`conv_state_pos=None`) so both `causal_conv1d` and `gated_delta_net`
+  share a single circular ring-buffer contract (`conv_state` of shape
+  `[num_slots, ring_size >= state_len + 1, channels]` paired with read-only `conv_state_pos`).
 - `piper_kernels.attention` (**breaking pre-1.0**, #758): replaced `SparseIndexerKeyCache`'s
   fixed `[k_group - 1]` open tail, `num_tokens`/`num_blocks`/`tail_lengths`/`reset_()`, and
   `update_sparse_indexer_keys_(..., valid_tokens=..., commit=...)` with a counter-free circular

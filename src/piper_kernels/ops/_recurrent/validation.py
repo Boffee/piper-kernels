@@ -113,35 +113,25 @@ def _validate_conv_state_shape(
     state_len: int | torch.SymInt,
     channels: int | torch.SymInt,
     state_indices: torch.Tensor | None,
-    is_ring: bool,
 ) -> int | torch.SymInt:
     if conv_state.ndim != 3:
-        expected_t = "ring_size" if is_ring else "state_len"
         raise ValueError(
-            f"conv_state must have shape [num_slots, {expected_t}, channels], "
+            "conv_state must have shape [num_slots, ring_size, channels], "
             f"got {tuple(conv_state.shape)}"
         )
     buf_len = conv_state.shape[1]
-    if is_ring:
-        min_ring = state_len + 1
-        _check_ge_sym(
-            buf_len,
-            min_ring,
-            sym_msg="ring conv_state dim 1 must be >= state_len + 1",
-            concrete_msg=lambda: (
-                f"ring conv_state must have shape [num_slots, ring_size >= {min_ring}, "
-                f"{channels}], got {tuple(conv_state.shape)}"
-            ),
-        )
-        if conv_state.shape[2] != channels:
-            raise ValueError(
-                f"ring conv_state channels ({conv_state.shape[2]}) must match {channels}"
-            )
-    elif buf_len != state_len or conv_state.shape[2] != channels:
-        raise ValueError(
-            f"conv_state must have shape [num_slots, {state_len}, {channels}], "
-            f"got {tuple(conv_state.shape)}"
-        )
+    min_ring = state_len + 1
+    _check_ge_sym(
+        buf_len,
+        min_ring,
+        sym_msg="ring conv_state dim 1 must be >= state_len + 1",
+        concrete_msg=lambda: (
+            f"ring conv_state must have shape [num_slots, ring_size >= {min_ring}, "
+            f"{channels}], got {tuple(conv_state.shape)}"
+        ),
+    )
+    if conv_state.shape[2] != channels:
+        raise ValueError(f"ring conv_state channels ({conv_state.shape[2]}) must match {channels}")
     if state_indices is None and conv_state.shape[0] != batch:
         raise ValueError(
             f"conv_state must have batch size {batch} when state_indices is None, "
@@ -160,7 +150,6 @@ def _validate_conv_state(
     device: torch.device,
     state_indices: torch.Tensor | None,
     will_mutate: bool,
-    is_ring: bool = False,
 ) -> None:
     require_strided(conv_state, name="conv_state")
     if conv_state.device != device:
@@ -173,7 +162,6 @@ def _validate_conv_state(
         state_len=state_len,
         channels=channels,
         state_indices=state_indices,
-        is_ring=is_ring,
     )
     if conv_state.numel() > 0:
         s0, s1, s2 = conv_state.stride()
@@ -197,19 +185,38 @@ def _validate_conv_state(
         )
 
 
-def _validate_conv_state_indices(
-    tensor: torch.Tensor | None,
+def _validate_conv_ring_pair(
+    conv_state: torch.Tensor | None,
+    conv_state_pos: torch.Tensor | None,
     *,
-    name: str,
-    has_state: bool,
+    operator: str,
     batch: int | torch.SymInt,
+    state_len: int | torch.SymInt,
+    channels: int | torch.SymInt,
+    dtype: torch.dtype,
     device: torch.device,
+    state_indices: torch.Tensor | None,
+    will_mutate: bool,
 ) -> None:
-    if tensor is None:
+    if conv_state is None:
+        if conv_state_pos is not None:
+            raise ValueError("conv_state_pos requires conv_state to be provided")
         return
-    if not has_state:
-        raise ValueError(f"{name} requires conv_state to be provided")
-    _validate_int32_1d(tensor, name=name, batch=batch, device=device)
+    if conv_state_pos is None:
+        raise ValueError(
+            f"{operator} conv_state requires conv_state_pos (ring-buffered conv state)"
+        )
+    _validate_int32_1d(conv_state_pos, name="conv_state_pos", batch=batch, device=device)
+    _validate_conv_state(
+        conv_state,
+        batch=batch,
+        state_len=state_len,
+        channels=channels,
+        dtype=dtype,
+        device=device,
+        state_indices=state_indices,
+        will_mutate=will_mutate,
+    )
 
 
 def _check_no_storage_overlap(
@@ -231,9 +238,9 @@ def validate_causal_conv1d(
     dilation: int,
     activation: str | None,
     conv_state: torch.Tensor | None,
+    conv_state_pos: torch.Tensor | None,
     state_indices: torch.Tensor | None,
     commit: bool,
-    conv_state_pos: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, int | torch.SymInt]:
     """Validate all ``causal_conv1d`` metadata before mutating any state."""
     if not isinstance(commit, bool):
@@ -257,40 +264,38 @@ def validate_causal_conv1d(
         weight, bias, channels=channels, dtype=dtype, device=device
     )
     has_state = conv_state is not None
-    _validate_conv_state_indices(
-        state_indices, name="state_indices", has_state=has_state, batch=batch, device=device
-    )
-    _validate_conv_state_indices(
-        conv_state_pos, name="conv_state_pos", has_state=has_state, batch=batch, device=device
-    )
+    if state_indices is not None:
+        if not has_state:
+            raise ValueError("state_indices requires conv_state to be provided")
+        _validate_int32_1d(state_indices, name="state_indices", batch=batch, device=device)
 
     state_len = (kernel_size - 1) * dilation
-    if conv_state is not None:
-        has_state_len = True if isinstance(state_len, torch.SymInt) else state_len > 0
-        will_mutate = has_state_len and commit
-        _validate_conv_state(
+    has_state_len = True if isinstance(state_len, torch.SymInt) else state_len > 0
+    will_mutate = has_state and has_state_len and commit
+    _validate_conv_ring_pair(
+        conv_state,
+        conv_state_pos,
+        operator="causal_conv1d",
+        batch=batch,
+        state_len=state_len,
+        channels=channels,
+        dtype=dtype,
+        device=device,
+        state_indices=state_indices,
+        will_mutate=will_mutate,
+    )
+    if conv_state is not None and will_mutate:
+        _check_no_storage_overlap(
             conv_state,
-            batch=batch,
-            state_len=state_len,
-            channels=channels,
-            dtype=dtype,
-            device=device,
-            state_indices=state_indices,
-            will_mutate=will_mutate,
-            is_ring=conv_state_pos is not None,
+            "conv_state",
+            (
+                ("x", x),
+                ("weight", weight),
+                ("bias", bias),
+                ("state_indices", state_indices),
+                ("conv_state_pos", conv_state_pos),
+            ),
         )
-        if will_mutate:
-            _check_no_storage_overlap(
-                conv_state,
-                "conv_state",
-                (
-                    ("x", x),
-                    ("weight", weight),
-                    ("bias", bias),
-                    ("state_indices", state_indices),
-                    ("conv_state_pos", conv_state_pos),
-                ),
-            )
 
     return weight_2d, state_len
 
@@ -663,39 +668,32 @@ def _validate_gdn_conv(  # noqa: PLR0913 - groups fused conv metadata validation
     has_state_len = True if isinstance(state_len, torch.SymInt) else state_len > 0
     commit_conv = commit or update_pending
     will_mutate_conv = conv_state is not None and has_state_len and commit_conv
-    if conv_state is not None:
-        if conv_state_pos is None:
-            raise ValueError(
-                "gated_delta_net conv_state requires conv_state_pos (ring-buffered conv state)"
-            )
-        _validate_int32_1d(conv_state_pos, name="conv_state_pos", batch=batch, device=device)
-        _validate_conv_state(
-            conv_state,
-            batch=batch,
-            state_len=state_len,
-            channels=conv_channels,
-            dtype=dtype,
-            device=device,
-            state_indices=state_indices,
-            will_mutate=will_mutate_conv,
-            is_ring=True,
+    _validate_conv_ring_pair(
+        conv_state,
+        conv_state_pos,
+        operator="gated_delta_net",
+        batch=batch,
+        state_len=state_len,
+        channels=conv_channels,
+        dtype=dtype,
+        device=device,
+        state_indices=state_indices,
+        will_mutate=will_mutate_conv,
+    )
+    if conv_state is not None and update_pending and has_state_len:
+        min_ring = state_len + seq_len
+        ring_size = conv_state.shape[1]
+        _check_ge_sym(
+            ring_size,
+            min_ring,
+            sym_msg=(
+                "ring conv_state dim 1 must be >= state_len + seq_len when update_pending=True"
+            ),
+            concrete_msg=lambda: (
+                f"ring conv_state size ({ring_size}) must be >= state_len + seq_len "
+                f"({min_ring}) when update_pending=True"
+            ),
         )
-        if update_pending and has_state_len:
-            min_ring = state_len + seq_len
-            ring_size = conv_state.shape[1]
-            _check_ge_sym(
-                ring_size,
-                min_ring,
-                sym_msg=(
-                    "ring conv_state dim 1 must be >= state_len + seq_len when update_pending=True"
-                ),
-                concrete_msg=lambda: (
-                    f"ring conv_state size ({ring_size}) must be >= state_len + seq_len "
-                    f"({min_ring}) when update_pending=True"
-                ),
-            )
-    elif conv_state_pos is not None:
-        raise ValueError("conv_state_pos requires conv_state to be provided")
     return weight_2d, will_mutate_conv
 
 

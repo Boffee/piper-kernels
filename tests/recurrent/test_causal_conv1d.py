@@ -88,74 +88,6 @@ def test_causal_conv1d_matches_torch_conv1d_and_reference(
 
 
 @pytest.mark.parametrize("device", _DEVICES)
-@pytest.mark.parametrize("dilation", [1, 3], ids=["d1-gdn", "d3-ple"])
-@pytest.mark.parametrize("activation", [None, "silu"])
-def test_causal_conv1d_streaming_and_readonly_verify_match_full_prefill(
-    device: str,
-    dilation: int,
-    activation: Literal["silu"] | None,
-) -> None:
-    torch.manual_seed(202 + dilation)
-    batch, total_len, channels, kernel_size = 3, 41, 192, 4
-    state_len = (kernel_size - 1) * dilation
-    dtype = torch.float32
-    x_full = torch.randn(batch, total_len, channels, device=device, dtype=dtype)
-    w = torch.randn(channels, kernel_size, device=device, dtype=dtype)
-    bias = torch.randn(channels, device=device, dtype=dtype)
-
-    with torch.inference_mode():
-        full_state = torch.zeros(batch, state_len, channels, device=device, dtype=dtype)
-        y_full = causal_conv1d(
-            x_full, w, bias, dilation=dilation, activation=activation, conv_state=full_state
-        )
-
-        # 1. Prefill prefix (20) + token-by-token decode (21) must match full prefill.
-        stream_state = torch.zeros_like(full_state)
-        parts = [
-            causal_conv1d(
-                x_full[:, :20],
-                w,
-                bias,
-                dilation=dilation,
-                activation=activation,
-                conv_state=stream_state,
-            )
-        ]
-        for t in range(20, total_len):
-            parts.append(
-                causal_conv1d(
-                    x_full[:, t : t + 1],
-                    w,
-                    bias,
-                    dilation=dilation,
-                    activation=activation,
-                    conv_state=stream_state,
-                )
-            )
-        y_stream = torch.cat(parts, dim=1)
-        torch.testing.assert_close(y_stream, y_full, rtol=1e-5, atol=1e-5)
-        torch.testing.assert_close(stream_state, full_state, rtol=1e-5, atol=1e-5)
-
-        # 2. commit=False evaluates read-only and leaves shift-buffer conv_state bitwise untouched.
-        ro_state = torch.zeros_like(full_state)
-        _ = causal_conv1d(
-            x_full[:, :20], w, bias, dilation=dilation, activation=activation, conv_state=ro_state
-        )
-        committed_before_verify = ro_state.clone()
-        y_verify = causal_conv1d(
-            x_full[:, 20:24],
-            w,
-            bias,
-            dilation=dilation,
-            activation=activation,
-            conv_state=ro_state,
-            commit=False,
-        )
-        assert torch.equal(ro_state, committed_before_verify)
-        torch.testing.assert_close(y_verify, y_full[:, 20:24], rtol=1e-5, atol=1e-5)
-
-
-@pytest.mark.parametrize("device", _DEVICES)
 @pytest.mark.parametrize("seq_len", [1, 4, 37])
 def test_causal_conv1d_state_indices_strided_x_and_guard_slots(
     device: str,
@@ -163,7 +95,7 @@ def test_causal_conv1d_state_indices_strided_x_and_guard_slots(
 ) -> None:
     torch.manual_seed(303 + seq_len)
     batch, channels, kernel_size, dilation = 3, 128, 4, 3
-    state_len = (kernel_size - 1) * dilation
+    ring_size = (kernel_size - 1) * dilation + 1
     # Exercise non-contiguous [B, C, T].transpose(1, 2) view (even at T=1 via wider backing)
     # plus fp32 weight with bf16 activations.
     x_nct = torch.randn(batch, channels, max(seq_len, 2), device=device, dtype=torch.bfloat16)
@@ -171,10 +103,11 @@ def test_causal_conv1d_state_indices_strided_x_and_guard_slots(
     assert not x.is_contiguous()
     w = torch.randn(channels, kernel_size, device=device, dtype=torch.float32)
 
-    pool = torch.randn(6, state_len, channels, device=device, dtype=torch.bfloat16)
+    pool = torch.randn(6, ring_size, channels, device=device, dtype=torch.bfloat16)
     pool_ref = pool.clone()
     # Include slot 0 paired with negative (-1) and out-of-bounds (9) skipped slots.
     state_indices = torch.tensor([0, -1, 4], device=device, dtype=torch.int32)
+    pos = torch.tensor([2, 0, 7], device=device, dtype=torch.int32)
     guard_slots = (1, 2, 3, 5)
     guard_before = {slot: pool[slot].clone() for slot in guard_slots}
 
@@ -185,6 +118,7 @@ def test_causal_conv1d_state_indices_strided_x_and_guard_slots(
             dilation=dilation,
             activation="silu",
             conv_state=pool,
+            conv_state_pos=pos,
             state_indices=state_indices,
             commit=True,
         )
@@ -194,6 +128,7 @@ def test_causal_conv1d_state_indices_strided_x_and_guard_slots(
             dilation=dilation,
             activation="silu",
             conv_state=pool_ref,
+            conv_state_pos=pos,
             state_indices=state_indices,
             commit=True,
         )
@@ -207,30 +142,32 @@ def test_causal_conv1d_state_indices_strided_x_and_guard_slots(
 @pytest.mark.parametrize("device", _DEVICES)
 def test_causal_conv1d_opcheck_meta_and_empty_edges(device: str) -> None:
     batch, channels, kernel_size, dilation = 2, 64, 4, 3
-    state_len = (kernel_size - 1) * dilation
+    ring_size = (kernel_size - 1) * dilation + 1
     x = torch.randn(batch, 5, channels, device=device, dtype=torch.bfloat16)
     w = torch.randn(channels, kernel_size, device=device, dtype=torch.bfloat16)
     bias = torch.randn(channels, device=device, dtype=torch.bfloat16)
-    state = torch.randn(batch, state_len, channels, device=device, dtype=torch.bfloat16)
+    state = torch.randn(batch, ring_size, channels, device=device, dtype=torch.bfloat16)
+    pos = torch.tensor([0, 3], device=device, dtype=torch.int32)
 
     op = torch.ops.piper_kernels.causal_conv1d.default
     with torch.inference_mode():
-        torch.library.opcheck(op, (x, w, bias, dilation, "silu", None, None, True))
-        torch.library.opcheck(op, (x, w, bias, dilation, None, state.clone(), None, True))
-        torch.library.opcheck(op, (x, w, None, dilation, "silu", state.clone(), None, False))
+        torch.library.opcheck(op, (x, w, bias, dilation, "silu", None, None, None, True))
+        torch.library.opcheck(op, (x, w, bias, dilation, None, state.clone(), pos, None, True))
+        torch.library.opcheck(op, (x, w, None, dilation, "silu", state.clone(), pos, None, False))
 
         # Empty batch, empty seq_len, and empty 0-slot pool.
         out_b0 = causal_conv1d(torch.empty((0, 4, channels), device=device, dtype=x.dtype), w)
         assert out_b0.shape == (0, 4, channels)
         out_t0 = causal_conv1d(torch.empty((batch, 0, channels), device=device, dtype=x.dtype), w)
         assert out_t0.shape == (batch, 0, channels)
-        empty_pool = torch.empty((0, state_len, channels), device=device, dtype=x.dtype)
+        empty_pool = torch.empty((0, ring_size, channels), device=device, dtype=x.dtype)
         skip_idx = torch.tensor([-1, 0], device=device, dtype=torch.int32)
         out_empty_aux = causal_conv1d(
             x,
             w,
             dilation=dilation,
             conv_state=empty_pool,
+            conv_state_pos=pos,
             state_indices=skip_idx,
         )
         ref_empty_aux = causal_conv1d_reference(
@@ -238,6 +175,7 @@ def test_causal_conv1d_opcheck_meta_and_empty_edges(device: str) -> None:
             w,
             dilation=dilation,
             conv_state=empty_pool,
+            conv_state_pos=pos,
             state_indices=skip_idx,
         )
         torch.testing.assert_close(out_empty_aux, ref_empty_aux, rtol=1e-2, atol=1e-2)
@@ -245,8 +183,11 @@ def test_causal_conv1d_opcheck_meta_and_empty_edges(device: str) -> None:
     # Meta device shape/dtype propagation.
     meta_x = torch.empty((2, 7, channels), device="meta", dtype=torch.bfloat16)
     meta_w = torch.empty((channels, kernel_size), device="meta", dtype=torch.bfloat16)
-    meta_s = torch.empty((2, state_len, channels), device="meta", dtype=torch.bfloat16)
-    meta_y = causal_conv1d(meta_x, meta_w, dilation=dilation, conv_state=meta_s)
+    meta_s = torch.empty((2, ring_size, channels), device="meta", dtype=torch.bfloat16)
+    meta_p = torch.empty((2,), device="meta", dtype=torch.int32)
+    meta_y = causal_conv1d(
+        meta_x, meta_w, dilation=dilation, conv_state=meta_s, conv_state_pos=meta_p
+    )
     assert meta_y.device.type == "meta"
     assert meta_y.shape == (2, 7, channels)
     assert meta_y.dtype is torch.bfloat16
@@ -256,12 +197,20 @@ def test_causal_conv1d_opcheck_meta_and_empty_edges(device: str) -> None:
 def test_causal_conv1d_compile_fullgraph_dynamic(device: str) -> None:
     torch.compiler.reset()
     channels, kernel_size, dilation = 128, 4, 3
-    state_len = (kernel_size - 1) * dilation
+    ring_size = (kernel_size - 1) * dilation + 1
     w = torch.randn(channels, kernel_size, device=device, dtype=torch.bfloat16)
     bias = torch.randn(channels, device=device, dtype=torch.bfloat16)
 
-    def run(inp: torch.Tensor, st: torch.Tensor) -> torch.Tensor:
-        return causal_conv1d(inp, w, bias, dilation=dilation, activation="silu", conv_state=st)
+    def run(inp: torch.Tensor, st: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
+        return causal_conv1d(
+            inp,
+            w,
+            bias,
+            dilation=dilation,
+            activation="silu",
+            conv_state=st,
+            conv_state_pos=pos,
+        )
 
     backend = "inductor" if device == "cuda" else "aot_eager"
     counter = CompileCounterWithBackend(backend)
@@ -270,11 +219,18 @@ def test_causal_conv1d_compile_fullgraph_dynamic(device: str) -> None:
     with torch.no_grad():
         for seq_len in (5, 19):
             x = torch.randn(2, seq_len, channels, device=device, dtype=torch.bfloat16)
-            st_c = torch.randn(2, state_len, channels, device=device, dtype=torch.bfloat16)
+            st_c = torch.randn(2, ring_size, channels, device=device, dtype=torch.bfloat16)
             st_r = st_c.clone()
-            y_c = compiled(x, st_c)
+            pos = torch.tensor([1, 7], device=device, dtype=torch.int32)
+            y_c = compiled(x, st_c, pos)
             y_r = causal_conv1d_reference(
-                x, w, bias, dilation=dilation, activation="silu", conv_state=st_r
+                x,
+                w,
+                bias,
+                dilation=dilation,
+                activation="silu",
+                conv_state=st_r,
+                conv_state_pos=pos,
             )
             torch.testing.assert_close(y_c, y_r, rtol=1e-2, atol=1e-2)
             assert torch.equal(st_c, st_r)
@@ -285,12 +241,13 @@ def test_causal_conv1d_compile_fullgraph_dynamic(device: str) -> None:
 @_gpu
 def test_causal_conv1d_cudagraph_and_noncurrent_device() -> None:
     batch, channels, kernel_size, dilation = 2, 160, 4, 3
-    state_len = (kernel_size - 1) * dilation
+    ring_size = (kernel_size - 1) * dilation + 1
     w = torch.randn(channels, kernel_size, device="cuda", dtype=torch.bfloat16)
     bias = torch.randn(channels, device="cuda", dtype=torch.bfloat16)
 
     static_x = torch.randn(batch, 4, channels, device="cuda", dtype=torch.bfloat16)
-    static_state = torch.randn(batch, state_len, channels, device="cuda", dtype=torch.bfloat16)
+    static_state = torch.randn(batch, ring_size, channels, device="cuda", dtype=torch.bfloat16)
+    static_pos = torch.tensor([2, 7], device="cuda", dtype=torch.int32)
 
     with torch.inference_mode():
         # Warmup before capture.
@@ -301,6 +258,7 @@ def test_causal_conv1d_cudagraph_and_noncurrent_device() -> None:
             dilation=dilation,
             activation="silu",
             conv_state=static_state.clone(),
+            conv_state_pos=static_pos,
             commit=True,
         )
         torch.cuda.synchronize()
@@ -313,6 +271,7 @@ def test_causal_conv1d_cudagraph_and_noncurrent_device() -> None:
                 dilation=dilation,
                 activation="silu",
                 conv_state=static_state,
+                conv_state_pos=static_pos,
                 commit=True,
             )
 
@@ -332,6 +291,7 @@ def test_causal_conv1d_cudagraph_and_noncurrent_device() -> None:
             dilation=dilation,
             activation="silu",
             conv_state=ref_state,
+            conv_state_pos=static_pos,
             commit=True,
         )
         torch.testing.assert_close(cg_out, ref_out, rtol=1e-2, atol=1e-2)
@@ -342,12 +302,20 @@ def test_causal_conv1d_cudagraph_and_noncurrent_device() -> None:
             dev1 = torch.device("cuda", 1)
             x1 = torch.randn(2, 4, channels, device=dev1, dtype=torch.bfloat16)
             w1 = torch.randn(channels, kernel_size, device=dev1, dtype=torch.bfloat16)
-            s1 = torch.randn(2, state_len, channels, device=dev1, dtype=torch.bfloat16)
+            s1 = torch.randn(2, ring_size, channels, device=dev1, dtype=torch.bfloat16)
+            p1 = torch.tensor([1, 4], device=dev1, dtype=torch.int32)
             s1_ref = s1.clone()
             with torch.inference_mode():
-                y1 = causal_conv1d(x1, w1, dilation=dilation, activation="silu", conv_state=s1)
+                y1 = causal_conv1d(
+                    x1, w1, dilation=dilation, activation="silu", conv_state=s1, conv_state_pos=p1
+                )
                 y1_ref = causal_conv1d_reference(
-                    x1, w1, dilation=dilation, activation="silu", conv_state=s1_ref
+                    x1,
+                    w1,
+                    dilation=dilation,
+                    activation="silu",
+                    conv_state=s1_ref,
+                    conv_state_pos=p1,
                 )
             assert torch.cuda.current_device() == 0
             assert y1.device == dev1
@@ -358,39 +326,55 @@ def test_causal_conv1d_cudagraph_and_noncurrent_device() -> None:
 def test_causal_conv1d_validation_meta_and_cpu_rejection() -> None:
     x = torch.randn(2, 4, 64)
     w = torch.randn(64, 4)
-    state = torch.randn(2, 3, 64)
+    state = torch.randn(2, 4, 64)
+    pos = torch.tensor([0, 3], dtype=torch.int32)
     state_before = state.clone()
     version_before = state._version
 
     with pytest.raises(TypeError, match=r"torch\.Tensor"):
         causal_conv1d([1.0], w)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="dilation"):
-        causal_conv1d(x, w, dilation=0, conv_state=state)
+        causal_conv1d(x, w, dilation=0, conv_state=state, conv_state_pos=pos)
     with pytest.raises(ValueError, match="activation"):
-        causal_conv1d(x, w, activation="gelu", conv_state=state)  # type: ignore[arg-type]
+        causal_conv1d(
+            x,
+            w,
+            activation="gelu",  # type: ignore[arg-type]
+            conv_state=state,
+            conv_state_pos=pos,
+        )
     with pytest.raises(ValueError, match="state_indices requires conv_state"):
         causal_conv1d(x, w, state_indices=torch.zeros(2, dtype=torch.int32))
+    with pytest.raises(ValueError, match="conv_state requires conv_state_pos"):
+        causal_conv1d(x, w, conv_state=state)
+    with pytest.raises(ValueError, match="conv_state_pos requires conv_state"):
+        causal_conv1d(x, w, conv_state_pos=pos)
+    with pytest.raises(ValueError, match="ring_size >= 4"):
+        causal_conv1d(x, w, conv_state=torch.zeros(2, 3, 64), conv_state_pos=pos)
+    with pytest.raises(ValueError, match="conv_state_pos must have dtype int32"):
+        causal_conv1d(x, w, conv_state=state, conv_state_pos=pos.to(torch.int64))
     with pytest.raises(ValueError, match="overlap"):
-        causal_conv1d(state, w, conv_state=state)
+        causal_conv1d(state, w, conv_state=state, conv_state_pos=pos)
     with pytest.raises(RuntimeError, match="autograd"):
-        causal_conv1d(x.clone().requires_grad_(True), w, conv_state=state)
+        causal_conv1d(x.clone().requires_grad_(True), w, conv_state=state, conv_state_pos=pos)
     # Inference-mode state cannot be mutated outside inference_mode.
     with torch.inference_mode():
-        inf_state = torch.zeros(2, 3, 64)
+        inf_state = torch.zeros(2, 4, 64)
     with pytest.raises(RuntimeError, match="InferenceMode"):
-        causal_conv1d(x, w, conv_state=inf_state)
+        causal_conv1d(x, w, conv_state=inf_state, conv_state_pos=pos)
 
     # CPU runtime execution is rejected before mutating conv_state.
     with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
-        causal_conv1d(x, w, conv_state=state)
+        causal_conv1d(x, w, conv_state=state, conv_state_pos=pos)
     assert torch.equal(state, state_before)
     assert state._version == version_before
 
     # Meta device shape/dtype propagation runs without a GPU.
     meta_x = torch.empty((2, 7, 64), device="meta", dtype=torch.bfloat16)
     meta_w = torch.empty((64, 4), device="meta", dtype=torch.bfloat16)
-    meta_s = torch.empty((2, 9, 64), device="meta", dtype=torch.bfloat16)
-    meta_y = causal_conv1d(meta_x, meta_w, dilation=3, conv_state=meta_s)
+    meta_s = torch.empty((2, 10, 64), device="meta", dtype=torch.bfloat16)
+    meta_p = torch.empty((2,), device="meta", dtype=torch.int32)
+    meta_y = causal_conv1d(meta_x, meta_w, dilation=3, conv_state=meta_s, conv_state_pos=meta_p)
     assert meta_y.device.type == "meta"
     assert meta_y.shape == (2, 7, 64)
     assert meta_y.dtype is torch.bfloat16
@@ -402,72 +386,50 @@ def test_causal_conv1d_prefill_large_batch(device: str) -> None:
     gen = torch.Generator(device="cpu").manual_seed(911)
     x = torch.randn((65536, 17, 1), generator=gen, dtype=torch.bfloat16).to(device)
     w = torch.randn((1, 4), generator=gen, dtype=torch.bfloat16).to(device)
-    state = torch.randn((65536, 3, 1), generator=gen, dtype=torch.bfloat16).to(device)
+    state = torch.randn((65536, 4, 1), generator=gen, dtype=torch.bfloat16).to(device)
+    pos = torch.zeros((65536,), dtype=torch.int32, device=device)
 
     ref_state = state.clone()
-    ref_y = causal_conv1d_reference(x, w, conv_state=ref_state, activation="silu", commit=True)
-    got_y = causal_conv1d(x, w, conv_state=state, activation="silu", commit=True)
+    ref_y = causal_conv1d_reference(
+        x, w, conv_state=ref_state, conv_state_pos=pos, activation="silu", commit=True
+    )
+    got_y = causal_conv1d(
+        x, w, conv_state=state, conv_state_pos=pos, activation="silu", commit=True
+    )
 
     atol, rtol = standard_dtype_tolerance(torch.bfloat16)
     torch.testing.assert_close(got_y, ref_y, atol=atol, rtol=rtol)
     torch.testing.assert_close(state, ref_state, atol=atol, rtol=rtol)
 
 
-def test_causal_conv1d_ring_validation_and_meta() -> None:
-    x = torch.randn(2, 1, 16, dtype=torch.bfloat16)
-    w = torch.randn(16, 4, dtype=torch.bfloat16)
-    pos = torch.tensor([0, 3], dtype=torch.int32)
-
-    with pytest.raises(ValueError, match="conv_state_pos requires conv_state"):
-        causal_conv1d(x, w, conv_state_pos=pos)
-
-    with pytest.raises(ValueError, match="ring_size >= 4"):
-        causal_conv1d(
-            x,
-            w,
-            conv_state=torch.zeros(2, 3, 16, dtype=torch.bfloat16),
-            conv_state_pos=pos,
-        )
-
-    with pytest.raises(ValueError, match="conv_state_pos must have dtype int32"):
-        causal_conv1d(
-            x,
-            w,
-            conv_state=torch.zeros(2, 4, 16, dtype=torch.bfloat16),
-            conv_state_pos=pos.to(torch.int64),
-        )
-
-    # Meta tracing accepts ring conv_state + conv_state_pos cleanly.
-    meta_out = causal_conv1d(
-        torch.empty((2, 7, 16), device="meta", dtype=torch.bfloat16),
-        torch.empty((16, 4), device="meta", dtype=torch.bfloat16),
-        conv_state=torch.empty((2, 4, 16), device="meta", dtype=torch.bfloat16),
-        conv_state_pos=torch.empty((2,), device="meta", dtype=torch.int32),
-    )
-    assert meta_out.shape == (2, 7, 16)
-    assert meta_out.device.type == "meta"
-
-
 @pytest.mark.parametrize("device", _DEVICES)
 @pytest.mark.parametrize(
-    ("dilation", "ring_size", "activation"),
-    [(1, 4, "silu"), (1, 5, None), (3, 10, "silu")],
+    ("dtype", "dilation", "ring_size", "activation"),
+    [
+        pytest.param(torch.float32, 1, 4, None, id="fp32-d1-ring4-none"),
+        pytest.param(torch.float32, 3, 10, "silu", id="fp32-d3-ring10-silu"),
+        pytest.param(torch.bfloat16, 1, 4, "silu", id="bf16-d1-ring4-silu"),
+        pytest.param(torch.bfloat16, 1, 5, None, id="bf16-d1-ring5-none"),
+        pytest.param(torch.bfloat16, 3, 10, None, id="bf16-d3-ring10-none"),
+    ],
 )
 def test_causal_conv1d_ring_buffer_prefill_decode_and_opcheck(
     device: str,
+    dtype: torch.dtype,
     dilation: int,
     ring_size: int,
-    activation: str,
+    activation: Literal["silu"] | None,
 ) -> None:
     torch.manual_seed(910 + dilation * 10 + ring_size)
     batch, channels, kernel_size = 3, 192, 4
-    w = torch.randn(channels, kernel_size, device=device, dtype=torch.bfloat16) * 0.2
-    bias = torch.randn(channels, device=device, dtype=torch.bfloat16) * 0.05
+    rtol, atol = (1e-5, 1e-5) if dtype is torch.float32 else (1e-2, 1e-2)
+    w = torch.randn(channels, kernel_size, device=device, dtype=dtype) * 0.2
+    bias = torch.randn(channels, device=device, dtype=dtype) * 0.05
 
     # Full sequence split into prefill (T=23) + 6 M=1 decode steps, using indexed slots
     # including an out-of-range guard slot (-1) and untouched pool slots.
-    x_full = torch.randn(batch, 29, channels, device=device, dtype=torch.bfloat16) * 0.5
-    pool = torch.zeros(5, ring_size, channels, device=device, dtype=torch.bfloat16)
+    x_full = torch.randn(batch, 29, channels, device=device, dtype=dtype) * 0.5
+    pool = torch.zeros(5, ring_size, channels, device=device, dtype=dtype)
     pool[1].fill_(3.25)  # sentinel untouched slot
     pool_ref = pool.clone()
     state_indices = torch.tensor([2, -1, 4], device=device, dtype=torch.int32)
@@ -479,7 +441,7 @@ def test_causal_conv1d_ring_buffer_prefill_decode_and_opcheck(
             w,
             bias,
             dilation=dilation,
-            activation=activation,  # type: ignore[arg-type]
+            activation=activation,
             conv_state=pool,
             conv_state_pos=pos,
             state_indices=state_indices,
@@ -489,12 +451,12 @@ def test_causal_conv1d_ring_buffer_prefill_decode_and_opcheck(
             w,
             bias,
             dilation=dilation,
-            activation=activation,  # type: ignore[arg-type]
+            activation=activation,
             conv_state=pool_ref,
             conv_state_pos=pos,
             state_indices=state_indices,
         )
-        torch.testing.assert_close(y_pre, y_pre_ref, rtol=1e-2, atol=1e-2)
+        torch.testing.assert_close(y_pre, y_pre_ref, rtol=rtol, atol=atol)
         assert torch.equal(pool, pool_ref)
 
         step_pos = pos + 23
@@ -507,7 +469,7 @@ def test_causal_conv1d_ring_buffer_prefill_decode_and_opcheck(
                     w,
                     bias,
                     dilation=dilation,
-                    activation=activation,  # type: ignore[arg-type]
+                    activation=activation,
                     conv_state=pool,
                     conv_state_pos=step_pos,
                     state_indices=state_indices,
@@ -519,7 +481,7 @@ def test_causal_conv1d_ring_buffer_prefill_decode_and_opcheck(
                     w,
                     bias,
                     dilation=dilation,
-                    activation=activation,  # type: ignore[arg-type]
+                    activation=activation,
                     conv_state=pool_ref,
                     conv_state_pos=step_pos,
                     state_indices=state_indices,
@@ -529,7 +491,7 @@ def test_causal_conv1d_ring_buffer_prefill_decode_and_opcheck(
 
         y_cat = torch.cat([y_pre, *ys_dec], dim=1)
         y_ref_cat = torch.cat([y_pre_ref, *ys_dec_ref], dim=1)
-        torch.testing.assert_close(y_cat, y_ref_cat, rtol=1e-2, atol=1e-2)
+        torch.testing.assert_close(y_cat, y_ref_cat, rtol=rtol, atol=atol)
         assert torch.equal(pool, pool_ref)
         assert torch.equal(pool[1], torch.full_like(pool[1], 3.25))
 
@@ -539,10 +501,10 @@ def test_causal_conv1d_ring_buffer_prefill_decode_and_opcheck(
             w,
             bias,
             dilation=dilation,
-            activation=activation,  # type: ignore[arg-type]
+            activation=activation,
         )
-        torch.testing.assert_close(y_cat[0], y_stateless[0], rtol=1e-2, atol=1e-2)
-        torch.testing.assert_close(y_cat[2], y_stateless[2], rtol=1e-2, atol=1e-2)
+        torch.testing.assert_close(y_cat[0], y_stateless[0], rtol=rtol, atol=atol)
+        torch.testing.assert_close(y_cat[2], y_stateless[2], rtol=rtol, atol=atol)
 
         # Ring-mode commit=False leaves conv_state bitwise untouched.
         pool_before = pool.clone()
@@ -551,7 +513,7 @@ def test_causal_conv1d_ring_buffer_prefill_decode_and_opcheck(
             w,
             bias,
             dilation=dilation,
-            activation=activation,  # type: ignore[arg-type]
+            activation=activation,
             conv_state=pool,
             conv_state_pos=step_pos,
             state_indices=state_indices,
@@ -562,17 +524,17 @@ def test_causal_conv1d_ring_buffer_prefill_decode_and_opcheck(
             w,
             bias,
             dilation=dilation,
-            activation=activation,  # type: ignore[arg-type]
+            activation=activation,
             conv_state=pool_ref,
             conv_state_pos=step_pos,
             state_indices=state_indices,
             commit=False,
         )
-        torch.testing.assert_close(y_ro, y_ro_ref, rtol=1e-2, atol=1e-2)
+        torch.testing.assert_close(y_ro, y_ro_ref, rtol=rtol, atol=atol)
         assert torch.equal(pool, pool_before)
         assert torch.equal(pool, pool_ref)
 
-        if dilation == 1 and ring_size == 4:
+        if dtype is torch.bfloat16 and dilation == 1 and ring_size == 4:
             op = torch.ops.piper_kernels.causal_conv1d.default
             torch.library.opcheck(
                 op,
@@ -583,9 +545,9 @@ def test_causal_conv1d_ring_buffer_prefill_decode_and_opcheck(
                     dilation,
                     activation,
                     pool.clone(),
+                    step_pos,
                     state_indices,
                     True,
-                    step_pos,
                 ),
             )
 

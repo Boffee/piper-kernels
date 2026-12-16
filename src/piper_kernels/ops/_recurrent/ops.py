@@ -35,9 +35,9 @@ def _validate_conv1d_call(  # noqa: PLR0913 - mirrors causal_conv1d custom_op sc
     dilation: int,
     activation: str | None,
     conv_state: torch.Tensor | None,
+    conv_state_pos: torch.Tensor | None,
     state_indices: torch.Tensor | None,
     commit: bool,
-    conv_state_pos: torch.Tensor | None,
     check_target: bool | None = None,
     consume_prevalidated: bool = False,
 ) -> tuple[torch.Tensor, tuple[torch.Tensor | None, ...], bool]:
@@ -54,9 +54,9 @@ def _validate_conv1d_call(  # noqa: PLR0913 - mirrors causal_conv1d custom_op sc
         dilation,
         activation,
         conv_state,
+        conv_state_pos,
         state_indices,
         commit,
-        conv_state_pos,
     )
     fake_or_compiling = (
         is_fake_or_compiling(tensors) if check_target is None else (not check_target)
@@ -77,9 +77,9 @@ def _causal_conv1d_op(
     dilation: int,
     activation: str | None,
     conv_state: torch.Tensor | None,
+    conv_state_pos: torch.Tensor | None,
     state_indices: torch.Tensor | None,
     commit: bool,
-    conv_state_pos: torch.Tensor | None = None,
 ) -> torch.Tensor:
     x = input
     weight_2d, _, _ = _validate_conv1d_call(
@@ -89,9 +89,9 @@ def _causal_conv1d_op(
         dilation=dilation,
         activation=activation,
         conv_state=conv_state,
+        conv_state_pos=conv_state_pos,
         state_indices=state_indices,
         commit=commit,
-        conv_state_pos=conv_state_pos,
         consume_prevalidated=True,
     )
 
@@ -120,9 +120,9 @@ def _causal_conv1d_fake(
     dilation: int,
     activation: str | None,
     conv_state: torch.Tensor | None,
+    conv_state_pos: torch.Tensor | None,
     state_indices: torch.Tensor | None,
     commit: bool,
-    conv_state_pos: torch.Tensor | None = None,
 ) -> torch.Tensor:
     x = input
     _validate_conv1d_call(
@@ -132,9 +132,9 @@ def _causal_conv1d_fake(
         dilation=dilation,
         activation=activation,
         conv_state=conv_state,
+        conv_state_pos=conv_state_pos,
         state_indices=state_indices,
         commit=commit,
-        conv_state_pos=conv_state_pos,
         check_target=False,
     )
     return torch.empty(x.shape, dtype=x.dtype, device=x.device)
@@ -165,18 +165,16 @@ def causal_conv1d(
             ``input`` or ``float32``.
         dilation: Positive integer tap spacing (``1`` for GDN/Mamba, ``3`` for PLE).
         activation: Optional fused elementwise activation (``"silu"`` or ``None``).
-        conv_state: Optional caller-owned state buffer in ``input.dtype`` with contiguous
-            channels and non-overlapping slots. When ``conv_state_pos`` is ``None``,
-            acts as a shift buffer of shape ``[num_slots, (kernel_size - 1) * dilation, channels]``.
-            When ``conv_state_pos`` is provided, acts as a circular ring buffer of shape
-            ``[num_slots, ring_size, channels]`` with
+        conv_state: Optional caller-owned circular ring buffer of shape
+            ``[num_slots, ring_size, channels]`` in ``input.dtype`` with contiguous
+            channels, non-overlapping slots, and
             ``ring_size >= (kernel_size - 1) * dilation + 1``
-            (compatible with single-kernel fused ``gated_delta_net`` decode). Mutated in
-            place when ``commit=True`` and ``state_len > 0``.
+            (compatible with single-kernel fused ``gated_delta_net`` decode). Requires
+            ``conv_state_pos``; mutated in place when ``commit=True`` and ``state_len > 0``.
         conv_state_pos: Optional read-only 1-D ``int32`` ring cursor ``[batch]`` (token
-            position modulo ``ring_size`` before this step; requires ``conv_state``).
-            History taps are read from ``(pos - state_len .. pos - 1) mod ring_size`` and
-            newly committed tokens are written at ``(pos + j) mod ring_size``. When
+            position modulo ``ring_size`` before this step; required iff ``conv_state`` is
+            provided). History taps are read from ``(pos - state_len .. pos - 1) mod ring_size``
+            and newly committed tokens are written at ``(pos + j) mod ring_size``. When
             ``ring_size >= state_len + seq_len``, every committed token is written into
             free ring slots without overwriting prior history, allowing speculative MTP
             callers to commit any accepted prefix ``0..seq_len`` simply by advancing
@@ -203,9 +201,9 @@ def causal_conv1d(
         dilation=dilation,
         activation=activation,
         conv_state=conv_state,
+        conv_state_pos=conv_state_pos,
         state_indices=state_indices,
         commit=commit,
-        conv_state_pos=conv_state_pos,
     )
     with _PREVALIDATED_CONV1D.bind(tensors, None if fake_or_compiling else weight_2d):
         return torch.ops.piper_kernels.causal_conv1d.default(
@@ -215,9 +213,9 @@ def causal_conv1d(
             dilation,
             activation,
             conv_state,
+            conv_state_pos,
             state_indices,
             commit,
-            conv_state_pos,
         )
 
 

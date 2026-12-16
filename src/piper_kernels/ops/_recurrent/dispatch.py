@@ -104,7 +104,6 @@ def launch_causal_conv1d(
 
     has_bias = bias is not None
     apply_silu = activation == "silu"
-    has_ring_pos = has_state and conv_state_pos is not None
     has_state_indices = has_state and state_indices is not None
 
     stride_xb, stride_xt, stride_xc = x.stride()
@@ -112,18 +111,18 @@ def launch_causal_conv1d(
     stride_bias = bias.stride(0) if bias is not None else 0
     if has_state:
         assert conv_state is not None
+        assert conv_state_pos is not None
         stride_sb, stride_st, stride_sc = conv_state.stride()
-        num_slots = conv_state.shape[0]
-        ring_size = conv_state.shape[1] if has_ring_pos else 0
+        num_slots, ring_size = conv_state.shape[0], conv_state.shape[1]
+        stride_cp = conv_state_pos.stride(0)
     else:
-        stride_sb = stride_st = stride_sc = num_slots = ring_size = 0
+        stride_sb = stride_st = stride_sc = stride_cp = num_slots = ring_size = 0
     pow2_ring = ring_size > 0 and (ring_size & (ring_size - 1)) == 0
-    stride_cp = conv_state_pos.stride(0) if has_ring_pos and conv_state_pos is not None else 0
     stride_si = state_indices.stride(0) if has_state_indices and state_indices is not None else 0
     stride_yb, stride_yt, stride_yc = output.stride()
 
     state_arg = conv_state if has_state else None
-    cpos_arg = conv_state_pos if has_ring_pos else None
+    cpos_arg = conv_state_pos if has_state else None
     state_idx_arg = state_indices if has_state_indices else None
 
     be = select_recurrent_backend(target, backend)
@@ -165,7 +164,6 @@ def launch_causal_conv1d(
                 has_bias=has_bias,
                 apply_silu=apply_silu,
                 has_state=has_state,
-                has_ring_pos=has_ring_pos,
                 pow2_ring=pow2_ring,
                 has_state_indices=has_state_indices,
                 commit_x=commit,
@@ -210,7 +208,6 @@ def launch_causal_conv1d(
             has_bias=has_bias,
             apply_silu=apply_silu,
             has_state=has_state,
-            has_ring_pos=has_ring_pos,
             pow2_ring=pow2_ring,
             has_state_indices=has_state_indices,
             block_t=plan.prefill_block_t,
@@ -237,7 +234,6 @@ def launch_causal_conv1d(
                 stride_sc,
                 stride_cp,
                 stride_si,
-                has_ring_pos=has_ring_pos,
                 pow2_ring=pow2_ring,
                 has_state_indices=has_state_indices,
                 block_c=block_c,

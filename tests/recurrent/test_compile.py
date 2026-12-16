@@ -106,7 +106,7 @@ def test_causal_conv1d_kernels_compile_zero_spills(target: GPUTarget) -> None:
         "stride_yt": "i64",
         "stride_yc": "i64",
     }
-    for has_ring_pos, pow2_ring in ((False, False), (True, True), (True, False)):
+    for pow2_ring in (True, False):
         compile_and_assert_zero_spills(
             ASTSource(
                 causal_conv1d_step_kernel,
@@ -115,7 +115,6 @@ def test_causal_conv1d_kernels_compile_zero_spills(target: GPUTarget) -> None:
                     "has_bias": True,
                     "apply_silu": True,
                     "has_state": True,
-                    "has_ring_pos": has_ring_pos,
                     "pow2_ring": pow2_ring,
                     "has_state_indices": True,
                     "commit_x": True,
@@ -126,7 +125,7 @@ def test_causal_conv1d_kernels_compile_zero_spills(target: GPUTarget) -> None:
             {"num_warps": wide_plan.step_warps},
         )
     for plan in (narrow_plan, wide_plan):
-        for has_ring_pos in (False, True):
+        for pow2_ring in (True, False):
             compile_and_assert_zero_spills(
                 ASTSource(
                     causal_conv1d_prefill_kernel,
@@ -135,8 +134,7 @@ def test_causal_conv1d_kernels_compile_zero_spills(target: GPUTarget) -> None:
                         "has_bias": True,
                         "apply_silu": True,
                         "has_state": True,
-                        "has_ring_pos": has_ring_pos,
-                        "pow2_ring": has_ring_pos,
+                        "pow2_ring": pow2_ring,
                         "has_state_indices": True,
                         "block_t": plan.prefill_block_t,
                         "block_c": plan.block_c,
@@ -159,14 +157,13 @@ def test_causal_conv1d_kernels_compile_zero_spills(target: GPUTarget) -> None:
         "stride_yc",
     }
     commit_sig = {k: v for k, v in common_sig.items() if k not in excluded}
-    for has_ring_pos in (False, True):
+    for pow2_ring in (True, False):
         compile_and_assert_zero_spills(
             ASTSource(
                 causal_conv1d_commit_state_kernel,
                 commit_sig,
                 constexprs={
-                    "has_ring_pos": has_ring_pos,
-                    "pow2_ring": has_ring_pos,
+                    "pow2_ring": pow2_ring,
                     "has_state_indices": True,
                     "block_c": wide_plan.block_c,
                 },
