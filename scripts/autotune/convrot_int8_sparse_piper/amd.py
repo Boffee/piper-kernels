@@ -9,11 +9,6 @@ from piper_kernels.attention._projected.convrot.int8_sparse_piper._amd import (
 from piper_kernels.attention._projected.convrot.int8_sparse_piper._amd import (
     tuning as amd_tuning,
 )
-from piper_kernels.attention._projected.convrot.int8_sparse_piper._amd.kernels import (
-    int8_sparse_piper_project_key_amd_kernel,
-    int8_sparse_piper_project_query_amd_kernel,
-    int8_sparse_piper_project_value_amd_kernel,
-)
 from piper_kernels.attention._projected.convrot.int8_sparse_piper.contracts import (
     ProjectionOperation,
 )
@@ -27,12 +22,6 @@ _AMD_SHAPES: tuple[SparseProjectionShape, ...] = (
     (128, True),
     (128, False),
 )
-
-_GLUON_KERNELS: dict[ProjectionOperation, object] = {
-    "query": int8_sparse_piper_project_query_amd_kernel,
-    "key": int8_sparse_piper_project_key_amd_kernel,
-    "value": int8_sparse_piper_project_value_amd_kernel,
-}
 
 
 def _amd_override_rules(
@@ -117,7 +106,6 @@ _AMD_VENDOR = SparseProjectionVendor(
         resolve=amd_tuning.resolve_arch_tuning,
         make_backend=amd_backend.make_backend,
     ),
-    gluon_kernels=_GLUON_KERNELS,
     value_format=ValueFormat.AMD_WMMA,
     shapes=_AMD_SHAPES,
     space=_amd_space,

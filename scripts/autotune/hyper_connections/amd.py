@@ -7,18 +7,6 @@ import torch
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.ops._hyper_connections._amd import backend as amd_backend
 from piper_kernels.ops._hyper_connections._amd import tuning as amd_tuning
-from piper_kernels.ops._hyper_connections._amd.kernels import (
-    hc_down_int8_m1_amd_kernel,
-    hc_up_mix_int8_m1_amd_kernel,
-)
-from piper_kernels.ops._hyper_connections.kernels import (
-    hc_down_int8_tc_kernel,
-    hc_down_m1_kernel,
-    hc_down_tc_kernel,
-    hc_up_mix_int8_tc_kernel,
-    hc_up_mix_m1_kernel,
-    hc_up_mix_packed_tc_kernel,
-)
 
 from ..engine import CandidateFamily, Refine, StageHarness, VendorPlugin
 from ._harness import (
@@ -86,10 +74,7 @@ def _prepare_amd_m1(
         dev,
         target,
         workloads=_AMD_M1_WORKLOADS,
-        spill_pairs=(
-            (hc_down_m1_kernel, _AMD_M1_SPILL_SPECS),
-            (hc_up_mix_m1_kernel, _AMD_M1_SPILL_SPECS),
-        ),
+        spill_workloads=_AMD_M1_SPILL_SPECS,
         make_be=_AMD.field_backend(target, "m1"),
         seed_base=150,
     )
@@ -102,10 +87,7 @@ def _prepare_amd_tc(
         dev,
         target,
         workloads=_AMD_TC_WORKLOADS,
-        spill_pairs=(
-            (hc_down_tc_kernel, _AMD_TC_SPILL_SPECS),
-            (hc_up_mix_packed_tc_kernel, _AMD_TC_SPILL_SPECS),
-        ),
+        spill_workloads=_AMD_TC_SPILL_SPECS,
         make_be=_AMD.field_backend(target, "tc"),
         seed_base=250,
     )
@@ -118,10 +100,7 @@ def _prepare_amd_int8_m1(
         dev,
         target,
         workloads=_AMD_INT8_M1_WORKLOADS,
-        spill_pairs=(
-            (hc_down_int8_m1_amd_kernel, _AMD_INT8_M1_WORKLOADS),
-            (hc_up_mix_int8_m1_amd_kernel, _AMD_INT8_M1_WORKLOADS),
-        ),
+        spill_workloads=_AMD_INT8_M1_WORKLOADS,
         make_be=_AMD.field_backend(target, "int8_m1"),
         seed_base=350,
     )
@@ -134,10 +113,7 @@ def _prepare_amd_int8_tc(
         dev,
         target,
         workloads=_AMD_INT8_TC_WORKLOADS,
-        spill_pairs=(
-            (hc_down_int8_tc_kernel, _AMD_INT8_TC_SPILL_SPECS),
-            (hc_up_mix_int8_tc_kernel, _AMD_INT8_TC_SPILL_SPECS),
-        ),
+        spill_workloads=_AMD_INT8_TC_SPILL_SPECS,
         make_be=_AMD.field_backend(target, "int8_tc"),
         seed_base=450,
     )

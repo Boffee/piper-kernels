@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from functools import cache
 from typing import Any, Protocol
@@ -20,11 +20,6 @@ from piper_kernels.attention._projected.convrot.int8_sparse_piper.contracts impo
     SparseQueryOperands,
     SparseValueOperands,
     ValueOutput,
-)
-from piper_kernels.attention._projected.convrot.int8_sparse_piper.kernels import (
-    int8_sparse_piper_project_key_kernel,
-    int8_sparse_piper_project_query_kernel,
-    int8_sparse_piper_project_value_kernel,
 )
 from piper_kernels.attention._projected.convrot.int8_sparse_piper.reference import (
     reconstruct_key_center,
@@ -45,17 +40,11 @@ from ..engine import (
     StageDefinition,
     StageHarness,
     VendorPlugin,
-    max_kernel_spills,
+    all_launched_spills,
     register_stage,
 )
 
 type SparseProjectionShape = tuple[int, bool]
-
-_TRITON_KERNELS: dict[ProjectionOperation, object] = {
-    "query": int8_sparse_piper_project_query_kernel,
-    "key": int8_sparse_piper_project_key_kernel,
-    "value": int8_sparse_piper_project_value_kernel,
-}
 
 
 class _SparseProjectionConfig(Protocol):
@@ -72,7 +61,6 @@ class SparseProjectionVendor[
     """Vendor-specific hooks shared across sparse ConvRot INT8 Q/K/V projection stages."""
 
     plugin: VendorPlugin[ArchT, BackendT]
-    gluon_kernels: Mapping[ProjectionOperation, object]
     value_format: ValueFormat
     shapes: tuple[SparseProjectionShape, ...]
     space: Callable[[ProjectionOperation], tuple[SpaceEntry[CfgT], ...]]
@@ -407,8 +395,6 @@ def build_projection_harness[CfgT](
     *,
     operation: ProjectionOperation,
     value_format: ValueFormat,
-    triton_kernel: object,
-    gluon_kernel: object,
     uses_gluon: Callable[[CfgT], bool],
     make_be: Callable[[CfgT], SparseProjectionBackend],
     seed_base: int = 100,
@@ -454,7 +440,6 @@ def build_projection_harness[CfgT](
     def spills(shape: SparseProjectionShape, cfg: CfgT) -> int:
         be = make_be(cfg)
         is_gluon = uses_gluon(cfg)
-        kernel = gluon_kernel if is_gluon else triton_kernel
         spill_fixtures = [_fixture(spec) for spec in _workloads(shape)]
         if not is_gluon and not shape[1]:
             # Fallback rules also serve operands_aligned=False with aligned K, which
@@ -478,7 +463,7 @@ def build_projection_harness[CfgT](
             (lambda _fix=fix, _be=be: run_projection_fixture(_fix, _be, target=target))
             for fix in spill_fixtures
         ]
-        return max_kernel_spills(target, [(kernel, probes)])
+        return all_launched_spills(target, probes)
 
     def check(prod_ref: torch.Tensor, cand_out: torch.Tensor) -> bool:
         if not _int8_codes_close(cand_out, prod_ref):
@@ -539,8 +524,6 @@ def register_projection_stage[
             target,
             operation=operation,
             value_format=vendor.value_format,
-            triton_kernel=_TRITON_KERNELS[operation],
-            gluon_kernel=vendor.gluon_kernels[operation],
             uses_gluon=lambda cfg: cfg.kernel != "triton",
             make_be=make_be,
             seed_base=seed_base,

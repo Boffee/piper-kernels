@@ -4,16 +4,6 @@ from __future__ import annotations
 
 from piper_kernels.attention._sparse_indexer._nvidia import backend as nv_backend
 from piper_kernels.attention._sparse_indexer._nvidia import tuning as nv_tuning
-from piper_kernels.attention._sparse_indexer.kernels import (
-    sparse_indexer_quantize_q_int8_kernel,
-    sparse_indexer_radix_1cta_kernel,
-    sparse_indexer_radix_filter_kernel,
-    sparse_indexer_radix_finalize_kernel,
-    sparse_indexer_radix_hist_kernel,
-    sparse_indexer_score_hist_kernel,
-    sparse_indexer_score_kernel,
-    sparse_indexer_zero_hist_kernel,
-)
 
 from ..engine import CandidateFamily, Refine, VendorPlugin
 from ._harness import SparseIndexerWorkloadSpec, build_sparse_indexer_stage_harness
@@ -62,30 +52,6 @@ _NV_PDL_WORKLOADS: tuple[SparseIndexerWorkloadSpec, ...] = (
     ),
 )
 
-_NV_RADIX_SPILL_PAIRS = (
-    (sparse_indexer_radix_1cta_kernel, (_NV_RADIX_WORKLOADS[0],)),
-    (sparse_indexer_score_hist_kernel, (_NV_RADIX_WORKLOADS[1], _NV_RADIX_WORKLOADS[2])),
-    (sparse_indexer_radix_hist_kernel, (_NV_RADIX_WORKLOADS[3],)),
-    (sparse_indexer_radix_filter_kernel, (_NV_RADIX_WORKLOADS[1], _NV_RADIX_WORKLOADS[2])),
-    (sparse_indexer_radix_finalize_kernel, (_NV_RADIX_WORKLOADS[1], _NV_RADIX_WORKLOADS[2])),
-)
-
-
-def _nv_pdl_spill_pairs(
-    on: bool,
-) -> tuple[tuple[object, tuple[SparseIndexerWorkloadSpec, ...]], ...]:
-    w_parallel, w_mtp = _NV_PDL_WORKLOADS
-    base = (
-        (sparse_indexer_score_hist_kernel, (w_parallel,)),
-        (sparse_indexer_radix_filter_kernel, (w_parallel,)),
-        (sparse_indexer_radix_finalize_kernel, (w_parallel,)),
-        (sparse_indexer_quantize_q_int8_kernel, (w_mtp,)),
-        (sparse_indexer_score_kernel, (w_mtp,)),
-        (sparse_indexer_radix_1cta_kernel, (w_mtp,)),
-    )
-    return ((sparse_indexer_zero_hist_kernel, (w_parallel,)), *base) if on else base
-
-
 SCORE = _NV.register_field_stage(
     stage_id="sparse_indexer.score",
     description=(
@@ -110,7 +76,7 @@ SCORE = _NV.register_field_stage(
         dev,
         tgt,
         workloads=_NV_SCORE_WORKLOADS,
-        spill_pairs=((sparse_indexer_score_kernel, _NV_SCORE_WORKLOADS),),
+        spill_workloads=_NV_SCORE_WORKLOADS,
         make_be=_NV.field_backend(tgt, "score"),
         seed_base=100,
     ),
@@ -157,7 +123,7 @@ RADIX = _NV.register_field_stage(
         dev,
         tgt,
         workloads=_NV_RADIX_WORKLOADS,
-        spill_pairs=_NV_RADIX_SPILL_PAIRS,
+        spill_workloads=_NV_RADIX_WORKLOADS[:4],
         make_be=_NV.field_backend(tgt, "radix"),
         seed_base=200,
     ),
@@ -174,7 +140,7 @@ USE_PDL = _NV.register_pdl_stage(
         dev,
         tgt,
         workloads=_NV_PDL_WORKLOADS,
-        spill_pairs=_nv_pdl_spill_pairs,
+        spill_workloads=_NV_PDL_WORKLOADS,
         make_be=_NV.field_backend(tgt, "use_pdl"),
         seed_base=300,
     ),

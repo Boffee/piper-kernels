@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 from piper_kernels.attention._projected.convrot.int8_piper._amd import backend as amd_backend
-from piper_kernels.attention._projected.convrot.int8_piper._amd import kernels as amd_kernels
 from piper_kernels.attention._projected.convrot.int8_piper._amd import tuning as amd_tuning
-from piper_kernels.attention._projected.convrot.int8_piper.contracts import ProjectionOperation
 
 from ..engine import CandidateFamily, Guard, Refine, StageReport, VendorPlugin
 from ._harness import DenseProjectionVendor, register_projection_stage
@@ -91,12 +89,6 @@ def build_amd_projection_rules(
     return tuple(rules)
 
 
-_AMD_GLUON_KERNELS: dict[ProjectionOperation, object] = {
-    "query": amd_kernels.int8_piper_project_query_amd_kernel,
-    "key": amd_kernels.int8_piper_project_key_amd_kernel,
-    "value": amd_kernels.int8_piper_project_value_amd_kernel,
-}
-
 _AMD_VENDOR = DenseProjectionVendor(
     plugin=VendorPlugin(
         backends=("hip",),
@@ -104,7 +96,6 @@ _AMD_VENDOR = DenseProjectionVendor(
         resolve=amd_tuning.resolve_arch_tuning,
         make_backend=amd_backend.make_backend,
     ),
-    gluon_kernels=_AMD_GLUON_KERNELS,
     qk_quantization="per_warp",
     shapes=AMD_PROJECTION_SHAPES,
     match_rule=lambda stage, d, g: amd_tuning.match_projection_rule(

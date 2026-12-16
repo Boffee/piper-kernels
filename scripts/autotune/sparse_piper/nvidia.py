@@ -2,20 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-
 import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention._sparse_piper._nvidia import backend as nv_backend
 from piper_kernels.attention._sparse_piper._nvidia import tuning as nv_tuning
-from piper_kernels.attention._sparse_piper._nvidia.kernels import (
-    sparse_piper_attention_nvidia_kernel,
-)
 from piper_kernels.attention._sparse_piper._tuning import MinmaxScoreConfig
-from piper_kernels.attention._sparse_piper.kernels import (
-    sparse_piper_quantize_query_with_summary_kernel,
-)
 
 from ..engine import (
     CandidateFamily,
@@ -233,18 +225,14 @@ def _prepare_nv_attention(
         target,
         base_backend=nv_backend.BACKEND,
         workloads_for_shape=_attention_workloads,
-        kernel=sparse_piper_attention_nvidia_kernel,
         make_be=make_be,
         seed_base=210,
     )
 
 
-def _nv_prep_spill_pairs(
+def _nv_prep_spill_workloads(
     cfg: nv_tuning.NvidiaPrepConfig,
-) -> list[tuple[object, Sequence[AttentionWorkloadSpec]]]:
-    pairs: list[tuple[object, Sequence[AttentionWorkloadSpec]]] = [
-        (sparse_piper_attention_nvidia_kernel, _NV_PREP_ATTENTION_PROBES),
-    ]
+) -> tuple[AttentionWorkloadSpec, ...]:
     fused_specs = tuple(
         spec
         for spec in _NV_PREP_SPARSE_PROBES
@@ -254,9 +242,7 @@ def _nv_prep_spill_pairs(
             sequence_length=spec.seq,
         )
     )
-    if fused_specs:
-        pairs.append((sparse_piper_quantize_query_with_summary_kernel, fused_specs))
-    return pairs
+    return (*_NV_PREP_ATTENTION_PROBES, *fused_specs)
 
 
 MINMAX_SCORE = register_minmax_score_stage(
@@ -422,7 +408,7 @@ PREP = _NV.register_field_stage(
             dev,
             target,
             workloads=_NV_PREP_WORKLOADS,
-            spill_pairs=_nv_prep_spill_pairs,
+            spill_workloads=_nv_prep_spill_workloads,
             make_be=make_be,
             seed_base=310,
         ),

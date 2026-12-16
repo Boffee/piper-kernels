@@ -41,6 +41,7 @@ _CAPTURING: ContextVar[bool] = ContextVar("autotune_precompile_capturing", defau
 _MIN_SHM_FREE_BYTES = 4 * 1024**3
 _PTXAS_SPILL_SIDECAR = "ptxas_spill_stores.json"
 _PTXAS_SPILL_PATTERN = re.compile(r"(\d+) bytes spill stores")
+_IR_NUM_WARPS_PATTERN = re.compile(r'"ttg\.num-warps"\s*=\s*(\d+)')
 
 
 def _pick_tmp_cache_root() -> Path | None:
@@ -270,6 +271,17 @@ def cuda_spill_stores(compiled: object) -> int | None:
         for k in valid_opt_names
         if k in meta_dict
     }
+    # Warp-specialized Gluon kernels expand metadata.num_warps to consumer + producer warps after
+    # lowering; recover the pre-WS input num_warps from glir/ttgir so recompilation stays valid.
+    asm = getattr(compiled, "asm", None)
+    if isinstance(asm, Mapping):
+        for ir_key in ("glir", "ttgir"):
+            ir_text = asm.get(ir_key)
+            if isinstance(ir_text, str):
+                match = _IR_NUM_WARPS_PATTERN.search(ir_text)
+                if match is not None:
+                    opts["num_warps"] = int(match.group(1))
+                    break
     return _compile_cuda_with_spill_sidecar(src, target, opts, force=True)
 
 

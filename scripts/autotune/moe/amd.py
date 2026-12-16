@@ -2,22 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
-
 import torch
 
 from piper_kernels._input_activations import InputActivation
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.ops._moe import dispatch as moe_dispatch
 from piper_kernels.ops._moe._amd import backend as amd_backend
-from piper_kernels.ops._moe._amd import kernels as amd_kernels
 from piper_kernels.ops._moe._amd import tuning as amd_tuning
 from piper_kernels.ops._moe._tuning import Int8PrefillConfig
-from piper_kernels.ops._moe.kernels import (
-    moe_int8_down_fused_kernel,
-    moe_int8_gemv_kernel,
-    moe_int8_grouped_gemm_kernel,
-)
 
 from ..engine import (
     CandidateFamily,
@@ -27,8 +18,8 @@ from ..engine import (
     StageHarness,
     StageReport,
     VendorPlugin,
+    build_shaped_workload_harness,
     compress_rules,
-    max_kernel_spills,
     register_stage,
 )
 from ._harness import (
@@ -36,11 +27,11 @@ from ._harness import (
     MoEWorkloadSpec,
     make_moe_field_prepare,
     make_moe_fixture,
-    make_moe_runner,
     make_trellis_gluon_prepare,
     register_epilogue_stage,
     register_int8_prefill_stage,
     register_trellis_scratch_stage,
+    run_moe_fixture,
 )
 
 _AMD = VendorPlugin(
@@ -198,10 +189,7 @@ INT8_GEMV = _AMD.register_field_stage(
         _AMD,
         "int8_gemv",
         workloads=_AMD_INT8_GEMV_WORKLOADS,
-        spill_pairs=(
-            (moe_int8_gemv_kernel, (_AMD_INT8_GEMV_WORKLOADS[0], _AMD_INT8_GEMV_WORKLOADS[1])),
-            (moe_int8_down_fused_kernel, (_AMD_INT8_GEMV_WORKLOADS[0],)),
-        ),
+        spill_workloads=(_AMD_INT8_GEMV_WORKLOADS[0], _AMD_INT8_GEMV_WORKLOADS[1]),
         seed_base=200,
     ),
 )
@@ -280,53 +268,16 @@ def _prepare_amd_trellis_gemv(
     make_be = _AMD.rules_backend(
         target, "trellis_gemv", _amd_trellis_gemv_candidate_rule, prepend=True
     )
-
-    spill_fixtures = {
-        shape: tuple(
-            make_moe_fixture(dev, spec, seed=820 + idx * 17 + si)
-            for si, spec in enumerate(_amd_trellis_gemv_workloads(shape))
-        )
-        for idx, shape in enumerate(_AMD_TRELLIS_GEMV_SHAPES)
-    }
-
-    def spills(shape: _AmdTrellisGemvShape, cfg: amd_tuning.AmdTrellisGemvConfig) -> int:
-        batched = shape[0]
-        be = make_be(shape, cfg)
-        fixes = spill_fixtures[shape]
-        if not batched:
-            gelu_fix, swiglu_fix = fixes
-            probes = (
-                (
-                    amd_kernels.moe_trellis_int8_dot4_gemv_amd_kernel,
-                    [lambda: moe_dispatch.run_moe_ffn(gelu_fix.operands, backend=be)],
-                ),
-                (
-                    amd_kernels.moe_trellis_int8_dot4_down_fused_amd_kernel,
-                    [lambda: moe_dispatch.run_moe_ffn(swiglu_fix.operands, backend=be)],
-                ),
-            )
-        else:
-            fix = fixes[0]
-            kernel = (
-                amd_kernels.moe_trellis_int8_dot4_gemv_amd_kernel
-                if cfg.kind == "1w"
-                else amd_kernels.moe_trellis_int8_batched_amd_kernel
-            )
-            probes = ((kernel, [lambda: moe_dispatch.run_moe_ffn(fix.operands, backend=be)]),)
-        return max_kernel_spills(target, probes)
-
-    def runners(
-        shape: _AmdTrellisGemvShape,
-    ) -> list[Callable[[amd_tuning.AmdTrellisGemvConfig], torch.Tensor]]:
-        return [
-            make_moe_runner(
-                lambda cfg, s=shape: make_be(s, cfg),
-                make_moe_fixture(dev, spec, seed=300 + shape[1] + shape[2] + idx),
-            )
-            for idx, spec in enumerate(_amd_trellis_gemv_workloads(shape))
-        ]
-
-    return StageHarness(runners=runners, spills=spills)
+    return build_shaped_workload_harness(
+        target,
+        workloads=_amd_trellis_gemv_workloads,
+        spill_workloads=lambda shape, _cfg: _amd_trellis_gemv_workloads(shape),
+        make_be=make_be,
+        make_fixture=lambda spec, seed: make_moe_fixture(dev, spec, seed=seed),
+        run_fixture=run_moe_fixture,
+        seed_base=320,
+        runner_seed=lambda shape, _spec, idx: 300 + shape[1] + shape[2] + idx,
+    )
 
 
 TRELLIS_GEMV = register_stage(
@@ -556,7 +507,6 @@ TRELLIS_GLUON = register_stage(
         candidate_rule=_amd_trellis_gluon_candidate_rule,
         prepare=make_trellis_gluon_prepare(
             _AMD,
-            kernel=amd_kernels.moe_trellis_w8a8_gemm_amd_kernel,
             build_probe_rules=lambda shape, cfg: (
                 amd_tuning.AmdTrellisGluonRule(div128=shape[0], cfg=cfg),
                 amd_tuning.AmdTrellisGluonRule(div128=not shape[0], cfg=cfg),
@@ -620,16 +570,7 @@ COOP_DECODE = _AMD.register_field_stage(
         _AMD,
         "coop_decode",
         workloads=_AMD_COOP_DECODE_WORKLOADS,
-        spill_pairs=(
-            (
-                amd_kernels.moe_trellis_int8_dot4_up_swiglu_amd_kernel,
-                (_AMD_COOP_DECODE_WORKLOADS[2],),
-            ),
-            (
-                amd_kernels.moe_trellis_int8_dot4_down_fused_coop_amd_kernel,
-                (_AMD_COOP_DECODE_WORKLOADS[2],),
-            ),
-        ),
+        spill_workloads=(_AMD_COOP_DECODE_WORKLOADS[2],),
         seed_base=600,
     ),
 )
@@ -657,7 +598,7 @@ USE_INT8_ACCUMULATOR_SEED = _AMD.register_field_stage(
         _AMD,
         "use_int8_accumulator_seed",
         workloads=_AMD_ACCUM_SEED_WORKLOADS,
-        spill_pairs=((moe_int8_grouped_gemm_kernel, _AMD_ACCUM_SEED_WORKLOADS),),
+        spill_workloads=_AMD_ACCUM_SEED_WORKLOADS,
         seed_base=700,
     ),
 )

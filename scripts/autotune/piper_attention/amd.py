@@ -9,7 +9,6 @@ import torch
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention._piper._amd import launch as amd_launch
 from piper_kernels.attention._piper._amd import tuning as amd_tuning
-from piper_kernels.attention._piper._amd.kernels import piper_attention_amd_kernel
 from piper_kernels.attention._piper._tuning import HEAD_DIM_VALUES
 from piper_kernels.attention._piper.contracts import (
     WINDOW_MODES,
@@ -127,7 +126,6 @@ def _prepare_amd_attention(
     return build_attention_harness(
         dev,
         target,
-        kernel=piper_attention_amd_kernel,
         qk_quantization="per_warp",
         seed_base=200,
         make_runner=_make_runner,

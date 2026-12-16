@@ -11,7 +11,6 @@ import torch
 
 from piper_kernels._triton.runtime import device_sm_count
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.attention._trellis_kv import kernels as trellis_kernels
 from piper_kernels.attention._trellis_kv._nvidia import backend as nv_backend
 from piper_kernels.attention._trellis_kv._nvidia import kernels as nv_kernels
 from piper_kernels.attention._trellis_kv._nvidia import tuning as nv_tuning
@@ -27,9 +26,9 @@ from ..engine import (
     StageHarness,
     StageReport,
     VendorPlugin,
+    all_launched_spills,
     build_workload_stage_harness,
     collapse_runs,
-    max_kernel_spills,
     register_stage,
     unaligned_spills,
 )
@@ -75,19 +74,11 @@ def _encoder_smem_cap(target: AcceleratorTarget) -> int:
 # ---------------------------------------------------------------------------
 
 
-def _frozen_kernel(cfg: nv_tuning.NvidiaFrozenConfig) -> object:
-    if isinstance(cfg, nv_tuning.NvidiaDecodeM0Config):
-        return nv_kernels.trellis_kv_decode_m0_nvidia_kernel
-    if isinstance(cfg, nv_tuning.NvidiaPrefillM1WSConfig):
-        return nv_kernels.trellis_kv_prefill_m1_ws_nvidia_kernel
-    return nv_kernels.trellis_kv_prefill_m1_nvidia_kernel
-
-
 def _prepare_frozen(
     dev: torch.device, target: AcceleratorTarget
 ) -> StageHarness[tuple[int, int], nv_tuning.NvidiaFrozenConfig]:
     make_be = _NV.rules_backend(target, "frozen", lambda d, cfg: Rule(d=d, cfg=cfg))
-    spills = make_frozen_spill_probe(dev, target, kernel_for_cfg=_frozen_kernel, make_be=make_be)
+    spills = make_frozen_spill_probe(dev, target, make_be=make_be)
     return prepare_frozen_stage(dev, make_be=make_be, spills_fn=spills)
 
 
@@ -336,15 +327,9 @@ def _prepare_encoder(
     def spills(shape: tuple[str, int, int], cfg: nv_tuning.NvidiaEncoderConfig) -> int:
         tier, bpw, d = shape
         head_dims = (d,) if tier == "smem" else (128, 256)
-        rt = max_kernel_spills(
+        rt = all_launched_spills(
             target,
-            [
-                (
-                    nv_kernels.trellis_kv_viterbi_encode_paged_nvidia_kernel,
-                    lambda hd=hd: _spill_runner(hd, bpw)(cfg),
-                )
-                for hd in head_dims
-            ],
+            [lambda hd=hd: _spill_runner(hd, bpw)(cfg) for hd in head_dims],
         )
         i64 = max(
             unaligned_spills(
@@ -475,16 +460,7 @@ def _prepare_pdl_epilogue(dev: torch.device, target: AcceleratorTarget) -> Stage
     return build_workload_stage_harness(
         target,
         workloads=_NV_PDL_EPILOGUE_WORKLOADS,
-        spill_pairs=lambda on: (
-            (
-                (
-                    trellis_kernels.trellis_kv_split_reduce_unrotate_kernel,
-                    ((1, 128, 32), (1, 256, 32)),
-                ),
-            )
-            if on
-            else ()
-        ),
+        spill_workloads=lambda on: ((1, 128, 32), (1, 256, 32)) if on else (),
         make_be=_NV.field_backend(target, "pdl_epilogue"),
         make_fixture=lambda spec, seed: (_make_nv_pdl_q(dev, spec[0], seed), spec[1], spec[2]),
         run_fixture=lambda fix, be: run_attn(
@@ -520,11 +496,7 @@ def _prepare_pdl_max_prep_grid_x(
     return build_workload_stage_harness(
         target,
         workloads=_NV_PDL_PREP_BATCHES,
-        spill_pairs=(
-            ((trellis_kernels.trellis_kv_prep_query_int8_kernel, (1,)),)
-            if target.supports_pdl
-            else ()
-        ),
+        spill_workloads=(1,) if target.supports_pdl else (),
         make_be=_NV.field_backend(target, "pdl_max_prep_grid_x"),
         make_fixture=lambda batch, seed: (
             _make_nv_pdl_q(dev, 1, seed, batch=batch),
@@ -562,11 +534,7 @@ def _prepare_pdl_max_epilogue_tokens(
     return build_workload_stage_harness(
         target,
         workloads=(1, 4, 8, 16, 32),
-        spill_pairs=(
-            ((trellis_kernels.trellis_kv_split_reduce_unrotate_kernel, (1,)),)
-            if target.supports_pdl
-            else ()
-        ),
+        spill_workloads=(1,) if target.supports_pdl else (),
         make_be=_NV.field_backend(target, "pdl_max_epilogue_tokens"),
         make_fixture=lambda seq_q, seed: _make_nv_pdl_q(dev, seq_q, seed),
         run_fixture=lambda q_in, be: run_attn(

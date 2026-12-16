@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from dataclasses import dataclass
 from functools import cache
 from typing import Any, Protocol
@@ -13,7 +13,6 @@ from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention._kernels.qk_quantization.int8.sage.reference import (
     QKQuantizationGranularity,
 )
-from piper_kernels.attention._projected.convrot.int8_piper import kernels as shared_kernels
 from piper_kernels.attention._projected.convrot.int8_piper.contracts import (
     DenseKeyOperands,
     DenseProjectionBackend,
@@ -43,18 +42,12 @@ from ..engine import (
     StageDefinition,
     StageHarness,
     VendorPlugin,
+    all_launched_spills,
     default_int8_parity,
-    max_kernel_spills,
     register_stage,
 )
 
 type ProjectionShape = tuple[int, bool]
-
-_TRITON_KERNELS: dict[ProjectionOperation, object] = {
-    "query": shared_kernels.int8_piper_project_query_kernel,
-    "key": shared_kernels.int8_piper_project_key_kernel,
-    "value": shared_kernels.int8_piper_project_value_kernel,
-}
 
 
 class _ProjectionConfig(Protocol):
@@ -67,7 +60,6 @@ class DenseProjectionVendor[ArchT, BackendT: DenseProjectionBackend, CfgT: _Proj
     """Vendor-specific hooks shared across dense ConvRot INT8 Q/K/V projection stages."""
 
     plugin: VendorPlugin[ArchT, BackendT]
-    gluon_kernels: Mapping[ProjectionOperation, object]
     qk_quantization: QKQuantizationGranularity
     shapes: tuple[ProjectionShape, ...]
     match_rule: Callable[[Any, int, bool], CfgT]
@@ -503,15 +495,10 @@ def make_projection_prepare[ArchT, BackendT: DenseProjectionBackend, CfgT: _Proj
         def spills(shape: ProjectionShape, cfg: CfgT) -> int:
             be, plan = _backend_and_plan(shape, cfg)
             fixtures = _spill_fixtures(shape)
-            kernel = (
-                _TRITON_KERNELS[operation]
-                if cfg.kernel == "triton"
-                else vendor.gluon_kernels[operation]
-            )
             probes: list[Callable[[], object]] = [
                 (lambda f=fix: f.run_with(be, target=target, plan=plan)) for fix in fixtures
             ]
-            return max_kernel_spills(target, [(kernel, probes)])
+            return all_launched_spills(target, probes)
 
         def runners(shape: ProjectionShape) -> list[Callable[[CfgT], torch.Tensor]]:
             head_dim, gluon_eligible = shape

@@ -12,14 +12,13 @@ import torch
 from piper_kernels._triton.targets import AcceleratorTarget, device_sm_count
 from piper_kernels.ops._linear._splitk import select_int8_split_k
 from piper_kernels.ops._linear.convrot.int8 import dispatch as int8_dispatch
-from piper_kernels.ops._linear.convrot.int8 import kernels as shared_kernels
 from piper_kernels.ops._linear.convrot.int8.contracts import (
     GemmOperands,
     Int8LinearBackend,
     LinearExecutionPlan,
 )
 
-from ..engine import StageHarness, max_kernel_spills
+from ..engine import StageHarness, all_launched_spills
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,15 +96,12 @@ class GemmConfigLike(Protocol):
     def group_m(self) -> int: ...
 
 
-type KernelProbeGroup = tuple[object, Sequence[tuple[int, int, int]]]
-
-
 def build_gemm_harness[ShapeT, CfgT: GemmConfigLike](
     dev: torch.device,
     target: AcceleratorTarget,
     *,
     make_backend_for_cfg: Callable[[CfgT], Int8LinearBackend],
-    spill_probe_groups: Callable[[CfgT], tuple[Sequence[KernelProbeGroup], bool]],
+    spill_probe_shapes: Callable[[CfgT], tuple[Sequence[tuple[int, int, int]], bool]],
     workloads_for_shape: Callable[[ShapeT], Sequence[tuple[int, int, int]]],
     runner_seed_base: int = 100,
     spill_seed_base: int = 700,
@@ -142,10 +138,8 @@ def build_gemm_harness[ShapeT, CfgT: GemmConfigLike](
 
     def spills(_shape: ShapeT, cfg: CfgT) -> int:
         be = make_backend_for_cfg(cfg)
-        groups, check_splitk = spill_probe_groups(cfg)
-        probe_pairs: list[tuple[object, list[Callable[[], object]]]] = [
-            (kernel, _launch_probes(be, cfg, mnks)) for kernel, mnks in groups
-        ]
+        mnks, check_splitk = spill_probe_shapes(cfg)
+        probes = _launch_probes(be, cfg, mnks)
         if (
             check_splitk
             and cfg.block_m <= 16
@@ -162,13 +156,8 @@ def build_gemm_harness[ShapeT, CfgT: GemmConfigLike](
             )
             > 1
         ):
-            probe_pairs.append(
-                (
-                    shared_kernels.int8_gemm_splitk_kernel,
-                    _launch_probes(be, cfg, ((1, 512, 16384),)),
-                )
-            )
-        return max_kernel_spills(target, probe_pairs)
+            probes.extend(_launch_probes(be, cfg, ((1, 512, 16384),)))
+        return all_launched_spills(target, probes)
 
     def runners(shape: ShapeT) -> list[Callable[[CfgT], torch.Tensor]]:
         out: list[Callable[[CfgT], torch.Tensor]] = []
@@ -266,7 +255,7 @@ def build_multi_gemm_harness[CfgT](
                         )
                     )
                 )
-        return max_kernel_spills(target, [(shared_kernels.int8_multi_gemm_kernel, probes)])
+        return all_launched_spills(target, probes)
 
     def runners(_shape: str) -> list[Callable[[CfgT], torch.Tensor]]:
         out: list[Callable[[CfgT], torch.Tensor]] = []
@@ -296,7 +285,6 @@ def build_multi_gemm_harness[CfgT](
 
 __all__ = [
     "GemmConfigLike",
-    "KernelProbeGroup",
     "PreparedLinearFixture",
     "build_gemm_harness",
     "build_multi_gemm_harness",

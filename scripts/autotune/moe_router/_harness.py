@@ -11,7 +11,6 @@ from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.ops._moe_router._tuning import TopKConfig
 from piper_kernels.ops._moe_router.contracts import MoERouterBackend
 from piper_kernels.ops._moe_router.dispatch import moe_router_dispatch
-from piper_kernels.ops._moe_router.kernels import moe_router_reduce_topk_kernel
 
 from ..engine import (
     CandidateFamily,
@@ -203,15 +202,15 @@ def build_router_stage_harness[CfgT](
     target: AcceleratorTarget,
     *,
     workloads: Sequence[RouterWorkloadSpec],
-    spill_pairs: Sequence[tuple[object, Sequence[RouterWorkloadSpec]]],
+    spill_workloads: Sequence[RouterWorkloadSpec],
     make_be: Callable[[CfgT], MoERouterBackend],
     seed_base: int = 100,
 ) -> StageHarness[str, CfgT]:
-    """Build a Model C harness running ``workloads`` and probing ``spill_pairs``."""
+    """Build a Model C harness running ``workloads`` and auto-probing spills."""
     return build_workload_stage_harness(
         target,
         workloads=workloads,
-        spill_pairs=spill_pairs,
+        spill_workloads=spill_workloads,
         make_be=make_be,
         make_fixture=lambda spec, seed: make_router_fixture(dev, spec, seed=seed),
         run_fixture=run_router_fixture,
@@ -230,7 +229,7 @@ def build_topk_harness(
         dev,
         target,
         workloads=TOPK_WORKLOADS,
-        spill_pairs=((moe_router_reduce_topk_kernel, TOPK_SPILL_SPECS),),
+        spill_workloads=TOPK_SPILL_SPECS,
         make_be=make_be,
         seed_base=300,
     )

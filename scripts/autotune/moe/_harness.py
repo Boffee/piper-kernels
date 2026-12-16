@@ -18,11 +18,6 @@ from piper_kernels.ops._moe._tuning import (
     match_int8_prefill_config,
 )
 from piper_kernels.ops._moe.contracts import MoEBackend, MoEOperands, MoEWeightOperands
-from piper_kernels.ops._moe.kernels import (
-    moe_int8_activate_quant_kernel,
-    moe_int8_grouped_gemm_kernel,
-    moe_m1_weighted_reduce_kernel,
-)
 from piper_kernels.weights import ConvRotTrellisTensor
 from piper_kernels.weights.trellis import TrellisLayout
 
@@ -35,9 +30,9 @@ from ..engine import (
     StageHarness,
     StageReport,
     VendorPlugin,
+    build_shaped_workload_harness,
     build_workload_stage_harness,
     compress_rules,
-    max_kernel_spills,
     register_stage,
 )
 
@@ -354,16 +349,9 @@ def make_moe_fixture(
     return MoEFixture(spec=spec, operands=operands)
 
 
-def make_moe_runner[CfgT](
-    make_be: Callable[[CfgT], MoEBackend],
-    fixture: MoEFixture,
-) -> Callable[[CfgT], torch.Tensor]:
-    """Return a timed runner calling ``moe_dispatch.run_moe_ffn`` with a patched backend."""
-
-    def _run(cfg: CfgT) -> torch.Tensor:
-        return moe_dispatch.run_moe_ffn(fixture.operands, backend=make_be(cfg))
-
-    return _run
+def run_moe_fixture(fix: MoEFixture, backend: MoEBackend) -> torch.Tensor:
+    """Execute ``moe_dispatch.run_moe_ffn`` for ``fix`` using ``backend``."""
+    return moe_dispatch.run_moe_ffn(fix.operands, backend=backend)
 
 
 def build_int8_prefill_rules(
@@ -389,27 +377,18 @@ def register_int8_prefill_stage[ArchT, BackendT: MoEBackend](
         dev: torch.device, target: AcceleratorTarget
     ) -> StageHarness[int, Int8PrefillConfig]:
         make_be = vendor.rules_backend(target, "int8_prefill", lambda cfg: Int8PrefillRule(cfg=cfg))
-        spill_fix = make_moe_fixture(dev, _int8_prefill_workloads(spill_avg_m)[0], seed=seed_spill)
-
-        def spills(_avg_m: int, cfg: Int8PrefillConfig) -> int:
-            be = make_be(cfg)
-            return max_kernel_spills(
-                target,
-                [
-                    (
-                        moe_int8_grouped_gemm_kernel,
-                        [lambda: moe_dispatch.run_moe_ffn(spill_fix.operands, backend=be)],
-                    )
-                ],
-            )
-
-        def runners(avg_m: int) -> list[Callable[[Int8PrefillConfig], torch.Tensor]]:
-            return [
-                make_moe_runner(make_be, make_moe_fixture(dev, spec, seed=100 + avg_m + idx))
-                for idx, spec in enumerate(_int8_prefill_workloads(avg_m))
-            ]
-
-        return StageHarness(runners=runners, spills=spills)
+        spill_spec = _int8_prefill_workloads(spill_avg_m)[0]
+        return build_shaped_workload_harness(
+            target,
+            workloads=_int8_prefill_workloads,
+            spill_workloads=(spill_spec,),
+            make_be=lambda _shape, cfg: make_be(cfg),
+            make_fixture=lambda spec, seed: make_moe_fixture(dev, spec, seed=seed),
+            run_fixture=run_moe_fixture,
+            seed_base=100,
+            runner_seed=lambda avg_m, _spec, idx: 100 + avg_m + idx,
+            spill_seed=lambda _spec: seed_spill,
+        )
 
     return register_stage(
         StageDefinition[int, Int8PrefillConfig](
@@ -432,7 +411,6 @@ def register_int8_prefill_stage[ArchT, BackendT: MoEBackend](
 def make_trellis_gluon_prepare[ArchT, BackendT: MoEBackend, CfgT](
     vendor: VendorPlugin[ArchT, BackendT],
     *,
-    kernel: object,
     build_probe_rules: Callable[[tuple[bool, int], CfgT], object],
     workloads_for_shape: Callable[[tuple[bool, int]], tuple[MoEWorkloadSpec, ...]],
     spill_avg_m: int,
@@ -444,31 +422,20 @@ def make_trellis_gluon_prepare[ArchT, BackendT: MoEBackend, CfgT](
         dev: torch.device, target: AcceleratorTarget
     ) -> StageHarness[tuple[bool, int], CfgT]:
         make_be = vendor.rules_backend(target, "trellis_gluon", build_probe_rules)
-        spill_fixtures = {
-            flag: make_moe_fixture(
-                dev, workloads_for_shape((flag, spill_avg_m))[0], seed=seed_spill + int(flag)
-            )
-            for flag in (True, False)
+        spill_by_flag = {
+            flag: (workloads_for_shape((flag, spill_avg_m))[0],) for flag in (True, False)
         }
-
-        def spills(shape: tuple[bool, int], cfg: CfgT) -> int:
-            be = make_be(shape, cfg)
-            fix = spill_fixtures[shape[0]]
-            return max_kernel_spills(
-                target,
-                [(kernel, [lambda: moe_dispatch.run_moe_ffn(fix.operands, backend=be)])],
-            )
-
-        def runners(shape: tuple[bool, int]) -> list[Callable[[CfgT], torch.Tensor]]:
-            return [
-                make_moe_runner(
-                    lambda cfg, s=shape: make_be(s, cfg),
-                    make_moe_fixture(dev, spec, seed=400 + int(shape[0]) * 100 + shape[1] + idx),
-                )
-                for idx, spec in enumerate(workloads_for_shape(shape))
-            ]
-
-        return StageHarness(runners=runners, spills=spills)
+        return build_shaped_workload_harness(
+            target,
+            workloads=workloads_for_shape,
+            spill_workloads=lambda shape, _cfg: spill_by_flag[shape[0]],
+            make_be=make_be,
+            make_fixture=lambda spec, seed: make_moe_fixture(dev, spec, seed=seed),
+            run_fixture=run_moe_fixture,
+            seed_base=400,
+            runner_seed=lambda shape, _spec, idx: 400 + int(shape[0]) * 100 + shape[1] + idx,
+            spill_seed=lambda spec: seed_spill + int(spec.block_size == 256),
+        )
 
     return _prepare
 
@@ -478,7 +445,7 @@ def make_moe_field_prepare[ArchT, BackendT: MoEBackend](
     patch_field: str,
     *,
     workloads: tuple[MoEWorkloadSpec, ...],
-    spill_pairs: tuple[tuple[object, tuple[MoEWorkloadSpec, ...]], ...],
+    spill_workloads: tuple[MoEWorkloadSpec, ...],
     seed_base: int = 100,
 ) -> Callable[[torch.device, AcceleratorTarget], StageHarness[str, Any]]:
     """Return a ``prepare(dev, target)`` closure for a single-shape MoE ``patch_field`` stage."""
@@ -487,10 +454,10 @@ def make_moe_field_prepare[ArchT, BackendT: MoEBackend](
         lambda dev, target, make_be: build_workload_stage_harness(
             target,
             workloads=workloads,
-            spill_pairs=spill_pairs,
+            spill_workloads=spill_workloads,
             make_be=make_be,
             make_fixture=lambda spec, seed: make_moe_fixture(dev, spec, seed=seed),
-            run_fixture=lambda fix, be: moe_dispatch.run_moe_ffn(fix.operands, backend=be),
+            run_fixture=run_moe_fixture,
             seed_base=seed_base,
         ),
     )
@@ -511,10 +478,7 @@ def register_epilogue_stage[ArchT, BackendT: MoEBackend](
             vendor,
             "epilogue",
             workloads=_EPILOGUE_WORKLOADS,
-            spill_pairs=(
-                (moe_m1_weighted_reduce_kernel, _EPILOGUE_SPILL_SPECS),
-                (moe_int8_activate_quant_kernel, _EPILOGUE_SPILL_SPECS),
-            ),
+            spill_workloads=_EPILOGUE_SPILL_SPECS,
             seed_base=500,
         ),
     )
@@ -537,7 +501,7 @@ def register_trellis_scratch_stage[ArchT, BackendT: MoEBackend](
             vendor,
             "trellis_scratch_bytes",
             workloads=(*_TRELLIS_SCRATCH_BASE_WORKLOADS, *extra_workloads),
-            spill_pairs=((moe_int8_grouped_gemm_kernel, (_TRELLIS_SCRATCH_BASE_WORKLOADS[0],)),),
+            spill_workloads=(_TRELLIS_SCRATCH_BASE_WORKLOADS[0],),
             seed_base=550,
         ),
     )
@@ -550,9 +514,9 @@ __all__ = [
     "build_int8_prefill_rules",
     "make_moe_field_prepare",
     "make_moe_fixture",
-    "make_moe_runner",
     "make_trellis_gluon_prepare",
     "register_epilogue_stage",
     "register_int8_prefill_stage",
     "register_trellis_scratch_stage",
+    "run_moe_fixture",
 ]

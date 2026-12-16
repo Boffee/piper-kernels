@@ -234,13 +234,13 @@ def test_slot_cache_spill_probes_invoke_expected_kernels(
     _install_plan_capture(monkeypatch)
 
     for target, stage_defn, expected_count in (
-        (AcceleratorTarget("cuda", "sm120"), nv_cache_stages.EWMA, 3),
+        (AcceleratorTarget("cuda", "sm120"), nv_cache_stages.EWMA, 5),
         (AcceleratorTarget("cuda", "sm120"), nv_cache_stages.S3_FIFO, 2),
-        (AcceleratorTarget("cuda", "sm120"), nv_cache_stages.TRANSFER, 3),
+        (AcceleratorTarget("cuda", "sm120"), nv_cache_stages.TRANSFER, 5),
         (AcceleratorTarget("cuda", "sm120"), nv_cache_stages.USE_PDL, 4),
-        (AcceleratorTarget("hip", "gfx1201"), amd_cache_stages.EWMA, 3),
+        (AcceleratorTarget("hip", "gfx1201"), amd_cache_stages.EWMA, 5),
         (AcceleratorTarget("hip", "gfx1201"), amd_cache_stages.S3_FIFO, 2),
-        (AcceleratorTarget("hip", "gfx1201"), amd_cache_stages.TRANSFER, 3),
+        (AcceleratorTarget("hip", "gfx1201"), amd_cache_stages.TRANSFER, 5),
     ):
         probed_kernels: list[tuple[str, bool, int]] = []
         monkeypatch.setattr(
@@ -257,7 +257,7 @@ def test_slot_cache_spill_probes_invoke_expected_kernels(
         arch_tbl = stage_defn.tuning.resolve_arch_tuning(target)
         shape = stage_defn.resolve_shapes(target)[0]
         assert harness.spills(shape, stage_defn.prod_cfg(arch_tbl, shape)) == 0
-        assert len(probed_kernels) == expected_count
+        assert probed_kernels == [("None", target.is_amd_hip, expected_count)]
 
 
 def test_uva_transfer_harness_resets_device_destination(

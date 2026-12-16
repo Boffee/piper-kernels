@@ -19,16 +19,15 @@ from piper_kernels.attention._qkv_prepare._tuning import (
 )
 from piper_kernels.attention._qkv_prepare.contracts import QKVPrepareOperands, QKVPreparePlan
 from piper_kernels.attention._qkv_prepare.dispatch import launch_prepare_attention_qkv
-from piper_kernels.attention._qkv_prepare.kernels import qkv_prepare_kernel
 
 from ..engine import (
     CandidateFamily,
     StageDefinition,
     StageHarness,
     StageReport,
+    all_launched_spills,
     collapse_interior_ties,
     collapse_runs,
-    max_kernel_spills,
     prune_subsumed_rules,
     register_stage,
     resolve_prod_tuning,
@@ -198,7 +197,7 @@ def build_prepare_harness(
             )
             for qh, kvh, rope_dim in qkv_workloads(head_dim)
         ]
-        return max_kernel_spills(target, ((qkv_prepare_kernel, probes),))
+        return all_launched_spills(target, probes)
 
     def _run_one(fix: QkvFixture, pdl: bool, cfg: PrepareConfig) -> torch.Tensor:
         launch_prepare_attention_qkv(

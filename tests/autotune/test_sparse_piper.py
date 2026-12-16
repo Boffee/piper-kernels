@@ -214,18 +214,16 @@ def test_nvidia_prep_spill_probes_only_probe_fused_kernel_when_enabled(
     for cand in all_stage_candidates(nv_stages.PREP, sm120, "prep"):
         probed.clear()
         assert harness.spills("prep", cand) == 0
-        kernel_names = [name for name, _ in probed]
-        assert kernel_names == [
-            "sparse_piper_attention_nvidia_kernel",
-            "sparse_piper_quantize_query_with_summary_kernel",
-        ]
+        assert len(probed) == 1
+        assert probed[0][0] == "None"
+        runs = probed[0][1]
         # Attention spill probe must cover both sparse and full-keep D64 workloads.
-        assert {full_keep for _, _, full_keep, _ in probed[0][1]} == {False, True}
-        # Fused-prep spill probe must ONLY launch on sparse workloads where fused prep is active.
-        assert probed[1][1]
-        assert all((not full_keep) and fused for _, _, full_keep, fused in probed[1][1])
+        assert {full_keep for _, _, full_keep, _ in runs[:2]} == {False, True}
+        # Fused-prep probes must only append sparse workloads where fused prep is active.
+        assert runs[2:]
+        assert all((not full_keep) and fused for _, _, full_keep, fused in runs[2:])
 
-    # A candidate that disables fused prep across all probe lengths skips the fused-prep probe.
+    # A candidate that disables fused prep across all probe lengths skips the fused-prep probes.
     probed.clear()
     disabled_cfg = nv_tuning.NvidiaPrepConfig(
         skip_dense_routing_d64=False,
@@ -233,7 +231,9 @@ def test_nvidia_prep_spill_probes_only_probe_fused_kernel_when_enabled(
         fused_prep_min_seq_d128=999999,
     )
     assert harness.spills("prep", disabled_cfg) == 0
-    assert [name for name, _ in probed] == ["sparse_piper_attention_nvidia_kernel"]
+    assert len(probed) == 1
+    assert len(probed[0][1]) == 2
+    assert all(not fused for _, _, _, fused in probed[0][1])
 
 
 @pytest.mark.gpu
