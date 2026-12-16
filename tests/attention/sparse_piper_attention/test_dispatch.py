@@ -1,12 +1,15 @@
 """Public sparse Piper Attention contract tests."""
 
+import copy
+import pickle
+
 import pytest
 import torch
 from _accelerators import sparse_piper_native_available
 from _compile_capture import TargetCapturePass
 
 import piper_kernels
-from piper_kernels.attention import SparsePiperAttention
+from piper_kernels.attention import SparsePiperConfig, sparse_piper_attention
 from piper_kernels.attention._sparse_piper.reference import reference_sparse_piper_attention
 
 
@@ -24,8 +27,12 @@ def _inputs(
 
 
 def test_public_api_exports_sparse_attention_backend() -> None:
-    assert piper_kernels.attention.SparsePiperAttention is SparsePiperAttention
-    assert not hasattr(piper_kernels, "SparsePiperAttention")
+    assert piper_kernels.attention.SparsePiperConfig is SparsePiperConfig
+    assert piper_kernels.attention.sparse_piper_attention is sparse_piper_attention
+    assert not hasattr(piper_kernels.attention, "SparsePiperAttention")
+    assert not hasattr(piper_kernels, "SparsePiperConfig")
+    assert not hasattr(piper_kernels, "sparse_piper_attention")
+    assert not issubclass(SparsePiperConfig, torch.nn.Module)
 
 
 @pytest.mark.gpu
@@ -36,8 +43,8 @@ def test_attention_preserves_dtype_and_accuracy(head_dim, ratio, dtype):
     if not sparse_piper_native_available(head_dim):
         pytest.skip("requires a native sparse-attention backend")
     operands = tuple(tensor.to(dtype) for tensor in _inputs("cuda", 193, head_dim))
-    attention = SparsePiperAttention((ratio, ratio))
-    actual = attention(*operands, sparse_key_blocks=3)
+    config = SparsePiperConfig((ratio, ratio))
+    actual = sparse_piper_attention(*operands, config, sparse_key_blocks=3)
     assert actual.dtype is dtype
     assert actual.shape == operands[0].shape
     assert torch.isfinite(actual).all()
@@ -55,7 +62,7 @@ def test_attention_preserves_dtype_and_accuracy(head_dim, ratio, dtype):
     increment = 2**-10 if dtype is torch.float16 else 2**-12
     constant = torch.full_like(operands[2], 1 + increment)
     zeros = torch.zeros_like(operands[0])
-    actual = attention(zeros, zeros, constant, sparse_key_blocks=3)
+    actual = sparse_piper_attention(zeros, zeros, constant, config, sparse_key_blocks=3)
     tolerance = 2e-5 if dtype is torch.float32 else 0
     torch.testing.assert_close(actual, constant, atol=tolerance, rtol=0)
 
@@ -63,20 +70,61 @@ def test_attention_preserves_dtype_and_accuracy(head_dim, ratio, dtype):
 def test_sparse_attention_rejects_mixed_activation_dtypes():
     query, key, value = _inputs()
     with pytest.raises(ValueError, match="share float16, bfloat16, or float32"):
-        SparsePiperAttention((1.0, 1.0))(query.half(), key, value, sparse_key_blocks=3)
+        sparse_piper_attention(
+            query.half(), key, value, SparsePiperConfig((1.0, 1.0)), sparse_key_blocks=3
+        )
 
 
-def test_backend_owns_only_an_immutable_semantic_ratio_profile() -> None:
-    attention = SparsePiperAttention((0.75, 0.25, 1.0, 0.5))
+def test_config_is_immutable_copyable_value_object() -> None:
+    config = SparsePiperConfig((0.75, 0.25, 1.0, 0.5))
+    same = SparsePiperConfig([0.75, 0.25, 1.0, 0.5], routing="minmax")
+    different_routing = SparsePiperConfig((0.75, 0.25, 1.0, 0.5), routing="mean")
+    scalar = SparsePiperConfig(0.5)
+    vector_one = SparsePiperConfig((0.5,))
 
-    assert attention.head_keep_ratios == (0.75, 0.25, 1.0, 0.5)
-    assert attention._ratio_profile.units == (750_000, 250_000, 1_000_000, 500_000)
-    assert attention.routing == "minmax"
+    assert not isinstance(config, torch.nn.Module)
+    assert config.head_keep_ratios == (0.75, 0.25, 1.0, 0.5)
+    assert config._ratio_profile.units == (750_000, 250_000, 1_000_000, 500_000)
+    assert config.routing == "minmax"
+    assert config == same
+    assert hash(config) == hash(same)
+    assert config != different_routing
+    assert scalar != vector_one
+    assert "SparsePiperConfig" in repr(config)
+    assert "0.5" in repr(scalar)
+    assert copy.copy(config) == config
+    assert copy.deepcopy(config) == config
+    assert pickle.loads(pickle.dumps(config)) == config
+
+    class Holder(torch.nn.Module):
+        def __init__(self, cfg: SparsePiperConfig) -> None:
+            super().__init__()
+            self.sparse = cfg
+
+    copied_holder = copy.deepcopy(Holder(config))
+    assert copied_holder.sparse == config
+
+    with pytest.raises(AttributeError):
+        config.routing = "mean"  # type: ignore[misc]
+    with pytest.raises(AttributeError):
+        config._routing = "mean"  # type: ignore[misc]
+    with pytest.raises(AttributeError):
+        del config._routing  # type: ignore[misc]
 
 
 def test_routing_policy_is_validated_at_construction() -> None:
     with pytest.raises(ValueError, match="'mean' or 'minmax'"):
-        SparsePiperAttention((1.0,), routing="unknown")
+        SparsePiperConfig((1.0,), routing="unknown")  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "bad_config",
+    [0.5, (0.5, 1.0), torch.empty((2,), device="meta", dtype=torch.float32)],
+)
+def test_sparse_attention_requires_sparse_piper_config(bad_config: object) -> None:
+    q = torch.empty((1, 128, 2, 64), device="meta", dtype=torch.bfloat16)
+    with pytest.raises(TypeError, match="SparsePiperConfig"):
+        sparse_piper_attention(q, q, q, bad_config, sparse_key_blocks=2)  # type: ignore[arg-type]
 
 
 @pytest.mark.gpu
@@ -93,10 +141,10 @@ def test_dense_suffix_is_included_for_prefix_and_suffix_queries(routing: str) ->
     value[:, :64] = 1
     value[:, 64:128] = 2
     value[:, 128:] = 10
-    attention = SparsePiperAttention((0.5, 1.0), routing=routing)
+    config = SparsePiperConfig((0.5, 1.0), routing=routing)
 
     with torch.no_grad():
-        output = attention(query, key, value, sparse_key_blocks=2)
+        output = sparse_piper_attention(query, key, value, config, sparse_key_blocks=2)
 
     expected_by_head = torch.tensor([5.5, 13 / 3], dtype=torch.bfloat16, device="cuda")
     assert output.shape == query.shape
@@ -121,13 +169,14 @@ def test_dense_query_suffix_bypasses_sparse_routes(
     value[:, :64] = 1
     value[:, 64:128] = 3
     value[:, 128:] = 10
-    attention = SparsePiperAttention((0.5,))
+    config = SparsePiperConfig((0.5,))
 
     with torch.no_grad():
-        output = attention(
+        output = sparse_piper_attention(
             query,
             key,
             value,
+            config,
             sparse_key_blocks=2,
             sparse_query_blocks=sparse_query_blocks,
         )
@@ -140,13 +189,14 @@ def test_dense_query_suffix_bypasses_sparse_routes(
 @pytest.mark.parametrize("sparse_query_blocks", [-1, 4, True, 1.5])
 def test_sparse_query_block_boundary_is_validated(sparse_query_blocks: object) -> None:
     query, key, value = _inputs()
-    attention = SparsePiperAttention((0.5, 1.0))
+    config = SparsePiperConfig((0.5, 1.0))
 
     with pytest.raises((TypeError, ValueError), match="sparse_query_blocks"):
-        attention(
+        sparse_piper_attention(
             query,
             key,
             value,
+            config,
             sparse_key_blocks=2,
             sparse_query_blocks=sparse_query_blocks,  # type: ignore[arg-type]
         )
@@ -159,11 +209,11 @@ def test_sparse_query_block_boundary_is_validated(sparse_query_blocks: object) -
 )
 def test_backend_accepts_sparse_prefix_length_changes_without_derived_state() -> None:
     query, key, value = _inputs("cuda")
-    attention = SparsePiperAttention((0.5, 0.5))
+    config = SparsePiperConfig((0.5, 0.5))
 
     with torch.no_grad():
-        one_block = attention(query, key, value, sparse_key_blocks=1)
-        two_blocks = attention(query, key, value, sparse_key_blocks=2)
+        one_block = sparse_piper_attention(query, key, value, config, sparse_key_blocks=1)
+        two_blocks = sparse_piper_attention(query, key, value, config, sparse_key_blocks=2)
 
     assert one_block.shape == two_blocks.shape == query.shape
 
@@ -177,13 +227,14 @@ def test_public_contract_accepts_ragged_logical_lengths(
     if not sparse_piper_native_available(head_dim):
         pytest.skip("requires a native sparse-attention backend")
     query, key, value = _inputs("cuda", sequence_length=sequence_length, head_dim=head_dim)
-    attention = SparsePiperAttention((0.5, 1.0))
+    config = SparsePiperConfig((0.5, 1.0))
 
     with torch.no_grad():
-        output = attention(
+        output = sparse_piper_attention(
             query,
             key,
             value,
+            config,
             sparse_key_blocks=sequence_length // 64,
         )
 
@@ -204,10 +255,10 @@ def test_partial_dense_suffix_attends_only_valid_rows() -> None:
     key = torch.zeros_like(query)
     value = torch.ones_like(query)
     value[:, -1] = 10
-    attention = SparsePiperAttention((1.0, 1.0))
+    config = SparsePiperConfig((1.0, 1.0))
 
     with torch.no_grad():
-        output = attention(query, key, value, sparse_key_blocks=1)
+        output = sparse_piper_attention(query, key, value, config, sparse_key_blocks=1)
 
     expected = torch.full_like(output, (64 + 10) / sequence_length)
     torch.testing.assert_close(output, expected, atol=0.015625, rtol=0)
@@ -229,18 +280,20 @@ def test_internal_block_lengths_make_padded_values_unobservable(
     corrupted = [tensor.clone() for tensor in (query, key, value)]
     for tensor in corrupted:
         tensor[:, ~valid_rows] = torch.randn_like(tensor[:, ~valid_rows]).mul_(100)
-    attention = SparsePiperAttention((0.5, 1.0), routing=routing)
+    config = SparsePiperConfig((0.5, 1.0), routing=routing)
 
     with torch.no_grad():
-        expected = attention(
+        expected = sparse_piper_attention(
             query,
             key,
             value,
+            config,
             sparse_key_blocks=2,
             block_lengths=block_lengths,
         )
-        actual = attention(
+        actual = sparse_piper_attention(
             *corrupted,
+            config,
             sparse_key_blocks=2,
             block_lengths=block_lengths,
         )
@@ -258,13 +311,14 @@ def test_internal_block_lengths_make_padded_values_unobservable(
 )
 def test_internal_block_lengths_reject_invalid_metadata(block_lengths: torch.Tensor) -> None:
     query, key, value = _inputs()
-    attention = SparsePiperAttention((0.5, 1.0))
+    config = SparsePiperConfig((0.5, 1.0))
 
     with pytest.raises(ValueError, match="block lengths"):
-        attention(
+        sparse_piper_attention(
             query,
             key,
             value,
+            config,
             sparse_key_blocks=2,
             block_lengths=block_lengths,
         )
@@ -272,10 +326,10 @@ def test_internal_block_lengths_reject_invalid_metadata(block_lengths: torch.Ten
 
 def test_contract_rejects_sparse_prefix_larger_than_the_sequence() -> None:
     query, key, value = _inputs()
-    attention = SparsePiperAttention((0.5, 0.5))
+    config = SparsePiperConfig((0.5, 0.5))
 
     with pytest.raises(ValueError, match="sparse_key_blocks"):
-        attention(query, key, value, sparse_key_blocks=4)
+        sparse_piper_attention(query, key, value, config, sparse_key_blocks=4)
 
 
 @pytest.mark.gpu
@@ -289,11 +343,13 @@ def test_native_path_returns_contiguous_bshd_for_noncontiguous_inputs() -> None:
         tensor.transpose(1, 2).contiguous().transpose(1, 2)
         for tensor in (query_ref, key_ref, value_ref)
     )
-    attention = SparsePiperAttention((0.5, 1.0))
+    config = SparsePiperConfig((0.5, 1.0))
 
     with torch.no_grad():
-        output = attention(query, key, value, sparse_key_blocks=3)
-        expected = attention(query_ref, key_ref, value_ref, sparse_key_blocks=3)
+        output = sparse_piper_attention(query, key, value, config, sparse_key_blocks=3)
+        expected = sparse_piper_attention(
+            query_ref, key_ref, value_ref, config, sparse_key_blocks=3
+        )
 
     assert not query.is_contiguous()
     assert output.is_contiguous()
@@ -310,17 +366,17 @@ def test_native_path_returns_contiguous_bshd_for_noncontiguous_inputs() -> None:
 @pytest.mark.parametrize("head_dim", [64, 128])
 def test_native_custom_op_passes_opcheck(sequence_length: int, head_dim: int) -> None:
     query, key, value = _inputs("cuda", sequence_length, head_dim)
-    attention = SparsePiperAttention((0.5, 1.0))
+    config = SparsePiperConfig((0.5, 1.0))
     result = torch.library.opcheck(
         torch.ops.piper_kernels.sparse_piper_attention.default,
         (
             query,
             key,
             value,
-            attention._ratio_profile,
+            config._ratio_profile,
             sequence_length // 64,
             head_dim**-0.5,
-            attention._routing_mode,
+            config._routing_mode,
         ),
     )
 
@@ -343,7 +399,7 @@ def test_native_matches_the_portable_quantized_reference(
     ratios: tuple[float, float],
 ) -> None:
     query, key, value = _inputs(head_dim=head_dim)
-    cuda_attention = SparsePiperAttention(ratios)
+    config = SparsePiperConfig(ratios)
 
     with torch.no_grad():
         reference = reference_sparse_piper_attention(
@@ -353,10 +409,11 @@ def test_native_matches_the_portable_quantized_reference(
             head_keep_ratios=ratios,
             sparse_key_blocks=sparse_key_blocks,
         )
-        actual = cuda_attention(
+        actual = sparse_piper_attention(
             query.cuda(),
             key.cuda(),
             value.cuda(),
+            config,
             sparse_key_blocks=sparse_key_blocks,
         )
 
@@ -378,7 +435,7 @@ def test_native_ragged_lengths_match_the_portable_reference(
     sequence_length: int, head_dim: int
 ) -> None:
     query, key, value = _inputs(sequence_length=sequence_length, head_dim=head_dim)
-    attention = SparsePiperAttention((0.5, 1.0))
+    config = SparsePiperConfig((0.5, 1.0))
     sparse_key_blocks = sequence_length // 64
 
     with torch.no_grad():
@@ -389,10 +446,11 @@ def test_native_ragged_lengths_match_the_portable_reference(
             head_keep_ratios=(0.5, 1.0),
             sparse_key_blocks=sparse_key_blocks,
         )
-        actual = attention(
+        actual = sparse_piper_attention(
             query.cuda(),
             key.cuda(),
             value.cuda(),
+            config,
             sparse_key_blocks=sparse_key_blocks,
         ).cpu()
 
@@ -411,10 +469,10 @@ def test_native_ragged_lengths_match_the_portable_reference(
 @pytest.mark.parametrize("routing", ["mean", "minmax"])
 def test_operator_is_opaque_to_a_full_compile_graph(routing: str) -> None:
     query, key, value = _inputs("cuda", sequence_length=193)
-    attention = SparsePiperAttention((0.5, 1.0), routing=routing)
+    config = SparsePiperConfig((0.5, 1.0), routing=routing)
 
     def run(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor) -> torch.Tensor:
-        return attention(query, key, value, sparse_key_blocks=3)
+        return sparse_piper_attention(query, key, value, config, sparse_key_blocks=3)
 
     compiled = torch.compile(run, fullgraph=True)
     with torch.no_grad():
@@ -434,11 +492,17 @@ def test_compiled_attention_reuses_ratio_profiles(forced: bool) -> None:
     class Model(torch.nn.Module):
         def __init__(self) -> None:
             super().__init__()
-            self.attention = SparsePiperAttention((0.5, 0.5))
+            self.sparse = SparsePiperConfig((0.5, 0.5))
 
         def forward(self, query, key, value, **force_blocks):
-            return self.attention(
-                query, key, value, sparse_key_blocks=3, scale=128**-0.5, **force_blocks
+            return sparse_piper_attention(
+                query,
+                key,
+                value,
+                self.sparse,
+                sparse_key_blocks=3,
+                scale=128**-0.5,
+                **force_blocks,
             )
 
     model = Model()
@@ -462,7 +526,7 @@ def test_compiled_attention_reuses_ratio_profiles(forced: bool) -> None:
     ratios = [index / 16 for index in range(1, 13)] + [1.0, 0.0625, 0.5]
     with torch.no_grad():
         for ratio in ratios:
-            model.attention = SparsePiperAttention((ratio, 1.0))
+            model.sparse = SparsePiperConfig((ratio, 1.0))
             torch.testing.assert_close(
                 compiled(*operands, **force_blocks),
                 model(*operands, **force_blocks),
@@ -470,6 +534,30 @@ def test_compiled_attention_reuses_ratio_profiles(forced: bool) -> None:
                 rtol=0,
             )
     assert len(captures) == 1
+
+    # Passing distinct SparsePiperConfig instances directly as function args also compiles once.
+    arg_captures = []
+
+    def capture_arg(graph, _inputs):
+        arg_captures.append(graph)
+        return graph.forward
+
+    torch._dynamo.reset()
+    compiled_fn = torch.compile(
+        sparse_piper_attention, backend=capture_arg, fullgraph=True, dynamic=True
+    )
+    with torch.no_grad():
+        for ratio in ratios:
+            cfg = SparsePiperConfig((ratio, 1.0))
+            torch.testing.assert_close(
+                compiled_fn(*operands, cfg, sparse_key_blocks=3, scale=128**-0.5, **force_blocks),
+                sparse_piper_attention(
+                    *operands, cfg, sparse_key_blocks=3, scale=128**-0.5, **force_blocks
+                ),
+                atol=0,
+                rtol=0,
+            )
+    assert len(arg_captures) == 1
 
 
 @pytest.mark.gpu
@@ -482,11 +570,17 @@ def test_automatic_cuda_graphs_do_not_replay_an_earlier_ratio_profile(forced: bo
     class Model(torch.nn.Module):
         def __init__(self) -> None:
             super().__init__()
-            self.attention = SparsePiperAttention((0.125, 0.25))
+            self.sparse = SparsePiperConfig((0.125, 0.25))
 
         def forward(self, query, key, value, **force_blocks):
-            return self.attention(
-                query, key, value, sparse_key_blocks=12, scale=128**-0.5, **force_blocks
+            return sparse_piper_attention(
+                query,
+                key,
+                value,
+                self.sparse,
+                sparse_key_blocks=12,
+                scale=128**-0.5,
+                **force_blocks,
             )
 
     model = Model().eval()
@@ -509,7 +603,7 @@ def test_automatic_cuda_graphs_do_not_replay_an_earlier_ratio_profile(forced: bo
     profiles = [(0.125, 0.25)] * 4 + [(0.75, 0.875)] * 3 + [(0.125, 0.25)] * 2
     with torch.no_grad():
         for profile in profiles:
-            model.attention = SparsePiperAttention(profile)
+            model.sparse = SparsePiperConfig(profile)
             torch.compiler.cudagraph_mark_step_begin()
             actual = compiled(*operands, **force_blocks).clone()
             torch.testing.assert_close(actual, model(*operands, **force_blocks), rtol=0, atol=0)
@@ -527,6 +621,8 @@ def test_native_restores_large_constant_value(head_dim: int, constant_value: flo
     query = torch.zeros((1, 128, 1, head_dim), dtype=torch.bfloat16, device="cuda")
     key = torch.zeros_like(query)
     value = torch.full_like(query, constant_value)
-    actual = SparsePiperAttention((1.0,))(query, key, value, sparse_key_blocks=2)
+    actual = sparse_piper_attention(
+        query, key, value, SparsePiperConfig((1.0,)), sparse_key_blocks=2
+    )
     assert torch.isfinite(actual).all()
     torch.testing.assert_close(actual, value, atol=0, rtol=0)

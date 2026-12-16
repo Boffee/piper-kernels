@@ -3,7 +3,7 @@
 import pytest
 import torch
 
-from piper_kernels.attention import SparsePiperAttention, sparse_piper_coarse_residual
+from piper_kernels.attention import SparsePiperConfig, sparse_piper_coarse_residual
 from piper_kernels.attention._sparse_piper.reference import (
     coarse_attention_residual,
     mean_pool_block_values,
@@ -329,7 +329,7 @@ def test_routing_rejects_invalid_routing_mode() -> None:
             coarse_scale=1.0,
         )
     with pytest.raises(ValueError, match="routing"):
-        SparsePiperAttention((0.5,), routing="invalid")
+        SparsePiperConfig((0.5,), routing="invalid")  # type: ignore[arg-type]
 
 
 @pytest.mark.gpu

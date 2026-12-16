@@ -15,9 +15,10 @@ from torch.nn import functional
 from torch.utils._python_dispatch import TorchDispatchMode
 
 from piper_kernels.attention import (
-    SparsePiperAttention,
+    SparsePiperConfig,
     piper_attention,
     projected_attention,
+    sparse_piper_attention,
     sparse_piper_coarse_residual,
 )
 from piper_kernels.ops import prepare_input
@@ -700,7 +701,7 @@ def test_validation_error_contracts_cpu() -> None:
     x = torch.randn(2, 8, 32)
     qw, kw, vw, ow, _, _, _, _ = _make_dense_weights(32, 4, 2, 8, 32, seed=71)
     cos, sin = make_rope(8, 8)
-    sparse = SparsePiperAttention([0.5] * 4)
+    sparse = SparsePiperConfig([0.5] * 4)
 
     with pytest.raises(ValueError, match="3-D"):
         projected_attention(x[0], qw, kw, vw, ow, head_dim=8, attention="sdpa")
@@ -716,7 +717,7 @@ def test_validation_error_contracts_cpu() -> None:
         projected_attention(
             x, qw, kw, vw, ow, head_dim=8, cos=cos[:, :3], sin=sin[:, :3], attention="sdpa"
         )
-    with pytest.raises(ValueError, match="SparsePiperAttention"):
+    with pytest.raises(ValueError, match="SparsePiperConfig"):
         projected_attention(x, qw, kw, vw, ow, head_dim=8, sparse_key_blocks=1, attention="sdpa")
     with pytest.raises(ValueError, match="non-causal full-range"):
         projected_attention(
@@ -728,7 +729,7 @@ def test_validation_error_contracts_cpu() -> None:
         )
     x_sp = torch.randn(1, 64, 128)
     qw_sp, kw_sp, vw_sp, ow_sp, _, _, _, _ = _make_dense_weights(128, 2, 1, 64, 128, seed=72)
-    sparse2 = SparsePiperAttention([0.5] * 2)
+    sparse2 = SparsePiperConfig([0.5] * 2)
     # GQA coarse_gate must match q_heads (2), not kv_heads (1).
     with pytest.raises(ValueError, match="coarse_gate must be a strided"):
         projected_attention(
@@ -768,7 +769,7 @@ def test_validation_error_contracts_cpu() -> None:
 def test_validation_attention_backend_contracts_cpu() -> None:
     x = torch.randn(2, 8, 32)
     qw, kw, vw, ow, _, _, _, _ = _make_dense_weights(32, 4, 2, 8, 32, seed=71)
-    sparse = SparsePiperAttention([0.5] * 4)
+    sparse = SparsePiperConfig([0.5] * 4)
 
     with pytest.raises(TypeError, match="attention must be a string"):
         projected_attention(x, qw, kw, vw, ow, head_dim=8, attention=None)  # type: ignore[arg-type]
@@ -811,7 +812,7 @@ def test_validation_quantized_autograd_and_mutation_safety_cpu() -> None:
     qw, kw, vw, ow, _, _, _, _ = _make_dense_weights(32, 4, 2, 8, 32, seed=71)
     x_sp = torch.randn(1, 64, 128)
     qw_sp, kw_sp, vw_sp, ow_sp, _, _, _, _ = _make_dense_weights(128, 2, 1, 64, 128, seed=72)
-    sparse2 = SparsePiperAttention([0.5] * 2)
+    sparse2 = SparsePiperConfig([0.5] * 2)
 
     # Unsupported quantized format -> TypeError
     class _UnsupportedQuantizedWeight(QuantizedWeight):
@@ -1260,7 +1261,7 @@ def test_gpu_convrot_int8_sparse_fast_path_parity(
     qn = torch.randn(head_dim, device="cuda", dtype=torch.bfloat16) * 0.1 + 1.0
     kn = torch.randn(head_dim, device="cuda", dtype=torch.bfloat16) * 0.1 + 1.0
     cos, sin = make_rope(s, head_dim, device="cuda")
-    sparse = SparsePiperAttention([0.5] * q_heads, routing=routing)  # type: ignore[arg-type]
+    sparse = SparsePiperConfig([0.5] * q_heads, routing=routing)  # type: ignore[arg-type]
     force_ids, force_counts = _make_force_blocks(s // 64, 4, device="cuda")
 
     cg_tensor: torch.Tensor | None = None
@@ -1388,7 +1389,7 @@ def test_gpu_convrot_int8_sparse_dispatches_fused_residual_add() -> None:
     qn = torch.randn(head_dim, device="cuda", dtype=torch.bfloat16) * 0.1 + 1.0
     kn = torch.randn(head_dim, device="cuda", dtype=torch.bfloat16) * 0.1 + 1.0
     cos, sin = make_rope(s, head_dim, device="cuda")
-    sparse = SparsePiperAttention([0.5, 0.5, 0.75, 0.75], routing="minmax")
+    sparse = SparsePiperConfig([0.5, 0.5, 0.75, 0.75], routing="minmax")
     block_lengths = torch.tensor([64, 60, 64, 58], dtype=torch.int32, device="cuda")
 
     def eager_sparse_block(
@@ -1415,7 +1416,7 @@ def test_gpu_convrot_int8_sparse_dispatches_fused_residual_add() -> None:
             k.float() * c[None, :, None, :]
             + torch.cat((-kb_half, ka), dim=-1) * sn[None, :, None, :]
         ).to(inp.dtype)
-        attn = sparse(q, k, v, sparse_key_blocks=4, block_lengths=bl)
+        attn = sparse_piper_attention(q, k, v, sparse, sparse_key_blocks=4, block_lengths=bl)
         cg = functional.linear(inp, cgw, cgb).view(b, s, 4, head_dim)
         coarse = sparse_piper_coarse_residual(
             q, k, v, cg, routing="minmax", coarse_scale=0.25, block_lengths=bl
@@ -1609,7 +1610,7 @@ def test_gpu_torch_compile_dynamic_dense_and_sparse() -> None:
     qw, kw, vw, ow = (_quantize_int8(w) for w in (qw_hp, kw_hp, vw_hp, ow_hp))
     qn = torch.randn(head_dim, device="cuda", dtype=torch.bfloat16) * 0.1 + 1.0
     kn = torch.randn(head_dim, device="cuda", dtype=torch.bfloat16) * 0.1 + 1.0
-    sparse = SparsePiperAttention([0.5] * 4, routing="minmax")
+    sparse = SparsePiperConfig([0.5] * 4, routing="minmax")
 
     @torch.compile(fullgraph=True, dynamic=True)
     def compiled_dense(inp: torch.Tensor, c: torch.Tensor, sn: torch.Tensor) -> torch.Tensor:
@@ -1713,7 +1714,7 @@ def test_gpu_convrot_int8_noncontiguous_residual_and_sparse_out_mutation_safety(
     qn = torch.ones(head_dim, device="cuda", dtype=torch.bfloat16)
     kn = torch.ones(head_dim, device="cuda", dtype=torch.bfloat16)
     cos, sin = make_rope(s, head_dim, device="cuda")
-    sparse = SparsePiperAttention([0.5] * 4, routing="minmax")
+    sparse = SparsePiperConfig([0.5] * 4, routing="minmax")
 
     # 1) Noncontiguous residual with out=None must work on both dense and sparse fused fast paths.
     backing = torch.randn(b, s * 2, dim, device="cuda", dtype=torch.bfloat16) * 0.3
@@ -1848,7 +1849,7 @@ def test_gpu_fp32_broadcast_gate_no_narrowing_and_general_sparse_head_slice_budg
     qw_d, kw_d, vw_d, ow_d, _, _, _, _ = _make_dense_weights(
         dim, 4, 4, head_dim, dim, device="cuda", dtype=torch.bfloat16, seed=437
     )
-    sparse = SparsePiperAttention([0.5, 0.5, 0.5, 0.5], routing="minmax")
+    sparse = SparsePiperConfig([0.5, 0.5, 0.5, 0.5], routing="minmax")
     cos_sp, sin_sp = make_rope(s_sp, head_dim, device="cuda")
     with torch.no_grad():
         unsliced = projected_attention(
@@ -2355,8 +2356,8 @@ def test_gpu_sparse_vsa_projected_attention_out_inductor_single_compile(
     qn = torch.randn(head_dim, device="cuda", dtype=torch.bfloat16) * 0.1 + 1.0
     kn = torch.randn(head_dim, device="cuda", dtype=torch.bfloat16) * 0.1 + 1.0
 
-    sparse_60 = SparsePiperAttention((0.6, 0.6), routing=routing)
-    sparse_100 = SparsePiperAttention((1.0, 1.0), routing=routing)
+    sparse_60 = SparsePiperConfig((0.6, 0.6), routing=routing)
+    sparse_100 = SparsePiperConfig((1.0, 1.0), routing=routing)
 
     backend_name = (
         "inductor"
@@ -2374,7 +2375,7 @@ def test_gpu_sparse_vsa_projected_attention_out_inductor_single_compile(
     @torch.compile(backend=counting_backend, fullgraph=True, dynamic=True)
     def run_compiled(
         inp: torch.Tensor,
-        sparse: SparsePiperAttention,
+        sparse: SparsePiperConfig,
         block_lengths: torch.Tensor,
         res_out: torch.Tensor,
     ) -> torch.Tensor:
@@ -2478,7 +2479,7 @@ def test_gpu_convrot_int8_sparse_gqa_output_op_and_dynamic_compile(
     kn = torch.randn(head_dim, device="cuda", dtype=torch.bfloat16) * 0.1 + 1.0
     sinks = torch.randn(q_heads, device="cuda", dtype=torch.float32) * 0.25
     ratios = (*(0.5 if idx % 2 == 0 else 0.75 for idx in range(q_heads - 1)), 1.0)
-    sparse = SparsePiperAttention(ratios, routing="minmax")
+    sparse = SparsePiperConfig(ratios, routing="minmax")
 
     # 1) Eager dispatch verification + parity against dense reference (non-residual output op)
     seq_eager = 192
@@ -2647,7 +2648,7 @@ def test_gpu_torch_compile_dynamic_auto_chunk_rows_varying_batch_and_seq(
     qw, kw, vw, ow = (_quantize_int8(w) for w in (qw_hp, kw_hp, vw_hp, ow_hp))
     qn = torch.ones(head_dim, device="cuda", dtype=torch.bfloat16)
     kn = torch.ones(head_dim, device="cuda", dtype=torch.bfloat16)
-    sparse = SparsePiperAttention([0.5] * 4, routing="minmax") if use_sparse else None
+    sparse = SparsePiperConfig([0.5] * 4, routing="minmax") if use_sparse else None
     compile_count = 0
     inductor = torch._dynamo.lookup_backend("inductor")
 

@@ -6,7 +6,11 @@ from _accelerators import forbid_triton_driver, sparse_piper_native_available
 from _triton_inspection import capture_triton_launch_metadata, capture_triton_launches
 from torch.utils._python_dispatch import TorchDispatchMode
 
-from piper_kernels.attention import SparsePiperAttention, sparse_piper_coarse_residual
+from piper_kernels.attention import (
+    SparsePiperConfig,
+    sparse_piper_attention,
+    sparse_piper_coarse_residual,
+)
 from piper_kernels.attention._sparse_piper import (
     _budget,
     _routing,
@@ -313,11 +317,12 @@ def test_public_forced_routes_and_dense_query_suffix(routing):
     )
     ids = torch.full((9, 1), 7, dtype=torch.int32, device=device)
     counts = torch.ones(9, dtype=torch.int32, device=device)
-    attention = SparsePiperAttention((0.25, 0.5), routing=routing)
-    result = attention(
+    config = SparsePiperConfig((0.25, 0.5), routing=routing)
+    result = sparse_piper_attention(
         q,
         q,
         v,
+        config,
         sparse_key_blocks=8,
         sparse_query_blocks=8,
         force_block_indices=ids,
@@ -336,7 +341,7 @@ def test_public_forced_routes_and_dense_query_suffix(routing):
 @_requires_native
 def test_changing_forced_data_reuses_one_compiled_graph():
     device = torch.device("cuda", 0)
-    attention = SparsePiperAttention((0.25,))
+    config = SparsePiperConfig((0.25,))
     q = torch.zeros(1, 8 * 64, 1, 64, device=device)
     v = (
         torch.arange(8, device=device)
@@ -353,15 +358,15 @@ def test_changing_forced_data_reuses_one_compiled_graph():
         graphs.append(gm)
         return gm.forward
 
-    compiled = torch.compile(attention, backend=backend, fullgraph=True)
+    compiled = torch.compile(sparse_piper_attention, backend=backend, fullgraph=True)
     for active, first, second in ((0, 7, 6), (1, 7, 6), (2, 7, 6), (1, 4, 3)):
         ids[:, 0], ids[:, 1] = first, second
         counts.fill_(active)
         actual = compiled(
-            q, q, v, sparse_key_blocks=8, force_block_indices=ids, force_block_counts=counts
+            q, q, v, config, sparse_key_blocks=8, force_block_indices=ids, force_block_counts=counts
         )
-        expected = attention(
-            q, q, v, sparse_key_blocks=8, force_block_indices=ids, force_block_counts=counts
+        expected = sparse_piper_attention(
+            q, q, v, config, sparse_key_blocks=8, force_block_indices=ids, force_block_counts=counts
         )
         torch.testing.assert_close(actual, expected, atol=0, rtol=0)
     assert len(graphs) == 1
@@ -381,10 +386,10 @@ def test_empty_forces_and_full_keep_match_baseline_with_gqa(routing, ratio):
     if ratio == 1:
         ids[:, 0] = 2
         counts.fill_(1)
-    attention = SparsePiperAttention((ratio, ratio), routing=routing)
-    expected = attention(q, k, v, sparse_key_blocks=3)
-    actual = attention(
-        q, k, v, sparse_key_blocks=3, force_block_indices=ids, force_block_counts=counts
+    config = SparsePiperConfig((ratio, ratio), routing=routing)
+    expected = sparse_piper_attention(q, k, v, config, sparse_key_blocks=3)
+    actual = sparse_piper_attention(
+        q, k, v, config, sparse_key_blocks=3, force_block_indices=ids, force_block_counts=counts
     )
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
@@ -428,13 +433,14 @@ def test_graph_replay_reads_mutated_forced_ids_and_counts():
     )
     ids = torch.tensor([[0, 31, 32]] * total_blocks, device=device, dtype=torch.int32)
     counts = torch.ones(total_blocks, device=device, dtype=torch.int32)
-    attention = SparsePiperAttention((3 / 65, 17 / 65), routing="mean")
+    config = SparsePiperConfig((3 / 65, 17 / 65), routing="mean")
 
     def run():
-        return attention(
+        return sparse_piper_attention(
             q,
             k,
             v,
+            config,
             sparse_key_blocks=num_key_blocks,
             sparse_query_blocks=4,
             scale=1e-4,
@@ -476,7 +482,7 @@ def test_full_keep_cpu_routing_skips_selection_and_emits_canonical_routes(routin
     torch.manual_seed(701)
     query = torch.randn(1, 2, 193, head_dim, dtype=torch.bfloat16)
     key = torch.randn(1, 2, 192, head_dim, dtype=torch.bfloat16)
-    full_keep = SparsePiperAttention((ratio, ratio), routing=routing)
+    full_keep = SparsePiperConfig((ratio, ratio), routing=routing)
     assert full_keep.resolve_head_keep_blocks(3) == (3, 3)
 
     layout = _resolve_layout((ratio, ratio), 3, query.device)
@@ -549,9 +555,15 @@ def test_full_keep_keeps_input_validation():
     with pytest.raises(ValueError, match="batch/head/feature"):
         _routing.packed_routes_from_sequences(query, query[:, :2], layout, contracts.MEAN_ROUTING)
     public_query = torch.randn(1, 64, 3, 128)
-    attention = SparsePiperAttention((1.0, 1.0, 1.0))
+    config = SparsePiperConfig((1.0, 1.0, 1.0))
     with pytest.raises(ValueError, match="matching batch/sequence/features"):
-        attention(public_query, public_query[:, :, :2], public_query[:, :, :2], sparse_key_blocks=1)
+        sparse_piper_attention(
+            public_query,
+            public_query[:, :, :2],
+            public_query[:, :, :2],
+            config,
+            sparse_key_blocks=1,
+        )
 
 
 @pytest.mark.gpu
@@ -568,11 +580,13 @@ def test_full_keep_attention_matches_score_selected_routes_and_skips_routing_ker
         torch.randn(1, sequence, 2, head_dim, device="cuda", dtype=torch.bfloat16) for _ in range(3)
     ]
     sparse_key_blocks = sequence // 64
-    expected = SparsePiperAttention((1.0, 0.5), routing=routing)(
-        *operands, sparse_key_blocks=sparse_key_blocks
+    expected = sparse_piper_attention(
+        *operands,
+        SparsePiperConfig((1.0, 0.5), routing=routing),
+        sparse_key_blocks=sparse_key_blocks,
     )
 
-    full_keep = SparsePiperAttention((ratio, ratio), routing=routing)
+    full_keep = SparsePiperConfig((ratio, ratio), routing=routing)
     with (
         capture_triton_launches() as launched,
         _ForbidRoutingOps(
@@ -580,7 +594,7 @@ def test_full_keep_attention_matches_score_selected_routes_and_skips_routing_ker
             forbidden_fp32_4d_dims=(head_dim, sparse_key_blocks),
         ),
     ):
-        actual = full_keep(*operands, sparse_key_blocks=sparse_key_blocks)
+        actual = sparse_piper_attention(*operands, full_keep, sparse_key_blocks=sparse_key_blocks)
 
     assert launched
     torch.testing.assert_close(actual[:, :, :1], expected[:, :, :1], atol=0, rtol=0)
@@ -598,11 +612,11 @@ def test_full_keep_attention_matches_score_selected_routes_and_skips_routing_ker
 def test_full_keep_attention_replays_cleanly_under_cuda_graph():
     torch.manual_seed(704)
     operands = [torch.randn(1, 193, 2, 128, device="cuda", dtype=torch.bfloat16) for _ in range(3)]
-    attention = SparsePiperAttention((1.0, 1.0), routing="minmax")
-    expected = attention(*operands, sparse_key_blocks=3).clone()
+    config = SparsePiperConfig((1.0, 1.0), routing="minmax")
+    expected = sparse_piper_attention(*operands, config, sparse_key_blocks=3).clone()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        actual = attention(*operands, sparse_key_blocks=3)
+        actual = sparse_piper_attention(*operands, config, sparse_key_blocks=3)
     actual.zero_()
     graph.replay()
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)

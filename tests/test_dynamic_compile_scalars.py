@@ -14,8 +14,9 @@ from _accelerators import (
 )
 
 from piper_kernels.attention import (
-    SparsePiperAttention,
+    SparsePiperConfig,
     piper_attention,
+    sparse_piper_attention,
     sparse_piper_coarse_residual,
 )
 from piper_kernels.ops import conv3d
@@ -248,13 +249,15 @@ def test_sparse_piper_attention_compiles_with_dynamic_scales(
     query = torch.randn(shape, device="cuda", dtype=torch.float16, generator=generator)
     key = torch.randn(shape, device="cuda", dtype=torch.float16, generator=generator)
     value = torch.randn(shape, device="cuda", dtype=torch.float16, generator=generator)
-    module = SparsePiperAttention((0.5, 1.0), routing=routing)
+    config = SparsePiperConfig((0.5, 1.0), routing=routing)
 
-    compiled = torch.compile(module, backend="eager", fullgraph=True, dynamic=True)
+    compiled = torch.compile(sparse_piper_attention, backend="eager", fullgraph=True, dynamic=True)
     outputs: list[torch.Tensor] = []
     for scale in (0.5, 0.25, 0.125):
-        expected = module(query, key, value, sparse_key_blocks=2, scale=scale)
-        actual = compiled(query, key, value, sparse_key_blocks=2, scale=scale)
+        expected = sparse_piper_attention(
+            query, key, value, config, sparse_key_blocks=2, scale=scale
+        )
+        actual = compiled(query, key, value, config, sparse_key_blocks=2, scale=scale)
         torch.testing.assert_close(actual, expected, atol=0, rtol=0)
         outputs.append(actual)
     assert not torch.equal(outputs[0], outputs[1])
@@ -265,11 +268,11 @@ def test_sparse_piper_attention_rejects_invalid_scales_eager_and_dynamic() -> No
     query = torch.empty(shape, device="meta", dtype=torch.float16)
     key = torch.empty(shape, device="meta", dtype=torch.float16)
     value = torch.empty(shape, device="meta", dtype=torch.float16)
-    module = SparsePiperAttention((0.5, 1.0), routing="minmax")
+    config = SparsePiperConfig((0.5, 1.0), routing="minmax")
 
     _assert_rejects_invalid_positive_scalars(
-        lambda fn, scale: fn(query, key, value, sparse_key_blocks=2, scale=scale),
-        module,
+        lambda fn, scale: fn(query, key, value, config, sparse_key_blocks=2, scale=scale),
+        sparse_piper_attention,
     )
 
 

@@ -12,7 +12,8 @@ from piper_kernels._input_activations import PreparedActivation
 from piper_kernels._residual import apply_optional_residual
 from piper_kernels.attention._piper import piper_attention
 from piper_kernels.attention._sparse_piper import (
-    SparsePiperAttention,
+    SparsePiperConfig,
+    sparse_piper_attention,
     sparse_piper_coarse_residual,
 )
 from piper_kernels.attention._sparse_piper.validation import slice_force_blocks_for_heads
@@ -252,12 +253,13 @@ def _run_general_single_slice(
     )
     v = v_proj.view(batch, seq_kv, kv_heads, plan.head_dim)
 
-    if sparse_spec.module is not None:
+    if sparse_spec.config is not None:
         assert sparse_spec.key_blocks is not None
-        attended = sparse_spec.module(
+        attended = sparse_piper_attention(
             q,
             k,
             v,
+            sparse_spec.config,
             sparse_key_blocks=sparse_spec.key_blocks,
             sparse_query_blocks=sparse_spec.query_blocks,
             scale=plan.eff_scale,
@@ -282,7 +284,7 @@ def _run_general_single_slice(
                 k,
                 v,
                 gate_tensor,
-                routing=sparse_spec.module.routing,
+                routing=sparse_spec.config.routing,
                 coarse_scale=sparse_spec.coarse_scale,
                 coarse_key_blocks=sparse_spec.coarse_key_blocks,
                 block_lengths=sparse_spec.block_lengths,
@@ -322,7 +324,7 @@ def _ratios_for_exact_budgets(
     budgets: tuple[int, ...],
     key_blocks: int,
 ) -> tuple[float, ...]:
-    """Build fixed-point ratios whose ``SparsePiperAttention`` rounding reproduces ``budgets``."""
+    """Build fixed-point ratios whose ``SparsePiperConfig`` rounding reproduces ``budgets``."""
     scale = 1_000_000
     units = [(b * scale + key_blocks - 1) // key_blocks for b in budgets]
     overshoot = sum(u * key_blocks - b * scale for u, b in zip(units, budgets, strict=True))
@@ -367,11 +369,11 @@ def run_general_projected_attention(
         kv_slice_heads = plan.kv_heads // slices
         q_slice_rows = q_slice_heads * plan.head_dim
         kv_slice_rows = kv_slice_heads * plan.head_dim
-        is_zero_sparse = sp.module is not None and sp.module._ratio_profile.is_zero
+        is_zero_sparse = sp.config is not None and sp.config._ratio_profile.is_zero
         global_budgets = (
             None
-            if sp.module is None or sp.key_blocks is None or is_zero_sparse
-            else sp.module.resolve_head_keep_blocks(sp.key_blocks, num_heads=plan.q_heads)
+            if sp.config is None or sp.key_blocks is None or is_zero_sparse
+            else sp.config.resolve_head_keep_blocks(sp.key_blocks, num_heads=plan.q_heads)
         )
         accum_dtype = torch.float32 if plan.dtype in ACTIVATION_DTYPES else plan.dtype
         accum: torch.Tensor | None = None
@@ -397,10 +399,10 @@ def run_general_projected_attention(
                 total_heads=plan.q_heads,
             )
             slice_sparse = SparseSpec(
-                module=(
+                config=(
                     None
-                    if sp.module is None
-                    else SparsePiperAttention(
+                    if sp.config is None
+                    else SparsePiperConfig(
                         0.0
                         if is_zero_sparse
                         else (
@@ -410,12 +412,12 @@ def run_general_projected_attention(
                             )
                             if global_budgets is not None
                             else (
-                                sp.module.head_keep_ratios[0]
-                                if sp.module._ratio_profile.is_scalar
-                                else sp.module.head_keep_ratios[h0:h1]
+                                sp.config.head_keep_ratios[0]
+                                if sp.config._ratio_profile.is_scalar
+                                else sp.config.head_keep_ratios[h0:h1]
                             )
                         ),
-                        routing=sp.module.routing,
+                        routing=sp.config.routing,
                     )
                 ),
                 key_blocks=sp.key_blocks,

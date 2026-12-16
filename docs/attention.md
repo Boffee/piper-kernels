@@ -3,7 +3,7 @@
 Piper's attention operators approximate attention through quantization. Choose the
 operator for your model's semantics, then check quality on representative inputs.
 All quantized attention compute operators (`piper_attention`,
-`SparsePiperAttention`, `freeze_trellis_kv_pages_`, and `trellis_attention_decode`)
+`sparse_piper_attention`, `freeze_trellis_kv_pages_`, and `trellis_attention_decode`)
 require **NVIDIA (`sm80`/`sm86`/`sm89`/`sm120`/`sm121`)** or **AMD RDNA4 (`gfx1200`/`gfx1201`)** on Linux or 64-bit
 Windows (see [supported accelerators](../README.md#supported-accelerators)) and raise
 `ValueError` on CPU or unsupported GPUs before mutating caller-owned storage (`meta` and
@@ -16,13 +16,13 @@ oracles, not runtime fallbacks).
 | `piper_attention` | Every query attends all keys, or causal / sliding-window attention (with optional `sinks`) is needed | `[batch, sequence, heads, features]` | FP16, BF16 |
 | `trellis_attention_decode` | Dense paged or 4-token micro-block sparse decoding against a `TrellisKVPagePool` (`2..6 bpw`, `D=128/256`, optional live tail & learned `sinks`) | Query `[batch, seq_q, q_heads, features]`; paged pool (`4`/`16`/`32`/`64` tok/page) + optional `[batch, tail_cap, kv_heads, features]` | FP16, BF16 |
 | `prepare_attention_qkv` | Fused single-launch pre-attention QK-Norm, full/partial split-half RoPE, and flat/paged KV-cache scatter (`2 <= D <= 1024`) | `[batch, seq_len, heads, head_dim]` (outer dims may be strided) | FP16, BF16, FP32 |
-| `SparsePiperAttention` | The model supplies a block layout and per-head sparse budgets (with optional `sinks`) | `[batch, sequence, heads, features]` | FP16, BF16, FP32 |
+| `sparse_piper_attention` | The model supplies a block layout and per-head sparse budgets via `SparsePiperConfig` (with optional `sinks`) | `[batch, sequence, heads, features]` | FP16, BF16, FP32 |
 
 Dense `piper_attention` requires head dimensions of 64, 128, or 256
-(`SparsePiperAttention` requires 64 or 128; `TrellisKVPagePool` supports 128 or 256); all require a contiguous final feature
+(`sparse_piper_attention` requires 64 or 128; `TrellisKVPagePool` supports 128 or 256); all require a contiguous final feature
 dimension (outer dimensions may be strided), matching operand devices, and are
 inference-only (use detached inputs or run under `torch.no_grad()` /
-`torch.inference_mode()`). `piper_attention` and `SparsePiperAttention` require matching
+`torch.inference_mode()`). `piper_attention` and `sparse_piper_attention` require matching
 Q/K/V dtypes and return the query shape and dtype (`piper_attention` also returns
 optional FP32 natural-log `lse` when `return_lse=True`), whereas
 `trellis_attention_decode` reads quantized `TrellisKVPagePool` buffers plus an optional
@@ -93,16 +93,16 @@ ratio per **query** head.
 
 ```python
 import torch
-from piper_kernels.attention import SparsePiperAttention
+from piper_kernels.attention import SparsePiperConfig, sparse_piper_attention
 
 device = "cuda"
 q = torch.randn(1, 193, 4, 64, device=device, dtype=torch.bfloat16)
 k = torch.randn(1, 193, 2, 64, device=device, dtype=torch.bfloat16)
 v = torch.randn_like(k)
-attention = SparsePiperAttention((0.5, 0.5, 1.0, 1.0), routing="minmax")
+config = SparsePiperConfig((0.5, 0.5, 1.0, 1.0), routing="minmax")
 
 with torch.inference_mode():
-    output = attention(q, k, v, sparse_key_blocks=2, sparse_query_blocks=2)
+    output = sparse_piper_attention(q, k, v, config, sparse_key_blocks=2, sparse_query_blocks=2)
 assert output.shape == q.shape
 ```
 
@@ -112,18 +112,19 @@ within the same softmax. Only the first 128 query rows are routed; later queries
 attend all keys densely. Omitting `sparse_query_blocks` routes every query block;
 zero makes every query dense.
 
-Keep ratios belong to immutable model configuration and may be either a per-query-head
-sequence/1-D tensor or a single scalar float broadcast across all query heads:
+Keep ratios belong to an immutable `SparsePiperConfig` and may be either a
+per-query-head sequence/1-D tensor or a single scalar float broadcast across all
+query heads:
 
 - **Score-picked ratios in `(0, 1]`:** physical budgets round to whole blocks across
   heads, with at least one retained block per head.
-  `attention.resolve_head_keep_blocks(sparse_key_blocks, num_heads=...)` returns the
+  `config.resolve_head_keep_blocks(sparse_key_blocks, num_heads=...)` returns the
   exact per-query-head budgets as a tuple of Python integers. Routes are recomputed from
   the current Q/K values on every call. The default `"minmax"` policy scores extrema
   summaries; `"mean"` scores block means. Even a full keep budget uses sparse Piper's
   per-`K64` tile centering and quantization (`K64 + V64`), which differs numerically from
   dense Piper's `V` quantization.
-- **Exact caller-supplied routes (`0.0`):** `SparsePiperAttention(0.0)` (or all-zero
+- **Exact caller-supplied routes (`0.0`):** `SparsePiperConfig(0.0)` (or all-zero
   per-head ratios) skips block summaries, score matmuls, and top-k selection completely
   and reads `force_block_indices` and `force_block_counts` directly in the attention
   kernel. Mixing `0.0` and positive ratios in one profile raises `ValueError`.
@@ -191,7 +192,7 @@ runnable on CPU and GPU): it derives
 mean/minmax block scores, mean-pools `V`, expands to token rows, and multiplies
 the supplied gate directly without applying an activation. It uses the same
 token-major `[batch, sequence, heads, features]` layout and GQA head relationship as
-`SparsePiperAttention` (`q_heads % kv_heads == 0` with matching K/V shapes), and
+`sparse_piper_attention` (`q_heads % kv_heads == 0` with matching K/V shapes), and
 `coarse_gate` must match `query`'s shape, dtype, and device. Pass `routing="mean"` or
 `"minmax"` and a finite positive `coarse_scale`; `coarse_key_blocks` defaults to all
 available blocks and supports compact tails and `block_lengths`. See
@@ -559,7 +560,7 @@ residual updates—behind one format-polymorphic call without FX graph pattern m
 
 ```python
 import torch
-from piper_kernels.attention import SparsePiperAttention, projected_attention
+from piper_kernels.attention import SparsePiperConfig, projected_attention
 from piper_kernels.ops import prepare_input
 
 # Dense or cross-attention with ConvRotInt8Tensor / ConvRotTrellisTensor / unquantized weights:
@@ -595,7 +596,7 @@ projected_attention(
     k_norm_weight=k_norm,
     cos=cos,
     sin=sin,
-    sparse=SparsePiperAttention(keep_ratios, routing="minmax"),
+    sparse=SparsePiperConfig(keep_ratios, routing="minmax"),
     sparse_key_blocks=num_key_blocks,
     block_lengths=block_lengths,
     coarse_gate_weight=coarse_gate_weight,
@@ -633,7 +634,7 @@ Key contracts:
   elementwise, `float16`/`bfloat16`/`float32`, plus `float64` with `attention="sdpa"`).
   `attn_gate` applies `attn_out * sigmoid(attn_gate)` in FP32 (or FP64) immediately before
   `o_proj` (after optional coarse residual), forwarding across dense `"piper"`, `"sdpa"`
-  (differentiable), `SparsePiperAttention`, and fused ConvRot INT8 dense/sparse fast paths
+  (differentiable), `sparse_piper_attention`, and fused ConvRot INT8 dense/sparse fast paths
   (including bounded `chunk_rows` windows and `head_slices > 1`, with zero extra
   intermediate activation buffers).
 - **Direct ConvRot INT8 fast paths:** Homogeneous `ConvRotInt8Tensor` blocks with per-head
@@ -648,13 +649,13 @@ Key contracts:
 
 ## Compilation
 
-Standalone attention (`piper_attention`, `SparsePiperAttention`) and
+Standalone attention (`piper_attention`, `sparse_piper_attention`) and
 `projected_attention` compile directly with `torch.compile(..., fullgraph=True)`
-without custom Inductor compiler options. Replacing `SparsePiperAttention` with
-another profile of the same head count and routing policy reuses compiled
-graphs. Because runtime profiles and multi-chunk fused attention disable
-automatic Inductor CUDA graph capture around those ops, use explicit CUDA graphs
-when a profile is fixed and recapture if it changes.
+without custom Inductor compiler options. Replacing a `SparsePiperConfig` with
+another of the same head count and routing policy reuses compiled graphs. Because
+runtime profiles and multi-chunk fused attention disable automatic Inductor CUDA
+graph capture around those ops, use explicit CUDA graphs when a profile is fixed
+and recapture if it changes.
 
 For in-place gated residual updates without full-size intermediate output
 buffers, pass `residual=hidden, residual_gate=..., residual_gate_indices=..., out=hidden`

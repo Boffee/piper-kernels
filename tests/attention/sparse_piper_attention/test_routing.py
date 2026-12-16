@@ -14,7 +14,11 @@ from _accelerators import (
 )
 from _triton_inspection import capture_triton_launches
 
-from piper_kernels.attention import SparsePiperAttention, sparse_piper_coarse_residual
+from piper_kernels.attention import (
+    SparsePiperConfig,
+    sparse_piper_attention,
+    sparse_piper_coarse_residual,
+)
 from piper_kernels.attention._sparse_piper import (
     _budget,
     _routing,
@@ -134,8 +138,14 @@ def test_mean_routing_uses_per_head_mean_dot_products() -> None:
         key[:, k_block * 64 : (k_block + 1) * 64, 1, :2] = torch.tensor(vec, device="cuda")
 
     value = _block_indexed_values(4, 2, 64, torch.bfloat16, device="cuda")
-    actual = SparsePiperAttention((1 / 3, 2 / 3), routing="mean")(
-        query, key, value, sparse_key_blocks=3, sparse_query_blocks=2, scale=1e-4
+    actual = sparse_piper_attention(
+        query,
+        key,
+        value,
+        SparsePiperConfig((1 / 3, 2 / 3), routing="mean"),
+        sparse_key_blocks=3,
+        sparse_query_blocks=2,
+        scale=1e-4,
     )
     # Head 0 keeps block {2} (+ dense block 3); head 1 keeps {1, 2} (+ dense block 3).
     q0 = actual[0, :64, :, 0].float().mean(0).cpu()
@@ -156,8 +166,14 @@ def test_exact_score_ties_prefer_lower_key_index(routing: Literal["mean", "minma
     key = torch.zeros_like(query)
     value = _block_indexed_values(5, 1, 64, torch.bfloat16, device="cuda")
 
-    actual = SparsePiperAttention((0.5,), routing=routing)(
-        query, key, value, sparse_key_blocks=4, sparse_query_blocks=2, scale=1e-4
+    actual = sparse_piper_attention(
+        query,
+        key,
+        value,
+        SparsePiperConfig((0.5,), routing=routing),
+        sparse_key_blocks=4,
+        sparse_query_blocks=2,
+        scale=1e-4,
     )
     # Keep 2 of 4 blocks on exact zero ties -> {0, 1} + dense block 4 -> average 5/3.
     expected = torch.full((2 * 64,), 5.0 / 3.0)
@@ -437,7 +453,7 @@ def test_native_packed_routes_match_the_portable_exact_policy(
     query = torch.randn((1, 5 * 64, 3, 128), dtype=torch.bfloat16, generator=generator)
     key = torch.randn((1, 5 * 64, 3, 128), dtype=torch.bfloat16, generator=generator)
     value = torch.randn_like(key)
-    attention = SparsePiperAttention((1 / 4, 3 / 4, 1.0), routing="minmax")
+    config = SparsePiperConfig((1 / 4, 3 / 4, 1.0), routing="minmax")
 
     expected = reference_sparse_piper_attention(
         query,
@@ -447,7 +463,9 @@ def test_native_packed_routes_match_the_portable_exact_policy(
         sparse_key_blocks=4,
         routing="minmax",
     )
-    actual = attention(query.cuda(), key.cuda(), value.cuda(), sparse_key_blocks=4)
+    actual = sparse_piper_attention(
+        query.cuda(), key.cuda(), value.cuda(), config, sparse_key_blocks=4
+    )
     torch.testing.assert_close(actual.cpu().float(), expected.float(), atol=0.05, rtol=0.02)
 
 
@@ -570,12 +588,12 @@ def test_native_ragged_routes_ignore_invalid_query_storage(
     query = query_storage[:, :seq]
     key = torch.randn((1, seq, 2, 128), dtype=torch.bfloat16, generator=generator, device="cuda")
     value = torch.randn_like(key)
-    attention = SparsePiperAttention((0.25, 0.75), routing="minmax")
+    config = SparsePiperConfig((0.25, 0.75), routing="minmax")
 
     query_storage[:, seq:] = 10_000
-    positive_out = attention(query, key, value, sparse_key_blocks=3)
+    positive_out = sparse_piper_attention(query, key, value, config, sparse_key_blocks=3)
     query_storage[:, seq:] = -10_000
-    negative_out = attention(query, key, value, sparse_key_blocks=3)
+    negative_out = sparse_piper_attention(query, key, value, config, sparse_key_blocks=3)
 
     assert torch.equal(positive_out, negative_out)
 

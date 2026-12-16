@@ -11,7 +11,7 @@ from __future__ import annotations
 import torch
 
 from piper_kernels._input_activations import PreparedActivation
-from piper_kernels.attention._sparse_piper import SparsePiperAttention
+from piper_kernels.attention._sparse_piper import SparsePiperConfig
 
 from .dispatch import dispatch_projected_attention
 from .validation import (
@@ -48,7 +48,7 @@ def projected_attention(  # noqa: PLR0913
     is_causal: bool = False,
     window_left: int | None = None,
     window_right: int | None = None,
-    sparse: SparsePiperAttention | None = None,
+    sparse: SparsePiperConfig | None = None,
     sparse_key_blocks: int | None = None,
     sparse_query_blocks: int | None = None,
     block_lengths: torch.Tensor | None = None,
@@ -94,7 +94,7 @@ def projected_attention(  # noqa: PLR0913
       weights with ``out=None``). Bypasses the fused ConvRot INT8 attention path and
       cannot be combined with ``sparse``.
 
-    Pass ``sparse=SparsePiperAttention(...)`` (with ``sparse_key_blocks``) for
+    Pass ``sparse=SparsePiperConfig(...)`` (with ``sparse_key_blocks``) for
     block-sparse DiT attention with optional coarse residual (``coarse_gate`` or
     fused ``coarse_gate_weight``); omit ``sparse`` for dense attention (self or
     cross-attention via ``kv_input``, with optional ``is_causal`` and sliding window).
@@ -109,7 +109,7 @@ def projected_attention(  # noqa: PLR0913
         input,
         WeightsSpec(q_weight, k_weight, v_weight, o_weight, q_bias, k_bias, v_bias, o_bias),
         SparseSpec(
-            module=sparse,
+            config=sparse,
             key_blocks=sparse_key_blocks,
             query_blocks=sparse_query_blocks,
             block_lengths=block_lengths,

@@ -11,7 +11,12 @@ from ._sparse_indexer import (
     sparse_indexer_topk,
     update_sparse_indexer_keys_,
 )
-from ._sparse_piper import SparsePiperAttention, SparseRouting, sparse_piper_coarse_residual
+from ._sparse_piper import (
+    SparsePiperConfig,
+    SparseRouting,
+    sparse_piper_attention,
+    sparse_piper_coarse_residual,
+)
 from ._trellis_kv import (
     TrellisKVPagePool,
     freeze_trellis_kv_pages_,
@@ -22,7 +27,7 @@ from ._trellis_kv import (
 __all__ = [
     "ProjectedAttentionBackend",
     "SparseIndexerKeyCache",
-    "SparsePiperAttention",
+    "SparsePiperConfig",
     "SparseRouting",
     "TrellisKVPagePool",
     "freeze_trellis_kv_pages_",
@@ -32,6 +37,7 @@ __all__ = [
     "projected_attention",
     "sparse_indexer_storage_specs",
     "sparse_indexer_topk",
+    "sparse_piper_attention",
     "sparse_piper_coarse_residual",
     "trellis_attention_decode",
     "trellis_kv_storage_specs",

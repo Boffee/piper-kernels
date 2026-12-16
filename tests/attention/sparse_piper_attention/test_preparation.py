@@ -5,7 +5,7 @@ import torch
 from _accelerators import rdna4_available, sparse_piper_native_available
 from _triton_inspection import capture_triton_launch_metadata, capture_triton_launches
 
-from piper_kernels.attention import SparsePiperAttention
+from piper_kernels.attention import SparsePiperConfig, sparse_piper_attention
 from piper_kernels.attention._kernels._grid import select_block_grid
 from piper_kernels.attention._kernels.qk_quantization.int8.sage import dispatch as qk_quantization
 from piper_kernels.attention._sparse_piper import contracts, dispatch
@@ -152,11 +152,11 @@ def test_public_fused_preparation_runs_and_matches_graph(head_dim, padded):
         torch.tensor([64, 17, 1, 64] * 8, device="cuda", dtype=torch.int32) if padded else None
     )
     # Mix per-head budgets and route a small prefix before a long dense suffix.
-    attention = SparsePiperAttention((0.25, 0.5, 1.0, 0.25))
+    config = SparsePiperConfig((0.25, 0.5, 1.0, 0.25))
     options = {"sparse_key_blocks": 4, "block_lengths": lengths, "sparse_query_blocks": 16}
 
     with capture_triton_launches() as launched:
-        fused = attention(query, key, value, **options)
+        fused = sparse_piper_attention(query, key, value, config, **options)
 
     expected_query_kernel = (
         "piper_prepare_query_amd_kernel"
@@ -168,11 +168,11 @@ def test_public_fused_preparation_runs_and_matches_graph(head_dim, padded):
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
-        attention(query, key, value, **options)
+        sparse_piper_attention(query, key, value, config, **options)
     torch.cuda.current_stream().wait_stream(stream)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        captured = attention(query, key, value, **options)
+        captured = sparse_piper_attention(query, key, value, config, **options)
     graph.replay()
     torch.testing.assert_close(captured, fused, atol=0, rtol=0)
 

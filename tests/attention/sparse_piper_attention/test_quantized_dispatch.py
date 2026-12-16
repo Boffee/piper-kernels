@@ -5,7 +5,7 @@ import torch
 from _accelerators import sparse_piper_native_available
 from lib.sparse_piper import reference_value_storage
 
-from piper_kernels.attention import SparsePiperAttention
+from piper_kernels.attention import SparsePiperConfig, sparse_piper_attention
 from piper_kernels.attention._kernels.sparse_piper.layout import (
     QUERY_SCALE_ROWS,
     TILE_ROWS,
@@ -177,7 +177,7 @@ def test_ragged_quantized_path_matches_materialized_dispatch(
     key = torch.randn(shape, dtype=torch.bfloat16, device="cuda", generator=generator)
     value = torch.randn(shape, dtype=torch.bfloat16, device="cuda", generator=generator)
     ratios = (0.5, 1.0)
-    attention = SparsePiperAttention(ratios)
+    config = SparsePiperConfig(ratios)
     sparse_key_blocks = sequence_length // 64
     query_head_major = query.transpose(1, 2)
     key_head_major = key.transpose(1, 2)
@@ -209,7 +209,7 @@ def test_ragged_quantized_path_matches_materialized_dispatch(
         ops.value,
         ops.value_scale_multiplier,
         ops.value_mean,
-        attention._ratio_profile,
+        config._ratio_profile,
         sparse_key_blocks,
         sequence_length,
         contracts.MINMAX_ROUTING,
@@ -230,10 +230,11 @@ def test_ragged_quantized_path_matches_materialized_dispatch(
         else {}
     )
     with torch.no_grad():
-        expected = attention(
+        expected = sparse_piper_attention(
             query,
             key,
             value,
+            config,
             sparse_key_blocks=sparse_key_blocks,
             **force_blocks,
         )
@@ -324,7 +325,7 @@ def test_quantized_coarse_residual_matches_fp32_composition(
         ops.value,
         ops.value_scale_multiplier,
         ops.value_mean,
-        SparsePiperAttention((0.5, 1.0))._ratio_profile,
+        SparsePiperConfig((0.5, 1.0))._ratio_profile,
         sparse_key_blocks,
         shape[1],
         routing_mode,
@@ -404,7 +405,7 @@ def test_query_block_ranges_match_full_launch_and_preserve_guards(
         ops.value,
         ops.value_scale_multiplier,
         ops.value_mean,
-        SparsePiperAttention((0.5, 1.0))._ratio_profile,
+        SparsePiperConfig((0.5, 1.0))._ratio_profile,
         sparse_key_blocks,
         sequence_length,
         contracts.MINMAX_ROUTING,
@@ -539,7 +540,7 @@ def _block_length_case(routing_mode: int, head_dim: int):
         ops.value,
         ops.value_scale_multiplier,
         ops.value_mean,
-        SparsePiperAttention((1.0, 1.0))._ratio_profile,
+        SparsePiperConfig((1.0, 1.0))._ratio_profile,
         sparse_key_blocks,
         storage_sequence_length,
         routing_mode,
@@ -691,7 +692,7 @@ def test_mean_pool_summaries_feed_the_common_quantized_attention() -> None:
     key_head_major = key.transpose(1, 2)
     value_head_major = value.transpose(1, 2)
     sparse_key_blocks = 2
-    attention = SparsePiperAttention((0.5, 1.0), routing="mean")
+    config = SparsePiperConfig((0.5, 1.0), routing="mean")
     backend = dispatch.require_attention_backend(query_head_major)
     ops = backend.prepare(
         query_head_major,
@@ -715,17 +716,18 @@ def test_mean_pool_summaries_feed_the_common_quantized_attention() -> None:
         ops.value,
         ops.value_scale_multiplier,
         ops.value_mean,
-        attention._ratio_profile,
+        config._ratio_profile,
         sparse_key_blocks,
         shape[1],
         contracts.MEAN_ROUTING,
     )
 
     with torch.no_grad():
-        expected = attention(
+        expected = sparse_piper_attention(
             query,
             key,
             value,
+            config,
             sparse_key_blocks=sparse_key_blocks,
         )
         actual = _run_quantized_sparse_piper_attention(*arguments)
@@ -865,7 +867,7 @@ def test_tile_centered_kv_token_sharding_invariance() -> None:
         shard0,
     )
 
-    profile = SparsePiperAttention((1e-6,) * heads)._ratio_profile
+    profile = SparsePiperConfig((1e-6,) * heads)._ratio_profile
     full_output = _run_quantized_sparse_piper_attention(
         full.query,
         full.query_scale,

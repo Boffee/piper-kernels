@@ -14,7 +14,7 @@ from _accelerators import (
 from _oracles import make_rope
 from _triton_inspection import capture_triton_launches
 
-from piper_kernels.attention import SparsePiperAttention, projected_attention
+from piper_kernels.attention import SparsePiperConfig, projected_attention
 from piper_kernels.weights import ConvRotInt8Tensor
 
 _REQUIRES_NATIVE_DENSE = pytest.mark.skipif(
@@ -35,7 +35,7 @@ def test_attn_gate_validation_meta_autograd_and_aliasing() -> None:
     # 1) Meta tracing for dense piper and sparse with scalar & elementwise gates.
     xm = torch.empty(2, 64, 128, device="meta", dtype=torch.bfloat16)
     wm = torch.empty(128, 128, device="meta", dtype=torch.bfloat16)
-    sp = SparsePiperAttention((0.5, 1.0))
+    sp = SparsePiperConfig((0.5, 1.0))
     for last_dim in (1, 64):
         for gate_dtype in (torch.float16, torch.bfloat16, torch.float32):
             gm = torch.empty(2, 64, 2, last_dim, device="meta", dtype=gate_dtype)
@@ -637,7 +637,7 @@ def test_gpu_projected_attention_convrot_int8_sparse_attn_gate(
     q_norm = torch.ones(head_dim, device="cuda", dtype=torch.bfloat16)
     k_norm = torch.ones(head_dim, device="cuda", dtype=torch.bfloat16)
     cos, sin = make_rope(seq, head_dim, device=x.device, dtype=x.dtype)
-    sp = SparsePiperAttention((0.5, 0.5, 1.0, 1.0), routing="minmax")
+    sp = SparsePiperConfig((0.5, 0.5, 1.0, 1.0), routing="minmax")
     sinks = torch.tensor([1.0, 15.0, -math.inf, 0.5], device="cuda", dtype=torch.float32)
     attn_gate = (
         torch.randn(batch, seq, heads, gate_last_dim, device="cuda", dtype=torch.float32) * 2.5

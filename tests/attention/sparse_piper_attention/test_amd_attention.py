@@ -5,7 +5,7 @@ import torch
 from _accelerators import rdna4_available
 from lib.sparse_piper import reference_prepared_query, reference_value_storage
 
-from piper_kernels.attention import SparsePiperAttention
+from piper_kernels.attention import SparsePiperConfig
 from piper_kernels.attention._kernels.sparse_piper.layout import ValueFormat
 from piper_kernels.attention._sparse_piper import contracts, dispatch
 from piper_kernels.attention._sparse_piper.reference import (
@@ -362,7 +362,7 @@ def test_amd_prepare_operands_edge_shapes_summaries_and_attention(
         ops_sum.value,
         ops_sum.value_scale_multiplier,
         ops_sum.value_mean,
-        SparsePiperAttention(keep_ratios)._ratio_profile,
+        SparsePiperConfig(keep_ratios)._ratio_profile,
         sparse_key_blocks,
         sequence,
         contracts.MINMAX_ROUTING,

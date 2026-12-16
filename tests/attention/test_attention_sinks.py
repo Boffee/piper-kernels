@@ -16,10 +16,11 @@ from _oracles import make_rope
 from _triton_inspection import capture_triton_launches
 
 from piper_kernels.attention import (
-    SparsePiperAttention,
+    SparsePiperConfig,
     merge_attention_lse,
     piper_attention,
     projected_attention,
+    sparse_piper_attention,
 )
 from piper_kernels.attention._piper.reference import reference_piper_attention
 from piper_kernels.attention._sparse_piper.reference import (
@@ -184,31 +185,34 @@ def test_sinks_validation_and_meta_contracts() -> None:
     with pytest.raises(RuntimeError, match="inference-only"):
         piper_attention(q_cpu, q_cpu, q_cpu, sinks=s_grad)
 
-    # 2) SparsePiperAttention meta tracing + validation.
-    sp = SparsePiperAttention((0.5, 0.5, 1.0, 1.0))
+    # 2) sparse_piper_attention meta tracing + validation.
+    sp = SparsePiperConfig((0.5, 0.5, 1.0, 1.0))
     sq_m = torch.empty(1, 128, 4, 64, device="meta", dtype=torch.bfloat16)
     sk_m = torch.empty(1, 128, 2, 64, device="meta", dtype=torch.bfloat16)
-    out_sp = sp(
+    out_sp = sparse_piper_attention(
         sq_m,
         sk_m,
         sk_m,
+        sp,
         sparse_key_blocks=1,
         sinks=torch.empty((4,), device="meta", dtype=torch.float32),
     )
     assert out_sp.shape == sq_m.shape
     with pytest.raises(ValueError, match="sinks must have shape"):
-        sp(
+        sparse_piper_attention(
             sq_m,
             sk_m,
             sk_m,
+            sp,
             sparse_key_blocks=1,
             sinks=torch.empty(1, 128, 4, device="meta", dtype=torch.float32),
         )
     with pytest.raises(ValueError, match="sinks must use float16, bfloat16, float32"):
-        sp(
+        sparse_piper_attention(
             sq_m,
             sk_m,
             sk_m,
+            sp,
             sparse_key_blocks=1,
             sinks=torch.empty(4, device="meta", dtype=torch.float64),
         )
@@ -601,7 +605,7 @@ def test_gpu_sparse_piper_attention_sinks_parity_and_compile(
     q = torch.randn(batch, seq, hq, head_dim, device="cuda", dtype=torch.bfloat16) * 0.4
     k = torch.randn(batch, seq, hkv, head_dim, device="cuda", dtype=torch.bfloat16) * 0.4
     v = torch.randn(batch, seq, hkv, head_dim, device="cuda", dtype=torch.bfloat16) * 0.4
-    sp = SparsePiperAttention((0.5, 0.5, 1.0, 1.0), routing="minmax")
+    sp = SparsePiperConfig((0.5, 0.5, 1.0, 1.0), routing="minmax")
 
     sinks = torch.tensor(
         [1.5, 0.0, 25.0, 0.0, -math.inf, 0.0, 1000.0, 0.0],
@@ -610,7 +614,9 @@ def test_gpu_sparse_piper_attention_sinks_parity_and_compile(
     )[::2]
 
     with torch.inference_mode():
-        actual = sp(q, k, v, sparse_key_blocks=2, sparse_query_blocks=2, sinks=sinks)
+        actual = sparse_piper_attention(
+            q, k, v, sp, sparse_key_blocks=2, sparse_query_blocks=2, sinks=sinks
+        )
         expected = reference_sparse_piper_attention(
             q,
             k,
@@ -624,7 +630,7 @@ def test_gpu_sparse_piper_attention_sinks_parity_and_compile(
     torch.testing.assert_close(actual, expected, atol=4e-2, rtol=4e-2)
     assert torch.all(actual[:, :, 3] == 0.0)
     with torch.inference_mode():
-        no_sink = sp(q, k, v, sparse_key_blocks=2, sparse_query_blocks=2)
+        no_sink = sparse_piper_attention(q, k, v, sp, sparse_key_blocks=2, sparse_query_blocks=2)
     torch.testing.assert_close(actual[:, :, 2], no_sink[:, :, 2], atol=1e-2, rtol=1e-2)
 
     # Padded block_lengths + torch.compile(fullgraph=True, dynamic=True).
@@ -641,7 +647,9 @@ def test_gpu_sparse_piper_attention_sinks_parity_and_compile(
         bl: torch.Tensor,
         st: torch.Tensor,
     ) -> torch.Tensor:
-        return sp(qt, kt, vt, sparse_key_blocks=2, block_lengths=bl, sinks=st)
+        return sparse_piper_attention(
+            qt, kt, vt, sp, sparse_key_blocks=2, block_lengths=bl, sinks=st
+        )
 
     compiled = torch.compile(_sp_fn, fullgraph=True, dynamic=True)
     with torch.inference_mode():
@@ -843,7 +851,7 @@ def test_gpu_projected_attention_convrot_int8_sparse_sinks(
     q_norm = torch.ones(head_dim, device="cuda", dtype=torch.bfloat16)
     k_norm = torch.ones(head_dim, device="cuda", dtype=torch.bfloat16)
     cos, sin = make_rope(seq, head_dim, device=x.device, dtype=x.dtype)
-    sp = SparsePiperAttention((0.5, 0.5, 1.0, 1.0), routing="minmax")
+    sp = SparsePiperConfig((0.5, 0.5, 1.0, 1.0), routing="minmax")
     # Include one dominant head (+1000) so coarse residual remains clearly visible!
     sinks = torch.tensor(
         [1000.0, 0.0, 2.5, 0.0, -math.inf, 0.0, -1.5, 0.0], device="cuda", dtype=torch.float32

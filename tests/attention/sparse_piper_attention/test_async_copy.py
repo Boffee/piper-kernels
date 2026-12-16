@@ -8,7 +8,7 @@ import torch
 from _accelerators import sm8x_available
 from _triton_inspection import capture_triton_launch_metadata
 
-from piper_kernels.attention import SparsePiperAttention
+from piper_kernels.attention import SparsePiperConfig, sparse_piper_attention
 from piper_kernels.attention._kernels.sparse_piper.layout import ValueFormat
 from piper_kernels.attention._sparse_piper import contracts, dispatch
 
@@ -58,7 +58,7 @@ def _prepare(
         block_lengths=block_lengths,
         sparse_query_blocks=sparse_query_blocks,
     )
-    attention = SparsePiperAttention(ratios)
+    attention = SparsePiperConfig(ratios)
     if not skip_dense_routing and attention.resolve_head_keep_blocks(blocks) == (blocks,) * heads:
         query_blocks = (sequence + 63) // 64
         routes = torch.empty(
@@ -378,7 +378,7 @@ def test_query_ranges_local_storage_and_graph_replay(skip_dense_routing):
 )
 def test_sm8x_sequence_lengths_share_specialization(head_dim, ratios, sequences):
     """Varying sequence lengths within the same alignment regime share one SM8x kernel."""
-    attention = SparsePiperAttention(ratios)
+    attention = SparsePiperConfig(ratios)
     generator = torch.Generator(device="cuda").manual_seed(head_dim + sequences[0])
 
     def make_inputs(length: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -390,8 +390,12 @@ def test_sm8x_sequence_lengths_share_specialization(head_dim, ratios, sequences)
         )
 
     with capture_triton_launch_metadata() as records, torch.no_grad():
-        attention(*make_inputs(sequences[0]), sparse_key_blocks=sequences[0] // 64)
-        attention(*make_inputs(sequences[1]), sparse_key_blocks=sequences[1] // 64)
+        sparse_piper_attention(
+            *make_inputs(sequences[0]), attention, sparse_key_blocks=sequences[0] // 64
+        )
+        sparse_piper_attention(
+            *make_inputs(sequences[1]), attention, sparse_key_blocks=sequences[1] // 64
+        )
         torch.cuda.synchronize()
 
     launched = [

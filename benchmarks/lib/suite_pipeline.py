@@ -17,7 +17,12 @@ from torch._inductor.custom_graph_pass import CustomInferenceAwareGraphPass
 from torch.nn import functional as F  # noqa: N812
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.attention import SparsePiperAttention, piper_attention, projected_attention
+from piper_kernels.attention import (
+    SparsePiperConfig,
+    piper_attention,
+    projected_attention,
+    sparse_piper_attention,
+)
 
 from .cases import PipelineCase
 from .inputs import normal_tensor, sample_indices
@@ -101,7 +106,7 @@ class Pipeline(torch.nn.Module):
         self.sparse = (
             None
             if case.keep_ratio is None
-            else SparsePiperAttention((case.keep_ratio,) * case.heads, routing="minmax")
+            else SparsePiperConfig((case.keep_ratio,) * case.heads, routing="minmax")
         )
 
     def _norm_rope(
@@ -132,10 +137,11 @@ class Pipeline(torch.nn.Module):
         if self.sparse is None:
             attended = piper_attention(q, k, v)
         else:
-            attended = self.sparse(
+            attended = sparse_piper_attention(
                 q,
                 k,
                 v,
+                self.sparse,
                 sparse_key_blocks=sequence // 64,
             )
         return self.output(attended.reshape(batch, sequence, self.heads * self.head_dim))
