@@ -1,11 +1,11 @@
 """NVIDIA SM80+ direct-MMA Gluon helpers for dense Piper Attention (D=64/128/256).
 
 Bank-conflict-free SMEM layouts: 64B swizzle for V and D=64 K; 128B swizzle for
-D=128/256 K; 1 KB per-stage metadata holding per-token ``key_scale``,
-``multiplier``, and exact ``log2(value_scale)``.
+D=128/256 K; 512 B per-stage metadata holding per-token ``key_scale`` and
+``multiplier`` loaded asynchronously via ``cp.async.cg``.
 """
 
-# Gluon JIT helpers use inline-PTX signatures and untyped Gluon tensor locals.
+# Gluon device helpers use inline-PTX signatures and untyped Gluon tensor locals.
 # pyright: reportArgumentType=false, reportAssignmentType=false, reportAttributeAccessIssue=false
 # pyright: reportCallIssue=false, reportGeneralTypeIssues=false, reportIndexIssue=false
 # pyright: reportOperatorIssue=false
@@ -31,27 +31,25 @@ from piper_kernels.attention._kernels.piper._nvidia.isa import (
     sched_barrier,
     shfl_bfly_f32,
     sts_u32,
-    sts_u32_if,
     tid_i32,
     warp_sync,
 )
 from piper_kernels.attention._kernels.piper.kernels import (
     advance_tile_max,
     advance_tile_max_safe,
+    conservative_value_log_scale_bound,
     fold_attention_sink_log2,
     max_propagate_nan,
 )
 
-# Per-stage metadata SMEM offsets (bytes) within a 1024-byte metadata slot.
+# Per-stage metadata SMEM offsets (bytes) within a 512-byte metadata slot.
 META_KS_OFF = gl.constexpr(0)
 META_MULT_OFF = gl.constexpr(256)
-META_LOG_OFF = gl.constexpr(512)
-META_STAGE_BYTES = gl.constexpr(1024)
+META_STAGE_BYTES = gl.constexpr(512)
 ID_SHARED = gl.constexpr(gl.SwizzledSharedLayout(1, 1, 1, [0]))
 
 _GL_LN2 = gl.constexpr(math.log(2.0))
-_GL_INV_255 = gl.constexpr(1.0 / 255.0)
-_GL_LOG2_SCALE_EPSILON = gl.constexpr(math.log2(1e-7))
+_GL_MIN_MULT = gl.constexpr(255.0 * 1e-7)
 
 
 @gluon.jit
@@ -146,20 +144,9 @@ def _max2(a, b, safe_softmax: gl.constexpr):
 
 
 @gluon.jit
-def stage_tile_meta(meta_addr, key_scale_base, multiplier_base, tile_tok_base, key_length, tid):
-    """Load 64 per-token K scales, V multipliers, and exact log2(V scales) into SMEM."""
-    active = tid < 64
-    lane64 = tid & 63
-    tok = tile_tok_base + lane64.to(gl.int64)
-    in_len = active & (tok < key_length)
-    ks = gl.load(key_scale_base + tok, mask=in_len, other=0.0)
-    mult = gl.load(multiplier_base + tok, mask=in_len, other=0.0)
-    raw_vs = mult * _GL_INV_255
-    lg = gl.where(raw_vs > 0.0, gl.log2(raw_vs), _GL_LOG2_SCALE_EPSILON)
-    byte_off = lane64 * 4
-    sts_u32_if(meta_addr + byte_off + META_KS_OFF, ks.to(gl.uint32, bitcast=True), active)
-    sts_u32_if(meta_addr + byte_off + META_MULT_OFF, mult.to(gl.uint32, bitcast=True), active)
-    sts_u32_if(meta_addr + byte_off + META_LOG_OFF, lg.to(gl.uint32, bitcast=True), active)
+def _log2_v_scale(mult):
+    """Conservative upper bound on ``log2(mult / 255)`` via IEEE-754 bit math (zero SFU)."""
+    return conservative_value_log_scale_bound(gl.maximum(mult, _GL_MIN_MULT))
 
 
 @gluon.jit
@@ -346,17 +333,19 @@ def _scale_mask_subtile(
     tile_k,
     is_boundary,
     sub: gl.constexpr,
+    boundary_mode: gl.constexpr,
     has_left: gl.constexpr,
     safe_softmax: gl.constexpr,
+    fused_q_scale: gl.constexpr,
 ):
-    """Scale, mask, and shift-reduce one 32-token QK subtile."""
+    """Scale, optionally mask, and shift-reduce one 32-token QK subtile."""
     neg_inf: gl.constexpr = -float("inf")
-    rel_lo0 = (k_lo0 - tile_k) if has_left else k_lo0
-    rel_hi0 = k_hi0 - tile_k
-    rel_lo1 = (k_lo1 - tile_k) if has_left else k_lo1
-    rel_hi1 = k_hi1 - tile_k
+    rel_lo0 = (k_lo0 - tile_k) if (boundary_mode != "none" and has_left) else k_lo0
+    rel_hi0 = (k_hi0 - tile_k) if boundary_mode != "none" else k_hi0
+    rel_lo1 = (k_lo1 - tile_k) if (boundary_mode != "none" and has_left) else k_lo1
+    rel_hi1 = (k_hi1 - tile_k) if boundary_mode != "none" else k_hi1
     ks_rd = meta_addr + (META_KS_OFF + sub * 128) + tid4 * 8
-    lg_rd = meta_addr + (META_LOG_OFF + sub * 128) + tid4 * 8
+    mult_rd = meta_addr + (META_MULT_OFF + sub * 128) + tid4 * 8
     q_s0, q_s1 = q_scales
 
     scores = ()
@@ -365,30 +354,51 @@ def _scale_mask_subtile(
     for sg in gl.static_range(4):
         qk = qks[sg]
         ks_e, ks_o = lds_v2_f32(ks_rd, sg * 32)
-        lg_e, lg_o = lds_v2_f32(lg_rd, sg * 32)
-        s0 = (qk[0].to(gl.float32) * q_s0) * ks_e
-        s1 = (qk[1].to(gl.float32) * q_s0) * ks_o
-        s2 = (qk[2].to(gl.float32) * q_s1) * ks_e
-        s3 = (qk[3].to(gl.float32) * q_s1) * ks_o
-        tok_e = sub * 32 + sg * 8
-        tok_o = tok_e + 1
-        if has_left:
-            s0 = gl.where((~is_boundary) | ((tok_e >= rel_lo0) & (tok_e <= rel_hi0)), s0, neg_inf)
-            s1 = gl.where((~is_boundary) | ((tok_o >= rel_lo0) & (tok_o <= rel_hi0)), s1, neg_inf)
-            s2 = gl.where((~is_boundary) | ((tok_e >= rel_lo1) & (tok_e <= rel_hi1)), s2, neg_inf)
-            s3 = gl.where((~is_boundary) | ((tok_o >= rel_lo1) & (tok_o <= rel_hi1)), s3, neg_inf)
+        m_e, m_o = lds_v2_f32(mult_rd, sg * 32)
+        lg_e, lg_o = _log2_v_scale(m_e), _log2_v_scale(m_o)
+        if fused_q_scale:
+            s0 = qk[0].to(gl.float32) * ks_e
+            s1 = qk[1].to(gl.float32) * ks_o
+            s2 = qk[2].to(gl.float32) * ks_e
+            s3 = qk[3].to(gl.float32) * ks_o
+            sh0 = gl.fma(s0, q_s0, lg_e)
+            sh1 = gl.fma(s1, q_s0, lg_o)
+            sh2 = gl.fma(s2, q_s1, lg_e)
+            sh3 = gl.fma(s3, q_s1, lg_o)
         else:
-            s0 = gl.where((~is_boundary) | (tok_e <= rel_hi0), s0, neg_inf)
-            s1 = gl.where((~is_boundary) | (tok_o <= rel_hi0), s1, neg_inf)
-            s2 = gl.where((~is_boundary) | (tok_e <= rel_hi1), s2, neg_inf)
-            s3 = gl.where((~is_boundary) | (tok_o <= rel_hi1), s3, neg_inf)
-        if safe_softmax:
-            sh0 = gl.where(s0 != neg_inf, s0 + lg_e, neg_inf)
-            sh1 = gl.where(s1 != neg_inf, s1 + lg_o, neg_inf)
-            sh2 = gl.where(s2 != neg_inf, s2 + lg_e, neg_inf)
-            sh3 = gl.where(s3 != neg_inf, s3 + lg_o, neg_inf)
-        else:
-            sh0, sh1, sh2, sh3 = s0 + lg_e, s1 + lg_o, s2 + lg_e, s3 + lg_o
+            s0 = (qk[0].to(gl.float32) * q_s0) * ks_e
+            s1 = (qk[1].to(gl.float32) * q_s0) * ks_o
+            s2 = (qk[2].to(gl.float32) * q_s1) * ks_e
+            s3 = (qk[3].to(gl.float32) * q_s1) * ks_o
+            if boundary_mode != "none":
+                tok_e = sub * 32 + sg * 8
+                tok_o = tok_e + 1
+                if has_left:
+                    in0 = (tok_e >= rel_lo0) & (tok_e <= rel_hi0)
+                    in1 = (tok_o >= rel_lo0) & (tok_o <= rel_hi0)
+                    in2 = (tok_e >= rel_lo1) & (tok_e <= rel_hi1)
+                    in3 = (tok_o >= rel_lo1) & (tok_o <= rel_hi1)
+                else:
+                    in0 = tok_e <= rel_hi0
+                    in1 = tok_o <= rel_hi0
+                    in2 = tok_e <= rel_hi1
+                    in3 = tok_o <= rel_hi1
+                if boundary_mode == "dynamic":
+                    in0 = (~is_boundary) | in0
+                    in1 = (~is_boundary) | in1
+                    in2 = (~is_boundary) | in2
+                    in3 = (~is_boundary) | in3
+                s0 = gl.where(in0, s0, neg_inf)
+                s1 = gl.where(in1, s1, neg_inf)
+                s2 = gl.where(in2, s2, neg_inf)
+                s3 = gl.where(in3, s3, neg_inf)
+            if safe_softmax:
+                sh0 = gl.where(s0 != neg_inf, s0 + lg_e, neg_inf)
+                sh1 = gl.where(s1 != neg_inf, s1 + lg_o, neg_inf)
+                sh2 = gl.where(s2 != neg_inf, s2 + lg_e, neg_inf)
+                sh3 = gl.where(s3 != neg_inf, s3 + lg_o, neg_inf)
+            else:
+                sh0, sh1, sh2, sh3 = s0 + lg_e, s1 + lg_o, s2 + lg_e, s3 + lg_o
         scores += ((s0, s1, s2, s3),)
         m0s += (_max2(sh0, sh1, safe_softmax),)
         m1s += (_max2(sh2, sh3, safe_softmax),)
@@ -402,14 +412,22 @@ def _scale_mask_subtile(
 
 
 @gluon.jit
-def _exp_pack_4(scores4, neg_m, has_block, mults4, logs4, safe_softmax: gl.constexpr):
+def _exp_pack_4(
+    scores4,
+    q_s,
+    neg_m,
+    has_block,
+    mults4,
+    safe_softmax: gl.constexpr,
+    fused_q_scale: gl.constexpr,
+):
     """Exponentiate 4 scores, accumulate row sum, and pack UINT8 probabilities."""
     neg_inf: gl.constexpr = -float("inf")
     ps = ()
     for i in gl.static_range(4):
-        e = scores4[i] + neg_m
+        e = gl.fma(scores4[i], q_s, neg_m) if fused_q_scale else (scores4[i] + neg_m)
         if safe_softmax:
-            cap = gl.minimum(-logs4[i], 100.0)
+            cap = gl.minimum(-_log2_v_scale(mults4[i]), 100.0)
             e = gl.where(has_block, gl.where(e > cap, cap, e), neg_inf)
         ps += (gl.exp2(e),)
     s_sum = (ps[0] + ps[1]) + (ps[2] + ps[3])
@@ -422,6 +440,7 @@ def _exp_pack_4(scores4, neg_m, has_block, mults4, logs4, safe_softmax: gl.const
 @gluon.jit
 def _pack_subtile_32tok(
     scores,
+    q_scales,
     neg_m0,
     neg_m1,
     has_b0,
@@ -432,10 +451,11 @@ def _pack_subtile_32tok(
     quad_src,
     sub: gl.constexpr,
     safe_softmax: gl.constexpr,
+    fused_q_scale: gl.constexpr,
 ):
     """Pack one 32-token subtile of probabilities into linear-order ``m16n8k32`` A-operands."""
+    q_s0, q_s1 = q_scales
     mult_rd = meta_addr + (META_MULT_OFF + sub * 128) + tid4 * 8
-    lg_rd = meta_addr + (META_LOG_OFF + sub * 128) + tid4 * 8
     ps_out = ()
     sum0s = ()
     sum1s = ()
@@ -443,19 +463,25 @@ def _pack_subtile_32tok(
         ma_e, ma_o = lds_v2_f32(mult_rd, h * 64)
         mb_e, mb_o = lds_v2_f32(mult_rd, h * 64 + 32)
         mults = (ma_e, ma_o, mb_e, mb_o)
-        if safe_softmax:
-            la_e, la_o = lds_v2_f32(lg_rd, h * 64)
-            lb_e, lb_o = lds_v2_f32(lg_rd, h * 64 + 32)
-            logs = (la_e, la_o, lb_e, lb_o)
-        else:
-            logs = mults
         sa = scores[2 * h]
         sb = scores[2 * h + 1]
         pa, s0 = _exp_pack_4(
-            (sa[0], sa[1], sb[0], sb[1]), neg_m0, has_b0, mults, logs, safe_softmax
+            (sa[0], sa[1], sb[0], sb[1]),
+            q_s0,
+            neg_m0,
+            has_b0,
+            mults,
+            safe_softmax,
+            fused_q_scale,
         )
         pb, s1 = _exp_pack_4(
-            (sa[2], sa[3], sb[2], sb[3]), neg_m1, has_b1, mults, logs, safe_softmax
+            (sa[2], sa[3], sb[2], sb[3]),
+            q_s1,
+            neg_m1,
+            has_b1,
+            mults,
+            safe_softmax,
+            fused_q_scale,
         )
         ps_out += (
             _swizzle_p_u8x4_linear(pa, sel_p, quad_src),
@@ -488,47 +514,31 @@ def _pv_kpair_32ch(
     cur_w1,
     zero_i32,
     kp: gl.constexpr,
-    compact_regs: gl.constexpr,
 ):
     """Run 64-token UINT8xINT8 PV for 32 output channels and fuse in-place into 16 FP32 accs."""
     p_a0, p_a1, p_a2, p_a3, p_b0, p_b1, p_b2, p_b3 = p_frags
     base: gl.constexpr = kp * 2048
     out = ()
-    if compact_regs:
-        for n8 in gl.static_range(4):
-            va, vb, vc, vd = ldmatrix_x4_shared(v_ldm, base + n8 * 512)
-            pv = mma_m16n8k32_u8s8(
-                p_a0, p_a1, p_a2, p_a3, va, vb, zero_i32, zero_i32, zero_i32, zero_i32
-            )
-            pv = mma_m16n8k32_u8s8(p_b0, p_b1, p_b2, p_b3, vc, vd, *pv)
-            na0, na1, na2, na3 = acc4_update_inplace(
-                acc_kp[n8 * 4 + 0], acc_kp[n8 * 4 + 1], acc_kp[n8 * 4 + 2], acc_kp[n8 * 4 + 3],
-                *pv, old_w0, old_w1, cur_w0, cur_w1,
-            )  # fmt: skip
-            sched_barrier()
-            out += (na0, na1, na2, na3)
-    else:
-        for pair in gl.static_range(2):
-            va0, va1, vb0, vb1 = ldmatrix_x4_shared(v_ldm, base + pair * 1024)
-            vc0, vc1, vd0, vd1 = ldmatrix_x4_shared(v_ldm, base + pair * 1024 + 512)
-            pv0 = mma_m16n8k32_u8s8(
-                p_a0, p_a1, p_a2, p_a3, va0, va1, zero_i32, zero_i32, zero_i32, zero_i32
-            )
-            pv1 = mma_m16n8k32_u8s8(
-                p_a0, p_a1, p_a2, p_a3, vc0, vc1, zero_i32, zero_i32, zero_i32, zero_i32
-            )
-            pv0 = mma_m16n8k32_u8s8(p_b0, p_b1, p_b2, p_b3, vb0, vb1, *pv0)
-            pv1 = mma_m16n8k32_u8s8(p_b0, p_b1, p_b2, p_b3, vd0, vd1, *pv1)
-            na0, na1, na2, na3 = acc4_update_inplace(
-                acc_kp[pair * 8 + 0], acc_kp[pair * 8 + 1], acc_kp[pair * 8 + 2],
-                acc_kp[pair * 8 + 3], *pv0, old_w0, old_w1, cur_w0, cur_w1,
-            )  # fmt: skip
-            nb0, nb1, nb2, nb3 = acc4_update_inplace(
-                acc_kp[pair * 8 + 4], acc_kp[pair * 8 + 5], acc_kp[pair * 8 + 6],
-                acc_kp[pair * 8 + 7], *pv1, old_w0, old_w1, cur_w0, cur_w1,
-            )  # fmt: skip
-            sched_barrier()
-            out += (na0, na1, na2, na3, nb0, nb1, nb2, nb3)
+    for pair in gl.static_range(2):
+        va0, va1, vb0, vb1 = ldmatrix_x4_shared(v_ldm, base + pair * 1024)
+        vc0, vc1, vd0, vd1 = ldmatrix_x4_shared(v_ldm, base + pair * 1024 + 512)
+        pv0 = mma_m16n8k32_u8s8(
+            p_a0, p_a1, p_a2, p_a3, va0, va1, zero_i32, zero_i32, zero_i32, zero_i32
+        )
+        pv1 = mma_m16n8k32_u8s8(
+            p_a0, p_a1, p_a2, p_a3, vc0, vc1, zero_i32, zero_i32, zero_i32, zero_i32
+        )
+        pv0 = mma_m16n8k32_u8s8(p_b0, p_b1, p_b2, p_b3, vb0, vb1, *pv0)
+        pv1 = mma_m16n8k32_u8s8(p_b0, p_b1, p_b2, p_b3, vd0, vd1, *pv1)
+        na0, na1, na2, na3 = acc4_update_inplace(
+            acc_kp[pair * 8 + 0], acc_kp[pair * 8 + 1], acc_kp[pair * 8 + 2],
+            acc_kp[pair * 8 + 3], *pv0, old_w0, old_w1, cur_w0, cur_w1,
+        )  # fmt: skip
+        nb0, nb1, nb2, nb3 = acc4_update_inplace(
+            acc_kp[pair * 8 + 4], acc_kp[pair * 8 + 5], acc_kp[pair * 8 + 6],
+            acc_kp[pair * 8 + 7], *pv1, old_w0, old_w1, cur_w0, cur_w1,
+        )  # fmt: skip
+        out += (na0, na1, na2, na3, nb0, nb1, nb2, nb3)
     return out
 
 
@@ -556,25 +566,27 @@ def run_dense_tile_step(
     sm_state,
     accs,
     head_dim: gl.constexpr,
+    boundary_mode: gl.constexpr,
     has_left: gl.constexpr,
     safe_softmax: gl.constexpr,
 ):
     """Run QK MMA, shifted-scale online softmax + UINT8 packing, and in-place PV for 1 K64 tile."""
-    chain_pv: gl.constexpr = head_dim >= 128
-    compact_pv: gl.constexpr = head_dim == 256
+    fused_q_scale: gl.constexpr = (boundary_mode == "none") and (not safe_softmax)
+    chain_all: gl.constexpr = head_dim == 256
+    chain_mid: gl.constexpr = head_dim == 128
     run_max0, run_max1, run_bias0, run_bias1, denom0, denom1, cdenom0, cdenom1 = sm_state
     tile_k = tile * 64
 
     qks0 = _qk_subtile_32tok(q_frags, q_ldm_addr, k_base, k_off0, zero_i32, 0, head_dim)
     sc0, m_a0, m_a1 = _scale_mask_subtile(
         qks0, q_scales, meta_addr, tid4, k_lo0, k_hi0, k_lo1, k_hi1, tile_k, is_boundary,
-        0, has_left, safe_softmax,
+        0, boundary_mode, has_left, safe_softmax, fused_q_scale,
     )  # fmt: skip
     sched_barrier()
     qks1 = _qk_subtile_32tok(q_frags, q_ldm_addr, k_base, k_off0, zero_i32, 1, head_dim)
     sc1, m_b0, m_b1 = _scale_mask_subtile(
         qks1, q_scales, meta_addr, tid4, k_lo0, k_hi0, k_lo1, k_hi1, tile_k, is_boundary,
-        1, has_left, safe_softmax,
+        1, boundary_mode, has_left, safe_softmax, fused_q_scale,
     )  # fmt: skip
     sched_barrier()
 
@@ -609,12 +621,14 @@ def run_dense_tile_step(
     sel_p = gl.where((tid4 & 1) == 0, 0x5410, 0x3276).to(gl.uint32)
     quad_src = ((tid4 & 1) << 1) | (tid4 >> 1)
     pa0, pa1, pa2, pa3, sum0a, sum1a = _pack_subtile_32tok(
-        sc0, neg_m0, neg_m1, has_b0, has_b1, meta_addr, tid4, sel_p, quad_src, 0, safe_softmax
-    )
+        sc0, q_scales, neg_m0, neg_m1, has_b0, has_b1, meta_addr, tid4, sel_p, quad_src,
+        0, safe_softmax, fused_q_scale,
+    )  # fmt: skip
     sched_barrier()
     pb0, pb1, pb2, pb3, sum0b, sum1b = _pack_subtile_32tok(
-        sc1, neg_m0, neg_m1, has_b0, has_b1, meta_addr, tid4, sel_p, quad_src, 1, safe_softmax
-    )
+        sc1, q_scales, neg_m0, neg_m1, has_b0, has_b1, meta_addr, tid4, sel_p, quad_src,
+        1, safe_softmax, fused_q_scale,
+    )  # fmt: skip
 
     tot0 = quad_sum_f32(sum0a + sum0b)
     tot1 = quad_sum_f32(sum1a + sum1b)
@@ -628,15 +642,19 @@ def run_dense_tile_step(
 
     p_frags = (pa0, pa1, pa2, pa3, pb0, pb1, pb2, pb3)
     softmax_done = denom0.to(gl.int32, bitcast=True) ^ denom1.to(gl.int32, bitcast=True)
-    pv_addr = ((v_base + v_off) ^ (softmax_done & zero_mask)) if chain_pv else (v_base + v_off)
+    pv_addr = (
+        ((v_base + v_off) ^ (softmax_done & zero_mask))
+        if (chain_all or chain_mid)
+        else (v_base + v_off)
+    )
     n_kp: gl.constexpr = head_dim // 32
     new_accs = ()
     for kp in gl.static_range(n_kp):
         acc_kp = _pv_kpair_32ch(
-            accs[kp], p_frags, pv_addr, old_w0, old_w1, cur_w0, cur_w1, zero_i32, kp, compact_pv
+            accs[kp], p_frags, pv_addr, old_w0, old_w1, cur_w0, cur_w1, zero_i32, kp
         )
         new_accs += (acc_kp,)
-        if chain_pv and (kp + 1 < n_kp):
+        if (chain_all and (kp + 1 < n_kp)) or (chain_mid and (kp == 1)):
             pv_addr = _chain_pv_addr(pv_addr, acc_kp, zero_mask)
 
     new_sm = (next_max0, next_max1, next_bias0, next_bias1, denom0, denom1, cdenom0, cdenom1)
@@ -696,7 +714,7 @@ def compute_window_bounds(
     first_tile = gl.zeros((), dtype=gl.int32)
     tile_count = gl.cdiv(key_length, 64).to(gl.int32)
     boundary_lo = gl.zeros((), dtype=gl.int32)
-    boundary_hi = tile_count
+    boundary_hi = (key_length // 64).to(gl.int32)
     key_len_i64 = key_length.to(gl.int64)
     lane_tok = tid4 * 2
     k_lo0 = zero_i32 - lane_tok

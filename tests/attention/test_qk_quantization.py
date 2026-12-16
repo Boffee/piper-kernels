@@ -68,7 +68,7 @@ def test_quantize_query_key_rejects_unsupported_head_widths() -> None:
         quantize_query_key(empty, empty, granularity="per_token")
 
 
-@pytest.mark.parametrize("granularity", ["per_token", "per_thread", "per_warp"])
+@pytest.mark.parametrize("granularity", ["per_token", "per_warp"])
 def test_quantize_query_key_centers_and_smooths_before_quantization(
     granularity: str,
 ) -> None:
@@ -105,10 +105,10 @@ def test_quantize_query_key_rejects_unknown_granularity() -> None:
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.usefixtures("large_device_memory")
-@pytest.mark.parametrize("grouped", [False, True])
+@pytest.mark.parametrize("granularity", ["per_token", "per_warp"])
 @pytest.mark.parametrize("strided_axis", [0, 1, 2], ids=["batch", "head", "sequence"])
 def test_query_key_quantization_preserves_offsets_above_int32(
-    grouped: bool, strided_axis: int
+    granularity: str, strided_axis: int
 ) -> None:
     """Small logical tensors exercise addresses beyond 2**31 elements."""
     if torch.cuda.mem_get_info()[0] < 7 * 2**30:
@@ -123,14 +123,20 @@ def test_query_key_quantization_preserves_offsets_above_int32(
     value.copy_(compact)
 
     expected_query, expected_query_scale = triton_qk_quantization.prepare_query(
-        compact, 128**-0.5, grouped=grouped
+        compact,
+        128**-0.5,
+        granularity=granularity,  # type: ignore[arg-type]
     )
-    query, query_scale = triton_qk_quantization.prepare_query(value, 128**-0.5, grouped=grouped)
+    query, query_scale = triton_qk_quantization.prepare_query(
+        value,
+        128**-0.5,
+        granularity=granularity,  # type: ignore[arg-type]
+    )
     torch.testing.assert_close(query, expected_query, atol=0, rtol=0)
     torch.testing.assert_close(query_scale, expected_query_scale, atol=0, rtol=0)
 
 
-@pytest.mark.parametrize("granularity", ["per_thread", "per_warp"])
+@pytest.mark.parametrize("granularity", ["per_token", "per_warp"])
 def test_quantize_tile_centered_query_key_masks_block_lengths(granularity: str) -> None:
     torch.manual_seed(79)
     query = torch.randn(2, 2, 128, 64, dtype=torch.bfloat16)

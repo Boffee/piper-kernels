@@ -69,7 +69,6 @@ class AmdBackend:
         return PiperAttentionPlan(
             accel_backend="hip",
             block_m=64,
-            qk_granularity="per_token",
             supports_quantized_query=True,
             execution_plan=None,
             output_ctas_per_sm=0,

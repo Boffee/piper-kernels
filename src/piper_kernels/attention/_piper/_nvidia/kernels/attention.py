@@ -1,14 +1,15 @@
-"""Pure NVIDIA SM80+/SM12x multi-stage ``cp.async`` direct-MMA dense Piper Attention kernel.
+"""Pure NVIDIA SM80+/SM12x double-buffered ``cp.async`` direct-MMA dense Piper Attention kernel.
 
 Architecture and codegen behavior:
 - Works uniformly across Ampere (SM80/SM86), Ada (SM89), and Blackwell (SM120/SM121)
-  for ``head_dim in {64, 128, 256}``, ``block_m in {64, 128}`` (4 or 8 warps), and
-  configurable ``n_stages in {2, 3}`` within the 99 KB shared-memory budget.
-- Issues unpredicated 16B ``cp.async.cg`` copies for K64-padded INT8 K and explicit
-  5-D tile-packed ``[D, 64]`` INT8 V with bank-conflict-free 64B/128B XOR swizzles,
-  overlapping global loads against Tensor Core QK (``s8.s8``) and PV (``u8.s8``) MMAs.
-- Stores unified per-token ``key_scale``, ``multiplier``, and exact ``log2(value_scale)``
-  in a compact 1 KB metadata slot per pipeline stage.
+  for ``head_dim in {64, 128, 256}`` and ``block_m in {64, 128}`` (4 or 8 warps) within
+  the 99 KiB shared-memory budget (including ``D=256, block_m=128`` at 97 KiB).
+- Issues 16B ``cp.async.cg`` copies for K64-padded INT8 K, explicit 5-D tile-packed
+  ``[D, 64]`` INT8 V (64B/128B XOR swizzles), and 512 B per-stage FP32 metadata
+  (``key_scale`` and ``multiplier``), overlapping global loads against Tensor Core QK
+  (``s8.s8``) and PV (``u8.s8``) MMAs with zero synchronous metadata stalls.
+- Peels interior tiles for ``window_mode in {"none", "causal"}`` with fused ``q_scale``
+  FFMA softmax and zero boundary masks on interior tiles.
 """
 
 # Gluon JIT kernels use inline-PTX signatures and untyped Gluon tensor locals.
@@ -26,6 +27,8 @@ from piper_kernels.attention._kernels.piper._nvidia.isa import shared_address
 from ...kernels import TILES_PER_CHUNK
 from ._tile_helpers import (
     ID_SHARED,
+    META_KS_OFF,
+    META_MULT_OFF,
     META_STAGE_BYTES,
     compute_chunk_k_bias,
     compute_window_bounds,
@@ -33,7 +36,6 @@ from ._tile_helpers import (
     kv_ldm_offsets,
     load_q_tile,
     run_dense_tile_step,
-    stage_tile_meta,
     store_epilogue,
 )
 
@@ -47,6 +49,18 @@ def _cp_async_cg_16(smem_addr, gmem_ptr):
         "cp.async.cg.shared.global [$0], [$1], 16;",
         ("r", "l"),
         [smem_addr, gmem_ptr],
+        (),
+        is_pure=False,
+    )
+
+
+@gluon.jit
+def _cp_async_cg_16_if(smem_addr, gmem_ptr, pred):
+    """Issue a predicated 16-byte L2-cached asynchronous global->shared copy."""
+    gl.inline_asm(
+        "{ .reg .pred p; setp.ne.b32 p, $2, 0; @p cp.async.cg.shared.global [$0], [$1], 16; }",
+        ("r", "l", "r"),
+        [smem_addr, gmem_ptr, pred.to(gl.int32)],
         (),
         is_pure=False,
     )
@@ -76,21 +90,18 @@ def _cp_async_kv_tile(
     v_slot_addr,
     meta_slot_addr,
     tile,
-    key_length,
     tid,
     zero_mask,
     threads: gl.constexpr,
     head_dim: gl.constexpr,
 ):
-    """Issue unpredicated 16B ``cp.async.cg`` for K/V and stage per-token metadata."""
+    """Issue 16B ``cp.async.cg`` for K, tile-packed V, and per-token K/V scale metadata."""
     # Anchor tid to tile so LLVM LICM cannot hoist swizzled copy offsets across QK/Softmax/PV.
     tid_c = tid ^ (tile & zero_mask)
     kv_tok_base = kv_batch_head * key_storage.to(gl.int64)
     tile64 = tile.to(gl.int64)
     k_tile_ptr = key_ptr + (kv_tok_base + tile64 * 64) * head_dim
     v_tile_ptr = value_ptr + (kv_tok_base + tile64 * 64) * head_dim
-    key_scale_base = key_scale_ptr + kv_tok_base
-    multiplier_base = multiplier_ptr + kv_tok_base
 
     # K copy: 64B swizzle for D=64, 128B swizzle for D=128 and each half of D=256.
     if head_dim == 64:
@@ -123,7 +134,80 @@ def _cp_async_kv_tile(
             v_tile_ptr + (idx * 16).to(gl.int64),
         )
 
-    stage_tile_meta(meta_slot_addr, key_scale_base, multiplier_base, tile64 * 64, key_length, tid_c)
+    # Async copy 64 FP32 key_scales (lanes 0..15) and 64 FP32 multipliers (lanes 16..31).
+    lane32 = tid_c & 31
+    is_mult = lane32 >= 16
+    vec_idx = lane32 & 15
+    tok_base = kv_tok_base + tile64 * 64 + (vec_idx * 4).to(gl.int64)
+    g_meta = gl.where(is_mult, multiplier_ptr + tok_base, key_scale_ptr + tok_base)
+    s_meta = meta_slot_addr + gl.where(is_mult, META_MULT_OFF, META_KS_OFF) + vec_idx * 16
+    _cp_async_cg_16_if(s_meta, g_meta, tid_c < 32)
+
+
+@gluon.jit
+def _step_double_buffered_tile(
+    key_ptr,
+    value_ptr,
+    key_scale_ptr,
+    multiplier_ptr,
+    kv_batch_head,
+    key_storage,
+    kv_addr,
+    meta_base,
+    q_frags,
+    q_ldm_addr,
+    q_scales,
+    k_off0,
+    v_off,
+    k_bias0,
+    k_bias1,
+    tile,
+    tile_count,
+    tid,
+    tid4,
+    zero_i32,
+    zero_mask,
+    k_lo0,
+    k_hi0,
+    k_lo1,
+    k_hi1,
+    is_boundary,
+    sm_state,
+    accs,
+    threads: gl.constexpr,
+    head_dim: gl.constexpr,
+    boundary_mode: gl.constexpr,
+    has_left: gl.constexpr,
+    safe_softmax: gl.constexpr,
+):
+    """Prefetch tile+1 into alternate SMEM slot, wait for tile, and execute QK/Softmax/PV."""
+    tile_bytes: gl.constexpr = 64 * head_dim
+    stage_bytes: gl.constexpr = 2 * tile_bytes
+    cur_slot = tile & 1
+    pf_tile = tile + 1
+    if pf_tile < tile_count:
+        pf_slot = cur_slot ^ 1
+        k_pf = kv_addr + pf_slot * stage_bytes
+        _cp_async_kv_tile(
+            key_ptr, value_ptr, key_scale_ptr, multiplier_ptr,
+            kv_batch_head, key_storage,
+            k_pf, k_pf + tile_bytes, meta_base + pf_slot * META_STAGE_BYTES,
+            pf_tile, tid, zero_mask, threads, head_dim,
+        )  # fmt: skip
+    _cp_async_commit()
+    _cp_async_wait(1)
+    gl.barrier()
+
+    cur_kv = kv_addr + cur_slot * stage_bytes
+    meta_addr = meta_base + cur_slot * META_STAGE_BYTES
+    sm_state, accs = run_dense_tile_step(
+        q_frags, q_ldm_addr, q_scales, cur_kv, cur_kv + tile_bytes,
+        k_off0, v_off, meta_addr, k_bias0, k_bias1, tile, tid4, zero_i32, zero_mask,
+        k_lo0, k_hi0, k_lo1, k_hi1, is_boundary, sm_state, accs,
+        head_dim, boundary_mode, has_left, safe_softmax,
+    )  # fmt: skip
+    gl.barrier()
+    return sm_state, accs
 
 
 @gluon.jit(
@@ -172,7 +256,6 @@ def piper_attention_nvidia_kernel(
     head_dim: gl.constexpr,
     window_mode: gl.constexpr,
     block_m: gl.constexpr,
-    n_stages: gl.constexpr,
     aligned_output: gl.constexpr,
     lse_ptr=None,
     stride_lb=0,
@@ -185,15 +268,15 @@ def piper_attention_nvidia_kernel(
     stride_s=0,
     has_sink: gl.constexpr = False,
 ):
-    """Fused direct-MMA UINT8-P/INT8-V online attention with multi-stage ``cp.async``."""
+    """Fused direct-MMA UINT8-P/INT8-V online attention with 2-stage ``cp.async``."""
     is_causal_mode: gl.constexpr = window_mode == "causal"
     is_windowed_mode: gl.constexpr = window_mode == "windowed"
     safe_softmax: gl.constexpr = store_lse or is_windowed_mode
+    peel_boundary: gl.constexpr = not safe_softmax
     n_warps: gl.constexpr = block_m // 16
     threads: gl.constexpr = n_warps * 32
     tile_bytes: gl.constexpr = 64 * head_dim
     stage_bytes: gl.constexpr = 2 * tile_bytes
-    alloc_stages: gl.constexpr = 2 if n_stages == 2 else 4
 
     query_block = (
         (gl.num_programs(0) - 1 - gl.program_id(0)) if is_causal_mode else gl.program_id(0)
@@ -215,11 +298,9 @@ def piper_attention_nvidia_kernel(
     zero_f32 = gl.zeros([threads], gl.float32, layout)
     neg_inf = gl.full([threads], -float("inf"), gl.float32, layout)
 
-    # Power-of-2 shared memory buffers: KV stages (K + V contiguous per stage), metadata, Q SMEM.
-    kv_smem = gl.allocate_shared_memory(gl.uint32, [alloc_stages * (stage_bytes // 4)], ID_SHARED)
-    meta_smem = gl.allocate_shared_memory(
-        gl.uint32, [alloc_stages * (META_STAGE_BYTES // 4)], ID_SHARED
-    )
+    # Double-buffered power-of-2 shared memory: KV stages, 512B metadata slots, Q SMEM for D=256.
+    kv_smem = gl.allocate_shared_memory(gl.uint32, [2 * (stage_bytes // 4)], ID_SHARED)
+    meta_smem = gl.allocate_shared_memory(gl.uint32, [2 * (META_STAGE_BYTES // 4)], ID_SHARED)
     aux_smem = gl.allocate_shared_memory(
         gl.uint32, [n_warps * 1024 if head_dim == 256 else 4], ID_SHARED
     )
@@ -247,18 +328,16 @@ def piper_attention_nvidia_kernel(
     sm_state = (neg_inf, neg_inf, zero_f32, zero_f32, zero_f32, zero_f32, zero_f32, zero_f32)
 
     if first_tile < tile_count:
-        # Prefetch initial (n_stages - 1) tiles before entering the chunk/tile loop.
-        for pf in gl.static_range(n_stages - 1):
-            pf_tile = first_tile + pf
-            if pf_tile < tile_count:
-                k_slot = kv_addr + pf * stage_bytes
-                _cp_async_kv_tile(
-                    key_ptr, value_ptr, key_scale_ptr, multiplier_ptr,
-                    kv_batch_head, key_storage,
-                    k_slot, k_slot + tile_bytes, meta_base + pf * META_STAGE_BYTES,
-                    pf_tile, key_length, tid, zero_mask, threads, head_dim,
-                )  # fmt: skip
-            _cp_async_commit()
+        # Prefetch first_tile into slot (first_tile & 1) before entering the chunk/tile loop.
+        init_slot = first_tile & 1
+        k_init = kv_addr + init_slot * stage_bytes
+        _cp_async_kv_tile(
+            key_ptr, value_ptr, key_scale_ptr, multiplier_ptr,
+            kv_batch_head, key_storage,
+            k_init, k_init + tile_bytes, meta_base + init_slot * META_STAGE_BYTES,
+            first_tile, tid, zero_mask, threads, head_dim,
+        )  # fmt: skip
+        _cp_async_commit()
 
         first_chunk = first_tile // _GL_TILES_PER_CHUNK
         chunk_count = gl.cdiv(tile_count, _GL_TILES_PER_CHUNK)
@@ -275,40 +354,41 @@ def piper_attention_nvidia_kernel(
             t_start = gl.maximum(chunk_tile_base, first_tile)
             t_stop = gl.minimum(chunk_tile_base + _GL_TILES_PER_CHUNK, tile_count)
 
-            for tile in range(t_start, t_stop):
-                it = tile - first_tile
-                cur_slot = (it & 1) if n_stages == 2 else (it % n_stages)
-                pf_it = it + (n_stages - 1)
-                pf_tile = tile + (n_stages - 1)
-                if pf_tile < tile_count:
-                    pf_slot = (pf_it & 1) if n_stages == 2 else (pf_it % n_stages)
-                    k_pf = kv_addr + pf_slot * stage_bytes
-                    _cp_async_kv_tile(
+            if peel_boundary:
+                interior_stop = gl.maximum(t_start, gl.minimum(t_stop, boundary_hi))
+                for tile in range(t_start, interior_stop):
+                    sm_state, accs = _step_double_buffered_tile(
                         key_ptr, value_ptr, key_scale_ptr, multiplier_ptr,
-                        kv_batch_head, key_storage,
-                        k_pf, k_pf + tile_bytes, meta_base + pf_slot * META_STAGE_BYTES,
-                        pf_tile, key_length, tid, zero_mask, threads, head_dim,
+                        kv_batch_head, key_storage, kv_addr, meta_base,
+                        q_frags, q_ldm_addr, q_scales, k_off0, v_off, k_bias0, k_bias1,
+                        tile, tile_count, tid, tid4, zero_i32, zero_mask,
+                        k_lo0, k_hi0, k_lo1, k_hi1, False, sm_state, accs,
+                        threads, head_dim, "none", False, safe_softmax,
                     )  # fmt: skip
-                _cp_async_commit()
-                _cp_async_wait(n_stages - 1)
-                gl.barrier()
-
-                cur_kv = kv_addr + cur_slot * stage_bytes
-                meta_addr = meta_base + cur_slot * META_STAGE_BYTES
-
-                is_boundary = (tile + 1) * 64 > key_length
-                if is_causal_mode:
-                    is_boundary = is_boundary | (tile >= boundary_hi)
-                elif is_windowed_mode:
-                    is_boundary = is_boundary | (tile < boundary_lo) | (tile >= boundary_hi)
-
-                sm_state, accs = run_dense_tile_step(
-                    q_frags, q_ldm_addr, q_scales, cur_kv, cur_kv + tile_bytes,
-                    k_off0, v_off, meta_addr, k_bias0, k_bias1, tile, tid4, zero_i32, zero_mask,
-                    k_lo0, k_hi0, k_lo1, k_hi1, is_boundary, sm_state, accs,
-                    head_dim, is_windowed_mode, safe_softmax,
-                )  # fmt: skip
-                gl.barrier()
+                for tile in range(interior_stop, t_stop):
+                    sm_state, accs = _step_double_buffered_tile(
+                        key_ptr, value_ptr, key_scale_ptr, multiplier_ptr,
+                        kv_batch_head, key_storage, kv_addr, meta_base,
+                        q_frags, q_ldm_addr, q_scales, k_off0, v_off, k_bias0, k_bias1,
+                        tile, tile_count, tid, tid4, zero_i32, zero_mask,
+                        k_lo0, k_hi0, k_lo1, k_hi1, True, sm_state, accs,
+                        threads, head_dim, "always", False, safe_softmax,
+                    )  # fmt: skip
+            else:
+                for tile in range(t_start, t_stop):
+                    is_boundary = (
+                        ((tile + 1) * 64 > key_length)
+                        | (tile < boundary_lo)
+                        | (tile >= boundary_hi)
+                    )
+                    sm_state, accs = _step_double_buffered_tile(
+                        key_ptr, value_ptr, key_scale_ptr, multiplier_ptr,
+                        kv_batch_head, key_storage, kv_addr, meta_base,
+                        q_frags, q_ldm_addr, q_scales, k_off0, v_off, k_bias0, k_bias1,
+                        tile, tile_count, tid, tid4, zero_i32, zero_mask,
+                        k_lo0, k_hi0, k_lo1, k_hi1, is_boundary, sm_state, accs,
+                        threads, head_dim, "dynamic", is_windowed_mode, safe_softmax,
+                    )  # fmt: skip
 
             vm_base = value_mean_ptr + kv_batch_head * key_chunks.to(gl.int64) * head_dim
             accs = fold_value_mean_chunk(

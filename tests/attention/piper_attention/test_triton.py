@@ -1,4 +1,4 @@
-"""GPU tests for NVIDIA Piper preparation and the direct-MMA sync & SM12x WS kernels."""
+"""GPU tests for NVIDIA Piper preparation and the double-buffered direct-MMA Gluon kernel."""
 
 import math
 from dataclasses import replace
@@ -307,7 +307,7 @@ def test_noncausal_ragged_key_tail_matches_quantized_reference(
         (1, 2, 2, 300, 1100),
     ],
 )
-def test_sync_and_sm12x_ws_kernels_match_reference(
+def test_nvidia_gluon_kernel_matches_reference(
     dtype: torch.dtype,
     head_dim: int,
     is_causal: bool,
@@ -325,7 +325,6 @@ def test_sync_and_sm12x_ws_kernels_match_reference(
     value = torch.randn_like(key)
     sync_plan = PiperAttentionExecutionPlan(
         block_m=64,
-        num_stages=2,
         max_registers=None,
     )
     arguments = (query, key, value, head_dim**-0.5, is_causal)

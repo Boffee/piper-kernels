@@ -126,7 +126,6 @@ def _prepare_amd_attention(
     return build_attention_harness(
         dev,
         target,
-        qk_quantization="per_token",
         seed_base=200,
         make_runner=_make_runner,
         make_spill_launcher=_make_spill_launcher,

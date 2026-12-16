@@ -66,7 +66,7 @@ def test_piper_attention_spill_probes_wire_targets_and_lse_variants(
 
     h_nv = nv_stages.ATTENTION.prepare(torch.device("cpu"), AcceleratorTarget("cuda", "sm120"))
     assert h_nv.spills is not None
-    nv_cfg = nv_stages.nv_tuning.NvidiaAttentionConfig(block_m=64, num_stages=2, max_registers=232)
+    nv_cfg = nv_stages.nv_tuning.NvidiaAttentionConfig(block_m=64, max_registers=232)
     assert h_nv.spills((128, "causal"), nv_cfg) == 0
     assert probed[-1] == ("None", False, 2)
     assert len(launched_args) == 2

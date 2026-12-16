@@ -419,7 +419,7 @@ def prepare_sparse_piper_operands(
         query_int8, query_scale = qk_quantization.prepare_query(
             query,
             scale,
-            grouped=True,
+            granularity="per_warp",
             storage_query_length=storage_sequence_length,
         )
         key_int8, key_scale, key_center, key_center_scale = (

@@ -425,7 +425,7 @@ def test_output_schedule_reads_only_applicable_device_metadata(monkeypatch, arch
     actual = dense_dispatch.select_query_chunk_rows(
         (1, 4, 32769, 64), device, 16384, is_causal=False
     )
-    assert actual == (10880 if architecture in ("sm120", "sm121") else 11008)
+    assert actual == (16256 if architecture in ("sm120", "sm121") else 11008)
 
 
 @pytest.mark.parametrize(("sequence", "causal"), [(8192, False), (32769, True)])

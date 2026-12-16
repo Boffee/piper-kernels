@@ -14,14 +14,17 @@ from triton.compiler import ASTSource
 from triton.experimental.gluon._runtime import GluonASTSource
 
 from piper_kernels._triton.runtime import device_context
+from piper_kernels.attention._kernels._grid import select_block_grid
 
 from .contracts import KeyPrepOperands, ValuePrepOperands
 from .kernels import (
     BLOCK_N,
     CENTER_CHUNK,
+    CHUNK_MEAN_SPLITS,
     MAX_MERGE_WAVES,
     MERGE_STRIDE_FIELDS,
     REDUCE_NUM_WARPS,
+    piper_chunk_partial_sum_k1024_kernel,
     piper_merge_two_waves_kernel,
     piper_quantize_key_k1024_kernel,
     piper_quantize_value_k1024_kernel,
@@ -79,17 +82,60 @@ def build_kernel_source(
     return ASTSource(jit_fn, sig, constexprs=constants, attrs=resolved_attrs)
 
 
+def _launch_chunk_partial_sums(
+    tensor: torch.Tensor,
+    *,
+    strides_bh_n: tuple[int, int, int],
+    chunk_count: int,
+) -> torch.Tensor:
+    """Launch Pass 1 partial sums across ``CHUNK_MEAN_SPLITS`` blocks per K1024 chunk."""
+    batch, heads, key_length, head_dim = tensor.shape
+    partials = torch.empty(
+        (batch, heads, chunk_count, CHUNK_MEAN_SPLITS, head_dim),
+        device=tensor.device,
+        dtype=torch.float32,
+    )
+    grid, heads_inner = select_block_grid(tensor, chunk_count * CHUNK_MEAN_SPLITS)
+    with device_context(tensor.device):
+        piper_chunk_partial_sum_k1024_kernel[grid](
+            tensor,
+            partials,
+            key_length,
+            *strides_bh_n,
+            chunk_count,
+            heads,
+            heads_inner,
+            head_dim=head_dim,
+            split=CHUNK_MEAN_SPLITS,
+            tile_rows=16 if head_dim == 256 else 32,
+            num_warps=4,
+        )
+    return partials
+
+
 def launch_quantize_key_k1024(operands: KeyPrepOperands) -> None:
-    """Launch the shared Triton K1024 key centering and per-token quantization kernel."""
+    """Launch the shared 2-pass Triton K1024 key centering and per-token quantization kernels."""
     batch, heads, key_length, head_dim = operands.key.shape
     chunk_count = int(triton.cdiv(key_length, CENTER_CHUNK))
     if batch == 0 or heads == 0 or chunk_count == 0:
         return
-    tile_rows = 32 if head_dim >= 128 else BLOCK_N
-    num_warps = 8 if head_dim == 256 else 4
+    tile_rows = 16 if head_dim == 256 else 32
+    active_k64 = int(triton.cdiv(key_length, BLOCK_N))
+    subtiles = active_k64 * (BLOCK_N // tile_rows)
+    grid, heads_inner = select_block_grid(operands.key, subtiles)
     with device_context(operands.key.device):
-        piper_quantize_key_k1024_kernel[(chunk_count, heads, batch)](
+        partials = _launch_chunk_partial_sums(
             operands.key,
+            strides_bh_n=(
+                operands.key_strides[0],
+                operands.key_strides[1],
+                operands.key_strides[2],
+            ),
+            chunk_count=chunk_count,
+        )
+        piper_quantize_key_k1024_kernel[grid](
+            operands.key,
+            partials,
             operands.key_int8,
             operands.key_scale,
             operands.key_center,
@@ -97,34 +143,52 @@ def launch_quantize_key_k1024(operands: KeyPrepOperands) -> None:
             operands.storage_key_length,
             operands.key_scale.shape[2],
             *operands.key_strides,
+            chunk_count,
+            heads,
+            heads_inner,
             head_dim=head_dim,
+            split=CHUNK_MEAN_SPLITS,
             tile_rows=tile_rows,
-            num_warps=num_warps,
+            num_warps=4,
         )
 
 
 def launch_quantize_value_k1024(operands: ValuePrepOperands) -> None:
-    """Launch the shared Triton V1024 value centering and 5-D tile-packing kernel."""
+    """Launch the shared 2-pass Triton V1024 value centering and 5-D tile-packing kernels."""
     batch, heads, key_length, head_dim = operands.value.shape
     chunk_count = int(triton.cdiv(key_length, CENTER_CHUNK))
     if batch == 0 or heads == 0 or chunk_count == 0:
         return
-    storage_key_length = operands.value_int8.shape[2] * BLOCK_N
-    tile_rows = 32 if head_dim >= 128 else BLOCK_N
-    num_warps = 8 if head_dim == 256 else 4
+    tile_rows = 32 if head_dim == 256 else BLOCK_N
+    active_k64 = min(int(triton.cdiv(key_length, BLOCK_N)), operands.value_int8.shape[2])
+    subtiles = active_k64 * (BLOCK_N // tile_rows)
+    grid, heads_inner = select_block_grid(operands.value, subtiles)
     with device_context(operands.value.device):
-        piper_quantize_value_k1024_kernel[(chunk_count, heads, batch)](
+        partials = _launch_chunk_partial_sums(
             operands.value,
+            strides_bh_n=(
+                operands.value_strides[0],
+                operands.value_strides[1],
+                operands.value_strides[2],
+            ),
+            chunk_count=chunk_count,
+        )
+        piper_quantize_value_k1024_kernel[grid](
+            operands.value,
+            partials,
             operands.value_int8,
             operands.value_scale_multiplier,
             operands.value_mean,
             key_length,
-            storage_key_length,
             operands.meta_storage_length,
             *operands.value_strides,
+            chunk_count,
+            heads,
+            heads_inner,
             head_dim=head_dim,
+            split=CHUNK_MEAN_SPLITS,
             tile_rows=tile_rows,
-            num_warps=num_warps,
+            num_warps=4,
         )
 
 

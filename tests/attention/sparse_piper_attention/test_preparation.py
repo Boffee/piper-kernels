@@ -79,7 +79,7 @@ def test_fused_preparation_matches_separate_passes(
     expected_query, expected_query_scale = qk_quantization.prepare_query(
         masked_query,
         head_dim**-0.5,
-        grouped=True,
+        granularity="per_warp",
         storage_query_length=storage,
     )
     expected_key, expected_key_scale, expected_key_center, expected_key_center_scale = (
@@ -212,7 +212,7 @@ def test_fused_qk_compilation_is_reused_across_sequence_shapes(preparation, head
                 emit_summaries=True,
             )
             qk_quantization.prepare_query(
-                query, head_dim**-0.5, grouped=True, storage_query_length=rows
+                query, head_dim**-0.5, granularity="per_warp", storage_query_length=rows
             )
             qk_quantization.prepare_tile_centered_key(key, storage_key_length=rows)
             summarize = dispatch.select_sequence_summaries(query, key)

@@ -180,7 +180,7 @@ _TEST_PRIVATE_MONKEYPATCH_MAX: dict[str, int] = {
     "tests/attention/convrot_int8_piper/test_gluon.py": 4,
     "tests/attention/convrot_int8_sparse_piper/test_backend.py": 9,
     "tests/attention/convrot_int8_sparse_piper/test_gluon.py": 2,
-    "tests/attention/piper_attention/test_dispatch.py": 2,
+    "tests/attention/piper_attention/test_dispatch.py": 1,
     "tests/ffn/test_ffn.py": 1,
     "tests/linear/convrot/int8/test_backend.py": 11,
     "tests/linear/convrot/int8/test_ops.py": 1,

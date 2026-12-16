@@ -1,119 +1,49 @@
 {
   "sm80": {
-    "provenance": {
-      "status": "initial-offline",
-      "notes": "Ampere SM80 dense Piper direct-MMA cp.async Gluon schedule for D=64/128/256."
-    },
+    "provenance": {"status": "initial-offline", "notes": "Ampere SM80 dense Piper direct-MMA double-buffered cp.async Gluon schedule for D=64/128/256."},
     "attention": {
       "supports_quantized_query": false,
       "output_ctas_per_sm": 0,
       "rules": [
-        {
-          "head_dim": 64,
-          "window_mode": "causal",
-          "cfg": {
-            "block_m": 64,
-            "num_stages": 2,
-            "max_registers": null
-          }
-        },
-        {
-          "head_dim": 64,
-          "cfg": {
-            "block_m": 128,
-            "num_stages": 2,
-            "max_registers": null
-          }
-        },
-        {
-          "head_dim": 128,
-          "cfg": {
-            "block_m": 64,
-            "num_stages": 2,
-            "max_registers": null
-          }
-        },
-        {
-          "head_dim": 256,
-          "cfg": {
-            "block_m": 64,
-            "num_stages": 2,
-            "max_registers": null
-          }
-        }
+        {"head_dim": 64, "window_mode": "causal", "cfg": {"block_m": 64, "max_registers": null}},
+        {"head_dim": 64, "cfg": {"block_m": 128, "max_registers": null}},
+        {"head_dim": 128, "cfg": {"block_m": 64, "max_registers": null}},
+        {"head_dim": 256, "cfg": {"block_m": 64, "max_registers": null}}
       ]
     }
   },
   "sm86": {
     "inherits": "sm80",
-    "provenance": {
-      "status": "inherited",
-      "source": "sm80",
-      "notes": "Ampere SM86 inherits SM80 dense Piper schedule."
-    }
+    "provenance": {"status": "inherited", "source": "sm80", "notes": "Ampere SM86 inherits SM80 dense Piper schedule."}
   },
   "sm89": {
     "inherits": "sm80",
-    "provenance": {
-      "status": "initial-offline",
-      "source": "sm80",
-      "notes": "Ada SM89 inherits SM80 dense Piper schedule and enables native quantized-query dense Piper."
-    },
-    "attention": {
-      "supports_quantized_query": true
-    }
+    "provenance": {"status": "initial-offline", "source": "sm80", "notes": "Ada SM89 inherits SM80 dense Piper schedule and enables native quantized-query dense Piper."},
+    "attention": {"supports_quantized_query": true}
   },
   "sm120": {
     "provenance": {
-      "status": "initial-offline",
-      "notes": "Blackwell SM120 dense Piper direct-MMA cp.async schedule for D=64/128/256 (pending live SM120 autotune)."
+      "status": "autotuned",
+      "gpu": "NVIDIA GeForce RTX 5090",
+      "arch": "sm120",
+      "notes": "Blackwell SM120 dense Piper direct-MMA double-buffered cp.async schedule for D=64/128/256 (zero-spill autotuned on RTX 5090).",
+      "attention": {"source": "autotuned", "gpu": "NVIDIA GeForce RTX 5090", "arch": "sm120", "torch": "2.15.0+cu132", "triton": "3.9.0", "git": "9d5b5b43"}
     },
     "attention": {
       "supports_quantized_query": true,
       "output_ctas_per_sm": 2,
       "rules": [
-        {
-          "head_dim": 64,
-          "window_mode": "windowed",
-          "cfg": {
-            "block_m": 64,
-            "num_stages": 3,
-            "max_registers": null
-          }
-        },
-        {
-          "head_dim": 64,
-          "cfg": {
-            "block_m": 128,
-            "num_stages": 3,
-            "max_registers": null
-          }
-        },
-        {
-          "head_dim": 128,
-          "cfg": {
-            "block_m": 128,
-            "num_stages": 3,
-            "max_registers": null
-          }
-        },
-        {
-          "head_dim": 256,
-          "cfg": {
-            "block_m": 64,
-            "num_stages": 2,
-            "max_registers": null
-          }
-        }
+        {"head_dim": 64, "window_mode": "causal", "cfg": {"block_m": 64, "max_registers": 232}},
+        {"head_dim": 64, "cfg": {"block_m": 64}},
+        {"head_dim": 128, "window_mode": "none", "cfg": {"block_m": 64, "max_registers": 240}},
+        {"head_dim": 128, "cfg": {"block_m": 64}},
+        {"head_dim": 256, "window_mode": "windowed", "cfg": {"block_m": 64}},
+        {"head_dim": 256, "cfg": {"block_m": 128}}
       ]
     }
   },
   "sm121": {
     "inherits": "sm120",
-    "provenance": {
-      "status": "inherited",
-      "source": "sm120",
-      "notes": "Blackwell SM121 inherits SM120 dense Piper schedule."
-    }
+    "provenance": {"status": "inherited", "source": "sm120", "notes": "Blackwell SM121 inherits SM120 dense Piper schedule."}
   }
 }

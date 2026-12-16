@@ -1,6 +1,6 @@
 """Triton-free NVIDIA SM8x/SM12x tuning schemas and tables for dense Piper Attention.
 
-Supported NVIDIA targets run the multi-stage ``cp.async`` direct-MMA Gluon kernel
+Supported NVIDIA targets run the double-buffered ``cp.async`` direct-MMA Gluon kernel
 with unified per-token Q/K scales, 5-D tile-packed V, per-chunk FP32 ``k_bias``,
 and packed UINT8 probability conversion. Ragged lengths reuse one compiled kernel.
 """
@@ -34,7 +34,6 @@ class NvidiaAttentionConfig:
     """Leaf NVIDIA dense Piper Gluon launch choices for one workload regime."""
 
     block_m: int
-    num_stages: int = 2
     max_registers: int | None = None
 
 
@@ -96,16 +95,10 @@ def validate_attention_config(
     head_dim: int | None = None,
     label: str = "nvidia",
 ) -> None:
-    """Validate register cap, tile size, and pipeline depth for one config."""
+    """Validate tile size and register cap for one config."""
+    _ = head_dim
     if type(cfg.block_m) is not int or cfg.block_m not in BLOCK_M_VALUES:
         raise ValueError(f"{label}: block_m must be in {BLOCK_M_VALUES}, got {cfg.block_m!r}")
-    if type(cfg.num_stages) is not int or not (2 <= cfg.num_stages <= 4):
-        raise ValueError(f"{label}: num_stages must be int in 2..4, got {cfg.num_stages!r}")
-    if head_dim == 256 and (cfg.block_m != 64 or cfg.num_stages != 2):
-        raise ValueError(
-            f"{label}: head_dim=256 requires block_m=64 and num_stages=2 to fit 99 KB SMEM, "
-            f"got block_m={cfg.block_m!r}, num_stages={cfg.num_stages!r}"
-        )
     if cfg.max_registers is not None and (
         type(cfg.max_registers) is not int or not (64 <= cfg.max_registers <= 255)
     ):

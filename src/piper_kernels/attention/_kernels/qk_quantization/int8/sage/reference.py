@@ -9,36 +9,7 @@ from ._rotation import rotate_signed_hadamard_heads
 QUERY_BLOCK = 32
 KEY_BLOCK = 64
 SCALE_EPSILON = 1e-7
-type QKQuantizationGranularity = Literal["per_token", "per_thread", "per_warp"]
-
-
-def validate_qk_quantization(qk_quantization: str) -> QKQuantizationGranularity:
-    """Accept a Sage Q/K scale granularity name."""
-    if qk_quantization == "per_token":
-        return "per_token"
-    if qk_quantization == "per_thread":
-        return "per_thread"
-    if qk_quantization == "per_warp":
-        return "per_warp"
-    raise ValueError(f"unknown Q/K quantization granularity: {qk_quantization}")
-
-
-def count_query_scales(storage_length: int, qk_quantization: QKQuantizationGranularity) -> int:
-    """Count FP32 scales per head of Q64-padded Q: one per Q32 group or per row."""
-    return (
-        storage_length
-        if qk_quantization in ("per_token", "per_thread")
-        else storage_length // QUERY_BLOCK
-    )
-
-
-def count_key_scales(storage_length: int, qk_quantization: QKQuantizationGranularity) -> int:
-    """Count FP32 scales per head of K64-padded K: one per K64 group or per key."""
-    return (
-        storage_length
-        if qk_quantization in ("per_token", "per_thread")
-        else storage_length // KEY_BLOCK
-    )
+type QKQuantizationGranularity = Literal["per_token", "per_warp"]
 
 
 def _pad_sequence(value: torch.Tensor, multiple: int) -> tuple[torch.Tensor, int]:
@@ -49,44 +20,6 @@ def _pad_sequence(value: torch.Tensor, multiple: int) -> tuple[torch.Tensor, int
     padded = value.new_zeros((*value.shape[:2], padded_length, value.shape[3]))
     padded[:, :, :length] = value
     return padded, length
-
-
-def quantize_query_per_thread(
-    query: torch.Tensor,
-    quantization_range: int,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Match SageAttention's four interleaved query rows per scale."""
-    padded, length = _pad_sequence(query, QUERY_BLOCK)
-    batch, heads, _, width = padded.shape
-    grouped = padded.float().reshape(batch, heads, -1, 4, 8, width)
-    scale_group = grouped.abs().amax(dim=(3, 5)) / quantization_range + SCALE_EPSILON
-    scale = scale_group[:, :, :, None, :, None].expand_as(grouped)
-    quantized = (
-        (grouped / scale).round().clamp(-quantization_range, quantization_range).to(torch.int8)
-    )
-    return (
-        quantized.reshape_as(padded)[:, :, :length],
-        scale[..., 0].reshape(*padded.shape[:3])[:, :, :length],
-    )
-
-
-def quantize_key_per_thread(
-    key: torch.Tensor,
-    quantization_range: int,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Match SageAttention's sixteen interleaved key rows per scale."""
-    padded, length = _pad_sequence(key, KEY_BLOCK)
-    batch, heads, _, width = padded.shape
-    grouped = padded.float().reshape(batch, heads, -1, 8, 4, 2, width)
-    scale_group = grouped.abs().amax(dim=(3, 5, 6)) / quantization_range + SCALE_EPSILON
-    scale = scale_group[:, :, :, None, :, None, None].expand_as(grouped)
-    quantized = (
-        (grouped / scale).round().clamp(-quantization_range, quantization_range).to(torch.int8)
-    )
-    return (
-        quantized.reshape_as(padded)[:, :, :length],
-        scale[..., 0].reshape(*padded.shape[:3])[:, :, :length],
-    )
 
 
 def quantize_per_group(
@@ -149,9 +82,6 @@ def _quantize_rotated_query_key(
         )
         query_scale = query_scale.repeat_interleave(QUERY_BLOCK, dim=2)[:, :, :query_length]
         key_scale = key_scale.repeat_interleave(KEY_BLOCK, dim=2)[:, :, :key_length]
-    elif granularity == "per_thread":
-        query_int8, query_scale = quantize_query_per_thread(query_rotated, quantization_range)
-        key_int8, key_scale = quantize_key_per_thread(key_rotated, quantization_range)
     else:
         raise ValueError(f"unknown Q/K quantization granularity: {granularity}")
     return query_int8, key_int8, query_scale, key_scale

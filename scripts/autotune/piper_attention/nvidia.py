@@ -22,7 +22,6 @@ from piper_kernels.attention._piper.contracts import (
 
 from ..engine import (
     CandidateFamily,
-    Guard,
     Refine,
     StageDefinition,
     StageHarness,
@@ -42,20 +41,13 @@ NVIDIA_ATTENTION_SHAPES: tuple[NvidiaAttentionShape, ...] = tuple(
     (head_dim, window_mode) for head_dim in HEAD_DIM_VALUES for window_mode in WINDOW_MODES
 )
 
-_D256_SMEM_GUARD = Guard(
-    "D=256 fits 99 KB SMEM with block_m=64 and num_stages=2 only",
-    lambda _t, s, c: s[0] != 256 or (c.block_m == 64 and c.num_stages == 2),
-)
-
 NVIDIA_ATTENTION_SPACE = (
     CandidateFamily(
         nv_tuning.NvidiaAttentionConfig,
         axes={
             "block_m": (64, 128),
-            "num_stages": (2, 3),
             "max_registers": Refine((None, 168, 200, 232, 240), coarse=None),
         },
-        where=(_D256_SMEM_GUARD,),
         name="NvidiaAttentionConfig",
     ),
 )
@@ -83,7 +75,6 @@ def build_nvidia_attention_rules(
 def _plan_from_cfg(cfg: nv_tuning.NvidiaAttentionConfig) -> PiperAttentionExecutionPlan:
     return PiperAttentionExecutionPlan(
         block_m=cfg.block_m,
-        num_stages=cfg.num_stages,
         max_registers=cfg.max_registers,
     )
 
@@ -147,7 +138,6 @@ def _prepare_nvidia_attention(
     return build_attention_harness(
         dev,
         target,
-        qk_quantization="per_token",
         seed_base=100,
         make_runner=_make_runner,
         make_spill_launcher=_make_spill_launcher,
@@ -160,7 +150,7 @@ ATTENTION = register_stage(
         stage_id="piper_attention.attention",
         backends=("cuda",),
         description=(
-            "Tune NVIDIA dense Piper Attention (block_m, num_stages, max_registers) "
+            "Tune NVIDIA dense Piper Attention (block_m, max_registers) "
             "rules across head_dim 64/128/256 and all window modes with PTX spill verification."
         ),
         tuning=nv_tuning,

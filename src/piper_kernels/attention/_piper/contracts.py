@@ -12,7 +12,6 @@ if TYPE_CHECKING:
     import torch
 
 type WindowMode = Literal["none", "causal", "windowed"]
-type QKGranularity = Literal["per_token"]
 
 WINDOW_MODES: tuple[WindowMode, ...] = ("none", "causal", "windowed")
 BLOCK_M_VALUES: tuple[int, ...] = (64, 128)
@@ -37,19 +36,12 @@ class PiperAttentionExecutionPlan:
     """Host-side launch choices for NVIDIA dense Piper Attention."""
 
     block_m: int
-    num_stages: int = 2
     max_registers: int | None = None
     output_ctas_per_sm: int = 0
 
     def __post_init__(self) -> None:
         if self.block_m not in BLOCK_M_VALUES:
             raise ValueError("Piper Attention block_m must be 64 or 128")
-        if (
-            isinstance(self.num_stages, bool)
-            or not isinstance(self.num_stages, int)
-            or not 2 <= self.num_stages <= 4
-        ):
-            raise ValueError("Piper Attention num_stages must be an integer in 2..4")
         if self.max_registers is not None and (
             isinstance(self.max_registers, bool)
             or not isinstance(self.max_registers, int)
@@ -159,7 +151,6 @@ class PiperAttentionPlan:
 
     accel_backend: Literal["cuda", "hip"]
     block_m: int
-    qk_granularity: QKGranularity
     supports_quantized_query: bool
     execution_plan: PiperAttentionExecutionPlan | None
     output_ctas_per_sm: int
@@ -217,7 +208,6 @@ __all__ = [
     "PreparedAttentionOperands",
     "PreparedContextOperands",
     "PreparedQueryOperands",
-    "QKGranularity",
     "ValuePrepOperands",
     "WindowMode",
     "resolve_window_mode",

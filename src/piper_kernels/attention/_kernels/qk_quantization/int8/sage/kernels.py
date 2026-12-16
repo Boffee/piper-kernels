@@ -155,42 +155,6 @@ def quantize_query_per_token_tile(
 
 
 @triton.jit
-def quantize_query_per_thread_tile(
-    values,
-    row_valid,
-    softmax_scale: tl.constexpr,
-    heads_per_program: tl.constexpr,
-    head_dim: tl.constexpr,
-    block_m: tl.constexpr,
-):
-    """Return per-thread INT8 Q and per-row base-2 recurrence scales for one tile.
-
-    As in the per-thread Q kernel, rows 32b + 8i + t (i = 0..3) share a scale.
-    Every row stores its group's scale; rows outside ``row_valid`` store zero.
-    """
-    smoothed = rotate_signed_hadamard_heads(
-        tl.reshape(values, (block_m * heads_per_program, head_dim)),
-        head_dim,
-    )
-    smoothed = tl.permute(
-        tl.reshape(smoothed, (block_m, heads_per_program, head_dim)),
-        (1, 0, 2),
-    )
-    grouped = tl.reshape(smoothed, (heads_per_program, block_m // 32, 4, 8, head_dim))
-    maximum = tl.max(tl.max(tl.abs(grouped), axis=4), axis=2)
-    raw_scale = piper_int8_scale(maximum)
-    quantized = round_to_int8(
-        grouped / raw_scale[:, :, None, :, None], symmetric=tl.constexpr(True)
-    )
-    row_scale = tl.reshape(
-        tl.broadcast_to(raw_scale[:, :, None, :], (heads_per_program, block_m // 32, 4, 8)),
-        (heads_per_program, block_m),
-    )
-    stored_scale = tl.where(row_valid, row_scale * (softmax_scale * _LOG2_E), 0.0)
-    return tl.reshape(quantized, (heads_per_program, block_m, head_dim)), stored_scale
-
-
-@triton.jit
 def _encode_residual_int8_tile(values):
     """Encode an FP32 [heads, tiles, D] tile as two residual INT8 terms + scales."""
     max_0 = tl.max(tl.abs(values), axis=2)
@@ -343,65 +307,6 @@ def sage_quantize_query_per_token_kernel(
         scale_ptr + batch * stride_sb + head * stride_sh + offsets_n,
         stored_scale,
         mask=row_valid,
-    )
-
-
-# Per-row scale strides follow the sequence length; specializing on their
-# divisibility would compile a new variant per length class for no benefit.
-@triton.jit(do_not_specialize=["query_length", "stride_sb", "stride_sh"])
-def sage_quantize_query_per_thread_kernel(
-    query_ptr,
-    output_ptr,
-    scale_ptr,
-    query_length,
-    softmax_scale,
-    stride_qb,
-    stride_qh,
-    stride_qn,
-    stride_ob,
-    stride_oh,
-    stride_on,
-    stride_sb,
-    stride_sh,
-    head_dim: tl.constexpr,
-):
-    """Quantize one per-thread Q scale group (4 rows per thread, stride 8)."""
-    # A head or sequence stride can fit INT32 while its row offset does not.
-    scale_group = tl.program_id(0).to(tl.int64)
-    head = tl.program_id(1).to(tl.int64)
-    batch = tl.program_id(2).to(tl.int64)
-    query_block = scale_group // 8
-    thread = scale_group % 8
-    offsets_n = query_block * 32 + tl.arange(0, 4) * 8 + thread
-    offsets_d = tl.arange(0, head_dim)
-    mask = offsets_n[:, None] < query_length
-    values = tl.load(
-        query_ptr
-        + batch * stride_qb
-        + head * stride_qh
-        + offsets_n[:, None] * stride_qn
-        + offsets_d[None, :],
-        mask=mask,
-        other=0.0,
-    ).to(tl.float32)
-    values = rotate_signed_hadamard_heads(values, head_dim)
-    maximum = tl.max(tl.max(tl.abs(values), axis=1), axis=0)
-    scale = piper_int8_scale(maximum)
-    quantized = round_to_int8(values / scale, symmetric=tl.constexpr(True))
-    stored_scale = scale * (softmax_scale * _LOG2_E)
-    tl.store(
-        output_ptr
-        + batch * stride_ob
-        + head * stride_oh
-        + offsets_n[:, None] * stride_on
-        + offsets_d[None, :],
-        quantized,
-        mask=mask,
-    )
-    tl.store(
-        scale_ptr + batch * stride_sb + head * stride_sh + offsets_n,
-        stored_scale,
-        mask=offsets_n < query_length,
     )
 
 
@@ -577,13 +482,11 @@ def sage_quantize_key_tile_centered_per_block_kernel(
 
 
 __all__ = [
-    "quantize_query_per_thread_tile",
     "quantize_query_per_token_tile",
     "quantize_query_tile",
     "quantize_tile_centered_key_tile",
     "rotate_signed_hadamard_heads",
     "sage_quantize_key_tile_centered_per_block_kernel",
-    "sage_quantize_query_per_thread_kernel",
     "sage_quantize_query_per_token_kernel",
     "sage_quantize_query_per_warp_kernel",
 ]

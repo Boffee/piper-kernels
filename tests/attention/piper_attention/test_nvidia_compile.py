@@ -37,7 +37,6 @@ def _compile_nvidia_sync_dense(
     store_lse: bool,
     *,
     block_m: int | None = None,
-    n_stages: int | None = None,
     has_sink: bool = False,
     aligned_output: bool = True,
     dtype: str = "bf16",
@@ -50,13 +49,11 @@ def _compile_nvidia_sync_dense(
         window_mode=window_mode,
     )
     resolved_bm = plan.block_m if block_m is None else block_m
-    resolved_stages = plan.num_stages if n_stages is None else n_stages
     constants = {
         "query_heads_per_kv_head": 3,
         "head_dim": head_dim,
         "window_mode": window_mode,
         "block_m": resolved_bm,
-        "n_stages": resolved_stages,
         "aligned_output": aligned_output,
         "store_lse": store_lse,
         "has_sink": has_sink,
@@ -144,6 +141,13 @@ def test_nvidia_gluon_dense_identical_isa_smoke(architecture):
     _compile_nvidia_sync_dense(architecture, 256, "windowed", store_lse=True)
 
 
+@pytest.mark.parametrize("architecture", [80, 120])
+@pytest.mark.parametrize("block_m", [64, 128])
+def test_nvidia_d256_both_block_m_fit_smem_and_stack_budget(architecture, block_m):
+    """Verify D=256 fits 99 KiB SMEM and stack budget for both block_m=64 and block_m=128."""
+    _compile_nvidia_sync_dense(architecture, 256, "causal", store_lse=True, block_m=block_m)
+
+
 @pytest.mark.parametrize("architecture", [89, 120])
 @pytest.mark.parametrize("head_dim", [64, 128, 256])
 @pytest.mark.parametrize("dtype", ["bf16", "fp16"])
@@ -206,21 +210,47 @@ def test_nvidia_dense_sinks_compile(architecture, head_dim, window_mode, store_l
 @pytest.mark.parametrize("architecture", [89, 120])
 @pytest.mark.parametrize("head_dim", [64, 128, 256])
 def test_nvidia_value_preparation_accepts_runtime_head_count(architecture, head_dim):
-    constants = {"head_dim": head_dim, "tile_rows": 16 if head_dim == 256 else 32}
-    kernel = _piper_kernels.piper_quantize_value_k1024_kernel
-    signature = {name: "i32" for name in kernel.arg_names if name not in constants}
-    signature.update(
-        value_ptr="*fp16",
-        output_ptr="*i8",
-        scale_multiplier_ptr="*fp32",
-        value_mean_ptr="*fp32",
+    target = cuda_target(architecture)
+    split = _piper_kernels.CHUNK_MEAN_SPLITS
+    specs = (
+        (
+            _piper_kernels.piper_chunk_partial_sum_k1024_kernel,
+            {"head_dim": head_dim, "split": split, "tile_rows": 16 if head_dim == 256 else 32},
+            {"x_ptr": "*fp16", "partial_ptr": "*fp32"},
+        ),
+        (
+            _piper_kernels.piper_quantize_key_k1024_kernel,
+            {"head_dim": head_dim, "split": split, "tile_rows": 16 if head_dim == 256 else 32},
+            {
+                "key_ptr": "*fp16",
+                "partial_ptr": "*fp32",
+                "output_ptr": "*i8",
+                "scale_ptr": "*fp32",
+                "center_ptr": "*fp32",
+            },
+        ),
+        (
+            _piper_kernels.piper_quantize_value_k1024_kernel,
+            {"head_dim": head_dim, "split": split, "tile_rows": 32 if head_dim == 256 else 64},
+            {
+                "value_ptr": "*fp16",
+                "partial_ptr": "*fp32",
+                "output_ptr": "*i8",
+                "scale_multiplier_ptr": "*fp32",
+                "value_mean_ptr": "*fp32",
+            },
+        ),
     )
-    compiled = triton.compile(
-        ASTSource(kernel, signature, constexprs=constants),
-        target=cuda_target(architecture),
-        options={"num_warps": 4},
-    )
-    assert compiled.asm["cubin"]
+    for kernel, constants, ptr_overrides in specs:
+        signature = {name: "i32" for name in kernel.arg_names if name not in constants}
+        signature.update(ptr_overrides)
+        compiled, spills = compile_with_spill_stores(
+            ASTSource(kernel, signature, constexprs=constants),
+            target,
+            {"num_warps": 4},
+        )
+        assert compiled.asm["cubin"]
+        assert spills == 0
 
 
 def _merge_case_id(target: GPUTarget, case: tuple[int, bool, bool]) -> str:

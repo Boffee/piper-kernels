@@ -1,4 +1,4 @@
-"""Thin NVIDIA SM8x/SM12x host launcher for dense Piper Attention (multi-stage ``cp.async``)."""
+"""Thin NVIDIA SM8x/SM12x host launcher for dense Piper Attention (double-buffered ``cp.async``)."""
 
 # Gluon JITFunction grid launches pass constexprs and compiler kwargs dynamically.
 # pyright: reportArgumentType=false, reportCallIssue=false
@@ -175,7 +175,6 @@ def launch_attention_into(
         context.is_causal, context.window_left, context.window_right
     )
     query_heads_per_kv_head = heads // context.key.shape[1]
-    n_stages = min(plan.num_stages, 2) if head_dim == 256 else plan.num_stages
     compile_options = {} if plan.max_registers is None else {"maxnreg": plan.max_registers}
 
     with device_context(output.device):
@@ -204,7 +203,6 @@ def launch_attention_into(
             head_dim,
             window_mode,
             plan.block_m,
-            n_stages,
             aligned_output,
             lse_ptr=lse,
             stride_lb=0 if lse is None else lse.stride(0),

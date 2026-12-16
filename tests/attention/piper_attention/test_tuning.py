@@ -42,25 +42,24 @@ def test_nvidia_production_schedule_parity(
         PiperAttentionInputs(head_dim=head_dim, window_mode=window_mode),
     )
     assert plan.accel_backend == "cuda"
-    assert plan.qk_granularity == "per_token"
     assert plan.supports_quantized_query is (arch in ("sm89", "sm120", "sm121"))
     assert plan.execution_plan is not None
     ep = plan.execution_plan
     is_sm12x = arch in ("sm120", "sm121")
     if is_sm12x:
-        if head_dim == 256:
-            expected_block_m, expected_stages = 64, 2
-        elif head_dim == 64 and window_mode == "windowed":
-            expected_block_m, expected_stages = 64, 3
+        expected_block_m = 128 if (head_dim == 256 and window_mode != "windowed") else 64
+        if head_dim == 64 and window_mode == "causal":
+            expected_max_regs: int | None = 232
+        elif head_dim == 128 and window_mode == "none":
+            expected_max_regs = 240
         else:
-            expected_block_m, expected_stages = 128, 3
+            expected_max_regs = None
     else:
         expected_block_m = 128 if (head_dim == 64 and window_mode != "causal") else 64
-        expected_stages = 2
+        expected_max_regs = None
     assert ep.block_m == expected_block_m
     assert plan.block_m == expected_block_m
-    assert ep.num_stages == expected_stages
-    assert ep.max_registers is None
+    assert ep.max_registers == expected_max_regs
     expected_ctas = 2 if (is_sm12x and window_mode == "none") else 0
     assert ep.output_ctas_per_sm == expected_ctas
     assert plan.output_ctas_per_sm == expected_ctas
@@ -84,7 +83,6 @@ def test_amd_production_schedule_parity(
     )
     assert plan.accel_backend == "hip"
     assert plan.block_m == 64
-    assert plan.qk_granularity == "per_token"
     assert plan.supports_quantized_query is True
     assert plan.execution_plan is None
     assert plan.output_ctas_per_sm == 0
@@ -93,42 +91,19 @@ def test_amd_production_schedule_parity(
 
 
 def test_nvidia_validate_tuning_rejects_invalid_tables() -> None:
-    """Verify NVIDIA validator catches D=256 SMEM overflows, bounds, and missing rules."""
+    """Verify NVIDIA validator catches invalid block sizes, register caps, and missing rules."""
     sm120 = nv_tuning.ARCH_TUNINGS["sm120"]
 
-    bad_d256_bm = nv_tuning.NvidiaAttentionRule(
-        head_dim=256,
-        window_mode="none",
-        cfg=nv_tuning.NvidiaAttentionConfig(block_m=128, num_stages=2),
-    )
-    bad_d256_bm_tbl = replace(
-        sm120,
-        attention=replace(sm120.attention, rules=(bad_d256_bm, *sm120.attention.rules)),
-    )
-    with pytest.raises(ValueError, match="head_dim=256 requires block_m=64 and num_stages=2"):
-        nv_tuning.validate_tuning(bad_d256_bm_tbl, arch="sm120")
-
-    bad_d256_stages = nv_tuning.NvidiaAttentionRule(
-        head_dim=256,
-        cfg=nv_tuning.NvidiaAttentionConfig(block_m=64, num_stages=3),
-    )
-    bad_d256_stages_tbl = replace(
-        sm120,
-        attention=replace(sm120.attention, rules=(bad_d256_stages, *sm120.attention.rules)),
-    )
-    with pytest.raises(ValueError, match="head_dim=256 requires block_m=64 and num_stages=2"):
-        nv_tuning.validate_tuning(bad_d256_stages_tbl, arch="sm120")
-
-    bad_stages = nv_tuning.NvidiaAttentionRule(
+    bad_bm = nv_tuning.NvidiaAttentionRule(
         head_dim=128,
-        cfg=nv_tuning.NvidiaAttentionConfig(block_m=64, num_stages=1),
+        cfg=nv_tuning.NvidiaAttentionConfig(block_m=32),
     )
-    bad_stages_tbl = replace(
+    bad_bm_tbl = replace(
         sm120,
-        attention=replace(sm120.attention, rules=(bad_stages, *sm120.attention.rules)),
+        attention=replace(sm120.attention, rules=(bad_bm, *sm120.attention.rules)),
     )
-    with pytest.raises(ValueError, match="num_stages"):
-        nv_tuning.validate_tuning(bad_stages_tbl, arch="sm120")
+    with pytest.raises(ValueError, match="block_m"):
+        nv_tuning.validate_tuning(bad_bm_tbl, arch="sm120")
 
     bad_reg = nv_tuning.NvidiaAttentionRule(
         head_dim=128,
@@ -256,7 +231,6 @@ def test_execution_plan_serializes_all_launch_choices() -> None:
     plan = replace(
         _select_execution_plan(_SM120, is_causal=False),
         block_m=128,
-        num_stages=3,
         max_registers=232,
     )
     serialized = plan.as_dict()
@@ -270,8 +244,6 @@ def test_execution_plan_serializes_all_launch_choices() -> None:
     "changes",
     [
         {"block_m": 16},
-        {"num_stages": 1},
-        {"num_stages": 5},
         {"max_registers": 32},
         {"max_registers": 256},
         {"max_registers": True},
