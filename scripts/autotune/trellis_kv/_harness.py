@@ -8,9 +8,6 @@ from dataclasses import replace
 from typing import Any, Protocol
 
 import torch
-import triton
-from triton.backends.compiler import GPUTarget
-from triton.compiler import ASTSource
 
 from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
 from piper_kernels._triton.runtime import device_context
@@ -47,14 +44,14 @@ from ..engine import (
     StageHarness,
     StageReport,
     VendorPlugin,
-    compiled_spills,
     compress_rules,
     max_kernel_spills,
     register_stage,
+    unaligned_spills,
 )
 
 KV_HEADS = 4
-FROZEN_PAGE_COUNTS = (32, 128, 512)
+FROZEN_PAGE_COUNTS = (16, 32, 128, 512)
 FROZEN_BPWS = (4, 6)
 TAIL_LENS = (64, 256)
 TAIL_SHAPES: tuple[tuple[int, int], ...] = tuple(
@@ -166,6 +163,18 @@ def _emit_sparse_union_sq_rules(
     min_sq_base: int,
     prof: dict[int, list[tuple[int, SparseUnionConfig]]],
 ) -> list[SparseUnionRule]:
+    def _rule_min_gqa(cfg: SparseUnionConfig) -> int | None:
+        if (
+            min_gqa is None
+            and per_query
+            and d_val == 256
+            and isinstance(cfg, SparseUnionHashConfig)
+            and cfg.bm == 128
+            and cfg.max_gq == 32
+        ):
+            return 3
+        return min_gqa
+
     rules: list[SparseUnionRule] = []
     if len(sq_tiers) == 2 and prof[sq_tiers[0]] != prof[sq_tiers[1]]:
         for max_b, cfg in prof[sq_tiers[1]]:
@@ -173,7 +182,7 @@ def _emit_sparse_union_sq_rules(
                 SparseUnionRule(
                     per_query=per_query,
                     d=d_val,
-                    min_gqa=min_gqa,
+                    min_gqa=_rule_min_gqa(cfg),
                     max_gqa=max_gqa,
                     min_seq_q=128,
                     max_blocks=max_b,
@@ -185,7 +194,7 @@ def _emit_sparse_union_sq_rules(
                 SparseUnionRule(
                     per_query=per_query,
                     d=d_val,
-                    min_gqa=min_gqa,
+                    min_gqa=_rule_min_gqa(cfg),
                     max_gqa=max_gqa,
                     min_seq_q=min_sq_base,
                     max_seq_q=sq_tiers[0],
@@ -199,7 +208,7 @@ def _emit_sparse_union_sq_rules(
                 SparseUnionRule(
                     per_query=per_query,
                     d=d_val,
-                    min_gqa=min_gqa,
+                    min_gqa=_rule_min_gqa(cfg),
                     max_gqa=max_gqa,
                     min_seq_q=min_sq_base,
                     max_blocks=max_b,
@@ -380,7 +389,21 @@ def build_sparse_union_space(
                     coarse=lambda _t, _s, vals: vals[-1],
                 ),
             },
-            where=(SPARSE_UNION_MIN_GROUP_GUARD,),
+            where=(
+                SPARSE_UNION_MIN_GROUP_GUARD,
+                Guard(
+                    "CUDA bm=128 needs D=256 & gq*gqa>64; gqa<=4 bm=64 keeps max_gq=32",
+                    lambda t, s, c: (
+                        t.backend != "cuda"
+                        or (c.bm == 64 and (s[2] > 4 or c.max_gq == 32))
+                        or (
+                            c.bm == 128
+                            and s[1] == 256
+                            and min(c.max_gq, c.bm // s[2], s[3]) * s[2] > 64
+                        )
+                    ),
+                ),
+            ),
         ),
         CandidateFamily(
             SparseUnionBitonicConfig,
@@ -641,85 +664,6 @@ def _make_tail_probes(
     return {d: tuple(_one(d, seq_q) for seq_q in (1, 2, 64)) for d in (128, 256)}
 
 
-_TAIL_I64_SIG: dict[str, str] = {
-    "q_ptr": "*bf16",
-    "tk_ptr": "*bf16",
-    "tv_ptr": "*bf16",
-    "tail_len_ptr": "*i32",
-    "tail_out_ptr": "*fp32",
-    "tail_lse_ptr": "*fp32",
-    "q_sb": "i64",
-    "q_sh": "i64",
-    "q_ss": "i64",
-    "tk_sb": "i64",
-    "tk_sh": "i64",
-    "tk_st": "i64",
-    "tv_sb": "i64",
-    "tv_sh": "i64",
-    "tv_st": "i64",
-    "seq_q": "i32",
-    "tail_cap": "i32",
-    "m_pad_tail": "i32",
-    "tail_split_k": "i32",
-    "num_eff_heads": "i32",
-    "sm_scale": "fp32",
-    "tail_left": "i64",
-    "tail_right": "i64",
-    "tail_mask_ptr": "*i32",
-    "tm_sb": "i64",
-    "tm_sh": "i64",
-    "tm_sq": "i64",
-    "mask_words": "i32",
-}
-_TAIL_I64_ATTRS = {(idx,): [["tt.divisibility", 16]] for idx in range(6)}
-
-
-def _tail_i64_spills(
-    target: AcceleratorTarget,
-    shape: tuple[int, int],
-    cfg: TailConfig,
-) -> int:
-    """Compile general-i64 live-tail regimes matching offline zero-spill compile tests."""
-    d, m = shape
-    is_hip = target.backend == "hip"
-    assert target.architecture is not None
-    if is_hip:
-        gpu_target = GPUTarget("hip", target.architecture, 32)
-        gqa, pack_modes = 8, (True,)
-    else:
-        gpu_target = GPUTarget("cuda", int(target.architecture.removeprefix("sm")), 32)
-        gqa, pack_modes = 4, ((True, False) if m <= 64 else (False,))
-
-    worst = 0
-    options: dict[str, Any] = {"num_warps": cfg.warps, "num_stages": cfg.stages}
-    for pack_gqa in pack_modes:
-        for sparse_tail, sparse_pq in ((False, False), (True, False), (True, True)):
-            compiled = triton.compile(
-                ASTSource(
-                    trellis_kernels.trellis_kv_live_tail_attn_kernel,
-                    _TAIL_I64_SIG,
-                    constexprs={
-                        "gqa": gqa,
-                        "pack_gqa": pack_gqa,
-                        "has_left": True,
-                        "has_right": True,
-                        "block_m": cfg.bm,
-                        "block_n": cfg.bn,
-                        "head_dim": d,
-                        "sparse_tail": sparse_tail,
-                        "sparse_per_head": sparse_tail,
-                        "sparse_per_query": sparse_pq,
-                    },
-                    attrs=_TAIL_I64_ATTRS,
-                ),
-                target=gpu_target,
-                options=options,
-            )
-            if compiled is not None:
-                worst = max(worst, compiled_spills(compiled, include_amd_sgpr=is_hip))
-    return worst
-
-
 def prepare_tail_stage(
     dev: torch.device,
     target: AcceleratorTarget,
@@ -731,27 +675,49 @@ def prepare_tail_stage(
     empty_pages = (None, torch.zeros((1,), dtype=torch.int32, device=dev), 0)
 
     def spills(shape: tuple[int, int], cfg: TailConfig) -> int:
-        be = make_be(shape[0], cfg)
+        d, m = shape
+        be = make_be(d, cfg)
+        rt_probes = [
+            lambda q_p=q_p, tail_p=tail_p, sparse_p=sparse_p: run_attn(
+                q_p,
+                backend=be,
+                pages=empty_pages,
+                tail=tail_p,
+                sparse=sparse_p,
+                window=(128, 128),
+            )
+            for q_p, tail_p, sparse_p in probe_inputs[d]
+        ]
         rt_spills = max_kernel_spills(
-            target,
-            [
-                (
-                    trellis_kernels.trellis_kv_live_tail_attn_kernel,
-                    [
-                        lambda q_p=q_p, tail_p=tail_p, sparse_p=sparse_p: run_attn(
-                            q_p,
-                            backend=be,
-                            pages=empty_pages,
-                            tail=tail_p,
-                            sparse=sparse_p,
-                            window=(128, 128),
-                        )
-                        for q_p, tail_p, sparse_p in probe_inputs[shape[0]]
-                    ],
-                )
-            ],
+            target, [(trellis_kernels.trellis_kv_live_tail_attn_kernel, rt_probes)]
         )
-        return max(rt_spills, _tail_i64_spills(target, shape, cfg))
+        gqa = 8 if target.is_amd_hip else 4
+        pack_modes = (True,) if target.is_amd_hip else ((True, False) if m <= 64 else (False,))
+        i64_variants = tuple(
+            (
+                {},
+                {
+                    "gqa": gqa,
+                    "pack_gqa": pack_gqa,
+                    "sparse_tail": sparse_tail,
+                    "sparse_per_head": sparse_tail,
+                    "sparse_per_query": sparse_pq,
+                },
+            )
+            for pack_gqa in pack_modes
+            for sparse_tail, sparse_pq in ((False, False), (True, False), (True, True))
+        )
+        i64_spills = unaligned_spills(
+            target,
+            rt_probes[0],
+            kernels=(trellis_kernels.trellis_kv_live_tail_attn_kernel,),
+            keep_ptr_div16=True,
+            widen_i64=lambda n: (
+                n in ("tail_left", "tail_right") or n.endswith(("_sb", "_sh", "_ss", "_st", "_sq"))
+            ),
+            variants=i64_variants,
+        )
+        return max(rt_spills, i64_spills)
 
     def runners(shape: tuple[int, int]) -> list[Callable[[TailConfig], torch.Tensor]]:
         d, m = shape

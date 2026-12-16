@@ -22,6 +22,7 @@ _NV = VendorPlugin(("cuda",), nv_tuning, nv_tuning.resolve_arch_tuning, nv_backe
 
 _NV_SCORE_WORKLOADS: tuple[SparseIndexerWorkloadSpec, ...] = (
     SparseIndexerWorkloadSpec(batch=1, seq_q=64, k_blocks=1024, h_idx=4, d_idx=128, top_k=64),
+    SparseIndexerWorkloadSpec(batch=1, seq_q=64, k_blocks=16384, h_idx=4, d_idx=128, top_k=256),
     SparseIndexerWorkloadSpec(batch=1, seq_q=16, k_blocks=1024, h_idx=32, d_idx=128, top_k=64),
     SparseIndexerWorkloadSpec(
         batch=1, seq_q=16, k_blocks=1024, h_idx=16, d_idx=128, top_k=64, is_int8=True
@@ -30,7 +31,7 @@ _NV_SCORE_WORKLOADS: tuple[SparseIndexerWorkloadSpec, ...] = (
         batch=1, seq_q=32, k_blocks=1024, h_idx=64, d_idx=128, top_k=64, is_int8=True
     ),
     SparseIndexerWorkloadSpec(
-        batch=1, seq_q=64, k_blocks=1024, h_idx=4, d_idx=128, top_k=64, is_int8=True
+        batch=1, seq_q=64, k_blocks=16384, h_idx=4, d_idx=128, top_k=256, is_int8=True
     ),
 )
 
@@ -39,13 +40,13 @@ _NV_RADIX_WORKLOADS: tuple[SparseIndexerWorkloadSpec, ...] = (
         batch=1, seq_q=1, k_blocks=8192, h_idx=4, d_idx=64, top_k=128, is_int8=True
     ),
     SparseIndexerWorkloadSpec(
-        batch=1, seq_q=1, k_blocks=32768, h_idx=4, d_idx=64, top_k=256, is_int8=True
+        batch=1, seq_q=1, k_blocks=32768, h_idx=4, d_idx=128, top_k=256, is_int8=True
     ),
     SparseIndexerWorkloadSpec(
         batch=1, seq_q=1, k_blocks=131072, h_idx=16, d_idx=64, top_k=2048, is_int8=True
     ),
     SparseIndexerWorkloadSpec(
-        batch=1, seq_q=32, k_blocks=131072, h_idx=4, d_idx=64, top_k=256, is_int8=False
+        batch=1, seq_q=32, k_blocks=131072, h_idx=4, d_idx=128, top_k=256, is_int8=False
     ),
     SparseIndexerWorkloadSpec(
         batch=1, seq_q=128, k_blocks=131072, h_idx=4, d_idx=64, top_k=256, is_int8=False
@@ -54,7 +55,7 @@ _NV_RADIX_WORKLOADS: tuple[SparseIndexerWorkloadSpec, ...] = (
 
 _NV_PDL_WORKLOADS: tuple[SparseIndexerWorkloadSpec, ...] = (
     SparseIndexerWorkloadSpec(
-        batch=1, seq_q=1, k_blocks=32768, h_idx=4, d_idx=64, top_k=256, is_int8=True
+        batch=1, seq_q=1, k_blocks=32768, h_idx=4, d_idx=128, top_k=256, is_int8=True
     ),
     SparseIndexerWorkloadSpec(
         batch=1, seq_q=4, k_blocks=8192, h_idx=4, d_idx=64, top_k=256, is_int8=True

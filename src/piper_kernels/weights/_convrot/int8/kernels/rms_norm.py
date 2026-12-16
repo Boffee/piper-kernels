@@ -654,6 +654,8 @@ def convrot_int8_all_reduce_rms_norm_rotate_quantize_rows_kernel(
     has_static_scale: tl.constexpr,
     accelerator_backend: tl.constexpr,
     reciprocal_scale: tl.constexpr = False,
+    use_warp32: tl.constexpr = False,
+    pdl_launch_dependents: tl.constexpr = False,
 ):
     """Single-CTA-per-row fused ``all_reduce (+ residual) (+ rms_norm) + ConvRot + INT8``."""
     if tl.load(state_ptr + 2) != 0:
@@ -743,11 +745,13 @@ def convrot_int8_all_reduce_rms_norm_rotate_quantize_rows_kernel(
             block_k=block_k,
             accelerator_backend=accelerator_backend,
             reciprocal_scale=reciprocal_scale,
+            use_warp32=use_warp32,
         )
     else:
         tl.atomic_store(state_ptr + 2, base_step, sem="release", scope="gpu")
 
     _advance_step(state_ptr, base_step, rows)
+    gdc_launch_dependents(pdl_launch_dependents)
 
 
 __all__ = [

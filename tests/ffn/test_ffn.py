@@ -907,6 +907,8 @@ def test_sm70_rejects_convrot_int8_ffn_without_mutation(
         assert res._version == res_ver
         assert out._version == out_ver
 
+        # PyTorch 2.15 Dynamo rejects tracing unittest.mock.Mock; use a plain callable for compile.
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _device=None: (7, 0))
         torch.compiler.reset()
         compiled = torch.compile(
             lambda inp: ffn(inp, gu, down),

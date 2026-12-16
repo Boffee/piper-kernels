@@ -38,7 +38,7 @@ from ..engine import (
 
 PIPELINE_VOCAB_SIZE = 128_256
 FALLBACK_VOCAB_SIZE = 32_768
-PIPELINE_SAMPLE_BATCHES: tuple[int, ...] = (4, 16, 64)
+PIPELINE_SAMPLE_BATCHES: tuple[int, ...] = (1, 4, 16, 64)
 FALLBACK_SAMPLE_BATCHES: tuple[int, ...] = (1, 8, 32)
 VERIFY_DRAFT_TOKENS = 4
 
@@ -130,7 +130,12 @@ def make_sample_workload(
         logits = torch.zeros((batch_size, vocab_size), device=dev, dtype=torch.bfloat16)
     else:
         gen = torch.Generator(device="cpu").manual_seed(seed)
-        logits = torch.randn((batch_size, vocab_size), generator=gen, dtype=torch.bfloat16).to(dev)
+        logits_cpu = torch.randn((batch_size, vocab_size), generator=gen, dtype=torch.float32)
+        # Inject realistic peaked LLM top-token logits so stochastic top-k/top-p/min-p
+        # workloads exercise the top-64 fast path instead of overflowing into fallback.
+        peak = min(12, vocab_size)
+        logits_cpu[:, :peak] += torch.linspace(12.0, 8.5, peak, dtype=torch.float32)
+        logits = logits_cpu.to(device=dev, dtype=torch.bfloat16)
     return SampleWorkload(logits=logits, controls=controls)
 
 
@@ -151,9 +156,12 @@ def make_verify_workload(
             (batch_size, num_draft + 1, vocab_size), device=dev, dtype=torch.bfloat16
         )
     else:
-        target_logits = torch.randn(
-            (batch_size, num_draft + 1, vocab_size), generator=gen, dtype=torch.bfloat16
-        ).to(dev)
+        logits_cpu = torch.randn(
+            (batch_size, num_draft + 1, vocab_size), generator=gen, dtype=torch.float32
+        )
+        peak = min(12, vocab_size)
+        logits_cpu[..., :peak] += torch.linspace(12.0, 8.5, peak, dtype=torch.float32)
+        target_logits = logits_cpu.to(device=dev, dtype=torch.bfloat16)
     draft_tokens = torch.randint(
         0, vocab_size, (batch_size, num_draft), generator=gen, dtype=torch.int64
     ).to(dev)
@@ -397,6 +405,7 @@ def register_shared_stages[ArchT, BackendT: SamplingBackend](
             ),
             spill_key=lambda _s, c: (c.block_v, c.stage1_warps, c.compact_warps, c.reduce_warps),
             prepare=vendor.prepare_field("pipeline", build_pipeline_harness),
+            use_cuda_graph=True,
         ),
         vendor.register_field_stage(
             stage_id="sampling.fallback",

@@ -31,6 +31,7 @@ from ..engine import (
     collapse_runs,
     max_kernel_spills,
     register_stage,
+    unaligned_spills,
 )
 from ._harness import (
     KV_HEADS,
@@ -95,6 +96,7 @@ _PREFILL_AXES: Mapping[str | tuple[str, ...], Any] = {
     "tile": 64,
     "maxnreg": (None, 128, 168, 255),
     "ctas": Refine((1, 2, 4), coarse=lambda _t, s, _v: 2 if s[0] == 128 else 1),
+    "min_tiles_per_split": Refine((1, 2), coarse=1),
 }
 _PREFILL_DERIVE: Mapping[str, Any] = {
     "warps": lambda _t, s, f: 4 if (s[0] == 128 and f["bm"] == 64) else 8
@@ -291,6 +293,9 @@ def _validate_encoder_cand(
     nv_tuning.validate_tuning(candidate, arch=target.architecture)
 
 
+_ENCODER_I64_EXTRA = frozenset({"num_grps_per_side", "total_tokens", "grid_slots"})
+
+
 def _prepare_encoder(
     dev: torch.device, target: AcceleratorTarget
 ) -> StageHarness[tuple[str, int, int], nv_tuning.NvidiaEncoderConfig]:
@@ -329,10 +334,30 @@ def _prepare_encoder(
         return [_runner(pages, hd, bpw) for hd in (128, 256)]
 
     def spills(shape: tuple[str, int, int], cfg: nv_tuning.NvidiaEncoderConfig) -> int:
-        run = _spill_runner(shape[2], shape[1])
-        return max_kernel_spills(
-            target, [(nv_kernels.trellis_kv_viterbi_encode_paged_nvidia_kernel, lambda: run(cfg))]
+        tier, bpw, d = shape
+        head_dims = (d,) if tier == "smem" else (128, 256)
+        rt = max_kernel_spills(
+            target,
+            [
+                (
+                    nv_kernels.trellis_kv_viterbi_encode_paged_nvidia_kernel,
+                    lambda hd=hd: _spill_runner(hd, bpw)(cfg),
+                )
+                for hd in head_dims
+            ],
         )
+        i64 = max(
+            unaligned_spills(
+                target,
+                lambda hd=hd: _spill_runner(hd, bpw)(cfg),
+                kernels=(nv_kernels.trellis_kv_viterbi_encode_paged_nvidia_kernel,),
+                keep_ptr_div16=True,
+                widen_i64=lambda n: n in _ENCODER_I64_EXTRA or n.endswith(("_stride", "_s0")),
+                variants=(({}, {"is_value": True}),),
+            )
+            for hd in head_dims
+        )
+        return max(rt, i64)
 
     return StageHarness(
         runners=runners,
@@ -480,6 +505,7 @@ PDL_EPILOGUE = _NV.register_pdl_stage(
     disable_reason="standard epilogue launch (PDL disabled)",
     enable_reason="PDL gdc_wait + gdc_launch_dependents epilogue",
     prepare=_prepare_pdl_epilogue,
+    max_spill_bytes=8,
 )
 
 
@@ -524,6 +550,7 @@ PDL_MAX_PREP_GRID_X = _NV.register_field_stage(
     ),
     spill_key=lambda _s, _v: True,
     prepare=_prepare_pdl_max_prep_grid_x,
+    use_cuda_graph=True,
 )
 
 
@@ -562,6 +589,7 @@ PDL_MAX_EPILOGUE_TOKENS = _NV.register_field_stage(
     ),
     spill_key=lambda _s, _v: True,
     prepare=_prepare_pdl_max_epilogue_tokens,
+    use_cuda_graph=True,
 )
 
 __all__ = [

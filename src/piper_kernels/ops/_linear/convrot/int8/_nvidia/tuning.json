@@ -201,10 +201,7 @@
   },
   "sm89": {
     "inherits": "sm80",
-    "provenance": {
-      "source": "manual",
-      "gemm": {"source": "autotuned", "gpu": "NVIDIA L4", "arch": "sm89", "torch": "2.15.0+cu132", "triton": "3.9.0", "git": "6817c461"}
-    },
+    "provenance": {"source": "manual", "gemm": {"source": "autotuned", "gpu": "NVIDIA L4", "arch": "sm89", "torch": "2.15.0+cu132", "triton": "3.9.0", "git": "6817c461"}},
     "gemm": {
       "rules": [
         {
@@ -317,9 +314,51 @@
     "inherits": "sm80",
     "provenance": {
       "source": "manual",
-      "gemm": {"source": "autotuned", "gpu": "NVIDIA GeForce RTX 5090", "arch": "sm120", "torch": "2.15.0+cu132", "triton": "3.9.0", "git": "da71235c"}
+      "gemm": {
+        "source": "autotuned",
+        "gpu": "NVIDIA GeForce RTX 5090",
+        "arch": "sm120",
+        "torch": "2.15.0+cu132",
+        "triton": "3.9.0",
+        "git": "6a9e1a83",
+        "src_hash": "f243876c6f5e",
+        "zero_spill": true
+      },
+      "gemv": {
+        "source": "autotuned",
+        "gpu": "NVIDIA GeForce RTX 5090",
+        "arch": "sm120",
+        "torch": "2.15.0+cu132",
+        "triton": "3.9.0",
+        "git": "6a9e1a83",
+        "src_hash": "f243876c6f5e",
+        "zero_spill": true,
+        "cuda_graph": true
+      },
+      "use_pdl": {
+        "source": "autotuned",
+        "gpu": "NVIDIA GeForce RTX 5090",
+        "arch": "sm120",
+        "torch": "2.15.0+cu132",
+        "triton": "3.9.0",
+        "git": "6a9e1a83",
+        "src_hash": "f243876c6f5e",
+        "zero_spill": true,
+        "cuda_graph": true
+      },
+      "multi_gemm": {
+        "source": "autotuned",
+        "gpu": "NVIDIA GeForce RTX 5090",
+        "arch": "sm120",
+        "torch": "2.15.0+cu132",
+        "triton": "3.9.0",
+        "git": "6a9e1a83",
+        "src_hash": "f243876c6f5e",
+        "zero_spill": true
+      }
     },
-    "gemv": {"max_rows": 0},
+    "use_pdl": true,
+    "gemv": {"max_rows": 4, "min_out_features": 1024, "min_weight_bytes": 4194304},
     "multi_gemm": {"block_m": 32, "block_n": 64, "block_k": 128, "num_warps": 8, "num_stages": 4, "explicit_bias_fma": false},
     "gemm": {
       "residual_kernels": ["triton", "gluon_tma"],
@@ -328,8 +367,12 @@
         {"max_rows": 256, "max_out_features": 64, "cfg": {"kernel": "triton", "block_m": 16, "block_n": 32, "block_k": 128, "num_warps": 4, "num_stages": 4}},
         {"max_rows": 512, "max_out_features": 64, "cfg": {"kernel": "triton", "block_m": 16, "block_n": 32, "block_k": 128, "num_warps": 2, "num_stages": 4}},
         {"max_rows": 2048, "max_out_features": 64, "cfg": {"kernel": "triton", "block_m": 32, "block_n": 64, "block_k": 128, "num_warps": 8, "num_stages": 4}},
-        {"max_out_features": 64, "cfg": {"kernel": "triton", "block_m": 128, "block_n": 32, "block_k": 128, "num_warps": 4, "num_stages": 4}},
-        {"max_rows": 32, "max_out_features": 1024, "cfg": {"kernel": "triton", "block_m": 32, "block_n": 64, "block_k": 128, "num_warps": 8, "num_stages": 4}},
+        {"max_rows": 4096, "max_out_features": 64, "cfg": {"kernel": "triton", "block_m": 128, "block_n": 32, "block_k": 128, "num_warps": 4, "num_stages": 4}},
+        {
+          "max_out_features": 64,
+          "cfg": {"kernel": "triton", "block_m": 128, "block_n": 32, "block_k": 128, "num_warps": 4, "num_stages": 4, "group_m": 8, "explicit_bias_fma": true}
+        },
+        {"max_rows": 32, "max_out_features": 1024, "cfg": {"kernel": "triton", "block_m": 16, "block_n": 64, "block_k": 128, "num_warps": 8, "num_stages": 4}},
         {"max_rows": 256, "max_out_features": 1024, "cfg": {"kernel": "triton", "block_m": 64, "block_n": 32, "block_k": 128, "num_warps": 4, "num_stages": 4}},
         {"max_rows": 512, "max_out_features": 1024, "cfg": {"kernel": "triton", "block_m": 64, "block_n": 64, "block_k": 128, "num_warps": 4, "num_stages": 4}},
         {"max_rows": 1024, "max_out_features": 1024, "cfg": {"kernel": "triton", "block_m": 64, "block_n": 128, "block_k": 128, "num_warps": 4, "num_stages": 4}},
@@ -348,8 +391,9 @@
             "explicit_bias_fma": true
           }
         },
-        {"max_rows": 16, "max_out_features": 4096, "cfg": {"kernel": "triton", "block_m": 32, "block_n": 128, "block_k": 128, "num_warps": 2, "num_stages": 4}},
-        {"max_rows": 64, "max_out_features": 4096, "cfg": {"kernel": "triton", "block_m": 32, "block_n": 64, "block_k": 128, "num_warps": 8, "num_stages": 4}},
+        {"max_rows": 8, "max_out_features": 4096, "cfg": {"kernel": "triton", "block_m": 16, "block_n": 128, "block_k": 128, "num_warps": 8, "num_stages": 4}},
+        {"max_rows": 16, "max_out_features": 4096, "cfg": {"kernel": "triton", "block_m": 16, "block_n": 128, "block_k": 128, "num_warps": 8, "num_stages": 3}},
+        {"max_rows": 32, "max_out_features": 4096, "cfg": {"kernel": "triton", "block_m": 16, "block_n": 64, "block_k": 128, "num_warps": 4, "num_stages": 4}},
         {"max_rows": 128, "max_out_features": 4096, "cfg": {"kernel": "triton", "block_m": 64, "block_n": 64, "block_k": 128, "num_warps": 4, "num_stages": 4}},
         {
           "max_rows": 256,
@@ -376,10 +420,14 @@
           }
         },
         {"max_rows": 32, "cfg": {"kernel": "triton", "block_m": 32, "block_n": 64, "block_k": 128, "num_warps": 8, "num_stages": 4}},
+        {"max_rows": 64, "cfg": {"kernel": "triton", "block_m": 32, "block_n": 64, "block_k": 128, "num_warps": 8, "num_stages": 3}},
         {"max_rows": 128, "cfg": {"kernel": "triton", "block_m": 64, "block_n": 64, "block_k": 128, "num_warps": 4, "num_stages": 3}},
-        {"max_rows": 256, "cfg": {"kernel": "triton", "block_m": 128, "block_n": 128, "block_k": 128, "num_warps": 8, "num_stages": 4}},
         {
-          "max_rows": 4096,
+          "max_rows": 256,
+          "cfg": {"kernel": "triton", "block_m": 128, "block_n": 128, "block_k": 128, "num_warps": 8, "num_stages": 4, "group_m": 8, "explicit_bias_fma": true}
+        },
+        {
+          "max_rows": 1024,
           "cfg": {
             "kernel": "gluon_tma",
             "block_m": 128,

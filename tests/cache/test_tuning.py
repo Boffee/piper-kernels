@@ -71,15 +71,17 @@ def test_production_plan_parity_across_all_seven_canonical_gpus() -> None:
         assert not zero_copy_plan.s3_fifo.use_pdl
         assert not zero_copy_plan.transfer.use_pdl
 
+        small_w = 2 if arch in ("sm120", "sm121") else 4
+        large_bw = 2048 if arch in ("sm120", "sm121") else 4096
         for slot_bytes, exp_bw, exp_tiles, exp_warps in (
-            (128, 64, 1, 4),
-            (256, 64, 1, 4),
-            (1024, 256, 1, 4),
-            (4096, 1024, 1, 4),
+            (128, 64, 1, small_w),
+            (256, 64, 1, small_w),
+            (1024, 256, 1, small_w),
+            (4096, 1024, 1, small_w),
             (8192, 1024, 2, 8),
             (16384, 1024, 4, 8),
-            (20480, 4096, 2, 8),
-            (65536, 4096, 4, 8),
+            (20480, large_bw, 3 if large_bw == 2048 else 2, 8),
+            (65536, large_bw, 8 if large_bw == 2048 else 4, 8),
         ):
             tr = nv_backend.BACKEND.plan(
                 target,

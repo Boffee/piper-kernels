@@ -16,10 +16,11 @@ USE_PDL = _NV.register_pdl_stage(
     stage_id="slot_cache.use_pdl",
     description=(
         "Tune NVIDIA Programmatic Dependent Launch (PDL) overlap between S3-FIFO planners "
-        "and UVA byte-slab transfer kernels."
+        "and UVA byte-slab transfer kernels, plus EWMA wave-plan -> wave-map chains."
     ),
-    enable_reason="PDL planner -> transfer launch overlap",
+    enable_reason="PDL planner -> transfer and wave-plan -> wave-map launch overlap",
     prepare=_NV.prepare_field("use_pdl", build_pdl_harness),
+    use_cuda_graph=False,
 )
 
 __all__ = ["EWMA", "S3_FIFO", "TRANSFER", "USE_PDL"]

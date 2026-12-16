@@ -293,6 +293,8 @@ def test_all_reduce_rms_norm_rotate_quantize_kernel_compiles_zero_spills(
         "has_static_scale": False,
         "accelerator_backend": target.backend,
         "reciprocal_scale": target.backend == "hip",
+        "use_warp32": block_k <= 4096,
+        "pdl_launch_dependents": target.backend == "cuda" and target.arch >= 120,
     }
     source = ASTSource(
         int8_kernels.convrot_int8_all_reduce_rms_norm_rotate_quantize_rows_kernel,

@@ -18,6 +18,7 @@ from piper_kernels.ops._linear.convrot.int8._nvidia import tuning as nv_tuning
 
 from ..engine import (
     CandidateFamily,
+    ColdWeightRing,
     FixedCandidate,
     Guard,
     Refine,
@@ -32,6 +33,7 @@ from ..engine import (
     max_kernel_spills,
     prune_identical_tiers,
     register_stage,
+    run_cold_weight_ring,
 )
 from ._harness import (
     KernelProbeGroup,
@@ -60,7 +62,7 @@ _NV_NO_GEMV = replace(_NV, resolve=_resolve_no_gemv)
 # (rows, max_out_features) 2-D sweep grid:
 # - finite max_out_features tiers cover narrow routers (64), GQA K/V (1024), and hidden (4096)
 # - None catch-all tier covers wide FFN / large-model outputs (8192, 14336)
-_NVIDIA_ROW_TIERS: tuple[int, ...] = (16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192)
+_NVIDIA_ROW_TIERS: tuple[int, ...] = (8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192)
 _NVIDIA_OUT_TIERS: tuple[int | None, ...] = (64, 1024, 4096, None)
 _NVIDIA_GEMM_SHAPES: tuple[tuple[int, int | None], ...] = tuple(
     (rows, out_tier) for out_tier in _NVIDIA_OUT_TIERS for rows in _NVIDIA_ROW_TIERS
@@ -281,10 +283,6 @@ GEMM = register_stage(
                 },
                 where=(
                     Guard(
-                        "16-row tiles target non-TMA CUDA targets or narrow N<=64 routers",
-                        lambda t, s, c: c.block_m != 16 or (not t.supports_tma) or s[1] == 64,
-                    ),
-                    Guard(
                         "L2 tile swizzling (group_m > 0) only applies to large 128-row tiles",
                         lambda _t, _s, c: c.group_m == 0 or c.block_m >= 128,
                     ),
@@ -363,7 +361,9 @@ _NVIDIA_GEMV_WORKLOADS: tuple[tuple[int, int, int], ...] = (
     (1, 1024, 4096),
     (1, 2048, 4096),
     (1, 4096, 4096),
+    (1, 4096, 14336),
     (2, 2048, 4096),
+    (2, 4096, 14336),
     (4, 4096, 4096),
 )
 
@@ -383,29 +383,37 @@ def _prepare_nv_gemv(
         if cfg.max_rows <= 0:
             return 0
         probes: list[Callable[[], object]] = [
-            lambda ops=o: nv_launch.launch_dp4a_gemv(ops)
+            lambda ops=o: nv_launch.launch_dp4a_gemv(ops, use_pdl=target.supports_pdl)
             for o in (spill_fix.operands, spill_fix.bias_operands)
         ]
         return max_kernel_spills(target, [(nv_kernels.int8_dp4a_gemv_nvidia_kernel, probes)])
 
     def runners(_shape: str) -> list[Callable[[nv_tuning.NvidiaGemvTuning], torch.Tensor]]:
+        ring = ColdWeightRing(dev, dtype=torch.int8, seed=699)
         out: list[Callable[[nv_tuning.NvidiaGemvTuning], torch.Tensor]] = []
         for idx, (rows, n, k) in enumerate(_NVIDIA_GEMV_WORKLOADS):
             fix = make_prepared_fixture(
                 dev, rows=rows, out_features=n, in_features=k, seed=640 + idx
             )
+            w_views = ring.views(fix.operands.weight_qdata, max_slots=64)
 
             def _run(
-                cfg: nv_tuning.NvidiaGemvTuning, f: PreparedLinearFixture = fix
+                cfg: nv_tuning.NvidiaGemvTuning,
+                f: PreparedLinearFixture = fix,
+                weights: tuple[torch.Tensor, ...] = w_views,
             ) -> torch.Tensor:
-                return make_be(cfg).linear_prepared(
-                    f.operands.input_qdata,
-                    f.operands.input_scale,
-                    f.operands.weight_qdata,
-                    f.operands.weight_scale,
-                    None,
-                    f.dtype,
-                    target=target,
+                be = make_be(cfg)
+                return run_cold_weight_ring(
+                    weights,
+                    lambda w: be.linear_prepared(
+                        f.operands.input_qdata,
+                        f.operands.input_scale,
+                        w,
+                        f.operands.weight_scale,
+                        None,
+                        f.dtype,
+                        target=target,
+                    ),
                 )
 
             out.append(_run)
@@ -429,10 +437,6 @@ GEMV = _NV.register_field_stage(
         ),
         CandidateFamily(
             nv_tuning.NvidiaGemvTuning,
-            when=Guard(
-                "dp4a GEMV targets non-TMA CUDA schedules",
-                lambda t, _s: not t.supports_tma,
-            ),
             axes={
                 "max_rows": (1, 2, 4),
                 "min_out_features": (1024, 2048, 4096),
@@ -442,6 +446,75 @@ GEMV = _NV.register_field_stage(
     ),
     spill_key=lambda _s, c: c.max_rows > 0,
     prepare=_prepare_nv_gemv,
+    # Cold-weight rotating ring + hot shared activation inside CUDA Graph mirrors LLM decode.
+    use_cuda_graph=True,
+)
+
+
+# ---------------------------------------------------------------------------
+# NVIDIA Decode dp4a GEMV PDL Overlap (writable -> use_pdl)
+# ---------------------------------------------------------------------------
+
+_NVIDIA_PDL_WORKLOADS: tuple[tuple[int, int, int], ...] = (
+    (1, 4096, 4096),
+    (2, 4096, 4096),
+    (4, 4096, 4096),
+    (1, 2048, 4096),
+)
+
+
+def _prepare_nv_use_pdl(dev: torch.device, target: AcceleratorTarget) -> StageHarness[str, bool]:
+    make_vendor = _NV.field_backend(target, "use_pdl")
+
+    @cache
+    def make_be(use_pdl: bool) -> int8_dispatch.LinearBackend:
+        return int8_dispatch.LinearBackend(make_vendor(use_pdl))
+
+    spill_fix = make_prepared_fixture(dev, rows=1, out_features=4096, in_features=4096, seed=770)
+
+    def spills(_shape: str, use_pdl: bool) -> int:
+        probes: list[Callable[[], object]] = [
+            lambda ops=o: nv_launch.launch_dp4a_gemv(ops, use_pdl=use_pdl)
+            for o in (spill_fix.operands, spill_fix.bias_operands)
+        ]
+        return max_kernel_spills(target, [(nv_kernels.int8_dp4a_gemv_nvidia_kernel, probes)])
+
+    def runners(_shape: str) -> list[Callable[[bool], torch.Tensor]]:
+        out: list[Callable[[bool], torch.Tensor]] = []
+        for idx, (rows, n, k) in enumerate(_NVIDIA_PDL_WORKLOADS):
+            gen = torch.Generator(device=dev).manual_seed(660 + idx)
+            x = torch.randn((rows, k), generator=gen, device=dev, dtype=torch.bfloat16) * 0.1
+            fix = make_prepared_fixture(
+                dev, rows=rows, out_features=n, in_features=k, seed=670 + idx
+            )
+
+            def _run(
+                use_pdl: bool,
+                inp_x: torch.Tensor = x,
+                f: PreparedLinearFixture = fix,
+            ) -> torch.Tensor:
+                return make_be(use_pdl).linear(
+                    inp_x,
+                    f.operands.weight_qdata,
+                    f.operands.weight_scale,
+                    None,
+                    256,
+                )
+
+            out.append(_run)
+        return out
+
+    return StageHarness(runners=runners, spills=spills)
+
+
+USE_PDL = _NV.register_pdl_stage(
+    stage_id="convrot_int8_linear.use_pdl",
+    description=(
+        "Tune NVIDIA top-level use_pdl flag for unprepared prepare_input -> dp4a_gemv overlap."
+    ),
+    shape="decode",
+    enable_reason="PDL gdc_wait + gdc_launch_dependents on dp4a decode GEMV",
+    prepare=_prepare_nv_use_pdl,
 )
 
 
@@ -479,5 +552,6 @@ __all__ = [
     "GEMM",
     "GEMV",
     "MULTI_GEMM",
+    "USE_PDL",
     "build_nvidia_gemm_rules",
 ]

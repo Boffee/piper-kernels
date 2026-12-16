@@ -8,6 +8,8 @@ from __future__ import annotations
 import triton
 import triton.language as tl
 
+from piper_kernels._triton.primitives import gdc_launch_dependents, gdc_wait
+
 from ..contracts import EWMA_META_LEN, EWMA_RENORM_THRESH, EWMA_SAMPLE_K
 
 _META_LEN = tl.constexpr(EWMA_META_LEN)
@@ -625,6 +627,7 @@ def slot_cache_directory_plan_waves_kernel(
     block_q: tl.constexpr,
     block_scan: tl.constexpr,
     cm: tl.constexpr,
+    use_pdl: tl.constexpr = False,
 ):
     """Fused 1-launch O(K) host-less wave planner: scratch clear + optional stats + compaction."""
     if num_scratch > 0:
@@ -649,6 +652,7 @@ def slot_cache_directory_plan_waves_kernel(
     if (num_requested <= 0) | (item_count <= 0):
         _pad_neg_one(out_miss_items_ptr, 0, miss_cap, block_q)
         tl.store(out_num_misses_ptr, 0)
+        gdc_launch_dependents(use_pdl)
         return
 
     slot_base_i64 = tl.cast(slot_base, tl.int64)
@@ -734,6 +738,7 @@ def slot_cache_directory_plan_waves_kernel(
             q_base += block_q
 
     if not multi_tile:
+        gdc_launch_dependents(use_pdl)
         return
 
     n_misses = 0
@@ -753,6 +758,7 @@ def slot_cache_directory_plan_waves_kernel(
 
     _pad_neg_one(out_miss_items_ptr, n_misses, miss_cap, block_q)
     tl.store(out_num_misses_ptr, n_misses)
+    gdc_launch_dependents(use_pdl)
 
 
 @triton.jit
@@ -769,6 +775,7 @@ def slot_cache_build_wave_map_kernel(
     wave_idx,
     block: tl.constexpr,
     cm: tl.constexpr = "",
+    use_pdl: tl.constexpr = False,
 ):
     """Build one transient wave-only ``wave_to_slot`` mapping without mutating ``item_to_slot``."""
     offs = tl.arange(0, block)
@@ -780,6 +787,7 @@ def slot_cache_build_wave_map_kernel(
         tl.store(wave_to_slot_ptr + idx, neg_one, mask=idx < num_items, cache_modifier=cm)
         base += block
 
+    gdc_wait(use_pdl)
     raw_total = tl.load(num_misses_ptr).to(tl.int64)
     max_misses_i64 = tl.minimum(tl.cast(miss_cap, tl.int64), tl.cast(num_items, tl.int64))
     total_i64 = tl.minimum(tl.maximum(raw_total, 0), max_misses_i64)

@@ -551,6 +551,7 @@ def launch_directory_plan_waves(  # noqa: PLR0913 - validated host-less wave pla
             block_q=ewma_plan.fetch_block_q,
             block_scan=ewma_plan.fetch_block_scan,
             cm=ewma_plan.fetch_cache_modifier,
+            use_pdl=ewma_plan.use_pdl,
             num_warps=ewma_plan.fetch_num_warps,
         )
 
@@ -581,6 +582,7 @@ def launch_build_wave_map(
         SlotCacheInputs(max_copies=buf_size),
     )
 
+    pdl_kw = {"launch_pdl": True} if ewma_plan.use_pdl else {}
     with device_context(dev):
         kernels.slot_cache_build_wave_map_kernel[(1,)](
             miss_items if miss_cap > 0 else num_misses,
@@ -595,7 +597,9 @@ def launch_build_wave_map(
             wave,
             block=ewma_plan.wave_map_block,
             cm=ewma_plan.wave_map_cache_modifier,
+            use_pdl=ewma_plan.use_pdl,
             num_warps=ewma_plan.wave_map_num_warps,
+            **pdl_kw,
         )
 
 

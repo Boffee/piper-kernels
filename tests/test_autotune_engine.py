@@ -839,7 +839,7 @@ def test_all_registered_autotune_search_spaces_are_valid_on_cpu() -> None:
 
     # Partial-shape subsets must not drop candidates on missing catch-all dims.
     partial_frozen = engine.replace(nv_stages.FROZEN, shapes=((128, 16),))
-    assert "28 coarse / 84 total candidates" in engine.describe_stage_space(partial_frozen, sm120)
+    assert "28 coarse / 132 total candidates" in engine.describe_stage_space(partial_frozen, sm120)
 
     # Every field across all 32 vendor ArchTuning tables is writable (0 manual/report-only).
     coverage = engine.stage_coverage_summary()

@@ -93,6 +93,7 @@ class NvidiaArchTuning:
     gemm: NvidiaGemmTuning
     gemv: NvidiaGemvTuning
     multi_gemm: NvidiaMultiGemmTuning
+    use_pdl: bool = False
 
 
 BASELINE_GEMM_CONFIG = NvidiaGemmConfig(
@@ -191,12 +192,11 @@ def validate_tuning(tuning: NvidiaArchTuning, *, arch: str | None = None) -> Non
     """Validate physical, ABI, and completeness invariants for an NVIDIA INT8 linear table."""
     label = arch or "nvidia"
     gv = tuning.gemv
-    if (
-        not 0 <= gv.max_rows <= 4
-        or gv.min_out_features <= 0
-        or gv.min_weight_bytes < 0
-        or (arch is not None and AcceleratorTarget("cuda", arch).supports_tma and gv.max_rows > 0)
-    ):
+    if not isinstance(tuning.use_pdl, bool):
+        raise ValueError(f"{label}: use_pdl must be a bool, got {tuning.use_pdl!r}")
+    if arch is not None and tuning.use_pdl and not AcceleratorTarget("cuda", arch).supports_pdl:
+        raise ValueError(f"{label}: use_pdl=True requires hardware PDL support")
+    if not 0 <= gv.max_rows <= 4 or gv.min_out_features <= 0 or gv.min_weight_bytes < 0:
         raise ValueError(f"{label}: invalid NvidiaGemvTuning {gv}")
     _validate_multi_gemm(tuning.multi_gemm, label=label)
 
@@ -236,7 +236,7 @@ def validate_tuning(tuning: NvidiaArchTuning, *, arch: str | None = None) -> Non
 
 
 TUNING_DATA_PATH = Path(__file__).with_name("tuning.json")
-VENDOR_STAGES: frozenset[str] = frozenset({"gemv"})
+VENDOR_STAGES: frozenset[str] = frozenset({"gemv", "use_pdl"})
 ARCH_TUNINGS: Mapping[str, NvidiaArchTuning] = load_arch_tunings(TUNING_DATA_PATH, NvidiaArchTuning)
 
 

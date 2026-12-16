@@ -73,11 +73,25 @@ def _prepare_nv_pdl(dev: torch.device, target: AcceleratorTarget) -> StageHarnes
         ]
         return max_kernel_spills(target, ((qkv_prepare_kernel, probes),))
 
-    def _run_one(fix: QkvFixture, plan_base: QKVPreparePlan, use_pdl: bool) -> torch.Tensor:
+    def _run_one(
+        fix: QkvFixture,
+        plan_base: QKVPreparePlan,
+        prod_a: torch.Tensor,
+        prod_b: torch.Tensor,
+        prod_out: torch.Tensor,
+        use_pdl: bool,
+    ) -> torch.Tensor:
+        # Run a lightweight BF16 projection ahead of qkv_prepare_kernel so SM120 PDL
+        # measures real producer-tail -> consumer-prologue overlap rather than a solo launch.
+        torch.mm(prod_a, prod_b, out=prod_out)
         launch_prepare_attention_qkv(fix.operands, replace(plan_base, use_pdl=use_pdl))
         return fix.operands.q_out
 
     def runners(tokens: int) -> list[Callable[[bool], torch.Tensor]]:
+        gen = torch.Generator(device=dev).manual_seed(299 + tokens)
+        prod_a = torch.randn((tokens, 256), generator=gen, device=dev, dtype=torch.bfloat16)
+        prod_b = torch.randn((256, 256), generator=gen, device=dev, dtype=torch.bfloat16)
+        prod_out = torch.empty((tokens, 256), device=dev, dtype=torch.bfloat16)
         return [
             partial(
                 _run_one,
@@ -97,6 +111,9 @@ def _prepare_nv_pdl(dev: torch.device, target: AcceleratorTarget) -> StageHarnes
                     head_dim=head_dim,
                     num_sms=sms,
                 ),
+                prod_a,
+                prod_b,
+                prod_out,
             )
             for head_dim in HEAD_DIMS
             for idx, (qh, kvh, rope_dim) in enumerate(qkv_workloads(head_dim))
@@ -133,6 +150,7 @@ PREPARE_PDL = register_stage(
         candidate_patch=lambda tok, use_pdl: {"pdl_max_tokens": tok if use_pdl else 0},
         prepare=_prepare_nv_pdl,
         coarse_anchor_only=False,
+        use_cuda_graph=True,
     )
 )
 

@@ -23,6 +23,7 @@ from ..engine import (
     StageDefinition,
     StageHarness,
     VendorPlugin,
+    run_cold_weight_ring,
 )
 
 
@@ -115,8 +116,14 @@ def make_cached_plan_runner[CfgT](
     inp: LinearPlanInputs,
     *,
     label: str,
+    bitstream_ring: tuple[torch.Tensor, ...] | None = None,
 ) -> Callable[[CfgT], torch.Tensor]:
-    """Return a runner that caches ``plan_prepared`` outside timed ``do_bench`` loops."""
+    """Return a runner that caches ``plan_prepared`` outside timed ``do_bench`` loops.
+
+    When ``bitstream_ring`` is provided, parity/capture calls execute only slot 0 while
+    timed CUDA-Graph benchmarks iterate over the full cold-weight ring with one hot
+    shared activation tensor.
+    """
 
     @cache
     def _resolve_launch(cfg: CfgT) -> PreparedLaunchFn:
@@ -126,17 +133,24 @@ def make_cached_plan_runner[CfgT](
         return plan.kernel.launch
 
     def _run(cfg: CfgT) -> torch.Tensor:
-        _resolve_launch(cfg)(
-            fix.input_qdata,
-            fix.input_scale,
-            fix.bitstreams,
-            fix.block_scales,
-            fix.scale,
-            fix.row_offsets,
-            None,
-            fix.output,
-        )
-        return fix.output
+        launch = _resolve_launch(cfg)
+
+        def _step(bs_buf: torch.Tensor) -> torch.Tensor:
+            launch(
+                fix.input_qdata,
+                fix.input_scale,
+                bs_buf,
+                fix.block_scales,
+                fix.scale,
+                fix.row_offsets,
+                None,
+                fix.output,
+            )
+            return fix.output
+
+        if bitstream_ring is None:
+            return _step(fix.bitstreams)
+        return run_cold_weight_ring(bitstream_ring, _step)
 
     return _run
 

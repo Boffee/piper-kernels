@@ -655,6 +655,14 @@ def all_reduce_rms_norm_rotate_quantize_input(  # noqa: PLR0913 - public fused c
     row_slot_units = _cdiv(row_width_int, vec_elems)
     block_k = max(group_size, triton.next_power_of_2(row_width_int))
     num_warps = _select_fused_norm_warps(block_k)
+    # Keep grid=(rows,) for _advance_step; only enable warp32 when the launch preserves 1 CTA/row.
+    use_warp32, num_warps, grid_x, _ = warp32_launch_config(
+        resolved, rows, block_k, group_size, default_num_warps=num_warps
+    )
+    if grid_x != rows:
+        use_warp32 = False
+        num_warps = _select_fused_norm_warps(block_k)
+    pdl_launch_dependents = _use_pdl(resolved)
 
     is_vec16 = (input_2d.data_ptr() % 16 == 0) and (row_width_int % vec_elems == 0)
     row_units = row_width_int // vec_elems if is_vec16 else row_width_int
@@ -715,6 +723,8 @@ def all_reduce_rms_norm_rotate_quantize_input(  # noqa: PLR0913 - public fused c
             "has_static_scale": input_scale is not None,
             "accelerator_backend": resolved.backend,
             "reciprocal_scale": resolved.is_amd_hip,
+            "use_warp32": use_warp32,
+            "pdl_launch_dependents": pdl_launch_dependents,
         },
         num_warps=num_warps,
         warmup_only=warmup_only,

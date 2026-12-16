@@ -1434,9 +1434,9 @@ def test_async_copy_residual_compiles_without_spills(
     ("architecture", "paired", "k_masked"),
     arch_covering_params(
         [(p, km) for p in (False, True) for km in (False, True)],
-        primary=89,
-        split=(80,),
-        canaries=[(86, (False, True))],
+        primary=120,
+        split=(80, 89),
+        canaries=[(86, (False, True)), (121, (False, False))],
     ),
 )
 def test_sm8x_dp4a_gemv_kernels_compile_without_spills(architecture, paired, k_masked):
@@ -1472,6 +1472,7 @@ def test_sm8x_dp4a_gemv_kernels_compile_without_spills(architecture, paired, k_m
                 "second_has_bias": paired,
                 "n_masked": k_masked,
                 "k_masked": k_masked,
+                "pdl_wait": architecture >= 120,
             },
         ),
         target,
@@ -1518,7 +1519,12 @@ def test_sm8x_dp4a_gemv_kernels_compile_without_spills(architecture, paired, k_m
                 m_kern,
                 m_sig,
                 attrs=m_attrs,
-                constexprs={"num_projs": 4, "bias_mask": 0b1011, "k_masked": k_masked},
+                constexprs={
+                    "num_projs": 4,
+                    "bias_mask": 0b1011,
+                    "k_masked": k_masked,
+                    "pdl_wait": architecture >= 120,
+                },
             ),
             target,
             {"num_warps": gemv.GEMV_WARPS_N},

@@ -9,6 +9,8 @@ from __future__ import annotations
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
+from piper_kernels._triton.primitives import gdc_wait
+
 GEMV_WARPS_N = 4
 GEMV_VEC_U32 = 4
 GEMV_STEP_U32 = 32 * GEMV_VEC_U32  # 128 u32 = 512 INT8 elements per K step per warp.
@@ -77,6 +79,7 @@ def _dp4a_gemv_accum_4rows(
     layout_acc: gl.constexpr,
     n_masked: gl.constexpr,
     k_masked: gl.constexpr,
+    pdl_wait: gl.constexpr = False,
 ):
     """Accumulate up to 4 input rows against 4 output rows into INT32 warp sums."""
     layout_w: gl.constexpr = gl.BlockedLayout([1, _GL_VEC_U32], [1, 32], [_GL_WARPS_N, 1], [1, 0])
@@ -109,6 +112,8 @@ def _dp4a_gemv_accum_4rows(
         w2 = gl.convert_layout(w2, layout_acc)
         w3 = gl.convert_layout(w3, layout_acc)
 
+        if kb == 0:
+            gdc_wait(pdl_wait)
         x0_v = _load_vec(x_u32_ptr + z_w + kb, k_mask, k_masked, False)
         a0 = _dp4a_4(w0, w1, w2, w3, x0_v, a0, layout_acc, _GL_WARPS_N)
         if m > 1:
@@ -173,6 +178,7 @@ def int8_dp4a_gemv_nvidia_kernel(
     second_has_bias: gl.constexpr,
     n_masked: gl.constexpr,
     k_masked: gl.constexpr,
+    pdl_wait: gl.constexpr = False,
 ):
     """Zero-SMEM Gluon ``dp4a`` GEMV for single/paired ConvRot INT8 decode (``M = 1..4``)."""
     pid_n = gl.program_id(0)
@@ -185,7 +191,7 @@ def int8_dp4a_gemv_nvidia_kernel(
 
     layout_acc: gl.constexpr = gl.BlockedLayout([1, 1], [1, 32], [_GL_WARPS_N, 1], [1, 0])
     s0, s1, s2, s3 = _dp4a_gemv_accum_4rows(
-        x_u32_ptr, w_u32_ptr, pid_n, m, n, k_u32, layout_acc, n_masked, k_masked
+        x_u32_ptr, w_u32_ptr, pid_n, m, n, k_u32, layout_acc, n_masked, k_masked, pdl_wait
     )
     n_1d = pid_n * _GL_WARPS_N + gl.arange(0, _GL_WARPS_N, gl.SliceLayout(1, layout_acc))
     n_ok = n_1d < n
@@ -252,6 +258,7 @@ def int8_dp4a_multi_gemv_nvidia_kernel(
     num_projs: gl.constexpr,
     bias_mask: gl.constexpr,
     k_masked: gl.constexpr,
+    pdl_wait: gl.constexpr = False,
 ):
     """Zero-SMEM Gluon ``dp4a`` GEMV across 2..4 sibling weights for ``M = 1..4``."""
     pid_n = gl.program_id(0)
@@ -283,7 +290,7 @@ def int8_dp4a_multi_gemv_nvidia_kernel(
 
     layout_acc: gl.constexpr = gl.BlockedLayout([1, 1], [1, 32], [_GL_WARPS_N, 1], [1, 0])
     s0, s1, s2, s3 = _dp4a_gemv_accum_4rows(
-        x_u32_ptr, w_ptr, local_pid, m, n, k_u32, layout_acc, True, k_masked
+        x_u32_ptr, w_ptr, local_pid, m, n, k_u32, layout_acc, True, k_masked, pdl_wait
     )
     n_1d = local_pid * _GL_WARPS_N + gl.arange(0, _GL_WARPS_N, gl.SliceLayout(1, layout_acc))
     n_ok = n_1d < n

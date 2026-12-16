@@ -70,7 +70,9 @@ def _load_u32_word(
 ):
     """Load a 4-byte-aligned LE uint32 word within ``full_words`` (0 outside bounds)."""
     idx = (base_byte >> 2) + word_off.to(tl.int64)
-    return tl.load(u32_ptr + idx, mask=valid & (idx < full_words), other=0)
+    return tl.load(
+        u32_ptr + idx, mask=valid & (idx < full_words), other=0, eviction_policy="evict_first"
+    )
 
 
 @triton.jit

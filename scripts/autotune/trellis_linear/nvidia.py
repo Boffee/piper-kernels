@@ -20,6 +20,7 @@ from piper_kernels.ops._linear.convrot.trellis._nvidia import tuning as nv_tunin
 from .._precompile import is_capturing
 from ..engine import (
     CandidateFamily,
+    ColdWeightRing,
     FixedCandidate,
     Guard,
     Refine,
@@ -402,6 +403,8 @@ def _prepare_nv_gemv(
         )
         return max(single_spills, multi_spills(bs, rows, num_warps, cfg.rows_per_warp, cfg.warps_k))
 
+    ring = ColdWeightRing(dev, dtype=torch.uint8, seed=399)
+
     def runners(
         shape: tuple[int, int, int | None],
     ) -> list[Callable[[nv_tuning.NvidiaGemvConfig], torch.Tensor]]:
@@ -418,7 +421,15 @@ def _prepare_nv_gemv(
                 seed=300 + bs + rows + out_features + k,
             )
             inp = fixture_plan_inputs(target, fix, num_sms=num_sms)
-            out.append(make_cached_plan_runner(make_be, fix, inp, label="NVIDIA GEMV"))
+            out.append(
+                make_cached_plan_runner(
+                    make_be,
+                    fix,
+                    inp,
+                    label="NVIDIA GEMV",
+                    bitstream_ring=ring.views(fix.bitstreams, max_slots=48),
+                )
+            )
         return out
 
     return StageHarness(runners=runners, spills=spills)
@@ -473,6 +484,8 @@ GEMV = register_stage(
             block_size=s[0], max_rows=s[1], max_n_per_sm=s[2], cfg=c
         ),
         prepare=_prepare_nv_gemv,
+        # Cold-weight rotating ring + hot shared activation inside CUDA Graph mirrors LLM decode.
+        use_cuda_graph=True,
     )
 )
 
@@ -572,7 +585,9 @@ def _prepare_nv_use_pdl(dev: torch.device, target: AcceleratorTarget) -> StageHa
                 be_int8: convrot_int8_dispatch.LinearBackend = int8_be,
                 block_size: int = bs,
             ) -> torch.Tensor:
-                q_data, q_scale = be_int8.prepare_input(inp_x, block_size, target=target)
+                # ConvRot Hadamard rotation group_size is {16, 64, 256}, distinct from Trellis
+                # block_size (128 or 256).
+                q_data, q_scale = be_int8.prepare_input(inp_x, 256, target=target)
                 return trellis_dispatch.linear_prepared(
                     q_data,
                     q_scale,
@@ -703,10 +718,12 @@ GEMM_L2_CROSSOVER = register_stage(
 # NVIDIA TMA Scratch-Decode Budget Overrides (writable -> scratch)
 # ---------------------------------------------------------------------------
 
+# 96 MiB (12288x8192) and 192 MiB (16384x12288) weights cross both 64 MiB and 128 MiB TMA
+# thresholds and all tma_min_row_tile_product tiers (4608, 9216, 18432) for rows 384..768.
 _NVIDIA_SCRATCH_WORKLOADS: tuple[tuple[int, int, int, int], ...] = tuple(
     (rows, n, k, bs)
     for rows in (384, 512, 768)
-    for n, k, bs in ((8192, 4096, 256), (16384, 8192, 256))
+    for n, k, bs in ((12288, 8192, 256), (16384, 12288, 256))
 )
 
 

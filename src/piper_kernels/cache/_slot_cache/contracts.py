@@ -66,6 +66,7 @@ class SlotCacheEwmaPlan:
     wave_map_block: int
     wave_map_num_warps: int
     wave_map_cache_modifier: str
+    use_pdl: bool = False
 
 
 @dataclass(frozen=True, slots=True)

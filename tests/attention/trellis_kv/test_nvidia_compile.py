@@ -1417,7 +1417,7 @@ def test_trellis_kv_nvidia_sparse_union_and_encoder_plan() -> None:
             seq_q=64,
             q_heads=8,
             max_pages=512,
-            max_blocks=1024,
+            max_blocks=1536,
             is_sparse=True,
             sparse_per_query=True,
             active_pages_hint=512,

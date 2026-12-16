@@ -1740,8 +1740,14 @@ def test_nvidia_qkv_prepare_planner_preserves_pdl_and_occupancy_clamp() -> None:
         )
         assert pref.use_pdl is False
 
-    # Occupancy clamp cascades 8 -> 4 -> 2 -> 1 under min_ctas_per_sm=14 on 170-SM SM120.
-    # target_ctas = 170 * 14 = 2380; total_heads = 48.
+    # Occupancy clamp cascades 8 -> 4 -> 2 -> 1 under min_ctas_per_sm=14 on 170-SM SM80/SM89,
+    # while SM120 tunes mid-batch D=64 (<=256 tokens) directly to tokens_per_cta=2.
+    assert (
+        nvidia_backend.BACKEND.select_plan(
+            sm80, total_tokens=200, total_heads=48, head_dim=64, num_sms=170
+        ).tokens_per_cta
+        == 4
+    )
     assert (
         nvidia_backend.BACKEND.select_plan(
             sm120, total_tokens=64, total_heads=48, head_dim=64, num_sms=170
@@ -1758,7 +1764,7 @@ def test_nvidia_qkv_prepare_planner_preserves_pdl_and_occupancy_clamp() -> None:
         nvidia_backend.BACKEND.select_plan(
             sm120, total_tokens=200, total_heads=48, head_dim=64, num_sms=170
         ).tokens_per_cta
-        == 4
+        == 2
     )
     assert (
         nvidia_backend.BACKEND.select_plan(

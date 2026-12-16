@@ -1077,6 +1077,9 @@ def test_sm70_rejects_convrot_int8_linear_projections_gpu(
     assert torch.equal(h, h_orig)
     assert h._version == h_ver
 
+    # PyTorch 2.15 Dynamo rejects tracing unittest.mock.Mock; use a plain callable for compile.
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _device=None: (7, 0))
+
     @torch.compile(backend="eager", fullgraph=True, dynamic=True)
     def compiled_fn(inp: torch.Tensor) -> tuple[torch.Tensor, ...]:
         return linear_projections(inp, [(w1, b1), w2])

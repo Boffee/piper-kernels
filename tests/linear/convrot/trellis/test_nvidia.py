@@ -817,7 +817,7 @@ def test_gpu_sm120_misaligned_bitstream_rejected() -> None:
         (4, 1024, 8192, 256, 128, False, torch.float16, False),
         (3, 1024, 8192, 256, 144, False, torch.float16, False),
         (4, 1024, 8192, 256, 192, False, torch.float32, False),
-        (8, 1024, 4352, 256, 144, False, torch.bfloat16, True),
+        (8, 256, 4352, 256, 144, False, torch.bfloat16, True),
         # Variable-row SM120 across bs=64/128/256, M=1..8, warps_k, warps_n=2, & Split-K.
         (1, 77, 512, 64, None, True, torch.bfloat16, False),
         (4, 1024, 4096, 64, None, True, torch.float16, False),
@@ -831,10 +831,10 @@ def test_gpu_sm120_misaligned_bitstream_rejected() -> None:
         (1, 77, 256, 256, None, True, torch.bfloat16, False),
         (1, 77, 768, 256, None, True, torch.bfloat16, False),
         (2, 77, 1280, 256, None, True, torch.float16, False),
-        (1, 64, 65536, 256, None, True, torch.bfloat16, True),
+        (2, 64, 65536, 256, None, True, torch.bfloat16, True),
         (2, 4096, 2048, 256, None, True, torch.bfloat16, False),
         (4, 1024, 8192, 256, 128, True, torch.float16, False),
-        (8, 1024, 4352, 256, None, True, torch.bfloat16, True),
+        (8, 256, 4352, 256, None, True, torch.bfloat16, True),
     ],
     ids=[
         "m1-oddn-bs64-1blk-bf16",
@@ -864,7 +864,7 @@ def test_gpu_sm120_misaligned_bitstream_rejected() -> None:
         "m1-bs256-var-1blk",
         "m1-bs256-var-3blk-odd",
         "m2-bs256-var-5blk-odd",
-        "m1-bs256-var-64x65536-warps_k16-splitk",
+        "m2-bs256-var-64x65536-warps_k8-splitk",
         "m2-bs256-var-4096x2048-warps_n2",
         "m4-bs256-var-wholeblk-warps_k4",
         "m8-bs256-var-splitk-empty-tails",
@@ -1101,7 +1101,7 @@ def test_gpu_sm120_w8a8_gemv_compile_and_cuda_graph() -> None:
                 in_features=in_f,
                 block_size=bs,
                 stream_bytes=int(w_g.bitstreams.numel()),
-                require_splitk=expect_sk and rows <= 4,
+                require_splitk=expect_sk and rows >= 4,
             )
             torch.cuda.synchronize()
             graph = torch.cuda.CUDAGraph()
