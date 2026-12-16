@@ -1751,7 +1751,7 @@ def test_nvidia_batched_sparse_variable_trellis_schedule_policy() -> None:
             is_bs256 = block_size == 256
             is_sm12x = arch in (120, 121)
             exp_m1 = (
-                (4 if is_bs256 else 2, 2, 64 if is_bs256 else 128)
+                (4 if is_bs256 else 2, 2, 128)
                 if is_sm12x
                 else (
                     2 if (arch == 86 or is_bs256) else 1,
@@ -1788,10 +1788,10 @@ def test_nvidia_batched_sparse_variable_trellis_schedule_policy() -> None:
                 exp_nw_rpw = (
                     {
                         (True, 256): (4, 4),
-                        (True, 128): (4, 4),
+                        (True, 128): (4, 2),
                         (True, 64): (4, 2),
                         (False, 256): (4, 2),
-                        (False, 128): (2, 4),
+                        (False, 128): (2, 2),
                         (False, 64): (4, 4),
                     }[(is_down, kwargs["block_size"])]
                     if arch in (120, 121)

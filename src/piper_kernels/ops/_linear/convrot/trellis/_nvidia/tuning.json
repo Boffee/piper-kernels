@@ -145,7 +145,7 @@
         "arch": "sm120",
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
-        "git": "6a9e1a83",
+        "git": "e0a09cd5",
         "src_hash": "407d665b5d24",
         "zero_spill": true
       }

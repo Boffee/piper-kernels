@@ -23,8 +23,11 @@ from triton.compiler import ASTSource
 from triton.runtime.jit import JITFunction
 
 from piper_kernels._triton.targets import AcceleratorTarget
+from scripts.autotune import __main__ as cli_main
 from scripts.autotune import _precompile, engine
 from scripts.autotune.convrot_int8_conv3d import nvidia as nv_conv3d_stages
+from scripts.autotune.convrot_int8_linear import nvidia as nv_int8_linear_stages
+from scripts.autotune.moe import nvidia as nv_moe_stages
 from scripts.autotune.qkv_prepare import nvidia as nv_qkv_stages
 from scripts.autotune.trellis_kv import nvidia as nv_stages
 from scripts.autotune.trellis_linear import nvidia as nv_linear_stages
@@ -1901,3 +1904,192 @@ def test_unaligned_spills_widens_strides_strips_attrs_and_applies_variants(
     monkeypatch.setattr(engine, "capture_kernel_asts", lambda _fn, kernels=None: [])
     with pytest.raises(RuntimeError, match="without invoking target kernels"):
         engine.unaligned_spills(tgt, lambda: None)
+
+
+def test_bench_ms_routes_cold_l2_and_unrolled_cuda_graph_modes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify _bench_ms routes cold_l2 vs unrolled CUDA Graph and falls back cleanly on capture."""
+    events: list[str] = []
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(
+        engine,
+        "bench_cudagraph_cold_ms",
+        lambda _fn, *, warmup_ms, rep_ms: (events.append(f"cold:{warmup_ms}:{rep_ms}"), 1.25)[1],
+    )
+    monkeypatch.setattr(
+        engine.triton.testing,
+        "do_bench_cudagraph",
+        lambda _fn, *, rep, return_mode: (events.append(f"hot:{rep}:{return_mode}"), 0.75)[1],
+    )
+    monkeypatch.setattr(
+        engine.triton.testing,
+        "do_bench",
+        lambda _fn, *, warmup, rep, return_mode: (
+            events.append(f"eager:{warmup}:{rep}:{return_mode}"),
+            2.0,
+        )[1],
+    )
+
+    class _NoopWorkspace:
+        def __init__(self, _dev: object) -> None:
+            pass
+
+        def __enter__(self) -> _NoopWorkspace:
+            return self
+
+        def __exit__(self, *_exc: object) -> None:
+            pass
+
+    monkeypatch.setattr(engine, "GraphWorkspace", _NoopWorkspace)
+
+    assert engine._bench_ms(lambda: None, warmup_ms=2, rep_ms=5, use_cuda_graph=True) == 1.25
+    assert (
+        engine._bench_ms(lambda: None, warmup_ms=2, rep_ms=5, use_cuda_graph=True, cold_l2=False)
+        == 0.75
+    )
+    assert engine._bench_ms(lambda: None, warmup_ms=2, rep_ms=5, use_cuda_graph=False) == 2.0
+    assert events == ["cold:2:5", "hot:5:median", "eager:2:5:median"]
+
+    # Capture RuntimeError falls back to eager do_bench cleanly.
+    def _boom(_fn: object, *, warmup_ms: int, rep_ms: int) -> float:
+        del warmup_ms, rep_ms
+        raise RuntimeError("graph capture failed")
+
+    monkeypatch.setattr(engine, "bench_cudagraph_cold_ms", _boom)
+    assert engine._bench_ms(lambda: None, warmup_ms=3, rep_ms=7, use_cuda_graph=True) == 2.0
+    assert events[-1] == "eager:3:7:median"
+
+    # Ring-based GEMVs opt out of cold_l2 graph flushing; MoE decode GEMVs opt into cold-L2 graph.
+    assert nv_linear_stages.GEMV.use_cuda_graph is True
+    assert nv_linear_stages.GEMV.cold_l2 is False
+    assert nv_int8_linear_stages.GEMV.use_cuda_graph is True
+    assert nv_int8_linear_stages.GEMV.cold_l2 is False
+    assert nv_moe_stages.TRELLIS_GEMV.use_cuda_graph is True
+    assert nv_moe_stages.TRELLIS_GEMV.cold_l2 is True
+    assert nv_moe_stages.INT8_GEMV.use_cuda_graph is True
+    assert nv_moe_stages.INT8_GEMV.cold_l2 is True
+
+
+def test_cli_zero_spill_defaults_enabled_and_allow_spills_opt_out() -> None:
+    """Verify autotune CLI enforces zero-spill by default with --allow-spills opt-out."""
+    parser = cli_main._build_parser()
+    assert parser.parse_args(["moe"]).require_zero_spill is True
+    assert parser.parse_args(["moe", "--write"]).require_zero_spill is True
+    assert parser.parse_args(["moe", "--require-zero-spill"]).require_zero_spill is True
+    assert parser.parse_args(["moe", "--write", "--allow-spills"]).require_zero_spill is False
+
+
+def test_refine_screens_seeds_and_neighbors_across_all_runners_under_anchor_coarse(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify anchor-only coarse screening evaluates Refine seeds+neighbors on ALL runners."""
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    target = AcceleratorTarget("cuda", "sm120")
+
+    c_prod = _SampleCfg(bm=16, warps=2)
+    c_prod_refined = _SampleCfg(bm=16, warps=4)
+    c_anchor_king = _SampleCfg(bm=32, warps=2)
+    c_refined_global = _SampleCfg(bm=32, warps=4)  # Refine neighbor of c_anchor_king
+    c_slow = _SampleCfg(bm=64, warps=2)
+
+    # On anchor runner 1 alone, c_anchor_king beats c_refined_global (10.0 vs 12.0),
+    # so single-anchor Refine would drop c_refined_global when top_k=1. Across all 3
+    # runners, c_refined_global wins clearly on geometric mean (3.3 vs 10.0).
+    runner_latencies: dict[tuple[int, _SampleCfg], float] = {
+        (0, c_prod): 20.0,
+        (1, c_prod): 20.0,
+        (2, c_prod): 20.0,
+        (0, c_prod_refined): 18.0,
+        (1, c_prod_refined): 18.0,
+        (2, c_prod_refined): 18.0,
+        (0, c_anchor_king): 10.0,
+        (1, c_anchor_king): 10.0,
+        (2, c_anchor_king): 10.0,
+        (0, c_refined_global): 2.0,
+        (1, c_refined_global): 12.0,
+        (2, c_refined_global): 2.0,
+        (0, c_slow): 50.0,
+        (1, c_slow): 50.0,
+        (2, c_slow): 50.0,
+    }
+    calls: list[tuple[int, _SampleCfg]] = []
+
+    def _make_runner(idx: int) -> Any:
+        def _run(cfg: _SampleCfg) -> torch.Tensor:
+            calls.append((idx, cfg))
+            return torch.ones(4, dtype=torch.float32)
+
+        return _run
+
+    def _fake_bench(fn: object, _warmup: int, _rep: int) -> float:
+        assert callable(fn)
+        before = len(calls)
+        fn()
+        idx, cfg = calls[before]
+        return runner_latencies[(idx, cfg)]
+
+    defn = engine.StageDefinition(
+        stage_id="synthetic.refine_all_runners",
+        backends=("cuda",),
+        description="Refine full-runner screening test",
+        shapes=((128, 16),),
+        space=(
+            engine.CandidateFamily(
+                _SampleCfg,
+                axes={
+                    "bm": (16, 32, 64),
+                    "warps": engine.Refine((2, 4), coarse=2),
+                },
+            ),
+        ),
+        prod_cfg=lambda _arch, _s: c_prod,
+        prepare=lambda _d, _t: engine.StageHarness(runners=lambda _s: []),
+        coarse_anchor_only=True,
+    )
+    harness = engine.StageHarness(
+        runners=lambda _s: [_make_runner(0), _make_runner(1), _make_runner(2)]
+    )
+    report = engine.tune_stage(
+        defn,
+        harness,
+        target,
+        engine.TournamentConfig(coarse_anchor_only=True, top_k=1),
+        bench_fn=_fake_bench,
+    )
+    res = report.results[0]
+    assert res.winner == c_refined_global
+    # c_slow never reached Refine and was only evaluated on anchor runner 1.
+    assert {idx for idx, cfg in calls if cfg == c_slow} == {1}
+    # c_refined_global was evaluated on all 3 runners during Refine.
+    assert {idx for idx, cfg in calls if cfg == c_refined_global} == {0, 1, 2}
+
+
+def test_leaf_coverage_summary_classifies_writable_invariant_and_untuned_fields() -> None:
+    """Verify recursive leaf coverage honestly distinguishes tuned, invariant, and untuned knobs."""
+    rows = engine.leaf_coverage_summary()
+    assert rows
+    by_key = {(label, sec, fld): status for label, sec, fld, status in rows}
+    assert set(by_key.values()) == {"writable", "invariant", "untuned"}
+
+    # Rule tables and explicitly patched leaf fields are writable.
+    assert by_key[("attention/_trellis_kv/_nvidia", "frozen", "rules")] == "writable"
+    assert by_key[("attention/_qkv_prepare/_nvidia", "prepare", "pdl_max_tokens")] == "writable"
+    assert (
+        by_key[("ops/_linear/convrot/trellis/_nvidia", "gemm", "l2_small_weight_max_rows")]
+        == "writable"
+    )
+    assert by_key[("ops/_moe/_nvidia", "int8_gemv", "batched_warps_n")] == "writable"
+
+    # Hardware/ABI policy fields are classified as invariants.
+    assert (
+        by_key[("attention/_piper/_nvidia", "attention", "supports_quantized_query")] == "invariant"
+    )
+    assert (
+        by_key[("ops/_conv3d/convrot/int8/_amd", "convolution", "lds_only_fences")] == "invariant"
+    )
+
+    # Genuine untuned crossover/policy knobs are surfaced instead of hidden behind section status.
+    assert by_key[("ops/_linear/convrot/trellis/_nvidia", "gemm", "max_rows")] == "untuned"
+    assert by_key[("attention/_trellis_kv/_nvidia", "encoder", "l2_budget_mb")] == "untuned"
+    assert by_key[("attention/_qkv_prepare/_nvidia", "prepare", "min_ctas_per_sm")] == "untuned"

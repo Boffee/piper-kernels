@@ -39,6 +39,7 @@ from .engine import (
     discover_plugins,
     ephemeral_triton_cache,
     format_report,
+    leaf_coverage_summary,
     make_provenance,
     match_stage_selectors,
     report_to_dict,
@@ -78,9 +79,23 @@ def _print_list() -> None:
 
     coverage = stage_coverage_summary()
     if coverage:
-        sys.stdout.write("\nTuning table coverage (all tuning.json *.rules stages):\n")
+        sys.stdout.write("\nTuning table coverage (top-level sections):\n")
         for label, stage_name, status in coverage:
             sys.stdout.write(f"  {label:<40s} {stage_name:<16s} [{status}]\n")
+
+    leaves = leaf_coverage_summary()
+    if leaves:
+        counts: dict[str, int] = {}
+        untuned: list[tuple[str, str, str]] = []
+        for label, sec, fld, status in leaves:
+            counts[status] = counts.get(status, 0) + 1
+            if status == "untuned":
+                untuned.append((label, sec, fld))
+        summary = ", ".join(f"{k}={v}" for k, v in sorted(counts.items()))
+        sys.stdout.write(f"\nLeaf field coverage ({len(leaves)} fields: {summary}):\n")
+        for label, sec, fld in untuned:
+            leaf = f"{sec}.{fld}"
+            sys.stdout.write(f"  {label:<40s} {leaf:<42s} [untuned]\n")
 
 
 def _default_arch_for_stage(defn: StageDefinition[Any, Any]) -> str:
@@ -175,8 +190,19 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--all", action="store_true", help="Tune/describe all compatible stages.")
     parser.add_argument("--write", action="store_true", help="Update tuning JSON table in place.")
-    parser.add_argument(
-        "--require-zero-spill", action="store_true", help="Drop spilling candidates."
+    spill_group = parser.add_mutually_exclusive_group()
+    spill_group.add_argument(
+        "--require-zero-spill",
+        dest="require_zero_spill",
+        action="store_true",
+        default=True,
+        help="Drop candidates exceeding stage max_spill_bytes (default: enabled).",
+    )
+    spill_group.add_argument(
+        "--allow-spills",
+        dest="require_zero_spill",
+        action="store_false",
+        help="Allow candidates exceeding stage max_spill_bytes (debugging opt-out).",
     )
     cg_group = parser.add_mutually_exclusive_group()
     cg_group.add_argument(
