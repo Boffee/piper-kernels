@@ -42,9 +42,6 @@ _RESCALE_CONSTRAINTS = gl.constexpr(
 )
 
 
-# Whether FMAs that LLVM must not vectorize use opaque scalar assembly; see
-# amd_compiler_workarounds.USE_SCALAR_FMA. Kernels read it at compile time.
-_SCALAR_FMA: gl.constexpr = gl.constexpr(amd_compiler_workarounds.USE_SCALAR_FMA)
 _GL_MAGIC_ROUND_ZERO = gl.constexpr(8388608.0)  # 2^23 (0x4b000000) for RNE byte rounding.
 _GL_MAGIC_ROUND_MAX = gl.constexpr(8388863.0)  # 2^23 + 255 (0x4b0000ff) saturation ceiling.
 
@@ -70,25 +67,6 @@ def requires_64bit_context_offsets(
 ) -> bool:
     """Return whether local K/V byte offsets exceed unsigned 32-bit range."""
     return storage_sequence_length * head_dim > (1 << 32)
-
-
-@gluon.jit
-def scalar_fma(a, b, c):
-    """Compute ``gl.fma(a, b, c)`` without letting LLVM bundle it into vector FMAs.
-
-    RDNA4 has no packed FP32 FMA, so bundled FMAs only add register pressure.
-    Where that happens, one ``v_fma_f32`` per element keeps the same rounding.
-    """
-    if _SCALAR_FMA:
-        return gl.inline_asm_elementwise(
-            "v_fma_f32 $0, $1, $2, $3",
-            constraints="=v,v,v,v",
-            args=(a, b, c),
-            dtype=gl.float32,
-            is_pure=True,
-            pack=1,
-        )
-    return gl.fma(a, b, c)
 
 
 @gluon.jit
@@ -121,7 +99,7 @@ def _concat_vectors(left, right):
 
 
 @gluon.jit
-def four_fragments(value):
+def _four_fragments(value):
     a, b = split_columns(value)
     a0, a1 = split_columns(a)
     b0, b1 = split_columns(b)
@@ -130,7 +108,7 @@ def four_fragments(value):
 
 @gluon.jit
 def _eight_fragments(value):
-    a0, a1, b0, b1 = four_fragments(value)
+    a0, a1, b0, b1 = _four_fragments(value)
     a00, a01 = split_columns(a0)
     a10, a11 = split_columns(a1)
     b00, b01 = split_columns(b0)
@@ -324,7 +302,7 @@ def accumulate_chunk_value_means(
         tiles_shared.load(gl.SliceLayout(1, rhs_layout)),
         0,
     ).to(offset_type)
-    numerator_slices = four_fragments(numerator) if head_dim == 64 else _eight_fragments(numerator)
+    numerator_slices = _four_fragments(numerator) if head_dim == 64 else _eight_fragments(numerator)
     results = ()
     for column_tile in gl.static_range(head_dim // 16):
         feature_offsets = column_tile * 16 + gl.arange(0, 16, gl.SliceLayout(0, rhs_layout)).to(
@@ -340,33 +318,6 @@ def accumulate_chunk_value_means(
         acc_slice = wmma(lhs_low, tile_means, acc_slice)
         results += (gl.convert_layout(acc_slice.reshape([1, 64, 16]), MMA_LAYOUT),)
     return gl.convert_layout(_join_matrix(results), MMA_LAYOUT)
-
-
-@gluon.jit
-def qk_fp32_center_bias(
-    query_ptr,
-    stored_query_block,
-    key_center_ptr,
-    query_scale,
-    rows,
-    use_64bit_query_offsets: gl.constexpr,
-    head_dim: gl.constexpr,
-    row_layout: gl.constexpr,
-):
-    """Compute Q64 @ H(K_mean)^T * Q_scale bias in FP32 via L1-cached packed Q reads."""
-    offset_type: gl.constexpr = gl.int64 if use_64bit_query_offsets else gl.uint32
-    words = query_ptr.to(gl.pointer_type(gl.uint32))
-    row_words = (stored_query_block.to(offset_type) * 64 + rows[None, :].to(offset_type)) * (
-        head_dim // 4
-    )
-    acc = gl.full([1, 64], 0.0, gl.float32, row_layout)
-    for d_word in range(head_dim // 4):
-        word32 = gl.load(words + row_words + d_word)
-        d_base = d_word * 4
-        for byte in gl.static_range(4):
-            q_val = (word32 >> (byte * 8)).to(gl.int8).to(gl.float32) * query_scale
-            acc = gl.fma(q_val, gl.load(key_center_ptr + d_base + byte), acc)
-    return acc
 
 
 @gluon.jit
@@ -486,7 +437,7 @@ def pv_tiles(
     """
     head_dim: gl.constexpr = numerator.shape[2]
     use_biased_init: gl.constexpr = not two_tiles
-    packed = _eight_fragments(probability) if two_tiles else four_fragments(probability)
+    packed = _eight_fragments(probability) if two_tiles else _four_fragments(probability)
     fragments = ()
     for k in gl.static_range(8 if two_tiles else 4):
         fragment: gl.tensor = packed[k]
@@ -500,7 +451,7 @@ def pv_tiles(
     offset_type: gl.constexpr = gl.int64 if use_64bit_context_offsets else gl.uint32
     start_0 = gl.convert_layout(tile_0, gl.SliceLayout(1, VECTOR_LAYOUT)).to(offset_type) * 64
     start_1 = gl.convert_layout(tile_1, gl.SliceLayout(1, VECTOR_LAYOUT)).to(offset_type) * 64
-    numerators = four_fragments(numerator) if head_dim == 64 else _eight_fragments(numerator)
+    numerators = _four_fragments(numerator) if head_dim == 64 else _eight_fragments(numerator)
     results = ()
     for group in gl.static_range(head_dim // 32):
         for column_tile in gl.static_range(group * 2, group * 2 + 2):
@@ -537,3 +488,20 @@ def pv_tiles(
         with gl.amd.warp_pipeline_stage("pv", priority=3):
             pass
     return _join_matrix(results)
+
+
+__all__ = [
+    "ATTENTION_LLVM_FN_ATTRS",
+    "MMA_LAYOUT",
+    "VECTOR_LAYOUT",
+    "concat_columns",
+    "pack_scaled_probabilities",
+    "pv_tiles",
+    "qk_tiles",
+    "query_fragments",
+    "requires_64bit_context_offsets",
+    "requires_64bit_query_offsets",
+    "rescale_numerator",
+    "softmax_fragment",
+    "split_columns",
+]

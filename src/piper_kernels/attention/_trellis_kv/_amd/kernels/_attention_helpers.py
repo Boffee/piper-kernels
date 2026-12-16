@@ -8,74 +8,40 @@ from __future__ import annotations
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
-
-# Pinned even/odd VOPD accumulator tables (v[16:143] for D=256, v[16:79] for D=128).
-# Scaling acc FIRST hides uint8_int8_wmma writeback latency on v[0:7]/v[8:15], and subtracting
-# the WMMA bias (0xbe22f983 = -0x3e22f983) before scaling eliminates FP32 cancellation error
-# in 12 VOPD cycles with zero scratch VGPRs.
-def _make_vopd_acc_asm(base: int, pv_base: int) -> str:
-    p = pv_base
-    a = base
-    return "\n\t".join(
-        [
-            f"v_dual_mul_f32 v{a + 0}, $24, v{a + 0} :: v_dual_mul_f32 v{a + 1}, $24, v{a + 1};",
-            f"v_dual_mul_f32 v{a + 2}, $24, v{a + 2} :: v_dual_mul_f32 v{a + 3}, $24, v{a + 3};",
-            f"v_dual_mul_f32 v{a + 4}, $24, v{a + 4} :: v_dual_mul_f32 v{a + 5}, $24, v{a + 5};",
-            f"v_dual_mul_f32 v{a + 6}, $24, v{a + 6} :: v_dual_mul_f32 v{a + 7}, $24, v{a + 7};",
-            f"v_dual_add_f32 v{p + 0}, $26, v{p + 0} :: v_dual_add_f32 v{p + 1}, $26, v{p + 1};",
-            f"v_dual_add_f32 v{p + 2}, $26, v{p + 2} :: v_dual_add_f32 v{p + 3}, $26, v{p + 3};",
-            f"v_dual_add_f32 v{p + 4}, $26, v{p + 4} :: v_dual_add_f32 v{p + 5}, $26, v{p + 5};",
-            f"v_dual_add_f32 v{p + 6}, $26, v{p + 6} :: v_dual_add_f32 v{p + 7}, $26, v{p + 7};",
-            f"v_dual_fmac_f32 v{a + 0}, $25, v{p + 0} :: v_dual_fmac_f32 v{a + 1}, $25, v{p + 1};",
-            f"v_dual_fmac_f32 v{a + 2}, $25, v{p + 2} :: v_dual_fmac_f32 v{a + 3}, $25, v{p + 3};",
-            f"v_dual_fmac_f32 v{a + 4}, $25, v{p + 4} :: v_dual_fmac_f32 v{a + 5}, $25, v{p + 5};",
-            f"v_dual_fmac_f32 v{a + 6}, $25, v{p + 6} :: v_dual_fmac_f32 v{a + 7}, $25, v{p + 7};",
-        ]
-    )
-
-
-def _make_vopd_acc_con(base: int, pv_base: int) -> str:
-    outs = ",".join(f"={{v{base + i}}}" for i in range(8))
-    tied = ",".join(str(i) for i in range(8))
-    pvs = ",".join(f"{{v{pv_base + i}}}" for i in range(8))
-    return f"{outs},{tied},{pvs},v,v,s"
-
-
-_INIT_ACC8_ASM = gl.constexpr(
-    tuple(
-        "\n\t".join(
-            f"v_dual_mov_b32 v{16 + idx * 8 + j}, 0 :: v_dual_mov_b32 v{16 + idx * 8 + j + 1}, 0;"
-            for j in (0, 2, 4, 6)
-        )
-        for idx in range(16)
-    )
+from piper_kernels.attention._kernels.piper._amd.isa import (  # noqa: F401
+    _CVT_SCALE_ASM,
+    _CVT_SCALE_CON,
+    _INIT_ACC8_ASM,
+    _INIT_ACC8_CON,
+    _UPD_ACC8_VOPD_ASM,
+    _UPD_ACC8_VOPD_CON,
 )
-_INIT_ACC8_CON = gl.constexpr(
-    tuple(",".join(f"={{v{16 + idx * 8 + i}}}" for i in range(8)) + ",v" for idx in range(16))
+from piper_kernels.attention._kernels.piper._amd.isa import (
+    f32_hi as _f32_hi,
 )
-_UPD_ACC8_VOPD_ASM = gl.constexpr(
-    tuple(_make_vopd_acc_asm(16 + idx * 8, (idx & 1) * 8) for idx in range(16))
+from piper_kernels.attention._kernels.piper._amd.isa import (
+    f32_lo as _f32_lo,
 )
-_UPD_ACC8_VOPD_CON = gl.constexpr(
-    tuple(_make_vopd_acc_con(16 + idx * 8, (idx & 1) * 8) for idx in range(16))
+from piper_kernels.attention._kernels.piper._amd.isa import (  # noqa: F401
+    init_acc8_pinned as _init_acc8_pinned,
 )
-
-# Pinned v[0:7] / v[8:15] int32->f32 + q_scale dual-issue VOPD multiply (hides scale/mask LDS).
-_CVT_SCALE_ASM = gl.constexpr(
-    tuple(
-        "\n\t".join(
-            [*(f"v_cvt_f32_i32 ${i}, v{b + i};" for i in range(8))]
-            + [
-                f"v_dual_mul_f32 v{b + j}, $16, v{b + j} :: "
-                f"v_dual_mul_f32 v{b + j + 1}, $16, v{b + j + 1};"
-                for j in (0, 2, 4, 6)
-            ]
-        )
-        for b in (0, 8)
-    )
+from piper_kernels.attention._kernels.piper._amd.isa import (  # noqa: F401
+    lds_store_b32_nowait as _lds_store_b32_nowait,
 )
-_CVT_SCALE_CON = gl.constexpr(
-    tuple(",".join(f"={{v{b + i}}}" for i in range(8)) + ",0,1,2,3,4,5,6,7,v" for b in (0, 8))
+from piper_kernels.attention._kernels.piper._amd.isa import (
+    pack_u32x2 as _pack_u32x2,
+)
+from piper_kernels.attention._kernels.piper._amd.isa import (
+    sched_barrier as _sched_barrier,
+)
+from piper_kernels.attention._kernels.piper._amd.isa import (
+    swizzle_xor16_f32 as _swizzle_xor16_f32,
+)
+from piper_kernels.attention._kernels.piper._amd.isa import (  # noqa: F401
+    upd_acc8_vopd as _upd_acc8_vopd,
+)
+from piper_kernels.attention._kernels.piper._amd.isa import (  # noqa: F401
+    wait_dscnt0 as _wait_dscnt0,
 )
 
 # In-place int32 add into pinned v[0:7] / v[8:15] for 2-warp Split-D QK partial merge.
@@ -94,27 +60,12 @@ _ADD_QK8_CON = gl.constexpr(
 
 
 # ---------------------------------------------------------------------------
-# Bit-Packing, Barriers, and LDS Load/Store Primitives
+# Bit-Packing, Barriers, and LDS Load/Store Primitives (Trellis-specific)
 # ---------------------------------------------------------------------------
 @gluon.jit
 def _alignbit(hi, lo, shift):
     """Extract low 32 bits of ``(hi:lo) >> shift`` (lowers to v_alignbit_b32)."""
     return (((hi.to(gl.uint64) << 32) | lo.to(gl.uint64)) >> shift).to(gl.uint32)
-
-
-@gluon.jit
-def _f32_lo(u64):
-    return u64.to(gl.uint32).to(gl.float32, bitcast=True)
-
-
-@gluon.jit
-def _f32_hi(u64):
-    return (u64 >> 32).to(gl.uint32).to(gl.float32, bitcast=True)
-
-
-@gluon.jit
-def _pack_u32x2(lo, hi):
-    return lo.to(gl.uint64) | (hi.to(gl.uint64) << 32)
 
 
 @gluon.jit
@@ -129,17 +80,6 @@ def _gload_b128_u32x4(base_ptr, word_off):
     lo = gl.load(p64)
     hi = gl.load(p64 + 1)
     return lo.to(gl.uint32), (lo >> 32).to(gl.uint32), hi.to(gl.uint32), (hi >> 32).to(gl.uint32)
-
-
-@gluon.jit
-def _sched_barrier():
-    """Compiler scheduling fence preventing LLVM SLP / live-range bloat across stages."""
-    gl.inline_asm("", (), [], (), is_pure=False)
-
-
-@gluon.jit
-def _wait_dscnt0():
-    gl.inline_asm("s_wait_dscnt 0x0;", (), [], (), is_pure=False)
 
 
 @gluon.jit
@@ -262,17 +202,6 @@ def _lds_load_4u32(
 
 
 @gluon.jit
-def _lds_store_b32_nowait(addr, val, off: gl.constexpr = 0):
-    gl.inline_asm(
-        f"ds_store_b32 $0, $1 offset:{off};",
-        ("v", "v"),
-        [addr, val],
-        (),
-        is_pure=False,
-    )
-
-
-@gluon.jit
 def _lds_store_4u64(
     base_addr,
     v0,
@@ -330,11 +259,6 @@ def _swizzle_xor_f32(x, mask_hex: gl.constexpr):
         is_pure=False,
         pack=1,
     )
-
-
-@gluon.jit
-def _swizzle_xor16_f32(x):
-    return _swizzle_xor_f32(x, "0x401f")
 
 
 @gluon.jit
@@ -963,50 +887,6 @@ def _exp_sum_pack_8_lds(
     )
     _sched_barrier()
     return _pack_u32x2(lo, hi), s_loc
-
-
-@gluon.jit
-def _init_acc8_pinned(idx: gl.constexpr, dummy_vec):
-    return gl.inline_asm_elementwise(
-        _INIT_ACC8_ASM[idx],
-        _INIT_ACC8_CON[idx],
-        [dummy_vec],
-        dtype=(gl.float32,) * 8,
-        is_pure=False,
-        pack=1,
-    )
-
-
-@gluon.jit
-def _upd_acc8_vopd(acc8, pv, alpha, pv_s_mul, s_neg_bias, idx: gl.constexpr):
-    return gl.inline_asm_elementwise(
-        _UPD_ACC8_VOPD_ASM[idx],
-        _UPD_ACC8_VOPD_CON[idx],
-        [
-            acc8[0],
-            acc8[1],
-            acc8[2],
-            acc8[3],
-            acc8[4],
-            acc8[5],
-            acc8[6],
-            acc8[7],
-            pv[0].to(gl.float32, bitcast=True),
-            pv[1].to(gl.float32, bitcast=True),
-            pv[2].to(gl.float32, bitcast=True),
-            pv[3].to(gl.float32, bitcast=True),
-            pv[4].to(gl.float32, bitcast=True),
-            pv[5].to(gl.float32, bitcast=True),
-            pv[6].to(gl.float32, bitcast=True),
-            pv[7].to(gl.float32, bitcast=True),
-            alpha,
-            pv_s_mul,
-            s_neg_bias,
-        ],
-        dtype=(gl.float32,) * 8,
-        is_pure=False,
-        pack=1,
-    )
 
 
 # ---------------------------------------------------------------------------

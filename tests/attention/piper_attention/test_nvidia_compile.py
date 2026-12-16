@@ -1,4 +1,4 @@
-"""Offline smoke coverage after separating NVIDIA dense Piper execution."""
+"""Offline smoke coverage for NVIDIA dense Piper direct-MMA ``cp.async`` kernels."""
 
 import sys
 from collections.abc import Callable
@@ -17,198 +17,157 @@ from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
 from triton.experimental.gluon._runtime import GluonASTSource
 
-from piper_kernels._triton.mixed_int8 import _MixedInt8StageHook
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention._piper import dispatch as _piper_dispatch
 from piper_kernels.attention._piper import kernels as _piper_kernels
 from piper_kernels.attention._piper._nvidia.kernels import piper_attention_nvidia_kernel
-from piper_kernels.attention._piper.dispatch import select_execution_plan
+from piper_kernels.attention._piper.contracts import PiperAttentionInputs, WindowMode
 
 pytestmark = pytest.mark.skipif(
     sys.platform != "linux", reason="offline compiler coverage on Linux"
 )
 
+_NVIDIA_SMEM_LIMIT_BYTES = 99 * 1024
 
-def _compile_nvidia_gluon_dense(
-    monkeypatch: pytest.MonkeyPatch,
+
+def _compile_nvidia_sync_dense(
     architecture: int,
     head_dim: int,
-    window_mode: str,
+    window_mode: WindowMode,
     store_lse: bool,
-    full_launch: bool,
-    quantized_query: bool,
     *,
+    block_m: int | None = None,
     has_sink: bool = False,
-    aligned_output: bool | None = None,
+    aligned_output: bool = True,
+    dtype: str = "bf16",
 ) -> str:
-    causal = window_mode != "none"
-    plan = select_execution_plan(
+    plan = _piper_dispatch.plan_attention(
         AcceleratorTarget("cuda", f"sm{architecture}"),
-        head_dim=head_dim,
-        is_causal=causal,
-        quantized_query=quantized_query,
-        window_mode=window_mode,
+        PiperAttentionInputs(head_dim=head_dim, window_mode=window_mode),
     )
+    resolved_bm = plan.block_m if block_m is None else block_m
     constants = {
         "query_heads_per_kv_head": 3,
         "head_dim": head_dim,
         "window_mode": window_mode,
+        "block_m": resolved_bm,
+        "aligned_output": aligned_output,
         "store_lse": store_lse,
         "has_sink": has_sink,
-        "block_q": plan.block_m,
-        "quantize_query": plan.fuse_query_quantization,
-        "full_query": full_launch,
-        "aligned_output": full_launch if aligned_output is None else aligned_output,
     }
-    if plan.fuse_query_quantization:
-        constants["query_scale_ptr"] = None
     if not store_lse:
         constants["lse_ptr"] = None
     if not has_sink:
         constants["sinks_ptr"] = None
-    signature = {
-        name: "i32" for name in piper_attention_nvidia_kernel.arg_names if name not in constants
-    }
+    kernel = piper_attention_nvidia_kernel
+    signature = {name: "i32" for name in kernel.arg_names if name not in constants}
     signature.update(
-        query_ptr="*bf16" if plan.fuse_query_quantization else "*i8",
+        query_ptr="*i8",
         key_ptr="*i8",
         value_ptr="*i8",
-        query_scale_ptr="constexpr" if plan.fuse_query_quantization else "*fp32",
+        query_scale_ptr="*fp32",
         key_scale_ptr="*fp32",
         key_center_ptr="*fp32",
         multiplier_ptr="*fp32",
         value_mean_ptr="*fp32",
-        output_ptr="*bf16",
-        softmax_scale="fp32",
+        output_ptr=f"*{dtype}",
+        stride_ob="i64",
+        stride_oh="i64",
+        stride_om="i64",
+        stride_lb="i64",
+        stride_lh="i64",
+        stride_lm="i64",
+        stride_s="i64",
         window_left="i64",
         window_right="i64",
     )
     signature["lse_ptr"] = "*fp32" if store_lse else "constexpr"
     signature["sinks_ptr"] = "*fp32" if has_sink else "constexpr"
-    if has_sink:
-        signature.update(stride_s="i64")
-    # A launch specializes pointers, K64/Q64-padded storage lengths, and Q strides
-    # as 16-byte aligned, which every cp.async copy requires. Window coordinates and
-    # output strides stay unspecialized.
-    aligned = [
-        name
-        for name in signature
-        if name not in constants
-        and (name.endswith(("_ptr", "_storage")) or name.startswith("stride_q"))
-    ]
     attrs = {
-        (piper_attention_nvidia_kernel.arg_names.index(name),): [["tt.divisibility", 16]]
-        for name in aligned
+        (kernel.arg_names.index(name),): [["tt.divisibility", 16]]
+        for name in signature
+        if name not in constants and name.endswith("_ptr")
     }
-    options = {"num_warps": 4, "num_stages": 1}
+    options: dict[str, object] = {"num_warps": resolved_bm // 16, "num_stages": 1}
     if plan.max_registers is not None:
         options["maxnreg"] = plan.max_registers
-    # Install only the compiler-stage rewrite; no device/driver probe is needed.
-    monkeypatch.setattr(
-        triton.knobs.runtime, "add_stages_inspection_hook", _MixedInt8StageHook(None)
-    )
     compiled = triton.compile(
-        GluonASTSource(piper_attention_nvidia_kernel, signature, constexprs=constants, attrs=attrs),
+        GluonASTSource(kernel, signature, constexprs=constants, attrs=attrs),
         target=cuda_target(architecture),
         options=options,
     )
     assert compiled.asm["cubin"]
+    assert compiled.metadata.shared <= _NVIDIA_SMEM_LIMIT_BYTES
     ptx = compiled.asm["ptx"]
     assert ".s32.s8.s8.s32" in ptx
     assert ".s32.u8.s8.s32" in ptx
     assert "piper_attention_u8s8_dot_marker" not in ptx
-    assert stack_frame_bytes(compiled) <= ATTENTION_STACK_BUDGET_BYTES
+    stack_bytes = stack_frame_bytes(compiled)
+    assert stack_bytes <= (0 if head_dim in (64, 128) else min(48, ATTENTION_STACK_BUDGET_BYTES))
     return ptx
 
 
-# Primary NVIDIA architectures cover distinct dense Gluon codegen paths:
-# - SM80: full-launch pre-quantized/fused paths across D64/D128 and all window modes.
-# - SM89 / SM120: full/strided launches across D64/D128 and window modes (skipping
-#   quantized_query=True at D128, where select_execution_plan ignores quantized_query).
-# SM86 compiles identical PTX to SM89 and is covered by a dedicated smoke canary below.
 _DENSE_WINDOW_MODES = (("none", False), ("causal", False), ("windowed", True))
-_NVIDIA_GLUON_DENSE_CASES = [
+_NVIDIA_SYNC_DENSE_CASES = [
     pytest.param(
         arch,
         head_dim,
         window_mode,
         store_lse,
-        full_launch,
-        quantized_query,
-        id=(
-            f"sm{arch}-d{head_dim}-{window_mode}-"
-            f"{'full' if full_launch else 'strided'}-{'qq' if quantized_query else 'fpq'}"
-        ),
+        id=f"sm{arch}-d{head_dim}-{window_mode}-{'lse' if store_lse else 'nolse'}",
     )
     for arch in (80, 89, 120)
-    for head_dim in (64, 128)
+    for head_dim in (64, 128, 256)
     for window_mode, store_lse in _DENSE_WINDOW_MODES
-    for full_launch in ((True,) if arch == 80 else (False, True))
-    for quantized_query in ((False, True) if arch != 80 and head_dim == 64 else (False,))
 ]
 
 
 @pytest.mark.parametrize(
-    ("architecture", "head_dim", "window_mode", "store_lse", "full_launch", "quantized_query"),
-    _NVIDIA_GLUON_DENSE_CASES,
+    ("architecture", "head_dim", "window_mode", "store_lse"),
+    _NVIDIA_SYNC_DENSE_CASES,
 )
-def test_nvidia_gluon_kernel_retains_signed_and_mixed_mma(
-    monkeypatch, architecture, head_dim, window_mode, store_lse, full_launch, quantized_query
+def test_nvidia_sync_gluon_kernel_retains_signed_and_mixed_mma(
+    architecture, head_dim, window_mode, store_lse
 ):
-    _compile_nvidia_gluon_dense(
-        monkeypatch, architecture, head_dim, window_mode, store_lse, full_launch, quantized_query
-    )
+    _compile_nvidia_sync_dense(architecture, head_dim, window_mode, store_lse)
 
 
-def test_nvidia_gluon_dense_sm86_smoke(monkeypatch):
-    """Keep lightweight SM86 target coverage without duplicating SM89's identical-PTX matrix."""
-    _compile_nvidia_gluon_dense(
-        monkeypatch,
-        86,
-        128,
-        "windowed",
-        store_lse=True,
-        full_launch=True,
-        quantized_query=False,
-    )
+@pytest.mark.parametrize("architecture", [86, 121])
+def test_nvidia_gluon_dense_identical_isa_smoke(architecture):
+    """Keep SM86/SM121 canaries without duplicating SM89/SM120's identical-PTX matrix."""
+    _compile_nvidia_sync_dense(architecture, 256, "windowed", store_lse=True)
+
+
+@pytest.mark.parametrize("architecture", [80, 120])
+@pytest.mark.parametrize("block_m", [64, 128])
+def test_nvidia_d256_both_block_m_fit_smem_and_stack_budget(architecture, block_m):
+    """Verify D=256 fits 99 KiB SMEM and stack budget for both block_m=64 and block_m=128."""
+    _compile_nvidia_sync_dense(architecture, 256, "causal", store_lse=True, block_m=block_m)
 
 
 @pytest.mark.parametrize("architecture", [89, 120])
-@pytest.mark.parametrize("head_dim", [64, 128])
-def test_nvidia_aligned_strided_output_emits_vectorized_stores(monkeypatch, architecture, head_dim):
-    ptx = _compile_nvidia_gluon_dense(
-        monkeypatch,
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
+@pytest.mark.parametrize("dtype", ["bf16", "fp16"])
+def test_nvidia_aligned_output_emits_vectorized_stores(architecture, head_dim, dtype):
+    ptx = _compile_nvidia_sync_dense(
         architecture,
         head_dim,
         "none",
         store_lse=False,
-        full_launch=False,
-        quantized_query=False,
         aligned_output=True,
+        dtype=dtype,
     )
     assert "st.global.b32" in ptx
     assert "st.global.b16" not in ptx
 
 
-@pytest.mark.parametrize("architecture", [89, 120])
-@pytest.mark.parametrize("head_dim", [64, 128])
-@pytest.mark.parametrize("window_mode", ["none", "causal"])
-def test_nvidia_dense_store_lse_non_windowed_compile(
-    monkeypatch, architecture, head_dim, window_mode
-):
-    _compile_nvidia_gluon_dense(
-        monkeypatch,
-        architecture,
-        head_dim,
-        window_mode,
-        store_lse=True,
-        full_launch=True,
-        quantized_query=False,
-    )
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
+def test_nvidia_unaligned_output_falls_back_cleanly(head_dim):
+    ptx = _compile_nvidia_sync_dense(120, head_dim, "none", store_lse=False, aligned_output=False)
+    assert "st.global.b16" in ptx
 
 
-# Covering matrix instead of the 2x2x3x2 (24-case) Cartesian product: covers SM89/SM120,
-# D64/D128, all 3 window modes, and both store_lse flags across every window mode and head_dim.
+# Covering matrix across SM89/SM120, D64/D128/D256, all window modes, sinks+LSE.
 _NVIDIA_DENSE_SINK_CASES = arch_covering_params(
     (
         (64, "none", False),
@@ -217,13 +176,15 @@ _NVIDIA_DENSE_SINK_CASES = arch_covering_params(
         (128, "none", True),
         (128, "causal", False),
         (128, "windowed", True),
+        (256, "none", False),
+        (256, "causal", True),
+        (256, "windowed", True),
     ),
     primary=120,
     canaries=(
         (89, (64, "none", True)),
-        (89, (64, "windowed", True)),
         (89, (128, "causal", True)),
-        (89, (128, "windowed", False)),
+        (89, (256, "windowed", True)),
     ),
     id_fn=lambda a, c: f"sm{a}-d{c[0]}-{c[1]}-{'lse' if c[2] else 'nolse'}",
 )
@@ -233,37 +194,60 @@ _NVIDIA_DENSE_SINK_CASES = arch_covering_params(
     ("architecture", "head_dim", "window_mode", "store_lse"),
     _NVIDIA_DENSE_SINK_CASES,
 )
-def test_nvidia_dense_sinks_compile(monkeypatch, architecture, head_dim, window_mode, store_lse):
-    _compile_nvidia_gluon_dense(
-        monkeypatch,
+def test_nvidia_dense_sinks_compile(architecture, head_dim, window_mode, store_lse):
+    _compile_nvidia_sync_dense(
         architecture,
         head_dim,
         window_mode,
         store_lse=store_lse,
-        full_launch=True,
-        quantized_query=False,
         has_sink=True,
     )
 
 
 @pytest.mark.parametrize("architecture", [89, 120])
-@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
 def test_nvidia_value_preparation_accepts_runtime_head_count(architecture, head_dim):
-    constants = {"head_dim": head_dim}
-    kernel = _piper_kernels.piper_quantize_value_k1024_kernel
-    signature = {name: "i32" for name in kernel.arg_names if name not in constants}
-    signature.update(
-        value_ptr="*fp16",
-        output_ptr="*i8",
-        scale_multiplier_ptr="*fp32",
-        value_mean_ptr="*fp32",
+    target = cuda_target(architecture)
+    split = _piper_kernels.CHUNK_MEAN_SPLITS
+    specs = (
+        (
+            _piper_kernels.piper_chunk_partial_sum_k1024_kernel,
+            {"head_dim": head_dim, "split": split, "tile_rows": 16 if head_dim == 256 else 32},
+            {"x_ptr": "*fp16", "partial_ptr": "*fp32"},
+        ),
+        (
+            _piper_kernels.piper_quantize_key_k1024_kernel,
+            {"head_dim": head_dim, "split": split, "tile_rows": 16 if head_dim == 256 else 32},
+            {
+                "key_ptr": "*fp16",
+                "partial_ptr": "*fp32",
+                "output_ptr": "*i8",
+                "scale_ptr": "*fp32",
+                "center_ptr": "*fp32",
+            },
+        ),
+        (
+            _piper_kernels.piper_quantize_value_k1024_kernel,
+            {"head_dim": head_dim, "split": split, "tile_rows": 32 if head_dim == 256 else 64},
+            {
+                "value_ptr": "*fp16",
+                "partial_ptr": "*fp32",
+                "output_ptr": "*i8",
+                "scale_multiplier_ptr": "*fp32",
+                "value_mean_ptr": "*fp32",
+            },
+        ),
     )
-    compiled = triton.compile(
-        ASTSource(kernel, signature, constexprs=constants),
-        target=cuda_target(architecture),
-        options={"num_warps": 4},
-    )
-    assert compiled.asm["cubin"]
+    for kernel, constants, ptr_overrides in specs:
+        signature = {name: "i32" for name in kernel.arg_names if name not in constants}
+        signature.update(ptr_overrides)
+        compiled, spills = compile_with_spill_stores(
+            ASTSource(kernel, signature, constexprs=constants),
+            target,
+            {"num_warps": 4},
+        )
+        assert compiled.asm["cubin"]
+        assert spills == 0
 
 
 def _merge_case_id(target: GPUTarget, case: tuple[int, bool, bool]) -> str:

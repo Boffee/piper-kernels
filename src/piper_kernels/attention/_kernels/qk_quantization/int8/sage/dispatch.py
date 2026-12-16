@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-
 import torch
 import triton
 
@@ -12,28 +10,13 @@ from piper_kernels.attention._kernels._grid import select_block_grid
 
 from .kernels import (
     sage_quantize_key_tile_centered_per_block_kernel,
-    sage_quantize_query_per_thread_kernel,
+    sage_quantize_query_per_token_kernel,
     sage_quantize_query_per_warp_kernel,
 )
+from .reference import QKQuantizationGranularity
 
 _QUERY_BLOCK = 32
 _KEY_BLOCK = 64
-
-
-@dataclass(frozen=True, slots=True)
-class PreparedInt8QueryKey:
-    """Attention-independent Sage-style INT8 Q/K operands.
-
-    ``query_scale`` includes the attention softmax scale and the conversion
-    from natural exponentials to the base-2 recurrence used by the attention
-    kernels. ``key`` is centered globally (by ``key_mean``) or per tile/chunk
-    before the signed Hadamard transform and quantization.
-    """
-
-    query: torch.Tensor
-    key: torch.Tensor
-    query_scale: torch.Tensor
-    key_scale: torch.Tensor
 
 
 def prepare_tile_centered_key(
@@ -98,7 +81,7 @@ def prepare_query(
     query: torch.Tensor,
     softmax_scale: float,
     *,
-    grouped: bool,
+    granularity: QKQuantizationGranularity = "per_token",
     storage_query_length: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Allocate and quantize Q with the selected SageAttention granularity.
@@ -107,6 +90,8 @@ def prepare_query(
     input length. Padded rows and scale groups are zero so an aligned attention
     launch cannot let padding change real-row quantization.
     """
+    if granularity not in ("per_token", "per_warp"):
+        raise ValueError(f"unknown Q/K quantization granularity: {granularity}")
     batch, heads, query_length, head_dim = query.shape
     storage_length = query_length if storage_query_length is None else storage_query_length
     if storage_length < query_length:
@@ -119,7 +104,37 @@ def prepare_query(
     if storage_length != query_length:
         query_int8[:, :, query_length:].zero_()
     with device_context(query.device):
-        if grouped:
+        if granularity == "per_token":
+            query_scale = torch.empty(
+                (batch, heads, storage_length),
+                device=query.device,
+                dtype=torch.float32,
+            )
+            if storage_length != query_length:
+                query_scale[:, :, query_length:].zero_()
+            block_m = 16 if head_dim == 256 else _QUERY_BLOCK
+            tiles = int(triton.cdiv(query_length, block_m))
+            grid, heads_inner = select_block_grid(query, tiles)
+            sage_quantize_query_per_token_kernel[grid](
+                query,
+                query_int8,
+                query_scale,
+                query_length,
+                softmax_scale,
+                query.stride(0),
+                query.stride(1),
+                query.stride(2),
+                query_int8.stride(0),
+                query_int8.stride(1),
+                query_int8.stride(2),
+                query_scale.stride(0),
+                query_scale.stride(1),
+                heads_inner,
+                head_dim=head_dim,
+                block_m=block_m,
+                num_warps=4,  # pyright: ignore[reportCallIssue]
+            )
+        else:
             logical_scale_groups = int(triton.cdiv(query_length, _QUERY_BLOCK))
             storage_scale_groups = int(triton.cdiv(storage_length, _QUERY_BLOCK))
             query_scale = torch.empty(
@@ -148,38 +163,10 @@ def prepare_query(
                 head_dim=head_dim,
                 num_warps=4,  # pyright: ignore[reportCallIssue]
             )
-        else:
-            query_scale = torch.empty(
-                (batch, heads, storage_length),
-                device=query.device,
-                dtype=torch.float32,
-            )
-            if storage_length != query_length:
-                query_scale[:, :, query_length:].zero_()
-            sage_quantize_query_per_thread_kernel[
-                (triton.cdiv(query_length, _QUERY_BLOCK) * 8, heads, batch)
-            ](
-                query,
-                query_int8,
-                query_scale,
-                query_length,
-                softmax_scale,
-                query.stride(0),
-                query.stride(1),
-                query.stride(2),
-                query_int8.stride(0),
-                query_int8.stride(1),
-                query_int8.stride(2),
-                query_scale.stride(0),
-                query_scale.stride(1),
-                head_dim=head_dim,
-                num_warps=4,  # pyright: ignore[reportCallIssue]
-            )
         return query_int8, query_scale
 
 
 __all__ = [
-    "PreparedInt8QueryKey",
     "prepare_query",
     "prepare_tile_centered_key",
 ]

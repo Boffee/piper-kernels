@@ -493,9 +493,9 @@ def _validate_piper_dense_backend(
         raise ValueError(
             f"projected_attention(..., attention='piper') requires float16 or bfloat16, got {dtype}"
         )
-    if head_dim not in (64, 128):
+    if head_dim not in (64, 128, 256):
         raise ValueError(
-            "projected_attention(..., attention='piper') requires head_dim 64 or 128, "
+            "projected_attention(..., attention='piper') requires head_dim 64, 128, or 256, "
             f"got {head_dim}"
         )
     if ref_tensor.device.type not in ("cuda", "meta"):

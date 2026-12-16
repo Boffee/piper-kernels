@@ -21,6 +21,14 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels.attention` (**breaking pre-1.0**, #752): rewrote dense `piper_attention` and
+  dense ConvRot INT8 `projected_attention` across NVIDIA (`sm80`–`sm121`) and AMD RDNA4
+  (`gfx1200`/`gfx1201`) to add first-class `head_dim=256` support alongside `64`/`128`, unify
+  dense Q/K quantization onto per-token FP32 scales and dense V onto explicit 5-D tile-packed
+  `[B, H_kv, S_pad // 64, D, 64]` INT8, upgrade NVIDIA to a fixed double-buffered `cp.async`
+  direct-MMA kernel with parallel 2-pass K1024/V1024 prep (`block_m=128` D=256, zero-spill
+  RTX 5090 tuned), upgrade AMD RDNA4 to a pinned-VOPD Gluon kernel with register-resident
+  `D=256` Q and zero-spill RX 9070 XT WGP tuning, and flatten dense Piper plans and launchers.
 - `piper_kernels.ops` (**breaking pre-1.0**): retired `causal_conv1d`'s legacy shift-buffer
   `conv_state` layout (`conv_state_pos=None`) so both `causal_conv1d` and `gated_delta_net`
   share a single circular ring-buffer contract (`conv_state` of shape

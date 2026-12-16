@@ -6,9 +6,11 @@ from _accelerators import mock_cuda_target, uint8_int8_mma_available
 from torch._subclasses.fake_tensor import FakeTensorMode
 
 import piper_kernels
+from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention import piper_attention
 from piper_kernels.attention._piper import dispatch as piper_dispatch
 from piper_kernels.attention._piper._nvidia import launch as piper_nvidia_launch
+from piper_kernels.attention._piper.contracts import PiperAttentionInputs
 from piper_kernels.attention._piper.reference import reference_piper_attention
 
 
@@ -72,7 +74,7 @@ def test_rejects_mismatched_dtypes(attention) -> None:
 def test_rejects_unsupported_head_dimension(attention) -> None:
     query = torch.randn(1, 8, 1, 32, dtype=torch.float16)
 
-    with pytest.raises(ValueError, match="head dimensions 64 and 128"):
+    with pytest.raises(ValueError, match="head dimensions 64, 128, and 256"):
         attention(query, query, query)
 
 
@@ -123,7 +125,7 @@ def test_rejects_invalid_scale(attention, scale: float) -> None:
         attention(query, key, value, scale=scale)
 
 
-def test_native_mixed_int8_hook_uses_query_device_before_preprocessing(
+def test_native_prepare_attention_uses_query_device_before_preprocessing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     events: list[str] = []
@@ -142,9 +144,6 @@ def test_native_mixed_int8_hook_uses_query_device_before_preprocessing(
         def __exit__(self, *_args: object) -> None:
             events.append("device-exit")
 
-    def record_hook() -> None:
-        events.append("hook")
-
     def stop_at_preprocessing(*_args: object, **_kwargs: object) -> None:
         events.append("preprocessing")
         raise PreprocessingReachedError
@@ -152,34 +151,26 @@ def test_native_mixed_int8_hook_uses_query_device_before_preprocessing(
     mock_cuda_target(monkeypatch, (8, 0))
     monkeypatch.setattr(torch.cuda, "device", DeviceGuard)
     monkeypatch.setattr(
-        piper_nvidia_launch,
-        "install_uint8_int8_dot_hook",
-        record_hook,
-    )
-    monkeypatch.setattr(
-        piper_nvidia_launch,
-        "prepare_chunk_centered_key",
+        "piper_kernels.attention._piper._launch.prepare_chunk_centered_key",
         stop_at_preprocessing,
     )
     with FakeTensorMode():
         query, key, value = _inputs("cuda:0")
-    plan = piper_dispatch.default_execution_plan(
-        query,
-        True,
+    plan = piper_dispatch.plan_attention(
+        AcceleratorTarget.from_device(query.device),
+        PiperAttentionInputs(head_dim=64, window_mode="causal"),
     )
 
     with pytest.raises(PreprocessingReachedError):
-        piper_nvidia_launch.prepare_attention(
-            query,
+        piper_nvidia_launch.prepare_context(
             key,
             value,
-            64**-0.5,
-            True,
-            execution_plan=plan,
+            is_causal=True,
+            plan=plan,
         )
 
     assert guarded_devices == [query.device]
-    assert events == ["device-enter", "hook", "preprocessing", "device-exit"]
+    assert events == ["device-enter", "preprocessing", "device-exit"]
 
 
 @pytest.mark.gpu
@@ -187,14 +178,14 @@ def test_native_mixed_int8_hook_uses_query_device_before_preprocessing(
     not uint8_int8_mma_available(),
     reason="requires NVIDIA SM8x or consumer Blackwell SM12x mixed-sign MMAv2",
 )
-def test_gpu_native_mixed_int8_hook_uses_query_device_before_preprocessing(
+def test_gpu_native_direct_mma_uses_query_device_without_stage_hook(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import triton  # noqa: PLC0415 - GPU-only hook inspection keeps CPU collection Triton-free
 
     events: list[str] = []
     guarded_devices: list[torch.device] = []
-    saw_hook_before_kernel = False
+    saw_kernel_inside_device_guard = False
     original_device = torch.cuda.device
 
     class DeviceGuard:
@@ -211,11 +202,10 @@ def test_gpu_native_mixed_int8_hook_uses_query_device_before_preprocessing(
             return self._inner.__exit__(*args)
 
     def observe_launch(_metadata: object) -> None:
-        nonlocal saw_hook_before_kernel
-        if not saw_hook_before_kernel:
+        nonlocal saw_kernel_inside_device_guard
+        if not saw_kernel_inside_device_guard:
             assert events[-1:] == ["device-enter"]
-            assert triton.knobs.runtime.add_stages_inspection_hook is not None
-            saw_hook_before_kernel = True
+            saw_kernel_inside_device_guard = True
 
     monkeypatch.setattr(triton.knobs.runtime, "add_stages_inspection_hook", None)
     monkeypatch.setattr(torch.cuda, "device", DeviceGuard)
@@ -231,8 +221,8 @@ def test_gpu_native_mixed_int8_hook_uses_query_device_before_preprocessing(
         triton.knobs.runtime.launch_enter_hook.remove(observe_launch)
 
     assert torch.isfinite(output).all()
-    assert saw_hook_before_kernel
+    assert saw_kernel_inside_device_guard
     assert query.device in guarded_devices
     assert events[0] == "device-enter"
     assert events[-1] == "device-exit"
-    assert triton.knobs.runtime.add_stages_inspection_hook is not None
+    assert triton.knobs.runtime.add_stages_inspection_hook is None

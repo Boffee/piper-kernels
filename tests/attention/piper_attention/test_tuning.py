@@ -6,7 +6,6 @@ import sys
 from dataclasses import fields, replace
 
 import pytest
-import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention._piper import dispatch as _piper_dispatch
@@ -16,61 +15,54 @@ from piper_kernels.attention._piper._nvidia import backend as nv_backend
 from piper_kernels.attention._piper._nvidia import tuning as nv_tuning
 from piper_kernels.attention._piper.contracts import (
     WINDOW_MODES,
-    PiperAttentionExecutionPlan,
     PiperAttentionInputs,
+    PiperAttentionPlan,
     WindowMode,
+    resolve_window_mode,
 )
 
 _NV_ARCHES = ("sm80", "sm86", "sm89", "sm120", "sm121")
 _AMD_ARCHES = ("gfx1200", "gfx1201")
-_NV_TARGETS = tuple(AcceleratorTarget(backend="cuda", architecture=arch) for arch in _NV_ARCHES)
 _SM120 = AcceleratorTarget(backend="cuda", architecture="sm120")
 
 
 @pytest.mark.parametrize("arch", _NV_ARCHES)
-@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
 @pytest.mark.parametrize("window_mode", WINDOW_MODES)
-@pytest.mark.parametrize("quantized_query", [False, True])
 def test_nvidia_production_schedule_parity(
     arch: str,
     head_dim: int,
     window_mode: WindowMode,
-    quantized_query: bool,
 ) -> None:
-    """Verify JSON-backed NVIDIA schedules match the exact legacy production policy."""
+    """Verify JSON-backed NVIDIA schedules match the direct-MMA cp.async policy."""
     target = AcceleratorTarget("cuda", arch)
     plan = nv_backend.BACKEND.plan_attention(
         target,
-        PiperAttentionInputs(
-            head_dim=head_dim,
-            window_mode=window_mode,
-            quantized_query=quantized_query,
-        ),
+        PiperAttentionInputs(head_dim=head_dim, window_mode=window_mode),
     )
     assert plan.accel_backend == "cuda"
-    assert plan.qk_granularity == "per_thread"
     assert plan.supports_quantized_query is (arch in ("sm89", "sm120", "sm121"))
-    assert plan.execution_plan is not None
-    ep = plan.execution_plan
     is_sm12x = arch in ("sm120", "sm121")
-    expected_block_m = (
-        64
-        if head_dim == 128
-        or (is_sm12x and window_mode == "windowed")
-        or ((not is_sm12x) and window_mode == "causal" and quantized_query)
-        else 128
-    )
-    assert ep.block_m == expected_block_m
+    if is_sm12x:
+        expected_block_m = 128 if (head_dim == 256 and window_mode != "windowed") else 64
+        if head_dim == 64 and window_mode == "causal":
+            expected_max_regs: int | None = 232
+        elif head_dim == 128 and window_mode == "none":
+            expected_max_regs = 240
+        else:
+            expected_max_regs = None
+    else:
+        expected_block_m = 128 if (head_dim == 64 and window_mode != "causal") else 64
+        expected_max_regs = None
     assert plan.block_m == expected_block_m
-    assert ep.max_registers == (232 if (not is_sm12x and head_dim == 128) else None)
-    assert ep.fuse_query_quantization is (head_dim == 64 and not quantized_query)
+    assert plan.max_registers == expected_max_regs
     expected_ctas = 2 if (is_sm12x and window_mode == "none") else 0
-    assert ep.output_ctas_per_sm == expected_ctas
     assert plan.output_ctas_per_sm == expected_ctas
+    assert plan.wgp_mode is False
 
 
 @pytest.mark.parametrize("arch", _AMD_ARCHES)
-@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
 @pytest.mark.parametrize("window_mode", WINDOW_MODES)
 def test_amd_production_schedule_parity(
     monkeypatch: pytest.MonkeyPatch,
@@ -78,56 +70,35 @@ def test_amd_production_schedule_parity(
     head_dim: int,
     window_mode: WindowMode,
 ) -> None:
-    """Verify JSON-backed AMD schedules match the exact RDNA4 peeled-boundary & WGP policy."""
+    """Verify JSON-backed AMD schedules match the zero-spill RDNA4 WGP-mode policy."""
     monkeypatch.setattr(sys, "platform", "linux")
     target = AcceleratorTarget("hip", arch)
     plan = amd_backend.BACKEND.plan_attention(
         target,
-        PiperAttentionInputs(
-            head_dim=head_dim,
-            window_mode=window_mode,
-            quantized_query=False,
-        ),
+        PiperAttentionInputs(head_dim=head_dim, window_mode=window_mode),
     )
     assert plan.accel_backend == "hip"
     assert plan.block_m == 64
-    assert plan.qk_granularity == "per_warp"
     assert plan.supports_quantized_query is True
-    assert plan.execution_plan is None
+    assert plan.max_registers is None
     assert plan.output_ctas_per_sm == 0
-    assert plan.peel_boundary is (head_dim == 128 and window_mode != "windowed")
-    assert plan.wgp_mode is True
+    assert plan.wgp_mode is (head_dim == 256 or window_mode == "windowed")
 
 
 def test_nvidia_validate_tuning_rejects_invalid_tables() -> None:
-    """Verify NVIDIA validator catches illegal fused-Q, register bounds, and missing rules."""
+    """Verify NVIDIA validator catches invalid block sizes, register caps, and missing rules."""
     sm120 = nv_tuning.ARCH_TUNINGS["sm120"]
 
-    bad_rule = nv_tuning.NvidiaAttentionRule(
-        head_dim=64,
-        window_mode="none",
-        quantized_query=True,
-        cfg=nv_tuning.NvidiaAttentionConfig(block_m=64, fuse_query_quantization=True),
+    bad_bm = nv_tuning.NvidiaAttentionRule(
+        head_dim=128,
+        cfg=nv_tuning.NvidiaAttentionConfig(block_m=32),
     )
-    bad_rule_tbl = replace(
+    bad_bm_tbl = replace(
         sm120,
-        attention=replace(sm120.attention, rules=(bad_rule, *sm120.attention.rules)),
+        attention=replace(sm120.attention, rules=(bad_bm, *sm120.attention.rules)),
     )
-    with pytest.raises(ValueError, match="fuse_query_quantization=True"):
-        nv_tuning.validate_tuning(bad_rule_tbl, arch="sm120")
-
-    bad_wildcard = nv_tuning.NvidiaAttentionRule(
-        head_dim=64,
-        window_mode=None,
-        quantized_query=None,
-        cfg=nv_tuning.NvidiaAttentionConfig(block_m=64, fuse_query_quantization=True),
-    )
-    bad_wildcard_tbl = replace(
-        sm120,
-        attention=replace(sm120.attention, rules=(bad_wildcard, *sm120.attention.rules)),
-    )
-    with pytest.raises(ValueError, match="fuse_query_quantization=True"):
-        nv_tuning.validate_tuning(bad_wildcard_tbl, arch="sm120")
+    with pytest.raises(ValueError, match="block_m"):
+        nv_tuning.validate_tuning(bad_bm_tbl, arch="sm120")
 
     bad_reg = nv_tuning.NvidiaAttentionRule(
         head_dim=128,
@@ -147,32 +118,20 @@ def test_nvidia_validate_tuning_rejects_invalid_tables() -> None:
 
 
 def test_amd_validate_tuning_rejects_invalid_tables() -> None:
-    """Verify AMD tuning validator catches illegal windowed peel_boundary and missing rules."""
+    """Verify AMD tuning validator catches invalid wgp_mode and missing rules."""
     gfx1201 = amd_tuning.ARCH_TUNINGS["gfx1201"]
 
-    bad_windowed = amd_tuning.AmdAttentionRule(
+    bad_wgp = amd_tuning.AmdAttentionRule(
         head_dim=128,
-        window_mode="windowed",
-        cfg=amd_tuning.AmdAttentionConfig(peel_boundary=True, wgp_mode=True),
+        window_mode="causal",
+        cfg=amd_tuning.AmdAttentionConfig(wgp_mode=1),  # type: ignore[arg-type]
     )
-    bad_windowed_tbl = replace(
+    bad_wgp_tbl = replace(
         gfx1201,
-        attention=replace(gfx1201.attention, rules=(bad_windowed, *gfx1201.attention.rules)),
+        attention=replace(gfx1201.attention, rules=(bad_wgp, *gfx1201.attention.rules)),
     )
-    with pytest.raises(ValueError, match="peel_boundary=True"):
-        amd_tuning.validate_tuning(bad_windowed_tbl, arch="gfx1201")
-
-    bad_catchall = amd_tuning.AmdAttentionRule(
-        head_dim=128,
-        window_mode=None,
-        cfg=amd_tuning.AmdAttentionConfig(peel_boundary=True, wgp_mode=True),
-    )
-    bad_catchall_tbl = replace(
-        gfx1201,
-        attention=replace(gfx1201.attention, rules=(bad_catchall, *gfx1201.attention.rules)),
-    )
-    with pytest.raises(ValueError, match="peel_boundary=True"):
-        amd_tuning.validate_tuning(bad_catchall_tbl, arch="gfx1201")
+    with pytest.raises(ValueError, match="wgp_mode must be bool"):
+        amd_tuning.validate_tuning(bad_wgp_tbl, arch="gfx1201")
 
     only_d64 = tuple(r for r in gfx1201.attention.rules if r.head_dim == 64)
     only_d64_tbl = replace(gfx1201, attention=replace(gfx1201.attention, rules=only_d64))
@@ -201,11 +160,11 @@ def test_pinned_backend_overrides_are_respected() -> None:
             rules=(
                 amd_tuning.AmdAttentionRule(
                     head_dim=64,
-                    cfg=amd_tuning.AmdAttentionConfig(peel_boundary=False, wgp_mode=False),
+                    cfg=amd_tuning.AmdAttentionConfig(wgp_mode=False),
                 ),
                 amd_tuning.AmdAttentionRule(
                     head_dim=128,
-                    cfg=amd_tuning.AmdAttentionConfig(peel_boundary=False, wgp_mode=False),
+                    cfg=amd_tuning.AmdAttentionConfig(wgp_mode=False),
                 ),
             )
         ),
@@ -215,53 +174,33 @@ def test_pinned_backend_overrides_are_respected() -> None:
         AcceleratorTarget("hip", "gfx1201"),
         PiperAttentionInputs(head_dim=128, window_mode="causal"),
     )
-    assert amd_plan.peel_boundary is False
     assert amd_plan.wgp_mode is False
 
 
-def _select_execution_plan(
+def _select_plan(
     target: AcceleratorTarget,
     *,
     head_dim: int = 128,
     is_causal: bool = False,
-    quantized_query: bool = False,
     window_mode: WindowMode | None = None,
-) -> PiperAttentionExecutionPlan:
-    return _piper_dispatch.select_execution_plan(
+) -> PiperAttentionPlan:
+    return _piper_dispatch.plan_attention(
         target,
-        head_dim=head_dim,
-        is_causal=is_causal,
-        quantized_query=quantized_query,
-        window_mode=window_mode,
+        PiperAttentionInputs(
+            head_dim=head_dim,
+            window_mode=resolve_window_mode(is_causal, window_mode),
+        ),
     )
-
-
-@pytest.mark.parametrize("target", list(_NV_TARGETS))
-@pytest.mark.parametrize("head_dim", [64, 128])
-@pytest.mark.parametrize("is_causal", [False, True])
-def test_execution_plan_is_sequence_length_invariant(
-    target: AcceleratorTarget,
-    head_dim: int,
-    is_causal: bool,
-) -> None:
-    plans = [
-        _piper_dispatch.default_execution_plan(
-            torch.empty((1, 8, sequence, head_dim), device="meta"), is_causal, target=target
-        )
-        for sequence in (1, 65, 1024, 8192, 131073)
-    ]
-    assert all(plan == plans[0] for plan in plans)
 
 
 def test_execution_plan_serializes_all_launch_choices() -> None:
     plan = replace(
-        _select_execution_plan(_SM120, is_causal=False),
+        _select_plan(_SM120, is_causal=False),
         block_m=128,
         max_registers=232,
-        fuse_query_quantization=True,
     )
     serialized = plan.as_dict()
-    expected_keys = {field_info.name for field_info in fields(PiperAttentionExecutionPlan)}
+    expected_keys = {field_info.name for field_info in fields(PiperAttentionPlan)}
     assert set(serialized) == expected_keys
     for key in expected_keys:
         assert serialized[key] == getattr(plan, key)
@@ -276,10 +215,11 @@ def test_execution_plan_serializes_all_launch_choices() -> None:
         {"max_registers": True},
         {"output_ctas_per_sm": -1},
         {"output_ctas_per_sm": True},
+        {"wgp_mode": 1},
     ],
 )
 def test_execution_plan_rejects_invalid_launch_choices(
     changes: dict[str, object],
 ) -> None:
-    with pytest.raises(ValueError, match="must be"):
-        replace(_select_execution_plan(_SM120), **changes)
+    with pytest.raises(ValueError, match=r"must be|requires"):
+        replace(_select_plan(_SM120), **changes)

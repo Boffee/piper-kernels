@@ -9,10 +9,8 @@ import torch
 
 from piper_kernels._residual import ResidualAdd
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.attention._kernels.qk_quantization.int8.sage.reference import (
-    resolve_qk_quantization,
-)
 from piper_kernels.attention._piper import dispatch as attention
+from piper_kernels.attention._piper.contracts import PiperAttentionInputs
 from piper_kernels.ops._linear.convrot.int8 import dispatch as linear_backend
 
 from ... import _pipeline as pipeline
@@ -142,9 +140,11 @@ def select_query_chunk_rows(
     if sequence <= maximum or is_causal:
         return balanced
     target = AcceleratorTarget.from_device(device)
-    if not target.is_nvidia_cuda:
+    if not attention.supports_target(target):
         return balanced
-    plan = attention.select_execution_plan(target, head_dim=head_dim, is_causal=is_causal)
+    plan = attention.plan_attention(
+        target, PiperAttentionInputs(head_dim=head_dim, window_mode="none")
+    )
     if not plan.output_ctas_per_sm:
         return balanced
     multiprocessors = torch.cuda.get_device_properties(device).multi_processor_count
@@ -157,7 +157,7 @@ def select_query_chunk_rows(
     )
 
 
-def run_project_key(  # noqa: PLR0913 - mirrors project_key custom_op arguments
+def run_project_key(
     input_qdata: torch.Tensor,
     input_scale: torch.Tensor,
     weight_qdata: torch.Tensor,
@@ -169,11 +169,10 @@ def run_project_key(  # noqa: PLR0913 - mirrors project_key custom_op arguments
     bias: torch.Tensor | None = None,
     *,
     shape: tuple[int, int, int, int],
-    qk_quantization: str,
 ) -> KeyOutput:
     """Allocate K outputs and execute validated dense Piper K projection."""
     backend = require_projection_backend(input_qdata, head_dim=shape[-1])
-    output = allocate_key_outputs(input_qdata, shape, qk_quantization)
+    output = allocate_key_outputs(input_qdata, shape)
     backend.project_key(
         DenseKeyOperands(
             input_qdata=input_qdata,
@@ -236,11 +235,7 @@ def _prepare_window_runner(
         key_length=operands.key_length,
         is_causal=operands.is_causal,
     )
-    # Q scales follow the granularity of the validated K scales.
-    granularity = resolve_qk_quantization(operands.key_scale, operands.key.shape[2])
-    query_buffers = allocate_query_outputs(
-        operands.input_qdata, (batch, capacity, heads, head_dim), granularity
-    )
+    query_buffers = allocate_query_outputs(operands.input_qdata, (batch, capacity, heads, head_dim))
 
     def launch_window(
         global_start: int,

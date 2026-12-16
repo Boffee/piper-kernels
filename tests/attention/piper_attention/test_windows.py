@@ -6,6 +6,7 @@ import torch
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention._piper import dispatch as piper_dispatch
 from piper_kernels.attention._piper._nvidia import launch as backend
+from piper_kernels.attention._piper.contracts import PiperAttentionInputs
 
 
 def _piper_gpu_available():
@@ -32,12 +33,10 @@ def _assert_window_close(actual: torch.Tensor, expected: torch.Tensor) -> None:
     torch.testing.assert_close(actual, expected, atol=0, rtol=torch.finfo(expected.dtype).eps)
 
 
-def _operands(head_dim, causal, *, architecture="sm120", quantized_query=False):
-    plan = piper_dispatch.select_execution_plan(
+def _operands(head_dim, causal, *, architecture="sm120"):
+    plan = piper_dispatch.plan_attention(
         AcceleratorTarget("cuda", architecture),
-        head_dim=head_dim,
-        is_causal=causal,
-        quantized_query=quantized_query,
+        PiperAttentionInputs(head_dim=head_dim, window_mode="causal" if causal else "none"),
     )
     block_m = plan.block_m
     sequence = 2 * block_m + 17
@@ -78,21 +77,17 @@ def _guarded_output(rows, head_dim, layout):
 
 
 @pytest.mark.parametrize("architecture", ["sm89", "sm120"])
-@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
 @pytest.mark.parametrize("causal", [False, True])
-@pytest.mark.parametrize("quantized_query", [False, True])
-def test_query_windows_and_independent_chunks_match_full_attention(
-    architecture, head_dim, causal, quantized_query
-):
-    query, key, value, plan = _operands(
-        head_dim, causal, architecture=architecture, quantized_query=quantized_query
-    )
+def test_query_windows_and_independent_chunks_match_full_attention(architecture, head_dim, causal):
+    query, key, value, plan = _operands(head_dim, causal, architecture=architecture)
     block_m = plan.block_m
     with torch.no_grad():
-        prepared = backend.prepare_attention(
-            query, key, value, head_dim**-0.5, causal, execution_plan=plan
-        )
-        expected = backend.launch_attention(prepared).clone()
+        context = backend.prepare_context(key, value, is_causal=causal, plan=plan)
+        prepared_query = backend.prepare_query(query, head_dim**-0.5, plan=plan)
+        expected = torch.empty_like(query)
+        backend.launch_attention_into(context, prepared_query, expected)
+        expected = expected.clone()
         windows = (
             (0, block_m + 13, "bhsd"),
             (block_m, 5, "bshd"),
@@ -102,7 +97,7 @@ def test_query_windows_and_independent_chunks_match_full_attention(
         for start, rows, layout in windows:
             output, backing, guards = _guarded_output(rows, head_dim, layout)
             actual = backend.launch_attention_into(
-                prepared.context, prepared.query, output, query_start=start, query_rows=rows
+                context, prepared_query, output, query_start=start, query_rows=rows
             )
             assert actual is output
             _assert_window_close(actual, expected[:, :, start : start + rows])
@@ -115,38 +110,36 @@ def test_query_windows_and_independent_chunks_match_full_attention(
             query_chunk = backend.prepare_query(
                 query[:, :, start : start + rows],
                 head_dim**-0.5,
-                execution_plan=plan,
+                plan=plan,
                 global_row_offset=start,
             )
             output, backing, guards = _guarded_output(rows, head_dim, "pingpong")
-            actual = backend.launch_attention_into(prepared.context, query_chunk, output)
+            actual = backend.launch_attention_into(context, query_chunk, output)
             _assert_window_close(actual, expected[:, :, start : start + rows])
             assert torch.all(backing[guards] == 7)
 
         query_suffix = backend.prepare_query(
             query[:, :, block_m:],
             head_dim**-0.5,
-            execution_plan=plan,
+            plan=plan,
             global_row_offset=block_m,
         )
         output, backing, guards = _guarded_output(17, head_dim, "bshd")
-        actual = backend.launch_attention_into(
-            prepared.context, query_suffix, output, query_start=block_m
-        )
+        actual = backend.launch_attention_into(context, query_suffix, output, query_start=block_m)
         _assert_window_close(actual, expected[:, :, 2 * block_m :])
         assert torch.all(backing[guards] == 7)
 
 
 @pytest.mark.parametrize("architecture", ["sm89", "sm120"])
-@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
 @pytest.mark.parametrize("causal", [False, True])
 def test_window_graph_replay_uses_live_query_storage(architecture, head_dim, causal):
     query, key, value, plan = _operands(head_dim, causal, architecture=architecture)
-    context = backend.prepare_context(key, value, is_causal=causal, execution_plan=plan)
+    context = backend.prepare_context(key, value, is_causal=causal, plan=plan)
     query_suffix = backend.prepare_query(
         query[:, :, plan.block_m :],
         head_dim**-0.5,
-        execution_plan=plan,
+        plan=plan,
         global_row_offset=plan.block_m,
     )
     output, backing, guards = _guarded_output(17, head_dim, "pingpong")
@@ -180,32 +173,36 @@ def test_causal_strided_windows_cover_partial_tails_and_replay_live_queries(
     query = torch.randn(batch, heads, sequence, head_dim, device="cuda", dtype=dtype)
     key = torch.randn(batch, kv_heads, sequence, head_dim, device="cuda", dtype=dtype)
     value = torch.randn_like(key)
-    plan = piper_dispatch.default_execution_plan(query, True)
-    prepared = backend.prepare_attention(
-        query, key, value, head_dim**-0.5, True, execution_plan=plan
+    plan = piper_dispatch.plan_attention(
+        AcceleratorTarget.from_device(query.device),
+        PiperAttentionInputs(head_dim=head_dim, window_mode="causal"),
     )
-    expected = backend.launch_attention(prepared).clone()
+    context = backend.prepare_context(key, value, is_causal=True, plan=plan)
+    prepared_query = backend.prepare_query(query, head_dim**-0.5, plan=plan)
+    expected = torch.empty_like(query)
+    backend.launch_attention_into(context, prepared_query, expected)
+    expected = expected.clone()
 
     for start, rows in ((128, 416), (256, 672), (512, 1024), (3072, 1025)):
         local_query = backend.prepare_query(
             query[:, :, start : start + rows],
             head_dim**-0.5,
-            execution_plan=plan,
+            plan=plan,
             global_row_offset=start,
         )
         storage = torch.full((batch, rows + 8, heads, head_dim), 7, device="cuda", dtype=dtype)
         output = storage[:, 4 : rows + 4].transpose(1, 2)
-        backend.launch_attention_into(prepared.context, local_query, output)
+        backend.launch_attention_into(context, local_query, output)
         _assert_window_close(output, expected[:, :, start : start + rows])
         assert torch.all(storage[:, :4] == 7)
         assert torch.all(storage[:, rows + 4 :] == 7)
 
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        backend.launch_attention_into(prepared.context, local_query, output)
+        backend.launch_attention_into(context, local_query, output)
     local_query.data.zero_()
     reference = torch.empty_like(output, memory_format=torch.contiguous_format)
-    backend.launch_attention_into(prepared.context, local_query, reference)
+    backend.launch_attention_into(context, local_query, reference)
     output.fill_(float("nan"))
     graph.replay()
     _assert_window_close(output, reference)

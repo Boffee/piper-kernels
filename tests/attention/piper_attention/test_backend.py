@@ -28,6 +28,7 @@ from piper_kernels.attention._piper._amd import launch as _amd_launch
 from piper_kernels.attention._piper._nvidia import backend as _nvidia_backend
 from piper_kernels.attention._piper._nvidia import launch as _nvidia_launch
 from piper_kernels.attention._piper.contracts import (
+    PiperAttentionInputs,
     PreparedContextOperands,
     PreparedQueryOperands,
 )
@@ -93,21 +94,6 @@ def test_native_quantized_query_target_gate(architecture):
     assert _dispatch.supports_quantized_query(AcceleratorTarget("cuda", architecture)) is (
         architecture in ("sm89", "sm120", "sm121")
     )
-
-
-@pytest.mark.parametrize(
-    ("target", "granularity"),
-    [
-        (AcceleratorTarget("cuda", "sm80"), "per_thread"),
-        (AcceleratorTarget("cuda", "sm86"), "per_thread"),
-        (AcceleratorTarget("cuda", "sm89"), "per_thread"),
-        (AcceleratorTarget("cuda", "sm120"), "per_thread"),
-        (AcceleratorTarget("cuda", "sm121"), "per_thread"),
-        (AcceleratorTarget("hip", "gfx1201"), "per_warp"),
-    ],
-)
-def test_select_qk_quantization_follows_the_target_backend(target, granularity):
-    assert _dispatch.select_qk_quantization(target) == granularity
 
 
 @pytest.mark.parametrize("architecture", ["gfx1200", "gfx1201", "gfx1100", "gfx942"])
@@ -197,24 +183,31 @@ def test_direct_custom_op_rejects_cpu_and_unsupported_gpu(monkeypatch):
 def _fake_prepared_operands(*, block_m: int | None, query_length: int = 193, key_length: int = 257):
     plan = None
     if block_m is not None:
-        probe = torch.empty((2, 6, query_length, 64), device="cuda:0", dtype=torch.bfloat16)
-        plan = replace(_dispatch.default_execution_plan(probe, False), block_m=block_m)
+        base_plan = _dispatch.plan_attention(
+            AcceleratorTarget.from_device(torch.device("cuda:0")),
+            PiperAttentionInputs(head_dim=64, window_mode="none"),
+        )
+        plan = replace(base_plan, block_m=block_m)
     key_tiles = (key_length + 63) // 64
-    query_scales = (query_length + 31) // 32
+    key_storage = key_tiles * 64
+    key_chunks = (key_length + 1023) // 1024
+    query_storage = (query_length + 63) // 64 * 64
     context = PreparedContextOperands(
-        key=torch.empty((2, 2, key_length, 64), device="cuda:0", dtype=torch.int8),
-        value=torch.empty((2, 2, 64, key_length), device="cuda:0", dtype=torch.int8),
-        key_scale=torch.empty((2, 2, key_tiles * 16), device="cuda:0", dtype=torch.float32),
-        key_center=torch.empty((2, 2, key_tiles, 64), device="cuda:0", dtype=torch.float32),
-        value_scale_multiplier=torch.empty((2, 2, key_tiles), device="cuda:0", dtype=torch.float32),
-        value_mean=torch.empty((2, 2, key_tiles, 64), device="cuda:0", dtype=torch.bfloat16),
+        key=torch.empty((2, 2, key_storage, 64), device="cuda:0", dtype=torch.int8),
+        value=torch.empty((2, 2, key_tiles, 64, 64), device="cuda:0", dtype=torch.int8),
+        key_scale=torch.empty((2, 2, key_storage), device="cuda:0", dtype=torch.float32),
+        key_center=torch.empty((2, 2, key_chunks, 64), device="cuda:0", dtype=torch.float32),
+        value_scale_multiplier=torch.empty(
+            (2, 2, key_storage), device="cuda:0", dtype=torch.float32
+        ),
+        value_mean=torch.empty((2, 2, key_chunks, 64), device="cuda:0", dtype=torch.float32),
         key_length=key_length,
         is_causal=False,
-        execution_plan=plan,
+        plan=plan,
     )
     query = PreparedQueryOperands(
-        data=torch.empty((2, 6, query_length, 64), device="cuda:0", dtype=torch.int8),
-        scale=torch.empty((2, 6, query_scales), device="cuda:0", dtype=torch.float32),
+        data=torch.empty((2, 6, query_storage, 64), device="cuda:0", dtype=torch.int8),
+        scale=torch.empty((2, 6, query_storage), device="cuda:0", dtype=torch.float32),
         shape=(2, 6, query_length, 64),
         dtype=torch.bfloat16,
     )
@@ -351,12 +344,12 @@ def test_prepared_window_output_and_origin_rejected_before_device_entry(monkeypa
         with pytest.raises(ValueError, match="causal query window"):
             launch_fn(causal_context, causal_query, good_output, query_start=128, query_rows=65)
         if target_kind == "nvidia":
-            assert context.execution_plan is not None
+            assert context.plan is not None
             with pytest.raises(ValueError, match="global_row_offset"):
                 _nvidia_launch.prepare_query(
                     floating_query,
                     0.125,
-                    execution_plan=context.execution_plan,
+                    plan=context.plan,
                     global_row_offset=64,
                 )
         else:

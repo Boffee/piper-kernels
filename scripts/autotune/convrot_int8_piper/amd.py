@@ -96,7 +96,6 @@ _AMD_VENDOR = DenseProjectionVendor(
         resolve=amd_tuning.resolve_arch_tuning,
         make_backend=amd_backend.make_backend,
     ),
-    qk_quantization="per_warp",
     shapes=AMD_PROJECTION_SHAPES,
     match_rule=lambda stage, d, g: amd_tuning.match_projection_rule(
         stage, head_dim=d, gluon_eligible=g

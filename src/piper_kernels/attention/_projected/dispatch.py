@@ -286,7 +286,6 @@ def _run_dense_slices(
     fast: _FastInputs,
     *,
     fused_target: _FusedTarget | None,
-    qk_quant: str,
     resolved_chunk_rows: int | None,
 ) -> torch.Tensor:
     w = plan.weights
@@ -310,7 +309,6 @@ def _run_dense_slices(
             plan.transform.norm_eps,
             s.kb,
             head_dim=plan.head_dim,
-            qk_quantization=qk_quant,
         )
         val_q, val_m, val_mean = dense_ops.project_value_op(
             fast.v_in[0],
@@ -408,9 +406,6 @@ def _try_run_dense(
     assert t.k_cos is not None
     assert t.k_sin is not None
 
-    qk_quant = dense_attn_dispatch.select_qk_quantization(
-        AcceleratorTarget.from_device(ref_tensor.device)
-    )
     prep_cache: list[_Int8SourceCacheEntry] = []
     q_in = _prepare_int8_source(input, w.q, cache=prep_cache)
     k_in = _prepare_int8_source(plan.kv_source, w.k, cache=prep_cache)
@@ -428,7 +423,6 @@ def _try_run_dense(
             plan,
             fast,
             fused_target=fused_target,
-            qk_quant=qk_quant,
             resolved_chunk_rows=resolved_chunk_rows,
         ),
     )

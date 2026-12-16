@@ -797,7 +797,7 @@ def test_validation_attention_backend_contracts_cpu() -> None:
     out_sentinel = torch.full_like(x_bf16_64, 5.0)
     with pytest.raises(ValueError, match="float16 or bfloat16"):
         projected_attention(x_fp32, w_fp32, w_fp32, w_fp32, w_fp32, head_dim=64)
-    with pytest.raises(ValueError, match="head_dim 64 or 128"):
+    with pytest.raises(ValueError, match="head_dim 64, 128, or 256"):
         projected_attention(x_bf16_32, w_bf16_32, w_bf16_32, w_bf16_32, w_bf16_32, head_dim=32)
     with pytest.raises(ValueError, match="NVIDIA SM8x/SM12x or AMD RDNA4 GPU"):
         projected_attention(
@@ -2112,7 +2112,7 @@ def test_gpu_quantized_weights_explicit_sdpa_backend() -> None:
         w32_i8, kw32_i8, vw32_i8, ow32_i8 = (
             _quantize_int8(w) for w in (w32_hp, kw32_hp, vw32_hp, ow32_hp)
         )
-        with pytest.raises(ValueError, match="head_dim 64 or 128"):
+        with pytest.raises(ValueError, match="head_dim 64, 128, or 256"):
             projected_attention(x_d32, w32_i8, kw32_i8, vw32_i8, ow32_i8, head_dim=32)
         out_d32 = projected_attention(
             x_d32, w32_i8, kw32_i8, vw32_i8, ow32_i8, head_dim=32, attention="sdpa"

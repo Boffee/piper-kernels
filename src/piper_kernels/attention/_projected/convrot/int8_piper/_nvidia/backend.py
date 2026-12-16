@@ -187,7 +187,7 @@ class NvidiaDenseProjectionBackend:
             operands.input_qdata,
             operands.weight_qdata,
             operation="value",
-            head_dim=operands.out[0].shape[2],
+            head_dim=operands.out[0].shape[3],
             rotary_dim=0,
             target=target,
             plan=plan,

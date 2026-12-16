@@ -16,8 +16,6 @@ from _accelerators import (
 )
 from torch._subclasses.fake_tensor import FakeTensorMode
 
-from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.attention._piper.dispatch import select_qk_quantization
 from piper_kernels.attention._projected.convrot._tiles import _rmsnorm_rope_tile
 from piper_kernels.attention._projected.convrot.int8_piper import (
     dispatch,
@@ -29,14 +27,6 @@ from piper_kernels.attention._projected.convrot.int8_piper.contracts import Dens
 _NATIVE = pytest.mark.skipif(
     not convrot_int8_dense_projection_available(), reason="requires exact SM120, SM89, or RDNA4"
 )
-
-
-def _qk_quantization(device="cuda"):
-    """Return the Q/K scale granularity that the device's quantized attention reads."""
-    target_device = torch.device(device)
-    if target_device.type == "cuda" and not torch.cuda.is_available():
-        return "per_warp"
-    return select_qk_quantization(AcceleratorTarget.from_device(target_device))
 
 
 def _launch_query_projection(  # noqa: PLR0913
@@ -52,7 +42,6 @@ def _launch_query_projection(  # noqa: PLR0913
     bias=None,
     *,
     head_dim=None,
-    qk_quantization,
 ):
     shape = validation.validate_query_inputs(
         input_qdata,
@@ -68,9 +57,9 @@ def _launch_query_projection(  # noqa: PLR0913
         head_dim,
     )
     if shape[0] == 0:
-        return validation.allocate_query_outputs(input_qdata, shape, qk_quantization)
+        return validation.allocate_query_outputs(input_qdata, shape)
     backend = dispatch.require_projection_backend(input_qdata, head_dim=shape[-1])
-    output = validation.allocate_query_outputs(input_qdata, shape, qk_quantization)
+    output = validation.allocate_query_outputs(input_qdata, shape)
     backend.project_query(
         DenseQueryOperands(
             input_qdata=input_qdata,
@@ -111,13 +100,12 @@ def _operands(
     return input_qdata, input_scale, weight_qdata, weight_scale, norm, angles.cos(), angles.sin()
 
 
-def _reference(operands, bias, head_dim, granularity="per_warp"):
+def _reference(operands, bias, head_dim):
     return reference.reference_project_query(
         *operands,
         1e-6,
         head_dim**-0.5,
         head_dim=head_dim,
-        qk_quantization=granularity,
         bias=bias,
     )
 
@@ -130,7 +118,6 @@ def _reference(operands, bias, head_dim, granularity="per_warp"):
 @pytest.mark.parametrize(
     ("sequence", "heads", "features"), [(1, 1, 64), (65, 3, 272), (193, 6, 256)]
 )
-@pytest.mark.parametrize("granularity", ["per_warp", "per_thread"])
 def test_query_matches_independent_projection_norm_rope_and_quantization_reference(
     head_dim,
     dtype,
@@ -138,7 +125,6 @@ def test_query_matches_independent_projection_norm_rope_and_quantization_referen
     sequence,
     heads,
     features,
-    granularity,
 ):
     operands = _operands(
         "cuda",
@@ -151,9 +137,9 @@ def test_query_matches_independent_projection_norm_rope_and_quantization_referen
     )
     bias = torch.randn(heads * head_dim, device="cuda", dtype=dtype) if affine else None
     codes, scales = _launch_query_projection(
-        *operands, 1e-6, head_dim**-0.5, bias, head_dim=head_dim, qk_quantization=granularity
+        *operands, 1e-6, head_dim**-0.5, bias, head_dim=head_dim
     )
-    expected_codes, expected_scales = _reference(operands, bias, head_dim, granularity)
+    expected_codes, expected_scales = _reference(operands, bias, head_dim)
     assert codes.shape == expected_codes.shape
     assert scales.shape == expected_scales.shape
     assert codes.dtype is torch.int8
@@ -167,18 +153,16 @@ def test_query_matches_independent_projection_norm_rope_and_quantization_referen
 @pytest.mark.gpu
 @_NATIVE
 @pytest.mark.parametrize("head_dim", [64, 128])
-def test_zero_input_keeps_usable_real_group_scales_and_neutral_padding(head_dim):
+def test_zero_input_keeps_usable_real_row_scales_and_neutral_padding(head_dim):
     operands = _operands("cuda", head_dim=head_dim)
     operands[0].zero_()
-    codes, scales = _launch_query_projection(
-        *operands, 1e-6, head_dim**-0.5, qk_quantization="per_warp"
-    )
+    codes, scales = _launch_query_projection(*operands, 1e-6, head_dim**-0.5)
     assert torch.count_nonzero(codes) == 0
     torch.testing.assert_close(
-        scales[:, :, :3],
-        torch.full_like(scales[:, :, :3], 1e-7 * head_dim**-0.5 * math.log2(math.e)),
+        scales[:, :, :65],
+        torch.full_like(scales[:, :, :65], 1e-7 * head_dim**-0.5 * math.log2(math.e)),
     )
-    assert torch.count_nonzero(scales[:, :, 3:]) == 0
+    assert torch.count_nonzero(scales[:, :, 65:]) == 0
 
 
 @pytest.mark.gpu
@@ -186,15 +170,14 @@ def test_zero_input_keeps_usable_real_group_scales_and_neutral_padding(head_dim)
 def test_query_projection_cuda_graph_replay():
     operands = _operands("cuda")
     arguments = (*operands, 1e-6, 64**-0.5)
-    options = {"qk_quantization": "per_warp"}
     # Warm up Triton compilation before graph capture.
-    _launch_query_projection(*arguments, **options)
+    _launch_query_projection(*arguments)
     graph = torch.cuda.CUDAGraph()
     torch.cuda.synchronize()
     with torch.cuda.graph(graph):
-        captured = _launch_query_projection(*arguments, **options)
+        captured = _launch_query_projection(*arguments)
     operands[0].zero_()
-    updated = _launch_query_projection(*arguments, **options)
+    updated = _launch_query_projection(*arguments)
     graph.replay()
     for left, right in zip(captured, updated, strict=True):
         torch.testing.assert_close(left, right, rtol=0, atol=0)
@@ -202,10 +185,7 @@ def test_query_projection_cuda_graph_replay():
 
 @pytest.mark.parametrize("head_dim", [64, 128])
 @pytest.mark.parametrize("affine", [False, True])
-@pytest.mark.parametrize(("granularity", "scales_per_head"), [("per_warp", 4), ("per_thread", 128)])
-def test_query_metadata_validation_and_allocation_skip_target_probes(
-    monkeypatch, head_dim, affine, granularity, scales_per_head
-):
+def test_query_metadata_validation_and_allocation_skip_target_probes(monkeypatch, head_dim, affine):
     forbid_device_probes(monkeypatch, "query metadata validation inspected hardware")
     with forbid_triton_driver("query metadata validation launched Triton"):
         for device, use_fake_mode in (("meta", False), ("cuda:0", True)):
@@ -215,17 +195,15 @@ def test_query_metadata_validation_and_allocation_skip_target_probes(
                     shape = validation.validate_query_inputs(
                         *operands, 1e-6, head_dim**-0.5, None, head_dim
                     )
-                    codes, scales = validation.allocate_query_outputs(
-                        operands[0], shape, granularity
-                    )
+                    codes, scales = validation.allocate_query_outputs(operands[0], shape)
             else:
                 operands = _operands(device, head_dim=head_dim, affine=affine)
                 shape = validation.validate_query_inputs(
                     *operands, 1e-6, head_dim**-0.5, None, head_dim
                 )
-                codes, scales = validation.allocate_query_outputs(operands[0], shape, granularity)
+                codes, scales = validation.allocate_query_outputs(operands[0], shape)
             assert codes.shape == (2, 3, 128, head_dim)
-            assert scales.shape == (2, 3, scales_per_head)
+            assert scales.shape == (2, 3, 128)
             assert codes.dtype is torch.int8
             assert scales.dtype is torch.float32
             assert codes.device.type == ("cuda" if use_fake_mode else "meta")
@@ -241,11 +219,9 @@ def test_empty_batch_skips_target_probe_and_accepts_learned_norm_under_no_grad(m
         operands[1] = operands[1][:0]
         operands[4].requires_grad_()
         with torch.no_grad():
-            codes, scales = _launch_query_projection(
-                *operands, 1e-6, 64**-0.5, qk_quantization="per_warp"
-            )
+            codes, scales = _launch_query_projection(*operands, 1e-6, 64**-0.5)
         assert codes.shape == (0, 3, 128, 64)
-        assert scales.shape == (0, 3, 4)
+        assert scales.shape == (0, 3, 128)
         assert codes.dtype is torch.int8
         assert scales.dtype is torch.float32
 
@@ -258,7 +234,7 @@ def test_empty_batch_skips_target_probe_and_accepts_learned_norm_under_no_grad(m
     cpu_ops[1] = cpu_ops[1][:0]
     cpu_ops[4].requires_grad_()
     with pytest.raises(RuntimeError, match="inference-only"):
-        _launch_query_projection(*cpu_ops, 1e-6, 64**-0.5, qk_quantization="per_warp")
+        _launch_query_projection(*cpu_ops, 1e-6, 64**-0.5)
 
 
 @pytest.mark.parametrize(
@@ -271,12 +247,11 @@ def test_empty_batch_skips_target_probe_and_accepts_learned_norm_under_no_grad(m
         "head_dim",
         "epsilon",
         "softmax",
-        "granularity",
     ],
 )
 def test_query_validation_rejects_invalid_metadata(invalid):
     operands = list(_operands("meta"))
-    epsilon, softmax, head_dim, granularity = 1e-6, 64**-0.5, 64, "per_warp"
+    epsilon, softmax, head_dim = 1e-6, 64**-0.5, 64
     if invalid == "input_scale":
         operands[1] = torch.empty((2, 66), device="meta")
     elif invalid == "weight_scale":
@@ -291,13 +266,10 @@ def test_query_validation_rejects_invalid_metadata(invalid):
         epsilon = 0.0
     elif invalid == "softmax":
         softmax = float("inf")
-    elif invalid == "granularity":
-        granularity = "per_row"
-    with pytest.raises(ValueError, match=r"projection|head_dim|RMSNorm|granularity"):
+    with pytest.raises(ValueError, match=r"projection|head_dim|RMSNorm"):
         validation.allocate_query_outputs(
             operands[0],
             validation.validate_query_inputs(*operands, epsilon, softmax, None, head_dim),
-            granularity,
         )
 
 
@@ -327,9 +299,7 @@ def test_projection_selector_uses_validated_targets(monkeypatch, backend, archit
     if backend == "cpu":
         operands = _operands("cpu", head_dim=64)
         with pytest.raises(ValueError, match="projections are unavailable"):
-            _launch_query_projection(
-                *operands, 1e-6, 64**-0.5, head_dim=64, qk_quantization="per_warp"
-            )
+            _launch_query_projection(*operands, 1e-6, 64**-0.5, head_dim=64)
 
 
 @triton.jit

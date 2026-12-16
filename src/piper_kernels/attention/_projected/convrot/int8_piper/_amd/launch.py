@@ -10,9 +10,6 @@ from dataclasses import dataclass
 import torch
 
 from piper_kernels._triton.runtime import device_context
-from piper_kernels.attention._kernels.qk_quantization.int8.sage.reference import (
-    resolve_qk_quantization,
-)
 from piper_kernels.attention._piper import dispatch as piper_quantization
 
 from ..._amd import _gluon_host as gluon_host
@@ -85,7 +82,7 @@ def launch_query(
     operands: DenseQueryOperands,
     launch: AmdProjectionLaunch,
 ) -> None:
-    """Project a query window into INT8 Q and Q32 base-2 scales via RDNA4 Gluon."""
+    """Project a query window into INT8 Q and per-token base-2 scales via RDNA4 Gluon."""
     query, query_scale = operands.out
     batch, heads, storage_length, head_dim = query.shape
     resolved_chunk_rows = (
@@ -170,13 +167,11 @@ def launch_key(
                 num_warps=launch.num_warps,
                 **options,
             )
-        grouped = resolve_qk_quantization(key_scale, storage_length) == "per_warp"
         piper_quantization.prepare_chunk_centered_key(
             stored.narrow(2, 0, sequence_length),
-            grouped=grouped,
             storage_key_length=storage_length,
             out=(key_int8, key_scale, key_center),
-            use_amd_gluon=grouped,
+            use_amd_gluon=True,
         )
 
 
@@ -186,7 +181,8 @@ def launch_value(
 ) -> None:
     """Project V1024-centered AMD-WMMA values via RDNA4 Gluon."""
     value, multiplier, mean = operands.out
-    batch, heads, head_dim, storage_length = value.shape
+    batch, heads, num_tiles, head_dim, tile_rows = value.shape
+    storage_length = num_tiles * tile_rows
     sequence_length = operands.input_qdata.shape[1]
     if batch == 0 or sequence_length == 0:
         return

@@ -101,7 +101,6 @@ def test_amd_production_plans_match_target_schedules(
                 heads=16,
                 rotary_dim=48 if head_dim == 64 else 96,
                 operands_aligned=True,
-                per_thread_scales=False,
             ),
         )
         assert gluon_plan.kernel == "gluon"
@@ -135,7 +134,6 @@ def test_amd_production_plans_match_target_schedules(
                 heads=16,
                 rotary_dim=48 if head_dim == 64 else 96,
                 operands_aligned=True,
-                per_thread_scales=False,
             ),
         )
         assert triton_plan.kernel == "triton"
@@ -403,11 +401,10 @@ def test_cpu_reference_projections_preserve_shapes_and_amd_wmma_roundtrip(head_d
         1e-6,
         head_dim**-0.5,
         head_dim=head_dim,
-        qk_quantization="per_warp",
         bias=bias,
     )
     assert q_codes.shape == (batch, heads, 128, head_dim)
-    assert q_scales.shape == (batch, heads, 4)
+    assert q_scales.shape == (batch, heads, 128)
 
     k_codes, k_scales, k_centers = reference_project_key(
         x,
@@ -419,7 +416,6 @@ def test_cpu_reference_projections_preserve_shapes_and_amd_wmma_roundtrip(head_d
         angles.sin(),
         1e-6,
         head_dim=head_dim,
-        qk_quantization="per_thread",
         bias=bias,
     )
     assert k_codes.shape == (batch, heads, 128, head_dim)
@@ -432,7 +428,10 @@ def test_cpu_reference_projections_preserve_shapes_and_amd_wmma_roundtrip(head_d
     v_amd, m_amd, mean_amd = reference_project_value(
         x, xs, w, ws, head_dim=head_dim, bias=bias, packed_amd=True
     )
+    assert v_nv.shape == (batch, heads, 2, head_dim, 64)
+    assert v_amd.shape == (batch, heads, 2, head_dim, 64)
     torch.testing.assert_close(m_nv, m_amd, rtol=0, atol=0)
     torch.testing.assert_close(mean_nv, mean_amd, rtol=0, atol=0)
     unpacked = unpack_amd_value_codes(v_amd, heads, head_dim)
-    torch.testing.assert_close(unpacked, v_nv.transpose(2, 3), rtol=0, atol=0)
+    expected_unpacked = v_nv.permute(0, 1, 2, 4, 3).reshape(batch, heads, -1, head_dim)
+    torch.testing.assert_close(unpacked, expected_unpacked, rtol=0, atol=0)

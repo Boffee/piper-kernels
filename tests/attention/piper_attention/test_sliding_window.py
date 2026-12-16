@@ -122,7 +122,7 @@ def test_dense_piper_attention_rejects_rectangular_causal_even_with_window_left(
 @pytest.mark.gpu
 @_REQUIRES_NATIVE_PIPER
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
 @pytest.mark.parametrize(
     ("seq_q", "seq_k", "is_causal", "window_left", "window_right"),
     [

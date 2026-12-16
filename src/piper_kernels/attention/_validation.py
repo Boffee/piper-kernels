@@ -7,7 +7,7 @@ import torch
 from piper_kernels._validation import validate_positive_finite_float
 
 _SUPPORTED_DTYPES = (torch.float16, torch.bfloat16)
-_SUPPORTED_HEAD_DIMS = (64, 128)
+_SUPPORTED_HEAD_DIMS = (64, 128, 256)
 SINK_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 
 
@@ -69,7 +69,7 @@ def _validate_tensor_relationships(
         )
     if query.shape[3] not in _SUPPORTED_HEAD_DIMS:
         raise ValueError(
-            f"{operator} currently supports head dimensions 64 and 128, got {query.shape[3]}"
+            f"{operator} currently supports head dimensions 64, 128, and 256, got {query.shape[3]}"
         )
     if query.shape[1] == 0 or key.shape[1] == 0:
         raise ValueError(f"{operator} does not accept empty query or key sequences")

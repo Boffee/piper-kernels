@@ -10,10 +10,6 @@ from torch._guards import detect_fake_mode
 
 from piper_kernels._triton import runtime
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.attention._kernels.qk_quantization.int8.sage.reference import (
-    QKQuantizationGranularity,
-    resolve_qk_quantization,
-)
 
 from ._amd.tuning import resolve_arch_tuning as _resolve_amd_tuning
 from ._launch import (
@@ -31,14 +27,11 @@ from ._nvidia.tuning import resolve_arch_tuning as _resolve_nvidia_tuning
 from .contracts import (
     KeyValuePrepBackend,
     PiperAttentionBackend,
-    PiperAttentionExecutionPlan,
     PiperAttentionInputs,
     PiperAttentionOperands,
     PiperAttentionPlan,
     PreparedContextOperands,
     PreparedQueryOperands,
-    WindowMode,
-    resolve_window_mode,
 )
 from .kernels import REDUCE_NUM_WARPS
 from .reference import reference_merge_attention_lse
@@ -79,61 +72,11 @@ def select_backend(target: AcceleratorTarget) -> PiperAttentionBackend | None:
 
 
 def supports_quantized_query(target: AcceleratorTarget) -> bool:
-    """Require native dense attention: NVIDIA per-thread or AMD gfx1200/gfx1201 Q32/K64 groups."""
+    """Require native dense attention: NVIDIA SM8x/SM12x or AMD gfx1200/gfx1201."""
     nv_arch = _resolve_nvidia_tuning(target)
     if nv_arch is not None:
         return nv_arch.attention.supports_quantized_query
     return _resolve_amd_tuning(target) is not None
-
-
-def select_qk_quantization(target: AcceleratorTarget) -> QKQuantizationGranularity:
-    """Return the Q/K scale granularity that quantized operands must use on ``target``.
-
-    ``per_thread`` stores the scale of each row's per-thread group for every Q row
-    and K key (used on NVIDIA); ``per_warp`` stores FP32 scales per Q32/K64 group
-    (used on AMD gfx1200/gfx1201).
-    """
-    return "per_thread" if target.is_nvidia_cuda else "per_warp"
-
-
-def select_execution_plan(
-    target: AcceleratorTarget,
-    *,
-    head_dim: int,
-    is_causal: bool = False,
-    quantized_query: bool = False,
-    window_mode: WindowMode | None = None,
-) -> PiperAttentionExecutionPlan:
-    """Resolve the NVIDIA dense Piper execution plan from target, head width, and window mode."""
-    resolved_mode = resolve_window_mode(is_causal, window_mode)
-    plan = _get_nvidia_backend().plan_attention(
-        target,
-        PiperAttentionInputs(
-            head_dim=head_dim,
-            window_mode=resolved_mode,
-            quantized_query=quantized_query,
-        ),
-    )
-    assert plan.execution_plan is not None
-    return plan.execution_plan
-
-
-def default_execution_plan(
-    query: torch.Tensor,
-    is_causal: bool,
-    *,
-    window_mode: WindowMode | None = None,
-    target: AcceleratorTarget | None = None,
-) -> PiperAttentionExecutionPlan:
-    """Resolve production NVIDIA policy for preparation, benchmarks, and tests."""
-    head_dim = query.shape[3]
-    resolved_target = AcceleratorTarget.from_device(query.device) if target is None else target
-    return select_execution_plan(
-        resolved_target,
-        head_dim=head_dim,
-        is_causal=is_causal,
-        window_mode=window_mode,
-    )
 
 
 def plan_attention(
@@ -171,13 +114,10 @@ def run_piper_attention(  # noqa: PLR0913 - validated dense attention dispatch f
     eff_left, eff_right, window_mode = normalize_window_bounds(is_causal, window_left, window_right)
     plan = backend.plan_attention(
         target,
-        PiperAttentionInputs(
-            head_dim=query.shape[3],
-            window_mode=window_mode,
-            quantized_query=False,
-        ),
+        PiperAttentionInputs(head_dim=query.shape[3], window_mode=window_mode),
     )
-    return plan.run_attention(
+    return backend.run_attention(
+        plan,
         PiperAttentionOperands(
             query=query,
             key=key,
@@ -190,25 +130,21 @@ def run_piper_attention(  # noqa: PLR0913 - validated dense attention dispatch f
             return_lse=return_lse,
             output=output,
             lse=lse,
-        )
+        ),
     )
 
 
 def prepare_chunk_centered_key(
     key: torch.Tensor,
     *,
-    grouped: bool,
     storage_key_length: int,
     scale_storage_length: int | None = None,
     out: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     use_amd_gluon: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Quantize K1024-centered keys and return ``(key_int8, key_scale, key_center)``."""
-    if use_amd_gluon and not grouped:
-        raise ValueError("RDNA4 Gluon K1024 preparation requires grouped=True")
+    """Quantize K1024-centered keys (per-token scales) into ``(key_int8, key_scale, center)``."""
     return _prepare_chunk_centered_key(
         key,
-        grouped=grouped,
         storage_key_length=storage_key_length,
         scale_storage_length=scale_storage_length,
         out=out,
@@ -221,28 +157,22 @@ def prepare_chunk_centered_value(
     *,
     storage_key_length: int,
     scale_storage_length: int | None = None,
-    pack_wmma: bool = False,
+    use_amd_gluon: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Quantize V1024-centered values in one pass without sequence-wide reductions."""
+    """Quantize V1024-centered values into 5-D tile-packed INT8 without sequence-wide reductions."""
     return _prepare_chunk_centered_value(
         value,
         storage_key_length=storage_key_length,
         scale_storage_length=scale_storage_length,
-        pack_wmma=pack_wmma,
-        value_launcher=_get_amd_backend().launch_prepare_value_k1024 if pack_wmma else None,
+        value_launcher=_get_amd_backend().launch_prepare_value_k1024 if use_amd_gluon else None,
     )
 
 
-def _require_granularity(
-    target: AcceleratorTarget,
-    scales: torch.Tensor,
-    rows: torch.Tensor,
-) -> None:
-    """Reject Q/K scales whose layout the target's attention kernels do not read."""
-    granularity = resolve_qk_quantization(scales, rows.shape[2])
-    if select_qk_quantization(target) != granularity:
+def _require_per_token_scales(scales: torch.Tensor, rows: torch.Tensor) -> None:
+    """Reject Q/K scales that do not store one FP32 scale per token row."""
+    if scales.ndim != 3 or scales.shape[2] != rows.shape[2]:
         raise RuntimeError(
-            f"quantized Piper {granularity} Q/K scales are unavailable on {rows.device}"
+            "quantized Piper requires per-token Q/K scales matching the padded sequence length"
         )
 
 
@@ -261,7 +191,7 @@ def prepare_quantized_context(
     target = AcceleratorTarget.from_device(key.device)
     if not supports_quantized_query(target):
         raise RuntimeError(f"quantized Piper Attention is unavailable on {key.device}")
-    _require_granularity(target, key_scale, key)
+    _require_per_token_scales(key_scale, key)
     backend = select_backend(target)
     assert backend is not None
     raw_context = PreparedContextOperands(
@@ -287,6 +217,7 @@ def launch_quantized_attention_into(
     sinks: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Consume local Q storage and fill a validated BHSD output window."""
+    assert context.plan is not None
     batch, heads, rows, head_dim = output.shape
     prepared = PreparedQueryOperands(
         data=query,
@@ -295,9 +226,10 @@ def launch_quantized_attention_into(
         dtype=output.dtype,
         global_row_offset=global_row_offset,
     )
-    if context.execution_plan is not None:
-        return _get_nvidia_backend().launch_quantized_into(context, prepared, output, sinks=sinks)
-    return _get_amd_backend().launch_quantized_into(context, prepared, output, sinks=sinks)
+    backend: PiperAttentionBackend = (
+        _get_nvidia_backend() if context.plan.accel_backend == "cuda" else _get_amd_backend()
+    )
+    return backend.launch_quantized_into(context, prepared, output, sinks=sinks)
 
 
 def run_merge_attention_lse(
@@ -363,7 +295,6 @@ def run_merge_attention_lse(
 
 __all__ = [
     "compile_merge_attention_lse",
-    "default_execution_plan",
     "launch_merge_attention_lse_chunk",
     "launch_quantized_attention_into",
     "plan_attention",
@@ -373,8 +304,6 @@ __all__ = [
     "run_merge_attention_lse",
     "run_piper_attention",
     "select_backend",
-    "select_execution_plan",
-    "select_qk_quantization",
     "supports_amd_target",
     "supports_quantized_query",
     "supports_target",

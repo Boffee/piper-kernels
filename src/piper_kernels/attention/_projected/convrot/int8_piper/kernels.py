@@ -154,10 +154,9 @@ def int8_piper_project_query_kernel(
     round_rsqrt_to_nearest: tl.constexpr,
     aligned_projection: tl.constexpr,
     mask_ragged_tail: tl.constexpr,
-    per_thread_scales: tl.constexpr,
     bias_ptr=None,
 ):
-    """Project a Q window tile and emit INT8 Q rows with Q32 or per-row scales."""
+    """Project a Q window tile and emit INT8 Q rows with per-token FP32 base-2 scales."""
     block_m: tl.constexpr = 64
     block_n: tl.constexpr = heads_per_program * head_dim
     row_block, head_block = projection_tile_ids(group_m)
@@ -193,45 +192,22 @@ def int8_piper_project_query_kernel(
         round_rsqrt_to_nearest,
         bias_ptr=bias_ptr,
     )
-    group_offsets = tl.arange(0, 2)
-    if per_thread_scales:
-        # Each row stores the scale of its per-thread group.
-        row_valid = head_offsets[:, None] < heads
-        if mask_ragged_tail:
-            transformed = tl.where(
-                sequence_offsets[:, None, None] < chunk_rows,
-                transformed,
-                0.0,
-            )
-            row_valid = row_valid & (sequence_offsets[None, :] < chunk_rows)
-        quantized, scale = qk_quantization.quantize_query_per_thread_tile(
+    row_valid = head_offsets[:, None] < heads
+    if mask_ragged_tail:
+        transformed = tl.where(
+            sequence_offsets[:, None, None] < chunk_rows,
             transformed,
-            row_valid,
-            softmax_scale,
-            heads_per_program,
-            head_dim,
-            block_m,
+            0.0,
         )
-    else:
-        group_valid = head_offsets[:, None] < heads
-        if mask_ragged_tail:
-            transformed = tl.where(
-                sequence_offsets[:, None, None] < chunk_rows,
-                transformed,
-                0.0,
-            )
-            group_valid = group_valid & (
-                row_block * block_m + group_offsets[None, :] * 32 < chunk_rows
-            )
-        quantized, scale = qk_quantization.quantize_query_tile(
-            transformed,
-            group_valid,
-            softmax_scale,
-            heads_per_program,
-            head_dim,
-            block_m,
-            32,
-        )
+        row_valid = row_valid & (sequence_offsets[None, :] < chunk_rows)
+    quantized, scale = qk_quantization.quantize_query_per_token_tile(
+        transformed,
+        row_valid,
+        softmax_scale,
+        heads_per_program,
+        head_dim,
+        block_m,
+    )
     batch_heads = batch * heads + head_offsets.to(tl.int64)
     query_offsets = (
         batch_heads[:, None, None] * storage_length * head_dim
@@ -239,12 +215,7 @@ def int8_piper_project_query_kernel(
         + tl.arange(0, head_dim)[None, None, :]
     )
     tl.store(query_ptr + query_offsets, quantized, mask=head_offsets[:, None, None] < heads)
-    if per_thread_scales:
-        scale_offsets = batch_heads[:, None] * storage_length + sequence_offsets[None, :]
-    else:
-        scale_offsets = (
-            batch_heads[:, None] * (storage_length // 32) + row_block * 2 + group_offsets[None, :]
-        )
+    scale_offsets = batch_heads[:, None] * storage_length + sequence_offsets[None, :]
     tl.store(query_scale_ptr + scale_offsets, scale, mask=head_offsets[:, None] < heads)
 
 
@@ -394,17 +365,14 @@ def int8_piper_project_value_kernel(
     codes = codes.reshape((block_m, heads_per_program, head_dim)).permute((1, 0, 2))
     scales = scales.reshape((block_m, heads_per_program)).T
     batch_heads = batch * heads + head_offsets.to(tl.int64)
-    if packed_amd:
-        packed_token = pack_amd_wmma_token(tl.arange(0, block_m))
-        offsets = (
-            (batch_heads[:, None, None] * (storage_length // 64) + row_block) * head_dim * 64
-            + dim[None, None, :] * 64
-            + packed_token[None, :, None]
-        )
-    else:
-        offsets = (
-            batch_heads[:, None, None] * head_dim + dim[None, None, :]
-        ) * storage_length + rows[None, :, None]
+    packed_token = (
+        pack_amd_wmma_token(tl.arange(0, block_m)) if packed_amd else tl.arange(0, block_m)
+    )
+    offsets = (
+        (batch_heads[:, None, None] * (storage_length // 64) + row_block) * head_dim * 64
+        + dim[None, None, :] * 64
+        + packed_token[None, :, None]
+    )
     tl.store(value_ptr + offsets, codes, head_offsets[:, None, None] < heads)
     metadata = batch_heads[:, None] * storage_length + rows[None, :]
     tl.store(multiplier_ptr + metadata, scales * 255.0, head_offsets[:, None] < heads)

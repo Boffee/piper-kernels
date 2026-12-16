@@ -24,7 +24,6 @@ _TILE_ROWS = 64
 _GL_HEAD_DIM = gl.constexpr(fragments.HEAD_DIM)
 _GL_BLOCK_M = gl.constexpr(fragments.BLOCK_M)
 _GL_TILE_ROWS = gl.constexpr(_TILE_ROWS)
-_GL_QUERY_SCALE_ROWS = gl.constexpr(32)
 _GL_P_UINT8_RANGE = gl.constexpr(255.0)
 _GL_VALUE_MEAN_SCALE_FLOOR = gl.constexpr(2.0**-80)
 _GL_LOG2_E = gl.constexpr(1.4426950408889634)
@@ -60,10 +59,9 @@ def int8_piper_project_query_nvidia_kernel(
     rotary_dim: gl.constexpr,
     norm_epsilon: gl.constexpr,
     softmax_scale: gl.constexpr,
-    per_thread_scales: gl.constexpr,
     mask_rows: gl.constexpr,
 ):
-    """Project a Q window tile and emit INT8 rows with per-row or Q32 base-2 scales.
+    """Project a Q window tile and emit INT8 rows with per-token base-2 scales.
 
     Rows past the window end store zero codes and scales.
     """
@@ -97,42 +95,17 @@ def int8_piper_project_query_nvidia_kernel(
 
     batch_head = batch * heads + head
     storage_rows = storage_tiles * _GL_TILE_ROWS
-    if per_thread_scales:
-        grouped = gl.reshape(smoothed, [_GL_BLOCK_M // 32, 4, 8, _GL_HEAD_DIM])
-        row_maximum = gl.max(gl.abs(grouped), axis=3)
-        raw_scale = piper_int8_scale(gl.expand_dims(gl.max(row_maximum, axis=1), 1))
-        quantized = round_to_int8(grouped / gl.expand_dims(raw_scale, 3), symmetric=True)
-        row_scale, _ = gl.broadcast(raw_scale, row_maximum)
-        row_scale = gl.reshape(row_scale, [_GL_BLOCK_M]) * (softmax_scale * _GL_LOG2_E)
-        # Store from the row layout; moving the scales to another layout spills.
-        local_rows = row_block * _GL_BLOCK_M + gl.arange(0, _GL_BLOCK_M, row_scale.type.layout)
-        scale_pointers = query_scale_ptr + batch_head * storage_rows + local_rows
-        if mask_rows:
-            row_scale = gl.where(chunk_start + local_rows < query_sequence_end, row_scale, 0.0)
-            gl.store(scale_pointers, row_scale, mask=local_rows < storage_rows)
-        else:
-            gl.store(scale_pointers, row_scale)
+    raw_scale = piper_int8_scale(gl.max(gl.abs(smoothed), axis=1))
+    quantized = round_to_int8(smoothed / raw_scale[:, None], symmetric=True)
+    row_scale = raw_scale * (softmax_scale * _GL_LOG2_E)
+    # Store from the row layout; moving the scales to another layout spills.
+    local_rows = row_block * _GL_BLOCK_M + gl.arange(0, _GL_BLOCK_M, row_scale.type.layout)
+    scale_pointers = query_scale_ptr + batch_head * storage_rows + local_rows
+    if mask_rows:
+        row_scale = gl.where(chunk_start + local_rows < query_sequence_end, row_scale, 0.0)
+        gl.store(scale_pointers, row_scale, mask=local_rows < storage_rows)
     else:
-        groups: gl.constexpr = _GL_BLOCK_M // _GL_QUERY_SCALE_ROWS
-        grouped = gl.reshape(smoothed, [groups, _GL_QUERY_SCALE_ROWS, _GL_HEAD_DIM])
-        raw_scale = piper_int8_scale(gl.max(gl.max(gl.abs(grouped), axis=2), axis=1))
-        if mask_rows:
-            group_layout: gl.constexpr = raw_scale.type.layout
-            group_starts = first_row + gl.arange(0, groups, group_layout) * _GL_QUERY_SCALE_ROWS
-            group_valid = group_starts < query_sequence_end
-            raw_scale = gl.where(group_valid, raw_scale, 1.0)
-            stored_scale = gl.where(group_valid, raw_scale * (softmax_scale * _GL_LOG2_E), 0.0)
-        else:
-            stored_scale = raw_scale * (softmax_scale * _GL_LOG2_E)
-        quantized = round_to_int8(grouped / raw_scale[:, None, None], symmetric=True)
-        storage_groups = storage_rows // _GL_QUERY_SCALE_ROWS
-        fragments.store_scales(
-            query_scale_ptr + batch_head * storage_groups,
-            stored_scale,
-            row_block * groups,
-            storage_groups,
-            mask_rows,
-        )
+        gl.store(scale_pointers, row_scale)
     fragments.store_rows(
         query_ptr + batch_head.to(gl.int64) * storage_rows * _GL_HEAD_DIM,
         quantized,
@@ -218,11 +191,11 @@ def int8_piper_project_value_nvidia_kernel(
     heads: gl.constexpr,
     mask_rows: gl.constexpr,
 ):
-    """Project a V tile, subtract its V1024 chunk mean, and emit transposed INT8 values."""
+    """Project a V tile, subtract its V1024 chunk mean, and emit 5-D tile-packed INT8 values."""
     head = gl.program_id(0)
     row_block = row_block_offset + gl.program_id(1)
     batch = gl.program_id(2)
-    value, sequence, tile_offsets, _rows_in_tile, features = fragments.project_value_tiles(
+    value, sequence, tile_offsets, rows_in_tile, features = fragments.project_value_tiles(
         input_ptr,
         input_scale_ptr,
         weight_ptr,
@@ -254,10 +227,10 @@ def int8_piper_project_value_nvidia_kernel(
     quantized = round_to_int8(value / value_scale[:, :, None], symmetric=True)
 
     storage_rows = storage_tiles * _GL_TILE_ROWS
-    fragments.store_value_codes(
+    fragments.store_tile_packed_value_codes(
         value_ptr + batch_head.to(gl.int64) * _GL_HEAD_DIM * storage_rows,
         quantized,
-        sequence,
+        rows_in_tile,
         features,
         tile_offsets,
         storage_tiles,

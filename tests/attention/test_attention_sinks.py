@@ -443,7 +443,7 @@ def test_merge_attention_lse_sinks_gradcheck() -> None:
 
 @pytest.mark.gpu
 @_REQUIRES_NATIVE_PIPER
-@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("strided_sinks", [False, True])
 @pytest.mark.parametrize("sink_dtype", [torch.float32, torch.bfloat16])

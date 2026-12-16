@@ -9,9 +9,6 @@ import torch
 from piper_kernels.attention._kernels.qk_quantization.int8.sage._rotation import (
     rotate_signed_hadamard_heads,
 )
-from piper_kernels.attention._kernels.qk_quantization.int8.sage.reference import (
-    validate_qk_quantization,
-)
 
 from .._reference import (
     reference_convrot_linear,
@@ -26,38 +23,24 @@ _SCALE_EPSILON = 1e-7
 _VALUE_MEAN_SCALE_FLOOR = 2.0**-80
 
 
-def _quantize_qk_groups(
+def _quantize_qk_per_token(
     rotated: torch.Tensor,
     sequence: int,
     head_dim: int,
-    granularity: str,
-    group_rows: int,
     scale_factor: float,
+    *,
+    zero_tail_scales: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     batch, heads = rotated.shape[:2]
     storage = (sequence + _TILE_ROWS - 1) // _TILE_ROWS * _TILE_ROWS
     padded = rotated.new_zeros((batch, heads, storage, head_dim))
     padded[:, :, :sequence] = rotated
-    if granularity == "per_thread":
-        if group_rows == 32:
-            groups = padded.reshape(batch, heads, storage // 32, 4, 8, head_dim)
-            scale = groups.abs().amax((-1, -3), keepdim=True) / 127.0 + _SCALE_EPSILON
-            codes = round_symmetric_int8(groups / scale)
-            row_scale = scale.expand(-1, -1, -1, 4, -1, 1).reshape(batch, heads, storage).clone()
-            row_scale[:, :, sequence:] = 0.0
-        else:
-            groups = padded.reshape(batch, heads, storage // 64, 8, 4, 2, head_dim)
-            scale = groups.abs().amax((-1, -2, -4), keepdim=True) / 127.0 + _SCALE_EPSILON
-            codes = round_symmetric_int8(groups / scale)
-            row_scale = scale.expand(-1, -1, -1, 8, -1, 2, 1).reshape(batch, heads, storage).clone()
-        return codes.reshape_as(padded), (row_scale * scale_factor).float()
-    groups = padded.reshape(batch, heads, storage // group_rows, group_rows, head_dim)
-    scale = groups.abs().amax((-1, -2)) / 127.0 + _SCALE_EPSILON
-    codes = round_symmetric_int8(groups / scale[..., None, None])
-    if group_rows == 32:
-        valid_groups = (sequence + group_rows - 1) // group_rows
-        scale[:, :, valid_groups:] = 0.0
-    return codes.reshape_as(padded), (scale * scale_factor).float()
+    scale = padded.abs().amax(-1) / 127.0 + _SCALE_EPSILON
+    codes = round_symmetric_int8(padded / scale[..., None])
+    if zero_tail_scales:
+        scale = scale.clone()
+        scale[:, :, sequence:] = 0.0
+    return codes, (scale * scale_factor).float()
 
 
 def reference_qk_transform(
@@ -106,13 +89,11 @@ def reference_project_query(  # noqa: PLR0913 - mirrors Q projection math operan
     softmax_scale: float,
     *,
     head_dim: int,
-    qk_quantization: str,
     bias: torch.Tensor | None = None,
     chunk_start: int = 0,
     chunk_rows: int | None = None,
 ) -> QueryOutput:
-    """Compute reference Q64-padded INT8 Q codes and FP32 base-2 scales for a query window."""
-    granularity = validate_qk_quantization(qk_quantization)
+    """Compute reference Q64-padded INT8 Q codes and per-token FP32 base-2 scales."""
     sequence = input_qdata.shape[1]
     rows = sequence - chunk_start if chunk_rows is None else chunk_rows
     end = chunk_start + rows
@@ -129,17 +110,16 @@ def reference_project_query(  # noqa: PLR0913 - mirrors Q projection math operan
         bias=bias,
     )
     rotated = rotate_signed_hadamard_heads(transformed).double()
-    return _quantize_qk_groups(
+    return _quantize_qk_per_token(
         rotated,
         rows,
         head_dim,
-        granularity,
-        32,
         softmax_scale * math.log2(math.e),
+        zero_tail_scales=True,
     )
 
 
-def reference_project_key(  # noqa: PLR0913 - mirrors K projection math operands
+def reference_project_key(
     input_qdata: torch.Tensor,
     input_scale: torch.Tensor,
     weight_qdata: torch.Tensor,
@@ -150,11 +130,9 @@ def reference_project_key(  # noqa: PLR0913 - mirrors K projection math operands
     norm_epsilon: float,
     *,
     head_dim: int,
-    qk_quantization: str,
     bias: torch.Tensor | None = None,
 ) -> KeyOutput:
-    """Compute reference K1024-centered INT8 K codes, FP32 scales, and rotated centers."""
-    granularity = validate_qk_quantization(qk_quantization)
+    """Compute reference K1024-centered INT8 K codes, per-token FP32 scales, and centers."""
     sequence = input_qdata.shape[1]
     # K rounds transformed rows to BF16 before K1024 chunk centering and signed Hadamard.
     stored = (
@@ -183,28 +161,35 @@ def reference_project_key(  # noqa: PLR0913 - mirrors K projection math operands
         centers.append(rotate_signed_hadamard_heads(mean))
         centered[:, :, start:end] = stored[:, :, start:end] - mean[:, :, None, :]
     rotated = rotate_signed_hadamard_heads(centered).double()
-    codes, scales = _quantize_qk_groups(rotated, sequence, head_dim, granularity, 64, 1.0)
+    codes, scales = _quantize_qk_per_token(
+        rotated,
+        sequence,
+        head_dim,
+        1.0,
+        zero_tail_scales=False,
+    )
     return codes, scales, torch.stack(centers, dim=2).float()
 
 
 def unpack_amd_value_codes(codes: torch.Tensor, heads: int, head_dim: int) -> torch.Tensor:
-    """Unpack RDNA4 WMMA-packed INT8 V codes into ``[B, H, storage, D]``."""
-    batch = codes.shape[0]
-    storage = codes.shape[3]
-    packed = codes.view(batch, heads, storage // _TILE_ROWS, head_dim, _TILE_ROWS)
+    """Unpack 5-D RDNA4 WMMA-packed INT8 V codes ``[B, H, T, D, 64]`` into ``[B, H, S, D]``."""
+    batch, _, num_tiles, _, tile_rows = codes.shape
+    storage = num_tiles * tile_rows
     token = torch.arange(_TILE_ROWS, device=codes.device)
     permutation = (token & ~24) | ((token & 8) << 1) | ((token & 16) >> 1)
-    return packed[..., permutation].permute(0, 1, 2, 4, 3).reshape(batch, heads, storage, head_dim)
+    return codes[..., permutation].permute(0, 1, 2, 4, 3).reshape(batch, heads, storage, head_dim)
 
 
-def _pack_amd_value_codes(codes_bhsd: torch.Tensor) -> torch.Tensor:
+def _pack_value_codes(codes_bhsd: torch.Tensor, *, packed_amd: bool) -> torch.Tensor:
     batch, heads, storage, head_dim = codes_bhsd.shape
     tiles = codes_bhsd.view(batch, heads, storage // _TILE_ROWS, _TILE_ROWS, head_dim)
-    token = torch.arange(_TILE_ROWS, device=codes_bhsd.device)
-    permutation = (token & ~24) | ((token & 8) << 1) | ((token & 16) >> 1)
-    # Bit-swap between bit 3 and bit 4 is an involution (inverse == self).
-    packed = tiles.permute(0, 1, 2, 4, 3)[..., permutation].contiguous()
-    return packed.view(batch, heads, head_dim, storage)
+    packed = tiles.permute(0, 1, 2, 4, 3)
+    if packed_amd:
+        token = torch.arange(_TILE_ROWS, device=codes_bhsd.device)
+        permutation = (token & ~24) | ((token & 8) << 1) | ((token & 16) >> 1)
+        # Bit-swap between bit 3 and bit 4 is an involution (inverse == self).
+        packed = packed[..., permutation]
+    return packed.contiguous()
 
 
 def reference_project_value(
@@ -253,9 +238,7 @@ def reference_project_value(
     residual_scale = padded.abs().amax(dim=-1) / 127.0 + _SCALE_EPSILON
     value_scale = torch.maximum(residual_scale, scale_floor)
     codes_bhsd = round_symmetric_int8(padded / value_scale[..., None])
-    codes = (
-        _pack_amd_value_codes(codes_bhsd) if packed_amd else codes_bhsd.transpose(2, 3).contiguous()
-    )
+    codes = _pack_value_codes(codes_bhsd, packed_amd=packed_amd)
     multipliers = (value_scale * 255.0).float()
     return codes, multipliers, torch.stack(means, dim=2)
 

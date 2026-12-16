@@ -6,10 +6,10 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
 
 import torch
 import triton
+from torch._subclasses.fake_tensor import is_fake
 
 from piper_kernels._triton import amd_compiler_workarounds
 from piper_kernels._triton.runtime import device_context
@@ -22,14 +22,14 @@ from piper_kernels.attention._kernels.piper._amd import (
 
 from .._launch import (
     build_kernel_source,
-    prepare_chunk_centered_key,
-    prepare_chunk_centered_value,
+    prepare_context_operands,
+    run_attention_operands,
     validate_compile_args,
 )
 from ..contracts import (
     KeyPrepOperands,
     PiperAttentionOperands,
-    PreparedAttentionOperands,
+    PiperAttentionPlan,
     PreparedContextOperands,
     PreparedQueryOperands,
     ValuePrepOperands,
@@ -37,7 +37,6 @@ from ..contracts import (
 from ..kernels import BLOCK_N
 from ..validation import (
     normalize_window_bounds,
-    resolve_attention_outputs,
     validate_attention_launch,
     validate_query_offset,
 )
@@ -55,6 +54,8 @@ _CU_MODE_LLVM_FN_ATTRS: tuple[tuple[str, str], ...] = (
     *amd_compiler_workarounds.UNPINNED_WARP_PIPELINE_ATTRS,
     *amd_compiler_workarounds.LDS_ONLY_FENCE_ATTRS,
 )
+
+_DEFAULT_AMD_PLAN = PiperAttentionPlan(accel_backend="hip")
 
 _KEY_DIV16_STRIDES = frozenset(
     {
@@ -82,14 +83,6 @@ _VALUE_DIV16_STRIDES = frozenset(
         "stride_ch",
     }
 )
-
-
-@dataclass(frozen=True, slots=True)
-class AmdAttentionLaunch:
-    """Resolved AMD RDNA4 dense Piper Gluon launch parameters."""
-
-    peel_boundary: bool = False
-    wgp_mode: bool = True
 
 
 def build_llvm_fn_attrs(*, wgp_mode: bool = True) -> tuple[tuple[str, str], ...]:
@@ -123,21 +116,6 @@ def launch_prepare_value_k1024(operands: ValuePrepOperands) -> None:
         )
 
 
-def prepare_value(
-    value: torch.Tensor,
-    *,
-    storage_length: int,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Center V per 1024-token chunk, quantize per token, and pack RDNA4 WMMA tiles."""
-    return prepare_chunk_centered_value(
-        value,
-        storage_key_length=storage_length,
-        scale_storage_length=storage_length,
-        pack_wmma=True,
-        value_launcher=launch_prepare_value_k1024,
-    )
-
-
 def prepare_context(
     key: torch.Tensor,
     value: torch.Tensor,
@@ -145,35 +123,18 @@ def prepare_context(
     is_causal: bool,
     window_left: int | None = None,
     window_right: int | None = None,
-    launch: AmdAttentionLaunch | None = None,
+    plan: PiperAttentionPlan | None = None,
 ) -> PreparedContextOperands:
     """Prepare validated K/V once, independently of Q and output storage."""
-    eff_left, eff_right, _ = normalize_window_bounds(is_causal, window_left, window_right)
-    key_storage = int(triton.cdiv(key.shape[2], BLOCK_N)) * BLOCK_N
-    with device_context(key.device):
-        key_int8, key_scale, key_center = prepare_chunk_centered_key(
-            key,
-            grouped=True,
-            storage_key_length=key_storage,
-            key_launcher=launch_prepare_key_k1024,
-        )
-        packed_value, multiplier, value_mean = prepare_value(
-            value,
-            storage_length=key_storage,
-        )
-    return PreparedContextOperands(
-        key=key_int8,
-        value=packed_value,
-        key_scale=key_scale,
-        key_center=key_center,
-        value_scale_multiplier=multiplier,
-        value_mean=value_mean,
-        key_length=key.shape[2],
+    return prepare_context_operands(
+        key,
+        value,
         is_causal=is_causal,
-        window_left=eff_left,
-        window_right=eff_right,
-        peel_boundary=None if launch is None else launch.peel_boundary,
-        wgp_mode=True if launch is None else launch.wgp_mode,
+        plan=_DEFAULT_AMD_PLAN if plan is None else plan,
+        window_left=window_left,
+        window_right=window_right,
+        key_launcher=launch_prepare_key_k1024,
+        value_launcher=launch_prepare_value_k1024,
     )
 
 
@@ -191,6 +152,7 @@ def prepare_query(
         query,
         scale,
         storage_sequence_length=query_storage,
+        per_token=True,
     )
     return PreparedQueryOperands(
         data=query_int8,
@@ -201,42 +163,30 @@ def prepare_query(
     )
 
 
-def prepare_attention(
-    query: torch.Tensor,
-    key: torch.Tensor,
-    value: torch.Tensor,
-    scale: float,
-    is_causal: bool,
-    *,
-    window_left: int | None = None,
-    window_right: int | None = None,
-    launch: AmdAttentionLaunch | None = None,
-) -> PreparedAttentionOperands:
-    """Prepare operands and allocate the reusable output before timed launches."""
-    context = prepare_context(
-        key,
-        value,
-        is_causal=is_causal,
-        window_left=window_left,
-        window_right=window_right,
-        launch=launch,
-    )
-    prepared_query = prepare_query(query, scale)
-    output = torch.empty(query.shape, dtype=query.dtype, device=query.device)
-    return PreparedAttentionOperands(context=context, query=prepared_query, output=output)
-
-
-def _launch_window_into(
+def launch_attention_into(
     context: PreparedContextOperands,
     query: PreparedQueryOperands,
     output: torch.Tensor,
     *,
-    query_start: int,
-    rows: int,
+    query_start: int = 0,
+    query_rows: int | None = None,
     lse: torch.Tensor | None = None,
     sinks: torch.Tensor | None = None,
-    launch: AmdAttentionLaunch | None = None,
+    plan: PiperAttentionPlan | None = None,
 ) -> torch.Tensor:
+    """Fill a caller-owned output for an aligned window of prepared Q."""
+    rows = validate_attention_launch(
+        context,
+        query,
+        output,
+        block_rows=BLOCK_N,
+        query_start=query_start,
+        query_rows=query_rows,
+        lse=lse,
+        sinks=sinks,
+    )
+    if query.shape[0] == 0:
+        return output
     batch, heads, _, head_dim = query.shape
     query_storage = query.data.shape[2]
     key_storage = context.key.shape[2]
@@ -244,16 +194,15 @@ def _launch_window_into(
     eff_left, eff_right, window_mode = normalize_window_bounds(
         context.is_causal, context.window_left, context.window_right
     )
-    if launch is not None:
-        peel_boundary = launch.peel_boundary
-        wgp_mode = launch.wgp_mode
-    else:
-        peel_boundary = (
-            context.peel_boundary
-            if context.peel_boundary is not None
-            else (head_dim == 128 and window_mode != "windowed")
-        )
-        wgp_mode = context.wgp_mode
+    resolved_plan = context.plan if plan is None else plan
+    wgp_mode = True if resolved_plan is None else resolved_plan.wgp_mode
+    aligned_output = (
+        output.stride(3) == 1
+        and (output.shape[0] == 1 or output.stride(0) % 8 == 0)
+        and (output.shape[1] == 1 or output.stride(1) % 8 == 0)
+        and output.stride(2) % 8 == 0
+        and (is_fake(output) or output.data_ptr() % 16 == 0)
+    )
     with device_context(query.data.device):
         piper_attention_amd_kernel[(triton.cdiv(rows, BLOCK_N), heads, batch)](
             query.data,
@@ -291,7 +240,7 @@ def _launch_window_into(
             sinks_ptr=sinks,
             stride_s=0 if sinks is None else sinks.stride(0),
             has_sink=sinks is not None,
-            peel_boundary=peel_boundary,
+            aligned_output=aligned_output,
             num_warps=4,
             num_stages=1,
             llvm_fn_attrs=build_llvm_fn_attrs(wgp_mode=wgp_mode),
@@ -299,90 +248,23 @@ def _launch_window_into(
     return output
 
 
-def launch_attention_into(
-    context: PreparedContextOperands,
-    query: PreparedQueryOperands,
-    output: torch.Tensor,
-    *,
-    query_start: int = 0,
-    query_rows: int | None = None,
-    lse: torch.Tensor | None = None,
-    sinks: torch.Tensor | None = None,
-    launch: AmdAttentionLaunch | None = None,
-) -> torch.Tensor:
-    """Fill a caller-owned output for an aligned window of prepared Q."""
-    rows = validate_attention_launch(
-        context,
-        query,
-        output,
-        block_rows=BLOCK_N,
-        query_start=query_start,
-        query_rows=query_rows,
-        lse=lse,
-        sinks=sinks,
-    )
-    if query.shape[0] == 0:
-        return output
-    return _launch_window_into(
-        context,
-        query,
-        output,
-        query_start=query_start,
-        rows=rows,
-        lse=lse,
-        sinks=sinks,
-        launch=launch,
-    )
-
-
-def launch_attention(
-    prepared: PreparedAttentionOperands,
-    *,
-    launch: AmdAttentionLaunch | None = None,
-) -> torch.Tensor:
-    """Reuse the prepared output without allocating or preparing operands."""
-    return launch_attention_into(
-        prepared.context,
-        prepared.query,
-        prepared.output,
-        launch=launch,
-    )
-
-
 def run_attention(
     operands: PiperAttentionOperands,
     *,
-    launch: AmdAttentionLaunch | None = None,
+    plan: PiperAttentionPlan | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Run AMD RDNA4 Piper Attention preparation and its Gluon recurrence."""
-    target_out, target_lse = resolve_attention_outputs(
-        operands.query,
-        return_lse=operands.return_lse,
-        output=operands.output,
-        lse=operands.lse,
+    resolved_plan = _DEFAULT_AMD_PLAN if plan is None else plan
+    return run_attention_operands(
+        operands,
+        plan=resolved_plan,
+        prepare_query_fn=prepare_query,
+        launch_into_fn=lambda ctx, pq, out, lse, sinks: launch_attention_into(
+            ctx, pq, out, lse=lse, sinks=sinks, plan=resolved_plan
+        ),
+        key_launcher=launch_prepare_key_k1024,
+        value_launcher=launch_prepare_value_k1024,
     )
-    if operands.query.shape[0] > 0:
-        context = prepare_context(
-            operands.key,
-            operands.value,
-            is_causal=operands.is_causal,
-            window_left=operands.window_left,
-            window_right=operands.window_right,
-            launch=launch,
-        )
-        prepared_query = prepare_query(operands.query, operands.scale)
-        launch_attention_into(
-            context,
-            prepared_query,
-            target_out,
-            lse=target_lse,
-            sinks=operands.sinks,
-            launch=launch,
-        )
-    if operands.return_lse:
-        assert target_lse is not None
-        return target_out, target_lse
-    return target_out
 
 
 def compile_dense_quantize_kernels(
@@ -441,16 +323,12 @@ def compile_dense_quantize_kernels(
 
 __all__ = [
     "LLVM_FN_ATTRS",
-    "AmdAttentionLaunch",
     "build_llvm_fn_attrs",
     "compile_dense_quantize_kernels",
-    "launch_attention",
     "launch_attention_into",
     "launch_prepare_key_k1024",
     "launch_prepare_value_k1024",
-    "prepare_attention",
     "prepare_context",
     "prepare_query",
-    "prepare_value",
     "run_attention",
 ]

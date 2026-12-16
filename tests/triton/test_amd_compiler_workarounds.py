@@ -172,7 +172,6 @@ for hip_version, triton_version, triton_3_9, lds_only_fences, registered in {cas
     knobs.runtime.add_stages_inspection_hook = previous
     workarounds = importlib.import_module('piper_kernels._triton.amd_compiler_workarounds')
 
-    assert workarounds.USE_SCALAR_FMA is triton_3_9
     assert bool(workarounds.UNPINNED_WARP_PIPELINE_ATTRS) is triton_3_9
     assert bool(workarounds.LDS_ONLY_FENCE_ATTRS) is lds_only_fences
     hook = knobs.runtime.add_stages_inspection_hook

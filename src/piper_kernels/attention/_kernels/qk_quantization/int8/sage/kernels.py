@@ -13,6 +13,10 @@ _SIGNED_HADAMARD_WORD_0 = tl.constexpr(SIGNED_HADAMARD_MASK[0])
 _SIGNED_HADAMARD_WORD_1 = tl.constexpr(SIGNED_HADAMARD_MASK[1])
 _SIGNED_HADAMARD_WORD_2 = tl.constexpr(SIGNED_HADAMARD_MASK[2])
 _SIGNED_HADAMARD_WORD_3 = tl.constexpr(SIGNED_HADAMARD_MASK[3])
+_SIGNED_HADAMARD_WORD_4 = tl.constexpr(SIGNED_HADAMARD_MASK[4])
+_SIGNED_HADAMARD_WORD_5 = tl.constexpr(SIGNED_HADAMARD_MASK[5])
+_SIGNED_HADAMARD_WORD_6 = tl.constexpr(SIGNED_HADAMARD_MASK[6])
+_SIGNED_HADAMARD_WORD_7 = tl.constexpr(SIGNED_HADAMARD_MASK[7])
 
 
 @triton.jit
@@ -32,7 +36,7 @@ def _hadamard_stage(
 
 @triton.jit
 def rotate_signed_hadamard_heads(values, head_dim: tl.constexpr):
-    """Apply a fixed signed, normalized Hadamard to D64 or D128 heads."""
+    """Apply a fixed signed, normalized Hadamard to D64, D128, or D256 heads."""
     offsets = tl.arange(0, head_dim)
     word_group = offsets // 32
     words = tl.where(
@@ -47,7 +51,23 @@ def rotate_signed_hadamard_heads(values, head_dim: tl.constexpr):
                 _SIGNED_HADAMARD_WORD_3,
             ),
         ),
-    ).to(tl.uint32)
+    )
+    if head_dim == 256:
+        words_hi = tl.where(
+            word_group == 4,
+            _SIGNED_HADAMARD_WORD_4,
+            tl.where(
+                word_group == 5,
+                _SIGNED_HADAMARD_WORD_5,
+                tl.where(
+                    word_group == 6,
+                    _SIGNED_HADAMARD_WORD_6,
+                    _SIGNED_HADAMARD_WORD_7,
+                ),
+            ),
+        )
+        words = tl.where(word_group < 4, words, words_hi)
+    words = words.to(tl.uint32)
     signs = tl.where(((words >> (offsets % 32)) & 1) != 0, 1.0, -1.0)
     values *= signs[None, :]
 
@@ -57,8 +77,12 @@ def rotate_signed_hadamard_heads(values, head_dim: tl.constexpr):
     values = _hadamard_stage(values, head_dim, tl.constexpr(8))
     values = _hadamard_stage(values, head_dim, tl.constexpr(16))
     values = _hadamard_stage(values, head_dim, tl.constexpr(32))
-    if head_dim == 128:
+    if head_dim >= 128:
         values = _hadamard_stage(values, head_dim, tl.constexpr(64))
+    if head_dim == 256:
+        values = _hadamard_stage(values, head_dim, tl.constexpr(128))
+        return values * 0.0625
+    if head_dim == 128:
         return values * 0.08838834764831845
     return values * 0.125
 
@@ -106,19 +130,15 @@ def quantize_query_tile(
 
 
 @triton.jit
-def quantize_query_per_thread_tile(
+def quantize_query_per_token_tile(
     values,
     row_valid,
-    softmax_scale: tl.constexpr,
+    softmax_scale,
     heads_per_program: tl.constexpr,
     head_dim: tl.constexpr,
     block_m: tl.constexpr,
 ):
-    """Return per-thread INT8 Q and per-row base-2 recurrence scales for one tile.
-
-    As in the per-thread Q kernel, rows 32b + 8i + t (i = 0..3) share a scale.
-    Every row stores its group's scale; rows outside ``row_valid`` store zero.
-    """
+    """Return per-token INT8 Q and per-row base-2 recurrence scales for one tile."""
     smoothed = rotate_signed_hadamard_heads(
         tl.reshape(values, (block_m * heads_per_program, head_dim)),
         head_dim,
@@ -127,18 +147,11 @@ def quantize_query_per_thread_tile(
         tl.reshape(smoothed, (block_m, heads_per_program, head_dim)),
         (1, 0, 2),
     )
-    grouped = tl.reshape(smoothed, (heads_per_program, block_m // 32, 4, 8, head_dim))
-    maximum = tl.max(tl.max(tl.abs(grouped), axis=4), axis=2)
+    maximum = tl.max(tl.abs(smoothed), axis=2)
     raw_scale = piper_int8_scale(maximum)
-    quantized = round_to_int8(
-        grouped / raw_scale[:, :, None, :, None], symmetric=tl.constexpr(True)
-    )
-    row_scale = tl.reshape(
-        tl.broadcast_to(raw_scale[:, :, None, :], (heads_per_program, block_m // 32, 4, 8)),
-        (heads_per_program, block_m),
-    )
-    stored_scale = tl.where(row_valid, row_scale * (softmax_scale * _LOG2_E), 0.0)
-    return tl.reshape(quantized, (heads_per_program, block_m, head_dim)), stored_scale
+    quantized = round_to_int8(smoothed / raw_scale[:, :, None], symmetric=tl.constexpr(True))
+    stored_scale = tl.where(row_valid, raw_scale * (softmax_scale * _LOG2_E), 0.0)
+    return quantized, stored_scale
 
 
 @triton.jit
@@ -239,10 +252,8 @@ def quantize_tile_centered_key_tile(
     )
 
 
-# Per-row scale strides follow the sequence length; specializing on their
-# divisibility would compile a new variant per length class for no benefit.
-@triton.jit(do_not_specialize=["query_length", "stride_sb", "stride_sh"])
-def sage_quantize_query_per_thread_kernel(
+@triton.jit(do_not_specialize=["query_length", "stride_sb", "stride_sh", "heads_inner"])
+def sage_quantize_query_per_token_kernel(
     query_ptr,
     output_ptr,
     scale_ptr,
@@ -256,31 +267,32 @@ def sage_quantize_query_per_thread_kernel(
     stride_on,
     stride_sb,
     stride_sh,
+    heads_inner,
     head_dim: tl.constexpr,
+    block_m: tl.constexpr,
 ):
-    """Quantize one per-thread Q scale group (4 rows per thread, stride 8)."""
-    # A head or sequence stride can fit INT32 while its row offset does not.
-    scale_group = tl.program_id(0).to(tl.int64)
-    head = tl.program_id(1).to(tl.int64)
+    """Quantize one contiguous tile of Q rows with one FP32 scale per token."""
+    pid0 = tl.program_id(0)
+    pid1 = tl.program_id(1)
+    tile = tl.where(heads_inner != 0, pid1, pid0).to(tl.int64)
+    head = tl.where(heads_inner != 0, pid0, pid1).to(tl.int64)
     batch = tl.program_id(2).to(tl.int64)
-    query_block = scale_group // 8
-    thread = scale_group % 8
-    offsets_n = query_block * 32 + tl.arange(0, 4) * 8 + thread
+    offsets_n = tile * block_m + tl.arange(0, block_m)
     offsets_d = tl.arange(0, head_dim)
-    mask = offsets_n[:, None] < query_length
+    row_valid = offsets_n < query_length
     values = tl.load(
         query_ptr
         + batch * stride_qb
         + head * stride_qh
         + offsets_n[:, None] * stride_qn
         + offsets_d[None, :],
-        mask=mask,
+        mask=row_valid[:, None],
         other=0.0,
     ).to(tl.float32)
     values = rotate_signed_hadamard_heads(values, head_dim)
-    maximum = tl.max(tl.max(tl.abs(values), axis=1), axis=0)
+    maximum = tl.max(tl.abs(values), axis=1)
     scale = piper_int8_scale(maximum)
-    quantized = round_to_int8(values / scale, symmetric=tl.constexpr(True))
+    quantized = round_to_int8(values / scale[:, None], symmetric=tl.constexpr(True))
     stored_scale = scale * (softmax_scale * _LOG2_E)
     tl.store(
         output_ptr
@@ -289,12 +301,12 @@ def sage_quantize_query_per_thread_kernel(
         + offsets_n[:, None] * stride_on
         + offsets_d[None, :],
         quantized,
-        mask=mask,
+        mask=row_valid[:, None],
     )
     tl.store(
         scale_ptr + batch * stride_sb + head * stride_sh + offsets_n,
         stored_scale,
-        mask=offsets_n < query_length,
+        mask=row_valid,
     )
 
 
@@ -470,11 +482,11 @@ def sage_quantize_key_tile_centered_per_block_kernel(
 
 
 __all__ = [
-    "quantize_query_per_thread_tile",
+    "quantize_query_per_token_tile",
     "quantize_query_tile",
     "quantize_tile_centered_key_tile",
     "rotate_signed_hadamard_heads",
     "sage_quantize_key_tile_centered_per_block_kernel",
-    "sage_quantize_query_per_thread_kernel",
+    "sage_quantize_query_per_token_kernel",
     "sage_quantize_query_per_warp_kernel",
 ]

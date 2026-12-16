@@ -10,9 +10,6 @@ from functools import cache
 import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.attention._kernels.qk_quantization.int8.sage.reference import (
-    QKQuantizationGranularity,
-)
 from piper_kernels.attention._piper.contracts import WINDOW_MODES, WindowMode
 from piper_kernels.attention._piper.reference import reference_piper_attention
 
@@ -54,7 +51,7 @@ class AttentionFixture:
 
 
 def attention_workloads(head_dim: int, window_mode: WindowMode) -> tuple[AttentionWorkload, ...]:
-    """Return representative GQA workloads spanning short-ref and long-context regimes."""
+    """Return representative GQA workloads saturating wide consumer GPUs across sequence lengths."""
     if window_mode == "windowed":
         wl, wr = 256, 0
     else:
@@ -62,10 +59,10 @@ def attention_workloads(head_dim: int, window_mode: WindowMode) -> tuple[Attenti
     return (
         AttentionWorkload(
             batch=1,
-            heads=8,
+            heads=16,
             kv_heads=4,
-            seq_q=1024,
-            seq_k=1024,
+            seq_q=2048,
+            seq_k=2048,
             head_dim=head_dim,
             window_mode=window_mode,
             window_left=wl,
@@ -73,10 +70,21 @@ def attention_workloads(head_dim: int, window_mode: WindowMode) -> tuple[Attenti
         ),
         AttentionWorkload(
             batch=1,
-            heads=16,
+            heads=24,
             kv_heads=4,
             seq_q=4096,
             seq_k=4096,
+            head_dim=head_dim,
+            window_mode=window_mode,
+            window_left=wl,
+            window_right=wr,
+        ),
+        AttentionWorkload(
+            batch=1,
+            heads=24,
+            kv_heads=4,
+            seq_q=8192,
+            seq_k=8192,
             head_dim=head_dim,
             window_mode=window_mode,
             window_left=wl,
@@ -90,7 +98,6 @@ def make_attention_fixture(
     workload: AttentionWorkload,
     *,
     seed: int,
-    qk_quantization: QKQuantizationGranularity,
     compute_reference: bool = False,
 ) -> AttentionFixture:
     """Allocate deterministic dense Piper tensors and optional reference output."""
@@ -119,7 +126,6 @@ def make_attention_fixture(
             value_bshd,
             scale,
             workload.is_causal,
-            qk_quantization=qk_quantization,
             window_left=workload.window_left,
             window_right=workload.window_right,
         )
@@ -160,7 +166,6 @@ def build_attention_harness[
     dev: torch.device,
     target: AcceleratorTarget,
     *,
-    qk_quantization: QKQuantizationGranularity,
     seed_base: int,
     make_runner: Callable[[ShapeT, AttentionFixture, torch.Tensor], Callable[[CfgT], torch.Tensor]],
     make_spill_launcher: Callable[
@@ -179,7 +184,6 @@ def build_attention_harness[
             dev,
             wl,
             seed=seed_base + 400 + head_dim + WINDOW_MODES.index(window_mode),
-            qk_quantization=qk_quantization,
             compute_reference=False,
         )
 
@@ -201,7 +205,6 @@ def build_attention_harness[
                 dev,
                 wl,
                 seed=seed_base + head_dim + WINDOW_MODES.index(window_mode) * 10 + idx,
-                qk_quantization=qk_quantization,
                 compute_reference=(idx == 0),
             )
             if fix.reference_bhsd is not None:

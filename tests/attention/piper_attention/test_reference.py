@@ -8,7 +8,7 @@ from piper_kernels.attention._piper.reference import reference_piper_attention
 
 
 @pytest.mark.parametrize("is_causal", [False, True])
-@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
 def test_reference_is_close_to_exact_attention(
     head_dim: int,
     is_causal: bool,

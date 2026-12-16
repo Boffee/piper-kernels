@@ -14,20 +14,33 @@ from triton.compiler import ASTSource
 from triton.experimental.gluon._runtime import GluonASTSource
 
 from piper_kernels._triton.runtime import device_context
-from piper_kernels.attention._kernels.qk_quantization.int8.sage.reference import count_key_scales
+from piper_kernels.attention._kernels._grid import select_block_grid
 
-from .contracts import KeyPrepOperands, ValuePrepOperands
+from .contracts import (
+    KeyPrepOperands,
+    PiperAttentionOperands,
+    PiperAttentionPlan,
+    PreparedContextOperands,
+    PreparedQueryOperands,
+    ValuePrepOperands,
+)
 from .kernels import (
     BLOCK_N,
     CENTER_CHUNK,
+    CHUNK_MEAN_SPLITS,
     MAX_MERGE_WAVES,
     MERGE_STRIDE_FIELDS,
     REDUCE_NUM_WARPS,
+    piper_chunk_partial_sum_k1024_kernel,
     piper_merge_two_waves_kernel,
     piper_quantize_key_k1024_kernel,
     piper_quantize_value_k1024_kernel,
 )
-from .validation import coalesce_4d_strides
+from .validation import (
+    coalesce_4d_strides,
+    normalize_window_bounds,
+    resolve_attention_outputs,
+)
 
 
 class _JitKernel(Protocol):
@@ -56,8 +69,8 @@ def validate_compile_args(dtype: torch.dtype, head_dim: int) -> str:
     """Validate offline compile dtype/head_dim and return the Triton pointer dtype stem."""
     if dtype not in (torch.float16, torch.bfloat16):
         raise ValueError(f"dtype must be float16 or bfloat16, got {dtype}")
-    if head_dim not in (64, 128):
-        raise ValueError(f"head_dim must be 64 or 128, got {head_dim}")
+    if head_dim not in (64, 128, 256):
+        raise ValueError(f"head_dim must be 64, 128, or 256, got {head_dim}")
     return "bf16" if dtype is torch.bfloat16 else "fp16"
 
 
@@ -80,15 +93,60 @@ def build_kernel_source(
     return ASTSource(jit_fn, sig, constexprs=constants, attrs=resolved_attrs)
 
 
-def launch_quantize_key_k1024(operands: KeyPrepOperands, *, grouped: bool) -> None:
-    """Launch the shared Triton K1024 key centering and quantization kernel."""
+def _launch_chunk_partial_sums(
+    tensor: torch.Tensor,
+    *,
+    strides_bh_n: tuple[int, int, int],
+    chunk_count: int,
+) -> torch.Tensor:
+    """Launch Pass 1 partial sums across ``CHUNK_MEAN_SPLITS`` blocks per K1024 chunk."""
+    batch, heads, key_length, head_dim = tensor.shape
+    partials = torch.empty(
+        (batch, heads, chunk_count, CHUNK_MEAN_SPLITS, head_dim),
+        device=tensor.device,
+        dtype=torch.float32,
+    )
+    grid, heads_inner = select_block_grid(tensor, chunk_count * CHUNK_MEAN_SPLITS)
+    with device_context(tensor.device):
+        piper_chunk_partial_sum_k1024_kernel[grid](
+            tensor,
+            partials,
+            key_length,
+            *strides_bh_n,
+            chunk_count,
+            heads,
+            heads_inner,
+            head_dim=head_dim,
+            split=CHUNK_MEAN_SPLITS,
+            tile_rows=16 if head_dim == 256 else 32,
+            num_warps=4,
+        )
+    return partials
+
+
+def launch_quantize_key_k1024(operands: KeyPrepOperands) -> None:
+    """Launch the shared 2-pass Triton K1024 key centering and per-token quantization kernels."""
     batch, heads, key_length, head_dim = operands.key.shape
     chunk_count = int(triton.cdiv(key_length, CENTER_CHUNK))
     if batch == 0 or heads == 0 or chunk_count == 0:
         return
+    tile_rows = 16 if head_dim == 256 else 32
+    active_k64 = int(triton.cdiv(key_length, BLOCK_N))
+    subtiles = active_k64 * (BLOCK_N // tile_rows)
+    grid, heads_inner = select_block_grid(operands.key, subtiles)
     with device_context(operands.key.device):
-        piper_quantize_key_k1024_kernel[(chunk_count, heads, batch)](
+        partials = _launch_chunk_partial_sums(
             operands.key,
+            strides_bh_n=(
+                operands.key_strides[0],
+                operands.key_strides[1],
+                operands.key_strides[2],
+            ),
+            chunk_count=chunk_count,
+        )
+        piper_quantize_key_k1024_kernel[grid](
+            operands.key,
+            partials,
             operands.key_int8,
             operands.key_scale,
             operands.key_center,
@@ -96,33 +154,51 @@ def launch_quantize_key_k1024(operands: KeyPrepOperands, *, grouped: bool) -> No
             operands.storage_key_length,
             operands.key_scale.shape[2],
             *operands.key_strides,
-            grouped_qk=grouped,
+            chunk_count,
+            heads,
+            heads_inner,
             head_dim=head_dim,
+            split=CHUNK_MEAN_SPLITS,
+            tile_rows=tile_rows,
             num_warps=4,
         )
 
 
 def launch_quantize_value_k1024(operands: ValuePrepOperands) -> None:
-    """Launch the shared Triton V1024 value centering and quantization kernel."""
+    """Launch the shared 2-pass Triton V1024 value centering and 5-D tile-packing kernels."""
     batch, heads, key_length, head_dim = operands.value.shape
     chunk_count = int(triton.cdiv(key_length, CENTER_CHUNK))
     if batch == 0 or heads == 0 or chunk_count == 0:
         return
-    storage_key_length = operands.value_int8.shape[3]
+    tile_rows = 32 if head_dim == 256 else BLOCK_N
+    active_k64 = min(int(triton.cdiv(key_length, BLOCK_N)), operands.value_int8.shape[2])
+    subtiles = active_k64 * (BLOCK_N // tile_rows)
+    grid, heads_inner = select_block_grid(operands.value, subtiles)
     with device_context(operands.value.device):
-        piper_quantize_value_k1024_kernel[(chunk_count, heads, batch)](
+        partials = _launch_chunk_partial_sums(
             operands.value,
+            strides_bh_n=(
+                operands.value_strides[0],
+                operands.value_strides[1],
+                operands.value_strides[2],
+            ),
+            chunk_count=chunk_count,
+        )
+        piper_quantize_value_k1024_kernel[grid](
+            operands.value,
+            partials,
             operands.value_int8,
             operands.value_scale_multiplier,
             operands.value_mean,
             key_length,
-            storage_key_length,
             operands.meta_storage_length,
-            *operands.value_strides[:5],
-            operands.value_int8.stride(2),
-            operands.value_int8.stride(3),
-            *operands.value_strides[5:],
+            *operands.value_strides,
+            chunk_count,
+            heads,
+            heads_inner,
             head_dim=head_dim,
+            split=CHUNK_MEAN_SPLITS,
+            tile_rows=tile_rows,
             num_warps=4,
         )
 
@@ -130,7 +206,6 @@ def launch_quantize_value_k1024(operands: ValuePrepOperands) -> None:
 def prepare_chunk_centered_key(
     key: torch.Tensor,
     *,
-    grouped: bool,
     storage_key_length: int,
     scale_storage_length: int | None = None,
     out: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
@@ -139,17 +214,13 @@ def prepare_chunk_centered_key(
     """Allocate K1024-centered key buffers, pack strides, and launch preparation once."""
     batch, heads, key_length, head_dim = key.shape
     chunk_count = int(triton.cdiv(key_length, CENTER_CHUNK))
-    granularity = "per_warp" if grouped else "per_thread"
     key_shape = (batch, heads, storage_key_length, head_dim)
     scale_length = key_length if scale_storage_length is None else scale_storage_length
-    scale_count = (
-        count_key_scales(scale_length, granularity)
-        if not grouped
-        else int(triton.cdiv(scale_length, BLOCK_N))
-    )
     if out is None:
         key_int8 = torch.empty(key_shape, device=key.device, dtype=torch.int8)
-        key_scale = torch.empty((batch, heads, scale_count), device=key.device, dtype=torch.float32)
+        key_scale = torch.empty(
+            (batch, heads, scale_length), device=key.device, dtype=torch.float32
+        )
         key_center = torch.empty(
             (batch, heads, chunk_count, head_dim), device=key.device, dtype=torch.float32
         )
@@ -181,7 +252,7 @@ def prepare_chunk_centered_key(
     if key_launcher is not None:
         key_launcher(operands)
     else:
-        launch_quantize_key_k1024(operands, grouped=grouped)
+        launch_quantize_key_k1024(operands)
     return key_int8, key_scale, key_center
 
 
@@ -190,18 +261,13 @@ def prepare_chunk_centered_value(
     *,
     storage_key_length: int,
     scale_storage_length: int | None = None,
-    pack_wmma: bool = False,
     value_launcher: Callable[[ValuePrepOperands], None] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Allocate V1024-centered value buffers, pack strides, and launch preparation once."""
+    """Allocate 5-D tile-packed V1024 value buffers, pack strides, and launch preparation once."""
     batch, heads, key_length, head_dim = value.shape
     chunk_count = int(triton.cdiv(key_length, CENTER_CHUNK))
     meta_length = key_length if scale_storage_length is None else scale_storage_length
-    value_shape = (
-        (batch, heads, storage_key_length // BLOCK_N, head_dim, BLOCK_N)
-        if pack_wmma
-        else (batch, heads, head_dim, storage_key_length)
-    )
+    value_shape = (batch, heads, storage_key_length // BLOCK_N, head_dim, BLOCK_N)
     value_int8 = torch.empty(value_shape, device=value.device, dtype=torch.int8)
     value_scale_multiplier = torch.empty(
         (batch, heads, meta_length), device=value.device, dtype=torch.float32
@@ -236,6 +302,93 @@ def prepare_chunk_centered_value(
     else:
         launch_quantize_value_k1024(operands)
     return value_int8, value_scale_multiplier, value_mean
+
+
+def prepare_context_operands(
+    key: torch.Tensor,
+    value: torch.Tensor,
+    *,
+    is_causal: bool,
+    plan: PiperAttentionPlan,
+    window_left: int | None = None,
+    window_right: int | None = None,
+    key_launcher: Callable[[KeyPrepOperands], None] | None = None,
+    value_launcher: Callable[[ValuePrepOperands], None] | None = None,
+) -> PreparedContextOperands:
+    """Prepare validated K/V once into K64-padded per-token and 5-D tile-packed storage."""
+    key_length = key.shape[2]
+    eff_left, eff_right, _ = normalize_window_bounds(is_causal, window_left, window_right)
+    key_storage = int(triton.cdiv(key_length, BLOCK_N)) * BLOCK_N
+    with device_context(key.device):
+        key_int8, key_scale, key_center = prepare_chunk_centered_key(
+            key,
+            storage_key_length=key_storage,
+            scale_storage_length=key_storage,
+            key_launcher=key_launcher,
+        )
+        value_int8, value_scale_multiplier, value_mean = prepare_chunk_centered_value(
+            value,
+            storage_key_length=key_storage,
+            scale_storage_length=key_storage,
+            value_launcher=value_launcher,
+        )
+    return PreparedContextOperands(
+        key=key_int8,
+        value=value_int8,
+        key_scale=key_scale,
+        key_center=key_center,
+        value_scale_multiplier=value_scale_multiplier,
+        value_mean=value_mean,
+        key_length=key_length,
+        is_causal=is_causal,
+        plan=plan,
+        window_left=eff_left,
+        window_right=eff_right,
+    )
+
+
+def run_attention_operands(
+    operands: PiperAttentionOperands,
+    *,
+    plan: PiperAttentionPlan,
+    prepare_query_fn: Callable[[torch.Tensor, float], PreparedQueryOperands],
+    launch_into_fn: Callable[
+        [
+            PreparedContextOperands,
+            PreparedQueryOperands,
+            torch.Tensor,
+            torch.Tensor | None,
+            torch.Tensor | None,
+        ],
+        torch.Tensor,
+    ],
+    key_launcher: Callable[[KeyPrepOperands], None] | None = None,
+    value_launcher: Callable[[ValuePrepOperands], None] | None = None,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """Run dense Piper preparation, output allocation, and recurrence once across vendors."""
+    target_out, target_lse = resolve_attention_outputs(
+        operands.query,
+        return_lse=operands.return_lse,
+        output=operands.output,
+        lse=operands.lse,
+    )
+    if operands.query.shape[0] > 0:
+        context = prepare_context_operands(
+            operands.key,
+            operands.value,
+            is_causal=operands.is_causal,
+            plan=plan,
+            window_left=operands.window_left,
+            window_right=operands.window_right,
+            key_launcher=key_launcher,
+            value_launcher=value_launcher,
+        )
+        prepared_query = prepare_query_fn(operands.query, operands.scale)
+        launch_into_fn(context, prepared_query, target_out, target_lse, operands.sinks)
+    if operands.return_lse:
+        assert target_lse is not None
+        return target_out, target_lse
+    return target_out
 
 
 def launch_merge_attention_lse_chunk(
@@ -458,5 +611,7 @@ __all__ = [
     "launch_triton_lse_merge",
     "prepare_chunk_centered_key",
     "prepare_chunk_centered_value",
+    "prepare_context_operands",
+    "run_attention_operands",
     "validate_compile_args",
 ]

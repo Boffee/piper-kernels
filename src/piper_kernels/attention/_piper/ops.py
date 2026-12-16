@@ -147,7 +147,7 @@ def piper_attention(
 
     ``query``, ``key``, and ``value`` use strided
     ``[batch, sequence, heads, head_dim]`` tensors on the same device, with
-    matching FP16 or BF16 dtype, batch size, and head dimension of 64 or 128.
+    matching FP16 or BF16 dtype, batch size, and head dimension of 64, 128, or 256.
     The final dimension must be contiguous; outer dimensions may be strided.
     Key and value shapes match. Head counts and sequence lengths must be positive;
     query heads must be an integer multiple of KV heads. Query head ``h`` uses
