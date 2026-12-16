@@ -16,7 +16,7 @@ oracles, not runtime fallbacks).
 | `piper_attention` | Every query attends all keys, or causal / sliding-window attention (with optional `sinks`) is needed | `[batch, sequence, heads, features]` | FP16, BF16 |
 | `trellis_attention_decode` | Dense paged or 4-token micro-block sparse decoding against a `TrellisKVPagePool` (`2..6 bpw`, `D=128/256`, optional live tail & learned `sinks`) | Query `[batch, seq_q, q_heads, features]`; paged pool (`4`/`16`/`32`/`64` tok/page) + optional `[batch, tail_cap, kv_heads, features]` | FP16, BF16 |
 | `prepare_attention_qkv` | Fused single-launch pre-attention QK-Norm, full/partial split-half RoPE, and flat/paged KV-cache scatter (`2 <= D <= 1024`) | `[batch, seq_len, heads, head_dim]` (outer dims may be strided) | FP16, BF16, FP32 |
-| `sparse_piper_attention` | The model supplies a block layout and per-head sparse budgets via `SparsePiperConfig` or inline keep ratios (with optional `sinks`) | `[batch, sequence, heads, features]` | FP16, BF16, FP32 |
+| `sparse_piper_attention` | The model supplies a block layout and per-head sparse budgets via `SparsePiperConfig` (with optional `sinks`) | `[batch, sequence, heads, features]` | FP16, BF16, FP32 |
 
 Dense `piper_attention` requires head dimensions of 64, 128, or 256
 (`sparse_piper_attention` requires 64 or 128; `TrellisKVPagePool` supports 128 or 256); all require a contiguous final feature
@@ -112,10 +112,9 @@ within the same softmax. Only the first 128 query rows are routed; later queries
 attend all keys densely. Omitting `sparse_query_blocks` routes every query block;
 zero makes every query dense.
 
-Keep ratios belong to an immutable `SparsePiperConfig` (or may be passed inline
-as a scalar float / sequence / 1-D tensor with optional `routing` for eager calls)
-and may be either a per-query-head sequence/1-D tensor or a single scalar float
-broadcast across all query heads:
+Keep ratios belong to an immutable `SparsePiperConfig` and may be either a
+per-query-head sequence/1-D tensor or a single scalar float broadcast across all
+query heads:
 
 - **Score-picked ratios in `(0, 1]`:** physical budgets round to whole blocks across
   heads, with at least one retained block per head.
@@ -652,11 +651,11 @@ Key contracts:
 
 Standalone attention (`piper_attention`, `sparse_piper_attention`) and
 `projected_attention` compile directly with `torch.compile(..., fullgraph=True)`
-without custom Inductor compiler options. Pass a pre-constructed `SparsePiperConfig`
-when compiling; replacing it with another `SparsePiperConfig` of the same head count
-and routing policy reuses compiled graphs. Because runtime profiles and multi-chunk
-fused attention disable automatic Inductor CUDA graph capture around those ops, use
-explicit CUDA graphs when a profile is fixed and recapture if it changes.
+without custom Inductor compiler options. Replacing a `SparsePiperConfig` with
+another of the same head count and routing policy reuses compiled graphs. Because
+runtime profiles and multi-chunk fused attention disable automatic Inductor CUDA
+graph capture around those ops, use explicit CUDA graphs when a profile is fixed
+and recapture if it changes.
 
 For in-place gated residual updates without full-size intermediate output
 buffers, pass `residual=hidden, residual_gate=..., residual_gate_indices=..., out=hidden`

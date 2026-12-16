@@ -581,7 +581,9 @@ def test_full_keep_attention_matches_score_selected_routes_and_skips_routing_ker
     ]
     sparse_key_blocks = sequence // 64
     expected = sparse_piper_attention(
-        *operands, (1.0, 0.5), routing=routing, sparse_key_blocks=sparse_key_blocks
+        *operands,
+        SparsePiperConfig((1.0, 0.5), routing=routing),
+        sparse_key_blocks=sparse_key_blocks,
     )
 
     full_keep = SparsePiperConfig((ratio, ratio), routing=routing)

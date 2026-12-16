@@ -144,14 +144,15 @@ def test_selectors_resolve_operand_device_not_current_device(monkeypatch, is_hip
 def test_cpu_attention_rejected_without_device_probes_or_triton_launch(monkeypatch):
     forbid_device_probes(monkeypatch, "CPU rejection must not probe hardware")
     query, key, value = [torch.randn(1, 128, 1, 128, dtype=torch.bfloat16) for _ in range(3)]
+    config = SparsePiperConfig((0.5,))
     with (
         forbid_triton_driver("CPU rejection must not launch Triton"),
         pytest.raises(ValueError, match="requires a supported"),
     ):
-        sparse_piper_attention(query, key, value, (0.5,), sparse_key_blocks=2)
+        sparse_piper_attention(query, key, value, config, sparse_key_blocks=2)
     with forbid_triton_driver("meta dispatch must not launch Triton"):
         meta = torch.empty(1, 128, 1, 128, device="meta", dtype=torch.bfloat16)
-        meta_out = sparse_piper_attention(meta, meta, meta, (0.5,), sparse_key_blocks=2)
+        meta_out = sparse_piper_attention(meta, meta, meta, config, sparse_key_blocks=2)
     assert meta_out.device.type == "meta"
     assert meta_out.shape == meta.shape
     assert meta_out.dtype == meta.dtype

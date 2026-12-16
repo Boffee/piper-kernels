@@ -117,13 +117,15 @@ def _assert_sampled_matches_fp64(prepared, output, blocks, *, coarse=None):
 def test_skip_dense_routing_matches_materialized_routes(sequence):
     operands, prepared = _prepared(sequence, [1.0, 1.0])
     sparse_blocks = sequence // 64
-    actual = sparse_piper_attention(*operands, [1.0, 1.0], sparse_key_blocks=sparse_blocks)
-    expected_head0 = sparse_piper_attention(*operands, [1.0, 0.5], sparse_key_blocks=sparse_blocks)[
-        :, :, :1
-    ]
-    expected_head1 = sparse_piper_attention(*operands, [0.5, 1.0], sparse_key_blocks=sparse_blocks)[
-        :, :, 1:
-    ]
+    actual = sparse_piper_attention(
+        *operands, SparsePiperConfig([1.0, 1.0]), sparse_key_blocks=sparse_blocks
+    )
+    expected_head0 = sparse_piper_attention(
+        *operands, SparsePiperConfig([1.0, 0.5]), sparse_key_blocks=sparse_blocks
+    )[:, :, :1]
+    expected_head1 = sparse_piper_attention(
+        *operands, SparsePiperConfig([0.5, 1.0]), sparse_key_blocks=sparse_blocks
+    )[:, :, 1:]
     torch.testing.assert_close(actual[:, :, :1], expected_head0, atol=0, rtol=0)
     torch.testing.assert_close(actual[:, :, 1:], expected_head1, atol=0, rtol=0)
 
@@ -168,10 +170,12 @@ def test_large_tile_preserves_odd_query_ranges_and_output_guards():
     sequence = 32833
     operands, prepared = _prepared(sequence, [1.0, 1.0])
     sparse_blocks = sequence // 64
-    expected = sparse_piper_attention(*operands, [1.0, 1.0], sparse_key_blocks=sparse_blocks)
-    expected_head0 = sparse_piper_attention(*operands, [1.0, 0.5], sparse_key_blocks=sparse_blocks)[
-        :, :, :1
-    ]
+    expected = sparse_piper_attention(
+        *operands, SparsePiperConfig([1.0, 1.0]), sparse_key_blocks=sparse_blocks
+    )
+    expected_head0 = sparse_piper_attention(
+        *operands, SparsePiperConfig([1.0, 0.5]), sparse_key_blocks=sparse_blocks
+    )[:, :, :1]
     torch.testing.assert_close(expected[:, :, :1], expected_head0, atol=0, rtol=0)
 
     context = replace(prepared.context, routes_per_query=0)
@@ -211,13 +215,22 @@ def test_large_tile_preserves_internally_padded_blocks():
     operands, _ = _prepared(sequence, [1.0, 1.0], block_lengths=lengths)
     sparse_blocks = sequence // 64
     actual = sparse_piper_attention(
-        *operands, [1.0, 1.0], sparse_key_blocks=sparse_blocks, block_lengths=lengths
+        *operands,
+        SparsePiperConfig([1.0, 1.0]),
+        sparse_key_blocks=sparse_blocks,
+        block_lengths=lengths,
     )
     expected_head0 = sparse_piper_attention(
-        *operands, [1.0, 0.5], sparse_key_blocks=sparse_blocks, block_lengths=lengths
+        *operands,
+        SparsePiperConfig([1.0, 0.5]),
+        sparse_key_blocks=sparse_blocks,
+        block_lengths=lengths,
     )[:, :, :1]
     expected_head1 = sparse_piper_attention(
-        *operands, [0.5, 1.0], sparse_key_blocks=sparse_blocks, block_lengths=lengths
+        *operands,
+        SparsePiperConfig([0.5, 1.0]),
+        sparse_key_blocks=sparse_blocks,
+        block_lengths=lengths,
     )[:, :, 1:]
     valid = torch.arange(sequence, device="cuda") % 64 < lengths.repeat_interleave(64)
     torch.testing.assert_close(actual[:, valid, :1], expected_head0[:, valid], atol=0, rtol=0)

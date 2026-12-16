@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 
 import torch
 
@@ -32,6 +33,7 @@ from .validation import (
 _COARSE_ONLY_RATIO_PROFILE = _SparsePiperRatioProfile(())
 
 
+@dataclass(frozen=True, slots=True, init=False, repr=False)
 class SparsePiperConfig:
     """Immutable per-head keep-ratio and routing configuration for sparse Piper Attention.
 
@@ -40,8 +42,6 @@ class SparsePiperConfig:
     a single ``torch.compile`` graph (guarded only on head count, scalar/zero mode,
     and routing policy).
     """
-
-    __slots__ = ("_ratio_profile", "_routing")
 
     _ratio_profile: _SparsePiperRatioProfile
     _routing: SparseRouting
@@ -56,24 +56,6 @@ class SparsePiperConfig:
         routing_mode = routing_mode_from_name(routing)
         object.__setattr__(self, "_ratio_profile", ratio_profile)
         object.__setattr__(self, "_routing", ROUTING_NAME_BY_MODE[routing_mode])
-
-    def __setattr__(self, name: str, value: object) -> None:
-        raise AttributeError("SparsePiperConfig is immutable")
-
-    def __delattr__(self, name: str) -> None:
-        raise AttributeError("SparsePiperConfig is immutable")
-
-    def __eq__(self, other: object) -> bool:
-        if not isinstance(other, SparsePiperConfig):
-            return NotImplemented
-        return (
-            self._ratio_profile.units == other._ratio_profile.units
-            and self._ratio_profile.is_scalar == other._ratio_profile.is_scalar
-            and self._routing == other._routing
-        )
-
-    def __hash__(self) -> int:
-        return hash((self._ratio_profile.units, self._ratio_profile.is_scalar, self._routing))
 
     def __repr__(self) -> str:
         ratios: float | tuple[float, ...] = (
@@ -129,11 +111,10 @@ def sparse_piper_attention(  # noqa: PLR0913 - public sparse attention entry poi
     query: torch.Tensor,
     key: torch.Tensor,
     value: torch.Tensor,
-    config: SparsePiperConfig | float | Sequence[float] | torch.Tensor,
+    config: SparsePiperConfig,
     *,
     sparse_key_blocks: int,
     sparse_query_blocks: int | None = None,
-    routing: SparseRouting | None = None,
     scale: float | None = None,
     block_lengths: torch.Tensor | None = None,
     force_block_indices: torch.Tensor | None = None,
@@ -142,10 +123,10 @@ def sparse_piper_attention(  # noqa: PLR0913 - public sparse attention entry poi
 ) -> torch.Tensor:
     """Route leading query blocks over a sparse K64 prefix and dense suffix.
 
-    ``config`` may be a pre-built :class:`SparsePiperConfig` (required under
-    ``torch.compile`` so layers with different keep ratios share one graph) or
-    inline ``head_keep_ratios`` (a scalar float, sequence, or 1-D float tensor,
-    with optional ``routing`` defaulting to ``"minmax"``) for eager calls.
+    ``config`` is a pre-constructed :class:`SparsePiperConfig` holding the
+    per-head keep ratios and routing policy so ratio normalization stays off
+    the inference path and layers with different keep ratios share a single
+    ``torch.compile`` graph.
 
     Without ``block_lengths``, Q/K/V use compact FP16, BF16, or FP32
     ``[batch, sequence, heads, head_dim]`` storage (matching
@@ -174,22 +155,13 @@ def sparse_piper_attention(  # noqa: PLR0913 - public sparse attention entry poi
     FP16/BF16/FP32 ``[heads]``) folds natural-log attention sinks into the
     final FP32 epilogue before any optional coarse residual.
     """
-    if isinstance(config, SparsePiperConfig):
-        if routing is not None:
-            raise ValueError("pass routing inside SparsePiperConfig, not alongside config")
-        resolved = config
-    else:
-        if torch.compiler.is_compiling():
-            raise ValueError(
-                "sparse_piper_attention requires a pre-constructed SparsePiperConfig "
-                "inside torch.compile"
-            )
-        resolved = SparsePiperConfig(config, routing="minmax" if routing is None else routing)
+    if not isinstance(config, SparsePiperConfig):
+        raise TypeError("sparse_piper_attention config must be a SparsePiperConfig instance")
     converted_scale = validate_attention_inputs(
         query,
         key,
         value,
-        resolved._ratio_profile,
+        config._ratio_profile,
         sparse_key_blocks=sparse_key_blocks,
         sparse_query_blocks=sparse_query_blocks,
         scale=scale,
@@ -203,17 +175,17 @@ def sparse_piper_attention(  # noqa: PLR0913 - public sparse attention entry poi
         device=query.device,
         batch=query.shape[0],
         heads=query.shape[2],
-        allow_per_query_routes=resolved._ratio_profile.is_zero,
-        required=resolved._ratio_profile.is_zero,
+        allow_per_query_routes=config._ratio_profile.is_zero,
+        required=config._ratio_profile.is_zero,
     )
     return _sparse_piper_attention_op(
         query,
         key,
         value,
-        resolved._ratio_profile,
+        config._ratio_profile,
         sparse_key_blocks,
         converted_scale,
-        resolved._routing_mode,
+        config._routing_mode,
         block_lengths,
         sparse_query_blocks,
         force_block_indices,

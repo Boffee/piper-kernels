@@ -1,5 +1,8 @@
 """Public sparse Piper Attention contract tests."""
 
+import copy
+import pickle
+
 import pytest
 import torch
 from _accelerators import sparse_piper_native_available
@@ -67,10 +70,12 @@ def test_attention_preserves_dtype_and_accuracy(head_dim, ratio, dtype):
 def test_sparse_attention_rejects_mixed_activation_dtypes():
     query, key, value = _inputs()
     with pytest.raises(ValueError, match="share float16, bfloat16, or float32"):
-        sparse_piper_attention(query.half(), key, value, (1.0, 1.0), sparse_key_blocks=3)
+        sparse_piper_attention(
+            query.half(), key, value, SparsePiperConfig((1.0, 1.0)), sparse_key_blocks=3
+        )
 
 
-def test_config_is_immutable_value_object() -> None:
+def test_config_is_immutable_copyable_value_object() -> None:
     config = SparsePiperConfig((0.75, 0.25, 1.0, 0.5))
     same = SparsePiperConfig([0.75, 0.25, 1.0, 0.5], routing="minmax")
     different_routing = SparsePiperConfig((0.75, 0.25, 1.0, 0.5), routing="mean")
@@ -87,10 +92,24 @@ def test_config_is_immutable_value_object() -> None:
     assert scalar != vector_one
     assert "SparsePiperConfig" in repr(config)
     assert "0.5" in repr(scalar)
-    with pytest.raises(AttributeError, match="immutable"):
+    assert copy.copy(config) == config
+    assert copy.deepcopy(config) == config
+    assert pickle.loads(pickle.dumps(config)) == config
+
+    class Holder(torch.nn.Module):
+        def __init__(self, cfg: SparsePiperConfig) -> None:
+            super().__init__()
+            self.sparse = cfg
+
+    copied_holder = copy.deepcopy(Holder(config))
+    assert copied_holder.sparse == config
+
+    with pytest.raises(AttributeError):
         config.routing = "mean"  # type: ignore[misc]
-    with pytest.raises(AttributeError, match="immutable"):
-        del config.routing  # type: ignore[misc]
+    with pytest.raises(AttributeError):
+        config._routing = "mean"  # type: ignore[misc]
+    with pytest.raises(AttributeError):
+        del config._routing  # type: ignore[misc]
 
 
 def test_routing_policy_is_validated_at_construction() -> None:
@@ -98,25 +117,14 @@ def test_routing_policy_is_validated_at_construction() -> None:
         SparsePiperConfig((1.0,), routing="unknown")  # type: ignore[arg-type]
 
 
-def test_routing_kwarg_rejected_alongside_config_and_raw_ratios_rejected_in_compile() -> None:
+@pytest.mark.parametrize(
+    "bad_config",
+    [0.5, (0.5, 1.0), torch.empty((2,), device="meta", dtype=torch.float32)],
+)
+def test_sparse_attention_requires_sparse_piper_config(bad_config: object) -> None:
     q = torch.empty((1, 128, 2, 64), device="meta", dtype=torch.bfloat16)
-    cfg = SparsePiperConfig((0.5, 1.0), routing="mean")
-    with pytest.raises(ValueError, match="not alongside config"):
-        sparse_piper_attention(q, q, q, cfg, sparse_key_blocks=2, routing="mean")
-    # Eager inline ratios work cleanly on meta.
-    out = sparse_piper_attention(q, q, q, 0.5, sparse_key_blocks=2, routing="mean")
-    assert out.shape == q.shape
-    # Raw inline ratios inside torch.compile raise an actionable error instead of an opaque error.
-    compiled = torch.compile(
-        lambda qt: sparse_piper_attention(qt, qt, qt, (0.5, 1.0), sparse_key_blocks=2),
-        backend="eager",
-        fullgraph=True,
-    )
-    with pytest.raises(
-        (ValueError, torch._dynamo.exc.TorchDynamoException),
-        match="pre-constructed SparsePiperConfig",
-    ):
-        compiled(q)
+    with pytest.raises(TypeError, match="SparsePiperConfig"):
+        sparse_piper_attention(q, q, q, bad_config, sparse_key_blocks=2)  # type: ignore[arg-type]
 
 
 @pytest.mark.gpu
@@ -137,13 +145,9 @@ def test_dense_suffix_is_included_for_prefix_and_suffix_queries(routing: str) ->
 
     with torch.no_grad():
         output = sparse_piper_attention(query, key, value, config, sparse_key_blocks=2)
-        inline = sparse_piper_attention(
-            query, key, value, (0.5, 1.0), routing=routing, sparse_key_blocks=2
-        )
 
     expected_by_head = torch.tensor([5.5, 13 / 3], dtype=torch.bfloat16, device="cuda")
     assert output.shape == query.shape
-    torch.testing.assert_close(inline, output, atol=0, rtol=0)
     torch.testing.assert_close(
         output, expected_by_head[None, None, :, None].expand_as(output), atol=0.04, rtol=0
     )
@@ -617,6 +621,8 @@ def test_native_restores_large_constant_value(head_dim: int, constant_value: flo
     query = torch.zeros((1, 128, 1, head_dim), dtype=torch.bfloat16, device="cuda")
     key = torch.zeros_like(query)
     value = torch.full_like(query, constant_value)
-    actual = sparse_piper_attention(query, key, value, (1.0,), sparse_key_blocks=2)
+    actual = sparse_piper_attention(
+        query, key, value, SparsePiperConfig((1.0,)), sparse_key_blocks=2
+    )
     assert torch.isfinite(actual).all()
     torch.testing.assert_close(actual, value, atol=0, rtol=0)
