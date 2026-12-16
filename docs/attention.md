@@ -18,8 +18,8 @@ oracles, not runtime fallbacks).
 | `prepare_attention_qkv` | Fused single-launch pre-attention QK-Norm, full/partial split-half RoPE, and flat/paged KV-cache scatter (`2 <= D <= 1024`) | `[batch, seq_len, heads, head_dim]` (outer dims may be strided) | FP16, BF16, FP32 |
 | `SparsePiperAttention` | The model supplies a block layout and per-head sparse budgets (with optional `sinks`) | `[batch, sequence, heads, features]` | FP16, BF16, FP32 |
 
-Dense `piper_attention` and `SparsePiperAttention` require head dimensions of 64 or
-128 (`TrellisKVPagePool` supports 128 or 256); all require a contiguous final feature
+Dense `piper_attention` requires head dimensions of 64, 128, or 256
+(`SparsePiperAttention` requires 64 or 128; `TrellisKVPagePool` supports 128 or 256); all require a contiguous final feature
 dimension (outer dimensions may be strided), matching operand devices, and are
 inference-only (use detached inputs or run under `torch.no_grad()` /
 `torch.inference_mode()`). `piper_attention` and `SparsePiperAttention` require matching
@@ -68,14 +68,17 @@ Piper infers grouped-query attention from the shapes: `Hq` must be an integer
 multiple of `Hkv`, and query head `h` reads KV head `h // (Hq // Hkv)`. This includes
 multi-query attention with one KV head; do not repeat K/V yourself.
 
-Dense Piper uses INT8 Q/K and per-token INT8 V, centering K and V independently per
-1024-token chunk (`K1024 + V1024`) on both non-causal and causal calls. Because chunks
-share no cross-chunk statistics, token-sharded chunks need no cross-chunk state and
-future tokens in later chunks never affect earlier outputs (tokens sharing a causal
-chunk share its local statistics).
+Dense Piper uses unified per-token INT8 Q/K and per-token 5-D tile-packed INT8 V across
+both NVIDIA (`sm80`/`sm86`/`sm89`/`sm120`/`sm121`) and AMD RDNA4 (`gfx1200`/`gfx1201`),
+centering K and V independently per 1024-token chunk (`K1024 + V1024`) on both non-causal
+and causal calls. Because chunks share no cross-chunk statistics, token-sharded chunks
+need no cross-chunk state and future tokens in later chunks never affect earlier outputs
+(tokens sharing a causal chunk share its local statistics).
 
-Dense Piper requires NVIDIA (`sm80`/`sm86`/`sm89`/`sm120`/`sm121`) or AMD RDNA4 (`gfx1200`/`gfx1201`).
-CPU and unsupported GPUs raise `ValueError`. See
+Dense Piper requires NVIDIA (`sm80`/`sm86`/`sm89`/`sm120`/`sm121`, running direct-MMA
+multi-stage `cp.async` kernels across SM8x/SM12x and TMA `warp_specialize` ring kernels on
+SM12x) or AMD RDNA4 (`gfx1200`/`gfx1201`, running pinned-VOPD Gluon kernels). CPU and
+unsupported GPUs raise `ValueError`. See
 [`kernels/quantization.py`](../src/piper_kernels/attention/_piper/kernels/quantization.py),
 [`_nvidia/tuning.py`](../src/piper_kernels/attention/_piper/_nvidia/tuning.py),
 and [`_amd/kernels/attention.py`](../src/piper_kernels/attention/_piper/_amd/kernels/attention.py)
@@ -612,7 +615,7 @@ Key contracts:
   `attention: ProjectedAttentionBackend = "piper"` (exported from
   `piper_kernels.attention`):
   - `attention="piper"` (default): runs quantized `piper_attention` across unquantized,
-    quantized, and mixed weights (FP16/BF16, `head_dim` 64 or 128, inference-only,
+    quantized, and mixed weights (FP16/BF16, `head_dim` 64, 128, or 256, inference-only,
     supported NVIDIA (`sm80`/`sm86`/`sm89`/`sm120`/`sm121`) or AMD RDNA4 GPU; `meta` and CUDA `FakeTensorMode`
     tracing remain supported; CPU and unsupported GPUs/dtypes/head dims raise `ValueError`
     before mutating `out`).

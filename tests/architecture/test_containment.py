@@ -152,7 +152,6 @@ _TEST_PRIVATE_IMPORT_MAX: dict[str, int] = {
     "tests/attention/piper_attention/test_amd_compile.py": 1,
     "tests/attention/piper_attention/test_backend.py": 2,
     "tests/attention/piper_attention/test_dispatch.py": 1,
-    "tests/attention/piper_attention/test_nvidia_compile.py": 1,
     "tests/attention/piper_attention/test_triton.py": 4,
     "tests/attention/piper_attention/test_windows.py": 1,
     "tests/attention/sparse_piper_attention/test_amd_compile.py": 1,

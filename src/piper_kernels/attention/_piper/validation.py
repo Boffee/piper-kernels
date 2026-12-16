@@ -8,10 +8,6 @@ import torch
 from torch.fx.experimental.symbolic_shapes import statically_known_true
 
 from piper_kernels._validation import validate_nonnegative_int
-from piper_kernels.attention._kernels.qk_quantization.int8.sage.reference import (
-    count_key_scales,
-    resolve_qk_quantization,
-)
 from piper_kernels.attention._validation import (
     validate_attention_inputs,
     validate_attention_sinks,
@@ -473,7 +469,8 @@ def validate_quantized_context(  # noqa: PLR0913 - validated native K/V contract
 ) -> None:
     """Check native K/V metadata without allocating a query tensor.
 
-    K scales are per K64 group or, for per-thread quantization, per stored key;
+    ``key_scale`` and ``multiplier`` store one FP32 scale per stored key token;
+    ``value`` is 5-D tile-packed ``[batch, kv_heads, storage // 64, head_dim, 64]``;
     ``key_center`` and ``value_mean`` store per-1024-token chunk FP32 means.
     """
     batch, heads, query_length, head_dim = query_shape
@@ -486,16 +483,16 @@ def validate_quantized_context(  # noqa: PLR0913 - validated native K/V contract
     if output_dtype not in (torch.float16, torch.bfloat16):
         raise ValueError("quantized Piper output must use FP16/BF16")
     storage = (key_length + 63) // 64 * 64
+    num_tiles = storage // 64
     key_chunks = (key_length + 1023) // 1024
     if key.ndim != 4 or key.shape[1] < 1 or heads % key.shape[1]:
         raise ValueError("quantized Piper key must have compatible GQA heads")
     kv_heads = key.shape[1]
-    num_key_scales = count_key_scales(storage, resolve_qk_quantization(key_scale, storage))
     expected = (
         (key, (batch, kv_heads, storage, head_dim), torch.int8),
-        (key_scale, (batch, kv_heads, num_key_scales), torch.float32),
+        (key_scale, (batch, kv_heads, storage), torch.float32),
         (key_center, (batch, kv_heads, key_chunks, head_dim), torch.float32),
-        (value, (batch, kv_heads, head_dim, storage), torch.int8),
+        (value, (batch, kv_heads, num_tiles, head_dim, 64), torch.int8),
         (multiplier, (batch, kv_heads, storage), torch.float32),
         (value_mean, (batch, kv_heads, key_chunks, head_dim), torch.float32),
     )

@@ -57,6 +57,7 @@ def prepare_query(
     scale: float,
     *,
     storage_sequence_length: int,
+    per_token: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Quantize queries with signed Hadamard rotation into padded head-major storage."""
     batch, heads, logical_sequence_length, head_dim = query.shape
@@ -66,8 +67,9 @@ def prepare_query(
         device=query.device,
         dtype=torch.int8,
     )
+    scale_count = storage_sequence_length if per_token else storage_tiles * 2
     query_scale = torch.empty(
-        (batch, heads, storage_tiles * 2),
+        (batch, heads, scale_count),
         device=query.device,
         dtype=torch.float32,
     )
@@ -79,7 +81,8 @@ def prepare_query(
             query_scale.zero_()
         return query_int8, query_scale
 
-    grid, heads_inner = select_block_grid(query, storage_tiles, heads_per_program=128 // head_dim)
+    heads_per_program = 2 if head_dim == 64 else 1
+    grid, heads_inner = select_block_grid(query, storage_tiles, heads_per_program=heads_per_program)
     with device_context(query.device):
         piper_prepare_query_amd_kernel[grid](
             query,
@@ -101,6 +104,7 @@ def prepare_query(
             logical_sequence_length != storage_sequence_length,
             head_dim == 64 and (heads % 2 != 0),
             is_aligned_16b(query),
+            per_token=per_token,
             num_warps=8,  # pyright: ignore[reportCallIssue]
             num_stages=1,  # pyright: ignore[reportCallIssue]
             llvm_fn_attrs=PREP_LLVM_FN_ATTRS,  # pyright: ignore[reportCallIssue]
@@ -120,7 +124,8 @@ def launch_prepare_key_k1024(
     """Launch RDNA4 Gluon K1024-centered key quantization from normalized strides."""
     batch, heads, key_length, head_dim = key.shape
     chunk_count = int(triton.cdiv(key_length, CENTER_CHUNK))
-    grid = (chunk_count, triton.cdiv(heads, 128 // head_dim), batch)
+    heads_per_program = 2 if head_dim == 64 else 1
+    grid = (chunk_count, triton.cdiv(heads, heads_per_program), batch)
     aligned = _is_aligned_kv_strides(
         key,
         (key_strides[0], key_strides[1], key_strides[2]),
@@ -159,7 +164,8 @@ def launch_prepare_value_k1024(
     """Launch RDNA4 Gluon V1024-centered WMMA value quantization from normalized strides."""
     batch, heads, key_length, head_dim = value.shape
     chunk_count = int(triton.cdiv(key_length, CENTER_CHUNK))
-    grid = (chunk_count, triton.cdiv(heads, 128 // head_dim), batch)
+    heads_per_program = 2 if head_dim == 64 else 1
+    grid = (chunk_count, triton.cdiv(heads, heads_per_program), batch)
     aligned = _is_aligned_kv_strides(
         value,
         (value_strides[0], value_strides[1], value_strides[2]),

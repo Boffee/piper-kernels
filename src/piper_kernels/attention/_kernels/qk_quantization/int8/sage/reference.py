@@ -9,11 +9,13 @@ from ._rotation import rotate_signed_hadamard_heads
 QUERY_BLOCK = 32
 KEY_BLOCK = 64
 SCALE_EPSILON = 1e-7
-type QKQuantizationGranularity = Literal["per_thread", "per_warp"]
+type QKQuantizationGranularity = Literal["per_token", "per_thread", "per_warp"]
 
 
 def validate_qk_quantization(qk_quantization: str) -> QKQuantizationGranularity:
     """Accept a Sage Q/K scale granularity name."""
+    if qk_quantization == "per_token":
+        return "per_token"
     if qk_quantization == "per_thread":
         return "per_thread"
     if qk_quantization == "per_warp":
@@ -23,17 +25,20 @@ def validate_qk_quantization(qk_quantization: str) -> QKQuantizationGranularity:
 
 def count_query_scales(storage_length: int, qk_quantization: QKQuantizationGranularity) -> int:
     """Count FP32 scales per head of Q64-padded Q: one per Q32 group or per row."""
-    return storage_length if qk_quantization == "per_thread" else storage_length // QUERY_BLOCK
+    return (
+        storage_length
+        if qk_quantization in ("per_token", "per_thread")
+        else storage_length // QUERY_BLOCK
+    )
 
 
 def count_key_scales(storage_length: int, qk_quantization: QKQuantizationGranularity) -> int:
     """Count FP32 scales per head of K64-padded K: one per K64 group or per key."""
-    return storage_length if qk_quantization == "per_thread" else storage_length // KEY_BLOCK
-
-
-def resolve_qk_quantization(scales: torch.Tensor, storage_length: int) -> QKQuantizationGranularity:
-    """Read Q/K granularity from scale metadata: one scale per stored row is per thread."""
-    return "per_thread" if scales.ndim == 3 and scales.shape[2] == storage_length else "per_warp"
+    return (
+        storage_length
+        if qk_quantization in ("per_token", "per_thread")
+        else storage_length // KEY_BLOCK
+    )
 
 
 def _pad_sequence(value: torch.Tensor, multiple: int) -> tuple[torch.Tensor, int]:
@@ -103,6 +108,22 @@ def quantize_per_group(
     return quantized.reshape_as(padded)[:, :, :length], scale
 
 
+def quantize_per_token(
+    value: torch.Tensor,
+    quantization_range: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize each token row independently with one FP32 scale per row."""
+    values_float = value.float()
+    scale = values_float.abs().amax(dim=-1) / quantization_range + SCALE_EPSILON
+    quantized = (
+        (values_float / scale[..., None])
+        .round()
+        .clamp(-quantization_range, quantization_range)
+        .to(torch.int8)
+    )
+    return quantized, scale
+
+
 def _quantize_rotated_query_key(
     query_rotated: torch.Tensor,
     key_rotated: torch.Tensor,
@@ -112,7 +133,10 @@ def _quantize_rotated_query_key(
     key_length: int,
     quantization_range: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    if granularity == "per_warp":
+    if granularity == "per_token":
+        query_int8, query_scale = quantize_per_token(query_rotated, quantization_range)
+        key_int8, key_scale = quantize_per_token(key_rotated, quantization_range)
+    elif granularity == "per_warp":
         query_int8, query_scale = quantize_per_group(
             query_rotated,
             QUERY_BLOCK,

@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import replace
+from typing import cast
 
 import torch
 
@@ -14,6 +15,7 @@ from piper_kernels.attention._piper._nvidia import tuning as nv_tuning
 from piper_kernels.attention._piper._tuning import HEAD_DIM_VALUES
 from piper_kernels.attention._piper.contracts import (
     WINDOW_MODES,
+    NvidiaKernelVariant,
     PiperAttentionExecutionPlan,
     PreparedContextOperands,
     PreparedQueryOperands,
@@ -22,6 +24,7 @@ from piper_kernels.attention._piper.contracts import (
 
 from ..engine import (
     CandidateFamily,
+    Guard,
     Refine,
     StageDefinition,
     StageHarness,
@@ -44,14 +47,38 @@ NVIDIA_ATTENTION_SHAPES: tuple[NvidiaAttentionShape, ...] = tuple(
     for quantized_query in (False, True)
 )
 
+_D256_STAGE_GUARD = Guard(
+    "D=256 fits 99 KB SMEM with num_stages=2 only",
+    lambda _t, s, c: s[0] != 256 or c.num_stages == 2,
+)
+_SM12X_WS_GUARD = Guard(
+    "SM12x TMA warp_specialize requires sm120/sm121",
+    lambda t, _s: t.architecture in ("sm120", "sm121"),
+)
+
 NVIDIA_ATTENTION_SPACE = (
     CandidateFamily(
         nv_tuning.NvidiaAttentionConfig,
         axes={
+            "kernel": "sync",
             "block_m": (64, 128),
+            "num_stages": (2, 3),
             "max_registers": Refine((None, 168, 200, 232, 240), coarse=None),
-            "fuse_query_quantization": (False, True),
         },
+        where=(_D256_STAGE_GUARD,),
+        name="NvidiaAttentionConfig[sync]",
+    ),
+    CandidateFamily(
+        nv_tuning.NvidiaAttentionConfig,
+        axes={
+            "kernel": "ws",
+            "block_m": 128,
+            "num_stages": (2, 3),
+            "max_registers": None,
+        },
+        when=_SM12X_WS_GUARD,
+        where=(_D256_STAGE_GUARD,),
+        name="NvidiaAttentionConfig[ws]",
     ),
 )
 
@@ -59,13 +86,30 @@ NVIDIA_ATTENTION_SPACE = (
 def build_nvidia_attention_rules(
     report: StageReport[NvidiaAttentionShape, nv_tuning.NvidiaAttentionConfig],
 ) -> tuple[nv_tuning.NvidiaAttentionRule, ...]:
-    """Compress all 12 ``(head_dim, window_mode, quantized_query)`` winners losslessly."""
+    """Compress all ``(head_dim, window_mode, quantized_query)`` winners losslessly."""
     winners = {res.shape: res.winner for res in report.results}
     rules: list[nv_tuning.NvidiaAttentionRule] = []
     for head_dim in HEAD_DIM_VALUES:
         dim_cfgs = [winners[(head_dim, wm, qq)] for wm in WINDOW_MODES for qq in (False, True)]
-        if len(set(dim_cfgs)) == 1 and not dim_cfgs[0].fuse_query_quantization:
+        if len(set(dim_cfgs)) == 1:
             rules.append(nv_tuning.NvidiaAttentionRule(head_dim=head_dim, cfg=dim_cfgs[0]))
+            continue
+        if all(
+            winners[(head_dim, wm, False)] == winners[(head_dim, wm, True)] for wm in WINDOW_MODES
+        ):
+            wm_winners = [(wm, winners[(head_dim, wm, False)]) for wm in WINDOW_MODES]
+            counts = Counter(cfg for _, cfg in wm_winners)
+            default_cfg = max((cfg for _, cfg in wm_winners), key=lambda c: counts[c])
+            for wm, cfg in wm_winners:
+                if cfg != default_cfg:
+                    rules.append(
+                        nv_tuning.NvidiaAttentionRule(
+                            head_dim=head_dim,
+                            window_mode=wm,
+                            cfg=cfg,
+                        )
+                    )
+            rules.append(nv_tuning.NvidiaAttentionRule(head_dim=head_dim, cfg=default_cfg))
             continue
         for qq in (False, True):
             wm_winners = [(wm, winners[(head_dim, wm, qq)]) for wm in WINDOW_MODES]
@@ -97,8 +141,9 @@ def build_nvidia_attention_rules(
 def _plan_from_cfg(cfg: nv_tuning.NvidiaAttentionConfig) -> PiperAttentionExecutionPlan:
     return PiperAttentionExecutionPlan(
         block_m=cfg.block_m,
+        kernel=cast(NvidiaKernelVariant, cfg.kernel),
+        num_stages=cfg.num_stages,
         max_registers=cfg.max_registers,
-        fuse_query_quantization=cfg.fuse_query_quantization,
     )
 
 
@@ -120,7 +165,7 @@ def _prepare_nvidia_attention(
 ) -> StageHarness[NvidiaAttentionShape, nv_tuning.NvidiaAttentionConfig]:
     resolve_prod_tuning(nv_tuning.resolve_arch_tuning, target)
     spill_ctx_cache: dict[tuple[int, WindowMode], PreparedContextOperands] = {}
-    spill_q_cache: dict[tuple[int, WindowMode, int, bool], PreparedQueryOperands] = {}
+    spill_q_cache: dict[tuple[int, WindowMode], PreparedQueryOperands] = {}
 
     def _make_spill_launcher(
         shape: NvidiaAttentionShape,
@@ -130,19 +175,15 @@ def _prepare_nvidia_attention(
         key = (shape[0], shape[1])
         if key not in spill_ctx_cache:
             spill_ctx_cache[key] = _prepare_nvidia_context(get_fixture(*key))
-        q_key = (*key, cfg.block_m, cfg.fuse_query_quantization)
-        if q_key not in spill_q_cache:
+        if key not in spill_q_cache:
             fix = get_fixture(*key)
-            spill_q_cache[q_key] = nv_launch.prepare_query(
+            spill_q_cache[key] = nv_launch.prepare_query(
                 fix.query_bhsd,
                 fix.scale,
-                execution_plan=PiperAttentionExecutionPlan(
-                    block_m=cfg.block_m,
-                    fuse_query_quantization=cfg.fuse_query_quantization,
-                ),
+                execution_plan=PiperAttentionExecutionPlan(block_m=64),
             )
         ctx = replace(spill_ctx_cache[key], execution_plan=_plan_from_cfg(cfg))
-        pq = spill_q_cache[q_key]
+        pq = spill_q_cache[key]
         return lambda out, lse: nv_launch.launch_attention_into(ctx, pq, out, lse=lse)
 
     def _make_runner(
@@ -152,28 +193,22 @@ def _prepare_nvidia_attention(
     ) -> Callable[[nv_tuning.NvidiaAttentionConfig], torch.Tensor]:
         quantized_query = shape[2]
         base_ctx = _prepare_nvidia_context(fix)
-        prequant_queries = (
-            {
-                bm: nv_launch.prepare_query(
-                    fix.query_bhsd,
-                    fix.scale,
-                    execution_plan=PiperAttentionExecutionPlan(
-                        block_m=bm,
-                        fuse_query_quantization=False,
-                    ),
-                )
-                for bm in (64, 128)
-            }
+        prequant_query = (
+            nv_launch.prepare_query(
+                fix.query_bhsd,
+                fix.scale,
+                execution_plan=PiperAttentionExecutionPlan(block_m=64),
+            )
             if quantized_query
-            else {}
+            else None
         )
 
         def _run(cfg: nv_tuning.NvidiaAttentionConfig) -> torch.Tensor:
             plan = _plan_from_cfg(cfg)
             ctx = replace(base_ctx, execution_plan=plan)
             pq = (
-                prequant_queries[cfg.block_m]
-                if quantized_query
+                prequant_query
+                if prequant_query is not None
                 else nv_launch.prepare_query(fix.query_bhsd, fix.scale, execution_plan=plan)
             )
             return nv_launch.launch_attention_into(ctx, pq, output)
@@ -183,7 +218,7 @@ def _prepare_nvidia_attention(
     return build_attention_harness(
         dev,
         target,
-        qk_quantization="per_thread",
+        qk_quantization="per_token",
         seed_base=100,
         make_runner=_make_runner,
         make_spill_launcher=_make_spill_launcher,
@@ -196,8 +231,8 @@ ATTENTION = register_stage(
         stage_id="piper_attention.attention",
         backends=("cuda",),
         description=(
-            "Tune NVIDIA dense Piper Attention (block_m, max_registers, "
-            "fuse_query_quantization) rules across head_dim 64/128, all window modes, "
+            "Tune NVIDIA dense Piper Attention (kernel, block_m, num_stages, "
+            "max_registers) rules across head_dim 64/128/256, all window modes, "
             "and floating/pre-quantized queries with PTX spill verification."
         ),
         tuning=nv_tuning,

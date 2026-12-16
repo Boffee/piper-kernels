@@ -19,7 +19,7 @@ pytestmark = [
 ]
 
 
-@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("causal", [False, True])
 @pytest.mark.parametrize("length", [1, 31, 63, 64, 65, 127, 193, 257])
@@ -35,13 +35,12 @@ def test_matches_quantized_reference(head_dim, dtype, causal, length):
         value,
         0.17,
         causal,
-        qk_quantization="per_warp",
     )
     torch.testing.assert_close(actual, expected, atol=0.016, rtol=0.006)
     assert torch.isfinite(actual).all()
 
 
-@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
 @pytest.mark.parametrize("causal", [False, True])
 @pytest.mark.parametrize("kind", ["zero", "constant", "varying_scale", "strided"])
 def test_value_semantics_and_strides(head_dim, causal, kind):
@@ -66,7 +65,6 @@ def test_value_semantics_and_strides(head_dim, causal, kind):
         value,
         head_dim**-0.5,
         causal,
-        qk_quantization="per_warp",
     )
     error = (actual.float() - expected.float()).norm() / expected.float().norm().clamp_min(1e-30)
     assert torch.isfinite(actual).all()
@@ -77,7 +75,7 @@ def test_value_semantics_and_strides(head_dim, causal, kind):
         torch.testing.assert_close(actual, value, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
 @pytest.mark.parametrize("causal", [False, True])
 @pytest.mark.parametrize("constant_value", [2.0**100, -(2.0**100)])
 def test_restores_large_constant_value(head_dim, causal, constant_value):
@@ -120,13 +118,12 @@ def test_multi_chunk_shifted_key_means_match_reference(causal):
         value,
         0.125,
         causal,
-        qk_quantization="per_warp",
     )
     assert torch.isfinite(actual).all()
     torch.testing.assert_close(actual, expected, atol=0.02, rtol=0.02)
 
 
-@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("causal", [False, True])
 @pytest.mark.parametrize("zero_operand", ["query", "key"])
@@ -140,7 +137,6 @@ def test_zero_scores_with_nonzero_values_at_tile_boundaries(
     key = torch.randn(1, 193 if causal else 231, 2, head_dim, device="cuda", dtype=dtype)
     value = torch.randn_like(key)
     if zero_operand == "query":
-        # A whole Q32 scale group exercises zero and nonzero scales in one Q64 tile.
         (query[:, :32, 0] if mixed else query).zero_()
     else:
         (key[:, :, 0] if mixed else key).zero_()
@@ -151,13 +147,12 @@ def test_zero_scores_with_nonzero_values_at_tile_boundaries(
         value,
         head_dim**-0.5,
         causal,
-        qk_quantization="per_warp",
     )
     assert torch.isfinite(actual).all()
     torch.testing.assert_close(actual, expected, atol=0.002, rtol=0.006)
 
 
-@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
 def test_causal_outputs_do_not_depend_on_future_values(head_dim):
     torch.manual_seed(994)
     query, key, value = [
@@ -169,7 +164,7 @@ def test_causal_outputs_do_not_depend_on_future_values(head_dim):
     torch.testing.assert_close(actual[:, :1024], expected[:, :1024], atol=0, rtol=0)
 
 
-@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
 @pytest.mark.parametrize("causal", [False, True])
 def test_dynamic_fullgraph_and_live_graph_capture(head_dim, causal):
     torch._dynamo.reset()
@@ -182,7 +177,7 @@ def test_dynamic_fullgraph_and_live_graph_capture(head_dim, causal):
             key,
             value,
             is_causal=causal,
-            scale=64**-0.5 if head_dim == 64 else 128**-0.5,
+            scale=head_dim**-0.5,
         )
 
     compiled = torch.compile(
@@ -243,7 +238,7 @@ def test_dynamic_lengths_and_equivalent_gqa_shapes_reuse_kernel_specializations(
     assert 1 <= len(set(launches["piper_prepare_value_k1024_amd_kernel"])) <= 2
 
 
-@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
 @pytest.mark.parametrize("causal", [False, True])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_quality_against_sdpa(head_dim, causal, dtype):
@@ -269,7 +264,7 @@ def test_empty_batch():
     assert output.is_contiguous()
 
 
-@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
 @pytest.mark.parametrize("outer_bias", [0.0, 1.0e9])
 def test_three_chunk_negligible_middle_bias_preserves_weights(
     head_dim: int,
@@ -295,7 +290,7 @@ def test_three_chunk_negligible_middle_bias_preserves_weights(
     )
 
 
-@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("layout", ["bhsd", "bshd", "unaligned"])
 @pytest.mark.parametrize(
@@ -325,13 +320,11 @@ def test_prepare_query_and_attention_edge_layouts(head_dim, dtype, layout, heads
             atol=0,
             rtol=0,
         )
-    expected = reference_piper_attention(
-        query, key, value, scale=scale, is_causal=False, qk_quantization="per_warp"
-    )
+    expected = reference_piper_attention(query, key, value, scale=scale, is_causal=False)
     torch.testing.assert_close(actual, expected, atol=0.02, rtol=0.02)
 
 
-@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
 @pytest.mark.parametrize("is_causal", [False, True])
 @pytest.mark.parametrize("return_lse", [False, True])
 def test_multi_chunk_dense_attention_and_lse_match_reference(
@@ -354,7 +347,6 @@ def test_multi_chunk_dense_attention_and_lse_match_reference(
         value,
         scale=scale,
         is_causal=is_causal,
-        qk_quantization="per_warp",
         return_lse=return_lse,
     )
     if return_lse:
@@ -369,7 +361,7 @@ def test_multi_chunk_dense_attention_and_lse_match_reference(
         torch.testing.assert_close(result, expected, atol=0.02, rtol=0.02)
 
 
-@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
 @pytest.mark.parametrize("return_lse", [False, True])
 def test_large_scores_with_large_value_scale_stay_finite_without_wraparound(
     head_dim: int,
@@ -387,7 +379,6 @@ def test_large_scores_with_large_value_scale_stay_finite_without_wraparound(
         value,
         scale=scale,
         is_causal=False,
-        qk_quantization="per_warp",
         return_lse=return_lse,
     )
     if return_lse:
@@ -402,7 +393,7 @@ def test_large_scores_with_large_value_scale_stay_finite_without_wraparound(
         torch.testing.assert_close(result, expected, atol=0.5, rtol=0.03)
 
 
-@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("layout", ["bhsd", "bshd", "unaligned"])
 @pytest.mark.parametrize(("kv_heads", "length"), [(1, 1), (3, 63), (3, 65), (2, 1025)])
@@ -438,6 +429,7 @@ def test_prepare_context_edge_layouts_and_values(
         assert value.data_ptr() % 16 != 0
 
     context = amd_gluon.prepare_context(key.transpose(1, 2), value.transpose(1, 2), is_causal=False)
+    assert context.value.ndim == 5
     assert torch.count_nonzero(context.key[:, :, length:]) == 0
 
     scale = head_dim**-0.5
@@ -451,13 +443,11 @@ def test_prepare_context_edge_layouts_and_values(
             atol=0,
             rtol=0,
         )
-    expected = reference_piper_attention(
-        query, key, value, scale=scale, is_causal=False, qk_quantization="per_warp"
-    )
+    expected = reference_piper_attention(query, key, value, scale=scale, is_causal=False)
     torch.testing.assert_close(actual, expected, atol=0.02, rtol=0.02)
 
 
-@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
 @pytest.mark.parametrize("length", [65, 1025])
 def test_prepare_context_extreme_constant_and_zero_inputs(head_dim: int, length: int) -> None:
     query = torch.zeros((1, length, 2, head_dim), device="cuda", dtype=torch.bfloat16)
@@ -477,7 +467,7 @@ def test_prepare_context_extreme_constant_and_zero_inputs(head_dim: int, length:
     torch.testing.assert_close(actual, constant_value.expand_as(actual), atol=1e-2, rtol=1e-2)
 
 
-@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
 def test_prepare_context_cancelling_extreme_values_stay_finite(head_dim: int) -> None:
     for neg_offset in (1, 8):
         tensor = torch.zeros((1, 1, 1024, head_dim), device="cuda", dtype=torch.bfloat16)
@@ -497,7 +487,7 @@ def test_prepare_context_cancelling_extreme_values_stay_finite(head_dim: int) ->
     torch.testing.assert_close(sub_context.value_mean, expected_sub, atol=0, rtol=0)
 
 
-@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
 @pytest.mark.parametrize("causal", [False, True])
 @pytest.mark.parametrize("layout", ["bhsd", "bshd", "padded_bshd"])
 def test_query_windows_match_full_attention_with_strided_outputs(head_dim, causal, layout):
@@ -525,7 +515,7 @@ def test_query_windows_match_full_attention_with_strided_outputs(head_dim, causa
             assert torch.isnan(backing[:, rows:]).all()
 
 
-@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
 @pytest.mark.parametrize("causal", [False, True])
 def test_fresh_query_chunks_keep_global_causal_positions(head_dim, causal):
     torch.manual_seed(999)

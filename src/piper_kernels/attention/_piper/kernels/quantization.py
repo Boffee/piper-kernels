@@ -1,9 +1,11 @@
 """Pure Triton JIT K1024/V1024 chunk-centering and quantization kernels for dense Piper Attention.
 
 Numerical boundaries:
-- Dense V has an FP32 scale per token (sparse V has one per K64 tile), so a full
-  sparse route list does not reproduce dense quantization. Q/K scale granularity is
-  backend-specific (per-thread scales on NVIDIA SM8x/SM12x; Q32/K64 groups on RDNA4).
+- Dense Q, K, and V all use one FP32 scale per token across both NVIDIA SM8x/SM12x
+  and AMD RDNA4, while sparse Piper keeps its own per-K64-tile V / Q32-K64 Q/K
+  scales. Dense V is stored explicitly as 5-D tile-packed
+  ``[batch, kv_heads, storage // 64, head_dim, 64]`` INT8 (plain ``[D, 64]`` per
+  tile on NVIDIA; WMMA bit3<->bit4 swizzled on AMD RDNA4).
 - Both K and V are centered independently per 1024-token chunk (``K1024 + V1024``)
   in FP32 for both non-causal and causal attention without sequence-wide reductions:
   per-chunk K bias is computed in FP32 inside each attention kernel from quantized Q
@@ -62,21 +64,24 @@ def _quantize_key_k1024_body(
     chunk,
     key_length,
     storage_key_length,
-    scale_groups,
+    scale_length,
     stride_kn,
     stride_on,
-    grouped_qk: tl.constexpr,
     head_dim: tl.constexpr,
+    tile_rows: tl.constexpr,
 ):
     chunk_start = chunk * _TL_CENTER_CHUNK
     valid_count = tl.maximum(tl.minimum(_TL_CENTER_CHUNK, key_length - chunk_start), 0)
-    active_tiles = tl.cdiv(valid_count, _TL_BLOCK_N)
-    offsets_tile = tl.arange(0, _TL_BLOCK_N)
+    active_mean_tiles = tl.cdiv(valid_count, tile_rows)
+    active_k64 = tl.cdiv(valid_count, _TL_BLOCK_N)
+    subtiles_per_k64: tl.constexpr = _TL_BLOCK_N // tile_rows
+    active_subtiles = active_k64 * subtiles_per_k64
+    offsets_tile = tl.arange(0, tile_rows)
     offsets_d = tl.arange(0, head_dim)
 
     key_sum = tl.zeros((head_dim,), dtype=tl.float32)
-    for tile_idx in tl.range(0, active_tiles, disable_licm=True):  # pyright: ignore[reportGeneralTypeIssues]
-        rows = chunk_start + tile_idx * _TL_BLOCK_N + offsets_tile
+    for tile_idx in tl.range(0, active_mean_tiles, disable_licm=True):  # pyright: ignore[reportGeneralTypeIssues]
+        rows = chunk_start + tile_idx * tile_rows + offsets_tile
         valid = rows < key_length
         values = tl.load(
             key_base + rows[:, None] * stride_kn + offsets_d[None, :],
@@ -95,10 +100,8 @@ def _quantize_key_k1024_body(
         rotated_mean,
     )
 
-    base_tile = chunk * _TL_TILES_PER_CHUNK
-    for tile_idx in tl.range(0, active_tiles, disable_licm=True):  # pyright: ignore[reportGeneralTypeIssues]
-        tile = base_tile + tile_idx
-        rows = tile * _TL_BLOCK_N + offsets_tile
+    for subtile_idx in tl.range(0, active_subtiles, disable_licm=True):  # pyright: ignore[reportGeneralTypeIssues]
+        rows = chunk_start + subtile_idx * tile_rows + offsets_tile
         valid = rows < key_length
         values = tl.load(
             key_base + rows[:, None] * stride_kn + offsets_d[None, :],
@@ -107,21 +110,9 @@ def _quantize_key_k1024_body(
         ).to(tl.float32)
         centered = tl.where(valid[:, None], values - key_mean[None, :], 0.0)
         rotated = qk_quantization.rotate_signed_hadamard_heads(centered, head_dim)
-        if grouped_qk:
-            maximum = tl.max(tl.max(tl.abs(rotated), axis=1), axis=0)
-            tile_scale = piper_int8_scale(maximum)
-            quantized = round_to_int8(rotated / tile_scale, symmetric=tl.constexpr(True))
-            tl.store(scale_base + tile, tile_scale, mask=tile < scale_groups)
-        else:
-            grouped = tl.reshape(rotated, (8, 4, 2, head_dim))
-            thread_max = tl.max(tl.max(tl.max(tl.abs(grouped), axis=3), axis=2), axis=0)
-            thread_scale = piper_int8_scale(thread_max)
-            row_scales = tl.reshape(
-                tl.broadcast_to(thread_scale[None, :, None], (8, 4, 2)),
-                (_TL_BLOCK_N,),
-            )
-            quantized = round_to_int8(rotated / row_scales[:, None], symmetric=tl.constexpr(True))
-            tl.store(scale_base + rows, row_scales, mask=rows < scale_groups)
+        row_scales = piper_int8_scale(tl.max(tl.abs(rotated), axis=1))
+        quantized = round_to_int8(rotated / row_scales[:, None], symmetric=tl.constexpr(True))
+        tl.store(scale_base + rows, row_scales, mask=rows < scale_length)
         tl.store(
             out_base + rows[:, None] * stride_on + offsets_d[None, :],
             quantized,
@@ -133,7 +124,7 @@ def _quantize_key_k1024_body(
     do_not_specialize=[
         "key_length",
         "storage_key_length",
-        "scale_groups",
+        "scale_length",
     ]
 )
 def piper_quantize_key_k1024_kernel(
@@ -143,7 +134,7 @@ def piper_quantize_key_k1024_kernel(
     center_ptr,
     key_length,
     storage_key_length,
-    scale_groups,
+    scale_length,
     stride_kb,
     stride_kh,
     stride_kn,
@@ -154,10 +145,10 @@ def piper_quantize_key_k1024_kernel(
     stride_sh,
     stride_cb,
     stride_ch,
-    grouped_qk: tl.constexpr,
     head_dim: tl.constexpr,
+    tile_rows: tl.constexpr,
 ):
-    """Compute one K1024 chunk's rotated mean and center/quantize its keys in one CTA."""
+    """Compute one K1024 chunk's rotated mean and per-token INT8 keys in one CTA."""
     chunk = tl.program_id(0).to(tl.int64)
     head = tl.program_id(1).to(tl.int64)
     batch = tl.program_id(2).to(tl.int64)
@@ -169,11 +160,11 @@ def piper_quantize_key_k1024_kernel(
         chunk,
         key_length,
         storage_key_length,
-        scale_groups,
+        scale_length,
         stride_kn,
         stride_on,
-        grouped_qk=grouped_qk,
         head_dim=head_dim,
+        tile_rows=tile_rows,
     )
 
 
@@ -188,19 +179,21 @@ def _quantize_value_k1024_body(
     storage_key_length,
     meta_storage_length,
     stride_vn,
-    stride_od,
-    stride_ok,
     head_dim: tl.constexpr,
+    tile_rows: tl.constexpr,
 ):
     chunk_start = chunk * _TL_CENTER_CHUNK
     valid_count = tl.maximum(tl.minimum(_TL_CENTER_CHUNK, key_length - chunk_start), 0)
-    active_tiles = tl.cdiv(valid_count, _TL_BLOCK_N)
-    offsets_tile = tl.arange(0, _TL_BLOCK_N)
+    active_mean_tiles = tl.cdiv(valid_count, tile_rows)
+    active_k64 = tl.cdiv(valid_count, _TL_BLOCK_N)
+    subtiles_per_k64: tl.constexpr = _TL_BLOCK_N // tile_rows
+    active_subtiles = active_k64 * subtiles_per_k64
+    offsets_tile = tl.arange(0, tile_rows)
     offsets_d = tl.arange(0, head_dim)
 
     value_sum = tl.zeros((head_dim,), dtype=tl.float32)
-    for tile_idx in tl.range(0, active_tiles, disable_licm=True):  # pyright: ignore[reportGeneralTypeIssues]
-        rows = chunk_start + tile_idx * _TL_BLOCK_N + offsets_tile
+    for tile_idx in tl.range(0, active_mean_tiles, disable_licm=True):  # pyright: ignore[reportGeneralTypeIssues]
+        rows = chunk_start + tile_idx * tile_rows + offsets_tile
         valid = rows < key_length
         values = tl.load(
             value_base + rows[:, None] * stride_vn + offsets_d[None, :],
@@ -217,9 +210,9 @@ def _quantize_value_k1024_body(
     scale_floor = tl.max(tl.abs(value_mean), axis=0) * VALUE_MEAN_SCALE_FLOOR
 
     base_tile = chunk * _TL_TILES_PER_CHUNK
-    for tile_idx in tl.range(0, active_tiles, disable_licm=True):  # pyright: ignore[reportGeneralTypeIssues]
-        tile = base_tile + tile_idx
-        rows = tile * _TL_BLOCK_N + offsets_tile
+    tile_stride: tl.constexpr = head_dim * _TL_BLOCK_N
+    for subtile_idx in tl.range(0, active_subtiles, disable_licm=True):  # pyright: ignore[reportGeneralTypeIssues]
+        rows = chunk_start + subtile_idx * tile_rows + offsets_tile
         valid = rows < key_length
         values = tl.load(
             value_base + rows[:, None] * stride_vn + offsets_d[None, :],
@@ -230,22 +223,21 @@ def _quantize_value_k1024_body(
         codes, scales = quantize_value_rows(centered, scale_floor)
         meta_mask = rows < meta_storage_length
         tl.store(scale_multiplier_base + rows, scales * _P_UINT8_RANGE, mask=meta_mask)
+        k64_tile = base_tile + (subtile_idx // subtiles_per_k64)
+        sub_col = (subtile_idx % subtiles_per_k64) * tile_rows + offsets_tile
+        tile_base = out_base + k64_tile * tile_stride
         tl.store(
-            out_base + offsets_d[:, None] * stride_od + rows[None, :] * stride_ok,
+            tile_base + offsets_d[:, None] * _TL_BLOCK_N + sub_col[None, :],
             tl.trans(codes),
             mask=(rows < storage_key_length)[None, :],
         )
 
 
-# Unspecializing ``stride_od`` prevents output-padding alignment from altering the
-# value-sum reduction tree (keeping padded vs unpadded V means bitwise equal) and
-# avoids 16-byte transpose register bloat that halves value quantization throughput.
 @triton.jit(
     do_not_specialize=[
         "key_length",
         "storage_key_length",
         "meta_storage_length",
-        "stride_od",
     ]
 )
 def piper_quantize_value_k1024_kernel(
@@ -261,15 +253,14 @@ def piper_quantize_value_k1024_kernel(
     stride_vn,
     stride_ob,
     stride_oh,
-    stride_od,
-    stride_ok,
     stride_mb,
     stride_mh,
     stride_cb,
     stride_ch,
     head_dim: tl.constexpr,
+    tile_rows: tl.constexpr,
 ):
-    """Center and quantize one V1024 chunk per CTA without partial workspace."""
+    """Center, quantize, and tile-pack one V1024 chunk into [B, H, T, D, 64] per CTA."""
     chunk = tl.program_id(0).to(tl.int64)
     head = tl.program_id(1).to(tl.int64)
     batch = tl.program_id(2).to(tl.int64)
@@ -284,9 +275,8 @@ def piper_quantize_value_k1024_kernel(
         storage_key_length,
         meta_storage_length,
         stride_vn,
-        stride_od,
-        stride_ok,
         head_dim=head_dim,
+        tile_rows=tile_rows,
     )
 
 

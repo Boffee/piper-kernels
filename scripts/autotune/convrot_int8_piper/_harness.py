@@ -10,9 +10,6 @@ from typing import Any, Protocol
 import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.attention._kernels.qk_quantization.int8.sage.reference import (
-    QKQuantizationGranularity,
-)
 from piper_kernels.attention._projected.convrot.int8_piper.contracts import (
     DenseKeyOperands,
     DenseProjectionBackend,
@@ -60,7 +57,6 @@ class DenseProjectionVendor[ArchT, BackendT: DenseProjectionBackend, CfgT: _Proj
     """Vendor-specific hooks shared across dense ConvRot INT8 Q/K/V projection stages."""
 
     plugin: VendorPlugin[ArchT, BackendT]
-    qk_quantization: QKQuantizationGranularity
     shapes: tuple[ProjectionShape, ...]
     match_rule: Callable[[Any, int, bool], CfgT]
     build_rules: RulesBuilder
@@ -78,7 +74,6 @@ class ProjectionWorkload:
     head_dim: int
     input_features: int
     rotary_dim: int
-    qk_quantization: QKQuantizationGranularity
     with_bias: bool = True
     affine: bool = True
 
@@ -190,15 +185,12 @@ def workload_plan_inputs(
         heads=workload.heads,
         rotary_dim=0 if operation == "value" else workload.rotary_dim,
         operands_aligned=operands_aligned,
-        per_thread_scales=workload.qk_quantization == "per_thread",
     )
 
 
 def projection_workloads(
     head_dim: int,
     gluon_eligible: bool,
-    *,
-    qk_quantization: QKQuantizationGranularity,
 ) -> tuple[ProjectionWorkload, ...]:
     """Return representative dense ConvRot INT8 projection workloads for one regime."""
     if head_dim == 64:
@@ -211,7 +203,6 @@ def projection_workloads(
                 head_dim=64,
                 input_features=in_features,
                 rotary_dim=48,
-                qk_quantization=qk_quantization,
                 with_bias=True,
                 affine=True,
             ),
@@ -222,7 +213,6 @@ def projection_workloads(
                 head_dim=64,
                 input_features=in_features,
                 rotary_dim=64,
-                qk_quantization=qk_quantization,
                 with_bias=False,
                 affine=True,
             ),
@@ -237,7 +227,6 @@ def projection_workloads(
             head_dim=128,
             input_features=in_short,
             rotary_dim=96,
-            qk_quantization=qk_quantization,
             with_bias=True,
             affine=True,
         ),
@@ -248,7 +237,6 @@ def projection_workloads(
             head_dim=128,
             input_features=in_wide,
             rotary_dim=96,
-            qk_quantization=qk_quantization,
             with_bias=False,
             affine=True,
         ),
@@ -258,8 +246,6 @@ def projection_workloads(
 def spill_probe_workloads(
     head_dim: int,
     gluon_eligible: bool,
-    *,
-    qk_quantization: QKQuantizationGranularity,
 ) -> tuple[ProjectionWorkload, ...]:
     """Return compact full-tile and ragged-tail workloads for spill inspection."""
     in_features = (
@@ -275,7 +261,6 @@ def spill_probe_workloads(
             head_dim=head_dim,
             input_features=in_features,
             rotary_dim=rotary_dim,
-            qk_quantization=qk_quantization,
             with_bias=False,
             affine=True,
         ),
@@ -286,7 +271,6 @@ def spill_probe_workloads(
             head_dim=head_dim,
             input_features=in_features,
             rotary_dim=rotary_dim,
-            qk_quantization=qk_quantization,
             with_bias=True,
             affine=False,
         ),
@@ -356,7 +340,7 @@ def make_projection_fixture(
     reference_codes: torch.Tensor | None = None
 
     if operation == "query":
-        query_out = allocate_query_outputs(input_qdata, shape, workload.qk_quantization)
+        query_out = allocate_query_outputs(input_qdata, shape)
         if compute_reference:
             reference_codes, _ = reference_project_query(
                 input_qdata,
@@ -369,11 +353,10 @@ def make_projection_fixture(
                 norm_epsilon,
                 softmax_scale,
                 head_dim=workload.head_dim,
-                qk_quantization=workload.qk_quantization,
                 bias=bias,
             )
     elif operation == "key":
-        key_out = allocate_key_outputs(input_qdata, shape, workload.qk_quantization)
+        key_out = allocate_key_outputs(input_qdata, shape)
         if compute_reference:
             reference_codes, _, _ = reference_project_key(
                 input_qdata,
@@ -385,7 +368,6 @@ def make_projection_fixture(
                 sin,
                 norm_epsilon,
                 head_dim=workload.head_dim,
-                qk_quantization=workload.qk_quantization,
                 bias=bias,
             )
     else:
@@ -464,9 +446,7 @@ def make_projection_prepare[ArchT, BackendT: DenseProjectionBackend, CfgT: _Proj
         ) -> tuple[DenseProjectionBackend, DenseProjectionPlan]:
             head_dim, gluon_eligible = shape
             be = make_be(shape, cfg)
-            wl = projection_workloads(
-                head_dim, gluon_eligible, qk_quantization=vendor.qk_quantization
-            )[0]
+            wl = projection_workloads(head_dim, gluon_eligible)[0]
             plan = be.plan_projection(
                 target,
                 workload_plan_inputs(wl, operation, operands_aligned=gluon_eligible),
@@ -485,11 +465,7 @@ def make_projection_prepare[ArchT, BackendT: DenseProjectionBackend, CfgT: _Proj
                     packed_amd=is_amd,
                     compute_reference=False,
                 )
-                for idx, wl in enumerate(
-                    spill_probe_workloads(
-                        head_dim, gluon_eligible, qk_quantization=vendor.qk_quantization
-                    )
-                )
+                for idx, wl in enumerate(spill_probe_workloads(head_dim, gluon_eligible))
             )
 
         def spills(shape: ProjectionShape, cfg: CfgT) -> int:
@@ -503,11 +479,7 @@ def make_projection_prepare[ArchT, BackendT: DenseProjectionBackend, CfgT: _Proj
         def runners(shape: ProjectionShape) -> list[Callable[[CfgT], torch.Tensor]]:
             head_dim, gluon_eligible = shape
             out_runners: list[Callable[[CfgT], torch.Tensor]] = []
-            for idx, wl in enumerate(
-                projection_workloads(
-                    head_dim, gluon_eligible, qk_quantization=vendor.qk_quantization
-                )
-            ):
+            for idx, wl in enumerate(projection_workloads(head_dim, gluon_eligible)):
                 fix = make_projection_fixture(
                     dev,
                     wl,

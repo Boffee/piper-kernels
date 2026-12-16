@@ -16,7 +16,7 @@ def device(request):
 
 
 @pytest.mark.parametrize(("kv_heads", "groups"), [(1, 4), (2, 3), (2, 1)])
-@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
 @pytest.mark.parametrize("causal", [False, True])
 def test_dense_gqa_matches_repeated_kv(device, kv_heads, groups, head_dim, causal):
     torch.manual_seed(814)

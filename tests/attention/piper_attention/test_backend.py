@@ -96,18 +96,19 @@ def test_native_quantized_query_target_gate(architecture):
 
 
 @pytest.mark.parametrize(
-    ("target", "granularity"),
+    "target",
     [
-        (AcceleratorTarget("cuda", "sm80"), "per_thread"),
-        (AcceleratorTarget("cuda", "sm86"), "per_thread"),
-        (AcceleratorTarget("cuda", "sm89"), "per_thread"),
-        (AcceleratorTarget("cuda", "sm120"), "per_thread"),
-        (AcceleratorTarget("cuda", "sm121"), "per_thread"),
-        (AcceleratorTarget("hip", "gfx1201"), "per_warp"),
+        AcceleratorTarget("cuda", "sm80"),
+        AcceleratorTarget("cuda", "sm86"),
+        AcceleratorTarget("cuda", "sm89"),
+        AcceleratorTarget("cuda", "sm120"),
+        AcceleratorTarget("cuda", "sm121"),
+        AcceleratorTarget("hip", "gfx1200"),
+        AcceleratorTarget("hip", "gfx1201"),
     ],
 )
-def test_select_qk_quantization_follows_the_target_backend(target, granularity):
-    assert _dispatch.select_qk_quantization(target) == granularity
+def test_select_qk_quantization_is_unified_per_token(target):
+    assert _dispatch.select_qk_quantization(target) == "per_token"
 
 
 @pytest.mark.parametrize("architecture", ["gfx1200", "gfx1201", "gfx1100", "gfx942"])
@@ -200,21 +201,25 @@ def _fake_prepared_operands(*, block_m: int | None, query_length: int = 193, key
         probe = torch.empty((2, 6, query_length, 64), device="cuda:0", dtype=torch.bfloat16)
         plan = replace(_dispatch.default_execution_plan(probe, False), block_m=block_m)
     key_tiles = (key_length + 63) // 64
-    query_scales = (query_length + 31) // 32
+    key_storage = key_tiles * 64
+    key_chunks = (key_length + 1023) // 1024
+    query_storage = (query_length + 63) // 64 * 64
     context = PreparedContextOperands(
-        key=torch.empty((2, 2, key_length, 64), device="cuda:0", dtype=torch.int8),
-        value=torch.empty((2, 2, 64, key_length), device="cuda:0", dtype=torch.int8),
-        key_scale=torch.empty((2, 2, key_tiles * 16), device="cuda:0", dtype=torch.float32),
-        key_center=torch.empty((2, 2, key_tiles, 64), device="cuda:0", dtype=torch.float32),
-        value_scale_multiplier=torch.empty((2, 2, key_tiles), device="cuda:0", dtype=torch.float32),
-        value_mean=torch.empty((2, 2, key_tiles, 64), device="cuda:0", dtype=torch.bfloat16),
+        key=torch.empty((2, 2, key_storage, 64), device="cuda:0", dtype=torch.int8),
+        value=torch.empty((2, 2, key_tiles, 64, 64), device="cuda:0", dtype=torch.int8),
+        key_scale=torch.empty((2, 2, key_storage), device="cuda:0", dtype=torch.float32),
+        key_center=torch.empty((2, 2, key_chunks, 64), device="cuda:0", dtype=torch.float32),
+        value_scale_multiplier=torch.empty(
+            (2, 2, key_storage), device="cuda:0", dtype=torch.float32
+        ),
+        value_mean=torch.empty((2, 2, key_chunks, 64), device="cuda:0", dtype=torch.float32),
         key_length=key_length,
         is_causal=False,
         execution_plan=plan,
     )
     query = PreparedQueryOperands(
-        data=torch.empty((2, 6, query_length, 64), device="cuda:0", dtype=torch.int8),
-        scale=torch.empty((2, 6, query_scales), device="cuda:0", dtype=torch.float32),
+        data=torch.empty((2, 6, query_storage, 64), device="cuda:0", dtype=torch.int8),
+        scale=torch.empty((2, 6, query_storage), device="cuda:0", dtype=torch.float32),
         shape=(2, 6, query_length, 64),
         dtype=torch.bfloat16,
     )

@@ -620,6 +620,67 @@ def quantize_and_store_query_half(
 
 
 @gluon.jit
+def quantize_and_store_query_per_token_half(
+    values,
+    query_base_ptr,
+    query_scale_ptr,
+    batch_head_index,
+    storage_tile,
+    storage_tiles,
+    seq_first_row,
+    query_sequence_end,
+    head_dim: gl.constexpr,
+    softmax_scale: gl.constexpr,
+    mask_rows: gl.constexpr,
+):
+    """Apply signed Hadamard, quantize per-token Q rows, and store codes and FP32 scales."""
+    column_offsets = gl.arange(0, 128, gl.SliceLayout(0, TILE_HALF_LAYOUT))
+    values = values * compute_hadamard_signs(column_offsets % head_dim)[None, :]
+    rotated = apply_hadamard_64(gl.reshape(values, [64, 2, 64]))
+
+    scale_factor: gl.constexpr = softmax_scale * GL_LOG2_E
+    batch_head_64 = batch_head_index.to(gl.int64)
+    storage_rows = storage_tiles * GL_TILE_ROWS
+    storage_rows_64 = storage_rows.to(gl.int64)
+
+    if head_dim == 64:
+        scaled = rotated * GL_D64_NORM
+        raw_scale = piper_int8_scale(gl.max(gl.abs(scaled), axis=2))
+        row_offsets = gl.arange(0, 64, gl.SliceLayout(1, raw_scale.type.layout))
+        head_offsets = gl.arange(0, 2, gl.SliceLayout(0, raw_scale.type.layout))
+        if mask_rows:
+            row_valid = (seq_first_row + row_offsets) < query_sequence_end
+            raw_scale = gl.where(row_valid[:, None], raw_scale, 1.0)
+            stored_scale = gl.where(row_valid[:, None], raw_scale * scale_factor, 0.0)
+        else:
+            stored_scale = raw_scale * scale_factor
+        query_codes = gl.reshape(
+            round_to_int8(scaled / raw_scale[:, :, None], symmetric=True), [64, 128]
+        )
+        store_head_major(query_base_ptr, query_codes, storage_tile, storage_rows, head_dim)
+        query_scale_offsets = (
+            batch_head_64 + head_offsets[None, :].to(gl.int64)
+        ) * storage_rows_64 + (storage_tile * GL_TILE_ROWS + row_offsets[:, None])
+        gl.store(query_scale_ptr + query_scale_offsets, stored_scale)
+    else:
+        scaled = apply_hadamard_stage64(rotated) * GL_D128_NORM
+        raw_scale = piper_int8_scale(gl.max(gl.abs(scaled), axis=1))
+        row_offsets = gl.arange(0, 64, raw_scale.type.layout)
+        if mask_rows:
+            row_valid = (seq_first_row + row_offsets) < query_sequence_end
+            raw_scale = gl.where(row_valid, raw_scale, 1.0)
+            stored_scale = gl.where(row_valid, raw_scale * scale_factor, 0.0)
+        else:
+            stored_scale = raw_scale * scale_factor
+        query_codes = round_to_int8(scaled / raw_scale[:, None], symmetric=True)
+        store_head_major(query_base_ptr, query_codes, storage_tile, storage_rows, head_dim)
+        query_scale_offsets = batch_head_64 * storage_rows_64 + (
+            storage_tile * GL_TILE_ROWS + row_offsets
+        )
+        gl.store(query_scale_ptr + query_scale_offsets, stored_scale)
+
+
+@gluon.jit
 def store_amd_wmma_value_codes(
     value_base_ptr,
     value_codes,

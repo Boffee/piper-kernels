@@ -30,7 +30,7 @@ from piper_kernels.attention._projected.convrot.int8_piper import (
 from piper_kernels.attention._projected.convrot.int8_piper.contracts import DenseQueryOperands
 
 from .test_context import _MetadataOnly, _OutputOnly
-from .test_query import _NATIVE, _launch_query_projection, _operands, _qk_quantization
+from .test_query import _NATIVE, _launch_query_projection, _operands
 
 _ = dense_ops
 _OUTPUT_DTYPE_INDEX = 18
@@ -56,7 +56,7 @@ def _arguments(
             )
             fake_context = (
                 *torch.ops.piper_kernels.convrot_int8_piper_project_key.default(
-                    *fake_k, 1e-6, head_dim=head_dim, qk_quantization="per_warp"
+                    *fake_k, 1e-6, head_dim=head_dim
                 ),
                 *torch.ops.piper_kernels.convrot_int8_piper_project_value.default(
                     *fake_k[:4], head_dim=head_dim, is_causal=causal
@@ -66,7 +66,7 @@ def _arguments(
     else:
         context = (
             *torch.ops.piper_kernels.convrot_int8_piper_project_key.default(
-                *k, 1e-6, head_dim=head_dim, qk_quantization=_qk_quantization(device)
+                *k, 1e-6, head_dim=head_dim
             ),
             *torch.ops.piper_kernels.convrot_int8_piper_project_value.default(
                 *k[:4], head_dim=head_dim, is_causal=causal
@@ -95,9 +95,7 @@ def _arguments(
 
 
 def _reference(args, head_dim):
-    q, qs = _launch_query_projection(
-        *args[:10], head_dim=head_dim, qk_quantization=_qk_quantization(args[0].device)
-    )
+    q, qs = _launch_query_projection(*args[:10], head_dim=head_dim)
     ensure_convrot_int8_linear_ops()
     context = piper_dispatch.prepare_quantized_context(
         *args[10:16],
@@ -152,19 +150,13 @@ def test_chunked_output_matches_materialized_fused_attention(
 @pytest.mark.gpu
 @_NATIVE
 @pytest.mark.parametrize("head_dim", [64, 128])
-@pytest.mark.parametrize("granularity", ["per_warp", "per_thread"])
-def test_projected_query_windows_keep_global_rope_positions(head_dim, granularity):
+def test_projected_query_windows_keep_global_rope_positions(head_dim):
     args = _operands("cuda", sequence=321, head_dim=head_dim)
-    full = _launch_query_projection(
-        *args, 1e-6, head_dim**-0.5, head_dim=head_dim, qk_quantization=granularity
-    )
+    full = _launch_query_projection(*args, 1e-6, head_dim**-0.5, head_dim=head_dim)
     backend = dense_dispatch.select_projection_backend(args[0], head_dim=head_dim)
     assert backend is not None
-    group_rows = 1 if granularity == "per_thread" else 32
     for start, rows in ((64, 128), (192, 129)):
-        result = dense_validation.allocate_query_outputs(
-            args[0], (2, rows, 3, head_dim), granularity
-        )
+        result = dense_validation.allocate_query_outputs(args[0], (2, rows, 3, head_dim))
         backend.project_query(
             DenseQueryOperands(
                 input_qdata=args[0],
@@ -184,10 +176,9 @@ def test_projected_query_windows_keep_global_rope_positions(head_dim, granularit
         torch.testing.assert_close(
             result[0][:, :, :rows], full[0][:, :, start : start + rows], atol=0, rtol=0
         )
-        groups = (rows + group_rows - 1) // group_rows
         torch.testing.assert_close(
-            result[1][:, :, :groups],
-            full[1][:, :, start // group_rows : start // group_rows + groups],
+            result[1][:, :, :rows],
+            full[1][:, :, start : start + rows],
             atol=0,
             rtol=0,
         )

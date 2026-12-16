@@ -12,10 +12,12 @@ if TYPE_CHECKING:
     import torch
 
 type WindowMode = Literal["none", "causal", "windowed"]
-type QKGranularity = Literal["per_thread", "per_warp"]
+type QKGranularity = Literal["per_token"]
+type NvidiaKernelVariant = Literal["sync", "ws"]
 
 WINDOW_MODES: tuple[WindowMode, ...] = ("none", "causal", "windowed")
 BLOCK_M_VALUES: tuple[int, ...] = (64, 128)
+KERNEL_VARIANTS: tuple[NvidiaKernelVariant, ...] = ("sync", "ws")
 SHARED_STAGES: frozenset[str] = frozenset({"attention"})
 
 
@@ -38,13 +40,24 @@ class PiperAttentionExecutionPlan:
     """Host-side launch choices for NVIDIA dense Piper Attention."""
 
     block_m: int
+    kernel: NvidiaKernelVariant = "sync"
+    num_stages: int = 2
     max_registers: int | None = None
-    fuse_query_quantization: bool = False
     output_ctas_per_sm: int = 0
 
     def __post_init__(self) -> None:
         if self.block_m not in BLOCK_M_VALUES:
             raise ValueError("Piper Attention block_m must be 64 or 128")
+        if self.kernel not in KERNEL_VARIANTS:
+            raise ValueError("Piper Attention kernel must be 'sync' or 'ws'")
+        if self.kernel == "ws" and self.block_m != 128:
+            raise ValueError("Piper Attention kernel='ws' requires block_m=128")
+        if (
+            isinstance(self.num_stages, bool)
+            or not isinstance(self.num_stages, int)
+            or not 2 <= self.num_stages <= 4
+        ):
+            raise ValueError("Piper Attention num_stages must be an integer in 2..4")
         if self.max_registers is not None and (
             isinstance(self.max_registers, bool)
             or not isinstance(self.max_registers, int)
@@ -130,19 +143,13 @@ class PreparedContextOperands:
 
 @dataclass(frozen=True, slots=True)
 class PreparedQueryOperands:
-    """Prepared Q with its unpadded logical shape and original floating dtype.
-
-    With fused query quantization, ``data`` is floating-point Q, ``scale`` is
-    ``None``, and ``softmax_scale`` is applied when the kernel quantizes each
-    tile.
-    """
+    """Prepared INT8 Q with its unpadded logical shape and original floating dtype."""
 
     data: torch.Tensor
-    scale: torch.Tensor | None
+    scale: torch.Tensor
     shape: tuple[int, int, int, int]
     dtype: torch.dtype
     global_row_offset: int = 0
-    softmax_scale: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -206,10 +213,12 @@ class KeyValuePrepBackend(PiperAttentionBackend, Protocol):
 
 __all__ = [
     "BLOCK_M_VALUES",
+    "KERNEL_VARIANTS",
     "SHARED_STAGES",
     "WINDOW_MODES",
     "KeyPrepOperands",
     "KeyValuePrepBackend",
+    "NvidiaKernelVariant",
     "PiperAttentionBackend",
     "PiperAttentionExecutionPlan",
     "PiperAttentionInputs",

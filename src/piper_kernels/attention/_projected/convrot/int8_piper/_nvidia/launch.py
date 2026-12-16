@@ -10,9 +10,6 @@ from dataclasses import dataclass
 import torch
 
 from piper_kernels._triton.runtime import device_context
-from piper_kernels.attention._kernels.qk_quantization.int8.sage.reference import (
-    resolve_qk_quantization,
-)
 from piper_kernels.attention._piper import dispatch as piper_quantization
 
 from ..._nvidia import _gluon_host as gluon_host
@@ -53,7 +50,7 @@ def launch_query(
     operands: DenseQueryOperands,
     launch: NvidiaProjectionLaunch,
 ) -> None:
-    """Fill INT8 queries with Q32 or per-row scales via NVIDIA Gluon."""
+    """Fill INT8 queries with per-token base-2 scales via NVIDIA Gluon."""
     query, query_scale = operands.out
     batch, heads, storage_length, _head_dim = query.shape
     chunk_rows = (
@@ -89,8 +86,6 @@ def launch_query(
                 rotary_dim=operands.cos.shape[1],
                 norm_epsilon=operands.norm_epsilon,
                 softmax_scale=operands.softmax_scale,
-                per_thread_scales=resolve_qk_quantization(query_scale, storage_length)
-                == "per_thread",
                 mask_rows=mask_rows,
                 num_warps=launch.num_warps,
             )
@@ -142,7 +137,6 @@ def launch_key(
         gluon_host.launch_row_blocks(sequence_length, run_blocks, mask_full_tiles=False)
         piper_quantization.prepare_chunk_centered_key(
             stored.narrow(2, 0, sequence_length),
-            grouped=resolve_qk_quantization(key_scale, storage_length) == "per_warp",
             storage_key_length=storage_length,
             out=(key, key_scale, key_center),
         )
@@ -152,9 +146,10 @@ def launch_value(
     operands: DenseValueOperands,
     launch: NvidiaProjectionLaunch,
 ) -> None:
-    """Fill transposed per-token V1024-centered INT8 values, multipliers, and means."""
+    """Fill 5-D tile-packed per-token V1024-centered INT8 values, multipliers, and means."""
     value, multiplier, mean = operands.out
-    batch, heads, head_dim, storage_length = value.shape
+    batch, heads, num_tiles, head_dim, tile_rows = value.shape
+    storage_length = num_tiles * tile_rows
     sequence_length = operands.input_qdata.shape[1]
     if batch == 0:
         return

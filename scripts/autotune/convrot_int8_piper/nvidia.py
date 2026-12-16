@@ -106,7 +106,6 @@ _NVIDIA_VENDOR = DenseProjectionVendor(
         resolve=nv_tuning.resolve_arch_tuning,
         make_backend=nv_backend.make_backend,
     ),
-    qk_quantization="per_thread",
     shapes=NVIDIA_PROJECTION_SHAPES,
     match_rule=lambda stage, d, g: nv_tuning.match_projection_rule(
         stage, head_dim=d, gluon_eligible=g

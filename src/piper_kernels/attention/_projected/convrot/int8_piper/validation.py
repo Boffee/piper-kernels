@@ -6,11 +6,6 @@ import torch
 
 from piper_kernels._residual import ResidualAdd, validate_residual_add
 from piper_kernels._validation import validate_positive_finite_float
-from piper_kernels.attention._kernels.qk_quantization.int8.sage.reference import (
-    count_key_scales,
-    count_query_scales,
-    validate_qk_quantization,
-)
 from piper_kernels.attention._piper import validation as attention_validation
 from piper_kernels.attention._validation import validate_attention_gate, validate_attention_sinks
 from piper_kernels.weights._convrot._quantization import validate_activation_scale
@@ -99,15 +94,13 @@ def validate_query_inputs(  # noqa: PLR0913, PLR0917 - matches Q projection boun
 def allocate_query_outputs(
     input_qdata: torch.Tensor,
     shape: tuple[int, int, int, int],
-    qk_quantization: str,
 ) -> QueryOutput:
-    """Allocate Q64-padded INT8 Q codes and FP32 Q32/per-row scale storage."""
+    """Allocate Q64-padded INT8 Q codes and per-token FP32 scale storage."""
     batch, sequence_length, heads, head_dim = shape
     storage_length = (sequence_length + 63) // 64 * 64
-    num_scales = count_query_scales(storage_length, validate_qk_quantization(qk_quantization))
     return (
         input_qdata.new_empty((batch, heads, storage_length, head_dim)),
-        input_qdata.new_empty((batch, heads, num_scales), dtype=torch.float32),
+        input_qdata.new_empty((batch, heads, storage_length), dtype=torch.float32),
     )
 
 
@@ -142,16 +135,14 @@ def validate_key_inputs(
 def allocate_key_outputs(
     input_qdata: torch.Tensor,
     shape: tuple[int, int, int, int],
-    qk_quantization: str,
 ) -> KeyOutput:
-    """Allocate K64-padded INT8 K codes, FP32 scales, and K1024 rotated centers."""
+    """Allocate K64-padded INT8 K codes, per-token FP32 scales, and K1024 rotated centers."""
     batch, sequence, heads, head_dim = shape
     storage = (sequence + 63) // 64 * 64
     chunks = (sequence + 1023) // 1024
-    num_scales = count_key_scales(storage, validate_qk_quantization(qk_quantization))
     return (
         input_qdata.new_empty((batch, heads, storage, head_dim)),
-        input_qdata.new_empty((batch, heads, num_scales), dtype=torch.float32),
+        input_qdata.new_empty((batch, heads, storage), dtype=torch.float32),
         input_qdata.new_empty((batch, heads, chunks, head_dim), dtype=torch.float32),
     )
 
@@ -192,12 +183,12 @@ def allocate_value_outputs(
     input_qdata: torch.Tensor,
     shape: tuple[int, int, int, int],
 ) -> ValueOutput:
-    """Allocate K64-padded INT8 V codes, per-token FP32 multipliers, and V1024 means."""
+    """Allocate 5-D tile-packed INT8 V codes, per-token FP32 multipliers, and V1024 means."""
     batch, sequence, heads, head_dim = shape
     storage = (sequence + 63) // 64 * 64
     chunks = (sequence + 1023) // 1024
     return (
-        input_qdata.new_empty((batch, heads, head_dim, storage)),
+        input_qdata.new_empty((batch, heads, storage // 64, head_dim, 64)),
         input_qdata.new_empty((batch, heads, storage), dtype=torch.float32),
         input_qdata.new_empty((batch, heads, chunks, head_dim), dtype=torch.float32),
     )

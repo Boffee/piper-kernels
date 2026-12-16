@@ -28,7 +28,7 @@ _SM120 = AcceleratorTarget(backend="cuda", architecture="sm120")
 
 
 @pytest.mark.parametrize("arch", _NV_ARCHES)
-@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
 @pytest.mark.parametrize("window_mode", WINDOW_MODES)
 @pytest.mark.parametrize("quantized_query", [False, True])
 def test_nvidia_production_schedule_parity(
@@ -37,7 +37,7 @@ def test_nvidia_production_schedule_parity(
     window_mode: WindowMode,
     quantized_query: bool,
 ) -> None:
-    """Verify JSON-backed NVIDIA schedules match the exact legacy production policy."""
+    """Verify JSON-backed NVIDIA schedules match the direct-MMA sync and SM12x WS policy."""
     target = AcceleratorTarget("cuda", arch)
     plan = nv_backend.BACKEND.plan_attention(
         target,
@@ -48,29 +48,34 @@ def test_nvidia_production_schedule_parity(
         ),
     )
     assert plan.accel_backend == "cuda"
-    assert plan.qk_granularity == "per_thread"
+    assert plan.qk_granularity == "per_token"
     assert plan.supports_quantized_query is (arch in ("sm89", "sm120", "sm121"))
     assert plan.execution_plan is not None
     ep = plan.execution_plan
     is_sm12x = arch in ("sm120", "sm121")
-    expected_block_m = (
-        64
-        if head_dim == 128
-        or (is_sm12x and window_mode == "windowed")
-        or ((not is_sm12x) and window_mode == "causal" and quantized_query)
-        else 128
-    )
+    if is_sm12x:
+        if head_dim == 64 and window_mode == "windowed":
+            expected_kernel, expected_block_m, expected_stages = "sync", 64, 3
+        else:
+            expected_kernel = "ws"
+            expected_block_m = 128
+            expected_stages = 2 if head_dim == 256 else 3
+    else:
+        expected_kernel = "sync"
+        expected_block_m = 128 if (head_dim == 64 and window_mode != "causal") else 64
+        expected_stages = 2
+    assert ep.kernel == expected_kernel
     assert ep.block_m == expected_block_m
     assert plan.block_m == expected_block_m
-    assert ep.max_registers == (232 if (not is_sm12x and head_dim == 128) else None)
-    assert ep.fuse_query_quantization is (head_dim == 64 and not quantized_query)
+    assert ep.num_stages == expected_stages
+    assert ep.max_registers is None
     expected_ctas = 2 if (is_sm12x and window_mode == "none") else 0
     assert ep.output_ctas_per_sm == expected_ctas
     assert plan.output_ctas_per_sm == expected_ctas
 
 
 @pytest.mark.parametrize("arch", _AMD_ARCHES)
-@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
 @pytest.mark.parametrize("window_mode", WINDOW_MODES)
 def test_amd_production_schedule_parity(
     monkeypatch: pytest.MonkeyPatch,
@@ -78,7 +83,7 @@ def test_amd_production_schedule_parity(
     head_dim: int,
     window_mode: WindowMode,
 ) -> None:
-    """Verify JSON-backed AMD schedules match the exact RDNA4 peeled-boundary & WGP policy."""
+    """Verify JSON-backed AMD schedules match the RDNA4 peeled-boundary & CU-mode policy."""
     monkeypatch.setattr(sys, "platform", "linux")
     target = AcceleratorTarget("hip", arch)
     plan = amd_backend.BACKEND.plan_attention(
@@ -91,43 +96,51 @@ def test_amd_production_schedule_parity(
     )
     assert plan.accel_backend == "hip"
     assert plan.block_m == 64
-    assert plan.qk_granularity == "per_warp"
+    assert plan.qk_granularity == "per_token"
     assert plan.supports_quantized_query is True
     assert plan.execution_plan is None
     assert plan.output_ctas_per_sm == 0
-    assert plan.peel_boundary is (head_dim == 128 and window_mode != "windowed")
-    assert plan.wgp_mode is True
+    assert plan.peel_boundary is (window_mode != "windowed")
+    assert plan.wgp_mode is False
 
 
 def test_nvidia_validate_tuning_rejects_invalid_tables() -> None:
-    """Verify NVIDIA validator catches illegal fused-Q, register bounds, and missing rules."""
+    """Verify NVIDIA validator catches illegal WS combos, bounds, and missing rules."""
     sm120 = nv_tuning.ARCH_TUNINGS["sm120"]
 
-    bad_rule = nv_tuning.NvidiaAttentionRule(
+    bad_ws_bm = nv_tuning.NvidiaAttentionRule(
         head_dim=64,
         window_mode="none",
-        quantized_query=True,
-        cfg=nv_tuning.NvidiaAttentionConfig(block_m=64, fuse_query_quantization=True),
+        cfg=nv_tuning.NvidiaAttentionConfig(block_m=64, kernel="ws"),
     )
-    bad_rule_tbl = replace(
+    bad_ws_bm_tbl = replace(
         sm120,
-        attention=replace(sm120.attention, rules=(bad_rule, *sm120.attention.rules)),
+        attention=replace(sm120.attention, rules=(bad_ws_bm, *sm120.attention.rules)),
     )
-    with pytest.raises(ValueError, match="fuse_query_quantization=True"):
-        nv_tuning.validate_tuning(bad_rule_tbl, arch="sm120")
+    with pytest.raises(ValueError, match="kernel='ws' requires block_m=128"):
+        nv_tuning.validate_tuning(bad_ws_bm_tbl, arch="sm120")
 
-    bad_wildcard = nv_tuning.NvidiaAttentionRule(
-        head_dim=64,
-        window_mode=None,
-        quantized_query=None,
-        cfg=nv_tuning.NvidiaAttentionConfig(block_m=64, fuse_query_quantization=True),
+    bad_ws_arch = nv_tuning.NvidiaAttentionRule(
+        head_dim=128,
+        cfg=nv_tuning.NvidiaAttentionConfig(block_m=128, kernel="ws"),
     )
-    bad_wildcard_tbl = replace(
+    bad_ws_arch_tbl = replace(
         sm120,
-        attention=replace(sm120.attention, rules=(bad_wildcard, *sm120.attention.rules)),
+        attention=replace(sm120.attention, rules=(bad_ws_arch, *sm120.attention.rules)),
     )
-    with pytest.raises(ValueError, match="fuse_query_quantization=True"):
-        nv_tuning.validate_tuning(bad_wildcard_tbl, arch="sm120")
+    with pytest.raises(ValueError, match="kernel='ws' requires SM12x"):
+        nv_tuning.validate_tuning(bad_ws_arch_tbl, arch="sm89")
+
+    bad_stages = nv_tuning.NvidiaAttentionRule(
+        head_dim=128,
+        cfg=nv_tuning.NvidiaAttentionConfig(block_m=64, num_stages=1),
+    )
+    bad_stages_tbl = replace(
+        sm120,
+        attention=replace(sm120.attention, rules=(bad_stages, *sm120.attention.rules)),
+    )
+    with pytest.raises(ValueError, match="num_stages"):
+        nv_tuning.validate_tuning(bad_stages_tbl, arch="sm120")
 
     bad_reg = nv_tuning.NvidiaAttentionRule(
         head_dim=128,
@@ -237,7 +250,7 @@ def _select_execution_plan(
 
 
 @pytest.mark.parametrize("target", list(_NV_TARGETS))
-@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
 @pytest.mark.parametrize("is_causal", [False, True])
 def test_execution_plan_is_sequence_length_invariant(
     target: AcceleratorTarget,
@@ -257,8 +270,9 @@ def test_execution_plan_serializes_all_launch_choices() -> None:
     plan = replace(
         _select_execution_plan(_SM120, is_causal=False),
         block_m=128,
+        kernel="ws",
+        num_stages=3,
         max_registers=232,
-        fuse_query_quantization=True,
     )
     serialized = plan.as_dict()
     expected_keys = {field_info.name for field_info in fields(PiperAttentionExecutionPlan)}
@@ -271,6 +285,10 @@ def test_execution_plan_serializes_all_launch_choices() -> None:
     "changes",
     [
         {"block_m": 16},
+        {"kernel": "invalid"},
+        {"kernel": "ws", "block_m": 64},
+        {"num_stages": 1},
+        {"num_stages": 5},
         {"max_registers": 32},
         {"max_registers": 256},
         {"max_registers": True},
@@ -281,5 +299,5 @@ def test_execution_plan_serializes_all_launch_choices() -> None:
 def test_execution_plan_rejects_invalid_launch_choices(
     changes: dict[str, object],
 ) -> None:
-    with pytest.raises(ValueError, match="must be"):
+    with pytest.raises(ValueError, match=r"must be|requires"):
         replace(_select_execution_plan(_SM120), **changes)

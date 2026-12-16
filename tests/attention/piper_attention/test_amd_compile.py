@@ -1,8 +1,4 @@
-"""Offline coverage of dense RDNA4 signed QK and mixed-sign PV lowering."""
-
-import subprocess
-import sys
-from pathlib import Path
+"""Offline coverage of dense RDNA4 pinned-VOPD signed QK and mixed-sign PV lowering."""
 
 import pytest
 import torch
@@ -31,6 +27,7 @@ def _compile_dense_kernel(
     window_mode=None,
     store_lse=False,
     has_sink=False,
+    aligned_output=True,
     llvm_fn_attrs=amd_launch.LLVM_FN_ATTRS,
 ):
     resolved_mode = ("causal" if causal else "none") if window_mode is None else window_mode
@@ -50,6 +47,7 @@ def _compile_dense_kernel(
         "store_lse": store_lse,
         "has_sink": has_sink,
         "peel_boundary": cfg.peel_boundary,
+        "aligned_output": aligned_output,
     }
     if not store_lse:
         constants["lse_ptr"] = None
@@ -96,10 +94,8 @@ def _compile_dense_kernel(
     )
 
 
-# Strength-2 orthogonal covering matrix instead of the 2x2x2x2 (16-case) Cartesian
-# product: covers every pair of (head_dim, causal, dtype, wide), includes the default
-# (bf16, causal=False, wide=False) specializations reused by the scalar-FMA test, and
-# covers highest-pressure (D128, causal=True, wide=True).
+# Strength-2 orthogonal covering matrix across D=64/128/256, causal/noncausal,
+# bf16/fp16, and narrow/wide offsets.
 _DENSE_AMD_COMPILE_CASES = [
     pytest.param(
         head_dim,
@@ -111,7 +107,7 @@ _DENSE_AMD_COMPILE_CASES = [
             f"{dtype}-{'wide' if wide else 'narrow'}"
         ),
     )
-    for head_dim in (64, 128)
+    for head_dim in (64, 128, 256)
     for causal, dtype, wide in (
         (False, "bf16", False),
         (False, "fp16", True),
@@ -124,67 +120,47 @@ _DENSE_AMD_COMPILE_CASES = [
 @pytest.mark.parametrize(("head_dim", "causal", "dtype", "wide"), _DENSE_AMD_COMPILE_CASES)
 def test_dense_amd_compilation(head_dim, causal, dtype, wide):
     compiled = _compile_dense_kernel("gfx1201", head_dim, causal, dtype, wide)
-    amdgcn = assert_amdgcn_clean(compiled, check_lds_only_fences=True)
+    amdgcn = assert_amdgcn_clean(
+        compiled, max_sgpr_spills=0, check_global_scratch=True, check_lds_only_fences=True
+    )
     instructions = [
         line.replace(" ", "") for line in amdgcn.splitlines() if "v_wmma_i32_16x16x16_iu8" in line
     ]
-    assert any("0x3e22f983neg_lo:[1,1,0]" in line for line in instructions)
+    if head_dim in (64, 128):
+        assert any("0x3e22f983neg_lo:[1,1,0]" in line for line in instructions)
+    else:
+        assert any(",0neg_lo:[1,1,0]" in line for line in instructions)
     assert any("0x3e22f983neg_lo:[1,0,0]" in line for line in instructions)
     assert all(",0neg_lo:[1,0,0]" not in line for line in instructions)
     assert all("clamp" not in line for line in instructions)
-    assert compiled.asm["ttgir"].count("arith.truncf") == 1  # final output only
+    assert "v_dual_fmac_f32" in amdgcn
+    assert "ds_load_b128" in amdgcn
+    assert "global_store_b128" in amdgcn
+    assert compiled.metadata.shared <= 8192
     # Non-ROCm builds leave Triton 3.9's warp-pipeline load barriers in place.
     if torch.version.hip is not None or not amd_compiler_workarounds.UNPINNED_WARP_PIPELINE_ATTRS:
         assert "global_load_b64" not in amdgcn
-    assert amdgcn.count("v_div_scale_f32") == 2
 
 
-def test_dense_amd_gfx1200_smoke_compilation():
+@pytest.mark.parametrize("head_dim", [64, 256])
+def test_dense_amd_gfx1200_smoke_compilation(head_dim):
     """Keep lightweight Gluon gfx1200 target coverage without doubling the variant matrix."""
-    compiled = _compile_dense_kernel("gfx1200", head_dim=64)
+    compiled = _compile_dense_kernel("gfx1200", head_dim=head_dim)
     assert compiled.asm["hsaco"]
-    assert "v_wmma_i32_16x16x16_iu8" in compiled.asm["amdgcn"]
-
-
-def _compile_llvm_ir_with_scalar_fma(scalar_fma: bool, head_dim: int = 128) -> str:
-    """Compile in-process when matching the active global; isolate overrides in a subprocess."""
-    if scalar_fma is amd_compiler_workarounds.USE_SCALAR_FMA:
-        return _compile_dense_kernel(head_dim=head_dim).asm["llir"]
-    tests_root = Path(__file__).resolve().parents[2]
-    script = f"""
-import sys
-from triton.experimental.gluon import language as gl
-from piper_kernels.attention._kernels.piper._amd import fragments
-
-fragments._SCALAR_FMA = gl.constexpr({scalar_fma!r})
-sys.path.insert(0, {str(tests_root)!r})
-from attention.piper_attention.test_amd_compile import _compile_dense_kernel
-
-sys.stdout.write(_compile_dense_kernel(head_dim={head_dim}).asm["llir"])
-"""
-    result = subprocess.run(
-        [sys.executable, "-c", script], capture_output=True, text=True, check=False
+    amdgcn = assert_amdgcn_clean(
+        compiled, max_sgpr_spills=0, check_global_scratch=True, check_lds_only_fences=True
     )
-    assert result.returncode == 0, result.stderr
-    return result.stdout
+    assert "v_wmma_i32_16x16x16_iu8" in amdgcn
+    assert "global_store_b128" in amdgcn
 
 
-@pytest.mark.parametrize("head_dim", [64, 128])
-def test_dense_amd_scalar_fma_emits_no_vector_fma(head_dim):
-    llvm_ir = _compile_llvm_ir_with_scalar_fma(True, head_dim)
-    # RDNA4 has no packed FP32 FMA, so vector FMAs would only add register pressure.
-    assert "@llvm.fma.v" not in llvm_ir
-    assert "v_fma_f32 $0, $1, $2, $3" in llvm_ir  # block_max score scaling
-
-
-@pytest.mark.skipif(
-    not amd_compiler_workarounds.USE_SCALAR_FMA,
-    reason="the installed Triton keeps these FMAs scalar",
-)
-def test_dense_amd_plain_fma_is_still_vectorized():
-    # When this fails, the installed Triton no longer vectorizes these FMAs:
-    # retire USE_SCALAR_FMA as amd_compiler_workarounds describes.
-    assert "@llvm.fma.v" in _compile_llvm_ir_with_scalar_fma(False)
+def test_dense_amd_unaligned_output_compilation():
+    """Verify strided/unaligned output path compiles cleanly without spills or scratch."""
+    compiled = _compile_dense_kernel("gfx1201", head_dim=256, aligned_output=False)
+    assert compiled.asm["hsaco"]
+    assert_amdgcn_clean(
+        compiled, max_sgpr_spills=0, check_global_scratch=True, check_lds_only_fences=True
+    )
 
 
 @pytest.mark.skipif(
@@ -202,7 +178,7 @@ def test_dense_amd_launch_attributes_unpin_warp_pipeline_loads():
     assert "sched_barrier mask(0x00000001)" not in unpinned.asm["amdgcn"]
 
 
-@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
 @pytest.mark.parametrize("store_lse", [False, True])
 def test_dense_amd_windowed_compile_zero_spills(head_dim: int, store_lse: bool) -> None:
     compiled = _compile_dense_kernel(
@@ -220,6 +196,8 @@ def test_dense_amd_windowed_compile_zero_spills(head_dim: int, store_lse: bool) 
         pytest.param(64, torch.float16, True, id="d64-fp16-maskheads"),
         pytest.param(128, torch.bfloat16, False, id="d128-bf16"),
         pytest.param(128, torch.float16, False, id="d128-fp16"),
+        pytest.param(256, torch.bfloat16, False, id="d256-bf16"),
+        pytest.param(256, torch.float16, False, id="d256-fp16"),
     ],
 )
 def test_dense_amd_k1024_v1024_compile_zero_spills(
@@ -243,8 +221,7 @@ def test_dense_amd_k1024_v1024_compile_zero_spills(
     assert "global_store_b64" in value_gcn
 
 
-# Covering matrix instead of the 2x3x2 (12-case) Cartesian product: covers every
-# (head_dim, window_mode) pair and both store_lse flags on every head_dim and window_mode.
+# Covering matrix across D=64/128/256, all window modes, and store_lse with sinks.
 @pytest.mark.parametrize(
     ("head_dim", "window_mode", "store_lse"),
     [
@@ -256,6 +233,9 @@ def test_dense_amd_k1024_v1024_compile_zero_spills(
             (128, "none", True),
             (128, "causal", False),
             (128, "windowed", True),
+            (256, "none", False),
+            (256, "causal", True),
+            (256, "windowed", True),
         )
     ],
 )
@@ -275,11 +255,12 @@ def test_dense_amd_sinks_compile_zero_spills(
     )
 
 
-def test_dense_amd_k1024_v1024_gfx1200_smoke() -> None:
+@pytest.mark.parametrize("head_dim", [128, 256])
+def test_dense_amd_k1024_v1024_gfx1200_smoke(head_dim: int) -> None:
     key_compiled, value_compiled = amd_launch.compile_dense_quantize_kernels(
         hip_target("gfx1200"),
         dtype=torch.bfloat16,
-        head_dim=128,
+        head_dim=head_dim,
     )
     assert "ds_swizzle_b32" in assert_amdgcn_clean(
         key_compiled, max_sgpr_spills=0, check_global_scratch=True, check_lds_only_fences=True

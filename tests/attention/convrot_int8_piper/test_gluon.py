@@ -26,14 +26,7 @@ from .test_query import _launch_query_projection
 
 _SM120_TARGET = AcceleratorTarget("cuda", "sm120")
 _CUDA_ARCHS = [(8, 9), (12, 0)]
-# Only Q and K produce Q/K scales, so V runs once.
-_OPERATION_GRANULARITIES = [
-    ("query", "per_warp"),
-    ("query", "per_thread"),
-    ("key", "per_warp"),
-    ("key", "per_thread"),
-    ("value", "per_warp"),
-]
+_OPERATIONS = ("query", "key", "value")
 _NVIDIA_DENSE_PROJECTION = exact_sm120_available() or sm89_available()
 
 
@@ -56,18 +49,14 @@ def _operands(
     )
 
 
-def _outputs(operation, device, *, rows, batch=2, heads=3, head_dim=128, granularity="per_thread"):
+def _outputs(operation, device, *, rows, batch=2, heads=3, head_dim=128):
     """Allocate sentinel-filled outputs, so unwritten elements compare equal."""
     shape = (batch, rows, heads, head_dim)
     with torch.device(device):
         if operation == "query":
-            outputs = validation.allocate_query_outputs(
-                torch.empty(0, dtype=torch.int8), shape, granularity
-            )
+            outputs = validation.allocate_query_outputs(torch.empty(0, dtype=torch.int8), shape)
         elif operation == "key":
-            outputs = validation.allocate_key_outputs(
-                torch.empty(0, dtype=torch.int8), shape, granularity
-            )
+            outputs = validation.allocate_key_outputs(torch.empty(0, dtype=torch.int8), shape)
         else:
             outputs = validation.allocate_value_outputs(torch.empty(0, dtype=torch.int8), shape)
     for tensor in outputs:
@@ -263,16 +252,14 @@ def test_other_nvidia_targets_have_no_dense_projection_policy(monkeypatch, capab
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not _NVIDIA_DENSE_PROJECTION, reason="requires NVIDIA SM89 or exact SM120")
-@pytest.mark.parametrize(("operation", "granularity"), _OPERATION_GRANULARITIES)
-def test_public_ops_dispatch_gluon_and_triton_kernels_on_hardware(operation, granularity):
+@pytest.mark.parametrize("operation", _OPERATIONS)
+def test_public_ops_dispatch_gluon_and_triton_kernels_on_hardware(operation):
     def run_op(operands):
         if operation == "query":
-            return _launch_query_projection(
-                *operands, 1e-5, 128**-0.5, head_dim=128, qk_quantization=granularity
-            )
+            return _launch_query_projection(*operands, 1e-5, 128**-0.5, head_dim=128)
         if operation == "key":
             return torch.ops.piper_kernels.convrot_int8_piper_project_key.default(
-                *operands, 1e-5, head_dim=128, qk_quantization=granularity
+                *operands, 1e-5, head_dim=128
             )
         return torch.ops.piper_kernels.convrot_int8_piper_project_value.default(
             *operands[:4], head_dim=128, is_causal=False
@@ -369,7 +356,7 @@ def _assert_matches(operation, actual, expected):
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not _NVIDIA_DENSE_PROJECTION, reason="requires NVIDIA SM89 or exact SM120")
-@pytest.mark.parametrize(("operation", "granularity"), _OPERATION_GRANULARITIES)
+@pytest.mark.parametrize("operation", _OPERATIONS)
 @pytest.mark.parametrize(
     "case",
     [
@@ -381,7 +368,7 @@ def _assert_matches(operation, actual, expected):
         {"batch": 1, "sequence": 200, "rotary_dim": 32, "affine": False, "window": (0, 77)},
     ],
 )
-def test_gluon_projections_match_the_triton_launchers(operation, granularity, case):
+def test_gluon_projections_match_the_triton_launchers(operation, case):
     torch.manual_seed(1113)
     batch, sequence = case["batch"], case["sequence"]
     operands = _operands(
@@ -399,7 +386,7 @@ def test_gluon_projections_match_the_triton_launchers(operation, granularity, ca
         "causal": case.get("causal", False),
     }
     rows = case["window"][1] if operation == "query" else sequence
-    allocation = {"rows": rows, "batch": batch, "granularity": granularity}
+    allocation = {"rows": rows, "batch": batch}
     expected = _outputs(operation, "cuda", **allocation)
     actual = _outputs(operation, "cuda", **allocation)
     base_plan = _nv_plan_for(
@@ -426,9 +413,9 @@ def test_gluon_projections_match_the_triton_launchers(operation, granularity, ca
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not exact_sm120_available(), reason="requires exact NVIDIA SM120")
-@pytest.mark.parametrize(("operation", "granularity"), _OPERATION_GRANULARITIES)
+@pytest.mark.parametrize("operation", _OPERATIONS)
 @pytest.mark.parametrize("input_features", [64, 128, 192, 320, 4096, 5376])
-def test_sm120_tma_projections_match_async_copy(operation, granularity, input_features):
+def test_sm120_tma_projections_match_async_copy(operation, input_features):
     torch.manual_seed(1913 + input_features)
     batch, sequence, heads = 2, 193, 3
     operands = _operands(
@@ -436,7 +423,7 @@ def test_sm120_tma_projections_match_async_copy(operation, granularity, input_fe
     )
     window = (64, 129)
     rows = window[1] if operation == "query" else sequence
-    allocation = {"rows": rows, "batch": batch, "heads": heads, "granularity": granularity}
+    allocation = {"rows": rows, "batch": batch, "heads": heads}
     plan = _nv_plan_for(operands[0], operands[2], operation=operation, head_dim=128, rotary_dim=96)
     assert plan.kernel == "gluon_tma"
     actual = _outputs(operation, "cuda", **allocation)

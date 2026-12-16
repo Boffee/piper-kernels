@@ -10,6 +10,7 @@ from dataclasses import dataclass
 
 import torch
 import triton
+from torch._subclasses.fake_tensor import is_fake
 
 from piper_kernels._triton import amd_compiler_workarounds
 from piper_kernels._triton.runtime import device_context
@@ -133,7 +134,6 @@ def prepare_value(
         value,
         storage_key_length=storage_length,
         scale_storage_length=storage_length,
-        pack_wmma=True,
         value_launcher=launch_prepare_value_k1024,
     )
 
@@ -153,8 +153,8 @@ def prepare_context(
     with device_context(key.device):
         key_int8, key_scale, key_center = prepare_chunk_centered_key(
             key,
-            grouped=True,
             storage_key_length=key_storage,
+            scale_storage_length=key_storage,
             key_launcher=launch_prepare_key_k1024,
         )
         packed_value, multiplier, value_mean = prepare_value(
@@ -191,6 +191,7 @@ def prepare_query(
         query,
         scale,
         storage_sequence_length=query_storage,
+        per_token=True,
     )
     return PreparedQueryOperands(
         data=query_int8,
@@ -251,9 +252,16 @@ def _launch_window_into(
         peel_boundary = (
             context.peel_boundary
             if context.peel_boundary is not None
-            else (head_dim == 128 and window_mode != "windowed")
+            else (head_dim >= 128 and window_mode != "windowed")
         )
         wgp_mode = context.wgp_mode
+    aligned_output = (
+        output.stride(3) == 1
+        and (output.shape[0] == 1 or output.stride(0) % 8 == 0)
+        and (output.shape[1] == 1 or output.stride(1) % 8 == 0)
+        and output.stride(2) % 8 == 0
+        and (is_fake(output) or output.data_ptr() % 16 == 0)
+    )
     with device_context(query.data.device):
         piper_attention_amd_kernel[(triton.cdiv(rows, BLOCK_N), heads, batch)](
             query.data,
@@ -292,6 +300,7 @@ def _launch_window_into(
             stride_s=0 if sinks is None else sinks.stride(0),
             has_sink=sinks is not None,
             peel_boundary=peel_boundary,
+            aligned_output=aligned_output,
             num_warps=4,
             num_stages=1,
             llvm_fn_attrs=build_llvm_fn_attrs(wgp_mode=wgp_mode),

@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from functools import partial
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from piper_kernels._triton.targets import AcceleratorTarget
 
 from ..contracts import (
+    NvidiaKernelVariant,
     PiperAttentionExecutionPlan,
     PiperAttentionInputs,
     PiperAttentionPlan,
@@ -53,8 +54,9 @@ class NvidiaBackend:
         ctas_per_sm = arch.attention.output_ctas_per_sm if inputs.window_mode == "none" else 0
         return PiperAttentionExecutionPlan(
             block_m=cfg.block_m,
+            kernel=cast(NvidiaKernelVariant, cfg.kernel),
+            num_stages=cfg.num_stages,
             max_registers=cfg.max_registers,
-            fuse_query_quantization=cfg.fuse_query_quantization,
             output_ctas_per_sm=ctas_per_sm,
         )
 
@@ -69,7 +71,7 @@ class NvidiaBackend:
         return PiperAttentionPlan(
             accel_backend="cuda",
             block_m=execution_plan.block_m,
-            qk_granularity="per_thread",
+            qk_granularity="per_token",
             supports_quantized_query=arch.attention.supports_quantized_query,
             execution_plan=execution_plan,
             output_ctas_per_sm=execution_plan.output_ctas_per_sm,
@@ -81,7 +83,7 @@ class NvidiaBackend:
         target: AcceleratorTarget,
         context: PreparedContextOperands,
     ) -> PreparedContextOperands:
-        """Install the mixed-sign MMA hook and attach the NVIDIA plan to pre-quantized K/V."""
+        """Attach the NVIDIA plan to pre-quantized K/V context operands."""
         window_mode = "causal" if context.is_causal else "none"
         plan = self.plan_attention(
             target,

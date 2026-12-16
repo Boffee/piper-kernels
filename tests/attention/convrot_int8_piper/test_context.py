@@ -19,7 +19,7 @@ from piper_kernels.attention._projected.convrot.int8_piper.reference import (
     unpack_amd_value_codes,
 )
 
-from .test_query import _NATIVE, _operands, _qk_quantization
+from .test_query import _NATIVE, _operands
 
 _ = ops
 
@@ -36,17 +36,15 @@ def _key_reference(operands, bias, head_dim):
 @pytest.mark.parametrize("head_dim", [64, 128])
 @pytest.mark.parametrize("sequence", [1, 65, 193, 1025])
 @pytest.mark.parametrize("affine", [False, True])
-@pytest.mark.parametrize("granularity", ["per_warp", "per_thread"])
-def test_key_uses_chunked_post_transform_mean(head_dim, sequence, affine, granularity):
+def test_key_uses_chunked_post_transform_mean(head_dim, sequence, affine):
     operands = _operands("cuda", sequence=sequence, head_dim=head_dim, affine=affine)
     bias = torch.randn(3 * head_dim, device="cuda")
     actual, scales, centers = torch.ops.piper_kernels.convrot_int8_piper_project_key.default(
-        *operands, 1e-6, bias, head_dim=head_dim, qk_quantization=granularity
+        *operands, 1e-6, bias, head_dim=head_dim
     )
     reference = _key_reference(operands, bias, head_dim).bfloat16()
     expected, expected_scale, expected_center = dispatch.prepare_chunk_centered_key(
         reference,
-        grouped=granularity == "per_warp",
         storage_key_length=actual.shape[2],
     )
     assert (actual.int() - expected.int()).abs().max() <= 1
@@ -54,7 +52,7 @@ def test_key_uses_chunked_post_transform_mean(head_dim, sequence, affine, granul
         scales[:, :, : expected_scale.shape[2]],
         expected_scale,
         atol=2e-7,
-        rtol=1e-3 if granularity == "per_thread" else 3e-5,
+        rtol=1e-3,
     )
     torch.testing.assert_close(centers, expected_center, atol=2e-4, rtol=1e-3)
     assert torch.count_nonzero(actual[:, :, sequence:]) == 0
@@ -68,15 +66,18 @@ def test_key_storage_preserves_values_above_fp16_range():
     reference = _key_reference(operands, None, 64).bfloat16()
     assert reference.abs().max() > torch.finfo(torch.float16).max
     actual, scales, centers = torch.ops.piper_kernels.convrot_int8_piper_project_key.default(
-        *operands, 1e-6, head_dim=64, qk_quantization="per_warp"
+        *operands, 1e-6, head_dim=64
     )
     expected, expected_scales, expected_centers = dispatch.prepare_chunk_centered_key(
-        reference, grouped=True, storage_key_length=actual.shape[2]
+        reference,
+        storage_key_length=actual.shape[2],
+        scale_storage_length=actual.shape[2],
     )
     assert torch.isfinite(scales).all()
     assert torch.isfinite(centers).all()
     assert (actual.short() - expected.short()).abs().max() <= 1
-    torch.testing.assert_close(scales, expected_scales, atol=2e-7, rtol=3e-5)
+    # Per-token scales expose individual BF16 matmul/RoPE 1-ULP differences across all 768 tokens.
+    torch.testing.assert_close(scales, expected_scales, atol=2e-7, rtol=1e-4)
     torch.testing.assert_close(centers, expected_centers, atol=1e-2, rtol=1e-3)
 
 
@@ -94,31 +95,34 @@ def test_value_uses_per_token_scales_and_correct_centering(head_dim, sequence, c
         head_dim=head_dim,
         is_causal=causal,
     )
-    expected_codes_bhds, expected_multipliers, expected_means = reference_project_value(
+    assert codes.ndim == 5
+    expected_codes_5d, expected_multipliers, expected_means = reference_project_value(
         *operands[:4], head_dim=head_dim, bias=bias, packed_amd=False
     )
-    expected_codes = expected_codes_bhds.transpose(2, 3)[:, :, :sequence]
+    batch = operands[0].shape[0]
+    expected_codes = expected_codes_5d.permute(0, 1, 2, 4, 3).reshape(batch, 3, -1, head_dim)[
+        :, :, :sequence
+    ]
     torch.testing.assert_close(mean, expected_means, atol=3e-5, rtol=3e-5)
-    if torch.version.hip is not None:
-        codes = unpack_amd_value_codes(codes, 3, head_dim).transpose(2, 3)
-    scales = expected_multipliers[:, :, :sequence] / 255.0
-    decoded_actual = (
-        codes[:, :, :, :sequence].transpose(2, 3).float()
-        * (multipliers[:, :, :sequence] / 255)[..., None]
+    unpacked_all = (
+        unpack_amd_value_codes(codes, 3, head_dim)
+        if torch.version.hip is not None
+        else codes.permute(0, 1, 2, 4, 3).reshape(batch, 3, -1, head_dim)
     )
+    unpacked = unpacked_all[:, :, :sequence]
+    scales = expected_multipliers[:, :, :sequence] / 255.0
+    decoded_actual = unpacked.float() * (multipliers[:, :, :sequence] / 255)[..., None]
     decoded_expected = expected_codes.float() * scales[..., None]
     assert ((decoded_actual - decoded_expected).abs() <= scales[..., None] * 1.02 + 2e-5).all()
     if sequence > 1 and sequence % 1024 != 1:
-        assert (
-            codes[:, :, :, :sequence].transpose(2, 3).int() - expected_codes.int()
-        ).abs().max() <= 1
+        assert (unpacked.int() - expected_codes.int()).abs().max() <= 1
     torch.testing.assert_close(
         multipliers[:, :, :sequence],
         expected_multipliers[:, :, :sequence],
         atol=2e-5,
         rtol=3e-5,
     )
-    assert torch.count_nonzero(codes[:, :, :, sequence:]) == 0
+    assert torch.count_nonzero(unpacked_all[:, :, sequence:]) == 0
 
 
 @pytest.mark.gpu
@@ -156,11 +160,10 @@ def test_padded_quantized_boundary_matches_native_dense(head_dim, causal, dtype,
     target = AcceleratorTarget.from_device(q.device)
     if not dispatch.supports_quantized_query(target):
         pytest.skip("requires native quantized-Q Piper")
-    grouped = dispatch.select_qk_quantization(target) == "per_warp"
     plan = dispatch.select_execution_plan(target, head_dim=head_dim, is_causal=causal)
     context = nvidia.prepare_context(k, v, is_causal=causal, execution_plan=plan)
     qdata, qs = quantization.prepare_query(
-        q, head_dim**-0.5, grouped=grouped, storage_query_length=(sequence + 63) // 64 * 64
+        q, head_dim**-0.5, granularity="per_token", storage_query_length=(sequence + 63) // 64 * 64
     )
     quantized_context = dispatch.prepare_quantized_context(
         context.key,
@@ -188,7 +191,7 @@ def test_context_fake_paths_do_not_probe_hardware(monkeypatch, batch):
         operands[0] = torch.empty((batch, 65, 272), device="cuda:0", dtype=torch.int8)
         operands[1] = torch.empty((batch, 65), device="cuda:0")
         k, ks, kc = torch.ops.piper_kernels.convrot_int8_piper_project_key.default(
-            *operands, 1e-6, head_dim=64, qk_quantization="per_warp"
+            *operands, 1e-6, head_dim=64
         )
         v, mult, mean = torch.ops.piper_kernels.convrot_int8_piper_project_value.default(
             *operands[:4], head_dim=64, is_causal=True
@@ -215,7 +218,7 @@ def test_zero_projection_retains_usable_scales_and_opcheck(causal):
     operands = _operands("cuda", sequence=65)
     operands[0].zero_()
     k, ks, kc = torch.ops.piper_kernels.convrot_int8_piper_project_key.default(
-        *operands, 1e-6, head_dim=64, qk_quantization="per_warp"
+        *operands, 1e-6, head_dim=64
     )
     v, mult, mean = torch.ops.piper_kernels.convrot_int8_piper_project_value.default(
         *operands[:4], head_dim=64, is_causal=causal
@@ -229,7 +232,7 @@ def test_zero_projection_retains_usable_scales_and_opcheck(causal):
     torch.library.opcheck(
         torch.ops.piper_kernels.convrot_int8_piper_project_key.default,
         (*operands, 1e-6),
-        kwargs={"head_dim": 64, "qk_quantization": "per_warp"},
+        kwargs={"head_dim": 64},
     )
     torch.library.opcheck(
         torch.ops.piper_kernels.convrot_int8_piper_project_value.default,
@@ -240,22 +243,18 @@ def test_zero_projection_retains_usable_scales_and_opcheck(causal):
 
 @pytest.mark.gpu
 @_NATIVE
-@pytest.mark.parametrize("granularity", ["per_warp", "per_thread"])
 @pytest.mark.parametrize("head_dim", [64, 128])
-def test_key_chunk_does_not_depend_on_future_chunks(granularity, head_dim):
+def test_key_chunk_does_not_depend_on_future_chunks(head_dim):
     operands = _operands("cuda", sequence=1057, head_dim=head_dim)
     first = torch.ops.piper_kernels.convrot_int8_piper_project_key.default(
-        *operands, 1e-6, head_dim=head_dim, qk_quantization=granularity
+        *operands, 1e-6, head_dim=head_dim
     )
     operands[0][:, 1024:].zero_()
     second = torch.ops.piper_kernels.convrot_int8_piper_project_key.default(
-        *operands, 1e-6, head_dim=head_dim, qk_quantization=granularity
+        *operands, 1e-6, head_dim=head_dim
     )
-    scale_count = 16 if granularity == "per_warp" else 1024
     torch.testing.assert_close(first[0][:, :, :1024], second[0][:, :, :1024], atol=0, rtol=0)
-    torch.testing.assert_close(
-        first[1][:, :, :scale_count], second[1][:, :, :scale_count], atol=0, rtol=0
-    )
+    torch.testing.assert_close(first[1][:, :, :1024], second[1][:, :, :1024], atol=0, rtol=0)
     torch.testing.assert_close(first[2][:, :, :1], second[2][:, :, :1], atol=0, rtol=0)
 
 
@@ -289,17 +288,12 @@ def test_value_bounds_large_constant_chunk_scale(input_features, constant_value)
         (8, 9),
         (12, 0),
     ):
-        granularity = _qk_quantization(v.device)
         q = torch.zeros((1, 2, 1088, 128), device="cuda", dtype=torch.bfloat16)
         qdata, qs = quantization.prepare_query(
-            q, 128**-0.5, grouped=granularity == "per_warp", storage_query_length=1088
+            q, 128**-0.5, granularity="per_token", storage_query_length=1088
         )
         k_int8 = torch.zeros((1, 2, 1088, 128), device="cuda", dtype=torch.int8)
-        k_scales = torch.ones(
-            (1, 2, 1088 // 64 if granularity == "per_warp" else 1088),
-            device="cuda",
-            dtype=torch.float32,
-        )
+        k_scales = torch.ones((1, 2, 1088), device="cuda", dtype=torch.float32)
         k_center = torch.zeros((1, 2, 2, 128), device="cuda", dtype=torch.float32)
         quantized_context = dispatch.prepare_quantized_context(
             k_int8,
@@ -338,11 +332,11 @@ def _inputs(*, batch=2, device="cpu"):
 
 def _native_inputs(*, batch=2, device="cpu"):
     q = torch.empty(batch, 4, 128, 64, device=device, dtype=torch.int8)
-    qs = torch.empty(batch, 4, 4, device=device)
+    qs = torch.empty(batch, 4, 128, device=device)
     k = torch.empty(batch, 2, 128, 64, device=device, dtype=torch.int8)
-    ks = torch.empty(batch, 2, 2, device=device)
+    ks = torch.empty(batch, 2, 128, device=device)
     kc = torch.empty(batch, 2, 1, 64, device=device)
-    v = torch.empty(batch, 2, 64, 128, device=device, dtype=torch.int8)
+    v = torch.empty(batch, 2, 2, 64, 64, device=device, dtype=torch.int8)
     mult, mean = (
         torch.empty(batch, 2, 128, device=device),
         torch.empty(batch, 2, 1, 64, device=device),
@@ -435,7 +429,7 @@ def test_quantized_context_rejects_bad_metadata_without_tensor_operations(invali
     elif invalid == "key_center_shape":
         operands[4] = torch.empty(2, 2, 2, 64)
     elif invalid == "value_shape":
-        operands[5] = operands[5].transpose(2, 3).contiguous()
+        operands[5] = torch.empty(2, 2, 64, 128, dtype=torch.int8)
     elif invalid == "mult_dtype":
         operands[6] = operands[6].half()
     elif invalid == "mean_shape":
@@ -478,20 +472,19 @@ def test_fake_outputs_only_and_empty_execution_skips_target(monkeypatch, batch):
         cos = torch.empty(65, 48, device="cuda:0")
         norm = torch.empty(64, device="cuda:0", requires_grad=True)
         with torch.no_grad(), _OutputOnly():
-            prepared_key = ops._project_key_op_fake(
-                *operands, norm, cos, cos, 1e-5, head_dim=64, qk_quantization="per_warp"
-            )
+            prepared_key = ops._project_key_op_fake(*operands, norm, cos, cos, 1e-5, head_dim=64)
             prepared_value = ops._project_value_op_fake(*operands, head_dim=64, is_causal=False)
             assert prepared_key[0].shape == (batch, 2, 128, 64)
+            assert prepared_key[1].shape == (batch, 2, 128)
             assert prepared_key[2].shape == (batch, 2, 1, 64)
-            assert prepared_value[0].shape == (batch, 2, 64, 128)
+            assert prepared_value[0].shape == (batch, 2, 2, 64, 64)
             assert prepared_value[2].shape == (batch, 2, 1, 64)
         if batch == 0:
             with torch.no_grad():
                 assert (
-                    ops.project_key_op._init_fn(
-                        *operands, norm, cos, cos, 1e-5, head_dim=64, qk_quantization="per_warp"
-                    )[0].numel()
+                    ops.project_key_op._init_fn(*operands, norm, cos, cos, 1e-5, head_dim=64)[
+                        0
+                    ].numel()
                     == 0
                 )
                 assert (

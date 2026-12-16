@@ -106,6 +106,7 @@ max-complexity = 20
 "src/piper_kernels/**/kernels.py" = ["ANN", "PLR0912", "PLR0913", "PLR0915", "PLR0917"]
 "src/piper_kernels/attention/_kernels/piper/_amd/_wmma.py" = ["ANN", "PLR0912", "PLR0913", "PLR0915", "PLR0917"]
 "src/piper_kernels/attention/_kernels/piper/_amd/fragments.py" = ["ANN", "PLR0912", "PLR0913", "PLR0915", "PLR0917"]
+"src/piper_kernels/attention/_kernels/piper/_amd/isa.py" = ["ANN", "PLR0912", "PLR0913", "PLR0915", "PLR0917"]
 "src/piper_kernels/attention/_kernels/piper/_amd/quantization.py" = ["ANN", "PLR0912", "PLR0913", "PLR0915", "PLR0917"]
 "src/piper_kernels/attention/_kernels/piper/_nvidia/*.py" = ["ANN", "PLR0912", "PLR0913", "PLR0915", "PLR0917"]
 "src/piper_kernels/attention/_projected/convrot/_tiles.py" = ["ANN", "PLR0912", "PLR0913", "PLR0915", "PLR0917"]

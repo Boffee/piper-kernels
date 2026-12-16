@@ -66,10 +66,19 @@ def test_piper_attention_spill_probes_wire_targets_and_lse_variants(
 
     h_nv = nv_stages.ATTENTION.prepare(torch.device("cpu"), AcceleratorTarget("cuda", "sm120"))
     assert h_nv.spills is not None
-    nv_cfg = nv_stages.nv_tuning.NvidiaAttentionConfig(
-        block_m=64, max_registers=232, fuse_query_quantization=False
+    nv_sync_cfg = nv_stages.nv_tuning.NvidiaAttentionConfig(
+        block_m=64, kernel="sync", num_stages=2, max_registers=232
     )
-    assert h_nv.spills((128, "causal", False), nv_cfg) == 0
+    assert h_nv.spills((128, "causal", False), nv_sync_cfg) == 0
+    assert probed[-1] == ("None", False, 2)
+    assert len(launched_args) == 2
+    assert {has_lse for _, has_lse in launched_args} == {False, True}
+
+    launched_args.clear()
+    nv_ws_cfg = nv_stages.nv_tuning.NvidiaAttentionConfig(
+        block_m=128, kernel="ws", num_stages=2, max_registers=None
+    )
+    assert h_nv.spills((256, "causal", False), nv_ws_cfg) == 0
     assert probed[-1] == ("None", False, 2)
     assert len(launched_args) == 2
     assert {has_lse for _, has_lse in launched_args} == {False, True}
@@ -110,12 +119,28 @@ def test_live_rdna4_autotune_smoke_spills_and_reference_parity() -> None:
     h_attn = amd_stages.ATTENTION.prepare(dev, target)
     assert h_attn.spills is not None
     assert h_attn.check is not None
-    prod_cfg = amd_stages.amd_tuning.AmdAttentionConfig(peel_boundary=True, wgp_mode=True)
-    alt_cfg = amd_stages.amd_tuning.AmdAttentionConfig(peel_boundary=False, wgp_mode=True)
+    prod_cfg = amd_stages.amd_tuning.AmdAttentionConfig(peel_boundary=True, wgp_mode=False)
+    alt_cfg = amd_stages.amd_tuning.AmdAttentionConfig(peel_boundary=False, wgp_mode=False)
     assert h_attn.spills((128, "causal"), prod_cfg) == 0
-    assert h_attn.spills((128, "causal"), alt_cfg) == 0
-    runners = h_attn.runners((128, "causal"))
+    assert h_attn.spills((256, "causal"), alt_cfg) == 0
+    runners = h_attn.runners((256, "causal"))
     assert isinstance(runners, list)
     prod_out = runners[0](prod_cfg).clone()
     alt_out = runners[0](alt_cfg).clone()
     assert h_attn.check(prod_out, alt_out)
+
+
+def test_piper_attention_autotune_space_describes_sm89_sm120_and_rdna4() -> None:
+    """Verify Model C space expansion covers SM120 WS, SM89 sync-only, and RDNA4."""
+    sm120_desc = engine.describe_stage_space(
+        nv_stages.ATTENTION, AcceleratorTarget("cuda", "sm120")
+    )
+    sm89_desc = engine.describe_stage_space(nv_stages.ATTENTION, AcceleratorTarget("cuda", "sm89"))
+    rdna4_desc = engine.describe_stage_space(
+        amd_stages.ATTENTION, AcceleratorTarget("hip", "gfx1201")
+    )
+    assert "NvidiaAttentionConfig[ws] (active on 18/18 shapes)" in sm120_desc
+    assert "Production coverage: 18/18 shapes inside declared space" in sm120_desc
+    assert "NvidiaAttentionConfig[ws] (active on 0/18 shapes)" in sm89_desc
+    assert "Production coverage: 18/18 shapes inside declared space" in sm89_desc
+    assert "Production coverage: 9/9 shapes inside declared space" in rdna4_desc

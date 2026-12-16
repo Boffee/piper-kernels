@@ -14,7 +14,6 @@ from triton.compiler import ASTSource
 from triton.experimental.gluon._runtime import GluonASTSource
 
 from piper_kernels._triton.runtime import device_context
-from piper_kernels.attention._kernels.qk_quantization.int8.sage.reference import count_key_scales
 
 from .contracts import KeyPrepOperands, ValuePrepOperands
 from .kernels import (
@@ -56,8 +55,8 @@ def validate_compile_args(dtype: torch.dtype, head_dim: int) -> str:
     """Validate offline compile dtype/head_dim and return the Triton pointer dtype stem."""
     if dtype not in (torch.float16, torch.bfloat16):
         raise ValueError(f"dtype must be float16 or bfloat16, got {dtype}")
-    if head_dim not in (64, 128):
-        raise ValueError(f"head_dim must be 64 or 128, got {head_dim}")
+    if head_dim not in (64, 128, 256):
+        raise ValueError(f"head_dim must be 64, 128, or 256, got {head_dim}")
     return "bf16" if dtype is torch.bfloat16 else "fp16"
 
 
@@ -80,12 +79,14 @@ def build_kernel_source(
     return ASTSource(jit_fn, sig, constexprs=constants, attrs=resolved_attrs)
 
 
-def launch_quantize_key_k1024(operands: KeyPrepOperands, *, grouped: bool) -> None:
-    """Launch the shared Triton K1024 key centering and quantization kernel."""
+def launch_quantize_key_k1024(operands: KeyPrepOperands) -> None:
+    """Launch the shared Triton K1024 key centering and per-token quantization kernel."""
     batch, heads, key_length, head_dim = operands.key.shape
     chunk_count = int(triton.cdiv(key_length, CENTER_CHUNK))
     if batch == 0 or heads == 0 or chunk_count == 0:
         return
+    tile_rows = 32 if head_dim >= 128 else BLOCK_N
+    num_warps = 8 if head_dim == 256 else 4
     with device_context(operands.key.device):
         piper_quantize_key_k1024_kernel[(chunk_count, heads, batch)](
             operands.key,
@@ -96,19 +97,21 @@ def launch_quantize_key_k1024(operands: KeyPrepOperands, *, grouped: bool) -> No
             operands.storage_key_length,
             operands.key_scale.shape[2],
             *operands.key_strides,
-            grouped_qk=grouped,
             head_dim=head_dim,
-            num_warps=4,
+            tile_rows=tile_rows,
+            num_warps=num_warps,
         )
 
 
 def launch_quantize_value_k1024(operands: ValuePrepOperands) -> None:
-    """Launch the shared Triton V1024 value centering and quantization kernel."""
+    """Launch the shared Triton V1024 value centering and 5-D tile-packing kernel."""
     batch, heads, key_length, head_dim = operands.value.shape
     chunk_count = int(triton.cdiv(key_length, CENTER_CHUNK))
     if batch == 0 or heads == 0 or chunk_count == 0:
         return
-    storage_key_length = operands.value_int8.shape[3]
+    storage_key_length = operands.value_int8.shape[2] * BLOCK_N
+    tile_rows = 32 if head_dim >= 128 else BLOCK_N
+    num_warps = 8 if head_dim == 256 else 4
     with device_context(operands.value.device):
         piper_quantize_value_k1024_kernel[(chunk_count, heads, batch)](
             operands.value,
@@ -118,19 +121,16 @@ def launch_quantize_value_k1024(operands: ValuePrepOperands) -> None:
             key_length,
             storage_key_length,
             operands.meta_storage_length,
-            *operands.value_strides[:5],
-            operands.value_int8.stride(2),
-            operands.value_int8.stride(3),
-            *operands.value_strides[5:],
+            *operands.value_strides,
             head_dim=head_dim,
-            num_warps=4,
+            tile_rows=tile_rows,
+            num_warps=num_warps,
         )
 
 
 def prepare_chunk_centered_key(
     key: torch.Tensor,
     *,
-    grouped: bool,
     storage_key_length: int,
     scale_storage_length: int | None = None,
     out: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
@@ -139,17 +139,13 @@ def prepare_chunk_centered_key(
     """Allocate K1024-centered key buffers, pack strides, and launch preparation once."""
     batch, heads, key_length, head_dim = key.shape
     chunk_count = int(triton.cdiv(key_length, CENTER_CHUNK))
-    granularity = "per_warp" if grouped else "per_thread"
     key_shape = (batch, heads, storage_key_length, head_dim)
     scale_length = key_length if scale_storage_length is None else scale_storage_length
-    scale_count = (
-        count_key_scales(scale_length, granularity)
-        if not grouped
-        else int(triton.cdiv(scale_length, BLOCK_N))
-    )
     if out is None:
         key_int8 = torch.empty(key_shape, device=key.device, dtype=torch.int8)
-        key_scale = torch.empty((batch, heads, scale_count), device=key.device, dtype=torch.float32)
+        key_scale = torch.empty(
+            (batch, heads, scale_length), device=key.device, dtype=torch.float32
+        )
         key_center = torch.empty(
             (batch, heads, chunk_count, head_dim), device=key.device, dtype=torch.float32
         )
@@ -181,7 +177,7 @@ def prepare_chunk_centered_key(
     if key_launcher is not None:
         key_launcher(operands)
     else:
-        launch_quantize_key_k1024(operands, grouped=grouped)
+        launch_quantize_key_k1024(operands)
     return key_int8, key_scale, key_center
 
 
@@ -190,18 +186,13 @@ def prepare_chunk_centered_value(
     *,
     storage_key_length: int,
     scale_storage_length: int | None = None,
-    pack_wmma: bool = False,
     value_launcher: Callable[[ValuePrepOperands], None] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Allocate V1024-centered value buffers, pack strides, and launch preparation once."""
+    """Allocate 5-D tile-packed V1024 value buffers, pack strides, and launch preparation once."""
     batch, heads, key_length, head_dim = value.shape
     chunk_count = int(triton.cdiv(key_length, CENTER_CHUNK))
     meta_length = key_length if scale_storage_length is None else scale_storage_length
-    value_shape = (
-        (batch, heads, storage_key_length // BLOCK_N, head_dim, BLOCK_N)
-        if pack_wmma
-        else (batch, heads, head_dim, storage_key_length)
-    )
+    value_shape = (batch, heads, storage_key_length // BLOCK_N, head_dim, BLOCK_N)
     value_int8 = torch.empty(value_shape, device=value.device, dtype=torch.int8)
     value_scale_multiplier = torch.empty(
         (batch, heads, meta_length), device=value.device, dtype=torch.float32

@@ -10,9 +10,6 @@ import triton
 
 from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
 from piper_kernels._triton.runtime import device_context
-from piper_kernels.attention._kernels.qk_quantization.int8.sage.reference import (
-    resolve_qk_quantization,
-)
 from piper_kernels.attention._piper import dispatch as _piper_dispatch
 
 from .contracts import (
@@ -93,7 +90,6 @@ def launch_triton_query(
     """Emit INT8 Q directly from the shared FP32 Q/K Triton projection."""
     query, query_scale = operands.out
     batch, heads, storage_length, head_dim = query.shape
-    per_thread_scales = resolve_qk_quantization(query_scale, storage_length) == "per_thread"
     sequence_length = operands.input_qdata.shape[1]
     chunk_rows = sequence_length if operands.chunk_rows is None else operands.chunk_rows
     if batch == 0:
@@ -137,7 +133,6 @@ def launch_triton_query(
                 round_rsqrt_to_nearest=execution_plan.round_rsqrt_to_nearest,
                 aligned_projection=aligned_projection,
                 mask_ragged_tail=not aligned_rows,
-                per_thread_scales=per_thread_scales,
                 num_warps=execution_plan.num_warps,
                 num_stages=execution_plan.num_stages,
                 **lds_only_fence_options(execution_plan.lds_only_fences),
@@ -197,7 +192,6 @@ def launch_triton_key(
             )
         _piper_dispatch.prepare_chunk_centered_key(
             stored,
-            grouped=resolve_qk_quantization(key_scale, storage_length) == "per_warp",
             storage_key_length=storage_length,
             out=(key_int8, key_scale, key_center),
         )
@@ -207,9 +201,10 @@ def launch_triton_value(
     operands: DenseValueOperands,
     plan: DenseProjectionPlan,
 ) -> None:
-    """Project directly into dense V1024-centered per-token V via Triton."""
+    """Project directly into 5-D tile-packed V1024-centered per-token V via Triton."""
     value, multiplier, mean = operands.out
-    batch, heads, head_dim, storage = value.shape
+    batch, heads, num_tiles, head_dim, tile_rows = value.shape
+    storage = num_tiles * tile_rows
     if batch == 0:
         return
     sequence = operands.input_qdata.shape[1]

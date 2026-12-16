@@ -153,7 +153,7 @@ def reference_piper_attention(  # noqa: PLR0915
     scale: float,
     is_causal: bool,
     *,
-    qk_quantization: QKQuantizationGranularity = "per_thread",
+    qk_quantization: QKQuantizationGranularity = "per_token",
     window_left: int | None = None,
     window_right: int | None = None,
     sinks: torch.Tensor | None = None,

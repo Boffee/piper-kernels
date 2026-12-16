@@ -30,7 +30,6 @@ class DenseProjectionInputs:
     heads: int
     rotary_dim: int = 0
     operands_aligned: bool = False
-    per_thread_scales: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -164,10 +163,10 @@ class DenseProjectionBackend(Protocol):
 
     All storage is contiguous on one device. Q is local to its aligned global
     input window; K/V cover the complete sequence. Q/K storage is padded to 64
-    rows, with FP32 scales per Q32/K64 group or per row as ``out`` is sized.
-    K also emits FP32 K1024 rotated chunk centers ``[B, H, C, D]``. V uses
-    target-native codes and per-token FP32 multipliers, plus FP32 V1024 chunk
-    means ``[B, H, C, D]``.
+    rows with per-token FP32 scales ``[B, H, storage]``. K also emits FP32 K1024
+    rotated chunk centers ``[B, H, C, D]``. V uses explicit 5-D tile-packed INT8
+    codes ``[B, H, T, D, 64]``, per-token FP32 multipliers ``[B, H, storage]``,
+    and FP32 V1024 chunk means ``[B, H, C, D]``.
     """
 
     def plan_projection(

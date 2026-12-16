@@ -1,8 +1,8 @@
 {
   "sm80": {
     "provenance": {
-      "status": "migrated-from-policy",
-      "notes": "Ampere SM80 dense Piper cp.async Gluon schedule (D64 fused Q with Q128/Q64, D128 maxnreg=232 for 2 CTAs/SM)."
+      "status": "initial-offline",
+      "notes": "Ampere SM80 dense Piper direct-MMA cp.async Gluon schedule for D=64/128/256."
     },
     "attention": {
       "supports_quantized_query": false,
@@ -11,37 +11,38 @@
         {
           "head_dim": 64,
           "window_mode": "causal",
-          "quantized_query": true,
           "cfg": {
             "block_m": 64,
-            "max_registers": null,
-            "fuse_query_quantization": false
+            "kernel": "sync",
+            "num_stages": 2,
+            "max_registers": null
           }
         },
         {
           "head_dim": 64,
-          "quantized_query": true,
           "cfg": {
             "block_m": 128,
-            "max_registers": null,
-            "fuse_query_quantization": false
-          }
-        },
-        {
-          "head_dim": 64,
-          "quantized_query": false,
-          "cfg": {
-            "block_m": 128,
-            "max_registers": null,
-            "fuse_query_quantization": true
+            "kernel": "sync",
+            "num_stages": 2,
+            "max_registers": null
           }
         },
         {
           "head_dim": 128,
           "cfg": {
             "block_m": 64,
-            "max_registers": 232,
-            "fuse_query_quantization": false
+            "kernel": "sync",
+            "num_stages": 2,
+            "max_registers": null
+          }
+        },
+        {
+          "head_dim": 256,
+          "cfg": {
+            "block_m": 64,
+            "kernel": "sync",
+            "num_stages": 2,
+            "max_registers": null
           }
         }
       ]
@@ -58,7 +59,7 @@
   "sm89": {
     "inherits": "sm80",
     "provenance": {
-      "status": "migrated-from-policy",
+      "status": "initial-offline",
       "source": "sm80",
       "notes": "Ada SM89 inherits SM80 dense Piper schedule and enables native quantized-query dense Piper."
     },
@@ -68,8 +69,8 @@
   },
   "sm120": {
     "provenance": {
-      "status": "migrated-from-policy",
-      "notes": "Blackwell SM120 dense Piper cp.async Gluon schedule (uncapped registers, D64 windowed Q64, 2 output CTAs/SM for noncausal)."
+      "status": "initial-offline",
+      "notes": "Blackwell SM120 dense Piper direct-MMA schedule (TMA warp_specialize ring for BM=128, cp.async sync for BM=64; pending live SM120 autotune)."
     },
     "attention": {
       "supports_quantized_query": true,
@@ -78,47 +79,38 @@
         {
           "head_dim": 64,
           "window_mode": "windowed",
-          "quantized_query": false,
           "cfg": {
             "block_m": 64,
-            "max_registers": null,
-            "fuse_query_quantization": true
+            "kernel": "sync",
+            "num_stages": 3,
+            "max_registers": null
           }
         },
         {
           "head_dim": 64,
-          "window_mode": "windowed",
-          "quantized_query": true,
-          "cfg": {
-            "block_m": 64,
-            "max_registers": null,
-            "fuse_query_quantization": false
-          }
-        },
-        {
-          "head_dim": 64,
-          "quantized_query": false,
           "cfg": {
             "block_m": 128,
-            "max_registers": null,
-            "fuse_query_quantization": true
-          }
-        },
-        {
-          "head_dim": 64,
-          "quantized_query": true,
-          "cfg": {
-            "block_m": 128,
-            "max_registers": null,
-            "fuse_query_quantization": false
+            "kernel": "ws",
+            "num_stages": 3,
+            "max_registers": null
           }
         },
         {
           "head_dim": 128,
           "cfg": {
-            "block_m": 64,
-            "max_registers": null,
-            "fuse_query_quantization": false
+            "block_m": 128,
+            "kernel": "ws",
+            "num_stages": 3,
+            "max_registers": null
+          }
+        },
+        {
+          "head_dim": 256,
+          "cfg": {
+            "block_m": 128,
+            "kernel": "ws",
+            "num_stages": 2,
+            "max_registers": null
           }
         }
       ]

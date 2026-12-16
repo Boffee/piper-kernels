@@ -446,3 +446,23 @@ def store_value_codes(
         gl.store(pointers, codes, mask=(tile_offsets < storage_tiles)[:, None, None])
     else:
         gl.store(pointers, codes)
+
+
+@gluon.jit
+def store_tile_packed_value_codes(
+    pointer, codes, rows_in_tile, features, tile_offsets, storage_tiles, mask_rows: gl.constexpr
+):
+    """Store a V tile's INT8 codes into 5-D tile-packed ``[T, D128, 64]`` storage."""
+    pointers = (
+        pointer
+        + (
+            tile_offsets[:, None, None].to(gl.int64) * _GL_HEAD_DIM
+            + features[None, None, :].to(gl.int64)
+        )
+        * 64
+        + rows_in_tile[None, :, None]
+    )
+    if mask_rows:
+        gl.store(pointers, codes, mask=(tile_offsets < storage_tiles)[:, None, None])
+    else:
+        gl.store(pointers, codes)

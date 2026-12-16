@@ -35,7 +35,7 @@ def _store_query_half(
     softmax_scale: gl.constexpr,
     mask_rows: gl.constexpr,
 ):
-    values, _row_valid, block_length = fragments.rope_and_mask_half(
+    values, _row_valid, _block_length = fragments.rope_and_mask_half(
         values,
         cos_ptr,
         sin_ptr,
@@ -49,7 +49,7 @@ def _store_query_half(
         0,
         False,
     )
-    fragments.quantize_and_store_query_half(
+    fragments.quantize_and_store_query_per_token_half(
         values,
         query_base_ptr,
         query_scale_ptr,
@@ -58,10 +58,8 @@ def _store_query_half(
         storage_tiles,
         seq_first_row,
         query_sequence_end,
-        block_length,
         head_dim,
         softmax_scale,
-        False,
         mask_rows,
     )
 
@@ -201,7 +199,7 @@ def int8_piper_project_query_amd_kernel(
     mask_rows: gl.constexpr,
     group_m: gl.constexpr,
 ):
-    """Project a Q window tile and emit INT8 queries and Q32 base-2 scales."""
+    """Project a Q window tile and emit INT8 queries and per-token base-2 scales."""
     half_top, half_bot, batch_head_index, batch_head_stride, storage_tile_top, seq_first_row = (
         fragments.project_dequantized_halves(
             input_ptr,

@@ -1,18 +1,8 @@
 """Workarounds for Triton code generation in Piper's RDNA4 kernels.
 
-Each workaround below applies to a range of Triton releases. The first two are
-Triton 3.9 changes that made dense Piper attention 12-17% slower on RX 9070 XT,
-and sparse Piper attention about 3% slower.
+Each workaround below applies to a range of Triton releases.
 
-1. With LLVM's ``slp-copyable-elements`` enabled in Triton 3.9+, the SLP
-   vectorizer bundles scalar FMAs into vector FMAs. RDNA4 has no packed FP32
-   FMA, so the vectors only add register pressure: dense D128 attention grows
-   from 188 to 208 VGPRs and drops from eight waves to seven. Kernels that
-   read :data:`USE_SCALAR_FMA` issue those FMAs as opaque scalar instructions
-   instead. Remove this once Triton disables that vectorization for AMD again
-   or offers a per-kernel opt-out. Uses: ``_SCALAR_FMA`` and ``scalar_fma`` in
-   the shared RDNA4 fragments, and their dense Piper caller.
-2. triton-lang/triton#10840 adds a scheduling barrier after every memory
+1. triton-lang/triton#10840 adds a scheduling barrier after every memory
    operation in a warp-pipeline stage. That keeps CDNA GEMM prefetches in order,
    but it pins Piper's K/V loads beside their WMMAs, so LLVM can no longer hoist
    or pair them. Kernels that pass :data:`UNPINNED_WARP_PIPELINE_ATTRS` in their
@@ -20,7 +10,7 @@ and sparse Piper attention about 3% slower.
    boundaries remain. Remove this once Triton scopes the barriers or offers an
    opt-out. Uses: :data:`UNPINNED_WARP_PIPELINE_ATTRS` at the dense and sparse
    Piper launches, and the stage hook below.
-3. Triton fences every address space at the workgroup barriers that guard
+2. Triton fences every address space at the workgroup barriers that guard
    shared-memory (LDS) reuse. In RDNA's default WGP mode, LLVM lowers the
    release fence to a wait for all outstanding global loads and the acquire
    fence to an L0 cache invalidate (``global_inv``). A software-pipelined GEMM
@@ -65,9 +55,6 @@ def _applies_to_installed_triton(first: tuple[int, int], fixed: tuple[int, int] 
     """Whether the installed Triton is in ``[first, fixed)``; ``fixed=None`` is unfixed."""
     return first <= _TRITON_VERSION and (fixed is None or fixed > _TRITON_VERSION)
 
-
-USE_SCALAR_FMA = _applies_to_installed_triton(first=(3, 9), fixed=None)
-"""Whether RDNA4 kernels issue FMAs that LLVM must not vectorize as scalar assembly."""
 
 _UNPINNED_WARP_PIPELINE_MARKER = "piper-unpinned-warp-pipeline"
 _PINS_WARP_PIPELINE_MEMORY = _applies_to_installed_triton(first=(3, 9), fixed=None)

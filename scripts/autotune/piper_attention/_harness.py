@@ -160,7 +160,7 @@ def build_attention_harness[
     dev: torch.device,
     target: AcceleratorTarget,
     *,
-    qk_quantization: QKQuantizationGranularity,
+    qk_quantization: QKQuantizationGranularity = "per_token",
     seed_base: int,
     make_runner: Callable[[ShapeT, AttentionFixture, torch.Tensor], Callable[[CfgT], torch.Tensor]],
     make_spill_launcher: Callable[

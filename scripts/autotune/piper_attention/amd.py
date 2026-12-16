@@ -51,7 +51,7 @@ AMD_ATTENTION_SPACE = (
 def build_amd_attention_rules(
     report: StageReport[AmdAttentionShape, amd_tuning.AmdAttentionConfig],
 ) -> tuple[amd_tuning.AmdAttentionRule, ...]:
-    """Compress all 6 ``(head_dim, window_mode)`` winners losslessly."""
+    """Compress all ``(head_dim, window_mode)`` winners losslessly."""
     winners = {res.shape: res.winner for res in report.results}
     rules: list[amd_tuning.AmdAttentionRule] = []
     for head_dim in HEAD_DIM_VALUES:
@@ -126,7 +126,7 @@ def _prepare_amd_attention(
     return build_attention_harness(
         dev,
         target,
-        qk_quantization="per_warp",
+        qk_quantization="per_token",
         seed_base=200,
         make_runner=_make_runner,
         make_spill_launcher=_make_spill_launcher,
@@ -140,7 +140,7 @@ ATTENTION = register_stage(
         backends=("hip",),
         description=(
             "Tune AMD RDNA4 dense Piper Attention (peel_boundary, wgp_mode) rules across "
-            "head_dim 64/128 and all window modes with AMDGPU VGPR+SGPR spill verification."
+            "head_dim 64/128/256 and all window modes with AMDGPU VGPR+SGPR spill verification."
         ),
         tuning=amd_tuning,
         rules_field="attention",

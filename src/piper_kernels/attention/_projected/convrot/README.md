@@ -18,9 +18,9 @@ preparation supports dynamic per-token or supplied static scales.
 Projection, RMSNorm, and RoPE use FP32 arithmetic. K uses BF16 temporary
 storage, then invokes the shared `K1024` encoder
 (`_piper.dispatch.prepare_chunk_centered_key`, which launches
-`_kernels.piper._amd.launch.launch_prepare_key_k1024` on RDNA4 `per_warp`
-Gluon paths) to compute rotated per-chunk K centers `[B, H, C, D]` and quantize
-INT8 K with K64 group or per-key scales.
+`_kernels.piper._amd.launch.launch_prepare_key_k1024` on RDNA4 Gluon paths) to
+compute rotated per-chunk K centers `[B, H, C, D]` and quantize INT8 K with
+per-token FP32 scales.
 Q/V keep FP32 intermediates until quantization. These rounding boundaries differ
 from materializing every operation in FP16/BF16 or retaining full FP32 K storage.
 Transformed K must remain finite in BF16; execution does not scan for violations.
@@ -29,17 +29,16 @@ Both non-causal and causal V project per-1024-token-chunk represented input
 means (`project_value_chunk_means`) before per-token quantization, with zero
 sequence-wide reductions. Prepared storage has these contracts:
 
-- Q: contiguous Q64-padded INT8 storage and FP32 scales incorporating the
-  softmax scale and `log2(e)`.
-- K: K64-padded INT8 storage, FP32 scales, and FP32 K1024 rotated chunk centers.
-- V: K64-padded storage with FP32 per-token multipliers and FP32 V1024
-  chunk means; codes are transposed on NVIDIA and packed WMMA tiles on RDNA4.
+- Q: contiguous Q64-padded INT8 storage and per-token FP32 scales (`[B, H, S_pad]`)
+  incorporating the softmax scale and `log2(e)`.
+- K: K64-padded INT8 storage, per-token FP32 scales (`[B, H, S_pad]`), and FP32
+  K1024 rotated chunk centers.
+- V: explicit 5-D tile-packed `[B, H, S_pad // 64, D, 64]` INT8 storage with FP32
+  per-token multipliers and FP32 V1024 chunk means; the inner 64-token lane is
+  linear on NVIDIA and bit3<->bit4 WMMA-swizzled on RDNA4.
 
-Q/K scales use the granularity the target's attention kernels read: per-thread
-groups stored as one scale per Q row and K key on NVIDIA (SM89/SM120), and Q32
-and K64 group scales on RDNA4. Dispatch selects the granularity for the device;
-the K producer op takes it as `qk_quantization` (`per_warp` or `per_thread`),
-and the attention boundary reads it from the scale shapes.
+Dense Piper uses unified per-token Q/K scales on both NVIDIA (`sm89`/`sm120`/`sm121`)
+and AMD RDNA4 (`gfx1200`/`gfx1201`), eliminating the vendor-specific granularity split.
 
 The surviving dense custom ops are `convrot_int8_piper_project_key`,
 `convrot_int8_piper_project_value`, `convrot_int8_piper_projected_query_attention_output`,
@@ -58,7 +57,7 @@ windows live in [`int8_piper/dispatch.py`](int8_piper/dispatch.py) and dense V10
 projection helpers live in [`int8_piper/_launch.py`](int8_piper/_launch.py) and
 [`int8_piper/kernels.py`](int8_piper/kernels.py).
 Dense K shares `_piper.dispatch.prepare_chunk_centered_key` directly
-(dispatching RDNA4 `per_warp` Gluon launches to
+(dispatching RDNA4 Gluon launches to
 `_kernels.piper._amd.launch.launch_prepare_key_k1024`).
 Dense V's per-token quantization and `V1024` chunk means remain distinct from
 sparse V's `K64` tile scales and `K64` means.
@@ -67,7 +66,7 @@ live in separate NVIDIA/RDNA4 modules. On NVIDIA, D128 projections run Gluon ker
 built from shared [fragments](_nvidia/_fragments.py) using
 `cp.async` copies on SM8x and TMA loads on SM120, with declarative JSON-backed
 [tuning](int8_piper/_nvidia/tuning.py). On AMD RDNA4, aligned
-D64/D128 Q/K/V projections (and Q32-scale Q) run Gluon kernels built from shared
+D64/D128 Q/K/V projections run Gluon kernels built from shared
 4x2 wave32 [fragments](_amd/_fragments.py) and declarative JSON-backed
 [tuning](int8_piper/_amd/tuning.py), falling back to shared Triton
 launchers otherwise. [`int8_piper/dispatch.py`](int8_piper/dispatch.py) provides optional selection

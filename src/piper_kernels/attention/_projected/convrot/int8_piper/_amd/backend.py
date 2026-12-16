@@ -5,9 +5,6 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.attention._kernels.qk_quantization.int8.sage.reference import (
-    resolve_qk_quantization,
-)
 
 from ..._amd import _isa as amd_isa
 from .._launch import launch_triton_key, launch_triton_query, launch_triton_value
@@ -80,9 +77,7 @@ class AmdDenseProjectionBackend:
     ) -> DenseProjectionPlan:
         """Resolve AMD RDNA4 Gluon or shared Triton execution plan for ``(target, inputs)``."""
         arch = self._arch_for(target)
-        gluon_eligible = not (
-            inputs.operation == "query" and inputs.per_thread_scales
-        ) and amd_isa.supports_gluon(
+        gluon_eligible = amd_isa.supports_gluon(
             inputs.operation,
             head_dim=inputs.head_dim,
             input_features=inputs.input_features,
@@ -120,7 +115,6 @@ class AmdDenseProjectionBackend:
         head_dim: int,
         rotary_dim: int,
         storage_sequence_length: int,
-        per_thread_scales: bool,
         target: AcceleratorTarget | None,
         plan: DenseProjectionPlan | None,
     ) -> DenseProjectionPlan:
@@ -151,7 +145,6 @@ class AmdDenseProjectionBackend:
                 heads=heads,
                 rotary_dim=rotary_dim,
                 operands_aligned=aligned,
-                per_thread_scales=per_thread_scales,
             ),
         )
 
@@ -163,10 +156,9 @@ class AmdDenseProjectionBackend:
         plan: DenseProjectionPlan | None = None,
     ) -> None:
         """Project a query window via RDNA4 Gluon when eligible, else shared Triton."""
-        query, query_scale = operands.out
+        query, _query_scale = operands.out
         storage_length = query.shape[2]
         head_dim = query.shape[3]
-        per_thread_scales = resolve_qk_quantization(query_scale, storage_length) == "per_thread"
         resolved = self._resolve_plan(
             operands.input_qdata,
             operands.weight_qdata,
@@ -174,11 +166,10 @@ class AmdDenseProjectionBackend:
             head_dim=head_dim,
             rotary_dim=operands.cos.shape[1],
             storage_sequence_length=storage_length,
-            per_thread_scales=per_thread_scales,
             target=target,
             plan=plan,
         )
-        if resolved.uses_gluon and not per_thread_scales:
+        if resolved.uses_gluon:
             launch_query(operands, _plan_to_launch(resolved))
             return
         launch_triton_query(operands, resolved)
@@ -201,7 +192,6 @@ class AmdDenseProjectionBackend:
             head_dim=head_dim,
             rotary_dim=operands.cos.shape[1],
             storage_sequence_length=storage_length,
-            per_thread_scales=False,
             target=target,
             plan=plan,
         )
@@ -219,8 +209,8 @@ class AmdDenseProjectionBackend:
     ) -> None:
         """Project V1024-centered AMD-WMMA values via RDNA4 Gluon when eligible, else Triton."""
         value, _multiplier, _mean = operands.out
-        head_dim = value.shape[2]
-        storage_length = value.shape[3]
+        head_dim = value.shape[3]
+        storage_length = value.shape[2] * value.shape[4]
         resolved = self._resolve_plan(
             operands.input_qdata,
             operands.weight_qdata,
@@ -228,7 +218,6 @@ class AmdDenseProjectionBackend:
             head_dim=head_dim,
             rotary_dim=0,
             storage_sequence_length=storage_length,
-            per_thread_scales=False,
             target=target,
             plan=plan,
         )

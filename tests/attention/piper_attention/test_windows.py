@@ -39,6 +39,8 @@ def _operands(head_dim, causal, *, architecture="sm120", quantized_query=False):
         is_causal=causal,
         quantized_query=quantized_query,
     )
+    if plan.kernel == "ws" and torch.cuda.get_device_capability()[0] < 12:
+        pytest.skip("SM12x TMA warp-specialized kernel requires SM12x GPU")
     block_m = plan.block_m
     sequence = 2 * block_m + 17
     torch.manual_seed(529)
@@ -78,7 +80,7 @@ def _guarded_output(rows, head_dim, layout):
 
 
 @pytest.mark.parametrize("architecture", ["sm89", "sm120"])
-@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
 @pytest.mark.parametrize("causal", [False, True])
 @pytest.mark.parametrize("quantized_query", [False, True])
 def test_query_windows_and_independent_chunks_match_full_attention(
@@ -138,7 +140,7 @@ def test_query_windows_and_independent_chunks_match_full_attention(
 
 
 @pytest.mark.parametrize("architecture", ["sm89", "sm120"])
-@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
 @pytest.mark.parametrize("causal", [False, True])
 def test_window_graph_replay_uses_live_query_storage(architecture, head_dim, causal):
     query, key, value, plan = _operands(head_dim, causal, architecture=architecture)

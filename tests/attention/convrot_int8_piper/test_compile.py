@@ -61,10 +61,9 @@ _AMD_GLUON_COMPILE_CASES = [
 # hide spills that production widths show, so kernels compile at H3's 5376 features.
 _INPUT_FEATURES = 5376
 
-# Each kernel varies only the constexprs it reads: Q its scale granularity.
+# Each kernel varies its masking and affine/bias flags.
 _COMPILE_VARIANTS = [
-    *(("query", variant) for variant in ("full_tiles", "masked_tail", "per_warp")),
-    ("query", "bias_without_norm"),
+    *(("query", variant) for variant in ("full_tiles", "masked_tail", "bias_without_norm")),
     *(("key", variant) for variant in ("full_tiles", "masked_tail", "bias_without_norm")),
     *(("value", variant) for variant in ("full_tiles", "masked_tail", "bias_without_norm")),
 ]
@@ -80,8 +79,8 @@ _SM120_TMA_COMPILE_CASES = [
         )
         for operation, variant in _COMPILE_VARIANTS
     ),
-    # Non-multiple-of-3-stage K-loop smoke coverage at 4096 without doubling all 10 variants.
-    pytest.param(4096, "query", "per_warp", id="k4096-query-per_warp-smoke"),
+    # Non-multiple-of-3-stage K-loop smoke coverage at 4096 without doubling all variants.
+    pytest.param(4096, "query", "full_tiles", id="k4096-query-full_tiles-smoke"),
     pytest.param(4096, "key", "masked_tail", id="k4096-key-masked_tail-smoke"),
     pytest.param(4096, "value", "bias_without_norm", id="k4096-value-bias_without_norm-smoke"),
 ]
@@ -128,7 +127,6 @@ def test_production_query_launches_compile_for_rdna4(head_dim, affine):
             heads=heads,
             rotary_dim=rotary_dim,
             operands_aligned=False,
-            per_thread_scales=False,
         ),
     )
     assert plan.kernel == "triton"
@@ -162,7 +160,6 @@ def test_production_query_launches_compile_for_rdna4(head_dim, affine):
                 "round_rsqrt_to_nearest": plan.round_rsqrt_to_nearest,
                 "aligned_projection": aligned_projection,
                 "mask_ragged_tail": not aligned_rows,
-                "per_thread_scales": False,
             },
             options=options,
             none_ptrs=none_ptrs,
@@ -277,7 +274,6 @@ def _amd_plan_for(
     head_dim: int,
     rotary_dim: int = 0,
     storage_sequence_length: int | None = None,
-    per_thread_scales: bool = False,
 ):
     aligned = amd_launch.check_operands_aligned(
         q_in,
@@ -296,7 +292,6 @@ def _amd_plan_for(
             heads=w.shape[0] // head_dim,
             rotary_dim=rotary_dim,
             operands_aligned=aligned,
-            per_thread_scales=per_thread_scales,
         ),
     )
 
@@ -317,25 +312,7 @@ def test_amd_dense_policy_and_gluon_eligibility_contracts():
             == "gluon"
         )
         assert (
-            _amd_plan_for(
-                q_in,
-                w_d128,
-                operation="query",
-                head_dim=128,
-                rotary_dim=96,
-                per_thread_scales=True,
-            ).kernel
-            == "triton"
-        )
-        assert (
-            _amd_plan_for(
-                q_in,
-                w_d128,
-                operation="key",
-                head_dim=128,
-                rotary_dim=96,
-                per_thread_scales=True,
-            ).kernel
+            _amd_plan_for(q_in, w_d128, operation="query", head_dim=128, rotary_dim=96).kernel
             == "gluon"
         )
         assert _amd_plan_for(q_in, w_d64_odd, operation="value", head_dim=64).kernel == "triton"
@@ -484,8 +461,6 @@ def _compile_dense_kernel(architecture, operation, variant, *, input_features, u
         "rotary_dim": 96,
         "norm_epsilon": 1e-5,
         "softmax_scale": 128**-0.5,
-        "per_thread_scales": variant != "per_warp",
-        "is_causal": variant == "causal",
         "mask_rows": variant != "full_tiles",
     }
     constants = {name: value for name, value in constants.items() if name in function.arg_names}

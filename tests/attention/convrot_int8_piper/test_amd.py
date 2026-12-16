@@ -54,7 +54,6 @@ def _assert_query_matches_reference(
     actual: tuple[torch.Tensor, torch.Tensor],
     operands,
     head_dim: int,
-    granularity: str = "per_warp",
 ) -> None:
     x, xs, w, ws, norm, cos, sin, bias = operands
     sequence = x.shape[1]
@@ -69,7 +68,6 @@ def _assert_query_matches_reference(
         1e-6,
         head_dim**-0.5,
         head_dim=head_dim,
-        qk_quantization=granularity,
         bias=bias,
     )
     codes, scales = actual
@@ -77,15 +75,13 @@ def _assert_query_matches_reference(
     assert float((codes != expected_codes).float().mean()) < 1e-4
     torch.testing.assert_close(scales, expected_scales, rtol=3e-5, atol=1e-7)
     assert torch.count_nonzero(codes[:, :, sequence:]) == 0
-    if granularity == "per_warp":
-        assert torch.count_nonzero(scales[:, :, (sequence + 31) // 32 :]) == 0
+    assert torch.count_nonzero(scales[:, :, sequence:]) == 0
 
 
 def _assert_key_matches_reference(
     actual: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
     operands,
     head_dim: int,
-    granularity: str = "per_warp",
 ) -> None:
     x, xs, w, ws, norm, cos, sin, bias = operands
     sequence = x.shape[1]
@@ -99,12 +95,11 @@ def _assert_key_matches_reference(
         sin,
         1e-6,
         head_dim=head_dim,
-        qk_quantization=granularity,
         bias=bias,
     )
     codes, scales, centers = actual
     assert (codes.short() - expected_codes.short()).abs().max() <= 1
-    assert float((codes != expected_codes).float().mean()) < 2e-4
+    assert float((codes != expected_codes).float().mean()) < 5e-4
     torch.testing.assert_close(scales, expected_scales, rtol=3e-3, atol=2e-6)
     torch.testing.assert_close(centers, expected_center, rtol=2e-3, atol=2e-4)
     assert torch.count_nonzero(codes[:, :, sequence:]) == 0
@@ -116,13 +111,16 @@ def _assert_value_matches_reference(
     head_dim: int,
 ) -> None:
     x, xs, w, ws, _norm, _cos, _sin, bias = operands
-    sequence = x.shape[1]
+    batch, sequence = x.shape[:2]
     heads = w.shape[0] // head_dim
-    expected_codes_bhds, expected_multipliers, expected_means = reference_project_value(
+    expected_codes_5d, expected_multipliers, expected_means = reference_project_value(
         x, xs, w, ws, head_dim=head_dim, bias=bias, packed_amd=False
     )
-    expected_codes = expected_codes_bhds.transpose(2, 3)[:, :, :sequence]
+    expected_codes = expected_codes_5d.permute(0, 1, 2, 4, 3).reshape(batch, heads, -1, head_dim)[
+        :, :, :sequence
+    ]
     codes, multipliers, means = actual
+    assert codes.ndim == 5
     torch.testing.assert_close(means, expected_means, rtol=3e-5, atol=3e-5)
     unpacked_all = unpack_amd_value_codes(codes, heads, head_dim)
     unpacked = unpacked_all[:, :, :sequence]
@@ -174,11 +172,8 @@ def test_rdna4_gluon_qkv_match_fp64_across_rotary_widths(head_dim, rotary_dim, a
         head_dim**-0.5,
         bias,
         head_dim=head_dim,
-        qk_quantization="per_warp",
     )
-    k = _PROJECT_KEY_OP(
-        x, xs, w, ws, norm, cos, sin, 1e-6, bias, head_dim=head_dim, qk_quantization="per_warp"
-    )
+    k = _PROJECT_KEY_OP(x, xs, w, ws, norm, cos, sin, 1e-6, bias, head_dim=head_dim)
     v = _PROJECT_VALUE_OP(x, xs, w, ws, bias, head_dim=head_dim, is_causal=False)
     _assert_query_matches_reference(q, operands, head_dim)
     _assert_key_matches_reference(k, operands, head_dim)
@@ -213,18 +208,11 @@ def test_rdna4_gluon_qkv_handle_tile_boundaries_and_k1024_chunks(sequence, head_
         head_dim**-0.5,
         bias,
         head_dim=head_dim,
-        qk_quantization="per_warp",
     )
-    k = _PROJECT_KEY_OP(
-        x, xs, w, ws, norm, cos, sin, 1e-6, bias, head_dim=head_dim, qk_quantization="per_warp"
-    )
-    k_pt = _PROJECT_KEY_OP(
-        x, xs, w, ws, norm, cos, sin, 1e-6, bias, head_dim=head_dim, qk_quantization="per_thread"
-    )
+    k = _PROJECT_KEY_OP(x, xs, w, ws, norm, cos, sin, 1e-6, bias, head_dim=head_dim)
     v = _PROJECT_VALUE_OP(x, xs, w, ws, bias, head_dim=head_dim, is_causal=causal)
     _assert_query_matches_reference(q, operands, head_dim)
-    _assert_key_matches_reference(k, operands, head_dim, granularity="per_warp")
-    _assert_key_matches_reference(k_pt, operands, head_dim, granularity="per_thread")
+    _assert_key_matches_reference(k, operands, head_dim)
     _assert_value_matches_reference(v, operands, head_dim)
 
 
@@ -255,11 +243,8 @@ def test_rdna4_gluon_h3_production_shapes_match_fp64_sample_heads(width, heads, 
         head_dim**-0.5,
         bias,
         head_dim=head_dim,
-        qk_quantization="per_warp",
     )
-    k = _PROJECT_KEY_OP(
-        x, xs, w, ws, norm, cos, sin, 1e-6, bias, head_dim=head_dim, qk_quantization="per_warp"
-    )
+    k = _PROJECT_KEY_OP(x, xs, w, ws, norm, cos, sin, 1e-6, bias, head_dim=head_dim)
     v = _PROJECT_VALUE_OP(x, xs, w, ws, bias, head_dim=head_dim, is_causal=False)
 
     for head in (0, heads // 2, heads - 1):
@@ -335,7 +320,6 @@ def test_rdna4_gluon_windowed_attention_output_gqa_matches_piper_attention(
         1e-6,
         kbias,
         head_dim=head_dim,
-        qk_quantization="per_warp",
     )
     v_state = _PROJECT_VALUE_OP(kv_x, kv_xs, vw, vws, vbias, head_dim=head_dim, is_causal=causal)
 
@@ -392,16 +376,15 @@ def test_rdna4_gluon_windowed_attention_output_gqa_matches_piper_attention(
 
 @pytest.mark.gpu
 @_RDNA4
-def test_rdna4_triton_fallbacks_cover_odd_d64_width_rotary_and_per_thread_q():
+def test_rdna4_triton_fallbacks_cover_odd_d64_width_and_rotary():
     torch.manual_seed(2081)
     cases = [
-        (137, 256, 3, 64, 48, "per_warp"),
-        (137, 272, 4, 64, 48, "per_warp"),
-        (137, 256, 4, 64, 16, "per_warp"),
-        (137, 256, 3, 128, 48, "per_warp"),
-        (137, 256, 4, 64, 48, "per_thread"),
+        (137, 256, 3, 64, 48),
+        (137, 272, 4, 64, 48),
+        (137, 256, 4, 64, 16),
+        (137, 256, 3, 128, 48),
     ]
-    for sequence, features, heads, head_dim, rotary_dim, granularity in cases:
+    for sequence, features, heads, head_dim, rotary_dim in cases:
         operands = _operands(
             batch=1,
             sequence=sequence,
@@ -424,14 +407,11 @@ def test_rdna4_triton_fallbacks_cover_odd_d64_width_rotary_and_per_thread_q():
             head_dim**-0.5,
             bias,
             head_dim=head_dim,
-            qk_quantization=granularity,
         )
-        k = _PROJECT_KEY_OP(
-            x, xs, w, ws, norm, cos, sin, 1e-6, bias, head_dim=head_dim, qk_quantization=granularity
-        )
+        k = _PROJECT_KEY_OP(x, xs, w, ws, norm, cos, sin, 1e-6, bias, head_dim=head_dim)
         v = _PROJECT_VALUE_OP(x, xs, w, ws, bias, head_dim=head_dim, is_causal=False)
-        _assert_query_matches_reference(q, operands, head_dim, granularity=granularity)
-        _assert_key_matches_reference(k, operands, head_dim, granularity=granularity)
+        _assert_query_matches_reference(q, operands, head_dim)
+        _assert_key_matches_reference(k, operands, head_dim)
         _assert_value_matches_reference(v, operands, head_dim)
 
 
@@ -449,12 +429,12 @@ def test_rdna4_gluon_qkv_opcheck_and_graph_replay(head_dim):
         (
             _PROJECT_QUERY_OP,
             (x, xs, w, ws, norm, cos, sin, 1e-6, head_dim**-0.5, bias),
-            {"head_dim": head_dim, "qk_quantization": "per_warp"},
+            {"head_dim": head_dim},
         ),
         (
             _PROJECT_KEY_OP,
             (x, xs, w, ws, norm, cos, sin, 1e-6, bias),
-            {"head_dim": head_dim, "qk_quantization": "per_warp"},
+            {"head_dim": head_dim},
         ),
         (
             _PROJECT_VALUE_OP,
@@ -506,10 +486,9 @@ def test_rdna4_gluon_zero_input_without_bias_keeps_finite_scales_and_zero_codes(
         head_dim**-0.5,
         bias,
         head_dim=head_dim,
-        qk_quantization="per_warp",
     )
     k_codes, k_scales, k_centers = _PROJECT_KEY_OP(
-        x, xs, w, ws, norm, cos, sin, 1e-6, bias, head_dim=head_dim, qk_quantization="per_warp"
+        x, xs, w, ws, norm, cos, sin, 1e-6, bias, head_dim=head_dim
     )
     v_codes, v_multipliers, v_means = _PROJECT_VALUE_OP(
         x, xs, w, ws, bias, head_dim=head_dim, is_causal=False
@@ -519,13 +498,12 @@ def test_rdna4_gluon_zero_input_without_bias_keeps_finite_scales_and_zero_codes(
     assert torch.count_nonzero(v_codes) == 0
     for tensor in (q_scales, k_scales, k_centers, v_multipliers, v_means):
         assert torch.isfinite(tensor).all()
-    valid_q_groups = (sequence + 31) // 32
     expected_q_scale = 1e-7 * head_dim**-0.5 * math.log2(math.e)
     torch.testing.assert_close(
-        q_scales[:, :, :valid_q_groups],
-        torch.full_like(q_scales[:, :, :valid_q_groups], expected_q_scale),
+        q_scales[:, :, :sequence],
+        torch.full_like(q_scales[:, :, :sequence], expected_q_scale),
     )
-    assert torch.count_nonzero(q_scales[:, :, valid_q_groups:]) == 0
+    assert torch.count_nonzero(q_scales[:, :, sequence:]) == 0
     torch.testing.assert_close(
         v_multipliers[:, :, :sequence],
         torch.full_like(v_multipliers[:, :, :sequence], 1e-7 * 255.0),

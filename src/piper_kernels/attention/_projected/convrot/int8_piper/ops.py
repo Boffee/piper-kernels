@@ -25,7 +25,7 @@ def _pack_dense_output_operands(
 
 
 @torch.library.custom_op("piper_kernels::convrot_int8_piper_project_key", mutates_args=())
-def project_key_op(  # noqa: PLR0913 - public custom_op schema
+def project_key_op(
     input_qdata: torch.Tensor,
     input_scale: torch.Tensor,
     weight_qdata: torch.Tensor,
@@ -37,15 +37,8 @@ def project_key_op(  # noqa: PLR0913 - public custom_op schema
     bias: torch.Tensor | None = None,
     *,
     head_dim: int | None = None,
-    qk_quantization: str,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Produce K1024-centered INT8 K, scales, and rotated chunk centers.
-
-    ``qk_quantization`` selects K64 scales (``per_warp``) or per-thread groups
-    stored per key (``per_thread``). Pass the granularity the target's quantized attention
-    reads, ``_piper.dispatch.select_qk_quantization(target)``; there is no default,
-    because the wrong one produces scales that attention rejects.
-    """
+    """Produce K1024-centered INT8 K, per-token FP32 scales, and rotated chunk centers."""
     shape = validation.validate_key_inputs(
         input_qdata,
         input_scale,
@@ -59,7 +52,7 @@ def project_key_op(  # noqa: PLR0913 - public custom_op schema
         head_dim,
     )
     if shape[0] == 0:
-        return validation.allocate_key_outputs(input_qdata, shape, qk_quantization)
+        return validation.allocate_key_outputs(input_qdata, shape)
     return dispatch.run_project_key(
         input_qdata,
         input_scale,
@@ -71,12 +64,11 @@ def project_key_op(  # noqa: PLR0913 - public custom_op schema
         norm_epsilon,
         bias,
         shape=shape,
-        qk_quantization=qk_quantization,
     )
 
 
 @project_key_op.register_fake
-def _project_key_op_fake(  # noqa: PLR0913 - matches custom_op schema
+def _project_key_op_fake(
     input_qdata: torch.Tensor,
     input_scale: torch.Tensor,
     weight_qdata: torch.Tensor,
@@ -88,7 +80,6 @@ def _project_key_op_fake(  # noqa: PLR0913 - matches custom_op schema
     bias: torch.Tensor | None = None,
     *,
     head_dim: int | None = None,
-    qk_quantization: str,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     shape = validation.validate_key_inputs(
         input_qdata,
@@ -102,7 +93,7 @@ def _project_key_op_fake(  # noqa: PLR0913 - matches custom_op schema
         bias,
         head_dim,
     )
-    return validation.allocate_key_outputs(input_qdata, shape, qk_quantization)
+    return validation.allocate_key_outputs(input_qdata, shape)
 
 
 @torch.library.custom_op("piper_kernels::convrot_int8_piper_project_value", mutates_args=())
@@ -116,11 +107,12 @@ def project_value_op(
     head_dim: int,
     is_causal: bool,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Return native V1024-centered V codes, multipliers, and chunk means.
+    """Return 5-D tile-packed V1024-centered V codes, multipliers, and chunk means.
 
-    Storage is K64 padded. On RDNA4, codes use the packed WMMA tile order in
-    the same allocation shape. Both causal and non-causal paths center each
-    1024-token chunk without global reductions.
+    Storage is explicit ``[B, H, T, D, 64]`` (K64 padded). On RDNA4, the inner
+    64-token lane uses the bit3<->bit4 WMMA swizzle; on NVIDIA it is linear.
+    Both causal and non-causal paths center each 1024-token chunk without global
+    reductions.
     """
     shape = validation.validate_value_inputs(
         input_qdata, input_scale, weight_qdata, weight_scale, bias, head_dim, is_causal

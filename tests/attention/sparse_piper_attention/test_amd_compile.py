@@ -283,6 +283,8 @@ def _compile_preparation(
     }
     if "emit_summaries" in kernel.arg_names:
         constants["emit_summaries"] = emit_summaries
+    if "per_token" in kernel.arg_names:
+        constants["per_token"] = False
 
     pointer_types = {
         "query_ptr": f"*{input_dtype}",
