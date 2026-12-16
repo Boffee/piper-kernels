@@ -17,7 +17,7 @@ from __future__ import annotations
 import triton
 import triton.language as tl
 
-from piper_kernels._triton.primitives import gdc_wait
+from piper_kernels._triton.primitives import gdc_launch_dependents, gdc_wait
 from piper_kernels._triton.warp32 import dot4_i8_s32, pack4_i8_u32, rotate_hadamard_warp32
 
 
@@ -86,6 +86,7 @@ def hc_down_int8_m1_nvidia_kernel(
     block_n: tl.constexpr,
     block_k: tl.constexpr,
     one_shot: tl.constexpr,
+    use_pdl: tl.constexpr = False,
 ):
     """Single-token Split-K ConvRot INT8 ``down_proj`` (+ optional ``inject_proj``).
 
@@ -123,6 +124,7 @@ def hc_down_int8_m1_nvidia_kernel(
             ).to(tl.float32)
             xv = tl.load(x_ptr + offs_k, mask=km, other=0.0).to(tl.float32)
             acc_inj += wv * xv[None, :]
+        gdc_launch_dependents(use_pdl, 0)
         tl.store(
             partials_ptr + pid_k.to(tl.int64) * n_down + n_i64,
             tl.sum(acc_inj, axis=1),
@@ -177,6 +179,7 @@ def hc_down_int8_m1_nvidia_kernel(
                 block_k,
             )
     ws = tl.load(ws_ptrs, mask=n_mask, other=0.0)
+    gdc_launch_dependents(use_pdl, 0)
     tl.store(partials_ptr + pid_k.to(tl.int64) * n_down + n_i64, acc_f * ws, mask=n_mask)
 
 

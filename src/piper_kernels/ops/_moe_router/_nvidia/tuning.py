@@ -32,6 +32,7 @@ class NvidiaTcConfig:
     ctas_per_sm: int
     num_warps: int
     max_stages: int
+    large_block_m: int = 16
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,6 +43,7 @@ class NvidiaSimtConfig:
     ctas_per_sm: int
     num_warps: int
     multi_row_512_max_bm: int
+    fused_max_rows: int = 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,6 +70,14 @@ def _validate_tc_config(cfg: NvidiaTcConfig, *, label: str) -> None:
         )
     if type(cfg.block_m) is not int or cfg.block_m not in (16, 32, 64):
         raise ValueError(f"{label}: block_m must be in (16, 32, 64), got {cfg.block_m!r}")
+    if type(cfg.large_block_m) is not int or cfg.large_block_m not in (16, 32, 64):
+        raise ValueError(
+            f"{label}: large_block_m must be in (16, 32, 64), got {cfg.large_block_m!r}"
+        )
+    if cfg.large_block_m < cfg.block_m:
+        raise ValueError(
+            f"{label}: large_block_m ({cfg.large_block_m}) must be >= block_m ({cfg.block_m})"
+        )
     if type(cfg.ctas_per_sm) is not int or not (1 <= cfg.ctas_per_sm <= 32):
         raise ValueError(f"{label}: ctas_per_sm must be in [1, 32], got {cfg.ctas_per_sm!r}")
     if type(cfg.num_warps) is not int or cfg.num_warps not in ROUTER_WARP_COUNTS:
@@ -97,6 +107,10 @@ def _validate_simt_config(cfg: NvidiaSimtConfig, *, label: str) -> None:
         raise ValueError(
             f"{label}: multi_row_512_max_bm must be in (0, 2, 4, 8, 16), "
             f"got {cfg.multi_row_512_max_bm!r}"
+        )
+    if type(cfg.fused_max_rows) is not int or cfg.fused_max_rows not in (1, 2, 4, 8):
+        raise ValueError(
+            f"{label}: fused_max_rows must be in (1, 2, 4, 8), got {cfg.fused_max_rows!r}"
         )
 
 

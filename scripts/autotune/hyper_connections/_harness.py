@@ -36,6 +36,7 @@ from ..engine import (
     compress_rules,
     max_kernel_spills,
     register_stage,
+    unaligned_spills,
 )
 
 MHC_PROJ_SHAPES: tuple[tuple[bool, bool, int], ...] = (
@@ -404,7 +405,10 @@ def build_mhc_proj_harness(
 
     def spills(shape: tuple[bool, bool, int], cfg: MhcProjConfig) -> int:
         probe = partial(run_mhc_prepare_fixture, _fixture(shape, 128), make_be(shape, cfg))
-        return max_kernel_spills(target, [(mhc_rms_proj_kernel, probe)])
+        return max(
+            max_kernel_spills(target, [(mhc_rms_proj_kernel, probe)]),
+            unaligned_spills(target, probe, kernels=(mhc_rms_proj_kernel,)),
+        )
 
     def _run(
         fix: MhcPrepareFixture, shape: tuple[bool, bool, int], cfg: MhcProjConfig

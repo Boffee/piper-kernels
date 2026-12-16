@@ -371,7 +371,10 @@ def test_offline_nvidia_small_batch_compile_zero_spills(
         split_k=split_k,
         accumulate=accumulate,
     )
-    assert {"int8_gemv_up", "int8_gemv_down", "bucket", "int8_activate_quant"}.issubset(compiled)
+    expected_keys = {"int8_gemv_up", "int8_gemv_down", "int8_activate_quant"}
+    if not (target.arch >= 120 and rows <= 4):
+        expected_keys.add("bucket")
+    assert expected_keys.issubset(compiled)
     assert ".v4.b32" in compiled["int8_gemv_up"].asm["ptx"]
     assert ".v4.b32" in compiled["int8_gemv_down"].asm["ptx"]
 
@@ -1868,7 +1871,7 @@ def test_nvidia_trellis_midbatch_avgm_dispatch_and_offline_zero_spills(arch: int
     gemv_keys = {"trellis_w8a8_gemv_up", "trellis_w8a8_gemv_down", "bucket"}
     gluon_keys = {"trellis_gluon_w8a8_up", "trellis_gluon_w8a8_down"}
     gt = cuda_target(arch)
-    for rows, num_slots in ((24, 256), (16, 64)):
+    for rows, num_slots in ((24, 256), (16, 64), (32, 128)):
         compiled = _compile_nvidia_and_assert_clean(
             gt,
             weight_format="convrot_trellis",
@@ -1883,7 +1886,7 @@ def test_nvidia_trellis_midbatch_avgm_dispatch_and_offline_zero_spills(arch: int
         )
         assert gemv_keys.issubset(compiled)
         assert gluon_keys.isdisjoint(compiled)
-    for rows, hint in ((32, 0), (16, 16)):
+    for rows, hint in ((48, 0), (16, 16)):
         compiled_pf = _compile_nvidia_and_assert_clean(
             gt,
             check_int8_mma=True,
@@ -1930,7 +1933,11 @@ def test_offline_nvidia_int8_dp4a_gemv_matrix_and_exclusions(target: GPUTarget) 
         )
         assert "int8_gemv_up" in compiled
         assert ".v4.b32" in compiled["int8_gemv_up"].asm["ptx"]
-        if rows == 1 and split_k == 1:
+        is_unbatched = rows == 1 or (target.arch >= 120 and rows <= 4 and rows * top_k <= num_slots)
+        expect_fused_down = split_k == 1 and (
+            rows == 1 or (is_unbatched and rows * top_k * 4 <= num_slots)
+        )
+        if expect_fused_down:
             assert "int8_gemv_down_fused" in compiled
             assert "int8_gemv_down" not in compiled
             assert ".v4.b32" in compiled["int8_gemv_down_fused"].asm["ptx"]
@@ -1938,8 +1945,10 @@ def test_offline_nvidia_int8_dp4a_gemv_matrix_and_exclusions(target: GPUTarget) 
             assert "int8_gemv_down" in compiled
             assert "int8_gemv_down_fused" not in compiled
             assert ".v4.b32" in compiled["int8_gemv_down"].asm["ptx"]
-        if rows > 1:
+        if not is_unbatched:
             assert "bucket" in compiled
+        elif rows > 1:
+            assert "bucket" not in compiled
         assert {"int8_activate_quant", "weighted_reduce"}.issubset(compiled)
 
     # 2. Narrow vector widths (vec_u32=1, 2, 4) compile spill-free.

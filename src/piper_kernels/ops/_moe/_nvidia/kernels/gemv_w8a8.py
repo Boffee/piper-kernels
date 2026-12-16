@@ -20,7 +20,7 @@ from piper_kernels._triton.primitives import (
     gdc_wait,
 )
 from piper_kernels.weights.trellis._nvidia.gemv_w8a8 import dp4a_w8a8_gemv_accumulate
-from piper_kernels.weights.trellis._nvidia.isa import gluon_decode_row_bounds
+from piper_kernels.weights.trellis._nvidia.isa import gluon_cta_rows_win64, gluon_decode_row_bounds
 
 from ...kernels._tile_helpers import (
     _gluon_reduce_splitk_rows,
@@ -158,6 +158,7 @@ def _run_moe_w8a8_gemv_branch(
     has_slot_stride: gl.constexpr,
     wait_before_x: gl.constexpr,
     pdl_launch_dependents: gl.constexpr,
+    cta_win64=False,
     split_bs_pair: gl.constexpr = False,
     static_bpr: gl.constexpr = 0,
 ):  # fmt: skip
@@ -179,6 +180,7 @@ def _run_moe_w8a8_gemv_branch(
             b_start, b_end,
             block_size=block_size,
             block_m=active_m,
+            cta_win64=cta_win64,
             pdl_wait=wait_before_x,
             split_bs_pair=split_bs_pair,
             static_bpr=static_bpr,
@@ -396,6 +398,15 @@ def moe_trellis_dp4a_w8a8_gemv_nvidia_kernel(
     )
 
     tile_id = pid_tile.to(gl.int64) * n_tiles + pid_n_tile
+    if block_size == 256 and static_bpr == 0 and (not is_splitk):
+        slot_roff_off = (
+            slot * roff_slot_stride if has_slot_stride else slot * (out_features.to(gl.int64) + 1)
+        )
+        cta_win64 = gluon_cta_rows_win64(
+            row_offsets_ptr + slot_roff_off, pid_n_tile * block_n, out_features, block_n
+        )
+    else:
+        cta_win64 = False
     # Zero runtime branches for M=1, bm=2, and Split-K; one uniform 2-vs-4 branch for non-Split-K
     # bm=4 so 1-2 token tiles halve activation reads while 3-4 token tiles amortize weights across
     # 4 tokens (skipping 2-vs-4 under Split-K avoids register pressure on SM86/89/90).
@@ -410,6 +421,7 @@ def moe_trellis_dp4a_w8a8_gemv_nvidia_kernel(
             is_splitk=is_splitk, write_raw_int32=write_raw_int32,
             has_slot_stride=has_slot_stride, wait_before_x=wait_before_x,
             pdl_launch_dependents=pdl_launch_dependents,
+            cta_win64=cta_win64,
             static_bpr=static_bpr,
         )  # fmt: skip
     elif (block_m == 2) or ((not is_splitk) and (not v2)):
@@ -423,6 +435,7 @@ def moe_trellis_dp4a_w8a8_gemv_nvidia_kernel(
             is_splitk=is_splitk, write_raw_int32=write_raw_int32,
             has_slot_stride=has_slot_stride, wait_before_x=wait_before_x,
             pdl_launch_dependents=pdl_launch_dependents,
+            cta_win64=cta_win64,
             static_bpr=static_bpr,
         )  # fmt: skip
     else:
@@ -447,6 +460,7 @@ def moe_trellis_dp4a_w8a8_gemv_nvidia_kernel(
             is_splitk=is_splitk, write_raw_int32=write_raw_int32,
             has_slot_stride=has_slot_stride, wait_before_x=wait_before_x,
             pdl_launch_dependents=pdl_launch_dependents,
+            cta_win64=cta_win64,
             split_bs_pair=split_bs_pair,
             static_bpr=static_bpr,
         )  # fmt: skip
@@ -566,6 +580,17 @@ def moe_trellis_dp4a_w8a8_up_swiglu_nvidia_kernel(
         per_warp_slot=False,
     )
 
+    if block_size == 256:
+        slot_roff = row_offsets_ptr + (
+            slot * roff_slot_stride if has_slot_stride else slot * (out_features.to(gl.int64) + 1)
+        )
+        c0 = pid_n * num_warps_cfg
+        cta_win64 = gluon_cta_rows_win64(
+            slot_roff, c0, inter_size, num_warps_cfg
+        ) & gluon_cta_rows_win64(slot_roff, c0 + inter_size, out_features, num_warps_cfg)
+    else:
+        cta_win64 = False
+
     acc = gl.zeros([block_n, k_u32], gl.int32, layout=b_layout)
     z32 = gl.full((), 0, gl.int32)
     z64 = gl.full((), 0, gl.int64)
@@ -577,6 +602,7 @@ def moe_trellis_dp4a_w8a8_up_swiglu_nvidia_kernel(
         z32, blocks_per_row,
         block_size=block_size,
         block_m=1,
+        cta_win64=cta_win64,
         pdl_wait=pdl_wait,
     )  # fmt: skip
 

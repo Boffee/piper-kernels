@@ -1326,7 +1326,7 @@ def _make_convrot_int8_hc_weights(
             128, 4, 512, 256, torch.bfloat16, (64, 64), "dense", True, "silu", id="m128-bf16-tc"
         ),
         pytest.param(
-            160,
+            288,
             4,
             256,
             128,
@@ -1335,10 +1335,10 @@ def _make_convrot_int8_hc_weights(
             "dense",
             True,
             "silu",
-            id="prefill-m160-bf16",
+            id="prefill-m288-bf16",
         ),
         pytest.param(
-            160,
+            288,
             4,
             256,
             128,
@@ -1347,7 +1347,7 @@ def _make_convrot_int8_hc_weights(
             "int8",
             False,
             "silu",
-            id="prefill-m160-qinj",
+            id="prefill-m288-qinj",
         ),
         pytest.param(
             4, 4, 256, 64, torch.float32, (64, 64), "dense-fp32", True, "silu", id="m4-fp32-tc"
@@ -1419,7 +1419,7 @@ def test_hc_prepare_convrot_int8_parity_and_launch_paths(
             "hc_down_int8_m1_amd_kernel",
             "hc_up_mix_int8_m1_amd_kernel",
         ]
-    elif rows <= 128 and (rows > 1 or not target.is_supported):
+    elif rows > 1 or not target.is_supported:
         plan = _plan_int8_tc(
             target,
             HcPrepareInputs(
@@ -1435,7 +1435,7 @@ def test_hc_prepare_convrot_int8_parity_and_launch_paths(
         can_stream_s1 = (
             hidden_dim <= 4096 and hidden_dim % down_gs == 0 and hidden_dim % plan.down_block_k == 0
         )
-        if can_stream_s1:
+        if rows <= plan.max_fused_rows and can_stream_s1:
             assert launches[:4] == [
                 "hc_prep_int8_streams_kernel",
                 "hc_down_int8_tc_kernel",
@@ -1444,8 +1444,6 @@ def test_hc_prepare_convrot_int8_parity_and_launch_paths(
             ]
         else:
             assert "hc_gate_mix_kernel" in launches
-    elif rows > 128:
-        assert "hc_gate_mix_kernel" in launches
 
     rtol, atol = _int8_tolerance(dtype)
     if wi is not None:
@@ -2730,7 +2728,7 @@ def test_hc_prepare_down_scale_validation_and_autograd() -> None:
 
 @pytest.mark.parametrize("device", _DEVICES)
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
-@pytest.mark.parametrize("rows", [1, 4, 256], ids=["m1", "tc", "prefill"])
+@pytest.mark.parametrize("rows", [1, 4, 512], ids=["m1", "tc", "prefill"])
 @pytest.mark.parametrize("down_scale", [0.25, 0.0, -0.5], ids=["qwen4_quarter", "zero", "neg"])
 def test_hc_prepare_dense_down_scale_parity_and_kernel_routes(
     device: str,
@@ -2918,7 +2916,10 @@ def test_hc_prepare_convrot_int8_down_scale_parity_and_prologue(
     if rows <= 4:
         assert "hc_reduce_rot_quant_kernel" in launches or "hc_down_int8_m1_amd_kernel" in launches
         if rows == 1 and not with_prologue:
-            assert "hc_down_int8_m1_kernel" in launches or "hc_down_int8_m1_amd_kernel" in launches
+            assert (
+                "hc_down_int8_m1_nvidia_kernel" in launches
+                or "hc_down_int8_m1_amd_kernel" in launches
+            )
 
 
 @pytest.mark.parametrize("device", _DEVICES)

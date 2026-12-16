@@ -337,6 +337,7 @@ def _assert_hc_prepare_kernels_compile_zero_spills(
             "split_k": m1_plan.split_k,
             "block_n": m1_plan.down_block_n,
             "block_k": m1_plan.down_block_k,
+            "use_pdl": m1_plan.use_pdl,
         },
     )
     compile_and_assert_zero_spills(
@@ -375,6 +376,7 @@ def _assert_hc_prepare_kernels_compile_zero_spills(
             "r_fits": r_fits,
             "block_h": m1_plan.up_block_h,
             "block_r": m1_plan.up_block_r,
+            "use_pdl": m1_plan.use_pdl,
         },
     )
     compile_and_assert_zero_spills(
@@ -447,6 +449,7 @@ def _assert_hc_prepare_kernels_compile_zero_spills(
                     "block_n": bm_plan.down_block_n,
                     "block_k": block_k,
                     "accelerator_backend": accel.backend,
+                    "use_pdl": bm_plan.use_pdl,
                 },
             )
             compile_and_assert_zero_spills(
@@ -518,6 +521,7 @@ def _assert_hc_prepare_kernels_compile_zero_spills(
                     "block_m": bm_tc,
                     "block_h": bm_plan.up_block_h,
                     "block_r": up_br,
+                    "use_pdl": bm_plan.use_pdl,
                 },
                 attrs=up_attrs,
             )
@@ -612,11 +616,13 @@ def test_hc_prepare_int8_m1_nvidia_kernels_compile_zero_spills_and_pdl(
             "block_n": spec.down_block_n,
             "block_k": spec.down_block_k,
             "one_shot": spec.down_one_shot,
+            "use_pdl": spec.use_pdl,
         },
     )
     ptx_down = compile_and_assert_zero_spills(
         src_down, target, {"num_warps": spec.down_num_warps, "num_stages": 2}
     ).asm["ptx"]
+    assert ("griddepcontrol" in ptx_down) is expect_pdl
     assert "0f4b400000" in ptx_down.lower()
     assert "prmt.b32" in ptx_down
     assert "cvt.rni" not in ptx_down

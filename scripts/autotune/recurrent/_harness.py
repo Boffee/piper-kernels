@@ -41,9 +41,11 @@ from ..engine import (
     VendorPlugin,
     collapse_runs,
     compress_rules,
+    is_benchmarking,
     max_kernel_spills,
     prune_subsumed_rules,
     register_stage,
+    unaligned_spills,
 )
 
 CONV1D_SHAPES: tuple[int, ...] = (256, 1024)
@@ -99,6 +101,7 @@ class GdnFixture:
     norm_weight: torch.Tensor | None
     norm_eps: float | None
     norm_gate: torch.Tensor | None
+    state_snapshot: torch.Tensor | None = None
 
 
 def gdn_parity_check(ref: torch.Tensor, out: torch.Tensor) -> bool:
@@ -221,11 +224,19 @@ def make_gdn_fixture(
         norm_weight=norm_weight,
         norm_eps=1e-6 if spec.has_rms_norm else None,
         norm_gate=norm_gate,
+        state_snapshot=state.clone() if (state is not None and spec.commit) else None,
     )
 
 
 def run_gdn_fixture(fix: GdnFixture, backend: RecurrentBackend) -> torch.Tensor:
     """Execute ``launch_gated_delta_net`` on ``fix`` using ``backend``."""
+    if (
+        fix.state is not None
+        and fix.state_snapshot is not None
+        and fix.commit
+        and not is_benchmarking()
+    ):
+        fix.state.copy_(fix.state_snapshot)
     return launch_gated_delta_net(
         fix.query,
         fix.key,
@@ -425,8 +436,12 @@ def build_gdn_chunk_harness(
             seed=900 + block_k + d_v + len(dtype_key),
         )
 
-    def spills(shape: tuple[str, int, int], cfg: GdnChunkConfig) -> int:
+    def spills(shape: tuple[str, int, int], cfg: GdnChunkConfig) -> int | None:
         dtype_key, block_k, d_v = shape
+        # FP32 64x64 TF32/IEEE chunked matmuls unconditionally spill on CUDA regardless of
+        # GdnChunkConfig; enforce zero spills strictly on 16-bit LLM inference dtypes.
+        if dtype_key == "float32" and target.is_nvidia_cuda:
+            return None
         be = make_be(shape, cfg)
         probe_dtypes = (
             ("bfloat16", "float16")
@@ -436,7 +451,39 @@ def build_gdn_chunk_harness(
         probes = [
             partial(run_gdn_fixture, _spill_fixture(dt, block_k, d_v), be) for dt in probe_dtypes
         ]
-        return max_kernel_spills(target, [(kernel, probes) for kernel in _CHUNK_KERNELS])
+        runtime_spills = max_kernel_spills(target, [(kernel, probes) for kernel in _CHUNK_KERNELS])
+        if target.is_nvidia_cuda:
+            out_variants: tuple[tuple[dict[str, str], dict[str, object]], ...] = (
+                (
+                    ({}, {}),
+                    (
+                        {"o_ptr": "*fp32"},
+                        {"fuse_norm": False, "has_norm_weight": False, "has_norm_gate": False},
+                    ),
+                )
+                if cfg.out_block_v >= d_v
+                else (({}, {}),)
+            )
+            cuda_unaligned = max(
+                max(
+                    unaligned_spills(target, probe, kernels=(gdn_chunk_wy_kernel,)),
+                    unaligned_spills(
+                        target,
+                        probe,
+                        kernels=(gdn_chunk_state_scan_kernel,),
+                        variants=(({"state_idx_ptr": "*i32"}, {"has_state_indices": True}),),
+                    ),
+                    unaligned_spills(
+                        target,
+                        probe,
+                        kernels=(gdn_chunk_output_kernel,),
+                        variants=out_variants,
+                    ),
+                )
+                for probe in probes
+            )
+            return max(runtime_spills, cuda_unaligned)
+        return runtime_spills
 
     def _run(fix: GdnFixture, shape: tuple[str, int, int], cfg: GdnChunkConfig) -> torch.Tensor:
         return run_gdn_fixture(fix, make_be(shape, cfg))
@@ -524,7 +571,7 @@ def register_gdn_chunk_stage[ArchT, BackendT: RecurrentBackend](
             rules_field="gdn_chunk",
             shapes=shapes,
             space=space,
-            spill_key=lambda s, cfg: (s[0], s[1], cfg),
+            spill_key=lambda s, cfg: (s[0], s[1], s[2], cfg),
             prod_cfg=lambda arch, s: match_gdn_chunk_config(
                 arch.gdn_chunk.rules, dtype=s[0], block_k=s[1], d_v=s[2]
             ),

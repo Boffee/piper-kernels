@@ -70,6 +70,8 @@ _NV_TC_WORKLOADS: tuple[HcPrepareWorkloadSpec, ...] = (
     HcPrepareWorkloadSpec(rows=16, num_streams=4, hidden_dim=2048, rank=2048, has_inject=False),
     HcPrepareWorkloadSpec(rows=24, num_streams=4, hidden_dim=2048, rank=256, has_inject=True),
     HcPrepareWorkloadSpec(rows=48, num_streams=4, hidden_dim=2048, rank=256, has_inject=True),
+    HcPrepareWorkloadSpec(rows=96, num_streams=4, hidden_dim=2048, rank=256, has_inject=True),
+    HcPrepareWorkloadSpec(rows=192, num_streams=4, hidden_dim=2048, rank=256, has_inject=True),
 )
 
 _NV_TC_SPILL_SPECS: tuple[HcPrepareWorkloadSpec, ...] = (
@@ -90,7 +92,9 @@ _NV_INT8_TC_WORKLOADS: tuple[HcPrepareWorkloadSpec, ...] = (
     HcPrepareWorkloadSpec(rows=64, num_streams=4, hidden_dim=2048, rank=320, has_inject=False),
     HcPrepareWorkloadSpec(rows=64, num_streams=4, hidden_dim=2048, rank=512, has_inject=False),
     HcPrepareWorkloadSpec(rows=64, num_streams=4, hidden_dim=2048, rank=640, has_inject=False),
+    HcPrepareWorkloadSpec(rows=64, num_streams=4, hidden_dim=2048, rank=896, has_inject=False),
     HcPrepareWorkloadSpec(rows=96, num_streams=4, hidden_dim=2048, rank=256, has_inject=True),
+    HcPrepareWorkloadSpec(rows=192, num_streams=4, hidden_dim=2048, rank=256, has_inject=True),
 )
 
 _NV_INT8_TC_SPILL_SPECS: tuple[HcPrepareWorkloadSpec, ...] = (
@@ -248,6 +252,7 @@ M1 = _NV.register_field_stage(
             nv_tuning.NvidiaM1Config,
             axes={
                 ("small_n_split_k", "large_n_split_k"): ((4, 2), (8, 4), (16, 8)),
+                "down_block_n": (1, 2, 4),
                 "down_block_k": (256, 512),
                 "down_num_warps": Refine((1, 2, 4), coarse=1),
                 "down_num_stages": Refine((1, 2), coarse=2),
@@ -258,6 +263,7 @@ M1 = _NV.register_field_stage(
         ),
     ),
     spill_key=lambda _s, c: (
+        c.down_block_n,
         c.down_block_k,
         c.down_num_warps,
         c.down_num_stages,
@@ -266,6 +272,7 @@ M1 = _NV.register_field_stage(
         c.up_num_stages,
     ),
     prepare=_prepare_nv_m1,
+    use_cuda_graph=True,
 )
 
 TC = _NV.register_field_stage(
@@ -279,13 +286,13 @@ TC = _NV.register_field_stage(
         CandidateFamily(
             nv_tuning.NvidiaTcConfig,
             axes={
-                "max_fused_rows": (16, 32, 64),
+                "max_fused_rows": (16, 32, 64, 128, 256),
                 "max_split_k": (8, 16, 32),
                 "ctas_per_sm": (2, 3, 4),
-                "down_small_warps": Refine(
-                    (2, 4), coarse=lambda t, _s, _v: 2 if t.supports_tma else 4
-                ),
+                "down_small_warps": Refine((2, 4), coarse=4),
                 "down_num_stages": Refine((1, 2), coarse=2),
+                "up_max_block_r": (128, 256),
+                "up_target_gh": (16, 32, 64),
                 "up_num_stages": Refine((1, 2), coarse=2),
             },
             derive={
@@ -303,6 +310,8 @@ TC = _NV.register_field_stage(
         c.max_fused_rows > 16,
         c.down_small_warps,
         c.down_num_stages,
+        c.up_max_block_r,
+        c.up_target_gh,
         c.up_num_stages,
     ),
     prepare=_prepare_nv_tc,
@@ -323,7 +332,7 @@ INT8_M1 = register_stage(
             CandidateFamily(
                 nv_tuning.NvidiaInt8M1Config,
                 axes={
-                    "down_block_n": (2, 4),
+                    "down_block_n": (2, 4, 8),
                     "down_block_k": (256, 512, 1024),
                     "max_split_k": (8, 16, 32),
                     "up_block_h": (2, 4),
@@ -343,6 +352,7 @@ INT8_M1 = register_stage(
         candidate_rule=lambda s, c: nv_tuning.NvidiaInt8M1Rule(max_flat_dim=s, cfg=c),
         prepare=_prepare_nv_int8_m1,
         coarse_anchor_only=False,
+        use_cuda_graph=True,
     )
 )
 
@@ -357,15 +367,16 @@ INT8_TC = _NV.register_field_stage(
         CandidateFamily(
             nv_tuning.NvidiaInt8TcConfig,
             axes={
-                "max_fused_rows": (64, 128),
+                "max_fused_rows": (64, 128, 256),
                 "max_split_k": (16, 32),
                 "ctas_per_sm": (2, 3, 4),
                 "m32_one_shot_k256": (False, True),
                 "one_shot_wide_block_n": (16, 32),
-                "down_small_warps": Refine(
-                    (2, 4), coarse=lambda t, _s, _v: 2 if t.supports_tma else 4
-                ),
+                "m32_down_block_n": (16, 32),
+                "down_small_warps": Refine((2, 4), coarse=4),
                 "down_num_stages": Refine((1, 2), coarse=2),
+                "up_target_gh": (16, 32, 64),
+                "up_m32_max_block_r": (128, 256),
                 "up_num_stages": Refine((1, 2), coarse=2),
             },
             derive={
@@ -377,8 +388,11 @@ INT8_TC = _NV.register_field_stage(
         c.max_fused_rows >= 32,
         c.m32_one_shot_k256,
         c.one_shot_wide_block_n,
+        c.m32_down_block_n,
         c.down_small_warps,
         c.down_num_stages,
+        c.up_target_gh,
+        c.up_m32_max_block_r,
         c.up_num_stages,
     ),
     prepare=_prepare_nv_int8_tc,

@@ -2,25 +2,9 @@
   "sm80": {
     "provenance": {"source": "manual"},
     "use_pdl": false,
-    "tc": {
-      "min_rows_routed": 5,
-      "min_rows_shared_gate": 9,
-      "max_rows": 64,
-      "block_m": 16,
-      "ctas_per_sm": 2,
-      "num_warps": 4,
-      "max_stages": 1
-    },
-    "simt": {
-      "max_rows": 32,
-      "ctas_per_sm": 6,
-      "num_warps": 4,
-      "multi_row_512_max_bm": 4
-    },
-    "topk": {
-      "small_e_warps": 4,
-      "large_e_warps": 8
-    }
+    "tc": {"min_rows_routed": 5, "min_rows_shared_gate": 9, "max_rows": 64, "block_m": 16, "large_block_m": 16, "ctas_per_sm": 2, "num_warps": 4, "max_stages": 1},
+    "simt": {"max_rows": 32, "ctas_per_sm": 6, "num_warps": 4, "multi_row_512_max_bm": 4, "fused_max_rows": 1},
+    "topk": {"small_e_warps": 4, "large_e_warps": 8}
   },
   "sm86": {
     "inherits": "sm80",
@@ -32,16 +16,56 @@
   },
   "sm120": {
     "inherits": "sm80",
-    "provenance": {"source": "manual"},
-    "use_pdl": true,
-    "tc": {
-      "min_rows_routed": 2,
-      "min_rows_shared_gate": 2,
-      "max_stages": 2
+    "provenance": {
+      "source": "manual",
+      "tc": {
+        "source": "autotuned",
+        "gpu": "NVIDIA GeForce RTX 5090",
+        "arch": "sm120",
+        "torch": "2.15.0+cu132",
+        "triton": "3.9.0",
+        "git": "6a9e1a83",
+        "src_hash": "956c601103ed",
+        "zero_spill": true,
+        "cuda_graph": true
+      },
+      "simt": {
+        "source": "autotuned",
+        "gpu": "NVIDIA GeForce RTX 5090",
+        "arch": "sm120",
+        "torch": "2.15.0+cu132",
+        "triton": "3.9.0",
+        "git": "6a9e1a83",
+        "src_hash": "956c601103ed",
+        "zero_spill": true,
+        "cuda_graph": true
+      },
+      "topk": {
+        "source": "autotuned",
+        "gpu": "NVIDIA GeForce RTX 5090",
+        "arch": "sm120",
+        "torch": "2.15.0+cu132",
+        "triton": "3.9.0",
+        "git": "6a9e1a83",
+        "src_hash": "956c601103ed",
+        "zero_spill": true
+      },
+      "use_pdl": {
+        "source": "autotuned",
+        "gpu": "NVIDIA GeForce RTX 5090",
+        "arch": "sm120",
+        "torch": "2.15.0+cu132",
+        "triton": "3.9.0",
+        "git": "6a9e1a83",
+        "src_hash": "956c601103ed",
+        "zero_spill": true,
+        "cuda_graph": true
+      }
     },
-    "simt": {
-      "multi_row_512_max_bm": 0
-    }
+    "use_pdl": true,
+    "tc": {"min_rows_routed": 2, "min_rows_shared_gate": 2, "max_rows": 128, "large_block_m": 32, "max_stages": 1, "block_m": 16, "ctas_per_sm": 4, "num_warps": 4},
+    "simt": {"multi_row_512_max_bm": 0, "fused_max_rows": 1, "max_rows": 32, "ctas_per_sm": 8, "num_warps": 4},
+    "topk": {"small_e_warps": 8, "large_e_warps": 8}
   },
   "sm121": {
     "inherits": "sm120",

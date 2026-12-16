@@ -355,7 +355,9 @@ def test_gpu_sm80_trellis_prepare_input_zero_rows_and_capability_gate(
     _assert_trellis_int8_prepared(prep_moe(x_zero, w_32), 0, 256)
 
     x_cap = torch.randn((2, 256), device="cuda", dtype=torch.bfloat16) * 0.25
-    for cap in ((8, 0), (8, 6), (8, 9), (9, 0)):
+    # Prime Triton's active target cache on the real GPU before mocking PyTorch's capability probe.
+    _assert_trellis_int8_prepared(prep_moe(x_cap, w_32), 2, 256)
+    for cap in ((8, 0), (8, 6), (8, 9), (12, 0), (12, 1)):
         with monkeypatch.context() as mp:
             mock_cuda_target(mp, cap)
             _assert_trellis_int8_prepared(prep_moe(x_cap, w_32), 2, 256)
@@ -433,12 +435,12 @@ def test_gpu_sm80_trellis_midbatch_avgm_dispatch_parity_compile_and_cudagraph() 
     assert not any("moe_trellis_dp4a_w8a8_gemv_nvidia_kernel" in name for name in launches20_hint)
     assert torch.equal(out20_hint, out20)
 
-    # rows=24 -> pairs=72 > 64 switches to Gluon prefill and matches INT8 bit-exact.
-    x24, ids24, wts24 = _make_batch(24)
-    out24, launches24 = record_triton_launches(lambda: call_moe(x24, weights, ids24, wts24))
-    assert sum("moe_trellis_w8a8_gemm_nvidia_kernel" in name for name in launches24) == 2
-    assert not any("moe_trellis_dp4a_w8a8_gemv_nvidia_kernel" in name for name in launches24)
-    assert torch.equal(out24, call_moe(x24, w_i8, ids24, wts24))
+    # rows=36 -> >32 and pairs=108 > 64 switches to Gluon prefill and matches INT8 bit-exact.
+    x36, ids36, wts36 = _make_batch(36)
+    out36, launches36 = record_triton_launches(lambda: call_moe(x36, weights, ids36, wts36))
+    assert sum("moe_trellis_w8a8_gemm_nvidia_kernel" in name for name in launches36) == 2
+    assert not any("moe_trellis_dp4a_w8a8_gemv_nvidia_kernel" in name for name in launches36)
+    assert torch.equal(out36, call_moe(x36, w_i8, ids36, wts36))
 
     # Dynamic torch.compile(fullgraph=True, dynamic=True) stays single-frame across M=5..36.
     def _run(inp: torch.Tensor, r_ids: torch.Tensor, r_wts: torch.Tensor) -> torch.Tensor:
@@ -456,7 +458,7 @@ def test_gpu_sm80_trellis_midbatch_avgm_dispatch_parity_compile_and_cudagraph() 
     compiled = torch.compile(_run, fullgraph=True, dynamic=True)
     with torch.inference_mode():
         assert torch.equal(compiled(x20, ids20, wts20), out20)
-        assert torch.equal(compiled(x24, ids24, wts24), out24)
+        assert torch.equal(compiled(x36, ids36, wts36), out36)
 
     _assert_trellis_cuda_graph_replay(weights, w_i8, x20, ids20, wts20)
 

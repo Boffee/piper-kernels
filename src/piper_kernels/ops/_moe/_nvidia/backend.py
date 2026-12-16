@@ -7,7 +7,12 @@ from functools import partial
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.weights.trellis._layout import stored_bytes_bounds
 
-from .._planning import resolve_epilogue_plan, resolve_int8_prefill_plan
+from .._planning import (
+    resolve_epilogue_plan,
+    resolve_int8_gemv_routing,
+    resolve_int8_gemv_rows_per_warp,
+    resolve_int8_prefill_plan,
+)
 from ..contracts import (
     BATCH_BLOCK_M,
     BATCH_MAX_ROWS,
@@ -84,7 +89,7 @@ def _resolve_fused_down_plan(
     return True, 0, fused_maxnreg
 
 
-def _select_int8_gemv_tile(
+def _select_int8_gemv_tile(  # noqa: PLR0913
     arch: NvidiaArchTuning,
     *,
     regime: str,
@@ -95,6 +100,9 @@ def _select_int8_gemv_tile(
     logical_dtype_supported: bool,
     out_features: int,
     in_features: int,
+    eff_batched: bool,
+    is_down: bool,
+    use_fused_down: bool,
 ) -> Int8GemvTilePlan | None:
     if (
         not logical_dtype_supported
@@ -104,7 +112,14 @@ def _select_int8_gemv_tile(
         return None
     gv = arch.int8_gemv
     if regime == "m1":
-        return Int8GemvTilePlan(1, gv.m1_warps_n)
+        rpw = resolve_int8_gemv_rows_per_warp(
+            is_down=is_down,
+            use_fused_down=use_fused_down,
+            out_features=out_features,
+            warps_n=gv.m1_warps_n,
+            fused_down_rows_per_warp=gv.fused_down_rows_per_warp,
+        )
+        return Int8GemvTilePlan(1, gv.m1_warps_n, rpw)
     if regime == "prefill" and chunk_rows != rows:
         return None
     num_pairs = chunk_rows * top_k
@@ -113,7 +128,15 @@ def _select_int8_gemv_tile(
         or cdiv(num_pairs, max(1, expected_slots)) > gv.batched_max_avg_m
     ):
         return None
-    return Int8GemvTilePlan(gv.batched_block_m, gv.batched_warps_n)
+    warps_n = gv.batched_warps_n if eff_batched else gv.m1_warps_n
+    rpw = resolve_int8_gemv_rows_per_warp(
+        is_down=is_down,
+        use_fused_down=use_fused_down,
+        out_features=out_features,
+        warps_n=warps_n,
+        fused_down_rows_per_warp=gv.fused_down_rows_per_warp,
+    )
+    return Int8GemvTilePlan(gv.batched_block_m if eff_batched else 1, warps_n, rpw)
 
 
 def _use_trellis_batched_decode(
@@ -131,6 +154,12 @@ def _use_trellis_batched_decode(
         ):
             return num_pairs <= 2 * slots
         return True
+    if (
+        rows <= 32
+        and up_block_size in _W8A8_GEMV_BLOCK_SIZES
+        and down_block_size in _W8A8_GEMV_BLOCK_SIZES
+    ):
+        return num_pairs <= 2 * slots
     return num_pairs <= slots
 
 
@@ -401,9 +430,18 @@ class NvidiaMoEBackend:
         regime, chunk_rows, prefill_rows, expected_slots = resolve_quantized_moe_regime(inp)
         arch = self._resolve_arch(inp.target)
         if arch is not None and inp.weights_aligned:
+            gv = arch.int8_gemv
             eff_chunk = min(inp.rows, chunk_rows)
+            eff_batched, use_fused_down = resolve_int8_gemv_routing(
+                is_batched_regime=regime != "m1",
+                eff_chunk=eff_chunk,
+                top_k=inp.top_k,
+                expected_slots=expected_slots,
+                unbatched_max_rows=gv.unbatched_max_rows,
+                fused_down_max_pair_ratio_denom=gv.fused_down_max_pair_ratio_denom,
+            )
 
-            def _tile(out_f: int, in_f: int) -> Int8GemvTilePlan | None:
+            def _tile(out_f: int, in_f: int, is_down: bool) -> Int8GemvTilePlan | None:
                 return _select_int8_gemv_tile(
                     arch,
                     regime=regime,
@@ -414,15 +452,18 @@ class NvidiaMoEBackend:
                     logical_dtype_supported=inp.logical_dtype_supported,
                     out_features=out_f,
                     in_features=in_f,
+                    eff_batched=eff_batched,
+                    is_down=is_down,
+                    use_fused_down=use_fused_down and is_down,
                 )
 
             up, dn = (
-                _tile(inp.gate_up_out, inp.hidden_size),
-                _tile(inp.hidden_size, inp.intermediate_size),
+                _tile(inp.gate_up_out, inp.hidden_size, False),
+                _tile(inp.hidden_size, inp.intermediate_size, True),
             )
             if up is not None and dn is not None:
                 return Int8MoEPlan(
-                    "gemv", chunk_rows, Int8GemvPlan(regime != "m1", up, dn, regime == "m1")
+                    "gemv", chunk_rows, Int8GemvPlan(eff_batched, up, dn, use_fused_down)
                 )
         return Int8MoEPlan("prefill", prefill_rows)
 

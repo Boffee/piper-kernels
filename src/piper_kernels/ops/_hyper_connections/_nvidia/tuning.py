@@ -37,6 +37,7 @@ class NvidiaM1Config:
     up_block_h: int
     up_num_warps: int
     up_num_stages: int
+    down_block_n: int = 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,6 +51,8 @@ class NvidiaTcConfig:
     down_small_warps: int
     down_num_stages: int
     up_num_stages: int
+    up_max_block_r: int = 256
+    up_target_gh: int = 16
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,6 +94,9 @@ class NvidiaInt8TcConfig:
     down_small_warps: int
     down_num_stages: int
     up_num_stages: int
+    m32_down_block_n: int = 16
+    up_target_gh: int = 16
+    up_m32_max_block_r: int = 256
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,6 +135,8 @@ def _validate_m1(cfg: NvidiaM1Config, *, label: str) -> None:
             f"{label}: large_n_split_k ({cfg.large_n_split_k}) must be <= "
             f"small_n_split_k ({cfg.small_n_split_k})"
         )
+    if type(cfg.down_block_n) is not int or cfg.down_block_n not in (1, 2, 4):
+        raise ValueError(f"{label}: down_block_n must be in (1, 2, 4), got {cfg.down_block_n!r}")
     if type(cfg.down_block_k) is not int or cfg.down_block_k not in (128, 256, 512, 1024):
         raise ValueError(
             f"{label}: down_block_k must be in (128, 256, 512, 1024), got {cfg.down_block_k!r}"
@@ -170,6 +178,12 @@ def _validate_tc(cfg: NvidiaTcConfig, *, label: str) -> None:
         raise ValueError(f"{label}: down_num_stages must be in [1, 4], got {cfg.down_num_stages!r}")
     if type(cfg.up_num_stages) is not int or not (1 <= cfg.up_num_stages <= 4):
         raise ValueError(f"{label}: up_num_stages must be in [1, 4], got {cfg.up_num_stages!r}")
+    if type(cfg.up_max_block_r) is not int or cfg.up_max_block_r not in (64, 128, 256):
+        raise ValueError(
+            f"{label}: up_max_block_r must be in (64, 128, 256), got {cfg.up_max_block_r!r}"
+        )
+    if type(cfg.up_target_gh) is not int or cfg.up_target_gh not in (16, 32, 64):
+        raise ValueError(f"{label}: up_target_gh must be in (16, 32, 64), got {cfg.up_target_gh!r}")
 
 
 def _validate_int8_m1_config(cfg: NvidiaInt8M1Config, *, label: str) -> None:
@@ -237,6 +251,16 @@ def _validate_int8_tc(cfg: NvidiaInt8TcConfig, *, label: str) -> None:
         raise ValueError(f"{label}: down_num_stages must be in [1, 4], got {cfg.down_num_stages!r}")
     if type(cfg.up_num_stages) is not int or not (1 <= cfg.up_num_stages <= 4):
         raise ValueError(f"{label}: up_num_stages must be in [1, 4], got {cfg.up_num_stages!r}")
+    if type(cfg.m32_down_block_n) is not int or cfg.m32_down_block_n not in (16, 32):
+        raise ValueError(
+            f"{label}: m32_down_block_n must be in (16, 32), got {cfg.m32_down_block_n!r}"
+        )
+    if type(cfg.up_target_gh) is not int or cfg.up_target_gh not in (16, 32, 64):
+        raise ValueError(f"{label}: up_target_gh must be in (16, 32, 64), got {cfg.up_target_gh!r}")
+    if type(cfg.up_m32_max_block_r) is not int or cfg.up_m32_max_block_r not in (64, 128, 256):
+        raise ValueError(
+            f"{label}: up_m32_max_block_r must be in (64, 128, 256), got {cfg.up_m32_max_block_r!r}"
+        )
 
 
 def validate_tuning(tuning: NvidiaArchTuning, *, arch: str | None = None) -> None:

@@ -88,8 +88,10 @@ def launch_int8_m1(
             block_n=spec.down_block_n,
             block_k=spec.down_block_k,
             one_shot=spec.down_one_shot,
+            use_pdl=spec.use_pdl,
             num_warps=spec.down_num_warps,
             num_stages=2,
+            **pdl_opts,
         )
         hc_reduce_rot_quant_kernel[(1,)](
             partials,

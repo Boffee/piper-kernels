@@ -5,6 +5,7 @@
     "m1": {
       "small_n_split_k": 8,
       "large_n_split_k": 4,
+      "down_block_n": 1,
       "down_block_k": 256,
       "down_num_warps": 1,
       "down_num_stages": 2,
@@ -19,39 +20,15 @@
       "default_target_ctas": 256,
       "down_small_warps": 4,
       "down_num_stages": 2,
+      "up_max_block_r": 256,
+      "up_target_gh": 16,
       "up_num_stages": 2
     },
     "int8_m1": {
       "rules": [
-        {
-          "max_flat_dim": 8192,
-          "cfg": {
-            "down_block_n": 4,
-            "down_block_k": 256,
-            "max_split_k": 32,
-            "up_block_h": 4,
-            "up_num_warps": 4
-          }
-        },
-        {
-          "max_flat_dim": 16384,
-          "cfg": {
-            "down_block_n": 4,
-            "down_block_k": 512,
-            "max_split_k": 32,
-            "up_block_h": 4,
-            "up_num_warps": 4
-          }
-        },
-        {
-          "cfg": {
-            "down_block_n": 2,
-            "down_block_k": 1024,
-            "max_split_k": 32,
-            "up_block_h": 4,
-            "up_num_warps": 4
-          }
-        }
+        {"max_flat_dim": 8192, "cfg": {"down_block_n": 4, "down_block_k": 256, "max_split_k": 32, "up_block_h": 4, "up_num_warps": 4}},
+        {"max_flat_dim": 16384, "cfg": {"down_block_n": 4, "down_block_k": 512, "max_split_k": 32, "up_block_h": 4, "up_num_warps": 4}},
+        {"cfg": {"down_block_n": 2, "down_block_k": 1024, "max_split_k": 32, "up_block_h": 4, "up_num_warps": 4}}
       ]
     },
     "int8_tc": {
@@ -61,49 +38,28 @@
       "default_target_ctas": 256,
       "m32_one_shot_k256": true,
       "one_shot_wide_block_n": 32,
+      "m32_down_block_n": 16,
       "down_small_warps": 4,
       "down_num_stages": 2,
+      "up_target_gh": 16,
+      "up_m32_max_block_r": 256,
       "up_num_stages": 2
     },
     "mhc_proj": {
       "rules": [
-        {
-          "use_ieee_dot": false,
-          "split_fp32_w": false,
-          "cfg": {"block_m": 32, "block_k": 64, "num_warps": 4, "num_stages": 2}
-        },
-        {
-          "use_ieee_dot": false,
-          "split_fp32_w": true,
-          "max_block_n": 32,
-          "cfg": {"block_m": 32, "block_k": 64, "num_warps": 4, "num_stages": 2}
-        },
-        {
-          "use_ieee_dot": false,
-          "split_fp32_w": true,
-          "cfg": {"block_m": 32, "block_k": 32, "num_warps": 4, "num_stages": 2}
-        },
-        {
-          "use_ieee_dot": true,
-          "split_fp32_w": false,
-          "cfg": {"block_m": 32, "block_k": 32, "num_warps": 4, "num_stages": 1}
-        }
+        {"use_ieee_dot": false, "split_fp32_w": false, "cfg": {"block_m": 32, "block_k": 64, "num_warps": 4, "num_stages": 2}},
+        {"use_ieee_dot": false, "split_fp32_w": true, "max_block_n": 32, "cfg": {"block_m": 32, "block_k": 64, "num_warps": 4, "num_stages": 2}},
+        {"use_ieee_dot": false, "split_fp32_w": true, "cfg": {"block_m": 32, "block_k": 32, "num_warps": 4, "num_stages": 2}},
+        {"use_ieee_dot": true, "split_fp32_w": false, "cfg": {"block_m": 32, "block_k": 32, "num_warps": 4, "num_stages": 1}}
       ]
     }
   },
   "sm86": {
     "inherits": "sm80",
     "provenance": {"source": "manual"},
-    "m1": {
-      "small_n_split_k": 4,
-      "large_n_split_k": 2
-    },
-    "tc": {
-      "max_split_k": 16
-    },
-    "int8_tc": {
-      "max_split_k": 16
-    }
+    "m1": {"small_n_split_k": 4, "large_n_split_k": 2},
+    "tc": {"max_split_k": 16},
+    "int8_tc": {"max_split_k": 16}
   },
   "sm89": {
     "inherits": "sm80",
@@ -111,17 +67,123 @@
   },
   "sm120": {
     "inherits": "sm80",
-    "provenance": {"source": "manual"},
+    "provenance": {
+      "source": "manual",
+      "m1": {
+        "source": "autotuned",
+        "gpu": "NVIDIA GeForce RTX 5090",
+        "arch": "sm120",
+        "torch": "2.15.0+cu132",
+        "triton": "3.9.0",
+        "git": "6a9e1a83",
+        "src_hash": "3ca6a9ff5ca3",
+        "zero_spill": true,
+        "cuda_graph": true
+      },
+      "tc": {
+        "source": "autotuned",
+        "gpu": "NVIDIA GeForce RTX 5090",
+        "arch": "sm120",
+        "torch": "2.15.0+cu132",
+        "triton": "3.9.0",
+        "git": "6a9e1a83",
+        "src_hash": "3ca6a9ff5ca3",
+        "zero_spill": true
+      },
+      "int8_m1": {
+        "source": "autotuned",
+        "gpu": "NVIDIA GeForce RTX 5090",
+        "arch": "sm120",
+        "torch": "2.15.0+cu132",
+        "triton": "3.9.0",
+        "git": "6a9e1a83",
+        "src_hash": "3ca6a9ff5ca3",
+        "zero_spill": true,
+        "cuda_graph": true
+      },
+      "int8_tc": {
+        "source": "autotuned",
+        "gpu": "NVIDIA GeForce RTX 5090",
+        "arch": "sm120",
+        "torch": "2.15.0+cu132",
+        "triton": "3.9.0",
+        "git": "6a9e1a83",
+        "src_hash": "3ca6a9ff5ca3",
+        "zero_spill": true
+      },
+      "mhc_proj": {
+        "source": "autotuned",
+        "gpu": "NVIDIA GeForce RTX 5090",
+        "arch": "sm120",
+        "torch": "2.15.0+cu132",
+        "triton": "3.9.0",
+        "git": "6a9e1a83",
+        "src_hash": "3ca6a9ff5ca3",
+        "zero_spill": true
+      },
+      "use_pdl": {
+        "source": "autotuned",
+        "gpu": "NVIDIA GeForce RTX 5090",
+        "arch": "sm120",
+        "torch": "2.15.0+cu132",
+        "triton": "3.9.0",
+        "git": "6a9e1a83",
+        "src_hash": "3ca6a9ff5ca3",
+        "zero_spill": true,
+        "cuda_graph": true
+      }
+    },
     "use_pdl": true,
+    "m1": {
+      "down_block_n": 1,
+      "down_block_k": 512,
+      "down_num_warps": 4,
+      "small_n_split_k": 4,
+      "large_n_split_k": 2,
+      "down_num_stages": 2,
+      "up_block_h": 4,
+      "up_num_warps": 4,
+      "up_num_stages": 2
+    },
     "tc": {
+      "max_fused_rows": 256,
       "default_target_ctas": 512,
-      "down_small_warps": 2
+      "down_small_warps": 2,
+      "up_max_block_r": 256,
+      "up_target_gh": 32,
+      "max_split_k": 32,
+      "ctas_per_sm": 4,
+      "down_num_stages": 2,
+      "up_num_stages": 2
+    },
+    "int8_m1": {
+      "rules": [
+        {"max_flat_dim": 8192, "cfg": {"down_block_n": 8, "down_block_k": 1024, "max_split_k": 32, "up_block_h": 4, "up_num_warps": 2}},
+        {"max_flat_dim": 16384, "cfg": {"down_block_n": 4, "down_block_k": 1024, "max_split_k": 32, "up_block_h": 4, "up_num_warps": 2}},
+        {"cfg": {"down_block_n": 8, "down_block_k": 1024, "max_split_k": 16, "up_block_h": 4, "up_num_warps": 2}}
+      ]
     },
     "int8_tc": {
+      "max_fused_rows": 256,
       "default_target_ctas": 512,
       "m32_one_shot_k256": false,
-      "one_shot_wide_block_n": 16,
-      "down_small_warps": 2
+      "one_shot_wide_block_n": 32,
+      "m32_down_block_n": 32,
+      "down_small_warps": 2,
+      "up_target_gh": 64,
+      "up_m32_max_block_r": 256,
+      "max_split_k": 32,
+      "ctas_per_sm": 4,
+      "down_num_stages": 2,
+      "up_num_stages": 2
+    },
+    "mhc_proj": {
+      "rules": [
+        {"cfg": {"block_m": 16, "block_k": 64, "num_warps": 4, "num_stages": 2}},
+        {"split_fp32_w": true, "cfg": {"block_m": 16, "block_k": 64, "num_warps": 4, "num_stages": 1}},
+        {"use_ieee_dot": true, "max_block_n": 32, "cfg": {"block_m": 16, "block_k": 64, "num_warps": 8, "num_stages": 2}},
+        {"use_ieee_dot": true, "cfg": {"block_m": 16, "block_k": 32, "num_warps": 4, "num_stages": 2}}
+      ]
     }
   },
   "sm121": {

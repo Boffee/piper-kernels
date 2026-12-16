@@ -1749,11 +1749,17 @@ def test_nvidia_batched_sparse_variable_trellis_schedule_policy() -> None:
             assert m1_sched is not None
             assert m1_sched.block_m == 1
             is_bs256 = block_size == 256
-            assert m1_sched.num_warps == (2 if (arch == 86 or is_bs256) else 1)
-            assert m1_sched.rows_per_warp == (
-                2 if ((arch == 89 and block_size == 128) or is_bs256) else 4
+            is_sm12x = arch in (120, 121)
+            exp_m1 = (
+                (4 if is_bs256 else 2, 2, 64 if is_bs256 else 128)
+                if is_sm12x
+                else (
+                    2 if (arch == 86 or is_bs256) else 1,
+                    2 if ((arch == 89 and block_size == 128) or is_bs256) else 4,
+                    None,
+                )
             )
-            assert m1_sched.maxnreg is None
+            assert (m1_sched.num_warps, m1_sched.rows_per_warp, m1_sched.maxnreg) == exp_m1
 
         for kwargs, exp_bm in (
             ({"num_pairs": 8, "expected_slots": 32, "block_size": 128}, 2),
@@ -1779,8 +1785,19 @@ def test_nvidia_batched_sparse_variable_trellis_schedule_policy() -> None:
                 )
                 assert batched_sched is not None
                 assert batched_sched.block_m == exp_bm
-                assert batched_sched.num_warps == 4
-                assert batched_sched.rows_per_warp == (4 if is_down else 2)
+                exp_nw_rpw = (
+                    {
+                        (True, 256): (4, 4),
+                        (True, 128): (4, 4),
+                        (True, 64): (4, 2),
+                        (False, 256): (4, 2),
+                        (False, 128): (2, 4),
+                        (False, 64): (4, 4),
+                    }[(is_down, kwargs["block_size"])]
+                    if arch in (120, 121)
+                    else (4, 4 if is_down else 2)
+                )
+                assert (batched_sched.num_warps, batched_sched.rows_per_warp) == exp_nw_rpw
                 assert batched_sched.maxnreg is None
 
         for bs in (64, 128, 256):
@@ -1802,7 +1819,11 @@ def test_nvidia_batched_sparse_variable_trellis_schedule_policy() -> None:
             for avg_m in (16, 32, 64, 128):
                 g_sched = resolve_gluon(target, avg_m=avg_m, block_size=bs)
                 assert g_sched is not None
-                exp_gluon_mr = 128 if (arch in (89, 120, 121) and bs == 256) else None
+                exp_gluon_mr = (
+                    (128 if (bs == 256 or avg_m in (16, 64)) else None)
+                    if arch in (120, 121)
+                    else (128 if (arch == 89 and bs == 256) else None)
+                )
                 assert g_sched.maxnreg == exp_gluon_mr
 
 

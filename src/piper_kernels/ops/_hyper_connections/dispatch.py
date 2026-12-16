@@ -326,6 +326,7 @@ def _launch_hc_prepare_m1(
     )
     grid_down = (triton.cdiv(ops.n_down, plan_m1.down_block_n), plan_m1.split_k)
     grid_up = (triton.cdiv(ops.hidden_dim, plan_m1.up_block_h),)
+    pdl_opts: dict[str, object] = {"launch_pdl": True} if plan_m1.use_pdl else {}
     with device_context(device):
         hc_down_m1_kernel[grid_down](
             ops.x,
@@ -341,8 +342,10 @@ def _launch_hc_prepare_m1(
             split_k=plan_m1.split_k,
             block_n=plan_m1.down_block_n,
             block_k=plan_m1.down_block_k,
+            use_pdl=plan_m1.use_pdl,
             num_warps=plan_m1.down_num_warps,
             num_stages=plan_m1.down_num_stages,
+            **pdl_opts,
         )
         hc_up_mix_m1_kernel[grid_up](
             partials,
@@ -369,8 +372,10 @@ def _launch_hc_prepare_m1(
             r_fits=ops.rank <= plan_m1.up_block_r,
             block_h=plan_m1.up_block_h,
             block_r=plan_m1.up_block_r,
+            use_pdl=plan_m1.use_pdl,
             num_warps=plan_m1.up_num_warps,
             num_stages=plan_m1.up_num_stages,
+            **pdl_opts,
         )
     return (branch_in, inject_out) if ops.has_inj else branch_in
 
@@ -413,6 +418,7 @@ def _launch_hc_prepare_tc(
         else branch_in
     )
 
+    pdl_opts: dict[str, object] = {"launch_pdl": True} if plan_tc.use_pdl else {}
     with device_context(device):
         done_cnt = acquire_last_cta_counters(device, m_tiles * n_tiles) if use_splitk else partials
         hc_down_tc_kernel[grid_down](
@@ -443,8 +449,10 @@ def _launch_hc_prepare_tc(
             block_n=plan_tc.down_block_n,
             block_k=plan_tc.down_block_k,
             accelerator_backend=target.backend,
+            use_pdl=plan_tc.use_pdl,
             num_warps=plan_tc.down_num_warps,
             num_stages=plan_tc.down_num_stages,
+            **pdl_opts,
         )
         # FP32 h_act doubles register footprint vs BF16; cap block_r at 128 for block_m > 16
         # to keep SM occupancy high on wide tiles (AMD already caps up_block_r <= 128).
@@ -472,8 +480,10 @@ def _launch_hc_prepare_tc(
             block_m=plan_tc.block_m,
             block_h=plan_tc.up_block_h,
             block_r=up_block_r,
+            use_pdl=plan_tc.use_pdl,
             num_warps=plan_tc.up_num_warps,
             num_stages=plan_tc.up_num_stages,
+            **pdl_opts,
         )
     return (branch_in, inject_out) if ops.has_inj else branch_in
 
