@@ -2,28 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from functools import cache, partial
-
 import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.ops._hyper_connections._nvidia import backend as nv_backend
 from piper_kernels.ops._hyper_connections._nvidia import tuning as nv_tuning
-from piper_kernels.ops._hyper_connections._nvidia.kernels import (
-    hc_down_int8_m1_nvidia_kernel,
-    hc_up_mix_int8_m1_nvidia_kernel,
-)
-from piper_kernels.ops._hyper_connections.kernels import (
-    hc_down_int8_tc_kernel,
-    hc_down_m1_kernel,
-    hc_down_tc_kernel,
-    hc_prep_int8_streams_kernel,
-    hc_reduce_rot_quant_kernel,
-    hc_up_mix_int8_tc_kernel,
-    hc_up_mix_m1_kernel,
-    hc_up_mix_packed_tc_kernel,
-)
 
 from ..engine import (
     CandidateFamily,
@@ -33,12 +16,11 @@ from ..engine import (
     StageHarness,
     StageReport,
     VendorPlugin,
+    build_shaped_workload_harness,
     collapse_runs,
-    max_kernel_spills,
     register_stage,
 )
 from ._harness import (
-    HcPrepareInt8Fixture,
     HcPrepareWorkloadSpec,
     build_hc_stage_harness,
     build_int8_stage_harness,
@@ -142,10 +124,7 @@ def _prepare_nv_m1(
         dev,
         target,
         workloads=_NV_M1_WORKLOADS,
-        spill_pairs=(
-            (hc_down_m1_kernel, _NV_M1_SPILL_SPECS),
-            (hc_up_mix_m1_kernel, _NV_M1_SPILL_SPECS),
-        ),
+        spill_workloads=_NV_M1_SPILL_SPECS,
         make_be=_NV.field_backend(target, "m1"),
         seed_base=100,
     )
@@ -158,10 +137,7 @@ def _prepare_nv_tc(
         dev,
         target,
         workloads=_NV_TC_WORKLOADS,
-        spill_pairs=(
-            (hc_down_tc_kernel, _NV_TC_SPILL_SPECS),
-            (hc_up_mix_packed_tc_kernel, _NV_TC_SPILL_SPECS),
-        ),
+        spill_workloads=_NV_TC_SPILL_SPECS,
         make_be=_NV.field_backend(target, "tc"),
         seed_base=200,
     )
@@ -176,32 +152,17 @@ def _prepare_nv_int8_m1(
         lambda flat_dim, cfg: nv_tuning.NvidiaInt8M1Rule(max_flat_dim=flat_dim, cfg=cfg),
         prepend=True,
     )
-
-    @cache
-    def _fixture(flat_dim: int) -> HcPrepareInt8Fixture:
-        return make_hc_prepare_int8_fixture(
-            dev, _int8_m1_spec_for_flat_dim(flat_dim), seed=300 + flat_dim
-        )
-
-    def spills(flat_dim: int, cfg: nv_tuning.NvidiaInt8M1Config) -> int:
-        probe = partial(run_hc_prepare_int8_fixture, _fixture(flat_dim), make_be(flat_dim, cfg))
-        return max_kernel_spills(
-            target,
-            [
-                (hc_down_int8_m1_nvidia_kernel, probe),
-                (hc_up_mix_int8_m1_nvidia_kernel, probe),
-            ],
-        )
-
-    def _run(
-        fix: HcPrepareInt8Fixture, flat_dim: int, cfg: nv_tuning.NvidiaInt8M1Config
-    ) -> torch.Tensor:
-        return run_hc_prepare_int8_fixture(fix, make_be(flat_dim, cfg))
-
-    def runners(flat_dim: int) -> list[Callable[[nv_tuning.NvidiaInt8M1Config], torch.Tensor]]:
-        return [partial(_run, _fixture(flat_dim), flat_dim)]
-
-    return StageHarness(runners=runners, spills=spills)
+    return build_shaped_workload_harness(
+        target,
+        workloads=lambda flat_dim: (_int8_m1_spec_for_flat_dim(flat_dim),),
+        spill_workloads=lambda flat_dim, _cfg: (_int8_m1_spec_for_flat_dim(flat_dim),),
+        make_be=make_be,
+        make_fixture=lambda spec, seed: make_hc_prepare_int8_fixture(dev, spec, seed=seed),
+        run_fixture=run_hc_prepare_int8_fixture,
+        seed_base=300,
+        runner_seed=lambda flat_dim, _spec, _idx: 300 + flat_dim,
+        spill_seed=lambda spec: 300 + spec.num_streams * spec.hidden_dim,
+    )
 
 
 def _prepare_nv_int8_tc(
@@ -211,30 +172,18 @@ def _prepare_nv_int8_tc(
         dev,
         target,
         workloads=_NV_INT8_TC_WORKLOADS,
-        spill_pairs=(
-            (hc_down_int8_tc_kernel, _NV_INT8_TC_SPILL_SPECS),
-            (hc_up_mix_int8_tc_kernel, _NV_INT8_TC_SPILL_SPECS),
-        ),
+        spill_workloads=_NV_INT8_TC_SPILL_SPECS,
         make_be=_NV.field_backend(target, "int8_tc"),
         seed_base=400,
     )
 
 
 def _prepare_nv_use_pdl(dev: torch.device, target: AcceleratorTarget) -> StageHarness[str, bool]:
-    m1_probe = (_NV_PDL_WORKLOADS[0],)
-    tc_probe = (_NV_PDL_WORKLOADS[1],)
     return build_int8_stage_harness(
         dev,
         target,
         workloads=_NV_PDL_WORKLOADS,
-        spill_pairs=(
-            (hc_down_int8_m1_nvidia_kernel, m1_probe),
-            (hc_up_mix_int8_m1_nvidia_kernel, m1_probe),
-            (hc_prep_int8_streams_kernel, tc_probe),
-            (hc_down_int8_tc_kernel, tc_probe),
-            (hc_reduce_rot_quant_kernel, _NV_PDL_WORKLOADS),
-            (hc_up_mix_int8_tc_kernel, tc_probe),
-        ),
+        spill_workloads=_NV_PDL_WORKLOADS,
         make_be=_NV.field_backend(target, "use_pdl"),
         seed_base=600,
     )

@@ -25,16 +25,6 @@ from piper_kernels.cache._slot_cache.dispatch import (
     launch_uva_put,
     launch_uva_transfer_slabs,
 )
-from piper_kernels.cache._slot_cache.kernels import (
-    slot_cache_build_wave_map_kernel,
-    slot_cache_directory_plan_fetch_kernel,
-    slot_cache_directory_plan_waves_kernel,
-    slot_cache_s3_fifo_fetch_kernel,
-    slot_cache_s3_fifo_put_kernel,
-    slot_cache_scatter_slabs_u32_kernel,
-    slot_cache_uva_put_u32_kernel,
-    slot_cache_uva_transfer_u32_kernel,
-)
 from piper_kernels.cache._slot_cache.validation import ewma_state_len, s3_fifo_state_len
 
 from ..engine import (
@@ -43,8 +33,8 @@ from ..engine import (
     StageDefinition,
     StageHarness,
     VendorPlugin,
+    all_launched_spills,
     is_benchmarking,
-    max_kernel_spills,
 )
 
 EWMA_SPACE: tuple[CandidateFamily[EwmaConfig], ...] = (
@@ -564,27 +554,14 @@ def build_ewma_harness(
 
     def spills(_shape: str, cfg: EwmaConfig) -> int:
         be = make_be(cfg)
-        return max_kernel_spills(
+        return all_launched_spills(
             target,
             [
-                (
-                    slot_cache_directory_plan_fetch_kernel,
-                    [
-                        lambda: run_directory_plan_fetch(fix_small, target, be),
-                        lambda: run_directory_plan_fetch(fix_large, target, be),
-                    ],
-                ),
-                (
-                    slot_cache_directory_plan_waves_kernel,
-                    [
-                        lambda: run_directory_plan_waves(fix_small, target, be),
-                        lambda: run_directory_plan_waves(fix_large, target, be),
-                    ],
-                ),
-                (
-                    slot_cache_build_wave_map_kernel,
-                    lambda: run_build_wave_map(fix_large, target, be),
-                ),
+                lambda: run_directory_plan_fetch(fix_small, target, be),
+                lambda: run_directory_plan_fetch(fix_large, target, be),
+                lambda: run_directory_plan_waves(fix_small, target, be),
+                lambda: run_directory_plan_waves(fix_large, target, be),
+                lambda: run_build_wave_map(fix_large, target, be),
             ],
         )
 
@@ -615,11 +592,11 @@ def build_s3_fifo_harness(
 
     def spills(_shape: str, cfg: S3FifoConfig) -> int:
         be = make_be(cfg)
-        return max_kernel_spills(
+        return all_launched_spills(
             target,
             [
-                (slot_cache_s3_fifo_fetch_kernel, lambda: run_s3_fifo_fetch(fix_fetch, target, be)),
-                (slot_cache_s3_fifo_put_kernel, lambda: run_s3_fifo_put(fix_put, target, be)),
+                lambda: run_s3_fifo_fetch(fix_fetch, target, be),
+                lambda: run_s3_fifo_put(fix_put, target, be),
             ],
         )
 
@@ -651,22 +628,14 @@ def build_transfer_harness(
 
     def spills(_shape: str, cfg: TransferConfig) -> int:
         be = make_be(cfg)
-        return max_kernel_spills(
+        return all_launched_spills(
             target,
             [
-                (
-                    slot_cache_uva_transfer_u32_kernel,
-                    [
-                        lambda: run_uva_transfer(fix_small, target, be),
-                        lambda: run_uva_transfer(fix_med, target, be),
-                        lambda: run_uva_transfer(fix_large, target, be),
-                    ],
-                ),
-                (slot_cache_uva_put_u32_kernel, lambda: run_uva_put(fix_put, target, be)),
-                (
-                    slot_cache_scatter_slabs_u32_kernel,
-                    lambda: run_scatter_slabs(fix_scatter, target, be),
-                ),
+                lambda: run_uva_transfer(fix_small, target, be),
+                lambda: run_uva_transfer(fix_med, target, be),
+                lambda: run_uva_transfer(fix_large, target, be),
+                lambda: run_uva_put(fix_put, target, be),
+                lambda: run_scatter_slabs(fix_scatter, target, be),
             ],
         )
 
@@ -730,25 +699,13 @@ def build_pdl_harness(
 
     def spills(_shape: str, on: bool) -> int:
         be = make_be(on)
-        return max_kernel_spills(
+        return all_launched_spills(
             target,
             [
-                (
-                    slot_cache_s3_fifo_fetch_kernel,
-                    lambda: run_s3_fifo_fetch(fix_s3, target, be, use_pdl=True),
-                ),
-                (
-                    slot_cache_uva_transfer_u32_kernel,
-                    lambda: run_uva_transfer(fix_tr, target, be, use_pdl=True),
-                ),
-                (
-                    slot_cache_directory_plan_waves_kernel,
-                    lambda: run_directory_plan_waves(fix_ewma, target, be),
-                ),
-                (
-                    slot_cache_build_wave_map_kernel,
-                    lambda: run_build_wave_map(fix_ewma, target, be),
-                ),
+                lambda: run_s3_fifo_fetch(fix_s3, target, be, use_pdl=True),
+                lambda: run_uva_transfer(fix_tr, target, be, use_pdl=True),
+                lambda: run_directory_plan_waves(fix_ewma, target, be),
+                lambda: run_build_wave_map(fix_ewma, target, be),
             ],
         )
 

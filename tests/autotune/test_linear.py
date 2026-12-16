@@ -378,10 +378,7 @@ def test_nvidia_int8_gemv_spill_probe_and_multi_gemm_gemv_isolation(
     monkeypatch.setattr(
         engine,
         "triton_spills",
-        make_fake_triton_spills(
-            expected_kernel=nv_int8_stages.nv_kernels.int8_dp4a_gemv_nvidia_kernel,
-            expected_include_amd_sgpr=False,
-        ),
+        make_fake_triton_spills(expected_include_amd_sgpr=False),
     )
     monkeypatch.setattr(
         nv_int8_stages.nv_launch,

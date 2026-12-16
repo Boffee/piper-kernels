@@ -13,7 +13,6 @@ from piper_kernels._triton.targets import AcceleratorTarget, device_sm_count
 from piper_kernels.ops._linear.convrot.int8 import dispatch as convrot_int8_dispatch
 from piper_kernels.ops._linear.convrot.trellis import dispatch as trellis_dispatch
 from piper_kernels.ops._linear.convrot.trellis._nvidia import backend as nv_backend
-from piper_kernels.ops._linear.convrot.trellis._nvidia import kernels as nv_kernels
 from piper_kernels.ops._linear.convrot.trellis._nvidia import launch as nv_launch
 from piper_kernels.ops._linear.convrot.trellis._nvidia import tuning as nv_tuning
 
@@ -28,11 +27,11 @@ from ..engine import (
     StageHarness,
     StageReport,
     VendorPlugin,
+    all_launched_spills,
     bound_sort_key,
     compiled_spills,
     compress_crossover_threshold,
     compress_rules,
-    max_kernel_spills,
     prune_subsumed_rules,
     register_stage,
     resolve_tuning_arch,
@@ -160,7 +159,7 @@ def _prepare_nv_gemm(
                             spec=s,
                         )
                     )
-        return max_kernel_spills(target, [(nv_kernels.trellis_w8a8_gemm_nvidia_kernel, probes)])
+        return all_launched_spills(target, probes)
 
     def runners(rows: int) -> list[Callable[[nv_tuning.NvidiaGemmRegimeConfig], torch.Tensor]]:
         out: list[Callable[[nv_tuning.NvidiaGemmRegimeConfig], torch.Tensor]] = []
@@ -398,9 +397,7 @@ def _prepare_nv_gemv(
             )
             for probe_bias, spec in probe_cases
         ]
-        single_spills = max_kernel_spills(
-            target, [(nv_kernels.trellis_dp4a_w8a8_gemv_nvidia_kernel, probes)]
-        )
+        single_spills = all_launched_spills(target, probes)
         return max(single_spills, multi_spills(bs, rows, num_warps, cfg.rows_per_warp, cfg.warps_k))
 
     ring = ColdWeightRing(dev, dtype=torch.uint8, seed=399)
@@ -562,9 +559,7 @@ def _prepare_nv_use_pdl(dev: torch.device, target: AcceleratorTarget) -> StageHa
                 worst_multi,
                 multi_spills(bs, rows, num_warps, cfg.rows_per_warp, cfg.warps_k),
             )
-        single_spills = max_kernel_spills(
-            target, [(nv_kernels.trellis_dp4a_w8a8_gemv_nvidia_kernel, probes)]
-        )
+        single_spills = all_launched_spills(target, probes)
         return max(single_spills, worst_multi)
 
     def runners(_shape: str) -> list[Callable[[bool], torch.Tensor]]:

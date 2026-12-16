@@ -7,7 +7,6 @@ from collections.abc import Sequence
 import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.ops._linear.convrot.int8 import kernels as shared_kernels
 from piper_kernels.ops._linear.convrot.int8._amd import backend as amd_backend
 from piper_kernels.ops._linear.convrot.int8._amd import tuning as amd_tuning
 
@@ -22,7 +21,7 @@ from ..engine import (
     compress_rules,
     register_stage,
 )
-from ._harness import KernelProbeGroup, build_gemm_harness, build_multi_gemm_harness
+from ._harness import build_gemm_harness, build_multi_gemm_harness
 
 _AMD = VendorPlugin(
     backends=("hip",),
@@ -120,21 +119,21 @@ def _prepare_amd_gemm(
     prod = _AMD.resolve_prod(target)
     make_be = _AMD.rules_backend(target, "gemm", lambda cfg: amd_tuning.AmdGemmRule(cfg=cfg))
 
-    def spill_groups(
+    def spill_shapes(
         cfg: amd_tuning.AmdGemmConfig,
-    ) -> tuple[Sequence[KernelProbeGroup], bool]:
+    ) -> tuple[Sequence[tuple[int, int, int]], bool]:
         # Probe both short K (seed=0) and long K=4096 with >=64 tiles (accumulator_seed=0x155555 on
         # gfx1201), plus ragged N/K and biased/unbiased variants.
         probe_shapes = [(max(64, cfg.block_m), 512, 256), (max(64, cfg.block_m) + 1, 513, 272)]
         if prod.gemm.use_int8_accumulator_seed:
             probe_shapes.append((max(128, cfg.block_m) * 4, max(256, cfg.block_n) * 16, 4096))
-        return ((shared_kernels.int8_gemm_kernel, probe_shapes),), True
+        return probe_shapes, True
 
     return build_gemm_harness(
         dev,
         target,
         make_backend_for_cfg=make_be,
-        spill_probe_groups=spill_groups,
+        spill_probe_shapes=spill_shapes,
         workloads_for_shape=lambda s: _amd_gemm_workloads(s[0], s[1]),
         runner_seed_base=200,
         spill_seed_base=720,

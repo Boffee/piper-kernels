@@ -13,13 +13,12 @@ from piper_kernels.attention._qkv_prepare._nvidia import backend as nv_backend
 from piper_kernels.attention._qkv_prepare._nvidia import tuning as nv_tuning
 from piper_kernels.attention._qkv_prepare.contracts import QKVPreparePlan
 from piper_kernels.attention._qkv_prepare.dispatch import launch_prepare_attention_qkv
-from piper_kernels.attention._qkv_prepare.kernels import qkv_prepare_kernel
 
 from ..engine import (
     StageDefinition,
     StageHarness,
+    all_launched_spills,
     compress_crossover_threshold,
-    max_kernel_spills,
     pdl_toggle_space,
     register_stage,
     resolve_prod_tuning,
@@ -71,7 +70,7 @@ def _prepare_nv_pdl(dev: torch.device, target: AcceleratorTarget) -> StageHarnes
             for head_dim in HEAD_DIMS
             for qh, kvh, rope_dim in qkv_workloads(head_dim)
         ]
-        return max_kernel_spills(target, ((qkv_prepare_kernel, probes),))
+        return all_launched_spills(target, probes)
 
     def _run_one(
         fix: QkvFixture,

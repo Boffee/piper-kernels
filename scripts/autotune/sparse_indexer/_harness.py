@@ -142,18 +142,17 @@ def build_sparse_indexer_stage_harness[CfgT](
     target: AcceleratorTarget,
     *,
     workloads: Sequence[SparseIndexerWorkloadSpec],
-    spill_pairs: (
-        Sequence[tuple[object, Sequence[SparseIndexerWorkloadSpec]]]
-        | Callable[[CfgT], Sequence[tuple[object, Sequence[SparseIndexerWorkloadSpec]]]]
+    spill_workloads: (
+        Sequence[SparseIndexerWorkloadSpec] | Callable[[CfgT], Sequence[SparseIndexerWorkloadSpec]]
     ),
     make_be: Callable[[CfgT], SparseIndexerBackend],
     seed_base: int = 100,
 ) -> StageHarness[str, CfgT]:
-    """Build a Model C harness running ``workloads`` and probing ``spill_pairs``."""
+    """Build a Model C harness running ``workloads`` and auto-probing spills."""
     return build_workload_stage_harness(
         target,
         workloads=workloads,
-        spill_pairs=spill_pairs,
+        spill_workloads=spill_workloads,
         make_be=make_be,
         make_fixture=lambda spec, seed: make_sparse_indexer_fixture(dev, spec, seed=seed),
         run_fixture=run_sparse_indexer_fixture,

@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 from piper_kernels.attention._projected.convrot.int8_piper._nvidia import backend as nv_backend
-from piper_kernels.attention._projected.convrot.int8_piper._nvidia import kernels as nv_kernels
 from piper_kernels.attention._projected.convrot.int8_piper._nvidia import tuning as nv_tuning
-from piper_kernels.attention._projected.convrot.int8_piper.contracts import ProjectionOperation
 
 from ..engine import CandidateFamily, Guard, Refine, StageReport, VendorPlugin
 from ._harness import DenseProjectionVendor, register_projection_stage
@@ -101,12 +99,6 @@ def build_nvidia_projection_rules(
     return tuple(rules)
 
 
-_NVIDIA_GLUON_KERNELS: dict[ProjectionOperation, object] = {
-    "query": nv_kernels.int8_piper_project_query_nvidia_kernel,
-    "key": nv_kernels.int8_piper_project_key_nvidia_kernel,
-    "value": nv_kernels.int8_piper_project_value_nvidia_kernel,
-}
-
 _NVIDIA_VENDOR = DenseProjectionVendor(
     plugin=VendorPlugin(
         backends=("cuda",),
@@ -114,7 +106,6 @@ _NVIDIA_VENDOR = DenseProjectionVendor(
         resolve=nv_tuning.resolve_arch_tuning,
         make_backend=nv_backend.make_backend,
     ),
-    gluon_kernels=_NVIDIA_GLUON_KERNELS,
     qk_quantization="per_thread",
     shapes=NVIDIA_PROJECTION_SHAPES,
     match_rule=lambda stage, d, g: nv_tuning.match_projection_rule(

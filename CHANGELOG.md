@@ -14,15 +14,26 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
   upgraded `Refine` screening under `coarse_anchor_only` to evaluate seeds and neighbors across
   all workload runners apples-to-apples, and added recursive `leaf_coverage_summary()` reporting
   (`writable` / `invariant` / `untuned`) in `--list`.
+- `scripts/autotune`: added `all_launched_spills` (zero-launch single-pass spill inspection across
+  every Triton/Gluon kernel launched by a workload probe, automatically setting AMDGPU SGPR checks
+  on HIP targets) and `build_shaped_workload_harness` (multi-shape workload/spill/runner harness
+  builder).
 
 ### Changed
 
+- `scripts/autotune`: migrated all NVIDIA and AMD autotune plugins onto `all_launched_spills` and
+  `build_shaped_workload_harness` / `build_workload_stage_harness(..., spill_workloads=...)`,
+  removing manual kernel-list spill wiring, duplicate multi-kernel probe passes, and superseded
+  `max_kernel_spills` / `spill_pairs` machinery.
 - `piper_kernels` (NVIDIA `sm120` RTX 5090): refreshed `moe.trellis_gemv`, `moe.int8_gemv`, and
   `trellis_linear.scratch` under the upgraded cold-L2 CUDA Graph + full-runner `Refine` engine
   (+4–6% on 3 `moe.trellis_gemv` buckets, 0 B spills).
 
 ### Fixed
 
+- `scripts/autotune`: recovered pre-warp-specialization `num_warps` from `glir`/`ttgir` in
+  `cuda_spill_stores` so standalone spill checks on `gl.warp_specialize` Gluon kernels (such as
+  `trellis_kv.frozen`) do not fail recompilation with expanded consumer+producer warp counts.
 - `scripts/autotune`: added `bs=32` small-batch (`rows=64/128/256`) workloads to
   `trellis_linear.scratch` so `tma_large_weight_max_small_batch` is exercised during tuning.
 

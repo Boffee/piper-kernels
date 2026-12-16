@@ -2,21 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
-
 import torch
 
 from piper_kernels._input_activations import InputActivation
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.ops._moe import dispatch as moe_dispatch
 from piper_kernels.ops._moe._nvidia import backend as nv_backend
-from piper_kernels.ops._moe._nvidia import kernels as nv_kernels
 from piper_kernels.ops._moe._nvidia import tuning as nv_tuning
 from piper_kernels.ops._moe._tuning import Int8PrefillConfig
-from piper_kernels.ops._moe.kernels import (
-    moe_int8_down_fused_kernel,
-    moe_int8_gemv_kernel,
-)
 
 from ..engine import (
     CandidateFamily,
@@ -26,21 +18,20 @@ from ..engine import (
     StageHarness,
     StageReport,
     VendorPlugin,
+    build_shaped_workload_harness,
     compress_rules,
-    max_kernel_spills,
     register_stage,
 )
 from ._harness import (
     INT8_PREFILL_BLOCK_M_GUARD,
-    MoEFixture,
     MoEWorkloadSpec,
     make_moe_field_prepare,
     make_moe_fixture,
-    make_moe_runner,
     make_trellis_gluon_prepare,
     register_epilogue_stage,
     register_int8_prefill_stage,
     register_trellis_scratch_stage,
+    run_moe_fixture,
 )
 
 _NV = VendorPlugin(
@@ -200,10 +191,7 @@ INT8_GEMV = _NV.register_field_stage(
         _NV,
         "int8_gemv",
         workloads=_NV_INT8_GEMV_WORKLOADS,
-        spill_pairs=(
-            (moe_int8_gemv_kernel, (_NV_INT8_GEMV_WORKLOADS[0], _NV_INT8_GEMV_WORKLOADS[3])),
-            (moe_int8_down_fused_kernel, (_NV_INT8_GEMV_WORKLOADS[0],)),
-        ),
+        spill_workloads=(_NV_INT8_GEMV_WORKLOADS[0], _NV_INT8_GEMV_WORKLOADS[3]),
         seed_base=200,
     ),
     # Cold-L2 CUDA Graph eliminates Python dispatch gaps while reading cold weights from DRAM.
@@ -289,67 +277,20 @@ def _prepare_nv_trellis_gemv(
     make_be = _NV.rules_backend(
         target, "trellis_gemv", _nv_trellis_gemv_candidate_rule, prepend=True
     )
-
-    fixture_by_spec: dict[MoEWorkloadSpec, MoEFixture] = {}
-
-    def _get_spill_fixture(spec: MoEWorkloadSpec) -> MoEFixture:
-        if spec not in fixture_by_spec:
-            fixture_by_spec[spec] = make_moe_fixture(dev, spec, seed=720 + len(fixture_by_spec))
-        return fixture_by_spec[spec]
-
-    spill_fixtures = {
-        shape: tuple(
-            _get_spill_fixture(spec)
-            for spec in _nv_trellis_gemv_workloads(shape)[: (1 if shape[0] else 2)]
-        )
-        for shape in _NV_TRELLIS_GEMV_SHAPES
-    }
-
-    def spills(shape: _NvTrellisGemvShape, cfg: nv_tuning.NvidiaTrellisGemvConfig) -> int:
-        batched, is_down, _bs = shape
-        be = make_be(shape, cfg)
-        fixes = spill_fixtures[shape]
-        if batched:
-            fix = fixes[0]
-            probes = (
-                (
-                    nv_kernels.moe_trellis_dp4a_w8a8_gemv_nvidia_kernel,
-                    [lambda: moe_dispatch.run_moe_ffn(fix.operands, backend=be)],
-                ),
-            )
-        else:
-            unfused_fix, fused_fix = fixes
-            fused_kernel = (
-                nv_kernels.moe_trellis_dp4a_w8a8_down_fused_nvidia_kernel
-                if is_down
-                else nv_kernels.moe_trellis_dp4a_w8a8_up_swiglu_nvidia_kernel
-            )
-            probes = (
-                (
-                    nv_kernels.moe_trellis_dp4a_w8a8_gemv_nvidia_kernel,
-                    [lambda: moe_dispatch.run_moe_ffn(unfused_fix.operands, backend=be)],
-                ),
-                (
-                    fused_kernel,
-                    [lambda: moe_dispatch.run_moe_ffn(fused_fix.operands, backend=be)],
-                ),
-            )
-        return max_kernel_spills(target, probes)
-
-    def runners(
-        shape: _NvTrellisGemvShape,
-    ) -> list[Callable[[nv_tuning.NvidiaTrellisGemvConfig], torch.Tensor]]:
-        return [
-            make_moe_runner(
-                lambda cfg, s=shape: make_be(s, cfg),
-                make_moe_fixture(
-                    dev, spec, seed=300 + int(shape[0]) * 50 + int(shape[1]) * 17 + shape[2] + idx
-                ),
-            )
-            for idx, spec in enumerate(_nv_trellis_gemv_workloads(shape))
-        ]
-
-    return StageHarness(runners=runners, spills=spills)
+    return build_shaped_workload_harness(
+        target,
+        workloads=_nv_trellis_gemv_workloads,
+        spill_workloads=lambda shape, _cfg: _nv_trellis_gemv_workloads(shape)[
+            : (1 if shape[0] else 2)
+        ],
+        make_be=make_be,
+        make_fixture=lambda spec, seed: make_moe_fixture(dev, spec, seed=seed),
+        run_fixture=run_moe_fixture,
+        seed_base=220,
+        runner_seed=lambda shape, _spec, idx: (
+            300 + int(shape[0]) * 50 + int(shape[1]) * 17 + shape[2] + idx
+        ),
+    )
 
 
 TRELLIS_GEMV = register_stage(
@@ -517,7 +458,6 @@ TRELLIS_GLUON = register_stage(
         candidate_rule=_nv_trellis_gluon_candidate_rule,
         prepare=make_trellis_gluon_prepare(
             _NV,
-            kernel=nv_kernels.moe_trellis_w8a8_gemm_nvidia_kernel,
             build_probe_rules=lambda shape, cfg: (
                 nv_tuning.NvidiaTrellisGluonRule(is_bs256=shape[0], cfg=cfg),
                 nv_tuning.NvidiaTrellisGluonRule(is_bs256=not shape[0], cfg=cfg),
@@ -579,10 +519,7 @@ USE_PDL = _NV.register_pdl_stage(
         _NV,
         "use_pdl",
         workloads=_NV_PDL_WORKLOADS,
-        spill_pairs=(
-            (nv_kernels.moe_trellis_dp4a_w8a8_up_swiglu_nvidia_kernel, (_NV_PDL_WORKLOADS[0],)),
-            (nv_kernels.moe_trellis_dp4a_w8a8_down_fused_nvidia_kernel, (_NV_PDL_WORKLOADS[0],)),
-        ),
+        spill_workloads=(_NV_PDL_WORKLOADS[0],),
         seed_base=600,
     ),
 )

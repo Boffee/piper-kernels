@@ -11,7 +11,6 @@ import torch
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention._piper._nvidia import launch as nv_launch
 from piper_kernels.attention._piper._nvidia import tuning as nv_tuning
-from piper_kernels.attention._piper._nvidia.kernels import piper_attention_nvidia_kernel
 from piper_kernels.attention._piper._tuning import HEAD_DIM_VALUES
 from piper_kernels.attention._piper.contracts import (
     WINDOW_MODES,
@@ -184,7 +183,6 @@ def _prepare_nvidia_attention(
     return build_attention_harness(
         dev,
         target,
-        kernel=piper_attention_nvidia_kernel,
         qk_quantization="per_thread",
         seed_base=100,
         make_runner=_make_runner,

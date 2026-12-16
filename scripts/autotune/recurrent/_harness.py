@@ -21,16 +21,9 @@ from piper_kernels.ops._recurrent._tuning import (
 from piper_kernels.ops._recurrent.contracts import RecurrentBackend
 from piper_kernels.ops._recurrent.dispatch import launch_causal_conv1d, launch_gated_delta_net
 from piper_kernels.ops._recurrent.kernels import (
-    causal_conv1d_commit_state_kernel,
-    causal_conv1d_prefill_kernel,
-    causal_conv1d_step_kernel,
-    gdn_chunk_kkt_cumsum_kernel,
     gdn_chunk_output_kernel,
-    gdn_chunk_solve_tril_kernel,
     gdn_chunk_state_scan_kernel,
     gdn_chunk_wy_kernel,
-    gdn_prepare_qk_kernel,
-    gdn_recurrent_kernel,
 )
 
 from ..engine import (
@@ -39,10 +32,11 @@ from ..engine import (
     StageHarness,
     StageReport,
     VendorPlugin,
+    all_launched_spills,
+    build_shaped_workload_harness,
     collapse_runs,
     compress_rules,
     is_benchmarking,
-    max_kernel_spills,
     prune_subsumed_rules,
     register_stage,
     unaligned_spills,
@@ -335,14 +329,11 @@ def build_conv1d_harness(
     def spills(channels: int, cfg: Conv1dConfig) -> int:
         be = make_be(channels, cfg)
         step_fix, prefill_fix = _fixtures(channels)
-        step_probe = partial(run_conv1d_fixture, step_fix, be)
-        prefill_probe = partial(run_conv1d_fixture, prefill_fix, be)
-        return max_kernel_spills(
+        return all_launched_spills(
             target,
             [
-                (causal_conv1d_step_kernel, step_probe),
-                (causal_conv1d_prefill_kernel, prefill_probe),
-                (causal_conv1d_commit_state_kernel, prefill_probe),
+                partial(run_conv1d_fixture, step_fix, be),
+                partial(run_conv1d_fixture, prefill_fix, be),
             ],
         )
 
@@ -366,47 +357,18 @@ def build_gdn_recurrent_harness[ShapeT, CfgT](
     seed_base: int,
 ) -> StageHarness[ShapeT, CfgT]:
     """Build a Model C harness for recurrent GDN decode stages."""
-
-    @cache
-    def _spill_fixture(spec: GdnWorkloadSpec) -> GdnFixture:
-        return make_gdn_fixture(
-            dev,
-            spec,
-            seed=seed_base + 500 + spec.batch + spec.seq_len + spec.d_k + spec.d_v,
-        )
-
-    def spills(shape: ShapeT, cfg: CfgT) -> int:
-        be = make_be(shape, cfg)
-        probes = [
-            partial(run_gdn_fixture, _spill_fixture(spec), be)
-            for spec in spill_specs_for_shape(shape)
-        ]
-        return max_kernel_spills(target, [(gdn_recurrent_kernel, probes)])
-
-    def _run(fix: GdnFixture, shape: ShapeT, cfg: CfgT) -> torch.Tensor:
-        return run_gdn_fixture(fix, make_be(shape, cfg))
-
-    def runners(shape: ShapeT) -> list[Callable[[CfgT], torch.Tensor]]:
-        return [
-            partial(
-                _run,
-                make_gdn_fixture(dev, spec, seed=seed_base + idx * 17 + spec.d_k + spec.seq_len),
-                shape,
-            )
-            for idx, spec in enumerate(workloads_for_shape(shape))
-        ]
-
-    return StageHarness(runners=runners, spills=spills, check=gdn_parity_check)
-
-
-_CHUNK_KERNELS = (
-    gdn_prepare_qk_kernel,
-    gdn_chunk_kkt_cumsum_kernel,
-    gdn_chunk_solve_tril_kernel,
-    gdn_chunk_wy_kernel,
-    gdn_chunk_state_scan_kernel,
-    gdn_chunk_output_kernel,
-)
+    return build_shaped_workload_harness(
+        target,
+        workloads=workloads_for_shape,
+        spill_workloads=lambda shape, _cfg: spill_specs_for_shape(shape),
+        make_be=make_be,
+        make_fixture=lambda spec, seed: make_gdn_fixture(dev, spec, seed=seed),
+        run_fixture=run_gdn_fixture,
+        seed_base=seed_base,
+        runner_seed=lambda _shape, spec, idx: seed_base + idx * 17 + spec.d_k + spec.seq_len,
+        spill_seed=lambda spec: seed_base + 500 + spec.batch + spec.seq_len + spec.d_k + spec.d_v,
+        check=gdn_parity_check,
+    )
 
 
 def build_gdn_chunk_harness(
@@ -451,7 +413,7 @@ def build_gdn_chunk_harness(
         probes = [
             partial(run_gdn_fixture, _spill_fixture(dt, block_k, d_v), be) for dt in probe_dtypes
         ]
-        runtime_spills = max_kernel_spills(target, [(kernel, probes) for kernel in _CHUNK_KERNELS])
+        runtime_spills = all_launched_spills(target, probes)
         if target.is_nvidia_cuda:
             out_variants: tuple[tuple[dict[str, str], dict[str, object]], ...] = (
                 (

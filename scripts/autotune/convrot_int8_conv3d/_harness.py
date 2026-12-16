@@ -10,7 +10,7 @@ from typing import Any, Protocol
 import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.ops._conv3d.convrot.int8 import dispatch, kernels
+from piper_kernels.ops._conv3d.convrot.int8 import dispatch
 from piper_kernels.ops._conv3d.convrot.int8.contracts import (
     Conv3dOperands,
     Conv3dPlanInputs,
@@ -24,10 +24,10 @@ from piper_kernels.ops._conv3d.convrot.int8.contracts import (
 from ..engine import (
     StageHarness,
     StageReport,
+    all_launched_spills,
     collapse_interior_ties,
     collapse_runs,
     default_int8_parity,
-    max_kernel_spills,
     prune_identical_tiers,
 )
 
@@ -299,10 +299,7 @@ def build_preparation_harness[ShapeT](
         probes = [
             partial(_run_fixture, _spill_fixture(ch, gn), cfg) for ch, gn in spill_specs(shape)
         ]
-        return max_kernel_spills(
-            target,
-            ((kernels.conv3d_int8_prepare_channelwise_kernel, probes),),
-        )
+        return all_launched_spills(target, probes)
 
     def runners(shape: ShapeT) -> list[Callable[[PreparationConfigLike], torch.Tensor]]:
         out: list[Callable[[PreparationConfigLike], torch.Tensor]] = []
@@ -388,7 +385,7 @@ def build_convolution_harness[CfgT: ConvolutionConfigLike](
             for ch, out, fr, h, w in spill_probe_specs(cfg)
             for ep in (False, True)
         ]
-        return max_kernel_spills(target, ((kernels.conv3d_int8_kernel, probes),))
+        return all_launched_spills(target, probes)
 
     def runners(shape: ConvolutionShape) -> list[Callable[[CfgT], torch.Tensor]]:
         rows, out_tier = shape

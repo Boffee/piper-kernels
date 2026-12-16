@@ -252,16 +252,12 @@ def test_tc_spill_probes_respect_max_fused_rows_cutoff(
 
         probed_by_kernel.clear()
         assert harness.spills("tc", cfg_16) == 0
-        assert len(probed_by_kernel) == 2
-        for _kernel, rows_seen in probed_by_kernel:
-            assert rows_seen == expected_16
-            assert all(r <= 16 for r in rows_seen)
-            assert 24 not in rows_seen
+        assert probed_by_kernel == [(None, expected_16)]
+        assert all(r <= 16 for r in probed_by_kernel[0][1])
+        assert 24 not in probed_by_kernel[0][1]
 
         for cutoff_cfg in (cfg_32, cfg_64):
             probed_by_kernel.clear()
             assert harness.spills("tc", cutoff_cfg) == 0
-            assert len(probed_by_kernel) == 2
-            for _kernel, rows_seen in probed_by_kernel:
-                assert rows_seen == expected_32_64
-                assert 24 in rows_seen
+            assert probed_by_kernel == [(None, expected_32_64)]
+            assert 24 in probed_by_kernel[0][1]

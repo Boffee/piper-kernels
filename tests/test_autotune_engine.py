@@ -399,6 +399,94 @@ def test_triton_spills_reports_cached_hits_and_rejects_unlaunched_probes(
     monkeypatch.setattr(JITFunction, "run", orig_jit_run)
 
 
+def test_all_launched_spills_captures_all_kernels_and_validates_contracts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify all_launched_spills captures multi-kernel warmup compiles, SGPR flags, and guards."""
+
+    class _FakeJit(JITFunction):
+        def __init__(self, name: str, compiled: object) -> None:
+            self._compiled = compiled
+            self.__name__ = name
+
+    compiled_clean = SimpleNamespace(
+        metadata=SimpleNamespace(global_scratch_size=0),
+        n_spills=0,
+        asm={"amdgcn": "vgpr_spill_count: 0\nsgpr_spill_count: 0\n"},
+    )
+    compiled_sgpr = SimpleNamespace(
+        metadata=SimpleNamespace(global_scratch_size=0),
+        n_spills=0,
+        asm={"amdgcn": "vgpr_spill_count: 0\nsgpr_spill_count: 4\n"},
+    )
+    compiled_spill = SimpleNamespace(
+        metadata=SimpleNamespace(global_scratch_size=0),
+        n_spills=0,
+        asm={"amdgcn": "vgpr_spill_count: 4\nsgpr_spill_count: 0\n"},
+    )
+    seen_warmups: list[bool] = []
+
+    def _stub_jit_run(jit_self: object, *_args: object, **kwargs: object) -> object:
+        seen_warmups.append(bool(kwargs.get("warmup", False)))
+        return jit_self._compiled  # type: ignore[attr-defined]
+
+    def _fail_sync() -> None:
+        raise AssertionError("all_launched_spills must not synchronize GPU")
+
+    monkeypatch.setattr(JITFunction, "run", _stub_jit_run)
+    monkeypatch.setattr(torch.cuda, "synchronize", _fail_sync)
+
+    jit_clean = _FakeJit("jit_clean", compiled_clean)
+    jit_sgpr = _FakeJit("jit_sgpr", compiled_sgpr)
+    jit_spill = _FakeJit("jit_spill", compiled_spill)
+    sm120 = AcceleratorTarget("cuda", "sm120")
+    gfx1201 = AcceleratorTarget("hip", "gfx1201")
+
+    assert (
+        engine.all_launched_spills(
+            sm120,
+            lambda: (jit_clean.run(warmup=False), jit_spill.run(warmup=False)),
+        )
+        == 4
+    )
+    assert seen_warmups == [True, True]
+    assert JITFunction.run is _stub_jit_run
+
+    # AMD targets automatically include SGPR spills; CUDA targets do not.
+    assert engine.all_launched_spills(sm120, lambda: jit_sgpr.run(warmup=False)) == 0
+    assert engine.all_launched_spills(gfx1201, lambda: jit_sgpr.run(warmup=False)) == 4
+
+    # require_kernels validates presence and names any missing kernels.
+    assert (
+        engine.all_launched_spills(
+            sm120,
+            lambda: (jit_clean.run(warmup=False), jit_spill.run(warmup=False)),
+            require_kernels=(jit_clean, jit_spill),
+        )
+        == 4
+    )
+    with pytest.raises(RuntimeError, match="jit_sgpr"):
+        engine.all_launched_spills(
+            sm120,
+            lambda: jit_clean.run(warmup=False),
+            require_kernels=(jit_clean, jit_sgpr),
+        )
+
+    # Any probe that launches zero kernels fails unless allow_empty=True.
+    with pytest.raises(RuntimeError, match="did not launch any Triton/Gluon kernel"):
+        engine.all_launched_spills(sm120, [lambda: jit_clean.run(warmup=False), lambda: None])
+    assert (
+        engine.all_launched_spills(
+            sm120,
+            [lambda: jit_clean.run(warmup=False), lambda: None],
+            allow_empty=True,
+        )
+        == 0
+    )
+    with pytest.raises(ValueError, match="at least one probe"):
+        engine.all_launched_spills(sm120, [])
+
+
 def test_cuda_ptxas_spill_sidecar_parsing_and_precedence(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -474,6 +562,40 @@ def test_cuda_ptxas_spill_sidecar_parsing_and_precedence(
         fake = _FakeCudaKernel()
         assert engine.triton_spills(fake, lambda: fake.run(clean_cuda)) == 0
         assert engine.triton_spills(fake, lambda: fake.run(spilling_cuda)) == 104
+
+        # Warp-specialized Gluon kernels expand metadata.num_warps (e.g. 8 -> 12) after lowering;
+        # cuda_spill_stores must recover pre-WS num_warps from glir/ttgir before recompiling.
+        seen_opts: list[dict[str, object]] = []
+
+        def _fake_compile(
+            src: object,
+            *,
+            target: object,
+            options: dict[str, object],
+        ) -> SimpleNamespace:
+            _ = src, target
+            seen_opts.append(dict(options))
+            sys.stdout.write("0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\n")
+            return SimpleNamespace(hash="ws_hash", name="ws_kernel")
+
+        class _FakeMeta:
+            target = GPUTarget("cuda", 120, 32)
+            num_warps = 12
+
+            def _asdict(self) -> dict[str, object]:
+                return {"num_warps": 12, "num_stages": 3}
+
+        ws_compiled = SimpleNamespace(
+            hash="ws_hash",
+            metadata=_FakeMeta(),
+            n_spills=0,
+            src=object(),
+            asm={"glir": 'module attributes {"ttg.num-warps" = 8 : i32} {}'},
+        )
+        monkeypatch.setattr(triton, "compile", _fake_compile)
+        assert _precompile.cuda_spill_stores(ws_compiled) == 0
+        assert len(seen_opts) == 1
+        assert seen_opts[0]["num_warps"] == 8
 
 
 def test_tune_stage_tracks_rejections_clones_refs_and_memoizes_spills(
@@ -1492,14 +1614,15 @@ def test_vendor_plugin_and_pdl_helpers() -> None:
     assert pdl_space[1].when is engine.PDL_SUPPORT_GUARD
 
 
-def test_workload_stage_harness_and_max_kernel_spills(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify max_kernel_spills and build_workload_stage_harness cache fixtures & set AMD SGPR."""
+def test_workload_and_shaped_stage_harnesses(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify build_workload_stage_harness and build_shaped_workload_harness caching & spills."""
 
     @dataclass(frozen=True)
     class _Cfg:
         val: int
 
     gfx1201 = AcceleratorTarget("hip", "gfx1201")
+    sm120 = AcceleratorTarget("cuda", "sm120")
     spill_calls: list[tuple[object, int, bool]] = []
 
     def _fake_spills(
@@ -1529,9 +1652,7 @@ def test_workload_stage_harness_and_max_kernel_spills(monkeypatch: pytest.Monkey
     harness = engine.build_workload_stage_harness(
         gfx1201,
         workloads=("w0", "w1"),
-        spill_pairs=lambda cfg: (
-            (("k_a", ("w0", "w1")), ("k_b", ("w0",))) if cfg.val > 0 else (("k_a", ("w0",)),)
-        ),
+        spill_workloads=lambda cfg: ("w0", "w1") if cfg.val > 0 else (),
         make_be=lambda cfg: cfg.val,
         make_fixture=_make_fix,
         run_fixture=_run_fix,
@@ -1539,13 +1660,48 @@ def test_workload_stage_harness_and_max_kernel_spills(monkeypatch: pytest.Monkey
     )
     assert harness.spills is not None
     assert harness.spills("s", _Cfg(3)) == 2
-    assert harness.spills("s", _Cfg(0)) == 1
-    assert spill_calls == [("k_a", 2, True), ("k_b", 1, True), ("k_a", 1, True)]
+    assert harness.spills("s", _Cfg(0)) == 0
+    assert spill_calls == [(None, 2, True)]
     assert made_seeds == [("w0", 510), ("w1", 511)]
     r_list = harness.runners("s")
     assert not callable(r_list)
     assert [int(r(_Cfg(5)).item()) for r in r_list] == [5, 5]
     assert ran[-2:] == [("w0:10", 5), ("w1:11", 5)]
+
+    # Multi-shape harness with custom runner_seed / spill_seed and cached spill fixtures.
+    spill_calls.clear()
+    made_seeds.clear()
+    ran.clear()
+    shaped = engine.build_shaped_workload_harness(
+        sm120,
+        workloads=lambda sh: (f"{sh}_a", f"{sh}_b"),
+        spill_workloads=lambda sh, cfg: (f"{sh}_a",) if cfg.val > 0 else (),
+        make_be=lambda sh, cfg: sh * 10 + cfg.val,
+        make_fixture=_make_fix,
+        run_fixture=_run_fix,
+        runner_seed=lambda sh, _spec, idx: sh * 100 + idx,
+        spill_seed=lambda spec: 900 + len(spec),
+    )
+    assert shaped.spills is not None
+    assert shaped.spills(2, _Cfg(1)) == 1
+    assert shaped.spills(2, _Cfg(2)) == 1  # reuses cached spill fixture
+    assert shaped.spills(2, _Cfg(0)) == 0
+    assert spill_calls == [(None, 1, False), (None, 1, False)]
+    assert made_seeds == [("2_a", 903)]
+    shaped_runners = shaped.runners(3)
+    assert not callable(shaped_runners)
+    assert [int(r(_Cfg(4)).item()) for r in shaped_runners] == [34, 34]
+    assert ran[-2:] == [("3_a:300", 34), ("3_b:301", 34)]
+
+    no_spill_shaped = engine.build_shaped_workload_harness(
+        sm120,
+        workloads=lambda sh: (f"{sh}_a",),
+        spill_workloads=None,
+        make_be=lambda sh, cfg: sh + cfg.val,
+        make_fixture=_make_fix,
+        run_fixture=_run_fix,
+    )
+    assert no_spill_shaped.spills is None
 
 
 def test_tune_stage_materializes_runners_before_precompile_capture(

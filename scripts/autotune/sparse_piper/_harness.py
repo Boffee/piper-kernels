@@ -36,7 +36,6 @@ from piper_kernels.attention._sparse_piper.contracts import (
     SparsePiperBackend,
 )
 from piper_kernels.attention._sparse_piper.dispatch import run_sparse_piper_attention
-from piper_kernels.attention._sparse_piper.kernels import sparse_piper_minmax_scores_kernel
 from piper_kernels.attention._sparse_piper.reference import reference_sparse_piper_attention
 
 from .._precompile import is_capturing
@@ -46,9 +45,9 @@ from ..engine import (
     StageHarness,
     StageReport,
     VendorPlugin,
+    all_launched_spills,
     build_workload_stage_harness,
     collapse_runs,
-    max_kernel_spills,
     register_stage,
 )
 
@@ -410,7 +409,6 @@ def build_minmax_score_harness[CfgT](
     dev: torch.device,
     target: AcceleratorTarget,
     *,
-    kernel: object,
     make_be: Callable[[CfgT], SparsePiperBackend],
     seed_base: int = 100,
 ) -> StageHarness[int, CfgT]:
@@ -425,9 +423,9 @@ def build_minmax_score_harness[CfgT](
             return 0
         fix = _fixture(query_blocks)
         be = make_be(cfg)
-        return max_kernel_spills(
+        return all_launched_spills(
             target,
-            [(kernel, lambda _fix=fix, _be=be: run_minmax_score_fixture(_fix, _be))],
+            lambda _fix=fix, _be=be: run_minmax_score_fixture(_fix, _be),
         )
 
     def runners(query_blocks: int) -> Callable[[CfgT], torch.Tensor]:
@@ -443,7 +441,6 @@ def build_attention_harness[ShapeT, CfgT](
     *,
     base_backend: SparsePiperBackend,
     workloads_for_shape: Callable[[ShapeT], Sequence[AttentionWorkloadSpec]],
-    kernel: object,
     make_be: Callable[[CfgT], SparsePiperBackend],
     seed_base: int = 200,
 ) -> StageHarness[ShapeT, CfgT]:
@@ -472,7 +469,7 @@ def build_attention_harness[ShapeT, CfgT](
             for spec in workloads_for_shape(shape)
             for fix in (_fixture(spec),)
         ]
-        return max_kernel_spills(target, [(kernel, probes)])
+        return all_launched_spills(target, probes)
 
     def runners(shape: ShapeT) -> list[Callable[[CfgT], torch.Tensor]]:
         out: list[Callable[[CfgT], torch.Tensor]] = []
@@ -499,9 +496,8 @@ def build_prep_harness[CfgT](
     target: AcceleratorTarget,
     *,
     workloads: Sequence[AttentionWorkloadSpec],
-    spill_pairs: (
-        Sequence[tuple[object, Sequence[AttentionWorkloadSpec]]]
-        | Callable[[CfgT], Sequence[tuple[object, Sequence[AttentionWorkloadSpec]]]]
+    spill_workloads: (
+        Sequence[AttentionWorkloadSpec] | Callable[[CfgT], Sequence[AttentionWorkloadSpec]]
     ),
     make_be: Callable[[CfgT], SparsePiperBackend],
     seed_base: int = 300,
@@ -523,7 +519,7 @@ def build_prep_harness[CfgT](
     return build_workload_stage_harness(
         target,
         workloads=workloads,
-        spill_pairs=spill_pairs,
+        spill_workloads=spill_workloads,
         make_be=make_be,
         make_fixture=lambda spec, _seed: _fixture(spec),
         run_fixture=run_attention_fixture,
@@ -575,7 +571,6 @@ def register_minmax_score_stage[ArchT: _HasMinmaxScore, BackendT: SparsePiperBac
         return build_minmax_score_harness(
             dev,
             target,
-            kernel=sparse_piper_minmax_scores_kernel,
             make_be=make_be,
             seed_base=seed_base,
         )

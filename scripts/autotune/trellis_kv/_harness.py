@@ -44,8 +44,8 @@ from ..engine import (
     StageHarness,
     StageReport,
     VendorPlugin,
+    all_launched_spills,
     compress_rules,
-    max_kernel_spills,
     register_stage,
     unaligned_spills,
 )
@@ -550,7 +550,6 @@ def make_frozen_spill_probe[CfgT](
     dev: torch.device,
     target: AcceleratorTarget,
     *,
-    kernel_for_cfg: Callable[[CfgT], object],
     make_be: Callable[[int, CfgT], TrellisKVBackend],
 ) -> Callable[[tuple[int, int], CfgT], int]:
     """Build a worst-case bpw=6 windowed register/scratch spill probe for frozen kernels."""
@@ -564,20 +563,15 @@ def make_frozen_spill_probe[CfgT](
 
     def spills(shape: tuple[int, int], cfg: CfgT) -> int:
         d = shape[0]
-        return max_kernel_spills(
+        return all_launched_spills(
             target,
-            [
-                (
-                    kernel_for_cfg(cfg),
-                    lambda: run_attn(
-                        probe_q[d],
-                        pool=pools_bpw6[d],
-                        pages=probe_pages,
-                        window=(64, 0),
-                        backend=make_be(d, cfg),
-                    ),
-                )
-            ],
+            lambda: run_attn(
+                probe_q[d],
+                pool=pools_bpw6[d],
+                pages=probe_pages,
+                window=(64, 0),
+                backend=make_be(d, cfg),
+            ),
         )
 
     return spills
@@ -688,9 +682,7 @@ def prepare_tail_stage(
             )
             for q_p, tail_p, sparse_p in probe_inputs[d]
         ]
-        rt_spills = max_kernel_spills(
-            target, [(trellis_kernels.trellis_kv_live_tail_attn_kernel, rt_probes)]
-        )
+        rt_spills = all_launched_spills(target, rt_probes)
         gqa = 8 if target.is_amd_hip else 4
         pack_modes = (True,) if target.is_amd_hip else ((True, False) if m <= 64 else (False,))
         i64_variants = tuple(
@@ -887,9 +879,9 @@ def prepare_reduce_stage(
         return [_make_runner(split_k, seq_q, d) for seq_q in (1, 16) for d in (128, 256)]
 
     def spills(_split_k: int, cfg: _ReduceCfg) -> int:
-        return max_kernel_spills(
+        return all_launched_spills(
             target,
-            [(reduce_kernel, [lambda fn=fn: fn(cfg) for fn in spill_probes.values()])],
+            [lambda fn=fn: fn(cfg) for fn in spill_probes.values()],
         )
 
     return StageHarness(runners=runners, spills=spills)

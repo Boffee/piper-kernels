@@ -4,11 +4,6 @@ from __future__ import annotations
 
 from piper_kernels.ops._moe_router._nvidia import backend as nv_backend
 from piper_kernels.ops._moe_router._nvidia import tuning as nv_tuning
-from piper_kernels.ops._moe_router.kernels import (
-    moe_router_reduce_topk_kernel,
-    moe_router_splitk_simt_kernel,
-    moe_router_splitk_tc_kernel,
-)
 
 from ..engine import CandidateFamily, Guard, Refine, VendorPlugin
 from ._harness import RouterWorkloadSpec, build_router_stage_harness, register_topk_stage
@@ -106,12 +101,6 @@ _NV_PDL_WORKLOADS: tuple[RouterWorkloadSpec, ...] = (
     ),
 )
 
-_NV_PDL_SPILL_PAIRS = (
-    (moe_router_splitk_simt_kernel, (_NV_PDL_WORKLOADS[0],)),
-    (moe_router_splitk_tc_kernel, (_NV_PDL_WORKLOADS[1],)),
-    (moe_router_reduce_topk_kernel, (_NV_PDL_WORKLOADS[1],)),
-)
-
 TC = _NV.register_field_stage(
     stage_id="moe_router.tc",
     description=(
@@ -137,7 +126,7 @@ TC = _NV.register_field_stage(
         dev,
         tgt,
         workloads=_NV_TC_WORKLOADS,
-        spill_pairs=((moe_router_splitk_tc_kernel, _NV_TC_SPILL_SPECS),),
+        spill_workloads=_NV_TC_SPILL_SPECS,
         make_be=_NV.field_backend(tgt, "tc"),
         seed_base=100,
     ),
@@ -188,7 +177,7 @@ SIMT = _NV.register_field_stage(
         dev,
         tgt,
         workloads=_NV_SIMT_WORKLOADS,
-        spill_pairs=((moe_router_splitk_simt_kernel, _NV_SIMT_SPILL_SPECS),),
+        spill_workloads=_NV_SIMT_SPILL_SPECS,
         make_be=_NV.field_backend(tgt, "simt"),
         seed_base=200,
     ),
@@ -210,7 +199,7 @@ USE_PDL = _NV.register_pdl_stage(
         dev,
         tgt,
         workloads=_NV_PDL_WORKLOADS,
-        spill_pairs=_NV_PDL_SPILL_PAIRS,
+        spill_workloads=_NV_PDL_WORKLOADS,
         make_be=_NV.field_backend(tgt, "use_pdl"),
         seed_base=400,
     ),

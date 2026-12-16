@@ -7,9 +7,7 @@ from collections.abc import Callable
 import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.attention._trellis_kv import kernels as trellis_kernels
 from piper_kernels.attention._trellis_kv._amd import backend as amd_backend
-from piper_kernels.attention._trellis_kv._amd import kernels as amd_kernels
 from piper_kernels.attention._trellis_kv._amd import tuning as amd_tuning
 from piper_kernels.attention._trellis_kv._tuning import Rule, TailConfig
 from piper_kernels.attention._trellis_kv.dispatch import freeze_trellis_kv_pages_dispatch
@@ -21,8 +19,8 @@ from ..engine import (
     StageDefinition,
     StageHarness,
     VendorPlugin,
+    all_launched_spills,
     build_workload_stage_harness,
-    max_kernel_spills,
     register_stage,
 )
 from ._harness import (
@@ -50,17 +48,11 @@ _AMD = VendorPlugin(
 # ---------------------------------------------------------------------------
 
 
-def _frozen_kernel(cfg: amd_tuning.AmdFrozenConfig) -> object:
-    if isinstance(cfg, amd_tuning.AmdDecodeM0Config):
-        return amd_kernels.trellis_kv_decode_m0_amd_kernel
-    return amd_kernels.trellis_kv_prefill_m1_amd_kernel
-
-
 def _prepare_frozen(
     dev: torch.device, target: AcceleratorTarget
 ) -> StageHarness[tuple[int, int], amd_tuning.AmdFrozenConfig]:
     make_be = _AMD.rules_backend(target, "frozen", lambda d, cfg: Rule(d=d, cfg=cfg))
-    spills = make_frozen_spill_probe(dev, target, kernel_for_cfg=_frozen_kernel, make_be=make_be)
+    spills = make_frozen_spill_probe(dev, target, make_be=make_be)
     return prepare_frozen_stage(dev, make_be=make_be, spills_fn=spills)
 
 
@@ -191,14 +183,9 @@ def _prepare_amd_encoder(
     spill_runners = [_runner(1, d, bpw) for d, bpw in _AMD_ENCODER_SPILL_PROBES]
     return StageHarness(
         runners=lambda _s: [_runner(pages, d, bpw) for pages, d, bpw in _AMD_ENCODER_WORKLOADS],
-        spills=lambda _s, cfg: max_kernel_spills(
+        spills=lambda _s, cfg: all_launched_spills(
             target,
-            [
-                (
-                    amd_kernels.trellis_kv_viterbi_encode_paged_amd_kernel,
-                    [lambda fn=fn: fn(cfg) for fn in spill_runners],
-                )
-            ],
+            [lambda fn=fn: fn(cfg) for fn in spill_runners],
         ),
         check=lambda ref, out: bool(torch.equal(ref, out)),
     )
@@ -262,11 +249,7 @@ def _prepare_amd_quant(
     return build_workload_stage_harness(
         target,
         workloads=_AMD_QUANT_WORKLOADS,
-        spill_pairs=lambda cfg: (
-            ()
-            if cfg.last_cta_max_tokens <= 0
-            else ((trellis_kernels.trellis_kv_split_reduce_unrotate_kernel, ((1, 128), (1, 256))),)
-        ),
+        spill_workloads=lambda cfg: () if cfg.last_cta_max_tokens <= 0 else ((1, 128), (1, 256)),
         make_be=_AMD.field_backend(target, "quant"),
         make_fixture=_make_fix,
         run_fixture=lambda fix, be: run_attn(

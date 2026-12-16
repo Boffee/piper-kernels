@@ -108,10 +108,7 @@ def test_trellis_kv_vendor_stage_spill_probes_and_guards(
     monkeypatch.setattr(
         engine,
         "triton_spills",
-        make_fake_triton_spills(
-            expected_kernel=amd_stages.trellis_kernels.trellis_kv_split_reduce_unrotate_kernel,
-            expected_include_amd_sgpr=True,
-        ),
+        make_fake_triton_spills(expected_include_amd_sgpr=True),
     )
 
     quant_harness = amd_stages.QUANT.prepare(cpu, gfx1201)
@@ -133,10 +130,7 @@ def test_trellis_kv_vendor_stage_spill_probes_and_guards(
     monkeypatch.setattr(
         engine,
         "triton_spills",
-        make_fake_triton_spills(
-            expected_kernel=nv_stages.trellis_kernels.trellis_kv_split_reduce_unrotate_kernel,
-            expected_include_amd_sgpr=False,
-        ),
+        make_fake_triton_spills(expected_include_amd_sgpr=False),
     )
 
     pdl_harness = nv_stages.PDL_EPILOGUE.prepare(cpu, sm120)

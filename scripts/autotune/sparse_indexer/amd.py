@@ -4,14 +4,6 @@ from __future__ import annotations
 
 from piper_kernels.attention._sparse_indexer._amd import backend as amd_backend
 from piper_kernels.attention._sparse_indexer._amd import tuning as amd_tuning
-from piper_kernels.attention._sparse_indexer.kernels import (
-    sparse_indexer_radix_1cta_kernel,
-    sparse_indexer_radix_filter_kernel,
-    sparse_indexer_radix_finalize_kernel,
-    sparse_indexer_radix_hist_kernel,
-    sparse_indexer_score_hist_kernel,
-    sparse_indexer_score_kernel,
-)
 
 from ..engine import CandidateFamily, Refine, VendorPlugin
 from ._harness import SparseIndexerWorkloadSpec, build_sparse_indexer_stage_harness
@@ -49,19 +41,15 @@ _AMD_RADIX_HIST_SPILL_SPEC = SparseIndexerWorkloadSpec(
     batch=1, seq_q=1, k_blocks=16384, h_idx=4, d_idx=64, top_k=256, is_int8=False
 )
 
-_AMD_SCORE_SPILL_PAIRS = (
-    (
-        sparse_indexer_score_kernel,
-        (_AMD_SCORE_WORKLOADS[0], _AMD_SCORE_WORKLOADS[3], _AMD_SCORE_WORKLOADS[4]),
-    ),
+_AMD_SCORE_SPILL_SPECS = (
+    _AMD_SCORE_WORKLOADS[0],
+    _AMD_SCORE_WORKLOADS[3],
+    _AMD_SCORE_WORKLOADS[4],
 )
-
-_AMD_RADIX_SPILL_PAIRS = (
-    (sparse_indexer_radix_1cta_kernel, (_AMD_RADIX_WORKLOADS[0],)),
-    (sparse_indexer_score_hist_kernel, (_AMD_RADIX_WORKLOADS[1],)),
-    (sparse_indexer_radix_hist_kernel, (_AMD_RADIX_HIST_SPILL_SPEC,)),
-    (sparse_indexer_radix_filter_kernel, (_AMD_RADIX_WORKLOADS[1],)),
-    (sparse_indexer_radix_finalize_kernel, (_AMD_RADIX_WORKLOADS[1],)),
+_AMD_RADIX_SPILL_SPECS = (
+    _AMD_RADIX_WORKLOADS[0],
+    _AMD_RADIX_WORKLOADS[1],
+    _AMD_RADIX_HIST_SPILL_SPEC,
 )
 
 SCORE = _AMD.register_field_stage(
@@ -88,7 +76,7 @@ SCORE = _AMD.register_field_stage(
         dev,
         tgt,
         workloads=_AMD_SCORE_WORKLOADS,
-        spill_pairs=_AMD_SCORE_SPILL_PAIRS,
+        spill_workloads=_AMD_SCORE_SPILL_SPECS,
         make_be=_AMD.field_backend(tgt, "score"),
         seed_base=150,
     ),
@@ -135,7 +123,7 @@ RADIX = _AMD.register_field_stage(
         dev,
         tgt,
         workloads=_AMD_RADIX_WORKLOADS,
-        spill_pairs=_AMD_RADIX_SPILL_PAIRS,
+        spill_workloads=_AMD_RADIX_SPILL_SPECS,
         make_be=_AMD.field_backend(tgt, "radix"),
         seed_base=250,
     ),

@@ -7,7 +7,6 @@ import torch
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention._sparse_piper._amd import backend as amd_backend
 from piper_kernels.attention._sparse_piper._amd import tuning as amd_tuning
-from piper_kernels.attention._sparse_piper._amd.kernels import sparse_piper_attention_amd_kernel
 from piper_kernels.attention._sparse_piper._tuning import MinmaxScoreConfig
 
 from ..engine import (
@@ -72,7 +71,6 @@ def _prepare_amd_attention(
         target,
         base_backend=amd_backend.BACKEND,
         workloads_for_shape=_amd_attention_workloads,
-        kernel=sparse_piper_attention_amd_kernel,
         make_be=make_be,
         seed_base=260,
     )

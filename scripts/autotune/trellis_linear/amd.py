@@ -31,9 +31,9 @@ from ..engine import (
     StageHarness,
     StageReport,
     VendorPlugin,
+    all_launched_spills,
     bound_sort_key,
     compress_rules,
-    max_kernel_spills,
     prune_subsumed_rules,
     register_stage,
     triton_spills,
@@ -240,7 +240,7 @@ def _prepare_amd_gemm(
                             spec=s,
                         )
                     )
-        return max_kernel_spills(target, [(amd_kernels.trellis_w8a8_gemm_amd_kernel, probes)])
+        return all_launched_spills(target, probes)
 
     def runners(
         shape: tuple[int, str],

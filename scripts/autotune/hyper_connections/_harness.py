@@ -32,9 +32,9 @@ from ..engine import (
     StageHarness,
     StageReport,
     VendorPlugin,
+    all_launched_spills,
     build_workload_stage_harness,
     compress_rules,
-    max_kernel_spills,
     register_stage,
     unaligned_spills,
 )
@@ -304,16 +304,12 @@ def run_mhc_prepare_fixture(
     return branch_in
 
 
-def _active_hc_spill_pairs(
-    spill_pairs: Sequence[tuple[object, Sequence[HcPrepareWorkloadSpec]]],
+def _active_hc_spill_specs(
+    spill_workloads: Sequence[HcPrepareWorkloadSpec],
     cfg: object,
-) -> list[tuple[object, list[HcPrepareWorkloadSpec]]]:
+) -> list[HcPrepareWorkloadSpec]:
     max_rows: int | None = getattr(cfg, "max_fused_rows", None)
-    return [
-        (kernel, active)
-        for kernel, specs in spill_pairs
-        if (active := [s for s in specs if max_rows is None or s.rows <= max_rows])
-    ]
+    return [s for s in spill_workloads if max_rows is None or s.rows <= max_rows]
 
 
 def build_hc_stage_harness[CfgT](
@@ -321,7 +317,7 @@ def build_hc_stage_harness[CfgT](
     target: AcceleratorTarget,
     *,
     workloads: Sequence[HcPrepareWorkloadSpec],
-    spill_pairs: Sequence[tuple[object, Sequence[HcPrepareWorkloadSpec]]],
+    spill_workloads: Sequence[HcPrepareWorkloadSpec],
     make_be: Callable[[CfgT], HyperConnectionsBackend],
     seed_base: int = 100,
 ) -> StageHarness[str, CfgT]:
@@ -329,7 +325,7 @@ def build_hc_stage_harness[CfgT](
     return build_workload_stage_harness(
         target,
         workloads=workloads,
-        spill_pairs=partial(_active_hc_spill_pairs, spill_pairs),
+        spill_workloads=partial(_active_hc_spill_specs, spill_workloads),
         make_be=make_be,
         make_fixture=lambda spec, seed: make_hc_prepare_fixture(dev, spec, seed=seed),
         run_fixture=run_hc_prepare_fixture,
@@ -343,7 +339,7 @@ def build_int8_stage_harness[CfgT](
     target: AcceleratorTarget,
     *,
     workloads: Sequence[HcPrepareWorkloadSpec],
-    spill_pairs: Sequence[tuple[object, Sequence[HcPrepareWorkloadSpec]]],
+    spill_workloads: Sequence[HcPrepareWorkloadSpec],
     make_be: Callable[[CfgT], HyperConnectionsBackend],
     seed_base: int = 200,
 ) -> StageHarness[str, CfgT]:
@@ -351,7 +347,7 @@ def build_int8_stage_harness[CfgT](
     return build_workload_stage_harness(
         target,
         workloads=workloads,
-        spill_pairs=partial(_active_hc_spill_pairs, spill_pairs),
+        spill_workloads=partial(_active_hc_spill_specs, spill_workloads),
         make_be=make_be,
         make_fixture=lambda spec, seed: make_hc_prepare_int8_fixture(dev, spec, seed=seed),
         run_fixture=run_hc_prepare_int8_fixture,
@@ -406,7 +402,7 @@ def build_mhc_proj_harness(
     def spills(shape: tuple[bool, bool, int], cfg: MhcProjConfig) -> int:
         probe = partial(run_mhc_prepare_fixture, _fixture(shape, 128), make_be(shape, cfg))
         return max(
-            max_kernel_spills(target, [(mhc_rms_proj_kernel, probe)]),
+            all_launched_spills(target, probe),
             unaligned_spills(target, probe, kernels=(mhc_rms_proj_kernel,)),
         )
 

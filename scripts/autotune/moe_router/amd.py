@@ -4,10 +4,6 @@ from __future__ import annotations
 
 from piper_kernels.ops._moe_router._amd import backend as amd_backend
 from piper_kernels.ops._moe_router._amd import tuning as amd_tuning
-from piper_kernels.ops._moe_router.kernels import (
-    moe_router_splitk_simt_kernel,
-    moe_router_splitk_tc_kernel,
-)
 
 from ..engine import CandidateFamily, Refine, VendorPlugin
 from ._harness import RouterWorkloadSpec, build_router_stage_harness, register_topk_stage
@@ -107,7 +103,7 @@ TC = _AMD.register_field_stage(
         dev,
         tgt,
         workloads=_AMD_TC_WORKLOADS,
-        spill_pairs=((moe_router_splitk_tc_kernel, _AMD_TC_SPILL_SPECS),),
+        spill_workloads=_AMD_TC_SPILL_SPECS,
         make_be=_AMD.field_backend(tgt, "tc"),
         seed_base=150,
     ),
@@ -136,7 +132,7 @@ SIMT = _AMD.register_field_stage(
         dev,
         tgt,
         workloads=_AMD_SIMT_WORKLOADS,
-        spill_pairs=((moe_router_splitk_simt_kernel, _AMD_SIMT_SPILL_SPECS),),
+        spill_workloads=_AMD_SIMT_SPILL_SPECS,
         make_be=_AMD.field_backend(tgt, "simt"),
         seed_base=250,
     ),

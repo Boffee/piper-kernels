@@ -15,16 +15,6 @@ from piper_kernels.ops._sampling.dispatch import (
     launch_speculative_verify,
     launch_top_k_top_p_sample,
 )
-from piper_kernels.ops._sampling.kernels import (
-    sampling_stage5_fallback_kernel,
-    sampling_verify_stage4b_fallback_kernel,
-    sampling_verify_stage5_accept_and_sample_kernel,
-    sampling_verify_stage5b_fallback_sample_kernel,
-    sampling_vocab_stage1_reduce_kernel,
-    sampling_vocab_stage1_stats_kernel,
-    sampling_vocab_stage3_compact_kernel,
-    sampling_vocab_stage4_top64_kernel,
-)
 from piper_kernels.ops._sampling.validation import ValidatedSamplingControls
 
 from ..engine import (
@@ -33,7 +23,7 @@ from ..engine import (
     StageDefinition,
     StageHarness,
     VendorPlugin,
-    max_kernel_spills,
+    all_launched_spills,
 )
 
 PIPELINE_VOCAB_SIZE = 128_256
@@ -204,20 +194,16 @@ def _build_sampling_stage_harness[CfgT](
     target: AcceleratorTarget,
     *,
     make_workloads: Callable[[], Sequence[_SamplingWorkload]],
-    make_spill_pairs: Callable[[], Sequence[tuple[object, Sequence[_SamplingWorkload]]]],
+    make_spill_workloads: Callable[[], Sequence[_SamplingWorkload]],
     make_be: Callable[[CfgT], SamplingBackend],
 ) -> StageHarness[str, CfgT]:
     """Shared Model C harness builder for sampling pipeline and fallback stages."""
-    cached_spill_pairs = cache(make_spill_pairs)
+    cached_spill_workloads = cache(make_spill_workloads)
 
     def spills(_shape: str, cfg: CfgT) -> int:
         be = make_be(cfg)
-        return max_kernel_spills(
-            target,
-            [
-                (kernel, [partial(_run_workload, wl, be) for wl in wls])
-                for kernel, wls in cached_spill_pairs()
-            ],
+        return all_launched_spills(
+            target, [partial(_run_workload, wl, be) for wl in cached_spill_workloads()]
         )
 
     def _run_one(wl: _SamplingWorkload, cfg: CfgT) -> torch.Tensor:
@@ -275,37 +261,31 @@ def build_pipeline_harness(
         )
         return out
 
-    def _spill_pairs() -> tuple[tuple[object, tuple[_SamplingWorkload, ...]], ...]:
-        sample_wl = make_sample_workload(
-            dev,
-            batch_size=16,
-            vocab_size=PIPELINE_VOCAB_SIZE,
-            controls=stoch_ctrl,
-            flat_zeros=False,
-            seed=701,
-        )
-        verify_wl = make_verify_workload(
-            dev,
-            batch_size=4,
-            num_draft=VERIFY_DRAFT_TOKENS,
-            vocab_size=PIPELINE_VOCAB_SIZE,
-            controls=verify_ctrl,
-            flat_zeros=False,
-            seed=702,
-        )
-        both = (sample_wl, verify_wl)
+    def _spill_workloads() -> tuple[_SamplingWorkload, ...]:
         return (
-            (sampling_vocab_stage1_stats_kernel, both),
-            (sampling_vocab_stage1_reduce_kernel, both),
-            (sampling_vocab_stage3_compact_kernel, both),
-            (sampling_vocab_stage4_top64_kernel, both),
-            (sampling_verify_stage5_accept_and_sample_kernel, (verify_wl,)),
+            make_sample_workload(
+                dev,
+                batch_size=16,
+                vocab_size=PIPELINE_VOCAB_SIZE,
+                controls=stoch_ctrl,
+                flat_zeros=False,
+                seed=701,
+            ),
+            make_verify_workload(
+                dev,
+                batch_size=4,
+                num_draft=VERIFY_DRAFT_TOKENS,
+                vocab_size=PIPELINE_VOCAB_SIZE,
+                controls=verify_ctrl,
+                flat_zeros=False,
+                seed=702,
+            ),
         )
 
     return _build_sampling_stage_harness(
         target,
         make_workloads=_workloads,
-        make_spill_pairs=_spill_pairs,
+        make_spill_workloads=_spill_workloads,
         make_be=make_be,
     )
 
@@ -343,34 +323,31 @@ def build_fallback_harness(
         )
         return out
 
-    def _spill_pairs() -> tuple[tuple[object, tuple[_SamplingWorkload, ...]], ...]:
-        sample_wl = make_sample_workload(
-            dev,
-            batch_size=8,
-            vocab_size=FALLBACK_VOCAB_SIZE,
-            controls=fb_ctrl,
-            flat_zeros=True,
-            seed=801,
-        )
-        verify_wl = make_verify_workload(
-            dev,
-            batch_size=4,
-            num_draft=VERIFY_DRAFT_TOKENS,
-            vocab_size=FALLBACK_VOCAB_SIZE,
-            controls=fb_ctrl,
-            flat_zeros=True,
-            seed=802,
-        )
+    def _spill_workloads() -> tuple[_SamplingWorkload, ...]:
         return (
-            (sampling_stage5_fallback_kernel, (sample_wl,)),
-            (sampling_verify_stage4b_fallback_kernel, (verify_wl,)),
-            (sampling_verify_stage5b_fallback_sample_kernel, (verify_wl,)),
+            make_sample_workload(
+                dev,
+                batch_size=8,
+                vocab_size=FALLBACK_VOCAB_SIZE,
+                controls=fb_ctrl,
+                flat_zeros=True,
+                seed=801,
+            ),
+            make_verify_workload(
+                dev,
+                batch_size=4,
+                num_draft=VERIFY_DRAFT_TOKENS,
+                vocab_size=FALLBACK_VOCAB_SIZE,
+                controls=fb_ctrl,
+                flat_zeros=True,
+                seed=802,
+            ),
         )
 
     return _build_sampling_stage_harness(
         target,
         make_workloads=_workloads,
-        make_spill_pairs=_spill_pairs,
+        make_spill_workloads=_spill_workloads,
         make_be=make_be,
     )
 

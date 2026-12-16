@@ -10,9 +10,7 @@ import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.ops._linear.convrot.int8 import dispatch as int8_dispatch
-from piper_kernels.ops._linear.convrot.int8 import kernels as shared_kernels
 from piper_kernels.ops._linear.convrot.int8._nvidia import backend as nv_backend
-from piper_kernels.ops._linear.convrot.int8._nvidia import kernels as nv_kernels
 from piper_kernels.ops._linear.convrot.int8._nvidia import launch as nv_launch
 from piper_kernels.ops._linear.convrot.int8._nvidia import tuning as nv_tuning
 
@@ -26,17 +24,16 @@ from ..engine import (
     StageHarness,
     StageReport,
     VendorPlugin,
+    all_launched_spills,
     cap_tier_keys,
     collapse_interior_ties,
     collapse_runs,
     enforce_monotonic_key,
-    max_kernel_spills,
     prune_identical_tiers,
     register_stage,
     run_cold_weight_ring,
 )
 from ._harness import (
-    KernelProbeGroup,
     PreparedLinearFixture,
     build_gemm_harness,
     build_multi_gemm_harness,
@@ -208,24 +205,17 @@ def build_nvidia_gemm_rules(
     return tuple(rules)
 
 
-def _nvidia_spill_groups(
+def _nvidia_spill_shapes(
     cfg: nv_tuning.NvidiaGemmConfig,
-) -> tuple[Sequence[KernelProbeGroup], bool]:
+) -> tuple[Sequence[tuple[int, int, int]], bool]:
     if cfg.kernel == "gluon_tma":
-        return ((nv_kernels.int8_tma_gemm_nvidia_kernel, ((256, 512, 256),)),), False
+        return ((256, 512, 256),), False
     if cfg.kernel == "gluon_async_copy":
-        return (
-            (nv_kernels.int8_async_copy_gemm_nvidia_kernel, ((256, 512, 256), (256, 512, 272))),
-        ), False
-    kernel = (
-        shared_kernels.int8_gemm_kernel
-        if cfg.specialize_m
-        else shared_kernels.int8_dynamic_m_gemm_kernel
-    )
+        return ((256, 512, 256), (256, 512, 272)), False
     # Probe both aligned and ragged M/N/K plus biased/unbiased specializations.
     m_vals = (cfg.block_m, cfg.block_m + 1) if cfg.specialize_m else (max(32, cfg.block_m),)
     shapes = tuple((m, n, k) for m in m_vals for n, k in ((512, 256), (513, 272)))
-    return ((kernel, shapes),), True
+    return shapes, True
 
 
 def _prepare_nv_gemm(
@@ -239,7 +229,7 @@ def _prepare_nv_gemm(
         dev,
         target,
         make_backend_for_cfg=make_be,
-        spill_probe_groups=_nvidia_spill_groups,
+        spill_probe_shapes=_nvidia_spill_shapes,
         workloads_for_shape=lambda s: [
             (s[0], n, k) for n, k in _nvidia_gemm_workloads(s[1], non_tma=not target.supports_tma)
         ],
@@ -386,7 +376,7 @@ def _prepare_nv_gemv(
             lambda ops=o: nv_launch.launch_dp4a_gemv(ops, use_pdl=target.supports_pdl)
             for o in (spill_fix.operands, spill_fix.bias_operands)
         ]
-        return max_kernel_spills(target, [(nv_kernels.int8_dp4a_gemv_nvidia_kernel, probes)])
+        return all_launched_spills(target, probes)
 
     def runners(_shape: str) -> list[Callable[[nv_tuning.NvidiaGemvTuning], torch.Tensor]]:
         ring = ColdWeightRing(dev, dtype=torch.int8, seed=699)
@@ -478,7 +468,7 @@ def _prepare_nv_use_pdl(dev: torch.device, target: AcceleratorTarget) -> StageHa
             lambda ops=o: nv_launch.launch_dp4a_gemv(ops, use_pdl=use_pdl)
             for o in (spill_fix.operands, spill_fix.bias_operands)
         ]
-        return max_kernel_spills(target, [(nv_kernels.int8_dp4a_gemv_nvidia_kernel, probes)])
+        return all_launched_spills(target, probes)
 
     def runners(_shape: str) -> list[Callable[[bool], torch.Tensor]]:
         out: list[Callable[[bool], torch.Tensor]] = []

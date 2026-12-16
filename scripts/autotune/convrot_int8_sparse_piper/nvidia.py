@@ -9,11 +9,6 @@ from piper_kernels.attention._projected.convrot.int8_sparse_piper._nvidia import
 from piper_kernels.attention._projected.convrot.int8_sparse_piper._nvidia import (
     tuning as nv_tuning,
 )
-from piper_kernels.attention._projected.convrot.int8_sparse_piper._nvidia.kernels import (
-    int8_sparse_piper_project_key_nvidia_kernel,
-    int8_sparse_piper_project_query_nvidia_kernel,
-    int8_sparse_piper_project_value_nvidia_kernel,
-)
 from piper_kernels.attention._projected.convrot.int8_sparse_piper.contracts import (
     ProjectionOperation,
 )
@@ -26,12 +21,6 @@ _NV_SHAPES: tuple[SparseProjectionShape, ...] = (
     (128, True),
     (128, False),
 )
-
-_GLUON_KERNELS: dict[ProjectionOperation, object] = {
-    "query": int8_sparse_piper_project_query_nvidia_kernel,
-    "key": int8_sparse_piper_project_key_nvidia_kernel,
-    "value": int8_sparse_piper_project_value_nvidia_kernel,
-}
 
 
 def _nv_override_rules(
@@ -127,7 +116,6 @@ _NV_VENDOR = SparseProjectionVendor(
         resolve=nv_tuning.resolve_arch_tuning,
         make_backend=nv_backend.make_backend,
     ),
-    gluon_kernels=_GLUON_KERNELS,
     value_format=ValueFormat.TRANSPOSED,
     shapes=_NV_SHAPES,
     space=_nv_space,

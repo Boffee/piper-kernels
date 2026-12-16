@@ -16,7 +16,7 @@ from piper_kernels.attention._kernels.qk_quantization.int8.sage.reference import
 from piper_kernels.attention._piper.contracts import WINDOW_MODES, WindowMode
 from piper_kernels.attention._piper.reference import reference_piper_attention
 
-from ..engine import StageHarness, max_kernel_spills
+from ..engine import StageHarness, all_launched_spills
 
 
 @dataclass(frozen=True, slots=True)
@@ -160,7 +160,6 @@ def build_attention_harness[
     dev: torch.device,
     target: AcceleratorTarget,
     *,
-    kernel: object,
     qk_quantization: QKQuantizationGranularity,
     seed_base: int,
     make_runner: Callable[[ShapeT, AttentionFixture, torch.Tensor], Callable[[CfgT], torch.Tensor]],
@@ -189,9 +188,9 @@ def build_attention_harness[
         launch = make_spill_launcher(shape, cfg, _spill_fixture)
         out = torch.empty_like(fix.query_bhsd)
         lse = torch.empty(fix.query_bhsd.shape[:3], device=dev, dtype=torch.float32)
-        return max_kernel_spills(
+        return all_launched_spills(
             target,
-            [(kernel, (lambda: launch(out, None), lambda: launch(out, lse)))],
+            (lambda: launch(out, None), lambda: launch(out, lse)),
         )
 
     def runners(shape: ShapeT) -> list[Callable[[CfgT], torch.Tensor]]:
