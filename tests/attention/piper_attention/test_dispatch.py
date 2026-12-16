@@ -6,9 +6,11 @@ from _accelerators import mock_cuda_target, uint8_int8_mma_available
 from torch._subclasses.fake_tensor import FakeTensorMode
 
 import piper_kernels
+from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention import piper_attention
 from piper_kernels.attention._piper import dispatch as piper_dispatch
 from piper_kernels.attention._piper._nvidia import launch as piper_nvidia_launch
+from piper_kernels.attention._piper.contracts import PiperAttentionInputs
 from piper_kernels.attention._piper.reference import reference_piper_attention
 
 
@@ -149,25 +151,22 @@ def test_native_prepare_attention_uses_query_device_before_preprocessing(
     mock_cuda_target(monkeypatch, (8, 0))
     monkeypatch.setattr(torch.cuda, "device", DeviceGuard)
     monkeypatch.setattr(
-        piper_nvidia_launch,
-        "prepare_chunk_centered_key",
+        "piper_kernels.attention._piper._launch.prepare_chunk_centered_key",
         stop_at_preprocessing,
     )
     with FakeTensorMode():
         query, key, value = _inputs("cuda:0")
-    plan = piper_dispatch.default_execution_plan(
-        query,
-        True,
+    plan = piper_dispatch.plan_attention(
+        AcceleratorTarget.from_device(query.device),
+        PiperAttentionInputs(head_dim=64, window_mode="causal"),
     )
 
     with pytest.raises(PreprocessingReachedError):
-        piper_nvidia_launch.prepare_attention(
-            query,
+        piper_nvidia_launch.prepare_context(
             key,
             value,
-            64**-0.5,
-            True,
-            execution_plan=plan,
+            is_causal=True,
+            plan=plan,
         )
 
     assert guarded_devices == [query.device]

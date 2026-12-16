@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from functools import partial
 from typing import TYPE_CHECKING
 
 from piper_kernels._triton.targets import AcceleratorTarget
@@ -11,13 +10,13 @@ from piper_kernels._triton.targets import AcceleratorTarget
 from ..contracts import (
     KeyPrepOperands,
     PiperAttentionInputs,
+    PiperAttentionOperands,
     PiperAttentionPlan,
     PreparedContextOperands,
     PreparedQueryOperands,
     ValuePrepOperands,
 )
 from .launch import (
-    AmdAttentionLaunch,
     launch_attention_into,
     launch_prepare_key_k1024,
     launch_prepare_value_k1024,
@@ -43,18 +42,6 @@ class AmdBackend:
             raise ValueError(f"Unsupported AMD dense Piper Attention target: {target}")
         return arch
 
-    def _build_launch(
-        self,
-        arch: AmdArchTuning,
-        inputs: PiperAttentionInputs,
-    ) -> AmdAttentionLaunch:
-        cfg = match_attention_rule(
-            arch.attention,
-            head_dim=inputs.head_dim,
-            window_mode=inputs.window_mode,
-        )
-        return AmdAttentionLaunch(wgp_mode=cfg.wgp_mode)
-
     def plan_attention(
         self,
         target: AcceleratorTarget,
@@ -62,34 +49,40 @@ class AmdBackend:
     ) -> PiperAttentionPlan:
         """Resolve the AMD RDNA4 dense Piper execution plan for ``(target, inputs)``."""
         arch = self._arch_for(target)
-        launch = self._build_launch(arch, inputs)
+        cfg = match_attention_rule(
+            arch.attention,
+            head_dim=inputs.head_dim,
+            window_mode=inputs.window_mode,
+        )
         return PiperAttentionPlan(
             accel_backend="hip",
             block_m=64,
             supports_quantized_query=True,
-            execution_plan=None,
+            max_registers=None,
             output_ctas_per_sm=0,
-            run_attention=partial(run_attention, launch=launch),
-            wgp_mode=launch.wgp_mode,
+            wgp_mode=cfg.wgp_mode,
         )
+
+    def run_attention(
+        self,
+        plan: PiperAttentionPlan,
+        operands: PiperAttentionOperands,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        """Run AMD RDNA4 dense Piper preparation and recurrence under ``plan``."""
+        return run_attention(operands, plan=plan)
 
     def prepare_quantized_context(
         self,
         target: AcceleratorTarget,
         context: PreparedContextOperands,
     ) -> PreparedContextOperands:
-        """Attach AMD launch knobs to pre-quantized K/V context operands."""
-        arch = self._arch_for(target)
+        """Attach the AMD plan to pre-quantized K/V context operands."""
         window_mode = "causal" if context.is_causal else "none"
-        launch = self._build_launch(
-            arch,
+        plan = self.plan_attention(
+            target,
             PiperAttentionInputs(head_dim=context.key.shape[-1], window_mode=window_mode),
         )
-        return replace(
-            context,
-            execution_plan=None,
-            wgp_mode=launch.wgp_mode,
-        )
+        return replace(context, plan=plan)
 
     def launch_quantized_into(
         self,

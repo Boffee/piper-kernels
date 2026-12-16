@@ -48,20 +48,15 @@ def test_piper_attention_spill_probes_wire_targets_and_lse_variants(
     monkeypatch.setattr(
         nv_stages.nv_launch,
         "prepare_context",
-        lambda *_a, **kw: SimpleNamespace(execution_plan=kw["execution_plan"]),
+        lambda *_a, **kw: SimpleNamespace(plan=kw["plan"]),
     )
     monkeypatch.setattr(nv_stages.nv_launch, "prepare_query", lambda *_a, **_kw: SimpleNamespace())
     monkeypatch.setattr(
         nv_stages.nv_launch,
         "launch_attention_into",
-        lambda ctx, _pq, out, **kw: (
-            launched_args.append((ctx.execution_plan, kw.get("lse") is not None)) or out
+        lambda _ctx, _pq, out, **kw: (
+            launched_args.append((kw["plan"], kw.get("lse") is not None)) or out
         ),
-    )
-    monkeypatch.setattr(
-        nv_stages,
-        "replace",
-        lambda obj, **kw: SimpleNamespace(**{**obj.__dict__, **kw}),
     )
 
     h_nv = nv_stages.ATTENTION.prepare(torch.device("cpu"), AcceleratorTarget("cuda", "sm120"))
@@ -85,7 +80,7 @@ def test_piper_attention_spill_probes_wire_targets_and_lse_variants(
         amd_stages.amd_launch,
         "launch_attention_into",
         lambda _ctx, _pq, out, **kw: (
-            launched_args.append((kw["launch"], kw.get("lse") is not None)) or out
+            launched_args.append((kw["plan"], kw.get("lse") is not None)) or out
         ),
     )
 

@@ -13,6 +13,7 @@ from piper_kernels.attention._piper._amd import tuning as amd_tuning
 from piper_kernels.attention._piper._tuning import HEAD_DIM_VALUES
 from piper_kernels.attention._piper.contracts import (
     WINDOW_MODES,
+    PiperAttentionPlan,
     PreparedContextOperands,
     PreparedQueryOperands,
     WindowMode,
@@ -94,10 +95,8 @@ def _prepare_amd_attention(
         if shape not in spill_cache:
             spill_cache[shape] = _prepare_amd_operands(get_fixture(shape[0], shape[1]))
         ctx, pq = spill_cache[shape]
-        launch = amd_launch.AmdAttentionLaunch(wgp_mode=cfg.wgp_mode)
-        return lambda out, lse: amd_launch.launch_attention_into(
-            ctx, pq, out, lse=lse, launch=launch
-        )
+        plan = PiperAttentionPlan(accel_backend="hip", wgp_mode=cfg.wgp_mode)
+        return lambda out, lse: amd_launch.launch_attention_into(ctx, pq, out, lse=lse, plan=plan)
 
     def _make_runner(
         _shape: AmdAttentionShape,
@@ -107,8 +106,8 @@ def _prepare_amd_attention(
         ctx, pq = _prepare_amd_operands(fix)
 
         def _run(cfg: amd_tuning.AmdAttentionConfig) -> torch.Tensor:
-            launch = amd_launch.AmdAttentionLaunch(wgp_mode=cfg.wgp_mode)
-            return amd_launch.launch_attention_into(ctx, pq, output, launch=launch)
+            plan = PiperAttentionPlan(accel_backend="hip", wgp_mode=cfg.wgp_mode)
+            return amd_launch.launch_attention_into(ctx, pq, output, plan=plan)
 
         return _run
 

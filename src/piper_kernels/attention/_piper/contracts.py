@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Literal, Protocol
 
@@ -32,12 +31,15 @@ class PiperAttentionInputs:
 
 
 @dataclass(frozen=True, slots=True)
-class PiperAttentionExecutionPlan:
-    """Host-side launch choices for NVIDIA dense Piper Attention."""
+class PiperAttentionPlan:
+    """Complete 1-shot vendor execution plan for one dense Piper Attention call."""
 
-    block_m: int
+    accel_backend: Literal["cuda", "hip"]
+    block_m: int = 64
+    supports_quantized_query: bool = True
     max_registers: int | None = None
     output_ctas_per_sm: int = 0
+    wgp_mode: bool = True
 
     def __post_init__(self) -> None:
         if self.block_m not in BLOCK_M_VALUES:
@@ -54,6 +56,8 @@ class PiperAttentionExecutionPlan:
             or self.output_ctas_per_sm < 0
         ):
             raise ValueError("Piper Attention output_ctas_per_sm must be a nonnegative integer")
+        if type(self.wgp_mode) is not bool:
+            raise ValueError("Piper Attention wgp_mode must be bool")
 
     def as_dict(self) -> dict[str, object]:
         """Return execution choices as serializable benchmark metadata."""
@@ -103,11 +107,7 @@ class ValuePrepOperands:
 
 @dataclass(frozen=True, slots=True)
 class PreparedContextOperands:
-    """Reusable K/V operands shared by NVIDIA and AMD dense Piper backends.
-
-    ``execution_plan`` is set for NVIDIA contexts and ``None`` for AMD RDNA4
-    contexts. ``wgp_mode`` carries the AMD RDNA4 CU/WGP launch choice.
-    """
+    """Reusable K/V operands shared by NVIDIA and AMD dense Piper backends."""
 
     key: torch.Tensor
     value: torch.Tensor
@@ -117,10 +117,9 @@ class PreparedContextOperands:
     value_mean: torch.Tensor
     key_length: int
     is_causal: bool
-    execution_plan: PiperAttentionExecutionPlan | None = None
+    plan: PiperAttentionPlan | None = None
     window_left: int | None = None
     window_right: int | None = None
-    wgp_mode: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,30 +133,6 @@ class PreparedQueryOperands:
     global_row_offset: int = 0
 
 
-@dataclass(frozen=True, slots=True)
-class PreparedAttentionOperands:
-    """Prepared K/V and Q paired with one reusable output for full attention."""
-
-    context: PreparedContextOperands
-    query: PreparedQueryOperands
-    output: torch.Tensor
-
-
-@dataclass(frozen=True, slots=True)
-class PiperAttentionPlan:
-    """Complete 1-shot vendor backend plan for one dense Piper Attention call."""
-
-    accel_backend: Literal["cuda", "hip"]
-    block_m: int
-    supports_quantized_query: bool
-    execution_plan: PiperAttentionExecutionPlan | None
-    output_ctas_per_sm: int
-    run_attention: Callable[
-        [PiperAttentionOperands], torch.Tensor | tuple[torch.Tensor, torch.Tensor]
-    ]
-    wgp_mode: bool = True
-
-
 class PiperAttentionBackend(Protocol):
     """Single vendor front-door contract consumed by shared dense Piper dispatch."""
 
@@ -166,6 +141,12 @@ class PiperAttentionBackend(Protocol):
         target: AcceleratorTarget,
         inputs: PiperAttentionInputs,
     ) -> PiperAttentionPlan: ...
+
+    def run_attention(
+        self,
+        plan: PiperAttentionPlan,
+        operands: PiperAttentionOperands,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]: ...
 
     def prepare_quantized_context(
         self,
@@ -198,11 +179,9 @@ __all__ = [
     "KeyPrepOperands",
     "KeyValuePrepBackend",
     "PiperAttentionBackend",
-    "PiperAttentionExecutionPlan",
     "PiperAttentionInputs",
     "PiperAttentionOperands",
     "PiperAttentionPlan",
-    "PreparedAttentionOperands",
     "PreparedContextOperands",
     "PreparedQueryOperands",
     "ValuePrepOperands",

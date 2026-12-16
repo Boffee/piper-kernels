@@ -21,7 +21,7 @@ from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention._piper import dispatch as _piper_dispatch
 from piper_kernels.attention._piper import kernels as _piper_kernels
 from piper_kernels.attention._piper._nvidia.kernels import piper_attention_nvidia_kernel
-from piper_kernels.attention._piper.dispatch import select_execution_plan
+from piper_kernels.attention._piper.contracts import PiperAttentionInputs, WindowMode
 
 pytestmark = pytest.mark.skipif(
     sys.platform != "linux", reason="offline compiler coverage on Linux"
@@ -33,7 +33,7 @@ _NVIDIA_SMEM_LIMIT_BYTES = 99 * 1024
 def _compile_nvidia_sync_dense(
     architecture: int,
     head_dim: int,
-    window_mode: str,
+    window_mode: WindowMode,
     store_lse: bool,
     *,
     block_m: int | None = None,
@@ -41,12 +41,9 @@ def _compile_nvidia_sync_dense(
     aligned_output: bool = True,
     dtype: str = "bf16",
 ) -> str:
-    causal = window_mode != "none"
-    plan = select_execution_plan(
+    plan = _piper_dispatch.plan_attention(
         AcceleratorTarget("cuda", f"sm{architecture}"),
-        head_dim=head_dim,
-        is_causal=causal,
-        window_mode=window_mode,
+        PiperAttentionInputs(head_dim=head_dim, window_mode=window_mode),
     )
     resolved_bm = plan.block_m if block_m is None else block_m
     constants = {

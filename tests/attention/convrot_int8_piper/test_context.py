@@ -12,6 +12,7 @@ from piper_kernels.attention._kernels.qk_quantization.int8.sage import dispatch 
 from piper_kernels.attention._piper import dispatch
 from piper_kernels.attention._piper import validation as piper_validation
 from piper_kernels.attention._piper._nvidia import launch as nvidia
+from piper_kernels.attention._piper.contracts import PiperAttentionInputs
 from piper_kernels.attention._projected.convrot.int8_piper import ops, validation
 from piper_kernels.attention._projected.convrot.int8_piper.reference import (
     reference_project_value,
@@ -160,8 +161,11 @@ def test_padded_quantized_boundary_matches_native_dense(head_dim, causal, dtype,
     target = AcceleratorTarget.from_device(q.device)
     if not dispatch.supports_quantized_query(target):
         pytest.skip("requires native quantized-Q Piper")
-    plan = dispatch.select_execution_plan(target, head_dim=head_dim, is_causal=causal)
-    context = nvidia.prepare_context(k, v, is_causal=causal, execution_plan=plan)
+    plan = dispatch.plan_attention(
+        target,
+        PiperAttentionInputs(head_dim=head_dim, window_mode="causal" if causal else "none"),
+    )
+    context = nvidia.prepare_context(k, v, is_causal=causal, plan=plan)
     qdata, qs = quantization.prepare_query(
         q, head_dim**-0.5, granularity="per_token", storage_query_length=(sequence + 63) // 64 * 64
     )

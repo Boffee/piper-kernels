@@ -494,10 +494,11 @@ def test_query_windows_match_full_attention_with_strided_outputs(head_dim, causa
     torch.manual_seed(998)
     query = torch.randn(2, 6, 193, head_dim, device="cuda", dtype=torch.bfloat16)
     key = torch.randn(2, 2, 193 if causal else 225, head_dim, device="cuda", dtype=query.dtype)
-    prepared = amd_gluon.prepare_attention(
-        query, key, torch.randn_like(key), head_dim**-0.5, causal
-    )
-    expected = amd_gluon.launch_attention(prepared).clone()
+    context = amd_gluon.prepare_context(key, torch.randn_like(key), is_causal=causal)
+    prepared_query = amd_gluon.prepare_query(query, head_dim**-0.5)
+    expected = torch.empty_like(query)
+    amd_gluon.launch_attention_into(context, prepared_query, expected)
+    expected = expected.clone()
     for start, rows in ((0, 31), (64, 65), (128, 65)):
         if layout == "bhsd":
             output = torch.empty((2, 6, rows, head_dim), device=query.device, dtype=query.dtype)
@@ -508,7 +509,7 @@ def test_query_windows_match_full_attention_with_strided_outputs(head_dim, causa
             )
             output = backing[:, :rows].transpose(1, 2)
         amd_gluon.launch_attention_into(
-            prepared.context, prepared.query, output, query_start=start, query_rows=rows
+            context, prepared_query, output, query_start=start, query_rows=rows
         )
         torch.testing.assert_close(output, expected[:, :, start : start + rows], atol=0, rtol=0)
         if layout == "padded_bshd":
@@ -521,17 +522,18 @@ def test_fresh_query_chunks_keep_global_causal_positions(head_dim, causal):
     torch.manual_seed(999)
     query = torch.randn(2, 6, 257, head_dim, device="cuda", dtype=torch.float16)
     key = torch.randn(2, 2, 257 if causal else 293, head_dim, device="cuda", dtype=query.dtype)
-    prepared = amd_gluon.prepare_attention(
-        query, key, torch.randn_like(key), head_dim**-0.5, causal
-    )
-    expected = amd_gluon.launch_attention(prepared).clone()
+    context = amd_gluon.prepare_context(key, torch.randn_like(key), is_causal=causal)
+    prepared_query = amd_gluon.prepare_query(query, head_dim**-0.5)
+    expected = torch.empty_like(query)
+    amd_gluon.launch_attention_into(context, prepared_query, expected)
+    expected = expected.clone()
     chunk = amd_gluon.prepare_query(query[:, :, 128:], head_dim**-0.5, global_row_offset=128)
     for local_start in (0, 64):
         rows = chunk.shape[2] - local_start
         output = torch.empty(
             (2, rows, 6, head_dim), device=query.device, dtype=query.dtype
         ).transpose(1, 2)
-        amd_gluon.launch_attention_into(prepared.context, chunk, output, query_start=local_start)
+        amd_gluon.launch_attention_into(context, chunk, output, query_start=local_start)
         torch.testing.assert_close(output, expected[:, :, 128 + local_start :], atol=0, rtol=0)
 
 

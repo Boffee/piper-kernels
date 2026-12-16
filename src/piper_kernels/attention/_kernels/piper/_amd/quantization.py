@@ -443,6 +443,51 @@ def store_summary_vec(
         gl.store(output_ptr + offsets, summary)
 
 
+@gluon.jit
+def _store_per_token_scales_vec(
+    scale_ptr,
+    scales,
+    base_offset,
+    row_start,
+    stride_h,
+    head_base,
+    heads,
+    row_limit,
+    head_dim: gl.constexpr,
+    mask_rows: gl.constexpr,
+    mask_heads: gl.constexpr,
+):
+    """Store per-token FP32 scales for D=64 (2-head tile) or D=128/256 (1-head tile)."""
+    tile_rows: gl.constexpr = 32 if head_dim == 256 else 64
+    if head_dim == 64:
+        out_rows = row_start + gl.arange(0, 64, gl.SliceLayout(1, scales.type.layout))
+        scale_heads = gl.arange(0, 2, gl.SliceLayout(0, scales.type.layout))
+        ptrs = (
+            scale_ptr
+            + base_offset
+            + (head_base + scale_heads[None, :]).to(gl.int64) * stride_h.to(gl.int64)
+            + out_rows[:, None]
+        )
+        if mask_rows or mask_heads:
+            row_ok = (out_rows < row_limit.to(gl.int64))[:, None]
+            head_ok = ((head_base + scale_heads) < heads)[None, :]
+            mask = (
+                (row_ok & head_ok)
+                if (mask_rows and mask_heads)
+                else (row_ok if mask_rows else head_ok)
+            )
+            gl.store(ptrs, scales, mask=mask)
+        else:
+            gl.store(ptrs, scales)
+    else:
+        out_rows = row_start + gl.arange(0, tile_rows, scales.type.layout)
+        ptrs = scale_ptr + base_offset + head_base.to(gl.int64) * stride_h.to(gl.int64) + out_rows
+        if mask_rows:
+            gl.store(ptrs, scales, mask=out_rows < row_limit.to(gl.int64))
+        else:
+            gl.store(ptrs, scales)
+
+
 @gluon.jit(do_not_specialize=PREP_COMMON_DO_NOT_SPECIALIZE)
 def piper_prepare_query_amd_kernel(
     query_ptr,
@@ -477,7 +522,6 @@ def piper_prepare_query_amd_kernel(
     tile_index_64 = tile_index.to(gl.int64)
     scale_factor = softmax_scale * GL_LOG2_E
     sequence_first_row = tile_index_64 * GL_TILE_ROWS
-    tile_rows: gl.constexpr = 32 if head_dim == 256 else 64
     n_halves: gl.constexpr = 2 if head_dim == 256 else 1
 
     for half_idx in gl.static_range(n_halves):
@@ -530,8 +574,6 @@ def piper_prepare_query_amd_kernel(
                 query_codes = gl.reshape(
                     round_to_int8(rotated_heads / raw_scale[:, :, None], symmetric=True), [64, 128]
                 )
-                scale_rows = gl.arange(0, 64, gl.SliceLayout(1, raw_scale.type.layout))
-                head_offsets = gl.arange(0, 2, gl.SliceLayout(0, raw_scale.type.layout))
                 if mask_rows:
                     valid_scale = gl.convert_layout(
                         row_valid, gl.SliceLayout(1, raw_scale.type.layout)
@@ -539,28 +581,27 @@ def piper_prepare_query_amd_kernel(
                     stored_scale = gl.where(valid_scale[:, None], raw_scale * scale_factor, 0.0)
                 else:
                     stored_scale = raw_scale * scale_factor
-                scale_offsets = (
-                    batch_head_64 + head_offsets[None, :].to(gl.int64)
-                ) * storage_rows + (row_start + scale_rows[:, None])
-                if mask_heads:
-                    gl.store(
-                        query_scale_ptr + scale_offsets,
-                        stored_scale,
-                        mask=(head_base + head_offsets[None, :]) < heads,
-                    )
-                else:
-                    gl.store(query_scale_ptr + scale_offsets, stored_scale)
             else:
                 raw_scale = piper_int8_scale(gl.max(gl.abs(rotated), axis=1))
                 query_codes = round_to_int8(rotated / raw_scale[:, None], symmetric=True)
-                scale_rows = gl.arange(0, tile_rows, raw_scale.type.layout)
                 if mask_rows:
                     valid_scale = gl.convert_layout(row_valid, raw_scale.type.layout)
                     stored_scale = gl.where(valid_scale, raw_scale * scale_factor, 0.0)
                 else:
                     stored_scale = raw_scale * scale_factor
-                scale_offsets = batch_head_64 * storage_rows + (row_start + scale_rows)
-                gl.store(query_scale_ptr + scale_offsets, stored_scale)
+            _store_per_token_scales_vec(
+                query_scale_ptr,
+                stored_scale,
+                batch_index.to(gl.int64) * heads.to(gl.int64) * storage_rows,
+                row_start,
+                storage_rows,
+                head_base,
+                heads,
+                storage_rows,
+                head_dim,
+                False,
+                mask_heads,
+            )
         elif head_dim == 64:
             grouped = gl.reshape(rotated, [2, GL_QUERY_SCALE_ROWS, 2, 64])
             raw_scale = piper_int8_scale(gl.max(gl.max(gl.abs(grouped), axis=3), axis=1))
@@ -765,28 +806,16 @@ def _quantize_key_k1024_tile(
     tile_rows: gl.constexpr = 32 if head_dim == 256 else 64
     tile_cols: gl.constexpr = 256 if head_dim == 256 else 128
     n_halves: gl.constexpr = 2 if head_dim == 256 else 1
+    mask_head_cols: gl.constexpr = mask_heads and (head_dim == 64)
     tile_64 = tile_index.to(gl.int64)
     scale_head_base = batch_64 * stride_sb.to(gl.int64)
     for half_idx in gl.static_range(n_halves):
         row_start = tile_64 * GL_TILE_ROWS + half_idx * 32
         values, row_valid = load_tile_vec(
-            key_ptr,
-            batch,
-            head_base,
-            tile_index,
-            stride_kb,
-            stride_kh,
-            stride_kn,
-            key_ptr,
-            key_length,
-            heads,
-            head_dim,
-            False,
-            mask_rows,
-            mask_heads,
-            aligned_16b,
-            half_idx,
-        )
+            key_ptr, batch, head_base, tile_index, stride_kb, stride_kh, stride_kn,
+            key_ptr, key_length, heads, head_dim, False, mask_rows, mask_heads,
+            aligned_16b, half_idx,
+        )  # fmt: skip
         centered = values - mean_bcast[None, :]
         if mask_rows:
             row_mask = gl.convert_layout(row_valid, gl.SliceLayout(1, centered.type.layout))
@@ -799,42 +828,13 @@ def _quantize_key_k1024_tile(
             key_codes = gl.reshape(
                 round_to_int8(rotated_heads / key_scale[:, :, None], symmetric=True), [64, 128]
             )
-            scale_rows = gl.arange(0, 64, gl.SliceLayout(1, key_scale.type.layout))
-            scale_heads = gl.arange(0, 2, gl.SliceLayout(0, key_scale.type.layout))
-            out_scale_rows = row_start + scale_rows
-            scale_offsets = (
-                scale_head_base
-                + (head_base + scale_heads[None, :]).to(gl.int64) * stride_sh.to(gl.int64)
-                + out_scale_rows[:, None]
-            )
-            head_scale_valid = (head_base + scale_heads) < heads
-            if mask_rows:
-                row_scale_mask = out_scale_rows < scale_groups.to(gl.int64)
-                store_scale_mask = (
-                    row_scale_mask[:, None] & head_scale_valid[None, :]
-                    if mask_heads
-                    else row_scale_mask[:, None]
-                )
-                gl.store(scale_ptr + scale_offsets, key_scale, mask=store_scale_mask)
-            elif mask_heads:
-                gl.store(scale_ptr + scale_offsets, key_scale, mask=head_scale_valid[None, :])
-            else:
-                gl.store(scale_ptr + scale_offsets, key_scale)
         else:
             key_scale = piper_int8_scale(gl.max(gl.abs(rotated), axis=1))
             key_codes = round_to_int8(rotated / key_scale[:, None], symmetric=True)
-            out_scale_rows = row_start + gl.arange(0, tile_rows, key_scale.type.layout)
-            scale_offsets = (
-                scale_head_base + head_base.to(gl.int64) * stride_sh.to(gl.int64) + out_scale_rows
-            )
-            if mask_rows:
-                gl.store(
-                    scale_ptr + scale_offsets,
-                    key_scale,
-                    mask=out_scale_rows < scale_groups.to(gl.int64),
-                )
-            else:
-                gl.store(scale_ptr + scale_offsets, key_scale)
+        _store_per_token_scales_vec(
+            scale_ptr, key_scale, scale_head_base, row_start, stride_sh,
+            head_base, heads, scale_groups, head_dim, mask_rows, mask_heads,
+        )  # fmt: skip
 
         rows_local = gl.arange(0, tile_rows, gl.SliceLayout(1, key_codes.type.layout))
         columns = gl.arange(0, tile_cols, gl.SliceLayout(0, key_codes.type.layout))
@@ -847,30 +847,24 @@ def _quantize_key_k1024_tile(
                 + (head_base + local_head[None, :]).to(gl.int64) * stride_oh.to(gl.int64)
                 + (columns % 64)[None, :]
             )
-            head_valid = (head_base + local_head) < heads
         else:
             out_offsets = (
                 out_base + head_base.to(gl.int64) * stride_oh.to(gl.int64) + columns[None, :]
             )
-            head_valid = gl.full(
-                [tile_cols], True, gl.int1, gl.SliceLayout(0, key_codes.type.layout)
-            )
-
         out_ptrs = (
             gl.max_contiguous(gl.multiple_of(output_ptr + out_offsets, [1, 8]), [1, 8])
             if aligned_16b
             else output_ptr + out_offsets
         )
-        if mask_rows:
-            row_store_mask = out_rows < storage_key_length.to(gl.int64)
+        if mask_rows or mask_head_cols:
+            row_ok = (out_rows < storage_key_length.to(gl.int64))[:, None]
+            head_ok = ((head_base + (columns // 64)) < heads)[None, :]
             store_mask = (
-                row_store_mask[:, None] & head_valid[None, :]
-                if (mask_heads and head_dim == 64)
-                else row_store_mask[:, None]
+                (row_ok & head_ok)
+                if (mask_rows and mask_head_cols)
+                else (row_ok if mask_rows else head_ok)
             )
             gl.store(out_ptrs, key_codes, mask=store_mask)
-        elif mask_heads and head_dim == 64:
-            gl.store(out_ptrs, key_codes, mask=head_valid[None, :])
         else:
             gl.store(out_ptrs, key_codes)
 
@@ -967,30 +961,16 @@ def _quantize_value_k1024_tile(
     aligned_16b: gl.constexpr,
 ):
     """Center, quantize, and pack one V64 tile into AMD-WMMA layout (D=64/128/256)."""
-    tile_rows: gl.constexpr = 32 if head_dim == 256 else 64
     n_halves: gl.constexpr = 2 if head_dim == 256 else 1
     tile_64 = tile_index.to(gl.int64)
     meta_head_base = batch_64 * stride_mb.to(gl.int64)
     for half_idx in gl.static_range(n_halves):
         row_start = tile_64 * GL_TILE_ROWS + half_idx * 32
         values, row_valid = load_tile_vec(
-            value_ptr,
-            batch,
-            head_base,
-            tile_index,
-            stride_vb,
-            stride_vh,
-            stride_vn,
-            value_ptr,
-            key_length,
-            heads,
-            head_dim,
-            False,
-            mask_rows,
-            mask_heads,
-            aligned_16b,
-            half_idx,
-        )
+            value_ptr, batch, head_base, tile_index, stride_vb, stride_vh, stride_vn,
+            value_ptr, key_length, heads, head_dim, False, mask_rows, mask_heads,
+            aligned_16b, half_idx,
+        )  # fmt: skip
         centered = values - mean_bcast[None, :]
         if mask_rows:
             row_mask = gl.convert_layout(row_valid, gl.SliceLayout(1, centered.type.layout))
@@ -1006,47 +986,14 @@ def _quantize_value_k1024_tile(
             value_codes = gl.reshape(
                 round_to_int8(centered_heads / value_scale[:, :, None], symmetric=True), [64, 128]
             )
-            meta_rows = gl.arange(0, 64, gl.SliceLayout(1, value_scale.type.layout))
-            scale_heads = gl.arange(0, 2, gl.SliceLayout(0, value_scale.type.layout))
-            out_rows = row_start + meta_rows
-            scale_offsets = (
-                meta_head_base
-                + (head_base + scale_heads[None, :]).to(gl.int64) * stride_mh.to(gl.int64)
-                + out_rows[:, None]
-            )
-            stored_scale = value_scale * GL_P_UINT8_RANGE
-            head_valid = (head_base + scale_heads) < heads
-            if mask_rows:
-                row_meta_mask = out_rows < meta_storage_length.to(gl.int64)
-                meta_mask = (
-                    row_meta_mask[:, None] & head_valid[None, :]
-                    if mask_heads
-                    else row_meta_mask[:, None]
-                )
-                gl.store(scale_multiplier_ptr + scale_offsets, stored_scale, mask=meta_mask)
-            elif mask_heads:
-                gl.store(
-                    scale_multiplier_ptr + scale_offsets, stored_scale, mask=head_valid[None, :]
-                )
-            else:
-                gl.store(scale_multiplier_ptr + scale_offsets, stored_scale)
         else:
             residual_scale = piper_int8_scale(gl.max(gl.abs(centered), axis=1))
             value_scale = gl.maximum(residual_scale, scale_floor)
             value_codes = round_to_int8(centered / value_scale[:, None], symmetric=True)
-            out_rows = row_start + gl.arange(0, tile_rows, value_scale.type.layout)
-            scale_offsets = (
-                meta_head_base + head_base.to(gl.int64) * stride_mh.to(gl.int64) + out_rows
-            )
-            stored_scale = value_scale * GL_P_UINT8_RANGE
-            if mask_rows:
-                gl.store(
-                    scale_multiplier_ptr + scale_offsets,
-                    stored_scale,
-                    mask=out_rows < meta_storage_length.to(gl.int64),
-                )
-            else:
-                gl.store(scale_multiplier_ptr + scale_offsets, stored_scale)
+        _store_per_token_scales_vec(
+            scale_multiplier_ptr, value_scale * GL_P_UINT8_RANGE, meta_head_base, row_start,
+            stride_mh, head_base, heads, meta_storage_length, head_dim, mask_rows, mask_heads,
+        )  # fmt: skip
 
         _store_value_wmma_tile(
             output_ptr,

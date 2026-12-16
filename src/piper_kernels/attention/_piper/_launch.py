@@ -16,7 +16,14 @@ from triton.experimental.gluon._runtime import GluonASTSource
 from piper_kernels._triton.runtime import device_context
 from piper_kernels.attention._kernels._grid import select_block_grid
 
-from .contracts import KeyPrepOperands, ValuePrepOperands
+from .contracts import (
+    KeyPrepOperands,
+    PiperAttentionOperands,
+    PiperAttentionPlan,
+    PreparedContextOperands,
+    PreparedQueryOperands,
+    ValuePrepOperands,
+)
 from .kernels import (
     BLOCK_N,
     CENTER_CHUNK,
@@ -29,7 +36,11 @@ from .kernels import (
     piper_quantize_key_k1024_kernel,
     piper_quantize_value_k1024_kernel,
 )
-from .validation import coalesce_4d_strides
+from .validation import (
+    coalesce_4d_strides,
+    normalize_window_bounds,
+    resolve_attention_outputs,
+)
 
 
 class _JitKernel(Protocol):
@@ -293,6 +304,93 @@ def prepare_chunk_centered_value(
     return value_int8, value_scale_multiplier, value_mean
 
 
+def prepare_context_operands(
+    key: torch.Tensor,
+    value: torch.Tensor,
+    *,
+    is_causal: bool,
+    plan: PiperAttentionPlan,
+    window_left: int | None = None,
+    window_right: int | None = None,
+    key_launcher: Callable[[KeyPrepOperands], None] | None = None,
+    value_launcher: Callable[[ValuePrepOperands], None] | None = None,
+) -> PreparedContextOperands:
+    """Prepare validated K/V once into K64-padded per-token and 5-D tile-packed storage."""
+    key_length = key.shape[2]
+    eff_left, eff_right, _ = normalize_window_bounds(is_causal, window_left, window_right)
+    key_storage = int(triton.cdiv(key_length, BLOCK_N)) * BLOCK_N
+    with device_context(key.device):
+        key_int8, key_scale, key_center = prepare_chunk_centered_key(
+            key,
+            storage_key_length=key_storage,
+            scale_storage_length=key_storage,
+            key_launcher=key_launcher,
+        )
+        value_int8, value_scale_multiplier, value_mean = prepare_chunk_centered_value(
+            value,
+            storage_key_length=key_storage,
+            scale_storage_length=key_storage,
+            value_launcher=value_launcher,
+        )
+    return PreparedContextOperands(
+        key=key_int8,
+        value=value_int8,
+        key_scale=key_scale,
+        key_center=key_center,
+        value_scale_multiplier=value_scale_multiplier,
+        value_mean=value_mean,
+        key_length=key_length,
+        is_causal=is_causal,
+        plan=plan,
+        window_left=eff_left,
+        window_right=eff_right,
+    )
+
+
+def run_attention_operands(
+    operands: PiperAttentionOperands,
+    *,
+    plan: PiperAttentionPlan,
+    prepare_query_fn: Callable[[torch.Tensor, float], PreparedQueryOperands],
+    launch_into_fn: Callable[
+        [
+            PreparedContextOperands,
+            PreparedQueryOperands,
+            torch.Tensor,
+            torch.Tensor | None,
+            torch.Tensor | None,
+        ],
+        torch.Tensor,
+    ],
+    key_launcher: Callable[[KeyPrepOperands], None] | None = None,
+    value_launcher: Callable[[ValuePrepOperands], None] | None = None,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """Run dense Piper preparation, output allocation, and recurrence once across vendors."""
+    target_out, target_lse = resolve_attention_outputs(
+        operands.query,
+        return_lse=operands.return_lse,
+        output=operands.output,
+        lse=operands.lse,
+    )
+    if operands.query.shape[0] > 0:
+        context = prepare_context_operands(
+            operands.key,
+            operands.value,
+            is_causal=operands.is_causal,
+            plan=plan,
+            window_left=operands.window_left,
+            window_right=operands.window_right,
+            key_launcher=key_launcher,
+            value_launcher=value_launcher,
+        )
+        prepared_query = prepare_query_fn(operands.query, operands.scale)
+        launch_into_fn(context, prepared_query, target_out, target_lse, operands.sinks)
+    if operands.return_lse:
+        assert target_lse is not None
+        return target_out, target_lse
+    return target_out
+
+
 def launch_merge_attention_lse_chunk(
     outputs: Sequence[torch.Tensor],
     lses: Sequence[torch.Tensor],
@@ -513,5 +611,7 @@ __all__ = [
     "launch_triton_lse_merge",
     "prepare_chunk_centered_key",
     "prepare_chunk_centered_value",
+    "prepare_context_operands",
+    "run_attention_operands",
     "validate_compile_args",
 ]

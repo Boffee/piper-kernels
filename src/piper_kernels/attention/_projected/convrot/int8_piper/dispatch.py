@@ -10,6 +10,7 @@ import torch
 from piper_kernels._residual import ResidualAdd
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention._piper import dispatch as attention
+from piper_kernels.attention._piper.contracts import PiperAttentionInputs
 from piper_kernels.ops._linear.convrot.int8 import dispatch as linear_backend
 
 from ... import _pipeline as pipeline
@@ -139,9 +140,11 @@ def select_query_chunk_rows(
     if sequence <= maximum or is_causal:
         return balanced
     target = AcceleratorTarget.from_device(device)
-    if not target.is_nvidia_cuda:
+    if not attention.supports_target(target):
         return balanced
-    plan = attention.select_execution_plan(target, head_dim=head_dim, is_causal=is_causal)
+    plan = attention.plan_attention(
+        target, PiperAttentionInputs(head_dim=head_dim, window_mode="none")
+    )
     if not plan.output_ctas_per_sm:
         return balanced
     multiprocessors = torch.cuda.get_device_properties(device).multi_processor_count

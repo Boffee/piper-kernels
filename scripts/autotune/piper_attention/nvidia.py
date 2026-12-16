@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Callable
-from dataclasses import replace
 
 import torch
 
@@ -14,7 +13,7 @@ from piper_kernels.attention._piper._nvidia import tuning as nv_tuning
 from piper_kernels.attention._piper._tuning import HEAD_DIM_VALUES
 from piper_kernels.attention._piper.contracts import (
     WINDOW_MODES,
-    PiperAttentionExecutionPlan,
+    PiperAttentionPlan,
     PreparedContextOperands,
     PreparedQueryOperands,
     WindowMode,
@@ -72,10 +71,15 @@ def build_nvidia_attention_rules(
     return tuple(rules)
 
 
-def _plan_from_cfg(cfg: nv_tuning.NvidiaAttentionConfig) -> PiperAttentionExecutionPlan:
-    return PiperAttentionExecutionPlan(
+_BASE_NVIDIA_PLAN = PiperAttentionPlan(accel_backend="cuda", block_m=64, wgp_mode=False)
+
+
+def _plan_from_cfg(cfg: nv_tuning.NvidiaAttentionConfig) -> PiperAttentionPlan:
+    return PiperAttentionPlan(
+        accel_backend="cuda",
         block_m=cfg.block_m,
         max_registers=cfg.max_registers,
+        wgp_mode=False,
     )
 
 
@@ -85,7 +89,7 @@ def _prepare_nvidia_context(fix: AttentionFixture) -> PreparedContextOperands:
         fix.key_bhsd,
         fix.value_bhsd,
         is_causal=wl.is_causal,
-        execution_plan=PiperAttentionExecutionPlan(block_m=64),
+        plan=_BASE_NVIDIA_PLAN,
         window_left=wl.window_left,
         window_right=wl.window_right,
     )
@@ -111,11 +115,12 @@ def _prepare_nvidia_attention(
             spill_q_cache[shape] = nv_launch.prepare_query(
                 fix.query_bhsd,
                 fix.scale,
-                execution_plan=PiperAttentionExecutionPlan(block_m=64),
+                plan=_BASE_NVIDIA_PLAN,
             )
-        ctx = replace(spill_ctx_cache[shape], execution_plan=_plan_from_cfg(cfg))
+        ctx = spill_ctx_cache[shape]
         pq = spill_q_cache[shape]
-        return lambda out, lse: nv_launch.launch_attention_into(ctx, pq, out, lse=lse)
+        plan = _plan_from_cfg(cfg)
+        return lambda out, lse: nv_launch.launch_attention_into(ctx, pq, out, lse=lse, plan=plan)
 
     def _make_runner(
         _shape: NvidiaAttentionShape,
@@ -126,12 +131,13 @@ def _prepare_nvidia_attention(
         prequant_query = nv_launch.prepare_query(
             fix.query_bhsd,
             fix.scale,
-            execution_plan=PiperAttentionExecutionPlan(block_m=64),
+            plan=_BASE_NVIDIA_PLAN,
         )
 
         def _run(cfg: nv_tuning.NvidiaAttentionConfig) -> torch.Tensor:
-            ctx = replace(base_ctx, execution_plan=_plan_from_cfg(cfg))
-            return nv_launch.launch_attention_into(ctx, prequant_query, output)
+            return nv_launch.launch_attention_into(
+                base_ctx, prequant_query, output, plan=_plan_from_cfg(cfg)
+            )
 
         return _run
 

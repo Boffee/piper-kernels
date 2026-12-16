@@ -1,7 +1,7 @@
 """GPU tests for NVIDIA Piper preparation and the double-buffered direct-MMA Gluon kernel."""
 
 import math
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
 import pytest
 import torch
@@ -26,19 +26,69 @@ from piper_kernels.attention._piper import validation as _validation
 from piper_kernels.attention._piper._nvidia import kernels as _nvidia_attention_kernels
 from piper_kernels.attention._piper._nvidia import launch as _backend
 from piper_kernels.attention._piper.contracts import (
-    PiperAttentionExecutionPlan,
+    PiperAttentionInputs,
     PiperAttentionOperands,
+    PiperAttentionPlan,
     PreparedContextOperands,
     PreparedQueryOperands,
+    resolve_window_mode,
 )
 from piper_kernels.attention._piper.reference import reference_piper_attention
 
 _quantization = _piper_dispatch
 _quantized_dispatch = _piper_dispatch
-_launch_piper_attention = _backend.launch_attention
-_prepare_piper_attention = _backend.prepare_attention
-default_execution_plan = _piper_dispatch.default_execution_plan
 _DENSE_NVIDIA_KERNEL_NAMES = ("piper_attention_nvidia_kernel",)
+
+
+@dataclass(frozen=True, slots=True)
+class _PreparedAttention:
+    context: PreparedContextOperands
+    query: PreparedQueryOperands
+    output: torch.Tensor
+
+
+def default_execution_plan(
+    query: torch.Tensor,
+    is_causal: bool,
+    *,
+    window_mode=None,
+    target: AcceleratorTarget | None = None,
+) -> PiperAttentionPlan:
+    resolved = AcceleratorTarget.from_device(query.device) if target is None else target
+    return _piper_dispatch.plan_attention(
+        resolved,
+        PiperAttentionInputs(
+            head_dim=query.shape[3],
+            window_mode=resolve_window_mode(is_causal, window_mode),
+        ),
+    )
+
+
+def _prepare_piper_attention(
+    query,
+    key,
+    value,
+    scale,
+    is_causal,
+    *,
+    execution_plan,
+    window_left=None,
+    window_right=None,
+) -> _PreparedAttention:
+    context = _backend.prepare_context(
+        key,
+        value,
+        is_causal=is_causal,
+        plan=execution_plan,
+        window_left=window_left,
+        window_right=window_right,
+    )
+    prepared_query = _backend.prepare_query(query, scale, plan=execution_plan)
+    return _PreparedAttention(context=context, query=prepared_query, output=torch.empty_like(query))
+
+
+def _launch_piper_attention(prepared: _PreparedAttention) -> torch.Tensor:
+    return _backend.launch_attention_into(prepared.context, prepared.query, prepared.output)
 
 
 def _run_piper_attention(  # noqa: PLR0913 - test compatibility helper
@@ -76,7 +126,7 @@ def _run_piper_attention(  # noqa: PLR0913 - test compatibility helper
             output=output,
             lse=lse,
         ),
-        execution_plan=plan,
+        plan=plan,
     )
 
 
@@ -323,9 +373,11 @@ def test_nvidia_gluon_kernel_matches_reference(
     query = torch.randn(batch, heads, query_length, head_dim, device="cuda", dtype=dtype)
     key = torch.randn(batch, kv_heads, key_length, head_dim, device="cuda", dtype=dtype)
     value = torch.randn_like(key)
-    sync_plan = PiperAttentionExecutionPlan(
+    sync_plan = PiperAttentionPlan(
+        accel_backend="cuda",
         block_m=64,
         max_registers=None,
+        wgp_mode=False,
     )
     arguments = (query, key, value, head_dim**-0.5, is_causal)
 
@@ -643,10 +695,10 @@ def test_context_reused_with_new_queries_and_caller_outputs(head_dim, dtype, is_
             _run_piper_attention(query, key, value, scale, is_causal, execution_plan=plan)
             for query in queries
         ]
-        context = _backend.prepare_context(key, value, is_causal=is_causal, execution_plan=plan)
+        context = _backend.prepare_context(key, value, is_causal=is_causal, plan=plan)
         with capture_triton_launches() as launched:
             for query, reference in zip(queries, expected, strict=True):
-                prepared_query = _backend.prepare_query(query, scale, execution_plan=plan)
+                prepared_query = _backend.prepare_query(query, scale, plan=plan)
                 guarded = torch.full((query.numel() + 32,), 7.0, device=query.device, dtype=dtype)
                 output = guarded[16:-16].view(query.shape)
                 actual = _backend.launch_attention_into(context, prepared_query, output)
@@ -1139,8 +1191,8 @@ def test_sm120_bhsd_and_bshd_outputs_share_vectorized_kernel(
     out_bshd = torch.empty((1, query_rows, heads, head_dim), device="cuda", dtype=torch.bfloat16)
     kernel_fn = _nvidia_attention_kernels.piper_attention_nvidia_kernel
     with torch.no_grad():
-        ctx = _backend.prepare_context(key, value, is_causal=is_causal, execution_plan=plan)
-        pq = _backend.prepare_query(query, head_dim**-0.5, execution_plan=plan)
+        ctx = _backend.prepare_context(key, value, is_causal=is_causal, plan=plan)
+        pq = _backend.prepare_query(query, head_dim**-0.5, plan=plan)
         with capture_triton_launch_metadata() as records:
             _backend.launch_attention_into(ctx, pq, out_bhsd)
             _backend.launch_attention_into(ctx, pq, out_bshd.transpose(1, 2))

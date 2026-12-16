@@ -27,14 +27,11 @@ from ._nvidia.tuning import resolve_arch_tuning as _resolve_nvidia_tuning
 from .contracts import (
     KeyValuePrepBackend,
     PiperAttentionBackend,
-    PiperAttentionExecutionPlan,
     PiperAttentionInputs,
     PiperAttentionOperands,
     PiperAttentionPlan,
     PreparedContextOperands,
     PreparedQueryOperands,
-    WindowMode,
-    resolve_window_mode,
 )
 from .kernels import REDUCE_NUM_WARPS
 from .reference import reference_merge_attention_lse
@@ -82,41 +79,6 @@ def supports_quantized_query(target: AcceleratorTarget) -> bool:
     return _resolve_amd_tuning(target) is not None
 
 
-def select_execution_plan(
-    target: AcceleratorTarget,
-    *,
-    head_dim: int,
-    is_causal: bool = False,
-    window_mode: WindowMode | None = None,
-) -> PiperAttentionExecutionPlan:
-    """Resolve the NVIDIA dense Piper execution plan from target, head width, and window mode."""
-    resolved_mode = resolve_window_mode(is_causal, window_mode)
-    plan = _get_nvidia_backend().plan_attention(
-        target,
-        PiperAttentionInputs(head_dim=head_dim, window_mode=resolved_mode),
-    )
-    assert plan.execution_plan is not None
-    return plan.execution_plan
-
-
-def default_execution_plan(
-    query: torch.Tensor,
-    is_causal: bool,
-    *,
-    window_mode: WindowMode | None = None,
-    target: AcceleratorTarget | None = None,
-) -> PiperAttentionExecutionPlan:
-    """Resolve production NVIDIA policy for preparation, benchmarks, and tests."""
-    head_dim = query.shape[3]
-    resolved_target = AcceleratorTarget.from_device(query.device) if target is None else target
-    return select_execution_plan(
-        resolved_target,
-        head_dim=head_dim,
-        is_causal=is_causal,
-        window_mode=window_mode,
-    )
-
-
 def plan_attention(
     target: AcceleratorTarget,
     inputs: PiperAttentionInputs,
@@ -154,7 +116,8 @@ def run_piper_attention(  # noqa: PLR0913 - validated dense attention dispatch f
         target,
         PiperAttentionInputs(head_dim=query.shape[3], window_mode=window_mode),
     )
-    return plan.run_attention(
+    return backend.run_attention(
+        plan,
         PiperAttentionOperands(
             query=query,
             key=key,
@@ -167,7 +130,7 @@ def run_piper_attention(  # noqa: PLR0913 - validated dense attention dispatch f
             return_lse=return_lse,
             output=output,
             lse=lse,
-        )
+        ),
     )
 
 
@@ -254,6 +217,7 @@ def launch_quantized_attention_into(
     sinks: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Consume local Q storage and fill a validated BHSD output window."""
+    assert context.plan is not None
     batch, heads, rows, head_dim = output.shape
     prepared = PreparedQueryOperands(
         data=query,
@@ -262,9 +226,10 @@ def launch_quantized_attention_into(
         dtype=output.dtype,
         global_row_offset=global_row_offset,
     )
-    if context.execution_plan is not None:
-        return _get_nvidia_backend().launch_quantized_into(context, prepared, output, sinks=sinks)
-    return _get_amd_backend().launch_quantized_into(context, prepared, output, sinks=sinks)
+    backend: PiperAttentionBackend = (
+        _get_nvidia_backend() if context.plan.accel_backend == "cuda" else _get_amd_backend()
+    )
+    return backend.launch_quantized_into(context, prepared, output, sinks=sinks)
 
 
 def run_merge_attention_lse(
@@ -330,7 +295,6 @@ def run_merge_attention_lse(
 
 __all__ = [
     "compile_merge_attention_lse",
-    "default_execution_plan",
     "launch_merge_attention_lse_chunk",
     "launch_quantized_attention_into",
     "plan_attention",
@@ -340,7 +304,6 @@ __all__ = [
     "run_merge_attention_lse",
     "run_piper_attention",
     "select_backend",
-    "select_execution_plan",
     "supports_amd_target",
     "supports_quantized_query",
     "supports_target",

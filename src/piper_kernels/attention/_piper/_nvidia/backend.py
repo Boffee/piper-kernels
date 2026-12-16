@@ -2,23 +2,19 @@
 
 from __future__ import annotations
 
-from functools import partial
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from piper_kernels._triton.targets import AcceleratorTarget
 
 from ..contracts import (
-    PiperAttentionExecutionPlan,
     PiperAttentionInputs,
+    PiperAttentionOperands,
     PiperAttentionPlan,
     PreparedContextOperands,
     PreparedQueryOperands,
 )
-from .launch import (
-    launch_attention_into,
-    prepare_quantized_context,
-    run_attention,
-)
+from .launch import launch_attention_into, run_attention
 from .tuning import NvidiaArchTuning, match_attention_rule, resolve_arch_tuning
 
 if TYPE_CHECKING:
@@ -39,23 +35,6 @@ class NvidiaBackend:
             raise ValueError(f"Unsupported NVIDIA dense Piper Attention target: {target}")
         return arch
 
-    def _build_execution_plan(
-        self,
-        arch: NvidiaArchTuning,
-        inputs: PiperAttentionInputs,
-    ) -> PiperAttentionExecutionPlan:
-        cfg = match_attention_rule(
-            arch.attention,
-            head_dim=inputs.head_dim,
-            window_mode=inputs.window_mode,
-        )
-        ctas_per_sm = arch.attention.output_ctas_per_sm if inputs.window_mode == "none" else 0
-        return PiperAttentionExecutionPlan(
-            block_m=cfg.block_m,
-            max_registers=cfg.max_registers,
-            output_ctas_per_sm=ctas_per_sm,
-        )
-
     def plan_attention(
         self,
         target: AcceleratorTarget,
@@ -63,15 +42,28 @@ class NvidiaBackend:
     ) -> PiperAttentionPlan:
         """Resolve the NVIDIA dense Piper execution plan for ``(target, inputs)``."""
         arch = self._arch_for(target)
-        execution_plan = self._build_execution_plan(arch, inputs)
+        cfg = match_attention_rule(
+            arch.attention,
+            head_dim=inputs.head_dim,
+            window_mode=inputs.window_mode,
+        )
+        ctas_per_sm = arch.attention.output_ctas_per_sm if inputs.window_mode == "none" else 0
         return PiperAttentionPlan(
             accel_backend="cuda",
-            block_m=execution_plan.block_m,
+            block_m=cfg.block_m,
             supports_quantized_query=arch.attention.supports_quantized_query,
-            execution_plan=execution_plan,
-            output_ctas_per_sm=execution_plan.output_ctas_per_sm,
-            run_attention=partial(run_attention, execution_plan=execution_plan),
+            max_registers=cfg.max_registers,
+            output_ctas_per_sm=ctas_per_sm,
+            wgp_mode=False,
         )
+
+    def run_attention(
+        self,
+        plan: PiperAttentionPlan,
+        operands: PiperAttentionOperands,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        """Run NVIDIA dense Piper preparation and recurrence under ``plan``."""
+        return run_attention(operands, plan=plan)
 
     def prepare_quantized_context(
         self,
@@ -84,8 +76,7 @@ class NvidiaBackend:
             target,
             PiperAttentionInputs(head_dim=context.key.shape[-1], window_mode=window_mode),
         )
-        assert plan.execution_plan is not None
-        return prepare_quantized_context(context, execution_plan=plan.execution_plan)
+        return replace(context, plan=plan)
 
     def launch_quantized_into(
         self,

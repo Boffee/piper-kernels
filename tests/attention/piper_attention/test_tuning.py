@@ -6,7 +6,6 @@ import sys
 from dataclasses import fields, replace
 
 import pytest
-import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention._piper import dispatch as _piper_dispatch
@@ -16,14 +15,14 @@ from piper_kernels.attention._piper._nvidia import backend as nv_backend
 from piper_kernels.attention._piper._nvidia import tuning as nv_tuning
 from piper_kernels.attention._piper.contracts import (
     WINDOW_MODES,
-    PiperAttentionExecutionPlan,
     PiperAttentionInputs,
+    PiperAttentionPlan,
     WindowMode,
+    resolve_window_mode,
 )
 
 _NV_ARCHES = ("sm80", "sm86", "sm89", "sm120", "sm121")
 _AMD_ARCHES = ("gfx1200", "gfx1201")
-_NV_TARGETS = tuple(AcceleratorTarget(backend="cuda", architecture=arch) for arch in _NV_ARCHES)
 _SM120 = AcceleratorTarget(backend="cuda", architecture="sm120")
 
 
@@ -43,8 +42,6 @@ def test_nvidia_production_schedule_parity(
     )
     assert plan.accel_backend == "cuda"
     assert plan.supports_quantized_query is (arch in ("sm89", "sm120", "sm121"))
-    assert plan.execution_plan is not None
-    ep = plan.execution_plan
     is_sm12x = arch in ("sm120", "sm121")
     if is_sm12x:
         expected_block_m = 128 if (head_dim == 256 and window_mode != "windowed") else 64
@@ -57,12 +54,11 @@ def test_nvidia_production_schedule_parity(
     else:
         expected_block_m = 128 if (head_dim == 64 and window_mode != "causal") else 64
         expected_max_regs = None
-    assert ep.block_m == expected_block_m
     assert plan.block_m == expected_block_m
-    assert ep.max_registers == expected_max_regs
+    assert plan.max_registers == expected_max_regs
     expected_ctas = 2 if (is_sm12x and window_mode == "none") else 0
-    assert ep.output_ctas_per_sm == expected_ctas
     assert plan.output_ctas_per_sm == expected_ctas
+    assert plan.wgp_mode is False
 
 
 @pytest.mark.parametrize("arch", _AMD_ARCHES)
@@ -84,7 +80,7 @@ def test_amd_production_schedule_parity(
     assert plan.accel_backend == "hip"
     assert plan.block_m == 64
     assert plan.supports_quantized_query is True
-    assert plan.execution_plan is None
+    assert plan.max_registers is None
     assert plan.output_ctas_per_sm == 0
     assert plan.wgp_mode is (head_dim == 256 or window_mode == "windowed")
 
@@ -181,46 +177,30 @@ def test_pinned_backend_overrides_are_respected() -> None:
     assert amd_plan.wgp_mode is False
 
 
-def _select_execution_plan(
+def _select_plan(
     target: AcceleratorTarget,
     *,
     head_dim: int = 128,
     is_causal: bool = False,
     window_mode: WindowMode | None = None,
-) -> PiperAttentionExecutionPlan:
-    return _piper_dispatch.select_execution_plan(
+) -> PiperAttentionPlan:
+    return _piper_dispatch.plan_attention(
         target,
-        head_dim=head_dim,
-        is_causal=is_causal,
-        window_mode=window_mode,
+        PiperAttentionInputs(
+            head_dim=head_dim,
+            window_mode=resolve_window_mode(is_causal, window_mode),
+        ),
     )
-
-
-@pytest.mark.parametrize("target", list(_NV_TARGETS))
-@pytest.mark.parametrize("head_dim", [64, 128, 256])
-@pytest.mark.parametrize("is_causal", [False, True])
-def test_execution_plan_is_sequence_length_invariant(
-    target: AcceleratorTarget,
-    head_dim: int,
-    is_causal: bool,
-) -> None:
-    plans = [
-        _piper_dispatch.default_execution_plan(
-            torch.empty((1, 8, sequence, head_dim), device="meta"), is_causal, target=target
-        )
-        for sequence in (1, 65, 1024, 8192, 131073)
-    ]
-    assert all(plan == plans[0] for plan in plans)
 
 
 def test_execution_plan_serializes_all_launch_choices() -> None:
     plan = replace(
-        _select_execution_plan(_SM120, is_causal=False),
+        _select_plan(_SM120, is_causal=False),
         block_m=128,
         max_registers=232,
     )
     serialized = plan.as_dict()
-    expected_keys = {field_info.name for field_info in fields(PiperAttentionExecutionPlan)}
+    expected_keys = {field_info.name for field_info in fields(PiperAttentionPlan)}
     assert set(serialized) == expected_keys
     for key in expected_keys:
         assert serialized[key] == getattr(plan, key)
@@ -235,10 +215,11 @@ def test_execution_plan_serializes_all_launch_choices() -> None:
         {"max_registers": True},
         {"output_ctas_per_sm": -1},
         {"output_ctas_per_sm": True},
+        {"wgp_mode": 1},
     ],
 )
 def test_execution_plan_rejects_invalid_launch_choices(
     changes: dict[str, object],
 ) -> None:
     with pytest.raises(ValueError, match=r"must be|requires"):
-        replace(_select_execution_plan(_SM120), **changes)
+        replace(_select_plan(_SM120), **changes)
