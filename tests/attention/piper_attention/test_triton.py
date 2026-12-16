@@ -1152,7 +1152,7 @@ def test_nvidia_safe_softmax_clamps_tiny_value_scale_without_overflow() -> None:
         value_mean=v_mean,
         key_length=64,
         is_causal=False,
-        execution_plan=plan,
+        plan=plan,
     )
     pq = PreparedQueryOperands(data=q, scale=q_scale, shape=(1, 1, 64, 64), dtype=torch.bfloat16)
     out = torch.empty((1, 1, 64, 64), device=device, dtype=torch.bfloat16)
