@@ -165,43 +165,36 @@ def _bench_key_compression(
     )
     print(
         f"{'Workload':44s} {'kg':>3s} {'S':>6s} {'D':>4s} "
-        f"{'commit':>6s} {'#k':>3s} {'Triton us':>10s}"
+        f"{'ring':>4s} {'#k':>3s} {'Triton us':>10s}"
     )
-    workloads: tuple[tuple[str, int, int, int, int, bool], ...] = (
-        ("Decode S=1  (D128, full RoPE)", 4, 1, 128, 128, True),
-        ("Decode S=1  (D256, partial RoPE64)", 4, 1, 256, 64, True),
-        ("MTP    S=2  (D256, partial RoPE64)", 4, 2, 256, 64, False),
-        ("MTP    S=2  (D256, partial RoPE64)", 4, 2, 256, 64, True),
-        ("MTP    S=3  (D256, partial RoPE64)", 4, 3, 256, 64, False),
-        ("MTP    S=3  (D256, partial RoPE64)", 4, 3, 256, 64, True),
-        ("MTP    S=4  (D256, partial RoPE64)", 4, 4, 256, 64, False),
-        ("MTP    S=4  (D256, partial RoPE64)", 4, 4, 256, 64, True),
-        ("MTP    S=5  (D256, partial RoPE64)", 4, 5, 256, 64, False),
-        ("MTP    S=5  (D256, partial RoPE64)", 4, 5, 256, 64, True),
-        ("MTP    S=6  (D256, partial RoPE64)", 4, 6, 256, 64, False),
-        ("MTP    S=6  (D256, partial RoPE64)", 4, 6, 256, 64, True),
-        ("DSA    S=6  (D128, full RoPE)", 1, 6, 128, 128, False),
-        ("DSA    S=6  (D128, full RoPE)", 1, 6, 128, 128, True),
-        ("Prefill 8K  (D128, full RoPE)", 4, 8192, 128, 128, True),
-        ("Prefill 8K  (D256, full RoPE)", 4, 8192, 256, 256, True),
-        ("Prefill 64K (D256, full RoPE)", 4, 65536, 256, 256, True),
-        ("Prefill 256K(D256, full RoPE)", 4, 262144, 256, 256, True),
+    workloads: tuple[tuple[str, int, int, int, int, int | None], ...] = (
+        ("Decode S=1  (D128, full RoPE)", 4, 1, 128, 128, None),
+        ("Decode S=1  (D256, partial RoPE64)", 4, 1, 256, 64, None),
+        ("MTP    S=2  (D256, partial RoPE64)", 4, 2, 256, 64, 16),
+        ("MTP    S=4  (D256, partial RoPE64)", 4, 4, 256, 64, 16),
+        ("MTP    S=6  (D256, partial RoPE64)", 4, 6, 256, 64, 16),
+        ("MTP    S=9  (D256, partial RoPE64)", 4, 9, 256, 64, 16),
+        ("DSA    S=6  (D128, full RoPE)", 1, 6, 128, 128, None),
+        ("Prefill 8K  (D128, full RoPE)", 4, 8192, 128, 128, 16),
+        ("Prefill 8K  (D256, full RoPE)", 4, 8192, 256, 256, 16),
+        ("Prefill 64K (D256, full RoPE)", 4, 65536, 256, 256, 16),
+        ("Prefill 256K(D256, full RoPE)", 4, 262144, 256, 256, 16),
     )
-    for label, k_group, seq_len, d_idx, rope_dim, commit in workloads:
+    for label, k_group, seq_len, d_idx, rope_dim, tail_ring_size in workloads:
         is_small_decode = seq_len <= 16
-        max_blocks = 65536 if (is_small_decode and commit) else max(64, (seq_len // k_group) + 16)
+        max_blocks = max(64, (seq_len // k_group) + 16)
         cache = SparseIndexerKeyCache.empty(
             1,
             max_blocks,
             d_idx,
             k_group=k_group,
+            tail_ring_size=tail_ring_size,
             rope_dim=rope_dim,
             dtype=resolved_cache_dtype,
             tail_dtype=dtype,
             device=dev,
         )
-        if is_small_decode and not commit:
-            cache.num_tokens.fill_(13)
+        start_pos = torch.tensor([13], dtype=torch.int32, device=dev) if is_small_decode else 0
         raw = torch.randn((1, seq_len, d_idx), device=dev, dtype=dtype)
         cos = torch.randn((1, seq_len, rope_dim), device=dev, dtype=dtype)
         sin = torch.randn((1, seq_len, rope_dim), device=dev, dtype=dtype)
@@ -210,16 +203,13 @@ def _bench_key_compression(
         def run_step(
             raw_: torch.Tensor = raw,
             cache_: SparseIndexerKeyCache = cache,
+            start_pos_: int | torch.Tensor = start_pos,
             cos_: torch.Tensor = cos,
             sin_: torch.Tensor = sin,
             nw_: torch.Tensor = nw,
-            commit_: bool = commit,
-            reset_: bool = not is_small_decode,
         ) -> torch.Tensor:
-            if reset_:
-                cache_.reset_()
             return update_sparse_indexer_keys_(
-                raw_, cache_, cos=cos_, sin=sin_, norm_weight=nw_, commit=commit_
+                raw_, cache_, start_pos=start_pos_, cos=cos_, sin=sin_, norm_weight=nw_
             )
 
         with torch.inference_mode():
@@ -228,7 +218,7 @@ def _bench_key_compression(
             launched = record_triton_launches(run_step)
             us = bench_cuda_us(run_step, warmup=5, iters=30, cudagraph=cudagraph)
         print(
-            f"{label:44s} {k_group:3d} {seq_len:6d} {d_idx:4d} {commit!s:>6s} "
+            f"{label:44s} {k_group:3d} {seq_len:6d} {d_idx:4d} {cache.tail_ring_size:4d} "
             f"{len(launched):3d} {us:10.2f}"
         )
 

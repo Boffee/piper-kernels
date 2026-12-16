@@ -224,45 +224,46 @@ def update_sparse_indexer_keys_reference_(  # noqa: PLR0912, PLR0915
     raw_keys: torch.Tensor,
     cache: SparseIndexerKeyCache,
     *,
+    start_pos: int | torch.Tensor = 0,
     cos: torch.Tensor | None = None,
     sin: torch.Tensor | None = None,
     norm_weight: torch.Tensor | None = None,
     norm_eps: float = 1e-6,
     norm_weight_offset: float = 0.0,
-    valid_tokens: torch.Tensor | None = None,
-    commit: bool = True,
 ) -> torch.Tensor:
     """Portable FP32 reference for ``mean(k_group) -> RMSNorm -> group-start RoPE`` update."""
     dev = raw_keys.device
     batch, seq_len, head_dim = raw_keys.shape
     k_group = cache.k_group
     max_blocks = cache.max_blocks
+    ring_size = cache.tail_ring_size
+    num_rope_slots = ring_size // k_group if k_group > 1 else 0
     has_rope = cos is not None and sin is not None
 
     with _autocast_disabled(dev):
-        old_tokens = cache.num_tokens.to(torch.int64)
-        if valid_tokens is None:
-            n_valid = torch.full((batch,), seq_len, dtype=torch.int64, device=dev)
+        if isinstance(start_pos, torch.Tensor):
+            pos_vec = start_pos.to(torch.int64).clamp_min(0)
         else:
-            n_valid = valid_tokens.to(torch.int64).clamp(0, seq_len)
+            pos_vec = torch.full((batch,), max(int(start_pos), 0), dtype=torch.int64, device=dev)
 
-        old_blocks = torch.div(old_tokens, k_group, rounding_mode="floor")
-        old_tail_len = torch.remainder(old_tokens, k_group)
-        new_total_tokens = old_tokens + n_valid
+        old_blocks = torch.div(pos_vec, k_group, rounding_mode="floor")
+        old_tail_len = torch.remainder(pos_vec, k_group)
+        new_total_tokens = pos_vec + seq_len
         new_total_blocks = torch.div(new_total_tokens, k_group, rounding_mode="floor")
 
         for b in range(batch):
+            pos_b = int(pos_vec[b].item())
             ob = int(old_blocks[b].item())
             ot = int(old_tail_len[b].item())
-            nv = int(n_valid[b].item())
-            nb = (ot + nv) // k_group
-            nt = (ot + nv) % k_group
+            nb = (ot + seq_len) // k_group
 
             if nb > 0:
                 if ot > 0 and cache.tail_keys is not None:
-                    stream_k = torch.cat((cache.tail_keys[b, :ot], raw_keys[b, :nv]), dim=0)
+                    group_start = ob * k_group
+                    tail_idx = [(group_start + i) % ring_size for i in range(ot)]
+                    stream_k = torch.cat((cache.tail_keys[b, tail_idx], raw_keys[b]), dim=0)
                 else:
-                    stream_k = raw_keys[b, :nv]
+                    stream_k = raw_keys[b]
                 complete_k = stream_k[: nb * k_group].reshape(nb, k_group, head_dim)
                 # Qwen4 order: mean raw keys in FP32 -> RMSNorm -> group-start RoPE.
                 pooled = complete_k.to(torch.float32).mean(dim=1)
@@ -282,8 +283,9 @@ def update_sparse_indexer_keys_reference_(  # noqa: PLR0912, PLR0915
                         if g == 0 and ot > 0:
                             assert cache.tail_cos is not None
                             assert cache.tail_sin is not None
-                            cos_list.append(cache.tail_cos[b])
-                            sin_list.append(cache.tail_sin[b])
+                            rope_slot = ob % num_rope_slots
+                            cos_list.append(cache.tail_cos[b, rope_slot])
+                            sin_list.append(cache.tail_sin[b, rope_slot])
                         else:
                             raw_idx = g * k_group - ot
                             cos_list.append(cos[cb, raw_idx])
@@ -309,30 +311,24 @@ def update_sparse_indexer_keys_reference_(  # noqa: PLR0912, PLR0915
                     else:
                         cache.pooled_keys[b, ob:write_end] = vals.to(cache.dtype)
 
-            if commit:
-                if k_group > 1 and cache.tail_keys is not None and nt > 0:
-                    if nb > 0:
-                        tail_src_start = nb * k_group - ot
-                        cache.tail_keys[b, :nt] = raw_keys[b, tail_src_start : tail_src_start + nt]
-                        if has_rope and cache.tail_cos is not None and cache.tail_sin is not None:
-                            assert cos is not None
-                            assert sin is not None
-                            cb = 0 if cos.shape[0] == 1 else b
-                            cache.tail_cos[b] = cos[cb, tail_src_start]
-                            cache.tail_sin[b] = sin[cb, tail_src_start]
-                    elif nv > 0:
-                        cache.tail_keys[b, ot : ot + nv] = raw_keys[b, :nv]
-                        if (
-                            ot == 0
-                            and has_rope
-                            and cache.tail_cos is not None
-                            and cache.tail_sin is not None
-                        ):
-                            assert cos is not None
-                            assert sin is not None
-                            cb = 0 if cos.shape[0] == 1 else b
-                            cache.tail_cos[b] = cos[cb, 0]
-                            cache.tail_sin[b] = sin[cb, 0]
-                cache.num_tokens[b] = int(new_total_tokens[b].item())
+            if k_group > 1 and cache.tail_keys is not None and seq_len > 0:
+                write_cnt = min(seq_len, ring_size)
+                t_start = seq_len - write_cnt
+                cb = 0 if (cos is not None and cos.shape[0] == 1) else b
+                for i in range(write_cnt):
+                    t = t_start + i
+                    p = pos_b + t
+                    cache.tail_keys[b, p % ring_size] = raw_keys[b, t]
+                    if (
+                        has_rope
+                        and p % k_group == 0
+                        and cache.tail_cos is not None
+                        and cache.tail_sin is not None
+                    ):
+                        assert cos is not None
+                        assert sin is not None
+                        rope_slot = (p // k_group) % num_rope_slots
+                        cache.tail_cos[b, rope_slot] = cos[cb, t]
+                        cache.tail_sin[b, rope_slot] = sin[cb, t]
 
         return new_total_blocks.clamp(max=max_blocks).to(torch.int32)

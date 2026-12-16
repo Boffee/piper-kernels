@@ -402,19 +402,25 @@ with torch.inference_mode():
 
 Key contracts:
 
-- **Block-key compression & MTP rollback (`update_sparse_indexer_keys_`):** Averages
-  un-normed, un-rotated `raw_keys` (`[batch, seq_len, head_dim]`, `float16`/`bfloat16`/
-  `float32`, `1 <= head_dim <= 256`) over each complete `k_group`-token group in FP32,
-  then applies optional RMSNorm (`norm_weight_offset + norm_weight`, defaulting to
-  `norm_weight_offset=0.0`; pass `1.0` for zero-centered `1 + weight`) and optional split-half group-start RoPE (`cos`, `sin` of shape
-  `[1 or batch, seq_len, rope_dim]` for even `rope_dim <= head_dim`), maintaining the
-  `0..k_group - 1` open-group tail and group-start `(cos, sin)` in `cache`. For
-  speculative MTP verification, pass `commit=False` to write speculative completed blocks
-  in a single launch without mutating `cache.num_tokens` or `cache.tail_*`, then follow up
-  with `valid_tokens=accepted_counts` and `commit=True` (zero host readbacks). Runners
-  using `TrellisKVPagePool` whose live BF16 tail attends all uncommitted tokens densely
-  (bounding `sparse_indexer_topk` to `frozen_blocks`) can skip calling
-  `update_sparse_indexer_keys_` during verify and call it once on commit.
+- **Block-key compression & zero-rollback circular ring (`update_sparse_indexer_keys_`):**
+  Averages un-normed, un-rotated `raw_keys` (`[batch, seq_len, head_dim]`,
+  `float16`/`bfloat16`/`float32`, `1 <= head_dim <= 256`) over each complete
+  `k_group`-token group in FP32, then applies optional RMSNorm
+  (`norm_weight_offset + norm_weight`, defaulting to `norm_weight_offset=0.0`; pass `1.0`
+  for zero-centered `1 + weight`) and optional split-half group-start RoPE (`cos`, `sin` of
+  shape `[1 or batch, seq_len, rope_dim]` for even `rope_dim <= head_dim`). Takes a
+  caller-owned read-only `start_pos` (nonnegative `int`, default `0`, or 1-D `int32`
+  device tensor `[batch]`, never mutated by the kernel) and stores open-group keys and
+  group-start `(cos, sin)` in `cache`'s circular rings (`tail_keys` of shape
+  `[batch, tail_ring_size, head_dim]` indexed by `pos % tail_ring_size`; `tail_cos`/`tail_sin`
+  of shape `[batch, tail_ring_size // k_group, rope_dim]` indexed by
+  `(pos // k_group) % (tail_ring_size // k_group)`). For speculative MTP verification with
+  up to `max_verify = K + 1` tokens, allocate `tail_ring_size >= (k_group - 1) + max_verify`
+  (positive multiple of `k_group`, e.g., `16` for `k_group=4, K <= 8`): incoming writes never
+  clobber committed open-group slots, so advancing `start_pos += accepted` commits accepted
+  entries automatically and rejected entries past `new_pos` are overwritten on the next step
+  in a single GPU launch with zero replay or rollback buffers. For `k_group == 1`, no tail
+  ring is allocated and writes land directly at `pooled_keys[:, pos + t]`.
 - **Optional symmetric per-block INT8 cache (`dtype=torch.int8`):** Passing
   `dtype=torch.int8` to `SparseIndexerKeyCache.empty` (with optional floating-point
   `tail_dtype`, defaulting to `bfloat16`) or wrapping `int8` `pooled_keys` alongside
@@ -437,19 +443,16 @@ Key contracts:
   ties) break deterministically by smaller block ID, and rows with
   `visible_blocks <= top_k` bypass scoring.
 - **Caller-managed storage, slicing & arenas:** `sparse_indexer_storage_specs` /
-  `SparseIndexerKeyCache.storage_specs` returns the exact `(shape, dtype)` dict of active
+  `SparseIndexerKeyCache.storage_specs` accepts optional `tail_ring_size` (defaulting to
+  `k_group` when `k_group > 1`) and returns the exact `(shape, dtype)` dict of active
   fields (omitting inactive `tail_*` / `key_scales`, all sharing dim 0 `batch_size`),
   matching `SparseIndexerKeyCache.from_tensors(**views, k_group=...)` and
-  `cache.tensors()`. `SparseIndexerKeyCache` accepts non-overlapping strided `num_tokens`
-  and interleaved per-slot shared arena views (such as `piper_loader.PageCache`) across
-  eager execution and CUDA/HIP Graph capture (under `torch.compile` with `commit=True`,
-  keep strided `num_tokens` backed by an `int32` buffer because PyTorch functionalization
-  cannot view mutated 1-D strided `int32` views back to `uint8`); call
-  `cache.reset_()` after a fresh uninitialized allocation (not after restoring parked
-  state), and pass `cache.num_tokens.contiguous()` if reusing strided `num_tokens`
-  directly as `sparse_indexer_topk(..., query_offset=...)`. Use
-  `cache.slice(start, end)` for zero-copy batch-dimension views across all active fields
-  (including per-slot `cache.slice(slot, slot + 1).reset_()`).
+  `cache.tensors()`. `SparseIndexerKeyCache` carries no internal token counters (all buffers
+  are pure position-addressed arrays needing no zero-init or reset; resetting a sequence is
+  just setting caller `start_pos = 0`) and supports interleaved per-slot shared arena views
+  (such as `piper_loader.PageCache`) across eager execution, `torch.compile(fullgraph=True,
+  dynamic=True)`, and CUDA/HIP Graph capture. Use `cache.slice(start, end)` for zero-copy
+  batch-dimension views across all active fields.
 - **Targets & tracing:** `SparseIndexerKeyCache` allocation and wrapping support CPU
   host staging, `meta`, and GPU. Compute kernels require a supported CUDA or ROCm GPU
   (raising `ValueError` on CPU before mutating `cache`) and support `meta` / CUDA

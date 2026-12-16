@@ -592,6 +592,7 @@ def test_trellis_qwen4_qsa_end_to_end_prefill_mtp_and_decode() -> None:  # noqa:
         max_blocks=num_pages * (page_tokens // k_group) + 8,
         head_dim=d_idx,
         k_group=k_group,
+        tail_ring_size=16,
         rope_dim=64,
         device=dev,
         dtype=torch.int8,
@@ -655,11 +656,11 @@ def test_trellis_qwen4_qsa_end_to_end_prefill_mtp_and_decode() -> None:  # noqa:
         assert cosine_sim(out_pre, ref_pre) >= 0.999
         assert (lse_pre - rlse_pre).abs().max().item() <= 0.06
 
-        # Stage 2: Sparse MTP verify (Q=4 speculative tokens in live tail; commit=False -> accept 2)
+        # Stage 2: Sparse MTP verify (Q=4 speculative tokens at start_pos=128 -> accept 2)
         q_mtp_idx = torch.randn((batch, 4, h_idx, d_idx), device=dev, dtype=torch.bfloat16)
         raw_mtp_k = torch.randn((batch, 4, d_idx), device=dev, dtype=torch.bfloat16)
         spec_blks = update_sparse_indexer_keys_(
-            raw_mtp_k, idx_cache, cos=cos[:, :4], sin=sin[:, :4], commit=False
+            raw_mtp_k, idx_cache, start_pos=128, cos=cos[:, :4], sin=sin[:, :4]
         )
         mtp_ids, mtp_cnts = sparse_indexer_topk(
             q_mtp_idx,
@@ -705,14 +706,14 @@ def test_trellis_qwen4_qsa_end_to_end_prefill_mtp_and_decode() -> None:  # noqa:
         assert cosine_sim(out_mtp, ref_mtp) >= 0.999
         assert (lse_mtp - rlse_mtp).abs().max().item() <= 0.06
 
-        # Commit 2 accepted MTP tokens and run single-token decode (Q=1).
+        # Accept 2 MTP tokens (pos -> 130) and run single-token decode (Q=1) with zero replay.
+        raw_dec_k = torch.randn((batch, 1, d_idx), device=dev, dtype=torch.bfloat16)
         update_sparse_indexer_keys_(
-            raw_mtp_k,
+            raw_dec_k,
             idx_cache,
-            cos=cos[:, :4],
-            sin=sin[:, :4],
-            valid_tokens=torch.tensor([2], dtype=torch.int32, device=dev),
-            commit=True,
+            start_pos=130,
+            cos=cos[:, :1],
+            sin=sin[:, :1],
         )
         q_dec_idx = torch.randn((batch, 1, h_idx, d_idx), device=dev, dtype=torch.bfloat16)
         dec_ids, dec_cnts = sparse_indexer_topk(

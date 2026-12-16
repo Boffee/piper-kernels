@@ -436,7 +436,7 @@ def test_trellis_sparse_tail_end_to_end_textbook_qsa(
     tv = torch.randn((batch, 64, kv_heads, head_dim), device=dev, dtype=torch.bfloat16) * 0.5
     tl = torch.tensor([active_tail], dtype=torch.int32, device=dev)
 
-    # Populate SparseIndexerKeyCache across frozen + tail tokens (with commit=False MTP draft).
+    # Populate SparseIndexerKeyCache across frozen + tail tokens (with speculative ring verify).
     k_idx_all = torch.randn((batch, total_tokens, idx_dim), device=dev, dtype=torch.bfloat16) * 0.6
     k_idx_all[:, frozen_tokens : frozen_tokens + 4] *= 3.0
     k_idx_all[:, frozen_tokens + 16 : frozen_tokens + 20] *= 3.0
@@ -455,6 +455,7 @@ def test_trellis_sparse_tail_end_to_end_textbook_qsa(
         max_blocks=128,
         head_dim=idx_dim,
         k_group=4,
+        tail_ring_size=16,
         rope_dim=rope_dim,
         dtype=torch.bfloat16,
         device=dev,
@@ -464,17 +465,17 @@ def test_trellis_sparse_tail_end_to_end_textbook_qsa(
         num_blks_c = update_sparse_indexer_keys_(
             k_idx_all[:, :committed_len],
             cache,
+            start_pos=0,
             cos=cos[:, :committed_len],
             sin=sin[:, :committed_len],
-            commit=True,
         )
         if not commit:
             num_blks_c = update_sparse_indexer_keys_(
                 k_idx_all[:, committed_len:],
                 cache,
+                start_pos=committed_len,
                 cos=cos[:, committed_len:],
                 sin=sin[:, committed_len:],
-                commit=False,
             )
 
         q_idx = torch.randn((batch, seq_q, idx_heads, idx_dim), device=dev, dtype=torch.bfloat16)

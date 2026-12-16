@@ -134,29 +134,31 @@ def _assert_topk_close(
 
 def test_cache_cpu_staging_and_rejection_without_mutation() -> None:
     cache = SparseIndexerKeyCache.empty(
-        2, 16, 128, k_group=4, rope_dim=64, dtype=torch.bfloat16, device="cpu"
+        2, 16, 128, k_group=4, tail_ring_size=16, rope_dim=64, dtype=torch.bfloat16, device="cpu"
     )
     assert cache.batch_size == 2
     assert cache.max_blocks == 16
     assert cache.head_dim == 128
     assert cache.k_group == 4
+    assert cache.tail_ring_size == 16
     assert cache.rope_dim == 64
-    assert torch.equal(cache.num_blocks, torch.zeros(2, dtype=torch.int32))
-    assert torch.equal(cache.tail_lengths, torch.zeros(2, dtype=torch.int32))
+    assert cache.tail_keys is not None
+    assert tuple(cache.tail_keys.shape) == (2, 16, 128)
+    assert cache.tail_cos is not None
+    assert tuple(cache.tail_cos.shape) == (2, 4, 64)
 
     wrapped = SparseIndexerKeyCache.from_tensors(
         cache.pooled_keys,
-        cache.num_tokens,
         k_group=4,
         tail_keys=cache.tail_keys,
         tail_cos=cache.tail_cos,
         tail_sin=cache.tail_sin,
     )
     assert wrapped.pooled_keys.data_ptr() == cache.pooled_keys.data_ptr()
+    assert wrapped.tail_ring_size == 16
 
     versions = (
         cache.pooled_keys._version,
-        cache.num_tokens._version,
         cache.tail_keys._version if cache.tail_keys is not None else -1,
         cache.tail_cos._version if cache.tail_cos is not None else -1,
         cache.tail_sin._version if cache.tail_sin is not None else -1,
@@ -168,7 +170,6 @@ def test_cache_cpu_staging_and_rejection_without_mutation() -> None:
         update_sparse_indexer_keys_(raw, cache, cos=cos, sin=sin)
     assert (
         cache.pooled_keys._version,
-        cache.num_tokens._version,
         cache.tail_keys._version if cache.tail_keys is not None else -1,
         cache.tail_cos._version if cache.tail_cos is not None else -1,
         cache.tail_sin._version if cache.tail_sin is not None else -1,
@@ -231,12 +232,40 @@ def test_validation_errors_on_meta_and_cpu() -> None:
     with pytest.raises(ValueError, match="negated or conjugated"):
         sparse_indexer_topk(q_meta._neg_view(), k_meta, top_k=4)
 
+
+def test_cache_ring_and_start_pos_validation() -> None:
     # Cache construction validation
     with pytest.raises(ValueError, match="tail_keys is required"):
         SparseIndexerKeyCache.from_tensors(
             torch.empty((1, 4, 64), dtype=torch.bfloat16),
-            torch.zeros((1,), dtype=torch.int32),
             k_group=4,
+        )
+    with pytest.raises(ValueError, match="tail_ring_size"):
+        SparseIndexerKeyCache.empty(1, 4, 64, k_group=4, tail_ring_size=3, device="cpu")
+    with pytest.raises(ValueError, match="tail_ring_size"):
+        SparseIndexerKeyCache.empty(1, 4, 64, k_group=4, tail_ring_size=6, device="cpu")
+    with pytest.raises(TypeError, match="tail_ring_size"):
+        SparseIndexerKeyCache.empty(
+            1,
+            4,
+            64,
+            k_group=4,
+            tail_ring_size=True,  # type: ignore[arg-type]
+            device="cpu",
+        )
+    with pytest.raises(ValueError, match="ring size"):
+        SparseIndexerKeyCache.from_tensors(
+            torch.empty((1, 4, 64), dtype=torch.bfloat16),
+            k_group=4,
+            tail_keys=torch.empty((1, 6, 64), dtype=torch.bfloat16),
+        )
+    with pytest.raises(ValueError, match="tail_cos must have shape"):
+        SparseIndexerKeyCache.from_tensors(
+            torch.empty((1, 4, 64), dtype=torch.bfloat16),
+            k_group=4,
+            tail_keys=torch.empty((1, 16, 64), dtype=torch.bfloat16),
+            tail_cos=torch.empty((1, 2, 32), dtype=torch.bfloat16),
+            tail_sin=torch.empty((1, 2, 32), dtype=torch.bfloat16),
         )
     with pytest.raises(ValueError, match="rope_dim"):
         SparseIndexerKeyCache.empty(1, 4, 64, k_group=4, rope_dim=63, device="cpu")
@@ -244,9 +273,8 @@ def test_validation_errors_on_meta_and_cpu() -> None:
     with pytest.raises(ValueError, match="must not overlap"):
         SparseIndexerKeyCache.from_tensors(
             buf[:, :4, :],
-            torch.zeros((1,), dtype=torch.int32),
             k_group=4,
-            tail_keys=buf[:, 2:5, :],
+            tail_keys=buf[:, 2:6, :],
         )
 
     # Overlapping input & cache storage rejection
@@ -254,8 +282,25 @@ def test_validation_errors_on_meta_and_cpu() -> None:
     with pytest.raises(ValueError, match="must not overlap"):
         update_sparse_indexer_keys_(cache.pooled_keys[:, :4, :], cache)
 
-    # Missing tail_cos/tail_sin when cos/sin passed with k_group > 1
+    # start_pos validation (negative int, bool, wrong dtype/shape/device, overlapping storage)
     raw = torch.zeros((1, 4, 64), dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="start_pos"):
+        update_sparse_indexer_keys_(raw, cache, start_pos=-1)
+    with pytest.raises(TypeError, match="start_pos"):
+        update_sparse_indexer_keys_(raw, cache, start_pos=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="start_pos must have dtype int32"):
+        update_sparse_indexer_keys_(raw, cache, start_pos=torch.zeros((1,), dtype=torch.int64))
+    with pytest.raises(ValueError, match="start_pos must have shape"):
+        update_sparse_indexer_keys_(raw, cache, start_pos=torch.zeros((2,), dtype=torch.int32))
+    with pytest.raises(ValueError, match="start_pos must be on"):
+        update_sparse_indexer_keys_(
+            raw, cache, start_pos=torch.empty((1,), dtype=torch.int32, device="meta")
+        )
+    sp_overlap = cache.pooled_keys.view(torch.int32).reshape(-1)[:1]
+    with pytest.raises(ValueError, match="start_pos must not overlap"):
+        update_sparse_indexer_keys_(raw, cache, start_pos=sp_overlap)
+
+    # Missing tail_cos/tail_sin when cos/sin passed with k_group > 1
     cos = torch.zeros((1, 4, 64), dtype=torch.bfloat16)
     with pytest.raises(ValueError, match="cache\\.tail_cos and cache\\.tail_sin are required"):
         update_sparse_indexer_keys_(raw, cache, cos=cos, sin=cos)
@@ -279,11 +324,16 @@ def test_meta_and_fake_tensor_tracing() -> None:
     assert t_s.shape == (2, 7)
     assert t_l.shape == (2, 7)
 
-    cache_meta = SparseIndexerKeyCache.empty(2, 64, 256, k_group=4, rope_dim=128, device="meta")
+    cache_meta = SparseIndexerKeyCache.empty(
+        2, 64, 256, k_group=4, tail_ring_size=16, rope_dim=128, device="meta"
+    )
     raw_meta = torch.empty((2, 9, 256), dtype=torch.bfloat16, device="meta")
     cos_meta = torch.empty((1, 9, 128), dtype=torch.bfloat16, device="meta")
     sin_meta = torch.empty((1, 9, 128), dtype=torch.bfloat16, device="meta")
-    eff_blocks = update_sparse_indexer_keys_(raw_meta, cache_meta, cos=cos_meta, sin=sin_meta)
+    sp_meta = torch.empty((2,), dtype=torch.int32, device="meta")
+    eff_blocks = update_sparse_indexer_keys_(
+        raw_meta, cache_meta, start_pos=sp_meta, cos=cos_meta, sin=sin_meta
+    )
     assert eff_blocks.shape == (2,)
     assert eff_blocks.dtype is torch.int32
     assert eff_blocks.device.type == "meta"
@@ -303,10 +353,13 @@ def test_meta_and_fake_tensor_tracing() -> None:
         assert f_ts.shape == (2, sym_q)
         assert f_tl.shape == (2, sym_q)
 
-        fcache = SparseIndexerKeyCache.empty(2, 128, 128, k_group=4, rope_dim=64, device="cuda")
+        fcache = SparseIndexerKeyCache.empty(
+            2, 128, 128, k_group=4, tail_ring_size=16, rope_dim=64, device="cuda"
+        )
         fraw = torch.empty((2, sym_q, 128), dtype=torch.bfloat16, device="cuda")
         fcos = torch.empty((2, sym_q, 64), dtype=torch.bfloat16, device="cuda")
-        f_nb = update_sparse_indexer_keys_(fraw, fcache, cos=fcos, sin=fcos)
+        fsp = torch.empty((2,), dtype=torch.int32, device="cuda")
+        f_nb = update_sparse_indexer_keys_(fraw, fcache, start_pos=fsp, cos=fcos, sin=fcos)
         assert f_nb.shape == (2,)
         assert f_nb.dtype is torch.int32
 
@@ -730,6 +783,7 @@ def test_key_compression_prefill_chunked_and_decode_equivalence(
         nb_full = update_sparse_indexer_keys_(
             raw,
             cache_full,
+            start_pos=0,
             cos=cos,
             sin=sin,
             norm_weight=norm_w,
@@ -738,12 +792,6 @@ def test_key_compression_prefill_chunked_and_decode_equivalence(
     assert torch.equal(
         nb_full, torch.full((batch,), expected_blocks, dtype=torch.int32, device=dev)
     )
-    assert torch.equal(
-        cache_full.num_tokens, torch.full((batch,), total_tokens, dtype=torch.int32, device=dev)
-    )
-    assert torch.equal(
-        cache_full.tail_lengths, torch.full((batch,), expected_tail, dtype=torch.int32, device=dev)
-    )
 
     atol = 1e-5 if dtype is torch.float32 else 2e-2
     rtol = 1e-5 if dtype is torch.float32 else 2e-2
@@ -751,9 +799,16 @@ def test_key_compression_prefill_chunked_and_decode_equivalence(
         cache_full.pooled_keys[:, :expected_blocks], ref_pooled, atol=atol, rtol=rtol
     )
 
-    # 2. Chunked prefill + token-by-token decode across k_group boundaries
+    # 2. Chunked prefill + token-by-token decode across k_group and ring wraparound boundaries
     cache_inc = SparseIndexerKeyCache.empty(
-        batch, max_blocks, d_idx, k_group=k_group, rope_dim=rope_dim, dtype=dtype, device=dev
+        batch,
+        max_blocks,
+        d_idx,
+        k_group=k_group,
+        tail_ring_size=16 if k_group > 1 else None,
+        rope_dim=rope_dim,
+        dtype=dtype,
+        device=dev,
     )
     chunks = [3, 7, 1, 1, 1, 1, 5, 1, 2, 13]
     assert sum(chunks) == total_tokens
@@ -762,17 +817,20 @@ def test_key_compression_prefill_chunked_and_decode_equivalence(
         for step in chunks:
             c_slice = None if cos is None else cos[:, pos : pos + step]
             s_slice = None if sin is None else sin[:, pos : pos + step]
-            update_sparse_indexer_keys_(
+            nb_step = update_sparse_indexer_keys_(
                 raw[:, pos : pos + step],
                 cache_inc,
+                start_pos=pos,
                 cos=c_slice,
                 sin=s_slice,
                 norm_weight=norm_w,
                 norm_weight_offset=norm_weight_offset,
             )
             pos += step
+            assert torch.equal(
+                nb_step, torch.full((batch,), pos // k_group, dtype=torch.int32, device=dev)
+            )
 
-    assert torch.equal(cache_inc.num_tokens, cache_full.num_tokens)
     torch.testing.assert_close(
         cache_inc.pooled_keys[:, :expected_blocks],
         cache_full.pooled_keys[:, :expected_blocks],
@@ -782,27 +840,29 @@ def test_key_compression_prefill_chunked_and_decode_equivalence(
     if k_group > 1 and expected_tail > 0:
         assert cache_inc.tail_keys is not None
         assert cache_full.tail_keys is not None
-        assert torch.equal(
-            cache_inc.tail_keys[:, :expected_tail], cache_full.tail_keys[:, :expected_tail]
-        )
+        group_start = expected_blocks * k_group
+        inc_slots = [(group_start + i) % cache_inc.tail_ring_size for i in range(expected_tail)]
+        full_slots = [(group_start + i) % cache_full.tail_ring_size for i in range(expected_tail)]
+        assert torch.equal(cache_inc.tail_keys[:, inc_slots], cache_full.tail_keys[:, full_slots])
         if rope_dim is not None:
             assert cache_inc.tail_cos is not None
             assert cache_full.tail_cos is not None
             assert cache_inc.tail_sin is not None
             assert cache_full.tail_sin is not None
-            assert torch.equal(cache_inc.tail_cos, cache_full.tail_cos)
-            assert torch.equal(cache_inc.tail_sin, cache_full.tail_sin)
+            inc_r = expected_blocks % (cache_inc.tail_ring_size // k_group)
+            full_r = expected_blocks % (cache_full.tail_ring_size // k_group)
+            assert torch.equal(cache_inc.tail_cos[:, inc_r], cache_full.tail_cos[:, full_r])
+            assert torch.equal(cache_inc.tail_sin[:, inc_r], cache_full.tail_sin[:, full_r])
 
 
 @pytest.mark.gpu
 @_REQUIRE_GPU
 def test_key_compression_mtp_verify_rollback_and_end_to_end_qsa() -> None:  # noqa: PLR0915
-    """Verify commit=False preserves tail/committed state and valid_tokens commits per batch."""
+    """Verify ring-buffer zero-rollback MTP verify across multi-round variable acceptance."""
     dev = torch.device("cuda:0")
     gen = torch.Generator(device=dev).manual_seed(2026)
     batch, d_idx, rope_dim, k_group = 3, 256, 128, 4
-    prefill_len = 13  # 3 complete blocks + 1 open tail token
-    draft_len = 6  # crosses multiple blocks
+    prefill_len = 13  # 3 complete blocks + 1 open tail token (pos 12)
 
     raw_pre = torch.randn(
         (batch, prefill_len, d_idx), device=dev, dtype=torch.bfloat16, generator=gen
@@ -816,106 +876,151 @@ def test_key_compression_mtp_verify_rollback_and_end_to_end_qsa() -> None:  # no
     norm_w = torch.randn((d_idx,), device=dev, dtype=torch.bfloat16, generator=gen) * 0.1
 
     cache = SparseIndexerKeyCache.empty(
-        batch, 16, d_idx, k_group=k_group, rope_dim=rope_dim, dtype=torch.bfloat16, device=dev
+        batch,
+        32,
+        d_idx,
+        k_group=k_group,
+        tail_ring_size=16,
+        rope_dim=rope_dim,
+        dtype=torch.bfloat16,
+        device=dev,
     )
     with torch.inference_mode():
         nb_pre = update_sparse_indexer_keys_(
-            raw_pre, cache, cos=cos_pre, sin=sin_pre, norm_weight=norm_w
+            raw_pre, cache, start_pos=0, cos=cos_pre, sin=sin_pre, norm_weight=norm_w
         )
     assert torch.equal(nb_pre, torch.tensor([3, 3, 3], dtype=torch.int32, device=dev))
 
-    # Snapshot committed state before speculative MTP verify.
-    committed_blocks_snap = cache.pooled_keys[:, :3].clone()
-    tail_k_snap = cache.tail_keys.clone() if cache.tail_keys is not None else None
-    tail_c_snap = cache.tail_cos.clone() if cache.tail_cos is not None else None
-    tail_s_snap = cache.tail_sin.clone() if cache.tail_sin is not None else None
-    num_tok_snap = cache.num_tokens.clone()
+    # Track per-batch accepted streams to verify multi-round speculative rollback + ring wraparound.
+    pos = torch.full((batch,), prefill_len, dtype=torch.int32, device=dev)
+    accepted_k = [raw_pre[b : b + 1] for b in range(batch)]
+    accepted_c = [cos_pre for _ in range(batch)]
+    accepted_s = [sin_pre for _ in range(batch)]
 
-    raw_draft = torch.randn(
-        (batch, draft_len, d_idx), device=dev, dtype=torch.bfloat16, generator=gen
+    # Multi-round MTP verify with variable K+1 in {6, 4, 9, 1} and per-batch acceptance including 0
+    # (full rollback), partial acceptance, and full acceptance across >2 ring wraparounds.
+    rounds: tuple[tuple[int, tuple[int, int, int]], ...] = (
+        (6, (0, 2, 5)),
+        (4, (4, 1, 3)),
+        (9, (7, 0, 9)),
+        (6, (3, 6, 2)),
+        (1, (1, 1, 1)),
     )
-    cos_draft = torch.randn(
-        (1, draft_len, rope_dim), device=dev, dtype=torch.bfloat16, generator=gen
-    )
-    sin_draft = torch.randn(
-        (1, draft_len, rope_dim), device=dev, dtype=torch.bfloat16, generator=gen
-    )
-
-    # Speculative verify: commit=False writes block 3 (tokens 12..15) without mutating state.
     with torch.inference_mode():
-        nb_verify = update_sparse_indexer_keys_(
-            raw_draft, cache, cos=cos_draft, sin=sin_draft, norm_weight=norm_w, commit=False
-        )
-        assert torch.equal(nb_verify, torch.tensor([4, 4, 4], dtype=torch.int32, device=dev))
-        assert torch.equal(cache.pooled_keys[:, :3], committed_blocks_snap)
-        assert torch.equal(cache.num_tokens, num_tok_snap)
-        assert tail_k_snap is not None
-        assert cache.tail_keys is not None
-        assert torch.equal(cache.tail_keys, tail_k_snap)
-        assert tail_c_snap is not None
-        assert cache.tail_cos is not None
-        assert torch.equal(cache.tail_cos, tail_c_snap)
-        assert tail_s_snap is not None
-        assert cache.tail_sin is not None
-        assert torch.equal(cache.tail_sin, tail_s_snap)
+        for round_idx, (seq_len, acc_counts) in enumerate(rounds):
+            committed_blocks_snap = [
+                cache.pooled_keys[b, : int(pos[b].item()) // k_group].clone() for b in range(batch)
+            ]
+            assert cache.tail_keys is not None
+            assert cache.tail_cos is not None
+            assert cache.tail_sin is not None
+            # Snapshot committed open-group ring slots (< pos) before speculative writes.
+            committed_tail_snap = []
+            for b in range(batch):
+                p_b = int(pos[b].item())
+                ot = p_b % k_group
+                ob = p_b // k_group
+                r_slots = [(ob * k_group + i) % cache.tail_ring_size for i in range(ot)]
+                r_rope = ob % (cache.tail_ring_size // k_group)
+                committed_tail_snap.append(
+                    (
+                        r_slots,
+                        r_rope,
+                        cache.tail_keys[b, r_slots].clone(),
+                        cache.tail_cos[b, r_rope].clone(),
+                        cache.tail_sin[b, r_rope].clone(),
+                    )
+                )
 
-        # Feed directly into sparse_indexer_topk for MTP verify!
-        q_verify = torch.randn(
-            (batch, draft_len, 4, d_idx), device=dev, dtype=torch.bfloat16, generator=gen
-        )
-        ids_v, cnt_v, ts_v, tl_v = sparse_indexer_topk(
-            q_verify,
-            cache.pooled_keys,
-            top_k=3,
-            k_group=k_group,
-            is_causal=True,
-            query_offset=cache.num_tokens,
-            num_key_blocks=nb_verify,
-            return_open_tail=True,
-        )
-        # Positions 13, 14, 15, 16, 17, 18 -> open tail lengths 2, 3, 0, 1, 2, 3
-        expected_tl = torch.tensor([[2, 3, 0, 1, 2, 3]] * batch, dtype=torch.int32, device=dev)
-        assert torch.equal(tl_v, expected_tl)
-        assert torch.equal(cnt_v, torch.full((batch, draft_len), 3, dtype=torch.int32, device=dev))
-        assert ids_v.shape == (batch, draft_len, 3)
-        assert ts_v.shape == (batch, draft_len)
+            raw_step = torch.randn(
+                (batch, seq_len, d_idx), device=dev, dtype=torch.bfloat16, generator=gen
+            )
+            cos_step = torch.randn(
+                (1, seq_len, rope_dim), device=dev, dtype=torch.bfloat16, generator=gen
+            )
+            sin_step = torch.randn(
+                (1, seq_len, rope_dim), device=dev, dtype=torch.bfloat16, generator=gen
+            )
 
-        # Per-batch MTP acceptance: b=0 accepts 0 (rollback), b=1 accepts 2, b=2 accepts 5.
-        accepted = torch.tensor([0, 2, 5], dtype=torch.int32, device=dev)
-        nb_commit = update_sparse_indexer_keys_(
-            raw_draft,
-            cache,
-            cos=cos_draft,
-            sin=sin_draft,
-            norm_weight=norm_w,
-            valid_tokens=accepted,
-            commit=True,
-        )
+            nb_step = update_sparse_indexer_keys_(
+                raw_step, cache, start_pos=pos, cos=cos_step, sin=sin_step, norm_weight=norm_w
+            )
+            expected_nb = (pos + seq_len) // k_group
+            assert torch.equal(nb_step, expected_nb)
 
-    assert torch.equal(cache.num_tokens, torch.tensor([13, 15, 18], dtype=torch.int32, device=dev))
-    assert torch.equal(nb_commit, torch.tensor([3, 3, 4], dtype=torch.int32, device=dev))
-    assert torch.equal(cache.tail_lengths, torch.tensor([1, 3, 2], dtype=torch.int32, device=dev))
+            # Committed blocks and committed open-group ring slots must be untouched.
+            for b in range(batch):
+                ob = int(pos[b].item()) // k_group
+                assert torch.equal(cache.pooled_keys[b, :ob], committed_blocks_snap[b])
+                r_slots, r_rope, tk_s, tc_s, ts_s = committed_tail_snap[b]
+                if r_slots:
+                    assert torch.equal(cache.tail_keys[b, r_slots], tk_s)
+                    assert torch.equal(cache.tail_cos[b, r_rope], tc_s)
+                    assert torch.equal(cache.tail_sin[b, r_rope], ts_s)
 
-    # Verify each batch item matches compressing its exact accepted prefix from scratch.
-    for b, acc in enumerate((0, 2, 5)):
-        full_k = torch.cat((raw_pre[b : b + 1], raw_draft[b : b + 1, :acc]), dim=1)
-        full_c = torch.cat((cos_pre, cos_draft[:, :acc]), dim=1)
-        full_s = torch.cat((sin_pre, sin_draft[:, :acc]), dim=1)
+            # Feed directly into sparse_indexer_topk on the first round to check QSA integration.
+            if round_idx == 0:
+                q_verify = torch.randn(
+                    (batch, seq_len, 4, d_idx), device=dev, dtype=torch.bfloat16, generator=gen
+                )
+                ids_v, cnt_v, ts_v, tl_v = sparse_indexer_topk(
+                    q_verify,
+                    cache.pooled_keys,
+                    top_k=3,
+                    k_group=k_group,
+                    is_causal=True,
+                    query_offset=pos,
+                    num_key_blocks=nb_step,
+                    return_open_tail=True,
+                )
+                expected_tl = torch.tensor(
+                    [[2, 3, 0, 1, 2, 3]] * batch, dtype=torch.int32, device=dev
+                )
+                assert torch.equal(tl_v, expected_tl)
+                assert torch.equal(
+                    cnt_v, torch.full((batch, seq_len), 3, dtype=torch.int32, device=dev)
+                )
+                assert ids_v.shape == (batch, seq_len, 3)
+                assert ts_v.shape == (batch, seq_len)
+
+            # Advance pos by accepted counts — zero replay or commit call!
+            for b, acc in enumerate(acc_counts):
+                if acc > 0:
+                    accepted_k[b] = torch.cat((accepted_k[b], raw_step[b : b + 1, :acc]), dim=1)
+                    accepted_c[b] = torch.cat((accepted_c[b], cos_step[:, :acc]), dim=1)
+                    accepted_s[b] = torch.cat((accepted_s[b], sin_step[:, :acc]), dim=1)
+            pos = pos + torch.tensor(acc_counts, dtype=torch.int32, device=dev)
+
+    # Every batch item's committed pooled_keys must match compressing its accepted stream from 0.
+    for b in range(batch):
         ref_b = _reference_compress_sequence(
-            full_k, k_group=k_group, cos=full_c, sin=full_s, norm_weight=norm_w
+            accepted_k[b], k_group=k_group, cos=accepted_c[b], sin=accepted_s[b], norm_weight=norm_w
         )
-        nb_b = int(nb_commit[b].item())
+        nb_b = int(pos[b].item()) // k_group
         torch.testing.assert_close(cache.pooled_keys[b : b + 1, :nb_b], ref_b, atol=2e-2, rtol=2e-2)
+
+    # Verify strided read-only start_pos views (e.g., cache_pos[:, 0]) and negative clamp.
+    pos_2d = torch.tensor([[4, 99], [8, 99], [-5, 99]], dtype=torch.int32, device=dev)
+    strided_pos = pos_2d[:, 0]
+    assert not strided_pos.is_contiguous()
+    c_strided = SparseIndexerKeyCache.empty(
+        batch, 16, 64, k_group=1, dtype=torch.bfloat16, device=dev
+    )
+    rk_s = torch.randn((batch, 3, 64), device=dev, dtype=torch.bfloat16, generator=gen)
+    with torch.inference_mode():
+        nb_strided = update_sparse_indexer_keys_(rk_s, c_strided, start_pos=strided_pos)
+    assert torch.equal(nb_strided, torch.tensor([7, 11, 3], dtype=torch.int32, device=dev))
+    assert torch.equal(c_strided.pooled_keys[0, 4:7], rk_s[0])
+    assert torch.equal(c_strided.pooled_keys[1, 8:11], rk_s[1])
+    assert torch.equal(c_strided.pooled_keys[2, 0:3], rk_s[2])
 
     # Verify overflow capacity guard (no OOB writes when new blocks exceed max_blocks).
     tiny_cache = SparseIndexerKeyCache.empty(1, 2, 64, k_group=4, device=dev)
     with torch.inference_mode():
         eff = update_sparse_indexer_keys_(
-            torch.randn((1, 20, 64), device=dev, dtype=torch.bfloat16), tiny_cache
+            torch.randn((1, 20, 64), device=dev, dtype=torch.bfloat16), tiny_cache, start_pos=0
         )
     assert torch.equal(eff, torch.tensor([2], dtype=torch.int32, device=dev))
-    tiny_cache.reset_()
-    assert torch.equal(tiny_cache.num_tokens, torch.zeros((1,), dtype=torch.int32, device=dev))
 
 
 @pytest.mark.gpu
@@ -1009,17 +1114,27 @@ def test_sparse_indexer_torch_compile() -> None:
     cache_c = SparseIndexerKeyCache.empty(1, 32, 128, k_group=4, rope_dim=64, device=dev)
     norm_w = torch.randn((128,), device=dev, dtype=torch.bfloat16)
 
-    def compiled_update(rk: torch.Tensor, c: torch.Tensor, s: torch.Tensor):
-        return update_sparse_indexer_keys_(rk, cache_c, cos=c, sin=s, norm_weight=norm_w)
+    def compiled_update(
+        rk: torch.Tensor, c: torch.Tensor, s: torch.Tensor, sp: torch.Tensor
+    ) -> torch.Tensor:
+        return update_sparse_indexer_keys_(
+            rk, cache_c, start_pos=sp, cos=c, sin=s, norm_weight=norm_w
+        )
 
     upd_fn = torch.compile(compiled_update, fullgraph=True, dynamic=True)
     with torch.inference_mode():
         rk = torch.randn((1, 9, 128), device=dev, dtype=torch.bfloat16)
         c = torch.randn((1, 9, 64), device=dev, dtype=torch.bfloat16)
         s = torch.randn((1, 9, 64), device=dev, dtype=torch.bfloat16)
-        nb_c = upd_fn(rk, c, s)
+        sp0 = torch.tensor([0], dtype=torch.int32, device=dev)
+        nb_c = upd_fn(rk, c, s, sp0)
+        rk2 = torch.randn((1, 3, 128), device=dev, dtype=torch.bfloat16)
+        c2 = torch.randn((1, 3, 64), device=dev, dtype=torch.bfloat16)
+        s2 = torch.randn((1, 3, 64), device=dev, dtype=torch.bfloat16)
+        sp1 = torch.tensor([9], dtype=torch.int32, device=dev)
+        nb_c2 = upd_fn(rk2, c2, s2, sp1)
     assert torch.equal(nb_c, torch.tensor([2], dtype=torch.int32, device=dev))
-    assert torch.equal(cache_c.num_tokens, torch.tensor([9], dtype=torch.int32, device=dev))
+    assert torch.equal(nb_c2, torch.tensor([3], dtype=torch.int32, device=dev))
 
 
 @pytest.mark.gpu
@@ -1027,11 +1142,14 @@ def test_sparse_indexer_torch_compile() -> None:
 def test_sparse_indexer_cuda_graph_replay() -> None:
     dev = torch.device("cuda:0")
     norm_w = torch.randn((128,), device=dev, dtype=torch.bfloat16)
-    g_cache = SparseIndexerKeyCache.empty(1, 64, 128, k_group=4, rope_dim=64, device=dev)
+    g_cache = SparseIndexerKeyCache.empty(
+        1, 64, 128, k_group=4, tail_ring_size=16, rope_dim=64, device=dev
+    )
     g_raw = torch.randn((1, 1, 128), device=dev, dtype=torch.bfloat16)
     g_cos = torch.randn((1, 1, 64), device=dev, dtype=torch.bfloat16)
     g_sin = torch.randn((1, 1, 64), device=dev, dtype=torch.bfloat16)
     g_q = torch.randn((1, 1, 4, 128), device=dev, dtype=torch.bfloat16)
+    g_pos = torch.tensor([40], dtype=torch.int32, device=dev)
     g_out_ids = torch.empty((1, 1, 8), dtype=torch.int32, device=dev)
     g_out_cnt = torch.empty((1, 1), dtype=torch.int32, device=dev)
 
@@ -1040,20 +1158,21 @@ def test_sparse_indexer_cuda_graph_replay() -> None:
         update_sparse_indexer_keys_(
             torch.randn((1, 40, 128), device=dev, dtype=torch.bfloat16),
             g_cache,
+            start_pos=0,
             cos=torch.randn((1, 40, 64), device=dev, dtype=torch.bfloat16),
             sin=torch.randn((1, 40, 64), device=dev, dtype=torch.bfloat16),
             norm_weight=norm_w,
         )
-        # Warmup before capture
+        # Warmup before capture (does not advance g_pos, so replay starts cleanly at 40).
         nb_w = update_sparse_indexer_keys_(
-            g_raw, g_cache, cos=g_cos, sin=g_sin, norm_weight=norm_w, commit=False
+            g_raw, g_cache, start_pos=g_pos, cos=g_cos, sin=g_sin, norm_weight=norm_w
         )
         ids_w, cnt_w = sparse_indexer_topk(
             g_q,
             g_cache.pooled_keys,
             8,
             k_group=4,
-            query_offset=g_cache.num_tokens,
+            query_offset=g_pos,
             num_key_blocks=nb_w,
         )
         g_out_ids.copy_(ids_w)
@@ -1063,20 +1182,22 @@ def test_sparse_indexer_cuda_graph_replay() -> None:
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             nb_g = update_sparse_indexer_keys_(
-                g_raw, g_cache, cos=g_cos, sin=g_sin, norm_weight=norm_w, commit=True
+                g_raw, g_cache, start_pos=g_pos, cos=g_cos, sin=g_sin, norm_weight=norm_w
             )
             ids_g, cnt_g = sparse_indexer_topk(
                 g_q,
                 g_cache.pooled_keys,
                 8,
                 k_group=4,
-                query_offset=g_cache.num_tokens - 1,
+                query_offset=g_pos,
                 num_key_blocks=nb_g,
             )
             g_out_ids.copy_(ids_g)
             g_out_cnt.copy_(cnt_g)
+            g_pos.add_(1)
 
         # Replay 5 decode steps (crosses a k_group=4 block boundary at token 44!).
+        g_pos.fill_(40)
         for step in range(5):
             g_raw.normal_()
             g_cos.normal_()
@@ -1084,7 +1205,7 @@ def test_sparse_indexer_cuda_graph_replay() -> None:
             g_q.normal_()
             graph.replay()
             torch.cuda.synchronize()
-            assert int(g_cache.num_tokens.item()) == 40 + step + 1
+            assert int(g_pos.item()) == 40 + step + 1
             assert int(g_out_cnt.item()) == 8
             # Match eager on the current cache state.
             eager_ids, eager_cnt = sparse_indexer_topk(
@@ -1092,8 +1213,8 @@ def test_sparse_indexer_cuda_graph_replay() -> None:
                 g_cache.pooled_keys,
                 8,
                 k_group=4,
-                query_offset=g_cache.num_tokens - 1,
-                num_key_blocks=g_cache.num_blocks,
+                query_offset=g_pos - 1,
+                num_key_blocks=g_pos // 4,
             )
             assert torch.equal(g_out_ids, eager_ids)
             assert torch.equal(g_out_cnt, eager_cnt)
@@ -1176,23 +1297,26 @@ def test_int8_cache_cpu_validation() -> None:
         16,
         128,
         k_group=4,
+        tail_ring_size=16,
         rope_dim=64,
         dtype=torch.int8,
         tail_dtype=torch.bfloat16,
         device="cpu",
     )
     assert cache.dtype is torch.int8
+    assert cache.tail_ring_size == 16
     assert cache.key_scales is not None
     assert cache.key_scales.dtype is torch.float32
     assert tuple(cache.key_scales.shape) == (2, 16)
     assert cache.tail_keys is not None
     assert cache.tail_keys.dtype is torch.bfloat16
+    assert tuple(cache.tail_keys.shape) == (2, 16, 128)
     assert cache.tail_cos is not None
     assert cache.tail_cos.dtype is torch.bfloat16
+    assert tuple(cache.tail_cos.shape) == (2, 4, 64)
 
     wrapped = SparseIndexerKeyCache.from_tensors(
         cache.pooled_keys,
-        cache.num_tokens,
         k_group=4,
         tail_keys=cache.tail_keys,
         tail_cos=cache.tail_cos,
@@ -1202,7 +1326,7 @@ def test_int8_cache_cpu_validation() -> None:
     assert wrapped.key_scales is cache.key_scales
 
     # CPU compute must reject before mutating cache tensors
-    versions = (cache.pooled_keys._version, cache.key_scales._version, cache.num_tokens._version)
+    versions = (cache.pooled_keys._version, cache.key_scales._version, cache.tail_keys._version)
     raw = torch.randn((2, 8, 128), dtype=torch.bfloat16)
     cos = torch.randn((2, 8, 64), dtype=torch.bfloat16)
     sin = torch.randn((2, 8, 64), dtype=torch.bfloat16)
@@ -1211,18 +1335,15 @@ def test_int8_cache_cpu_validation() -> None:
     assert (
         cache.pooled_keys._version,
         cache.key_scales._version,
-        cache.num_tokens._version,
+        cache.tail_keys._version,
     ) == versions
 
     # Missing/invalid key_scales, tail_dtype, and aliasing checks
     with pytest.raises(ValueError, match="key_scales is required"):
-        SparseIndexerKeyCache.from_tensors(
-            cache.pooled_keys, cache.num_tokens, k_group=4, tail_keys=cache.tail_keys
-        )
+        SparseIndexerKeyCache.from_tensors(cache.pooled_keys, k_group=4, tail_keys=cache.tail_keys)
     with pytest.raises(ValueError, match="key_scales is only valid"):
         SparseIndexerKeyCache.from_tensors(
             torch.empty((2, 16, 128), dtype=torch.bfloat16),
-            torch.zeros((2,), dtype=torch.int32),
             k_group=1,
             key_scales=torch.ones((2, 16), dtype=torch.float32),
         )
@@ -1237,7 +1358,6 @@ def test_int8_cache_cpu_validation() -> None:
         with pytest.raises(ValueError, match=pattern):
             SparseIndexerKeyCache.from_tensors(
                 cache.pooled_keys,
-                cache.num_tokens,
                 k_group=4,
                 tail_keys=cache.tail_keys,
                 key_scales=bad_scales,
@@ -1255,7 +1375,6 @@ def test_int8_cache_cpu_validation() -> None:
     shared = torch.empty((2 * 16 * 64,), dtype=torch.float32)
     alias_cache = SparseIndexerKeyCache.from_tensors(
         torch.empty((2, 16, 64), dtype=torch.int8),
-        torch.zeros((2,), dtype=torch.int32),
         k_group=1,
         key_scales=shared[: 2 * 16].view(2, 16),
     )
@@ -1443,6 +1562,27 @@ def test_sparse_indexer_topk_int8_recall_and_tie_determinism(
     assert torch.equal(z_ids, expected_ties)
 
 
+def _assert_int8_blocks_close(
+    actual: SparseIndexerKeyCache,
+    expected: SparseIndexerKeyCache,
+    n: int,
+    *,
+    exact: bool = False,
+) -> None:
+    assert actual.key_scales is not None
+    assert expected.key_scales is not None
+    torch.testing.assert_close(
+        actual.key_scales[:, :n], expected.key_scales[:, :n], atol=1e-5, rtol=1e-4
+    )
+    if exact:
+        assert torch.equal(actual.pooled_keys[:, :n], expected.pooled_keys[:, :n])
+    else:
+        diff = (
+            actual.pooled_keys[:, :n].to(torch.int32) - expected.pooled_keys[:, :n].to(torch.int32)
+        ).abs()
+        assert int(diff.max().item()) <= 1
+
+
 @pytest.mark.gpu
 @_REQUIRE_GPU
 @pytest.mark.parametrize(
@@ -1467,83 +1607,60 @@ def test_int8_key_compression_parity_and_mtp_rollback(
             max_blocks,
             d_idx,
             k_group=k_group,
+            tail_ring_size=16 if k_group > 1 else None,
             rope_dim=rope_dim,
             dtype=torch.int8,
             tail_dtype=tail_dtype,
             device=dev,
         )
 
+    def _rand_rope(length: int) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        if rope_dim is None:
+            return None, None
+        return (
+            torch.randn((batch, length, rope_dim), device=dev, dtype=tail_dtype, generator=gen),
+            torch.randn((batch, length, rope_dim), device=dev, dtype=tail_dtype, generator=gen),
+        )
+
     raw = torch.randn((batch, seq_len, d_idx), device=dev, dtype=tail_dtype, generator=gen)
     raw[0, 4:8] = 0.0  # Exercise exact all-zero block quantization (scale == 0.0)
-    cos = (
-        torch.randn((batch, seq_len, rope_dim), device=dev, dtype=tail_dtype, generator=gen)
-        if rope_dim is not None
-        else None
-    )
-    sin = (
-        torch.randn((batch, seq_len, rope_dim), device=dev, dtype=tail_dtype, generator=gen)
-        if rope_dim is not None
-        else None
-    )
+    cos, sin = _rand_rope(seq_len)
     norm_w = torch.randn((d_idx,), device=dev, dtype=tail_dtype, generator=gen)
 
     cache_gpu, cache_ref, cache_inc = _new_cache(), _new_cache(), _new_cache()
     with torch.inference_mode():
         nb_gpu = update_sparse_indexer_keys_(
-            raw, cache_gpu, cos=cos, sin=sin, norm_weight=norm_w, commit=True
+            raw, cache_gpu, start_pos=0, cos=cos, sin=sin, norm_weight=norm_w
         )
         nb_ref = update_sparse_indexer_keys_reference_(
-            raw, cache_ref, cos=cos, sin=sin, norm_weight=norm_w, commit=True
+            raw, cache_ref, start_pos=0, cos=cos, sin=sin, norm_weight=norm_w
         )
         for t in range(seq_len):
             update_sparse_indexer_keys_(
                 raw[:, t : t + 1],
                 cache_inc,
+                start_pos=t,
                 cos=None if cos is None else cos[:, t : t + 1],
                 sin=None if sin is None else sin[:, t : t + 1],
                 norm_weight=norm_w,
-                commit=True,
             )
 
     assert torch.equal(nb_gpu, nb_ref)
-    assert torch.equal(cache_gpu.num_tokens, cache_ref.num_tokens)
     n_blk = int(nb_gpu[0].item())
-    assert cache_gpu.key_scales is not None
-    assert cache_ref.key_scales is not None
-    assert cache_inc.key_scales is not None
-    torch.testing.assert_close(
-        cache_gpu.key_scales[:, :n_blk], cache_ref.key_scales[:, :n_blk], atol=1e-5, rtol=1e-4
-    )
-    diff_i8 = (
-        cache_gpu.pooled_keys[:, :n_blk].to(torch.int32)
-        - cache_ref.pooled_keys[:, :n_blk].to(torch.int32)
-    ).abs()
-    assert int(diff_i8.max().item()) <= 1
-    torch.testing.assert_close(
-        cache_inc.key_scales[:, :n_blk], cache_gpu.key_scales[:, :n_blk], atol=1e-5, rtol=1e-4
-    )
-    assert torch.equal(cache_inc.pooled_keys[:, :n_blk], cache_gpu.pooled_keys[:, :n_blk])
+    _assert_int8_blocks_close(cache_gpu, cache_ref, n_blk)
+    _assert_int8_blocks_close(cache_inc, cache_gpu, n_blk, exact=True)
 
-    # Speculative verify (commit=False) + end-to-end scoring + partial accepted commit
+    # Speculative verify + end-to-end scoring + partial acceptance rollback on next verify step
     spec_raw = torch.randn((batch, 4, d_idx), device=dev, dtype=tail_dtype, generator=gen)
-    spec_cos = (
-        torch.randn((batch, 4, rope_dim), device=dev, dtype=tail_dtype, generator=gen)
-        if rope_dim is not None
-        else None
-    )
-    spec_sin = (
-        torch.randn((batch, 4, rope_dim), device=dev, dtype=tail_dtype, generator=gen)
-        if rope_dim is not None
-        else None
-    )
-    saved_tok = cache_inc.num_tokens.clone()
+    spec_cos, spec_sin = _rand_rope(4)
+    pos = torch.full((batch,), seq_len, dtype=torch.int32, device=dev)
+    assert cache_inc.key_scales is not None
     saved_k = cache_inc.pooled_keys[:, :n_blk].clone()
     saved_s = cache_inc.key_scales[:, :n_blk].clone()
     with torch.inference_mode():
         nb_spec = update_sparse_indexer_keys_(
-            spec_raw, cache_inc, cos=spec_cos, sin=spec_sin, norm_weight=norm_w, commit=False
+            spec_raw, cache_inc, start_pos=pos, cos=spec_cos, sin=spec_sin, norm_weight=norm_w
         )
-        assert torch.equal(cache_inc.num_tokens, saved_tok)
         assert torch.equal(cache_inc.pooled_keys[:, :n_blk], saved_k)
         assert torch.equal(cache_inc.key_scales[:, :n_blk], saved_s)
 
@@ -1554,24 +1671,50 @@ def test_int8_key_compression_parity_and_mtp_rollback(
             4,
             k_group=k_group,
             is_causal=True,
-            query_offset=cache_inc.num_tokens,
+            query_offset=pos,
             num_key_blocks=nb_spec,
             key_scales=cache_inc.key_scales,
         )
         assert ids_s.shape == (batch, 4, 4)
         assert (cnt_s >= 1).all()
 
-        accepted = torch.tensor([2, 1], dtype=torch.int32, device=dev)
-        update_sparse_indexer_keys_(
-            spec_raw,
-            cache_inc,
-            cos=spec_cos,
-            sin=spec_sin,
-            norm_weight=norm_w,
-            valid_tokens=accepted,
-            commit=True,
+        # Accept [2, 1] tokens and advance pos — next step overwrites rejected tail/blocks cleanly.
+        pos = pos + torch.tensor([2, 1], dtype=torch.int32, device=dev)
+        next_raw = torch.randn((batch, 5, d_idx), device=dev, dtype=tail_dtype, generator=gen)
+        next_cos, next_sin = _rand_rope(5)
+        nb_next = update_sparse_indexer_keys_(
+            next_raw, cache_inc, start_pos=pos, cos=next_cos, sin=next_sin, norm_weight=norm_w
         )
-    assert torch.equal(cache_inc.num_tokens, saved_tok + accepted)
+
+    assert torch.equal(nb_next, ((pos + 5) // k_group).clamp(max=max_blocks))
+    for b, acc in enumerate((2, 1)):
+        full_k = torch.cat((raw[b : b + 1], spec_raw[b : b + 1, :acc], next_raw[b : b + 1]), dim=1)
+        full_c = (
+            None
+            if cos is None or spec_cos is None or next_cos is None
+            else torch.cat((cos[b : b + 1], spec_cos[b : b + 1, :acc], next_cos[b : b + 1]), dim=1)
+        )
+        full_s = (
+            None
+            if sin is None or spec_sin is None or next_sin is None
+            else torch.cat((sin[b : b + 1], spec_sin[b : b + 1, :acc], next_sin[b : b + 1]), dim=1)
+        )
+        ref_c = SparseIndexerKeyCache.empty(
+            1,
+            max_blocks,
+            d_idx,
+            k_group=k_group,
+            rope_dim=rope_dim,
+            dtype=torch.int8,
+            tail_dtype=tail_dtype,
+            device=dev,
+        )
+        nb_b = update_sparse_indexer_keys_reference_(
+            full_k, ref_c, start_pos=0, cos=full_c, sin=full_s, norm_weight=norm_w
+        )
+        cnt = int(nb_b.item())
+        assert cnt == int(nb_next[b].item())
+        _assert_int8_blocks_close(cache_inc.slice(b, b + 1), ref_c, cnt)
 
 
 @pytest.mark.gpu
@@ -1642,30 +1785,30 @@ def test_sparse_indexer_int8_cuda_graph_replay() -> None:
     dev = torch.device("cuda:0")
     norm_w = torch.randn((128,), device=dev, dtype=torch.bfloat16)
     g_cache = SparseIndexerKeyCache.empty(
-        1, 32768, 128, k_group=4, rope_dim=64, dtype=torch.int8, device=dev
+        1, 32768, 128, k_group=4, tail_ring_size=16, rope_dim=64, dtype=torch.int8, device=dev
     )
     assert g_cache.key_scales is not None
     g_cache.pooled_keys[:, :32760].random_(-127, 128)
     g_cache.key_scales[:, :32760].uniform_(0.01, 0.5)
-    g_cache.num_tokens.fill_(32760 * 4)
 
     g_raw = torch.randn((1, 1, 128), device=dev, dtype=torch.bfloat16)
     g_cos = torch.randn((1, 1, 64), device=dev, dtype=torch.bfloat16)
     g_sin = torch.randn((1, 1, 64), device=dev, dtype=torch.bfloat16)
     g_q = torch.randn((1, 1, 4, 128), device=dev, dtype=torch.bfloat16)
+    g_pos = torch.tensor([32760 * 4], dtype=torch.int32, device=dev)
     g_ids = torch.empty((1, 1, 512), dtype=torch.int32, device=dev)
     g_cnt = torch.empty((1, 1), dtype=torch.int32, device=dev)
 
     with torch.inference_mode():
         nb_w = update_sparse_indexer_keys_(
-            g_raw, g_cache, cos=g_cos, sin=g_sin, norm_weight=norm_w, commit=False
+            g_raw, g_cache, start_pos=g_pos, cos=g_cos, sin=g_sin, norm_weight=norm_w
         )
         ids_w, cnt_w = sparse_indexer_topk(
             g_q,
             g_cache.pooled_keys,
             512,
             k_group=4,
-            query_offset=g_cache.num_tokens,
+            query_offset=g_pos,
             num_key_blocks=nb_w,
             key_scales=g_cache.key_scales,
         )
@@ -1676,20 +1819,22 @@ def test_sparse_indexer_int8_cuda_graph_replay() -> None:
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             nb_g = update_sparse_indexer_keys_(
-                g_raw, g_cache, cos=g_cos, sin=g_sin, norm_weight=norm_w, commit=True
+                g_raw, g_cache, start_pos=g_pos, cos=g_cos, sin=g_sin, norm_weight=norm_w
             )
             ids_g, cnt_g = sparse_indexer_topk(
                 g_q,
                 g_cache.pooled_keys,
                 512,
                 k_group=4,
-                query_offset=g_cache.num_tokens - 1,
+                query_offset=g_pos,
                 num_key_blocks=nb_g,
                 key_scales=g_cache.key_scales,
             )
             g_ids.copy_(ids_g)
             g_cnt.copy_(cnt_g)
+            g_pos.add_(1)
 
+        g_pos.fill_(32760 * 4)
         for step in range(5):
             g_raw.normal_()
             g_cos.normal_()
@@ -1697,14 +1842,14 @@ def test_sparse_indexer_int8_cuda_graph_replay() -> None:
             g_q.normal_()
             graph.replay()
             torch.cuda.synchronize()
-            assert int(g_cache.num_tokens.item()) == 32760 * 4 + step + 1
+            assert int(g_pos.item()) == 32760 * 4 + step + 1
             eager_ids, eager_cnt = sparse_indexer_topk(
                 g_q,
                 g_cache.pooled_keys,
                 512,
                 k_group=4,
-                query_offset=g_cache.num_tokens - 1,
-                num_key_blocks=g_cache.num_blocks,
+                query_offset=g_pos - 1,
+                num_key_blocks=g_pos // 4,
                 key_scales=g_cache.key_scales,
             )
             assert torch.equal(g_ids, eager_ids)
@@ -2325,7 +2470,6 @@ def test_sparse_indexer_topk_mtp_m4_pdl_parity() -> None:
 def _clone_sparse_cache(cache: SparseIndexerKeyCache) -> SparseIndexerKeyCache:
     return SparseIndexerKeyCache.from_tensors(
         cache.pooled_keys.clone(),
-        cache.num_tokens.clone(),
         k_group=cache.k_group,
         tail_keys=None if cache.tail_keys is None else cache.tail_keys.clone(),
         tail_cos=None if cache.tail_cos is None else cache.tail_cos.clone(),
@@ -2337,80 +2481,28 @@ def _clone_sparse_cache(cache: SparseIndexerKeyCache) -> SparseIndexerKeyCache:
 @pytest.mark.gpu
 @_REQUIRE_GPU
 def test_update_sparse_indexer_keys_launch_counts() -> None:
-    """Verify 1-launch dispatch for all commit=False and small MTP commits."""
+    """Verify single-launch dispatch across decode, MTP, and prefill for k_group=1 and k_group>1."""
     dev = torch.device("cuda:0")
     gen = torch.Generator(device=dev).manual_seed(9701)
 
-    for k_group, d_idx, rope_dim, commit_cases in (
-        (
-            4,
-            256,
-            64,
-            (
-                (0, False, ["sparse_indexer_compress_keys_kernel"]),
-                (1, False, ["sparse_indexer_compress_keys_kernel"]),
-                (4, False, ["sparse_indexer_compress_keys_kernel"]),
-                (5, False, ["sparse_indexer_compress_keys_kernel"]),
-                (6, False, ["sparse_indexer_compress_keys_kernel"]),
-                (16, False, ["sparse_indexer_compress_keys_kernel"]),
-                (0, True, ["sparse_indexer_compress_keys_kernel"]),
-                (1, True, ["sparse_indexer_compress_keys_kernel"]),
-                (4, True, ["sparse_indexer_compress_keys_kernel"]),
-                (5, True, ["sparse_indexer_compress_keys_kernel"]),
-                (6, True, ["sparse_indexer_compress_keys_kernel"]),
-                (8, True, ["sparse_indexer_compress_keys_kernel"]),
-                (
-                    9,
-                    True,
-                    [
-                        "sparse_indexer_compress_keys_kernel",
-                        "sparse_indexer_finalize_tail_and_counts_kernel",
-                    ],
-                ),
-                (
-                    12,
-                    True,
-                    [
-                        "sparse_indexer_compress_keys_kernel",
-                        "sparse_indexer_finalize_tail_and_counts_kernel",
-                    ],
-                ),
-            ),
-        ),
-        (
-            1,
-            128,
-            128,
-            (
-                (1, False, ["sparse_indexer_compress_keys_kernel"]),
-                (6, False, ["sparse_indexer_compress_keys_kernel"]),
-                (16, False, ["sparse_indexer_compress_keys_kernel"]),
-                (1, True, ["sparse_indexer_compress_keys_kernel"]),
-                (2, True, ["sparse_indexer_compress_keys_kernel"]),
-                (
-                    4,
-                    True,
-                    [
-                        "sparse_indexer_compress_keys_kernel",
-                        "sparse_indexer_finalize_tail_and_counts_kernel",
-                    ],
-                ),
-            ),
-        ),
+    for k_group, d_idx, rope_dim, seq_lens in (
+        (4, 256, 64, (0, 1, 4, 5, 6, 9, 16, 17, 32, 256)),
+        (1, 128, 128, (0, 1, 6, 16, 32)),
     ):
         nw = torch.randn((d_idx,), device=dev, dtype=torch.bfloat16, generator=gen) * 0.1
-        for seq_len, commit, expected_kernels in commit_cases:
+        start_pos = torch.tensor([13, 15], dtype=torch.int32, device=dev)
+        for seq_len in seq_lens:
             cache = SparseIndexerKeyCache.empty(
                 2,
-                64,
+                128,
                 d_idx,
                 k_group=k_group,
+                tail_ring_size=16 if k_group > 1 else None,
                 rope_dim=rope_dim,
                 dtype=torch.int8,
                 tail_dtype=torch.bfloat16,
                 device=dev,
             )
-            cache.num_tokens.copy_(torch.tensor([13, 15], dtype=torch.int32, device=dev))
             raw = torch.randn((2, seq_len, d_idx), device=dev, dtype=torch.bfloat16, generator=gen)
             cos = torch.randn(
                 (1, seq_len, rope_dim), device=dev, dtype=torch.bfloat16, generator=gen
@@ -2422,14 +2514,14 @@ def test_update_sparse_indexer_keys_launch_counts() -> None:
                 # Warm up Triton compilation before checking launch sequence.
                 cache_warm = _clone_sparse_cache(cache)
                 update_sparse_indexer_keys_(
-                    raw, cache_warm, cos=cos, sin=sin, norm_weight=nw, commit=commit
+                    raw, cache_warm, start_pos=start_pos, cos=cos, sin=sin, norm_weight=nw
                 )
                 with capture_triton_launches() as launched:
                     update_sparse_indexer_keys_(
-                        raw, cache, cos=cos, sin=sin, norm_weight=nw, commit=commit
+                        raw, cache, start_pos=start_pos, cos=cos, sin=sin, norm_weight=nw
                     )
-            assert launched == expected_kernels, (
-                f"k_group={k_group} S={seq_len} commit={commit}: got {launched}"
+            assert launched == ["sparse_indexer_compress_keys_kernel"], (
+                f"k_group={k_group} S={seq_len}: got {launched}"
             )
 
 
@@ -2439,9 +2531,7 @@ def _assert_cache_matches_reference(
     nb_ref: torch.Tensor,
     *,
     cache_dtype: torch.dtype,
-    k_group: int,
 ) -> None:
-    assert torch.equal(c_gpu.num_tokens, c_ref.num_tokens)
     batch = int(nb_ref.shape[0])
     for b in range(batch):
         nb_b = int(nb_ref[b].item())
@@ -2467,30 +2557,26 @@ def _assert_cache_matches_reference(
                 rtol=2e-2,
             )
     if c_gpu.tail_keys is not None and c_ref.tail_keys is not None:
-        for b in range(batch):
-            tl = int(c_ref.num_tokens[b].item()) % k_group
-            if tl > 0:
-                assert torch.equal(c_gpu.tail_keys[b, :tl], c_ref.tail_keys[b, :tl])
-                assert c_gpu.tail_cos is not None
-                assert c_ref.tail_cos is not None
-                assert c_gpu.tail_sin is not None
-                assert c_ref.tail_sin is not None
-                assert torch.equal(c_gpu.tail_cos[b], c_ref.tail_cos[b])
-                assert torch.equal(c_gpu.tail_sin[b], c_ref.tail_sin[b])
+        assert torch.equal(c_gpu.tail_keys, c_ref.tail_keys)
+        if c_gpu.tail_cos is not None and c_ref.tail_cos is not None:
+            assert c_gpu.tail_sin is not None
+            assert c_ref.tail_sin is not None
+            assert torch.equal(c_gpu.tail_cos, c_ref.tail_cos)
+            assert torch.equal(c_gpu.tail_sin, c_ref.tail_sin)
 
 
 @pytest.mark.gpu
 @_REQUIRE_GPU
 def test_update_sparse_indexer_keys_mtp_reference_parity() -> None:
-    """Verify reference parity across tail offsets, S=0..9, commit=False/True, and valid_tokens."""
+    """Verify exact reference parity across tail offsets, ring sizes, and S=0..18."""
     dev = torch.device("cuda:0")
     gen = torch.Generator(device=dev).manual_seed(9702)
 
     for cache_dtype in (torch.bfloat16, torch.int8):
-        for k_group, d_idx, rope_dim, pre_lens in (
-            (4, 256, 64, (12, 13, 14, 15)),
-            (4, 96, 48, (12, 13, 14, 15)),
-            (1, 128, 128, (5, 8)),
+        for k_group, tail_ring_size, d_idx, rope_dim, pre_lens in (
+            (4, 16, 256, 64, (12, 13, 14, 15)),
+            (4, 4, 96, 48, (12, 13, 14, 15)),
+            (1, None, 128, 128, (5, 8)),
         ):
             batch = len(pre_lens)
             nw = torch.randn((d_idx,), device=dev, dtype=torch.bfloat16, generator=gen) * 0.1
@@ -2499,34 +2585,40 @@ def test_update_sparse_indexer_keys_mtp_reference_parity() -> None:
                 32,
                 d_idx,
                 k_group=k_group,
+                tail_ring_size=tail_ring_size,
                 rope_dim=rope_dim,
                 dtype=cache_dtype,
                 tail_dtype=torch.bfloat16,
                 device=dev,
             )
-            max_pre = max(pre_lens)
-            pre_raw = torch.randn(
-                (batch, max_pre, d_idx), device=dev, dtype=torch.bfloat16, generator=gen
-            )
-            pre_cos = torch.randn(
-                (batch, max_pre, rope_dim), device=dev, dtype=torch.bfloat16, generator=gen
-            )
-            pre_sin = torch.randn(
-                (batch, max_pre, rope_dim), device=dev, dtype=torch.bfloat16, generator=gen
-            )
-            pre_valid = torch.tensor(pre_lens, dtype=torch.int32, device=dev)
+            if base_cache.tail_keys is not None:
+                base_cache.tail_keys.zero_()
+            if base_cache.tail_cos is not None and base_cache.tail_sin is not None:
+                base_cache.tail_cos.zero_()
+                base_cache.tail_sin.zero_()
+            # Seed per-batch heterogeneous prefixes individually at start_pos=0.
             with torch.inference_mode():
-                update_sparse_indexer_keys_(
-                    pre_raw,
-                    base_cache,
-                    cos=pre_cos,
-                    sin=pre_sin,
-                    norm_weight=nw,
-                    valid_tokens=pre_valid,
-                    commit=True,
-                )
+                for b, pre_len in enumerate(pre_lens):
+                    pre_raw = torch.randn(
+                        (1, pre_len, d_idx), device=dev, dtype=torch.bfloat16, generator=gen
+                    )
+                    pre_cos = torch.randn(
+                        (1, pre_len, rope_dim), device=dev, dtype=torch.bfloat16, generator=gen
+                    )
+                    pre_sin = torch.randn(
+                        (1, pre_len, rope_dim), device=dev, dtype=torch.bfloat16, generator=gen
+                    )
+                    update_sparse_indexer_keys_(
+                        pre_raw,
+                        base_cache.slice(b, b + 1),
+                        start_pos=0,
+                        cos=pre_cos,
+                        sin=pre_sin,
+                        norm_weight=nw,
+                    )
+            start_pos = torch.tensor(pre_lens, dtype=torch.int32, device=dev)
 
-            for seq_len in (0, 1, 5, 6, 8, 9):
+            for seq_len in (0, 1, 5, 6, 9, 13, 18):
                 raw = torch.randn(
                     (batch, seq_len, d_idx), device=dev, dtype=torch.bfloat16, generator=gen
                 )
@@ -2536,57 +2628,55 @@ def test_update_sparse_indexer_keys_mtp_reference_parity() -> None:
                 sin = torch.randn(
                     (batch, seq_len, rope_dim), device=dev, dtype=torch.bfloat16, generator=gen
                 )
-                valid_opts: list[torch.Tensor | None] = [None]
-                if seq_len >= 5:
-                    vals = [min(seq_len, v) for v in (0, 2, 5, seq_len)][:batch]
-                    valid_opts.append(torch.tensor(vals, dtype=torch.int32, device=dev))
-                for valid in valid_opts:
-                    for commit in (False, True):
-                        c_gpu = _clone_sparse_cache(base_cache)
-                        c_ref = _clone_sparse_cache(base_cache)
-                        with torch.inference_mode():
-                            nb_gpu = update_sparse_indexer_keys_(
-                                raw,
-                                c_gpu,
-                                cos=cos,
-                                sin=sin,
-                                norm_weight=nw,
-                                valid_tokens=valid,
-                                commit=commit,
-                            )
-                            nb_ref = update_sparse_indexer_keys_reference_(
-                                raw,
-                                c_ref,
-                                cos=cos,
-                                sin=sin,
-                                norm_weight=nw,
-                                valid_tokens=valid,
-                                commit=commit,
-                            )
-                        assert torch.equal(nb_gpu, nb_ref)
-                        _assert_cache_matches_reference(
-                            c_gpu,
-                            c_ref,
-                            nb_ref,
-                            cache_dtype=cache_dtype,
-                            k_group=k_group,
-                        )
+                c_gpu = _clone_sparse_cache(base_cache)
+                c_ref = _clone_sparse_cache(base_cache)
+                with torch.inference_mode():
+                    nb_gpu = update_sparse_indexer_keys_(
+                        raw,
+                        c_gpu,
+                        start_pos=start_pos,
+                        cos=cos,
+                        sin=sin,
+                        norm_weight=nw,
+                    )
+                    nb_ref = update_sparse_indexer_keys_reference_(
+                        raw,
+                        c_ref,
+                        start_pos=start_pos,
+                        cos=cos,
+                        sin=sin,
+                        norm_weight=nw,
+                    )
+                assert torch.equal(nb_gpu, nb_ref)
+                _assert_cache_matches_reference(c_gpu, c_ref, nb_ref, cache_dtype=cache_dtype)
 
 
 @pytest.mark.gpu
 @_REQUIRE_GPU
-def test_update_sparse_indexer_keys_dynamic_compile_commit_and_verify() -> None:
-    """Verify fullgraph=True, dynamic=True across S=3,5,6,9 for both commit=False and True."""
+def test_update_sparse_indexer_keys_dynamic_compile() -> None:
+    """Verify 1-launch fullgraph=True, dynamic=True across S=3,5,6,9,20 with scalar/tensor pos."""
     dev = torch.device("cuda:0")
     gen = torch.Generator(device=dev).manual_seed(9703)
     d_idx, rope_dim, k_group = 256, 64, 4
     nw = torch.randn((d_idx,), device=dev, dtype=torch.bfloat16, generator=gen) * 0.1
 
-    for commit in (False, True):
+    for use_tensor_pos in (False, True):
         cache_c = SparseIndexerKeyCache.empty(
-            1, 64, d_idx, k_group=k_group, rope_dim=rope_dim, dtype=torch.int8, device=dev
+            1,
+            64,
+            d_idx,
+            k_group=k_group,
+            tail_ring_size=16,
+            rope_dim=rope_dim,
+            dtype=torch.int8,
+            device=dev,
         )
-        cache_c.num_tokens.fill_(13)
+        assert cache_c.tail_keys is not None
+        assert cache_c.tail_cos is not None
+        assert cache_c.tail_sin is not None
+        cache_c.tail_keys.zero_()
+        cache_c.tail_cos.zero_()
+        cache_c.tail_sin.zero_()
         cache_ref = _clone_sparse_cache(cache_c)
         counter = CompileCounterWithBackend("inductor")
 
@@ -2594,17 +2684,18 @@ def test_update_sparse_indexer_keys_dynamic_compile_commit_and_verify() -> None:
             rk: torch.Tensor,
             c: torch.Tensor,
             s: torch.Tensor,
+            sp: int | torch.Tensor,
             target_cache: SparseIndexerKeyCache = cache_c,
-            do_commit: bool = commit,
         ) -> torch.Tensor:
             return update_sparse_indexer_keys_(
-                rk, target_cache, cos=c, sin=s, norm_weight=nw, commit=do_commit
+                rk, target_cache, start_pos=sp, cos=c, sin=s, norm_weight=nw
             )
 
         fn = torch.compile(compiled_update, fullgraph=True, dynamic=True, backend=counter)
         frames_after_first: int | None = None
+        cur_pos = 0
         with torch.inference_mode():
-            for seq_len in (5, 3, 6, 9):
+            for seq_len in (5, 3, 6, 9, 20):
                 rk = torch.randn(
                     (1, seq_len, d_idx), device=dev, dtype=torch.bfloat16, generator=gen
                 )
@@ -2617,18 +2708,23 @@ def test_update_sparse_indexer_keys_dynamic_compile_commit_and_verify() -> None:
                 torch._dynamo.mark_dynamic(rk, 1)
                 torch._dynamo.mark_dynamic(c, 1)
                 torch._dynamo.mark_dynamic(s, 1)
+                sp_arg: int | torch.Tensor = (
+                    torch.tensor([cur_pos], dtype=torch.int32, device=dev)
+                    if use_tensor_pos
+                    else cur_pos
+                )
 
                 with capture_triton_launches() as launched:
-                    nb_c = fn(rk, c, s)
+                    nb_c = fn(rk, c, s, sp_arg)
                 if frames_after_first is None:
                     frames_after_first = counter.frame_count
+                assert launched == ["sparse_indexer_compress_keys_kernel"]
                 nb_ref = update_sparse_indexer_keys_reference_(
-                    rk, cache_ref, cos=c, sin=s, norm_weight=nw, commit=commit
+                    rk, cache_ref, start_pos=sp_arg, cos=c, sin=s, norm_weight=nw
                 )
                 assert torch.equal(nb_c, nb_ref)
-                assert torch.equal(cache_c.num_tokens, cache_ref.num_tokens)
-                if not commit:
-                    assert launched == ["sparse_indexer_compress_keys_kernel"]
+                _assert_cache_matches_reference(cache_c, cache_ref, nb_ref, cache_dtype=torch.int8)
+                cur_pos += seq_len
         assert frames_after_first is not None
         assert counter.frame_count == frames_after_first
 
@@ -2665,11 +2761,12 @@ def _pack_aos_slab_views(
 def _assert_sliced_cache_matches_ref(
     sub_gpu: SparseIndexerKeyCache,
     sub_ref: SparseIndexerKeyCache,
+    num_blocks: torch.Tensor,
     *,
     cache_dtype: torch.dtype,
 ) -> None:
     for b in range(sub_gpu.batch_size):
-        n_blk = int(sub_ref.num_blocks[b].item())
+        n_blk = int(num_blocks[b].item())
         if cache_dtype is torch.int8:
             assert torch.equal(sub_gpu.pooled_keys[b, :n_blk], sub_ref.pooled_keys[b, :n_blk])
             assert sub_gpu.key_scales is not None
@@ -2698,6 +2795,7 @@ def test_sparse_indexer_storage_specs_and_tensors_contracts() -> None:
             "max_blocks": 32,
             "head_dim": 128,
             "k_group": 4,
+            "tail_ring_size": 16,
             "rope_dim": 64,
             "dtype": torch.int8,
             "tail_dtype": torch.float16,
@@ -2710,6 +2808,7 @@ def test_sparse_indexer_storage_specs_and_tensors_contracts() -> None:
     for cfg in configs:
         specs = sparse_indexer_storage_specs(**cfg)  # type: ignore[arg-type]
         assert specs == SparseIndexerKeyCache.storage_specs(**cfg)  # type: ignore[arg-type]
+        assert "num_tokens" not in specs
         cache = SparseIndexerKeyCache.empty(**cfg, device="cpu")  # type: ignore[arg-type]
         tensors = cache.tensors()
         assert set(tensors.keys()) == set(specs.keys())
@@ -2728,6 +2827,8 @@ def test_sparse_indexer_storage_specs_and_tensors_contracts() -> None:
         sparse_indexer_storage_specs(1, -1, 64)
     with pytest.raises(ValueError, match="head_dim"):
         sparse_indexer_storage_specs(1, 8, 257)
+    with pytest.raises(ValueError, match="tail_ring_size"):
+        sparse_indexer_storage_specs(1, 8, 64, k_group=4, tail_ring_size=6)
     with pytest.raises(ValueError, match="rope_dim"):
         sparse_indexer_storage_specs(1, 8, 64, rope_dim=63)
     with pytest.raises(ValueError, match="tail_dtype"):
@@ -2738,13 +2839,20 @@ def test_sparse_indexer_aos_slab_wrapping_and_slice_contracts() -> None:
     """Verify PageCache-style interleaved slab wrapping, slice(), and overlap rejection."""
     for dev in ("cpu", "meta"):
         specs = sparse_indexer_storage_specs(
-            4, 16, 128, k_group=4, rope_dim=64, dtype=torch.int8, tail_dtype=torch.bfloat16
+            4,
+            16,
+            128,
+            k_group=4,
+            tail_ring_size=16,
+            rope_dim=64,
+            dtype=torch.int8,
+            tail_dtype=torch.bfloat16,
         )
         _slab, views = _pack_aos_slab_views(specs, device=dev)
-        assert views["num_tokens"].stride(0) > 1
+        assert views["pooled_keys"].stride(0) > 16 * 128
         packed_cache = SparseIndexerKeyCache.from_tensors(**views, k_group=4)
         assert packed_cache.batch_size == 4
-        assert packed_cache.num_tokens.stride(0) > 1
+        assert packed_cache.tail_ring_size == 16
 
         sub_single = packed_cache.slice(2, 3)
         sub_batch = packed_cache.slice(0, 3)
@@ -2753,9 +2861,6 @@ def test_sparse_indexer_aos_slab_wrapping_and_slice_contracts() -> None:
         assert sub_batch.batch_size == 3
         assert sub_empty.batch_size == 0
         if dev == "cpu":
-            packed_cache.num_tokens.copy_(torch.tensor([10, 20, 30, 40], dtype=torch.int32))
-            sub_single.reset_()
-            assert packed_cache.num_tokens.tolist() == [10, 20, 0, 40]
             for name, full_t in packed_cache.tensors().items():
                 assert sub_batch.tensors()[name].data_ptr() == full_t.data_ptr()
 
@@ -2769,28 +2874,27 @@ def test_sparse_indexer_aos_slab_wrapping_and_slice_contracts() -> None:
     with pytest.raises(ValueError, match="exceeds batch_size"):
         base.slice(0, 4)
 
-    broadcast_nt = torch.zeros((1,), dtype=torch.int32).expand(4)
+    broadcast_tk = torch.zeros((1, 4, 64), dtype=torch.bfloat16).expand(4, 4, 64)
     with pytest.raises(ValueError, match="overlapping internal strides"):
         SparseIndexerKeyCache.from_tensors(
             torch.empty((4, 8, 64), dtype=torch.bfloat16),
-            broadcast_nt,
-            k_group=1,
+            k_group=4,
+            tail_keys=broadcast_tk,
         )
     slab = torch.empty((4, 2048), dtype=torch.uint8)
     pk = slab[:, :1024].view(torch.bfloat16).view(4, 8, 64)
-    bad_nt = slab[:, 512:516].view(torch.int32).view(4)
+    bad_tk = slab[:, 512:1024].view(torch.bfloat16).view(4, 4, 64)
     with pytest.raises(ValueError, match="must not overlap"):
-        SparseIndexerKeyCache.from_tensors(pk, bad_nt, k_group=1)
+        SparseIndexerKeyCache.from_tensors(pk, k_group=4, tail_keys=bad_tk)
 
 
 def test_sparse_indexer_aos_padded_inner_and_sibling_input_overlap() -> None:
     """Verify padded inner-dim AoS slabs and disjoint/colliding same-slab inputs."""
     for dev in ("cpu", "meta"):
-        # Padded inner dim (stride=(2048, 128, 1) -> 1920B inner span) + num_tokens at +2048B.
+        # Padded inner dim (stride=(2048, 128, 1) -> 1920B inner span).
         slab = torch.empty((4, 4096), dtype=torch.uint8, device=dev)
         padded_pk = slab[:, :2048].view(torch.bfloat16).view(4, 8, 128)[:, :, :64]
-        nt = slab[:, 2048:2052].view(torch.int32).view(4)
-        cache = SparseIndexerKeyCache.from_tensors(padded_pk, nt, k_group=1)
+        cache = SparseIndexerKeyCache.from_tensors(padded_pk, k_group=1)
         assert cache.batch_size == 4
 
         # Disjoint sibling raw_keys packed in the same AoS slab at +2112B..+2368B.
@@ -2808,7 +2912,7 @@ def test_sparse_indexer_aos_padded_inner_and_sibling_input_overlap() -> None:
 @_REQUIRE_GPU
 @pytest.mark.parametrize("cache_dtype", [torch.bfloat16, torch.int8], ids=["bf16", "int8"])
 def test_sparse_indexer_packed_aos_slab_and_slice_gpu_parity(cache_dtype: torch.dtype) -> None:
-    """Verify PageCache-style interleaved AoS slabs, slice(), and strided num_tokens on GPU."""
+    """Verify PageCache-style interleaved AoS slabs, slice(), and ring updates on GPU."""
     dev = torch.device("cuda:0")
     gen = torch.Generator(device=dev).manual_seed(9801 if cache_dtype is torch.bfloat16 else 9802)
     max_batch, max_blocks, d_idx, rope_dim, k_group = 4, 32, 128, 64, 4
@@ -2818,30 +2922,32 @@ def test_sparse_indexer_packed_aos_slab_and_slice_gpu_parity(cache_dtype: torch.
         max_blocks,
         d_idx,
         k_group=k_group,
+        tail_ring_size=16,
         rope_dim=rope_dim,
         dtype=cache_dtype,
         tail_dtype=torch.bfloat16,
     )
     slab, views = _pack_aos_slab_views(specs, device=dev)
-    slab.fill_(0x5A)  # Poison uninitialized slab to prove reset_() + write paths are sound.
+    slab.fill_(0x5A)  # Poison uninitialized slab to prove write paths need no zero-init/reset.
+    slot3_before = slab[3].clone()
     cache = SparseIndexerKeyCache.from_tensors(**views, k_group=k_group)
-    assert cache.num_tokens.stride(0) > 1
-    cache.reset_()
 
     ref_cache = SparseIndexerKeyCache.empty(
         max_batch,
         max_blocks,
         d_idx,
         k_group=k_group,
+        tail_ring_size=16,
         rope_dim=rope_dim,
         dtype=cache_dtype,
         tail_dtype=torch.bfloat16,
         device=dev,
     )
     nw = torch.randn((d_idx,), device=dev, dtype=torch.bfloat16, generator=gen) * 0.1
+    pos = torch.zeros((max_batch,), dtype=torch.int32, device=dev)
 
     with torch.inference_mode():
-        # Step 1: Prefill individual slots with S > 8 (2-kernel path: compress + finalize).
+        # Step 1: Prefill individual slots across short and multi-block lengths (1 launch each).
         for slot, seq_len in ((0, 17), (1, 11), (2, 19)):
             rk = torch.randn((1, seq_len, d_idx), device=dev, dtype=torch.bfloat16, generator=gen)
             cos = torch.randn(
@@ -2854,40 +2960,29 @@ def test_sparse_indexer_packed_aos_slab_and_slice_gpu_parity(cache_dtype: torch.
                 nb_gpu = update_sparse_indexer_keys_(
                     rk,
                     cache.slice(slot, slot + 1),
+                    start_pos=0,
                     cos=cos,
                     sin=sin,
                     norm_weight=nw,
                     norm_weight_offset=1.0,
                 )
-            assert launched == [
-                "sparse_indexer_compress_keys_kernel",
-                "sparse_indexer_finalize_tail_and_counts_kernel",
-            ]
+            assert launched == ["sparse_indexer_compress_keys_kernel"]
             nb_ref = update_sparse_indexer_keys_reference_(
                 rk,
                 ref_cache.slice(slot, slot + 1),
+                start_pos=0,
                 cos=cos,
                 sin=sin,
                 norm_weight=nw,
                 norm_weight_offset=1.0,
             )
             assert torch.equal(nb_gpu, nb_ref)
+            pos[slot] = seq_len
 
-        assert int(cache.num_tokens[3].item()) == 0
-        assert torch.equal(cache.num_tokens, ref_cache.num_tokens)
+        assert torch.equal(slab[3], slot3_before)
 
-        # Step 2: Batched decode on slice(0, 3) with fused small-commit and 2-kernel paths.
-        for seq_len, expect_kernels in (
-            (1, ["sparse_indexer_compress_keys_kernel"]),
-            (3, ["sparse_indexer_compress_keys_kernel"]),
-            (
-                10,
-                [
-                    "sparse_indexer_compress_keys_kernel",
-                    "sparse_indexer_finalize_tail_and_counts_kernel",
-                ],
-            ),
-        ):
+        # Step 2: Batched decode/MTP/chunk on slice(0, 3) (single launch for every seq_len).
+        for seq_len in (1, 4, 9, 17):
             rk = torch.randn((3, seq_len, d_idx), device=dev, dtype=torch.bfloat16, generator=gen)
             cos = torch.randn(
                 (3, seq_len, rope_dim), device=dev, dtype=torch.bfloat16, generator=gen
@@ -2897,27 +2992,40 @@ def test_sparse_indexer_packed_aos_slab_and_slice_gpu_parity(cache_dtype: torch.
             )
             sub_gpu = cache.slice(0, 3)
             sub_ref = ref_cache.slice(0, 3)
-            assert sub_gpu.num_tokens.stride(0) > 1
+            sub_pos = pos[:3]
             with capture_triton_launches() as launched:
                 nb_gpu = update_sparse_indexer_keys_(
-                    rk, sub_gpu, cos=cos, sin=sin, norm_weight=nw, norm_weight_offset=1.0
+                    rk,
+                    sub_gpu,
+                    start_pos=sub_pos,
+                    cos=cos,
+                    sin=sin,
+                    norm_weight=nw,
+                    norm_weight_offset=1.0,
                 )
-            assert launched == expect_kernels
+            assert launched == ["sparse_indexer_compress_keys_kernel"]
             nb_ref = update_sparse_indexer_keys_reference_(
-                rk, sub_ref, cos=cos, sin=sin, norm_weight=nw, norm_weight_offset=1.0
+                rk,
+                sub_ref,
+                start_pos=sub_pos,
+                cos=cos,
+                sin=sin,
+                norm_weight=nw,
+                norm_weight_offset=1.0,
             )
             assert torch.equal(nb_gpu, nb_ref)
+            pos[:3] += seq_len
 
-        assert int(cache.num_tokens[3].item()) == 0
-        assert torch.equal(cache.num_tokens, ref_cache.num_tokens)
+        assert torch.equal(slab[3], slot3_before)
 
         # Step 3: Verify stored pooled keys, scales, and top-k scoring on sliced AoS view.
         sub_gpu = cache.slice(0, 3)
         sub_ref = ref_cache.slice(0, 3)
-        _assert_sliced_cache_matches_ref(sub_gpu, sub_ref, cache_dtype=cache_dtype)
+        num_blks = pos[:3] // k_group
+        _assert_sliced_cache_matches_ref(sub_gpu, sub_ref, num_blks, cache_dtype=cache_dtype)
 
         q = torch.randn((3, 2, 4, d_idx), device=dev, dtype=torch.bfloat16, generator=gen)
-        q_off = (sub_gpu.num_tokens - 2).contiguous()
+        q_off = (pos[:3] - 2).contiguous()
         ids_gpu, cnt_gpu = sparse_indexer_topk(
             q,
             sub_gpu.pooled_keys,
@@ -2925,7 +3033,7 @@ def test_sparse_indexer_packed_aos_slab_and_slice_gpu_parity(cache_dtype: torch.
             k_group=k_group,
             is_causal=True,
             query_offset=q_off,
-            num_key_blocks=sub_gpu.num_blocks,
+            num_key_blocks=num_blks,
             key_scales=sub_gpu.key_scales,
         )
         ids_ref, cnt_ref = sparse_indexer_topk_reference(
@@ -2935,7 +3043,7 @@ def test_sparse_indexer_packed_aos_slab_and_slice_gpu_parity(cache_dtype: torch.
             k_group=k_group,
             is_causal=True,
             query_offset=q_off,
-            num_key_blocks=sub_ref.num_blocks,
+            num_key_blocks=num_blks,
             key_scales=sub_ref.key_scales,
         )
         assert torch.equal(cnt_gpu, cnt_ref)
@@ -2959,6 +3067,7 @@ def test_sparse_indexer_packed_aos_cudagraph(cache_dtype: torch.dtype) -> None:
         max_blocks,
         d_idx,
         k_group=k_group,
+        tail_ring_size=16,
         rope_dim=rope_dim,
         dtype=cache_dtype,
         tail_dtype=torch.bfloat16,
@@ -2966,12 +3075,12 @@ def test_sparse_indexer_packed_aos_cudagraph(cache_dtype: torch.dtype) -> None:
     slab, views = _pack_aos_slab_views(specs, device=dev)
     slab.fill_(0x5A)
     cache = SparseIndexerKeyCache.from_tensors(**views, k_group=k_group)
-    cache.reset_()
     ref_cache = SparseIndexerKeyCache.empty(
         max_batch,
         max_blocks,
         d_idx,
         k_group=k_group,
+        tail_ring_size=16,
         rope_dim=rope_dim,
         dtype=cache_dtype,
         tail_dtype=torch.bfloat16,
@@ -2987,20 +3096,40 @@ def test_sparse_indexer_packed_aos_cudagraph(cache_dtype: torch.dtype) -> None:
         g_view = cache.slice(0, 2)
         g_ref = ref_cache.slice(0, 2)
         update_sparse_indexer_keys_(
-            init_rk, g_view, cos=init_cos, sin=init_sin, norm_weight=nw, norm_weight_offset=1.0
+            init_rk,
+            g_view,
+            start_pos=0,
+            cos=init_cos,
+            sin=init_sin,
+            norm_weight=nw,
+            norm_weight_offset=1.0,
         )
         update_sparse_indexer_keys_reference_(
-            init_rk, g_ref, cos=init_cos, sin=init_sin, norm_weight=nw, norm_weight_offset=1.0
+            init_rk,
+            g_ref,
+            start_pos=0,
+            cos=init_cos,
+            sin=init_sin,
+            norm_weight=nw,
+            norm_weight_offset=1.0,
         )
 
-        g_rk = torch.randn((2, 1, d_idx), device=dev, dtype=torch.bfloat16, generator=gen)
-        g_cos = torch.randn((2, 1, rope_dim), device=dev, dtype=torch.bfloat16, generator=gen)
-        g_sin = torch.randn((2, 1, rope_dim), device=dev, dtype=torch.bfloat16, generator=gen)
-        g_q = torch.randn((2, 1, 4, d_idx), device=dev, dtype=torch.bfloat16, generator=gen)
-        g_q_off = g_view.num_tokens.contiguous()
+        g_pos = torch.tensor([9, 9], dtype=torch.int32, device=dev)
+        g_rk = torch.randn((2, 4, d_idx), device=dev, dtype=torch.bfloat16, generator=gen)
+        g_cos = torch.randn((2, 4, rope_dim), device=dev, dtype=torch.bfloat16, generator=gen)
+        g_sin = torch.randn((2, 4, rope_dim), device=dev, dtype=torch.bfloat16, generator=gen)
+        g_q = torch.randn((2, 4, 4, d_idx), device=dev, dtype=torch.bfloat16, generator=gen)
 
-        update_sparse_indexer_keys_(
-            g_rk, g_view, cos=g_cos, sin=g_sin, norm_weight=nw, norm_weight_offset=1.0, commit=False
+        snap_slab = slab.clone()
+        # Warm up inside eager mode, then restore slab before graph capture.
+        nb_warm = update_sparse_indexer_keys_(
+            g_rk,
+            g_view,
+            start_pos=g_pos,
+            cos=g_cos,
+            sin=g_sin,
+            norm_weight=nw,
+            norm_weight_offset=1.0,
         )
         sparse_indexer_topk(
             g_q,
@@ -3008,23 +3137,23 @@ def test_sparse_indexer_packed_aos_cudagraph(cache_dtype: torch.dtype) -> None:
             top_k=4,
             k_group=k_group,
             is_causal=True,
-            query_offset=g_q_off,
-            num_key_blocks=g_view.num_blocks,
+            query_offset=g_pos,
+            num_key_blocks=nb_warm,
             key_scales=g_view.key_scales,
         )
+        slab.copy_(snap_slab)
         torch.cuda.synchronize(dev)
 
-        snap_slab = slab.clone()
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             g_nb = update_sparse_indexer_keys_(
                 g_rk,
                 g_view,
+                start_pos=g_pos,
                 cos=g_cos,
                 sin=g_sin,
                 norm_weight=nw,
                 norm_weight_offset=1.0,
-                commit=True,
             )
             g_ids, g_cnt = sparse_indexer_topk(
                 g_q,
@@ -3032,7 +3161,7 @@ def test_sparse_indexer_packed_aos_cudagraph(cache_dtype: torch.dtype) -> None:
                 top_k=4,
                 k_group=k_group,
                 is_causal=True,
-                query_offset=g_q_off,
+                query_offset=g_pos,
                 num_key_blocks=g_nb,
                 key_scales=g_view.key_scales,
             )
@@ -3041,19 +3170,24 @@ def test_sparse_indexer_packed_aos_cudagraph(cache_dtype: torch.dtype) -> None:
         torch.cuda.synchronize(dev)
 
         ref_nb = update_sparse_indexer_keys_reference_(
-            g_rk, g_ref, cos=g_cos, sin=g_sin, norm_weight=nw, norm_weight_offset=1.0, commit=True
+            g_rk,
+            g_ref,
+            start_pos=g_pos,
+            cos=g_cos,
+            sin=g_sin,
+            norm_weight=nw,
+            norm_weight_offset=1.0,
         )
         assert torch.equal(g_nb, ref_nb)
-        assert torch.equal(cache.num_tokens, ref_cache.num_tokens)
-        assert g_ids.shape == (2, 1, 4)
-        assert g_cnt.shape == (2, 1)
+        assert g_ids.shape == (2, 4, 4)
+        assert g_cnt.shape == (2, 4)
 
 
 @pytest.mark.gpu
 @_REQUIRE_GPU
 @pytest.mark.parametrize("cache_dtype", [torch.bfloat16, torch.int8], ids=["bf16", "int8"])
 def test_sparse_indexer_strided_slice_dynamic_compile(cache_dtype: torch.dtype) -> None:
-    """Verify fullgraph=True, dynamic=True compile over slice() with strided num_tokens."""
+    """Verify fullgraph=True, dynamic=True compile over strided slice() views."""
     dev = torch.device("cuda:0")
     gen = torch.Generator(device=dev).manual_seed(9821 if cache_dtype is torch.bfloat16 else 9822)
     max_batch, max_blocks, d_idx, rope_dim, k_group = 4, 32, 128, 64, 4
@@ -3062,6 +3196,7 @@ def test_sparse_indexer_strided_slice_dynamic_compile(cache_dtype: torch.dtype) 
         max_blocks,
         d_idx,
         k_group=k_group,
+        tail_ring_size=16,
         rope_dim=rope_dim,
         dtype=cache_dtype,
         tail_dtype=torch.bfloat16,
@@ -3073,7 +3208,6 @@ def test_sparse_indexer_strided_slice_dynamic_compile(cache_dtype: torch.dtype) 
     strided_views = {name: buf[:, 0] for name, buf in strided_arenas.items()}
     sibling_before = {name: buf[:, 1].clone() for name, buf in strided_arenas.items()}
     strided_cache = SparseIndexerKeyCache.from_tensors(**strided_views, k_group=k_group)
-    assert strided_cache.num_tokens.stride(0) == 2
     nw = torch.randn((d_idx,), device=dev, dtype=torch.bfloat16, generator=gen) * 0.1
 
     counter = CompileCounterWithBackend("inductor")
@@ -3083,11 +3217,17 @@ def test_sparse_indexer_strided_slice_dynamic_compile(cache_dtype: torch.dtype) 
         c_in: torch.Tensor,
         s_in: torch.Tensor,
         q_in: torch.Tensor,
-        q_off_in: torch.Tensor,
+        pos_in: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         view = strided_cache.slice(0, 2)
         nb = update_sparse_indexer_keys_(
-            rk_in, view, cos=c_in, sin=s_in, norm_weight=nw, norm_weight_offset=1.0
+            rk_in,
+            view,
+            start_pos=pos_in,
+            cos=c_in,
+            sin=s_in,
+            norm_weight=nw,
+            norm_weight_offset=1.0,
         )
         return sparse_indexer_topk(
             q_in,
@@ -3095,7 +3235,7 @@ def test_sparse_indexer_strided_slice_dynamic_compile(cache_dtype: torch.dtype) 
             top_k=4,
             k_group=k_group,
             is_causal=True,
-            query_offset=q_off_in,
+            query_offset=pos_in,
             num_key_blocks=nb,
             key_scales=view.key_scales,
         )
@@ -3105,6 +3245,7 @@ def test_sparse_indexer_strided_slice_dynamic_compile(cache_dtype: torch.dtype) 
     )
     frames_after_first: int | None = None
     with torch.inference_mode():
+        cur_pos = torch.zeros((2,), dtype=torch.int32, device=dev)
         for step_s in (2, 5):
             rk_s = torch.randn((2, step_s, d_idx), device=dev, dtype=torch.bfloat16, generator=gen)
             c_s = torch.randn(
@@ -3114,17 +3255,16 @@ def test_sparse_indexer_strided_slice_dynamic_compile(cache_dtype: torch.dtype) 
                 (2, step_s, rope_dim), device=dev, dtype=torch.bfloat16, generator=gen
             )
             q_s = torch.randn((2, 1, 4, d_idx), device=dev, dtype=torch.bfloat16, generator=gen)
-            qo_s = strided_cache.num_tokens[:2].contiguous()
             torch._dynamo.mark_dynamic(rk_s, 1)
             torch._dynamo.mark_dynamic(c_s, 1)
             torch._dynamo.mark_dynamic(s_s, 1)
-            c_ids, c_cnt = compiled_strided(rk_s, c_s, s_s, q_s, qo_s)
+            c_ids, c_cnt = compiled_strided(rk_s, c_s, s_s, q_s, cur_pos)
             if frames_after_first is None:
                 frames_after_first = counter.frame_count
             assert c_ids.shape == (2, 1, 4)
             assert c_cnt.shape == (2, 1)
+            cur_pos = cur_pos + step_s
     assert frames_after_first is not None
     assert counter.frame_count == frames_after_first
-    assert strided_cache.num_tokens.tolist() == [7, 7, 0, 0]
     for name, buf in strided_arenas.items():
         assert torch.equal(buf[:, 1], sibling_before[name])

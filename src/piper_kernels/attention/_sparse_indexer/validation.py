@@ -106,6 +106,7 @@ def _validate_int32_1d(
     name: str,
     device: torch.device,
     length: _SymInt,
+    require_contiguous: bool = True,
 ) -> None:
     require_strided(tensor, name=name)
     if tensor.device != device:
@@ -114,7 +115,7 @@ def _validate_int32_1d(
         raise ValueError(f"{name} must have dtype int32, got {tensor.dtype}")
     if tensor.ndim != 1 or tensor.shape[0] != length:
         raise ValueError(f"{name} must have shape ({length},), got {tuple(tensor.shape)}")
-    if not tensor.is_contiguous():
+    if require_contiguous and not tensor.is_contiguous():
         raise ValueError(f"{name} must be contiguous")
 
 
@@ -125,13 +126,15 @@ def _validate_key_scales(
     batch: _SymInt,
     max_blocks: _SymInt,
     device: torch.device,
+    key_name: str = "pooled_keys",
+    require_no_overlap: bool = True,
 ) -> None:
     if not is_int8:
         if key_scales is not None:
-            raise ValueError("key_scales is only valid when pooled_keys has dtype int8")
+            raise ValueError(f"key_scales is only valid when {key_name} has dtype int8")
         return
     if key_scales is None:
-        raise ValueError("key_scales is required when pooled_keys has dtype int8")
+        raise ValueError(f"key_scales is required when {key_name} has dtype int8")
     checked = require_strided(key_scales, name="key_scales")
     if checked.device != device:
         raise ValueError(f"key_scales must be on {device}, got {checked.device}")
@@ -141,7 +144,65 @@ def _validate_key_scales(
     if tuple(checked.shape) != expected_shape:
         raise ValueError(f"key_scales must have shape {expected_shape}, got {tuple(checked.shape)}")
     _check_last_dim_contiguous(checked, name="key_scales")
-    _check_no_internal_overlap(checked, name="key_scales")
+    if require_no_overlap:
+        _check_no_internal_overlap(checked, name="key_scales")
+
+
+def _validate_rope_pair(
+    cos: torch.Tensor | None,
+    sin: torch.Tensor | None,
+    *,
+    cos_name: str,
+    sin_name: str,
+    batch_choices: tuple[_SymInt, ...],
+    dim1: _SymInt,
+    head_dim: _SymInt,
+    device: torch.device,
+    require_no_overlap: bool,
+) -> _SymInt | None:
+    if (cos is None) != (sin is None):
+        raise ValueError(f"{cos_name} and {sin_name} must both be provided or both omitted")
+    if cos is None or sin is None:
+        return None
+    checked_cos = require_strided(cos, name=cos_name)
+    checked_sin = require_strided(sin, name=sin_name)
+    if checked_cos.device != device or checked_sin.device != device:
+        raise ValueError(f"{cos_name} and {sin_name} must be on {device}")
+    if checked_cos.dtype not in SUPPORTED_KEY_DTYPES or checked_sin.dtype is not checked_cos.dtype:
+        raise ValueError(
+            f"{cos_name} and {sin_name} must share dtype in float16/bfloat16/float32, "
+            f"got {checked_cos.dtype} and {checked_sin.dtype}"
+        )
+    if (
+        checked_cos.ndim != 3
+        or checked_cos.shape[0] not in batch_choices
+        or checked_cos.shape[1] != dim1
+    ):
+        batch_desc = (
+            f"{batch_choices[0]}"
+            if len(batch_choices) == 1
+            else f"{batch_choices[0]} or {batch_choices[1]}"
+        )
+        raise ValueError(
+            f"{cos_name} must have shape [{batch_desc}, {dim1}, rope_dim], "
+            f"got {tuple(checked_cos.shape)}"
+        )
+    if tuple(checked_sin.shape) != tuple(checked_cos.shape):
+        raise ValueError(
+            f"{sin_name} shape {tuple(checked_sin.shape)} must match "
+            f"{cos_name} {tuple(checked_cos.shape)}"
+        )
+    rope_dim = checked_cos.shape[2]
+    if not isinstance(rope_dim, torch.SymInt) and (
+        rope_dim < 2 or rope_dim % 2 != 0 or rope_dim > head_dim
+    ):
+        raise ValueError(f"rope_dim must be an even integer in [2, {head_dim}], got {rope_dim}")
+    _check_last_dim_contiguous(checked_cos, name=cos_name)
+    _check_last_dim_contiguous(checked_sin, name=sin_name)
+    if require_no_overlap:
+        _check_no_internal_overlap(checked_cos, name=cos_name)
+        _check_no_internal_overlap(checked_sin, name=sin_name)
+    return rope_dim
 
 
 def _check_tail_device_dtype(
@@ -173,20 +234,29 @@ def _validate_tail_keys(
     head_dim: _SymInt,
     device: torch.device,
     pooled_dtype: torch.dtype,
-) -> None:
+) -> int:
     if k_group > 1:
         if tail_keys is None:
             raise ValueError("tail_keys is required when k_group > 1")
         checked = require_strided(tail_keys, name="tail_keys")
         _check_tail_device_dtype(checked, device=device, pooled_dtype=pooled_dtype)
-        expected_tail = (batch, k_group - 1, head_dim)
-        if tuple(checked.shape) != expected_tail:
+        if checked.ndim != 3 or checked.shape[0] != batch or checked.shape[2] != head_dim:
             raise ValueError(
-                f"tail_keys must have shape {expected_tail}, got {tuple(checked.shape)}"
+                f"tail_keys must have shape ({batch}, tail_ring_size, {head_dim}), "
+                f"got {tuple(checked.shape)}"
+            )
+        ring_size = checked.shape[1]
+        if not isinstance(ring_size, torch.SymInt) and (
+            ring_size < k_group or ring_size % k_group != 0
+        ):
+            raise ValueError(
+                f"tail_keys ring size must be a positive multiple of k_group ({k_group}), "
+                f"got {ring_size}"
             )
         _check_last_dim_contiguous(checked, name="tail_keys")
         _check_no_internal_overlap(checked, name="tail_keys")
-    elif tail_keys is not None:
+        return int(ring_size) if not isinstance(ring_size, torch.SymInt) else ring_size
+    if tail_keys is not None:
         checked = require_strided(tail_keys, name="tail_keys")
         _check_tail_device_dtype(checked, device=device, pooled_dtype=pooled_dtype)
         if tuple(checked.shape) != (batch, 0, head_dim):
@@ -194,49 +264,11 @@ def _validate_tail_keys(
                 f"tail_keys must have shape ({batch}, 0, {head_dim}) when k_group == 1, "
                 f"got {tuple(checked.shape)}"
             )
-
-
-def _validate_tail_rope(
-    tail_cos: torch.Tensor | None,
-    tail_sin: torch.Tensor | None,
-    *,
-    batch: _SymInt,
-    head_dim: _SymInt,
-    device: torch.device,
-) -> None:
-    if (tail_cos is None) != (tail_sin is None):
-        raise ValueError("tail_cos and tail_sin must both be provided or both omitted")
-    if tail_cos is None or tail_sin is None:
-        return
-    cos = require_strided(tail_cos, name="tail_cos")
-    sin = require_strided(tail_sin, name="tail_sin")
-    if cos.device != device or sin.device != device:
-        raise ValueError(f"tail_cos and tail_sin must be on {device}")
-    if cos.dtype not in SUPPORTED_KEY_DTYPES or sin.dtype is not cos.dtype:
-        raise ValueError(
-            f"tail_cos and tail_sin must share dtype in float16/bfloat16/float32, "
-            f"got {cos.dtype} and {sin.dtype}"
-        )
-    if cos.ndim != 2 or cos.shape[0] != batch:
-        raise ValueError(f"tail_cos must have shape [{batch}, rope_dim], got {tuple(cos.shape)}")
-    if tuple(sin.shape) != tuple(cos.shape):
-        raise ValueError(
-            f"tail_sin shape {tuple(sin.shape)} must match tail_cos {tuple(cos.shape)}"
-        )
-    rope_dim = cos.shape[1]
-    if not isinstance(rope_dim, torch.SymInt) and (
-        rope_dim < 2 or rope_dim % 2 != 0 or rope_dim > head_dim
-    ):
-        raise ValueError(f"rope_dim must be an even integer in [2, {head_dim}], got {rope_dim}")
-    _check_last_dim_contiguous(cos, name="tail_cos")
-    _check_last_dim_contiguous(sin, name="tail_sin")
-    _check_no_internal_overlap(cos, name="tail_cos")
-    _check_no_internal_overlap(sin, name="tail_sin")
+    return 0
 
 
 def validate_cache_tensors(
     pooled_keys: torch.Tensor,
-    num_tokens: torch.Tensor,
     *,
     k_group: int,
     tail_keys: torch.Tensor | None,
@@ -248,7 +280,6 @@ def validate_cache_tensors(
     resolved_k_group = _require_positive_int(k_group, name="k_group")
     assert isinstance(resolved_k_group, int)
     pooled = require_strided(pooled_keys, name="pooled_keys")
-    counts = require_strided(num_tokens, name="num_tokens")
 
     if pooled.ndim != 3:
         raise ValueError(
@@ -266,14 +297,6 @@ def validate_cache_tensors(
         raise ValueError(f"pooled_keys head_dim must be in [1, {MAX_HEAD_DIM}], got {head_dim}")
 
     device = pooled.device
-    if counts.device != device:
-        raise ValueError(f"num_tokens must be on {device}, got {counts.device}")
-    if counts.dtype is not torch.int32:
-        raise ValueError(f"num_tokens must have dtype int32, got {counts.dtype}")
-    if counts.ndim != 1 or counts.shape[0] != batch:
-        raise ValueError(f"num_tokens must have shape ({batch},), got {tuple(counts.shape)}")
-    _check_no_internal_overlap(counts, name="num_tokens")
-
     _validate_key_scales(
         key_scales,
         is_int8=pooled.dtype is torch.int8,
@@ -281,7 +304,7 @@ def validate_cache_tensors(
         max_blocks=max_blocks,
         device=device,
     )
-    _validate_tail_keys(
+    tail_ring_size = _validate_tail_keys(
         tail_keys,
         k_group=resolved_k_group,
         batch=batch,
@@ -289,17 +312,20 @@ def validate_cache_tensors(
         device=device,
         pooled_dtype=pooled.dtype,
     )
-    _validate_tail_rope(
+    _validate_rope_pair(
         tail_cos,
         tail_sin,
-        batch=batch,
+        cos_name="tail_cos",
+        sin_name="tail_sin",
+        batch_choices=(batch,),
+        dim1=tail_ring_size // resolved_k_group if resolved_k_group > 1 else 0,
         head_dim=head_dim,
         device=device,
+        require_no_overlap=True,
     )
     _check_disjoint_tensors(
         (
             ("pooled_keys", pooled),
-            ("num_tokens", counts),
             ("tail_keys", tail_keys),
             ("tail_cos", tail_cos),
             ("tail_sin", tail_sin),
@@ -314,11 +340,12 @@ def validate_cache_spec_args(
     head_dim: int,
     *,
     k_group: int,
+    tail_ring_size: int | None,
     rope_dim: int | None,
     dtype: torch.dtype,
     tail_dtype: torch.dtype | None,
     rope_dtype: torch.dtype | None,
-) -> tuple[int, int, int, int, int | None, torch.dtype, torch.dtype]:
+) -> tuple[int, int, int, int, int, int | None, torch.dtype, torch.dtype]:
     """Validate arguments to ``sparse_indexer_storage_specs`` / ``SparseIndexerKeyCache.empty``."""
     resolved_batch = validate_nonnegative_int(
         batch_size, "SparseIndexerKeyCache batch_size must be a nonnegative integer"
@@ -330,6 +357,20 @@ def validate_cache_spec_args(
     assert isinstance(resolved_d, int)
     resolved_k_group = _require_positive_int(k_group, name="k_group")
     assert isinstance(resolved_k_group, int)
+
+    if tail_ring_size is None:
+        resolved_ring_size = resolved_k_group if resolved_k_group > 1 else 0
+    else:
+        checked_ring = _require_positive_int(tail_ring_size, name="tail_ring_size")
+        assert isinstance(checked_ring, int)
+        if resolved_k_group > 1 and (
+            checked_ring < resolved_k_group or checked_ring % resolved_k_group != 0
+        ):
+            raise ValueError(
+                f"tail_ring_size must be a positive multiple of k_group ({resolved_k_group}), "
+                f"got {checked_ring}"
+            )
+        resolved_ring_size = checked_ring if resolved_k_group > 1 else 0
 
     if dtype not in SUPPORTED_POOLED_DTYPES:
         raise ValueError(f"dtype must be float16, bfloat16, float32, or int8, got {dtype}")
@@ -365,6 +406,7 @@ def validate_cache_spec_args(
         resolved_blocks,
         resolved_d,
         resolved_k_group,
+        resolved_ring_size,
         resolved_rope,
         resolved_tail_dtype,
         resolved_rope_dtype,
@@ -478,28 +520,21 @@ def validate_topk_inputs(  # noqa: C901, PLR0912, PLR0913, PLR0915, PLR0917
         raise ValueError(
             f"key shape {tuple(key.shape)} must match query batch ({batch}) and d_idx ({d_idx})"
         )
-    if key.dtype is torch.int8:
-        if key_scales is None:
-            raise ValueError("key_scales is required when key has dtype int8")
-        require_strided(key_scales, name="key_scales")
-        if key_scales.device != device:
-            raise ValueError(f"key_scales must be on {device}, got {key_scales.device}")
-        if key_scales.dtype is not torch.float32:
-            raise ValueError(f"key_scales must have dtype float32, got {key_scales.dtype}")
-        expected_scales = (batch, key.shape[1])
-        if tuple(key_scales.shape) != expected_scales:
-            raise ValueError(
-                f"key_scales must have shape {expected_scales}, got {tuple(key_scales.shape)}"
-            )
-        _check_last_dim_contiguous(key_scales, name="key_scales")
-    else:
-        if key.dtype is not query.dtype:
-            raise ValueError(
-                f"key must match query device ({device}) and dtype ({query.dtype}), "
-                f"got {key.device}, {key.dtype}"
-            )
-        if key_scales is not None:
-            raise ValueError("key_scales is only valid when key has dtype int8")
+    is_int8_key = key.dtype is torch.int8
+    if not is_int8_key and key.dtype is not query.dtype:
+        raise ValueError(
+            f"key must match query device ({device}) and dtype ({query.dtype}), "
+            f"got {key.device}, {key.dtype}"
+        )
+    _validate_key_scales(
+        key_scales,
+        is_int8=is_int8_key,
+        batch=batch,
+        max_blocks=key.shape[1],
+        device=device,
+        key_name="key",
+        require_no_overlap=False,
+    )
     _check_last_dim_contiguous(key, name="key")
 
     if head_weights is not None:
@@ -563,22 +598,19 @@ def validate_update_keys_inputs(  # noqa: C901, PLR0912, PLR0913, PLR0915
     raw_keys: torch.Tensor,
     *,
     pooled_keys: torch.Tensor,
-    num_tokens: torch.Tensor,
     k_group: int,
     tail_keys: torch.Tensor | None,
     tail_cos: torch.Tensor | None,
     tail_sin: torch.Tensor | None,
     key_scales: torch.Tensor | None,
+    start_pos: int | torch.Tensor,
     cos: torch.Tensor | None,
     sin: torch.Tensor | None,
     norm_weight: torch.Tensor | None,
     norm_eps: float,
     norm_weight_offset: float,
-    valid_tokens: torch.Tensor | None,
-    commit: bool,
-) -> tuple[float, float]:
+) -> tuple[torch.Tensor | None, int, float, float]:
     """Validate all inputs, storage disjointness, and mutability for key compression updates."""
-    require_bool(commit, name="commit")
     require_strided(raw_keys, name="raw_keys")
 
     resolved_eps = validate_finite_float(
@@ -630,46 +662,45 @@ def validate_update_keys_inputs(  # noqa: C901, PLR0912, PLR0913, PLR0915
     _check_last_dim_contiguous(raw_keys, name="raw_keys")
     seq_len = raw_keys.shape[1]
 
-    if (cos is None) != (sin is None):
-        raise ValueError("cos and sin must both be provided or both omitted")
-    if cos is not None and sin is not None:
-        require_strided(cos, name="cos")
-        require_strided(sin, name="sin")
-        if cos.device != device or sin.device != device:
-            raise ValueError(f"cos and sin must be on {device}")
-        if cos.dtype not in SUPPORTED_KEY_DTYPES or sin.dtype is not cos.dtype:
+    start_pos_tensor: torch.Tensor | None = None
+    start_pos_scalar = 0
+    if isinstance(start_pos, torch.Tensor):
+        _validate_int32_1d(
+            start_pos, name="start_pos", device=device, length=batch, require_contiguous=False
+        )
+        start_pos_tensor = start_pos
+    else:
+        start_pos_scalar = validate_nonnegative_int(
+            start_pos,
+            "update_sparse_indexer_keys_ start_pos must be a nonnegative integer or int32 Tensor",
+        )
+
+    rope_dim = _validate_rope_pair(
+        cos,
+        sin,
+        cos_name="cos",
+        sin_name="sin",
+        batch_choices=(1, batch),
+        dim1=seq_len,
+        head_dim=head_dim,
+        device=device,
+        require_no_overlap=False,
+    )
+    if rope_dim is not None and cos is not None and k_group > 1:
+        if tail_cos is None or tail_sin is None:
             raise ValueError(
-                f"cos and sin must share dtype in float16/bfloat16/float32, "
-                f"got {cos.dtype} and {sin.dtype}"
+                "cache.tail_cos and cache.tail_sin are required when cos/sin are provided "
+                "with k_group > 1"
             )
-        if cos.ndim != 3 or cos.shape[0] not in (1, batch) or cos.shape[1] != seq_len:
+        cache_rope_dim = int(tail_cos.shape[2])
+        if tail_cos.shape[2] != rope_dim:
             raise ValueError(
-                f"cos must have shape [1 or {batch}, {seq_len}, rope_dim], got {tuple(cos.shape)}"
+                f"cos rope_dim ({rope_dim}) must match cache.rope_dim ({cache_rope_dim})"
             )
-        if tuple(sin.shape) != tuple(cos.shape):
-            raise ValueError(f"sin shape {tuple(sin.shape)} must match cos {tuple(cos.shape)}")
-        rope_dim = cos.shape[2]
-        if not isinstance(rope_dim, torch.SymInt) and (
-            rope_dim < 2 or rope_dim % 2 != 0 or rope_dim > head_dim
-        ):
-            raise ValueError(f"rope_dim must be an even integer in [2, {head_dim}], got {rope_dim}")
-        _check_last_dim_contiguous(cos, name="cos")
-        _check_last_dim_contiguous(sin, name="sin")
-        if k_group > 1:
-            if tail_cos is None or tail_sin is None:
-                raise ValueError(
-                    "cache.tail_cos and cache.tail_sin are required when cos/sin are provided "
-                    "with k_group > 1"
-                )
-            cache_rope_dim = int(tail_cos.shape[1])
-            if tail_cos.shape[1] != rope_dim:
-                raise ValueError(
-                    f"cos rope_dim ({rope_dim}) must match cache.rope_dim ({cache_rope_dim})"
-                )
-            if tail_cos.dtype is not cos.dtype:
-                raise ValueError(
-                    f"cos dtype ({cos.dtype}) must match cache.tail_cos dtype ({tail_cos.dtype})"
-                )
+        if tail_cos.dtype is not cos.dtype:
+            raise ValueError(
+                f"cos dtype ({cos.dtype}) must match cache.tail_cos dtype ({tail_cos.dtype})"
+            )
 
     if norm_weight is not None:
         require_strided(norm_weight, name="norm_weight")
@@ -685,16 +716,11 @@ def validate_update_keys_inputs(  # noqa: C901, PLR0912, PLR0913, PLR0915
             )
         _check_last_dim_contiguous(norm_weight, name="norm_weight")
 
-    if valid_tokens is not None:
-        _validate_int32_1d(valid_tokens, name="valid_tokens", device=device, length=batch)
-
     mutated: list[tuple[str, torch.Tensor]] = [("cache.pooled_keys", pooled_keys)]
     if key_scales is not None:
         mutated.append(("cache.key_scales", key_scales))
-    if commit:
-        mutated.append(("cache.num_tokens", num_tokens))
-        if tail_keys is not None:
-            mutated.append(("cache.tail_keys", tail_keys))
+    if k_group > 1 and tail_keys is not None:
+        mutated.append(("cache.tail_keys", tail_keys))
         if cos is not None and tail_cos is not None and tail_sin is not None:
             mutated.append(("cache.tail_cos", tail_cos))
             mutated.append(("cache.tail_sin", tail_sin))
@@ -703,15 +729,15 @@ def validate_update_keys_inputs(  # noqa: C901, PLR0912, PLR0913, PLR0915
         _check_mutable_tensor(mut_tensor, name=mut_name)
         for in_name, in_tensor in (
             ("raw_keys", raw_keys),
+            ("start_pos", start_pos_tensor),
             ("cos", cos),
             ("sin", sin),
             ("norm_weight", norm_weight),
-            ("valid_tokens", valid_tokens),
         ):
             if in_tensor is not None and tensors_may_overlap(in_tensor, mut_tensor):
                 raise ValueError(f"{in_name} must not overlap {mut_name} in storage")
 
-    return resolved_eps, resolved_offset
+    return start_pos_tensor, start_pos_scalar, resolved_eps, resolved_offset
 
 
 __all__ = [
