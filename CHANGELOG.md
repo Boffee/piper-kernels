@@ -5,16 +5,32 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ## [Unreleased]
 
+## [0.10.0rc10] - 2026-12-16
+
+Tenth release candidate for `0.10.0` adding fused GDN speculative verify (`update_pending=True`)
+and wait-free split-V RMSNorm, optimizing `trellis_kv` (zero-LDS warp32 WHT, zero-page fast-skip,
+4096-wide last-CTA quant), extending AMD RDNA4 batched Trellis MoE GEMV to `block_m<=8`, closing
+NVIDIA `sm120` Blackwell kernel gaps and autotuning all 48 LLM stages on RTX 5090, and allowing
+large uniform 2-D `ConvRotTrellisTensor` meta/FakeTensor shells and `cat_plan` descriptors above
+`int32` `row_offsets`.
+
 ### Added
 
+- `piper_kernels.ops`: added `update_pending=True` to `gated_delta_net` to fuse speculative
+  verify `causal_conv1d`, pending-prefix replay, recurrence, and pending-buffer updates into a
+  single kernel launch, alongside wait-free split-V output RMSNorm (#750).
 - `scripts/autotune`: added CUDA Graph + `GraphWorkspace` benchmarking (`use_cuda_graph`,
   `--cuda-graph` / `--no-cuda-graph`), per-stage `max_spill_bytes`, strict CUDA `ptxas` spill
   parsing, `src_hash` provenance freshness checks (`--status`), cold-weight rotating ring +
   L2-hot activation harnesses for `convrot_int8_linear.gemv` and `trellis_linear.gemv`, and
-  unaligned / multi-head-dim spill probes (`mhc_proj`, `gdn_chunk`, `trellis_kv.encoder`).
+  unaligned / multi-head-dim spill probes (`mhc_proj`, `gdn_chunk`, `trellis_kv.encoder`) (#753).
 
 ### Changed
 
+- `piper_kernels.attention`: optimized `trellis_kv` with zero-LDS warp32 WHT, zero-page
+  fast-skip, and 4096-wide last-CTA page quantization (#751).
+- `piper_kernels` (AMD RDNA4 `gfx1201`): extended batched Trellis MoE GEMV schedules to
+  `block_m<=8` with zero register spills (#749).
 - `piper_kernels` (NVIDIA `sm120` / Blackwell): closed cross-vendor kernel gaps across
   `recurrent` (wait-free split-V RMSNorm on M=1 decode), `hyper_connections` (PDL across BF16/INT8
   paths, wider SM120 tiling, raised `max_fused_rows=256`), `moe` & `moe_router` (Trellis MoE
@@ -22,17 +38,20 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
   SIMT router decoupled from 8-warp standalone top-k + TMA TC `large_block_m=32` up to `M=128`), `trellis_kv` (`l2_budget_mb=512`,
   `min_tiles_per_split=2` on WS prefill, `pdl_epilogue=True`), `convrot_int8_linear` & `weights`
   (DP4A GEMV + PDL, `use_warp32`, `evict_first` Trellis decode), and `slot_cache` (unmasked
-  interior-tile fast path + PDL `plan_waves -> build_wave_map`).
+  interior-tile fast path + PDL `plan_waves -> build_wave_map`) (#753).
 - `piper_kernels` (NVIDIA `sm120` RTX 5090): autotuned all 48 LLM inference stages across 11
   operator families with zero register spills enforced (`sampling`, `slot_cache`, `qkv_prepare`,
   `moe_router`, `recurrent`, `hyper_connections`, `sparse_indexer`, `trellis_kv`,
-  `convrot_int8_linear`, `trellis_linear`, `moe`).
+  `convrot_int8_linear`, `trellis_linear`, `moe`) (#753).
 
 ### Fixed
 
+- `piper_kernels.weights`: allowed uniform 2-D `ConvRotTrellisTensor` `meta`/`FakeTensor` shells
+  and `cat_plan` descriptors whose logical byte span exceeds `int32` `row_offsets` (e.g. 160M-row
+  PLE tables loaded via `RowTable`), while keeping concrete CPU/GPU bounds fail-closed (#754).
 - `scripts/autotune`: fixed `trellis_linear.use_pdl` passing Trellis `block_size=128` as ConvRot
   `group_size`, added `d=256` spill probing to `trellis_kv.encoder`, and aligned
-  `trellis_kv.sparse_union` search-space guards with `test_policy.py` full-tile invariants.
+  `trellis_kv.sparse_union` search-space guards with `test_policy.py` full-tile invariants (#753).
 
 ## [0.10.0rc9] - 2026-12-15
 
@@ -2848,7 +2867,8 @@ RDNA4.
 - Initial ConvRot INT8 tensor, reference implementation, Triton backend, and in-place
   low-rank update support.
 
-[Unreleased]: https://github.com/Boffee/piper-kernels/compare/v0.10.0rc9...HEAD
+[Unreleased]: https://github.com/Boffee/piper-kernels/compare/v0.10.0rc10...HEAD
+[0.10.0rc10]: https://github.com/Boffee/piper-kernels/compare/v0.10.0rc9...v0.10.0rc10
 [0.10.0rc9]: https://github.com/Boffee/piper-kernels/compare/v0.10.0rc8...v0.10.0rc9
 [0.10.0rc8]: https://github.com/Boffee/piper-kernels/compare/v0.10.0rc7...v0.10.0rc8
 [0.10.0rc7]: https://github.com/Boffee/piper-kernels/compare/v0.10.0rc6...v0.10.0rc7
