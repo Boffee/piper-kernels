@@ -1122,18 +1122,14 @@ def test_gpu_m1_launches_single_splitk_kernel() -> None:
     )
     assert launched_simt == ["moe_router_splitk_simt_kernel", "moe_router_reduce_topk_kernel"]
 
-    # M=2 (1-launch SIMT on AMD, 2-stage TC on SM12x, 2-stage SIMT on SM8x) and large-batch BLAS.
+    # M=2 (1-launch fused SIMT on AMD/SM12x, 2-stage SIMT on SM8x) and large-batch BLAS.
     blas_m = 256 if (not is_hip and not is_sm8x) else 128
     for rows, exp_launch in (
         (
             2,
-            ["moe_router_splitk_simt_kernel"]
-            if is_hip
-            else (
-                ["moe_router_splitk_simt_kernel", "moe_router_reduce_topk_kernel"]
-                if is_sm8x
-                else ["moe_router_splitk_tc_kernel", "moe_router_reduce_topk_kernel"]
-            ),
+            ["moe_router_splitk_simt_kernel", "moe_router_reduce_topk_kernel"]
+            if is_sm8x
+            else ["moe_router_splitk_simt_kernel"],
         ),
         (blas_m, ["moe_router_reduce_topk_kernel"]),
     ):

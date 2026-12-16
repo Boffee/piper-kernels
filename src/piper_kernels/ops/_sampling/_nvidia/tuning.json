@@ -22,7 +22,7 @@
         "arch": "sm120",
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
-        "git": "6a9e1a83",
+        "git": "9e40af89",
         "src_hash": "f53b2a9605c1",
         "zero_spill": true,
         "cuda_graph": true

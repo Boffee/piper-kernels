@@ -1282,7 +1282,7 @@ def test_trellis_kv_nvidia_stage_config_pdl_and_stage1() -> None:
         _trellis_nvidia_tuning.resolve_arch_tuning(AcceleratorTarget("cuda", "sm89"))
     )
 
-    # SM12x MODE 0 decode with fused small tail (32 pages -> eff_split_k=32):
+    # SM12x MODE 0 decode with fused small tail (32 pages @ tile=128 -> eff_split_k=16):
     # prep -> frozen -> reduce PDL chain, no stage-1.
     sm12_fused = sm120_be.plan(
         make_attention_inputs(
@@ -1297,11 +1297,11 @@ def test_trellis_kv_nvidia_stage_config_pdl_and_stage1() -> None:
         num_sms=170,
     )
     assert sm12_fused.accel_backend == "cuda"
-    assert sm12_fused.eff_split_k == 32
+    assert sm12_fused.eff_split_k == 16
     assert sm12_fused.use_fused_small_tail is True
     assert sm12_fused.use_last_cta_quant is False
     assert sm12_fused.run_pre_reduce is None
-    assert sm12_fused.reduce_block_s == 32
+    assert sm12_fused.reduce_block_s == 16
     assert sm12_fused.reduce_num_warps == 4
     assert sm12_fused.prep_kwargs == {
         "pdl_launch_dependents": True,
@@ -1323,10 +1323,10 @@ def test_trellis_kv_nvidia_stage_config_pdl_and_stage1() -> None:
     assert sm12_fused.quant_stride64_kwargs["launch_pdl"] is True
     assert sm12_fused.quant_groups_kwargs["pdl_max_grid_x"] == 128
 
-    # SM12x MODE 0 with 128 pages (eff_split_k=128 > 64) and low row count activates 2-stage reduce.
+    # SM12x MODE 0 with 256 pages @ tile=128 (eff_split_k=128 > 64) activates 2-stage reduce.
     sm12_stage1 = sm120_be.plan(
         make_attention_inputs(
-            inputs_cls, max_pages=128, tail_cap=32, has_tail=True, active_pages_hint=128
+            inputs_cls, max_pages=256, tail_cap=32, has_tail=True, active_pages_hint=256
         ),
         num_sms=170,
     )

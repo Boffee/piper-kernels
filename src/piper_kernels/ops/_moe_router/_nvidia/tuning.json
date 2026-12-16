@@ -24,7 +24,7 @@
         "arch": "sm120",
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
-        "git": "6a9e1a83",
+        "git": "9e40af89",
         "src_hash": "956c601103ed",
         "zero_spill": true,
         "cuda_graph": true
@@ -35,7 +35,7 @@
         "arch": "sm120",
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
-        "git": "6a9e1a83",
+        "git": "9e40af89",
         "src_hash": "956c601103ed",
         "zero_spill": true,
         "cuda_graph": true
@@ -56,7 +56,7 @@
         "arch": "sm120",
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
-        "git": "6a9e1a83",
+        "git": "9e40af89",
         "src_hash": "956c601103ed",
         "zero_spill": true,
         "cuda_graph": true
@@ -64,7 +64,7 @@
     },
     "use_pdl": true,
     "tc": {"min_rows_routed": 2, "min_rows_shared_gate": 2, "max_rows": 128, "large_block_m": 32, "max_stages": 1, "block_m": 16, "ctas_per_sm": 4, "num_warps": 4},
-    "simt": {"multi_row_512_max_bm": 0, "fused_max_rows": 1, "max_rows": 32, "ctas_per_sm": 8, "num_warps": 4},
+    "simt": {"multi_row_512_max_bm": 0, "fused_max_rows": 2, "max_rows": 32, "ctas_per_sm": 6, "num_warps": 4},
     "topk": {"small_e_warps": 8, "large_e_warps": 8}
   },
   "sm121": {
