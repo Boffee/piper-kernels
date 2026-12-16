@@ -371,6 +371,27 @@ def _apply_gdn_conv_reference(
     )
 
 
+def update_gdn_pending_buffers(
+    pending_key: torch.Tensor,
+    pending_value: torch.Tensor,
+    pending_g: torch.Tensor | None,
+    pending_beta: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    g: torch.Tensor | None,
+    beta: torch.Tensor,
+    seq_len: int,
+) -> None:
+    """Copy the first ``seq_len`` tokens into mutable ``pending_*[:, :seq_len]`` buffers."""
+    if seq_len <= 0:
+        return
+    pending_key[:, :seq_len].copy_(key)
+    pending_value[:, :seq_len].copy_(value)
+    pending_beta[:, :seq_len].copy_(beta)
+    if pending_g is not None and g is not None:
+        pending_g[:, :seq_len].copy_(g)
+
+
 def gated_delta_net_reference(  # noqa: PLR0913 - schema matches public gated_delta_net API
     query: torch.Tensor,
     key: torch.Tensor,
@@ -402,6 +423,7 @@ def gated_delta_net_reference(  # noqa: PLR0913 - schema matches public gated_de
     conv_state_pos: torch.Tensor | None = None,
     conv_dilation: int = 1,
     conv_activation: Literal["silu"] | None = "silu",
+    update_pending: bool = False,
 ) -> torch.Tensor:
     """Step-by-step FP32-accumulated reference for Gated DeltaNet (independent of WY algebra)."""
     batch, seq_len, h_k, d_k = query.shape
@@ -428,7 +450,7 @@ def gated_delta_net_reference(  # noqa: PLR0913 - schema matches public gated_de
             state_indices=state_indices,
             conv_dilation=conv_dilation,
             conv_activation=conv_activation,
-            commit=commit,
+            commit=commit or update_pending,
         )
 
     gqa_ratio = h_v // h_k
@@ -468,6 +490,18 @@ def gated_delta_net_reference(  # noqa: PLR0913 - schema matches public gated_de
                     valid_slot=valid_slot,
                     safe_slots=safe_slots,
                     num_slots=num_slots,
+                )
+            if update_pending:
+                update_gdn_pending_buffers(
+                    pending_key,
+                    pending_value,
+                    pending_g,
+                    pending_beta,
+                    key,
+                    value,
+                    g,
+                    beta,
+                    seq_len,
                 )
 
         if seq_len == 0:
@@ -555,4 +589,5 @@ __all__ = [
     "gated_delta_net_reference",
     "rms_norm_reference",
     "softplus_decay_gates_reference",
+    "update_gdn_pending_buffers",
 ]

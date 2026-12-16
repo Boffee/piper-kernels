@@ -58,16 +58,24 @@ class NvidiaRecurrentBackend:
                 lds_only_fences=False,
             )
         cfg = match_gdn_recurrent_config(arch.gdn_recurrent.rules, block_k=inputs.block_k)
+        split_v_norm = cfg.fuse_norm_split_v and inputs.has_rms_norm and 0 < inputs.d_v <= 256
         if (
             cfg.wide_v_verify_or_many_heads
+            and not inputs.has_pending
             and inputs.d_v >= 64
             and (not inputs.commit or (inputs.total_heads >= 48 and inputs.state_contiguous))
         ):
-            return GdnRecurrentPlan(block_v=32, num_warps=2, lds_only_fences=False)
+            return GdnRecurrentPlan(
+                block_v=32,
+                num_warps=2,
+                lds_only_fences=False,
+                fuse_norm_split_v=split_v_norm,
+            )
         return GdnRecurrentPlan(
             block_v=cfg.block_v,
             num_warps=cfg.num_warps,
             lds_only_fences=False,
+            fuse_norm_split_v=split_v_norm,
         )
 
     def plan_gdn_chunk(

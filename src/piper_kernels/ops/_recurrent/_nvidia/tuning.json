@@ -52,7 +52,7 @@
     "gdn_recurrent": {
       "rules": [
         {"max_block_k": 64, "cfg": {"block_v": 32, "num_warps": 2}},
-        {"max_block_k": 128, "cfg": {"block_v": 16, "num_warps": 2}},
+        {"max_block_k": 128, "cfg": {"block_v": 32, "num_warps": 4}},
         {"cfg": {"block_v": 16, "num_warps": 4}}
       ]
     }

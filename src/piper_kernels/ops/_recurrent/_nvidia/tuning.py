@@ -35,6 +35,7 @@ class NvidiaGdnRecurrentConfig:
     block_v: int
     num_warps: int
     wide_v_verify_or_many_heads: bool = False
+    fuse_norm_split_v: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -71,6 +72,10 @@ def _validate_recurrent_config(cfg: NvidiaGdnRecurrentConfig, *, label: str) -> 
         raise ValueError(
             f"{label}: wide_v_verify_or_many_heads must be a bool, "
             f"got {cfg.wide_v_verify_or_many_heads!r}"
+        )
+    if not isinstance(cfg.fuse_norm_split_v, bool):
+        raise ValueError(
+            f"{label}: fuse_norm_split_v must be a bool, got {cfg.fuse_norm_split_v!r}"
         )
     if cfg.wide_v_verify_or_many_heads and cfg.block_v >= 32:
         raise ValueError(

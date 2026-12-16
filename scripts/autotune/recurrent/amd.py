@@ -168,15 +168,30 @@ GDN_RECURRENT = register_stage(
             ),
             CandidateFamily(
                 amd_tuning.AmdGdnRecurrentConfig,
-                name="AmdGdnRecurrentConfig[bk128]",
+                name="AmdGdnRecurrentConfig[bk128_full]",
                 when=Guard(
-                    "block_k == 128 tunes V-tile, warps, and full-head RMSNorm fusion",
+                    "block_k == 128 full-head RMSNorm fusion",
                     lambda _t, s: s[0] == 128,
                 ),
                 axes={
                     "block_v": (16, 32, 64),
                     "num_warps": (2, 4, 8),
-                    "prefer_full_rms_norm": (False, True),
+                    "prefer_full_rms_norm": True,
+                    "fuse_norm_split_v": False,
+                },
+            ),
+            CandidateFamily(
+                amd_tuning.AmdGdnRecurrentConfig,
+                name="AmdGdnRecurrentConfig[bk128_split_v]",
+                when=Guard(
+                    "block_k == 128 split-V tiling with optional wait-free split-V RMSNorm",
+                    lambda _t, s: s[0] == 128,
+                ),
+                axes={
+                    "block_v": (16, 32, 64),
+                    "num_warps": (2, 4, 8),
+                    "prefer_full_rms_norm": False,
+                    "fuse_norm_split_v": (False, True),
                 },
             ),
             CandidateFamily(

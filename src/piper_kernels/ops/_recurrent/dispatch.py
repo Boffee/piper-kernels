@@ -18,7 +18,11 @@ from piper_kernels._rms_norm import (
     rms_norm_triton,
 )
 from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
-from piper_kernels._triton.runtime import device_context, supports_device
+from piper_kernels._triton.runtime import (
+    acquire_last_cta_counters,
+    device_context,
+    supports_device,
+)
 from piper_kernels._triton.targets import AcceleratorTarget
 
 from . import kernels
@@ -38,6 +42,7 @@ from .contracts import (
     GdnRecurrentInputs,
     RecurrentBackend,
 )
+from .reference import update_gdn_pending_buffers
 
 
 def _cdiv(a: int, b: int) -> int:
@@ -365,6 +370,7 @@ def _launch_gdn_recurrent(  # noqa: PLR0913, PLR0915 - maps validated operands t
     conv_state: torch.Tensor | None = None,
     conv_state_pos: torch.Tensor | None = None,
     conv_activation: Literal["silu"] | None = "silu",
+    update_pending: bool = False,
 ) -> tuple[torch.Tensor, bool]:
     batch, _, h_k, d_k = query.shape
     h_v = value.shape[2]
@@ -383,7 +389,9 @@ def _launch_gdn_recurrent(  # noqa: PLR0913, PLR0915 - maps validated operands t
         has_conv and conv_state is not None and kernel_size > 1 and conv_state.shape[0] > 0
     )
     has_state_indices = (has_state or has_conv_state) and state_indices is not None
-    has_pending = (not has_conv) and pending_key is not None and pending_key.shape[1] > 0
+    has_pending = pending_key is not None and pending_key.shape[1] > 0
+    commit_conv = commit or update_pending
+    do_update_pending = update_pending and has_pending and seq_len > 0
 
     want_norm = out_norm is not None and seq_len > 0
     block_k = max(16, next_pow2(d_k))
@@ -409,13 +417,19 @@ def _launch_gdn_recurrent(  # noqa: PLR0913, PLR0915 - maps validated operands t
             total_heads=batch * h_v,
             commit=commit,
             state_contiguous=state_contiguous,
+            has_pending=has_pending,
         ),
     )
     block_v = rec_plan.block_v
     num_warps = rec_plan.num_warps
     fuse_norm = want_norm and block_v >= d_v
-    # Preserve FP32 activations until post-pass RMSNorm runs when V is split across CTAs.
-    out_dtype = query.dtype if (not want_norm or fuse_norm) else torch.float32
+    grid_v = _cdiv(d_v, block_v)
+    fuse_norm_split_v = (
+        want_norm and (not fuse_norm) and rec_plan.fuse_norm_split_v and grid_v > 1 and d_v <= 256
+    )
+    norm_fused = fuse_norm or fuse_norm_split_v
+    # Preserve FP32 activations until post-pass RMSNorm runs when V is split without coop norm.
+    out_dtype = query.dtype if (not want_norm or norm_fused) else torch.float32
     output = torch.empty((batch, seq_len, h_v, d_v), dtype=out_dtype, device=query.device)
     (
         norm_weight,
@@ -431,7 +445,7 @@ def _launch_gdn_recurrent(  # noqa: PLR0913, PLR0915 - maps validated operands t
         stride_zt,
         stride_zh,
         stride_zd,
-    ) = _unpack_out_norm(out_norm, fuse_norm=fuse_norm)
+    ) = _unpack_out_norm(out_norm, fuse_norm=norm_fused)
 
     stride_qb, stride_qt, stride_qh, stride_qd = query.stride()
     stride_kb, stride_kt, stride_kh, stride_kd = key.stride()
@@ -485,7 +499,33 @@ def _launch_gdn_recurrent(  # noqa: PLR0913, PLR0915 - maps validated operands t
         pend_cap = 0
     stride_ob, stride_ot, stride_oh, _ = output.stride()
 
-    grid = (batch * h_v, _cdiv(d_v, block_v))
+    pk_multi_cta = do_update_pending and ((gqa_ratio > 1) or (grid_v > 1))
+    ab_multi_cta = do_update_pending and (gqa_ratio > 1) and (grid_v > 1)
+    pk_bar_count = (batch * h_k) if pk_multi_cta else 0
+    ab_bar_off = pk_bar_count
+    ab_bar_count = (batch * h_v) if ab_multi_cta else 0
+    norm_bar_off = ab_bar_off + ab_bar_count
+    norm_bar_count = (batch * h_v) if fuse_norm_split_v else 0
+    total_bar_count = norm_bar_off + norm_bar_count
+    bar_buf = (
+        acquire_last_cta_counters(query.device, total_bar_count) if total_bar_count > 0 else None
+    )
+    # Keep split-V o_tmp in output.dtype for BF16/FP32 (halving BF16 intermediate traffic while
+    # preserving FP32 exponent range), and keep FP32 for FP16 so large pre-norm activations do
+    # not overflow FP16 before RMSNorm.
+    o_tmp_dtype = torch.float32 if output.dtype is torch.float16 else output.dtype
+    o_tmp = (
+        torch.empty((batch, seq_len, h_v, d_v), dtype=o_tmp_dtype, device=query.device)
+        if fuse_norm_split_v
+        else None
+    )
+    stride_otb, stride_ott, stride_oth = (
+        (o_tmp.stride(0), o_tmp.stride(1), o_tmp.stride(2)) if o_tmp is not None else (0, 0, 0)
+    )
+    full_v = max(16, next_pow2(d_v)) if fuse_norm_split_v else 1
+    coop_grid_v = grid_v if (fuse_norm_split_v or do_update_pending) else 1
+
+    grid = (batch * h_v, grid_v)
     with device_context(query.device):
         kernels.gdn_recurrent_kernel[grid](
             query,
@@ -508,6 +548,8 @@ def _launch_gdn_recurrent(  # noqa: PLR0913, PLR0915 - maps validated operands t
             pending_g if (has_pending and has_g) else None,
             pending_beta if has_pending else None,
             pending_len if has_pending else None,
+            bar_buf,
+            o_tmp,
             output,
             seq_len,
             h_k,
@@ -519,6 +561,8 @@ def _launch_gdn_recurrent(  # noqa: PLR0913, PLR0915 - maps validated operands t
             num_conv_slots,
             ring_size,
             pend_cap,
+            ab_bar_off,
+            norm_bar_off,
             scale,
             l2norm_eps,
             norm_eps,
@@ -575,6 +619,9 @@ def _launch_gdn_recurrent(  # noqa: PLR0913, PLR0915 - maps validated operands t
             stride_pbt,
             stride_pbh,
             stride_pl,
+            stride_otb,
+            stride_ott,
+            stride_oth,
             stride_ob,
             stride_ot,
             stride_oh,
@@ -583,12 +630,16 @@ def _launch_gdn_recurrent(  # noqa: PLR0913, PLR0915 - maps validated operands t
             has_dt_bias=has_dt_bias,
             use_qk_l2norm=use_qk_l2norm,
             fuse_norm=fuse_norm,
+            fuse_norm_split_v=fuse_norm_split_v,
             has_norm_weight=has_norm_weight,
             has_norm_gate=has_norm_gate,
             norm_gate_silu=norm_gate_silu,
             has_state=has_state,
             has_state_indices=has_state_indices,
             has_pending=has_pending,
+            update_pending=do_update_pending,
+            pk_multi_cta=pk_multi_cta,
+            ab_multi_cta=ab_multi_cta,
             has_conv=has_conv,
             has_conv_bias=has_conv_bias,
             apply_silu=apply_silu,
@@ -596,12 +647,16 @@ def _launch_gdn_recurrent(  # noqa: PLR0913, PLR0915 - maps validated operands t
             pow2_ring=pow2_ring,
             kernel_size=kernel_size,
             commit_x=commit,
+            commit_conv=commit_conv,
+            accelerator_backend=target.backend,
             block_k=block_k,
             block_v=block_v,
+            full_v=full_v,
+            grid_v=coop_grid_v,
             num_warps=num_warps,
             **lds_only_fence_options(rec_plan.lds_only_fences),
         )
-    return output, fuse_norm
+    return output, norm_fused
 
 
 def _launch_gdn_chunked(  # noqa: PLR0913 - orchestrates 5 chunked prefill kernel stages
@@ -1002,6 +1057,7 @@ def launch_gated_delta_net(  # noqa: PLR0913 - validated gated_delta_net operand
     conv_state_pos: torch.Tensor | None = None,
     conv_dilation: int = 1,
     conv_activation: Literal["silu"] | None = "silu",
+    update_pending: bool = False,
     backend: RecurrentBackend | None = None,
 ) -> torch.Tensor:
     """Launch pure-Triton Gated DeltaNet kernels on ``query.device``."""
@@ -1028,6 +1084,7 @@ def launch_gated_delta_net(  # noqa: PLR0913 - validated gated_delta_net operand
         else None
     )
 
+    commit_conv = commit or update_pending
     # Fuse conv1d inline into gdn_recurrent_kernel when K <= 4, dilation == 1, and any
     # conv_state writeback is cross-CTA race-free (read-only verify, stateless, or ring slots
     # written by this step do not overlap the (K - 1) history slots read by peer CTAs).
@@ -1036,16 +1093,15 @@ def launch_gated_delta_net(  # noqa: PLR0913 - validated gated_delta_net operand
         and 1 <= seq_len < GDN_CHUNK_MIN_SEQ_LEN
         and conv_dilation == 1
         and conv_weight.shape[1] <= GDN_FUSED_CONV_MAX_K
-        and not has_pending
         and (
             conv_state is None
-            or not commit
+            or not commit_conv
             or conv_weight.shape[1] <= 1
             or conv_state.shape[0] == 0
             or conv_state.shape[1] >= (conv_weight.shape[1] - 1) + seq_len
         )
     )
-    if conv_weight is not None and not fuse_conv:
+    if conv_weight is not None and seq_len > 0 and not fuse_conv:
         qk_dim = h_k * d_k
         qkv = _pack_qkv_for_conv(query, key, value)
         qkv_conv = launch_causal_conv1d(
@@ -1057,7 +1113,7 @@ def launch_gated_delta_net(  # noqa: PLR0913 - validated gated_delta_net operand
             conv_state=conv_state,
             conv_state_pos=conv_state_pos,
             state_indices=state_indices,
-            commit=commit,
+            commit=commit_conv,
             backend=be,
         )
         query = qkv_conv[:, :, :qk_dim].view(batch, seq_len, h_k, d_k)
@@ -1099,6 +1155,7 @@ def launch_gated_delta_net(  # noqa: PLR0913 - validated gated_delta_net operand
             conv_state=conv_state if fuse_conv else None,
             conv_state_pos=conv_state_pos if fuse_conv else None,
             conv_activation=conv_activation,
+            update_pending=update_pending,
         )
     else:
         chunk_state = state
@@ -1154,6 +1211,21 @@ def launch_gated_delta_net(  # noqa: PLR0913 - validated gated_delta_net operand
             state_indices=chunk_state_indices,
             commit=chunk_commit,
         )
+        if update_pending and has_pending:
+            assert pending_key is not None
+            assert pending_value is not None
+            assert pending_beta is not None
+            update_gdn_pending_buffers(
+                pending_key,
+                pending_value,
+                pending_g,
+                pending_beta,
+                key,
+                value,
+                g,
+                beta,
+                seq_len,
+            )
 
     if out_norm is not None and not norm_fused and seq_len > 0:
         return _apply_out_norm_fallback(output, out_norm, output_dtype=query.dtype)

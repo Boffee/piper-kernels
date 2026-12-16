@@ -74,31 +74,38 @@ def test_gdn_rdna4_production_plans(arch: str) -> None:
     )
     assert rec_64_norm == GdnRecurrentPlan(block_v=64, num_warps=4, lds_only_fences=True)
 
-    # Single-threshold RDNA4 multi-token policy: gfx1200 switches to (32, 4) at seq_len >= 4;
-    # gfx1201 autotuned block_k <= 128 to (16, 2) with full-head RMSNorm fusion across seq_len.
-    for seq_len in (1, 2, 3):
-        s_norm = be.plan_gdn_recurrent(
-            target, GdnRecurrentInputs(block_k=128, d_v=128, has_rms_norm=True, seq_len=seq_len)
+    # Data-driven RDNA4 policy (max_seq_len=1 in tuning.json):
+    # - M=1 with D_v=128 uses full-head RMSNorm (block_v=128, warps=16).
+    # - M >= 2 (2..15) with D_v in (64, 128] uses wait-free split-V fused RMSNorm
+    #   (block_v=32, warps=4, fuse_norm_split_v=True) consistently regardless of state_contiguous.
+    for seq_len in (1, 2, 3, 4, 6, 8, 15):
+        expected_norm = (
+            GdnRecurrentPlan(block_v=128, num_warps=16, lds_only_fences=True)
+            if seq_len == 1
+            else GdnRecurrentPlan(
+                block_v=32, num_warps=4, lds_only_fences=True, fuse_norm_split_v=True
+            )
         )
-        s_plain = be.plan_gdn_recurrent(target, GdnRecurrentInputs(block_k=128, seq_len=seq_len))
-        assert s_norm == GdnRecurrentPlan(block_v=128, num_warps=16, lds_only_fences=True)
-        expected_plain = (
-            GdnRecurrentPlan(block_v=16, num_warps=2, lds_only_fences=True)
-            if arch == "gfx1201"
-            else GdnRecurrentPlan(block_v=64, num_warps=8, lds_only_fences=True)
-        )
-        assert s_plain == expected_plain
-    for seq_len in (4, 8, 15):
-        s_norm = be.plan_gdn_recurrent(
-            target, GdnRecurrentInputs(block_k=128, d_v=128, has_rms_norm=True, seq_len=seq_len)
-        )
+        for state_contiguous in (False, True):
+            s_norm = be.plan_gdn_recurrent(
+                target,
+                GdnRecurrentInputs(
+                    block_k=128,
+                    d_v=128,
+                    has_rms_norm=True,
+                    seq_len=seq_len,
+                    state_contiguous=state_contiguous,
+                ),
+            )
+            assert s_norm == expected_norm
         s_plain = be.plan_gdn_recurrent(target, GdnRecurrentInputs(block_k=128, seq_len=seq_len))
         if arch == "gfx1201":
-            assert s_norm == GdnRecurrentPlan(block_v=128, num_warps=16, lds_only_fences=True)
-            assert s_plain == GdnRecurrentPlan(block_v=16, num_warps=2, lds_only_fences=True)
+            expected_plain = GdnRecurrentPlan(block_v=16, num_warps=2, lds_only_fences=True)
+        elif seq_len <= 3:
+            expected_plain = GdnRecurrentPlan(block_v=64, num_warps=8, lds_only_fences=True)
         else:
-            assert s_norm == GdnRecurrentPlan(block_v=32, num_warps=4, lds_only_fences=True)
-            assert s_plain == GdnRecurrentPlan(block_v=32, num_warps=4, lds_only_fences=True)
+            expected_plain = GdnRecurrentPlan(block_v=32, num_warps=4, lds_only_fences=True)
+        assert s_plain == expected_plain
     for seq_len in (1, 4, 8, 15):
         s_d64 = be.plan_gdn_recurrent(
             target, GdnRecurrentInputs(block_k=64, d_v=64, has_rms_norm=True, seq_len=seq_len)
@@ -177,15 +184,18 @@ def test_gdn_nvidia_production_plans(arch: str) -> None:
         target, GdnRecurrentInputs(block_k=64, d_v=32, has_rms_norm=True)
     )
     assert nv_64_32 == GdnRecurrentPlan(block_v=32, num_warps=2, lds_only_fences=False)
+    expected_128 = (16, 2) if is_ampere_ada else (32, 4)
     nv_128 = be.plan_gdn_recurrent(
         target, GdnRecurrentInputs(block_k=128, d_v=128, has_rms_norm=True, seq_len=8)
     )
-    assert nv_128 == GdnRecurrentPlan(block_v=16, num_warps=2, lds_only_fences=False)
+    assert nv_128 == GdnRecurrentPlan(
+        block_v=expected_128[0], num_warps=expected_128[1], lds_only_fences=False
+    )
     nv_256 = be.plan_gdn_recurrent(target, GdnRecurrentInputs(block_k=256))
     assert nv_256 == GdnRecurrentPlan(block_v=16, num_warps=4, lds_only_fences=False)
 
-    # Wide-V verify/many-heads specialization applies on sm80/sm86/sm89 only.
-    expected_wide_v = 32 if is_ampere_ada else 16
+    # Wide-V (32, 2) applies on sm80/sm86/sm89; sm120/sm121 use (32, 4) across block_k=128.
+    expected_wide = (32, 2) if is_ampere_ada else (32, 4)
     s_ro = be.plan_gdn_recurrent(
         target,
         GdnRecurrentInputs(
@@ -197,7 +207,7 @@ def test_gdn_nvidia_production_plans(arch: str) -> None:
             state_contiguous=False,
         ),
     )
-    assert (s_ro.block_v, s_ro.num_warps) == (expected_wide_v, 2)
+    assert (s_ro.block_v, s_ro.num_warps) == expected_wide
     s_h48 = be.plan_gdn_recurrent(
         target,
         GdnRecurrentInputs(
@@ -209,7 +219,7 @@ def test_gdn_nvidia_production_plans(arch: str) -> None:
             state_contiguous=True,
         ),
     )
-    assert (s_h48.block_v, s_h48.num_warps) == (expected_wide_v, 2)
+    assert (s_h48.block_v, s_h48.num_warps) == expected_wide
     s_h48_strided = be.plan_gdn_recurrent(
         target,
         GdnRecurrentInputs(
@@ -221,7 +231,7 @@ def test_gdn_nvidia_production_plans(arch: str) -> None:
             state_contiguous=False,
         ),
     )
-    assert (s_h48_strided.block_v, s_h48_strided.num_warps) == (16, 2)
+    assert (s_h48_strided.block_v, s_h48_strided.num_warps) == expected_128
     s_dv32 = be.plan_gdn_recurrent(
         target,
         GdnRecurrentInputs(
@@ -233,7 +243,24 @@ def test_gdn_nvidia_production_plans(arch: str) -> None:
             state_contiguous=True,
         ),
     )
-    assert (s_dv32.block_v, s_dv32.num_warps) == (16, 2)
+    assert (s_dv32.block_v, s_dv32.num_warps) == expected_128
+    # Pending replay disables sm80..sm89 wide-V (32, 2) for 0-spill; sm120/sm121 (32, 4) is 0-spill.
+    s_pend = be.plan_gdn_recurrent(
+        target,
+        GdnRecurrentInputs(
+            block_k=128,
+            d_v=128,
+            has_rms_norm=True,
+            seq_len=6,
+            total_heads=32,
+            commit=False,
+            state_contiguous=True,
+            has_pending=True,
+        ),
+    )
+    assert s_pend == GdnRecurrentPlan(
+        block_v=expected_128[0], num_warps=expected_128[1], lds_only_fences=False
+    )
 
     # Chunked GDN prefill: sm80 uses scan_stages=2 at block_k=128; sm86/sm89/sm120/sm121 use 1.
     expected_scan_stages_128 = 2 if arch == "sm80" else 1

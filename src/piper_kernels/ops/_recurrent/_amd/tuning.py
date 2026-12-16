@@ -35,6 +35,7 @@ class AmdGdnRecurrentConfig:
     block_v: int
     num_warps: int
     prefer_full_rms_norm: bool = True
+    fuse_norm_split_v: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -71,6 +72,10 @@ def _validate_recurrent_config(cfg: AmdGdnRecurrentConfig, *, label: str) -> Non
     if not isinstance(cfg.prefer_full_rms_norm, bool):
         raise ValueError(
             f"{label}: prefer_full_rms_norm must be a bool, got {cfg.prefer_full_rms_norm!r}"
+        )
+    if not isinstance(cfg.fuse_norm_split_v, bool):
+        raise ValueError(
+            f"{label}: fuse_norm_split_v must be a bool, got {cfg.fuse_norm_split_v!r}"
         )
 
 
