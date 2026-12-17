@@ -385,9 +385,12 @@ def schedule_program_coords(
     global_query_block_offset,
     sparse_query_blocks,
     has_dense_query_suffix: gl.constexpr,
+    is_causal_mode: gl.constexpr = False,
 ):
-    """Group dense-suffix CTAs first across heads so sparse waves finish together."""
-    if has_dense_query_suffix:
+    """Map CTA indices to ``(head, local_query_block)`` for causal or suffix-first scheduling."""
+    if is_causal_mode:
+        local_query_block = gl.num_programs(0) - 1 - local_query_block
+    elif has_dense_query_suffix:
         query_blocks = gl.num_programs(0)
         sparse = gl.minimum(
             gl.maximum(sparse_query_blocks - global_query_block_offset, 0), query_blocks

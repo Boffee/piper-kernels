@@ -193,7 +193,7 @@ ATTENTION = register_stage(
                 when=Guard("D128 direct-MMA sparse attention", lambda _t, d: d == 128),
                 axes={
                     "paired_k128": (False, True),
-                    "max_registers": (None, 192),
+                    "max_registers": (None, 192, 248),
                 },
             ),
             CandidateFamily(

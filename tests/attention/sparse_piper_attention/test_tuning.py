@@ -71,10 +71,10 @@ def test_nvidia_sm12x_production_plans_match_reference_policy(arch: str) -> None
 
     assert nv_backend.BACKEND.plan_attention(
         target, contracts.AttentionInputs(64)
-    ) == contracts.AttentionPlan(block_m=64, num_warps=4, max_registers=168, paired_k128=False)
+    ) == contracts.AttentionPlan(block_m=64, num_warps=4, max_registers=None, paired_k128=False)
     assert nv_backend.BACKEND.plan_attention(
         target, contracts.AttentionInputs(128)
-    ) == contracts.AttentionPlan(block_m=64, num_warps=4, max_registers=None, paired_k128=True)
+    ) == contracts.AttentionPlan(block_m=64, num_warps=4, max_registers=248, paired_k128=True)
     assert nv_backend.BACKEND.plan_attention(
         target, contracts.AttentionInputs(256)
     ) == contracts.AttentionPlan(block_m=64, num_warps=4, max_registers=None, paired_k128=False)

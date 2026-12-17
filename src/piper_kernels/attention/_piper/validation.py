@@ -9,14 +9,20 @@ from torch.fx.experimental.symbolic_shapes import statically_known_true
 
 from piper_kernels._validation import validate_nonnegative_int
 from piper_kernels.attention._validation import (
+    normalize_window_bounds,
     validate_attention_inputs,
     validate_attention_sinks,
+)
+from piper_kernels.attention._validation import (
+    validate_lse_buffer as _validate_lse_buffer,
+)
+from piper_kernels.attention._validation import (
+    validate_nonoverlapping_strides as _validate_nonoverlapping_strides,
 )
 
 from .contracts import (
     PreparedContextOperands,
     PreparedQueryOperands,
-    WindowMode,
 )
 
 _INT64_MAX = (1 << 63) - 1
@@ -26,26 +32,6 @@ SUPPORTED_LSE_DTYPES: tuple[torch.dtype, ...] = (
     torch.float32,
     torch.float64,
 )
-
-
-def normalize_window_bounds(
-    is_causal: bool,
-    window_left: int | None,
-    window_right: int | None,
-) -> tuple[int | None, int | None, WindowMode]:
-    """Collapse ``(is_causal, window_left, window_right)`` into effective bounds and mode."""
-    eff_left = window_left
-    eff_right: int | None = 0 if is_causal else window_right
-    if eff_left is None and eff_right is None:
-        return None, None, "none"
-    right_is_zero = (
-        statically_known_true(eff_right == 0)
-        if isinstance(eff_right, torch.SymInt)
-        else eff_right == 0
-    )
-    if eff_left is None and right_is_zero:
-        return None, 0, "causal"
-    return eff_left, eff_right, "windowed"
 
 
 def validate_query_offset(offset: int, *, block_rows: int, name: str) -> None:
@@ -77,20 +63,6 @@ def resolve_query_window(
     if is_causal and global_row_offset + query_start + rows > key_length:
         raise ValueError("Piper Attention causal query window must fit the key sequence")
     return rows
-
-
-def _validate_nonoverlapping_strides(
-    tensor: torch.Tensor,
-    shape: tuple[int, ...],
-    message: str,
-) -> None:
-    """Reject overlapping strides using only host metadata."""
-    span = 1
-    for stride, size in sorted(zip(tensor.stride(), shape, strict=True)):
-        if size > 1:
-            if stride < span:
-                raise ValueError(message)
-            span = stride * (size - 1) + span
 
 
 def resolve_attention_outputs(
@@ -149,23 +121,10 @@ def validate_lse_buffer(
     *,
     shape: tuple[int, int, int],
     device: torch.device,
+    output: torch.Tensor | None = None,
 ) -> None:
     """Validate float32 strided LSE storage."""
-    if (
-        lse.layout is not torch.strided
-        or lse.shape != shape
-        or lse.dtype is not torch.float32
-        or lse.device != device
-    ):
-        raise ValueError(
-            "Piper Attention lse must match [batch, heads, rows], float32, query device, "
-            "and strided storage"
-        )
-    _validate_nonoverlapping_strides(
-        lse,
-        shape,
-        "Piper Attention lse must use nonoverlapping storage",
-    )
+    _validate_lse_buffer("Piper Attention", lse, shape=shape, device=device, output=output)
 
 
 def validate_attention_launch(
@@ -201,6 +160,7 @@ def validate_attention_launch(
             lse,
             shape=(batch, heads, rows),
             device=query.data.device,
+            output=output,
         )
     validate_attention_sinks(
         "Piper Attention",

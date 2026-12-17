@@ -4,17 +4,36 @@ from __future__ import annotations
 
 import torch
 
-from piper_kernels.attention._validation import validate_attention_sinks
+from piper_kernels.attention._validation import (
+    validate_attention_sinks,
+    validate_lse_buffer,
+    validate_nonoverlapping_strides,
+)
 
 from .contracts import (
     SUPPORTED_HEAD_DIMS,
     TILE_ROWS,
+    DenseLaunchInputs,
     PreparedContextOperands,
     PreparedQueryOperands,
     ValidatedAttentionOperands,
+    padded_sequence_length,
     value_storage_shape,
 )
 from .validation import SUPPORTED_DTYPES, validate_force_blocks, validate_sparse_query_blocks
+
+_VALID_WINDOW_MODES: frozenset[str] = frozenset({"none", "causal", "windowed"})
+_INT64_MAX = (1 << 63) - 1
+
+
+def _validate_window_bound(value: int | None, name: str) -> int:
+    if value is None:
+        return -1
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"sparse Piper {name} must be an integer or None")
+    if value < 0 or value > _INT64_MAX:
+        raise ValueError(f"sparse Piper {name} must be nonnegative")
+    return value
 
 
 def _resolve_query_block_range(
@@ -47,7 +66,7 @@ def _resolve_query_block_range(
     )
 
 
-def validate_attention_launch(
+def validate_attention_launch(  # noqa: PLR0912, PLR0915
     context: PreparedContextOperands,
     query_state: PreparedQueryOperands,
     output: torch.Tensor,
@@ -56,8 +75,15 @@ def validate_attention_launch(
     coarse_output: torch.Tensor | None,
     coarse_gate: torch.Tensor | None,
     sinks: torch.Tensor | None = None,
+    *,
+    dense: DenseLaunchInputs | None = None,
 ) -> ValidatedAttentionOperands:
-    """Validate output, epilogue, and range metadata for prepared operands."""
+    """Validate output, LSE, window, epilogue, and range metadata for prepared operands."""
+    opts = DenseLaunchInputs() if dense is None else dense
+    lse = opts.lse
+    window_mode = opts.window_mode
+    window_left = opts.window_left
+    window_right = opts.window_right
     query = query_state.data
     batch, heads, query_storage_sequence_length, head_dim = query.shape
     logical_sequence_length = context.logical_sequence_length
@@ -70,21 +96,61 @@ def validate_attention_launch(
             query_block_count,
         )
     )
-    output_sequence_length = (
-        resolved_query_block_count * TILE_ROWS
-        if has_block_lengths
-        else min(
+    if has_block_lengths:
+        output_sequence_length = resolved_query_block_count * TILE_ROWS
+    elif query_state.logical_sequence_length is not None:
+        output_sequence_length = min(
+            resolved_query_block_count * TILE_ROWS,
+            query_state.logical_sequence_length - query_block_offset * TILE_ROWS,
+        )
+    else:
+        output_sequence_length = min(
             resolved_query_block_count * TILE_ROWS,
             logical_sequence_length - global_query_block_offset * TILE_ROWS,
         )
-    )
+    if output_sequence_length < 1:
+        raise ValueError("sparse Piper query block range must contain at least one logical row")
+    output_shape = (batch, heads, output_sequence_length, head_dim)
     if (
-        output.shape != (batch, heads, output_sequence_length, head_dim)
+        output.layout is not torch.strided
+        or output.shape != output_shape
         or output.dtype not in SUPPORTED_DTYPES
         or output.device != query.device
         or output.stride(-1) != 1
     ):
         raise ValueError("sparse Piper output must match the query block range")
+    validate_nonoverlapping_strides(
+        output,
+        output_shape,
+        "sparse Piper output must use nonoverlapping storage",
+    )
+    if lse is not None:
+        validate_lse_buffer(
+            "sparse Piper",
+            lse,
+            shape=(batch, heads, output_sequence_length),
+            device=query.device,
+            output=output,
+        )
+    skip_dense_routing = (not context.per_query_routes) and context.routes_per_query == 0
+    if window_mode not in _VALID_WINDOW_MODES:
+        raise ValueError(
+            f"sparse Piper window_mode must be none/causal/windowed, got {window_mode}"
+        )
+    encoded_window_left = _validate_window_bound(window_left, "window_left")
+    encoded_window_right = _validate_window_bound(window_right, "window_right")
+    if window_mode != "none":
+        if not skip_dense_routing or has_block_lengths:
+            raise ValueError(
+                "sparse Piper causal/windowed masks require dense full-keep mode "
+                "without block_lengths"
+            )
+        if (
+            window_mode == "causal"
+            and global_query_block_offset * TILE_ROWS + output_sequence_length
+            > logical_sequence_length
+        ):
+            raise ValueError("sparse Piper causal query window must fit the key sequence")
     has_coarse_residual = coarse_output is not None or coarse_gate is not None
     if (coarse_output is None) != (coarse_gate is None):
         raise ValueError("coarse output and coarse gate must be supplied together")
@@ -122,15 +188,18 @@ def validate_attention_launch(
     resolved_coarse_gate = output if coarse_gate is None else coarse_gate
     if context.per_query_routes:
         route_counts = query_state.route_counts
-        if route_counts is None:
-            raise ValueError("per-query sparse routes require route_counts")
-        b_route, h_route, _q_route, _cap = query_state.routes.shape
+        if route_counts is None or query_state.routes is None:
+            raise ValueError("per-query sparse routes require routes and route_counts")
+        routes_operand = query_state.routes
+        head_keep_blocks_operand = None
+        route_head_offsets_operand = None
+        b_route, h_route, _q_route, _cap = routes_operand.shape
         route_strides = (
-            0 if b_route == 1 else query_state.routes.stride(0),
-            query_state.routes.stride(2),
-            query_state.routes.stride(3),
+            0 if b_route == 1 else routes_operand.stride(0),
+            routes_operand.stride(2),
+            routes_operand.stride(3),
         )
-        route_head_stride = 0 if h_route == 1 else query_state.routes.stride(1)
+        route_head_stride = 0 if h_route == 1 else routes_operand.stride(1)
         route_head_group_size = 1 if h_route in (1, heads) else heads // h_route
         route_count_strides = (
             0 if b_route == 1 else route_counts.stride(0),
@@ -140,13 +209,29 @@ def validate_attention_launch(
         block_lengths_operand = (
             route_counts if context.block_lengths is None else context.block_lengths
         )
+    elif skip_dense_routing and query_state.routes is None:
+        route_counts = None
+        routes_operand = context.key_scale
+        head_keep_blocks_operand = None
+        route_head_offsets_operand = None
+        route_strides = (0, 0, 0)
+        route_head_stride = 0
+        route_head_group_size = 1
+        route_count_strides = (0, 0, 0)
+        block_lengths_operand = (
+            context.key_scale if context.block_lengths is None else context.block_lengths
+        )
     else:
+        assert query_state.routes is not None
         assert context.head_keep_blocks is not None
         route_counts = None
+        routes_operand = query_state.routes
+        head_keep_blocks_operand = context.head_keep_blocks
+        route_head_offsets_operand = context.route_head_offsets
         route_strides = (
-            query_state.routes.stride(0),
-            query_state.routes.stride(1),
-            query_state.routes.stride(2),
+            routes_operand.stride(0),
+            routes_operand.stride(1),
+            routes_operand.stride(2),
         )
         route_head_stride = 0
         route_head_group_size = 1
@@ -167,6 +252,9 @@ def validate_attention_launch(
         logical_sequence_length=logical_sequence_length,
         sparse_key_blocks=context.sparse_key_blocks,
         sparse_query_blocks=sparse_query_blocks,
+        routes=routes_operand,
+        head_keep_blocks=head_keep_blocks_operand,
+        route_head_offsets=route_head_offsets_operand,
         route_strides=route_strides,
         route_head_stride=route_head_stride,
         route_head_group_size=route_head_group_size,
@@ -189,16 +277,22 @@ def validate_attention_launch(
             else (coarse_gate.stride(0), coarse_gate.stride(2), coarse_gate.stride(1))
         ),
         sink_stride=0 if sinks is None else sinks.stride(0),
+        lse_strides=(0, 0, 1) if lse is None else (lse.stride(0), lse.stride(1), lse.stride(2)),
         coarse_output=resolved_coarse_output,
         coarse_gate=resolved_coarse_gate,
         sinks=sinks,
+        lse=lse,
         block_lengths=block_lengths_operand,
         mask_block_lengths=has_block_lengths,
         mask_ragged_tail=mask_ragged_tail,
         has_dense_query_suffix=has_dense_query_suffix,
         apply_coarse_residual=has_coarse_residual,
         has_sink=sinks is not None,
-        skip_dense_routing=(not context.per_query_routes) and context.routes_per_query == 0,
+        store_lse=lse is not None,
+        skip_dense_routing=skip_dense_routing,
+        window_mode=window_mode,
+        window_left=encoded_window_left,
+        window_right=encoded_window_right,
     )
 
 
@@ -231,12 +325,13 @@ def _prepare_sparse_piper_context_from_quantized(  # noqa: C901, PLR0912, PLR091
         or storage_sequence_length % TILE_ROWS
     ):
         raise ValueError("quantized sparse Piper requires K64-aligned D64/D128/D256 key storage")
+    is_dense_mode = (not per_query_routes) and routes_per_query == 0 and sparse_key_blocks == 0
     if block_lengths is None:
+        min_logical = 1 if is_dense_mode else TILE_ROWS
         if (
-            logical_sequence_length < TILE_ROWS
+            logical_sequence_length < min_logical
             or logical_sequence_length > storage_sequence_length
-            or (logical_sequence_length + TILE_ROWS - 1) // TILE_ROWS * TILE_ROWS
-            != storage_sequence_length
+            or padded_sequence_length(logical_sequence_length) != storage_sequence_length
         ):
             raise ValueError("quantized sparse Piper storage must be the padded logical sequence")
     elif not 1 <= logical_sequence_length <= storage_sequence_length:
@@ -287,7 +382,10 @@ def _prepare_sparse_piper_context_from_quantized(  # noqa: C901, PLR0912, PLR091
     complete_blocks = (
         tile_count if block_lengths is not None else logical_sequence_length // TILE_ROWS
     )
-    if not 1 <= sparse_key_blocks <= complete_blocks:
+    if is_dense_mode:
+        if sparse_key_blocks != 0:
+            raise ValueError("quantized dense K64 context requires sparse_key_blocks == 0")
+    elif not 1 <= sparse_key_blocks <= complete_blocks:
         raise ValueError("quantized sparse Piper prefix must fit the complete K64 blocks")
     total_query_blocks = (
         tile_count
@@ -299,16 +397,16 @@ def _prepare_sparse_piper_context_from_quantized(  # noqa: C901, PLR0912, PLR091
         query_blocks=total_query_blocks,
         context="quantized sparse Piper",
     )
-    if per_query_routes:
+    if per_query_routes or (
+        is_dense_mode and head_keep_blocks is None and route_head_offsets is None
+    ):
         if (
             num_query_heads is None
             or num_query_heads < 1
             or heads < 1
             or num_query_heads % heads != 0
         ):
-            raise ValueError(
-                "quantized sparse Piper per-query routes require query heads divisible by KV heads"
-            )
+            raise ValueError("quantized sparse Piper requires query heads divisible by KV heads")
         resolved_query_heads = num_query_heads
     else:
         if (
@@ -355,11 +453,12 @@ def _prepare_sparse_piper_context_from_quantized(  # noqa: C901, PLR0912, PLR091
 def _prepare_sparse_piper_query_from_quantized(  # noqa: PLR0912
     query: torch.Tensor,
     query_scale: torch.Tensor,
-    routes: torch.Tensor,
+    routes: torch.Tensor | None,
     context: PreparedContextOperands,
     *,
     global_block_offset: int = 0,
     route_counts: torch.Tensor | None = None,
+    logical_sequence_length: int | None = None,
 ) -> PreparedQueryOperands:
     """Validate query-local quantized storage and locate it globally."""
     if query.ndim != 4 or query.dtype is not torch.int8:
@@ -378,15 +477,28 @@ def _prepare_sparse_piper_query_from_quantized(  # noqa: PLR0912
         raise ValueError(
             "quantized sparse Piper requires compatible K64-aligned D64/D128/D256 Q storage"
         )
+    is_dense_mode = (
+        (not context.per_query_routes)
+        and context.routes_per_query == 0
+        and context.sparse_key_blocks == 0
+    )
     query_block_count = storage_sequence_length // TILE_ROWS
     total_query_blocks = context.key.shape[2] // TILE_ROWS
     if (
         isinstance(global_block_offset, bool)
         or not isinstance(global_block_offset, int)
         or global_block_offset < 0
-        or global_block_offset + query_block_count > total_query_blocks
+        or (not is_dense_mode and global_block_offset + query_block_count > total_query_blocks)
     ):
         raise ValueError("quantized sparse Piper Q storage must fit the global sequence")
+    if logical_sequence_length is not None and (
+        isinstance(logical_sequence_length, bool)
+        or not isinstance(logical_sequence_length, int)
+        or logical_sequence_length < 1
+        or logical_sequence_length > storage_sequence_length
+        or padded_sequence_length(logical_sequence_length) != storage_sequence_length
+    ):
+        raise ValueError("quantized sparse Piper Q logical length must fit Q storage")
     if query_scale.shape != (batch, heads, storage_sequence_length):
         raise ValueError("quantized sparse Piper Q scales must contain one value per token")
     if query_scale.dtype is not torch.float32:
@@ -409,12 +521,15 @@ def _prepare_sparse_piper_query_from_quantized(  # noqa: PLR0912
             allow_per_query_routes=True,
             required=True,
         )
+        assert routes is not None
         if routes.ndim != 4 or routes.shape[3] != context.routes_per_query:
             raise ValueError(
                 "quantized sparse Piper per-query routes must match batch/head/query dimensions"
             )
+    elif is_dense_mode and routes is None:
+        pass
     else:
-        if routes.shape != (batch, query_block_count, context.routes_per_query):
+        if routes is None or routes.shape != (batch, query_block_count, context.routes_per_query):
             raise ValueError("quantized sparse Piper routes must match batch/query/packed budgets")
         if routes.dtype is not torch.uint16:
             raise ValueError("quantized sparse Piper routes must use UINT16")
@@ -428,4 +543,5 @@ def _prepare_sparse_piper_query_from_quantized(  # noqa: PLR0912
         routes=routes,
         global_block_offset=global_block_offset,
         route_counts=route_counts if context.per_query_routes else None,
+        logical_sequence_length=logical_sequence_length,
     )

@@ -14,6 +14,7 @@ from .._prepared import validate_attention_launch
 from ..contracts import (
     TILE_ROWS,
     AttentionPlan,
+    DenseLaunchInputs,
     PreparedContextOperands,
     PreparedQueryOperands,
 )
@@ -50,6 +51,7 @@ def launch_attention(
     coarse_output: torch.Tensor | None = None,
     coarse_gate: torch.Tensor | None = None,
     sinks: torch.Tensor | None = None,
+    dense: DenseLaunchInputs | None = None,
 ) -> None:
     """Validate copy alignment and launch the Unified K64/K128 NVIDIA sparse attention kernel."""
     _validate_copy_storage(
@@ -70,6 +72,7 @@ def launch_attention(
         coarse_output,
         coarse_gate,
         sinks=sinks,
+        dense=dense,
     )
     compile_options: dict[str, int] = (
         {} if plan.max_registers is None else {"maxnreg": plan.max_registers}
@@ -90,9 +93,9 @@ def launch_attention(
             launch.coarse_output,
             launch.coarse_gate,
             launch.block_lengths,
-            query_state.routes,
-            context.head_keep_blocks,
-            context.route_head_offsets,
+            launch.routes,
+            launch.head_keep_blocks,
+            launch.route_head_offsets,
             output,
             launch.query_block_offset,
             launch.global_query_block_offset,
@@ -127,6 +130,14 @@ def launch_attention(
             stride_cnt_q=launch.route_count_strides[2],
             route_head_group_size=launch.route_head_group_size,
             per_query_routes=launch.per_query_routes,
+            lse_ptr=launch.lse,
+            stride_lb=launch.lse_strides[0],
+            stride_lh=launch.lse_strides[1],
+            stride_lm=launch.lse_strides[2],
+            store_lse=launch.store_lse,
+            window_mode=launch.window_mode,
+            window_left=launch.window_left,
+            window_right=launch.window_right,
             num_warps=plan.num_warps,
             num_stages=1,
             **compile_options,

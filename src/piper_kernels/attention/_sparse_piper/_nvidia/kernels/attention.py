@@ -3,18 +3,25 @@
 Pure ``cp.async.cg`` (zero TMA, zero extra tensors) engine supporting ``head_dim`` in
 ``{64, 128, 256}`` on SM80/SM86/SM89/SM120/SM121 with zero spills and 2+ CTAs/SM:
 
-- **K/V ping-pong:** Single K + single V stage (2x each for paired-K128), overlapping
-  ``V(cur)`` async copies with QK + Softmax + probability packing and ``K(next)`` async
-  copies with Softmax + PV; ``v_smem`` is reused for ``key_center`` and ``value_mean``.
+- **2-stage double-buffered K64 (``D=64``):** Full K+V overlap with 1 barrier per K64 tile
+  (``26,640 B`` SMEM -> 3 CTAs/SM), overlapped ``key_center`` prefetch into ``v_smem``, and
+  warp-shuffle ``kcs`` loading (zero extra SMEM or barriers).
+- **K/V ping-pong (``D=256``) & Paired-K128 (``D=128``):** Overlaps ``V(cur)`` async copies
+  with QK + Softmax + probability packing and ``K(next)`` async copies with Softmax + PV;
+  ``v_smem`` is reused for ``key_center`` and single-strip ``value_mean`` (1-term BF16 for
+  BF16 output, 2-term BF16 for FP16/FP32 output).
 - **Zero new tensors:** Per-token ``value_scale_multiplier`` is prefetched via coalesced L1
   loads alongside ``K(next)`` and ``log2_v_scale(mult)`` is written into SMEM right before
   the existing K barrier (zero extra barriers, zero extra VRAM).
 - **Hybrid ``D=256`` Q:** Keeps ``D0..127`` in 16 registers and ``D128..255`` in 8 KB
   16B-XOR-swizzled SMEM (total ``50,176 B <= 50,688 B`` -> 2 CTAs/SM on both routed and
   full-keep workloads).
-- **Paired-K128 (``D=64/128``):** Processes two K64 tiles per PV rescale with in-place pair
-  frame overwrite in ``kb_tot_smem`` (``43,008 B`` SMEM at ``D=128`` -> 2 CTAs/SM), halving
-  FP32 PV rescales, ``value_mean`` ``exp2`` calls, and barrier overhead.
+- **Paired-K128 (``D=128``):** Processes two K64 tiles per PV rescale with in-place pair
+  frame overwrite in ``kb_tot_smem`` (``43,024 B`` SMEM -> 2 CTAs/SM), halving FP32 PV
+  rescales, ``value_mean`` ``exp2`` calls, and barrier overhead.
+- **Dense-mode peeling & causal balancing:** Uniform CTA interior/tail peeling runs unmasked
+  ``fused_q_scale`` QK/softmax on interior tiles, and two-phase L2-bounded causal CTA
+  scheduling eliminates tail-wave imbalance while preserving L2 residency at long sequences.
 """
 
 # Gluon device helpers use inline-PTX signatures and untyped Gluon tensor locals.
@@ -23,6 +30,8 @@ Pure ``cp.async.cg`` (zero TMA, zero extra tensors) engine supporting ``head_dim
 # pyright: reportOperatorIssue=false
 
 from __future__ import annotations
+
+import math
 
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
@@ -71,6 +80,8 @@ from piper_kernels.attention._kernels.piper._nvidia.tile_ops import (
 from piper_kernels.attention._kernels.piper.kernels import (
     advance_tile_max,
     advance_tile_max_safe,
+    compute_cta_window_tiles,
+    compute_row_window_bounds,
     fold_attention_sink_log2,
 )
 from piper_kernels.attention._kernels.sparse_piper.kernels import (
@@ -84,6 +95,7 @@ from ...kernels import ATTENTION_DO_NOT_SPECIALIZE
 
 _GL_BLOCK_N = gl.constexpr(TILE_ROWS)
 _GL_KB_BYTES = gl.constexpr(TILE_ROWS * 64)
+_GL_LN2 = gl.constexpr(math.log(2.0))
 _NVIDIA_DO_NOT_SPECIALIZE: tuple[str, ...] = (
     *ATTENTION_DO_NOT_SPECIALIZE,
     "query_storage_sequence_length",
@@ -91,143 +103,197 @@ _NVIDIA_DO_NOT_SPECIALIZE: tuple[str, ...] = (
     "output_sequence_length",
     "heads",
     "query_start",
+    "stride_lb",
+    "stride_lh",
+    "stride_lm",
+    "window_left",
+    "window_right",
 )
+
+
+@gluon.aggregate
+class _StepCfg:
+    """Compile-time specialization flags shared across tile-loop helpers."""
+
+    head_dim: gl.constexpr
+    paired_k128: gl.constexpr
+    hybrid_d256: gl.constexpr
+    is_causal_mode: gl.constexpr
+    is_window_active: gl.constexpr
+    has_left: gl.constexpr
+    peel_interior: gl.constexpr
+    boundary_mode: gl.constexpr
+    safe_softmax: gl.constexpr
+    fused_q_scale: gl.constexpr
+    skip_dense_routing: gl.constexpr
+    mask_block_lengths: gl.constexpr
+    mask_ragged_tail: gl.constexpr
+    per_query_routes: gl.constexpr
+    two_term_vmean: gl.constexpr
+
+
+@gluon.aggregate
+class _LoopCtx:
+    """Loop-invariant pointers, SMEM addresses, window bounds, Q tile, and config."""
+
+    q_scales: gl.tuple
+    q_frags: gl.tuple
+    q_ldm_addr: gl.tensor | gl.constexpr
+    key_ptr: gl.tensor
+    value_ptr: gl.tensor
+    key_scale_ptr: gl.tensor
+    key_center_ptr: gl.tensor
+    key_center_scale_ptr: gl.tensor
+    mult_ptr: gl.tensor
+    value_mean_ptr: gl.tensor
+    block_lengths_ptr: gl.tensor
+    route_base: gl.tensor
+    routed_sparse_tile_count: gl.tensor | gl.constexpr
+    selected_sparse_tile_count: gl.tensor | gl.constexpr
+    sparse_key_blocks: gl.tensor | gl.constexpr
+    stride_rr: gl.tensor | gl.constexpr
+    use_sparse_routes: gl.tensor | gl.constexpr
+    k_addr: gl.tensor
+    v_addr: gl.tensor
+    meta_base: gl.tensor
+    kb_row_addr: gl.tensor
+    k_off0: gl.tensor
+    v_off: gl.tensor
+    boundary_lo: gl.tensor | gl.constexpr
+    boundary_hi: gl.tensor | gl.constexpr
+    k_lo0: gl.tensor
+    k_hi0: gl.tensor
+    k_lo1: gl.tensor
+    k_hi1: gl.tensor
+    kv_tile_base: gl.tensor
+    first_tile: gl.tensor | gl.constexpr
+    tile_end: gl.tensor
+    sequence_tiles: gl.tensor
+    tail_hi: gl.tensor
+    tid: gl.tensor
+    tid4: gl.tensor
+    zero_i32: gl.tensor
+    zero_mask: gl.tensor
+    cfg: _StepCfg
 
 
 @gluon.jit
 def _prefetch_k_and_mult(
-    key_ptr,
-    key_scale_ptr,
-    mult_ptr,
-    kv_tile_base,
+    ctx: _LoopCtx,
     k_addr,
     meta_base,
     t0,
     t1,
-    zero_mask,
-    head_dim: gl.constexpr,
     paired_k128: gl.constexpr,
 ):
     """Issue K + ``key_scale`` ``cp.async`` and coalesced L1 ``multiplier`` prefetch."""
+    head_dim: gl.constexpr = ctx.cfg.head_dim
     tile_bytes: gl.constexpr = 64 * head_dim
-    kv_tok_base = kv_tile_base * 64
+    kv_tok_base = ctx.kv_tile_base * 64
     tid_c = tid_i32(t0)
+    cp_async_k_tile(
+        ctx.key_ptr, ctx.key_scale_ptr, kv_tok_base, k_addr, meta_base, t0, tid_c, ctx.zero_mask,
+        128, head_dim,
+    )  # fmt: skip
     if paired_k128:
         cp_async_k_tile(
-            key_ptr, key_scale_ptr, kv_tok_base, k_addr, meta_base, t0, tid_c, zero_mask, 128,
-            head_dim,
-        )  # fmt: skip
-        cp_async_k_tile(
-            key_ptr, key_scale_ptr, kv_tok_base, k_addr + tile_bytes, meta_base + 256, t1, tid_c,
-            zero_mask, 128, head_dim,
+            ctx.key_ptr, ctx.key_scale_ptr, kv_tok_base, k_addr + tile_bytes, meta_base + 256, t1,
+            tid_c, ctx.zero_mask, 128, head_dim,
         )  # fmt: skip
         t_m = gl.where(tid_c < 64, t0, t1).to(gl.int64)
         return ldg_ca_f32_if(
-            mult_ptr + (kv_tile_base + t_m) * 64 + (tid_c & 63).to(gl.int64), tid_c < 128
+            ctx.mult_ptr + (ctx.kv_tile_base + t_m) * 64 + (tid_c & 63).to(gl.int64), tid_c < 128
         )
-    cp_async_k_tile(
-        key_ptr, key_scale_ptr, kv_tok_base, k_addr, meta_base, t0, tid_c, zero_mask, 128, head_dim
-    )
     return ldg_ca_f32_if(
-        mult_ptr + kv_tok_base + t0.to(gl.int64) * 64 + (tid_c & 63).to(gl.int64), tid_c < 64
+        ctx.mult_ptr + kv_tok_base + t0.to(gl.int64) * 64 + (tid_c & 63).to(gl.int64), tid_c < 64
     )
 
 
 @gluon.jit
-def _prefetch_v_step(
-    value_ptr,
-    kv_tile_base,
-    v_addr,
-    t0,
-    t1,
-    zero_mask,
-    head_dim: gl.constexpr,
-    paired_k128: gl.constexpr,
-):
+def _store_mult_and_lg(meta_base, m_pf, tid, paired_k128: gl.constexpr):
+    """Store prefetched ``multiplier`` and ``log2_v_scale(multiplier)`` into ``meta_base``."""
+    if paired_k128:
+        sts_f32(meta_base + 1024 + tid * 4, m_pf, 0)
+        sts_f32(meta_base + 512 + tid * 4, log2_v_scale(m_pf), 0)
+    else:
+        sts_f32_if(meta_base + 512 + tid * 4, m_pf, tid < 64)
+        sts_f32_if(meta_base + 256 + tid * 4, log2_v_scale(m_pf), tid < 64)
+
+
+@gluon.jit
+def _prefetch_v_step(ctx: _LoopCtx, v_addr, t0, t1, paired_k128: gl.constexpr):
     """Issue tile-packed V ``cp.async`` for one K64 tile or one K128 pair."""
+    head_dim: gl.constexpr = ctx.cfg.head_dim
     tile_bytes: gl.constexpr = 64 * head_dim
-    kv_tok_base = kv_tile_base * 64
+    kv_tok_base = ctx.kv_tile_base * 64
     tid_c = tid_i32(t0)
-    cp_async_v_tile(value_ptr, kv_tok_base, v_addr, t0, tid_c, zero_mask, 128, head_dim)
+    cp_async_v_tile(ctx.value_ptr, kv_tok_base, v_addr, t0, tid_c, ctx.zero_mask, 128, head_dim)
     if paired_k128:
         cp_async_v_tile(
-            value_ptr, kv_tok_base, v_addr + tile_bytes, t1, tid_c, zero_mask, 128, head_dim
+            ctx.value_ptr, kv_tok_base, v_addr + tile_bytes, t1, tid_c, ctx.zero_mask, 128, head_dim
         )
 
 
 @gluon.jit
-def _load_chunk_routes(
-    route_base,
-    block_lengths_ptr,
-    tiles_addr,
-    chunk_base,
-    tile_count,
-    sequence_tiles,
-    routed_sparse_tile_count,
-    selected_sparse_tile_count,
-    sparse_key_blocks,
-    stride_rr,
-    use_sparse_routes,
-    tid,
-    skip_dense_routing: gl.constexpr,
-    mask_block_lengths: gl.constexpr,
-    per_query_routes: gl.constexpr,
-    prefetch_count: gl.constexpr,
-):
+def _load_chunk_routes(ctx: _LoopCtx, tiles_addr, chunk_base, prefetch_count: gl.constexpr):
     """Load one 16-tile chunk's routed tile IDs (plus lookahead) and optional block lengths."""
-    if not skip_dense_routing:
-        pos_c = gl.minimum(chunk_base + tid, tile_count - 1)
+    cfg = ctx.cfg
+    if not cfg.skip_dense_routing:
+        pos_c = gl.minimum(chunk_base + ctx.tid, ctx.tile_end - 1)
         t_id = tile_offset(
-            route_base, pos_c, routed_sparse_tile_count, selected_sparse_tile_count,
-            sparse_key_blocks, stride_rr, use_sparse_routes, per_query_routes,
+            ctx.route_base, pos_c, ctx.routed_sparse_tile_count, ctx.selected_sparse_tile_count,
+            ctx.sparse_key_blocks, ctx.stride_rr, ctx.use_sparse_routes, cfg.per_query_routes,
         )  # fmt: skip
-        sts_i32_if(tiles_addr + tid * 4, t_id, tid < prefetch_count)
-        if mask_block_lengths:
-            bl = gl.load(block_lengths_ptr + t_id.to(gl.int64), mask=tid < 16, other=64)
-            sts_i32_if(tiles_addr + 128 + tid * 4, bl - 1, tid < 16)
+        sts_i32_if(tiles_addr + ctx.tid * 4, t_id, ctx.tid < prefetch_count)
+        if cfg.mask_block_lengths:
+            bl = gl.load(ctx.block_lengths_ptr + t_id.to(gl.int64), mask=ctx.tid < 16, other=64)
+            sts_i32_if(tiles_addr + 128 + ctx.tid * 4, bl - 1, ctx.tid < 16)
         gl.barrier()
-    elif mask_block_lengths:
-        t_id = gl.minimum(chunk_base + tid, sequence_tiles - 1)
-        bl = gl.load(block_lengths_ptr + t_id.to(gl.int64), mask=tid < 16, other=64)
-        sts_i32_if(tiles_addr + 128 + tid * 4, bl - 1, tid < 16)
+    elif cfg.mask_block_lengths:
+        t_id = gl.minimum(chunk_base + ctx.tid, ctx.sequence_tiles - 1)
+        bl = gl.load(ctx.block_lengths_ptr + t_id.to(gl.int64), mask=ctx.tid < 16, other=64)
+        sts_i32_if(tiles_addr + 128 + ctx.tid * 4, bl - 1, ctx.tid < 16)
         gl.barrier()
 
 
 @gluon.jit
-def _resolve_tile_mask(
-    tiles_addr,
-    loc,
-    tile_id,
-    sequence_tiles,
-    tail_hi,
-    tid4,
-    zero_i32,
-    mask_block_lengths: gl.constexpr,
-    mask_ragged_tail: gl.constexpr,
-):
-    """Resolve per-tile upper key bound and boundary predicate."""
-    if mask_block_lengths:
-        return (zero_i32 + lds_i32(tiles_addr + 128 + loc * 4)) - tid4 * 2, False
-    if mask_ragged_tail:
-        return tail_hi, tile_id == (sequence_tiles - 1)
-    return zero_i32, False
+def _resolve_tile_mask(ctx: _LoopCtx, tiles_addr, loc, tile_id):
+    """Resolve per-tile key window bounds, tile key origin, and boundary predicate."""
+    cfg = ctx.cfg
+    if cfg.is_window_active:
+        tile_k = tile_id * _GL_BLOCK_N
+        is_boundary = (tile_id < ctx.boundary_lo) | (tile_id >= ctx.boundary_hi)
+        return ctx.k_lo0, ctx.k_hi0, ctx.k_lo1, ctx.k_hi1, tile_k, is_boundary
+    elif cfg.mask_block_lengths:
+        k_hi = (ctx.zero_i32 + lds_i32(tiles_addr + 128 + loc * 4)) - ctx.tid4 * 2
+        return ctx.zero_i32, k_hi, ctx.zero_i32, k_hi, ctx.zero_i32, False
+    elif cfg.mask_ragged_tail:
+        return (
+            ctx.zero_i32,
+            ctx.tail_hi,
+            ctx.zero_i32,
+            ctx.tail_hi,
+            ctx.zero_i32,
+            tile_id == (ctx.sequence_tiles - 1),
+        )
+    else:
+        return ctx.zero_i32, ctx.zero_i32, ctx.zero_i32, ctx.zero_i32, ctx.zero_i32, False
 
 
 @gluon.jit
 def _qk_scale_tile64(
-    q_frags,
-    q_ldm_addr,
-    q_scales,
+    ctx: _LoopCtx,
     k_addr,
     meta_base,
-    k_off0,
-    k_hi,
+    lo0,
+    hi0,
+    lo1,
+    hi1,
+    tile_k,
     is_boundary,
-    tid4,
-    zero_i32,
-    head_dim: gl.constexpr,
     hybrid_d256: gl.constexpr,
     boundary_mode: gl.constexpr,
+    has_left: gl.constexpr,
     safe_softmax: gl.constexpr,
     fused_q_scale: gl.constexpr,
     ks_off: gl.constexpr,
@@ -235,54 +301,51 @@ def _qk_scale_tile64(
     inter_subtile_barrier: gl.constexpr,
 ):
     """Run QK MMA + precomputed-``lg`` scaling across both 32-token subtiles of one K64 tile."""
+    head_dim: gl.constexpr = ctx.cfg.head_dim
     qks0 = qk_subtile_32tok(
-        q_frags, q_ldm_addr, k_addr, k_off0, zero_i32, 0, head_dim, hybrid_d256=hybrid_d256
-    )
+        ctx.q_frags, ctx.q_ldm_addr, k_addr, ctx.k_off0, ctx.zero_i32, 0, head_dim,
+        hybrid_d256=hybrid_d256,
+    )  # fmt: skip
     sc0, m_a0, m_a1 = scale_mask_subtile(
-        qks0, q_scales, meta_base, tid4, zero_i32, k_hi, zero_i32, k_hi, zero_i32, is_boundary, 0,
-        boundary_mode, False, safe_softmax, fused_q_scale, ks_off=ks_off, lg_off=lg_off,
+        qks0, ctx.q_scales, meta_base, ctx.tid4, lo0, hi0, lo1, hi1, tile_k, is_boundary, 0,
+        boundary_mode, has_left, safe_softmax, fused_q_scale, ks_off=ks_off, lg_off=lg_off,
         precomputed_lg=True,
     )  # fmt: skip
     if inter_subtile_barrier:
         sched_barrier()
     qks1 = qk_subtile_32tok(
-        q_frags, q_ldm_addr, k_addr, k_off0, zero_i32, 1, head_dim, hybrid_d256=hybrid_d256
-    )
+        ctx.q_frags, ctx.q_ldm_addr, k_addr, ctx.k_off0, ctx.zero_i32, 1, head_dim,
+        hybrid_d256=hybrid_d256,
+    )  # fmt: skip
     sc1, m_b0, m_b1 = scale_mask_subtile(
-        qks1, q_scales, meta_base, tid4, zero_i32, k_hi, zero_i32, k_hi, zero_i32, is_boundary, 1,
-        boundary_mode, False, safe_softmax, fused_q_scale, ks_off=ks_off, lg_off=lg_off,
+        qks1, ctx.q_scales, meta_base, ctx.tid4, lo0, hi0, lo1, hi1, tile_k, is_boundary, 1,
+        boundary_mode, has_left, safe_softmax, fused_q_scale, ks_off=ks_off, lg_off=lg_off,
         precomputed_lg=True,
     )  # fmt: skip
     return sc0, sc1, max2(m_a0, m_b0, safe_softmax), max2(m_a1, m_b1, safe_softmax)
 
 
 @gluon.jit
-def _compute_kbias_chunk16(
-    q_frags,
-    q_ldm_addr,
-    q_scales,
-    kc_ptr,
-    kcs_ptr,
-    stage_addr,
-    kb_row_addr,
-    tiles_addr,
-    kv_tile_base,
-    chunk_base,
-    sequence_tiles,
-    zero_i32,
-    head_dim: gl.constexpr,
-    skip_dense_routing: gl.constexpr,
-):
-    """Compute FP32 ``k_bias[64, 16]`` in one async stage reusing ``v_smem``."""
-    tid = tid_i32(chunk_base)
-    lane = tid & 31
-    tid4 = lane & 3
+def _shfl_idx_f32(val, src_lane):
+    """Warp indexed float32 shuffle reading ``val`` from ``src_lane``."""
+    return gl.inline_asm_elementwise(
+        asm="shfl.sync.idx.b32 $0, $1, $2, 31, 0xffffffff;",
+        constraints="=f,f,r",
+        args=[val.to(gl.float32), src_lane.to(gl.int32)],
+        dtype=gl.float32,
+        is_pure=True,
+        pack=1,
+    )
 
+
+@gluon.jit
+def _prefetch_kc_chunk16(ctx: _LoopCtx, stage_addr, tiles_addr, chunk_base):
+    """Issue 16B ``cp.async.cg`` for 16 tiles of 2-term INT8 ``key_center`` (``32*head_dim`` B)."""
+    head_dim: gl.constexpr = ctx.cfg.head_dim
+    tid = tid_i32(chunk_base)
     cpr: gl.constexpr = head_dim // 16
     iters: gl.constexpr = (32 * cpr) // 128
     half_bytes: gl.constexpr = 16 * head_dim
-    kcs_addr = stage_addr + 32 * head_dim
-
     for s in gl.static_range(iters):
         idx = s * 128 + tid
         row32 = idx // cpr
@@ -290,15 +353,14 @@ def _compute_kbias_chunk16(
         half = row32 >> 4
         r16 = row32 & 15
         term = r16 >> 3
-        t_loc = r16 & 7
-        tile_in_chunk = half * 8 + t_loc
-        if skip_dense_routing:
-            t_idx = gl.minimum(chunk_base + tile_in_chunk, sequence_tiles - 1).to(gl.int64)
+        tile_in_chunk = half * 8 + (r16 & 7)
+        if ctx.cfg.skip_dense_routing:
+            t_idx = gl.minimum(chunk_base + tile_in_chunk, ctx.sequence_tiles - 1).to(gl.int64)
         else:
             t_idx = lds_i32(tiles_addr + tile_in_chunk * 4).to(gl.int64)
         g_ptr = (
-            kc_ptr
-            + ((kv_tile_base + t_idx) * 2 + term.to(gl.int64)) * head_dim
+            ctx.key_center_ptr
+            + ((ctx.kv_tile_base + t_idx) * 2 + term.to(gl.int64)) * head_dim
             + (col16 * 16).to(gl.int64)
         )
         if head_dim == 64:
@@ -306,29 +368,35 @@ def _compute_kbias_chunk16(
         elif head_dim == 128:
             s_off = half * half_bytes + r16 * 128 + (col16 ^ (r16 & 7)) * 16
         else:
-            half_d = col16 >> 3
-            c8 = col16 & 7
-            s_off = half * half_bytes + half_d * 2048 + r16 * 128 + (c8 ^ (r16 & 7)) * 16
+            s_off = (
+                half * half_bytes + (col16 >> 3) * 2048 + r16 * 128 + ((col16 & 7) ^ (r16 & 7)) * 16
+            )
         cp_async_cg_16(stage_addr + s_off, g_ptr)
 
-    is_kcs = tid < 32
-    kcs_tloc = (tid >> 1) & 15
-    kcs_term = tid & 1
-    if skip_dense_routing:
-        kcs_t = gl.minimum(chunk_base + kcs_tloc, sequence_tiles - 1).to(gl.int64)
+
+@gluon.jit
+def _compute_kbias_mma_chunk16(ctx: _LoopCtx, stage_addr, tiles_addr, chunk_base):
+    """Compute FP32 ``k_bias[64, 16]`` from already-staged ``key_center`` using warp-shfl kcs."""
+    head_dim: gl.constexpr = ctx.cfg.head_dim
+    tid = tid_i32(chunk_base)
+    lane = tid & 31
+    tid4 = lane & 3
+    half_bytes: gl.constexpr = 16 * head_dim
+
+    kcs_tloc = (lane >> 1) & 15
+    kcs_term = lane & 1
+    if ctx.cfg.skip_dense_routing:
+        kcs_t = gl.minimum(chunk_base + kcs_tloc, ctx.sequence_tiles - 1).to(gl.int64)
     else:
         kcs_t = lds_i32(tiles_addr + kcs_tloc * 4).to(gl.int64)
-    kcs_val = ldg_ca_f32_if(kcs_ptr + (kv_tile_base + kcs_t) * 2 + kcs_term.to(gl.int64), is_kcs)
-    sts_f32_if(kcs_addr + tid * 4, kcs_val, is_kcs)
-
-    cp_async_commit()
-    cp_async_wait(0)
-    gl.barrier()
+    kcs_lane = gl.load(
+        ctx.key_center_scale_ptr + (ctx.kv_tile_base + kcs_t) * 2 + kcs_term.to(gl.int64)
+    )
 
     r_idx = lane & 7
     m_idx = lane >> 3
-    z4 = (zero_i32, zero_i32, zero_i32, zero_i32)
-    qs0, qs1 = q_scales
+    z4 = (ctx.zero_i32, ctx.zero_i32, ctx.zero_i32, ctx.zero_i32)
+    qs0, qs1 = ctx.q_scales
     n_pairs: gl.constexpr = head_dim // 64
 
     for half in gl.static_range(2):
@@ -339,8 +407,8 @@ def _compute_kbias_chunk16(
             b_off = r_idx * 64 + (((r_idx >> 1) & 3) ^ m_idx) * 16
             k0a, k0b, k0c, k0d = ldmatrix_x4_shared(h_addr + b_off, 0)
             k1a, k1b, k1c, k1d = ldmatrix_x4_shared(h_addr + b_off, 512)
-            qa0, qa1, qa2, qa3 = q_frags[0]
-            qb0, qb1, qb2, qb3 = q_frags[1]
+            qa0, qa1, qa2, qa3 = ctx.q_frags[0]
+            qb0, qb1, qb2, qb3 = ctx.q_frags[1]
             acc0 = mma_m16n8k32_s8s8(qa0, qa1, qa2, qa3, k0a, k0b, *acc0)
             acc0 = mma_m16n8k32_s8s8(qb0, qb1, qb2, qb3, k0c, k0d, *acc0)
             acc1 = mma_m16n8k32_s8s8(qa0, qa1, qa2, qa3, k1a, k1b, *acc1)
@@ -349,11 +417,11 @@ def _compute_kbias_chunk16(
             b_off0 = r_idx * 128 + (r_idx ^ m_idx) * 16
             for p in gl.static_range(n_pairs):
                 if head_dim == 256 and p >= 2:
-                    qa0, qa1, qa2, qa3 = ldmatrix_x4_shared(q_ldm_addr, (2 * (p - 2)) * 512)
-                    qb0, qb1, qb2, qb3 = ldmatrix_x4_shared(q_ldm_addr, (2 * (p - 2) + 1) * 512)
+                    qa0, qa1, qa2, qa3 = ldmatrix_x4_shared(ctx.q_ldm_addr, (2 * (p - 2)) * 512)
+                    qb0, qb1, qb2, qb3 = ldmatrix_x4_shared(ctx.q_ldm_addr, (2 * (p - 2) + 1) * 512)
                 else:
-                    qa0, qa1, qa2, qa3 = q_frags[2 * p]
-                    qb0, qb1, qb2, qb3 = q_frags[2 * p + 1]
+                    qa0, qa1, qa2, qa3 = ctx.q_frags[2 * p]
+                    qb0, qb1, qb2, qb3 = ctx.q_frags[2 * p + 1]
                 b_addr = (
                     h_addr + (2048 if p >= 2 else 0) + (b_off0 if ((p & 1) == 0) else (b_off0 ^ 64))
                 )
@@ -364,20 +432,47 @@ def _compute_kbias_chunk16(
                 acc1 = mma_m16n8k32_s8s8(qa0, qa1, qa2, qa3, k1a, k1b, *acc1)
                 acc1 = mma_m16n8k32_s8s8(qb0, qb1, qb2, qb3, k1c, k1d, *acc1)
 
-        s_base = kcs_addr + half * 64 + tid4 * 16
-        se0, se1 = lds_v2_f32(s_base, 0)
-        so0, so1 = lds_v2_f32(s_base, 8)
+        base_l = half * 16 + tid4 * 4
+        se0 = _shfl_idx_f32(kcs_lane, base_l + 0)
+        se1 = _shfl_idx_f32(kcs_lane, base_l + 1)
+        so0 = _shfl_idx_f32(kcs_lane, base_l + 2)
+        so1 = _shfl_idx_f32(kcs_lane, base_l + 3)
         kb0_e = gl.fma(acc0[0].to(gl.float32), se0, acc1[0].to(gl.float32) * se1) * qs0
         kb0_o = gl.fma(acc0[1].to(gl.float32), so0, acc1[1].to(gl.float32) * so1) * qs0
         kb1_e = gl.fma(acc0[2].to(gl.float32), se0, acc1[2].to(gl.float32) * se1) * qs1
         kb1_o = gl.fma(acc0[3].to(gl.float32), so0, acc1[3].to(gl.float32) * so1) * qs1
 
         col_off = (half * 8 + tid4 * 2) * 4
-        sts_f32(kb_row_addr + col_off, kb0_e, 0)
-        sts_f32(kb_row_addr + col_off, kb0_o, 4)
-        sts_f32(kb_row_addr + col_off, kb1_e, 512)
-        sts_f32(kb_row_addr + col_off, kb1_o, 516)
+        sts_f32(ctx.kb_row_addr + col_off, kb0_e, 0)
+        sts_f32(ctx.kb_row_addr + col_off, kb0_o, 4)
+        sts_f32(ctx.kb_row_addr + col_off, kb1_e, 512)
+        sts_f32(ctx.kb_row_addr + col_off, kb1_o, 516)
     gl.barrier()
+
+
+@gluon.jit
+def _load_chunk_kbias(
+    ctx: _LoopCtx,
+    stage_base,
+    tiles_addr,
+    pos,
+    wait_before_mma,
+    prefetch_count: gl.constexpr,
+):
+    """Load chunk routes and compute ``k_bias[64, 16]`` (overlapped in dense mode)."""
+    kc_off: gl.constexpr = 32 * ctx.cfg.head_dim
+    _load_chunk_routes(ctx, tiles_addr, pos, prefetch_count)
+    if ctx.cfg.skip_dense_routing:
+        if wait_before_mma:
+            cp_async_wait(0)
+            gl.barrier()
+        _compute_kbias_mma_chunk16(ctx, stage_base + kc_off, tiles_addr, pos)
+    else:
+        _prefetch_kc_chunk16(ctx, stage_base, tiles_addr, pos)
+        cp_async_commit()
+        cp_async_wait(0)
+        gl.barrier()
+        _compute_kbias_mma_chunk16(ctx, stage_base, tiles_addr, pos)
 
 
 @gluon.jit
@@ -406,146 +501,141 @@ def _vmean_pair_weights(
 
 
 @gluon.jit
+def _pack_bf16_lo(x, y):
+    """Pack the FP32-minus-BF16 rounding residual of ``(x, y)`` into a BF16x2 register."""
+    return pack_2f32(
+        x - x.to(gl.bfloat16).to(gl.float32), y - y.to(gl.bfloat16).to(gl.float32), True
+    )
+
+
+@gluon.jit
+def _vmean_mma_n8(a_hi, a_lo, b0, b1, c0, c1, c2, c3, two_term_vmean: gl.constexpr):
+    """Accumulate one ``m16n8k16`` BF16 ``value_mean`` tile (optional 2-term residual pass)."""
+    res = mma_m16n8k16_bf16(a_hi[0], a_hi[1], a_hi[2], a_hi[3], b0, b1, c0, c1, c2, c3)
+    if two_term_vmean:
+        res = mma_m16n8k16_bf16(a_lo[0], a_lo[1], a_lo[2], a_lo[3], b0, b1, *res)
+    return res
+
+
+@gluon.jit
 def _flush_vmean_chunk16(
-    accs,
-    kb_row_addr,
-    stage_addr,
-    tiles_addr,
-    vm_ptr,
-    kv_tile_base,
-    chunk_base,
-    chunk_len,
-    sequence_tiles,
-    run_max0,
-    run_max1,
-    run_bias0,
-    run_bias1,
-    zero_mask,
-    head_dim: gl.constexpr,
-    skip_dense_routing: gl.constexpr,
-    paired_k128: gl.constexpr,
+    ctx: _LoopCtx, accs, stage_addr, tiles_addr, chunk_base, chunk_len, has_next, sm_state
 ):
     """Fold up to 16 tiles of BF16 ``value_mean`` into FP32 accumulators via ``m16n8k16``."""
+    cfg = ctx.cfg
+    head_dim: gl.constexpr = cfg.head_dim
     tid = tid_i32(chunk_base)
     lane = tid & 31
     tid4 = lane & 3
 
-    strip_d: gl.constexpr = 64 if head_dim == 64 else 128
-    n_strips: gl.constexpr = head_dim // strip_d
-    chunks_per_strip: gl.constexpr = (16 * strip_d) // 8
-    copy_iters: gl.constexpr = chunks_per_strip // 128
-    cpr: gl.constexpr = strip_d // 8
+    copy_iters: gl.constexpr = ((16 * head_dim) // 8) // 128
+    cpr: gl.constexpr = head_dim // 8
+    kc_off: gl.constexpr = 32 * head_dim
 
     r_idx = lane & 7
     m_idx = lane >> 3
     row_k = r_idx + ((m_idx & 1) * 8)
     col_g = m_idx >> 1
 
-    kb_r = kb_row_addr + tid4 * 8
-    pf_r = kb_row_addr + tid4 * 4
-    tot_r = kb_row_addr + _GL_KB_BYTES + tid4 * 8
-    frame0 = run_max0 + run_bias0
-    frame1 = run_max1 + run_bias1
+    kb_r = ctx.kb_row_addr + tid4 * 8
+    pf_r = ctx.kb_row_addr + tid4 * 4
+    tot_r = ctx.kb_row_addr + _GL_KB_BYTES + tid4 * 8
+    frame0 = sm_state[0] + sm_state[2]
+    frame1 = sm_state[1] + sm_state[3]
     c_e0 = tid4 * 2
     c_o0 = c_e0 + 1
     c_e1 = c_e0 + 8
     c_o1 = c_e0 + 9
 
-    new_accs = ()
-    for st in gl.static_range(n_strips):
-        for s in gl.static_range(copy_iters):
-            idx = s * 128 + tid
-            r16 = idx // cpr
-            c16 = idx % cpr
-            if skip_dense_routing:
-                t_idx = gl.minimum(chunk_base + r16, sequence_tiles - 1).to(gl.int64)
-            else:
-                t_idx = lds_i32(tiles_addr + r16 * 4).to(gl.int64)
-            g_p = vm_ptr + (kv_tile_base + t_idx) * head_dim + (st * strip_d + c16 * 8)
-            slab = c16 >> 3
-            c8 = c16 & 7
-            s_off = slab * 2048 + r16 * 128 + (c8 ^ (r16 & 7)) * 16
-            cp_async_cg_16(stage_addr + s_off, g_p)
-        cp_async_commit()
-
-        # Overlap exp2 weight rebasing & 2-term BF16 packing with value_mean cp.async.
-        if paired_k128:
-            w0_a0, w0_a1 = _vmean_pair_weights(pf_r, tot_r, 0, 0, c_e0, c_o0, chunk_len, frame0)
-            w1_a0, w1_a1 = _vmean_pair_weights(pf_r, tot_r, 512, 512, c_e0, c_o0, chunk_len, frame1)
-            w0_b0, w0_b1 = _vmean_pair_weights(pf_r, tot_r, 16, 32, c_e1, c_o1, chunk_len, frame0)
-            w1_b0, w1_b1 = _vmean_pair_weights(pf_r, tot_r, 528, 544, c_e1, c_o1, chunk_len, frame1)
+    for s in gl.static_range(copy_iters):
+        idx = s * 128 + tid
+        r16 = idx // cpr
+        c16 = idx % cpr
+        if cfg.skip_dense_routing:
+            t_idx = gl.minimum(chunk_base + r16, ctx.sequence_tiles - 1).to(gl.int64)
         else:
-            w0_a0 = _vmean_weight(kb_r, tot_r, 0, c_e0, chunk_len, frame0)
-            w0_a1 = _vmean_weight(kb_r, tot_r, 4, c_o0, chunk_len, frame0)
-            w1_a0 = _vmean_weight(kb_r, tot_r, 512, c_e0, chunk_len, frame1)
-            w1_a1 = _vmean_weight(kb_r, tot_r, 516, c_o0, chunk_len, frame1)
-            w0_b0 = _vmean_weight(kb_r, tot_r, 32, c_e1, chunk_len, frame0)
-            w0_b1 = _vmean_weight(kb_r, tot_r, 36, c_o1, chunk_len, frame0)
-            w1_b0 = _vmean_weight(kb_r, tot_r, 544, c_e1, chunk_len, frame1)
-            w1_b1 = _vmean_weight(kb_r, tot_r, 548, c_o1, chunk_len, frame1)
-        a0 = pack_2f32(w0_a0, w0_a1, True)
-        a1 = pack_2f32(w1_a0, w1_a1, True)
-        a2 = pack_2f32(w0_b0, w0_b1, True)
-        a3 = pack_2f32(w1_b0, w1_b1, True)
-        # Two-term BF16 weight split keeps value_mean restoration within ~1.5e-5 (16-bit mantissa)
-        # so FP16/FP32 constant values restore without 7-bit BF16 weight rounding (~2^-8).
-        a0_lo = pack_2f32(
-            w0_a0 - w0_a0.to(gl.bfloat16).to(gl.float32),
-            w0_a1 - w0_a1.to(gl.bfloat16).to(gl.float32),
-            True,
-        )
-        a1_lo = pack_2f32(
-            w1_a0 - w1_a0.to(gl.bfloat16).to(gl.float32),
-            w1_a1 - w1_a1.to(gl.bfloat16).to(gl.float32),
-            True,
-        )
-        a2_lo = pack_2f32(
-            w0_b0 - w0_b0.to(gl.bfloat16).to(gl.float32),
-            w0_b1 - w0_b1.to(gl.bfloat16).to(gl.float32),
-            True,
-        )
-        a3_lo = pack_2f32(
-            w1_b0 - w1_b0.to(gl.bfloat16).to(gl.float32),
-            w1_b1 - w1_b1.to(gl.bfloat16).to(gl.float32),
-            True,
-        )
+            t_idx = lds_i32(tiles_addr + r16 * 4).to(gl.int64)
+        g_p = ctx.value_mean_ptr + (ctx.kv_tile_base + t_idx) * head_dim + c16 * 8
+        s_off = (c16 >> 3) * 2048 + r16 * 128 + ((c16 & 7) ^ (r16 & 7)) * 16
+        cp_async_cg_16(stage_addr + s_off, g_p)
+        if head_dim == 256 and s == 1:
+            sched_barrier()
+    # In dense mode, overlap next chunk's key_center cp.async into the disjoint upper half of
+    # v_smem (32*head_dim..64*head_dim) so loc==0 needs zero wait or extra barrier.
+    if cfg.skip_dense_routing:
+        sched_barrier()
+        if has_next:
+            _prefetch_kc_chunk16(ctx, stage_addr + kc_off, tiles_addr, chunk_base + 16)
+    cp_async_commit()
 
-        cp_async_wait(0)
-        gl.barrier()
+    # Overlap exp2 weight rebasing & BF16 packing with value_mean cp.async.
+    if cfg.paired_k128:
+        w0_a0, w0_a1 = _vmean_pair_weights(pf_r, tot_r, 0, 0, c_e0, c_o0, chunk_len, frame0)
+        w1_a0, w1_a1 = _vmean_pair_weights(pf_r, tot_r, 512, 512, c_e0, c_o0, chunk_len, frame1)
+        w0_b0, w0_b1 = _vmean_pair_weights(pf_r, tot_r, 16, 32, c_e1, c_o1, chunk_len, frame0)
+        w1_b0, w1_b1 = _vmean_pair_weights(pf_r, tot_r, 528, 544, c_e1, c_o1, chunk_len, frame1)
+    else:
+        w0_a0 = _vmean_weight(kb_r, tot_r, 0, c_e0, chunk_len, frame0)
+        w0_a1 = _vmean_weight(kb_r, tot_r, 4, c_o0, chunk_len, frame0)
+        w1_a0 = _vmean_weight(kb_r, tot_r, 512, c_e0, chunk_len, frame1)
+        w1_a1 = _vmean_weight(kb_r, tot_r, 516, c_o0, chunk_len, frame1)
+        w0_b0 = _vmean_weight(kb_r, tot_r, 32, c_e1, chunk_len, frame0)
+        w0_b1 = _vmean_weight(kb_r, tot_r, 36, c_o1, chunk_len, frame0)
+        w1_b0 = _vmean_weight(kb_r, tot_r, 544, c_e1, chunk_len, frame1)
+        w1_b1 = _vmean_weight(kb_r, tot_r, 548, c_o1, chunk_len, frame1)
+    a_hi = (
+        pack_2f32(w0_a0, w0_a1, True),
+        pack_2f32(w1_a0, w1_a1, True),
+        pack_2f32(w0_b0, w0_b1, True),
+        pack_2f32(w1_b0, w1_b1, True),
+    )
+    # Two-term BF16 weight split keeps value_mean restoration within ~1.5e-5 (16-bit mantissa)
+    # for FP16/FP32 outputs; BF16 outputs already round to 7-bit mantissa so 1-term suffices.
+    if cfg.two_term_vmean:
+        a_lo = (
+            _pack_bf16_lo(w0_a0, w0_a1),
+            _pack_bf16_lo(w1_a0, w1_a1),
+            _pack_bf16_lo(w0_b0, w0_b1),
+            _pack_bf16_lo(w1_b0, w1_b1),
+        )
+    else:
+        a_lo = a_hi
 
-        rd_addr = stage_addr
-        for lkp in gl.static_range(strip_d // 32):
-            acc_kp = accs[st * (strip_d // 32) + lkp]
-            slab_off = (lkp // 2) * 2048
-            c_base_in_slab = (lkp & 1) * 4
-            c0 = c_base_in_slab + col_g
-            c1 = c_base_in_slab + 2 + col_g
-            b0a, b1a, b0b, b1b = ldmatrix_x4_trans_shared(
-                rd_addr + slab_off + row_k * 128 + (c0 ^ (row_k & 7)) * 16
-            )
-            r0 = mma_m16n8k16_bf16(
-                a0, a1, a2, a3, b0a, b1a, acc_kp[0], acc_kp[1], acc_kp[2], acc_kp[3]
-            )
-            r0 = mma_m16n8k16_bf16(a0_lo, a1_lo, a2_lo, a3_lo, b0a, b1a, *r0)
-            r1 = mma_m16n8k16_bf16(
-                a0, a1, a2, a3, b0b, b1b, acc_kp[4], acc_kp[5], acc_kp[6], acc_kp[7]
-            )
-            r1 = mma_m16n8k16_bf16(a0_lo, a1_lo, a2_lo, a3_lo, b0b, b1b, *r1)
-            b0c, b1c, b0d, b1d = ldmatrix_x4_trans_shared(
-                rd_addr + slab_off + row_k * 128 + (c1 ^ (row_k & 7)) * 16
-            )
-            r2 = mma_m16n8k16_bf16(
-                a0, a1, a2, a3, b0c, b1c, acc_kp[8], acc_kp[9], acc_kp[10], acc_kp[11]
-            )
-            r2 = mma_m16n8k16_bf16(a0_lo, a1_lo, a2_lo, a3_lo, b0c, b1c, *r2)
-            r3 = mma_m16n8k16_bf16(
-                a0, a1, a2, a3, b0d, b1d, acc_kp[12], acc_kp[13], acc_kp[14], acc_kp[15]
-            )
-            r3 = mma_m16n8k16_bf16(a0_lo, a1_lo, a2_lo, a3_lo, b0d, b1d, *r3)
-            upd = r0 + r1 + r2 + r3
-            new_accs += (upd,)
-            if head_dim == 256:
-                rd_addr = chain_pv_addr(rd_addr, upd, zero_mask)
+    cp_async_wait(0)
+    gl.barrier()
+
+    new_accs = ()
+    rd_addr = stage_addr
+    for lkp in gl.static_range(head_dim // 32):
+        acc_kp = accs[lkp]
+        slab_off = (lkp // 2) * 2048
+        c_base_in_slab = (lkp & 1) * 4
+        c0 = c_base_in_slab + col_g
+        c1 = c_base_in_slab + 2 + col_g
+        b0a, b1a, b0b, b1b = ldmatrix_x4_trans_shared(
+            rd_addr + slab_off + row_k * 128 + (c0 ^ (row_k & 7)) * 16
+        )
+        r0 = _vmean_mma_n8(
+            a_hi, a_lo, b0a, b1a, acc_kp[0], acc_kp[1], acc_kp[2], acc_kp[3], cfg.two_term_vmean
+        )
+        r1 = _vmean_mma_n8(
+            a_hi, a_lo, b0b, b1b, acc_kp[4], acc_kp[5], acc_kp[6], acc_kp[7], cfg.two_term_vmean
+        )
+        b0c, b1c, b0d, b1d = ldmatrix_x4_trans_shared(
+            rd_addr + slab_off + row_k * 128 + (c1 ^ (row_k & 7)) * 16
+        )
+        r2 = _vmean_mma_n8(
+            a_hi, a_lo, b0c, b1c, acc_kp[8], acc_kp[9], acc_kp[10], acc_kp[11], cfg.two_term_vmean
+        )
+        r3 = _vmean_mma_n8(
+            a_hi, a_lo, b0d, b1d, acc_kp[12], acc_kp[13], acc_kp[14], acc_kp[15], cfg.two_term_vmean
+        )
+        upd = r0 + r1 + r2 + r3
+        new_accs += (upd,)
+        if head_dim == 256:
+            rd_addr = chain_pv_addr(rd_addr, upd, ctx.zero_mask)
+            sched_barrier()
+    if not cfg.skip_dense_routing:
         gl.barrier()
     return new_accs
 
@@ -638,14 +728,17 @@ def _paired_softmax_pack(
         sc0a, q_scales, neg_m0_t0, neg_m1_t0, has_b0_t0, has_b1_t0, meta_base, tid4, sel_p,
         quad_src, 0, safe_softmax, fused_q_scale, mult_off=1024,
     )  # fmt: skip
+    sched_barrier()
     p0_b0, p0_b1, p0_b2, p0_b3, t0_0b, t1_0b = pack_subtile_32tok(
         sc0b, q_scales, neg_m0_t0, neg_m1_t0, has_b0_t0, has_b1_t0, meta_base, tid4, sel_p,
         quad_src, 1, safe_softmax, fused_q_scale, mult_off=1024,
     )  # fmt: skip
+    sched_barrier()
     p1_a0, p1_a1, p1_a2, p1_a3, t0_1a, t1_1a = pack_subtile_32tok(
         sc1a, q_scales, neg_m0_t1, neg_m1_t1, has_b0_t1, has_b1_t1, meta_base, tid4, sel_p,
         quad_src, 0, safe_softmax, fused_q_scale, mult_off=1280,
     )  # fmt: skip
+    sched_barrier()
     p1_b0, p1_b1, p1_b2, p1_b3, t0_1b, t1_1b = pack_subtile_32tok(
         sc1b, q_scales, neg_m0_t1, neg_m1_t1, has_b0_t1, has_b1_t1, meta_base, tid4, sel_p,
         quad_src, 1, safe_softmax, fused_q_scale, mult_off=1280,
@@ -746,235 +839,513 @@ def _single_softmax_pack(
     rsum1 = tile_tot1 * cw1 if safe_softmax else (tot1 * cw1)
     denom0 = gl.fma(denom0, ow0, rsum0)
     denom1 = gl.fma(denom1, ow1, rsum1)
-
     p_frags = (pa0, pa1, pa2, pa3, pb0, pb1, pb2, pb3)
     next_sm = (run_max0, run_max1, run_bias0, run_bias1, denom0, denom1)
     return next_sm, (ow0, ow1, cw0, cw1), p_frags
 
 
 @gluon.jit
-def _run_kv_pingpong_loop(
-    q_state,
-    kv_ptrs,
-    route_state,
-    smem_addrs,
-    kv_tile_base,
-    tile_count,
-    sequence_tiles,
-    tail_hi,
-    tid,
-    tid4,
-    zero_i32,
-    zero_mask,
+def _step_qk_prefetch_softmax(
+    ctx: _LoopCtx,
+    tiles_addr,
+    step,
+    pos,
+    loc,
+    t0_cur,
+    t1_cur,
+    has_next,
+    m_pf,
     sm_state,
-    accs,
-    head_dim: gl.constexpr,
-    paired_k128: gl.constexpr,
-    hybrid_d256: gl.constexpr,
-    boundary_mode: gl.constexpr,
-    safe_softmax: gl.constexpr,
-    fused_q_scale: gl.constexpr,
-    skip_dense_routing: gl.constexpr,
-    mask_block_lengths: gl.constexpr,
-    mask_ragged_tail: gl.constexpr,
-    per_query_routes: gl.constexpr,
+    step_boundary_mode: gl.constexpr,
+    step_has_left: gl.constexpr,
+    step_safe_softmax: gl.constexpr,
+    step_fused_q_scale: gl.constexpr,
+    step_full_pair: gl.constexpr,
 ):
-    """Run unified single-K64 / paired-K128 K/V ping-pong loop over all selected tiles."""
-    q_scales, q_frags, q_ldm_addr = q_state
-    (
-        key_ptr,
-        value_ptr,
-        key_scale_ptr,
-        key_center_ptr,
-        key_center_scale_ptr,
-        value_scale_multiplier_ptr,
-        value_mean_ptr,
-        block_lengths_ptr,
-    ) = kv_ptrs
-    (
-        route_base,
-        routed_sparse_tile_count,
-        selected_sparse_tile_count,
-        sparse_key_blocks,
-        stride_rr,
-        use_sparse_routes,
-    ) = route_state
-    k_addr, v_addr, meta_base, kb_row_addr, k_off0, v_off = smem_addrs
+    """Run QK+scale, K(next) prefetch, and online softmax+pack without merging FP32 scores."""
+    cfg = ctx.cfg
+    head_dim: gl.constexpr = cfg.head_dim
+    paired_k128: gl.constexpr = cfg.paired_k128
     tile_bytes: gl.constexpr = 64 * head_dim
     step_tiles: gl.constexpr = 2 if paired_k128 else 1
-    tiles_addr = meta_base + (1536 if paired_k128 else 768)
+    z = ctx.zero_i32
+    if step_boundary_mode == "none":
+        lo0_0, hi0_0, lo1_0, hi1_0, tk_0, is_b0 = z, z, z, z, z, False
+    else:
+        lo0_0, hi0_0, lo1_0, hi1_0, tk_0, is_b0 = _resolve_tile_mask(ctx, tiles_addr, loc, t0_cur)
+    sc0a, sc0b, m0_t0, m1_t0 = _qk_scale_tile64(
+        ctx, ctx.k_addr, ctx.meta_base, lo0_0, hi0_0, lo1_0, hi1_0, tk_0, is_b0, cfg.hybrid_d256,
+        step_boundary_mode, step_has_left, step_safe_softmax, step_fused_q_scale, 0,
+        512 if paired_k128 else 256, (not paired_k128) or (head_dim == 64),
+    )  # fmt: skip
+    if paired_k128:
+        if head_dim == 64:
+            sched_barrier()
+        if step_boundary_mode == "none":
+            lo0_1, hi0_1, lo1_1, hi1_1, tk_1, is_b1 = z, z, z, z, z, False
+        else:
+            lo0_1, hi0_1, lo1_1, hi1_1, tk_1, is_b1 = _resolve_tile_mask(
+                ctx, tiles_addr, loc + 1, t1_cur
+            )
+        sc1a, sc1b, m0_t1, m1_t1 = _qk_scale_tile64(
+            ctx, ctx.k_addr + tile_bytes, ctx.meta_base, lo0_1, hi0_1, lo1_1, hi1_1, tk_1, is_b1,
+            False, step_boundary_mode, step_has_left, step_safe_softmax, step_fused_q_scale,
+            256, 768, head_dim == 64,
+        )  # fmt: skip
+    else:
+        sc1a, sc1b, m0_t1, m1_t1 = sc0a, sc0b, m0_t0, m1_t0
 
-    if skip_dense_routing:
-        t0_init = zero_mask
-        t1_init = gl.minimum(zero_mask + 1, tile_count - 1) if paired_k128 else zero_mask
+    gl.barrier()
+    if has_next:
+        t0_nxt = (
+            (pos + step_tiles)
+            if cfg.skip_dense_routing
+            else lds_i32(tiles_addr + (loc + step_tiles) * 4)
+        )
+        t1_nxt = (
+            (
+                gl.minimum(pos + 3, ctx.tile_end - 1)
+                if cfg.skip_dense_routing
+                else lds_i32(tiles_addr + (loc + 3) * 4)
+            )
+            if paired_k128
+            else t0_nxt
+        )
+        m_pf = _prefetch_k_and_mult(ctx, ctx.k_addr, ctx.meta_base, t0_nxt, t1_nxt, paired_k128)
+    cp_async_commit()
+
+    if paired_k128:
+        has_second = True if step_full_pair else ((pos + 1) < ctx.tile_end)
+        sm_state, weights, p0_frags, p1_frags = _paired_softmax_pack(
+            sc0a, sc0b, sc1a, sc1b, m0_t0, m1_t0, m0_t1, m1_t1, ctx.q_scales, ctx.meta_base,
+            ctx.kb_row_addr, loc, step, has_second, ctx.tid4, sm_state, step_safe_softmax,
+            step_fused_q_scale,
+        )  # fmt: skip
+    else:
+        sm_state, weights, p0_frags = _single_softmax_pack(
+            sc0a, sc0b, m0_t0, m1_t0, ctx.q_scales, ctx.meta_base, ctx.kb_row_addr, loc, ctx.tid4,
+            sm_state, step_safe_softmax, step_fused_q_scale,
+        )  # fmt: skip
+        p1_frags = p0_frags
+        sched_barrier()
+    return m_pf, sm_state, weights, p0_frags, p1_frags
+
+
+@gluon.jit
+def _run_one_pingpong_step(
+    ctx: _LoopCtx,
+    step,
+    step_count,
+    m_pf,
+    sm_state,
+    accs,
+    peel_mode: gl.constexpr,
+    has_next_mode: gl.constexpr,
+):
+    """Execute one K64 or paired-K128 ping-pong step (K wait -> V prefetch -> QK/Softmax -> PV)."""
+    cfg = ctx.cfg
+    head_dim: gl.constexpr = cfg.head_dim
+    paired_k128: gl.constexpr = cfg.paired_k128
+    tile_bytes: gl.constexpr = 64 * head_dim
+    step_tiles: gl.constexpr = 2 if paired_k128 else 1
+    tiles_addr = ctx.meta_base + (1536 if paired_k128 else 768)
+
+    rel_pos = step * step_tiles
+    pos = ctx.first_tile + rel_pos
+    loc = rel_pos & 15
+    _store_mult_and_lg(ctx.meta_base, m_pf, ctx.tid, paired_k128)
+    if loc == 0:
+        _load_chunk_kbias(ctx, ctx.v_addr, tiles_addr, pos, step == 0, 16 + step_tiles)
+    else:
+        cp_async_wait(0)
+        gl.barrier()
+
+    t0_cur = pos if cfg.skip_dense_routing else lds_i32(tiles_addr + loc * 4)
+    t1_cur = (
+        (
+            (pos + 1 if has_next_mode == "always" else gl.minimum(pos + 1, ctx.tile_end - 1))
+            if cfg.skip_dense_routing
+            else lds_i32(tiles_addr + (loc + 1) * 4)
+        )
+        if paired_k128
+        else t0_cur
+    )
+    _prefetch_v_step(ctx, ctx.v_addr, t0_cur, t1_cur, paired_k128)
+    cp_async_commit()
+
+    has_next = (
+        True
+        if has_next_mode == "always"
+        else (False if has_next_mode == "never" else ((step + 1) < step_count))
+    )
+    if peel_mode == "interior":
+        m_pf, sm_state, weights, p0_frags, p1_frags = _step_qk_prefetch_softmax(
+            ctx, tiles_addr, step, pos, loc, t0_cur, t1_cur, has_next, m_pf, sm_state, "none",
+            False, False, True, True,
+        )  # fmt: skip
+    elif peel_mode == "dynamic":
+        is_interior = (pos >= ctx.boundary_lo) & (
+            (pos + (1 if paired_k128 else 0)) < ctx.boundary_hi
+        )
+        if is_interior:
+            m_pf, sm_state, weights, p0_frags, p1_frags = _step_qk_prefetch_softmax(
+                ctx, tiles_addr, step, pos, loc, t0_cur, t1_cur, has_next, m_pf, sm_state, "none",
+                False, False, True, True,
+            )  # fmt: skip
+        else:
+            m_pf, sm_state, weights, p0_frags, p1_frags = _step_qk_prefetch_softmax(
+                ctx, tiles_addr, step, pos, loc, t0_cur, t1_cur, has_next, m_pf, sm_state,
+                cfg.boundary_mode, cfg.has_left, cfg.safe_softmax, cfg.fused_q_scale, False,
+            )  # fmt: skip
+    else:
+        m_pf, sm_state, weights, p0_frags, p1_frags = _step_qk_prefetch_softmax(
+            ctx, tiles_addr, step, pos, loc, t0_cur, t1_cur, has_next, m_pf, sm_state,
+            cfg.boundary_mode, cfg.has_left, cfg.safe_softmax, cfg.fused_q_scale,
+            has_next_mode == "always",
+        )  # fmt: skip
+    ow0, ow1, cw0, cw1 = weights
+
+    cp_async_wait(1)
+    gl.barrier()
+
+    softmax_done = sm_state[4].to(gl.int32, bitcast=True) ^ sm_state[5].to(gl.int32, bitcast=True)
+    chain_all: gl.constexpr = head_dim == 256
+    chain_mid: gl.constexpr = head_dim == 128
+    pv_addr = (
+        ((ctx.v_addr + ctx.v_off) ^ (softmax_done & ctx.zero_mask))
+        if (chain_all or chain_mid)
+        else (ctx.v_addr + ctx.v_off)
+    )
+    n_kp: gl.constexpr = head_dim // 32
+    new_accs = ()
+    for kp in gl.static_range(n_kp):
+        if paired_k128:
+            acc_kp = pv_kpair_paired_k128(
+                accs[kp], p0_frags, p1_frags, pv_addr, pv_addr + tile_bytes, ow0, ow1, cw0, cw1,
+                ctx.zero_i32, kp, skip_mul=True,
+            )  # fmt: skip
+        else:
+            acc_kp = pv_kpair_32ch(
+                accs[kp], p0_frags, pv_addr, ow0, ow1, cw0, cw1, ctx.zero_i32, kp, skip_mul=True
+            )
+        new_accs += (acc_kp,)
+        if (chain_all and (kp + 1 < n_kp)) or (chain_mid and (kp == 1)):
+            pv_addr = chain_pv_addr(pv_addr, acc_kp, ctx.zero_mask)
+    accs = new_accs
+
+    flush_now = (
+        True
+        if has_next_mode == "never"
+        else (
+            (loc == (16 - step_tiles))
+            if has_next_mode == "always"
+            else ((loc == (16 - step_tiles)) | (~has_next))
+        )
+    )
+    if flush_now:
+        gl.barrier()
+        chunk_base = pos - loc
+        chunk_len = gl.minimum(loc + 2, ctx.tile_end - chunk_base) if paired_k128 else (loc + 1)
+        accs = _flush_vmean_chunk16(
+            ctx, accs, ctx.v_addr, tiles_addr, chunk_base, chunk_len, has_next, sm_state
+        )
+    return m_pf, sm_state, accs
+
+
+@gluon.jit
+def _db_qk_softmax(
+    ctx: _LoopCtx,
+    tiles_addr,
+    cur_k,
+    cur_meta,
+    loc,
+    t_cur,
+    sm_state,
+    step_boundary_mode: gl.constexpr,
+    step_has_left: gl.constexpr,
+    step_safe_softmax: gl.constexpr,
+    step_fused_q_scale: gl.constexpr,
+):
+    """Run single-K64 QK + softmax + pack for one 2-stage double-buffered step."""
+    z = ctx.zero_i32
+    if step_boundary_mode == "none":
+        lo0, hi0, lo1, hi1, tk, is_b = z, z, z, z, z, False
+    else:
+        lo0, hi0, lo1, hi1, tk, is_b = _resolve_tile_mask(ctx, tiles_addr, loc, t_cur)
+    sc0, sc1, m0, m1 = _qk_scale_tile64(
+        ctx, cur_k, cur_meta, lo0, hi0, lo1, hi1, tk, is_b, False, step_boundary_mode,
+        step_has_left, step_safe_softmax, step_fused_q_scale, 0, 256, True,
+    )  # fmt: skip
+    return _single_softmax_pack(
+        sc0, sc1, m0, m1, ctx.q_scales, cur_meta, ctx.kb_row_addr, loc, ctx.tid4, sm_state,
+        step_safe_softmax, step_fused_q_scale,
+    )  # fmt: skip
+
+
+@gluon.jit
+def _run_one_doublebuf_step(
+    ctx: _LoopCtx,
+    step,
+    step_count,
+    sm_state,
+    accs,
+    peel_mode: gl.constexpr,
+    has_next_mode: gl.constexpr,
+):
+    """Execute one 1-barrier 2-stage double-buffered K64 step (full K+V overlap)."""
+    cfg = ctx.cfg
+    head_dim: gl.constexpr = cfg.head_dim
+    tile_bytes: gl.constexpr = 64 * head_dim
+    meta_slot_bytes: gl.constexpr = 768
+    tiles_addr = ctx.meta_base + 1536
+
+    pos = ctx.first_tile + step
+    loc = step & 15
+    cur_slot = step & 1
+    nxt_slot = cur_slot ^ 1
+    has_next = (
+        True
+        if has_next_mode == "always"
+        else (False if has_next_mode == "never" else ((step + 1) < step_count))
+    )
+
+    if (loc == 0) & (step > 0):
+        _load_chunk_kbias(ctx, ctx.v_addr + tile_bytes, tiles_addr, pos, False, 17)
+
+    nxt_meta = ctx.meta_base + nxt_slot * meta_slot_bytes
+    m_pf = gl.zeros((), gl.float32)
+    if has_next:
+        t_nxt = (pos + 1) if cfg.skip_dense_routing else lds_i32(tiles_addr + (loc + 1) * 4)
+        m_pf = _prefetch_k_and_mult(
+            ctx, ctx.k_addr + nxt_slot * tile_bytes, nxt_meta, t_nxt, t_nxt, False
+        )
+        _prefetch_v_step(ctx, ctx.v_addr + nxt_slot * tile_bytes, t_nxt, t_nxt, False)
+        cp_async_commit()
+
+    cur_k = ctx.k_addr + cur_slot * tile_bytes
+    cur_v = ctx.v_addr + cur_slot * tile_bytes
+    cur_meta = ctx.meta_base + cur_slot * meta_slot_bytes
+    t_cur = pos if cfg.skip_dense_routing else lds_i32(tiles_addr + loc * 4)
+
+    if peel_mode == "interior":
+        sm_state, weights, p_frags = _db_qk_softmax(
+            ctx, tiles_addr, cur_k, cur_meta, loc, t_cur, sm_state, "none", False, False, True
+        )
+    elif peel_mode == "dynamic":
+        if (pos >= ctx.boundary_lo) & (pos < ctx.boundary_hi):
+            sm_state, weights, p_frags = _db_qk_softmax(
+                ctx, tiles_addr, cur_k, cur_meta, loc, t_cur, sm_state, "none", False, False, True
+            )
+        else:
+            sm_state, weights, p_frags = _db_qk_softmax(
+                ctx, tiles_addr, cur_k, cur_meta, loc, t_cur, sm_state, cfg.boundary_mode,
+                cfg.has_left, cfg.safe_softmax, cfg.fused_q_scale,
+            )  # fmt: skip
+    else:
+        sm_state, weights, p_frags = _db_qk_softmax(
+            ctx, tiles_addr, cur_k, cur_meta, loc, t_cur, sm_state, cfg.boundary_mode, cfg.has_left,
+            cfg.safe_softmax, cfg.fused_q_scale,
+        )  # fmt: skip
+    ow0, ow1, cw0, cw1 = weights
+    sched_barrier()
+
+    pv_addr = cur_v + ctx.v_off
+    new_accs = ()
+    for kp in gl.static_range(head_dim // 32):
+        acc_kp = pv_kpair_32ch(
+            accs[kp], p_frags, pv_addr, ow0, ow1, cw0, cw1, ctx.zero_i32, kp, skip_mul=True
+        )
+        new_accs += (acc_kp,)
+    accs = new_accs
+
+    if has_next:
+        _store_mult_and_lg(nxt_meta, m_pf, ctx.tid, False)
+        cp_async_wait(0)
+    gl.barrier()
+
+    flush_now = (
+        True
+        if has_next_mode == "never"
+        else ((loc == 15) if has_next_mode == "always" else ((loc == 15) | (~has_next)))
+    )
+    if flush_now:
+        accs = _flush_vmean_chunk16(
+            ctx, accs, ctx.v_addr + tile_bytes, tiles_addr, pos - loc, loc + 1, has_next, sm_state
+        )
+    return sm_state, accs
+
+
+@gluon.jit
+def _run_kv_doublebuf_loop(ctx: _LoopCtx, sm_state, accs):
+    """Run 1-barrier 2-stage double-buffered K64 loop (3 CTAs/SM for D=64, full K+V overlap)."""
+    cfg = ctx.cfg
+    tile_bytes: gl.constexpr = 64 * cfg.head_dim
+    kc_off: gl.constexpr = 32 * cfg.head_dim
+    tiles_addr = ctx.meta_base + 1536
+    step_count = ctx.tile_end - ctx.first_tile
+
+    _load_chunk_routes(ctx, tiles_addr, ctx.first_tile, 17)
+    t0_init = ctx.first_tile if cfg.skip_dense_routing else lds_i32(tiles_addr)
+    m_init = _prefetch_k_and_mult(ctx, ctx.k_addr, ctx.meta_base, t0_init, t0_init, False)
+    _prefetch_v_step(ctx, ctx.v_addr, t0_init, t0_init, False)
+    _prefetch_kc_chunk16(ctx, ctx.v_addr + tile_bytes + kc_off, tiles_addr, ctx.first_tile)
+    cp_async_commit()
+    _store_mult_and_lg(ctx.meta_base, m_init, ctx.tid, False)
+    cp_async_wait(0)
+    gl.barrier()
+    _compute_kbias_mma_chunk16(ctx, ctx.v_addr + tile_bytes + kc_off, tiles_addr, ctx.first_tile)
+
+    peel_tail_step: gl.constexpr = (cfg.peel_interior and cfg.is_causal_mode) or (
+        cfg.skip_dense_routing
+        and (not cfg.is_window_active)
+        and (not cfg.mask_block_lengths)
+        and (not cfg.mask_ragged_tail)
+    )
+    if peel_tail_step:
+        main_peel: gl.constexpr = "interior" if cfg.is_causal_mode else "none"
+        for step in range(step_count - 1):
+            sm_state, accs = _run_one_doublebuf_step(
+                ctx, step, step_count, sm_state, accs, main_peel, "always"
+            )
+        sm_state, accs = _run_one_doublebuf_step(
+            ctx, step_count - 1, step_count, sm_state, accs, "none", "never"
+        )
+    else:
+        loop_peel: gl.constexpr = "dynamic" if cfg.peel_interior else "none"
+        for step in range(step_count):
+            sm_state, accs = _run_one_doublebuf_step(
+                ctx, step, step_count, sm_state, accs, loop_peel, "dynamic"
+            )
+    return sm_state, accs
+
+
+@gluon.jit
+def _run_kv_pingpong_loop(ctx: _LoopCtx, sm_state, accs):
+    """Run unified single-K64 / paired-K128 K/V ping-pong loop over all selected tiles."""
+    cfg = ctx.cfg
+    paired_k128: gl.constexpr = cfg.paired_k128
+    tiles_addr = ctx.meta_base + (1536 if paired_k128 else 768)
+    active_tiles = ctx.tile_end - ctx.first_tile
+
+    if cfg.skip_dense_routing:
+        t0_init = ctx.first_tile
+        t1_init = (
+            gl.minimum(ctx.first_tile + 1, ctx.tile_end - 1) if paired_k128 else ctx.first_tile
+        )
     else:
         t0_init = tile_offset(
-            route_base, zero_mask, routed_sparse_tile_count, selected_sparse_tile_count,
-            sparse_key_blocks, stride_rr, use_sparse_routes, per_query_routes,
+            ctx.route_base, ctx.zero_mask, ctx.routed_sparse_tile_count,
+            ctx.selected_sparse_tile_count, ctx.sparse_key_blocks, ctx.stride_rr,
+            ctx.use_sparse_routes, cfg.per_query_routes,
         )  # fmt: skip
         t1_init = (
             tile_offset(
-                route_base,
-                gl.minimum(zero_mask + 1, tile_count - 1),
-                routed_sparse_tile_count,
-                selected_sparse_tile_count,
-                sparse_key_blocks,
-                stride_rr,
-                use_sparse_routes,
-                per_query_routes,
+                ctx.route_base,
+                gl.minimum(ctx.zero_mask + 1, ctx.tile_end - 1),
+                ctx.routed_sparse_tile_count,
+                ctx.selected_sparse_tile_count,
+                ctx.sparse_key_blocks,
+                ctx.stride_rr,
+                ctx.use_sparse_routes,
+                cfg.per_query_routes,
             )
             if paired_k128
             else t0_init
         )
-    m_pf = _prefetch_k_and_mult(
-        key_ptr, key_scale_ptr, value_scale_multiplier_ptr, kv_tile_base, k_addr, meta_base,
-        t0_init, t1_init, zero_mask, head_dim, paired_k128,
-    )  # fmt: skip
+    kc_off: gl.constexpr = 32 * cfg.head_dim
+    m_pf = _prefetch_k_and_mult(ctx, ctx.k_addr, ctx.meta_base, t0_init, t1_init, paired_k128)
+    if cfg.skip_dense_routing:
+        _prefetch_kc_chunk16(ctx, ctx.v_addr + kc_off, tiles_addr, ctx.first_tile)
     cp_async_commit()
 
-    step_count = (tile_count + 1) // 2 if paired_k128 else tile_count
-    for step in range(step_count):
-        pos = step * step_tiles
-        loc = pos & 15
-        if loc == 0:
-            _load_chunk_routes(
-                route_base, block_lengths_ptr, tiles_addr, pos, tile_count, sequence_tiles,
-                routed_sparse_tile_count, selected_sparse_tile_count, sparse_key_blocks, stride_rr,
-                use_sparse_routes, tid, skip_dense_routing, mask_block_lengths, per_query_routes,
-                16 + step_tiles,
-            )  # fmt: skip
-            _compute_kbias_chunk16(
-                q_frags, q_ldm_addr, q_scales, key_center_ptr, key_center_scale_ptr, v_addr,
-                kb_row_addr, tiles_addr, kv_tile_base, pos, sequence_tiles, zero_i32, head_dim,
-                skip_dense_routing,
-            )  # fmt: skip
-
-        # Store mult + precomputed log2_v_scale(mult) before the existing K barrier.
-        if paired_k128:
-            sts_f32(meta_base + 1024 + tid * 4, m_pf, 0)
-            sts_f32(meta_base + 512 + tid * 4, log2_v_scale(m_pf), 0)
-        else:
-            sts_f32_if(meta_base + 512 + tid * 4, m_pf, tid < 64)
-            sts_f32_if(meta_base + 256 + tid * 4, log2_v_scale(m_pf), tid < 64)
-        cp_async_wait(0)
-        gl.barrier()
-
-        t0_cur = pos if skip_dense_routing else lds_i32(tiles_addr + loc * 4)
-        t1_cur = (
-            (
-                gl.minimum(pos + 1, tile_count - 1)
-                if skip_dense_routing
-                else lds_i32(tiles_addr + (loc + 1) * 4)
+    step_count = (active_tiles + 1) // 2 if paired_k128 else active_tiles
+    # Skip duplicating the D=256 step body (hybrid_d256 sits near the 255-reg ceiling on sm80;
+    # loop_peel="dynamic" still runs the unmasked fused_q_scale interior fast path on D=256).
+    peel_tail_step: gl.constexpr = (not cfg.hybrid_d256) and (
+        (cfg.peel_interior and cfg.is_causal_mode)
+        or (
+            (not paired_k128)
+            and cfg.skip_dense_routing
+            and (not cfg.is_window_active)
+            and (not cfg.mask_block_lengths)
+            and (not cfg.mask_ragged_tail)
+        )
+    )
+    if peel_tail_step:
+        # Causal and unmasked dense single-K64 modes have (step_count - 1) full interior steps
+        # followed by 1 tail step (has_next=False); peeling removes branches from the inner loop.
+        main_peel: gl.constexpr = "interior" if cfg.is_causal_mode else "none"
+        for step in range(step_count - 1):
+            m_pf, sm_state, accs = _run_one_pingpong_step(
+                ctx, step, step_count, m_pf, sm_state, accs, main_peel, "always"
             )
-            if paired_k128
-            else t0_cur
+        m_pf, sm_state, accs = _run_one_pingpong_step(
+            ctx, step_count - 1, step_count, m_pf, sm_state, accs, "none", "never"
         )
-        _prefetch_v_step(
-            value_ptr, kv_tile_base, v_addr, t0_cur, t1_cur, zero_mask, head_dim, paired_k128
-        )
-        cp_async_commit()
-
-        k_hi_0, is_b0 = _resolve_tile_mask(
-            tiles_addr, loc, t0_cur, sequence_tiles, tail_hi, tid4, zero_i32, mask_block_lengths,
-            mask_ragged_tail,
-        )  # fmt: skip
-        sc0a, sc0b, m0_t0, m1_t0 = _qk_scale_tile64(
-            q_frags, q_ldm_addr, q_scales, k_addr, meta_base, k_off0, k_hi_0, is_b0, tid4, zero_i32,
-            head_dim, hybrid_d256, boundary_mode, safe_softmax, fused_q_scale, 0,
-            512 if paired_k128 else 256, not paired_k128,
-        )  # fmt: skip
-        if paired_k128:
-            k_hi_1, is_b1 = _resolve_tile_mask(
-                tiles_addr, loc + 1, t1_cur, sequence_tiles, tail_hi, tid4, zero_i32,
-                mask_block_lengths, mask_ragged_tail,
-            )  # fmt: skip
-            sc1a, sc1b, m0_t1, m1_t1 = _qk_scale_tile64(
-                q_frags, q_ldm_addr, q_scales, k_addr + tile_bytes, meta_base, k_off0, k_hi_1,
-                is_b1, tid4, zero_i32, head_dim, False, boundary_mode, safe_softmax, fused_q_scale,
-                256, 768, False,
-            )  # fmt: skip
-        else:
-            sc1a, sc1b, m0_t1, m1_t1 = sc0a, sc0b, m0_t0, m1_t0
-
-        gl.barrier()
-        has_next = (step + 1) < step_count
-        if has_next:
-            t0_nxt = (
-                (pos + step_tiles)
-                if skip_dense_routing
-                else lds_i32(tiles_addr + (loc + step_tiles) * 4)
+    else:
+        loop_peel: gl.constexpr = "dynamic" if cfg.peel_interior else "none"
+        for step in range(step_count):
+            m_pf, sm_state, accs = _run_one_pingpong_step(
+                ctx, step, step_count, m_pf, sm_state, accs, loop_peel, "dynamic"
             )
-            t1_nxt = (
-                (
-                    gl.minimum(pos + 3, tile_count - 1)
-                    if skip_dense_routing
-                    else lds_i32(tiles_addr + (loc + 3) * 4)
-                )
-                if paired_k128
-                else t0_nxt
-            )
-            m_pf = _prefetch_k_and_mult(
-                key_ptr, key_scale_ptr, value_scale_multiplier_ptr, kv_tile_base, k_addr, meta_base,
-                t0_nxt, t1_nxt, zero_mask, head_dim, paired_k128,
-            )  # fmt: skip
-        cp_async_commit()
-
-        if paired_k128:
-            sm_state, weights, p0_frags, p1_frags = _paired_softmax_pack(
-                sc0a, sc0b, sc1a, sc1b, m0_t0, m1_t0, m0_t1, m1_t1, q_scales, meta_base,
-                kb_row_addr, loc, step, (pos + 1) < tile_count, tid4, sm_state,
-                safe_softmax, fused_q_scale,
-            )  # fmt: skip
-        else:
-            sm_state, weights, p0_frags = _single_softmax_pack(
-                sc0a, sc0b, m0_t0, m1_t0, q_scales, meta_base, kb_row_addr, loc, tid4, sm_state,
-                safe_softmax, fused_q_scale,
-            )  # fmt: skip
-            p1_frags = p0_frags
-            sched_barrier()
-        ow0, ow1, cw0, cw1 = weights
-
-        cp_async_wait(1)
-        gl.barrier()
-
-        softmax_done = sm_state[4].to(gl.int32, bitcast=True) ^ sm_state[5].to(
-            gl.int32, bitcast=True
-        )
-        chain_all: gl.constexpr = head_dim == 256
-        chain_mid: gl.constexpr = head_dim == 128
-        pv_addr = (
-            ((v_addr + v_off) ^ (softmax_done & zero_mask))
-            if (chain_all or chain_mid)
-            else (v_addr + v_off)
-        )
-        n_kp: gl.constexpr = head_dim // 32
-        new_accs = ()
-        for kp in gl.static_range(n_kp):
-            if paired_k128:
-                acc_kp = pv_kpair_paired_k128(
-                    accs[kp], p0_frags, p1_frags, pv_addr, pv_addr + tile_bytes, ow0, ow1, cw0, cw1,
-                    zero_i32, kp, skip_mul=True,
-                )  # fmt: skip
-            else:
-                acc_kp = pv_kpair_32ch(
-                    accs[kp], p0_frags, pv_addr, ow0, ow1, cw0, cw1, zero_i32, kp, skip_mul=True
-                )
-            new_accs += (acc_kp,)
-            if (chain_all and (kp + 1 < n_kp)) or (chain_mid and (kp == 1)):
-                pv_addr = chain_pv_addr(pv_addr, acc_kp, zero_mask)
-        accs = new_accs
-        gl.barrier()
-
-        if (loc == (16 - step_tiles)) | (~has_next):
-            chunk_base = pos - loc
-            chunk_len = gl.minimum(loc + 2, tile_count - chunk_base) if paired_k128 else (loc + 1)
-            accs = _flush_vmean_chunk16(
-                accs, kb_row_addr, v_addr, tiles_addr, value_mean_ptr, kv_tile_base, chunk_base,
-                chunk_len, sequence_tiles, sm_state[0], sm_state[1], sm_state[2], sm_state[3],
-                zero_mask, head_dim, skip_dense_routing, paired_k128,
-            )  # fmt: skip
-
     return sm_state, accs
+
+
+@gluon.jit
+def _schedule_nvidia_coords(
+    pid0,
+    pid1,
+    pid2,
+    heads,
+    global_query_block_offset,
+    sparse_query_blocks,
+    head_dim: gl.constexpr,
+    query_heads_per_kv_head: gl.constexpr,
+    has_dense_query_suffix: gl.constexpr,
+    is_causal_mode: gl.constexpr,
+):
+    """Map CTA indices to ``(batch, head, local_query_block)`` with two-phase causal balancing."""
+    if is_causal_mode:
+        num_q = gl.num_programs(0)
+        bh_total = gl.num_programs(2) * heads
+        # Phase 1 runs head-major (q = num_q-1 .. tail_q) for 1-head-at-a-time L2 residency;
+        # Phase 2 runs q-major across all heads (q = tail_q-1 .. 0) within a ~64 MB KV budget
+        # to fill behind the last head's long CTAs and eliminate causal tail-wave imbalance.
+        kv_budget_tiles: gl.constexpr = (
+            (64 * 1024 * 1024) // (128 * head_dim)
+        ) * query_heads_per_kv_head
+        l2_tail_q = gl.maximum(1, kv_budget_tiles // bh_total)
+        tail_q = gl.where(
+            num_q <= 128,
+            gl.minimum(num_q, l2_tail_q),
+            gl.minimum(gl.maximum(1, num_q // 5), l2_tail_q),
+        )
+        body_q = num_q - tail_q
+        body_ctas = bh_total * body_q
+        linear = (pid2 * heads + pid1) * num_q + pid0
+        in_body = linear < body_ctas
+        safe_body_q = gl.maximum(body_q, 1)
+        body_bh = linear // safe_body_q
+        body_q_blk = num_q - 1 - (linear - body_bh * safe_body_q)
+        tail_lin = linear - body_ctas
+        tail_q_rev = tail_lin // bh_total
+        tail_bh = tail_lin - tail_q_rev * bh_total
+        tail_q_blk = tail_q - 1 - tail_q_rev
+        bh = gl.where(in_body, body_bh, tail_bh)
+        local_query_block = gl.where(in_body, body_q_blk, tail_q_blk)
+        batch = bh // heads
+        head = bh - batch * heads
+        return batch, head, local_query_block
+    head, local_query_block = schedule_program_coords(
+        pid1,
+        pid0,
+        heads,
+        global_query_block_offset,
+        sparse_query_blocks,
+        has_dense_query_suffix,
+        is_causal_mode=False,
+    )
+    return pid2, head, local_query_block
 
 
 @gluon.jit
@@ -983,6 +1354,7 @@ def _store_sparse_epilogue(
     coarse_output_ptr,
     coarse_gate_ptr,
     sinks_ptr,
+    lse_ptr,
     accs,
     sm_state,
     query_block_offset,
@@ -1001,14 +1373,20 @@ def _store_sparse_epilogue(
     stride_gh,
     stride_gn,
     stride_s,
+    stride_lb,
+    stride_lh,
+    stride_lm,
     head_dim: gl.constexpr,
+    query_heads_per_kv_head: gl.constexpr,
     aligned_output: gl.constexpr,
+    is_causal_mode: gl.constexpr,
     has_dense_query_suffix: gl.constexpr,
     apply_coarse_residual: gl.constexpr,
     has_sink: gl.constexpr,
+    store_lse: gl.constexpr,
     safe_empty: gl.constexpr,
 ):
-    """Normalize accumulators, fold optional sinks and coarse residual, and store output."""
+    """Normalize accumulators, fold optional sinks/LSE/coarse residual, and store output."""
     out_dtype: gl.constexpr = output_ptr.dtype.element_ty
     is_fp32: gl.constexpr = out_dtype == gl.float32
     is_bf16: gl.constexpr = out_dtype == gl.bfloat16
@@ -1020,22 +1398,27 @@ def _store_sparse_epilogue(
     lane = tid_e & 31
     gid = lane >> 2
     tid4 = lane & 3
-    head, local_query_block = schedule_program_coords(
+    pid0_e = ctaid_i32(0)
+    ep_zero = gl.where(pid0_e < 0, 1, 0)
+    batch, head, local_query_block = _schedule_nvidia_coords(
+        pid0_e,
         ctaid_i32(1),
-        ctaid_i32(0),
-        heads,
-        global_query_block_offset,
-        sparse_query_blocks,
+        ctaid_i32(2),
+        heads ^ ep_zero,
+        global_query_block_offset ^ ep_zero,
+        sparse_query_blocks ^ ep_zero,
+        head_dim,
+        query_heads_per_kv_head,
         has_dense_query_suffix,
+        is_causal_mode,
     )
-    batch = ctaid_i32(2)
 
     row0 = (local_query_block * _GL_BLOCK_N + m_warp * 16 + gid).to(gl.int64)
     row1 = row0 + 8
     row0_ok = row0 < output_sequence_length
     row1_ok = row1 < output_sequence_length
 
-    if safe_empty or has_sink:
+    if safe_empty or has_sink or store_lse:
         has0 = run_max0 != -float("inf")
         has1 = run_max1 != -float("inf")
         safe_d0 = gl.where(has0 & (denom0 != 0.0), denom0, 1.0)
@@ -1046,12 +1429,23 @@ def _store_sparse_epilogue(
             lse_kv0 = (run_max0 + run_bias0) + gl.log2(safe_d0)
             lse_kv1 = (run_max1 + run_bias1) + gl.log2(safe_d1)
             sink_ln = gl.load(sinks_ptr + head.to(gl.int64) * stride_s).to(gl.float32)
-            os0, _ = fold_attention_sink_log2(lse_kv0, has0, sink_ln)
-            os1, _ = fold_attention_sink_log2(lse_kv1, has1, sink_ln)
+            os0, lse0 = fold_attention_sink_log2(lse_kv0, has0, sink_ln)
+            os1, lse1 = fold_attention_sink_log2(lse_kv1, has1, sink_ln)
             sc0, sc1 = os0 * inv_d0, os1 * inv_d1
         else:
             sc0 = gl.where(has0, inv_d0, 0.0)
             sc1 = gl.where(has1, inv_d1, 0.0)
+            lse0 = gl.where(
+                has0, ((run_max0 + run_bias0) + gl.log2(safe_d0)) * _GL_LN2, -float("inf")
+            )
+            lse1 = gl.where(
+                has1, ((run_max1 + run_bias1) + gl.log2(safe_d1)) * _GL_LN2, -float("inf")
+            )
+        if store_lse:
+            lse_bh = lse_ptr + batch.to(gl.int64) * stride_lb + head.to(gl.int64) * stride_lh
+            is_rep = tid4 == 0
+            stg_if(lse_bh + row0 * stride_lm, lse0, is_rep & row0_ok, True)
+            stg_if(lse_bh + row1 * stride_lm, lse1, is_rep & row1_ok, True)
     else:
         sc0 = 1.0 / (gl.maximum(denom0, 1e-30) * 255.0)
         sc1 = 1.0 / (gl.maximum(denom1, 1e-30) * 255.0)
@@ -1183,30 +1577,66 @@ def sparse_piper_attention_nvidia_kernel(
     stride_cnt_q=0,
     route_head_group_size: gl.constexpr = 1,
     per_query_routes: gl.constexpr = False,
+    lse_ptr=None,
+    stride_lb=0,
+    stride_lh=0,
+    stride_lm=1,
+    store_lse: gl.constexpr = False,
+    window_mode: gl.constexpr = "none",
+    window_left=-1,
+    window_right=-1,
 ):
-    """Run Unified K64/K128 Sparse Piper Attention on NVIDIA SM80+ via direct MMA + ``cp.async``."""
+    """Run Unified K64/K128 Sparse/Dense Piper Attention on NVIDIA SM80+ via direct MMA."""
     gl.static_assert(
         head_dim == 64 or head_dim == 128 or head_dim == 256  # noqa: PLR1714
     )
     gl.static_assert((not paired_k128) or head_dim != 256)
-    tile_bytes: gl.constexpr = 64 * head_dim
-    kv_slots: gl.constexpr = 2 if paired_k128 else 1
-    hybrid_d256: gl.constexpr = head_dim == 256
-    boundary_mode: gl.constexpr = (
-        "always" if mask_block_lengths else ("dynamic" if mask_ragged_tail else "none")
+    gl.static_assert(
+        window_mode == "none" or window_mode == "causal" or window_mode == "windowed"  # noqa: PLR1714
     )
-    safe_softmax: gl.constexpr = mask_block_lengths or mask_ragged_tail or per_query_routes
+    gl.static_assert((window_mode == "none") or skip_dense_routing)
+    gl.static_assert((window_mode == "none") or (not mask_block_lengths))
+    is_causal_mode: gl.constexpr = window_mode == "causal"
+    is_windowed_mode: gl.constexpr = window_mode == "windowed"
+    is_window_active: gl.constexpr = is_causal_mode or is_windowed_mode
+    has_left: gl.constexpr = is_windowed_mode
+    double_buf_k64: gl.constexpr = (not paired_k128) and (head_dim == 64)
+    tile_bytes: gl.constexpr = 64 * head_dim
+    kv_slots: gl.constexpr = 2 if (paired_k128 or double_buf_k64) else 1
+    hybrid_d256: gl.constexpr = head_dim == 256
+    peel_interior: gl.constexpr = (
+        skip_dense_routing
+        and (not mask_block_lengths)
+        and (not per_query_routes)
+        and (is_window_active or (store_lse and mask_ragged_tail))
+    )
+    boundary_mode: gl.constexpr = (
+        "always"
+        if mask_block_lengths
+        else ("dynamic" if (mask_ragged_tail or is_window_active) else "none")
+    )
+    safe_softmax: gl.constexpr = (
+        mask_block_lengths
+        or per_query_routes
+        or is_windowed_mode
+        or (mask_ragged_tail and not is_causal_mode)
+    )
+    safe_empty: gl.constexpr = per_query_routes or store_lse or is_windowed_mode
+    two_term_vmean: gl.constexpr = output_ptr.dtype.element_ty != gl.bfloat16
     fused_q_scale: gl.constexpr = (boundary_mode == "none") and (not safe_softmax)
 
-    head, local_query_block = schedule_program_coords(
-        gl.program_id(1),
+    batch, head, local_query_block = _schedule_nvidia_coords(
         gl.program_id(0),
+        gl.program_id(1),
+        gl.program_id(2),
         heads,
         global_query_block_offset,
         sparse_query_blocks,
+        head_dim,
+        query_heads_per_kv_head,
         has_dense_query_suffix,
+        is_causal_mode,
     )
-    batch = gl.program_id(2)
     query_block = query_block_offset + local_query_block
     global_query_block = global_query_block_offset + local_query_block
     batch_head = (batch * heads + head).to(gl.int64)
@@ -1242,7 +1672,7 @@ def sparse_piper_attention_nvidia_kernel(
         )
     )
 
-    tile_count = selected_sparse_tile_count + (sequence_tiles - sparse_key_blocks)
+    raw_tile_end = selected_sparse_tile_count + (sequence_tiles - sparse_key_blocks)
 
     layout: gl.constexpr = gl.BlockedLayout([1], [32], [4], [0])
     tid = gl.arange(0, 128, layout).to(gl.int32)
@@ -1255,15 +1685,37 @@ def sparse_piper_attention_nvidia_kernel(
     neg_inf = gl.full([128], -float("inf"), gl.float32, layout)
     zero_mask = gl.where(sequence_tiles < 0, 1, 0).to(gl.int32)
 
+    (
+        first_tile,
+        tile_end,
+        boundary_lo,
+        boundary_hi,
+        global_row_start,
+        eff_wl,
+        eff_wr,
+    ) = compute_cta_window_tiles(
+        global_query_block_offset.to(gl.int64) * _GL_BLOCK_N,
+        local_query_block,
+        output_sequence_length,
+        logical_sequence_length,
+        raw_tile_end,
+        window_left,
+        window_right,
+        _GL_BLOCK_N,
+        window_mode,
+    )
+
     # Disjoint power-of-2 SMEM allocations kept alive at kernel end (<= 50,176 B for all D):
-    # - k_smem / v_smem: 1x tile each (2x for paired_k128); v_smem reused for kbias & vmean.
-    # - meta_smem: single-K64 = 1 KB (0:ks, 256:lg, 512:mult, 768:tiles, 896:bl);
-    #              paired-K128 = 2 KB (0:ks, 512:lg, 1024:mult, 1536:tiles, 1664:bl).
+    # - k_smem / v_smem: 1x tile each (2x for paired_k128/double_buf_k64); v_smem reused for
+    #   key_center and value_mean.
+    # - meta_smem: single-K64 = 1 KB; paired-K128 / double-buf K64 = 2 KB.
     # - kb_tot_smem: 8 KB (0..4095: kb overwritten in-place by frame/pf, 4096..8191: tot).
     # - aux_smem: 8 KB for D=256 hybrid Q (D128..255, 2 KB/warp), 16 B otherwise.
     k_smem = gl.allocate_shared_memory(gl.uint32, [kv_slots * (tile_bytes // 4)], ID_SHARED)
     v_smem = gl.allocate_shared_memory(gl.uint32, [kv_slots * (tile_bytes // 4)], ID_SHARED)
-    meta_smem = gl.allocate_shared_memory(gl.uint32, [512 if paired_k128 else 256], ID_SHARED)
+    meta_smem = gl.allocate_shared_memory(
+        gl.uint32, [512 if (paired_k128 or double_buf_k64) else 256], ID_SHARED
+    )
     kb_tot_smem = gl.allocate_shared_memory(gl.uint32, [64 * 32], ID_SHARED)
     aux_smem = gl.allocate_shared_memory(gl.uint32, [2048 if hybrid_d256 else 4], ID_SHARED)
 
@@ -1277,7 +1729,16 @@ def sparse_piper_attention_nvidia_kernel(
     accs = (z16,) * (head_dim // 32)
     sm_state = (neg_inf, neg_inf, zero_f32, zero_f32, zero_f32, zero_f32)
 
-    if tile_count > 0:
+    active_tiles = tile_end - first_tile
+    if active_tiles > 0:
+        lane_tok = tid4 * 2
+        global_row0 = global_row_start + (m_warp * 16 + gid).to(gl.int64)
+        k_lo0, k_hi0, k_lo1, k_hi1 = compute_row_window_bounds(
+            global_row0, logical_sequence_length, window_left, window_right, eff_wl, eff_wr,
+            zero_i32, window_mode, gl.int32, row_delta=8,
+        )  # fmt: skip
+        k_lo0, k_hi0 = k_lo0 - lane_tok, k_hi0 - lane_tok
+        k_lo1, k_hi1 = k_lo1 - lane_tok, k_hi1 - lane_tok
         q_scales, q_frags, q_ldm_addr = load_q_tile(
             query_ptr,
             query_scale_ptr,
@@ -1298,25 +1759,72 @@ def sparse_piper_attention_nvidia_kernel(
         k_off0, v_off = kv_ldm_offsets(lane, head_dim)
         tail_hi = (
             (zero_i32 + (logical_sequence_length - (sequence_tiles - 1) * _GL_BLOCK_N - 1))
-            - tid4 * 2
-            if mask_ragged_tail
+            - lane_tok
+            if (mask_ragged_tail and not is_window_active)
             else zero_i32
         )
-        kv_ptrs = (
-            key_ptr, value_ptr, key_scale_ptr, key_center_ptr, key_center_scale_ptr,
-            value_scale_multiplier_ptr, value_mean_ptr, block_lengths_ptr,
-        )  # fmt: skip
-        route_state = (
-            route_base, routed_sparse_tile_count, selected_sparse_tile_count, sparse_key_blocks,
-            stride_rr, use_sparse_routes,
-        )  # fmt: skip
-        smem_addrs = (k_addr, v_addr, meta_base, kb_row_addr, k_off0, v_off)
-        sm_state, accs = _run_kv_pingpong_loop(
-            (q_scales, q_frags, q_ldm_addr), kv_ptrs, route_state, smem_addrs, kv_tile_base,
-            tile_count, sequence_tiles, tail_hi, tid, tid4, zero_i32, zero_mask, sm_state, accs,
-            head_dim, paired_k128, hybrid_d256, boundary_mode, safe_softmax, fused_q_scale,
-            skip_dense_routing, mask_block_lengths, mask_ragged_tail, per_query_routes,
-        )  # fmt: skip
+        cfg = _StepCfg(
+            head_dim,
+            paired_k128,
+            hybrid_d256,
+            is_causal_mode,
+            is_window_active,
+            has_left,
+            peel_interior,
+            boundary_mode,
+            safe_softmax,
+            fused_q_scale,
+            skip_dense_routing,
+            mask_block_lengths,
+            mask_ragged_tail,
+            per_query_routes,
+            two_term_vmean,
+        )
+        loop_ctx = _LoopCtx(
+            q_scales,
+            q_frags,
+            q_ldm_addr,
+            key_ptr,
+            value_ptr,
+            key_scale_ptr,
+            key_center_ptr,
+            key_center_scale_ptr,
+            value_scale_multiplier_ptr,
+            value_mean_ptr,
+            block_lengths_ptr,
+            route_base,
+            routed_sparse_tile_count,
+            selected_sparse_tile_count,
+            sparse_key_blocks,
+            stride_rr,
+            use_sparse_routes,
+            k_addr,
+            v_addr,
+            meta_base,
+            kb_row_addr,
+            k_off0,
+            v_off,
+            boundary_lo,
+            boundary_hi,
+            k_lo0,
+            k_hi0,
+            k_lo1,
+            k_hi1,
+            kv_tile_base,
+            first_tile,
+            tile_end,
+            sequence_tiles,
+            tail_hi,
+            tid,
+            tid4,
+            zero_i32,
+            zero_mask,
+            cfg,
+        )
+        if double_buf_k64:
+            sm_state, accs = _run_kv_doublebuf_loop(loop_ctx, sm_state, accs)
+        else:
+            sm_state, accs = _run_kv_pingpong_loop(loop_ctx, sm_state, accs)
         cp_async_wait(0)
 
     if hybrid_d256:
@@ -1341,6 +1849,7 @@ def sparse_piper_attention_nvidia_kernel(
         coarse_output_ptr,
         coarse_gate_ptr,
         sinks_ptr,
+        lse_ptr,
         accs,
         sm_state,
         query_block_offset,
@@ -1359,12 +1868,18 @@ def sparse_piper_attention_nvidia_kernel(
         stride_gh,
         stride_gn,
         stride_s,
+        stride_lb,
+        stride_lh,
+        stride_lm,
         head_dim,
+        query_heads_per_kv_head,
         aligned_output,
+        is_causal_mode,
         has_dense_query_suffix,
         apply_coarse_residual,
         has_sink,
-        per_query_routes,
+        store_lse,
+        safe_empty,
     )
 
 

@@ -126,9 +126,125 @@ def conservative_value_log_scale_bound(value_scale_multiplier):
     )
 
 
+@gluon.jit
+def compute_cta_window_tiles(
+    global_query_start,
+    query_block,
+    query_rows,
+    key_length,
+    raw_tile_end,
+    window_left,
+    window_right,
+    block_m: gl.constexpr,
+    window_mode: gl.constexpr,
+):
+    """Compute scalar CTA tile range ``[first_tile, tile_end)`` and interior tile bounds."""
+    is_causal: gl.constexpr = window_mode == "causal"
+    is_windowed: gl.constexpr = window_mode == "windowed"
+    first_tile = gl.zeros((), dtype=gl.int32)
+    tile_end = raw_tile_end
+    full_tile_end = (key_length // 64).to(gl.int32)
+    boundary_lo = gl.zeros((), dtype=gl.int32)
+    boundary_hi = full_tile_end
+    key_len_i64 = key_length.to(gl.int64)
+    global_row_start = global_query_start.to(gl.int64) + query_block.to(gl.int64) * block_m
+    eff_wl = gl.zeros((), dtype=gl.int64)
+    eff_wr = gl.zeros((), dtype=gl.int64)
+    if is_causal:
+        first_causal_tile = (gl.maximum(global_row_start, 0) // 64).to(gl.int32)
+        causal_end = gl.maximum(global_row_start + block_m, 0)
+        tile_end = gl.minimum(tile_end, gl.cdiv(causal_end, 64).to(gl.int32))
+        boundary_hi = gl.minimum(gl.minimum(tile_end, full_tile_end), first_causal_tile)
+    elif is_windowed:
+        q_end_i64 = global_query_start.to(gl.int64) + query_rows.to(gl.int64)
+        eff_wl = gl.minimum(window_left.to(gl.int64), gl.maximum(0, q_end_i64))
+        eff_wr = gl.minimum(window_right.to(gl.int64), key_len_i64 + query_rows.to(gl.int64))
+        global_row_end = gl.minimum(global_row_start + block_m, q_end_i64) - 1
+        vis_k_start = (
+            gl.maximum(0, global_row_start - eff_wl)
+            if window_left >= 0
+            else gl.zeros((), dtype=gl.int64)
+        )
+        vis_k_end = (
+            gl.minimum(key_len_i64, global_row_end + eff_wr + 1)
+            if window_right >= 0
+            else key_len_i64
+        )
+        if vis_k_start >= vis_k_end:
+            first_tile = gl.zeros((), dtype=gl.int32)
+            tile_end = gl.zeros((), dtype=gl.int32)
+        else:
+            first_tile = (vis_k_start // 64).to(gl.int32)
+            tile_end = gl.minimum(tile_end, gl.cdiv(vis_k_end, 64).to(gl.int32))
+        boundary_lo = (
+            gl.cdiv(gl.maximum(0, global_row_end - eff_wl), 64).to(gl.int32)
+            if window_left >= 0
+            else gl.zeros((), dtype=gl.int32)
+        )
+        max_full_tile = gl.minimum(tile_end, full_tile_end)
+        boundary_hi = (
+            gl.minimum(max_full_tile, ((global_row_start + eff_wr) // 64).to(gl.int32))
+            if window_right >= 0
+            else max_full_tile
+        )
+    return (
+        first_tile,
+        tile_end,
+        boundary_lo,
+        boundary_hi,
+        global_row_start,
+        eff_wl,
+        eff_wr,
+    )
+
+
+@gluon.jit
+def compute_row_window_bounds(
+    global_row,
+    key_length,
+    window_left,
+    window_right,
+    eff_wl,
+    eff_wr,
+    zero_vec,
+    window_mode: gl.constexpr,
+    offset_type: gl.constexpr,
+    row_delta: gl.constexpr = 0,
+):
+    """Compute per-lane inclusive key bounds for 1 row (``row_delta==0``) or 2 rows."""
+    is_causal: gl.constexpr = window_mode == "causal"
+    is_windowed: gl.constexpr = window_mode == "windowed"
+    key_len_i64 = key_length.to(gl.int64)
+    k_lo0 = zero_vec.to(offset_type)
+    k_hi0 = zero_vec.to(offset_type) + (key_len_i64 - 1).to(offset_type)
+    k_lo1 = k_lo0
+    k_hi1 = k_hi0
+    if is_causal:
+        k_hi0 = gl.minimum(key_len_i64 - 1, global_row).to(offset_type)
+        if row_delta != 0:
+            k_hi1 = gl.minimum(key_len_i64 - 1, global_row + row_delta).to(offset_type)
+    elif is_windowed:
+        if window_left >= 0:
+            k_lo0 = gl.minimum(key_len_i64, gl.maximum(0, global_row - eff_wl)).to(offset_type)
+            if row_delta != 0:
+                k_lo1 = gl.minimum(key_len_i64, gl.maximum(0, global_row + row_delta - eff_wl)).to(
+                    offset_type
+                )
+        if window_right >= 0:
+            k_hi0 = gl.minimum(key_len_i64 - 1, global_row + eff_wr).to(offset_type)
+            if row_delta != 0:
+                k_hi1 = gl.minimum(key_len_i64 - 1, global_row + row_delta + eff_wr).to(offset_type)
+    if row_delta != 0:
+        return k_lo0, k_hi0, k_lo1, k_hi1
+    else:
+        return k_lo0, k_hi0
+
+
 __all__ = [
     "advance_tile_max",
     "advance_tile_max_safe",
+    "compute_cta_window_tiles",
+    "compute_row_window_bounds",
     "conservative_value_log_scale_bound",
     "fold_attention_sink_log2",
     "max_propagate_nan",

@@ -32,6 +32,9 @@ def _compile_attention(  # noqa: PLR0913
     route_head_group_size=1,
     wgp_mode=True,
     wide_offsets=False,
+    mask_ragged_tail=False,
+    store_lse=False,
+    window_mode="none",
 ):
     kernel = sparse_piper_attention_amd_kernel
     if paired_k128 is None:
@@ -42,7 +45,7 @@ def _compile_attention(  # noqa: PLR0913
         "wide_query_offsets": wide_offsets,
         "wide_context_offsets": wide_offsets,
         "mask_block_lengths": mask_block_lengths,
-        "mask_ragged_tail": False,
+        "mask_ragged_tail": mask_ragged_tail,
         "has_dense_query_suffix": has_dense_query_suffix,
         "apply_coarse_residual": apply_coarse_residual,
         "paired_k128": paired_k128,
@@ -51,9 +54,13 @@ def _compile_attention(  # noqa: PLR0913
         "has_sink": has_sink,
         "per_query_routes": per_query_routes,
         "route_head_group_size": route_head_group_size,
+        "store_lse": store_lse,
+        "window_mode": window_mode,
     }
     if not has_sink:
         constants["sinks_ptr"] = None
+    if not store_lse:
+        constants["lse_ptr"] = None
     if per_query_routes:
         constants["head_keep_blocks_ptr"] = None
         constants["route_head_offsets_ptr"] = None
@@ -85,6 +92,11 @@ def _compile_attention(  # noqa: PLR0913
     if has_sink:
         signature["sinks_ptr"] = "*fp32"
         signature["stride_s"] = "i64"
+    if store_lse:
+        signature["lse_ptr"] = "*fp32"
+        signature["stride_lb"] = "i64"
+        signature["stride_lh"] = "i64"
+        signature["stride_lm"] = "i64"
     if per_query_routes:
         signature["route_counts_ptr"] = "*i32"
     else:
@@ -194,6 +206,73 @@ def test_sparse_amd_per_query_routes_and_sinks_compile_zero_spills(
     )
     assert_amdgcn_clean(compiled, check_global_scratch=True, check_lds_only_fences=True)
     assert compiled.metadata.shared <= (10240 if head_dim != 256 else 12288)
+
+
+@pytest.mark.parametrize(
+    (
+        "architecture",
+        "head_dim",
+        "window_mode",
+        "mask_ragged_tail",
+        "store_lse",
+        "has_sink",
+        "wide_offsets",
+    ),
+    [
+        pytest.param("gfx1201", 64, "causal", True, False, False, False, id="1201-d64-causal"),
+        pytest.param("gfx1201", 64, "windowed", True, True, True, False, id="1201-d64-win-lse-s"),
+        pytest.param("gfx1201", 128, "causal", True, False, False, False, id="1201-d128-causal"),
+        pytest.param("gfx1201", 128, "windowed", True, True, True, False, id="1201-d128-win-lse-s"),
+        pytest.param("gfx1201", 256, "none", True, True, True, False, id="1201-d256-none-lse-s"),
+        pytest.param("gfx1201", 256, "causal", True, False, False, False, id="1201-d256-causal"),
+        pytest.param(
+            "gfx1201", 256, "causal", True, True, True, False, id="1201-d256-causal-lse-s"
+        ),
+        pytest.param("gfx1201", 256, "windowed", True, True, True, False, id="1201-d256-win-lse-s"),
+        pytest.param("gfx1201", 256, "windowed", True, True, True, True, id="1201-d256-win-wide"),
+        pytest.param("gfx1200", 256, "windowed", True, True, True, False, id="1200-d256-win-lse-s"),
+    ],
+)
+def test_dense_mode_windows_lse_sinks_compile_zero_spills(
+    architecture,
+    head_dim,
+    window_mode,
+    mask_ragged_tail,
+    store_lse,
+    has_sink,
+    wide_offsets,
+):
+    compiled = _compile_attention(
+        architecture,
+        mask_block_lengths=False,
+        has_dense_query_suffix=False,
+        apply_coarse_residual=False,
+        head_dim=head_dim,
+        skip_dense_routing=True,
+        mask_ragged_tail=mask_ragged_tail,
+        store_lse=store_lse,
+        has_sink=has_sink,
+        wide_offsets=wide_offsets,
+        window_mode=window_mode,
+    )
+    assert_amdgcn_clean(compiled, check_global_scratch=True, check_lds_only_fences=True)
+    assert compiled.metadata.shared <= (10240 if head_dim != 256 else 12288)
+
+
+def test_d256_sparse_per_query_with_sink_and_coarse_residual_compiles_zero_spills():
+    compiled = _compile_attention(
+        "gfx1201",
+        mask_block_lengths=False,
+        has_dense_query_suffix=True,
+        apply_coarse_residual=True,
+        head_dim=256,
+        query_heads_per_kv_head=4,
+        has_sink=True,
+        per_query_routes=True,
+        route_head_group_size=4,
+    )
+    assert_amdgcn_clean(compiled, check_global_scratch=True, check_lds_only_fences=True)
+    assert compiled.metadata.shared <= 12288
 
 
 @pytest.mark.parametrize(
