@@ -531,7 +531,7 @@ def _select_compact_tau_and_brackets(
     hist_bins: tl.constexpr,
     bin_scale: tl.constexpr,
 ):
-    """Pick pruning threshold ``tau`` (including partial compaction) and Stage 5 bracket."""
+    """Pick pruning threshold ``tau`` (including partial compaction) and fallback bracket."""
     offs_h = tl.arange(0, hist_bins)
     last_bin: tl.constexpr = hist_bins - 1
     inv_scale: tl.constexpr = 1.0 / bin_scale
@@ -567,7 +567,7 @@ def _select_compact_tau_and_brackets(
     else:
         tau = tl.cast(float("inf"), tl.float32)
 
-    # Conservative Stage 5 search bracket [fb_lo_u, fb_hi_u]: top_k when eff_k < V, else top_p.
+    # Conservative fallback search bracket [fb_lo_u, fb_hi_u]: top_k when eff_k < V, else top_p.
     min_fin_u = tl.cast(_U32_MIN_FINITE, tl.int64)
     max_u_i64 = f32_to_sortable_u32(g_max).to(tl.int64)
 

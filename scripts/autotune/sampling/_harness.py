@@ -422,7 +422,7 @@ def register_shared_stages[ArchT, BackendT: SamplingBackend](
             stage_id="sampling.pipeline",
             description=(
                 f"Tune {vendor_label} sampling pipeline (block_v, ctas_per_sm, "
-                "stage1/compact/reduce warps) across greedy, stochastic top-k/top-p, and "
+                "stats/compact/reduce warps) across greedy, stochastic top-k/top-p, and "
                 "speculative verify workloads."
             ),
             patch_field="pipeline",
@@ -432,13 +432,13 @@ def register_shared_stages[ArchT, BackendT: SamplingBackend](
                     axes={
                         "block_v": (1024, 2048, 4096),
                         "ctas_per_sm": ctas_per_sm,
-                        "stage1_warps": (4, 8),
+                        "stats_warps": (4, 8),
                         "compact_warps": Refine((4, 8), coarse=4),
                         "reduce_warps": Refine((4, 8), coarse=4),
                     },
                 ),
             ),
-            spill_key=lambda _s, c: (c.block_v, c.stage1_warps, c.compact_warps, c.reduce_warps),
+            spill_key=lambda _s, c: (c.block_v, c.stats_warps, c.compact_warps, c.reduce_warps),
             prepare=vendor.prepare_field("pipeline", build_pipeline_harness),
             use_cuda_graph=True,
         ),
@@ -446,7 +446,7 @@ def register_shared_stages[ArchT, BackendT: SamplingBackend](
             stage_id="sampling.fallback",
             description=(
                 f"Tune {vendor_label} exact radix/CDF fallback (block_v, warps) on flat-tie "
-                "workloads exercising sample_stage5 and verify_stage4b/5b fallback kernels."
+                "workloads exercising sample and verify fallback kernels."
             ),
             patch_field="fallback",
             space=FALLBACK_SPACE,

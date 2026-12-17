@@ -16,7 +16,7 @@ class PipelineConfig:
 
     block_v: int
     ctas_per_sm: int
-    stage1_warps: int
+    stats_warps: int
     compact_warps: int
     reduce_warps: int
 
@@ -36,7 +36,7 @@ def validate_pipeline_config(cfg: PipelineConfig, *, label: str = "pipeline") ->
     if type(cfg.ctas_per_sm) is not int or not (1 <= cfg.ctas_per_sm <= 32):
         raise ValueError(f"{label}: ctas_per_sm must be an int in [1, 32], got {cfg.ctas_per_sm!r}")
     for field_name, val in (
-        ("stage1_warps", cfg.stage1_warps),
+        ("stats_warps", cfg.stats_warps),
         ("compact_warps", cfg.compact_warps),
         ("reduce_warps", cfg.reduce_warps),
     ):

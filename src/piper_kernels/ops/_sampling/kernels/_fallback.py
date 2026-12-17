@@ -361,7 +361,7 @@ def _find_topp_threshold(
 
 
 @triton.jit
-def _stage3_find_exact_thresholds(
+def _find_exact_thresholds(
     logits_row_ptr,
     bitmask_row_ptr,
     state_row_ptr,
@@ -521,7 +521,7 @@ def _stage3_find_exact_thresholds(
 
 
 @triton.jit
-def _stage3_tile_keep_mask(
+def _fallback_tile_keep_mask(
     z,
     offs,
     valid,
@@ -645,7 +645,7 @@ def _load_fallback_weight_tile(
             eq_p_seen,
         )
     z = tl.reshape(z_2d, [block_v])
-    keep, w_tile, eq_k_seen, eq_p_seen = _stage3_tile_keep_mask(
+    keep, w_tile, eq_k_seen, eq_p_seen = _fallback_tile_keep_mask(
         z,
         offs,
         valid,

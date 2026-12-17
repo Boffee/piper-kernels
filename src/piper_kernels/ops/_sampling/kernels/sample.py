@@ -10,7 +10,7 @@ from __future__ import annotations
 import triton
 import triton.language as tl
 
-from ._fallback import _stage3_find_exact_thresholds, _stream_fallback_cdf_sample
+from ._fallback import _find_exact_thresholds, _stream_fallback_cdf_sample
 from ._primitives import (
     _load_ctrl_f32,
     _load_ctrl_i64,
@@ -20,7 +20,7 @@ from ._primitives import (
 
 
 @triton.jit
-def sampling_stage5_fallback_kernel(
+def sampling_sample_fallback_kernel(
     logits_ptr,
     draft_tokens_ptr,
     logit_offsets_ptr,
@@ -67,7 +67,7 @@ def sampling_stage5_fallback_kernel(
     block_v: tl.constexpr,
     radix_bins: tl.constexpr,
 ):
-    """Guarded Stage 5: exact radix/4-way threshold & streaming CDF sample for unresolved rows."""
+    """Guarded fallback: exact radix/4-way thresholds & streaming CDF sample for unresolved rows."""
     row = tl.program_id(0)
     row_i64 = row.to(tl.int64)
     if tl.load(resolved_ptr + row_i64) != 0:
@@ -128,7 +128,7 @@ def sampling_stage5_fallback_kernel(
     fb_lo_seed = tl.load(fb_bounds_ptr + fb_b_base + 0)
     fb_hi_seed = tl.load(fb_bounds_ptr + fb_b_base + 1)
 
-    tau_k_u, tie_quota_k, _sum_exp_k, tau_p_u, mass_gt_p, p_tau_p = _stage3_find_exact_thresholds(
+    tau_k_u, tie_quota_k, _sum_exp_k, tau_p_u, mass_gt_p, p_tau_p = _find_exact_thresholds(
         logits_row_ptr,
         bitmask_row_ptr,
         state_row_ptr,

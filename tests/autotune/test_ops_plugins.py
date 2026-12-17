@@ -196,7 +196,7 @@ def test_sampling_autotune_stages_distinguish_all_candidates(
                     kind,
                     plan.block_v,
                     plan.num_chunks,
-                    plan.stage1_warps,
+                    plan.stats_warps,
                     plan.compact_warps,
                     plan.reduce_warps,
                 )

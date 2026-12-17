@@ -250,7 +250,7 @@ def run_vocab_pipeline(
     has_valid_len = step.valid_len is not None
 
     with device_context(device):
-        kernels.sampling_vocab_stage1_stats_kernel[(rows, plan.num_chunks)](
+        kernels.sampling_vocab_stats_kernel[(rows, plan.num_chunks)](
             valid_len_ptr=step.valid_len,
             chunk_max_ptr=chunk_max,
             chunk_sum_ptr=chunk_sum,
@@ -266,10 +266,10 @@ def run_vocab_pipeline(
             block_v=plan.block_v,
             hist_bins=HIST_BINS,
             bin_scale=HIST_BIN_SCALE,
-            num_warps=plan.stage1_warps,
+            num_warps=plan.stats_warps,
             **step_kwargs,
         )
-        kernels.sampling_vocab_stage1_reduce_kernel[(rows,)](
+        kernels.sampling_vocab_reduce_kernel[(rows,)](
             chunk_max,
             chunk_sum,
             chunk_arg,
@@ -314,7 +314,7 @@ def run_vocab_pipeline(
         )
 
         if need_stoch:
-            kernels.sampling_vocab_stage3_compact_kernel[(rows, plan.num_chunks)](
+            kernels.sampling_vocab_compact_kernel[(rows, plan.num_chunks)](
                 tau_ptr=tau_buf,
                 cnt_ptr=cnt_buf,
                 cand_keys_ptr=cand_keys,
@@ -326,7 +326,7 @@ def run_vocab_pipeline(
                 num_warps=plan.compact_warps,
                 **step_kwargs,
             )
-            kernels.sampling_vocab_stage4_top64_kernel[(rows,)](
+            kernels.sampling_vocab_top64_kernel[(rows,)](
                 cand_keys,
                 cnt_buf,
                 tau_buf,
@@ -436,7 +436,7 @@ def launch_top_k_top_p_sample(
     assert pipe.out_probs is not None
     if controls.need_stochastic:
         with device_context(device):
-            kernels.sampling_stage5_fallback_kernel[(num_rows,)](
+            kernels.sampling_sample_fallback_kernel[(num_rows,)](
                 topk_ptr=topk_t,
                 topp_ptr=topp_t,
                 minp_ptr=minp_t,
@@ -509,7 +509,7 @@ def launch_vocab_topk(
         resolved_buf = torch.empty((num_rows,), device=device, dtype=torch.int32)
 
     with device_context(device):
-        kernels.sampling_topk_stage1_stats_kernel[(num_rows, plan.num_chunks)](
+        kernels.sampling_topk_stats_kernel[(num_rows, plan.num_chunks)](
             flat_logits,
             chunk_max,
             chunk_arg,
@@ -522,9 +522,9 @@ def launch_vocab_topk(
             block_v=plan.block_v,
             hist_bins=HIST_BINS,
             bin_scale=HIST_BIN_SCALE,
-            num_warps=plan.stage1_warps,
+            num_warps=plan.stats_warps,
         )
-        kernels.sampling_topk_stage1_reduce_kernel[(num_rows,)](
+        kernels.sampling_topk_reduce_kernel[(num_rows,)](
             chunk_max,
             chunk_arg,
             chunk_anchor,
@@ -547,7 +547,7 @@ def launch_vocab_topk(
             num_warps=plan.reduce_warps,
         )
         if not is_k1:
-            kernels.sampling_topk_stage3_compact_kernel[(num_rows, plan.num_chunks)](
+            kernels.sampling_topk_compact_kernel[(num_rows, plan.num_chunks)](
                 flat_logits,
                 tau_buf,
                 cnt_buf,
@@ -559,7 +559,7 @@ def launch_vocab_topk(
                 compact_cap=COMPACT_CAP,
                 num_warps=plan.compact_warps,
             )
-            kernels.sampling_topk_stage4_top64_kernel[(num_rows,)](
+            kernels.sampling_topk_top64_kernel[(num_rows,)](
                 cand_keys,
                 cnt_buf,
                 tau_buf,
@@ -571,7 +571,7 @@ def launch_vocab_topk(
                 compact_cap=COMPACT_CAP,
                 num_warps=plan.reduce_warps,
             )
-            kernels.sampling_topk_stage5_fallback_kernel[(num_rows,)](
+            kernels.sampling_topk_fallback_kernel[(num_rows,)](
                 flat_logits,
                 fb_bounds_buf,
                 resolved_buf,
@@ -686,7 +686,7 @@ def launch_speculative_verify(  # noqa: PLR0913 - validated verify operand surfa
                 if has_block_dense
                 else None
             )
-            kernels.sampling_verify_stage4b_fallback_kernel[(total_steps,)](
+            kernels.sampling_verify_fallback_thresholds_kernel[(total_steps,)](
                 valid_len_ptr=vl_t,
                 topk_ptr=topk_t,
                 topp_ptr=topp_t,
@@ -710,7 +710,7 @@ def launch_speculative_verify(  # noqa: PLR0913 - validated verify operand surfa
                 **pipe.step_kwargs,
             )
             if block_dense_residual:
-                kernels.sampling_verify_stage4c_block_residual_fallback_kernel[(total_steps,)](
+                kernels.sampling_verify_block_residual_fallback_kernel[(total_steps,)](
                     draft_probs_ptr=dp_t,
                     valid_len_ptr=vl_t,
                     topp_ptr=topp_t,
@@ -735,7 +735,7 @@ def launch_speculative_verify(  # noqa: PLR0913 - validated verify operand surfa
         else:
             fb_i64 = fb_f32 = sample_done_buf = fb_res_mass = res_scale_buf = None
 
-        kernels.sampling_verify_stage5_accept_and_sample_kernel[(batch_size,)](
+        kernels.sampling_verify_accept_and_sample_kernel[(batch_size,)](
             dt_t,
             dp_t,
             vl_t,
@@ -772,7 +772,7 @@ def launch_speculative_verify(  # noqa: PLR0913 - validated verify operand surfa
         )
 
         if need_stoch:
-            kernels.sampling_verify_stage5b_fallback_sample_kernel[(batch_size,)](
+            kernels.sampling_verify_fallback_sample_kernel[(batch_size,)](
                 draft_probs_ptr=dp_t,
                 valid_len_ptr=vl_t,
                 topp_ptr=topp_t,

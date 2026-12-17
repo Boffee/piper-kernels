@@ -40,7 +40,7 @@ class AmdBackend:
         return SamplingPlan(
             block_v=pipe.block_v,
             num_chunks=num_chunks,
-            stage1_warps=pipe.stage1_warps,
+            stats_warps=pipe.stats_warps,
             compact_warps=pipe.compact_warps,
             reduce_warps=pipe.reduce_warps,
             fallback_block_v=fb.block_v,
