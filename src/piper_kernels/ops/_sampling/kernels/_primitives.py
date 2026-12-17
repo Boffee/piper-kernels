@@ -10,7 +10,10 @@ from __future__ import annotations
 import triton
 import triton.language as tl
 
-from piper_kernels._triton.primitives import f32_to_sortable_u32, sortable_u32_to_f32
+from piper_kernels._triton.primitives import (
+    f32_to_sortable_u32,
+    unpack_f32_topk_key,
+)
 
 _U32_NEG_INF = tl.constexpr(0x007FFFFF)
 _U32_MIN_FINITE = tl.constexpr(0x00800000)
@@ -19,28 +22,88 @@ _INVALID_SORT_KEY_U64 = tl.constexpr(0xFFFFFFFF00000000)
 
 
 @triton.jit
-def _pack_topk_keys(vals, offs, valid):
-    """Pack ``(val, idx)`` into descending-sortable uint64 keys (lowest ID wins ties)."""
-    u_val = f32_to_sortable_u32(vals)
-    inv_idx = tl.cast(0xFFFFFFFF, tl.uint32) - offs.to(tl.uint32)
-    return tl.where(
-        valid,
-        (u_val.to(tl.uint64) << 32) | inv_idx.to(tl.uint64),
-        tl.cast(0, tl.uint64),
-    )
+def _load_compacted_top64(
+    cand_keys_ptr, row_i64, actual_cnt, fast_k: tl.constexpr, compact_cap: tl.constexpr
+):
+    """Load ``actual_cnt <= compact_cap`` compacted keys and unpack descending top-64."""
+    offs_c = tl.arange(0, compact_cap)
+    cand_keys = tl.load(
+        cand_keys_ptr + row_i64 * compact_cap + offs_c,
+        mask=offs_c < actual_cnt,
+        other=0,
+    ).to(tl.uint64, bitcast=True)
+    return unpack_f32_topk_key(tl.topk(cand_keys, fast_k, descending=True))
 
 
 @triton.jit
-def _unpack_topk_keys(keys):
-    """Unpack uint64 top-k keys into ``(vals_f32, ids_i32, is_finite)`` without NaN on empty."""
-    is_valid = keys != tl.cast(0, tl.uint64)
-    vals = tl.where(is_valid, sortable_u32_to_f32((keys >> 32).to(tl.uint32)), -float("inf"))
-    ids = tl.where(
-        is_valid,
-        (tl.cast(0xFFFFFFFF, tl.uint32) - (keys & 0xFFFFFFFF).to(tl.uint32)).to(tl.int32),
-        0,
-    )
-    return vals, ids, is_valid & (vals > -float("inf"))
+def _snap_hist_anchor(g_max, limit, bin_scale: tl.constexpr):
+    """Snap ``g_max`` upward onto the ``1 / bin_scale`` lattice when ``|g_max| <= limit``."""
+    inv_scale: tl.constexpr = 1.0 / bin_scale
+    return tl.where(tl.abs(g_max) <= limit, tl.ceil(g_max * bin_scale) * inv_scale, g_max)
+
+
+@triton.jit
+def _shift_update_chunk_hist(
+    h,
+    anchor,
+    tile_max,
+    z,
+    valid,
+    block_v: tl.constexpr,
+    hist_bins: tl.constexpr,
+    bin_scale: tl.constexpr,
+):
+    """Update one chunk's 64-bin shift-anchored gap histogram for a non-empty tile."""
+    offs_h = tl.arange(0, hist_bins)
+    last_bin: tl.constexpr = hist_bins - 1
+    if tile_max > anchor:
+        # Snap up to 1e6 (4e6 < 2^23 is exact in FP32) while _select_compact_tau
+        # gates at 1e5, so every chunk within 900k nats of g_max stays on-lattice.
+        new_anchor = _snap_hist_anchor(tile_max, 1e6, bin_scale=bin_scale)
+        if anchor > -float("inf"):
+            shift_f = tl.floor((new_anchor - anchor) * bin_scale + 0.5)
+            shift = tl.minimum(tl.maximum(shift_f, 0.0), float(last_bin)).to(tl.int32)
+            if shift > 0:
+                prev_total = tl.sum(h, axis=0)
+                src_idx = tl.maximum(offs_h - shift, 0)
+                shifted = tl.where(
+                    (offs_h >= shift) & (offs_h < last_bin),
+                    tl.gather(h, src_idx, axis=0),
+                    0,
+                )
+                kept = tl.sum(shifted, axis=0)
+                h = tl.where(offs_h == last_bin, prev_total - kept, shifted)
+        anchor = new_anchor
+    fin = valid & (z > -float("inf"))
+    # IEEE minNum/maxNum (PTX max.f32 / AMDGCN v_max_num_f32) folds +inf - +inf = NaN
+    # to 0.0 without an extra [block_v] predicate that drops sm120 occupancy (96->104).
+    bin_f = (anchor - z) * bin_scale
+    b_bin = tl.minimum(tl.maximum(bin_f, 0.0), float(last_bin)).to(tl.int32)
+    h += tl.histogram(tl.reshape(b_bin, [block_v]), hist_bins, mask=tl.reshape(fin, [block_v]))
+    return h, anchor
+
+
+@triton.jit
+def _bins_to_u32_bracket(
+    g_max,
+    g_anchor,
+    b_hi,
+    b_lo,
+    min_bound_u,
+    max_bound_u,
+    hist_bins: tl.constexpr,
+    bin_scale: tl.constexpr,
+):
+    """Convert histogram bin bounds ``[b_hi, b_lo]`` into clamped sortable-u32 brackets."""
+    inv_scale: tl.constexpr = 1.0 / bin_scale
+    last_bin: tl.constexpr = hist_bins - 1
+    eps_b = tl.maximum(1e-3, tl.abs(g_max) * 1e-4)
+    hi_f = tl.minimum(g_max, g_anchor - b_hi.to(tl.float32) * inv_scale + eps_b)
+    fb_hi_u = tl.minimum(f32_to_sortable_u32(hi_f).to(tl.int64), max_bound_u)
+    lo_f = g_anchor - (b_lo + 1).to(tl.float32) * inv_scale - eps_b
+    lo_raw = tl.where(b_lo < last_bin, f32_to_sortable_u32(lo_f).to(tl.int64), min_bound_u)
+    fb_lo_u = tl.minimum(tl.maximum(lo_raw, min_bound_u), fb_hi_u)
+    return fb_lo_u, fb_hi_u
 
 
 @triton.jit
@@ -60,11 +123,7 @@ def _reduce_chunk_max_and_argmax(
     )
     g_max = tl.max(cm, axis=0)
     best_key = tl.max(ck, axis=0)
-    top1_id = (
-        (tl.cast(0xFFFFFFFF, tl.uint32) - (best_key & 0xFFFFFFFF).to(tl.uint32)).to(tl.int32)
-        if best_key != tl.cast(0, tl.uint64)
-        else tl.cast(0, tl.int32)
-    )
+    _best_val, top1_id = unpack_f32_topk_key(best_key)
     return cm, c_valid, g_max, top1_id
 
 
@@ -511,7 +570,6 @@ def _select_compact_tau_and_brackets(
     # Conservative Stage 5 search bracket [fb_lo_u, fb_hi_u]: top_k when eff_k < V, else top_p.
     min_fin_u = tl.cast(_U32_MIN_FINITE, tl.int64)
     max_u_i64 = f32_to_sortable_u32(g_max).to(tl.int64)
-    eps_b = tl.maximum(1e-3, tl.abs(g_max) * 1e-4)
 
     use_bracket = tl.cast(0, tl.int1)
     b_hi = tl.cast(0, tl.int32)
@@ -547,15 +605,16 @@ def _select_compact_tau_and_brackets(
         use_bracket = tl.cast(1, tl.int1)
 
     if use_bracket:
-        hi_f = tl.minimum(g_max, g_anchor - b_hi.to(tl.float32) * inv_scale + eps_b)
-        fb_hi_u = tl.minimum(f32_to_sortable_u32(hi_f).to(tl.int64), max_u_i64)
-        lo_f = g_anchor - (b_lo + 1).to(tl.float32) * inv_scale - eps_b
-        lo_raw = tl.where(
-            b_lo < last_bin,
-            f32_to_sortable_u32(lo_f).to(tl.int64),
+        fb_lo_u, fb_hi_u = _bins_to_u32_bracket(
+            g_max,
+            g_anchor,
+            b_hi,
+            b_lo,
             min_fin_u,
+            max_u_i64,
+            hist_bins=hist_bins,
+            bin_scale=bin_scale,
         )
-        fb_lo_u = tl.minimum(tl.maximum(lo_raw, min_fin_u), fb_hi_u)
     else:
         fb_lo_u = min_fin_u
         fb_hi_u = max_u_i64

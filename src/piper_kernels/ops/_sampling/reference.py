@@ -7,7 +7,7 @@ import math
 import torch
 
 from .validation import (
-    ValidatedSamplingControls,
+    SamplingControls,
     validate_speculative_verify,
     validate_top_k_top_p_sample,
     validate_vocab_topk,
@@ -20,15 +20,17 @@ _PHILOX_ROUND_B = 0xCD9E8D57
 _PHILOX_SCALE = 4.6566127342e-10
 _MASK32 = 0xFFFFFFFF
 
-_FLOAT_CONTROL_FIELDS = (
-    "temperature",
-    "top_p",
-    "min_p",
-    "presence_penalty",
-    "frequency_penalty",
-    "repetition_penalty",
+_CONTROL_SPEC_DTYPES: tuple[tuple[str, torch.dtype], ...] = (
+    ("temperature", torch.float32),
+    ("top_k", torch.int64),
+    ("top_p", torch.float32),
+    ("min_p", torch.float32),
+    ("presence_penalty", torch.float32),
+    ("frequency_penalty", torch.float32),
+    ("repetition_penalty", torch.float32),
+    ("seed", torch.int64),
+    ("pos", torch.int64),
 )
-_INT_CONTROL_FIELDS = ("top_k", "seed", "pos")
 
 
 def _umul32_lo_hi(x: torch.Tensor, const: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -85,27 +87,25 @@ def _expand_control(
 
 
 def _expand_all_controls(
-    controls: ValidatedSamplingControls, *, batch_size: int, device: torch.device
+    controls: SamplingControls, *, batch_size: int, device: torch.device
 ) -> dict[str, torch.Tensor]:
-    out = {
-        name: _expand_control(
-            float(getattr(controls, name)),
-            getattr(controls, f"{name}_tensor"),
-            batch_size=batch_size,
-            device=device,
-            dtype=torch.float32,
+    scalars: tuple[float | int, ...] = (
+        controls.temperature,
+        controls.top_k,
+        controls.top_p,
+        controls.min_p,
+        controls.presence_penalty,
+        controls.frequency_penalty,
+        controls.repetition_penalty,
+        controls.seed,
+        controls.pos,
+    )
+    return {
+        name: _expand_control(scalar, tensor, batch_size=batch_size, device=device, dtype=dtype)
+        for (name, dtype), scalar, tensor in zip(
+            _CONTROL_SPEC_DTYPES, scalars, controls.tensors, strict=True
         )
-        for name in _FLOAT_CONTROL_FIELDS
     }
-    for name in _INT_CONTROL_FIELDS:
-        out[name] = _expand_control(
-            int(getattr(controls, name)),
-            getattr(controls, f"{name}_tensor"),
-            batch_size=batch_size,
-            device=device,
-            dtype=torch.int64,
-        )
-    return out
 
 
 def _unpack_bitmask_row(bitmask_row: torch.Tensor, vocab_size: int) -> torch.Tensor:

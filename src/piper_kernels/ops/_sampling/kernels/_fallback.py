@@ -165,7 +165,203 @@ def _radix_find_topk_threshold(
 
 
 @triton.jit
-def _stage3_find_exact_thresholds(  # noqa: C901 - exact Stage-3 threshold search
+def _find_topp_threshold(
+    logits_row_ptr,
+    bitmask_row_ptr,
+    state_row_ptr,
+    draft_row_ptr,
+    vocab_size,
+    global_max,
+    top_p,
+    inv_sum_k,
+    base_lo_u,
+    max_u_i64,
+    fb_lo_seed,
+    fb_hi_seed,
+    use_seed_bracket,
+    tau_k_u,
+    slot_active,
+    step_j,
+    pres_pen,
+    freq_pen,
+    rep_pen,
+    inv_t,
+    has_bitmask: tl.constexpr,
+    penalty_state_mode: tl.constexpr,
+    has_intra_round: tl.constexpr,
+    block_v: tl.constexpr,
+):
+    """Exact 21-pass 4-way subdivision search returning ``(tau_p_u, mass_gt_p, p_tau_p)``."""
+    total_tiles = tl.cdiv(vocab_size, block_v)
+    u_max_sent = tl.cast(0xFFFFFFFF, tl.uint32)
+    u_min_sent = tl.cast(0, tl.uint32)
+    if use_seed_bracket:
+        hi_u = tl.maximum(tl.minimum(max_u_i64, fb_hi_seed), base_lo_u)
+        lo_u = tl.minimum(tl.maximum(base_lo_u, fb_lo_seed), hi_u)
+    else:
+        lo_u = base_lo_u
+        hi_u = max_u_i64
+
+    tau_p_u = tau_k_u
+    mass_gt_p = tl.cast(0.0, tl.float32)
+    p_tau_p = tl.cast(0.0, tl.float32)
+    found_p = tl.cast(0, tl.int1)
+
+    for it in range(21):
+        if (not found_p) & (lo_u <= hi_u):
+            span = hi_u - lo_u
+            lo_u32 = lo_u.to(tl.uint32)
+            hi_u32 = hi_u.to(tl.uint32)
+            lo_f32 = sortable_u32_to_f32(lo_u32)
+            hi_f32 = sortable_u32_to_f32(hi_u32)
+            span_f = hi_f32 - lo_f32
+            q_f = span_f * 0.25
+            lin_m1 = f32_to_sortable_u32(lo_f32 + q_f).to(tl.int64)
+            lin_m2 = f32_to_sortable_u32(lo_f32 + 2.0 * q_f).to(tl.int64)
+            lin_m3 = f32_to_sortable_u32(lo_f32 + 3.0 * q_f).to(tl.int64)
+            # Use linear-z splits for the first 4 passes to jump cleanly across 0.0, then
+            # switch to exact uint32 4-way subdivision (<= 16 passes guaranteed for 32-bit).
+            lin_ok = (
+                (it < 4)
+                & (span > 16)
+                & (span_f > 0.0)
+                & (span_f < 1e30)
+                & (lin_m1 > lo_u)
+                & (lin_m2 > lin_m1)
+                & (lin_m3 > lin_m2)
+                & (lin_m3 < hi_u)
+            )
+            q = (span + 4) >> 2
+            m1_u32 = tl.where(lin_ok, lin_m1, tl.minimum(lo_u + q, hi_u)).to(tl.uint32)
+            m2_u32 = tl.where(lin_ok, lin_m2, tl.minimum(lo_u + 2 * q, hi_u)).to(tl.uint32)
+            m3_u32 = tl.where(lin_ok, lin_m3, tl.minimum(lo_u + 3 * q, hi_u)).to(tl.uint32)
+
+            acc_above = tl.zeros([block_v], dtype=tl.float32)
+            acc_b3 = tl.zeros([block_v], dtype=tl.float32)
+            acc_b2 = tl.zeros([block_v], dtype=tl.float32)
+            acc_b1 = tl.zeros([block_v], dtype=tl.float32)
+            acc_b0 = tl.zeros([block_v], dtype=tl.float32)
+            acc_min_u = tl.full([block_v], 0xFFFFFFFF, dtype=tl.uint32)
+            acc_max_u = tl.zeros([block_v], dtype=tl.uint32)
+
+            for tile_idx in range(total_tiles):
+                z_2d, _offs, valid_2d = _load_penalized_scaled_tile(
+                    logits_row_ptr,
+                    bitmask_row_ptr,
+                    state_row_ptr,
+                    draft_row_ptr,
+                    tile_idx,
+                    vocab_size,
+                    slot_active,
+                    step_j,
+                    pres_pen,
+                    freq_pen,
+                    rep_pen,
+                    inv_t,
+                    has_bitmask=has_bitmask,
+                    penalty_state_mode=penalty_state_mode,
+                    has_intra_round=has_intra_round,
+                    block_v=block_v,
+                )
+                z = tl.reshape(z_2d, [block_v])
+                valid = tl.reshape(valid_2d, [block_v])
+                fin = valid & (z > -float("inf"))
+                u32 = f32_to_sortable_u32(z)
+                in_ge_lo = fin & (u32 >= lo_u32)
+                e = tl.where(in_ge_lo, tl.exp(z - global_max), 0.0)
+                in_rng = in_ge_lo & (e > 0.0) & (u32 <= hi_u32)
+
+                acc_above += tl.where(fin & (u32 > hi_u32), e, 0.0)
+                acc_min_u = tl.minimum(acc_min_u, tl.where(in_rng, u32, u_max_sent))
+                acc_max_u = tl.maximum(acc_max_u, tl.where(in_rng, u32, u_min_sent))
+                acc_b3 += tl.where(in_rng & (u32 >= m3_u32), e, 0.0)
+                acc_b2 += tl.where(in_rng & (u32 >= m2_u32) & (u32 < m3_u32), e, 0.0)
+                acc_b1 += tl.where(in_rng & (u32 >= m1_u32) & (u32 < m2_u32), e, 0.0)
+                acc_b0 += tl.where(in_rng & (u32 < m1_u32), e, 0.0)
+
+            s_above = tl.sum(acc_above, axis=0)
+            s_3 = tl.sum(acc_b3, axis=0)
+            s_2 = tl.sum(acc_b2, axis=0)
+            s_1 = tl.sum(acc_b1, axis=0)
+            s_0 = tl.sum(acc_b0, axis=0)
+            rng_min_u = tl.min(acc_min_u, axis=0).to(tl.int64)
+            rng_max_u = tl.max(acc_max_u, axis=0).to(tl.int64)
+
+            m_above = s_above * inv_sum_k
+            m_c3 = (s_above + s_3) * inv_sum_k
+            m_c2 = (s_above + s_3 + s_2) * inv_sum_k
+            m_c1 = (s_above + s_3 + s_2 + s_1) * inv_sum_k
+            m_c0 = (s_above + s_3 + s_2 + s_1 + s_0) * inv_sum_k
+
+            if (m_above >= top_p) | (m_c0 < top_p):
+                if (it == 0) & ((lo_u != base_lo_u) | (hi_u != max_u_i64)):
+                    lo_u = base_lo_u
+                    hi_u = max_u_i64
+                elif (lo_u == base_lo_u) & (hi_u == max_u_i64):
+                    lo_u = hi_u + 1
+                elif m_above >= top_p:
+                    tau_p_u = hi_u
+                    mass_gt_p = m_above
+                    p_tau_p = tl.cast(0.0, tl.float32)
+                    found_p = tl.cast(1, tl.int1)
+                else:
+                    tau_p_u = lo_u
+                    mass_gt_p = m_c0
+                    p_tau_p = tl.cast(0.0, tl.float32)
+                    found_p = tl.cast(1, tl.int1)
+            elif rng_min_u >= rng_max_u:
+                tau_p_u = rng_min_u
+                mass_gt_p = m_above
+                p_tau_p = (
+                    tl.exp(sortable_u32_to_f32(rng_min_u.to(tl.uint32)) - global_max) * inv_sum_k
+                )
+                found_p = tl.cast(1, tl.int1)
+            else:
+                m1_i64 = m1_u32.to(tl.int64)
+                m2_i64 = m2_u32.to(tl.int64)
+                m3_i64 = m3_u32.to(tl.int64)
+                win_gt = tl.where(
+                    m_c3 >= top_p,
+                    m_above,
+                    tl.where(m_c2 >= top_p, m_c3, tl.where(m_c1 >= top_p, m_c2, m_c1)),
+                )
+                cand_lo = tl.where(
+                    m_c3 >= top_p,
+                    m3_i64,
+                    tl.where(m_c2 >= top_p, m2_i64, tl.where(m_c1 >= top_p, m1_i64, lo_u)),
+                )
+                cand_hi = tl.where(
+                    m_c3 >= top_p,
+                    hi_u,
+                    tl.where(
+                        m_c2 >= top_p,
+                        m3_i64 - 1,
+                        tl.where(m_c1 >= top_p, m2_i64 - 1, m1_i64 - 1),
+                    ),
+                )
+                new_lo = tl.maximum(cand_lo, rng_min_u)
+                new_hi = tl.minimum(cand_hi, rng_max_u)
+
+                if new_lo >= new_hi:
+                    tau_p_u = new_lo
+                    mass_gt_p = win_gt
+                    p_tau_p = (
+                        tl.exp(sortable_u32_to_f32(new_lo.to(tl.uint32)) - global_max) * inv_sum_k
+                    )
+                    found_p = tl.cast(1, tl.int1)
+                else:
+                    lo_u = new_lo
+                    hi_u = new_hi
+
+    if not found_p:
+        tau_p_u = tau_k_u
+        mass_gt_p = tl.cast(0.0, tl.float32)
+        p_tau_p = tl.cast(0.0, tl.float32)
+    return tau_p_u, mass_gt_p, p_tau_p
+
+
+@triton.jit
+def _stage3_find_exact_thresholds(
     logits_row_ptr,
     bitmask_row_ptr,
     state_row_ptr,
@@ -193,8 +389,6 @@ def _stage3_find_exact_thresholds(  # noqa: C901 - exact Stage-3 threshold searc
     max_u_i64 = f32_to_sortable_u32(global_max).to(tl.int64)
     min_fin_u = tl.cast(_U32_MIN_FINITE, tl.int64)
     total_tiles = tl.cdiv(vocab_size, block_v)
-    u_max_sent = tl.cast(0xFFFFFFFF, tl.uint32)
-    u_min_sent = tl.cast(0, tl.uint32)
 
     eff_k = tl.where((top_k <= 0) | (top_k >= vocab_size), vocab_size, top_k)
     need_sum_k = (top_p > 0.0) & (top_p < 1.0)
@@ -283,15 +477,12 @@ def _stage3_find_exact_thresholds(  # noqa: C901 - exact Stage-3 threshold searc
         p_tau_p = tl.cast(1.0, tl.float32)
     elif (top_p < 1.0) & (sum_exp_k > 0.0):
         inv_sum_k = 1.0 / sum_exp_k
-        found_p = tl.cast(0, tl.int1)
         if found_k & (best_sum_gt * inv_sum_k < top_p):
             tau_k_f32 = sortable_u32_to_f32(tau_k_u.to(tl.uint32))
             tau_p_u = tau_k_u
             mass_gt_p = best_sum_gt * inv_sum_k
             p_tau_p = tl.exp(tau_k_f32 - global_max) * inv_sum_k
-            found_p = tl.cast(1, tl.int1)
-
-        if not found_p:
+        else:
             exp_floor_u = tl.where(
                 global_max > -3.0e38,
                 f32_to_sortable_u32(global_max - 90.0).to(tl.int64),
@@ -299,165 +490,32 @@ def _stage3_find_exact_thresholds(  # noqa: C901 - exact Stage-3 threshold searc
             )
             min_valid_u = tl.where(found_k, tau_k_u + 1, min_fin_u)
             base_lo_u = tl.minimum(tl.maximum(min_valid_u, exp_floor_u), max_u_i64)
-            if eff_k >= vocab_size:
-                hi_u = tl.maximum(tl.minimum(max_u_i64, fb_hi_seed), base_lo_u)
-                lo_u = tl.minimum(tl.maximum(base_lo_u, fb_lo_seed), hi_u)
-            else:
-                lo_u = base_lo_u
-                hi_u = max_u_i64
-
-            for it in range(21):
-                if (not found_p) & (lo_u <= hi_u):
-                    span = hi_u - lo_u
-                    lo_u32 = lo_u.to(tl.uint32)
-                    hi_u32 = hi_u.to(tl.uint32)
-                    lo_f32 = sortable_u32_to_f32(lo_u32)
-                    hi_f32 = sortable_u32_to_f32(hi_u32)
-                    span_f = hi_f32 - lo_f32
-                    q_f = span_f * 0.25
-                    lin_m1 = f32_to_sortable_u32(lo_f32 + q_f).to(tl.int64)
-                    lin_m2 = f32_to_sortable_u32(lo_f32 + 2.0 * q_f).to(tl.int64)
-                    lin_m3 = f32_to_sortable_u32(lo_f32 + 3.0 * q_f).to(tl.int64)
-                    # Use linear-z splits for the first 4 passes to jump cleanly across 0.0, then
-                    # switch to exact uint32 4-way subdivision (<= 16 passes guaranteed for 32-bit).
-                    lin_ok = (
-                        (it < 4)
-                        & (span > 16)
-                        & (span_f > 0.0)
-                        & (span_f < 1e30)
-                        & (lin_m1 > lo_u)
-                        & (lin_m2 > lin_m1)
-                        & (lin_m3 > lin_m2)
-                        & (lin_m3 < hi_u)
-                    )
-                    q = (span + 4) >> 2
-                    m1_u32 = tl.where(lin_ok, lin_m1, tl.minimum(lo_u + q, hi_u)).to(tl.uint32)
-                    m2_u32 = tl.where(lin_ok, lin_m2, tl.minimum(lo_u + 2 * q, hi_u)).to(tl.uint32)
-                    m3_u32 = tl.where(lin_ok, lin_m3, tl.minimum(lo_u + 3 * q, hi_u)).to(tl.uint32)
-
-                    acc_above = tl.zeros([block_v], dtype=tl.float32)
-                    acc_b3 = tl.zeros([block_v], dtype=tl.float32)
-                    acc_b2 = tl.zeros([block_v], dtype=tl.float32)
-                    acc_b1 = tl.zeros([block_v], dtype=tl.float32)
-                    acc_b0 = tl.zeros([block_v], dtype=tl.float32)
-                    acc_min_u = tl.full([block_v], 0xFFFFFFFF, dtype=tl.uint32)
-                    acc_max_u = tl.zeros([block_v], dtype=tl.uint32)
-
-                    for tile_idx in range(total_tiles):
-                        z_2d, _offs, valid_2d = _load_penalized_scaled_tile(
-                            logits_row_ptr,
-                            bitmask_row_ptr,
-                            state_row_ptr,
-                            draft_row_ptr,
-                            tile_idx,
-                            vocab_size,
-                            slot_active,
-                            step_j,
-                            pres_pen,
-                            freq_pen,
-                            rep_pen,
-                            inv_t,
-                            has_bitmask=has_bitmask,
-                            penalty_state_mode=penalty_state_mode,
-                            has_intra_round=has_intra_round,
-                            block_v=block_v,
-                        )
-                        z = tl.reshape(z_2d, [block_v])
-                        valid = tl.reshape(valid_2d, [block_v])
-                        fin = valid & (z > -float("inf"))
-                        u32 = f32_to_sortable_u32(z)
-                        in_ge_lo = fin & (u32 >= lo_u32)
-                        e = tl.where(in_ge_lo, tl.exp(z - global_max), 0.0)
-                        in_rng = in_ge_lo & (e > 0.0) & (u32 <= hi_u32)
-
-                        acc_above += tl.where(fin & (u32 > hi_u32), e, 0.0)
-                        acc_min_u = tl.minimum(acc_min_u, tl.where(in_rng, u32, u_max_sent))
-                        acc_max_u = tl.maximum(acc_max_u, tl.where(in_rng, u32, u_min_sent))
-                        acc_b3 += tl.where(in_rng & (u32 >= m3_u32), e, 0.0)
-                        acc_b2 += tl.where(in_rng & (u32 >= m2_u32) & (u32 < m3_u32), e, 0.0)
-                        acc_b1 += tl.where(in_rng & (u32 >= m1_u32) & (u32 < m2_u32), e, 0.0)
-                        acc_b0 += tl.where(in_rng & (u32 < m1_u32), e, 0.0)
-
-                    s_above = tl.sum(acc_above, axis=0)
-                    s_3 = tl.sum(acc_b3, axis=0)
-                    s_2 = tl.sum(acc_b2, axis=0)
-                    s_1 = tl.sum(acc_b1, axis=0)
-                    s_0 = tl.sum(acc_b0, axis=0)
-                    rng_min_u = tl.min(acc_min_u, axis=0).to(tl.int64)
-                    rng_max_u = tl.max(acc_max_u, axis=0).to(tl.int64)
-
-                    m_above = s_above * inv_sum_k
-                    m_c3 = (s_above + s_3) * inv_sum_k
-                    m_c2 = (s_above + s_3 + s_2) * inv_sum_k
-                    m_c1 = (s_above + s_3 + s_2 + s_1) * inv_sum_k
-                    m_c0 = (s_above + s_3 + s_2 + s_1 + s_0) * inv_sum_k
-
-                    if (m_above >= top_p) | (m_c0 < top_p):
-                        if (it == 0) & ((lo_u != base_lo_u) | (hi_u != max_u_i64)):
-                            lo_u = base_lo_u
-                            hi_u = max_u_i64
-                        elif (lo_u == base_lo_u) & (hi_u == max_u_i64):
-                            lo_u = hi_u + 1
-                        elif m_above >= top_p:
-                            tau_p_u = hi_u
-                            mass_gt_p = m_above
-                            p_tau_p = tl.cast(0.0, tl.float32)
-                            found_p = tl.cast(1, tl.int1)
-                        else:
-                            tau_p_u = lo_u
-                            mass_gt_p = m_c0
-                            p_tau_p = tl.cast(0.0, tl.float32)
-                            found_p = tl.cast(1, tl.int1)
-                    elif rng_min_u >= rng_max_u:
-                        tau_p_u = rng_min_u
-                        mass_gt_p = m_above
-                        p_tau_p = (
-                            tl.exp(sortable_u32_to_f32(rng_min_u.to(tl.uint32)) - global_max)
-                            * inv_sum_k
-                        )
-                        found_p = tl.cast(1, tl.int1)
-                    else:
-                        m1_i64 = m1_u32.to(tl.int64)
-                        m2_i64 = m2_u32.to(tl.int64)
-                        m3_i64 = m3_u32.to(tl.int64)
-                        win_gt = tl.where(
-                            m_c3 >= top_p,
-                            m_above,
-                            tl.where(m_c2 >= top_p, m_c3, tl.where(m_c1 >= top_p, m_c2, m_c1)),
-                        )
-                        cand_lo = tl.where(
-                            m_c3 >= top_p,
-                            m3_i64,
-                            tl.where(m_c2 >= top_p, m2_i64, tl.where(m_c1 >= top_p, m1_i64, lo_u)),
-                        )
-                        cand_hi = tl.where(
-                            m_c3 >= top_p,
-                            hi_u,
-                            tl.where(
-                                m_c2 >= top_p,
-                                m3_i64 - 1,
-                                tl.where(m_c1 >= top_p, m2_i64 - 1, m1_i64 - 1),
-                            ),
-                        )
-                        new_lo = tl.maximum(cand_lo, rng_min_u)
-                        new_hi = tl.minimum(cand_hi, rng_max_u)
-
-                        if new_lo >= new_hi:
-                            tau_p_u = new_lo
-                            mass_gt_p = win_gt
-                            p_tau_p = (
-                                tl.exp(sortable_u32_to_f32(new_lo.to(tl.uint32)) - global_max)
-                                * inv_sum_k
-                            )
-                            found_p = tl.cast(1, tl.int1)
-                        else:
-                            lo_u = new_lo
-                            hi_u = new_hi
-
-            if not found_p:
-                tau_p_u = tau_k_u
-                mass_gt_p = tl.cast(0.0, tl.float32)
-                p_tau_p = tl.cast(0.0, tl.float32)
+            tau_p_u, mass_gt_p, p_tau_p = _find_topp_threshold(
+                logits_row_ptr,
+                bitmask_row_ptr,
+                state_row_ptr,
+                draft_row_ptr,
+                vocab_size,
+                global_max,
+                top_p,
+                inv_sum_k,
+                base_lo_u,
+                max_u_i64,
+                fb_lo_seed,
+                fb_hi_seed,
+                eff_k >= vocab_size,
+                tau_k_u,
+                slot_active,
+                step_j,
+                pres_pen,
+                freq_pen,
+                rep_pen,
+                inv_t,
+                has_bitmask=has_bitmask,
+                penalty_state_mode=penalty_state_mode,
+                has_intra_round=has_intra_round,
+                block_v=block_v,
+            )
 
     return tau_k_u, tie_quota_k, sum_exp_k, tau_p_u, mass_gt_p, p_tau_p
 

@@ -19,11 +19,11 @@ import triton.language as tl
 
 from piper_kernels._triton.primitives import (
     arrive_last_cta,
-    f32_to_sortable_u32,
     gdc_launch_dependents,
     gdc_wait,
-    sortable_u32_to_f32,
+    pack_f32_topk_key,
     splitk_tile_bounds,
+    unpack_f32_topk_key,
 )
 from piper_kernels._triton.warp32 import convrot_quantize_row_warp32
 
@@ -77,14 +77,9 @@ def _sum_splitk_partials(
 @triton.jit
 def _select_topk_u64(sel, mask_e, offs_e, block_k_out: tl.constexpr):
     """Select exact FP32 top-k values and lowest-index tie-broken IDs via ``tl.topk``."""
-    u_sel = f32_to_sortable_u32(sel)
-    inv_idx = tl.cast(0xFFFFFFFF, tl.uint32) - offs_e.to(tl.uint32)
-    keys = tl.where(
-        mask_e, (u_sel.to(tl.uint64) << 32) | inv_idx.to(tl.uint64), tl.cast(0, tl.uint64)
-    )
+    keys = pack_f32_topk_key(sel, offs_e, mask_e)
     top_keys = tl.topk(keys, block_k_out, descending=True)
-    out_ids = (tl.cast(0xFFFFFFFF, tl.uint32) - (top_keys & 0xFFFFFFFF).to(tl.uint32)).to(tl.int32)
-    out_vals = sortable_u32_to_f32((top_keys >> 32).to(tl.uint32))
+    out_vals, out_ids = unpack_f32_topk_key(top_keys)
     return out_ids, out_vals
 
 

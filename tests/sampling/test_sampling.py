@@ -1562,9 +1562,9 @@ def test_gpu_vocab_topk_fast_path_parity_and_launches(dtype: torch.dtype, vocab_
     rv1, ri1 = vocab_topk_reference(logits, 1)
     assert torch.equal(v1, rv1)
     assert torch.equal(i1, ri1)
-    assert "sampling_vocab_stage1_stats_kernel" in launches_k1
+    assert "sampling_topk_stage1_stats_kernel" in launches_k1
     assert "sampling_topk_stage1_reduce_kernel" in launches_k1
-    assert "sampling_vocab_stage3_compact_kernel" not in launches_k1
+    assert "sampling_topk_stage3_compact_kernel" not in launches_k1
     assert "sampling_topk_stage4_top64_kernel" not in launches_k1
     assert "sampling_topk_stage5_fallback_kernel" not in launches_k1
 
@@ -1577,6 +1577,7 @@ def test_gpu_vocab_topk_fast_path_parity_and_launches(dtype: torch.dtype, vocab_
         rvk, rik = vocab_topk_reference(logits, k)
         assert torch.equal(vk, rvk)
         assert torch.equal(ik, rik)
+        assert "sampling_topk_stage3_compact_kernel" in launches_fk
         assert "sampling_topk_stage4_top64_kernel" in launches_fk
 
     assert torch.equal(logits, logits_orig)
@@ -1677,7 +1678,7 @@ def test_gpu_speculative_verify_block_verification_parity_and_launches() -> None
             torch.randn(b, k, v, device="cuda", dtype=torch.float32) * 0.5, dim=-1
         ).to(dtype)
 
-        # Stage 4c must NOT launch for Dirac draft_probs=None or greedy T=0.
+        # Stochastic verify uses 7 launches (fused Stage 4b; no separate Stage 4c kernel).
         with capture_triton_launches() as launches_dirac:
             ot, na, nt = speculative_verify(
                 tlog_fast,
@@ -1690,7 +1691,8 @@ def test_gpu_speculative_verify_block_verification_parity_and_launches() -> None
                 pos=3,
                 block_verification=True,
             )
-        assert "sampling_verify_stage4c_block_residual_fallback_kernel" not in launches_dirac
+        assert "sampling_verify_stage4b_fallback_kernel" in launches_dirac
+        assert len(launches_dirac) == 7
         rot, rna, rnt = speculative_verify_reference(
             tlog_fast,
             dt,
@@ -1710,7 +1712,7 @@ def test_gpu_speculative_verify_block_verification_parity_and_launches() -> None
             ot_g, na_g, nt_g = speculative_verify(
                 tlog_fast, dt, dp, temperature=0.0, seed=11, pos=3, block_verification=True
             )
-        assert "sampling_verify_stage4c_block_residual_fallback_kernel" not in launches_greedy
+        assert "sampling_verify_stage4b_fallback_kernel" not in launches_greedy
         rot_g, rna_g, rnt_g = speculative_verify_reference(
             tlog_fast, dt, dp, temperature=0.0, seed=11, pos=3, block_verification=True
         )
@@ -1735,7 +1737,8 @@ def test_gpu_speculative_verify_block_verification_parity_and_launches() -> None
                     pos=5,
                     block_verification=True,
                 )
-            assert "sampling_verify_stage4c_block_residual_fallback_kernel" in launches_dense
+            assert "sampling_verify_stage4b_fallback_kernel" in launches_dense
+            assert len(launches_dense) == 7
             rot_d, rna_d, rnt_d = speculative_verify_reference(
                 tlog_case,
                 dt,

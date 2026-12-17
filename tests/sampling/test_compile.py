@@ -12,6 +12,8 @@ from _compile_resources import (
 from triton.compiler import ASTSource
 
 from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels.ops._sampling._amd.backend import BACKEND as AMD_BACKEND
+from piper_kernels.ops._sampling._nvidia.backend import BACKEND as NVIDIA_BACKEND
 from piper_kernels.ops._sampling.contracts import (
     COMPACT_CAP,
     FAST_TOP_K,
@@ -22,12 +24,13 @@ from piper_kernels.ops._sampling.contracts import (
     REDUCE_CHUNK_TILE,
     SamplingInputs,
 )
-from piper_kernels.ops._sampling.dispatch import select_sampling_plan
 from piper_kernels.ops._sampling.kernels import (
     sampling_topk_stage1_reduce_kernel,
+    sampling_topk_stage1_stats_kernel,
+    sampling_topk_stage3_compact_kernel,
     sampling_topk_stage4_top64_kernel,
     sampling_topk_stage5_fallback_kernel,
-    sampling_verify_stage4c_block_residual_fallback_kernel,
+    sampling_verify_stage4b_fallback_kernel,
     sampling_verify_stage5_accept_and_sample_kernel,
     sampling_verify_stage5b_fallback_sample_kernel,
 )
@@ -46,6 +49,17 @@ def _with_none_ptrs(
     return sig, consts
 
 
+_TOPK_STAGE1_STATS_SIG: dict[str, str] = {
+    "logits_ptr": "*bf16",
+    "chunk_max_ptr": "*fp32",
+    "chunk_arg_ptr": "*i64",
+    "chunk_anchor_ptr": "*fp32",
+    "chunk_hist_ptr": "*i32",
+    "vocab_size": "i32",
+    "num_chunks": "i32",
+    "stride_logits_row": "i64",
+}
+
 _TOPK_STAGE1_SIG: dict[str, str] = {
     "chunk_max_ptr": "*fp32",
     "chunk_arg_ptr": "*i64",
@@ -59,6 +73,16 @@ _TOPK_STAGE1_SIG: dict[str, str] = {
     "resolved_ptr": "*i32",
     "k": "i32",
     "num_chunks": "i32",
+}
+
+_TOPK_STAGE3_COMPACT_SIG: dict[str, str] = {
+    "logits_ptr": "*bf16",
+    "tau_ptr": "*fp32",
+    "cnt_ptr": "*i32",
+    "cand_keys_ptr": "*i64",
+    "vocab_size": "i32",
+    "num_chunks": "i32",
+    "stride_logits_row": "i64",
 }
 
 _TOPK_STAGE4_SIG: dict[str, str] = {
@@ -83,7 +107,7 @@ _TOPK_STAGE5_SIG: dict[str, str] = {
     "stride_logits_row": "i64",
 }
 
-_VERIFY_STAGE4C_SIG: dict[str, str] = {
+_VERIFY_STAGE4B_SIG: dict[str, str] = {
     "logits_ptr": "*bf16",
     "draft_tokens_ptr": "*i64",
     "draft_probs_ptr": "*fp32",
@@ -93,6 +117,7 @@ _VERIFY_STAGE4C_SIG: dict[str, str] = {
     "state_ptr": "*i32",
     "state_indices_ptr": "*i32",
     "temp_ptr": "*fp32",
+    "topk_ptr": "*i32",
     "topp_ptr": "*fp32",
     "minp_ptr": "*fp32",
     "pres_ptr": "*fp32",
@@ -100,6 +125,8 @@ _VERIFY_STAGE4C_SIG: dict[str, str] = {
     "rep_ptr": "*fp32",
     "argmax_ptr": "*i32",
     "gmax_ptr": "*fp32",
+    "gsum_ptr": "*fp32",
+    "fb_bounds_ptr": "*i64",
     "resolved_ptr": "*i32",
     "p_draft_ptr": "*fp32",
     "fb_i64_ptr": "*i64",
@@ -117,6 +144,7 @@ _VERIFY_STAGE4C_SIG: dict[str, str] = {
     "stride_state_row": "i64",
     "ctrl_row_mask": "i32",
     "temp_default": "fp32",
+    "topk_default": "i64",
     "topp_default": "fp32",
     "minp_default": "fp32",
     "pres_default": "fp32",
@@ -218,15 +246,41 @@ _COMMON_OPTIONAL_STEP_PTRS = (
 def _sampling_kernel_cases(
     acc_target: AcceleratorTarget,
 ) -> list[tuple[str, ASTSource, dict[str, object]]]:
-    plan = select_sampling_plan(
+    backend = NVIDIA_BACKEND if acc_target.is_nvidia_cuda else AMD_BACKEND
+    plan = backend.plan(
         acc_target,
         SamplingInputs(num_rows=64, vocab_size=151_936),
         sm_count=64,
     )
+    stage1_opts: dict[str, object] = {"num_warps": plan.stage1_warps}
+    compact_opts: dict[str, object] = {"num_warps": plan.compact_warps}
     reduce_opts: dict[str, object] = {"num_warps": plan.reduce_warps}
     fallback_opts: dict[str, object] = {"num_warps": plan.fallback_warps}
 
     cases: list[tuple[str, ASTSource, dict[str, object]]] = []
+
+    for need_hist in (False, True):
+        ts1_sig, ts1_consts = _with_none_ptrs(
+            _TOPK_STAGE1_STATS_SIG,
+            {
+                "need_hist": need_hist,
+                "block_v": plan.block_v,
+                "hist_bins": HIST_BINS,
+                "bin_scale": HIST_BIN_SCALE,
+            },
+            ("chunk_anchor_ptr", "chunk_hist_ptr") if not need_hist else (),
+        )
+        cases.append(
+            (
+                f"topk_stage1_stats_hist={need_hist}",
+                ASTSource(
+                    fn=sampling_topk_stage1_stats_kernel,
+                    signature=ts1_sig,
+                    constexprs=ts1_consts,
+                ),
+                stage1_opts,
+            )
+        )
 
     for is_k1 in (True, False):
         s1_sig, s1_consts = _with_none_ptrs(
@@ -263,6 +317,17 @@ def _sampling_kernel_cases(
 
     cases.append(
         (
+            "topk_stage3_compact",
+            ASTSource(
+                fn=sampling_topk_stage3_compact_kernel,
+                signature=_TOPK_STAGE3_COMPACT_SIG,
+                constexprs={"block_v": plan.block_v, "compact_cap": COMPACT_CAP},
+            ),
+            compact_opts,
+        )
+    )
+    cases.append(
+        (
             "topk_stage4_top64",
             ASTSource(
                 fn=sampling_topk_stage4_top64_kernel,
@@ -289,29 +354,38 @@ def _sampling_kernel_cases(
         )
     )
 
-    s4c_sig, s4c_consts = _with_none_ptrs(
-        _VERIFY_STAGE4C_SIG,
-        {
-            "has_valid_len": False,
-            "is_ragged": False,
-            "has_bitmask": False,
-            "penalty_state_mode": 0,
-            "has_state_indices": False,
-            "block_v": plan.fallback_block_v,
-        },
-        _COMMON_OPTIONAL_STEP_PTRS,
-    )
-    cases.append(
-        (
-            "verify_stage4c_block_dense",
-            ASTSource(
-                fn=sampling_verify_stage4c_block_residual_fallback_kernel,
-                signature=s4c_sig,
-                constexprs=s4c_consts,
-            ),
-            fallback_opts,
+    for label, block_dense_res in (
+        ("verify_stage4b_leviathan", False),
+        ("verify_stage4b_block_dense", True),
+    ):
+        none_4b = [*_COMMON_OPTIONAL_STEP_PTRS, "topk_ptr"]
+        if not block_dense_res:
+            none_4b.extend(("draft_probs_ptr", "fb_res_mass_ptr"))
+        s4b_sig, s4b_consts = _with_none_ptrs(
+            _VERIFY_STAGE4B_SIG,
+            {
+                "has_valid_len": False,
+                "is_ragged": False,
+                "has_bitmask": False,
+                "penalty_state_mode": 0,
+                "has_state_indices": False,
+                "block_dense_residual": block_dense_res,
+                "block_v": plan.fallback_block_v,
+                "radix_bins": RADIX_BINS,
+            },
+            tuple(none_4b),
         )
-    )
+        cases.append(
+            (
+                label,
+                ASTSource(
+                    fn=sampling_verify_stage4b_fallback_kernel,
+                    signature=s4b_sig,
+                    constexprs=s4b_consts,
+                ),
+                fallback_opts,
+            )
+        )
 
     for label, need_stoch, has_dp, block_v in (
         ("verify_stage5_greedy", False, False, False),
@@ -319,6 +393,7 @@ def _sampling_kernel_cases(
         ("verify_stage5_block_dense", True, True, True),
     ):
         none_ptrs: list[str] = ["valid_len_ptr", "temp_ptr", "seed_ptr", "pos_ptr"]
+        has_fb_rm = need_stoch and has_dp and block_v
         if not need_stoch:
             none_ptrs.extend(
                 (
@@ -338,6 +413,7 @@ def _sampling_kernel_cases(
             _VERIFY_STAGE5_SIG,
             {
                 "has_draft_probs": has_dp,
+                "has_fb_res_mass": has_fb_rm,
                 "has_valid_len": False,
                 "need_stochastic": need_stoch,
                 "block_verification": block_v,

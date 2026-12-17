@@ -10,16 +10,23 @@ from __future__ import annotations
 import triton
 import triton.language as tl
 
-from piper_kernels._triton.primitives import f32_to_sortable_u32
+from piper_kernels._triton.primitives import (
+    f32_to_sortable_u32,
+    pack_f32_topk_key,
+    splitk_tile_bounds,
+    unpack_f32_topk_key,
+)
 
 from ._fallback import _radix_find_topk_threshold, _topk_tie_quota_mask
 from ._primitives import (
     _U32_NEG_INF,
     _U32_POS_INF,
+    _bins_to_u32_bracket,
+    _load_compacted_top64,
     _merge_chunk_histograms,
-    _pack_topk_keys,
     _reduce_chunk_max_and_argmax,
-    _unpack_topk_keys,
+    _shift_update_chunk_hist,
+    _snap_hist_anchor,
 )
 
 
@@ -35,6 +42,67 @@ def _store_topk_row(out_vals_ptr, out_ids_ptr, row_i64, k, vals, ids, fast_k: tl
         mask=k_mask,
     )
     tl.store(out_ids_ptr + row_i64 * k_i64 + offs_k, ids.to(tl.int64), mask=k_mask)
+
+
+@triton.jit
+def sampling_topk_stage1_stats_kernel(
+    logits_ptr,
+    chunk_max_ptr,
+    chunk_arg_ptr,
+    chunk_anchor_ptr,
+    chunk_hist_ptr,
+    vocab_size,
+    num_chunks,
+    stride_logits_row,
+    need_hist: tl.constexpr,
+    block_v: tl.constexpr,
+    hist_bins: tl.constexpr,
+    bin_scale: tl.constexpr,
+):
+    """Stage 1a for ``vocab_topk``: chunked raw-logit max, argmax key, and gap histogram."""
+    row = tl.program_id(0)
+    chunk_id = tl.program_id(1)
+    row_i64 = row.to(tl.int64)
+    logits_row_ptr = logits_ptr + row_i64 * stride_logits_row
+    total_tiles = tl.cdiv(vocab_size, block_v)
+    t_start, t_end = splitk_tile_bounds(total_tiles, chunk_id, num_chunks)
+
+    chunk_max = tl.cast(-float("inf"), tl.float32)
+    best_key = tl.cast(0, tl.uint64)
+    anchor = tl.cast(-float("inf"), tl.float32)
+    h = tl.zeros([hist_bins], dtype=tl.int32)
+    offs_h = tl.arange(0, hist_bins)
+
+    for tile_idx in range(t_start, t_end):
+        offs = tile_idx * block_v + tl.arange(0, block_v)
+        valid = offs < vocab_size
+        z = tl.load(logits_row_ptr + offs.to(tl.int64), mask=valid, other=-float("inf")).to(
+            tl.float32
+        )
+        tile_max = tl.max(z)
+        if tile_max > -float("inf"):
+            if tile_max >= chunk_max:
+                tile_arg = tl.min(tl.where(valid & (z == tile_max), offs, vocab_size))
+                best_key = tl.maximum(best_key, pack_f32_topk_key(tile_max, tile_arg))
+            chunk_max = tl.maximum(chunk_max, tile_max)
+            if need_hist:
+                h, anchor = _shift_update_chunk_hist(
+                    h,
+                    anchor,
+                    tile_max,
+                    z,
+                    valid,
+                    block_v=block_v,
+                    hist_bins=hist_bins,
+                    bin_scale=bin_scale,
+                )
+
+    out_slot = row_i64 * num_chunks + chunk_id.to(tl.int64)
+    tl.store(chunk_max_ptr + out_slot, chunk_max)
+    tl.store(chunk_arg_ptr + out_slot, best_key.to(tl.int64, bitcast=True))
+    if need_hist:
+        tl.store(chunk_anchor_ptr + out_slot, anchor)
+        tl.store(chunk_hist_ptr + out_slot * hist_bins + offs_h, h)
 
 
 @triton.jit
@@ -90,7 +158,7 @@ def sampling_topk_stage1_reduce_kernel(
         inv_scale: tl.constexpr = 1.0 / bin_scale
         last_bin: tl.constexpr = hist_bins - 1
         lattice_ok = tl.abs(g_max) <= 1e5
-        g_anchor = tl.where(lattice_ok, tl.ceil(g_max * bin_scale) * inv_scale, g_max)
+        g_anchor = _snap_hist_anchor(g_max, 1e5, bin_scale=bin_scale)
         h_total = _merge_chunk_histograms(
             chunk_anchor_ptr,
             chunk_hist_ptr,
@@ -127,12 +195,16 @@ def sampling_topk_stage1_reduce_kernel(
             else:
                 tau = tl.cast(float("inf"), tl.float32)
 
-            eps_b = tl.maximum(1e-3, tl.abs(g_max) * 1e-4)
-            hi_f = tl.minimum(g_max, g_anchor - b_cut.to(tl.float32) * inv_scale + eps_b)
-            fb_hi_u = tl.minimum(f32_to_sortable_u32(hi_f).to(tl.int64), max_u_i64)
-            lo_f = g_anchor - (b_cut + 1).to(tl.float32) * inv_scale - eps_b
-            lo_raw = tl.where(b_cut < last_bin, f32_to_sortable_u32(lo_f).to(tl.int64), min_all_u)
-            fb_lo_u = tl.minimum(tl.maximum(lo_raw, min_all_u), fb_hi_u)
+            fb_lo_u, fb_hi_u = _bins_to_u32_bracket(
+                g_max,
+                g_anchor,
+                b_cut,
+                b_cut,
+                min_all_u,
+                max_u_i64,
+                hist_bins=hist_bins,
+                bin_scale=bin_scale,
+            )
 
         tl.store(tau_ptr + row_i64, tau)
         fb_base = row_i64 * 2
@@ -140,6 +212,50 @@ def sampling_topk_stage1_reduce_kernel(
         tl.store(fb_bounds_ptr + fb_base + 1, fb_hi_u)
         tl.store(cnt_ptr + row_i64, tl.cast(0, tl.int32))
         tl.store(resolved_ptr + row_i64, tl.cast(0, tl.int32))
+
+
+@triton.jit
+def sampling_topk_stage3_compact_kernel(
+    logits_ptr,
+    tau_ptr,
+    cnt_ptr,
+    cand_keys_ptr,
+    vocab_size,
+    num_chunks,
+    stride_logits_row,
+    block_v: tl.constexpr,
+    compact_cap: tl.constexpr,
+):
+    """Stage 2 for ``vocab_topk``: compact raw tokens with ``z >= tau`` into ``cand_keys``."""
+    row = tl.program_id(0)
+    chunk_id = tl.program_id(1)
+    row_i64 = row.to(tl.int64)
+    tau = tl.load(tau_ptr + row_i64)
+    if tau == float("inf"):
+        return
+
+    logits_row_ptr = logits_ptr + row_i64 * stride_logits_row
+    total_tiles = tl.cdiv(vocab_size, block_v)
+    t_start, t_end = splitk_tile_bounds(total_tiles, chunk_id, num_chunks)
+    cand_row_ptr = cand_keys_ptr + row_i64 * compact_cap
+
+    for tile_idx in range(t_start, t_end):
+        offs = tile_idx * block_v + tl.arange(0, block_v)
+        valid = offs < vocab_size
+        z = tl.load(logits_row_ptr + offs.to(tl.int64), mask=valid, other=-float("inf")).to(
+            tl.float32
+        )
+        tile_max = tl.max(z)
+        if (tile_max > -float("inf")) & (tile_max >= tau):
+            hit = valid & (z > -float("inf")) & (z >= tau)
+            pos = tl.atomic_add(
+                cnt_ptr + row_i64 + tl.zeros(z.shape, dtype=tl.int64),
+                tl.full(z.shape, 1, dtype=tl.int32),
+                mask=hit,
+            )
+            ok = hit & (pos < compact_cap)
+            keys = pack_f32_topk_key(z, offs, hit)
+            tl.store(cand_row_ptr + pos.to(tl.int64), keys.to(tl.int64, bitcast=True), mask=ok)
 
 
 @triton.jit
@@ -166,14 +282,9 @@ def sampling_topk_stage4_top64_kernel(
     if (actual_cnt < k) | (actual_cnt > compact_cap):
         return
 
-    offs_c = tl.arange(0, compact_cap)
-    cand_keys = tl.load(
-        cand_keys_ptr + row_i64 * compact_cap + offs_c,
-        mask=offs_c < actual_cnt,
-        other=0,
-    ).to(tl.uint64, bitcast=True)
-    top_keys = tl.topk(cand_keys, fast_k, descending=True)
-    vals, ids, _finite_k = _unpack_topk_keys(top_keys)
+    vals, ids = _load_compacted_top64(
+        cand_keys_ptr, row_i64, actual_cnt, fast_k=fast_k, compact_cap=compact_cap
+    )
     _store_topk_row(out_vals_ptr, out_ids_ptr, row_i64, k, vals, ids, fast_k=fast_k)
     tl.store(resolved_ptr + row_i64, tl.cast(1, tl.int32))
 
@@ -254,7 +365,7 @@ def sampling_topk_stage5_fallback_kernel(
             if take_cnt > 0:
                 local_pos = tl.cumsum(take.to(tl.int32), axis=0).to(tl.int64) - 1
                 dst = write_pos + local_pos
-                keys = _pack_topk_keys(z, offs, take)
+                keys = pack_f32_topk_key(z, offs, take)
                 tl.store(
                     keys_row_ptr + dst, keys.to(tl.int64, bitcast=True), mask=take & (dst < k_i64)
                 )
@@ -262,5 +373,5 @@ def sampling_topk_stage5_fallback_kernel(
 
     offs_k = tl.arange(0, fast_k)
     keys = tl.load(keys_row_ptr + offs_k, mask=offs_k < k, other=0).to(tl.uint64, bitcast=True)
-    vals, ids, _finite_k = _unpack_topk_keys(tl.sort(keys, descending=True))
+    vals, ids = unpack_f32_topk_key(tl.sort(keys, descending=True))
     _store_topk_row(out_vals_ptr, out_ids_ptr, row_i64, k, vals, ids, fast_k=fast_k)

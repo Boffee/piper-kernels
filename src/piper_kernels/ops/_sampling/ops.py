@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Any, Literal, overload
+from dataclasses import dataclass
+from typing import Literal, overload
 
 import torch
 
@@ -10,17 +11,17 @@ from piper_kernels._validation import PrevalidationSlot, is_fake_or_compiling, r
 
 from . import dispatch
 from .validation import (
-    ValidatedSamplingControls,
+    SamplingControls,
     require_supported_sampling_device,
     validate_speculative_verify,
     validate_top_k_top_p_sample,
     validate_vocab_topk,
 )
 
-_PREVALIDATED_SAMPLE: PrevalidationSlot[ValidatedSamplingControls] = PrevalidationSlot(
+_PREVALIDATED_SAMPLE: PrevalidationSlot[SamplingControls] = PrevalidationSlot(
     "sampling_top_k_top_p_validated_state"
 )
-_PREVALIDATED_VERIFY: PrevalidationSlot[ValidatedSamplingControls] = PrevalidationSlot(
+_PREVALIDATED_VERIFY: PrevalidationSlot[SamplingControls] = PrevalidationSlot(
     "sampling_speculative_verify_validated_state"
 )
 _PREVALIDATED_TOPK: PrevalidationSlot[int] = PrevalidationSlot("sampling_vocab_topk_validated_k")
@@ -61,80 +62,64 @@ def _pick[T](scalar: T, tensor: torch.Tensor | None) -> T | torch.Tensor:
     return scalar if tensor is None else tensor
 
 
-def _controls_to_op_args(c: ValidatedSamplingControls) -> tuple[Any, ...]:
-    return (
-        c.temperature,
-        c.temperature_tensor,
-        c.top_k,
-        c.top_k_tensor,
-        c.top_p,
-        c.top_p_tensor,
-        c.min_p,
-        c.min_p_tensor,
-        c.presence_penalty,
-        c.presence_penalty_tensor,
-        c.frequency_penalty,
-        c.frequency_penalty_tensor,
-        c.repetition_penalty,
-        c.repetition_penalty_tensor,
-        c.seed,
-        c.seed_tensor,
-        c.pos,
-        c.pos_tensor,
-    )
+@dataclass(frozen=True, slots=True)
+class _RawControls:
+    temperature: float | torch.Tensor
+    top_k: int | torch.Tensor | None
+    top_p: float | torch.Tensor | None
+    min_p: float | torch.Tensor | None
+    presence_penalty: float | torch.Tensor
+    frequency_penalty: float | torch.Tensor
+    repetition_penalty: float | torch.Tensor
+    seed: int | torch.Tensor
+    pos: int | torch.Tensor
+
+    def tensors(self) -> tuple[torch.Tensor, ...]:
+        return _only_tensors(
+            self.temperature,
+            self.top_k,
+            self.top_p,
+            self.min_p,
+            self.presence_penalty,
+            self.frequency_penalty,
+            self.repetition_penalty,
+            self.seed,
+            self.pos,
+        )
 
 
-def _validate_sample(  # noqa: PLR0913 - mirrors public sampling surface
+def _validate_sample(
     logits: torch.Tensor,
+    raw: _RawControls,
     *,
     seen_mask: torch.Tensor | None,
     token_counts: torch.Tensor | None,
     state_indices: torch.Tensor | None,
     token_bitmask: torch.Tensor | None,
-    temperature: float | torch.Tensor,
-    top_k: int | torch.Tensor | None,
-    top_p: float | torch.Tensor | None,
-    min_p: float | torch.Tensor | None,
-    presence_penalty: float | torch.Tensor,
-    frequency_penalty: float | torch.Tensor,
-    repetition_penalty: float | torch.Tensor,
-    seed: int | torch.Tensor,
-    pos: int | torch.Tensor,
+    return_probs: bool = False,
     check_target: bool | None,
-) -> tuple[ValidatedSamplingControls, tuple[torch.Tensor, ...]]:
-    tensors = _only_tensors(
-        logits,
-        seen_mask,
-        token_counts,
-        state_indices,
-        token_bitmask,
-        temperature,
-        top_k,
-        top_p,
-        min_p,
-        presence_penalty,
-        frequency_penalty,
-        repetition_penalty,
-        seed,
-        pos,
+) -> tuple[SamplingControls, tuple[torch.Tensor, ...]]:
+    tensors = (
+        *_only_tensors(logits, seen_mask, token_counts, state_indices, token_bitmask),
+        *raw.tensors(),
     )
     reject_autograd(*tensors, operator="top_k_top_p_sample")
     controls = validate_top_k_top_p_sample(
         logits,
-        temperature=temperature,
-        top_k=top_k,
-        top_p=top_p,
-        min_p=min_p,
-        presence_penalty=presence_penalty,
-        frequency_penalty=frequency_penalty,
-        repetition_penalty=repetition_penalty,
+        temperature=raw.temperature,
+        top_k=raw.top_k,
+        top_p=raw.top_p,
+        min_p=raw.min_p,
+        presence_penalty=raw.presence_penalty,
+        frequency_penalty=raw.frequency_penalty,
+        repetition_penalty=raw.repetition_penalty,
         seen_mask=seen_mask,
         token_counts=token_counts,
         state_indices=state_indices,
         token_bitmask=token_bitmask,
-        seed=seed,
-        pos=pos,
-        return_probs=True,
+        seed=raw.seed,
+        pos=raw.pos,
+        return_probs=return_probs,
     )
     require_supported_sampling_device(
         logits.device,
@@ -165,6 +150,7 @@ def _validate_verify(  # noqa: PLR0913 - mirrors public speculative_verify surfa
     target_logits: torch.Tensor,
     draft_tokens: torch.Tensor,
     draft_probs: torch.Tensor | None,
+    raw: _RawControls,
     *,
     valid_len: torch.Tensor | None,
     logit_offsets: torch.Tensor | None,
@@ -172,37 +158,22 @@ def _validate_verify(  # noqa: PLR0913 - mirrors public speculative_verify surfa
     token_counts: torch.Tensor | None,
     state_indices: torch.Tensor | None,
     token_bitmask: torch.Tensor | None,
-    temperature: float | torch.Tensor,
-    top_k: int | torch.Tensor | None,
-    top_p: float | torch.Tensor | None,
-    min_p: float | torch.Tensor | None,
-    presence_penalty: float | torch.Tensor,
-    frequency_penalty: float | torch.Tensor,
-    repetition_penalty: float | torch.Tensor,
-    seed: int | torch.Tensor,
-    pos: int | torch.Tensor,
     block_verification: bool,
     check_target: bool | None,
-) -> tuple[ValidatedSamplingControls, tuple[torch.Tensor, ...]]:
-    tensors = _only_tensors(
-        target_logits,
-        draft_tokens,
-        draft_probs,
-        valid_len,
-        logit_offsets,
-        seen_mask,
-        token_counts,
-        state_indices,
-        token_bitmask,
-        temperature,
-        top_k,
-        top_p,
-        min_p,
-        presence_penalty,
-        frequency_penalty,
-        repetition_penalty,
-        seed,
-        pos,
+) -> tuple[SamplingControls, tuple[torch.Tensor, ...]]:
+    tensors = (
+        *_only_tensors(
+            target_logits,
+            draft_tokens,
+            draft_probs,
+            valid_len,
+            logit_offsets,
+            seen_mask,
+            token_counts,
+            state_indices,
+            token_bitmask,
+        ),
+        *raw.tensors(),
     )
     reject_autograd(*tensors, operator="speculative_verify")
     controls = validate_speculative_verify(
@@ -211,19 +182,19 @@ def _validate_verify(  # noqa: PLR0913 - mirrors public speculative_verify surfa
         draft_probs,
         valid_len=valid_len,
         logit_offsets=logit_offsets,
-        temperature=temperature,
-        top_k=top_k,
-        top_p=top_p,
-        min_p=min_p,
-        presence_penalty=presence_penalty,
-        frequency_penalty=frequency_penalty,
-        repetition_penalty=repetition_penalty,
+        temperature=raw.temperature,
+        top_k=raw.top_k,
+        top_p=raw.top_p,
+        min_p=raw.min_p,
+        presence_penalty=raw.presence_penalty,
+        frequency_penalty=raw.frequency_penalty,
+        repetition_penalty=raw.repetition_penalty,
         seen_mask=seen_mask,
         token_counts=token_counts,
         state_indices=state_indices,
         token_bitmask=token_bitmask,
-        seed=seed,
-        pos=pos,
+        seed=raw.seed,
+        pos=raw.pos,
         block_verification=block_verification,
     )
     require_supported_sampling_device(
@@ -260,39 +231,30 @@ def _top_k_top_p_sample_op(  # noqa: PLR0913, PLR0917
     pos: int = 0,
     pos_tensor: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    tensors = _only_tensors(
-        logits,
-        seen_mask,
-        token_counts,
-        state_indices,
-        token_bitmask,
-        temperature_tensor,
-        top_k_tensor,
-        top_p_tensor,
-        min_p_tensor,
-        presence_penalty_tensor,
-        frequency_penalty_tensor,
-        repetition_penalty_tensor,
-        seed_tensor,
-        pos_tensor,
+    raw = _RawControls(
+        _pick(temperature, temperature_tensor),
+        _pick(top_k, top_k_tensor),
+        _pick(top_p, top_p_tensor),
+        _pick(min_p, min_p_tensor),
+        _pick(presence_penalty, presence_penalty_tensor),
+        _pick(frequency_penalty, frequency_penalty_tensor),
+        _pick(repetition_penalty, repetition_penalty_tensor),
+        _pick(seed, seed_tensor),
+        _pick(pos, pos_tensor),
+    )
+    tensors = (
+        *_only_tensors(logits, seen_mask, token_counts, state_indices, token_bitmask),
+        *raw.tensors(),
     )
     controls = _PREVALIDATED_SAMPLE.consume(tensors)
     if controls is None:
         controls, _ = _validate_sample(
             logits,
+            raw,
             seen_mask=seen_mask,
             token_counts=token_counts,
             state_indices=state_indices,
             token_bitmask=token_bitmask,
-            temperature=_pick(temperature, temperature_tensor),
-            top_k=_pick(top_k, top_k_tensor),
-            top_p=_pick(top_p, top_p_tensor),
-            min_p=_pick(min_p, min_p_tensor),
-            presence_penalty=_pick(presence_penalty, presence_penalty_tensor),
-            frequency_penalty=_pick(frequency_penalty, frequency_penalty_tensor),
-            repetition_penalty=_pick(repetition_penalty, repetition_penalty_tensor),
-            seed=_pick(seed, seed_tensor),
-            pos=_pick(pos, pos_tensor),
             check_target=None,
         )
     if logits.device.type == "meta":
@@ -333,21 +295,24 @@ def _top_k_top_p_sample_fake(  # noqa: PLR0913, PLR0917
     pos: int = 0,
     pos_tensor: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    raw = _RawControls(
+        _pick(temperature, temperature_tensor),
+        _pick(top_k, top_k_tensor),
+        _pick(top_p, top_p_tensor),
+        _pick(min_p, min_p_tensor),
+        _pick(presence_penalty, presence_penalty_tensor),
+        _pick(frequency_penalty, frequency_penalty_tensor),
+        _pick(repetition_penalty, repetition_penalty_tensor),
+        _pick(seed, seed_tensor),
+        _pick(pos, pos_tensor),
+    )
     _validate_sample(
         logits,
+        raw,
         seen_mask=seen_mask,
         token_counts=token_counts,
         state_indices=state_indices,
         token_bitmask=token_bitmask,
-        temperature=_pick(temperature, temperature_tensor),
-        top_k=_pick(top_k, top_k_tensor),
-        top_p=_pick(top_p, top_p_tensor),
-        min_p=_pick(min_p, min_p_tensor),
-        presence_penalty=_pick(presence_penalty, presence_penalty_tensor),
-        frequency_penalty=_pick(frequency_penalty, frequency_penalty_tensor),
-        repetition_penalty=_pick(repetition_penalty, repetition_penalty_tensor),
-        seed=_pick(seed, seed_tensor),
-        pos=_pick(pos, pos_tensor),
         check_target=False,
     )
     return _alloc_sample_outputs(logits)
@@ -400,25 +365,30 @@ def _speculative_verify_op(  # noqa: PLR0913, PLR0917
     pos_tensor: torch.Tensor | None = None,
     block_verification: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    tensors = _only_tensors(
-        target_logits,
-        draft_tokens,
-        draft_probs,
-        valid_len,
-        logit_offsets,
-        seen_mask,
-        token_counts,
-        state_indices,
-        token_bitmask,
-        temperature_tensor,
-        top_k_tensor,
-        top_p_tensor,
-        min_p_tensor,
-        presence_penalty_tensor,
-        frequency_penalty_tensor,
-        repetition_penalty_tensor,
-        seed_tensor,
-        pos_tensor,
+    raw = _RawControls(
+        _pick(temperature, temperature_tensor),
+        _pick(top_k, top_k_tensor),
+        _pick(top_p, top_p_tensor),
+        _pick(min_p, min_p_tensor),
+        _pick(presence_penalty, presence_penalty_tensor),
+        _pick(frequency_penalty, frequency_penalty_tensor),
+        _pick(repetition_penalty, repetition_penalty_tensor),
+        _pick(seed, seed_tensor),
+        _pick(pos, pos_tensor),
+    )
+    tensors = (
+        *_only_tensors(
+            target_logits,
+            draft_tokens,
+            draft_probs,
+            valid_len,
+            logit_offsets,
+            seen_mask,
+            token_counts,
+            state_indices,
+            token_bitmask,
+        ),
+        *raw.tensors(),
     )
     controls = _PREVALIDATED_VERIFY.consume(tensors)
     if controls is None:
@@ -426,21 +396,13 @@ def _speculative_verify_op(  # noqa: PLR0913, PLR0917
             target_logits,
             draft_tokens,
             draft_probs,
+            raw,
             valid_len=valid_len,
             logit_offsets=logit_offsets,
             seen_mask=seen_mask,
             token_counts=token_counts,
             state_indices=state_indices,
             token_bitmask=token_bitmask,
-            temperature=_pick(temperature, temperature_tensor),
-            top_k=_pick(top_k, top_k_tensor),
-            top_p=_pick(top_p, top_p_tensor),
-            min_p=_pick(min_p, min_p_tensor),
-            presence_penalty=_pick(presence_penalty, presence_penalty_tensor),
-            frequency_penalty=_pick(frequency_penalty, frequency_penalty_tensor),
-            repetition_penalty=_pick(repetition_penalty, repetition_penalty_tensor),
-            seed=_pick(seed, seed_tensor),
-            pos=_pick(pos, pos_tensor),
             block_verification=block_verification,
             check_target=None,
         )
@@ -492,25 +454,28 @@ def _speculative_verify_fake(  # noqa: PLR0913, PLR0917
     pos_tensor: torch.Tensor | None = None,
     block_verification: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    raw = _RawControls(
+        _pick(temperature, temperature_tensor),
+        _pick(top_k, top_k_tensor),
+        _pick(top_p, top_p_tensor),
+        _pick(min_p, min_p_tensor),
+        _pick(presence_penalty, presence_penalty_tensor),
+        _pick(frequency_penalty, frequency_penalty_tensor),
+        _pick(repetition_penalty, repetition_penalty_tensor),
+        _pick(seed, seed_tensor),
+        _pick(pos, pos_tensor),
+    )
     _validate_verify(
         target_logits,
         draft_tokens,
         draft_probs,
+        raw,
         valid_len=valid_len,
         logit_offsets=logit_offsets,
         seen_mask=seen_mask,
         token_counts=token_counts,
         state_indices=state_indices,
         token_bitmask=token_bitmask,
-        temperature=_pick(temperature, temperature_tensor),
-        top_k=_pick(top_k, top_k_tensor),
-        top_p=_pick(top_p, top_p_tensor),
-        min_p=_pick(min_p, min_p_tensor),
-        presence_penalty=_pick(presence_penalty, presence_penalty_tensor),
-        frequency_penalty=_pick(frequency_penalty, frequency_penalty_tensor),
-        repetition_penalty=_pick(repetition_penalty, repetition_penalty_tensor),
-        seed=_pick(seed, seed_tensor),
-        pos=_pick(pos, pos_tensor),
         block_verification=block_verification,
         check_target=False,
     )
@@ -614,15 +579,8 @@ def top_k_top_p_sample(  # noqa: PLR0913
     softmax probability of the argmax token so adaptive ``draft_p_min`` stopping works on greedy
     drafting as well.
     """
-    if not isinstance(return_probs, bool):
-        raise TypeError(f"return_probs must be a bool, got {type(return_probs).__name__}")
     # PyTorch's custom_op autograd wrapper strips grad before backend dispatch, so check here.
-    controls, tensors = _validate_sample(
-        logits,
-        seen_mask=seen_mask,
-        token_counts=token_counts,
-        state_indices=state_indices,
-        token_bitmask=token_bitmask,
+    raw = _RawControls(
         temperature=temperature,
         top_k=top_k,
         top_p=top_p,
@@ -632,6 +590,15 @@ def top_k_top_p_sample(  # noqa: PLR0913
         repetition_penalty=repetition_penalty,
         seed=seed,
         pos=pos,
+    )
+    controls, tensors = _validate_sample(
+        logits,
+        raw,
+        seen_mask=seen_mask,
+        token_counts=token_counts,
+        state_indices=state_indices,
+        token_bitmask=token_bitmask,
+        return_probs=return_probs,
         check_target=None,
     )
     with _PREVALIDATED_SAMPLE.bind(tensors, controls):
@@ -641,7 +608,7 @@ def top_k_top_p_sample(  # noqa: PLR0913
             token_counts,
             state_indices,
             token_bitmask,
-            *_controls_to_op_args(controls),
+            *controls.to_op_args(),
         )
     return (token_ids, token_probs) if return_probs else token_ids
 
@@ -704,16 +671,7 @@ def speculative_verify(  # noqa: PLR0913
     Intra-round penalties for ``draft_tokens[b, 0 .. j - 1]`` are applied in registers without
     mutating ``seen_mask`` or ``token_counts``.
     """
-    controls, tensors = _validate_verify(
-        target_logits,
-        draft_tokens,
-        draft_probs,
-        valid_len=valid_len,
-        logit_offsets=logit_offsets,
-        seen_mask=seen_mask,
-        token_counts=token_counts,
-        state_indices=state_indices,
-        token_bitmask=token_bitmask,
+    raw = _RawControls(
         temperature=temperature,
         top_k=top_k,
         top_p=top_p,
@@ -723,6 +681,18 @@ def speculative_verify(  # noqa: PLR0913
         repetition_penalty=repetition_penalty,
         seed=seed,
         pos=pos,
+    )
+    controls, tensors = _validate_verify(
+        target_logits,
+        draft_tokens,
+        draft_probs,
+        raw,
+        valid_len=valid_len,
+        logit_offsets=logit_offsets,
+        seen_mask=seen_mask,
+        token_counts=token_counts,
+        state_indices=state_indices,
+        token_bitmask=token_bitmask,
         block_verification=block_verification,
         check_target=None,
     )
@@ -737,7 +707,7 @@ def speculative_verify(  # noqa: PLR0913
             token_counts,
             state_indices,
             token_bitmask,
-            *_controls_to_op_args(controls),
+            *controls.to_op_args(),
             block_verification,
         )
 

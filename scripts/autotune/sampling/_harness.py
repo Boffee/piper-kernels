@@ -16,7 +16,7 @@ from piper_kernels.ops._sampling.dispatch import (
     launch_top_k_top_p_sample,
     launch_vocab_topk,
 )
-from piper_kernels.ops._sampling.validation import ValidatedSamplingControls
+from piper_kernels.ops._sampling.validation import SamplingControls
 
 from ..engine import (
     CandidateFamily,
@@ -53,27 +53,16 @@ def make_controls(
     presence_penalty: float = 0.0,
     seed: int = 42,
     pos: int = 7,
-) -> ValidatedSamplingControls:
+) -> SamplingControls:
     """Build scalar-only validated sampling controls for benchmark workloads."""
-    return ValidatedSamplingControls(
+    return SamplingControls(
         temperature=temperature,
-        temperature_tensor=None,
         top_k=top_k,
-        top_k_tensor=None,
         top_p=top_p,
-        top_p_tensor=None,
         min_p=min_p,
-        min_p_tensor=None,
         presence_penalty=presence_penalty,
-        presence_penalty_tensor=None,
-        frequency_penalty=0.0,
-        frequency_penalty_tensor=None,
-        repetition_penalty=1.0,
-        repetition_penalty_tensor=None,
         seed=seed,
-        seed_tensor=None,
         pos=pos,
-        pos_tensor=None,
     )
 
 
@@ -93,7 +82,7 @@ class SampleWorkload:
     """Deterministic synthetic workload for ``launch_top_k_top_p_sample``."""
 
     logits: torch.Tensor
-    controls: ValidatedSamplingControls
+    controls: SamplingControls
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,7 +99,7 @@ class VerifyWorkload:
 
     target_logits: torch.Tensor
     draft_tokens: torch.Tensor
-    controls: ValidatedSamplingControls
+    controls: SamplingControls
     draft_probs: torch.Tensor | None = None
     seen_mask: torch.Tensor | None = None
     block_verification: bool = False
@@ -124,7 +113,7 @@ def make_sample_workload(
     *,
     batch_size: int,
     vocab_size: int,
-    controls: ValidatedSamplingControls,
+    controls: SamplingControls,
     flat_zeros: bool,
     seed: int,
 ) -> SampleWorkload:
@@ -148,7 +137,7 @@ def make_verify_workload(
     batch_size: int,
     num_draft: int,
     vocab_size: int,
-    controls: ValidatedSamplingControls,
+    controls: SamplingControls,
     flat_zeros: bool,
     seed: int,
     with_draft_probs: bool = False,
