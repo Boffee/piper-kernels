@@ -7,6 +7,7 @@ import torch
 from piper_kernels.attention._validation import (
     validate_attention_sinks,
     validate_lse_buffer,
+    validate_nonoverlapping_strides,
 )
 
 from .contracts import (
@@ -109,19 +110,27 @@ def validate_attention_launch(  # noqa: PLR0912, PLR0915
         )
     if output_sequence_length < 1:
         raise ValueError("sparse Piper query block range must contain at least one logical row")
+    output_shape = (batch, heads, output_sequence_length, head_dim)
     if (
-        output.shape != (batch, heads, output_sequence_length, head_dim)
+        output.layout is not torch.strided
+        or output.shape != output_shape
         or output.dtype not in SUPPORTED_DTYPES
         or output.device != query.device
         or output.stride(-1) != 1
     ):
         raise ValueError("sparse Piper output must match the query block range")
+    validate_nonoverlapping_strides(
+        output,
+        output_shape,
+        "sparse Piper output must use nonoverlapping storage",
+    )
     if lse is not None:
         validate_lse_buffer(
             "sparse Piper",
             lse,
             shape=(batch, heads, output_sequence_length),
             device=query.device,
+            output=output,
         )
     skip_dense_routing = (not context.per_query_routes) and context.routes_per_query == 0
     if window_mode not in _VALID_WINDOW_MODES:

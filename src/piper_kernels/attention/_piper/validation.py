@@ -121,9 +121,10 @@ def validate_lse_buffer(
     *,
     shape: tuple[int, int, int],
     device: torch.device,
+    output: torch.Tensor | None = None,
 ) -> None:
     """Validate float32 strided LSE storage."""
-    _validate_lse_buffer("Piper Attention", lse, shape=shape, device=device)
+    _validate_lse_buffer("Piper Attention", lse, shape=shape, device=device, output=output)
 
 
 def validate_attention_launch(
@@ -159,6 +160,7 @@ def validate_attention_launch(
             lse,
             shape=(batch, heads, rows),
             device=query.data.device,
+            output=output,
         )
     validate_attention_sinks(
         "Piper Attention",

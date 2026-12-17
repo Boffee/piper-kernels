@@ -451,3 +451,35 @@ def test_dense_k64_validation_errors(require_native_routing):
     overlap_lse = torch.empty((1, 1, 4), device=device, dtype=torch.float32).expand(1, 64, 4)
     with pytest.raises(ValueError, match="nonoverlapping"):
         run_dense_k64_attention(q, q, q, return_lse=True, lse=overlap_lse)
+
+    overlap_out = torch.empty((1, 1, 4, 64), device=device, dtype=torch.bfloat16).expand(
+        1, 64, 4, 64
+    )
+    with pytest.raises(ValueError, match="nonoverlapping"):
+        run_dense_k64_attention(q, q, q, output=overlap_out)
+
+    # Reject writable output and LSE views that alias the same storage before mutating either.
+    shared_fp32 = torch.full((1, 64, 4, 64), 7.5, device=device, dtype=torch.float32)
+    aliased_lse = shared_fp32[..., 0]
+    with pytest.raises(ValueError, match="overlapping storage"):
+        run_dense_k64_attention(q, q, q, return_lse=True, output=shared_fp32, lse=aliased_lse)
+    assert torch.all(shared_fp32 == 7.5)
+
+    shared_bf16 = torch.full((1, 64, 4, 64), 3.0, device=device, dtype=torch.bfloat16)
+    aliased_bf16_lse = shared_bf16.view(torch.float32)[..., 0]
+    with pytest.raises(ValueError, match="overlapping storage"):
+        run_dense_k64_attention(q, q, q, return_lse=True, output=shared_bf16, lse=aliased_bf16_lse)
+    assert torch.all(shared_bf16 == 3.0)
+
+    # Disjoint slices from a single pre-allocated arena must still be allowed.
+    arena = torch.empty(1 * 64 * 4 * (64 + 1), device=device, dtype=torch.float32)
+    arena_out = arena[: 1 * 64 * 4 * 64].view(1, 64, 4, 64)
+    arena_lse = arena[1 * 64 * 4 * 64 :].view(1, 64, 4)
+    ref_out, ref_lse = run_dense_k64_attention(q, q, q, is_causal=True, return_lse=True)
+    got_out, got_lse = run_dense_k64_attention(
+        q, q, q, is_causal=True, return_lse=True, output=arena_out, lse=arena_lse
+    )
+    assert got_out is arena_out
+    assert got_lse is arena_lse
+    assert torch.allclose(got_out, ref_out.float(), atol=2e-2, rtol=2e-2)
+    assert torch.equal(got_lse, ref_lse)

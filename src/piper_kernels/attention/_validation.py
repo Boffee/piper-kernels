@@ -6,7 +6,7 @@ from typing import Literal
 import torch
 from torch.fx.experimental.symbolic_shapes import statically_known_true
 
-from piper_kernels._validation import validate_positive_finite_float
+from piper_kernels._validation import tensors_may_overlap, validate_positive_finite_float
 
 type WindowMode = Literal["none", "causal", "windowed"]
 
@@ -300,8 +300,9 @@ def validate_lse_buffer(
     *,
     shape: tuple[int, int, int],
     device: torch.device,
+    output: torch.Tensor | None = None,
 ) -> None:
-    """Validate float32 strided LSE storage."""
+    """Validate float32 strided LSE storage and reject aliasing with ``output``."""
     if (
         lse.layout is not torch.strided
         or lse.shape != shape
@@ -317,3 +318,5 @@ def validate_lse_buffer(
         shape,
         f"{operator} lse must use nonoverlapping storage",
     )
+    if output is not None and tensors_may_overlap(output, lse):
+        raise ValueError(f"{operator} output and lse must not share overlapping storage")

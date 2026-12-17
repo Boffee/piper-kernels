@@ -26,8 +26,8 @@
         "arch": "gfx1201",
         "torch": "2.15.0+rocm10.2.0",
         "triton": "3.9.0",
-        "git": "f2e5abd2",
-        "src_hash": "45899c8bd8d2",
+        "git": "f2757d06",
+        "src_hash": "8766f26ca1e8",
         "zero_spill": true
       }
     },
