@@ -1259,12 +1259,17 @@ def _run_kv_pingpong_loop(ctx: _LoopCtx, sm_state, accs):
     cp_async_commit()
 
     step_count = (active_tiles + 1) // 2 if paired_k128 else active_tiles
-    peel_tail_step: gl.constexpr = (cfg.peel_interior and cfg.is_causal_mode) or (
-        (not paired_k128)
-        and cfg.skip_dense_routing
-        and (not cfg.is_window_active)
-        and (not cfg.mask_block_lengths)
-        and (not cfg.mask_ragged_tail)
+    # Skip duplicating the D=256 step body (hybrid_d256 sits near the 255-reg ceiling on sm80;
+    # loop_peel="dynamic" still runs the unmasked fused_q_scale interior fast path on D=256).
+    peel_tail_step: gl.constexpr = (not cfg.hybrid_d256) and (
+        (cfg.peel_interior and cfg.is_causal_mode)
+        or (
+            (not paired_k128)
+            and cfg.skip_dense_routing
+            and (not cfg.is_window_active)
+            and (not cfg.mask_block_lengths)
+            and (not cfg.mask_ragged_tail)
+        )
     )
     if peel_tail_step:
         # Causal and unmasked dense single-K64 modes have (step_count - 1) full interior steps
