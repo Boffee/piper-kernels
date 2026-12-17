@@ -9,9 +9,7 @@ from collections.abc import Callable
 
 import torch
 import triton
-from torch._subclasses.fake_tensor import is_fake
 
-from piper_kernels._triton import amd_compiler_workarounds
 from piper_kernels._triton.runtime import device_context
 from piper_kernels.attention._kernels.piper._amd import (
     launch as amd_quantization_launch,
@@ -19,6 +17,13 @@ from piper_kernels.attention._kernels.piper._amd import (
 from piper_kernels.attention._kernels.piper._amd import (
     quantization as amd_quantization,
 )
+from piper_kernels.attention._kernels.piper._amd.launch import (
+    WGP_LLVM_FN_ATTRS as LLVM_FN_ATTRS,
+)
+from piper_kernels.attention._kernels.piper._amd.launch import (
+    build_attention_llvm_fn_attrs as build_llvm_fn_attrs,
+)
+from piper_kernels.attention._kernels.piper._amd.launch import is_output_aligned_16b
 
 from .._launch import (
     build_kernel_source,
@@ -41,19 +46,6 @@ from ..validation import (
     validate_query_offset,
 )
 from .kernels import piper_attention_amd_kernel
-
-# Launch attributes shared by every dense RDNA4 kernel compile in WGP mode.
-LLVM_FN_ATTRS: tuple[tuple[str, str], ...] = (
-    ("target-features", "-cumode"),
-    *amd_compiler_workarounds.UNPINNED_WARP_PIPELINE_ATTRS,
-    *amd_compiler_workarounds.LDS_ONLY_FENCE_ATTRS,
-)
-
-_CU_MODE_LLVM_FN_ATTRS: tuple[tuple[str, str], ...] = (
-    ("target-features", "+cumode"),
-    *amd_compiler_workarounds.UNPINNED_WARP_PIPELINE_ATTRS,
-    *amd_compiler_workarounds.LDS_ONLY_FENCE_ATTRS,
-)
 
 _DEFAULT_AMD_PLAN = PiperAttentionPlan(accel_backend="hip")
 
@@ -83,11 +75,6 @@ _VALUE_DIV16_STRIDES = frozenset(
         "stride_ch",
     }
 )
-
-
-def build_llvm_fn_attrs(*, wgp_mode: bool = True) -> tuple[tuple[str, str], ...]:
-    """Return RDNA4 LLVM function attributes for WGP mode (``-cumode``) or CU mode."""
-    return LLVM_FN_ATTRS if wgp_mode else _CU_MODE_LLVM_FN_ATTRS
 
 
 def launch_prepare_key_k1024(operands: KeyPrepOperands) -> None:
@@ -195,13 +182,7 @@ def launch_attention_into(
     )
     resolved_plan = context.plan if plan is None else plan
     wgp_mode = True if resolved_plan is None else resolved_plan.wgp_mode
-    aligned_output = (
-        output.stride(3) == 1
-        and (output.shape[0] == 1 or output.stride(0) % 8 == 0)
-        and (output.shape[1] == 1 or output.stride(1) % 8 == 0)
-        and output.stride(2) % 8 == 0
-        and (is_fake(output) or output.data_ptr() % 16 == 0)
-    )
+    aligned_output = is_output_aligned_16b(output)
     with device_context(query.data.device):
         piper_attention_amd_kernel[(triton.cdiv(rows, BLOCK_N), heads, batch)](
             query.data,

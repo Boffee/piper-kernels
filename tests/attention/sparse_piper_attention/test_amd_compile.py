@@ -26,21 +26,26 @@ def _compile_attention(  # noqa: PLR0913
     output_dtype="bf16",
     query_heads_per_kv_head=1,
     skip_dense_routing=False,
+    paired_k128=None,
     has_sink=False,
     per_query_routes=False,
     route_head_group_size=1,
     wgp_mode=True,
+    wide_offsets=False,
 ):
     kernel = sparse_piper_attention_amd_kernel
+    if paired_k128 is None:
+        paired_k128 = head_dim != 256
     constants: dict[str, object] = {
         "head_dim": head_dim,
         "query_heads_per_kv_head": query_heads_per_kv_head,
-        "wide_query_offsets": False,
-        "wide_context_offsets": False,
+        "wide_query_offsets": wide_offsets,
+        "wide_context_offsets": wide_offsets,
         "mask_block_lengths": mask_block_lengths,
         "mask_ragged_tail": False,
         "has_dense_query_suffix": has_dense_query_suffix,
         "apply_coarse_residual": apply_coarse_residual,
+        "paired_k128": paired_k128,
         "skip_dense_routing": skip_dense_routing,
         "aligned_output": True,
         "has_sink": has_sink,
@@ -134,8 +139,33 @@ def test_fused_amd_compilation(
     )
     amdgcn = assert_amdgcn_clean(compiled, check_global_scratch=True, check_lds_only_fences=True)
     assert "v_wmma_i32_16x16x16_iu8" in amdgcn
+    assert "v_wmma_f32_16x16x16_bf16" in amdgcn
     assert "v_dual_fmac_f32" in amdgcn
-    assert compiled.metadata.shared <= 8704
+    assert compiled.metadata.shared <= (10240 if head_dim != 256 else 12288)
+
+
+@pytest.mark.parametrize(
+    ("head_dim", "paired_k128", "wide_offsets"),
+    [
+        pytest.param(64, False, False, id="d64-single-k64"),
+        pytest.param(128, False, False, id="d128-single-k64"),
+        pytest.param(256, False, True, id="d256-wide-offsets"),
+    ],
+)
+def test_fused_amd_single_k64_and_wide_offsets_compile_zero_spills(
+    head_dim, paired_k128, wide_offsets
+):
+    compiled = _compile_attention(
+        "gfx1201",
+        mask_block_lengths=True,
+        has_dense_query_suffix=True,
+        apply_coarse_residual=True,
+        head_dim=head_dim,
+        paired_k128=paired_k128,
+        wide_offsets=wide_offsets,
+    )
+    assert_amdgcn_clean(compiled, check_global_scratch=True, check_lds_only_fences=True)
+    assert compiled.metadata.shared <= 12288
 
 
 @pytest.mark.parametrize(
@@ -163,7 +193,7 @@ def test_sparse_amd_per_query_routes_and_sinks_compile_zero_spills(
         wgp_mode=wgp_mode,
     )
     assert_amdgcn_clean(compiled, check_global_scratch=True, check_lds_only_fences=True)
-    assert compiled.metadata.shared <= 8704
+    assert compiled.metadata.shared <= (10240 if head_dim != 256 else 12288)
 
 
 @pytest.mark.parametrize(
@@ -246,14 +276,17 @@ def _compile_preparation(
         for name, arg_type in signature.items()
         if arg_type.startswith("*") and (aligned_16b or name != input_ptr_name)
     }
+    compile_options: dict[str, object] = {
+        "num_warps": 8,
+        "num_stages": 1,
+        "llvm_fn_attrs": amd_quantization.PREP_LLVM_FN_ATTRS,
+    }
+    if kind == "key":
+        compile_options["enable_fp_fusion"] = False
     return kernel, triton.compile(
         GluonASTSource(kernel, signature, constexprs=constants, attrs=attrs),
         target=hip_target(architecture),
-        options={
-            "num_warps": 8,
-            "num_stages": 1,
-            "llvm_fn_attrs": amd_quantization.PREP_LLVM_FN_ATTRS,
-        },
+        options=compile_options,
     )
 
 

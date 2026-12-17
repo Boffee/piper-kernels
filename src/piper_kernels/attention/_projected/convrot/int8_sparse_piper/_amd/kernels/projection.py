@@ -66,7 +66,7 @@ def _reduce_column_mean(values_64x128, valid_count_f32):
     """Exact columnwise mean of zero-padded ``[64, 128]`` using one cross-M-warp barrier."""
     warp_sum = gl.sum(gl.reshape(values_64x128, [4, 16, 128]), axis=1)
     per_column = gl.convert_layout(warp_sum, _MEAN_REDUCE_LAYOUT)
-    return gl.sum(per_column, axis=0) / valid_count_f32
+    return gl.div_rn(gl.sum(per_column, axis=0), valid_count_f32)
 
 
 @gluon.jit

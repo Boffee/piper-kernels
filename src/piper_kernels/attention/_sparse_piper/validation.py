@@ -315,6 +315,15 @@ def validate_coarse_residual_inputs(  # noqa: PLR0912
     return resolved_coarse_key_blocks, resolved_coarse_scale
 
 
+def _default_head_dim_scale(head_dim: int) -> float:
+    """Return concrete default ``head_dim**-0.5`` so dynamic-shape compile caches stay disjoint."""
+    if head_dim == 64:
+        return 64.0**-0.5
+    if head_dim == 128:
+        return 128.0**-0.5
+    return 256.0**-0.5
+
+
 def validate_attention_inputs(
     query: torch.Tensor,
     key: torch.Tensor,
@@ -386,7 +395,7 @@ def validate_attention_inputs(
         device=query.device,
     )
     if scale is None:
-        return head_dim**-0.5
+        return _default_head_dim_scale(head_dim)
     return validate_positive_finite_float(
         scale,
         "sparse Piper scale must be finite and positive",

@@ -6,16 +6,15 @@
 from __future__ import annotations
 
 import torch
-from torch._subclasses.fake_tensor import is_fake
 
-from piper_kernels._triton.amd_compiler_workarounds import (
-    LDS_ONLY_FENCE_ATTRS,
-    UNPINNED_WARP_PIPELINE_ATTRS,
-)
 from piper_kernels._triton.runtime import device_context
 from piper_kernels.attention._kernels._grid import select_block_grid
 from piper_kernels.attention._kernels.piper._amd import quantization as amd_quantization
-from piper_kernels.attention._kernels.piper._amd.launch import is_aligned_16b
+from piper_kernels.attention._kernels.piper._amd.launch import (
+    build_attention_llvm_fn_attrs,
+    is_aligned_16b,
+    is_output_aligned_16b,
+)
 
 from .._prepared import validate_attention_launch
 from ..contracts import (
@@ -31,21 +30,10 @@ from .kernels import (
     sparse_piper_prepare_value_amd_kernel,
 )
 
-_WGP_LLVM_FN_ATTRS: tuple[tuple[str, str], ...] = (
-    ("target-features", "-cumode"),
-    *UNPINNED_WARP_PIPELINE_ATTRS,
-    *LDS_ONLY_FENCE_ATTRS,
-)
-_CU_LLVM_FN_ATTRS: tuple[tuple[str, str], ...] = (
-    ("target-features", "+cumode"),
-    *UNPINNED_WARP_PIPELINE_ATTRS,
-    *LDS_ONLY_FENCE_ATTRS,
-)
-
 
 def build_llvm_fn_attrs(plan: AttentionPlan) -> tuple[tuple[str, str], ...]:
     """Assemble RDNA4 LLVM function attributes for ``sparse_piper_attention_amd_kernel``."""
-    return _WGP_LLVM_FN_ATTRS if plan.wgp_mode else _CU_LLVM_FN_ATTRS
+    return build_attention_llvm_fn_attrs(wgp_mode=plan.wgp_mode)
 
 
 def launch_operand_preparation(
@@ -132,6 +120,7 @@ def launch_operand_preparation(
                 is_aligned_16b(combined_key),
                 num_warps=8,
                 num_stages=1,
+                enable_fp_fusion=False,
                 llvm_fn_attrs=amd_quantization.PREP_LLVM_FN_ATTRS,
             )
             value_grid, value_heads_inner = select_block_grid(
@@ -161,18 +150,6 @@ def launch_operand_preparation(
             )
 
 
-def _output_is_aligned_16b(output: torch.Tensor, strides: tuple[int, int, int]) -> bool:
-    """Return whether ``output`` supports 16-byte aligned vectorized stores."""
-    elem_bytes = output.element_size()
-    return (
-        output.stride(3) == 1
-        and (output.shape[0] == 1 or (strides[0] * elem_bytes) % 16 == 0)
-        and (output.shape[1] == 1 or (strides[1] * elem_bytes) % 16 == 0)
-        and (strides[2] * elem_bytes) % 16 == 0
-        and (is_fake(output) or output.data_ptr() % 16 == 0)
-    )
-
-
 def launch_attention(
     context: PreparedContextOperands,
     query_state: PreparedQueryOperands,
@@ -200,7 +177,7 @@ def launch_attention(
         1 << 31
     )
     use_64bit_context_offsets = launch.storage_sequence_length * launch.head_dim > (1 << 32)
-    aligned_output = _output_is_aligned_16b(output, launch.output_strides)
+    aligned_output = is_output_aligned_16b(output, launch.output_strides)
     with device_context(output.device):
         grid = (launch.query_block_count, launch.heads, launch.batch)
         sparse_piper_attention_amd_kernel[grid](
@@ -241,6 +218,7 @@ def launch_attention(
             launch.mask_ragged_tail,
             launch.has_dense_query_suffix,
             launch.apply_coarse_residual,
+            plan.paired_k128,
             launch.skip_dense_routing,
             aligned_output,
             sinks_ptr=launch.sinks,

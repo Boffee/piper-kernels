@@ -353,8 +353,6 @@ def _launch_triton_fused_qk(
 def _launch_triton_value(
     combined_value: torch.Tensor,
     operands: PreparedAttentionOperands,
-    *,
-    packed_amd: bool = False,
 ) -> None:
     """Launch per-K64-tile Triton V mean-centering and 5-D packing kernel."""
     _batch, kv_heads, logical_sequence_length, head_dim = combined_value.shape
@@ -374,7 +372,6 @@ def _launch_triton_value(
             combined_value.stride(2),
             kv_heads,
             value_heads_inner,
-            packed_amd=packed_amd,
             head_dim=head_dim,
             block_n=TILE_ROWS,
             mask_block_lengths=block_lengths is not None,
@@ -392,7 +389,6 @@ def prepare_sparse_piper_operands(
     block_lengths: torch.Tensor | None = None,
     sparse_query_blocks: int | None = None,
     emit_summaries: bool = False,
-    packed_amd: bool = False,
     launch_kernels: LaunchPreparationKernels | None = None,
 ) -> PreparedAttentionOperands:
     """Allocate sparse-Piper storage once and dispatch backend quantization kernels."""
@@ -510,7 +506,7 @@ def prepare_sparse_piper_operands(
     if emit_summaries and batch > 0 and tile_count > 0:
         _launch_triton_fused_qk(query, combined_key, scale, operands)
     if combined_value.numel() > 0 and tile_count > 0:
-        _launch_triton_value(combined_value, operands, packed_amd=packed_amd)
+        _launch_triton_value(combined_value, operands)
     return operands
 
 

@@ -76,10 +76,13 @@ def build_key_kernel_options(
     use_occupancy_hint = head_dim == 64 or (
         rotary_dim < 128 and (not mask_rows or mask_block_lengths or mean_pool_summary)
     )
-    return build_kernel_options(
-        waves_per_eu=waves_per_eu if use_occupancy_hint else None,
-        lds_only_fences=lds_only_fences,
-    )
+    return {
+        **build_kernel_options(
+            waves_per_eu=waves_per_eu if use_occupancy_hint else None,
+            lds_only_fences=lds_only_fences,
+        ),
+        "enable_fp_fusion": False,
+    }
 
 
 def check_operands_aligned(

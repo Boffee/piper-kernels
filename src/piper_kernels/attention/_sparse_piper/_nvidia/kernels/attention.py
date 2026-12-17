@@ -73,7 +73,11 @@ from piper_kernels.attention._kernels.piper.kernels import (
     advance_tile_max_safe,
     fold_attention_sink_log2,
 )
-from piper_kernels.attention._kernels.sparse_piper.kernels import tile_offset
+from piper_kernels.attention._kernels.sparse_piper.kernels import (
+    resolve_cta_routes,
+    schedule_program_coords,
+    tile_offset,
+)
 
 from ...contracts import TILE_ROWS
 from ...kernels import ATTENTION_DO_NOT_SPECIALIZE
@@ -88,64 +92,6 @@ _NVIDIA_DO_NOT_SPECIALIZE: tuple[str, ...] = (
     "heads",
     "query_start",
 )
-
-
-@gluon.jit
-def _schedule_program_coords(
-    head,
-    local_query_block,
-    heads,
-    global_query_block_offset,
-    sparse_query_blocks,
-    has_dense_query_suffix: gl.constexpr,
-):
-    """Group dense-suffix CTAs first across heads so sparse waves finish together."""
-    if has_dense_query_suffix:
-        query_blocks = gl.num_programs(0)
-        sparse = gl.minimum(
-            gl.maximum(sparse_query_blocks - global_query_block_offset, 0), query_blocks
-        )
-        dense = query_blocks - sparse
-        linear = head * query_blocks + local_query_block
-        dense_programs = heads * dense
-        sparse_linear = linear - dense_programs
-        in_dense = linear < dense_programs
-        head = gl.where(
-            in_dense,
-            linear // gl.maximum(dense, 1),
-            sparse_linear // gl.maximum(sparse, 1),
-        )
-        local_query_block = gl.where(
-            in_dense,
-            sparse + linear % gl.maximum(dense, 1),
-            sparse_linear % gl.maximum(sparse, 1),
-        )
-    return head, local_query_block
-
-
-@gluon.jit
-def _resolve_sparse_route_counts(
-    head,
-    head_keep_blocks_ptr,
-    global_query_block,
-    sparse_key_blocks,
-    sparse_query_blocks,
-    skip_dense_routing: gl.constexpr,
-    has_dense_query_suffix: gl.constexpr,
-):
-    """Determine selected KV tile count and routing flag for one CTA."""
-    if skip_dense_routing:
-        return sparse_key_blocks, sparse_key_blocks, False
-    routed_sparse_tile_count = gl.load(head_keep_blocks_ptr + head)
-    if has_dense_query_suffix:
-        use_sparse_routes = global_query_block < sparse_query_blocks
-        selected_sparse_tile_count = gl.where(
-            use_sparse_routes,
-            routed_sparse_tile_count,
-            sparse_key_blocks,
-        )
-        return routed_sparse_tile_count, selected_sparse_tile_count, use_sparse_routes
-    return routed_sparse_tile_count, routed_sparse_tile_count, True
 
 
 @gluon.jit
@@ -1074,7 +1020,7 @@ def _store_sparse_epilogue(
     lane = tid_e & 31
     gid = lane >> 2
     tid4 = lane & 3
-    head, local_query_block = _schedule_program_coords(
+    head, local_query_block = schedule_program_coords(
         ctaid_i32(1),
         ctaid_i32(0),
         heads,
@@ -1252,7 +1198,7 @@ def sparse_piper_attention_nvidia_kernel(
     safe_softmax: gl.constexpr = mask_block_lengths or mask_ragged_tail or per_query_routes
     fused_q_scale: gl.constexpr = (boundary_mode == "none") and (not safe_softmax)
 
-    head, local_query_block = _schedule_program_coords(
+    head, local_query_block = schedule_program_coords(
         gl.program_id(1),
         gl.program_id(0),
         heads,
@@ -1270,52 +1216,31 @@ def sparse_piper_attention_nvidia_kernel(
     sequence_tiles = storage_sequence_length // _GL_BLOCK_N
     kv_tile_base = kv_batch_head * sequence_tiles.to(gl.int64)
 
-    if per_query_routes:
-        route_head = head // route_head_group_size
-        route_base = (
-            routes_ptr
-            + batch.to(gl.int64) * stride_rb
-            + route_head.to(gl.int64) * stride_rh
-            + query_block.to(gl.int64) * stride_rq
+    route_base, routed_sparse_tile_count, selected_sparse_tile_count, use_sparse_routes = (
+        resolve_cta_routes(
+            routes_ptr,
+            head_keep_blocks_ptr,
+            route_head_offsets_ptr,
+            route_counts_ptr,
+            batch,
+            head,
+            query_block,
+            global_query_block,
+            sparse_key_blocks,
+            sparse_query_blocks,
+            stride_rb,
+            stride_rq,
+            stride_rr,
+            stride_rh,
+            stride_cnt_b,
+            stride_cnt_h,
+            stride_cnt_q,
+            route_head_group_size,
+            per_query_routes,
+            skip_dense_routing,
+            has_dense_query_suffix,
         )
-        routed_sparse_tile_count = gl.load(
-            route_counts_ptr
-            + batch.to(gl.int64) * stride_cnt_b
-            + route_head.to(gl.int64) * stride_cnt_h
-            + query_block.to(gl.int64) * stride_cnt_q
-        )
-        if has_dense_query_suffix:
-            use_sparse_routes = global_query_block < sparse_query_blocks
-            selected_sparse_tile_count = gl.where(
-                use_sparse_routes,
-                routed_sparse_tile_count,
-                sparse_key_blocks,
-            )
-        else:
-            use_sparse_routes = True
-            selected_sparse_tile_count = routed_sparse_tile_count
-    else:
-        if skip_dense_routing:
-            route_base = routes_ptr
-        else:
-            route_head_offset = gl.load(route_head_offsets_ptr + head)
-            route_base = (
-                routes_ptr
-                + batch.to(gl.int64) * stride_rb
-                + query_block.to(gl.int64) * stride_rq
-                + route_head_offset.to(gl.int64) * stride_rr
-            )
-        routed_sparse_tile_count, selected_sparse_tile_count, use_sparse_routes = (
-            _resolve_sparse_route_counts(
-                head,
-                head_keep_blocks_ptr,
-                global_query_block,
-                sparse_key_blocks,
-                sparse_query_blocks,
-                skip_dense_routing,
-                has_dense_query_suffix,
-            )
-        )
+    )
 
     tile_count = selected_sparse_tile_count + (sequence_tiles - sparse_key_blocks)
 

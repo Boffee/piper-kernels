@@ -9,10 +9,7 @@ import triton
 import triton.language as tl
 
 from piper_kernels._triton.primitives import round_to_int8
-from piper_kernels.attention._kernels.piper.kernels import (
-    pack_amd_wmma_token,
-    piper_int8_scale,
-)
+from piper_kernels.attention._kernels.piper.kernels import piper_int8_scale
 from piper_kernels.attention._kernels.qk_quantization.int8.sage import (
     kernels as qk_quantization,
 )
@@ -94,7 +91,6 @@ def sparse_piper_quantize_value_per_tile_kernel(
     stride_vn,
     heads,
     heads_inner,
-    packed_amd: tl.constexpr,
     head_dim: tl.constexpr,
     block_n: tl.constexpr,
     mask_block_lengths: tl.constexpr,
@@ -171,9 +167,8 @@ def sparse_piper_quantize_value_per_tile_kernel(
                 value_scale_ptr + batch_head * storage_sequence_length + offsets_n.to(tl.int64),
                 v_scale * _P_UINT8_RANGE,
             )
-            cols = pack_amd_wmma_token(rows) if packed_amd else rows
             tl.store(
-                tile_out_base + offsets_d[:, None] * block_n + cols[None, :],
+                tile_out_base + offsets_d[:, None] * block_n + rows[None, :],
                 tl.trans(quantized),
             )
         return
@@ -212,9 +207,8 @@ def sparse_piper_quantize_value_per_tile_kernel(
         v_scale * _P_UINT8_RANGE,
     )
     rows = tl.arange(0, block_n)
-    cols = pack_amd_wmma_token(rows) if packed_amd else rows
     tl.store(
-        tile_out_base + offsets_d[:, None] * block_n + cols[None, :],
+        tile_out_base + offsets_d[:, None] * block_n + rows[None, :],
         tl.trans(quantized),
     )
 

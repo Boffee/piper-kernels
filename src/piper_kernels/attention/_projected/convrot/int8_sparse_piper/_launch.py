@@ -151,6 +151,7 @@ def launch_triton_key(
                 bias_ptr=operands.bias,
                 num_warps=execution_plan.num_warps,
                 num_stages=execution_plan.num_stages,
+                enable_fp_fusion=False,
                 **lds_only_fence_options(execution_plan.lds_only_fences),
             )
 

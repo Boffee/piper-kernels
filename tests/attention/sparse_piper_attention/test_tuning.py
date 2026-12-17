@@ -100,13 +100,18 @@ def test_amd_rdna4_production_plans_match_reference_policy(arch: str) -> None:
         target, contracts.MinmaxScoreInputs(128)
     ) == contracts.MinmaxScorePlan(64, 32, 16, lds_only_fences=True)
 
-    for head_dim in (64, 128, 256):
+    expected_amd_plans = {
+        64: contracts.AttentionPlan(block_m=64, num_warps=4, wgp_mode=False, paired_k128=True),
+        128: contracts.AttentionPlan(block_m=64, num_warps=4, wgp_mode=False, paired_k128=True),
+        256: contracts.AttentionPlan(block_m=64, num_warps=4, wgp_mode=True, paired_k128=False),
+    }
+    for head_dim, expected_plan in expected_amd_plans.items():
         prep = amd_backend.BACKEND.plan_prep(
             target, contracts.PrepInputs(head_dim, 2048, contracts.MINMAX_ROUTING)
         )
         assert prep == contracts.PrepPlan(use_fused_prep=True)
         plan = amd_backend.BACKEND.plan_attention(target, contracts.AttentionInputs(head_dim))
-        assert plan == contracts.AttentionPlan(block_m=64, num_warps=4, wgp_mode=True)
+        assert plan == expected_plan
 
 
 def test_nvidia_validate_tuning_rejects_illegal_configs() -> None:
@@ -218,6 +223,51 @@ def test_amd_validate_tuning_rejects_illegal_configs() -> None:
             ),
             arch="gfx1201",
         )
+    with pytest.raises(ValueError, match="paired_k128 must be a bool"):
+        amd_tuning.validate_tuning(
+            replace(
+                gfx1201,
+                attention=amd_tuning.AmdAttentionTuning(
+                    rules=(
+                        amd_tuning.AmdAttentionRule(
+                            d=64,
+                            cfg=amd_tuning.AmdAttentionConfig(
+                                wgp_mode=False,
+                                paired_k128=1,  # type: ignore[arg-type]
+                            ),
+                        ),
+                        amd_tuning.AmdAttentionRule(
+                            d=128, cfg=amd_tuning.AmdAttentionConfig(wgp_mode=False)
+                        ),
+                        amd_tuning.AmdAttentionRule(
+                            d=256, cfg=amd_tuning.AmdAttentionConfig(wgp_mode=True)
+                        ),
+                    )
+                ),
+            ),
+            arch="gfx1201",
+        )
+    with pytest.raises(ValueError, match="paired_k128=True is unsupported for d=256"):
+        amd_tuning.validate_tuning(
+            replace(
+                gfx1201,
+                attention=amd_tuning.AmdAttentionTuning(
+                    rules=(
+                        amd_tuning.AmdAttentionRule(
+                            d=64, cfg=amd_tuning.AmdAttentionConfig(wgp_mode=False)
+                        ),
+                        amd_tuning.AmdAttentionRule(
+                            d=128, cfg=amd_tuning.AmdAttentionConfig(wgp_mode=False)
+                        ),
+                        amd_tuning.AmdAttentionRule(
+                            d=256,
+                            cfg=amd_tuning.AmdAttentionConfig(wgp_mode=True, paired_k128=True),
+                        ),
+                    )
+                ),
+            ),
+            arch="gfx1201",
+        )
     with pytest.raises(ValueError, match="missing attention rules"):
         amd_tuning.validate_tuning(
             replace(
@@ -272,21 +322,27 @@ def test_make_backend_pins_candidate_arch_tuning() -> None:
         attention=amd_tuning.AmdAttentionTuning(
             rules=(
                 amd_tuning.AmdAttentionRule(
-                    d=64, cfg=amd_tuning.AmdAttentionConfig(wgp_mode=False)
+                    d=64, cfg=amd_tuning.AmdAttentionConfig(wgp_mode=False, paired_k128=False)
                 ),
                 amd_tuning.AmdAttentionRule(
-                    d=128, cfg=amd_tuning.AmdAttentionConfig(wgp_mode=True)
+                    d=128, cfg=amd_tuning.AmdAttentionConfig(wgp_mode=True, paired_k128=True)
                 ),
                 amd_tuning.AmdAttentionRule(
-                    d=256, cfg=amd_tuning.AmdAttentionConfig(wgp_mode=False)
+                    d=256, cfg=amd_tuning.AmdAttentionConfig(wgp_mode=False, paired_k128=False)
                 ),
             )
         ),
     )
     be_amd = amd_backend.make_backend(custom_amd)
-    assert be_amd.plan_attention(gfx1201, contracts.AttentionInputs(64)).wgp_mode is False
-    assert be_amd.plan_attention(gfx1201, contracts.AttentionInputs(128)).wgp_mode is True
-    assert be_amd.plan_attention(gfx1201, contracts.AttentionInputs(256)).wgp_mode is False
+    assert be_amd.plan_attention(gfx1201, contracts.AttentionInputs(64)) == contracts.AttentionPlan(
+        block_m=64, num_warps=4, wgp_mode=False, paired_k128=False
+    )
+    assert be_amd.plan_attention(
+        gfx1201, contracts.AttentionInputs(128)
+    ) == contracts.AttentionPlan(block_m=64, num_warps=4, wgp_mode=True, paired_k128=True)
+    assert be_amd.plan_attention(
+        gfx1201, contracts.AttentionInputs(256)
+    ) == contracts.AttentionPlan(block_m=64, num_warps=4, wgp_mode=False, paired_k128=False)
 
 
 def _is_power_of_two(value: int) -> bool:

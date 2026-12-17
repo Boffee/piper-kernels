@@ -81,6 +81,156 @@ def _store_key_centers(
         gl.store(key_center_scale_ptr + center_scale_offsets + 1, center_scale_1)
 
 
+@gluon.jit
+def _store_key_minmax_summaries(
+    key_summary_ptr,
+    key_aux_ptr,
+    col_max,
+    col_min,
+    batch_head_index,
+    tile_index,
+    sparse_key_blocks,
+    head_base,
+    heads,
+    head_dim: gl.constexpr,
+    mask_heads: gl.constexpr,
+):
+    """Store per-tile key min/max routing summaries for D64, D128, or D256."""
+    amd_quantization.store_summary_vec(
+        key_summary_ptr,
+        col_max,
+        batch_head_index,
+        tile_index,
+        sparse_key_blocks,
+        head_base,
+        heads,
+        head_dim=head_dim,
+        mask_heads=mask_heads,
+    )
+    amd_quantization.store_summary_vec(
+        key_aux_ptr,
+        col_min,
+        batch_head_index,
+        tile_index,
+        sparse_key_blocks,
+        head_base,
+        heads,
+        head_dim=head_dim,
+        mask_heads=mask_heads,
+    )
+
+
+@gluon.jit
+def _quantize_store_key_half(
+    rotated,
+    row_valid,
+    center,
+    key_int8_ptr,
+    key_scale_ptr,
+    batch_head_index,
+    tile_index,
+    storage_tiles,
+    scale_batch_base,
+    tile_index_64,
+    storage_rows,
+    head_base,
+    heads,
+    head_dim: gl.constexpr,
+    mask_rows: gl.constexpr,
+    mask_heads: gl.constexpr,
+    half_idx: gl.constexpr,
+):
+    """Center, per-token INT8-quantize, and store one key tile (or D256 half-tile)."""
+    centered = rotated - center[None, :]
+    if mask_rows:
+        centered = gl.where(row_valid[:, None], centered, 0.0)
+    key_codes, key_scale = amd_quantization.quantize_per_token_int8_vec(centered, head_dim)
+
+    row_start = tile_index_64 * amd_quantization.GL_TILE_ROWS + half_idx * 32
+    amd_quantization.store_head_major_vec(
+        key_int8_ptr,
+        key_codes,
+        batch_head_index,
+        tile_index,
+        storage_tiles,
+        head_base,
+        heads,
+        head_dim=head_dim,
+        mask_heads=mask_heads,
+        half_idx=half_idx,
+    )
+    amd_quantization.store_per_token_scales_vec(
+        key_scale_ptr,
+        key_scale,
+        scale_batch_base,
+        row_start,
+        storage_rows,
+        head_base,
+        heads,
+        storage_rows,
+        head_dim,
+        False,
+        mask_heads,
+    )
+
+
+@gluon.jit
+def _quantize_store_value_half(
+    values,
+    row_valid,
+    mean_f32,
+    scale_floor,
+    value_int8_ptr,
+    value_scale_ptr,
+    batch_64,
+    scale_batch_base,
+    tile_index_64,
+    storage_rows,
+    stride_ob,
+    stride_oh,
+    head_base,
+    heads,
+    head_dim: gl.constexpr,
+    mask_rows: gl.constexpr,
+    mask_heads: gl.constexpr,
+    aligned_16b: gl.constexpr,
+    half_idx: gl.constexpr,
+):
+    """Mean-center, per-token INT8-quantize, and pack one value tile (or D256 half-tile)."""
+    value_codes, value_scale = amd_quantization.quantize_centered_value_vec(
+        values, row_valid, mean_f32, scale_floor, head_dim, mask_rows
+    )
+
+    row_start = tile_index_64 * amd_quantization.GL_TILE_ROWS + half_idx * 32
+    amd_quantization.store_per_token_scales_vec(
+        value_scale_ptr,
+        value_scale * amd_quantization.GL_P_UINT8_RANGE,
+        scale_batch_base,
+        row_start,
+        storage_rows,
+        head_base,
+        heads,
+        storage_rows,
+        head_dim,
+        False,
+        mask_heads,
+    )
+    amd_quantization.store_value_wmma_tile(
+        value_int8_ptr,
+        value_codes,
+        batch_64,
+        head_base,
+        tile_index_64,
+        stride_ob,
+        stride_oh,
+        heads,
+        head_dim,
+        mask_heads,
+        aligned_16b,
+        half_idx,
+    )
+
+
 @gluon.jit(do_not_specialize=(*amd_quantization.PREP_COMMON_DO_NOT_SPECIALIZE, "sparse_key_blocks"))
 def sparse_piper_prepare_key_amd_kernel(
     key_ptr,
@@ -116,148 +266,24 @@ def sparse_piper_prepare_key_amd_kernel(
     storage_rows = storage_tiles_64 * amd_quantization.GL_TILE_ROWS
     scale_batch_base = batch_index.to(gl.int64) * heads.to(gl.int64) * storage_rows
 
-    if head_dim == 256:
-        rot_sum_acc = gl.zeros([32, 256], gl.float32, amd_quantization.VEC_TILE_256_LAYOUT)
-        valid_total = gl.zeros((), gl.int32)
-        summary_layout: gl.constexpr = gl.SliceLayout(0, amd_quantization.VEC_TILE_256_LAYOUT)
-        cmax_acc = gl.full([256], -float("inf"), gl.float32, summary_layout)
-        cmin_acc = gl.full([256], float("inf"), gl.float32, summary_layout)
-        for half_idx in gl.static_range(2):
-            values, row_valid = amd_quantization.load_tile_vec(
-                key_ptr,
-                batch_index,
-                head_base,
-                tile_index,
-                stride_b,
-                stride_h,
-                stride_n,
-                block_lengths_ptr,
-                logical_sequence_length,
-                heads,
-                head_dim,
-                mask_block_lengths,
-                mask_rows,
-                mask_heads,
-                aligned_16b,
-                half_idx,
-            )
-            if emit_summaries:  # noqa: SIM102
-                if tile_index < sparse_key_blocks:
-                    cmax, cmin = amd_quantization.reduce_column_minmax_vec(
-                        values,
-                        row_valid,
-                        mask_rows=mask_rows,
-                        broadcast_to_tile=True,
-                        head_dim=head_dim,
-                    )
-                    cmax_acc = gl.maximum(cmax_acc, cmax)
-                    cmin_acc = gl.minimum(cmin_acc, cmin)
-            rotated = amd_quantization.apply_signed_hadamard_vec(values, head_dim)
-            if mask_rows:
-                rotated = gl.where(row_valid[:, None], rotated, 0.0)
-                valid_total = valid_total + gl.sum(row_valid.to(gl.int32), axis=0)
-            rot_sum_acc = rot_sum_acc + rotated
+    n_halves: gl.constexpr = 2 if head_dim == 256 else 1
+    tile_rows: gl.constexpr = 32 if head_dim == 256 else 64
+    tile_cols: gl.constexpr = 256 if head_dim == 256 else 128
+    tile_layout: gl.constexpr = (
+        amd_quantization.VEC_TILE_256_LAYOUT
+        if head_dim == 256
+        else amd_quantization.VEC_TILE_LAYOUT
+    )
+    eff_mask_heads: gl.constexpr = mask_heads and head_dim == 64
 
-        if emit_summaries:  # noqa: SIM102
-            if tile_index < sparse_key_blocks:
-                amd_quantization.store_summary_vec(
-                    key_summary_ptr,
-                    cmax_acc,
-                    batch_head_index,
-                    tile_index,
-                    sparse_key_blocks,
-                    head_base,
-                    heads,
-                    head_dim=head_dim,
-                    mask_heads=False,
-                )
-                amd_quantization.store_summary_vec(
-                    key_aux_ptr,
-                    cmin_acc,
-                    batch_head_index,
-                    tile_index,
-                    sparse_key_blocks,
-                    head_base,
-                    heads,
-                    head_dim=head_dim,
-                    mask_heads=False,
-                )
-
-        valid_count_f32 = (
-            gl.maximum(valid_total, 1).to(gl.float32)
-            if mask_rows
-            else amd_quantization.GL_TILE_ROWS_F32
-        )
-        center = amd_quantization.reduce_column_mean_vec(rot_sum_acc, valid_count_f32, head_dim)
-        center_bcast = gl.convert_layout(
-            center, gl.SliceLayout(0, amd_quantization.VEC_TILE_256_LAYOUT)
-        )
-        _store_key_centers(
-            center_bcast,
-            key_center_ptr,
-            key_center_scale_ptr,
-            batch_head_64,
-            storage_tiles_64,
-            tile_index_64,
-            head_base,
-            heads,
-            head_dim,
-            False,
-        )
-
-        for half_idx in gl.static_range(2):
-            row_start = tile_index_64 * amd_quantization.GL_TILE_ROWS + half_idx * 32
-            values, row_valid = amd_quantization.load_tile_vec(
-                key_ptr,
-                batch_index,
-                head_base,
-                tile_index,
-                stride_b,
-                stride_h,
-                stride_n,
-                block_lengths_ptr,
-                logical_sequence_length,
-                heads,
-                head_dim,
-                mask_block_lengths,
-                mask_rows,
-                mask_heads,
-                aligned_16b,
-                half_idx,
-            )
-            rotated = amd_quantization.apply_signed_hadamard_vec(values, head_dim)
-            centered = rotated - center_bcast[None, :]
-            if mask_rows:
-                centered = gl.where(row_valid[:, None], centered, 0.0)
-            key_scale = piper_int8_scale(gl.max(gl.abs(centered), axis=1))
-            key_codes = round_to_int8(centered / key_scale[:, None], symmetric=True)
-            amd_quantization.store_head_major_vec(
-                key_int8_ptr,
-                key_codes,
-                batch_head_index,
-                tile_index,
-                storage_tiles,
-                head_base,
-                heads,
-                head_dim=head_dim,
-                mask_heads=False,
-                half_idx=half_idx,
-            )
-            amd_quantization.store_per_token_scales_vec(
-                key_scale_ptr,
-                key_scale,
-                scale_batch_base,
-                row_start,
-                storage_rows,
-                head_base,
-                heads,
-                storage_rows,
-                head_dim,
-                False,
-                False,
-            )
-    else:
-        values, row_valid = amd_quantization.load_tile_vec(
+    summary_layout: gl.constexpr = gl.SliceLayout(0, tile_layout)
+    cmax_acc = gl.full([tile_cols], -float("inf"), gl.float32, summary_layout)
+    cmin_acc = gl.full([tile_cols], float("inf"), gl.float32, summary_layout)
+    val_sum = gl.zeros([tile_rows, tile_cols], gl.float32, tile_layout)
+    row_valid_cached = None
+    valid_total = gl.zeros((), gl.int32)
+    for half_idx in gl.static_range(n_halves):
+        values, row_valid_cached = amd_quantization.load_tile_vec(
             key_ptr,
             batch_index,
             head_base,
@@ -273,101 +299,126 @@ def sparse_piper_prepare_key_amd_kernel(
             mask_rows,
             mask_heads,
             aligned_16b,
+            half_idx,
         )
+        if emit_summaries:  # noqa: SIM102
+            if tile_index < sparse_key_blocks:
+                cmax, cmin = amd_quantization.reduce_column_minmax_vec(
+                    values,
+                    row_valid_cached,
+                    mask_rows=mask_rows,
+                    broadcast_to_tile=n_halves == 2,
+                    head_dim=head_dim,
+                )
+                if n_halves == 2:
+                    cmax_acc = gl.maximum(cmax_acc, cmax)
+                    cmin_acc = gl.minimum(cmin_acc, cmin)
+                else:
+                    _store_key_minmax_summaries(
+                        key_summary_ptr,
+                        key_aux_ptr,
+                        cmax,
+                        cmin,
+                        batch_head_index,
+                        tile_index,
+                        sparse_key_blocks,
+                        head_base,
+                        heads,
+                        head_dim,
+                        eff_mask_heads,
+                    )
+        # Signed Hadamard is linear and load_tile_vec zero-pads invalid rows, so summing
+        # D=256 halves before a single Hadamard-256 yields exact rotated sums at half the cost.
+        val_sum = values if half_idx == 0 else (val_sum + values)
+        if mask_rows:
+            half_valid = gl.sum(row_valid_cached.to(gl.int32), axis=0)
+            valid_total = half_valid if half_idx == 0 else (valid_total + half_valid)
 
-        if emit_summaries and tile_index < sparse_key_blocks:
-            col_max, col_min = amd_quantization.reduce_column_minmax_vec(
-                values,
-                row_valid,
-                mask_rows=mask_rows,
-                broadcast_to_tile=False,
-                head_dim=head_dim,
-            )
-            amd_quantization.store_summary_vec(
+    if emit_summaries and n_halves == 2:  # noqa: SIM102
+        if tile_index < sparse_key_blocks:
+            _store_key_minmax_summaries(
                 key_summary_ptr,
-                col_max,
-                batch_head_index,
-                tile_index,
-                sparse_key_blocks,
-                head_base,
-                heads,
-                head_dim=head_dim,
-                mask_heads=mask_heads,
-            )
-            amd_quantization.store_summary_vec(
                 key_aux_ptr,
-                col_min,
+                cmax_acc,
+                cmin_acc,
                 batch_head_index,
                 tile_index,
                 sparse_key_blocks,
                 head_base,
                 heads,
-                head_dim=head_dim,
-                mask_heads=mask_heads,
+                head_dim,
+                False,
             )
 
-        rotated = amd_quantization.apply_signed_hadamard_vec(values, head_dim)
-        if mask_rows:
-            rotated = gl.where(row_valid[:, None], rotated, 0.0)
-            valid_count = gl.maximum(gl.sum(row_valid.to(gl.int32), axis=0), 1).to(gl.float32)
-        else:
-            valid_count = amd_quantization.GL_TILE_ROWS_F32
-        center = gl.convert_layout(
-            amd_quantization.reduce_column_mean_vec(rotated, valid_count, head_dim),
-            gl.SliceLayout(0, rotated.type.layout),
-        )
+    rot_sum = amd_quantization.apply_signed_hadamard_vec(val_sum, head_dim)
+    if mask_rows and n_halves == 1:
+        rot_sum = gl.where(row_valid_cached[:, None], rot_sum, 0.0)  # pyright: ignore[reportOptionalSubscript]
+    rotated_cached = rot_sum
 
-        _store_key_centers(
+    valid_count_f32 = (
+        gl.maximum(valid_total, 1).to(gl.float32)
+        if mask_rows
+        else amd_quantization.GL_TILE_ROWS_F32
+    )
+    center = gl.convert_layout(
+        amd_quantization.reduce_column_mean_vec(rot_sum, valid_count_f32, head_dim),
+        gl.SliceLayout(0, rot_sum.type.layout),
+    )
+    _store_key_centers(
+        center,
+        key_center_ptr,
+        key_center_scale_ptr,
+        batch_head_64,
+        storage_tiles_64,
+        tile_index_64,
+        head_base,
+        heads,
+        head_dim,
+        eff_mask_heads,
+    )
+
+    for half_idx in gl.static_range(n_halves):
+        if n_halves == 2:
+            values, row_valid = amd_quantization.load_tile_vec(
+                key_ptr,
+                batch_index,
+                head_base,
+                tile_index,
+                stride_b,
+                stride_h,
+                stride_n,
+                block_lengths_ptr,
+                logical_sequence_length,
+                heads,
+                head_dim,
+                mask_block_lengths,
+                mask_rows,
+                mask_heads,
+                aligned_16b,
+                half_idx,
+            )
+            rotated = amd_quantization.apply_signed_hadamard_vec(values, head_dim)
+        else:
+            rotated = rotated_cached
+            row_valid = row_valid_cached
+        _quantize_store_key_half(
+            rotated,
+            row_valid,
             center,
-            key_center_ptr,
-            key_center_scale_ptr,
-            batch_head_64,
-            storage_tiles_64,
-            tile_index_64,
-            head_base,
-            heads,
-            head_dim,
-            mask_heads,
-        )
-
-        centered = rotated - center[None, :]
-        if mask_rows:
-            centered = gl.where(row_valid[:, None], centered, 0.0)
-
-        if head_dim == 64:
-            centered_heads = gl.reshape(centered, [64, 2, 64])
-            key_scale = piper_int8_scale(gl.max(gl.abs(centered_heads), axis=2))
-            key_codes = gl.reshape(
-                round_to_int8(centered_heads / key_scale[:, :, None], symmetric=True),
-                [64, 128],
-            )
-        else:
-            key_scale = piper_int8_scale(gl.max(gl.abs(centered), axis=1))
-            key_codes = round_to_int8(centered / key_scale[:, None], symmetric=True)
-
-        amd_quantization.store_head_major_vec(
             key_int8_ptr,
-            key_codes,
+            key_scale_ptr,
             batch_head_index,
             tile_index,
             storage_tiles,
-            head_base,
-            heads,
-            head_dim=head_dim,
-            mask_heads=mask_heads,
-        )
-        amd_quantization.store_per_token_scales_vec(
-            key_scale_ptr,
-            key_scale,
             scale_batch_base,
-            tile_index_64 * amd_quantization.GL_TILE_ROWS,
+            tile_index_64,
             storage_rows,
             head_base,
             heads,
-            storage_rows,
             head_dim,
-            False,
-            mask_heads,
+            mask_rows,
+            eff_mask_heads,
+            half_idx,
         )
 
 
@@ -403,110 +454,21 @@ def sparse_piper_prepare_value_amd_kernel(
     stride_oh = storage_tiles_64 * head_dim * amd_quantization.GL_TILE_ROWS
     stride_ob = heads.to(gl.int64) * stride_oh
 
-    if head_dim == 256:
-        val_sum_acc = gl.zeros([32, 256], gl.float32, amd_quantization.VEC_TILE_256_LAYOUT)
-        valid_total = gl.zeros((), gl.int32)
-        for half_idx in gl.static_range(2):
-            values, row_valid = amd_quantization.load_tile_vec(
-                value_ptr,
-                batch_index,
-                head_base,
-                tile_index,
-                stride_b,
-                stride_h,
-                stride_n,
-                block_lengths_ptr,
-                logical_sequence_length,
-                heads,
-                head_dim,
-                mask_block_lengths,
-                mask_rows,
-                mask_heads,
-                aligned_16b,
-                half_idx,
-            )
-            val_sum_acc = val_sum_acc + values
-            if mask_rows:
-                valid_total = valid_total + gl.sum(row_valid.to(gl.int32), axis=0)
-        valid_count_f32 = (
-            gl.maximum(valid_total, 1).to(gl.float32)
-            if mask_rows
-            else amd_quantization.GL_TILE_ROWS_F32
-        )
-        mean_bf16 = amd_quantization.reduce_column_mean_vec(
-            val_sum_acc, valid_count_f32, head_dim
-        ).to(gl.bfloat16)
-        amd_quantization.store_summary_vec(
-            value_mean_ptr,
-            mean_bf16,
-            batch_head_index,
-            tile_index,
-            storage_tiles,
-            head_base,
-            heads,
-            head_dim=head_dim,
-            mask_heads=False,
-        )
-        mean_f32 = gl.convert_layout(
-            mean_bf16.to(gl.float32), gl.SliceLayout(0, amd_quantization.VEC_TILE_256_LAYOUT)
-        )
-        scale_floor = gl.max(gl.abs(mean_f32), axis=0) * amd_quantization.GL_VALUE_MEAN_SCALE_FLOOR
+    n_halves: gl.constexpr = 2 if head_dim == 256 else 1
+    tile_rows: gl.constexpr = 32 if head_dim == 256 else 64
+    tile_cols: gl.constexpr = 256 if head_dim == 256 else 128
+    tile_layout: gl.constexpr = (
+        amd_quantization.VEC_TILE_256_LAYOUT
+        if head_dim == 256
+        else amd_quantization.VEC_TILE_LAYOUT
+    )
+    eff_mask_heads: gl.constexpr = mask_heads and head_dim == 64
 
-        for half_idx in gl.static_range(2):
-            row_start = tile_index_64 * amd_quantization.GL_TILE_ROWS + half_idx * 32
-            values, row_valid = amd_quantization.load_tile_vec(
-                value_ptr,
-                batch_index,
-                head_base,
-                tile_index,
-                stride_b,
-                stride_h,
-                stride_n,
-                block_lengths_ptr,
-                logical_sequence_length,
-                heads,
-                head_dim,
-                mask_block_lengths,
-                mask_rows,
-                mask_heads,
-                aligned_16b,
-                half_idx,
-            )
-            centered = values - mean_f32[None, :]
-            if mask_rows:
-                centered = gl.where(row_valid[:, None], centered, 0.0)
-            residual_scale = piper_int8_scale(gl.max(gl.abs(centered), axis=1))
-            value_scale = gl.maximum(residual_scale, scale_floor)
-            value_codes = round_to_int8(centered / value_scale[:, None], symmetric=True)
-            amd_quantization.store_per_token_scales_vec(
-                value_scale_ptr,
-                value_scale * amd_quantization.GL_P_UINT8_RANGE,
-                scale_batch_base,
-                row_start,
-                storage_rows,
-                head_base,
-                heads,
-                storage_rows,
-                head_dim,
-                False,
-                False,
-            )
-            amd_quantization.store_value_wmma_tile(
-                value_int8_ptr,
-                value_codes,
-                batch_64,
-                head_base,
-                tile_index_64,
-                stride_ob,
-                stride_oh,
-                heads,
-                head_dim,
-                False,
-                aligned_16b,
-                half_idx,
-            )
-    else:
-        values, row_valid = amd_quantization.load_tile_vec(
+    val_sum = gl.zeros([tile_rows, tile_cols], gl.float32, tile_layout)
+    row_valid_cached = None
+    valid_total = gl.zeros((), gl.int32)
+    for half_idx in gl.static_range(n_halves):
+        values, row_valid_cached = amd_quantization.load_tile_vec(
             value_ptr,
             batch_index,
             head_base,
@@ -522,80 +484,76 @@ def sparse_piper_prepare_value_amd_kernel(
             mask_rows,
             mask_heads,
             aligned_16b,
+            half_idx,
         )
+        val_sum = values if half_idx == 0 else (val_sum + values)
         if mask_rows:
-            valid_count = gl.maximum(gl.sum(row_valid.to(gl.int32), axis=0), 1).to(gl.float32)
-            mean_bf16 = amd_quantization.reduce_column_mean_vec(values, valid_count, head_dim).to(
-                gl.bfloat16
+            half_valid = gl.sum(row_valid_cached.to(gl.int32), axis=0)
+            valid_total = half_valid if half_idx == 0 else (valid_total + half_valid)
+
+    valid_count_f32 = (
+        gl.maximum(valid_total, 1).to(gl.float32)
+        if mask_rows
+        else amd_quantization.GL_TILE_ROWS_F32
+    )
+    mean_bf16 = amd_quantization.reduce_column_mean_vec(val_sum, valid_count_f32, head_dim).to(
+        gl.bfloat16
+    )
+    amd_quantization.store_summary_vec(
+        value_mean_ptr,
+        mean_bf16,
+        batch_head_index,
+        tile_index,
+        storage_tiles,
+        head_base,
+        heads,
+        head_dim=head_dim,
+        mask_heads=eff_mask_heads,
+    )
+    mean_f32 = gl.convert_layout(mean_bf16.to(gl.float32), gl.SliceLayout(0, tile_layout))
+    scale_floor = amd_quantization.value_mean_scale_floor_vec(mean_f32, head_dim)
+
+    for half_idx in gl.static_range(n_halves):
+        if n_halves == 2:
+            values, row_valid = amd_quantization.load_tile_vec(
+                value_ptr,
+                batch_index,
+                head_base,
+                tile_index,
+                stride_b,
+                stride_h,
+                stride_n,
+                block_lengths_ptr,
+                logical_sequence_length,
+                heads,
+                head_dim,
+                mask_block_lengths,
+                mask_rows,
+                mask_heads,
+                aligned_16b,
+                half_idx,
             )
         else:
-            mean_bf16 = amd_quantization.reduce_column_mean_vec(
-                values, amd_quantization.GL_TILE_ROWS_F32, head_dim
-            ).to(gl.bfloat16)
-
-        amd_quantization.store_summary_vec(
-            value_mean_ptr,
-            mean_bf16,
-            batch_head_index,
-            tile_index,
-            storage_tiles,
-            head_base,
-            heads,
-            head_dim=head_dim,
-            mask_heads=mask_heads,
-        )
-
-        mean_f32 = gl.convert_layout(
-            mean_bf16.to(gl.float32), gl.SliceLayout(0, values.type.layout)
-        )
-        centered = values - mean_f32[None, :]
-        if mask_rows:
-            centered = gl.where(row_valid[:, None], centered, 0.0)
-
-        if head_dim == 64:
-            centered_heads = gl.reshape(centered, [64, 2, 64])
-            residual_scale = piper_int8_scale(gl.max(gl.abs(centered_heads), axis=2))
-            floor_local = gl.convert_layout(
-                gl.max(gl.abs(gl.reshape(mean_f32, [2, 64])), axis=1)
-                * amd_quantization.GL_VALUE_MEAN_SCALE_FLOOR,
-                gl.SliceLayout(0, residual_scale.type.layout),
-            )
-            value_scale = gl.maximum(residual_scale, floor_local[None, :])
-            value_codes = gl.reshape(
-                round_to_int8(centered_heads / value_scale[:, :, None], symmetric=True),
-                [64, 128],
-            )
-        else:
-            residual_scale = piper_int8_scale(gl.max(gl.abs(centered), axis=1))
-            scale_floor = (
-                gl.max(gl.abs(mean_f32), axis=0) * amd_quantization.GL_VALUE_MEAN_SCALE_FLOOR
-            )
-            value_scale = gl.maximum(residual_scale, scale_floor)
-            value_codes = round_to_int8(centered / value_scale[:, None], symmetric=True)
-
-        amd_quantization.store_per_token_scales_vec(
-            value_scale_ptr,
-            value_scale * amd_quantization.GL_P_UINT8_RANGE,
-            scale_batch_base,
-            tile_index_64 * amd_quantization.GL_TILE_ROWS,
-            storage_rows,
-            head_base,
-            heads,
-            storage_rows,
-            head_dim,
-            False,
-            mask_heads,
-        )
-        amd_quantization.store_value_wmma_tile(
+            values = val_sum
+            row_valid = row_valid_cached
+        _quantize_store_value_half(
+            values,
+            row_valid,
+            mean_f32,
+            scale_floor,
             value_int8_ptr,
-            value_codes,
+            value_scale_ptr,
             batch_64,
-            head_base,
+            scale_batch_base,
             tile_index_64,
+            storage_rows,
             stride_ob,
             stride_oh,
+            head_base,
             heads,
             head_dim,
-            mask_heads,
+            mask_rows,
+            eff_mask_heads,
             aligned_16b,
+            half_idx,
         )

@@ -9,9 +9,9 @@
     },
     "attention": {
       "rules": [
-        {"d": 64, "cfg": {"wgp_mode": true}},
-        {"d": 128, "cfg": {"wgp_mode": true}},
-        {"d": 256, "cfg": {"wgp_mode": true}}
+        {"d": 64, "cfg": {"wgp_mode": false, "paired_k128": true}},
+        {"d": 128, "cfg": {"wgp_mode": false, "paired_k128": true}},
+        {"d": 256, "cfg": {}}
       ]
     }
   },
@@ -19,7 +19,17 @@
     "inherits": "gfx1200",
     "provenance": {
       "source": "manual",
-      "minmax_score": {"source": "autotuned", "gpu": "AMD Radeon RX 9070 XT", "arch": "gfx1201", "torch": "2.15.0+rocm10.2.0", "triton": "3.9.0", "git": "a6f68c68"}
+      "minmax_score": {"source": "autotuned", "gpu": "AMD Radeon RX 9070 XT", "arch": "gfx1201", "torch": "2.15.0+rocm10.2.0", "triton": "3.9.0", "git": "a6f68c68"},
+      "attention": {
+        "source": "autotuned",
+        "gpu": "AMD Radeon RX 9070 XT",
+        "arch": "gfx1201",
+        "torch": "2.15.0+rocm10.2.0",
+        "triton": "3.9.0",
+        "git": "3d67879b",
+        "src_hash": "b13c82284632",
+        "zero_spill": true
+      }
     },
     "minmax_score": {
       "rules": [
@@ -30,9 +40,9 @@
     },
     "attention": {
       "rules": [
-        {"d": 64, "cfg": {"wgp_mode": true}},
-        {"d": 128, "cfg": {"wgp_mode": true}},
-        {"d": 256, "cfg": {"wgp_mode": true}}
+        {"d": 64, "cfg": {"wgp_mode": false, "paired_k128": true}},
+        {"d": 128, "cfg": {"wgp_mode": false, "paired_k128": true}},
+        {"d": 256, "cfg": {}}
       ]
     }
   }

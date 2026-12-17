@@ -10,12 +10,13 @@ from piper_kernels._triton.targets import SUPPORTED_NVIDIA_ARCHITECTURES, Accele
 from piper_kernels._tuning_io import load_arch_tunings
 
 from .._tuning import (
-    SUPPORTED_TUNING_HEAD_DIMS,
     MinmaxScoreConfig,
     MinmaxScoreRule,
     MinmaxScoreTuning,
+    match_head_dim_rule,
     match_minmax_score_config,
     validate_minmax_score_tuning,
+    validate_paired_attention_rules,
 )
 
 _MIN_MAX_REGISTERS = 64
@@ -69,10 +70,7 @@ def match_attention_rule(
     head_dim: int,
 ) -> NvidiaAttentionConfig:
     """Return the first ``NvidiaAttentionConfig`` matching ``head_dim``."""
-    for rule in tuning.rules:
-        if rule.d == head_dim:
-            return rule.cfg
-    raise ValueError(f"No NVIDIA attention rule matched head_dim={head_dim}")
+    return match_head_dim_rule(tuning.rules, head_dim=head_dim, vendor_label="NVIDIA")
 
 
 def match_use_fused_prep(prep: NvidiaPrepConfig, *, head_dim: int, sequence_length: int) -> bool:
@@ -86,14 +84,7 @@ def match_use_fused_prep(prep: NvidiaPrepConfig, *, head_dim: int, sequence_leng
     return sequence_length >= threshold
 
 
-def _validate_attention_rule(rule: NvidiaAttentionRule, *, label: str) -> None:
-    if rule.d not in SUPPORTED_TUNING_HEAD_DIMS:
-        raise ValueError(f"{label}: d must be one of {SUPPORTED_TUNING_HEAD_DIMS}, got {rule.d}")
-    cfg = rule.cfg
-    if type(cfg.paired_k128) is not bool:
-        raise ValueError(f"{label}: paired_k128 must be a bool, got {cfg.paired_k128!r}")
-    if cfg.paired_k128 and rule.d == 256:
-        raise ValueError(f"{label}: paired_k128=True is unsupported for d=256")
+def _validate_attention_cfg(cfg: NvidiaAttentionConfig, label: str) -> None:
     if cfg.max_registers is not None and (
         isinstance(cfg.max_registers, bool)
         or not _MIN_MAX_REGISTERS <= cfg.max_registers <= _MAX_MAX_REGISTERS
@@ -102,18 +93,6 @@ def _validate_attention_rule(rule: NvidiaAttentionRule, *, label: str) -> None:
             f"{label}: max_registers must be None or in "
             f"[{_MIN_MAX_REGISTERS}, {_MAX_MAX_REGISTERS}], got {cfg.max_registers!r}"
         )
-
-
-def _validate_attention_tuning(tuning: NvidiaAttentionTuning, *, label: str) -> None:
-    if not tuning.rules:
-        raise ValueError(f"{label}: rules must be non-empty")
-    seen_dims: set[int] = set()
-    for idx, rule in enumerate(tuning.rules):
-        _validate_attention_rule(rule, label=f"{label}.rules[{idx}]")
-        seen_dims.add(rule.d)
-    missing = set(SUPPORTED_TUNING_HEAD_DIMS) - seen_dims
-    if missing:
-        raise ValueError(f"{label}: missing attention rules for head_dims {sorted(missing)}")
 
 
 def _validate_prep_config(cfg: NvidiaPrepConfig, *, label: str) -> None:
@@ -138,7 +117,11 @@ def validate_tuning(tuning: NvidiaArchTuning, *, arch: str | None = None) -> Non
         allow_enabled=True,
         require_lds_only_fences=False,
     )
-    _validate_attention_tuning(tuning.attention, label=f"{label}.attention")
+    validate_paired_attention_rules(
+        tuning.attention.rules,
+        label=f"{label}.attention",
+        validate_cfg=_validate_attention_cfg,
+    )
     _validate_prep_config(tuning.prep, label=f"{label}.prep")
 
 

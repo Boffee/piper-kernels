@@ -99,6 +99,7 @@ class AmdBackend:
             num_warps=4,
             max_registers=None,
             wgp_mode=cfg.wgp_mode,
+            paired_k128=cfg.paired_k128,
         )
 
     def prepare(
@@ -123,7 +124,6 @@ class AmdBackend:
             block_lengths=block_lengths,
             sparse_query_blocks=sparse_query_blocks,
             emit_summaries=emit_summaries,
-            packed_amd=True,
             launch_kernels=launch_operand_preparation,
         )
 
