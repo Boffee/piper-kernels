@@ -7,6 +7,12 @@ from dataclasses import dataclass
 import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._validation import validate_nonnegative_int
+from piper_kernels.attention._validation import (
+    normalize_window_bounds,
+    validate_attention_inputs,
+    validate_attention_sinks,
+)
 
 from ._amd.tuning import resolve_arch_tuning as resolve_amd_tuning
 from ._budget import _resolve_route_layout, _ResolvedRouteLayout, _SparsePiperRatioProfile
@@ -30,10 +36,12 @@ from .contracts import (
     MEAN_ROUTING,
     SUPPORTED_HEAD_DIMS,
     TILE_ROWS,
+    DenseLaunchInputs,
     PreparedContextOperands,
     PreparedSparseOperands,
     PrepInputs,
     SparsePiperBackend,
+    WindowMode,
     validate_routing_mode,
 )
 from .validation import (
@@ -481,6 +489,110 @@ def prepare_quantized_sparse_piper_query(
     )
 
 
+def _normalize_dense_window(
+    is_causal: bool,
+    window_left: int | None,
+    window_right: int | None,
+) -> tuple[int | None, int | None, WindowMode]:
+    """Validate and collapse ``(is_causal, window_left, window_right)``."""
+    eff_left = (
+        None
+        if window_left is None
+        else validate_nonnegative_int(
+            window_left,
+            "Sparse Piper window_left must be a nonnegative integer",
+        )
+    )
+    eff_right = (
+        None
+        if window_right is None
+        else validate_nonnegative_int(
+            window_right,
+            "Sparse Piper window_right must be a nonnegative integer",
+        )
+    )
+    return normalize_window_bounds(is_causal, eff_left, eff_right)
+
+
+def run_dense_k64_attention(  # noqa: PLR0913
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    *,
+    scale: float | None = None,
+    is_causal: bool = False,
+    window_left: int | None = None,
+    window_right: int | None = None,
+    sinks: torch.Tensor | None = None,
+    return_lse: bool = False,
+    output: torch.Tensor | None = None,
+    lse: torch.Tensor | None = None,
+    backend: SparsePiperBackend | None = None,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """Run dense full-keep attention on the Unified K64 Sparse Piper engine."""
+    if not isinstance(is_causal, bool):
+        raise TypeError("Sparse Piper is_causal must be a bool")
+    if not isinstance(return_lse, bool):
+        raise TypeError("Sparse Piper return_lse must be a bool")
+    eff_scale = validate_attention_inputs("Sparse Piper", query, key, value, scale, is_causal)
+    validate_attention_sinks("Sparse Piper", sinks, heads=query.shape[2], device=query.device)
+    eff_left, eff_right, window_mode = _normalize_dense_window(
+        is_causal,
+        window_left,
+        window_right,
+    )
+    resolved_backend = select_attention_backend(query) if backend is None else backend
+    if resolved_backend is None:
+        raise ValueError(
+            f"Sparse Piper Attention requires a supported CUDA or ROCm GPU, got {query.device}"
+        )
+    query_bhsd = query.transpose(1, 2)
+    key_bhsd = key.transpose(1, 2)
+    value_bhsd = value.transpose(1, 2)
+    prepared = resolved_backend.prepare(
+        query_bhsd,
+        eff_scale,
+        sparse_key_blocks=0,
+        combined_key=key_bhsd,
+        combined_value=value_bhsd,
+        emit_summaries=False,
+    ).as_dense(backend=resolved_backend)
+    target_out = (
+        torch.empty(query.shape, dtype=query.dtype, device=query.device)
+        if output is None
+        else output
+    )
+    target_lse = (
+        (
+            torch.empty(
+                query.shape[:3],
+                dtype=torch.float32,
+                device=query.device,
+            )
+            if lse is None
+            else lse
+        )
+        if return_lse
+        else None
+    )
+    resolved_backend.launch_attention(
+        prepared.context,
+        prepared.query,
+        target_out.transpose(1, 2),
+        sinks=sinks,
+        dense=DenseLaunchInputs(
+            lse=None if target_lse is None else target_lse.transpose(1, 2),
+            window_mode=window_mode,
+            window_left=eff_left,
+            window_right=eff_right,
+        ),
+    )
+    if return_lse:
+        assert target_lse is not None
+        return target_out, target_lse
+    return target_out
+
+
 def launch_quantized_sparse_piper_attention(
     prepared: PreparedSparseOperands,
     output: torch.Tensor,
@@ -490,6 +602,7 @@ def launch_quantized_sparse_piper_attention(
     coarse_output: torch.Tensor | None = None,
     coarse_gate: torch.Tensor | None = None,
     sinks: torch.Tensor | None = None,
+    dense: DenseLaunchInputs | None = None,
     backend: SparsePiperBackend | None = None,
 ) -> None:
     """Launch a prepared quantized sparse-Piper query range."""
@@ -511,6 +624,7 @@ def launch_quantized_sparse_piper_attention(
         coarse_output=coarse_output,
         coarse_gate=coarse_gate,
         sinks=sinks,
+        dense=dense,
     )
 
 
@@ -522,6 +636,7 @@ __all__ = [
     "prepare_quantized_sparse_piper_query",
     "require_attention_backend",
     "run_coarse_blocks",
+    "run_dense_k64_attention",
     "run_sparse_piper_attention",
     "select_attention_backend",
     "select_minmax_scores",

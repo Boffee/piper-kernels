@@ -51,6 +51,8 @@ def _compile_nvidia_sparse(  # noqa: PLR0913
     route_head_group_size: int = 1,
     output_dtype: str = "bf16",
     max_registers: int | None = None,
+    store_lse: bool = False,
+    window_mode: str = "none",
 ):
     kernel = sparse_piper_attention_nvidia_kernel
     constants: dict[str, object] = {
@@ -66,9 +68,13 @@ def _compile_nvidia_sparse(  # noqa: PLR0913
         "has_sink": has_sink,
         "per_query_routes": per_query_routes,
         "route_head_group_size": route_head_group_size,
+        "store_lse": store_lse,
+        "window_mode": window_mode,
     }
     if not has_sink:
         constants["sinks_ptr"] = None
+    if not store_lse:
+        constants["lse_ptr"] = None
     if per_query_routes:
         constants["head_keep_blocks_ptr"] = None
         constants["route_head_offsets_ptr"] = None
@@ -95,6 +101,11 @@ def _compile_nvidia_sparse(  # noqa: PLR0913
     if has_sink:
         signature["sinks_ptr"] = "*fp32"
         signature["stride_s"] = "i64"
+    if store_lse:
+        signature["lse_ptr"] = "*fp32"
+        signature["stride_lb"] = "i64"
+        signature["stride_lh"] = "i64"
+        signature["stride_lm"] = "i64"
     if per_query_routes:
         signature["route_counts_ptr"] = "*i32"
     else:
@@ -222,6 +233,41 @@ def test_nvidia_sparse_per_query_routes_and_sinks_compile_zero_spills(
         per_query_routes=True,
         route_head_group_size=route_head_group_size,
         output_dtype=output_dtype,
+        max_registers=plan.max_registers,
+    )
+    assert compiled.asm["cubin"]
+    assert compiled.metadata.shared <= _TWO_CTA_SHARED_MEMORY_LIMIT
+    assert spill_store_bytes == 0
+    assert stack_frame_bytes(compiled) == 0
+
+
+@pytest.mark.parametrize(
+    ("arch", "head_dim", "window_mode", "store_lse", "has_sink"),
+    [
+        pytest.param(80, 64, "causal", False, False, id="sm80-d64-causal"),
+        pytest.param(80, 128, "windowed", True, True, id="sm80-d128-win-lse-s"),
+        pytest.param(80, 256, "windowed", True, True, id="sm80-d256-win-lse-s"),
+        pytest.param(89, 256, "causal", True, True, id="sm89-d256-causal-lse-s"),
+        pytest.param(120, 64, "windowed", True, True, id="sm120-d64-win-lse-s"),
+        pytest.param(120, 128, "causal", True, True, id="sm120-d128-causal-lse-s"),
+        pytest.param(120, 256, "causal", False, False, id="sm120-d256-causal"),
+        pytest.param(120, 256, "windowed", True, True, id="sm120-d256-win-lse-s"),
+        pytest.param(121, 256, "windowed", True, True, id="sm121-d256-win-lse-s"),
+    ],
+)
+def test_nvidia_dense_mode_windows_lse_sinks_compile_zero_spills(
+    arch, head_dim, window_mode, store_lse, has_sink
+):
+    plan = _planned_attention(arch, head_dim)
+    compiled, spill_store_bytes = _compile_nvidia_sparse(
+        arch=arch,
+        head_dim=head_dim,
+        paired_k128=plan.paired_k128,
+        mask_ragged_tail=True,
+        skip_dense_routing=True,
+        has_sink=has_sink,
+        store_lse=store_lse,
+        window_mode=window_mode,
         max_registers=plan.max_registers,
     )
     assert compiled.asm["cubin"]

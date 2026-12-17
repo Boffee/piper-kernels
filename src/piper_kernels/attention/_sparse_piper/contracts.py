@@ -33,6 +33,7 @@ def value_storage_shape(
 
 
 type SparseRouting = Literal["mean", "minmax"]
+type WindowMode = Literal["none", "causal", "windowed"]
 
 MINMAX_ROUTING = 0
 MEAN_ROUTING = 1
@@ -161,13 +162,24 @@ class PreparedContextOperands:
 
 @dataclass(frozen=True, slots=True)
 class PreparedQueryOperands:
-    """Quantized storage and routes validated against one context and global offset."""
+    """Quantized storage and optional routes validated against one context and global offset."""
 
     data: torch.Tensor
     scale: torch.Tensor
-    routes: torch.Tensor
+    routes: torch.Tensor | None = None
     global_block_offset: int = 0
     route_counts: torch.Tensor | None = None
+    logical_sequence_length: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class DenseLaunchInputs:
+    """Optional dense-mode window mask and FP32 LSE output settings for launch."""
+
+    lse: torch.Tensor | None = None
+    window_mode: WindowMode = "none"
+    window_left: int | None = None
+    window_right: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -186,6 +198,9 @@ class ValidatedAttentionOperands:
     logical_sequence_length: int
     sparse_key_blocks: int
     sparse_query_blocks: int
+    routes: torch.Tensor
+    head_keep_blocks: torch.Tensor | None
+    route_head_offsets: torch.Tensor | None
     route_strides: tuple[int, int, int]
     route_head_stride: int
     route_head_group_size: int
@@ -196,16 +211,22 @@ class ValidatedAttentionOperands:
     coarse_strides: tuple[int, int, int]
     gate_strides: tuple[int, int, int]
     sink_stride: int
+    lse_strides: tuple[int, int, int]
     coarse_output: torch.Tensor
     coarse_gate: torch.Tensor
     sinks: torch.Tensor | None
+    lse: torch.Tensor | None
     block_lengths: torch.Tensor
     mask_block_lengths: bool
     mask_ragged_tail: bool
     has_dense_query_suffix: bool
     apply_coarse_residual: bool
     has_sink: bool
+    store_lse: bool
     skip_dense_routing: bool
+    window_mode: WindowMode = "none"
+    window_left: int = -1
+    window_right: int = -1
 
 
 @dataclass(frozen=True, slots=True)
@@ -242,10 +263,11 @@ class PreparedAttentionOperands:
     query_summary: torch.Tensor | None = None
     key_summary: torch.Tensor | None = None
     key_aux: torch.Tensor | None = None
+    query_logical_sequence_length: int | None = None
 
     def _pair(
         self,
-        routes: torch.Tensor,
+        routes: torch.Tensor | None,
         *,
         head_keep_blocks: torch.Tensor | None,
         route_head_offsets: torch.Tensor | None,
@@ -253,6 +275,7 @@ class PreparedAttentionOperands:
         backend: SparsePiperBackend | None = None,
     ) -> PreparedSparseOperands:
         per_query = route_counts is not None
+        routes_per_query = 0 if routes is None else routes.shape[-1]
         context = PreparedContextOperands(
             key=self.key,
             value=self.value,
@@ -263,7 +286,7 @@ class PreparedAttentionOperands:
             value_mean=self.value_mean,
             route_head_offsets=route_head_offsets,
             head_keep_blocks=head_keep_blocks,
-            routes_per_query=routes.shape[-1],
+            routes_per_query=routes_per_query,
             block_lengths=self.block_lengths,
             sparse_key_blocks=self.sparse_key_blocks,
             sparse_query_blocks=self.sparse_query_blocks,
@@ -276,8 +299,23 @@ class PreparedAttentionOperands:
             scale=self.query_scale,
             routes=routes,
             route_counts=route_counts,
+            logical_sequence_length=self.query_logical_sequence_length,
         )
         return PreparedSparseOperands(context=context, query=query, backend=backend)
+
+    def as_dense(
+        self,
+        *,
+        backend: SparsePiperBackend | None = None,
+    ) -> PreparedSparseOperands:
+        """Bind these quantized operands for dense full-keep K64 attention without routes."""
+        return self._pair(
+            None,
+            head_keep_blocks=None,
+            route_head_offsets=None,
+            route_counts=None,
+            backend=backend,
+        )
 
     def with_routes(
         self,
@@ -358,6 +396,7 @@ class SparsePiperBackend(Protocol):
         coarse_output: torch.Tensor | None = None,
         coarse_gate: torch.Tensor | None = None,
         sinks: torch.Tensor | None = None,
+        dense: DenseLaunchInputs | None = None,
         target: AcceleratorTarget | None = None,
     ) -> None: ...
 
@@ -372,6 +411,7 @@ __all__ = [
     "TILE_ROWS",
     "AttentionInputs",
     "AttentionPlan",
+    "DenseLaunchInputs",
     "MinmaxScoreInputs",
     "MinmaxScorePlan",
     "PrepInputs",
@@ -383,6 +423,7 @@ __all__ = [
     "SparsePiperBackend",
     "SparseRouting",
     "ValidatedAttentionOperands",
+    "WindowMode",
     "is_valid_routing_mode",
     "padded_sequence_length",
     "routing_mode_from_name",

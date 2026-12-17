@@ -12,6 +12,7 @@ from ..contracts import (
     TILE_ROWS,
     AttentionInputs,
     AttentionPlan,
+    DenseLaunchInputs,
     MinmaxScoreInputs,
     MinmaxScorePlan,
     PreparedAttentionOperands,
@@ -145,6 +146,7 @@ class NvidiaBackend:
         coarse_output: torch.Tensor | None = None,
         coarse_gate: torch.Tensor | None = None,
         sinks: torch.Tensor | None = None,
+        dense: DenseLaunchInputs | None = None,
         target: AcceleratorTarget | None = None,
     ) -> None:
         """Validate and launch one query window for NVIDIA SM80+ ``cp.async`` execution."""
@@ -160,6 +162,7 @@ class NvidiaBackend:
             coarse_output=coarse_output,
             coarse_gate=coarse_gate,
             sinks=sinks,
+            dense=dense,
         )
 
 

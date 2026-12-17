@@ -1,10 +1,14 @@
 """Shared validation for full-attention operators."""
 
 from collections.abc import Mapping
+from typing import Literal
 
 import torch
+from torch.fx.experimental.symbolic_shapes import statically_known_true
 
 from piper_kernels._validation import validate_positive_finite_float
+
+type WindowMode = Literal["none", "causal", "windowed"]
 
 _SUPPORTED_DTYPES = (torch.float16, torch.bfloat16)
 _SUPPORTED_HEAD_DIMS = (64, 128, 256)
@@ -254,3 +258,62 @@ def apply_attention_gate(
     )
     gated = attended.to(dtype=calc_dtype) * torch.sigmoid(attn_gate.to(dtype=calc_dtype))
     return gated.to(dtype=attended.dtype)
+
+
+def normalize_window_bounds(
+    is_causal: bool,
+    window_left: int | None,
+    window_right: int | None,
+) -> tuple[int | None, int | None, WindowMode]:
+    """Collapse ``(is_causal, window_left, window_right)`` into effective bounds and mode."""
+    eff_left = window_left
+    eff_right: int | None = 0 if is_causal else window_right
+    if eff_left is None and eff_right is None:
+        return None, None, "none"
+    right_is_zero = (
+        statically_known_true(eff_right == 0)
+        if isinstance(eff_right, torch.SymInt)
+        else eff_right == 0
+    )
+    if eff_left is None and right_is_zero:
+        return None, 0, "causal"
+    return eff_left, eff_right, "windowed"
+
+
+def validate_nonoverlapping_strides(
+    tensor: torch.Tensor,
+    shape: tuple[int, ...],
+    message: str,
+) -> None:
+    """Reject overlapping strides using only host metadata."""
+    span = 1
+    for stride, size in sorted(zip(tensor.stride(), shape, strict=True)):
+        if size > 1:
+            if stride < span:
+                raise ValueError(message)
+            span = stride * (size - 1) + span
+
+
+def validate_lse_buffer(
+    operator: str,
+    lse: torch.Tensor,
+    *,
+    shape: tuple[int, int, int],
+    device: torch.device,
+) -> None:
+    """Validate float32 strided LSE storage."""
+    if (
+        lse.layout is not torch.strided
+        or lse.shape != shape
+        or lse.dtype is not torch.float32
+        or lse.device != device
+    ):
+        raise ValueError(
+            f"{operator} lse must match [batch, heads, rows], float32, query device, "
+            "and strided storage"
+        )
+    validate_nonoverlapping_strides(
+        lse,
+        shape,
+        f"{operator} lse must use nonoverlapping storage",
+    )

@@ -13,7 +13,7 @@ class _PreparedQuery(Protocol):
     @property
     def scale(self) -> torch.Tensor: ...
     @property
-    def routes(self) -> torch.Tensor: ...
+    def routes(self) -> torch.Tensor | None: ...
     @property
     def global_block_offset(self) -> int: ...
 
@@ -83,6 +83,7 @@ def _selected_tiles_and_validity(
     use_routes = context.sparse_query_blocks is None or global_block < context.sparse_query_blocks
     if use_routes and context.routes_per_query != 0:
         assert context.route_head_offsets is not None
+        assert query.routes is not None
         start, stop = context.route_head_offsets[head : head + 2].tolist()
         tiles = query.routes[batch, query_block, start:stop].long()
     else:

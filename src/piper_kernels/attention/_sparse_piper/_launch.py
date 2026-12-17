@@ -394,6 +394,9 @@ def prepare_sparse_piper_operands(
     """Allocate sparse-Piper storage once and dispatch backend quantization kernels."""
     batch, kv_heads, logical_sequence_length, head_dim = combined_key.shape
     heads = query.shape[1]
+    query_logical_sequence_length = query.shape[2]
+    query_tile_count = (query_logical_sequence_length + TILE_ROWS - 1) // TILE_ROWS
+    query_storage_sequence_length = query_tile_count * TILE_ROWS
     tile_count = (logical_sequence_length + TILE_ROWS - 1) // TILE_ROWS
     storage_sequence_length = tile_count * TILE_ROWS
 
@@ -405,7 +408,7 @@ def prepare_sparse_piper_operands(
         query_int8, query_scale = qk_quantization.prepare_query(
             query,
             scale,
-            storage_query_length=storage_sequence_length,
+            storage_query_length=query_storage_sequence_length,
         )
         key_int8, key_scale, key_center, key_center_scale = (
             qk_quantization.prepare_tile_centered_key(
@@ -417,12 +420,12 @@ def prepare_sparse_piper_operands(
         query_summary = key_summary = key_aux = None
     else:
         query_int8 = torch.empty(
-            (batch, heads, storage_sequence_length, head_dim),
+            (batch, heads, query_storage_sequence_length, head_dim),
             device=query.device,
             dtype=torch.int8,
         )
         query_scale = torch.empty(
-            (batch, heads, storage_sequence_length),
+            (batch, heads, query_storage_sequence_length),
             device=query.device,
             dtype=torch.float32,
         )
@@ -448,7 +451,7 @@ def prepare_sparse_piper_operands(
         )
         query_summary = (
             torch.empty(
-                (batch, heads, tile_count, head_dim),
+                (batch, heads, query_tile_count, head_dim),
                 device=query.device,
                 dtype=torch.float32,
             )
@@ -498,9 +501,14 @@ def prepare_sparse_piper_operands(
         query_summary=query_summary,
         key_summary=key_summary,
         key_aux=key_aux,
+        query_logical_sequence_length=(
+            query_logical_sequence_length
+            if query_logical_sequence_length != logical_sequence_length
+            else None
+        ),
     )
     if launch_kernels is not None:
-        if batch > 0 and tile_count > 0:
+        if batch > 0 and (tile_count > 0 or query_tile_count > 0):
             launch_kernels(query, combined_key, combined_value, scale, operands)
         return operands
     if emit_summaries and batch > 0 and tile_count > 0:

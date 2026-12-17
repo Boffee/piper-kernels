@@ -19,6 +19,7 @@ Architecture:
 # Gluon device types and layouts are not Python runtime values.
 # pyright: reportArgumentType=false, reportAssignmentType=false, reportCallIssue=false
 # pyright: reportGeneralTypeIssues=false, reportIndexIssue=false, reportAttributeAccessIssue=false
+# pyright: reportOperatorIssue=false
 
 from __future__ import annotations
 
@@ -62,6 +63,8 @@ from piper_kernels.attention._kernels.piper._amd.tile_ops import (
 from piper_kernels.attention._kernels.piper.kernels import (
     advance_tile_max,
     advance_tile_max_safe,
+    compute_cta_window_tiles,
+    compute_row_window_bounds,
 )
 from piper_kernels.attention._kernels.sparse_piper.kernels import (
     resolve_cta_routes,
@@ -78,6 +81,8 @@ _STAGE_TILES = gl.constexpr(4)
 _STAGE_LOG_OFF = gl.constexpr(4 * 256)
 _STAGE_INV_MULT_OFF = gl.constexpr(8 * 256)
 _META_OFF = gl.constexpr(12 * 256)
+_WIN_LO_OFF = gl.constexpr(3200)
+_WIN_HI_OFF = gl.constexpr(3456)
 _D256_FRAME_OFF = gl.constexpr(64 * 16 * 4)
 
 _AMD_DO_NOT_SPECIALIZE: tuple[str, ...] = (
@@ -86,6 +91,11 @@ _AMD_DO_NOT_SPECIALIZE: tuple[str, ...] = (
     "storage_sequence_length",
     "output_sequence_length",
     "heads",
+    "stride_lb",
+    "stride_lh",
+    "stride_lm",
+    "window_left",
+    "window_right",
 )
 
 
@@ -259,6 +269,8 @@ def _paired_tile_step(
     has_second,
     lane16,
     half,
+    rel_lo0,
+    rel_lo1,
     rel_hi0,
     rel_hi1,
     is_b0,
@@ -270,6 +282,7 @@ def _paired_tile_step(
     wide_context_offsets: gl.constexpr,
     q_in_reg: gl.constexpr,
     qk_biased: gl.constexpr,
+    has_left: gl.constexpr,
     safe_softmax: gl.constexpr,
     boundary_mode: gl.constexpr,
 ):
@@ -281,14 +294,14 @@ def _paired_tile_step(
 
     s0, bm0 = qk_scale_tile64(
         q_regs, q_u64_ptr, q_row_u64, key_base_ptr, t0_lds, q_scale_qk, s_neg_bias,
-        tile0, lane16, half, rel_hi0, rel_hi0, is_b0, _STAGE_LOG_OFF, head_dim,
-        wide_context_offsets, q_in_reg, qk_biased, False, safe_softmax, boundary_mode,
+        tile0, lane16, half, rel_lo0, rel_hi0, is_b0, _STAGE_LOG_OFF, head_dim,
+        wide_context_offsets, q_in_reg, qk_biased, has_left, safe_softmax, boundary_mode,
         fused_q_scale,
     )  # fmt: skip
     s1, bm1 = qk_scale_tile64(
         q_regs, q_u64_ptr, q_row_u64, key_base_ptr, t1_lds, q_scale_qk, s_neg_bias,
-        tile1, lane16, half, rel_hi1, rel_hi1, is_b1, _STAGE_LOG_OFF, head_dim,
-        wide_context_offsets, q_in_reg, qk_biased, False, safe_softmax, boundary_mode,
+        tile1, lane16, half, rel_lo1, rel_hi1, is_b1, _STAGE_LOG_OFF, head_dim,
+        wide_context_offsets, q_in_reg, qk_biased, has_left, safe_softmax, boundary_mode,
         fused_q_scale,
     )  # fmt: skip
 
@@ -402,6 +415,7 @@ def _single_tile_step(
     stage_loc,
     lane16,
     half,
+    rel_lo,
     rel_hi,
     is_boundary,
     sm_state,
@@ -411,6 +425,7 @@ def _single_tile_step(
     wide_context_offsets: gl.constexpr,
     q_in_reg: gl.constexpr,
     qk_biased: gl.constexpr,
+    has_left: gl.constexpr,
     safe_softmax: gl.constexpr,
     boundary_mode: gl.constexpr,
 ):
@@ -421,8 +436,8 @@ def _single_tile_step(
 
     score_groups, block_max = qk_scale_tile64(
         q_regs, q_u64_ptr, q_row_u64, key_base_ptr, tile_lds, q_scale_qk, s_neg_bias,
-        tile, lane16, half, rel_hi, rel_hi, is_boundary, _STAGE_LOG_OFF, head_dim,
-        wide_context_offsets, q_in_reg, qk_biased, False, safe_softmax, boundary_mode,
+        tile, lane16, half, rel_lo, rel_hi, is_boundary, _STAGE_LOG_OFF, head_dim,
+        wide_context_offsets, q_in_reg, qk_biased, has_left, safe_softmax, boundary_mode,
         fused_q_scale,
     )  # fmt: skip
     k_bias = lds_load_b32(kf_row_addr + loc * 4)
@@ -656,6 +671,7 @@ def _finalize_and_store_sparse_output(
     coarse_output_ptr,
     coarse_gate_ptr,
     sinks_ptr,
+    lse_ptr,
     batch,
     head,
     query_block,
@@ -672,18 +688,22 @@ def _finalize_and_store_sparse_output(
     stride_gh,
     stride_gn,
     stride_s,
+    stride_lb,
+    stride_lh,
+    stride_lm,
     sm_state,
     accs,
     head_dim: gl.constexpr,
     safe_empty: gl.constexpr,
     apply_coarse_residual: gl.constexpr,
     has_sink: gl.constexpr,
+    store_lse: gl.constexpr,
     aligned_output: gl.constexpr,
 ):
-    """Fold optional sink + coarse residual, divide pinned accumulators, and store output."""
+    """Fold optional sink + LSE + coarse residual, divide pinned accumulators, and store output."""
     running_max, running_bias, denominator = sm_state
     row_ok = output_row < output_sequence_length
-    row_scale, _ = compute_output_row_scale(
+    row_scale, lse = compute_output_row_scale(
         running_max,
         running_bias,
         denominator,
@@ -692,7 +712,14 @@ def _finalize_and_store_sparse_output(
         stride_s,
         safe_empty,
         has_sink,
+        compute_lse=store_lse,
     )
+    if store_lse:
+        gl.store(
+            lse_ptr + batch * stride_lb + head * stride_lh + output_row.to(gl.int64) * stride_lm,
+            lse,
+            mask=(half == 0) & row_ok,
+        )
 
     out_row_ptr = (
         output_ptr + batch * stride_ob + head * stride_oh + output_row.to(gl.int64) * stride_on
@@ -726,6 +753,255 @@ def _finalize_and_store_sparse_output(
             gate_row_ptr=gate_row_ptr,
             apply_coarse_residual=apply_coarse_residual,
         )
+
+
+@gluon.jit
+def _resolve_amd_tile_mask(
+    cur_tile,
+    meta_loc,
+    bl_slot_off: gl.constexpr,
+    sequence_tiles,
+    boundary_tile_lo,
+    boundary_tile_hi,
+    k_lo_row,
+    k_hi_row,
+    tail_hi,
+    sm_addr,
+    kb_row_addr,
+    kb_base,
+    half,
+    is_window_active: gl.constexpr,
+    stash_window_bounds: gl.constexpr,
+    mask_block_lengths: gl.constexpr,
+    mask_ragged_tail: gl.constexpr,
+    offset_type: gl.constexpr,
+):
+    """Resolve per-tile ``(rel_lo, rel_hi, is_boundary)`` for paired or single AMD steps."""
+    if is_window_active:
+        if stash_window_bounds:
+            kb_local = gl.inline_asm_elementwise(
+                "", "=v,0", [kb_row_addr], dtype=gl.int32, is_pure=False, pack=1
+            )
+            half_local = gl.inline_asm_elementwise(
+                "", "=v,0", [half], dtype=gl.int32, is_pure=False, pack=1
+            )
+            tb = cur_tile.to(offset_type) * _GL_BLOCK_N + (half_local * 8).to(offset_type)
+            win_row_addr = sm_addr + ((kb_local - kb_base) >> 4)
+            cur_k_lo = lds_load_i32(win_row_addr, _WIN_LO_OFF)
+            cur_k_hi = lds_load_i32(win_row_addr, _WIN_HI_OFF)
+        else:
+            tb = cur_tile.to(offset_type) * _GL_BLOCK_N + (half * 8).to(offset_type)
+            cur_k_lo = k_lo_row
+            cur_k_hi = k_hi_row
+        rel_lo = cur_k_lo - tb
+        rel_hi = cur_k_hi - tb
+        is_boundary = (cur_tile < boundary_tile_lo) | (cur_tile >= boundary_tile_hi)
+        return rel_lo, rel_hi, is_boundary
+    elif mask_block_lengths:
+        rel_hi = lds_load_uniform_i32(meta_loc, bl_slot_off) - half * 8
+        return rel_hi, rel_hi, False
+    elif mask_ragged_tail:
+        return tail_hi, tail_hi, cur_tile == (sequence_tiles - 1)
+    else:
+        return tail_hi, tail_hi, False
+
+
+@gluon.jit
+def _run_amd_subtile_window(
+    q_regs,
+    q_u64_ptr,
+    q_row_u64,
+    key_base_ptr,
+    value_base_ptr,
+    sm_addr,
+    kb_row_addr,
+    kb_base,
+    frame_row_addr,
+    q_scale_qk,
+    chunk_base,
+    chunk_len,
+    sub_base,
+    sub_end,
+    sequence_tiles,
+    boundary_tile_lo,
+    boundary_tile_hi,
+    k_lo_row,
+    k_hi_row,
+    tail_hi,
+    lane16,
+    half,
+    sm_state,
+    accs,
+    s_neg_bias,
+    head_dim: gl.constexpr,
+    wide_context_offsets: gl.constexpr,
+    offset_type: gl.constexpr,
+    q_in_reg: gl.constexpr,
+    qk_biased: gl.constexpr,
+    paired_k128: gl.constexpr,
+    peel_interior: gl.constexpr,
+    skip_dense_routing: gl.constexpr,
+    is_window_active: gl.constexpr,
+    stash_window_bounds: gl.constexpr,
+    mask_block_lengths: gl.constexpr,
+    mask_ragged_tail: gl.constexpr,
+    has_left: gl.constexpr,
+    safe_softmax: gl.constexpr,
+    boundary_mode: gl.constexpr,
+):
+    """Execute one 4-tile staged sub-window (paired-K128 or single-K64, with interior peeling)."""
+    if paired_k128:
+        if peel_interior:
+            sub_abs_start = chunk_base + sub_base
+            sub_abs_end = chunk_base + sub_end
+            if has_left:
+                raw_s = gl.maximum(0, boundary_tile_lo - sub_abs_start)
+                int_start = sub_base + gl.minimum(sub_end - sub_base, ((raw_s + 1) // 2) * 2)
+            else:
+                int_start = sub_base
+            raw_e = gl.maximum(
+                0, gl.minimum(sub_abs_end, boundary_tile_hi) - (chunk_base + int_start)
+            )
+            int_end = int_start + (raw_e // 2) * 2
+            if has_left:
+                for loc0 in range(sub_base, int_start, 2):
+                    stage_loc0 = loc0 - sub_base
+                    has_second = (loc0 + 1) < chunk_len
+                    tile0 = chunk_base + loc0
+                    tile1 = gl.minimum(tile0 + 1, sequence_tiles - 1)
+                    tb0 = tile0.to(offset_type) * _GL_BLOCK_N + (half * 8).to(offset_type)
+                    tb1 = tile1.to(offset_type) * _GL_BLOCK_N + (half * 8).to(offset_type)
+                    sm_state, accs = _paired_tile_step(
+                        q_regs, q_u64_ptr, q_row_u64, key_base_ptr, value_base_ptr, sm_addr,
+                        kb_row_addr, frame_row_addr, q_scale_qk, tile0, tile1, loc0, stage_loc0,
+                        has_second, lane16, half, k_lo_row - tb0, k_lo_row - tb1, k_hi_row - tb0,
+                        k_hi_row - tb1, True, True, sm_state, accs, s_neg_bias, head_dim,
+                        wide_context_offsets, q_in_reg, qk_biased, True, True, "always",
+                    )  # fmt: skip
+            for loc0 in range(int_start, int_end, 2):
+                stage_loc0 = loc0 - sub_base
+                pos0 = chunk_base + loc0
+                sm_state, accs = _paired_tile_step(
+                    q_regs, q_u64_ptr, q_row_u64, key_base_ptr, value_base_ptr, sm_addr,
+                    kb_row_addr, frame_row_addr, q_scale_qk, pos0, pos0 + 1, loc0, stage_loc0,
+                    True, lane16, half, tail_hi, tail_hi, tail_hi, tail_hi, False, False, sm_state,
+                    accs, s_neg_bias, head_dim, wide_context_offsets, q_in_reg, qk_biased, False,
+                    False, "none",
+                )  # fmt: skip
+            for loc0 in range(int_end, sub_end, 2):
+                stage_loc0 = loc0 - sub_base
+                has_second = (loc0 + 1) < chunk_len
+                tile0 = chunk_base + loc0
+                tile1 = gl.minimum(tile0 + 1, sequence_tiles - 1)
+                tb0 = tile0.to(offset_type) * _GL_BLOCK_N + (half * 8).to(offset_type)
+                tb1 = tile1.to(offset_type) * _GL_BLOCK_N + (half * 8).to(offset_type)
+                sm_state, accs = _paired_tile_step(
+                    q_regs, q_u64_ptr, q_row_u64, key_base_ptr, value_base_ptr, sm_addr,
+                    kb_row_addr, frame_row_addr, q_scale_qk, tile0, tile1, loc0, stage_loc0,
+                    has_second, lane16, half, k_lo_row - tb0, k_lo_row - tb1, k_hi_row - tb0,
+                    k_hi_row - tb1, True, True, sm_state, accs, s_neg_bias, head_dim,
+                    wide_context_offsets, q_in_reg, qk_biased, has_left, safe_softmax, "always",
+                )  # fmt: skip
+        else:
+            for loc0 in range(sub_base, sub_end, 2):
+                stage_loc0 = loc0 - sub_base
+                has_second = (loc0 + 1) < chunk_len
+                pos0 = chunk_base + loc0
+                meta_loc0 = sm_addr + loc0 * 4
+                tile0 = pos0 if skip_dense_routing else lds_load_uniform_i32(meta_loc0, _META_OFF)
+                tile1 = (
+                    gl.minimum(pos0 + 1, sequence_tiles - 1)
+                    if skip_dense_routing
+                    else lds_load_uniform_i32(meta_loc0, _META_OFF + 4)
+                )
+                rel_lo0, rel_hi0, is_b0 = _resolve_amd_tile_mask(
+                    tile0, meta_loc0, _META_OFF + 64, sequence_tiles, boundary_tile_lo,
+                    boundary_tile_hi, k_lo_row, k_hi_row, tail_hi, sm_addr, kb_row_addr, kb_base,
+                    half, is_window_active, False, mask_block_lengths, mask_ragged_tail,
+                    offset_type,
+                )  # fmt: skip
+                rel_lo1, rel_hi1, is_b1 = _resolve_amd_tile_mask(
+                    tile1, meta_loc0, _META_OFF + 68, sequence_tiles, boundary_tile_lo,
+                    boundary_tile_hi, k_lo_row, k_hi_row, tail_hi, sm_addr, kb_row_addr, kb_base,
+                    half, is_window_active, False, mask_block_lengths, mask_ragged_tail,
+                    offset_type,
+                )  # fmt: skip
+                sm_state, accs = _paired_tile_step(
+                    q_regs, q_u64_ptr, q_row_u64, key_base_ptr, value_base_ptr, sm_addr,
+                    kb_row_addr, frame_row_addr, q_scale_qk, tile0, tile1, loc0, stage_loc0,
+                    has_second, lane16, half, rel_lo0, rel_lo1, rel_hi0, rel_hi1, is_b0, is_b1,
+                    sm_state, accs, s_neg_bias, head_dim, wide_context_offsets, q_in_reg,
+                    qk_biased, has_left, safe_softmax, boundary_mode,
+                )  # fmt: skip
+    elif peel_interior:
+        sub_abs_start = chunk_base + sub_base
+        sub_abs_end = chunk_base + sub_end
+        int_start = (
+            sub_base
+            + gl.minimum(sub_end - sub_base, gl.maximum(0, boundary_tile_lo - sub_abs_start))
+            if has_left
+            else sub_base
+        )
+        int_end = int_start + gl.maximum(
+            0, gl.minimum(sub_abs_end, boundary_tile_hi) - (chunk_base + int_start)
+        )
+        if has_left:
+            for loc in range(sub_base, int_start):
+                stage_loc = loc - sub_base
+                cur_tile = chunk_base + loc
+                rel_lo, rel_hi, _ = _resolve_amd_tile_mask(
+                    cur_tile, sm_addr, _META_OFF + 64, sequence_tiles, boundary_tile_lo,
+                    boundary_tile_hi, k_lo_row, k_hi_row, tail_hi, sm_addr, kb_row_addr, kb_base,
+                    half, True, stash_window_bounds, False, False, offset_type,
+                )  # fmt: skip
+                sm_state, accs = _single_tile_step(
+                    q_regs, q_u64_ptr, q_row_u64, key_base_ptr, value_base_ptr, sm_addr,
+                    kb_row_addr, q_scale_qk, cur_tile, loc, stage_loc, lane16, half, rel_lo,
+                    rel_hi, True, sm_state, accs, s_neg_bias, head_dim, wide_context_offsets,
+                    q_in_reg, qk_biased, True, True, "always",
+                )  # fmt: skip
+        for loc in range(int_start, int_end):
+            stage_loc = loc - sub_base
+            cur_tile = chunk_base + loc
+            sm_state, accs = _single_tile_step(
+                q_regs, q_u64_ptr, q_row_u64, key_base_ptr, value_base_ptr, sm_addr, kb_row_addr,
+                q_scale_qk, cur_tile, loc, stage_loc, lane16, half, tail_hi, tail_hi, False,
+                sm_state, accs, s_neg_bias, head_dim, wide_context_offsets, q_in_reg, qk_biased,
+                False, False, "none",
+            )  # fmt: skip
+        for loc in range(int_end, sub_end):
+            stage_loc = loc - sub_base
+            cur_tile = chunk_base + loc
+            rel_lo, rel_hi, _ = _resolve_amd_tile_mask(
+                cur_tile, sm_addr, _META_OFF + 64, sequence_tiles, boundary_tile_lo,
+                boundary_tile_hi, k_lo_row, k_hi_row, tail_hi, sm_addr, kb_row_addr, kb_base, half,
+                True, stash_window_bounds, False, False, offset_type,
+            )  # fmt: skip
+            sm_state, accs = _single_tile_step(
+                q_regs, q_u64_ptr, q_row_u64, key_base_ptr, value_base_ptr, sm_addr, kb_row_addr,
+                q_scale_qk, cur_tile, loc, stage_loc, lane16, half, rel_lo, rel_hi, True, sm_state,
+                accs, s_neg_bias, head_dim, wide_context_offsets, q_in_reg, qk_biased, has_left,
+                safe_softmax, "always",
+            )  # fmt: skip
+    else:
+        for loc in range(sub_base, sub_end):
+            stage_loc = loc - sub_base
+            pos = chunk_base + loc
+            meta_loc = sm_addr + loc * 4
+            cur_tile = pos if skip_dense_routing else lds_load_uniform_i32(meta_loc, _META_OFF)
+            rel_lo, rel_hi, is_boundary = _resolve_amd_tile_mask(
+                cur_tile, meta_loc, _META_OFF + 64, sequence_tiles, boundary_tile_lo,
+                boundary_tile_hi, k_lo_row, k_hi_row, tail_hi, sm_addr, kb_row_addr, kb_base, half,
+                is_window_active, stash_window_bounds, mask_block_lengths, mask_ragged_tail,
+                offset_type,
+            )  # fmt: skip
+            sm_state, accs = _single_tile_step(
+                q_regs, q_u64_ptr, q_row_u64, key_base_ptr, value_base_ptr, sm_addr, kb_row_addr,
+                q_scale_qk, cur_tile, loc, stage_loc, lane16, half, rel_lo, rel_hi, is_boundary,
+                sm_state, accs, s_neg_bias, head_dim, wide_context_offsets, q_in_reg, qk_biased,
+                has_left, safe_softmax, boundary_mode,
+            )  # fmt: skip
+    return sm_state, accs
 
 
 @gluon.jit(do_not_specialize=_AMD_DO_NOT_SPECIALIZE)
@@ -788,20 +1064,52 @@ def sparse_piper_attention_amd_kernel(
     stride_cnt_q=0,
     route_head_group_size: gl.constexpr = 1,
     per_query_routes: gl.constexpr = False,
+    lse_ptr=None,
+    stride_lb=0,
+    stride_lh=0,
+    stride_lm=1,
+    store_lse: gl.constexpr = False,
+    window_mode: gl.constexpr = "none",
+    window_left=-1,
+    window_right=-1,
 ):
-    """Run Unified K64/K128 Sparse Piper Attention on AMD RDNA4 via pinned-VOPD WMMA."""
+    """Run Unified K64/K128 Sparse/Dense Piper Attention on AMD RDNA4 via pinned-VOPD WMMA."""
     gl.static_assert(
         head_dim == 64 or head_dim == 128 or head_dim == 256  # noqa: PLR1714
     )
     gl.static_assert((not paired_k128) or head_dim != 256)
+    gl.static_assert(
+        window_mode == "none" or window_mode == "causal" or window_mode == "windowed"  # noqa: PLR1714
+    )
+    gl.static_assert((window_mode == "none") or skip_dense_routing)
+    gl.static_assert((window_mode == "none") or (not mask_block_lengths))
+    is_causal_mode: gl.constexpr = window_mode == "causal"
+    is_windowed_mode: gl.constexpr = window_mode == "windowed"
+    is_window_active: gl.constexpr = is_causal_mode or is_windowed_mode
+    has_left: gl.constexpr = is_windowed_mode
     q_in_reg: gl.constexpr = (head_dim <= 128) or (
         (not wide_query_offsets) and (not wide_context_offsets)
     )
     qk_biased: gl.constexpr = head_dim <= 128
-    boundary_mode: gl.constexpr = (
-        "always" if mask_block_lengths else ("dynamic" if mask_ragged_tail else "none")
+    peel_interior: gl.constexpr = (
+        skip_dense_routing
+        and (not mask_block_lengths)
+        and (not per_query_routes)
+        and is_window_active
     )
-    safe_softmax: gl.constexpr = mask_block_lengths or mask_ragged_tail or per_query_routes
+    boundary_mode: gl.constexpr = (
+        "always"
+        if mask_block_lengths
+        else ("dynamic" if (mask_ragged_tail or is_window_active) else "none")
+    )
+    safe_softmax: gl.constexpr = (
+        mask_block_lengths
+        or per_query_routes
+        or store_lse
+        or is_windowed_mode
+        or (mask_ragged_tail and not is_causal_mode)
+    )
+    safe_empty: gl.constexpr = per_query_routes or store_lse or is_windowed_mode
     offset_type: gl.constexpr = gl.int64 if wide_context_offsets else gl.int32
     q_off_type: gl.constexpr = gl.int64 if wide_query_offsets else gl.int32
 
@@ -812,6 +1120,7 @@ def sparse_piper_attention_amd_kernel(
         global_query_block_offset,
         sparse_query_blocks,
         has_dense_query_suffix,
+        is_causal_mode=is_causal_mode,
     )
     head = head_i32.to(gl.int64)
     batch = gl.program_id(2).to(gl.int64)
@@ -848,7 +1157,7 @@ def sparse_piper_attention_amd_kernel(
 
     sequence_tiles = storage_sequence_length // _GL_BLOCK_N
     dense_tile_count = sequence_tiles - sparse_key_blocks
-    tile_count = selected_sparse_tile_count + dense_tile_count
+    raw_tile_end = selected_sparse_tile_count + dense_tile_count
 
     layout: gl.constexpr = gl.BlockedLayout([1], [32], [4], [0])
     tid = gl.arange(0, 128, layout).to(gl.int32)
@@ -857,6 +1166,38 @@ def sparse_piper_attention_amd_kernel(
     lane16 = lane & 15
     half = lane >> 4
     q_row_local = warp_id * 16 + lane16
+
+    (
+        first_tile,
+        tile_end,
+        boundary_tile_lo,
+        boundary_tile_hi,
+        global_row_start,
+        eff_wl,
+        eff_wr,
+    ) = compute_cta_window_tiles(
+        global_query_block_offset.to(gl.int64) * _GL_BLOCK_N,
+        local_query_block,
+        output_sequence_length,
+        logical_sequence_length,
+        raw_tile_end,
+        window_left,
+        window_right,
+        _GL_BLOCK_N,
+        window_mode,
+    )
+
+    k_lo_row, k_hi_row = compute_row_window_bounds(
+        global_row_start + q_row_local.to(gl.int64),
+        logical_sequence_length,
+        window_left,
+        window_right,
+        eff_wl,
+        eff_wr,
+        gl.zeros([128], gl.int32, layout),
+        window_mode,
+        offset_type,
+    )
 
     s_neg_bias = hoist_neg_bias()
 
@@ -867,7 +1208,27 @@ def sparse_piper_attention_amd_kernel(
     zero_f32 = gl.zeros([128], gl.float32, layout)
     sm_state = (gl.full([128], -float("inf"), gl.float32, layout), zero_f32, zero_f32)
 
-    if tile_count > 0:
+    active_tiles = tile_end - first_tile
+    if active_tiles > 0:
+        # Compact 2-handle LDS layout (minimal live base VGPRs for D=256 zero-spill):
+        # - scale_meta_smem: [1024] u32 (4,096 B):
+        #     [0..1023 B]=ks(4t), [1024..2047 B]=log2(4t), [2048..3071 B]=inv_mult(4t),
+        #     [3072..3199 B]=meta (16 tile_ids + 16 block_lengths),
+        #     [3200..3711 B]=stashed per-row window bounds (k_lo[64], k_hi[64]) for D=256.
+        #   Temporary kcs0/kcs1 (128 B) reuses [0..127 B] during _compute_kbias.
+        # - Paired-K128 (D=64/128): kb_smem (4,096 B) + frame_smem (2,048 B) -> 10,240 B total.
+        # - Single-K64 (D=256): unified kf_smem (8,192 B: kb at +0, frame at +4096) -> 12,288 B.
+        scale_meta_smem = gl.allocate_shared_memory(gl.uint32, [1024], ID_SHARED)
+        sm_addr = gl.inline_asm(
+            "v_readfirstlane_b32 $0, $1;", ("=s", "v"), [scale_meta_smem], gl.int32, is_pure=False
+        )
+        # Stash per-row i32 window bounds in unused scale_meta_smem tail before loading Q regs
+        # so k_lo_row/k_hi_row stay dead across the chunk loop (0 spills on windowed+lse+sink).
+        stash_window_bounds: gl.constexpr = is_window_active and q_in_reg and (head_dim == 256)
+        if stash_window_bounds:
+            win_val = gl.where(half == 0, k_lo_row, k_hi_row).to(gl.uint32, bitcast=True)
+            lds_store_b32_nowait(sm_addr + q_row_local * 4 + half * 256, win_val, _WIN_LO_OFF)
+
         query_base_ptr = query_ptr + batch_head * query_storage_sequence_length * head_dim
         q_row_stored = query_block.to(q_off_type) * 64 + q_row_local.to(q_off_type)
         q_scale = gl.load(
@@ -889,49 +1250,42 @@ def sparse_piper_attention_amd_kernel(
         kv_tile_base = kv_batch_head * sequence_tiles.to(gl.int64)
         vm_base_ptr = value_mean_ptr + kv_tile_base * head_dim
 
-        # Compact 2-handle LDS layout (minimal live base VGPRs for D=256 zero-spill):
-        # - scale_meta_smem: [1024] u32 (4,096 B):
-        #     [0..1023 B]=ks(4t), [1024..2047 B]=log2(4t), [2048..3071 B]=inv_mult(4t),
-        #     [3072..3199 B]=meta (16 tile_ids + 16 block_lengths).
-        #   Temporary kcs0/kcs1 (128 B) reuses [0..127 B] during _compute_kbias.
-        # - Paired-K128 (D=64/128): kb_smem (4,096 B) + frame_smem (2,048 B) -> 10,240 B total.
-        # - Single-K64 (D=256): unified kf_smem (8,192 B: kb at +0, frame at +4096) -> 12,288 B.
-        scale_meta_smem = gl.allocate_shared_memory(gl.uint32, [1024], ID_SHARED)
-        sm_addr = gl.inline_asm(
-            "v_readfirstlane_b32 $0, $1;", ("=s", "v"), [scale_meta_smem], gl.int32, is_pure=False
-        )
         if paired_k128:
             kb_smem = gl.allocate_shared_memory(gl.uint32, [64 * _CHUNK_TILES], ID_SHARED)
             frame_smem = gl.allocate_shared_memory(gl.uint32, [64 * 8], ID_SHARED)
-            kb_row_addr = (
-                gl.inline_asm("v_mov_b32 $0, $1;", ("=v", "v"), [kb_smem], gl.int32, is_pure=False)
-                + q_row_local * 64
+            kb_base = gl.inline_asm(
+                "v_readfirstlane_b32 $0, $1;", ("=s", "v"), [kb_smem], gl.int32, is_pure=False
             )
+            kb_row_addr = kb_base + q_row_local * 64
             frame_row_addr = (
                 gl.inline_asm(
-                    "v_mov_b32 $0, $1;", ("=v", "v"), [frame_smem], gl.int32, is_pure=False
+                    "v_readfirstlane_b32 $0, $1;",
+                    ("=s", "v"),
+                    [frame_smem],
+                    gl.int32,
+                    is_pure=False,
                 )
                 + q_row_local * 32
             )
         else:
             kb_smem = gl.allocate_shared_memory(gl.uint32, [2 * 64 * _CHUNK_TILES], ID_SHARED)
             frame_smem = kb_smem
-            kb_row_addr = (
-                gl.inline_asm("v_mov_b32 $0, $1;", ("=v", "v"), [kb_smem], gl.int32, is_pure=False)
-                + q_row_local * 64
+            kb_base = gl.inline_asm(
+                "v_readfirstlane_b32 $0, $1;", ("=s", "v"), [kb_smem], gl.int32, is_pure=False
             )
+            kb_row_addr = kb_base + q_row_local * 64
             frame_row_addr = kb_row_addr
 
         tail_hi = (
             (logical_sequence_length - (sequence_tiles - 1) * _GL_BLOCK_N - 1) - half * 8
-            if mask_ragged_tail
+            if (mask_ragged_tail and not is_window_active)
             else gl.zeros([128], gl.int32, layout)
         )
 
-        num_chunks = gl.cdiv(tile_count, _CHUNK_TILES)
+        num_chunks = gl.cdiv(active_tiles, _CHUNK_TILES)
         for chunk in range(num_chunks):
-            chunk_base = chunk * _CHUNK_TILES
-            chunk_end = gl.minimum(chunk_base + _CHUNK_TILES, tile_count)
+            chunk_base = first_tile + chunk * _CHUNK_TILES
+            chunk_end = gl.minimum(chunk_base + _CHUNK_TILES, tile_end)
             chunk_len = chunk_end - chunk_base
 
             _stage_chunk_metadata(
@@ -941,7 +1295,7 @@ def sparse_piper_attention_amd_kernel(
                 sm_addr,
                 kv_tile_base,
                 chunk_base,
-                tile_count,
+                tile_end,
                 routed_sparse_tile_count,
                 selected_sparse_tile_count,
                 sparse_key_blocks,
@@ -975,65 +1329,15 @@ def sparse_piper_attention_amd_kernel(
                 )  # fmt: skip
                 gl.barrier()
                 sub_end = gl.minimum(sub_base + _STAGE_TILES, chunk_len)
-                if paired_k128:
-                    for loc0 in range(sub_base, sub_end, 2):
-                        stage_loc0 = loc0 - sub_base
-                        has_second = (loc0 + 1) < chunk_len
-                        pos0 = chunk_base + loc0
-                        meta_loc0 = sm_addr + loc0 * 4
-                        tile0 = (
-                            pos0
-                            if skip_dense_routing
-                            else lds_load_uniform_i32(meta_loc0, _META_OFF)
-                        )
-                        tile1 = (
-                            gl.minimum(pos0 + 1, sequence_tiles - 1)
-                            if skip_dense_routing
-                            else lds_load_uniform_i32(meta_loc0, _META_OFF + 4)
-                        )
-                        if mask_block_lengths:
-                            rel_hi0 = lds_load_uniform_i32(meta_loc0, _META_OFF + 64) - half * 8
-                            rel_hi1 = lds_load_uniform_i32(meta_loc0, _META_OFF + 68) - half * 8
-                            is_b0, is_b1 = False, False
-                        elif mask_ragged_tail:
-                            rel_hi0, rel_hi1 = tail_hi, tail_hi
-                            is_b0 = tile0 == (sequence_tiles - 1)
-                            is_b1 = tile1 == (sequence_tiles - 1)
-                        else:
-                            rel_hi0, rel_hi1 = tail_hi, tail_hi
-                            is_b0, is_b1 = False, False
-                        sm_state, accs = _paired_tile_step(
-                            q_regs, q_u64_ptr, q_row_u64, key_base_ptr, value_base_ptr,
-                            sm_addr, kb_row_addr, frame_row_addr, q_scale_qk,
-                            tile0, tile1, loc0, stage_loc0, has_second, lane16, half,
-                            rel_hi0, rel_hi1, is_b0, is_b1, sm_state, accs, s_neg_bias,
-                            head_dim, wide_context_offsets, q_in_reg, qk_biased, safe_softmax,
-                            boundary_mode,
-                        )  # fmt: skip
-                else:
-                    for loc in range(sub_base, sub_end):
-                        stage_loc = loc - sub_base
-                        pos = chunk_base + loc
-                        meta_loc = sm_addr + loc * 4
-                        cur_tile = (
-                            pos if skip_dense_routing else lds_load_uniform_i32(meta_loc, _META_OFF)
-                        )
-                        if mask_block_lengths:
-                            rel_hi = lds_load_uniform_i32(meta_loc, _META_OFF + 64) - half * 8
-                            is_boundary = False
-                        elif mask_ragged_tail:
-                            rel_hi = tail_hi
-                            is_boundary = cur_tile == (sequence_tiles - 1)
-                        else:
-                            rel_hi = tail_hi
-                            is_boundary = False
-                        sm_state, accs = _single_tile_step(
-                            q_regs, q_u64_ptr, q_row_u64, key_base_ptr, value_base_ptr,
-                            sm_addr, kb_row_addr, q_scale_qk, cur_tile, loc, stage_loc,
-                            lane16, half, rel_hi, is_boundary, sm_state, accs, s_neg_bias,
-                            head_dim, wide_context_offsets, q_in_reg, qk_biased, safe_softmax,
-                            boundary_mode,
-                        )  # fmt: skip
+                sm_state, accs = _run_amd_subtile_window(
+                    q_regs, q_u64_ptr, q_row_u64, key_base_ptr, value_base_ptr, sm_addr,
+                    kb_row_addr, kb_base, frame_row_addr, q_scale_qk, chunk_base, chunk_len,
+                    sub_base, sub_end, sequence_tiles, boundary_tile_lo, boundary_tile_hi,
+                    k_lo_row, k_hi_row, tail_hi, lane16, half, sm_state, accs, s_neg_bias,
+                    head_dim, wide_context_offsets, offset_type, q_in_reg, qk_biased, paired_k128,
+                    peel_interior, skip_dense_routing, is_window_active, stash_window_bounds,
+                    mask_block_lengths, mask_ragged_tail, has_left, safe_softmax, boundary_mode,
+                )  # fmt: skip
                 gl.barrier()
 
             accs = _flush_vmean_chunk(
@@ -1050,7 +1354,10 @@ def sparse_piper_attention_amd_kernel(
         else:
             gl.inline_asm("", ("v", "v"), [scale_meta_smem, kb_smem], (), is_pure=False)
 
-    q_row_out = (tid >> 5) * 16 + lane16
+    # Prevent MLIR/LLVM CSE from extending prologue q_row_local/half live ranges across the loop.
+    tid_ep = gl.inline_asm_elementwise("", "=v,0", [tid], dtype=gl.int32, is_pure=False, pack=1)
+    q_row_out = (tid_ep >> 5) * 16 + (tid_ep & 15)
+    half_out = (tid_ep >> 4) & 1
     output_row = (
         local_query_block.to(gl.int64) * 64 + q_row_out.to(gl.int64)
         if wide_query_offsets
@@ -1061,12 +1368,13 @@ def sparse_piper_attention_amd_kernel(
         coarse_output_ptr,
         coarse_gate_ptr,
         sinks_ptr,
+        lse_ptr,
         batch,
         head,
         query_block,
         output_row,
         output_sequence_length,
-        half,
+        half_out,
         stride_ob,
         stride_oh,
         stride_on,
@@ -1077,12 +1385,16 @@ def sparse_piper_attention_amd_kernel(
         stride_gh,
         stride_gn,
         stride_s,
+        stride_lb,
+        stride_lh,
+        stride_lm,
         sm_state,
         accs,
         head_dim,
-        per_query_routes,
+        safe_empty,
         apply_coarse_residual,
         has_sink,
+        store_lse,
         aligned_output,
     )
 

@@ -12,6 +12,7 @@ from ..contracts import (
     TILE_ROWS,
     AttentionInputs,
     AttentionPlan,
+    DenseLaunchInputs,
     MinmaxScoreInputs,
     MinmaxScorePlan,
     PreparedAttentionOperands,
@@ -138,6 +139,7 @@ class AmdBackend:
         coarse_output: torch.Tensor | None = None,
         coarse_gate: torch.Tensor | None = None,
         sinks: torch.Tensor | None = None,
+        dense: DenseLaunchInputs | None = None,
         target: AcceleratorTarget | None = None,
     ) -> None:
         """Validate and launch one query window for RDNA4 pinned-VOPD execution."""
@@ -153,6 +155,7 @@ class AmdBackend:
             coarse_output=coarse_output,
             coarse_gate=coarse_gate,
             sinks=sinks,
+            dense=dense,
         )
 
 
