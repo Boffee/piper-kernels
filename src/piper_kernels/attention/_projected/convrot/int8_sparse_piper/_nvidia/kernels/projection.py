@@ -2,11 +2,12 @@
 
 Each program projects 128 rows onto one D128 head with the shared projection
 fragments, using ``cp.async`` copies on SM8x and TMA loads on SM120. Q emits
-Q32 INT8 rows with routing summaries, and K emits K64-centered INT8 rows, scales,
-2-term INT8 centers, and routing summaries in a single pass. Q/K programs run at
-the 255-register limit. V projects its tiles through the shared value-tile fragment,
-centers each K64 tile around its BF16 mean, and emits scaled transposed INT8 values
-and means in a single pass.
+per-token INT8 rows with routing summaries, and K emits K64-mean-centered
+per-token INT8 rows, scales, 2-term INT8 centers, and routing summaries in a
+single pass. Q/K programs run at the 255-register limit. V projects its tiles
+through the shared value-tile fragment, centers each K64 tile around its BF16
+mean, and emits per-token scaled 5-D tile-packed INT8 values and means in a
+single pass.
 """
 
 # Gluon exposes low-level signatures that are not fully modeled by type checkers.
@@ -17,22 +18,19 @@ from __future__ import annotations
 
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
+from triton.experimental.gluon.language.nvidia.hopper import tma
 
 from piper_kernels._triton.primitives import round_to_int8
 from piper_kernels.attention._kernels.piper.kernels import piper_int8_scale
-from piper_kernels.attention._kernels.sparse_piper.layout import (
-    QUERY_SCALE_ROWS,
-    TILE_ROWS,
-)
 
 from ...._nvidia import _fragments as fragments
 
 _HEAD_DIM = fragments.HEAD_DIM
+_TILE_ROWS = 64
 
 _GL_HEAD_DIM = gl.constexpr(_HEAD_DIM)
 _GL_BLOCK_M = gl.constexpr(fragments.BLOCK_M)
-_GL_TILE_ROWS = gl.constexpr(TILE_ROWS)
-_GL_QUERY_SCALE_ROWS = gl.constexpr(QUERY_SCALE_ROWS)
+_GL_TILE_ROWS = gl.constexpr(_TILE_ROWS)
 _GL_P_UINT8_RANGE = gl.constexpr(255.0)
 _GL_VALUE_MEAN_SCALE_FLOOR = gl.constexpr(2.0**-80)
 _GL_LOG2_E = gl.constexpr(1.4426950408889634)
@@ -40,6 +38,7 @@ _GL_FEATURE_LAYOUT = fragments.FEATURE_LAYOUT
 _GL_SUMMARY_LAYOUT = gl.constexpr(
     gl.BlockedLayout([1, 4], [1, 32], [1, fragments.NUM_WARPS], [1, 0])
 )
+_GL_SCALE_LAYOUT = gl.constexpr(gl.BlockedLayout([1], [32], [fragments.NUM_WARPS], [0]))
 
 # Sequence lengths and offsets vary per call; specializing them would compile one
 # kernel per divisibility class. Storage extents arrive as K64 tile counts, so the
@@ -181,7 +180,7 @@ def int8_sparse_piper_project_query_nvidia_kernel(
     mask_block_lengths: gl.constexpr,
     mask_rows: gl.constexpr,
 ):
-    """Project a Q window tile and emit Q32 INT8 rows, scales, and Q64 summaries."""
+    """Project a Q window tile and emit per-token INT8 rows, scales, and Q64 summaries."""
     head = gl.program_id(0)
     row_block = row_block_offset + gl.program_id(1)
     batch = gl.program_id(2)
@@ -215,7 +214,7 @@ def int8_sparse_piper_project_query_nvidia_kernel(
         mean_pool_summary,
         mask_block_lengths,
         mask_rows,
-        False,
+        not isinstance(input_ptr, tma.tensor_descriptor),
     )
     summary = maximum
     if not mean_pool_summary:
@@ -233,41 +232,33 @@ def int8_sparse_piper_project_query_nvidia_kernel(
         mask_rows,
     )
 
-    groups: gl.constexpr = _GL_BLOCK_M // _GL_QUERY_SCALE_ROWS
-    smoothed = gl.reshape(
-        fragments.signed_hadamard(values, features), [groups, _GL_QUERY_SCALE_ROWS, _GL_HEAD_DIM]
-    )
-    raw_scale = piper_int8_scale(gl.max(gl.max(gl.abs(smoothed), axis=2), axis=1))
+    smoothed = fragments.signed_hadamard(values, features)
+    raw_scale = piper_int8_scale(gl.max(gl.abs(smoothed), axis=1))
+    quantized = round_to_int8(smoothed / raw_scale[:, None], symmetric=True)
+
+    storage_rows = storage_tiles * _GL_TILE_ROWS
+    row_scale = raw_scale * (softmax_scale * _GL_LOG2_E)
+    # Store from the row layout before store_rows; repacking scales spills in the Q kernel.
+    local_rows = row_block * _GL_BLOCK_M + gl.arange(0, _GL_BLOCK_M, row_scale.type.layout)
+    scale_pointers = query_scale_ptr + batch_head * storage_rows + local_rows
     if mask_rows:
-        group_layout: gl.constexpr = raw_scale.type.layout
-        group_starts = first_row + gl.arange(0, groups, group_layout) * _GL_QUERY_SCALE_ROWS
-        group_valid = _valid_rows(
-            group_starts,
-            gl.minimum(group_starts, logical_sequence_length - 1),
+        global_rows = chunk_start + local_rows
+        row_valid = _valid_rows(
+            global_rows,
+            gl.minimum(global_rows, logical_sequence_length - 1),
             query_sequence_end,
             block_lengths_ptr,
             mask_block_lengths,
         )
-        raw_scale = gl.where(group_valid, raw_scale, 1.0)
-        stored_scale = gl.where(group_valid, raw_scale * (softmax_scale * _GL_LOG2_E), 0.0)
+        row_scale = gl.where(row_valid, row_scale, 0.0)
+        gl.store(scale_pointers, row_scale, mask=local_rows < storage_rows)
     else:
-        stored_scale = raw_scale * (softmax_scale * _GL_LOG2_E)
-    quantized = round_to_int8(smoothed / raw_scale[:, None, None], symmetric=True)
-
-    storage_rows = storage_tiles * _GL_TILE_ROWS
-    storage_groups = storage_rows // _GL_QUERY_SCALE_ROWS
+        gl.store(scale_pointers, row_scale)
     fragments.store_rows(
         query_ptr + batch_head.to(gl.int64) * storage_rows * _GL_HEAD_DIM,
         quantized,
         row_block * _GL_BLOCK_M,
         storage_rows,
-        mask_rows,
-    )
-    fragments.store_scales(
-        query_scale_ptr + batch_head * storage_groups,
-        stored_scale,
-        row_block * groups,
-        storage_groups,
         mask_rows,
     )
 
@@ -285,24 +276,6 @@ def _tile_mean(values, row_valid, mask_rows: gl.constexpr, mask_values: gl.const
         )
         return tile_sum / valid_count[:, None]
     return gl.sum(values, axis=1) / _GL_TILE_ROWS
-
-
-@gluon.jit
-def _tile_midpoint(values, tile_row_valid, mask_rows: gl.constexpr):
-    """Compute per-K64 tile FP32 midpoints over rotated keys."""
-    if mask_rows:
-        tile_max, tile_min = gl.reduce(
-            (
-                gl.where(tile_row_valid, values, -float("inf")),
-                gl.where(tile_row_valid, values, float("inf")),
-            ),
-            1,
-            _minmax,
-        )
-        # Empty tiles reduce to (-inf, +inf); finite non-empty tiles always satisfy min <= max.
-        return gl.where(tile_max >= tile_min, 0.5 * (tile_max + tile_min), 0.0)
-    tile_max, tile_min = gl.reduce((values, values), 1, _minmax)
-    return 0.5 * (tile_max + tile_min)
 
 
 @gluon.jit
@@ -429,16 +402,20 @@ def int8_sparse_piper_project_key_nvidia_kernel(
         row_mask_layout: gl.constexpr = gl.SliceLayout(2, rotated.type.layout)
         tile_row_valid = gl.convert_layout(
             gl.reshape(row_valid, [tiles, _GL_TILE_ROWS]), row_mask_layout
-        )[:, :, None]
+        )
     else:
         tile_row_valid = None
-    rotated_center = _tile_midpoint(rotated, tile_row_valid, mask_rows)
+    rotated_center = _tile_mean(rotated, tile_row_valid, mask_rows, False)
 
     centered = rotated - rotated_center[:, None, :]
     if mask_rows:
-        centered = gl.where(tile_row_valid, centered, 0.0)
-    key_scale = piper_int8_scale(gl.max(gl.max(gl.abs(centered), axis=2), axis=1))
-    quantized = round_to_int8(centered / key_scale[:, None, None], symmetric=True)
+        centered = gl.where(
+            tile_row_valid[:, :, None],  # pyright: ignore[reportOptionalSubscript]
+            centered,
+            0.0,
+        )
+    key_scale = piper_int8_scale(gl.max(gl.abs(centered), axis=2))
+    quantized = round_to_int8(centered / key_scale[:, :, None], symmetric=True)
 
     storage_rows = storage_tiles * _GL_TILE_ROWS
     fragments.store_rows(
@@ -448,15 +425,15 @@ def int8_sparse_piper_project_key_nvidia_kernel(
         storage_rows,
         mask_rows,
     )
-    fragments.store_scales(
-        key_scale_ptr + tile_row,
-        key_scale,
-        first_tile,
-        storage_tiles,
-        mask_rows,
-    )
+    key_scale_flat = gl.convert_layout(gl.reshape(key_scale, [_GL_BLOCK_M]), _GL_SCALE_LAYOUT)
+    scale_rows = first_row + gl.arange(0, _GL_BLOCK_M, _GL_SCALE_LAYOUT)
+    scale_ptrs = (key_scale_ptr + batch_head.to(gl.int64) * storage_rows) + scale_rows
+    if mask_rows:
+        gl.store(scale_ptrs, key_scale_flat, mask=scale_rows < storage_rows)
+    else:
+        gl.store(scale_ptrs, key_scale_flat)
 
-    # Encode and store the 2-term rotated midpoint after freeing the 128-reg tile buffer.
+    # Encode and store the 2-term rotated mean after freeing the 128-reg tile buffer.
     center_scale_0 = piper_int8_scale(gl.max(gl.abs(rotated_center), axis=1))
     center_0 = round_to_int8(rotated_center / center_scale_0[:, None], symmetric=True)
     residual = rotated_center - center_0.to(gl.float32) * center_scale_0[:, None]
@@ -537,34 +514,36 @@ def int8_sparse_piper_project_value_nvidia_kernel(
     centered = projection - value_mean.to(gl.float32)[:, None, :]
     if mask_rows:
         centered = gl.where(valid[:, :, None], centered, 0.0)
-    residual_scale = piper_int8_scale(gl.max(gl.max(gl.abs(centered), axis=2), axis=1))
+    residual_scale = piper_int8_scale(gl.max(gl.abs(centered), axis=2))
     mean_magnitude = gl.convert_layout(
         gl.max(gl.abs(value_mean.to(gl.float32)), axis=1),
-        residual_scale.type.layout,
+        gl.SliceLayout(1, residual_scale.type.layout),
     )
     value_scale = gl.maximum(
         residual_scale,
-        mean_magnitude * _GL_VALUE_MEAN_SCALE_FLOOR,
+        mean_magnitude[:, None] * _GL_VALUE_MEAN_SCALE_FLOOR,
     )
-    quantized = round_to_int8(centered / value_scale[:, None, None], symmetric=True)
+    quantized = round_to_int8(centered / value_scale[:, :, None], symmetric=True)
 
     storage_rows = storage_tiles * _GL_TILE_ROWS
-    fragments.store_value_codes(
+    fragments.store_tile_packed_value_codes(
         value_ptr + batch_head.to(gl.int64) * _GL_HEAD_DIM * storage_rows,
         quantized,
-        sequence,
+        rows_in_tile,
         features,
         tile_offsets,
         storage_tiles,
         mask_rows,
     )
-    fragments.store_scales(
-        value_scale_ptr + tile_row,
-        value_scale * _GL_P_UINT8_RANGE,
-        first_tile,
-        storage_tiles,
-        mask_rows,
+    value_scale_flat = gl.convert_layout(
+        gl.reshape(value_scale * _GL_P_UINT8_RANGE, [_GL_BLOCK_M]), _GL_SCALE_LAYOUT
     )
+    scale_rows = row_block * _GL_BLOCK_M + gl.arange(0, _GL_BLOCK_M, _GL_SCALE_LAYOUT)
+    scale_ptrs = (value_scale_ptr + batch_head.to(gl.int64) * storage_rows) + scale_rows
+    if mask_rows:
+        gl.store(scale_ptrs, value_scale_flat, mask=scale_rows < storage_rows)
+    else:
+        gl.store(scale_ptrs, value_scale_flat)
 
 
 __all__ = [

@@ -21,7 +21,6 @@ _SUITE = (
     "tests/attention/test_prepare_attention_qkv.py",
     "tests/attention/test_projected_attention.py",
     "tests/attention/test_sparse_indexer.py",
-    "tests/attention/sparse_piper_attention/test_amd_fragments.py",
     "tests/cache",
     "tests/conv3d",
     "tests/linear/convrot/int8/test_amd.py",
@@ -95,13 +94,14 @@ def _check_environment() -> None:
         raise SystemExit("ROCm regressions require a native ConvRot INT8 Conv3D backend.")
     if linear.select_linear_backend(probe) is None or fusion.select_output_backend(probe) is None:
         raise SystemExit("ROCm regressions require native INT8 linear and sparse output backends.")
-    for head_dim in (64, 128):
+    for head_dim in (64, 128, 256):
         query = torch.empty(0, 0, 0, head_dim, device="cuda")
-        if (
-            attention.select_attention_backend(query) is None
-            or fusion.select_projection_backend(probe, head_dim=head_dim) is None
+        if attention.select_attention_backend(query) is None:
+            raise SystemExit(f"ROCm regressions require native D{head_dim} sparse attention.")
+        if head_dim in (64, 128) and (
+            fusion.select_projection_backend(probe, head_dim=head_dim) is None
         ):
-            raise SystemExit(f"ROCm regressions require native D{head_dim} attention/projections.")
+            raise SystemExit(f"ROCm regressions require native D{head_dim} sparse projections.")
     environment = {
         "checkout": str(_ROOT),
         "python": platform.python_version(),

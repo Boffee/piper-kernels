@@ -2,18 +2,35 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal, Protocol
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.attention._kernels.sparse_piper.layout import TILE_ROWS, ValueFormat
 
 if TYPE_CHECKING:
     import torch
 
+TILE_ROWS = 64
+SUPPORTED_HEAD_DIMS = (64, 128, 256)
 SHARED_STAGES: frozenset[str] = frozenset({"minmax_score", "attention"})
+
+
+def padded_sequence_length(sequence_length: int) -> int:
+    """Round a logical sequence length up to the K64 storage tile granularity."""
+    return ((sequence_length + TILE_ROWS - 1) // TILE_ROWS) * TILE_ROWS
+
+
+def value_storage_shape(
+    batch: int,
+    heads: int,
+    storage_sequence_length: int,
+    head_dim: int,
+) -> tuple[int, int, int, int, int]:
+    """Return the canonical 5-D tile-packed INT8 V storage shape ``[B, H, T, D, 64]``."""
+    return (batch, heads, storage_sequence_length // TILE_ROWS, head_dim, TILE_ROWS)
+
 
 type SparseRouting = Literal["mean", "minmax"]
 
@@ -84,22 +101,16 @@ class PrepInputs:
 
 @dataclass(frozen=True, slots=True)
 class PrepPlan:
-    """Resolved full-keep traversal and fused Q/K summary preparation choices."""
+    """Resolved fused Q/K summary preparation choice."""
 
-    skip_dense_routing: bool
     use_fused_prep: bool
 
 
 @dataclass(frozen=True, slots=True)
 class AttentionInputs:
-    """Shape and epilogue inputs for sparse Piper attention kernel planning."""
+    """Shape inputs for sparse Piper attention kernel planning."""
 
     head_dim: int
-    query_rows: int
-    key_rows: int
-    skip_dense_routing: bool
-    has_coarse_residual: bool
-    selected_key_rows: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -108,12 +119,9 @@ class AttentionPlan:
 
     block_m: int
     num_warps: int
-    num_stages: int = 1
     max_registers: int | None = None
-    use_tma: bool = False
-    unpinned_warp_pipeline: bool = False
-    lds_only_fences: bool = False
-    waves_per_eu: str | None = None
+    wgp_mode: bool = True
+    paired_k128: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -121,18 +129,13 @@ class PreparedContextOperands:
     """Sequence-global K/V and policy metadata validated or produced by preparation.
 
     Zero routes per query denotes canonical full keep without a route list.
-    Each backend validates whether it implements that execution mode.
     Caller-supplied route lists retain their ordering and semantics. K/V tensors
     carry KV heads; keep budgets and route offsets carry query heads.
-
-    K/V, scales, means, and policy tensors remain unchanged for the bound
-    launcher's lifetime. Producers write V in ``value_format`` directly;
-    binding never creates another V representation. Rebind after mutation.
+    Producers write 5-D tile-packed V directly without extra copies.
     """
 
     key: torch.Tensor
     value: torch.Tensor
-    value_format: ValueFormat
     key_scale: torch.Tensor
     key_center: torch.Tensor
     key_center_scale: torch.Tensor
@@ -150,7 +153,7 @@ class PreparedContextOperands:
 
     @property
     def resolved_query_heads(self) -> int:
-        """Return query head count covered by this bound context."""
+        """Return query head count covered by this context."""
         if self.head_keep_blocks is not None:
             return self.head_keep_blocks.numel()
         return self.num_query_heads
@@ -204,66 +207,14 @@ class ValidatedAttentionOperands:
     has_sink: bool
     skip_dense_routing: bool
 
-    @property
-    def query_rows(self) -> int:
-        """Return the number of output rows covered by this launch."""
-        return self.query_block_count * TILE_ROWS
-
-    def to_attention_inputs(self, context: PreparedContextOperands) -> AttentionInputs:
-        """Build planner ``AttentionInputs`` for one validated query-window launch."""
-        selected_sparse_blocks = (
-            context.routes_per_query
-            if context.per_query_routes
-            else context.routes_per_query // self.heads
-        )
-        selected_key_rows = (
-            selected_sparse_blocks * TILE_ROWS
-            + self.storage_sequence_length
-            - self.sparse_key_blocks * TILE_ROWS
-        )
-        return AttentionInputs(
-            head_dim=self.head_dim,
-            query_rows=self.query_rows,
-            key_rows=self.storage_sequence_length,
-            skip_dense_routing=self.skip_dense_routing,
-            has_coarse_residual=self.apply_coarse_residual,
-            selected_key_rows=selected_key_rows,
-        )
-
-
-class BoundAttentionBackend(Protocol):
-    """Run validated query windows against an immutable bound context."""
-
-    @property
-    def context(self) -> PreparedContextOperands: ...
-
-    def __call__(
-        self,
-        query_state: PreparedQueryOperands,
-        output: torch.Tensor,
-        *,
-        query_block_offset: int = 0,
-        query_block_count: int | None = None,
-        coarse_output: torch.Tensor | None = None,
-        coarse_gate: torch.Tensor | None = None,
-        sinks: torch.Tensor | None = None,
-    ) -> None: ...
-
-
-type ContextBinderBackend = Callable[[PreparedContextOperands], BoundAttentionBackend]
-
 
 @dataclass(frozen=True, slots=True)
-class PreparedBoundOperands:
-    """Sequence-global bound launcher paired with one full or local query range."""
+class PreparedSparseOperands:
+    """Sequence-global quantized context paired with one full or local query range."""
 
-    launch: BoundAttentionBackend
+    context: PreparedContextOperands
     query: PreparedQueryOperands
-
-    @property
-    def context(self) -> PreparedContextOperands:
-        """The bound launch owns the immutable sequence-global operands."""
-        return self.launch.context
+    backend: SparsePiperBackend | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -277,7 +228,6 @@ class PreparedAttentionOperands:
 
     key: torch.Tensor
     value: torch.Tensor
-    value_format: ValueFormat
     key_scale: torch.Tensor
     key_center: torch.Tensor
     key_center_scale: torch.Tensor
@@ -293,20 +243,19 @@ class PreparedAttentionOperands:
     key_summary: torch.Tensor | None = None
     key_aux: torch.Tensor | None = None
 
-    def _bind(
+    def _pair(
         self,
         routes: torch.Tensor,
         *,
         head_keep_blocks: torch.Tensor | None,
         route_head_offsets: torch.Tensor | None,
         route_counts: torch.Tensor | None,
-        bind: ContextBinderBackend,
-    ) -> PreparedBoundOperands:
+        backend: SparsePiperBackend | None = None,
+    ) -> PreparedSparseOperands:
         per_query = route_counts is not None
         context = PreparedContextOperands(
             key=self.key,
             value=self.value,
-            value_format=self.value_format,
             key_scale=self.key_scale,
             key_center=self.key_center,
             key_center_scale=self.key_center_scale,
@@ -328,7 +277,7 @@ class PreparedAttentionOperands:
             routes=routes,
             route_counts=route_counts,
         )
-        return PreparedBoundOperands(launch=bind(context), query=query)
+        return PreparedSparseOperands(context=context, query=query, backend=backend)
 
     def with_routes(
         self,
@@ -336,15 +285,15 @@ class PreparedAttentionOperands:
         head_keep_blocks: torch.Tensor,
         route_head_offsets: torch.Tensor,
         *,
-        bind: ContextBinderBackend,
-    ) -> PreparedBoundOperands:
-        """Bind selected routes to these quantized operands."""
-        return self._bind(
+        backend: SparsePiperBackend | None = None,
+    ) -> PreparedSparseOperands:
+        """Attach packed per-head routes to these quantized operands."""
+        return self._pair(
             routes,
             head_keep_blocks=head_keep_blocks,
             route_head_offsets=route_head_offsets,
             route_counts=None,
-            bind=bind,
+            backend=backend,
         )
 
     def with_per_query_routes(
@@ -352,23 +301,20 @@ class PreparedAttentionOperands:
         routes: torch.Tensor,
         route_counts: torch.Tensor,
         *,
-        bind: ContextBinderBackend,
-    ) -> PreparedBoundOperands:
-        """Bind direct INT32 per-query block routes without packed head metadata."""
-        return self._bind(
+        backend: SparsePiperBackend | None = None,
+    ) -> PreparedSparseOperands:
+        """Attach direct INT32 per-query block routes without packed head metadata."""
+        return self._pair(
             routes,
             head_keep_blocks=None,
             route_head_offsets=None,
             route_counts=route_counts,
-            bind=bind,
+            backend=backend,
         )
 
 
 class SparsePiperBackend(Protocol):
     """Vendor planner and execution contract for Sparse Piper Attention."""
-
-    @property
-    def value_format(self) -> ValueFormat: ...
 
     def plan_minmax_score(
         self,
@@ -401,12 +347,19 @@ class SparsePiperBackend(Protocol):
         emit_summaries: bool = False,
     ) -> PreparedAttentionOperands: ...
 
-    def bind_context(
+    def launch_attention(
         self,
         context: PreparedContextOperands,
+        query_state: PreparedQueryOperands,
+        output: torch.Tensor,
         *,
+        query_block_offset: int = 0,
+        query_block_count: int | None = None,
+        coarse_output: torch.Tensor | None = None,
+        coarse_gate: torch.Tensor | None = None,
+        sinks: torch.Tensor | None = None,
         target: AcceleratorTarget | None = None,
-    ) -> BoundAttentionBackend: ...
+    ) -> None: ...
 
 
 __all__ = [
@@ -415,22 +368,24 @@ __all__ = [
     "ROUTING_MODE_BY_NAME",
     "ROUTING_NAME_BY_MODE",
     "SHARED_STAGES",
+    "SUPPORTED_HEAD_DIMS",
+    "TILE_ROWS",
     "AttentionInputs",
     "AttentionPlan",
-    "BoundAttentionBackend",
-    "ContextBinderBackend",
     "MinmaxScoreInputs",
     "MinmaxScorePlan",
     "PrepInputs",
     "PrepPlan",
     "PreparedAttentionOperands",
-    "PreparedBoundOperands",
     "PreparedContextOperands",
     "PreparedQueryOperands",
+    "PreparedSparseOperands",
     "SparsePiperBackend",
     "SparseRouting",
     "ValidatedAttentionOperands",
     "is_valid_routing_mode",
+    "padded_sequence_length",
     "routing_mode_from_name",
     "validate_routing_mode",
+    "value_storage_shape",
 ]

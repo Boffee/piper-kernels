@@ -26,8 +26,6 @@ from ._harness import (
     register_minmax_score_stage,
 )
 
-type NvidiaAttentionShape = tuple[int, bool, bool, int, int]
-
 _NV = VendorPlugin(
     backends=("cuda",),
     tuning=nv_tuning,
@@ -35,190 +33,88 @@ _NV = VendorPlugin(
     make_backend=nv_backend.make_backend,
 )
 
-_NV_MINMAX_SHAPES: tuple[int, ...] = (16, 64, 128, 256)
-
-_SM8X_ATTENTION_SHAPES: tuple[NvidiaAttentionShape, ...] = (
-    (64, False, False, 8192, 1024),
-    (128, False, False, 8192, 1024),
-)
-
-_SM12X_ATTENTION_SHAPES: tuple[NvidiaAttentionShape, ...] = (
-    (64, True, False, 8192, 8192),
-    (64, True, False, 32768, 32768),
-    (64, True, True, 32768, 32768),
-    (64, False, False, 4096, 1024),
-    (64, False, False, 8192, 512),
-    (64, False, False, 8192, 1024),
-    (128, False, False, 8192, 1024),
-)
+_NV_MINMAX_SHAPES: tuple[int, ...] = (16, 64, 128, 256, 1024)
+_NV_ATTENTION_SHAPES: tuple[int, ...] = (64, 128, 256)
 
 _NV_PREP_WORKLOADS: tuple[AttentionWorkloadSpec, ...] = (
     AttentionWorkloadSpec(batch=1, heads=4, kv_heads=2, seq=512, head_dim=64, keep_ratio=0.5),
     AttentionWorkloadSpec(batch=1, heads=4, kv_heads=2, seq=1024, head_dim=64, keep_ratio=0.5),
     AttentionWorkloadSpec(batch=1, heads=4, kv_heads=2, seq=1024, head_dim=64, keep_ratio=1.0),
     AttentionWorkloadSpec(batch=1, heads=4, kv_heads=2, seq=2048, head_dim=64, keep_ratio=0.5),
-    AttentionWorkloadSpec(batch=1, heads=4, kv_heads=2, seq=4096, head_dim=64, keep_ratio=0.5),
     AttentionWorkloadSpec(batch=1, heads=4, kv_heads=2, seq=256, head_dim=128, keep_ratio=0.5),
     AttentionWorkloadSpec(batch=1, heads=4, kv_heads=2, seq=512, head_dim=128, keep_ratio=0.5),
     AttentionWorkloadSpec(batch=1, heads=4, kv_heads=2, seq=1024, head_dim=128, keep_ratio=0.5),
-    AttentionWorkloadSpec(batch=1, heads=4, kv_heads=2, seq=2048, head_dim=128, keep_ratio=0.5),
+    AttentionWorkloadSpec(batch=1, heads=4, kv_heads=2, seq=256, head_dim=256, keep_ratio=0.5),
+    AttentionWorkloadSpec(batch=1, heads=4, kv_heads=2, seq=512, head_dim=256, keep_ratio=0.5),
+    AttentionWorkloadSpec(batch=1, heads=4, kv_heads=2, seq=1024, head_dim=256, keep_ratio=0.5),
 )
 
 _NV_PREP_SPARSE_PROBES: tuple[AttentionWorkloadSpec, ...] = (
-    _NV_PREP_WORKLOADS[4],  # D64 seq=4096 sparse (exercises fused prep across 0..4096 thresholds)
-    _NV_PREP_WORKLOADS[8],  # D128 seq=2048 sparse (exercises fused prep across 0..2048 thresholds)
+    _NV_PREP_WORKLOADS[3],  # D64 seq=2048 sparse
+    _NV_PREP_WORKLOADS[6],  # D128 seq=1024 sparse
+    _NV_PREP_WORKLOADS[9],  # D256 seq=1024 sparse
 )
 
 _NV_PREP_ATTENTION_PROBES: tuple[AttentionWorkloadSpec, ...] = (
     _NV_PREP_WORKLOADS[0],  # D64 sparse
-    _NV_PREP_WORKLOADS[2],  # D64 full-keep (exercises skip_dense_routing_d64)
+    _NV_PREP_WORKLOADS[2],  # D64 full-keep
 )
 
 
-def _attention_shapes_for_target(target: AcceleratorTarget) -> tuple[NvidiaAttentionShape, ...]:
-    return _SM12X_ATTENTION_SHAPES if target.supports_tma else _SM8X_ATTENTION_SHAPES
-
-
-def _attention_workloads(shape: NvidiaAttentionShape) -> tuple[AttentionWorkloadSpec, ...]:
-    head_dim, skip_dense, has_coarse, seq, selected_rows = shape
-    keep_ratio = 1.0 if skip_dense else selected_rows / seq
+def _attention_workloads(head_dim: int) -> tuple[AttentionWorkloadSpec, ...]:
     return (
         AttentionWorkloadSpec(
             batch=1,
-            heads=2,
-            kv_heads=1,
-            seq=seq,
+            heads=8,
+            kv_heads=4,
+            seq=16384,
             head_dim=head_dim,
-            keep_ratio=keep_ratio,
-            skip_dense_routing=skip_dense,
-            has_coarse_residual=has_coarse,
+            keep_ratio=0.25,
+        ),
+        AttentionWorkloadSpec(
+            batch=1,
+            heads=8,
+            kv_heads=4,
+            seq=65536,
+            head_dim=head_dim,
+            keep_ratio=0.25,
+        ),
+        AttentionWorkloadSpec(
+            batch=1,
+            heads=8,
+            kv_heads=4,
+            seq=16384,
+            head_dim=head_dim,
+            keep_ratio=1.0,
         ),
     )
 
 
-def _nv_attention_candidate_rule(
-    shape: NvidiaAttentionShape,
-    cfg: nv_tuning.NvidiaAttentionConfig,
-) -> nv_tuning.NvidiaAttentionRule:
-    head_dim, skip_dense, has_coarse, seq, selected = shape
-    if head_dim == 128:
-        return nv_tuning.NvidiaAttentionRule(d=128, cfg=cfg)
-    return nv_tuning.NvidiaAttentionRule(
-        d=head_dim,
-        skip_dense_routing=skip_dense,
-        has_coarse_residual=has_coarse,
-        min_seq=seq,
-        min_selected_key_rows=selected,
-        cfg=cfg,
-    )
-
-
 def _build_nv_attention_rules(
-    rep: StageReport[NvidiaAttentionShape, nv_tuning.NvidiaAttentionConfig],
+    rep: StageReport[int, nv_tuning.NvidiaAttentionConfig],
 ) -> tuple[nv_tuning.NvidiaAttentionRule, ...]:
-    by_shape = {r.shape: r.winner for r in rep.results}
-    if len(by_shape) == 2:
-        w64 = next(w for s, w in by_shape.items() if s[0] == 64)
-        w128 = next(w for s, w in by_shape.items() if s[0] == 128)
-        return (
-            nv_tuning.NvidiaAttentionRule(d=64, cfg=w64),
-            nv_tuning.NvidiaAttentionRule(d=128, cfg=w128),
-        )
-    rules: list[nv_tuning.NvidiaAttentionRule] = []
-    w_skip_long = by_shape[(64, True, False, 32768, 32768)]
-    w_skip_coarse = by_shape[(64, True, True, 32768, 32768)]
-    w_skip_base = by_shape[(64, True, False, 8192, 8192)]
-    if w_skip_long != w_skip_base:
-        rules.append(
-            nv_tuning.NvidiaAttentionRule(
-                d=64,
-                skip_dense_routing=True,
-                has_coarse_residual=False,
-                min_seq=32768,
-                cfg=w_skip_long,
-            )
-        )
-    if w_skip_coarse != w_skip_base or w_skip_base.block_m == 128:
-        rules.append(
-            nv_tuning.NvidiaAttentionRule(
-                d=64,
-                skip_dense_routing=True,
-                has_coarse_residual=True,
-                cfg=w_skip_coarse,
-            )
-        )
-    rules.append(
-        nv_tuning.NvidiaAttentionRule(
-            d=64,
-            skip_dense_routing=True,
-            has_coarse_residual=False if w_skip_base.block_m == 128 else None,
-            cfg=w_skip_base,
-        )
-    )
-
-    w_routed_long = by_shape[(64, False, False, 8192, 1024)]
-    w_routed_tiny = by_shape[(64, False, False, 8192, 512)]
-    w_routed_base = by_shape[(64, False, False, 4096, 1024)]
-    if w_routed_long != w_routed_tiny or w_routed_long != w_routed_base:
-        rules.append(
-            nv_tuning.NvidiaAttentionRule(
-                d=64,
-                skip_dense_routing=False,
-                min_seq=8192,
-                min_selected_key_rows=1024,
-                cfg=w_routed_long,
-            )
-        )
-    if w_routed_tiny != w_routed_base:
-        rules.append(
-            nv_tuning.NvidiaAttentionRule(
-                d=64,
-                skip_dense_routing=False,
-                min_seq=8192,
-                cfg=w_routed_tiny,
-            )
-        )
-    rules.append(nv_tuning.NvidiaAttentionRule(d=64, cfg=w_routed_base))
-    rules.append(
-        nv_tuning.NvidiaAttentionRule(d=128, cfg=by_shape[(128, False, False, 8192, 1024)])
-    )
-    return tuple(rules)
+    return tuple(nv_tuning.NvidiaAttentionRule(d=r.shape, cfg=r.winner) for r in rep.results)
 
 
 def _nv_attention_override_rules(
     cfg: nv_tuning.NvidiaAttentionConfig,
 ) -> tuple[nv_tuning.NvidiaAttentionRule, ...]:
-    d64_rule = nv_tuning.NvidiaAttentionRule(
-        d=64,
-        skip_dense_routing=True if cfg.block_m == 128 else None,
-        has_coarse_residual=False if cfg.block_m == 128 else None,
-        cfg=cfg,
+    d256_cfg = (
+        nv_tuning.NvidiaAttentionConfig(paired_k128=False, max_registers=cfg.max_registers)
+        if cfg.paired_k128
+        else cfg
     )
-    d128_rule = nv_tuning.NvidiaAttentionRule(
-        d=128,
-        cfg=nv_tuning.NvidiaAttentionConfig(
-            block_m=64,
-            num_warps=4,
-            max_registers=cfg.max_registers,
-        ),
+    return (
+        nv_tuning.NvidiaAttentionRule(d=64, cfg=cfg),
+        nv_tuning.NvidiaAttentionRule(d=128, cfg=cfg),
+        nv_tuning.NvidiaAttentionRule(d=256, cfg=d256_cfg),
     )
-    if cfg.block_m == 128:
-        fallback64 = nv_tuning.NvidiaAttentionRule(
-            d=64,
-            cfg=nv_tuning.NvidiaAttentionConfig(
-                block_m=64,
-                num_warps=cfg.num_warps,
-                max_registers=cfg.max_registers,
-            ),
-        )
-        return (d64_rule, fallback64, d128_rule)
-    return (d64_rule, d128_rule)
 
 
 def _prepare_nv_attention(
     dev: torch.device,
     target: AcceleratorTarget,
-) -> StageHarness[NvidiaAttentionShape, nv_tuning.NvidiaAttentionConfig]:
+) -> StageHarness[int, nv_tuning.NvidiaAttentionConfig]:
     make_be = _NV.rules_backend(target, "attention", _nv_attention_override_rules)
     return build_attention_harness(
         dev,
@@ -248,23 +144,15 @@ def _nv_prep_spill_workloads(
 MINMAX_SCORE = register_minmax_score_stage(
     _NV,
     description=(
-        "Tune NVIDIA FP32 min/max routing-score tiles across query-block regimes "
-        "(Blackwell fused kernel; SM8x stays disabled on PyTorch fallback)."
+        "Tune NVIDIA FP32 min/max routing-score tiles vs. PyTorch fallback across "
+        "query-block regimes on SM8x and SM12x."
     ),
     shapes=_NV_MINMAX_SHAPES,
     space=(
-        FixedCandidate(
-            None,
-            reason="SM8x uses PyTorch minmax score path",
-            when=Guard(
-                "SM8x does not enable fused minmax score kernel",
-                lambda t, _s: not t.supports_tma,
-            ),
-        ),
+        FixedCandidate(None, reason="PyTorch minmax score fallback"),
         CandidateFamily(
             MinmaxScoreConfig,
-            name="MinmaxScoreConfig[blackwell]",
-            when=Guard("Blackwell fused FP32 minmax scores", lambda t, _s: t.supports_tma),
+            name="MinmaxScoreConfig[cuda]",
             axes={
                 "block_m": (32, 64, 128),
                 "block_n": (32, 64),
@@ -278,92 +166,49 @@ MINMAX_SCORE = register_minmax_score_stage(
 )
 
 ATTENTION = register_stage(
-    StageDefinition[NvidiaAttentionShape, nv_tuning.NvidiaAttentionConfig](
+    StageDefinition[int, nv_tuning.NvidiaAttentionConfig](
         stage_id="sparse_piper.attention",
         backends=_NV.backends,
         description=(
-            "Tune NVIDIA paired-K128 Gluon attention tile size, warp count, and register cap "
-            "across SM8x cp.async and SM12x TMA regimes."
+            "Tune NVIDIA Unified K64/K128 direct-MMA cp.async Gluon sparse-attention "
+            "paired-K128 scheduling and register caps across D=64/128/256."
         ),
         tuning=_NV.tuning,
         rules_field="attention",
-        shapes=_attention_shapes_for_target,
+        shapes=_NV_ATTENTION_SHAPES,
         space=(
             CandidateFamily(
                 nv_tuning.NvidiaAttentionConfig,
-                name="NvidiaAttentionConfig[cp_async]",
-                when=Guard("SM8x cp.async recurrence", lambda t, _s: not t.supports_tma),
+                name="NvidiaAttentionConfig[d64]",
+                when=Guard("D64 direct-MMA sparse attention", lambda _t, d: d == 64),
                 axes={
-                    "block_m": 64,
-                    "num_warps": 4,
-                    "max_registers": (None, 128, 168, 192),
+                    "paired_k128": (False, True),
+                    "max_registers": (None, 128, 168),
                 },
             ),
             CandidateFamily(
                 nv_tuning.NvidiaAttentionConfig,
-                name="NvidiaAttentionConfig[tma_d64_skip]",
-                when=Guard(
-                    "SM12x TMA D64 full-keep without coarse residual",
-                    lambda t, s: t.supports_tma and s[0] == 64 and s[1] and not s[2],
-                ),
+                name="NvidiaAttentionConfig[d128]",
+                when=Guard("D128 direct-MMA sparse attention", lambda _t, d: d == 128),
                 axes={
-                    "block_m": (64, 128),
-                    "num_warps": 4,
-                    "max_registers": (None, 168),
+                    "paired_k128": (False, True),
+                    "max_registers": (None, 192),
                 },
             ),
             CandidateFamily(
                 nv_tuning.NvidiaAttentionConfig,
-                name="NvidiaAttentionConfig[tma_d64_coarse]",
-                when=Guard(
-                    "SM12x TMA D64 full-keep with coarse residual",
-                    lambda t, s: t.supports_tma and s[0] == 64 and s[1] and s[2],
-                ),
+                name="NvidiaAttentionConfig[d256]",
+                when=Guard("D256 direct-MMA sparse attention", lambda _t, d: d == 256),
                 axes={
-                    "block_m": 64,
-                    "num_warps": (2, 4),
-                    "max_registers": (None, 168),
-                },
-            ),
-            CandidateFamily(
-                nv_tuning.NvidiaAttentionConfig,
-                name="NvidiaAttentionConfig[tma_d64_routed]",
-                when=Guard(
-                    "SM12x TMA D64 routed attention",
-                    lambda t, s: t.supports_tma and s[0] == 64 and not s[1],
-                ),
-                axes={
-                    "block_m": 64,
-                    "num_warps": (2, 4),
-                    "max_registers": (None, 168),
-                },
-            ),
-            CandidateFamily(
-                nv_tuning.NvidiaAttentionConfig,
-                name="NvidiaAttentionConfig[tma_d128]",
-                when=Guard(
-                    "SM12x TMA D128 split-accumulator recurrence",
-                    lambda t, s: t.supports_tma and s[0] == 128,
-                ),
-                axes={
-                    "block_m": 64,
-                    "num_warps": 4,
-                    "max_registers": (None, 168),
+                    "paired_k128": False,
+                    "max_registers": None,
                 },
             ),
         ),
-        spill_key=lambda s, c: (s[0], s[1], s[2], c),
-        prod_cfg=lambda arch, s: nv_tuning.match_attention_rule(
-            arch.attention,
-            head_dim=s[0],
-            query_rows=s[3],
-            key_rows=s[3],
-            skip_dense_routing=s[1],
-            has_coarse_residual=s[2],
-            selected_key_rows=s[4],
-        ),
+        spill_key=lambda d, c: (d, c),
+        prod_cfg=lambda arch, d: nv_tuning.match_attention_rule(arch.attention, head_dim=d),
         build_rules=_build_nv_attention_rules,
-        candidate_rule=_nv_attention_candidate_rule,
+        candidate_rule=lambda head_dim, cfg: nv_tuning.NvidiaAttentionRule(d=head_dim, cfg=cfg),
         prepare=_prepare_nv_attention,
         coarse_anchor_only=False,
     )
@@ -371,36 +216,23 @@ ATTENTION = register_stage(
 
 PREP = _NV.register_field_stage(
     stage_id="sparse_piper.prep",
-    description=(
-        "Tune NVIDIA D64 full-keep routing bypass and fused Q/K summary sequence crossovers."
-    ),
+    description="Tune NVIDIA fused Q/K summary sequence crossovers across D=64/128/256.",
     patch_field="prep",
     space=(
         CandidateFamily(
             nv_tuning.NvidiaPrepConfig,
-            name="NvidiaPrepConfig[sm12x]",
-            when=Guard("SM12x TMA fused-prep crossovers", lambda t, _s: t.supports_tma),
+            name="NvidiaPrepConfig[unified_k64]",
             axes={
-                "skip_dense_routing_d64": (True, False),
-                "fused_prep_min_seq_d64": (0, 1024, 2048, 4096),
-                "fused_prep_min_seq_d128": (0, 512, 1024, 2048),
-            },
-        ),
-        CandidateFamily(
-            nv_tuning.NvidiaPrepConfig,
-            name="NvidiaPrepConfig[sm8x]",
-            when=Guard("SM8x cp.async fused-prep crossovers", lambda t, _s: not t.supports_tma),
-            axes={
-                "skip_dense_routing_d64": (True, False),
                 "fused_prep_min_seq_d64": (0, 1024, 2048),
                 "fused_prep_min_seq_d128": (0, 512, 1024),
+                "fused_prep_min_seq_d256": (0, 512, 1024),
             },
         ),
     ),
     spill_key=lambda _s, c: (
-        c.skip_dense_routing_d64,
-        c.fused_prep_min_seq_d64 <= 4096,
+        c.fused_prep_min_seq_d64 <= 2048,
         c.fused_prep_min_seq_d128 <= 2048,
+        c.fused_prep_min_seq_d256 <= 2048,
     ),
     prepare=_NV.prepare_field(
         "prep",

@@ -15,7 +15,6 @@ from piper_kernels.attention._kernels.qk_quantization.int8.sage._rotation import
     rotate_signed_hadamard_heads,
 )
 from piper_kernels.attention._kernels.qk_quantization.int8.sage.reference import (
-    QKQuantizationGranularity,
     quantize_centered_query_key,
 )
 from piper_kernels.attention._validation import fold_attention_sink
@@ -111,7 +110,6 @@ def _prepare_reference_operands(
     key: torch.Tensor,
     value: torch.Tensor,
     scale: float,
-    qk_quantization: QKQuantizationGranularity,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -128,7 +126,6 @@ def _prepare_reference_operands(
     query_int8, key_int8, query_scale, key_scale = quantize_centered_query_key(
         query,
         key_centered,
-        granularity=qk_quantization,
     )
     value_int8, value_scale = _quantize_value_per_key(value_centered, value_mean)
     batch, query_heads, query_length, width = query.shape
@@ -153,7 +150,6 @@ def reference_piper_attention(  # noqa: PLR0915
     scale: float,
     is_causal: bool,
     *,
-    qk_quantization: QKQuantizationGranularity = "per_token",
     window_left: int | None = None,
     window_right: int | None = None,
     sinks: torch.Tensor | None = None,
@@ -186,7 +182,7 @@ def reference_piper_attention(  # noqa: PLR0915
         value_int8,
         value_scale,
         value_mean,
-    ) = _prepare_reference_operands(query_bhsd, key_bhsd, value_bhsd, scale, qk_quantization)
+    ) = _prepare_reference_operands(query_bhsd, key_bhsd, value_bhsd, scale)
 
     batch, heads, query_length, width = query_int8.shape
     key_length = key_bhsd.shape[2]

@@ -103,12 +103,12 @@ def sm89_available() -> bool:
 
 def piper_attention_native_available() -> bool:
     """Return whether the default device supports native dense Piper Attention kernels."""
-    return uint8_int8_mma_available() or rdna4_available()
+    return sm80_plus_available() or rdna4_available()
 
 
 def sparse_piper_native_available(head_dim: int = 128) -> bool:
     """Return whether the default device supports native sparse Piper attention kernels."""
-    return sm80_plus_available() or (rdna4_available() and head_dim in (64, 128))
+    return head_dim in (64, 128, 256) and (sm80_plus_available() or rdna4_available())
 
 
 def convrot_int8_dense_projection_available(head_dim: int = 128) -> bool:
@@ -135,14 +135,6 @@ def ensure_convrot_int8_linear_ops() -> None:
     )
     with torch.no_grad():
         F.linear(torch.empty(0, 64, dtype=torch.bfloat16, device="meta"), weight)
-
-
-def uint8_int8_mma_available() -> bool:
-    """Return whether the default CUDA device supports NVIDIA UINT8-by-INT8 MMAv2."""
-    return (
-        torch.cuda.is_available()
-        and AcceleratorTarget.from_device(torch.device("cuda")).supports_uint8_int8_mma
-    )
 
 
 def rocm_lds_only_fence_options() -> dict[str, object]:

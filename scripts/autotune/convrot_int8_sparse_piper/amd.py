@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from piper_kernels.attention._kernels.sparse_piper.layout import ValueFormat
 from piper_kernels.attention._projected.convrot.int8_sparse_piper._amd import (
     backend as amd_backend,
 )
@@ -106,7 +105,7 @@ _AMD_VENDOR = SparseProjectionVendor(
         resolve=amd_tuning.resolve_arch_tuning,
         make_backend=amd_backend.make_backend,
     ),
-    value_format=ValueFormat.AMD_WMMA,
+    packed_amd=True,
     shapes=_AMD_SHAPES,
     space=_amd_space,
     match_rule=lambda stage, d, g: amd_tuning.match_projection_rule(

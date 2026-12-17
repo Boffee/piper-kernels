@@ -78,18 +78,6 @@ def _route_priority_bits(
 
 
 @triton.jit
-def sparse_piper_fill_full_keep_routes_kernel(
-    routes_ptr,
-    count,
-    sparse_key_blocks: tl.constexpr,
-    block: tl.constexpr,
-):
-    """Write canonical full-keep route indices ``0..sparse_key_blocks-1``."""
-    offsets = tl.program_id(0) * block + tl.arange(0, block)
-    tl.store(routes_ptr + offsets, offsets % sparse_key_blocks, offsets < count)
-
-
-@triton.jit
 def _select_radix_digit(histogram, prefix, rank):
     """Resolve the winning descending radix digit and remaining rank."""
     bins = tl.arange(0, RADIX_BINS)

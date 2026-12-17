@@ -167,7 +167,7 @@ def test_padded_quantized_boundary_matches_native_dense(head_dim, causal, dtype,
     )
     context = nvidia.prepare_context(k, v, is_causal=causal, plan=plan)
     qdata, qs = quantization.prepare_query(
-        q, head_dim**-0.5, granularity="per_token", storage_query_length=(sequence + 63) // 64 * 64
+        q, head_dim**-0.5, storage_query_length=(sequence + 63) // 64 * 64
     )
     quantized_context = dispatch.prepare_quantized_context(
         context.key,
@@ -293,9 +293,7 @@ def test_value_bounds_large_constant_chunk_scale(input_features, constant_value)
         (12, 0),
     ):
         q = torch.zeros((1, 2, 1088, 128), device="cuda", dtype=torch.bfloat16)
-        qdata, qs = quantization.prepare_query(
-            q, 128**-0.5, granularity="per_token", storage_query_length=1088
-        )
+        qdata, qs = quantization.prepare_query(q, 128**-0.5, storage_query_length=1088)
         k_int8 = torch.zeros((1, 2, 1088, 128), device="cuda", dtype=torch.int8)
         k_scales = torch.ones((1, 2, 1088), device="cuda", dtype=torch.float32)
         k_center = torch.zeros((1, 2, 2, 128), device="cuda", dtype=torch.float32)

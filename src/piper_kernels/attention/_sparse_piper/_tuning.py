@@ -7,7 +7,7 @@ from dataclasses import dataclass
 MINMAX_BLOCK_M_VALUES: tuple[int, ...] = (32, 64, 128)
 MINMAX_BLOCK_N_VALUES: tuple[int, ...] = (32, 64)
 MINMAX_BLOCK_K_VALUES: tuple[int, ...] = (16, 32)
-SUPPORTED_TUNING_HEAD_DIMS: tuple[int, ...] = (64, 128)
+SUPPORTED_TUNING_HEAD_DIMS: tuple[int, ...] = (64, 128, 256)
 
 
 @dataclass(frozen=True, slots=True)

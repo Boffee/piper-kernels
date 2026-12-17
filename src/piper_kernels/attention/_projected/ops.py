@@ -82,11 +82,11 @@ def projected_attention(  # noqa: PLR0913
     Selects the dense attention backend explicitly via ``attention``:
 
     - ``"piper"`` (default): runs quantized :func:`piper_attention` across unquantized,
-      quantized, and mixed weights (FP16/BF16, ``head_dim`` 64 or 128, inference-only,
+      quantized, and mixed weights (FP16/BF16, ``head_dim`` 64, 128, or 256, inference-only,
       supported NVIDIA SM8x/SM12x or AMD RDNA4 GPU; ``meta`` and CUDA ``FakeTensorMode``
-      tracing supported). When all weights are eligible ``ConvRotInt8Tensor`` with
-      per-head Q/K RMSNorm and split-half RoPE on SM89/SM120 or AMD RDNA4, dispatches
-      directly to fused direct-to-INT8 Q/K/V projection, bounded ``chunk_rows``
+      tracing supported). When all weights are eligible ``ConvRotInt8Tensor`` (``head_dim``
+      64 or 128) with per-head Q/K RMSNorm and split-half RoPE on SM89/SM120 or AMD RDNA4,
+      dispatches directly to fused direct-to-INT8 Q/K/V projection, bounded ``chunk_rows``
       query-window attention-to-output projection, optional ``head_slices`` K/V slicing,
       and fused in-place gated residual updates (when ``out is residual``).
     - ``"sdpa"``: runs floating-point PyTorch SDPA (unquantized, quantized, or mixed weights;

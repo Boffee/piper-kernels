@@ -13,7 +13,6 @@ from piper_kernels._triton.targets import (
 from .._launch import ProjectionOperation
 
 TILE_ROWS = 64
-QUERY_SCALE_ROWS = 32
 GLUON_BLOCK_M = 2 * TILE_ROWS
 GLUON_BLOCK_K = 64
 GLUON_NUM_WARPS = 8
@@ -250,7 +249,6 @@ __all__ = [
     "GLUON_NUM_STAGES",
     "GLUON_NUM_WARPS",
     "GLUON_ROTARY_DIMS",
-    "QUERY_SCALE_ROWS",
     "TILE_ROWS",
     "AmdProjectionConfigLike",
     "ProjectionRuleLike",

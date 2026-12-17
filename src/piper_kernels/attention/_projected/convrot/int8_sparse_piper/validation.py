@@ -10,14 +10,12 @@ import torch
 from piper_kernels._residual import ResidualAdd
 from piper_kernels._residual import validate_residual_add as validate_residual_add_operands
 from piper_kernels._validation import validate_positive_finite_float
-from piper_kernels.attention._kernels.sparse_piper.layout import (
-    QUERY_SCALE_ROWS,
-    SUPPORTED_HEAD_DIMS,
-    TILE_ROWS,
-    ValueFormat,
-    padded_sequence_length,
-)
 from piper_kernels.attention._sparse_piper.contracts import MEAN_ROUTING as _MEAN_ROUTING
+from piper_kernels.attention._sparse_piper.contracts import (
+    TILE_ROWS,
+    padded_sequence_length,
+    value_storage_shape,
+)
 from piper_kernels.attention._sparse_piper.validation import (
     quantized_attention_output_sequence_length as output_sequence_length,
 )
@@ -35,7 +33,7 @@ from piper_kernels.weights._convrot._quantization import validate_activation_sca
 
 from .. import _output as projection_output
 from .._validation import validate_projection_inputs, validate_qk_projection_inputs
-from .contracts import KeyOutput, QueryOutput, SparseOutputOperands, ValueOutput
+from .contracts import HEAD_DIM_VALUES, KeyOutput, QueryOutput, SparseOutputOperands, ValueOutput
 
 
 @dataclass(frozen=True, slots=True)
@@ -126,12 +124,12 @@ def allocate_query_storage(
     rows: int,
     head_dim: int,
 ) -> QueryOutput:
-    """Allocate tile-padded Q storage, Q scales, and summary buffers."""
+    """Allocate tile-padded Q storage, per-token Q scales, and summary buffers."""
     storage_sequence_length = padded_sequence_length(rows)
     return (
         template.new_empty((batch, heads, storage_sequence_length, head_dim), dtype=torch.int8),
         template.new_empty(
-            (batch, heads, storage_sequence_length // QUERY_SCALE_ROWS),
+            (batch, heads, storage_sequence_length),
             dtype=torch.float32,
         ),
         template.new_empty(
@@ -149,13 +147,13 @@ def allocate_key_storage(
     head_dim: int,
     routing_mode: int,
 ) -> KeyOutput:
-    """Allocate tile-padded sparse-Piper key storage and per-tile metadata."""
+    """Allocate tile-padded sparse-Piper key storage, per-token scales, and tile metadata."""
     storage_sequence_length = padded_sequence_length(rows)
     storage_tiles = storage_sequence_length // TILE_ROWS
     summary_shape = (batch, heads, storage_tiles, head_dim)
     return (
         template.new_empty((batch, heads, storage_sequence_length, head_dim), dtype=torch.int8),
-        template.new_empty((batch, heads, storage_tiles), dtype=torch.float32),
+        template.new_empty((batch, heads, storage_sequence_length), dtype=torch.float32),
         template.new_empty((batch, heads, storage_tiles, 2, head_dim), dtype=torch.int8),
         template.new_empty((batch, heads, storage_tiles, 2), dtype=torch.float32),
         template.new_empty(summary_shape, dtype=torch.float32),
@@ -172,17 +170,16 @@ def allocate_value_storage(
     heads: int,
     rows: int,
     head_dim: int,
-    storage_format: ValueFormat = ValueFormat.TRANSPOSED,
 ) -> ValueOutput:
-    """Allocate tile-padded sparse-Piper value storage and per-tile metadata."""
+    """Allocate 5-D tile-packed sparse-Piper value storage, per-token multipliers, and means."""
     storage_sequence_length = padded_sequence_length(rows)
     storage_tiles = storage_sequence_length // TILE_ROWS
     return (
         template.new_empty(
-            storage_format.shape(batch, heads, storage_sequence_length, head_dim),
+            value_storage_shape(batch, heads, storage_sequence_length, head_dim),
             dtype=torch.int8,
         ),
-        template.new_empty((batch, heads, storage_tiles, 1), dtype=torch.float32),
+        template.new_empty((batch, heads, storage_sequence_length), dtype=torch.float32),
         template.new_empty((batch, heads, storage_tiles, head_dim), dtype=torch.bfloat16),
     )
 
@@ -264,7 +261,7 @@ def validate_value_inputs(
     bias: torch.Tensor | None = None,
 ) -> tuple[int, int, int]:
     """Validate fused ConvRot INT8 V projection tensors and return ``(batch, seq, heads)``."""
-    if head_dim not in SUPPORTED_HEAD_DIMS:
+    if head_dim not in HEAD_DIM_VALUES:
         raise ValueError("V projection requires head_dim=64 or 128")
     batch, sequence_length, heads = validate_projection_inputs(
         input_qdata, input_scale, weight_qdata, weight_scale, bias, head_dim=head_dim, name="V"
@@ -355,7 +352,7 @@ def validate_sparse_output_operands(
     if operands.key.ndim != 4:
         raise ValueError("fused sparse Piper output requires four-dimensional quantized storage")
     key_batch, kv_heads, _storage_sequence_length, head_dim = operands.key.shape
-    if key_batch < 1 or kv_heads < 1 or head_dim not in SUPPORTED_HEAD_DIMS:
+    if key_batch < 1 or kv_heads < 1 or head_dim not in HEAD_DIM_VALUES:
         raise ValueError(
             "fused sparse Piper output requires nonempty batches, KV heads, and D64/D128 heads"
         )

@@ -69,16 +69,15 @@ def test_sparse_piper_autotune_stages_distinguish_all_candidates(
 
     def _fake_prepared_fixture(
         dev: torch.device,
-        tgt: AcceleratorTarget,
         spec: sp_harness.AttentionWorkloadSpec,
         *,
         base_backend: Any,
         seed: int = 200,
     ) -> SimpleNamespace:
-        del seed
+        del base_backend, seed
         return SimpleNamespace(
             spec=spec,
-            attention_inputs=spec.attention_inputs(tgt, base_backend),
+            attention_inputs=spec.attention_inputs(),
             output_bshd=torch.empty((1, 1, 1, spec.head_dim), dtype=torch.bfloat16, device=dev),
             raw_fixture=None,
         )
@@ -96,7 +95,6 @@ def test_sparse_piper_autotune_stages_distinguish_all_candidates(
             fix: sp_harness.PreparedAttentionFixture,
             backend: Any,
             tgt: AcceleratorTarget,
-            _bound_cache: Any,
             _out: list[Any] = captured_attn,
         ) -> torch.Tensor:
             _out.append(backend.plan_attention(tgt, fix.attention_inputs))
@@ -135,43 +133,32 @@ def test_nvidia_prep_stage_distinguishes_all_candidates_without_timed_validation
         full_keep = layout.keeps_all_blocks(sparse_key_blocks)
         prep = backend.plan_prep(sm120, contracts.PrepInputs(d, seq, contracts.MINMAX_ROUTING))
         effective_fuse = (not full_keep) and prep.use_fused_prep
-        effective_skip = full_keep and prep.skip_dense_routing
-        captured_prep.append((d, seq, full_keep, effective_skip, effective_fuse))
+        captured_prep.append((d, seq, full_keep, effective_fuse))
         return torch.empty_like(query)
 
     monkeypatch.setattr(sp_harness, "run_sparse_piper_attention", _capture_prep)
     assert_stage_distinguishes_all_candidates(nv_stages.PREP, sm120, captured_prep, device=cpu)
 
 
-def test_nvidia_attention_shapes_preserve_distinct_regimes_and_coarse_residual() -> None:
+def test_nvidia_attention_shapes_preserve_distinct_regimes() -> None:
     sm120 = AcceleratorTarget("cuda", "sm120")
     seen_inputs: list[contracts.AttentionInputs] = []
     prod = nv_tuning.ARCH_TUNINGS["sm120"]
 
-    for shape in nv_stages.ATTENTION.resolve_shapes(sm120):
-        spec = nv_stages._attention_workloads(shape)[0]
-        attn_inputs = spec.attention_inputs(sm120, nv_stages.nv_backend.BACKEND)
-        seen_inputs.append(attn_inputs)
-        head_dim, skip_dense, has_coarse, seq, selected_rows = shape
-        assert attn_inputs.head_dim == head_dim
-        assert attn_inputs.query_rows == seq
-        assert attn_inputs.key_rows == seq
-        assert attn_inputs.skip_dense_routing is skip_dense
-        assert attn_inputs.has_coarse_residual is has_coarse
-        assert spec.has_coarse_residual is has_coarse
-        if not skip_dense:
-            assert attn_inputs.selected_key_rows == selected_rows
+    for head_dim in nv_stages.ATTENTION.resolve_shapes(sm120):
+        specs = nv_stages._attention_workloads(head_dim)
+        assert any(spec.keep_ratio < 1.0 and spec.seq >= 65536 for spec in specs)
+        assert any(spec.keep_ratio == 1.0 for spec in specs)
+        for spec in specs:
+            attn_inputs = spec.attention_inputs()
+            seen_inputs.append(attn_inputs)
+            assert attn_inputs == contracts.AttentionInputs(head_dim=head_dim)
         assert nv_tuning.match_attention_rule(
             prod.attention,
-            head_dim=attn_inputs.head_dim,
-            query_rows=attn_inputs.query_rows,
-            key_rows=attn_inputs.key_rows,
-            skip_dense_routing=attn_inputs.skip_dense_routing,
-            has_coarse_residual=attn_inputs.has_coarse_residual,
-            selected_key_rows=attn_inputs.selected_key_rows,
-        ) == nv_stages.ATTENTION.prod_cfg(prod, shape)  # type: ignore[misc]
+            head_dim=head_dim,
+        ) == nv_stages.ATTENTION.prod_cfg(prod, head_dim)  # type: ignore[misc]
 
-    assert len(set(seen_inputs)) == len(seen_inputs)
+    assert len(set(seen_inputs)) == len(nv_stages.ATTENTION.resolve_shapes(sm120))
 
 
 def test_nvidia_prep_spill_probes_only_probe_fused_kernel_when_enabled(
@@ -226,9 +213,9 @@ def test_nvidia_prep_spill_probes_only_probe_fused_kernel_when_enabled(
     # A candidate that disables fused prep across all probe lengths skips the fused-prep probes.
     probed.clear()
     disabled_cfg = nv_tuning.NvidiaPrepConfig(
-        skip_dense_routing_d64=False,
         fused_prep_min_seq_d64=999999,
         fused_prep_min_seq_d128=999999,
+        fused_prep_min_seq_d256=999999,
     )
     assert harness.spills("prep", disabled_cfg) == 0
     assert len(probed) == 1
@@ -311,7 +298,6 @@ def test_convrot_int8_sparse_piper_autotune_stages_and_distinct_plans(
                 heads=spec.heads,
                 rotary_dim=spec.rotary_dim,
                 operands_aligned=True,
-                value_format=spec.value_format,
             )
             _out.append(backend.plan_projection(target, inputs))
             return fix.primary_output

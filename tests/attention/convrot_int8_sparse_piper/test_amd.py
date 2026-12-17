@@ -11,12 +11,6 @@ from _triton_inspection import capture_triton_launches
 
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention import SparsePiperConfig
-from piper_kernels.attention._kernels.sparse_piper.layout import (
-    QUERY_SCALE_ROWS,
-    TILE_ROWS,
-    ValueFormat,
-    padded_sequence_length,
-)
 from piper_kernels.attention._projected.convrot.int8_sparse_piper import (
     contracts,
     dispatch,
@@ -40,7 +34,12 @@ _GLUON_ROTARY_DIMS: dict[int, tuple[int, ...]] = {
 }
 _MINMAX_ROUTING = 0
 _MEAN_ROUTING = 1
+_TILE_ROWS = 64
 _SIGNED_HADAMARD_MASK = (0xF62B39F3, 0x802576E6, 0x910D4CFD, 0x4F877B5A)
+
+
+def _padded_sequence_length(rows: int) -> int:
+    return ((rows + _TILE_ROWS - 1) // _TILE_ROWS) * _TILE_ROWS
 
 
 def assert_int8_codes_close(actual: torch.Tensor, expected: torch.Tensor) -> None:
@@ -60,15 +59,14 @@ def _rotate_fp64(values: torch.Tensor) -> torch.Tensor:
     return result / math.sqrt(head_dim)
 
 
-def _encode_fp64(values: torch.Tensor, rows: int) -> tuple[torch.Tensor, torch.Tensor]:
-    grouped = values.reshape(-1, rows, values.shape[-1])
-    scale = grouped.abs().amax((-1, -2)) / 127 + 1e-7
-    codes = (grouped / scale[:, None, None]).round().clamp(-127, 127).to(torch.int8)
-    return codes.reshape_as(values), scale
+def _encode_fp64(values: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    scale = values.abs().amax(-1) / 127 + 1e-7
+    codes = (values / scale[:, None]).round().clamp(-127, 127).to(torch.int8)
+    return codes, scale
 
 
 def check_qk_sample_fp64(projected, output, head, start, rows, norm, cos, sin, *, is_query):
-    """Check raw summaries and Q32 or tile-centered K64 encoding against independent FP64 math."""
+    """Check raw summaries and per-token Q or tile-mean-centered K64 encoding against FP64 math."""
     head_dim = projected.shape[-1]
     rotary = cos.shape[1]
     projected = projected * torch.rsqrt(projected.square().mean(-1, keepdim=True) + 1e-5)
@@ -84,33 +82,30 @@ def check_qk_sample_fp64(projected, output, head, start, rows, norm, cos, sin, *
     summary = maximum + minimum if is_query else maximum
     summary_index = 2 if is_query else 4
     torch.testing.assert_close(
-        output[summary_index][0, head, start // TILE_ROWS].double(), summary, rtol=3e-5, atol=3e-5
+        output[summary_index][0, head, start // _TILE_ROWS].double(), summary, rtol=3e-5, atol=3e-5
     )
     if not is_query:
         torch.testing.assert_close(
-            output[5][0, head, start // TILE_ROWS].double(), minimum, rtol=3e-5, atol=3e-5
+            output[5][0, head, start // _TILE_ROWS].double(), minimum, rtol=3e-5, atol=3e-5
         )
     rotated = _rotate_fp64(projected)
     if not is_query:
-        rotated_center = 0.5 * (rotated.amax(0) + rotated.amin(0))
-        tile = start // TILE_ROWS
+        rotated_center = rotated.mean(0)
+        tile = start // _TILE_ROWS
         reconstructed_center = reconstruct_key_center(
             output[2][0, head, tile], output[3][0, head, tile], dtype=torch.float64
         )
         torch.testing.assert_close(reconstructed_center, rotated_center, rtol=2e-4, atol=2e-4)
         rotated = rotated - rotated_center
-    padded = rotated.new_zeros((TILE_ROWS, head_dim), dtype=torch.float64)
+    padded = rotated.new_zeros((_TILE_ROWS, head_dim), dtype=torch.float64)
     padded[:rows] = rotated
-    scale_rows = QUERY_SCALE_ROWS if is_query else TILE_ROWS
-    codes, expected_scale = _encode_fp64(padded, scale_rows)
-    assert_int8_codes_close(output[0][0, head, start : start + TILE_ROWS], codes)
+    codes, expected_scale = _encode_fp64(padded)
+    assert_int8_codes_close(output[0][0, head, start : start + _TILE_ROWS], codes)
     if is_query:
         expected_scale *= head_dim**-0.5 * math.log2(math.e)
-        if rows <= scale_rows:
-            expected_scale[1] = 0
-    offset = start // scale_rows
+        expected_scale[rows:] = 0
     torch.testing.assert_close(
-        output[1][0, head, offset : offset + expected_scale.numel()].double(),
+        output[1][0, head, start : start + _TILE_ROWS].double(),
         expected_scale,
         rtol=3e-5,
         atol=1e-7,
@@ -118,20 +113,21 @@ def check_qk_sample_fp64(projected, output, head, start, rows, norm, cos, sin, *
 
 
 def check_value_sample_fp64(projected, output, head, start, rows):
-    """Check a tile-centered V64 block, scale multiplier, and BF16 tile mean."""
+    """Check a tile-centered V64 block, per-token scale multiplier, and BF16 tile mean."""
     value_mean = projected.mean(0).bfloat16().double()
     torch.testing.assert_close(
-        output[2][0, head, start // TILE_ROWS].double(), value_mean, rtol=1.6e-2, atol=2e-4
+        output[2][0, head, start // _TILE_ROWS].double(), value_mean, rtol=1.6e-2, atol=2e-4
     )
-    centered = projected.new_zeros((TILE_ROWS, projected.shape[-1]), dtype=torch.float64)
+    centered = projected.new_zeros((_TILE_ROWS, projected.shape[-1]), dtype=torch.float64)
     centered[:rows] = projected - value_mean
-    codes, expected_scale = _encode_fp64(centered, TILE_ROWS)
-    stored = output[0][0, head, start // TILE_ROWS]
+    codes, expected_scale = _encode_fp64(centered)
+    expected_scale = torch.maximum(expected_scale, value_mean.abs().amax() * (2.0**-80))
+    stored = output[0][0, head, start // _TILE_ROWS]
     actual = stored.reshape(-1, 2, 2, 2, 8).transpose(-3, -2).reshape(-1, 64).T
     assert_int8_codes_close(actual, codes)
     torch.testing.assert_close(
-        output[1][0, head, start // TILE_ROWS, 0].double(),
-        expected_scale[0] * 255,
+        output[1][0, head, start : start + _TILE_ROWS].double(),
+        expected_scale * 255,
         rtol=3e-5,
         atol=1e-5,
     )
@@ -144,7 +140,6 @@ def _amd_plan(
     operation,
     head_dim,
     rotary_dim=0,
-    value_format=ValueFormat.AMD_WMMA,
 ):
     assert input_qdata.is_contiguous()
     assert weight_qdata.is_contiguous()
@@ -157,7 +152,6 @@ def _amd_plan(
             heads=weight_qdata.shape[0] // head_dim,
             rotary_dim=rotary_dim,
             operands_aligned=True,
-            value_format=value_format,
         ),
     )
 
@@ -206,29 +200,18 @@ def _filled_outputs(
     storage,
     head_dim,
     routing_mode=_MINMAX_ROUTING,
-    value_format=ValueFormat.AMD_WMMA,
 ):
+    tiles = storage // _TILE_ROWS
     if operation == "query":
         return (
             torch.full((batch, heads, storage, head_dim), 99, device=device, dtype=torch.int8),
-            torch.full(
-                (batch, heads, storage // QUERY_SCALE_ROWS),
-                -7.0,
-                device=device,
-                dtype=torch.float32,
-            ),
-            torch.full(
-                (batch, heads, storage // TILE_ROWS, head_dim),
-                -7.0,
-                device=device,
-                dtype=torch.float32,
-            ),
+            torch.full((batch, heads, storage), -7.0, device=device, dtype=torch.float32),
+            torch.full((batch, heads, tiles, head_dim), -7.0, device=device, dtype=torch.float32),
         )
-    tiles = storage // TILE_ROWS
     if operation == "key":
         return (
             torch.full((batch, heads, storage, head_dim), 99, device=device, dtype=torch.int8),
-            torch.full((batch, heads, tiles), -7.0, device=device, dtype=torch.float32),
+            torch.full((batch, heads, storage), -7.0, device=device, dtype=torch.float32),
             torch.full((batch, heads, tiles, 2, head_dim), 99, device=device, dtype=torch.int8),
             torch.full((batch, heads, tiles, 2), -7.0, device=device, dtype=torch.float32),
             torch.full((batch, heads, tiles, head_dim), -7.0, device=device, dtype=torch.float32),
@@ -241,12 +224,12 @@ def _filled_outputs(
         )
     return (
         torch.full(
-            value_format.shape(batch, heads, storage, head_dim),
+            (batch, heads, tiles, head_dim, _TILE_ROWS),
             99,
             device=device,
             dtype=torch.int8,
         ),
-        torch.full((batch, heads, tiles, 1), -7.0, device=device, dtype=torch.float32),
+        torch.full((batch, heads, storage), -7.0, device=device, dtype=torch.float32),
         torch.full((batch, heads, tiles, head_dim), -7.0, device=device, dtype=torch.bfloat16),
     )
 
@@ -278,7 +261,6 @@ def test_grouped_order_preserves_complete_outputs_with_partial_groups_and_query_
                 heads=heads,
                 rotary_dim=0 if operation == "value" else rotary_dim,
                 operands_aligned=True,
-                value_format=ValueFormat.AMD_WMMA,
             ),
         )
         for operation in ("query", "key", "value")
@@ -329,9 +311,7 @@ def test_grouped_order_preserves_complete_outputs_with_partial_groups_and_query_
             ),
             plan=_resolve("key"),
         )
-        v_out = validation.allocate_value_storage(
-            qdata, batch, heads, sequence, head_dim, ValueFormat.AMD_WMMA
-        )
+        v_out = validation.allocate_value_storage(qdata, batch, heads, sequence, head_dim)
         amd_backend.BACKEND.project_value(
             contracts.SparseValueOperands(
                 input_qdata=qdata,
@@ -339,7 +319,6 @@ def test_grouped_order_preserves_complete_outputs_with_partial_groups_and_query_
                 weight_qdata=weight,
                 weight_scale=weight_scale,
                 block_lengths=None,
-                value_format=ValueFormat.AMD_WMMA,
                 out=v_out,
             ),
             plan=_resolve("value"),
@@ -401,7 +380,6 @@ def test_h3_projections_match_sampled_fp64_math_through_100k(
             weights[2],
             scales[2],
             head_dim=head_dim,
-            value_format=int(ValueFormat.AMD_WMMA),
         )
     stream.synchronize()
     assert dispatch.select_output_backend(q[0]) is not None
@@ -433,7 +411,7 @@ def test_h3_projections_match_sampled_fp64_math_through_100k(
                     check_value_sample_fp64(projected, projected_operands, head, start, rows)
     assert q[0].shape == (1, heads, storage, head_dim)
     assert k[0].shape == (1, heads, storage, head_dim)
-    assert v[0].shape == ValueFormat.AMD_WMMA.shape(1, heads, storage, head_dim)
+    assert v[0].shape == (1, heads, storage // _TILE_ROWS, head_dim, _TILE_ROWS)
 
 
 @pytest.mark.usefixtures("large_device_memory")
@@ -468,7 +446,6 @@ def test_h3_chunked_output_matches_materialized_boundary_with_bounded_workspace(
         weights[2],
         scales[2],
         head_dim=head_dim,
-        value_format=int(ValueFormat.AMD_WMMA),
     )
     sparse_attention = SparsePiperConfig((0.25,) * heads)
     attention_tail = *k, *v, sparse_attention._ratio_profile, sequence // 64, sequence, 0
@@ -563,8 +540,8 @@ def test_amd_gluon_projections_match_triton_across_rotary_and_edge_modes(
         torch.tensor([64, 0, 17, 13], device="cuda", dtype=torch.int32) if windowed else None
     )
     chunk_start, chunk_rows = (64, 141) if windowed else (0, sequence)
-    storage_q = padded_sequence_length(chunk_rows)
-    storage_kv = padded_sequence_length(sequence)
+    storage_q = _padded_sequence_length(chunk_rows)
+    storage_kv = _padded_sequence_length(sequence)
 
     triton_q = amd_backend.BACKEND.plan_projection(
         _RDNA4_TARGET,
@@ -596,7 +573,6 @@ def test_amd_gluon_projections_match_triton_across_rotary_and_edge_modes(
             input_features=272,
             heads=heads,
             operands_aligned=False,
-            value_format=ValueFormat.AMD_WMMA,
         ),
     )
     assert triton_q.kernel == "triton"
@@ -628,7 +604,6 @@ def test_amd_gluon_projections_match_triton_across_rotary_and_edge_modes(
             weights[2],
             operation="value",
             head_dim=head_dim,
-            value_format=ValueFormat.AMD_WMMA,
         ).kernel
         == "gluon"
     )
@@ -709,7 +684,6 @@ def test_amd_gluon_projections_match_triton_across_rotary_and_edge_modes(
             weight_qdata=weights[2],
             weight_scale=scales[2],
             block_lengths=block_lengths,
-            value_format=ValueFormat.AMD_WMMA,
             out=v_actual,
             bias=bias,
         )
@@ -790,7 +764,6 @@ def test_amd_gluon_public_window_bias_and_partial_kv_contracts(head_dim, heads, 
             weights[2],
             operation="value",
             head_dim=head_dim,
-            value_format=ValueFormat.AMD_WMMA,
         )
         == 128
     )
@@ -834,7 +807,6 @@ def test_amd_gluon_public_window_bias_and_partial_kv_contracts(head_dim, heads, 
         weight_qdata=weights[2],
         weight_scale=scales[2],
         block_lengths=None,
-        value_format=ValueFormat.AMD_WMMA,
         out=v_full,
         bias=bias_f32,
     )
@@ -850,7 +822,7 @@ def test_amd_gluon_public_window_bias_and_partial_kv_contracts(head_dim, heads, 
 
     seq_oversized = 192
     oversized_storage = seq_oversized + 128
-    active_tiles = seq_oversized // TILE_ROWS
+    active_tiles = seq_oversized // _TILE_ROWS
     v_in = qk_data[:, :seq_oversized].contiguous()
     v_in_scale = kv_scale[:, :seq_oversized].contiguous()
     v_exact = _filled_outputs(
@@ -865,30 +837,32 @@ def test_amd_gluon_public_window_bias_and_partial_kv_contracts(head_dim, heads, 
         weight_qdata=weights[2],
         weight_scale=scales[2],
         block_lengths=None,
-        value_format=ValueFormat.AMD_WMMA,
         out=v_exact,
         bias=bias_f32,
     )
     amd_backend.BACKEND.project_value(v_over_base)
     amd_backend.BACKEND.project_value(replace(v_over_base, out=v_oversized))
-    for actual_tensor, expected_tensor in zip(v_oversized, v_exact, strict=True):
-        assert torch.equal(actual_tensor[:, :, :active_tiles], expected_tensor)
+    for index, (actual_tensor, expected_tensor) in enumerate(
+        zip(v_oversized, v_exact, strict=True)
+    ):
+        active_limit = seq_oversized if index == 1 else active_tiles
+        assert torch.equal(actual_tensor[:, :, :active_limit], expected_tensor)
         sentinel = 99 if actual_tensor.dtype is torch.int8 else -7.0
-        assert torch.all(actual_tensor[:, :, active_tiles:] == sentinel)
+        assert torch.all(actual_tensor[:, :, active_limit:] == sentinel)
 
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not rdna4_available(), reason="requires Linux RDNA4 ROCm")
-def test_amd_triton_fallbacks_cover_odd_d64_heads_unaligned_width_rotary_and_transposed_v():
+def test_amd_triton_fallbacks_cover_odd_d64_heads_unaligned_width_and_rotary():
     torch.manual_seed(919)
     cases = [
-        # Sequence length, width, head count, head width, rotary width, and value storage layout.
-        (137, 256, 3, 64, 48, ValueFormat.AMD_WMMA),
-        (137, 272, 4, 64, 48, ValueFormat.AMD_WMMA),
-        (137, 256, 4, 64, 16, ValueFormat.AMD_WMMA),
-        (137, 256, 3, 128, 96, ValueFormat.TRANSPOSED),
+        # Sequence length, width, head count, head width, rotary width.
+        (137, 256, 3, 64, 48),
+        (137, 272, 4, 64, 48),
+        (137, 256, 4, 64, 16),
+        (137, 272, 3, 128, 96),
     ]
-    for sequence, width, heads, head_dim, rotary_dim, value_format in cases:
+    for sequence, width, heads, head_dim, rotary_dim in cases:
         qdata = torch.randint(-128, 128, (1, sequence, width), device="cuda", dtype=torch.int8)
         scale = torch.rand((1, sequence), device="cuda") * 0.01 + 0.001
         w = torch.randint(-128, 128, (heads * head_dim, width), device="cuda", dtype=torch.int8)
@@ -896,11 +870,7 @@ def test_amd_triton_fallbacks_cover_odd_d64_heads_unaligned_width_rotary_and_tra
         norm = torch.rand(head_dim, dtype=torch.bfloat16, device="cuda") + 0.5
         angles = torch.rand((sequence, rotary_dim), device="cuda")
         cos, sin = angles.cos(), angles.sin()
-        expect_v_gluon = (
-            value_format is ValueFormat.AMD_WMMA
-            and width % 64 == 0
-            and (head_dim == 128 or heads % 2 == 0)
-        )
+        expect_v_gluon = width % 64 == 0 and (head_dim == 128 or heads % 2 == 0)
         expect_k_gluon = (
             width % 64 == 0
             and (head_dim == 128 or heads % 2 == 0)
@@ -909,9 +879,9 @@ def test_amd_triton_fallbacks_cover_odd_d64_heads_unaligned_width_rotary_and_tra
         assert _amd_plan(
             qdata, w, operation="key", head_dim=head_dim, rotary_dim=rotary_dim
         ).kernel == ("gluon" if expect_k_gluon else "triton")
-        assert _amd_plan(
-            qdata, w, operation="value", head_dim=head_dim, value_format=value_format
-        ).kernel == ("gluon" if expect_v_gluon else "triton")
+        assert _amd_plan(qdata, w, operation="value", head_dim=head_dim).kernel == (
+            "gluon" if expect_v_gluon else "triton"
+        )
         q_out = dispatch.launch_query_projection_range(
             qdata, scale, w, ws, norm, cos, sin, 1e-5, head_dim**-0.5, 0, head_dim=head_dim
         )
@@ -919,7 +889,7 @@ def test_amd_triton_fallbacks_cover_odd_d64_heads_unaligned_width_rotary_and_tra
             qdata, scale, w, ws, norm, cos, sin, 1e-5, 0, head_dim=head_dim
         )
         v_out = torch.ops.piper_kernels.convrot_int8_sparse_piper_project_value.default(
-            qdata, scale, w, ws, head_dim=head_dim, value_format=int(value_format)
+            qdata, scale, w, ws, head_dim=head_dim
         )
         assert torch.isfinite(q_out[1]).all()
         assert torch.isfinite(k_out[1]).all()

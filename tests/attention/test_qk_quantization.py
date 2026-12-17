@@ -56,7 +56,7 @@ def test_quantize_query_key_uses_fixed_orthogonal_rotation(head_dim: int) -> Non
         rtol=1e-5,
     )
 
-    query_int8, _, query_scale, _ = quantize_query_key(query, key, granularity="per_token")
+    query_int8, _, query_scale, _ = quantize_query_key(query, key)
     expected_rotated = query.float() @ rotation
     dequantized = query_int8.float() * query_scale[..., None]
     assert bool(((dequantized - expected_rotated).abs() <= query_scale[..., None] / 2 + 1e-5).all())
@@ -65,24 +65,18 @@ def test_quantize_query_key_uses_fixed_orthogonal_rotation(head_dim: int) -> Non
 def test_quantize_query_key_rejects_unsupported_head_widths() -> None:
     empty = torch.empty((1, 1, 2, 32), dtype=torch.float16)
     with pytest.raises(ValueError, match="must be one of 64, 128, 256"):
-        quantize_query_key(empty, empty, granularity="per_token")
+        quantize_query_key(empty, empty)
 
 
-@pytest.mark.parametrize("granularity", ["per_token", "per_warp"])
-def test_quantize_query_key_centers_and_smooths_before_quantization(
-    granularity: str,
-) -> None:
-    torch.manual_seed(70)
-    query = torch.randn(2, 3, 35, 64, dtype=torch.float16)
-    key = torch.randn(2, 3, 67, 64, dtype=torch.float16)
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
+def test_quantize_query_key_centers_and_smooths_before_quantization(head_dim: int) -> None:
+    torch.manual_seed(70 + head_dim)
+    query = torch.randn(2, 3, 35, head_dim, dtype=torch.float16)
+    key = torch.randn(2, 3, 67, head_dim, dtype=torch.float16)
 
-    query_int8, key_int8, query_scale, key_scale = quantize_query_key(
-        query,
-        key,
-        granularity=granularity,  # type: ignore[arg-type]
-    )
+    query_int8, key_int8, query_scale, key_scale = quantize_query_key(query, key)
 
-    rotation = _signed_hadamard(64)
+    rotation = _signed_hadamard(head_dim)
     query_rotated = query.float() @ rotation
     key_centered = (key.float() - key.float().mean(dim=2, keepdim=True)) @ rotation
     query_error = (query_int8.float() * query_scale[..., None] - query_rotated).abs()
@@ -95,21 +89,11 @@ def test_quantize_query_key_centers_and_smooths_before_quantization(
     assert bool((key_error <= key_scale[..., None] / 2 + 1e-5).all())
 
 
-def test_quantize_query_key_rejects_unknown_granularity() -> None:
-    value = torch.empty((1, 1, 8, 64), dtype=torch.float16)
-
-    with pytest.raises(ValueError, match="unknown Q/K quantization granularity"):
-        quantize_query_key(value, value, granularity="row")  # type: ignore[arg-type]
-
-
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.usefixtures("large_device_memory")
-@pytest.mark.parametrize("granularity", ["per_token", "per_warp"])
 @pytest.mark.parametrize("strided_axis", [0, 1, 2], ids=["batch", "head", "sequence"])
-def test_query_key_quantization_preserves_offsets_above_int32(
-    granularity: str, strided_axis: int
-) -> None:
+def test_query_key_quantization_preserves_offsets_above_int32(strided_axis: int) -> None:
     """Small logical tensors exercise addresses beyond 2**31 elements."""
     if torch.cuda.mem_get_info()[0] < 7 * 2**30:
         pytest.skip("requires 7 GiB free for strided input and output storage")
@@ -125,22 +109,20 @@ def test_query_key_quantization_preserves_offsets_above_int32(
     expected_query, expected_query_scale = triton_qk_quantization.prepare_query(
         compact,
         128**-0.5,
-        granularity=granularity,  # type: ignore[arg-type]
     )
     query, query_scale = triton_qk_quantization.prepare_query(
         value,
         128**-0.5,
-        granularity=granularity,  # type: ignore[arg-type]
     )
     torch.testing.assert_close(query, expected_query, atol=0, rtol=0)
     torch.testing.assert_close(query_scale, expected_query_scale, atol=0, rtol=0)
 
 
-@pytest.mark.parametrize("granularity", ["per_token", "per_warp"])
-def test_quantize_tile_centered_query_key_masks_block_lengths(granularity: str) -> None:
-    torch.manual_seed(79)
-    query = torch.randn(2, 2, 128, 64, dtype=torch.bfloat16)
-    key = torch.randn(2, 2, 128, 64, dtype=torch.bfloat16)
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
+def test_quantize_tile_centered_query_key_masks_block_lengths(head_dim: int) -> None:
+    torch.manual_seed(79 + head_dim)
+    query = torch.randn(2, 2, 128, head_dim, dtype=torch.bfloat16)
+    key = torch.randn(2, 2, 128, head_dim, dtype=torch.bfloat16)
     valid_key_rows = torch.zeros((2, 64), dtype=torch.bool)
     valid_key_rows[0, :17] = True
     valid_key_rows[1, :51] = True
@@ -156,17 +138,26 @@ def test_quantize_tile_centered_query_key_masks_block_lengths(granularity: str) 
         query,
         key,
         tile_rows=64,
-        granularity=granularity,  # type: ignore[arg-type]
         valid_key_rows=valid_key_rows,
     )
 
-    masked_tiles = key.float().reshape(2, 2, 2, 64, 64) * valid_key_rows[None, None, :, :, None]
-    rotated_tiles = masked_tiles @ _signed_hadamard(64)
-    valid_mask = valid_key_rows[None, None, :, :, None]
-    tile_max = rotated_tiles.masked_fill(~valid_mask, -torch.inf).amax(dim=3)
-    tile_min = rotated_tiles.masked_fill(~valid_mask, torch.inf).amin(dim=3)
-    expected_center, expected_center_scale = encode_residual_int8(0.5 * (tile_max + tile_min))
-    torch.testing.assert_close(key_center, expected_center, atol=0, rtol=0)
+    masked_tiles = (
+        key.float().reshape(2, 2, 2, 64, head_dim) * valid_key_rows[None, None, :, :, None]
+    )
+    rotated_tiles = masked_tiles @ _signed_hadamard(head_dim)
+    valid_counts = valid_key_rows.sum(dim=1).clamp(min=1).float()
+    tile_mean = rotated_tiles.sum(dim=3) / valid_counts[None, None, :, None]
+    expected_center, expected_center_scale = encode_residual_int8(tile_mean)
+    assert int((key_center.short() - expected_center.short()).abs().max()) <= 1
+    actual_reconstructed = (
+        key_center[..., 0, :].float() * key_center_scale[..., 0:1]
+        + key_center[..., 1, :].float() * key_center_scale[..., 1:2]
+    )
+    expected_reconstructed = (
+        expected_center[..., 0, :].float() * expected_center_scale[..., 0:1]
+        + expected_center[..., 1, :].float() * expected_center_scale[..., 1:2]
+    )
+    torch.testing.assert_close(actual_reconstructed, expected_reconstructed, atol=1e-4, rtol=1e-4)
     torch.testing.assert_close(key_center_scale, expected_center_scale, atol=1e-6, rtol=1e-6)
     assert query_int8.shape == query.shape
     assert key_int8.shape == key.shape

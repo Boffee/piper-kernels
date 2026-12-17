@@ -22,126 +22,29 @@ from __future__ import annotations
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
-from piper_kernels.attention._kernels.piper._nvidia.isa import shared_address
+from piper_kernels.attention._kernels.piper._nvidia.isa import (
+    cp_async_commit,
+    cp_async_wait,
+    shared_address,
+)
+from piper_kernels.attention._kernels.piper._nvidia.tile_ops import (
+    ID_SHARED,
+    META_STAGE_BYTES,
+    cp_async_kv_tile,
+    kv_ldm_offsets,
+    load_q_tile,
+)
 
 from ...kernels import TILES_PER_CHUNK
 from ._tile_helpers import (
-    ID_SHARED,
-    META_KS_OFF,
-    META_MULT_OFF,
-    META_STAGE_BYTES,
     compute_chunk_k_bias,
     compute_window_bounds,
     fold_value_mean_chunk,
-    kv_ldm_offsets,
-    load_q_tile,
     run_dense_tile_step,
     store_epilogue,
 )
 
 _GL_TILES_PER_CHUNK = gl.constexpr(TILES_PER_CHUNK)
-
-
-@gluon.jit
-def _cp_async_cg_16(smem_addr, gmem_ptr):
-    """Issue a 16-byte L2-cached asynchronous global->shared copy (``cp.async.cg``)."""
-    gl.inline_asm(
-        "cp.async.cg.shared.global [$0], [$1], 16;",
-        ("r", "l"),
-        [smem_addr, gmem_ptr],
-        (),
-        is_pure=False,
-    )
-
-
-@gluon.jit
-def _cp_async_cg_16_if(smem_addr, gmem_ptr, pred):
-    """Issue a predicated 16-byte L2-cached asynchronous global->shared copy."""
-    gl.inline_asm(
-        "{ .reg .pred p; setp.ne.b32 p, $2, 0; @p cp.async.cg.shared.global [$0], [$1], 16; }",
-        ("r", "l", "r"),
-        [smem_addr, gmem_ptr, pred.to(gl.int32)],
-        (),
-        is_pure=False,
-    )
-
-
-@gluon.jit
-def _cp_async_commit():
-    """Commit prior ``cp.async`` instructions into one wait group."""
-    gl.inline_asm("cp.async.commit_group;", (), [], (), is_pure=False)
-
-
-@gluon.jit
-def _cp_async_wait(pending: gl.constexpr):
-    """Wait until at most ``pending`` ``cp.async`` commit groups remain in flight."""
-    gl.inline_asm(f"cp.async.wait_group {pending};", (), [], (), is_pure=False)
-
-
-@gluon.jit
-def _cp_async_kv_tile(
-    key_ptr,
-    value_ptr,
-    key_scale_ptr,
-    multiplier_ptr,
-    kv_batch_head,
-    key_storage,
-    k_slot_addr,
-    v_slot_addr,
-    meta_slot_addr,
-    tile,
-    tid,
-    zero_mask,
-    threads: gl.constexpr,
-    head_dim: gl.constexpr,
-):
-    """Issue 16B ``cp.async.cg`` for K, tile-packed V, and per-token K/V scale metadata."""
-    # Anchor tid to tile so LLVM LICM cannot hoist swizzled copy offsets across QK/Softmax/PV.
-    tid_c = tid ^ (tile & zero_mask)
-    kv_tok_base = kv_batch_head * key_storage.to(gl.int64)
-    tile64 = tile.to(gl.int64)
-    k_tile_ptr = key_ptr + (kv_tok_base + tile64 * 64) * head_dim
-    v_tile_ptr = value_ptr + (kv_tok_base + tile64 * 64) * head_dim
-
-    # K copy: 64B swizzle for D=64, 128B swizzle for D=128 and each half of D=256.
-    if head_dim == 64:
-        for s in range(256 // threads):
-            idx = s * threads + tid_c
-            row = idx >> 2
-            c = idx & 3
-            _cp_async_cg_16(
-                k_slot_addr + row * 64 + (c ^ ((row >> 1) & 3)) * 16,
-                k_tile_ptr + (idx * 16).to(gl.int64),
-            )
-    else:
-        for s in range(512 // threads):
-            idx = s * threads + tid_c
-            row = idx >> 3
-            c = idx & 7
-            sw_off = row * 128 + (c ^ (row & 7)) * 16
-            g_off = (row * head_dim + c * 16).to(gl.int64)
-            _cp_async_cg_16(k_slot_addr + sw_off, k_tile_ptr + g_off)
-            if head_dim == 256:
-                _cp_async_cg_16(k_slot_addr + 8192 + sw_off, k_tile_ptr + g_off + 128)
-
-    # V copy: 5-D tile-packed [D, 64] -> 64B swizzle for all head dimensions.
-    for s in range((head_dim * 4) // threads):
-        idx = s * threads + tid_c
-        d = idx >> 2
-        c = idx & 3
-        _cp_async_cg_16(
-            v_slot_addr + d * 64 + (c ^ ((d >> 1) & 3)) * 16,
-            v_tile_ptr + (idx * 16).to(gl.int64),
-        )
-
-    # Async copy 64 FP32 key_scales (lanes 0..15) and 64 FP32 multipliers (lanes 16..31).
-    lane32 = tid_c & 31
-    is_mult = lane32 >= 16
-    vec_idx = lane32 & 15
-    tok_base = kv_tok_base + tile64 * 64 + (vec_idx * 4).to(gl.int64)
-    g_meta = gl.where(is_mult, multiplier_ptr + tok_base, key_scale_ptr + tok_base)
-    s_meta = meta_slot_addr + gl.where(is_mult, META_MULT_OFF, META_KS_OFF) + vec_idx * 16
-    _cp_async_cg_16_if(s_meta, g_meta, tid_c < 32)
 
 
 @gluon.jit
@@ -188,14 +91,14 @@ def _step_double_buffered_tile(
     if pf_tile < tile_count:
         pf_slot = cur_slot ^ 1
         k_pf = kv_addr + pf_slot * stage_bytes
-        _cp_async_kv_tile(
+        cp_async_kv_tile(
             key_ptr, value_ptr, key_scale_ptr, multiplier_ptr,
             kv_batch_head, key_storage,
             k_pf, k_pf + tile_bytes, meta_base + pf_slot * META_STAGE_BYTES,
             pf_tile, tid, zero_mask, threads, head_dim,
         )  # fmt: skip
-    _cp_async_commit()
-    _cp_async_wait(1)
+    cp_async_commit()
+    cp_async_wait(1)
     gl.barrier()
 
     cur_kv = kv_addr + cur_slot * stage_bytes
@@ -331,13 +234,13 @@ def piper_attention_nvidia_kernel(
         # Prefetch first_tile into slot (first_tile & 1) before entering the chunk/tile loop.
         init_slot = first_tile & 1
         k_init = kv_addr + init_slot * stage_bytes
-        _cp_async_kv_tile(
+        cp_async_kv_tile(
             key_ptr, value_ptr, key_scale_ptr, multiplier_ptr,
             kv_batch_head, key_storage,
             k_init, k_init + tile_bytes, meta_base + init_slot * META_STAGE_BYTES,
             first_tile, tid, zero_mask, threads, head_dim,
         )  # fmt: skip
-        _cp_async_commit()
+        cp_async_commit()
 
         first_chunk = first_tile // _GL_TILES_PER_CHUNK
         chunk_count = gl.cdiv(tile_count, _GL_TILES_PER_CHUNK)
@@ -394,7 +297,7 @@ def piper_attention_nvidia_kernel(
             accs = fold_value_mean_chunk(
                 accs, vm_base, chunk, sm_state[6], sm_state[7], tid4, head_dim, safe_softmax
             )
-        _cp_async_wait(0)
+        cp_async_wait(0)
 
     # Keep aux_smem live across the tile loop so Triton allocates disjoint SMEM offsets.
     if head_dim == 256:

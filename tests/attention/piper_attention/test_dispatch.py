@@ -2,7 +2,7 @@
 
 import pytest
 import torch
-from _accelerators import mock_cuda_target, uint8_int8_mma_available
+from _accelerators import mock_cuda_target, sm80_plus_available
 from torch._subclasses.fake_tensor import FakeTensorMode
 
 import piper_kernels
@@ -175,8 +175,8 @@ def test_native_prepare_attention_uses_query_device_before_preprocessing(
 
 @pytest.mark.gpu
 @pytest.mark.skipif(
-    not uint8_int8_mma_available(),
-    reason="requires NVIDIA SM8x or consumer Blackwell SM12x mixed-sign MMAv2",
+    not sm80_plus_available(),
+    reason="requires NVIDIA SM8x or consumer Blackwell SM12x GPU",
 )
 def test_gpu_native_direct_mma_uses_query_device_without_stage_hook(
     monkeypatch: pytest.MonkeyPatch,

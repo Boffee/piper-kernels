@@ -5,27 +5,26 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.attention._kernels.sparse_piper.layout import ValueFormat
 
 from .._launch import prepare_sparse_piper_operands
 from ..contracts import (
     MEAN_ROUTING,
+    TILE_ROWS,
     AttentionInputs,
     AttentionPlan,
-    BoundAttentionBackend,
     MinmaxScoreInputs,
     MinmaxScorePlan,
     PreparedAttentionOperands,
     PreparedContextOperands,
+    PreparedQueryOperands,
     PrepInputs,
     PrepPlan,
 )
-from .launch import bind_async_copy_context, bind_tma_context
+from .launch import launch_attention as _launch_attention
 from .tuning import (
     NvidiaArchTuning,
     match_attention_rule,
     match_minmax_score_config,
-    match_skip_dense_routing,
     match_use_fused_prep,
     resolve_arch_tuning,
 )
@@ -36,8 +35,6 @@ if TYPE_CHECKING:
 
 class NvidiaBackend:
     """Flat 1-shot NVIDIA SM8x/SM12x planner backend for Sparse Piper Attention."""
-
-    value_format: ValueFormat = ValueFormat.TRANSPOSED
 
     def __init__(self, arch: NvidiaArchTuning | None = None) -> None:
         self._arch = arch
@@ -78,10 +75,9 @@ class NvidiaBackend:
         target: AcceleratorTarget,
         inputs: PrepInputs,
     ) -> PrepPlan:
-        """Resolve NVIDIA full-keep routing bypass and fused Q/K summary preparation."""
+        """Resolve NVIDIA fused Q/K summary preparation."""
         arch = self._arch_for_target(target)
         return PrepPlan(
-            skip_dense_routing=match_skip_dense_routing(arch.prep, head_dim=inputs.head_dim),
             use_fused_prep=(
                 inputs.routing_mode != MEAN_ROUTING
                 and match_use_fused_prep(
@@ -97,7 +93,7 @@ class NvidiaBackend:
         target: AcceleratorTarget,
         inputs: AttentionInputs,
     ) -> AttentionPlan:
-        """Resolve the NVIDIA paired-K128 Gluon attention launch plan."""
+        """Resolve the NVIDIA Unified K64/K128 direct-MMA Gluon attention launch plan."""
         arch = self._arch_for_target(target)
         return self._plan_attention_for_arch(arch, inputs)
 
@@ -106,21 +102,12 @@ class NvidiaBackend:
         arch: NvidiaArchTuning,
         inputs: AttentionInputs,
     ) -> AttentionPlan:
-        cfg = match_attention_rule(
-            arch.attention,
-            head_dim=inputs.head_dim,
-            query_rows=inputs.query_rows,
-            key_rows=inputs.key_rows,
-            skip_dense_routing=inputs.skip_dense_routing,
-            has_coarse_residual=inputs.has_coarse_residual,
-            selected_key_rows=inputs.selected_key_rows,
-        )
+        cfg = match_attention_rule(arch.attention, head_dim=inputs.head_dim)
         return AttentionPlan(
-            block_m=cfg.block_m,
-            num_warps=cfg.num_warps,
-            num_stages=1,
+            block_m=TILE_ROWS,
+            num_warps=TILE_ROWS // 16,
             max_registers=cfg.max_registers,
-            use_tma=arch.attention.use_tma,
+            paired_k128=cfg.paired_k128,
         )
 
     def prepare(
@@ -135,7 +122,7 @@ class NvidiaBackend:
         sparse_query_blocks: int | None = None,
         emit_summaries: bool = False,
     ) -> PreparedAttentionOperands:
-        """Allocate and quantize Q/K/V operands in NVIDIA ``TRANSPOSED`` format."""
+        """Allocate and quantize Q/K/V operands into Unified K64 5-D tile-packed storage."""
         return prepare_sparse_piper_operands(
             query,
             scale,
@@ -145,26 +132,35 @@ class NvidiaBackend:
             block_lengths=block_lengths,
             sparse_query_blocks=sparse_query_blocks,
             emit_summaries=emit_summaries,
-            value_format=self.value_format,
         )
 
-    def bind_context(
+    def launch_attention(
         self,
         context: PreparedContextOperands,
+        query_state: PreparedQueryOperands,
+        output: torch.Tensor,
         *,
+        query_block_offset: int = 0,
+        query_block_count: int | None = None,
+        coarse_output: torch.Tensor | None = None,
+        coarse_gate: torch.Tensor | None = None,
+        sinks: torch.Tensor | None = None,
         target: AcceleratorTarget | None = None,
-    ) -> BoundAttentionBackend:
-        """Validate ``TRANSPOSED`` V storage and bind TMA or ``cp.async`` execution."""
-        if context.value_format is not self.value_format:
-            raise ValueError(f"sparse Piper backend requires {self.value_format.name} V storage")
+    ) -> None:
+        """Validate and launch one query window for NVIDIA SM80+ ``cp.async`` execution."""
         arch = self._arch_for_device(context.key.device, target=target)
-
-        def _plan(inputs: AttentionInputs) -> AttentionPlan:
-            return self._plan_attention_for_arch(arch, inputs)
-
-        if arch.attention.use_tma:
-            return bind_tma_context(context, plan_attention=_plan)
-        return bind_async_copy_context(context, plan_attention=_plan)
+        plan = self._plan_attention_for_arch(arch, AttentionInputs(head_dim=context.key.shape[-1]))
+        _launch_attention(
+            context,
+            query_state,
+            output,
+            plan,
+            query_block_offset=query_block_offset,
+            query_block_count=query_block_count,
+            coarse_output=coarse_output,
+            coarse_gate=coarse_gate,
+            sinks=sinks,
+        )
 
 
 def make_backend(arch: NvidiaArchTuning | None = None) -> NvidiaBackend:

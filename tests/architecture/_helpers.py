@@ -91,7 +91,6 @@ SHARED_ARCH_PREDICATE_ATTRS: frozenset[str] = frozenset(
         "resolve_tuning",
         "supports_pdl",
         "supports_tma",
-        "supports_uint8_int8_mma",
     }
 )
 ALLOWED_VENDOR_ENTRY_MODULES: frozenset[str] = frozenset({"backend", "tuning"})

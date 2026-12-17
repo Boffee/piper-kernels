@@ -6,19 +6,16 @@ from dataclasses import dataclass, replace
 import pytest
 import torch
 import triton
-import triton.language as tl
 from _accelerators import exact_sm120_available
 from _triton_inspection import (
     capture_triton_launch_metadata,
     capture_triton_launches,
-    compiled_artifact,
 )
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention import piper_attention
-from piper_kernels.attention._kernels.piper._nvidia.fragments import packed_float32_to_uint8
 from piper_kernels.attention._kernels.piper.kernels import conservative_value_log_scale_bound
 from piper_kernels.attention._kernels.qk_quantization.int8.sage import dispatch as qk_quantization
 from piper_kernels.attention._piper import dispatch as _piper_dispatch
@@ -155,22 +152,6 @@ pytestmark = [
 ]
 
 
-@triton.jit
-def _stock_uint8_conversion_kernel(input_ptr, output_ptr):
-    offsets = tl.arange(0, 256)
-    values = tl.load(input_ptr + offsets)
-    codes = tl.minimum(255.0, values).to(tl.int32)
-    tl.store(output_ptr + offsets, codes.to(tl.uint8))
-
-
-@gluon.jit
-def _packed_uint8_conversion_kernel(input_ptr, output_ptr):
-    layout: gl.constexpr = gl.BlockedLayout([4], [32], [2], [0])
-    offsets = gl.arange(0, 256, layout)
-    values = gl.load(input_ptr + offsets)
-    gl.store(output_ptr + offsets, packed_float32_to_uint8(values))
-
-
 @gluon.jit
 def _value_log_scale_bound_kernel(input_ptr, output_ptr, elements: gl.constexpr):
     layout: gl.constexpr = gl.BlockedLayout([2], [32], [4], [0])
@@ -201,54 +182,6 @@ def test_derived_value_log_scale_is_conservative_for_all_fp32_mantissas() -> Non
 
         assert gap.min().item() >= 0.0
         assert gap.max().item() < 0.087
-
-
-@pytest.mark.parametrize("round_probability_codes", [False, True])
-def test_packed_uint8_conversion_matches_stock_triton(
-    round_probability_codes: bool,
-) -> None:
-    values = torch.linspace(0.0, 300.0, 256, device="cuda", dtype=torch.float32)
-    edge_values = torch.tensor(
-        [
-            0.0,
-            0.49999997,
-            0.5,
-            0.99999994,
-            1.0,
-            1.4999999,
-            1.5,
-            127.49999,
-            127.5,
-            254.49998,
-            254.5,
-            254.99998,
-            255.0,
-            255.49998,
-            256.0,
-            300.0,
-            # PTX clamps finite FP32-to-S32 overflow before the saturated pack.
-            2147483648.0,
-            4294967296.0,
-            1.0e20,
-            torch.finfo(torch.float32).max,
-        ],
-        device="cuda",
-        dtype=torch.float32,
-    )
-    values[: edge_values.numel()] = edge_values
-    if round_probability_codes:
-        values += 0.5
-    stock = torch.empty(256, device="cuda", dtype=torch.uint8)
-    packed = torch.empty_like(stock)
-
-    _stock_uint8_conversion_kernel[(1,)](values, stock, num_warps=4)
-    _packed_uint8_conversion_kernel[(1,)](values, packed, num_warps=2)
-    torch.cuda.synchronize()
-
-    assert torch.equal(packed, stock)
-    ptx = compiled_artifact(_packed_uint8_conversion_kernel, "ptx")
-    assert ptx.count("cvt.rzi.s32.f32") == 4
-    assert ptx.count("cvt.pack.sat.u8.s32.b32") == 2
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
@@ -918,7 +851,6 @@ def test_chunk_centered_kv_token_sharding_invariance(is_causal: bool) -> None:
     query_int8, query_scale = qk_quantization.prepare_query(
         query,
         head_dim**-0.5,
-        granularity="per_token",
         storage_query_length=storage_total,
     )
     context = _quantized_dispatch.prepare_quantized_context(

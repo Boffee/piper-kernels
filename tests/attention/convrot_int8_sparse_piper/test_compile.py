@@ -19,7 +19,6 @@ from triton.experimental.gluon._runtime import GluonASTSource
 
 from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.attention._kernels.sparse_piper.layout import ValueFormat
 from piper_kernels.attention._projected.convrot.int8_sparse_piper import contracts, kernels
 from piper_kernels.attention._projected.convrot.int8_sparse_piper._amd import (
     backend as amd_backend,
@@ -60,7 +59,7 @@ _GLUON_POINTER_TYPES = {
 # Covering compile matrix instead of the 5x2x3x2 (60-case) Cartesian product:
 # - Every target family (SM120, SM89, RDNA4) compiles all three operands (Q, K, V) and
 #   checks its target-specific codegen/shared-memory/precision contracts (including both
-#   full-tile and ragged-tail Q/K launches via sequence=193 and TRANSPOSED vs AMD_WMMA V).
+#   full-tile and ragged-tail Q/K launches via sequence=193 and linear vs AMD-packed 5-D V).
 # - SM120 covers both head_dims (64, 128), affine/weightless RMSNorm, and bias/no-bias
 #   across Q, K, and V; SM89 compiles worst-case D128 shared memory (<= 99 KiB) with both
 #   affine and bias variants; RDNA4 compiles worst-case D128 across Q/K/V plus D64 V
@@ -161,7 +160,7 @@ def _compile_triton_projection(
         "mask_block_lengths": False,
         "mask_ragged_tail": mask_ragged_tail,
         "aligned_projection": aligned_projection,
-        "value_format": int(inputs.value_format),
+        "packed_amd": target.backend == "hip",
         "block_m": plan.block_m,
         "block_n": inputs.head_dim * plan.heads_per_program,
         "block_k": plan.block_k,
@@ -202,7 +201,6 @@ def test_production_launches_compile_with_expected_storage_precision(
         pytest.skip("offline compiler coverage on Linux")
     input_features, heads = 272, 3
     is_hip = target.backend == "hip"
-    value_format = ValueFormat.AMD_WMMA if is_hip else ValueFormat.TRANSPOSED
     accel_target = (
         AcceleratorTarget("hip", str(target.arch))
         if is_hip
@@ -216,7 +214,6 @@ def test_production_launches_compile_with_expected_storage_precision(
         heads=heads,
         rotary_dim=0 if operation == "value" else head_dim * 3 // 4,
         operands_aligned=False,
-        value_format=value_format,
     )
     plan = backend.plan_projection(accel_target, inputs)
     assert plan.kernel == "triton"
@@ -267,7 +264,6 @@ def test_amd_aligned_value_projection_compiles_without_vgpr_spills(head_dim):
         input_features=256,
         heads=4,
         operands_aligned=False,
-        value_format=ValueFormat.AMD_WMMA,
     )
     plan = amd_backend.BACKEND.plan_projection(rdna4, inputs)
     assert plan.kernel == "triton"

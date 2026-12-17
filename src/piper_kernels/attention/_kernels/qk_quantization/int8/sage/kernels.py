@@ -1,4 +1,7 @@
-"""Pure Triton kernels and JIT helpers for Sage-style INT8 Q/K quantization."""
+"""Pure Triton kernels and JIT helpers for Sage-style per-token INT8 Q/K quantization."""
+
+# Triton JIT kernels accept compile-time constexprs outside Python type signatures.
+# pyright: reportArgumentType=false, reportCallIssue=false, reportGeneralTypeIssues=false
 
 import triton
 import triton.language as tl
@@ -88,48 +91,6 @@ def rotate_signed_hadamard_heads(values, head_dim: tl.constexpr):
 
 
 @triton.jit
-def quantize_query_tile(
-    values,
-    group_valid,
-    softmax_scale,
-    heads_per_program: tl.constexpr,
-    head_dim: tl.constexpr,
-    block_m: tl.constexpr,
-    scale_rows: tl.constexpr,
-):
-    """Return grouped INT8 Q and base-2 recurrence scales for one tile."""
-    smoothed = rotate_signed_hadamard_heads(
-        tl.reshape(values, (block_m * heads_per_program, head_dim)),
-        head_dim,
-    )
-    smoothed = tl.permute(
-        tl.reshape(smoothed, (block_m, heads_per_program, head_dim)),
-        (1, 0, 2),
-    )
-    grouped = tl.reshape(
-        smoothed,
-        (
-            heads_per_program,
-            block_m // scale_rows,
-            scale_rows,
-            head_dim,
-        ),
-    )
-    maximum = tl.max(tl.max(tl.abs(grouped), axis=3), axis=2)
-    raw_scale = piper_int8_scale(maximum)
-    quantized = round_to_int8(
-        grouped / tl.where(group_valid, raw_scale, 1.0)[:, :, None, None],
-        symmetric=tl.constexpr(True),
-    )
-    stored_scale = tl.where(
-        group_valid,
-        raw_scale * (softmax_scale * _LOG2_E),
-        0.0,
-    )
-    return tl.reshape(quantized, (heads_per_program, block_m, head_dim)), stored_scale
-
-
-@triton.jit
 def quantize_query_per_token_tile(
     values,
     row_valid,
@@ -194,12 +155,6 @@ def _store_key_center_tile(
 
 
 @triton.jit
-def _maximum_and_minimum(maximum_a, minimum_a, maximum_b, minimum_b):
-    """Combine ``tl.reduce`` partials with the same semantics as ``tl.max`` and ``tl.min``."""
-    return tl.maximum(maximum_a, maximum_b), tl.minimum(minimum_a, minimum_b)
-
-
-@triton.jit
 def quantize_tile_centered_key_tile(
     values,
     valid,
@@ -208,7 +163,7 @@ def quantize_tile_centered_key_tile(
     block_m: tl.constexpr,
     scale_rows: tl.constexpr,
 ):
-    """Tile-center and INT8-encode K in one Hadamard pass plus 2-term rotated midpoint.
+    """K64-mean-center and per-token INT8-encode K in one Hadamard pass + 2-term rotated mean.
 
     ``values`` must already be zeroed outside ``valid`` so the Hadamard
     butterfly never mixes uninitialized/padded elements into valid features.
@@ -227,24 +182,16 @@ def quantize_tile_centered_key_tile(
     )
     grouped_valid = tl.reshape(valid, (num_tiles, scale_rows))
     valid_mask = grouped_valid[None, :, :, None]
-    has_valid = tl.sum(grouped_valid.to(tl.int32), axis=1)[None, :, None] > 0  # pyright: ignore[reportArgumentType]
-    # One two-operand reduction rather than separate tl.max/tl.min: with one warp per
-    # D64 tile, two reductions keep both masked copies live and spill registers.
-    rotated_max, rotated_min = tl.reduce(
-        (tl.where(valid_mask, grouped, -float("inf")), tl.where(valid_mask, grouped, float("inf"))),
-        2,
-        _maximum_and_minimum,
-    )
-    rotated_midpoint = 0.5 * (rotated_max + rotated_min)
-    rotated_center = tl.where(has_valid, rotated_midpoint, 0.0)
+    valid_count = tl.maximum(tl.sum(grouped_valid.to(tl.float32), axis=1), 1.0)
+    rotated_center = tl.sum(tl.where(valid_mask, grouped, 0.0), axis=2) / valid_count[None, :, None]
     centered = tl.where(valid_mask, grouped - rotated_center[:, :, None, :], 0.0)
-    maximum = tl.max(tl.max(tl.abs(centered), axis=3), axis=2)
+    maximum = tl.max(tl.abs(centered), axis=3)
     key_scale = piper_int8_scale(maximum)
-    quantized = round_to_int8(centered / key_scale[:, :, None, None], symmetric=tl.constexpr(True))
+    quantized = round_to_int8(centered / key_scale[:, :, :, None], symmetric=tl.constexpr(True))
     center_0, center_1, center_scale_0, center_scale_1 = _encode_residual_int8_tile(rotated_center)
     return (
         tl.reshape(quantized, (heads_per_program, block_m, head_dim)),
-        key_scale,
+        tl.reshape(key_scale, (heads_per_program, block_m)),
         center_0,
         center_1,
         center_scale_0,
@@ -310,65 +257,6 @@ def sage_quantize_query_per_token_kernel(
     )
 
 
-@triton.jit(do_not_specialize=["query_length", "heads_inner"])
-def sage_quantize_query_per_warp_kernel(
-    query_ptr,
-    output_ptr,
-    scale_ptr,
-    query_length,
-    softmax_scale,
-    stride_qb,
-    stride_qh,
-    stride_qn,
-    stride_ob,
-    stride_oh,
-    stride_on,
-    stride_sb,
-    stride_sh,
-    heads_inner,
-    head_dim: tl.constexpr,
-):
-    pid0 = tl.program_id(0)
-    pid1 = tl.program_id(1)
-    scale_group = tl.where(heads_inner != 0, pid1, pid0).to(tl.int64)
-    head = tl.where(heads_inner != 0, pid0, pid1).to(tl.int64)
-    batch = tl.program_id(2).to(tl.int64)
-    offsets_n = scale_group * 32 + tl.arange(0, 32)
-    offsets_d = tl.arange(0, head_dim)
-    mask = offsets_n[:, None] < query_length
-    values = tl.load(
-        query_ptr
-        + batch * stride_qb
-        + head * stride_qh
-        + offsets_n[:, None] * stride_qn
-        + offsets_d[None, :],
-        mask=mask,
-        other=0.0,
-    ).to(tl.float32)
-    quantized, stored_scale = quantize_query_tile(
-        tl.reshape(values, (32, 1, head_dim)),
-        tl.full((1, 1), True, dtype=tl.int1),
-        softmax_scale,
-        tl.constexpr(1),
-        head_dim,
-        tl.constexpr(32),
-        tl.constexpr(32),
-    )
-    tl.store(
-        output_ptr
-        + batch * stride_ob
-        + head * stride_oh
-        + offsets_n[:, None] * stride_on
-        + offsets_d[None, :],
-        tl.reshape(quantized, (32, head_dim)),
-        mask=mask,
-    )
-    tl.store(
-        scale_ptr + batch * stride_sb + head * stride_sh + scale_group,
-        tl.reshape(stored_scale, ()),
-    )
-
-
 @triton.jit(
     do_not_specialize=[
         "key_length",
@@ -410,19 +298,122 @@ def sage_quantize_key_tile_centered_per_block_kernel(
     key_summary_ptr=None,
     key_aux_ptr=None,
     sparse_key_blocks=0,
-    emit_summaries: tl.constexpr = False,  # pyright: ignore[reportArgumentType]
+    emit_summaries: tl.constexpr = False,
 ):
-    """Quantize K with per-block (K64) tile centering and optional min/max routing summaries."""
+    """K64-mean-center and per-token quantize K with optional min/max routing summaries."""
     pid0 = tl.program_id(0)
     pid1 = tl.program_id(1)
     scale_group = tl.where(heads_inner != 0, pid1, pid0).to(tl.int64)
     head = tl.where(heads_inner != 0, pid0, pid1).to(tl.int64)
     batch = tl.program_id(2).to(tl.int64)
-    rows = tl.arange(0, block_n)
-    offsets_n = scale_group * block_n + rows
     offsets_d = tl.arange(0, head_dim)
+    head_block = batch * heads + head
+    block_length = block_n
     if mask_block_lengths:
         block_length = tl.load(block_lengths_ptr + scale_group)
+
+    if head_dim == 256:
+        # Process the K64 tile in 4x16-row subtiles so D=256 stays zero-spill in registers.
+        sub_rows: tl.constexpr = tl.constexpr(16)
+        sub_idx = tl.arange(0, sub_rows)
+        rotated_sum = tl.zeros((head_dim,), dtype=tl.float32)
+        valid_total = tl.zeros((), dtype=tl.float32)
+        summary_max = tl.full((head_dim,), -float("inf"), dtype=tl.float32)
+        summary_min = tl.full((head_dim,), float("inf"), dtype=tl.float32)
+        for s in range(block_n // sub_rows):
+            rows = s * sub_rows + sub_idx
+            offsets_n = scale_group * block_n + rows
+            if mask_block_lengths:
+                valid_rows = (rows < block_length) & (offsets_n < key_length)
+            else:
+                valid_rows = offsets_n < key_length
+            vals = tl.load(
+                key_ptr
+                + batch * stride_kb
+                + head * stride_kh
+                + offsets_n[:, None] * stride_kn
+                + offsets_d[None, :],
+                mask=valid_rows[:, None],
+                other=0.0,
+            ).to(tl.float32)
+            if emit_summaries:  # noqa: SIM102
+                if scale_group < sparse_key_blocks:
+                    summary_max = tl.maximum(
+                        summary_max,
+                        tl.max(tl.where(valid_rows[:, None], vals, -float("inf")), axis=0),
+                    )
+                    summary_min = tl.minimum(
+                        summary_min,
+                        tl.min(tl.where(valid_rows[:, None], vals, float("inf")), axis=0),
+                    )
+            rot = rotate_signed_hadamard_heads(vals, head_dim)
+            rotated_sum += tl.sum(tl.where(valid_rows[:, None], rot, 0.0), axis=0)
+            valid_total += tl.sum(valid_rows.to(tl.float32), axis=0)
+
+        if emit_summaries:  # noqa: SIM102
+            if scale_group < sparse_key_blocks:
+                summary_offsets = (
+                    head_block * sparse_key_blocks + scale_group
+                ) * head_dim + offsets_d
+                tl.store(key_summary_ptr + summary_offsets, summary_max)
+                tl.store(key_aux_ptr + summary_offsets, summary_min)
+
+        rotated_center = rotated_sum / tl.maximum(valid_total, 1.0)
+        center_0, center_1, center_scale_0, center_scale_1 = _encode_residual_int8_tile(
+            tl.reshape(rotated_center, (1, 1, head_dim))
+        )
+        _store_key_center_tile(
+            key_center_ptr,
+            key_center_scale_ptr,
+            head_block * tile_count + scale_group,
+            center_0,
+            center_1,
+            center_scale_0,
+            center_scale_1,
+            offsets_d,
+            head_dim,
+        )
+
+        for s in range(block_n // sub_rows):
+            rows = s * sub_rows + sub_idx
+            offsets_n = scale_group * block_n + rows
+            if mask_block_lengths:
+                valid_rows = (rows < block_length) & (offsets_n < key_length)
+            else:
+                valid_rows = offsets_n < key_length
+            vals = tl.load(
+                key_ptr
+                + batch * stride_kb
+                + head * stride_kh
+                + offsets_n[:, None] * stride_kn
+                + offsets_d[None, :],
+                mask=valid_rows[:, None],
+                other=0.0,
+            ).to(tl.float32)
+            rot = rotate_signed_hadamard_heads(vals, head_dim)
+            centered = tl.where(valid_rows[:, None], rot - rotated_center[None, :], 0.0)
+            key_scale = piper_int8_scale(tl.max(tl.abs(centered), axis=1))
+            quantized = round_to_int8(centered / key_scale[:, None], symmetric=tl.constexpr(True))
+            row_in_storage = offsets_n < storage_key_length
+            tl.store(
+                output_ptr
+                + batch * stride_ob
+                + head * stride_oh
+                + offsets_n[:, None] * stride_on
+                + offsets_d[None, :],
+                quantized,
+                mask=row_in_storage[:, None],
+            )
+            tl.store(
+                scale_ptr + batch * stride_sb + head * stride_sh + offsets_n,
+                key_scale,
+                mask=row_in_storage,
+            )
+        return
+
+    rows = tl.arange(0, block_n)
+    offsets_n = scale_group * block_n + rows
+    if mask_block_lengths:
         valid_rows = (rows < block_length) & (offsets_n < key_length)
     else:
         valid_rows = offsets_n < key_length
@@ -435,7 +426,6 @@ def sage_quantize_key_tile_centered_per_block_kernel(
         mask=valid_rows[:, None],
         other=0.0,
     ).to(tl.float32)
-    head_block = batch * heads + head
     if emit_summaries:  # noqa: SIM102 - keep constexpr guard outer so LLVM strips prefix branch
         # Only the sparse prefix needs routing summaries; the dense suffix still
         # needs quantization, but every query attends to it without routing.
@@ -455,6 +445,7 @@ def sage_quantize_key_tile_centered_per_block_kernel(
             block_n,
         )
     )
+    row_in_storage = offsets_n < storage_key_length
     tl.store(
         output_ptr
         + batch * stride_ob
@@ -462,11 +453,12 @@ def sage_quantize_key_tile_centered_per_block_kernel(
         + offsets_n[:, None] * stride_on
         + offsets_d[None, :],
         tl.reshape(quantized, (block_n, head_dim)),
-        mask=offsets_n[:, None] < storage_key_length,
+        mask=row_in_storage[:, None],
     )
     tl.store(
-        scale_ptr + batch * stride_sb + head * stride_sh + scale_group,
-        tl.reshape(key_scale, ()),
+        scale_ptr + batch * stride_sb + head * stride_sh + offsets_n,
+        tl.reshape(key_scale, (block_n,)),
+        mask=row_in_storage,
     )
     _store_key_center_tile(
         key_center_ptr,
@@ -483,10 +475,8 @@ def sage_quantize_key_tile_centered_per_block_kernel(
 
 __all__ = [
     "quantize_query_per_token_tile",
-    "quantize_query_tile",
     "quantize_tile_centered_key_tile",
     "rotate_signed_hadamard_heads",
     "sage_quantize_key_tile_centered_per_block_kernel",
     "sage_quantize_query_per_token_kernel",
-    "sage_quantize_query_per_warp_kernel",
 ]

@@ -11,7 +11,6 @@ from piper_kernels.attention._sparse_piper._tuning import MinmaxScoreConfig
 
 from ..engine import (
     CandidateFamily,
-    Refine,
     StageDefinition,
     StageHarness,
     StageReport,
@@ -32,7 +31,7 @@ _AMD = VendorPlugin(
 )
 
 _AMD_MINMAX_SHAPES: tuple[int, ...] = (16, 64, 127, 128, 256)
-_AMD_ATTENTION_SHAPES: tuple[int, ...] = (64, 128)
+_AMD_ATTENTION_SHAPES: tuple[int, ...] = (64, 128, 256)
 
 
 def _amd_attention_workloads(head_dim: int) -> tuple[AttentionWorkloadSpec, ...]:
@@ -52,6 +51,7 @@ def _amd_attention_override_rules(
     return (
         amd_tuning.AmdAttentionRule(d=64, cfg=cfg),
         amd_tuning.AmdAttentionRule(d=128, cfg=cfg),
+        amd_tuning.AmdAttentionRule(d=256, cfg=cfg),
     )
 
 
@@ -103,8 +103,8 @@ ATTENTION = register_stage(
         stage_id="sparse_piper.attention",
         backends=_AMD.backends,
         description=(
-            "Tune AMD RDNA4 wave32 Gluon sparse-attention pipelining, fence policy, and "
-            "occupancy hints for D64 and D128."
+            "Tune AMD RDNA4 pinned-VOPD Gluon sparse-attention workgroup mode (WGP vs CU) "
+            "for D=64, 128, and 256."
         ),
         tuning=_AMD.tuning,
         rules_field="attention",
@@ -114,11 +114,7 @@ ATTENTION = register_stage(
                 amd_tuning.AmdAttentionConfig,
                 name="AmdAttentionConfig[rdna4]",
                 axes={
-                    "num_warps": 4,
-                    "num_stages": (1, 2),
-                    "unpinned_warp_pipeline": (True, False),
-                    "lds_only_fences": (True, False),
-                    "waves_per_eu": Refine((None, "4,8", "6,8"), coarse=None),
+                    "wgp_mode": (True, False),
                 },
             ),
         ),

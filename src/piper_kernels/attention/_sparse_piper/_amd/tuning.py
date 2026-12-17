@@ -18,20 +18,12 @@ from .._tuning import (
     validate_minmax_score_tuning,
 )
 
-_AMD_ATTENTION_WARPS = 4
-_AMD_ATTENTION_STAGE_VALUES: tuple[int, ...] = (1, 2)
-_AMD_WAVES_PER_EU_VALUES: tuple[str | None, ...] = (None, "4,8", "6,8")
-
 
 @dataclass(frozen=True, slots=True)
 class AmdAttentionConfig:
-    """AMD RDNA4 wave32 Gluon attention recurrence compiler configuration."""
+    """AMD RDNA4 wave32 Gluon attention workgroup-mode configuration."""
 
-    num_warps: int
-    num_stages: int
-    unpinned_warp_pipeline: bool = True
-    lds_only_fences: bool = True
-    waves_per_eu: str | None = None
+    wgp_mode: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,24 +62,8 @@ def match_attention_rule(
 
 
 def _validate_attention_config(cfg: AmdAttentionConfig, *, label: str) -> None:
-    if isinstance(cfg.num_warps, bool) or cfg.num_warps != _AMD_ATTENTION_WARPS:
-        raise ValueError(
-            f"{label}: num_warps must be {_AMD_ATTENTION_WARPS}, got {cfg.num_warps!r}"
-        )
-    if isinstance(cfg.num_stages, bool) or cfg.num_stages not in _AMD_ATTENTION_STAGE_VALUES:
-        raise ValueError(
-            f"{label}: num_stages must be one of {_AMD_ATTENTION_STAGE_VALUES}, "
-            f"got {cfg.num_stages!r}"
-        )
-    if not isinstance(cfg.unpinned_warp_pipeline, bool):
-        raise ValueError(f"{label}: unpinned_warp_pipeline must be a bool")
-    if not isinstance(cfg.lds_only_fences, bool):
-        raise ValueError(f"{label}: lds_only_fences must be a bool")
-    if cfg.waves_per_eu not in _AMD_WAVES_PER_EU_VALUES:
-        raise ValueError(
-            f"{label}: waves_per_eu must be one of {_AMD_WAVES_PER_EU_VALUES}, "
-            f"got {cfg.waves_per_eu!r}"
-        )
+    if type(cfg.wgp_mode) is not bool:
+        raise ValueError(f"{label}: wgp_mode must be a bool, got {cfg.wgp_mode!r}")
 
 
 def _validate_attention_tuning(tuning: AmdAttentionTuning, *, label: str) -> None:

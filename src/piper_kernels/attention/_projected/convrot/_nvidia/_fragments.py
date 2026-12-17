@@ -271,17 +271,10 @@ def project_rmsnorm_rope(
             _GL_MMA_K,
         )
         accumulator = gl.convert_layout(accumulator, FEATURE_LAYOUT)
-        # Defer epilogue row-index materialization until after the TMA GEMM so the
-        # loop stays within the 255-register budget without tail-path spills.
-        positions = first_row + gl.arange(0, _GL_BLOCK_M, gl.SliceLayout(1, FEATURE_LAYOUT))
-        if mask_rows:
-            positions = gl.minimum(positions, logical_sequence_length - 1)
     else:
         gl.static_assert(not isinstance(weight_ptr, tma.tensor_descriptor))
-        positions = first_row + gl.arange(0, _GL_BLOCK_M, gl.SliceLayout(1, FEATURE_LAYOUT))
         copy_positions = first_row + gl.arange(0, _GL_BLOCK_M, COPY_ROWS)
         if mask_rows:
-            positions = gl.minimum(positions, logical_sequence_length - 1)
             copy_positions = gl.minimum(copy_positions, logical_sequence_length - 1)
         columns = gl.arange(0, _GL_HEAD_DIM, COPY_ROWS)
         accumulator = _project_int8(
@@ -293,6 +286,12 @@ def project_rmsnorm_rope(
             input_features,
         )
         accumulator = _by_feature(accumulator)
+
+    # Defer epilogue row-index materialization until after the GEMM so the
+    # K loop stays within the 255-register budget without spills.
+    positions = first_row + gl.arange(0, _GL_BLOCK_M, gl.SliceLayout(1, FEATURE_LAYOUT))
+    if mask_rows:
+        positions = gl.minimum(positions, logical_sequence_length - 1)
 
     features = gl.arange(0, _GL_HEAD_DIM, gl.SliceLayout(0, FEATURE_LAYOUT))
     input_scale = gl.load(input_scale_ptr + input_row_start + positions)
@@ -325,18 +324,6 @@ def store_rows(pointer, values, first_row, storage_rows, mask_rows: gl.constexpr
         gl.store(pointers, values, mask=rows[:, None] < storage_rows)
     else:
         gl.store(pointers, values)
-
-
-@gluon.jit
-def store_scales(pointer, scales, first_group, storage_groups, mask_rows: gl.constexpr):
-    """Store one tile's per-group scales into one head's scale row."""
-    layout: gl.constexpr = gl.SliceLayout(1, _GL_SUMMARY_LAYOUT)
-    groups = first_group + gl.arange(0, scales.shape[0], layout)
-    scales = gl.convert_layout(scales, layout)
-    if mask_rows:
-        gl.store(pointer + groups, scales, mask=groups < storage_groups)
-    else:
-        gl.store(pointer + groups, scales)
 
 
 @gluon.jit
@@ -433,19 +420,6 @@ def project_value_tiles(
         bias = gl.load(bias_ptr + head * _GL_HEAD_DIM + features).to(gl.float32)
         values += bias[None, None, :]
     return values, sequence, tile_offsets, rows_in_tile, features
-
-
-@gluon.jit
-def store_value_codes(
-    pointer, codes, sequence, features, tile_offsets, storage_tiles, mask_rows: gl.constexpr
-):
-    """Store a V tile's INT8 codes into one head's transposed ``[D128, S]`` storage."""
-    storage_rows = storage_tiles * codes.shape[1]
-    pointers = pointer + features[None, None, :].to(gl.int64) * storage_rows + sequence[:, :, None]
-    if mask_rows:
-        gl.store(pointers, codes, mask=(tile_offsets < storage_tiles)[:, None, None])
-    else:
-        gl.store(pointers, codes)
 
 
 @gluon.jit

@@ -5,10 +5,10 @@ from __future__ import annotations
 import torch
 
 from piper_kernels._validation import validate_positive_finite_float
-from piper_kernels.attention._kernels.sparse_piper.layout import SUPPORTED_HEAD_DIMS, TILE_ROWS
 from piper_kernels.attention._validation import validate_attention_sinks
 
 from ._budget import _SparsePiperRatioProfile
+from .contracts import SUPPORTED_HEAD_DIMS, TILE_ROWS
 
 SUPPORTED_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 
@@ -357,7 +357,7 @@ def validate_attention_inputs(
 
     _batch, sequence, heads, head_dim = query.shape
     if head_dim not in SUPPORTED_HEAD_DIMS:
-        raise ValueError("sparse Piper requires head_dim=64 or 128")
+        raise ValueError("sparse Piper requires head_dim=64, 128, or 256")
     if sequence < 64:
         raise ValueError("sparse Piper requires at least 64 sequence rows")
     if not ratio_profile.is_scalar and ratio_profile.num_heads != heads:

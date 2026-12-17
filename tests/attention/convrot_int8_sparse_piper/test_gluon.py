@@ -12,10 +12,6 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 
 from piper_kernels._triton._nvidia import tma as gluon_tma
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.attention._kernels.sparse_piper.layout import (
-    ValueFormat,
-    padded_sequence_length,
-)
 from piper_kernels.attention._projected.convrot.int8_sparse_piper import (
     contracts,
     dispatch,
@@ -38,6 +34,10 @@ _MEAN_ROUTING = 1
 _MINMAX_ROUTING = 0
 _CUDA_ARCHS = [(8, 0), (8, 6), (8, 9), (12, 0)]
 _NVIDIA_SPARSE_PROJECTION = sm8x_available() or exact_sm120_available()
+
+
+def _padded_sequence_length(rows: int) -> int:
+    return ((rows + 63) // 64) * 64
 
 
 def _operands(
@@ -84,21 +84,21 @@ def _outputs(
     if operation == "query":
         return (
             filled((batch, heads, storage, head_dim), torch.int8),
-            filled((batch, heads, storage // 32)),
+            filled((batch, heads, storage)),
             filled((batch, heads, storage_tiles, head_dim)),
         )
     if operation == "key":
         return (
             filled((batch, heads, storage, head_dim), torch.int8),
-            filled((batch, heads, storage_tiles)),
+            filled((batch, heads, storage)),
             filled((batch, heads, storage_tiles, 2, head_dim), torch.int8),
             filled((batch, heads, storage_tiles, 2)),
             filled((batch, heads, storage_tiles, head_dim)),
             filled((batch, heads, 0 if mean_routing else storage_tiles, head_dim)),
         )
     return (
-        filled((batch, heads, head_dim, storage), torch.int8),
-        filled((batch, heads, storage_tiles, 1)),
+        filled((batch, heads, storage_tiles, head_dim, 64), torch.int8),
+        filled((batch, heads, storage)),
         filled((batch, heads, storage_tiles, head_dim), torch.bfloat16),
     )
 
@@ -120,7 +120,6 @@ def _default_plan(
             heads=weight_qdata.shape[0] // head_dim,
             rotary_dim=rotary_dim,
             operands_aligned=nv_launch.check_operands_aligned(input_qdata, weight_qdata),
-            value_format=ValueFormat.TRANSPOSED,
         ),
     )
 
@@ -184,7 +183,6 @@ def _launch(
             weight_qdata=weight_qdata,
             weight_scale=weight_scale,
             block_lengths=block_lengths,
-            value_format=ValueFormat.TRANSPOSED,
             out=out,
             bias=bias,
             start_row_block=start_row_block,
@@ -267,7 +265,7 @@ def test_public_sparse_ops_dispatch_gluon_and_tail_launches_on_hardware(
                 *ops, 1e-5, _MINMAX_ROUTING, lengths, head_dim=128
             )
         return torch.ops.piper_kernels.convrot_int8_sparse_piper_project_value.default(
-            *ops[:4], lengths, head_dim=128, value_format=int(ValueFormat.TRANSPOSED)
+            *ops[:4], lengths, head_dim=128
         )
 
     def trace(ops, lengths):
@@ -342,11 +340,11 @@ def test_sm120_tma_launches_use_descriptors_and_skip_empty_batches(monkeypatch, 
 def _assert_matches(actual, expected, operation):
     codes = (actual[0].to(torch.int16) - expected[0].to(torch.int16)).abs()
     if operation == "key":
-        expected_scale = expected[1].repeat_interleave(64, dim=2)[..., None]
+        expected_scale = expected[1][..., None]
         non_trivial_tiles = expected_scale > 1e-6
         assert int(codes.masked_fill(~non_trivial_tiles, 0).max()) <= 1
         assert float(((codes > 0) & non_trivial_tiles).float().mean()) < 1e-4
-        dequant_actual = actual[0].float() * actual[1].repeat_interleave(64, dim=2)[..., None]
+        dequant_actual = actual[0].float() * actual[1][..., None]
         dequant_expected = expected[0].float() * expected_scale
         assert torch.all(
             (dequant_actual - dequant_expected).abs()
@@ -425,7 +423,7 @@ def test_gluon_projections_match_the_triton_launchers(operation, case):
         "window": case["window"],
     }
     allocation = {
-        "storage": padded_sequence_length(case["window"][1] if operation == "query" else sequence),
+        "storage": _padded_sequence_length(case["window"][1] if operation == "query" else sequence),
         "batch": batch,
         "mean_routing": mean_routing,
     }
@@ -549,7 +547,7 @@ def test_unaligned_projections_use_the_triton_fallback(operation, operand_index,
 def test_gluon_query_window_intersects_block_lengths(routing_mode, rows, lengths):
     torch.manual_seed(1109)
     operands = _operands("cuda", batch=1, sequence=192, heads=1)
-    start, storage = 64, padded_sequence_length(rows)
+    start, storage = 64, _padded_sequence_length(rows)
     actual = _outputs("query", "cuda", storage=storage, batch=1, heads=1)
     expected = _outputs("query", "cuda", storage=storage, batch=1, heads=1)
     effective_lengths = list(lengths)
@@ -572,7 +570,7 @@ def test_gluon_query_window_intersects_block_lengths(routing_mode, rows, lengths
     for left, right in zip(actual, expected, strict=True):
         torch.testing.assert_close(left, right, rtol=0, atol=0)
     assert torch.count_nonzero(actual[0][:, :, rows:]) == 0
-    assert torch.count_nonzero(actual[1][:, :, (rows + 31) // 32 :]) == 0
+    assert torch.count_nonzero(actual[1][:, :, rows:]) == 0
 
 
 @pytest.mark.gpu
@@ -591,7 +589,7 @@ def test_sm120_tma_projections_match_async_copy(operation, input_features, mean_
     lengths = torch.tensor([55, 64, 31, 1], device="cuda", dtype=torch.int32)
     bias = torch.randn(heads * 128, device="cuda").bfloat16() if mean_routing else None
     window = (64, 129)
-    storage = padded_sequence_length(window[1] if operation == "query" else sequence)
+    storage = _padded_sequence_length(window[1] if operation == "query" else sequence)
     plan = _default_plan(operands[0], operands[2], operation=operation, head_dim=128, rotary_dim=96)
     assert plan.kernel == "gluon_tma"
     outputs = []
@@ -622,7 +620,7 @@ def test_sm120_tma_graph_capture_and_replay(operation):
     torch.manual_seed(2026)
     batch, sequence, heads = 2, 193, 3
     operands = _operands("cuda", batch=batch, sequence=sequence, heads=heads, input_features=256)
-    storage = padded_sequence_length(sequence)
+    storage = _padded_sequence_length(sequence)
     plan = _default_plan(operands[0], operands[2], operation=operation, head_dim=128, rotary_dim=96)
     assert plan.kernel == "gluon_tma"
     actual = _outputs(operation, "cuda", storage=storage, batch=batch, heads=heads)
@@ -695,16 +693,14 @@ def test_gluon_partial_row_block_launches_match_full_and_preserve_guards(
     for index, (actual_t, expected_t, sentinel_t) in enumerate(
         zip(partial, expected, sentinels, strict=True)
     ):
-        if operation == "value" and index == 0:
-            assert torch.equal(actual_t[..., 128:384], expected_t[..., 128:384])
-            assert torch.equal(actual_t[..., :128], sentinel_t[..., :128])
-            assert torch.equal(actual_t[..., 384:], sentinel_t[..., 384:])
-        else:
-            stride = 128 if index == 0 else 2
-            lo, hi = stride, 3 * stride
-            assert torch.equal(actual_t[:, :, lo:hi], expected_t[:, :, lo:hi])
-            assert torch.equal(actual_t[:, :, :lo], sentinel_t[:, :, :lo])
-            assert torch.equal(actual_t[:, :, hi:], sentinel_t[:, :, hi:])
+        token_indexed = (operation == "key" and index in (0, 1)) or (
+            operation == "value" and index == 1
+        )
+        stride = 128 if token_indexed else 2
+        lo, hi = stride, 3 * stride
+        assert torch.equal(actual_t[:, :, lo:hi], expected_t[:, :, lo:hi])
+        assert torch.equal(actual_t[:, :, :lo], sentinel_t[:, :, :lo])
+        assert torch.equal(actual_t[:, :, hi:], sentinel_t[:, :, hi:])
     # Finish the remaining prefix and suffix blocks; the full buffer must match bit-for-bit.
     for start, count in ((0, 1), (3, 1)):
         _launch(

@@ -152,7 +152,6 @@ def prepare_query(
         query,
         scale,
         storage_sequence_length=query_storage,
-        per_token=True,
     )
     return PreparedQueryOperands(
         data=query_int8,

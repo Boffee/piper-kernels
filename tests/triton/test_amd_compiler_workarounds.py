@@ -167,7 +167,7 @@ def previous(*args):
 for hip_version, triton_version, triton_3_9, lds_only_fences, registered in {cases!r}:
     sys.modules.pop('piper_kernels._triton.amd_compiler_workarounds', None)
     torch.version.hip = hip_version
-    torch.version.cuda = None  # ROCm and CPU builds; CUDA builds also register mixed_int8
+    torch.version.cuda = None  # ROCm and CPU builds
     triton.__version__ = triton_version
     knobs.runtime.add_stages_inspection_hook = previous
     workarounds = importlib.import_module('piper_kernels._triton.amd_compiler_workarounds')

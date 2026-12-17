@@ -7,16 +7,16 @@
       ]
     },
     "attention": {
-      "use_tma": false,
       "rules": [
-        {"d": 64, "cfg": {"block_m": 64, "num_warps": 4, "max_registers": 168}},
-        {"d": 128, "cfg": {"block_m": 64, "num_warps": 4, "max_registers": null}}
+        {"d": 64, "cfg": {"paired_k128": false, "max_registers": 168}},
+        {"d": 128, "cfg": {"paired_k128": true, "max_registers": null}},
+        {"d": 256, "cfg": {"paired_k128": false, "max_registers": null}}
       ]
     },
     "prep": {
-      "skip_dense_routing_d64": true,
       "fused_prep_min_seq_d64": 0,
-      "fused_prep_min_seq_d128": 0
+      "fused_prep_min_seq_d128": 0,
+      "fused_prep_min_seq_d256": 0
     }
   },
   "sm86": {
@@ -41,41 +41,16 @@
       ]
     },
     "attention": {
-      "use_tma": true,
       "rules": [
-        {
-          "d": 64,
-          "skip_dense_routing": true,
-          "has_coarse_residual": false,
-          "min_seq": 32768,
-          "cfg": {"block_m": 128, "num_warps": 4, "max_registers": null}
-        },
-        {
-          "d": 64,
-          "skip_dense_routing": true,
-          "cfg": {"block_m": 64, "num_warps": 4, "max_registers": null}
-        },
-        {
-          "d": 64,
-          "skip_dense_routing": false,
-          "min_seq": 8192,
-          "min_selected_key_rows": 1024,
-          "cfg": {"block_m": 64, "num_warps": 2, "max_registers": null}
-        },
-        {
-          "d": 64,
-          "cfg": {"block_m": 64, "num_warps": 4, "max_registers": null}
-        },
-        {
-          "d": 128,
-          "cfg": {"block_m": 64, "num_warps": 4, "max_registers": null}
-        }
+        {"d": 64, "cfg": {"paired_k128": false, "max_registers": 168}},
+        {"d": 128, "cfg": {"paired_k128": true, "max_registers": null}},
+        {"d": 256, "cfg": {"paired_k128": false, "max_registers": null}}
       ]
     },
     "prep": {
-      "skip_dense_routing_d64": true,
       "fused_prep_min_seq_d64": 2048,
-      "fused_prep_min_seq_d128": 1024
+      "fused_prep_min_seq_d128": 1024,
+      "fused_prep_min_seq_d256": 0
     }
   },
   "sm121": {

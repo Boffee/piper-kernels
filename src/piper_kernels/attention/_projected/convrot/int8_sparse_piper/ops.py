@@ -8,7 +8,6 @@ from typing import Any
 
 import torch
 
-from piper_kernels.attention._kernels.sparse_piper.layout import ValueFormat
 from piper_kernels.attention._sparse_piper._budget import _SparsePiperRatioProfile
 
 from .._validation import resolve_head_dim
@@ -99,16 +98,14 @@ def project_value_op(
     block_lengths: torch.Tensor | None = None,
     head_dim: int = 128,
     bias: torch.Tensor | None = None,
-    value_format: int = int(ValueFormat.TRANSPOSED),
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Project and tile-center ConvRot INT8 values into sparse-Piper storage."""
+    """Project and tile-center ConvRot INT8 values into sparse-Piper 5-D V storage."""
     return dispatch.launch_value_projection(
         input_qdata,
         input_scale,
         weight_qdata,
         weight_scale,
         block_lengths,
-        value_format=value_format,
         head_dim=head_dim,
         bias=bias,
     )
@@ -123,7 +120,6 @@ def _project_value_op_fake(
     _block_lengths: torch.Tensor | None = None,
     head_dim: int = 128,
     _bias: torch.Tensor | None = None,
-    value_format: int = int(ValueFormat.TRANSPOSED),
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     batch, sequence_length, _input_features = input_qdata.shape
     heads = weight_qdata.shape[0] // head_dim
@@ -133,7 +129,6 @@ def _project_value_op_fake(
         heads,
         sequence_length,
         head_dim,
-        ValueFormat(value_format),
     )
 
 

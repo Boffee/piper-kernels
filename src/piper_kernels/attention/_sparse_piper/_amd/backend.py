@@ -5,22 +5,23 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.attention._kernels.sparse_piper.layout import TILE_ROWS, ValueFormat
 
 from .._launch import prepare_sparse_piper_operands
 from ..contracts import (
     MEAN_ROUTING,
+    TILE_ROWS,
     AttentionInputs,
     AttentionPlan,
-    BoundAttentionBackend,
     MinmaxScoreInputs,
     MinmaxScorePlan,
     PreparedAttentionOperands,
     PreparedContextOperands,
+    PreparedQueryOperands,
     PrepInputs,
     PrepPlan,
 )
-from .launch import bind_context, launch_operand_preparation
+from .launch import launch_attention as _launch_attention
+from .launch import launch_operand_preparation
 from .tuning import (
     AmdArchTuning,
     match_attention_rule,
@@ -34,8 +35,6 @@ if TYPE_CHECKING:
 
 class AmdBackend:
     """Flat 1-shot AMD RDNA4 (``gfx1200``/``gfx1201``) planner backend for Sparse Piper."""
-
-    value_format: ValueFormat = ValueFormat.AMD_WMMA
 
     def __init__(self, arch: AmdArchTuning | None = None) -> None:
         self._arch = arch
@@ -76,19 +75,16 @@ class AmdBackend:
         target: AcceleratorTarget,
         inputs: PrepInputs,
     ) -> PrepPlan:
-        """Resolve RDNA4 operand preparation options (always fused for min/max routing)."""
+        """Resolve RDNA4 fused min/max operand preparation."""
         self._arch_for_target(target)
-        return PrepPlan(
-            skip_dense_routing=False,
-            use_fused_prep=inputs.routing_mode != MEAN_ROUTING,
-        )
+        return PrepPlan(use_fused_prep=inputs.routing_mode != MEAN_ROUTING)
 
     def plan_attention(
         self,
         target: AcceleratorTarget,
         inputs: AttentionInputs,
     ) -> AttentionPlan:
-        """Resolve the RDNA4 wave32 Gluon attention launch plan."""
+        """Resolve the RDNA4 pinned-VOPD wave32 Gluon attention launch plan."""
         arch = self._arch_for_target(target)
         return self._plan_attention_for_arch(arch, inputs)
 
@@ -100,13 +96,9 @@ class AmdBackend:
         cfg = match_attention_rule(arch.attention, head_dim=inputs.head_dim)
         return AttentionPlan(
             block_m=TILE_ROWS,
-            num_warps=cfg.num_warps,
-            num_stages=cfg.num_stages,
+            num_warps=4,
             max_registers=None,
-            use_tma=False,
-            unpinned_warp_pipeline=cfg.unpinned_warp_pipeline,
-            lds_only_fences=cfg.lds_only_fences,
-            waves_per_eu=cfg.waves_per_eu,
+            wgp_mode=cfg.wgp_mode,
         )
 
     def prepare(
@@ -121,7 +113,7 @@ class AmdBackend:
         sparse_query_blocks: int | None = None,
         emit_summaries: bool = False,
     ) -> PreparedAttentionOperands:
-        """Allocate and quantize Q/K/V operands in RDNA4 ``AMD_WMMA`` format."""
+        """Allocate and quantize Q/K/V operands into Unified K64 AMD-WMMA 5-D storage."""
         return prepare_sparse_piper_operands(
             query,
             scale,
@@ -131,25 +123,37 @@ class AmdBackend:
             block_lengths=block_lengths,
             sparse_query_blocks=sparse_query_blocks,
             emit_summaries=emit_summaries,
-            value_format=self.value_format,
+            packed_amd=True,
             launch_kernels=launch_operand_preparation,
         )
 
-    def bind_context(
+    def launch_attention(
         self,
         context: PreparedContextOperands,
+        query_state: PreparedQueryOperands,
+        output: torch.Tensor,
         *,
+        query_block_offset: int = 0,
+        query_block_count: int | None = None,
+        coarse_output: torch.Tensor | None = None,
+        coarse_gate: torch.Tensor | None = None,
+        sinks: torch.Tensor | None = None,
         target: AcceleratorTarget | None = None,
-    ) -> BoundAttentionBackend:
-        """Validate ``AMD_WMMA`` V storage, fold scales, and bind RDNA4 execution."""
-        if context.value_format is not self.value_format:
-            raise ValueError(f"sparse Piper backend requires {self.value_format.name} V storage")
+    ) -> None:
+        """Validate and launch one query window for RDNA4 pinned-VOPD execution."""
         arch = self._arch_for_device(context.key.device, target=target)
-
-        def _plan(inputs: AttentionInputs) -> AttentionPlan:
-            return self._plan_attention_for_arch(arch, inputs)
-
-        return bind_context(context, plan_attention=_plan)
+        plan = self._plan_attention_for_arch(arch, AttentionInputs(head_dim=context.key.shape[-1]))
+        _launch_attention(
+            context,
+            query_state,
+            output,
+            plan,
+            query_block_offset=query_block_offset,
+            query_block_count=query_block_count,
+            coarse_output=coarse_output,
+            coarse_gate=coarse_gate,
+            sinks=sinks,
+        )
 
 
 def make_backend(arch: AmdArchTuning | None = None) -> AmdBackend:

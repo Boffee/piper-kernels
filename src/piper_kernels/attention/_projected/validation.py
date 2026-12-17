@@ -413,8 +413,8 @@ def _validate_sparse_routing(
         raise ValueError("Sparse projected_attention requires a positive int sparse_key_blocks")
     if spec.query_blocks is not None and not _is_nonnegative_int(spec.query_blocks):
         raise ValueError("Sparse projected_attention sparse_query_blocks must be >= 0 or None")
-    if head_dim not in (64, 128):
-        raise ValueError("Sparse projected_attention requires head_dim=64 or 128")
+    if head_dim not in (64, 128, 256):
+        raise ValueError("Sparse projected_attention requires head_dim=64, 128, or 256")
     if isinstance(seq_q, int) and seq_q < 64:
         raise ValueError("Sparse projected_attention requires at least 64 sequence rows")
     assert spec.config is not None

@@ -57,9 +57,8 @@ def prepare_query(
     scale: float,
     *,
     storage_sequence_length: int,
-    per_token: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Quantize queries with signed Hadamard rotation into padded head-major storage."""
+    """Per-token quantize queries with signed Hadamard rotation into padded head-major storage."""
     batch, heads, logical_sequence_length, head_dim = query.shape
     storage_tiles = storage_sequence_length // TILE_ROWS
     query_int8 = torch.empty(
@@ -67,9 +66,8 @@ def prepare_query(
         device=query.device,
         dtype=torch.int8,
     )
-    scale_count = storage_sequence_length if per_token else storage_tiles * 2
     query_scale = torch.empty(
-        (batch, heads, scale_count),
+        (batch, heads, storage_sequence_length),
         device=query.device,
         dtype=torch.float32,
     )
@@ -104,7 +102,6 @@ def prepare_query(
             logical_sequence_length != storage_sequence_length,
             head_dim == 64 and (heads % 2 != 0),
             is_aligned_16b(query),
-            per_token=per_token,
             num_warps=8,  # pyright: ignore[reportCallIssue]
             num_stages=1,  # pyright: ignore[reportCallIssue]
             llvm_fn_attrs=PREP_LLVM_FN_ATTRS,  # pyright: ignore[reportCallIssue]

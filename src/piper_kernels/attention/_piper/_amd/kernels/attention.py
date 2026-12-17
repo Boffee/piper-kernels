@@ -34,13 +34,19 @@ from piper_kernels.attention._kernels.piper._amd._wmma import int8_wmma, uint8_i
 from piper_kernels.attention._kernels.piper._amd.isa import (
     f32_hi,
     f32_lo,
+    fmac_acc8_pinned,
     init_acc8_pinned,
+    lds_load_2b128_pinned,
     lds_store_b32_nowait,
     pack_u32x2,
+    prepare_qk_bank_vopd,
     sched_barrier,
     swizzle_xor16_f32,
     upd_acc8_vopd,
+    vopd_fmac_max8_pinned,
+    vopd_mul_pinned8,
     wait_dscnt0,
+    wait_dscnt_pinned8,
 )
 from piper_kernels.attention._kernels.piper.kernels import (
     advance_tile_max,
@@ -50,14 +56,6 @@ from piper_kernels.attention._kernels.piper.kernels import (
 )
 
 from ...kernels import TILES_PER_CHUNK
-from ._isa import (
-    fmac_acc8_pinned,
-    lds_load_2b128_pinned,
-    prepare_qk_bank_vopd,
-    vopd_fmac_max8_pinned,
-    vopd_mul_pinned8,
-    wait_dscnt_pinned8,
-)
 
 _GL_TILES_PER_CHUNK = gl.constexpr(TILES_PER_CHUNK)
 _GL_LN2 = gl.constexpr(math.log(2.0))

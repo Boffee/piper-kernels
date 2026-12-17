@@ -1,82 +1,86 @@
-"""Host TMA and ``cp.async`` launch wrappers for NVIDIA Sparse Piper Attention."""
+"""Host ``cp.async`` direct-MMA launch wrapper for NVIDIA Sparse Piper Attention."""
 
 # Gluon launch kwargs (num_warps, num_stages, maxnreg) are outside Python signatures.
 # pyright: reportCallIssue=false, reportGeneralTypeIssues=false
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from dataclasses import dataclass
-
 import torch
-from triton.experimental.gluon import language as gl
-from triton.experimental.gluon.nvidia.hopper import TensorDescriptor
+from torch._subclasses.fake_tensor import is_fake
 
-from piper_kernels._triton.mixed_int8 import install_uint8_int8_dot_hook
 from piper_kernels._triton.runtime import device_context
-from piper_kernels.attention._kernels.sparse_piper.layout import TILE_ROWS
 
-from .._prepared import _ContextLauncher
+from .._prepared import validate_attention_launch
 from ..contracts import (
-    AttentionInputs,
+    TILE_ROWS,
     AttentionPlan,
     PreparedContextOperands,
     PreparedQueryOperands,
-    ValidatedAttentionOperands,
 )
 from .kernels import sparse_piper_attention_nvidia_kernel
 
 _COPY_ALIGNMENT = 16
 
 
-@dataclass(frozen=True, slots=True)
-class _NvidiaLaunchSpec:
-    query_operand: torch.Tensor | TensorDescriptor
-    key_operand: torch.Tensor | TensorDescriptor
-    value_operand: torch.Tensor | TensorDescriptor
-    plan: AttentionPlan
-
-
-def _descriptor(data: torch.Tensor, shape: list[int], block_shape: list[int]) -> TensorDescriptor:
-    with device_context(data.device):
-        return TensorDescriptor(
-            data,
-            shape,
-            [shape[1], 1],
-            block_shape,
-            gl.NVMMASharedLayout.get_default_for(block_shape, gl.int8),
-        )
-
-
 def _validate_copy_storage(*tensors: torch.Tensor) -> None:
-    """Check the alignment required by pointer-based 16-byte copies."""
-    if any(not tensor.is_contiguous() or tensor.data_ptr() % _COPY_ALIGNMENT for tensor in tensors):
+    """Check the alignment required by pointer-based 16-byte ``cp.async`` copies."""
+    if any(
+        not tensor.is_contiguous() or (not is_fake(tensor) and tensor.data_ptr() % _COPY_ALIGNMENT)
+        for tensor in tensors
+    ):
         raise ValueError("cp.async sparse Piper requires contiguous 16-byte-aligned Q/K/V storage")
 
 
-def _launch_attention(
+def _output_is_vector_aligned(output: torch.Tensor, strides: tuple[int, int, int]) -> bool:
+    """Return whether ``output`` supports 2-element vectorized stores on every row/head."""
+    vec_bytes = 8 if output.dtype is torch.float32 else 4
+    return (is_fake(output) or output.data_ptr() % vec_bytes == 0) and all(
+        s % 2 == 0 for s in strides
+    )
+
+
+def launch_attention(
     context: PreparedContextOperands,
     query_state: PreparedQueryOperands,
     output: torch.Tensor,
-    launch: ValidatedAttentionOperands,
-    spec: _NvidiaLaunchSpec,
+    plan: AttentionPlan,
+    *,
+    query_block_offset: int = 0,
+    query_block_count: int | None = None,
+    coarse_output: torch.Tensor | None = None,
+    coarse_gate: torch.Tensor | None = None,
+    sinks: torch.Tensor | None = None,
 ) -> None:
-    """Launch the unified NVIDIA paired-K128 Gluon sparse attention kernel."""
-    plan = spec.plan
+    """Validate copy alignment and launch the Unified K64/K128 NVIDIA sparse attention kernel."""
+    _validate_copy_storage(
+        query_state.data,
+        context.key,
+        context.value,
+        context.key_scale,
+        context.key_center,
+        context.value_scale_multiplier,
+        context.value_mean,
+    )
+    launch = validate_attention_launch(
+        context,
+        query_state,
+        output,
+        query_block_offset,
+        query_block_count,
+        coarse_output,
+        coarse_gate,
+        sinks=sinks,
+    )
     compile_options: dict[str, int] = (
         {} if plan.max_registers is None else {"maxnreg": plan.max_registers}
     )
+    aligned_output = _output_is_vector_aligned(output, launch.output_strides)
     with device_context(output.device):
-        install_uint8_int8_dot_hook()
-        grid = (
-            (launch.query_rows + plan.block_m - 1) // plan.block_m,
-            launch.heads,
-            launch.batch,
-        )
+        grid = (launch.query_block_count, launch.heads, launch.batch)
         sparse_piper_attention_nvidia_kernel[grid](
-            spec.query_operand,
-            spec.key_operand,
-            spec.value_operand,
+            query_state.data,
+            context.key,
+            context.value,
             query_state.scale,
             context.key_scale,
             context.key_center,
@@ -92,9 +96,11 @@ def _launch_attention(
             output,
             launch.query_block_offset,
             launch.global_query_block_offset,
+            launch.query_block_offset * TILE_ROWS,
             launch.query_storage_sequence_length,
             launch.storage_sequence_length,
             launch.logical_sequence_length,
+            launch.output_sequence_length,
             launch.sparse_key_blocks,
             launch.sparse_query_blocks,
             *launch.route_strides,
@@ -108,12 +114,9 @@ def _launch_attention(
             launch.mask_ragged_tail,
             launch.has_dense_query_suffix,
             launch.apply_coarse_residual,
-            plan.block_m,
-            plan.num_warps,
+            plan.paired_k128,
             launch.skip_dense_routing,
-            launch.output_sequence_length % plan.block_m != 0,
-            plan.use_tma,
-            launch.output_sequence_length,
+            aligned_output,
             sinks_ptr=launch.sinks,
             stride_s=launch.sink_stride,
             has_sink=launch.has_sink,
@@ -125,98 +128,9 @@ def _launch_attention(
             route_head_group_size=launch.route_head_group_size,
             per_query_routes=launch.per_query_routes,
             num_warps=plan.num_warps,
-            num_stages=plan.num_stages,
+            num_stages=1,
             **compile_options,
         )
 
 
-def bind_tma_context(
-    context: PreparedContextOperands,
-    *,
-    plan_attention: Callable[[AttentionInputs], AttentionPlan],
-) -> _ContextLauncher:
-    """Prepare K/V TMA descriptors once; Q descriptors belong to each query window."""
-    if (
-        not context.per_query_routes
-        and context.routes_per_query == 0
-        and context.key.shape[-1] != 64
-    ):
-        raise ValueError("skip_dense_routing requires NVIDIA D64 attention")
-    batch, heads, sequence, head_dim = context.key.shape
-    key_descriptor = _descriptor(
-        context.key, [batch * heads * sequence, head_dim], [TILE_ROWS, head_dim]
-    )
-    value_descriptor = _descriptor(
-        context.value, [batch * heads * head_dim, sequence], [head_dim, TILE_ROWS]
-    )
-
-    def _launch(
-        bound_context: PreparedContextOperands,
-        query_state: PreparedQueryOperands,
-        output: torch.Tensor,
-        launch: ValidatedAttentionOperands,
-    ) -> None:
-        plan = plan_attention(launch.to_attention_inputs(bound_context))
-        query_descriptor = _descriptor(
-            query_state.data,
-            [launch.batch * launch.heads * launch.query_storage_sequence_length, launch.head_dim],
-            [plan.block_m, launch.head_dim],
-        )
-        _launch_attention(
-            bound_context,
-            query_state,
-            output,
-            launch,
-            _NvidiaLaunchSpec(
-                query_operand=query_descriptor,
-                key_operand=key_descriptor,
-                value_operand=value_descriptor,
-                plan=plan,
-            ),
-        )
-
-    return _ContextLauncher(context, _launch)
-
-
-def bind_async_copy_context(
-    context: PreparedContextOperands,
-    *,
-    plan_attention: Callable[[AttentionInputs], AttentionPlan],
-) -> _ContextLauncher:
-    """Bind immutable sequence-global storage for SM8x ``cp.async`` execution."""
-    if (
-        not context.per_query_routes
-        and context.routes_per_query == 0
-        and context.key.shape[-1] != 64
-    ):
-        raise ValueError("skip_dense_routing requires NVIDIA D64 attention")
-    _validate_copy_storage(context.key, context.value)
-
-    def _launch(
-        bound_context: PreparedContextOperands,
-        query_state: PreparedQueryOperands,
-        output: torch.Tensor,
-        launch: ValidatedAttentionOperands,
-    ) -> None:
-        _validate_copy_storage(query_state.data)
-        plan = plan_attention(launch.to_attention_inputs(bound_context))
-        _launch_attention(
-            bound_context,
-            query_state,
-            output,
-            launch,
-            _NvidiaLaunchSpec(
-                query_operand=query_state.data,
-                key_operand=bound_context.key,
-                value_operand=bound_context.value,
-                plan=plan,
-            ),
-        )
-
-    return _ContextLauncher(context, _launch)
-
-
-__all__ = [
-    "bind_async_copy_context",
-    "bind_tma_context",
-]
+__all__ = ["launch_attention"]

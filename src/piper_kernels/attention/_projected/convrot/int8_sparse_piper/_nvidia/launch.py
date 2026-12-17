@@ -11,8 +11,8 @@ from typing import Literal
 import torch
 
 from piper_kernels._triton.runtime import device_context
-from piper_kernels.attention._kernels.sparse_piper.layout import TILE_ROWS, ValueFormat
 from piper_kernels.attention._sparse_piper.contracts import MEAN_ROUTING as _MEAN_ROUTING
+from piper_kernels.attention._sparse_piper.contracts import TILE_ROWS
 
 from ..._nvidia import _gluon_host as gluon_host
 from ..contracts import (
@@ -52,7 +52,7 @@ def launch_query(
     operands: SparseQueryOperands,
     launch: NvidiaProjectionLaunch,
 ) -> None:
-    """Fill Q32 INT8 queries, scales, and Q64 summaries via NVIDIA Gluon."""
+    """Fill per-token INT8 queries, scales, and Q64 summaries via NVIDIA Gluon."""
     query, query_scale, query_summary = operands.out
     batch, heads, storage_sequence_length, _head_dim = query.shape
     if batch == 0:
@@ -161,11 +161,9 @@ def launch_value(
     operands: SparseValueOperands,
     launch: NvidiaProjectionLaunch,
 ) -> None:
-    """Fill K64 tile-centered INT8 values, multipliers, and BF16 tile means via NVIDIA Gluon."""
-    if operands.value_format is not ValueFormat.TRANSPOSED:
-        raise ValueError("NVIDIA Gluon V projection requires transposed storage")
+    """Fill 5-D tile-packed INT8 values, per-token multipliers, and BF16 tile means via Gluon."""
     value, value_scale_multiplier, value_mean = operands.out
-    batch, heads, _head_dim, storage_sequence_length = value.shape
+    batch, heads, storage_tiles, _head_dim = value_mean.shape
     if batch == 0:
         return
     mask_block_lengths = operands.block_lengths is not None
@@ -188,7 +186,7 @@ def launch_value(
                 operands.block_lengths if mask_block_lengths else value_scale_multiplier,
                 operands.input_qdata.shape[1],
                 row_block_offset,
-                storage_sequence_length // TILE_ROWS,
+                storage_tiles,
                 input_features=operands.input_qdata.shape[2],
                 heads=heads,
                 mask_block_lengths=mask_block_lengths,

@@ -670,21 +670,16 @@ def test_h3_chunk_routes_avoid_host_readback(route_selector, monkeypatch, query_
     layout = _layout([391] * 56, scores.device)
     counts = layout.head_keep_blocks.cpu().tolist()
     expected = _expected_routes(scores, counts)[:, :query_blocks]
-    # A selected builder must not take the portable CPU-metadata or per-head-sort path.
+    # A selected route writer must not take the portable CPU-metadata or per-head-sort path.
+    routes = torch.empty(
+        (1, query_blocks, layout.routes_per_query), dtype=torch.uint16, device=scores.device
+    )
     with monkeypatch.context() as patch:
         patch.setattr(torch.Tensor, "cpu", Mock(side_effect=AssertionError("host readback")))
         patch.setattr(torch.Tensor, "tolist", Mock(side_effect=AssertionError("host readback")))
         patch.setattr(torch, "argsort", Mock(side_effect=AssertionError("portable sort")))
-        builder = _routing.PackedRouteBuilder(
-            layout,
-            batch=1,
-            heads=56,
-            query_blocks=query_blocks,
-            sparse_key_blocks=1562,
-            device=scores.device,
-        )
-        builder.write(scores, query_block_offset=0)
-    torch.testing.assert_close(builder.routes.indices.cpu(), expected, atol=0, rtol=0)
+        _routing.write_packed_route_chunk(scores, routes, layout, query_block_offset=0)
+    torch.testing.assert_close(routes.cpu(), expected, atol=0, rtol=0)
 
 
 @pytest.mark.gpu

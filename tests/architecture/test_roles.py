@@ -158,7 +158,6 @@ _CONTRACTS_EXT = frozenset(
         "piper_kernels._rms_norm",
         "piper_kernels._validation",
         "piper_kernels.weights.trellis._layout",
-        "piper_kernels.attention._kernels.sparse_piper.layout",
     }
 )
 _OPS_VAL_EXT = frozenset(
@@ -170,7 +169,6 @@ _OPS_VAL_EXT = frozenset(
         "piper_kernels._rms_norm",
         "piper_kernels._rms_norm.reference",
         "piper_kernels.attention._validation",
-        "piper_kernels.attention._kernels.sparse_piper.layout",
         "piper_kernels.attention._kernels.qk_quantization.int8.sage.reference",
         "piper_kernels.collectives",
         "piper_kernels.weights._dispatch",
@@ -223,7 +221,6 @@ ROLE_IMPORT_RULES: dict[str, RoleImportRule] = {
                 "piper_kernels._triton.amd_compiler_workarounds",
                 "piper_kernels.weights.trellis._layout",
                 "piper_kernels.weights._convrot.int8._packing",
-                "piper_kernels.attention._kernels.sparse_piper.layout",
                 "piper_kernels.attention._kernels.qk_quantization.int8.sage.reference",
             }
         ),

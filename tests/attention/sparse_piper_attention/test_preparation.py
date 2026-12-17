@@ -36,7 +36,7 @@ def preparation():
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("padded", [False, True])
 @pytest.mark.parametrize("sparse_key_blocks", [1, None])
@@ -79,9 +79,10 @@ def test_fused_preparation_matches_separate_passes(
     expected_query, expected_query_scale = qk_quantization.prepare_query(
         masked_query,
         head_dim**-0.5,
-        granularity="per_warp",
         storage_query_length=storage,
     )
+    if padded:
+        expected_query_scale[:, :, :rows].masked_fill_(~valid[..., 0], 0.0)
     expected_key, expected_key_scale, expected_key_center, expected_key_center_scale = (
         qk_quantization.prepare_tile_centered_key(
             masked_key,
@@ -138,7 +139,7 @@ def test_fused_preparation_matches_separate_passes(
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
 @pytest.mark.parametrize("padded", [False, True])
 def test_public_fused_preparation_runs_and_matches_graph(head_dim, padded):
     if not sparse_piper_native_available():
@@ -178,7 +179,7 @@ def test_public_fused_preparation_runs_and_matches_graph(head_dim, padded):
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
 def test_fused_qk_compilation_is_reused_across_sequence_shapes(preparation, head_dim):
     with capture_triton_launch_metadata() as records:
         for batch, heads, rows, sparse_key_blocks, head_major in (
@@ -211,9 +212,7 @@ def test_fused_qk_compilation_is_reused_across_sequence_shapes(preparation, head
                 combined_value=value,
                 emit_summaries=True,
             )
-            qk_quantization.prepare_query(
-                query, head_dim**-0.5, granularity="per_warp", storage_query_length=rows
-            )
+            qk_quantization.prepare_query(query, head_dim**-0.5, storage_query_length=rows)
             qk_quantization.prepare_tile_centered_key(key, storage_key_length=rows)
             summarize = dispatch.select_sequence_summaries(query, key)
             assert summarize is not None
@@ -232,7 +231,7 @@ def test_fused_qk_compilation_is_reused_across_sequence_shapes(preparation, head
     for kernel_name in (
         "sparse_piper_quantize_query_with_summary_kernel",
         "sparse_piper_quantize_value_per_tile_kernel",
-        "sage_quantize_query_per_warp_kernel",
+        "sage_quantize_query_per_token_kernel",
     ):
         functions = [info["function"] for info in records if info.get("name") == kernel_name]
         assert len(functions) >= 5, (kernel_name, functions)

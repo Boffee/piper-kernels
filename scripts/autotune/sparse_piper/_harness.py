@@ -12,7 +12,6 @@ import torch
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention._sparse_piper._budget import (
     _normalize_head_keep_ratios,
-    _resolve_head_keep_blocks,
     _resolve_route_layout,
     _ResolvedRouteLayout,
 )
@@ -29,16 +28,13 @@ from piper_kernels.attention._sparse_piper._tuning import (
 from piper_kernels.attention._sparse_piper.contracts import (
     MINMAX_ROUTING,
     AttentionInputs,
-    BoundAttentionBackend,
     PreparedContextOperands,
     PreparedQueryOperands,
-    PrepInputs,
     SparsePiperBackend,
 )
 from piper_kernels.attention._sparse_piper.dispatch import run_sparse_piper_attention
 from piper_kernels.attention._sparse_piper.reference import reference_sparse_piper_attention
 
-from .._precompile import is_capturing
 from ..engine import (
     SpaceEntry,
     StageDefinition,
@@ -76,43 +72,11 @@ class AttentionWorkloadSpec:
     head_dim: int
     keep_ratio: float
     routing_mode: int = MINMAX_ROUTING
-    skip_dense_routing: bool | None = None
     has_coarse_residual: bool = False
 
-    def attention_inputs(
-        self,
-        target: AcceleratorTarget,
-        base_backend: SparsePiperBackend,
-    ) -> AttentionInputs:
+    def attention_inputs(self) -> AttentionInputs:
         """Return the exact planner ``AttentionInputs`` exercised by this workload."""
-        sparse_key_blocks = self.seq // _BLOCK_ROWS
-        storage_seq = ((self.seq + _BLOCK_ROWS - 1) // _BLOCK_ROWS) * _BLOCK_ROWS
-        keep_blocks = _resolve_head_keep_blocks(
-            _normalize_head_keep_ratios((self.keep_ratio,) * self.heads),
-            sparse_key_blocks,
-        )
-        full_keep = all(k == sparse_key_blocks for k in keep_blocks)
-        requested_skip = (
-            base_backend.plan_prep(
-                target,
-                PrepInputs(self.head_dim, self.seq, self.routing_mode),
-            ).skip_dense_routing
-            if self.skip_dense_routing is None
-            else self.skip_dense_routing
-        )
-        skip_dense = requested_skip and full_keep
-        selected_sparse_blocks = 0 if skip_dense else sum(keep_blocks) // self.heads
-        selected_key_rows = (
-            selected_sparse_blocks * _BLOCK_ROWS + storage_seq - sparse_key_blocks * _BLOCK_ROWS
-        )
-        return AttentionInputs(
-            head_dim=self.head_dim,
-            query_rows=storage_seq,
-            key_rows=storage_seq,
-            skip_dense_routing=skip_dense,
-            has_coarse_residual=self.has_coarse_residual,
-            selected_key_rows=selected_key_rows,
-        )
+        return AttentionInputs(head_dim=self.head_dim)
 
 
 @dataclass(frozen=True, slots=True)
@@ -236,7 +200,6 @@ def make_attention_fixture(
 
 def make_prepared_attention_fixture(
     dev: torch.device,
-    target: AcceleratorTarget,
     spec: AttentionWorkloadSpec,
     *,
     base_backend: SparsePiperBackend,
@@ -244,7 +207,7 @@ def make_prepared_attention_fixture(
 ) -> PreparedAttentionFixture:
     """Pre-prepare quantized Q/K/V, routes, and optional coarse residual once outside timing."""
     raw_fix = make_attention_fixture(dev, spec, seed=seed)
-    attn_inputs = spec.attention_inputs(target, base_backend)
+    attn_inputs = spec.attention_inputs()
     query_blocks = (spec.seq + _BLOCK_ROWS - 1) // _BLOCK_ROWS
     query_bhsd = raw_fix.query.transpose(1, 2)
     key_bhsd = raw_fix.key.transpose(1, 2)
@@ -258,25 +221,20 @@ def make_prepared_attention_fixture(
         combined_value=value_bhsd,
         emit_summaries=False,
     )
-    if attn_inputs.skip_dense_routing:
-        routes_tensor = torch.empty((spec.batch, query_blocks, 0), device=dev, dtype=torch.uint16)
-    else:
-        routes_tensor = packed_routes_from_sequences(
-            query_bhsd,
-            key_bhsd[:, :, : raw_fix.sparse_key_blocks * _BLOCK_ROWS],
-            raw_fix.layout,
-            spec.routing_mode,
-            None,
-            skip_dense_routing=False,
-            validate=False,
-            backend=base_backend,
-        ).indices
+    routes_tensor = packed_routes_from_sequences(
+        query_bhsd,
+        key_bhsd[:, :, : raw_fix.sparse_key_blocks * _BLOCK_ROWS],
+        raw_fix.layout,
+        spec.routing_mode,
+        None,
+        validate=False,
+        backend=base_backend,
+    ).indices
 
-    bound = operands.with_routes(
+    prepared = operands.with_routes(
         routes_tensor,
         raw_fix.layout.head_keep_blocks,
         raw_fix.layout.route_head_offsets,
-        bind=lambda ctx: base_backend.bind_context(ctx, target=target),
     )
 
     coarse_output: torch.Tensor | None = None
@@ -296,8 +254,8 @@ def make_prepared_attention_fixture(
 
     return PreparedAttentionFixture(
         spec=spec,
-        context=bound.context,
-        query=bound.query,
+        context=prepared.context,
+        query=prepared.query,
         output_bshd=torch.empty_like(raw_fix.query),
         coarse_output=coarse_output,
         coarse_gate=coarse_gate,
@@ -308,35 +266,21 @@ def make_prepared_attention_fixture(
     )
 
 
-def run_prepared_attention_fixture(
-    fix: PreparedAttentionFixture,
-    bound: BoundAttentionBackend,
-) -> torch.Tensor:
-    """Execute one bound sparse attention kernel launch into ``fix.output_bshd``."""
-    bound(
-        fix.query,
-        fix.output_bshd.transpose(1, 2),
-        coarse_output=fix.coarse_output,
-        coarse_gate=fix.coarse_gate,
-    )
-    return fix.output_bshd
-
-
 def launch_prepared_attention_fixture(
     fix: PreparedAttentionFixture,
     backend: SparsePiperBackend,
     target: AcceleratorTarget,
-    bound_cache: dict[tuple[int, int], BoundAttentionBackend] | None,
 ) -> torch.Tensor:
-    """Bind ``fix.context`` once per ``(fix, backend)`` and launch the attention kernel."""
-    if bound_cache is None or is_capturing():
-        return run_prepared_attention_fixture(fix, backend.bind_context(fix.context, target=target))
-    key = (id(fix), id(backend))
-    bound = bound_cache.get(key)
-    if bound is None:
-        bound = backend.bind_context(fix.context, target=target)
-        bound_cache[key] = bound
-    return run_prepared_attention_fixture(fix, bound)
+    """Launch the sparse attention kernel directly into ``fix.output_bshd``."""
+    backend.launch_attention(
+        fix.context,
+        fix.query,
+        fix.output_bshd.transpose(1, 2),
+        coarse_output=fix.coarse_output,
+        coarse_gate=fix.coarse_gate,
+        target=target,
+    )
+    return fix.output_bshd
 
 
 def run_attention_fixture(
@@ -445,14 +389,12 @@ def build_attention_harness[ShapeT, CfgT](
     seed_base: int = 200,
 ) -> StageHarness[ShapeT, CfgT]:
     """Build a Model C harness timing pre-prepared sparse attention kernel launches only."""
-    bound_cache: dict[tuple[int, int], BoundAttentionBackend] = {}
     raw_by_ptr: dict[int, AttentionFixture] = {}
 
     @cache
     def _fixture(spec: AttentionWorkloadSpec) -> PreparedAttentionFixture:
         return make_prepared_attention_fixture(
             dev,
-            target,
             spec,
             base_backend=base_backend,
             seed=seed_base + spec.seq + spec.head_dim + int(spec.keep_ratio * 1000),
@@ -461,11 +403,7 @@ def build_attention_harness[ShapeT, CfgT](
     def spills(shape: ShapeT, cfg: CfgT) -> int:
         be = make_be(cfg)
         probes: list[Callable[[], object]] = [
-            (
-                lambda _fix=fix, _be=be: launch_prepared_attention_fixture(
-                    _fix, _be, target, bound_cache=None
-                )
-            )
+            (lambda _fix=fix, _be=be: launch_prepared_attention_fixture(_fix, _be, target))
             for spec in workloads_for_shape(shape)
             for fix in (_fixture(spec),)
         ]
@@ -479,7 +417,7 @@ def build_attention_harness[ShapeT, CfgT](
                 raw_by_ptr[fix.output_bshd.data_ptr()] = fix.raw_fixture
 
             def _run(cfg: CfgT, _fix: PreparedAttentionFixture = fix) -> torch.Tensor:
-                return launch_prepared_attention_fixture(_fix, make_be(cfg), target, bound_cache)
+                return launch_prepared_attention_fixture(_fix, make_be(cfg), target)
 
             out.append(_run)
         return out
@@ -612,5 +550,4 @@ __all__ = [
     "register_minmax_score_stage",
     "run_attention_fixture",
     "run_minmax_score_fixture",
-    "run_prepared_attention_fixture",
 ]

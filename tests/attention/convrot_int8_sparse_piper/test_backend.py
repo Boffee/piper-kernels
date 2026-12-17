@@ -18,7 +18,6 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention import SparsePiperConfig
-from piper_kernels.attention._kernels.sparse_piper.layout import ValueFormat
 from piper_kernels.attention._projected.convrot._launch import resolve_row_block_launches
 from piper_kernels.attention._projected.convrot.int8_sparse_piper import (
     _launch as shared_launch,
@@ -87,7 +86,6 @@ def _call(
     routing=_MINMAX_ROUTING,
     *,
     bias=None,
-    value_format=ValueFormat.TRANSPOSED,
 ):
     head_dim = operands[4].shape[0]
     if operation == "query":
@@ -107,7 +105,6 @@ def _call(
         None,
         head_dim=head_dim,
         bias=bias,
-        value_format=int(value_format),
     )
 
 
@@ -186,7 +183,7 @@ def test_projection_facades_forward_shared_buffers_without_execution_plans(
         assert isinstance(call_operands, contracts.SparseQueryOperands)
         assert all(tensor.dtype is torch.float32 for tensor in result[1:])
         assert result[0].shape == (2, 3, 192, 128)
-        assert result[1].shape == (2, 3, 6)
+        assert result[1].shape == (2, 3, 192)
         assert result[2].shape == (2, 3, 3, 128)
         assert call_operands.chunk_start == 64
         assert call_operands.chunk_rows == 129
@@ -201,15 +198,16 @@ def test_projection_facades_forward_shared_buffers_without_execution_plans(
             torch.float32,
         ]
         assert result[0].shape == (2, 3, 256, 128)
+        assert result[1].shape == (2, 3, 256)
         assert result[2].shape == (2, 3, 4, 2, 128)
         assert result[3].shape == (2, 3, 4, 2)
         assert result[4].shape == (2, 3, 4, 128)
         assert result[5].shape == (2, 3, 0 if routing == _MEAN_ROUTING else 4, 128)
     else:
         assert isinstance(call_operands, contracts.SparseValueOperands)
-        assert call_operands.value_format is ValueFormat.TRANSPOSED
         assert [tensor.dtype for tensor in result] == [torch.int8, torch.float32, torch.bfloat16]
-        assert result[0].shape == (2, 3, 128, 256)
+        assert result[0].shape == (2, 3, 4, 128, 64)
+        assert result[1].shape == (2, 3, 256)
         assert result[2].shape == (2, 3, 4, 128)
 
 
@@ -468,7 +466,6 @@ def _call_impl(
     routing=_MINMAX_ROUTING,
     *,
     bias=None,
-    value_format=ValueFormat.TRANSPOSED,
 ):
     head_dim = operands[4].shape[0]
     if operation == "query":
@@ -490,7 +487,6 @@ def _call_impl(
         weight,
         weight_scale,
         None,
-        value_format=int(value_format),
         head_dim=head_dim,
         bias=bias,
     )
@@ -527,14 +523,7 @@ def _capture_projection(
             input_features=input_features,
         )
         bias = operands[3].new_empty((heads * head_dim,)) if with_bias else None
-        _call_impl(
-            operation,
-            operands,
-            bias=bias,
-            value_format=(
-                ValueFormat.AMD_WMMA if backend_kind == "hip" else ValueFormat.TRANSPOSED
-            ),
-        )
+        _call_impl(operation, operands, bias=bias)
     guard.assert_called_once_with(torch.device("cuda:1"))
     for call in kernel.__getitem__.return_value.call_args_list:
         assert call.kwargs["bias_ptr"] is bias
@@ -597,7 +586,6 @@ def test_amd_policy_and_gluon_eligibility_contracts():
         heads,
         rotary_dim=0,
         operands_aligned=True,
-        value_format=ValueFormat.AMD_WMMA,
     ):
         return backend.plan_projection(
             rdna4,
@@ -608,16 +596,13 @@ def test_amd_policy_and_gluon_eligibility_contracts():
                 heads=heads,
                 rotary_dim=rotary_dim,
                 operands_aligned=operands_aligned,
-                value_format=value_format,
             ),
         ).uses_gluon
 
     assert _uses_gluon("query", head_dim=64, input_features=192, heads=2, rotary_dim=48)
     assert _uses_gluon("key", head_dim=128, input_features=256, heads=1, rotary_dim=96)
-    assert _uses_gluon(
-        "value", head_dim=64, input_features=64, heads=2, value_format=ValueFormat.AMD_WMMA
-    )
-    # Unsupported shapes, counts, rotary widths, alignment, or value layout fall back to Triton.
+    assert _uses_gluon("value", head_dim=64, input_features=64, heads=2)
+    # Unsupported shapes, counts, rotary widths, or alignment fall back to Triton.
     assert not _uses_gluon("query", head_dim=64, input_features=192, heads=3)
     assert not _uses_gluon("query", head_dim=64, input_features=272, heads=4)
     assert not _uses_gluon("key", head_dim=64, input_features=32, heads=2)
@@ -625,9 +610,6 @@ def test_amd_policy_and_gluon_eligibility_contracts():
     assert not _uses_gluon("key", head_dim=128, input_features=256, heads=3, rotary_dim=48)
     with pytest.raises(ValueError, match="No matching AMD sparse projection rule"):
         _uses_gluon("query", head_dim=32, input_features=256, heads=4)
-    assert not _uses_gluon(
-        "value", head_dim=128, input_features=256, heads=4, value_format=ValueFormat.TRANSPOSED
-    )
     assert not _uses_gluon(
         "query", head_dim=128, input_features=256, heads=4, operands_aligned=False
     )
@@ -697,7 +679,6 @@ def test_amd_policy_and_gluon_eligibility_contracts():
                 w_d128,
                 operation="value",
                 head_dim=128,
-                value_format=ValueFormat.AMD_WMMA,
                 target=rdna4,
             )
             == 128
@@ -705,17 +686,6 @@ def test_amd_policy_and_gluon_eligibility_contracts():
         assert (
             backend.partial_row_block_size(
                 q_in, w_d64_odd, operation="key", head_dim=64, target=rdna4
-            )
-            == 128
-        )
-        assert (
-            backend.partial_row_block_size(
-                q_in,
-                w_d128,
-                operation="value",
-                head_dim=128,
-                value_format=ValueFormat.TRANSPOSED,
-                target=rdna4,
             )
             == 128
         )
@@ -808,7 +778,7 @@ def test_reference_projections_run_on_cpu_with_expected_shapes(head_dim, routing
         bias=bias,
     )
     assert q_out[0].shape == (batch, heads, 128, head_dim)
-    assert q_out[1].shape == (batch, heads, 4)
+    assert q_out[1].shape == (batch, heads, 128)
     assert q_out[2].shape == (batch, heads, 2, head_dim)
     assert all(torch.isfinite(t.float()).all() for t in q_out)
 
@@ -826,15 +796,16 @@ def test_reference_projections_run_on_cpu_with_expected_shapes(head_dim, routing
         bias=bias,
     )
     assert k_out[0].shape == (batch, heads, 128, head_dim)
+    assert k_out[1].shape == (batch, heads, 128)
     assert k_out[5].shape == (batch, heads, 0 if routing_mode == _MEAN_ROUTING else 2, head_dim)
     assert all(torch.isfinite(t.float()).all() for t in k_out if t.numel() > 0)
 
-    for value_format in ValueFormat:
+    for packed_amd in (False, True):
         v_out = reference.reference_project_value(
-            x, xs, w, ws, head_dim=head_dim, bias=bias, value_format=value_format
+            x, xs, w, ws, head_dim=head_dim, bias=bias, packed_amd=packed_amd
         )
-        assert v_out[0].shape == value_format.shape(batch, heads, 128, head_dim)
-        assert v_out[1].shape == (batch, heads, 2, 1)
+        assert v_out[0].shape == (batch, heads, 2, head_dim, 64)
+        assert v_out[1].shape == (batch, heads, 128)
         assert v_out[2].shape == (batch, heads, 2, head_dim)
         assert all(torch.isfinite(t.float()).all() for t in v_out)
 
