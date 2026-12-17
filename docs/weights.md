@@ -203,11 +203,12 @@ bitstream storage layouts are supported with no extra metadata keys:
   `data_ptr`). Tightly packed resident mixed-rate pools (`slot_offsets = cumsum(expert_bytes)`),
   1-DMA fixed-stride swap slabs (`bitstreams = slab.reshape(-1)`), and paged size-class byte arenas
   with live mutable `slot_offsets` all wrap zero-copy through `from_storage(...)`.
-- **Uniform storage (`row_offsets` and `slot_offsets` omitted):** `bitstreams` is a 3-D `uint8`
+- **Uniform storage (`row_offsets=None`, `slot_offsets=None`):** `bitstreams` is a 3-D `uint8`
   tensor `[num_slots, out, row_bytes]` (contiguous or slot-contiguous outer-strided 1-DMA slab view
   with 8-byte-aligned `stride(0)` for `block_size == 256` and 4-byte-aligned otherwise). The
   constant per-block byte width `row_bytes / (in / block_size)` is validated in O(1) via
-  `TrellisLayout.from_storage`, and runtime `row_offsets` and `slot_offsets` are derived on wrap.
+  `TrellisLayout.from_storage`, and both `row_offsets` and `slot_offsets` stay `None` natively in
+  storage and MoE kernels (zero synthesized offset allocations and no 2 GiB `int32` table cap).
 
 Caller preconditions (not checked via host readbacks when wrapping or dispatching; validate
 untrusted checkpoints once on CPU with `weight.validate_cpu_slots(...)`): all 256 `block_scales`
@@ -219,7 +220,7 @@ slot_offsets[s]`, and `slot_offsets` must be non-negative, 8-byte aligned for `b
 (`slot_offsets[s] % 8 == 0`) or 4-byte aligned for smaller block sizes (`slot_offsets[s] % 4 == 0`),
 and within `bitstreams.numel()`. At runtime on NVIDIA (`sm80`/`sm86`/`sm89`/`sm120`/`sm121`) and AMD RDNA4
 (`gfx1200`/`gfx1201`), all batch sizes match `ConvRotInt8` W8A8 semantics (decoding directly from
-packed 1-D `slot_offsets` slabs via fused Gluon W8A8 GEMV for decode/batched and Gluon SMEM/LDS
+packed 1-D variable-row slabs or native 3-D uniform slabs via fused Gluon W8A8 GEMV for decode/batched and Gluon SMEM/LDS
 MMA/WMMA for prefill, falling back to a bounded INT8 scratch workspace for ineligible shapes;
 `prepare_input` always emits direct INT8 `(int8, float32)` snapshots matching dynamic
 `ConvRotInt8`). Execution on CPU or unsupported GPUs raises `ValueError` (host slabs can still be
@@ -435,18 +436,22 @@ execution raises `ValueError`, while CPU storage, sharding, `dequantize()`, and 
 `F.embedding` remain supported; in-place weight updates are unsupported on
 `ConvRotTrellisTensor`).
 
-A checkpoint stores `(bitstreams, block_scales, scale, block_size, group_size)` in either:
+A `ConvRotTrellisTensor` stores `(bitstreams, block_scales, scale, block_size, group_size)` in
+either self-describing layout:
 
-- **Uniform storage (`row_offsets` omitted):** `bitstreams` is 2-D `uint8 [out, row_bytes]` (or
-  3-D `uint8 [num_slots, out, row_bytes]`) with constant per-block byte width
-  `row_bytes / (in / block_size)` validated in O(1) via `TrellisLayout.from_storage`, with
-  `row_offsets` (and 3-D `slot_offsets`) synthesized on read and zero CPU offset reads required for
-  `validate_cpu_slots({})`, `row_slice_plan`, or `col_slice_plan`. Scalar `code_bits` in
-  `ConvRotTrellisTensor.from_hp` exports uniform storage automatically via `as_storage()`.
+- **Uniform storage (`row_offsets=None`, 3-D `slot_offsets=None`):** `bitstreams` is 2-D
+  `uint8 [out, row_bytes]` or 3-D `uint8 [num_slots, out, row_bytes]` (contiguous or outer-strided
+  1-DMA slab view) with constant per-block byte width `row_bytes / (in / block_size)` validated in
+  O(1) via `TrellisLayout.from_storage`. `row_offsets` and 3-D `slot_offsets` stay `None` natively
+  across storage, CPU/GPU `F.embedding`, `dequantize`, `transcode_into`, 2-D linear/multi-projection,
+  and 3-D MoE kernels, with 64-bit addressing unblocking >2 GiB and >8.58 GiB uniform tables and
+  zero CPU offset reads required for `validate_cpu_slots({})`, `row_slice_plan`, or
+  `col_slice_plan`. Scalar `code_bits` in `ConvRotTrellisTensor.from_hp` produces uniform storage
+  natively.
 - **Variable-row storage (`row_offsets` present):** `bitstreams` is 1-D row-concatenated
   `uint8 [total_bytes]` with 4-byte-aligned length, `storage_offset`, and `data_ptr`, paired
   with `row_offsets` (`int32 [out + 1]` or `[num_slots, out + 1]`) and 3-D `slot_offsets`. Per-row
-  tensor `code_bits` in `from_hp` exports variable-row storage.
+  tensor `code_bits` in `from_hp` produces variable-row storage.
 `ConvRotTrellisTensor.from_hp` separates its three format axes orthogonally:
 
 - `group_size`: ConvRot block-Hadamard rotation width (`16`, `64`, or `256`).
@@ -621,15 +626,18 @@ experts_with_shared = torch.cat([routed_3d, shared_2d.unsqueeze(0)], dim=0)
 ```
 
 - `torch.cat` and `torch.stack` return an owning contiguous copy (including for single-element
-  lists) with exact quantized parity; `ConvRotTrellisTensor` trims any trailing slack bytes and
-  outer-stride slab padding from each input's `bitstreams`, rebases `row_offsets` from `0`,
-  coalesces contiguous per-slot spans while enforcing 8-byte `slot_offsets` alignment for
-  `block_size == 256`, and natively auto-aligns mixed uniform + variable-row (or mixed-bpw
-  uniform) inputs into one variable-row output.
-- `weight.unsqueeze(0)` shares payload storage zero-copy (`ConvRotTrellisTensor` rebases 2-D
-  variable-row `row_offsets` to start at `0` on-device with zero host sync and synthesizes
-  `slot_offsets = [0]`). 2-D → 3-D promotion (`unsqueeze(0)`, `torch.stack`, `stack_plan`) rejects
-  `act_per_tensor_scale` since 3-D weights use dynamic per-row activation scaling only.
+  lists) with exact quantized parity. On `ConvRotTrellisTensor`, homogeneous uniform inputs sharing
+  the same `bytes_per_block` preserve native 2-D/3-D uniform storage (`row_offsets=None`,
+  `slot_offsets=None`) with no 2 GiB `int32` cap; variable-row inputs and mixed uniform +
+  variable-row (or mixed-bpw uniform) inputs trim trailing slack bytes and outer-stride slab
+  padding, rebase `row_offsets` from `0`, and coalesce contiguous per-slot spans while enforcing
+  8-byte `slot_offsets` alignment for `block_size == 256`.
+- `weight.unsqueeze(0)` shares payload storage zero-copy: uniform 2-D `ConvRotTrellisTensor`
+  unsqueezes to native 3-D uniform storage (`row_offsets=None`, `slot_offsets=None`), while
+  variable-row 2-D rebases `row_offsets` to start at `0` on-device with zero host sync and
+  synthesizes `slot_offsets = [0]`. 2-D → 3-D promotion (`unsqueeze(0)`, `torch.stack`,
+  `stack_plan`) rejects `act_per_tensor_scale` since 3-D weights use dynamic per-row activation
+  scaling only.
 - All `cat` / `stack` inputs must share concrete subclass, `ndim`, `device`, logical `dtype`,
   non-`dim=0` shape, quantization metadata (`group_size`, and Trellis `block_size`), and (for 2-D
   `cat`) optional `act_per_tensor_scale` presence and storage (matching `linear_projections`).

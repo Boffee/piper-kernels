@@ -22,6 +22,7 @@ from piper_kernels.ops._linear.validation import (
     group_multi_projection_chunks,
 )
 from piper_kernels.weights.trellis._decode.dispatch import decode_variable_rows_int8_out
+from piper_kernels.weights.trellis._layout import uniform_bpb
 
 from .contracts import (
     MAX_MULTI_GEMV_PROJS,
@@ -85,31 +86,45 @@ def _is_valid_w8a8_proj(
     bitstreams: torch.Tensor,
     block_scales: torch.Tensor,
     scale: torch.Tensor,
-    row_offsets: torch.Tensor,
+    row_offsets: torch.Tensor | None,
     bias: torch.Tensor | None,
     *,
     in_features: int,
     block_size: int,
 ) -> bool:
     n = block_scales.shape[0]
-    return (
+    blocks_per_row = block_scales.shape[1]
+    if not (
         n > 0
         and bitstreams.dtype is torch.uint8
-        and bitstreams.ndim == 1
-        and bitstreams.numel() % 4 == 0
         and bitstreams.is_contiguous()
+        and bitstreams.numel() % 4 == 0
         and block_scales.dtype is torch.uint8
         and block_scales.ndim == 2
-        and block_scales.shape[1] * block_size == in_features
+        and blocks_per_row * block_size == in_features
         and block_scales.is_contiguous()
         and scale.dtype is torch.float32
         and scale.numel() == n
         and scale.is_contiguous()
+        and (bias is None or (bias.ndim == 1 and bias.shape[0] == n and bias.is_contiguous()))
+    ):
+        return False
+    if row_offsets is None:
+        if (
+            bitstreams.ndim != 2
+            or bitstreams.shape[0] != n
+            or blocks_per_row <= 0
+            or bitstreams.shape[1] % blocks_per_row != 0
+        ):
+            return False
+        uniform_bpb = bitstreams.shape[1] // blocks_per_row
+        return uniform_bpb > 0 and uniform_bpb % 4 == 0
+    return (
+        bitstreams.ndim == 1
         and row_offsets.dtype is torch.int32
         and row_offsets.ndim == 1
         and row_offsets.shape[0] == n + 1
         and row_offsets.is_contiguous()
-        and (bias is None or (bias.ndim == 1 and bias.shape[0] == n and bias.is_contiguous()))
     )
 
 
@@ -121,6 +136,7 @@ def _single_plan_inputs(
     bias: torch.Tensor | None,
     *,
     block_size: int,
+    has_row_offsets: bool,
     group_size: int = 0,
     x_ptr_align: int = 16,
 ) -> LinearPlanInputs:
@@ -142,6 +158,7 @@ def _single_plan_inputs(
         bs_len_align=align16(stream_bytes),
         bscale_ptr_align=_tensor_ptr_align16(block_scales),
         has_bias=bias is not None,
+        has_row_offsets=has_row_offsets,
     )
 
 
@@ -151,7 +168,7 @@ def _linear_w8a8_prepared(  # noqa: PLR0913 - mirrors custom-op tensor signature
     bitstreams: torch.Tensor,
     block_scales: torch.Tensor,
     scale: torch.Tensor,
-    row_offsets: torch.Tensor,
+    row_offsets: torch.Tensor | None,
     bias: torch.Tensor | None,
     block_size: int,
     logical_dtype: torch.dtype,
@@ -190,6 +207,7 @@ def _linear_w8a8_prepared(  # noqa: PLR0913 - mirrors custom-op tensor signature
                 block_scales,
                 bias,
                 block_size=block_size,
+                has_row_offsets=row_offsets is not None,
                 x_ptr_align=_tensor_ptr_align16(q_2d),
             )
         )
@@ -254,7 +272,7 @@ def linear_prepared(  # noqa: PLR0913 - mirrors custom-op tensor signature
     bitstreams: torch.Tensor,
     block_scales: torch.Tensor,
     scale: torch.Tensor,
-    row_offsets: torch.Tensor,
+    row_offsets: torch.Tensor | None,
     bias: torch.Tensor | None,
     block_size: int,
     logical_dtype: torch.dtype,
@@ -285,7 +303,7 @@ def _try_fused_unprepared_w8a8(
     bitstreams: torch.Tensor,
     block_scales: torch.Tensor,
     scale: torch.Tensor,
-    row_offsets: torch.Tensor,
+    row_offsets: torch.Tensor | None,
     bias: torch.Tensor | None,
     *,
     block_size: int,
@@ -311,6 +329,7 @@ def _try_fused_unprepared_w8a8(
             block_scales,
             bias,
             block_size=block_size,
+            has_row_offsets=row_offsets is not None,
             group_size=group_size,
         )
     )
@@ -334,7 +353,7 @@ def _linear_w8a8(
     bitstreams: torch.Tensor,
     block_scales: torch.Tensor,
     scale: torch.Tensor,
-    row_offsets: torch.Tensor,
+    row_offsets: torch.Tensor | None,
     bias: torch.Tensor | None,
     block_size: int,
     group_size: int,
@@ -389,7 +408,7 @@ def linear(
     bitstreams: torch.Tensor,
     block_scales: torch.Tensor,
     scale: torch.Tensor,
-    row_offsets: torch.Tensor,
+    row_offsets: torch.Tensor | None,
     bias: torch.Tensor | None,
     block_size: int,
     group_size: int,
@@ -416,7 +435,7 @@ def _prepare_multi_gemv_slots(
     bitstreams: Sequence[torch.Tensor],
     block_scales: Sequence[torch.Tensor],
     scales: Sequence[torch.Tensor],
-    row_offsets: Sequence[torch.Tensor],
+    row_offsets: Sequence[torch.Tensor | None],
     biases: Sequence[torch.Tensor | None],
     outputs: Sequence[torch.Tensor],
     *,
@@ -438,10 +457,13 @@ def _prepare_multi_gemv_slots(
     bias_dtype: torch.dtype | None = None
     dummy_bias: torch.Tensor | None = None
     bias_mask = 0
+    has_row_offsets = row_offsets[0] is not None
+    uniform_bpbs: list[int] = []
     for idx in range(num_projs):
-        b = biases[idx]
+        b, ro, out = biases[idx], row_offsets[idx], outputs[idx]
+        if (ro is not None) != has_row_offsets:
+            return None
         n = block_scales[idx].shape[0]
-        out = outputs[idx]
         if (
             out.dtype is not logical_dtype
             or out.ndim != 2
@@ -451,7 +473,7 @@ def _prepare_multi_gemv_slots(
                 bitstreams[idx],
                 block_scales[idx],
                 scales[idx],
-                row_offsets[idx],
+                ro,
                 b,
                 in_features=in_features,
                 block_size=block_size,
@@ -460,23 +482,20 @@ def _prepare_multi_gemv_slots(
             return None
         if b is not None:
             if bias_dtype is None:
-                bias_dtype = b.dtype
-                dummy_bias = b
+                bias_dtype, dummy_bias = b.dtype, b
             elif b.dtype is not bias_dtype:
                 return None
             bias_mask |= 1 << idx
+        uniform_bpbs.append(uniform_bpb(bitstreams[idx], block_scales[idx], ro))
         total_n += n
         total_stream_bytes += bitstreams[idx].numel()
 
     fallback_bias = dummy_bias if dummy_bias is not None else outputs[0]
     pad_bs = [t.view(-1) for t in bitstreams]
-    pad_bsc = list(block_scales)
-    pad_rsc = [t.reshape(-1) for t in scales]
-    pad_roff = list(row_offsets)
-    pad_bias = [b if b is not None else fallback_bias for b in biases]
-    pad_out = list(outputs)
-    ns = [t.shape[0] for t in block_scales]
-    bs_bytes = [t.numel() for t in bitstreams]
+    pad_bsc, pad_rsc = list(block_scales), [t.reshape(-1) for t in scales]
+    pad_roff: list[torch.Tensor | None] = list(row_offsets)
+    pad_bias, pad_out = [b if b is not None else fallback_bias for b in biases], list(outputs)
+    ns, bs_bytes = [t.shape[0] for t in block_scales], [t.numel() for t in bitstreams]
     while len(pad_bs) < MAX_MULTI_GEMV_PROJS:
         pad_bs.append(pad_bs[-1])
         pad_bsc.append(pad_bsc[-1])
@@ -486,6 +505,7 @@ def _prepare_multi_gemv_slots(
         pad_out.append(pad_out[-1])
         ns.append(0)
         bs_bytes.append(bs_bytes[-1])
+        uniform_bpbs.append(0)
 
     return TrellisMultiGemvOperands(
         num_projs=num_projs,
@@ -496,6 +516,7 @@ def _prepare_multi_gemv_slots(
         total_n=total_n,
         total_stream_bytes=total_stream_bytes,
         bias_mask=bias_mask,
+        has_row_offsets=has_row_offsets,
         bitstreams=tuple(pad_bs),
         block_scales=tuple(pad_bsc),
         scales=tuple(pad_rsc),
@@ -504,6 +525,7 @@ def _prepare_multi_gemv_slots(
         outputs=tuple(pad_out),
         ns=tuple(ns),
         bs_bytes=tuple(bs_bytes),
+        uniform_bpbs=tuple(uniform_bpbs),
     )
 
 
@@ -513,7 +535,7 @@ def _try_launch_fused_multi_w8a8(
     bitstreams: Sequence[torch.Tensor],
     block_scales: Sequence[torch.Tensor],
     scales: Sequence[torch.Tensor],
-    row_offsets: Sequence[torch.Tensor],
+    row_offsets: Sequence[torch.Tensor | None],
     biases: Sequence[torch.Tensor | None],
     outputs: Sequence[torch.Tensor],
     *,
@@ -558,6 +580,7 @@ def _try_launch_fused_multi_w8a8(
             bscale_ptr_align=min(_tensor_ptr_align16(t) for t in active_bsc),
             has_bias=slots.bias_mask != 0,
             bias_mask=slots.bias_mask,
+            has_row_offsets=slots.has_row_offsets,
         )
     )
     if plan is None:
@@ -566,13 +589,32 @@ def _try_launch_fused_multi_w8a8(
     return True
 
 
+def _iter_multi_chunks(
+    block_scales: Sequence[torch.Tensor],
+    row_offsets: Sequence[torch.Tensor | None],
+    biases: Sequence[torch.Tensor | None],
+) -> list[list[int]]:
+    chunks: list[list[int]] = []
+    for is_uniform in (True, False):
+        bucket = [i for i, ro in enumerate(row_offsets) if (ro is None) is is_uniform]
+        if not bucket:
+            continue
+        for sub in group_multi_projection_chunks(
+            [block_scales[i] for i in bucket],
+            [biases[i] for i in bucket],
+            max_projs=MAX_MULTI_GEMV_PROJS,
+        ):
+            chunks.append([bucket[j] for j in sub])
+    return chunks
+
+
 def linear_prepared_multi(
     input_qdata: torch.Tensor,
     input_scale: torch.Tensor,
     bitstreams: Sequence[torch.Tensor],
     block_scales: Sequence[torch.Tensor],
     scales: Sequence[torch.Tensor],
-    row_offsets: Sequence[torch.Tensor],
+    row_offsets: Sequence[torch.Tensor | None],
     biases: Sequence[torch.Tensor | None],
     block_size: int,
     logical_dtype: torch.dtype,
@@ -599,9 +641,7 @@ def linear_prepared_multi(
     q_2d = input_qdata.reshape(rows, in_features).contiguous()
     s_1d = input_scale.reshape(rows).contiguous()
 
-    for chunk in group_multi_projection_chunks(
-        block_scales, biases, max_projs=MAX_MULTI_GEMV_PROJS
-    ):
+    for chunk in _iter_multi_chunks(block_scales, row_offsets, biases):
         launched = False
         if len(chunk) >= 2 and in_features > 0:
             chunk_outs = [

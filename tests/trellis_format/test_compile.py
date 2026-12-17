@@ -14,7 +14,52 @@ from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
 from triton.experimental.gluon._runtime import GluonASTSource
 
-from piper_kernels.weights.trellis._decode.kernels import trellis_decode_int8_kernel
+from piper_kernels.weights.trellis._decode.kernels import (
+    trellis_decode_int8_kernel,
+    trellis_decode_slots_int8_kernel,
+)
+
+_ROW_OFFSET_MODES = (
+    pytest.param(True, id="variable"),
+    pytest.param(False, id="uniform"),
+)
+_DECODE_TARGETS = (
+    *[cuda_target(architecture) for architecture in (80, 120)],
+    pytest.param(hip_target("gfx1201"), marks=REQUIRES_LINUX_HIP),
+)
+
+
+def _decode_compile_args(
+    target: GPUTarget,
+    *,
+    tile_steps: int,
+    q_u32_aligned: bool,
+    has_row_offsets: bool,
+) -> tuple[dict[str, str], dict[str, object], bool]:
+    is_rdna4 = target.backend == "hip" and target.arch in ("gfx1200", "gfx1201")
+    signature: dict[str, str] = {
+        "bitstreams": "*u8",
+        "block_scales": "*u8",
+        "qdata": "*i8",
+        "num_blocks": "i32",
+        "blocks_per_row": "i32",
+        "bitstreams_bytes": "i64",
+        "row_start": "i64",
+        "uniform_bpb": "i32",
+    }
+    constexprs: dict[str, object] = {
+        "tile_steps": tile_steps,
+        "tile_blocks": 4,
+        "use_dp4a": target.backend == "cuda",
+        "q_u32_aligned": q_u32_aligned,
+        "use_rdna4_dot4": is_rdna4,
+        "has_row_offsets": has_row_offsets,
+    }
+    if has_row_offsets:
+        signature["row_offsets"] = "*i32"
+    else:
+        constexprs["row_offsets"] = None
+    return signature, constexprs, is_rdna4
 
 
 def _assert_decode_compiles_zero_spills(
@@ -23,39 +68,26 @@ def _assert_decode_compiles_zero_spills(
     tile_steps: int,
     q_u32_aligned: bool,
     has_row_indices: bool = False,
+    has_row_offsets: bool = True,
 ) -> None:
-    signature = {
-        "bitstreams": "*u8",
-        "block_scales": "*u8",
-        "qdata": "*i8",
-        "row_offsets": "*i32",
-        "num_blocks": "i32",
-        "blocks_per_row": "i32",
-        "bitstreams_bytes": "i64",
-        "row_start": "i32",
-    }
-    is_rdna4 = target.backend == "hip" and target.arch in ("gfx1200", "gfx1201")
-    use_rdna4_dot4 = is_rdna4
-    num_warps = 1 if is_rdna4 else 2
-    constexprs: dict[str, object] = {
-        "tile_steps": tile_steps,
-        "tile_blocks": 4,
-        "use_dp4a": target.backend == "cuda",
-        "q_u32_aligned": q_u32_aligned,
-        "use_rdna4_dot4": use_rdna4_dot4,
-        "has_row_indices": has_row_indices,
-    }
+    signature, constexprs, is_rdna4 = _decode_compile_args(
+        target,
+        tile_steps=tile_steps,
+        q_u32_aligned=q_u32_aligned,
+        has_row_offsets=has_row_offsets,
+    )
+    constexprs["has_row_indices"] = has_row_indices
     if has_row_indices:
         signature["row_indices"] = "*i64"
     else:
         constexprs["row_indices"] = None
     source = ASTSource(trellis_decode_int8_kernel, signature, constexprs=constexprs)
-    compiled = compile_and_assert_zero_spills(source, target, {"num_warps": num_warps})
+    compiled = compile_and_assert_zero_spills(source, target, {"num_warps": 1 if is_rdna4 else 2})
     if target.backend == "hip":
         amdgcn = compiled.asm["amdgcn"]
-        assert ("v_dot4_i32_i8" in amdgcn) is use_rdna4_dot4
+        assert ("v_dot4_i32_i8" in amdgcn) is is_rdna4
         assert "v_mul_u32_u24" in amdgcn
-        if use_rdna4_dot4:
+        if is_rdna4:
             assert "v_alignbit_b32" in amdgcn
             assert "v_bfe_u32" in amdgcn
             assert "v_perm_b32" in amdgcn
@@ -69,6 +101,7 @@ def _assert_decode_compiles_zero_spills(
     assert "bfe.u32" in ptx
 
 
+@pytest.mark.parametrize("has_row_offsets", _ROW_OFFSET_MODES)
 @pytest.mark.parametrize(
     "has_row_indices",
     [
@@ -76,24 +109,45 @@ def _assert_decode_compiles_zero_spills(
         pytest.param(True, id="row-indices"),
     ],
 )
-@pytest.mark.parametrize(
-    "target",
-    [
-        *[cuda_target(architecture) for architecture in (80, 120)],
-        pytest.param(hip_target("gfx1201"), marks=REQUIRES_LINUX_HIP),
-    ],
-    ids=lambda target: f"{target.backend}-{target.arch}",
-)
+@pytest.mark.parametrize("target", _DECODE_TARGETS, ids=lambda t: f"{t.backend}-{t.arch}")
 def test_decode_kernel_compiles(
     target: GPUTarget,
     has_row_indices: bool,
+    has_row_offsets: bool,
 ) -> None:
     _assert_decode_compiles_zero_spills(
         target,
         tile_steps=256,
         q_u32_aligned=True,
         has_row_indices=has_row_indices,
+        has_row_offsets=has_row_offsets,
     )
+
+
+@pytest.mark.parametrize("has_row_offsets", _ROW_OFFSET_MODES)
+@pytest.mark.parametrize("target", _DECODE_TARGETS, ids=lambda t: f"{t.backend}-{t.arch}")
+def test_decode_slots_kernel_compiles_zero_spills(
+    target: GPUTarget,
+    has_row_offsets: bool,
+) -> None:
+    signature, constexprs, is_rdna4 = _decode_compile_args(
+        target, tile_steps=256, q_u32_aligned=True, has_row_offsets=has_row_offsets
+    )
+    signature.update(
+        {
+            "active_counts_ptr": "*i32",
+            "rows_per_slot": "i32",
+            "row_offsets_stride": "i64",
+            "slot_byte_stride": "i64",
+        }
+    )
+    constexprs["filter_active"] = True
+    if has_row_offsets:
+        signature["slot_offsets_ptr"] = "*i64"
+    else:
+        constexprs["slot_offsets_ptr"] = None
+    source = ASTSource(trellis_decode_slots_int8_kernel, signature, constexprs=constexprs)
+    compile_and_assert_zero_spills(source, target, {"num_warps": 1 if is_rdna4 else 2})
 
 
 @pytest.mark.parametrize(

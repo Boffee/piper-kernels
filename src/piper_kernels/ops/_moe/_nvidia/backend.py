@@ -568,7 +568,13 @@ class NvidiaMoEBackend:
         )
         return tuple(
             MoECompileCandidate(
-                name, partial(compile_trellis_gluon, spec=spec, gather_free=gather_free)
+                name,
+                partial(
+                    compile_trellis_gluon,
+                    spec=spec,
+                    gather_free=gather_free,
+                    has_row_offsets=inp.has_row_offsets,
+                ),
             )
             for name, spec, gather_free in (
                 ("trellis_gluon_w8a8_up", up_spec, True),

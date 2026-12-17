@@ -23,6 +23,7 @@ from piper_kernels.weights.trellis._amd.b64 import (
     decode_lds_half,
     load_b64_evict,
     load_bscales_u32_4,
+    load_row_base_off,
     load_row_meta_2d,
 )
 from piper_kernels.weights.trellis._amd.gemv_int8 import gluon_step_bits_v2_2
@@ -237,7 +238,7 @@ def _rotquant_pass(
     return _pack8_i8_to_u64(a0, a1, a2, a3, a4, a5, a6, a7, xs_2d), (xs0, xs1, xs2, xs3)
 
 
-@gluon.jit(do_not_specialize=["rows", "out_features", "rows_per_warp"])
+@gluon.jit(do_not_specialize=["rows", "out_features", "rows_per_warp", "uniform_bpb"])
 def trellis_fused_rotquant_gemv_amd_kernel(
     x_ptr,
     bs_u8_ptr,
@@ -249,10 +250,12 @@ def trellis_fused_rotquant_gemv_amd_kernel(
     rows,
     out_features,
     rows_per_warp,
+    uniform_bpb,
     in_features: gl.constexpr,
     block_m: gl.constexpr,
     nw: gl.constexpr,
     has_bias: gl.constexpr,
+    has_row_offsets: gl.constexpr = True,
 ):
     """Single-launch RDNA4 fused ConvRot H4(256) + INT8 quant + Trellis v4 GEMV."""
     pid_g = gl.program_id(0)
@@ -269,13 +272,22 @@ def trellis_fused_rotquant_gemv_amd_kernel(
     _, t_2d, w_ids, w_2d, z_i32, z_i64, z_u8, z_u64 = gluon_wave32_basis(nw)
     bs_u32_ptr = bs_u8_ptr.to(gl.pointer_type(gl.uint32))
     bscale_u32_ptr = bscale_u8_ptr.to(gl.pointer_type(gl.uint32))
-    base_off = gl.load(row_offsets_ptr).to(gl.int64)
+    base_off = load_row_base_off(row_offsets_ptr, has_row_offsets)
     n_u32_sc: gl.constexpr = num_groups // 4
 
     # Kick off row 0 cold-DRAM weight & block-scale loads before Phase 1 so memory
     # latency overlaps with in-register ConvRot H4(256) and quantization.
     _, n0_safe, _, _, r0_wpb64_2d, _, r0_base = load_row_meta_2d(
-        row_offsets_ptr, base_off, cta_row0 + w_ids, out_features, t_2d, z_i32, z_i64, num_groups
+        row_offsets_ptr,
+        base_off,
+        cta_row0 + w_ids,
+        out_features,
+        t_2d,
+        z_i32,
+        z_i64,
+        num_groups,
+        uniform_bpb=uniform_bpb,
+        has_row_offsets=has_row_offsets,
     )
     r0_bs0, r0_bs1, r0_bs2, r0_bs3 = load_bscales_u32_4(
         bscale_u32_ptr, n0_safe * n_u32_sc, n_u32_sc
@@ -326,6 +338,8 @@ def trellis_fused_rotquant_gemv_amd_kernel(
             z_i32,
             z_i64,
             num_groups,
+            uniform_bpb=uniform_bpb,
+            has_row_offsets=has_row_offsets,
         )
         if r == 0:
             bs0, bs1, bs2, bs3 = r0_bs0, r0_bs1, r0_bs2, r0_bs3

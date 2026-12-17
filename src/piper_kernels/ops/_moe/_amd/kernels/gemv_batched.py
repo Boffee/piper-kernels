@@ -19,6 +19,8 @@ from piper_kernels.weights.trellis._amd.b64 import (
     load_b64_evict,
     load_b64_row_meta,
     load_bscales_u32_4,
+    load_validated_row_meta,
+    load_validated_slot_base,
 )
 from piper_kernels.weights.trellis._amd.gemv_int8 import (
     gluon_int8_dot4_gemv_accumulate_k_blocks,
@@ -35,49 +37,6 @@ BATCHED_GENERAL_WARPS = 4
 _MODE_SHORT = 0
 _MODE_LDS = 1
 _MODE_GENERAL = 2
-
-
-@gluon.jit
-def _load_validated_slot_base(
-    slot_offsets_ptr,
-    row_offsets_ptr,
-    slot,
-    roff_slot_stride,
-    max_slot_base,
-    slot_ok,
-    block_size: gl.constexpr,
-):
-    """Load slot bitstream base with 8B (``bs=256``) / 4B alignment and buffer bounds check."""
-    slot_align_mask: gl.constexpr = 7 if block_size == 256 else 3
-    sob = slot * roff_slot_stride
-    raw_sb = gl.load(slot_offsets_ptr + slot).to(gl.int64)
-    boff = gl.load(row_offsets_ptr + sob).to(gl.int64)
-    vbase = (raw_sb >= 0) & (raw_sb <= max_slot_base) & ((raw_sb & slot_align_mask) == 0) & slot_ok
-    sbase = gl.where(vbase, raw_sb, 0)
-    return sob, boff, vbase, sbase
-
-
-@gluon.jit
-def _load_validated_row_meta(
-    row_offsets_ptr,
-    sob,
-    row_safe,
-    boff,
-    sbase,
-    valid_in,
-    bpr64,
-    block_size: gl.constexpr,
-):
-    """Load validated per-row Trellis bitstream base, width, and effective ``step_bits``."""
-    num_steps: gl.constexpr = block_size // 2
-    off_lo = gl.load(row_offsets_ptr + sob + row_safe).to(gl.int64)
-    off_hi = gl.load(row_offsets_ptr + sob + row_safe + 1).to(gl.int64)
-    rel = off_lo - boff
-    wb = (off_hi - off_lo).to(gl.int32)
-    ne = valid_in & (rel >= 0) & (wb > 0)
-    row_base = sbase + gl.maximum(rel, 0) * bpr64
-    eff_sb = gl.minimum(gl.maximum(wb, 0) * 8, num_steps * 12) // num_steps
-    return ne, row_base, wb, eff_sb
 
 
 @gluon.jit
@@ -237,13 +196,14 @@ def _decode_bpr1_4burst_smem(
     bs_u32, block_scales_ptr, row_offsets_ptr, smem_out,
     sob, boff, sbase, vbase, blk_slot, n0, w_ids, out_features,
     xs0, t_2d, z_i32, z_i64, z_u8, init_accs, active_m: gl.constexpr,
+    uniform_bpb=0, has_row_offsets: gl.constexpr = True,
 ):  # fmt: skip
     """Issue all 4 rows' cold-DRAM loads simultaneously for ``bpr == 1``, then decode and stash."""
     r64s, nes_t, rws, loffs, wpbs_t, sbs_t = (), (), (), (), (), ()
     for slot_r in gl.static_range(4):
         _, r64, ne, rw, loff, wpb, _, sb = load_b64_row_meta(
             row_offsets_ptr, sob, n0 + slot_r * 4 + w_ids, out_features, boff, sbase, vbase, 1,
-            t_2d, z_i32, z_i64, True,
+            t_2d, z_i32, z_i64, True, uniform_bpb=uniform_bpb, has_row_offsets=has_row_offsets,
         )  # fmt: skip
         r64s += (r64,)
         nes_t += (ne,)
@@ -269,14 +229,17 @@ def _decode_bpr2_pair_smem(
     sob, boff, sbase, vbase, blk_slot, r_a, r_b, out_features,
     xs0, xs1, t_2d, z_i32, z_i64, z_u8, init_accs,
     slot_a: gl.constexpr, slot_b: gl.constexpr, active_m: gl.constexpr,
+    uniform_bpb=0, has_row_offsets: gl.constexpr = True,
 ):  # fmt: skip
     """Issue 2 rows (4 blocks) together for ``bpr == 2``, decode, and stash to ``smem_out``."""
     _, ra_64, ne_a, rw_a, loff_a, wpb_a, wpb_a64, sb_a = load_b64_row_meta(
-        row_offsets_ptr, sob, r_a, out_features, boff, sbase, vbase, 2, t_2d, z_i32, z_i64, True
-    )
+        row_offsets_ptr, sob, r_a, out_features, boff, sbase, vbase, 2, t_2d, z_i32, z_i64, True,
+        uniform_bpb=uniform_bpb, has_row_offsets=has_row_offsets,
+    )  # fmt: skip
     _, rb_64, ne_b, rw_b, loff_b, wpb_b, wpb_b64, sb_b = load_b64_row_meta(
-        row_offsets_ptr, sob, r_b, out_features, boff, sbase, vbase, 2, t_2d, z_i32, z_i64, True
-    )
+        row_offsets_ptr, sob, r_b, out_features, boff, sbase, vbase, 2, t_2d, z_i32, z_i64, True,
+        uniform_bpb=uniform_bpb, has_row_offsets=has_row_offsets,
+    )  # fmt: skip
     pa_bs, pb_bs = bs_u32 + rw_a, bs_u32 + rw_b
     wa0, wa1 = load_b64_evict(pa_bs, loff_a), load_b64_evict(pa_bs + wpb_a64, loff_a)
     wb0, wb1 = load_b64_evict(pb_bs, loff_b), load_b64_evict(pb_bs + wpb_b64, loff_b)
@@ -301,12 +264,13 @@ def _decode_short_row_smem(
     sob, boff, sbase, vbase, blk_slot, row_idx, out_features,
     m64s, t_1d, t_2d, z_i32, z_i64, z_u8, init_accs,
     slot_r: gl.constexpr, bpr: gl.constexpr, active_m: gl.constexpr,
+    uniform_bpb=0, has_row_offsets: gl.constexpr = True,
 ):  # fmt: skip
     """1-row streaming decode for ``bpr == 3`` or ``active_m > 4`` keeping VGPRs bounded."""
     k_u64: gl.constexpr = bpr * 32
     _, r64, ne, rw, loff, wpb, wpb64, sb = load_b64_row_meta(
         row_offsets_ptr, sob, row_idx, out_features, boff, sbase, vbase, bpr,
-        t_2d, z_i32, z_i64, True,
+        t_2d, z_i32, z_i64, True, uniform_bpb=uniform_bpb, has_row_offsets=has_row_offsets,
     )  # fmt: skip
     blk = blk_slot + r64 * bpr
     row_bs = bs_u32 + rw
@@ -342,7 +306,7 @@ def _run_batched_short(
     n0, w_ids, out_features, ps, ms, vs,
     t_1d, t_2d, z_i32, z_i64, z_u8,
     bpr: gl.constexpr, smem_rows: gl.constexpr, active_m: gl.constexpr,
-    write_raw_int32: gl.constexpr,
+    write_raw_int32: gl.constexpr, uniform_bpb=0, has_row_offsets: gl.constexpr = True,
 ):  # fmt: skip
     m64s = ()
     init_accs = ()
@@ -360,6 +324,7 @@ def _run_batched_short(
                 bs_u32, block_scales_ptr, row_offsets_ptr, smem_out,
                 sob, boff, sbase, vbase, blk_slot, n0, w_ids, out_features,
                 xs0, t_2d, z_i32, z_i64, z_u8, init_accs, active_m,
+                uniform_bpb=uniform_bpb, has_row_offsets=has_row_offsets,
             )  # fmt: skip
         else:
             xs1 = ()
@@ -369,11 +334,13 @@ def _run_batched_short(
                 bs_u32, block_scales_ptr, row_offsets_ptr, smem_out,
                 sob, boff, sbase, vbase, blk_slot, n0 + w_ids, n0 + 4 + w_ids, out_features,
                 xs0, xs1, t_2d, z_i32, z_i64, z_u8, init_accs, 0, 1, active_m,
+                uniform_bpb=uniform_bpb, has_row_offsets=has_row_offsets,
             )  # fmt: skip
             _decode_bpr2_pair_smem(
                 bs_u32, block_scales_ptr, row_offsets_ptr, smem_out,
                 sob, boff, sbase, vbase, blk_slot, n0 + 8 + w_ids, n0 + 12 + w_ids, out_features,
                 xs0, xs1, t_2d, z_i32, z_i64, z_u8, init_accs, 2, 3, active_m,
+                uniform_bpb=uniform_bpb, has_row_offsets=has_row_offsets,
             )  # fmt: skip
     else:
         for slot_r in gl.static_range(4):
@@ -381,6 +348,7 @@ def _run_batched_short(
                 bs_u32, block_scales_ptr, row_offsets_ptr, xq_u64, smem_out,
                 sob, boff, sbase, vbase, blk_slot, n0 + slot_r * 4 + w_ids, out_features,
                 m64s, t_1d, t_2d, z_i32, z_i64, z_u8, init_accs, slot_r, bpr, active_m,
+                uniform_bpb=uniform_bpb, has_row_offsets=has_row_offsets,
             )  # fmt: skip
     _flush_short_smem(
         smem_out, x_scale_ptr, row_scale_ptr, output_ptr,
@@ -399,11 +367,13 @@ def _run_batched_lds(
     ps, ms, vs, t_2d, w_2d, z_i32, z_i64, z_u8, z_u64,
     bpr: gl.constexpr, smem_bpr: gl.constexpr, nw: gl.constexpr,
     active_m: gl.constexpr, write_raw_int32: gl.constexpr,
+    uniform_bpb=0, has_row_offsets: gl.constexpr = True,
 ):  # fmt: skip
     acc_layout: gl.constexpr = gl.BlockedLayout([1, 1], [1, 32], [nw, 1], [1, 0])
     row_ok, row_safe, ne, rw, loff, wpb, wpb64, sb = load_b64_row_meta(
-        row_offsets_ptr, sob, row0, out_features, boff, sbase, vbase, bpr, t_2d, z_i32, z_i64, True
-    )
+        row_offsets_ptr, sob, row0, out_features, boff, sbase, vbase, bpr, t_2d, z_i32, z_i64, True,
+        uniform_bpb=uniform_bpb, has_row_offsets=has_row_offsets,
+    )  # fmt: skip
     base = rw + loff
     w0 = load_b64_evict(bs_u32, base)
     w1 = load_b64_evict(bs_u32, base + wpb64)
@@ -471,13 +441,15 @@ def _run_batched_general(
     pid_k, split_k, ps, ms, vs,
     block_size: gl.constexpr, nw: gl.constexpr, active_m: gl.constexpr,
     write_raw_int32: gl.constexpr, is_splitk: gl.constexpr,
+    uniform_bpb=0, has_row_offsets: gl.constexpr = True,
 ):  # fmt: skip
     row_ok = row0 < out_features
     row_safe = gl.minimum(row0, out_features - 1).to(gl.int64)
     bpr64 = blocks_per_row.to(gl.int64)
-    ne, row_base0, wb, eff_sb = _load_validated_row_meta(
-        row_offsets_ptr, sob, row_safe, boff, sbase, vbase & row_ok, bpr64, block_size
-    )
+    ne, row_base0, wb, eff_sb = load_validated_row_meta(
+        row_offsets_ptr, sob, row_safe, boff, sbase, vbase & row_ok, bpr64, block_size,
+        has_slot=True, uniform_bpb=uniform_bpb, has_row_offsets=has_row_offsets,
+    )  # fmt: skip
     blk_row = bs_slot + row_safe * bpr64
     m64s = ()
     for mi in gl.static_range(active_m):
@@ -526,6 +498,7 @@ def _dispatch_batched_mode(
     mode: gl.constexpr, block_size: gl.constexpr, bpr: gl.constexpr, smem_bpr: gl.constexpr,
     smem_short_rows: gl.constexpr, nw: gl.constexpr, active_m: gl.constexpr,
     write_raw_int32: gl.constexpr, is_splitk: gl.constexpr,
+    uniform_bpb=0, has_row_offsets: gl.constexpr = True,
 ):  # fmt: skip
     if mode == 0:
         _run_batched_short(
@@ -533,7 +506,7 @@ def _dispatch_batched_mode(
             xq_u32_ptr.to(gl.pointer_type(gl.uint64)), x_scale_ptr, output_ptr, smem,
             sob, boff, sbase, vbase, bs_slot, slot, rscale_slot_stride, n0, w_ids, out_features,
             ps, ms, vs, t_1d, t_2d, z_i32, z_i64, z_u8, bpr, smem_short_rows, active_m,
-            write_raw_int32,
+            write_raw_int32, uniform_bpb=uniform_bpb, has_row_offsets=has_row_offsets,
         )  # fmt: skip
     elif mode == 1:
         _run_batched_lds(
@@ -541,7 +514,7 @@ def _dispatch_batched_mode(
             xq_u32_ptr.to(gl.pointer_type(gl.uint64)), x_scale_ptr, output_ptr, smem,
             sob, boff, sbase, vbase, bs_slot, slot, rscale_slot_stride, row0, out_features,
             ps, ms, vs, t_2d, w_2d, z_i32, z_i64, z_u8, z_u64, bpr, smem_bpr, nw, active_m,
-            write_raw_int32,
+            write_raw_int32, uniform_bpb=uniform_bpb, has_row_offsets=has_row_offsets,
         )  # fmt: skip
     else:
         _run_batched_general(
@@ -550,6 +523,7 @@ def _dispatch_batched_mode(
             slot, rscale_slot_stride, row0, out_features, blocks_per_row, num_pairs, pid_n,
             pid_tile, pid_k, split_k, ps, ms, vs,
             block_size, nw, active_m, write_raw_int32, is_splitk,
+            uniform_bpb=uniform_bpb, has_row_offsets=has_row_offsets,
         )  # fmt: skip
 
 
@@ -560,6 +534,8 @@ def _dispatch_batched_mode(
         "bscale_slot_stride",
         "rscale_slot_stride",
         "roff_slot_stride",
+        "slot_byte_stride",
+        "uniform_bpb",
         "top_k",
         "grid_tiles",
         "blocks_per_row",
@@ -585,6 +561,8 @@ def moe_trellis_int8_batched_amd_kernel(
     bscale_slot_stride,
     rscale_slot_stride,
     roff_slot_stride,
+    slot_byte_stride,
+    uniform_bpb,
     top_k,
     grid_tiles,
     blocks_per_row,
@@ -598,6 +576,7 @@ def moe_trellis_int8_batched_amd_kernel(
     per_expert_input: gl.constexpr,
     write_raw_int32: gl.constexpr,
     is_splitk: gl.constexpr,
+    has_row_offsets: gl.constexpr = True,
 ):
     """Unified multi-warp batched RDNA4 Trellis v4 W8A8 MoE GEMV (short / LDS / general)."""
     gl.static_assert((block_m == 2) | (block_m == 4) | (block_m == 8))
@@ -622,9 +601,10 @@ def moe_trellis_int8_batched_amd_kernel(
     t_1d, t_2d, w_ids, w_2d, z_i32, z_i64, z_u8, z_u64 = gluon_wave32_basis(nw)
     row0 = n0 + w_ids
     min_slot_bytes: gl.constexpr = 8 if block_size == 256 else 4
-    sob, boff, vbase, sbase = _load_validated_slot_base(
+    sob, boff, vbase, sbase = load_validated_slot_base(
         slot_offsets_ptr, row_offsets_ptr, slot, roff_slot_stride,
         bitstreams_bytes - min_slot_bytes, True, block_size,
+        slot_byte_stride=slot_byte_stride, has_row_offsets=has_row_offsets,
     )  # fmt: skip
     bs_u32 = bitstreams_ptr.to(gl.pointer_type(gl.uint32))
     bs_slot = slot * bscale_slot_stride
@@ -652,6 +632,7 @@ def moe_trellis_int8_batched_amd_kernel(
             pid_n, pid_tile, pid_k, split_k, ps, ms, (True,),
             t_1d, t_2d, w_ids, w_2d, z_i32, z_i64, z_u8, z_u64,
             mode, block_size, bpr, smem_bpr, smem_short_rows, nw, 1, write_raw_int32, is_splitk,
+            uniform_bpb=uniform_bpb, has_row_offsets=has_row_offsets,
         )  # fmt: skip
     elif (block_m == 2) or (not vs[2]):
         _dispatch_batched_mode(
@@ -661,6 +642,7 @@ def moe_trellis_int8_batched_amd_kernel(
             pid_n, pid_tile, pid_k, split_k, ps, ms, (True, vs[1]),
             t_1d, t_2d, w_ids, w_2d, z_i32, z_i64, z_u8, z_u64,
             mode, block_size, bpr, smem_bpr, smem_short_rows, nw, 2, write_raw_int32, is_splitk,
+            uniform_bpb=uniform_bpb, has_row_offsets=has_row_offsets,
         )  # fmt: skip
     elif (block_m <= 4) or (not vs[4]):
         _dispatch_batched_mode(
@@ -670,6 +652,7 @@ def moe_trellis_int8_batched_amd_kernel(
             pid_n, pid_tile, pid_k, split_k, ps, ms, (True, True, vs[2], vs[3]),
             t_1d, t_2d, w_ids, w_2d, z_i32, z_i64, z_u8, z_u64,
             mode, block_size, bpr, smem_bpr, smem_short_rows, nw, 4, write_raw_int32, is_splitk,
+            uniform_bpb=uniform_bpb, has_row_offsets=has_row_offsets,
         )  # fmt: skip
     else:
         _dispatch_batched_mode(
@@ -680,4 +663,5 @@ def moe_trellis_int8_batched_amd_kernel(
             ps, ms, (True, True, True, True, True, vs[5], vs[6], vs[7]),
             t_1d, t_2d, w_ids, w_2d, z_i32, z_i64, z_u8, z_u64,
             mode, block_size, bpr, smem_bpr, smem_short_rows, nw, 8, write_raw_int32, is_splitk,
+            uniform_bpb=uniform_bpb, has_row_offsets=has_row_offsets,
         )  # fmt: skip

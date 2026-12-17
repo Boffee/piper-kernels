@@ -18,7 +18,6 @@ from piper_kernels.ops._moe._tuning import (
     match_int8_prefill_config,
 )
 from piper_kernels.ops._moe.contracts import MoEBackend, MoEOperands, MoEWeightOperands
-from piper_kernels.weights import ConvRotTrellisTensor
 from piper_kernels.weights.trellis import TrellisLayout
 
 from ..engine import (
@@ -188,10 +187,10 @@ def _make_trellis_projection_tensors(
     out_features: int,
     in_features: int,
     block_size: int,
-    group_size: int,
     dtype: torch.dtype,
     gen: torch.Generator,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, None, None]:
+    del dtype
     blocks_per_row = in_features // block_size
     bytes_per_block = TrellisLayout.from_code_bits(block_size, 4.0).bytes_per_block
     bytes_per_row = blocks_per_row * bytes_per_block
@@ -212,27 +211,11 @@ def _make_trellis_projection_tensors(
         dtype=torch.uint8,
     )
     scale = (
-        torch.rand((num_slots, out_features, 1), generator=gen, device=dev, dtype=torch.float32)
+        torch.rand((num_slots, out_features), generator=gen, device=dev, dtype=torch.float32)
         * 0.002
         + 0.0003
     ) / max(1.0, (in_features / 256.0) ** 0.5)
-    weight = ConvRotTrellisTensor.from_quantized(
-        bitstreams_3d,
-        block_scales,
-        scale,
-        block_size=block_size,
-        group_size=group_size,
-        logical_dtype=dtype,
-    )
-    assert weight.row_offsets is not None
-    assert weight.slot_offsets is not None
-    return (
-        weight.bitstreams,
-        weight.block_scales,
-        weight.scale.squeeze(2),
-        weight.row_offsets,
-        weight.slot_offsets,
-    )
+    return bitstreams_3d, block_scales, scale, None, None
 
 
 def make_moe_fixture(
@@ -305,7 +288,6 @@ def make_moe_fixture(
             out_features=gate_up_out,
             in_features=spec.hidden_size,
             block_size=spec.block_size,
-            group_size=spec.group_size,
             dtype=spec.dtype,
             gen=gen,
         )
@@ -315,7 +297,6 @@ def make_moe_fixture(
             out_features=spec.hidden_size,
             in_features=spec.intermediate_size,
             block_size=spec.block_size,
-            group_size=spec.group_size,
             dtype=spec.dtype,
             gen=gen,
         )

@@ -321,7 +321,7 @@ def _make_multi_gemv_spill_probe(
             maxnreg=None,
             use_pdl=use_pdl,
         )
-        compiled = nv_launch.compile_gemv_multi(
+        compiled = nv_launch.compile_spec(
             gpu_target,
             torch.bfloat16,
             torch.float32,

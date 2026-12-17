@@ -27,13 +27,8 @@ from .launch import (
     AmdGemvLdsLaunch,
     AmdGemvMultiWarpLaunch,
     AmdGemvSplitkLaunch,
-    compile_gemm,
-    compile_gemv,
-    compile_gemv_fused,
-    compile_gemv_multi,
-    compile_gemv_multi_lds,
-    compile_gemv_multiwarp_lds,
-    compile_gemv_multiwarp_splitk,
+    AmdLaunchSpec,
+    compile_spec,
     launch_gemm,
     launch_gemv,
     launch_gemv_fused,
@@ -457,96 +452,56 @@ class AmdBackend:
         arch = self._resolve_arch(inp)
         if arch is None or inp.block_size <= 0:
             return ()
-        blocks_per_row = inp.in_features // inp.block_size
         candidates: list[CompileCandidate] = []
         bounds = _gemv_common_valid(arch, inp)
+
+        def _cand(name: str, spec: AmdLaunchSpec) -> CompileCandidate:
+            return CompileCandidate(
+                name,
+                partial(
+                    compile_spec,
+                    spec=spec,
+                    block_size=inp.block_size,
+                    in_features=inp.in_features,
+                    num_projs=inp.num_projs,
+                    has_row_offsets=inp.has_row_offsets,
+                ),
+                spec,
+            )
 
         if inp.num_projs > 1:
             if bounds is not None:
                 spec = _resolve_gemv_spec(arch, inp, bounds, is_multi=True, allow_multiwarp=True)
                 if isinstance(spec, AmdGemvLdsLaunch):
-                    candidates.append(
-                        CompileCandidate(
-                            "gemv_multi_lds",
-                            partial(
-                                compile_gemv_multi_lds,
-                                spec=spec,
-                                num_projs=inp.num_projs,
-                                blocks_per_row=blocks_per_row,
-                            ),
-                            spec,
-                        )
-                    )
+                    candidates.append(_cand("gemv_multi_lds", spec))
                 wave = (
                     spec
                     if isinstance(spec, AmdGemvLaunch)
                     else _resolve_gemv_spec(arch, inp, bounds, is_multi=True, allow_multiwarp=False)
                 )
                 if isinstance(wave, AmdGemvLaunch):
-                    candidates.append(
-                        CompileCandidate(
-                            "gemv_multi",
-                            partial(
-                                compile_gemv_multi,
-                                spec=wave,
-                                num_projs=inp.num_projs,
-                                block_size=inp.block_size,
-                                blocks_per_row=blocks_per_row,
-                            ),
-                            wave,
-                        )
-                    )
+                    candidates.append(_cand("gemv_multi", wave))
             return tuple(candidates)
 
         if bounds is not None:
             spec = _resolve_gemv_spec(arch, inp, bounds, is_multi=False, allow_multiwarp=True)
             if isinstance(spec, (AmdGemvSplitkLaunch, AmdGemvLdsLaunch)):
-                compile_mw = (
-                    partial(compile_gemv_multiwarp_splitk, spec=spec)
-                    if isinstance(spec, AmdGemvSplitkLaunch)
-                    else partial(
-                        compile_gemv_multiwarp_lds, spec=spec, blocks_per_row=blocks_per_row
-                    )
-                )
-                candidates.append(CompileCandidate("gemv_multiwarp", compile_mw, spec))
+                candidates.append(_cand("gemv_multiwarp", spec))
             wave = (
                 spec
                 if isinstance(spec, AmdGemvLaunch)
                 else _resolve_gemv_spec(arch, inp, bounds, is_multi=False, allow_multiwarp=False)
             )
             if isinstance(wave, AmdGemvLaunch):
-                candidates.append(
-                    CompileCandidate(
-                        "gemv",
-                        partial(
-                            compile_gemv,
-                            spec=wave,
-                            block_size=inp.block_size,
-                            blocks_per_row=blocks_per_row,
-                        ),
-                        wave,
-                    )
-                )
+                candidates.append(_cand("gemv", wave))
 
         rq = _select_gemv_fused_launch(arch, inp, group_size=inp.group_size or inp.block_size)
         if rq is not None:
-            candidates.append(
-                CompileCandidate(
-                    "gemv_fused",
-                    partial(compile_gemv_fused, spec=rq, in_features=inp.in_features),
-                    rq,
-                )
-            )
+            candidates.append(_cand("gemv_fused", rq))
 
         gemm = _select_gemm_launch(arch, inp)
         if gemm is not None:
-            candidates.append(
-                CompileCandidate(
-                    "gemm",
-                    partial(compile_gemm, spec=gemm, block_size=inp.block_size),
-                    gemm,
-                )
-            )
+            candidates.append(_cand("gemm", gemm))
 
         return tuple(candidates)
 

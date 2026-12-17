@@ -31,10 +31,14 @@ from piper_kernels.weights.trellis._amd.b64 import (
     decode_b64_pair,
     decode_lds_half,
     load_b64_evict,
+    load_row_base_off,
+    load_validated_row_meta,
     prefetch_row_bscales_and_3blks,
 )
 from piper_kernels.weights.trellis._amd.gemv_int8 import gluon_step_bits_v2_2
 from piper_kernels.weights.trellis._amd.isa import gluon_dot4_i32_i8
+
+from .gemv import _select_amd_multi_proj
 
 
 @gluon.jit
@@ -129,11 +133,13 @@ def _run_lds_gemv_cta(
     out_features,
     has_bias_active,
     rows_per_warp,
+    uniform_bpb,
     nw: gl.constexpr,
     block_m: gl.constexpr,
     multi_row: gl.constexpr,
     bpr: gl.constexpr,
     has_bias: gl.constexpr,
+    has_row_offsets: gl.constexpr = True,
 ):
     """Shared RDNA4 multi-warp LDS-cached ``x_q`` GEMV body for single and sibling projections."""
     # Single-row or wide-M CTAs fence every block to keep VGPRs spill-free; 2-row M<=4 uses 4.
@@ -152,7 +158,7 @@ def _run_lds_gemv_cta(
     bs_u32 = bs_u8_ptr.to(gl.pointer_type(gl.uint32))
     xq_u64 = xq_u32_ptr.to(gl.pointer_type(gl.uint64))
     bscale_u32 = bscale_u8_ptr.to(gl.pointer_type(gl.uint32))
-    base_off = gl.load(row_offsets_ptr).to(gl.int64)
+    base_off = load_row_base_off(row_offsets_ptr, has_row_offsets)
 
     # Overlap row-0 block_scales + 3-block cold-DRAM weight prefetch with the LDS x_q fill.
     (
@@ -163,6 +169,7 @@ def _run_lds_gemv_cta(
     ) = prefetch_row_bscales_and_3blks(
         row_offsets_ptr, bscale_u32, bs_u32, base_off,
         cta_n0 + w_ids, out_features, t_2d, z_i32, z_i64, bpr,
+        uniform_bpb=uniform_bpb, has_row_offsets=has_row_offsets,
     )  # fmt: skip
 
     smem_lay: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [1, 0])
@@ -198,6 +205,7 @@ def _run_lds_gemv_cta(
             ) = prefetch_row_bscales_and_3blks(
                 row_offsets_ptr, bscale_u32, bs_u32, base_off,
                 cta_n0 + ri * nw + w_ids, out_features, t_2d, z_i32, z_i64, bpr,
+                uniform_bpb=uniform_bpb, has_row_offsets=has_row_offsets,
             )  # fmt: skip
             _decode_store_lds_row(
                 rok, rsafe, rne, rwpb, rwpb64, rsb, rbase,
@@ -209,7 +217,7 @@ def _run_lds_gemv_cta(
             )  # fmt: skip
 
 
-@gluon.jit(do_not_specialize=["rows", "out_features"])
+@gluon.jit(do_not_specialize=["rows", "out_features", "uniform_bpb"])
 def trellis_int8_dot4_splitk_gemv_amd_kernel(
     xq_u32_ptr,
     x_scale_ptr,
@@ -221,10 +229,12 @@ def trellis_int8_dot4_splitk_gemv_amd_kernel(
     out_ptr,
     rows,
     out_features,
+    uniform_bpb,
     warps_k: gl.constexpr,
     bpw_k: gl.constexpr,
     block_m: gl.constexpr,
     has_bias: gl.constexpr,
+    has_row_offsets: gl.constexpr = True,
 ):
     """RDNA4 intra-CTA Split-K Trellis v4 GEMV (1 row/CTA x ``warps_k`` K-warps, VGPR ``x_q``)."""
     pid_n = gl.program_id(0)
@@ -238,17 +248,23 @@ def trellis_int8_dot4_splitk_gemv_amd_kernel(
 
     n64 = pid_n.to(gl.int64)
     bpr: gl.constexpr = warps_k * bpw_k
-    base_off = gl.load(row_offsets_ptr).to(gl.int64)
-    row_off = gl.load(row_offsets_ptr + n64).to(gl.int64)
-    row_next = gl.load(row_offsets_ptr + n64 + 1).to(gl.int64)
-    rel_off = row_off - base_off
-    wb = (row_next - row_off).to(gl.int32)
-    ne = (rel_off >= 0) & (wb > 0)
-
-    rw_s = gl.where(ne, (gl.maximum(rel_off, 0) * bpr) >> 2, 0)
+    base_off = load_row_base_off(row_offsets_ptr, has_row_offsets)
+    ne, row_base_bytes, wb, sb_s = load_validated_row_meta(
+        row_offsets_ptr,
+        0,
+        n64,
+        base_off,
+        0,
+        True,
+        bpr,
+        block_size=256,
+        has_slot=False,
+        uniform_bpb=uniform_bpb,
+        has_row_offsets=has_row_offsets,
+    )
+    rw_s = gl.where(ne, row_base_bytes >> 2, 0)
     wpb_s = gl.where(ne, (wb >> 2).to(gl.int32), 0)
     wpb64_s = wpb_s.to(gl.int64)
-    sb_s = gl.minimum(gl.maximum(wb, 0) * 8, 128 * 12) // 128
 
     wpb_2d = wpb_s + z_i32
     sb_2d = sb_s + z_i32
@@ -348,7 +364,7 @@ def trellis_int8_dot4_splitk_gemv_amd_kernel(
             )
 
 
-@gluon.jit(do_not_specialize=["rows", "out_features", "rows_per_warp"])
+@gluon.jit(do_not_specialize=["rows", "out_features", "rows_per_warp", "uniform_bpb"])
 def trellis_int8_dot4_lds_gemv_amd_kernel(
     xq_u32_ptr,
     x_scale_ptr,
@@ -361,11 +377,13 @@ def trellis_int8_dot4_lds_gemv_amd_kernel(
     rows,
     out_features,
     rows_per_warp,
+    uniform_bpb,
     nw: gl.constexpr,
     block_m: gl.constexpr,
     multi_row: gl.constexpr,
     bpr: gl.constexpr,
     has_bias: gl.constexpr,
+    has_row_offsets: gl.constexpr = True,
 ):
     """RDNA4 multi-warp LDS-cached ``x_q`` Trellis v4 W8A8 GEMV."""
     pid_n = gl.program_id(0)
@@ -375,18 +393,33 @@ def trellis_int8_dot4_lds_gemv_amd_kernel(
     _run_lds_gemv_cta(
         xq_u32_ptr, x_scale_ptr, bs_u8_ptr, bscale_u8_ptr, rscale_ptr, bias_ptr,
         row_offsets_ptr, out_ptr, cta_n0, rows, out_features, True, rows_per_warp,
+        uniform_bpb,
         nw=nw, block_m=block_m, multi_row=multi_row, bpr=bpr, has_bias=has_bias,
+        has_row_offsets=has_row_offsets,
     )  # fmt: skip
 
 
-@gluon.jit(do_not_specialize=["rows", "n0", "n1", "n2", "n3", "rows_per_warp"])
+@gluon.jit(
+    do_not_specialize=[
+        "rows",
+        "n0",
+        "ubpb0",
+        "n1",
+        "ubpb1",
+        "n2",
+        "ubpb2",
+        "n3",
+        "ubpb3",
+        "rows_per_warp",
+    ]
+)
 def trellis_int8_dot4_multi_lds_gemv_amd_kernel(
     xq_u32_ptr,
     x_scale_ptr,
-    bs0_ptr, bscale0_ptr, rscale0_ptr, bias0_ptr, roff0_ptr, out0_ptr, n0,
-    bs1_ptr, bscale1_ptr, rscale1_ptr, bias1_ptr, roff1_ptr, out1_ptr, n1,
-    bs2_ptr, bscale2_ptr, rscale2_ptr, bias2_ptr, roff2_ptr, out2_ptr, n2,
-    bs3_ptr, bscale3_ptr, rscale3_ptr, bias3_ptr, roff3_ptr, out3_ptr, n3,
+    bs0_ptr, bscale0_ptr, rscale0_ptr, bias0_ptr, roff0_ptr, out0_ptr, n0, ubpb0,
+    bs1_ptr, bscale1_ptr, rscale1_ptr, bias1_ptr, roff1_ptr, out1_ptr, n1, ubpb1,
+    bs2_ptr, bscale2_ptr, rscale2_ptr, bias2_ptr, roff2_ptr, out2_ptr, n2, ubpb2,
+    bs3_ptr, bscale3_ptr, rscale3_ptr, bias3_ptr, roff3_ptr, out3_ptr, n3, ubpb3,
     rows,
     rows_per_warp,
     num_projs: gl.constexpr,
@@ -395,44 +428,36 @@ def trellis_int8_dot4_multi_lds_gemv_amd_kernel(
     multi_row: gl.constexpr,
     bpr: gl.constexpr,
     bias_mask: gl.constexpr,
+    has_row_offsets: gl.constexpr = True,
 ):  # fmt: skip
     """RDNA4 multi-warp LDS-cached ``x_q`` GEMV across 2..4 sibling Trellis projections."""
     cta_n = nw * rows_per_warp
     pid = gl.program_id(0)
-    g0 = (n0 + cta_n - 1) // cta_n
-    g1 = (n1 + cta_n - 1) // cta_n
-    g2 = (n2 + cta_n - 1) // cta_n if num_projs >= 3 else 0
-    g3 = (n3 + cta_n - 1) // cta_n if num_projs >= 4 else 0
-    g01 = g0 + g1
-    g012 = g01 + g2
-    if pid >= g012 + g3:
+    total_ctas = (
+        (n0 + cta_n - 1) // cta_n
+        + (n1 + cta_n - 1) // cta_n
+        + ((n2 + cta_n - 1) // cta_n if num_projs >= 3 else 0)
+        + ((n3 + cta_n - 1) // cta_n if num_projs >= 4 else 0)
+    )
+    if pid >= total_ctas:
         return
-
-    if num_projs >= 4 and pid >= g012:
-        local_pid, out_n, hb = pid - g012, n3, (bias_mask & 8) != 0
-        bs_ptr, bscale_ptr, rscale_ptr, bias_ptr, roff_ptr, out_ptr = (
-            bs3_ptr, bscale3_ptr, rscale3_ptr, bias3_ptr, roff3_ptr, out3_ptr,
-        )  # fmt: skip
-    elif num_projs >= 3 and pid >= g01:
-        local_pid, out_n, hb = pid - g01, n2, (bias_mask & 4) != 0
-        bs_ptr, bscale_ptr, rscale_ptr, bias_ptr, roff_ptr, out_ptr = (
-            bs2_ptr, bscale2_ptr, rscale2_ptr, bias2_ptr, roff2_ptr, out2_ptr,
-        )  # fmt: skip
-    elif pid >= g0:
-        local_pid, out_n, hb = pid - g0, n1, (bias_mask & 2) != 0
-        bs_ptr, bscale_ptr, rscale_ptr, bias_ptr, roff_ptr, out_ptr = (
-            bs1_ptr, bscale1_ptr, rscale1_ptr, bias1_ptr, roff1_ptr, out1_ptr,
-        )  # fmt: skip
-    else:
-        local_pid, out_n, hb = pid, n0, (bias_mask & 1) != 0
-        bs_ptr, bscale_ptr, rscale_ptr, bias_ptr, roff_ptr, out_ptr = (
-            bs0_ptr, bscale0_ptr, rscale0_ptr, bias0_ptr, roff0_ptr, out0_ptr,
-        )  # fmt: skip
+    (
+        local_pid, out_n, bs_ptr, bscale_ptr, rscale_ptr, bias_ptr, roff_ptr, out_ptr, ubpb_p, hb,
+    ) = _select_amd_multi_proj(
+        pid, cta_n,
+        bs0_ptr, bscale0_ptr, rscale0_ptr, bias0_ptr, roff0_ptr, out0_ptr, n0, ubpb0,
+        bs1_ptr, bscale1_ptr, rscale1_ptr, bias1_ptr, roff1_ptr, out1_ptr, n1, ubpb1,
+        bs2_ptr, bscale2_ptr, rscale2_ptr, bias2_ptr, roff2_ptr, out2_ptr, n2, ubpb2,
+        bs3_ptr, bscale3_ptr, rscale3_ptr, bias3_ptr, roff3_ptr, out3_ptr, n3, ubpb3,
+        num_projs=num_projs, bias_mask=bias_mask, is_cta_tiled=True,
+    )  # fmt: skip
 
     _run_lds_gemv_cta(
         xq_u32_ptr, x_scale_ptr, bs_ptr, bscale_ptr, rscale_ptr, bias_ptr,
         roff_ptr, out_ptr, local_pid * cta_n, rows, out_n, hb, rows_per_warp,
+        ubpb_p,
         nw=nw, block_m=block_m, multi_row=multi_row, bpr=bpr, has_bias=(bias_mask != 0),
+        has_row_offsets=has_row_offsets,
     )  # fmt: skip
 
 

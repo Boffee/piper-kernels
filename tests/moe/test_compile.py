@@ -156,12 +156,14 @@ def _assert_clean_amd_compile(
     *,
     check_vgpr_spills: bool = True,
     max_vgpr_spills: int = 0,
+    max_sgpr_spills: int | None = None,
     max_private_scratch_bytes: int = 0,
     check_lds_fences: bool = False,
 ) -> str:
     return assert_amdgcn_clean(
         compiled,
         max_vgpr_spills=max_vgpr_spills if check_vgpr_spills else None,
+        max_sgpr_spills=max_sgpr_spills,
         max_private_scratch_bytes=max_private_scratch_bytes if check_vgpr_spills else None,
         check_global_scratch=True,
         check_lds_only_fences=check_lds_fences and arch == "gfx1201",
@@ -2641,6 +2643,27 @@ def test_offline_rdna4_trellis_batched_multiwarp_zero_spills() -> None:
             )
 
 
+def _compile_moe_and_assert_clean(
+    target: GPUTarget,
+    *,
+    check_int8_mma: bool = False,
+    max_sgpr_spills: int | None = None,
+    **kwargs: Any,
+) -> dict[str, triton.compiler.CompiledKernel]:
+    if target.backend == "cuda":
+        return _compile_nvidia_and_assert_clean(target, check_int8_mma=check_int8_mma, **kwargs)
+    compiled = compile_moe_kernels(target, **kwargs)
+    assert compiled
+    for name, kernel in compiled.items():
+        _assert_clean_amd_compile(
+            kernel,
+            str(target.arch),
+            check_vgpr_spills=not name.startswith("int8_grouped"),
+            max_sgpr_spills=max_sgpr_spills if name.startswith("trellis_") else None,
+        )
+    return compiled
+
+
 @pytest.mark.parametrize(
     "target",
     [
@@ -2663,24 +2686,135 @@ def test_offline_secondary_isa_smoke_canaries(
     rows: int,
 ) -> None:
     """Smoke-check identical/alias ISAs (sm86, sm121, gfx1200) without multiplying matrices."""
-    common_kwargs: dict[str, Any] = {
-        "weight_format": weight_format,
-        "logical_dtype": torch.bfloat16,
-        "rows": rows,
-        "top_k": 4,
-        "num_slots": 16,
-        "hidden_size": 512,
-        "intermediate_size": 512,
-        "group_size": 64 if weight_format == "convrot_int8" else 0,
-    }
-    if target.backend == "cuda":
-        _compile_nvidia_and_assert_clean(
-            target, check_int8_mma=(weight_format == "convrot_int8"), **common_kwargs
+    _compile_moe_and_assert_clean(
+        target,
+        check_int8_mma=(weight_format == "convrot_int8"),
+        weight_format=weight_format,
+        logical_dtype=torch.bfloat16,
+        rows=rows,
+        top_k=4,
+        num_slots=16,
+        hidden_size=512,
+        intermediate_size=512,
+        group_size=64 if weight_format == "convrot_int8" else 0,
+    )
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        cuda_target(80),
+        cuda_target(120),
+        pytest.param(hip_target("gfx1201"), marks=REQUIRES_LINUX_HIP),
+    ],
+    ids=["sm80", "sm120", "gfx1201"],
+)
+@pytest.mark.parametrize(
+    ("rows", "top_k", "num_slots", "hidden_size", "intermediate_size", "block_size"),
+    [
+        (1, 4, 16, 1024, 512, 256),
+        (4, 2, 16, 1024, 512, 256),
+        (64, 4, 8, 1024, 512, 256),
+        (1, 2, 16, 512, 256, 128),
+    ],
+    ids=["m1-bs256-uniform", "m4-batched-bs256-uniform", "m64-prefill-bs256-uniform", "m1-bs128"],
+)
+def test_offline_trellis_moe_uniform_has_row_offsets_false_zero_spills(
+    target: GPUTarget,
+    rows: int,
+    top_k: int,
+    num_slots: int,
+    hidden_size: int,
+    intermediate_size: int,
+    block_size: int,
+) -> None:
+    """Verify native 3-D uniform Trellis MoE (has_row_offsets=False) compiles spill-free."""
+    _compile_moe_and_assert_clean(
+        target,
+        max_sgpr_spills=0,
+        weight_format="convrot_trellis",
+        logical_dtype=torch.bfloat16,
+        rows=rows,
+        top_k=top_k,
+        num_slots=num_slots,
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+        group_size=64,
+        block_size=block_size,
+        has_row_offsets=False,
+    )
+
+
+@REQUIRES_LINUX_HIP
+@pytest.mark.parametrize(
+    ("arch", "rows", "top_k", "has_slot_map", "accumulate", "expected_down"),
+    [
+        pytest.param(
+            "gfx1201",
+            1,
+            8,
+            True,
+            True,
+            "moe_trellis_int8_dot4_down_fused_coop_amd_kernel",
+            id="gfx1201-m1-coop-map-acc",
+        ),
+        pytest.param(
+            "gfx1200",
+            1,
+            8,
+            True,
+            True,
+            "moe_trellis_int8_dot4_down_fused_coop_amd_kernel",
+            id="gfx1200-m1-coop-map-acc",
+        ),
+        pytest.param(
+            "gfx1201",
+            8,
+            8,
+            False,
+            False,
+            "moe_trellis_int8_batched_amd_kernel",
+            id="gfx1201-m8-batched-short",
+        ),
+    ],
+)
+def test_offline_rdna4_trellis_moe_uniform_zero_spills_and_occupancy(
+    arch: str,
+    rows: int,
+    top_k: int,
+    has_slot_map: bool,
+    accumulate: bool,
+    expected_down: str,
+) -> None:
+    """Guard RDNA4 native uniform MoE against SGPR spills and VGPR occupancy cliffs."""
+    compiled = compile_moe_kernels(
+        hip_target(arch),
+        weight_format="convrot_trellis",
+        logical_dtype=torch.bfloat16,
+        rows=rows,
+        top_k=top_k,
+        num_slots=64,
+        hidden_size=2048,
+        intermediate_size=512,
+        group_size=64,
+        block_size=256,
+        has_slot_map=has_slot_map,
+        accumulate=accumulate,
+        has_row_offsets=False,
+    )
+    down_key = (
+        "trellis_int8_gemv_down_fused"
+        if "down_fused" in expected_down
+        else "trellis_int8_gemv_down"
+    )
+    assert compiled[down_key].metadata.name == expected_down
+    for key in ("trellis_int8_gemv_up", "trellis_int8_gemv_up_swiglu", down_key):
+        if key not in compiled:
+            continue
+        k_obj = compiled[key]
+        amdgcn = _assert_clean_amd_compile(k_obj, arch, max_sgpr_spills=0)
+        vgpr_m = re.search(r"\.vgpr_count:\s*(\d+)", amdgcn)
+        assert vgpr_m is not None
+        assert int(vgpr_m.group(1)) <= 64, (
+            f"{arch} {k_obj.metadata.name} uniform vgpr={vgpr_m.group(1)} > 64"
         )
-    else:
-        compiled = compile_moe_kernels(target, **common_kwargs)
-        assert compiled
-        for name, kernel in compiled.items():
-            _assert_clean_amd_compile(
-                kernel, str(target.arch), check_vgpr_spills=not name.startswith("int8_grouped")
-            )

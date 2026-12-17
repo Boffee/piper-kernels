@@ -13,6 +13,21 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
   fallback for `2 <= k <= 64`), and added lossless Block Verification (`block_verification=True`,
   Sun et al. NeurIPS 2024 Algorithm 2) to `speculative_verify`.
 
+### Changed
+
+- `piper_kernels.weights`, `piper_kernels.ops` (**breaking pre-1.0**, #766): made
+  `row_offsets=None` (and 3-D `slot_offsets=None`) native end-to-end for uniform-rate
+  `ConvRotTrellisTensor` weights across 2-D and 3-D storage, CPU/GPU decode and `F.embedding`,
+  `piper_kernels::convrot_trellis_linear` / `piper_kernels::convrot_trellis_linear_projections`
+  (`row_offsets: Tensor?` / `Tensor?[]`), and `piper_kernels::moe_ffn` / `piper_kernels::moe_ffn_`
+  (native 3-D `[num_slots, out, row_bytes]` contiguous and outer-strided 1-DMA slabs) on NVIDIA
+  (`sm80`–`sm121`) and AMD RDNA4 (`gfx1200`/`gfx1201`). Uniform weights store 2-D `[out, row_bytes]`
+  or 3-D `[num_slots, out, row_bytes]` `bitstreams` directly without synthesizing `int32`
+  `row_offsets` or `int64` `slot_offsets`, removing the 2 GiB `int32` offset cap and adding 64-bit
+  decode/linear/MoE addressing (unblocking >2 GiB and >8.58 GiB uniform embedding/weight tables)
+  while preserving zero-spill compile-time specialization (`has_row_offsets: constexpr`) for both
+  uniform and variable-row checkpoints.
+
 ## [0.10.0rc11] - 2026-12-16
 
 Eleventh release candidate for `0.10.0` adding dense `piper_attention` v2 with first-class

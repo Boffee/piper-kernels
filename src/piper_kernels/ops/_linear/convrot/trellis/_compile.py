@@ -5,12 +5,13 @@ from __future__ import annotations
 import torch
 import triton
 from triton.backends.compiler import GPUTarget
-from triton.compiler import ASTSource
 
 from piper_kernels._triton.compiler import (
     TRITON_FLOAT_POINTER_TYPES,
     TritonCompileFn,
+    build_kernel_source,
     default_triton_compile,
+    opt_ptr,
 )
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.weights.trellis._decode.dispatch import decode_stream_flags
@@ -26,38 +27,35 @@ def _compile_decode_kernel(
     accel: AcceleratorTarget,
     *,
     block_size: int,
+    has_row_offsets: bool = True,
     compile_fn: TritonCompileFn,
 ) -> triton.compiler.CompiledKernel:
     use_dp4a, use_rdna4_dot4, num_warps = decode_stream_flags(accel)
-    return compile_fn(
-        ASTSource(
-            trellis_decode_int8_kernel,
-            {
-                "bitstreams": "*u8",
-                "block_scales": "*u8",
-                "qdata": "*i8",
-                "row_offsets": "*i32",
-                "num_blocks": "i32",
-                "blocks_per_row": "i32",
-                "bitstreams_bytes": "i64",
-                "row_start": "i32",
-            },
-            constexprs={
-                "tile_steps": block_size,
-                "tile_blocks": 4,
-                "use_dp4a": use_dp4a,
-                "q_u32_aligned": True,
-                "use_rdna4_dot4": use_rdna4_dot4,
-                "row_indices": None,
-                "has_row_indices": False,
-            },
-        ),
-        target,
-        {"num_warps": num_warps},
+    src = build_kernel_source(
+        trellis_decode_int8_kernel,
+        constexprs={
+            "tile_steps": block_size,
+            "tile_blocks": 4,
+            "use_dp4a": use_dp4a,
+            "q_u32_aligned": True,
+            "use_rdna4_dot4": use_rdna4_dot4,
+            "has_row_indices": False,
+            "has_row_offsets": has_row_offsets,
+        },
+        overrides={
+            "bitstreams": "*u8",
+            "block_scales": "*u8",
+            "qdata": "*i8",
+            "row_offsets": opt_ptr(has_row_offsets, "*i32"),
+            "row_indices": None,
+            "bitstreams_bytes": "i64",
+            "row_start": "i64",
+        },
     )
+    return compile_fn(src, target, {"num_warps": num_warps})
 
 
-def compile_trellis_kernels(
+def compile_trellis_kernels(  # noqa: PLR0913 - public offline compile contract
     target: GPUTarget,
     *,
     rows: int,
@@ -68,6 +66,7 @@ def compile_trellis_kernels(
     bias_dtype: torch.dtype | None = None,
     num_sms: int = 64,
     num_projs: int = 1,
+    has_row_offsets: bool = True,
     compile_fn: TritonCompileFn = default_triton_compile,
 ) -> dict[str, triton.compiler.CompiledKernel]:
     """Compile production Trellis W8A8 linear kernels (vendor Gluon or INT8 scratch decode)."""
@@ -101,13 +100,18 @@ def compile_trellis_kernels(
             num_projs=num_projs,
             has_bias=bias_dtype is not None,
             bias_mask=bias_mask,
+            has_row_offsets=has_row_offsets,
         )
         for cand in backend.plan_compile_candidates(inp):
             compiled[cand.name] = cand.compile(target, input_dtype, bias_dtype, compile_fn)
 
     if not compiled and num_projs == 1:
         compiled["decode"] = _compile_decode_kernel(
-            target, accel, block_size=block_size, compile_fn=compile_fn
+            target,
+            accel,
+            block_size=block_size,
+            has_row_offsets=has_row_offsets,
+            compile_fn=compile_fn,
         )
     return compiled
 

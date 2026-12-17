@@ -11,6 +11,7 @@ from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
 from piper_kernels._triton.primitives import arrive_last_cta
+from piper_kernels.weights.trellis._amd.b64 import load_row_base_off, load_validated_row_meta
 from piper_kernels.weights.trellis._amd.gemv_int8 import (
     gluon_int8_dot4_gemv_accumulate_k_blocks,
 )
@@ -57,27 +58,32 @@ def _run_int8_gemv_row(
     blocks_per_row,
     split_k,
     has_bias_active,
+    uniform_bpb,
     block_size: gl.constexpr,
     block_m: gl.constexpr,
     is_splitk: gl.constexpr,
     has_bias: gl.constexpr,
     unroll_k: gl.constexpr,
     fast_bpr2: gl.constexpr,
+    has_row_offsets: gl.constexpr = True,
 ):
     """Shared RDNA4 wave32 row decode, ``v_dot4_i32_i8`` K-loop, and epilogue store."""
     bpr64 = blocks_per_row.to(gl.int64)
     row0_blk = local_n.to(gl.int64) * bpr64
-    num_steps: gl.constexpr = block_size // 2
-
-    base_off = gl.load(row_offsets_ptr).to(gl.int64)
-    row_off = gl.load(row_offsets_ptr + local_n).to(gl.int64)
-    row_next = gl.load(row_offsets_ptr + local_n + 1).to(gl.int64)
-    rel_off = row_off - base_off
-    width_bytes = (row_next - row_off).to(gl.int32)
-    row0_base = gl.maximum(rel_off, 0) * bpr64
-    eff_code_bits = gl.minimum(gl.maximum(width_bytes, 0) * 8, num_steps * 12)
-    eff_sb = eff_code_bits // num_steps
-    ne0 = (rel_off >= 0) & (width_bytes > 0)
+    base_off = load_row_base_off(row_offsets_ptr, has_row_offsets)
+    ne0, row0_base, width_bytes, eff_sb = load_validated_row_meta(
+        row_offsets_ptr,
+        0,
+        local_n.to(gl.int64),
+        base_off,
+        0,
+        True,
+        bpr64,
+        block_size=block_size,
+        has_slot=False,
+        uniform_bpb=uniform_bpb,
+        has_row_offsets=has_row_offsets,
+    )
 
     m0 = pid_m * block_m
     ms = ()
@@ -150,6 +156,7 @@ def _run_int8_gemv_row(
         "out_features",
         "blocks_per_row",
         "split_k",
+        "uniform_bpb",
     ]
 )
 def trellis_int8_dot4_gemv_amd_kernel(
@@ -167,12 +174,14 @@ def trellis_int8_dot4_gemv_amd_kernel(
     out_features,
     blocks_per_row,
     split_k,
+    uniform_bpb,
     block_size: gl.constexpr,
     block_m: gl.constexpr,
     is_splitk: gl.constexpr,
     has_bias: gl.constexpr,
     unroll_k: gl.constexpr,
     fast_bpr2: gl.constexpr = False,
+    has_row_offsets: gl.constexpr = True,
 ):
     """Fused RDNA4 wave32 ``ds_bpermute_b32`` + ``v_dot4_i32_i8`` Split-K W8A8 Linear GEMV."""
     gl.static_assert((block_m >= 1) & (block_m <= 8))
@@ -201,108 +210,71 @@ def trellis_int8_dot4_gemv_amd_kernel(
         blocks_per_row,
         split_k,
         True,
+        uniform_bpb,
         block_size=block_size,
         block_m=block_m,
         is_splitk=is_splitk,
         has_bias=has_bias,
         unroll_k=unroll_k,
         fast_bpr2=fast_bpr2,
+        has_row_offsets=has_row_offsets,
     )
 
 
 @gluon.jit
 def _select_amd_multi_proj(
-    pid_n,
-    bs0_ptr,
-    bscale0_ptr,
-    rscale0_ptr,
-    bias0_ptr,
-    roff0_ptr,
-    out0_ptr,
-    n0,
-    bs1_ptr,
-    bscale1_ptr,
-    rscale1_ptr,
-    bias1_ptr,
-    roff1_ptr,
-    out1_ptr,
-    n1,
-    bs2_ptr,
-    bscale2_ptr,
-    rscale2_ptr,
-    bias2_ptr,
-    roff2_ptr,
-    out2_ptr,
-    n2,
-    bs3_ptr,
-    bscale3_ptr,
-    rscale3_ptr,
-    bias3_ptr,
-    roff3_ptr,
-    out3_ptr,
-    n3,
+    pid,
+    tile_n,
+    bs0_ptr, bscale0_ptr, rscale0_ptr, bias0_ptr, roff0_ptr, out0_ptr, n0, ubpb0,
+    bs1_ptr, bscale1_ptr, rscale1_ptr, bias1_ptr, roff1_ptr, out1_ptr, n1, ubpb1,
+    bs2_ptr, bscale2_ptr, rscale2_ptr, bias2_ptr, roff2_ptr, out2_ptr, n2, ubpb2,
+    bs3_ptr, bscale3_ptr, rscale3_ptr, bias3_ptr, roff3_ptr, out3_ptr, n3, ubpb3,
     num_projs: gl.constexpr,
     bias_mask: gl.constexpr,
-):
+    is_cta_tiled: gl.constexpr = False,
+):  # fmt: skip
     """Uniform scalar SGPR projection pointer selection for RDNA4 multi-projection GEMV."""
-    c01 = n0 + n1
-    c012 = c01 + n2
-    if num_projs >= 4 and pid_n >= c012:
+    if is_cta_tiled:
+        g0 = (n0 + tile_n - 1) // tile_n
+        g1 = (n1 + tile_n - 1) // tile_n
+        g2 = (n2 + tile_n - 1) // tile_n if num_projs >= 3 else 0
+    else:
+        g0, g1 = n0, n1
+        g2 = n2 if num_projs >= 3 else 0
+    g01 = g0 + g1
+    g012 = g01 + g2
+    if num_projs >= 4 and pid >= g012:
         return (
-            pid_n - c012,
-            n3,
-            bs3_ptr,
-            bscale3_ptr,
-            rscale3_ptr,
-            bias3_ptr,
-            roff3_ptr,
-            out3_ptr,
-            (bias_mask & 8) != 0,
-        )
-    if num_projs >= 3 and pid_n >= c01:
+            pid - g012, n3, bs3_ptr, bscale3_ptr, rscale3_ptr, bias3_ptr, roff3_ptr, out3_ptr,
+            ubpb3, (bias_mask & 8) != 0,
+        )  # fmt: skip
+    if num_projs >= 3 and pid >= g01:
         return (
-            pid_n - c01,
-            n2,
-            bs2_ptr,
-            bscale2_ptr,
-            rscale2_ptr,
-            bias2_ptr,
-            roff2_ptr,
-            out2_ptr,
-            (bias_mask & 4) != 0,
-        )
-    if pid_n >= n0:
+            pid - g01, n2, bs2_ptr, bscale2_ptr, rscale2_ptr, bias2_ptr, roff2_ptr, out2_ptr,
+            ubpb2, (bias_mask & 4) != 0,
+        )  # fmt: skip
+    if pid >= g0:
         return (
-            pid_n - n0,
-            n1,
-            bs1_ptr,
-            bscale1_ptr,
-            rscale1_ptr,
-            bias1_ptr,
-            roff1_ptr,
-            out1_ptr,
-            (bias_mask & 2) != 0,
-        )
+            pid - g0, n1, bs1_ptr, bscale1_ptr, rscale1_ptr, bias1_ptr, roff1_ptr, out1_ptr,
+            ubpb1, (bias_mask & 2) != 0,
+        )  # fmt: skip
     return (
-        pid_n,
-        n0,
-        bs0_ptr,
-        bscale0_ptr,
-        rscale0_ptr,
-        bias0_ptr,
-        roff0_ptr,
-        out0_ptr,
-        (bias_mask & 1) != 0,
-    )
+        pid, n0, bs0_ptr, bscale0_ptr, rscale0_ptr, bias0_ptr, roff0_ptr, out0_ptr,
+        ubpb0, (bias_mask & 1) != 0,
+    )  # fmt: skip
 
 
 @gluon.jit(
     do_not_specialize=[
         "rows",
         "n0",
+        "ubpb0",
         "n1",
+        "ubpb1",
         "n2",
+        "ubpb2",
         "n3",
+        "ubpb3",
         "blocks_per_row",
     ]
 )
@@ -316,6 +288,7 @@ def trellis_int8_dot4_multi_gemv_amd_kernel(
     roff0_ptr,
     out0_ptr,
     n0,
+    ubpb0,
     bs1_ptr,
     bscale1_ptr,
     rscale1_ptr,
@@ -323,6 +296,7 @@ def trellis_int8_dot4_multi_gemv_amd_kernel(
     roff1_ptr,
     out1_ptr,
     n1,
+    ubpb1,
     bs2_ptr,
     bscale2_ptr,
     rscale2_ptr,
@@ -330,6 +304,7 @@ def trellis_int8_dot4_multi_gemv_amd_kernel(
     roff2_ptr,
     out2_ptr,
     n2,
+    ubpb2,
     bs3_ptr,
     bscale3_ptr,
     rscale3_ptr,
@@ -337,6 +312,7 @@ def trellis_int8_dot4_multi_gemv_amd_kernel(
     roff3_ptr,
     out3_ptr,
     n3,
+    ubpb3,
     rows,
     blocks_per_row,
     num_projs: gl.constexpr,
@@ -345,6 +321,7 @@ def trellis_int8_dot4_multi_gemv_amd_kernel(
     bias_mask: gl.constexpr,
     unroll_k: gl.constexpr,
     fast_bpr2: gl.constexpr = False,
+    has_row_offsets: gl.constexpr = True,
 ):
     """Fused RDNA4 wave32 ``v_dot4_i32_i8`` GEMV across 2..4 sibling Trellis weights."""
     gl.static_assert((block_m >= 1) & (block_m <= 8))
@@ -364,9 +341,11 @@ def trellis_int8_dot4_multi_gemv_amd_kernel(
         bias_ptr,
         roff_ptr,
         out_ptr,
+        ubpb_p,
         has_bias_p,
     ) = _select_amd_multi_proj(
         pid_n,
+        1,
         bs0_ptr,
         bscale0_ptr,
         rscale0_ptr,
@@ -374,6 +353,7 @@ def trellis_int8_dot4_multi_gemv_amd_kernel(
         roff0_ptr,
         out0_ptr,
         n0,
+        ubpb0,
         bs1_ptr,
         bscale1_ptr,
         rscale1_ptr,
@@ -381,6 +361,7 @@ def trellis_int8_dot4_multi_gemv_amd_kernel(
         roff1_ptr,
         out1_ptr,
         n1,
+        ubpb1,
         bs2_ptr,
         bscale2_ptr,
         rscale2_ptr,
@@ -388,6 +369,7 @@ def trellis_int8_dot4_multi_gemv_amd_kernel(
         roff2_ptr,
         out2_ptr,
         n2,
+        ubpb2,
         bs3_ptr,
         bscale3_ptr,
         rscale3_ptr,
@@ -395,6 +377,7 @@ def trellis_int8_dot4_multi_gemv_amd_kernel(
         roff3_ptr,
         out3_ptr,
         n3,
+        ubpb3,
         num_projs=num_projs,
         bias_mask=bias_mask,
     )
@@ -418,12 +401,14 @@ def trellis_int8_dot4_multi_gemv_amd_kernel(
         blocks_per_row,
         1,
         has_bias_p,
+        ubpb_p,
         block_size=block_size,
         block_m=block_m,
         is_splitk=False,
         has_bias=(bias_mask != 0),
         unroll_k=unroll_k,
         fast_bpr2=fast_bpr2,
+        has_row_offsets=has_row_offsets,
     )
 
 

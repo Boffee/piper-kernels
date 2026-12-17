@@ -831,19 +831,21 @@ def test_cpu_trellis_validation_and_empty_hp() -> None:
         code_bits=torch.empty((0, 512), dtype=torch.float32),
         block_size=128,
     )
-    assert empty_gu.shape == (0, 512, 256)
-    assert empty_dn_w.shape == (0, 256, 256)
-    assert empty_gu.bitstreams.ndim == 1
-    assert empty_dn_w.bitstreams.ndim == 1
-    assert empty_gu.row_offsets.shape == (0, 513)
-    assert empty_dn_w.row_offsets.shape == (0, 257)
-    assert empty_gu.slot_offsets is not None
-    assert empty_gu.slot_offsets.shape == (0,)
-    assert empty_dn_w.slot_offsets is not None
-    assert empty_dn_w.slot_offsets.shape == (0,)
-    assert empty_gu.block_size == 256
-    assert empty_dn_w.block_size == 256
+    for w, exp_shape, exp_bs_shape in (
+        (empty_gu, (0, 512, 256), (0, 512, 144)),
+        (empty_dn_w, (0, 256, 256), (0, 256, 144)),
+    ):
+        assert w.shape == exp_shape
+        assert w.bitstreams.shape == exp_bs_shape
+        assert w.row_offsets is None
+        assert w.slot_offsets is None
+        assert w.block_size == 256
     assert empty_var.block_size == 128
+    assert empty_var.bitstreams.ndim == 1
+    assert empty_var.row_offsets is not None
+    assert empty_var.row_offsets.shape == (0, 513)
+    assert empty_var.slot_offsets is not None
+    assert empty_var.slot_offsets.shape == (0,)
     assert empty_var.block_scales.shape == (0, 512, 2)
 
     with pytest.raises(ValueError, match="code_bits for block size 256"):
@@ -964,6 +966,53 @@ def test_cpu_trellis_validation_and_empty_hp() -> None:
     assert bad_offset_out.shape == (1, 128)
     assert bad_offset_out.dtype == torch.bfloat16
     assert torch.isfinite(bad_offset_out).all()
+
+
+def test_moe_trellis_custom_op_uniform_offset_and_stride_validation() -> None:
+    """Reject mismatched row_offsets/slot_offsets and misaligned 3-D uniform strides."""
+    x_meta = torch.empty((2, 256), device="meta", dtype=torch.bfloat16)
+    ids_meta = torch.empty((2, 2), device="meta", dtype=torch.int64)
+    wts_meta = torch.empty((2, 2), device="meta", dtype=torch.bfloat16)
+    gu_bs_meta = torch.empty((2, 512, 112), device="meta", dtype=torch.uint8)
+    gu_bsc_meta = torch.empty((2, 512, 1), device="meta", dtype=torch.uint8)
+    gu_sc_meta = torch.empty((2, 512), device="meta", dtype=torch.float32)
+    dn_bs_meta = torch.empty((2, 256, 112), device="meta", dtype=torch.uint8)
+    dn_bsc_meta = torch.empty((2, 256, 1), device="meta", dtype=torch.uint8)
+    dn_sc_meta = torch.empty((2, 256), device="meta", dtype=torch.float32)
+    with pytest.raises(ValueError, match="both be provided or both be None"):
+        torch.ops.piper_kernels.moe_ffn.default(
+            x_meta,
+            ids_meta,
+            wts_meta,
+            gu_bs_meta,
+            gu_sc_meta,
+            dn_bs_meta,
+            dn_sc_meta,
+            group_size=64,
+            gate_up_block_scales=gu_bsc_meta,
+            down_block_scales=dn_bsc_meta,
+            gate_up_row_offsets=torch.empty((2, 513), device="meta", dtype=torch.int32),
+            gate_up_slot_offsets=None,
+            gate_up_block_size=256,
+            down_block_size=256,
+        )
+    raw_bad = torch.empty((2 * (512 * 112 + 4),), device="meta", dtype=torch.uint8)
+    bad_stride_gu = torch.as_strided(raw_bad, (2, 512, 112), (512 * 112 + 4, 112, 1))
+    with pytest.raises(ValueError, match="8-byte aligned"):
+        torch.ops.piper_kernels.moe_ffn.default(
+            x_meta,
+            ids_meta,
+            wts_meta,
+            bad_stride_gu,
+            gu_sc_meta,
+            dn_bs_meta,
+            dn_sc_meta,
+            group_size=64,
+            gate_up_block_scales=gu_bsc_meta,
+            down_block_scales=dn_bsc_meta,
+            gate_up_block_size=256,
+            down_block_size=256,
+        )
 
 
 def test_cpu_trellis_aliasing_and_autograd_guards() -> None:
@@ -2188,3 +2237,52 @@ def test_nvidia_m1_fused_up_swiglu_schedule_policy() -> None:
                         assert plan.decode_plan.launch_fused_up.keywords["spec"].maxnreg == (
                             64 if arch >= 120 else None
                         )
+
+
+def test_moe_ffn_rejects_mutated_quantized_wrappers() -> None:
+    """``moe_ffn`` rejects mutated wrapper invariants and corrupted storage before launch."""
+    x = torch.randn((1, 128), dtype=torch.bfloat16)
+    ids = torch.tensor([[0, 1]], dtype=torch.int32)
+    wts = torch.tensor([[0.5, 0.5]], dtype=torch.bfloat16)
+
+    for weights in (
+        make_trellis_moe_weights(2, 128, 128, group_size=64, dtype=torch.bfloat16, seed=771),
+        make_moe_weights(
+            2, 128, 128, weight_format="convrot_int8", group_size=64, dtype=torch.bfloat16, seed=772
+        ),
+    ):
+        gu = weights.gate_up
+        dn = weights.down
+        assert isinstance(gu, (ConvRotTrellisTensor, ConvRotInt8Tensor))
+        assert isinstance(dn, (ConvRotTrellisTensor, ConvRotInt8Tensor))
+
+        gu.transposed = True
+        try:
+            with pytest.raises(NotImplementedError, match="transpose"):
+                moe_ffn(x, gu, dn, ids, wts)
+        finally:
+            gu.transposed = False
+
+        gu.act_per_tensor_scale = torch.tensor(1.0, dtype=torch.float32)
+        try:
+            with pytest.raises(ValueError, match="act_per_tensor_scale"):
+                moe_ffn(x, gu, dn, ids, wts)
+        finally:
+            gu.act_per_tensor_scale = None
+
+        orig_scale = gu.scale
+        gu.scale = orig_scale.squeeze(2)
+        try:
+            with pytest.raises(ValueError, match=r"scale must .*shape"):
+                moe_ffn(x, gu, dn, ids, wts)
+        finally:
+            gu.scale = orig_scale
+
+        if isinstance(gu, ConvRotTrellisTensor):
+            orig_bs = gu.bitstreams
+            gu.bitstreams = orig_bs[..., :-1]
+            try:
+                with pytest.raises(ValueError, match="bitstreams"):
+                    moe_ffn(x, gu, dn, ids, wts)
+            finally:
+                gu.bitstreams = orig_bs

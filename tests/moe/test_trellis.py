@@ -13,6 +13,7 @@ from _accelerators import (
     rdna4_available,
     sm80_plus_available,
 )
+from _trellis_fixtures import make_trellis_3d, uniform_to_variable
 from _triton_inspection import record_triton_launches
 from torch._dynamo.testing import CompileCounter
 
@@ -1167,3 +1168,120 @@ def test_gpu_trellis_var1d_aligned_and_batched_single_warp() -> None:
             "moe_trellis_dp4a_w8a8_gemv_nvidia_kernel",
             "moe_m1_weighted_reduce_kernel",
         ]
+
+
+def _make_uniform_3d_trellis_pair(
+    num_slots: int,
+    hidden: int,
+    inter: int,
+    *,
+    block_size: int,
+    bpb: int,
+    strided_slab: bool = False,
+    seed: int = 76650,
+) -> tuple[ConvRotTrellisTensor, ConvRotTrellisTensor, ConvRotTrellisTensor, ConvRotTrellisTensor]:
+    """Return ``(gu_u, dn_u, gu_v, dn_v)`` with identical bytes in uniform vs variable storage."""
+    gen = torch.Generator().manual_seed(seed)
+
+    def _build(out_f: int, in_f: int) -> tuple[ConvRotTrellisTensor, ConvRotTrellisTensor]:
+        u_w = make_trellis_3d(
+            num_slots,
+            out_f,
+            in_f,
+            block_size=block_size,
+            group_size=64,
+            dtype=torch.bfloat16,
+            device="cuda",
+            bytes_per_block=bpb,
+            uniform_3d=True,
+            generator=gen,
+        )
+        v_w = uniform_to_variable(u_w)
+        if strided_slab:
+            tensors, meta = u_w.as_storage()
+            bs_3d = tensors["bitstreams"]
+            row_bytes = int(bs_3d.shape[2])
+            pad = (8 if block_size == 256 else 4) * 3
+            slab = torch.randint(
+                0, 256, (num_slots, out_f * row_bytes + pad), dtype=torch.uint8, device="cuda"
+            )
+            bs_view = slab[:, : out_f * row_bytes].view(num_slots, out_f, row_bytes)
+            bs_view.copy_(bs_3d)
+            u_w = ConvRotTrellisTensor.from_storage({**tensors, "bitstreams": bs_view}, meta)
+        return u_w, v_w
+
+    gu_u, gu_v = _build(2 * inter, hidden)
+    dn_u, dn_v = _build(hidden, inter)
+    return gu_u, dn_u, gu_v, dn_v
+
+
+@REQUIRE_MOE_GPU
+@pytest.mark.parametrize("strided_slab", [False, True], ids=["contiguous", "strided-1dma-slab"])
+@pytest.mark.parametrize(
+    ("block_size", "bpb", "rows", "top_k"),
+    [
+        (256, 112, 1, 4),
+        (256, 112, 4, 2),
+        (256, 112, 64, 2),
+        (128, 56, 4, 2),
+        (32, 16, 32, 2),
+    ],
+    ids=["m1-bs256", "m4-batched-bs256", "m64-prefill-bs256", "m4-bs128", "m32-bs32-scratch"],
+)
+def test_gpu_uniform_3d_moe_contiguous_strided_mixed_and_compile(
+    strided_slab: bool,
+    block_size: int,
+    bpb: int,
+    rows: int,
+    top_k: int,
+) -> None:
+    """Verify native 3-D uniform MoE (contiguous, outer-strided slab, mixed) across all regimes."""
+    torch.manual_seed(76660 + rows + block_size)
+    num_slots, hidden, inter = 6, 256, 256
+    gu_u, dn_u, gu_v, dn_v = _make_uniform_3d_trellis_pair(
+        num_slots,
+        hidden,
+        inter,
+        block_size=block_size,
+        bpb=bpb,
+        strided_slab=strided_slab,
+        seed=76661 + rows + block_size + int(strided_slab),
+    )
+    assert gu_u.row_offsets is None
+    assert gu_u.slot_offsets is None
+    assert dn_u.row_offsets is None
+    assert dn_u.slot_offsets is None
+    if strided_slab:
+        assert not gu_u.bitstreams.is_contiguous()
+        assert not dn_u.bitstreams.is_contiguous()
+
+    x = torch.randn((rows, hidden), device="cuda", dtype=torch.bfloat16) * 0.1
+    ids = torch.randint(0, num_slots, (rows, top_k), device="cuda", dtype=torch.int64)
+    wts = torch.softmax(torch.randn((rows, top_k), device="cuda"), dim=-1).to(torch.bfloat16)
+
+    with torch.inference_mode():
+        ref = moe_ffn(x, gu_v, dn_v, ids, wts)
+        out_u, launches = record_triton_launches(lambda: moe_ffn(x, gu_u, dn_u, ids, wts))
+        torch.testing.assert_close(out_u, ref, rtol=0, atol=0)
+        if block_size >= 128 and (sm80_plus_available() or rdna4_available()):
+            assert any("trellis" in name for name in launches), launches
+
+        # Mixed projections: gate_up uniform + down variable-row, and vice versa.
+        torch.testing.assert_close(moe_ffn(x, gu_u, dn_v, ids, wts), ref, rtol=0, atol=0)
+        torch.testing.assert_close(moe_ffn(x, gu_v, dn_u, ids, wts), ref, rtol=0, atol=0)
+
+        # In-place accumulate (moe_ffn_).
+        acc_u = torch.full_like(x, 0.25)
+        acc_v = acc_u.clone()
+        moe_ffn(x, gu_u, dn_u, ids, wts, out=acc_u, accumulate=True)
+        moe_ffn(x, gu_v, dn_v, ids, wts, out=acc_v, accumulate=True)
+        torch.testing.assert_close(acc_u, acc_v, rtol=0, atol=0)
+
+        # torch.compile(fullgraph=True, dynamic=True) on uniform 3-D MoE.
+        if rows in (1, 4, 64) and block_size == 256:
+            compiled_moe = torch.compile(
+                lambda inp, i, w: moe_ffn(inp, gu_u, dn_u, i, w),
+                fullgraph=True,
+                dynamic=True,
+            )
+            torch.testing.assert_close(compiled_moe(x, ids, wts), ref, rtol=0, atol=0)

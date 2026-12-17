@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 import torch
 from _compile_capture import TargetCapturePass
+from _trellis_fixtures import uniform_to_variable
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.autograd import forward_ad
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
@@ -1174,6 +1175,232 @@ def test_direct_custom_ops_dynamic_symint_fake_tracing() -> None:
         )
         assert [o.shape for o in outs_multi] == [(sym_m, sym_n0), (sym_m, sym_n1)]
         assert all(o.dtype is torch.bfloat16 for o in outs_multi)
+
+        # Uniform 2-D bitstreams with row_offsets=None (single and mixed multi-projection).
+        bs_u0 = torch.empty((sym_n0, sym_bpr * 64), dtype=torch.uint8, device="cuda")
+        out_u = torch.ops.piper_kernels.convrot_trellis_linear.default(
+            x_fake, bs_u0, bsc0, sc0, None, b0, sym_bs, sym_gs
+        )
+        assert out_u.shape == (sym_m, sym_n0)
+        outs_mixed = torch.ops.piper_kernels.convrot_trellis_linear_projections.default(
+            q_fake,
+            s_fake,
+            [bs_u0, bs1],
+            [bsc0, bsc1],
+            [sc0, sc1],
+            [None, ro1],
+            [b0, None],
+            sym_bs,
+            torch.bfloat16,
+        )
+        assert [o.shape for o in outs_mixed] == [(sym_m, sym_n0), (sym_m, sym_n1)]
+
+
+def _make_uniform_and_var_pair(
+    out_features: int,
+    in_features: int,
+    *,
+    block_size: int,
+    bytes_per_block: int,
+    seed: int,
+    group_size: int = 64,
+) -> tuple[ConvRotTrellisTensor, ConvRotTrellisTensor]:
+    w_u = make_weight(
+        out_features,
+        in_features,
+        block_size=block_size,
+        group_size=group_size,
+        dtype=torch.bfloat16,
+        device="cuda",
+        bytes_per_block=bytes_per_block,
+        uniform_2d=True,
+        seed=seed,
+    )
+    return w_u, uniform_to_variable(w_u)
+
+
+@pytest.mark.gpu
+@gpu_mark
+@pytest.mark.parametrize("block_size", [64, 128, 256])
+def test_gpu_uniform_2d_linear_multiproj_and_compile(block_size: int) -> None:
+    """Verify native row_offsets=None 2-D linear, prepared linear, multi-proj, and compile."""
+    from _triton_inspection import record_triton_launches  # noqa: PLC0415
+
+    in_features = 512
+    out_features = 128
+    bpb = {64: 28, 128: 56, 256: 112}[block_size]
+    w_u, w_v = _make_uniform_and_var_pair(
+        out_features,
+        in_features,
+        block_size=block_size,
+        bytes_per_block=bpb,
+        seed=76610 + block_size,
+    )
+    assert w_u.row_offsets is None
+    assert w_u.bitstreams.ndim == 2
+    assert w_v.row_offsets is not None
+    assert w_v.bitstreams.ndim == 1
+    bias = torch.randn(out_features, device="cuda", dtype=torch.bfloat16) * 0.1
+
+    with torch.inference_mode():
+        # GEMV (M=1, 4) and GEMM (M=32, 128) bit-exact parity + fused Gluon launch check.
+        for rows in (1, 4, 32, 128):
+            x = torch.randn(rows, in_features, device="cuda", dtype=torch.bfloat16) * 0.1
+            out_u, launches = record_triton_launches(lambda x=x: F.linear(x, w_u, bias))
+            out_v = F.linear(x, w_v, bias)
+            torch.testing.assert_close(out_u, out_v, rtol=0, atol=0)
+            assert any(
+                ("gemv" in name or "gemm" in name) and "trellis" in name for name in launches
+            ), f"expected fused Trellis kernel for bs={block_size}, rows={rows}, got {launches}"
+
+        # Prepared linear + torch.compile(fullgraph=True, dynamic=True).
+        x4 = torch.randn(4, in_features, device="cuda", dtype=torch.bfloat16) * 0.1
+        compiled_lin = torch.compile(
+            lambda inp: linear(prepare_input(inp, w_u), w_u, bias),
+            fullgraph=True,
+            dynamic=True,
+        )
+        torch.testing.assert_close(compiled_lin(x4), F.linear(x4, w_v, bias), rtol=0, atol=0)
+
+        # Multi-projection: all-uniform (2..4 projs) and mixed (partitioned uniform + var-row).
+        w_u2, w_v2 = _make_uniform_and_var_pair(
+            96, in_features, block_size=block_size, bytes_per_block=bpb, seed=76620 + block_size
+        )
+        w_u3, w_v3_u = _make_uniform_and_var_pair(
+            64, in_features, block_size=block_size, bytes_per_block=bpb, seed=76621 + block_size
+        )
+        w_u4, w_v4_u = _make_uniform_and_var_pair(
+            32, in_features, block_size=block_size, bytes_per_block=bpb, seed=76622 + block_size
+        )
+        w_v3 = make_weight(
+            64,
+            in_features,
+            block_size=block_size,
+            group_size=64,
+            dtype=torch.bfloat16,
+            device="cuda",
+            row_widths=variable_row_widths(64, block_size),
+            seed=76630 + block_size,
+        )
+        for u_projs, v_projs in (
+            ([(w_u, bias), (w_u2, None)], [(w_v, bias), (w_v2, None)]),
+            (
+                [(w_u, bias), (w_u2, None), (w_u3, None)],
+                [(w_v, bias), (w_v2, None), (w_v3_u, None)],
+            ),
+            (
+                [(w_u, bias), (w_u2, None), (w_u3, None), (w_u4, None)],
+                [(w_v, bias), (w_v2, None), (w_v3_u, None), (w_v4_u, None)],
+            ),
+        ):
+            ref_u = linear_projections(x4, v_projs)
+            out_all_u, launches_u = record_triton_launches(
+                lambda u_projs=u_projs: linear_projections(x4, u_projs)
+            )
+            for got, exp in zip(out_all_u, ref_u, strict=True):
+                torch.testing.assert_close(got, exp, rtol=0, atol=0)
+            assert any("trellis" in name and "multi" in name for name in launches_u), launches_u
+
+        ref_mix = linear_projections(x4, [(w_v, bias), (w_v3, None), (w_v2, None)])
+        out_mix, launches_m = record_triton_launches(
+            lambda: linear_projections(x4, [(w_u, bias), (w_v3, None), (w_u2, None)])
+        )
+        for got, exp in zip(out_mix, ref_mix, strict=True):
+            torch.testing.assert_close(got, exp, rtol=0, atol=0)
+        assert any("trellis" in name and "multi" in name for name in launches_m), launches_m
+
+        compiled_mix = torch.compile(
+            lambda inp: linear_projections(inp, [(w_u, bias), (w_v3, None), (w_u2, None)]),
+            fullgraph=True,
+            dynamic=True,
+        )
+        for got, exp in zip(compiled_mix(x4), ref_mix, strict=True):
+            torch.testing.assert_close(got, exp, rtol=0, atol=0)
+
+
+def test_uniform_8gib_stream_bounds_route_to_64bit_decode() -> None:
+    """Uniform >=8 GiB linear bitstreams must skip 32-bit word-offset GEMV/GEMM planners."""
+    from piper_kernels.ops._linear.convrot.trellis._amd import (  # noqa: PLC0415
+        backend as amd_backend,
+    )
+
+    below_8gib_rows = (1 << 27) - 1  # (1 << 33) - 64 bytes
+    at_8gib_rows = 1 << 27  # 1 << 33 bytes (8 GiB exact)
+    above_8gib_rows = (1 << 27) + 1  # (1 << 33) + 64 bytes
+
+    nv_target = AcceleratorTarget("cuda", "sm120")
+    amd_target = AcceleratorTarget("hip", "gfx1201")
+
+    def _inp(target: AcceleratorTarget, rows_n: int, *, num_projs: int = 1) -> LinearPlanInputs:
+        stream_bytes = rows_n * 64
+        return LinearPlanInputs(
+            target=target,
+            rows=1,
+            out_features=rows_n,
+            in_features=256,
+            block_size=256,
+            num_sms=128,
+            group_size=256,
+            num_projs=num_projs,
+            stream_bytes=stream_bytes,
+            min_stream_bytes=stream_bytes,
+            has_row_offsets=False,
+        )
+
+    assert nvidia_backend.BACKEND.plan_prepared(_inp(nv_target, below_8gib_rows)).kernel is not None
+    assert amd_backend.BACKEND.plan_prepared(_inp(amd_target, below_8gib_rows)).kernel is not None
+    for rows_n in (at_8gib_rows, above_8gib_rows):
+        assert nvidia_backend.BACKEND.plan_prepared(_inp(nv_target, rows_n)).kernel is None
+        assert nvidia_backend.BACKEND.plan_multi(_inp(nv_target, rows_n, num_projs=2)) is None
+        assert amd_backend.BACKEND.plan_prepared(_inp(amd_target, rows_n)).kernel is None
+        assert amd_backend.BACKEND.plan_unprepared(_inp(amd_target, rows_n)) is None
+        assert amd_backend.BACKEND.plan_multi(_inp(amd_target, rows_n, num_projs=2)) is None
+
+
+@pytest.mark.gpu
+@gpu_mark
+def test_gpu_uniform_2d_ffn_splitk_and_cudagraph() -> None:
+    """Verify uniform 2-D FFN, deep-K Split-K GEMV, and CUDA Graph capture/replay."""
+    from piper_kernels.ops import ffn  # noqa: PLC0415
+
+    with torch.inference_mode():
+        gu_u, gu_v = _make_uniform_and_var_pair(
+            512, 256, block_size=256, bytes_per_block=112, seed=76640
+        )
+        dn_u, dn_v = _make_uniform_and_var_pair(
+            256, 256, block_size=256, bytes_per_block=112, seed=76641
+        )
+        x_ffn = torch.randn(3, 256, device="cuda", dtype=torch.bfloat16) * 0.1
+        torch.testing.assert_close(ffn(x_ffn, gu_u, dn_u), ffn(x_ffn, gu_v, dn_v), rtol=0, atol=0)
+
+        # Deep-K small-N Split-K uniform GEMV.
+        w_sk_u, w_sk_v = _make_uniform_and_var_pair(
+            64, 32768, block_size=256, bytes_per_block=112, group_size=256, seed=76642
+        )
+        x_sk = torch.randn(1, 32768, device="cuda", dtype=torch.bfloat16) * 0.05
+        torch.testing.assert_close(F.linear(x_sk, w_sk_u), F.linear(x_sk, w_sk_v), rtol=0, atol=0)
+
+        # CUDA Graph capture/replay on uniform 2-D linear.
+        w_cg_u, w_cg_v = _make_uniform_and_var_pair(
+            128, 512, block_size=256, bytes_per_block=112, seed=76643
+        )
+        bias = torch.randn(128, device="cuda", dtype=torch.bfloat16) * 0.1
+        x4 = torch.randn(4, 512, device="cuda", dtype=torch.bfloat16) * 0.1
+        prep_cg = prepare_input(x4, w_cg_u)
+        expected_cg = linear(prep_cg, w_cg_v, bias)
+        out_cg = torch.empty_like(expected_cg)
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            out_cg.copy_(linear(prep_cg, w_cg_u, bias))
+        torch.cuda.current_stream().wait_stream(stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            out_cg.copy_(linear(prep_cg, w_cg_u, bias))
+        out_cg.zero_()
+        graph.replay()
+        torch.cuda.synchronize()
+        torch.testing.assert_close(out_cg, expected_cg, rtol=0, atol=0)
 
 
 def test_nvidia_scratch_tuning_invariants_and_sm121_clean_default() -> None:

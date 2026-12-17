@@ -201,6 +201,8 @@ def _w8a8_k_loop(
     evict_b: gl.constexpr,
     a_dot_layout: gl.constexpr,
     b_dot_layout: gl.constexpr,
+    uniform_bpb=0,
+    has_row_offsets: gl.constexpr = True,
 ):
     """Run coalesced bitstream load + cross-lane decode + K-sliced LDS WMMA loop."""
     use_pair_8w: gl.constexpr = block_k == 128
@@ -214,11 +216,21 @@ def _w8a8_k_loop(
     rn_b_safe = gl.minimum(pid_n * block_n + rn_local, out_features - 1)
     lane_k = gl.arange(0, 16, layout=gl.SliceLayout(0, b_load_layout)).to(gl.uint32)
 
-    base_off = gl.load(row_offsets_ptr).to(gl.uint32)
-    row_off = gl.load(row_offsets_ptr + rn_b_safe).to(gl.uint32)
-    row_nxt = gl.load(row_offsets_ptr + rn_b_safe + 1).to(gl.uint32)
-    row_w = row_nxt - row_off
+    unit_shift: gl.constexpr = 3 if use_pair_8w else 2
+    if has_row_offsets:
+        base_off = gl.load(row_offsets_ptr).to(gl.uint32)
+        row_off = gl.load(row_offsets_ptr + rn_b_safe).to(gl.uint32)
+        row_nxt = gl.load(row_offsets_ptr + rn_b_safe + 1).to(gl.uint32)
+        row_w = row_nxt - row_off
+        row_units = (row_off - base_off) >> unit_shift
+    else:
+        ub_u32 = uniform_bpb.to(gl.uint32)
+        row_w = (rn_b_safe * 0).to(gl.uint32) + ub_u32
+        row_units = rn_b_safe.to(gl.uint32) * (ub_u32 >> unit_shift)
     k_chunk_shift: gl.constexpr = 0 if k_chunks == 1 else (1 if k_chunks == 2 else 2)
+    units_per_blk = row_w >> unit_shift
+    step_1d = units_per_blk >> k_chunk_shift
+    chunk_base = row_units * bpr_u32 + blk_start_u32 * units_per_blk
     d1_1d = (row_w << 3) // (block_size // 2)
     zero_b = gl.zeros([block_n, 16], gl.uint32, layout=b_load_layout)
     bsc_off = rn_b_safe.to(gl.uint32) * bpr_u32 + blk_start_u32
@@ -226,10 +238,7 @@ def _w8a8_k_loop(
 
     if use_pair_8w:
         bs_load_ptr = bs_u32_ptr.to(gl.pointer_type(gl.uint64))
-        units_per_blk = row_w >> 3
-        step_1d = units_per_blk >> k_chunk_shift
         cw_2d = (step_1d << 1)[:, None] + zero_b
-        chunk_base = ((row_off - base_off) >> 3) * bpr_u32 + blk_start_u32 * units_per_blk
         d1_2d = d1_1d[:, None] + zero_b
         grp_base = ((rn_local.to(gl.uint32) & 1) << 4)[:, None] + zero_b
 
@@ -261,9 +270,6 @@ def _w8a8_k_loop(
         )
     else:
         bs_load_ptr = bs_u32_ptr
-        units_per_blk = row_w >> 2
-        step_1d = units_per_blk >> k_chunk_shift
-        chunk_base = ((row_off - base_off) >> 2) * bpr_u32 + blk_start_u32 * units_per_blk
         d1_2d = zero_b
         sbit = d1_1d[:, None] * (lane_k * 2)[None, :]
         half_base_bytes = ((rn_local.to(gl.uint32) & 1) << 6)[:, None]
@@ -569,8 +575,10 @@ def gemm_w8a8_tile_matmul(
     split_k=1,
     tile_id=0,
     split_stride=0,
+    uniform_bpb=0,
+    has_row_offsets: gl.constexpr = True,
 ):
-    """Decode variable-row Trellis v4 blocks into LDS and accumulate INT8 WMMAs."""
+    """Decode uniform or variable-row Trellis v4 blocks into LDS and accumulate INT8 WMMAs."""
     if tile_len <= 0:
         return
 
@@ -679,6 +687,8 @@ def gemm_w8a8_tile_matmul(
             evict_b=evict_b,
             a_dot_layout=a_dot_layout,
             b_dot_layout=b_dot_layout,
+            uniform_bpb=uniform_bpb,
+            has_row_offsets=has_row_offsets,
         )
 
     _epilogue_store(

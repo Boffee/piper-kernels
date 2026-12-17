@@ -51,9 +51,8 @@ def extract_u8(w0, w1, w2, w3, kb: gl.constexpr):
 
 @gluon.jit
 def prep_b64_row_2d(
-    off_lo,
-    off_hi,
-    base_off,
+    rel,
+    wb,
     sbase,
     valid_in,
     bpr: gl.constexpr,
@@ -61,17 +60,120 @@ def prep_b64_row_2d(
     z_i32,
     z_i64,
     has_slot: gl.constexpr = False,
+    has_row_offsets: gl.constexpr = True,
 ):
     """Compute clamped 2-D ``(nw, 32)`` unified ``b64`` metadata for one output row."""
-    rel = off_lo - base_off
-    wb = (off_hi - off_lo).to(gl.int32)
-    ne = valid_in & (rel >= 0) & (wb > 0)
-    byte_off = (sbase + gl.maximum(rel, 0) * bpr) if has_slot else (gl.maximum(rel, 0) * bpr)
+    if has_row_offsets:
+        ne = valid_in & (rel >= 0) & (wb > 0)
+        byte_off = (sbase + gl.maximum(rel, 0) * bpr) if has_slot else (gl.maximum(rel, 0) * bpr)
+        wpb_1d = gl.where(ne, (wb >> 2).to(gl.int32), 0)
+        sb_1d = gl.minimum(gl.maximum(wb, 0) * 8, 128 * 12) // 128
+    else:
+        ne = valid_in
+        byte_off = (sbase + rel * bpr) if has_slot else (rel * bpr)
+        wpb_1d = (wb >> 2).to(gl.int32)
+        sb_1d = wb >> 4
     rw = gl.where(ne, byte_off >> 2, 0)[:, None] + z_i64
-    wpb = gl.where(ne, (wb >> 2).to(gl.int32), 0)[:, None] + z_i32
-    sb = (gl.minimum(gl.maximum(wb, 0) * 8, 128 * 12) // 128)[:, None] + z_i32
+    wpb = wpb_1d[:, None] + z_i32
+    sb = sb_1d[:, None] + z_i32
     loff = gl.minimum(t_2d << 1, (gl.maximum(wpb - 1, 0) >> 1) << 1)
     return ne, rw, wpb, sb, loff
+
+
+@gluon.jit
+def load_row_base_off(row_offsets_ptr, has_row_offsets: gl.constexpr = True):
+    """Load scalar row-0 offset when variable-row, else constant 0 (SGPR-hoistable)."""
+    return gl.load(row_offsets_ptr).to(gl.int64) if has_row_offsets else gl.full((), 0, gl.int64)
+
+
+@gluon.jit
+def load_validated_slot_base(
+    slot_offsets_ptr,
+    row_offsets_ptr,
+    slot,
+    roff_slot_stride,
+    max_slot_base,
+    slot_ok,
+    block_size: gl.constexpr,
+    slot_byte_stride=0,
+    has_row_offsets: gl.constexpr = True,
+    check_bounds: gl.constexpr = True,
+    load_boff: gl.constexpr = True,
+):
+    """Load 3-D uniform or 1-D variable-row slot base with 8B (``bs=256``) / 4B alignment check."""
+    if has_row_offsets:
+        slot_align_mask: gl.constexpr = 7 if block_size == 256 else 3
+        sob = slot * roff_slot_stride
+        raw_sb = gl.load(slot_offsets_ptr + slot).to(gl.int64)
+        boff = gl.load(row_offsets_ptr + sob).to(gl.int64) if load_boff else (slot.to(gl.int64) * 0)
+        vbase = (raw_sb >= 0) & ((raw_sb & slot_align_mask) == 0) & slot_ok
+        if check_bounds:
+            vbase = vbase & (raw_sb <= max_slot_base)
+        sbase = gl.where(vbase, raw_sb, 0)
+        return sob, boff, vbase, sbase
+    s64 = slot.to(gl.int64)
+    z64 = s64 * 0
+    return z64, z64, slot_ok, gl.where(slot_ok, s64 * (z64 + slot_byte_stride), 0)
+
+
+@gluon.jit
+def load_row_offset_span(
+    row_offsets_ptr,
+    sob,
+    r64,
+    base_off,
+    sbase,
+    has_slot: gl.constexpr = False,
+    uniform_bpb=0,
+    has_row_offsets: gl.constexpr = True,
+):
+    """Load or synthesize ``(rel, wb)`` (relative per-block offset & byte width) for one row."""
+    if has_row_offsets:
+        off_ptr = (row_offsets_ptr + sob + r64) if has_slot else (row_offsets_ptr + r64)
+        off_lo = gl.load(off_ptr).to(gl.int64)
+        off_hi = gl.load(off_ptr + 1).to(gl.int64)
+        return off_lo - base_off, (off_hi - off_lo).to(gl.int32)
+    z_off = ((sbase * 0) + (r64 * 0)) if has_slot else (r64 * 0)
+    ub64 = z_off + uniform_bpb
+    return r64 * ub64, ub64.to(gl.int32)
+
+
+@gluon.jit
+def load_validated_row_meta(
+    row_offsets_ptr,
+    sob,
+    row_safe,
+    boff,
+    sbase,
+    valid_in,
+    bpr64,
+    block_size: gl.constexpr,
+    has_slot: gl.constexpr = False,
+    uniform_bpb=0,
+    has_row_offsets: gl.constexpr = True,
+):
+    """Load validated per-row Trellis bitstream base, width, and effective ``step_bits``."""
+    num_steps: gl.constexpr = block_size // 2
+    rel, wb = load_row_offset_span(
+        row_offsets_ptr,
+        sob,
+        row_safe,
+        boff,
+        sbase,
+        has_slot=has_slot,
+        uniform_bpb=uniform_bpb,
+        has_row_offsets=has_row_offsets,
+    )
+    if has_row_offsets:
+        ne = valid_in & (rel >= 0) & (wb > 0)
+        rel_bytes = gl.maximum(rel, 0) * bpr64
+        row_base = (sbase + rel_bytes) if has_slot else rel_bytes
+        eff_sb = gl.minimum(gl.maximum(wb, 0) * 8, num_steps * 12) // num_steps
+    else:
+        ne = valid_in
+        row_base = (sbase + rel * bpr64) if has_slot else (rel * bpr64)
+        eff_sb = ((wb.to(gl.uint32) << 3) // num_steps).to(gl.int32)
+    return ne, row_base, wb, eff_sb
 
 
 @gluon.jit
@@ -88,16 +190,25 @@ def load_b64_row_meta(
     z_i32,
     z_i64,
     has_slot: gl.constexpr = False,
+    uniform_bpb=0,
+    has_row_offsets: gl.constexpr = True,
 ):
     """Load clamped 2-D/3-D per-warp ``b64`` row metadata with separate ``rw`` and ``loff``."""
     ok = row_idx < out_features
     r64 = gl.minimum(row_idx, out_features - 1).to(gl.int64)
-    off_ptr = (row_offsets_ptr + sob + r64) if has_slot else (row_offsets_ptr + r64)
-    off_lo = gl.load(off_ptr).to(gl.int64)
-    off_hi = gl.load(off_ptr + 1).to(gl.int64)
+    rel, wb = load_row_offset_span(
+        row_offsets_ptr,
+        sob,
+        r64,
+        base_off,
+        sbase,
+        has_slot=has_slot,
+        uniform_bpb=uniform_bpb,
+        has_row_offsets=has_row_offsets,
+    )
     valid_in = (vbase & ok) if has_slot else ok
     ne, rw, wpb, sb, loff = prep_b64_row_2d(
-        off_lo, off_hi, base_off, sbase, valid_in, bpr, t_2d, z_i32, z_i64, has_slot
+        rel, wb, sbase, valid_in, bpr, t_2d, z_i32, z_i64, has_slot, has_row_offsets
     )
     return ok, r64, ne, rw, loff, wpb, wpb.to(gl.int64), sb
 
@@ -112,10 +223,25 @@ def load_row_meta_2d(
     z_i32,
     z_i64,
     bpr: gl.constexpr,
+    uniform_bpb=0,
+    has_row_offsets: gl.constexpr = True,
 ):
     """Load 2-D dense per-warp ``b64`` row metadata with combined ``rw + loff`` base."""
     rok, rsafe, rne, rw, loff, rwpb, rwpb64, rsb = load_b64_row_meta(
-        row_offsets_ptr, 0, rn, out_features, base_off, 0, True, bpr, t_2d, z_i32, z_i64, False
+        row_offsets_ptr,
+        0,
+        rn,
+        out_features,
+        base_off,
+        0,
+        True,
+        bpr,
+        t_2d,
+        z_i32,
+        z_i64,
+        False,
+        uniform_bpb=uniform_bpb,
+        has_row_offsets=has_row_offsets,
     )
     return rok, rsafe, rne, rwpb, rwpb64, rsb, rw + loff
 
@@ -132,6 +258,8 @@ def prefetch_row_bscales_and_3blks(
     z_i32,
     z_i64,
     bpr: gl.constexpr,
+    uniform_bpb=0,
+    has_row_offsets: gl.constexpr = True,
 ):
     """Load 2-D row metadata, then FIFO-ordered ``block_scales`` BEFORE 3-block weight prefetch."""
     n_halves: gl.constexpr = 2 if bpr > 16 else 1
@@ -141,7 +269,16 @@ def prefetch_row_bscales_and_3blks(
     n_u32_r: gl.constexpr = rem_b // 4 if rem_b > 0 else 1
 
     rok, rsafe, rne, rwpb, rwpb64, rsb, rbase = load_row_meta_2d(
-        row_offsets_ptr, base_off, rn, out_features, t_2d, z_i32, z_i64, bpr
+        row_offsets_ptr,
+        base_off,
+        rn,
+        out_features,
+        t_2d,
+        z_i32,
+        z_i64,
+        bpr,
+        uniform_bpb=uniform_bpb,
+        has_row_offsets=has_row_offsets,
     )
     bs_a0, bs_a1, bs_a2, bs_a3 = load_bscales_u32_4(bscale_u32_ptr, rsafe * (bpr // 4), n_u32_h)
     if n_halves == 2:
@@ -322,7 +459,11 @@ __all__ = [
     "load_b64_evict",
     "load_b64_row_meta",
     "load_bscales_u32_4",
+    "load_row_base_off",
     "load_row_meta_2d",
+    "load_row_offset_span",
+    "load_validated_row_meta",
+    "load_validated_slot_base",
     "prefetch_row_bscales_and_3blks",
     "prep_b64_row_2d",
 ]

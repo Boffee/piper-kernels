@@ -308,11 +308,13 @@ def select_unquantized_prefill_plan(
 
 @dataclass(frozen=True, slots=True)
 class TrellisProjOperands:
-    """Per-projection Trellis metadata tensors and block size."""
+    """Per-projection 3-D Trellis weight tensors and block size."""
 
+    qdata: torch.Tensor
     block_scales: torch.Tensor
-    row_offsets: torch.Tensor
-    slot_offsets: torch.Tensor
+    row_scale: torch.Tensor
+    row_offsets: torch.Tensor | None
+    slot_offsets: torch.Tensor | None
     block_size: int
 
 
@@ -371,14 +373,14 @@ class MoEWeightOperands:
 
     def trellis_proj(self, *, is_down: bool) -> TrellisProjOperands | None:
         bs = self.down_block_scales if is_down else self.gate_up_block_scales
-        if bs is None:
+        scale = self.down_scale if is_down else self.gate_up_scale
+        if bs is None or scale is None:
             return None
+        qdata = self.down_qdata if is_down else self.gate_up_qdata
         ro = self.down_row_offsets if is_down else self.gate_up_row_offsets
         so = self.down_slot_offsets if is_down else self.gate_up_slot_offsets
-        assert ro is not None
-        assert so is not None
         return TrellisProjOperands(
-            bs, ro, so, self.down_block_size if is_down else self.gate_up_block_size
+            qdata, bs, scale, ro, so, self.down_block_size if is_down else self.gate_up_block_size
         )
 
     def tensors(self) -> tuple[torch.Tensor | None, ...]:
@@ -534,12 +536,7 @@ class TrellisProjLaunchOperands:
 
     x_q: torch.Tensor
     x_scale: torch.Tensor
-    qdata: torch.Tensor
-    block_scales: torch.Tensor
-    row_scale: torch.Tensor
-    row_offsets: torch.Tensor
-    slot_offsets: torch.Tensor
-    block_size: int
+    weight: TrellisProjOperands
     routing: ChunkRoutingOperands
     output: torch.Tensor
     out_features: int
@@ -559,12 +556,7 @@ class TrellisUpSwigluOperands:
 
     x_q: torch.Tensor
     x_scale: torch.Tensor
-    qdata: torch.Tensor
-    block_scales: torch.Tensor
-    row_scale: torch.Tensor
-    row_offsets: torch.Tensor
-    slot_offsets: torch.Tensor
-    block_size: int
+    weight: TrellisProjOperands
     routing: ChunkRoutingOperands
     output: torch.Tensor
     inter_size: int
@@ -581,12 +573,7 @@ class TrellisDownFusedOperands:
 
     x_q: torch.Tensor
     x_scale: torch.Tensor
-    qdata: torch.Tensor
-    block_scales: torch.Tensor
-    row_scale: torch.Tensor
-    row_offsets: torch.Tensor
-    slot_offsets: torch.Tensor
-    block_size: int
+    weight: TrellisProjOperands
     routing: ChunkRoutingOperands
     topk_weights_flat: torch.Tensor
     output: torch.Tensor
@@ -602,14 +589,9 @@ class TrellisGluonOperands:
 
     x_q: torch.Tensor
     x_scale: torch.Tensor
-    qdata: torch.Tensor
-    block_scales: torch.Tensor
-    row_scale: torch.Tensor
-    row_offsets: torch.Tensor
-    slot_offsets: torch.Tensor
+    weight: TrellisProjOperands
     buckets: PrefillBucketOperands
     output: torch.Tensor
-    block_size: int
     accumulator_seed: int
     top_k: int = 1
     gather_free: bool = False
@@ -716,6 +698,7 @@ class MoECompileInputs:
     has_slot_map: bool
     split_k: int
     accumulate: bool
+    has_row_offsets: bool = True
 
     @property
     def is_splitk(self) -> bool:

@@ -10,6 +10,7 @@ from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
 from piper_kernels.weights.trellis._nvidia.gemm_w8a8 import gemm_w8a8_tile_matmul
+from piper_kernels.weights.trellis._nvidia.isa import gluon_resolve_slot_base
 
 from ...kernels._tile_helpers import _gluon_unpack_2d_tile_pid
 
@@ -23,6 +24,8 @@ from ...kernels._tile_helpers import _gluon_unpack_2d_tile_pid
         "bscale_slot_stride",
         "rscale_slot_stride",
         "roff_slot_stride",
+        "slot_byte_stride",
+        "uniform_bpb",
         "top_k",
     ]
 )
@@ -46,6 +49,8 @@ def moe_trellis_w8a8_gemm_nvidia_kernel(
     bscale_slot_stride,
     rscale_slot_stride,
     roff_slot_stride,
+    slot_byte_stride,
+    uniform_bpb,
     top_k,
     block_m: gl.constexpr,
     block_n: gl.constexpr,
@@ -54,6 +59,7 @@ def moe_trellis_w8a8_gemm_nvidia_kernel(
     warps_n: gl.constexpr,
     block_size: gl.constexpr,
     gather_free: gl.constexpr = False,
+    has_row_offsets: gl.constexpr = True,
 ):
     """Decode variable-row Trellis v4 MoE blocks into SMEM and run SM80+ ``mma_v2``."""
     n_tiles = (out_features + block_n - 1) // block_n
@@ -68,15 +74,18 @@ def moe_trellis_w8a8_gemm_nvidia_kernel(
     safe_slot = gl.maximum(slot, 0)
     bs_u32_ptr = bs_ptr.to(gl.pointer_type(gl.uint32))
 
-    raw_slot_base = gl.load(slot_offsets_ptr + safe_slot).to(gl.int64)
-    valid_slot = (
-        (raw_slot_base >= 0) & (raw_slot_base < bitstreams_bytes) & ((raw_slot_base & 3) == 0)
+    valid_slot, slot_base_bytes, slot_avail_bytes = gluon_resolve_slot_base(
+        slot_offsets_ptr,
+        safe_slot,
+        True,
+        bitstreams_bytes,
+        slot_byte_stride,
+        block_size=block_size,
+        has_row_offsets=has_row_offsets,
     )
-    slot_base_bytes = gl.where(valid_slot, raw_slot_base, 0)
-    slot_avail_bytes = gl.where(valid_slot, bitstreams_bytes - slot_base_bytes, 0)
+    slot_roff_ptr = (row_offsets_ptr + safe_slot * roff_slot_stride) if has_row_offsets else None
     blk_end = gl.where(valid_slot, blocks_per_row, 0)
     slot_bs_u32_ptr = bs_u32_ptr + (slot_base_bytes >> 2)
-    slot_roff_ptr = row_offsets_ptr + safe_slot * roff_slot_stride
 
     slot_bscale_ptr = b_scale_ptr + safe_slot * bscale_slot_stride
     slot_rscale_ptr = r_scale_ptr + safe_slot * rscale_slot_stride
@@ -107,4 +116,6 @@ def moe_trellis_w8a8_gemm_nvidia_kernel(
         block_size=block_size,
         has_bias=False,
         gather_free=gather_free,
+        uniform_bpb=uniform_bpb,
+        has_row_offsets=has_row_offsets,
     )

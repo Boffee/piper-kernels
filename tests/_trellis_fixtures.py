@@ -14,7 +14,7 @@ def decode_trellis_to_int8(
     bitstreams: torch.Tensor,
     block_scales: torch.Tensor,
     scale: torch.Tensor,
-    row_offsets: torch.Tensor,
+    row_offsets: torch.Tensor | None = None,
     *,
     block_size: int,
     group_size: int,
@@ -315,3 +315,33 @@ def make_trellis_3d(  # noqa: PLR0913 - shared test fixture builder
         logical_dtype=dtype,
         slot_offsets=slot_offsets.to(target_device),
     )
+
+
+def uniform_to_variable(weight: ConvRotTrellisTensor) -> ConvRotTrellisTensor:
+    """Convert a 2-D or 3-D uniform ``ConvRotTrellisTensor`` into equivalent variable-row form."""
+    assert weight.row_offsets is None
+    tensors, meta = weight.as_storage()
+    bs = tensors["bitstreams"].contiguous()
+    bscales = tensors["block_scales"].contiguous()
+    scale = tensors["scale"].contiguous()
+    bpr = int(bscales.shape[-1])
+    rows = int(bscales.shape[-2])
+    row_bytes = int(bs.shape[-1])
+    bpb = row_bytes // bpr if bpr > 0 else 0
+    base_roff = torch.arange(rows + 1, dtype=torch.int32, device=bs.device) * bpb
+    var_tensors: dict[str, torch.Tensor] = {
+        "bitstreams": bs.reshape(-1),
+        "block_scales": bscales,
+        "scale": scale,
+    }
+    if bs.ndim == 3:
+        num_slots = int(bs.shape[0])
+        var_tensors["row_offsets"] = base_roff.unsqueeze(0).expand(num_slots, -1).contiguous()
+        var_tensors["slot_offsets"] = torch.arange(
+            num_slots, dtype=torch.int64, device=bs.device
+        ) * (rows * row_bytes)
+    else:
+        var_tensors["row_offsets"] = base_roff
+    if "act_per_tensor_scale" in tensors:
+        var_tensors["act_per_tensor_scale"] = tensors["act_per_tensor_scale"]
+    return ConvRotTrellisTensor.from_storage(var_tensors, meta)

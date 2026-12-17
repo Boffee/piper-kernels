@@ -1,4 +1,4 @@
-"""Thin mechanical AMD gfx1200/gfx1201 launchers and offline ISA compilers (zero tuning)."""
+"""Thin mechanical AMD gfx1200/gfx1201 launchers and offline ISA compiler (zero tuning)."""
 
 # Triton/Gluon JITFunction grid launches pass constexprs and compiler kwargs dynamically.
 # pyright: reportArgumentType=false, reportCallIssue=false
@@ -6,23 +6,23 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Protocol
 
 import torch
 import triton
 from triton.backends.compiler import GPUTarget
-from triton.experimental.gluon import GluonASTSource
 
 from piper_kernels._triton._amd.grid import dodge_rdna4_wave_cliff
 from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
 from piper_kernels._triton.compiler import (
     TRITON_FLOAT_POINTER_TYPES,
     TritonCompileFn,
-    compile_rdna4_lds_gluon_kernel,
+    compile_gluon_kernel,
     default_triton_compile,
+    opt_ptr,
 )
 from piper_kernels._triton.runtime import acquire_last_cta_counters, device_context
 from piper_kernels.weights.trellis._amd import gemm_w8a8_compiler_options
+from piper_kernels.weights.trellis._layout import uniform_bpb
 
 from ..contracts import MAX_MULTI_GEMV_PROJS, TrellisMultiGemvOperands
 from .kernels import (
@@ -95,34 +95,45 @@ class AmdGemmLaunch:
     accumulator_seed: int = 0
 
 
-class _GluonKernel(Protocol):
-    arg_names: list[str]
+type AmdLaunchSpec = (
+    AmdGemvLaunch | AmdGemvSplitkLaunch | AmdGemvLdsLaunch | AmdGemvFusedLaunch | AmdGemmLaunch
+)
 
 
-def _compile_gluon(
-    kernel: _GluonKernel,
-    signature: dict[str, str],
-    constexprs: dict[str, object],
-    *,
-    target: GPUTarget,
-    options: dict[str, object],
-    compile_fn: TritonCompileFn,
-) -> triton.compiler.CompiledKernel:
-    attrs = {
-        (kernel.arg_names.index(name),): [["tt.divisibility", 16]]
-        for name, ty in signature.items()
-        if ty.startswith("*")
-    }
-    return compile_fn(
-        GluonASTSource(kernel, signature, attrs=attrs, constexprs=constexprs),
-        target,
-        options,
-    )
+def _amd_arg_type(name: str) -> str:
+    if name == "a_ptr":
+        return "*i8"
+    if name.endswith("_u32_ptr"):
+        return "*u32"
+    if name.endswith("_ptr"):
+        if name.startswith(("bs", "bscale", "b_scale")):
+            return "*u8"
+        if "scale" in name:
+            return "*fp32"
+        return "*i32"
+    return "i32"
 
 
 def _float_tys(input_dtype: torch.dtype, bias_dtype: torch.dtype | None) -> tuple[str, str]:
     out_ty = TRITON_FLOAT_POINTER_TYPES[input_dtype]
     return out_ty, out_ty if bias_dtype is None else TRITON_FLOAT_POINTER_TYPES[bias_dtype]
+
+
+def _alloc_splitk_scratch(
+    dev: torch.device,
+    *,
+    is_splitk: bool,
+    split_k: int,
+    m: int,
+    n: int,
+    num_tiles: int,
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    if not is_splitk:
+        return None, None
+    return (
+        torch.empty((split_k, m, n), device=dev, dtype=torch.int32),
+        acquire_last_cta_counters(dev, num_tiles),
+    )
 
 
 def _multi_proj_args(slots: TrellisMultiGemvOperands) -> list[object]:
@@ -137,124 +148,97 @@ def _multi_proj_args(slots: TrellisMultiGemvOperands) -> list[object]:
             slots.row_offsets[i],
             slots.outputs[i],
             slots.ns[i],
+            slots.uniform_bpbs[i],
         )
     ]
 
 
-def _multi_proj_signature(out_ty: str, bias_ty: str, *, include_bpr: bool) -> dict[str, str]:
-    sig: dict[str, str] = {"xq_u32_ptr": "*u32", "x_scale_ptr": "*fp32"}
+def _multi_proj_overrides(
+    out_ty: str, bias_ty: str, *, has_row_offsets: bool
+) -> dict[str, str | None]:
+    ov: dict[str, str | None] = {}
     for i in range(MAX_MULTI_GEMV_PROJS):
-        sig.update(
-            {
-                f"bs{i}_ptr": "*u8",
-                f"bscale{i}_ptr": "*u8",
-                f"rscale{i}_ptr": "*fp32",
-                f"bias{i}_ptr": bias_ty,
-                f"roff{i}_ptr": "*i32",
-                f"out{i}_ptr": out_ty,
-                f"n{i}": "i32",
-            }
-        )
-    sig["rows"] = "i32"
-    if include_bpr:
-        sig["blocks_per_row"] = "i32"
-    return sig
-
-
-def _multiwarp_single_signature(out_ty: str, bias_ty: str) -> dict[str, str]:
-    return {
-        "xq_u32_ptr": "*u32",
-        "x_scale_ptr": "*fp32",
-        "bs_u8_ptr": "*u8",
-        "bscale_u8_ptr": "*u8",
-        "rscale_ptr": "*fp32",
-        "bias_ptr": bias_ty,
-        "row_offsets_ptr": "*i32",
-        "out_ptr": out_ty,
-        "rows": "i32",
-        "out_features": "i32",
-    }
+        ov[f"bias{i}_ptr"] = bias_ty
+        ov[f"roff{i}_ptr"] = opt_ptr(has_row_offsets, "*i32")
+        ov[f"out{i}_ptr"] = out_ty
+    return ov
 
 
 def _gemv_fused_constexprs(
-    spec: AmdGemvFusedLaunch, *, in_features: int, has_bias: bool
+    spec: AmdGemvFusedLaunch, *, in_features: int, has_bias: bool, has_row_offsets: bool
 ) -> dict[str, object]:
     return {
         "in_features": in_features,
         "block_m": spec.block_m,
         "nw": spec.num_warps,
         "has_bias": has_bias,
+        "has_row_offsets": has_row_offsets,
     }
 
 
 def _gemv_constexprs(
-    spec: AmdGemvLaunch, *, block_size: int, blocks_per_row: int, has_bias: bool
-) -> dict[str, object]:
-    is_splitk = spec.split_k > 1
-    return {
-        "block_size": block_size,
-        "block_m": spec.block_m,
-        "is_splitk": is_splitk,
-        "has_bias": has_bias,
-        "unroll_k": spec.unroll_k,
-        "fast_bpr2": (not is_splitk) and (spec.block_m == 1) and (blocks_per_row == 2),
-    }
-
-
-def _gemv_multi_constexprs(
     spec: AmdGemvLaunch,
     *,
-    num_projs: int,
     block_size: int,
     blocks_per_row: int,
-    bias_mask: int,
+    has_row_offsets: bool,
+    has_bias: bool = False,
+    num_projs: int = 1,
+    bias_mask: int = 0,
 ) -> dict[str, object]:
-    return {
-        "num_projs": num_projs,
+    is_splitk = num_projs == 1 and spec.split_k > 1
+    out: dict[str, object] = {
         "block_size": block_size,
         "block_m": spec.block_m,
-        "bias_mask": bias_mask,
         "unroll_k": spec.unroll_k,
-        "fast_bpr2": (spec.block_m == 1) and (blocks_per_row == 2),
+        "fast_bpr2": (not is_splitk) and (spec.block_m == 1) and (blocks_per_row == 2),
+        "has_row_offsets": has_row_offsets,
     }
+    if num_projs > 1:
+        out.update(num_projs=num_projs, bias_mask=bias_mask)
+    else:
+        out.update(is_splitk=is_splitk, has_bias=has_bias)
+    return out
 
 
-def _multiwarp_splitk_constexprs(spec: AmdGemvSplitkLaunch, *, has_bias: bool) -> dict[str, object]:
+def _multiwarp_splitk_constexprs(
+    spec: AmdGemvSplitkLaunch, *, has_bias: bool, has_row_offsets: bool
+) -> dict[str, object]:
     return {
         "warps_k": spec.num_warps,
         "bpw_k": spec.bpw_k,
         "block_m": spec.block_m,
         "has_bias": has_bias,
+        "has_row_offsets": has_row_offsets,
     }
 
 
-def _multiwarp_lds_constexprs(
-    spec: AmdGemvLdsLaunch, *, blocks_per_row: int, has_bias: bool
+def _lds_constexprs(
+    spec: AmdGemvLdsLaunch,
+    *,
+    blocks_per_row: int,
+    has_row_offsets: bool,
+    has_bias: bool = False,
+    num_projs: int = 1,
+    bias_mask: int = 0,
 ) -> dict[str, object]:
-    return {
+    out: dict[str, object] = {
         "nw": spec.num_warps,
         "block_m": spec.block_m,
         "multi_row": spec.rows_per_warp > 1,
         "bpr": blocks_per_row,
-        "has_bias": has_bias,
+        "has_row_offsets": has_row_offsets,
     }
+    if num_projs > 1:
+        out.update(num_projs=num_projs, bias_mask=bias_mask)
+    else:
+        out["has_bias"] = has_bias
+    return out
 
 
-def _multi_lds_constexprs(
-    spec: AmdGemvLdsLaunch, *, num_projs: int, blocks_per_row: int, bias_mask: int
+def _gemm_constexprs(
+    spec: AmdGemmLaunch, *, block_size: int, has_bias: bool, has_row_offsets: bool
 ) -> dict[str, object]:
-    return {
-        "num_projs": num_projs,
-        "nw": spec.num_warps,
-        "block_m": spec.block_m,
-        "multi_row": spec.rows_per_warp > 1,
-        "bpr": blocks_per_row,
-        "bias_mask": bias_mask,
-    }
-
-
-def _gemm_constexprs(spec: AmdGemmLaunch, *, block_size: int, has_bias: bool) -> dict[str, object]:
-    is_splitk = spec.split_k > 1
     return {
         "block_m": spec.block_m,
         "block_n": spec.block_n,
@@ -264,10 +248,11 @@ def _gemm_constexprs(spec: AmdGemmLaunch, *, block_size: int, has_bias: bool) ->
         "block_size": block_size,
         "has_bias": has_bias,
         "accumulator_seed": spec.accumulator_seed,
-        "is_splitk": is_splitk,
+        "is_splitk": spec.split_k > 1,
         "group_m": spec.group_m,
         "num_stages": spec.num_stages,
         "evict_b": spec.evict_b,
+        "has_row_offsets": has_row_offsets,
     }
 
 
@@ -276,7 +261,7 @@ def launch_gemv_fused(
     bitstreams: torch.Tensor,
     block_scales: torch.Tensor,
     scale: torch.Tensor,
-    row_offsets: torch.Tensor,
+    row_offsets: torch.Tensor | None,
     bias: torch.Tensor | None,
     output: torch.Tensor,
     *,
@@ -284,7 +269,12 @@ def launch_gemv_fused(
 ) -> None:
     """Launch the single-kernel AMD fused rotate+quant+Trellis GEMV."""
     rows, in_features = input_2d.shape
-    constexprs = _gemv_fused_constexprs(spec, in_features=in_features, has_bias=bias is not None)
+    constexprs = _gemv_fused_constexprs(
+        spec,
+        in_features=in_features,
+        has_bias=bias is not None,
+        has_row_offsets=row_offsets is not None,
+    )
     with device_context(input_2d.device):
         trellis_fused_rotquant_gemv_amd_kernel[(spec.grid_n,)](
             input_2d,
@@ -297,43 +287,11 @@ def launch_gemv_fused(
             rows,
             block_scales.shape[0],
             spec.rows_per_warp,
+            uniform_bpb(bitstreams, block_scales, row_offsets),
             **constexprs,
             num_warps=spec.num_warps,
             **lds_only_fence_options(True),
         )
-
-
-def compile_gemv_fused(
-    target: GPUTarget,
-    input_dtype: torch.dtype,
-    bias_dtype: torch.dtype | None = None,
-    compile_fn: TritonCompileFn = default_triton_compile,
-    *,
-    spec: AmdGemvFusedLaunch,
-    in_features: int,
-) -> triton.compiler.CompiledKernel:
-    """Compile the AMD single-launch fused rotate+quant+Trellis GEMV offline."""
-    in_ty, bias_ty = _float_tys(input_dtype, bias_dtype)
-    sig = {
-        "x_ptr": in_ty,
-        "bs_u8_ptr": "*u8",
-        "bscale_u8_ptr": "*u8",
-        "rscale_ptr": "*fp32",
-        "bias_ptr": bias_ty,
-        "row_offsets_ptr": "*i32",
-        "out_ptr": in_ty,
-        "rows": "i32",
-        "out_features": "i32",
-        "rows_per_warp": "i32",
-    }
-    return compile_rdna4_lds_gluon_kernel(
-        trellis_fused_rotquant_gemv_amd_kernel,
-        target,
-        sig,
-        _gemv_fused_constexprs(spec, in_features=in_features, has_bias=bias_dtype is not None),
-        num_warps=spec.num_warps,
-        compile_fn=compile_fn,
-    )
 
 
 def launch_gemv(
@@ -342,7 +300,7 @@ def launch_gemv(
     bitstreams: torch.Tensor,
     block_scales: torch.Tensor,
     scale: torch.Tensor,
-    row_offsets: torch.Tensor,
+    row_offsets: torch.Tensor | None,
     bias: torch.Tensor | None,
     output: torch.Tensor,
     *,
@@ -351,30 +309,25 @@ def launch_gemv(
     """Launch AMD wave32 ``v_dot4_i32_i8`` W8A8 GEMV."""
     m, in_features = input_qdata.shape
     n, blocks_per_row = block_scales.shape
-    is_splitk = spec.split_k > 1
-    row_scale = scale.reshape(-1)
     m_tiles = triton.cdiv(m, spec.block_m)
-    grid = (spec.grid_n, m_tiles, spec.split_k)
     constexprs = _gemv_constexprs(
         spec,
         block_size=in_features // blocks_per_row,
         blocks_per_row=blocks_per_row,
         has_bias=bias is not None,
+        has_row_offsets=row_offsets is not None,
     )
     dev = input_qdata.device
     with device_context(dev):
-        if is_splitk:
-            partial = torch.empty((spec.split_k, m, n), device=dev, dtype=torch.int32)
-            done_cnt = acquire_last_cta_counters(dev, n * m_tiles)
-        else:
-            partial = None
-            done_cnt = None
-        trellis_int8_dot4_gemv_amd_kernel[grid](
+        partial, done_cnt = _alloc_splitk_scratch(
+            dev, is_splitk=spec.split_k > 1, split_k=spec.split_k, m=m, n=n, num_tiles=n * m_tiles
+        )
+        trellis_int8_dot4_gemv_amd_kernel[(spec.grid_n, m_tiles, spec.split_k)](
             input_qdata.view(torch.uint32),
             input_scale.reshape(-1),
             bitstreams.view(-1),
             block_scales,
-            row_scale,
+            scale.reshape(-1),
             bias,
             row_offsets,
             output,
@@ -384,55 +337,10 @@ def launch_gemv(
             n,
             blocks_per_row,
             spec.split_k,
+            uniform_bpb(bitstreams, block_scales, row_offsets),
             **constexprs,
             num_warps=spec.num_warps,
         )
-
-
-def compile_gemv(
-    target: GPUTarget,
-    input_dtype: torch.dtype,
-    bias_dtype: torch.dtype | None = None,
-    compile_fn: TritonCompileFn = default_triton_compile,
-    *,
-    spec: AmdGemvLaunch,
-    block_size: int,
-    blocks_per_row: int,
-) -> triton.compiler.CompiledKernel:
-    """Compile the AMD wave32 ``v_dot4_i32_i8`` W8A8 GEMV kernel offline."""
-    constexprs = _gemv_constexprs(
-        spec, block_size=block_size, blocks_per_row=blocks_per_row, has_bias=bias_dtype is not None
-    )
-    is_splitk = bool(constexprs["is_splitk"])
-    has_bias = bool(constexprs["has_bias"])
-    out_ty = TRITON_FLOAT_POINTER_TYPES[input_dtype]
-    sig: dict[str, str] = {
-        "xq_u32_ptr": "*u32",
-        "x_scale_ptr": "*fp32",
-        "bs_u8_ptr": "*u8",
-        "bscale_u8_ptr": "*u8",
-        "rscale_ptr": "*fp32",
-        **({"bias_ptr": TRITON_FLOAT_POINTER_TYPES[bias_dtype]} if has_bias and bias_dtype else {}),
-        "row_offsets_ptr": "*i32",
-        "out_ptr": out_ty,
-        **({"partial_ptr": "*i32", "done_cnt_ptr": "*i32"} if is_splitk else {}),
-        "rows": "i32",
-        "out_features": "i32",
-        "blocks_per_row": "i32",
-        "split_k": "i32",
-    }
-    if not has_bias:
-        constexprs = {"bias_ptr": None, **constexprs}
-    if not is_splitk:
-        constexprs = {"partial_ptr": None, "done_cnt_ptr": None, **constexprs}
-    return _compile_gluon(
-        trellis_int8_dot4_gemv_amd_kernel,
-        sig,
-        constexprs,
-        target=target,
-        options={"num_warps": spec.num_warps},
-        compile_fn=compile_fn,
-    )
 
 
 def launch_gemv_multi(
@@ -444,12 +352,13 @@ def launch_gemv_multi(
 ) -> None:
     """Launch fused AMD multi-projection W8A8 GEMV across 2..4 aligned siblings."""
     grid = (spec.grid_n, triton.cdiv(slots.m, spec.block_m))
-    constexprs = _gemv_multi_constexprs(
+    constexprs = _gemv_constexprs(
         spec,
         num_projs=slots.num_projs,
         block_size=slots.block_size,
         blocks_per_row=slots.blocks_per_row,
         bias_mask=slots.bias_mask,
+        has_row_offsets=slots.has_row_offsets,
     )
     with device_context(input_qdata.device):
         trellis_int8_dot4_multi_gemv_amd_kernel[grid](
@@ -463,43 +372,13 @@ def launch_gemv_multi(
         )
 
 
-def compile_gemv_multi(
-    target: GPUTarget,
-    input_dtype: torch.dtype,
-    bias_dtype: torch.dtype | None = None,
-    compile_fn: TritonCompileFn = default_triton_compile,
-    *,
-    spec: AmdGemvLaunch,
-    num_projs: int,
-    block_size: int,
-    blocks_per_row: int,
-) -> triton.compiler.CompiledKernel:
-    """Compile the AMD multi-projection W8A8 GEMV kernel offline."""
-    out_ty, bias_ty = _float_tys(input_dtype, bias_dtype)
-    bias_mask = ((1 << num_projs) - 1) if bias_dtype is not None else 0
-    return _compile_gluon(
-        trellis_int8_dot4_multi_gemv_amd_kernel,
-        _multi_proj_signature(out_ty, bias_ty, include_bpr=True),
-        _gemv_multi_constexprs(
-            spec,
-            num_projs=num_projs,
-            block_size=block_size,
-            blocks_per_row=blocks_per_row,
-            bias_mask=bias_mask,
-        ),
-        target=target,
-        options={"num_warps": spec.num_warps},
-        compile_fn=compile_fn,
-    )
-
-
 def launch_gemv_multiwarp_splitk(
     input_qdata: torch.Tensor,
     input_scale: torch.Tensor,
     bitstreams: torch.Tensor,
     block_scales: torch.Tensor,
     scale: torch.Tensor,
-    row_offsets: torch.Tensor,
+    row_offsets: torch.Tensor | None,
     bias: torch.Tensor | None,
     output: torch.Tensor,
     *,
@@ -508,7 +387,9 @@ def launch_gemv_multiwarp_splitk(
     """Launch AMD multi-warp in-CTA Split-K prepared Trellis GEMV."""
     n = block_scales.shape[0]
     grid_n = dodge_rdna4_wave_cliff(n, spec.num_warps)
-    constexprs = _multiwarp_splitk_constexprs(spec, has_bias=bias is not None)
+    constexprs = _multiwarp_splitk_constexprs(
+        spec, has_bias=bias is not None, has_row_offsets=row_offsets is not None
+    )
     with device_context(input_qdata.device):
         trellis_int8_dot4_splitk_gemv_amd_kernel[(grid_n,)](
             input_qdata.view(torch.uint32),
@@ -521,30 +402,11 @@ def launch_gemv_multiwarp_splitk(
             output,
             input_qdata.shape[0],
             n,
+            uniform_bpb(bitstreams, block_scales, row_offsets),
             **constexprs,
             num_warps=spec.num_warps,
             **lds_only_fence_options(True),
         )
-
-
-def compile_gemv_multiwarp_splitk(
-    target: GPUTarget,
-    input_dtype: torch.dtype,
-    bias_dtype: torch.dtype | None = None,
-    compile_fn: TritonCompileFn = default_triton_compile,
-    *,
-    spec: AmdGemvSplitkLaunch,
-) -> triton.compiler.CompiledKernel:
-    """Compile the AMD multi-warp in-CTA Split-K prepared Trellis GEMV kernel offline."""
-    out_ty, bias_ty = _float_tys(input_dtype, bias_dtype)
-    return compile_rdna4_lds_gluon_kernel(
-        trellis_int8_dot4_splitk_gemv_amd_kernel,
-        target,
-        _multiwarp_single_signature(out_ty, bias_ty),
-        _multiwarp_splitk_constexprs(spec, has_bias=bias_dtype is not None),
-        num_warps=spec.num_warps,
-        compile_fn=compile_fn,
-    )
 
 
 def launch_gemv_multiwarp_lds(
@@ -553,7 +415,7 @@ def launch_gemv_multiwarp_lds(
     bitstreams: torch.Tensor,
     block_scales: torch.Tensor,
     scale: torch.Tensor,
-    row_offsets: torch.Tensor,
+    row_offsets: torch.Tensor | None,
     bias: torch.Tensor | None,
     output: torch.Tensor,
     *,
@@ -564,8 +426,11 @@ def launch_gemv_multiwarp_lds(
     grid_n = dodge_rdna4_wave_cliff(
         triton.cdiv(n, spec.num_warps * spec.rows_per_warp), spec.num_warps
     )
-    constexprs = _multiwarp_lds_constexprs(
-        spec, blocks_per_row=blocks_per_row, has_bias=bias is not None
+    constexprs = _lds_constexprs(
+        spec,
+        blocks_per_row=blocks_per_row,
+        has_bias=bias is not None,
+        has_row_offsets=row_offsets is not None,
     )
     with device_context(input_qdata.device):
         trellis_int8_dot4_lds_gemv_amd_kernel[(grid_n,)](
@@ -580,34 +445,11 @@ def launch_gemv_multiwarp_lds(
             input_qdata.shape[0],
             n,
             spec.rows_per_warp,
+            uniform_bpb(bitstreams, block_scales, row_offsets),
             **constexprs,
             num_warps=spec.num_warps,
             **lds_only_fence_options(True),
         )
-
-
-def compile_gemv_multiwarp_lds(
-    target: GPUTarget,
-    input_dtype: torch.dtype,
-    bias_dtype: torch.dtype | None = None,
-    compile_fn: TritonCompileFn = default_triton_compile,
-    *,
-    spec: AmdGemvLdsLaunch,
-    blocks_per_row: int,
-) -> triton.compiler.CompiledKernel:
-    """Compile the AMD multi-warp LDS-cached prepared Trellis GEMV kernel offline."""
-    out_ty, bias_ty = _float_tys(input_dtype, bias_dtype)
-    sig = {**_multiwarp_single_signature(out_ty, bias_ty), "rows_per_warp": "i32"}
-    return compile_rdna4_lds_gluon_kernel(
-        trellis_int8_dot4_lds_gemv_amd_kernel,
-        target,
-        sig,
-        _multiwarp_lds_constexprs(
-            spec, blocks_per_row=blocks_per_row, has_bias=bias_dtype is not None
-        ),
-        num_warps=spec.num_warps,
-        compile_fn=compile_fn,
-    )
 
 
 def launch_gemv_multi_lds(
@@ -621,11 +463,12 @@ def launch_gemv_multi_lds(
     cta_n = spec.num_warps * spec.rows_per_warp
     total_ctas = sum(triton.cdiv(slots.ns[i], cta_n) for i in range(slots.num_projs))
     grid_n = dodge_rdna4_wave_cliff(total_ctas, spec.num_warps)
-    constexprs = _multi_lds_constexprs(
+    constexprs = _lds_constexprs(
         spec,
         num_projs=slots.num_projs,
         blocks_per_row=slots.blocks_per_row,
         bias_mask=slots.bias_mask,
+        has_row_offsets=slots.has_row_offsets,
     )
     with device_context(input_qdata.device):
         trellis_int8_dot4_multi_lds_gemv_amd_kernel[(grid_n,)](
@@ -640,39 +483,13 @@ def launch_gemv_multi_lds(
         )
 
 
-def compile_gemv_multi_lds(
-    target: GPUTarget,
-    input_dtype: torch.dtype,
-    bias_dtype: torch.dtype | None = None,
-    compile_fn: TritonCompileFn = default_triton_compile,
-    *,
-    spec: AmdGemvLdsLaunch,
-    num_projs: int,
-    blocks_per_row: int,
-) -> triton.compiler.CompiledKernel:
-    """Compile the AMD multi-warp LDS sibling-projection GEMV kernel offline."""
-    out_ty, bias_ty = _float_tys(input_dtype, bias_dtype)
-    bias_mask = ((1 << num_projs) - 1) if bias_dtype is not None else 0
-    sig = {**_multi_proj_signature(out_ty, bias_ty, include_bpr=False), "rows_per_warp": "i32"}
-    return compile_rdna4_lds_gluon_kernel(
-        trellis_int8_dot4_multi_lds_gemv_amd_kernel,
-        target,
-        sig,
-        _multi_lds_constexprs(
-            spec, num_projs=num_projs, blocks_per_row=blocks_per_row, bias_mask=bias_mask
-        ),
-        num_warps=spec.num_warps,
-        compile_fn=compile_fn,
-    )
-
-
 def launch_gemm(
     input_qdata: torch.Tensor,
     input_scale: torch.Tensor,
     bitstreams: torch.Tensor,
     block_scales: torch.Tensor,
     scale: torch.Tensor,
-    row_offsets: torch.Tensor,
+    row_offsets: torch.Tensor | None,
     bias: torch.Tensor | None,
     output: torch.Tensor,
     *,
@@ -686,25 +503,31 @@ def launch_gemm(
     is_splitk = spec.split_k > 1
     blk_per_split = triton.cdiv(blocks_per_row, spec.split_k)
     constexprs = _gemm_constexprs(
-        spec, block_size=in_features // blocks_per_row, has_bias=bias is not None
+        spec,
+        block_size=in_features // blocks_per_row,
+        has_bias=bias is not None,
+        has_row_offsets=row_offsets is not None,
     )
-    compiler_options = gemm_w8a8_compiler_options()
     dev = input_qdata.device
 
     with device_context(dev):
-        if is_splitk:
-            partial = torch.empty((spec.split_k, m, n), device=dev, dtype=torch.int32)
-            done_cnt = acquire_last_cta_counters(dev, m_tiles * n_tiles)
-            grid: tuple[int, ...] = (n_tiles, m_tiles, spec.split_k)
-        else:
-            partial = None
-            done_cnt = None
-            grid = (m_tiles * n_tiles,) if spec.group_m > 0 else (n_tiles, m_tiles)
-
+        partial, done_cnt = _alloc_splitk_scratch(
+            dev,
+            is_splitk=is_splitk,
+            split_k=spec.split_k,
+            m=m,
+            n=n,
+            num_tiles=m_tiles * n_tiles,
+        )
+        grid: tuple[int, ...] = (
+            (n_tiles, m_tiles, spec.split_k)
+            if is_splitk
+            else ((m_tiles * n_tiles,) if spec.group_m > 0 else (n_tiles, m_tiles))
+        )
         trellis_w8a8_gemm_amd_kernel[grid](
             input_qdata,
             input_scale,
-            bitstreams,
+            bitstreams.view(-1),
             block_scales,
             scale,
             row_offsets,
@@ -717,49 +540,132 @@ def launch_gemm(
             blocks_per_row,
             blk_per_split,
             spec.split_k,
+            uniform_bpb(bitstreams, block_scales, row_offsets),
             **constexprs,
-            **compiler_options,
+            **gemm_w8a8_compiler_options(),
             num_warps=spec.num_warps,
         )
 
 
-def compile_gemm(
+def compile_spec(
     target: GPUTarget,
     input_dtype: torch.dtype,
     bias_dtype: torch.dtype | None = None,
     compile_fn: TritonCompileFn = default_triton_compile,
     *,
-    spec: AmdGemmLaunch,
+    spec: AmdLaunchSpec,
     block_size: int,
+    in_features: int,
+    num_projs: int = 1,
+    has_row_offsets: bool = True,
 ) -> triton.compiler.CompiledKernel:
-    """Compile the AMD LDS W8A8 WMMA GEMM kernel offline."""
-    is_splitk = spec.split_k > 1
+    """Compile any resolved AMD Trellis linear launch spec offline."""
     out_ty, bias_ty = _float_tys(input_dtype, bias_dtype)
-    constexprs = _gemm_constexprs(spec, block_size=block_size, has_bias=bias_dtype is not None)
-    sig: dict[str, str] = {
-        "a_ptr": "*i8",
-        "a_scale_ptr": "*fp32",
-        "bs_ptr": "*u8",
-        "b_scale_ptr": "*u8",
-        "r_scale_ptr": "*fp32",
-        "row_offsets_ptr": "*i32",
-        "bias_ptr": bias_ty,
-        "out_ptr": out_ty,
-        **({"partial_ptr": "*i32", "done_cnt_ptr": "*i32"} if is_splitk else {}),
-        "m": "i32",
-        "n": "i32",
-        "blocks_per_row": "i32",
-        "blk_per_split": "i32",
-        "split_k": "i32",
-    }
-    if not is_splitk:
-        constexprs = {"partial_ptr": None, "done_cnt_ptr": None, **constexprs}
-    return _compile_gluon(
-        trellis_w8a8_gemm_amd_kernel,
-        sig,
-        constexprs,
-        target=target,
-        options={"num_warps": spec.num_warps, **gemm_w8a8_compiler_options()},
+    has_bias = bias_dtype is not None
+    blocks_per_row = in_features // block_size
+    options: dict[str, object] | None = None
+    overrides: dict[str, str | None]
+
+    if isinstance(spec, AmdGemvFusedLaunch):
+        kernel = trellis_fused_rotquant_gemv_amd_kernel
+        constexprs = _gemv_fused_constexprs(
+            spec, in_features=in_features, has_bias=has_bias, has_row_offsets=has_row_offsets
+        )
+        overrides = {
+            "x_ptr": out_ty,
+            "bias_ptr": bias_ty,
+            "row_offsets_ptr": opt_ptr(has_row_offsets, "*i32"),
+            "out_ptr": out_ty,
+        }
+        options = lds_only_fence_options(True)
+    elif isinstance(spec, AmdGemvSplitkLaunch):
+        kernel = trellis_int8_dot4_splitk_gemv_amd_kernel
+        constexprs = _multiwarp_splitk_constexprs(
+            spec, has_bias=has_bias, has_row_offsets=has_row_offsets
+        )
+        overrides = {
+            "bias_ptr": bias_ty,
+            "row_offsets_ptr": opt_ptr(has_row_offsets, "*i32"),
+            "out_ptr": out_ty,
+        }
+        options = lds_only_fence_options(True)
+    elif isinstance(spec, AmdGemvLdsLaunch):
+        is_multi = num_projs > 1
+        kernel = (
+            trellis_int8_dot4_multi_lds_gemv_amd_kernel
+            if is_multi
+            else trellis_int8_dot4_lds_gemv_amd_kernel
+        )
+        bias_mask = ((1 << num_projs) - 1) if has_bias else 0
+        constexprs = _lds_constexprs(
+            spec,
+            blocks_per_row=blocks_per_row,
+            has_bias=has_bias,
+            num_projs=num_projs,
+            bias_mask=bias_mask,
+            has_row_offsets=has_row_offsets,
+        )
+        overrides = (
+            _multi_proj_overrides(out_ty, bias_ty, has_row_offsets=has_row_offsets)
+            if is_multi
+            else {
+                "bias_ptr": bias_ty,
+                "row_offsets_ptr": opt_ptr(has_row_offsets, "*i32"),
+                "out_ptr": out_ty,
+            }
+        )
+        options = lds_only_fence_options(True)
+    elif isinstance(spec, AmdGemvLaunch):
+        is_multi = num_projs > 1
+        kernel = (
+            trellis_int8_dot4_multi_gemv_amd_kernel
+            if is_multi
+            else trellis_int8_dot4_gemv_amd_kernel
+        )
+        bias_mask = ((1 << num_projs) - 1) if has_bias else 0
+        constexprs = _gemv_constexprs(
+            spec,
+            block_size=block_size,
+            blocks_per_row=blocks_per_row,
+            has_bias=has_bias,
+            num_projs=num_projs,
+            bias_mask=bias_mask,
+            has_row_offsets=has_row_offsets,
+        )
+        if is_multi:
+            overrides = _multi_proj_overrides(out_ty, bias_ty, has_row_offsets=has_row_offsets)
+        else:
+            is_splitk = spec.split_k > 1
+            overrides = {
+                "bias_ptr": None if bias_dtype is None else TRITON_FLOAT_POINTER_TYPES[bias_dtype],
+                "row_offsets_ptr": opt_ptr(has_row_offsets, "*i32"),
+                "out_ptr": out_ty,
+                "partial_ptr": opt_ptr(is_splitk, "*i32"),
+                "done_cnt_ptr": opt_ptr(is_splitk, "*i32"),
+            }
+    else:
+        kernel = trellis_w8a8_gemm_amd_kernel
+        is_splitk = spec.split_k > 1
+        constexprs = _gemm_constexprs(
+            spec, block_size=block_size, has_bias=has_bias, has_row_offsets=has_row_offsets
+        )
+        overrides = {
+            "row_offsets_ptr": opt_ptr(has_row_offsets, "*i32"),
+            "bias_ptr": bias_ty,
+            "out_ptr": out_ty,
+            "partial_ptr": opt_ptr(is_splitk, "*i32"),
+            "done_cnt_ptr": opt_ptr(is_splitk, "*i32"),
+        }
+        options = gemm_w8a8_compiler_options()
+
+    return compile_gluon_kernel(
+        kernel,
+        target,
+        constexprs=constexprs,
+        overrides=overrides,
+        default_arg_type=_amd_arg_type,
+        options=options,
+        num_warps=spec.num_warps,
         compile_fn=compile_fn,
     )
 
@@ -771,13 +677,8 @@ __all__ = [
     "AmdGemvLdsLaunch",
     "AmdGemvMultiWarpLaunch",
     "AmdGemvSplitkLaunch",
-    "compile_gemm",
-    "compile_gemv",
-    "compile_gemv_fused",
-    "compile_gemv_multi",
-    "compile_gemv_multi_lds",
-    "compile_gemv_multiwarp_lds",
-    "compile_gemv_multiwarp_splitk",
+    "AmdLaunchSpec",
+    "compile_spec",
     "launch_gemm",
     "launch_gemv",
     "launch_gemv_fused",

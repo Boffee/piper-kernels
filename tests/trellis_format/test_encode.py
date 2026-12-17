@@ -114,18 +114,13 @@ def test_from_hp_round_trips_through_int8_decode(code_bits: float, min_sqnr_db: 
     layout = TrellisLayout.from_code_bits(256, code_bits)
     assert encoded.block_size == layout.block_size == 256
     assert encoded.dtype == torch.bfloat16
-    assert encoded.bitstreams.shape == (48 * 4 * layout.bytes_per_block,)
+    assert encoded.bitstreams.shape == (48, 4 * layout.bytes_per_block)
     assert encoded.bitstreams.dtype == torch.uint8
     assert encoded.block_scales.shape == (48, 4)
     assert encoded.block_scales.dtype == torch.uint8
     assert encoded.scale.shape == (48, 1)
     assert encoded.scale.dtype == torch.float32
-    assert encoded.row_offsets.shape == (49,)
-    assert encoded.row_offsets.dtype == torch.int32
-    assert torch.equal(
-        encoded.row_offsets.cpu(),
-        torch.arange(49, dtype=torch.int32) * layout.bytes_per_block,
-    )
+    assert encoded.row_offsets is None
     assert decoded.dtype == torch.bfloat16
     assert _sqnr_db(weight, decoded.dequantize(torch.float32)) > min_sqnr_db
     assert _sqnr_db(weight, encoded.dequantize(torch.float32)) > min_sqnr_db
@@ -215,11 +210,14 @@ def test_from_hp_encodes_zero_rows_and_no_rows() -> None:
 
     assert bool(torch.isfinite(encoded.scale).all())
     assert float(decoded.abs().max()) < 1e-5
-    for item in (empty, empty_var):
-        assert item.bitstreams.shape == (0,)
-        assert item.row_offsets.shape == (1,)
-        assert int(item.row_offsets[0].item()) == 0
-        assert item.scale.shape == (0, 1)
+    assert empty.bitstreams.shape == (0, TrellisLayout.from_code_bits(256, 4.0).bytes_per_block)
+    assert empty.row_offsets is None
+    assert empty.scale.shape == (0, 1)
+    assert empty_var.bitstreams.shape == (0,)
+    assert empty_var.row_offsets is not None
+    assert empty_var.row_offsets.shape == (1,)
+    assert int(empty_var.row_offsets[0].item()) == 0
+    assert empty_var.scale.shape == (0, 1)
 
 
 @pytest.mark.gpu
@@ -301,12 +299,18 @@ def test_from_hp_explicit_block_size_and_uniform_tensor_code_bits(
     assert scalar_enc.block_size == expected_block
     assert scalar_enc.block_scales.shape == (4, cols // expected_block)
     assert scalar_enc.bitstreams.shape == (
-        4 * (cols // expected_block) * expected_layout.bytes_per_block,
+        4,
+        (cols // expected_block) * expected_layout.bytes_per_block,
     )
-    assert torch.equal(scalar_enc.bitstreams, tensor_enc.bitstreams)
+    assert scalar_enc.row_offsets is None
+    assert tensor_enc.row_offsets is not None
+    assert torch.equal(scalar_enc.bitstreams.reshape(-1), tensor_enc.bitstreams)
     assert torch.equal(scalar_enc.block_scales, tensor_enc.block_scales)
     assert torch.equal(scalar_enc.scale, tensor_enc.scale)
-    assert torch.equal(scalar_enc.row_offsets, tensor_enc.row_offsets)
+    assert torch.equal(
+        tensor_enc.row_offsets.cpu(),
+        torch.arange(5, dtype=torch.int32) * expected_layout.bytes_per_block,
+    )
 
 
 @pytest.mark.parametrize(
@@ -669,7 +673,8 @@ def test_from_hp_ldlq_improves_correlated_output_sqnr(code_bits: float, min_gain
         assert torch.equal(ldlq_pre.bitstreams, other.bitstreams)
         assert torch.equal(ldlq_pre.block_scales, other.block_scales)
         assert torch.equal(ldlq_pre.scale, other.scale)
-        assert torch.equal(ldlq_pre.row_offsets, other.row_offsets)
+        assert ldlq_pre.row_offsets is None
+        assert other.row_offsets is None
 
     ref_out = F.linear(activations, weight.float())
     df_w = decode_trellis_to_int8(
@@ -740,7 +745,7 @@ def test_from_hp_ldlq_variable_rows_mixed_rates() -> None:
         )
         byte_start = int(expected_offsets[r_idx].item()) * blocks
         byte_end = int(expected_offsets[r_idx + 1].item()) * blocks
-        assert torch.equal(h_direct.bitstreams[byte_start:byte_end], single.bitstreams)
+        assert torch.equal(h_direct.bitstreams[byte_start:byte_end], single.bitstreams.reshape(-1))
         assert torch.equal(h_direct.block_scales[r_idx : r_idx + 1], single.block_scales)
         torch.testing.assert_close(
             h_direct.scale[r_idx : r_idx + 1], single.scale, rtol=1e-6, atol=1e-9
@@ -901,8 +906,8 @@ def test_from_hp_ldlq_edge_cases() -> None:
         code_bits=3.5,
         hessian=factor_512,
     )
-    assert empty.bitstreams.shape == (0,)
-    assert empty.row_offsets.shape == (1,)
+    assert empty.bitstreams.shape == (0, 2 * 112)
+    assert empty.row_offsets is None
 
     zero_s = ConvRotTrellisTensor.from_hp(
         torch.zeros((4, 512), device="cuda"),
@@ -1016,24 +1021,22 @@ def test_from_hp_ldlq_autograd_and_multichunk() -> None:
         * 0.02
     ).cuda()
     s_big = ConvRotTrellisTensor.from_hp(w_big, group_size=256, code_bits=3.5, hessian=factor_chunk)
-    assert s_big.bitstreams.shape == (4100 * 2 * 112,)
-    assert s_big.row_offsets.shape == (4101,)
+    assert s_big.bitstreams.shape == (4100, 2 * 112)
+    assert s_big.row_offsets is None
     s_tail_h = ConvRotTrellisTensor.from_hp(
         w_big[4096:], group_size=256, code_bits=3.5, hessian=factor_chunk
     )
     s_tail_df = ConvRotTrellisTensor.from_hp(w_big[4096:], group_size=256, code_bits=3.5)
-    tail_byte_start = int(s_big.row_offsets[4096].item()) * 2
-    tail_row_offsets = s_big.row_offsets[4096:] - s_big.row_offsets[4096]
-    assert torch.equal(s_big.bitstreams[tail_byte_start:], s_tail_h.bitstreams)
+    assert torch.equal(s_big.bitstreams[4096:], s_tail_h.bitstreams)
     assert torch.equal(s_big.block_scales[4096:], s_tail_h.block_scales)
-    assert torch.equal(tail_row_offsets, s_tail_h.row_offsets)
+    assert s_tail_h.row_offsets is None
     torch.testing.assert_close(s_big.scale[4096:], s_tail_h.scale, rtol=1e-6, atol=1e-9)
 
     tail_h_dec = decode_trellis_to_int8(
-        s_big.bitstreams[tail_byte_start:],
+        s_big.bitstreams[4096:],
         s_big.block_scales[4096:],
         s_big.scale[4096:],
-        tail_row_offsets,
+        None,
         block_size=256,
         group_size=256,
     ).dequantize(torch.float32)
@@ -1156,13 +1159,13 @@ def test_from_hp_variable_all_rates_and_multichunk_parity() -> None:
             start = int(var_df.row_offsets[row_i].item()) * blocks
             assert torch.equal(
                 var_df.bitstreams[start : start + row_bytes],
-                ref_df.bitstreams[pos * row_bytes : (pos + 1) * row_bytes],
+                ref_df.bitstreams[pos],
             )
             assert torch.equal(var_df.block_scales[row_i], ref_df.block_scales[pos])
             assert torch.equal(var_df.scale[row_i], ref_df.scale[pos])
             assert torch.equal(
                 var_h.bitstreams[start : start + row_bytes],
-                ref_h.bitstreams[pos * row_bytes : (pos + 1) * row_bytes],
+                ref_h.bitstreams[pos],
             )
             assert torch.equal(var_h.block_scales[row_i], ref_h.block_scales[pos])
             assert torch.equal(var_h.scale[row_i], ref_h.scale[pos])
@@ -1196,7 +1199,7 @@ def test_from_hp_variable_all_rates_and_multichunk_parity() -> None:
             )
             start = slot_base + int(mc_enc.row_offsets[slot_i, row_i].item()) * mc_blocks
             end = slot_base + int(mc_enc.row_offsets[slot_i, row_i + 1].item()) * mc_blocks
-            assert torch.equal(mc_enc.bitstreams[start:end], ref_row.bitstreams)
+            assert torch.equal(mc_enc.bitstreams[start:end], ref_row.bitstreams.reshape(-1))
             assert torch.equal(mc_enc.block_scales[slot_i, row_i], ref_row.block_scales[0])
             assert torch.equal(mc_enc.scale[slot_i, row_i], ref_row.scale[0])
 

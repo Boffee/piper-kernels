@@ -30,14 +30,15 @@ def _prepare_subtile_meta(
     g_u32,
     step_bits,
     wpb,
-    row_safe_2d,
+    meta_valid,
     block_k: gl.constexpr,
     block_size: gl.constexpr,
     whole_block: gl.constexpr = False,
+    scalar_rate: gl.constexpr = False,
 ):
     """Compute circular guard-free V=2 subtile packed warp-shuffle metadata."""
     return gl.where(
-        row_safe_2d,
+        meta_valid,
         gluon_pack_subtile_meta_v2_shfl(
             sub,
             g_u32,
@@ -46,6 +47,7 @@ def _prepare_subtile_meta(
             block_k=block_k,
             block_size=block_size,
             whole_block=whole_block,
+            scalar_rate=scalar_rate,
         ),
         0,
     )
@@ -105,7 +107,7 @@ def _loop_two_subtiles(
     row_wb,
     wpb,
     row_safe_1d,
-    row_safe_2d,
+    meta_valid,
     g_u32,
     step_bits,
     zero_b,
@@ -116,35 +118,43 @@ def _loop_two_subtiles(
     block_size: gl.constexpr,
     block_k: gl.constexpr,
     shfl_c: gl.constexpr,
+    has_row_offsets: gl.constexpr = True,
 ):
     is_whole = wpb <= 32
     need_sub1 = ~is_whole
     blk_wb = row_wb + b_start * wpb
     b_sc_u8 = gl.load(b_scale_ptr + row_bscale_base + b_start)
+    scalar_rate: gl.constexpr = not has_row_offsets
     meta0 = gl.where(
         is_whole,
         _prepare_subtile_meta(
-            0, g_u32, step_bits, wpb, row_safe_2d, block_k, block_size, whole_block=True
+            0, g_u32, step_bits, wpb, meta_valid, block_k, block_size, True, scalar_rate
         ),
-        _prepare_subtile_meta(0, g_u32, step_bits, wpb, row_safe_2d, block_k, block_size),
+        _prepare_subtile_meta(
+            0, g_u32, step_bits, wpb, meta_valid, block_k, block_size, False, scalar_rate
+        ),
     )
     meta1 = gl.where(
         is_whole,
         _prepare_subtile_meta(
-            1, g_u32, step_bits, wpb, row_safe_2d, block_k, block_size, whole_block=True
+            1, g_u32, step_bits, wpb, meta_valid, block_k, block_size, True, scalar_rate
         ),
-        _prepare_subtile_meta(1, g_u32, step_bits, wpb, row_safe_2d, block_k, block_size),
+        _prepare_subtile_meta(
+            1, g_u32, step_bits, wpb, meta_valid, block_k, block_size, False, scalar_rate
+        ),
     )
-    w_cur = gluon_load_bs_word(bs_u32_ptr, blk_wb + (meta0 >> 20).to(gl.int32), True, False)
-    w_sub1_raw = gluon_load_bs_word(
-        bs_u32_ptr, blk_wb + (meta1 >> 20).to(gl.int32), need_sub1, True
-    )
+    off0 = (meta0 >> 20).to(gl.int32)
+    off1 = (meta1 >> 20).to(gl.int32)
+    w_cur = gluon_load_bs_word(bs_u32_ptr, blk_wb + off0, True, False)
+    w_sub1_raw = gluon_load_bs_word(bs_u32_ptr, blk_wb + off1, need_sub1, True)
     w_nxt = gl.where(is_whole, w_cur, w_sub1_raw)
     async_copy.async_load(smem_a.index(0), a_ptr + a_row_base + b_start * block_size, mask=a_m_mask)
     async_copy.commit_group()
     mb_x4_1d = gluon_prep_mb_dp4a(b_sc_u8, row_safe_1d)
     mb_x4 = mb_x4_1d[:, None] + zero_b
-    packed = ptx_shfl_decode_v2_4w_packed(w_cur, meta0, mb_x4, shfl_c)
+    packed = ptx_shfl_decode_v2_4w_packed(
+        w_cur, meta0 if has_row_offsets else (meta0 + zero_b), mb_x4, shfl_c
+    )
     smem_b_u32.index(0).store(packed)
     async_copy.wait_group(0)
     gl.barrier()
@@ -156,7 +166,7 @@ def _loop_two_subtiles(
             smem_a.index(1), a_ptr + a_row_base + (blk * block_size + block_k), mask=a_m_mask
         )
         async_copy.commit_group()
-        w_cur = gluon_load_bs_word(bs_u32_ptr, blk_wb + (meta0 >> 20).to(gl.int32), True, False)
+        w_cur = gluon_load_bs_word(bs_u32_ptr, blk_wb + off0, True, False)
         b_sc_nxt_u8 = gl.load(b_scale_ptr + row_bscale_base + nb)
         acc = _decode_store_mma(
             smem_a.index(0),
@@ -164,7 +174,7 @@ def _loop_two_subtiles(
             smem_b_u32.index(1),
             acc,
             w_nxt,
-            meta1,
+            meta1 if has_row_offsets else (meta1 + zero_b),
             mb_x4,
             a_dot_layout,
             b_dot_layout,
@@ -174,9 +184,7 @@ def _loop_two_subtiles(
 
         async_copy.async_load(smem_a.index(0), a_ptr + a_row_base + nb * block_size, mask=a_m_mask)
         async_copy.commit_group()
-        w_sub1_raw = gluon_load_bs_word(
-            bs_u32_ptr, blk_wb + (meta1 >> 20).to(gl.int32), need_sub1, True
-        )
+        w_sub1_raw = gluon_load_bs_word(bs_u32_ptr, blk_wb + off1, need_sub1, True)
         w_nxt = gl.where(is_whole, w_cur, w_sub1_raw)
         mb_x4_1d = gluon_prep_mb_dp4a(b_sc_nxt_u8, row_safe_1d)
         mb_x4 = mb_x4_1d[:, None] + zero_b
@@ -186,7 +194,7 @@ def _loop_two_subtiles(
             smem_b_u32.index(0),
             acc,
             w_cur,
-            meta0,
+            meta0 if has_row_offsets else (meta0 + zero_b),
             mb_x4,
             a_dot_layout,
             b_dot_layout,
@@ -204,7 +212,7 @@ def _loop_two_subtiles(
         smem_b_u32.index(1),
         acc,
         w_nxt,
-        meta1,
+        meta1 if has_row_offsets else (meta1 + zero_b),
         mb_x4,
         a_dot_layout,
         b_dot_layout,
@@ -229,7 +237,7 @@ def _loop_single_subtile(
     row_wb,
     wpb,
     row_safe_1d,
-    row_safe_2d,
+    meta_valid,
     g_u32,
     step_bits,
     zero_b,
@@ -240,8 +248,11 @@ def _loop_single_subtile(
     block_size: gl.constexpr,
     block_k: gl.constexpr,
     shfl_c: gl.constexpr,
+    has_row_offsets: gl.constexpr = True,
 ):
-    meta0 = _prepare_subtile_meta(0, g_u32, step_bits, wpb, row_safe_2d, block_k, block_size)
+    meta0 = _prepare_subtile_meta(
+        0, g_u32, step_bits, wpb, meta_valid, block_k, block_size, scalar_rate=not has_row_offsets
+    )
     off0 = (meta0 >> 20).to(gl.int32)
     blk_wb0 = row_wb + b_start * wpb
     b_sc0_u8 = gl.load(b_scale_ptr + row_bscale_base + b_start)
@@ -254,7 +265,9 @@ def _loop_single_subtile(
     async_copy.async_load(smem_a.index(0), a_ptr + a_row_base + b_start * block_size, mask=a_m_mask)
     async_copy.commit_group()
     mb_x4_1d = gluon_prep_mb_dp4a(b_sc0_u8, row_safe_1d)
-    p0 = ptx_shfl_decode_v2_4w_packed(w0, meta0, mb_x4_1d[:, None] + zero_b, shfl_c)
+    p0 = ptx_shfl_decode_v2_4w_packed(
+        w0, meta0 if has_row_offsets else (meta0 + zero_b), mb_x4_1d[:, None] + zero_b, shfl_c
+    )
     smem_b_u32.index(0).store(p0)
     async_copy.wait_group(0)
     gl.barrier()
@@ -278,7 +291,7 @@ def _loop_single_subtile(
             smem_b_u32.index(nxt_stage),
             acc,
             w_nxt,
-            meta0,
+            meta0 if has_row_offsets else (meta0 + zero_b),
             mb_x4_1d[:, None] + zero_b,
             a_dot_layout,
             b_dot_layout,
@@ -364,8 +377,10 @@ def gemm_w8a8_tile_matmul(
     split_k=1,
     tile_id=0,
     split_stride=0,
+    uniform_bpb=0,
+    has_row_offsets: gl.constexpr = True,
 ):
-    """Decode variable-row Trellis v4 blocks into SMEM and run SM80+ ``mma_v2``."""
+    """Decode uniform or variable-row Trellis v4 blocks into SMEM and run SM80+ ``mma_v2``."""
     num_warps_cfg: gl.constexpr = warps_m * warps_n
     sub_tiles: gl.constexpr = block_size // block_k
     gl.static_assert((sub_tiles == 1) | (sub_tiles == 2))
@@ -436,15 +451,17 @@ def gemm_w8a8_tile_matmul(
         row_bscale_base = rn_b_safe * blocks_per_row
         zero_b = gl.zeros([block_n, k_u32], gl.uint32, layout=b_dec_layout)
 
-        eff_step_bits, row_safe_1d, row_safe_2d, row_wb, wpb = gluon_decode_row_bounds(
+        eff_step_bits, row_safe_1d, meta_valid, row_wb, wpb = gluon_decode_row_bounds(
             row_offsets_ptr,
             rn_b_safe,
             rn_b < n,
             blocks_per_row,
             slot_avail_bytes,
             block_size=block_size,
+            uniform_bpb=uniform_bpb,
+            has_row_offsets=has_row_offsets,
+            scalar_meta=not has_row_offsets,
         )
-
         if sub_tiles == 2:
             acc = _loop_two_subtiles(
                 smem_a,
@@ -460,7 +477,7 @@ def gemm_w8a8_tile_matmul(
                 row_wb,
                 wpb,
                 row_safe_1d,
-                row_safe_2d,
+                meta_valid,
                 g_u32,
                 eff_step_bits,
                 zero_b,
@@ -471,6 +488,7 @@ def gemm_w8a8_tile_matmul(
                 block_size,
                 block_k,
                 shfl_c,
+                has_row_offsets=has_row_offsets,
             )
         else:
             acc = _loop_single_subtile(
@@ -487,7 +505,7 @@ def gemm_w8a8_tile_matmul(
                 row_wb,
                 wpb,
                 row_safe_1d,
-                row_safe_2d,
+                meta_valid,
                 g_u32,
                 eff_step_bits,
                 zero_b,
@@ -498,6 +516,7 @@ def gemm_w8a8_tile_matmul(
                 block_size,
                 block_k,
                 shfl_c,
+                has_row_offsets=has_row_offsets,
             )
 
     offs_m_out = gl.arange(0, block_m, layout=gl.SliceLayout(1, mma_layout))

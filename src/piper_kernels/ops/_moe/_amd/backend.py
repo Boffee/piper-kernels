@@ -506,7 +506,13 @@ class AmdMoEBackend:
                 )
                 cands.append(
                     MoECompileCandidate(
-                        name, partial(compile_trellis_gluon, spec=seeded, gather_free=gather_free)
+                        name,
+                        partial(
+                            compile_trellis_gluon,
+                            spec=seeded,
+                            gather_free=gather_free,
+                            has_row_offsets=inp.has_row_offsets,
+                        ),
                     )
                 )
         return tuple(cands)

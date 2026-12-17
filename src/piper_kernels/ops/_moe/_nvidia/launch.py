@@ -18,6 +18,7 @@ from piper_kernels._triton.compiler import (
     default_triton_compile,
 )
 from piper_kernels._triton.runtime import device_context
+from piper_kernels.weights.trellis._layout import resolve_trellis_3d_slot_meta, trellis_slot_align
 from piper_kernels.weights.trellis._nvidia import gemm_w8a8_launch_opts
 
 from .._launch import alloc_fused_splitk_scratch, compile_gluon, opt_ptr
@@ -27,6 +28,7 @@ from ..contracts import (
     TrellisDownFusedOperands,
     TrellisGluonOperands,
     TrellisProjLaunchOperands,
+    TrellisProjOperands,
     TrellisUpSwigluOperands,
     moe_2d_tile_grid,
 )
@@ -100,15 +102,12 @@ class NvidiaTrellisGluonLaunch:
         return self.warps_m * self.warps_n
 
 
-def _slot_strides(
-    block_scales: torch.Tensor, row_scale: torch.Tensor, row_offsets: torch.Tensor
-) -> tuple[int, int, int, bool]:
-    strided = (
-        not block_scales.is_contiguous()
-        or not row_scale.is_contiguous()
-        or not row_offsets.is_contiguous()
+def _is_slot_strided(w: TrellisProjOperands) -> bool:
+    return (
+        not w.block_scales.is_contiguous()
+        or not w.row_scale.is_contiguous()
+        or (w.row_offsets is not None and not w.row_offsets.is_contiguous())
     )
-    return block_scales.stride(0), row_scale.stride(0), row_offsets.stride(0), strided
 
 
 def _gemv_opts(
@@ -120,6 +119,8 @@ def _gemv_opts(
     slot_stride: bool,
     pdl_w: bool,
     pdl_d: bool,
+    *,
+    has_row_offsets: bool = True,
 ) -> tuple[dict[str, object], dict[str, int | bool]]:
     static_bpr = bpr if (bs in (128, 256) and not is_splitk and 1 <= bpr <= 2) else 0
     return (
@@ -138,6 +139,7 @@ def _gemv_opts(
             "pdl_wait": pdl_w,
             "pdl_launch_dependents": pdl_d,
             "static_bpr": static_bpr,
+            "has_row_offsets": has_row_offsets,
         },
         gemm_w8a8_launch_opts(spec.num_warps, spec.maxnreg, launch_pdl=pdl_w),
     )
@@ -152,6 +154,8 @@ def _up_swiglu_opts(
     dtype: torch.dtype,
     pdl_w: bool,
     pdl_d: bool,
+    *,
+    has_row_offsets: bool = True,
 ) -> tuple[dict[str, object], dict[str, int | bool]]:
     return (
         {
@@ -164,6 +168,7 @@ def _up_swiglu_opts(
             "logical_dtype_kind": LOGICAL_DTYPE_KINDS[dtype],
             "pdl_wait": pdl_w,
             "pdl_launch_dependents": pdl_d,
+            "has_row_offsets": has_row_offsets,
         },
         gemm_w8a8_launch_opts(FUSED_UP_SWIGLU_WARPS, spec.maxnreg, launch_pdl=pdl_w),
     )
@@ -176,6 +181,8 @@ def _down_fused_opts(
     acc: bool,
     slot_stride: bool,
     pdl_w: bool,
+    *,
+    has_row_offsets: bool = True,
 ) -> tuple[dict[str, object], dict[str, int | bool]]:
     return (
         {
@@ -186,13 +193,14 @@ def _down_fused_opts(
             "has_full": spec.has_full,
             "tail_mode": spec.tail_mode,
             "pdl_wait": pdl_w,
+            "has_row_offsets": has_row_offsets,
         },
         gemm_w8a8_launch_opts(FUSED_DOWN_WARPS_K, spec.maxnreg, launch_pdl=pdl_w),
     )
 
 
 def _gluon_opts(
-    spec: NvidiaTrellisGluonLaunch, gather_free: bool
+    spec: NvidiaTrellisGluonLaunch, gather_free: bool, *, has_row_offsets: bool = True
 ) -> tuple[dict[str, object], dict[str, int | bool]]:
     return (
         {
@@ -203,6 +211,7 @@ def _gluon_opts(
             "warps_n": spec.warps_n,
             "block_size": spec.block_size,
             "gather_free": gather_free,
+            "has_row_offsets": has_row_offsets,
         },
         gemm_w8a8_launch_opts(spec.num_warps, spec.maxnreg),
     )
@@ -212,8 +221,8 @@ def launch_trellis_proj(
     operands: TrellisProjLaunchOperands, *, spec: NvidiaTrellisGemvLaunch
 ) -> None:
     """Launch the SM80+ zero-SMEM Gluon ``dp4a`` W8A8 MoE GEMV kernel."""
-    r = operands.routing
-    bpr = int(operands.block_scales.shape[2])
+    r, w = operands.routing, operands.weight
+    bpr = int(w.block_scales.shape[2])
     if operands.batched:
         assert r.tile_slots is not None
         assert r.tile_pair_ids is not None
@@ -221,9 +230,7 @@ def launch_trellis_proj(
         grid_tiles = r.tile_slots.shape[0]
     else:
         grid_tiles = r.top_k
-    bs_s, rs_s, ro_s, has_stride = _slot_strides(
-        operands.block_scales, operands.row_scale, operands.row_offsets
-    )
+    meta = resolve_trellis_3d_slot_meta(w.qdata, w.block_scales, w.row_offsets)
     n_tiles = triton.cdiv(operands.out_features, spec.block_n)
     grid = moe_2d_tile_grid(
         n_tiles,
@@ -234,13 +241,14 @@ def launch_trellis_proj(
     )
     const, opts = _gemv_opts(
         spec,
-        operands.block_size,
+        w.block_size,
         bpr,
         r.has_slot_map,
         operands.is_splitk,
-        has_stride,
+        _is_slot_strided(w),
         operands.pdl_wait,
         operands.pdl_launch_dependents,
+        has_row_offsets=meta.has_row_offsets,
     )
     dev = operands.x_q.device
     with device_context(dev):
@@ -253,13 +261,14 @@ def launch_trellis_proj(
             num_tiles=n_tiles * grid_tiles,
         )
         moe_trellis_dp4a_w8a8_gemv_nvidia_kernel[grid](
-            operands.x_q.view(-1).view(torch.uint32), operands.x_scale.view(-1), operands.qdata,
-            operands.block_scales, operands.row_scale, operands.row_offsets, operands.slot_offsets,
+            operands.x_q.view(-1).view(torch.uint32), operands.x_scale.view(-1), w.qdata,
+            w.block_scales, w.row_scale, w.row_offsets, w.slot_offsets,
             None if operands.batched else r.topk_ids_flat,
             None if operands.batched else r.expert_to_slot,
             r.tile_slots, r.tile_pair_ids, operands.output, partial, done_cnt,
-            operands.out_features, bpr, operands.qdata.numel(), bs_s, rs_s, ro_s, r.num_experts,
-            operands.num_slots, r.num_pairs, r.top_k, grid_tiles, operands.split_k,
+            operands.out_features, bpr, meta.bs_bytes, w.block_scales.stride(0),
+            w.row_scale.stride(0), meta.roff_slot_stride, meta.slot_byte_stride, meta.uniform_bpb,
+            r.num_experts, operands.num_slots, r.num_pairs, r.top_k, grid_tiles, operands.split_k,
             **const, **opts,
         )  # fmt: skip
 
@@ -268,16 +277,12 @@ def launch_trellis_up_swiglu(
     operands: TrellisUpSwigluOperands, *, spec: NvidiaTrellisUpSwigluLaunch
 ) -> None:
     """Launch fused M=1 zero-SMEM Gluon ``dp4a`` W8A8 Trellis ``up_proj`` + SwiGLU."""
-    r = operands.routing
-    min_bs = 8 if operands.block_size == 256 else 4
-    if (
-        min(operands.inter_size, r.top_k, operands.num_slots) <= 0
-        or operands.qdata.numel() < min_bs
-    ):
+    r, w = operands.routing, operands.weight
+    meta = resolve_trellis_3d_slot_meta(w.qdata, w.block_scales, w.row_offsets)
+    if min(
+        operands.inter_size, r.top_k, operands.num_slots
+    ) <= 0 or meta.bs_bytes < trellis_slot_align(w.block_size):
         return
-    bs_s, rs_s, ro_s, has_stride = _slot_strides(
-        operands.block_scales, operands.row_scale, operands.row_offsets
-    )
     grid_y = min(r.top_k, MAX_GRID_Y)
     grid = (
         triton.cdiv(operands.inter_size, FUSED_UP_SWIGLU_WARPS),
@@ -287,20 +292,22 @@ def launch_trellis_up_swiglu(
     act = operands.activation
     const, opts = _up_swiglu_opts(
         spec,
-        operands.block_size,
+        w.block_size,
         r.has_slot_map,
-        has_stride,
+        _is_slot_strided(w),
         act,
         operands.logical_dtype,
         operands.pdl_wait,
         operands.pdl_launch_dependents,
+        has_row_offsets=meta.has_row_offsets,
     )
     with device_context(operands.x_q.device):
         moe_trellis_dp4a_w8a8_up_swiglu_nvidia_kernel[grid](
-            operands.x_q.view(-1).view(torch.uint32), operands.x_scale.view(-1), operands.qdata,
-            operands.block_scales, operands.row_scale, operands.row_offsets, operands.slot_offsets,
+            operands.x_q.view(-1).view(torch.uint32), operands.x_scale.view(-1), w.qdata,
+            w.block_scales, w.row_scale, w.row_offsets, w.slot_offsets,
             r.topk_ids_flat, r.expert_to_slot, operands.output, operands.inter_size,
-            operands.block_scales.shape[2], operands.qdata.numel(), bs_s, rs_s, ro_s,
+            w.block_scales.shape[2], meta.bs_bytes, w.block_scales.stride(0),
+            w.row_scale.stride(0), meta.roff_slot_stride, meta.slot_byte_stride, meta.uniform_bpb,
             r.num_experts, operands.num_slots, r.top_k, float(act.gate_bound_value),
             float(act.up_bound_value), float(act.gate_alpha_value), float(act.up_bias_value),
             **const, **opts,
@@ -313,51 +320,52 @@ def launch_trellis_down_fused(
     """Launch fused M=1 parallel-expert Gluon ``dp4a`` W8A8 Trellis ``down_proj`` + reduce."""
     if operands.out_features <= 0 or operands.output.shape[0] <= 0:
         return
-    min_bs = 8 if operands.block_size == 256 else 4
-    if operands.num_slots <= 0 or operands.qdata.numel() < min_bs:
+    r, w = operands.routing, operands.weight
+    meta = resolve_trellis_3d_slot_meta(w.qdata, w.block_scales, w.row_offsets)
+    if operands.num_slots <= 0 or meta.bs_bytes < trellis_slot_align(w.block_size):
         if not operands.accumulate:
             operands.output.zero_()
         return
-    r = operands.routing
-    bs_s, rs_s, ro_s, has_stride = _slot_strides(
-        operands.block_scales, operands.row_scale, operands.row_offsets
-    )
     grid = (triton.cdiv(operands.out_features, FUSED_DOWN_ROWS_PER_WARP), operands.output.shape[0])
     const, opts = _down_fused_opts(
         spec,
-        operands.block_size,
+        w.block_size,
         r.has_slot_map,
         operands.accumulate,
-        has_stride,
+        _is_slot_strided(w),
         operands.pdl_wait,
+        has_row_offsets=meta.has_row_offsets,
     )
     with device_context(operands.x_q.device):
         moe_trellis_dp4a_w8a8_down_fused_nvidia_kernel[grid](
-            operands.x_q.view(-1).view(torch.uint32), operands.x_scale.view(-1), operands.qdata,
-            operands.block_scales, operands.row_scale, operands.row_offsets, operands.slot_offsets,
+            operands.x_q.view(-1).view(torch.uint32), operands.x_scale.view(-1), w.qdata,
+            w.block_scales, w.row_scale, w.row_offsets, w.slot_offsets,
             r.topk_ids_flat, operands.topk_weights_flat, r.expert_to_slot, operands.output,
-            operands.out_features, operands.output.stride(0), operands.block_scales.shape[2],
-            operands.qdata.numel(), bs_s, rs_s, ro_s, r.num_experts, operands.num_slots, r.top_k,
+            operands.out_features, operands.output.stride(0), w.block_scales.shape[2],
+            meta.bs_bytes, w.block_scales.stride(0), w.row_scale.stride(0), meta.roff_slot_stride,
+            meta.slot_byte_stride, meta.uniform_bpb, r.num_experts, operands.num_slots, r.top_k,
             **const, **opts,
         )  # fmt: skip
 
 
 def launch_trellis_gluon(operands: TrellisGluonOperands, *, spec: NvidiaTrellisGluonLaunch) -> None:
     """Launch SM80+ Gluon SMEM W8A8 grouped ``mma_v2`` MoE kernel for ``spec``."""
-    _slots, out_f, bpr = operands.block_scales.shape
-    b = operands.buckets
+    w, b = operands.weight, operands.buckets
+    _slots, out_f, bpr = w.block_scales.shape
+    meta = resolve_trellis_3d_slot_meta(w.qdata, w.block_scales, w.row_offsets)
     grid = moe_2d_tile_grid(
         triton.cdiv(out_f, spec.block_n), b.max_tiles, num_warps=spec.num_warps, is_amd_hip=False
     )
-    const, opts = _gluon_opts(spec, operands.gather_free)
+    const, opts = _gluon_opts(spec, operands.gather_free, has_row_offsets=meta.has_row_offsets)
     with device_context(operands.x_q.device):
         moe_trellis_w8a8_gemm_nvidia_kernel[grid](
-            operands.x_q, operands.x_scale, operands.qdata, operands.block_scales,
-            operands.row_scale, operands.row_offsets, operands.slot_offsets, b.tile_slots,
+            operands.x_q, operands.x_scale, w.qdata, w.block_scales,
+            w.row_scale, w.row_offsets, w.slot_offsets, b.tile_slots,
             b.tile_m_start, b.tile_m_len, operands.output,
             b.compact_to_pair if operands.gather_free else None, b.max_tiles, out_f, bpr,
-            operands.qdata.numel(), operands.block_scales.stride(0), operands.row_scale.stride(0),
-            operands.row_offsets.stride(0), operands.top_k, **const, **opts,
+            meta.bs_bytes, w.block_scales.stride(0), w.row_scale.stride(0), meta.roff_slot_stride,
+            meta.slot_byte_stride, meta.uniform_bpb, operands.top_k,
+            **const, **opts,
         )  # fmt: skip
 
 
@@ -380,6 +388,7 @@ def compile_trellis_gemv(
         False,
         spec.use_pdl and (spec.is_down or spec.batched),
         spec.use_pdl,
+        has_row_offsets=inp.has_row_offsets,
     )
     fuse_splitk = (not spec.is_down) and inp.is_splitk
     out_ty = "*i32" if spec.is_down else TRITON_FLOAT_POINTER_TYPES[logical_dtype]
@@ -419,6 +428,7 @@ def compile_trellis_up_swiglu(
         logical_dtype,
         spec.use_pdl,
         spec.use_pdl,
+        has_row_offsets=inp.has_row_offsets,
     )
     return compile_gluon(
         moe_trellis_dp4a_w8a8_up_swiglu_nvidia_kernel,
@@ -445,7 +455,13 @@ def compile_trellis_down_fused(
     """Compile the SM80+ fused M=1 parallel-expert Gluon ``dp4a`` W8A8 Trellis ``down_proj``."""
     out_ty = TRITON_FLOAT_POINTER_TYPES[logical_dtype]
     const, opts = _down_fused_opts(
-        spec, inp.block_size, inp.has_slot_map, inp.accumulate, False, spec.use_pdl
+        spec,
+        inp.block_size,
+        inp.has_slot_map,
+        inp.accumulate,
+        False,
+        spec.use_pdl,
+        has_row_offsets=inp.has_row_offsets,
     )
     return compile_gluon(
         moe_trellis_dp4a_w8a8_down_fused_nvidia_kernel,
@@ -470,9 +486,10 @@ def compile_trellis_gluon(
     *,
     spec: NvidiaTrellisGluonLaunch,
     gather_free: bool = False,
+    has_row_offsets: bool = True,
 ) -> triton.compiler.CompiledKernel:
     """Compile the SM80+ Gluon SMEM W8A8 MoE grouped ``mma_v2`` kernel offline."""
-    const, opts = _gluon_opts(spec, gather_free)
+    const, opts = _gluon_opts(spec, gather_free, has_row_offsets=has_row_offsets)
     return compile_gluon(
         moe_trellis_w8a8_gemm_nvidia_kernel,
         target,

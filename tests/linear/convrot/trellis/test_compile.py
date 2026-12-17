@@ -384,6 +384,7 @@ def _compile_and_assert_zero_spills(
     bias_dtype: torch.dtype | None = None,
     num_sms: int = 64,
     num_projs: int = 1,
+    has_row_offsets: bool = True,
 ) -> dict[str, triton.compiler.CompiledKernel]:
     kernels = compile_trellis_kernels(
         target,
@@ -395,6 +396,7 @@ def _compile_and_assert_zero_spills(
         bias_dtype=bias_dtype,
         num_sms=num_sms,
         num_projs=num_projs,
+        has_row_offsets=has_row_offsets,
         compile_fn=compile_and_assert_zero_spills,
     )
     assert kernels
@@ -1476,3 +1478,107 @@ def test_rdna4_multiwarp_prepared_gemv_policy_exclusions() -> None:
             num_sms=num_wgps,
         )
         assert ks["gemv_multiwarp"].fn.__name__ == expected_name
+
+
+@pytest.mark.parametrize("target", _PRIMARY_ISA_TARGETS)
+@pytest.mark.parametrize(
+    ("rows", "out_features", "input_features", "block_size", "num_projs"),
+    [
+        (1, 4096, 4096, 256, 1),
+        (1, 512, 4096, 256, 1),
+        (4, 4096, 2688, 128, 1),
+        (1, 64, 65536, 256, 1),
+        (32, 4096, 2048, 256, 1),
+        (16, 128, 256, 32, 1),
+        (4, 2048, 2048, 256, 3),
+    ],
+    ids=[
+        "m1-bs256-uniform",
+        "m1-narrow-bs256-uniform",
+        "m4-bs128-uniform",
+        "m1-splitk-uniform",
+        "m32-gemm-uniform",
+        "m16-bs32-decode-uniform",
+        "m4-multi3-uniform",
+    ],
+)
+def test_trellis_uniform_linear_compiles_without_spills(
+    target: GPUTarget,
+    rows: int,
+    out_features: int,
+    input_features: int,
+    block_size: int,
+    num_projs: int,
+) -> None:
+    """Verify native ``row_offsets=None`` single- and multi-proj kernels compile spill-free."""
+    kernels = _compile_and_assert_zero_spills(
+        target,
+        rows=rows,
+        out_features=out_features,
+        input_features=input_features,
+        block_size=block_size,
+        input_dtype=torch.bfloat16,
+        bias_dtype=torch.bfloat16,
+        num_sms=32 if target.backend == "hip" else 64,
+        num_projs=num_projs,
+        has_row_offsets=False,
+    )
+    assert kernels
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() and torch.version.hip is None),
+    reason="requires NVIDIA CUDA GPU",
+)
+def test_gpu_nvidia_gemv_guards_8gib_word_offset_wrap() -> None:
+    """Verify NVIDIA GEMV rejects rows reaching >=8 GiB instead of wrapping int32 word offsets."""
+    from piper_kernels.ops._linear.convrot.trellis._nvidia.kernels import (  # noqa: PLC0415
+        trellis_dp4a_w8a8_gemv_nvidia_kernel,
+    )
+
+    gen = torch.Generator(device="cpu").manual_seed(77101)
+    bpr = 16
+    bs = torch.randint(0, 256, (1024,), dtype=torch.uint8, generator=gen).cuda()
+    b_scale = torch.full((4, bpr), 32, dtype=torch.uint8, device="cuda")
+    r_scale = torch.ones(4, dtype=torch.float32, device="cuda")
+    x_q = torch.randint(-64, 64, (1, bpr * 256), dtype=torch.int8, generator=gen).cuda()
+    x_sc = torch.ones(1, dtype=torch.float32, device="cuda")
+    # Row 0 sits at 0..1024 B (valid); rows 2..3 reach 2**33 B and 2**33+1024 B (>= 2**31 words)
+    # inside a >8 GiB arena and must be safely masked to 0 rather than wrapping int32 negative.
+    roff = torch.tensor(
+        [0, 64, (1 << 29) - 64, 1 << 29, (1 << 29) + 64], dtype=torch.int32, device="cuda"
+    )
+    out = torch.full((1, 4), 123.0, dtype=torch.bfloat16, device="cuda")
+    trellis_dp4a_w8a8_gemv_nvidia_kernel[(1,)](
+        x_q.view(-1).view(torch.uint32),
+        x_sc,
+        bs,
+        b_scale,
+        r_scale,
+        roff,
+        out,
+        out,
+        None,
+        None,
+        1,
+        4,
+        bpr,
+        (1 << 33) + 2048,
+        1,
+        0,
+        block_m=1,
+        block_k=128,
+        block_size=256,
+        rows_per_warp=1,
+        num_warps_cfg=4,
+        has_bias=False,
+        is_splitk=False,
+        warps_k=1,
+        has_row_offsets=True,
+        num_warps=4,
+    )
+    torch.cuda.synchronize()
+    # Row 0 decodes valid data; rows 1 (width > 192), 2 (end == 2**33), and 3 (start == 2**33)
+    # must produce exact 0 without out-of-bounds memory faults.
+    assert out[0, 1:].tolist() == [0.0, 0.0, 0.0]

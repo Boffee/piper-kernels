@@ -69,7 +69,7 @@ def make_trellis_inputs(
     )
 
 
-def make_weight(
+def make_weight(  # noqa: PLR0913 - shared test fixture wrapper
     out_features: int,
     in_features: int,
     *,
@@ -80,6 +80,7 @@ def make_weight(
     code_bits: float = 4.0,
     bytes_per_block: int | None = None,
     row_widths: list[int] | None = None,
+    uniform_2d: bool = False,
     seed: int = 101,
 ) -> ConvRotTrellisTensor:
     return make_trellis_2d(
@@ -92,6 +93,7 @@ def make_weight(
         code_bits=code_bits,
         bytes_per_block=bytes_per_block,
         row_widths=row_widths,
+        uniform_2d=uniform_2d,
         seed=seed,
     )
 
@@ -202,7 +204,7 @@ def assert_gpu_small_batch_matches(
         weight.bitstreams.cpu(),
         weight.block_scales.cpu(),
         weight.scale.cpu(),
-        weight.row_offsets.cpu(),
+        None if weight.row_offsets is None else weight.row_offsets.cpu(),
         None if bias is None else bias.cpu(),
         weight.block_size,
         weight.group_size,

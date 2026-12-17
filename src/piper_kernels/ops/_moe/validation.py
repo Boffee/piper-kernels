@@ -18,8 +18,8 @@ from piper_kernels.ops._linear._splitk import INT8_MAX_REDUCTION_WIDTH
 from piper_kernels.weights._convrot._rotation import validate_group_size
 from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
 from piper_kernels.weights._convrot.trellis.tensor import ConvRotTrellisTensor
-from piper_kernels.weights._convrot.trellis.validation import validate_bitstream_alignment
-from piper_kernels.weights._dispatch import QuantizedWeight
+from piper_kernels.weights._convrot.trellis.validation import validate_stacked_trellis_tensors
+from piper_kernels.weights._dispatch import QuantizedWeight, require_untransposed
 from piper_kernels.weights._dispatch import is_slot_contiguous as _is_slot_contiguous
 from piper_kernels.weights.trellis._layout import validate_block_size
 
@@ -98,6 +98,21 @@ def _require_slot_contiguous(
         raise ValueError(f"{name} must be contiguous per expert slot")
 
 
+def _validate_quantized_wrapper_export(
+    weight: ConvRotInt8Tensor | ConvRotTrellisTensor,
+) -> None:
+    """Validate wrapper-only invariants; ``validate_op_operands`` checks underlying storage once."""
+    require_untransposed(weight, "storage export")
+    if weight.dtype not in SUPPORTED_LOGICAL_DTYPES:
+        weight._validate_storage_for_export()
+    if weight.act_per_tensor_scale is not None:
+        label = "ConvRot Trellis" if isinstance(weight, ConvRotTrellisTensor) else "ConvRot INT8"
+        raise ValueError(f"{label} 3-D weights do not support act_per_tensor_scale")
+    scale = weight.scale
+    if scale.layout is not torch.strided or scale.ndim != 3 or scale.shape[2] != 1:
+        weight._validate_storage_for_export()
+
+
 def _extract_quantized_storage(
     gate_up_weight: ConvRotInt8Tensor | ConvRotTrellisTensor,
     down_weight: ConvRotInt8Tensor | ConvRotTrellisTensor,
@@ -105,8 +120,8 @@ def _extract_quantized_storage(
     activation_fn: InputActivation,
     act: ActivationSpec,
 ) -> tuple[MoEWeightOperands, torch.dtype, int, torch.device, str]:
-    gate_up_weight._validate_storage_for_export()
-    down_weight._validate_storage_for_export()
+    _validate_quantized_wrapper_export(gate_up_weight)
+    _validate_quantized_wrapper_export(down_weight)
     if gate_up_weight.dtype is not down_weight.dtype:
         raise ValueError(
             "MoE gate_up_weight and down_weight must share logical_dtype, "
@@ -351,54 +366,23 @@ def _validate_trellis_projection(  # noqa: PLR0913 - checks flat Trellis project
             f"block_size {resolved_block_size}"
         )
     expected_blocks = in_features // resolved_block_size
-    if row_offsets is None:
-        raise ValueError(f"ConvRot Trellis MoE {name}_row_offsets is required")
-    if slot_offsets is None:
-        raise ValueError(f"ConvRot Trellis MoE {name}_slot_offsets is required")
-
-    _require_strided_contiguous(qdata, name=f"{name}_qdata", device=device)
-    _require_slot_contiguous(block_scales, name=f"{name}_block_scales", device=device)
-    _require_slot_contiguous(scale, name=f"{name}_scale", device=device)
-
-    if qdata.dtype is not torch.uint8:
-        raise ValueError(f"ConvRot Trellis MoE {name}_qdata must be uint8, got {qdata.dtype}")
-    if qdata.ndim != 1:
+    validate_stacked_trellis_tensors(
+        qdata,
+        block_scales,
+        scale,
+        row_offsets,
+        slot_offsets,
+        resolved_block_size,
+        require_contiguous=True,
+        allow_2d_scale=True,
+        expected_device=device,
+        expected_bscales_shape=(num_slots, out_features, expected_blocks),
+        prefix=f"ConvRot Trellis MoE 3-D {name}",
+    )
+    if scale.ndim != 2:
         raise ValueError(
-            f"ConvRot Trellis MoE 1-D {name}_qdata must be 1-D [total_bytes], "
-            f"got {tuple(qdata.shape)}"
-        )
-    validate_bitstream_alignment(qdata, prefix=f"ConvRot Trellis MoE 1-D {name}")
-    if block_scales.dtype is not torch.uint8 or tuple(block_scales.shape) != (
-        num_slots,
-        out_features,
-        expected_blocks,
-    ):
-        raise ValueError(
-            f"ConvRot Trellis MoE {name}_block_scales must be uint8 with shape "
-            f"{(num_slots, out_features, expected_blocks)}, "
-            f"got {block_scales.dtype} {tuple(block_scales.shape)}"
-        )
-    if scale.dtype is not torch.float32 or tuple(scale.shape) != (num_slots, out_features):
-        raise ValueError(
-            f"ConvRot Trellis MoE {name}_scale must be float32 with shape "
-            f"{(num_slots, out_features)}, got {scale.dtype} {tuple(scale.shape)}"
-        )
-
-    _require_slot_contiguous(row_offsets, name=f"{name}_row_offsets", device=device)
-    if row_offsets.dtype is not torch.int32 or tuple(row_offsets.shape) != (
-        num_slots,
-        out_features + 1,
-    ):
-        raise ValueError(
-            f"ConvRot Trellis MoE {name}_row_offsets must be int32 with shape "
-            f"{(num_slots, out_features + 1)}, got {row_offsets.dtype} {tuple(row_offsets.shape)}"
-        )
-
-    _require_strided_contiguous(slot_offsets, name=f"{name}_slot_offsets", device=device)
-    if slot_offsets.dtype is not torch.int64 or tuple(slot_offsets.shape) != (num_slots,):
-        raise ValueError(
-            f"ConvRot Trellis MoE {name}_slot_offsets must be int64 with shape {(num_slots,)}, "
-            f"got {slot_offsets.dtype} {tuple(slot_offsets.shape)}"
+            f"ConvRot Trellis MoE {name}_scale must be 2-D float32 with shape "
+            f"{(num_slots, out_features)}, got {tuple(scale.shape)}"
         )
     return resolved_block_size
 
