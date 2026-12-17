@@ -57,6 +57,10 @@ def _only_tensors(*values: object) -> tuple[torch.Tensor, ...]:
     return tuple(v for v in values if isinstance(v, torch.Tensor))
 
 
+def _pick[T](scalar: T, tensor: torch.Tensor | None) -> T | torch.Tensor:
+    return scalar if tensor is None else tensor
+
+
 def _controls_to_op_args(c: ValidatedSamplingControls) -> tuple[Any, ...]:
     return (
         c.temperature,
@@ -280,23 +284,15 @@ def _top_k_top_p_sample_op(  # noqa: PLR0913, PLR0917
             token_counts=token_counts,
             state_indices=state_indices,
             token_bitmask=token_bitmask,
-            temperature=temperature if temperature_tensor is None else temperature_tensor,
-            top_k=top_k if top_k_tensor is None else top_k_tensor,
-            top_p=top_p if top_p_tensor is None else top_p_tensor,
-            min_p=min_p if min_p_tensor is None else min_p_tensor,
-            presence_penalty=(
-                presence_penalty if presence_penalty_tensor is None else presence_penalty_tensor
-            ),
-            frequency_penalty=(
-                frequency_penalty if frequency_penalty_tensor is None else frequency_penalty_tensor
-            ),
-            repetition_penalty=(
-                repetition_penalty
-                if repetition_penalty_tensor is None
-                else repetition_penalty_tensor
-            ),
-            seed=seed if seed_tensor is None else seed_tensor,
-            pos=pos if pos_tensor is None else pos_tensor,
+            temperature=_pick(temperature, temperature_tensor),
+            top_k=_pick(top_k, top_k_tensor),
+            top_p=_pick(top_p, top_p_tensor),
+            min_p=_pick(min_p, min_p_tensor),
+            presence_penalty=_pick(presence_penalty, presence_penalty_tensor),
+            frequency_penalty=_pick(frequency_penalty, frequency_penalty_tensor),
+            repetition_penalty=_pick(repetition_penalty, repetition_penalty_tensor),
+            seed=_pick(seed, seed_tensor),
+            pos=_pick(pos, pos_tensor),
             check_target=None,
         )
     if logits.device.type == "meta":
@@ -343,21 +339,15 @@ def _top_k_top_p_sample_fake(  # noqa: PLR0913, PLR0917
         token_counts=token_counts,
         state_indices=state_indices,
         token_bitmask=token_bitmask,
-        temperature=temperature if temperature_tensor is None else temperature_tensor,
-        top_k=top_k if top_k_tensor is None else top_k_tensor,
-        top_p=top_p if top_p_tensor is None else top_p_tensor,
-        min_p=min_p if min_p_tensor is None else min_p_tensor,
-        presence_penalty=(
-            presence_penalty if presence_penalty_tensor is None else presence_penalty_tensor
-        ),
-        frequency_penalty=(
-            frequency_penalty if frequency_penalty_tensor is None else frequency_penalty_tensor
-        ),
-        repetition_penalty=(
-            repetition_penalty if repetition_penalty_tensor is None else repetition_penalty_tensor
-        ),
-        seed=seed if seed_tensor is None else seed_tensor,
-        pos=pos if pos_tensor is None else pos_tensor,
+        temperature=_pick(temperature, temperature_tensor),
+        top_k=_pick(top_k, top_k_tensor),
+        top_p=_pick(top_p, top_p_tensor),
+        min_p=_pick(min_p, min_p_tensor),
+        presence_penalty=_pick(presence_penalty, presence_penalty_tensor),
+        frequency_penalty=_pick(frequency_penalty, frequency_penalty_tensor),
+        repetition_penalty=_pick(repetition_penalty, repetition_penalty_tensor),
+        seed=_pick(seed, seed_tensor),
+        pos=_pick(pos, pos_tensor),
         check_target=False,
     )
     return _alloc_sample_outputs(logits)
@@ -442,23 +432,15 @@ def _speculative_verify_op(  # noqa: PLR0913, PLR0917
             token_counts=token_counts,
             state_indices=state_indices,
             token_bitmask=token_bitmask,
-            temperature=temperature if temperature_tensor is None else temperature_tensor,
-            top_k=top_k if top_k_tensor is None else top_k_tensor,
-            top_p=top_p if top_p_tensor is None else top_p_tensor,
-            min_p=min_p if min_p_tensor is None else min_p_tensor,
-            presence_penalty=(
-                presence_penalty if presence_penalty_tensor is None else presence_penalty_tensor
-            ),
-            frequency_penalty=(
-                frequency_penalty if frequency_penalty_tensor is None else frequency_penalty_tensor
-            ),
-            repetition_penalty=(
-                repetition_penalty
-                if repetition_penalty_tensor is None
-                else repetition_penalty_tensor
-            ),
-            seed=seed if seed_tensor is None else seed_tensor,
-            pos=pos if pos_tensor is None else pos_tensor,
+            temperature=_pick(temperature, temperature_tensor),
+            top_k=_pick(top_k, top_k_tensor),
+            top_p=_pick(top_p, top_p_tensor),
+            min_p=_pick(min_p, min_p_tensor),
+            presence_penalty=_pick(presence_penalty, presence_penalty_tensor),
+            frequency_penalty=_pick(frequency_penalty, frequency_penalty_tensor),
+            repetition_penalty=_pick(repetition_penalty, repetition_penalty_tensor),
+            seed=_pick(seed, seed_tensor),
+            pos=_pick(pos, pos_tensor),
             block_verification=block_verification,
             check_target=None,
         )
@@ -520,21 +502,15 @@ def _speculative_verify_fake(  # noqa: PLR0913, PLR0917
         token_counts=token_counts,
         state_indices=state_indices,
         token_bitmask=token_bitmask,
-        temperature=temperature if temperature_tensor is None else temperature_tensor,
-        top_k=top_k if top_k_tensor is None else top_k_tensor,
-        top_p=top_p if top_p_tensor is None else top_p_tensor,
-        min_p=min_p if min_p_tensor is None else min_p_tensor,
-        presence_penalty=(
-            presence_penalty if presence_penalty_tensor is None else presence_penalty_tensor
-        ),
-        frequency_penalty=(
-            frequency_penalty if frequency_penalty_tensor is None else frequency_penalty_tensor
-        ),
-        repetition_penalty=(
-            repetition_penalty if repetition_penalty_tensor is None else repetition_penalty_tensor
-        ),
-        seed=seed if seed_tensor is None else seed_tensor,
-        pos=pos if pos_tensor is None else pos_tensor,
+        temperature=_pick(temperature, temperature_tensor),
+        top_k=_pick(top_k, top_k_tensor),
+        top_p=_pick(top_p, top_p_tensor),
+        min_p=_pick(min_p, min_p_tensor),
+        presence_penalty=_pick(presence_penalty, presence_penalty_tensor),
+        frequency_penalty=_pick(frequency_penalty, frequency_penalty_tensor),
+        repetition_penalty=_pick(repetition_penalty, repetition_penalty_tensor),
+        seed=_pick(seed, seed_tensor),
+        pos=_pick(pos, pos_tensor),
         block_verification=block_verification,
         check_target=False,
     )

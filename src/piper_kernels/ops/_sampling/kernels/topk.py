@@ -12,14 +12,29 @@ import triton.language as tl
 
 from piper_kernels._triton.primitives import f32_to_sortable_u32
 
+from ._fallback import _radix_find_topk_threshold, _topk_tie_quota_mask
 from ._primitives import (
     _U32_NEG_INF,
     _U32_POS_INF,
     _merge_chunk_histograms,
     _pack_topk_keys,
-    _radix_find_topk_threshold,
+    _reduce_chunk_max_and_argmax,
     _unpack_topk_keys,
 )
+
+
+@triton.jit
+def _store_topk_row(out_vals_ptr, out_ids_ptr, row_i64, k, vals, ids, fast_k: tl.constexpr):
+    """Store masked ``k <= fast_k`` top-k ``(vals, ids)`` for one flattened row."""
+    offs_k = tl.arange(0, fast_k)
+    k_mask = offs_k < k
+    k_i64 = tl.cast(k, tl.int64)
+    tl.store(
+        out_vals_ptr + row_i64 * k_i64 + offs_k,
+        vals.to(out_vals_ptr.dtype.element_ty),
+        mask=k_mask,
+    )
+    tl.store(out_ids_ptr + row_i64 * k_i64 + offs_k, ids.to(tl.int64), mask=k_mask)
 
 
 @triton.jit
@@ -48,19 +63,8 @@ def sampling_topk_stage1_reduce_kernel(
     row = tl.program_id(0)
     row_i64 = row.to(tl.int64)
     row_c_base = row_i64 * num_chunks
-    offs_c = tl.arange(0, max_chunks)
-    c_valid = offs_c < num_chunks
-
-    cm = tl.load(chunk_max_ptr + row_c_base + offs_c, mask=c_valid, other=-float("inf"))
-    ck = tl.load(chunk_arg_ptr + row_c_base + offs_c, mask=c_valid, other=0).to(
-        tl.uint64, bitcast=True
-    )
-    g_max = tl.max(cm, axis=0)
-    best_key = tl.max(ck, axis=0)
-    top1_id = (
-        (tl.cast(0xFFFFFFFF, tl.uint32) - (best_key & 0xFFFFFFFF).to(tl.uint32)).to(tl.int32)
-        if best_key != tl.cast(0, tl.uint64)
-        else tl.cast(0, tl.int32)
+    _cm, _c_valid, g_max, top1_id = _reduce_chunk_max_and_argmax(
+        chunk_max_ptr, chunk_arg_ptr, row_c_base, num_chunks, max_chunks=max_chunks
     )
 
     if is_k1:
@@ -70,15 +74,15 @@ def sampling_topk_stage1_reduce_kernel(
         k_i64 = tl.cast(k, tl.int64)
         if g_max == -float("inf"):
             offs_k = tl.arange(0, fast_k)
-            k_mask = offs_k < k
-            tl.store(
-                out_vals_ptr + row_i64 * k_i64 + offs_k,
-                tl.full([fast_k], -float("inf"), dtype=tl.float32).to(
-                    out_vals_ptr.dtype.element_ty
-                ),
-                mask=k_mask,
+            _store_topk_row(
+                out_vals_ptr,
+                out_ids_ptr,
+                row_i64,
+                k,
+                tl.full([fast_k], -float("inf"), dtype=tl.float32),
+                offs_k,
+                fast_k=fast_k,
             )
-            tl.store(out_ids_ptr + row_i64 * k_i64 + offs_k, offs_k.to(tl.int64), mask=k_mask)
             tl.store(tau_ptr + row_i64, tl.cast(float("inf"), tl.float32))
             tl.store(resolved_ptr + row_i64, tl.cast(1, tl.int32))
             return
@@ -170,16 +174,7 @@ def sampling_topk_stage4_top64_kernel(
     ).to(tl.uint64, bitcast=True)
     top_keys = tl.topk(cand_keys, fast_k, descending=True)
     vals, ids, _finite_k = _unpack_topk_keys(top_keys)
-
-    offs_k = tl.arange(0, fast_k)
-    k_mask = offs_k < k
-    k_i64 = tl.cast(k, tl.int64)
-    tl.store(
-        out_vals_ptr + row_i64 * k_i64 + offs_k,
-        vals.to(out_vals_ptr.dtype.element_ty),
-        mask=k_mask,
-    )
-    tl.store(out_ids_ptr + row_i64 * k_i64 + offs_k, ids.to(tl.int64), mask=k_mask)
+    _store_topk_row(out_vals_ptr, out_ids_ptr, row_i64, k, vals, ids, fast_k=fast_k)
     tl.store(resolved_ptr + row_i64, tl.cast(1, tl.int32))
 
 
@@ -254,23 +249,7 @@ def sampling_topk_stage5_fallback_kernel(
                 tl.float32
             )
             u32 = f32_to_sortable_u32(z)
-            is_gt = valid & (u32 > tau_k_u32)
-            is_eq = valid & (u32 == tau_k_u32)
-            eq_cnt = tl.sum(is_eq.to(tl.int32), axis=0)
-            if eq_cnt > 0:
-                eq_cnt64 = eq_cnt.to(tl.int64)
-                if eq_seen + eq_cnt64 <= tie_quota_k:
-                    take_eq = is_eq
-                elif eq_seen >= tie_quota_k:
-                    take_eq = tl.zeros([block_v], dtype=tl.int1)
-                else:
-                    eq_rank = eq_seen + tl.cumsum(is_eq.to(tl.int32), axis=0).to(tl.int64) - 1
-                    take_eq = is_eq & (eq_rank < tie_quota_k)
-                eq_seen += eq_cnt64
-            else:
-                take_eq = tl.zeros([block_v], dtype=tl.int1)
-
-            take = is_gt | take_eq
+            take, eq_seen = _topk_tie_quota_mask(valid, u32, tau_k_u32, tie_quota_k, eq_seen)
             take_cnt = tl.sum(take.to(tl.int32), axis=0)
             if take_cnt > 0:
                 local_pos = tl.cumsum(take.to(tl.int32), axis=0).to(tl.int64) - 1
@@ -282,12 +261,6 @@ def sampling_topk_stage5_fallback_kernel(
                 write_pos += take_cnt.to(tl.int64)
 
     offs_k = tl.arange(0, fast_k)
-    k_mask = offs_k < k
-    keys = tl.load(keys_row_ptr + offs_k, mask=k_mask, other=0).to(tl.uint64, bitcast=True)
+    keys = tl.load(keys_row_ptr + offs_k, mask=offs_k < k, other=0).to(tl.uint64, bitcast=True)
     vals, ids, _finite_k = _unpack_topk_keys(tl.sort(keys, descending=True))
-    tl.store(
-        out_vals_ptr + row_i64 * k_i64 + offs_k,
-        vals.to(out_vals_ptr.dtype.element_ty),
-        mask=k_mask,
-    )
-    tl.store(out_ids_ptr + row_i64 * k_i64 + offs_k, ids.to(tl.int64), mask=k_mask)
+    _store_topk_row(out_vals_ptr, out_ids_ptr, row_i64, k, vals, ids, fast_k=fast_k)

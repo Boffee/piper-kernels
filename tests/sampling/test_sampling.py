@@ -1619,6 +1619,19 @@ def test_gpu_vocab_topk_fallback_and_extremes() -> None:
     assert torch.equal(vs, rvs)
     assert torch.equal(is_, ris)
 
+    # Multi-chunk V=151,936 +inf mixtures across chunks (guards against +inf - +inf NaN bins).
+    large_inf = torch.randn(4, 151_936, device="cuda", dtype=torch.bfloat16)
+    large_inf[0, 12_345] = float("inf")
+    large_inf[1, [10, 50_000, 150_000]] = float("inf")
+    large_inf[2].fill_(float("inf"))
+    large_inf[3, :5] = float("inf")
+    large_inf[3, 5:] = float("-inf")
+    for k in (1, 2, 16, 64):
+        vl, il = vocab_topk(large_inf, k)
+        rvl, ril = vocab_topk_reference(large_inf, k)
+        assert torch.equal(vl, rvl)
+        assert torch.equal(il, ril)
+
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not _gpu_available(), reason="requires CUDA/ROCm GPU")
@@ -1836,6 +1849,29 @@ def test_gpu_speculative_verify_block_verification_mixed_and_ragged() -> None:
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not _gpu_available(), reason="requires CUDA/ROCm GPU")
+def test_gpu_speculative_verify_block_verification_subnormal_draft_probs() -> None:
+    """Subnormal positive draft_probs (0 < q < 1e-38) must preserve exact FP32 p / q ratio."""
+    sub_tlog = torch.full((64, 2, 8), -1000.0, device="cuda", dtype=torch.float32)
+    sub_tlog[:, :, 1] = 0.0
+    sub_tlog[:, 0, 0] = -90.5  # exp(-90.5) ~= 4.97e-40 (subnormal FP32)
+    sub_dt = torch.zeros((64, 1), device="cuda", dtype=torch.int64)
+    sub_dp = torch.zeros((64, 1, 8), device="cuda", dtype=torch.float32)
+    sub_dp[:, 0, 0] = 1e-39
+    sub_dp[:, 0, 1] = 1.0 - 1e-39
+    sub_pos = torch.arange(64, device="cuda", dtype=torch.int64) * 2
+    ot_s, na_s, nt_s = speculative_verify(
+        sub_tlog, sub_dt, sub_dp, temperature=1.0, seed=42, pos=sub_pos, block_verification=True
+    )
+    rot_s, rna_s, rnt_s = speculative_verify_reference(
+        sub_tlog, sub_dt, sub_dp, temperature=1.0, seed=42, pos=sub_pos, block_verification=True
+    )
+    assert torch.equal(ot_s, rot_s)
+    assert torch.equal(na_s, rna_s)
+    assert torch.equal(nt_s, rnt_s)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not _gpu_available(), reason="requires CUDA/ROCm GPU")
 @pytest.mark.parametrize("use_draft_probs", [False, True])
 def test_gpu_speculative_verify_block_verification_is_statistically_lossless(
     use_draft_probs: bool,
@@ -1903,3 +1939,98 @@ def test_gpu_speculative_verify_block_verification_is_statistically_lossless(
             tlog, dt, dprobs, temperature=1.0, seed=54321, pos=pos, block_verification=False
         )
         assert float(na_blk.float().mean().item()) > float(na_std.float().mean().item()) + 0.03
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not _gpu_available(), reason="requires CUDA/ROCm GPU")
+@pytest.mark.parametrize("use_draft_probs", [False, True])
+def test_gpu_speculative_verify_block_verification_masked_future_step_lossless(
+    use_draft_probs: bool,
+) -> None:
+    """All-masked (-inf, resolved=2) future draft step must preserve exact marginal p_0."""
+    n_trials = 40000
+    vocab = 16
+    p0 = torch.tensor([0.4, 0.6], device="cuda", dtype=torch.float32)
+    tlog_single = torch.full((3, vocab), float("-inf"), device="cuda", dtype=torch.float32)
+    tlog_single[0, :2] = torch.log(p0)
+    # Step 1 is all -inf (e.g., dead grammar bitmask state -> resolved == 2).
+    tlog = tlog_single.unsqueeze(0).expand(n_trials, 3, vocab).contiguous()
+    pos = torch.arange(n_trials, device="cuda", dtype=torch.int64) * 3
+
+    if use_draft_probs:
+        q0 = torch.tensor([0.8, 0.2], device="cuda", dtype=torch.float32)
+        dlog0 = torch.full((vocab,), float("-inf"), device="cuda", dtype=torch.float32)
+        dlog0[:2] = torch.log(q0)
+        dt0 = top_k_top_p_sample(
+            dlog0.unsqueeze(0).expand(n_trials, vocab), temperature=1.0, seed=1111, pos=pos
+        )
+        dt = torch.stack([dt0, torch.zeros_like(dt0)], dim=1)
+        q_full = torch.zeros((2, vocab), device="cuda", dtype=torch.float32)
+        q_full[0, :2] = q0
+        q_full[1, :4] = 0.25
+        dprobs = q_full.unsqueeze(0).expand(n_trials, 2, vocab).contiguous()
+    else:
+        dt = torch.zeros((n_trials, 2), device="cuda", dtype=torch.int64)
+        dprobs = None
+
+    ot_blk, _, _ = speculative_verify(
+        tlog, dt, dprobs, temperature=1.0, seed=12345, pos=pos, block_verification=True
+    )
+    counts0 = torch.bincount(ot_blk[:, 0], minlength=2)[:2].float() / n_trials
+    torch.testing.assert_close(counts0, p0, atol=0.015, rtol=0.0)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not _gpu_available(), reason="requires CUDA/ROCm GPU")
+def test_gpu_speculative_verify_block_verification_k3_joint_lossless() -> None:
+    """Verify exact 3-step joint distribution P(x_0, x_1, x_2) == p_0 * p_1 * p_2."""
+    n_trials = 60000
+    vocab = 32
+    p0 = torch.tensor([0.25, 0.45, 0.30], device="cuda", dtype=torch.float32)
+    p1 = torch.tensor([0.60, 0.25, 0.15], device="cuda", dtype=torch.float32)
+    p2 = torch.tensor([0.20, 0.55, 0.25], device="cuda", dtype=torch.float32)
+    p3 = torch.tensor([0.30, 0.30, 0.40], device="cuda", dtype=torch.float32)
+    q_steps = (
+        torch.tensor([0.50, 0.25, 0.25], device="cuda", dtype=torch.float32),
+        torch.tensor([0.20, 0.50, 0.30], device="cuda", dtype=torch.float32),
+        torch.tensor([0.50, 0.25, 0.25], device="cuda", dtype=torch.float32),
+    )
+
+    tlog_single = torch.full((4, vocab), -100.0, device="cuda", dtype=torch.float32)
+    for idx, p in enumerate((p0, p1, p2, p3)):
+        tlog_single[idx, :3] = torch.log(p)
+    tlog = tlog_single.unsqueeze(0).expand(n_trials, 4, vocab).contiguous()
+    pos = torch.arange(n_trials, device="cuda", dtype=torch.int64) * 4
+
+    q_full = torch.zeros((3, vocab), device="cuda", dtype=torch.float32)
+    dts = []
+    for idx, q in enumerate(q_steps):
+        q_full[idx, :3] = q
+        dlog = torch.full((vocab,), -100.0, device="cuda", dtype=torch.float32)
+        dlog[:3] = torch.log(q)
+        dts.append(
+            top_k_top_p_sample(
+                dlog.unsqueeze(0).expand(n_trials, vocab),
+                temperature=1.0,
+                seed=7000 + idx,
+                pos=pos,
+            )
+        )
+    dt = torch.stack(dts, dim=1)
+    dp = q_full.unsqueeze(0).expand(n_trials, 3, vocab).contiguous()
+
+    ot_blk, na_blk, _ = speculative_verify(
+        tlog, dt, dp, temperature=1.0, seed=54321, pos=pos, block_verification=True
+    )
+    ext1 = top_k_top_p_sample(
+        tlog_single[1].unsqueeze(0).expand(n_trials, vocab), temperature=1.0, seed=91001, pos=pos
+    )
+    ext2 = top_k_top_p_sample(
+        tlog_single[2].unsqueeze(0).expand(n_trials, vocab), temperature=1.0, seed=91002, pos=pos
+    )
+    tok0 = ot_blk[:, 0]
+    tok1 = torch.where(na_blk >= 1, ot_blk[:, 1], ext1)
+    tok2 = torch.where(na_blk >= 2, ot_blk[:, 2], ext2)
+    joint_emp = torch.bincount(tok0 * 9 + tok1 * 3 + tok2, minlength=27)[:27].float() / n_trials
+    joint_exp = (p0[:, None, None] * p1[None, :, None] * p2[None, None, :]).reshape(-1)
+    torch.testing.assert_close(joint_emp, joint_exp, atol=0.015, rtol=0.0)

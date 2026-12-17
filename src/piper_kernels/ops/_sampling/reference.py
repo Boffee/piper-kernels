@@ -389,6 +389,25 @@ def _draft_token_prob(
     return 0.0
 
 
+def _block_step_residual_mass(
+    *,
+    p_next: torch.Tensor,
+    draft_tokens_row: torch.Tensor,
+    draft_probs_row: torch.Tensor | None,
+    step_next: int,
+    vocab_size: int,
+    alpha: float,
+) -> float:
+    if float(p_next.sum().item()) <= 0.0:
+        return alpha
+    if draft_probs_row is None:
+        dt_next = int(draft_tokens_row[step_next].item())
+        p_next_dt = float(p_next[dt_next].item()) if 0 <= dt_next < vocab_size else 0.0
+        return alpha * (1.0 - p_next_dt)
+    q_next = draft_probs_row[step_next].to(torch.float32).clamp_min(0.0)
+    return float((alpha * p_next - q_next).clamp_min(0.0).sum().item())
+
+
 def _block_verify_accept(
     *,
     step_dists: list[tuple[torch.Tensor, int]],
@@ -419,14 +438,14 @@ def _block_verify_accept(
         if alpha <= 0.0:
             continue
         if j + 1 < seq_len:
-            p_next = step_dists[j + 1][0]
-            if draft_probs_row is None:
-                dt_next = int(draft_tokens_row[j + 1].item())
-                p_next_dt = float(p_next[dt_next].item()) if 0 <= dt_next < vocab_size else 0.0
-                res_mass = alpha * (1.0 - p_next_dt) if float(p_next.sum().item()) > 0.0 else 0.0
-            else:
-                q_next = draft_probs_row[j + 1].to(torch.float32).clamp_min(0.0)
-                res_mass = float((alpha * p_next - q_next).clamp_min(0.0).sum().item())
+            res_mass = _block_step_residual_mass(
+                p_next=step_dists[j + 1][0],
+                draft_tokens_row=draft_tokens_row,
+                draft_probs_row=draft_probs_row,
+                step_next=j + 1,
+                vocab_size=vocab_size,
+                alpha=alpha,
+            )
             denom = res_mass + (1.0 - alpha)
             h = (res_mass / denom) if denom > 0.0 else 1.0
         else:

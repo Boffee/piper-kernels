@@ -10,19 +10,52 @@ from __future__ import annotations
 import triton
 import triton.language as tl
 
+from ._fallback import (
+    _load_fallback_weight_tile,
+    _stage3_find_exact_thresholds,
+    _stream_fallback_cdf_sample,
+)
 from ._primitives import (
     _block_advance_alpha,
     _load_ctrl_f32,
     _load_ctrl_i64,
     _load_draft_id_i32,
-    _load_fallback_weight_tile,
     _philox_uniform_lanes,
     _resolve_seq_len,
     _resolve_step_context,
     _sample_top64_ascending,
-    _stage3_find_exact_thresholds,
-    _stream_fallback_cdf_sample,
 )
+
+
+@triton.jit
+def _top64_dense_residual_weights(
+    draft_probs_ptr, ids_64, p_64, b_i64, step_i64, stride_dp_b, stride_dp_k, scale
+):
+    """Compute ``max(0, scale * p_64 - max(0, q_64))`` over active top-64 lanes."""
+    active = p_64 > 0.0
+    safe_ids = tl.where(active, ids_64.to(tl.int64), 0)
+    q_64 = tl.load(
+        draft_probs_ptr + b_i64 * stride_dp_b + step_i64 * stride_dp_k + safe_ids,
+        mask=active,
+        other=0.0,
+    ).to(tl.float32)
+    return tl.maximum(scale * p_64 - tl.maximum(q_64, 0.0), 0.0)
+
+
+@triton.jit
+def _load_verify_fallback_state(gmax_ptr, argmax_ptr, fb_i64_ptr, fb_f32_ptr, step_i64):
+    """Load unpacked Stage-4b exact fallback thresholds and inverse survivor mass for a step."""
+    fb_base = step_i64 * 3
+    g_max = tl.load(gmax_ptr + step_i64)
+    top1_id = tl.load(argmax_ptr + step_i64)
+    tau_k_u = tl.load(fb_i64_ptr + fb_base + 0)
+    tie_quota_k = tl.load(fb_i64_ptr + fb_base + 1)
+    tau_p_u = tl.load(fb_i64_ptr + fb_base + 2)
+    mass_gt_p = tl.load(fb_f32_ptr + fb_base + 0)
+    p_tau_p = tl.load(fb_f32_ptr + fb_base + 1)
+    surv_sum = tl.load(fb_f32_ptr + fb_base + 2)
+    inv_surv = (1.0 / surv_sum) if surv_sum > 0.0 else tl.cast(0.0, tl.float32)
+    return g_max, top1_id, tau_k_u, tie_quota_k, tau_p_u, mass_gt_p, p_tau_p, inv_surv
 
 
 @triton.jit
@@ -147,14 +180,16 @@ def _stage5_block_step_residual_mass(
     """Compute exact block-verify residual mass at ``j + 1`` for any resolution state."""
     s_next = step_base + j_next_i64
     res_next = tl.load(resolved_ptr + s_next)
+    if res_next == 2:
+        # All-masked (-inf) future step cannot accept (alpha_next == 0), so prefix 0..j terminates
+        # here with h_j = alpha / (alpha + (1 - alpha)) = alpha to preserve exact p_0..p_j.
+        return alpha
     if not has_draft_probs:
         p_dt_next = tl.load(p_draft_ptr + b_i64 * num_draft + j_next_i64)
-        return tl.where(res_next == 2, tl.cast(0.0, tl.float32), alpha * (1.0 - p_dt_next))
+        return alpha * (1.0 - p_dt_next)
     else:
         if res_next == 0:
             return tl.load(fb_res_mass_ptr + s_next)
-        if res_next == 2:
-            return tl.cast(0.0, tl.float32)
         if res_next == 3:
             ag_next = tl.load(argmax_ptr + s_next).to(tl.int64)
             q_ag = tl.load(
@@ -164,14 +199,12 @@ def _stage5_block_step_residual_mass(
         offs_k = tl.arange(0, fast_k)
         ids_n = tl.load(top_ids_ptr + s_next * fast_k + offs_k)
         p_n = tl.load(top_probs_ptr + s_next * fast_k + offs_k)
-        active_n = p_n > 0.0
-        safe_ids_n = tl.where(active_n, ids_n.to(tl.int64), 0)
-        q_n = tl.load(
-            draft_probs_ptr + b_i64 * stride_dp_b + j_next_i64 * stride_dp_k + safe_ids_n,
-            mask=active_n,
-            other=0.0,
-        ).to(tl.float32)
-        return tl.sum(tl.maximum(alpha * p_n - tl.maximum(q_n, 0.0), 0.0), axis=0)
+        return tl.sum(
+            _top64_dense_residual_weights(
+                draft_probs_ptr, ids_n, p_n, b_i64, j_next_i64, stride_dp_b, stride_dp_k, alpha
+            ),
+            axis=0,
+        )
 
 
 @triton.jit
@@ -527,16 +560,16 @@ def sampling_verify_stage4c_block_residual_fallback_kernel(
         return
 
     j_i64 = j.to(tl.int64)
-    fb_base = s_i64 * 3
-    g_max = tl.load(gmax_ptr + s_i64)
-    top1_id = tl.load(argmax_ptr + s_i64)
-    tau_k_u = tl.load(fb_i64_ptr + fb_base + 0)
-    tie_quota_k = tl.load(fb_i64_ptr + fb_base + 1)
-    tau_p_u = tl.load(fb_i64_ptr + fb_base + 2)
-    mass_gt_p = tl.load(fb_f32_ptr + fb_base + 0)
-    p_tau_p = tl.load(fb_f32_ptr + fb_base + 1)
-    surv_sum = tl.load(fb_f32_ptr + fb_base + 2)
-    inv_surv = (1.0 / surv_sum) if surv_sum > 0.0 else tl.cast(0.0, tl.float32)
+    (
+        g_max,
+        top1_id,
+        tau_k_u,
+        tie_quota_k,
+        tau_p_u,
+        mass_gt_p,
+        p_tau_p,
+        inv_surv,
+    ) = _load_verify_fallback_state(gmax_ptr, argmax_ptr, fb_i64_ptr, fb_f32_ptr, s_i64)
 
     top_p = _load_ctrl_f32(topp_ptr, b, ctrl_row_mask, 2, topp_default)
     min_p = _load_ctrl_f32(minp_ptr, b, ctrl_row_mask, 3, minp_default)
@@ -775,15 +808,16 @@ def sampling_verify_stage5_accept_and_sample_kernel(
                 w_64 = p_64
             else:
                 if has_draft_probs:
-                    active_k = p_64 > 0.0
-                    safe_ids = tl.where(active_k, ids_64.to(tl.int64), 0)
-                    q_64 = tl.load(
-                        draft_probs_ptr + b_i64 * stride_dp_b + accepted * stride_dp_k + safe_ids,
-                        mask=active_k,
-                        other=0.0,
-                    ).to(tl.float32)
-                    scaled_p = alpha_accepted * p_64 if block_verification else p_64
-                    w_res = tl.maximum(scaled_p - tl.maximum(q_64, 0.0), 0.0)
+                    w_res = _top64_dense_residual_weights(
+                        draft_probs_ptr,
+                        ids_64,
+                        p_64,
+                        b_i64,
+                        accepted,
+                        stride_dp_b,
+                        stride_dp_k,
+                        alpha_accepted if block_verification else tl.cast(1.0, tl.float32),
+                    )
                 else:
                     dt_rej = _load_draft_id_i32(draft_row_ptr, accepted, vocab_size)
                     w_res = tl.where(ids_64 == dt_rej, 0.0, p_64)
@@ -863,16 +897,16 @@ def sampling_verify_stage5b_fallback_sample_kernel(
     seq_len = _resolve_seq_len(valid_len_ptr, b_i64, num_draft, has_valid_len)
     is_bonus = accepted == seq_len
     s_star = b_i64 * k_plus_1 + acc_i64
-    fb_base = s_star * 3
-
-    g_max = tl.load(gmax_ptr + s_star)
-    top1_id = tl.load(argmax_ptr + s_star)
-    tau_k_u = tl.load(fb_i64_ptr + fb_base + 0)
-    tie_quota_k = tl.load(fb_i64_ptr + fb_base + 1)
-    tau_p_u = tl.load(fb_i64_ptr + fb_base + 2)
-    mass_gt_p = tl.load(fb_f32_ptr + fb_base + 0)
-    p_tau_p = tl.load(fb_f32_ptr + fb_base + 1)
-    surv_sum = tl.load(fb_f32_ptr + fb_base + 2)
+    (
+        g_max,
+        top1_id,
+        tau_k_u,
+        tie_quota_k,
+        tau_p_u,
+        mass_gt_p,
+        p_tau_p,
+        inv_surv,
+    ) = _load_verify_fallback_state(gmax_ptr, argmax_ptr, fb_i64_ptr, fb_f32_ptr, s_star)
 
     top_p = _load_ctrl_f32(topp_ptr, b, ctrl_row_mask, 2, topp_default)
     min_p = _load_ctrl_f32(minp_ptr, b, ctrl_row_mask, 3, minp_default)
@@ -931,7 +965,6 @@ def sampling_verify_stage5b_fallback_sample_kernel(
         if is_bonus
         else _load_draft_id_i32(draft_row_ptr, accepted, vocab_size)
     )
-    inv_surv = (1.0 / surv_sum) if surv_sum > 0.0 else tl.cast(0.0, tl.float32)
     residual_scale = (
         tl.load(res_scale_ptr + b_i64)
         if (block_verification and has_draft_probs)

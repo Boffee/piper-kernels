@@ -181,8 +181,8 @@ def _run_verify_bench(
     gpu_name = torch.cuda.get_device_name(dev)
     print(f"\n=== speculative_verify V={vocab_size} bf16 ({mode}, {gpu_name}) ===")
     print(
-        f"{'B x K':>9s} {'Stoch us':>10s} {'Block us':>10s} {'Greedy us':>10s} {'GB/s':>8s} "
-        f"{'PT Greedy':>10s} {'Speedup':>8s}  {'Kernels'}"
+        f"{'B x K':>9s} {'Stoch us':>10s} {'Block us':>10s} {'BlkDns us':>10s} "
+        f"{'Greedy us':>10s} {'GB/s':>8s} {'PT Greedy':>10s} {'Speedup':>8s}  {'Kernels'}"
     )
     packed_words = (vocab_size + 31) // 32
     for b, k in shapes:
@@ -192,6 +192,7 @@ def _run_verify_bench(
             torch.randn(b, k + 1, vocab_size, device=dev, dtype=torch.bfloat16)
             for _ in range(n_pool)
         ]
+        dp_pool = [torch.softmax(x[:, :k].float(), dim=-1).to(torch.bfloat16) for x in tlog_pool]
         dt = torch.randint(0, vocab_size, (b, k), device=dev, dtype=torch.int64)
         seen_packed = torch.randint(
             -(1 << 31), (1 << 31) - 1, (b, packed_words), device=dev, dtype=torch.int32
@@ -231,6 +232,24 @@ def _run_verify_bench(
             )
             for x in tlog_pool
         ]
+        block_dense_fns: list[Callable[[], object]] = [
+            (
+                lambda x=x, d=dt, dp=dp, sp=seen_packed: speculative_verify(
+                    x,
+                    d,
+                    draft_probs=dp,
+                    temperature=0.7,
+                    top_k=20,
+                    top_p=0.8,
+                    presence_penalty=1.5,
+                    seen_mask=sp,
+                    seed=42,
+                    pos=7,
+                    block_verification=True,
+                )
+            )
+            for x, dp in zip(tlog_pool, dp_pool, strict=True)
+        ]
         greedy_fns: list[Callable[[], object]] = [
             (
                 lambda x=x, d=dt, sp=seen_packed: speculative_verify(
@@ -253,16 +272,18 @@ def _run_verify_bench(
         ]
         stoch_fns[0]()
         block_fns[0]()
+        block_dense_fns[0]()
         launched = record_triton_launches(stoch_fns[0])
         stoch_us = bench_cuda_ring_us(stoch_fns, cudagraph=cudagraph)
         block_us = bench_cuda_ring_us(block_fns, cudagraph=cudagraph)
+        block_dense_us = bench_cuda_ring_us(block_dense_fns, cudagraph=cudagraph)
         greedy_us = bench_cuda_ring_us(greedy_fns, cudagraph=cudagraph)
         pt_us = bench_cuda_ring_us(pt_fns, cudagraph=cudagraph)
         gb_s = effective_bandwidth_gbs(bytes_per, stoch_us)
         label = f"{b}xK{k}"
         print(
-            f"{label:>9s} {stoch_us:10.2f} {block_us:10.2f} {greedy_us:10.2f} {gb_s:8.1f} "
-            f"{pt_us:10.2f} {pt_us / greedy_us:7.2f}x  {launched}"
+            f"{label:>9s} {stoch_us:10.2f} {block_us:10.2f} {block_dense_us:10.2f} "
+            f"{greedy_us:10.2f} {gb_s:8.1f} {pt_us:10.2f} {pt_us / greedy_us:7.2f}x  {launched}"
         )
 
 
@@ -407,10 +428,10 @@ def _run_regime_bench(
         )
         for x in v_conf_pool
     ]
-    dp_dense = torch.softmax(v_conf_pool[0][:, :3].float(), dim=-1)
+    dp_conf_pool = [torch.softmax(x[:, :3].float(), dim=-1).to(torch.bfloat16) for x in v_conf_pool]
     v_conf_block_dense_fns: list[Callable[[], object]] = [
         (
-            lambda x=x, dp=dp_dense: speculative_verify(
+            lambda x=x, dp=dp: speculative_verify(
                 x,
                 dt,
                 draft_probs=dp,
@@ -422,7 +443,7 @@ def _run_regime_bench(
                 block_verification=True,
             )
         )
-        for x in v_conf_pool
+        for x, dp in zip(v_conf_pool, dp_conf_pool, strict=True)
     ]
     v_flat_fns: list[Callable[[], object]] = [
         (

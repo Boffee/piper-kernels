@@ -21,6 +21,7 @@ from ._primitives import (
     _merge_chunk_histograms,
     _pack_topk_keys,
     _philox_uniform_lanes,
+    _reduce_chunk_max_and_argmax,
     _resolve_seq_len,
     _resolve_step_context,
     _sample_top64_ascending,
@@ -201,6 +202,8 @@ def sampling_vocab_stage1_stats_kernel(
                             h = tl.where(offs_h == last_bin, prev_total - kept, shifted)
                     anchor = new_anchor
                 fin = valid & (z > -float("inf"))
+                # IEEE minNum/maxNum (PTX max.f32 / AMDGCN v_max_num_f32) folds +inf - +inf = NaN
+                # to 0.0 without an extra [block_v] predicate that drops sm120 occupancy (96->104).
                 bin_f = (anchor - z) * bin_scale
                 b_bin = tl.minimum(tl.maximum(bin_f, 0.0), float(last_bin)).to(tl.int32)
                 h += tl.histogram(
@@ -281,27 +284,17 @@ def sampling_vocab_stage1_reduce_kernel(
         seq_len = tl.cast(0, tl.int32)
 
     row_c_base = s_i64 * num_chunks
-    offs_c = tl.arange(0, max_chunks)
-    c_valid = offs_c < num_chunks
-    cm = tl.load(chunk_max_ptr + row_c_base + offs_c, mask=c_valid, other=-float("inf"))
-    ck = tl.load(chunk_arg_ptr + row_c_base + offs_c, mask=c_valid, other=0).to(
-        tl.uint64, bitcast=True
+    cm, c_valid, g_max, top1_id = _reduce_chunk_max_and_argmax(
+        chunk_max_ptr, chunk_arg_ptr, row_c_base, num_chunks, max_chunks=max_chunks
     )
-    g_max = tl.max(cm, axis=0)
-    best_key = tl.max(ck, axis=0)
     if need_sum_exp:
+        offs_c = tl.arange(0, max_chunks)
         cs = tl.load(chunk_sum_ptr + row_c_base + offs_c, mask=c_valid, other=0.0)
         g_sum = tl.sum(
             tl.where(c_valid & (cm > -float("inf")), cs * tl.exp(cm - g_max), 0.0), axis=0
         )
     else:
         g_sum = tl.cast(0.0, tl.float32)
-
-    top1_id = (
-        (tl.cast(0xFFFFFFFF, tl.uint32) - (best_key & 0xFFFFFFFF).to(tl.uint32)).to(tl.int32)
-        if best_key != tl.cast(0, tl.uint64)
-        else tl.cast(0, tl.int32)
-    )
 
     if is_verify:
         tl.store(argmax_ptr + s_i64, top1_id)

@@ -10,13 +10,12 @@ from __future__ import annotations
 import triton
 import triton.language as tl
 
+from ._fallback import _stage3_find_exact_thresholds, _stream_fallback_cdf_sample
 from ._primitives import (
     _load_ctrl_f32,
     _load_ctrl_i64,
     _philox_uniform_lanes,
     _resolve_step_context,
-    _stage3_find_exact_thresholds,
-    _stream_fallback_cdf_sample,
 )
 
 

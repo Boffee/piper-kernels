@@ -151,13 +151,13 @@ class _VocabStepInputs:
     batch_size: int
     vocab_size: int
     stride_tl_b: int
-    bitmask: torch.Tensor | None
-    stride_bm_b: int
-    state_t: torch.Tensor | None
-    state_mode: int
-    stride_state_row: int
-    idx_t: torch.Tensor | None
-    has_idx: bool
+    bitmask: torch.Tensor | None = None
+    stride_bm_b: int = 0
+    state_t: torch.Tensor | None = None
+    state_mode: int = 0
+    stride_state_row: int = 0
+    idx_t: torch.Tensor | None = None
+    has_idx: bool = False
     num_draft: int = 0
     stride_tl_k: int = 0
     draft_tokens: torch.Tensor | None = None
@@ -517,19 +517,7 @@ _RAW_CONTROLS = ValidatedSamplingControls(
     pos=0,
     pos_tensor=None,
 )
-_RAW_PREPARED = PreparedControls(
-    temp_t=None,
-    topk_t=None,
-    topp_t=None,
-    minp_t=None,
-    pres_t=None,
-    freq_t=None,
-    rep_t=None,
-    seed_t=None,
-    pos_t=None,
-    ctrl_row_mask=0,
-    need_stochastic=False,
-)
+_RAW_PREPARED = prepare_controls(_RAW_CONTROLS)
 
 
 def launch_vocab_topk(
@@ -564,13 +552,6 @@ def launch_vocab_topk(
         batch_size=num_rows,
         vocab_size=vocab_size,
         stride_tl_b=flat_logits.stride(0),
-        bitmask=None,
-        stride_bm_b=0,
-        state_t=None,
-        state_mode=0,
-        stride_state_row=0,
-        idx_t=None,
-        has_idx=False,
     )
     raw_step_kwargs = _build_step_kwargs(step, _RAW_CONTROLS, _RAW_PREPARED)
 
