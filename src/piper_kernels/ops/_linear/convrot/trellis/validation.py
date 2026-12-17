@@ -40,11 +40,34 @@ def require_supported_trellis_device(device: torch.device, *, check_target: bool
         )
 
 
+def _validate_prepared_input(
+    input_tensor: torch.Tensor,
+    input_scale: torch.Tensor,
+    logical_dtype: torch.dtype | None,
+) -> torch.dtype:
+    require_strided(input_scale, name="input_scale", allow_neg_conj=True)
+    if input_tensor.dtype is not torch.int8:
+        raise ValueError(f"Prepared ConvRot Trellis input must be int8, got {input_tensor.dtype}")
+    if input_scale.dtype is not torch.float32 or input_scale.ndim != input_tensor.ndim - 1:
+        raise ValueError(
+            "Prepared ConvRot Trellis input_scale must be float32 matching input leading dims, "
+            f"got {input_scale.dtype} {tuple(input_scale.shape)}"
+        )
+    if input_scale.device != input_tensor.device:
+        raise ValueError("ConvRot Trellis linear operands must share a device")
+    if logical_dtype not in _FLOAT_DTYPES:
+        raise ValueError(
+            "Prepared ConvRot Trellis linear requires float16, bfloat16, or float32 "
+            f"logical_dtype, got {logical_dtype}"
+        )
+    return logical_dtype
+
+
 def _validate_static_projection_tensors(
     bitstreams: torch.Tensor,
     block_scales: torch.Tensor,
     scale: torch.Tensor,
-    row_offsets: torch.Tensor,
+    row_offsets: torch.Tensor | None,
     bias: torch.Tensor | None,
     *,
     device: torch.device,
@@ -52,12 +75,24 @@ def _validate_static_projection_tensors(
     require_strided(bitstreams, name="bitstreams", allow_neg_conj=True)
     require_strided(block_scales, name="block_scales", allow_neg_conj=True)
     require_strided(scale, name="scale", allow_neg_conj=True)
-    require_strided(row_offsets, name="row_offsets", allow_neg_conj=True)
-    if bitstreams.dtype is not torch.uint8 or bitstreams.ndim != 1:
-        raise ValueError(
-            "ConvRot Trellis bitstreams must be a 1-D uint8 tensor [total_bytes], "
-            f"got {bitstreams.dtype} {tuple(bitstreams.shape)}"
-        )
+    if row_offsets is None:
+        if bitstreams.dtype is not torch.uint8 or bitstreams.ndim != 2:
+            raise ValueError(
+                "ConvRot Trellis uniform bitstreams without row_offsets must be a 2-D uint8 "
+                f"tensor [out, row_bytes], got {bitstreams.dtype} {tuple(bitstreams.shape)}"
+            )
+    else:
+        require_strided(row_offsets, name="row_offsets", allow_neg_conj=True)
+        if bitstreams.dtype is not torch.uint8 or bitstreams.ndim != 1:
+            raise ValueError(
+                "ConvRot Trellis bitstreams must be a 1-D uint8 tensor [total_bytes], "
+                f"got {bitstreams.dtype} {tuple(bitstreams.shape)}"
+            )
+        if row_offsets.dtype is not torch.int32 or row_offsets.ndim != 1:
+            raise ValueError(
+                "ConvRot Trellis row_offsets must be a 1-D int32 tensor, "
+                f"got {row_offsets.dtype} {tuple(row_offsets.shape)}"
+            )
     if block_scales.dtype is not torch.uint8 or block_scales.ndim != 2:
         raise ValueError(
             "ConvRot Trellis block_scales must be a 2-D uint8 tensor [out, blocks], "
@@ -68,30 +103,27 @@ def _validate_static_projection_tensors(
             "ConvRot Trellis scale must be a 1-D or 2-D float32 tensor, "
             f"got {scale.dtype} {tuple(scale.shape)}"
         )
-    if row_offsets.dtype is not torch.int32 or row_offsets.ndim != 1:
-        raise ValueError(
-            "ConvRot Trellis row_offsets must be a 1-D int32 tensor, "
-            f"got {row_offsets.dtype} {tuple(row_offsets.shape)}"
-        )
-    if any(t.device != device for t in (bitstreams, block_scales, scale, row_offsets)):
-        raise ValueError("ConvRot Trellis linear operands must share a device")
     if bias is not None:
         require_strided(bias, name="bias", allow_neg_conj=True)
-        if bias.device != device:
-            raise ValueError("ConvRot Trellis linear operands must share a device")
         if bias.ndim != 1 or bias.dtype not in _FLOAT_DTYPES:
             raise ValueError(
                 "ConvRot linear bias must be a 1-D float16, bfloat16, or float32 tensor, "
                 f"got {bias.dtype} {tuple(bias.shape)}"
             )
+    if any(
+        t.device != device
+        for t in (bitstreams, block_scales, scale, row_offsets, bias)
+        if t is not None
+    ):
+        raise ValueError("ConvRot Trellis linear operands must share a device")
 
 
-def validate_trellis_linear_op(  # noqa: PLR0912, PLR0913
+def validate_trellis_linear_op(  # noqa: PLR0913
     input: torch.Tensor,  # noqa: A002
     bitstreams: torch.Tensor,
     block_scales: torch.Tensor,
     scale: torch.Tensor,
-    row_offsets: torch.Tensor,
+    row_offsets: torch.Tensor | None,
     bias: torch.Tensor | None,
     block_size: int,
     group_size: int,
@@ -107,22 +139,7 @@ def validate_trellis_linear_op(  # noqa: PLR0912, PLR0913
         raise ValueError("ConvRot Trellis linear input must be at least 1-D")
 
     if input_scale is not None:
-        require_strided(input_scale, name="input_scale", allow_neg_conj=True)
-        if input.dtype is not torch.int8:
-            raise ValueError(f"Prepared ConvRot Trellis input must be int8, got {input.dtype}")
-        if input_scale.dtype is not torch.float32 or input_scale.ndim != input.ndim - 1:
-            raise ValueError(
-                "Prepared ConvRot Trellis input_scale must be float32 matching input leading dims, "
-                f"got {input_scale.dtype} {tuple(input_scale.shape)}"
-            )
-        if input_scale.device != input.device:
-            raise ValueError("ConvRot Trellis linear operands must share a device")
-        if logical_dtype not in _FLOAT_DTYPES:
-            raise ValueError(
-                "Prepared ConvRot Trellis linear requires float16, bfloat16, or float32 "
-                f"logical_dtype, got {logical_dtype}"
-            )
-        out_dtype = logical_dtype
+        out_dtype = _validate_prepared_input(input, input_scale, logical_dtype)
     else:
         if input.dtype not in _FLOAT_DTYPES:
             raise ValueError(
@@ -184,7 +201,7 @@ def validate_multi_args(  # noqa: PLR0913
     bitstreams: Sequence[torch.Tensor],
     block_scales: Sequence[torch.Tensor],
     scales: Sequence[torch.Tensor],
-    row_offsets: Sequence[torch.Tensor],
+    row_offsets: Sequence[torch.Tensor | None],
     biases: Sequence[torch.Tensor | None],
     block_size: int,
     logical_dtype: torch.dtype,
@@ -205,22 +222,9 @@ def validate_multi_args(  # noqa: PLR0913
             "ConvRot Trellis linear_projections requires non-empty matching projection sequences"
         )
     require_strided(input, name="input", allow_neg_conj=True)
-    require_strided(input_scale, name="input_scale", allow_neg_conj=True)
     if input.ndim < 1:
         raise ValueError("ConvRot Trellis linear input must be at least 1-D")
-    if input.dtype is not torch.int8:
-        raise ValueError(f"Prepared ConvRot Trellis input must be int8, got {input.dtype}")
-    if input_scale.dtype is not torch.float32 or input_scale.ndim != input.ndim - 1:
-        raise ValueError(
-            f"Prepared ConvRot Trellis input_scale must be float32, got {input_scale.dtype}"
-        )
-    if input_scale.device != input.device:
-        raise ValueError("ConvRot Trellis linear operands must share a device")
-    if logical_dtype not in _FLOAT_DTYPES:
-        raise ValueError(
-            "Prepared ConvRot Trellis linear requires float16, bfloat16, or float32 "
-            f"logical_dtype, got {logical_dtype}"
-        )
+    _validate_prepared_input(input, input_scale, logical_dtype)
 
     for idx in range(count):
         _validate_static_projection_tensors(
@@ -307,7 +311,7 @@ def validate_linear_dispatch_args(
         converted_weight.bitstreams,
         converted_weight.block_scales,
         converted_weight.scale,
-        converted_weight.row_offsets,
+        *(() if converted_weight.row_offsets is None else (converted_weight.row_offsets,)),
         *(() if canonical_bias is None else (canonical_bias,)),
     )
     require_supported_trellis_device(

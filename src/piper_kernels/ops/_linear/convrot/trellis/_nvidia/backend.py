@@ -25,9 +25,8 @@ from ..contracts import (
 from .launch import (
     NvidiaGemmLaunch,
     NvidiaGemvLaunch,
-    compile_gemm,
-    compile_gemv,
-    compile_gemv_multi,
+    NvidiaLaunchSpec,
+    compile_spec,
     launch_gemm,
     launch_gemv,
     launch_gemv_multi,
@@ -87,6 +86,17 @@ def _scratch_budget(arch: NvidiaArchTuning | None, inp: LinearPlanInputs) -> int
     return TRELLIS_DEFAULT_SCRATCH_DECODE_MAX_BYTES
 
 
+def _stream_bounds_ok(inp: LinearPlanInputs, blocks_per_row: int, *, check_min: bool) -> bool:
+    min_stored, max_stored = stored_bytes_bounds(inp.block_size)
+    if inp.has_row_offsets and inp.out_features * max_stored >= 2**31:
+        return False
+    if inp.stream_bytes is None:
+        return inp.out_features * blocks_per_row * max_stored < 2**33
+    if inp.stream_bytes >= 2**33:
+        return False
+    return not (check_min and inp.stream_bytes < inp.out_features * blocks_per_row * min_stored)
+
+
 def _select_gemv_launch(
     arch: NvidiaArchTuning,
     inp: LinearPlanInputs,
@@ -104,11 +114,7 @@ def _select_gemv_launch(
     ):
         return None
     blocks_per_row = inp.in_features // inp.block_size
-    _, max_width = stored_bytes_bounds(inp.block_size)
-    if (
-        inp.out_features * max_width >= 2**31
-        or inp.out_features * blocks_per_row * max_width >= 2**33
-    ):
+    if not _stream_bounds_ok(inp, blocks_per_row, check_min=False):
         return None
 
     cfg = match_gemv_config(
@@ -205,16 +211,7 @@ def _select_gemm_launch(
     block_k = 128 if inp.block_size in (128, 256) else 64
     regime = next(r.cfg for r in gm.rules if inp.rows <= r.max_rows)
     blocks_per_row = inp.in_features // inp.block_size
-    min_stored, max_stored = stored_bytes_bounds(inp.block_size)
-    min_bytes = inp.out_features * blocks_per_row * min_stored
-    if (
-        inp.out_features * max_stored >= 2**31
-        or (
-            inp.stream_bytes is not None
-            and (inp.stream_bytes < min_bytes or inp.stream_bytes >= 2**33)
-        )
-        or (inp.stream_bytes is None and inp.out_features * blocks_per_row * max_stored >= 2**33)
-    ):
+    if not _stream_bounds_ok(inp, blocks_per_row, check_min=True):
         return None
     weight_bytes = (
         inp.stream_bytes
@@ -343,44 +340,32 @@ class NvidiaBackend:
             return ()
         candidates: list[CompileCandidate] = []
 
+        def _cand(name: str, spec: NvidiaLaunchSpec) -> CompileCandidate:
+            return CompileCandidate(
+                name,
+                partial(
+                    compile_spec,
+                    spec=spec,
+                    block_size=inp.block_size,
+                    num_projs=inp.num_projs,
+                    has_row_offsets=inp.has_row_offsets,
+                ),
+                spec,
+            )
+
         if inp.num_projs > 1:
             gemv = _select_gemv_launch(arch, inp)
             if gemv is not None and gemv.split_k == 1:
-                spec = _multi_gemv_effective_spec(gemv)
-                candidates.append(
-                    CompileCandidate(
-                        "gemv_multi",
-                        partial(
-                            compile_gemv_multi,
-                            spec=spec,
-                            num_projs=inp.num_projs,
-                            block_size=inp.block_size,
-                        ),
-                        spec,
-                    )
-                )
+                candidates.append(_cand("gemv_multi", _multi_gemv_effective_spec(gemv)))
             return tuple(candidates)
 
         gemv = _select_gemv_launch(arch, inp)
         if gemv is not None:
-            spec = _gemv_effective_spec(gemv, has_bias=inp.has_bias)
-            candidates.append(
-                CompileCandidate(
-                    "gemv",
-                    partial(compile_gemv, spec=spec, block_size=inp.block_size),
-                    spec,
-                )
-            )
+            candidates.append(_cand("gemv", _gemv_effective_spec(gemv, has_bias=inp.has_bias)))
 
         gemm = _select_gemm_launch(arch, inp)
         if gemm is not None:
-            candidates.append(
-                CompileCandidate(
-                    "gemm",
-                    partial(compile_gemm, spec=gemm, block_size=inp.block_size),
-                    gemm,
-                )
-            )
+            candidates.append(_cand("gemm", gemm))
 
         return tuple(candidates)
 

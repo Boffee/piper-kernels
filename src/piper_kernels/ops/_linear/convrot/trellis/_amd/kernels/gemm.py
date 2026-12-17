@@ -19,6 +19,7 @@ from piper_kernels.weights.trellis._amd.gemm_w8a8 import gemm_w8a8_tile_matmul
         "blocks_per_row",
         "blk_per_split",
         "split_k",
+        "uniform_bpb",
     ]
 )
 def trellis_w8a8_gemm_amd_kernel(
@@ -37,6 +38,7 @@ def trellis_w8a8_gemm_amd_kernel(
     blocks_per_row,
     blk_per_split,
     split_k,
+    uniform_bpb,
     block_m: gl.constexpr,
     block_n: gl.constexpr,
     block_k: gl.constexpr,
@@ -49,8 +51,9 @@ def trellis_w8a8_gemm_amd_kernel(
     group_m: gl.constexpr = 0,
     num_stages: gl.constexpr = 1,
     evict_b: gl.constexpr = False,
+    has_row_offsets: gl.constexpr = True,
 ):
-    """Decode variable-row Trellis blocks into LDS and accumulate INT8 WMMAs."""
+    """Decode uniform or variable-row Trellis blocks into LDS and accumulate INT8 WMMAs."""
     num_pid_n = (n + block_n - 1) // block_n
     if group_m > 0 and not is_splitk:
         pid = gl.program_id(0)
@@ -114,6 +117,8 @@ def trellis_w8a8_gemm_amd_kernel(
         split_k=split_k,
         tile_id=tile_id,
         split_stride=split_stride,
+        uniform_bpb=uniform_bpb,
+        has_row_offsets=has_row_offsets,
     )
 
 

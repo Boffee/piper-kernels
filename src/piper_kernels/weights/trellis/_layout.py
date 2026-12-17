@@ -7,6 +7,7 @@ that vary per tensor (``TrellisLayout``) and the constants the format fixes.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import NamedTuple
 
 import torch
 
@@ -282,6 +283,111 @@ def resolve_code_bits_widths(
     return None, (vals * (size // 8)).to(torch.int32).contiguous()
 
 
+def trellis_slot_align(block_size: int) -> int:
+    """Return required per-slot byte alignment (8B for ``block_size == 256``, 4B otherwise)."""
+    return 8 if block_size == 256 else 4
+
+
+def uniform_3d_span_bytes(num_slots: int, rows: int, row_bytes: int, slot_stride: int) -> int:
+    """Return total byte span from slot 0 start through the end of the last slot."""
+    slot_bytes = rows * row_bytes
+    if num_slots <= 0 or slot_bytes <= 0:
+        return 0
+    return (num_slots - 1) * slot_stride + slot_bytes
+
+
+def uniform_bpb(
+    bitstreams: torch.Tensor,
+    block_scales: torch.Tensor,
+    row_offsets: torch.Tensor | None,
+) -> int:
+    """Return per-block stored bytes for 2-D/3-D uniform Trellis bitstreams, or 0 for varrow."""
+    if row_offsets is not None:
+        return 0
+    blocks_per_row = int(block_scales.shape[-1])
+    return 0 if blocks_per_row == 0 else int(bitstreams.shape[-1]) // blocks_per_row
+
+
+class Trellis3DSlotMeta(NamedTuple):
+    """Derived runtime addressing metadata for a 3-D uniform or 1-D variable-row Trellis slab."""
+
+    bs_bytes: int
+    roff_slot_stride: int
+    slot_byte_stride: int
+    uniform_bpb: int
+    has_row_offsets: bool
+
+
+def resolve_trellis_3d_slot_meta(
+    qdata: torch.Tensor,
+    block_scales: torch.Tensor,
+    row_offsets: torch.Tensor | None,
+) -> Trellis3DSlotMeta:
+    """Resolve ``(bs_bytes, roff_slot_stride, slot_byte_stride, uniform_bpb, has_row_offsets)``."""
+    if row_offsets is None:
+        slot_byte_stride = int(qdata.stride(0))
+        bs_bytes = uniform_3d_span_bytes(
+            int(qdata.shape[0]), int(qdata.shape[1]), int(qdata.shape[2]), slot_byte_stride
+        )
+        return Trellis3DSlotMeta(
+            bs_bytes, 0, slot_byte_stride, uniform_bpb(qdata, block_scales, None), False
+        )
+    return Trellis3DSlotMeta(int(qdata.numel()), int(row_offsets.stride(0)), 0, 0, True)
+
+
+def validate_uniform_trellis_row_bytes(
+    block_size: int,
+    blocks_per_row: int,
+    row_bytes: int,
+    *,
+    prefix: str,
+) -> int:
+    """Validate uniform Trellis ``row_bytes`` divisibility and rung width; return ``bpb``."""
+    resolved = validate_block_size(block_size)
+    if blocks_per_row == 0:
+        if row_bytes != 0:
+            raise ValueError(
+                f"{prefix} uniform bitstreams row byte width must be 0 when blocks_per_row is 0, "
+                f"got {row_bytes}"
+            )
+        return 0
+    if row_bytes % blocks_per_row != 0:
+        raise ValueError(
+            f"{prefix} uniform bitstreams row byte width ({row_bytes}) must be divisible by "
+            f"blocks_per_row ({blocks_per_row})"
+        )
+    bytes_per_block = row_bytes // blocks_per_row
+    TrellisLayout.from_storage(resolved, bytes_per_block)
+    return bytes_per_block
+
+
+def validate_uniform_3d_slot_stride(
+    bitstreams: torch.Tensor,
+    *,
+    num_slots: int,
+    rows: int,
+    row_bytes: int,
+    block_size: int,
+    prefix: str,
+) -> None:
+    """Validate 3-D uniform outer slot byte stride against slot size and block-size alignment."""
+    slot_bytes = rows * row_bytes
+    if num_slots <= 1 or slot_bytes <= 0:
+        return
+    slot_stride = int(bitstreams.stride(0))
+    if slot_stride < slot_bytes:
+        raise ValueError(
+            f"{prefix} uniform slot byte stride ({slot_stride}) must be at least "
+            f"slot byte size ({slot_bytes})"
+        )
+    slot_align = trellis_slot_align(block_size)
+    if slot_stride % slot_align != 0:
+        raise ValueError(
+            f"{prefix} uniform slot byte stride ({slot_stride}) for block size {block_size} "
+            f"must be {slot_align}-byte aligned (multiple of {slot_align})"
+        )
+
+
 __all__ = [
     "BLOCK_ALIGN_BYTES",
     "BLOCK_OVERHEAD_BITS",
@@ -304,11 +410,18 @@ __all__ = [
     "VALID_BLOCK_SIZES",
     "VECTOR_DIM",
     "WRAP_GUARD_BYTES",
+    "Trellis3DSlotMeta",
     "TrellisLayout",
     "block_width_step",
     "resolve_block_size",
     "resolve_code_bits_widths",
+    "resolve_trellis_3d_slot_meta",
     "stored_bytes_bounds",
     "supported_code_bits",
+    "trellis_slot_align",
+    "uniform_3d_span_bytes",
+    "uniform_bpb",
     "validate_block_size",
+    "validate_uniform_3d_slot_stride",
+    "validate_uniform_trellis_row_bytes",
 ]

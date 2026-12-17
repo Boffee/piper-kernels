@@ -2,8 +2,8 @@
 
 Trellis coding stores a ConvRot INT8 weight in 1 to 6 bits per weight (`2` to `6` for
 `T = 16`). It can be
-executed directly in memory via `ConvRotTrellisTensor` (`F.linear`) and
-`piper_kernels.ops.moe_ffn` (`"convrot_trellis"` 1-D variable-row + `slot_offsets`
+executed directly in memory via `ConvRotTrellisTensor` (`F.linear` / `F.embedding`) and
+`piper_kernels.ops.moe_ffn` (`"convrot_trellis"` 3-D uniform or 1-D variable-row + `slot_offsets`
 expert slabs) or transcoded into `ConvRotInt8Tensor`
 via `ConvRotTrellisTensor.empty_active` / `transcode_into`. This README owns the format
 and its encoder; the
@@ -29,31 +29,39 @@ wrap guard bytes**. `ConvRotTrellisTensor` stores these tensors alongside `block
 
 | Tensor | Shape | Dtype | Meaning |
 |---|---|---|---|
-| `bitstreams` | `[total_bytes]` | uint8 | Row-concatenated guard-free circular little-endian block bitstreams (`total_bytes % 4 == 0`, 4-byte-aligned `storage_offset` and `data_ptr`) |
-| `block_scales` | `[out, in / T]` | uint8 | Fixed-point 6-bit block scale `m_b = code & 63` (`0..63`, top 2 bits masked/reserved) |
-| `scale` | `[out]` or `[out, 1]` | float32 | Row scale, the ConvRot INT8 `scale` unchanged |
-| `row_offsets` | `[out + 1]` | int32 | Cumulative per-block stored bytes per row (`width_r = row_offsets[r + 1] - row_offsets[r]`, multiple of `max(4, T / 16)`) |
+| `bitstreams` | `[out, row_bytes]` or `[num_slots, out, row_bytes]` (uniform) / `[total_bytes]` (variable-row) | uint8 | Guard-free circular little-endian block bitstreams (4-byte-aligned length, `storage_offset`, and `data_ptr`; 3-D uniform outer-strided slabs require 8B-aligned `stride(0)` for `T = 256` and 4B otherwise) |
+| `block_scales` | `[out, in / T]` or `[num_slots, out, in / T]` | uint8 | Fixed-point 6-bit block scale `m_b = code & 63` (`0..63`, top 2 bits masked/reserved) |
+| `scale` | `[out]` / `[out, 1]` or `[num_slots, out]` / `[num_slots, out, 1]` | float32 | Row scale, the ConvRot INT8 `scale` unchanged |
+| `row_offsets` | `None` (uniform) / `[out + 1]` or `[num_slots, out + 1]` (variable-row) | int32 | Optional cumulative per-block stored bytes per row (`width_r = row_offsets[r + 1] - row_offsets[r]`, multiple of `max(4, T / 16)`) |
+| `slot_offsets` | `None` (2-D or 3-D uniform) / `[num_slots]` (3-D variable-row) | int64 | Optional per-slot byte base offset into 1-D `bitstreams` (8B-aligned for `T = 256`, 4B otherwise) |
 
-Every Trellis weight uses the single variable-row 1-D representation: row `r`'s `in / T` blocks
-of `width_r = row_offsets[r + 1] - row_offsets[r]` stored bytes (`B_r = 8 · width_r` code bits,
-`wpb_r = width_r / 4` little-endian `uint32` words) sit back-to-back starting at byte
-`(in / T) · (row_offsets[r] - row_offsets[0])`, with 1 byte of `block_scales` per block
-(`BLOCK_OVERHEAD_BITS = 8`, `+0.03125 bpw` at `T = 256`). Besides the tensors, a checkpoint
-needs only the block size `T`, the ConvRot group size, and the logical dtype.
+Trellis weights support two self-describing storage layouts with zero extra metadata keys:
 
-`row_offsets` must be non-negative and non-decreasing, each row width must be a multiple of
-`max(4, T / 16)` in `[max(4, T / 8), 3·T / 4]` (constant V=2 step width `step_bits ∈ [2, 12]`,
-`0.5 bpw` granularity at `T ∈ {64, 128, 256}`; `step_bits ∈ [4, 12]` for `T = 16`), and
-`(in / T) · (row_offsets[out] - row_offsets[0])` must fit
-within `bitstreams.numel()`; these are caller preconditions (no host readback or synchronization
-at decode time). `ConvRotTrellisTensor.from_hp` encodes both uniform-rate and variable-row
-weights (2-D `[out, in]` and 3-D `[num_slots, out, in]`) directly into this 1-D
-`bitstreams` + `row_offsets` (and `slot_offsets` for 3-D) layout. `"convrot_trellis"` MoE slabs use the exact same 4-byte-aligned
-1-D bitstream buffer (`[total_bytes]`, `total_bytes % 4 == 0`) with required per-slot
-`row_offsets` (`int32 [num_slots, out + 1]`) and 4-byte-aligned `slot_offsets`
-(`int64 [num_slots]`), covering both tightly packed mixed-rate resident pools and 1-DMA
-interleaved swap pools (`qdata = slab.view(-1)` + static `slot_offsets` alongside outer-strided
-`block_scales`, `scale`, and `row_offsets` views).
+- **Uniform (`row_offsets=None`, 3-D `slot_offsets=None`):** `bitstreams` is 2-D `[out, row_bytes]`
+  or 3-D `[num_slots, out, row_bytes]` (contiguous or outer-strided 1-DMA slab view), with constant
+  per-block byte width `width = row_bytes / (in / T)` derived in O(1) from tensor shape. Addressing
+  is 64-bit end-to-end with no 2 GiB `int32` table cap and zero offset buffers allocated or loaded.
+  `ConvRotTrellisTensor.from_hp` with scalar `code_bits` produces uniform storage natively.
+- **Variable-row (`row_offsets` present):** `bitstreams` is a 1-D `[total_bytes]` row-concatenated
+  buffer paired with `int32` `row_offsets` (and `int64` `slot_offsets` for 3-D). Row `r`'s `in / T`
+  blocks of `width_r = row_offsets[r + 1] - row_offsets[r]` stored bytes (`B_r = 8 · width_r` code
+  bits, `wpb_r = width_r / 4` little-endian `uint32` words) sit back-to-back starting at byte
+  `(in / T) · (row_offsets[r] - row_offsets[0])` (plus `slot_offsets[s]` for 3-D). Per-row tensor
+  `code_bits` in `from_hp` produces variable-row storage.
+
+In both layouts, each block has 1 byte of `block_scales` (`BLOCK_OVERHEAD_BITS = 8`, `+0.03125 bpw`
+at `T = 256`), and a checkpoint needs only the block size `T`, the ConvRot group size, and the
+logical dtype alongside its stored tensors.
+
+For variable-row weights, `row_offsets` must be non-negative and non-decreasing, each row width
+must be a multiple of `max(4, T / 16)` in `[max(4, T / 8), 3·T / 4]` (constant V=2 step width
+`step_bits ∈ [2, 12]`, `0.5 bpw` granularity at `T ∈ {64, 128, 256}`; `step_bits ∈ [4, 12]` for
+`T = 16`), and `(in / T) · (row_offsets[out] - row_offsets[0])` must fit within
+`bitstreams.numel()` (or `bitstreams.numel() - slot_offsets[s]` per slot); these are caller
+preconditions (no host readback or synchronization at decode time). `"convrot_trellis"` MoE slabs
+accept both native 3-D uniform `[num_slots, out, row_bytes]` buffers (contiguous or outer-strided
+1-DMA swap slabs) and 1-D variable-row `[total_bytes]` buffers paired with `row_offsets` and
+`slot_offsets`.
 
 `piper_kernels.weights.trellis` exports `TrellisHessian`, `TrellisLayout`, `resolve_block_size`,
 and `supported_code_bits`.

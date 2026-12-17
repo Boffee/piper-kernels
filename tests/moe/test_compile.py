@@ -2641,6 +2641,23 @@ def test_offline_rdna4_trellis_batched_multiwarp_zero_spills() -> None:
             )
 
 
+def _compile_moe_and_assert_clean(
+    target: GPUTarget,
+    *,
+    check_int8_mma: bool = False,
+    **kwargs: Any,
+) -> None:
+    if target.backend == "cuda":
+        _compile_nvidia_and_assert_clean(target, check_int8_mma=check_int8_mma, **kwargs)
+        return
+    compiled = compile_moe_kernels(target, **kwargs)
+    assert compiled
+    for name, kernel in compiled.items():
+        _assert_clean_amd_compile(
+            kernel, str(target.arch), check_vgpr_spills=not name.startswith("int8_grouped")
+        )
+
+
 @pytest.mark.parametrize(
     "target",
     [
@@ -2663,24 +2680,59 @@ def test_offline_secondary_isa_smoke_canaries(
     rows: int,
 ) -> None:
     """Smoke-check identical/alias ISAs (sm86, sm121, gfx1200) without multiplying matrices."""
-    common_kwargs: dict[str, Any] = {
-        "weight_format": weight_format,
-        "logical_dtype": torch.bfloat16,
-        "rows": rows,
-        "top_k": 4,
-        "num_slots": 16,
-        "hidden_size": 512,
-        "intermediate_size": 512,
-        "group_size": 64 if weight_format == "convrot_int8" else 0,
-    }
-    if target.backend == "cuda":
-        _compile_nvidia_and_assert_clean(
-            target, check_int8_mma=(weight_format == "convrot_int8"), **common_kwargs
-        )
-    else:
-        compiled = compile_moe_kernels(target, **common_kwargs)
-        assert compiled
-        for name, kernel in compiled.items():
-            _assert_clean_amd_compile(
-                kernel, str(target.arch), check_vgpr_spills=not name.startswith("int8_grouped")
-            )
+    _compile_moe_and_assert_clean(
+        target,
+        check_int8_mma=(weight_format == "convrot_int8"),
+        weight_format=weight_format,
+        logical_dtype=torch.bfloat16,
+        rows=rows,
+        top_k=4,
+        num_slots=16,
+        hidden_size=512,
+        intermediate_size=512,
+        group_size=64 if weight_format == "convrot_int8" else 0,
+    )
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        cuda_target(80),
+        cuda_target(120),
+        pytest.param(hip_target("gfx1201"), marks=REQUIRES_LINUX_HIP),
+    ],
+    ids=["sm80", "sm120", "gfx1201"],
+)
+@pytest.mark.parametrize(
+    ("rows", "top_k", "num_slots", "hidden_size", "intermediate_size", "block_size"),
+    [
+        (1, 4, 16, 1024, 512, 256),
+        (4, 2, 16, 1024, 512, 256),
+        (64, 4, 8, 1024, 512, 256),
+        (1, 2, 16, 512, 256, 128),
+    ],
+    ids=["m1-bs256-uniform", "m4-batched-bs256-uniform", "m64-prefill-bs256-uniform", "m1-bs128"],
+)
+def test_offline_trellis_moe_uniform_has_row_offsets_false_zero_spills(
+    target: GPUTarget,
+    rows: int,
+    top_k: int,
+    num_slots: int,
+    hidden_size: int,
+    intermediate_size: int,
+    block_size: int,
+) -> None:
+    """Verify native 3-D uniform Trellis MoE (has_row_offsets=False) compiles spill-free."""
+    _compile_moe_and_assert_clean(
+        target,
+        weight_format="convrot_trellis",
+        logical_dtype=torch.bfloat16,
+        rows=rows,
+        top_k=top_k,
+        num_slots=num_slots,
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+        group_size=64,
+        block_size=block_size,
+        has_row_offsets=False,
+    )

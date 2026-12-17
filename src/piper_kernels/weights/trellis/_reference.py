@@ -21,6 +21,7 @@ from ._layout import (
     VECTOR_DIM,
     TrellisLayout,
     validate_block_size,
+    validate_uniform_trellis_row_bytes,
 )
 
 
@@ -111,41 +112,84 @@ def _resolve_variable_row_spans(
     return row_prefix, widths, row_base, stream_limit
 
 
+def _validate_reference_inputs(
+    bitstreams: torch.Tensor,
+    block_scales: torch.Tensor,
+    row_offsets: torch.Tensor | None,
+    *,
+    base_offset: torch.Tensor | None,
+    row_indices: torch.Tensor | None,
+) -> None:
+    is_uniform = row_offsets is None
+    mode = "uniform" if is_uniform else "variable-row"
+    if (
+        block_scales.ndim != 2
+        or bitstreams.ndim != (2 if is_uniform else 1)
+        or (row_offsets is not None and row_offsets.ndim != 1)
+    ):
+        raise ValueError(f"invalid {mode} trellis reference input shapes")
+    if row_indices is None:
+        if row_offsets is None:
+            if bitstreams.shape[0] != block_scales.shape[0]:
+                raise ValueError("invalid uniform trellis reference input shapes")
+        elif tuple(row_offsets.shape) != (block_scales.shape[0] + 1,):
+            raise ValueError("invalid variable-row trellis reference input shapes")
+    elif row_indices.ndim != 1 or row_indices.shape[0] != block_scales.shape[0]:
+        raise ValueError(f"invalid {mode} trellis reference row_indices shape")
+    if base_offset is not None:
+        if is_uniform:
+            raise ValueError("base_offset is only supported with variable-row row_offsets")
+        if base_offset.ndim != 0:
+            raise ValueError("base_offset must be a 0-D tensor")
+
+
 def decode_variable_rows_reference(
     bitstreams: torch.Tensor,
     block_scales: torch.Tensor,
-    row_offsets: torch.Tensor,
+    row_offsets: torch.Tensor | None,
     block_size: int,
     *,
     base_offset: torch.Tensor | None = None,
     row_indices: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Decoded INT8 values ``[rows, blocks * block_size]`` for variable-width rows.
+    """Decoded INT8 values ``[rows, blocks * block_size]`` for uniform or variable-width rows.
 
-    ``bitstreams`` is 1-D uint8 containing concatenated guard-free rows of ``blocks``
-    blocks each (optionally starting at scalar ``base_offset``), where ``row_offsets``
-    is int32 ``[total_rows + 1]`` holding cumulative per-block stored bytes (row ``r``
-    starts at ``(row_offsets[r] - row_offsets[0]) * blocks`` and stores
+    When ``row_offsets`` is ``None``, ``bitstreams`` is 2-D uint8 ``[total_rows, blocks * bpb]``
+    with a uniform per-block byte width ``bpb``. Otherwise ``bitstreams`` is 1-D uint8
+    containing concatenated guard-free rows of ``blocks`` blocks each (optionally starting at
+    scalar ``base_offset``), where ``row_offsets`` is int32 ``[total_rows + 1]`` holding
+    cumulative per-block stored bytes (row ``r`` starts at
+    ``(row_offsets[r] - row_offsets[0]) * blocks`` and stores
     ``row_offsets[r + 1] - row_offsets[r]`` bytes per block), and ``block_scales`` is
     ``[rows, blocks]`` uint8 (``m_b = code & 63``). When ``row_indices`` (1-D ``[rows]``)
     is provided, only those indexed rows are gathered and decoded without copying the
     full offset table or unselected bitstreams.
     """
     validate_block_size(block_size)
-    if bitstreams.ndim != 1 or block_scales.ndim != 2 or row_offsets.ndim != 1:
-        raise ValueError("invalid variable-row trellis reference input shapes")
-    if row_indices is None:
-        if tuple(row_offsets.shape) != (block_scales.shape[0] + 1,):
-            raise ValueError("invalid variable-row trellis reference input shapes")
-    elif row_indices.ndim != 1 or row_indices.shape[0] != block_scales.shape[0]:
-        raise ValueError("invalid variable-row trellis reference row_indices shape")
-    if base_offset is not None and base_offset.ndim != 0:
-        raise ValueError("base_offset must be a 0-D tensor")
+    _validate_reference_inputs(
+        bitstreams, block_scales, row_offsets, base_offset=base_offset, row_indices=row_indices
+    )
     rows, blocks_per_row = block_scales.shape
-    num_steps = block_size // VECTOR_DIM
     device = bitstreams.device
     if rows == 0 or blocks_per_row == 0:
         return torch.empty((rows, blocks_per_row * block_size), dtype=torch.int8, device=device)
+
+    if row_offsets is None:
+        bpr = int(blocks_per_row)
+        bytes_per_block = validate_uniform_trellis_row_bytes(
+            block_size, bpr, int(bitstreams.shape[1]), prefix="uniform trellis reference"
+        )
+        layout = TrellisLayout.from_storage(block_size, bytes_per_block)
+        selected = (
+            bitstreams
+            if row_indices is None
+            else bitstreams.index_select(0, row_indices.to(device=device, dtype=torch.int64))
+        )
+        return decode_reference(
+            selected.reshape(rows, bpr, bytes_per_block), block_scales, layout
+        ).reshape(rows, bpr * block_size)
+
+    num_steps = block_size // VECTOR_DIM
     total_bytes = bitstreams.numel()
     if total_bytes == 0:
         states = torch.zeros((rows, blocks_per_row, num_steps), dtype=torch.int64, device=device)

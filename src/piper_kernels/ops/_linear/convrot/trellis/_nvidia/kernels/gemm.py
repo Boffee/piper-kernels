@@ -22,6 +22,7 @@ _GROUP_M = gl.constexpr(8)
         "blocks_per_row",
         "bitstreams_bytes",
         "split_k",
+        "uniform_bpb",
     ]
 )
 def trellis_w8a8_gemm_nvidia_kernel(
@@ -40,6 +41,7 @@ def trellis_w8a8_gemm_nvidia_kernel(
     blocks_per_row,
     bitstreams_bytes,
     split_k,
+    uniform_bpb,
     block_m: gl.constexpr,
     block_n: gl.constexpr,
     block_k: gl.constexpr,
@@ -48,8 +50,9 @@ def trellis_w8a8_gemm_nvidia_kernel(
     block_size: gl.constexpr,
     has_bias: gl.constexpr,
     is_splitk: gl.constexpr,
+    has_row_offsets: gl.constexpr = True,
 ):
-    """Decode variable-row Trellis v4 blocks via ``shfl.sync`` and run ``mma_v2``."""
+    """Decode uniform or variable-row Trellis v4 blocks via ``shfl.sync`` and run ``mma_v2``."""
     num_pid_m = (m + block_m - 1) // block_m
     num_pid_n = (n + block_n - 1) // block_n
     if is_splitk:
@@ -110,6 +113,8 @@ def trellis_w8a8_gemm_nvidia_kernel(
         split_k=split_k,
         tile_id=pid,
         split_stride=split_stride,
+        uniform_bpb=uniform_bpb,
+        has_row_offsets=has_row_offsets,
     )
 
 

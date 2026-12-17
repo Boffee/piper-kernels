@@ -26,13 +26,17 @@ _PREVALIDATED_TRELLIS_MULTI: PrevalidationSlot[bool] = PrevalidationSlot(
 )
 
 
+def _non_null(*tensors: torch.Tensor | None) -> tuple[torch.Tensor, ...]:
+    return tuple(t for t in tensors if t is not None)
+
+
 @torch.library.custom_op("piper_kernels::convrot_trellis_linear", mutates_args=())
 def linear(
     input: torch.Tensor,  # noqa: A002
     bitstreams: torch.Tensor,
     block_scales: torch.Tensor,
     scale: torch.Tensor,
-    row_offsets: torch.Tensor,
+    row_offsets: torch.Tensor | None,
     bias: torch.Tensor | None,
     block_size: int,
     group_size: int,
@@ -45,11 +49,7 @@ def linear(
     ``int8`` activation matching ``piper_kernels::convrot_int8_prepare_input`` and
     ``logical_dtype`` selects the floating-point output dtype.
     """
-    non_null = tuple(
-        t
-        for t in (input, bitstreams, block_scales, scale, row_offsets, bias, input_scale)
-        if t is not None
-    )
+    non_null = _non_null(input, bitstreams, block_scales, scale, row_offsets, bias, input_scale)
     cached_dtype = _PREVALIDATED_TRELLIS_LINEAR.consume(non_null)
     if cached_dtype is not None:
         resolved_dtype = cached_dtype
@@ -101,7 +101,7 @@ def _linear_fake(
     bitstreams: torch.Tensor,
     block_scales: torch.Tensor,
     scale: torch.Tensor,
-    row_offsets: torch.Tensor,
+    row_offsets: torch.Tensor | None,
     bias: torch.Tensor | None,
     block_size: int,
     group_size: int,
@@ -132,20 +132,14 @@ def linear_projections(
     bitstreams: Sequence[torch.Tensor],
     block_scales: Sequence[torch.Tensor],
     scales: Sequence[torch.Tensor],
-    row_offsets: Sequence[torch.Tensor],
+    row_offsets: Sequence[torch.Tensor | None],
     biases: Sequence[torch.Tensor | None],
     block_size: int,
     logical_dtype: torch.dtype,
 ) -> list[torch.Tensor]:
     """Dispatch sibling prepared ConvRot Trellis linear projections sharing one INT8 activation."""
-    non_null = (
-        input,
-        input_scale,
-        *bitstreams,
-        *block_scales,
-        *scales,
-        *row_offsets,
-        *(b for b in biases if b is not None),
+    non_null = _non_null(
+        input, input_scale, *bitstreams, *block_scales, *scales, *row_offsets, *biases
     )
     if _PREVALIDATED_TRELLIS_MULTI.consume(non_null) is None:
         symbolic = is_fake_or_compiling(non_null)
@@ -187,7 +181,7 @@ def _linear_projections_fake(
     bitstreams: Sequence[torch.Tensor],
     block_scales: Sequence[torch.Tensor],
     scales: Sequence[torch.Tensor],
-    row_offsets: Sequence[torch.Tensor],
+    row_offsets: Sequence[torch.Tensor | None],
     biases: Sequence[torch.Tensor | None],
     block_size: int,
     logical_dtype: torch.dtype,
@@ -216,18 +210,14 @@ def run_prepared_linear(
     canonical_bias: torch.Tensor | None,
 ) -> torch.Tensor:
     """Execute pre-validated prepared ConvRot Trellis linear through the registered custom op."""
-    non_null = tuple(
-        t
-        for t in (
-            input_qdata,
-            weight.bitstreams,
-            weight.block_scales,
-            weight.scale,
-            weight.row_offsets,
-            canonical_bias,
-            input_scale,
-        )
-        if t is not None
+    non_null = _non_null(
+        input_qdata,
+        weight.bitstreams,
+        weight.block_scales,
+        weight.scale,
+        weight.row_offsets,
+        canonical_bias,
+        input_scale,
     )
     require_supported_trellis_device(
         input_qdata.device, check_target=not is_fake_or_compiling(non_null)
@@ -261,14 +251,8 @@ def run_linear_projections(
     block_scales = [w.block_scales for w in weights]
     scales = [w.scale for w in weights]
     row_offsets = [w.row_offsets for w in weights]
-    non_null = (
-        input_qdata,
-        input_scale,
-        *bitstreams,
-        *block_scales,
-        *scales,
-        *row_offsets,
-        *(b for b in biases if b is not None),
+    non_null = _non_null(
+        input_qdata, input_scale, *bitstreams, *block_scales, *scales, *row_offsets, *biases
     )
     require_supported_trellis_device(
         input_qdata.device, check_target=not is_fake_or_compiling(non_null)
@@ -297,17 +281,13 @@ def linear_dispatch(
 ) -> torch.Tensor:
     """Apply a ConvRot Trellis linear projection via ``torch.nn.functional.linear``."""
     converted_input, converted_weight, canonical_bias = validate_linear_dispatch_args(args, kwargs)
-    non_null = tuple(
-        t
-        for t in (
-            converted_input,
-            converted_weight.bitstreams,
-            converted_weight.block_scales,
-            converted_weight.scale,
-            converted_weight.row_offsets,
-            canonical_bias,
-        )
-        if t is not None
+    non_null = _non_null(
+        converted_input,
+        converted_weight.bitstreams,
+        converted_weight.block_scales,
+        converted_weight.scale,
+        converted_weight.row_offsets,
+        canonical_bias,
     )
     with _PREVALIDATED_TRELLIS_LINEAR.bind(non_null, converted_weight.dtype):
         return linear(

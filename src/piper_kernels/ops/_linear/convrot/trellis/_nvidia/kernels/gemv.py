@@ -79,6 +79,7 @@ def _run_w8a8_gemv_tile(
     b_start,
     b_end,
     has_bias_active,
+    uniform_bpb,
     block_m: gl.constexpr,
     block_k: gl.constexpr,
     block_size: gl.constexpr,
@@ -88,6 +89,7 @@ def _run_w8a8_gemv_tile(
     is_splitk: gl.constexpr,
     warps_k: gl.constexpr = 1,
     pdl_wait: gl.constexpr = False,
+    has_row_offsets: gl.constexpr = True,
 ):
     """Shared SM80+ Gluon ``dp4a`` W8A8 tile accumulate (with optional intra-CTA ``warps_k``)."""
     gl.static_assert((block_size == 64) | (block_size == 128) | (block_size == 256))
@@ -130,6 +132,20 @@ def _run_w8a8_gemv_tile(
             blocks_per_row,
             bitstreams_bytes,
             block_size=block_size,
+            uniform_bpb=uniform_bpb,
+            has_row_offsets=has_row_offsets,
+        )
+        cta_win64 = (
+            gluon_cta_rows_win64(
+                row_offsets_ptr,
+                local_pid_n * block_n,
+                n,
+                block_n,
+                uniform_bpb=uniform_bpb,
+                has_row_offsets=has_row_offsets,
+            )
+            if block_size == 256
+            else False
         )
 
         if warps_k > 1:
@@ -143,12 +159,6 @@ def _run_w8a8_gemv_tile(
         else:
             x_base = 0
             k_start, k_end = b_start, b_end
-
-        cta_win64 = (
-            gluon_cta_rows_win64(row_offsets_ptr, local_pid_n * block_n, n, block_n)
-            if block_size == 256
-            else False
-        )
         x_rows = ()
         for mi in gl.static_range(block_m):
             x_rows += (x_base if mi == 0 else (x_base + mi * k_u32_stride),)
@@ -227,6 +237,7 @@ def _run_w8a8_gemv_tile(
         "blocks_per_row",
         "bitstreams_bytes",
         "split_k",
+        "uniform_bpb",
     ]
 )
 def trellis_dp4a_w8a8_gemv_nvidia_kernel(
@@ -245,6 +256,7 @@ def trellis_dp4a_w8a8_gemv_nvidia_kernel(
     blocks_per_row,
     bitstreams_bytes,
     split_k,
+    uniform_bpb,
     block_m: gl.constexpr,
     block_k: gl.constexpr,
     block_size: gl.constexpr,
@@ -254,6 +266,7 @@ def trellis_dp4a_w8a8_gemv_nvidia_kernel(
     is_splitk: gl.constexpr,
     warps_k: gl.constexpr = 1,
     pdl_wait: gl.constexpr = False,
+    has_row_offsets: gl.constexpr = True,
 ):
     """Fused SM80+ Gluon ``dp4a`` W8A8 Split-K / intra-CTA ``warps_k`` GEMV for Trellis v4."""
     pid_n = gl.program_id(0)
@@ -284,6 +297,7 @@ def trellis_dp4a_w8a8_gemv_nvidia_kernel(
         b_start,
         b_end,
         True,
+        uniform_bpb,
         block_m=block_m,
         block_k=block_k,
         block_size=block_size,
@@ -293,6 +307,7 @@ def trellis_dp4a_w8a8_gemv_nvidia_kernel(
         is_splitk=is_splitk,
         warps_k=warps_k,
         pdl_wait=pdl_wait,
+        has_row_offsets=has_row_offsets,
     )
 
 
@@ -307,6 +322,7 @@ def _select_nvidia_multi_proj(
     out0_ptr,
     n0,
     bs0_bytes,
+    ubpb0,
     bs1_ptr,
     b_scale1_ptr,
     r_scale1_ptr,
@@ -315,6 +331,7 @@ def _select_nvidia_multi_proj(
     out1_ptr,
     n1,
     bs1_bytes,
+    ubpb1,
     bs2_ptr,
     b_scale2_ptr,
     r_scale2_ptr,
@@ -323,6 +340,7 @@ def _select_nvidia_multi_proj(
     out2_ptr,
     n2,
     bs2_bytes,
+    ubpb2,
     bs3_ptr,
     b_scale3_ptr,
     r_scale3_ptr,
@@ -331,6 +349,7 @@ def _select_nvidia_multi_proj(
     out3_ptr,
     n3,
     bs3_bytes,
+    ubpb3,
     block_n: gl.constexpr,
     num_projs: gl.constexpr,
     bias_mask: gl.constexpr,
@@ -350,6 +369,7 @@ def _select_nvidia_multi_proj(
             out3_ptr,
             n3,
             bs3_bytes,
+            ubpb3,
             (bias_mask & 8) != 0,
         )
     if num_projs >= 3 and pid_n >= t01:
@@ -363,6 +383,7 @@ def _select_nvidia_multi_proj(
             out2_ptr,
             n2,
             bs2_bytes,
+            ubpb2,
             (bias_mask & 4) != 0,
         )
     if pid_n >= t0:
@@ -376,6 +397,7 @@ def _select_nvidia_multi_proj(
             out1_ptr,
             n1,
             bs1_bytes,
+            ubpb1,
             (bias_mask & 2) != 0,
         )
     return (
@@ -388,6 +410,7 @@ def _select_nvidia_multi_proj(
         out0_ptr,
         n0,
         bs0_bytes,
+        ubpb0,
         (bias_mask & 1) != 0,
     )
 
@@ -397,12 +420,16 @@ def _select_nvidia_multi_proj(
         "m",
         "n0",
         "bs0_bytes",
+        "ubpb0",
         "n1",
         "bs1_bytes",
+        "ubpb1",
         "n2",
         "bs2_bytes",
+        "ubpb2",
         "n3",
         "bs3_bytes",
+        "ubpb3",
         "blocks_per_row",
     ]
 )
@@ -417,6 +444,7 @@ def trellis_dp4a_w8a8_multi_gemv_nvidia_kernel(
     out0_ptr,
     n0,
     bs0_bytes,
+    ubpb0,
     bs1_ptr,
     b_scale1_ptr,
     r_scale1_ptr,
@@ -425,6 +453,7 @@ def trellis_dp4a_w8a8_multi_gemv_nvidia_kernel(
     out1_ptr,
     n1,
     bs1_bytes,
+    ubpb1,
     bs2_ptr,
     b_scale2_ptr,
     r_scale2_ptr,
@@ -433,6 +462,7 @@ def trellis_dp4a_w8a8_multi_gemv_nvidia_kernel(
     out2_ptr,
     n2,
     bs2_bytes,
+    ubpb2,
     bs3_ptr,
     b_scale3_ptr,
     r_scale3_ptr,
@@ -441,6 +471,7 @@ def trellis_dp4a_w8a8_multi_gemv_nvidia_kernel(
     out3_ptr,
     n3,
     bs3_bytes,
+    ubpb3,
     m,
     blocks_per_row,
     num_projs: gl.constexpr,
@@ -452,6 +483,7 @@ def trellis_dp4a_w8a8_multi_gemv_nvidia_kernel(
     bias_mask: gl.constexpr,
     warps_k: gl.constexpr = 1,
     pdl_wait: gl.constexpr = False,
+    has_row_offsets: gl.constexpr = True,
 ):
     """Fused SM80+ Gluon ``dp4a`` W8A8 GEMV across 2..4 sibling Trellis weights."""
     gl.static_assert((num_projs >= 2) & (num_projs <= 4))
@@ -468,6 +500,7 @@ def trellis_dp4a_w8a8_multi_gemv_nvidia_kernel(
         out_ptr,
         n,
         bitstreams_bytes,
+        ubpb_p,
         has_bias_p,
     ) = _select_nvidia_multi_proj(
         gl.program_id(0),
@@ -479,6 +512,7 @@ def trellis_dp4a_w8a8_multi_gemv_nvidia_kernel(
         out0_ptr,
         n0,
         bs0_bytes,
+        ubpb0,
         bs1_ptr,
         b_scale1_ptr,
         r_scale1_ptr,
@@ -487,6 +521,7 @@ def trellis_dp4a_w8a8_multi_gemv_nvidia_kernel(
         out1_ptr,
         n1,
         bs1_bytes,
+        ubpb1,
         bs2_ptr,
         b_scale2_ptr,
         r_scale2_ptr,
@@ -495,6 +530,7 @@ def trellis_dp4a_w8a8_multi_gemv_nvidia_kernel(
         out2_ptr,
         n2,
         bs2_bytes,
+        ubpb2,
         bs3_ptr,
         b_scale3_ptr,
         r_scale3_ptr,
@@ -503,6 +539,7 @@ def trellis_dp4a_w8a8_multi_gemv_nvidia_kernel(
         out3_ptr,
         n3,
         bs3_bytes,
+        ubpb3,
         block_n=block_n,
         num_projs=num_projs,
         bias_mask=bias_mask,
@@ -528,6 +565,7 @@ def trellis_dp4a_w8a8_multi_gemv_nvidia_kernel(
         gl.full((), 0, gl.int32),
         blocks_per_row,
         has_bias_p,
+        ubpb_p,
         block_m=block_m,
         block_k=block_k,
         block_size=block_size,
@@ -537,6 +575,7 @@ def trellis_dp4a_w8a8_multi_gemv_nvidia_kernel(
         is_splitk=False,
         warps_k=warps_k,
         pdl_wait=pdl_wait,
+        has_row_offsets=has_row_offsets,
     )
 
 

@@ -188,8 +188,6 @@ class MoEFixture:
         if gate_up_block_scales is not None or down_block_scales is not None:
             assert gate_up_block_scales is not None
             assert down_block_scales is not None
-            assert gate_up_row_offsets is not None
-            assert down_row_offsets is not None
             gate_up: torch.Tensor = ConvRotTrellisTensor.from_quantized(
                 gate_up_qdata,
                 gate_up_block_scales,

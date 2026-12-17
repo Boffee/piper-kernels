@@ -64,14 +64,16 @@ class TrellisMultiGemvOperands:
     total_n: int
     total_stream_bytes: int
     bias_mask: int
+    has_row_offsets: bool
     bitstreams: tuple[torch.Tensor, ...]
     block_scales: tuple[torch.Tensor, ...]
     scales: tuple[torch.Tensor, ...]
-    row_offsets: tuple[torch.Tensor, ...]
+    row_offsets: tuple[torch.Tensor | None, ...]
     biases: tuple[torch.Tensor, ...]
     outputs: tuple[torch.Tensor, ...]
     ns: tuple[int, ...]
     bs_bytes: tuple[int, ...]
+    uniform_bpbs: tuple[int, ...]
 
 
 type UnpreparedLaunchFn = Callable[
@@ -80,7 +82,7 @@ type UnpreparedLaunchFn = Callable[
         "torch.Tensor",
         "torch.Tensor",
         "torch.Tensor",
-        "torch.Tensor",
+        "torch.Tensor | None",
         "torch.Tensor | None",
         "torch.Tensor",
     ],
@@ -93,7 +95,7 @@ type PreparedLaunchFn = Callable[
         "torch.Tensor",
         "torch.Tensor",
         "torch.Tensor",
-        "torch.Tensor",
+        "torch.Tensor | None",
         "torch.Tensor | None",
         "torch.Tensor",
     ],
@@ -133,6 +135,7 @@ class LinearPlanInputs:
     bscale_ptr_align: int = 16
     has_bias: bool = False
     bias_mask: int = 0
+    has_row_offsets: bool = True
 
 
 @dataclass(frozen=True, slots=True)

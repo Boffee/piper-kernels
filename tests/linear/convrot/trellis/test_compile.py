@@ -384,6 +384,7 @@ def _compile_and_assert_zero_spills(
     bias_dtype: torch.dtype | None = None,
     num_sms: int = 64,
     num_projs: int = 1,
+    has_row_offsets: bool = True,
 ) -> dict[str, triton.compiler.CompiledKernel]:
     kernels = compile_trellis_kernels(
         target,
@@ -395,6 +396,7 @@ def _compile_and_assert_zero_spills(
         bias_dtype=bias_dtype,
         num_sms=num_sms,
         num_projs=num_projs,
+        has_row_offsets=has_row_offsets,
         compile_fn=compile_and_assert_zero_spills,
     )
     assert kernels
@@ -1476,3 +1478,49 @@ def test_rdna4_multiwarp_prepared_gemv_policy_exclusions() -> None:
             num_sms=num_wgps,
         )
         assert ks["gemv_multiwarp"].fn.__name__ == expected_name
+
+
+@pytest.mark.parametrize("target", _PRIMARY_ISA_TARGETS)
+@pytest.mark.parametrize(
+    ("rows", "out_features", "input_features", "block_size", "num_projs"),
+    [
+        (1, 4096, 4096, 256, 1),
+        (1, 512, 4096, 256, 1),
+        (4, 4096, 2688, 128, 1),
+        (1, 64, 65536, 256, 1),
+        (32, 4096, 2048, 256, 1),
+        (16, 128, 256, 32, 1),
+        (4, 2048, 2048, 256, 3),
+    ],
+    ids=[
+        "m1-bs256-uniform",
+        "m1-narrow-bs256-uniform",
+        "m4-bs128-uniform",
+        "m1-splitk-uniform",
+        "m32-gemm-uniform",
+        "m16-bs32-decode-uniform",
+        "m4-multi3-uniform",
+    ],
+)
+def test_trellis_uniform_linear_compiles_without_spills(
+    target: GPUTarget,
+    rows: int,
+    out_features: int,
+    input_features: int,
+    block_size: int,
+    num_projs: int,
+) -> None:
+    """Verify native ``row_offsets=None`` single- and multi-proj kernels compile spill-free."""
+    kernels = _compile_and_assert_zero_spills(
+        target,
+        rows=rows,
+        out_features=out_features,
+        input_features=input_features,
+        block_size=block_size,
+        input_dtype=torch.bfloat16,
+        bias_dtype=torch.bfloat16,
+        num_sms=32 if target.backend == "hip" else 64,
+        num_projs=num_projs,
+        has_row_offsets=False,
+    )
+    assert kernels

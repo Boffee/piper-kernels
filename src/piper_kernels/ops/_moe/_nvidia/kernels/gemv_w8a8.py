@@ -20,7 +20,11 @@ from piper_kernels._triton.primitives import (
     gdc_wait,
 )
 from piper_kernels.weights.trellis._nvidia.gemv_w8a8 import dp4a_w8a8_gemv_accumulate
-from piper_kernels.weights.trellis._nvidia.isa import gluon_cta_rows_win64, gluon_decode_row_bounds
+from piper_kernels.weights.trellis._nvidia.isa import (
+    gluon_cta_rows_win64,
+    gluon_decode_row_bounds,
+    gluon_resolve_slot_base,
+)
 
 from ...kernels._tile_helpers import (
     _gluon_reduce_splitk_rows,
@@ -57,35 +61,43 @@ def _decode_trellis_slot(
     block_size: gl.constexpr,
     has_slot_stride: gl.constexpr,
     per_warp_slot: gl.constexpr,
+    slot_byte_stride=0,
+    uniform_bpb=0,
+    has_row_offsets: gl.constexpr = True,
 ):
     """Validate slot bitstream offset and decode Trellis row bounds and block-scale pointers."""
     out_i64 = out_features.to(gl.int64)
     bpr_i64 = blocks_per_row.to(gl.int64)
     bs_u32_ptr = bs_ptr.to(gl.pointer_type(gl.uint32))
 
-    min_slot_bytes: gl.constexpr = 8 if block_size == 256 else 4
-    slot_align_mask: gl.constexpr = 7 if block_size == 256 else 3
-    raw_slot_base = gl.load(slot_offsets_ptr + slot).to(gl.int64)
-    valid_slot = (
-        slot_ok
-        & (raw_slot_base >= 0)
-        & (raw_slot_base <= bitstreams_bytes - min_slot_bytes)
-        & ((raw_slot_base & slot_align_mask) == 0)
+    valid_slot, safe_slot_base, slot_avail_bytes = gluon_resolve_slot_base(
+        slot_offsets_ptr,
+        slot,
+        slot_ok,
+        bitstreams_bytes,
+        slot_byte_stride,
+        block_size=block_size,
+        has_row_offsets=has_row_offsets,
     )
-    safe_slot_base = gl.where(valid_slot, raw_slot_base, 0)
-    slot_avail_bytes = gl.where(valid_slot, bitstreams_bytes - safe_slot_base, 0)
     slot_words = safe_slot_base >> 2
     slot_bs_u32_ptr = bs_u32_ptr + (slot_words[:, None] if per_warp_slot else slot_words)
 
-    slot_off_base = slot * roff_slot_stride if has_slot_stride else slot * (out_i64 + 1)
+    if has_row_offsets:
+        slot_off_base = slot * roff_slot_stride if has_slot_stride else slot * (out_i64 + 1)
+        slot_roff_ptr = row_offsets_ptr + slot_off_base
+    else:
+        # Dead placeholder: Gluon helper return tuples cannot contain None.
+        slot_roff_ptr = bs_u32_ptr
     row_mask = n_mask & valid_slot if per_warp_slot else n_mask
     eff_step_bits, row_safe_1d, row_safe_2d, row_wb, wpb = gluon_decode_row_bounds(
-        row_offsets_ptr + slot_off_base,
+        slot_roff_ptr,
         rn_safe,
         row_mask,
         blocks_per_row,
         slot_avail_bytes,
         block_size=block_size,
+        uniform_bpb=uniform_bpb,
+        has_row_offsets=has_row_offsets,
     )
     slot_bscale_off = slot * bscale_slot_stride if has_slot_stride else slot * out_i64 * bpr_i64
     if per_warp_slot:
@@ -97,6 +109,7 @@ def _decode_trellis_slot(
     return (
         slot_bs_u32_ptr,
         slot_b_scale_ptr,
+        slot_roff_ptr,
         row_bscale_base,
         eff_step_bits,
         row_safe_1d,
@@ -251,6 +264,8 @@ def _run_moe_w8a8_gemv_branch(
         "bscale_slot_stride",
         "rscale_slot_stride",
         "roff_slot_stride",
+        "slot_byte_stride",
+        "uniform_bpb",
         "num_experts",
         "num_slots",
         "num_pairs",
@@ -280,6 +295,8 @@ def moe_trellis_dp4a_w8a8_gemv_nvidia_kernel(
     bscale_slot_stride,
     rscale_slot_stride,
     roff_slot_stride,
+    slot_byte_stride,
+    uniform_bpb,
     num_experts,
     num_slots,
     num_pairs,
@@ -300,6 +317,7 @@ def moe_trellis_dp4a_w8a8_gemv_nvidia_kernel(
     pdl_wait: gl.constexpr = False,
     pdl_launch_dependents: gl.constexpr = False,
     static_bpr: gl.constexpr = 0,
+    has_row_offsets: gl.constexpr = True,
 ):
     """Fused SM80+ zero-SMEM Gluon ``dp4a`` W8A8 Split-K GEMV for ``m1`` and ``batched`` MoE."""
     gl.static_assert((block_size == 64) | (block_size == 128) | (block_size == 256))
@@ -372,6 +390,7 @@ def moe_trellis_dp4a_w8a8_gemv_nvidia_kernel(
     (
         slot_bs_u32_ptr,
         slot_b_scale_ptr,
+        slot_roff_ptr,
         row_bscale_base,
         eff_step_bits,
         row_safe_1d,
@@ -395,15 +414,20 @@ def moe_trellis_dp4a_w8a8_gemv_nvidia_kernel(
         block_size=block_size,
         has_slot_stride=has_slot_stride,
         per_warp_slot=False,
+        slot_byte_stride=slot_byte_stride,
+        uniform_bpb=uniform_bpb,
+        has_row_offsets=has_row_offsets,
     )
 
     tile_id = pid_tile.to(gl.int64) * n_tiles + pid_n_tile
     if block_size == 256 and static_bpr == 0 and (not is_splitk):
-        slot_roff_off = (
-            slot * roff_slot_stride if has_slot_stride else slot * (out_features.to(gl.int64) + 1)
-        )
         cta_win64 = gluon_cta_rows_win64(
-            row_offsets_ptr + slot_roff_off, pid_n_tile * block_n, out_features, block_n
+            slot_roff_ptr,
+            pid_n_tile * block_n,
+            out_features,
+            block_n,
+            uniform_bpb=uniform_bpb,
+            has_row_offsets=has_row_offsets,
         )
     else:
         cta_win64 = False
@@ -474,6 +498,8 @@ def moe_trellis_dp4a_w8a8_gemv_nvidia_kernel(
         "bscale_slot_stride",
         "rscale_slot_stride",
         "roff_slot_stride",
+        "slot_byte_stride",
+        "uniform_bpb",
         "num_experts",
         "num_slots",
         "top_k",
@@ -500,6 +526,8 @@ def moe_trellis_dp4a_w8a8_up_swiglu_nvidia_kernel(
     bscale_slot_stride,
     rscale_slot_stride,
     roff_slot_stride,
+    slot_byte_stride,
+    uniform_bpb,
     num_experts,
     num_slots,
     top_k,
@@ -516,6 +544,7 @@ def moe_trellis_dp4a_w8a8_up_swiglu_nvidia_kernel(
     logical_dtype_kind: gl.constexpr = "bf16",
     pdl_wait: gl.constexpr = False,
     pdl_launch_dependents: gl.constexpr = False,
+    has_row_offsets: gl.constexpr = True,
 ):
     """Fused M=1 zero-SMEM Gluon ``dp4a`` W8A8 Trellis ``up_proj`` + SwiGLU (variable-row)."""
     gl.static_assert((block_size == 64) | (block_size == 128) | (block_size == 256))
@@ -555,6 +584,7 @@ def moe_trellis_dp4a_w8a8_up_swiglu_nvidia_kernel(
     (
         slot_bs_u32_ptr,
         slot_b_scale_ptr,
+        slot_roff_ptr,
         row_bscale_base,
         eff_step_bits,
         row_safe_1d,
@@ -578,16 +608,30 @@ def moe_trellis_dp4a_w8a8_up_swiglu_nvidia_kernel(
         block_size=block_size,
         has_slot_stride=has_slot_stride,
         per_warp_slot=False,
+        slot_byte_stride=slot_byte_stride,
+        uniform_bpb=uniform_bpb,
+        has_row_offsets=has_row_offsets,
     )
 
     if block_size == 256:
-        slot_roff = row_offsets_ptr + (
-            slot * roff_slot_stride if has_slot_stride else slot * (out_features.to(gl.int64) + 1)
-        )
         c0 = pid_n * num_warps_cfg
         cta_win64 = gluon_cta_rows_win64(
-            slot_roff, c0, inter_size, num_warps_cfg
-        ) & gluon_cta_rows_win64(slot_roff, c0 + inter_size, out_features, num_warps_cfg)
+            slot_roff_ptr,
+            c0,
+            inter_size,
+            num_warps_cfg,
+            uniform_bpb=uniform_bpb,
+            has_row_offsets=has_row_offsets,
+        )
+        if has_row_offsets:
+            cta_win64 = cta_win64 & gluon_cta_rows_win64(
+                slot_roff_ptr,
+                c0 + inter_size,
+                out_features,
+                num_warps_cfg,
+                uniform_bpb=uniform_bpb,
+                has_row_offsets=True,
+            )
     else:
         cta_win64 = False
 
@@ -640,7 +684,7 @@ def _down_fused_pass_step(
     row_offsets_ptr, slot_offsets_ptr, topk_ids_ptr, topk_weights_ptr, expert_to_slot_ptr,
     rn_safe, rn_i64, n_mask, g_u32, zero_b,
     out_features, blocks_per_row, bitstreams_bytes,
-    bscale_slot_stride, rscale_slot_stride, roff_slot_stride,
+    bscale_slot_stride, rscale_slot_stride, roff_slot_stride, slot_byte_stride, uniform_bpb,
     num_experts, num_slots,
     block_size: gl.constexpr,
     has_slot_map: gl.constexpr,
@@ -650,6 +694,7 @@ def _down_fused_pass_step(
     n_rows: gl.constexpr,
     acc_layout: gl.constexpr,
     pdl_wait: gl.constexpr = False,
+    has_row_offsets: gl.constexpr = True,
 ):  # fmt: skip
     """Resolve slot, run ``dp4a`` GEMV, and accumulate weighted output for one fused-down pass."""
     block_u32: gl.constexpr = block_size // 4
@@ -663,7 +708,7 @@ def _down_fused_pass_step(
     safe_slot = gl.where(slot_ok, slot, 0)
     hit = gl.where(slot_ok, 1, hit)
     (
-        slot_bs_ptr, slot_bscale_ptr, bscale_base, step_bits,
+        slot_bs_ptr, slot_bscale_ptr, _slot_roff_ptr, bscale_base, step_bits,
         safe_1d, safe_2d, row_wb, wpb,
     ) = _decode_trellis_slot(
         bs_ptr, b_scale_ptr, row_offsets_ptr, slot_offsets_ptr,
@@ -671,6 +716,7 @@ def _down_fused_pass_step(
         out_features, blocks_per_row, bitstreams_bytes,
         bscale_slot_stride, roff_slot_stride,
         block_size=block_size, has_slot_stride=has_slot_stride, per_warp_slot=True,
+        slot_byte_stride=slot_byte_stride, uniform_bpb=uniform_bpb, has_row_offsets=has_row_offsets,
     )  # fmt: skip
     if has_blk_off:
         row_wb = row_wb + gl.where(safe_2d, blk_off[:, None] * wpb, 0)
@@ -713,6 +759,8 @@ def _down_fused_pass_step(
         "bscale_slot_stride",
         "rscale_slot_stride",
         "roff_slot_stride",
+        "slot_byte_stride",
+        "uniform_bpb",
         "num_experts",
         "num_slots",
         "top_k",
@@ -737,6 +785,8 @@ def moe_trellis_dp4a_w8a8_down_fused_nvidia_kernel(
     bscale_slot_stride,
     rscale_slot_stride,
     roff_slot_stride,
+    slot_byte_stride,
+    uniform_bpb,
     num_experts,
     num_slots,
     top_k,
@@ -747,6 +797,7 @@ def moe_trellis_dp4a_w8a8_down_fused_nvidia_kernel(
     has_full: gl.constexpr = True,
     tail_mode: gl.constexpr = 0,
     pdl_wait: gl.constexpr = False,
+    has_row_offsets: gl.constexpr = True,
 ):
     """Fused M=1 parallel-expert Gluon ``dp4a`` W8A8 Trellis ``down_proj`` + weighted reduce."""
     gl.static_assert((block_size == 64) | (block_size == 128) | (block_size == 256))
@@ -793,13 +844,13 @@ def moe_trellis_dp4a_w8a8_down_fused_nvidia_kernel(
                 expert_to_slot_ptr,
                 rn_safe, rn_i64, n_mask, g_u32, zero_b,
                 out_features, blocks_per_row, bitstreams_bytes,
-                bscale_slot_stride, rscale_slot_stride, roff_slot_stride,
-                num_experts, num_slots,
+                bscale_slot_stride, rscale_slot_stride, roff_slot_stride, slot_byte_stride,
+                uniform_bpb, num_experts, num_slots,
                 block_size=block_size, has_slot_map=has_slot_map,
                 has_slot_stride=has_slot_stride,
                 has_blk_off=False, check_k_valid=not use_coop_tail,
                 n_rows=total_rows_cta, acc_layout=b_layout,
-                pdl_wait=pdl_wait,
+                pdl_wait=pdl_wait, has_row_offsets=has_row_offsets,
             )  # fmt: skip
 
     t_tot = gl.zeros([warps_k], gl.float32, layout=t_row_layout)
@@ -825,13 +876,13 @@ def moe_trellis_dp4a_w8a8_down_fused_nvidia_kernel(
                 expert_to_slot_ptr,
                 t_rn_safe, t_rn_i64, t_n_mask, t_g_u32, t_zero_b,
                 out_features, blocks_per_row, bitstreams_bytes,
-                bscale_slot_stride, rscale_slot_stride, roff_slot_stride,
-                num_experts, num_slots,
+                bscale_slot_stride, rscale_slot_stride, roff_slot_stride, slot_byte_stride,
+                uniform_bpb, num_experts, num_slots,
                 block_size=block_size, has_slot_map=has_slot_map,
                 has_slot_stride=has_slot_stride,
                 has_blk_off=False, check_k_valid=False,
                 n_rows=warps_k, acc_layout=red_layout,
-                pdl_wait=tail_pdl_wait,
+                pdl_wait=tail_pdl_wait, has_row_offsets=has_row_offsets,
             )  # fmt: skip
         else:
             # 1 remainder expert: split K across groups 0 and 1 (1 row/warp, all 4 warps active),
@@ -853,13 +904,13 @@ def moe_trellis_dp4a_w8a8_down_fused_nvidia_kernel(
                     expert_to_slot_ptr,
                     t_rn_safe, t_rn_i64, t_n_mask, t_g_u32, t_zero_b,
                     out_features, blocks_per_row, bitstreams_bytes,
-                    bscale_slot_stride, rscale_slot_stride, roff_slot_stride,
-                    num_experts, num_slots,
+                    bscale_slot_stride, rscale_slot_stride, roff_slot_stride, slot_byte_stride,
+                    uniform_bpb, num_experts, num_slots,
                     block_size=block_size, has_slot_map=has_slot_map,
                     has_slot_stride=has_slot_stride,
                     has_blk_off=True, check_k_valid=True,
                     n_rows=warps_k, acc_layout=red_layout,
-                    pdl_wait=tail_pdl_wait,
+                    pdl_wait=tail_pdl_wait, has_row_offsets=has_row_offsets,
                 )  # fmt: skip
 
     # Defer red_layout conversion until after the tail so main and tail live ranges stay disjoint.

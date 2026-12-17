@@ -11,8 +11,6 @@ from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
 from triton.experimental.gluon import GluonASTSource
 
-from .amd_compiler_workarounds import lds_only_fence_options
-
 type TritonCompileFn = Callable[
     [ASTSource, GPUTarget, dict[str, object]],
     triton.compiler.CompiledKernel,
@@ -34,40 +32,86 @@ def default_triton_compile(
     return triton.compile(source, target=target, options=options)
 
 
-class _GluonJITKernel(Protocol):
-    arg_names: Sequence[str]
+class JITKernel(Protocol):
+    @property
+    def arg_names(self) -> Sequence[str]: ...
 
 
-def compile_rdna4_lds_gluon_kernel(
-    kernel: _GluonJITKernel,
-    target: GPUTarget,
-    signature: Mapping[str, str],
-    constexprs: Mapping[str, object],
+def opt_ptr(flag: bool, ty: str) -> str | None:
+    """Return pointer type ``ty`` when ``flag`` is True, else ``None`` (constexpr null)."""
+    return ty if flag else None
+
+
+def build_kernel_source(
+    kernel: JITKernel,
     *,
-    num_warps: int,
+    constexprs: Mapping[str, object],
+    overrides: Mapping[str, str | None] | None = None,
+    default_arg_type: Callable[[str], str] | None = None,
+    div16_ints: Sequence[str] = (),
+    align_ptrs: bool = False,
+    is_gluon: bool = False,
+) -> ASTSource:
+    """Build a Triton or Gluon AST source with declarative pointer/scalar overrides."""
+    resolved = dict(constexprs)
+    ov = overrides or {}
+    sig: dict[str, str] = {}
+    for name in kernel.arg_names:
+        if name in resolved:
+            continue
+        if name in ov:
+            ty = ov[name]
+            if ty is None:
+                resolved[name] = None
+            else:
+                sig[name] = ty
+        else:
+            sig[name] = default_arg_type(name) if default_arg_type is not None else "i32"
+    attrs: dict[tuple[int, ...], list[list[object]]] | None = None
+    if align_ptrs or div16_ints:
+        arg_index = {name: idx for idx, name in enumerate(kernel.arg_names)}
+        aligned = [name for name, ty in sig.items() if ty.startswith("*")] if align_ptrs else []
+        aligned.extend(div16_ints)
+        attrs = {(arg_index[name],): [["tt.divisibility", 16]] for name in aligned}
+    return (GluonASTSource if is_gluon else ASTSource)(
+        kernel, sig, constexprs=resolved, attrs=attrs
+    )
+
+
+def compile_gluon_kernel(
+    kernel: JITKernel,
+    target: GPUTarget,
+    *,
+    constexprs: Mapping[str, object],
+    overrides: Mapping[str, str | None] | None = None,
+    default_arg_type: Callable[[str], str] | None = None,
+    options: Mapping[str, object] | None = None,
+    num_warps: int | None = None,
     compile_fn: TritonCompileFn = default_triton_compile,
 ) -> triton.compiler.CompiledKernel:
-    """Compile an RDNA4 LDS Gluon kernel offline with pointer divisibility and LDS-only fences."""
-    arg_names = kernel.arg_names
-    attrs = {
-        (arg_names.index(name),): [["tt.divisibility", 16]]
-        for name, ty in signature.items()
-        if ty.startswith("*")
-    }
-    options: dict[str, object] = {
-        "num_warps": num_warps,
-        **lds_only_fence_options(True),
-    }
-    return compile_fn(
-        GluonASTSource(kernel, dict(signature), constexprs=dict(constexprs), attrs=attrs),
-        target,
-        options,
+    """Compile a Gluon kernel offline with declarative pointer/scalar defaults."""
+    src = build_kernel_source(
+        kernel,
+        constexprs=constexprs,
+        overrides=overrides,
+        default_arg_type=default_arg_type,
+        align_ptrs=True,
+        is_gluon=True,
     )
+    resolved_options: dict[str, object] = dict(options) if options is not None else {}
+    if num_warps is not None:
+        resolved_options.setdefault("num_warps", num_warps)
+    else:
+        resolved_options.setdefault("num_warps", 4)
+    return compile_fn(src, target, resolved_options)
 
 
 __all__ = [
     "TRITON_FLOAT_POINTER_TYPES",
+    "JITKernel",
     "TritonCompileFn",
-    "compile_rdna4_lds_gluon_kernel",
+    "build_kernel_source",
+    "compile_gluon_kernel",
     "default_triton_compile",
+    "opt_ptr",
 ]

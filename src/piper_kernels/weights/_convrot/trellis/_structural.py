@@ -21,12 +21,14 @@ from piper_kernels.weights._dispatch import (
     validate_cpu_slot_mapping,
     validate_empty_cpu_slots,
 )
-from piper_kernels.weights.trellis._layout import stored_bytes_bounds
+from piper_kernels.weights.trellis._layout import trellis_slot_align
 
 from .validation import (
     _INT32_MAX,
+    _effective_uniform_width,
     _materialize_uniform_row_offsets,
     _materialize_uniform_slot_offsets,
+    _resolve_varrow_cpu_slots,
     row_slice_byte_range,
     validate_cpu_row_offsets,
     validate_row_offsets_values,
@@ -39,12 +41,14 @@ class _TrellisWeightLike(Protocol):
     bitstreams: torch.Tensor
     block_scales: torch.Tensor
     scale: torch.Tensor
-    row_offsets: torch.Tensor
+    row_offsets: torch.Tensor | None
     slot_offsets: torch.Tensor | None
     block_size: int
     group_size: int
     act_per_tensor_scale: torch.Tensor | None
-    _uniform_bytes_per_block: int | None
+
+    @property
+    def _uniform_bpb(self) -> int | None: ...
 
     @property
     def dtype(self) -> torch.dtype: ...
@@ -175,48 +179,6 @@ def _gather_variable_row_blocks(
     return out
 
 
-def _shard_uniform_trellis(
-    weight: _TrellisWeightLike,
-    *,
-    uniform_w: int,
-    blocks_per_row: int,
-    dim: int,
-    start: int,
-    length: int,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int]:
-    rows = int(weight.block_scales.shape[0])
-    if dim == 0:
-        row_bytes = uniform_w * blocks_per_row
-        bitstreams = weight.bitstreams.narrow(0, start * row_bytes, length * row_bytes).clone(
-            memory_format=torch.contiguous_format
-        )
-        block_scales = weight.block_scales.narrow(0, start, length)
-        scale = weight.scale.narrow(0, start, length)
-        row_offsets = _materialize_uniform_row_offsets(length, uniform_w, like=bitstreams)
-        return bitstreams, block_scales, scale, row_offsets, uniform_w
-
-    block_start = start // weight.block_size
-    block_length = length // weight.block_size
-    out_uniform_w = uniform_w
-    if block_length == 0:
-        out_uniform_w = 0
-        bitstreams = weight.bitstreams.new_empty((0,))
-        row_offsets = _materialize_uniform_row_offsets(rows, 0, like=bitstreams)
-    elif rows == 0 or blocks_per_row == 0:
-        bitstreams = weight.bitstreams.new_empty((0,))
-        row_offsets = weight.row_offsets.clone(memory_format=torch.contiguous_format)
-    else:
-        bitstreams = (
-            weight.bitstreams.view(rows, blocks_per_row, uniform_w)
-            .narrow(1, block_start, block_length)
-            .clone(memory_format=torch.contiguous_format)
-            .reshape(-1)
-        )
-        row_offsets = weight.row_offsets.clone(memory_format=torch.contiguous_format)
-    block_scales = weight.block_scales.narrow(1, block_start, block_length)
-    return bitstreams, block_scales, weight.scale, row_offsets, out_uniform_w
-
-
 def shard_trellis_weight[T: _TrellisWeightLike](
     weight: T,
     dim: int,
@@ -246,71 +208,73 @@ def shard_trellis_weight[T: _TrellisWeightLike](
     _, metadata = weight.__tensor_flatten__()
     blocks_per_row = int(weight.block_scales.shape[1])
     bitstream_bytes = int(weight.bitstreams.numel())
-    uniform_w = weight._uniform_bytes_per_block
-    out_uniform_w = uniform_w
-    if uniform_w is not None:
-        bitstreams, block_scales, scale, row_offsets, out_uniform_w = _shard_uniform_trellis(
-            weight,
-            uniform_w=uniform_w,
-            blocks_per_row=blocks_per_row,
-            dim=dim,
-            start=start,
-            length=length,
-        )
-    elif dim == 0:
-        offsets_cpu, _ = _read_row_offsets_cpu(
-            weight.row_offsets,
-            blocks_per_row=blocks_per_row,
-            bitstream_bytes=bitstream_bytes,
-            end=start + length + 1,
-        )
-        byte_offset, byte_length = row_slice_byte_range(
-            offsets_cpu,
-            blocks_per_row=blocks_per_row,
-            start=start,
-            length=length,
-        )
-        bitstreams = weight.bitstreams.narrow(0, byte_offset, byte_length).clone(
-            memory_format=torch.contiguous_format
-        )
+    uniform_w = weight._uniform_bpb
+    row_offsets: torch.Tensor | None
+    if dim == 0:
         block_scales = weight.block_scales.narrow(0, start, length)
         scale = weight.scale.narrow(0, start, length)
-        start_offset = int(offsets_cpu[start].item())
-        row_offsets = (weight.row_offsets.narrow(0, start, length + 1) - start_offset).to(
-            torch.int32
-        )
+        if uniform_w is not None:
+            bitstreams = weight.bitstreams.narrow(0, start, length).clone(
+                memory_format=torch.contiguous_format
+            )
+            row_offsets = None
+        else:
+            assert weight.row_offsets is not None
+            offsets_cpu, _ = _read_row_offsets_cpu(
+                weight.row_offsets,
+                blocks_per_row=blocks_per_row,
+                bitstream_bytes=bitstream_bytes,
+                end=start + length + 1,
+            )
+            byte_offset, byte_length = row_slice_byte_range(
+                offsets_cpu,
+                blocks_per_row=blocks_per_row,
+                start=start,
+                length=length,
+            )
+            bitstreams = weight.bitstreams.narrow(0, byte_offset, byte_length).clone(
+                memory_format=torch.contiguous_format
+            )
+            start_offset = int(offsets_cpu[start].item())
+            row_offsets = (weight.row_offsets.narrow(0, start, length + 1) - start_offset).to(
+                torch.int32
+            )
     else:
-        _, widths_cpu = _read_row_offsets_cpu(
-            weight.row_offsets,
-            blocks_per_row=blocks_per_row,
-            bitstream_bytes=bitstream_bytes,
-        )
         block_start = start // weight.block_size
         block_length = length // weight.block_size
-        bitstreams = _gather_variable_row_blocks(
-            weight.bitstreams,
-            widths_cpu,
-            blocks_per_row=blocks_per_row,
-            block_start=block_start,
-            block_length=block_length,
-        )
         block_scales = weight.block_scales.narrow(1, block_start, block_length)
         scale = weight.scale
-        row_offsets = weight.row_offsets.clone(memory_format=torch.contiguous_format)
-    tensors = {
+        if uniform_w is not None:
+            bitstreams = weight.bitstreams.narrow(
+                1, block_start * uniform_w, block_length * uniform_w
+            ).clone(memory_format=torch.contiguous_format)
+            row_offsets = None
+        else:
+            assert weight.row_offsets is not None
+            _, widths_cpu = _read_row_offsets_cpu(
+                weight.row_offsets,
+                blocks_per_row=blocks_per_row,
+                bitstream_bytes=bitstream_bytes,
+            )
+            bitstreams = _gather_variable_row_blocks(
+                weight.bitstreams,
+                widths_cpu,
+                blocks_per_row=blocks_per_row,
+                block_start=block_start,
+                block_length=block_length,
+            )
+            row_offsets = weight.row_offsets.clone(memory_format=torch.contiguous_format)
+    tensors: dict[str, torch.Tensor] = {
         "bitstreams": bitstreams,
         "block_scales": block_scales.clone(memory_format=torch.contiguous_format),
         "scale": scale.clone(memory_format=torch.contiguous_format),
-        "row_offsets": row_offsets,
     }
+    if row_offsets is not None:
+        tensors["row_offsets"] = row_offsets
     if weight.act_per_tensor_scale is not None:
         tensors["act_per_tensor_scale"] = weight.act_per_tensor_scale.clone(
             memory_format=torch.contiguous_format
         )
-    if out_uniform_w is None:
-        metadata.pop("_uniform_bytes_per_block", None)
-    else:
-        metadata["_uniform_bytes_per_block"] = out_uniform_w
     return type(weight).__tensor_unflatten__(tensors, metadata, None, None)
 
 
@@ -318,6 +282,10 @@ def _cat_or_clone(tensors: Sequence[torch.Tensor]) -> torch.Tensor:
     if len(tensors) == 1:
         return tensors[0].clone(memory_format=torch.contiguous_format)
     return torch.cat(list(tensors), dim=0)
+
+
+def _merge_dim0_tensors(tensors: Sequence[torch.Tensor], *, stack: bool) -> torch.Tensor:
+    return torch.stack(list(tensors), dim=0) if stack else _cat_or_clone(tensors)
 
 
 def _fetch_tensors_cpu(
@@ -342,29 +310,12 @@ def _is_unmaterialized_weights(weights: Sequence[_TrellisWeightLike]) -> bool:
     )
 
 
-def _resolve_varrow_cpu_slots(
-    weight: _TrellisWeightLike,
-    cs: Mapping[str, torch.Tensor] | None,
-    *,
-    expected_names: tuple[str, ...],
-    operation: str,
-) -> Mapping[str, torch.Tensor]:
-    if cs is None:
-        auto = {
-            name: tensor
-            for name in expected_names
-            if isinstance(tensor := getattr(weight, name), torch.Tensor)
-            and tensor.device.type == "cpu"
-            and not isinstance(tensor, FakeTensor)
-        }
-        if len(auto) == len(expected_names):
-            cs = auto
-    return validate_cpu_slot_mapping(
-        cast(QuantizedWeight, weight),
-        {} if cs is None else cs,
-        expected_names=expected_names,
-        operation=operation,
-    )
+def _varrow_row_entry(
+    offsets_cpu: torch.Tensor, *, blocks_per_row: int
+) -> tuple[torch.Tensor, int, int]:
+    base = int(offsets_cpu[0].item())
+    span = int(offsets_cpu[-1].item()) - base
+    return (offsets_cpu[1:] - base).to(torch.int32), span, span * blocks_per_row
 
 
 def _merge_varrow_entries(
@@ -397,8 +348,8 @@ def _merge_varrow_entries(
 
 
 def _shared_uniform_width(weights: Sequence[_TrellisWeightLike]) -> int | None:
-    first_w = weights[0]._uniform_bytes_per_block
-    if first_w is not None and all(w._uniform_bytes_per_block == first_w for w in weights[1:]):
+    first_w = weights[0]._uniform_bpb
+    if first_w is not None and all(w._uniform_bpb == first_w for w in weights[1:]):
         return first_w
     return None
 
@@ -423,23 +374,24 @@ def concat_trellis_rows[T: _TrellisWeightLike](
     )
     total_rows = sum(int(w.shape[0]) for w in weights)
 
+    row_offsets: torch.Tensor | None
     if shared_uniform_w is not None:
-        row_offsets = _materialize_uniform_row_offsets(
-            total_rows, shared_uniform_w, like=first.bitstreams
-        )
         bitstreams = _cat_or_clone([w.bitstreams for w in weights])
+        row_offsets = None
     elif _is_unmaterialized_weights(weights):
-        bitstreams = _cat_or_clone([w.bitstreams for w in weights])
-        row_offsets = first.row_offsets.new_empty((total_rows + 1,))
+        bitstreams = _cat_or_clone([w.bitstreams.reshape(-1) for w in weights])
+        row_offsets = first.bitstreams.new_empty((total_rows + 1,), dtype=torch.int32)
     else:
         blocks_per_row = int(first.block_scales.shape[1])
-        var_weights = [w for w in weights if w._uniform_bytes_per_block is None]
+        var_weights = [w for w in weights if w.row_offsets is not None]
         var_offsets_iter = iter(
-            _fetch_tensors_cpu([w.row_offsets for w in var_weights], device, torch.int64)
+            _fetch_tensors_cpu(
+                [cast(torch.Tensor, w.row_offsets) for w in var_weights], device, torch.int64
+            )
         )
         entries: list[tuple[torch.Tensor, int, int]] = []
         for weight in weights:
-            if weight._uniform_bytes_per_block is not None:
+            if weight.row_offsets is None:
                 entries.append(_uniform_varrow_entry(weight, blocks_per_row=blocks_per_row))
                 continue
             offsets_cpu = next(var_offsets_iter)
@@ -449,14 +401,15 @@ def concat_trellis_rows[T: _TrellisWeightLike](
                 blocks_per_row=blocks_per_row,
                 bitstream_bytes=int(weight.bitstreams.numel()),
             )
-            base = int(offsets_cpu[0].item())
-            span = int(offsets_cpu[-1].item()) - base
-            entries.append(((offsets_cpu[1:] - base).to(torch.int32), span, span * blocks_per_row))
+            entries.append(_varrow_row_entry(offsets_cpu, blocks_per_row=blocks_per_row))
         out_offsets, byte_lens, _ = _merge_varrow_entries(
             entries, total_rows=total_rows, blocks_per_row=blocks_per_row
         )
         bitstreams = _cat_or_clone(
-            [w.bitstreams.narrow(0, 0, nb) for w, nb in zip(weights, byte_lens, strict=True)]
+            [
+                w.bitstreams.reshape(-1).narrow(0, 0, nb)
+                for w, nb in zip(weights, byte_lens, strict=True)
+            ]
         )
         row_offsets = out_offsets.to(device=device)
 
@@ -464,13 +417,11 @@ def concat_trellis_rows[T: _TrellisWeightLike](
         "bitstreams": bitstreams,
         "block_scales": _cat_or_clone([w.block_scales for w in weights]),
         "scale": _cat_or_clone([w.scale for w in weights]),
-        "row_offsets": row_offsets,
     }
+    if row_offsets is not None:
+        tensors["row_offsets"] = row_offsets
     if act_scale is not None:
         tensors["act_per_tensor_scale"] = act_scale
-    metadata.pop("_uniform_bytes_per_block", None)
-    if shared_uniform_w is not None:
-        metadata["_uniform_bytes_per_block"] = shared_uniform_w
     return cls.__tensor_unflatten__(tensors, metadata, None, None)
 
 
@@ -481,9 +432,9 @@ def _uniform_varrow_entry(
 ) -> tuple[torch.Tensor, int, int]:
     """Promote a uniform Trellis input to a relative variable-row entry."""
     rows = int(weight.shape[0])
-    w_bpb = weight._uniform_bytes_per_block
+    w_bpb = weight._uniform_bpb
     assert w_bpb is not None
-    eff_w = stored_bytes_bounds(weight.block_size)[0] if w_bpb == 0 and rows > 0 else w_bpb
+    eff_w = _effective_uniform_width(w_bpb, rows, weight.block_size)
     if rows * eff_w > _INT32_MAX:
         raise ValueError("ConvRot Trellis concatenated row_offsets exceed int32 range")
     rel_ends = torch.arange(1, rows + 1, dtype=torch.int32) * eff_w
@@ -498,7 +449,7 @@ def _plan_varrow_concat_entry(
 ) -> tuple[torch.Tensor, int, int]:
     """Return ``(relative_row_ends, width_span, bitstream_byte_len)`` for one cat_plan input."""
     rows = int(weight.shape[0])
-    if weight._uniform_bytes_per_block is not None:
+    if weight.row_offsets is None:
         validate_cpu_slot_mapping(
             cast(QuantizedWeight, weight), {} if cs is None else cs, operation="cat_plan"
         )
@@ -515,9 +466,7 @@ def _plan_varrow_concat_entry(
         bitstream_bytes=int(weight.bitstreams.numel()),
         operation="cat_plan",
     )
-    base = int(offsets_cpu[0].item())
-    span = int(offsets_cpu[-1].item()) - base
-    return (offsets_cpu[1:] - base).to(torch.int32), span, span * blocks_per_row
+    return _varrow_row_entry(offsets_cpu, blocks_per_row=blocks_per_row)
 
 
 def plan_concat_trellis_rows[T: _TrellisWeightLike](
@@ -611,15 +560,39 @@ def _uniform_stacked_entry(
     blocks_per_row: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Build ``(row_offsets_2d, src_slot_offsets, slot_byte_lens)`` for a uniform input."""
-    w_bpb = weight._uniform_bytes_per_block
+    w_bpb = weight._uniform_bpb
     assert w_bpb is not None
-    eff_w = stored_bytes_bounds(weight.block_size)[0] if w_bpb == 0 and rows > 0 else w_bpb
-    cpu_anchor = torch.empty(0, device="cpu")
-    ro_2d = _materialize_uniform_row_offsets(rows, eff_w, like=cpu_anchor, num_slots=num_slots)
+    eff_w = _effective_uniform_width(w_bpb, rows, weight.block_size)
+    ro_2d = _materialize_uniform_row_offsets(rows, eff_w, num_slots=num_slots)
     slot_bytes = rows * w_bpb * blocks_per_row
-    src_so = _materialize_uniform_slot_offsets(num_slots, slot_bytes, like=cpu_anchor)
+    src_so = _materialize_uniform_slot_offsets(num_slots, slot_bytes)
     byte_lens = torch.full((num_slots,), slot_bytes, dtype=torch.int64)
     return ro_2d, src_so, byte_lens
+
+
+def _varrow_3d_stacked_entry(
+    weight: _TrellisWeightLike,
+    ro_cpu: torch.Tensor,
+    so_cpu: torch.Tensor,
+    *,
+    weight_slot_offsets: torch.Tensor | None,
+    rows: int,
+    blocks_per_row: int,
+    operation: str,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    offsets_cpu, slot_offsets_cpu = validate_stacked_cpu_slots(
+        ro_cpu,
+        so_cpu,
+        weight_slot_offsets=weight_slot_offsets,
+        num_slots=int(weight.shape[0]),
+        rows=rows,
+        blocks_per_row=blocks_per_row,
+        block_size=weight.block_size,
+        bitstream_bytes=int(weight.bitstreams.numel()),
+        operation=operation,
+    )
+    assert slot_offsets_cpu is not None
+    return offsets_cpu.to(torch.int32), slot_offsets_cpu, offsets_cpu[:, -1] * blocks_per_row
 
 
 def _varrow_2d_stacked_entry(
@@ -654,7 +627,7 @@ def _merge_stacked_varrow_entries(
         out_slot_offsets.extend(so_part)
         for off, length in runs:
             bs_runs.append((idx, off, length))
-    slot_align = 8 if block_size == 256 else 4
+    slot_align = trellis_slot_align(block_size)
     if running_bytes % 4 != 0 or any(off % slot_align != 0 for off in out_slot_offsets):
         raise ValueError(
             f"ConvRot Trellis 3-D bitstreams alignment violated for block size {block_size}"
@@ -668,7 +641,7 @@ def _merge_stacked_varrow_entries(
 
 
 def _export_uniform_flat_bitstreams(weight: _TrellisWeightLike) -> torch.Tensor:
-    return weight._export_storage_tensors()["bitstreams"].contiguous().reshape(-1)
+    return weight.bitstreams.contiguous().reshape(-1)
 
 
 def _collect_eager_stacked_entries(
@@ -679,10 +652,12 @@ def _collect_eager_stacked_entries(
     blocks_per_row: int,
     stack: bool,
 ) -> tuple[list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]], list[torch.Tensor]]:
-    var_weights = [w for w in weights if w._uniform_bytes_per_block is None]
+    var_weights = [w for w in weights if w.row_offsets is not None]
     var_ro_iter = iter(
         _fetch_tensors_cpu(
-            [w.row_offsets for w in var_weights], device, torch.int64 if stack else torch.int32
+            [cast(torch.Tensor, w.row_offsets) for w in var_weights],
+            device,
+            torch.int64 if stack else torch.int32,
         )
     )
     var_so_iter = (
@@ -697,7 +672,7 @@ def _collect_eager_stacked_entries(
     entries: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
     src_bitstreams: list[torch.Tensor] = []
     for weight in weights:
-        if weight._uniform_bytes_per_block is not None:
+        if weight.row_offsets is None:
             entries.append(
                 _uniform_stacked_entry(
                     weight,
@@ -718,20 +693,16 @@ def _collect_eager_stacked_entries(
             )
             entries.append(_varrow_2d_stacked_entry(ro_cpu, blocks_per_row=blocks_per_row))
         else:
-            offsets_cpu, slot_offsets_cpu = validate_stacked_cpu_slots(
-                ro_cpu,
-                next(var_so_iter),
-                weight_slot_offsets=None,
-                num_slots=int(weight.shape[0]),
-                rows=rows,
-                blocks_per_row=blocks_per_row,
-                block_size=weight.block_size,
-                bitstream_bytes=int(weight.bitstreams.numel()),
-                operation="cat",
-            )
-            assert slot_offsets_cpu is not None
             entries.append(
-                (offsets_cpu.to(torch.int32), slot_offsets_cpu, offsets_cpu[:, -1] * blocks_per_row)
+                _varrow_3d_stacked_entry(
+                    weight,
+                    ro_cpu,
+                    next(var_so_iter),
+                    weight_slot_offsets=None,
+                    rows=rows,
+                    blocks_per_row=blocks_per_row,
+                    operation="cat",
+                )
             )
         src_bitstreams.append(weight.bitstreams)
     return entries, src_bitstreams
@@ -760,23 +731,19 @@ def merge_trellis_slots[T: _TrellisWeightLike](
     rows = int(first.shape[0 if stack else 1])
     blocks_per_row = int(first.block_scales.shape[1 if stack else 2])
 
+    row_offsets: torch.Tensor | None
+    slot_offsets: torch.Tensor | None
     if shared_uniform_w is not None:
-        bitstreams = _cat_or_clone([_export_uniform_flat_bitstreams(w) for w in weights])
-        row_offsets = _materialize_uniform_row_offsets(
-            rows, shared_uniform_w, like=bitstreams, num_slots=total_slots
-        )
-        slot_offsets = _materialize_uniform_slot_offsets(
-            total_slots, rows * shared_uniform_w * blocks_per_row, like=bitstreams
-        )
+        bitstreams = _merge_dim0_tensors([w.bitstreams for w in weights], stack=stack)
+        row_offsets = None
+        slot_offsets = None
     elif _is_unmaterialized_weights(weights):
         bs_parts = [
-            _export_uniform_flat_bitstreams(w)
-            if w._uniform_bytes_per_block is not None
-            else w.bitstreams
+            _export_uniform_flat_bitstreams(w) if w.row_offsets is None else w.bitstreams
             for w in weights
         ]
         bitstreams = _cat_or_clone(bs_parts)
-        row_offsets = first.row_offsets.new_empty((total_slots, rows + 1))
+        row_offsets = first.bitstreams.new_empty((total_slots, rows + 1), dtype=torch.int32)
         slot_offsets = first.bitstreams.new_empty((total_slots,), dtype=torch.int64)
     else:
         entries, src_bitstreams = _collect_eager_stacked_entries(
@@ -791,26 +758,15 @@ def merge_trellis_slots[T: _TrellisWeightLike](
         slot_offsets = merged_so.to(device=device)
 
     _, metadata = first.__tensor_flatten__()
-    metadata.pop("_uniform_bytes_per_block", None)
-    if shared_uniform_w is not None:
-        metadata["_uniform_bytes_per_block"] = shared_uniform_w
-    block_scales = (
-        torch.stack([w.block_scales for w in weights], dim=0)
-        if stack
-        else _cat_or_clone([w.block_scales for w in weights])
-    )
-    scale = (
-        torch.stack([w.scale for w in weights], dim=0)
-        if stack
-        else _cat_or_clone([w.scale for w in weights])
-    )
     tensors: dict[str, torch.Tensor] = {
         "bitstreams": bitstreams,
-        "block_scales": block_scales,
-        "scale": scale,
-        "row_offsets": row_offsets,
-        "slot_offsets": slot_offsets,
+        "block_scales": _merge_dim0_tensors([w.block_scales for w in weights], stack=stack),
+        "scale": _merge_dim0_tensors([w.scale for w in weights], stack=stack),
     }
+    if row_offsets is not None:
+        assert slot_offsets is not None
+        tensors["row_offsets"] = row_offsets
+        tensors["slot_offsets"] = slot_offsets
     return cls.__tensor_unflatten__(tensors, metadata, None, None)
 
 
@@ -823,7 +779,7 @@ def _plan_stacked_entry(
     stack: bool,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     operation = "stack_plan" if stack else "cat_plan"
-    if weight._uniform_bytes_per_block is not None:
+    if weight.row_offsets is None:
         validate_cpu_slot_mapping(
             cast(QuantizedWeight, weight), {} if cs is None else cs, operation=operation
         )
@@ -849,19 +805,15 @@ def _plan_stacked_entry(
     resolved_cs = _resolve_varrow_cpu_slots(
         weight, cs, expected_names=("row_offsets", "slot_offsets"), operation=operation
     )
-    offsets_cpu, slot_offsets_cpu = validate_stacked_cpu_slots(
+    return _varrow_3d_stacked_entry(
+        weight,
         resolved_cs["row_offsets"],
         resolved_cs["slot_offsets"],
         weight_slot_offsets=weight.slot_offsets,
-        num_slots=int(weight.shape[0]),
         rows=rows,
         blocks_per_row=blocks_per_row,
-        block_size=weight.block_size,
-        bitstream_bytes=int(weight.bitstreams.numel()),
         operation=operation,
     )
-    assert slot_offsets_cpu is not None
-    return offsets_cpu.to(torch.int32), slot_offsets_cpu, offsets_cpu[:, -1] * blocks_per_row
 
 
 def plan_merge_trellis_slots[T: _TrellisWeightLike](

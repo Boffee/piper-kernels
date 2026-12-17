@@ -183,6 +183,35 @@ def gluon_prep_mb_dp4a(b_sc_u8, row_safe):
 
 
 @gluon.jit
+def gluon_resolve_slot_base(
+    slot_offsets_ptr,
+    slot,
+    slot_ok,
+    bitstreams_bytes,
+    slot_byte_stride,
+    block_size: gl.constexpr,
+    has_row_offsets: gl.constexpr = True,
+):
+    """Validate 3-D uniform or 1-D variable-row slot byte offset and available slot capacity."""
+    min_slot_bytes: gl.constexpr = 8 if block_size == 256 else 4
+    slot_align_mask: gl.constexpr = 7 if block_size == 256 else 3
+    if has_row_offsets:
+        raw_slot_base = gl.load(slot_offsets_ptr + slot).to(gl.int64)
+    else:
+        s64 = slot.to(gl.int64)
+        raw_slot_base = s64 * ((s64 * 0) + slot_byte_stride)
+    valid_slot = (
+        slot_ok
+        & (raw_slot_base >= 0)
+        & (raw_slot_base <= bitstreams_bytes - min_slot_bytes)
+        & ((raw_slot_base & slot_align_mask) == 0)
+    )
+    safe_slot_base = gl.where(valid_slot, raw_slot_base, 0)
+    slot_avail_bytes = gl.where(valid_slot, bitstreams_bytes - safe_slot_base, 0)
+    return valid_slot, safe_slot_base, slot_avail_bytes
+
+
+@gluon.jit
 def gluon_decode_row_bounds(
     row_offsets_ptr,
     rn_safe,
@@ -190,39 +219,69 @@ def gluon_decode_row_bounds(
     blocks_per_row,
     slot_avail_bytes,
     block_size: gl.constexpr,
+    uniform_bpb=0,
+    has_row_offsets: gl.constexpr = True,
+    scalar_meta: gl.constexpr = False,
 ):
-    """Validate Trellis row offsets and return ``(step_bits, safe_1d, safe_2d, row_wb, wpb)``."""
+    """Validate Trellis row offsets and return ``(step_bits, safe_1d, meta_valid, row_wb, wpb)``."""
     num_steps: gl.constexpr = block_size // 2
     max_width: gl.constexpr = (6 * block_size) // 8
-    base_off = gl.load(row_offsets_ptr).to(gl.int32)
-    row_off = gl.load(row_offsets_ptr + rn_safe).to(gl.int32)
-    row_next = gl.load(row_offsets_ptr + rn_safe + 1).to(gl.int32)
-    valid_off = (base_off >= 0) & (row_off >= base_off) & (row_next >= row_off)
-    rel_off = gl.where(valid_off, row_off - base_off, 0)
-    rel_end = gl.where(valid_off, row_next - base_off, 0)
-    width = gl.where(valid_off, row_next - row_off, 0)
-    if block_size == 256:
-        # Every valid bs=256 Trellis rung has width a multiple of 16 bytes (wpb in 4..48, even),
-        # so relative row offsets are 8-byte aligned and each block contains even uint32 pairs.
-        valid_w = (
-            valid_off
-            & (width >= 16)
-            & (width <= max_width)
-            & ((width & 15) == 0)
-            & ((rel_off & 7) == 0)
-        )
-    else:
-        valid_w = valid_off & (width >= 4) & (width <= max_width)
-    safe_width = gl.where(valid_w, width, 0)
-    eff_step_bits = (safe_width * 8) // num_steps
     bpr_i64 = blocks_per_row.to(gl.int64)
-    row_in_slot_bytes = rel_off.to(gl.int64) * bpr_i64
-    row_end_in_slot = rel_end.to(gl.int64) * bpr_i64
-    row_safe_1d = valid_w & n_mask & (row_end_in_slot <= slot_avail_bytes)
-    row_safe_2d = row_safe_1d[:, None]
-    row_wb = gl.where(row_safe_2d, (row_in_slot_bytes >> 2)[:, None], 0).to(gl.int32)
-    wpb = gl.where(row_safe_2d, (safe_width >> 2)[:, None], 0)
-    return eff_step_bits, row_safe_1d, row_safe_2d, row_wb, wpb
+    if has_row_offsets:
+        base_off = gl.load(row_offsets_ptr).to(gl.int32)
+        row_off = gl.load(row_offsets_ptr + rn_safe).to(gl.int32)
+        row_next = gl.load(row_offsets_ptr + rn_safe + 1).to(gl.int32)
+        valid_off = (base_off >= 0) & (row_off >= base_off) & (row_next >= row_off)
+        rel_off = gl.where(valid_off, row_off - base_off, 0).to(gl.int64)
+        rel_end = gl.where(valid_off, row_next - base_off, 0).to(gl.int64)
+        width = gl.where(valid_off, row_next - row_off, 0)
+        if block_size == 256:
+            # Every valid bs=256 Trellis rung has width a multiple of 16 bytes (wpb in 4..48,
+            # even), so relative row offsets are 8-byte aligned and blocks have even uint32 pairs.
+            valid_w = (
+                valid_off
+                & (width >= 16)
+                & (width <= max_width)
+                & ((width & 15) == 0)
+                & ((rel_off & 7) == 0)
+            )
+        else:
+            valid_w = valid_off & (width >= 4) & (width <= max_width)
+        safe_width = gl.where(valid_w, width, 0)
+        eff_step_bits = (safe_width * 8) // num_steps
+        row_in_slot_bytes = rel_off * bpr_i64
+        row_end_in_slot = rel_end * bpr_i64
+        row_safe_1d = valid_w & n_mask & (row_end_in_slot <= slot_avail_bytes)
+        row_safe_2d = row_safe_1d[:, None]
+        row_wb = gl.where(row_safe_2d, (row_in_slot_bytes >> 2)[:, None], 0).to(gl.int32)
+        wpb = gl.where(row_safe_2d, (safe_width >> 2)[:, None], 0)
+        return eff_step_bits, row_safe_1d, row_safe_2d, row_wb, wpb
+    else:
+        ub = uniform_bpb.to(gl.int32)
+        if block_size == 256:
+            valid_w = (ub >= 16) & (ub <= max_width) & ((ub & 15) == 0)
+        else:
+            valid_w = (ub >= 4) & (ub <= max_width)
+        safe_width = gl.where(valid_w, ub, 0)
+        eff_step_bits_s = (safe_width * 8) // num_steps
+        row_bytes_s = safe_width.to(gl.int64) * bpr_i64
+        slot_has_row0 = valid_w & (row_bytes_s > 0) & (row_bytes_s <= slot_avail_bytes)
+        row_in_slot_bytes = rn_safe.to(gl.int64) * row_bytes_s
+        row_end_in_slot = row_in_slot_bytes + row_bytes_s
+        row_safe_1d = slot_has_row0 & n_mask & (row_end_in_slot <= slot_avail_bytes)
+        row_safe_2d = row_safe_1d[:, None]
+        row_wb = gl.where(row_safe_2d, (row_in_slot_bytes >> 2)[:, None], 0).to(gl.int32)
+        if scalar_meta:
+            wpb_s = gl.where(slot_has_row0, safe_width >> 2, 0)
+            return eff_step_bits_s, row_safe_1d, slot_has_row0, row_wb, wpb_s
+        else:
+            return (
+                (rn_safe * 0) + eff_step_bits_s,
+                row_safe_1d,
+                row_safe_2d,
+                row_wb,
+                gl.where(row_safe_2d, safe_width >> 2, 0),
+            )
 
 
 @gluon.jit
@@ -298,7 +357,14 @@ def gluon_load_x_pair_u32(x_u32_ptr, word_idx):
 
 
 @gluon.jit
-def gluon_cta_rows_win64(row_offsets_ptr, row0, n, count: gl.constexpr):
+def gluon_cta_rows_win64(
+    row_offsets_ptr,
+    row0,
+    n,
+    count: gl.constexpr,
+    uniform_bpb=0,
+    has_row_offsets: gl.constexpr = True,
+):
     """Return scalar True iff all in-bounds rows in ``[row0, row0 + count)`` fit in ``win64``.
 
     For ``block_size == 256``, one 64-bit bit-window covers all 4 consecutive V=2 states per lane
@@ -306,15 +372,20 @@ def gluon_cta_rows_win64(row_offsets_ptr, row0, n, count: gl.constexpr):
     (``4.0 bpw``, ``width == 128`` where ``rel0 == 0`` for every lane). Pure scalar loads from one
     ``row_offsets`` cache line avoid SMEM, CTA barriers, and host readbacks (slice-invariant).
     """
-    off_prev = gl.load(row_offsets_ptr + gl.minimum(row0, n)).to(gl.int32)
-    all_ok = gl.full((), True, gl.int1)
-    for i in gl.static_range(count):
-        r_idx = row0 + i
-        off_next = gl.load(row_offsets_ptr + gl.minimum(r_idx + 1, n)).to(gl.int32)
-        rw = off_next - off_prev
-        all_ok = all_ok & ((r_idx >= n) | (rw <= 96) | (rw == 128))
-        off_prev = off_next
-    return all_ok
+    if has_row_offsets:
+        off_prev = gl.load(row_offsets_ptr + gl.minimum(row0, n)).to(gl.int32)
+        all_ok = gl.full((), True, gl.int1)
+        for i in gl.static_range(count):
+            r_idx = row0 + i
+            off_next = gl.load(row_offsets_ptr + gl.minimum(r_idx + 1, n)).to(gl.int32)
+            rw = off_next - off_prev
+            all_ok = all_ok & ((r_idx >= n) | (rw <= 96) | (rw == 128))
+            off_prev = off_next
+        res = all_ok
+    else:
+        rw = uniform_bpb.to(gl.int32)
+        res = (rw <= 96) | (rw == 128)
+    return res
 
 
 @gluon.jit
@@ -431,8 +502,9 @@ def gluon_pack_subtile_meta_v2_shfl(
     block_k: gl.constexpr,
     block_size: gl.constexpr,
     whole_block: gl.constexpr = False,
+    scalar_rate: gl.constexpr = False,
 ):
-    """Pack per-row circular V=2 subtile metadata into 26 bits of one ``uint32`` register.
+    """Pack per-row or scalar-rate circular V=2 subtile metadata into 26 bits of one ``uint32``.
 
     Layout: ``rel0[0..4] | fw0_rel[5..9] | fw1_rel[10..14] | d1[15..19] | word_off[20..25]``.
     Every shift and lane-index field sits on a 5-bit boundary so ``shf.r.wrap.b32`` and
@@ -440,14 +512,15 @@ def gluon_pack_subtile_meta_v2_shfl(
     """
     word_off, fw0_rel, fw1_rel, rel0, d1 = gluon_subtile_meta_v2_shfl(
         sub,
-        g_u32[None, :].to(gl.uint32),
-        step_bits[:, None],
+        g_u32.to(gl.uint32) if scalar_rate else g_u32[None, :].to(gl.uint32),
+        step_bits if scalar_rate else step_bits[:, None],
         wpb,
         block_k=block_k,
         block_size=block_size,
         whole_block=whole_block,
     )
-    return rel0 | (fw0_rel << 5) | (fw1_rel << 10) | (d1 << 15) | (word_off.to(gl.uint32) << 20)
+    packed = rel0 | (fw0_rel << 5) | (fw1_rel << 10) | (d1 << 15) | (word_off.to(gl.uint32) << 20)
+    return packed[None, :] if scalar_rate else packed
 
 
 @gluon.jit
@@ -500,6 +573,7 @@ __all__ = [
     "gluon_pack_bs256_meta_v2_shfl",
     "gluon_pack_subtile_meta_v2_shfl",
     "gluon_prep_mb_dp4a",
+    "gluon_resolve_slot_base",
     "gluon_subtile_meta_v2_shfl",
     "packed32_dp4a_2states_4w_int8",
     "ptx_dp4a_s32",

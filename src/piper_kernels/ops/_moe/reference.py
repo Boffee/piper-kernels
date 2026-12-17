@@ -52,12 +52,16 @@ def _resolve_slot_tensor(
 def _decode_trellis_slot(
     qdata: torch.Tensor,
     block_scales: torch.Tensor,
-    row_offsets: torch.Tensor,
-    slot_offsets: torch.Tensor,
+    row_offsets: torch.Tensor | None,
+    slot_offsets: torch.Tensor | None,
     safe_slot_1d: torch.Tensor,
     block_size: int,
 ) -> torch.Tensor:
     slot_block_scales = torch.index_select(block_scales, 0, safe_slot_1d).squeeze(0)
+    if row_offsets is None:
+        slot_qdata = torch.index_select(qdata, 0, safe_slot_1d).squeeze(0)
+        return decode_variable_rows_reference(slot_qdata, slot_block_scales, None, block_size)
+    assert slot_offsets is not None
     slot_row_offsets = torch.index_select(row_offsets, 0, safe_slot_1d).squeeze(0)
     base_offset = torch.index_select(slot_offsets, 0, safe_slot_1d).squeeze(0)
     return decode_variable_rows_reference(
@@ -100,10 +104,6 @@ def _make_slot_evaluator(  # noqa: PLR0913 - mirrors flat custom-op weight tenso
         assert down_block_scales is not None
         assert gate_up_scale is not None
         assert down_scale is not None
-        assert gate_up_row_offsets is not None
-        assert down_row_offsets is not None
-        assert gate_up_slot_offsets is not None
-        assert down_slot_offsets is not None
         if prepared_scale is not None:
             active_2d = input_2d.float() * prepared_scale.reshape(rows, 1).float()
         else:

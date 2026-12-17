@@ -12,6 +12,7 @@ from triton.backends.compiler import GPUTarget
 from piper_kernels._input_activations import ActivationSpec
 from piper_kernels._triton.compiler import (
     TRITON_FLOAT_POINTER_TYPES,
+    JITKernel,
     TritonCompileFn,
     default_triton_compile,
 )
@@ -21,7 +22,7 @@ from piper_kernels.weights.trellis._decode.kernels import trellis_decode_slots_i
 from piper_kernels.weights.trellis._layout import validate_block_size
 
 from . import _launch
-from ._launch import _JitKernel, build_kernel_source
+from ._launch import build_kernel_source
 from ._launch import opt_ptr as _opt_ptr
 from .contracts import (
     ACTIVATE_BLOCK_SIZE,
@@ -78,6 +79,7 @@ class _CompileConfig:
     split_k: int
     accumulate: bool
     block_size: int
+    has_row_offsets: bool
     compile_fn: TritonCompileFn
 
     @property
@@ -104,12 +106,13 @@ class _CompileConfig:
             self.has_slot_map,
             self.split_k,
             self.accumulate,
+            self.has_row_offsets,
         )
 
 
 def _compile_kernel(
     cfg: _CompileConfig,
-    kernel: _JitKernel,
+    kernel: JITKernel,
     *,
     constexprs: Mapping[str, object],
     overrides: Mapping[str, str | None] | None = None,
@@ -421,8 +424,9 @@ def _compile_trellis_prefill(
             "use_dp4a": use_dp4a,
             "use_rdna4_dot4": use_rdna4_dot4,
             "q_u32_aligned": True,
+            "has_row_offsets": cfg.has_row_offsets,
         },
-        overrides={"qdata": "*i8", "row_offsets": "*i32", "slot_offsets_ptr": "*i64"},
+        overrides={"qdata": "*i8"},
         options={"num_warps": num_warps},
     )
     compile_inp = cfg.to_compile_inputs()
@@ -602,6 +606,7 @@ def compile_moe_kernels(  # noqa: PLR0913 - public offline compile contract
     up_bound: float | None = None,
     gate_alpha: float | None = None,
     up_bias: float | None = None,
+    has_row_offsets: bool = True,
     compiler: TritonCompileFn | None = None,
 ) -> dict[str, triton.compiler.CompiledKernel]:
     """Compile unquantized or quantized MoE Triton kernels matching runtime regime selection."""
@@ -653,6 +658,7 @@ def compile_moe_kernels(  # noqa: PLR0913 - public offline compile contract
             split_k=split_k,
             accumulate=accumulate,
             block_size=block_size,
+            has_row_offsets=has_row_offsets,
             compile_fn=compiler or default_triton_compile,
         )
     )

@@ -12,7 +12,8 @@ fixed-point integer arithmetic ``q = (n * (block_scale & 63) + 128) >> 8`` in
 # Triton's JIT DSL and constexpr arguments are not fully represented by its
 # Python typing surface.
 # pyright: reportCallIssue=false, reportIndexIssue=false, reportOperatorIssue=false
-# pyright: reportArgumentType=false, reportAttributeAccessIssue=false, reportOptionalMemberAccess=false
+# pyright: reportArgumentType=false, reportAttributeAccessIssue=false, reportInvalidTypeForm=false
+# pyright: reportOptionalMemberAccess=false
 
 from __future__ import annotations
 
@@ -132,45 +133,66 @@ def _resolve_decode_addresses(
     rows_per_slot,
     row_start,
     row_offsets_stride,
+    slot_byte_stride,
+    uniform_bpb,
     block_mask,
-    has_slot_offsets: tl.constexpr,
+    is_stacked: tl.constexpr,
+    has_row_offsets: tl.constexpr = True,
     has_row_indices: tl.constexpr = False,
 ):
-    """Resolve variable-row block base offsets, byte bounds, word count, and V=2 step widths."""
+    """Resolve uniform or variable-row block base offsets, bounds, and V=2 step widths."""
     row = blocks // blocks_per_row
     block_in_row = blocks - row * blocks_per_row
-    if has_slot_offsets:
+    if is_stacked:
         local_slot = row // rows_per_slot
-        local_row = row - local_slot * rows_per_slot
-        slot_off_base = local_slot.to(tl.int64) * row_offsets_stride.to(tl.int64)
-        off_idx = slot_off_base + local_row + row_start
+        row_idx = (row - local_slot * rows_per_slot).to(tl.int64) + row_start.to(tl.int64)
     elif has_row_indices:
         local_slot = row * 0
-        slot_off_base = row * 0
-        off_idx = tl.load(row_indices_ptr + row, mask=block_mask, other=0).to(tl.int64)
+        row_idx = tl.load(row_indices_ptr + row, mask=block_mask, other=0).to(tl.int64)
     else:
         local_slot = row * 0
-        slot_off_base = row * 0
-        off_idx = row + row_start
-    base_off = tl.load(row_offsets + slot_off_base, mask=block_mask, other=0).to(tl.int64)
-    row_offset = tl.load(row_offsets + off_idx, mask=block_mask, other=0).to(tl.int64)
-    row_next = tl.load(row_offsets + off_idx + 1, mask=block_mask, other=0).to(tl.int64)
-    rel_offset = row_offset - base_off
-    width = (row_next - row_offset).to(tl.int32)
-    safe_row_offset = tl.maximum(rel_offset, 0)
-    within_slot = safe_row_offset * blocks_per_row + block_in_row.to(tl.int64) * width.to(tl.int64)
-    valid_row = block_mask & (rel_offset >= 0) & (width > 0)
-    if has_slot_offsets:
-        raw_slot_base = tl.load(slot_offsets_ptr + local_slot, mask=block_mask, other=0).to(
+        row_idx = row.to(tl.int64) + row_start.to(tl.int64)
+
+    bpr_i64 = blocks_per_row.to(tl.int64)
+    if has_row_offsets:
+        slot_off_base = (
+            local_slot.to(tl.int64) * row_offsets_stride.to(tl.int64)
+            if is_stacked
+            else (row * 0).to(tl.int64)
+        )
+        off_idx = slot_off_base + row_idx
+        base_off = tl.load(row_offsets + slot_off_base, mask=block_mask, other=0).to(tl.int64)
+        row_offset = tl.load(row_offsets + off_idx, mask=block_mask, other=0).to(tl.int64)
+        row_next = tl.load(row_offsets + off_idx + 1, mask=block_mask, other=0).to(tl.int64)
+        rel_offset = row_offset - base_off
+        width = (row_next - row_offset).to(tl.int32)
+        within_slot = tl.maximum(rel_offset, 0) * bpr_i64 + block_in_row.to(tl.int64) * width.to(
             tl.int64
         )
-        valid_s = (raw_slot_base >= 0) & ((raw_slot_base & 3) == 0)
-        slot_base = tl.where(valid_s, raw_slot_base, 0)
+        valid_row = block_mask & (rel_offset >= 0) & (width > 0)
+    else:
+        width = (row * 0) + uniform_bpb.to(tl.int32)
+        within_slot = (
+            tl.maximum(row_idx, 0) * bpr_i64 + block_in_row.to(tl.int64)
+        ) * uniform_bpb.to(tl.int64)
+        valid_row = block_mask & (row_idx >= 0) & (width > 0)
+
+    if is_stacked:
+        if has_row_offsets:
+            raw_slot_base = tl.load(slot_offsets_ptr + local_slot, mask=block_mask, other=0).to(
+                tl.int64
+            )
+            valid_s = (raw_slot_base >= 0) & ((raw_slot_base & 3) == 0)
+            slot_base = tl.where(valid_s, raw_slot_base, 0)
+            valid_base = valid_row & valid_s
+        else:
+            slot_base = local_slot.to(tl.int64) * slot_byte_stride.to(tl.int64)
+            valid_base = valid_row
         base_bytes = (slot_base + within_slot)[:, None]
-        valid_base = valid_row & valid_s
     else:
         base_bytes = within_slot[:, None]
         valid_base = valid_row
+
     limit_bytes = bitstreams_bytes.to(tl.int64)
     eff_code_bits = tl.minimum(tl.maximum(width, 0) * 8, denom_steps * 12)
     eff_step_bits = (eff_code_bits // denom_steps)[:, None]
@@ -217,15 +239,18 @@ def _decode_blocks_le(
     rows_per_slot,
     row_start,
     row_offsets_stride,
+    slot_byte_stride,
+    uniform_bpb,
     tile_steps: tl.constexpr,
     tile_blocks: tl.constexpr,
     filter_active: tl.constexpr,
-    has_slot_offsets: tl.constexpr,
+    is_stacked: tl.constexpr,
     use_dp4a: tl.constexpr,
     q_u32_aligned: tl.constexpr,
     use_rdna4_dot4: tl.constexpr = False,
     row_indices_ptr=None,
     has_row_indices: tl.constexpr = False,
+    has_row_offsets: tl.constexpr = True,
 ):
     blocks = tl.program_id(0) * tile_blocks + tl.arange(0, tile_blocks)
     block_mask = blocks < num_blocks
@@ -253,8 +278,11 @@ def _decode_blocks_le(
         rows_per_slot,
         row_start,
         row_offsets_stride,
+        slot_byte_stride,
+        uniform_bpb,
         block_mask,
-        has_slot_offsets,
+        is_stacked=is_stacked,
+        has_row_offsets=has_row_offsets,
         has_row_indices=has_row_indices,
     )
 
@@ -294,6 +322,7 @@ def _decode_blocks_le(
         "blocks_per_row",
         "bitstreams_bytes",
         "row_start",
+        "uniform_bpb",
     ]
 )
 def trellis_decode_int8_kernel(
@@ -303,8 +332,9 @@ def trellis_decode_int8_kernel(
     row_offsets,
     num_blocks,
     blocks_per_row,
-    bitstreams_bytes,
-    row_start,
+    bitstreams_bytes: tl.int64,
+    row_start: tl.int64,
+    uniform_bpb,
     tile_steps: tl.constexpr,
     tile_blocks: tl.constexpr,
     use_dp4a: tl.constexpr,
@@ -312,8 +342,9 @@ def trellis_decode_int8_kernel(
     use_rdna4_dot4: tl.constexpr = False,
     row_indices=None,
     has_row_indices: tl.constexpr = False,
+    has_row_offsets: tl.constexpr = True,
 ):
-    """Unified LE decode of variable-row Trellis v4 blocks into INT8."""
+    """Unified LE decode of uniform or variable-row Trellis v4 blocks into INT8."""
     _decode_blocks_le(
         bitstreams,
         block_scales,
@@ -327,15 +358,18 @@ def trellis_decode_int8_kernel(
         0,
         row_start,
         0,
+        0,
+        uniform_bpb,
         tile_steps=tile_steps,
         tile_blocks=tile_blocks,
         filter_active=False,
-        has_slot_offsets=False,
+        is_stacked=False,
         use_dp4a=use_dp4a,
         q_u32_aligned=q_u32_aligned,
         use_rdna4_dot4=use_rdna4_dot4,
         row_indices_ptr=row_indices,
         has_row_indices=has_row_indices,
+        has_row_offsets=has_row_offsets,
     )
 
 
@@ -347,6 +381,8 @@ def trellis_decode_int8_kernel(
         "rows_per_slot",
         "row_start",
         "row_offsets_stride",
+        "slot_byte_stride",
+        "uniform_bpb",
     ]
 )
 def trellis_decode_slots_int8_kernel(
@@ -358,18 +394,21 @@ def trellis_decode_slots_int8_kernel(
     slot_offsets_ptr,
     num_blocks,
     blocks_per_row,
-    bitstreams_bytes,
+    bitstreams_bytes: tl.int64,
     rows_per_slot,
-    row_start,
+    row_start: tl.int64,
     row_offsets_stride,
+    slot_byte_stride: tl.int64,
+    uniform_bpb,
     tile_steps: tl.constexpr,
     tile_blocks: tl.constexpr,
     filter_active: tl.constexpr,
     use_dp4a: tl.constexpr,
     q_u32_aligned: tl.constexpr,
     use_rdna4_dot4: tl.constexpr = False,
+    has_row_offsets: tl.constexpr = True,
 ):
-    """Unified LE decode of MoE slot-major 1-D variable-row Trellis v4 blocks into INT8."""
+    """Unified LE decode of MoE slot-major uniform or variable-row Trellis v4 blocks into INT8."""
     _decode_blocks_le(
         bitstreams,
         block_scales,
@@ -383,13 +422,16 @@ def trellis_decode_slots_int8_kernel(
         rows_per_slot,
         row_start,
         row_offsets_stride,
+        slot_byte_stride,
+        uniform_bpb,
         tile_steps=tile_steps,
         tile_blocks=tile_blocks,
         filter_active=filter_active,
-        has_slot_offsets=True,
+        is_stacked=True,
         use_dp4a=use_dp4a,
         q_u32_aligned=q_u32_aligned,
         use_rdna4_dot4=use_rdna4_dot4,
+        has_row_offsets=has_row_offsets,
     )
 
 

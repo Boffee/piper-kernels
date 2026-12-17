@@ -15,7 +15,9 @@ from piper_kernels._triton.targets import AcceleratorTarget, device_sm_count
 from piper_kernels.ops._linear.convrot.int8 import dispatch as int8_backend_mod
 from piper_kernels.ops._linear.convrot.int8.contracts import LinearExecutionPlan
 from piper_kernels.ops._linear.convrot.int8.dispatch import LinearBackend
+from piper_kernels.weights._dispatch import is_slot_contiguous
 from piper_kernels.weights.trellis._decode.dispatch import decode_slots_int8_out
+from piper_kernels.weights.trellis._layout import uniform_3d_span_bytes
 
 from . import _launch
 from .contracts import (
@@ -356,14 +358,9 @@ def _run_prefill_int8_proj(  # noqa: PLR0913 - executes one INT8/Trellis prefill
             TrellisGluonOperands(
                 x_q=x_q,
                 x_scale=x_scale,
-                qdata=qdata,
-                block_scales=trellis.block_scales,
-                row_scale=scale,
-                row_offsets=trellis.row_offsets,
-                slot_offsets=trellis.slot_offsets,
+                weight=trellis,
                 buckets=buckets,
                 output=output,
-                block_size=trellis.block_size,
                 accumulator_seed=accumulator_seed,
                 top_k=top_k,
                 gather_free=gather_free,
@@ -393,14 +390,21 @@ def _run_prefill_int8_proj(  # noqa: PLR0913 - executes one INT8/Trellis prefill
         slot_end = min(slot_start + max_chunk_slots, ctx.num_slots)
         window_slots = slot_end - slot_start
         window_counts = buckets.slot_counts[slot_start:slot_end]
-        window_slot_offsets = trellis.slot_offsets[slot_start:slot_end]
-        window_offsets = trellis.row_offsets[slot_start:slot_end]
+        if trellis.row_offsets is None:
+            window_qdata = qdata[slot_start:slot_end]
+            window_slot_offsets = None
+            window_offsets = None
+        else:
+            assert trellis.slot_offsets is not None
+            window_qdata = qdata
+            window_slot_offsets = trellis.slot_offsets[slot_start:slot_end]
+            window_offsets = trellis.row_offsets[slot_start:slot_end]
         for n_start in range(0, out_features, n_chunk):
             n_end = min(n_start + n_chunk, out_features)
             n_rows = n_end - n_start
             q_view = scratch[:window_slots, :n_rows]
             decode_slots_int8_out(
-                qdata,
+                window_qdata,
                 block_scales_u8[slot_start:slot_end, n_start:n_end],
                 q_view,
                 block_size=trellis.block_size,
@@ -438,12 +442,24 @@ def _is_trellis_qdata_u32_aligned(
     min_bytes: int = 4,
     align_bytes: int = 4,
 ) -> bool:
-    numel = qdata.numel()
+    if qdata.ndim == 1:
+        if not qdata.is_contiguous():
+            return False
+        span_bytes = qdata.numel()
+    elif qdata.ndim == 3:
+        if not is_slot_contiguous(qdata):
+            return False
+        if qdata.shape[0] > 1 and qdata.stride(0) % align_bytes != 0:
+            return False
+        span_bytes = uniform_3d_span_bytes(
+            qdata.shape[0], qdata.shape[1], qdata.shape[2], qdata.stride(0)
+        )
+    else:
+        return False
     return (
-        qdata.is_contiguous()
-        and qdata.data_ptr() % align_bytes == 0
-        and numel >= min_bytes
-        and numel % align_bytes == 0
+        span_bytes >= min_bytes
+        and span_bytes % align_bytes == 0
+        and (qdata.is_meta or qdata.data_ptr() % align_bytes == 0)
     )
 
 
@@ -950,17 +966,10 @@ def _build_trellis_decode_callbacks(
     ) -> None:
         proj = w.trellis_proj(is_down=per_expert_input)
         assert proj is not None
-        row_scale = w.down_scale if per_expert_input else w.gate_up_scale
-        assert row_scale is not None
         operands = TrellisProjLaunchOperands(
             x_q=x_q,
             x_scale=x_s,
-            qdata=w.down_qdata if per_expert_input else w.gate_up_qdata,
-            block_scales=proj.block_scales,
-            row_scale=row_scale,
-            row_offsets=proj.row_offsets,
-            slot_offsets=proj.slot_offsets,
-            block_size=proj.block_size,
+            weight=proj,
             routing=routing,
             output=output,
             out_features=ctx.hidden_size if per_expert_input else ctx.gate_up_out,
@@ -989,17 +998,11 @@ def _build_trellis_decode_callbacks(
         assert fused_up_fn is not None
         proj = w.trellis_proj(is_down=False)
         assert proj is not None
-        assert w.gate_up_scale is not None
         fused_up_fn(
             TrellisUpSwigluOperands(
                 x_q=x_q,
                 x_scale=x_s,
-                qdata=w.gate_up_qdata,
-                block_scales=proj.block_scales,
-                row_scale=w.gate_up_scale,
-                row_offsets=proj.row_offsets,
-                slot_offsets=proj.slot_offsets,
-                block_size=proj.block_size,
+                weight=proj,
                 routing=routing,
                 output=output,
                 inter_size=ctx.intermediate_size,
@@ -1023,17 +1026,11 @@ def _build_trellis_decode_callbacks(
         assert fused_down_fn is not None
         proj = w.trellis_proj(is_down=True)
         assert proj is not None
-        assert w.down_scale is not None
         fused_down_fn(
             TrellisDownFusedOperands(
                 x_q=act_q,
                 x_scale=act_s,
-                qdata=w.down_qdata,
-                block_scales=proj.block_scales,
-                row_scale=w.down_scale,
-                row_offsets=proj.row_offsets,
-                slot_offsets=proj.slot_offsets,
-                block_size=proj.block_size,
+                weight=proj,
                 routing=routing,
                 topk_weights_flat=topk_weights_flat,
                 output=out_slice,
@@ -1089,7 +1086,9 @@ def _dispatch_trellis_moe(
             down_aligned=_is_trellis_qdata_u32_aligned(
                 w.down_qdata, min_bytes=down_min_bytes, align_bytes=down_align
             ),
-            up_qdata_align8=(w.gate_up_qdata.data_ptr() % 8 == 0 and w.gate_up_qdata.numel() >= 8),
+            up_qdata_align8=_is_trellis_qdata_u32_aligned(
+                w.gate_up_qdata, min_bytes=8, align_bytes=8
+            ),
         )
     )
     if plan.kind == "w8a8_decode":

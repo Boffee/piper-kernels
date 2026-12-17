@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 import torch
 from _accelerators import trellis_encoder_available
-from _trellis_fixtures import make_trellis_2d, make_trellis_3d
+from _trellis_fixtures import make_trellis_2d, make_trellis_3d, uniform_to_variable
 from torch import nn
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.nn import functional as F  # noqa: N812
@@ -1725,34 +1725,20 @@ def _make_uniform_trellis_2d(
     with_act_scale: bool = False,
     seed: int = 101,
 ) -> tuple[ConvRotTrellisTensor, ConvRotTrellisTensor]:
-    gen = torch.Generator().manual_seed(seed)
-    row_bytes = blocks_per_row * bytes_per_block
-    bs_2d = torch.randint(0, 256, (rows, row_bytes), dtype=torch.uint8, generator=gen).to(device)
-    bscales = torch.randint(1, 64, (rows, blocks_per_row), dtype=torch.uint8, generator=gen).to(
-        device
-    )
-    scale = (torch.rand((rows, 1), dtype=torch.float32, generator=gen) * 0.05 + 0.01).to(device)
     act_scale = torch.tensor(0.25, dtype=torch.float32, device=device) if with_act_scale else None
-    meta = {"block_size": block_size, "group_size": group_size, "dtype": dtype}
-    uniform_tensors: dict[str, torch.Tensor] = {
-        "bitstreams": bs_2d,
-        "block_scales": bscales,
-        "scale": scale,
-    }
-    if act_scale is not None:
-        uniform_tensors["act_per_tensor_scale"] = act_scale
-    uniform = ConvRotTrellisTensor.from_storage(uniform_tensors, meta)
-    row_offsets = torch.arange(rows + 1, dtype=torch.int32, device=device) * bytes_per_block
-    var_tensors: dict[str, torch.Tensor] = {
-        "bitstreams": bs_2d.reshape(-1),
-        "block_scales": bscales,
-        "scale": scale,
-        "row_offsets": row_offsets,
-    }
-    if act_scale is not None:
-        var_tensors["act_per_tensor_scale"] = act_scale
-    variable = ConvRotTrellisTensor.from_storage(var_tensors, meta)
-    return uniform, variable
+    uniform = make_trellis_2d(
+        rows,
+        blocks_per_row * block_size,
+        block_size=block_size,
+        group_size=group_size,
+        dtype=dtype,
+        device=device,
+        bytes_per_block=bytes_per_block if blocks_per_row > 0 else None,
+        uniform_2d=True,
+        act_per_tensor_scale=act_scale,
+        seed=seed,
+    )
+    return uniform, uniform_to_variable(uniform)
 
 
 def _pack_uniform_trellis_3d_slab(
@@ -1821,7 +1807,7 @@ def test_trellis_uniform_2d_storage_round_trip_and_slicing_cpu(
     assert set(tensors) == {"bitstreams", "block_scales", "scale", "act_per_tensor_scale"}
     assert tensors["bitstreams"].shape == (16, 2 * bytes_per_block)
     assert meta == {"block_size": block_size, "group_size": 64, "dtype": torch.bfloat16}
-    assert torch.equal(uniform.row_offsets, torch.arange(17, dtype=torch.int32) * bytes_per_block)
+    assert uniform.row_offsets is None
     assert "row_offsets" not in _assert_zero_copy_storage_round_trip(uniform).as_storage()[0]
     torch.testing.assert_close(uniform.dequantize(), variable.dequantize(), rtol=0, atol=0)
 
@@ -1848,7 +1834,6 @@ def test_trellis_uniform_2d_storage_round_trip_and_slicing_cpu(
 
     # O(1) validate_cpu_slots accepts empty dict (zero disk/CPU read).
     uniform.validate_cpu_slots({})
-    uniform.validate_cpu_slots({"row_offsets": uniform.row_offsets})
 
     # Zero-CPU-I/O row_slice_plan and col_slice_plan preserve uniform storage.
     row_plan = uniform.row_slice_plan(3, 11)
@@ -1964,7 +1949,9 @@ def test_trellis_uniform_cat_copy_and_empty_shapes_cpu() -> None:
         {"block_size": 64, "group_size": 64, "dtype": torch.bfloat16},
     )
     assert var_same_bytes.shape == dst.shape
-    assert var_same_bytes.bitstreams.shape == dst.bitstreams.shape
+    assert var_same_bytes.bitstreams.numel() == dst.bitstreams.numel()
+    assert var_same_bytes.bitstreams.ndim == 1
+    assert dst.bitstreams.ndim == 2
     with pytest.raises(ValueError, match="storage tensors do not match"):
         dst.copy_(var_same_bytes)
     with pytest.raises(ValueError, match="storage tensors do not match"):
@@ -2139,7 +2126,9 @@ def test_trellis_uniform_rejects_invalid_inputs() -> None:
         )
     # 2-D bitstreams WITH row_offsets is rejected (variable-row requires 1-D bitstreams).
     with pytest.raises(ValueError, match="1-D uint8"):
-        ConvRotTrellisTensor.from_storage({**u_tensors, "row_offsets": uniform.row_offsets}, u_meta)
+        ConvRotTrellisTensor.from_storage(
+            {**u_tensors, "row_offsets": variable.row_offsets}, u_meta
+        )
     # Non-divisible row_bytes rejected.
     with pytest.raises(ValueError, match="divisible by blocks_per_row"):
         ConvRotTrellisTensor.from_storage(
@@ -2287,28 +2276,12 @@ def test_trellis_uniform_gpu_3d_slab_moe_and_compile() -> None:
     gu_u = ConvRotTrellisTensor.from_storage(gu_views, meta)
     dn_u = ConvRotTrellisTensor.from_storage(dn_views, meta)
 
-    gu_ref = ConvRotTrellisTensor.from_storage(
-        {
-            "bitstreams": gu_bs.reshape(-1),
-            "block_scales": gu_bscales,
-            "scale": gu_scale,
-            "row_offsets": gu_u.row_offsets.clone(),
-            "slot_offsets": torch.arange(num_slots, dtype=torch.int64, device="cuda")
-            * (2 * inter * bpb),
-        },
-        meta,
-    )
-    dn_ref = ConvRotTrellisTensor.from_storage(
-        {
-            "bitstreams": dn_bs.reshape(-1),
-            "block_scales": dn_bscales,
-            "scale": dn_scale,
-            "row_offsets": dn_u.row_offsets.clone(),
-            "slot_offsets": torch.arange(num_slots, dtype=torch.int64, device="cuda")
-            * (hidden * bpb),
-        },
-        meta,
-    )
+    assert gu_u.row_offsets is None
+    assert gu_u.slot_offsets is None
+    assert dn_u.row_offsets is None
+    assert dn_u.slot_offsets is None
+    gu_ref = uniform_to_variable(gu_u)
+    dn_ref = uniform_to_variable(dn_u)
 
     h = torch.randn(2, hidden, device="cuda", dtype=torch.bfloat16) * 0.1
     topk_ids = torch.tensor([[0, 2], [1, 3]], device="cuda", dtype=torch.int64)
@@ -2750,10 +2723,15 @@ def test_align_storage_layout_trellis_promotion_and_rejections() -> None:
     with torch.inference_mode():
         promoted_2d = u_2d.align_storage_layout(v_3d.to("meta"))
     assert promoted_2d is not u_2d
-    assert promoted_2d.bitstreams is u_2d.bitstreams
+    assert promoted_2d.bitstreams.ndim == 1
+    assert promoted_2d.bitstreams.data_ptr() == u_2d.bitstreams.data_ptr()
+    assert (
+        promoted_2d.bitstreams.untyped_storage().data_ptr()
+        == u_2d.bitstreams.untyped_storage().data_ptr()
+    )
     assert promoted_2d.block_scales is u_2d.block_scales
     assert promoted_2d.scale is u_2d.scale
-    assert promoted_2d.row_offsets is u_2d.row_offsets
+    assert promoted_2d.row_offsets is not None
     promoted_storage, promoted_meta = promoted_2d.as_storage()
     assert set(promoted_storage) == {"bitstreams", "block_scales", "scale", "row_offsets"}
     assert promoted_storage["bitstreams"].ndim == 1
@@ -2769,8 +2747,13 @@ def test_align_storage_layout_trellis_promotion_and_rejections() -> None:
     # 3-D uniform -> 3-D variable-row zero-copy promotion.
     promoted_3d = u_3d.align_storage_layout(v_3d.to("meta"))
     assert promoted_3d is not u_3d
-    assert promoted_3d.bitstreams is u_3d.bitstreams
-    assert promoted_3d.slot_offsets is u_3d.slot_offsets
+    assert promoted_3d.bitstreams.ndim == 1
+    assert promoted_3d.bitstreams.data_ptr() == u_3d.bitstreams.data_ptr()
+    assert (
+        promoted_3d.bitstreams.untyped_storage().data_ptr()
+        == u_3d.bitstreams.untyped_storage().data_ptr()
+    )
+    assert promoted_3d.row_offsets is not None
     assert promoted_3d.slot_offsets is not None
     assert set(promoted_3d.as_storage()[0]) == {
         "bitstreams",
