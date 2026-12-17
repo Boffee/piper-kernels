@@ -42,8 +42,8 @@
         "arch": "sm120",
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
-        "git": "b8ce98a8",
-        "src_hash": "b13c82284632",
+        "git": "d4191ee5",
+        "src_hash": "a2adeaa8642b",
         "zero_spill": true
       },
       "prep": {
@@ -66,8 +66,8 @@
     },
     "attention": {
       "rules": [
-        {"d": 64, "cfg": {"max_registers": 168}},
-        {"d": 128, "cfg": {"paired_k128": true}},
+        {"d": 64, "cfg": {}},
+        {"d": 128, "cfg": {"paired_k128": true, "max_registers": 248}},
         {"d": 256, "cfg": {}}
       ]
     },
