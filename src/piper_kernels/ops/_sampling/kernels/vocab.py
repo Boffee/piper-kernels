@@ -10,21 +10,24 @@ from __future__ import annotations
 import triton
 import triton.language as tl
 
-from piper_kernels._triton.primitives import f32_to_sortable_u32, splitk_tile_bounds
+from piper_kernels._triton.primitives import pack_f32_topk_key, splitk_tile_bounds
 
 from ._primitives import (
     _filter_top64_distribution,
+    _load_compacted_top64,
     _load_ctrl_f32,
     _load_ctrl_i64,
     _load_draft_id_i32,
     _load_penalized_scaled_tile,
-    _pack_topk_keys,
+    _merge_chunk_histograms,
     _philox_uniform_lanes,
+    _reduce_chunk_max_and_argmax,
     _resolve_seq_len,
     _resolve_step_context,
     _sample_top64_ascending,
     _select_compact_tau_and_brackets,
-    _unpack_topk_keys,
+    _shift_update_chunk_hist,
+    _snap_hist_anchor,
 )
 
 
@@ -136,8 +139,6 @@ def sampling_vocab_stage1_stats_kernel(
     anchor = tl.cast(-float("inf"), tl.float32)
     h = tl.zeros([hist_bins], dtype=tl.int32)
     offs_h = tl.arange(0, hist_bins)
-    last_bin: tl.constexpr = hist_bins - 1
-    inv_scale: tl.constexpr = 1.0 / bin_scale
 
     for tile_idx in range(t_start, t_end):
         z, offs, valid = _load_penalized_scaled_tile(
@@ -162,11 +163,7 @@ def sampling_vocab_stage1_stats_kernel(
         if tile_max > -float("inf"):
             if tile_max >= chunk_max:
                 tile_arg = tl.min(tl.where(valid & (z == tile_max), offs, vocab_size))
-                tile_u = f32_to_sortable_u32(tile_max).to(tl.uint64)
-                tile_inv_idx = (tl.cast(0xFFFFFFFF, tl.uint32) - tile_arg.to(tl.uint32)).to(
-                    tl.uint64
-                )
-                best_key = tl.maximum(best_key, (tile_u << 32) | tile_inv_idx)
+                best_key = tl.maximum(best_key, pack_f32_topk_key(tile_max, tile_arg))
             if need_sum_exp:
                 new_max = tl.maximum(chunk_max, tile_max)
                 prev_scale = tl.where(chunk_max > -float("inf"), tl.exp(chunk_max - new_max), 0.0)
@@ -177,33 +174,15 @@ def sampling_vocab_stage1_stats_kernel(
                 chunk_max = tl.maximum(chunk_max, tile_max)
 
             if need_hist:
-                if tile_max > anchor:
-                    # Snap up to 1e6 (4e6 < 2^23 is exact in FP32) while _select_compact_tau
-                    # gates at 1e5, so every chunk within 900k nats of g_max stays on-lattice.
-                    new_anchor = tl.where(
-                        tl.abs(tile_max) <= 1e6,
-                        tl.ceil(tile_max * bin_scale) * inv_scale,
-                        tile_max,
-                    )
-                    if anchor > -float("inf"):
-                        shift_f = tl.floor((new_anchor - anchor) * bin_scale + 0.5)
-                        shift = tl.minimum(tl.maximum(shift_f, 0.0), float(last_bin)).to(tl.int32)
-                        if shift > 0:
-                            prev_total = tl.sum(h, axis=0)
-                            src_idx = tl.maximum(offs_h - shift, 0)
-                            shifted = tl.where(
-                                (offs_h >= shift) & (offs_h < last_bin),
-                                tl.gather(h, src_idx, axis=0),
-                                0,
-                            )
-                            kept = tl.sum(shifted, axis=0)
-                            h = tl.where(offs_h == last_bin, prev_total - kept, shifted)
-                    anchor = new_anchor
-                fin = valid & (z > -float("inf"))
-                bin_f = (anchor - z) * bin_scale
-                b_bin = tl.minimum(tl.maximum(bin_f, 0.0), float(last_bin)).to(tl.int32)
-                h += tl.histogram(
-                    tl.reshape(b_bin, [block_v]), hist_bins, mask=tl.reshape(fin, [block_v])
+                h, anchor = _shift_update_chunk_hist(
+                    h,
+                    anchor,
+                    tile_max,
+                    z,
+                    valid,
+                    block_v=block_v,
+                    hist_bins=hist_bins,
+                    bin_scale=bin_scale,
                 )
 
     out_slot = step_flat.to(tl.int64) * num_chunks + chunk_id.to(tl.int64)
@@ -280,27 +259,17 @@ def sampling_vocab_stage1_reduce_kernel(
         seq_len = tl.cast(0, tl.int32)
 
     row_c_base = s_i64 * num_chunks
-    offs_c = tl.arange(0, max_chunks)
-    c_valid = offs_c < num_chunks
-    cm = tl.load(chunk_max_ptr + row_c_base + offs_c, mask=c_valid, other=-float("inf"))
-    ck = tl.load(chunk_arg_ptr + row_c_base + offs_c, mask=c_valid, other=0).to(
-        tl.uint64, bitcast=True
+    cm, c_valid, g_max, top1_id = _reduce_chunk_max_and_argmax(
+        chunk_max_ptr, chunk_arg_ptr, row_c_base, num_chunks, max_chunks=max_chunks
     )
-    g_max = tl.max(cm, axis=0)
-    best_key = tl.max(ck, axis=0)
     if need_sum_exp:
+        offs_c = tl.arange(0, max_chunks)
         cs = tl.load(chunk_sum_ptr + row_c_base + offs_c, mask=c_valid, other=0.0)
         g_sum = tl.sum(
             tl.where(c_valid & (cm > -float("inf")), cs * tl.exp(cm - g_max), 0.0), axis=0
         )
     else:
         g_sum = tl.cast(0.0, tl.float32)
-
-    top1_id = (
-        (tl.cast(0xFFFFFFFF, tl.uint32) - (best_key & 0xFFFFFFFF).to(tl.uint32)).to(tl.int32)
-        if best_key != tl.cast(0, tl.uint64)
-        else tl.cast(0, tl.int32)
-    )
 
     if is_verify:
         tl.store(argmax_ptr + s_i64, top1_id)
@@ -363,41 +332,17 @@ def sampling_vocab_stage1_reduce_kernel(
             return
 
         # Shift-merge per-chunk histograms onto the global 0.25-nat lattice and select tau.
-        inv_scale: tl.constexpr = 1.0 / bin_scale
-        last_bin: tl.constexpr = hist_bins - 1
-        g_anchor = tl.where(
-            tl.abs(g_max) <= 1e5,
-            tl.ceil(g_max * bin_scale) * inv_scale,
-            g_max,
+        g_anchor = _snap_hist_anchor(g_max, 1e5, bin_scale=bin_scale)
+        h_total = _merge_chunk_histograms(
+            chunk_anchor_ptr,
+            chunk_hist_ptr,
+            row_c_base,
+            g_anchor,
+            num_chunks,
+            hist_bins=hist_bins,
+            bin_scale=bin_scale,
+            chunk_tile=chunk_tile,
         )
-        offs_h = tl.arange(0, hist_bins)
-        h_total = tl.zeros([hist_bins], dtype=tl.int32)
-
-        for c0 in range(0, num_chunks, chunk_tile):
-            ct = c0 + tl.arange(0, chunk_tile)
-            ct_valid = ct < num_chunks
-            ca = tl.load(chunk_anchor_ptr + row_c_base + ct, mask=ct_valid, other=-float("inf"))
-            ca_fin = ct_valid & (ca > -float("inf"))
-            shift_f = tl.floor((g_anchor - ca) * bin_scale + 0.5)
-            shift = tl.minimum(tl.maximum(shift_f, 0.0), float(last_bin)).to(tl.int32)
-
-            h_blk = tl.load(
-                chunk_hist_ptr + (row_c_base + ct[:, None]) * hist_bins + offs_h[None, :],
-                mask=ca_fin[:, None],
-                other=0,
-            )
-            blk_total = tl.sum(h_blk, axis=1)
-            src_idx = tl.maximum(offs_h[None, :] - shift[:, None], 0)
-            shifted = tl.where(
-                (offs_h[None, :] >= shift[:, None]) & (offs_h[None, :] < last_bin),
-                tl.gather(h_blk, src_idx, axis=1),
-                0,
-            )
-            kept = tl.sum(shifted, axis=1)
-            h_blk_shifted = tl.where(
-                offs_h[None, :] == last_bin, blk_total[:, None] - kept[:, None], shifted
-            )
-            h_total += tl.sum(h_blk_shifted, axis=0)
 
         tau, fb_lo_u, fb_hi_u = _select_compact_tau_and_brackets(
             h_total,
@@ -550,7 +495,7 @@ def sampling_vocab_stage3_compact_kernel(
                 mask=hit,
             )
             ok = hit & (pos < compact_cap)
-            keys = _pack_topk_keys(z, offs, hit)
+            keys = pack_f32_topk_key(z, offs, hit)
             tl.store(cand_row_ptr + pos.to(tl.int64), keys.to(tl.int64, bitcast=True), mask=ok)
 
 
@@ -613,14 +558,10 @@ def sampling_vocab_stage4_top64_kernel(
         b_i64 = s_i64
         seq_len = tl.cast(0, tl.int32)
 
-    offs_c = tl.arange(0, compact_cap)
-    cand_keys = tl.load(
-        cand_keys_ptr + s_i64 * compact_cap + offs_c,
-        mask=offs_c < actual_cnt,
-        other=0,
-    ).to(tl.uint64, bitcast=True)
-    top_keys = tl.topk(cand_keys, fast_k, descending=True)
-    vals, ids, finite_k = _unpack_topk_keys(top_keys)
+    vals, ids = _load_compacted_top64(
+        cand_keys_ptr, s_i64, actual_cnt, fast_k=fast_k, compact_cap=compact_cap
+    )
+    finite_k = vals > -float("inf")
 
     g_max = tl.load(gmax_ptr + s_i64)
     g_sum = tl.load(gsum_ptr + s_i64)

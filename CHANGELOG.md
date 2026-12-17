@@ -5,6 +5,14 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ## [Unreleased]
 
+### Added
+
+- `piper_kernels.ops`: added `vocab_topk(logits, k)` (`piper_kernels::vocab_topk`) for fast,
+  deterministic lowest-ID tie-breaking top-k selection (`1 <= k <= min(vocab_size, 64)`) over
+  large vocabularies (1-pass argmax for `k == 1`, 2-pass histogram-pruned fast path + exact radix
+  fallback for `2 <= k <= 64`), and added lossless Block Verification (`block_verification=True`,
+  Sun et al. NeurIPS 2024 Algorithm 2) to `speculative_verify`.
+
 ## [0.10.0rc11] - 2026-12-16
 
 Eleventh release candidate for `0.10.0` adding dense `piper_attention` v2 with first-class

@@ -27,7 +27,7 @@ from .contracts import (
     SamplingInputs,
     SamplingPlan,
 )
-from .validation import ValidatedSamplingControls
+from .validation import SamplingControls
 
 
 def _require_sampling_target(device: torch.device, *, operator: str) -> AcceleratorTarget:
@@ -68,54 +68,15 @@ def _ensure_last_contiguous(tensor: torch.Tensor) -> torch.Tensor:
     return tensor if tensor.stride(-1) == 1 else tensor.contiguous()
 
 
-@dataclass(frozen=True, slots=True)
-class PreparedControls:
-    """Flattened contiguous control tensors + packed 9-bit ``ctrl_row_mask``."""
-
-    temp_t: torch.Tensor | None
-    topk_t: torch.Tensor | None
-    topp_t: torch.Tensor | None
-    minp_t: torch.Tensor | None
-    pres_t: torch.Tensor | None
-    freq_t: torch.Tensor | None
-    rep_t: torch.Tensor | None
-    seed_t: torch.Tensor | None
-    pos_t: torch.Tensor | None
-    ctrl_row_mask: int
-    need_stochastic: bool
-
-
-def prepare_controls(controls: ValidatedSamplingControls) -> PreparedControls:
-    """Normalize optional GPU control tensors once for all stages in a call."""
-    raw = (
-        controls.temperature_tensor,
-        controls.top_k_tensor,
-        controls.top_p_tensor,
-        controls.min_p_tensor,
-        controls.presence_penalty_tensor,
-        controls.frequency_penalty_tensor,
-        controls.repetition_penalty_tensor,
-        controls.seed_tensor,
-        controls.pos_tensor,
-    )
-    meta = [_control_meta(t) for t in raw]
+def prepare_controls(
+    controls: SamplingControls,
+) -> tuple[tuple[torch.Tensor | None, ...], int]:
+    """Flatten optional GPU control tensors and pack the 9-bit ``ctrl_row_mask``."""
+    meta = [_control_meta(t) for t in controls.tensors]
     ctrl_row_mask = 0
     for bit, (_, per_row) in enumerate(meta):
         ctrl_row_mask |= per_row << bit
-    need_stochastic = not (controls.temperature_tensor is None and controls.temperature <= 0.0)
-    return PreparedControls(
-        temp_t=meta[0][0],
-        topk_t=meta[1][0],
-        topp_t=meta[2][0],
-        minp_t=meta[3][0],
-        pres_t=meta[4][0],
-        freq_t=meta[5][0],
-        rep_t=meta[6][0],
-        seed_t=meta[7][0],
-        pos_t=meta[8][0],
-        ctrl_row_mask=ctrl_row_mask,
-        need_stochastic=need_stochastic,
-    )
+    return tuple(t for t, _ in meta), ctrl_row_mask
 
 
 def prepare_penalty_state(
@@ -151,13 +112,13 @@ class _VocabStepInputs:
     batch_size: int
     vocab_size: int
     stride_tl_b: int
-    bitmask: torch.Tensor | None
-    stride_bm_b: int
-    state_t: torch.Tensor | None
-    state_mode: int
-    stride_state_row: int
-    idx_t: torch.Tensor | None
-    has_idx: bool
+    bitmask: torch.Tensor | None = None
+    stride_bm_b: int = 0
+    state_t: torch.Tensor | None = None
+    state_mode: int = 0
+    stride_state_row: int = 0
+    idx_t: torch.Tensor | None = None
+    has_idx: bool = False
     num_draft: int = 0
     stride_tl_k: int = 0
     draft_tokens: torch.Tensor | None = None
@@ -188,9 +149,11 @@ class VocabPipelineResult:
 
 def _build_step_kwargs(
     step: _VocabStepInputs,
-    controls: ValidatedSamplingControls,
-    ctrl: PreparedControls,
+    controls: SamplingControls,
+    ctrl_tensors: tuple[torch.Tensor | None, ...],
+    ctrl_row_mask: int,
 ) -> dict[str, object]:
+    temp_t, _topk_t, _topp_t, _minp_t, pres_t, freq_t, rep_t, _seed_t, _pos_t = ctrl_tensors
     return {
         "logits_ptr": step.logits,
         "draft_tokens_ptr": step.draft_tokens,
@@ -198,10 +161,10 @@ def _build_step_kwargs(
         "bitmask_ptr": step.bitmask,
         "state_ptr": step.state_t,
         "state_indices_ptr": step.idx_t,
-        "temp_ptr": ctrl.temp_t,
-        "pres_ptr": ctrl.pres_t,
-        "freq_ptr": ctrl.freq_t,
-        "rep_ptr": ctrl.rep_t,
+        "temp_ptr": temp_t,
+        "pres_ptr": pres_t,
+        "freq_ptr": freq_t,
+        "rep_ptr": rep_t,
         "vocab_size": step.vocab_size,
         "stride_tl_b": step.stride_tl_b,
         "stride_tl_k": step.stride_tl_k,
@@ -209,7 +172,7 @@ def _build_step_kwargs(
         "stride_bm_b": step.stride_bm_b,
         "stride_bm_k": step.stride_bm_k,
         "stride_state_row": step.stride_state_row,
-        "ctrl_row_mask": ctrl.ctrl_row_mask,
+        "ctrl_row_mask": ctrl_row_mask,
         "temp_default": controls.temperature,
         "pres_default": controls.presence_penalty,
         "freq_default": controls.frequency_penalty,
@@ -223,16 +186,18 @@ def _build_step_kwargs(
 
 def run_vocab_pipeline(
     step: _VocabStepInputs,
-    controls: ValidatedSamplingControls,
-    ctrl: PreparedControls,
+    controls: SamplingControls,
+    ctrl_tensors: tuple[torch.Tensor | None, ...],
+    ctrl_row_mask: int,
     *,
     plan: SamplingPlan,
 ) -> VocabPipelineResult:
     """Allocate shared scratch buffers and launch the 2-pass vocab pipeline."""
     device = step.logits.device
     rows = step.total_rows
-    need_stoch = ctrl.need_stochastic
+    need_stoch = controls.need_stochastic
     need_sum_exp = need_stoch or not step.is_verify
+    temp_t, topk_t, topp_t, minp_t, _pres_t, _freq_t, _rep_t, seed_t, pos_t = ctrl_tensors
 
     chunk_max = torch.empty((rows, plan.num_chunks), device=device, dtype=torch.float32)
     chunk_sum = (
@@ -281,7 +246,7 @@ def run_vocab_pipeline(
         gmax_buf = gsum_buf = cnt_buf = tau_buf = fb_bounds_buf = None
         cand_keys = resolved_buf = top_ids = top_probs = p_draft = None
 
-    step_kwargs = _build_step_kwargs(step, controls, ctrl)
+    step_kwargs = _build_step_kwargs(step, controls, ctrl_tensors, ctrl_row_mask)
     has_valid_len = step.valid_len is not None
 
     with device_context(device):
@@ -312,10 +277,10 @@ def run_vocab_pipeline(
             chunk_hist,
             step.draft_tokens,
             step.valid_len,
-            ctrl.temp_t,
-            ctrl.topk_t,
-            ctrl.topp_t,
-            ctrl.minp_t,
+            temp_t,
+            topk_t,
+            topp_t,
+            minp_t,
             out_ids,
             out_probs,
             argmax_buf,
@@ -330,7 +295,7 @@ def run_vocab_pipeline(
             step.vocab_size,
             plan.num_chunks,
             step.stride_dt_b,
-            ctrl.ctrl_row_mask,
+            ctrl_row_mask,
             controls.temperature,
             controls.top_k,
             controls.top_p,
@@ -367,11 +332,11 @@ def run_vocab_pipeline(
                 tau_buf,
                 step.draft_tokens,
                 step.valid_len,
-                ctrl.topk_t,
-                ctrl.topp_t,
-                ctrl.minp_t,
-                ctrl.seed_t,
-                ctrl.pos_t,
+                topk_t,
+                topp_t,
+                minp_t,
+                seed_t,
+                pos_t,
                 gmax_buf,
                 gsum_buf,
                 out_ids,
@@ -383,7 +348,7 @@ def run_vocab_pipeline(
                 step.num_draft,
                 step.vocab_size,
                 step.stride_dt_b,
-                ctrl.ctrl_row_mask,
+                ctrl_row_mask,
                 controls.top_k,
                 controls.top_p,
                 controls.min_p,
@@ -414,7 +379,7 @@ def run_vocab_pipeline(
 
 def launch_top_k_top_p_sample(
     logits: torch.Tensor,
-    controls: ValidatedSamplingControls,
+    controls: SamplingControls,
     *,
     seen_mask: torch.Tensor | None,
     token_counts: torch.Tensor | None,
@@ -444,7 +409,8 @@ def launch_top_k_top_p_sample(
     state_t, state_mode, stride_state_row, idx_t, has_idx = prepare_penalty_state(
         seen_mask, token_counts, state_indices
     )
-    ctrl = prepare_controls(controls)
+    ctrl_tensors, ctrl_row_mask = prepare_controls(controls)
+    _temp_t, topk_t, topp_t, minp_t, _pres_t, _freq_t, _rep_t, seed_t, pos_t = ctrl_tensors
     plan = select_sampling_plan(
         target,
         SamplingInputs(num_rows=num_rows, vocab_size=vocab_size),
@@ -465,17 +431,17 @@ def launch_top_k_top_p_sample(
         idx_t=idx_t,
         has_idx=has_idx,
     )
-    pipe = run_vocab_pipeline(step, controls, ctrl, plan=plan)
+    pipe = run_vocab_pipeline(step, controls, ctrl_tensors, ctrl_row_mask, plan=plan)
     assert pipe.out_ids is not None
     assert pipe.out_probs is not None
-    if ctrl.need_stochastic:
+    if controls.need_stochastic:
         with device_context(device):
             kernels.sampling_stage5_fallback_kernel[(num_rows,)](
-                topk_ptr=ctrl.topk_t,
-                topp_ptr=ctrl.topp_t,
-                minp_ptr=ctrl.minp_t,
-                seed_ptr=ctrl.seed_t,
-                pos_ptr=ctrl.pos_t,
+                topk_ptr=topk_t,
+                topp_ptr=topp_t,
+                minp_ptr=minp_t,
+                seed_ptr=seed_t,
+                pos_ptr=pos_t,
                 gmax_ptr=pipe.gmax_buf,
                 gsum_ptr=pipe.gsum_buf,
                 fb_bounds_ptr=pipe.fb_bounds_buf,
@@ -497,11 +463,138 @@ def launch_top_k_top_p_sample(
     return pipe.out_ids.reshape(leading), pipe.out_probs.reshape(leading)
 
 
+def launch_vocab_topk(
+    logits: torch.Tensor,
+    k: int,
+    *,
+    backend: SamplingBackend | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Launch 1-pass argmax (``k == 1``) or 2-pass histogram-pruned fast path (``2 <= k <= 64``)."""
+    device = logits.device
+    target = _require_sampling_target(device, operator="vocab_topk")
+    leading = tuple(logits.shape[:-1])
+    vocab_size = logits.shape[-1]
+    out_vals = torch.empty((*leading, k), device=device, dtype=logits.dtype)
+    out_ids = torch.empty((*leading, k), device=device, dtype=torch.int64)
+    flat_logits = _ensure_last_contiguous(logits.reshape(-1, vocab_size))
+    num_rows = flat_logits.shape[0]
+    if num_rows == 0:
+        return out_vals, out_ids
+
+    flat_vals = out_vals.reshape(num_rows, k)
+    flat_ids = out_ids.reshape(num_rows, k)
+    stride_logits_row = flat_logits.stride(0)
+    plan = select_sampling_plan(
+        target,
+        SamplingInputs(num_rows=num_rows, vocab_size=vocab_size),
+        sm_count=device_sm_count(device),
+        backend=backend,
+    )
+
+    chunk_max = torch.empty((num_rows, plan.num_chunks), device=device, dtype=torch.float32)
+    chunk_arg = torch.empty((num_rows, plan.num_chunks), device=device, dtype=torch.int64)
+    is_k1 = k == 1
+    if is_k1:
+        chunk_anchor = chunk_hist = None
+        cnt_buf = tau_buf = fb_bounds_buf = cand_keys = resolved_buf = None
+    else:
+        chunk_anchor = torch.empty((num_rows, plan.num_chunks), device=device, dtype=torch.float32)
+        chunk_hist = torch.empty(
+            (num_rows, plan.num_chunks, HIST_BINS), device=device, dtype=torch.int32
+        )
+        cnt_buf = torch.empty((num_rows,), device=device, dtype=torch.int32)
+        tau_buf = torch.empty((num_rows,), device=device, dtype=torch.float32)
+        fb_bounds_buf = torch.empty((num_rows, 2), device=device, dtype=torch.int64)
+        cand_keys = torch.empty((num_rows, COMPACT_CAP), device=device, dtype=torch.int64)
+        resolved_buf = torch.empty((num_rows,), device=device, dtype=torch.int32)
+
+    with device_context(device):
+        kernels.sampling_topk_stage1_stats_kernel[(num_rows, plan.num_chunks)](
+            flat_logits,
+            chunk_max,
+            chunk_arg,
+            chunk_anchor,
+            chunk_hist,
+            vocab_size,
+            plan.num_chunks,
+            stride_logits_row,
+            need_hist=not is_k1,
+            block_v=plan.block_v,
+            hist_bins=HIST_BINS,
+            bin_scale=HIST_BIN_SCALE,
+            num_warps=plan.stage1_warps,
+        )
+        kernels.sampling_topk_stage1_reduce_kernel[(num_rows,)](
+            chunk_max,
+            chunk_arg,
+            chunk_anchor,
+            chunk_hist,
+            flat_vals,
+            flat_ids,
+            cnt_buf,
+            tau_buf,
+            fb_bounds_buf,
+            resolved_buf,
+            k,
+            plan.num_chunks,
+            is_k1=is_k1,
+            fast_k=FAST_TOP_K,
+            compact_cap=COMPACT_CAP,
+            hist_bins=HIST_BINS,
+            bin_scale=HIST_BIN_SCALE,
+            max_chunks=MAX_VOCAB_CHUNKS,
+            chunk_tile=REDUCE_CHUNK_TILE,
+            num_warps=plan.reduce_warps,
+        )
+        if not is_k1:
+            kernels.sampling_topk_stage3_compact_kernel[(num_rows, plan.num_chunks)](
+                flat_logits,
+                tau_buf,
+                cnt_buf,
+                cand_keys,
+                vocab_size,
+                plan.num_chunks,
+                stride_logits_row,
+                block_v=plan.block_v,
+                compact_cap=COMPACT_CAP,
+                num_warps=plan.compact_warps,
+            )
+            kernels.sampling_topk_stage4_top64_kernel[(num_rows,)](
+                cand_keys,
+                cnt_buf,
+                tau_buf,
+                flat_vals,
+                flat_ids,
+                resolved_buf,
+                k,
+                fast_k=FAST_TOP_K,
+                compact_cap=COMPACT_CAP,
+                num_warps=plan.reduce_warps,
+            )
+            kernels.sampling_topk_stage5_fallback_kernel[(num_rows,)](
+                flat_logits,
+                fb_bounds_buf,
+                resolved_buf,
+                cand_keys,
+                flat_vals,
+                flat_ids,
+                vocab_size,
+                k,
+                stride_logits_row,
+                fast_k=FAST_TOP_K,
+                compact_cap=COMPACT_CAP,
+                block_v=plan.fallback_block_v,
+                radix_bins=RADIX_BINS,
+                num_warps=plan.fallback_warps,
+            )
+    return out_vals, out_ids
+
+
 def launch_speculative_verify(  # noqa: PLR0913 - validated verify operand surface
     target_logits: torch.Tensor,
     draft_tokens: torch.Tensor,
     draft_probs: torch.Tensor | None,
-    controls: ValidatedSamplingControls,
+    controls: SamplingControls,
     *,
     valid_len: torch.Tensor | None,
     logit_offsets: torch.Tensor | None,
@@ -509,6 +602,7 @@ def launch_speculative_verify(  # noqa: PLR0913 - validated verify operand surfa
     token_counts: torch.Tensor | None,
     state_indices: torch.Tensor | None,
     token_bitmask: torch.Tensor | None,
+    block_verification: bool = False,
     backend: SamplingBackend | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Launch shared 2-pass histogram-pruned pipeline + verify acceptance & residual sample."""
@@ -541,7 +635,8 @@ def launch_speculative_verify(  # noqa: PLR0913 - validated verify operand surfa
     state_t, state_mode, stride_state_row, idx_t, has_idx = prepare_penalty_state(
         seen_mask, token_counts, state_indices
     )
-    ctrl = prepare_controls(controls)
+    ctrl_tensors, ctrl_row_mask = prepare_controls(controls)
+    temp_t, topk_t, topp_t, minp_t, _pres_t, _freq_t, _rep_t, seed_t, pos_t = ctrl_tensors
     total_steps = batch_size * k_plus_1
     plan = select_sampling_plan(
         target,
@@ -571,18 +666,31 @@ def launch_speculative_verify(  # noqa: PLR0913 - validated verify operand surfa
         stride_bm_k=stride_bm_k,
         is_verify=True,
     )
-    pipe = run_vocab_pipeline(step, controls, ctrl, plan=plan)
+    pipe = run_vocab_pipeline(step, controls, ctrl_tensors, ctrl_row_mask, plan=plan)
 
+    need_stoch = controls.need_stochastic
+    has_block_dense = block_verification and need_stoch and dp_t is not None
+    block_dense_residual = has_block_dense and num_draft > 1
     with device_context(device):
-        if ctrl.need_stochastic:
+        if need_stoch:
             fb_i64 = torch.empty((total_steps, 3), device=device, dtype=torch.int64)
             fb_f32 = torch.empty((total_steps, 3), device=device, dtype=torch.float32)
             sample_done_buf = torch.empty((batch_size,), device=device, dtype=torch.int32)
+            fb_res_mass = (
+                torch.empty((total_steps,), device=device, dtype=torch.float32)
+                if block_dense_residual
+                else None
+            )
+            res_scale_buf = (
+                torch.empty((batch_size,), device=device, dtype=torch.float32)
+                if has_block_dense
+                else None
+            )
             kernels.sampling_verify_stage4b_fallback_kernel[(total_steps,)](
                 valid_len_ptr=vl_t,
-                topk_ptr=ctrl.topk_t,
-                topp_ptr=ctrl.topp_t,
-                minp_ptr=ctrl.minp_t,
+                topk_ptr=topk_t,
+                topp_ptr=topp_t,
+                minp_ptr=minp_t,
                 argmax_ptr=pipe.argmax_buf,
                 gmax_ptr=pipe.gmax_buf,
                 gsum_ptr=pipe.gsum_buf,
@@ -601,21 +709,46 @@ def launch_speculative_verify(  # noqa: PLR0913 - validated verify operand surfa
                 num_warps=plan.fallback_warps,
                 **pipe.step_kwargs,
             )
+            if block_dense_residual:
+                kernels.sampling_verify_stage4c_block_residual_fallback_kernel[(total_steps,)](
+                    draft_probs_ptr=dp_t,
+                    valid_len_ptr=vl_t,
+                    topp_ptr=topp_t,
+                    minp_ptr=minp_t,
+                    argmax_ptr=pipe.argmax_buf,
+                    gmax_ptr=pipe.gmax_buf,
+                    resolved_ptr=pipe.resolved_buf,
+                    p_draft_ptr=pipe.p_draft,
+                    fb_i64_ptr=fb_i64,
+                    fb_f32_ptr=fb_f32,
+                    fb_res_mass_ptr=fb_res_mass,
+                    num_draft=num_draft,
+                    stride_dp_b=stride_dp_b,
+                    stride_dp_k=stride_dp_k,
+                    topp_default=controls.top_p,
+                    minp_default=controls.min_p,
+                    has_valid_len=vl_t is not None,
+                    block_v=plan.fallback_block_v,
+                    num_warps=plan.fallback_warps,
+                    **pipe.step_kwargs,
+                )
         else:
-            fb_i64 = fb_f32 = sample_done_buf = None
+            fb_i64 = fb_f32 = sample_done_buf = fb_res_mass = res_scale_buf = None
 
         kernels.sampling_verify_stage5_accept_and_sample_kernel[(batch_size,)](
             dt_t,
             dp_t,
             vl_t,
-            ctrl.temp_t,
-            ctrl.seed_t,
-            ctrl.pos_t,
+            temp_t,
+            seed_t,
+            pos_t,
             pipe.top_ids,
             pipe.top_probs,
             pipe.argmax_buf,
             pipe.p_draft,
             pipe.resolved_buf,
+            fb_res_mass,
+            res_scale_buf,
             out_tokens,
             num_accepted,
             next_token,
@@ -625,29 +758,32 @@ def launch_speculative_verify(  # noqa: PLR0913 - validated verify operand surfa
             dt_t.stride(0),
             stride_dp_b,
             stride_dp_k,
-            ctrl.ctrl_row_mask,
+            ctrl_row_mask,
             controls.temperature,
             controls.seed,
             controls.pos,
             has_draft_probs=dp_t is not None,
+            has_fb_res_mass=block_dense_residual,
             has_valid_len=vl_t is not None,
-            need_stochastic=ctrl.need_stochastic,
+            need_stochastic=need_stoch,
+            block_verification=block_verification,
             fast_k=FAST_TOP_K,
             num_warps=plan.reduce_warps,
         )
 
-        if ctrl.need_stochastic:
+        if need_stoch:
             kernels.sampling_verify_stage5b_fallback_sample_kernel[(batch_size,)](
                 draft_probs_ptr=dp_t,
                 valid_len_ptr=vl_t,
-                topp_ptr=ctrl.topp_t,
-                minp_ptr=ctrl.minp_t,
-                seed_ptr=ctrl.seed_t,
-                pos_ptr=ctrl.pos_t,
+                topp_ptr=topp_t,
+                minp_ptr=minp_t,
+                seed_ptr=seed_t,
+                pos_ptr=pos_t,
                 argmax_ptr=pipe.argmax_buf,
                 gmax_ptr=pipe.gmax_buf,
                 fb_i64_ptr=fb_i64,
                 fb_f32_ptr=fb_f32,
+                res_scale_ptr=res_scale_buf,
                 num_accepted_ptr=num_accepted,
                 sample_done_ptr=sample_done_buf,
                 out_tokens_ptr=out_tokens,
@@ -661,6 +797,7 @@ def launch_speculative_verify(  # noqa: PLR0913 - validated verify operand surfa
                 pos_default=controls.pos,
                 has_draft_probs=dp_t is not None,
                 has_valid_len=vl_t is not None,
+                block_verification=block_verification,
                 block_v=plan.fallback_block_v,
                 num_warps=plan.fallback_warps,
                 **pipe.step_kwargs,
@@ -670,10 +807,10 @@ def launch_speculative_verify(  # noqa: PLR0913 - validated verify operand surfa
 
 
 __all__ = [
-    "PreparedControls",
     "VocabPipelineResult",
     "launch_speculative_verify",
     "launch_top_k_top_p_sample",
+    "launch_vocab_topk",
     "prepare_controls",
     "prepare_penalty_state",
     "run_vocab_pipeline",

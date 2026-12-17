@@ -1,4 +1,4 @@
-"""Cold-DRAM CUDA-Graph benchmarks for ``top_k_top_p_sample`` and ``speculative_verify``."""
+"""Cold-DRAM CUDA-Graph benchmarks for sampling, verification, and ``vocab_topk``."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from lib.microbench import (
     require_cuda_device,
 )
 
-from piper_kernels.ops import speculative_verify, top_k_top_p_sample
+from piper_kernels.ops import speculative_verify, top_k_top_p_sample, vocab_topk
 
 
 def _naive_pytorch_sample(
@@ -56,6 +56,46 @@ def _naive_pytorch_verify_greedy(
     num_acc = cum_ok.sum(dim=-1)
     next_tok = argmax.gather(-1, num_acc.unsqueeze(-1)).squeeze(-1)
     return num_acc, next_tok
+
+
+def _run_topk_bench(
+    device: torch.device,
+    vocab_size: int,
+    shapes: list[tuple[int, int]],
+    *,
+    cudagraph: bool,
+    min_pool_mb: int,
+) -> None:
+    dev = device
+    mode = "cudagraph" if cudagraph else "eager"
+    gpu_name = torch.cuda.get_device_name(dev)
+    print(f"\n=== vocab_topk V={vocab_size} bf16 ({mode}, {gpu_name}) ===")
+    print(
+        f"{'B x k':>9s} {'Triton us':>10s} {'GB/s':>8s} "
+        f"{'PyTorch us':>11s} {'Speedup':>8s}  {'Kernels'}"
+    )
+    for b, k in shapes:
+        bytes_per = b * vocab_size * 2
+        n_pool = cold_pool_size(bytes_per, min_pool_mb * MIB, min_pool=2)
+        logits_pool = [
+            torch.randn(b, vocab_size, device=dev, dtype=torch.bfloat16) for _ in range(n_pool)
+        ]
+        triton_fns: list[Callable[[], object]] = [
+            (lambda x=x, k=k: vocab_topk(x, k)) for x in logits_pool
+        ]
+        torch_fns: list[Callable[[], object]] = [
+            (lambda x=x, k=k: torch.topk(x, k, dim=-1)) for x in logits_pool
+        ]
+        triton_fns[0]()
+        launched = record_triton_launches(triton_fns[0])
+        triton_us = bench_cuda_ring_us(triton_fns, cudagraph=cudagraph)
+        torch_us = bench_cuda_ring_us(torch_fns, cudagraph=cudagraph)
+        gb_s = effective_bandwidth_gbs(bytes_per, triton_us)
+        label = f"{b}xk{k}"
+        print(
+            f"{label:>9s} {triton_us:10.2f} {gb_s:8.1f} {torch_us:11.2f} "
+            f"{torch_us / triton_us:7.2f}x  {launched}"
+        )
 
 
 def _run_sample_bench(
@@ -141,8 +181,8 @@ def _run_verify_bench(
     gpu_name = torch.cuda.get_device_name(dev)
     print(f"\n=== speculative_verify V={vocab_size} bf16 ({mode}, {gpu_name}) ===")
     print(
-        f"{'B x K':>9s} {'Stoch us':>10s} {'Greedy us':>10s} {'GB/s':>8s} "
-        f"{'PT Greedy':>10s} {'Speedup':>8s}  {'Kernels'}"
+        f"{'B x K':>9s} {'Stoch us':>10s} {'Block us':>10s} {'BlkDns us':>10s} "
+        f"{'Greedy us':>10s} {'GB/s':>8s} {'PT Greedy':>10s} {'Speedup':>8s}  {'Kernels'}"
     )
     packed_words = (vocab_size + 31) // 32
     for b, k in shapes:
@@ -152,6 +192,7 @@ def _run_verify_bench(
             torch.randn(b, k + 1, vocab_size, device=dev, dtype=torch.bfloat16)
             for _ in range(n_pool)
         ]
+        dp_pool = [torch.softmax(x[:, :k].float(), dim=-1).to(torch.bfloat16) for x in tlog_pool]
         dt = torch.randint(0, vocab_size, (b, k), device=dev, dtype=torch.int64)
         seen_packed = torch.randint(
             -(1 << 31), (1 << 31) - 1, (b, packed_words), device=dev, dtype=torch.int32
@@ -174,6 +215,41 @@ def _run_verify_bench(
             )
             for x in tlog_pool
         ]
+        block_fns: list[Callable[[], object]] = [
+            (
+                lambda x=x, d=dt, sp=seen_packed: speculative_verify(
+                    x,
+                    d,
+                    temperature=0.7,
+                    top_k=20,
+                    top_p=0.8,
+                    presence_penalty=1.5,
+                    seen_mask=sp,
+                    seed=42,
+                    pos=7,
+                    block_verification=True,
+                )
+            )
+            for x in tlog_pool
+        ]
+        block_dense_fns: list[Callable[[], object]] = [
+            (
+                lambda x=x, d=dt, dp=dp, sp=seen_packed: speculative_verify(
+                    x,
+                    d,
+                    draft_probs=dp,
+                    temperature=0.7,
+                    top_k=20,
+                    top_p=0.8,
+                    presence_penalty=1.5,
+                    seen_mask=sp,
+                    seed=42,
+                    pos=7,
+                    block_verification=True,
+                )
+            )
+            for x, dp in zip(tlog_pool, dp_pool, strict=True)
+        ]
         greedy_fns: list[Callable[[], object]] = [
             (
                 lambda x=x, d=dt, sp=seen_packed: speculative_verify(
@@ -195,15 +271,19 @@ def _run_verify_bench(
             for x in tlog_pool
         ]
         stoch_fns[0]()
+        block_fns[0]()
+        block_dense_fns[0]()
         launched = record_triton_launches(stoch_fns[0])
         stoch_us = bench_cuda_ring_us(stoch_fns, cudagraph=cudagraph)
+        block_us = bench_cuda_ring_us(block_fns, cudagraph=cudagraph)
+        block_dense_us = bench_cuda_ring_us(block_dense_fns, cudagraph=cudagraph)
         greedy_us = bench_cuda_ring_us(greedy_fns, cudagraph=cudagraph)
         pt_us = bench_cuda_ring_us(pt_fns, cudagraph=cudagraph)
         gb_s = effective_bandwidth_gbs(bytes_per, stoch_us)
         label = f"{b}xK{k}"
         print(
-            f"{label:>9s} {stoch_us:10.2f} {greedy_us:10.2f} {gb_s:8.1f} "
-            f"{pt_us:10.2f} {pt_us / greedy_us:7.2f}x  {launched}"
+            f"{label:>9s} {stoch_us:10.2f} {block_us:10.2f} {block_dense_us:10.2f} "
+            f"{greedy_us:10.2f} {gb_s:8.1f} {pt_us:10.2f} {pt_us / greedy_us:7.2f}x  {launched}"
         )
 
 
@@ -333,6 +413,38 @@ def _run_regime_bench(
         )
         for x in v_conf_pool
     ]
+    v_conf_block_fns: list[Callable[[], object]] = [
+        (
+            lambda x=x: speculative_verify(
+                x,
+                dt,
+                temperature=0.8,
+                top_k=20,
+                top_p=0.9,
+                seed=42,
+                pos=0,
+                block_verification=True,
+            )
+        )
+        for x in v_conf_pool
+    ]
+    dp_conf_pool = [torch.softmax(x[:, :3].float(), dim=-1).to(torch.bfloat16) for x in v_conf_pool]
+    v_conf_block_dense_fns: list[Callable[[], object]] = [
+        (
+            lambda x=x, dp=dp: speculative_verify(
+                x,
+                dt,
+                draft_probs=dp,
+                temperature=0.8,
+                top_k=20,
+                top_p=0.9,
+                seed=42,
+                pos=0,
+                block_verification=True,
+            )
+        )
+        for x, dp in zip(v_conf_pool, dp_conf_pool, strict=True)
+    ]
     v_flat_fns: list[Callable[[], object]] = [
         (
             lambda x=x: speculative_verify(
@@ -342,10 +454,18 @@ def _run_regime_bench(
         for x in v_flat_pool
     ]
     v_conf_fns[0]()
+    v_conf_block_fns[0]()
+    v_conf_block_dense_fns[0]()
     v_flat_fns[0]()
     tv_conf = bench_cuda_ring_us(v_conf_fns, cudagraph=cudagraph, min_calls=12)
+    tv_conf_blk = bench_cuda_ring_us(v_conf_block_fns, cudagraph=cudagraph, min_calls=12)
+    tv_conf_blk_dense = bench_cuda_ring_us(
+        v_conf_block_dense_fns, cudagraph=cudagraph, min_calls=12
+    )
     tv_flat = bench_cuda_ring_us(v_flat_fns, cudagraph=cudagraph, min_calls=12)
     print(f"{'verify 64xK3 confident (T=0.8, k=20, p=0.9)':48s} {'-':>10s} {tv_conf:10.2f}")
+    print(f"{'verify 64xK3 confident block Dirac':48s} {'-':>10s} {tv_conf_blk:10.2f}")
+    print(f"{'verify 64xK3 confident block dense':48s} {'-':>10s} {tv_conf_blk_dense:10.2f}")
     print(f"{'verify 64xK3 flat fb (T=1.5, k=100, p=0.98)':48s} {'-':>10s} {tv_flat:10.2f}")
 
 
@@ -359,6 +479,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     device = require_cuda_device("benchmarks/bench_sampling.py")
 
+    _run_topk_bench(
+        device,
+        args.vocab,
+        [(1, 1), (1, 16), (1, 64), (8, 16), (32, 16), (32, 64)],
+        cudagraph=args.cudagraph,
+        min_pool_mb=args.pool_mb,
+    )
     _run_sample_bench(
         device,
         args.vocab,

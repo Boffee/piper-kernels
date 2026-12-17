@@ -14,8 +14,9 @@ from piper_kernels.ops._sampling.contracts import SamplingBackend
 from piper_kernels.ops._sampling.dispatch import (
     launch_speculative_verify,
     launch_top_k_top_p_sample,
+    launch_vocab_topk,
 )
-from piper_kernels.ops._sampling.validation import ValidatedSamplingControls
+from piper_kernels.ops._sampling.validation import SamplingControls
 
 from ..engine import (
     CandidateFamily,
@@ -49,29 +50,19 @@ def make_controls(
     top_k: int = 0,
     top_p: float = 1.0,
     min_p: float = 0.0,
+    presence_penalty: float = 0.0,
     seed: int = 42,
     pos: int = 7,
-) -> ValidatedSamplingControls:
+) -> SamplingControls:
     """Build scalar-only validated sampling controls for benchmark workloads."""
-    return ValidatedSamplingControls(
+    return SamplingControls(
         temperature=temperature,
-        temperature_tensor=None,
         top_k=top_k,
-        top_k_tensor=None,
         top_p=top_p,
-        top_p_tensor=None,
         min_p=min_p,
-        min_p_tensor=None,
-        presence_penalty=0.0,
-        presence_penalty_tensor=None,
-        frequency_penalty=0.0,
-        frequency_penalty_tensor=None,
-        repetition_penalty=1.0,
-        repetition_penalty_tensor=None,
+        presence_penalty=presence_penalty,
         seed=seed,
-        seed_tensor=None,
         pos=pos,
-        pos_tensor=None,
     )
 
 
@@ -91,7 +82,15 @@ class SampleWorkload:
     """Deterministic synthetic workload for ``launch_top_k_top_p_sample``."""
 
     logits: torch.Tensor
-    controls: ValidatedSamplingControls
+    controls: SamplingControls
+
+
+@dataclass(frozen=True, slots=True)
+class TopKWorkload:
+    """Deterministic synthetic workload for ``launch_vocab_topk``."""
+
+    logits: torch.Tensor
+    k: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,10 +99,13 @@ class VerifyWorkload:
 
     target_logits: torch.Tensor
     draft_tokens: torch.Tensor
-    controls: ValidatedSamplingControls
+    controls: SamplingControls
+    draft_probs: torch.Tensor | None = None
+    seen_mask: torch.Tensor | None = None
+    block_verification: bool = False
 
 
-type _SamplingWorkload = SampleWorkload | VerifyWorkload
+type _SamplingWorkload = SampleWorkload | TopKWorkload | VerifyWorkload
 
 
 def make_sample_workload(
@@ -111,7 +113,7 @@ def make_sample_workload(
     *,
     batch_size: int,
     vocab_size: int,
-    controls: ValidatedSamplingControls,
+    controls: SamplingControls,
     flat_zeros: bool,
     seed: int,
 ) -> SampleWorkload:
@@ -135,9 +137,12 @@ def make_verify_workload(
     batch_size: int,
     num_draft: int,
     vocab_size: int,
-    controls: ValidatedSamplingControls,
+    controls: SamplingControls,
     flat_zeros: bool,
     seed: int,
+    with_draft_probs: bool = False,
+    with_seen_mask: bool = False,
+    block_verification: bool = False,
 ) -> VerifyWorkload:
     """Allocate a synthetic speculative-verification workload on ``dev``."""
     gen = torch.Generator(device="cpu").manual_seed(seed)
@@ -155,10 +160,26 @@ def make_verify_workload(
     draft_tokens = torch.randint(
         0, vocab_size, (batch_size, num_draft), generator=gen, dtype=torch.int64
     ).to(dev)
+    draft_probs = (
+        torch.softmax(target_logits[:, :num_draft].float(), dim=-1).to(torch.bfloat16)
+        if with_draft_probs
+        else None
+    )
+    packed_words = (vocab_size + 31) // 32
+    seen_mask = (
+        torch.randint(
+            -(1 << 31), (1 << 31) - 1, (batch_size, packed_words), generator=gen, dtype=torch.int32
+        ).to(dev)
+        if with_seen_mask
+        else None
+    )
     return VerifyWorkload(
         target_logits=target_logits,
         draft_tokens=draft_tokens,
         controls=controls,
+        draft_probs=draft_probs,
+        seen_mask=seen_mask,
+        block_verification=block_verification,
     )
 
 
@@ -174,17 +195,21 @@ def _run_workload(wl: _SamplingWorkload, backend: SamplingBackend) -> torch.Tens
             backend=backend,
         )
         return token_ids
+    if isinstance(wl, TopKWorkload):
+        _, out_ids = launch_vocab_topk(wl.logits, wl.k, backend=backend)
+        return out_ids
     out_tokens, _, _ = launch_speculative_verify(
         wl.target_logits,
         wl.draft_tokens,
-        None,
+        wl.draft_probs,
         wl.controls,
         valid_len=None,
         logit_offsets=None,
-        seen_mask=None,
+        seen_mask=wl.seen_mask,
         token_counts=None,
         state_indices=None,
         token_bitmask=None,
+        block_verification=wl.block_verification,
         backend=backend,
     )
     return out_tokens
@@ -262,15 +287,18 @@ def build_pipeline_harness(
         return out
 
     def _spill_workloads() -> tuple[_SamplingWorkload, ...]:
+        sample_wl = make_sample_workload(
+            dev,
+            batch_size=16,
+            vocab_size=PIPELINE_VOCAB_SIZE,
+            controls=stoch_ctrl,
+            flat_zeros=False,
+            seed=701,
+        )
         return (
-            make_sample_workload(
-                dev,
-                batch_size=16,
-                vocab_size=PIPELINE_VOCAB_SIZE,
-                controls=stoch_ctrl,
-                flat_zeros=False,
-                seed=701,
-            ),
+            sample_wl,
+            TopKWorkload(logits=sample_wl.logits, k=1),
+            TopKWorkload(logits=sample_wl.logits, k=16),
             make_verify_workload(
                 dev,
                 batch_size=4,
@@ -279,6 +307,20 @@ def build_pipeline_harness(
                 controls=verify_ctrl,
                 flat_zeros=False,
                 seed=702,
+            ),
+            make_verify_workload(
+                dev,
+                batch_size=4,
+                num_draft=VERIFY_DRAFT_TOKENS,
+                vocab_size=PIPELINE_VOCAB_SIZE,
+                controls=make_controls(
+                    temperature=0.8, top_k=32, top_p=0.9, presence_penalty=1.5, seed=77, pos=5
+                ),
+                flat_zeros=False,
+                seed=703,
+                with_draft_probs=True,
+                with_seen_mask=True,
+                block_verification=True,
             ),
         )
 
@@ -324,15 +366,17 @@ def build_fallback_harness(
         return out
 
     def _spill_workloads() -> tuple[_SamplingWorkload, ...]:
+        fb_sample_wl = make_sample_workload(
+            dev,
+            batch_size=8,
+            vocab_size=FALLBACK_VOCAB_SIZE,
+            controls=fb_ctrl,
+            flat_zeros=True,
+            seed=801,
+        )
         return (
-            make_sample_workload(
-                dev,
-                batch_size=8,
-                vocab_size=FALLBACK_VOCAB_SIZE,
-                controls=fb_ctrl,
-                flat_zeros=True,
-                seed=801,
-            ),
+            fb_sample_wl,
+            TopKWorkload(logits=fb_sample_wl.logits, k=16),
             make_verify_workload(
                 dev,
                 batch_size=4,
@@ -341,6 +385,20 @@ def build_fallback_harness(
                 controls=fb_ctrl,
                 flat_zeros=True,
                 seed=802,
+            ),
+            make_verify_workload(
+                dev,
+                batch_size=4,
+                num_draft=VERIFY_DRAFT_TOKENS,
+                vocab_size=FALLBACK_VOCAB_SIZE,
+                controls=make_controls(
+                    temperature=1.0, top_k=0, top_p=0.95, presence_penalty=1.5, seed=99, pos=13
+                ),
+                flat_zeros=True,
+                seed=803,
+                with_draft_probs=True,
+                with_seen_mask=True,
+                block_verification=True,
             ),
         )
 
@@ -405,6 +463,7 @@ __all__ = [
     "PIPELINE_VOCAB_SIZE",
     "VERIFY_DRAFT_TOKENS",
     "SampleWorkload",
+    "TopKWorkload",
     "VerifyWorkload",
     "build_fallback_harness",
     "build_pipeline_harness",

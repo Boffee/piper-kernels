@@ -86,6 +86,7 @@ REGISTERED_CUSTOM_OPS: frozenset[str] = frozenset(
         "piper_kernels::top_k_top_p_sample",
         "piper_kernels::trellis_attention_decode",
         "piper_kernels::trellis_kv_freeze_pages_",
+        "piper_kernels::vocab_topk",
     }
 )
 

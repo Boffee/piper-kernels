@@ -27,6 +27,35 @@ def sortable_u32_to_f32(ordered):
 
 
 @triton.jit
+def pack_f32_topk_key(values, indices, valid=True):
+    """Pack ``(f32, index)`` into descending-sortable ``uint64`` keys (lowest index wins ties).
+
+    Invalid lanes pack to ``0`` so ``tl.topk(..., descending=True)`` orders all valid keys
+    ahead of masked lanes (including ``-inf``, whose sortable key is ``0x007FFFFF > 0``).
+    """
+    u_val = f32_to_sortable_u32(values)
+    inv_idx = tl.cast(0xFFFFFFFF, tl.uint32) - indices.to(tl.uint32)
+    packed = (u_val.to(tl.uint64) << 32) | inv_idx.to(tl.uint64)
+    return tl.where(valid, packed, tl.cast(0, tl.uint64))
+
+
+@triton.jit
+def unpack_f32_topk_key(keys):
+    """Unpack ``uint64`` keys from :func:`pack_f32_topk_key` into ``(values_f32, indices_i32)``.
+
+    Zero sentinel keys unpack safely to ``(-inf, 0)`` rather than ``-NaN``.
+    """
+    is_valid = keys != tl.cast(0, tl.uint64)
+    values = tl.where(is_valid, sortable_u32_to_f32((keys >> 32).to(tl.uint32)), -float("inf"))
+    indices = tl.where(
+        is_valid,
+        (tl.cast(0xFFFFFFFF, tl.uint32) - (keys & 0xFFFFFFFF).to(tl.uint32)).to(tl.int32),
+        0,
+    )
+    return values, indices
+
+
+@triton.jit
 def splitk_tile_bounds(total_tiles, pid_k, split_k):
     """Return balanced Split-K tile interval ``[tile_start, tile_end)`` for ``pid_k``."""
     base_tiles = total_tiles // split_k
@@ -147,10 +176,12 @@ __all__ = [
     "gdc_launch_dependents",
     "gdc_wait",
     "int8_scale_from_max",
+    "pack_f32_topk_key",
     "round_to_int8",
     "round_to_int8_u32",
     "sortable_u32_to_f32",
     "splitk_tile_bounds",
     "swizzle_grouped_pid",
+    "unpack_f32_topk_key",
     "wait_global_stores",
 ]

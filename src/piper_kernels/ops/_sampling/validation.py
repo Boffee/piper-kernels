@@ -11,11 +11,14 @@ import torch
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels._validation import (
     INT64_MAX,
+    require_int_in_range,
     require_strided,
     validate_finite_float,
     validate_nonnegative_int,
     validate_positive_finite_float,
 )
+
+from .contracts import FAST_TOP_K
 
 _FLOAT_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 _INT_DTYPES = (torch.int32, torch.int64)
@@ -34,39 +37,46 @@ _FLOAT_CONTROL_SPECS: tuple[tuple[str, float, float | None, bool, float | None],
 
 
 @dataclass(frozen=True, slots=True)
-class ValidatedSamplingControls:
-    """Normalized scalar defaults and optional GPU control tensors for sampling."""
+class SamplingControls:
+    """Validated scalar defaults and optional GPU control tensors (ordered bits 0..8)."""
 
-    temperature: float
-    temperature_tensor: torch.Tensor | None
-    top_k: int
-    top_k_tensor: torch.Tensor | None
-    top_p: float
-    top_p_tensor: torch.Tensor | None
-    min_p: float
-    min_p_tensor: torch.Tensor | None
-    presence_penalty: float
-    presence_penalty_tensor: torch.Tensor | None
-    frequency_penalty: float
-    frequency_penalty_tensor: torch.Tensor | None
-    repetition_penalty: float
-    repetition_penalty_tensor: torch.Tensor | None
-    seed: int
-    seed_tensor: torch.Tensor | None
-    pos: int
-    pos_tensor: torch.Tensor | None
+    temperature: float = 1.0
+    top_k: int = 0
+    top_p: float = 1.0
+    min_p: float = 0.0
+    presence_penalty: float = 0.0
+    frequency_penalty: float = 0.0
+    repetition_penalty: float = 1.0
+    seed: int = 0
+    pos: int = 0
+    tensors: tuple[torch.Tensor | None, ...] = (None,) * 9
+
+    @property
+    def need_stochastic(self) -> bool:
+        return not (self.tensors[0] is None and self.temperature <= 0.0)
+
+    def to_op_args(self) -> tuple[float | int | torch.Tensor | None, ...]:
+        scalars: tuple[float | int, ...] = (
+            self.temperature,
+            self.top_k,
+            self.top_p,
+            self.min_p,
+            self.presence_penalty,
+            self.frequency_penalty,
+            self.repetition_penalty,
+            self.seed,
+            self.pos,
+        )
+        return tuple(item for pair in zip(scalars, self.tensors, strict=True) for item in pair)
 
 
 def _is_symbolic(value: object) -> bool:
     return isinstance(value, (torch.SymInt, torch.SymFloat))
 
 
-def _check_min_dim(value: int | torch.SymInt, *, name: str) -> None:
-    if torch.compiler.is_compiling() or isinstance(value, torch.SymInt):
-        msg = f"{name} must be >= 1"
-        torch._check(value >= 1, lambda: msg)
-    elif value < 1:
-        raise ValueError(f"{name} must be >= 1, got {value}")
+def _require_bool(value: object, *, name: str) -> None:
+    if not isinstance(value, bool):
+        raise TypeError(f"{name} must be a bool, got {type(value).__name__}")
 
 
 def _require_tensor(
@@ -154,19 +164,15 @@ def _validate_int_control(
         )
     if name == "pos":
         return validate_nonnegative_int(value, "pos must be a non-negative integer"), None
+    if name == "top_k":
+        tk = require_int_in_range(
+            value, name="top_k", minimum=-1, maximum=INT64_MAX, allow_symint=True
+        )
+        result = tk if isinstance(tk, torch.SymInt) else (0 if tk <= 0 else int(tk))
+        return result, None
     if isinstance(value, bool) or not isinstance(value, (int, torch.SymInt)):
         raise TypeError(f"{name} must be an integer or Tensor, got {type(value).__name__}")
-    is_sym = isinstance(value, torch.SymInt)
-    if name == "top_k":
-        if is_sym:
-            torch._check(value >= -1, lambda: "top_k must be >= -1")
-            torch._check(value <= INT64_MAX, lambda: "top_k must fit in int64")
-            result = cast(int, value)
-        elif value < -1 or value > INT64_MAX:
-            raise ValueError(f"top_k must be >= -1 and fit in int64, got {value}")
-        else:
-            result = 0 if value <= 0 else int(value)
-    elif is_sym:
+    if isinstance(value, torch.SymInt):
         torch._check(value >= _INT64_MIN, lambda: "seed must fit in 64 bits")
         torch._check(value <= INT64_MAX, lambda: "seed must fit in signed int64 when symbolic")
         result = cast(int, value)
@@ -276,7 +282,7 @@ def validate_sampling_controls(  # noqa: PLR0913
     batch_size: int | torch.SymInt,
     vocab_size: int | torch.SymInt,
     device: torch.device,
-) -> ValidatedSamplingControls:
+) -> SamplingControls:
     """Validate and normalize scalar/tensor sampling controls and penalty tables."""
     shapes = _control_shapes(batch_shape, batch_size)
     raw_floats: dict[str, float | torch.Tensor | None] = {
@@ -316,25 +322,27 @@ def validate_sampling_controls(  # noqa: PLR0913
         vocab_size=vocab_size,
         device=device,
     )
-    return ValidatedSamplingControls(
+    return SamplingControls(
         temperature=floats["temperature"][0],
-        temperature_tensor=floats["temperature"][1],
         top_k=topk_v,
-        top_k_tensor=topk_t,
         top_p=floats["top_p"][0],
-        top_p_tensor=floats["top_p"][1],
         min_p=floats["min_p"][0],
-        min_p_tensor=floats["min_p"][1],
         presence_penalty=floats["presence_penalty"][0],
-        presence_penalty_tensor=floats["presence_penalty"][1],
         frequency_penalty=freq_v,
-        frequency_penalty_tensor=freq_t,
         repetition_penalty=floats["repetition_penalty"][0],
-        repetition_penalty_tensor=floats["repetition_penalty"][1],
         seed=seed_v,
-        seed_tensor=seed_t,
         pos=pos_v,
-        pos_tensor=pos_t,
+        tensors=(
+            floats["temperature"][1],
+            topk_t,
+            floats["top_p"][1],
+            floats["min_p"][1],
+            floats["presence_penalty"][1],
+            freq_t,
+            floats["repetition_penalty"][1],
+            seed_t,
+            pos_t,
+        ),
     )
 
 
@@ -354,16 +362,15 @@ def validate_top_k_top_p_sample(  # noqa: PLR0913
     token_bitmask: torch.Tensor | None,
     seed: int | torch.Tensor,
     pos: int | torch.Tensor,
-    return_probs: bool,
-) -> ValidatedSamplingControls:
+    return_probs: bool = False,
+) -> SamplingControls:
     """Validate inputs for ``top_k_top_p_sample``."""
-    if not isinstance(return_probs, bool):
-        raise TypeError(f"return_probs must be a bool, got {type(return_probs).__name__}")
+    _require_bool(return_probs, name="return_probs")
     logits = _require_tensor(logits, name="logits", device=logits.device, dtypes=_FLOAT_DTYPES)
     if logits.ndim < 1:
         raise ValueError(f"logits must have at least 1 dimension, got {logits.ndim}-D")
     vocab_size = logits.shape[-1]
-    _check_min_dim(vocab_size, name="logits vocab_size")
+    require_int_in_range(vocab_size, name="logits vocab_size", minimum=1, allow_symint=True)
 
     leading_shape = tuple(logits.shape[:-1])
     batch_size = math.prod(leading_shape) if leading_shape else 1
@@ -393,6 +400,32 @@ def validate_top_k_top_p_sample(  # noqa: PLR0913
     )
 
 
+def validate_vocab_topk(logits: torch.Tensor, k: int) -> int:
+    """Validate inputs for ``vocab_topk`` (``1 <= k <= min(vocab_size, 64)``)."""
+    logits = _require_tensor(logits, name="logits", device=logits.device, dtypes=_FLOAT_DTYPES)
+    if logits.ndim < 1:
+        raise ValueError(f"logits must have at least 1 dimension, got {logits.ndim}-D")
+    vocab_size = logits.shape[-1]
+    require_int_in_range(vocab_size, name="logits vocab_size", minimum=1, allow_symint=True)
+    if isinstance(k, bool) or not isinstance(k, (int, torch.SymInt)):
+        raise TypeError(f"k must be an integer, got {type(k).__name__}")
+    if (
+        torch.compiler.is_compiling()
+        or isinstance(k, torch.SymInt)
+        or isinstance(vocab_size, torch.SymInt)
+    ):
+        torch._check(k >= 1, lambda: "k must be >= 1")
+        torch._check(k <= FAST_TOP_K, lambda: f"k must be <= {FAST_TOP_K}")
+        torch._check(k <= vocab_size, lambda: "k must be <= vocab_size")
+        return cast(int, k)
+    max_k = min(vocab_size, FAST_TOP_K)
+    if k < 1 or k > max_k:
+        raise ValueError(
+            f"k must satisfy 1 <= k <= min(vocab_size, {FAST_TOP_K}) ({max_k}), got {k}"
+        )
+    return int(k)
+
+
 def validate_speculative_verify(  # noqa: PLR0913
     target_logits: torch.Tensor,
     draft_tokens: torch.Tensor,
@@ -413,8 +446,10 @@ def validate_speculative_verify(  # noqa: PLR0913
     token_bitmask: torch.Tensor | None,
     seed: int | torch.Tensor,
     pos: int | torch.Tensor,
-) -> ValidatedSamplingControls:
+    block_verification: bool = False,
+) -> SamplingControls:
     """Validate inputs for ``speculative_verify`` (padded 3-D or ragged 2-D target logits)."""
+    _require_bool(block_verification, name="block_verification")
     device = target_logits.device
     target_logits = _require_tensor(
         target_logits, name="target_logits", device=device, dtypes=_FLOAT_DTYPES
@@ -423,7 +458,7 @@ def validate_speculative_verify(  # noqa: PLR0913
         draft_tokens, name="draft_tokens", device=device, dtypes=_INT_DTYPES, ndim=2
     )
     batch_size, num_draft = draft_tokens.shape
-    _check_min_dim(num_draft, name="draft_tokens K dimension")
+    require_int_in_range(num_draft, name="draft_tokens K dimension", minimum=1, allow_symint=True)
 
     if logit_offsets is None:
         if target_logits.ndim != 3:
@@ -453,7 +488,7 @@ def validate_speculative_verify(  # noqa: PLR0913
             )
         vocab_size = target_logits.shape[1]
         bitmask_leading = (target_logits.shape[0],)
-    _check_min_dim(vocab_size, name="target_logits vocab_size")
+    require_int_in_range(vocab_size, name="target_logits vocab_size", minimum=1, allow_symint=True)
 
     if draft_probs is not None:
         _require_tensor(
@@ -516,10 +551,11 @@ def require_supported_sampling_device(
 
 
 __all__ = [
-    "ValidatedSamplingControls",
+    "SamplingControls",
     "require_supported_sampling_device",
     "supports_sampling_target",
     "validate_sampling_controls",
     "validate_speculative_verify",
     "validate_top_k_top_p_sample",
+    "validate_vocab_topk",
 ]
