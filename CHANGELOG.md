@@ -5,6 +5,15 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ## [Unreleased]
 
+## [0.10.0rc11] - 2026-12-16
+
+Eleventh release candidate for `0.10.0` adding dense `piper_attention` v2 with first-class
+`head_dim=256` support across NVIDIA and AMD RDNA4, replacing `SparseIndexerKeyCache`'s open tail
+with a counter-free circular ring buffer (single-launch, zero replay/rollback buffers), retiring
+legacy shift-buffer `causal_conv1d`, replacing `SparsePiperAttention` with functional
+`sparse_piper_attention` + `SparsePiperConfig`, and refreshing 23 RTX 5090 `sm120` LLM stages
+under cold-L2 CUDA Graph autotuning.
+
 ### Added
 
 - `scripts/autotune`: added read-only L2-flushed single-replay CUDA Graph benchmarking
