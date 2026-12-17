@@ -686,9 +686,7 @@ def launch_speculative_verify(  # noqa: PLR0913 - validated verify operand surfa
                 if has_block_dense
                 else None
             )
-            stage4b_grid = (batch_size,) if block_dense_residual else (total_steps,)
-            kernels.sampling_verify_stage4b_fallback_kernel[stage4b_grid](
-                draft_probs_ptr=dp_t if block_dense_residual else None,
+            kernels.sampling_verify_stage4b_fallback_kernel[(total_steps,)](
                 valid_len_ptr=vl_t,
                 topk_ptr=topk_t,
                 topp_ptr=topp_t,
@@ -701,20 +699,39 @@ def launch_speculative_verify(  # noqa: PLR0913 - validated verify operand surfa
                 p_draft_ptr=pipe.p_draft,
                 fb_i64_ptr=fb_i64,
                 fb_f32_ptr=fb_f32,
-                fb_res_mass_ptr=fb_res_mass,
                 num_draft=num_draft,
-                stride_dp_b=stride_dp_b,
-                stride_dp_k=stride_dp_k,
                 topk_default=controls.top_k,
                 topp_default=controls.top_p,
                 minp_default=controls.min_p,
                 has_valid_len=vl_t is not None,
-                block_dense_residual=block_dense_residual,
                 block_v=plan.fallback_block_v,
                 radix_bins=RADIX_BINS,
                 num_warps=plan.fallback_warps,
                 **pipe.step_kwargs,
             )
+            if block_dense_residual:
+                kernels.sampling_verify_stage4c_block_residual_fallback_kernel[(total_steps,)](
+                    draft_probs_ptr=dp_t,
+                    valid_len_ptr=vl_t,
+                    topp_ptr=topp_t,
+                    minp_ptr=minp_t,
+                    argmax_ptr=pipe.argmax_buf,
+                    gmax_ptr=pipe.gmax_buf,
+                    resolved_ptr=pipe.resolved_buf,
+                    p_draft_ptr=pipe.p_draft,
+                    fb_i64_ptr=fb_i64,
+                    fb_f32_ptr=fb_f32,
+                    fb_res_mass_ptr=fb_res_mass,
+                    num_draft=num_draft,
+                    stride_dp_b=stride_dp_b,
+                    stride_dp_k=stride_dp_k,
+                    topp_default=controls.top_p,
+                    minp_default=controls.min_p,
+                    has_valid_len=vl_t is not None,
+                    block_v=plan.fallback_block_v,
+                    num_warps=plan.fallback_warps,
+                    **pipe.step_kwargs,
+                )
         else:
             fb_i64 = fb_f32 = sample_done_buf = fb_res_mass = res_scale_buf = None
 

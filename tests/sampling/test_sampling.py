@@ -1678,7 +1678,7 @@ def test_gpu_speculative_verify_block_verification_parity_and_launches() -> None
             torch.randn(b, k, v, device="cuda", dtype=torch.float32) * 0.5, dim=-1
         ).to(dtype)
 
-        # Stochastic verify uses 7 launches (fused Stage 4b; no separate Stage 4c kernel).
+        # Dirac and K=1 dense block verification use 7 launches; K>1 dense adds guarded Stage 4c.
         with capture_triton_launches() as launches_dirac:
             ot, na, nt = speculative_verify(
                 tlog_fast,
@@ -1692,6 +1692,7 @@ def test_gpu_speculative_verify_block_verification_parity_and_launches() -> None
                 block_verification=True,
             )
         assert "sampling_verify_stage4b_fallback_kernel" in launches_dirac
+        assert "sampling_verify_stage4c_block_residual_fallback_kernel" not in launches_dirac
         assert len(launches_dirac) == 7
         rot, rna, rnt = speculative_verify_reference(
             tlog_fast,
@@ -1713,12 +1714,42 @@ def test_gpu_speculative_verify_block_verification_parity_and_launches() -> None
                 tlog_fast, dt, dp, temperature=0.0, seed=11, pos=3, block_verification=True
             )
         assert "sampling_verify_stage4b_fallback_kernel" not in launches_greedy
+        assert "sampling_verify_stage4c_block_residual_fallback_kernel" not in launches_greedy
         rot_g, rna_g, rnt_g = speculative_verify_reference(
             tlog_fast, dt, dp, temperature=0.0, seed=11, pos=3, block_verification=True
         )
         assert torch.equal(ot_g, rot_g)
         assert torch.equal(na_g, rna_g)
         assert torch.equal(nt_g, rnt_g)
+
+        with capture_triton_launches() as launches_k1:
+            ot_k1, na_k1, nt_k1 = speculative_verify(
+                tlog_fb[:, :2],
+                dt[:, :1],
+                dp[:, :1],
+                temperature=1.0,
+                top_k=None,
+                top_p=0.95,
+                seed=23,
+                pos=5,
+                block_verification=True,
+            )
+        assert "sampling_verify_stage4c_block_residual_fallback_kernel" not in launches_k1
+        assert len(launches_k1) == 7
+        rot_k1, rna_k1, rnt_k1 = speculative_verify_reference(
+            tlog_fb[:, :2],
+            dt[:, :1],
+            dp[:, :1],
+            temperature=1.0,
+            top_k=None,
+            top_p=0.95,
+            seed=23,
+            pos=5,
+            block_verification=True,
+        )
+        assert torch.equal(ot_k1, rot_k1)
+        assert torch.equal(na_k1, rna_k1)
+        assert torch.equal(nt_k1, rnt_k1)
 
         for tlog_case, tk, tp in (
             (tlog_fast, 20, 0.9),
@@ -1738,7 +1769,8 @@ def test_gpu_speculative_verify_block_verification_parity_and_launches() -> None
                     block_verification=True,
                 )
             assert "sampling_verify_stage4b_fallback_kernel" in launches_dense
-            assert len(launches_dense) == 7
+            assert "sampling_verify_stage4c_block_residual_fallback_kernel" in launches_dense
+            assert len(launches_dense) == 8
             rot_d, rna_d, rnt_d = speculative_verify_reference(
                 tlog_case,
                 dt,
@@ -1753,6 +1785,51 @@ def test_gpu_speculative_verify_block_verification_parity_and_launches() -> None
             assert torch.equal(ot_d, rot_d), f"dense block mismatch dtype={dtype} tk={tk}"
             assert torch.equal(na_d, rna_d)
             assert torch.equal(nt_d, rnt_d)
+
+    # Regression: repeated alternating fast/fallback dense calls must be bit-exact (no RAW race).
+    tlog_fast = torch.randn(4, 6, 2048, device="cuda", dtype=torch.bfloat16)
+    tlog_fb = (torch.randn(4, 6, 2048, device="cuda", dtype=torch.float32) * 0.05).to(
+        torch.bfloat16
+    )
+    dt = torch.randint(0, 2048, (4, 5), device="cuda", dtype=torch.int64)
+    dp = torch.softmax(torch.randn(4, 5, 2048, device="cuda") * 0.5, dim=-1).to(torch.bfloat16)
+    rot_rep, rna_rep, rnt_rep = speculative_verify_reference(
+        tlog_fb,
+        dt,
+        dp,
+        temperature=1.0,
+        top_k=None,
+        top_p=0.95,
+        seed=23,
+        pos=5,
+        block_verification=True,
+    )
+    for _ in range(12):
+        speculative_verify(
+            tlog_fast,
+            dt,
+            dp,
+            temperature=1.0,
+            top_k=20,
+            top_p=0.9,
+            seed=23,
+            pos=5,
+            block_verification=True,
+        )
+        ot_rep, na_rep, nt_rep = speculative_verify(
+            tlog_fb,
+            dt,
+            dp,
+            temperature=1.0,
+            top_k=None,
+            top_p=0.95,
+            seed=23,
+            pos=5,
+            block_verification=True,
+        )
+        assert torch.equal(ot_rep, rot_rep)
+        assert torch.equal(na_rep, rna_rep)
+        assert torch.equal(nt_rep, rnt_rep)
 
 
 @pytest.mark.gpu

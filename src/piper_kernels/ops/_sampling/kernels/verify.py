@@ -289,15 +289,18 @@ def _stage5_block_accept_loop(
 
 
 @triton.jit
-def _stage4b_process_unresolved_step(
+def sampling_verify_stage4b_fallback_kernel(
     logits_ptr,
     draft_tokens_ptr,
-    draft_probs_ptr,
+    valid_len_ptr,
     logit_offsets_ptr,
     bitmask_ptr,
     state_ptr,
     state_indices_ptr,
     temp_ptr,
+    topk_ptr,
+    topp_ptr,
+    minp_ptr,
     pres_ptr,
     freq_ptr,
     rep_ptr,
@@ -305,46 +308,49 @@ def _stage4b_process_unresolved_step(
     gmax_ptr,
     gsum_ptr,
     fb_bounds_ptr,
+    resolved_ptr,
     p_draft_ptr,
     fb_i64_ptr,
     fb_f32_ptr,
-    fb_res_mass_ptr,
-    b,
-    b_i64,
-    j,
-    s_i64,
-    seq_len,
     num_draft,
     vocab_size,
     stride_tl_b,
     stride_tl_k,
     stride_dt_b,
-    stride_dp_b,
-    stride_dp_k,
     stride_bm_b,
     stride_bm_k,
     stride_state_row,
     ctrl_row_mask,
     temp_default,
+    topk_default,
+    topp_default,
+    minp_default,
     pres_default,
     freq_default,
     rep_default,
-    top_k,
-    top_p,
-    min_p,
-    alpha,
+    has_valid_len: tl.constexpr,
     is_ragged: tl.constexpr,
     has_bitmask: tl.constexpr,
     penalty_state_mode: tl.constexpr,
     has_state_indices: tl.constexpr,
-    block_dense_residual: tl.constexpr,
     block_v: tl.constexpr,
     radix_bins: tl.constexpr,
 ):
-    """Resolve one unresolved verify step: thresholds, ``p_draft``, and optional block residual."""
-    j_i64 = j.to(tl.int64)
+    """Guarded Stage 4b: exact radix/4-way thresholds & ``p_draft`` for unresolved steps."""
+    step_flat = tl.program_id(0)
+    s_i64 = step_flat.to(tl.int64)
+    if tl.load(resolved_ptr + s_i64) != 0:
+        return
+
+    k_plus_1 = num_draft + 1
+    b = step_flat // k_plus_1
+    j = step_flat - b * k_plus_1
+    b_i64 = b.to(tl.int64)
+
     g_max = tl.load(gmax_ptr + s_i64)
     g_sum = tl.load(gsum_ptr + s_i64)
+    top_k = _load_ctrl_i64(topk_ptr, b, ctrl_row_mask, 1, topk_default)
+    top_p = _load_ctrl_f32(topp_ptr, b, ctrl_row_mask, 2, topp_default)
 
     (
         logits_row_ptr,
@@ -368,7 +374,7 @@ def _stage4b_process_unresolved_step(
         freq_ptr,
         rep_ptr,
         b,
-        j_i64,
+        j.to(tl.int64),
         stride_tl_b,
         stride_tl_k,
         stride_dt_b,
@@ -390,6 +396,9 @@ def _stage4b_process_unresolved_step(
     fb_b_base = s_i64 * 2
     fb_lo_seed = tl.load(fb_bounds_ptr + fb_b_base + 0)
     fb_hi_seed = tl.load(fb_bounds_ptr + fb_b_base + 1)
+
+    seq_len = _resolve_seq_len(valid_len_ptr, b_i64, num_draft, has_valid_len)
+    min_p = _load_ctrl_f32(minp_ptr, b, ctrl_row_mask, 3, minp_default)
     dt_j = (
         _load_draft_id_i32(draft_row_ptr, j, vocab_size) if j < seq_len else tl.cast(-1, tl.int32)
     )
@@ -468,58 +477,11 @@ def _stage4b_process_unresolved_step(
     tl.store(fb_f32_ptr + fb_base + 2, surv_sum)
     if j < seq_len:
         p_dt = (dt_w / surv_sum) if surv_sum > 0.0 else tl.cast(0.0, tl.float32)
-        tl.store(p_draft_ptr + b_i64 * num_draft + j_i64, p_dt)
-
-    if block_dense_residual and (j > 0) and (j < seq_len):
-        res_mass = tl.cast(0.0, tl.float32)
-        if (alpha > 0.0) & (surv_sum > 0.0):
-            inv_surv = 1.0 / surv_sum
-            dp_row_ptr = draft_probs_ptr + b_i64 * stride_dp_b + j_i64 * stride_dp_k
-            ek_r = tl.cast(0, tl.int64)
-            ep_r = tl.cast(0, tl.int64)
-            for tile_idx in range(total_tiles):
-                _keep_r, w_raw, offs, valid, ek_r, ep_r = _load_fallback_weight_tile(
-                    logits_row_ptr,
-                    bitmask_row_ptr,
-                    state_row_ptr,
-                    draft_row_ptr,
-                    tile_idx,
-                    vocab_size,
-                    slot_active,
-                    j,
-                    pres_pen,
-                    freq_pen,
-                    rep_pen,
-                    inv_t,
-                    g_max,
-                    top1_id,
-                    top_p,
-                    min_p,
-                    tau_k_u,
-                    tie_quota_k,
-                    tau_p_u,
-                    mass_gt_p,
-                    p_tau_p,
-                    ek_r,
-                    ep_r,
-                    has_bitmask=has_bitmask,
-                    penalty_state_mode=penalty_state_mode,
-                    has_intra_round=True,
-                    block_v=block_v,
-                )
-                if tl.max(w_raw) > 0.0:
-                    p_tile = w_raw * inv_surv
-                    q_tile = tl.load(dp_row_ptr + offs.to(tl.int64), mask=valid, other=0.0).to(
-                        tl.float32
-                    )
-                    res_mass += tl.sum(
-                        tl.maximum(alpha * p_tile - tl.maximum(q_tile, 0.0), 0.0), axis=0
-                    )
-        tl.store(fb_res_mass_ptr + s_i64, res_mass)
+        tl.store(p_draft_ptr + b_i64 * num_draft + j.to(tl.int64), p_dt)
 
 
 @triton.jit
-def sampling_verify_stage4b_fallback_kernel(
+def sampling_verify_stage4c_block_residual_fallback_kernel(
     logits_ptr,
     draft_tokens_ptr,
     draft_probs_ptr,
@@ -529,7 +491,6 @@ def sampling_verify_stage4b_fallback_kernel(
     state_ptr,
     state_indices_ptr,
     temp_ptr,
-    topk_ptr,
     topp_ptr,
     minp_ptr,
     pres_ptr,
@@ -537,8 +498,6 @@ def sampling_verify_stage4b_fallback_kernel(
     rep_ptr,
     argmax_ptr,
     gmax_ptr,
-    gsum_ptr,
-    fb_bounds_ptr,
     resolved_ptr,
     p_draft_ptr,
     fb_i64_ptr,
@@ -556,7 +515,6 @@ def sampling_verify_stage4b_fallback_kernel(
     stride_state_row,
     ctrl_row_mask,
     temp_default,
-    topk_default,
     topp_default,
     minp_default,
     pres_default,
@@ -567,114 +525,142 @@ def sampling_verify_stage4b_fallback_kernel(
     has_bitmask: tl.constexpr,
     penalty_state_mode: tl.constexpr,
     has_state_indices: tl.constexpr,
-    block_dense_residual: tl.constexpr,
     block_v: tl.constexpr,
-    radix_bins: tl.constexpr,
 ):
-    """Guarded Stage 4b: exact thresholds, ``p_draft``, and fused dense block residual mass."""
+    """Guarded Stage 4c: exact block-verify residual mass for unresolved dense draft steps."""
+    step_flat = tl.program_id(0)
+    s_i64 = step_flat.to(tl.int64)
+    if tl.load(resolved_ptr + s_i64) != 0:
+        return
+
     k_plus_1 = num_draft + 1
-    if not block_dense_residual:
-        step_flat = tl.program_id(0)
-        if tl.load(resolved_ptr + step_flat.to(tl.int64)) != 0:
-            return
-        b = step_flat // k_plus_1
-        b_i64 = b.to(tl.int64)
-        seq_len = _resolve_seq_len(valid_len_ptr, b_i64, num_draft, has_valid_len)
-        step_base = b_i64 * k_plus_1
-        j_start = step_flat - b * k_plus_1
-        j_end = j_start + 1
-    else:
-        b = tl.program_id(0)
-        b_i64 = b.to(tl.int64)
-        seq_len = _resolve_seq_len(valid_len_ptr, b_i64, num_draft, has_valid_len)
-        if seq_len < 0:
-            return
-        step_base = b_i64 * k_plus_1
-        any_unres = False
-        for j_chk in range(seq_len + 1):
-            if tl.load(resolved_ptr + step_base + j_chk) == 0:
-                any_unres = True
-        if not any_unres:
-            return
-        j_start = tl.cast(0, tl.int32)
-        j_end = seq_len + 1
+    b = step_flat // k_plus_1
+    j = step_flat - b * k_plus_1
+    b_i64 = b.to(tl.int64)
+    seq_len = _resolve_seq_len(valid_len_ptr, b_i64, num_draft, has_valid_len)
+    if (seq_len < 0) | (j == 0) | (j >= seq_len):
+        return
 
-    top_k = _load_ctrl_i64(topk_ptr, b, ctrl_row_mask, 1, topk_default)
-    top_p = _load_ctrl_f32(topp_ptr, b, ctrl_row_mask, 2, topp_default)
-    min_p = _load_ctrl_f32(minp_ptr, b, ctrl_row_mask, 3, minp_default)
-    draft_row_base = draft_tokens_ptr + b_i64 * stride_dt_b
+    draft_row_ptr = draft_tokens_ptr + b_i64 * stride_dt_b
     alpha = tl.cast(1.0, tl.float32)
-
-    for j in range(j_start, j_end):
-        j_i64 = j.to(tl.int64)
-        s_i64 = step_base + j_i64
-        if (not block_dense_residual) or (tl.load(resolved_ptr + s_i64) == 0):
-            _stage4b_process_unresolved_step(
-                logits_ptr,
-                draft_tokens_ptr,
-                draft_probs_ptr,
-                logit_offsets_ptr,
-                bitmask_ptr,
-                state_ptr,
-                state_indices_ptr,
-                temp_ptr,
-                pres_ptr,
-                freq_ptr,
-                rep_ptr,
-                argmax_ptr,
-                gmax_ptr,
-                gsum_ptr,
-                fb_bounds_ptr,
-                p_draft_ptr,
-                fb_i64_ptr,
-                fb_f32_ptr,
-                fb_res_mass_ptr,
-                b,
-                b_i64,
-                j,
-                s_i64,
-                seq_len,
-                num_draft,
-                vocab_size,
-                stride_tl_b,
-                stride_tl_k,
-                stride_dt_b,
-                stride_dp_b,
-                stride_dp_k,
-                stride_bm_b,
-                stride_bm_k,
-                stride_state_row,
-                ctrl_row_mask,
-                temp_default,
-                pres_default,
-                freq_default,
-                rep_default,
-                top_k,
-                top_p,
-                min_p,
-                alpha,
-                is_ragged=is_ragged,
-                has_bitmask=has_bitmask,
-                penalty_state_mode=penalty_state_mode,
-                has_state_indices=has_state_indices,
-                block_dense_residual=block_dense_residual,
-                block_v=block_v,
-                radix_bins=radix_bins,
-            )
-        if block_dense_residual and (j < seq_len) and (alpha > 0.0):
-            dt64 = tl.load(draft_row_base + j_i64).to(tl.int64)
-            p_t = tl.load(p_draft_ptr + b_i64 * num_draft + j_i64)
+    for t in range(j):
+        if alpha > 0.0:
+            t_i64 = t.to(tl.int64)
+            dt_t = tl.load(draft_row_ptr + t_i64).to(tl.int64)
+            p_t = tl.load(p_draft_ptr + b_i64 * num_draft + t_i64)
             q_t = _load_draft_prob(
                 draft_probs_ptr,
                 b_i64,
-                j_i64,
-                dt64,
+                t_i64,
+                dt_t,
                 vocab_size,
                 stride_dp_b,
                 stride_dp_k,
                 has_draft_probs=True,
             )
             alpha = _block_advance_alpha(alpha, p_t, q_t)
+
+    if alpha <= 0.0:
+        tl.store(fb_res_mass_ptr + s_i64, tl.cast(0.0, tl.float32))
+        return
+
+    j_i64 = j.to(tl.int64)
+    (
+        g_max,
+        top1_id,
+        tau_k_u,
+        tie_quota_k,
+        tau_p_u,
+        mass_gt_p,
+        p_tau_p,
+        inv_surv,
+    ) = _load_verify_fallback_state(gmax_ptr, argmax_ptr, fb_i64_ptr, fb_f32_ptr, s_i64)
+
+    top_p = _load_ctrl_f32(topp_ptr, b, ctrl_row_mask, 2, topp_default)
+    min_p = _load_ctrl_f32(minp_ptr, b, ctrl_row_mask, 3, minp_default)
+
+    (
+        logits_row_ptr,
+        bitmask_row_ptr,
+        state_row_ptr,
+        draft_row_ptr,
+        slot_active,
+        inv_t,
+        pres_pen,
+        freq_pen,
+        rep_pen,
+    ) = _resolve_step_context(
+        logits_ptr,
+        draft_tokens_ptr,
+        logit_offsets_ptr,
+        bitmask_ptr,
+        state_ptr,
+        state_indices_ptr,
+        temp_ptr,
+        pres_ptr,
+        freq_ptr,
+        rep_ptr,
+        b,
+        j_i64,
+        stride_tl_b,
+        stride_tl_k,
+        stride_dt_b,
+        stride_bm_b,
+        stride_bm_k,
+        stride_state_row,
+        ctrl_row_mask,
+        temp_default,
+        pres_default,
+        freq_default,
+        rep_default,
+        is_verify=True,
+        is_ragged=is_ragged,
+        has_bitmask=has_bitmask,
+        penalty_state_mode=penalty_state_mode,
+        has_state_indices=has_state_indices,
+    )
+
+    dp_row_ptr = draft_probs_ptr + b_i64 * stride_dp_b + j_i64 * stride_dp_k
+    res_mass = tl.cast(0.0, tl.float32)
+    eq_k_seen = tl.cast(0, tl.int64)
+    eq_p_seen = tl.cast(0, tl.int64)
+    total_tiles = tl.cdiv(vocab_size, block_v)
+    for tile_idx in range(total_tiles):
+        _keep, w_raw, offs, valid, eq_k_seen, eq_p_seen = _load_fallback_weight_tile(
+            logits_row_ptr,
+            bitmask_row_ptr,
+            state_row_ptr,
+            draft_row_ptr,
+            tile_idx,
+            vocab_size,
+            slot_active,
+            j,
+            pres_pen,
+            freq_pen,
+            rep_pen,
+            inv_t,
+            g_max,
+            top1_id,
+            top_p,
+            min_p,
+            tau_k_u,
+            tie_quota_k,
+            tau_p_u,
+            mass_gt_p,
+            p_tau_p,
+            eq_k_seen,
+            eq_p_seen,
+            has_bitmask=has_bitmask,
+            penalty_state_mode=penalty_state_mode,
+            has_intra_round=True,
+            block_v=block_v,
+        )
+        if tl.max(w_raw) > 0.0:
+            p_tile = w_raw * inv_surv
+            q_tile = tl.load(dp_row_ptr + offs.to(tl.int64), mask=valid, other=0.0).to(tl.float32)
+            res_mass += tl.sum(tl.maximum(alpha * p_tile - tl.maximum(q_tile, 0.0), 0.0), axis=0)
+
+    tl.store(fb_res_mass_ptr + s_i64, res_mass)
 
 
 @triton.jit
