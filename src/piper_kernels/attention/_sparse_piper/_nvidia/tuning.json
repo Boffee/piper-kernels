@@ -42,8 +42,8 @@
         "arch": "sm120",
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
-        "git": "d4191ee5",
-        "src_hash": "a2adeaa8642b",
+        "git": "75adf80e",
+        "src_hash": "4be88d64d3f2",
         "zero_spill": true
       },
       "prep": {
