@@ -226,6 +226,10 @@ def gluon_decode_row_bounds(
     """Validate Trellis row offsets and return ``(step_bits, safe_1d, meta_valid, row_wb, wpb)``."""
     num_steps: gl.constexpr = block_size // 2
     max_width: gl.constexpr = (6 * block_size) // 8
+    # 32-bit uint32 word indices stay strictly non-negative iff row_end_in_slot < 2**33 (8 GiB),
+    # even on >8 GiB 3-D MoE arenas or direct launches; host planners route >8 GiB per-slot
+    # uniform weights through the 64-bit decode path.
+    max_slot_bytes: gl.constexpr = 1 << 33
     bpr_i64 = blocks_per_row.to(gl.int64)
     if has_row_offsets:
         base_off = gl.load(row_offsets_ptr).to(gl.int32)
@@ -251,7 +255,12 @@ def gluon_decode_row_bounds(
         eff_step_bits = (safe_width * 8) // num_steps
         row_in_slot_bytes = rel_off * bpr_i64
         row_end_in_slot = rel_end * bpr_i64
-        row_safe_1d = valid_w & n_mask & (row_end_in_slot <= slot_avail_bytes)
+        row_safe_1d = (
+            valid_w
+            & n_mask
+            & (row_end_in_slot <= slot_avail_bytes)
+            & (row_end_in_slot < max_slot_bytes)
+        )
         row_safe_2d = row_safe_1d[:, None]
         row_wb = gl.where(row_safe_2d, (row_in_slot_bytes >> 2)[:, None], 0).to(gl.int32)
         wpb = gl.where(row_safe_2d, (safe_width >> 2)[:, None], 0)
@@ -265,10 +274,22 @@ def gluon_decode_row_bounds(
         safe_width = gl.where(valid_w, ub, 0)
         eff_step_bits_s = (safe_width * 8) // num_steps
         row_bytes_s = safe_width.to(gl.int64) * bpr_i64
-        slot_has_row0 = valid_w & (row_bytes_s > 0) & (row_bytes_s <= slot_avail_bytes)
+        slot_has_row0 = (
+            valid_w
+            & (row_bytes_s > 0)
+            & (row_bytes_s <= slot_avail_bytes)
+            & (row_bytes_s < max_slot_bytes)
+        )
         row_in_slot_bytes = rn_safe.to(gl.int64) * row_bytes_s
         row_end_in_slot = row_in_slot_bytes + row_bytes_s
-        row_safe_1d = slot_has_row0 & n_mask & (row_end_in_slot <= slot_avail_bytes)
+        # Unsigned check guards both row_end_in_slot >= 2**33 and signed int64 overflow
+        # (0 < row_bytes_s < 2**33 and rn_safe < 2**31 keep (rn_safe + 1) * row_bytes_s < 2**64).
+        row_safe_1d = (
+            slot_has_row0
+            & n_mask
+            & (row_end_in_slot.to(gl.uint64) < max_slot_bytes)
+            & (row_end_in_slot <= slot_avail_bytes)
+        )
         row_safe_2d = row_safe_1d[:, None]
         row_wb = gl.where(row_safe_2d, (row_in_slot_bytes >> 2)[:, None], 0).to(gl.int32)
         if scalar_meta:

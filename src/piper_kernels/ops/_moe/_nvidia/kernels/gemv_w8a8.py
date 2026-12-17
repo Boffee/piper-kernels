@@ -82,12 +82,11 @@ def _decode_trellis_slot(
     slot_words = safe_slot_base >> 2
     slot_bs_u32_ptr = bs_u32_ptr + (slot_words[:, None] if per_warp_slot else slot_words)
 
-    if has_row_offsets:
-        slot_off_base = slot * roff_slot_stride if has_slot_stride else slot * (out_i64 + 1)
-        slot_roff_ptr = row_offsets_ptr + slot_off_base
-    else:
-        # Dead placeholder: Gluon helper return tuples cannot contain None.
-        slot_roff_ptr = bs_u32_ptr
+    slot_roff_ptr = (
+        row_offsets_ptr + (slot * roff_slot_stride if has_slot_stride else slot * (out_i64 + 1))
+        if has_row_offsets
+        else None
+    )
     row_mask = n_mask & valid_slot if per_warp_slot else n_mask
     eff_step_bits, row_safe_1d, row_safe_2d, row_wb, wpb = gluon_decode_row_bounds(
         slot_roff_ptr,
@@ -106,10 +105,12 @@ def _decode_trellis_slot(
     else:
         slot_b_scale_ptr = b_scale_ptr + slot_bscale_off
         row_bscale_base = rn_safe.to(gl.int64) * blocks_per_row
+    # Return the parameter directly when has_row_offsets is False so it stays constexpr(None)
+    # in the tuple return (assigning to a local unwraps constexpr(None) to Python None).
     return (
         slot_bs_u32_ptr,
         slot_b_scale_ptr,
-        slot_roff_ptr,
+        slot_roff_ptr if has_row_offsets else row_offsets_ptr,
         row_bscale_base,
         eff_step_bits,
         row_safe_1d,

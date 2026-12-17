@@ -1262,9 +1262,15 @@ def test_gpu_uniform_2d_linear_multiproj_and_compile(block_size: int) -> None:
         )
         torch.testing.assert_close(compiled_lin(x4), F.linear(x4, w_v, bias), rtol=0, atol=0)
 
-        # Multi-projection: all-uniform and mixed (partitioned uniform fused + var-row).
+        # Multi-projection: all-uniform (2..4 projs) and mixed (partitioned uniform + var-row).
         w_u2, w_v2 = _make_uniform_and_var_pair(
             96, in_features, block_size=block_size, bytes_per_block=bpb, seed=76620 + block_size
+        )
+        w_u3, w_v3_u = _make_uniform_and_var_pair(
+            64, in_features, block_size=block_size, bytes_per_block=bpb, seed=76621 + block_size
+        )
+        w_u4, w_v4_u = _make_uniform_and_var_pair(
+            32, in_features, block_size=block_size, bytes_per_block=bpb, seed=76622 + block_size
         )
         w_v3 = make_weight(
             64,
@@ -1276,13 +1282,24 @@ def test_gpu_uniform_2d_linear_multiproj_and_compile(block_size: int) -> None:
             row_widths=variable_row_widths(64, block_size),
             seed=76630 + block_size,
         )
-        ref_u2 = linear_projections(x4, [(w_v, bias), (w_v2, None)])
-        out_all_u, launches_u = record_triton_launches(
-            lambda: linear_projections(x4, [(w_u, bias), (w_u2, None)])
-        )
-        for got, exp in zip(out_all_u, ref_u2, strict=True):
-            torch.testing.assert_close(got, exp, rtol=0, atol=0)
-        assert any("trellis" in name and "multi" in name for name in launches_u), launches_u
+        for u_projs, v_projs in (
+            ([(w_u, bias), (w_u2, None)], [(w_v, bias), (w_v2, None)]),
+            (
+                [(w_u, bias), (w_u2, None), (w_u3, None)],
+                [(w_v, bias), (w_v2, None), (w_v3_u, None)],
+            ),
+            (
+                [(w_u, bias), (w_u2, None), (w_u3, None), (w_u4, None)],
+                [(w_v, bias), (w_v2, None), (w_v3_u, None), (w_v4_u, None)],
+            ),
+        ):
+            ref_u = linear_projections(x4, v_projs)
+            out_all_u, launches_u = record_triton_launches(
+                lambda u_projs=u_projs: linear_projections(x4, u_projs)
+            )
+            for got, exp in zip(out_all_u, ref_u, strict=True):
+                torch.testing.assert_close(got, exp, rtol=0, atol=0)
+            assert any("trellis" in name and "multi" in name for name in launches_u), launches_u
 
         ref_mix = linear_projections(x4, [(w_v, bias), (w_v3, None), (w_v2, None)])
         out_mix, launches_m = record_triton_launches(
@@ -1299,6 +1316,45 @@ def test_gpu_uniform_2d_linear_multiproj_and_compile(block_size: int) -> None:
         )
         for got, exp in zip(compiled_mix(x4), ref_mix, strict=True):
             torch.testing.assert_close(got, exp, rtol=0, atol=0)
+
+
+def test_uniform_8gib_stream_bounds_route_to_64bit_decode() -> None:
+    """Uniform >=8 GiB linear bitstreams must skip 32-bit word-offset GEMV/GEMM planners."""
+    from piper_kernels.ops._linear.convrot.trellis._amd import (  # noqa: PLC0415
+        backend as amd_backend,
+    )
+
+    below_8gib_rows = (1 << 27) - 1  # (1 << 33) - 64 bytes
+    at_8gib_rows = 1 << 27  # 1 << 33 bytes (8 GiB exact)
+    above_8gib_rows = (1 << 27) + 1  # (1 << 33) + 64 bytes
+
+    nv_target = AcceleratorTarget("cuda", "sm120")
+    amd_target = AcceleratorTarget("hip", "gfx1201")
+
+    def _inp(target: AcceleratorTarget, rows_n: int, *, num_projs: int = 1) -> LinearPlanInputs:
+        stream_bytes = rows_n * 64
+        return LinearPlanInputs(
+            target=target,
+            rows=1,
+            out_features=rows_n,
+            in_features=256,
+            block_size=256,
+            num_sms=128,
+            group_size=256,
+            num_projs=num_projs,
+            stream_bytes=stream_bytes,
+            min_stream_bytes=stream_bytes,
+            has_row_offsets=False,
+        )
+
+    assert nvidia_backend.BACKEND.plan_prepared(_inp(nv_target, below_8gib_rows)).kernel is not None
+    assert amd_backend.BACKEND.plan_prepared(_inp(amd_target, below_8gib_rows)).kernel is not None
+    for rows_n in (at_8gib_rows, above_8gib_rows):
+        assert nvidia_backend.BACKEND.plan_prepared(_inp(nv_target, rows_n)).kernel is None
+        assert nvidia_backend.BACKEND.plan_multi(_inp(nv_target, rows_n, num_projs=2)) is None
+        assert amd_backend.BACKEND.plan_prepared(_inp(amd_target, rows_n)).kernel is None
+        assert amd_backend.BACKEND.plan_unprepared(_inp(amd_target, rows_n)) is None
+        assert amd_backend.BACKEND.plan_multi(_inp(amd_target, rows_n, num_projs=2)) is None
 
 
 @pytest.mark.gpu

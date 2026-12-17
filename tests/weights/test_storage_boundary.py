@@ -1832,8 +1832,10 @@ def test_trellis_uniform_2d_storage_round_trip_and_slicing_cpu(
     assert "row_offsets" not in wrapped.as_storage()[0]
     torch.testing.assert_close(wrapped.dequantize(), variable.dequantize(), rtol=0, atol=0)
 
-    # O(1) validate_cpu_slots accepts empty dict (zero disk/CPU read).
+    # O(1) validate_cpu_slots accepts empty dict (zero disk/CPU read) and rejects extra slots.
     uniform.validate_cpu_slots({})
+    with pytest.raises(ValueError, match="unexpected CPU slots"):
+        uniform.validate_cpu_slots({"row_offsets": torch.zeros(1, dtype=torch.int32)})
 
     # Zero-CPU-I/O row_slice_plan and col_slice_plan preserve uniform storage.
     row_plan = uniform.row_slice_plan(3, 11)

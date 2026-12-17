@@ -200,3 +200,59 @@ def test_uniform_2d_above_8_6gib_gpu_embedding_uint64_addressing() -> None:
     _verify_large_uniform_gpu_embedding(
         rows, bpb, test_rows, min_vram_gib=12, require_gpu=True, seed=76602
     )
+
+
+@pytest.mark.gpu
+@pytest.mark.usefixtures("large_device_memory")
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm GPU")
+def test_uniform_2d_above_8_6gib_gpu_linear_routes_to_64bit_decode() -> None:
+    """Verify uniform 2-D GPU F.linear >8 GiB routes to 64-bit chunked decode bit-exactly."""
+    from _triton_inspection import record_triton_launches  # noqa: PLC0415
+
+    free_vram, _ = torch.cuda.mem_get_info()
+    if free_vram < 12 * 1024**3:
+        pytest.skip(f"requires >= 12 GiB free VRAM, got {free_vram / 1024**3:.2f} GiB")
+
+    # 1,050,000 * 128 * 64 = 8,601,600,000 bytes > 2**33 (2**31 uint32 words).
+    rows = 1_050_000
+    bpr = 128
+    bpb = 64
+    u32_word_boundary = (1 << 33) // (bpr * bpb)  # 1,048,576
+    test_rows = [0, 1, u32_word_boundary - 1, u32_word_boundary, u32_word_boundary + 1, rows - 1]
+
+    bs_gpu = torch.empty((rows, bpr * bpb), dtype=torch.uint8, device="cuda")
+    bsc_gpu = torch.empty((rows, bpr), dtype=torch.uint8, device="cuda")
+    sc_gpu = torch.ones((rows, 1), dtype=torch.float32, device="cuda")
+    try:
+        expected_raw = _populate_test_rows(bs_gpu, bsc_gpu, sc_gpu, test_rows, seed=76603)
+        weight_gpu = ConvRotTrellisTensor.from_storage(
+            {"bitstreams": bs_gpu, "block_scales": bsc_gpu, "scale": sc_gpu}, _LARGE_META
+        )
+        assert weight_gpu.row_offsets is None
+        x_gpu = torch.randn(1, bpr * 256, dtype=torch.bfloat16, device="cuda") * 0.1
+        expected_cols = []
+        with torch.inference_mode():
+            for row_id in test_rows:
+                r_bs, r_bsc, r_sc = expected_raw[row_id]
+                single = ConvRotTrellisTensor.from_storage(
+                    {
+                        "bitstreams": r_bs.unsqueeze(0).cuda(),
+                        "block_scales": r_bsc.unsqueeze(0).cuda(),
+                        "scale": r_sc.unsqueeze(0).cuda(),
+                    },
+                    _LARGE_META,
+                )
+                expected_cols.append(F.linear(x_gpu, single).squeeze())
+            expected_t = torch.stack(expected_cols)
+
+            y_eager, launches = record_triton_launches(lambda: F.linear(x_gpu, weight_gpu))
+            torch.testing.assert_close(y_eager[0, test_rows], expected_t, rtol=0, atol=0)
+            assert any("trellis_decode_int8_kernel" in name for name in launches), launches
+
+            compiled_lin = torch.compile(F.linear, fullgraph=True, dynamic=True)
+            y_compiled = compiled_lin(x_gpu, weight_gpu)
+            torch.testing.assert_close(y_compiled[0, test_rows], expected_t, rtol=0, atol=0)
+    finally:
+        del bs_gpu, bsc_gpu, sc_gpu
+        gc.collect()
+        torch.cuda.empty_cache()

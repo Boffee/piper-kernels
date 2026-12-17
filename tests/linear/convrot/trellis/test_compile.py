@@ -1524,3 +1524,61 @@ def test_trellis_uniform_linear_compiles_without_spills(
         has_row_offsets=False,
     )
     assert kernels
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() and torch.version.hip is None),
+    reason="requires NVIDIA CUDA GPU",
+)
+def test_gpu_nvidia_gemv_guards_8gib_word_offset_wrap() -> None:
+    """Verify NVIDIA GEMV rejects rows reaching >=8 GiB instead of wrapping int32 word offsets."""
+    from piper_kernels.ops._linear.convrot.trellis._nvidia.kernels import (  # noqa: PLC0415
+        trellis_dp4a_w8a8_gemv_nvidia_kernel,
+    )
+
+    gen = torch.Generator(device="cpu").manual_seed(77101)
+    bpr = 16
+    bs = torch.randint(0, 256, (1024,), dtype=torch.uint8, generator=gen).cuda()
+    b_scale = torch.full((4, bpr), 32, dtype=torch.uint8, device="cuda")
+    r_scale = torch.ones(4, dtype=torch.float32, device="cuda")
+    x_q = torch.randint(-64, 64, (1, bpr * 256), dtype=torch.int8, generator=gen).cuda()
+    x_sc = torch.ones(1, dtype=torch.float32, device="cuda")
+    # Row 0 sits at 0..1024 B (valid); rows 2..3 reach 2**33 B and 2**33+1024 B (>= 2**31 words)
+    # inside a >8 GiB arena and must be safely masked to 0 rather than wrapping int32 negative.
+    roff = torch.tensor(
+        [0, 64, (1 << 29) - 64, 1 << 29, (1 << 29) + 64], dtype=torch.int32, device="cuda"
+    )
+    out = torch.full((1, 4), 123.0, dtype=torch.bfloat16, device="cuda")
+    trellis_dp4a_w8a8_gemv_nvidia_kernel[(1,)](
+        x_q.view(-1).view(torch.uint32),
+        x_sc,
+        bs,
+        b_scale,
+        r_scale,
+        roff,
+        out,
+        out,
+        None,
+        None,
+        1,
+        4,
+        bpr,
+        (1 << 33) + 2048,
+        1,
+        0,
+        block_m=1,
+        block_k=128,
+        block_size=256,
+        rows_per_warp=1,
+        num_warps_cfg=4,
+        has_bias=False,
+        is_splitk=False,
+        warps_k=1,
+        has_row_offsets=True,
+        num_warps=4,
+    )
+    torch.cuda.synchronize()
+    # Row 0 decodes valid data; rows 1 (width > 192), 2 (end == 2**33), and 3 (start == 2**33)
+    # must produce exact 0 without out-of-bounds memory faults.
+    assert out[0, 1:].tolist() == [0.0, 0.0, 0.0]
