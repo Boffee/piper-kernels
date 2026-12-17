@@ -335,6 +335,11 @@ def resolve_trellis_3d_slot_meta(
     return Trellis3DSlotMeta(int(qdata.numel()), int(row_offsets.stride(0)), 0, 0, True)
 
 
+_UNIFORM_BPB_SPEC: dict[int, tuple[int, int, int]] = {
+    size: (*stored_bytes_bounds(size), block_width_step(size)) for size in VALID_BLOCK_SIZES
+}
+
+
 def validate_uniform_trellis_row_bytes(
     block_size: int,
     blocks_per_row: int,
@@ -343,7 +348,12 @@ def validate_uniform_trellis_row_bytes(
     prefix: str,
 ) -> int:
     """Validate uniform Trellis ``row_bytes`` divisibility and rung width; return ``bpb``."""
-    resolved = validate_block_size(block_size)
+    spec = _UNIFORM_BPB_SPEC.get(block_size) if type(block_size) is int else None
+    if spec is None:
+        resolved = validate_block_size(block_size)
+        spec = _UNIFORM_BPB_SPEC[resolved]
+    else:
+        resolved = block_size
     if blocks_per_row == 0:
         if row_bytes != 0:
             raise ValueError(
@@ -357,6 +367,13 @@ def validate_uniform_trellis_row_bytes(
             f"blocks_per_row ({blocks_per_row})"
         )
     bytes_per_block = row_bytes // blocks_per_row
+    min_bpb, max_bpb, step_bytes = spec
+    if (
+        type(bytes_per_block) is int
+        and min_bpb <= bytes_per_block <= max_bpb
+        and bytes_per_block % step_bytes == 0
+    ):
+        return bytes_per_block
     TrellisLayout.from_storage(resolved, bytes_per_block)
     return bytes_per_block
 

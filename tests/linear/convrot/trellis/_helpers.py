@@ -204,7 +204,7 @@ def assert_gpu_small_batch_matches(
         weight.bitstreams.cpu(),
         weight.block_scales.cpu(),
         weight.scale.cpu(),
-        weight.row_offsets.cpu(),
+        None if weight.row_offsets is None else weight.row_offsets.cpu(),
         None if bias is None else bias.cpu(),
         weight.block_size,
         weight.group_size,

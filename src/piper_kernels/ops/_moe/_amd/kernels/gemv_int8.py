@@ -510,10 +510,10 @@ def _decode_pair_bpr(
             else wb_a
         )
         ne_a, rw_a, wpb_a, sb_a, loff_a = prep_b64_row_2d(
-            rel_a, wb_a, sbase, vbase & na_ok, bpr, t_2d, z_i32, z_i64, True
+            rel_a, wb_a, sbase, vbase & na_ok, bpr, t_2d, z_i32, z_i64, True, has_row_offsets
         )
         ne_b, rw_b, wpb_b, sb_b, loff_b = prep_b64_row_2d(
-            rel_b, wb_b, sbase, vbase & nb_ok, bpr, t_2d, z_i32, z_i64, True
+            rel_b, wb_b, sbase, vbase & nb_ok, bpr, t_2d, z_i32, z_i64, True, has_row_offsets
         )
         pa_bs, pb_bs = bs_u32_ptr + rw_a, bs_u32_ptr + rw_b
         wa0 = load_b64_evict(pa_bs, loff_a)
@@ -797,7 +797,7 @@ def _decode_pipelined_row(
             has_row_offsets=has_row_offsets,
         )
         ne1, rw1, wpb1, sb1, loff1 = prep_b64_row_2d(
-            rel1, wb1, sbase, row_ok, bpr, t_2d, z_i32, z_i64, True
+            rel1, wb1, sbase, row_ok, bpr, t_2d, z_i32, z_i64, True, has_row_offsets
         )
         base1, wpb1_64 = rw1 + loff1, wpb1.to(gl.int64)
         bs1 = load_bscales_u32_4(bscale_u32, (bs_slot + next_row_safe * bpr) >> 2, bpr // 4)

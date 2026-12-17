@@ -2237,3 +2237,52 @@ def test_nvidia_m1_fused_up_swiglu_schedule_policy() -> None:
                         assert plan.decode_plan.launch_fused_up.keywords["spec"].maxnreg == (
                             64 if arch >= 120 else None
                         )
+
+
+def test_moe_ffn_rejects_mutated_quantized_wrappers() -> None:
+    """``moe_ffn`` rejects mutated wrapper invariants and corrupted storage before launch."""
+    x = torch.randn((1, 128), dtype=torch.bfloat16)
+    ids = torch.tensor([[0, 1]], dtype=torch.int32)
+    wts = torch.tensor([[0.5, 0.5]], dtype=torch.bfloat16)
+
+    for weights in (
+        make_trellis_moe_weights(2, 128, 128, group_size=64, dtype=torch.bfloat16, seed=771),
+        make_moe_weights(
+            2, 128, 128, weight_format="convrot_int8", group_size=64, dtype=torch.bfloat16, seed=772
+        ),
+    ):
+        gu = weights.gate_up
+        dn = weights.down
+        assert isinstance(gu, (ConvRotTrellisTensor, ConvRotInt8Tensor))
+        assert isinstance(dn, (ConvRotTrellisTensor, ConvRotInt8Tensor))
+
+        gu.transposed = True
+        try:
+            with pytest.raises(NotImplementedError, match="transpose"):
+                moe_ffn(x, gu, dn, ids, wts)
+        finally:
+            gu.transposed = False
+
+        gu.act_per_tensor_scale = torch.tensor(1.0, dtype=torch.float32)
+        try:
+            with pytest.raises(ValueError, match="act_per_tensor_scale"):
+                moe_ffn(x, gu, dn, ids, wts)
+        finally:
+            gu.act_per_tensor_scale = None
+
+        orig_scale = gu.scale
+        gu.scale = orig_scale.squeeze(2)
+        try:
+            with pytest.raises(ValueError, match=r"scale must .*shape"):
+                moe_ffn(x, gu, dn, ids, wts)
+        finally:
+            gu.scale = orig_scale
+
+        if isinstance(gu, ConvRotTrellisTensor):
+            orig_bs = gu.bitstreams
+            gu.bitstreams = orig_bs[..., :-1]
+            try:
+                with pytest.raises(ValueError, match="bitstreams"):
+                    moe_ffn(x, gu, dn, ids, wts)
+            finally:
+                gu.bitstreams = orig_bs
