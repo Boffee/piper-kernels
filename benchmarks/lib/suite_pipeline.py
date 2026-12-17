@@ -167,9 +167,9 @@ class Pipeline(torch.nn.Module):
 class CaptureFusion(CustomInferenceAwareGraphPass):
     """Require the advertised direct fused projection/output ops, and report the window."""
 
-    def __init__(self, *, sparse: bool) -> None:
-        family = "convrot_int8_sparse_piper" if sparse else "convrot_int8_piper"
-        self.prefix = f"piper_kernels.{family}"
+    def __init__(self, *, sparse: bool = False) -> None:
+        self.sparse = sparse
+        self.prefix = "piper_kernels.convrot_int8_sparse_piper"
         self.output_target = f"{self.prefix}_projected_query_attention_output.default"
         self.calls = 0
         self.targets: list[str] = []
@@ -222,16 +222,17 @@ def _unsupported_reason(case: PipelineCase, device: torch.device) -> str | None:
 
     target = AcceleratorTarget.from_device(device)
     has_linear = supports_native_backend("convrot_int8_linear", target)
+    if not supports_native_backend("convrot_int8_sparse_piper", target):
+        return "native projection backend is unavailable for this device/head dimension"
     if case.keep_ratio is not None:
-        if not supports_native_backend("convrot_int8_sparse_piper", target):
-            return "native projection backend is unavailable for this device/head dimension"
         if not (supports_native_backend("sparse_piper", target) and has_linear):
             return "native sparse attention/output backend is unavailable"
         return None
-
-    if not supports_native_backend("convrot_int8_piper", target):
-        return "native projection backend is unavailable for this device/head dimension"
-    if not (supports_native_backend("piper", target) and has_linear):
+    if not (
+        supports_native_backend("piper", target)
+        and supports_native_backend("sparse_piper", target)
+        and has_linear
+    ):
         return "native dense attention/output backend is unavailable"
     return None
 

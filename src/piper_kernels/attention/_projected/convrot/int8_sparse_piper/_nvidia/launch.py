@@ -55,7 +55,7 @@ def launch_query(
     """Fill per-token INT8 queries, scales, and Q64 summaries via NVIDIA Gluon."""
     query, query_scale, query_summary = operands.out
     batch, heads, storage_sequence_length, _head_dim = query.shape
-    if batch == 0:
+    if batch == 0 or operands.chunk_rows == 0:
         return
     mask_block_lengths = operands.block_lengths is not None
 
@@ -76,7 +76,7 @@ def launch_query(
                 operands.sin,
                 query,
                 query_scale,
-                query_summary,
+                query_summary if operands.emit_summaries else query_scale,
                 operands.block_lengths if mask_block_lengths else query_scale,
                 operands.input_qdata.shape[1],
                 row_block_offset,
@@ -91,6 +91,7 @@ def launch_query(
                 mean_pool_summary=operands.routing_mode == _MEAN_ROUTING,
                 mask_block_lengths=mask_block_lengths,
                 mask_rows=mask_rows,
+                emit_summaries=operands.emit_summaries,
                 num_warps=launch.num_warps,
             )
 
@@ -109,7 +110,7 @@ def launch_key(
     key, key_scale, key_center, key_center_scale, key_summary, key_aux = operands.out
     batch, heads, storage_sequence_length, _head_dim = key.shape
     sequence_length = operands.input_qdata.shape[1]
-    if batch == 0:
+    if batch == 0 or sequence_length == 0:
         return
     mask_block_lengths = operands.block_lengths is not None
 
@@ -132,8 +133,8 @@ def launch_key(
                 key_scale,
                 key_center,
                 key_center_scale,
-                key_summary,
-                key_aux,
+                key_summary if operands.emit_summaries else key_scale,
+                key_aux if operands.emit_summaries else key_scale,
                 operands.block_lengths if mask_block_lengths else key_scale,
                 sequence_length,
                 row_block_offset,
@@ -145,6 +146,7 @@ def launch_key(
                 mean_pool_summary=operands.routing_mode == _MEAN_ROUTING,
                 mask_block_lengths=mask_block_lengths,
                 mask_rows=mask_rows,
+                emit_summaries=operands.emit_summaries,
                 num_warps=launch.num_warps,
             )
 
@@ -164,7 +166,8 @@ def launch_value(
     """Fill 5-D tile-packed INT8 values, per-token multipliers, and BF16 tile means via Gluon."""
     value, value_scale_multiplier, value_mean = operands.out
     batch, heads, storage_tiles, _head_dim = value_mean.shape
-    if batch == 0:
+    sequence_length = operands.input_qdata.shape[1]
+    if batch == 0 or sequence_length == 0:
         return
     mask_block_lengths = operands.block_lengths is not None
 

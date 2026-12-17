@@ -19,8 +19,7 @@ Numerical boundaries:
   windows retain global row coordinates for causal masking. Window shapes and output
   strides can change FMA contraction and final rounding; cross-backend bitwise
   equality is not guaranteed. Preparation and attention reductions are numerical work,
-  not implicit input validation; changes here must stay aligned with
-  ``piper_kernels.attention._projected.convrot.int8_piper``.
+  not implicit input validation.
 """
 
 # Triton JIT kernels do not use Python runtime type annotations or narrow signatures.

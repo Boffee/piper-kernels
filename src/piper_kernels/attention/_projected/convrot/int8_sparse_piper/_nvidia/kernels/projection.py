@@ -179,6 +179,7 @@ def int8_sparse_piper_project_query_nvidia_kernel(
     mean_pool_summary: gl.constexpr,
     mask_block_lengths: gl.constexpr,
     mask_rows: gl.constexpr,
+    emit_summaries: gl.constexpr = True,
 ):
     """Project a Q window tile and emit per-token INT8 rows, scales, and Q64 summaries."""
     head = gl.program_id(0)
@@ -204,33 +205,40 @@ def int8_sparse_piper_project_query_nvidia_kernel(
         mask_rows,
     )
 
-    values, maximum, minimum, _row_valid = _summarize_blocks(
-        values,
-        positions,
-        features,
-        first_row,
-        query_sequence_end,
-        block_lengths_ptr,
-        mean_pool_summary,
-        mask_block_lengths,
-        mask_rows,
-        not isinstance(input_ptr, tma.tensor_descriptor),
-    )
-    summary = maximum
-    if not mean_pool_summary:
-        summary += minimum
-
     batch_head = batch * heads + head
-    blocks: gl.constexpr = _GL_BLOCK_M // _GL_TILE_ROWS
-    # Store routing summaries before the Hadamard transform so they do not stay live
-    # alongside smoothed Q rows in the 255-register tail epilogue.
-    fragments.store_summaries(
-        query_summary_ptr + batch_head * storage_tiles * _GL_HEAD_DIM,
-        summary,
-        row_block * blocks,
-        storage_tiles,
-        mask_rows,
-    )
+    if emit_summaries:
+        values, maximum, minimum, _row_valid = _summarize_blocks(
+            values,
+            positions,
+            features,
+            first_row,
+            query_sequence_end,
+            block_lengths_ptr,
+            mean_pool_summary,
+            mask_block_lengths,
+            mask_rows,
+            not isinstance(input_ptr, tma.tensor_descriptor),
+        )
+        summary = maximum
+        if not mean_pool_summary:
+            summary += minimum
+
+        blocks: gl.constexpr = _GL_BLOCK_M // _GL_TILE_ROWS
+        # Store routing summaries before the Hadamard transform so they do not stay live
+        # alongside smoothed Q rows in the 255-register tail epilogue.
+        fragments.store_summaries(
+            query_summary_ptr + batch_head * storage_tiles * _GL_HEAD_DIM,
+            summary,
+            row_block * blocks,
+            storage_tiles,
+            mask_rows,
+        )
+    elif mask_rows:
+        rows = first_row + gl.arange(0, _GL_BLOCK_M, gl.SliceLayout(1, _GL_FEATURE_LAYOUT))
+        row_valid = _valid_rows(
+            rows, positions, query_sequence_end, block_lengths_ptr, mask_block_lengths
+        )
+        values = gl.where(row_valid[:, None], values, 0.0)
 
     smoothed = fragments.signed_hadamard(values, features)
     raw_scale = piper_int8_scale(gl.max(gl.abs(smoothed), axis=1))
@@ -345,6 +353,7 @@ def int8_sparse_piper_project_key_nvidia_kernel(
     mean_pool_summary: gl.constexpr,
     mask_block_lengths: gl.constexpr,
     mask_rows: gl.constexpr,
+    emit_summaries: gl.constexpr = True,
 ):
     """Project a K tile and emit K64-centered INT8 keys, scales, centers, and summaries."""
     head = gl.program_id(0)
@@ -370,30 +379,41 @@ def int8_sparse_piper_project_key_nvidia_kernel(
         mask_rows,
     )
 
-    values, key_summary, key_aux, row_valid = _summarize_blocks(
-        values,
-        positions,
-        features,
-        first_row,
-        logical_sequence_length,
-        block_lengths_ptr,
-        mean_pool_summary,
-        mask_block_lengths,
-        mask_rows,
-        True,
-    )
-
     batch_head = batch * heads + head
     tiles: gl.constexpr = _GL_BLOCK_M // _GL_TILE_ROWS
     first_tile = row_block * tiles
-    tile_row = batch_head * storage_tiles
-    fragments.store_summaries(
-        key_summary_ptr + tile_row * _GL_HEAD_DIM, key_summary, first_tile, storage_tiles, mask_rows
-    )
-    if not mean_pool_summary:
-        fragments.store_summaries(
-            key_aux_ptr + tile_row * _GL_HEAD_DIM, key_aux, first_tile, storage_tiles, mask_rows
+    if emit_summaries:
+        values, key_summary, key_aux, row_valid = _summarize_blocks(
+            values,
+            positions,
+            features,
+            first_row,
+            logical_sequence_length,
+            block_lengths_ptr,
+            mean_pool_summary,
+            mask_block_lengths,
+            mask_rows,
+            True,
         )
+        tile_row = batch_head * storage_tiles
+        fragments.store_summaries(
+            key_summary_ptr + tile_row * _GL_HEAD_DIM,
+            key_summary,
+            first_tile,
+            storage_tiles,
+            mask_rows,
+        )
+        if not mean_pool_summary:
+            fragments.store_summaries(
+                key_aux_ptr + tile_row * _GL_HEAD_DIM, key_aux, first_tile, storage_tiles, mask_rows
+            )
+    else:
+        rows = first_row + gl.arange(0, _GL_BLOCK_M, gl.SliceLayout(1, _GL_FEATURE_LAYOUT))
+        row_valid = _valid_rows(
+            rows, positions, logical_sequence_length, block_lengths_ptr, mask_block_lengths
+        )
+        if mask_rows:
+            values = gl.where(row_valid[:, None], values, 0.0)
 
     rotated = gl.reshape(
         fragments.signed_hadamard(values, features), [tiles, _GL_TILE_ROWS, _GL_HEAD_DIM]

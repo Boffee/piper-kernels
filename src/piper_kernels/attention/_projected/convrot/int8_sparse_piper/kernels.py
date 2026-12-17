@@ -72,6 +72,7 @@ def int8_sparse_piper_project_query_kernel(
     round_rsqrt_to_nearest: tl.constexpr = False,
     group_m: tl.constexpr = 0,
     bias_ptr=None,
+    emit_summaries: tl.constexpr = True,
 ):
     """Project a Q64 tile and emit per-token INT8 queries plus route summaries."""
     tl.static_assert(block_m == 64)
@@ -138,6 +139,7 @@ def int8_sparse_piper_project_query_kernel(
         heads_per_program,
         head_dim,
         block_m,
+        emit_summaries=emit_summaries,
     )
 
 
@@ -177,6 +179,7 @@ def int8_sparse_piper_project_key_kernel(
     round_rsqrt_to_nearest: tl.constexpr = False,
     group_m: tl.constexpr = 0,
     bias_ptr=None,
+    emit_summaries: tl.constexpr = True,
 ):
     """Project K tiles and emit K64-centered INT8 keys, scales, centers, and route summaries."""
     tl.static_assert(block_m % _JIT_VALUE_TILE_ROWS == 0)
@@ -239,6 +242,7 @@ def int8_sparse_piper_project_key_kernel(
         head_dim,
         block_m,
         _JIT_VALUE_TILE_ROWS,
+        emit_summaries=emit_summaries,
     )
 
 

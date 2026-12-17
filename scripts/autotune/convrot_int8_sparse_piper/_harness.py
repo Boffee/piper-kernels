@@ -116,8 +116,8 @@ def workloads_for_shape(
 ) -> tuple[ProjectionWorkloadSpec, ...]:
     """Return representative aligned or unaligned workloads for ``(head_dim, gluon_eligible)``.
 
-    Mirrors ``convrot_int8_piper`` H3/transformer grids so block_m=128 Gluon and
-    block_m=64 Triton schedules are compared at realistic GPU occupancy.
+    Mirrors H3/transformer grids so block_m=128 Gluon and block_m=64 Triton
+    schedules are compared at realistic GPU occupancy.
     """
     head_dim, gluon_eligible = shape
     rotary_dim = 0 if operation == "value" else (48 if head_dim == 64 else 96)

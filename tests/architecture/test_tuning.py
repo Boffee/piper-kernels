@@ -13,11 +13,7 @@ import pytest
 from .test_archetypes import four_role_vendor_tuning_modules
 
 # Vendor tuning modules intentionally supporting a strict subset of canonical GPUs.
-_EXPECTED_SUBSET_ARCHS: dict[str, frozenset[str]] = {
-    "piper_kernels.attention._projected.convrot.int8_piper._nvidia.tuning": frozenset(
-        {"sm89", "sm120", "sm121"}
-    ),
-}
+_EXPECTED_SUBSET_ARCHS: dict[str, frozenset[str]] = {}
 
 
 def _stage_vocabulary_violations(

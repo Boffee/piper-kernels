@@ -112,6 +112,7 @@ def store_query_tile(
     heads_per_program: tl.constexpr,
     head_dim: tl.constexpr,
     block_m: tl.constexpr,
+    emit_summaries: tl.constexpr = True,
 ):
     """Per-token quantize and store one transformed sparse-Piper query tile and route summary."""
     # Head-major operands can exceed 2**31 elements for long video sequences.
@@ -125,26 +126,27 @@ def store_query_tile(
         )
     if mask_block_lengths or mask_ragged_tail:
         values = tl.where(valid_rows[:, None, None], values, 0.0)
-    summary_values = tl.reshape(
-        tl.permute(values, (1, 0, 2)),
-        (heads_per_program, 1, block_m, head_dim),
-    )
-    summary, _summary_aux = summarize_block_tiles(
-        summary_values,
-        tl.reshape(valid_rows, (1, block_m)),
-        mean_pool_summary,
-        tl.constexpr(True),
-    )
-    summary = tl.reshape(summary, (heads_per_program, head_dim))
-    summary_offsets = (
-        (batch * heads + head_offsets[:, None]) * (storage_sequence_length // block_m)
-        + storage_query_block
-    ) * head_dim + feature_offsets[None, :]
-    tl.store(
-        query_summary_ptr + summary_offsets,
-        summary,
-        mask=head_offsets[:, None] < heads,
-    )
+    if emit_summaries:
+        summary_values = tl.reshape(
+            tl.permute(values, (1, 0, 2)),
+            (heads_per_program, 1, block_m, head_dim),
+        )
+        summary, _summary_aux = summarize_block_tiles(
+            summary_values,
+            tl.reshape(valid_rows, (1, block_m)),
+            mean_pool_summary,
+            tl.constexpr(True),
+        )
+        summary = tl.reshape(summary, (heads_per_program, head_dim))
+        summary_offsets = (
+            (batch * heads + head_offsets[:, None]) * (storage_sequence_length // block_m)
+            + storage_query_block
+        ) * head_dim + feature_offsets[None, :]
+        tl.store(
+            query_summary_ptr + summary_offsets,
+            summary,
+            mask=head_offsets[:, None] < heads,
+        )
 
     row_valid = (head_offsets[:, None] < heads) & valid_rows[None, :]
     quantized, stored_scale = qk_quantization.quantize_query_per_token_tile(
@@ -198,6 +200,7 @@ def store_key_tile(
     head_dim: tl.constexpr,
     block_m: tl.constexpr,
     scale_rows: tl.constexpr,
+    emit_summaries: tl.constexpr = True,
 ):
     """K64-mean-center, per-token quantize, and store one sparse-Piper key tile and summaries."""
     head_offsets = head_offsets.to(tl.int64)
@@ -219,21 +222,29 @@ def store_key_tile(
         values,
         0.0,
     )
-    grouped = tl.reshape(
-        tl.permute(values, (1, 0, 2)),
-        (
-            heads_per_program,
-            block_m // scale_rows,
-            scale_rows,
-            head_dim,
-        ),
-    )
-    key_summary, key_aux = summarize_block_tiles(
-        grouped,
-        valid,
-        mean_pool_summary,
-        tl.constexpr(False),
-    )
+    tile_count = storage_sequence_length // scale_rows
+    tile_base_offsets = (batch * heads + head_offsets[:, None]) * tile_count + tile_offsets[None, :]
+    tile_mask = (head_offsets[:, None] < heads) & (tile_offsets[None, :] < tile_count)
+    if emit_summaries:
+        grouped = tl.reshape(
+            tl.permute(values, (1, 0, 2)),
+            (
+                heads_per_program,
+                block_m // scale_rows,
+                scale_rows,
+                head_dim,
+            ),
+        )
+        key_summary, key_aux = summarize_block_tiles(
+            grouped,
+            valid,
+            mean_pool_summary,
+            tl.constexpr(False),
+        )
+        summary_offsets = tile_base_offsets[:, :, None] * head_dim + feature_offsets[None, None, :]
+        tl.store(key_summary_ptr + summary_offsets, key_summary, mask=tile_mask[:, :, None])
+        if not mean_pool_summary:
+            tl.store(key_aux_ptr + summary_offsets, key_aux, mask=tile_mask[:, :, None])
 
     quantized, key_scale, center_0, center_1, center_scale_0, center_scale_1 = (
         qk_quantization.quantize_tile_centered_key_tile(
@@ -264,9 +275,6 @@ def store_key_tile(
     ) * storage_sequence_length + seq_64[None, :]
     tl.store(key_scale_ptr + token_scale_offsets, key_scale, mask=row_mask)
 
-    tile_count = storage_sequence_length // scale_rows
-    tile_base_offsets = (batch * heads + head_offsets[:, None]) * tile_count + tile_offsets[None, :]
-    tile_mask = (head_offsets[:, None] < heads) & (tile_offsets[None, :] < tile_count)
     center_offsets_0 = (tile_base_offsets * 2)[:, :, None] * head_dim + feature_offsets[
         None, None, :
     ]
@@ -275,10 +283,6 @@ def store_key_tile(
     tl.store(key_center_ptr + center_offsets_1, center_1, mask=tile_mask[:, :, None])
     tl.store(key_center_scale_ptr + tile_base_offsets * 2, center_scale_0, mask=tile_mask)
     tl.store(key_center_scale_ptr + tile_base_offsets * 2 + 1, center_scale_1, mask=tile_mask)
-    summary_offsets = tile_base_offsets[:, :, None] * head_dim + feature_offsets[None, None, :]
-    tl.store(key_summary_ptr + summary_offsets, key_summary, mask=tile_mask[:, :, None])
-    if not mean_pool_summary:
-        tl.store(key_aux_ptr + summary_offsets, key_aux, mask=tile_mask[:, :, None])
 
 
 @triton.jit

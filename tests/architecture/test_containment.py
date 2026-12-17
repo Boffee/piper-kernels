@@ -61,10 +61,6 @@ REGISTERED_CUSTOM_OPS: frozenset[str] = frozenset(
         "piper_kernels::convrot_int8_linear",
         "piper_kernels::convrot_int8_linear_prepared",
         "piper_kernels::convrot_int8_linear_projections",
-        "piper_kernels::convrot_int8_piper_project_key",
-        "piper_kernels::convrot_int8_piper_project_value",
-        "piper_kernels::convrot_int8_piper_projected_query_attention_output",
-        "piper_kernels::convrot_int8_piper_projected_query_attention_residual_add_",
         "piper_kernels::convrot_int8_prepare_input",
         "piper_kernels::convrot_int8_sparse_piper_project_key",
         "piper_kernels::convrot_int8_sparse_piper_project_value",
@@ -138,11 +134,6 @@ _BLESSED_TEST_ROLE_SEAMS: frozenset[str] = frozenset(
 # Remaining whitebox private-plumbing imports in tests/ (exempting canonical role seams,
 # Layer 0 / layout facades, vendor tuning/backend, and compile seams in test_*compile*.py).
 _TEST_PRIVATE_IMPORT_MAX: dict[str, int] = {
-    "tests/attention/convrot_int8_piper/test_compile.py": 1,
-    "tests/attention/convrot_int8_piper/test_context.py": 1,
-    "tests/attention/convrot_int8_piper/test_gluon.py": 1,
-    "tests/attention/convrot_int8_piper/test_output.py": 1,
-    "tests/attention/convrot_int8_piper/test_query.py": 1,
     "tests/attention/convrot_int8_sparse_piper/test_backend.py": 3,
     "tests/attention/convrot_int8_sparse_piper/test_compile.py": 1,
     "tests/attention/convrot_int8_sparse_piper/test_gluon.py": 1,
@@ -173,7 +164,6 @@ _TEST_PRIVATE_IMPORT_MAX: dict[str, int] = {
 
 # Legacy private-global monkeypatch ceilings in tests/ (lower/delete as tests decouple).
 _TEST_PRIVATE_MONKEYPATCH_MAX: dict[str, int] = {
-    "tests/attention/convrot_int8_piper/test_gluon.py": 4,
     "tests/attention/convrot_int8_sparse_piper/test_backend.py": 9,
     "tests/attention/convrot_int8_sparse_piper/test_gluon.py": 2,
     "tests/attention/piper_attention/test_dispatch.py": 1,
