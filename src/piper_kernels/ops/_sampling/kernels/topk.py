@@ -45,7 +45,7 @@ def _store_topk_row(out_vals_ptr, out_ids_ptr, row_i64, k, vals, ids, fast_k: tl
 
 
 @triton.jit
-def sampling_topk_stage1_stats_kernel(
+def sampling_topk_stats_kernel(
     logits_ptr,
     chunk_max_ptr,
     chunk_arg_ptr,
@@ -59,7 +59,7 @@ def sampling_topk_stage1_stats_kernel(
     hist_bins: tl.constexpr,
     bin_scale: tl.constexpr,
 ):
-    """Stage 1a for ``vocab_topk``: chunked raw-logit max, argmax key, and gap histogram."""
+    """Chunked raw-logit max, argmax key, and gap histogram for ``vocab_topk``."""
     row = tl.program_id(0)
     chunk_id = tl.program_id(1)
     row_i64 = row.to(tl.int64)
@@ -106,7 +106,7 @@ def sampling_topk_stage1_stats_kernel(
 
 
 @triton.jit
-def sampling_topk_stage1_reduce_kernel(
+def sampling_topk_reduce_kernel(
     chunk_max_ptr,
     chunk_arg_ptr,
     chunk_anchor_ptr,
@@ -127,7 +127,7 @@ def sampling_topk_stage1_reduce_kernel(
     max_chunks: tl.constexpr,
     chunk_tile: tl.constexpr,
 ):
-    """Stage 1b for ``vocab_topk``: reduce chunks, resolve k=1/all--inf, merge hist, pick tau."""
+    """Reduce chunks, resolve k=1/all--inf, merge hist, and pick tau for ``vocab_topk``."""
     row = tl.program_id(0)
     row_i64 = row.to(tl.int64)
     row_c_base = row_i64 * num_chunks
@@ -215,7 +215,7 @@ def sampling_topk_stage1_reduce_kernel(
 
 
 @triton.jit
-def sampling_topk_stage3_compact_kernel(
+def sampling_topk_compact_kernel(
     logits_ptr,
     tau_ptr,
     cnt_ptr,
@@ -226,7 +226,7 @@ def sampling_topk_stage3_compact_kernel(
     block_v: tl.constexpr,
     compact_cap: tl.constexpr,
 ):
-    """Stage 2 for ``vocab_topk``: compact raw tokens with ``z >= tau`` into ``cand_keys``."""
+    """Pass 2 for ``vocab_topk``: compact raw tokens with ``z >= tau`` into ``cand_keys``."""
     row = tl.program_id(0)
     chunk_id = tl.program_id(1)
     row_i64 = row.to(tl.int64)
@@ -259,7 +259,7 @@ def sampling_topk_stage3_compact_kernel(
 
 
 @triton.jit
-def sampling_topk_stage4_top64_kernel(
+def sampling_topk_top64_kernel(
     cand_keys_ptr,
     cnt_ptr,
     tau_ptr,
@@ -270,7 +270,7 @@ def sampling_topk_stage4_top64_kernel(
     fast_k: tl.constexpr,
     compact_cap: tl.constexpr,
 ):
-    """Stage 4 for ``vocab_topk``: ``tl.topk(256, 64)`` and write sorted ``(vals, ids)``."""
+    """Fast path for ``vocab_topk``: ``tl.topk(256, 64)`` and write sorted ``(vals, ids)``."""
     row = tl.program_id(0)
     row_i64 = row.to(tl.int64)
     if tl.load(resolved_ptr + row_i64) != 0:
@@ -290,7 +290,7 @@ def sampling_topk_stage4_top64_kernel(
 
 
 @triton.jit
-def sampling_topk_stage5_fallback_kernel(
+def sampling_topk_fallback_kernel(
     logits_ptr,
     fb_bounds_ptr,
     resolved_ptr,
@@ -305,7 +305,7 @@ def sampling_topk_stage5_fallback_kernel(
     block_v: tl.constexpr,
     radix_bins: tl.constexpr,
 ):
-    """Guarded Stage 5: exact 8-bit radix top-k over ``[-inf, +inf]`` for unresolved rows."""
+    """Guarded fallback: exact 8-bit radix top-k over ``[-inf, +inf]`` for unresolved rows."""
     row = tl.program_id(0)
     row_i64 = row.to(tl.int64)
     if tl.load(resolved_ptr + row_i64) != 0:

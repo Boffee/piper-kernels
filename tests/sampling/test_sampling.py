@@ -219,7 +219,7 @@ def test_gpu_sample_fast_path_parity_and_launches(dtype: torch.dtype, vocab_size
     logits = torch.randn(4, vocab_size, device="cuda", dtype=dtype)
     logits_orig = logits.clone()
 
-    # Greedy (T = 0): verifies argmax + raw T=1 softmax prob + 2-launch path (no Stage 3).
+    # Greedy (T = 0): verifies argmax + raw T=1 softmax prob + 2-launch path (no compact/fallback).
     with capture_triton_launches() as launches_g:
         tok_g, prob_g = top_k_top_p_sample(
             logits, temperature=0.0, seed=7, pos=3, return_probs=True
@@ -229,10 +229,10 @@ def test_gpu_sample_fast_path_parity_and_launches(dtype: torch.dtype, vocab_size
     )
     assert torch.equal(tok_g, ref_tok_g)
     torch.testing.assert_close(prob_g, ref_prob_g, atol=1e-5, rtol=1e-5)
-    assert "sampling_vocab_stage1_stats_kernel" in launches_g
-    assert "sampling_vocab_stage1_reduce_kernel" in launches_g
-    assert "sampling_vocab_stage3_compact_kernel" not in launches_g
-    assert "sampling_stage5_fallback_kernel" not in launches_g
+    assert "sampling_vocab_stats_kernel" in launches_g
+    assert "sampling_vocab_reduce_kernel" in launches_g
+    assert "sampling_vocab_compact_kernel" not in launches_g
+    assert "sampling_sample_fallback_kernel" not in launches_g
 
     # Bounded top_k = 20 + top_p = 0.8 + min_p = 0.05: 2 launches only, bit-exact token parity.
     with capture_triton_launches() as launches_s:
@@ -258,15 +258,15 @@ def test_gpu_sample_fast_path_parity_and_launches(dtype: torch.dtype, vocab_size
     )
     assert torch.equal(tok_s, ref_tok_s)
     torch.testing.assert_close(prob_s, ref_prob_s, atol=1e-5, rtol=1e-5)
-    assert "sampling_vocab_stage4_top64_kernel" in launches_s
+    assert "sampling_vocab_top64_kernel" in launches_s
     assert torch.equal(logits, logits_orig)
 
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not _gpu_available(), reason="requires CUDA/ROCm GPU")
-def test_gpu_sample_stage3_unbounded_ties_and_all_neginf() -> None:
+def test_gpu_sample_fallback_unbounded_ties_and_all_neginf() -> None:
     torch.manual_seed(202)
-    # 1. Flat logits with top_k=None, top_p=0.95 -> forces Stage 3 exact binary search.
+    # 1. Flat logits with top_k=None, top_p=0.95 -> forces fallback exact binary search.
     flat = torch.randn(6, 4096, device="cuda", dtype=torch.float32) * 0.05
     with capture_triton_launches() as launches:
         tok, prob = top_k_top_p_sample(
@@ -275,7 +275,7 @@ def test_gpu_sample_stage3_unbounded_ties_and_all_neginf() -> None:
     rtok, rprob = top_k_top_p_sample_reference(
         flat, temperature=1.0, top_k=None, top_p=0.95, seed=123, pos=4, return_probs=True
     )
-    assert "sampling_stage5_fallback_kernel" in launches
+    assert "sampling_sample_fallback_kernel" in launches
     assert torch.equal(tok, rtok)
     torch.testing.assert_close(prob, rprob, atol=1e-5, rtol=1e-5)
 
@@ -303,7 +303,7 @@ def test_gpu_sample_stage3_unbounded_ties_and_all_neginf() -> None:
     assert torch.equal(tok2, rtok2)
     torch.testing.assert_close(prob2, rprob2, atol=1e-5, rtol=1e-5)
 
-    # 3. Constant / tied logits (exercises exact lowest-ID tie quotas in Stage 2 & Stage 3).
+    # 3. Constant / tied logits (exercises exact lowest-ID tie quotas in fast path & fallback).
     tied = torch.zeros(4, 2048, device="cuda", dtype=torch.float32)
     for tk in (1, 20, 150, None):
         for tp in (0.25, 0.75, 1.0):
@@ -1262,11 +1262,11 @@ def test_gpu_extreme_temperatures_and_lattice_boundary_parity() -> None:
 @pytest.mark.gpu
 @pytest.mark.skipif(not _gpu_available(), reason="requires CUDA/ROCm GPU")
 def test_gpu_confident_llm_logits_partial_compaction_and_one_hot_early_exit() -> None:
-    """Cover #625 confident real-LLM distributions, Stage 1b early exit, and partial compaction."""
+    """Cover #625 confident real-LLM distributions, reduce early exit, and partial compaction."""
     torch.manual_seed(625)
     vocab = 16384
 
-    # 1. 1-hot dominated confident logits (Stage 1b early exit across k=20, k=100, k=None, T=0.1).
+    # 1. 1-hot dominated confident logits (reduce early exit across k=20, k=100, k=None, T=0.1).
     conf_1hot = torch.randn(4, vocab, device="cuda", dtype=torch.bfloat16) * 1.8
     conf_1hot[:, 0] = 26.0
     conf_1hot[:, 1:6] = torch.tensor(
@@ -1286,7 +1286,7 @@ def test_gpu_confident_llm_logits_partial_compaction_and_one_hot_early_exit() ->
         assert torch.equal(tok, rtok), f"1-hot mismatch for {kw}"
         torch.testing.assert_close(prob, rprob, atol=1e-5, rtol=1e-5)
 
-    # 2. Multi-token confident logits (4 tokens within 15.75 nats, p_0 < top_p -> Stage 4 partial).
+    # 2. Multi-token confident logits (4 tokens within 15.75 nats, p_0 < top_p -> partial compact).
     conf_multi = torch.randn(4, vocab, device="cuda", dtype=torch.bfloat16) * 1.8
     conf_multi[:, 0] = 26.0
     conf_multi[:, 1:4] = torch.tensor([25.6, 25.2, 24.5], device="cuda", dtype=torch.bfloat16)
@@ -1295,7 +1295,7 @@ def test_gpu_confident_llm_logits_partial_compaction_and_one_hot_early_exit() ->
         {"temperature": 1.0, "top_k": None, "top_p": 0.95, "min_p": 0.0},
         {"temperature": 0.7, "top_k": 100, "top_p": 0.8, "min_p": 0.05},
         {"temperature": 0.7, "top_k": 20, "top_p": 1.0, "min_p": 0.05},
-        # Tiny min_p below exp(-15.75) must NOT falsely resolve in Stage 4 partial compaction!
+        # Tiny min_p below exp(-15.75) must NOT falsely resolve in top-64 partial compaction!
         {"temperature": 1.0, "top_k": None, "top_p": 1.0, "min_p": 1e-8},
         {"temperature": 1.0, "top_k": 20, "top_p": 1.0, "min_p": 1e-8},
         # Pure top_k with >15.75-nat gap (exercises radix fallback).
@@ -1556,17 +1556,17 @@ def test_gpu_vocab_topk_fast_path_parity_and_launches(dtype: torch.dtype, vocab_
     logits = torch.randn(4, vocab_size, device="cuda", dtype=dtype)
     logits_orig = logits.clone()
 
-    # k=1: 1-pass argmax path (Stage 1a + Stage 1b only, no compaction or fallback).
+    # k=1: 1-pass argmax path (stats + reduce only, no compaction or fallback).
     with capture_triton_launches() as launches_k1:
         v1, i1 = vocab_topk(logits, 1)
     rv1, ri1 = vocab_topk_reference(logits, 1)
     assert torch.equal(v1, rv1)
     assert torch.equal(i1, ri1)
-    assert "sampling_topk_stage1_stats_kernel" in launches_k1
-    assert "sampling_topk_stage1_reduce_kernel" in launches_k1
-    assert "sampling_topk_stage3_compact_kernel" not in launches_k1
-    assert "sampling_topk_stage4_top64_kernel" not in launches_k1
-    assert "sampling_topk_stage5_fallback_kernel" not in launches_k1
+    assert "sampling_topk_stats_kernel" in launches_k1
+    assert "sampling_topk_reduce_kernel" in launches_k1
+    assert "sampling_topk_compact_kernel" not in launches_k1
+    assert "sampling_topk_top64_kernel" not in launches_k1
+    assert "sampling_topk_fallback_kernel" not in launches_k1
 
     # k <= 64: 2-pass histogram-compacted fast path.
     for k in (5, 16, 64):
@@ -1577,8 +1577,8 @@ def test_gpu_vocab_topk_fast_path_parity_and_launches(dtype: torch.dtype, vocab_
         rvk, rik = vocab_topk_reference(logits, k)
         assert torch.equal(vk, rvk)
         assert torch.equal(ik, rik)
-        assert "sampling_topk_stage3_compact_kernel" in launches_fk
-        assert "sampling_topk_stage4_top64_kernel" in launches_fk
+        assert "sampling_topk_compact_kernel" in launches_fk
+        assert "sampling_topk_top64_kernel" in launches_fk
 
     assert torch.equal(logits, logits_orig)
 
@@ -1593,7 +1593,7 @@ def test_gpu_vocab_topk_fallback_and_extremes() -> None:
     vocab = 2048
     mixed = torch.randn(8, vocab, device="cuda", dtype=torch.float32)
     mixed[1].zero_()  # >256 ties -> fallback
-    mixed[2].fill_(float("-inf"))  # all -inf -> Stage 1b early exit
+    mixed[2].fill_(float("-inf"))  # all -inf -> reduce early exit
     mixed[3].fill_(float("-inf"))
     mixed[3, 17] = 2.5
     mixed[3, 999] = -4.0  # < k finite values -> fallback including -inf lowest-ID ties
@@ -1678,7 +1678,7 @@ def test_gpu_speculative_verify_block_verification_parity_and_launches() -> None
             torch.randn(b, k, v, device="cuda", dtype=torch.float32) * 0.5, dim=-1
         ).to(dtype)
 
-        # Dirac and K=1 dense block verification use 7 launches; K>1 dense adds guarded Stage 4c.
+        # Dirac and K=1 dense block verification use 7 launches; K>1 dense adds block residual.
         with capture_triton_launches() as launches_dirac:
             ot, na, nt = speculative_verify(
                 tlog_fast,
@@ -1691,8 +1691,8 @@ def test_gpu_speculative_verify_block_verification_parity_and_launches() -> None
                 pos=3,
                 block_verification=True,
             )
-        assert "sampling_verify_stage4b_fallback_kernel" in launches_dirac
-        assert "sampling_verify_stage4c_block_residual_fallback_kernel" not in launches_dirac
+        assert "sampling_verify_fallback_thresholds_kernel" in launches_dirac
+        assert "sampling_verify_block_residual_fallback_kernel" not in launches_dirac
         assert len(launches_dirac) == 7
         rot, rna, rnt = speculative_verify_reference(
             tlog_fast,
@@ -1713,8 +1713,8 @@ def test_gpu_speculative_verify_block_verification_parity_and_launches() -> None
             ot_g, na_g, nt_g = speculative_verify(
                 tlog_fast, dt, dp, temperature=0.0, seed=11, pos=3, block_verification=True
             )
-        assert "sampling_verify_stage4b_fallback_kernel" not in launches_greedy
-        assert "sampling_verify_stage4c_block_residual_fallback_kernel" not in launches_greedy
+        assert "sampling_verify_fallback_thresholds_kernel" not in launches_greedy
+        assert "sampling_verify_block_residual_fallback_kernel" not in launches_greedy
         rot_g, rna_g, rnt_g = speculative_verify_reference(
             tlog_fast, dt, dp, temperature=0.0, seed=11, pos=3, block_verification=True
         )
@@ -1734,7 +1734,7 @@ def test_gpu_speculative_verify_block_verification_parity_and_launches() -> None
                 pos=5,
                 block_verification=True,
             )
-        assert "sampling_verify_stage4c_block_residual_fallback_kernel" not in launches_k1
+        assert "sampling_verify_block_residual_fallback_kernel" not in launches_k1
         assert len(launches_k1) == 7
         rot_k1, rna_k1, rnt_k1 = speculative_verify_reference(
             tlog_fb[:, :2],
@@ -1768,8 +1768,8 @@ def test_gpu_speculative_verify_block_verification_parity_and_launches() -> None
                     pos=5,
                     block_verification=True,
                 )
-            assert "sampling_verify_stage4b_fallback_kernel" in launches_dense
-            assert "sampling_verify_stage4c_block_residual_fallback_kernel" in launches_dense
+            assert "sampling_verify_fallback_thresholds_kernel" in launches_dense
+            assert "sampling_verify_block_residual_fallback_kernel" in launches_dense
             assert len(launches_dense) == 8
             rot_d, rna_d, rnt_d = speculative_verify_reference(
                 tlog_case,

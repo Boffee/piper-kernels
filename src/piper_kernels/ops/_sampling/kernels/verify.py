@@ -11,8 +11,8 @@ import triton
 import triton.language as tl
 
 from ._fallback import (
+    _find_exact_thresholds,
     _load_fallback_weight_tile,
-    _stage3_find_exact_thresholds,
     _stream_fallback_cdf_sample,
 )
 from ._primitives import (
@@ -44,7 +44,7 @@ def _top64_dense_residual_weights(
 
 @triton.jit
 def _load_verify_fallback_state(gmax_ptr, argmax_ptr, fb_i64_ptr, fb_f32_ptr, step_i64):
-    """Load unpacked Stage-4b exact fallback thresholds and inverse survivor mass for a step."""
+    """Load unpacked fallback thresholds and inverse survivor mass for an unresolved verify step."""
     fb_base = step_i64 * 3
     g_max = tl.load(gmax_ptr + step_i64)
     top1_id = tl.load(argmax_ptr + step_i64)
@@ -84,7 +84,7 @@ def _load_draft_prob(
 
 
 @triton.jit
-def _stage5_emit_greedy(
+def _verify_emit_greedy(
     draft_row_ptr,
     argmax_ptr,
     out_row_ptr,
@@ -116,7 +116,7 @@ def _stage5_emit_greedy(
 
 
 @triton.jit
-def _stage5_leviathan_accept_loop(
+def _verify_leviathan_accept_loop(
     draft_row_ptr,
     draft_probs_ptr,
     p_draft_ptr,
@@ -159,7 +159,7 @@ def _stage5_leviathan_accept_loop(
 
 
 @triton.jit
-def _stage5_block_step_residual_mass(
+def _verify_block_step_residual_mass(
     draft_probs_ptr,
     top_ids_ptr,
     top_probs_ptr,
@@ -211,7 +211,7 @@ def _stage5_block_step_residual_mass(
 
 
 @triton.jit
-def _stage5_block_accept_loop(
+def _verify_block_accept_loop(
     draft_row_ptr,
     draft_probs_ptr,
     top_ids_ptr,
@@ -258,7 +258,7 @@ def _stage5_block_accept_loop(
 
             if alpha > 0.0:
                 if j + 1 < seq_len:
-                    res_mass = _stage5_block_step_residual_mass(
+                    res_mass = _verify_block_step_residual_mass(
                         draft_probs_ptr,
                         top_ids_ptr,
                         top_probs_ptr,
@@ -289,7 +289,7 @@ def _stage5_block_accept_loop(
 
 
 @triton.jit
-def sampling_verify_stage4b_fallback_kernel(
+def sampling_verify_fallback_thresholds_kernel(
     logits_ptr,
     draft_tokens_ptr,
     valid_len_ptr,
@@ -336,7 +336,7 @@ def sampling_verify_stage4b_fallback_kernel(
     block_v: tl.constexpr,
     radix_bins: tl.constexpr,
 ):
-    """Guarded Stage 4b: exact radix/4-way thresholds & ``p_draft`` for unresolved steps."""
+    """Guarded fallback: exact radix/4-way thresholds & ``p_draft`` for unresolved verify steps."""
     step_flat = tl.program_id(0)
     s_i64 = step_flat.to(tl.int64)
     if tl.load(resolved_ptr + s_i64) != 0:
@@ -403,7 +403,7 @@ def sampling_verify_stage4b_fallback_kernel(
         _load_draft_id_i32(draft_row_ptr, j, vocab_size) if j < seq_len else tl.cast(-1, tl.int32)
     )
 
-    tau_k_u, tie_quota_k, _sum_exp_k, tau_p_u, mass_gt_p, p_tau_p = _stage3_find_exact_thresholds(
+    tau_k_u, tie_quota_k, _sum_exp_k, tau_p_u, mass_gt_p, p_tau_p = _find_exact_thresholds(
         logits_row_ptr,
         bitmask_row_ptr,
         state_row_ptr,
@@ -481,7 +481,7 @@ def sampling_verify_stage4b_fallback_kernel(
 
 
 @triton.jit
-def sampling_verify_stage4c_block_residual_fallback_kernel(
+def sampling_verify_block_residual_fallback_kernel(
     logits_ptr,
     draft_tokens_ptr,
     draft_probs_ptr,
@@ -527,7 +527,7 @@ def sampling_verify_stage4c_block_residual_fallback_kernel(
     has_state_indices: tl.constexpr,
     block_v: tl.constexpr,
 ):
-    """Guarded Stage 4c: exact block-verify residual mass for unresolved dense draft steps."""
+    """Guarded fallback: exact block-verify residual mass for unresolved dense draft steps."""
     step_flat = tl.program_id(0)
     s_i64 = step_flat.to(tl.int64)
     if tl.load(resolved_ptr + s_i64) != 0:
@@ -664,7 +664,7 @@ def sampling_verify_stage4c_block_residual_fallback_kernel(
 
 
 @triton.jit
-def sampling_verify_stage5_accept_and_sample_kernel(
+def sampling_verify_accept_and_sample_kernel(
     draft_tokens_ptr,
     draft_probs_ptr,
     valid_len_ptr,
@@ -698,7 +698,7 @@ def sampling_verify_stage5_accept_and_sample_kernel(
     block_verification: tl.constexpr,
     fast_k: tl.constexpr,
 ):
-    """Stage 5: Leviathan/Chen or Block Verification acceptance + fast-path top-64 sample."""
+    """Leviathan/Chen or Block Verification acceptance + fast-path top-64 residual/bonus sample."""
     b = tl.program_id(0)
     b_i64 = b.to(tl.int64)
     k_plus_1 = num_draft + 1
@@ -718,7 +718,7 @@ def sampling_verify_stage5_accept_and_sample_kernel(
     step_base = b_i64 * k_plus_1
 
     if not need_stochastic:
-        _stage5_emit_greedy(
+        _verify_emit_greedy(
             draft_row_ptr,
             argmax_ptr,
             out_row_ptr,
@@ -732,7 +732,7 @@ def sampling_verify_stage5_accept_and_sample_kernel(
     else:
         temp = _load_ctrl_f32(temp_ptr, b, ctrl_row_mask, 0, temp_default)
         if temp <= 0.0:
-            _stage5_emit_greedy(
+            _verify_emit_greedy(
                 draft_row_ptr,
                 argmax_ptr,
                 out_row_ptr,
@@ -749,7 +749,7 @@ def sampling_verify_stage5_accept_and_sample_kernel(
         seed = _load_ctrl_i64(seed_ptr, b, ctrl_row_mask, 7, seed_default)
         pos = _load_ctrl_i64(pos_ptr, b, ctrl_row_mask, 8, pos_default)
         if block_verification:
-            accepted, alpha_accepted = _stage5_block_accept_loop(
+            accepted, alpha_accepted = _verify_block_accept_loop(
                 draft_row_ptr,
                 draft_probs_ptr,
                 top_ids_ptr,
@@ -773,7 +773,7 @@ def sampling_verify_stage5_accept_and_sample_kernel(
                 fast_k=fast_k,
             )
         else:
-            accepted = _stage5_leviathan_accept_loop(
+            accepted = _verify_leviathan_accept_loop(
                 draft_row_ptr,
                 draft_probs_ptr,
                 p_draft_ptr,
@@ -838,7 +838,7 @@ def sampling_verify_stage5_accept_and_sample_kernel(
 
 
 @triton.jit
-def sampling_verify_stage5b_fallback_sample_kernel(
+def sampling_verify_fallback_sample_kernel(
     logits_ptr,
     draft_tokens_ptr,
     draft_probs_ptr,
@@ -892,7 +892,7 @@ def sampling_verify_stage5b_fallback_sample_kernel(
     block_verification: tl.constexpr,
     block_v: tl.constexpr,
 ):
-    """Guarded Stage 5b: exact streaming residual/bonus CDF sample for unresolved ``j*``."""
+    """Guarded fallback: exact streaming residual/bonus CDF sample for unresolved ``j*``."""
     b = tl.program_id(0)
     b_i64 = b.to(tl.int64)
     if tl.load(sample_done_ptr + b_i64) != 0:

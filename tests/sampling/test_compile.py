@@ -28,15 +28,15 @@ from piper_kernels.ops._sampling.contracts import (
     SamplingInputs,
 )
 from piper_kernels.ops._sampling.kernels import (
-    sampling_topk_stage1_reduce_kernel,
-    sampling_topk_stage1_stats_kernel,
-    sampling_topk_stage3_compact_kernel,
-    sampling_topk_stage4_top64_kernel,
-    sampling_topk_stage5_fallback_kernel,
-    sampling_verify_stage4b_fallback_kernel,
-    sampling_verify_stage4c_block_residual_fallback_kernel,
-    sampling_verify_stage5_accept_and_sample_kernel,
-    sampling_verify_stage5b_fallback_sample_kernel,
+    sampling_topk_compact_kernel,
+    sampling_topk_fallback_kernel,
+    sampling_topk_reduce_kernel,
+    sampling_topk_stats_kernel,
+    sampling_topk_top64_kernel,
+    sampling_verify_accept_and_sample_kernel,
+    sampling_verify_block_residual_fallback_kernel,
+    sampling_verify_fallback_sample_kernel,
+    sampling_verify_fallback_thresholds_kernel,
 )
 
 # Canonical Triton parameter types shared across sampling/topk/verify kernels.
@@ -146,16 +146,16 @@ def _sampling_kernel_cases(
         SamplingInputs(num_rows=64, vocab_size=151_936),
         sm_count=64,
     )
-    stage1_opts: dict[str, object] = {"num_warps": plan.stage1_warps}
+    stats_opts: dict[str, object] = {"num_warps": plan.stats_warps}
     compact_opts: dict[str, object] = {"num_warps": plan.compact_warps}
     reduce_opts: dict[str, object] = {"num_warps": plan.reduce_warps}
     fallback_opts: dict[str, object] = {"num_warps": plan.fallback_warps}
 
     cases: list[tuple[str, ASTSource, dict[str, object]]] = [
         (
-            f"topk_stage1_stats_hist={need_hist}",
+            f"topk_stats_hist={need_hist}",
             _build_source(
-                sampling_topk_stage1_stats_kernel,
+                sampling_topk_stats_kernel,
                 {
                     "need_hist": need_hist,
                     "block_v": plan.block_v,
@@ -164,7 +164,7 @@ def _sampling_kernel_cases(
                 },
                 none_ptrs=("chunk_anchor_ptr", "chunk_hist_ptr") if not need_hist else (),
             ),
-            stage1_opts,
+            stats_opts,
         )
         for need_hist in (False, True)
     ]
@@ -172,9 +172,9 @@ def _sampling_kernel_cases(
     for is_k1 in (True, False):
         cases.append(
             (
-                f"topk_stage1_k1={is_k1}",
+                f"topk_reduce_k1={is_k1}",
                 _build_source(
-                    sampling_topk_stage1_reduce_kernel,
+                    sampling_topk_reduce_kernel,
                     {
                         "is_k1": is_k1,
                         "fast_k": FAST_TOP_K,
@@ -210,25 +210,25 @@ def _sampling_kernel_cases(
     cases.extend(
         [
             (
-                "topk_stage3_compact",
+                "topk_compact",
                 _build_source(
-                    sampling_topk_stage3_compact_kernel,
+                    sampling_topk_compact_kernel,
                     {"block_v": plan.block_v, "compact_cap": COMPACT_CAP},
                 ),
                 compact_opts,
             ),
             (
-                "topk_stage4_top64",
+                "topk_top64",
                 _build_source(
-                    sampling_topk_stage4_top64_kernel,
+                    sampling_topk_top64_kernel,
                     {"fast_k": FAST_TOP_K, "compact_cap": COMPACT_CAP},
                 ),
                 reduce_opts,
             ),
             (
-                "topk_stage5_fallback",
+                "topk_fallback",
                 _build_source(
-                    sampling_topk_stage5_fallback_kernel,
+                    sampling_topk_fallback_kernel,
                     {
                         "fast_k": FAST_TOP_K,
                         "compact_cap": COMPACT_CAP,
@@ -239,18 +239,18 @@ def _sampling_kernel_cases(
                 fallback_opts,
             ),
             (
-                "verify_stage4b_fallback",
+                "verify_fallback_thresholds",
                 _build_source(
-                    sampling_verify_stage4b_fallback_kernel,
+                    sampling_verify_fallback_thresholds_kernel,
                     {**step_consts, "radix_bins": RADIX_BINS},
                     none_ptrs=(*_COMMON_OPTIONAL_STEP_PTRS, "topk_ptr"),
                 ),
                 fallback_opts,
             ),
             (
-                "verify_stage4c_block_dense",
+                "verify_block_residual_fallback",
                 _build_source(
-                    sampling_verify_stage4c_block_residual_fallback_kernel,
+                    sampling_verify_block_residual_fallback_kernel,
                     step_consts,
                     none_ptrs=_COMMON_OPTIONAL_STEP_PTRS,
                 ),
@@ -260,9 +260,9 @@ def _sampling_kernel_cases(
     )
 
     for label, need_stoch, has_dp, block_v in (
-        ("verify_stage5_greedy", False, False, False),
-        ("verify_stage5_block_dirac", True, False, True),
-        ("verify_stage5_block_dense", True, True, True),
+        ("verify_accept_greedy", False, False, False),
+        ("verify_accept_block_dirac", True, False, True),
+        ("verify_accept_block_dense", True, True, True),
     ):
         none_ptrs: list[str] = ["valid_len_ptr", "temp_ptr", "seed_ptr", "pos_ptr"]
         if not need_stoch:
@@ -284,7 +284,7 @@ def _sampling_kernel_cases(
             (
                 label,
                 _build_source(
-                    sampling_verify_stage5_accept_and_sample_kernel,
+                    sampling_verify_accept_and_sample_kernel,
                     {
                         "has_draft_probs": has_dp,
                         "has_fb_res_mass": need_stoch and has_dp and block_v,
@@ -300,8 +300,8 @@ def _sampling_kernel_cases(
         )
 
     for label, has_dp in (
-        ("verify_stage5b_block_dirac", False),
-        ("verify_stage5b_block_dense", True),
+        ("verify_fallback_sample_block_dirac", False),
+        ("verify_fallback_sample_block_dense", True),
     ):
         none_5b = [*_COMMON_OPTIONAL_STEP_PTRS, "seed_ptr", "pos_ptr"]
         if not has_dp:
@@ -310,7 +310,7 @@ def _sampling_kernel_cases(
             (
                 label,
                 _build_source(
-                    sampling_verify_stage5b_fallback_sample_kernel,
+                    sampling_verify_fallback_sample_kernel,
                     {**step_consts, "has_draft_probs": has_dp, "block_verification": True},
                     none_ptrs=tuple(none_5b),
                 ),
@@ -334,10 +334,10 @@ def test_offline_sampling_nvidia_compile_zero_spills(arch: int) -> None:
     target = cuda_target(arch)
     acc_target = AcceleratorTarget.from_compiler_target(target)
     for label, source, options in _sampling_kernel_cases(acc_target):
-        # Baseline stage5b Dirac at sm80/sm89 manual tuning (block_v=2048, warps=8) has 8 B
-        # spill stores on main (0 B on autotuned sm120); block_verification=True compiles
+        # Baseline verify_fallback_sample Dirac at sm80/sm89 manual tuning (block_v=2048, warps=8)
+        # has 8 B spill stores (0 B on autotuned sm120); block_verification=True compiles
         # identically for Dirac (use_block_scale=False) and adds 0 B across all targets.
-        max_spills = 8 if (arch < 120 and label == "verify_stage5b_block_dirac") else 0
+        max_spills = 8 if (arch < 120 and label == "verify_fallback_sample_block_dirac") else 0
         compile_and_assert_zero_spills(
             source,
             target,
@@ -353,9 +353,9 @@ def test_offline_sampling_amd_compile_zero_spills() -> None:
     target = hip_target("gfx1201")
     acc_target = AcceleratorTarget.from_compiler_target(target)
     for label, source, options in _sampling_kernel_cases(acc_target):
-        # Baseline stage5b dense on gfx1201 has 2 SGPR spills (4 with block residual_scale);
-        # all other 13 kernels (including stage4b and stage4c) enforce 0 SGPR spills.
-        max_sgpr = 4 if label == "verify_stage5b_block_dense" else 0
+        # Baseline verify_fallback_sample dense on gfx1201 has 2 SGPR spills (4 with block
+        # residual_scale); all other 13 kernels enforce 0 SGPR spills.
+        max_sgpr = 4 if label == "verify_fallback_sample_block_dense" else 0
         compile_and_assert_zero_spills(
             source,
             target,

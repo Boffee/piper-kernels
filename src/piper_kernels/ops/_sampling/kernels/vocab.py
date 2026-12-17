@@ -32,7 +32,7 @@ from ._primitives import (
 
 
 @triton.jit
-def sampling_vocab_stage1_stats_kernel(
+def sampling_vocab_stats_kernel(
     logits_ptr,
     draft_tokens_ptr,
     valid_len_ptr,
@@ -75,7 +75,7 @@ def sampling_vocab_stage1_stats_kernel(
     hist_bins: tl.constexpr,
     bin_scale: tl.constexpr,
 ):
-    """Stage 1a: chunked vocab max, online sum_exp, argmax key, and shift-anchored gap histogram."""
+    """Chunked vocab max, online sum_exp, argmax key, and shift-anchored gap histogram."""
     step_flat = tl.program_id(0)
     chunk_id = tl.program_id(1)
     if is_verify:
@@ -196,7 +196,7 @@ def sampling_vocab_stage1_stats_kernel(
 
 
 @triton.jit
-def sampling_vocab_stage1_reduce_kernel(
+def sampling_vocab_reduce_kernel(
     chunk_max_ptr,
     chunk_sum_ptr,
     chunk_arg_ptr,
@@ -238,7 +238,7 @@ def sampling_vocab_stage1_reduce_kernel(
     max_chunks: tl.constexpr,
     chunk_tile: tl.constexpr,
 ):
-    """Stage 1b: vectorized chunk reduce, resolve greedy/masked rows, merge hist & select tau."""
+    """Vectorized chunk reduce, resolve greedy/masked rows, merge hist & select tau."""
     step_flat = tl.program_id(0)
     s_i64 = step_flat.to(tl.int64)
     if is_verify:
@@ -280,7 +280,7 @@ def sampling_vocab_stage1_reduce_kernel(
                 if j < seq_len:
                     tl.store(p_draft_ptr + b_i64 * num_draft + j, tl.cast(0.0, tl.float32))
                 tl.store(tau_ptr + s_i64, tl.cast(float("inf"), tl.float32))
-                # resolved=2 signals an all-masked (-inf) step so Stage 5 emits token 0 safely.
+                # resolved=2 marks an all-masked (-inf) step so verify accept emits token 0 safely.
                 res_code = tl.where(is_empty, tl.cast(2, tl.int32), tl.cast(1, tl.int32))
                 tl.store(resolved_ptr + s_i64, res_code)
                 return
@@ -310,7 +310,7 @@ def sampling_vocab_stage1_reduce_kernel(
         eff_k = tl.where((top_k <= 0) | (top_k >= vocab_size), vocab_size, top_k)
 
         # 1-pass early exit: if top-1 alone provably meets top_p or eliminates all other tokens
-        # via min_p (or top_k == 1), skip Pass 2 compaction and Stage 4 completely.
+        # via min_p (or top_k == 1), skip Pass 2 compaction and top-64 filtering completely.
         top_p_one = (top_p < 1.0) & ((top_p <= 0.0) | (top_p * g_sum * (1.0 + 1e-5) <= 1.0))
         min_p_one = (min_p > 0.0) & ((g_sum - 1.0) < (min_p * (1.0 - 1e-4) - 1e-5))
         if (eff_k == 1) | top_p_one | min_p_one:
@@ -370,7 +370,7 @@ def sampling_vocab_stage1_reduce_kernel(
 
 
 @triton.jit
-def sampling_vocab_stage3_compact_kernel(
+def sampling_vocab_compact_kernel(
     logits_ptr,
     draft_tokens_ptr,
     logit_offsets_ptr,
@@ -406,7 +406,7 @@ def sampling_vocab_stage3_compact_kernel(
     block_v: tl.constexpr,
     compact_cap: tl.constexpr,
 ):
-    """Stage 2 (Pass 2): compact tokens with ``z >= tau`` into ``cand_keys[row, 0..255]``."""
+    """Pass 2: compact tokens with ``z >= tau`` into ``cand_keys[row, 0..255]``."""
     step_flat = tl.program_id(0)
     chunk_id = tl.program_id(1)
     s_i64 = step_flat.to(tl.int64)
@@ -500,7 +500,7 @@ def sampling_vocab_stage3_compact_kernel(
 
 
 @triton.jit
-def sampling_vocab_stage4_top64_kernel(
+def sampling_vocab_top64_kernel(
     cand_keys_ptr,
     cnt_ptr,
     tau_ptr,
@@ -533,7 +533,7 @@ def sampling_vocab_stage4_top64_kernel(
     fast_k: tl.constexpr,
     compact_cap: tl.constexpr,
 ):
-    """Stage 4: single ``tl.topk(256, 64)``, filter, and sample or emit verify top-64."""
+    """Fast path: single ``tl.topk(256, 64)``, filter, and sample or emit verify top-64."""
     step_flat = tl.program_id(0)
     s_i64 = step_flat.to(tl.int64)
     if tl.load(resolved_ptr + s_i64) != 0:

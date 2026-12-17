@@ -1,7 +1,7 @@
 {
   "sm80": {
     "provenance": {"source": "manual"},
-    "pipeline": {"block_v": 2048, "ctas_per_sm": 2, "stage1_warps": 4, "compact_warps": 4, "reduce_warps": 4},
+    "pipeline": {"block_v": 2048, "ctas_per_sm": 2, "stats_warps": 4, "compact_warps": 4, "reduce_warps": 4},
     "fallback": {"block_v": 2048, "warps": 8}
   },
   "sm86": {
@@ -38,7 +38,7 @@
         "zero_spill": true
       }
     },
-    "pipeline": {"block_v": 2048, "ctas_per_sm": 4, "stage1_warps": 4, "compact_warps": 8, "reduce_warps": 4},
+    "pipeline": {"block_v": 2048, "ctas_per_sm": 4, "stats_warps": 4, "compact_warps": 8, "reduce_warps": 4},
     "fallback": {"block_v": 2048, "warps": 8}
   },
   "sm121": {
