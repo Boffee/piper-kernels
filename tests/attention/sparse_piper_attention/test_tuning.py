@@ -49,23 +49,24 @@ def test_nvidia_sm8x_production_plans_match_reference_policy(arch: str) -> None:
 def test_nvidia_sm12x_production_plans_match_reference_policy(arch: str) -> None:
     target = AcceleratorTarget("cuda", arch)
     assert nv_backend.BACKEND.plan_minmax_score(
-        target, contracts.MinmaxScoreInputs(64)
-    ) == contracts.MinmaxScorePlan(64, 64, 16, lds_only_fences=False)
+        target, contracts.MinmaxScoreInputs(128)
+    ) == contracts.MinmaxScorePlan(32, 32, 32, lds_only_fences=False)
     assert nv_backend.BACKEND.plan_minmax_score(
-        target, contracts.MinmaxScoreInputs(65)
-    ) == contracts.MinmaxScorePlan(128, 32, 16, lds_only_fences=False)
+        target, contracts.MinmaxScoreInputs(256)
+    ) == contracts.MinmaxScorePlan(32, 32, 16, lds_only_fences=False)
+    assert nv_backend.BACKEND.plan_minmax_score(
+        target, contracts.MinmaxScoreInputs(257)
+    ) == contracts.MinmaxScorePlan(64, 32, 16, lds_only_fences=False)
 
-    for head_dim, cutoff in ((64, 2048), (128, 1024)):
-        below = nv_backend.BACKEND.plan_prep(
-            target, contracts.PrepInputs(head_dim, cutoff - 1, contracts.MINMAX_ROUTING)
-        )
-        at_cutoff = nv_backend.BACKEND.plan_prep(
-            target, contracts.PrepInputs(head_dim, cutoff, contracts.MINMAX_ROUTING)
-        )
-        assert below == contracts.PrepPlan(use_fused_prep=False)
-        assert at_cutoff == contracts.PrepPlan(use_fused_prep=True)
+    for head_dim in (64, 128):
+        assert nv_backend.BACKEND.plan_prep(
+            target, contracts.PrepInputs(head_dim, 64, contracts.MINMAX_ROUTING)
+        ) == contracts.PrepPlan(use_fused_prep=True)
     assert nv_backend.BACKEND.plan_prep(
-        target, contracts.PrepInputs(256, 64, contracts.MINMAX_ROUTING)
+        target, contracts.PrepInputs(256, 1023, contracts.MINMAX_ROUTING)
+    ) == contracts.PrepPlan(use_fused_prep=False)
+    assert nv_backend.BACKEND.plan_prep(
+        target, contracts.PrepInputs(256, 1024, contracts.MINMAX_ROUTING)
     ) == contracts.PrepPlan(use_fused_prep=True)
 
     assert nv_backend.BACKEND.plan_attention(

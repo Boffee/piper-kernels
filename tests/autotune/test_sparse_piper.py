@@ -148,6 +148,7 @@ def test_nvidia_attention_shapes_preserve_distinct_regimes() -> None:
     for head_dim in nv_stages.ATTENTION.resolve_shapes(sm120):
         specs = nv_stages._attention_workloads(head_dim)
         assert any(spec.keep_ratio < 1.0 and spec.seq >= 65536 for spec in specs)
+        assert any(spec.dense_query_suffix_blocks > 0 for spec in specs)
         assert any(spec.keep_ratio == 1.0 for spec in specs)
         for spec in specs:
             attn_inputs = spec.attention_inputs()

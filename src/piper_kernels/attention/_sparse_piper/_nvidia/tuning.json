@@ -13,11 +13,7 @@
         {"d": 256, "cfg": {"paired_k128": false, "max_registers": null}}
       ]
     },
-    "prep": {
-      "fused_prep_min_seq_d64": 0,
-      "fused_prep_min_seq_d128": 0,
-      "fused_prep_min_seq_d256": 0
-    }
+    "prep": {"fused_prep_min_seq_d64": 0, "fused_prep_min_seq_d128": 0, "fused_prep_min_seq_d256": 0}
   },
   "sm86": {
     "inherits": "sm80",
@@ -28,30 +24,54 @@
     "provenance": {"source": "manual"}
   },
   "sm120": {
-    "provenance": {"source": "manual"},
+    "provenance": {
+      "source": "manual",
+      "minmax_score": {
+        "source": "autotuned",
+        "gpu": "NVIDIA GeForce RTX 5090",
+        "arch": "sm120",
+        "torch": "2.15.0+cu132",
+        "triton": "3.9.0",
+        "git": "b8ce98a8",
+        "src_hash": "b13c82284632",
+        "zero_spill": true
+      },
+      "attention": {
+        "source": "autotuned",
+        "gpu": "NVIDIA GeForce RTX 5090",
+        "arch": "sm120",
+        "torch": "2.15.0+cu132",
+        "triton": "3.9.0",
+        "git": "b8ce98a8",
+        "src_hash": "b13c82284632",
+        "zero_spill": true
+      },
+      "prep": {
+        "source": "autotuned",
+        "gpu": "NVIDIA GeForce RTX 5090",
+        "arch": "sm120",
+        "torch": "2.15.0+cu132",
+        "triton": "3.9.0",
+        "git": "b8ce98a8",
+        "src_hash": "b13c82284632",
+        "zero_spill": true
+      }
+    },
     "minmax_score": {
       "rules": [
-        {
-          "max_query_blocks": 64,
-          "cfg": {"block_m": 64, "block_n": 64, "block_k": 16, "lds_only_fences": false}
-        },
-        {
-          "cfg": {"block_m": 128, "block_n": 32, "block_k": 16, "lds_only_fences": false}
-        }
+        {"max_query_blocks": 128, "cfg": {"block_m": 32, "block_n": 32, "block_k": 32}},
+        {"max_query_blocks": 256, "cfg": {"block_m": 32, "block_n": 32, "block_k": 16}},
+        {"cfg": {"block_m": 64, "block_n": 32, "block_k": 16}}
       ]
     },
     "attention": {
       "rules": [
-        {"d": 64, "cfg": {"paired_k128": false, "max_registers": 168}},
-        {"d": 128, "cfg": {"paired_k128": true, "max_registers": null}},
-        {"d": 256, "cfg": {"paired_k128": false, "max_registers": null}}
+        {"d": 64, "cfg": {"max_registers": 168}},
+        {"d": 128, "cfg": {"paired_k128": true}},
+        {"d": 256, "cfg": {}}
       ]
     },
-    "prep": {
-      "fused_prep_min_seq_d64": 2048,
-      "fused_prep_min_seq_d128": 1024,
-      "fused_prep_min_seq_d256": 0
-    }
+    "prep": {"fused_prep_min_seq_d64": 0, "fused_prep_min_seq_d128": 0, "fused_prep_min_seq_d256": 1024}
   },
   "sm121": {
     "inherits": "sm120",

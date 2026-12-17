@@ -73,6 +73,7 @@ class AttentionWorkloadSpec:
     keep_ratio: float
     routing_mode: int = MINMAX_ROUTING
     has_coarse_residual: bool = False
+    dense_query_suffix_blocks: int = 0
 
     def attention_inputs(self) -> AttentionInputs:
         """Return the exact planner ``AttentionInputs`` exercised by this workload."""
@@ -88,6 +89,7 @@ class AttentionFixture:
     value: torch.Tensor
     layout: _ResolvedRouteLayout
     sparse_key_blocks: int
+    sparse_query_blocks: int | None
     scale: float
     routing_mode: int
     keep_ratios: tuple[float, ...]
@@ -184,6 +186,11 @@ def make_attention_fixture(
         dtype=torch.bfloat16,
     ).to(dev)
     sparse_key_blocks = spec.seq // _BLOCK_ROWS
+    sparse_query_blocks = (
+        sparse_key_blocks - spec.dense_query_suffix_blocks
+        if spec.dense_query_suffix_blocks > 0
+        else None
+    )
     ratios = (spec.keep_ratio,) * spec.heads
     layout = _resolve_route_layout(_normalize_head_keep_ratios(ratios), sparse_key_blocks, dev)
     return AttentionFixture(
@@ -192,6 +199,7 @@ def make_attention_fixture(
         value=value,
         layout=layout,
         sparse_key_blocks=sparse_key_blocks,
+        sparse_query_blocks=sparse_query_blocks,
         scale=float(spec.head_dim) ** -0.5,
         routing_mode=spec.routing_mode,
         keep_ratios=ratios,
@@ -219,6 +227,7 @@ def make_prepared_attention_fixture(
         sparse_key_blocks=raw_fix.sparse_key_blocks,
         combined_key=key_bhsd,
         combined_value=value_bhsd,
+        sparse_query_blocks=raw_fix.sparse_query_blocks,
         emit_summaries=False,
     )
     routes_tensor = packed_routes_from_sequences(
@@ -294,7 +303,7 @@ def run_attention_fixture(
         fix.value,
         fix.layout,
         sparse_key_blocks=fix.sparse_key_blocks,
-        sparse_query_blocks=None,
+        sparse_query_blocks=fix.sparse_query_blocks,
         scale=fix.scale,
         routing_mode=fix.routing_mode,
         block_lengths=None,
@@ -309,6 +318,7 @@ def compute_reference_attention(fix: AttentionFixture) -> torch.Tensor:
         fix.key,
         fix.value,
         sparse_key_blocks=fix.sparse_key_blocks,
+        sparse_query_blocks=fix.sparse_query_blocks,
         scale=fix.scale,
         head_keep_ratios=fix.keep_ratios,
         routing="minmax" if fix.routing_mode == MINMAX_ROUTING else "mean",
