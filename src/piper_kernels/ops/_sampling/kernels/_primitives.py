@@ -12,7 +12,9 @@ import triton.language as tl
 
 from piper_kernels._triton.primitives import f32_to_sortable_u32, sortable_u32_to_f32
 
+_U32_NEG_INF = tl.constexpr(0x007FFFFF)
 _U32_MIN_FINITE = tl.constexpr(0x00800000)
+_U32_POS_INF = tl.constexpr(0xFF800000)
 _INVALID_SORT_KEY_U64 = tl.constexpr(0xFFFFFFFF00000000)
 
 
@@ -379,6 +381,134 @@ def _sample_top64_ascending(ids, weights, u_samp, fast_k: tl.constexpr):
 
 
 @triton.jit
+def _radix_find_topk_threshold(
+    logits_row_ptr,
+    bitmask_row_ptr,
+    state_row_ptr,
+    draft_row_ptr,
+    vocab_size,
+    eff_k,
+    fb_lo_seed,
+    fb_hi_seed,
+    min_bound_u,
+    max_bound_u,
+    slot_active,
+    step_j,
+    pres_pen,
+    freq_pen,
+    rep_pen,
+    inv_t,
+    has_bitmask: tl.constexpr,
+    penalty_state_mode: tl.constexpr,
+    has_intra_round: tl.constexpr,
+    include_infs: tl.constexpr,
+    block_v: tl.constexpr,
+    radix_bins: tl.constexpr,
+):
+    """Exact 8-bit radix histogram search returning ``(tau_k_u, best_n_gt, found_k)``."""
+    total_tiles = tl.cdiv(vocab_size, block_v)
+    u_max_sent = tl.cast(0xFFFFFFFF, tl.uint32)
+    u_min_sent = tl.cast(0, tl.uint32)
+
+    hi_u = tl.maximum(tl.minimum(fb_hi_seed, max_bound_u), min_bound_u)
+    lo_u = tl.minimum(tl.maximum(fb_lo_seed, min_bound_u), hi_u)
+    tau_k_u = min_bound_u
+    best_n_gt = tl.cast(0, tl.int64)
+    done_k = tl.cast(0, tl.int1)
+    found_k = tl.cast(0, tl.int1)
+    offs_r = tl.arange(0, radix_bins)
+
+    for _ in range(6):
+        if not done_k:
+            span = hi_u - lo_u
+            sh = tl.cast(0, tl.int64)
+            sh = tl.where((span >> (sh + 16)) >= radix_bins, sh + 16, sh)
+            sh = tl.where((span >> (sh + 8)) >= radix_bins, sh + 8, sh)
+            sh = tl.where((span >> (sh + 4)) >= radix_bins, sh + 4, sh)
+            sh = tl.where((span >> (sh + 2)) >= radix_bins, sh + 2, sh)
+            sh = tl.where((span >> (sh + 1)) >= radix_bins, sh + 1, sh)
+            shift = tl.where((span >> sh) >= radix_bins, sh + 1, sh)
+
+            lo_u32 = lo_u.to(tl.uint32)
+            hi_u32 = hi_u.to(tl.uint32)
+            shift_u32 = shift.to(tl.uint32)
+
+            hist = tl.zeros([radix_bins], dtype=tl.int32)
+            acc_gt_hi = tl.zeros([block_v], dtype=tl.int32)
+            acc_min_u = tl.full([block_v], 0xFFFFFFFF, dtype=tl.uint32)
+            acc_max_u = tl.zeros([block_v], dtype=tl.uint32)
+
+            for tile_idx in range(total_tiles):
+                z_2d, _offs, valid_2d = _load_penalized_scaled_tile(
+                    logits_row_ptr,
+                    bitmask_row_ptr,
+                    state_row_ptr,
+                    draft_row_ptr,
+                    tile_idx,
+                    vocab_size,
+                    slot_active,
+                    step_j,
+                    pres_pen,
+                    freq_pen,
+                    rep_pen,
+                    inv_t,
+                    has_bitmask=has_bitmask,
+                    penalty_state_mode=penalty_state_mode,
+                    has_intra_round=has_intra_round,
+                    block_v=block_v,
+                )
+                z = tl.reshape(z_2d, [block_v])
+                valid = tl.reshape(valid_2d, [block_v])
+                el_ok = valid if include_infs else (valid & (z > -float("inf")))
+                u32 = f32_to_sortable_u32(z)
+                acc_gt_hi += (el_ok & (u32 > hi_u32)).to(tl.int32)
+                in_rng = el_ok & (u32 >= lo_u32) & (u32 <= hi_u32)
+                acc_min_u = tl.minimum(acc_min_u, tl.where(in_rng, u32, u_max_sent))
+                acc_max_u = tl.maximum(acc_max_u, tl.where(in_rng, u32, u_min_sent))
+                bkt = tl.where(in_rng, ((u32 - lo_u32) >> shift_u32).to(tl.int32), 0)
+                hist += tl.histogram(bkt, radix_bins, mask=in_rng)
+
+            n_gt_hi = tl.sum(acc_gt_hi, axis=0).to(tl.int64)
+            total_in = tl.sum(hist, axis=0).to(tl.int64)
+            rng_min_u = tl.min(acc_min_u, axis=0).to(tl.int64)
+            rng_max_u = tl.max(acc_max_u, axis=0).to(tl.int64)
+
+            if (n_gt_hi >= eff_k) | (n_gt_hi + total_in < eff_k):
+                if (lo_u == min_bound_u) & (hi_u == max_bound_u):
+                    done_k = tl.cast(1, tl.int1)
+                else:
+                    lo_u = min_bound_u
+                    hi_u = max_bound_u
+            elif rng_min_u == rng_max_u:
+                tau_k_u = rng_min_u
+                best_n_gt = n_gt_hi
+                found_k = tl.cast(1, tl.int1)
+                done_k = tl.cast(1, tl.int1)
+            else:
+                cum_le = tl.cumsum(hist, axis=0).to(tl.int64)
+                n_gt_b = n_gt_hi + (total_in - cum_le)
+                n_ge_b = n_gt_b + hist.to(tl.int64)
+                is_win = (n_gt_b < eff_k) & (n_ge_b >= eff_k)
+                b_win = tl.max(tl.where(is_win, offs_r, 0), axis=0)
+                win_gt = tl.sum(tl.where(offs_r == b_win, n_gt_b, tl.cast(0, tl.int64)), axis=0)
+                step = tl.cast(1, tl.int64) << shift
+                new_lo = tl.maximum(lo_u + b_win.to(tl.int64) * step, rng_min_u)
+                new_hi = tl.minimum(
+                    tl.minimum(hi_u, lo_u + (b_win.to(tl.int64) + 1) * step - 1), rng_max_u
+                )
+                if new_lo == new_hi:
+                    tau_k_u = new_lo
+                    best_n_gt = win_gt
+                    found_k = tl.cast(1, tl.int1)
+                    done_k = tl.cast(1, tl.int1)
+                else:
+                    lo_u = new_lo
+                    hi_u = new_hi
+
+    return tau_k_u, best_n_gt, found_k
+
+
+@triton.jit
 def _stage3_find_exact_thresholds(  # noqa: C901 - exact Stage-3 threshold search
     logits_row_ptr,
     bitmask_row_ptr,
@@ -420,99 +550,31 @@ def _stage3_find_exact_thresholds(  # noqa: C901 - exact Stage-3 threshold searc
     found_k = tl.cast(0, tl.int1)
 
     if eff_k < vocab_size:
-        hi_u = tl.maximum(tl.minimum(fb_hi_seed, max_u_i64), min_fin_u)
-        lo_u = tl.minimum(tl.maximum(fb_lo_seed, min_fin_u), hi_u)
-        done_k = tl.cast(0, tl.int1)
-        best_n_gt = tl.cast(0, tl.int64)
         best_sum_gt = tl.cast(0.0, tl.float32)
-        offs_r = tl.arange(0, radix_bins)
-
-        for _ in range(6):
-            if not done_k:
-                span = hi_u - lo_u
-                sh = tl.cast(0, tl.int64)
-                sh = tl.where((span >> (sh + 16)) >= radix_bins, sh + 16, sh)
-                sh = tl.where((span >> (sh + 8)) >= radix_bins, sh + 8, sh)
-                sh = tl.where((span >> (sh + 4)) >= radix_bins, sh + 4, sh)
-                sh = tl.where((span >> (sh + 2)) >= radix_bins, sh + 2, sh)
-                sh = tl.where((span >> (sh + 1)) >= radix_bins, sh + 1, sh)
-                shift = tl.where((span >> sh) >= radix_bins, sh + 1, sh)
-
-                lo_u32 = lo_u.to(tl.uint32)
-                hi_u32 = hi_u.to(tl.uint32)
-                shift_u32 = shift.to(tl.uint32)
-
-                hist = tl.zeros([radix_bins], dtype=tl.int32)
-                acc_gt_hi = tl.zeros([block_v], dtype=tl.int32)
-                acc_min_u = tl.full([block_v], 0xFFFFFFFF, dtype=tl.uint32)
-                acc_max_u = tl.zeros([block_v], dtype=tl.uint32)
-
-                for tile_idx in range(total_tiles):
-                    z_2d, _offs, valid_2d = _load_penalized_scaled_tile(
-                        logits_row_ptr,
-                        bitmask_row_ptr,
-                        state_row_ptr,
-                        draft_row_ptr,
-                        tile_idx,
-                        vocab_size,
-                        slot_active,
-                        step_j,
-                        pres_pen,
-                        freq_pen,
-                        rep_pen,
-                        inv_t,
-                        has_bitmask=has_bitmask,
-                        penalty_state_mode=penalty_state_mode,
-                        has_intra_round=has_intra_round,
-                        block_v=block_v,
-                    )
-                    z = tl.reshape(z_2d, [block_v])
-                    valid = tl.reshape(valid_2d, [block_v])
-                    fin = valid & (z > -float("inf"))
-                    u32 = f32_to_sortable_u32(z)
-                    acc_gt_hi += (fin & (u32 > hi_u32)).to(tl.int32)
-                    in_rng = fin & (u32 >= lo_u32) & (u32 <= hi_u32)
-                    acc_min_u = tl.minimum(acc_min_u, tl.where(in_rng, u32, u_max_sent))
-                    acc_max_u = tl.maximum(acc_max_u, tl.where(in_rng, u32, u_min_sent))
-                    bkt = tl.where(in_rng, ((u32 - lo_u32) >> shift_u32).to(tl.int32), 0)
-                    hist += tl.histogram(bkt, radix_bins, mask=in_rng)
-
-                n_gt_hi = tl.sum(acc_gt_hi, axis=0).to(tl.int64)
-                total_in = tl.sum(hist, axis=0).to(tl.int64)
-                rng_min_u = tl.min(acc_min_u, axis=0).to(tl.int64)
-                rng_max_u = tl.max(acc_max_u, axis=0).to(tl.int64)
-
-                if (n_gt_hi >= eff_k) | (n_gt_hi + total_in < eff_k):
-                    if (lo_u == min_fin_u) & (hi_u == max_u_i64):
-                        done_k = tl.cast(1, tl.int1)
-                    else:
-                        lo_u = min_fin_u
-                        hi_u = max_u_i64
-                elif rng_min_u == rng_max_u:
-                    tau_k_u = rng_min_u
-                    best_n_gt = n_gt_hi
-                    found_k = tl.cast(1, tl.int1)
-                    done_k = tl.cast(1, tl.int1)
-                else:
-                    cum_le = tl.cumsum(hist, axis=0).to(tl.int64)
-                    n_gt_b = n_gt_hi + (total_in - cum_le)
-                    n_ge_b = n_gt_b + hist.to(tl.int64)
-                    is_win = (n_gt_b < eff_k) & (n_ge_b >= eff_k)
-                    b_win = tl.max(tl.where(is_win, offs_r, 0), axis=0)
-                    win_gt = tl.sum(tl.where(offs_r == b_win, n_gt_b, tl.cast(0, tl.int64)), axis=0)
-                    step = tl.cast(1, tl.int64) << shift
-                    new_lo = tl.maximum(lo_u + b_win.to(tl.int64) * step, rng_min_u)
-                    new_hi = tl.minimum(
-                        tl.minimum(hi_u, lo_u + (b_win.to(tl.int64) + 1) * step - 1), rng_max_u
-                    )
-                    if new_lo == new_hi:
-                        tau_k_u = new_lo
-                        best_n_gt = win_gt
-                        found_k = tl.cast(1, tl.int1)
-                        done_k = tl.cast(1, tl.int1)
-                    else:
-                        lo_u = new_lo
-                        hi_u = new_hi
+        tau_k_u, best_n_gt, found_k = _radix_find_topk_threshold(
+            logits_row_ptr,
+            bitmask_row_ptr,
+            state_row_ptr,
+            draft_row_ptr,
+            vocab_size,
+            eff_k,
+            fb_lo_seed,
+            fb_hi_seed,
+            min_fin_u,
+            max_u_i64,
+            slot_active,
+            step_j,
+            pres_pen,
+            freq_pen,
+            rep_pen,
+            inv_t,
+            has_bitmask=has_bitmask,
+            penalty_state_mode=penalty_state_mode,
+            has_intra_round=has_intra_round,
+            include_infs=False,
+            block_v=block_v,
+            radix_bins=radix_bins,
+        )
 
         if found_k & need_sum_k & (best_n_gt > 0):
             tau_k_u32 = tau_k_u.to(tl.uint32)
@@ -903,6 +965,14 @@ def _load_fallback_weight_tile(
 
 
 @triton.jit
+def _block_advance_alpha(alpha, p_val, q_val):
+    """Advance block-verification prefix ratio ``min(1, alpha * p / q)`` without NaN."""
+    p_pos = (alpha > 0.0) & (p_val > 0.0)
+    ratio = tl.where(q_val > 0.0, p_val / tl.maximum(q_val, 1e-38), float("inf"))
+    return tl.where(p_pos, tl.minimum(1.0, alpha * ratio), 0.0)
+
+
+@triton.jit
 def _verify_tile_weights(
     w_raw,
     offs,
@@ -911,8 +981,10 @@ def _verify_tile_weights(
     dt_rej,
     inv_surv,
     use_p_only,
+    residual_scale,
     is_verify: tl.constexpr,
     has_draft_probs: tl.constexpr,
+    use_block_scale: tl.constexpr = False,
 ):
     """Map raw survivor weights to target or verify residual weights for one vocab tile."""
     if not is_verify:
@@ -922,7 +994,8 @@ def _verify_tile_weights(
         return p_tile
     if has_draft_probs:
         q_tile = tl.load(dp_row_ptr + offs.to(tl.int64), mask=valid, other=0.0).to(tl.float32)
-        return tl.maximum(p_tile - tl.maximum(q_tile, 0.0), 0.0)
+        scaled_p = residual_scale * p_tile if use_block_scale else p_tile
+        return tl.maximum(scaled_p - tl.maximum(q_tile, 0.0), 0.0)
     return tl.where(offs == dt_rej, 0.0, p_tile)
 
 
@@ -953,11 +1026,13 @@ def _stream_fallback_cdf_sample(
     mass_gt_p,
     p_tau_p,
     u_samp,
+    residual_scale,
     is_verify: tl.constexpr,
     has_draft_probs: tl.constexpr,
     has_bitmask: tl.constexpr,
     penalty_state_mode: tl.constexpr,
     block_v: tl.constexpr,
+    use_block_scale: tl.constexpr = False,
 ):
     """Shared 2-pass exact streaming inverse-CDF sample (disjoint live ranges for 0 spills)."""
     total_tiles = tl.cdiv(vocab_size, block_v)
@@ -1005,8 +1080,10 @@ def _stream_fallback_cdf_sample(
             dt_rej,
             inv_surv,
             use_p_only,
+            residual_scale,
             is_verify=is_verify,
             has_draft_probs=has_draft_probs,
+            use_block_scale=use_block_scale,
         )
 
         acc_total_w += w_tile
@@ -1075,8 +1152,10 @@ def _stream_fallback_cdf_sample(
                 dt_rej,
                 inv_surv,
                 eff_p_only,
+                residual_scale,
                 is_verify=is_verify,
                 has_draft_probs=has_draft_probs,
+                use_block_scale=use_block_scale,
             )
 
             t_sum = tl.sum(w_tile, axis=0)
@@ -1092,6 +1171,49 @@ def _stream_fallback_cdf_sample(
             cdf_before += t_sum
 
     return chosen_id.to(tl.int64), chosen_w / tl.maximum(eff_total_w, 1e-38)
+
+
+@triton.jit
+def _merge_chunk_histograms(
+    chunk_anchor_ptr,
+    chunk_hist_ptr,
+    row_c_base,
+    g_anchor,
+    num_chunks,
+    hist_bins: tl.constexpr,
+    bin_scale: tl.constexpr,
+    chunk_tile: tl.constexpr,
+):
+    """Shift-merge per-chunk gap histograms onto ``g_anchor``."""
+    last_bin: tl.constexpr = hist_bins - 1
+    offs_h = tl.arange(0, hist_bins)
+    h_total = tl.zeros([hist_bins], dtype=tl.int32)
+    for c0 in range(0, num_chunks, chunk_tile):
+        ct = c0 + tl.arange(0, chunk_tile)
+        ct_valid = ct < num_chunks
+        ca = tl.load(chunk_anchor_ptr + row_c_base + ct, mask=ct_valid, other=-float("inf"))
+        ca_fin = ct_valid & (ca > -float("inf"))
+        shift_f = tl.floor((g_anchor - ca) * bin_scale + 0.5)
+        shift = tl.minimum(tl.maximum(shift_f, 0.0), float(last_bin)).to(tl.int32)
+
+        h_blk = tl.load(
+            chunk_hist_ptr + (row_c_base + ct[:, None]) * hist_bins + offs_h[None, :],
+            mask=ca_fin[:, None],
+            other=0,
+        )
+        blk_total = tl.sum(h_blk, axis=1)
+        src_idx = tl.maximum(offs_h[None, :] - shift[:, None], 0)
+        shifted = tl.where(
+            (offs_h[None, :] >= shift[:, None]) & (offs_h[None, :] < last_bin),
+            tl.gather(h_blk, src_idx, axis=1),
+            0,
+        )
+        kept = tl.sum(shifted, axis=1)
+        h_blk_shifted = tl.where(
+            offs_h[None, :] == last_bin, blk_total[:, None] - kept[:, None], shifted
+        )
+        h_total += tl.sum(h_blk_shifted, axis=0)
+    return h_total
 
 
 @triton.jit

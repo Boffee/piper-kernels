@@ -11,6 +11,7 @@ import triton
 import triton.language as tl
 
 from ._primitives import (
+    _block_advance_alpha,
     _load_ctrl_f32,
     _load_ctrl_i64,
     _load_draft_id_i32,
@@ -22,6 +23,231 @@ from ._primitives import (
     _stage3_find_exact_thresholds,
     _stream_fallback_cdf_sample,
 )
+
+
+@triton.jit
+def _load_draft_prob(
+    draft_probs_ptr,
+    b_i64,
+    step_i64,
+    dt,
+    vocab_size,
+    stride_dp_b,
+    stride_dp_k,
+    has_draft_probs: tl.constexpr,
+):
+    """Load non-negative ``draft_probs[b, step, dt]`` (or ``1.0`` for Dirac draft)."""
+    if not has_draft_probs:
+        return tl.cast(1.0, tl.float32)
+    else:
+        dt_ok = (dt >= 0) & (dt < vocab_size)
+        safe_dt = tl.where(dt_ok, dt, 0)
+        q_raw = tl.load(
+            draft_probs_ptr + b_i64 * stride_dp_b + step_i64 * stride_dp_k + safe_dt,
+            mask=dt_ok,
+            other=0.0,
+        ).to(tl.float32)
+        return tl.maximum(q_raw, 0.0)
+
+
+@triton.jit
+def _stage5_emit_greedy(
+    draft_row_ptr,
+    argmax_ptr,
+    out_row_ptr,
+    num_accepted_ptr,
+    next_token_ptr,
+    b_i64,
+    step_base,
+    seq_len,
+    k_plus_1,
+):
+    """Run exact greedy acceptance and emit the bonus/replacement argmax token."""
+    accepted = tl.cast(seq_len, tl.int32)
+    rejected = False
+    for j in range(seq_len):
+        if not rejected:
+            j_i64 = j.to(tl.int64)
+            dt = tl.load(draft_row_ptr + j_i64).to(tl.int64)
+            if tl.load(argmax_ptr + step_base + j_i64).to(tl.int64) == dt:
+                tl.store(out_row_ptr + j_i64, dt)
+            else:
+                accepted = j
+                rejected = True
+    for j in range(accepted + 1, k_plus_1):
+        tl.store(out_row_ptr + j, tl.cast(-1, tl.int64))
+    tl.store(num_accepted_ptr + b_i64, accepted.to(tl.int32))
+    emitted = tl.load(argmax_ptr + step_base + accepted).to(tl.int64)
+    tl.store(out_row_ptr + accepted, emitted)
+    tl.store(next_token_ptr + b_i64, emitted)
+
+
+@triton.jit
+def _stage5_leviathan_accept_loop(
+    draft_row_ptr,
+    draft_probs_ptr,
+    p_draft_ptr,
+    out_row_ptr,
+    b_i64,
+    seq_len,
+    num_draft,
+    vocab_size,
+    stride_dp_b,
+    stride_dp_k,
+    seed,
+    pos,
+    has_draft_probs: tl.constexpr,
+):
+    """Run stochastic token-by-token Leviathan/Chen acceptance loop returning ``accepted``."""
+    accepted = tl.cast(seq_len, tl.int32)
+    rejected = False
+    for j in range(seq_len):
+        if not rejected:
+            j_i64 = j.to(tl.int64)
+            dt = tl.load(draft_row_ptr + j_i64).to(tl.int64)
+            p_val = tl.load(p_draft_ptr + b_i64 * num_draft + j_i64)
+            q_val = _load_draft_prob(
+                draft_probs_ptr,
+                b_i64,
+                j_i64,
+                dt,
+                vocab_size,
+                stride_dp_b,
+                stride_dp_k,
+                has_draft_probs=has_draft_probs,
+            )
+            _, u_acc = _philox_uniform_lanes(seed, pos + j_i64)
+            if (u_acc * q_val) < p_val:
+                tl.store(out_row_ptr + j_i64, dt)
+            else:
+                accepted = j
+                rejected = True
+    return accepted
+
+
+@triton.jit
+def _stage5_block_step_residual_mass(
+    draft_probs_ptr,
+    top_ids_ptr,
+    top_probs_ptr,
+    argmax_ptr,
+    p_draft_ptr,
+    resolved_ptr,
+    fb_res_mass_ptr,
+    b_i64,
+    step_base,
+    j_next_i64,
+    num_draft,
+    stride_dp_b,
+    stride_dp_k,
+    alpha,
+    has_draft_probs: tl.constexpr,
+    fast_k: tl.constexpr,
+):
+    """Compute exact block-verify residual mass at ``j + 1`` for any resolution state."""
+    s_next = step_base + j_next_i64
+    res_next = tl.load(resolved_ptr + s_next)
+    if not has_draft_probs:
+        p_dt_next = tl.load(p_draft_ptr + b_i64 * num_draft + j_next_i64)
+        return tl.where(res_next == 2, tl.cast(0.0, tl.float32), alpha * (1.0 - p_dt_next))
+    else:
+        if res_next == 0:
+            return tl.load(fb_res_mass_ptr + s_next)
+        if res_next == 2:
+            return tl.cast(0.0, tl.float32)
+        if res_next == 3:
+            ag_next = tl.load(argmax_ptr + s_next).to(tl.int64)
+            q_ag = tl.load(
+                draft_probs_ptr + b_i64 * stride_dp_b + j_next_i64 * stride_dp_k + ag_next
+            ).to(tl.float32)
+            return tl.maximum(alpha - tl.maximum(q_ag, 0.0), 0.0)
+        offs_k = tl.arange(0, fast_k)
+        ids_n = tl.load(top_ids_ptr + s_next * fast_k + offs_k)
+        p_n = tl.load(top_probs_ptr + s_next * fast_k + offs_k)
+        active_n = p_n > 0.0
+        safe_ids_n = tl.where(active_n, ids_n.to(tl.int64), 0)
+        q_n = tl.load(
+            draft_probs_ptr + b_i64 * stride_dp_b + j_next_i64 * stride_dp_k + safe_ids_n,
+            mask=active_n,
+            other=0.0,
+        ).to(tl.float32)
+        return tl.sum(tl.maximum(alpha * p_n - tl.maximum(q_n, 0.0), 0.0), axis=0)
+
+
+@triton.jit
+def _stage5_block_accept_loop(
+    draft_row_ptr,
+    draft_probs_ptr,
+    top_ids_ptr,
+    top_probs_ptr,
+    argmax_ptr,
+    p_draft_ptr,
+    resolved_ptr,
+    fb_res_mass_ptr,
+    out_row_ptr,
+    b_i64,
+    step_base,
+    seq_len,
+    num_draft,
+    vocab_size,
+    stride_dp_b,
+    stride_dp_k,
+    seed,
+    pos,
+    has_draft_probs: tl.constexpr,
+    fast_k: tl.constexpr,
+):
+    """Run Algorithm 2 stochastic block verification loop returning ``(accepted, alpha)``."""
+    accepted = tl.cast(0, tl.int32)
+    alpha = tl.cast(1.0, tl.float32)
+    alpha_accepted = tl.cast(1.0, tl.float32)
+    for j in range(seq_len):
+        j_i64 = j.to(tl.int64)
+        dt = tl.load(draft_row_ptr + j_i64).to(tl.int64)
+        tl.store(out_row_ptr + j_i64, dt)
+        if alpha > 0.0:
+            p_val = tl.load(p_draft_ptr + b_i64 * num_draft + j_i64)
+            q_val = _load_draft_prob(
+                draft_probs_ptr,
+                b_i64,
+                j_i64,
+                dt,
+                vocab_size,
+                stride_dp_b,
+                stride_dp_k,
+                has_draft_probs=has_draft_probs,
+            )
+            alpha = _block_advance_alpha(alpha, p_val, q_val)
+
+            if alpha > 0.0:
+                if j + 1 < seq_len:
+                    res_mass = _stage5_block_step_residual_mass(
+                        draft_probs_ptr,
+                        top_ids_ptr,
+                        top_probs_ptr,
+                        argmax_ptr,
+                        p_draft_ptr,
+                        resolved_ptr,
+                        fb_res_mass_ptr,
+                        b_i64,
+                        step_base,
+                        j_i64 + 1,
+                        num_draft,
+                        stride_dp_b,
+                        stride_dp_k,
+                        alpha,
+                        has_draft_probs=has_draft_probs,
+                        fast_k=fast_k,
+                    )
+                    denom = res_mass + (1.0 - alpha)
+                    h = tl.where(denom > 0.0, res_mass / denom, tl.cast(1.0, tl.float32))
+                else:
+                    h = alpha
+                _, u_acc = _philox_uniform_lanes(seed, pos + j_i64)
+                if u_acc < h:
+                    accepted = j + 1
+                    alpha_accepted = alpha
+    return accepted, alpha_accepted
 
 
 @triton.jit
@@ -217,6 +443,189 @@ def sampling_verify_stage4b_fallback_kernel(
 
 
 @triton.jit
+def sampling_verify_stage4c_block_residual_fallback_kernel(
+    logits_ptr,
+    draft_tokens_ptr,
+    draft_probs_ptr,
+    valid_len_ptr,
+    logit_offsets_ptr,
+    bitmask_ptr,
+    state_ptr,
+    state_indices_ptr,
+    temp_ptr,
+    topp_ptr,
+    minp_ptr,
+    pres_ptr,
+    freq_ptr,
+    rep_ptr,
+    argmax_ptr,
+    gmax_ptr,
+    resolved_ptr,
+    p_draft_ptr,
+    fb_i64_ptr,
+    fb_f32_ptr,
+    fb_res_mass_ptr,
+    num_draft,
+    vocab_size,
+    stride_tl_b,
+    stride_tl_k,
+    stride_dt_b,
+    stride_dp_b,
+    stride_dp_k,
+    stride_bm_b,
+    stride_bm_k,
+    stride_state_row,
+    ctrl_row_mask,
+    temp_default,
+    topp_default,
+    minp_default,
+    pres_default,
+    freq_default,
+    rep_default,
+    has_valid_len: tl.constexpr,
+    is_ragged: tl.constexpr,
+    has_bitmask: tl.constexpr,
+    penalty_state_mode: tl.constexpr,
+    has_state_indices: tl.constexpr,
+    block_v: tl.constexpr,
+):
+    """Guarded Stage 4c: exact block-verify residual mass for unresolved dense draft steps."""
+    step_flat = tl.program_id(0)
+    s_i64 = step_flat.to(tl.int64)
+    if tl.load(resolved_ptr + s_i64) != 0:
+        return
+
+    k_plus_1 = num_draft + 1
+    b = step_flat // k_plus_1
+    j = step_flat - b * k_plus_1
+    b_i64 = b.to(tl.int64)
+    seq_len = _resolve_seq_len(valid_len_ptr, b_i64, num_draft, has_valid_len)
+    if (seq_len < 0) | (j == 0) | (j >= seq_len):
+        return
+
+    draft_row_ptr = draft_tokens_ptr + b_i64 * stride_dt_b
+    alpha = tl.cast(1.0, tl.float32)
+    for t in range(j):
+        if alpha > 0.0:
+            t_i64 = t.to(tl.int64)
+            dt_t = tl.load(draft_row_ptr + t_i64).to(tl.int64)
+            p_t = tl.load(p_draft_ptr + b_i64 * num_draft + t_i64)
+            q_t = _load_draft_prob(
+                draft_probs_ptr,
+                b_i64,
+                t_i64,
+                dt_t,
+                vocab_size,
+                stride_dp_b,
+                stride_dp_k,
+                has_draft_probs=True,
+            )
+            alpha = _block_advance_alpha(alpha, p_t, q_t)
+
+    if alpha <= 0.0:
+        tl.store(fb_res_mass_ptr + s_i64, tl.cast(0.0, tl.float32))
+        return
+
+    j_i64 = j.to(tl.int64)
+    fb_base = s_i64 * 3
+    g_max = tl.load(gmax_ptr + s_i64)
+    top1_id = tl.load(argmax_ptr + s_i64)
+    tau_k_u = tl.load(fb_i64_ptr + fb_base + 0)
+    tie_quota_k = tl.load(fb_i64_ptr + fb_base + 1)
+    tau_p_u = tl.load(fb_i64_ptr + fb_base + 2)
+    mass_gt_p = tl.load(fb_f32_ptr + fb_base + 0)
+    p_tau_p = tl.load(fb_f32_ptr + fb_base + 1)
+    surv_sum = tl.load(fb_f32_ptr + fb_base + 2)
+    inv_surv = (1.0 / surv_sum) if surv_sum > 0.0 else tl.cast(0.0, tl.float32)
+
+    top_p = _load_ctrl_f32(topp_ptr, b, ctrl_row_mask, 2, topp_default)
+    min_p = _load_ctrl_f32(minp_ptr, b, ctrl_row_mask, 3, minp_default)
+
+    (
+        logits_row_ptr,
+        bitmask_row_ptr,
+        state_row_ptr,
+        draft_row_ptr,
+        slot_active,
+        inv_t,
+        pres_pen,
+        freq_pen,
+        rep_pen,
+    ) = _resolve_step_context(
+        logits_ptr,
+        draft_tokens_ptr,
+        logit_offsets_ptr,
+        bitmask_ptr,
+        state_ptr,
+        state_indices_ptr,
+        temp_ptr,
+        pres_ptr,
+        freq_ptr,
+        rep_ptr,
+        b,
+        j_i64,
+        stride_tl_b,
+        stride_tl_k,
+        stride_dt_b,
+        stride_bm_b,
+        stride_bm_k,
+        stride_state_row,
+        ctrl_row_mask,
+        temp_default,
+        pres_default,
+        freq_default,
+        rep_default,
+        is_verify=True,
+        is_ragged=is_ragged,
+        has_bitmask=has_bitmask,
+        penalty_state_mode=penalty_state_mode,
+        has_state_indices=has_state_indices,
+    )
+
+    dp_row_ptr = draft_probs_ptr + b_i64 * stride_dp_b + j_i64 * stride_dp_k
+    res_mass = tl.cast(0.0, tl.float32)
+    eq_k_seen = tl.cast(0, tl.int64)
+    eq_p_seen = tl.cast(0, tl.int64)
+    total_tiles = tl.cdiv(vocab_size, block_v)
+    for tile_idx in range(total_tiles):
+        _keep, w_raw, offs, valid, eq_k_seen, eq_p_seen = _load_fallback_weight_tile(
+            logits_row_ptr,
+            bitmask_row_ptr,
+            state_row_ptr,
+            draft_row_ptr,
+            tile_idx,
+            vocab_size,
+            slot_active,
+            j,
+            pres_pen,
+            freq_pen,
+            rep_pen,
+            inv_t,
+            g_max,
+            top1_id,
+            top_p,
+            min_p,
+            tau_k_u,
+            tie_quota_k,
+            tau_p_u,
+            mass_gt_p,
+            p_tau_p,
+            eq_k_seen,
+            eq_p_seen,
+            has_bitmask=has_bitmask,
+            penalty_state_mode=penalty_state_mode,
+            has_intra_round=True,
+            block_v=block_v,
+        )
+        if tl.max(w_raw) > 0.0:
+            p_tile = w_raw * inv_surv
+            q_tile = tl.load(dp_row_ptr + offs.to(tl.int64), mask=valid, other=0.0).to(tl.float32)
+            res_mass += tl.sum(tl.maximum(alpha * p_tile - tl.maximum(q_tile, 0.0), 0.0), axis=0)
+
+    tl.store(fb_res_mass_ptr + s_i64, res_mass)
+
+
+@triton.jit
 def sampling_verify_stage5_accept_and_sample_kernel(
     draft_tokens_ptr,
     draft_probs_ptr,
@@ -229,6 +638,8 @@ def sampling_verify_stage5_accept_and_sample_kernel(
     argmax_ptr,
     p_draft_ptr,
     resolved_ptr,
+    fb_res_mass_ptr,
+    res_scale_ptr,
     out_tokens_ptr,
     num_accepted_ptr,
     next_token_ptr,
@@ -245,9 +656,10 @@ def sampling_verify_stage5_accept_and_sample_kernel(
     has_draft_probs: tl.constexpr,
     has_valid_len: tl.constexpr,
     need_stochastic: tl.constexpr,
+    block_verification: tl.constexpr,
     fast_k: tl.constexpr,
 ):
-    """Stage 5: Leviathan/Chen acceptance loop + fast-path top-64 bonus/residual sample."""
+    """Stage 5: Leviathan/Chen or Block Verification acceptance + fast-path top-64 sample."""
     b = tl.program_id(0)
     b_i64 = b.to(tl.int64)
     k_plus_1 = num_draft + 1
@@ -263,100 +675,122 @@ def sampling_verify_stage5_accept_and_sample_kernel(
             tl.store(sample_done_ptr + b_i64, tl.cast(1, tl.int32))
         return
 
-    temp = _load_ctrl_f32(temp_ptr, b, ctrl_row_mask, 0, temp_default)
-    seed = _load_ctrl_i64(seed_ptr, b, ctrl_row_mask, 7, seed_default)
-    pos = _load_ctrl_i64(pos_ptr, b, ctrl_row_mask, 8, pos_default)
     draft_row_ptr = draft_tokens_ptr + b_i64 * stride_dt_b
     step_base = b_i64 * k_plus_1
 
-    accepted = seq_len
-    rejected = False
-    for j in range(seq_len):
-        if not rejected:
-            dt = tl.load(draft_row_ptr + j).to(tl.int64)
-            if not need_stochastic:  # noqa: SIM114 - keep constexpr guard outer
-                ag = tl.load(argmax_ptr + step_base + j).to(tl.int64)
-                ok = ag == dt
-            elif temp <= 0.0:
-                ag = tl.load(argmax_ptr + step_base + j).to(tl.int64)
-                ok = ag == dt
-            else:
-                p_val = tl.load(p_draft_ptr + b_i64 * num_draft + j)
-                if has_draft_probs:
-                    dt_ok = (dt >= 0) & (dt < vocab_size)
-                    safe_dt = tl.where(dt_ok, dt, 0)
-                    q_raw = tl.load(
-                        draft_probs_ptr + b_i64 * stride_dp_b + j * stride_dp_k + safe_dt,
-                        mask=dt_ok,
-                        other=0.0,
-                    ).to(tl.float32)
-                    q_val = tl.maximum(q_raw, 0.0)
-                else:
-                    q_val = tl.cast(1.0, tl.float32)
-                _, u_acc = _philox_uniform_lanes(seed, pos + j)
-                ok = (u_acc * q_val) < p_val
-            if ok:
-                tl.store(out_row_ptr + j, dt)
-            else:
-                accepted = j
-                rejected = True
-
-    for j in range(accepted + 1, k_plus_1):
-        tl.store(out_row_ptr + j, tl.cast(-1, tl.int64))
-    tl.store(num_accepted_ptr + b_i64, accepted.to(tl.int32))
-
-    s_star = step_base + accepted
     if not need_stochastic:
-        emitted = tl.load(argmax_ptr + s_star).to(tl.int64)
-        tl.store(out_row_ptr + accepted, emitted)
-        tl.store(next_token_ptr + b_i64, emitted)
+        _stage5_emit_greedy(
+            draft_row_ptr,
+            argmax_ptr,
+            out_row_ptr,
+            num_accepted_ptr,
+            next_token_ptr,
+            b_i64,
+            step_base,
+            seq_len,
+            k_plus_1,
+        )
     else:
+        temp = _load_ctrl_f32(temp_ptr, b, ctrl_row_mask, 0, temp_default)
         if temp <= 0.0:
-            emitted = tl.load(argmax_ptr + s_star).to(tl.int64)
-            tl.store(out_row_ptr + accepted, emitted)
-            tl.store(next_token_ptr + b_i64, emitted)
+            _stage5_emit_greedy(
+                draft_row_ptr,
+                argmax_ptr,
+                out_row_ptr,
+                num_accepted_ptr,
+                next_token_ptr,
+                b_i64,
+                step_base,
+                seq_len,
+                k_plus_1,
+            )
             tl.store(sample_done_ptr + b_i64, tl.cast(1, tl.int32))
             return
 
+        seed = _load_ctrl_i64(seed_ptr, b, ctrl_row_mask, 7, seed_default)
+        pos = _load_ctrl_i64(pos_ptr, b, ctrl_row_mask, 8, pos_default)
+        if block_verification:
+            accepted, alpha_accepted = _stage5_block_accept_loop(
+                draft_row_ptr,
+                draft_probs_ptr,
+                top_ids_ptr,
+                top_probs_ptr,
+                argmax_ptr,
+                p_draft_ptr,
+                resolved_ptr,
+                fb_res_mass_ptr,
+                out_row_ptr,
+                b_i64,
+                step_base,
+                seq_len,
+                num_draft,
+                vocab_size,
+                stride_dp_b,
+                stride_dp_k,
+                seed,
+                pos,
+                has_draft_probs=has_draft_probs,
+                fast_k=fast_k,
+            )
+        else:
+            accepted = _stage5_leviathan_accept_loop(
+                draft_row_ptr,
+                draft_probs_ptr,
+                p_draft_ptr,
+                out_row_ptr,
+                b_i64,
+                seq_len,
+                num_draft,
+                vocab_size,
+                stride_dp_b,
+                stride_dp_k,
+                seed,
+                pos,
+                has_draft_probs=has_draft_probs,
+            )
+            alpha_accepted = tl.cast(1.0, tl.float32)
+
+        for j in range(accepted + 1, k_plus_1):
+            tl.store(out_row_ptr + j, tl.cast(-1, tl.int64))
+        tl.store(num_accepted_ptr + b_i64, accepted.to(tl.int32))
+
+        s_star = step_base + accepted
         res_flag = tl.load(resolved_ptr + s_star)
         if res_flag == 0:
+            if block_verification and has_draft_probs:
+                tl.store(res_scale_ptr + b_i64, alpha_accepted)
             tl.store(sample_done_ptr + b_i64, tl.cast(0, tl.int32))
             return
         if res_flag == 2:
-            tl.store(out_row_ptr + accepted, tl.cast(0, tl.int64))
-            tl.store(next_token_ptr + b_i64, tl.cast(0, tl.int64))
-            tl.store(sample_done_ptr + b_i64, tl.cast(1, tl.int32))
-            return
-        if res_flag == 3:
+            emitted = tl.cast(0, tl.int64)
+        elif res_flag == 3:
             emitted = tl.load(argmax_ptr + s_star).to(tl.int64)
-            tl.store(out_row_ptr + accepted, emitted)
-            tl.store(next_token_ptr + b_i64, emitted)
-            tl.store(sample_done_ptr + b_i64, tl.cast(1, tl.int32))
-            return
-
-        offs_k = tl.arange(0, fast_k)
-        ids_64 = tl.load(top_ids_ptr + s_star * fast_k + offs_k)
-        p_64 = tl.load(top_probs_ptr + s_star * fast_k + offs_k)
-        u_samp, _u_acc = _philox_uniform_lanes(seed, pos + accepted)
-
-        if accepted == seq_len:
-            w_64 = p_64
         else:
-            if has_draft_probs:
-                active_k = p_64 > 0.0
-                safe_ids = tl.where(active_k, ids_64.to(tl.int64), 0)
-                q_64 = tl.load(
-                    draft_probs_ptr + b_i64 * stride_dp_b + accepted * stride_dp_k + safe_ids,
-                    mask=active_k,
-                    other=0.0,
-                ).to(tl.float32)
-                w_res = tl.maximum(p_64 - tl.maximum(q_64, 0.0), 0.0)
-            else:
-                dt_rej = _load_draft_id_i32(draft_row_ptr, accepted, vocab_size)
-                w_res = tl.where(ids_64 == dt_rej, 0.0, p_64)
-            w_64 = tl.where(tl.sum(w_res, axis=0) > 0.0, w_res, p_64)
+            offs_k = tl.arange(0, fast_k)
+            ids_64 = tl.load(top_ids_ptr + s_star * fast_k + offs_k)
+            p_64 = tl.load(top_probs_ptr + s_star * fast_k + offs_k)
+            u_samp, _u_acc = _philox_uniform_lanes(seed, pos + accepted)
 
-        emitted, _prob = _sample_top64_ascending(ids_64, w_64, u_samp, fast_k=fast_k)
+            if accepted == seq_len:
+                w_64 = p_64
+            else:
+                if has_draft_probs:
+                    active_k = p_64 > 0.0
+                    safe_ids = tl.where(active_k, ids_64.to(tl.int64), 0)
+                    q_64 = tl.load(
+                        draft_probs_ptr + b_i64 * stride_dp_b + accepted * stride_dp_k + safe_ids,
+                        mask=active_k,
+                        other=0.0,
+                    ).to(tl.float32)
+                    scaled_p = alpha_accepted * p_64 if block_verification else p_64
+                    w_res = tl.maximum(scaled_p - tl.maximum(q_64, 0.0), 0.0)
+                else:
+                    dt_rej = _load_draft_id_i32(draft_row_ptr, accepted, vocab_size)
+                    w_res = tl.where(ids_64 == dt_rej, 0.0, p_64)
+                w_64 = tl.where(tl.sum(w_res, axis=0) > 0.0, w_res, p_64)
+
+            emitted, _prob = _sample_top64_ascending(ids_64, w_64, u_samp, fast_k=fast_k)
+
         tl.store(out_row_ptr + accepted, emitted)
         tl.store(next_token_ptr + b_i64, emitted)
         tl.store(sample_done_ptr + b_i64, tl.cast(1, tl.int32))
@@ -384,6 +818,7 @@ def sampling_verify_stage5b_fallback_sample_kernel(
     gmax_ptr,
     fb_i64_ptr,
     fb_f32_ptr,
+    res_scale_ptr,
     num_accepted_ptr,
     sample_done_ptr,
     out_tokens_ptr,
@@ -413,6 +848,7 @@ def sampling_verify_stage5b_fallback_sample_kernel(
     has_bitmask: tl.constexpr,
     penalty_state_mode: tl.constexpr,
     has_state_indices: tl.constexpr,
+    block_verification: tl.constexpr,
     block_v: tl.constexpr,
 ):
     """Guarded Stage 5b: exact streaming residual/bonus CDF sample for unresolved ``j*``."""
@@ -496,6 +932,11 @@ def sampling_verify_stage5b_fallback_sample_kernel(
         else _load_draft_id_i32(draft_row_ptr, accepted, vocab_size)
     )
     inv_surv = (1.0 / surv_sum) if surv_sum > 0.0 else tl.cast(0.0, tl.float32)
+    residual_scale = (
+        tl.load(res_scale_ptr + b_i64)
+        if (block_verification and has_draft_probs)
+        else tl.cast(1.0, tl.float32)
+    )
 
     chosen_id, _chosen_prob = _stream_fallback_cdf_sample(
         logits_row_ptr,
@@ -523,11 +964,13 @@ def sampling_verify_stage5b_fallback_sample_kernel(
         mass_gt_p,
         p_tau_p,
         u_samp,
+        residual_scale,
         is_verify=True,
         has_draft_probs=has_draft_probs,
         has_bitmask=has_bitmask,
         penalty_state_mode=penalty_state_mode,
         block_v=block_v,
+        use_block_scale=(block_verification and has_draft_probs),
     )
 
     out_row_ptr = out_tokens_ptr + b_i64 * k_plus_1

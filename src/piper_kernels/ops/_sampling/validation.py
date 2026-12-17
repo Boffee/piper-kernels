@@ -17,6 +17,8 @@ from piper_kernels._validation import (
     validate_positive_finite_float,
 )
 
+from .contracts import FAST_TOP_K
+
 _FLOAT_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 _INT_DTYPES = (torch.int32, torch.int64)
 _INT64_MIN = -(1 << 63)
@@ -393,6 +395,32 @@ def validate_top_k_top_p_sample(  # noqa: PLR0913
     )
 
 
+def validate_vocab_topk(logits: torch.Tensor, k: int) -> int:
+    """Validate inputs for ``vocab_topk`` (``1 <= k <= min(vocab_size, 64)``)."""
+    logits = _require_tensor(logits, name="logits", device=logits.device, dtypes=_FLOAT_DTYPES)
+    if logits.ndim < 1:
+        raise ValueError(f"logits must have at least 1 dimension, got {logits.ndim}-D")
+    vocab_size = logits.shape[-1]
+    _check_min_dim(vocab_size, name="logits vocab_size")
+    if isinstance(k, bool) or not isinstance(k, (int, torch.SymInt)):
+        raise TypeError(f"k must be an integer, got {type(k).__name__}")
+    if (
+        torch.compiler.is_compiling()
+        or isinstance(k, torch.SymInt)
+        or isinstance(vocab_size, torch.SymInt)
+    ):
+        torch._check(k >= 1, lambda: "k must be >= 1")
+        torch._check(k <= FAST_TOP_K, lambda: f"k must be <= {FAST_TOP_K}")
+        torch._check(k <= vocab_size, lambda: "k must be <= vocab_size")
+        return cast(int, k)
+    max_k = min(vocab_size, FAST_TOP_K)
+    if k < 1 or k > max_k:
+        raise ValueError(
+            f"k must satisfy 1 <= k <= min(vocab_size, {FAST_TOP_K}) ({max_k}), got {k}"
+        )
+    return int(k)
+
+
 def validate_speculative_verify(  # noqa: PLR0913
     target_logits: torch.Tensor,
     draft_tokens: torch.Tensor,
@@ -413,8 +441,13 @@ def validate_speculative_verify(  # noqa: PLR0913
     token_bitmask: torch.Tensor | None,
     seed: int | torch.Tensor,
     pos: int | torch.Tensor,
+    block_verification: bool = False,
 ) -> ValidatedSamplingControls:
     """Validate inputs for ``speculative_verify`` (padded 3-D or ragged 2-D target logits)."""
+    if not isinstance(block_verification, bool):
+        raise TypeError(
+            f"block_verification must be a bool, got {type(block_verification).__name__}"
+        )
     device = target_logits.device
     target_logits = _require_tensor(
         target_logits, name="target_logits", device=device, dtypes=_FLOAT_DTYPES
@@ -522,4 +555,5 @@ __all__ = [
     "validate_sampling_controls",
     "validate_speculative_verify",
     "validate_top_k_top_p_sample",
+    "validate_vocab_topk",
 ]

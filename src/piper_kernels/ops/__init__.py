@@ -22,7 +22,7 @@ from ._linear import (
 from ._moe import moe_ffn
 from ._moe_router import MoERouterScoring, moe_router
 from ._recurrent import causal_conv1d, gated_delta_net, softplus_decay_gates
-from ._sampling import speculative_verify, top_k_top_p_sample
+from ._sampling import speculative_verify, top_k_top_p_sample, vocab_topk
 
 __all__ = [
     "GraphWorkspace",
@@ -51,4 +51,5 @@ __all__ = [
     "softplus_decay_gates",
     "speculative_verify",
     "top_k_top_p_sample",
+    "vocab_topk",
 ]

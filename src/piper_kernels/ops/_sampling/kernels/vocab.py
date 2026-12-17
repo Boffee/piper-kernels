@@ -18,6 +18,7 @@ from ._primitives import (
     _load_ctrl_i64,
     _load_draft_id_i32,
     _load_penalized_scaled_tile,
+    _merge_chunk_histograms,
     _pack_topk_keys,
     _philox_uniform_lanes,
     _resolve_seq_len,
@@ -364,40 +365,21 @@ def sampling_vocab_stage1_reduce_kernel(
 
         # Shift-merge per-chunk histograms onto the global 0.25-nat lattice and select tau.
         inv_scale: tl.constexpr = 1.0 / bin_scale
-        last_bin: tl.constexpr = hist_bins - 1
         g_anchor = tl.where(
             tl.abs(g_max) <= 1e5,
             tl.ceil(g_max * bin_scale) * inv_scale,
             g_max,
         )
-        offs_h = tl.arange(0, hist_bins)
-        h_total = tl.zeros([hist_bins], dtype=tl.int32)
-
-        for c0 in range(0, num_chunks, chunk_tile):
-            ct = c0 + tl.arange(0, chunk_tile)
-            ct_valid = ct < num_chunks
-            ca = tl.load(chunk_anchor_ptr + row_c_base + ct, mask=ct_valid, other=-float("inf"))
-            ca_fin = ct_valid & (ca > -float("inf"))
-            shift_f = tl.floor((g_anchor - ca) * bin_scale + 0.5)
-            shift = tl.minimum(tl.maximum(shift_f, 0.0), float(last_bin)).to(tl.int32)
-
-            h_blk = tl.load(
-                chunk_hist_ptr + (row_c_base + ct[:, None]) * hist_bins + offs_h[None, :],
-                mask=ca_fin[:, None],
-                other=0,
-            )
-            blk_total = tl.sum(h_blk, axis=1)
-            src_idx = tl.maximum(offs_h[None, :] - shift[:, None], 0)
-            shifted = tl.where(
-                (offs_h[None, :] >= shift[:, None]) & (offs_h[None, :] < last_bin),
-                tl.gather(h_blk, src_idx, axis=1),
-                0,
-            )
-            kept = tl.sum(shifted, axis=1)
-            h_blk_shifted = tl.where(
-                offs_h[None, :] == last_bin, blk_total[:, None] - kept[:, None], shifted
-            )
-            h_total += tl.sum(h_blk_shifted, axis=0)
+        h_total = _merge_chunk_histograms(
+            chunk_anchor_ptr,
+            chunk_hist_ptr,
+            row_c_base,
+            g_anchor,
+            num_chunks,
+            hist_bins=hist_bins,
+            bin_scale=bin_scale,
+            chunk_tile=chunk_tile,
+        )
 
         tau, fb_lo_u, fb_hi_u = _select_compact_tau_and_brackets(
             h_total,

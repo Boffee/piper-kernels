@@ -180,6 +180,7 @@ def sampling_stage5_fallback_kernel(
         mass_gt_p,
         p_tau_p,
         u_samp,
+        tl.cast(1.0, tl.float32),
         is_verify=False,
         has_draft_probs=False,
         has_bitmask=has_bitmask,

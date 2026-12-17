@@ -14,6 +14,7 @@ from .validation import (
     require_supported_sampling_device,
     validate_speculative_verify,
     validate_top_k_top_p_sample,
+    validate_vocab_topk,
 )
 
 _PREVALIDATED_SAMPLE: PrevalidationSlot[ValidatedSamplingControls] = PrevalidationSlot(
@@ -22,6 +23,15 @@ _PREVALIDATED_SAMPLE: PrevalidationSlot[ValidatedSamplingControls] = Prevalidati
 _PREVALIDATED_VERIFY: PrevalidationSlot[ValidatedSamplingControls] = PrevalidationSlot(
     "sampling_speculative_verify_validated_state"
 )
+_PREVALIDATED_TOPK: PrevalidationSlot[int] = PrevalidationSlot("sampling_vocab_topk_validated_k")
+
+
+def _alloc_topk_outputs(logits: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor]:
+    out_shape = (*logits.shape[:-1], k)
+    return (
+        logits.new_empty(out_shape, dtype=logits.dtype),
+        logits.new_empty(out_shape, dtype=torch.int64),
+    )
 
 
 def _alloc_sample_outputs(logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -130,6 +140,23 @@ def _validate_sample(  # noqa: PLR0913 - mirrors public sampling surface
     return controls, tensors
 
 
+def _validate_topk(
+    logits: torch.Tensor,
+    k: int,
+    *,
+    check_target: bool | None,
+) -> tuple[int, tuple[torch.Tensor, ...]]:
+    tensors = (logits,)
+    reject_autograd(*tensors, operator="vocab_topk")
+    validated_k = validate_vocab_topk(logits, k)
+    require_supported_sampling_device(
+        logits.device,
+        operator="vocab_topk",
+        check_target=(not is_fake_or_compiling(tensors)) if check_target is None else check_target,
+    )
+    return validated_k, tensors
+
+
 def _validate_verify(  # noqa: PLR0913 - mirrors public speculative_verify surface
     target_logits: torch.Tensor,
     draft_tokens: torch.Tensor,
@@ -150,6 +177,7 @@ def _validate_verify(  # noqa: PLR0913 - mirrors public speculative_verify surfa
     repetition_penalty: float | torch.Tensor,
     seed: int | torch.Tensor,
     pos: int | torch.Tensor,
+    block_verification: bool,
     check_target: bool | None,
 ) -> tuple[ValidatedSamplingControls, tuple[torch.Tensor, ...]]:
     tensors = _only_tensors(
@@ -192,6 +220,7 @@ def _validate_verify(  # noqa: PLR0913 - mirrors public speculative_verify surfa
         token_bitmask=token_bitmask,
         seed=seed,
         pos=pos,
+        block_verification=block_verification,
     )
     require_supported_sampling_device(
         target_logits.device,
@@ -334,6 +363,22 @@ def _top_k_top_p_sample_fake(  # noqa: PLR0913, PLR0917
     return _alloc_sample_outputs(logits)
 
 
+@torch.library.custom_op("piper_kernels::vocab_topk", mutates_args=())
+def _vocab_topk_op(logits: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor]:
+    validated_k = _PREVALIDATED_TOPK.consume((logits,))
+    if validated_k is None:
+        validated_k, _ = _validate_topk(logits, k, check_target=None)
+    if logits.device.type == "meta":
+        return _alloc_topk_outputs(logits, validated_k)
+    return dispatch.launch_vocab_topk(logits, validated_k)
+
+
+@_vocab_topk_op.register_fake
+def _vocab_topk_fake(logits: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor]:
+    validated_k, _ = _validate_topk(logits, k, check_target=False)
+    return _alloc_topk_outputs(logits, validated_k)
+
+
 @torch.library.custom_op("piper_kernels::speculative_verify", mutates_args=())
 def _speculative_verify_op(  # noqa: PLR0913, PLR0917
     target_logits: torch.Tensor,
@@ -363,6 +408,7 @@ def _speculative_verify_op(  # noqa: PLR0913, PLR0917
     seed_tensor: torch.Tensor | None = None,
     pos: int = 0,
     pos_tensor: torch.Tensor | None = None,
+    block_verification: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     tensors = _only_tensors(
         target_logits,
@@ -413,6 +459,7 @@ def _speculative_verify_op(  # noqa: PLR0913, PLR0917
             ),
             seed=seed if seed_tensor is None else seed_tensor,
             pos=pos if pos_tensor is None else pos_tensor,
+            block_verification=block_verification,
             check_target=None,
         )
     if target_logits.device.type == "meta":
@@ -428,6 +475,7 @@ def _speculative_verify_op(  # noqa: PLR0913, PLR0917
         token_counts=token_counts,
         state_indices=state_indices,
         token_bitmask=token_bitmask,
+        block_verification=block_verification,
     )
 
 
@@ -460,6 +508,7 @@ def _speculative_verify_fake(  # noqa: PLR0913, PLR0917
     seed_tensor: torch.Tensor | None = None,
     pos: int = 0,
     pos_tensor: torch.Tensor | None = None,
+    block_verification: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     _validate_verify(
         target_logits,
@@ -486,6 +535,7 @@ def _speculative_verify_fake(  # noqa: PLR0913, PLR0917
         ),
         seed=seed if seed_tensor is None else seed_tensor,
         pos=pos if pos_tensor is None else pos_tensor,
+        block_verification=block_verification,
         check_target=False,
     )
     return _alloc_verify_outputs(draft_tokens)
@@ -620,6 +670,22 @@ def top_k_top_p_sample(  # noqa: PLR0913
     return (token_ids, token_probs) if return_probs else token_ids
 
 
+def vocab_topk(logits: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Stateless GPU exact top-k (``1 <= k <= min(vocab_size, 64)``) with lowest-ID tie-breaking.
+
+    Returns ``(values, indices)`` of shape ``(*logits.shape[:-1], k)`` sorted descending along the
+    last dimension, with ``values.dtype == logits.dtype`` and ``indices.dtype == torch.int64``.
+    Ties are broken deterministically in favor of the lowest vocabulary index.
+
+    Uses a 1-pass argmax path for ``k == 1`` and a 2-pass histogram-pruned fast path with guarded
+    exact 8-bit radix fallback for ``2 <= k <= 64``, with zero host syncs so callers can capture it
+    inside CUDA/HIP Graphs and ``torch.compile``.
+    """
+    validated_k, tensors = _validate_topk(logits, k, check_target=None)
+    with _PREVALIDATED_TOPK.bind(tensors, validated_k):
+        return _vocab_topk_op(logits, validated_k)
+
+
 def speculative_verify(  # noqa: PLR0913
     target_logits: torch.Tensor,
     draft_tokens: torch.Tensor,
@@ -640,8 +706,9 @@ def speculative_verify(  # noqa: PLR0913
     token_bitmask: torch.Tensor | None = None,
     seed: int | torch.Tensor = 0,
     pos: int | torch.Tensor = 0,
+    block_verification: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Stateless GPU Leviathan/Chen speculative verification over padded or ragged batches.
+    """Stateless GPU Leviathan/Chen or Block Verification over padded or ragged batches.
 
     Verifies up to ``K`` draft tokens per sequence against ``target_logits`` (padded
     ``[B, K + 1, V]`` when ``logit_offsets is None``, or ragged ``[M, V]`` indexed by
@@ -656,9 +723,10 @@ def speculative_verify(  # noqa: PLR0913
     When ``draft_probs is None``, uses exact greedy matching for ``temperature <= 0`` and lossless
     Dirac draft verification (``q_j = delta(draft_tokens[b, j])``) for ``temperature > 0``. When
     ``draft_probs`` (``[B, K, V]``) is provided, runs exact Leviathan/Chen acceptance
-    (``u * q < p``) and residual resampling (``norm(max(0, p - q))``). Intra-round penalties for
-    ``draft_tokens[b, 0 .. j - 1]`` are applied in registers without mutating ``seen_mask`` or
-    ``token_counts``.
+    (``u * q < p``) and residual resampling (``norm(max(0, p - q))``), or lossless Block
+    Verification (Sun et al., NeurIPS 2024 Algorithm 2) when ``block_verification=True``.
+    Intra-round penalties for ``draft_tokens[b, 0 .. j - 1]`` are applied in registers without
+    mutating ``seen_mask`` or ``token_counts``.
     """
     controls, tensors = _validate_verify(
         target_logits,
@@ -679,6 +747,7 @@ def speculative_verify(  # noqa: PLR0913
         repetition_penalty=repetition_penalty,
         seed=seed,
         pos=pos,
+        block_verification=block_verification,
         check_target=None,
     )
     with _PREVALIDATED_VERIFY.bind(tensors, controls):
@@ -693,10 +762,12 @@ def speculative_verify(  # noqa: PLR0913
             state_indices,
             token_bitmask,
             *_controls_to_op_args(controls),
+            block_verification,
         )
 
 
 __all__ = [
     "speculative_verify",
     "top_k_top_p_sample",
+    "vocab_topk",
 ]

@@ -10,6 +10,7 @@ from .validation import (
     ValidatedSamplingControls,
     validate_speculative_verify,
     validate_top_k_top_p_sample,
+    validate_vocab_topk,
 )
 
 _PHILOX_KEY_A = 0x9E3779B9
@@ -337,6 +338,25 @@ def top_k_top_p_sample_reference(  # noqa: PLR0913
     return (out_ids, out_probs.reshape(leading)) if return_probs else out_ids
 
 
+def vocab_topk_reference(logits: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Exact FP32 reference for ``vocab_topk`` (descending with lowest-ID tie-breaking)."""
+    k = validate_vocab_topk(logits, k)
+    leading = tuple(logits.shape[:-1])
+    vocab_size = logits.shape[-1]
+    num_rows = math.prod(leading) if leading else 1
+    if num_rows == 0:
+        return (
+            torch.empty((*leading, k), device=logits.device, dtype=logits.dtype),
+            torch.empty((*leading, k), device=logits.device, dtype=torch.int64),
+        )
+    flat = logits.reshape(num_rows, vocab_size).to(torch.float32)
+    sorted_vals, sorted_ids = torch.sort(flat, dim=-1, descending=True, stable=True)
+    return (
+        sorted_vals[:, :k].to(logits.dtype).reshape(*leading, k),
+        sorted_ids[:, :k].to(torch.int64).reshape(*leading, k),
+    )
+
+
 def _sample_verify_replacement(
     *,
     rej_probs: torch.Tensor,
@@ -345,6 +365,7 @@ def _sample_verify_replacement(
     accepted: int,
     vocab_size: int,
     u_samp: float,
+    residual_scale: float = 1.0,
 ) -> int:
     if draft_probs_row is None:
         residual = rej_probs.clone()
@@ -353,9 +374,75 @@ def _sample_verify_replacement(
             residual[dt_rej] = 0.0
     else:
         q_row = draft_probs_row[accepted].to(torch.float32).clamp_min(0.0)
-        residual = (rej_probs - q_row).clamp_min(0.0)
+        residual = (residual_scale * rej_probs - q_row).clamp_min(0.0)
     dist = residual if float(residual.sum().item()) > 0.0 else rej_probs
     return _sample_cdf_ascending(dist, u_samp)[0]
+
+
+def _draft_token_prob(
+    draft_probs_row: torch.Tensor | None, step: int, dt: int, vocab_size: int
+) -> float:
+    if draft_probs_row is None:
+        return 1.0
+    if 0 <= dt < vocab_size:
+        return max(0.0, float(draft_probs_row[step, dt].item()))
+    return 0.0
+
+
+def _block_verify_accept(
+    *,
+    step_dists: list[tuple[torch.Tensor, int]],
+    draft_tokens_row: torch.Tensor,
+    draft_probs_row: torch.Tensor | None,
+    vocab_size: int,
+    seed_b: torch.Tensor,
+    pos_b: int,
+    output_row: torch.Tensor,
+) -> tuple[int, torch.Tensor | None, int, float]:
+    device = draft_tokens_row.device
+    seq_len = len(step_dists)
+    accepted = 0
+    alpha = 1.0
+    residual_scale = 1.0
+    for j in range(seq_len):
+        p_j = step_dists[j][0]
+        dt_j = int(draft_tokens_row[j].item())
+        p_val = float(p_j[dt_j].item()) if 0 <= dt_j < vocab_size else 0.0
+        q_val = _draft_token_prob(draft_probs_row, j, dt_j, vocab_size)
+        if alpha <= 0.0 or p_val <= 0.0:
+            alpha = 0.0
+        elif q_val <= 0.0:
+            alpha = 1.0
+        else:
+            alpha = min(1.0, alpha * (p_val / q_val))
+
+        if alpha <= 0.0:
+            continue
+        if j + 1 < seq_len:
+            p_next = step_dists[j + 1][0]
+            if draft_probs_row is None:
+                dt_next = int(draft_tokens_row[j + 1].item())
+                p_next_dt = float(p_next[dt_next].item()) if 0 <= dt_next < vocab_size else 0.0
+                res_mass = alpha * (1.0 - p_next_dt) if float(p_next.sum().item()) > 0.0 else 0.0
+            else:
+                q_next = draft_probs_row[j + 1].to(torch.float32).clamp_min(0.0)
+                res_mass = float((alpha * p_next - q_next).clamp_min(0.0).sum().item())
+            denom = res_mass + (1.0 - alpha)
+            h = (res_mass / denom) if denom > 0.0 else 1.0
+        else:
+            h = alpha
+        _, u_acc_t = philox4x32_10_uniforms(
+            seed_b, torch.tensor([pos_b + j], device=device, dtype=torch.int64)
+        )
+        if float(u_acc_t[0].item()) < h:
+            accepted = j + 1
+            residual_scale = alpha
+    for j in range(accepted):
+        output_row[j] = int(draft_tokens_row[j].item())
+    if accepted < seq_len:
+        rej_probs, rej_argmax = step_dists[accepted]
+        return accepted, rej_probs, rej_argmax, residual_scale
+    return accepted, None, 0, residual_scale
 
 
 def _verify_single_sequence(  # noqa: PLR0913
@@ -372,6 +459,7 @@ def _verify_single_sequence(  # noqa: PLR0913
     token_bitmask: torch.Tensor | None,
     c: dict[str, torch.Tensor],
     output_row: torch.Tensor,
+    block_verification: bool = False,
 ) -> tuple[int, int]:
     vocab_size = target_logits.shape[-1]
     device = target_logits.device
@@ -382,6 +470,7 @@ def _verify_single_sequence(  # noqa: PLR0913
     seed_b = c["seed"][b : b + 1]
     pos_b = int(c["pos"][b].item())
     row_base = 0 if logit_offsets is None else int(logit_offsets[b].item())
+    dp_row = None if draft_probs is None else draft_probs[b]
 
     def _row_dist(step_j: int) -> tuple[torch.Tensor, int]:
         if logit_offsets is None:
@@ -409,32 +498,35 @@ def _verify_single_sequence(  # noqa: PLR0913
         )
         return probs, argmax_id
 
-    accepted = seq_len
-    rej_probs: torch.Tensor | None = None
-    rej_argmax = 0
-    for j in range(seq_len):
-        p_j, argmax_j = _row_dist(j)
-        dt_j = int(draft_tokens[b, j].item())
-        if temp_b <= 0.0:
-            ok = argmax_j == dt_j
-        else:
-            p_val = float(p_j[dt_j].item()) if 0 <= dt_j < vocab_size else 0.0
-            q_val = (
-                1.0
-                if draft_probs is None
-                else max(
-                    0.0, float(draft_probs[b, j, dt_j].item()) if 0 <= dt_j < vocab_size else 0.0
+    if block_verification and temp_b > 0.0:
+        accepted, rej_probs, rej_argmax, residual_scale = _block_verify_accept(
+            step_dists=[_row_dist(j) for j in range(seq_len)],
+            draft_tokens_row=draft_tokens[b],
+            draft_probs_row=dp_row,
+            vocab_size=vocab_size,
+            seed_b=seed_b,
+            pos_b=pos_b,
+            output_row=output_row,
+        )
+    else:
+        accepted, rej_probs, rej_argmax, residual_scale = seq_len, None, 0, 1.0
+        for j in range(seq_len):
+            p_j, argmax_j = _row_dist(j)
+            dt_j = int(draft_tokens[b, j].item())
+            if temp_b <= 0.0:
+                ok = argmax_j == dt_j
+            else:
+                p_val = float(p_j[dt_j].item()) if 0 <= dt_j < vocab_size else 0.0
+                q_val = _draft_token_prob(dp_row, j, dt_j, vocab_size)
+                _, u_acc_t = philox4x32_10_uniforms(
+                    seed_b, torch.tensor([pos_b + j], device=device, dtype=torch.int64)
                 )
-            )
-            _, u_acc_t = philox4x32_10_uniforms(
-                seed_b, torch.tensor([pos_b + j], device=device, dtype=torch.int64)
-            )
-            ok = (float(u_acc_t[0].item()) * q_val) < p_val
-        if ok:
-            output_row[j] = dt_j
-        else:
-            accepted, rej_probs, rej_argmax = j, p_j, argmax_j
-            break
+                ok = (float(u_acc_t[0].item()) * q_val) < p_val
+            if ok:
+                output_row[j] = dt_j
+            else:
+                accepted, rej_probs, rej_argmax = j, p_j, argmax_j
+                break
 
     u_samp_t, _ = philox4x32_10_uniforms(
         seed_b, torch.tensor([pos_b + accepted], device=device, dtype=torch.int64)
@@ -450,10 +542,11 @@ def _verify_single_sequence(  # noqa: PLR0913
         emitted = _sample_verify_replacement(
             rej_probs=rej_probs,
             draft_tokens_row=draft_tokens[b],
-            draft_probs_row=None if draft_probs is None else draft_probs[b],
+            draft_probs_row=dp_row,
             accepted=accepted,
             vocab_size=vocab_size,
             u_samp=u_samp,
+            residual_scale=residual_scale,
         )
 
     output_row[accepted] = emitted
@@ -480,6 +573,7 @@ def speculative_verify_reference(  # noqa: PLR0913
     token_bitmask: torch.Tensor | None = None,
     seed: int | torch.Tensor = 0,
     pos: int | torch.Tensor = 0,
+    block_verification: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Exact FP32 reference implementation for ``speculative_verify``."""
     controls = validate_speculative_verify(
@@ -501,6 +595,7 @@ def speculative_verify_reference(  # noqa: PLR0913
         token_bitmask=token_bitmask,
         seed=seed,
         pos=pos,
+        block_verification=block_verification,
     )
     batch_size, num_draft = draft_tokens.shape
     device = target_logits.device
@@ -528,6 +623,7 @@ def speculative_verify_reference(  # noqa: PLR0913
             token_bitmask=token_bitmask,
             c=c,
             output_row=output_tokens[b],
+            block_verification=block_verification,
         )
         num_accepted[b], next_token[b] = accepted, emitted
     return output_tokens, num_accepted, next_token
@@ -537,4 +633,5 @@ __all__ = [
     "philox4x32_10_uniforms",
     "speculative_verify_reference",
     "top_k_top_p_sample_reference",
+    "vocab_topk_reference",
 ]
