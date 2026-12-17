@@ -18,27 +18,23 @@ from __future__ import annotations
 
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
-from triton.experimental.gluon.language.amd import cdna3, rdna4
+from triton.experimental.gluon.language.amd import AMDWMMALayout, cdna3, rdna4
 
 from piper_kernels._triton.primitives import round_to_int8
-from piper_kernels.attention._kernels.piper._amd.fragments import AMDWMMALayout
 from piper_kernels.attention._kernels.piper._amd.quantization import (
     GL_D64_NORM,
     GL_D128_NORM,
     GL_LOG2_E,
     GL_P_UINT8_RANGE,  # noqa: F401 - re-exported for downstream fusion kernels
-    GL_QUERY_SCALE_ROWS,
     GL_TILE_ROWS,
     GL_TILE_ROWS_F32,  # noqa: F401 - re-exported for downstream fusion kernels
     GL_VALUE_MEAN_SCALE_FLOOR,  # noqa: F401 - re-exported for downstream fusion kernels
     VALUE_STORE_LAYOUT,
     compute_hadamard_signs,
-    mask_query_group_scales,
 )
 from piper_kernels.attention._kernels.piper.kernels import piper_int8_scale
 
 TILE_ROWS = 64
-QUERY_SCALE_ROWS = 32
 GLUON_BLOCK_M = 2 * TILE_ROWS
 GLUON_BLOCK_K = 64
 GLUON_ACCUMULATOR_SEED = 0x155555
@@ -545,81 +541,6 @@ def store_head_major(
 
 
 @gluon.jit
-def quantize_and_store_query_half(
-    values,
-    query_base_ptr,
-    query_scale_ptr,
-    batch_head_index,
-    storage_tile,
-    storage_tiles,
-    seq_first_row,
-    query_sequence_end,
-    block_length,
-    head_dim: gl.constexpr,
-    softmax_scale: gl.constexpr,
-    mask_block_lengths: gl.constexpr,
-    mask_rows: gl.constexpr,
-):
-    """Apply signed Hadamard, quantize Q32 groups, and store query codes and scales."""
-    column_offsets = gl.arange(0, 128, gl.SliceLayout(0, TILE_HALF_LAYOUT))
-    values = values * compute_hadamard_signs(column_offsets % head_dim)[None, :]
-    rotated = apply_hadamard_64(gl.reshape(values, [64, 2, 64]))
-
-    scale_factor: gl.constexpr = softmax_scale * GL_LOG2_E
-    batch_head_64 = batch_head_index.to(gl.int64)
-    group_stride = storage_tiles.to(gl.int64) * 2
-    storage_rows = storage_tiles * GL_TILE_ROWS
-
-    if head_dim == 64:
-        grouped = gl.reshape(rotated * GL_D64_NORM, [2, GL_QUERY_SCALE_ROWS, 2, 64])
-        raw_scale = piper_int8_scale(gl.max(gl.max(gl.abs(grouped), axis=3), axis=1))
-        group_offsets = gl.arange(0, 2, gl.SliceLayout(1, raw_scale.type.layout))
-        head_offsets = gl.arange(0, 2, gl.SliceLayout(0, raw_scale.type.layout))
-        raw_scale, stored_scale = mask_query_group_scales(
-            raw_scale,
-            group_offsets,
-            seq_first_row,
-            query_sequence_end,
-            block_length,
-            scale_factor,
-            mask_rows=mask_rows,
-            mask_block_lengths=mask_block_lengths,
-            two_heads=True,
-        )
-        query_codes = gl.reshape(
-            round_to_int8(grouped / raw_scale[:, None, :, None], symmetric=True), [64, 128]
-        )
-        store_head_major(query_base_ptr, query_codes, storage_tile, storage_rows, head_dim)
-        query_scale_offsets = (
-            batch_head_64 + head_offsets[None, :].to(gl.int64)
-        ) * group_stride + (storage_tile * 2 + group_offsets[:, None])
-        gl.store(query_scale_ptr + query_scale_offsets, stored_scale)
-    else:
-        grouped = gl.reshape(
-            apply_hadamard_stage64(rotated) * GL_D128_NORM, [2, GL_QUERY_SCALE_ROWS, 128]
-        )
-        raw_scale = piper_int8_scale(gl.max(gl.max(gl.abs(grouped), axis=2), axis=1))
-        group_offsets = gl.arange(0, 2, raw_scale.type.layout)
-        raw_scale, stored_scale = mask_query_group_scales(
-            raw_scale,
-            group_offsets,
-            seq_first_row,
-            query_sequence_end,
-            block_length,
-            scale_factor,
-            mask_rows=mask_rows,
-            mask_block_lengths=mask_block_lengths,
-            two_heads=False,
-        )
-        query_codes = gl.reshape(
-            round_to_int8(grouped / raw_scale[:, None, None], symmetric=True), [64, 128]
-        )
-        store_head_major(query_base_ptr, query_codes, storage_tile, storage_rows, head_dim)
-        query_scale_offsets = batch_head_64 * group_stride + (storage_tile * 2 + group_offsets)
-        gl.store(query_scale_ptr + query_scale_offsets, stored_scale)
-
-
-@gluon.jit
 def quantize_and_store_query_per_token_half(
     values,
     query_base_ptr,
@@ -632,6 +553,8 @@ def quantize_and_store_query_per_token_half(
     head_dim: gl.constexpr,
     softmax_scale: gl.constexpr,
     mask_rows: gl.constexpr,
+    block_length=64,
+    mask_block_lengths: gl.constexpr = False,
 ):
     """Apply signed Hadamard, quantize per-token Q rows, and store codes and FP32 scales."""
     column_offsets = gl.arange(0, 128, gl.SliceLayout(0, TILE_HALF_LAYOUT))
@@ -650,6 +573,8 @@ def quantize_and_store_query_per_token_half(
         head_offsets = gl.arange(0, 2, gl.SliceLayout(0, raw_scale.type.layout))
         if mask_rows:
             row_valid = (seq_first_row + row_offsets) < query_sequence_end
+            if mask_block_lengths:
+                row_valid = row_valid & (row_offsets < block_length)
             raw_scale = gl.where(row_valid[:, None], raw_scale, 1.0)
             stored_scale = gl.where(row_valid[:, None], raw_scale * scale_factor, 0.0)
         else:
@@ -668,6 +593,8 @@ def quantize_and_store_query_per_token_half(
         row_offsets = gl.arange(0, 64, raw_scale.type.layout)
         if mask_rows:
             row_valid = (seq_first_row + row_offsets) < query_sequence_end
+            if mask_block_lengths:
+                row_valid = row_valid & (row_offsets < block_length)
             raw_scale = gl.where(row_valid, raw_scale, 1.0)
             stored_scale = gl.where(row_valid, raw_scale * scale_factor, 0.0)
         else:

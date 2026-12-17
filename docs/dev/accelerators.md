@@ -33,7 +33,7 @@ control plane, per-accelerator compute & tuning**:
 - **Enforced vendor walls (`tests/architecture/`):**
   1. **No architecture predicates in shared code:** keep `AcceleratorTarget` hardware/capability
      predicates (`is_known_architecture`, `resolve_tuning`, `supports_tma`, `supports_pdl`,
-     `supports_uint8_int8_mma`, `max_shared_mem_bytes`) inside `_nvidia/`, `_amd/`,
+     `max_shared_mem_bytes`) inside `_nvidia/`, `_amd/`,
      and Layer 0 `_triton/`. Shared `dispatch.py` does coarse vendor routing (`is_nvidia_cuda`,
      `is_amd_hip`, `is_supported`) only.
   2. **Single front door into `_nvidia/` and `_amd/`:** shared code may only enter a vendor
@@ -177,7 +177,7 @@ control plane, per-accelerator compute & tuning**:
 - Select backends via `AcceleratorTarget` from `piper_kernels._triton.targets`—never raw
   `torch.cuda.get_device_capability()` alone (AMD ROCm RX 9070 XT reports CUDA `(12, 0)`).
   Gate hardware features and physical limits on explicit capability properties
-  (`supports_tma`, `supports_pdl`, `supports_uint8_int8_mma`, `max_shared_mem_bytes`, and
+  (`supports_tma`, `supports_pdl`, `max_shared_mem_bytes`, and
   chip-exact `gfx1201_int8_accumulator_seed` / `int8_accumulator_seed_for_width`) rather than
   family wildcards.
 - Wrap every native Triton/Gluon launch and `TensorDescriptor` call in `device_context`

@@ -9,10 +9,6 @@ import torch
 from _accelerators import ensure_convrot_int8_linear_ops
 from _accelerators import sparse_piper_native_available as projection_available
 
-from piper_kernels.attention._kernels.sparse_piper.layout import (
-    ValueFormat,
-    padded_sequence_length,
-)
 from piper_kernels.attention._projected.convrot.int8_sparse_piper import (
     dispatch as projection_dispatch,
 )
@@ -20,6 +16,7 @@ from piper_kernels.attention._projected.convrot.int8_sparse_piper import (
     ops as projection_ops,
 )
 from piper_kernels.attention._projected.convrot.int8_sparse_piper.reference import (
+    pack_value_storage,
     reconstruct_key_center,
     reference_project_key,
     reference_project_query,
@@ -28,6 +25,10 @@ from piper_kernels.attention._projected.convrot.int8_sparse_piper.reference impo
 
 _MINMAX_ROUTING = 0
 _MEAN_ROUTING = 1
+
+
+def _padded_sequence_length(rows: int) -> int:
+    return ((rows + 63) // 64) * 64
 
 
 @dataclass(frozen=True, slots=True)
@@ -199,11 +200,11 @@ def test_fused_query_projection_matches_the_fp32_composed_contract(
         bias=bias,
         **options,
     )
-    storage_length = padded_sequence_length(sequence_length)
+    storage_length = _padded_sequence_length(sequence_length)
 
     assert actual_query.shape == (1, 2, storage_length, head_dim)
     assert actual_query.dtype is torch.int8
-    assert actual_scale.shape == (1, 2, storage_length // 32)
+    assert actual_scale.shape == (1, 2, storage_length)
     assert actual_scale.dtype is torch.float32
     assert actual_summary.shape == (1, 2, storage_length // 64, head_dim)
     assert actual_summary.dtype is torch.float32
@@ -262,7 +263,7 @@ def test_fused_query_projection_supports_multiple_q64_blocks() -> None:
     )
 
     assert query.shape == (1, 3, 128, 128)
-    assert query_scale.shape == (1, 3, 4)
+    assert query_scale.shape == (1, 3, 128)
     assert query_summary.shape == (1, 3, 2, 128)
 
 
@@ -360,12 +361,12 @@ def test_query_window_intersects_block_lengths(routing_mode, head_dim, rows, len
         routing_mode,
         torch.tensor(effective_lengths, device="cuda", dtype=torch.int32),
         chunk_start=start,
-        chunk_rows=padded_sequence_length(rows),
+        chunk_rows=_padded_sequence_length(rows),
     )
     for left, right in zip(actual, expected, strict=True):
         torch.testing.assert_close(left, right, rtol=0, atol=0)
     assert torch.count_nonzero(actual[0][:, :, rows:]) == 0
-    assert torch.count_nonzero(actual[1][:, :, (rows + 31) // 32 :]) == 0
+    assert torch.count_nonzero(actual[1][:, :, rows:]) == 0
 
 
 @pytest.mark.gpu
@@ -441,12 +442,12 @@ def test_fused_key_projection_matches_the_tile_centered_contract(
         bias=bias,
         **options,
     )
-    storage_length = padded_sequence_length(sequence_length)
+    storage_length = _padded_sequence_length(sequence_length)
     storage_tiles = storage_length // 64
 
     assert actual_key.shape == (1, 2, storage_length, head_dim)
     assert actual_key.dtype is torch.int8
-    assert actual_scale.shape == (1, 2, storage_tiles)
+    assert actual_scale.shape == (1, 2, storage_length)
     assert actual_scale.dtype is torch.float32
     assert actual_center.shape == (1, 2, storage_tiles, 2, head_dim)
     assert actual_center.dtype is torch.int8
@@ -454,11 +455,11 @@ def test_fused_key_projection_matches_the_tile_centered_contract(
     assert actual_center_scale.dtype is torch.float32
     assert actual_max.shape == (1, 2, storage_tiles, head_dim)
     assert actual_min.shape == actual_max.shape
-    expected_scale = expected_key_scale.repeat_interleave(64, dim=2)[..., None]
+    expected_scale = expected_key_scale[..., None]
     non_trivial = expected_scale > 1e-6
     code_diff = (actual_key.to(torch.int16) - expected_key).abs()
     assert int(code_diff.masked_fill(~non_trivial, 0).max()) <= 1
-    dequant_actual = actual_key.float() * actual_scale.repeat_interleave(64, dim=2)[..., None]
+    dequant_actual = actual_key.float() * actual_scale[..., None]
     dequant_expected = expected_key.float() * expected_scale
     assert torch.all(
         (dequant_actual - dequant_expected).abs() <= torch.clamp(expected_scale * 1.05, min=1e-5)
@@ -524,7 +525,7 @@ def test_fused_key_projection_supports_k64_tail_batches_and_odd_heads() -> None:
     )
 
     assert key.shape == (2, 3, 192, 128)
-    assert key_scale.shape == (2, 3, 3)
+    assert key_scale.shape == (2, 3, 192)
     assert key_center.shape == (2, 3, 3, 2, 128)
     assert key_center_scale.shape == (2, 3, 3, 2)
     assert key_max.shape == (2, 3, 3, 128)
@@ -567,7 +568,7 @@ def test_fused_key_projection_ignores_internal_padding(
         routing_mode=routing_mode,
         block_lengths=block_lengths,
     )
-    non_trivial = (ref_scale > 1e-6).repeat_interleave(64, dim=2)[..., None]
+    non_trivial = (ref_scale > 1e-6)[..., None]
     assert int((actual[0].short() - ref_key.short()).abs().masked_fill(~non_trivial, 0).max()) <= 1
     torch.testing.assert_close(actual[1], ref_scale, atol=1e-6, rtol=3e-4)
 
@@ -587,7 +588,7 @@ def test_constant_transformed_keys_are_centered_to_fp32_roundoff(routing_mode, s
     )
     # Reconstructing the tile center across Hadamard stages can leave FP32 roundoff.
     # With epsilon-sized scales even that can produce nonzero codes.
-    decoded = key.float() * scale.repeat_interleave(64, dim=2)[..., None]
+    decoded = key.float() * scale[..., None]
     error_bound = 4 * torch.finfo(torch.float32).eps * key.shape[-1] ** 0.5 * summary.abs().max()
     assert decoded.abs().max() <= error_bound
     assert (scale > 0).all()
@@ -626,7 +627,7 @@ def test_sparse_keys_are_token_shard_invariant_and_cuda_graph_compatible(head_di
     )
     prefix_tiles = prefix_rows // 64
     assert torch.equal(sharded[0], sparse[0][:, :, :prefix_rows])
-    assert torch.equal(sharded[1], sparse[1][:, :, :prefix_tiles])
+    assert torch.equal(sharded[1], sparse[1][:, :, :prefix_rows])
     assert torch.equal(sharded[2], sparse[2][:, :, :prefix_tiles])
     assert torch.equal(sharded[3], sparse[3][:, :, :prefix_tiles])
     graph = torch.cuda.CUDAGraph()
@@ -691,15 +692,13 @@ def test_key_projection_fake_kernels_propagate_shapes() -> None:
     )
 
     assert key.shape == (2, 3, 128, 128)
-    assert key_scale.shape == (2, 3, 2)
+    assert key_scale.shape == (2, 3, 128)
     assert key_center.shape == (2, 3, 2, 2, 128)
     assert key_center_scale.shape == (2, 3, 2, 2)
     assert key_max.shape == (2, 3, 2, 128)
     assert key_min.shape == (2, 3, 2, 128)
     assert key.dtype is torch.int8
-    assert key_scale.shape == (2, 3, 2)
     assert key_scale.dtype is torch.float32
-    assert key_max.shape == (2, 3, 2, 128)
     assert key_max.dtype is torch.float32
     assert key_min.shape == key_max.shape
 
@@ -722,13 +721,11 @@ def test_key_projection_fake_kernels_propagate_shapes() -> None:
 @pytest.mark.parametrize("bias_dtype", [None, torch.float16, torch.bfloat16, torch.float32])
 # NVIDIA projects 256 input features with Gluon and 272 with the shared Triton launchers.
 @pytest.mark.parametrize("input_features", [256, 272])
-@pytest.mark.parametrize("value_format", list(ValueFormat))
 def test_fused_value_projection_matches_the_fp32_composed_contract(
     input_features: int,
     bias_dtype: torch.dtype | None,
     sequence_length: int,
     head_dim: int,
-    value_format: ValueFormat,
 ) -> None:
     operands = _random_value_operands(
         sequence_length=sequence_length,
@@ -746,19 +743,18 @@ def test_fused_value_projection_matches_the_fp32_composed_contract(
         *operands.as_tuple(),
         head_dim=head_dim,
         bias=bias,
-        value_format=int(value_format),
     )
     expected_value, expected_scale_multiplier, expected_mean = reference_project_value(
         *operands.as_tuple(),
         head_dim=head_dim,
-        value_format=value_format,
+        packed_amd=torch.version.hip is not None,
         bias=bias,
     )
-    storage_length = padded_sequence_length(sequence_length)
+    storage_length = _padded_sequence_length(sequence_length)
 
-    assert actual_value.shape == value_format.shape(1, 2, storage_length, head_dim)
+    assert actual_value.shape == (1, 2, storage_length // 64, head_dim, 64)
     assert actual_value.dtype is torch.int8
-    assert actual_scale.shape == (1, 2, storage_length // 64, 1)
+    assert actual_scale.shape == (1, 2, storage_length)
     assert actual_scale.dtype is torch.float32
     assert actual_mean.shape == (1, 2, storage_length // 64, head_dim)
     assert actual_mean.dtype is torch.bfloat16
@@ -782,7 +778,9 @@ def test_fused_value_projection_emits_valid_prefix_tile_means(
 
     actual = projection_ops.project_value_op(*operands.as_tuple())
     expected_value, expected_scale_multiplier, expected_mean = reference_project_value(
-        *operands.as_tuple(), head_dim=128
+        *operands.as_tuple(),
+        head_dim=128,
+        packed_amd=torch.version.hip is not None,
     )
 
     assert int((actual[0].to(torch.int16) - expected_value).abs().max()) <= 1
@@ -811,7 +809,12 @@ def test_fused_value_tile_means_respect_internal_block_lengths(input_features: i
     )
 
     torch.testing.assert_close(actual[2].float(), expected, atol=2e-4, rtol=1.6e-2)
-    assert not bool(actual[0][..., 81:].any())
+    valid = (torch.arange(128, device="cuda") % 64) < block_lengths.repeat_interleave(64)
+    padding_codes = (~valid)[None, None, :, None].expand(1, 2, 128, 128).to(torch.int8)
+    packed_padding = pack_value_storage(
+        padding_codes, packed_amd=torch.version.hip is not None
+    ).bool()
+    assert not bool(actual[0][packed_padding].any())
 
 
 @pytest.mark.gpu
@@ -828,8 +831,8 @@ def test_fused_value_projection_supports_full_blocks_batches_and_odd_heads() -> 
         *operands.as_tuple()
     )
 
-    assert value.shape == (2, 3, 128, 192)
-    assert value_scale_multiplier.shape == (2, 3, 3, 1)
+    assert value.shape == (2, 3, 3, 128, 64)
+    assert value_scale_multiplier.shape == (2, 3, 192)
     assert value_mean.shape == (2, 3, 3, 128)
     assert value_mean.dtype is torch.bfloat16
 
@@ -848,7 +851,7 @@ def test_fused_value_mean_stays_below_the_tile_int8_error_floor() -> None:
         torch.bfloat16,
     ).view(1, 192, 3, 128)
     exact_mean = materialized.float().unflatten(1, (3, 64)).mean(dim=2).permute(0, 2, 1, 3)
-    tile_scale = value_scale_multiplier[..., 0] / 255.0
+    tile_scale = value_scale_multiplier.unflatten(2, (3, 64)).amax(dim=-1) / 255.0
 
     assert bool(((value_mean.float() - exact_mean).abs() <= tile_scale[..., None] * 0.05).all())
 
@@ -890,9 +893,8 @@ def test_value_projection_runs_under_fullgraph_compile() -> None:
     assert all(torch.equal(a, b) for a, b in zip(actual, expected, strict=True))
 
 
-@pytest.mark.parametrize("value_format", list(ValueFormat))
 @pytest.mark.parametrize("head_dim", [64, 128])
-def test_value_projection_fake_kernels_propagate_shapes(value_format, head_dim) -> None:
+def test_value_projection_fake_kernels_propagate_shapes(head_dim) -> None:
     input_qdata = torch.empty((2, 128, 272), device="meta", dtype=torch.int8)
     input_scale = torch.empty((2, 128), device="meta", dtype=torch.float32)
     weight_qdata = torch.empty((3 * head_dim, 272), device="meta", dtype=torch.int8)
@@ -904,12 +906,11 @@ def test_value_projection_fake_kernels_propagate_shapes(value_format, head_dim) 
         weight_qdata,
         weight_scale,
         head_dim=head_dim,
-        value_format=int(value_format),
     )
 
-    assert value.shape == value_format.shape(2, 3, 128, head_dim)
+    assert value.shape == (2, 3, 2, head_dim, 64)
     assert value.dtype is torch.int8
-    assert value_scale_multiplier.shape == (2, 3, 2, 1)
+    assert value_scale_multiplier.shape == (2, 3, 128)
     assert value_scale_multiplier.dtype is torch.float32
     assert value_mean.shape == (2, 3, 2, head_dim)
     assert value_mean.dtype is torch.bfloat16

@@ -19,18 +19,18 @@ from piper_kernels.attention._kernels.qk_quantization.int8.sage import (
 from piper_kernels.attention._kernels.qk_quantization.int8.sage import (
     kernels as qk_quantization_kernels,
 )
-from piper_kernels.attention._kernels.sparse_piper.layout import (
-    QUERY_SCALE_ROWS,
-    TILE_ROWS,
-    ValueFormat,
-)
 
-from .contracts import MEAN_ROUTING, MinmaxScorePlan, PreparedAttentionOperands
+from .contracts import (
+    MEAN_ROUTING,
+    TILE_ROWS,
+    MinmaxScorePlan,
+    PreparedAttentionOperands,
+    value_storage_shape,
+)
 from .kernels import (
     SELECTOR_TILE,
     SINGLE_LOAD_BLOCK_SIZES,
     sparse_piper_block_summary_kernel,
-    sparse_piper_fill_full_keep_routes_kernel,
     sparse_piper_minmax_scores_kernel,
     sparse_piper_quantize_query_with_summary_kernel,
     sparse_piper_quantize_value_per_tile_kernel,
@@ -41,7 +41,7 @@ from .kernels import (
 from .validation import normalize_shared_force_blocks, valid_block_rows
 
 _DEFAULT_SCORE_PLAN = MinmaxScorePlan(32, 64, 16)
-_FUSED_QK_WARPS = {64: 1, 128: 2}
+_FUSED_QK_WARPS = {64: 2, 128: 4, 256: 4}
 
 type LaunchPreparationKernels = Callable[
     [torch.Tensor, torch.Tensor, torch.Tensor, float, PreparedAttentionOperands],
@@ -81,17 +81,6 @@ def build_force_block_bitmask(
                 256,  # pyright: ignore[reportArgumentType]
             )
     return mask
-
-
-def fill_full_keep_routes(routes: torch.Tensor, sparse_key_blocks: int) -> None:
-    """Write canonical routes directly, without summaries or top-k selection."""
-    with device_context(routes.device):
-        sparse_piper_fill_full_keep_routes_kernel[(triton.cdiv(routes.numel(), 1024),)](
-            routes,
-            routes.numel(),
-            sparse_key_blocks,  # pyright: ignore[reportArgumentType]
-            1024,  # pyright: ignore[reportArgumentType]
-        )
 
 
 def tiled_radix_select_packed_routes(
@@ -186,8 +175,8 @@ def minmax_scores(
     score_scale: float | None = None,
     plan: MinmaxScorePlan = _DEFAULT_SCORE_PLAN,
 ) -> torch.Tensor:
-    """Contract validated D128 summaries into one contiguous FP32 score tensor."""
-    batch, heads, query_blocks, _ = query_summary.shape
+    """Contract validated D128/D256 summaries into one contiguous FP32 score tensor."""
+    batch, heads, query_blocks, head_dim = query_summary.shape
     key_blocks = key_primary.shape[2]
     output = query_summary.new_empty((batch, heads, query_blocks, key_blocks))
     with device_context(query_summary.device):
@@ -211,6 +200,7 @@ def minmax_scores(
             *key_aux.stride()[:3],
             1.0 if score_scale is None else score_scale,
             has_score_scale=score_scale is not None,
+            head_dim=head_dim,
             block_m=plan.block_m,
             block_n=plan.block_n,
             block_k=plan.block_k,
@@ -327,7 +317,6 @@ def _launch_triton_fused_qk(
             mask_block_lengths=block_lengths is not None,
             head_dim=head_dim,
             block_m=TILE_ROWS,
-            scale_rows=QUERY_SCALE_ROWS,
             num_warps=_FUSED_QK_WARPS[head_dim],
         )
         qk_quantization_kernels.sage_quantize_key_tile_centered_per_block_kernel[key_grid](
@@ -363,12 +352,11 @@ def _launch_triton_fused_qk(
 
 def _launch_triton_value(
     combined_value: torch.Tensor,
-    value_format: ValueFormat,
     operands: PreparedAttentionOperands,
 ) -> None:
-    """Launch per-K64-tile Triton V mean-centering and packing kernel."""
+    """Launch per-K64-tile Triton V mean-centering and 5-D packing kernel."""
     _batch, kv_heads, logical_sequence_length, head_dim = combined_value.shape
-    tile_count = operands.value_scale_multiplier.shape[2]
+    tile_count = operands.value_mean.shape[2]
     block_lengths = operands.block_lengths
     value_grid, value_heads_inner = select_block_grid(combined_value, tile_count)
     with device_context(combined_value.device):
@@ -384,7 +372,6 @@ def _launch_triton_value(
             combined_value.stride(2),
             kv_heads,
             value_heads_inner,
-            value_format=int(value_format),
             head_dim=head_dim,
             block_n=TILE_ROWS,
             mask_block_lengths=block_lengths is not None,
@@ -402,7 +389,6 @@ def prepare_sparse_piper_operands(
     block_lengths: torch.Tensor | None = None,
     sparse_query_blocks: int | None = None,
     emit_summaries: bool = False,
-    value_format: ValueFormat = ValueFormat.TRANSPOSED,
     launch_kernels: LaunchPreparationKernels | None = None,
 ) -> PreparedAttentionOperands:
     """Allocate sparse-Piper storage once and dispatch backend quantization kernels."""
@@ -419,7 +405,6 @@ def prepare_sparse_piper_operands(
         query_int8, query_scale = qk_quantization.prepare_query(
             query,
             scale,
-            granularity="per_warp",
             storage_query_length=storage_sequence_length,
         )
         key_int8, key_scale, key_center, key_center_scale = (
@@ -437,7 +422,7 @@ def prepare_sparse_piper_operands(
             dtype=torch.int8,
         )
         query_scale = torch.empty(
-            (batch, heads, storage_sequence_length // QUERY_SCALE_ROWS),
+            (batch, heads, storage_sequence_length),
             device=query.device,
             dtype=torch.float32,
         )
@@ -447,7 +432,7 @@ def prepare_sparse_piper_operands(
             dtype=torch.int8,
         )
         key_scale = torch.empty(
-            (batch, kv_heads, tile_count),
+            (batch, kv_heads, storage_sequence_length),
             device=combined_key.device,
             dtype=torch.float32,
         )
@@ -482,12 +467,12 @@ def prepare_sparse_piper_operands(
         key_aux = torch.empty_like(key_summary) if key_summary is not None else None
 
     value_int8 = torch.empty(
-        value_format.shape(batch, kv_heads, storage_sequence_length, head_dim),
+        value_storage_shape(batch, kv_heads, storage_sequence_length, head_dim),
         device=combined_value.device,
         dtype=torch.int8,
     )
     value_scale_multiplier = torch.empty(
-        (batch, kv_heads, tile_count, 1),
+        (batch, kv_heads, storage_sequence_length),
         device=combined_value.device,
         dtype=torch.float32,
     )
@@ -499,7 +484,6 @@ def prepare_sparse_piper_operands(
     operands = PreparedAttentionOperands(
         key=key_int8,
         value=value_int8,
-        value_format=value_format,
         key_scale=key_scale,
         key_center=key_center,
         key_center_scale=key_center_scale,
@@ -522,14 +506,13 @@ def prepare_sparse_piper_operands(
     if emit_summaries and batch > 0 and tile_count > 0:
         _launch_triton_fused_qk(query, combined_key, scale, operands)
     if combined_value.numel() > 0 and tile_count > 0:
-        _launch_triton_value(combined_value, value_format, operands)
+        _launch_triton_value(combined_value, operands)
     return operands
 
 
 __all__ = [
     "LaunchPreparationKernels",
     "build_force_block_bitmask",
-    "fill_full_keep_routes",
     "minmax_scores",
     "prepare_sparse_piper_operands",
     "select_single_load_block_k",

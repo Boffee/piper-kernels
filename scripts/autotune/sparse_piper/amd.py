@@ -11,7 +11,7 @@ from piper_kernels.attention._sparse_piper._tuning import MinmaxScoreConfig
 
 from ..engine import (
     CandidateFamily,
-    Refine,
+    Guard,
     StageDefinition,
     StageHarness,
     StageReport,
@@ -32,16 +32,19 @@ _AMD = VendorPlugin(
 )
 
 _AMD_MINMAX_SHAPES: tuple[int, ...] = (16, 64, 127, 128, 256)
-_AMD_ATTENTION_SHAPES: tuple[int, ...] = (64, 128)
+_AMD_ATTENTION_SHAPES: tuple[int, ...] = (64, 128, 256)
 
 
 def _amd_attention_workloads(head_dim: int) -> tuple[AttentionWorkloadSpec, ...]:
     return (
         AttentionWorkloadSpec(
-            batch=1, heads=4, kv_heads=2, seq=512, head_dim=head_dim, keep_ratio=0.5
+            batch=1, heads=8, kv_heads=4, seq=16384, head_dim=head_dim, keep_ratio=0.25
         ),
         AttentionWorkloadSpec(
-            batch=1, heads=4, kv_heads=2, seq=2048, head_dim=head_dim, keep_ratio=0.25
+            batch=1, heads=8, kv_heads=4, seq=32768, head_dim=head_dim, keep_ratio=0.25
+        ),
+        AttentionWorkloadSpec(
+            batch=1, heads=8, kv_heads=4, seq=16384, head_dim=head_dim, keep_ratio=1.0
         ),
     )
 
@@ -49,9 +52,15 @@ def _amd_attention_workloads(head_dim: int) -> tuple[AttentionWorkloadSpec, ...]
 def _amd_attention_override_rules(
     cfg: amd_tuning.AmdAttentionConfig,
 ) -> tuple[amd_tuning.AmdAttentionRule, ...]:
+    d256_cfg = (
+        amd_tuning.AmdAttentionConfig(wgp_mode=cfg.wgp_mode, paired_k128=False)
+        if cfg.paired_k128
+        else cfg
+    )
     return (
         amd_tuning.AmdAttentionRule(d=64, cfg=cfg),
         amd_tuning.AmdAttentionRule(d=128, cfg=cfg),
+        amd_tuning.AmdAttentionRule(d=256, cfg=d256_cfg),
     )
 
 
@@ -103,8 +112,8 @@ ATTENTION = register_stage(
         stage_id="sparse_piper.attention",
         backends=_AMD.backends,
         description=(
-            "Tune AMD RDNA4 wave32 Gluon sparse-attention pipelining, fence policy, and "
-            "occupancy hints for D64 and D128."
+            "Tune AMD RDNA4 pinned-VOPD Gluon sparse-attention workgroup mode (WGP vs CU) "
+            "and paired-K128 scheduling for D=64, 128, and 256."
         ),
         tuning=_AMD.tuning,
         rules_field="attention",
@@ -112,13 +121,20 @@ ATTENTION = register_stage(
         space=(
             CandidateFamily(
                 amd_tuning.AmdAttentionConfig,
-                name="AmdAttentionConfig[rdna4]",
+                name="AmdAttentionConfig[d64_d128]",
+                when=Guard("D64/D128 RDNA4 sparse attention", lambda _t, d: d in (64, 128)),
                 axes={
-                    "num_warps": 4,
-                    "num_stages": (1, 2),
-                    "unpinned_warp_pipeline": (True, False),
-                    "lds_only_fences": (True, False),
-                    "waves_per_eu": Refine((None, "4,8", "6,8"), coarse=None),
+                    "wgp_mode": (True, False),
+                    "paired_k128": (False, True),
+                },
+            ),
+            CandidateFamily(
+                amd_tuning.AmdAttentionConfig,
+                name="AmdAttentionConfig[d256]",
+                when=Guard("D256 RDNA4 sparse attention", lambda _t, d: d == 256),
+                axes={
+                    "wgp_mode": (True, False),
+                    "paired_k128": False,
                 },
             ),
         ),

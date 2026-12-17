@@ -20,7 +20,6 @@ from piper_kernels._residual import (
 )
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention._piper import dispatch as dense_attn_dispatch
-from piper_kernels.attention._sparse_piper import dispatch as sparse_attn_backend
 from piper_kernels.attention._sparse_piper.validation import slice_force_blocks_for_heads
 from piper_kernels.ops._linear.convrot.int8 import dispatch as int8_linear_backend
 from piper_kernels.ops._linear.convrot.int8 import ops as int8_linear_ops
@@ -461,7 +460,6 @@ def _run_sparse_slices(
     fast: _FastInputs,
     *,
     fused_target: _FusedTarget | None,
-    value_format: int,
     resolved_chunk_rows: int | None,
 ) -> torch.Tensor:
     w = plan.weights
@@ -540,7 +538,6 @@ def _run_sparse_slices(
             sp.block_lengths,
             plan.head_dim,
             s.vb,
-            value_format,
         )
         if fused_target is None:
             return sparse_ops.projected_query_attention_output_op(
@@ -663,7 +660,6 @@ def _try_run_sparse(
     assert t.cos is not None
     assert t.sin is not None
 
-    value_format = int(sparse_attn_backend.require_attention_backend(ref_tensor).value_format)
     prep_cache: list[_Int8SourceCacheEntry] = []
     q_in = _prepare_int8_source(input, w.q, cache=prep_cache)
     k_in = _prepare_int8_source(input, w.k, cache=prep_cache)
@@ -684,7 +680,6 @@ def _try_run_sparse(
             plan,
             fast,
             fused_target=fused_target,
-            value_format=value_format,
             resolved_chunk_rows=resolved_chunk_rows,
         ),
     )

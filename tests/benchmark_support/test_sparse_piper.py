@@ -1,24 +1,21 @@
-from unittest.mock import Mock
-
 import pytest
 import torch
 from lib.sparse_piper import reference_prepared_query, reference_value_storage
 
-from piper_kernels.attention._kernels.sparse_piper.layout import ValueFormat
 from piper_kernels.attention._sparse_piper.contracts import (
-    PreparedBoundOperands,
     PreparedContextOperands,
     PreparedQueryOperands,
+    PreparedSparseOperands,
 )
 
 
-@pytest.mark.parametrize("value_format", list(ValueFormat))
+@pytest.mark.parametrize("packed_amd", [False, True])
 @pytest.mark.parametrize("internal_padding", [False, True])
 @pytest.mark.parametrize("global_offset", [0, 1])
-@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
 @pytest.mark.parametrize("kv_heads", [1, 2])
 def test_bounded_reference_selects_routes_dense_queries_and_valid_rows(
-    internal_padding, global_offset, head_dim, kv_heads, value_format
+    internal_padding, global_offset, head_dim, kv_heads, packed_amd
 ):
     generator = torch.Generator().manual_seed(713)
     lengths = [3, 64, 7, 41] if internal_padding else [64, 64, 64, 1]
@@ -28,12 +25,11 @@ def test_bounded_reference_selects_routes_dense_queries_and_valid_rows(
     mean = torch.randn((2, kv_heads, 4, head_dim), dtype=torch.bfloat16, generator=generator)
     context = PreparedContextOperands(
         key=torch.zeros((2, kv_heads, 256, head_dim), dtype=torch.int8),
-        value=reference_value_storage(value, value_format),
-        value_format=value_format,
-        key_scale=torch.ones((2, kv_heads, 4)),
+        value=reference_value_storage(value, packed_amd=packed_amd),
+        key_scale=torch.ones((2, kv_heads, 256)),
         key_center=torch.zeros((2, kv_heads, 4, 2, head_dim), dtype=torch.int8),
         key_center_scale=torch.ones((2, kv_heads, 4, 2)),
-        value_scale_multiplier=torch.full((2, kv_heads, 4, 1), 255.0),
+        value_scale_multiplier=torch.full((2, kv_heads, 256), 255.0),
         value_mean=mean,
         route_head_offsets=torch.tensor([0, 1, 3], dtype=torch.int32),
         head_keep_blocks=torch.tensor([1, 2], dtype=torch.int32),
@@ -45,11 +41,11 @@ def test_bounded_reference_selects_routes_dense_queries_and_valid_rows(
     )
     query = PreparedQueryOperands(
         data=torch.zeros((2, 2, (4 - global_offset) * 64, head_dim), dtype=torch.int8),
-        scale=torch.ones((2, 2, (4 - global_offset) * 2)),
+        scale=torch.ones((2, 2, (4 - global_offset) * 64)),
         routes=torch.tensor([1, 1, 0], dtype=torch.uint16).repeat(2, 4 - global_offset, 1),
         global_block_offset=global_offset,
     )
-    prepared = PreparedBoundOperands(Mock(context=context), query)
+    prepared = PreparedSparseOperands(context, query)
     for batch in range(2):
         for head in range(2):
             kv_head = head // (2 // kv_heads)
@@ -69,5 +65,8 @@ def test_bounded_reference_selects_routes_dense_queries_and_valid_rows(
                 rows = 64 if internal_padding else min(64, 193 - global_block * 64)
                 expected = expected.to(torch.bfloat16).expand(rows, head_dim)
                 torch.testing.assert_close(
-                    reference_prepared_query(prepared, batch, head, block), expected, rtol=0, atol=0
+                    reference_prepared_query(prepared, batch, head, block, packed_amd=packed_amd),
+                    expected,
+                    rtol=0,
+                    atol=0,
                 )

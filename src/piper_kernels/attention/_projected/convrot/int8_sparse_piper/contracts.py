@@ -6,7 +6,6 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, Protocol
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.attention._kernels.sparse_piper.layout import ValueFormat
 from piper_kernels.attention._sparse_piper._budget import _SparsePiperRatioProfile
 
 from .._launch import ProjectionExecutionPlan, ProjectionOperation
@@ -16,6 +15,7 @@ if TYPE_CHECKING:
 
 SHARED_STAGES: frozenset[str] = frozenset({"query", "key", "value"})
 HEAD_DIM_VALUES: tuple[int, ...] = (64, 128)
+TILE_ROWS = 64
 
 type QueryOutput = tuple[torch.Tensor, torch.Tensor, torch.Tensor]
 type KeyOutput = tuple[
@@ -39,7 +39,6 @@ class SparseProjectionInputs:
     heads: int
     rotary_dim: int = 0
     operands_aligned: bool = False
-    value_format: ValueFormat = ValueFormat.TRANSPOSED
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,7 +91,6 @@ class SparseValueOperands:
     weight_qdata: torch.Tensor
     weight_scale: torch.Tensor
     block_lengths: torch.Tensor | None
-    value_format: ValueFormat
     out: ValueOutput
     bias: torch.Tensor | None = None
     start_row_block: int = 0
@@ -200,8 +198,8 @@ class SparseProjectionBackend(Protocol):
 
     INT8 projection accumulates in INT32. Intermediate precision, compute tiles,
     fusion boundaries, launch counts, and device primitives belong to the
-    implementation, not query-chunk orchestration. They do not change Q32/K64/V64
-    scale groups or 64-row routing summaries.
+    implementation, not query-chunk orchestration. They do not change per-token
+    Q/K/V quantization, K64/V64 centering, or 64-row routing summaries.
     """
 
     def plan_projection(
@@ -220,7 +218,6 @@ class SparseProjectionBackend(Protocol):
         operation: Literal["key", "value"],
         head_dim: int,
         rotary_dim: int = 0,
-        value_format: ValueFormat = ValueFormat.TRANSPOSED,
         target: AcceleratorTarget | None = None,
     ) -> int | None:
         """Return the aligned row block height for partial K/V launches, or ``None``."""
@@ -233,7 +230,7 @@ class SparseProjectionBackend(Protocol):
         plan: SparseProjectionPlan | None = None,
         target: AcceleratorTarget | None = None,
     ) -> None:
-        """Fill ``(Q[B,H,S,D], scales[B,H,S/32], summaries[B,H,S/64,D])``, D=64 or 128."""
+        """Fill ``(Q[B,H,S,D], scales[B,H,S], summaries[B,H,S/64,D])``, D=64 or 128."""
         ...
 
     def project_key(
@@ -243,7 +240,7 @@ class SparseProjectionBackend(Protocol):
         plan: SparseProjectionPlan | None = None,
         target: AcceleratorTarget | None = None,
     ) -> None:
-        """Fill ``(K, scales, center, center_scales, summaries, auxiliary)``, D=64 or 128."""
+        """Fill ``(K, scales[B,H,S], center, center_scales, summaries, auxiliary)``, D=64 or 128."""
         ...
 
     def project_value(
@@ -253,13 +250,14 @@ class SparseProjectionBackend(Protocol):
         plan: SparseProjectionPlan | None = None,
         target: AcceleratorTarget | None = None,
     ) -> None:
-        """Fill ``(V, multipliers[B,H,S/64,1], value_mean[B,H,S/64,D])``, D=64 or 128."""
+        """Fill ``(V[B,H,T,D,64], multipliers[B,H,S], value_mean[B,H,T,D])``, D=64 or 128."""
         ...
 
 
 __all__ = [
     "HEAD_DIM_VALUES",
     "SHARED_STAGES",
+    "TILE_ROWS",
     "KeyOutput",
     "ProjectionOperation",
     "QueryOutput",

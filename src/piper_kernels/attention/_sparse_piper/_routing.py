@@ -9,8 +9,6 @@ from functools import partial
 import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.attention._kernels.sparse_piper.layout import SUPPORTED_HEAD_DIMS
-from piper_kernels.attention._kernels.sparse_piper.layout import TILE_ROWS as _BLOCK_ROWS
 
 from . import _launch
 from ._amd.tuning import resolve_arch_tuning as resolve_amd_tuning
@@ -24,11 +22,13 @@ from ._nvidia.tuning import resolve_arch_tuning as resolve_nvidia_tuning
 from ._tuning import match_minmax_score_config
 from .contracts import (
     MEAN_ROUTING,
+    SUPPORTED_HEAD_DIMS,
     MinmaxScoreInputs,
     MinmaxScorePlan,
     SparsePiperBackend,
     validate_routing_mode,
 )
+from .contracts import TILE_ROWS as _BLOCK_ROWS
 from .validation import (
     SUPPORTED_DTYPES,
     build_portable_force_block_bitmask,
@@ -71,7 +71,7 @@ def select_minmax_scores(
     target: AcceleratorTarget | None = None,
     backend: SparsePiperBackend | None = None,
 ) -> MinmaxScoresFn | None:
-    """Use tiled FP32 scoring for D128 min/max summaries on RDNA4 and SM12x."""
+    """Use tiled FP32 scoring for D128/D256 min/max summaries on RDNA4 and SM12x."""
     tensors = query_summary, key_primary, key_aux
     if any(
         tensor.ndim != 4
@@ -82,7 +82,7 @@ def select_minmax_scores(
     ):
         return None
     if not (
-        query_summary.shape[-1] == 128
+        query_summary.shape[-1] in (128, 256)
         and query_summary.shape[0] > 0
         and query_summary.shape[1] > 0
         and query_summary.shape[2] > 0
@@ -91,7 +91,7 @@ def select_minmax_scores(
         and query_summary.shape[0] == key_primary.shape[0]
         and key_primary.shape[1] > 0
         and query_summary.shape[1] % key_primary.shape[1] == 0
-        and key_primary.shape[-1] == 128
+        and key_primary.shape[-1] == query_summary.shape[-1]
     ):
         return None
     if torch.is_grad_enabled() and any(tensor.requires_grad for tensor in tensors):
@@ -160,15 +160,6 @@ def select_sequence_summaries(
     return _launch.sequence_block_summaries
 
 
-def fill_full_keep_routes(routes: torch.Tensor, sparse_key_blocks: int) -> None:
-    """Materialize the known all-block route list on the selected device."""
-    if select_route_selector(routes) is not None:
-        _launch.fill_full_keep_routes(routes, sparse_key_blocks)
-    else:
-        blocks = torch.arange(sparse_key_blocks, device=routes.device, dtype=torch.int32)
-        routes.unflatten(-1, (-1, sparse_key_blocks)).copy_(blocks.to(torch.uint16))
-
-
 def build_force_block_bitmask(
     indices: torch.Tensor, counts: torch.Tensor, sparse_key_blocks: int
 ) -> torch.Tensor:
@@ -180,7 +171,7 @@ def build_force_block_bitmask(
 
 @dataclass(frozen=True, slots=True)
 class PackedRoutes:
-    """UINT16 routes packed by head; an empty last axis means dense routing is skipped."""
+    """UINT16 routes packed by head; an empty last axis means full-keep skips routing."""
 
     indices: torch.Tensor
     route_head_offsets: torch.Tensor
@@ -195,173 +186,83 @@ class PackedRoutesAndCoarseOutput:
     coarse_output: torch.Tensor
 
 
-class PackedRouteBuilder:
-    """Build packed routes while resolving shared layout state only once.
-
-    Optional membership is a prebuilt contiguous INT32 bitset for this query
-    window: [query_blocks, ceil(sparse_key_blocks / 32)]. Its invocation owner
-    validates the caller's IDs/counts and shares the bitset across windows.
-    """
-
-    def __init__(
-        self,
-        layout: _ResolvedRouteLayout,
-        *,
-        batch: int,
-        heads: int,
-        query_blocks: int,
-        sparse_key_blocks: int,
-        device: torch.device,
-        skip_dense_routing: bool = False,
-        force_block_mask: torch.Tensor | None = None,
-    ) -> None:
-        _validate_route_layout(layout, heads, sparse_key_blocks, device)
-        self._layout = layout
-        self._full_keep = layout.keeps_all_blocks(sparse_key_blocks)
-        skip_dense_routing = self._full_keep and skip_dense_routing
-        self.routes = PackedRoutes(
-            indices=torch.empty(
-                (batch, query_blocks, 0 if skip_dense_routing else layout.routes_per_query),
-                dtype=torch.uint16,
-                device=device,
-            ),
-            route_head_offsets=layout.route_head_offsets,
-            head_keep_blocks=layout.head_keep_blocks,
-        )
-        if self._full_keep:
-            if not skip_dense_routing:
-                fill_full_keep_routes(self.routes.indices, sparse_key_blocks)
-            return
-        self._select_routes = select_route_selector(self.routes.indices)
-        self._force_block_mask = force_block_mask
-        if self._select_routes is not None:
-            self._route_head_offsets: tuple[int, ...] | None = None
-            self._head_keep_block_values: tuple[int, ...] | None = None
-        else:
-            self._route_head_offsets = layout.route_head_offset_values
-            self._head_keep_block_values = layout.head_keep_block_values
-
-    def write(
-        self,
-        scores: torch.Tensor,
-        *,
-        query_block_offset: int,
-    ) -> None:
-        """Select stable top-k routes from one dense-key score chunk."""
-        if self._full_keep:
-            return
-        if self._select_routes is not None:
-            self._select_routes(
-                scores,
-                self.routes.indices,
-                self._layout.head_keep_blocks,
-                self._layout.route_head_offsets,
-                query_block_offset=query_block_offset,
-                force_block_mask=self._force_block_mask,
-            )
-            return
-        assert self._route_head_offsets is not None
-        assert self._head_keep_block_values is not None
-        _select_portable_routes(
-            scores,
-            self.routes.indices,
-            self._route_head_offsets,
-            self._head_keep_block_values,
-            query_block_offset=query_block_offset,
-            force_block_mask=self._force_block_mask,
-        )
-
-
-class PackedRouteAndCoarseBuilder:
-    """Route over a sparse prefix while attending coarsely over a wider prefix."""
-
-    def __init__(
-        self,
-        layout: _ResolvedRouteLayout,
-        pooled_value: torch.Tensor,
-        *,
-        batch: int,
-        heads: int,
-        query_blocks: int,
-        sparse_key_blocks: int,
-        device: torch.device,
-        skip_dense_routing: bool = False,
-        force_block_mask: torch.Tensor | None = None,
-    ) -> None:
-        if pooled_value.ndim != 4 or pooled_value.shape[-1] < 1:
-            raise ValueError("pooled V must use [batch,heads,key blocks,features]")
-        if (
-            pooled_value.shape[0] != batch
-            or pooled_value.shape[1] < 1
-            or heads % pooled_value.shape[1] != 0
-        ):
-            raise ValueError("pooled V must match the routing batch and divide query heads")
-        coarse_key_blocks = pooled_value.shape[2]
-        if not sparse_key_blocks <= coarse_key_blocks:
-            raise ValueError("coarse attention must include every sparse key block")
-        if pooled_value.dtype is not torch.float32:
-            raise ValueError("pooled V must use FP32")
-        if pooled_value.device != device:
-            raise ValueError("pooled V and routing scores must share a device")
-        self._route_builder = PackedRouteBuilder(
-            layout,
-            batch=batch,
-            heads=heads,
-            query_blocks=query_blocks,
-            sparse_key_blocks=sparse_key_blocks,
+def _allocate_packed_routes(
+    layout: _ResolvedRouteLayout,
+    *,
+    batch: int,
+    heads: int,
+    query_blocks: int,
+    sparse_key_blocks: int,
+    device: torch.device,
+) -> tuple[PackedRoutes, bool]:
+    """Validate route layout and allocate packed routes (width 0 when keeping all blocks)."""
+    _validate_route_layout(layout, heads, sparse_key_blocks, device)
+    full_keep = layout.keeps_all_blocks(sparse_key_blocks)
+    routes = PackedRoutes(
+        indices=torch.empty(
+            (batch, query_blocks, 0 if full_keep else layout.routes_per_query),
+            dtype=torch.uint16,
             device=device,
-            skip_dense_routing=skip_dense_routing,
+        ),
+        route_head_offsets=layout.route_head_offsets,
+        head_keep_blocks=layout.head_keep_blocks,
+    )
+    return routes, full_keep
+
+
+def write_packed_route_chunk(
+    scores: torch.Tensor,
+    routes: torch.Tensor,
+    layout: _ResolvedRouteLayout,
+    *,
+    query_block_offset: int = 0,
+    force_block_mask: torch.Tensor | None = None,
+    select_routes: SelectRoutesFn | None = None,
+) -> None:
+    """Select stable top-k routes from one dense-key score chunk into ``routes``."""
+    selector = select_route_selector(routes) if select_routes is None else select_routes
+    if selector is not None:
+        selector(
+            scores,
+            routes,
+            layout.head_keep_blocks,
+            layout.route_head_offsets,
+            query_block_offset=query_block_offset,
             force_block_mask=force_block_mask,
         )
-        self._pooled_value = pooled_value
-        self._sparse_key_blocks = sparse_key_blocks
-        self._coarse_output = pooled_value.new_empty(
-            (batch, heads, query_blocks, pooled_value.shape[-1])
-        )
-        self._written_query_ranges: list[tuple[int, int]] = []
+        return
+    _select_portable_routes(
+        scores,
+        routes,
+        layout.route_head_offset_values,
+        layout.head_keep_block_values,
+        query_block_offset=query_block_offset,
+        force_block_mask=force_block_mask,
+    )
 
-    def write(
-        self,
-        scores: torch.Tensor,
-        *,
-        query_block_offset: int,
-    ) -> None:
-        """Route over each score prefix without retaining the full coarse matrix."""
-        if scores.ndim != 4 or scores.shape[-1] != self._pooled_value.shape[2]:
-            raise ValueError("coarse route scores must match pooled V block dimensions")
-        if isinstance(query_block_offset, bool) or not isinstance(query_block_offset, int):
-            raise TypeError("coarse score query-block offset must be an integer")
-        query_block_count = scores.shape[2]
-        query_block_stop = query_block_offset + query_block_count
-        if not 0 <= query_block_offset < query_block_stop <= self._coarse_output.shape[2]:
-            raise ValueError("coarse score query-block range must fit the output")
-        if any(
-            query_block_offset < written_stop and written_start < query_block_stop
-            for written_start, written_stop in self._written_query_ranges
-        ):
-            raise ValueError("coarse score query-block ranges must not overlap")
-        self._route_builder.write(
-            scores[..., : self._sparse_key_blocks],
-            query_block_offset=query_block_offset,
-        )
-        self._coarse_output[:, :, query_block_offset:query_block_stop] = (
-            _coarse_attention_unchecked(scores, self._pooled_value)
-        )
-        self._written_query_ranges.append((query_block_offset, query_block_stop))
 
-    def finish(self) -> PackedRoutesAndCoarseOutput:
-        """Return packed routes and their query-block-aligned coarse output."""
-        next_query_block = 0
-        for written_start, written_stop in sorted(self._written_query_ranges):
-            if written_start != next_query_block:
-                raise RuntimeError("coarse score chunks must cover every query block")
-            next_query_block = written_stop
-        if next_query_block != self._coarse_output.shape[2]:
-            raise RuntimeError("coarse score chunks must cover every query block")
-        return PackedRoutesAndCoarseOutput(
-            routes=self._route_builder.routes,
-            coarse_output=self._coarse_output,
-        )
+def _validate_pooled_value(
+    pooled_value: torch.Tensor,
+    *,
+    batch: int,
+    heads: int,
+    sparse_key_blocks: int,
+    device: torch.device,
+) -> None:
+    if pooled_value.ndim != 4 or pooled_value.shape[-1] < 1:
+        raise ValueError("pooled V must use [batch,heads,key blocks,features]")
+    if (
+        pooled_value.shape[0] != batch
+        or pooled_value.shape[1] < 1
+        or heads % pooled_value.shape[1] != 0
+    ):
+        raise ValueError("pooled V must match the routing batch and divide query heads")
+    if not sparse_key_blocks <= pooled_value.shape[2]:
+        raise ValueError("coarse attention must include every sparse key block")
+    if pooled_value.dtype is not torch.float32:
+        raise ValueError("pooled V must use FP32")
+    if pooled_value.device != device:
+        raise ValueError("pooled V and routing scores must share a device")
 
 
 def _validate_route_layout(
@@ -521,7 +422,6 @@ def packed_routes_from_sequences(
     routing_mode: int,
     block_lengths: torch.Tensor | None = None,
     *,
-    skip_dense_routing: bool = False,
     force_block_mask: torch.Tensor | None = None,
     validate: bool = True,
     backend: SparsePiperBackend | None = None,
@@ -533,16 +433,15 @@ def packed_routes_from_sequences(
         if validate:
             validate_routing_mode(routing_mode)
             _validate_sequences(query, key, block_lengths)
-        return PackedRouteBuilder(
+        routes, _ = _allocate_packed_routes(
             layout,
             batch=query.shape[0],
             heads=query.shape[1],
             query_blocks=(query.shape[2] + _BLOCK_ROWS - 1) // _BLOCK_ROWS,
             sparse_key_blocks=key.shape[2] // _BLOCK_ROWS,
             device=query.device,
-            skip_dense_routing=skip_dense_routing,
-            force_block_mask=force_block_mask,
-        ).routes
+        )
+        return routes
     query_summary, key_primary, key_aux = sequence_block_summaries(
         query,
         key,
@@ -556,7 +455,6 @@ def packed_routes_from_sequences(
         key_aux,
         layout,
         routing_mode,
-        skip_dense_routing=skip_dense_routing,
         force_block_mask=force_block_mask,
         validate=False,
         backend=backend,
@@ -570,7 +468,6 @@ def packed_routes_from_summaries(
     layout: _ResolvedRouteLayout,
     routing_mode: int,
     *,
-    skip_dense_routing: bool = False,
     force_block_mask: torch.Tensor | None = None,
     validate: bool = True,
     backend: SparsePiperBackend | None = None,
@@ -579,18 +476,17 @@ def packed_routes_from_summaries(
     if validate:
         _validate_summaries(query_summary, key_primary, key_aux, routing_mode)
     batch, heads, query_blocks, _head_dim = query_summary.shape
-    builder = PackedRouteBuilder(
+    routes, full_keep = _allocate_packed_routes(
         layout,
         batch=batch,
         heads=heads,
         query_blocks=query_blocks,
         sparse_key_blocks=key_primary.shape[2],
         device=query_summary.device,
-        skip_dense_routing=skip_dense_routing,
-        force_block_mask=force_block_mask,
     )
-    if layout.keeps_all_blocks(key_primary.shape[2]):
-        return builder.routes
+    if full_keep:
+        return routes
+    selector = select_route_selector(routes.indices)
     for start, scores in score_chunks(
         query_summary,
         key_primary,
@@ -598,12 +494,19 @@ def packed_routes_from_summaries(
         routing_mode,
         backend=backend,
     ):
-        builder.write(scores, query_block_offset=start)
+        write_packed_route_chunk(
+            scores,
+            routes.indices,
+            layout,
+            query_block_offset=start,
+            force_block_mask=force_block_mask,
+            select_routes=selector,
+        )
         del scores
-    return builder.routes
+    return routes
 
 
-def packed_routes_and_coarse_from_summaries(  # noqa: PLR0913
+def packed_routes_and_coarse_from_summaries(
     query_summary: torch.Tensor,
     key_primary: torch.Tensor,
     key_aux: torch.Tensor,
@@ -613,30 +516,35 @@ def packed_routes_and_coarse_from_summaries(  # noqa: PLR0913
     sparse_key_blocks: int,
     coarse_scale: float,
     routing_mode: int,
-    skip_dense_routing: bool = False,
     force_block_mask: torch.Tensor | None = None,
     backend: SparsePiperBackend | None = None,
 ) -> PackedRoutesAndCoarseOutput:
     """Route sparsely and attend coarsely from the same summary score chunks."""
     _validate_summaries(query_summary, key_primary, key_aux, routing_mode)
     validate_coarse_scale(coarse_scale)
+    batch, heads, query_blocks, _head_dim = query_summary.shape
+    _validate_pooled_value(
+        pooled_value,
+        batch=batch,
+        heads=heads,
+        sparse_key_blocks=sparse_key_blocks,
+        device=query_summary.device,
+    )
     if (
         key_primary.shape[1] != pooled_value.shape[1]
         or key_primary.shape[2] != pooled_value.shape[2]
     ):
         raise ValueError("coarse score key heads and blocks must match pooled V")
-    batch, heads, query_blocks, _head_dim = query_summary.shape
-    builder = PackedRouteAndCoarseBuilder(
+    routes, full_keep = _allocate_packed_routes(
         layout,
-        pooled_value,
         batch=batch,
         heads=heads,
         query_blocks=query_blocks,
         sparse_key_blocks=sparse_key_blocks,
         device=query_summary.device,
-        skip_dense_routing=skip_dense_routing,
-        force_block_mask=force_block_mask,
     )
+    selector = None if full_keep else select_route_selector(routes.indices)
+    coarse_output = pooled_value.new_empty((batch, heads, query_blocks, pooled_value.shape[-1]))
     for start, scores in score_chunks(
         query_summary,
         key_primary,
@@ -646,9 +554,20 @@ def packed_routes_and_coarse_from_summaries(  # noqa: PLR0913
         include_probabilities=True,
         backend=backend,
     ):
-        builder.write(scores, query_block_offset=start)
+        if not full_keep:
+            write_packed_route_chunk(
+                scores[..., :sparse_key_blocks],
+                routes.indices,
+                layout,
+                query_block_offset=start,
+                force_block_mask=force_block_mask,
+                select_routes=selector,
+            )
+        coarse_output[:, :, start : start + scores.shape[2]] = _coarse_attention_unchecked(
+            scores, pooled_value
+        )
         del scores
-    return builder.finish()
+    return PackedRoutesAndCoarseOutput(routes=routes, coarse_output=coarse_output)
 
 
 def _routing_scores_unchecked(
@@ -890,12 +809,9 @@ def _validate_summaries(
 
 
 __all__ = [
-    "PackedRouteAndCoarseBuilder",
-    "PackedRouteBuilder",
     "PackedRoutes",
     "PackedRoutesAndCoarseOutput",
     "build_force_block_bitmask",
-    "fill_full_keep_routes",
     "packed_routes_and_coarse_from_summaries",
     "packed_routes_from_sequences",
     "packed_routes_from_summaries",
@@ -905,4 +821,5 @@ __all__ = [
     "select_route_selector",
     "select_sequence_summaries",
     "sequence_block_summaries",
+    "write_packed_route_chunk",
 ]

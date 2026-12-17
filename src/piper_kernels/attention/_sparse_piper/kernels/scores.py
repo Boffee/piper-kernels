@@ -30,18 +30,19 @@ def sparse_piper_minmax_scores_kernel(
     auxiliary_block_stride,
     score_scale,
     has_score_scale: tl.constexpr,
+    head_dim: tl.constexpr,
     block_m: tl.constexpr,
     block_n: tl.constexpr,
     block_k: tl.constexpr,
 ):
-    """Contract paired D128 min/max block summaries into one FP32 score matrix."""
+    """Contract paired min/max block summaries into one FP32 score matrix."""
     batch_head = tl.program_id(2).to(tl.int64)
     batch, head = batch_head // heads, batch_head % heads
     rows = (tl.program_id(0) * block_m + tl.arange(0, block_m)).to(tl.int64)
     columns = (tl.program_id(1) * block_n + tl.arange(0, block_n)).to(tl.int64)
     features = tl.arange(0, block_k)
     accumulator = tl.zeros((block_m, 2 * block_n), tl.float32)
-    for start in range(0, 128, block_k):
+    for start in range(0, head_dim, block_k):
         offsets = start + features
         query = tl.load(
             query_ptr

@@ -12,7 +12,6 @@ from lib.sparse_piper import reference_value_storage
 from torch.nn import functional as F  # noqa: N812
 
 from piper_kernels.attention import SparsePiperConfig, sparse_piper_attention
-from piper_kernels.attention._kernels.sparse_piper.layout import ValueFormat
 from piper_kernels.attention._projected.convrot.int8_sparse_piper import dispatch, ops
 from piper_kernels.attention._sparse_piper import dispatch as sparse_dispatch
 
@@ -110,10 +109,6 @@ def _operands(
     )
 
 
-def _value_format() -> ValueFormat:
-    return ValueFormat.AMD_WMMA if torch.version.hip is not None else ValueFormat.TRANSPOSED
-
-
 def _prepare(
     operands: _Operands,
     *,
@@ -150,7 +145,6 @@ def _prepare(
         operands.value_weight,
         operands.value_weight_scale,
         block_lengths,
-        value_format=int(_value_format()),
     )
     return prepared_query, prepared_key, prepared_value
 
@@ -326,11 +320,12 @@ def test_ragged_fused_projection_matches_materialized_attention(
     assert not torch.count_nonzero(prepared_query[0][:, :, sequence_length:])
     assert not torch.count_nonzero(prepared_key[0][:, :, sequence_length:])
     storage = prepared_key[0].shape[2]
-    value_format = _value_format()
     padding = torch.arange(storage, device=prepared_key[0].device) >= sequence_length
     padding = padding.expand(batch, _HEADS, _HEAD_DIM, storage)
     assert not torch.count_nonzero(
-        prepared_value[0][reference_value_storage(padding, value_format)]
+        prepared_value[0][
+            reference_value_storage(padding, packed_amd=torch.version.hip is not None)
+        ]
     )
     assert all(
         bool(torch.isfinite(metadata).all())

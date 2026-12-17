@@ -18,8 +18,8 @@ oracles, not runtime fallbacks).
 | `prepare_attention_qkv` | Fused single-launch pre-attention QK-Norm, full/partial split-half RoPE, and flat/paged KV-cache scatter (`2 <= D <= 1024`) | `[batch, seq_len, heads, head_dim]` (outer dims may be strided) | FP16, BF16, FP32 |
 | `sparse_piper_attention` | The model supplies a block layout and per-head sparse budgets via `SparsePiperConfig` (with optional `sinks`) | `[batch, sequence, heads, features]` | FP16, BF16, FP32 |
 
-Dense `piper_attention` requires head dimensions of 64, 128, or 256
-(`sparse_piper_attention` requires 64 or 128; `TrellisKVPagePool` supports 128 or 256); all require a contiguous final feature
+Dense `piper_attention` and `sparse_piper_attention` require head dimensions of 64, 128,
+or 256 (`TrellisKVPagePool` supports 128 or 256); all require a contiguous final feature
 dimension (outer dimensions may be strided), matching operand devices, and are
 inference-only (use detached inputs or run under `torch.no_grad()` /
 `torch.inference_mode()`). `piper_attention` and `sparse_piper_attention` require matching
@@ -122,8 +122,9 @@ query heads:
   exact per-query-head budgets as a tuple of Python integers. Routes are recomputed from
   the current Q/K values on every call. The default `"minmax"` policy scores extrema
   summaries; `"mean"` scores block means. Even a full keep budget uses sparse Piper's
-  per-`K64` tile centering and quantization (`K64 + V64`), which differs numerically from
-  dense Piper's `V` quantization.
+  per-`K64` tile centering (`K64 + V64`) with per-token INT8 Q/K/V quantization and 5-D
+  tile-packed V storage, which differs numerically from dense Piper's `K1024 + V1024`
+  chunk centering.
 - **Exact caller-supplied routes (`0.0`):** `SparsePiperConfig(0.0)` (or all-zero
   per-head ratios) skips block summaries, score matmuls, and top-k selection completely
   and reads `force_block_indices` and `force_block_counts` directly in the attention
@@ -146,7 +147,9 @@ attention. Output keeps that physical layout, and padded query outputs are
 unspecified: gather only valid rows. Supplying valid length values is the caller's
 responsibility under the [validation contract](dev/writing-ops.md#validation-contract).
 
-Native sparse backends cover NVIDIA (`sm80`/`sm86`/`sm89`/`sm120`/`sm121`) and AMD RDNA4 (`gfx1200`/`gfx1201`).
+Native sparse backends cover NVIDIA (`sm80`/`sm86`/`sm89`/`sm120`/`sm121`, running
+direct-MMA K/V ping-pong `cp.async` Gluon kernels) and AMD RDNA4 (`gfx1200`/`gfx1201`,
+running pinned-VOPD Gluon kernels) across `head_dim` in `{64, 128, 256}`.
 CPU and unsupported GPUs raise `ValueError` (`meta` and CUDA `FakeTensorMode` shape
 tracing remain supported). Quantized and exact sparse references live in
 [`reference.py`](../src/piper_kernels/attention/_sparse_piper/reference.py)

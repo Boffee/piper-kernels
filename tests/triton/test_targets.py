@@ -31,7 +31,6 @@ def test_cpu_supports_no_accelerator_features() -> None:
     assert not target.is_supported
     assert not target.supports_tma
     assert not target.supports_pdl
-    assert not target.supports_uint8_int8_mma
     assert target.max_shared_mem_bytes is None
     assert target.resolve_tuning({"cpu": 1}) is None
 
@@ -71,7 +70,6 @@ def test_nvidia_explicit_accelerator_capabilities(
     assert not target.is_amd_hip
     assert target.is_known_architecture is supported
     assert target.is_supported is supported
-    assert target.supports_uint8_int8_mma is supported
     assert target.supports_tma is tma_pdl
     assert target.supports_pdl is tma_pdl
     assert target.max_shared_mem_bytes == smem_bytes
@@ -102,7 +100,6 @@ def test_amd_platform_and_tuning_resolution(
         assert target.is_supported is expected_supported
         assert not target.supports_tma
         assert not target.supports_pdl
-        assert not target.supports_uint8_int8_mma
         assert target.max_shared_mem_bytes == 65_536
         assert target.resolve_tuning(amd_table) == (supported_hip if expected_supported else None)
         assert target.resolve_tuning(nv_table) is None
@@ -120,7 +117,6 @@ def test_explicit_target_normalization_and_retired_family_helpers() -> None:
     target = AcceleratorTarget(backend="CUDA", architecture=" SM121:xnack- ")
 
     assert target == AcceleratorTarget(backend="cuda", architecture="sm121")
-    assert target.supports_uint8_int8_mma
     assert target.supports_tma
     assert target.supports_pdl
     assert not AcceleratorTarget(backend="hip").supports_tma
@@ -141,7 +137,6 @@ def test_explicit_target_normalization_and_retired_family_helpers() -> None:
         cuda_target = AcceleratorTarget(backend="cuda", architecture=arch)
         assert cuda_target.is_known_architecture is supported
         assert cuda_target.is_supported is supported
-        assert cuda_target.supports_uint8_int8_mma is supported
         assert cuda_target.supports_tma is tma_pdl
         assert cuda_target.supports_pdl is tma_pdl
 
@@ -153,6 +148,7 @@ def test_explicit_target_normalization_and_retired_family_helpers() -> None:
         "is_cuda_capability",
         "is_hip_architecture",
         "is_sm12x",
+        "supports_uint8_int8_mma",
     ):
         assert not hasattr(AcceleratorTarget, retired_attr)
     assert not hasattr(targets_mod, "GFX120X_ARCHITECTURES")
@@ -193,7 +189,6 @@ def test_rocm_preserves_normalized_architecture_without_nvidia_features(
     assert not target.is_nvidia_cuda
     assert not target.supports_tma
     assert not target.supports_pdl
-    assert not target.supports_uint8_int8_mma
 
 
 def test_gfx1201_int8_accumulator_seed_thresholds() -> None:

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from piper_kernels.attention._kernels.sparse_piper.layout import ValueFormat
 from piper_kernels.attention._projected.convrot.int8_sparse_piper._nvidia import (
     backend as nv_backend,
 )
@@ -116,7 +115,7 @@ _NV_VENDOR = SparseProjectionVendor(
         resolve=nv_tuning.resolve_arch_tuning,
         make_backend=nv_backend.make_backend,
     ),
-    value_format=ValueFormat.TRANSPOSED,
+    packed_amd=False,
     shapes=_NV_SHAPES,
     space=_nv_space,
     match_rule=lambda stage, d, g: nv_tuning.match_projection_rule(

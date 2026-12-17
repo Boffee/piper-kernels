@@ -9,7 +9,6 @@ import torch
 from piper_kernels.attention._kernels.qk_quantization.int8.sage.reference import (
     quantize_tile_centered_query_key,
 )
-from piper_kernels.attention._kernels.sparse_piper.layout import TILE_ROWS as _BLOCK_ROWS
 from piper_kernels.attention._validation import fold_attention_sink
 
 from . import dispatch as _dispatch
@@ -19,7 +18,8 @@ from ._budget import (
     _resolve_route_layout,
 )
 from ._routing import PackedRoutes, packed_routes_from_sequences
-from .contracts import PreparedBoundOperands, routing_mode_from_name
+from .contracts import TILE_ROWS as _BLOCK_ROWS
+from .contracts import PreparedSparseOperands, routing_mode_from_name
 from .validation import (
     build_portable_force_block_bitmask,
     normalize_per_query_routes,
@@ -27,7 +27,6 @@ from .validation import (
     validate_force_blocks,
 )
 
-_RECURRENCE_ROWS = 128
 _P_UINT8_RANGE = 255.0
 _V_INT8_RANGE = 127.0
 _SCALE_EPSILON = 1e-7
@@ -112,12 +111,12 @@ def _resolve_valid_tile_rows(
     )
 
 
-def _quantize_value_per_tile(
+def _quantize_value_per_token(
     value_centered: torch.Tensor,
     value_mean: torch.Tensor,
     valid_rows: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Quantize centered V with one scalar scale per logical K64 tile."""
+    """Quantize K64-centered V with one scalar scale per token."""
     batch, heads, key_length, head_dim = value_centered.shape
     tile_count, _ = valid_rows.shape
     storage_length = tile_count * _BLOCK_ROWS
@@ -125,17 +124,15 @@ def _quantize_value_per_tile(
     padded[:, :, :key_length] = value_centered
     grouped = padded.reshape(batch, heads, tile_count, _BLOCK_ROWS, head_dim)
     grouped = torch.where(valid_rows[None, None, :, :, None], grouped, 0)
+    mean_floor = value_mean.float().abs().amax(dim=-1) * _VALUE_MEAN_SCALE_FLOOR
     scale = torch.maximum(
-        grouped.abs().amax(dim=(3, 4)) / _V_INT8_RANGE + _SCALE_EPSILON,
-        value_mean.float().abs().amax(dim=-1) * _VALUE_MEAN_SCALE_FLOOR,
+        grouped.abs().amax(dim=4) / _V_INT8_RANGE + _SCALE_EPSILON,
+        mean_floor[..., None],
     )
     quantized = (
-        (grouped / scale[..., None, None])
-        .round()
-        .clamp(-_V_INT8_RANGE, _V_INT8_RANGE)
-        .to(torch.int8)
+        (grouped / scale[..., None]).round().clamp(-_V_INT8_RANGE, _V_INT8_RANGE).to(torch.int8)
     )
-    return quantized.flatten(2, 3)[:, :, :key_length], scale
+    return quantized.flatten(2, 3)[:, :, :key_length], scale.flatten(2, 3)[:, :, :key_length]
 
 
 def _quantize_query_key(
@@ -143,12 +140,11 @@ def _quantize_query_key(
     key: torch.Tensor,
     valid_key_rows: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Match the native per-Q32 and per-K64 tile-centered grouped quantization."""
+    """Match the native per-token Q and K64-mean-centered per-token K quantization."""
     return quantize_tile_centered_query_key(
         query,
         key,
         tile_rows=_BLOCK_ROWS,
-        granularity="per_warp",
         valid_key_rows=valid_key_rows,
     )
 
@@ -270,11 +266,11 @@ def reference_sparse_piper_attention(  # noqa: PLR0913, PLR0915
 
     Expects token-major ``[batch, sequence, heads, head_dim]`` Q/K/V tensors and
     returns contiguous token-major ``[batch, sequence, heads, head_dim]`` output.
-    This matches the native algorithmic contract: grouped INT8 Q/K centered per
-    K64 tile with 2-term INT8 rotated midpoints, V64 tile-centered and tile-scaled
-    INT8 V with BF16 tile means, paired K128 recurrence, UINT8 probabilities,
-    and a pre-rounding FP32 denominator. It is a correctness reference, not a
-    fast fallback.
+    This matches the native algorithmic contract: per-token INT8 Q and K64-mean-
+    centered per-token INT8 K with 2-term INT8 rotated means, V64 tile-centered
+    per-token INT8 V with BF16 tile means, single-K64 online softmax, UINT8
+    probabilities, and a pre-rounding FP32 denominator. It is a correctness
+    reference, not a fast fallback.
     """
     query_head_major = query.transpose(1, 2)
     key_head_major = key.transpose(1, 2)
@@ -324,7 +320,7 @@ def reference_sparse_piper_attention(  # noqa: PLR0913, PLR0915
             valid_tile_rows,
         )
     )
-    value_int8, value_scale = _quantize_value_per_tile(
+    value_int8, value_scale = _quantize_value_per_token(
         value_centered,
         value_mean,
         valid_tile_rows,
@@ -374,7 +370,7 @@ def reference_sparse_piper_attention(  # noqa: PLR0913, PLR0915
                 selected_key_scale = key_scale[batch_index, kv_head].index_select(0, key_indices)
                 selected_value_scale = value_scale[batch_index, kv_head].index_select(
                     0,
-                    tile_indices,
+                    key_indices,
                 )
                 selected_key_center = key_center[batch_index, kv_head].index_select(0, tile_indices)
                 selected_key_center_scale = key_center_scale[batch_index, kv_head].index_select(
@@ -395,69 +391,74 @@ def reference_sparse_piper_attention(  # noqa: PLR0913, PLR0915
                 )
                 running_max = torch.full_like(denominator, -float("inf"))
 
-                for pair_start in range(0, key_indices.numel(), _RECURRENCE_ROWS):
-                    pair_stop = min(pair_start + _RECURRENCE_ROWS, key_indices.numel())
-                    pair_tile_start = pair_start // _BLOCK_ROWS
-                    pair_tile_stop = (pair_stop + _BLOCK_ROWS - 1) // _BLOCK_ROWS
-                    pair_centers = selected_key_center[pair_tile_start:pair_tile_stop]
-                    pair_center_scales = selected_key_center_scale[pair_tile_start:pair_tile_stop]
-                    pair_rotated_centers = (
-                        pair_centers[:, 0].float() * pair_center_scales[:, 0, None]
-                        + pair_centers[:, 1].float() * pair_center_scales[:, 1, None]
+                for tile_ordinal, tile_start in enumerate(
+                    range(0, key_indices.numel(), _BLOCK_ROWS)
+                ):
+                    tile_stop = min(tile_start + _BLOCK_ROWS, key_indices.numel())
+                    rotated_center = (
+                        selected_key_center[tile_ordinal, 0].float()
+                        * selected_key_center_scale[tile_ordinal, 0]
+                        + selected_key_center[tile_ordinal, 1].float()
+                        * selected_key_center_scale[tile_ordinal, 1]
                     )
                     k_bias = (
-                        (block_query.float() @ pair_rotated_centers.mT)
-                        * block_query_scale[:, None]
-                        * resolved_scale
-                    ).repeat_interleave(_BLOCK_ROWS, dim=-1)[:, : pair_stop - pair_start]
+                        (block_query.float() @ rotated_center) * block_query_scale * resolved_scale
+                    )
                     integer_scores = (
-                        block_query.float() @ selected_key[pair_start:pair_stop].float().mT
+                        block_query.float() @ selected_key[tile_start:tile_stop].float().mT
                     )
                     scores = (
                         integer_scores
                         * block_query_scale[:, None]
-                        * selected_key_scale[None, pair_start:pair_stop]
+                        * selected_key_scale[None, tile_start:tile_stop]
                         * resolved_scale
-                        + k_bias
+                        + k_bias[:, None]
                     )
                     if valid_keys is not None:
                         scores = scores.masked_fill(
-                            ~valid_keys[pair_start:pair_stop][None, :],
+                            ~valid_keys[tile_start:tile_stop][None, :],
                             -float("inf"),
                         )
-                    pair_value_scales = selected_value_scale[pair_tile_start:pair_tile_stop]
-                    row_value_scales = pair_value_scales.repeat_interleave(
-                        _BLOCK_ROWS,
-                    )[: pair_stop - pair_start]
-                    shifted_scores = scores + torch.log(row_value_scales[None, :])
-                    block_max = shifted_scores.amax(dim=-1)
-                    next_max = torch.maximum(running_max, block_max)
-                    old_weight = torch.exp(running_max - next_max)
-                    current_weight = torch.exp(block_max - next_max)
-                    probabilities = torch.exp(scores - block_max[:, None])
-
-                    numerator *= old_weight[:, None]
-                    denominator = (
-                        denominator * old_weight + probabilities.sum(dim=-1) * current_weight
+                    tile_v_scale = selected_value_scale[tile_start:tile_stop]
+                    shifted_scores = torch.where(
+                        scores != -float("inf"),
+                        scores + torch.log(tile_v_scale[None, :]),
+                        -float("inf"),
                     )
-                    for tile_start in range(pair_start, pair_stop, _BLOCK_ROWS):
-                        tile_stop = min(tile_start + _BLOCK_ROWS, pair_stop)
-                        probability_start = tile_start - pair_start
-                        probability_stop = tile_stop - pair_start
-                        tile_ordinal = tile_start // _BLOCK_ROWS
-                        probability_tile = probabilities[:, probability_start:probability_stop]
-                        probability_codes = (
-                            (probability_tile * selected_value_scale[tile_ordinal] * _P_UINT8_RANGE)
-                            .round()
-                            .clamp(0, _P_UINT8_RANGE)
-                        )
-                        partial = probability_codes @ selected_value[tile_start:tile_stop].float()
-                        tile_mass = probability_tile.sum(dim=-1)
-                        numerator += (
-                            partial * current_weight[:, None]
-                            + (tile_mass * current_weight * _P_UINT8_RANGE)[:, None]
-                            * selected_value_mean[tile_ordinal].float()[None, :]
-                        )
+                    block_max = shifted_scores.amax(dim=-1)
+                    has_block = block_max != -float("inf")
+                    next_max = torch.maximum(running_max, block_max)
+                    old_weight = torch.where(
+                        running_max != -float("inf"),
+                        torch.exp(running_max - next_max),
+                        0.0,
+                    )
+                    current_weight = torch.where(
+                        has_block,
+                        torch.exp(block_max - next_max),
+                        0.0,
+                    )
+                    safe_block_max = torch.where(has_block, block_max, 0.0)
+                    probabilities = torch.where(
+                        has_block[:, None],
+                        torch.exp(scores - safe_block_max[:, None]),
+                        0.0,
+                    )
+
+                    tile_mass = probabilities.sum(dim=-1)
+                    numerator *= old_weight[:, None]
+                    denominator = denominator * old_weight + tile_mass * current_weight
+                    probability_codes = (
+                        (probabilities * tile_v_scale[None, :] * _P_UINT8_RANGE)
+                        .round()
+                        .clamp(0, _P_UINT8_RANGE)
+                    )
+                    partial = probability_codes @ selected_value[tile_start:tile_stop].float()
+                    numerator += (
+                        partial * current_weight[:, None]
+                        + (tile_mass * current_weight * _P_UINT8_RANGE)[:, None]
+                        * selected_value_mean[tile_ordinal].float()[None, :]
+                    )
                     running_max = next_max
 
                 safe_denom = denominator.clamp_min(1e-30)
@@ -559,7 +560,7 @@ def prepare_reference_sparse_attention(
     sparse_key_blocks: int,
     scale: float,
     routing: str = "minmax",
-) -> tuple[PreparedBoundOperands, PackedRoutes]:
+) -> tuple[PreparedSparseOperands, PackedRoutes]:
     """Prepare native quantized operands and routes for bounded-memory reference checks."""
     backend = _dispatch.require_attention_backend(query)
     layout = _resolve_route_layout(
@@ -572,7 +573,6 @@ def prepare_reference_sparse_attention(
         key[:, :, : sparse_key_blocks * _BLOCK_ROWS],
         layout,
         routing_mode_from_name(routing),
-        skip_dense_routing=_dispatch.skip_dense_routing_for(query, backend=backend),
     )
     prepared = backend.prepare(
         query,
@@ -584,7 +584,7 @@ def prepare_reference_sparse_attention(
         routes.indices,
         routes.head_keep_blocks,
         routes.route_head_offsets,
-        bind=backend.bind_context,
+        backend=backend,
     )
     return prepared, routes
 

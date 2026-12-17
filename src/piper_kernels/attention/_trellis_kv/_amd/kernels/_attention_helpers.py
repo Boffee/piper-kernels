@@ -8,14 +8,6 @@ from __future__ import annotations
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
-from piper_kernels.attention._kernels.piper._amd.isa import (  # noqa: F401
-    _CVT_SCALE_ASM,
-    _CVT_SCALE_CON,
-    _INIT_ACC8_ASM,
-    _INIT_ACC8_CON,
-    _UPD_ACC8_VOPD_ASM,
-    _UPD_ACC8_VOPD_CON,
-)
 from piper_kernels.attention._kernels.piper._amd.isa import (
     f32_hi as _f32_hi,
 )
@@ -32,17 +24,69 @@ from piper_kernels.attention._kernels.piper._amd.isa import (
     pack_u32x2 as _pack_u32x2,
 )
 from piper_kernels.attention._kernels.piper._amd.isa import (
+    prepare_qk_bank_vopd as _prepare_qk_bank_vopd,
+)
+from piper_kernels.attention._kernels.piper._amd.isa import (
     sched_barrier as _sched_barrier,
 )
 from piper_kernels.attention._kernels.piper._amd.isa import (
     swizzle_xor16_f32 as _swizzle_xor16_f32,
 )
 from piper_kernels.attention._kernels.piper._amd.isa import (  # noqa: F401
-    upd_acc8_vopd as _upd_acc8_vopd,
-)
-from piper_kernels.attention._kernels.piper._amd.isa import (  # noqa: F401
     wait_dscnt0 as _wait_dscnt0,
 )
+
+# Pinned VOPD rescale + de-bias + accumulate into v[16:143] (Trellis decode/prefill).
+_UPD_ACC8_VOPD_ASM = gl.constexpr(
+    tuple(
+        "\n\t".join(
+            [
+                *(
+                    f"v_dual_mul_f32 v{16 + idx * 8 + j}, $24, v{16 + idx * 8 + j} :: "
+                    f"v_dual_mul_f32 v{16 + idx * 8 + j + 1}, $24, v{16 + idx * 8 + j + 1};"
+                    for j in (0, 2, 4, 6)
+                ),
+                *(
+                    f"v_dual_add_f32 v{(idx & 1) * 8 + j}, $26, v{(idx & 1) * 8 + j} :: "
+                    f"v_dual_add_f32 v{(idx & 1) * 8 + j + 1}, $26, v{(idx & 1) * 8 + j + 1};"
+                    for j in (0, 2, 4, 6)
+                ),
+                *(
+                    f"v_dual_fmac_f32 v{16 + idx * 8 + j}, $25, v{(idx & 1) * 8 + j} :: "
+                    f"v_dual_fmac_f32 v{16 + idx * 8 + j + 1}, $25, v{(idx & 1) * 8 + j + 1};"
+                    for j in (0, 2, 4, 6)
+                ),
+            ]
+        )
+        for idx in range(16)
+    )
+)
+_UPD_ACC8_VOPD_CON = gl.constexpr(
+    tuple(
+        ",".join(f"={{v{16 + idx * 8 + i}}}" for i in range(8))
+        + ",0,1,2,3,4,5,6,7,"
+        + ",".join(f"{{v{(idx & 1) * 8 + i}}}" for i in range(8))
+        + ",v,v,s"
+        for idx in range(16)
+    )
+)
+
+
+@gluon.jit
+def _upd_acc8_vopd(acc8, pv, alpha, pv_s_mul, s_neg_bias, idx: gl.constexpr):
+    """Rescale pinned ``acc8`` and fuse biased-init PV ``v[0:7]``/``v[8:15]`` in 12 VOPD cycles."""
+    pv_f32 = ()
+    for i in gl.static_range(8):
+        pv_f32 += (pv[i].to(gl.float32, bitcast=True),)
+    return gl.inline_asm_elementwise(
+        _UPD_ACC8_VOPD_ASM[idx],
+        _UPD_ACC8_VOPD_CON[idx],
+        acc8 + pv_f32 + (alpha, pv_s_mul, s_neg_bias),
+        dtype=(gl.float32,) * 8,
+        is_pure=False,
+        pack=1,
+    )
+
 
 # In-place int32 add into pinned v[0:7] / v[8:15] for 2-warp Split-D QK partial merge.
 _ADD_QK8_ASM = gl.constexpr(
@@ -747,14 +791,7 @@ def _scale_mask_8_vopd(
         u0, u1, u2, u3 = _lds_load_4u64(
             um_lds_addr, off_base + 0, off_base + 8, off_base + 16, off_base + 24, False
         )
-    d0, d1, d2, d3, d4, d5, d6, d7 = gl.inline_asm_elementwise(
-        _CVT_SCALE_ASM[bank],
-        _CVT_SCALE_CON[bank],
-        [qk[0], qk[1], qk[2], qk[3], qk[4], qk[5], qk[6], qk[7], q_scale],
-        dtype=(gl.float32,) * 8,
-        is_pure=False,
-        pack=1,
-    )
+    d0, d1, d2, d3, d4, d5, d6, d7 = _prepare_qk_bank_vopd(qk, q_scale, None, bank, False, False)
     if has_union_mask and mask_words == 2:
         w01, w23, w45, w67, u0, u1 = _wait_dscnt_6u64(w01, w23, w45, w67, u0, u1)
         b0, b1 = _bfe_neginf_pair(u0.to(gl.uint32), q_sh_lo, q_sh_hi, s_neginf)

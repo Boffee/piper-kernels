@@ -6,7 +6,6 @@ from _accelerators import rdna4_available
 from lib.sparse_piper import reference_prepared_query, reference_value_storage
 
 from piper_kernels.attention import SparsePiperConfig
-from piper_kernels.attention._kernels.sparse_piper.layout import ValueFormat
 from piper_kernels.attention._sparse_piper import contracts, dispatch
 from piper_kernels.attention._sparse_piper.reference import (
     prepare_reference_sparse_attention,
@@ -23,7 +22,7 @@ pytestmark = [
 
 
 @pytest.mark.parametrize("sequence", [64, 65, 127, 128, 193, 320])
-@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
 @pytest.mark.parametrize("routing_mode", [contracts.MINMAX_ROUTING, contracts.MEAN_ROUTING])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
 def test_fused_amd_matches_reference(sequence, routing_mode, head_dim, dtype):
@@ -52,7 +51,7 @@ def test_fused_amd_matches_reference(sequence, routing_mode, head_dim, dtype):
     ).transpose(1, 2)
     storage = torch.full((q.numel() + 16,), -123, device=q.device, dtype=q.dtype)
     actual = storage[8:-8].view(q.shape)
-    prepared.launch(prepared.query, actual)
+    dispatch.launch_quantized_sparse_piper_attention(prepared, actual)
     error = (actual.float() - expected.float()).norm() / expected.float().norm()
     assert torch.isfinite(actual).all()
     assert error < 0.015, error.item()
@@ -61,7 +60,7 @@ def test_fused_amd_matches_reference(sequence, routing_mode, head_dim, dtype):
 
 
 @pytest.mark.parametrize("global_query_block", [0, 781, 1562])
-@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
 def test_long_context_local_query_matches_fp64(global_query_block, head_dim):
     # Exercise hundreds of online updates and the final 32-token tail without
     # allocating a complete 100k-token query/output tensor in the test suite.
@@ -92,16 +91,15 @@ def test_long_context_local_query_matches_fp64(global_query_block, head_dim):
         generator=generator,
     )
     multiplier = torch.exp2(
-        torch.empty((1, heads, tiles, 1), device="cuda").uniform_(-12, 12, generator=generator)
+        torch.empty((1, heads, padded), device="cuda").uniform_(-12, 12, generator=generator)
     )
     value_mean = torch.randn(
         (1, heads, tiles, head_dim), device="cuda", generator=generator
     ).bfloat16()
     context = contracts.PreparedContextOperands(
         key=key,
-        value=reference_value_storage(value, ValueFormat.AMD_WMMA),
-        value_format=ValueFormat.AMD_WMMA,
-        key_scale=torch.full((1, heads, tiles), 0.1, device="cuda"),
+        value=reference_value_storage(value, packed_amd=True),
+        key_scale=torch.full((1, heads, padded), 0.1, device="cuda"),
         key_center=key_center,
         key_center_scale=key_center_scale,
         value_scale_multiplier=multiplier,
@@ -125,17 +123,15 @@ def test_long_context_local_query_matches_fp64(global_query_block, head_dim):
         data=torch.randint(
             -31, 32, (1, heads, 64, head_dim), dtype=torch.int8, device="cuda", generator=generator
         ),
-        scale=torch.full((1, heads, 2), 0.001, device="cuda"),
+        scale=torch.full((1, heads, 64), 0.001, device="cuda"),
         routes=routes.view(1, 1, -1),
         global_block_offset=global_query_block,
     )
-    prepared = contracts.PreparedBoundOperands(
-        dispatch.require_attention_backend(context.key).bind_context(context), query
-    )
+    prepared = contracts.PreparedSparseOperands(context, query)
     rows = min(64, sequence - global_query_block * 64)
     guarded = torch.full((heads * rows * head_dim + 16,), -123, device="cuda", dtype=torch.bfloat16)
     output = guarded[8:-8].view(1, heads, rows, head_dim)
-    prepared.launch(prepared.query, output)
+    dispatch.launch_quantized_sparse_piper_attention(prepared, output)
     for head in range(heads):
         expected = reference_prepared_query(prepared, 0, head, 0)
         actual = output[0, head]
@@ -147,7 +143,7 @@ def test_long_context_local_query_matches_fp64(global_query_block, head_dim):
 
 
 @pytest.mark.parametrize("kept", [1, 8, 9, 24, 25])
-@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
 def test_fused_amd_partial_chunk_bias_boundary_matches_reference(kept, head_dim):
     sequence, blocks, heads = 1600, 25, 2
     generator = torch.Generator(device="cuda").manual_seed(1703 + kept + head_dim)
@@ -176,7 +172,7 @@ def test_fused_amd_partial_chunk_bias_boundary_matches_reference(kept, head_dim)
     ).transpose(1, 2)
     storage = torch.full((q.numel() + 16,), -123, device=q.device, dtype=q.dtype)
     actual = storage[8:-8].view(q.shape)
-    prepared.launch(prepared.query, actual)
+    dispatch.launch_quantized_sparse_piper_attention(prepared, actual)
     error = (actual.float() - expected.float()).norm() / expected.float().norm()
     assert torch.isfinite(actual).all()
     assert error < 0.015, error.item()
@@ -267,7 +263,7 @@ def _make_sparse_operand(
     return operand
 
 
-@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
 @pytest.mark.parametrize("padded", [False, True])
 @pytest.mark.parametrize("layout", ["bhsd", "bshd", "unaligned"])
@@ -315,7 +311,7 @@ def test_amd_prepare_operands_edge_shapes_summaries_and_attention(
     }
     ops_sum = backend.prepare(q, head_dim**-0.5, emit_summaries=True, **opts)
     ops_no_sum = backend.prepare(q, head_dim**-0.5, emit_summaries=False, **opts)
-    assert ops_sum.value_format is ValueFormat.AMD_WMMA
+    assert ops_sum.value.ndim == 5
     assert ops_no_sum.query_summary is None
     assert ops_no_sum.key_summary is None
     assert ops_no_sum.key_aux is None
@@ -452,4 +448,5 @@ def test_amd_prepare_operands_empty_batch_and_single_row_tail():
     )
     assert torch.count_nonzero(ops_long.query[:, :, 1057:]) == 0
     assert torch.count_nonzero(ops_long.key[:, :, 1057:]) == 0
-    assert (ops_long.query_scale[:, :, -1] > 0).all()
+    assert (ops_long.query_scale[:, :, 1057:] == 0).all()
+    assert (ops_long.query_scale[:, :, :1057] > 0).all()

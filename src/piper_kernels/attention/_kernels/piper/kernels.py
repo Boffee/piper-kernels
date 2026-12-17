@@ -17,7 +17,6 @@ _GL_LOG2_255 = gl.constexpr(LOG2_255)
 _GL_VALUE_LOG_BOUND_CORRECTION = gl.constexpr(VALUE_LOG_BOUND_CORRECTION)
 _GL_LN2 = gl.constexpr(math.log(2.0))
 _GL_LOG2_E = gl.constexpr(1.4426950408889634)
-TILE_COLUMN_LAYOUT = gl.constexpr(gl.BlockedLayout([1, 1], [16, 2], [4, 1], [0, 1]))
 
 
 @triton.jit
@@ -127,47 +126,12 @@ def conservative_value_log_scale_bound(value_scale_multiplier):
     )
 
 
-@gluon.jit
-def split_bf16_pair(value):
-    """Split finite non-negative FP32 values into two BF16 terms (high + low)."""
-    # Bitwise shifts avoid tt.fp_to_fp and extra arith.truncf ops in TTGIR.
-    bits = value.to(gl.uint32, bitcast=True)
-    high = (bits >> 16).to(gl.uint16).to(gl.bfloat16, bitcast=True)
-    high_fp32 = (bits & 0xFFFF0000).to(gl.float32, bitcast=True)
-    residual_bits = (value - high_fp32).to(gl.uint32, bitcast=True)
-    low = ((residual_bits + 0x8000) >> 16).to(gl.uint16).to(gl.bfloat16, bitcast=True)
-    return high, low
-
-
-@gluon.jit
-def load_tile_column(shared, column_index, row_layout: gl.constexpr):
-    """Gather one 64-row FP32 column from scratch SMEM/LDS into ``row_layout``."""
-    columns = gl.full([64, 1], column_index, gl.int32, TILE_COLUMN_LAYOUT)
-    values = gl.reshape(shared.gather(columns, 1), [64])
-    return gl.convert_layout(values, row_layout)
-
-
-@gluon.jit
-def store_tile_column(shared, values, column_index):
-    """Scatter one 64-row FP32 vector into column ``column_index`` of scratch SMEM/LDS."""
-    row_1d_layout: gl.constexpr = gl.SliceLayout(1, TILE_COLUMN_LAYOUT)
-    shared.scatter(
-        gl.convert_layout(gl.reshape(values, [64]), row_1d_layout)[:, None],
-        gl.full([64, 1], column_index, gl.int32, TILE_COLUMN_LAYOUT),
-        1,
-    )
-
-
 __all__ = [
-    "TILE_COLUMN_LAYOUT",
     "advance_tile_max",
     "advance_tile_max_safe",
     "conservative_value_log_scale_bound",
     "fold_attention_sink_log2",
-    "load_tile_column",
     "max_propagate_nan",
     "pack_amd_wmma_token",
     "piper_int8_scale",
-    "split_bf16_pair",
-    "store_tile_column",
 ]

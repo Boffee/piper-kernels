@@ -126,11 +126,6 @@ class AcceleratorTarget:
         return self.backend == "cuda" and self.architecture in _BLACKWELL_ARCHITECTURES
 
     @property
-    def supports_uint8_int8_mma(self) -> bool:
-        """Return whether Piper Attention's NVIDIA UINT8-by-INT8 MMAv2 lowering is supported."""
-        return self.backend == "cuda" and self.architecture in SUPPORTED_NVIDIA_ARCHITECTURES
-
-    @property
     def max_shared_mem_bytes(self) -> int | None:
         """Return the usable per-CTA dynamic shared memory / LDS budget in bytes, or ``None``."""
         if not self.is_known_architecture or self.architecture is None:

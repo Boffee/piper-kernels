@@ -5,7 +5,6 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Literal
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.attention._kernels.sparse_piper.layout import ValueFormat
 
 from ..._nvidia import _isa as nvidia_isa
 from .._launch import launch_triton_key, launch_triton_query, launch_triton_value
@@ -76,9 +75,7 @@ class NvidiaSparseProjectionBackend:
         arch: NvidiaArchTuning,
         inputs: SparseProjectionInputs,
     ) -> SparseProjectionPlan:
-        gluon_eligible = (
-            inputs.operation != "value" or inputs.value_format is ValueFormat.TRANSPOSED
-        ) and nvidia_isa.supports_gluon(
+        gluon_eligible = nvidia_isa.supports_gluon(
             inputs.operation,
             input_features=inputs.input_features,
             head_dim=inputs.head_dim,
@@ -121,7 +118,6 @@ class NvidiaSparseProjectionBackend:
         operation: ProjectionOperation,
         head_dim: int,
         rotary_dim: int = 0,
-        value_format: ValueFormat = ValueFormat.TRANSPOSED,
         target: AcceleratorTarget | None = None,
     ) -> SparseProjectionPlan:
         arch = self._arch_for_device(input_qdata.device, target=target)
@@ -137,7 +133,6 @@ class NvidiaSparseProjectionBackend:
             heads=heads,
             rotary_dim=rotary_dim,
             operands_aligned=check_operands_aligned(input_qdata, weight_qdata),
-            value_format=value_format,
         )
         return self._plan_for_arch(arch, inputs)
 
@@ -149,7 +144,6 @@ class NvidiaSparseProjectionBackend:
         operation: Literal["key", "value"],
         head_dim: int,
         rotary_dim: int = 0,
-        value_format: ValueFormat = ValueFormat.TRANSPOSED,
         target: AcceleratorTarget | None = None,
     ) -> int:
         """Return NVIDIA's row block height for partial K/V launches."""
@@ -159,7 +153,6 @@ class NvidiaSparseProjectionBackend:
             operation=operation,
             head_dim=head_dim,
             rotary_dim=rotary_dim,
-            value_format=value_format,
             target=target,
         ).block_m
 
@@ -227,13 +220,12 @@ class NvidiaSparseProjectionBackend:
                 operands.weight_qdata,
                 operation="value",
                 head_dim=operands.out[2].shape[-1],
-                value_format=operands.value_format,
                 target=target,
             )
             if plan is None
             else plan
         )
-        if resolved.uses_gluon and operands.value_format is ValueFormat.TRANSPOSED:
+        if resolved.uses_gluon:
             launch_value(operands, NvidiaProjectionLaunch.from_plan(resolved))
             return
         launch_triton_value(operands, resolved)

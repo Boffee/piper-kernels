@@ -6,12 +6,8 @@ from _accelerators import sparse_piper_native_available
 from lib.sparse_piper import reference_value_storage
 
 from piper_kernels.attention import SparsePiperConfig, sparse_piper_attention
-from piper_kernels.attention._kernels.sparse_piper.layout import (
-    QUERY_SCALE_ROWS,
-    TILE_ROWS,
-    ValueFormat,
-)
 from piper_kernels.attention._sparse_piper import contracts, dispatch, validation
+from piper_kernels.attention._sparse_piper.contracts import TILE_ROWS
 from piper_kernels.attention._sparse_piper.reference import (
     apply_coarse_attention_residual,
     coarse_attention,
@@ -157,7 +153,9 @@ def test_coarse_epilogue_rounds_only_after_combining_fine_and_residual(sequence_
     coarse[..., 64:] += 1.0
     gate = torch.ones((1, sequence_length, 1, 128), dtype=torch.bfloat16, device="cuda")
     actual = torch.empty_like(query)
-    prepared.launch(prepared.query, actual, coarse_output=coarse, coarse_gate=gate)
+    dispatch.launch_quantized_sparse_piper_attention(
+        prepared, actual, coarse_output=coarse, coarse_gate=gate
+    )
     torch.testing.assert_close(actual, torch.full_like(actual, 1.0 + 1.0 / 128), atol=0, rtol=0)
 
 
@@ -246,25 +244,24 @@ def test_ragged_quantized_path_matches_materialized_dispatch(
 
 
 def _local_query_range(
-    prepared: contracts.PreparedBoundOperands,
+    prepared: contracts.PreparedSparseOperands,
     global_block_offset: int,
     block_count: int,
-) -> contracts.PreparedBoundOperands:
+) -> contracts.PreparedSparseOperands:
     storage_start = global_block_offset * TILE_ROWS
     storage_stop = storage_start + block_count * TILE_ROWS
-    scale_start = storage_start // QUERY_SCALE_ROWS
-    scale_stop = storage_stop // QUERY_SCALE_ROWS
-    return contracts.PreparedBoundOperands(
-        launch=prepared.launch,
+    return contracts.PreparedSparseOperands(
+        context=prepared.context,
         query=contracts.PreparedQueryOperands(
             data=prepared.query.data[:, :, storage_start:storage_stop].contiguous(),
-            scale=prepared.query.scale[:, :, scale_start:scale_stop].contiguous(),
+            scale=prepared.query.scale[:, :, storage_start:storage_stop].contiguous(),
             routes=prepared.query.routes[
                 :,
                 global_block_offset : global_block_offset + block_count,
             ].contiguous(),
             global_block_offset=global_block_offset,
         ),
+        backend=prepared.backend,
     )
 
 
@@ -437,9 +434,9 @@ def test_query_block_ranges_match_full_launch_and_preserve_guards(
     chunks: list[torch.Tensor] = []
     query_block_offset = 0
     with torch.no_grad():
-        prepared.launch(prepared.query, fine_output.transpose(1, 2))
-        prepared.launch(
-            prepared.query,
+        dispatch.launch_quantized_sparse_piper_attention(prepared, fine_output.transpose(1, 2))
+        dispatch.launch_quantized_sparse_piper_attention(
+            prepared,
             full_output.transpose(1, 2),
             coarse_output=coarse_output,
             coarse_gate=coarse_gate,
@@ -458,8 +455,8 @@ def test_query_block_ranges_match_full_launch_and_preserve_guards(
                 device=query.device,
             )
             output = guarded[:, 1 : range_rows + 1]
-            prepared.launch(
-                prepared.query,
+            dispatch.launch_quantized_sparse_piper_attention(
+                prepared,
                 output.transpose(1, 2),
                 query_block_offset=query_block_offset,
                 query_block_count=range_block_count,
@@ -475,8 +472,8 @@ def test_query_block_ranges_match_full_launch_and_preserve_guards(
                 range_block_count,
             )
             local_output = torch.empty_like(output)
-            local_prepared.launch(
-                local_prepared.query,
+            dispatch.launch_quantized_sparse_piper_attention(
+                local_prepared,
                 local_output.transpose(1, 2),
                 coarse_output=coarse_output[
                     :,
@@ -555,7 +552,7 @@ def _block_length_case(routing_mode: int, head_dim: int):
     reason="requires a native sparse-attention backend",
 )
 @pytest.mark.parametrize("routing_mode", [contracts.MINMAX_ROUTING, contracts.MEAN_ROUTING])
-@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
 def test_block_lengths_mask_internal_key_padding(routing_mode: int, head_dim: int) -> None:
     shape, query, _value, ops, arguments, block_lengths = _block_length_case(
         routing_mode,
@@ -576,7 +573,9 @@ def test_block_lengths_mask_internal_key_padding(routing_mode: int, head_dim: in
     corrupted_key[:, :, ~valid_rows] = 127
     batch, heads, rows, head_dim = corrupted_key.shape
     padding = (~valid_rows).expand(batch, heads, head_dim, rows)
-    corrupted_value[reference_value_storage(padding, ops.value_format)] = -127
+    corrupted_value[
+        reference_value_storage(padding, packed_amd=torch.version.hip is not None)
+    ] = -127
     corrupted_arguments = list(arguments)
     corrupted_arguments[3] = corrupted_key
     corrupted_arguments[9] = corrupted_value
@@ -624,7 +623,7 @@ def test_block_lengths_mask_internal_key_padding(routing_mode: int, head_dim: in
     reason="requires a native sparse-attention backend",
 )
 @pytest.mark.parametrize("routing_mode", [contracts.MINMAX_ROUTING, contracts.MEAN_ROUTING])
-@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
 def test_quantized_coarse_residual_supports_internal_block_padding(
     routing_mode: int,
     head_dim: int,
@@ -790,7 +789,7 @@ def test_tile_centered_kv_token_sharding_invariance() -> None:
 
     scale = head_dim**-0.5
     backend = dispatch.require_attention_backend(query)
-    value_concat_dim = 2 if backend.value_format is ValueFormat.AMD_WMMA else 3
+    value_concat_dim = 2
     full = backend.prepare(
         query,
         scale,

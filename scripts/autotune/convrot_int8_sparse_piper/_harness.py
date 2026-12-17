@@ -10,7 +10,6 @@ from typing import Any, Protocol
 import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.attention._kernels.sparse_piper.layout import ValueFormat
 from piper_kernels.attention._projected.convrot.int8_sparse_piper.contracts import (
     KeyOutput,
     ProjectionOperation,
@@ -61,7 +60,7 @@ class SparseProjectionVendor[
     """Vendor-specific hooks shared across sparse ConvRot INT8 Q/K/V projection stages."""
 
     plugin: VendorPlugin[ArchT, BackendT]
-    value_format: ValueFormat
+    packed_amd: bool
     shapes: tuple[SparseProjectionShape, ...]
     space: Callable[[ProjectionOperation], tuple[SpaceEntry[CfgT], ...]]
     match_rule: Callable[[Any, int, bool], CfgT]
@@ -86,7 +85,7 @@ class ProjectionWorkloadSpec:
     head_dim: int
     input_features: int
     rotary_dim: int
-    value_format: ValueFormat
+    packed_amd: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -113,7 +112,7 @@ def workloads_for_shape(
     operation: ProjectionOperation,
     shape: SparseProjectionShape,
     *,
-    value_format: ValueFormat,
+    packed_amd: bool,
 ) -> tuple[ProjectionWorkloadSpec, ...]:
     """Return representative aligned or unaligned workloads for ``(head_dim, gluon_eligible)``.
 
@@ -133,7 +132,7 @@ def workloads_for_shape(
                 head_dim=64,
                 input_features=input_features,
                 rotary_dim=rotary_dim,
-                value_format=value_format,
+                packed_amd=packed_amd,
             ),
             ProjectionWorkloadSpec(
                 operation=operation,
@@ -143,7 +142,7 @@ def workloads_for_shape(
                 head_dim=64,
                 input_features=input_features,
                 rotary_dim=rotary_dim,
-                value_format=value_format,
+                packed_amd=packed_amd,
             ),
         )
     in_short = 4096 if gluon_eligible else 4128
@@ -157,7 +156,7 @@ def workloads_for_shape(
             head_dim=128,
             input_features=in_short,
             rotary_dim=rotary_dim,
-            value_format=value_format,
+            packed_amd=packed_amd,
         ),
         ProjectionWorkloadSpec(
             operation=operation,
@@ -167,7 +166,7 @@ def workloads_for_shape(
             head_dim=128,
             input_features=in_wide,
             rotary_dim=rotary_dim,
-            value_format=value_format,
+            packed_amd=packed_amd,
         ),
     )
 
@@ -227,9 +226,7 @@ def make_projection_fixture(
             input_qdata, spec.batch, spec.heads, spec.seq, spec.head_dim, MINMAX_ROUTING
         )
     else:
-        out = allocate_value_storage(
-            input_qdata, spec.batch, spec.heads, spec.seq, spec.head_dim, spec.value_format
-        )
+        out = allocate_value_storage(input_qdata, spec.batch, spec.heads, spec.seq, spec.head_dim)
     return ProjectionFixture(
         spec=spec,
         input_qdata=input_qdata,
@@ -299,7 +296,6 @@ def run_projection_fixture(
                 weight_qdata=fix.weight_qdata,
                 weight_scale=fix.weight_scale,
                 block_lengths=None,
-                value_format=spec.value_format,
                 out=fix.out,
             ),
             target=target,
@@ -345,7 +341,7 @@ def compute_reference_projection(
         fix.weight_qdata,
         fix.weight_scale,
         head_dim=spec.head_dim,
-        value_format=spec.value_format,
+        packed_amd=spec.packed_amd,
     )
 
 
@@ -394,7 +390,7 @@ def build_projection_harness[CfgT](
     target: AcceleratorTarget,
     *,
     operation: ProjectionOperation,
-    value_format: ValueFormat,
+    packed_amd: bool,
     uses_gluon: Callable[[CfgT], bool],
     make_be: Callable[[CfgT], SparseProjectionBackend],
     seed_base: int = 100,
@@ -435,7 +431,7 @@ def build_projection_harness[CfgT](
         )
 
     def _workloads(shape: SparseProjectionShape) -> tuple[ProjectionWorkloadSpec, ...]:
-        return workloads_for_shape(operation, shape, value_format=value_format)
+        return workloads_for_shape(operation, shape, packed_amd=packed_amd)
 
     def spills(shape: SparseProjectionShape, cfg: CfgT) -> int:
         be = make_be(cfg)
@@ -455,7 +451,7 @@ def build_projection_harness[CfgT](
                         head_dim=head_dim,
                         input_features=256,
                         rotary_dim=0 if operation == "value" else (48 if head_dim == 64 else 96),
-                        value_format=value_format,
+                        packed_amd=packed_amd,
                     )
                 )
             )
@@ -523,7 +519,7 @@ def register_projection_stage[
             dev,
             target,
             operation=operation,
-            value_format=vendor.value_format,
+            packed_amd=vendor.packed_amd,
             uses_gluon=lambda cfg: cfg.kernel != "triton",
             make_be=make_be,
             seed_base=seed_base,

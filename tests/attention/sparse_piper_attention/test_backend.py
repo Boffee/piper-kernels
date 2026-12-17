@@ -23,7 +23,6 @@ from piper_kernels.attention import (
     sparse_piper_attention,
     sparse_piper_coarse_residual,
 )
-from piper_kernels.attention._kernels.sparse_piper.layout import ValueFormat
 from piper_kernels.attention._sparse_piper import (
     _launch,
     _prepared,
@@ -34,15 +33,15 @@ from piper_kernels.attention._sparse_piper._amd import backend as amd_backend
 from piper_kernels.attention._sparse_piper._nvidia import backend as nv_backend
 
 
-@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
 @pytest.mark.parametrize(
     ("backend", "arch_or_cap", "kind"),
     [
-        ("cuda", (12, 0), "tma"),
-        ("cuda", (12, 1), "tma"),
-        ("cuda", (8, 9), "async_copy"),
-        ("cuda", (8, 6), "async_copy"),
-        ("cuda", (8, 0), "async_copy"),
+        ("cuda", (12, 0), "nvidia"),
+        ("cuda", (12, 1), "nvidia"),
+        ("cuda", (8, 9), "nvidia"),
+        ("cuda", (8, 6), "nvidia"),
+        ("cuda", (8, 0), "nvidia"),
         ("hip", "gfx1200", "amd"),
         ("hip", "gfx1201", "amd"),
         ("cuda", (10, 0), None),
@@ -64,33 +63,18 @@ def test_attention_selection_uses_operand_target(monkeypatch, head_dim, backend,
     with FakeTensorMode():
         query = torch.empty(1, 1, 64, head_dim, device=device)
         selected = dispatch.select_attention_backend(query)
-        skip_dense = dispatch.skip_dense_routing_for(query)
     if kind is None:
         assert selected is None
         return
     assert selected is not None
     target = AcceleratorTarget.from_device(torch.device(device))
-    plan = selected.plan_attention(
-        target,
-        contracts.AttentionInputs(
-            head_dim=head_dim,
-            query_rows=64,
-            key_rows=64,
-            skip_dense_routing=False,
-            has_coarse_residual=False,
-            selected_key_rows=64,
-        ),
-    )
+    plan = selected.plan_attention(target, contracts.AttentionInputs(head_dim=head_dim))
+    assert plan.block_m == 64
+    assert plan.num_warps == 4
     if kind == "amd":
         assert isinstance(selected, amd_backend.AmdBackend)
-        assert selected.value_format is ValueFormat.AMD_WMMA
-        assert skip_dense is False
-        assert plan.use_tma is False
     else:
         assert isinstance(selected, nv_backend.NvidiaBackend)
-        assert selected.value_format is ValueFormat.TRANSPOSED
-        assert skip_dense is (head_dim == 64)
-        assert plan.use_tma is (kind == "tma")
 
 
 def test_fake_dispatch_avoids_hardware_probes(monkeypatch):
@@ -200,13 +184,13 @@ def test_empty_sparse_key_and_non_divisible_gqa_rejected_without_launch():
 def _quantized_context_arguments(head_dim=128, *, device="cpu"):
     return {
         "key": torch.zeros(1, 1, 128, head_dim, device=device, dtype=torch.int8),
-        "key_scale": torch.ones(1, 1, 2, device=device),
+        "key_scale": torch.ones(1, 1, 128, device=device),
         "key_center": torch.zeros(1, 1, 2, 2, head_dim, device=device, dtype=torch.int8),
         "key_center_scale": torch.ones(1, 1, 2, 2, device=device),
         "key_summary": torch.zeros(1, 1, 2, head_dim, device=device),
         "key_aux": torch.zeros(1, 1, 2, head_dim, device=device),
-        "value": torch.zeros(1, 1, head_dim, 128, device=device, dtype=torch.int8),
-        "value_scale_multiplier": torch.ones(1, 1, 2, 1, device=device),
+        "value": torch.zeros(1, 1, 2, head_dim, 64, device=device, dtype=torch.int8),
+        "value_scale_multiplier": torch.ones(1, 1, 128, device=device),
         "value_mean": torch.zeros(1, 1, 2, head_dim, device=device, dtype=torch.bfloat16),
         "ratio_profile": SparsePiperConfig((0.5,))._ratio_profile,
         "sparse_key_blocks": 2,
@@ -215,35 +199,29 @@ def _quantized_context_arguments(head_dim=128, *, device="cpu"):
     }
 
 
-def _prepared_attention(
-    head_dim, routes_per_query, *, device="cpu", value_format=ValueFormat.TRANSPOSED
-):
+def _prepared_attention(head_dim, routes_per_query, *, device="cpu"):
     arguments = _quantized_context_arguments(head_dim, device=device)
-    value = torch.empty(value_format.shape(1, 1, 128, head_dim), device=device, dtype=torch.int8)
     context = _prepared._prepare_sparse_piper_context_from_quantized(
         arguments["key"],
         arguments["key_scale"],
         arguments["key_center"],
         arguments["key_center_scale"],
-        value,
+        arguments["value"],
         arguments["value_scale_multiplier"],
         arguments["value_mean"],
         torch.tensor([2], device=device, dtype=torch.int32),
         torch.tensor([0, 2], device=device, dtype=torch.int32),
         sparse_key_blocks=2,
-        value_format=value_format,
         routes_per_query=routes_per_query,
         logical_sequence_length=128,
     )
     query = _prepared._prepare_sparse_piper_query_from_quantized(
         torch.zeros(1, 1, 128, head_dim, device=device, dtype=torch.int8),
-        torch.ones(1, 1, 4, device=device),
+        torch.ones(1, 1, 128, device=device),
         torch.zeros(1, 2, routes_per_query, device=device, dtype=torch.uint16),
         context,
     )
-    return contracts.PreparedBoundOperands(
-        _prepared._ContextLauncher(context, lambda *_args: None), query
-    )
+    return contracts.PreparedSparseOperands(context, query)
 
 
 @pytest.mark.parametrize(
@@ -495,14 +473,13 @@ def test_shared_quantized_validation_rejects_cross_device_query():
         torch.ones(1, dtype=torch.int32),
         torch.tensor([0, 1], dtype=torch.int32),
         sparse_key_blocks=2,
-        value_format=ValueFormat.TRANSPOSED,
         routes_per_query=1,
         logical_sequence_length=128,
     )
     with pytest.raises(ValueError, match="share a device"):
         _prepared._prepare_sparse_piper_query_from_quantized(
             torch.empty(1, 1, 64, 128, dtype=torch.int8, device="meta"),
-            torch.ones(1, 1, 2),
+            torch.ones(1, 1, 64),
             torch.zeros(1, 1, 1, dtype=torch.uint16),
             context,
         )
@@ -521,20 +498,19 @@ def test_prepared_query_must_match_context_head_width():
         torch.ones(1, dtype=torch.int32),
         torch.tensor([0, 1], dtype=torch.int32),
         sparse_key_blocks=2,
-        value_format=ValueFormat.TRANSPOSED,
         routes_per_query=1,
         logical_sequence_length=128,
     )
     with pytest.raises(ValueError, match=r"compatible.*Q storage"):
         _prepared._prepare_sparse_piper_query_from_quantized(
             torch.empty(1, 1, 64, 64, dtype=torch.int8),
-            torch.ones(1, 1, 2),
+            torch.ones(1, 1, 64),
             torch.zeros(1, 1, 1, dtype=torch.uint16),
             context,
         )
 
 
-@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
 def test_shared_preparation_accepts_empty_routes_and_rejects_negative_counts(head_dim):
     prepared = _prepared_attention(head_dim, 0)
     assert prepared.context.routes_per_query == 0
@@ -550,27 +526,23 @@ def test_quantized_unsupported_backend_rejects_before_allocating_routes(monkeypa
         dispatch.prepare_quantized_sparse_piper_context(**arguments)
 
 
-@pytest.mark.parametrize("value_format", list(ValueFormat))
+@pytest.mark.parametrize("is_amd", [False, True])
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
 @pytest.mark.parametrize("defect", [None, "shape", "dtype", "strides"])
-def test_context_requires_the_consumers_value_storage(monkeypatch, value_format, defect):
-    if value_format is ValueFormat.AMD_WMMA:
+def test_context_requires_5d_tile_packed_value_storage(monkeypatch, is_amd, head_dim, defect):
+    if is_amd:
         monkeypatch.setattr(sys, "platform", "linux")
         mock_rocm_target(monkeypatch, "gfx1201")
     else:
         mock_cuda_target(monkeypatch, (12, 0))
     with forbid_triton_driver("fake context validation must not launch Triton"), FakeTensorMode():
-        arguments = _quantized_context_arguments(device="cuda:0")
+        arguments = _quantized_context_arguments(head_dim, device="cuda:0")
         backend = dispatch.require_attention_backend(arguments["key"])
-        assert backend.value_format is value_format
-        if value_format is ValueFormat.AMD_WMMA and defect is None:
-            # Cross-backend mismatch check stays metadata-only; full AMD binding launches Triton.
-            nvidia_context = _prepared_attention(
-                128, 1, device="cuda:0", value_format=ValueFormat.TRANSPOSED
-            ).context
-            with pytest.raises(ValueError, match="requires AMD_WMMA"):
-                backend.bind_context(nvidia_context)
-            return
-        value = torch.empty(value_format.shape(1, 1, 128, 128), device="cuda:0", dtype=torch.int8)
+        value = torch.empty(
+            contracts.value_storage_shape(1, 1, 128, head_dim),
+            device="cuda:0",
+            dtype=torch.int8,
+        )
         if defect == "shape":
             value = value.flatten()
         elif defect == "dtype":
@@ -589,10 +561,11 @@ def test_context_requires_the_consumers_value_storage(monkeypatch, value_format,
             torch.empty(2, device="cuda:0", dtype=torch.int32),
         )
         if defect is not None:
-            with pytest.raises(ValueError, match=r"V must use|contiguous"):
+            with pytest.raises(
+                ValueError, match=r"V must be \[batch,heads,K64,D,64\] INT8|contiguous"
+            ):
                 _prepared._prepare_sparse_piper_context_from_quantized(
                     *common_args,
-                    value_format=backend.value_format,
                     sparse_key_blocks=2,
                     routes_per_query=1,
                     logical_sequence_length=128,
@@ -600,23 +573,21 @@ def test_context_requires_the_consumers_value_storage(monkeypatch, value_format,
         else:
             context = _prepared._prepare_sparse_piper_context_from_quantized(
                 *common_args,
-                value_format=backend.value_format,
                 sparse_key_blocks=2,
                 routes_per_query=1,
                 logical_sequence_length=128,
             )
-            bound = backend.bind_context(context)
-            assert bound.context.value is value
-            assert bound.context.value_format is value_format
+            assert backend is not None
+            assert context.value is value
 
 
 @pytest.mark.parametrize(
     ("defect", "message"),
     [
-        ("width", "K64-aligned D64/D128"),
-        ("rows", "K64-aligned D64/D128"),
+        ("width", "K64-aligned D64/D128/D256"),
+        ("rows", "K64-aligned D64/D128/D256"),
         ("logical_length", "padded logical sequence"),
-        ("scales", "one value per K64"),
+        ("scales", "one value per token"),
     ],
 )
 def test_context_rejects_invalid_storage_before_binding(monkeypatch, defect, message):
@@ -630,7 +601,7 @@ def test_context_rejects_invalid_storage_before_binding(monkeypatch, defect, mes
         elif defect == "logical_length":
             arguments["logical_sequence_length"] = 64
         else:
-            arguments["value_scale_multiplier"] = torch.empty(1, 1, 2, 2, device="cuda:0")
+            arguments["value_scale_multiplier"] = torch.empty(1, 1, 2, 1, device="cuda:0")
         with pytest.raises(ValueError, match=message):
             _prepared._prepare_sparse_piper_context_from_quantized(
                 arguments["key"],
@@ -642,36 +613,10 @@ def test_context_rejects_invalid_storage_before_binding(monkeypatch, defect, mes
                 arguments["value_mean"],
                 torch.empty(1, device="cuda:0", dtype=torch.int32),
                 torch.empty(2, device="cuda:0", dtype=torch.int32),
-                value_format=ValueFormat.TRANSPOSED,
                 sparse_key_blocks=2,
                 routes_per_query=1,
                 logical_sequence_length=arguments["logical_sequence_length"],
             )
-
-
-def test_backend_rejects_mismatched_producer_format_before_binding(monkeypatch):
-    mock_cuda_target(monkeypatch, (12, 0))
-    with FakeTensorMode():
-        amd_context = _prepared_attention(
-            128, 1, device="cuda:0", value_format=ValueFormat.AMD_WMMA
-        ).context
-        nvidia_backend = dispatch.require_attention_backend(amd_context.key)
-        with pytest.raises(ValueError, match="requires TRANSPOSED"):
-            nvidia_backend.bind_context(amd_context)
-
-
-@pytest.mark.parametrize("arch", ["sm120", "sm89"])
-def test_nvidia_rejects_d128_empty_routes_before_device_execution(monkeypatch, arch):
-    with FakeTensorMode():
-        prepared = _prepared_attention(128, 0, device="cuda:0")
-        output = torch.empty(1, 1, 128, 128, device="cuda:0", dtype=torch.bfloat16)
-    enter_device = Mock(side_effect=AssertionError("unsupported mode reached device execution"))
-    monkeypatch.setattr(torch.cuda, "device", enter_device)
-    with pytest.raises(ValueError, match="skip_dense_routing requires NVIDIA D64"):
-        nv_backend.BACKEND.bind_context(prepared.context, target=AcceleratorTarget("cuda", arch))(
-            prepared.query, output
-        )
-    enter_device.assert_not_called()
 
 
 @pytest.mark.parametrize("operand", ["query", "key", "value"])
@@ -692,40 +637,19 @@ def test_async_copy_rejects_uncopyable_storage_before_device_execution(
     if operand == "query":
         prepared = replace(prepared, query=replace(prepared.query, data=replacement))
     else:
-        prepared = replace(
-            prepared,
-            launch=_prepared._ContextLauncher(
-                replace(prepared.context, **{operand: replacement}), lambda *_args: None
-            ),
-        )
+        prepared = replace(prepared, context=replace(prepared.context, **{operand: replacement}))
     enter_device = Mock(side_effect=AssertionError("unsupported storage reached device execution"))
     monkeypatch.setattr(torch.cuda, "device", enter_device)
     with (
         forbid_triton_driver("unsupported storage reached device execution"),
         pytest.raises(ValueError, match="16-byte-aligned"),
     ):
-        nv_backend.BACKEND.bind_context(prepared.context, target=AcceleratorTarget("cuda", "sm89"))(
-            prepared.query, torch.empty(1, 1, 128, 128, dtype=torch.bfloat16)
+        nv_backend.BACKEND.launch_attention(
+            prepared.context,
+            prepared.query,
+            torch.empty(1, 1, 128, 128, dtype=torch.bfloat16),
+            target=AcceleratorTarget("cuda", "sm89"),
         )
-    enter_device.assert_not_called()
-
-
-@pytest.mark.parametrize("head_dim", [64, 128])
-def test_amd_rejects_unsupported_context_before_parameters_or_launch(monkeypatch, head_dim):
-    with FakeTensorMode():
-        prepared = _prepared_attention(
-            head_dim, 0, device="cuda:0", value_format=ValueFormat.AMD_WMMA
-        )
-        output = torch.empty(1, 1, 128, head_dim, device="cuda:0", dtype=torch.bfloat16)
-    enter_device = Mock(side_effect=AssertionError("unsupported context reached device execution"))
-    monkeypatch.setattr(torch.cuda, "device", enter_device)
-    with (
-        forbid_triton_driver("unsupported context reached device execution"),
-        pytest.raises(ValueError, match="skip_dense_routing"),
-    ):
-        amd_backend.BACKEND.bind_context(
-            prepared.context, target=AcceleratorTarget("hip", "gfx1201")
-        )(prepared.query, output)
     enter_device.assert_not_called()
 
 

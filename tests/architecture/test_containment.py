@@ -113,13 +113,11 @@ _BLESSED_L0_AND_LAYOUT_SEAMS: frozenset[str] = frozenset(
         "piper_kernels._triton.amd_compiler_workarounds",
         "piper_kernels._triton.compiler",
         "piper_kernels._triton.grid",
-        "piper_kernels._triton.mixed_int8",
         "piper_kernels._triton.primitives",
         "piper_kernels._triton.runtime",
         "piper_kernels._triton.targets",
         "piper_kernels._tuning_io",
         "piper_kernels._validation",
-        "piper_kernels.attention._kernels.sparse_piper.layout",
     }
 )
 _BLESSED_L0_AND_LAYOUT_SUBMODULES: frozenset[tuple[str, str]] = frozenset(
@@ -128,7 +126,6 @@ _BLESSED_L0_AND_LAYOUT_SUBMODULES: frozenset[tuple[str, str]] = frozenset(
 _BLESSED_BENCHMARK_SEAMS: frozenset[str] = frozenset(
     {
         "piper_kernels._triton.targets",
-        "piper_kernels.attention._kernels.sparse_piper.layout",
     }
 )
 _BLESSED_BENCHMARK_SUBMODULES: frozenset[tuple[str, str]] = frozenset(
@@ -156,9 +153,7 @@ _TEST_PRIVATE_IMPORT_MAX: dict[str, int] = {
     "tests/attention/piper_attention/test_triton.py": 4,
     "tests/attention/piper_attention/test_windows.py": 1,
     "tests/attention/sparse_piper_attention/test_amd_compile.py": 1,
-    "tests/attention/sparse_piper_attention/test_amd_fragments.py": 1,
     "tests/attention/sparse_piper_attention/test_backend.py": 2,
-    "tests/attention/sparse_piper_attention/test_nvidia_compile.py": 1,
     "tests/attention/sparse_piper_attention/test_preparation.py": 1,
     "tests/attention/sparse_piper_attention/test_routing.py": 2,
     "tests/attention/sparse_piper_attention/test_routing_modes.py": 2,
@@ -913,7 +908,7 @@ def test_benchmark_private_import_ratchet() -> None:
         if (count := _count_private_piper_imports(path, exempt_benchmark_seams=True)) > 0
     }
     assert not actual, (
-        "Benchmarks must use public APIs, _triton.targets, sparse_piper.layout, "
+        "Benchmarks must use public APIs, _triton.targets, "
         f"*.reference, or Triton-free vendor tuning resolvers: {actual}"
     )
 
@@ -963,9 +958,6 @@ def test_containment_detectors_catch_violations() -> None:
     assert private_feature_target(("cache", "_ops")) == "piper_kernels.cache"
 
     assert _is_exempt_benchmark_import("piper_kernels._triton.targets", "AcceleratorTarget")
-    assert _is_exempt_benchmark_import(
-        "piper_kernels.attention._kernels.sparse_piper.layout", "ValueFormat"
-    )
     assert _is_exempt_benchmark_import("piper_kernels.ops._recurrent", "reference")
     assert _is_exempt_benchmark_import(
         "piper_kernels.attention._piper._nvidia.tuning", "resolve_arch_tuning"

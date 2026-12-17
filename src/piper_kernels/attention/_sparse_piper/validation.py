@@ -5,10 +5,10 @@ from __future__ import annotations
 import torch
 
 from piper_kernels._validation import validate_positive_finite_float
-from piper_kernels.attention._kernels.sparse_piper.layout import SUPPORTED_HEAD_DIMS, TILE_ROWS
 from piper_kernels.attention._validation import validate_attention_sinks
 
 from ._budget import _SparsePiperRatioProfile
+from .contracts import SUPPORTED_HEAD_DIMS, TILE_ROWS
 
 SUPPORTED_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 
@@ -315,6 +315,15 @@ def validate_coarse_residual_inputs(  # noqa: PLR0912
     return resolved_coarse_key_blocks, resolved_coarse_scale
 
 
+def _default_head_dim_scale(head_dim: int) -> float:
+    """Return concrete default ``head_dim**-0.5`` so dynamic-shape compile caches stay disjoint."""
+    if head_dim == 64:
+        return 64.0**-0.5
+    if head_dim == 128:
+        return 128.0**-0.5
+    return 256.0**-0.5
+
+
 def validate_attention_inputs(
     query: torch.Tensor,
     key: torch.Tensor,
@@ -357,7 +366,7 @@ def validate_attention_inputs(
 
     _batch, sequence, heads, head_dim = query.shape
     if head_dim not in SUPPORTED_HEAD_DIMS:
-        raise ValueError("sparse Piper requires head_dim=64 or 128")
+        raise ValueError("sparse Piper requires head_dim=64, 128, or 256")
     if sequence < 64:
         raise ValueError("sparse Piper requires at least 64 sequence rows")
     if not ratio_profile.is_scalar and ratio_profile.num_heads != heads:
@@ -386,7 +395,7 @@ def validate_attention_inputs(
         device=query.device,
     )
     if scale is None:
-        return head_dim**-0.5
+        return _default_head_dim_scale(head_dim)
     return validate_positive_finite_float(
         scale,
         "sparse Piper scale must be finite and positive",

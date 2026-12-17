@@ -63,7 +63,6 @@ def prepare_query(
         query_int8, query_scale = qk_quantization.prepare_query(
             query,
             scale,
-            granularity="per_token",
             storage_query_length=storage_query_length,
         )
     return PreparedQueryOperands(

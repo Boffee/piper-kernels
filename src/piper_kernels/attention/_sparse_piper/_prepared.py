@@ -1,41 +1,20 @@
-"""Shared quantized sparse-Piper storage, validation, and launch binding; no accelerator runtime."""
+"""Shared quantized sparse-Piper storage validation; no accelerator runtime."""
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from dataclasses import dataclass
-
 import torch
 
-from piper_kernels.attention._kernels.sparse_piper.layout import (
-    QUERY_SCALE_ROWS,
-    SUPPORTED_HEAD_DIMS,
-    TILE_ROWS,
-    ValueFormat,
-)
 from piper_kernels.attention._validation import validate_attention_sinks
 
 from .contracts import (
+    SUPPORTED_HEAD_DIMS,
+    TILE_ROWS,
     PreparedContextOperands,
     PreparedQueryOperands,
     ValidatedAttentionOperands,
+    value_storage_shape,
 )
 from .validation import SUPPORTED_DTYPES, validate_force_blocks, validate_sparse_query_blocks
-
-_DO_NOT_SPECIALIZE_ARGUMENTS = (
-    "query_block_offset",
-    "global_query_block_offset",
-    "logical_sequence_length",
-    "sparse_key_blocks",
-    "sparse_query_blocks",
-    "stride_rb",
-    "stride_rh",
-    "stride_rq",
-    "stride_cnt_b",
-    "stride_cnt_h",
-    "stride_cnt_q",
-    "stride_s",
-)
 
 
 def _resolve_query_block_range(
@@ -118,7 +97,7 @@ def validate_attention_launch(
             or coarse_output.device != query.device
             or coarse_output.stride(-1) != 1
         ):
-            raise ValueError("sparse Piper coarse output must be FP32 [batch,heads,Q64,D64/D128]")
+            raise ValueError("sparse Piper coarse output must be FP32 [batch,heads,Q64,D]")
         if (
             coarse_gate.shape != (batch, output_sequence_length, heads, head_dim)
             or coarse_gate.dtype is not output.dtype
@@ -223,46 +202,6 @@ def validate_attention_launch(
     )
 
 
-@dataclass(frozen=True, slots=True)
-class _ContextLauncher:
-    """Validate each query-window launch against a bound context and dispatch to a backend."""
-
-    context: PreparedContextOperands
-    _dispatch: Callable[
-        [
-            PreparedContextOperands,
-            PreparedQueryOperands,
-            torch.Tensor,
-            ValidatedAttentionOperands,
-        ],
-        None,
-    ]
-
-    def __call__(
-        self,
-        query_state: PreparedQueryOperands,
-        output: torch.Tensor,
-        *,
-        query_block_offset: int = 0,
-        query_block_count: int | None = None,
-        coarse_output: torch.Tensor | None = None,
-        coarse_gate: torch.Tensor | None = None,
-        sinks: torch.Tensor | None = None,
-    ) -> None:
-        """Execute a query window against the bound global context."""
-        launch = validate_attention_launch(
-            self.context,
-            query_state,
-            output,
-            query_block_offset,
-            query_block_count,
-            coarse_output,
-            coarse_gate,
-            sinks=sinks,
-        )
-        self._dispatch(self.context, query_state, output, launch)
-
-
 def _prepare_sparse_piper_context_from_quantized(  # noqa: C901, PLR0912, PLR0913, PLR0915
     key: torch.Tensor,
     key_scale: torch.Tensor,
@@ -274,7 +213,6 @@ def _prepare_sparse_piper_context_from_quantized(  # noqa: C901, PLR0912, PLR091
     head_keep_blocks: torch.Tensor | None,
     route_head_offsets: torch.Tensor | None,
     *,
-    value_format: ValueFormat,
     sparse_key_blocks: int,
     routes_per_query: int,
     logical_sequence_length: int,
@@ -285,16 +223,14 @@ def _prepare_sparse_piper_context_from_quantized(  # noqa: C901, PLR0912, PLR091
 ) -> PreparedContextOperands:
     """Validate sequence-global quantized K/V storage and routing policy."""
     if key.ndim != 4 or key.dtype is not torch.int8:
-        raise ValueError(
-            "quantized sparse Piper K must be [batch,heads,storage_sequence,D64/D128] INT8"
-        )
+        raise ValueError("quantized sparse Piper K must be [batch,heads,storage_sequence,D] INT8")
     batch, heads, storage_sequence_length, head_dim = key.shape
     if (
         head_dim not in SUPPORTED_HEAD_DIMS
         or storage_sequence_length < TILE_ROWS
         or storage_sequence_length % TILE_ROWS
     ):
-        raise ValueError("quantized sparse Piper requires K64-aligned D64/D128 key storage")
+        raise ValueError("quantized sparse Piper requires K64-aligned D64/D128/D256 key storage")
     if block_lengths is None:
         if (
             logical_sequence_length < TILE_ROWS
@@ -306,13 +242,13 @@ def _prepare_sparse_piper_context_from_quantized(  # noqa: C901, PLR0912, PLR091
     elif not 1 <= logical_sequence_length <= storage_sequence_length:
         raise ValueError("quantized sparse Piper logical length must fit block-length storage")
     if (
-        value.shape != value_format.shape(batch, heads, storage_sequence_length, head_dim)
+        value.shape != value_storage_shape(batch, heads, storage_sequence_length, head_dim)
         or value.dtype is not torch.int8
     ):
-        raise ValueError(f"quantized sparse Piper V must use {value_format.name} INT8 storage")
+        raise ValueError("quantized sparse Piper V must be [batch,heads,K64,D,64] INT8")
     tile_count = storage_sequence_length // TILE_ROWS
-    if key_scale.shape != (batch, heads, tile_count):
-        raise ValueError("quantized sparse Piper K scales must contain one value per K64")
+    if key_scale.shape != (batch, heads, storage_sequence_length):
+        raise ValueError("quantized sparse Piper K scales must contain one value per token")
     if (
         key_center.shape != (batch, heads, tile_count, 2, head_dim)
         or key_center.dtype is not torch.int8
@@ -320,13 +256,13 @@ def _prepare_sparse_piper_context_from_quantized(  # noqa: C901, PLR0912, PLR091
         raise ValueError("quantized sparse Piper K centers must be [batch,heads,K64,2,D] INT8")
     if key_center_scale.shape != (batch, heads, tile_count, 2):
         raise ValueError("quantized sparse Piper K center scales must contain two values per K64")
-    if value_scale_multiplier.shape != (batch, heads, tile_count, 1):
-        raise ValueError("quantized sparse Piper V scales must contain one value per K64")
+    if value_scale_multiplier.shape != (batch, heads, storage_sequence_length):
+        raise ValueError("quantized sparse Piper V scales must contain one value per token")
     if (
         value_mean.shape != (batch, heads, tile_count, head_dim)
         or value_mean.dtype is not torch.bfloat16
     ):
-        raise ValueError("quantized sparse Piper V mean must be [batch,heads,K64,D64/D128] BF16")
+        raise ValueError("quantized sparse Piper V mean must be [batch,heads,K64,D] BF16")
     if block_lengths is not None and (
         block_lengths.shape != (tile_count,) or block_lengths.dtype is not torch.int32
     ):
@@ -399,7 +335,6 @@ def _prepare_sparse_piper_context_from_quantized(  # noqa: C901, PLR0912, PLR091
     return PreparedContextOperands(
         key=key,
         value=value,
-        value_format=value_format,
         key_scale=key_scale,
         key_center=key_center,
         key_center_scale=key_center_scale,
@@ -428,9 +363,7 @@ def _prepare_sparse_piper_query_from_quantized(  # noqa: PLR0912
 ) -> PreparedQueryOperands:
     """Validate query-local quantized storage and locate it globally."""
     if query.ndim != 4 or query.dtype is not torch.int8:
-        raise ValueError(
-            "quantized sparse Piper Q must be [batch,heads,storage_sequence,D64/D128] INT8"
-        )
+        raise ValueError("quantized sparse Piper Q must be [batch,heads,storage_sequence,D] INT8")
     batch, heads, storage_sequence_length, head_dim = query.shape
     if (
         batch != context.key.shape[0]
@@ -443,7 +376,7 @@ def _prepare_sparse_piper_query_from_quantized(  # noqa: PLR0912
         or storage_sequence_length % TILE_ROWS
     ):
         raise ValueError(
-            "quantized sparse Piper requires compatible K64-aligned D64/D128 Q storage"
+            "quantized sparse Piper requires compatible K64-aligned D64/D128/D256 Q storage"
         )
     query_block_count = storage_sequence_length // TILE_ROWS
     total_query_blocks = context.key.shape[2] // TILE_ROWS
@@ -454,8 +387,8 @@ def _prepare_sparse_piper_query_from_quantized(  # noqa: PLR0912
         or global_block_offset + query_block_count > total_query_blocks
     ):
         raise ValueError("quantized sparse Piper Q storage must fit the global sequence")
-    if query_scale.shape != (batch, heads, storage_sequence_length // QUERY_SCALE_ROWS):
-        raise ValueError("quantized sparse Piper Q scales must contain one value per Q32")
+    if query_scale.shape != (batch, heads, storage_sequence_length):
+        raise ValueError("quantized sparse Piper Q scales must contain one value per token")
     if query_scale.dtype is not torch.float32:
         raise ValueError("quantized sparse Piper Q scales must use FP32")
     if any(tensor.device != context.key.device for tensor in (query, query_scale)):

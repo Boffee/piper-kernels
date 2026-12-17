@@ -9,13 +9,11 @@ import torch
 from piper_kernels.attention._kernels.qk_quantization.int8.sage._rotation import (
     rotate_signed_hadamard_heads,
 )
-from piper_kernels.attention._kernels.sparse_piper.layout import (
-    QUERY_SCALE_ROWS,
+from piper_kernels.attention._sparse_piper.contracts import (
+    MEAN_ROUTING,
     TILE_ROWS,
-    ValueFormat,
     padded_sequence_length,
 )
-from piper_kernels.attention._sparse_piper.contracts import MEAN_ROUTING
 
 from .._reference import (
     reference_convrot_linear,
@@ -67,16 +65,17 @@ def reconstruct_key_center(
     ].to(dtype) * key_center_scale[..., 1:2].to(dtype)
 
 
-def pack_value_storage(value_transposed: torch.Tensor, value_format: ValueFormat) -> torch.Tensor:
-    """Pack canonical ``[B, H, D, S]`` INT8 values into ``value_format``."""
-    if value_format is ValueFormat.TRANSPOSED:
-        return value_transposed.contiguous()
-    batch, heads, head_dim, sequence = value_transposed.shape
+def pack_value_storage(value_codes: torch.Tensor, *, packed_amd: bool = False) -> torch.Tensor:
+    """Pack canonical ``[B, H, S, D]`` INT8 values into 5-D ``[B, H, T, D, 64]`` storage."""
+    batch, heads, sequence, head_dim = value_codes.shape
+    tiles = sequence // TILE_ROWS
+    tile_packed = value_codes.reshape(batch, heads, tiles, TILE_ROWS, head_dim).transpose(-2, -1)
+    if not packed_amd:
+        return tile_packed.contiguous()
     return (
-        value_transposed.reshape(batch, heads, head_dim, sequence // TILE_ROWS, 2, 2, 2, 8)
+        tile_packed.reshape(batch, heads, tiles, head_dim, 2, 2, 2, 8)
         .transpose(-3, -2)
-        .reshape(batch, heads, head_dim, sequence // TILE_ROWS, TILE_ROWS)
-        .permute(0, 1, 3, 2, 4)
+        .reshape(batch, heads, tiles, head_dim, TILE_ROWS)
         .contiguous()
     )
 
@@ -140,21 +139,16 @@ def reference_project_query(  # noqa: PLR0913
         block_min = blocks.masked_fill(~valid_4d, torch.inf).amin(dim=3)
         query_summary = block_max + block_min
 
-    storage_length = padded_sequence_length(rows)
     rotated = rotate_signed_hadamard_heads(masked_blocks.flatten(2, 3))
-    groups = storage_length // QUERY_SCALE_ROWS
-    grouped = rotated.unflatten(2, (groups, QUERY_SCALE_ROWS))
-    group_valid = valid.flatten().unflatten(0, (groups, QUERY_SCALE_ROWS)).any(dim=1)
-    raw_scale = grouped.abs().amax(dim=(-1, -2)) / _INT8_MAX + _SCALE_EPS
-    raw_scale = torch.where(group_valid[None, None, :], raw_scale, 1.0)
+    row_valid = valid.flatten()
+    raw_scale = rotated.abs().amax(dim=-1) / _INT8_MAX + _SCALE_EPS
+    raw_scale = torch.where(row_valid[None, None, :], raw_scale, 1.0)
     stored_scale = torch.where(
-        group_valid[None, None, :],
+        row_valid[None, None, :],
         raw_scale * (softmax_scale * _LOG2_E),
         0.0,
     )
-    query_codes = (
-        round_symmetric_int8(grouped / raw_scale[..., None, None]).flatten(2, 3).contiguous()
-    )
+    query_codes = round_symmetric_int8(rotated / raw_scale[..., None]).contiguous()
     return query_codes, stored_scale.contiguous(), query_summary.contiguous()
 
 
@@ -205,15 +199,13 @@ def reference_project_key(  # noqa: PLR0913
         key_aux = blocks.masked_fill(~valid_4d, torch.inf).amin(dim=3)
 
     rotated = rotate_signed_hadamard_heads(masked_blocks)
-    rot_max = rotated.masked_fill(~valid_4d, -torch.inf).amax(dim=3)
-    rot_min = rotated.masked_fill(~valid_4d, torch.inf).amin(dim=3)
-    center = torch.where(rot_max >= rot_min, 0.5 * (rot_max + rot_min), 0.0)
+    lengths = valid.sum(dim=1).clamp(min=1).float()
+    center = (rotated * valid_4d).sum(dim=3) / lengths[None, None, :, None]
 
     centered = (rotated - center[:, :, :, None, :]).masked_fill(~valid_4d, 0.0)
-    key_scale = centered.abs().amax(dim=(-1, -2)) / _INT8_MAX + _SCALE_EPS
-    key_codes = (
-        round_symmetric_int8(centered / key_scale[..., None, None]).flatten(2, 3).contiguous()
-    )
+    key_scale = centered.abs().amax(dim=-1) / _INT8_MAX + _SCALE_EPS
+    key_codes = round_symmetric_int8(centered / key_scale[..., None]).flatten(2, 3).contiguous()
+    key_scale_flat = key_scale.flatten(2, 3).contiguous()
 
     center_scale_0 = center.abs().amax(dim=-1) / _INT8_MAX + _SCALE_EPS
     center_0 = round_symmetric_int8(center / center_scale_0[..., None])
@@ -224,7 +216,7 @@ def reference_project_key(  # noqa: PLR0913
     key_center_scale = torch.stack((center_scale_0, center_scale_1), dim=-1).contiguous()
     return (
         key_codes,
-        key_scale.contiguous(),
+        key_scale_flat,
         key_center,
         key_center_scale,
         key_summary.contiguous(),
@@ -239,7 +231,7 @@ def reference_project_value(
     weight_scale: torch.Tensor,
     *,
     head_dim: int,
-    value_format: ValueFormat = ValueFormat.TRANSPOSED,
+    packed_amd: bool = False,
     block_lengths: torch.Tensor | None = None,
     bias: torch.Tensor | None = None,
 ) -> ValueOutput:
@@ -261,15 +253,14 @@ def reference_project_value(
     value_mean = ((blocks * valid_4d).sum(dim=3) / lengths[None, None, :, None]).to(torch.bfloat16)
     centered = (blocks - value_mean.float()[:, :, :, None, :]) * valid_4d
     value_scale = torch.maximum(
-        centered.abs().amax(dim=(-1, -2)) / _INT8_MAX + _SCALE_EPS,
-        value_mean.float().abs().amax(dim=-1) * _VALUE_MEAN_SCALE_FLOOR,
+        centered.abs().amax(dim=-1) / _INT8_MAX + _SCALE_EPS,
+        value_mean.float().abs().amax(dim=-1)[..., None] * _VALUE_MEAN_SCALE_FLOOR,
     )
-    quantized = round_symmetric_int8(centered / value_scale[..., None, None])
-    transposed = quantized.flatten(2, 3).permute(0, 1, 3, 2).contiguous()
-    packed = pack_value_storage(transposed, value_format)
+    quantized = round_symmetric_int8(centered / value_scale[..., None]).flatten(2, 3)
+    packed = pack_value_storage(quantized, packed_amd=packed_amd)
     return (
         packed,
-        (value_scale * _P_UINT8_RANGE).unsqueeze(-1).contiguous(),
+        (value_scale * _P_UINT8_RANGE).flatten(2, 3).contiguous(),
         value_mean.contiguous(),
     )
 

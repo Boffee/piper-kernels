@@ -10,28 +10,22 @@ from piper_kernels._triton.targets import SUPPORTED_AMD_ARCHITECTURES, Accelerat
 from piper_kernels._tuning_io import load_arch_tunings
 
 from .._tuning import (
-    SUPPORTED_TUNING_HEAD_DIMS,
     MinmaxScoreConfig,
     MinmaxScoreRule,
     MinmaxScoreTuning,
+    match_head_dim_rule,
     match_minmax_score_config,
     validate_minmax_score_tuning,
+    validate_paired_attention_rules,
 )
-
-_AMD_ATTENTION_WARPS = 4
-_AMD_ATTENTION_STAGE_VALUES: tuple[int, ...] = (1, 2)
-_AMD_WAVES_PER_EU_VALUES: tuple[str | None, ...] = (None, "4,8", "6,8")
 
 
 @dataclass(frozen=True, slots=True)
 class AmdAttentionConfig:
-    """AMD RDNA4 wave32 Gluon attention recurrence compiler configuration."""
+    """AMD RDNA4 wave32 Gluon attention workgroup-mode and K64/K128 schedule config."""
 
-    num_warps: int
-    num_stages: int
-    unpinned_warp_pipeline: bool = True
-    lds_only_fences: bool = True
-    waves_per_eu: str | None = None
+    wgp_mode: bool = True
+    paired_k128: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,48 +57,12 @@ def match_attention_rule(
     head_dim: int,
 ) -> AmdAttentionConfig:
     """Return the first ``AmdAttentionConfig`` matching ``head_dim``."""
-    for rule in tuning.rules:
-        if rule.d == head_dim:
-            return rule.cfg
-    raise ValueError(f"No AMD attention rule matched head_dim={head_dim}")
+    return match_head_dim_rule(tuning.rules, head_dim=head_dim, vendor_label="AMD")
 
 
-def _validate_attention_config(cfg: AmdAttentionConfig, *, label: str) -> None:
-    if isinstance(cfg.num_warps, bool) or cfg.num_warps != _AMD_ATTENTION_WARPS:
-        raise ValueError(
-            f"{label}: num_warps must be {_AMD_ATTENTION_WARPS}, got {cfg.num_warps!r}"
-        )
-    if isinstance(cfg.num_stages, bool) or cfg.num_stages not in _AMD_ATTENTION_STAGE_VALUES:
-        raise ValueError(
-            f"{label}: num_stages must be one of {_AMD_ATTENTION_STAGE_VALUES}, "
-            f"got {cfg.num_stages!r}"
-        )
-    if not isinstance(cfg.unpinned_warp_pipeline, bool):
-        raise ValueError(f"{label}: unpinned_warp_pipeline must be a bool")
-    if not isinstance(cfg.lds_only_fences, bool):
-        raise ValueError(f"{label}: lds_only_fences must be a bool")
-    if cfg.waves_per_eu not in _AMD_WAVES_PER_EU_VALUES:
-        raise ValueError(
-            f"{label}: waves_per_eu must be one of {_AMD_WAVES_PER_EU_VALUES}, "
-            f"got {cfg.waves_per_eu!r}"
-        )
-
-
-def _validate_attention_tuning(tuning: AmdAttentionTuning, *, label: str) -> None:
-    if not tuning.rules:
-        raise ValueError(f"{label}: rules must be non-empty")
-    seen_dims: set[int] = set()
-    for idx, rule in enumerate(tuning.rules):
-        if rule.d not in SUPPORTED_TUNING_HEAD_DIMS:
-            raise ValueError(
-                f"{label}.rules[{idx}]: d must be one of {SUPPORTED_TUNING_HEAD_DIMS}, "
-                f"got {rule.d!r}"
-            )
-        _validate_attention_config(rule.cfg, label=f"{label}.rules[{idx}]")
-        seen_dims.add(rule.d)
-    missing = set(SUPPORTED_TUNING_HEAD_DIMS) - seen_dims
-    if missing:
-        raise ValueError(f"{label}: missing attention rules for head_dims {sorted(missing)}")
+def _validate_attention_cfg(cfg: AmdAttentionConfig, label: str) -> None:
+    if type(cfg.wgp_mode) is not bool:
+        raise ValueError(f"{label}: wgp_mode must be a bool, got {cfg.wgp_mode!r}")
 
 
 def validate_tuning(tuning: AmdArchTuning, *, arch: str | None = None) -> None:
@@ -119,7 +77,11 @@ def validate_tuning(tuning: AmdArchTuning, *, arch: str | None = None) -> None:
         allow_enabled=True,
         require_lds_only_fences=None,
     )
-    _validate_attention_tuning(tuning.attention, label=f"{label}.attention")
+    validate_paired_attention_rules(
+        tuning.attention.rules,
+        label=f"{label}.attention",
+        validate_cfg=_validate_attention_cfg,
+    )
 
 
 TUNING_DATA_PATH = Path(__file__).with_name("tuning.json")

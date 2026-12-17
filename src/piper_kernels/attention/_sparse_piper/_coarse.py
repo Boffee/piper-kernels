@@ -6,8 +6,7 @@ import contextlib
 
 import torch
 
-from piper_kernels.attention._kernels.sparse_piper.layout import TILE_ROWS as _BLOCK_ROWS
-
+from .contracts import TILE_ROWS as _BLOCK_ROWS
 from .validation import valid_block_rows
 
 

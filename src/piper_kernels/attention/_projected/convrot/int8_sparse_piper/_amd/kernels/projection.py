@@ -66,7 +66,7 @@ def _reduce_column_mean(values_64x128, valid_count_f32):
     """Exact columnwise mean of zero-padded ``[64, 128]`` using one cross-M-warp barrier."""
     warp_sum = gl.sum(gl.reshape(values_64x128, [4, 16, 128]), axis=1)
     per_column = gl.convert_layout(warp_sum, _MEAN_REDUCE_LAYOUT)
-    return gl.sum(per_column, axis=0) / valid_count_f32
+    return gl.div_rn(gl.sum(per_column, axis=0), valid_count_f32)
 
 
 @gluon.jit
@@ -143,7 +143,7 @@ def _store_query_half(
         query_summary_ptr, summary, batch_head_index, storage_tile, storage_tiles, head_dim
     )
 
-    fragments.quantize_and_store_query_half(
+    fragments.quantize_and_store_query_per_token_half(
         values,
         query_base_ptr,
         query_scale_ptr,
@@ -152,11 +152,11 @@ def _store_query_half(
         storage_tiles,
         seq_first_row,
         query_sequence_end,
-        block_length,
         head_dim,
         softmax_scale,
-        mask_block_lengths,
         mask_rows,
+        block_length=block_length,
+        mask_block_lengths=mask_block_lengths,
     )
 
 
@@ -224,15 +224,17 @@ def _store_key_half(
     else:
         rotated = fragments.apply_hadamard_stage64(hadamard_64) * fragments.GL_D128_NORM
 
-    rotated_max, rotated_min = _reduce_column_minmax(rotated, row_valid, mask_rows)
-    if mask_rows:
-        center = gl.where(rotated_max >= rotated_min, 0.5 * (rotated_max + rotated_min), 0.0)
-    else:
-        center = 0.5 * (rotated_max + rotated_min)
+    valid_count_clamped = (
+        gl.maximum(gl.sum(row_valid.to(gl.int32), axis=0), 1).to(gl.float32)
+        if mask_rows
+        else fragments.GL_TILE_ROWS_F32
+    )
+    center = _reduce_column_mean(rotated, valid_count_clamped)
 
     batch_head_64 = batch_head_index.to(gl.int64)
     storage_tiles_64 = storage_tiles.to(gl.int64)
     storage_rows = storage_tiles * fragments.GL_TILE_ROWS
+    storage_rows_64 = storage_rows.to(gl.int64)
 
     # Quantize & store the 2-term rotated center in 1-VGPR/thread layout before centered keys.
     if head_dim == 64:
@@ -277,24 +279,31 @@ def _store_key_half(
         centered = gl.where(row_valid_rot[:, None], centered, 0.0)
     if head_dim == 64:
         centered_heads = gl.reshape(centered, [64, 2, 64])
-        key_scale = piper_int8_scale(gl.max(gl.max(gl.abs(centered_heads), axis=2), axis=0))
+        key_scale = piper_int8_scale(gl.max(gl.abs(centered_heads), axis=2))
         key_codes = gl.reshape(
-            round_to_int8(centered_heads / key_scale[None, :, None], symmetric=True),
+            round_to_int8(centered_heads / key_scale[:, :, None], symmetric=True),
             [64, 128],
         )
         fragments.store_head_major(key_base_ptr, key_codes, tile_index, storage_rows, head_dim)
-        scale_heads = gl.arange(0, 2, key_scale.type.layout)
+        row_offsets = gl.arange(0, 64, gl.SliceLayout(1, key_scale.type.layout))
+        scale_heads = gl.arange(0, 2, gl.SliceLayout(0, key_scale.type.layout))
         gl.store(
             key_scale_ptr
-            + (batch_head_64 + scale_heads.to(gl.int64)) * storage_tiles_64
-            + tile_index,
+            + (batch_head_64 + scale_heads[None, :].to(gl.int64)) * storage_rows_64
+            + (tile_index * fragments.GL_TILE_ROWS + row_offsets[:, None]),
             key_scale,
         )
     else:
-        key_scale = piper_int8_scale(gl.max(gl.max(gl.abs(centered), axis=1), axis=0))
-        key_codes = round_to_int8(centered / key_scale, symmetric=True)
+        key_scale = piper_int8_scale(gl.max(gl.abs(centered), axis=1))
+        key_codes = round_to_int8(centered / key_scale[:, None], symmetric=True)
         fragments.store_head_major(key_base_ptr, key_codes, tile_index, storage_rows, head_dim)
-        gl.store(key_scale_ptr + batch_head_64 * storage_tiles_64 + tile_index, key_scale)
+        row_offsets = gl.arange(0, 64, key_scale.type.layout)
+        gl.store(
+            key_scale_ptr
+            + batch_head_64 * storage_rows_64
+            + (tile_index * fragments.GL_TILE_ROWS + row_offsets),
+            key_scale,
+        )
 
 
 @gluon.jit
@@ -341,36 +350,41 @@ def _store_value_half(
         centered = gl.where(row_valid[:, None], centered, 0.0)
 
     batch_head_64 = batch_head_index.to(gl.int64)
-    storage_tiles_64 = storage_tiles.to(gl.int64)
+    storage_rows_64 = (storage_tiles * fragments.GL_TILE_ROWS).to(gl.int64)
     if head_dim == 64:
         centered_heads = gl.reshape(centered, [64, 2, 64])
-        residual_scale = piper_int8_scale(gl.max(gl.max(gl.abs(centered_heads), axis=2), axis=0))
+        residual_scale = piper_int8_scale(gl.max(gl.abs(centered_heads), axis=2))
         mean_magnitude = gl.convert_layout(
-            gl.max(gl.abs(gl.reshape(mean_f32, [2, 64])), axis=1), residual_scale.type.layout
+            gl.max(gl.abs(gl.reshape(mean_f32, [2, 64])), axis=1),
+            gl.SliceLayout(0, residual_scale.type.layout),
         )
         value_scale = gl.maximum(
-            residual_scale, mean_magnitude * fragments.GL_VALUE_MEAN_SCALE_FLOOR
+            residual_scale, mean_magnitude[None, :] * fragments.GL_VALUE_MEAN_SCALE_FLOOR
         )
         value_codes = gl.reshape(
-            round_to_int8(centered_heads / value_scale[None, :, None], symmetric=True),
+            round_to_int8(centered_heads / value_scale[:, :, None], symmetric=True),
             [64, 128],
         )
-        scale_heads = gl.arange(0, 2, value_scale.type.layout)
+        row_offsets = gl.arange(0, 64, gl.SliceLayout(1, value_scale.type.layout))
+        scale_heads = gl.arange(0, 2, gl.SliceLayout(0, value_scale.type.layout))
         gl.store(
             value_scale_ptr
-            + (batch_head_64 + scale_heads.to(gl.int64)) * storage_tiles_64
-            + tile_index,
+            + (batch_head_64 + scale_heads[None, :].to(gl.int64)) * storage_rows_64
+            + (tile_index * fragments.GL_TILE_ROWS + row_offsets[:, None]),
             value_scale * fragments.GL_P_UINT8_RANGE,
         )
     else:
-        residual_scale = piper_int8_scale(gl.max(gl.max(gl.abs(centered), axis=1), axis=0))
+        residual_scale = piper_int8_scale(gl.max(gl.abs(centered), axis=1))
         mean_magnitude = gl.max(gl.abs(mean_f32), axis=0)
         value_scale = gl.maximum(
             residual_scale, mean_magnitude * fragments.GL_VALUE_MEAN_SCALE_FLOOR
         )
-        value_codes = round_to_int8(centered / value_scale, symmetric=True)
+        value_codes = round_to_int8(centered / value_scale[:, None], symmetric=True)
+        row_offsets = gl.arange(0, 64, value_scale.type.layout)
         gl.store(
-            value_scale_ptr + batch_head_64 * storage_tiles_64 + tile_index,
+            value_scale_ptr
+            + batch_head_64 * storage_rows_64
+            + (tile_index * fragments.GL_TILE_ROWS + row_offsets),
             value_scale * fragments.GL_P_UINT8_RANGE,
         )
 
@@ -410,7 +424,7 @@ def int8_sparse_piper_project_query_amd_kernel(
     mask_rows: gl.constexpr,
     group_m: gl.constexpr,
 ):
-    """Project a Q window tile and emit Q32 INT8 rows, scales, and Q64 summaries."""
+    """Project a Q window tile and emit per-token INT8 rows, scales, and Q64 summaries."""
     half_top, half_bot, batch_head_index, batch_head_stride, storage_tile_top, seq_first_row = (
         fragments.project_dequantized_halves(
             input_ptr,

@@ -7,10 +7,6 @@ import triton
 import triton.language as tl
 
 from piper_kernels.attention._kernels.sparse_piper import kernels as sparse_piper_kernels
-from piper_kernels.attention._kernels.sparse_piper.layout import (
-    QUERY_SCALE_ROWS,
-    TILE_ROWS,
-)
 
 from .._tiles import (
     project_rmsnorm_rope_tile,
@@ -19,8 +15,8 @@ from .._tiles import (
 from .._tiles import (
     projection_tile_ids as _projection_tile_ids,
 )
+from .contracts import TILE_ROWS
 
-_JIT_QUERY_SCALE_ROWS = tl.constexpr(QUERY_SCALE_ROWS)
 _JIT_VALUE_TILE_ROWS = tl.constexpr(TILE_ROWS)
 
 
@@ -77,7 +73,7 @@ def int8_sparse_piper_project_query_kernel(
     group_m: tl.constexpr = 0,
     bias_ptr=None,
 ):
-    """Project a Q64 tile and emit Q32 INT8 plus route summaries."""
+    """Project a Q64 tile and emit per-token INT8 queries plus route summaries."""
     tl.static_assert(block_m == 64)
     _assert_sparse_tile_contract(heads_per_program, head_dim, block_n, rotary_dim, True)
 
@@ -142,7 +138,6 @@ def int8_sparse_piper_project_query_kernel(
         heads_per_program,
         head_dim,
         block_m,
-        _JIT_QUERY_SCALE_ROWS,
     )
 
 
@@ -267,10 +262,10 @@ def int8_sparse_piper_project_value_kernel(
     head_dim: tl.constexpr,
     aligned_projection: tl.constexpr,
     mask_block_lengths: tl.constexpr,
-    value_format: tl.constexpr,
-    block_m: tl.constexpr,
-    block_n: tl.constexpr,
-    block_k: tl.constexpr,
+    packed_amd: tl.constexpr = False,
+    block_m: tl.constexpr = 64,
+    block_n: tl.constexpr = 128,
+    block_k: tl.constexpr = 64,
     group_m: tl.constexpr = 0,
     bias_ptr=None,
 ):
@@ -321,7 +316,7 @@ def int8_sparse_piper_project_value_kernel(
         head_dim,
         block_m,
         _JIT_VALUE_TILE_ROWS,
-        value_format,
+        packed_amd,
     )
 
 

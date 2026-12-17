@@ -36,7 +36,7 @@ def test_public_api_exports_sparse_attention_backend() -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
 @pytest.mark.parametrize("ratio", [0.5, 1.0])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
 def test_attention_preserves_dtype_and_accuracy(head_dim, ratio, dtype):
@@ -155,7 +155,7 @@ def test_dense_suffix_is_included_for_prefix_and_suffix_queries(routing: str) ->
 
 @pytest.mark.gpu
 @pytest.mark.parametrize("sparse_query_blocks", [0, 2, 3])
-@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
 def test_dense_query_suffix_bypasses_sparse_routes(
     head_dim: int,
     sparse_query_blocks: int,
@@ -220,7 +220,7 @@ def test_backend_accepts_sparse_prefix_length_changes_without_derived_state() ->
 
 @pytest.mark.gpu
 @pytest.mark.parametrize("sequence_length", [64, 65, 127, 128, 129, 181, 191, 192, 193])
-@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
 def test_public_contract_accepts_ragged_logical_lengths(
     sequence_length: int, head_dim: int
 ) -> None:
@@ -266,7 +266,7 @@ def test_partial_dense_suffix_attends_only_valid_rows() -> None:
 
 @pytest.mark.gpu
 @pytest.mark.parametrize("routing", ["mean", "minmax"])
-@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
 def test_internal_block_lengths_make_padded_values_unobservable(
     routing: str,
     head_dim: int,
@@ -358,13 +358,11 @@ def test_native_path_returns_contiguous_bshd_for_noncontiguous_inputs() -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.skipif(
-    not sparse_piper_native_available(),
-    reason="requires a native sparse-attention backend",
-)
 @pytest.mark.parametrize("sequence_length", [192, 193])
-@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
 def test_native_custom_op_passes_opcheck(sequence_length: int, head_dim: int) -> None:
+    if not sparse_piper_native_available(head_dim):
+        pytest.skip("requires a native sparse-attention backend")
     query, key, value = _inputs("cuda", sequence_length, head_dim)
     config = SparsePiperConfig((0.5, 1.0))
     result = torch.library.opcheck(
@@ -384,20 +382,18 @@ def test_native_custom_op_passes_opcheck(sequence_length: int, head_dim: int) ->
 
 
 @pytest.mark.gpu
-@pytest.mark.skipif(
-    not sparse_piper_native_available(),
-    reason="requires a native sparse-attention backend",
-)
 @pytest.mark.parametrize(
     ("sparse_key_blocks", "ratios"),
     [(1, (1.0, 1.0)), (2, (0.5, 1.0)), (3, (1 / 3, 2 / 3))],
 )
-@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
 def test_native_matches_the_portable_quantized_reference(
     head_dim: int,
     sparse_key_blocks: int,
     ratios: tuple[float, float],
 ) -> None:
+    if not sparse_piper_native_available(head_dim):
+        pytest.skip("requires a native sparse-attention backend")
     query, key, value = _inputs(head_dim=head_dim)
     config = SparsePiperConfig(ratios)
 
@@ -425,15 +421,13 @@ def test_native_matches_the_portable_quantized_reference(
 
 
 @pytest.mark.gpu
-@pytest.mark.skipif(
-    not sparse_piper_native_available(),
-    reason="requires a native sparse-attention backend",
-)
 @pytest.mark.parametrize("sequence_length", [64, 65, 127, 128, 129, 181, 191, 192, 193])
-@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
 def test_native_ragged_lengths_match_the_portable_reference(
     sequence_length: int, head_dim: int
 ) -> None:
+    if not sparse_piper_native_available(head_dim):
+        pytest.skip("requires a native sparse-attention backend")
     query, key, value = _inputs(sequence_length=sequence_length, head_dim=head_dim)
     config = SparsePiperConfig((0.5, 1.0))
     sparse_key_blocks = sequence_length // 64
@@ -462,24 +456,23 @@ def test_native_ragged_lengths_match_the_portable_reference(
 
 
 @pytest.mark.gpu
-@pytest.mark.skipif(
-    not sparse_piper_native_available(),
-    reason="requires a native sparse-attention backend",
-)
+@pytest.mark.parametrize("head_dim", [128, 256])
 @pytest.mark.parametrize("routing", ["mean", "minmax"])
-def test_operator_is_opaque_to_a_full_compile_graph(routing: str) -> None:
-    query, key, value = _inputs("cuda", sequence_length=193)
+def test_operator_is_opaque_to_a_full_compile_graph(head_dim: int, routing: str) -> None:
+    if not sparse_piper_native_available(head_dim):
+        pytest.skip("requires a native sparse-attention backend")
     config = SparsePiperConfig((0.5, 1.0), routing=routing)
 
     def run(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor) -> torch.Tensor:
         return sparse_piper_attention(query, key, value, config, sparse_key_blocks=3)
 
-    compiled = torch.compile(run, fullgraph=True)
+    compiled = torch.compile(run, fullgraph=True, dynamic=True)
     with torch.no_grad():
-        expected = run(query, key, value)
-        actual = compiled(query, key, value)
-
-    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+        for sequence_length in (193, 256):
+            query, key, value = _inputs("cuda", sequence_length=sequence_length, head_dim=head_dim)
+            expected = run(query, key, value)
+            actual = compiled(query, key, value)
+            torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
 @pytest.mark.gpu
@@ -611,13 +604,11 @@ def test_automatic_cuda_graphs_do_not_replay_an_earlier_ratio_profile(forced: bo
 
 
 @pytest.mark.gpu
-@pytest.mark.skipif(
-    not sparse_piper_native_available(),
-    reason="requires a native sparse-attention backend",
-)
-@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
 @pytest.mark.parametrize("constant_value", [2.0**100, -(2.0**100)])
 def test_native_restores_large_constant_value(head_dim: int, constant_value: float) -> None:
+    if not sparse_piper_native_available(head_dim):
+        pytest.skip("requires a native sparse-attention backend")
     query = torch.zeros((1, 128, 1, head_dim), dtype=torch.bfloat16, device="cuda")
     key = torch.zeros_like(query)
     value = torch.full_like(query, constant_value)

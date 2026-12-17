@@ -11,8 +11,8 @@ import torch
 
 from piper_kernels._triton.amd_compiler_workarounds import LDS_ONLY_FENCE_ATTRS
 from piper_kernels._triton.runtime import device_context
-from piper_kernels.attention._kernels.sparse_piper.layout import TILE_ROWS, ValueFormat
 from piper_kernels.attention._sparse_piper.contracts import MEAN_ROUTING as _MEAN_ROUTING
+from piper_kernels.attention._sparse_piper.contracts import TILE_ROWS
 
 from ..._amd import _gluon_host as gluon_host
 from ..contracts import (
@@ -76,10 +76,13 @@ def build_key_kernel_options(
     use_occupancy_hint = head_dim == 64 or (
         rotary_dim < 128 and (not mask_rows or mask_block_lengths or mean_pool_summary)
     )
-    return build_kernel_options(
-        waves_per_eu=waves_per_eu if use_occupancy_hint else None,
-        lds_only_fences=lds_only_fences,
-    )
+    return {
+        **build_kernel_options(
+            waves_per_eu=waves_per_eu if use_occupancy_hint else None,
+            lds_only_fences=lds_only_fences,
+        ),
+        "enable_fp_fusion": False,
+    }
 
 
 def check_operands_aligned(
@@ -104,7 +107,7 @@ def launch_query(
     operands: SparseQueryOperands,
     launch: AmdProjectionLaunch,
 ) -> None:
-    """Fill Q32 INT8 queries, scales, and Q64 summaries via RDNA4 Gluon."""
+    """Fill per-token INT8 queries, scales, and Q64 summaries via RDNA4 Gluon."""
     query, query_scale, query_summary = operands.out
     batch, heads, storage_sequence_length, head_dim = query.shape
     if batch == 0 or operands.chunk_rows == 0:
@@ -223,9 +226,7 @@ def launch_value(
     operands: SparseValueOperands,
     launch: AmdProjectionLaunch,
 ) -> None:
-    """Fill K64 tile-centered INT8 values, multipliers, and BF16 tile means via RDNA4 Gluon."""
-    if operands.value_format is not ValueFormat.AMD_WMMA:
-        raise ValueError("AMD Gluon V projection requires AMD_WMMA storage")
+    """Fill 5-D tile-packed INT8 values, per-token multipliers, and BF16 means via RDNA4 Gluon."""
     value, value_scale_multiplier, value_mean = operands.out
     batch, heads, storage_tiles, head_dim = value_mean.shape
     sequence_length = operands.input_qdata.shape[1]

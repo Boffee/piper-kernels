@@ -7,8 +7,6 @@ from dataclasses import dataclass
 
 import torch
 
-from piper_kernels.attention._kernels.sparse_piper.layout import TILE_ROWS as _BLOCK_ROWS
-
 from . import dispatch
 from ._budget import (
     _RATIO_SCALE,
@@ -24,6 +22,7 @@ from .contracts import (
     routing_mode_from_name,
     validate_routing_mode,
 )
+from .contracts import TILE_ROWS as _BLOCK_ROWS
 from .validation import (
     validate_attention_inputs,
     validate_coarse_residual_inputs,

@@ -80,7 +80,7 @@ def test_single_load_radix_route_selection_compiles_for_supported_targets(
     )
 
 
-def _compile_minmax_scores(
+def _compile_minmax_scores(  # noqa: PLR0913
     target: GPUTarget,
     *,
     block_m: int,
@@ -89,12 +89,14 @@ def _compile_minmax_scores(
     has_score_scale: bool,
     specialization: str,
     query_heads_per_kv_head: int,
+    head_dim: int = 128,
     lds_only_fences: bool = False,
     max_vgpr_spills: int | None = 0,
     max_private_scratch_bytes: int | None = 0,
 ):
     constants = {
         "query_heads_per_kv_head": query_heads_per_kv_head,
+        "head_dim": head_dim,
         "block_m": block_m,
         "block_n": block_n,
         "block_k": block_k,
@@ -189,7 +191,7 @@ def test_sm120_minmax_scoring_stays_fp32_without_spills(
 
 
 @REQUIRES_LINUX_HIP
-@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
 @pytest.mark.parametrize(
     ("query_summary", "mean_pool_summary"),
     [(True, False), (False, False), (True, True), (False, True)],
@@ -223,7 +225,7 @@ def test_block_summary_compiles_for_rdna4(head_dim, query_summary, mean_pool_sum
 
 
 @gluon.jit
-def _tile_offset_kernel(  # noqa: PLR0913, PLR0917
+def _tile_offset_kernel(
     routes,
     output,
     routed_count,
@@ -233,8 +235,6 @@ def _tile_offset_kernel(  # noqa: PLR0913, PLR0917
     count,
     use_routes,
     distributed: gl.constexpr,
-    skip_dense_routing: gl.constexpr,
-    tile_stride: gl.constexpr,
 ):
     if distributed:
         position = gl.arange(0, 16, layout=gl.BlockedLayout([1], [32], [4], [0]))
@@ -248,27 +248,17 @@ def _tile_offset_kernel(  # noqa: PLR0913, PLR0917
         sparse_blocks,
         route_stride,
         use_routes,
-        skip_dense_routing,
-        tile_stride,
     )
     gl.store(output + position, tile, position < count)
 
 
 @pytest.mark.parametrize("distributed", [False, True])
-@pytest.mark.parametrize("skip_dense_routing", [False, True])
-@pytest.mark.parametrize("tile_stride", [1, 64])
 @pytest.mark.parametrize(
     "target",
     [cuda_target(120), pytest.param(hip_target("gfx1201"), marks=REQUIRES_LINUX_HIP)],
 )
-def test_tile_offset_compiles_for_both_backends(
-    target, distributed, skip_dense_routing, tile_stride
-):
-    constants = {
-        "distributed": distributed,
-        "skip_dense_routing": skip_dense_routing,
-        "tile_stride": tile_stride,
-    }
+def test_tile_offset_compiles_for_both_backends(target, distributed):
+    constants = {"distributed": distributed}
     signature = {name: "i32" for name in _tile_offset_kernel.arg_names if name not in constants}
     signature.update(routes="*u16", output="*i32", use_routes="i1")
     compiled = triton.compile(
@@ -276,44 +266,36 @@ def test_tile_offset_compiles_for_both_backends(
         target=target,
         options={"num_warps": 4},
     )
-    assert ("tt.load" not in compiled.asm["ttgir"]) is skip_dense_routing
+    assert "tt.load" in compiled.asm["ttgir"]
 
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a Triton GPU")
 @pytest.mark.parametrize("distributed", [False, True])
 @pytest.mark.parametrize("route_stride", [1, 3])
-@pytest.mark.parametrize("tile_stride", [1, 64])
-@pytest.mark.parametrize("mode", ["routed", "dense-query", "route-free"])
-def test_tile_offset_traverses_sparse_prefix_and_dense_suffix(
-    distributed, route_stride, mode, tile_stride
-):
-    skip_dense_routing = mode == "route-free"
+@pytest.mark.parametrize("mode", ["routed", "dense-query"])
+def test_tile_offset_traverses_sparse_prefix_and_dense_suffix(distributed, route_stride, mode):
     use_routes = mode == "routed"
     # The unused strided entries are invalid tile indices and must not be selected.
     routes = torch.full((3 * route_stride,), 65535, dtype=torch.uint16, device="cuda")
     routes[::route_stride] = torch.tensor([5, 1, 6], dtype=torch.uint16, device="cuda")
     expected = [5, 1, 6, 7, 8, 9] if use_routes else list(range(10))
-    if skip_dense_routing:
-        routes = routes[:0]  # No route allocation/load is needed in this specialization.
     output = torch.empty(len(expected), dtype=torch.int32, device="cuda")
     _tile_offset_kernel[(1 if distributed else len(expected),)](
         routes,
         output,
-        0 if skip_dense_routing else 3,
+        3,
         3 if use_routes else 7,
         7,
         route_stride,
         len(expected),
         use_routes,
         distributed,
-        skip_dense_routing,
-        tile_stride,
         num_warps=4,
     )
     torch.testing.assert_close(
         output,
-        torch.tensor(expected, dtype=torch.int32, device="cuda") * tile_stride,
+        torch.tensor(expected, dtype=torch.int32, device="cuda"),
         rtol=0,
         atol=0,
     )

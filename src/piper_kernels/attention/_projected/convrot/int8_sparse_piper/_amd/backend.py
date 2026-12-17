@@ -5,11 +5,6 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Literal
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.attention._kernels.sparse_piper.layout import (
-    TILE_ROWS,
-    ValueFormat,
-    padded_sequence_length,
-)
 
 from ..._amd import _isa as amd_isa
 from .._launch import launch_triton_key, launch_triton_query, launch_triton_value
@@ -80,9 +75,7 @@ class AmdSparseProjectionBackend:
         arch: AmdArchTuning,
         inputs: SparseProjectionInputs,
     ) -> SparseProjectionPlan:
-        gluon_eligible = (
-            inputs.operation != "value" or inputs.value_format is ValueFormat.AMD_WMMA
-        ) and amd_isa.supports_gluon(
+        gluon_eligible = amd_isa.supports_gluon(
             inputs.operation,
             head_dim=inputs.head_dim,
             input_features=inputs.input_features,
@@ -127,12 +120,12 @@ class AmdSparseProjectionBackend:
         head_dim: int,
         rotary_dim: int = 0,
         storage_sequence_length: int | None = None,
-        value_format: ValueFormat = ValueFormat.AMD_WMMA,
         target: AcceleratorTarget | None = None,
     ) -> SparseProjectionPlan:
         arch = self._arch_for_device(input_qdata.device, target=target)
         resolved_storage = (
-            padded_sequence_length(input_qdata.shape[1])
+            ((input_qdata.shape[1] + amd_isa.TILE_ROWS - 1) // amd_isa.TILE_ROWS)
+            * amd_isa.TILE_ROWS
             if storage_sequence_length is None
             else storage_sequence_length
         )
@@ -154,7 +147,6 @@ class AmdSparseProjectionBackend:
                 rotary_dim=rotary_dim,
                 head_dim=head_dim,
             ),
-            value_format=value_format,
         )
         return self._plan_for_arch(arch, inputs)
 
@@ -166,7 +158,6 @@ class AmdSparseProjectionBackend:
         operation: Literal["key", "value"],
         head_dim: int,
         rotary_dim: int = 0,
-        value_format: ValueFormat = ValueFormat.TRANSPOSED,
         target: AcceleratorTarget | None = None,
     ) -> int:
         """Return RDNA4's row block height for partial K/V launches."""
@@ -176,7 +167,6 @@ class AmdSparseProjectionBackend:
             operation=operation,
             head_dim=head_dim,
             rotary_dim=rotary_dim,
-            value_format=value_format,
             target=target,
         ).block_m
 
@@ -249,14 +239,13 @@ class AmdSparseProjectionBackend:
                 operands.weight_qdata,
                 operation="value",
                 head_dim=value_mean.shape[-1],
-                storage_sequence_length=value_mean.shape[2] * TILE_ROWS,
-                value_format=operands.value_format,
+                storage_sequence_length=value_mean.shape[2] * amd_isa.TILE_ROWS,
                 target=target,
             )
             if plan is None
             else plan
         )
-        if resolved.uses_gluon and operands.value_format is ValueFormat.AMD_WMMA:
+        if resolved.uses_gluon:
             launch_value(operands, AmdProjectionLaunch.from_plan(resolved))
             return
         launch_triton_value(operands, resolved)

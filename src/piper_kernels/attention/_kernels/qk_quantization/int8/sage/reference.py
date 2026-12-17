@@ -1,15 +1,12 @@
-"""Portable reference for Sage-style INT8 Q/K quantization."""
+"""Portable reference for Sage-style per-token INT8 Q/K quantization."""
 
-from typing import Literal
+from __future__ import annotations
 
 import torch
 
 from ._rotation import rotate_signed_hadamard_heads
 
-QUERY_BLOCK = 32
-KEY_BLOCK = 64
 SCALE_EPSILON = 1e-7
-type QKQuantizationGranularity = Literal["per_token", "per_warp"]
 
 
 def _pad_sequence(value: torch.Tensor, multiple: int) -> tuple[torch.Tensor, int]:
@@ -20,25 +17,6 @@ def _pad_sequence(value: torch.Tensor, multiple: int) -> tuple[torch.Tensor, int
     padded = value.new_zeros((*value.shape[:2], padded_length, value.shape[3]))
     padded[:, :, :length] = value
     return padded, length
-
-
-def quantize_per_group(
-    value: torch.Tensor,
-    group_size: int,
-    quantization_range: int,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Quantize consecutive rows with one scale per group."""
-    padded, length = _pad_sequence(value, group_size)
-    batch, heads, _, width = padded.shape
-    grouped = padded.float().reshape(batch, heads, -1, group_size, width)
-    scale = grouped.abs().amax(dim=(3, 4)) / quantization_range + SCALE_EPSILON
-    quantized = (
-        (grouped / scale[..., None, None])
-        .round()
-        .clamp(-quantization_range, quantization_range)
-        .to(torch.int8)
-    )
-    return quantized.reshape_as(padded)[:, :, :length], scale
 
 
 def quantize_per_token(
@@ -57,68 +35,36 @@ def quantize_per_token(
     return quantized, scale
 
 
-def _quantize_rotated_query_key(
-    query_rotated: torch.Tensor,
-    key_rotated: torch.Tensor,
-    *,
-    granularity: QKQuantizationGranularity,
-    query_length: int,
-    key_length: int,
-    quantization_range: int,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    if granularity == "per_token":
-        query_int8, query_scale = quantize_per_token(query_rotated, quantization_range)
-        key_int8, key_scale = quantize_per_token(key_rotated, quantization_range)
-    elif granularity == "per_warp":
-        query_int8, query_scale = quantize_per_group(
-            query_rotated,
-            QUERY_BLOCK,
-            quantization_range,
-        )
-        key_int8, key_scale = quantize_per_group(
-            key_rotated,
-            KEY_BLOCK,
-            quantization_range,
-        )
-        query_scale = query_scale.repeat_interleave(QUERY_BLOCK, dim=2)[:, :, :query_length]
-        key_scale = key_scale.repeat_interleave(KEY_BLOCK, dim=2)[:, :, :key_length]
-    else:
-        raise ValueError(f"unknown Q/K quantization granularity: {granularity}")
-    return query_int8, key_int8, query_scale, key_scale
-
-
 def quantize_centered_query_key(
     query: torch.Tensor,
     key_centered: torch.Tensor,
     *,
-    granularity: QKQuantizationGranularity,
     quantization_range: int = 127,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Rotate and quantize Q and already-centered K without global mean subtraction."""
-    return _quantize_rotated_query_key(
+    """Rotate and per-token quantize Q and already-centered K without global mean subtraction."""
+    query_int8, query_scale = quantize_per_token(
         rotate_signed_hadamard_heads(query.float()),
-        rotate_signed_hadamard_heads(key_centered.float()),
-        granularity=granularity,
-        query_length=query.shape[2],
-        key_length=key_centered.shape[2],
-        quantization_range=quantization_range,
+        quantization_range,
     )
+    key_int8, key_scale = quantize_per_token(
+        rotate_signed_hadamard_heads(key_centered.float()),
+        quantization_range,
+    )
+    return query_int8, key_int8, query_scale, key_scale
 
 
 def quantize_query_key(
     query: torch.Tensor,
     key: torch.Tensor,
     *,
-    granularity: QKQuantizationGranularity,
     quantization_range: int = 127,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Center and smooth K, then quantize signed-Hadamard Q/K."""
+    """Center and smooth K, then per-token quantize signed-Hadamard Q/K."""
     key_float = key.float()
     key_centered = key_float - key_float.mean(dim=2, keepdim=True)
     return quantize_centered_query_key(
         query,
         key_centered,
-        granularity=granularity,
         quantization_range=quantization_range,
     )
 
@@ -150,11 +96,10 @@ def quantize_tile_centered_query_key(
     key: torch.Tensor,
     *,
     tile_rows: int,
-    granularity: QKQuantizationGranularity,
     valid_key_rows: torch.Tensor | None = None,
     quantization_range: int = 127,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Tile-center and smooth K, returning Q/K INT8 codes, scales, and 2-term H(K) midpoints."""
+    """Tile-mean-center K and per-token quantize Q/K, returning 2-term rotated K centers."""
     batch, kv_heads, key_length, head_dim = key.shape
     padded_key, _ = _pad_sequence(key.float(), tile_rows)
     tile_count = padded_key.shape[2] // tile_rows
@@ -168,10 +113,10 @@ def quantize_tile_centered_query_key(
         valid_mask = valid_key_rows.reshape(1, 1, tile_count, tile_rows, 1).bool()
     valid_key_tiles = torch.where(valid_mask, key_tiles, 0.0)
     rotated_key_tiles = rotate_signed_hadamard_heads(valid_key_tiles)
-    tile_max = rotated_key_tiles.masked_fill(~valid_mask, -torch.inf).amax(dim=3, keepdim=True)
-    tile_min = rotated_key_tiles.masked_fill(~valid_mask, torch.inf).amin(dim=3, keepdim=True)
-    has_valid = valid_mask.any(dim=3, keepdim=True)
-    rotated_center = torch.where(has_valid, 0.5 * (tile_max + tile_min), 0.0)
+    valid_count = valid_mask.sum(dim=3, keepdim=True).clamp(min=1).float()
+    rotated_center = torch.where(valid_mask, rotated_key_tiles, 0.0).sum(dim=3, keepdim=True) / (
+        valid_count
+    )
     rotated_centered = torch.where(valid_mask, rotated_key_tiles - rotated_center, 0.0).reshape_as(
         padded_key
     )[:, :, :key_length]
@@ -180,12 +125,19 @@ def quantize_tile_centered_query_key(
         quantization_range=quantization_range,
     )
 
-    query_int8, key_int8, query_scale, key_scale = _quantize_rotated_query_key(
+    query_int8, query_scale = quantize_per_token(
         rotate_signed_hadamard_heads(query.float()),
-        rotated_centered,
-        granularity=granularity,
-        query_length=query.shape[2],
-        key_length=key_length,
-        quantization_range=quantization_range,
+        quantization_range,
     )
+    key_int8, key_scale = quantize_per_token(rotated_centered, quantization_range)
     return query_int8, key_int8, query_scale, key_scale, key_center, key_center_scale
+
+
+__all__ = [
+    "SCALE_EPSILON",
+    "encode_residual_int8",
+    "quantize_centered_query_key",
+    "quantize_per_token",
+    "quantize_query_key",
+    "quantize_tile_centered_query_key",
+]

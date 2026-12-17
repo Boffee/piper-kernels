@@ -1796,48 +1796,6 @@ def test_tune_stage_materializes_runners_before_precompile_capture(
     assert False in probe_capturing_states
 
 
-def test_sparse_piper_bound_cache_skips_capture_and_spills() -> None:
-    """Verify launch_prepared_attention_fixture skips caching during capture or spill probes."""
-    from scripts.autotune.sparse_piper import _harness as sp_harness  # noqa: PLC0415
-
-    bind_calls = 0
-
-    class _FakeBackend:
-        def bind_context(self, ctx: object, *, target: object) -> Any:
-            nonlocal bind_calls
-            _ = (ctx, target)
-            bind_calls += 1
-            return lambda _q, _out, **_kw: None
-
-    fake_fix: Any = SimpleNamespace(
-        context=object(),
-        query=object(),
-        output_bshd=torch.empty((1, 2, 1, 4)),
-        coarse_output=None,
-        coarse_gate=None,
-    )
-    fake_be: Any = _FakeBackend()
-    bound_cache: dict[tuple[int, int], Any] = {}
-    target = AcceleratorTarget("hip", "gfx1201")
-
-    tok = _precompile._CAPTURING.set(True)
-    try:
-        sp_harness.launch_prepared_attention_fixture(fake_fix, fake_be, target, bound_cache)
-    finally:
-        _precompile._CAPTURING.reset(tok)
-    assert bound_cache == {}
-    assert bind_calls == 1
-
-    sp_harness.launch_prepared_attention_fixture(fake_fix, fake_be, target, bound_cache=None)
-    assert bound_cache == {}
-    assert bind_calls == 2
-
-    sp_harness.launch_prepared_attention_fixture(fake_fix, fake_be, target, bound_cache)
-    sp_harness.launch_prepared_attention_fixture(fake_fix, fake_be, target, bound_cache)
-    assert len(bound_cache) == 1
-    assert bind_calls == 3
-
-
 def test_max_spill_bytes_benchmarking_context_and_provenance_status(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

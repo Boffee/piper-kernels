@@ -10,10 +10,9 @@ import torch
 
 from piper_kernels._residual import ResidualAdd
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.attention._kernels.sparse_piper.layout import TILE_ROWS, ValueFormat
 from piper_kernels.attention._sparse_piper import dispatch as attention_backend
 from piper_kernels.attention._sparse_piper._budget import _SparsePiperRatioProfile
-from piper_kernels.attention._sparse_piper.contracts import validate_routing_mode
+from piper_kernels.attention._sparse_piper.contracts import TILE_ROWS, validate_routing_mode
 from piper_kernels.attention._sparse_piper.validation import validate_output_dtype
 from piper_kernels.attention._validation import validate_attention_sinks
 from piper_kernels.ops._linear.convrot.int8 import dispatch as linear_backend
@@ -310,9 +309,8 @@ def launch_value_projection(
     *,
     head_dim: int = 128,
     bias: torch.Tensor | None = None,
-    value_format: int = int(ValueFormat.TRANSPOSED),
 ) -> ValueOutput:
-    """Validate and launch fused ConvRot INT8 V projection into sparse-Piper storage."""
+    """Validate and launch fused ConvRot INT8 V projection into sparse-Piper 5-D V storage."""
     batch, sequence_length, heads = validate_value_inputs(
         input_qdata,
         input_scale,
@@ -324,7 +322,6 @@ def launch_value_projection(
     validate_optional_block_lengths(
         block_lengths, sequence_length, input_qdata.device, "V projection"
     )
-    storage_format = ValueFormat(value_format)
     backend = require_projection_backend(input_qdata, head_dim=head_dim)
     out = allocate_value_storage(
         input_qdata,
@@ -332,7 +329,6 @@ def launch_value_projection(
         heads,
         sequence_length,
         head_dim,
-        storage_format,
     )
     backend.project_value(
         SparseValueOperands(
@@ -341,7 +337,6 @@ def launch_value_projection(
             weight_qdata=weight_qdata,
             weight_scale=weight_scale,
             block_lengths=block_lengths,
-            value_format=storage_format,
             out=out,
             bias=bias,
         )

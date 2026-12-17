@@ -2,7 +2,7 @@
 
 Numerical boundaries:
 - Dense Q, K, and V all use one FP32 scale per token across both NVIDIA SM8x/SM12x
-  and AMD RDNA4, while sparse Piper keeps its own per-K64-tile V / Q32-K64 Q/K
+  and AMD RDNA4, while sparse Piper uses K64-centered per-token Q/K/V quantization
   scales. Dense V is stored explicitly as 5-D tile-packed
   ``[batch, kv_heads, storage // 64, head_dim, 64]`` INT8 (plain ``[D, 64]`` per
   tile on NVIDIA; WMMA bit3<->bit4 swizzled on AMD RDNA4).

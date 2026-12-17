@@ -48,6 +48,42 @@ def tid_i32(anchor):
 
 
 @gluon.jit
+def cp_async_cg_16(smem_addr, gmem_ptr):
+    """Issue a 16-byte L2-cached asynchronous global->shared copy (``cp.async.cg``)."""
+    gl.inline_asm(
+        "cp.async.cg.shared.global [$0], [$1], 16;",
+        ("r", "l"),
+        [smem_addr, gmem_ptr],
+        (),
+        is_pure=False,
+    )
+
+
+@gluon.jit
+def cp_async_cg_16_if(smem_addr, gmem_ptr, pred):
+    """Issue a predicated 16-byte L2-cached asynchronous global->shared copy."""
+    gl.inline_asm(
+        "{ .reg .pred p; setp.ne.b32 p, $2, 0; @p cp.async.cg.shared.global [$0], [$1], 16; }",
+        ("r", "l", "r"),
+        [smem_addr, gmem_ptr, pred.to(gl.int32)],
+        (),
+        is_pure=False,
+    )
+
+
+@gluon.jit
+def cp_async_commit():
+    """Commit prior ``cp.async`` instructions into one wait group."""
+    gl.inline_asm("cp.async.commit_group;", (), [], (), is_pure=False)
+
+
+@gluon.jit
+def cp_async_wait(pending: gl.constexpr):
+    """Wait until at most ``pending`` ``cp.async`` commit groups remain in flight."""
+    gl.inline_asm(f"cp.async.wait_group {pending};", (), [], (), is_pure=False)
+
+
+@gluon.jit
 def acc4_update_inplace(a0, a1, a2, a3, pv0, pv1, pv2, pv3, old_w0, old_w1, pv_sc0, pv_sc1):
     """In-place tied FP32 accumulator rescale + INT32->FP32 FMA (prevents register cloning)."""
     return gl.inline_asm_elementwise(
@@ -77,6 +113,61 @@ def acc4_update_inplace(a0, a1, a2, a3, pv0, pv1, pv2, pv3, old_w0, old_w1, pv_s
 
 
 @gluon.jit
+def acc4_update_skipmul(a0, a1, a2, a3, pv0, pv1, pv2, pv3, old_w0, old_w1, pv_sc0, pv_sc1):
+    """Single-temp-reg skip-mul FP32 rescale + INT32->FP32 FMA (skips 4 FMULs when old_w == 1)."""
+    return gl.inline_asm_elementwise(
+        asm=(
+            "{\n\t"
+            ".reg .pred k0, k1, kp;\n\t"
+            ".reg .f32 p;\n\t"
+            "setp.eq.f32 k0, $12, 0f3f800000;\n\t"
+            "setp.eq.f32 k1, $13, 0f3f800000;\n\t"
+            "and.pred kp, k0, k1;\n\t"
+            "@kp bra L_DONE;\n\t"
+            "mul.rn.f32 $0, $4, $12;\n\t"
+            "mul.rn.f32 $1, $5, $12;\n\t"
+            "mul.rn.f32 $2, $6, $13;\n\t"
+            "mul.rn.f32 $3, $7, $13;\n\t"
+            "L_DONE:\n\t"
+            "cvt.rn.f32.s32 p, $8;\n\t"
+            "fma.rn.f32 $0, p, $14, $0;\n\t"
+            "cvt.rn.f32.s32 p, $9;\n\t"
+            "fma.rn.f32 $1, p, $14, $1;\n\t"
+            "cvt.rn.f32.s32 p, $10;\n\t"
+            "fma.rn.f32 $2, p, $15, $2;\n\t"
+            "cvt.rn.f32.s32 p, $11;\n\t"
+            "fma.rn.f32 $3, p, $15, $3;\n\t"
+            "}"
+        ),
+        constraints="=f,=f,=f,=f,0,1,2,3,r,r,r,r,f,f,f,f",
+        args=[a0, a1, a2, a3, pv0, pv1, pv2, pv3, old_w0, old_w1, pv_sc0, pv_sc1],
+        dtype=(gl.float32, gl.float32, gl.float32, gl.float32),
+        is_pure=True,
+        pack=1,
+    )
+
+
+@gluon.jit
+def acc4_fma_inplace(a0, a1, a2, a3, vm_e, vm_o, w0, w1):
+    """In-place tied FP32 FMA ``a += w * vm`` for 4 accumulator lanes (prevents reg cloning)."""
+    return gl.inline_asm_elementwise(
+        asm=(
+            "{\n\t"
+            "fma.rn.f32 $0, $10, $8, $4;\n\t"
+            "fma.rn.f32 $1, $10, $9, $5;\n\t"
+            "fma.rn.f32 $2, $11, $8, $6;\n\t"
+            "fma.rn.f32 $3, $11, $9, $7;\n\t"
+            "}"
+        ),
+        constraints="=f,=f,=f,=f,0,1,2,3,f,f,f,f",
+        args=[a0, a1, a2, a3, vm_e, vm_o, w0, w1],
+        dtype=(gl.float32, gl.float32, gl.float32, gl.float32),
+        is_pure=True,
+        pack=1,
+    )
+
+
+@gluon.jit
 def shfl_bfly_f32(val, mask_imm: gl.constexpr):
     """Warp butterfly float32 shuffle across ``mask_imm``."""
     return gl.inline_asm_elementwise(
@@ -98,11 +189,46 @@ def quad_max_f32(v):
 
 
 @gluon.jit
+def quad_max_propagate_nan_f32(v):
+    """Reduce max across ``tid4 = 0..3`` while propagating NaN deterministically."""
+    peer1 = shfl_bfly_f32(v, 1)
+    v = gl.where((v != v) | (peer1 != peer1), float("nan"), gl.maximum(v, peer1))  # noqa: PLR0124
+    peer2 = shfl_bfly_f32(v, 2)
+    return gl.where((v != v) | (peer2 != peer2), float("nan"), gl.maximum(v, peer2))  # noqa: PLR0124
+
+
+@gluon.jit
 def quad_sum_f32(v):
     """Reduce sum across the 4 lanes ``tid4 = 0..3`` sharing one query row."""
     v = v + shfl_bfly_f32(v, 1)
     v = v + shfl_bfly_f32(v, 2)
     return v
+
+
+@gluon.jit
+def lds_f32(addr, offset: gl.constexpr = 0):
+    """Load one scalar FP32 value from shared memory."""
+    return gl.inline_asm_elementwise(
+        f"ld.shared.f32 $0, [$1+{offset}];",
+        "=f,r",
+        [addr],
+        dtype=gl.float32,
+        is_pure=False,
+        pack=1,
+    )
+
+
+@gluon.jit
+def lds_i32(addr, offset: gl.constexpr = 0):
+    """Load one scalar INT32 value from shared memory."""
+    return gl.inline_asm_elementwise(
+        f"ld.shared.s32 $0, [$1+{offset}];",
+        "=r,r",
+        [addr],
+        dtype=gl.int32,
+        is_pure=False,
+        pack=1,
+    )
 
 
 @gluon.jit
@@ -122,6 +248,19 @@ def ldmatrix_x4_shared(addr, offset: gl.constexpr = 0):
     """Load four 8x16-byte SMEM matrices into four ``u32`` MMA operand fragments."""
     return gl.inline_asm_elementwise(
         f"ldmatrix.sync.aligned.m8n8.x4.shared.b16 {{$0, $1, $2, $3}}, [$4+{offset}];",
+        "=r,=r,=r,=r,r",
+        [addr],
+        dtype=(gl.uint32, gl.uint32, gl.uint32, gl.uint32),
+        is_pure=False,
+        pack=1,
+    )
+
+
+@gluon.jit
+def ldmatrix_x4_trans_shared(addr, offset: gl.constexpr = 0):
+    """Load four transposed 8x8 b16 SMEM matrices into four ``u32`` MMA B-operand fragments."""
+    return gl.inline_asm_elementwise(
+        f"ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {{$0, $1, $2, $3}}, [$4+{offset}];",
         "=r,=r,=r,=r,r",
         [addr],
         dtype=(gl.uint32, gl.uint32, gl.uint32, gl.uint32),
@@ -154,6 +293,42 @@ def sts_u32_if(addr, val, pred):
 
 
 @gluon.jit
+def sts_i32_if(addr, val, pred, offset: gl.constexpr = 0):
+    """Predicated 32-bit signed integer shared-memory store."""
+    gl.inline_asm(
+        f"{{ .reg .pred p; setp.ne.b32 p, $2, 0; @p st.shared.s32 [$0+{offset}], $1; }}",
+        ("r", "r", "r"),
+        [addr, val.to(gl.int32), pred.to(gl.int32)],
+        (),
+        is_pure=False,
+    )
+
+
+@gluon.jit
+def sts_f32(addr, val, offset: gl.constexpr = 0):
+    """Unconditional 32-bit float shared-memory store."""
+    gl.inline_asm(
+        f"st.shared.f32 [$0+{offset}], $1;",
+        ("r", "f"),
+        [addr, val],
+        (),
+        is_pure=False,
+    )
+
+
+@gluon.jit
+def sts_f32_if(addr, val, pred, offset: gl.constexpr = 0):
+    """Predicated 32-bit float shared-memory store."""
+    gl.inline_asm(
+        f"{{ .reg .pred p; setp.ne.b32 p, $2, 0; @p st.shared.f32 [$0+{offset}], $1; }}",
+        ("r", "f", "r"),
+        [addr, val, pred.to(gl.int32)],
+        (),
+        is_pure=False,
+    )
+
+
+@gluon.jit
 def ldg_ca_u32(ptr, offset: gl.constexpr = 0):
     """Cache-all (L1+L2) 32-bit global load with constant byte displacement."""
     return gl.inline_asm_elementwise(
@@ -163,6 +338,89 @@ def ldg_ca_u32(ptr, offset: gl.constexpr = 0):
         dtype=gl.uint32,
         is_pure=True,
         pack=1,
+    )
+
+
+@gluon.jit
+def ldg_ca_f32_if(ptr, pred):
+    """Predicated cache-all (L1+L2) 32-bit float global load (returns 0.0 when false)."""
+    return gl.inline_asm_elementwise(
+        asm=(
+            "{ .reg .pred p; setp.ne.b32 p, $2, 0; mov.f32 $0, 0f00000000; "
+            "@p ld.global.ca.f32 $0, [$1]; }"
+        ),
+        constraints="=f,l,r",
+        args=[ptr, pred.to(gl.int32)],
+        dtype=gl.float32,
+        is_pure=False,
+        pack=1,
+    )
+
+
+@gluon.jit
+def swizzle_p_u8x4_linear(x, sel, quad_src):
+    """Repack ``m16n8k32`` QK byte quads into linear 4-token MMA-A order across ``tid4 = 0..3``."""
+    return gl.inline_asm_elementwise(
+        asm=(
+            "{\n\t"
+            ".reg .b32 t, y;\n\t"
+            "shfl.sync.bfly.b32 t, $1, 1, 31, 0xffffffff;\n\t"
+            "prmt.b32 y, $1, t, $2;\n\t"
+            "shfl.sync.idx.b32 $0, y, $3, 0x1c03, 0xffffffff;\n\t"
+            "}"
+        ),
+        constraints="=&r,r,r,r",
+        args=[x.to(gl.uint32), sel.to(gl.uint32), quad_src.to(gl.int32)],
+        dtype=gl.uint32,
+        is_pure=True,
+        pack=1,
+    )
+
+
+@gluon.jit
+def pack_2f32(v0, v1, is_bf16: gl.constexpr):
+    """Convert two FP32 values to one packed ``bf16x2`` or ``f16x2`` ``u32``."""
+    op: gl.constexpr = "bf16x2" if is_bf16 else "f16x2"
+    return gl.inline_asm_elementwise(
+        asm=f"cvt.rn.{op}.f32 $0, $2, $1;",
+        constraints="=r,f,f",
+        args=[v0, v1],
+        dtype=gl.uint32,
+        is_pure=True,
+        pack=1,
+    )
+
+
+@gluon.jit
+def stg_if(ptr, val, pred, is_f32: gl.constexpr):
+    """Predicated 32-bit global store (``f32`` for LSE or packed ``b32`` for output pairs)."""
+    if is_f32:
+        gl.inline_asm(
+            "{ .reg .pred p; setp.ne.b32 p, $2, 0; @p st.global.f32 [$0], $1; }",
+            ("l", "f", "r"),
+            [ptr, val, pred.to(gl.int32)],
+            (),
+            is_pure=False,
+        )
+    else:
+        gl.inline_asm(
+            "{ .reg .pred p; setp.ne.b32 p, $2, 0; @p st.global.b32 [$0], $1; }",
+            ("l", "r", "r"),
+            [ptr, val.to(gl.uint32), pred.to(gl.int32)],
+            (),
+            is_pure=False,
+        )
+
+
+@gluon.jit
+def stg_v2_f32_if(ptr, v0, v1, pred):
+    """Predicated 64-bit aligned vector FP32 global store."""
+    gl.inline_asm(
+        "{ .reg .pred p; setp.ne.b32 p, $3, 0; @p st.global.v2.f32 [$0], {$1, $2}; }",
+        ("l", "f", "f", "r"),
+        [ptr, v0, v1, pred.to(gl.int32)],
+        (),
+        is_pure=False,
     )
 
 
@@ -194,6 +452,22 @@ def mma_m16n8k32_u8s8(a0, a1, a2, a3, b0, b1, c0, c1, c2, c3):
 
 
 @gluon.jit
+def mma_m16n8k16_bf16(a0, a1, a2, a3, b0, b1, c0, c1, c2, c3):
+    """In-place tied ``mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32``."""
+    return gl.inline_asm_elementwise(
+        asm=(
+            "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+            "{$0, $1, $2, $3}, {$4, $5, $6, $7}, {$8, $9}, {$10, $11, $12, $13};"
+        ),
+        constraints="=f,=f,=f,=f,r,r,r,r,r,r,0,1,2,3",
+        args=[a0, a1, a2, a3, b0, b1, c0, c1, c2, c3],
+        dtype=(gl.float32, gl.float32, gl.float32, gl.float32),
+        is_pure=True,
+        pack=1,
+    )
+
+
+@gluon.jit
 def pack_4f32_to_u8x4_rni(v0, v1, v2, v3):
     """Round-to-nearest-even and saturate four FP32 probability values into 1 packed ``u32``."""
     return gl.inline_asm_elementwise(
@@ -218,21 +492,40 @@ def pack_4f32_to_u8x4_rni(v0, v1, v2, v3):
 
 
 __all__ = [
+    "acc4_fma_inplace",
     "acc4_update_inplace",
+    "acc4_update_skipmul",
+    "cp_async_cg_16",
+    "cp_async_cg_16_if",
+    "cp_async_commit",
+    "cp_async_wait",
     "ctaid_i32",
+    "ldg_ca_f32_if",
     "ldg_ca_u32",
     "ldmatrix_x4_shared",
+    "ldmatrix_x4_trans_shared",
+    "lds_f32",
+    "lds_i32",
     "lds_v2_f32",
+    "mma_m16n8k16_bf16",
     "mma_m16n8k32_s8s8",
     "mma_m16n8k32_u8s8",
+    "pack_2f32",
     "pack_4f32_to_u8x4_rni",
     "quad_max_f32",
+    "quad_max_propagate_nan_f32",
     "quad_sum_f32",
     "sched_barrier",
     "shared_address",
     "shfl_bfly_f32",
+    "stg_if",
+    "stg_v2_f32_if",
+    "sts_f32",
+    "sts_f32_if",
+    "sts_i32_if",
     "sts_u32",
     "sts_u32_if",
+    "swizzle_p_u8x4_linear",
     "tid_i32",
     "warp_sync",
 ]

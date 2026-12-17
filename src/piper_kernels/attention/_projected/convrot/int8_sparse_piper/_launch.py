@@ -7,8 +7,8 @@ from __future__ import annotations
 
 from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
 from piper_kernels._triton.runtime import device_context
-from piper_kernels.attention._kernels.sparse_piper.layout import TILE_ROWS
 from piper_kernels.attention._sparse_piper.contracts import MEAN_ROUTING as _MEAN_ROUTING
+from piper_kernels.attention._sparse_piper.contracts import TILE_ROWS
 
 from .contracts import (
     SparseKeyOperands,
@@ -27,7 +27,7 @@ def launch_triton_query(
     operands: SparseQueryOperands,
     plan: SparseProjectionPlan,
 ) -> None:
-    """Launch shared Triton Q32 quantization and Q64 summaries for a validated query window."""
+    """Launch shared Triton per-token Q quantization and Q64 summaries for a validated window."""
     execution_plan = plan.to_execution_plan()
     query, query_scale, query_summary = operands.out
     batch, heads, storage_sequence_length, head_dim = query.shape
@@ -151,6 +151,7 @@ def launch_triton_key(
                 bias_ptr=operands.bias,
                 num_warps=execution_plan.num_warps,
                 num_stages=execution_plan.num_stages,
+                enable_fp_fusion=False,
                 **lds_only_fence_options(execution_plan.lds_only_fences),
             )
 
@@ -203,7 +204,7 @@ def launch_triton_value(
                 head_dim=head_dim,
                 aligned_projection=aligned_projection,
                 mask_block_lengths=has_block_lengths,
-                value_format=int(operands.value_format),
+                packed_amd=plan.accel_backend == "hip",
                 block_m=execution_plan.block_m,
                 block_n=block_n,
                 block_k=execution_plan.block_k,
