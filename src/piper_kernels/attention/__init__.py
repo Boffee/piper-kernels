@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
+from ._lse_merge import merge_attention_lse
 from ._piper import (
     SparsePiperConfig,
     SparseRouting,
-    merge_attention_lse,
     piper_attention,
     sparse_piper_attention,
     sparse_piper_coarse_residual,

@@ -11,7 +11,7 @@ import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention._piper.contracts import MINMAX_ROUTING
-from piper_kernels.attention._projected.convrot.int8_sparse_piper.contracts import (
+from piper_kernels.attention._projected.convrot.int8_piper.contracts import (
     KeyOutput,
     ProjectionOperation,
     QueryOutput,
@@ -21,13 +21,13 @@ from piper_kernels.attention._projected.convrot.int8_sparse_piper.contracts impo
     SparseValueOperands,
     ValueOutput,
 )
-from piper_kernels.attention._projected.convrot.int8_sparse_piper.reference import (
+from piper_kernels.attention._projected.convrot.int8_piper.reference import (
     reconstruct_key_center,
     reference_project_key,
     reference_project_query,
     reference_project_value,
 )
-from piper_kernels.attention._projected.convrot.int8_sparse_piper.validation import (
+from piper_kernels.attention._projected.convrot.int8_piper.validation import (
     allocate_key_storage,
     allocate_query_storage,
     allocate_value_storage,
@@ -651,7 +651,7 @@ def register_projection_stage[
 
     return register_stage(
         StageDefinition[SparseProjectionShape, CfgT](
-            stage_id=f"convrot_int8_sparse_piper.{operation}",
+            stage_id=f"convrot_int8_piper.{operation}",
             backends=vendor.plugin.backends,
             description=vendor.description(operation),
             tuning=vendor.plugin.tuning,

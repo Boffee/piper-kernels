@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from .attention import sparse_piper_attention_amd_kernel
-from .preparation import sparse_piper_prepare_key_amd_kernel, sparse_piper_prepare_value_amd_kernel
+from .attention import piper_attention_amd_kernel
+from .preparation import piper_prepare_key_amd_kernel, piper_prepare_value_amd_kernel
 
 __all__ = [
-    "sparse_piper_attention_amd_kernel",
-    "sparse_piper_prepare_key_amd_kernel",
-    "sparse_piper_prepare_value_amd_kernel",
+    "piper_attention_amd_kernel",
+    "piper_prepare_key_amd_kernel",
+    "piper_prepare_value_amd_kernel",
 ]

@@ -398,7 +398,7 @@ def _store_value_half(
 
 
 @gluon.jit(do_not_specialize=fragments.DO_NOT_SPECIALIZE_QUERY)
-def int8_sparse_piper_project_query_amd_kernel(
+def int8_piper_project_query_amd_kernel(
     input_ptr,
     input_scale_ptr,
     weight_ptr,
@@ -508,7 +508,7 @@ def int8_sparse_piper_project_query_amd_kernel(
 
 
 @gluon.jit(do_not_specialize=fragments.DO_NOT_SPECIALIZE)
-def int8_sparse_piper_project_key_amd_kernel(
+def int8_piper_project_key_amd_kernel(
     input_ptr,
     input_scale_ptr,
     weight_ptr,
@@ -618,7 +618,7 @@ def int8_sparse_piper_project_key_amd_kernel(
 
 
 @gluon.jit(do_not_specialize=fragments.DO_NOT_SPECIALIZE)
-def int8_sparse_piper_project_value_amd_kernel(
+def int8_piper_project_value_amd_kernel(
     input_ptr,
     input_scale_ptr,
     weight_ptr,
@@ -701,7 +701,7 @@ def int8_sparse_piper_project_value_amd_kernel(
 
 
 __all__ = [
-    "int8_sparse_piper_project_key_amd_kernel",
-    "int8_sparse_piper_project_query_amd_kernel",
-    "int8_sparse_piper_project_value_amd_kernel",
+    "int8_piper_project_key_amd_kernel",
+    "int8_piper_project_query_amd_kernel",
+    "int8_piper_project_value_amd_kernel",
 ]

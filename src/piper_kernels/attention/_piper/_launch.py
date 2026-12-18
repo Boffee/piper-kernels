@@ -5,13 +5,10 @@
 
 from __future__ import annotations
 
-import contextlib
-from collections.abc import Callable, Sequence
-from typing import Any, Protocol
+from collections.abc import Callable
 
 import torch
 import triton
-from triton.compiler import ASTSource
 
 from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
 from piper_kernels._triton.runtime import device_context
@@ -31,21 +28,17 @@ from .contracts import (
     value_storage_shape,
 )
 from .kernels import (
-    MAX_MERGE_WAVES,
-    MERGE_STRIDE_FIELDS,
-    REDUCE_NUM_WARPS,
     SELECTOR_TILE,
     SINGLE_LOAD_BLOCK_SIZES,
-    piper_merge_two_waves_kernel,
+    piper_quantize_value_per_tile_kernel,
     sparse_piper_block_summary_kernel,
     sparse_piper_minmax_scores_kernel,
     sparse_piper_quantize_query_with_summary_kernel,
-    sparse_piper_quantize_value_per_tile_kernel,
     sparse_piper_scatter_force_block_bits_kernel,
     sparse_piper_single_load_radix_select_packed_routes_kernel,
     sparse_piper_tiled_radix_select_packed_routes_kernel,
 )
-from .validation import coalesce_4d_strides, normalize_shared_force_blocks, valid_block_rows
+from .validation import normalize_shared_force_blocks, valid_block_rows
 
 _DEFAULT_SCORE_PLAN = MinmaxScorePlan(32, 64, 16)
 _FUSED_QK_WARPS = {64: 2, 128: 4, 256: 4}
@@ -54,38 +47,6 @@ type LaunchPreparationKernels = Callable[
     [torch.Tensor, torch.Tensor, torch.Tensor, float, PreparedAttentionOperands],
     None,
 ]
-
-
-class _JitKernel(Protocol):
-    arg_names: list[str]
-
-
-def _compile_pointer_attrs(
-    arg_names: list[str],
-    signature: dict[str, str],
-) -> dict[tuple[int, ...], list[list[object]]]:
-    """Attach live pointer divisibility and 32-bit range attrs for offline Triton compile."""
-    ptr_attrs: list[list[object]] = [["tt.divisibility", 16], ["tt.pointer_range", 32]]
-    return {
-        (idx,): list(ptr_attrs)
-        for idx, name in enumerate(arg_names)
-        if isinstance(ty := signature.get(name), str) and ty.startswith("*")
-    }
-
-
-def _build_triton_source(
-    kernel: _JitKernel,
-    *,
-    constants: dict[str, object],
-    overrides: dict[str, str],
-) -> ASTSource:
-    """Construct a Triton ASTSource with i32 defaults and pointer attrs."""
-    arg_names: list[str] = list(kernel.arg_names)
-    sig: dict[str, str] = {name: "i32" for name in arg_names if name not in constants}
-    sig.update(overrides)
-    attrs: Any = _compile_pointer_attrs(arg_names, sig)
-    jit_fn: Any = kernel
-    return ASTSource(jit_fn, sig, constexprs=constants, attrs=attrs)
 
 
 def select_single_load_block_k(sparse_key_blocks: int) -> int | None:
@@ -399,7 +360,7 @@ def _launch_triton_value(
     block_lengths = operands.block_lengths
     value_grid, value_heads_inner = select_block_grid(combined_value, tile_count)
     with device_context(combined_value.device):
-        sparse_piper_quantize_value_per_tile_kernel[value_grid](
+        piper_quantize_value_per_tile_kernel[value_grid](
             combined_value,
             operands.value_mean,
             operands.value_scale_multiplier,
@@ -557,283 +518,11 @@ def prepare_sparse_piper_operands(
     return operands
 
 
-def launch_merge_attention_lse_chunk(
-    outputs: Sequence[torch.Tensor],
-    lses: Sequence[torch.Tensor],
-    out_dst: torch.Tensor,
-    lse_dst: torch.Tensor,
-    *,
-    sinks: torch.Tensor | None = None,
-    num_warps: int = REDUCE_NUM_WARPS,
-) -> None:
-    """Merge 1..8 waves (and optional sinks) into contiguous ``(out_dst, lse_dst)``."""
-    num_waves = len(outputs)
-    assert 1 <= num_waves <= MAX_MERGE_WAVES
-    head_dim = out_dst.shape[-1]
-    leading_dims = tuple(out_dst.shape[:-1])
-    total_rows = 1
-    for dim in leading_dims:
-        total_rows *= dim
-    if total_rows == 0 or head_dim == 0:
-        return
-
-    block_d = min(256, max(16, triton.next_power_of_2(head_dim)))
-    exact_d = head_dim == block_d
-    check_tensors = (*outputs, *lses) if sinks is None else (*outputs, *lses, sinks)
-    is_contiguous = all(t.is_contiguous() for t in check_tensors)
-    if is_contiguous:
-        dim1 = 1
-        dim2 = 1
-        dim3 = 1
-        stride_args: list[object] = [None] * (MAX_MERGE_WAVES * 9)
-        sink_stride_args: tuple[object, object, object, object] = (None, None, None, None)
-    else:
-        coalesced = coalesce_4d_strides(outputs, lses, leading_dims, sinks=sinks)
-        assert coalesced is not None
-        (dim1, dim2, dim3), per_wave, sink_4d = coalesced
-        stride_args = []
-        for idx in range(MAX_MERGE_WAVES):
-            if idx < num_waves:
-                stride_args.extend(per_wave[idx])
-            else:
-                stride_args.extend([None] * 9)
-        sink_stride_args = (
-            (sink_4d[0], sink_4d[1], sink_4d[2], sink_4d[3])
-            if sinks is not None
-            else (None, None, None, None)
-        )
-
-    ptr_args: list[object] = []
-    for idx in range(MAX_MERGE_WAVES):
-        if idx < num_waves:
-            ptr_args.extend((outputs[idx], lses[idx]))
-        else:
-            ptr_args.extend((None, None))
-
-    with device_context(out_dst.device):
-        piper_merge_two_waves_kernel[(total_rows,)](
-            out_dst,
-            lse_dst,
-            *ptr_args,
-            dim1,
-            dim2,
-            dim3,
-            head_dim,
-            *stride_args,
-            block_d=block_d,
-            exact_d=exact_d,
-            num_waves=num_waves,
-            is_contiguous=is_contiguous,
-            sinks_ptr=sinks,
-            ss0=sink_stride_args[0],
-            ss1=sink_stride_args[1],
-            ss2=sink_stride_args[2],
-            ss3=sink_stride_args[3],
-            has_sink=sinks is not None,
-            num_warps=num_warps,
-        )
-
-
-def launch_triton_lse_merge(
-    outputs: Sequence[torch.Tensor],
-    lses: Sequence[torch.Tensor],
-    sinks_expanded: torch.Tensor | None,
-    *,
-    ref_shape: tuple[int, ...],
-    ref_lse_shape: tuple[int, ...],
-    ref_dtype: torch.dtype,
-    ref_device: torch.device,
-    num_warps: int = REDUCE_NUM_WARPS,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Run one or more fused 1..8-wave LSE merge kernel launches into fresh outputs."""
-    total_rows = 1
-    for dim in ref_lse_shape:
-        total_rows *= dim
-    merged_out = torch.empty(ref_shape, device=ref_device, dtype=ref_dtype)
-    merged_lse = torch.empty(ref_lse_shape, device=ref_device, dtype=torch.float32)
-    if total_rows == 0:
-        return merged_out, merged_lse
-    if len(outputs) <= MAX_MERGE_WAVES:
-        launch_merge_attention_lse_chunk(
-            outputs,
-            lses,
-            merged_out,
-            merged_lse,
-            sinks=sinks_expanded,
-            num_warps=num_warps,
-        )
-        return merged_out, merged_lse
-    remaining_out = list(outputs)
-    remaining_lse = list(lses)
-    while len(remaining_out) > MAX_MERGE_WAVES:
-        acc_out = torch.empty(ref_shape, device=ref_device, dtype=torch.float32)
-        acc_lse = torch.empty(ref_lse_shape, device=ref_device, dtype=torch.float32)
-        launch_merge_attention_lse_chunk(
-            remaining_out[:7],
-            remaining_lse[:7],
-            acc_out,
-            acc_lse,
-            num_warps=num_warps,
-        )
-        remaining_out = [acc_out, *remaining_out[7:]]
-        remaining_lse = [acc_lse, *remaining_lse[7:]]
-    launch_merge_attention_lse_chunk(
-        remaining_out,
-        remaining_lse,
-        merged_out,
-        merged_lse,
-        sinks=sinks_expanded,
-        num_warps=num_warps,
-    )
-    return merged_out, merged_lse
-
-
-def pytorch_merge_attention_lse(
-    outputs: Sequence[torch.Tensor],
-    lses: Sequence[torch.Tensor],
-    *,
-    sinks: torch.Tensor | None,
-    ref_shape: tuple[int, ...],
-    ref_dtype: torch.dtype,
-    ref_device: torch.device,
-    acc_dtype: torch.dtype,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Differentiable PyTorch implementation for multi-wave attention LSE merging."""
-    ref_lse_shape = ref_shape[:-1]
-    autocast_ctx = (
-        torch.amp.autocast(device_type=ref_device.type, enabled=False)
-        if torch.amp.is_autocast_available(ref_device.type)
-        else contextlib.nullcontext()
-    )
-    with autocast_ctx:
-        num_waves = len(outputs)
-        out_stack = torch.stack([out.to(acc_dtype) for out in outputs], dim=0)
-        lse_stack = torch.stack([lse.to(acc_dtype) for lse in lses], dim=0)
-        lse_all = (
-            lse_stack
-            if sinks is None
-            else torch.cat((lse_stack, sinks.to(acc_dtype).expand(ref_lse_shape).unsqueeze(0)), 0)
-        )
-        all_nan = torch.isnan(lse_all) | torch.isposinf(lse_all)
-        valid = (lse_all != -float("inf")) & (~all_nan)
-        has_nan = all_nan.any(dim=0)
-        has_any = valid.any(dim=0)
-        active = has_any & (~has_nan)
-        max_lse = torch.where(valid, lse_all, -float("inf")).amax(dim=0)
-        safe_max = torch.where(active, max_lse, 0.0)
-        weights = torch.where(
-            valid,
-            torch.exp(torch.where(valid, lse_all - safe_max.unsqueeze(0), 0.0)),
-            0.0,
-        )
-        safe_denom = torch.where(active, weights.sum(dim=0), 1.0)
-        wave_weights = torch.where(active.unsqueeze(0), weights[:num_waves] / safe_denom, 0.0)
-        safe_out = torch.where(valid[:num_waves].unsqueeze(-1), out_stack, 0.0)
-        merged_out = torch.where(
-            has_nan.unsqueeze(-1),
-            float("nan"),
-            torch.where(
-                valid[:num_waves].any(dim=0).unsqueeze(-1),
-                (wave_weights.unsqueeze(-1) * safe_out).sum(dim=0),
-                0.0,
-            ),
-        )
-        merged_lse = torch.where(
-            has_nan,
-            float("nan"),
-            torch.where(has_any, safe_max + torch.log(safe_denom), -float("inf")),
-        )
-        return merged_out.to(ref_dtype), merged_lse
-
-
-def compile_merge_attention_lse(  # noqa: PLR0912 - static signature specializations
-    target: object,
-    *,
-    dtype: torch.dtype = torch.bfloat16,
-    head_dim: int = 128,
-    num_waves: int = 2,
-    is_contiguous: bool = True,
-    has_sink: bool = False,
-    num_warps: int = REDUCE_NUM_WARPS,
-    compile_fn: Callable[[object, object, dict[str, object]], object] | None = None,
-) -> object:
-    """Offline-compile the unified 1..8-wave LSE merge kernel for ``target``."""
-    if not 1 <= num_waves <= MAX_MERGE_WAVES:
-        raise ValueError(f"num_waves must be in 1..{MAX_MERGE_WAVES}, got {num_waves}")
-    if head_dim < 1:
-        raise ValueError(f"head_dim must be positive, got {head_dim}")
-    triton_dtype = (
-        "bf16" if dtype is torch.bfloat16 else ("fp16" if dtype is torch.float16 else "fp32")
-    )
-    compiler = triton.compile if compile_fn is None else compile_fn
-    block_d = min(256, max(16, triton.next_power_of_2(head_dim)))
-    exact_d = head_dim == block_d
-    constants: dict[str, object] = {
-        "block_d": block_d,
-        "exact_d": exact_d,
-        "num_waves": num_waves,
-        "is_contiguous": is_contiguous,
-        "has_sink": has_sink,
-    }
-    overrides: dict[str, str] = {
-        "out_dst_ptr": f"*{triton_dtype}",
-        "lse_dst_ptr": "*fp32",
-        "dim1": "i64",
-        "dim2": "i64",
-        "dim3": "i64",
-        "head_dim": "i64",
-    }
-    for wave_idx in range(MAX_MERGE_WAVES):
-        if wave_idx < num_waves:
-            overrides[f"out_{wave_idx}_ptr"] = f"*{triton_dtype}"
-            overrides[f"lse_{wave_idx}_ptr"] = "*fp32"
-        else:
-            constants[f"out_{wave_idx}_ptr"] = None
-            constants[f"lse_{wave_idx}_ptr"] = None
-            overrides[f"out_{wave_idx}_ptr"] = "constexpr"
-            overrides[f"lse_{wave_idx}_ptr"] = "constexpr"
-    if has_sink:
-        overrides["sinks_ptr"] = "*fp32"
-    else:
-        constants["sinks_ptr"] = None
-        overrides["sinks_ptr"] = "constexpr"
-    if is_contiguous:
-        for field in (*MERGE_STRIDE_FIELDS, "ss0", "ss1", "ss2", "ss3"):
-            constants[field] = None
-            overrides[field] = "constexpr"
-    else:
-        for wave_idx in range(MAX_MERGE_WAVES):
-            wave_fields = MERGE_STRIDE_FIELDS[wave_idx * 9 : (wave_idx + 1) * 9]
-            if wave_idx < num_waves:
-                for field in wave_fields:
-                    overrides[field] = "i64"
-            else:
-                for field in wave_fields:
-                    constants[field] = None
-                    overrides[field] = "constexpr"
-        for field in ("ss0", "ss1", "ss2", "ss3"):
-            if has_sink:
-                overrides[field] = "i64"
-            else:
-                constants[field] = None
-                overrides[field] = "constexpr"
-    merge_source = _build_triton_source(
-        piper_merge_two_waves_kernel,
-        constants=constants,
-        overrides=overrides,
-    )
-    return compiler(merge_source, target, {"num_warps": num_warps})
-
-
 __all__ = [
     "LaunchPreparationKernels",
     "build_force_block_bitmask",
-    "compile_merge_attention_lse",
-    "launch_merge_attention_lse_chunk",
-    "launch_triton_lse_merge",
     "minmax_scores",
     "prepare_sparse_piper_operands",
-    "pytorch_merge_attention_lse",
     "select_single_load_block_k",
     "sequence_block_summaries",
     "tiled_radix_select_packed_routes",

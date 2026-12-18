@@ -12,7 +12,7 @@ from _compile_resources import assert_amdgcn_clean, cuda_target, hip_target
 from _nvidia_resources import compile_with_spill_stores
 from triton.backends.compiler import GPUTarget
 
-from piper_kernels.attention._piper import dispatch as _piper_dispatch
+from piper_kernels.attention._lse_merge import dispatch as _lse_merge_dispatch
 
 pytestmark = pytest.mark.skipif(
     sys.platform != "linux", reason="offline compiler coverage on Linux"
@@ -104,7 +104,7 @@ def test_merge_attention_lse_9_target_compile_zero_spills(
         target,
         1,
         lambda compile_fn: (
-            _piper_dispatch.compile_merge_attention_lse(
+            _lse_merge_dispatch.compile_merge_attention_lse(
                 target,
                 dtype=torch.bfloat16,
                 head_dim=128 if is_contiguous else 96,

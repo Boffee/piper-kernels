@@ -13,7 +13,7 @@ from triton.experimental.gluon._runtime import GluonASTSource
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention._piper._nvidia import backend as nv_backend
 from piper_kernels.attention._piper._nvidia.kernels import (
-    sparse_piper_attention_nvidia_kernel,
+    piper_attention_nvidia_kernel,
 )
 from piper_kernels.attention._piper.contracts import (
     AttentionInputs,
@@ -54,7 +54,7 @@ def _compile_nvidia_sparse(  # noqa: PLR0913
     store_lse: bool = False,
     window_mode: str = "none",
 ):
-    kernel = sparse_piper_attention_nvidia_kernel
+    kernel = piper_attention_nvidia_kernel
     constants: dict[str, object] = {
         "query_heads_per_kv_head": query_heads_per_kv_head,
         "head_dim": head_dim,

@@ -26,14 +26,14 @@ from ..contracts import (
     PreparedQueryOperands,
 )
 from .kernels import (
-    sparse_piper_attention_amd_kernel,
-    sparse_piper_prepare_key_amd_kernel,
-    sparse_piper_prepare_value_amd_kernel,
+    piper_attention_amd_kernel,
+    piper_prepare_key_amd_kernel,
+    piper_prepare_value_amd_kernel,
 )
 
 
 def build_llvm_fn_attrs(plan: AttentionPlan) -> tuple[tuple[str, str], ...]:
-    """Assemble RDNA4 LLVM function attributes for ``sparse_piper_attention_amd_kernel``."""
+    """Assemble RDNA4 LLVM function attributes for ``piper_attention_amd_kernel``."""
     return build_attention_llvm_fn_attrs(wgp_mode=plan.wgp_mode)
 
 
@@ -100,7 +100,7 @@ def launch_operand_preparation(
             key_grid, key_heads_inner = select_block_grid(
                 combined_key, kv_tiles, heads_per_program=heads_per_program
             )
-            sparse_piper_prepare_key_amd_kernel[key_grid](
+            piper_prepare_key_amd_kernel[key_grid](
                 combined_key,
                 operands.key,
                 operands.key_scale,
@@ -131,7 +131,7 @@ def launch_operand_preparation(
             value_grid, value_heads_inner = select_block_grid(
                 combined_value, kv_tiles, heads_per_program=heads_per_program
             )
-            sparse_piper_prepare_value_amd_kernel[value_grid](
+            piper_prepare_value_amd_kernel[value_grid](
                 combined_value,
                 operands.value,
                 operands.value_scale_multiplier,
@@ -187,7 +187,7 @@ def launch_attention(
     aligned_output = is_output_aligned_16b(output, launch.output_strides)
     with device_context(output.device):
         grid = (launch.query_block_count, launch.heads, launch.batch)
-        sparse_piper_attention_amd_kernel[grid](
+        piper_attention_amd_kernel[grid](
             query_state.data,
             context.key,
             context.value,

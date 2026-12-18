@@ -2,13 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 from dataclasses import dataclass
 
 import torch
-from torch._guards import detect_fake_mode
 
-from piper_kernels._triton import runtime
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels._validation import validate_nonnegative_int
 from piper_kernels.attention._validation import (
@@ -19,12 +16,6 @@ from piper_kernels.attention._validation import (
 
 from ._amd.tuning import resolve_arch_tuning as resolve_amd_tuning
 from ._budget import _resolve_route_layout, _ResolvedRouteLayout, _SparsePiperRatioProfile
-from ._launch import (
-    compile_merge_attention_lse,
-    launch_merge_attention_lse_chunk,
-    launch_triton_lse_merge,
-    pytorch_merge_attention_lse,
-)
 from ._nvidia.tuning import resolve_arch_tuning as resolve_nvidia_tuning
 from ._prepared import (
     _prepare_sparse_piper_context_from_quantized,
@@ -53,10 +44,8 @@ from .contracts import (
     WindowMode,
     validate_routing_mode,
 )
-from .kernels import REDUCE_NUM_WARPS
 from .validation import (
     SUPPORTED_DTYPES,
-    can_launch_merge_attention_lse,
     normalize_per_query_routes,
     validate_coarse_key_blocks,
     validate_force_blocks,
@@ -726,72 +715,9 @@ def launch_quantized_sparse_piper_attention(
     )
 
 
-def run_merge_attention_lse(
-    outputs: Sequence[torch.Tensor],
-    lses: Sequence[torch.Tensor],
-    *,
-    sinks: torch.Tensor | None,
-    ref_shape: tuple[int, ...],
-    ref_dtype: torch.dtype,
-    ref_device: torch.device,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Execute fused Triton multi-wave LSE merge when eligible, else differentiable PyTorch."""
-    ref_lse_shape = ref_shape[:-1]
-    all_inputs = (*outputs, *lses) if sinks is None else (*outputs, *lses, sinks)
-    acc_dtype = (
-        torch.float64
-        if ref_dtype is torch.float64
-        or any(lse.dtype is torch.float64 for lse in lses)
-        or (sinks is not None and sinks.dtype is torch.float64)
-        else torch.float32
-    )
-    needs_grad = torch.is_grad_enabled() and any(t.requires_grad for t in all_inputs)
-    is_compiling = torch.compiler.is_compiling()
-    is_standalone_fake = (not is_compiling) and (detect_fake_mode(all_inputs) is not None)
-    triton_ok = (
-        (ref_device.type == "cuda")
-        and (not needs_grad)
-        and (acc_dtype is torch.float32)
-        and (not is_standalone_fake)
-        and (is_compiling or not any(t.is_neg() or t.is_conj() for t in all_inputs))
-    )
-    if triton_ok and (is_compiling or runtime.supports_device(ref_device)):
-        if is_compiling:
-            outputs = [torch.resolve_neg(torch.resolve_conj(t)) for t in outputs]
-            lses = [torch.resolve_neg(torch.resolve_conj(t)) for t in lses]
-            if sinks is not None:
-                sinks = torch.resolve_neg(torch.resolve_conj(sinks))
-        sinks_expanded = None if sinks is None else sinks.expand(ref_lse_shape)
-        if ref_shape[-1] > 0 and can_launch_merge_attention_lse(
-            outputs, lses, sinks=sinks_expanded
-        ):
-            return launch_triton_lse_merge(
-                outputs,
-                lses,
-                sinks_expanded,
-                ref_shape=ref_shape,
-                ref_lse_shape=ref_lse_shape,
-                ref_dtype=ref_dtype,
-                ref_device=ref_device,
-                num_warps=REDUCE_NUM_WARPS,
-            )
-
-    return pytorch_merge_attention_lse(
-        outputs,
-        lses,
-        sinks=sinks,
-        ref_shape=ref_shape,
-        ref_dtype=ref_dtype,
-        ref_device=ref_device,
-        acc_dtype=acc_dtype,
-    )
-
-
 __all__ = [
     "PreparedQuantizedSparsePiperContext",
     "build_force_block_bitmask",
-    "compile_merge_attention_lse",
-    "launch_merge_attention_lse_chunk",
     "launch_quantized_sparse_piper_attention",
     "prepare_quantized_dense_piper_context",
     "prepare_quantized_sparse_piper_context",
@@ -799,7 +725,6 @@ __all__ = [
     "require_attention_backend",
     "run_coarse_blocks",
     "run_dense_k64_attention",
-    "run_merge_attention_lse",
     "run_sparse_piper_attention",
     "select_attention_backend",
     "select_minmax_scores",

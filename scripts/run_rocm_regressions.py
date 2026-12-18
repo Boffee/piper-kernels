@@ -15,6 +15,7 @@ _MIN_TRITON_VERSION = (3, 9)
 sys.path.insert(0, str(_ROOT / "src"))
 
 _SUITE = (
+    "tests/attention/piper_attention/test_parity.py",
     "tests/attention/piper_attention/test_amd.py",
     "tests/attention/trellis_kv",
     "tests/attention/test_gqa.py",
@@ -45,8 +46,8 @@ _SUITE = (
     "tests/sampling",
     "tests/attention/sparse_piper_attention/test_dispatch.py",
     "tests/attention/sparse_piper_attention/test_amd_attention.py",
-    "tests/attention/convrot_int8_sparse_piper/test_amd.py",
-    "tests/attention/convrot_int8_sparse_piper/test_output.py",
+    "tests/attention/convrot_int8_piper/test_amd.py",
+    "tests/attention/convrot_int8_piper/test_output.py",
 )
 
 
@@ -59,7 +60,7 @@ def _check_environment() -> None:
         AcceleratorTarget,
     )
     from piper_kernels.attention._piper import dispatch as attention  # noqa: PLC0415
-    from piper_kernels.attention._projected.convrot.int8_sparse_piper import (  # noqa: PLC0415
+    from piper_kernels.attention._projected.convrot.int8_piper import (  # noqa: PLC0415
         dispatch as fusion,
     )
     from piper_kernels.ops._conv3d.convrot.int8 import dispatch as convolution  # noqa: PLC0415

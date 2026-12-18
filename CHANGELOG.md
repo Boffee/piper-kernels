@@ -18,9 +18,12 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 - `piper_kernels.attention`: unified dense `piper_attention` and `sparse_piper_attention` onto
   the single Unified K64+V64 engine inside `attention/_piper/` (retiring `attention/_sparse_piper/`
   and the separate K1024/V1024 dense kernels) across NVIDIA (`sm80`–`sm121`) and AMD RDNA4
-  (`gfx1200`/`gfx1201`), preserving all public APIs and `custom_op` schemas while giving dense
-  `piper_attention` tighter 64-token causal/block centering and fixing winner-frame precision in
-  paired-K128 softmax under large key-center biases.
+  (`gfx1200`/`gfx1201`), extracted `merge_attention_lse` into standalone 3-role
+  `attention/_lse_merge/`, and renamed the unified ConvRot INT8 projection `custom_op` schemas
+  (`piper_kernels::convrot_int8_piper_{project_key,project_value,projected_query_attention_output,projected_query_attention_residual_add_}`)
+  and unified `piper_attention_{nvidia,amd}_kernel` symbols while preserving all public Python
+  APIs, giving dense `piper_attention` tighter 64-token causal/block centering, and fixing
+  winner-frame precision in paired-K128 softmax under large key-center biases.
 - `piper_kernels.weights`, `piper_kernels.ops` (**breaking pre-1.0**, #766): made
   `row_offsets=None` (and 3-D `slot_offsets=None`) native end-to-end for uniform-rate
   `ConvRotTrellisTensor` weights across 2-D and 3-D storage, CPU/GPU decode and `F.embedding`,

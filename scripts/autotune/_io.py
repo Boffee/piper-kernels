@@ -282,24 +282,51 @@ def _git_sha(cwd: Path) -> str | None:
         return None
 
 
+_SOURCE_HASH_EXCLUDED_ROOT_FILES: frozenset[str] = frozenset(
+    {"__init__.py", "ops.py", "reference.py", "validation.py"}
+)
+
+
 def compute_source_hash(tuning_mod: ModuleType | None) -> str | None:
-    """Compute a short deterministic SHA-256 digest of the operator's Python sources."""
+    """Compute a short deterministic SHA-256 digest of kernel-relevant operator sources.
+
+    Excludes opposite-vendor subtrees (``_amd/`` for NVIDIA stages and ``_nvidia/``
+    for AMD stages) and pure-Python host front-door files at the feature root
+    (``__init__.py``, ``ops.py``, ``reference.py``, ``validation.py``) so unrelated
+    vendor or host edits do not falsely mark tuning provenance stale.
+    """
     if tuning_mod is None:
         return None
     mod_file = getattr(tuning_mod, "__file__", None)
     if not mod_file:
         return None
     tuning_path = Path(mod_file).resolve()
-    # Feature root is the parent of ``_nvidia`` / ``_amd`` when present, else the module's dir.
-    feature_dir = (
-        tuning_path.parents[1]
-        if tuning_path.parent.name in ("_nvidia", "_amd")
-        else tuning_path.parent
-    )
+    vendor: str | None = None
+    if tuning_path.parent.name in ("_nvidia", "_amd"):
+        vendor = tuning_path.parent.name
+        feature_dir = tuning_path.parents[1]
+    elif (
+        tuning_path.parent.name == "tuning"
+        and len(tuning_path.parents) > 2
+        and tuning_path.parents[1].name in ("_nvidia", "_amd")
+    ):
+        vendor = tuning_path.parents[1].name
+        feature_dir = tuning_path.parents[2]
+    else:
+        feature_dir = tuning_path.parent
+    opposite_vendor = "_amd" if vendor == "_nvidia" else ("_nvidia" if vendor == "_amd" else None)
+
     hasher = hashlib.sha256()
-    py_files = sorted(
-        p for p in feature_dir.rglob("*.py") if "__pycache__" not in p.parts and p.is_file()
-    )
+    py_files: list[Path] = []
+    for path in sorted(feature_dir.rglob("*.py")):
+        if "__pycache__" in path.parts or not path.is_file():
+            continue
+        rel_parts = path.relative_to(feature_dir).parts
+        if opposite_vendor is not None and rel_parts[0] == opposite_vendor:
+            continue
+        if len(rel_parts) == 1 and rel_parts[0] in _SOURCE_HASH_EXCLUDED_ROOT_FILES:
+            continue
+        py_files.append(path)
     if not py_files:
         return None
     for path in py_files:

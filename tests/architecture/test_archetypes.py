@@ -21,7 +21,7 @@ from ._helpers import (
 FOUR_ROLE_FEATURES: frozenset[str] = frozenset(
     {
         "attention/_piper",
-        "attention/_projected/convrot/int8_sparse_piper",
+        "attention/_projected/convrot/int8_piper",
         "attention/_qkv_prepare",
         "attention/_sparse_indexer",
         "attention/_trellis_kv",
@@ -64,6 +64,7 @@ _FOUR_ROLE_VENDOR_FILES: frozenset[str] = frozenset(
 
 # Tuning-free 3-role features / format routers: rel -> (allowed_subdirs, extra_private_files).
 THREE_ROLE_FEATURES: dict[str, tuple[frozenset[str], frozenset[str]]] = {
+    "attention/_lse_merge": (frozenset(), frozenset()),
     "collectives/_collectives": (frozenset(), frozenset()),
     "ops/_ffn": (frozenset(), frozenset()),
     "ops/_conv3d": (frozenset({"convrot"}), frozenset()),
@@ -100,6 +101,7 @@ PACKAGE_ARCHETYPES: dict[str, tuple[str, frozenset[str]]] = {
         frozenset(
             {
                 "_kernels",
+                "_lse_merge",
                 "_piper",
                 "_projected",
                 "_qkv_prepare",
@@ -147,7 +149,7 @@ PACKAGE_ARCHETYPES: dict[str, tuple[str, frozenset[str]]] = {
     "attention/_kernels/qk_quantization/int8/sage": ("shared_toolbox", frozenset()),
     "attention/_projected/convrot": (
         "shared_toolbox",
-        frozenset({"_amd", "_nvidia", "int8_sparse_piper"}),
+        frozenset({"_amd", "_nvidia", "int8_piper"}),
     ),
     "attention/_projected/convrot/_amd": ("shared_vendor_toolbox", frozenset()),
     "attention/_projected/convrot/_nvidia": ("shared_vendor_toolbox", frozenset()),

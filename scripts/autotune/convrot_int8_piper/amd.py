@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-from piper_kernels.attention._projected.convrot.int8_sparse_piper._amd import (
+from piper_kernels.attention._projected.convrot.int8_piper._amd import (
     backend as amd_backend,
 )
-from piper_kernels.attention._projected.convrot.int8_sparse_piper._amd import (
+from piper_kernels.attention._projected.convrot.int8_piper._amd import (
     tuning as amd_tuning,
 )
-from piper_kernels.attention._projected.convrot.int8_sparse_piper.contracts import (
+from piper_kernels.attention._projected.convrot.int8_piper.contracts import (
     ProjectionOperation,
 )
 

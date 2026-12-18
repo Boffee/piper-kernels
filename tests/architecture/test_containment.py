@@ -62,10 +62,10 @@ REGISTERED_CUSTOM_OPS: frozenset[str] = frozenset(
         "piper_kernels::convrot_int8_linear_prepared",
         "piper_kernels::convrot_int8_linear_projections",
         "piper_kernels::convrot_int8_prepare_input",
-        "piper_kernels::convrot_int8_sparse_piper_project_key",
-        "piper_kernels::convrot_int8_sparse_piper_project_value",
-        "piper_kernels::convrot_int8_sparse_piper_projected_query_attention_output",
-        "piper_kernels::convrot_int8_sparse_piper_projected_query_attention_residual_add_",
+        "piper_kernels::convrot_int8_piper_project_key",
+        "piper_kernels::convrot_int8_piper_project_value",
+        "piper_kernels::convrot_int8_piper_projected_query_attention_output",
+        "piper_kernels::convrot_int8_piper_projected_query_attention_residual_add_",
         "piper_kernels::convrot_trellis_linear",
         "piper_kernels::convrot_trellis_linear_projections",
         "piper_kernels::gated_delta_net",
@@ -134,9 +134,9 @@ _BLESSED_TEST_ROLE_SEAMS: frozenset[str] = frozenset(
 # Remaining whitebox private-plumbing imports in tests/ (exempting canonical role seams,
 # Layer 0 / layout facades, vendor tuning/backend, and compile seams in test_*compile*.py).
 _TEST_PRIVATE_IMPORT_MAX: dict[str, int] = {
-    "tests/attention/convrot_int8_sparse_piper/test_backend.py": 3,
-    "tests/attention/convrot_int8_sparse_piper/test_compile.py": 1,
-    "tests/attention/convrot_int8_sparse_piper/test_gluon.py": 1,
+    "tests/attention/convrot_int8_piper/test_backend.py": 3,
+    "tests/attention/convrot_int8_piper/test_compile.py": 1,
+    "tests/attention/convrot_int8_piper/test_gluon.py": 1,
     "tests/attention/piper_attention/test_triton.py": 2,
     "tests/attention/sparse_piper_attention/test_amd_compile.py": 1,
     "tests/attention/sparse_piper_attention/test_backend.py": 2,
@@ -159,8 +159,8 @@ _TEST_PRIVATE_IMPORT_MAX: dict[str, int] = {
 
 # Legacy private-global monkeypatch ceilings in tests/ (lower/delete as tests decouple).
 _TEST_PRIVATE_MONKEYPATCH_MAX: dict[str, int] = {
-    "tests/attention/convrot_int8_sparse_piper/test_backend.py": 9,
-    "tests/attention/convrot_int8_sparse_piper/test_gluon.py": 2,
+    "tests/attention/convrot_int8_piper/test_backend.py": 9,
+    "tests/attention/convrot_int8_piper/test_gluon.py": 2,
     "tests/ffn/test_ffn.py": 1,
     "tests/linear/convrot/int8/test_backend.py": 11,
     "tests/linear/convrot/int8/test_ops.py": 1,

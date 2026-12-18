@@ -39,8 +39,9 @@ KERNEL_PREFIXES_BY_OWNER: dict[str, tuple[str, ...]] = {
     "ops/_sampling": ("sampling_",),
     "attention/_kernels/piper": ("piper_",),
     "attention/_kernels/qk_quantization/int8/sage": ("sage_",),
+    "attention/_lse_merge": ("lse_merge_",),
     "attention/_piper": ("piper_", "sparse_piper_"),
-    "attention/_projected/convrot/int8_sparse_piper": ("int8_sparse_piper_",),
+    "attention/_projected/convrot/int8_piper": ("int8_piper_",),
     "attention/_qkv_prepare": ("qkv_prepare_",),
     "attention/_sparse_indexer": ("sparse_indexer_",),
     "attention/_trellis_kv": ("trellis_kv_",),
@@ -297,11 +298,11 @@ def test_kernel_naming_detectors_catch_regressions() -> None:
         jit_helpers=["_helper"],
     )
     for rel, bad_name, expected in (
-        ("attention/_piper/kernels/lse_merge.py", "_piper_bad_kernel", "start with '_'"),
-        ("attention/_piper/kernels/lse_merge.py", "piper_foo_triton_kernel", "compiler-dialect"),
-        ("attention/_piper/kernels/lse_merge.py", "merge_waves_kernel", "must start with"),
+        ("attention/_lse_merge/kernels.py", "_lse_merge_bad_kernel", "start with '_'"),
+        ("attention/_lse_merge/kernels.py", "lse_merge_foo_triton_kernel", "compiler-dialect"),
+        ("attention/_lse_merge/kernels.py", "merge_waves_kernel", "must start with"),
         ("attention/_piper/_amd/kernels/attention.py", "amd_piper_kernel", "_amd_kernel"),
-        ("attention/_piper/kernels/lse_merge.py", "piper_x_nvidia_kernel", "vendor prefix/suffix"),
+        ("attention/_lse_merge/kernels.py", "lse_merge_x_nvidia_kernel", "vendor prefix/suffix"),
     ):
         issues, _ = _check_kernel_symbol_name(rel, bad_name)
         assert any(expected in msg for msg in issues), f"Expected {expected!r} in {issues}"

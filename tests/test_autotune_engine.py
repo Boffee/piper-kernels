@@ -10,7 +10,7 @@ import shutil
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from typing import Any
 
 import pytest
@@ -1878,6 +1878,59 @@ def test_max_spill_bytes_benchmarking_context_and_provenance_status(
     assert len(statuses) == 1
     assert statuses[0]["stage_id"] == "trellis_kv.frozen"
     assert statuses[0]["status"] in ("FRESH", "STALE", "MANUAL", "INHERITED")
+
+
+def test_compute_source_hash_scopes_vendor_and_excludes_host_files(tmp_path: Path) -> None:
+    """Opposite-vendor and pure-Python host edits must not churn autotune source hashes."""
+    feat = tmp_path / "_demo"
+    for rel, body in (
+        ("__init__.py", "x = 1\n"),
+        ("ops.py", "x = 1\n"),
+        ("reference.py", "x = 1\n"),
+        ("validation.py", "x = 1\n"),
+        ("dispatch.py", "x = 1\n"),
+        ("kernels/shared.py", "x = 1\n"),
+        ("_nvidia/tuning.py", "x = 1\n"),
+        ("_nvidia/kernels/attn.py", "x = 1\n"),
+        ("_amd/tuning/__init__.py", "x = 1\n"),
+        ("_amd/kernels/attn.py", "x = 1\n"),
+    ):
+        p = feat / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(body, encoding="utf-8")
+
+    nv_mod = ModuleType("demo._nvidia.tuning")
+    nv_mod.__file__ = str(feat / "_nvidia" / "tuning.py")
+    amd_mod = ModuleType("demo._amd.tuning")
+    amd_mod.__file__ = str(feat / "_amd" / "tuning" / "__init__.py")
+
+    nv_before = engine.compute_source_hash(nv_mod)
+    amd_before = engine.compute_source_hash(amd_mod)
+    assert nv_before is not None
+    assert amd_before is not None
+    assert nv_before != amd_before
+
+    # Pure-Python front-door/reference/validation edits leave both hashes unchanged.
+    for host_file in ("__init__.py", "ops.py", "reference.py", "validation.py"):
+        (feat / host_file).write_text("x = 2\n", encoding="utf-8")
+    assert engine.compute_source_hash(nv_mod) == nv_before
+    assert engine.compute_source_hash(amd_mod) == amd_before
+
+    # Opposite-vendor kernel edit only invalidates that vendor's hash.
+    (feat / "_amd" / "kernels" / "attn.py").write_text("x = 2\n", encoding="utf-8")
+    assert engine.compute_source_hash(nv_mod) == nv_before
+    amd_after_own = engine.compute_source_hash(amd_mod)
+    assert amd_after_own != amd_before
+
+    (feat / "_nvidia" / "kernels" / "attn.py").write_text("x = 2\n", encoding="utf-8")
+    nv_after_own = engine.compute_source_hash(nv_mod)
+    assert nv_after_own != nv_before
+    assert engine.compute_source_hash(amd_mod) == amd_after_own
+
+    # Shared kernel/dispatch edits invalidate both vendors.
+    (feat / "kernels" / "shared.py").write_text("x = 2\n", encoding="utf-8")
+    assert engine.compute_source_hash(nv_mod) != nv_after_own
+    assert engine.compute_source_hash(amd_mod) != amd_after_own
 
 
 def test_cold_weight_ring_views_and_benchmarking_rotation() -> None:

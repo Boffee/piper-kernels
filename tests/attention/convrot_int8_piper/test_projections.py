@@ -9,16 +9,16 @@ import torch
 from _accelerators import ensure_convrot_int8_linear_ops
 from _accelerators import sparse_piper_native_available as projection_available
 
-from piper_kernels.attention._projected.convrot.int8_sparse_piper import (
+from piper_kernels.attention._projected.convrot.int8_piper import (
     contracts as projection_contracts,
 )
-from piper_kernels.attention._projected.convrot.int8_sparse_piper import (
+from piper_kernels.attention._projected.convrot.int8_piper import (
     dispatch as projection_dispatch,
 )
-from piper_kernels.attention._projected.convrot.int8_sparse_piper import (
+from piper_kernels.attention._projected.convrot.int8_piper import (
     ops as projection_ops,
 )
-from piper_kernels.attention._projected.convrot.int8_sparse_piper.reference import (
+from piper_kernels.attention._projected.convrot.int8_piper.reference import (
     pack_value_storage,
     reconstruct_key_center,
     reference_project_key,
@@ -985,7 +985,7 @@ def test_dense_no_summary_projections_match_sparse_and_handle_empty_batch(
         bias=bias,
         emit_summaries=False,
     )
-    k_dense = torch.ops.piper_kernels.convrot_int8_sparse_piper_project_key.default(
+    k_dense = torch.ops.piper_kernels.convrot_int8_piper_project_key.default(
         qdata,
         scale,
         w,
@@ -1000,7 +1000,7 @@ def test_dense_no_summary_projections_match_sparse_and_handle_empty_batch(
         head_dim=head_dim,
         emit_summaries=False,
     )
-    v_dense = torch.ops.piper_kernels.convrot_int8_sparse_piper_project_value.default(
+    v_dense = torch.ops.piper_kernels.convrot_int8_piper_project_value.default(
         qdata, scale, w, ws, None, head_dim, bias
     )
     assert q_dense[2].shape == (0,)
@@ -1029,7 +1029,7 @@ def test_dense_no_summary_projections_match_sparse_and_handle_empty_batch(
             bias=bias,
             emit_summaries=True,
         )
-        k_sparse = torch.ops.piper_kernels.convrot_int8_sparse_piper_project_key.default(
+        k_sparse = torch.ops.piper_kernels.convrot_int8_piper_project_key.default(
             qdata,
             scale,
             w,
@@ -1056,7 +1056,7 @@ def test_dense_no_summary_projections_match_sparse_and_handle_empty_batch(
     if sequence == 17:
         empty_q = torch.empty((0, sequence, width), device="cuda", dtype=torch.int8)
         empty_s = torch.empty((0, sequence), device="cuda", dtype=torch.float32)
-        k0 = torch.ops.piper_kernels.convrot_int8_sparse_piper_project_key.default(
+        k0 = torch.ops.piper_kernels.convrot_int8_piper_project_key.default(
             empty_q,
             empty_s,
             w,
@@ -1071,7 +1071,7 @@ def test_dense_no_summary_projections_match_sparse_and_handle_empty_batch(
             head_dim=head_dim,
             emit_summaries=False,
         )
-        v0 = torch.ops.piper_kernels.convrot_int8_sparse_piper_project_value.default(
+        v0 = torch.ops.piper_kernels.convrot_int8_piper_project_value.default(
             empty_q, empty_s, w, ws, None, head_dim, bias
         )
         w_o = torch.randint(-128, 128, (width, heads * head_dim), device="cuda", dtype=torch.int8)

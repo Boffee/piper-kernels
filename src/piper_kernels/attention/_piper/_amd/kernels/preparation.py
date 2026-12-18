@@ -232,7 +232,7 @@ def _quantize_store_value_half(
 
 
 @gluon.jit(do_not_specialize=(*amd_quantization.PREP_COMMON_DO_NOT_SPECIALIZE, "sparse_key_blocks"))
-def sparse_piper_prepare_key_amd_kernel(
+def piper_prepare_key_amd_kernel(
     key_ptr,
     key_int8_ptr,
     key_scale_ptr,
@@ -423,7 +423,7 @@ def sparse_piper_prepare_key_amd_kernel(
 
 
 @gluon.jit(do_not_specialize=amd_quantization.PREP_COMMON_DO_NOT_SPECIALIZE)
-def sparse_piper_prepare_value_amd_kernel(
+def piper_prepare_value_amd_kernel(
     value_ptr,
     value_int8_ptr,
     value_scale_ptr,

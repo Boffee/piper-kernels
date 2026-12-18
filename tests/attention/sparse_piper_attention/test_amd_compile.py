@@ -8,9 +8,9 @@ from triton.experimental.gluon._runtime import GluonASTSource
 from piper_kernels._triton.amd_compiler_workarounds import LDS_ONLY_FENCE_ATTRS
 from piper_kernels.attention._kernels.piper._amd import quantization as amd_quantization
 from piper_kernels.attention._piper._amd.kernels import (
-    sparse_piper_attention_amd_kernel,
-    sparse_piper_prepare_key_amd_kernel,
-    sparse_piper_prepare_value_amd_kernel,
+    piper_attention_amd_kernel,
+    piper_prepare_key_amd_kernel,
+    piper_prepare_value_amd_kernel,
 )
 
 pytestmark = REQUIRES_LINUX_HIP
@@ -36,7 +36,7 @@ def _compile_attention(  # noqa: PLR0913
     store_lse=False,
     window_mode="none",
 ):
-    kernel = sparse_piper_attention_amd_kernel
+    kernel = piper_attention_amd_kernel
     if paired_k128 is None:
         paired_k128 = head_dim != 256
     constants: dict[str, object] = {
@@ -317,8 +317,8 @@ def _compile_preparation(
 ):
     kernels = {
         "query": amd_quantization.piper_prepare_query_amd_kernel,
-        "key": sparse_piper_prepare_key_amd_kernel,
-        "value": sparse_piper_prepare_value_amd_kernel,
+        "key": piper_prepare_key_amd_kernel,
+        "value": piper_prepare_value_amd_kernel,
     }
     kernel = kernels[kind]
     constants: dict[str, object] = {

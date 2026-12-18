@@ -149,7 +149,7 @@ def _accum_wave_out(
 
 
 @triton.jit(do_not_specialize=["dim1", "dim2", "dim3", "head_dim"])
-def piper_merge_two_waves_kernel(
+def lse_merge_waves_kernel(
     out_dst_ptr,
     lse_dst_ptr,
     out_0_ptr,
@@ -426,5 +426,5 @@ __all__ = [
     "MAX_MERGE_WAVES",
     "MERGE_STRIDE_FIELDS",
     "REDUCE_NUM_WARPS",
-    "piper_merge_two_waves_kernel",
+    "lse_merge_waves_kernel",
 ]

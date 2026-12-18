@@ -18,7 +18,7 @@ from ..contracts import (
     PreparedContextOperands,
     PreparedQueryOperands,
 )
-from .kernels import sparse_piper_attention_nvidia_kernel
+from .kernels import piper_attention_nvidia_kernel
 
 _COPY_ALIGNMENT = 16
 
@@ -80,7 +80,7 @@ def launch_attention(
     aligned_output = _output_is_vector_aligned(output, launch.output_strides)
     with device_context(output.device):
         grid = (launch.query_block_count, launch.heads, launch.batch)
-        sparse_piper_attention_nvidia_kernel[grid](
+        piper_attention_nvidia_kernel[grid](
             query_state.data,
             context.key,
             context.value,

@@ -22,7 +22,7 @@ from .validation import (
 
 
 @torch.library.custom_op(
-    "piper_kernels::convrot_int8_sparse_piper_project_key",
+    "piper_kernels::convrot_int8_piper_project_key",
     mutates_args=(),
 )
 def project_key_op(  # noqa: PLR0913, PLR0917
@@ -91,7 +91,7 @@ def _project_key_op_fake(
 
 
 @torch.library.custom_op(
-    "piper_kernels::convrot_int8_sparse_piper_project_value",
+    "piper_kernels::convrot_int8_piper_project_value",
     mutates_args=(),
 )
 def project_value_op(
@@ -152,7 +152,7 @@ def _pack_output_operands(
 
 
 @torch.library.custom_op(
-    "piper_kernels::convrot_int8_sparse_piper_projected_query_attention_output",
+    "piper_kernels::convrot_int8_piper_projected_query_attention_output",
     mutates_args=(),
     tags=(torch.Tag.cudagraph_unsafe,),
 )
@@ -273,7 +273,7 @@ def _projected_query_attention_output_op_fake(  # noqa: PLR0913, PLR0917
 
 
 @torch.library.custom_op(
-    "piper_kernels::convrot_int8_sparse_piper_projected_query_attention_residual_add_",
+    "piper_kernels::convrot_int8_piper_projected_query_attention_residual_add_",
     mutates_args=("base",),
     tags=(torch.Tag.cudagraph_unsafe,),
 )

@@ -1224,9 +1224,7 @@ def test_gpu_convrot_int8_dense_dispatches_fused_residual_add() -> None:
                 residual_gate_indices=gate_idx,
                 head_slices=2,
             )
-    assert any(
-        "convrot_int8_sparse_piper_projected_query_attention_residual_add" in op for op in cap.ops
-    )
+    assert any("convrot_int8_piper_projected_query_attention_residual_add" in op for op in cap.ops)
     torch.testing.assert_close(direct_out, eager_out, rtol=3e-2, atol=3e-2)
 
 
@@ -1278,9 +1276,7 @@ def test_gpu_convrot_int8_dense_k64_window_short_and_cross_attention(head_dim: i
                 window_right=wr,
                 chunk_rows=64,
             )
-        assert any(
-            "convrot_int8_sparse_piper_projected_query_attention_output" in op for op in cap.ops
-        )
+        assert any("convrot_int8_piper_projected_query_attention_output" in op for op in cap.ops)
         assert not any(op.endswith("piper_attention.default") for op in cap.ops)
         expected = _reference_dense_projected_attention(
             x_win,
@@ -1330,9 +1326,7 @@ def test_gpu_convrot_int8_dense_k64_window_short_and_cross_attention(head_dim: i
                 kv_sin=None if sq == sk else sk_sin,
                 is_causal=(sq == sk and sq == 17),
             )
-        assert any(
-            "convrot_int8_sparse_piper_projected_query_attention_output" in op for op in cap.ops
-        )
+        assert any("convrot_int8_piper_projected_query_attention_output" in op for op in cap.ops)
         expected = _reference_dense_projected_attention(
             xq,
             qw_hp,
@@ -1499,10 +1493,7 @@ def test_gpu_convrot_int8_sparse_fast_path_parity(
     assert actual is res_buf
     assert actual.data_ptr() == ptr_before
     assert (
-        sum(
-            "convrot_int8_sparse_piper_projected_query_attention_residual_add" in op
-            for op in cap.ops
-        )
+        sum("convrot_int8_piper_projected_query_attention_residual_add" in op for op in cap.ops)
         == 2
     )
     assert not any(op.endswith("sparse_piper_attention.default") for op in cap.ops)
@@ -1633,9 +1624,7 @@ def test_gpu_convrot_int8_sparse_dispatches_fused_residual_add() -> None:
                 residual_gate_indices=gate_idx,
                 head_slices=2,
             )
-    assert any(
-        "convrot_int8_sparse_piper_projected_query_attention_residual_add" in op for op in cap.ops
-    )
+    assert any("convrot_int8_piper_projected_query_attention_residual_add" in op for op in cap.ops)
     # Compare valid rows within each padded 64-row block (padded tail rows are unspecified)
     for blk, valid in enumerate(block_lengths.tolist()):
         sl = slice(blk * 64, blk * 64 + valid)
@@ -2694,7 +2683,7 @@ def test_gpu_convrot_int8_sparse_gqa_output_op_and_dynamic_compile(
             sinks=sinks,
             attn_gate=attn_gate_e,
         )
-    assert any("convrot_int8_sparse_piper_projected_query_attention_output" in op for op in cap.ops)
+    assert any("convrot_int8_piper_projected_query_attention_output" in op for op in cap.ops)
     assert not any(op.endswith("sparse_piper_attention.default") for op in cap.ops)
     with torch.no_grad():
         ref_e = projected_attention(
@@ -2987,7 +2976,7 @@ def test_gpu_sparse_d256_projected_attention_parity_and_dynamic_compile(weight_k
             sinks=sinks,
         )
     assert any(op.endswith("sparse_piper_attention.default") for op in cap.ops), cap.ops
-    assert not any("convrot_int8_sparse_piper_projected_query" in op for op in cap.ops), cap.ops
+    assert not any("convrot_int8_piper_projected_query" in op for op in cap.ops), cap.ops
 
     with torch.inference_mode():
         expected = projected_attention(

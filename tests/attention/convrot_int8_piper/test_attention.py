@@ -13,7 +13,7 @@ from torch.nn import functional as F  # noqa: N812
 
 from piper_kernels.attention import SparsePiperConfig, sparse_piper_attention
 from piper_kernels.attention._piper import dispatch as sparse_dispatch
-from piper_kernels.attention._projected.convrot.int8_sparse_piper import dispatch, ops
+from piper_kernels.attention._projected.convrot.int8_piper import dispatch, ops
 
 _ = ops
 _MINMAX_ROUTING = 0
@@ -127,7 +127,7 @@ def _prepare(
         _MINMAX_ROUTING,
         block_lengths,
     )
-    prepared_key = torch.ops.piper_kernels.convrot_int8_sparse_piper_project_key.default(
+    prepared_key = torch.ops.piper_kernels.convrot_int8_piper_project_key.default(
         operands.input_qdata,
         operands.input_scale,
         operands.key_weight,
@@ -139,7 +139,7 @@ def _prepare(
         _MINMAX_ROUTING,
         block_lengths,
     )
-    prepared_value = torch.ops.piper_kernels.convrot_int8_sparse_piper_project_value.default(
+    prepared_value = torch.ops.piper_kernels.convrot_int8_piper_project_value.default(
         operands.input_qdata,
         operands.input_scale,
         operands.value_weight,

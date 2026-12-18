@@ -317,9 +317,7 @@ def test_sm8x_sequence_lengths_share_specialization(head_dim, ratios, sequences)
         torch.cuda.synchronize()
 
     launched = [
-        info["function"]
-        for info in records
-        if info.get("name") == "sparse_piper_attention_nvidia_kernel"
+        info["function"] for info in records if info.get("name") == "piper_attention_nvidia_kernel"
     ]
     assert len(launched) >= 2
     assert len(set(launched)) == 1

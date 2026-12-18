@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-from piper_kernels.attention._projected.convrot.int8_sparse_piper._nvidia import (
+from piper_kernels.attention._projected.convrot.int8_piper._nvidia import (
     backend as nv_backend,
 )
-from piper_kernels.attention._projected.convrot.int8_sparse_piper._nvidia import (
+from piper_kernels.attention._projected.convrot.int8_piper._nvidia import (
     tuning as nv_tuning,
 )
-from piper_kernels.attention._projected.convrot.int8_sparse_piper.contracts import (
+from piper_kernels.attention._projected.convrot.int8_piper.contracts import (
     ProjectionOperation,
 )
 

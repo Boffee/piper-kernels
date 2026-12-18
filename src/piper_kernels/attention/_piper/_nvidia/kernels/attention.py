@@ -1345,7 +1345,7 @@ def _store_sparse_epilogue(
 
 
 @gluon.jit(do_not_specialize=_NVIDIA_DO_NOT_SPECIALIZE)
-def sparse_piper_attention_nvidia_kernel(
+def piper_attention_nvidia_kernel(
     query_ptr,
     key_ptr,
     value_ptr,
@@ -1701,4 +1701,4 @@ def sparse_piper_attention_nvidia_kernel(
     )
 
 
-__all__ = ["sparse_piper_attention_nvidia_kernel"]
+__all__ = ["piper_attention_nvidia_kernel"]
