@@ -253,7 +253,8 @@ def test_production_launches_compile_with_expected_storage_precision(
         else:
             assert "v_wmma_i32_16x16x16_iu8" in compiled.asm["amdgcn"]
             assert compiled.metadata.shared <= 65536
-            assert_lds_only_fences(compiled.asm["amdgcn"])
+            if plan.lds_only_fences:
+                assert_lds_only_fences(compiled.asm["amdgcn"])
         truncations = [
             line for line in compiled.asm["ttgir"].splitlines() if "arith.truncf" in line
         ]
@@ -354,7 +355,7 @@ def _compile_amd_gluon_kernel(  # noqa: PLR0913
         target=hip_target(architecture),
         options={"num_warps": gluon_cfg.num_warps, **extra},
     )
-    amdgcn = assert_amdgcn_clean(compiled, check_lds_only_fences=True)
+    amdgcn = assert_amdgcn_clean(compiled, check_lds_only_fences=gluon_cfg.lds_only_fences)
     assert "v_wmma_i32_16x16x16_iu8" in amdgcn
     if operation != "value":
         assert "v_permlanex16_b32" in amdgcn

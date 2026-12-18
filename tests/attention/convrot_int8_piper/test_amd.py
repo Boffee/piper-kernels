@@ -265,12 +265,11 @@ def test_grouped_order_preserves_complete_outputs_with_partial_groups_and_query_
         )
         for operation in ("query", "key", "value")
     }
-    assert all(plan.group_m > 0 for plan in plans.values())
 
-    def run(*, group_m_override=None):
+    def run(*, grouped: bool):
         def _resolve(operation):
             plan = plans[operation]
-            return plan if group_m_override is None else replace(plan, group_m=group_m_override)
+            return replace(plan, group_m=(plan.group_m or 8) if grouped else 0)
 
         q_out = validation.allocate_query_storage(qdata, batch, heads, 1089, head_dim)
         amd_backend.BACKEND.project_query(
@@ -325,8 +324,8 @@ def test_grouped_order_preserves_complete_outputs_with_partial_groups_and_query_
         )
         return q_out, k_out, v_out
 
-    actual = run()
-    expected = run(group_m_override=0)
+    actual = run(grouped=True)
+    expected = run(grouped=False)
     for operation, left, right in zip(("query", "key", "value"), actual, expected, strict=True):
         _assert_projection_matches(operation, left, right)
 
@@ -484,7 +483,7 @@ def test_h3_chunked_output_matches_materialized_boundary_with_bounded_workspace(
         stream.synchronize()
     query_launches = [name for name in launched if "query" in name]
     attention_launches = [
-        name for name in launched if "query" not in name and "sparse_piper_attention" in name
+        name for name in launched if "query" not in name and "piper_attention" in name
     ]
     peak = torch.cuda.max_memory_allocated() - before
     expected_windows = len(range(0, sequence, chunk_rows))

@@ -8,8 +8,8 @@
         "arch": "gfx1201",
         "torch": "2.15.0+rocm10.2.0",
         "triton": "3.9.0",
-        "git": "d4aafa4d",
-        "src_hash": "1349a03bdb47",
+        "git": "2ecf6807",
+        "src_hash": "ae0e3b4cde6a",
         "zero_spill": true
       },
       "key": {
@@ -18,8 +18,8 @@
         "arch": "gfx1201",
         "torch": "2.15.0+rocm10.2.0",
         "triton": "3.9.0",
-        "git": "d4aafa4d",
-        "src_hash": "1349a03bdb47",
+        "git": "2ecf6807",
+        "src_hash": "ae0e3b4cde6a",
         "zero_spill": true
       },
       "value": {
@@ -28,8 +28,8 @@
         "arch": "gfx1201",
         "torch": "2.15.0+rocm10.2.0",
         "triton": "3.9.0",
-        "git": "d4aafa4d",
-        "src_hash": "1349a03bdb47",
+        "git": "2ecf6807",
+        "src_hash": "ae0e3b4cde6a",
         "zero_spill": true
       }
     },
@@ -52,9 +52,9 @@
         {
           "head_dim": 128,
           "gluon_eligible": true,
-          "cfg": {"kernel": "gluon", "block_m": 128, "block_k": 64, "heads_per_program": 1, "num_warps": 8, "num_stages": 2, "waves_per_eu": "4,8"}
+          "cfg": {"kernel": "gluon", "block_m": 128, "block_k": 64, "heads_per_program": 1, "num_warps": 8, "num_stages": 2, "waves_per_eu": "6,8"}
         },
-        {"head_dim": 128, "cfg": {"kernel": "triton", "block_m": 64, "block_k": 64, "heads_per_program": 1, "num_warps": 8, "num_stages": 3}}
+        {"head_dim": 128, "cfg": {"kernel": "triton", "block_m": 64, "block_k": 64, "heads_per_program": 1, "num_warps": 8, "num_stages": 2, "group_m": 0}}
       ]
     },
     "value": {
