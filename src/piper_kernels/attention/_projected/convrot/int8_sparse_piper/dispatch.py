@@ -12,7 +12,11 @@ from piper_kernels._residual import ResidualAdd
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention._sparse_piper import dispatch as attention_backend
 from piper_kernels.attention._sparse_piper._budget import _SparsePiperRatioProfile
-from piper_kernels.attention._sparse_piper.contracts import TILE_ROWS, validate_routing_mode
+from piper_kernels.attention._sparse_piper.contracts import (
+    TILE_ROWS,
+    DenseLaunchInputs,
+    validate_routing_mode,
+)
 from piper_kernels.attention._sparse_piper.validation import validate_output_dtype
 from piper_kernels.attention._validation import validate_attention_sinks
 from piper_kernels.ops._linear.convrot.int8 import dispatch as linear_backend
@@ -63,10 +67,14 @@ type QueryChunkProjector = Callable[[int, int], QueryOutput]
 class PreparedSparseAttentionContext:
     """Global launch state for query chunks that have not been projected yet."""
 
-    quantized_context: attention_backend.PreparedQuantizedSparsePiperContext
+    quantized_context: (
+        attention_backend.PreparedQuantizedSparsePiperContext
+        | attention_backend.PreparedQuantizedDensePiperContext
+    )
     sequence_length: int
     coarse_gate: torch.Tensor | None
     sinks: torch.Tensor | None = None
+    dense_launch: DenseLaunchInputs | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -186,10 +194,14 @@ def launch_query_projection_range(  # noqa: PLR0913, PLR0917
     head_dim: int | None = None,
     bias: torch.Tensor | None = None,
     validated_shape: tuple[int, int, int, int] | None = None,
+    emit_summaries: bool = True,
 ) -> QueryOutput:
     """Project a Q window from standalone operands or a validated attention context."""
     if validated_shape is None:
-        validate_routing_mode(routing_mode)
+        if emit_summaries:
+            validate_routing_mode(routing_mode)
+        elif block_lengths is not None:
+            raise ValueError("dense Q projection does not accept block_lengths")
         batch, sequence_length, heads = validate_query_inputs(
             input_qdata,
             input_scale,
@@ -210,13 +222,15 @@ def launch_query_projection_range(  # noqa: PLR0913, PLR0917
     else:
         batch, sequence_length, heads, head_dim = validated_shape
     if chunk_rows is None:
-        if sequence_length < TILE_ROWS:
+        if emit_summaries and sequence_length < TILE_ROWS:
             raise ValueError(f"Q projection requires at least {TILE_ROWS} sequence rows")
         chunk_rows = sequence_length
     validate_query_range(chunk_start, chunk_rows, sequence_length)
     if backend is None:
         backend = require_projection_backend(input_qdata, head_dim=head_dim)
-    out = allocate_query_storage(input_qdata, batch, heads, chunk_rows, head_dim)
+    out = allocate_query_storage(
+        input_qdata, batch, heads, chunk_rows, head_dim, emit_summaries=emit_summaries
+    )
     backend.project_query(
         SparseQueryOperands(
             input_qdata=input_qdata,
@@ -234,6 +248,7 @@ def launch_query_projection_range(  # noqa: PLR0913, PLR0917
             chunk_rows=chunk_rows,
             out=out,
             bias=bias,
+            emit_summaries=emit_summaries,
         )
     )
     return out
@@ -253,9 +268,13 @@ def launch_key_projection(  # noqa: PLR0913
     *,
     head_dim: int | None = None,
     bias: torch.Tensor | None = None,
+    emit_summaries: bool = True,
 ) -> KeyOutput:
     """Validate and launch fused ConvRot INT8 K projection into sparse-Piper storage."""
-    validate_routing_mode(routing_mode)
+    if emit_summaries:
+        validate_routing_mode(routing_mode)
+    elif block_lengths is not None:
+        raise ValueError("dense K projection does not accept block_lengths")
     batch, sequence_length, heads = validate_key_inputs(
         input_qdata,
         input_scale,
@@ -267,6 +286,7 @@ def launch_key_projection(  # noqa: PLR0913
         norm_epsilon=norm_epsilon,
         head_dim=head_dim,
         bias=bias,
+        emit_summaries=emit_summaries,
     )
     resolved_head_dim = resolve_head_dim(norm_weight, head_dim)
     validate_optional_block_lengths(
@@ -280,6 +300,7 @@ def launch_key_projection(  # noqa: PLR0913
         sequence_length,
         resolved_head_dim,
         routing_mode,
+        emit_summaries=emit_summaries,
     )
     backend.project_key(
         SparseKeyOperands(
@@ -295,6 +316,7 @@ def launch_key_projection(  # noqa: PLR0913
             block_lengths=block_lengths,
             out=out,
             bias=bias,
+            emit_summaries=emit_summaries,
         )
     )
     return out
@@ -420,6 +442,48 @@ def prepare_attention_context(  # noqa: PLR0913, PLR0917
     )
 
 
+def prepare_dense_attention_context(  # noqa: PLR0913
+    key: torch.Tensor,
+    key_scale: torch.Tensor,
+    key_center: torch.Tensor,
+    key_center_scale: torch.Tensor,
+    value: torch.Tensor,
+    value_scale_multiplier: torch.Tensor,
+    value_mean: torch.Tensor,
+    *,
+    key_sequence_length: int,
+    query_sequence_length: int,
+    num_query_heads: int,
+    dense_launch: DenseLaunchInputs,
+    sinks: torch.Tensor | None = None,
+) -> PreparedSparseAttentionContext:
+    """Prepare global K/V state for bounded, independently projected dense Q chunks."""
+    quantized_context = attention_backend.prepare_quantized_dense_piper_context(
+        key,
+        key_scale,
+        key_center,
+        key_center_scale,
+        value,
+        value_scale_multiplier,
+        value_mean,
+        logical_sequence_length=key_sequence_length,
+        num_query_heads=num_query_heads,
+    )
+    validate_attention_sinks(
+        "sparse Piper",
+        sinks,
+        heads=quantized_context.kernel_context.resolved_query_heads,
+        device=key.device,
+    )
+    return PreparedSparseAttentionContext(
+        quantized_context=quantized_context,
+        sequence_length=query_sequence_length,
+        coarse_gate=None,
+        sinks=sinks,
+        dense_launch=dense_launch,
+    )
+
+
 def launch_projected_query_chunk(
     prepared: PreparedSparseAttentionContext,
     project_query_chunk: QueryChunkProjector,
@@ -429,8 +493,26 @@ def launch_projected_query_chunk(
     *,
     coarse_gate: torch.Tensor | None = None,
 ) -> None:
-    """Project, route, and launch sparse attention for one sequence window."""
+    """Project, optionally route, and launch K64 attention for one sequence window."""
     query, query_scale, query_summary = project_query_chunk(global_start, rows)
+    if isinstance(
+        prepared.quantized_context,
+        attention_backend.PreparedQuantizedDensePiperContext,
+    ):
+        local_attention = attention_backend.prepare_quantized_dense_piper_query(
+            prepared.quantized_context,
+            query,
+            query_scale,
+            global_block_offset=global_start // TILE_ROWS,
+            logical_sequence_length=rows,
+        )
+        attention_backend.launch_quantized_sparse_piper_attention(
+            local_attention,
+            attention_chunk.transpose(1, 2),
+            sinks=prepared.sinks,
+            dense=prepared.dense_launch,
+        )
+        return
     local_attention, coarse_output = attention_backend.prepare_quantized_sparse_piper_query(
         prepared.quantized_context,
         query,
@@ -460,9 +542,15 @@ def run_chunked_projected_query_attention_output(
     reuse_output_for_attention: bool = False,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Project, route, attend, and consume one bounded Q window at a time."""
+    """Project, optionally route, attend, and consume one bounded Q window at a time."""
     validate_output_dtype(output_dtype)
-    has_coarse_residual = prepared.quantized_context.pooled_value is not None
+    has_coarse_residual = (
+        isinstance(
+            prepared.quantized_context,
+            attention_backend.PreparedQuantizedSparsePiperContext,
+        )
+        and prepared.quantized_context.pooled_value is not None
+    )
     coarse_gate = prepared.coarse_gate
     if has_coarse_residual and (coarse_gate is None) == (project_coarse_gate_chunk is None):
         raise ValueError("coarse attention requires exactly one coarse gate source")
@@ -545,42 +633,68 @@ def _run_validated_output_pipeline(
     *,
     residual_add: ResidualAdd | None = None,
 ) -> torch.Tensor:
-    """Lifetime-chunk Q through routing, attention, and ConvRot INT8 output."""
+    """Lifetime-chunk Q through optional routing, K64 attention, and ConvRot INT8 output."""
     projection_backend = require_projection_backend(
         operands.query_input, head_dim=validated.head_dim
     )
     backend = require_output_backend(operands.key)
-    resolved_profile = (
-        _SparsePiperRatioProfile(operands.ratio_profile.expand_units(validated.total_heads))
-        if operands.ratio_profile.is_scalar
-        else operands.ratio_profile
-    )
-    prepared = prepare_attention_context(
-        operands.key,
-        operands.key_scale,
-        operands.key_center,
-        operands.key_center_scale,
-        operands.key_summary,
-        operands.key_aux,
-        operands.value,
-        operands.value_scale_multiplier,
-        operands.value_mean,
-        resolved_profile,
-        operands.sparse_key_blocks,
-        operands.logical_sequence_length,
-        operands.routing_mode,
-        operands.block_lengths,
-        operands.coarse_gate,
-        operands.coarse_scale,
-        operands.coarse_key_blocks,
-        operands.sparse_query_blocks,
-        has_projected_coarse_gate=validated.has_projected_gate,
-        force_block_indices=operands.force_block_indices,
-        force_block_counts=operands.force_block_counts,
-        start_head=validated.start_head,
-        end_head=validated.end_head,
-        sinks=operands.sinks,
-    )
+    if validated.batch == 0:
+        if residual_add is not None:
+            return residual_add.base
+        return operands.key.new_empty(
+            (0, validated.sequence_length, operands.weight_qdata.shape[0]),
+            dtype=operands.output_dtype,
+        )
+    if operands.is_dense:
+        assert validated.dense_launch is not None
+        prepared = prepare_dense_attention_context(
+            operands.key,
+            operands.key_scale,
+            operands.key_center,
+            operands.key_center_scale,
+            operands.value,
+            operands.value_scale_multiplier,
+            operands.value_mean,
+            key_sequence_length=operands.logical_sequence_length,
+            query_sequence_length=validated.sequence_length,
+            num_query_heads=validated.heads,
+            dense_launch=validated.dense_launch,
+            sinks=operands.sinks,
+        )
+    else:
+        assert operands.key_summary is not None
+        assert operands.key_aux is not None
+        resolved_profile = (
+            _SparsePiperRatioProfile(operands.ratio_profile.expand_units(validated.total_heads))
+            if operands.ratio_profile.is_scalar
+            else operands.ratio_profile
+        )
+        prepared = prepare_attention_context(
+            operands.key,
+            operands.key_scale,
+            operands.key_center,
+            operands.key_center_scale,
+            operands.key_summary,
+            operands.key_aux,
+            operands.value,
+            operands.value_scale_multiplier,
+            operands.value_mean,
+            resolved_profile,
+            operands.sparse_key_blocks,
+            operands.logical_sequence_length,
+            operands.routing_mode,
+            operands.block_lengths,
+            operands.coarse_gate,
+            operands.coarse_scale,
+            operands.coarse_key_blocks,
+            operands.sparse_query_blocks,
+            has_projected_coarse_gate=validated.has_projected_gate,
+            force_block_indices=operands.force_block_indices,
+            force_block_counts=operands.force_block_counts,
+            start_head=validated.start_head,
+            end_head=validated.end_head,
+            sinks=operands.sinks,
+        )
     validated_shape = (
         validated.batch,
         validated.sequence_length,
@@ -596,7 +710,7 @@ def _run_validated_output_pipeline(
     resolved_chunk_rows = (
         select_workspace_query_chunk_rows(
             validated_shape,
-            alignment=TILE_ROWS,
+            alignment=2 * TILE_ROWS if operands.is_dense else TILE_ROWS,
             device=operands.key.device,
             output_dtype=operands.output_dtype,
             allocates_attention_buffer=(
@@ -670,6 +784,7 @@ def _project_query_window(
         head_dim=validated_shape[3],
         bias=operands.query_bias,
         validated_shape=validated_shape,
+        emit_summaries=not operands.is_dense,
     )
 
 
@@ -704,6 +819,7 @@ __all__ = [
     "launch_query_projection_range",
     "launch_value_projection",
     "prepare_attention_context",
+    "prepare_dense_attention_context",
     "require_output_backend",
     "require_projection_backend",
     "run_chunked_projected_query_attention_output",

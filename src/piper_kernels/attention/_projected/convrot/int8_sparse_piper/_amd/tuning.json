@@ -2,9 +2,36 @@
   "gfx1201": {
     "provenance": {
       "source": "manual",
-      "query": {"source": "autotuned", "gpu": "AMD Radeon RX 9070 XT", "arch": "gfx1201", "torch": "2.15.0+rocm10.2.0", "triton": "3.9.0", "git": "4258fc64"},
-      "key": {"source": "autotuned", "gpu": "AMD Radeon RX 9070 XT", "arch": "gfx1201", "torch": "2.15.0+rocm10.2.0", "triton": "3.9.0", "git": "4258fc64"},
-      "value": {"source": "autotuned", "gpu": "AMD Radeon RX 9070 XT", "arch": "gfx1201", "torch": "2.15.0+rocm10.2.0", "triton": "3.9.0", "git": "4258fc64"}
+      "query": {
+        "source": "autotuned",
+        "gpu": "AMD Radeon RX 9070 XT",
+        "arch": "gfx1201",
+        "torch": "2.15.0+rocm10.2.0",
+        "triton": "3.9.0",
+        "git": "d4aafa4d",
+        "src_hash": "1349a03bdb47",
+        "zero_spill": true
+      },
+      "key": {
+        "source": "autotuned",
+        "gpu": "AMD Radeon RX 9070 XT",
+        "arch": "gfx1201",
+        "torch": "2.15.0+rocm10.2.0",
+        "triton": "3.9.0",
+        "git": "d4aafa4d",
+        "src_hash": "1349a03bdb47",
+        "zero_spill": true
+      },
+      "value": {
+        "source": "autotuned",
+        "gpu": "AMD Radeon RX 9070 XT",
+        "arch": "gfx1201",
+        "torch": "2.15.0+rocm10.2.0",
+        "triton": "3.9.0",
+        "git": "d4aafa4d",
+        "src_hash": "1349a03bdb47",
+        "zero_spill": true
+      }
     },
     "query": {
       "rules": [
@@ -21,24 +48,20 @@
           "gluon_eligible": true,
           "cfg": {"kernel": "gluon", "block_m": 128, "block_k": 64, "heads_per_program": 2, "num_warps": 8, "num_stages": 2, "waves_per_eu": "6,8"}
         },
-        {"head_dim": 64, "cfg": {"kernel": "triton", "block_m": 128, "block_k": 128, "heads_per_program": 1, "num_warps": 8, "num_stages": 2}},
+        {"head_dim": 64, "cfg": {"kernel": "triton", "block_m": 64, "block_k": 64, "heads_per_program": 2, "num_warps": 8, "num_stages": 2}},
         {
           "head_dim": 128,
           "gluon_eligible": true,
-          "cfg": {"kernel": "gluon", "block_m": 128, "block_k": 64, "heads_per_program": 1, "num_warps": 8, "num_stages": 2, "waves_per_eu": "6,8"}
+          "cfg": {"kernel": "gluon", "block_m": 128, "block_k": 64, "heads_per_program": 1, "num_warps": 8, "num_stages": 2, "waves_per_eu": "4,8"}
         },
-        {"head_dim": 128, "cfg": {"kernel": "triton", "block_m": 64, "block_k": 64, "heads_per_program": 1, "num_warps": 8, "num_stages": 2}}
+        {"head_dim": 128, "cfg": {"kernel": "triton", "block_m": 64, "block_k": 64, "heads_per_program": 1, "num_warps": 8, "num_stages": 3}}
       ]
     },
     "value": {
       "rules": [
         {"head_dim": 64, "gluon_eligible": true, "cfg": {"kernel": "gluon", "block_m": 128, "block_k": 64, "heads_per_program": 2, "num_warps": 8, "num_stages": 2}},
         {"head_dim": 64, "cfg": {"kernel": "triton", "block_m": 128, "block_k": 64, "heads_per_program": 2, "num_warps": 8, "num_stages": 2}},
-        {
-          "head_dim": 128,
-          "gluon_eligible": true,
-          "cfg": {"kernel": "gluon", "block_m": 128, "block_k": 64, "heads_per_program": 1, "num_warps": 8, "num_stages": 2, "waves_per_eu": "4,8"}
-        },
+        {"head_dim": 128, "gluon_eligible": true, "cfg": {"kernel": "gluon", "block_m": 128, "block_k": 64, "heads_per_program": 1, "num_warps": 8, "num_stages": 2}},
         {"head_dim": 128, "cfg": {"kernel": "triton", "block_m": 128, "block_k": 64, "heads_per_program": 1, "num_warps": 8, "num_stages": 3}}
       ]
     }

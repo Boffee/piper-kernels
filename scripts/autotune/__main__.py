@@ -256,12 +256,20 @@ def _emit_stage_result(
     rules: tuple[Any, ...] | None = None
     patch: object = MISSING
     tag_types = getattr(defn.tuning, "TAG_TYPES", MappingProxyType({}))
+    parity_rejected = [r for r in report.results if r.prod_rejected == "parity"]
+    can_write = write and defn.is_writable and not parity_rejected
+    if write and parity_rejected:
+        shapes = ", ".join(str(r.shape) for r in parity_rejected)
+        sys.stdout.write(
+            f"[REFUSED WRITE] {defn.stage_id}: prod failed parity on {shapes}; "
+            "fix the kernel or harness parity check before persisting tuning rules.\n"
+        )
     if defn.build_rules is not None:
         rules = defn.build_rules(report)
         sys.stdout.write(f"\n{defn.rules_field or 'rules'}:\n")
         for rule in rules:
             sys.stdout.write(f"    {json.dumps(to_json_data(rule, tag_types=tag_types))}\n")
-        if write and defn.is_writable:
+        if can_write:
             dest, changed = write_stage_rules(defn, target, rules, provenance=provenance)
             sys.stdout.write(
                 f"[{'UPDATED' if changed else 'UNCHANGED'}] {dest}::{defn.rules_field}\n"
@@ -270,14 +278,16 @@ def _emit_stage_result(
         patch = defn.build_patch(report)
         sys.stdout.write(f"\n{defn.patch_field or 'patch'}:\n")
         sys.stdout.write(f"    {json.dumps(to_json_data(patch, tag_types=tag_types))}\n")
-        if write and defn.is_writable:
+        if can_write:
             dest, changed = write_stage_patch(defn, target, patch, provenance=provenance)
             sys.stdout.write(
                 f"[{'UPDATED' if changed else 'UNCHANGED'}] {dest}::{defn.patch_field}\n"
             )
-    elif write:
+    elif write and not parity_rejected:
         sys.stdout.write(f"[SKIP WRITE] {defn.stage_id} emits a report only.\n")
     sys.stdout.write("\n")
+    if write and parity_rejected:
+        raise SystemExit(1)
     return report_to_dict(
         report, stage_id=defn.stage_id, rules=rules, patch=patch, tag_types=tag_types
     )

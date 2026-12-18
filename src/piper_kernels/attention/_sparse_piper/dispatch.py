@@ -489,6 +489,74 @@ def prepare_quantized_sparse_piper_query(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class PreparedQuantizedDensePiperContext:
+    """Global dense K64-attention state used by independently produced Q chunks."""
+
+    kernel_context: PreparedContextOperands
+    backend: SparsePiperBackend
+
+
+def prepare_quantized_dense_piper_context(
+    key: torch.Tensor,
+    key_scale: torch.Tensor,
+    key_center: torch.Tensor,
+    key_center_scale: torch.Tensor,
+    value: torch.Tensor,
+    value_scale_multiplier: torch.Tensor,
+    value_mean: torch.Tensor,
+    *,
+    logical_sequence_length: int,
+    num_query_heads: int,
+    backend: SparsePiperBackend | None = None,
+) -> PreparedQuantizedDensePiperContext:
+    """Prepare global K/V state for dense full-keep K64 attention over Q chunks."""
+    resolved_backend = require_attention_backend(key) if backend is None else backend
+    kernel_context = _prepare_sparse_piper_context_from_quantized(
+        key,
+        key_scale,
+        key_center,
+        key_center_scale,
+        value,
+        value_scale_multiplier,
+        value_mean,
+        None,
+        None,
+        sparse_key_blocks=0,
+        routes_per_query=0,
+        logical_sequence_length=logical_sequence_length,
+        per_query_routes=False,
+        num_query_heads=num_query_heads,
+    )
+    return PreparedQuantizedDensePiperContext(
+        kernel_context=kernel_context,
+        backend=resolved_backend,
+    )
+
+
+def prepare_quantized_dense_piper_query(
+    context: PreparedQuantizedDensePiperContext,
+    query: torch.Tensor,
+    query_scale: torch.Tensor,
+    *,
+    global_block_offset: int,
+    logical_sequence_length: int,
+) -> PreparedSparseOperands:
+    """Bind one compact quantized Q chunk against dense K64 K/V state."""
+    return PreparedSparseOperands(
+        context=context.kernel_context,
+        query=_prepare_sparse_piper_query_from_quantized(
+            query,
+            query_scale,
+            None,
+            context.kernel_context,
+            global_block_offset=global_block_offset,
+            logical_sequence_length=logical_sequence_length,
+        ),
+        backend=context.backend,
+    )
+
+
 def _normalize_dense_window(
     is_causal: bool,
     window_left: int | None,
@@ -629,9 +697,12 @@ def launch_quantized_sparse_piper_attention(
 
 
 __all__ = [
+    "PreparedQuantizedDensePiperContext",
     "PreparedQuantizedSparsePiperContext",
     "build_force_block_bitmask",
     "launch_quantized_sparse_piper_attention",
+    "prepare_quantized_dense_piper_context",
+    "prepare_quantized_dense_piper_query",
     "prepare_quantized_sparse_piper_context",
     "prepare_quantized_sparse_piper_query",
     "require_attention_backend",

@@ -1,7 +1,6 @@
 """NVIDIA projects D128 heads with Gluon kernels and other shapes with the Triton launchers."""
 
 from contextlib import nullcontext
-from dataclasses import replace
 from unittest.mock import MagicMock, Mock
 
 import pytest
@@ -22,6 +21,9 @@ from piper_kernels.attention._projected.convrot.int8_sparse_piper._nvidia import
 )
 from piper_kernels.attention._projected.convrot.int8_sparse_piper._nvidia import (
     launch as nv_launch,
+)
+from piper_kernels.attention._projected.convrot.int8_sparse_piper._nvidia import (
+    tuning as nv_tuning,
 )
 from piper_kernels.attention._projected.convrot.int8_sparse_piper.reference import (
     reconstruct_key_center,
@@ -68,6 +70,7 @@ def _outputs(
     heads=3,
     head_dim=128,
     mean_routing=False,
+    emit_summaries=True,
 ):
     """Allocate sentinel-filled outputs, so unwritten elements compare equal."""
 
@@ -82,24 +85,47 @@ def _outputs(
 
     storage_tiles = storage // 64
     if operation == "query":
+        summary_shape = (batch, heads, storage_tiles, head_dim) if emit_summaries else (0,)
         return (
             filled((batch, heads, storage, head_dim), torch.int8),
             filled((batch, heads, storage)),
-            filled((batch, heads, storage_tiles, head_dim)),
+            filled(summary_shape),
         )
     if operation == "key":
+        summary_shape = (batch, heads, storage_tiles, head_dim) if emit_summaries else (0,)
+        aux_shape = (
+            (batch, heads, 0 if mean_routing else storage_tiles, head_dim)
+            if emit_summaries
+            else (0,)
+        )
         return (
             filled((batch, heads, storage, head_dim), torch.int8),
             filled((batch, heads, storage)),
             filled((batch, heads, storage_tiles, 2, head_dim), torch.int8),
             filled((batch, heads, storage_tiles, 2)),
-            filled((batch, heads, storage_tiles, head_dim)),
-            filled((batch, heads, 0 if mean_routing else storage_tiles, head_dim)),
+            filled(summary_shape),
+            filled(aux_shape),
         )
     return (
         filled((batch, heads, storage_tiles, head_dim, 64), torch.int8),
         filled((batch, heads, storage)),
         filled((batch, heads, storage_tiles, head_dim), torch.bfloat16),
+    )
+
+
+def _gluon_plan(kernel: str) -> contracts.SparseProjectionPlan:
+    return contracts.SparseProjectionPlan(
+        accel_backend="cuda",
+        kernel=kernel,
+        block_m=128,
+        block_k=64,
+        heads_per_program=1,
+        num_warps=4,
+        num_stages=3,
+        group_m=0,
+        round_rsqrt_to_nearest=True,
+        lds_only_fences=False,
+        waves_per_eu=None,
     )
 
 
@@ -124,7 +150,7 @@ def _default_plan(
     )
 
 
-def _launch(
+def _launch(  # noqa: PLR0913
     launcher,
     operation,
     operands,
@@ -136,6 +162,7 @@ def _launch(
     window=(64, 129),
     plan=None,
     row_blocks=(0, None),
+    emit_summaries=True,
 ):
     start_row_block, num_row_blocks = row_blocks
     input_qdata, input_scale, weight_qdata, weight_scale, *_ = operands
@@ -156,6 +183,7 @@ def _launch(
             chunk_rows=window[1],
             out=out,
             bias=bias,
+            emit_summaries=emit_summaries,
         )
         launcher.project_query(op_operands, plan=plan)
     elif operation == "key":
@@ -174,6 +202,7 @@ def _launch(
             bias=bias,
             start_row_block=start_row_block,
             num_row_blocks=num_row_blocks,
+            emit_summaries=emit_summaries,
         )
         launcher.project_key(op_operands, plan=plan)
     else:
@@ -221,24 +250,19 @@ def test_every_target_uses_gluon_only_for_supported_projections(
             head_dim=head_dim,
             rotary_dim=0 if operation == "value" else rotary_dim,
         )
-        triton_fallback = _default_plan(
-            operands[0],
-            _operands("cuda:0", input_features=input_features, head_dim=128)[2],
-            operation=operation,
-            head_dim=64,
-            rotary_dim=0,
-        )
     # V has no RoPE, so only its head and input widths matter.
-    uses_gluon = supported or (
+    gluon_eligible = supported or (
         operation == "value" and head_dim == 128 and input_features % 64 == 0
     )
-    if uses_gluon:
-        expected_kernel = "gluon_tma" if capability == (12, 0) else "gluon_async_copy"
-        assert plan.kernel == expected_kernel
-    else:
+    arch_name = f"sm{capability[0]}{capability[1]}"
+    expected_cfg = nv_tuning.match_projection_rule(
+        getattr(nv_tuning.ARCH_TUNINGS[arch_name], operation),
+        head_dim=head_dim,
+        gluon_eligible=gluon_eligible,
+    )
+    assert plan.kernel == expected_cfg.kernel
+    if not gluon_eligible:
         assert plan.kernel == "triton"
-        if head_dim == 128:
-            assert plan == triton_fallback
 
 
 @pytest.mark.gpu
@@ -276,9 +300,20 @@ def test_public_sparse_ops_dispatch_gluon_and_tail_launches_on_hardware(
             torch.cuda.synchronize()
         return names
 
-    gluon_launches = trace(operands, block_lengths)
-    assert gluon_launches.count(f"int8_sparse_piper_project_{operation}_nvidia_kernel") == 2
-    assert f"int8_sparse_piper_project_{operation}_kernel" not in gluon_launches
+    plan = _default_plan(
+        operands[0],
+        operands[2],
+        operation=operation,
+        head_dim=128,
+        rotary_dim=0 if operation == "value" else 96,
+    )
+    aligned_launches = trace(operands, block_lengths)
+    if plan.uses_gluon:
+        assert aligned_launches.count(f"int8_sparse_piper_project_{operation}_nvidia_kernel") == 2
+        assert f"int8_sparse_piper_project_{operation}_kernel" not in aligned_launches
+    else:
+        assert f"int8_sparse_piper_project_{operation}_nvidia_kernel" not in aligned_launches
+        assert f"int8_sparse_piper_project_{operation}_kernel" in aligned_launches
 
     unaligned_sequence = 256 if with_block_lengths else 193
     unaligned_lengths = (
@@ -303,18 +338,7 @@ def test_sm120_tma_launches_use_descriptors_and_skip_empty_batches(monkeypatch, 
     descriptors = [object(), object()]
     descriptor_builder = Mock(side_effect=descriptors)
     monkeypatch.setattr(gluon_tma, "build_matrix_descriptor", descriptor_builder)
-    tma_plan = nv_backend.BACKEND.plan_projection(
-        _SM120_TARGET,
-        contracts.SparseProjectionInputs(
-            operation=operation,
-            input_features=256,
-            head_dim=128,
-            heads=3,
-            rotary_dim=96,
-            operands_aligned=True,
-        ),
-    )
-    assert tma_plan.kernel == "gluon_tma"
+    tma_plan = _gluon_plan("gluon_tma")
     with FakeTensorMode():
         operands = _operands("cuda:1", batch=1, sequence=128)
         out = _outputs(operation, "cuda:1", storage=128, batch=1)
@@ -447,7 +471,8 @@ def test_gluon_projections_match_the_triton_launchers(operation, case):
         plan=triton_plan,
         **options,
     )
-    _launch(nv_backend.BACKEND, operation, operands, actual, **options)
+    gluon_plan = _gluon_plan("gluon_tma" if exact_sm120_available() else "gluon_async_copy")
+    _launch(nv_backend.BACKEND, operation, operands, actual, plan=gluon_plan, **options)
 
     _assert_matches(actual, expected, operation)
 
@@ -590,10 +615,9 @@ def test_sm120_tma_projections_match_async_copy(operation, input_features, mean_
     bias = torch.randn(heads * 128, device="cuda").bfloat16() if mean_routing else None
     window = (64, 129)
     storage = _padded_sequence_length(window[1] if operation == "query" else sequence)
-    plan = _default_plan(operands[0], operands[2], operation=operation, head_dim=128, rotary_dim=96)
-    assert plan.kernel == "gluon_tma"
+    plan = _gluon_plan("gluon_tma")
     outputs = []
-    for execution_plan in (plan, replace(plan, kernel="gluon_async_copy")):
+    for execution_plan in (plan, _gluon_plan("gluon_async_copy")):
         out = _outputs(
             operation, "cuda", storage=storage, batch=batch, heads=heads, mean_routing=mean_routing
         )
@@ -621,8 +645,7 @@ def test_sm120_tma_graph_capture_and_replay(operation):
     batch, sequence, heads = 2, 193, 3
     operands = _operands("cuda", batch=batch, sequence=sequence, heads=heads, input_features=256)
     storage = _padded_sequence_length(sequence)
-    plan = _default_plan(operands[0], operands[2], operation=operation, head_dim=128, rotary_dim=96)
-    assert plan.kernel == "gluon_tma"
+    plan = _gluon_plan("gluon_tma")
     actual = _outputs(operation, "cuda", storage=storage, batch=batch, heads=heads)
     expected = _outputs(operation, "cuda", storage=storage, batch=batch, heads=heads)
     _launch(nv_backend.BACKEND, operation, operands, actual, window=(0, sequence), plan=plan)
@@ -657,9 +680,7 @@ def test_gluon_partial_row_block_launches_match_full_and_preserve_guards(
         else None
     )
     bias = torch.randn(heads * 128, device="cuda").bfloat16()
-    plan = _default_plan(operands[0], operands[2], operation=operation, head_dim=128, rotary_dim=96)
-    assert plan.uses_gluon
-    execution_plan = replace(plan, kernel=kernel)
+    execution_plan = _gluon_plan(kernel)
     assert (
         nv_backend.BACKEND.partial_row_block_size(
             operands[0], operands[2], operation=operation, head_dim=128, rotary_dim=96
@@ -715,3 +736,43 @@ def test_gluon_partial_row_block_launches_match_full_and_preserve_guards(
         )
     for actual_t, expected_t in zip(partial, expected, strict=True):
         assert torch.equal(actual_t.view(torch.uint8), expected_t.view(torch.uint8))
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not exact_sm120_available(), reason="requires exact NVIDIA SM120")
+@pytest.mark.parametrize("operation", ["query", "key"])
+@pytest.mark.parametrize("sequence", [1, 17, 63, 128, 193])
+def test_sm120_tma_dense_no_summary_matches_async_copy(operation, sequence):
+    torch.manual_seed(2028 + sequence)
+    batch, heads = 2, 3
+    operands = _operands("cuda", batch=batch, sequence=sequence, heads=heads, input_features=256)
+    bias = torch.randn(heads * 128, device="cuda").bfloat16()
+    storage = _padded_sequence_length(sequence)
+    plan = _gluon_plan("gluon_tma")
+    outputs = []
+    for execution_plan in (plan, _gluon_plan("gluon_async_copy")):
+        out = _outputs(
+            operation, "cuda", storage=storage, batch=batch, heads=heads, emit_summaries=False
+        )
+        _launch(
+            nv_backend.BACKEND,
+            operation,
+            operands,
+            out,
+            bias=bias,
+            window=(0, sequence),
+            plan=execution_plan,
+            emit_summaries=False,
+        )
+        outputs.append(out)
+    for actual, expected in zip(*outputs, strict=True):
+        if actual.dtype is torch.int8:
+            assert torch.equal(actual, expected)
+        elif actual.numel():
+            torch.testing.assert_close(actual, expected, rtol=1e-6, atol=1e-8)
+    if operation == "query":
+        assert outputs[0][2].shape == (0,)
+        assert torch.count_nonzero(outputs[0][1][:, :, sequence:]) == 0
+    else:
+        assert outputs[0][4].shape == (0,)
+        assert outputs[0][5].shape == (0,)

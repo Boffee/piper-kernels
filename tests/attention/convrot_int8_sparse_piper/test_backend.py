@@ -128,10 +128,10 @@ def _call(
 def test_projection_selection_uses_operand_target_and_keeps_support_closed(
     monkeypatch, backend, arch, expected_target, head_dim, platform
 ):
-    _mock_target(monkeypatch, backend, arch, platform=platform)
     supported = expected_target and (backend != "hip" or platform in ("linux", "win32"))
     with FakeTensorMode():
         operand = torch.empty((1,), device="cpu" if backend == "cpu" else "cuda:0")
+        _mock_target(monkeypatch, backend, arch, platform=platform)
         selected = dispatch.select_projection_backend(operand, head_dim=head_dim)
         assert (selected is not None) is supported
 
@@ -666,7 +666,12 @@ def test_amd_policy_and_gluon_eligibility_contracts():
         assert d128_plan.kernel == "gluon"
         assert d128_plan.block_m == 128
         assert d128_plan.heads_per_program == 1
-        assert d128_plan.waves_per_eu == "6,8"
+        assert (
+            d128_plan.waves_per_eu
+            == amd_tuning.match_projection_rule(
+                amd_tuning.ARCH_TUNINGS["gfx1201"].key, head_dim=128, gluon_eligible=True
+            ).waves_per_eu
+        )
         assert (
             backend.partial_row_block_size(
                 q_in, w_d64_even, operation="key", head_dim=64, rotary_dim=48, target=rdna4
@@ -687,7 +692,9 @@ def test_amd_policy_and_gluon_eligibility_contracts():
             backend.partial_row_block_size(
                 q_in, w_d64_odd, operation="key", head_dim=64, target=rdna4
             )
-            == 128
+            == amd_tuning.match_projection_rule(
+                amd_tuning.ARCH_TUNINGS["gfx1201"].key, head_dim=64, gluon_eligible=False
+            ).block_m
         )
 
 
@@ -949,3 +956,176 @@ def test_sparse_gate_uses_selected_projection_operation(monkeypatch):
     assert torch.all(output[:, 2] == -999)
     assert backend.prepare_input.call_count == 0
     assert backend.linear_prepared.call_count == 2
+
+
+def test_dense_mode_validation_and_empty_summary_allocations(monkeypatch):
+    mock_cuda_target(monkeypatch, (12, 0))
+    with FakeTensorMode():
+        operands = _operands(sequence=17, heads=4, head_dim=64, input_features=128, device="cuda:0")
+        q_key, q_scale, q_center, q_cs, q_sum, q_aux = ops._project_key_op_fake(
+            *operands, 1e-5, 0, head_dim=64, emit_summaries=False
+        )
+        assert q_key.shape == (2, 4, 64, 64)
+        assert q_scale.shape == (2, 4, 64)
+        assert q_center.shape == (2, 4, 1, 2, 64)
+        assert q_cs.shape == (2, 4, 1, 2)
+        assert q_sum.shape == (0,)
+        assert q_aux.shape == (0,)
+
+        v_out = ops._project_value_op_fake(*operands[:4], None, 64)
+        assert v_out[0].shape == (2, 4, 1, 64, 64)
+
+        # Cross-attention (S_q=23, S_k=17) with sliding window validates cleanly in dense mode.
+        q_ops = _operands(sequence=23, heads=4, head_dim=64, input_features=128, device="cuda:0")
+        w_o = torch.empty((256, 256), device="cuda:0", dtype=torch.int8)
+        w_os = torch.empty((256, 1), device="cuda:0", dtype=torch.float32)
+        out = ops._projected_query_attention_output_op_fake(
+            *q_ops,
+            1e-5,
+            64**-0.5,
+            q_key,
+            q_scale,
+            q_center,
+            q_cs,
+            None,
+            None,
+            *v_out,
+            contracts.DENSE_RATIO_PROFILE,
+            0,
+            17,
+            0,
+            w_o,
+            w_os,
+            None,
+            64,
+            output_dtype=torch.bfloat16,
+            is_dense=True,
+            window_left=8,
+            window_right=4,
+        )
+        assert out.shape == (2, 23, 256)
+        assert out.dtype is torch.bfloat16
+
+        # Causal dense mode rejects S_q != S_k.
+        with pytest.raises(ValueError, match="equal query and key sequence lengths"):
+            ops._projected_query_attention_output_op_fake(
+                *q_ops,
+                1e-5,
+                64**-0.5,
+                q_key,
+                q_scale,
+                q_center,
+                q_cs,
+                None,
+                None,
+                *v_out,
+                contracts.DENSE_RATIO_PROFILE,
+                0,
+                17,
+                0,
+                w_o,
+                w_os,
+                None,
+                64,
+                output_dtype=torch.bfloat16,
+                is_dense=True,
+                is_causal=True,
+            )
+
+        # Dense mode rejects sparse-only flags and sparse mode rejects causal/window flags.
+        with pytest.raises(ValueError, match="sparse_key_blocks == 0"):
+            ops._projected_query_attention_output_op_fake(
+                *operands,
+                1e-5,
+                64**-0.5,
+                q_key,
+                q_scale,
+                q_center,
+                q_cs,
+                None,
+                None,
+                *v_out,
+                contracts.DENSE_RATIO_PROFILE,
+                1,
+                17,
+                0,
+                w_o,
+                w_os,
+                None,
+                64,
+                output_dtype=torch.bfloat16,
+                is_dense=True,
+            )
+
+        with pytest.raises(ValueError, match="does not support causal or sliding-window masks"):
+            ops._projected_query_attention_output_op_fake(
+                *operands,
+                1e-5,
+                64**-0.5,
+                q_key,
+                q_scale,
+                q_center,
+                q_cs,
+                q_sum,
+                q_aux,
+                *v_out,
+                _DEFAULT_PROFILE,
+                1,
+                17,
+                0,
+                w_o,
+                w_os,
+                None,
+                64,
+                output_dtype=torch.bfloat16,
+                is_dense=False,
+                is_causal=True,
+            )
+
+
+def test_reference_projections_support_dense_no_summary_mode():
+    torch.manual_seed(29)
+    batch, seq, heads, head_dim, width = 1, 17, 2, 64, 64
+    x = torch.randint(-64, 64, (batch, seq, width), dtype=torch.int8)
+    xs = torch.rand((batch, seq), dtype=torch.float32) * 0.01 + 0.001
+    w = torch.randint(-64, 64, (heads * head_dim, width), dtype=torch.int8)
+    ws = torch.rand((heads * head_dim, 1), dtype=torch.float32) * 0.01 + 0.001
+    norm = torch.rand((head_dim,), dtype=torch.bfloat16) + 0.5
+    angles = torch.rand((seq, 48), dtype=torch.float32)
+    cos, sin = angles.cos(), angles.sin()
+
+    q_out = reference.reference_project_query(
+        x,
+        xs,
+        w,
+        ws,
+        norm,
+        cos,
+        sin,
+        head_dim=head_dim,
+        norm_epsilon=1e-5,
+        softmax_scale=head_dim**-0.5,
+        routing_mode=0,
+        emit_summaries=False,
+    )
+    assert q_out[0].shape == (batch, heads, 64, head_dim)
+    assert q_out[1].shape == (batch, heads, 64)
+    assert q_out[2].shape == (0,)
+
+    k_out = reference.reference_project_key(
+        x,
+        xs,
+        w,
+        ws,
+        norm,
+        cos,
+        sin,
+        head_dim=head_dim,
+        norm_epsilon=1e-5,
+        routing_mode=0,
+        emit_summaries=False,
+    )
+    assert k_out[0].shape == (batch, heads, 64, head_dim)
+    assert k_out[1].shape == (batch, heads, 64)
+    assert k_out[4].shape == (0,)
+    assert k_out[5].shape == (0,)

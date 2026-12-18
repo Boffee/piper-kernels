@@ -21,7 +21,6 @@ from ._helpers import (
 FOUR_ROLE_FEATURES: frozenset[str] = frozenset(
     {
         "attention/_piper",
-        "attention/_projected/convrot/int8_piper",
         "attention/_projected/convrot/int8_sparse_piper",
         "attention/_qkv_prepare",
         "attention/_sparse_indexer",
@@ -153,7 +152,7 @@ PACKAGE_ARCHETYPES: dict[str, tuple[str, frozenset[str]]] = {
     "attention/_kernels/sparse_piper": ("shared_toolbox", frozenset()),
     "attention/_projected/convrot": (
         "shared_toolbox",
-        frozenset({"_amd", "_nvidia", "int8_piper", "int8_sparse_piper"}),
+        frozenset({"_amd", "_nvidia", "int8_sparse_piper"}),
     ),
     "attention/_projected/convrot/_amd": ("shared_vendor_toolbox", frozenset()),
     "attention/_projected/convrot/_nvidia": ("shared_vendor_toolbox", frozenset()),

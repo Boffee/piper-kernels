@@ -72,11 +72,13 @@ class SparseProjectionVendor[
 
 _NORM_EPSILON = 1e-5
 _REF_PARITY_MAX_SEQ = 2048
+_TILE_ROWS = 64
+_P_UINT8_RANGE = 255.0
 
 
 @dataclass(frozen=True, slots=True)
 class ProjectionWorkloadSpec:
-    """Declarative shape specification for one sparse Q/K/V projection benchmark."""
+    """Declarative shape specification for one sparse/dense Q/K/V projection benchmark."""
 
     operation: ProjectionOperation
     batch: int
@@ -86,6 +88,7 @@ class ProjectionWorkloadSpec:
     input_features: int
     rotary_dim: int
     packed_amd: bool
+    emit_summaries: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,14 +119,14 @@ def workloads_for_shape(
 ) -> tuple[ProjectionWorkloadSpec, ...]:
     """Return representative aligned or unaligned workloads for ``(head_dim, gluon_eligible)``.
 
-    Mirrors ``convrot_int8_piper`` H3/transformer grids so block_m=128 Gluon and
-    block_m=64 Triton schedules are compared at realistic GPU occupancy.
+    Mirrors H3/transformer grids so block_m=128 Gluon and block_m=64 Triton
+    schedules are compared at realistic GPU occupancy.
     """
     head_dim, gluon_eligible = shape
     rotary_dim = 0 if operation == "value" else (48 if head_dim == 64 else 96)
     if head_dim == 64:
         input_features = 2048 if gluon_eligible else 2080
-        return (
+        base = (
             ProjectionWorkloadSpec(
                 operation=operation,
                 batch=1,
@@ -145,9 +148,25 @@ def workloads_for_shape(
                 packed_amd=packed_amd,
             ),
         )
+        if operation == "value":
+            return base
+        return (
+            *base,
+            ProjectionWorkloadSpec(
+                operation=operation,
+                batch=1,
+                seq=2048,
+                heads=32,
+                head_dim=64,
+                input_features=input_features,
+                rotary_dim=rotary_dim,
+                packed_amd=packed_amd,
+                emit_summaries=False,
+            ),
+        )
     in_short = 4096 if gluon_eligible else 4128
     in_wide = 5376 if gluon_eligible else 5408
-    return (
+    base = (
         ProjectionWorkloadSpec(
             operation=operation,
             batch=1,
@@ -167,6 +186,22 @@ def workloads_for_shape(
             input_features=in_wide,
             rotary_dim=rotary_dim,
             packed_amd=packed_amd,
+        ),
+    )
+    if operation == "value":
+        return base
+    return (
+        *base,
+        ProjectionWorkloadSpec(
+            operation=operation,
+            batch=1,
+            seq=2048,
+            heads=56,
+            head_dim=128,
+            input_features=in_wide,
+            rotary_dim=rotary_dim,
+            packed_amd=packed_amd,
+            emit_summaries=False,
         ),
     )
 
@@ -220,10 +255,23 @@ def make_projection_fixture(
 
     out: QueryOutput | KeyOutput | ValueOutput
     if spec.operation == "query":
-        out = allocate_query_storage(input_qdata, spec.batch, spec.heads, spec.seq, spec.head_dim)
+        out = allocate_query_storage(
+            input_qdata,
+            spec.batch,
+            spec.heads,
+            spec.seq,
+            spec.head_dim,
+            emit_summaries=spec.emit_summaries,
+        )
     elif spec.operation == "key":
         out = allocate_key_storage(
-            input_qdata, spec.batch, spec.heads, spec.seq, spec.head_dim, MINMAX_ROUTING
+            input_qdata,
+            spec.batch,
+            spec.heads,
+            spec.seq,
+            spec.head_dim,
+            MINMAX_ROUTING,
+            emit_summaries=spec.emit_summaries,
         )
     else:
         out = allocate_value_storage(input_qdata, spec.batch, spec.heads, spec.seq, spec.head_dim)
@@ -266,6 +314,7 @@ def run_projection_fixture(
                 chunk_start=0,
                 chunk_rows=spec.seq,
                 out=fix.out,
+                emit_summaries=spec.emit_summaries,
             ),
             target=target,
         )
@@ -284,6 +333,7 @@ def run_projection_fixture(
                 routing_mode=MINMAX_ROUTING,
                 block_lengths=None,
                 out=fix.out,
+                emit_summaries=spec.emit_summaries,
             ),
             target=target,
         )
@@ -321,6 +371,7 @@ def compute_reference_projection(
             norm_epsilon=_NORM_EPSILON,
             softmax_scale=float(spec.head_dim) ** -0.5,
             routing_mode=MINMAX_ROUTING,
+            emit_summaries=spec.emit_summaries,
         )
     if spec.operation == "key":
         return reference_project_key(
@@ -334,6 +385,7 @@ def compute_reference_projection(
             head_dim=spec.head_dim,
             norm_epsilon=_NORM_EPSILON,
             routing_mode=MINMAX_ROUTING,
+            emit_summaries=spec.emit_summaries,
         )
     return reference_project_value(
         fix.input_qdata,
@@ -354,10 +406,63 @@ def _int8_codes_close(actual: torch.Tensor, expected: torch.Tensor) -> bool:
     return int(diff.max().item()) <= 1 and float((diff > 0).float().mean().item()) < 2e-3
 
 
+def reconstruct_value(
+    value: torch.Tensor,
+    value_scale_multiplier: torch.Tensor,
+    value_mean: torch.Tensor,
+    *,
+    packed_amd: bool = False,
+    dtype: torch.dtype = torch.float32,
+) -> torch.Tensor:
+    """Decode tile-packed INT8 values, per-token multipliers, and BF16 means to ``[B, H, S, D]``."""
+    batch, heads, tiles, head_dim, _ = value.shape
+    unpacked = (
+        value.reshape(batch, heads, tiles, head_dim, 2, 2, 2, 8)
+        .transpose(-3, -2)
+        .reshape(batch, heads, tiles, head_dim, _TILE_ROWS)
+        if packed_amd
+        else value
+    ).transpose(-2, -1)
+    row_scale = value_scale_multiplier.to(dtype).unflatten(-1, (tiles, _TILE_ROWS)) / _P_UINT8_RANGE
+    decoded = value_mean.to(dtype)[:, :, :, None, :] + unpacked.to(dtype) * row_scale[..., None]
+    return decoded.flatten(2, 3)
+
+
+def _value_outputs_match_reference(
+    actual: ValueOutput,
+    expected: ValueOutput,
+    *,
+    packed_amd: bool,
+) -> bool:
+    """Verify V BF16 means, perturbation-bounded multipliers, and dequantized values."""
+    actual_mean = actual[2].float()
+    expected_mean = expected[2].float()
+    if not bool(torch.allclose(actual_mean, expected_mean, atol=5e-4, rtol=1.6e-2)):
+        return False
+    # A 1-ULP BF16 mean tie shifts centered magnitudes by |Δmean|, which scales the
+    # per-token multiplier by at most (255 / 127) * |Δmean| per tile.
+    mean_delta = (
+        (actual_mean - expected_mean).abs().amax(dim=-1).repeat_interleave(_TILE_ROWS, dim=-1)
+    )
+    mult_tol = (_P_UINT8_RANGE / 127.0) * mean_delta + 2e-3 * expected[1].abs() + 5e-4
+    if not bool(((actual[1] - expected[1]).abs() <= mult_tol).all()):
+        return False
+    decoded_actual = reconstruct_value(actual[0], actual[1], actual[2], packed_amd=packed_amd)
+    decoded_expected = reconstruct_value(
+        expected[0], expected[1], expected[2], packed_amd=packed_amd
+    )
+    row_scale = (expected[1] / _P_UINT8_RANGE)[..., None]
+    tol = torch.clamp(row_scale * 1.15, min=5e-4)
+    return bool(((decoded_actual - decoded_expected).abs() <= tol).all())
+
+
 def projection_outputs_match_reference(
     operation: ProjectionOperation,
     actual: QueryOutput | KeyOutput | ValueOutput,
     expected: QueryOutput | KeyOutput | ValueOutput,
+    *,
+    packed_amd: bool = False,
+    emit_summaries: bool = True,
 ) -> bool:
     """Verify INT8 codes and all FP32/BF16 metadata tensors against the FP32 reference."""
     if not all(bool(torch.isfinite(t).all()) for t in actual if t.is_floating_point()):
@@ -369,20 +474,26 @@ def projection_outputs_match_reference(
         assert len(expected) == 6
         actual_center = reconstruct_key_center(actual[2], actual[3])
         expected_center = reconstruct_key_center(expected[2], expected[3])
+        core_ok = bool(torch.allclose(actual[1], expected[1], atol=1e-5, rtol=2e-3)) and bool(
+            torch.allclose(actual_center, expected_center, atol=5e-4, rtol=1e-3)
+        )
+        if not emit_summaries:
+            return core_ok and actual[4].shape == (0,) and actual[5].shape == (0,)
         return (
-            bool(torch.allclose(actual[1], expected[1], atol=1e-5, rtol=2e-3))
-            and bool(torch.allclose(actual_center, expected_center, atol=5e-4, rtol=1e-3))
+            core_ok
             and bool(torch.allclose(actual[4], expected[4], atol=1e-3, rtol=1e-3))
             and bool(torch.allclose(actual[5], expected[5], atol=1e-3, rtol=1e-3))
         )
     assert len(actual) == 3
     assert len(expected) == 3
-    scales_ok = bool(torch.allclose(actual[1], expected[1], atol=5e-4, rtol=2e-3))
     if operation == "value":
-        return scales_ok and bool(
-            torch.allclose(actual[2].float(), expected[2].float(), atol=5e-4, rtol=2e-2)
-        )
-    return scales_ok and bool(torch.allclose(actual[2], expected[2], atol=1e-3, rtol=1e-3))
+        return _value_outputs_match_reference(actual, expected, packed_amd=packed_amd)
+    scales_ok = bool(torch.allclose(actual[1], expected[1], atol=5e-4, rtol=2e-3))
+    return (
+        scales_ok and actual[2].shape == (0,)
+        if not emit_summaries
+        else scales_ok and bool(torch.allclose(actual[2], expected[2], atol=1e-3, rtol=1e-3))
+    )
 
 
 def build_projection_harness[CfgT](
@@ -404,7 +515,13 @@ def build_projection_harness[CfgT](
         fix = make_projection_fixture(
             dev,
             spec,
-            seed=seed_base + spec.seq + spec.head_dim * 3 + spec.input_features,
+            seed=(
+                seed_base
+                + spec.seq
+                + spec.head_dim * 3
+                + spec.input_features
+                + (0 if spec.emit_summaries else 17)
+            ),
         )
         fixtures_by_ptr[fix.primary_output.data_ptr()] = fix
         return fix
@@ -475,7 +592,13 @@ def build_projection_harness[CfgT](
             if expected is None:
                 expected = compute_reference_projection(fix)
                 ref_cache[ptr] = expected
-            if not projection_outputs_match_reference(operation, fix.out, expected):
+            if not projection_outputs_match_reference(
+                operation,
+                fix.out,
+                expected,
+                packed_amd=fix.spec.packed_amd,
+                emit_summaries=fix.spec.emit_summaries,
+            ):
                 return False
         return True
 
@@ -502,6 +625,7 @@ def register_projection_stage[
     *,
     vendor: SparseProjectionVendor[ArchT, BackendT, CfgT],
     seed_base: int,
+    max_spill_bytes: int = 0,
 ) -> StageDefinition[SparseProjectionShape, CfgT]:
     """Register one sparse ConvRot INT8 projection stage (query, key, or value)."""
 
@@ -540,6 +664,7 @@ def register_projection_stage[
             candidate_rule=vendor.candidate_rule,
             prepare=_prepare,
             coarse_anchor_only=False,
+            max_spill_bytes=max_spill_bytes,
         )
     )
 
@@ -553,6 +678,7 @@ __all__ = [
     "compute_reference_projection",
     "make_projection_fixture",
     "projection_outputs_match_reference",
+    "reconstruct_value",
     "register_projection_stage",
     "run_projection_fixture",
     "workloads_for_shape",

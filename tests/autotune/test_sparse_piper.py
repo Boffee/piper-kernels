@@ -13,6 +13,9 @@ from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention._projected.convrot.int8_sparse_piper.contracts import (
     SparseProjectionInputs,
 )
+from piper_kernels.attention._projected.convrot.int8_sparse_piper.reference import (
+    reference_project_value,
+)
 from piper_kernels.attention._sparse_piper import contracts
 from piper_kernels.attention._sparse_piper._nvidia import tuning as nv_tuning
 from scripts.autotune import engine
@@ -307,3 +310,60 @@ def test_convrot_int8_sparse_piper_autotune_stages_and_distinct_plans(
 
         for stage_defn in stages:
             assert_stage_distinguishes_all_candidates(stage_defn, target, captured, device=cpu)
+
+
+def test_convrot_int8_sparse_piper_value_parity_dense_workloads_and_spill_caps() -> None:
+    """Verify V dequantized parity handles BF16 mean ties and Q/K tune both sparse and dense."""
+    assert nv_sparse_proj_stages.QUERY.max_spill_bytes == 32
+    assert nv_sparse_proj_stages.KEY.max_spill_bytes == 32
+    assert nv_sparse_proj_stages.VALUE.max_spill_bytes == 0
+    assert amd_sparse_proj_stages.QUERY.max_spill_bytes == 0
+    assert amd_sparse_proj_stages.KEY.max_spill_bytes == 0
+    assert amd_sparse_proj_stages.VALUE.max_spill_bytes == 0
+
+    for op in ("query", "key"):
+        for shape in ((64, False), (128, True)):
+            specs = sparse_proj_harness.workloads_for_shape(op, shape, packed_amd=False)
+            assert any(s.emit_summaries for s in specs)
+            assert any(not s.emit_summaries for s in specs)
+
+    torch.manual_seed(773)
+    for packed_amd in (False, True):
+        qdata = torch.randint(-127, 128, (1, 128, 256), dtype=torch.int8)
+        qscale = torch.rand((1, 128), dtype=torch.float32) * 0.01 + 0.001
+        w = torch.randint(-127, 128, (2 * 128, 256), dtype=torch.int8)
+        ws = torch.rand((2 * 128, 1), dtype=torch.float32) * 0.01 + 0.001
+        expected = reference_project_value(
+            qdata, qscale, w, ws, head_dim=128, packed_amd=packed_amd
+        )
+        assert sparse_proj_harness.projection_outputs_match_reference(
+            "value", expected, expected, packed_amd=packed_amd
+        )
+
+        # Simulate a 1-ULP BF16 mean rounding tie (shifts multiplier by ~(255/127) * Δmean).
+        base_val = expected[2][:, :, :1, :1]
+        stepped = torch.nextafter(base_val, torch.full_like(base_val, float("inf")))
+        shifted_mean = expected[2].clone()
+        shifted_mean[:, :, :1, :1] = stepped
+        actual_delta = (stepped.float() - base_val.float()).abs()
+        assert float(actual_delta.max()) > 0.0
+        shifted_mult = expected[1].clone()
+        shifted_mult[:, :, :64] = shifted_mult[:, :, :64] + (255.0 / 127.0) * actual_delta.squeeze(
+            -1
+        )
+        perturbed = (expected[0], shifted_mult, shifted_mean)
+        decoded_ref = sparse_proj_harness.reconstruct_value(*expected, packed_amd=packed_amd)
+        decoded_pert = sparse_proj_harness.reconstruct_value(*perturbed, packed_amd=packed_amd)
+        row_scale = (expected[1] / 255.0)[..., None]
+        assert bool(
+            ((decoded_pert - decoded_ref).abs() <= torch.clamp(row_scale * 1.15, min=5e-4)).all()
+        )
+        assert sparse_proj_harness.projection_outputs_match_reference(
+            "value", perturbed, expected, packed_amd=packed_amd
+        )
+
+        # Corrupted value mean must still fail parity.
+        bad_mean = (expected[0], expected[1], expected[2] + 5.0)
+        assert not sparse_proj_harness.projection_outputs_match_reference(
+            "value", bad_mean, expected, packed_amd=packed_amd
+        )

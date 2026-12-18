@@ -81,11 +81,14 @@ _PRODUCTION_COMPILE_CASES = [
 ]
 
 _AMD_QK_COMPILE_VARIANTS = [
-    ("full_tiles_mean_routing", True, False, True, False, False, False),
-    ("ragged_tail", True, False, False, True, False, False),
-    ("block_lengths", True, False, True, True, True, False),
-    ("bias_without_norm", False, True, False, True, False, False),
-    ("full_rotary", True, True, False, False, False, True),
+    ("full_tiles_mean_routing", True, False, True, False, False, False, True),
+    ("ragged_tail", True, False, False, True, False, False, True),
+    ("block_lengths", True, False, True, True, True, False, True),
+    ("bias_without_norm", False, True, False, True, False, False, True),
+    ("full_rotary", True, True, False, False, False, True, True),
+    ("dense_full_tiles", True, False, False, False, False, False, False),
+    ("dense_ragged_tail", True, True, False, True, False, False, False),
+    ("dense_full_rotary", True, True, False, True, False, True, False),
 ]
 _AMD_V_COMPILE_VARIANTS = [
     ("ragged_tail", False, True, False),
@@ -99,6 +102,8 @@ _QK_COMPILE_VARIANTS = (
     "mean_routing",
     "block_lengths",
     "bias_without_norm",
+    "dense_full_tiles",
+    "dense_masked_tail",
 )
 # _value_kernel has no mean_pool_summary or norm_weight_ptr, so routing-summary variants
 # would compile identical ASTSources to full_tiles / masked_tail.
@@ -146,6 +151,7 @@ def _compile_triton_projection(
     mask_ragged_tail: bool = False,
     affine: bool = True,
     with_bias: bool = False,
+    emit_summaries: bool = True,
 ):
     function = getattr(kernels, f"int8_sparse_piper_project_{inputs.operation}_kernel")
     constants = {
@@ -166,6 +172,7 @@ def _compile_triton_projection(
         "block_k": plan.block_k,
         "round_rsqrt_to_nearest": plan.round_rsqrt_to_nearest,
         "group_m": plan.group_m,
+        "emit_summaries": emit_summaries,
     }
     resolved_constants, signature = {}, {}
     for parameter in function.params:
@@ -279,7 +286,7 @@ def test_amd_aligned_value_projection_compiles_without_vgpr_spills(head_dim):
     assert_amdgcn_clean(compiled)
 
 
-def _compile_amd_gluon_kernel(
+def _compile_amd_gluon_kernel(  # noqa: PLR0913
     architecture: str,
     operation: str,
     *,
@@ -290,6 +297,7 @@ def _compile_amd_gluon_kernel(
     mean_pool_summary: bool,
     mask_rows: bool,
     mask_block_lengths: bool,
+    emit_summaries: bool = True,
     input_features: int = 5376,
 ):
     function = getattr(amd_kernels, f"int8_sparse_piper_project_{operation}_amd_kernel")
@@ -310,6 +318,7 @@ def _compile_amd_gluon_kernel(
         "mask_block_lengths": mask_block_lengths,
         "mask_rows": mask_rows,
         "group_m": gluon_cfg.group_m,
+        "emit_summaries": emit_summaries,
     }
     constants = {name: item for name, item in constants.items() if name in function.arg_names}
     signature, attributes = {}, {}
@@ -330,6 +339,7 @@ def _compile_amd_gluon_kernel(
             mask_rows=mask_rows,
             mask_block_lengths=mask_block_lengths,
             mean_pool_summary=mean_pool_summary,
+            emit_summaries=emit_summaries,
             waves_per_eu=gluon_cfg.waves_per_eu,
             lds_only_fences=gluon_cfg.lds_only_fences,
         )
@@ -379,7 +389,16 @@ def test_amd_gluon_kernels_compile_offline_for_rdna4(operation, head_dim):
 @pytest.mark.parametrize("operation", ["query", "key"])
 @pytest.mark.parametrize("head_dim", [64, 128])
 @pytest.mark.parametrize(
-    ("variant", "affine", "with_bias", "mean_pool_summary", "mask_rows", "mask_bl", "full_rotary"),
+    (
+        "variant",
+        "affine",
+        "with_bias",
+        "mean_pool_summary",
+        "mask_rows",
+        "mask_bl",
+        "full_rotary",
+        "emit_summaries",
+    ),
     _AMD_QK_COMPILE_VARIANTS,
 )
 def test_amd_gluon_qk_compile_variants_keep_zero_spills(
@@ -392,6 +411,7 @@ def test_amd_gluon_qk_compile_variants_keep_zero_spills(
     mask_rows,
     mask_bl,
     full_rotary,
+    emit_summaries,
 ):
     rotary_dim = head_dim if full_rotary else (48 if head_dim == 64 else 96)
     _compile_amd_gluon_kernel(
@@ -404,6 +424,7 @@ def test_amd_gluon_qk_compile_variants_keep_zero_spills(
         mean_pool_summary=mean_pool_summary,
         mask_rows=mask_rows,
         mask_block_lengths=mask_bl,
+        emit_summaries=emit_summaries,
     )
 
 
@@ -440,7 +461,8 @@ def _compile_sparse_kernel(architecture, operation, variant, *, input_features, 
         "softmax_scale": 128**-0.5,
         "mean_pool_summary": variant in ("full_tiles_mean_routing", "mean_routing"),
         "mask_block_lengths": variant == "block_lengths",
-        "mask_rows": variant not in ("full_tiles", "full_tiles_mean_routing"),
+        "mask_rows": variant not in ("full_tiles", "full_tiles_mean_routing", "dense_full_tiles"),
+        "emit_summaries": not variant.startswith("dense_"),
     }
     constants = {name: value for name, value in constants.items() if name in function.arg_names}
     signature, attributes = {}, {}

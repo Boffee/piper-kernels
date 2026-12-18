@@ -266,7 +266,6 @@ def test_compiled_implementation_resets_compiler_cache_on_exit(monkeypatch, envi
         "sparse_piper",
         "convrot_int8_linear",
         "convrot_int8_conv3d",
-        "convrot_int8_piper",
         "convrot_int8_sparse_piper",
     ],
 )

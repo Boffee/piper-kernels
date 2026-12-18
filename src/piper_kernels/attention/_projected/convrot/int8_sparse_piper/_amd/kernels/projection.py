@@ -114,6 +114,7 @@ def _store_query_half(
     mean_pool_summary: gl.constexpr,
     mask_block_lengths: gl.constexpr,
     mask_rows: gl.constexpr,
+    emit_summaries: gl.constexpr = True,
 ):
     values, row_valid, block_length = fragments.rope_and_mask_half(
         values,
@@ -129,19 +130,20 @@ def _store_query_half(
         global_tile,
         mask_block_lengths,
     )
-    if mean_pool_summary:
-        valid_count = (
-            gl.sum(row_valid.to(gl.int32), axis=0).to(gl.float32)
-            if mask_rows
-            else fragments.GL_TILE_ROWS_F32
+    if emit_summaries:
+        if mean_pool_summary:
+            valid_count = (
+                gl.sum(row_valid.to(gl.int32), axis=0).to(gl.float32)
+                if mask_rows
+                else fragments.GL_TILE_ROWS_F32
+            )
+            summary = _reduce_column_mean(values, valid_count)
+        else:
+            column_max, column_min = _reduce_column_minmax(values, row_valid, mask_rows)
+            summary = column_max + column_min
+        _store_tile_summary(
+            query_summary_ptr, summary, batch_head_index, storage_tile, storage_tiles, head_dim
         )
-        summary = _reduce_column_mean(values, valid_count)
-    else:
-        column_max, column_min = _reduce_column_minmax(values, row_valid, mask_rows)
-        summary = column_max + column_min
-    _store_tile_summary(
-        query_summary_ptr, summary, batch_head_index, storage_tile, storage_tiles, head_dim
-    )
 
     fragments.quantize_and_store_query_per_token_half(
         values,
@@ -182,6 +184,7 @@ def _store_key_half(
     mean_pool_summary: gl.constexpr,
     mask_block_lengths: gl.constexpr,
     mask_rows: gl.constexpr,
+    emit_summaries: gl.constexpr = True,
 ):
     values, row_valid, _block_length = fragments.rope_and_mask_half(
         values,
@@ -197,24 +200,25 @@ def _store_key_half(
         tile_index,
         mask_block_lengths,
     )
-    if mean_pool_summary:
-        valid_count = (
-            gl.sum(row_valid.to(gl.int32), axis=0).to(gl.float32)
-            if mask_rows
-            else fragments.GL_TILE_ROWS_F32
-        )
-        key_summary = _reduce_column_mean(values, valid_count)
-        _store_tile_summary(
-            key_summary_ptr, key_summary, batch_head_index, tile_index, storage_tiles, head_dim
-        )
-    else:
-        column_max, column_min = _reduce_column_minmax(values, row_valid, mask_rows)
-        _store_tile_summary(
-            key_summary_ptr, column_max, batch_head_index, tile_index, storage_tiles, head_dim
-        )
-        _store_tile_summary(
-            key_aux_ptr, column_min, batch_head_index, tile_index, storage_tiles, head_dim
-        )
+    if emit_summaries:
+        if mean_pool_summary:
+            valid_count = (
+                gl.sum(row_valid.to(gl.int32), axis=0).to(gl.float32)
+                if mask_rows
+                else fragments.GL_TILE_ROWS_F32
+            )
+            key_summary = _reduce_column_mean(values, valid_count)
+            _store_tile_summary(
+                key_summary_ptr, key_summary, batch_head_index, tile_index, storage_tiles, head_dim
+            )
+        else:
+            column_max, column_min = _reduce_column_minmax(values, row_valid, mask_rows)
+            _store_tile_summary(
+                key_summary_ptr, column_max, batch_head_index, tile_index, storage_tiles, head_dim
+            )
+            _store_tile_summary(
+                key_aux_ptr, column_min, batch_head_index, tile_index, storage_tiles, head_dim
+            )
 
     column_offsets = gl.arange(0, 128, gl.SliceLayout(0, fragments.TILE_HALF_LAYOUT))
     values = values * fragments.compute_hadamard_signs(column_offsets % head_dim)[None, :]
@@ -423,6 +427,7 @@ def int8_sparse_piper_project_query_amd_kernel(
     mask_block_lengths: gl.constexpr,
     mask_rows: gl.constexpr,
     group_m: gl.constexpr,
+    emit_summaries: gl.constexpr = True,
 ):
     """Project a Q window tile and emit per-token INT8 rows, scales, and Q64 summaries."""
     half_top, half_bot, batch_head_index, batch_head_stride, storage_tile_top, seq_first_row = (
@@ -470,6 +475,7 @@ def int8_sparse_piper_project_query_amd_kernel(
         mean_pool_summary,
         mask_block_lengths,
         mask_rows,
+        emit_summaries,
     )
     storage_tile_bot = storage_tile_top + 1
     if (not mask_rows) or (
@@ -497,6 +503,7 @@ def int8_sparse_piper_project_query_amd_kernel(
             mean_pool_summary,
             mask_block_lengths,
             mask_rows,
+            emit_summaries,
         )
 
 
@@ -530,6 +537,7 @@ def int8_sparse_piper_project_key_amd_kernel(
     mask_block_lengths: gl.constexpr,
     mask_rows: gl.constexpr,
     group_m: gl.constexpr,
+    emit_summaries: gl.constexpr = True,
 ):
     """Project a K tile and emit K64-centered INT8 keys, scales, centers, and summaries."""
     half_top, half_bot, batch_head_index, batch_head_stride, tile_top, seq_first_row = (
@@ -577,6 +585,7 @@ def int8_sparse_piper_project_key_amd_kernel(
         mean_pool_summary,
         mask_block_lengths,
         mask_rows,
+        emit_summaries,
     )
     tile_bot = tile_top + 1
     if (not mask_rows) or (
@@ -604,6 +613,7 @@ def int8_sparse_piper_project_key_amd_kernel(
             mean_pool_summary,
             mask_block_lengths,
             mask_rows,
+            emit_summaries,
         )
 
 

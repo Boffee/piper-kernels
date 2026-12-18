@@ -12,7 +12,7 @@ from piper_kernels.attention._sparse_piper._budget import _SparsePiperRatioProfi
 
 from .._validation import resolve_head_dim
 from . import dispatch
-from .contracts import SparseOutputOperands
+from .contracts import DENSE_RATIO_PROFILE, SparseOutputOperands
 from .validation import (
     allocate_key_storage,
     allocate_value_storage,
@@ -39,6 +39,7 @@ def project_key_op(  # noqa: PLR0913, PLR0917
     bias: torch.Tensor | None = None,
     *,
     head_dim: int | None = None,
+    emit_summaries: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Project and tile-center ConvRot INT8 keys into sparse-Piper K64 storage."""
     return dispatch.launch_key_projection(
@@ -54,6 +55,7 @@ def project_key_op(  # noqa: PLR0913, PLR0917
         block_lengths,
         head_dim=head_dim,
         bias=bias,
+        emit_summaries=emit_summaries,
     )
 
 
@@ -72,6 +74,7 @@ def _project_key_op_fake(
     _bias: torch.Tensor | None = None,
     *,
     head_dim: int | None = None,
+    emit_summaries: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     batch, sequence_length, _input_features = input_qdata.shape
     resolved_head_dim = resolve_head_dim(norm_weight, head_dim)
@@ -83,6 +86,7 @@ def _project_key_op_fake(
         sequence_length,
         resolved_head_dim,
         routing_mode,
+        emit_summaries=emit_summaries,
     )
 
 
@@ -166,8 +170,8 @@ def projected_query_attention_output_op(  # noqa: PLR0913, PLR0917
     key_scale: torch.Tensor,
     key_center: torch.Tensor,
     key_center_scale: torch.Tensor,
-    key_summary: torch.Tensor,
-    key_aux: torch.Tensor,
+    key_summary: torch.Tensor | None,
+    key_aux: torch.Tensor | None,
     value: torch.Tensor,
     value_scale_multiplier: torch.Tensor,
     value_mean: torch.Tensor,
@@ -198,6 +202,10 @@ def projected_query_attention_output_op(  # noqa: PLR0913, PLR0917
     attn_gate: torch.Tensor | None = None,
     *,
     output_dtype: torch.dtype = torch.bfloat16,
+    is_dense: bool = False,
+    is_causal: bool = False,
+    window_left: int = -1,
+    window_right: int = -1,
 ) -> torch.Tensor:
     """Bounded-workspace sparse Piper attention followed by ConvRot INT8 output projection."""
     operands = _pack_output_operands(locals(), output_dtype=output_dtype)
@@ -219,8 +227,8 @@ def _projected_query_attention_output_op_fake(  # noqa: PLR0913, PLR0917
     key_scale: torch.Tensor,
     key_center: torch.Tensor,
     key_center_scale: torch.Tensor,
-    key_summary: torch.Tensor,
-    key_aux: torch.Tensor,
+    key_summary: torch.Tensor | None,
+    key_aux: torch.Tensor | None,
     value: torch.Tensor,
     value_scale_multiplier: torch.Tensor,
     value_mean: torch.Tensor,
@@ -251,6 +259,10 @@ def _projected_query_attention_output_op_fake(  # noqa: PLR0913, PLR0917
     attn_gate: torch.Tensor | None = None,
     *,
     output_dtype: torch.dtype = torch.bfloat16,
+    is_dense: bool = False,
+    is_causal: bool = False,
+    window_left: int = -1,
+    window_right: int = -1,
 ) -> torch.Tensor:
     operands = _pack_output_operands(locals(), output_dtype=output_dtype)
     validated = validate_sparse_output_operands(operands)
@@ -283,8 +295,8 @@ def projected_query_attention_residual_add_op(  # noqa: PLR0913, PLR0917
     key_scale: torch.Tensor,
     key_center: torch.Tensor,
     key_center_scale: torch.Tensor,
-    key_summary: torch.Tensor,
-    key_aux: torch.Tensor,
+    key_summary: torch.Tensor | None,
+    key_aux: torch.Tensor | None,
     value: torch.Tensor,
     value_scale_multiplier: torch.Tensor,
     value_mean: torch.Tensor,
@@ -316,6 +328,10 @@ def projected_query_attention_residual_add_op(  # noqa: PLR0913, PLR0917
     *,
     head_slice_index: int = 0,
     num_head_slices: int = 1,
+    is_dense: bool = False,
+    is_causal: bool = False,
+    window_left: int = -1,
+    window_right: int = -1,
 ) -> None:
     """Add ``gate[gate_indices] * attention_output`` into ``base`` without a full-size output."""
     operands = _pack_output_operands(locals(), output_dtype=base.dtype)
@@ -346,8 +362,8 @@ def _projected_query_attention_residual_add_op_fake(  # noqa: PLR0913, PLR0917
     key_scale: torch.Tensor,
     key_center: torch.Tensor,
     key_center_scale: torch.Tensor,
-    key_summary: torch.Tensor,
-    key_aux: torch.Tensor,
+    key_summary: torch.Tensor | None,
+    key_aux: torch.Tensor | None,
     value: torch.Tensor,
     value_scale_multiplier: torch.Tensor,
     value_mean: torch.Tensor,
@@ -379,6 +395,10 @@ def _projected_query_attention_residual_add_op_fake(  # noqa: PLR0913, PLR0917
     *,
     head_slice_index: int = 0,
     num_head_slices: int = 1,
+    is_dense: bool = False,
+    is_causal: bool = False,
+    window_left: int = -1,
+    window_right: int = -1,
 ) -> None:
     operands = _pack_output_operands(locals(), output_dtype=base.dtype)
     validate_sparse_output_residual_add(
@@ -390,6 +410,7 @@ def _projected_query_attention_residual_add_op_fake(  # noqa: PLR0913, PLR0917
 
 
 __all__ = [
+    "DENSE_RATIO_PROFILE",
     "project_key_op",
     "project_value_op",
     "projected_query_attention_output_op",

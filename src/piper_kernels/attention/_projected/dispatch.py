@@ -21,13 +21,10 @@ from piper_kernels._residual import (
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention._piper import dispatch as dense_attn_dispatch
 from piper_kernels.attention._sparse_piper.validation import slice_force_blocks_for_heads
-from piper_kernels.ops._linear.convrot.int8 import dispatch as int8_linear_backend
 from piper_kernels.ops._linear.convrot.int8 import ops as int8_linear_ops
 from piper_kernels.weights._convrot.int8 import ConvRotInt8Tensor
 
 from . import reference
-from .convrot.int8_piper import dispatch as dense_proj_dispatch
-from .convrot.int8_piper import ops as dense_ops
 from .convrot.int8_sparse_piper import dispatch as sparse_fusion_backend
 from .convrot.int8_sparse_piper import ops as sparse_ops
 from .validation import ACTIVATION_DTYPES, ProjectedAttentionPlan, is_convrot_int8
@@ -265,18 +262,15 @@ def _has_common_fast_path_prereqs(plan: ProjectedAttentionPlan) -> bool:
 
 
 def _can_use_dense_fast_path(input: torch.Tensor, plan: ProjectedAttentionPlan) -> bool:  # noqa: A002
-    if (
-        plan.window_left is not None
-        or plan.window_right is not None
-        or not _has_common_fast_path_prereqs(plan)
-    ):
+    if not _has_common_fast_path_prereqs(plan):
         return False
     target = AcceleratorTarget.from_device(input.device)
     return (
-        dense_proj_dispatch.select_projection_backend(input, head_dim=plan.head_dim, target=target)
+        sparse_fusion_backend.select_projection_backend(
+            input, head_dim=plan.head_dim, target=target
+        )
         is not None
-        and dense_attn_dispatch.supports_target(target)
-        and int8_linear_backend.select_linear_backend(input, target=target) is not None
+        and sparse_fusion_backend.select_output_backend(input, target=target) is not None
     )
 
 
@@ -295,9 +289,11 @@ def _run_dense_slices(
         None if resolved_chunk_rows is None else resolved_chunk_rows * plan.head_slices
     )
     key_length = cast(int, plan.seq_kv)
+    window_left = -1 if plan.window_left is None else plan.window_left
+    window_right = -1 if plan.window_right is None else plan.window_right
 
     for s in _iter_head_slices(plan):
-        key_q, key_s, key_c = dense_ops.project_key_op(
+        key_q, key_s, key_c, key_cs, _key_sum, _key_aux = sparse_ops.project_key_op(
             fast.k_in[0],
             fast.k_in[1],
             s.kw_q,
@@ -306,20 +302,23 @@ def _run_dense_slices(
             fast.k_cos_f32,
             fast.k_sin_f32,
             plan.transform.norm_eps,
+            0,
+            None,
             s.kb,
             head_dim=plan.head_dim,
+            emit_summaries=False,
         )
-        val_q, val_m, val_mean = dense_ops.project_value_op(
+        val_q, val_m, val_mean = sparse_ops.project_value_op(
             fast.v_in[0],
             fast.v_in[1],
             s.vw_q,
             s.vw_s,
+            None,
+            plan.head_dim,
             s.vb,
-            head_dim=plan.head_dim,
-            is_causal=plan.is_causal,
         )
         if fused_target is None:
-            return dense_ops.projected_query_attention_output_op(
+            return sparse_ops.projected_query_attention_output_op(
                 fast.q_in[0],
                 fast.q_in[1],
                 s.qw_q,
@@ -329,28 +328,36 @@ def _run_dense_slices(
                 fast.sin_f32,
                 plan.transform.norm_eps,
                 plan.eff_scale,
-                s.qb,
                 key_q,
                 key_s,
                 key_c,
+                key_cs,
+                None,
+                None,
                 val_q,
                 val_m,
                 val_mean,
+                sparse_ops.DENSE_RATIO_PROFILE,
+                0,
                 key_length,
-                plan.is_causal,
-                plan.dtype,
+                0,
                 s.ow_q,
                 w.o.scale,
                 s.ob,
                 w.o.group_size,
-                w.o.act_per_tensor_scale,
-                head_dim=plan.head_dim,
-                query_chunk_rows=slice_chunk_rows,
+                slice_chunk_rows,
+                query_bias=s.qb,
+                output_input_scale=w.o.act_per_tensor_scale,
                 sinks=s.sinks,
                 attn_gate=s.attn_gate,
+                output_dtype=plan.dtype,
+                is_dense=True,
+                is_causal=plan.is_causal,
+                window_left=window_left,
+                window_right=window_right,
             )
         base_target, fused_res = fused_target
-        dense_ops.projected_query_attention_residual_add_op(
+        sparse_ops.projected_query_attention_residual_add_op(
             base_target,
             fused_res.gate,
             fused_res.gate_indices,
@@ -364,26 +371,36 @@ def _run_dense_slices(
             fast.sin_f32,
             plan.transform.norm_eps,
             plan.eff_scale,
-            s.qb,
             key_q,
             key_s,
             key_c,
+            key_cs,
+            None,
+            None,
             val_q,
             val_m,
             val_mean,
+            sparse_ops.DENSE_RATIO_PROFILE,
+            0,
             key_length,
-            plan.is_causal,
+            0,
             s.ow_q,
             w.o.scale,
             s.ob,
             w.o.group_size,
-            w.o.act_per_tensor_scale,
-            head_dim=plan.head_dim,
-            query_chunk_rows=slice_chunk_rows,
+            slice_chunk_rows,
+            query_bias=s.qb,
+            output_input_scale=w.o.act_per_tensor_scale,
             sinks=s.sinks,
             attn_gate=s.attn_gate,
+            head_slice_index=s.idx,
+            num_head_slices=plan.head_slices,
+            is_dense=True,
+            is_causal=plan.is_causal,
+            window_left=window_left,
+            window_right=window_right,
         )
-        del key_q, key_s, key_c, val_q, val_m, val_mean
+        del key_q, key_s, key_c, key_cs, val_q, val_m, val_mean
     assert fused_target is not None
     return fused_target[0]
 
@@ -414,7 +431,7 @@ def _try_run_dense(
     k_cos_f32 = cos_f32 if t.k_cos is t.cos else t.k_cos.to(dtype=torch.float32).contiguous()
     k_sin_f32 = sin_f32 if t.k_sin is t.sin else t.k_sin.to(dtype=torch.float32).contiguous()
     fast = _FastInputs(q_in, k_in, v_in, cos_f32, sin_f32, k_cos_f32, k_sin_f32)
-    resolved_chunk_rows = _resolve_chunk_rows(plan.chunk_rows, 128)
+    resolved_chunk_rows = _resolve_chunk_rows(plan.chunk_rows, 64)
     return _run_with_residual(
         ref_tensor,
         plan,

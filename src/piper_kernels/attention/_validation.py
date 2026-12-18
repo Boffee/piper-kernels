@@ -260,6 +260,25 @@ def apply_attention_gate(
     return gated.to(dtype=attended.dtype)
 
 
+_INT64_MAX = (1 << 63) - 1
+
+
+def decode_op_window_bound(operator: str, value: int, name: str) -> int | None:
+    """Validate and decode a custom-op window bound (``-1`` -> ``None``, else nonnegative int64)."""
+    message = f"{operator} {name} must be -1 or a nonnegative integer"
+    if isinstance(value, bool) or not isinstance(value, (int, torch.SymInt)):
+        raise TypeError(f"{message}, got {type(value).__name__}")
+    if torch.compiler.is_compiling() or isinstance(value, torch.SymInt):
+        torch._check(value >= -1, lambda: message)
+        torch._check(value <= _INT64_MAX, lambda: message)
+        if statically_known_true(value == -1):
+            return None
+        return value
+    if value < -1 or value > _INT64_MAX:
+        raise ValueError(f"{message}, got {value}")
+    return None if value == -1 else value
+
+
 def normalize_window_bounds(
     is_causal: bool,
     window_left: int | None,

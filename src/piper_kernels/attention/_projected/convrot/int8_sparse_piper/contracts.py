@@ -16,6 +16,7 @@ if TYPE_CHECKING:
 SHARED_STAGES: frozenset[str] = frozenset({"query", "key", "value"})
 HEAD_DIM_VALUES: tuple[int, ...] = (64, 128)
 TILE_ROWS = 64
+DENSE_RATIO_PROFILE = _SparsePiperRatioProfile(())
 
 type QueryOutput = tuple[torch.Tensor, torch.Tensor, torch.Tensor]
 type KeyOutput = tuple[
@@ -60,6 +61,7 @@ class SparseQueryOperands:
     chunk_rows: int
     out: QueryOutput
     bias: torch.Tensor | None = None
+    emit_summaries: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,6 +82,7 @@ class SparseKeyOperands:
     bias: torch.Tensor | None = None
     start_row_block: int = 0
     num_row_blocks: int | None = None
+    emit_summaries: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,8 +128,8 @@ class SparseOutputOperands:
     key_scale: torch.Tensor
     key_center: torch.Tensor
     key_center_scale: torch.Tensor
-    key_summary: torch.Tensor
-    key_aux: torch.Tensor
+    key_summary: torch.Tensor | None
+    key_aux: torch.Tensor | None
     value: torch.Tensor
     value_scale_multiplier: torch.Tensor
     value_mean: torch.Tensor
@@ -156,6 +159,10 @@ class SparseOutputOperands:
     force_block_counts: torch.Tensor | None = None
     sinks: torch.Tensor | None = None
     attn_gate: torch.Tensor | None = None
+    is_dense: bool = False
+    is_causal: bool = False
+    window_left: int = -1
+    window_right: int = -1
 
 
 @dataclass(frozen=True, slots=True)
@@ -255,6 +262,7 @@ class SparseProjectionBackend(Protocol):
 
 
 __all__ = [
+    "DENSE_RATIO_PROFILE",
     "HEAD_DIM_VALUES",
     "SHARED_STAGES",
     "TILE_ROWS",

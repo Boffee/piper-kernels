@@ -677,11 +677,13 @@ class _ScreenState[CfgT]:
     coarse: dict[CfgT, float | None] = field(default_factory=dict)
     spills: dict[CfgT, int | None] = field(default_factory=dict)
     rejected: Counter[str] = field(default_factory=Counter)
+    reasons: dict[CfgT, str] = field(default_factory=dict)
 
 
 def _reject[CfgT](state: _ScreenState[CfgT], cand: CfgT, reason: str) -> None:
     state.coarse[cand] = None
     state.rejected[reason] += 1
+    state.reasons[cand] = reason
 
 
 def _run_guarded[CfgT, T](
@@ -873,7 +875,9 @@ def _run_refine_pass[ShapeT, CfgT](
         return state, None, pre_dt
     # Score coarse seeds + refined neighbors apples-to-apples across ALL runners so
     # single-anchor bias cannot eliminate multi-workload winners during Refine.
-    refine_state: _ScreenState[CfgT] = _ScreenState(spills=state.spills, rejected=state.rejected)
+    refine_state: _ScreenState[CfgT] = _ScreenState(
+        spills=state.spills, rejected=state.rejected, reasons=state.reasons
+    )
     refine_pool = list(dict.fromkeys([*seeds, *refined]))
     _screen(ctx, shape, runners, refs, refine_pool, refine_state)
     if any(ms is not None for ms in refine_state.coarse.values()):
@@ -963,6 +967,19 @@ def _tune_one_shape[ShapeT, CfgT](
     if prod is not None and prod_ms is not None and prod_ms <= best_ms * (1.0 + opts.stability_pct):
         best_cfg, best_ms = prod, prod_ms
 
+    prod_rejected: str | None = None
+    if prod is not None and prod_ms is None:
+        prod_reason = rank_state.reasons.get(prod) or state.reasons.get(prod)
+        if prod_reason == "spill":
+            prod_spills = state.spills.get(prod)
+            prod_rejected = (
+                f"spill({prod_spills}B>{defn.max_spill_bytes}B)"
+                if prod_spills is not None
+                else "spill"
+            )
+        elif prod_reason is not None:
+            prod_rejected = prod_reason
+
     evaluated = len(set(state.coarse) | set(rank_state.coarse))
     result = ShapeResult(
         shape=shape,
@@ -973,6 +990,7 @@ def _tune_one_shape[ShapeT, CfgT](
         prod_ms=prod_ms,
         evaluated=evaluated,
         rejected=MappingProxyType(dict(state.rejected)) if state.rejected else _EMPTY_COUNTS,
+        prod_rejected=prod_rejected,
     )
     return result, pre_s, prep_s, coarse_s, fine_s
 
@@ -1092,7 +1110,11 @@ def format_report[ShapeT, CfgT](report: StageReport[ShapeT, CfgT]) -> str:
     for r in report.results:
         speedup = (r.prod_ms / r.winner_ms) if r.prod_ms else 1.0
         tag = "SAME" if r.winner == r.prod_cfg else f"NEW ({speedup:.2f}x)"
-        prod_us = f"{r.prod_ms * 1000:6.1f}" if r.prod_ms is not None else "   n/a"
+        prod_str = (
+            f"{r.prod_ms * 1000:6.1f} us"
+            if r.prod_ms is not None
+            else (f"REJECTED:{r.prod_rejected}" if r.prod_rejected is not None else "   n/a us")
+        )
         sp = "" if r.winner_spills is None else f" spills={r.winner_spills}"
         rej = (
             ""
@@ -1100,9 +1122,14 @@ def format_report[ShapeT, CfgT](report: StageReport[ShapeT, CfgT]) -> str:
             else " rej=" + ",".join(f"{k}:{v}" for k, v in sorted(r.rejected.items()))
         )
         lines.append(
-            f"  {r.shape}: {r.winner_ms * 1000:6.1f} us (prod={prod_us} us) "
+            f"  {r.shape}: {r.winner_ms * 1000:6.1f} us (prod={prod_str}) "
             f"[{tag:12s}] eval={r.evaluated:2d}{sp}{rej} -> {format_dataclass_literal(r.winner)}"
         )
+        if r.prod_rejected is not None and r.prod_cfg is not None:
+            lines.append(
+                f"  [WARN] prod rejected on {r.shape} ({r.prod_rejected}): "
+                f"{format_dataclass_literal(r.prod_cfg)}"
+            )
     return "\n".join(lines)
 
 

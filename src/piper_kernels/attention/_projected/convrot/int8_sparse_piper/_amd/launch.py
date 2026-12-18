@@ -69,12 +69,14 @@ def build_key_kernel_options(
     mask_rows: bool,
     mask_block_lengths: bool,
     mean_pool_summary: bool,
+    emit_summaries: bool = True,
     waves_per_eu: str | None = "6,8",
     lds_only_fences: bool = True,
 ) -> dict[str, object]:
     """Apply ``waves_per_eu`` on D64 and D128 R<=96 fast paths; relax ragged minmax tails/R128."""
     use_occupancy_hint = head_dim == 64 or (
-        rotary_dim < 128 and (not mask_rows or mask_block_lengths or mean_pool_summary)
+        rotary_dim < 128
+        and (not mask_rows or mask_block_lengths or mean_pool_summary or not emit_summaries)
     )
     return {
         **build_kernel_options(
@@ -133,7 +135,7 @@ def launch_query(
                 operands.sin,
                 query,
                 query_scale,
-                query_summary,
+                query_summary if operands.emit_summaries else query_scale,
                 operands.block_lengths if mask_block_lengths else query_scale,
                 operands.input_qdata.shape[1],
                 row_block_offset,
@@ -151,6 +153,7 @@ def launch_query(
                 mask_block_lengths=mask_block_lengths,
                 mask_rows=mask_rows,
                 group_m=launch.group_m,
+                emit_summaries=operands.emit_summaries,
                 num_warps=launch.num_warps,
                 **options,
             )
@@ -185,6 +188,7 @@ def launch_key(
                 mask_rows=mask_rows,
                 mask_block_lengths=mask_block_lengths,
                 mean_pool_summary=mean_pool_summary,
+                emit_summaries=operands.emit_summaries,
                 waves_per_eu=launch.waves_per_eu,
                 lds_only_fences=launch.lds_only_fences,
             )
@@ -201,8 +205,8 @@ def launch_key(
                 key_scale,
                 key_center,
                 key_center_scale,
-                key_summary,
-                key_aux,
+                key_summary if operands.emit_summaries else key_scale,
+                key_aux if operands.emit_summaries else key_scale,
                 operands.block_lengths if mask_block_lengths else key_scale,
                 sequence_length,
                 row_block_offset,
@@ -217,6 +221,7 @@ def launch_key(
                 mask_block_lengths=mask_block_lengths,
                 mask_rows=mask_rows,
                 group_m=launch.group_m,
+                emit_summaries=operands.emit_summaries,
                 num_warps=launch.num_warps,
                 **options,
             )

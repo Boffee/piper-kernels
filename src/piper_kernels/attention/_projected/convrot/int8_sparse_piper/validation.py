@@ -13,6 +13,7 @@ from piper_kernels._validation import validate_positive_finite_float
 from piper_kernels.attention._sparse_piper.contracts import MEAN_ROUTING as _MEAN_ROUTING
 from piper_kernels.attention._sparse_piper.contracts import (
     TILE_ROWS,
+    DenseLaunchInputs,
     padded_sequence_length,
     value_storage_shape,
 )
@@ -23,11 +24,17 @@ from piper_kernels.attention._sparse_piper.validation import (
     validate_block_lengths,
     validate_coarse_scale,
     validate_force_blocks,
+    validate_output_dtype,
 )
 from piper_kernels.attention._sparse_piper.validation import (
     validate_quantized_attention_output as validate_output_metadata,
 )
-from piper_kernels.attention._validation import validate_attention_gate, validate_attention_sinks
+from piper_kernels.attention._validation import (
+    decode_op_window_bound,
+    normalize_window_bounds,
+    validate_attention_gate,
+    validate_attention_sinks,
+)
 from piper_kernels.ops._linear.validation import validate_bias_dtype
 from piper_kernels.weights._convrot._quantization import validate_activation_scale
 
@@ -48,6 +55,7 @@ class ValidatedSparseOutput:
     end_head: int
     total_heads: int
     has_projected_gate: bool
+    dense_launch: DenseLaunchInputs | None = None
 
 
 def has_optional_operands(
@@ -123,19 +131,21 @@ def allocate_query_storage(
     heads: int,
     rows: int,
     head_dim: int,
+    *,
+    emit_summaries: bool = True,
 ) -> QueryOutput:
-    """Allocate tile-padded Q storage, per-token Q scales, and summary buffers."""
+    """Allocate tile-padded Q storage, per-token Q scales, and optional summary buffers."""
     storage_sequence_length = padded_sequence_length(rows)
+    summary_shape = (
+        (batch, heads, storage_sequence_length // TILE_ROWS, head_dim) if emit_summaries else (0,)
+    )
     return (
         template.new_empty((batch, heads, storage_sequence_length, head_dim), dtype=torch.int8),
         template.new_empty(
             (batch, heads, storage_sequence_length),
             dtype=torch.float32,
         ),
-        template.new_empty(
-            (batch, heads, storage_sequence_length // TILE_ROWS, head_dim),
-            dtype=torch.float32,
-        ),
+        template.new_empty(summary_shape, dtype=torch.float32),
     )
 
 
@@ -146,21 +156,25 @@ def allocate_key_storage(
     rows: int,
     head_dim: int,
     routing_mode: int,
+    *,
+    emit_summaries: bool = True,
 ) -> KeyOutput:
     """Allocate tile-padded sparse-Piper key storage, per-token scales, and tile metadata."""
     storage_sequence_length = padded_sequence_length(rows)
     storage_tiles = storage_sequence_length // TILE_ROWS
-    summary_shape = (batch, heads, storage_tiles, head_dim)
+    summary_shape = (batch, heads, storage_tiles, head_dim) if emit_summaries else (0,)
+    aux_shape = (
+        (batch, heads, 0 if routing_mode == _MEAN_ROUTING else storage_tiles, head_dim)
+        if emit_summaries
+        else (0,)
+    )
     return (
         template.new_empty((batch, heads, storage_sequence_length, head_dim), dtype=torch.int8),
         template.new_empty((batch, heads, storage_sequence_length), dtype=torch.float32),
         template.new_empty((batch, heads, storage_tiles, 2, head_dim), dtype=torch.int8),
         template.new_empty((batch, heads, storage_tiles, 2), dtype=torch.float32),
         template.new_empty(summary_shape, dtype=torch.float32),
-        template.new_empty(
-            (batch, heads, 0 if routing_mode == _MEAN_ROUTING else storage_tiles, head_dim),
-            dtype=torch.float32,
-        ),
+        template.new_empty(aux_shape, dtype=torch.float32),
     )
 
 
@@ -219,7 +233,7 @@ def validate_query_inputs(  # noqa: PLR0913
     return result
 
 
-def validate_key_inputs(
+def validate_key_inputs(  # noqa: PLR0913
     input_qdata: torch.Tensor,
     input_scale: torch.Tensor,
     weight_qdata: torch.Tensor,
@@ -231,9 +245,10 @@ def validate_key_inputs(
     norm_epsilon: float,
     head_dim: int | None = None,
     bias: torch.Tensor | None = None,
+    emit_summaries: bool = True,
 ) -> tuple[int, int, int]:
     """Validate fused ConvRot INT8 K projection tensors and return ``(batch, seq, heads)``."""
-    result = validate_qk_projection_inputs(
+    batch, sequence_length, heads = validate_qk_projection_inputs(
         input_qdata,
         input_scale,
         weight_qdata,
@@ -246,9 +261,11 @@ def validate_key_inputs(
         head_dim=head_dim,
         bias=bias,
     )
-    if result[1] < TILE_ROWS:
+    if heads < 1 or input_qdata.shape[2] < 1:
+        raise ValueError("K projection requires nonempty head and input dimensions")
+    if emit_summaries and sequence_length < TILE_ROWS:
         raise ValueError(f"K projection requires at least {TILE_ROWS} sequence rows")
-    return result
+    return batch, sequence_length, heads
 
 
 def validate_value_inputs(
@@ -266,8 +283,8 @@ def validate_value_inputs(
     batch, sequence_length, heads = validate_projection_inputs(
         input_qdata, input_scale, weight_qdata, weight_scale, bias, head_dim=head_dim, name="V"
     )
-    if sequence_length < TILE_ROWS:
-        raise ValueError(f"V projection requires at least {TILE_ROWS} sequence rows")
+    if sequence_length < 1 or input_qdata.shape[2] < 1 or heads < 1:
+        raise ValueError("V projection input dimensions must be positive")
     return batch, sequence_length, heads
 
 
@@ -342,66 +359,74 @@ def validate_optional_gate_projection(
     return True
 
 
-def validate_sparse_output_operands(
+def _validate_dense_output_mode(
     operands: SparseOutputOperands,
-    *,
-    head_slice_index: int = 0,
-    num_head_slices: int = 1,
-) -> ValidatedSparseOutput:
-    """Validate producer, sparse boundary, gate, and output metadata without tensor work."""
-    if operands.key.ndim != 4:
-        raise ValueError("fused sparse Piper output requires four-dimensional quantized storage")
-    key_batch, kv_heads, _storage_sequence_length, head_dim = operands.key.shape
-    if key_batch < 1 or kv_heads < 1 or head_dim not in HEAD_DIM_VALUES:
-        raise ValueError(
-            "fused sparse Piper output requires nonempty batches, KV heads, and D64/D128 heads"
+    key_batch: int,
+    storage_sequence_length: int,
+) -> tuple[int, DenseLaunchInputs]:
+    """Validate dense-mode K64 output metadata and return ``(query_seq, dense_launch)``."""
+    if operands.sparse_key_blocks != 0:
+        raise ValueError("dense Piper output requires sparse_key_blocks == 0")
+    if operands.block_lengths is not None or operands.sparse_query_blocks is not None:
+        raise ValueError("dense Piper output does not accept sparse block metadata")
+    if operands.force_block_indices is not None or operands.force_block_counts is not None:
+        raise ValueError("dense Piper output does not accept forced sparse block routes")
+    if any(
+        value is not None
+        for value in (
+            operands.coarse_gate,
+            operands.coarse_scale,
+            operands.coarse_key_blocks,
+            operands.gate_input,
+            operands.gate_input_scale,
+            operands.gate_weight_qdata,
+            operands.gate_weight_scale,
+            operands.gate_bias,
         )
-    if isinstance(operands.logical_sequence_length, bool) or not isinstance(
-        operands.logical_sequence_length, (int, torch.SymInt)
     ):
-        raise TypeError("fused sparse Piper logical sequence length must be an integer")
-    if operands.query_chunk_rows is not None and (
-        isinstance(operands.query_chunk_rows, bool)
-        or not isinstance(operands.query_chunk_rows, int)
-        or operands.query_chunk_rows < TILE_ROWS
-        or operands.query_chunk_rows % TILE_ROWS
-    ):
-        raise ValueError("fused sparse Piper query chunk rows must be a positive multiple of 64")
-    sequence_length = validate_output_metadata(
-        operands.key,
-        operands.logical_sequence_length,
-        operands.block_lengths,
-        output_dtype=operands.output_dtype,
-    )
+        raise ValueError("dense Piper output does not accept coarse residual operands")
+    validate_output_dtype(operands.output_dtype)
+    key_length = operands.logical_sequence_length
+    if key_length < 1 or padded_sequence_length(key_length) != storage_sequence_length:
+        raise ValueError("dense Piper key storage must match the padded logical key length")
     if (
         operands.query_input.ndim != 3
-        or operands.query_input.shape[:2] != (key_batch, sequence_length)
+        or operands.query_input.shape[0] != key_batch
+        or operands.query_input.shape[1] < 1
         or operands.query_input.shape[-1] != operands.query_weight_qdata.shape[-1]
         or operands.query_input.device != operands.key.device
         or operands.query_input.layout is not torch.strided
     ):
         raise ValueError(
-            "fused ConvRot INT8 Q input must match the global attention rows and width"
+            "fused ConvRot INT8 Q input must match the global attention batch, device, and width"
         )
-    batch, _, query_heads = validate_query_inputs(
-        operands.query_input,
-        operands.query_input_scale,
-        operands.query_weight_qdata,
-        operands.query_weight_scale,
-        operands.query_norm_weight,
-        operands.cos,
-        operands.sin,
-        norm_epsilon=operands.query_norm_epsilon,
-        softmax_scale=operands.softmax_scale,
-        head_dim=head_dim,
-        bias=operands.query_bias,
+    query_sequence_length = operands.query_input.shape[1]
+    window_left = decode_op_window_bound("dense Piper", operands.window_left, "window_left")
+    window_right = decode_op_window_bound("dense Piper", operands.window_right, "window_right")
+    eff_left, eff_right, window_mode = normalize_window_bounds(
+        operands.is_causal,
+        window_left,
+        window_right,
     )
-    if query_heads < 1 or query_heads % kv_heads != 0:
-        raise ValueError(
-            "fused ConvRot INT8 Q heads must be divisible by sparse attention key heads"
-        )
-    if not 0 <= head_slice_index < num_head_slices:
-        raise ValueError("sparse Piper head slice index must lie in [0, num_head_slices)")
+    if operands.is_causal and query_sequence_length != key_length:
+        raise ValueError("causal dense Piper requires equal query and key sequence lengths")
+    return query_sequence_length, DenseLaunchInputs(
+        window_mode=window_mode,
+        window_left=eff_left,
+        window_right=eff_right,
+    )
+
+
+def _validate_sparse_routing_and_coarse(
+    operands: SparseOutputOperands,
+    *,
+    batch: int,
+    sequence_length: int,
+    query_heads: int,
+    head_dim: int,
+    num_head_slices: int,
+) -> bool:
+    """Validate sparse ratio profile, force blocks, and optional coarse gate operands."""
     if (
         not operands.ratio_profile.is_scalar
         and operands.ratio_profile.num_heads != query_heads * num_head_slices
@@ -417,10 +442,6 @@ def validate_sparse_output_operands(
         allow_per_query_routes=operands.ratio_profile.is_zero,
         required=operands.ratio_profile.is_zero,
     )
-    start_head = head_slice_index * query_heads
-    end_head = start_head + query_heads
-
-    input_features = query_heads * head_dim
     has_projected_gate = validate_optional_gate_projection(
         operands.gate_input,
         operands.gate_input_scale,
@@ -429,7 +450,7 @@ def validate_sparse_output_operands(
         operands.gate_bias,
         batch=batch,
         sequence_length=sequence_length,
-        output_features=input_features,
+        output_features=query_heads * head_dim,
         device=operands.key.device,
     )
     if operands.coarse_gate is not None and has_projected_gate:
@@ -451,6 +472,104 @@ def validate_sparse_output_operands(
             dtype=operands.output_dtype,
             device=operands.key.device,
         )
+    return has_projected_gate
+
+
+def validate_sparse_output_operands(  # noqa: PLR0912
+    operands: SparseOutputOperands,
+    *,
+    head_slice_index: int = 0,
+    num_head_slices: int = 1,
+) -> ValidatedSparseOutput:
+    """Validate producer, sparse/dense boundary, gate, and output metadata without tensor work."""
+    if not isinstance(operands.is_dense, bool):
+        raise TypeError("fused Piper is_dense must be boolean")
+    if not isinstance(operands.is_causal, bool):
+        raise TypeError("fused Piper is_causal must be boolean")
+    if operands.key.ndim != 4:
+        raise ValueError("fused sparse Piper output requires four-dimensional quantized storage")
+    key_batch, kv_heads, storage_sequence_length, head_dim = operands.key.shape
+    min_batch = 0 if operands.is_dense else 1
+    if key_batch < min_batch or kv_heads < 1 or head_dim not in HEAD_DIM_VALUES:
+        raise ValueError(
+            "fused sparse Piper output requires nonempty batches, KV heads, and D64/D128 heads"
+        )
+    if isinstance(operands.logical_sequence_length, bool) or not isinstance(
+        operands.logical_sequence_length, (int, torch.SymInt)
+    ):
+        raise TypeError("fused sparse Piper logical sequence length must be an integer")
+    if operands.query_chunk_rows is not None and (
+        isinstance(operands.query_chunk_rows, bool)
+        or not isinstance(operands.query_chunk_rows, int)
+        or operands.query_chunk_rows < TILE_ROWS
+        or operands.query_chunk_rows % TILE_ROWS
+    ):
+        raise ValueError("fused sparse Piper query chunk rows must be a positive multiple of 64")
+
+    dense_launch: DenseLaunchInputs | None = None
+    if operands.is_dense:
+        sequence_length, dense_launch = _validate_dense_output_mode(
+            operands,
+            key_batch,
+            storage_sequence_length,
+        )
+    else:
+        if operands.is_causal or operands.window_left != -1 or operands.window_right != -1:
+            raise ValueError("sparse Piper output does not support causal or sliding-window masks")
+        if operands.key_summary is None or operands.key_aux is None:
+            raise ValueError("sparse Piper output requires key routing summaries")
+        sequence_length = validate_output_metadata(
+            operands.key,
+            operands.logical_sequence_length,
+            operands.block_lengths,
+            output_dtype=operands.output_dtype,
+        )
+        if (
+            operands.query_input.ndim != 3
+            or operands.query_input.shape[:2] != (key_batch, sequence_length)
+            or operands.query_input.shape[-1] != operands.query_weight_qdata.shape[-1]
+            or operands.query_input.device != operands.key.device
+            or operands.query_input.layout is not torch.strided
+        ):
+            raise ValueError(
+                "fused ConvRot INT8 Q input must match the global attention rows and width"
+            )
+
+    batch, _, query_heads = validate_query_inputs(
+        operands.query_input,
+        operands.query_input_scale,
+        operands.query_weight_qdata,
+        operands.query_weight_scale,
+        operands.query_norm_weight,
+        operands.cos,
+        operands.sin,
+        norm_epsilon=operands.query_norm_epsilon,
+        softmax_scale=operands.softmax_scale,
+        head_dim=head_dim,
+        bias=operands.query_bias,
+    )
+    if query_heads < 1 or query_heads % kv_heads != 0:
+        raise ValueError(
+            "fused ConvRot INT8 Q heads must be divisible by sparse attention key heads"
+        )
+    if not 0 <= head_slice_index < num_head_slices:
+        raise ValueError("sparse Piper head slice index must lie in [0, num_head_slices)")
+    start_head = head_slice_index * query_heads
+    end_head = start_head + query_heads
+    input_features = query_heads * head_dim
+
+    has_projected_gate = (
+        False
+        if operands.is_dense
+        else _validate_sparse_routing_and_coarse(
+            operands,
+            batch=batch,
+            sequence_length=sequence_length,
+            query_heads=query_heads,
+            head_dim=head_dim,
+            num_head_slices=num_head_slices,
+        )
+    )
 
     validate_attention_sinks(
         "sparse Piper",
@@ -487,6 +606,7 @@ def validate_sparse_output_operands(
         end_head=end_head,
         total_heads=query_heads * num_head_slices,
         has_projected_gate=has_projected_gate,
+        dense_launch=dense_launch,
     )
 
 

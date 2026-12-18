@@ -47,10 +47,6 @@ _SUITE = (
     "tests/attention/sparse_piper_attention/test_amd_attention.py",
     "tests/attention/convrot_int8_sparse_piper/test_amd.py",
     "tests/attention/convrot_int8_sparse_piper/test_output.py",
-    "tests/attention/convrot_int8_piper/test_query.py",
-    "tests/attention/convrot_int8_piper/test_context.py",
-    "tests/attention/convrot_int8_piper/test_amd.py",
-    "tests/attention/convrot_int8_piper/test_output.py",
 )
 
 

@@ -1224,8 +1224,187 @@ def test_gpu_convrot_int8_dense_dispatches_fused_residual_add() -> None:
                 residual_gate_indices=gate_idx,
                 head_slices=2,
             )
-    assert any("convrot_int8_piper_projected_query_attention_residual_add" in op for op in cap.ops)
+    assert any(
+        "convrot_int8_sparse_piper_projected_query_attention_residual_add" in op for op in cap.ops
+    )
     torch.testing.assert_close(direct_out, eager_out, rtol=3e-2, atol=3e-2)
+
+
+@_gpu
+@pytest.mark.gpu
+@pytest.mark.parametrize("head_dim", [64, 128])
+def test_gpu_convrot_int8_dense_k64_window_short_and_cross_attention(head_dim: int) -> None:
+    """Verify unified K64 dense ConvRot fast path covers windows, S<64, and cross-attention."""
+    torch.manual_seed(149 + head_dim)
+    q_heads, kv_heads = 4, 2
+    dim = q_heads * head_dim
+    qw_hp, kw_hp, vw_hp, ow_hp, qb, kb, vb, ob = _make_dense_weights(
+        dim,
+        q_heads,
+        kv_heads,
+        head_dim,
+        dim,
+        device="cuda",
+        dtype=torch.bfloat16,
+        with_bias=True,
+        seed=151 + head_dim,
+    )
+    qw, kw, vw, ow = (_quantize_int8(w) for w in (qw_hp, kw_hp, vw_hp, ow_hp))
+    qn = torch.randn(head_dim, device="cuda", dtype=torch.bfloat16) * 0.1 + 1.0
+    kn = torch.randn(head_dim, device="cuda", dtype=torch.bfloat16) * 0.1 + 1.0
+
+    # 1) Sliding window + causal + multi-chunk (chunk_rows=64) must stay on fused K64 op.
+    x_win = torch.randn(1, 193, dim, device="cuda", dtype=torch.bfloat16) * 0.5
+    c_win, s_win = make_rope(193, head_dim, device="cuda")
+    for is_causal, wl, wr in ((False, 32, 16), (True, 48, None), (False, 0, 0)):
+        with _CapturePiperOps() as cap:
+            actual = projected_attention(
+                x_win,
+                qw,
+                kw,
+                vw,
+                ow,
+                head_dim=head_dim,
+                q_bias=qb,
+                k_bias=kb,
+                v_bias=vb,
+                o_bias=ob,
+                q_norm_weight=qn,
+                k_norm_weight=kn,
+                cos=c_win,
+                sin=s_win,
+                is_causal=is_causal,
+                window_left=wl,
+                window_right=wr,
+                chunk_rows=64,
+            )
+        assert any(
+            "convrot_int8_sparse_piper_projected_query_attention_output" in op for op in cap.ops
+        )
+        assert not any(op.endswith("piper_attention.default") for op in cap.ops)
+        expected = _reference_dense_projected_attention(
+            x_win,
+            qw_hp,
+            kw_hp,
+            vw_hp,
+            ow_hp,
+            head_dim=head_dim,
+            q_bias=qb,
+            k_bias=kb,
+            v_bias=vb,
+            o_bias=ob,
+            q_norm_weight=qn,
+            k_norm_weight=kn,
+            cos=c_win,
+            sin=s_win,
+            is_causal=is_causal,
+            window_left=wl,
+            window_right=wr,
+        )
+        torch.testing.assert_close(actual, expected, rtol=8e-2, atol=8e-2)
+
+    # 2) Short sequences S < 64 (self-attn & cross-attn) hit the fused K64 op cleanly.
+    for sq, sk in ((1, 1), (17, 17), (63, 63), (19, 85), (77, 29)):
+        xq = torch.randn(2, sq, dim, device="cuda", dtype=torch.bfloat16) * 0.5
+        xk = xq if sq == sk else torch.randn(2, sk, dim, device="cuda", dtype=torch.bfloat16) * 0.5
+        cq, sq_sin = make_rope(sq, head_dim, device="cuda")
+        ck, sk_sin = (cq, sq_sin) if sq == sk else make_rope(sk, head_dim, device="cuda")
+        with _CapturePiperOps() as cap:
+            actual = projected_attention(
+                xq,
+                qw,
+                kw,
+                vw,
+                ow,
+                head_dim=head_dim,
+                kv_input=None if sq == sk else xk,
+                q_bias=qb,
+                k_bias=kb,
+                v_bias=vb,
+                o_bias=ob,
+                q_norm_weight=qn,
+                k_norm_weight=kn,
+                cos=cq,
+                sin=sq_sin,
+                kv_cos=None if sq == sk else ck,
+                kv_sin=None if sq == sk else sk_sin,
+                is_causal=(sq == sk and sq == 17),
+            )
+        assert any(
+            "convrot_int8_sparse_piper_projected_query_attention_output" in op for op in cap.ops
+        )
+        expected = _reference_dense_projected_attention(
+            xq,
+            qw_hp,
+            kw_hp,
+            vw_hp,
+            ow_hp,
+            head_dim=head_dim,
+            kv_input=None if sq == sk else xk,
+            q_bias=qb,
+            k_bias=kb,
+            v_bias=vb,
+            o_bias=ob,
+            q_norm_weight=qn,
+            k_norm_weight=kn,
+            cos=cq,
+            sin=sq_sin,
+            kv_cos=None if sq == sk else ck,
+            kv_sin=None if sq == sk else sk_sin,
+            is_causal=(sq == sk and sq == 17),
+        )
+        torch.testing.assert_close(actual, expected, rtol=8e-2, atol=8e-2)
+
+    # 3) Dynamic torch.compile over short and windowed dense fused K64 shapes.
+    @torch.compile(fullgraph=True, dynamic=True)
+    def compiled_windowed_dense(
+        inp: torch.Tensor, c: torch.Tensor, sn: torch.Tensor
+    ) -> torch.Tensor:
+        return projected_attention(
+            inp,
+            qw,
+            kw,
+            vw,
+            ow,
+            head_dim=head_dim,
+            q_bias=qb,
+            k_bias=kb,
+            v_bias=vb,
+            o_bias=ob,
+            q_norm_weight=qn,
+            k_norm_weight=kn,
+            cos=c,
+            sin=sn,
+            window_left=16,
+            window_right=8,
+            chunk_rows=64,
+        )
+
+    with torch.no_grad():
+        for seq in (17, 129):
+            inp = torch.randn(1, seq, dim, device="cuda", dtype=torch.bfloat16) * 0.5
+            c_dyn, s_dyn = make_rope(seq, head_dim, device="cuda")
+            got = compiled_windowed_dense(inp, c_dyn, s_dyn)
+            exp = projected_attention(
+                inp,
+                qw,
+                kw,
+                vw,
+                ow,
+                head_dim=head_dim,
+                q_bias=qb,
+                k_bias=kb,
+                v_bias=vb,
+                o_bias=ob,
+                q_norm_weight=qn,
+                k_norm_weight=kn,
+                cos=c_dyn,
+                sin=s_dyn,
+                window_left=16,
+                window_right=8,
+                chunk_rows=64,
+            )
+            torch.testing.assert_close(got, exp, rtol=1e-2, atol=1e-2)
 
 
 @_gpu

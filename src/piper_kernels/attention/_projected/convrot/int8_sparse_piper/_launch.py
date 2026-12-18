@@ -31,10 +31,13 @@ def launch_triton_query(
     execution_plan = plan.to_execution_plan()
     query, query_scale, query_summary = operands.out
     batch, heads, storage_sequence_length, head_dim = query.shape
+    if batch == 0 or operands.chunk_rows == 0:
+        return
     sequence_length = operands.input_qdata.shape[1]
     rotary_dim = operands.cos.shape[1]
     has_block_lengths = operands.block_lengths is not None
     block_lengths_ptr = operands.block_lengths if has_block_lengths else query_scale
+    summary_ptr = query_summary if operands.emit_summaries else query_scale
 
     with device_context(operands.input_qdata.device):
         for (
@@ -55,7 +58,7 @@ def launch_triton_query(
                 operands.sin,
                 query,
                 query_scale,
-                query_summary,
+                summary_ptr,
                 block_lengths_ptr,
                 batch * sequence_length,
                 operands.chunk_start,
@@ -80,6 +83,7 @@ def launch_triton_query(
                 block_n=head_dim * execution_plan.heads_per_program,
                 block_k=execution_plan.block_k,
                 group_m=execution_plan.group_m,
+                emit_summaries=operands.emit_summaries,
                 num_warps=execution_plan.num_warps,
                 num_stages=execution_plan.num_stages,
                 **lds_only_fence_options(execution_plan.lds_only_fences),
@@ -95,9 +99,13 @@ def launch_triton_key(
     key, key_scale, key_center, key_center_scale, key_summary, key_aux = operands.out
     batch, heads, storage_sequence_length, head_dim = key.shape
     sequence_length = operands.input_qdata.shape[1]
+    if batch == 0 or sequence_length == 0:
+        return
     rotary_dim = operands.cos.shape[1]
     has_block_lengths = operands.block_lengths is not None
     block_lengths_ptr = operands.block_lengths if has_block_lengths else key_scale
+    summary_ptr = key_summary if operands.emit_summaries else key_scale
+    aux_ptr = key_aux if operands.emit_summaries else key_scale
     block_n = head_dim * execution_plan.heads_per_program
 
     with device_context(operands.input_qdata.device):
@@ -126,8 +134,8 @@ def launch_triton_key(
                 key_scale,
                 key_center,
                 key_center_scale,
-                key_summary,
-                key_aux,
+                summary_ptr,
+                aux_ptr,
                 block_lengths_ptr,
                 batch * sequence_length,
                 sequence_length,
@@ -149,6 +157,7 @@ def launch_triton_key(
                 round_rsqrt_to_nearest=execution_plan.round_rsqrt_to_nearest,
                 group_m=execution_plan.group_m,
                 bias_ptr=operands.bias,
+                emit_summaries=operands.emit_summaries,
                 num_warps=execution_plan.num_warps,
                 num_stages=execution_plan.num_stages,
                 enable_fp_fusion=False,
@@ -167,6 +176,8 @@ def launch_triton_value(
     storage_sequence_length = storage_tiles * TILE_ROWS
     block_n = head_dim * execution_plan.heads_per_program
     sequence_length = operands.input_qdata.shape[1]
+    if batch == 0 or sequence_length == 0:
+        return
     has_block_lengths = operands.block_lengths is not None
     block_lengths_ptr = operands.block_lengths if has_block_lengths else value_scale_multiplier
 

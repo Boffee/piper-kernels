@@ -11,8 +11,7 @@ from lib import suite_pipeline as pipeline
 from lib.cases import PipelineCase
 from torch._subclasses.fake_tensor import FakeTensorMode
 
-from piper_kernels.attention._projected.convrot.int8_piper import ops as dense_output
-from piper_kernels.attention._projected.convrot.int8_sparse_piper import ops as sparse_output
+from piper_kernels.attention._projected.convrot.int8_sparse_piper import ops as fused_output
 
 
 def _case(**overrides):
@@ -78,12 +77,8 @@ def test_sparse_gqa_fusion_is_not_advertised_as_native(monkeypatch):
     assert "equal Q/KV heads" in implementations[1].unsupported_reason
 
 
-def _fused_graph(sparse, argument_style):
-    target = (
-        sparse_output.projected_query_attention_output_op._opoverload
-        if sparse
-        else dense_output.projected_query_attention_output_op._opoverload
-    )
+def _fused_graph(argument_style):
+    target = fused_output.projected_query_attention_output_op._opoverload
     index = next(
         i
         for i, argument in enumerate(target._schema.arguments)
@@ -105,7 +100,7 @@ def _fused_graph(sparse, argument_style):
 @pytest.mark.parametrize("sparse", [False, True])
 @pytest.mark.parametrize("argument_style", ["positional", "keyword", "default"])
 def test_capture_reports_actual_window_without_rewriting_graph(sparse, argument_style):
-    graph, node = _fused_graph(sparse, argument_style)
+    graph, node = _fused_graph(argument_style)
     args, kwargs = node.args, node.kwargs.copy()
     capture = pipeline.CaptureFusion(sparse=sparse)
     capture(graph, True)

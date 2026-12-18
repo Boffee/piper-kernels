@@ -97,6 +97,7 @@ def reference_project_query(  # noqa: PLR0913
     chunk_start: int = 0,
     chunk_rows: int | None = None,
     bias: torch.Tensor | None = None,
+    emit_summaries: bool = True,
 ) -> QueryOutput:
     """Portable FP32 reference for one sparse ConvRot INT8 query-window projection."""
     sequence_length = input_qdata.shape[1]
@@ -131,13 +132,16 @@ def reference_project_query(  # noqa: PLR0913
     )
     valid_4d = valid[None, None, :, :, None]
     masked_blocks = blocks.masked_fill(~valid_4d, 0.0)
-    if routing_mode == MEAN_ROUTING:
-        counts = valid.sum(dim=1).float()
-        query_summary = masked_blocks.sum(dim=3) / counts[None, None, :, None]
+    if emit_summaries:
+        if routing_mode == MEAN_ROUTING:
+            counts = valid.sum(dim=1).float()
+            query_summary = masked_blocks.sum(dim=3) / counts[None, None, :, None]
+        else:
+            block_max = blocks.masked_fill(~valid_4d, -torch.inf).amax(dim=3)
+            block_min = blocks.masked_fill(~valid_4d, torch.inf).amin(dim=3)
+            query_summary = block_max + block_min
     else:
-        block_max = blocks.masked_fill(~valid_4d, -torch.inf).amax(dim=3)
-        block_min = blocks.masked_fill(~valid_4d, torch.inf).amin(dim=3)
-        query_summary = block_max + block_min
+        query_summary = transformed.new_empty((0,), dtype=torch.float32)
 
     rotated = rotate_signed_hadamard_heads(masked_blocks.flatten(2, 3))
     row_valid = valid.flatten()
@@ -166,6 +170,7 @@ def reference_project_key(  # noqa: PLR0913
     routing_mode: int,
     block_lengths: torch.Tensor | None = None,
     bias: torch.Tensor | None = None,
+    emit_summaries: bool = True,
 ) -> KeyOutput:
     """Portable FP32 reference for sparse ConvRot INT8 tile-centered key projection."""
     batch = input_qdata.shape[0]
@@ -190,13 +195,17 @@ def reference_project_key(  # noqa: PLR0913
     blocks, valid = _padded_blocks_and_mask(transformed, block_lengths=block_lengths)
     valid_4d = valid[None, None, :, :, None]
     masked_blocks = blocks.masked_fill(~valid_4d, 0.0)
-    if routing_mode == MEAN_ROUTING:
-        counts = valid.sum(dim=1).float()
-        key_summary = masked_blocks.sum(dim=3) / counts[None, None, :, None]
-        key_aux = key_summary.new_empty((batch, heads, 0, head_dim))
+    if emit_summaries:
+        if routing_mode == MEAN_ROUTING:
+            counts = valid.sum(dim=1).float()
+            key_summary = masked_blocks.sum(dim=3) / counts[None, None, :, None]
+            key_aux = key_summary.new_empty((batch, heads, 0, head_dim))
+        else:
+            key_summary = blocks.masked_fill(~valid_4d, -torch.inf).amax(dim=3)
+            key_aux = blocks.masked_fill(~valid_4d, torch.inf).amin(dim=3)
     else:
-        key_summary = blocks.masked_fill(~valid_4d, -torch.inf).amax(dim=3)
-        key_aux = blocks.masked_fill(~valid_4d, torch.inf).amin(dim=3)
+        key_summary = transformed.new_empty((0,), dtype=torch.float32)
+        key_aux = transformed.new_empty((0,), dtype=torch.float32)
 
     rotated = rotate_signed_hadamard_heads(masked_blocks)
     lengths = valid.sum(dim=1).clamp(min=1).float()
