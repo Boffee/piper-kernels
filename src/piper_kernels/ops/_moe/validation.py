@@ -8,10 +8,9 @@ import torch
 from torch._subclasses.fake_tensor import FakeTensor
 
 from piper_kernels._input_activations import (
-    ActivationSpec,
-    InputActivation,
+    Activation,
     PreparedActivation,
-    validate_activation_spec,
+    parse_activation,
 )
 from piper_kernels._validation import require_strided
 from piper_kernels.ops._linear._splitk import INT8_MAX_REDUCTION_WIDTH
@@ -30,28 +29,6 @@ SUPPORTED_LOGICAL_DTYPES: tuple[torch.dtype, ...] = (
     torch.bfloat16,
     torch.float32,
 )
-
-
-def validate_moe_activation(
-    activation_fn: str,
-    *,
-    up_first: bool = False,
-    gate_bound: float | None = None,
-    up_bound: float | None = None,
-    gate_alpha: float | None = None,
-    up_bias: float | None = None,
-) -> ActivationSpec:
-    """Validate MoE activation name, half order, bounds, slope, and up bias (SymFloat-safe)."""
-    return validate_activation_spec(
-        activation_fn,
-        up_first=up_first,
-        gate_bound=gate_bound,
-        up_bound=up_bound,
-        gate_alpha=gate_alpha,
-        up_bias=up_bias,
-        require_activation=True,
-        name="MoE",
-    )
 
 
 def validate_convrot_widths(
@@ -117,8 +94,7 @@ def _extract_quantized_storage(
     gate_up_weight: ConvRotInt8Tensor | ConvRotTrellisTensor,
     down_weight: ConvRotInt8Tensor | ConvRotTrellisTensor,
     *,
-    activation_fn: InputActivation,
-    act: ActivationSpec,
+    activation: Activation,
 ) -> tuple[MoEWeightOperands, torch.dtype, int, torch.device, str]:
     _validate_quantized_wrapper_export(gate_up_weight)
     _validate_quantized_wrapper_export(down_weight)
@@ -140,8 +116,7 @@ def _extract_quantized_storage(
             down_qdata=down_weight.bitstreams,
             down_scale=down_weight.scale.squeeze(2),
             group_size=gate_up_weight.group_size,
-            activation_fn=activation_fn,
-            up_first=act.up_first,
+            activation=activation,
             gate_up_block_scales=gate_up_weight.block_scales,
             down_block_scales=down_weight.block_scales,
             gate_up_row_offsets=gate_up_weight.row_offsets,
@@ -150,10 +125,6 @@ def _extract_quantized_storage(
             down_slot_offsets=down_weight.slot_offsets,
             gate_up_block_size=gate_up_weight.block_size,
             down_block_size=down_weight.block_size,
-            gate_bound=act.gate_bound,
-            up_bound=act.up_bound,
-            gate_alpha=act.gate_alpha,
-            up_bias=act.up_bias,
         )
         weight_format = "convrot_trellis"
     else:
@@ -164,12 +135,7 @@ def _extract_quantized_storage(
             down_qdata=down_weight.qdata,
             down_scale=down_weight.scale.squeeze(2),
             group_size=gate_up_weight.group_size,
-            activation_fn=activation_fn,
-            up_first=act.up_first,
-            gate_bound=act.gate_bound,
-            up_bound=act.up_bound,
-            gate_alpha=act.gate_alpha,
-            up_bias=act.up_bias,
+            activation=activation,
         )
         weight_format = "convrot_int8"
     return (
@@ -185,22 +151,10 @@ def extract_weight_storage(
     gate_up_weight: object,
     down_weight: object,
     *,
-    activation_fn: InputActivation,
-    up_first: bool,
-    gate_bound: float | None,
-    up_bound: float | None,
-    gate_alpha: float | None,
-    up_bias: float | None,
+    activation: Activation,
 ) -> tuple[MoEWeightOperands, torch.dtype, int, torch.device, str]:
     """Validate and unpack unquantized or quantized 3-D MoE weight tensors."""
-    act = validate_moe_activation(
-        activation_fn,
-        up_first=up_first,
-        gate_bound=gate_bound,
-        up_bound=up_bound,
-        gate_alpha=gate_alpha,
-        up_bias=up_bias,
-    )
+    act = parse_activation(activation, require_activation=True, name="MoE")
     if not isinstance(gate_up_weight, torch.Tensor) or not isinstance(down_weight, torch.Tensor):
         raise TypeError(
             "MoE gate_up_weight and down_weight must be torch.Tensor instances, "
@@ -220,9 +174,7 @@ def extract_weight_storage(
             )
         if isinstance(gate_up_weight, (ConvRotTrellisTensor, ConvRotInt8Tensor)):
             assert isinstance(down_weight, (ConvRotTrellisTensor, ConvRotInt8Tensor))
-            return _extract_quantized_storage(
-                gate_up_weight, down_weight, activation_fn=activation_fn, act=act
-            )
+            return _extract_quantized_storage(gate_up_weight, down_weight, activation=act)
         raise TypeError(f"MoE FFN does not support weight type {type(gate_up_weight).__name__}")
 
     if gate_up_weight.dtype not in SUPPORTED_LOGICAL_DTYPES:
@@ -241,12 +193,7 @@ def extract_weight_storage(
         down_qdata=down_weight,
         down_scale=None,
         group_size=0,
-        activation_fn=activation_fn,
-        up_first=act.up_first,
-        gate_bound=act.gate_bound,
-        up_bound=act.up_bound,
-        gate_alpha=act.gate_alpha,
-        up_bias=act.up_bias,
+        activation=act,
     )
     return (
         storage,
@@ -501,14 +448,6 @@ def _validate_int8_storage(
 def _validate_weight_storage(
     weights: MoEWeightOperands,
 ) -> tuple[MoEWeightKind, int, int, int, torch.device]:
-    validate_moe_activation(
-        weights.activation_fn,
-        up_first=weights.up_first,
-        gate_bound=weights.gate_bound,
-        up_bound=weights.up_bound,
-        gate_alpha=weights.gate_alpha,
-        up_bias=weights.up_bias,
-    )
     group_size = weights.group_size
     if isinstance(group_size, bool) or not isinstance(group_size, (int, torch.SymInt)):
         raise TypeError(f"MoE group_size must be an integer, got {group_size!r}")
@@ -808,6 +747,5 @@ __all__ = [
     "unwrap_prepared_activation",
     "validate_active_slots_hint",
     "validate_convrot_widths",
-    "validate_moe_activation",
     "validate_op_operands",
 ]

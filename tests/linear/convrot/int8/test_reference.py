@@ -1,12 +1,16 @@
 """Tests for the portable INT8 ConvRot reference implementation."""
 
+import copy
+import pickle
+from dataclasses import FrozenInstanceError
+
 import pytest
 import torch
 from _accelerators import convrot_int8_w8a8_available
 from _oracles import rotate_groups
 from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
 
-from piper_kernels.ops import linear_projections
+from piper_kernels.ops import Activation, ffn, linear_projections, moe_ffn, prepare_input
 from piper_kernels.ops._linear.convrot.int8 import reference as int8_ref
 from piper_kernels.ops._linear.convrot.int8.reference import linear
 from piper_kernels.weights import ConvRotInt8Tensor
@@ -160,15 +164,8 @@ def test_reference_linear_matches_materialized_swiglu(
 
 
 def test_cpu_public_linear_rejects_non_bool_up_first() -> None:
-    weight = ConvRotInt8Tensor.from_hp(torch.randn(11, 32), group_size=16)
-    activation = torch.randn(2, 64)
     with pytest.raises(TypeError, match="up_first must be a bool"):
-        linear_projections(
-            activation,
-            [weight],
-            activation="swiglu",
-            up_first=1,  # type: ignore[arg-type]
-        )
+        Activation.swiglu(up_first=1)  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize("with_bias", [False, True])
@@ -225,7 +222,7 @@ def test_public_linear_supports_keyword_arguments() -> None:
     (actual,) = linear_projections(
         input_tensor,
         [(weight, bias)],
-        activation="swiglu",
+        activation=Activation.swiglu(),
     )
 
     torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-4)
@@ -241,7 +238,7 @@ def test_public_linear_propagates_meta_metadata() -> None:
     activation = torch.empty(2, 7, 64, dtype=torch.bfloat16, device="meta")
     bias = torch.empty(11, dtype=torch.bfloat16, device="meta")
 
-    (result,) = linear_projections(activation, [(weight, bias)], activation="swiglu")
+    (result,) = linear_projections(activation, [(weight, bias)], activation=Activation.swiglu())
 
     assert result.shape == (2, 7, 11)
     assert result.dtype is torch.bfloat16
@@ -257,7 +254,7 @@ def test_public_linear_supports_fake_tensors() -> None:
             logical_dtype=torch.float32,
         )
         activation = torch.empty(2, 7, 64, device="cuda")
-        (result,) = linear_projections(activation, [weight], activation="swiglu")
+        (result,) = linear_projections(activation, [weight], activation=Activation.swiglu())
 
     assert isinstance(result, FakeTensor)
     assert result.shape == (2, 7, 11)
@@ -284,7 +281,7 @@ def test_meta_linear_and_input_activation_run_under_torch_compile() -> None:
         (fused,) = linear_projections(
             value,
             [(convrot_weight, linear_bias)],
-            activation="swiglu",
+            activation=Activation.swiglu(),
         )
         return regular, fused
 
@@ -308,6 +305,8 @@ def test_public_linear_runs_under_torch_compile(activation_fn: str) -> None:
     activation = torch.randn(7, 64 if activation_fn == "swiglu" else 32, device="cuda")
     bias = torch.randn(11, device="cuda")
 
+    act = None if activation_fn is None else getattr(Activation, activation_fn)()
+
     def apply_activation(
         value: torch.Tensor,
         convrot_weight: ConvRotInt8Tensor,
@@ -316,7 +315,7 @@ def test_public_linear_runs_under_torch_compile(activation_fn: str) -> None:
         return linear_projections(
             value,
             [(convrot_weight, linear_bias)],
-            activation=activation_fn,  # type: ignore[arg-type]
+            activation=act,
         )[0]
 
     expected = apply_activation(activation, weight, bias)
@@ -329,10 +328,10 @@ def test_public_linear_runs_under_torch_compile(activation_fn: str) -> None:
     assert torch.equal(actual, expected)
 
 
-def test_public_linear_rejects_unknown_activation() -> None:
+def test_public_linear_rejects_non_activation_argument() -> None:
     weight = ConvRotInt8Tensor.from_hp(torch.randn(11, 32), group_size=16)
 
-    with pytest.raises(ValueError, match="expected 'gelu_tanh', 'swiglu', or None"):
+    with pytest.raises(TypeError, match="activation must be an Activation or None"):
         linear_projections(
             torch.randn(7, 64),
             [weight],
@@ -361,7 +360,7 @@ def test_public_linear_rejects_wrong_raw_width(activation: torch.Tensor) -> None
     weight = ConvRotInt8Tensor.from_hp(torch.randn(11, 32), group_size=16)
 
     with pytest.raises(ValueError, match=r"(features, expected 64|non-scalar)"):
-        linear_projections(activation, [weight], activation="swiglu")
+        linear_projections(activation, [weight], activation=Activation.swiglu())
 
 
 def test_dynamic_quantize_rows_handles_underflowing_float16_scale() -> None:
@@ -405,42 +404,38 @@ def test_parameterized_swiglu_reference_semantics_and_validation() -> None:
             (actual,) = linear_projections(
                 packed,
                 [eye],
-                activation="swiglu",
-                up_first=up_first,
-                gate_bound=g_bound,
-                up_bound=u_bound,
-                gate_alpha=alpha,
-                up_bias=bias,
+                activation=Activation.swiglu(
+                    up_first=up_first,
+                    gate_bound=g_bound,
+                    up_bound=u_bound,
+                    gate_alpha=alpha,
+                    up_bias=bias,
+                ),
             )
             torch.testing.assert_close(actual.squeeze(0), expected, rtol=1e-6, atol=1e-6)
             assert actual[0, 2].item() == 0.0
             if eff_bias > 0.0:
                 assert actual[0, 3].item() > 1.0
 
-    # 2) Validation rules for bounds, gate_alpha, up_bias, and unsupported activation names.
-    with pytest.raises(ValueError, match="unsupported input activation"):
-        linear_projections(packed_gate_first, [eye], activation="swiglu_clamped")  # type: ignore[arg-type]
-    with pytest.raises(ValueError, match="does not accept gate_bound or up_bound"):
-        linear_projections(gate.unsqueeze(0), [eye], activation="gelu_tanh", gate_bound=7.0)
-    with pytest.raises(ValueError, match="does not accept gate_bound or up_bound"):
-        linear_projections(gate.unsqueeze(0), [eye], activation=None, up_bound=7.0)
-    with pytest.raises(ValueError, match="does not accept gate_alpha"):
-        linear_projections(gate.unsqueeze(0), [eye], activation="gelu_tanh", gate_alpha=1.702)
-    with pytest.raises(ValueError, match="does not accept up_bias"):
-        linear_projections(gate.unsqueeze(0), [eye], activation=None, up_bias=1.0)
+    # 2) Validation rules for bounds, gate_alpha, up_bias, input_softcap, and invalid types.
+    with pytest.raises(TypeError, match="activation must be an Activation or None"):
+        linear_projections(packed_gate_first, [eye], activation="swiglu")  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="Construct Activation via"):
+        Activation()
     with pytest.raises(ValueError, match="gate_bound must be finite and positive"):
-        linear_projections(packed_gate_first, [eye], activation="swiglu", gate_bound=0.0)
+        Activation.swiglu(gate_bound=0.0)
     with pytest.raises(ValueError, match="gate_alpha must be finite and positive"):
-        linear_projections(packed_gate_first, [eye], activation="swiglu", gate_alpha=0.0)
+        Activation.swiglu(gate_alpha=0.0)
     with pytest.raises(ValueError, match="up_bias must be finite"):
-        linear_projections(packed_gate_first, [eye], activation="swiglu", up_bias=float("nan"))
+        Activation.swiglu(up_bias=float("nan"))
     with pytest.raises(TypeError, match="gate_alpha"):
-        linear_projections(
-            packed_gate_first,
-            [eye],
-            activation="swiglu",
-            gate_alpha=True,  # type: ignore[arg-type]
-        )
+        Activation.swiglu(gate_alpha=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="input_softcap must be finite and positive"):
+        Activation.relu2(input_softcap=0.0)
+    with pytest.raises(ValueError, match="input_softcap must be finite and positive"):
+        Activation.gelu_tanh(input_softcap=-4.0)
+    with pytest.raises(TypeError, match="input_softcap"):
+        Activation.relu2(input_softcap=True)  # type: ignore[arg-type]
 
     # 3) Verify reference.linear supports parameterized swiglu with both up_first orders.
     torch.manual_seed(77)
@@ -466,3 +461,134 @@ def test_parameterized_swiglu_reference_semantics_and_validation() -> None:
         q_manual, s_manual = int8_ref.prepare_input(act_manual, w.group_size)
         out_manual = int8_ref.linear_prepared(q_manual, s_manual, w.qdata, w.scale, raw.dtype)
         assert torch.equal(out, out_manual)
+
+
+def test_activation_value_object_contracts() -> None:
+    """Verify Activation value-object invariants, serialization, and public op type checks."""
+    with pytest.raises(TypeError, match="Construct Activation via"):
+        Activation()
+
+    sw_default = Activation.swiglu()
+    sw_canon = Activation.swiglu(gate_alpha=1.0, up_bias=0.0)
+    sw_param = Activation.swiglu(
+        up_first=True, gate_bound=7.0, up_bound=7.0, gate_alpha=1.702, up_bias=1.0
+    )
+    gelu_plain = Activation.gelu_tanh()
+    gelu_cap = Activation.gelu_tanh(input_softcap=16.0)
+    relu2_plain = Activation.relu2()
+    relu2_cap = Activation.relu2(input_softcap=16.0)
+
+    assert sw_default == sw_canon
+    assert hash(sw_default) == hash(sw_canon)
+    assert repr(sw_default) == "Activation.swiglu()"
+    assert (
+        repr(sw_param) == "Activation.swiglu(up_first=True, gate_bound=7.0, up_bound=7.0, "
+        "gate_alpha=1.702, up_bias=1.0)"
+    )
+    assert repr(gelu_plain) == "Activation.gelu_tanh()"
+    assert repr(gelu_cap) == "Activation.gelu_tanh(input_softcap=16.0)"
+    assert repr(relu2_plain) == "Activation.relu2()"
+    assert repr(relu2_cap) == "Activation.relu2(input_softcap=16.0)"
+
+    assert (sw_default.name, sw_default.is_gated) == ("swiglu", True)
+    assert (gelu_plain.name, gelu_plain.is_gated) == ("gelu_tanh", False)
+    assert (relu2_cap.name, relu2_cap.is_gated) == ("relu2", False)
+    assert Activation.relu2(input_softcap=16) == relu2_cap
+    assert hash(Activation.relu2(input_softcap=16)) == hash(relu2_cap)
+
+    # Equality, hashing, copy, deepcopy, pickle, and frozen immutability.
+    all_acts = (sw_default, sw_param, gelu_plain, gelu_cap, relu2_plain, relu2_cap)
+    assert len(set(all_acts)) == len(all_acts)
+    for act in all_acts:
+        assert pickle.loads(pickle.dumps(act)) == act
+        assert copy.copy(act) == act
+        assert copy.deepcopy(act) == act
+    with pytest.raises(FrozenInstanceError):
+        sw_default._name = "relu2"  # type: ignore[misc]
+
+    # Public ops reject raw string activations (and ffn/moe_ffn also reject None).
+    x = torch.randn(2, 16)
+    w = torch.randn(8, 16)
+    w_down = torch.randn(16, 8)
+    with pytest.raises(TypeError, match="activation must be an Activation or None"):
+        prepare_input(x, w, activation="relu2")  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="activation must be an Activation or None"):
+        linear_projections(x, [w], activation="gelu_tanh")  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="activation must be an Activation"):
+        ffn(x, w, w_down, activation="relu2")  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="activation must be an Activation"):
+        ffn(x, w, w_down, activation=None)  # type: ignore[arg-type]
+    gu_moe = torch.randn(2, 8, 16)
+    dn_moe = torch.randn(2, 16, 8)
+    ids = torch.zeros((2, 1), dtype=torch.int64)
+    wts = torch.ones((2, 1))
+    with pytest.raises(TypeError, match="activation must be an Activation"):
+        moe_ffn(x, gu_moe, dn_moe, ids, wts, activation="relu2")  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="activation must be an Activation"):
+        moe_ffn(x, gu_moe, dn_moe, ids, wts, activation=None)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("static", [False, True])
+def test_relu2_and_input_softcap_reference_semantics(static: bool) -> None:
+    """Verify exact relu2 and pre-activation input_softcap math across dense and INT8 reference."""
+    values = torch.tensor([[-500.0, -5.0, 0.0, 2.0, 16.0, 500.0]], dtype=torch.float32)
+    eye = torch.eye(values.shape[-1], dtype=torch.float32)
+
+    (relu2_out,) = linear_projections(values, [eye], activation=Activation.relu2())
+    expected_relu2 = torch.relu(values).square()
+    torch.testing.assert_close(relu2_out, expected_relu2, rtol=1e-6, atol=1e-6)
+    assert relu2_out[0, 0].item() == 0.0
+    assert relu2_out[0, 1].item() == 0.0
+
+    cap = 16.0
+    capped = cap * torch.tanh(values / cap)
+    (relu2_cap_out,) = linear_projections(
+        values, [eye], activation=Activation.relu2(input_softcap=cap)
+    )
+    torch.testing.assert_close(relu2_cap_out, torch.relu(capped).square(), rtol=1e-6, atol=1e-6)
+    assert relu2_cap_out[0, 0].item() == 0.0
+    assert relu2_cap_out[0, -1].item() == pytest.approx(cap * cap, rel=1e-5)
+
+    (gelu_cap_out,) = linear_projections(
+        values, [eye], activation=Activation.gelu_tanh(input_softcap=cap)
+    )
+    torch.testing.assert_close(
+        gelu_cap_out,
+        torch.nn.functional.gelu(capped, approximate="tanh"),
+        rtol=1e-6,
+        atol=1e-6,
+    )
+
+    # INT8 reference parity with materialized activated inputs (both dynamic and static scales).
+    torch.manual_seed(91)
+    in_features, out_features = 32, 11
+    input_scale = torch.tensor(0.05) if static else None
+    weight = ConvRotInt8Tensor.from_hp(
+        torch.randn(out_features, in_features),
+        group_size=16,
+        act_per_tensor_scale=input_scale,
+    )
+    raw = torch.randn(2, 7, in_features) * 8.0
+    bias = torch.randn(out_features)
+    for act_name, softcap in (("relu2", None), ("relu2", 16.0), ("gelu_tanh", 16.0)):
+        x_act = raw.float()
+        if softcap is not None:
+            x_act = softcap * torch.tanh(x_act / softcap)
+        if act_name == "relu2":
+            x_act = torch.relu(x_act).square()
+        else:
+            x_act = torch.nn.functional.gelu(x_act, approximate="tanh")
+        expected = linear(
+            x_act, weight.qdata, weight.scale, weight.group_size, bias, input_scale=input_scale
+        )
+        actual = linear(
+            raw,
+            weight.qdata,
+            weight.scale,
+            weight.group_size,
+            bias,
+            activation_fn=act_name,
+            input_softcap=softcap,
+            input_scale=input_scale,
+        )
+        assert torch.equal(actual, expected)

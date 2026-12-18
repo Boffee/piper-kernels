@@ -4,7 +4,7 @@ import pytest
 import torch
 from _oracles import rotate_groups
 
-from piper_kernels._input_activations import ActivationSpec
+from piper_kernels.ops import Activation
 from piper_kernels.weights._convrot import dispatch as rotation_triton
 from piper_kernels.weights._convrot.int8 import dispatch as int8_weight_triton
 
@@ -63,17 +63,20 @@ def test_factorized_h4_rotation_handles_rounding_boundary_values(
         (28672, 256),
     ],
 )
-@pytest.mark.parametrize("activation_fn", [None, "gelu_tanh", "swiglu"])
+@pytest.mark.parametrize(
+    "activation",
+    [None, Activation.gelu_tanh(), Activation.relu2(), Activation.swiglu()],
+)
 @pytest.mark.parametrize("static", [False, True])
 def test_rotate_quantize_rows_multi_chunk_matches_split(
     width: int,
     group_size: int,
-    activation_fn: str | None,
+    activation: Activation | None,
     static: bool,
 ) -> None:
     torch.manual_seed(313)
     rows = 5
-    raw_width = width * (2 if activation_fn == "swiglu" else 1)
+    raw_width = width * (2 if activation is not None and activation.is_gated else 1)
     x = torch.randn(rows, raw_width, dtype=torch.bfloat16, device="cuda")
     input_scale = torch.tensor(0.03, dtype=torch.float32, device="cuda") if static else None
 
@@ -87,7 +90,7 @@ def test_rotate_quantize_rows_multi_chunk_matches_split(
         fused_q,
         fused_s,
         group_size,
-        activation_fn=activation_fn,
+        activation=activation,
         input_scale=input_scale,
     )
     int8_weight_triton.split_rotate_quantize_input(
@@ -95,7 +98,7 @@ def test_rotate_quantize_rows_multi_chunk_matches_split(
         split_q,
         split_s,
         group_size,
-        activation=ActivationSpec(activation_fn=activation_fn),
+        activation=activation,
         input_scale=input_scale,
     )
 

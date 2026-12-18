@@ -8,7 +8,7 @@ from typing import Any
 
 import torch
 
-from piper_kernels._input_activations import InputActivation
+from piper_kernels._input_activations import InputActivation, validate_activation_args
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.ops._moe import dispatch as moe_dispatch
 from piper_kernels.ops._moe._tuning import (
@@ -279,7 +279,9 @@ def make_moe_fixture(
             down_qdata=dn_q,
             down_scale=dn_s,
             group_size=spec.group_size,
-            activation_fn=spec.activation_fn,
+            activation=validate_activation_args(
+                spec.activation_fn, require_activation=True, name="MoE"
+            ),
         )
     elif spec.weight_kind == "convrot_trellis":
         gu_q, gu_bs, gu_s, gu_ro, gu_so = _make_trellis_projection_tensors(
@@ -306,7 +308,9 @@ def make_moe_fixture(
             down_qdata=dn_q,
             down_scale=dn_s,
             group_size=spec.group_size,
-            activation_fn=spec.activation_fn,
+            activation=validate_activation_args(
+                spec.activation_fn, require_activation=True, name="MoE"
+            ),
             gate_up_block_scales=gu_bs,
             down_block_scales=dn_bs,
             gate_up_row_offsets=gu_ro,

@@ -14,7 +14,7 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.nn import functional as F  # noqa: N812
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.ops import PreparedActivation, moe_ffn, prepare_input
+from piper_kernels.ops import Activation, PreparedActivation, moe_ffn, prepare_input
 from piper_kernels.ops._moe import contracts as moe_contracts
 from piper_kernels.ops._moe import reference as moe_reference
 from piper_kernels.ops._moe._amd import backend as amd_backend
@@ -629,7 +629,9 @@ def test_cpu_metadata_and_autocast_edge_cases() -> None:
 
     up_ok, down_ok = make_dense_weights(1, 64, 64, dtype=torch.float16, seed=131)
     with pytest.raises(TypeError, match="bool"):
-        moe_ffn(x, up_ok, down_ok, ids, wts, up_first=1)  # type: ignore[arg-type]
+        Activation.swiglu(up_first=1)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="activation must be an Activation"):
+        moe_ffn(x, up_ok, down_ok, ids, wts, activation="swiglu")  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="strided"):
         ConvRotInt8Tensor.from_hp(up_ok.to_sparse(), group_size=64)
 
@@ -1279,25 +1281,9 @@ def test_swiglu_clamped_validation_bounds_out_version_and_linear_isolation() -> 
     ids = torch.tensor([[0, 1], [1, 0]], dtype=torch.int64)
     wts = torch.full((2, 2), 0.5, dtype=torch.float32)
 
-    # gelu_tanh rejects non-None bounds; unsupported activation_fn="swiglu_clamped" is rejected.
-    up_gelu_hp, down_gelu_hp = make_dense_weights(
-        2, 64, 64, activation_fn="gelu_tanh", dtype=torch.float32, seed=1102
-    )
-    gu_gelu = ConvRotInt8Tensor.from_hp(up_gelu_hp, group_size=64)
-    dn_gelu = ConvRotInt8Tensor.from_hp(down_gelu_hp, group_size=64)
-    for bad_pair in ((1.0, None), (None, 1.0), (1.0, 1.0)):
-        with pytest.raises(ValueError, match="does not accept"):
-            moe_ffn(
-                x,
-                gu_gelu,
-                dn_gelu,
-                ids,
-                wts,
-                activation="gelu_tanh",
-                gate_bound=bad_pair[0],
-                up_bound=bad_pair[1],
-            )
-        with pytest.raises(ValueError, match="does not accept"):
+    # Unary activations expect length-1 act_params; swiglu expects length-4 act_params.
+    for bad_params in ([], [1.0, 2.0], [1.0, math.inf, 1.0, 0.0]):
+        with pytest.raises(ValueError, match="must have length 1"):
             torch.ops.piper_kernels.moe_ffn(
                 x,
                 ids,
@@ -1308,12 +1294,25 @@ def test_swiglu_clamped_validation_bounds_out_version_and_linear_isolation() -> 
                 w_base.down_scale,
                 group_size=64,
                 activation="gelu_tanh",
-                gate_bound=bad_pair[0],
-                up_bound=bad_pair[1],
+                act_params=bad_params,
+            )
+    for bad_params in ([], [16.0], [1.0, 2.0, 1.0, 0.0, 1.0]):
+        with pytest.raises(ValueError, match="must have length 4"):
+            torch.ops.piper_kernels.moe_ffn(
+                x,
+                ids,
+                wts,
+                w_base.gate_up_qdata,
+                w_base.gate_up_scale,
+                w_base.down_qdata,
+                w_base.down_scale,
+                group_size=64,
+                activation="swiglu",
+                act_params=bad_params,
             )
 
-    # swiglu accepts independent positive finite bounds and rejects invalid values / removed names.
-    with pytest.raises(ValueError, match="activation"):
+    # Activation.swiglu accepts independent positive finite bounds; raw strings are rejected.
+    with pytest.raises(TypeError, match="activation must be an Activation"):
         moe_ffn(
             x,
             w_base.gate_up,
@@ -1321,8 +1320,6 @@ def test_swiglu_clamped_validation_bounds_out_version_and_linear_isolation() -> 
             ids,
             wts,
             activation="swiglu_clamped",  # type: ignore[arg-type]
-            gate_bound=2.0,
-            up_bound=2.0,
         )
     for ok_pair in ((None, None), (2.0, None), (None, 2.0), (2.0, 3.0)):
         meta_y = moe_ffn(
@@ -1337,24 +1334,17 @@ def test_swiglu_clamped_validation_bounds_out_version_and_linear_isolation() -> 
             ),
             torch.empty((2, 2), dtype=torch.int64, device="meta"),
             torch.empty((2, 2), dtype=torch.float32, device="meta"),
-            activation="swiglu",
-            gate_bound=ok_pair[0],
-            up_bound=ok_pair[1],
+            activation=Activation.swiglu(gate_bound=ok_pair[0], up_bound=ok_pair[1]),
         )
         assert meta_y.shape == (2, 64)
 
     for bad_val in (0.0, -1.0, math.inf, -math.inf, math.nan):
         with pytest.raises(ValueError, match="finite and positive"):
-            moe_ffn(
-                x,
-                w_base.gate_up,
-                w_base.down,
-                ids,
-                wts,
-                activation="swiglu",
-                gate_bound=bad_val,
-                up_bound=2.0,
-            )
+            Activation.swiglu(gate_bound=bad_val, up_bound=2.0)
+        with pytest.raises(ValueError, match="finite and positive"):
+            Activation.relu2(input_softcap=bad_val)
+        with pytest.raises(ValueError, match="finite and positive"):
+            Activation.gelu_tanh(input_softcap=bad_val)
         with pytest.raises(ValueError, match="finite and positive"):
             moe_reference.moe_ffn_reference(
                 x,
@@ -1372,16 +1362,9 @@ def test_swiglu_clamped_validation_bounds_out_version_and_linear_isolation() -> 
 
     for bad_type in (True, False, 1j, "1.0", torch.tensor(1.0)):
         with pytest.raises(TypeError):
-            moe_ffn(
-                x,
-                w_base.gate_up,
-                w_base.down,
-                ids,
-                wts,
-                activation="swiglu",
-                gate_bound=bad_type,  # type: ignore[arg-type]
-                up_bound=2.0,
-            )
+            Activation.swiglu(gate_bound=bad_type, up_bound=2.0)  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            Activation.relu2(input_softcap=bad_type)  # type: ignore[arg-type]
 
     # Rejected inplace custom_op preserves caller out bytes and out._version.
     out = torch.full((2, 64), 3.25, dtype=torch.float32)
@@ -1399,8 +1382,7 @@ def test_swiglu_clamped_validation_bounds_out_version_and_linear_isolation() -> 
             out,
             group_size=64,
             activation="swiglu",
-            gate_bound=-2.0,
-            up_bound=2.0,
+            act_params=[-2.0, 2.0, 1.0, 0.0],
         )
     assert out._version == prev_version
     assert torch.equal(out, expected_out)
@@ -1419,19 +1401,26 @@ def test_swiglu_clamped_validation_bounds_out_version_and_linear_isolation() -> 
                 inf_out,
                 group_size=64,
                 activation="swiglu",
-                gate_bound=-2.0,
-                up_bound=2.0,
+                act_params=[-2.0, 2.0, 1.0, 0.0],
             )
         assert torch.equal(inf_out, expected_inf)
 
-    # Linear ConvRot INT8 rejects removed "swiglu_clamped" and unknown activation names.
+    # ConvRot INT8 prepare_input rejects removed names, act_params on None, and bad bounds.
     lin_w = ConvRotInt8Tensor.from_hp(torch.randn(32, 64, dtype=torch.float32), group_size=64)
     lin_x = torch.randn(2, 128, dtype=torch.float32)
-    with pytest.raises(ValueError, match="unsupported input activation"):
+    with pytest.raises(TypeError, match="activation must be an Activation or None"):
         prepare_input(lin_x, lin_w, activation="swiglu_clamped")  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="unsupported input activation"):
         torch.ops.piper_kernels.convrot_int8_prepare_input(lin_x, 64, "swiglu_clamped")
-    with pytest.raises(ValueError, match="unsupported input activation"):
+    with pytest.raises(ValueError, match="activation=None does not accept act_params"):
+        torch.ops.piper_kernels.convrot_int8_prepare_input(
+            lin_x[:, :64], 64, None, act_params=[1.0]
+        )
+    with pytest.raises(ValueError, match="finite and positive"):
+        torch.ops.piper_kernels.convrot_int8_prepare_input(
+            lin_x, 64, "swiglu", act_params=[-math.inf, math.inf, 1.0, 0.0]
+        )
+    with pytest.raises(TypeError, match="activation must be an Activation or None"):
         prepare_input(lin_x, lin_w, activation="swiglu_unknown")  # type: ignore[arg-type]
 
 
@@ -1609,8 +1598,7 @@ def test_swiglu_clamped_symfloat_dynamic_compile() -> None:
             group_size=64,
             activation="swiglu",
             up_first=False,
-            gate_bound=bound,
-            up_bound=bound,
+            act_params=[bound, bound, 1.0, 0.0],
         )
 
     torch._dynamo.reset()
@@ -1635,14 +1623,48 @@ def test_swiglu_clamped_symfloat_dynamic_compile() -> None:
             actual, expected, weight_format="convrot_int8", dtype=torch.float32
         )
 
+    # +inf is the unbounded sentinel in custom_op act_params; 0, negative, -inf, and nan fail.
+    assert_matches_reference(
+        compiled_op(x, math.inf),
+        moe_reference.moe_ffn_reference(
+            x.cpu(),
+            ids.cpu(),
+            wts.cpu(),
+            weights.gate_up_qdata.cpu(),
+            weights.gate_up_scale.cpu(),
+            weights.down_qdata.cpu(),
+            weights.down_scale.cpu(),
+            group_size=64,
+            activation_fn="swiglu",
+        ),
+        weight_format="convrot_int8",
+        dtype=torch.float32,
+    )
     compiled_err_types = (ValueError, RuntimeError, torch._dynamo.exc.TorchDynamoException)
-    for bad_bound in (0.0, -1.0, math.inf, -math.inf, math.nan):
+    for bad_bound in (0.0, -1.0, -math.inf, math.nan):
         with pytest.raises(compiled_err_types):
             compiled_op(x, bad_bound)
         torch._dynamo.reset()
         cold = torch.compile(_op_fn, backend="eager", fullgraph=True, dynamic=True)
         with pytest.raises(compiled_err_types):
             cold(x, bad_bound)
+
+    def _public_dyn_fn(inp: torch.Tensor, bound: float) -> torch.Tensor:
+        return moe_ffn(
+            inp,
+            weights.gate_up,
+            weights.down,
+            ids,
+            wts,
+            activation=Activation.swiglu(gate_bound=bound, up_bound=bound),
+        )
+
+    torch._dynamo.reset()
+    compiled_pub_dyn = torch.compile(_public_dyn_fn, backend="eager", fullgraph=True, dynamic=True)
+    assert compiled_pub_dyn(x, 2.0).shape == x.shape
+    for bad_bound in (0.0, -1.0, math.inf, -math.inf, math.nan):
+        with pytest.raises(compiled_err_types):
+            compiled_pub_dyn(x, bad_bound)
 
     def _public_fn(inp: torch.Tensor, inp_ids: torch.Tensor, inp_wts: torch.Tensor) -> torch.Tensor:
         return call_moe(inp, weights, inp_ids, inp_wts)
@@ -1932,11 +1954,27 @@ def test_parameterized_swiglu_moe_validation_reference_and_faketensor() -> None:
         (w_base, {"gate_alpha": float("inf")}, "gate_alpha must be finite and positive"),
         (w_base, {"up_bias": float("nan")}, "up_bias must be finite"),
         (w_base, {"up_bias": float("-inf")}, "up_bias must be finite"),
-        (w_gelu, {"gate_alpha": 1.702}, "does not accept gate_alpha"),
-        (w_gelu, {"up_bias": 1.0}, "does not accept up_bias"),
     ):
         with pytest.raises(ValueError, match=match):
             call_moe(x_val, replace(w_src, **bad_kwargs), ids_val, wts_val)
+    for bad_kwargs, match in (
+        ({"act_params": [7.0, 7.0, 1.702, 1.0]}, "must have length 1"),
+        ({"act_params": []}, "must have length 1"),
+        ({"up_first": True}, "does not accept up_first"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            torch.ops.piper_kernels.moe_ffn(
+                x_val,
+                ids_val,
+                wts_val,
+                w_gelu.gate_up_qdata,
+                w_gelu.gate_up_scale,
+                w_gelu.down_qdata,
+                w_gelu.down_scale,
+                group_size=64,
+                activation="gelu_tanh",
+                **bad_kwargs,
+            )
 
     # 2) Reference parity across GPT-OSS, custom, one-sided bounds, and unclamped affine SwiGLU.
     hidden, inter = 6, 8
@@ -2286,3 +2324,188 @@ def test_moe_ffn_rejects_mutated_quantized_wrappers() -> None:
                     moe_ffn(x, gu, dn, ids, wts)
             finally:
                 gu.bitstreams = orig_bs
+
+
+def test_relu2_and_input_softcap_moe_contracts_and_reference() -> None:
+    """Validate MoE relu2 + input_softcap boundary checks, FakeTensor shapes, and reference math."""
+    torch.manual_seed(1180)
+    x_val = torch.randn((2, 64), dtype=torch.bfloat16)
+    ids_val = torch.tensor([[0, 1], [1, 0]], dtype=torch.int64)
+    wts_val = torch.full((2, 2), 0.5, dtype=torch.bfloat16)
+
+    w_sw = make_moe_weights(
+        2, 64, 64, weight_format="convrot_int8", group_size=64, activation_fn="swiglu", seed=1181
+    )
+    w_r2 = make_moe_weights(
+        2, 64, 64, weight_format="convrot_int8", group_size=64, activation_fn="relu2", seed=1182
+    )
+
+    # 1) Custom op rejects mismatched act_params lengths, up_first on relu2, and bad softcaps.
+    with pytest.raises(ValueError, match="must have length 4"):
+        torch.ops.piper_kernels.moe_ffn(
+            x_val,
+            ids_val,
+            wts_val,
+            w_sw.gate_up_qdata,
+            w_sw.gate_up_scale,
+            w_sw.down_qdata,
+            w_sw.down_scale,
+            group_size=64,
+            activation="swiglu",
+            act_params=[16.0],
+        )
+    for bad_kw, match in (
+        ({"up_first": True}, "does not accept up_first"),
+        ({"act_params": [7.0, 7.0, 1.702, 1.0]}, "must have length 1"),
+        ({"act_params": []}, "must have length 1"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            torch.ops.piper_kernels.moe_ffn(
+                x_val,
+                ids_val,
+                wts_val,
+                w_r2.gate_up_qdata,
+                w_r2.gate_up_scale,
+                w_r2.down_qdata,
+                w_r2.down_scale,
+                group_size=64,
+                activation="relu2",
+                **bad_kw,
+            )
+
+    out_guard = torch.full_like(x_val, -11.0)
+    for bad_cap in (0.0, -4.0, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="input_softcap must be finite and positive"):
+            torch.ops.piper_kernels.moe_ffn_(
+                x_val,
+                ids_val,
+                wts_val,
+                w_r2.gate_up_qdata,
+                w_r2.gate_up_scale,
+                w_r2.down_qdata,
+                w_r2.down_scale,
+                out_guard,
+                group_size=64,
+                activation="relu2",
+                act_params=[bad_cap],
+            )
+    assert torch.all(out_guard == -11.0)
+
+    # 2) FakeTensor & meta shape propagation for relu2 + input_softcap across all 3 formats.
+    for weight_format, group_size in (
+        ("unquantized", 0),
+        ("convrot_int8", 64),
+        ("convrot_trellis", 64),
+    ):
+        real_w = (
+            make_trellis_moe_weights(
+                2, 64, 64, group_size=64, activation_fn="relu2", input_softcap=16.0, seed=1185
+            )
+            if weight_format == "convrot_trellis"
+            else make_moe_weights(
+                2,
+                64,
+                64,
+                weight_format=weight_format,
+                group_size=group_size,
+                activation_fn="relu2",
+                input_softcap=16.0,
+                seed=1185,
+            )
+        )
+        with FakeTensorMode() as fake_mode:
+            fx = fake_mode.from_tensor(x_val).to("cuda")
+            fids = fake_mode.from_tensor(ids_val).to("cuda")
+            fwts = fake_mode.from_tensor(wts_val).to("cuda")
+            fgu = fake_mode.from_tensor(real_w.gate_up).to("cuda")
+            fdn = fake_mode.from_tensor(real_w.down).to("cuda")
+            fy = moe_ffn(fx, fgu, fdn, fids, fwts, activation=Activation.relu2(input_softcap=16.0))
+            assert fy.shape == (2, 64)
+            assert fy.dtype is torch.bfloat16
+
+    # 3) Reference math checks: relu2 zeros negatives, squares positives, softcap saturates at c^2.
+    hidden, inter = 6, 6
+    x = torch.ones((1, hidden), dtype=torch.float32)
+    ids = torch.tensor([[0]], dtype=torch.int64)
+    wts = torch.tensor([[1.0]], dtype=torch.float32)
+    vals = torch.tensor([-500.0, -4.0, 0.0, 2.0, 16.0, 500.0], dtype=torch.float32)
+    gu_hp = torch.zeros((1, inter, hidden), dtype=torch.float32)
+    gu_hp[0, :, 0] = vals
+    dn_hp = torch.eye(hidden, inter, dtype=torch.float32).unsqueeze(0)
+
+    ref_r2 = moe_reference.moe_ffn_reference(
+        x, ids, wts, gu_hp, None, dn_hp, None, group_size=0, activation_fn="relu2"
+    )
+    torch.testing.assert_close(ref_r2[0], torch.relu(vals).square(), rtol=1e-6, atol=1e-6)
+
+    cap = 16.0
+    capped = cap * torch.tanh(vals / cap)
+    ref_r2_cap = moe_reference.moe_ffn_reference(
+        x,
+        ids,
+        wts,
+        gu_hp,
+        None,
+        dn_hp,
+        None,
+        group_size=0,
+        activation_fn="relu2",
+        input_softcap=cap,
+    )
+    torch.testing.assert_close(ref_r2_cap[0], torch.relu(capped).square(), rtol=1e-6, atol=1e-6)
+    assert ref_r2_cap[0, 0].item() == 0.0
+    assert ref_r2_cap[0, -1].item() == pytest.approx(cap * cap, rel=1e-5)
+
+    ref_gelu_cap = moe_reference.moe_ffn_reference(
+        x,
+        ids,
+        wts,
+        gu_hp,
+        None,
+        dn_hp,
+        None,
+        group_size=0,
+        activation_fn="gelu_tanh",
+        input_softcap=cap,
+    )
+    torch.testing.assert_close(
+        ref_gelu_cap[0],
+        torch.nn.functional.gelu(capped, approximate="tanh"),
+        rtol=1e-6,
+        atol=1e-6,
+    )
+
+
+def test_activation_op_params_round_trip() -> None:
+    from piper_kernels._input_activations import (  # noqa: PLC0415
+        pack_activation_op_params,
+        validate_activation_op_args,
+    )
+
+    assert pack_activation_op_params(None) is None
+    assert validate_activation_op_args(None, act_params=None) is None
+    assert pack_activation_op_params(Activation.swiglu()) is None
+    assert pack_activation_op_params(Activation.gelu_tanh()) is None
+    assert pack_activation_op_params(Activation.relu2()) is None
+    assert (
+        validate_activation_op_args("swiglu", act_params=[math.inf, math.inf, 1.0, 0.0])
+        == Activation.swiglu()
+    )
+
+    for act in (
+        Activation.swiglu(),
+        Activation.swiglu(up_first=True),
+        Activation.swiglu(gate_bound=7.0),
+        Activation.swiglu(up_bound=7.0),
+        Activation.swiglu(gate_bound=7.0, up_bound=7.0, gate_alpha=1.702, up_bias=1.0),
+        Activation.swiglu(up_first=True, gate_alpha=1.5, up_bias=-0.25),
+        Activation.gelu_tanh(),
+        Activation.gelu_tanh(input_softcap=16.0),
+        Activation.relu2(),
+        Activation.relu2(input_softcap=30.0),
+    ):
+        packed = pack_activation_op_params(act)
+        unpacked = validate_activation_op_args(
+            act.name, up_first=act._up_first, act_params=packed, require_activation=True
+        )
+        assert unpacked == act

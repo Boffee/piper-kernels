@@ -4,7 +4,7 @@ import math
 
 import torch
 
-from piper_kernels._input_activations import apply_input_activation
+from piper_kernels._input_activations import apply_activation, validate_activation_args
 from piper_kernels.weights._convrot._quantization import dynamic_quantize_rows
 from piper_kernels.weights._convrot._rotation import rotate_groups
 
@@ -71,16 +71,20 @@ def linear(  # noqa: PLR0913
     up_bound: float | None = None,
     gate_alpha: float | None = None,
     up_bias: float | None = None,
+    input_softcap: float | None = None,
 ) -> torch.Tensor:
     """Run the portable PyTorch ConvRot W8A8 linear implementation."""
-    prepared_input = apply_input_activation(
+    prepared_input = apply_activation(
         input,
-        activation_fn,
-        up_first=up_first,
-        gate_bound=gate_bound,
-        up_bound=up_bound,
-        gate_alpha=gate_alpha,
-        up_bias=up_bias,
+        validate_activation_args(
+            activation_fn,
+            up_first=up_first,
+            gate_bound=gate_bound,
+            up_bound=up_bound,
+            gate_alpha=gate_alpha,
+            up_bias=up_bias,
+            input_softcap=input_softcap,
+        ),
     )
     input_qdata, row_scales = prepare_input(prepared_input, group_size, input_scale)
     return linear_prepared(

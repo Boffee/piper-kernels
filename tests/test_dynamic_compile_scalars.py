@@ -19,7 +19,7 @@ from piper_kernels.attention import (
     sparse_piper_attention,
     sparse_piper_coarse_residual,
 )
-from piper_kernels.ops import conv3d
+from piper_kernels.ops import Activation, conv3d, ffn, prepare_input
 from piper_kernels.weights import ConvRotInt8Tensor
 
 _INVALID_POSITIVE_FLOATS = (0.0, -1.0, math.inf, -math.inf, math.nan)
@@ -384,3 +384,77 @@ def test_weight_update_rejects_non_real_coefficients(bad_value: object) -> None:
     update = torch.ones(4, 16)
     with pytest.raises(TypeError, match="must be a real number"):
         weight.add_(update, alpha=bad_value)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("factory_name", ["relu2", "gelu_tanh"])
+@pytest.mark.parametrize("requires_grad", [False, True])
+def test_ffn_activation_input_softcap_compiles_dynamically_and_rejects_invalid(
+    factory_name: Literal["relu2", "gelu_tanh"],
+    requires_grad: bool,
+) -> None:
+    """Verify Activation.<factory>(input_softcap=cap) traces into 1 dynamic graph and validates."""
+    generator = torch.Generator().manual_seed(1211)
+    x_base = torch.randn(2, 5, 16, generator=generator) * 6.0
+    gu_base = torch.randn(24, 16, generator=generator) * 0.6
+    down_base = torch.randn(16, 24, generator=generator) * 0.4
+    factory = getattr(Activation, factory_name)
+
+    def run(inp: torch.Tensor, gu: torch.Tensor, down: torch.Tensor, cap: float) -> torch.Tensor:
+        return ffn(inp, gu, down, activation=factory(input_softcap=cap))
+
+    graphs, capture = _capture_backend()
+    compiled = torch.compile(run, backend=capture, fullgraph=True, dynamic=True)
+    outputs: list[torch.Tensor] = []
+    for cap in (4.0, 16.0, 30.0):
+        eager_args = [t.clone().requires_grad_(requires_grad) for t in (x_base, gu_base, down_base)]
+        comp_args = [t.clone().requires_grad_(requires_grad) for t in (x_base, gu_base, down_base)]
+        expected = run(*eager_args, cap)
+        actual = compiled(*comp_args, cap)
+        torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-5)
+        outputs.append(actual.detach())
+        if requires_grad:
+            expected.sum().backward()
+            actual.sum().backward()
+            for ct, et in zip(comp_args, eager_args, strict=True):
+                assert ct.grad is not None
+                assert et.grad is not None
+                torch.testing.assert_close(ct.grad, et.grad, rtol=1e-5, atol=1e-5)
+    assert len(graphs) == 1
+    assert not torch.equal(outputs[0], outputs[1])
+
+    _assert_rejects_invalid_positive_scalars(
+        lambda fn, cap: fn(x_base, gu_base, down_base, cap),
+        run,
+        warm_values=(4.0, 16.0),
+    )
+
+    # Also verify meta ConvRot INT8 prepare_input traces in 1 graph across dynamic batch sizes
+    # with a fixed Activation and accepts dynamic input_softcap floats under fullgraph=True.
+    w_meta = ConvRotInt8Tensor.from_quantized(
+        torch.empty((32, 64), device="meta", dtype=torch.int8),
+        torch.empty((32, 1), device="meta", dtype=torch.float32),
+        group_size=64,
+        logical_dtype=torch.bfloat16,
+    )
+    meta_graphs, meta_capture = _capture_backend()
+    fixed_act = factory(input_softcap=16.0)
+    compiled_prep_rows = torch.compile(
+        lambda inp: prepare_input(inp, w_meta, activation=fixed_act).data,
+        backend=meta_capture,
+        fullgraph=True,
+        dynamic=True,
+    )
+    for rows in (2, 5, 11):
+        out_meta = compiled_prep_rows(torch.empty((rows, 64), device="meta", dtype=torch.bfloat16))
+        assert out_meta.shape == (rows, 64)
+    assert len(meta_graphs) == 1
+
+    x_meta = torch.empty((2, 64), device="meta", dtype=torch.bfloat16)
+    compiled_prep_cap = torch.compile(
+        lambda inp, cap: prepare_input(inp, w_meta, activation=factory(input_softcap=cap)).data,
+        backend="eager",
+        fullgraph=True,
+        dynamic=True,
+    )
+    for cap in (4.0, 16.0, 30.0):
+        assert compiled_prep_cap(x_meta, cap).shape == (2, 64)

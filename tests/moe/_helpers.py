@@ -10,7 +10,7 @@ import torch
 from _accelerators import convrot_int8_w8a8_available, rdna4_available, sm80_plus_available
 from torch.nn import functional as F  # noqa: N812
 
-from piper_kernels.ops import PreparedActivation, moe_ffn, prepare_input
+from piper_kernels.ops import Activation, PreparedActivation, moe_ffn, prepare_input
 from piper_kernels.ops._linear.convrot.int8 import reference as int8_reference
 from piper_kernels.ops._moe import reference as moe_reference
 from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor
@@ -22,7 +22,7 @@ MoEFormat = Literal[
 ]
 
 
-ActivationKind = Literal["gelu_tanh", "swiglu"]
+ActivationKind = Literal["gelu_tanh", "relu2", "swiglu"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,8 +37,22 @@ class MoEFixture:
     up_bound: float | None = None
     gate_alpha: float | None = None
     up_bias: float | None = None
+    input_softcap: float | None = None
     gate_up_scale: torch.Tensor | None = field(init=False, repr=False)
     down_scale: torch.Tensor | None = field(init=False, repr=False)
+
+    def to_activation(self) -> Activation:
+        if self.activation_fn == "swiglu":
+            return Activation.swiglu(
+                up_first=self.up_first,
+                gate_bound=self.gate_bound,
+                up_bound=self.up_bound,
+                gate_alpha=self.gate_alpha,
+                up_bias=self.up_bias,
+            )
+        if self.activation_fn == "relu2":
+            return Activation.relu2(input_softcap=self.input_softcap)
+        return Activation.gelu_tanh(input_softcap=self.input_softcap)
 
     def __post_init__(self) -> None:
         gu_scale = (
@@ -148,6 +162,7 @@ class MoEFixture:
         up_bound: float | None = None,
         gate_alpha: float | None = None,
         up_bias: float | None = None,
+        input_softcap: float | None = None,
     ) -> MoEFixture:
         return cls(
             gate_up=gate_up_weight,
@@ -158,6 +173,7 @@ class MoEFixture:
             up_bound=up_bound,
             gate_alpha=gate_alpha,
             up_bias=up_bias,
+            input_softcap=input_softcap,
         )
 
     @classmethod
@@ -184,6 +200,7 @@ class MoEFixture:
         up_bound: float | None = None,
         gate_alpha: float | None = None,
         up_bias: float | None = None,
+        input_softcap: float | None = None,
     ) -> MoEFixture:
         if gate_up_block_scales is not None or down_block_scales is not None:
             assert gate_up_block_scales is not None
@@ -230,6 +247,7 @@ class MoEFixture:
             up_bound=up_bound,
             gate_alpha=gate_alpha,
             up_bias=up_bias,
+            input_softcap=input_softcap,
         )
 
     @classmethod
@@ -248,6 +266,7 @@ class MoEFixture:
         up_bound: float | None = None,
         gate_alpha: float | None = None,
         up_bias: float | None = None,
+        input_softcap: float | None = None,
     ) -> MoEFixture:
         resolved_gs = (
             (0 if weight_format == "unquantized" else 64) if group_size is None else group_size
@@ -280,6 +299,7 @@ class MoEFixture:
             up_bound=up_bound,
             gate_alpha=gate_alpha,
             up_bias=up_bias,
+            input_softcap=input_softcap,
         )
 
 
@@ -296,12 +316,7 @@ def call_moe(
         weights.down,
         topk_ids,
         topk_weights,
-        activation=weights.activation_fn,
-        up_first=weights.up_first,
-        gate_bound=weights.gate_bound,
-        up_bound=weights.up_bound,
-        gate_alpha=weights.gate_alpha,
-        up_bias=weights.up_bias,
+        activation=weights.to_activation(),
         **kwargs,
     )
 
@@ -432,6 +447,7 @@ def make_trellis_moe_weights(  # noqa: PLR0913 - test fixture mirrors MoEFixture
     up_bound: float | None = None,
     gate_alpha: float | None = None,
     up_bias: float | None = None,
+    input_softcap: float | None = None,
     up_block_size: int | None = None,
     down_block_size: int | None = None,
     code_bits: float = 4.5,
@@ -481,6 +497,7 @@ def make_trellis_moe_weights(  # noqa: PLR0913 - test fixture mirrors MoEFixture
         up_bound=up_bound,
         gate_alpha=gate_alpha,
         up_bias=up_bias,
+        input_softcap=input_softcap,
     )
 
 
@@ -536,6 +553,7 @@ def decode_trellis_moe_weights_to_int8(weights: MoEFixture) -> MoEFixture:
         up_bound=weights.up_bound,
         gate_alpha=weights.gate_alpha,
         up_bias=weights.up_bias,
+        input_softcap=weights.input_softcap,
     )
 
 
@@ -555,6 +573,7 @@ def make_moe_weights(  # noqa: PLR0913 - test fixture mirrors MoEFixture fields
     up_bound: float | None = None,
     gate_alpha: float | None = None,
     up_bias: float | None = None,
+    input_softcap: float | None = None,
 ) -> MoEFixture:
     if weight_format == "convrot_trellis":
         return make_trellis_moe_weights(
@@ -571,6 +590,7 @@ def make_moe_weights(  # noqa: PLR0913 - test fixture mirrors MoEFixture fields
             up_bound=up_bound,
             gate_alpha=gate_alpha,
             up_bias=up_bias,
+            input_softcap=input_softcap,
         )
     gate_up_hp, down_hp = make_dense_weights(
         num_slots,
@@ -592,6 +612,7 @@ def make_moe_weights(  # noqa: PLR0913 - test fixture mirrors MoEFixture fields
         up_bound=up_bound,
         gate_alpha=gate_alpha,
         up_bias=up_bias,
+        input_softcap=input_softcap,
     )
 
 
@@ -648,6 +669,7 @@ def reference_for_weights(
         up_bound=weights.up_bound,
         gate_alpha=weights.gate_alpha,
         up_bias=weights.up_bias,
+        input_softcap=weights.input_softcap,
         logical_dtype=logical_dtype,
     )
 
@@ -702,7 +724,14 @@ def oracle_slot_output(
         bias = 0.0 if weights.up_bias is None else weights.up_bias
         activated = (up + bias) * (gate * torch.sigmoid(alpha * gate))
     else:
-        activated = F.gelu(mid, approximate="tanh")
+        values = mid
+        if weights.input_softcap is not None:
+            values = weights.input_softcap * torch.tanh(values / weights.input_softcap)
+        if weights.activation_fn == "relu2":
+            pos = F.relu(values)
+            activated = pos * pos
+        else:
+            activated = F.gelu(values, approximate="tanh")
     if weights.weight_format == "convrot_int8":
         return int8_reference.linear(activated, down_qdata, down_scale, weights.group_size, None)[0]
     activated_q = activated.to(weights.logical_dtype)

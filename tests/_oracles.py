@@ -55,12 +55,20 @@ def apply_activation(
     *,
     dtype: torch.dtype | None = None,
     up_first: bool = False,
+    input_softcap: float | None = None,
 ) -> torch.Tensor:
     """Apply supported input activation functions in FP32 and cast to ``dtype`` if given."""
     if activation is None:
         return value if dtype is None else value.to(dtype)
-    if activation == "gelu_tanh":
-        result = F.gelu(value.float(), approximate="tanh")
+    if activation in ("gelu_tanh", "relu2"):
+        x = value.float()
+        if input_softcap is not None:
+            x = input_softcap * torch.tanh(x / input_softcap)
+        if activation == "gelu_tanh":
+            result = F.gelu(x, approximate="tanh")
+        else:
+            r = F.relu(x)
+            result = r * r
     elif activation == "swiglu":
         first, second = value.float().chunk(2, dim=-1)
         up, gate = (first, second) if up_first else (second, first)

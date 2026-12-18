@@ -11,7 +11,7 @@ import torch
 import triton
 from torch._subclasses.fake_tensor import FakeTensor
 
-from piper_kernels._input_activations import ActivationSpec
+from piper_kernels._input_activations import DEFAULT_SWIGLU_ACTIVATION
 from piper_kernels._triton._nvidia.tma import build_matrix_descriptor
 from piper_kernels._triton.runtime import device_context
 
@@ -243,11 +243,7 @@ def launch_gluon_async_copy_residual_gemm(
 
 def launch_gluon_async_copy_swiglu_gemm(operands: SwigluOperands, spec: NvidiaGemmLaunch) -> None:
     """Launch one dual-accumulator async-copy Gluon GEMM with fused 16-bit SwiGLU."""
-    act = (
-        ActivationSpec(activation_fn="swiglu")
-        if operands.activation_spec is None
-        else operands.activation_spec
-    )
+    act = DEFAULT_SWIGLU_ACTIVATION if operands.activation is None else operands.activation
     m, k = operands.input_qdata.shape
     n = operands.weight_qdata.shape[0]
     wide_n = spec.block_n == 256
@@ -272,10 +268,10 @@ def launch_gluon_async_copy_swiglu_gemm(operands: SwigluOperands, spec: NvidiaGe
             n,
             k,
             operands.output.stride(0),
-            act.gate_bound_value,
-            act.up_bound_value,
-            act.gate_alpha_value,
-            act.up_bias_value,
+            act._gate_bound_value,
+            act._up_bound_value,
+            act._gate_alpha_value,
+            act._up_bias_value,
             spec.block_m,
             spec.block_k,
             stages,
@@ -283,8 +279,8 @@ def launch_gluon_async_copy_swiglu_gemm(operands: SwigluOperands, spec: NvidiaGe
             operands.bias is not None,
             operands.second_bias is not None,
             k % spec.block_k == 0,
-            act.is_clamped,
-            act.has_affine,
+            act._is_clamped,
+            act._has_affine,
             block_n,
             warps_m,
             warps_n,
@@ -376,11 +372,7 @@ def launch_gluon_tma_residual_gemm(operands: ResidualOperands, spec: NvidiaGemmL
 
 def launch_gluon_tma_swiglu_gemm(operands: SwigluOperands, spec: NvidiaGemmLaunch) -> None:
     """Launch one dual-accumulator SM120 TMA GEMM with fused BF16/FP16 SwiGLU."""
-    act = (
-        ActivationSpec(activation_fn="swiglu")
-        if operands.activation_spec is None
-        else operands.activation_spec
-    )
+    act = DEFAULT_SWIGLU_ACTIVATION if operands.activation is None else operands.activation
     m, k = operands.input_qdata.shape
     n = operands.weight_qdata.shape[0]
     stages, full_groups, tail_refills = _compute_tma_k_schedule(k)
@@ -403,17 +395,17 @@ def launch_gluon_tma_swiglu_gemm(operands: SwigluOperands, spec: NvidiaGemmLaunc
             n,
             operands.output.stride(0),
             full_groups,
-            act.gate_bound_value,
-            act.up_bound_value,
-            act.gate_alpha_value,
-            act.up_bias_value,
+            act._gate_bound_value,
+            act._up_bound_value,
+            act._gate_alpha_value,
+            act._up_bias_value,
             stages,
             tail_refills,
             spec.group_m,
             operands.bias is not None,
             operands.second_bias is not None,
-            act.is_clamped,
-            act.has_affine,
+            act._is_clamped,
+            act._has_affine,
             num_warps=TMA_NUM_WARPS,
         )
 

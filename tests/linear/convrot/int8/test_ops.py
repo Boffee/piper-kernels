@@ -20,7 +20,7 @@ from torch.autograd import forward_ad
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
 from torch.nn import functional as F  # noqa: N812
 
-from piper_kernels.ops import linear, linear_projections, prepare_input
+from piper_kernels.ops import Activation, linear, linear_projections, prepare_input
 from piper_kernels.ops._linear.convrot.int8 import (
     dispatch,
     ops,
@@ -35,21 +35,14 @@ class _RecordingBackend:
     def __init__(self):
         self.calls = []
 
-    def linear(  # noqa: PLR0913
+    def linear(
         self,
         value,
         weight_qdata,
         weight_scale,
         bias,
         group_size,
-        activation_fn=None,
         input_scale=None,
-        *,
-        up_first=False,
-        gate_bound=None,
-        up_bound=None,
-        gate_alpha=None,
-        up_bias=None,
     ):
         self.calls.append("linear")
         return reference.linear(
@@ -58,33 +51,26 @@ class _RecordingBackend:
             weight_scale,
             group_size,
             bias,
-            activation_fn=activation_fn,
             input_scale=input_scale,
-            up_first=up_first,
-            gate_bound=gate_bound,
-            up_bound=up_bound,
-            gate_alpha=gate_alpha,
-            up_bias=up_bias,
         )
 
     def prepare_input(
         self,
         value,
         group_size,
-        activation_fn=None,
         input_scale=None,
         *,
-        up_first=False,
-        gate_bound=None,
-        up_bound=None,
-        gate_alpha=None,
-        up_bias=None,
+        activation=None,
         out=None,
     ):
-        del gate_bound, up_bound, gate_alpha, up_bias
         self.calls.append("prepare")
+        act_fn = None if activation is None else activation.name
+        up_first = False if activation is None else activation._up_first
+        softcap = None if activation is None else activation._input_softcap_opt
         prepared = reference.prepare_input(
-            apply_activation(value, activation_fn, up_first=up_first), group_size, input_scale
+            apply_activation(value, act_fn, up_first=up_first, input_softcap=softcap),
+            group_size,
+            input_scale,
         )
         if out is None:
             return prepared
@@ -173,8 +159,9 @@ def test_eager_validated_linear_uses_shared_op(activation_fn, device, width, gro
     if activation_fn == "swiglu":
         value = torch.cat((value, value / 2), dim=-1)
 
+    act = None if activation_fn is None else getattr(Activation, activation_fn)()
     with capture_triton_launches() as launched:
-        (actual,) = linear_projections(value, [(weight, bias)], activation=activation_fn)
+        (actual,) = linear_projections(value, [(weight, bias)], activation=act)
     expected = reference.linear(
         value, weight.qdata, weight.scale, group_size, bias, activation_fn=activation_fn
     )
@@ -183,13 +170,14 @@ def test_eager_validated_linear_uses_shared_op(activation_fn, device, width, gro
     assert launched
 
 
-@pytest.mark.parametrize("activation_fn", [None, "gelu_tanh", "swiglu"])
+@pytest.mark.parametrize("activation_fn", [None, "gelu_tanh", "relu2", "swiglu"])
 def test_convrot_int8_linear_rejects_cpu(activation_fn):
     value, weight, bias = _operands(rows=2, width=32, outputs=7, group_size=16)
     if activation_fn == "swiglu":
         value = torch.cat((value, value / 2), dim=-1)
+    act = None if activation_fn is None else getattr(Activation, activation_fn)()
     with pytest.raises(ValueError, match="require a supported CUDA or ROCm GPU"):
-        linear_projections(value, [(weight, bias)], activation=activation_fn)
+        linear_projections(value, [(weight, bias)], activation=act)
 
 
 @pytest.mark.parametrize("device", ["cpu", "meta"])
@@ -249,22 +237,23 @@ def test_fake_schemas_need_no_implementation(monkeypatch, static):
     forbid_device_probes(monkeypatch, "fake propagation inspected hardware")
 
     def check(device: str) -> None:
-        value = torch.empty(2, 3, 64, device=device, dtype=torch.bfloat16)
+        value_lin = torch.empty(2, 3, 32, device=device, dtype=torch.bfloat16)
+        value_act = torch.empty(2, 3, 64, device=device, dtype=torch.bfloat16)
         weight = torch.empty(7, 32, device=device, dtype=torch.int8)
         scale = torch.empty(7, 1, device=device)
 
         input_scale = torch.empty((), device=device) if static else None
         result = torch.ops.piper_kernels.convrot_int8_linear(
-            value, weight, scale, None, 16, "swiglu", input_scale
+            value_lin, weight, scale, None, 16, input_scale
         )
         qdata, row_scale = torch.ops.piper_kernels.convrot_int8_prepare_input(
-            value, 16, "swiglu", input_scale
+            value_act, 16, "swiglu", input_scale
         )
         projected = torch.ops.piper_kernels.convrot_int8_linear_prepared(
-            qdata, row_scale, weight, scale, None, value.dtype
+            qdata, row_scale, weight, scale, None, value_lin.dtype
         )
         torch.ops.piper_kernels.convrot_int8_add_(
-            weight, scale, torch.empty_like(weight, dtype=value.dtype), 16, 1.0, beta=0.25
+            weight, scale, torch.empty_like(weight, dtype=value_lin.dtype), 16, 1.0, beta=0.25
         )
         torch.ops.piper_kernels.convrot_int8_addmm_(
             weight,

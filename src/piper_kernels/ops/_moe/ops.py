@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import replace
@@ -11,7 +11,12 @@ from typing import cast
 import torch
 from torch._guards import detect_fake_mode
 
-from piper_kernels._input_activations import InputActivation, PreparedActivation
+from piper_kernels._input_activations import (
+    DEFAULT_SWIGLU_ACTIVATION,
+    Activation,
+    PreparedActivation,
+    validate_activation_op_args,
+)
 from piper_kernels.weights._dispatch import QuantizedWeight
 
 from . import dispatch, validation
@@ -137,13 +142,17 @@ def _moe_ffn_op(  # noqa: PLR0913, PLR0917 - flat custom_op schema required by t
     down_slot_offsets: torch.Tensor | None = None,
     gate_up_block_size: int = 0,
     down_block_size: int = 0,
-    gate_bound: float | None = None,
-    up_bound: float | None = None,
-    gate_alpha: float | None = None,
-    up_bias: float | None = None,
+    act_params: Sequence[float] | None = None,
     logical_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
     """Execute a slot-indirect unquantized or quantized MoE FFN and return a fresh output tensor."""
+    validated_activation = validate_activation_op_args(
+        activation,
+        up_first=up_first,
+        act_params=act_params,
+        require_activation=True,
+        name="MoE",
+    )
     return _run_moe_ffn(
         MoEOperands(
             input,
@@ -155,8 +164,7 @@ def _moe_ffn_op(  # noqa: PLR0913, PLR0917 - flat custom_op schema required by t
                 down_qdata,
                 down_scale,
                 group_size,
-                activation,
-                up_first,
+                validated_activation,
                 gate_up_block_scales,
                 down_block_scales,
                 gate_up_row_offsets,
@@ -165,10 +173,6 @@ def _moe_ffn_op(  # noqa: PLR0913, PLR0917 - flat custom_op schema required by t
                 down_slot_offsets,
                 gate_up_block_size,
                 down_block_size,
-                gate_bound,
-                up_bound,
-                gate_alpha,
-                up_bias,
             ),
             expert_to_slot,
             prepared_scale,
@@ -219,13 +223,17 @@ def _moe_ffn_inplace_op(  # noqa: PLR0913, PLR0917 - flat custom_op schema requi
     down_slot_offsets: torch.Tensor | None = None,
     gate_up_block_size: int = 0,
     down_block_size: int = 0,
-    gate_bound: float | None = None,
-    up_bound: float | None = None,
-    gate_alpha: float | None = None,
-    up_bias: float | None = None,
+    act_params: Sequence[float] | None = None,
     logical_dtype: torch.dtype | None = None,
 ) -> None:
     """Execute a slot-indirect unquantized or quantized MoE FFN into caller-owned ``out``."""
+    validated_activation = validate_activation_op_args(
+        activation,
+        up_first=up_first,
+        act_params=act_params,
+        require_activation=True,
+        name="MoE",
+    )
     _run_moe_ffn(
         MoEOperands(
             input,
@@ -237,8 +245,7 @@ def _moe_ffn_inplace_op(  # noqa: PLR0913, PLR0917 - flat custom_op schema requi
                 down_qdata,
                 down_scale,
                 group_size,
-                activation,
-                up_first,
+                validated_activation,
                 gate_up_block_scales,
                 down_block_scales,
                 gate_up_row_offsets,
@@ -247,10 +254,6 @@ def _moe_ffn_inplace_op(  # noqa: PLR0913, PLR0917 - flat custom_op schema requi
                 down_slot_offsets,
                 gate_up_block_size,
                 down_block_size,
-                gate_bound,
-                up_bound,
-                gate_alpha,
-                up_bias,
             ),
             expert_to_slot,
             prepared_scale,
@@ -312,19 +315,14 @@ def _dispatch_moe_ffn_op(ops: MoEOperands) -> torch.Tensor:
     return out
 
 
-def moe_ffn(  # noqa: PLR0913 - mirrors piper_kernels.ops.ffn activation & routing controls
+def moe_ffn(
     input: torch.Tensor | PreparedActivation,  # noqa: A002 - match linear terminology
     gate_up_weight: torch.Tensor,
     down_weight: torch.Tensor,
     topk_ids: torch.Tensor,
     topk_weights: torch.Tensor,
     *,
-    activation: InputActivation = "swiglu",
-    up_first: bool = False,
-    gate_bound: float | None = None,
-    up_bound: float | None = None,
-    gate_alpha: float | None = None,
-    up_bias: float | None = None,
+    activation: Activation = DEFAULT_SWIGLU_ACTIVATION,
     expert_to_slot: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
     accumulate: bool = False,
@@ -339,6 +337,8 @@ def moe_ffn(  # noqa: PLR0913 - mirrors piper_kernels.ops.ffn activation & routi
     :class:`~piper_kernels.weights.ConvRotInt8Tensor` weights, or 3-D
     :class:`~piper_kernels.weights.ConvRotTrellisTensor` weights (including
     zero-copy byte-slab or paged-arena views built via ``from_storage``).
+    ``activation`` is an :class:`Activation` configuration (default
+    ``Activation.swiglu()``).
     """
     if not isinstance(accumulate, bool):
         raise TypeError("MoE accumulate must be a bool")
@@ -348,12 +348,7 @@ def moe_ffn(  # noqa: PLR0913 - mirrors piper_kernels.ops.ffn activation & routi
     storage, logical_dtype, hidden_size, device, weight_format = validation.extract_weight_storage(
         gate_up_weight,
         down_weight,
-        activation_fn=activation,
-        up_first=up_first,
-        gate_bound=gate_bound,
-        up_bound=up_bound,
-        gate_alpha=gate_alpha,
-        up_bias=up_bias,
+        activation=activation,
     )
     if isinstance(input, PreparedActivation):
         input_tensor, prepared_scale, op_logical_dtype = validation.unwrap_prepared_activation(

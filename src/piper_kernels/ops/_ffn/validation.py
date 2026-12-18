@@ -4,17 +4,18 @@ from __future__ import annotations
 
 import math
 import sys
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import torch
 from torch._guards import detect_fake_mode
 
 from piper_kernels._input_activations import (
-    ActivationSpec,
-    InputActivation,
+    Activation,
     PreparedActivation,
-    input_activation_width,
-    validate_activation_spec,
+    activation_width,
+    parse_activation,
+    validate_activation_op_args,
 )
 from piper_kernels.ops._linear.validation import (
     SUPPORTED_BIAS_DTYPES,
@@ -53,7 +54,7 @@ class LinearOperands:
 class ValidatedFfn:
     """Validated metadata, dtypes, and shape dimensions for :func:`ffn`."""
 
-    activation_spec: ActivationSpec
+    activation: Activation
     input_dtype: torch.dtype
     device: torch.device
     device_tensor: torch.Tensor
@@ -82,19 +83,19 @@ def default_chunk_rows(
     input: torch.Tensor,  # noqa: A002 - match linear terminology
     gate_up_weight_qdata: torch.Tensor,
     down_weight_qdata: torch.Tensor,
-    activation_fn: InputActivation,
+    activation: Activation,
     *,
     adds_residual: bool,
     logical_dtype: torch.dtype | None = None,
 ) -> int:
     """Return bounded row chunk size for ConvRot INT8 FFNs.
 
-    Bounds reusable workspace to 512 MiB across both ``gelu_tanh`` and
-    ``swiglu`` while amortizing per-chunk launches and accounting for standalone
+    Bounds reusable workspace to 512 MiB across unary and gated activations
+    while amortizing per-chunk launches and accounting for standalone
     residual scratch when the output is wider than the gate/up workspace.
     Falls back to ``DEFAULT_CHUNK_ROWS`` when feature widths are symbolic.
     """
-    activation_width = input_activation_width(activation_fn)
+    act_width = activation_width(activation)
     input_features = gate_up_weight_qdata.shape[1]
     projection_features = gate_up_weight_qdata.shape[0]
     output_features = down_weight_qdata.shape[0]
@@ -104,7 +105,7 @@ def default_chunk_rows(
     ):
         return DEFAULT_CHUNK_ROWS
     elem_size = input.element_size() if logical_dtype is None else logical_dtype.itemsize
-    intermediate_features = projection_features // activation_width
+    intermediate_features = projection_features // act_width
     projection_bytes = projection_features * elem_size
     preparation_bytes = max(input_features, intermediate_features) * torch.int8.itemsize
     scale_bytes = torch.float32.itemsize
@@ -169,19 +170,13 @@ def build_convrot_int8_operands(  # noqa: PLR0913 - bundles flat custom_op schem
     gate_up_input_scale: torch.Tensor | None,
     down_input_scale: torch.Tensor | None,
     up_first: bool,
-    gate_bound: float | None = None,
-    up_bound: float | None = None,
-    gate_alpha: float | None = None,
-    up_bias: float | None = None,
-) -> tuple[ActivationSpec, LinearOperands, LinearOperands]:
+    act_params: Sequence[float] | None = None,
+) -> tuple[Activation, LinearOperands, LinearOperands]:
     """Validate activation options and bundle flat ``custom_op`` tensors into operands."""
-    activation = validate_activation_spec(
+    activation = validate_activation_op_args(
         activation_fn,
         up_first=up_first,
-        gate_bound=gate_bound,
-        up_bound=up_bound,
-        gate_alpha=gate_alpha,
-        up_bias=up_bias,
+        act_params=act_params,
         require_activation=True,
         name="ConvRot INT8 FFN",
     )
@@ -230,7 +225,7 @@ def validate_convrot_int8_ffn(
     input: torch.Tensor,  # noqa: A002 - match linear terminology
     gate_up: LinearOperands,
     down: LinearOperands,
-    activation: ActivationSpec,
+    activation: Activation,
     chunk_rows: int,
     *,
     prepared_scale: torch.Tensor | None = None,
@@ -273,7 +268,7 @@ def validate_convrot_int8_ffn(
             raise ValueError("ConvRot INT8 FFN operands must share a device")
         validate_activation_scale(linear.input_scale, input.device)
 
-    activation_width = input_activation_width(activation.activation_fn)
+    act_width = activation_width(activation)
     input_features = gate_up.weight_qdata.shape[1]
     projection_features = gate_up.weight_qdata.shape[0]
     intermediate_features = down.weight_qdata.shape[1]
@@ -282,11 +277,11 @@ def validate_convrot_int8_ffn(
         raise ValueError(
             f"ConvRot INT8 FFN input has {input.shape[-1]} features, expected {input_features}"
         )
-    if projection_features != activation_width * intermediate_features:
+    if projection_features != act_width * intermediate_features:
         raise ValueError(
-            f"ConvRot INT8 {activation.activation_fn} FFN gate_up weight has "
+            f"ConvRot INT8 {activation.name} FFN gate_up weight has "
             f"{projection_features} output features, expected "
-            f"{activation_width * intermediate_features}"
+            f"{act_width * intermediate_features}"
         )
     _validate_chunked_bias(
         gate_up.bias,
@@ -540,12 +535,7 @@ def validate_ffn(  # noqa: PLR0913
     *,
     gate_up_bias: torch.Tensor | None,
     down_bias: torch.Tensor | None,
-    activation_fn: InputActivation,
-    up_first: bool,
-    gate_bound: float | None,
-    up_bound: float | None,
-    gate_alpha: float | None,
-    up_bias: float | None,
+    activation: Activation,
     residual: torch.Tensor | None,
     residual_gate: torch.Tensor | None,
     residual_gate_indices: torch.Tensor | None,
@@ -586,18 +576,7 @@ def validate_ffn(  # noqa: PLR0913
         input_requires_grad,
     ) = _validate_ffn_input(input)
 
-    activation_spec = validate_activation_spec(
-        activation_fn,
-        up_first=up_first,
-        gate_bound=gate_bound,
-        up_bound=up_bound,
-        gate_alpha=gate_alpha,
-        up_bias=up_bias,
-        require_activation=True,
-        name="FFN",
-    )
-    parsed_activation = activation_spec.activation_fn
-    assert parsed_activation is not None
+    validated_activation = parse_activation(activation, require_activation=True, name="FFN")
     if chunk_rows is not None and (
         isinstance(chunk_rows, bool) or not isinstance(chunk_rows, int) or chunk_rows < 1
     ):
@@ -629,13 +608,13 @@ def validate_ffn(  # noqa: PLR0913
     in_features = gate_up_weight.shape[1]
     intermediate_features = down_weight.shape[1]
     out_features = down_weight.shape[0]
-    activation_width = input_activation_width(parsed_activation)
+    act_width = activation_width(validated_activation)
     if input_in_features != in_features:
         raise ValueError(f"FFN input has {input_in_features} features, expected {in_features}")
-    if gate_up_weight.shape[0] != activation_width * intermediate_features:
+    if gate_up_weight.shape[0] != act_width * intermediate_features:
         raise ValueError(
-            f"FFN {parsed_activation} gate_up_weight has {gate_up_weight.shape[0]} output "
-            f"features, expected {activation_width * intermediate_features}"
+            f"FFN {validated_activation.name} gate_up_weight has {gate_up_weight.shape[0]} output "
+            f"features, expected {act_width * intermediate_features}"
         )
     if prepared is not None:
         validate_prepared_compatibility(prepared, gate_up_weight)
@@ -722,7 +701,7 @@ def validate_ffn(  # noqa: PLR0913
         not torch.compiler.is_compiling() and detect_fake_mode() is not None
     )
     return ValidatedFfn(
-        activation_spec=activation_spec,
+        activation=validated_activation,
         input_dtype=input_dtype,
         device=input_device,
         device_tensor=device_tensor,

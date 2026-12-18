@@ -19,7 +19,7 @@ from torch.utils._python_dispatch import TorchDispatchMode
 
 from piper_kernels import _residual
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.ops import linear_projections
+from piper_kernels.ops import Activation, linear_projections
 from piper_kernels.ops._linear.convrot.int8 import dispatch as int8_dispatch
 from piper_kernels.ops._linear.convrot.int8 import kernels as linear_triton
 from piper_kernels.ops._linear.convrot.int8 import ops as int8_ops
@@ -442,8 +442,11 @@ def test_backend_owns_plans_and_forwards_preparation_and_projection_buffers(
     implementation = int8_dispatch.LinearBackend(fake_vendor, prep_kernels=fake_prep)  # type: ignore[arg-type]
 
     input_scale = torch.tensor(0.02) if static else None
+    swiglu = Activation.swiglu()
     assert (
-        implementation.prepare_input(value, 16, "swiglu", input_scale, out=prepared, target=target)
+        implementation.prepare_input(
+            value, 16, activation=swiglu, input_scale=input_scale, out=prepared, target=target
+        )
         is prepared
     )
     prep_call = fake_prep.fused_rotate_quantize_input.call_args
@@ -460,13 +463,8 @@ def test_backend_owns_plans_and_forwards_preparation_and_projection_buffers(
     assert prep_call.args[3] == 16
     expected_prep_plan = backend.default_execution_plan(weight, target=target)
     assert prep_call.kwargs == {
-        "activation_fn": "swiglu",
+        "activation": swiglu,
         "input_scale": input_scale,
-        "up_first": False,
-        "gate_bound": None,
-        "up_bound": None,
-        "gate_alpha": None,
-        "up_bias": None,
         "num_warps": expected_prep_plan.fused_num_warps,
         "target": target,
     }
@@ -722,24 +720,22 @@ def _assert_validated_linear_calls_selected_implementation(monkeypatch, execute,
     with FakeTensorMode():
         qdata = torch.zeros(7, 32, device="cuda:0", dtype=torch.int8)
         scale = torch.ones(7, 1, device="cuda:0")
-        activation = torch.zeros(3, 64, device="cuda:0")
+        activation = torch.zeros(3, 32, device="cuda:0")
         bias = torch.ones(7, device="cuda:0")
         expected_output = torch.ones(3, 7, device="cuda:0")
         execute.return_value = expected_output
         monkeypatch.setattr(int8_dispatch, "select_linear_backend", lambda _v: implementation)
         mock_cuda_target(monkeypatch, (12, 0))
         with RecordCustomOp():
-            int8_ops.linear(
-                activation, qdata, scale, torch.float32, 16, bias, activation_fn="swiglu"
-            )
+            int8_ops.linear(activation, qdata, scale, torch.float32, 16, bias)
     assert len(calls) == 1
     call_args, call_kwargs = calls[0]
-    assert len(call_args) == 6
+    assert len(call_args) == 5
     assert all(
         actual is expected
         for actual, expected in zip(call_args[:4], (activation, qdata, scale, bias), strict=True)
     )
-    assert call_args[4:] == (16, "swiglu")
+    assert call_args[4:] == (16,)
     assert call_kwargs == {}
     actual = int8_ops.convrot_int8_linear._init_fn(*call_args, **call_kwargs)
     assert actual is expected_output
@@ -749,13 +745,7 @@ def _assert_validated_linear_calls_selected_implementation(monkeypatch, execute,
         scale,
         bias,
         16,
-        "swiglu",
         None,
-        up_first=False,
-        gate_bound=None,
-        up_bound=None,
-        gate_alpha=None,
-        up_bias=None,
     )
 
 
@@ -850,7 +840,9 @@ def test_validated_operations_launch_gpu_kernels(operation):
         if operation == "linear":
             activation = torch.randn(3, 128, device="cuda", dtype=torch.bfloat16)
             bias = torch.randn(32, device="cuda", dtype=torch.bfloat16)
-            (output,) = linear_projections(activation, [(weight, bias)], activation="swiglu")
+            (output,) = linear_projections(
+                activation, [(weight, bias)], activation=Activation.swiglu()
+            )
             assert output.shape == (3, 32)
             assert output.isfinite().all()
         elif operation == "add_":
@@ -918,7 +910,6 @@ def test_backend_rejects_noncontiguous_3d_out_and_skips_empty_preparation() -> N
                 torch.empty(2, 3, 32),
                 32,
                 16,
-                activation_fn=None,
                 execution_plan=plan,
                 target=target,
                 out=bad_prep,
@@ -929,7 +920,6 @@ def test_backend_rejects_noncontiguous_3d_out_and_skips_empty_preparation() -> N
         torch.empty(0, 32),
         32,
         16,
-        activation_fn=None,
         execution_plan=plan,
         target=target,
     )
@@ -941,7 +931,6 @@ def test_backend_rejects_noncontiguous_3d_out_and_skips_empty_preparation() -> N
             torch.empty(0, 32),
             32,
             16,
-            activation_fn=None,
             execution_plan=plan,
             target=target,
             out=provided,

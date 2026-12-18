@@ -4,7 +4,7 @@ import pytest
 import torch
 from _accelerators import convrot_int8_w8a8_available
 
-from piper_kernels.ops import linear_projections
+from piper_kernels.ops import Activation, linear_projections
 from piper_kernels.weights import ConvRotInt8Tensor
 
 
@@ -39,7 +39,7 @@ def _call_linear(
     return linear_projections(
         activation,
         [(weight, bias)],
-        activation=input_activation,  # type: ignore[arg-type]
+        activation=getattr(Activation, input_activation)(),
     )[0]
 
 
@@ -236,7 +236,7 @@ def test_operations_revalidate_canonical_storage_layout(
             return linear_projections(
                 torch.empty(3, 64),
                 [weight],
-                activation="swiglu",
+                activation=Activation.swiglu(),
             )[0]
         if operation == "addmm":
             return weight.addmm_(torch.empty(7, 3), torch.empty(3, 32))

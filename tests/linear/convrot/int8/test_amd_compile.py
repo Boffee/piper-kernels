@@ -319,6 +319,7 @@ def test_amd_activated_preparation_compiles(architecture, width, dtype, activati
         "up_first": False,
         "is_clamped": parameterized,
         "has_affine": parameterized,
+        "has_softcap": False,
         "pdl_launch_dependents": False,
         **({} if static else {"static_scale_ptr": None}),
     }
@@ -334,6 +335,7 @@ def test_amd_activated_preparation_compiles(architecture, width, dtype, activati
             "up_bound": "fp32",
             "gate_alpha": "fp32",
             "up_bias": "fp32",
+            "input_softcap": "fp32",
             "rows": "i32",
         },
         constexprs=constants,
@@ -387,6 +389,7 @@ def _assert_amd_split_k_compiles_without_spills(
     static: bool,
     is_clamped: bool = False,
     has_affine: bool = False,
+    has_softcap: bool = False,
 ) -> None:
     signature = {
         "x_ptr": dtype,
@@ -402,6 +405,7 @@ def _assert_amd_split_k_compiles_without_spills(
         "up_bound": "fp32",
         "gate_alpha": "fp32",
         "up_bias": "fp32",
+        "input_softcap": "fp32",
     }
     constexprs = {
         **(
@@ -417,6 +421,7 @@ def _assert_amd_split_k_compiles_without_spills(
         "has_static_scale": static,
         "is_clamped": is_clamped,
         "has_affine": has_affine,
+        "has_softcap": has_softcap,
         "use_warp32": True,
     }
     compiled = compile_and_assert_zero_spills(
@@ -429,7 +434,9 @@ def _assert_amd_split_k_compiles_without_spills(
         {"num_warps": 4},
     )
     assert "arith.truncf" not in compiled.asm["ttir"]
-    if activation == "gelu_tanh":
+    if has_softcap:
+        assert "s_swappc" not in compiled.asm["amdgcn"]
+    elif activation in ("gelu_tanh", "relu2"):
         assert "ocml_tanh" not in compiled.asm["llir"]
     if static:
         assert "tt.reduce" not in compiled.asm["ttir"]
@@ -482,6 +489,7 @@ def _assert_amd_streaming_rows_compiles_without_spills(
     up_first: bool,
     is_clamped: bool = False,
     has_affine: bool = False,
+    has_softcap: bool = False,
 ) -> None:
     compiled = compile_and_assert_zero_spills(
         ASTSource(
@@ -496,6 +504,7 @@ def _assert_amd_streaming_rows_compiles_without_spills(
                 "up_bound": "fp32",
                 "gate_alpha": "fp32",
                 "up_bias": "fp32",
+                "input_softcap": "fp32",
             },
             constexprs={
                 "block_k": 2048,
@@ -505,6 +514,7 @@ def _assert_amd_streaming_rows_compiles_without_spills(
                 "up_first": up_first,
                 "is_clamped": is_clamped,
                 "has_affine": has_affine,
+                "has_softcap": has_softcap,
                 "use_warp32": True,
             },
         ),
@@ -512,7 +522,9 @@ def _assert_amd_streaming_rows_compiles_without_spills(
         {"num_warps": 8},
     )
     assert "arith.truncf" not in compiled.asm["ttir"]
-    if activation == "gelu_tanh":
+    if has_softcap:
+        assert "s_swappc" not in compiled.asm["amdgcn"]
+    elif activation in ("gelu_tanh", "relu2"):
         assert "ocml_tanh" not in compiled.asm["llir"]
 
 
@@ -548,6 +560,79 @@ def test_amd_wide_k_preparation_up_first_and_param_swiglu_compile(
             up_first=up_first,
             is_clamped=is_clamped,
             has_affine=has_affine,
+        )
+
+
+@pytest.mark.parametrize("architecture", ["gfx1200", "gfx1201"])
+@pytest.mark.parametrize(
+    ("activation", "has_softcap"),
+    [("relu2", False), ("relu2", True), ("gelu_tanh", True)],
+)
+def test_amd_preparation_relu2_and_softcap_compile_without_spills(
+    architecture: str,
+    activation: str,
+    has_softcap: bool,
+) -> None:
+    """Cover fused, split-K, and streaming RDNA4 preparation for relu2 and input_softcap."""
+    target = AcceleratorTarget("hip", architecture)
+    plan = amd_backend.select_execution_plan(target, in_features=5376)
+    chunk_count, chunk_size = fused_preparation_chunks(5376)
+    source = ASTSource(
+        kernels_weights.convrot_int8_rotate_quantize_rows_kernel,
+        {
+            "x_ptr": "*bf16",
+            "q_ptr": "*i8",
+            "scale_ptr": "*fp32",
+            "row_width": "i32",
+            "gate_bound": "fp32",
+            "up_bound": "fp32",
+            "gate_alpha": "fp32",
+            "up_bias": "fp32",
+            "input_softcap": "fp32",
+        },
+        constexprs={
+            "chunk_size": chunk_size,
+            "num_chunks": chunk_count,
+            "group_size": 256,
+            "activation_fn": activation,
+            "accelerator_backend": "hip",
+            "up_first": False,
+            "is_clamped": False,
+            "has_affine": False,
+            "has_softcap": has_softcap,
+            "rows": None,
+            "pdl_launch_dependents": False,
+            "static_scale_ptr": None,
+        },
+        attrs={(0,): [["tt.divisibility", 16]], (1,): [["tt.divisibility", 16]]},
+    )
+    compiled = compile_and_assert_zero_spills(
+        source,
+        hip_target(architecture),
+        {"num_warps": plan.fused_num_warps},
+    )
+    assert "arith.truncf" not in compiled.asm["ttir"]
+    if has_softcap:
+        assert "s_swappc" not in compiled.asm["amdgcn"]
+        assert "v_exp_f32" in compiled.asm["amdgcn"]
+    else:
+        assert "ocml_tanh" not in compiled.asm["llir"]
+
+    if architecture == "gfx1201":
+        _assert_amd_split_k_compiles_without_spills(
+            architecture,
+            dtype="*bf16",
+            activation=activation,
+            up_first=False,
+            static=False,
+            has_softcap=has_softcap,
+        )
+        _assert_amd_streaming_rows_compiles_without_spills(
+            architecture,
+            dtype="*bf16",
+            activation=activation,
+            up_first=False,
+            has_softcap=has_softcap,
         )
 
 
@@ -939,6 +1024,7 @@ def test_amd_wave32_rotate_quantize_compiles_without_spills_or_rotation_lds(
             "up_bound": "fp32",
             "gate_alpha": "fp32",
             "up_bias": "fp32",
+            "input_softcap": "fp32",
             "rows": "i32",
         },
         constexprs={
@@ -951,6 +1037,7 @@ def test_amd_wave32_rotate_quantize_compiles_without_spills_or_rotation_lds(
             "up_first": False,
             "is_clamped": False,
             "has_affine": False,
+            "has_softcap": False,
             "pdl_launch_dependents": False,
         },
         attrs={(0,): [["tt.divisibility", 16]], (1,): [["tt.divisibility", 16]]},

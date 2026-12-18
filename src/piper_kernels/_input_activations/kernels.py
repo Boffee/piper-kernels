@@ -29,11 +29,29 @@ def _tanh_approx(values):
 
 
 @triton.jit
+def apply_input_softcap(
+    values,
+    input_softcap,
+    accelerator_backend: tl.constexpr,
+):
+    """Apply smooth pre-activation tanh softcapping ``c * tanh(x / c)`` in FP32."""
+    scaled = values / input_softcap
+    # Use PTX tanh.approx.f32 on CUDA; on HIP, inlined OCML libdevice.tanh avoids
+    # FP32 small-argument cancellation (via a polynomial fast path for |u| <= 0.625).
+    tanh_val = _tanh_approx(scaled) if accelerator_backend == "cuda" else libdevice.tanh(scaled)
+    return input_softcap * tanh_val
+
+
+@triton.jit
 def gelu_tanh(
     values,
     accelerator_backend: tl.constexpr,
+    input_softcap=1.0,
+    has_softcap: tl.constexpr = _FALSE,
 ):
-    """Apply tanh-approximate GELU using the selected accelerator implementation."""
+    """Apply tanh-approximate GELU with optional pre-activation softcap."""
+    if has_softcap:
+        values = apply_input_softcap(values, input_softcap, accelerator_backend)
     inner = _GELU_TANH_SCALE_COEFFICIENT * (
         values + _GELU_TANH_CUBIC_COEFFICIENT * values * values * values
     )
@@ -44,6 +62,46 @@ def gelu_tanh(
         tanh_inner = _tanh_approx(inner) if accelerator_backend == "cuda" else libdevice.tanh(inner)
         result = 0.5 * values * (1.0 + tanh_inner)  # pyright: ignore[reportOperatorIssue]
     return result
+
+
+@triton.jit
+def relu2(
+    values,
+    accelerator_backend: tl.constexpr,
+    input_softcap=1.0,
+    has_softcap: tl.constexpr = _FALSE,
+):
+    """Apply Squared-ReLU ``relu(x)^2`` with optional pre-activation softcap."""
+    if has_softcap:
+        values = apply_input_softcap(values, input_softcap, accelerator_backend)
+    positive = tl.maximum(values, 0.0)
+    return positive * positive
+
+
+@triton.jit
+def apply_unary_activation(
+    values,
+    activation_fn: tl.constexpr,
+    accelerator_backend: tl.constexpr,
+    input_softcap=1.0,
+    has_softcap: tl.constexpr = _FALSE,
+):
+    """Apply a supported unary input activation (``gelu_tanh`` or ``relu2``) in FP32."""
+    if activation_fn == "gelu_tanh":
+        return gelu_tanh(
+            values,
+            accelerator_backend,
+            input_softcap=input_softcap,
+            has_softcap=has_softcap,
+        )
+    if activation_fn == "relu2":
+        return relu2(
+            values,
+            accelerator_backend,
+            input_softcap=input_softcap,
+            has_softcap=has_softcap,
+        )
+    return values
 
 
 @triton.jit
@@ -99,8 +157,11 @@ def gluon_swiglu(
 __all__ = [
     "GELU_TANH_CUBIC_COEFFICIENT",
     "GELU_TANH_SCALE_COEFFICIENT",
+    "apply_input_softcap",
+    "apply_unary_activation",
     "gelu_tanh",
     "gluon_swiglu",
+    "relu2",
     "round_logical_dtype",
     "swiglu",
 ]

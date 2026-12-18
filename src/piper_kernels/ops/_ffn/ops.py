@@ -2,9 +2,15 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import torch
 
-from piper_kernels._input_activations import InputActivation, PreparedActivation
+from piper_kernels._input_activations import (
+    DEFAULT_SWIGLU_ACTIVATION,
+    Activation,
+    PreparedActivation,
+)
 from piper_kernels._residual import (
     ResidualAdd,
     apply_optional_residual,
@@ -46,13 +52,10 @@ def convrot_int8_ffn_op(  # noqa: PLR0913, PLR0917 - flat custom_op schema
     down_input_scale: torch.Tensor | None = None,
     up_first: bool = False,
     prepared_scale: torch.Tensor | None = None,
-    gate_bound: float | None = None,
-    up_bound: float | None = None,
-    gate_alpha: float | None = None,
-    up_bias: float | None = None,
+    act_params: Sequence[float] | None = None,
     logical_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
-    """Run a bounded-workspace ConvRot INT8 GELU-tanh or SwiGLU FFN."""
+    """Run a bounded-workspace ConvRot INT8 GELU-tanh, ReLU², or SwiGLU FFN."""
     act, gate_up, down = build_convrot_int8_operands(
         gate_up_weight_qdata=gate_up_weight_qdata,
         gate_up_weight_scale=gate_up_weight_scale,
@@ -66,10 +69,7 @@ def convrot_int8_ffn_op(  # noqa: PLR0913, PLR0917 - flat custom_op schema
         gate_up_input_scale=gate_up_input_scale,
         down_input_scale=down_input_scale,
         up_first=up_first,
-        gate_bound=gate_bound,
-        up_bound=up_bound,
-        gate_alpha=gate_alpha,
-        up_bias=up_bias,
+        act_params=act_params,
     )
     return dispatch.run_chunked_ffn(
         input,
@@ -99,10 +99,7 @@ def _convrot_int8_ffn_op_fake(  # noqa: PLR0913, PLR0917 - flat custom_op schema
     down_input_scale: torch.Tensor | None = None,
     up_first: bool = False,
     prepared_scale: torch.Tensor | None = None,
-    gate_bound: float | None = None,
-    up_bound: float | None = None,
-    gate_alpha: float | None = None,
-    up_bias: float | None = None,
+    act_params: Sequence[float] | None = None,
     logical_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
     act, gate_up, down = build_convrot_int8_operands(
@@ -118,10 +115,7 @@ def _convrot_int8_ffn_op_fake(  # noqa: PLR0913, PLR0917 - flat custom_op schema
         gate_up_input_scale=gate_up_input_scale,
         down_input_scale=down_input_scale,
         up_first=up_first,
-        gate_bound=gate_bound,
-        up_bound=up_bound,
-        gate_alpha=gate_alpha,
-        up_bias=up_bias,
+        act_params=act_params,
     )
     _, _, output_features, resolved_dtype = validate_convrot_int8_ffn(
         input,
@@ -161,10 +155,7 @@ def convrot_int8_ffn_update_op(  # noqa: PLR0913, PLR0917 - flat custom_op schem
     down_input_scale: torch.Tensor | None = None,
     up_first: bool = False,
     prepared_scale: torch.Tensor | None = None,
-    gate_bound: float | None = None,
-    up_bound: float | None = None,
-    gate_alpha: float | None = None,
-    up_bias: float | None = None,
+    act_params: Sequence[float] | None = None,
     logical_dtype: torch.dtype | None = None,
 ) -> None:
     """Update ``output`` in place with a gated ConvRot INT8 FFN residual sum."""
@@ -181,10 +172,7 @@ def convrot_int8_ffn_update_op(  # noqa: PLR0913, PLR0917 - flat custom_op schem
         gate_up_input_scale=gate_up_input_scale,
         down_input_scale=down_input_scale,
         up_first=up_first,
-        gate_bound=gate_bound,
-        up_bound=up_bound,
-        gate_alpha=gate_alpha,
-        up_bias=up_bias,
+        act_params=act_params,
     )
     residual_add = ResidualAdd.from_update(
         output,
@@ -230,10 +218,7 @@ def _convrot_int8_ffn_update_op_fake(  # noqa: PLR0913, PLR0917 - flat custom_op
     down_input_scale: torch.Tensor | None = None,
     up_first: bool = False,
     prepared_scale: torch.Tensor | None = None,
-    gate_bound: float | None = None,
-    up_bound: float | None = None,
-    gate_alpha: float | None = None,
-    up_bias: float | None = None,
+    act_params: Sequence[float] | None = None,
     logical_dtype: torch.dtype | None = None,
 ) -> None:
     act, gate_up, down = build_convrot_int8_operands(
@@ -249,10 +234,7 @@ def _convrot_int8_ffn_update_op_fake(  # noqa: PLR0913, PLR0917 - flat custom_op
         gate_up_input_scale=gate_up_input_scale,
         down_input_scale=down_input_scale,
         up_first=up_first,
-        gate_bound=gate_bound,
-        up_bound=up_bound,
-        gate_alpha=gate_alpha,
-        up_bias=up_bias,
+        act_params=act_params,
     )
     _, _, output_features, resolved_dtype = validate_convrot_int8_ffn(
         input,
@@ -291,9 +273,7 @@ def _run_convrot_int8_fast_path(  # noqa: PLR0913
     chunk_rows: int | None,
 ) -> torch.Tensor:
     """Execute a ConvRot INT8 FFN via custom_op (compiling) or eager bounded chunks."""
-    activation_spec = spec.activation_spec
-    activation_fn = activation_spec.activation_fn
-    assert activation_fn is not None
+    act = spec.activation
     if isinstance(input, PreparedActivation):
         assert input.scale is not None
         contiguous_input = input.data.contiguous()
@@ -309,7 +289,7 @@ def _run_convrot_int8_fast_path(  # noqa: PLR0913
             contiguous_input,
             gate_up.qdata,
             down.qdata,
-            activation_fn,
+            act,
             adds_residual=residual is not None,
             logical_dtype=spec.input_dtype,
         )
@@ -340,17 +320,14 @@ def _run_convrot_int8_fast_path(  # noqa: PLR0913
         down_operands.weight_scale,
         down_operands.bias,
         down_operands.group_size,
-        activation_fn,
+        act.name,
     )
     shared_suffix = (
         gu_operands.input_scale,
         down_operands.input_scale,
-        activation_spec.up_first,
+        act._up_first,
         prepared_scale,
-        activation_spec.gate_bound,
-        activation_spec.up_bound,
-        activation_spec.gate_alpha,
-        activation_spec.up_bias,
+        act._pack_op_params(),
         op_logical_dtype,
     )
     is_compiling = torch.compiler.is_compiling()
@@ -367,7 +344,7 @@ def _run_convrot_int8_fast_path(  # noqa: PLR0913
             contiguous_input,
             gu_operands,
             down_operands,
-            activation_spec,
+            act,
             resolved_chunk_rows,
             prepared_scale=prepared_scale,
             logical_dtype=spec.input_dtype,
@@ -403,7 +380,7 @@ def _run_convrot_int8_fast_path(  # noqa: PLR0913
                 contiguous_input,
                 gu_operands,
                 down_operands,
-                activation_spec,
+                act,
                 resolved_chunk_rows,
                 residual_add=fused_residual,
                 prepared_scale=prepared_scale,
@@ -419,7 +396,7 @@ def _run_convrot_int8_fast_path(  # noqa: PLR0913
             contiguous_input,
             gu_operands,
             down_operands,
-            activation_spec,
+            act,
             resolved_chunk_rows,
             out=out if direct_out else None,
             prepared_scale=prepared_scale,
@@ -444,12 +421,7 @@ def ffn(  # noqa: PLR0913
     *,
     gate_up_bias: torch.Tensor | None = None,
     down_bias: torch.Tensor | None = None,
-    activation: InputActivation = "swiglu",
-    up_first: bool = False,
-    gate_bound: float | None = None,
-    up_bound: float | None = None,
-    gate_alpha: float | None = None,
-    up_bias: float | None = None,
+    activation: Activation = DEFAULT_SWIGLU_ACTIVATION,
     residual: torch.Tensor | None = None,
     residual_gate: torch.Tensor | None = None,
     residual_gate_indices: torch.Tensor | None = None,
@@ -468,17 +440,12 @@ def ffn(  # noqa: PLR0913
     ``ConvRotInt8Tensor``, and ``ConvRotTrellisTensor``, including mixed
     ``gate_up`` / ``down`` combinations.
 
-    For ``activation="swiglu"`` (default), ``gate_up_weight`` has shape
-    ``[2 * I, H]``, ordered as ``[gate | up]`` when ``up_first=False`` (default)
-    or ``[up | gate]`` when ``up_first=True``. Optional SwiGLU parameters apply
-    in FP32: ``gate_bound`` caps ``gate = min(gate, gate_bound)``, ``up_bound``
-    clamps ``up = clamp(up, -up_bound, up_bound)``, ``gate_alpha`` scales the
-    sigmoid slope (default ``1.0``), and ``up_bias`` adds a constant offset to
-    ``up`` (default ``0.0``), evaluating
-    ``(up + up_bias) * (gate * sigmoid(gate_alpha * gate))`` (e.g.
-    ``gate_bound=7.0, up_bound=7.0, gate_alpha=1.702, up_bias=1.0`` for
-    GPT-OSS / MAGI-2 SwiGLU). For ``activation="gelu_tanh"``,
-    ``gate_up_weight`` has shape ``[I, H]``.
+    ``activation`` is an :class:`Activation` configuration (default
+    ``Activation.swiglu()``). For gated activations (``Activation.swiglu(...)``),
+    ``gate_up_weight`` has shape ``[2 * I, H]`` ordered as ``[gate | up]`` by
+    default or ``[up | gate]`` when ``up_first=True``. For non-gated activations
+    (``Activation.gelu_tanh(...)``, ``Activation.relu2(...)``), ``gate_up_weight``
+    has shape ``[I, H]``.
 
     When ``residual`` is provided, returns ``residual + ffn(input)`` (or
     ``residual + residual_gate * ffn(input)``, optionally indexed per flattened row
@@ -491,12 +458,7 @@ def ffn(  # noqa: PLR0913
         down_weight,
         gate_up_bias=gate_up_bias,
         down_bias=down_bias,
-        activation_fn=activation,
-        up_first=up_first,
-        gate_bound=gate_bound,
-        up_bound=up_bound,
-        gate_alpha=gate_alpha,
-        up_bias=up_bias,
+        activation=activation,
         residual=residual,
         residual_gate=residual_gate,
         residual_gate_indices=residual_gate_indices,

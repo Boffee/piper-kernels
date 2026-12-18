@@ -9,7 +9,7 @@ from dataclasses import dataclass
 
 import triton
 
-from piper_kernels._input_activations import ActivationSpec
+from piper_kernels._input_activations import DEFAULT_SWIGLU_ACTIVATION
 from piper_kernels._triton import amd_compiler_workarounds
 from piper_kernels._triton.runtime import device_context
 from piper_kernels._triton.targets import AcceleratorTarget
@@ -81,9 +81,9 @@ def launch_paired_gemm(operands: GemmOperands | SwigluOperands, spec: AmdPairedL
     m, k = operands.input_qdata.shape
     n = operands.weight_qdata.shape[0]
     act = (
-        operands.activation_spec
-        if isinstance(operands, SwigluOperands) and operands.activation_spec is not None
-        else ActivationSpec(activation_fn="swiglu")
+        operands.activation
+        if isinstance(operands, SwigluOperands) and operands.activation is not None
+        else DEFAULT_SWIGLU_ACTIVATION
     )
     output_tiles = triton.cdiv(m, 128) * (n // 128)
     with device_context(operands.input_qdata.device):
@@ -99,10 +99,10 @@ def launch_paired_gemm(operands: GemmOperands | SwigluOperands, spec: AmdPairedL
             operands.second_bias if operands.second_bias is not None else operands.output,
             m,
             operands.output.stride(0),
-            act.gate_bound_value,
-            act.up_bound_value,
-            act.gate_alpha_value * LOG2E_FLOAT,
-            act.up_bias_value,
+            act._gate_bound_value,
+            act._up_bound_value,
+            act._gate_alpha_value * LOG2E_FLOAT,
+            act._up_bias_value,
             n=n,
             k=k,
             has_bias=operands.bias is not None,
@@ -110,8 +110,8 @@ def launch_paired_gemm(operands: GemmOperands | SwigluOperands, spec: AmdPairedL
             full_rows=m % 128 == 0,
             accumulator_seed=spec.accumulator_seed,
             fuse_swiglu=spec.fuse_swiglu,
-            is_clamped=act.is_clamped,
-            has_affine=act.has_affine,
+            is_clamped=act._is_clamped,
+            has_affine=act._has_affine,
             **gemm_compiler_options(),
             num_stages=2,
             num_warps=8,

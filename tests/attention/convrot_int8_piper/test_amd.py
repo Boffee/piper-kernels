@@ -465,7 +465,7 @@ def test_h3_chunked_output_matches_materialized_boundary_with_bounded_workspace(
     projection_args = out_weight, out_scale, bias, 256
     ensure_convrot_int8_linear_ops()
     expected = torch.ops.piper_kernels.convrot_int8_linear.default(
-        attention.flatten(2), *projection_args, None, None
+        attention.flatten(2), *projection_args, None
     )
     del q, attention
     torch.cuda.synchronize()

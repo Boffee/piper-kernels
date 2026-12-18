@@ -8,9 +8,9 @@ from typing import Any
 import torch
 
 from piper_kernels._input_activations import (
-    ActivationSpec,
-    input_activation_width,
-    validate_activation_spec,
+    Activation,
+    activation_width,
+    validate_activation_op_args,
 )
 from piper_kernels._validation import reject_autograd
 from piper_kernels.ops._linear.validation import (
@@ -108,7 +108,7 @@ def validate_linear(
     )
 
 
-def validate_linear_storage_call(  # noqa: PLR0913
+def validate_linear_storage_call(
     input: torch.Tensor,  # noqa: A002
     qdata: torch.Tensor,
     scale: torch.Tensor,
@@ -116,64 +116,35 @@ def validate_linear_storage_call(  # noqa: PLR0913
     group_size: int,
     bias: torch.Tensor | None,
     *,
-    activation_fn: str | None,
     input_scale: torch.Tensor | None,
-    up_first: bool,
-    gate_bound: float | None,
-    up_bound: float | None,
-    gate_alpha: float | None,
-    up_bias: float | None,
-) -> tuple[ActivationSpec, torch.Tensor | None]:
-    """Validate storage-level ConvRot INT8 linear arguments and return ``(spec, bias)``."""
+) -> torch.Tensor | None:
+    """Validate storage-level ConvRot INT8 linear arguments and return canonical ``bias``."""
     if qdata.ndim != 2:
         raise ValueError("ConvRot INT8 linear requires 2-D qdata")
-    act = validate_activation_spec(
-        activation_fn,
-        up_first=up_first,
-        gate_bound=gate_bound,
-        up_bound=up_bound,
-        gate_alpha=gate_alpha,
-        up_bias=up_bias,
-    )
     validate_activation_scale(input_scale, qdata.device)
     in_features = qdata.shape[1]
-    canonical_bias = validate_linear(
+    return validate_linear(
         input,
         qdata,
         scale,
         dtype,
         group_size,
         bias,
-        in_features * input_activation_width(act.activation_fn),
+        in_features,
     )
-    return act, canonical_bias
 
 
-def validate_convrot_int8_linear_op(  # noqa: PLR0913
+def validate_convrot_int8_linear_op(
     input: torch.Tensor,  # noqa: A002
     weight_qdata: torch.Tensor,
     weight_scale: torch.Tensor,
     bias: torch.Tensor | None,
     group_size: int,
-    activation: str | None,
     input_scale: torch.Tensor | None,
     *,
-    up_first: bool,
-    gate_bound: float | None,
-    up_bound: float | None,
-    gate_alpha: float | None,
-    up_bias: float | None,
     symbolic: bool,
-) -> ActivationSpec:
+) -> None:
     """Validate direct ``piper_kernels::convrot_int8_linear`` custom-op arguments."""
-    act = validate_activation_spec(
-        activation,
-        up_first=up_first,
-        gate_bound=gate_bound,
-        up_bound=up_bound,
-        gate_alpha=gate_alpha,
-        up_bias=up_bias,
-    )
     reject_autograd(input, weight_scale, bias, input_scale, operator="ConvRot linear")
     if input.ndim == 0 or input.dtype not in _SUPPORTED_FLOAT_DTYPES:
         raise ValueError(
@@ -200,12 +171,8 @@ def validate_convrot_int8_linear_op(  # noqa: PLR0913
             raise ValueError(
                 f"ConvRot in_features {in_features} is not divisible by group size {group_size}"
             )
-        expected_width = in_features * input_activation_width(act.activation_fn)
-        if input.shape[-1] != expected_width:
-            raise ValueError(
-                f"Linear input has {input.shape[-1]} features, expected {expected_width}"
-            )
-    return act
+        if input.shape[-1] != in_features:
+            raise ValueError(f"Linear input has {input.shape[-1]} features, expected {in_features}")
 
 
 def validate_prepare_input_op(
@@ -215,20 +182,14 @@ def validate_prepare_input_op(
     input_scale: torch.Tensor | None,
     *,
     up_first: bool,
-    gate_bound: float | None,
-    up_bound: float | None,
-    gate_alpha: float | None,
-    up_bias: float | None,
+    act_params: Sequence[float] | None,
     symbolic: bool,
-) -> ActivationSpec:
+) -> Activation | None:
     """Validate ``piper_kernels::convrot_int8_prepare_input`` custom-op arguments."""
-    act = validate_activation_spec(
+    act = validate_activation_op_args(
         activation,
         up_first=up_first,
-        gate_bound=gate_bound,
-        up_bound=up_bound,
-        gate_alpha=gate_alpha,
-        up_bias=up_bias,
+        act_params=act_params,
     )
     reject_autograd(input, input_scale, operator="ConvRot linear")
     if input.ndim == 0 or input.dtype not in _SUPPORTED_FLOAT_DTYPES:
@@ -238,7 +199,7 @@ def validate_prepare_input_op(
     validate_activation_scale(input_scale, input.device)
     if not symbolic:
         validate_group_size(group_size)
-        width_factor = input_activation_width(act.activation_fn)
+        width_factor = activation_width(act)
         if input.shape[-1] % width_factor or (input.shape[-1] // width_factor) % group_size:
             raise ValueError("ConvRot preparation width must be divisible by group size")
     return act

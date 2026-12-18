@@ -25,6 +25,7 @@ from torch.nn import functional as F  # noqa: N812
 
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.ops import (
+    Activation,
     NormGateType,
     PreparedActivation,
     linear,
@@ -32,7 +33,6 @@ from piper_kernels.ops import (
     prepare_input,
     rms_norm,
 )
-from piper_kernels.ops._linear.convrot.int8 import ops as int8_ops
 from piper_kernels.ops._recurrent.reference import rms_norm_reference
 from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor, QuantizedWeight
 from piper_kernels.weights.trellis import TrellisLayout
@@ -50,16 +50,42 @@ _int8_gpu = pytest.mark.skipif(
 )
 
 
+def _make_activation(
+    activation_fn: str | None,
+    *,
+    up_first: bool = False,
+    input_softcap: float | None = None,
+) -> Activation | None:
+    if activation_fn is None:
+        return None
+    if activation_fn == "swiglu":
+        return Activation.swiglu(up_first=up_first)
+    if activation_fn == "relu2":
+        return Activation.relu2(input_softcap=input_softcap)
+    if activation_fn == "gelu_tanh":
+        return Activation.gelu_tanh(input_softcap=input_softcap)
+    raise AssertionError(f"unexpected activation_fn {activation_fn!r}")
+
+
 def _apply_reference_activation_fp32(
     x: torch.Tensor,
     activation_fn: str | None,
     *,
     up_first: bool = False,
+    input_softcap: float | None = None,
 ) -> torch.Tensor:
     if activation_fn is None:
         return x.float()
     if activation_fn == "gelu_tanh":
-        return F.gelu(x.float(), approximate="tanh")
+        values = x.float()
+        if input_softcap is not None:
+            values = input_softcap * torch.tanh(values / input_softcap)
+        return F.gelu(values, approximate="tanh")
+    if activation_fn == "relu2":
+        values = x.float()
+        if input_softcap is not None:
+            values = input_softcap * torch.tanh(values / input_softcap)
+        return F.relu(values).square()
     if activation_fn == "swiglu":
         first, second = x.float().chunk(2, dim=-1)
         gate, up = (second, first) if up_first else (first, second)
@@ -72,10 +98,13 @@ def _apply_reference_activation(
     activation_fn: str | None,
     *,
     up_first: bool = False,
+    input_softcap: float | None = None,
 ) -> torch.Tensor:
     if activation_fn is None:
         return x
-    return _apply_reference_activation_fp32(x, activation_fn, up_first=up_first).to(x.dtype)
+    return _apply_reference_activation_fp32(
+        x, activation_fn, up_first=up_first, input_softcap=input_softcap
+    ).to(x.dtype)
 
 
 def _make_trellis_weight(
@@ -214,7 +243,8 @@ def test_dense_prepare_linear_and_projections_cpu(
     w2 = torch.randn(16, k, dtype=dtype)
     w_empty = torch.randn(0, k, dtype=dtype)
 
-    prep = prepare_input(x, w1, activation=activation_fn, up_first=up_first)
+    act = _make_activation(activation_fn, up_first=up_first)
+    prep = prepare_input(x, w1, activation=act)
     assert isinstance(prep, PreparedActivation)
     assert prep.format == "unquantized"
     assert prep.logical_dtype is dtype
@@ -230,9 +260,7 @@ def test_dense_prepare_linear_and_projections_cpu(
     assert torch.allclose(out1, F.linear(expected_act, w1, b1), atol=1e-3, rtol=1e-3)
     assert torch.allclose(out2, F.linear(expected_act, w2), atol=1e-3, rtol=1e-3)
 
-    p1, p2, p_empty = linear_projections(
-        x, [(w1, b1), w2, w_empty], activation=activation_fn, up_first=up_first
-    )
+    p1, p2, p_empty = linear_projections(x, [(w1, b1), w2, w_empty], activation=act)
     assert torch.equal(p1, out1)
     assert torch.equal(p2, out2)
     assert p_empty.shape == (*leading_shape, 0)
@@ -290,9 +318,10 @@ def test_convrot_int8_prepare_and_projections_gpu(
     )
     b1 = torch.randn(32, device=device, dtype=torch.float32)
 
+    act = _make_activation(activation_fn, up_first=up_first)
     for shape in ((2, 3, width), (0, width)):
         x = torch.randn(shape, device=device, dtype=torch.bfloat16)
-        prep = prepare_input(x, w1, activation=activation_fn, up_first=up_first)
+        prep = prepare_input(x, w1, activation=act)
         assert prep.format == "convrot_int8"
         assert prep.data.dtype is torch.int8
         assert prep.scale is not None
@@ -300,42 +329,10 @@ def test_convrot_int8_prepare_and_projections_gpu(
         assert prep.group_size == group_size
         assert prep.input_scale_source is scale_a
 
-        o1, o2, o3 = linear_projections(
-            x, [(w1, b1), w2, w3], activation=activation_fn, up_first=up_first
-        )
-        r1 = int8_ops.linear(
-            x,
-            w1.qdata,
-            w1.scale,
-            w1.dtype,
-            w1.group_size,
-            b1,
-            activation_fn=activation_fn,
-            input_scale=w1.act_per_tensor_scale,
-            up_first=up_first,
-        )
-        r2 = int8_ops.linear(
-            x,
-            w2.qdata,
-            w2.scale,
-            w2.dtype,
-            w2.group_size,
-            None,
-            activation_fn=activation_fn,
-            input_scale=w2.act_per_tensor_scale,
-            up_first=up_first,
-        )
-        r3 = int8_ops.linear(
-            x,
-            w3.qdata,
-            w3.scale,
-            w3.dtype,
-            w3.group_size,
-            None,
-            activation_fn=activation_fn,
-            input_scale=w3.act_per_tensor_scale,
-            up_first=up_first,
-        )
+        o1, o2, o3 = linear_projections(x, [(w1, b1), w2, w3], activation=act)
+        r1 = linear(prepare_input(x, w1, activation=act), w1, b1)
+        r2 = linear(prepare_input(x, w2, activation=act), w2)
+        r3 = linear(prepare_input(x, w3, activation=act), w3)
         assert torch.equal(o1, r1)
         assert torch.equal(o2, r2)
         assert torch.equal(o3, r3)
@@ -363,27 +360,18 @@ def test_convrot_trellis_prepare_and_projections_gpu(
     bias = torch.randn(16, device=device, dtype=torch.float32)
     x = torch.randn(3, width, device=device, dtype=torch.bfloat16)
 
-    prep = prepare_input(x, w_trellis, activation=activation_fn, up_first=up_first)
+    act = _make_activation(activation_fn, up_first=up_first)
+    prep = prepare_input(x, w_trellis, activation=act)
     assert prep.format == "convrot_int8"
     out = linear(prep, w_trellis, bias)
     w_trellis_int8 = _decode_trellis_as_int8(w_trellis)
-    expected = int8_ops.linear(
-        x,
-        w_trellis_int8.qdata,
-        w_trellis_int8.scale,
-        w_trellis_int8.dtype,
-        w_trellis_int8.group_size,
-        bias,
-        activation_fn=activation_fn,
-        input_scale=w_trellis_int8.act_per_tensor_scale,
-        up_first=up_first,
-    )
+    expected = linear(prepare_input(x, w_trellis_int8, activation=act), w_trellis_int8, bias)
     assert torch.equal(out, expected)
 
     # Empty batch on GPU
     x_empty = torch.randn(0, width, device=device, dtype=torch.bfloat16)
     out_empty = linear(
-        prepare_input(x_empty, w_trellis, activation=activation_fn, up_first=up_first),
+        prepare_input(x_empty, w_trellis, activation=act),
         w_trellis,
         bias,
     )
@@ -394,7 +382,7 @@ def test_convrot_trellis_prepare_and_projections_gpu(
     w_int8 = ConvRotInt8Tensor.from_hp(
         torch.randn(16, k, device=device, dtype=torch.bfloat16), group_size=64
     )
-    int8_prep = prepare_input(x, w_int8, activation=activation_fn, up_first=up_first)
+    int8_prep = prepare_input(x, w_int8, activation=act)
     assert int8_prep.format == "convrot_int8"
     out_w8a8 = linear(int8_prep, w_trellis, bias)
     assert torch.equal(out_w8a8, out)
@@ -449,10 +437,11 @@ def test_meta_prepare_linear_and_projections(
         logical_dtype=torch.bfloat16,
     )
 
+    act = _make_activation(activation_fn)
     probe = forbid_device_probes(monkeypatch)
     with forbid_triton_driver() as guard:
-        prep_trellis = prepare_input(x, w_trellis, activation=activation_fn)
-        outs = linear_projections(x, [w_dense, w_int8, w_trellis], activation=activation_fn)
+        prep_trellis = prepare_input(x, w_trellis, activation=act)
+        outs = linear_projections(x, [w_dense, w_int8, w_trellis], activation=act)
     assert probe.call_count == 0
     assert guard.call_count == 0
     assert prep_trellis.format == "convrot_int8"
@@ -543,10 +532,10 @@ def test_prepare_operand_and_projection_validation_cpu() -> None:
         prepare_input(torch.randn(4, k + 1, dtype=torch.bfloat16), w_dense)
     with pytest.raises(ValueError, match="logical dtype"):
         prepare_input(torch.randn(4, k, dtype=torch.float32), w_int8_64)
-    with pytest.raises(ValueError, match="unsupported input activation"):
+    with pytest.raises(TypeError, match="activation must be an Activation or None"):
         prepare_input(x, w_dense, activation="relu")  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="up_first"):
-        prepare_input(x, w_dense, up_first=1)  # type: ignore[arg-type]
+        Activation.swiglu(up_first=1)  # type: ignore[arg-type]
 
     x_grad = x.detach().clone().requires_grad_(True)
     with pytest.raises(RuntimeError, match="autograd"):
@@ -790,37 +779,10 @@ def test_activated_prepared_linear_gpu(activation_fn: str, up_first: bool) -> No
     )
     w_dense = torch.randn(64, k, device=device, dtype=torch.bfloat16)
 
-    ot, oi, od = linear_projections(
-        x, [w_trellis, w_int8, w_dense], activation=activation_fn, up_first=up_first
-    )
-    assert torch.equal(
-        ot,
-        int8_ops.linear(
-            x,
-            w_trellis_int8.qdata,
-            w_trellis_int8.scale,
-            w_trellis_int8.dtype,
-            w_trellis_int8.group_size,
-            None,
-            activation_fn=activation_fn,
-            input_scale=w_trellis_int8.act_per_tensor_scale,
-            up_first=up_first,
-        ),
-    )
-    assert torch.equal(
-        oi,
-        int8_ops.linear(
-            x,
-            w_int8.qdata,
-            w_int8.scale,
-            w_int8.dtype,
-            w_int8.group_size,
-            None,
-            activation_fn=activation_fn,
-            input_scale=w_int8.act_per_tensor_scale,
-            up_first=up_first,
-        ),
-    )
+    act = _make_activation(activation_fn, up_first=up_first)
+    ot, oi, od = linear_projections(x, [w_trellis, w_int8, w_dense], activation=act)
+    assert torch.equal(ot, linear(prepare_input(x, w_trellis_int8, activation=act), w_trellis_int8))
+    assert torch.equal(oi, linear(prepare_input(x, w_int8, activation=act), w_int8))
     expected_act = _apply_reference_activation(x, activation_fn, up_first=up_first)
     assert torch.allclose(od, F.linear(expected_act, w_dense), atol=1e-2, rtol=1e-2)
 
@@ -1249,9 +1211,9 @@ def test_unified_prepare_input_validation_boundaries_cpu() -> None:
     # Validation boundaries between MoE and linear/FFN preparation contracts.
     x2d = torch.randn(2, hidden, dtype=torch.bfloat16)
     with pytest.raises(ValueError, match="activation"):
-        prepare_input(x2d, moe_gu, activation="swiglu")
-    with pytest.raises(ValueError, match="up_first"):
-        prepare_input(x2d, moe_gu, up_first=True)
+        prepare_input(x2d, moe_gu, activation=Activation.swiglu())
+    with pytest.raises(ValueError, match="activation"):
+        prepare_input(x2d, moe_gu, activation=Activation.swiglu(up_first=True))
     with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
         prepare_input(x2d, moe_gu)
 
@@ -2120,13 +2082,13 @@ def test_prepare_input_fused_norm_validation_and_autograd() -> None:
     w_i8 = ConvRotInt8Tensor.from_hp(w_dense, group_size=64)
 
     with pytest.raises(ValueError, match="Cannot combine"):
-        prepare_input(x, w_dense, activation="gelu_tanh", norm_weight=nw)
+        prepare_input(x, w_dense, activation=Activation.gelu_tanh(), norm_weight=nw)
     with pytest.raises(ValueError, match="Cannot combine"):
-        prepare_input(x, w_dense, up_first=True, residual=h)
+        prepare_input(x, w_dense, activation=Activation.swiglu(up_first=True), residual=h)
     with pytest.raises(ValueError, match="norm_gate_type"):
         prepare_input(x, w_dense, norm_gate_type="relu")  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="Cannot combine"):
-        linear_projections(x, [w_dense], activation="gelu_tanh", residual=h)
+        linear_projections(x, [w_dense], activation=Activation.gelu_tanh(), residual=h)
 
     with pytest.raises(TypeError, match=r"unquantized torch\.Tensor"):
         prepare_input(x, w_dense, residual=w_i8)

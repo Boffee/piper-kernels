@@ -39,8 +39,10 @@ def _load_activated_rot_chunk(
     up_bound,
     gate_alpha,
     up_bias,
+    input_softcap,
     is_clamped: tl.constexpr,
     has_affine: tl.constexpr,
+    has_softcap: tl.constexpr,
 ):
     chunk_offsets = tl.arange(0, chunk_size)
     return load_activated_rotated_chunk(
@@ -60,8 +62,10 @@ def _load_activated_rot_chunk(
         up_bound,
         gate_alpha,
         up_bias,
+        input_softcap,
         is_clamped,
         has_affine,
+        has_softcap,
         True,
     )
 
@@ -103,8 +107,10 @@ def _quant_activated_chunks_rec(
     up_bound,
     gate_alpha,
     up_bias,
+    input_softcap,
     is_clamped: tl.constexpr,
     has_affine: tl.constexpr,
+    has_softcap: tl.constexpr,
 ):
     rot = _load_activated_rot_chunk(
         x_ptr,
@@ -120,8 +126,10 @@ def _quant_activated_chunks_rec(
         up_bound,
         gate_alpha,
         up_bias,
+        input_softcap,
         is_clamped,
         has_affine,
+        has_softcap,
     )
     row_max = tl.maximum(row_max, tl.max(tl.abs(rot), axis=0))
     if chunk_idx + 1 < num_chunks:
@@ -143,8 +151,10 @@ def _quant_activated_chunks_rec(
             up_bound,
             gate_alpha,
             up_bias,
+            input_softcap,
             is_clamped,
             has_affine,
+            has_softcap,
         )
     else:
         scale = tl.maximum(
@@ -163,7 +173,9 @@ def _quant_activated_chunks_rec(
     return scale
 
 
-@triton.jit(do_not_specialize=["gate_bound", "up_bound", "gate_alpha", "up_bias", "rows"])
+@triton.jit(
+    do_not_specialize=["gate_bound", "up_bound", "gate_alpha", "up_bias", "input_softcap", "rows"]
+)
 def convrot_int8_rotate_quantize_rows_kernel(
     x_ptr,
     q_ptr,
@@ -180,15 +192,17 @@ def convrot_int8_rotate_quantize_rows_kernel(
     up_bound=0.0,
     gate_alpha=1.0,
     up_bias=0.0,
+    input_softcap=1.0,
     is_clamped: tl.constexpr = False,
     has_affine: tl.constexpr = False,
+    has_softcap: tl.constexpr = False,
     rows=None,
     pdl_launch_dependents: tl.constexpr = False,
 ):
     """Rotate and quantize one row across ``1..8`` register chunks (0 B rotation SMEM/LDS).
 
     Plain rows delegate directly to :func:`convrot_quantize_row_warp32`; activated
-    rows fuse ``gelu_tanh`` / ``swiglu`` with the same per-stage ``0.5`` H4
+    rows fuse ``gelu_tanh`` / ``relu2`` / ``swiglu`` with the same per-stage ``0.5`` H4
     normalization and single-pass register accumulation. Precondition: launched
     with ``num_warps == chunk_size // 256``, ``chunk_size`` a power of two in
     ``[256, 4096]``, ``1 <= num_chunks <= 8``, and ``group_size in (16, 64, 256)``
@@ -240,8 +254,10 @@ def convrot_int8_rotate_quantize_rows_kernel(
                 up_bound,
                 gate_alpha,
                 up_bias,
+                input_softcap,
                 is_clamped,
                 has_affine,
+                has_softcap,
             )
             _store_quantized_chunk(
                 q_ptr,
@@ -273,8 +289,10 @@ def convrot_int8_rotate_quantize_rows_kernel(
         up_bound,
         gate_alpha,
         up_bias,
+        input_softcap,
         is_clamped,
         has_affine,
+        has_softcap,
     )
     tl.store(scale_ptr + row_i64, scale)
 
@@ -324,7 +342,15 @@ def convrot_int8_quantize_rows_kernel(
 
 
 @triton.jit(
-    do_not_specialize=["rows", "num_tiles", "gate_bound", "up_bound", "gate_alpha", "up_bias"]
+    do_not_specialize=[
+        "rows",
+        "num_tiles",
+        "gate_bound",
+        "up_bound",
+        "gate_alpha",
+        "up_bias",
+        "input_softcap",
+    ]
 )
 def convrot_int8_rotate_quantize_split_k_kernel(
     x_ptr,
@@ -346,8 +372,10 @@ def convrot_int8_rotate_quantize_split_k_kernel(
     up_bound=0.0,
     gate_alpha=1.0,
     up_bias=0.0,
+    input_softcap=1.0,
     is_clamped: tl.constexpr = False,
     has_affine: tl.constexpr = False,
+    has_softcap: tl.constexpr = False,
     use_warp32: tl.constexpr = False,
 ):
     """Rotate one wide-K tile in parallel; quantize directly if static, else emit tile amax."""
@@ -377,8 +405,10 @@ def convrot_int8_rotate_quantize_split_k_kernel(
         up_bound=up_bound,
         gate_alpha=gate_alpha,
         up_bias=up_bias,
+        input_softcap=input_softcap,
         is_clamped=is_clamped,
         has_affine=has_affine,
+        has_softcap=has_softcap,
         use_warp32=use_warp32,
     )
     offsets = chunk_start + chunk_offsets
@@ -441,7 +471,9 @@ def convrot_int8_quantize_split_k_rows_kernel(
     tl.store(q_out_ptr + elem_offset, quantized, mask=valid)
 
 
-@triton.jit(do_not_specialize=["rows", "gate_bound", "up_bound", "gate_alpha", "up_bias"])
+@triton.jit(
+    do_not_specialize=["rows", "gate_bound", "up_bound", "gate_alpha", "up_bias", "input_softcap"]
+)
 def convrot_int8_rotate_quantize_streaming_rows_kernel(
     x_ptr,
     q_out_ptr,
@@ -457,8 +489,10 @@ def convrot_int8_rotate_quantize_streaming_rows_kernel(
     up_bound=0.0,
     gate_alpha=1.0,
     up_bias=0.0,
+    input_softcap=1.0,
     is_clamped: tl.constexpr = False,
     has_affine: tl.constexpr = False,
+    has_softcap: tl.constexpr = False,
     use_warp32: tl.constexpr = False,
 ):
     """Stream wide rows across K-tiles twice per CTA without intermediate FP32 storage."""
@@ -490,8 +524,10 @@ def convrot_int8_rotate_quantize_streaming_rows_kernel(
             up_bound=up_bound,
             gate_alpha=gate_alpha,
             up_bias=up_bias,
+            input_softcap=input_softcap,
             is_clamped=is_clamped,
             has_affine=has_affine,
+            has_softcap=has_softcap,
             use_warp32=use_warp32,
         )
         row_amax = tl.maximum(row_amax, tl.max(tl.abs(values), axis=0))
@@ -521,8 +557,10 @@ def convrot_int8_rotate_quantize_streaming_rows_kernel(
             up_bound=up_bound,
             gate_alpha=gate_alpha,
             up_bias=up_bias,
+            input_softcap=input_softcap,
             is_clamped=is_clamped,
             has_affine=has_affine,
+            has_softcap=has_softcap,
             use_warp32=use_warp32,
         )
         offsets = chunk_start + chunk_offsets

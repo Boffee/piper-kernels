@@ -16,6 +16,7 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.utils._python_dispatch import TorchDispatchMode
 
 from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels.ops import Activation
 from piper_kernels.ops._linear.convrot.int8 import (
     dispatch,
     ops,
@@ -138,7 +139,14 @@ def test_preparation_matches_math_and_preserves_output_storage(
     output = (q_storage[3:-4].reshape(2, 3, width), s_storage[3:-4].reshape(2, 3))
     input_scale = torch.tensor(0.025, device=device) if static else None
     backend = dispatch.require_linear_backend(value)
-    actual = backend.prepare_input(value, group_size, activation, input_scale, out=output)
+    act = (
+        None
+        if activation is None
+        else (Activation.swiglu() if activation == "swiglu" else Activation.gelu_tanh())
+    )
+    actual = backend.prepare_input(
+        value, group_size, activation=act, input_scale=input_scale, out=output
+    )
     expected = reference.prepare_input(apply_activation(value, activation), group_size, input_scale)
     assert actual is output
     assert (actual[0].short() - expected[0].short()).abs().max().item() <= 1

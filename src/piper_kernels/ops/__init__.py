@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from piper_kernels._input_activations import (
-    InputActivation,
+    Activation,
     PreparedActivation,
     PreparedActivationFormat,
 )
@@ -25,8 +25,8 @@ from ._recurrent import causal_conv1d, gated_delta_net, softplus_decay_gates
 from ._sampling import speculative_verify, top_k_top_p_sample, vocab_topk
 
 __all__ = [
+    "Activation",
     "GraphWorkspace",
-    "InputActivation",
     "LinearProjectionSpec",
     "MoERouterScoring",
     "NormGateType",

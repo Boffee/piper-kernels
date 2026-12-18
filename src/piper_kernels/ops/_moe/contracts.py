@@ -4,9 +4,13 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
-from piper_kernels._input_activations import ActivationSpec, InputActivation
+from piper_kernels._input_activations import (
+    DEFAULT_SWIGLU_ACTIVATION,
+    Activation,
+    validate_activation_op_args,
+)
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.ops._linear._splitk import select_split_k
 from piper_kernels.weights.trellis._layout import stored_bytes_bounds
@@ -69,9 +73,6 @@ _OP_TAIL_DEFAULTS: tuple[object, ...] = (
     None,
     0,
     0,
-    None,
-    None,
-    None,
     None,
     None,
 )
@@ -327,8 +328,7 @@ class MoEWeightOperands:
     down_qdata: torch.Tensor
     down_scale: torch.Tensor | None
     group_size: int = 0
-    activation_fn: str = "swiglu"
-    up_first: bool = False
+    activation: Activation = DEFAULT_SWIGLU_ACTIVATION
     gate_up_block_scales: torch.Tensor | None = None
     down_block_scales: torch.Tensor | None = None
     gate_up_row_offsets: torch.Tensor | None = None
@@ -337,21 +337,6 @@ class MoEWeightOperands:
     down_slot_offsets: torch.Tensor | None = None
     gate_up_block_size: int = 0
     down_block_size: int = 0
-    gate_bound: float | None = None
-    up_bound: float | None = None
-    gate_alpha: float | None = None
-    up_bias: float | None = None
-
-    @property
-    def activation(self) -> ActivationSpec:
-        return ActivationSpec(
-            activation_fn=cast(InputActivation, self.activation_fn),
-            up_first=self.up_first,
-            gate_bound=self.gate_bound,
-            up_bound=self.up_bound,
-            gate_alpha=self.gate_alpha,
-            up_bias=self.up_bias,
-        )
 
     @property
     def has_trellis(self) -> bool:
@@ -426,21 +411,44 @@ class MoEOperands:
         out, mid, acc, tail = (
             (a[7], a[8:10], a[10], a[11:]) if inplace else (None, a[7:9], False, a[9:])
         )
+        activation = validate_activation_op_args(
+            tail[1],
+            up_first=tail[2],
+            act_params=tail[12],
+            require_activation=True,
+            name="MoE",
+        )
         return cls(
             input=a[0],
             topk_ids=a[1],
             topk_weights=a[2],
-            weights=MoEWeightOperands(*a[3:7], *tail[:3], *tail[4:16]),
+            weights=MoEWeightOperands(
+                a[3],
+                a[4],
+                a[5],
+                a[6],
+                tail[0],
+                activation,
+                tail[4],
+                tail[5],
+                tail[6],
+                tail[7],
+                tail[8],
+                tail[9],
+                tail[10],
+                tail[11],
+            ),
             expert_to_slot=mid[0],
             prepared_scale=mid[1],
             out=out,
             accumulate=acc,
             active_slots_hint=tail[3],
-            logical_dtype=tail[16],
+            logical_dtype=tail[13],
         )
 
     def op_args(self, *, inplace: bool) -> tuple[Any, ...]:
         w = self.weights
+        act = w.activation
         head: tuple[Any, ...] = (
             self.input,
             self.topk_ids,
@@ -453,8 +461,8 @@ class MoEOperands:
         mid: tuple[Any, ...] = (self.expert_to_slot, self.prepared_scale)
         tail: tuple[Any, ...] = (
             w.group_size,
-            w.activation_fn,
-            w.up_first,
+            act.name,
+            act._up_first,
             self.active_slots_hint,
             w.gate_up_block_scales,
             w.down_block_scales,
@@ -464,10 +472,7 @@ class MoEOperands:
             w.down_slot_offsets,
             w.gate_up_block_size,
             w.down_block_size,
-            w.gate_bound,
-            w.up_bound,
-            w.gate_alpha,
-            w.up_bias,
+            act._pack_op_params(),
             self.logical_dtype,
         )
         if inplace:
@@ -490,15 +495,10 @@ class MoEOperands:
             *(None if t is None else id(t) for t in tensors),
             self.accumulate,
             w.group_size,
-            w.activation_fn,
-            w.up_first,
+            w.activation,
             self.active_slots_hint,
             w.gate_up_block_size,
             w.down_block_size,
-            w.gate_bound,
-            w.up_bound,
-            w.gate_alpha,
-            w.up_bias,
             self.logical_dtype,
         )
 
@@ -562,7 +562,7 @@ class TrellisUpSwigluOperands:
     inter_size: int
     num_slots: int
     logical_dtype: torch.dtype
-    activation: ActivationSpec
+    activation: Activation
     pdl_wait: bool = False
     pdl_launch_dependents: bool = False
 
@@ -694,7 +694,7 @@ class MoECompileInputs:
     intermediate_size: int
     gate_up_out: int
     block_size: int
-    activation: ActivationSpec
+    activation: Activation
     has_slot_map: bool
     split_k: int
     accumulate: bool
@@ -722,7 +722,7 @@ class MoECompileInputs:
             self.gate_up_out,
             self.block_size,
             self.block_size,
-            self.activation.activation_fn or "swiglu",
+            self.activation.name,
         )
 
     def to_trellis_gluon_inputs(

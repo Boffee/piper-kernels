@@ -9,7 +9,7 @@ import torch
 from torch._guards import detect_fake_mode
 from torch._subclasses.fake_tensor import FakeTensor
 
-from piper_kernels._input_activations import ActivationSpec, PreparedActivation
+from piper_kernels._input_activations import Activation, PreparedActivation
 from piper_kernels._residual import (
     ResidualAdd,
     apply_residual_add,
@@ -203,7 +203,7 @@ def _resolve_output_tensor(
 def _probe_fused_swiglu(
     backend: int8_backend.LinearBackend,
     gate_up: LinearOperands,
-    activation: ActivationSpec,
+    activation: Activation,
     intermediate_features: int,
     logical_dtype: torch.dtype,
     capacity: int,
@@ -212,7 +212,7 @@ def _probe_fused_swiglu(
     tuple[torch.Tensor, torch.Tensor, torch.Tensor | None] | None,
     tuple[torch.Tensor, torch.Tensor, torch.Tensor | None] | None,
 ]:
-    if activation.activation_fn != "swiglu":
+    if not activation.is_gated:
         return False, None, None
     first = (
         gate_up.weight_qdata[:intermediate_features],
@@ -224,7 +224,7 @@ def _probe_fused_swiglu(
         gate_up.weight_scale[intermediate_features:],
         None if gate_up.bias is None else gate_up.bias[intermediate_features:],
     )
-    up_half, gate_half = (first, second) if activation.up_first else (second, first)
+    up_half, gate_half = (first, second) if activation._up_first else (second, first)
     fused_swiglu = backend.supports_prepared_swiglu(
         up_half[0],
         gate_half[0],
@@ -238,7 +238,7 @@ def run_chunked_ffn(
     input: torch.Tensor,  # noqa: A002 - match linear terminology
     gate_up: LinearOperands,
     down: LinearOperands,
-    activation: ActivationSpec,
+    activation: Activation,
     chunk_rows: int,
     *,
     residual_add: ResidualAdd | None = None,
@@ -367,13 +367,8 @@ def run_chunked_ffn(
         backend.prepare_input(
             projections,
             down.group_size,
-            activation_fn=None if fused_swiglu else activation.activation_fn,
             input_scale=down.input_scale,
-            up_first=False if fused_swiglu else activation.up_first,
-            gate_bound=None if fused_swiglu else activation.gate_bound,
-            up_bound=None if fused_swiglu else activation.up_bound,
-            gate_alpha=None if fused_swiglu else activation.gate_alpha,
-            up_bias=None if fused_swiglu else activation.up_bias,
+            activation=None if fused_swiglu else activation,
             out=(prepared_activation, chunk_scale),
         )
         if residual_add is None:
@@ -468,10 +463,8 @@ def _run_generic_ffn_slice(
     down_weight: torch.Tensor,
     gate_up_bias: torch.Tensor | None,
     down_bias: torch.Tensor | None,
-    activation_spec: ActivationSpec,
+    activation: Activation,
 ) -> torch.Tensor:
-    activation_fn = activation_spec.activation_fn
-    assert activation_fn is not None
     if not isinstance(gate_up_weight, QuantizedWeight) and not isinstance(
         down_weight, QuantizedWeight
     ):
@@ -484,7 +477,7 @@ def _run_generic_ffn_slice(
             down_weight,
             gate_up_bias,
             down_bias,
-            activation_spec,
+            activation,
         )
 
     prepared_in = (
@@ -496,12 +489,7 @@ def _run_generic_ffn_slice(
     prepared_act = prepare_input(
         projected,
         down_weight,
-        activation=activation_fn,
-        up_first=activation_spec.up_first,
-        gate_bound=activation_spec.gate_bound,
-        up_bound=activation_spec.up_bound,
-        gate_alpha=activation_spec.gate_alpha,
-        up_bias=activation_spec.up_bias,
+        activation=activation,
     )
     return linear(prepared_act, down_weight, down_bias)
 
@@ -581,7 +569,7 @@ def run_generic_ffn(  # noqa: PLR0913
             down_weight,
             gate_up_bias,
             down_bias,
-            spec.activation_spec,
+            spec.activation,
         )
         return apply_residual(
             projected,
@@ -624,7 +612,7 @@ def run_generic_ffn(  # noqa: PLR0913
             down_weight,
             gate_up_bias,
             down_bias,
-            spec.activation_spec,
+            spec.activation,
         )
         if fused_residual is not None:
             apply_residual_add(chunk_out, fused_residual, start)

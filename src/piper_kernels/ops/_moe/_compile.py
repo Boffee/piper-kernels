@@ -9,7 +9,7 @@ import torch
 import triton
 from triton.backends.compiler import GPUTarget
 
-from piper_kernels._input_activations import ActivationSpec
+from piper_kernels._input_activations import Activation, validate_activation_args
 from piper_kernels._triton.compiler import (
     TRITON_FLOAT_POINTER_TYPES,
     JITKernel,
@@ -53,7 +53,7 @@ from .kernels import (
     moe_prefill_bucket_scatter_kernel,
     moe_unquantized_grouped_gemm_kernel,
 )
-from .validation import validate_convrot_widths, validate_moe_activation
+from .validation import validate_convrot_widths
 
 _SUPPORTED_WEIGHT_FORMATS = ("unquantized", "convrot_int8", "convrot_trellis")
 
@@ -74,7 +74,7 @@ class _CompileConfig:
     intermediate_size: int
     gate_up_out: int
     group_size: int
-    activation: ActivationSpec
+    activation: Activation
     has_slot_map: bool
     split_k: int
     accumulate: bool
@@ -191,7 +191,7 @@ def _compile_int8_activate_quant(
         allow_pdl=cfg.backend.use_pdl(cfg.accel),
         lds_only_fences=cfg.backend.lds_only_fences(cfg.accel),
     )
-    act = ActivationSpec(activation_fn=None) if pre_activated else cfg.activation
+    act: Activation | None = None if pre_activated else cfg.activation
     opts = {"num_warps": plan.num_warps, **plan.fence_opts}
     compiled = {
         key: _compile_kernel(
@@ -606,6 +606,7 @@ def compile_moe_kernels(  # noqa: PLR0913 - public offline compile contract
     up_bound: float | None = None,
     gate_alpha: float | None = None,
     up_bias: float | None = None,
+    input_softcap: float | None = None,
     has_row_offsets: bool = True,
     compiler: TritonCompileFn | None = None,
 ) -> dict[str, triton.compiler.CompiledKernel]:
@@ -620,13 +621,16 @@ def compile_moe_kernels(  # noqa: PLR0913 - public offline compile contract
     resolved_group_size = (
         (0 if weight_format == "unquantized" else 64) if group_size is None else group_size
     )
-    activation = validate_moe_activation(
+    activation = validate_activation_args(
         activation_fn,
         up_first=up_first,
         gate_bound=gate_bound,
         up_bound=up_bound,
         gate_alpha=gate_alpha,
         up_bias=up_bias,
+        input_softcap=input_softcap,
+        require_activation=True,
+        name="MoE",
     )
     accel = AcceleratorTarget.from_compiler_target(target)
     backend = _validate_compile_weight_format(

@@ -12,7 +12,7 @@ from __future__ import annotations
 import triton
 import triton.language as tl
 
-from piper_kernels._input_activations.kernels import gelu_tanh, swiglu
+from piper_kernels._input_activations.kernels import apply_unary_activation, swiglu
 from piper_kernels._triton.warp32 import rotate_hadamard_warp32
 
 
@@ -89,8 +89,10 @@ def load_activated_rotated_chunk(
     up_bound=0.0,
     gate_alpha=1.0,
     up_bias=0.0,
+    input_softcap=1.0,
     is_clamped: tl.constexpr = False,
     has_affine: tl.constexpr = False,
+    has_softcap: tl.constexpr = False,
     use_warp32: tl.constexpr = False,
 ):
     """Load, optionally activate, and rotate one group-aligned row slice."""
@@ -128,8 +130,14 @@ def load_activated_rotated_chunk(
             is_clamped=is_clamped,
             has_affine=has_affine,
         )
-    elif activation_fn == "gelu_tanh":
-        values = gelu_tanh(values, accelerator_backend)
+    else:
+        values = apply_unary_activation(
+            values,
+            activation_fn,
+            accelerator_backend,
+            input_softcap=input_softcap,
+            has_softcap=has_softcap,
+        )
 
     values = rotate_hadamard_groups(
         values,

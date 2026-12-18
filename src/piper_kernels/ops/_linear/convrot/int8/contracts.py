@@ -6,7 +6,7 @@ from collections.abc import Sequence
 from dataclasses import asdict, dataclass, fields
 from typing import TYPE_CHECKING, Protocol
 
-from piper_kernels._input_activations import ActivationSpec
+from piper_kernels._input_activations import Activation
 from piper_kernels._residual import ResidualAdd
 from piper_kernels._triton.targets import AcceleratorTarget
 
@@ -143,7 +143,7 @@ class SwigluOperands:
     second_weight: torch.Tensor
     second_scale: torch.Tensor
     second_bias: torch.Tensor | None
-    activation_spec: ActivationSpec | None = None
+    activation: Activation | None = None
 
 
 @dataclass(frozen=True, slots=True)

@@ -42,6 +42,7 @@ def test_nvidia_preparation_compiles_without_a_device(architecture, static):
             "up_bound": "fp32",
             "gate_alpha": "fp32",
             "up_bias": "fp32",
+            "input_softcap": "fp32",
         },
         constexprs={
             "chunk_size": chunk_size,
@@ -52,6 +53,7 @@ def test_nvidia_preparation_compiles_without_a_device(architecture, static):
             "up_first": False,
             "is_clamped": False,
             "has_affine": False,
+            "has_softcap": False,
             "rows": None,
             "pdl_launch_dependents": architecture >= 100,
             **({} if static else {"static_scale_ptr": None}),
@@ -80,6 +82,7 @@ def _assert_nvidia_split_k_compiles_without_spills(
     static: bool,
     is_clamped: bool = False,
     has_affine: bool = False,
+    has_softcap: bool = False,
 ) -> None:
     signature = {
         "x_ptr": dtype,
@@ -95,6 +98,7 @@ def _assert_nvidia_split_k_compiles_without_spills(
         "up_bound": "fp32",
         "gate_alpha": "fp32",
         "up_bias": "fp32",
+        "input_softcap": "fp32",
     }
     constexprs = {
         **(
@@ -110,6 +114,7 @@ def _assert_nvidia_split_k_compiles_without_spills(
         "has_static_scale": static,
         "is_clamped": is_clamped,
         "has_affine": has_affine,
+        "has_softcap": has_softcap,
         "use_warp32": True,
     }
     compiled = compile_and_assert_zero_spills(
@@ -183,6 +188,7 @@ def _assert_nvidia_streaming_rows_compiles_without_spills(
     activation: str | None,
     is_clamped: bool = False,
     has_affine: bool = False,
+    has_softcap: bool = False,
 ) -> None:
     compiled = compile_and_assert_zero_spills(
         ASTSource(
@@ -197,6 +203,7 @@ def _assert_nvidia_streaming_rows_compiles_without_spills(
                 "up_bound": "fp32",
                 "gate_alpha": "fp32",
                 "up_bias": "fp32",
+                "input_softcap": "fp32",
             },
             constexprs={
                 "block_k": 2048,
@@ -206,6 +213,7 @@ def _assert_nvidia_streaming_rows_compiles_without_spills(
                 "up_first": False,
                 "is_clamped": is_clamped,
                 "has_affine": has_affine,
+                "has_softcap": has_softcap,
                 "use_warp32": True,
             },
         ),
@@ -240,6 +248,73 @@ def test_nvidia_wide_k_preparation_parameterized_swiglu_compiles_without_spills(
     else:
         _assert_nvidia_streaming_rows_compiles_without_spills(
             120, dtype="*bf16", activation="swiglu", is_clamped=True, has_affine=True
+        )
+
+
+@pytest.mark.parametrize("architecture", [80, 89, 120])
+@pytest.mark.parametrize(
+    ("activation", "has_softcap"),
+    [("relu2", False), ("relu2", True), ("gelu_tanh", True)],
+)
+def test_nvidia_preparation_relu2_and_softcap_compile_without_spills(
+    architecture: int,
+    activation: str,
+    has_softcap: bool,
+) -> None:
+    """Cover fused, split-K, and streaming preparation for relu2 and input_softcap."""
+    target = AcceleratorTarget("cuda", f"sm{architecture}")
+    plan = nvidia_backend.BACKEND.select_execution_plan(target, in_features=5376)
+    source = ASTSource(
+        kernels_weights.convrot_int8_rotate_quantize_rows_kernel,
+        {
+            "x_ptr": "*bf16",
+            "q_ptr": "*i8",
+            "scale_ptr": "*fp32",
+            "row_width": "i32",
+            "gate_bound": "fp32",
+            "up_bound": "fp32",
+            "gate_alpha": "fp32",
+            "up_bias": "fp32",
+            "input_softcap": "fp32",
+        },
+        constexprs={
+            "chunk_size": 2048,
+            "num_chunks": 3,
+            "group_size": 256,
+            "activation_fn": activation,
+            "accelerator_backend": "cuda",
+            "up_first": False,
+            "is_clamped": False,
+            "has_affine": False,
+            "has_softcap": has_softcap,
+            "rows": None,
+            "pdl_launch_dependents": architecture >= 100,
+            "static_scale_ptr": None,
+        },
+        attrs={(0,): [["tt.divisibility", 16]], (1,): [["tt.divisibility", 16]]},
+    )
+    compiled = compile_and_assert_zero_spills(
+        source,
+        cuda_target(architecture),
+        {"num_warps": plan.fused_num_warps},
+    )
+    assert compiled.asm["cubin"]
+    if has_softcap:
+        assert "tanh.approx.f32" in compiled.asm["ptx"]
+
+    if architecture == 120:
+        _assert_nvidia_split_k_compiles_without_spills(
+            architecture,
+            dtype="*bf16",
+            activation=activation,
+            static=False,
+            has_softcap=has_softcap,
+        )
+        _assert_nvidia_streaming_rows_compiles_without_spills(
+            architecture,
+            dtype="*bf16",
+            activation=activation,
+            has_softcap=has_softcap,
         )
 
 
@@ -1584,6 +1659,7 @@ def test_nvidia_warp32_rotate_quantize_compiles_without_spills_or_rotation_smem(
             "up_bound": "fp32",
             "gate_alpha": "fp32",
             "up_bias": "fp32",
+            "input_softcap": "fp32",
         },
         constexprs={
             "chunk_size": chunk_size,
@@ -1595,6 +1671,7 @@ def test_nvidia_warp32_rotate_quantize_compiles_without_spills_or_rotation_smem(
             "up_first": False,
             "is_clamped": False,
             "has_affine": False,
+            "has_softcap": False,
             "rows": None,
             "pdl_launch_dependents": architecture >= 100,
         },

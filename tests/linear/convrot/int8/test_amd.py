@@ -19,7 +19,7 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.utils._python_dispatch import TorchDispatchMode
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.ops import linear_projections
+from piper_kernels.ops import Activation, linear_projections
 from piper_kernels.ops._linear.convrot.int8 import dispatch as int8_dispatch
 from piper_kernels.ops._linear.convrot.int8 import reference
 from piper_kernels.ops._linear.convrot.int8._amd import backend as amd_backend_mod
@@ -382,7 +382,8 @@ def test_amd_preparation_matches_rotation_and_populates_storage(dtype, width, ac
         torch.empty(2, 3, device="cuda"),
     )
     implementation = int8_dispatch.require_linear_backend(value)
-    actual = implementation.prepare_input(value, 256, activation, out=output)
+    act = None if activation is None else getattr(Activation, activation)()
+    actual = implementation.prepare_input(value, 256, activation=act, out=output)
     activated = apply_activation(value, activation)
     rotated = rotate_groups(activated.float(), 256)
     _, expected_scale = dynamic_quantize_rows(rotated)
@@ -412,7 +413,8 @@ def test_amd_public_linear_matches_reference(group_size, dtype, activation):
         qdata, scale, group_size=group_size, logical_dtype=dtype
     )
     ensure_convrot_int8_linear_ops()
-    (actual,) = linear_projections(value, [(weight, bias)], activation=activation)
+    act = None if activation is None else getattr(Activation, activation)()
+    (actual,) = linear_projections(value, [(weight, bias)], activation=act)
     prepared = torch.ops.piper_kernels.convrot_int8_prepare_input(value, group_size, activation)
     expected = reference.linear_prepared(*prepared, qdata, scale, dtype, bias)
     torch.testing.assert_close(actual, expected, rtol=2 * torch.finfo(dtype).eps, atol=1e-6)
@@ -599,13 +601,21 @@ def test_amd_wide_k_split_k_preparation_matches_reference_and_preserves_storage(
     input_scale = torch.tensor(0.035, device="cuda", dtype=torch.float32) if static else None
 
     implementation = int8_dispatch.require_linear_backend(value)
+    act = (
+        None
+        if activation is None
+        else (
+            Activation.swiglu(up_first=up_first)
+            if activation == "swiglu"
+            else Activation.gelu_tanh()
+        )
+    )
     with capture_triton_launches() as launched:
         actual = implementation.prepare_input(
             value,
             group_size,
-            activation,
             input_scale,
-            up_first=up_first,
+            activation=act,
             out=output,
         )
     assert actual is output
@@ -673,7 +683,7 @@ def test_amd_wide_k_streaming_and_chunked_split_k_match_reference():
     implementation = int8_dispatch.require_linear_backend(stream_x)
     with capture_triton_launches() as launched:
         actual_stream = implementation.prepare_input(
-            stream_x, group_size, "swiglu", up_first=True, out=stream_out
+            stream_x, group_size, activation=Activation.swiglu(up_first=True), out=stream_out
         )
     assert actual_stream is stream_out
     assert launched == ["convrot_int8_rotate_quantize_streaming_rows_kernel"]

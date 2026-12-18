@@ -15,10 +15,10 @@ from typing import Protocol
 import torch
 
 from piper_kernels._input_activations import (
-    ActivationSpec,
-    apply_activation_spec,
-    input_activation_width,
-    validate_activation_spec,
+    DEFAULT_SWIGLU_ACTIVATION,
+    Activation,
+    activation_width,
+    apply_activation,
 )
 from piper_kernels._residual import ResidualAdd
 from piper_kernels._residual import apply_residual_add_triton as apply_residual_add
@@ -106,20 +106,15 @@ def _validate_and_pack_chunk(
 
 
 class _PreparationKernels(Protocol):
-    def fused_rotate_quantize_input(  # noqa: PLR0913
+    def fused_rotate_quantize_input(
         self,
         input: torch.Tensor,  # noqa: A002
         input_qdata: torch.Tensor,
         row_scales: torch.Tensor,
         group_size: int,
         *,
-        activation_fn: str | None = None,
+        activation: Activation | None = None,
         input_scale: torch.Tensor | None = None,
-        up_first: bool = False,
-        gate_bound: float | None = None,
-        up_bound: float | None = None,
-        gate_alpha: float | None = None,
-        up_bias: float | None = None,
         num_warps: int,
         target: AcceleratorTarget | None = None,
     ) -> None: ...
@@ -131,7 +126,7 @@ class _PreparationKernels(Protocol):
         row_scales: torch.Tensor,
         group_size: int,
         *,
-        activation: ActivationSpec,
+        activation: Activation | None = None,
         input_scale: torch.Tensor | None = None,
         target: AcceleratorTarget | None = None,
         streaming_min_rows: int = 128,
@@ -164,28 +159,6 @@ def _streaming_preparation_min_rows(target: AcceleratorTarget, num_sms: int) -> 
     # RDNA4 HIP devices report WGP counts (2 CUs / 4 SIMD32s per WGP),
     # whereas NVIDIA CUDA reports per-SM counts.
     return (4 if target.is_amd_hip else 2) * num_sms
-
-
-def _resolve_activation_spec(
-    activation: ActivationSpec | None,
-    activation_fn: str | None,
-    *,
-    up_first: bool,
-    gate_bound: float | None,
-    up_bound: float | None,
-    gate_alpha: float | None,
-    up_bias: float | None,
-) -> ActivationSpec:
-    if activation is not None:
-        return activation
-    return validate_activation_spec(
-        activation_fn,
-        up_first=up_first,
-        gate_bound=gate_bound,
-        up_bound=up_bound,
-        gate_alpha=gate_alpha,
-        up_bias=up_bias,
-    )
 
 
 def _fill_zero_width_scales(row_scales: torch.Tensor, input_scale: torch.Tensor | None) -> None:
@@ -308,34 +281,19 @@ class LinearBackend:
             out_features=weight_qdata.shape[0],
         )
 
-    def prepare_input_with_plan(  # noqa: PLR0913
+    def prepare_input_with_plan(
         self,
         input: torch.Tensor,  # noqa: A002 - match linear terminology
         in_features: int,
         group_size: int,
         *,
-        activation_fn: str | None = None,
         input_scale: torch.Tensor | None = None,
-        up_first: bool = False,
-        gate_bound: float | None = None,
-        up_bound: float | None = None,
-        gate_alpha: float | None = None,
-        up_bias: float | None = None,
-        activation: ActivationSpec | None = None,
+        activation: Activation | None = None,
         execution_plan: LinearExecutionPlan,
         target: AcceleratorTarget,
         out: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Rotate and quantize an input, optionally into caller-owned storage."""
-        spec = _resolve_activation_spec(
-            activation,
-            activation_fn,
-            up_first=up_first,
-            gate_bound=gate_bound,
-            up_bound=up_bound,
-            gate_alpha=gate_alpha,
-            up_bias=up_bias,
-        )
         result, input_2d, input_qdata, row_scales = _prepare_input_buffers(input, in_features, out)
         if input_2d.shape[0] == 0:
             return result
@@ -348,13 +306,8 @@ class LinearBackend:
                 input_qdata,
                 row_scales,
                 group_size,
-                activation_fn=spec.activation_fn,
+                activation=activation,
                 input_scale=input_scale,
-                up_first=spec.up_first,
-                gate_bound=spec.gate_bound,
-                up_bound=spec.up_bound,
-                gate_alpha=spec.gate_alpha,
-                up_bias=spec.up_bias,
                 num_warps=execution_plan.fused_num_warps,
                 target=target,
             )
@@ -364,7 +317,7 @@ class LinearBackend:
                 input_qdata,
                 row_scales,
                 group_size,
-                activation=spec,
+                activation=activation,
                 input_scale=input_scale,
                 target=target,
                 streaming_min_rows=_streaming_preparation_min_rows(
@@ -372,7 +325,7 @@ class LinearBackend:
                 ),
             )
         else:
-            transformed_input = apply_activation_spec(input_2d, spec)
+            transformed_input = apply_activation(input_2d, activation)
             rotated = torch.empty(
                 transformed_input.shape,
                 device=transformed_input.device,
@@ -457,45 +410,23 @@ class LinearBackend:
         )
         return result
 
-    def linear(  # noqa: PLR0913
+    def linear(
         self,
         input: torch.Tensor,  # noqa: A002
         weight_qdata: torch.Tensor,
         weight_scale: torch.Tensor,
         bias: torch.Tensor | None,
         group_size: int,
-        activation_fn: str | None = None,
         input_scale: torch.Tensor | None = None,
         *,
-        up_first: bool = False,
-        gate_bound: float | None = None,
-        up_bound: float | None = None,
-        gate_alpha: float | None = None,
-        up_bias: float | None = None,
-        activation: ActivationSpec | None = None,
         execution_plan: LinearExecutionPlan | None = None,
         target: AcceleratorTarget | None = None,
     ) -> torch.Tensor:
         """Run ConvRot input rotation, quantization, and INT8 GEMM."""
-        spec = _resolve_activation_spec(
-            activation,
-            activation_fn,
-            up_first=up_first,
-            gate_bound=gate_bound,
-            up_bound=up_bound,
-            gate_alpha=gate_alpha,
-            up_bias=up_bias,
-        )
         original_shape = input.shape
         k = weight_qdata.shape[1]
-        expected_width = k * input_activation_width(spec.activation_fn)
-        if original_shape[-1] != expected_width:
-            operation = (
-                "activated linear input" if spec.activation_fn is not None else "linear input"
-            )
-            raise ValueError(
-                f"{operation} has {original_shape[-1]} features, expected {expected_width}"
-            )
+        if original_shape[-1] != k:
+            raise ValueError(f"linear input has {original_shape[-1]} features, expected {k}")
         target = AcceleratorTarget.from_device(input.device) if target is None else target
         plan = (
             execution_plan
@@ -511,7 +442,6 @@ class LinearBackend:
             k,
             group_size,
             input_scale=input_scale,
-            activation=spec,
             execution_plan=plan,
             target=target,
         )
@@ -526,33 +456,18 @@ class LinearBackend:
             target=target,
         )
 
-    def prepare_input(  # noqa: PLR0913
+    def prepare_input(
         self,
         input: torch.Tensor,  # noqa: A002 - match linear terminology
         group_size: int,
-        activation_fn: str | None = None,
         input_scale: torch.Tensor | None = None,
         *,
-        up_first: bool = False,
-        gate_bound: float | None = None,
-        up_bound: float | None = None,
-        gate_alpha: float | None = None,
-        up_bias: float | None = None,
-        activation: ActivationSpec | None = None,
+        activation: Activation | None = None,
         out: tuple[torch.Tensor, torch.Tensor] | None = None,
         target: AcceleratorTarget | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Apply an optional activation, then rotate and quantize a linear input."""
-        spec = _resolve_activation_spec(
-            activation,
-            activation_fn,
-            up_first=up_first,
-            gate_bound=gate_bound,
-            up_bound=up_bound,
-            gate_alpha=gate_alpha,
-            up_bias=up_bias,
-        )
-        in_features = input.shape[-1] // input_activation_width(spec.activation_fn)
+        in_features = input.shape[-1] // activation_width(activation)
         if in_features == 0:
             result, input_2d, _input_qdata, row_scales = _prepare_input_buffers(input, 0, out)
             if input_2d.shape[0] > 0:
@@ -565,7 +480,7 @@ class LinearBackend:
             in_features,
             group_size,
             input_scale=input_scale,
-            activation=spec,
+            activation=activation,
             execution_plan=plan,
             target=target,
             out=out,
@@ -742,17 +657,15 @@ class LinearBackend:
         second_projection: tuple[torch.Tensor, torch.Tensor, torch.Tensor | None],
         logical_dtype: torch.dtype,
         *,
-        activation: ActivationSpec | None = None,
+        activation: Activation | None = None,
         out: torch.Tensor | None = None,
         execution_plan: LinearExecutionPlan | None = None,
         target: AcceleratorTarget | None = None,
     ) -> torch.Tensor:
         """Project prepared INT8 input through paired up/gate weights and apply SwiGLU."""
-        spec = ActivationSpec(activation_fn="swiglu") if activation is None else activation
-        if not spec.is_gated:
-            raise ValueError(
-                f"prepared INT8 SwiGLU requires activation='swiglu', got {spec.activation_fn!r}"
-            )
+        act = DEFAULT_SWIGLU_ACTIVATION if activation is None else activation
+        if not act.is_gated:
+            raise ValueError(f"prepared INT8 SwiGLU requires activation='swiglu', got {act.name!r}")
         leading_shape = input_qdata.shape[:-1]
         m = math.prod(leading_shape)
         k = input_qdata.shape[-1]
@@ -788,7 +701,7 @@ class LinearBackend:
                 second_weight=second_weight,
                 second_scale=second_scale,
                 second_bias=second_bias,
-                activation_spec=spec,
+                activation=act,
             ),
             execution_plan=plan,
             target=target,
@@ -805,15 +718,15 @@ class LinearBackend:
             second_projection=second_projection,
             target=target,
         )
-        activated = apply_activation_spec(
+        activated = apply_activation(
             paired,
-            ActivationSpec(
-                activation_fn="swiglu",
+            Activation._create(
+                name="swiglu",
                 up_first=True,
-                gate_bound=spec.gate_bound,
-                up_bound=spec.up_bound,
-                gate_alpha=spec.gate_alpha,
-                up_bias=spec.up_bias,
+                gate_bound=act._gate_bound_opt,
+                up_bound=act._up_bound_opt,
+                gate_alpha=act._gate_alpha_opt,
+                up_bias=act._up_bias_opt,
             ),
         ).to(logical_dtype)
         if out is None:
