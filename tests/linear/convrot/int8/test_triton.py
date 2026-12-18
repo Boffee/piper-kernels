@@ -406,23 +406,35 @@ def test_injected_linear_execution_plan_matches_reference(activation_fn: str | N
         gemm_num_stages=2,
     )
 
-    actual = int8_nvidia.linear(
-        activation,
-        qdata,
-        scale,
-        bias,
-        256,
-        activation_fn=activation_fn,
-        execution_plan=candidate,
-    )
+    target = AcceleratorTarget.from_device(activation.device)
+    act = None if activation_fn is None else getattr(Activation, activation_fn)()
     prepared = int8_nvidia.prepare_input_with_plan(
         activation,
         in_features,
         256,
-        activation_fn=activation_fn,
+        activation=act,
         execution_plan=candidate,
-        target=AcceleratorTarget.from_device(activation.device),
+        target=target,
     )
+    if act is None:
+        actual = int8_nvidia.linear(
+            activation,
+            qdata,
+            scale,
+            bias,
+            256,
+            execution_plan=candidate,
+        )
+    else:
+        actual = int8_nvidia.execute_prepared_linear(
+            *prepared,
+            qdata,
+            scale,
+            bias,
+            activation.dtype,
+            candidate,
+            target=target,
+        )
     expected = linear_prepared(*prepared, qdata, scale, activation.dtype, bias)
 
     assert torch.equal(actual, expected)
@@ -452,11 +464,12 @@ def test_input_preparation_populates_caller_owned_storage(
         fuse_rotation_quantization=fused,
     )
     target = AcceleratorTarget.from_device(activation.device)
+    act = Activation.swiglu() if activation_fn == "swiglu" else None
     expected_qdata, expected_scale = int8_nvidia.prepare_input_with_plan(
         activation,
         in_features,
         256,
-        activation_fn=activation_fn,
+        activation=act,
         execution_plan=plan,
         target=target,
     )
@@ -479,7 +492,7 @@ def test_input_preparation_populates_caller_owned_storage(
         activation,
         in_features,
         256,
-        activation_fn=activation_fn,
+        activation=act,
         execution_plan=plan,
         target=target,
         out=(qdata_out, scale_out),
@@ -644,7 +657,7 @@ def test_sm120_large_matmul_matches_reference(
         activation,
         in_features,
         group_size,
-        activation_fn=None,
+        activation=None,
         execution_plan=plan,
         target=AcceleratorTarget.from_device(activation.device),
     )
@@ -1400,11 +1413,12 @@ def test_sm8x_one_warp_preparation_stays_within_one_code(
     base = nvidia_backend.BACKEND.select_execution_plan(
         AcceleratorTarget("cuda", "sm120"), in_features=in_features
     )
+    act = None if activation_fn is None else getattr(Activation, activation_fn)()
     expected_qdata, expected_scale = int8_nvidia.prepare_input_with_plan(
         value,
         in_features,
         group_size,
-        activation_fn=activation_fn,
+        activation=act,
         input_scale=input_scale,
         execution_plan=base,
         target=AcceleratorTarget.from_device(value.device),
@@ -1414,7 +1428,7 @@ def test_sm8x_one_warp_preparation_stays_within_one_code(
         value,
         in_features,
         group_size,
-        activation_fn=activation_fn,
+        activation=act,
         input_scale=input_scale,
         execution_plan=one_warp,
         target=AcceleratorTarget.from_device(value.device),
