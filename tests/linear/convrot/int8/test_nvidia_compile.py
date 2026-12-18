@@ -1790,6 +1790,7 @@ def test_nvidia_warp32_fused_norm_prepare_compiles_without_spills_or_rotation_sm
         "has_norm_weight_offset": False,
         "has_norm_gate": False,
         "gate_is_sigmoid": False,
+        "norm_before_gate": True,
         "has_norm_out": False,
         "has_static_scale": False,
         "single_pass": True,

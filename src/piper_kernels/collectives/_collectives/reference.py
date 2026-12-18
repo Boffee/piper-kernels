@@ -7,6 +7,7 @@ from collections.abc import Sequence
 import torch
 
 from piper_kernels._rms_norm.reference import rms_norm_reference
+from piper_kernels._rms_norm.validation import Norm, validate_norm_instance
 
 
 def _validate_same_shape_dtype(tensors: Sequence[torch.Tensor]) -> torch.Tensor:
@@ -30,11 +31,7 @@ def all_reduce_reference(
     tensors: Sequence[torch.Tensor],
     *,
     residual: torch.Tensor | None = None,
-    norm_weight: torch.Tensor | None = None,
-    norm_eps: float | None = None,
-    norm_weight_offset: float | None = None,
-    norm_gate: torch.Tensor | None = None,
-    norm_gate_type: str = "silu",
+    norm: Norm | None = None,
 ) -> torch.Tensor:
     """Compute the FP32-accumulated SUM of per-rank tensors with optional residual and RMSNorm.
 
@@ -43,26 +40,29 @@ def all_reduce_reference(
     ``(residual.float() + all_reduce_reference(tensors).float()).to(residual.dtype)``.
     """
     first = _validate_same_shape_dtype(tensors)
+    resolved_norm = (
+        None
+        if norm is None
+        else validate_norm_instance(norm, operator="all_reduce_reference", allowed_names=("rms",))
+    )
     acc = torch.zeros_like(first, dtype=torch.float32)
     for rank_tensor in tensors:
         acc = acc + rank_tensor.to(device=first.device, dtype=torch.float32)
     reduced = acc.to(dtype=first.dtype)
-    has_rms_norm = any(
-        arg is not None for arg in (norm_weight, norm_eps, norm_weight_offset, norm_gate)
-    )
     if residual is not None:
         reduced = (
             residual.to(device=first.device, dtype=torch.float32) + reduced.to(torch.float32)
         ).to(dtype=first.dtype)
-    if not has_rms_norm:
+    if resolved_norm is None:
         return reduced
     return rms_norm_reference(
         reduced,
-        None if norm_weight is None else norm_weight.to(device=first.device),
-        gate=None if norm_gate is None else norm_gate.to(device=first.device),
-        gate_type="sigmoid" if norm_gate_type == "sigmoid" else "silu",
-        eps=1e-6 if norm_eps is None else norm_eps,
-        weight_offset=0.0 if norm_weight_offset is None else norm_weight_offset,
+        None if resolved_norm._weight is None else resolved_norm._weight.to(device=first.device),
+        gate=None if resolved_norm._gate is None else resolved_norm._gate.to(device=first.device),
+        gate_type=resolved_norm._gate_type,
+        norm_before_gate=resolved_norm._norm_before_gate,
+        eps=resolved_norm._eps_value,
+        weight_offset=resolved_norm._weight_offset_value,
     )
 
 

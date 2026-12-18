@@ -13,7 +13,7 @@ from typing import Literal
 import torch
 from torch._subclasses.fake_tensor import FakeTensor
 
-from piper_kernels._rms_norm.reference import NormGateType
+from piper_kernels._rms_norm import Norm
 from piper_kernels._triton.grid import can_fuse_all_reduce_rows
 from piper_kernels._validation import INT64_MAX, require_int_in_range
 
@@ -431,7 +431,7 @@ class CollectiveMailbox:
         Compiles and loads the closed set of rank-agnostic, shape-invariant chunked
         collective and barrier Triton modules into ``self.device`` without launching
         kernels or mutating mailbox buffers. For fused ``all_reduce`` epilogues
-        (``residual`` / ``norm_*``) or mailbox-backed :func:`~piper_kernels.prepare_input`
+        (``residual`` / ``norm``) or mailbox-backed :func:`~piper_kernels.prepare_input`
         / :func:`~piper_kernels.linear_projections`, also precompile representative
         decode calls inside :meth:`warmup_only`. Call on every rank followed by a host
         barrier before the first live collective to prevent cold Triton JIT skew from
@@ -473,11 +473,7 @@ def all_reduce(
     *,
     out: torch.Tensor | None = None,
     residual: torch.Tensor | None = None,
-    norm_weight: torch.Tensor | None = None,
-    norm_eps: float | None = None,
-    norm_weight_offset: float | None = None,
-    norm_gate: torch.Tensor | None = None,
-    norm_gate_type: NormGateType = "silu",
+    norm: Norm | None = None,
     timeout_ns: int | None = None,
 ) -> torch.Tensor:
     """Compute an FP32-accumulated SUM all-reduce across ranks via ``mailbox``.
@@ -488,14 +484,13 @@ def all_reduce(
     is supported; partial aliasing between ``tensor`` and ``out`` is rejected before
     launch.
 
-    When ``residual`` and/or any ``norm_*`` option (``norm_weight``, ``norm_eps``,
-    ``norm_weight_offset``, ``norm_gate``) is provided, updates ``residual`` in place
-    to ``(residual + reduced).to(residual.dtype)`` and/or applies FP32-accumulated
-    generalized RMSNorm before writing the output. For decode shapes that fit in one
-    mailbox slot with ``rows <= mailbox.specs.max_blocks`` and ``hidden_dim <= 8192``,
-    ``all_reduce (+ residual_add) (+ rms_norm)`` runs in a single 1-CTA-per-row
-    Triton kernel; larger shapes fall back transparently to chunked ``all_reduce``
-    followed by the epilogue.
+    When ``residual`` and/or ``norm`` (:meth:`Norm.rms`) is provided, updates
+    ``residual`` in place to ``(residual + reduced).to(residual.dtype)`` and/or
+    applies FP32-accumulated generalized RMSNorm before writing the output. For decode
+    shapes that fit in one mailbox slot with ``rows <= mailbox.specs.max_blocks`` and
+    ``hidden_dim <= 8192``, ``all_reduce (+ residual_add) (+ rms_norm)`` runs in a
+    single 1-CTA-per-row Triton kernel; larger shapes fall back transparently to
+    chunked ``all_reduce`` followed by the epilogue.
 
     On a peer timeout, any timed-out block skips writing its slice to ``out`` (and
     on the single-CTA-per-row fused path skips mutating ``residual``) and latches the
@@ -530,11 +525,7 @@ def all_reduce(
         inp,
         out_tensor,
         residual=residual,
-        norm_weight=norm_weight,
-        norm_eps=norm_eps,
-        norm_weight_offset=norm_weight_offset,
-        norm_gate=norm_gate,
-        norm_gate_type=norm_gate_type,
+        norm=norm,
     )
 
     if inp.numel() == 0:

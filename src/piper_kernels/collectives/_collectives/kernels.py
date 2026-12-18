@@ -19,6 +19,7 @@ from __future__ import annotations
 import triton
 import triton.language as tl
 
+from piper_kernels._rms_norm.kernels import eval_norm_gate
 from piper_kernels._triton.collectives import (
     _advance_step,
     _aligned_ptrs,
@@ -1140,6 +1141,7 @@ def collective_all_reduce_fused_rows_kernel(
     has_norm_gate: tl.constexpr,
     gate_is_sigmoid: tl.constexpr,
     store_out: tl.constexpr,
+    norm_before_gate: tl.constexpr = True,
 ):
     """Single-CTA-per-row fused ``all_reduce (+ residual_add) (+ rms_norm)`` for decode."""
     if tl.load(state_ptr + 2) != 0:
@@ -1204,6 +1206,10 @@ def collective_all_reduce_fused_rows_kernel(
             tl.store(res_ptr + r_row_off + offs, h_vals, mask=mask)
             vals = h_vals.to(tl.float32)
         if has_rms_norm:
+            if has_norm_gate and not norm_before_gate:
+                g_row_off = row * sg_row
+                g_vals = tl.load(gate_ptr + g_row_off + offs, mask=mask, other=0.0).to(tl.float32)
+                vals = vals * eval_norm_gate(g_vals, gate_is_sigmoid)
             vals = tl.where(mask, vals, 0.0)
             inv_rms = tl.rsqrt(tl.sum(vals * vals, axis=0) / row_width.to(tl.float32) + eps)
             vals = vals * inv_rms
@@ -1213,11 +1219,10 @@ def collective_all_reduce_fused_rows_kernel(
                 if has_norm_weight_offset:
                     w_vals = w_vals + weight_offset
                 vals = vals * w_vals
-            if has_norm_gate:
+            if has_norm_gate and norm_before_gate:
                 g_row_off = row * sg_row
                 g_vals = tl.load(gate_ptr + g_row_off + offs, mask=mask, other=0.0).to(tl.float32)
-                g_act = tl.sigmoid(g_vals) if gate_is_sigmoid else (g_vals * tl.sigmoid(g_vals))
-                vals = vals * g_act
+                vals = vals * eval_norm_gate(g_vals, gate_is_sigmoid)
         if store_out:
             tl.store(
                 _aligned_ptrs(out_ptr + x_row_off, offs, vec_elems, is_vec16),

@@ -15,6 +15,15 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels.ops`, `piper_kernels.collectives`, `piper_kernels.attention` (**breaking pre-1.0**,
+  #772): added frozen `Norm` configuration (`Norm.rms(...)`, `Norm.layer(...)`) exported from
+  `piper_kernels.ops` and replaced flat `norm_*` kwargs with `norm: Norm | None = None` across
+  `prepare_input`, `linear_projections`, `gated_delta_net`, `all_reduce`, `hc_prepare`, and
+  `update_sparse_indexer_keys_` (including weightless `Norm.rms()` support); added Mamba2-style
+  gate-before-norm (`norm_before_gate: bool = True`, computing `RMSNorm(x * act(gate))` when
+  `False` while keeping residual buffers ungated) across `rms_norm`, fused `prepare_input` /
+  `linear_projections`, fused `all_reduce`, and `gated_delta_net` (`piper_kernels::gated_delta_net`
+  adds `bool norm_before_gate=True`).
 - `piper_kernels.ops` (**breaking pre-1.0**, #772): replaced `InputActivation` and the 6 flat
   activation kwargs (`activation`, `up_first`, `gate_bound`, `up_bound`, `gate_alpha`, `up_bias`)
   on `prepare_input`, `linear_projections`, `ffn`, and `moe_ffn` with a single frozen `Activation`

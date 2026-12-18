@@ -9,6 +9,7 @@ from functools import cache, partial
 import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels.ops import Norm
 from piper_kernels.ops._hyper_connections._tuning import (
     MhcProjConfig,
     MhcProjRule,
@@ -205,10 +206,7 @@ def make_hc_prepare_int8_fixture(
             residual_scale_mode="identity",
             residual_aux=None,
             residual_aux_gate=None,
-            norm_weight=torch.ones((spec.hidden_dim,), dtype=dtype, device=dev),
-            has_norm=True,
-            norm_eps=1e-6,
-            norm_weight_offset=0.0,
+            norm=Norm.rms(torch.ones((spec.hidden_dim,), dtype=dtype, device=dev)),
         )
         if spec.with_norm_prologue
         else None

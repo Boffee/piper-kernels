@@ -12,7 +12,7 @@ from _trellis_fixtures import make_trellis_2d
 from _triton_inspection import capture_triton_launches
 from torch.nn import functional
 
-from piper_kernels.ops import Activation, linear, linear_projections, prepare_input
+from piper_kernels.ops import Activation, Norm, linear, linear_projections, prepare_input
 from piper_kernels.weights import ConvRotInt8Tensor
 
 _REQUIRES_INT8_LINEAR = pytest.mark.skipif(
@@ -47,15 +47,15 @@ def test_input_gate_validation_errors() -> None:
     with pytest.raises(ValueError, match="input_gate_type must be one of"):
         linear_projections(x, [w], input_gate_type="gelu")  # type: ignore[arg-type]
 
-    with pytest.raises(ValueError, match="Cannot combine input_gate with norm_\\*"):
-        prepare_input(x, w, input_gate=g, norm_weight=torch.ones(64, dtype=torch.bfloat16))
-    with pytest.raises(ValueError, match="Cannot combine input_gate with norm_\\*"):
-        prepare_input(x, w, input_gate=g, norm_eps=1e-5)
-    with pytest.raises(ValueError, match="Cannot combine input_gate with norm_\\*"):
-        prepare_input(x, w, input_gate=g, norm_gate=g)
-    with pytest.raises(ValueError, match="Cannot combine residual, norm_\\*, or input_gate"):
+    with pytest.raises(ValueError, match="Cannot combine input_gate with norm"):
+        prepare_input(x, w, input_gate=g, norm=Norm.rms(torch.ones(64, dtype=torch.bfloat16)))
+    with pytest.raises(ValueError, match="Cannot combine input_gate with norm"):
+        prepare_input(x, w, input_gate=g, norm=Norm.rms(eps=1e-5))
+    with pytest.raises(ValueError, match="Cannot combine input_gate with norm"):
+        prepare_input(x, w, input_gate=g, norm=Norm.rms(gate=g))
+    with pytest.raises(ValueError, match="Cannot combine residual, norm, or input_gate"):
         prepare_input(x, w, input_gate=g, activation=Activation.gelu_tanh())
-    with pytest.raises(ValueError, match="Cannot combine residual, norm_\\*, or input_gate"):
+    with pytest.raises(ValueError, match="Cannot combine residual, norm, or input_gate"):
         linear_projections(x, [w], input_gate=g, activation=Activation.swiglu(up_first=True))
 
     with pytest.raises(TypeError, match="input_gate must be an unquantized torch\\.Tensor"):

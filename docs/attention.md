@@ -378,6 +378,7 @@ from piper_kernels.attention import (
     sparse_indexer_topk,
     update_sparse_indexer_keys_,
 )
+from piper_kernels.ops import Norm
 
 device = torch.device("cuda")
 cache = SparseIndexerKeyCache.empty(
@@ -392,7 +393,7 @@ q = torch.randn(1, 4, 16, 256, device=device, dtype=torch.bfloat16)
 with torch.inference_mode():
     # Averages raw keys across k_group=4 first, then 1+w RMSNorm, then group-start RoPE.
     num_blocks = update_sparse_indexer_keys_(
-        raw_k, cache, cos=cos, sin=sin, norm_weight=k_norm_w, norm_weight_offset=1.0
+        raw_k, cache, cos=cos, sin=sin, norm=Norm.rms(k_norm_w, weight_offset=1.0)
     )
     block_ids, block_counts, tail_starts, tail_lengths = sparse_indexer_topk(
         q,
@@ -411,8 +412,8 @@ Key contracts:
 - **Block-key compression & zero-rollback circular ring (`update_sparse_indexer_keys_`):**
   Averages un-normed, un-rotated `raw_keys` (`[batch, seq_len, head_dim]`,
   `float16`/`bfloat16`/`float32`, `1 <= head_dim <= 256`) over each complete
-  `k_group`-token group in FP32, then applies optional RMSNorm
-  (`norm_weight_offset + norm_weight`, defaulting to `norm_weight_offset=0.0`; pass `1.0`
+  `k_group`-token group in FP32, then applies optional ungated `Norm.rms`
+  (`weight_offset + weight`, defaulting to `weight_offset=0.0`; pass `1.0`
   for zero-centered `1 + weight`) and optional split-half group-start RoPE (`cos`, `sin` of
   shape `[1 or batch, seq_len, rope_dim]` for even `rope_dim <= head_dim`). Takes a
   caller-owned read-only `start_pos` (nonnegative `int`, default `0`, or 1-D `int32`
@@ -564,10 +565,10 @@ residual updates—behind one format-polymorphic call without FX graph pattern m
 ```python
 import torch
 from piper_kernels.attention import SparsePiperConfig, projected_attention
-from piper_kernels.ops import prepare_input
+from piper_kernels.ops import Norm, prepare_input
 
 # Dense or cross-attention with ConvRotInt8Tensor / ConvRotTrellisTensor / unquantized weights:
-prep = prepare_input(hidden, q_weight, norm_weight=attn_norm_weight, norm_eps=1e-5)
+prep = prepare_input(hidden, q_weight, norm=Norm.rms(attn_norm_weight, eps=1e-5))
 projected_attention(
     prep,  # reuse fused norm+rotation PreparedActivation snapshot directly
     q_weight,

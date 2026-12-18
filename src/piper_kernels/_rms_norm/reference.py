@@ -8,7 +8,8 @@ from typing import Literal
 import torch
 from torch.nn import functional as F  # noqa: N812
 
-type NormGateType = Literal["silu", "sigmoid"]
+from .validation import NormGateType
+
 type ResidualScaleMode = Literal["identity", "hc_sigmoid"]
 
 
@@ -53,6 +54,7 @@ def rms_norm_reference(  # noqa: PLR0913
     *,
     gate: torch.Tensor | None = None,
     gate_type: NormGateType = "silu",
+    norm_before_gate: bool = True,
     eps: float = 1e-6,
     weight_offset: float = 0.0,
     residual: torch.Tensor | None = None,
@@ -85,6 +87,12 @@ def rms_norm_reference(  # noqa: PLR0913
             )
         else:
             x_f32 = x.to(torch.float32)
+        gate_act: torch.Tensor | None = None
+        if gate is not None:
+            gate_f32 = gate.to(torch.float32)
+            gate_act = F.silu(gate_f32) if gate_type == "silu" else torch.sigmoid(gate_f32)
+            if not norm_before_gate:
+                x_f32 = x_f32 * gate_act
         inv_rms = torch.rsqrt(x_f32.pow(2).mean(dim=-1, keepdim=True) + eps)
         out = x_f32 * inv_rms
         if weight is not None:
@@ -93,9 +101,7 @@ def rms_norm_reference(  # noqa: PLR0913
             if torch.compiler.is_compiling() or weight_offset != 0.0:
                 scale = scale + weight_offset
             out = out * scale
-        if gate is not None:
-            gate_f32 = gate.to(torch.float32)
-            gate_act = F.silu(gate_f32) if gate_type == "silu" else torch.sigmoid(gate_f32)
+        if gate_act is not None and norm_before_gate:
             out = out * gate_act
         return out.to(x.dtype)
 

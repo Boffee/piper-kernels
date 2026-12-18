@@ -359,6 +359,7 @@ def rms_norm_triton(  # noqa: PLR0913 - mirrors rms_norm_impl keyword contract
     *,
     gate: torch.Tensor | None,
     gate_type: NormGateType,
+    norm_before_gate: bool = True,
     eps: float,
     weight_offset: float,
     residual: torch.Tensor | None = None,
@@ -455,6 +456,7 @@ def rms_norm_triton(  # noqa: PLR0913 - mirrors rms_norm_impl keyword contract
             single_pass=single_pass,
             block_d=block_d,
             apply_norm=apply_norm,
+            norm_before_gate=norm_before_gate,
             num_warps=num_warps,
         )
     return output
@@ -470,6 +472,7 @@ def rms_norm_impl(  # noqa: PLR0913
     *,
     gate: torch.Tensor | None = None,
     gate_type: NormGateType = "silu",
+    norm_before_gate: bool = True,
     eps: float | None = None,
     weight_offset: float | None = None,
     residual: torch.Tensor | None = None,
@@ -493,6 +496,7 @@ def rms_norm_impl(  # noqa: PLR0913
         eps,
         weight_offset,
         residual,
+        norm_before_gate=norm_before_gate,
         residual_scale=residual_scale,
         residual_scale_mode=residual_scale_mode,
         residual_aux=residual_aux,
@@ -569,6 +573,7 @@ def rms_norm_impl(  # noqa: PLR0913
                 weight,
                 gate=gate,
                 gate_type=gate_type,
+                norm_before_gate=norm_before_gate,
                 eps=resolved_eps,
                 weight_offset=resolved_offset,
                 residual=residual,
@@ -597,6 +602,7 @@ def rms_norm_impl(  # noqa: PLR0913
         weight,
         gate=gate,
         gate_type=gate_type,
+        norm_before_gate=norm_before_gate,
         eps=resolved_eps,
         weight_offset=resolved_offset,
         residual=residual,
@@ -613,6 +619,7 @@ def rms_norm(  # noqa: PLR0913
     *,
     gate: torch.Tensor | None = None,
     gate_type: NormGateType = "silu",
+    norm_before_gate: bool = True,
     eps: float | None = None,
     weight_offset: float | None = None,
     residual: torch.Tensor | None = None,
@@ -628,7 +635,10 @@ def rms_norm(  # noqa: PLR0913
     the normalized tensor's last two dimensions (normalizing each group independently
     over ``hidden_dim``), zero-centered ``(weight_offset + weight)`` scaling (e.g.
     ``weight_offset=1.0``; defaults to ``0.0``), gated RMSNorm (``gate_type="silu"``
-    or ``"sigmoid"``), and fused in-place residual addition (inference-only):
+    or ``"sigmoid"``, applying RMSNorm before gating when ``norm_before_gate=True``
+    or multiplying by the gate before RMSNorm when ``norm_before_gate=False``; the
+    in-place ``residual`` buffer always receives the ungated residual sum), and fused
+    in-place residual addition (inference-only):
 
     - Plain residual (``residual_scale=None``): ``residual`` has shape matching ``input``
       and is updated in place to ``(residual + delta).to(residual.dtype)``, where
@@ -654,6 +664,7 @@ def rms_norm(  # noqa: PLR0913
         weight,
         gate=gate,
         gate_type=gate_type,
+        norm_before_gate=norm_before_gate,
         eps=eps,
         weight_offset=weight_offset,
         residual=residual,

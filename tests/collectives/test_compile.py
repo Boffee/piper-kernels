@@ -449,11 +449,22 @@ def test_chunked_collective_kernel_compiles_zero_spills(
 
 
 @pytest.mark.parametrize(
-    ("transport", "world_size", "block_k", "num_warps", "is_vec16", "dtype_sig"),
+    (
+        "transport",
+        "world_size",
+        "block_k",
+        "num_warps",
+        "is_vec16",
+        "dtype_sig",
+        "norm_before_gate",
+    ),
     [
-        pytest.param("p2p_push", 2, 4096, 8, True, "*bf16", id="p2p-w2-k4096-bf16"),
-        pytest.param("host_mapped", 4, 8192, 16, True, "*bf16", id="host-w4-k8192-bf16"),
-        pytest.param("p2p_push", 2, 2048, 8, False, "*fp16", id="p2p-w2-k2048-unaligned"),
+        pytest.param("p2p_push", 2, 4096, 8, True, "*bf16", True, id="p2p-w2-k4096-bf16"),
+        pytest.param(
+            "p2p_push", 2, 4096, 8, True, "*bf16", False, id="p2p-w2-k4096-bf16-gate-before-norm"
+        ),
+        pytest.param("host_mapped", 4, 8192, 16, True, "*bf16", True, id="host-w4-k8192-bf16"),
+        pytest.param("p2p_push", 2, 2048, 8, False, "*fp16", True, id="p2p-w2-k2048-unaligned"),
     ],
 )
 @pytest.mark.parametrize("target", _OFFLINE_TARGETS, ids=lambda t: f"{t.backend}-{t.arch}")
@@ -465,6 +476,7 @@ def test_all_reduce_fused_rows_kernel_compiles_zero_spills(
     num_warps: int,
     is_vec16: bool,
     dtype_sig: str,
+    norm_before_gate: bool,
 ) -> None:
     sig = {
         "x_ptr": dtype_sig,
@@ -503,6 +515,7 @@ def test_all_reduce_fused_rows_kernel_compiles_zero_spills(
         "has_norm_gate": True,
         "gate_is_sigmoid": False,
         "store_out": True,
+        "norm_before_gate": norm_before_gate,
     }
     source = ASTSource(
         collective_kernels.collective_all_reduce_fused_rows_kernel,

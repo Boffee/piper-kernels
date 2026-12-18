@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import math
+
 import pytest
 import torch
 from _oracles import standard_dtype_tolerance
+from _triton_inspection import capture_triton_launches
 from torch._dynamo.testing import CompileCounterWithBackend
 from torch._subclasses.fake_tensor import FakeTensorMode
 
@@ -13,7 +16,19 @@ from piper_kernels._rms_norm.reference import (
     apply_residual_combine_reference,
     rms_norm_reference,
 )
-from piper_kernels.ops import NormGateType, ResidualScaleMode, rms_norm
+from piper_kernels.attention import SparseIndexerKeyCache, update_sparse_indexer_keys_
+from piper_kernels.collectives._collectives.reference import all_reduce_reference
+from piper_kernels.ops import (
+    Norm,
+    NormGateType,
+    ResidualScaleMode,
+    gated_delta_net,
+    hc_prepare,
+    linear_projections,
+    prepare_input,
+    rms_norm,
+)
+from piper_kernels.weights import ConvRotInt8Tensor
 
 rms_norm_kernel = rms_norm_triton.rms_norm_kernel
 
@@ -930,6 +945,7 @@ def test_rms_norm_residual_only_triton_and_ttir_writes(device: str, hidden_dim: 
             ("has_weight", "is_grouped_weight", "has_weight_offset", "has_gate", "gate_is_sigmoid"),
             False,
         ),
+        "norm_before_gate": True,
         "x_ptr": x,
         "res_ptr": res,
         "res_scale_ptr": rs,
@@ -964,3 +980,357 @@ def test_rms_norm_residual_only_triton_and_ttir_writes(device: str, hidden_dim: 
         writes = sorted(d.name for d in acc.read_writes.writes)
         expected = sorted((["res_ptr"] if has_res else []) + (["y_ptr"] if apply_norm else []))
         assert writes == expected
+
+
+def test_norm_value_object_properties_equality_and_repr() -> None:
+    """Verify frozen Norm API, defaults, equality/hashing, immutability, and zero-sync repr."""
+    with pytest.raises(TypeError, match="Construct Norm via Norm\\.rms"):
+        Norm()
+
+    w = torch.ones(64, dtype=torch.bfloat16)
+    b = torch.zeros(64, dtype=torch.bfloat16)
+    g = torch.ones(2, 64, dtype=torch.bfloat16)
+
+    n_default = Norm.rms()
+    assert (n_default.name, n_default.is_gated) == ("rms", False)
+    assert (n_default._weight, n_default._bias, n_default._gate) == (None, None, None)
+    assert (
+        n_default._eps_value,
+        n_default._weight_offset_value,
+        n_default._gate_type,
+        n_default._norm_before_gate,
+    ) == (
+        1e-6,
+        0.0,
+        "silu",
+        True,
+    )
+    assert repr(n_default) == "Norm.rms()"
+
+    n_rms = Norm.rms(w)
+    n_rms_explicit = Norm.rms(w, eps=1e-6, weight_offset=0.0)
+    n_rms_none = Norm.rms(w, eps=None, weight_offset=None)
+    assert n_rms == n_rms_explicit == n_rms_none
+    assert hash(n_rms) == hash(n_rms_explicit) == hash(n_rms_none)
+    assert {n_rms: 1}[n_rms_explicit] == 1
+    assert n_rms != Norm.rms(w.clone())
+    assert n_rms != Norm.layer(w)
+    assert n_rms != "not a norm"
+
+    n_gated = Norm.rms(
+        w, eps=1e-5, weight_offset=1.0, gate=g, gate_type="sigmoid", norm_before_gate=False
+    )
+    assert (n_gated.name, n_gated.is_gated) == ("rms", True)
+    assert (
+        n_gated._eps_value,
+        n_gated._weight_offset_value,
+        n_gated._gate,
+        n_gated._gate_type,
+        n_gated._norm_before_gate,
+    ) == (1e-5, 1.0, g, "sigmoid", False)
+    assert n_gated == Norm.rms(
+        w, eps=1e-5, weight_offset=1, gate=g, gate_type="sigmoid", norm_before_gate=False
+    )
+    assert hash(n_gated) == hash(
+        Norm.rms(w, eps=1e-5, weight_offset=1, gate=g, gate_type="sigmoid", norm_before_gate=False)
+    )
+    r_gated = repr(n_gated)
+    assert r_gated.startswith("Norm.rms(")
+    for token in (
+        "eps=1e-05",
+        "weight_offset=1.0",
+        "gate_type='sigmoid'",
+        "norm_before_gate=False",
+    ):
+        assert token in r_gated
+
+    n_layer = Norm.layer(w, b, eps=1e-5, weight_offset=0.5)
+    assert (n_layer.name, n_layer.is_gated) == ("layer", False)
+    assert (
+        n_layer._weight,
+        n_layer._bias,
+        n_layer._eps_value,
+        n_layer._weight_offset_value,
+        n_layer._gate,
+        n_layer._gate_type,
+        n_layer._norm_before_gate,
+    ) == (w, b, 1e-5, 0.5, None, "silu", True)
+    assert repr(n_layer).startswith("Norm.layer(")
+
+    meta_norm = Norm.layer(
+        torch.empty(32, device="meta", dtype=torch.bfloat16),
+        torch.empty(32, device="meta", dtype=torch.bfloat16),
+    )
+    assert "device='meta'" in repr(meta_norm)
+
+    with pytest.raises(AttributeError, match="immutable"):
+        n_rms.name = "layer"  # type: ignore[misc]
+    with pytest.raises(AttributeError, match="immutable"):
+        del n_rms._eps
+
+
+def test_norm_factory_and_rms_norm_validation() -> None:
+    """Verify Norm.rms, Norm.layer, and standalone rms_norm scalar/flag validation."""
+    w = torch.ones(64, dtype=torch.bfloat16)
+    g = torch.ones(2, 64, dtype=torch.bfloat16)
+
+    with pytest.raises(TypeError, match="weight must be a Tensor or None"):
+        Norm.rms([1.0])  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="gate must be a Tensor or None"):
+        Norm.rms(gate=1.0)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="weight must be a Tensor or None"):
+        Norm.layer(1.0)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="bias must be a Tensor or None"):
+        Norm.layer(bias=1.0)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="gate_type"):
+        Norm.rms(gate_type="tanh")  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="norm_before_gate must be a bool"):
+        Norm.rms(gate=g, norm_before_gate=0)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="norm_before_gate=False requires gate"):
+        Norm.rms(w, norm_before_gate=False)
+    for bad_eps in (-1e-6, math.nan, math.inf, -math.inf):
+        with pytest.raises(ValueError, match="eps"):
+            Norm.rms(w, eps=bad_eps)
+        with pytest.raises(ValueError, match="eps"):
+            Norm.layer(w, eps=bad_eps)
+    for bad_off in (math.nan, math.inf, -math.inf):
+        with pytest.raises(ValueError, match="weight_offset"):
+            Norm.rms(w, weight_offset=bad_off)
+        with pytest.raises(ValueError, match="weight_offset"):
+            Norm.layer(w, weight_offset=bad_off)
+    with pytest.raises(ValueError, match="weight_offset requires weight"):
+        Norm.rms(weight_offset=1.0)
+    with pytest.raises(ValueError, match="weight_offset requires weight"):
+        Norm.layer(weight_offset=1.0)
+    with pytest.raises(TypeError, match="eps"):
+        Norm.rms(eps=True)
+    with pytest.raises(TypeError, match="weight_offset"):
+        Norm.rms(w, weight_offset=False)
+
+    x_cpu = torch.randn(2, 64, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="norm_before_gate=False requires gate"):
+        rms_norm(x_cpu, w, norm_before_gate=False)
+    with pytest.raises(TypeError, match="norm_before_gate must be a bool"):
+        rms_norm(x_cpu, w, gate=g, norm_before_gate=0)  # type: ignore[arg-type]
+
+
+def test_norm_op_rejections_across_all_operators() -> None:
+    """Verify all 6 migrated ops reject unsupported Norm kinds, gated norms, and QuantizedWeight."""
+    w = torch.ones(64, dtype=torch.bfloat16)
+    b = torch.zeros(64, dtype=torch.bfloat16)
+    n_layer = Norm.layer(w, b, eps=1e-5, weight_offset=0.5)
+    x_cpu = torch.randn(2, 64, dtype=torch.bfloat16)
+    lin_w = torch.randn(32, 64, dtype=torch.bfloat16)
+    w_q = ConvRotInt8Tensor.from_hp(torch.randn(64, 64, dtype=torch.bfloat16), group_size=64)
+    q = torch.randn(1, 2, 2, 16, dtype=torch.bfloat16)
+    k = torch.randn(1, 2, 2, 16, dtype=torch.bfloat16)
+    v = torch.randn(1, 2, 2, 16, dtype=torch.bfloat16)
+    beta = torch.randn(1, 2, 2, dtype=torch.float32)
+    hc_x = torch.randn(2, 4, 64, dtype=torch.bfloat16)
+    hc_dw = torch.randn(8, 256, dtype=torch.bfloat16)
+    hc_uw = torch.randn(4, 8, dtype=torch.bfloat16)
+    idx_cache = SparseIndexerKeyCache.empty(
+        1, 4, 64, k_group=4, device="meta", dtype=torch.bfloat16
+    )
+    idx_rk = torch.empty(1, 4, 64, device="meta", dtype=torch.bfloat16)
+    idx_pos = torch.empty(1, device="meta", dtype=torch.int32)
+    idx_w = torch.empty(64, device="meta", dtype=torch.bfloat16)
+    idx_g = torch.empty(1, 4, 64, device="meta", dtype=torch.bfloat16)
+
+    for bad_norm in ("rms", 123):
+        for fn in (
+            lambda n=bad_norm: prepare_input(x_cpu, lin_w, norm=n),  # type: ignore[arg-type]
+            lambda n=bad_norm: linear_projections(x_cpu, [lin_w], norm=n),  # type: ignore[arg-type]
+            lambda n=bad_norm: gated_delta_net(q, k, v, None, beta, norm=n),  # type: ignore[arg-type]
+            lambda n=bad_norm: hc_prepare(hc_x, hc_dw, hc_uw, norm=n),  # type: ignore[arg-type]
+            lambda n=bad_norm: update_sparse_indexer_keys_(
+                idx_rk,
+                idx_cache,
+                start_pos=idx_pos,
+                norm=n,  # type: ignore[arg-type]
+            ),
+            lambda n=bad_norm: all_reduce_reference([x_cpu], norm=n),  # type: ignore[arg-type]
+        ):
+            with pytest.raises(TypeError, match="norm must be a Norm or None"):
+                fn()
+
+    for fn in (
+        lambda: prepare_input(x_cpu, lin_w, norm=n_layer),
+        lambda: linear_projections(x_cpu, [lin_w], norm=n_layer),
+        lambda: gated_delta_net(q, k, v, None, beta, norm=n_layer),
+        lambda: hc_prepare(hc_x, hc_dw, hc_uw, norm=n_layer),
+        lambda: update_sparse_indexer_keys_(
+            idx_rk, idx_cache, start_pos=idx_pos, norm=Norm.layer(idx_w)
+        ),
+        lambda: all_reduce_reference([x_cpu], norm=n_layer),
+    ):
+        with pytest.raises(ValueError, match=r"does not support Norm\.layer"):
+            fn()
+
+    with pytest.raises(ValueError, match="does not support gated Norm"):
+        hc_prepare(hc_x, hc_dw, hc_uw, norm=Norm.rms(w, gate=hc_x))
+    with pytest.raises(ValueError, match="does not support gated Norm"):
+        update_sparse_indexer_keys_(
+            idx_rk, idx_cache, start_pos=idx_pos, norm=Norm.rms(idx_w, gate=idx_g)
+        )
+
+    with pytest.raises(TypeError, match=r"unquantized torch\.Tensor"):
+        prepare_input(x_cpu, lin_w, norm=Norm.rms(w_q))
+    with pytest.raises(TypeError, match=r"unquantized torch\.Tensor"):
+        linear_projections(x_cpu, [lin_w], norm=Norm.rms(w_q))
+    with pytest.raises(TypeError, match=r"unquantized torch\.Tensor"):
+        hc_prepare(hc_x, hc_dw, hc_uw, norm=Norm.rms(w_q))
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+@pytest.mark.parametrize("hidden_dim", [128, 2048, 9216], ids=["d128", "d2048", "two-pass-9216"])
+@pytest.mark.parametrize("gate_type", ["silu", "sigmoid"])
+@pytest.mark.parametrize("with_residual", [False, True], ids=["no-res", "with-res"])
+def test_rms_norm_norm_before_gate_false_parity_and_launch(
+    device: str,
+    dtype: torch.dtype,
+    hidden_dim: int,
+    gate_type: NormGateType,
+    with_residual: bool,
+) -> None:
+    """Verify Mamba2-style ``RMSNorm(x * act(gate))`` across single/two-pass and residual."""
+    torch.manual_seed(1401 + hidden_dim + int(gate_type == "sigmoid"))
+    x = torch.randn(2, 3, hidden_dim, device=device, dtype=dtype) * 0.5
+    gate = torch.randn(2, 3, hidden_dim, device=device, dtype=dtype) * 1.5
+    weight = torch.randn(hidden_dim, device=device, dtype=dtype) * 0.3
+    res = torch.randn_like(x) * 0.5 if with_residual else None
+    res_ref = None if res is None else res.clone()
+    res_before_gate = None if res is None else res.clone()
+
+    with torch.inference_mode():
+        with capture_triton_launches() as launches:
+            actual = rms_norm(
+                x,
+                weight,
+                gate=gate,
+                gate_type=gate_type,
+                eps=1e-5,
+                weight_offset=1.0,
+                residual=res,
+                norm_before_gate=False,
+            )
+        assert "rms_norm_kernel" in launches, launches
+        expected = rms_norm_reference(
+            x,
+            weight,
+            gate=gate,
+            gate_type=gate_type,
+            eps=1e-5,
+            weight_offset=1.0,
+            residual=res_ref,
+            norm_before_gate=False,
+        )
+        norm_first = rms_norm_reference(
+            x,
+            weight,
+            gate=gate,
+            gate_type=gate_type,
+            eps=1e-5,
+            weight_offset=1.0,
+            residual=res_before_gate,
+            norm_before_gate=True,
+        )
+    rtol, atol = standard_dtype_tolerance(dtype)
+    torch.testing.assert_close(actual, expected, rtol=rtol, atol=atol)
+    # Gate-before-norm must materially differ from norm-before-gate.
+    assert (actual.float() - norm_first.float()).abs().max().item() > 0.1
+    if res is not None:
+        assert res_ref is not None
+        # Residual buffer always receives the UNGATED residual sum.
+        torch.testing.assert_close(res, res_ref, rtol=0.0, atol=0.0)
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_rms_norm_norm_before_gate_false_grouped_and_autograd(device: str) -> None:
+    """Verify grouped weight, weightless, and autograd backward parity for gate-before-norm."""
+    torch.manual_seed(1450)
+    xg = torch.randn(2, 4, 256, device=device, dtype=torch.bfloat16)
+    gg = torch.randn_like(xg)
+    wg = torch.randn(4, 256, device=device, dtype=torch.bfloat16)
+    with torch.inference_mode():
+        for w_opt in (wg, None):
+            y = rms_norm(xg, w_opt, gate=gg, gate_type="silu", norm_before_gate=False)
+            y_ref = rms_norm_reference(xg, w_opt, gate=gg, gate_type="silu", norm_before_gate=False)
+            torch.testing.assert_close(y, y_ref, rtol=1e-2, atol=1e-2)
+
+    for gtype in ("silu", "sigmoid"):
+        xa = torch.randn(2, 3, 128, device=device, dtype=torch.float32, requires_grad=True)
+        wa = torch.randn(128, device=device, dtype=torch.float32, requires_grad=True)
+        ga = torch.randn(2, 3, 128, device=device, dtype=torch.float32, requires_grad=True)
+        xr = xa.detach().clone().requires_grad_(True)
+        wr = wa.detach().clone().requires_grad_(True)
+        gr = ga.detach().clone().requires_grad_(True)
+        grad_out = torch.randn_like(xa)
+        ya = rms_norm(xa, wa, gate=ga, gate_type=gtype, weight_offset=1.0, norm_before_gate=False)
+        yr = rms_norm_reference(
+            xr, wr, gate=gr, gate_type=gtype, weight_offset=1.0, norm_before_gate=False
+        )
+        torch.testing.assert_close(ya, yr, rtol=1e-5, atol=1e-5)
+        ya.backward(grad_out)
+        yr.backward(grad_out)
+        assert xa.grad is not None
+        assert xr.grad is not None
+        assert wa.grad is not None
+        assert wr.grad is not None
+        assert ga.grad is not None
+        assert gr.grad is not None
+        torch.testing.assert_close(xa.grad, xr.grad, rtol=1e-4, atol=1e-4)
+        torch.testing.assert_close(wa.grad, wr.grad, rtol=1e-4, atol=1e-4)
+        torch.testing.assert_close(ga.grad, gr.grad, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_rms_norm_norm_before_gate_false_compile_and_cudagraph(device: str) -> None:
+    """Verify dynamic fullgraph compile and CUDA Graph replay for gate-before-norm."""
+    torch.manual_seed(1455)
+    for hidden_dim in (256, 9216):
+        torch.compiler.reset()
+        w_c = torch.randn(hidden_dim, device=device, dtype=torch.bfloat16)
+        counter = CompileCounterWithBackend("inductor")
+        compiled = torch.compile(
+            lambda inp, g_, w_=w_c: rms_norm(
+                inp, w_, gate=g_, gate_type="silu", weight_offset=1.0, norm_before_gate=False
+            ),
+            backend=counter,
+            fullgraph=True,
+            dynamic=True,
+        )
+        with torch.inference_mode():
+            for rows in (2, 5):
+                xc = torch.randn(rows, hidden_dim, device=device, dtype=torch.bfloat16)
+                gc = torch.randn(rows, hidden_dim, device=device, dtype=torch.bfloat16)
+                yc = compiled(xc, gc)
+                yr = rms_norm_reference(
+                    xc, w_c, gate=gc, gate_type="silu", weight_offset=1.0, norm_before_gate=False
+                )
+                torch.testing.assert_close(yc, yr, rtol=1e-2, atol=1e-2)
+        assert counter.frame_count == 1
+
+    w_g = torch.randn(2048, device=device, dtype=torch.bfloat16)
+    with torch.inference_mode():
+        sx = torch.randn(3, 2048, device=device, dtype=torch.bfloat16)
+        sg = torch.randn_like(sx)
+        sr = torch.randn_like(sx)
+        _ = rms_norm(sx, w_g, gate=sg, residual=sr.clone(), norm_before_gate=False)
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            sy = rms_norm(sx, w_g, gate=sg, residual=sr, norm_before_gate=False)
+        nx = torch.randn_like(sx)
+        ng = torch.randn_like(sg)
+        nr = torch.randn_like(sr)
+        nr_ref = nr.clone()
+        sx.copy_(nx)
+        sg.copy_(ng)
+        sr.copy_(nr)
+        graph.replay()
+        torch.cuda.synchronize()
+        ny_ref = rms_norm_reference(nx, w_g, gate=ng, residual=nr_ref, norm_before_gate=False)
+        torch.testing.assert_close(sy, ny_ref, rtol=1e-2, atol=1e-2)
+        torch.testing.assert_close(sr, nr_ref, rtol=0.0, atol=0.0)

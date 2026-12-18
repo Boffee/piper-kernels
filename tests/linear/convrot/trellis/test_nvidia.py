@@ -18,7 +18,7 @@ from torch._dynamo.testing import CompileCounterWithBackend
 from torch.nn import functional as F  # noqa: N812
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.ops import GraphWorkspace, linear, linear_projections, prepare_input
+from piper_kernels.ops import GraphWorkspace, Norm, linear, linear_projections, prepare_input
 from piper_kernels.ops._linear.convrot.trellis import reference as trellis_reference
 from piper_kernels.ops._linear.convrot.trellis._nvidia import tuning as nvidia_tuning
 from piper_kernels.weights import ConvRotTrellisTensor
@@ -1140,16 +1140,16 @@ def test_gpu_sm120_w8a8_gemv_compile_and_cuda_graph() -> None:
         # Capture fused RMSNorm prepare_input -> multi_gemv inside a CUDA Graph (exercises PDL).
         nw_multi = torch.randn(in_f, dtype=torch.bfloat16, device="cuda") * 0.5 + 1.0
         static_xm = x_multi.clone()
-        _ = linear_projections(static_xm, specs, norm_weight=nw_multi)
+        _ = linear_projections(static_xm, specs, norm=Norm.rms(nw_multi))
         torch.cuda.synchronize()
         mg = torch.cuda.CUDAGraph()
         with torch.cuda.graph(mg):
-            cg_outs = linear_projections(static_xm, specs, norm_weight=nw_multi)
+            cg_outs = linear_projections(static_xm, specs, norm=Norm.rms(nw_multi))
         torch.manual_seed(1070 + in_f + sum(ns))
         static_xm.copy_(torch.randn(1, in_f, dtype=torch.bfloat16, device="cuda") * 0.05)
         mg.replay()
         torch.cuda.synchronize()
-        ref_prep = prepare_input(static_xm, ws[0], norm_weight=nw_multi)
+        ref_prep = prepare_input(static_xm, ws[0], norm=Norm.rms(nw_multi))
         for cg_out, w_i, b_i in zip(cg_outs, ws, bs_list, strict=True):
             assert torch.equal(cg_out, linear(ref_prep, w_i, bias=b_i))
 

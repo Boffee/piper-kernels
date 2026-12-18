@@ -607,15 +607,24 @@ def _validate_gdn_out_norm(
     norm_weight_offset: float | None,
     norm_gate: torch.Tensor | None,
     norm_gate_type: str,
+    norm_before_gate: bool = True,
 ) -> tuple[float | None, float | None]:
     has_rms_norm = any(
         arg is not None for arg in (norm_weight, norm_eps, norm_weight_offset, norm_gate)
     )
     if not has_rms_norm:
-        validate_rms_norm(value, None, None, norm_gate_type, None, None)
+        validate_rms_norm(
+            value, None, None, norm_gate_type, None, None, norm_before_gate=norm_before_gate
+        )
         return None, None
     resolved_norm_eps, resolved_offset = validate_rms_norm(
-        value, norm_weight, norm_gate, norm_gate_type, norm_eps, norm_weight_offset
+        value,
+        norm_weight,
+        norm_gate,
+        norm_gate_type,
+        norm_eps,
+        norm_weight_offset,
+        norm_before_gate=norm_before_gate,
     )
     if norm_weight is not None:
         require_strided(norm_weight, name="norm_weight")
@@ -774,6 +783,7 @@ def validate_gated_delta_net(  # noqa: PLR0913, PLR0917 - mirrors custom_op sche
     conv_dilation: int = 1,
     conv_activation: str | None = "silu",
     update_pending: bool = False,
+    norm_before_gate: bool = True,
 ) -> ValidatedGdnArgs:
     """Validate all ``gated_delta_net`` metadata before mutating any state."""
     resolved_scale, resolved_eps = _validate_gdn_scalar_flags(
@@ -792,6 +802,7 @@ def validate_gated_delta_net(  # noqa: PLR0913, PLR0917 - mirrors custom_op sche
         norm_weight_offset,
         norm_gate,
         norm_gate_type,
+        norm_before_gate,
     )
 
     _validate_gdn_pending(

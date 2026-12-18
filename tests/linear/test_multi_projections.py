@@ -10,7 +10,7 @@ from torch._dynamo.testing import CompileCounterWithBackend
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
-from piper_kernels.ops import linear, linear_projections, prepare_input, rms_norm
+from piper_kernels.ops import Norm, linear, linear_projections, prepare_input, rms_norm
 from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor
 
 
@@ -167,7 +167,7 @@ def test_meta_and_faketensor_mixed_norm_out_and_single_dense_contracts() -> None
     wt0 = _make_var_trellis(128, 256, device="meta")
     wt1 = _make_var_trellis(64, 256, device="meta")
     wf = torch.empty((32, 256), dtype=torch.bfloat16, device="meta")
-    outs_meta = linear_projections(x_meta, [wt0, wt1, wf], norm_weight=nw_meta, norm_eps=1e-6)
+    outs_meta = linear_projections(x_meta, [wt0, wt1, wf], norm=Norm.rms(nw_meta, eps=1e-6))
     assert [o.shape for o in outs_meta] == [(2, 3, 128), (2, 3, 64), (2, 3, 32)]
 
     shape_env = ShapeEnv()
@@ -187,7 +187,7 @@ def test_meta_and_faketensor_mixed_norm_out_and_single_dense_contracts() -> None
             logical_dtype=torch.bfloat16,
         )
         o_i_fake, o_d_fake = linear_projections(
-            x_fake, [wi_fake, w0], norm_weight=nw_fake, norm_eps=1e-6
+            x_fake, [wi_fake, w0], norm=Norm.rms(nw_fake, eps=1e-6)
         )
         assert o_i_fake.shape == (sym_m, 128)
         assert o_d_fake.shape == (sym_m, 64)
@@ -261,8 +261,8 @@ def test_gpu_convrot_int8_multi_projection_bit_exact(m: int, dims: tuple[int, ..
     x = torch.randn((m, in_features), dtype=torch.bfloat16, device=device)
     nw = torch.ones((in_features,), dtype=torch.bfloat16, device=device)
 
-    actual = linear_projections(x, ws, norm_weight=nw, norm_eps=1e-6)
-    prepared = prepare_input(x, ws[0], norm_weight=nw, norm_eps=1e-6)
+    actual = linear_projections(x, ws, norm=Norm.rms(nw, eps=1e-6))
+    prepared = prepare_input(x, ws[0], norm=Norm.rms(nw, eps=1e-6))
     expected = tuple(linear(prepared, w) for w in ws)
 
     assert len(actual) == len(dims)
@@ -331,8 +331,8 @@ def test_gpu_trellis_multi_projection_bit_exact(m: int, dims: tuple[int, ...]) -
     x = torch.randn((m, in_features), dtype=torch.bfloat16, device=device)
     nw = torch.ones((in_features,), dtype=torch.bfloat16, device=device)
 
-    actual = linear_projections(x, ws, norm_weight=nw, norm_eps=1e-6)
-    prepared = prepare_input(x, ws[0], norm_weight=nw, norm_eps=1e-6)
+    actual = linear_projections(x, ws, norm=Norm.rms(nw, eps=1e-6))
+    prepared = prepare_input(x, ws[0], norm=Norm.rms(nw, eps=1e-6))
     expected = tuple(linear(prepared, w) for w in ws)
 
     assert len(actual) == len(dims)
@@ -439,12 +439,12 @@ def test_gpu_mixed_formats_views_duplicate_weights_and_autograd() -> None:
     nw = torch.ones((in_features,), dtype=torch.bfloat16, device=device)
 
     x = torch.randn((2, in_features), dtype=torch.bfloat16, device=device)
-    outs = linear_projections(x, [wt0, wi0, wf0, wt1, wi1, wf1], norm_weight=nw, norm_eps=1e-6)
+    outs = linear_projections(x, [wt0, wi0, wf0, wt1, wi1, wf1], norm=Norm.rms(nw, eps=1e-6))
     assert [o.shape for o in outs] == [(2, 256), (2, 192), (2, 32), (2, 128), (2, 64), (2, 32)]
 
     # Mixed quantized + dense formats fuse rms_norm + norm_out + ConvRot into one pass.
     x_norm = torch.empty_like(x)
-    p_t = prepare_input(x, wt0, norm_weight=nw, norm_eps=1e-6, norm_out=x_norm)
+    p_t = prepare_input(x, wt0, norm=Norm.rms(nw, eps=1e-6), norm_out=x_norm)
     torch.testing.assert_close(x_norm, rms_norm(x, nw, eps=1e-6), atol=1e-2, rtol=1e-2)
     assert torch.equal(outs[0], linear(p_t, wt0))
     assert torch.equal(outs[1], linear(p_t, wi0))
@@ -584,13 +584,13 @@ def test_gpu_cuda_graph_capture_and_replay(m: int) -> None:
     nw = torch.ones((in_features,), dtype=torch.bfloat16, device=device)
 
     x_buf = torch.randn((m, in_features), dtype=torch.bfloat16, device=device)
-    _ = linear_projections(x_buf, [wi0, wi1, wt0, wt1, wf0, wf1], norm_weight=nw, norm_eps=1e-6)
+    _ = linear_projections(x_buf, [wi0, wi1, wt0, wt1, wf0, wf1], norm=Norm.rms(nw, eps=1e-6))
     torch.cuda.synchronize()
 
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         oi0, oi1, ot0, ot1, of0, of1 = linear_projections(
-            x_buf, [wi0, wi1, wt0, wt1, wf0, wf1], norm_weight=nw, norm_eps=1e-6
+            x_buf, [wi0, wi1, wt0, wt1, wf0, wf1], norm=Norm.rms(nw, eps=1e-6)
         )
     torch.cuda.synchronize()
 
@@ -600,7 +600,7 @@ def test_gpu_cuda_graph_capture_and_replay(m: int) -> None:
     torch.cuda.synchronize()
 
     x_norm = torch.empty_like(x_new)
-    p_t = prepare_input(x_new, wt0, norm_weight=nw, norm_eps=1e-6, norm_out=x_norm)
+    p_t = prepare_input(x_new, wt0, norm=Norm.rms(nw, eps=1e-6), norm_out=x_norm)
     assert torch.equal(oi0, linear(p_t, wi0))
     assert torch.equal(oi1, linear(p_t, wi1))
     assert torch.equal(ot0, linear(p_t, wt0))
@@ -670,14 +670,13 @@ def test_gpu_mixed_quantized_and_narrow_dense_fused_norm_out_dispatch(
         res = torch.randn_like(x)
         res_ref = res.clone()
         # Warm up kernels before recording launches.
-        _ = linear_projections(x, specs, residual=res.clone(), norm_weight=nw, norm_eps=1e-6)
+        _ = linear_projections(x, specs, residual=res.clone(), norm=Norm.rms(nw, eps=1e-6))
         with capture_triton_launches() as launches:
             outs = linear_projections(
                 x,
                 specs,
                 residual=res,
-                norm_weight=nw,
-                norm_eps=1e-6,
+                norm=Norm.rms(nw, eps=1e-6),
             )
         assert launches.count("convrot_int8_rms_norm_rotate_quantize_rows_kernel") == 1, launches
         assert not any("rms_norm_kernel" in n for n in launches), launches
@@ -686,7 +685,7 @@ def test_gpu_mixed_quantized_and_narrow_dense_fused_norm_out_dispatch(
 
         x_norm = torch.empty_like(x)
         p_ref = prepare_input(
-            x, wq0, residual=res_ref, norm_weight=nw, norm_eps=1e-6, norm_out=x_norm
+            x, wq0, residual=res_ref, norm=Norm.rms(nw, eps=1e-6), norm_out=x_norm
         )
         assert torch.equal(res, res_ref)
         if dense_first:
@@ -708,16 +707,16 @@ def test_gpu_mixed_wide_dense_fuses_norm_out_without_narrow_gemv() -> None:
     w_wide = torch.randn((512, in_features), dtype=torch.bfloat16, device=device) * 0.05
     nw = torch.ones((in_features,), dtype=torch.bfloat16, device=device)
     x1 = torch.randn((1, in_features), dtype=torch.bfloat16, device=device)
-    _ = linear_projections(x1, [wq, w_wide], norm_weight=nw, norm_eps=1e-6)
+    _ = linear_projections(x1, [wq, w_wide], norm=Norm.rms(nw, eps=1e-6))
     with capture_triton_launches() as wide_launches:
-        ow0, ow_d = linear_projections(x1, [wq, w_wide], norm_weight=nw, norm_eps=1e-6)
+        ow0, ow_d = linear_projections(x1, [wq, w_wide], norm=Norm.rms(nw, eps=1e-6))
     assert wide_launches.count("convrot_int8_rms_norm_rotate_quantize_rows_kernel") == 1, (
         wide_launches
     )
     assert not any("rms_norm_kernel" in n for n in wide_launches), wide_launches
     assert "linear_unquantized_multi_gemv_kernel" not in wide_launches, wide_launches
     x_norm1 = torch.empty_like(x1)
-    p1 = prepare_input(x1, wq, norm_weight=nw, norm_eps=1e-6, norm_out=x_norm1)
+    p1 = prepare_input(x1, wq, norm=Norm.rms(nw, eps=1e-6), norm_out=x_norm1)
     assert torch.equal(ow0, linear(p1, wq))
     torch.testing.assert_close(ow_d, F.linear(x_norm1, w_wide), atol=2e-2, rtol=2e-2)
 
@@ -726,9 +725,9 @@ def test_gpu_mixed_wide_dense_fuses_norm_out_without_narrow_gemv() -> None:
     nw_8k = torch.ones((wide_k,), dtype=torch.bfloat16, device=device)
     wq_8k = _make_convrot_int8(64, wide_k, seed=79)
     wd_8k = torch.randn((64, wide_k), dtype=torch.bfloat16, device=device) * 0.05
-    _ = linear_projections(x_8k, [wq_8k, wd_8k], norm_weight=nw_8k, norm_eps=1e-6)
+    _ = linear_projections(x_8k, [wq_8k, wd_8k], norm=Norm.rms(nw_8k, eps=1e-6))
     with capture_triton_launches() as launches_8k:
-        linear_projections(x_8k, [wq_8k, wd_8k], norm_weight=nw_8k, norm_eps=1e-6)
+        linear_projections(x_8k, [wq_8k, wd_8k], norm=Norm.rms(nw_8k, eps=1e-6))
     assert launches_8k.count("convrot_int8_rms_norm_rotate_quantize_rows_kernel") == 1, launches_8k
     assert not any("rms_norm_kernel" in n for n in launches_8k), launches_8k
     assert "linear_unquantized_multi_gemv_kernel" not in launches_8k, launches_8k
@@ -748,7 +747,7 @@ def test_gpu_mixed_norm_out_narrow_dense_torch_compile_fullgraph_dynamic() -> No
     counter = CompileCounterWithBackend("inductor")
 
     def fn(x: torch.Tensor, res: torch.Tensor) -> tuple[torch.Tensor, ...]:
-        return linear_projections(x, [wt0, wt1, w_ab], residual=res, norm_weight=nw, norm_eps=1e-6)
+        return linear_projections(x, [wt0, wt1, w_ab], residual=res, norm=Norm.rms(nw, eps=1e-6))
 
     compiled = torch.compile(fn, backend=counter, fullgraph=True, dynamic=True)
     with torch.inference_mode():
@@ -769,7 +768,7 @@ def test_gpu_mixed_norm_out_narrow_dense_torch_compile_fullgraph_dynamic() -> No
                 assert "linear_unquantized_multi_gemv_kernel" not in launches, (m, launches)
             x_norm = torch.empty_like(x)
             p_e = prepare_input(
-                x, wt0, residual=res_e, norm_weight=nw, norm_eps=1e-6, norm_out=x_norm
+                x, wt0, residual=res_e, norm=Norm.rms(nw, eps=1e-6), norm_out=x_norm
             )
             assert torch.equal(res_c, res_e)
             assert torch.equal(o0, linear(p_e, wt0))

@@ -26,6 +26,7 @@ from torch.nn import functional as F  # noqa: N812
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.ops import (
     Activation,
+    Norm,
     NormGateType,
     PreparedActivation,
     linear,
@@ -191,7 +192,7 @@ def test_linear_prepared_cpu_rejects_quantized_and_fused_norm_without_mutation()
     h1_orig = h1.clone()
     h1_ver = h1._version
     with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
-        prepare_input(x, w_int8, residual=h1, norm_weight=nw, norm_weight_offset=1.0)
+        prepare_input(x, w_int8, residual=h1, norm=Norm.rms(nw, weight_offset=1.0))
     assert torch.equal(h1, h1_orig)
     assert h1._version == h1_ver
 
@@ -200,7 +201,10 @@ def test_linear_prepared_cpu_rejects_quantized_and_fused_norm_without_mutation()
     h2_ver = h2._version
     with pytest.raises(ValueError, match="require a supported CUDA or ROCm GPU"):
         linear_projections(
-            x, [w_dense, w_int8, w_trellis], residual=h2, norm_weight=nw, norm_weight_offset=1.0
+            x,
+            [w_dense, w_int8, w_trellis],
+            residual=h2,
+            norm=Norm.rms(nw, weight_offset=1.0),
         )
     assert torch.equal(h2, h2_orig)
     assert h2._version == h2_ver
@@ -217,7 +221,7 @@ def test_linear_prepared_cpu_rejects_quantized_and_fused_norm_without_mutation()
     h4_orig = h4.clone()
     h4_ver = h4._version
     with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
-        prepare_input(x, w_dense, residual=h4, norm_weight=nw)
+        prepare_input(x, w_dense, residual=h4, norm=Norm.rms(nw))
     assert torch.equal(h4, h4_orig)
     assert h4._version == h4_ver
 
@@ -598,7 +602,9 @@ def test_linear_prepared_incompatibility_errors_cpu() -> None:
     with pytest.raises(TypeError, match="PreparedActivation"):
         linear(w_int8_64, w_dense)
     with pytest.raises(ValueError, match="Cannot combine PreparedActivation"):
-        linear_projections(prep_dense, [w_dense], norm_weight=torch.ones(k, dtype=torch.bfloat16))
+        linear_projections(
+            prep_dense, [w_dense], norm=Norm.rms(torch.ones(k, dtype=torch.bfloat16))
+        )
     with pytest.raises(ValueError, match="incompatible"):
         linear(prep_int8_64, w_dense)
     with pytest.raises(ValueError, match="incompatible"):
@@ -1581,15 +1587,22 @@ def test_prepare_input_fused_norm_and_residual_contracts(
         for weight in (w_dense, w_i8_dyn, w_i8_static, w_trellis):
             res = torch.randn_like(x) if with_residual else None
             res_init = None if res is None else res.clone()
+            norm_spec = (
+                Norm.rms(
+                    nw,
+                    eps=norm_eps,
+                    weight_offset=norm_offset,
+                    gate=ng,
+                    gate_type=gate_type,
+                )
+                if has_rms_norm
+                else None
+            )
             prep = prepare_input(
                 x,
                 weight,
                 residual=res,
-                norm_weight=nw,
-                norm_eps=norm_eps,
-                norm_weight_offset=norm_offset,
-                norm_gate=ng,
-                norm_gate_type=gate_type,
+                norm=norm_spec,
             )
             use_fp32_ref = device == "cuda" and prep.format == "convrot_int8"
             ref_in, ref_res = _reference_norm_and_residual(
@@ -1647,18 +1660,13 @@ def test_prepare_input_fused_norm_wide_and_launch_counts_gpu(width: int) -> None
             x,
             w_dyn,
             residual=h_warm.clone(),
-            norm_weight=nw,
-            norm_weight_offset=1.0,
-            norm_gate=ng,
+            norm=Norm.rms(nw, weight_offset=1.0, gate=ng),
         )
         _ = prepare_input(
             x,
             w_static,
             residual=h_warm.clone(),
-            norm_weight=nw,
-            norm_weight_offset=1.0,
-            norm_gate=ng,
-            norm_gate_type="sigmoid",
+            norm=Norm.rms(nw, weight_offset=1.0, gate=ng, gate_type="sigmoid"),
         )
 
         for w_case, gtype in ((w_dyn, "silu"), (w_static, "sigmoid")):
@@ -1669,10 +1677,12 @@ def test_prepare_input_fused_norm_wide_and_launch_counts_gpu(width: int) -> None
                     x_,
                     w_,
                     residual=h_,
-                    norm_weight=nw_,
-                    norm_weight_offset=1.0,
-                    norm_gate=ng_,
-                    norm_gate_type=gt_,  # type: ignore[arg-type]
+                    norm=Norm.rms(
+                        nw_,
+                        weight_offset=1.0,
+                        gate=ng_,
+                        gate_type=gt_,  # type: ignore[arg-type]
+                    ),
                 )
             )
             assert len(launches) == 1
@@ -1703,7 +1713,7 @@ def test_prepare_input_fused_norm_wide_and_launch_counts_gpu(width: int) -> None
         alias_init = alias.clone()
         p_alias, alias_launches = _record_triton_launches(
             lambda: prepare_input(
-                alias, w_dyn, residual=alias, norm_weight=nw, norm_weight_offset=1.0
+                alias, w_dyn, residual=alias, norm=Norm.rms(nw, weight_offset=1.0)
             )
         )
         assert len(alias_launches) == 1
@@ -1740,9 +1750,9 @@ def test_prepare_input_fused_norm_1d_and_strided_views_gpu() -> None:
         x_1d = torch.randn(256, device=device, dtype=torch.bfloat16)
         h_1d = torch.randn_like(x_1d)
         h_1d_init = h_1d.clone()
-        _ = prepare_input(x_1d, w256, residual=h_1d.clone(), norm_weight=nw256)
+        _ = prepare_input(x_1d, w256, residual=h_1d.clone(), norm=Norm.rms(nw256))
         p_1d, l_1d = _record_triton_launches(
-            lambda: prepare_input(x_1d, w256, residual=h_1d, norm_weight=nw256)
+            lambda: prepare_input(x_1d, w256, residual=h_1d, norm=Norm.rms(nw256))
         )
         assert len(l_1d) == 1
         assert p_1d.data.shape == (256,)
@@ -1775,7 +1785,7 @@ def test_prepare_input_fused_norm_1d_and_strided_views_gpu() -> None:
         h_view = buf_h[..., :256]
         h_view_init = h_view.clone()
         p_view, l_view = _record_triton_launches(
-            lambda: prepare_input(x_view, w256, residual=h_view, norm_weight=nw256)
+            lambda: prepare_input(x_view, w256, residual=h_view, norm=Norm.rms(nw256))
         )
         assert len(l_view) == 1
         ref_view_fp32, h_view_ref = _reference_norm_and_residual(
@@ -1803,7 +1813,7 @@ def test_prepare_input_fused_norm_1d_and_strided_views_gpu() -> None:
         x_nc = torch.randn(2, 2, 256, device=device, dtype=torch.bfloat16)
         h_nc = buf_nc[:, :2, :]
         h_nc_ref = h_nc.clone()
-        p_nc = prepare_input(x_nc, w256, residual=h_nc, norm_weight=nw256)
+        p_nc = prepare_input(x_nc, w256, residual=h_nc, norm=Norm.rms(nw256))
         normed_nc = rms_norm(x_nc, nw256, residual=h_nc_ref)
         torch.testing.assert_close(h_nc, h_nc_ref, rtol=0.0, atol=0.0)
         torch.testing.assert_close(
@@ -1847,8 +1857,7 @@ def test_linear_projections_fused_norm_and_residual() -> None:
             x,
             [w_q, (w_k, b_k), w_v],
             residual=h_hom.clone(),
-            norm_weight=nw,
-            norm_weight_offset=1.0,
+            norm=Norm.rms(nw, weight_offset=1.0),
         )
         if device == "cuda":
             outs_hom, launches = _record_triton_launches(
@@ -1856,8 +1865,7 @@ def test_linear_projections_fused_norm_and_residual() -> None:
                     x,
                     [w_q, (w_k, b_k), w_v],
                     residual=h_hom,
-                    norm_weight=nw,
-                    norm_weight_offset=1.0,
+                    norm=Norm.rms(nw, weight_offset=1.0),
                 )
             )
             prep_launches = [n for n in launches if _is_int8_prep_kernel(n)]
@@ -1886,7 +1894,7 @@ def test_linear_projections_fused_norm_and_residual() -> None:
             )
         else:
             outs_hom = linear_projections(
-                x, [w_q, (w_k, b_k), w_v], residual=h_hom, norm_weight=nw, norm_weight_offset=1.0
+                x, [w_q, (w_k, b_k), w_v], residual=h_hom, norm=Norm.rms(nw, weight_offset=1.0)
             )
             h_hom_ref = h_hom_init.clone()
             normed_hom = rms_norm(x, nw, weight_offset=1.0, residual=h_hom_ref)
@@ -1902,8 +1910,7 @@ def test_linear_projections_fused_norm_and_residual() -> None:
             x,
             [w_dense, w_q, w_static],
             residual=h_het,
-            norm_weight=nw,
-            norm_weight_offset=1.0,
+            norm=Norm.rms(nw, weight_offset=1.0),
         )
         normed_het = rms_norm(x, nw, weight_offset=1.0, residual=h_het_ref)
         torch.testing.assert_close(h_het, h_het_ref, rtol=0.0, atol=0.0)
@@ -1915,8 +1922,7 @@ def test_linear_projections_fused_norm_and_residual() -> None:
         h_empty = torch.randn_like(x)
         h_empty_expected = (h_empty.float() + x.float()).to(h_empty.dtype)
         assert (
-            linear_projections(x, (), residual=h_empty, norm_weight=nw, norm_weight_offset=1.0)
-            == ()
+            linear_projections(x, (), residual=h_empty, norm=Norm.rms(nw, weight_offset=1.0)) == ()
         )
         torch.testing.assert_close(h_empty, h_empty_expected, rtol=0.0, atol=0.0)
 
@@ -1948,8 +1954,7 @@ def _assert_fused_moe_block_cudagraph(
             static_delta,
             moe_gu,
             residual=static_h,
-            norm_weight=nw,
-            norm_weight_offset=1.0,
+            norm=Norm.rms(nw, weight_offset=1.0),
         )
         ffn(p_g, w_shared_gu, w_shared_down, out=static_out)
         moe_ffn(
@@ -1968,7 +1973,7 @@ def _assert_fused_moe_block_cudagraph(
     graph.replay()
     torch.cuda.synchronize()
     h_exp = new_h.clone()
-    p_exp = prepare_input(new_delta, moe_gu, residual=h_exp, norm_weight=nw, norm_weight_offset=1.0)
+    p_exp = prepare_input(new_delta, moe_gu, residual=h_exp, norm=Norm.rms(nw, weight_offset=1.0))
     out_exp = ffn(p_exp, w_shared_gu, w_shared_down)
     out_exp = moe_ffn(
         p_exp,
@@ -2008,8 +2013,7 @@ def test_prepare_input_fused_norm_shared_moe_block_gpu(moe_kind: str) -> None:
             delta,
             moe_gu,
             residual=torch.randn_like(delta),
-            norm_weight=nw,
-            norm_weight_offset=1.0,
+            norm=Norm.rms(nw, weight_offset=1.0),
         )
         _ = linear(p_warm, w_router)
         _ = ffn(p_warm, w_shared_gu, w_shared_down)
@@ -2018,7 +2022,7 @@ def test_prepare_input_fused_norm_shared_moe_block_gpu(moe_kind: str) -> None:
         h = torch.randn_like(delta)
         h_init = h.clone()
         p_fused, launches = _record_triton_launches(
-            lambda: prepare_input(delta, moe_gu, residual=h, norm_weight=nw, norm_weight_offset=1.0)
+            lambda: prepare_input(delta, moe_gu, residual=h, norm=Norm.rms(nw, weight_offset=1.0))
         )
         assert len(launches) == 1
         assert "convrot_int8_rms_norm_rotate_quantize_rows_kernel" in launches[0]
@@ -2082,33 +2086,33 @@ def test_prepare_input_fused_norm_validation_and_autograd() -> None:
     w_i8 = ConvRotInt8Tensor.from_hp(w_dense, group_size=64)
 
     with pytest.raises(ValueError, match="Cannot combine"):
-        prepare_input(x, w_dense, activation=Activation.gelu_tanh(), norm_weight=nw)
+        prepare_input(x, w_dense, activation=Activation.gelu_tanh(), norm=Norm.rms(nw))
     with pytest.raises(ValueError, match="Cannot combine"):
         prepare_input(x, w_dense, activation=Activation.swiglu(up_first=True), residual=h)
-    with pytest.raises(ValueError, match="norm_gate_type"):
-        prepare_input(x, w_dense, norm_gate_type="relu")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="gate_type"):
+        Norm.rms(gate_type="relu")  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="Cannot combine"):
         linear_projections(x, [w_dense], activation=Activation.gelu_tanh(), residual=h)
 
     with pytest.raises(TypeError, match=r"unquantized torch\.Tensor"):
         prepare_input(x, w_dense, residual=w_i8)
     with pytest.raises(TypeError, match=r"unquantized torch\.Tensor"):
-        prepare_input(x, w_dense, norm_weight=w_i8)
+        prepare_input(x, w_dense, norm=Norm.rms(w_i8))
     with pytest.raises(TypeError, match=r"unquantized torch\.Tensor"):
-        prepare_input(x, w_dense, norm_gate=w_i8)
+        prepare_input(x, w_dense, norm=Norm.rms(gate=w_i8))
 
     with pytest.raises(ValueError, match="broadcast or negative strides"):
-        prepare_input(x, w_dense, residual=h[:1].expand(4, k), norm_weight=nw)
+        prepare_input(x, w_dense, residual=h[:1].expand(4, k), norm=Norm.rms(nw))
     with pytest.raises(ValueError, match="broadcast or negative strides"):
-        linear_projections(x, [w_dense], residual=h[:1].expand(4, k), norm_weight=nw)
+        linear_projections(x, [w_dense], residual=h[:1].expand(4, k), norm=Norm.rms(nw))
 
     # Autograd rejected on quantized weights and residual without mutating residual.
     with pytest.raises(RuntimeError, match="autograd"):
-        prepare_input(x, w_i8, norm_weight=nw.clone().requires_grad_(True))
+        prepare_input(x, w_i8, norm=Norm.rms(nw.clone().requires_grad_(True)))
     with pytest.raises(RuntimeError, match="autograd"):
-        prepare_input(x.clone().requires_grad_(True), w_dense, residual=h, norm_weight=nw)
+        prepare_input(x.clone().requires_grad_(True), w_dense, residual=h, norm=Norm.rms(nw))
     with pytest.raises(RuntimeError, match="autograd"):
-        linear_projections(x, [w_dense], residual=h, norm_weight=nw.clone().requires_grad_(True))
+        linear_projections(x, [w_dense], residual=h, norm=Norm.rms(nw.clone().requires_grad_(True)))
     torch.testing.assert_close(h, h_orig, rtol=0.0, atol=0.0)
 
 
@@ -2130,7 +2134,7 @@ def test_prepare_input_fused_norm_interleaved_and_dense_autograd_gpu() -> None:
         inter_x,
         torch.randn(4, 2, device=device, dtype=torch.bfloat16),
         residual=inter_res,
-        norm_weight=inter_nw,
+        norm=Norm.rms(inter_nw),
     )
     exp_inter = rms_norm_reference(inter_x, inter_nw, residual=inter_res_ref)
     torch.testing.assert_close(inter_res, inter_res_ref, rtol=0.0, atol=0.0)
@@ -2140,7 +2144,7 @@ def test_prepare_input_fused_norm_interleaved_and_dense_autograd_gpu() -> None:
     x_grad = torch.randn(3, k, device=device, dtype=torch.float32, requires_grad=True)
     nw_grad = torch.randn(k, device=device, dtype=torch.float32, requires_grad=True)
     w_fp32 = torch.randn(16, k, device=device, dtype=torch.float32, requires_grad=True)
-    p_grad = prepare_input(x_grad, w_fp32, norm_weight=nw_grad, norm_weight_offset=1.0)
+    p_grad = prepare_input(x_grad, w_fp32, norm=Norm.rms(nw_grad, weight_offset=1.0))
     linear(p_grad, w_fp32).sum().backward()
     assert x_grad.grad is not None
     assert nw_grad.grad is not None
@@ -2160,9 +2164,9 @@ def test_prepare_input_fused_norm_meta_empty_and_autocast() -> None:
     h_fp32_orig = h_fp32.clone()
     with torch.autocast("cpu", dtype=torch.bfloat16):
         with pytest.raises(ValueError, match="autocast"):
-            prepare_input(x_fp32, w_dense, residual=h_fp32, norm_weight=nw)
+            prepare_input(x_fp32, w_dense, residual=h_fp32, norm=Norm.rms(nw))
         with pytest.raises(ValueError, match="autocast"):
-            linear_projections(x_fp32, [w_dense], residual=h_fp32, norm_weight=nw)
+            linear_projections(x_fp32, [w_dense], residual=h_fp32, norm=Norm.rms(nw))
     torch.testing.assert_close(h_fp32, h_fp32_orig, rtol=0.0, atol=0.0)
 
     meta_x = torch.empty(2, 3, k, device="meta", dtype=torch.bfloat16)
@@ -2174,7 +2178,7 @@ def test_prepare_input_fused_norm_meta_empty_and_autocast() -> None:
         group_size=64,
         logical_dtype=torch.bfloat16,
     )
-    p_meta = prepare_input(meta_x, meta_w, residual=meta_h, norm_weight=meta_nw)
+    p_meta = prepare_input(meta_x, meta_w, residual=meta_h, norm=Norm.rms(meta_nw))
     assert p_meta.data.device.type == "meta"
     assert p_meta.data.shape == (2, 3, k)
     assert p_meta.scale is not None
@@ -2184,7 +2188,7 @@ def test_prepare_input_fused_norm_meta_empty_and_autocast() -> None:
         torch.empty(0, k, device="meta", dtype=torch.bfloat16),
         meta_w,
         residual=torch.empty(0, k, device="meta", dtype=torch.bfloat16),
-        norm_weight=meta_nw,
+        norm=Norm.rms(meta_nw),
     )
     assert p_meta_empty.data.shape == (0, k)
     assert p_meta_empty.scale is not None
@@ -2200,13 +2204,13 @@ def test_prepare_input_fused_norm_meta_empty_and_autocast() -> None:
             group_size=64,
             logical_dtype=torch.bfloat16,
         )
-        p_fake = prepare_input(fx, fw, residual=fh, norm_weight=fnw)
+        p_fake = prepare_input(fx, fw, residual=fh, norm=Norm.rms(fnw))
         assert p_fake.data.shape == (2, 3, k)
 
     empty_x = torch.empty(0, k, dtype=torch.bfloat16)
     empty_h = torch.empty(0, k, dtype=torch.bfloat16)
     with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
-        prepare_input(empty_x, w_i8, residual=empty_h, norm_weight=nw)
+        prepare_input(empty_x, w_i8, residual=empty_h, norm=Norm.rms(nw))
 
 
 @_int8_gpu
@@ -2221,7 +2225,7 @@ def test_prepare_input_fused_norm_compile_fullgraph_dynamic_gpu(width: int) -> N
     nw = torch.randn(width, device=device, dtype=torch.bfloat16)
 
     def run_with_res(inp: torch.Tensor, res: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        p = prepare_input(inp, w_i8, residual=res, norm_weight=nw, norm_weight_offset=1.0)
+        p = prepare_input(inp, w_i8, residual=res, norm=Norm.rms(nw, weight_offset=1.0))
         assert p.scale is not None
         return p.data, p.scale
 
@@ -2234,7 +2238,7 @@ def test_prepare_input_fused_norm_compile_fullgraph_dynamic_gpu(width: int) -> N
             h = torch.randn(shape, device=device, dtype=torch.bfloat16)
             h_ref = h.clone()
             q, s = compiled(x, h)
-            p_ref = prepare_input(x, w_i8, residual=h_ref, norm_weight=nw, norm_weight_offset=1.0)
+            p_ref = prepare_input(x, w_i8, residual=h_ref, norm=Norm.rms(nw, weight_offset=1.0))
             assert p_ref.scale is not None
             torch.testing.assert_close(x, x_orig, rtol=0.0, atol=0.0)
             torch.testing.assert_close(h, h_ref, rtol=0.0, atol=0.0)
@@ -2258,14 +2262,14 @@ def test_linear_projections_fused_norm_compile_and_noncurrent_device_gpu() -> No
     counter_proj = CompileCounterWithBackend("inductor")
     compiled_proj = torch.compile(
         lambda inp, res: linear_projections(
-            inp, [w1, w2], residual=res, norm_weight=nw0, norm_weight_offset=1.0
+            inp, [w1, w2], residual=res, norm=Norm.rms(nw0, weight_offset=1.0)
         ),
         backend=counter_proj,
         fullgraph=True,
         dynamic=True,
     )
     compiled_ro = torch.compile(
-        lambda inp: prepare_input(inp, w1, norm_weight=nw0, norm_weight_offset=1.0).data,
+        lambda inp: prepare_input(inp, w1, norm=Norm.rms(nw0, weight_offset=1.0)).data,
         fullgraph=True,
         dynamic=True,
     )
@@ -2277,7 +2281,7 @@ def test_linear_projections_fused_norm_compile_and_noncurrent_device_gpu() -> No
             h_ref = h.clone()
             o1, o2 = compiled_proj(x, h)
             r1, r2 = linear_projections(
-                x, [w1, w2], residual=h_ref, norm_weight=nw0, norm_weight_offset=1.0
+                x, [w1, w2], residual=h_ref, norm=Norm.rms(nw0, weight_offset=1.0)
             )
             torch.testing.assert_close(h, h_ref, rtol=0.0, atol=0.0)
             torch.testing.assert_close(o1, r1, rtol=1e-2, atol=1e-2)
@@ -2286,7 +2290,7 @@ def test_linear_projections_fused_norm_compile_and_noncurrent_device_gpu() -> No
             q_ro = compiled_ro(x)
             torch.testing.assert_close(x, x_orig, rtol=0.0, atol=0.0)
             torch.testing.assert_close(
-                q_ro, prepare_input(x, w1, norm_weight=nw0, norm_weight_offset=1.0).data
+                q_ro, prepare_input(x, w1, norm=Norm.rms(nw0, weight_offset=1.0)).data
             )
     assert counter_proj.frame_count == 1
 
@@ -2301,7 +2305,7 @@ def test_linear_projections_fused_norm_compile_and_noncurrent_device_gpu() -> No
             h1_ref = h1.clone()
             nw1 = torch.randn(256, device=dev1, dtype=torch.bfloat16)
             with torch.inference_mode():
-                p1 = prepare_input(x1, w1_dev, residual=h1, norm_weight=nw1)
+                p1 = prepare_input(x1, w1_dev, residual=h1, norm=Norm.rms(nw1))
             assert torch.cuda.current_device() == 0
             assert p1.data.device == dev1
             expected_h1 = (h1_ref.float() + x1.float()).to(h1_ref.dtype)
@@ -2330,17 +2334,13 @@ def test_prepare_input_norm_out_single_gpu_matches_unfused(hidden_dim: int) -> N
             x,
             w_int8,
             residual=res_base,
-            norm_weight=nw,
-            norm_eps=1e-5,
-            norm_weight_offset=1.0,
+            norm=Norm.rms(nw, eps=1e-5, weight_offset=1.0),
         )
         fused_prep = prepare_input(
             x,
             w_int8,
             residual=res_fused,
-            norm_weight=nw,
-            norm_eps=1e-5,
-            norm_weight_offset=1.0,
+            norm=Norm.rms(nw, eps=1e-5, weight_offset=1.0),
             norm_out=norm_out,
         )
 
@@ -2364,9 +2364,7 @@ def test_prepare_input_norm_out_single_gpu_matches_unfused(hidden_dim: int) -> N
             inp,
             w_int8,
             residual=res,
-            norm_weight=nw,
-            norm_eps=1e-5,
-            norm_weight_offset=1.0,
+            norm=Norm.rms(nw, eps=1e-5, weight_offset=1.0),
             norm_out=n_out,
         )
         assert p.scale is not None
@@ -2385,9 +2383,7 @@ def test_prepare_input_norm_out_single_gpu_matches_unfused(hidden_dim: int) -> N
                 xi,
                 w_int8,
                 residual=ri_e,
-                norm_weight=nw,
-                norm_eps=1e-5,
-                norm_weight_offset=1.0,
+                norm=Norm.rms(nw, eps=1e-5, weight_offset=1.0),
                 norm_out=no_e,
             )
             assert pe.scale is not None
@@ -2419,9 +2415,7 @@ def test_prepare_input_norm_out_strided_compile_matches_eager(hidden_dim: int) -
             inp,
             w_int8,
             residual=res,
-            norm_weight=nw,
-            norm_eps=1e-5,
-            norm_weight_offset=1.0,
+            norm=Norm.rms(nw, eps=1e-5, weight_offset=1.0),
             norm_out=n_out,
         )
         assert p.scale is not None
@@ -2448,9 +2442,7 @@ def test_prepare_input_norm_out_strided_compile_matches_eager(hidden_dim: int) -
                 xi,
                 w_int8,
                 residual=ri_e,
-                norm_weight=nw,
-                norm_eps=1e-5,
-                norm_weight_offset=1.0,
+                norm=Norm.rms(nw, eps=1e-5, weight_offset=1.0),
                 norm_out=no_e,
             )
             assert pe.scale is not None
@@ -2552,8 +2544,7 @@ def test_prepare_input_grouped_int8_gpu(
             x_in,
             w_q,
             residual=res_test,
-            norm_weight=nw,
-            norm_weight_offset=1.0,
+            norm=Norm.rms(nw, weight_offset=1.0),
             norm_out=norm_out,
         )
         out = linear(prep, w_q)
@@ -2601,8 +2592,7 @@ def test_prepare_input_grouped_single_launch_gpu(k_mult: int, flat_input: bool) 
             x,
             w_q,
             residual=res.clone(),
-            norm_weight=nw,
-            norm_weight_offset=1.0,
+            norm=Norm.rms(nw, weight_offset=1.0),
             norm_out=norm_out,
         )
         _, launches = _record_triton_launches(
@@ -2610,8 +2600,7 @@ def test_prepare_input_grouped_single_launch_gpu(k_mult: int, flat_input: bool) 
                 x,
                 w_q,
                 residual=res,
-                norm_weight=nw,
-                norm_weight_offset=1.0,
+                norm=Norm.rms(nw, weight_offset=1.0),
                 norm_out=norm_out,
             )
         )
@@ -2642,8 +2631,7 @@ def test_prepare_input_and_linear_projections_grouped_trellis_moe_dense_gpu() ->
             x_in,
             (w_trellis, w_int8),
             residual=res_q,
-            norm_weight=nw,
-            norm_weight_offset=1.0,
+            norm=Norm.rms(nw, weight_offset=1.0),
         )
         assert y_t.shape == (2, 64)
         assert y_i.shape == (2, 64)
@@ -2654,8 +2642,7 @@ def test_prepare_input_and_linear_projections_grouped_trellis_moe_dense_gpu() ->
             x_in,
             (w_dense, w_int8),
             residual=res_m,
-            norm_weight=nw,
-            norm_weight_offset=1.0,
+            norm=Norm.rms(nw, weight_offset=1.0),
         )
         res_ref = res_init.clone()
         norm_bf16 = rms_norm(x_in, nw, weight_offset=1.0, residual=res_ref).flatten(-2)
@@ -2670,8 +2657,7 @@ def test_prepare_input_and_linear_projections_grouped_trellis_moe_dense_gpu() ->
             x_in,
             [],
             residual=res_empty,
-            norm_weight=nw,
-            norm_weight_offset=1.0,
+            norm=Norm.rms(nw, weight_offset=1.0),
         )
         assert empty_out == ()
         torch.testing.assert_close(res_empty, res_q, rtol=1e-2, atol=1e-2)
@@ -2685,8 +2671,7 @@ def test_prepare_input_and_linear_projections_grouped_trellis_moe_dense_gpu() ->
             x_in,
             moe_gu,
             residual=res_moe,
-            norm_weight=nw,
-            norm_weight_offset=1.0,
+            norm=Norm.rms(nw, weight_offset=1.0),
         )
         assert p_moe.data.shape == (2, k)
         assert p_moe.leading_shape == (2,)
@@ -2696,7 +2681,7 @@ def test_prepare_input_and_linear_projections_grouped_trellis_moe_dense_gpu() ->
     xg = torch.randn(2, 2, 64, device=device, dtype=torch.float32, requires_grad=True)
     nwg = torch.randn(2, 64, device=device, dtype=torch.float32, requires_grad=True)
     wg = torch.randn(16, 128, device=device, dtype=torch.float32, requires_grad=True)
-    pg = prepare_input(xg, wg, norm_weight=nwg, norm_weight_offset=1.0)
+    pg = prepare_input(xg, wg, norm=Norm.rms(nwg, weight_offset=1.0))
     linear(pg, wg).sum().backward()
     assert xg.grad is not None
     assert nwg.grad is not None
@@ -2721,8 +2706,7 @@ def test_prepare_input_grouped_compile_and_cudagraph_gpu(group_dim: int) -> None
             inp,
             w_q,
             residual=res,
-            norm_weight=nw,
-            norm_weight_offset=1.0,
+            norm=Norm.rms(nw, weight_offset=1.0),
             norm_out=n_out,
         )
         assert p.scale is not None
@@ -2789,8 +2773,10 @@ def test_prepare_input_grouped_validation_meta_and_fake() -> None:
         torch.empty(2, g, h, device="meta", dtype=torch.bfloat16),
         w_meta,
         residual=torch.empty(2, g, h, device="meta", dtype=torch.bfloat16),
-        norm_weight=torch.empty(g, h, device="meta", dtype=torch.bfloat16),
-        norm_weight_offset=1.0,
+        norm=Norm.rms(
+            torch.empty(g, h, device="meta", dtype=torch.bfloat16),
+            weight_offset=1.0,
+        ),
     )
     assert p_meta.data.device.type == "meta"
     assert p_meta.data.shape == (2, k)
@@ -2808,7 +2794,7 @@ def test_prepare_input_grouped_validation_meta_and_fake() -> None:
             torch.empty(2, g, h, device="cuda", dtype=torch.bfloat16),
             fw,
             residual=torch.empty(2, g, h, device="cuda", dtype=torch.bfloat16),
-            norm_weight=torch.empty(g, h, device="cuda", dtype=torch.bfloat16),
+            norm=Norm.rms(torch.empty(g, h, device="cuda", dtype=torch.bfloat16)),
         )
         assert p_fake.data.shape == (2, k)
 
@@ -2818,16 +2804,16 @@ def test_prepare_input_grouped_validation_meta_and_fake() -> None:
             x,
             torch.randn(32, 128, dtype=torch.bfloat16),
             residual=res,
-            norm_weight=nw,
+            norm=Norm.rms(nw),
         )
     with pytest.raises(ValueError, match="disjoint from residual"):
-        prepare_input(x, w_dense, residual=res, norm_weight=nw, norm_out=res)
+        prepare_input(x, w_dense, residual=res, norm=Norm.rms(nw), norm_out=res)
     with pytest.raises(RuntimeError, match="autograd"):
         prepare_input(
             x,
             w_dense,
             residual=res,
-            norm_weight=nw.clone().requires_grad_(True),
+            norm=Norm.rms(nw.clone().requires_grad_(True)),
         )
     torch.testing.assert_close(res, res_orig, rtol=0.0, atol=0.0)
 
@@ -2934,11 +2920,13 @@ def test_prepare_input_grouped_sub_group_size_fused_gpu(
                 x_in,
                 w_q,
                 residual=res_in,
-                norm_weight=nw,
-                norm_eps=1e-6,
-                norm_weight_offset=0.25,
-                norm_gate=g_in,
-                norm_gate_type=gate_type,  # type: ignore[arg-type]
+                norm=Norm.rms(
+                    nw,
+                    eps=1e-6,
+                    weight_offset=0.25,
+                    gate=g_in,
+                    gate_type=gate_type,  # type: ignore[arg-type]
+                ),
                 norm_out=norm_out,
             )
         )
@@ -2964,7 +2952,7 @@ def test_prepare_input_grouped_sub_group_size_compile_and_cudagraph_gpu() -> Non
     nw_bcast = torch.randn(1, 128, device=device, dtype=torch.bfloat16).expand(32, 128)
 
     def _prep(inp: torch.Tensor, gate: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        p = prepare_input(inp, w_32, norm_weight=nw_bcast, norm_eps=1e-6, norm_gate=gate)
+        p = prepare_input(inp, w_32, norm=Norm.rms(nw_bcast, eps=1e-6, gate=gate))
         assert p.scale is not None
         return p.data, p.scale
 
@@ -3022,12 +3010,12 @@ def test_linear_projections_grouped_sub_group_size_trellis_two_launches_gpu() ->
         ref_out = linear_projections(ref_norm, [w_trellis])[0]
 
         # Warm up compilation before profiling exact CUDA kernel launches.
-        _ = linear_projections(y, [w_trellis], norm_weight=nw, norm_eps=1e-6, norm_gate=gate)[0]
+        _ = linear_projections(y, [w_trellis], norm=Norm.rms(nw, eps=1e-6, gate=gate))[0]
         torch.cuda.synchronize()
         with profile(activities=[ProfilerActivity.CUDA]) as prof:
-            fused_out = linear_projections(
-                y, [w_trellis], norm_weight=nw, norm_eps=1e-6, norm_gate=gate
-            )[0]
+            fused_out = linear_projections(y, [w_trellis], norm=Norm.rms(nw, eps=1e-6, gate=gate))[
+                0
+            ]
             torch.cuda.synchronize()
 
         cuda_kernels = [e.name for e in prof.events() if e.device_type.name == "CUDA"]
@@ -3076,7 +3064,7 @@ def test_rdna4_wave32_prepare_input_parity_and_cliff_dodge_gpu() -> None:
         gx = torch.randn(1, 2048, device=device, dtype=torch.bfloat16) * 0.5
         gr_res = torch.randn_like(gx)
         _, fused_launches = _record_triton_launches(
-            lambda: prepare_input(gx, w2k, residual=gr_res.clone(), norm_weight=nw)
+            lambda: prepare_input(gx, w2k, residual=gr_res.clone(), norm=Norm.rms(nw))
         )
         assert fused_launches == ["convrot_int8_rms_norm_rotate_quantize_rows_kernel"], (
             fused_launches
@@ -3084,7 +3072,7 @@ def test_rdna4_wave32_prepare_input_parity_and_cliff_dodge_gpu() -> None:
         torch.cuda.synchronize()
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
-            gp = prepare_input(gx, w2k, residual=gr_res, norm_weight=nw)
+            gp = prepare_input(gx, w2k, residual=gr_res, norm=Norm.rms(nw))
         nx = torch.randn_like(gx)
         nr = torch.randn_like(gr_res)
         nr_ref = nr.clone()
@@ -3092,7 +3080,7 @@ def test_rdna4_wave32_prepare_input_parity_and_cliff_dodge_gpu() -> None:
         gr_res.copy_(nr)
         graph.replay()
         torch.cuda.synchronize()
-        ep = prepare_input(nx, w2k, residual=nr_ref, norm_weight=nw)
+        ep = prepare_input(nx, w2k, residual=nr_ref, norm=Norm.rms(nw))
         assert torch.equal(gr_res, nr_ref)
         assert torch.equal(gp.data, ep.data)
         assert gp.scale is not None
@@ -3141,7 +3129,7 @@ def test_nvidia_warp32_prepare_input_parity_gpu() -> None:
         nwg = torch.randn(32, 128, device=device, dtype=torch.bfloat16)
         gg = torch.randn_like(xg)
         prep_g, launches_g = _record_triton_launches(
-            lambda: prepare_input(xg, w4k, norm_weight=nwg, norm_gate=gg, norm_gate_type="silu")
+            lambda: prepare_input(xg, w4k, norm=Norm.rms(nwg, gate=gg, gate_type="silu"))
         )
         assert launches_g == ["convrot_int8_rms_norm_rotate_quantize_rows_kernel"], launches_g
         xg_f = xg.float()
@@ -3180,7 +3168,7 @@ def test_nvidia_warp32_prepare_input_compile_and_graph_gpu() -> None:
         def compiled_fused(
             inp: torch.Tensor, res: torch.Tensor, weight: torch.Tensor
         ) -> tuple[torch.Tensor, torch.Tensor]:
-            out = prepare_input(inp, w2k, residual=res, norm_weight=weight)
+            out = prepare_input(inp, w2k, residual=res, norm=Norm.rms(weight))
             assert out.scale is not None
             return out.data, out.scale
 
@@ -3190,7 +3178,7 @@ def test_nvidia_warp32_prepare_input_compile_and_graph_gpu() -> None:
             cr_c = torch.randn_like(cx)
             cr_e = cr_c.clone()
             cq, cs = compiled_fn(cx, cr_c, nw)
-            ep = prepare_input(cx, w2k, residual=cr_e, norm_weight=nw)
+            ep = prepare_input(cx, w2k, residual=cr_e, norm=Norm.rms(nw))
             assert torch.equal(cr_c, cr_e)
             assert torch.equal(cq, ep.data)
             assert ep.scale is not None
@@ -3201,7 +3189,7 @@ def test_nvidia_warp32_prepare_input_compile_and_graph_gpu() -> None:
         nout = torch.empty_like(gx)
         _, fused_launches = _record_triton_launches(
             lambda: prepare_input(
-                gx, w2k, residual=gr_res.clone(), norm_weight=nw, norm_out=torch.empty_like(gx)
+                gx, w2k, residual=gr_res.clone(), norm=Norm.rms(nw), norm_out=torch.empty_like(gx)
             )
         )
         assert fused_launches == ["convrot_int8_rms_norm_rotate_quantize_rows_kernel"], (
@@ -3210,7 +3198,7 @@ def test_nvidia_warp32_prepare_input_compile_and_graph_gpu() -> None:
         torch.cuda.synchronize()
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
-            gp = prepare_input(gx, w2k, residual=gr_res, norm_weight=nw, norm_out=nout)
+            gp = prepare_input(gx, w2k, residual=gr_res, norm=Norm.rms(nw), norm_out=nout)
         nx = torch.randn_like(gx)
         nr = torch.randn_like(gr_res)
         nr_ref = nr.clone()
@@ -3219,10 +3207,166 @@ def test_nvidia_warp32_prepare_input_compile_and_graph_gpu() -> None:
         gr_res.copy_(nr)
         graph.replay()
         torch.cuda.synchronize()
-        ep = prepare_input(nx, w2k, residual=nr_ref, norm_weight=nw, norm_out=nout_ref)
+        ep = prepare_input(nx, w2k, residual=nr_ref, norm=Norm.rms(nw), norm_out=nout_ref)
         assert torch.equal(gr_res, nr_ref)
         assert torch.equal(nout, nout_ref)
         assert torch.equal(gp.data, ep.data)
         assert gp.scale is not None
         assert ep.scale is not None
         torch.testing.assert_close(gp.scale, ep.scale, rtol=0.0, atol=0.0)
+
+
+@pytest.mark.gpu
+@_int8_gpu
+@pytest.mark.parametrize("width", [256, 2048, 9216], ids=["d256", "d2048", "two-pass-9216"])
+@pytest.mark.parametrize("gate_type", ["silu", "sigmoid"])
+def test_prepare_input_and_projections_norm_before_gate_false_gpu(
+    width: int,
+    gate_type: NormGateType,
+) -> None:
+    """Verify Mamba2-style ``Norm.rms(..., norm_before_gate=False)`` across fused INT8 paths."""
+    device = torch.device("cuda", 0)
+    torch.manual_seed(2901 + width + int(gate_type == "sigmoid"))
+    w_hp = torch.randn(64, width, device=device, dtype=torch.bfloat16) * 0.05
+    w_i8 = ConvRotInt8Tensor.from_hp(w_hp, group_size=256)
+    nw = torch.randn(width, device=device, dtype=torch.bfloat16) * 0.3
+    x = torch.randn(3, width, device=device, dtype=torch.bfloat16) * 0.5
+    gate = torch.randn(3, width, device=device, dtype=torch.bfloat16) * 1.5
+    res = torch.randn_like(x) * 0.5
+    res_ref = res.clone()
+    norm_out = torch.empty_like(x)
+
+    norm_spec = Norm.rms(
+        nw, eps=1e-5, weight_offset=1.0, gate=gate, gate_type=gate_type, norm_before_gate=False
+    )
+    with torch.inference_mode():
+        # Warmup before recording launch count.
+        _ = prepare_input(
+            x, w_i8, residual=res.clone(), norm=norm_spec, norm_out=torch.empty_like(x)
+        )
+        prep, launches = _record_triton_launches(
+            lambda: prepare_input(x, w_i8, residual=res, norm=norm_spec, norm_out=norm_out)
+        )
+        assert launches == ["convrot_int8_rms_norm_rotate_quantize_rows_kernel"], launches
+        ref_norm = rms_norm_reference(
+            x,
+            nw,
+            gate=gate,
+            gate_type=gate_type,
+            eps=1e-5,
+            weight_offset=1.0,
+            residual=res_ref,
+            norm_before_gate=False,
+        )
+        ref_fp32 = rms_norm_reference(
+            res_ref.to(torch.float32),
+            nw.to(torch.float32),
+            gate=gate.to(torch.float32),
+            gate_type=gate_type,
+            eps=1e-5,
+            weight_offset=1.0,
+            norm_before_gate=False,
+        )
+        ref_prep = _reference_fused_int8_prepared(
+            ref_fp32, logical_dtype=torch.bfloat16, group_size=256
+        )
+        # Residual buffer stays UNGATED; norm_out and rotated INT8 snapshot match gate-before-norm.
+        torch.testing.assert_close(res, res_ref, rtol=0.0, atol=0.0)
+        torch.testing.assert_close(norm_out, ref_norm, rtol=1e-2, atol=1e-2)
+        _assert_fused_int8_snapshot_close(prep, ref_prep)
+
+        # Verify linear_projections matches prepare_input + linear.
+        res_lp = res_ref.clone()
+        (out_lp,) = linear_projections(x, [w_i8], residual=res_lp, norm=norm_spec)
+        res_lp_exp = (res_ref.float() + x.float()).to(x.dtype)
+        torch.testing.assert_close(res_lp, res_lp_exp, rtol=0.0, atol=0.0)
+        p_lp_ref = prepare_input(x, w_i8, residual=res_ref.clone(), norm=norm_spec)
+        assert torch.equal(out_lp, linear(p_lp_ref, w_i8))
+
+
+@pytest.mark.gpu
+@_int8_gpu
+def test_prepare_input_norm_before_gate_false_grouped_and_compile_gpu() -> None:
+    """Verify grouped-in-row ``norm_before_gate=False`` and inside/outside ``Norm`` compile."""
+    device = torch.device("cuda", 0)
+    torch.manual_seed(2950)
+    g, h, gs = 32, 128, 256
+    w_q = ConvRotInt8Tensor.from_hp(
+        torch.randn(64, g * h, device=device, dtype=torch.bfloat16) * 0.05, group_size=gs
+    )
+    nw_bcast = torch.randn(1, h, device=device, dtype=torch.bfloat16).expand(g, h)
+    x3 = torch.randn(2, g, h, device=device, dtype=torch.bfloat16) * 0.5
+    g3 = torch.randn(2, g, h, device=device, dtype=torch.bfloat16) * 1.5
+    norm_out = torch.empty_like(x3)
+    norm_g = Norm.rms(
+        nw_bcast, weight_offset=0.25, gate=g3, gate_type="silu", norm_before_gate=False
+    )
+
+    with torch.inference_mode():
+        _ = prepare_input(x3, w_q, norm=norm_g, norm_out=torch.empty_like(x3))
+        p_grp, launches = _record_triton_launches(
+            lambda: prepare_input(x3, w_q, norm=norm_g, norm_out=norm_out)
+        )
+        assert launches == ["convrot_int8_rms_norm_rotate_quantize_rows_kernel"], launches
+        ref_norm = rms_norm_reference(
+            x3, nw_bcast, gate=g3, gate_type="silu", weight_offset=0.25, norm_before_gate=False
+        )
+        ref_fp32 = rms_norm_reference(
+            x3.float(),
+            nw_bcast.float(),
+            gate=g3.float(),
+            gate_type="silu",
+            weight_offset=0.25,
+            norm_before_gate=False,
+        )
+        p_ref = _reference_fused_int8_prepared(
+            ref_fp32.flatten(-2), logical_dtype=torch.bfloat16, group_size=gs
+        )
+        torch.testing.assert_close(norm_out, ref_norm, rtol=1e-2, atol=1e-2)
+        _assert_fused_int8_snapshot_close(p_grp, p_ref)
+
+    # Compile with inside-constructed gated Norm (norm_before_gate=False) -> frame_count == 1.
+    w_256 = ConvRotInt8Tensor.from_hp(
+        torch.randn(64, 256, device=device, dtype=torch.bfloat16) * 0.05, group_size=256
+    )
+    nw_256 = torch.randn(256, device=device, dtype=torch.bfloat16)
+    torch.compiler.reset()
+    counter_in = CompileCounterWithBackend("inductor")
+
+    def _inside_fn(inp: torch.Tensor, gt: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        p = prepare_input(
+            inp, w_256, norm=Norm.rms(nw_256, gate=gt, gate_type="sigmoid", norm_before_gate=False)
+        )
+        assert p.scale is not None
+        return p.data, p.scale
+
+    compiled_in = torch.compile(_inside_fn, backend=counter_in, fullgraph=True, dynamic=True)
+    with torch.inference_mode():
+        for rows in (2, 5):
+            xi = torch.randn(rows, 256, device=device, dtype=torch.bfloat16)
+            gi = torch.randn(rows, 256, device=device, dtype=torch.bfloat16)
+            qc, sc = compiled_in(xi, gi)
+            qe, se = _inside_fn(xi, gi)
+            assert torch.equal(qc, qe)
+            torch.testing.assert_close(sc, se, rtol=0.0, atol=0.0)
+    assert counter_in.frame_count == 1
+
+    # Compile with outside-constructed Norm.rms(nw_256) passed as an argument -> frame_count == 1.
+    torch.compiler.reset()
+    counter_out = CompileCounterWithBackend("inductor")
+    outside_norm = Norm.rms(nw_256)
+
+    def _outside_fn(inp: torch.Tensor, norm_arg: Norm) -> tuple[torch.Tensor, torch.Tensor]:
+        p = prepare_input(inp, w_256, norm=norm_arg)
+        assert p.scale is not None
+        return p.data, p.scale
+
+    compiled_out = torch.compile(_outside_fn, backend=counter_out, fullgraph=True, dynamic=True)
+    with torch.inference_mode():
+        for rows in (2, 5):
+            xi = torch.randn(rows, 256, device=device, dtype=torch.bfloat16)
+            qc, sc = compiled_out(xi, outside_norm)
+            qe, se = _outside_fn(xi, outside_norm)
+            assert torch.equal(qc, qe)
+            torch.testing.assert_close(sc, se, rtol=0.0, atol=0.0)
+    assert counter_out.frame_count == 1

@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import torch
 
+from piper_kernels._rms_norm import Norm, validate_norm_instance
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels._validation import (
     INT64_MAX,
     require_int_in_range,
     require_strided,
     tensors_may_overlap,
-    validate_finite_float,
     validate_nonnegative_int,
     validate_positive_finite_float,
 )
@@ -606,26 +606,22 @@ def validate_update_keys_inputs(  # noqa: C901, PLR0912, PLR0913, PLR0915
     start_pos: int | torch.Tensor,
     cos: torch.Tensor | None,
     sin: torch.Tensor | None,
-    norm_weight: torch.Tensor | None,
-    norm_eps: float,
-    norm_weight_offset: float,
-) -> tuple[torch.Tensor | None, int, float, float]:
+    norm: Norm | None,
+) -> tuple[torch.Tensor | None, int, Norm | None]:
     """Validate all inputs, storage disjointness, and mutability for key compression updates."""
     require_strided(raw_keys, name="raw_keys")
 
-    resolved_eps = validate_finite_float(
-        norm_eps, "update_sparse_indexer_keys_ norm_eps must be finite and nonnegative"
-    )
-    if torch.compiler.is_compiling() or isinstance(resolved_eps, torch.SymFloat):
-        torch._check(
-            resolved_eps >= 0.0,
-            lambda: "update_sparse_indexer_keys_ norm_eps must be >= 0",
+    resolved_norm = (
+        None
+        if norm is None
+        else validate_norm_instance(
+            norm,
+            operator="update_sparse_indexer_keys_",
+            allowed_names=("rms",),
+            allow_gate=False,
         )
-    elif resolved_eps < 0.0:
-        raise ValueError(f"update_sparse_indexer_keys_ norm_eps must be >= 0, got {resolved_eps}")
-    resolved_offset = validate_finite_float(
-        norm_weight_offset, "update_sparse_indexer_keys_ norm_weight_offset must be finite"
     )
+    norm_weight = None if resolved_norm is None else resolved_norm._weight
 
     device = pooled_keys.device
     batch = int(pooled_keys.shape[0])
@@ -703,18 +699,18 @@ def validate_update_keys_inputs(  # noqa: C901, PLR0912, PLR0913, PLR0915
             )
 
     if norm_weight is not None:
-        require_strided(norm_weight, name="norm_weight")
+        require_strided(norm_weight, name="norm.weight")
         if norm_weight.device != device:
-            raise ValueError(f"norm_weight must be on {device}, got {norm_weight.device}")
+            raise ValueError(f"norm.weight must be on {device}, got {norm_weight.device}")
         if norm_weight.dtype not in SUPPORTED_KEY_DTYPES:
             raise ValueError(
-                f"norm_weight dtype must be float16, bfloat16, or float32, got {norm_weight.dtype}"
+                f"norm.weight dtype must be float16, bfloat16, or float32, got {norm_weight.dtype}"
             )
         if norm_weight.ndim != 1 or norm_weight.shape[0] != head_dim:
             raise ValueError(
-                f"norm_weight must have shape ({head_dim},), got {tuple(norm_weight.shape)}"
+                f"norm.weight must have shape ({head_dim},), got {tuple(norm_weight.shape)}"
             )
-        _check_last_dim_contiguous(norm_weight, name="norm_weight")
+        _check_last_dim_contiguous(norm_weight, name="norm.weight")
 
     mutated: list[tuple[str, torch.Tensor]] = [("cache.pooled_keys", pooled_keys)]
     if key_scales is not None:
@@ -732,12 +728,12 @@ def validate_update_keys_inputs(  # noqa: C901, PLR0912, PLR0913, PLR0915
             ("start_pos", start_pos_tensor),
             ("cos", cos),
             ("sin", sin),
-            ("norm_weight", norm_weight),
+            ("norm.weight", norm_weight),
         ):
             if in_tensor is not None and tensors_may_overlap(in_tensor, mut_tensor):
                 raise ValueError(f"{in_name} must not overlap {mut_name} in storage")
 
-    return start_pos_tensor, start_pos_scalar, resolved_eps, resolved_offset
+    return start_pos_tensor, start_pos_scalar, resolved_norm
 
 
 __all__ = [

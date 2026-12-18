@@ -30,6 +30,7 @@ from piper_kernels.collectives._collectives.reference import (
     reduce_scatter_reference,
 )
 from piper_kernels.ops import (
+    Norm,
     linear,
     linear_projections,
     prepare_input,
@@ -581,29 +582,33 @@ def test_fused_all_reduce_and_prepare_validation_with_fake_tensors(
         w = torch.empty((64,), dtype=torch.bfloat16, device=dev)
         proj = torch.empty((32, 64), dtype=torch.bfloat16, device=dev)
 
-        # all_reduce fused residual / norm_* validation
+        # all_reduce fused residual / norm validation
         with pytest.raises(ValueError, match="ndim >= 1"):
-            all_reduce(torch.empty((), dtype=torch.bfloat16, device=dev), mb, norm_eps=1e-5)
-        with pytest.raises(ValueError, match="norm_weight_offset requires norm_weight"):
-            all_reduce(x, mb, norm_weight_offset=1.0)
-        with pytest.raises(ValueError, match="norm_eps must be non-negative"):
-            all_reduce(x, mb, norm_eps=-1e-5)
-        with pytest.raises(ValueError, match="norm_gate_type"):
-            all_reduce(x, mb, norm_weight=w, norm_gate_type="gelu")  # type: ignore[arg-type]
+            all_reduce(
+                torch.empty((), dtype=torch.bfloat16, device=dev), mb, norm=Norm.rms(eps=1e-5)
+            )
+        with pytest.raises(ValueError, match="weight_offset requires weight"):
+            Norm.rms(weight_offset=1.0)
+        with pytest.raises(ValueError, match="eps must be non-negative"):
+            Norm.rms(eps=-1e-5)
+        with pytest.raises(ValueError, match="gate_type"):
+            Norm.rms(w, gate_type="gelu")  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match=r"does not support Norm\.layer"):
+            all_reduce(x, mb, norm=Norm.layer(w))
         with pytest.raises(ValueError, match="must have shape"):
-            all_reduce(x, mb, norm_weight=torch.empty((32,), dtype=torch.bfloat16, device=dev))
+            all_reduce(x, mb, norm=Norm.rms(torch.empty((32,), dtype=torch.bfloat16, device=dev)))
         with pytest.raises(ValueError, match="disjoint from residual"):
-            all_reduce(x, mb, residual=res, norm_weight=w, out=res)
+            all_reduce(x, mb, residual=res, norm=Norm.rms(w), out=res)
         ar_empty = all_reduce(
             torch.empty((0, 64), dtype=torch.bfloat16, device=dev),
             mb,
             residual=torch.empty((0, 64), dtype=torch.bfloat16, device=dev),
-            norm_weight=w,
+            norm=Norm.rms(w),
         )
         assert tuple(ar_empty.shape) == (0, 64)
 
         # prepare_input / linear_projections norm_out & mailbox validation
-        with pytest.raises(ValueError, match="norm_out requires at least one norm_"):
+        with pytest.raises(ValueError, match="norm_out requires norm"):
             prepare_input(x, proj, norm_out=torch.empty_like(x))
         with pytest.raises(ValueError, match="collective_timeout_ns requires mailbox"):
             prepare_input(x, proj, collective_timeout_ns=1000)
@@ -612,12 +617,12 @@ def test_fused_all_reduce_and_prepare_validation_with_fake_tensors(
         with pytest.raises(ValueError, match="must be contiguous"):
             prepare_input(x.t(), torch.empty((32, 2), dtype=torch.bfloat16, device=dev), mailbox=mb)
         with pytest.raises(ValueError, match="disjoint from residual"):
-            prepare_input(x, proj, residual=res, norm_weight=w, norm_out=res)
+            prepare_input(x, proj, residual=res, norm=Norm.rms(w), norm_out=res)
         prep_empty = prepare_input(
             torch.empty((0, 64), dtype=torch.bfloat16, device=dev),
             proj,
             residual=torch.empty((0, 64), dtype=torch.bfloat16, device=dev),
-            norm_weight=w,
+            norm=Norm.rms(w),
             norm_out=torch.empty((0, 64), dtype=torch.bfloat16, device=dev),
             mailbox=mb,
         )
@@ -639,14 +644,18 @@ def test_fused_all_reduce_residual_rms_norm_same_device(
     )
     streams = [torch.cuda.Stream(device=device) for _ in range(world_size)]
 
-    # Each tuple specifies shape, dtype, residual/norm flags, offset, gate type, and aliasing.
+    # Each tuple specifies shape, dtype, residual/norm flags, offset, gate type,
+    # norm_before_gate, and aliasing.
     cases = [
-        ((1, 2304), torch.bfloat16, True, True, 1.0, "silu", False, False),
-        ((2, 5120), torch.bfloat16, True, True, 0.0, "sigmoid", False, False),
-        ((1, 1024), torch.bfloat16, False, True, 0.0, None, False, False),
-        ((1, 577), torch.float16, True, False, 0.0, "silu", True, False),
-        ((2, 512), torch.float32, True, True, 0.0, None, False, True),
-        ((4, 1024), torch.bfloat16, True, True, 0.5, "silu", False, False),  # rows > max_blocks
+        ((1, 2304), torch.bfloat16, True, True, 1.0, "silu", True, False, False),
+        ((1, 2304), torch.bfloat16, True, True, 1.0, "silu", False, False, False),
+        ((2, 5120), torch.bfloat16, True, True, 0.0, "sigmoid", True, False, False),
+        ((2, 5120), torch.bfloat16, True, True, 0.0, "sigmoid", False, False, False),
+        ((1, 1024), torch.bfloat16, False, True, 0.0, None, True, False, False),
+        ((1, 577), torch.float16, True, False, 0.0, "silu", True, True, False),
+        ((2, 512), torch.float32, True, True, 0.0, None, True, False, True),
+        ((4, 1024), torch.bfloat16, True, True, 0.5, "silu", True, False, False),  # fallback
+        ((4, 1024), torch.bfloat16, True, True, 0.5, "silu", False, False, False),  # fallback
     ]
     for idx, (
         shape,
@@ -655,6 +664,7 @@ def test_fused_all_reduce_residual_rms_norm_same_device(
         with_norm,
         offset,
         gate_type,
+        norm_before_gate,
         out_is_res,
         res_is_in,
     ) in enumerate(cases):
@@ -675,6 +685,18 @@ def test_fused_all_reduce_residual_rms_norm_same_device(
             if (with_norm and gate_type is not None)
             else None
         )
+        norm_spec = (
+            Norm.rms(
+                nw,
+                eps=1e-5,
+                weight_offset=offset if nw is not None else 0.0,
+                gate=gate,
+                gate_type="sigmoid" if gate_type == "sigmoid" else "silu",
+                norm_before_gate=norm_before_gate,
+            )
+            if with_norm
+            else None
+        )
         outs: list[torch.Tensor | None] = [None] * world_size
 
         def _run(
@@ -683,11 +705,7 @@ def test_fused_all_reduce_residual_rms_norm_same_device(
             _xs: list[torch.Tensor] = inputs,
             _rs: list[torch.Tensor | None] = residuals,
             _outs: list[torch.Tensor | None] = outs,
-            _nw: torch.Tensor | None = nw,
-            _gate: torch.Tensor | None = gate,
-            _with_norm: bool = with_norm,
-            _offset: float = offset,
-            _gate_type: str | None = gate_type,
+            _norm: Norm | None = norm_spec,
             _out_is_res: bool = out_is_res,
         ) -> None:
             with torch.cuda.device(device), torch.cuda.stream(streams[r]), torch.no_grad():
@@ -697,11 +715,7 @@ def test_fused_all_reduce_residual_rms_norm_same_device(
                     mailboxes[r],
                     out=out_arg,
                     residual=_rs[r],
-                    norm_weight=_nw,
-                    norm_eps=1e-5 if _with_norm else None,
-                    norm_weight_offset=_offset if (_with_norm and _nw is not None) else None,
-                    norm_gate=_gate,
-                    norm_gate_type="sigmoid" if _gate_type == "sigmoid" else "silu",
+                    norm=_norm,
                 )
             streams[r].synchronize()
 
@@ -715,11 +729,7 @@ def test_fused_all_reduce_residual_rms_norm_same_device(
             exp_out = all_reduce_reference(
                 orig_inputs,
                 residual=res_init,
-                norm_weight=nw,
-                norm_eps=1e-5 if with_norm else None,
-                norm_weight_offset=offset if (with_norm and nw is not None) else None,
-                norm_gate=gate,
-                norm_gate_type="sigmoid" if gate_type == "sigmoid" else "silu",
+                norm=norm_spec,
             )
             torch.testing.assert_close(out_r, exp_out, rtol=rtol, atol=atol)
             if with_res:
@@ -734,10 +744,19 @@ def test_fused_all_reduce_residual_rms_norm_same_device(
                 if out_is_res:
                     assert out_r.data_ptr() == res_r.data_ptr()
 
+    _assert_fused_all_reduce_timeout_and_norm_rejections(device, mailboxes[0], flag_bufs, states[0])
+
+
+def _assert_fused_all_reduce_timeout_and_norm_rejections(
+    device: torch.device,
+    mailbox: CollectiveMailbox,
+    flag_bufs: list[torch.Tensor],
+    state: torch.Tensor,
+) -> None:
     # Timeout on fused path leaves residual and caller-owned out completely untouched.
     for fb in flag_bufs:
         fb.zero_()
-    states[0].zero_()
+    state.zero_()
     res_sentinel = torch.full((1, 256), 3.25, dtype=torch.bfloat16, device=device)
     out_sentinel = torch.full((1, 256), -7.5, dtype=torch.bfloat16, device=device)
     res_probe = res_sentinel.clone()
@@ -745,14 +764,33 @@ def test_fused_all_reduce_residual_rms_norm_same_device(
     with torch.inference_mode():
         all_reduce(
             torch.ones((1, 256), dtype=torch.bfloat16, device=device),
-            mailboxes[0],
+            mailbox,
             out=out_probe,
             residual=res_probe,
-            norm_weight=torch.ones((256,), dtype=torch.bfloat16, device=device),
+            norm=Norm.rms(torch.ones((256,), dtype=torch.bfloat16, device=device)),
             timeout_ns=0,
         )
     torch.cuda.synchronize(device)
-    assert int(mailboxes[0].status.item()) == 1
+    assert int(mailbox.status.item()) == 1
+    assert torch.equal(res_probe, res_sentinel)
+    assert torch.equal(out_probe, out_sentinel)
+
+    # Unsupported Norm variants are rejected before launching or mutating storage.
+    state.zero_()
+    with pytest.raises(ValueError, match=r"does not support Norm\.layer"):
+        all_reduce(
+            torch.ones((1, 256), dtype=torch.bfloat16, device=device),
+            mailbox,
+            out=out_probe,
+            residual=res_probe,
+            norm=Norm.layer(),
+        )
+    with pytest.raises(TypeError, match="norm must be a Norm or None"):
+        all_reduce(
+            torch.ones((1, 256), dtype=torch.bfloat16, device=device),
+            mailbox,
+            norm="rms",  # type: ignore[arg-type]
+        )
     assert torch.equal(res_probe, res_sentinel)
     assert torch.equal(out_probe, out_sentinel)
 
@@ -781,9 +819,7 @@ def _verify_prepare_mailbox_case(
                 xs[r],
                 weight_obj,
                 residual=res_ranks[r],
-                norm_weight=nw,
-                norm_eps=1e-5,
-                norm_weight_offset=1.0,
+                norm=Norm.rms(nw, eps=1e-5, weight_offset=1.0),
                 norm_out=norm_outs[r],
                 mailbox=mailboxes[r],
             )
@@ -799,9 +835,7 @@ def _verify_prepare_mailbox_case(
             ref_reduced,
             weight_obj,
             residual=ref_res_prep,
-            norm_weight=nw,
-            norm_eps=1e-5,
-            norm_weight_offset=1.0,
+            norm=Norm.rms(nw, eps=1e-5, weight_offset=1.0),
         )
     for r in range(2):
         assert int(mailboxes[r].status.item()) == 0
@@ -849,8 +883,7 @@ def _verify_linear_projections_mailbox_case(
                 xs[r],
                 specs,
                 residual=res_ranks[r],
-                norm_weight=nw,
-                norm_eps=1e-5,
+                norm=Norm.rms(nw, eps=1e-5),
                 mailbox=mailboxes[r],
             )
         streams[r].synchronize()
@@ -860,7 +893,7 @@ def _verify_linear_projections_mailbox_case(
     ref_res = res0.clone()
     with torch.inference_mode():
         ref_outs = linear_projections(
-            ref_reduced, specs, residual=ref_res, norm_weight=nw, norm_eps=1e-5
+            ref_reduced, specs, residual=ref_res, norm=Norm.rms(nw, eps=1e-5)
         )
     for r in range(2):
         assert int(mailboxes[r].status.item()) == 0
@@ -933,7 +966,7 @@ def test_prepare_input_and_linear_projections_with_mailbox_same_device(
             torch.ones((1, hidden), dtype=torch.bfloat16, device=device),
             w1,
             residual=res_probe,
-            norm_weight=nw,
+            norm=Norm.rms(nw),
             norm_out=norm_probe,
             mailbox=mailboxes[0],
             collective_timeout_ns=0,
@@ -954,11 +987,9 @@ def _assert_fused_chain_outputs(
 ) -> None:
     ar_cpu, ar_res_cpu, prep_cpu, prep_res_cpu = step_inputs
     w1_ref, w2_ref = weights_ref
-    exp_ar_norm = all_reduce_reference(
-        ar_cpu, residual=ar_res_cpu, norm_weight=nw_cpu, norm_eps=1e-5
-    )
+    exp_ar_norm = all_reduce_reference(ar_cpu, residual=ar_res_cpu, norm=Norm.rms(nw_cpu, eps=1e-5))
     exp_router = all_reduce_reference(
-        prep_cpu, residual=prep_res_cpu, norm_weight=nw_cpu, norm_eps=1e-5
+        prep_cpu, residual=prep_res_cpu, norm=Norm.rms(nw_cpu, eps=1e-5)
     )
     ref_dev = w1_ref.device
     nw_dev = nw_cpu.to(ref_dev)
@@ -969,8 +1000,7 @@ def _assert_fused_chain_outputs(
                 all_reduce_reference(prep_cpu).to(ref_dev),
                 w1_ref,
                 residual=prep_res_dev,
-                norm_weight=nw_dev,
-                norm_eps=1e-5,
+                norm=Norm.rms(nw_dev, eps=1e-5),
             ),
             w1_ref,
         ).cpu()
@@ -979,8 +1009,7 @@ def _assert_fused_chain_outputs(
                 all_reduce_reference([exp_ar_norm, exp_ar_norm]).to(ref_dev),
                 w2_ref,
                 residual=prep_res_dev.clone(),
-                norm_weight=nw_dev,
-                norm_eps=1e-5,
+                norm=Norm.rms(nw_dev, eps=1e-5),
             ),
             w2_ref,
         ).cpu()
@@ -1006,19 +1035,17 @@ def _precompile_fused_chain_for_rank(
     w1, w2 = weights
     out_ar, out_router = out_pair
     with torch.cuda.device(mailbox.device), mailbox.warmup_only(), torch.inference_mode():
-        all_reduce(ar_in, mailbox, out=out_ar, residual=ar_res, norm_weight=nw, norm_eps=1e-5)
+        norm_spec = Norm.rms(nw, eps=1e-5)
+        all_reduce(ar_in, mailbox, out=out_ar, residual=ar_res, norm=norm_spec)
         prepare_input(
             prep_in,
             w1,
             residual=prep_res,
-            norm_weight=nw,
-            norm_eps=1e-5,
+            norm=norm_spec,
             norm_out=out_router,
             mailbox=mailbox,
         )
-        linear_projections(
-            out_ar, [w1, w2], residual=prep_res, norm_weight=nw, norm_eps=1e-5, mailbox=mailbox
-        )
+        linear_projections(out_ar, [w1, w2], residual=prep_res, norm=norm_spec, mailbox=mailbox)
 
 
 @pytest.mark.gpu
@@ -1054,20 +1081,19 @@ def test_fused_all_reduce_and_prepare_two_physical_gpus_and_graph_replay(
         }
 
         def _chain(r: int) -> None:
+            norm_r = Norm.rms(nws[r], eps=1e-5)
             all_reduce(
                 ar_in[r],
                 mailboxes[r],
                 out=outputs["ar"][r],
                 residual=ar_res[r],
-                norm_weight=nws[r],
-                norm_eps=1e-5,
+                norm=norm_r,
             )
             prep = prepare_input(
                 prep_in[r],
                 w1s[r],
                 residual=prep_res[r],
-                norm_weight=nws[r],
-                norm_eps=1e-5,
+                norm=norm_r,
                 norm_out=outputs["router"][r],
                 mailbox=mailboxes[r],
             )
@@ -1076,8 +1102,7 @@ def test_fused_all_reduce_and_prepare_two_physical_gpus_and_graph_replay(
                 outputs["ar"][r],
                 [w1s[r], w2s[r]],
                 residual=prep_res[r],
-                norm_weight=nws[r],
-                norm_eps=1e-5,
+                norm=norm_r,
                 mailbox=mailboxes[r],
             )
             outputs["y2"][r].copy_(y2)

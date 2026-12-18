@@ -114,9 +114,16 @@ def test_rms_norm_kernel_compiles_zero_spills(
         "has_weight_offset": apply_norm,
         "has_gate": apply_norm and (not has_hc),
         "gate_is_sigmoid": True,
+        "norm_before_gate": True,
         "single_pass": single_pass,
         "block_d": block_d,
         "apply_norm": apply_norm,
     }
     source = ASTSource(rms_norm_kernel, sig, constexprs=constexprs)
     compile_and_assert_zero_spills(source, target, {"num_warps": num_warps})
+    if apply_norm and (not has_hc) and block_d in (128, 1024) and (not fp32_x_to_fp16):
+        compile_and_assert_zero_spills(
+            ASTSource(rms_norm_kernel, sig, constexprs={**constexprs, "norm_before_gate": False}),
+            target,
+            {"num_warps": num_warps},
+        )

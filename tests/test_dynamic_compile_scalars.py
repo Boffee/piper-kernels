@@ -9,9 +9,11 @@ from typing import Literal
 import pytest
 import torch
 from _accelerators import (
+    convrot_int8_w8a8_available,
     piper_attention_native_available,
     sparse_piper_native_available,
 )
+from torch._dynamo.testing import CompileCounterWithBackend
 
 from piper_kernels.attention import (
     SparsePiperConfig,
@@ -19,7 +21,7 @@ from piper_kernels.attention import (
     sparse_piper_attention,
     sparse_piper_coarse_residual,
 )
-from piper_kernels.ops import Activation, conv3d, ffn, prepare_input
+from piper_kernels.ops import Activation, Norm, conv3d, ffn, gated_delta_net, prepare_input
 from piper_kernels.weights import ConvRotInt8Tensor
 
 _INVALID_POSITIVE_FLOATS = (0.0, -1.0, math.inf, -math.inf, math.nan)
@@ -458,3 +460,110 @@ def test_ffn_activation_input_softcap_compiles_dynamically_and_rejects_invalid(
     )
     for cap in (4.0, 16.0, 30.0):
         assert compiled_prep_cap(x_meta, cap).shape == (2, 64)
+
+
+def test_norm_dynamic_scalars_and_captured_config_compile() -> None:
+    """Verify Norm traces captured non-default floats in 1 graph and validates dynamic SymFloats."""
+    w_meta = ConvRotInt8Tensor.from_quantized(
+        torch.empty((32, 64), device="meta", dtype=torch.int8),
+        torch.empty((32, 1), device="meta", dtype=torch.float32),
+        group_size=64,
+        logical_dtype=torch.bfloat16,
+    )
+    nw_meta = torch.empty((64,), device="meta", dtype=torch.bfloat16)
+    fixed_norm = Norm.rms(nw_meta, eps=1e-5, weight_offset=1.0)
+
+    meta_graphs, meta_capture = _capture_backend()
+    compiled_rows = torch.compile(
+        lambda inp: prepare_input(inp, w_meta, norm=fixed_norm).data,
+        backend=meta_capture,
+        fullgraph=True,
+        dynamic=True,
+    )
+    for rows in (2, 5, 11):
+        out_meta = compiled_rows(torch.empty((rows, 64), device="meta", dtype=torch.bfloat16))
+        assert out_meta.shape == (rows, 64)
+    assert len(meta_graphs) == 1
+
+    x_meta = torch.empty((2, 64), device="meta", dtype=torch.bfloat16)
+
+    def run_dyn(inp: torch.Tensor, eps: float, weight_offset: float) -> torch.Tensor:
+        return prepare_input(
+            inp, w_meta, norm=Norm.rms(nw_meta, eps=eps, weight_offset=weight_offset)
+        ).data
+
+    dyn_graphs, dyn_capture = _capture_backend()
+    compiled_dyn = torch.compile(run_dyn, backend=dyn_capture, fullgraph=True, dynamic=True)
+    for eps, offset in ((1e-6, 0.0), (1e-5, 1.0), (1e-4, 0.5)):
+        assert compiled_dyn(x_meta, eps, offset).shape == (2, 64)
+    assert len(dyn_graphs) == 1
+
+    for bad_eps in (-1.0, math.inf, -math.inf, math.nan):
+        with pytest.raises(_COMPILED_REJECTION_ERRORS):
+            compiled_dyn(x_meta, bad_eps, 0.0)
+    for bad_offset in _INVALID_FINITE_FLOATS:
+        with pytest.raises(_COMPILED_REJECTION_ERRORS):
+            compiled_dyn(x_meta, 1e-5, bad_offset)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not convrot_int8_w8a8_available(), reason="requires native ConvRot INT8 GPU")
+def test_norm_captured_non_default_floats_single_frame_inductor_gpu() -> None:
+    """Verify non-default Norm configs compile in 1 Inductor frame under dynamic=True."""
+    device = "cuda"
+    w_i8 = ConvRotInt8Tensor.from_hp(
+        torch.randn(64, 128, device=device, dtype=torch.bfloat16) * 0.05, group_size=64
+    )
+    nw = torch.ones(128, device=device, dtype=torch.bfloat16)
+    fixed_norm = Norm.rms(nw, eps=1e-5, weight_offset=1.0)
+
+    with torch.inference_mode():
+        cc_cap = CompileCounterWithBackend("inductor")
+        compiled_cap = torch.compile(
+            lambda inp: prepare_input(inp, w_i8, norm=fixed_norm).data,
+            backend=cc_cap,
+            fullgraph=True,
+            dynamic=True,
+        )
+        for rows in (2, 5, 9):
+            out = compiled_cap(torch.randn(rows, 128, device=device, dtype=torch.bfloat16))
+            assert out.shape == (rows, 128)
+        assert cc_cap.frame_count == 1
+
+        cc_arg = CompileCounterWithBackend("inductor")
+        compiled_arg = torch.compile(
+            lambda inp, norm_cfg: prepare_input(inp, w_i8, norm=norm_cfg).data,
+            backend=cc_arg,
+            fullgraph=True,
+            dynamic=True,
+        )
+        for rows in (2, 5, 9):
+            out = compiled_arg(
+                torch.randn(rows, 128, device=device, dtype=torch.bfloat16), fixed_norm
+            )
+            assert out.shape == (rows, 128)
+        assert cc_arg.frame_count == 1
+
+        gnw = torch.ones(64, device=device, dtype=torch.bfloat16)
+        fixed_gdn_norm = Norm.rms(gnw, eps=1e-5, weight_offset=1.0)
+        cc_gdn = CompileCounterWithBackend("inductor")
+        compiled_gdn = torch.compile(
+            lambda q, k, v, g, beta, st: gated_delta_net(
+                q, k, v, g, beta, norm=fixed_gdn_norm, state=st, commit=True
+            ),
+            backend=cc_gdn,
+            fullgraph=True,
+            dynamic=True,
+        )
+        for batch, seq in ((3, 5), (5, 19)):
+            st = torch.zeros(batch, 4, 64, 64, device=device, dtype=torch.float32)
+            out_gdn = compiled_gdn(
+                torch.randn(batch, seq, 2, 64, device=device, dtype=torch.bfloat16),
+                torch.randn(batch, seq, 2, 64, device=device, dtype=torch.bfloat16),
+                torch.randn(batch, seq, 4, 64, device=device, dtype=torch.bfloat16),
+                -torch.rand(batch, seq, 4, device=device, dtype=torch.float32),
+                torch.rand(batch, seq, 4, device=device, dtype=torch.bfloat16),
+                st,
+            )
+            assert out_gdn.shape == (batch, seq, 4, 64)
+        assert cc_gdn.frame_count == 1

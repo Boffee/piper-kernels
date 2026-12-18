@@ -44,6 +44,24 @@ def load_with_optional_residual(
 
 
 @triton.jit
+def eval_norm_gate(g_val, gate_is_sigmoid: tl.constexpr):
+    """Evaluate FP32 RMSNorm gate activation (``sigmoid(g)`` or ``silu(g)``)."""
+    return tl.sigmoid(g_val) if gate_is_sigmoid else (g_val * tl.sigmoid(g_val))
+
+
+@triton.jit
+def _load_gate_act(
+    gate_ptr,
+    g_row_off,
+    offs_d,
+    d_mask,
+    gate_is_sigmoid: tl.constexpr,
+):
+    g_val = tl.load(gate_ptr + g_row_off + offs_d, mask=d_mask, other=0.0).to(tl.float32)
+    return eval_norm_gate(g_val, gate_is_sigmoid)
+
+
+@triton.jit
 def apply_rms_scale_and_gate(
     out,
     w_ptr,
@@ -66,9 +84,7 @@ def apply_rms_scale_and_gate(
             w_val = w_val + weight_offset
         out = out * w_val
     if has_gate:
-        g_val = tl.load(gate_ptr + g_row_off + offs_d, mask=d_mask, other=0.0).to(tl.float32)
-        g_act = tl.sigmoid(g_val) if gate_is_sigmoid else (g_val * tl.sigmoid(g_val))
-        out = out * g_act
+        out = out * _load_gate_act(gate_ptr, g_row_off, offs_d, d_mask, gate_is_sigmoid)
     return out
 
 
@@ -158,6 +174,7 @@ def rms_norm_kernel(
     single_pass: tl.constexpr,
     block_d: tl.constexpr,
     apply_norm: tl.constexpr = True,
+    norm_before_gate: tl.constexpr = True,
 ):
     """Apply FP32-accumulated RMSNorm with optional residual combine, scale, and gate."""
     row = tl.program_id(0).to(tl.int64)
@@ -219,6 +236,8 @@ def rms_norm_kernel(
             has_residual_aux_gate,
         )
         if apply_norm:
+            if has_gate and not norm_before_gate:
+                x_val = x_val * _load_gate_act(gate_ptr, g_row_off, offs_d, d_mask, gate_is_sigmoid)
             inv_rms = tl.rsqrt(tl.sum(x_val * x_val, axis=0) / hidden_dim + eps)
             out = apply_rms_scale_and_gate(
                 x_val * inv_rms,
@@ -232,7 +251,7 @@ def rms_norm_kernel(
                 weight_offset,
                 has_weight,
                 has_weight_offset,
-                has_gate,
+                has_gate and norm_before_gate,
                 gate_is_sigmoid,
             )
             tl.store(y_ptr + y_row_off + offs_d, out.to(y_ptr.dtype.element_ty), mask=d_mask)
@@ -259,6 +278,10 @@ def rms_norm_kernel(
                 has_residual_aux_gate,
             )
             if apply_norm:
+                if has_gate and not norm_before_gate:
+                    x_tile = x_tile * _load_gate_act(
+                        gate_ptr, g_row_off, offs_d, d_mask, gate_is_sigmoid
+                    )
                 sum_sq += x_tile * x_tile
         if apply_norm:
             inv_rms = tl.rsqrt(tl.sum(sum_sq, axis=0) / hidden_dim + eps)
@@ -270,6 +293,10 @@ def rms_norm_kernel(
                 x_tile = tl.load(src_ptr + src_row_off + offs_d, mask=d_mask, other=0.0).to(
                     tl.float32
                 )
+                if has_gate and not norm_before_gate:
+                    x_tile = x_tile * _load_gate_act(
+                        gate_ptr, g_row_off, offs_d, d_mask, gate_is_sigmoid
+                    )
                 out = apply_rms_scale_and_gate(
                     x_tile * inv_rms,
                     w_ptr,
@@ -282,7 +309,7 @@ def rms_norm_kernel(
                     weight_offset,
                     has_weight,
                     has_weight_offset,
-                    has_gate,
+                    has_gate and norm_before_gate,
                     gate_is_sigmoid,
                 )
                 tl.store(y_ptr + y_row_off + offs_d, out.to(y_ptr.dtype.element_ty), mask=d_mask)
@@ -290,6 +317,7 @@ def rms_norm_kernel(
 
 __all__ = [
     "apply_rms_scale_and_gate",
+    "eval_norm_gate",
     "load_with_optional_residual",
     "rms_norm_kernel",
 ]

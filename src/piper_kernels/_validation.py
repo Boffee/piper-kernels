@@ -148,6 +148,32 @@ def static_positive_finite_float(value: object) -> float | None:
     )
 
 
+def encode_compile_float(value: float | None) -> str | float | None:
+    """Encode concrete floats as lossless hex strings so Dynamo constant-folds captured configs.
+
+    Under ``torch.compile(dynamic=True)``, PyTorch lifts raw ``float`` attributes of captured
+    objects into 0-D CPU tensors + ``.item()`` ``SymFloat``s, triggering a full Inductor retrace
+    at ``custom_op`` / Triton launch boundaries. Storing ``float.hex()`` when constructed outside
+    ``torch.compile`` keeps captured configs at 1 compiled frame with zero tensor lifts, while
+    leaving values constructed inside ``torch.compile`` untouched so both literals and dynamic
+    ``SymFloat``s trace cleanly.
+    """
+    if (
+        value is None
+        or torch.compiler.is_compiling()
+        or isinstance(value, (torch.SymFloat, torch.SymInt))
+    ):
+        return value
+    return float(value).hex()
+
+
+def decode_compile_float(value: str | float | None) -> float | None:
+    """Decode a float previously stored via :func:`encode_compile_float`."""
+    if isinstance(value, str):
+        return float.fromhex(value)
+    return value
+
+
 def require_int_in_range(
     value: object,
     *,
@@ -425,6 +451,8 @@ __all__ = [
     "INT64_MAX",
     "PrevalidationSlot",
     "check_tensor_mutability",
+    "decode_compile_float",
+    "encode_compile_float",
     "is_fake_or_compiling",
     "reject_autograd",
     "require_int_in_range",

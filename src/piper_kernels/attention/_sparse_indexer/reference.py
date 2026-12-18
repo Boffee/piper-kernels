@@ -12,6 +12,8 @@ from typing import Literal, overload
 
 import torch
 
+from piper_kernels._rms_norm.validation import Norm, validate_norm_instance
+
 from ._cache import SparseIndexerKeyCache
 
 
@@ -227,11 +229,19 @@ def update_sparse_indexer_keys_reference_(  # noqa: PLR0912, PLR0915
     start_pos: int | torch.Tensor = 0,
     cos: torch.Tensor | None = None,
     sin: torch.Tensor | None = None,
-    norm_weight: torch.Tensor | None = None,
-    norm_eps: float = 1e-6,
-    norm_weight_offset: float = 0.0,
+    norm: Norm | None = None,
 ) -> torch.Tensor:
     """Portable FP32 reference for ``mean(k_group) -> RMSNorm -> group-start RoPE`` update."""
+    resolved_norm = (
+        None
+        if norm is None
+        else validate_norm_instance(
+            norm,
+            operator="update_sparse_indexer_keys_reference_",
+            allowed_names=("rms",),
+            allow_gate=False,
+        )
+    )
     dev = raw_keys.device
     batch, seq_len, head_dim = raw_keys.shape
     k_group = cache.k_group
@@ -268,10 +278,14 @@ def update_sparse_indexer_keys_reference_(  # noqa: PLR0912, PLR0915
                 # Qwen4 order: mean raw keys in FP32 -> RMSNorm -> group-start RoPE.
                 pooled = complete_k.to(torch.float32).mean(dim=1)
 
-                if norm_weight is not None:
+                if resolved_norm is not None:
                     var = pooled.pow(2).mean(dim=-1, keepdim=True)
-                    pooled = pooled * torch.rsqrt(var + norm_eps)
-                    pooled = pooled * (norm_weight_offset + norm_weight.to(torch.float32))
+                    pooled = pooled * torch.rsqrt(var + resolved_norm._eps_value)
+                    if resolved_norm._weight is not None:
+                        pooled = pooled * (
+                            resolved_norm._weight_offset_value
+                            + resolved_norm._weight.to(torch.float32)
+                        )
 
                 if has_rope:
                     assert cos is not None

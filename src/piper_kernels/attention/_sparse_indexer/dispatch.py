@@ -562,6 +562,7 @@ def update_sparse_indexer_keys_dispatch_(  # noqa: PLR0913
     start_pos_scalar: int,
     cos: torch.Tensor | None,
     sin: torch.Tensor | None,
+    has_norm: bool,
     norm_weight: torch.Tensor | None,
     norm_eps: float,
     norm_weight_offset: float,
@@ -579,7 +580,7 @@ def update_sparse_indexer_keys_dispatch_(  # noqa: PLR0913
         return out_num_blocks
 
     has_tail = k_group > 1 and tail_keys is not None
-    has_norm = norm_weight is not None
+    has_norm_weight = has_norm and norm_weight is not None
     has_rope = cos is not None and sin is not None
     has_start_pos_tensor = start_pos is not None
     is_int8 = pooled_keys.dtype is torch.int8
@@ -609,7 +610,7 @@ def update_sparse_indexer_keys_dispatch_(  # noqa: PLR0913
     stride_tsb = tail_sin.stride(0) if has_tail and has_rope and tail_sin is not None else 0
     stride_tss = tail_sin.stride(1) if has_tail and has_rope and tail_sin is not None else 0
 
-    nw_buf = norm_weight if has_norm and norm_weight is not None else raw_keys
+    nw_buf = norm_weight if has_norm_weight and norm_weight is not None else raw_keys
     sp_buf = start_pos if has_start_pos_tensor and start_pos is not None else out_num_blocks
     stride_sp = start_pos.stride(0) if has_start_pos_tensor and start_pos is not None else 0
 
@@ -662,6 +663,7 @@ def update_sparse_indexer_keys_dispatch_(  # noqa: PLR0913
             norm_weight_offset,
             has_tail=has_tail,
             has_norm=has_norm,
+            has_norm_weight=has_norm_weight,
             has_rope=has_rope,
             has_start_pos_tensor=has_start_pos_tensor,
             quantize_int8=is_int8,

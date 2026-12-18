@@ -27,6 +27,7 @@ from piper_kernels.attention import (
 )
 from piper_kernels.ops import (
     MoERouterScoring,
+    Norm,
     causal_conv1d,
     gated_delta_net,
     hc_prepare,
@@ -666,15 +667,15 @@ def _bench_prepare_input(cfg: _BenchConfig) -> None:
             if res is not None:
                 kw["residual"] = res
             if nw is not None:
-                kw["norm_weight"] = nw
-                kw["norm_eps"] = 1e-6
-            if gate is not None:
-                if case.has_norm:
-                    kw["norm_gate"] = gate
-                    kw["norm_gate_type"] = case.gate_type
-                else:
-                    kw["input_gate"] = gate
-                    kw["input_gate_type"] = case.gate_type
+                kw["norm"] = Norm.rms(
+                    nw,
+                    eps=1e-6,
+                    gate=gate,
+                    gate_type="sigmoid" if case.gate_type == "sigmoid" else "silu",
+                )
+            elif gate is not None:
+                kw["input_gate"] = gate
+                kw["input_gate_type"] = case.gate_type
             if nout is not None:
                 kw["norm_out"] = nout
             fns.append(lambda x=x, w=w, kw=kw: prepare_input(x, w, **kw))
@@ -818,11 +819,12 @@ def _bench_linear_trellis(cfg: _BenchConfig) -> None:
             if case.with_norm
             else None
         )
+        norm = Norm.rms(nw) if nw is not None else None
         if case.with_norm and len(case.out_features) == 1:
             fns: list[Callable[[], object]] = [
                 (
-                    lambda inp=x, w=w_pool[s if cold else 0][0], nw_=nw: linear(
-                        prepare_input(inp, w, norm_weight=nw_), w
+                    lambda inp=x, w=w_pool[s if cold else 0][0], norm_=norm: linear(
+                        prepare_input(inp, w, norm=norm_), w
                     )
                 )
                 for s in range(pool_size)
@@ -836,8 +838,8 @@ def _bench_linear_trellis(cfg: _BenchConfig) -> None:
         else:
             fns = [
                 (
-                    lambda inp=x, ws=w_pool[s if cold else 0], nw_=nw: linear_projections(
-                        inp, ws, norm_weight=nw_
+                    lambda inp=x, ws=w_pool[s if cold else 0], norm_=norm: linear_projections(
+                        inp, ws, norm=norm_
                     )
                 )
                 for s in range(pool_size)
@@ -994,7 +996,7 @@ def _make_gdn_unfused_call(
 ) -> Callable[[], object]:
     case = inp.case
     qk_dim = case.h_k * case.d_k
-    norm_eps = 1e-6 if case.with_norm else None
+    norm = Norm.rms(inp.nw, eps=1e-6, gate=inp.z) if case.with_norm else None
 
     def _call() -> torch.Tensor:
         y = causal_conv1d(
@@ -1011,9 +1013,7 @@ def _make_gdn_unfused_call(
             inp.beta,
             a_log=inp.a_log,
             dt_bias=inp.dt_bias,
-            norm_weight=inp.nw,
-            norm_eps=norm_eps,
-            norm_gate=inp.z,
+            norm=norm,
             state=state,
             commit=case.commit,
         )
@@ -1028,7 +1028,7 @@ def _make_gdn_fused_call(
     cs_ring: torch.Tensor,
     state: torch.Tensor,
 ) -> Callable[[], object]:
-    norm_eps = 1e-6 if inp.case.with_norm else None
+    norm = Norm.rms(inp.nw, eps=1e-6, gate=inp.z) if inp.case.with_norm else None
     return lambda: gated_delta_net(
         inp.q,
         inp.k,
@@ -1037,9 +1037,7 @@ def _make_gdn_fused_call(
         inp.beta,
         a_log=inp.a_log,
         dt_bias=inp.dt_bias,
-        norm_weight=inp.nw,
-        norm_eps=norm_eps,
-        norm_gate=inp.z,
+        norm=norm,
         state=state,
         conv_weight=cw,
         conv_bias=cb,
@@ -1440,8 +1438,7 @@ def _make_hc_prepare_callables(
             residual=st,
             residual_scale=inj_prev,
             residual_scale_mode="hc_sigmoid",
-            norm_weight=nw,
-            norm_eps=1e-6,
+            norm=Norm.rms(nw, eps=1e-6),
         )
 
     slots = [s if cold else 0 for s in range(pool_size)]
