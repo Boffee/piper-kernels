@@ -8,7 +8,7 @@ from dataclasses import dataclass
 import torch
 import triton.language as tl
 
-from piper_kernels._rms_norm import rms_norm
+from piper_kernels._rms_norm import rms_norm_impl
 from piper_kernels._triton.runtime import cdiv, device_context, launch_serialized_kernel
 
 from .kernels import (
@@ -312,17 +312,7 @@ def run_all_reduce_epilogue_fallback(
     if ctx.warmup_only:
         return out_tensor if out_tensor is not None else reduced
     if epilogue.norm is not None:
-        norm = epilogue.norm
-        normed = rms_norm(
-            reduced,
-            norm._weight,
-            gate=norm._gate,
-            gate_type=norm._gate_type,
-            norm_before_gate=norm._norm_before_gate,
-            eps=norm._eps_value,
-            weight_offset=norm._weight_offset_value,
-            residual=epilogue.residual,
-        )
+        normed = rms_norm_impl(reduced, epilogue.norm, residual=epilogue.residual)
         if epilogue.residual is not None:
             torch.autograd.graph.increment_version(epilogue.residual)
         if out_tensor is not None:

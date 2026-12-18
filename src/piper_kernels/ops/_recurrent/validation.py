@@ -7,7 +7,7 @@ from dataclasses import dataclass
 
 import torch
 
-from piper_kernels._rms_norm import validate_rms_norm
+from piper_kernels._rms_norm import Norm, validate_rms_norm
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels._validation import (
     require_strided,
@@ -21,12 +21,11 @@ SUPPORTED_DTYPES: tuple[torch.dtype, ...] = (torch.float16, torch.bfloat16, torc
 
 @dataclass(frozen=True, slots=True)
 class ValidatedGdnArgs:
-    """Validated normalized scalars and 2-D conv weight for ``gated_delta_net``."""
+    """Validated normalized scalars, output norm, and 2-D conv weight for ``gated_delta_net``."""
 
     scale: float | None
     l2norm_eps: float
-    norm_eps: float | None
-    norm_weight_offset: float | None
+    norm: Norm | None
     conv_weight_2d: torch.Tensor | None
 
 
@@ -608,29 +607,35 @@ def _validate_gdn_out_norm(
     norm_gate: torch.Tensor | None,
     norm_gate_type: str,
     norm_before_gate: bool = True,
-) -> tuple[float | None, float | None]:
-    has_rms_norm = any(
-        arg is not None for arg in (norm_weight, norm_eps, norm_weight_offset, norm_gate)
-    )
-    if not has_rms_norm:
-        validate_rms_norm(
-            value, None, None, norm_gate_type, None, None, norm_before_gate=norm_before_gate
+    *,
+    prevalidated_norm: Norm | None = None,
+) -> Norm | None:
+    if prevalidated_norm is not None:
+        norm: Norm | None = prevalidated_norm
+    else:
+        has_rms_norm = any(
+            arg is not None for arg in (norm_weight, norm_eps, norm_weight_offset, norm_gate)
         )
-        return None, None
-    resolved_norm_eps, resolved_offset = validate_rms_norm(
-        value,
-        norm_weight,
-        norm_gate,
-        norm_gate_type,
-        norm_eps,
-        norm_weight_offset,
-        norm_before_gate=norm_before_gate,
-    )
-    if norm_weight is not None:
-        require_strided(norm_weight, name="norm_weight")
-    if norm_gate is not None:
-        require_strided(norm_gate, name="norm_gate")
-    return resolved_norm_eps, resolved_offset
+        if not has_rms_norm:
+            Norm.rms(
+                gate_type=norm_gate_type,  # type: ignore[arg-type]
+                norm_before_gate=norm_before_gate,
+            )
+            return None
+        norm = Norm.rms(
+            norm_weight,
+            eps=norm_eps,
+            weight_offset=norm_weight_offset,
+            gate=norm_gate,
+            gate_type=norm_gate_type,  # type: ignore[arg-type]
+            norm_before_gate=norm_before_gate,
+        )
+    validate_rms_norm(value, norm)
+    if norm._weight is not None:
+        require_strided(norm._weight, name="norm_weight")
+    if norm._gate is not None:
+        require_strided(norm._gate, name="norm_gate")
+    return norm
 
 
 def _validate_gdn_conv(  # noqa: PLR0913 - groups fused conv metadata validation in one helper
@@ -776,6 +781,7 @@ def validate_gated_delta_net(  # noqa: PLR0913, PLR0917 - mirrors custom_op sche
     norm_weight_offset: float | None,
     norm_gate: torch.Tensor | None,
     norm_gate_type: str,
+    norm_before_gate: bool = True,
     conv_weight: torch.Tensor | None = None,
     conv_bias: torch.Tensor | None = None,
     conv_state: torch.Tensor | None = None,
@@ -783,7 +789,8 @@ def validate_gated_delta_net(  # noqa: PLR0913, PLR0917 - mirrors custom_op sche
     conv_dilation: int = 1,
     conv_activation: str | None = "silu",
     update_pending: bool = False,
-    norm_before_gate: bool = True,
+    *,
+    prevalidated_norm: Norm | None = None,
 ) -> ValidatedGdnArgs:
     """Validate all ``gated_delta_net`` metadata before mutating any state."""
     resolved_scale, resolved_eps = _validate_gdn_scalar_flags(
@@ -795,7 +802,7 @@ def validate_gated_delta_net(  # noqa: PLR0913, PLR0917 - mirrors custom_op sche
     dtype = query.dtype
 
     _validate_gdn_softplus_params(a_log, dt_bias, has_g=g is not None, h_v=h_v, device=device)
-    resolved_norm_eps, resolved_norm_offset = _validate_gdn_out_norm(
+    resolved_norm = _validate_gdn_out_norm(
         value,
         norm_weight,
         norm_eps,
@@ -803,6 +810,7 @@ def validate_gated_delta_net(  # noqa: PLR0913, PLR0917 - mirrors custom_op sche
         norm_gate,
         norm_gate_type,
         norm_before_gate,
+        prevalidated_norm=prevalidated_norm,
     )
 
     _validate_gdn_pending(
@@ -894,8 +902,7 @@ def validate_gated_delta_net(  # noqa: PLR0913, PLR0917 - mirrors custom_op sche
     return ValidatedGdnArgs(
         scale=resolved_scale,
         l2norm_eps=resolved_eps,
-        norm_eps=resolved_norm_eps,
-        norm_weight_offset=resolved_norm_offset,
+        norm=resolved_norm,
         conv_weight_2d=conv_weight_2d,
     )
 

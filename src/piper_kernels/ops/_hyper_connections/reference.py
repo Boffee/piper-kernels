@@ -16,7 +16,7 @@ from torch.nn import functional as F  # noqa: N812
 from piper_kernels._rms_norm.reference import (
     ResidualScaleMode,
     apply_residual_combine_reference,
-    rms_norm_reference,
+    apply_rms_norm_reference,
 )
 from piper_kernels._rms_norm.validation import Norm, validate_norm_instance
 from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
@@ -149,11 +149,9 @@ def hc_prepare_reference(  # noqa: PLR0913
     )
     with _autocast_disabled(x.device):
         if resolved_norm is not None:
-            x_streams = rms_norm_reference(
+            x_streams = apply_rms_norm_reference(
                 x,
-                resolved_norm._weight,
-                eps=resolved_norm._eps_value,
-                weight_offset=resolved_norm._weight_offset_value,
+                resolved_norm,
                 residual=residual,
                 residual_scale=residual_scale,
                 residual_scale_mode=residual_scale_mode,

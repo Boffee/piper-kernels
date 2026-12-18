@@ -11,10 +11,9 @@ import torch
 
 from piper_kernels._rms_norm import (
     Norm,
-    NormGateType,
+    apply_rms_norm_reference,
     can_launch_rms_norm,
     collapse_outer_dims,
-    rms_norm_reference,
     rms_norm_triton,
 )
 from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
@@ -309,25 +308,8 @@ def _apply_out_norm_fallback(
     gate = out_norm._gate
     if (gate is None or gate.stride(-1) == 1) and can_launch_rms_norm(raw_output, gate, None):
         output = torch.empty(raw_output.shape, dtype=output_dtype, device=raw_output.device)
-        return rms_norm_triton(
-            raw_output,
-            out_norm._weight,
-            gate=gate,
-            gate_type=out_norm._gate_type,
-            norm_before_gate=out_norm._norm_before_gate,
-            eps=out_norm._eps_value,
-            weight_offset=out_norm._weight_offset_value,
-            out=output,
-        )
-    return rms_norm_reference(
-        raw_output,
-        out_norm._weight,
-        gate=gate,
-        gate_type=out_norm._gate_type,
-        norm_before_gate=out_norm._norm_before_gate,
-        eps=out_norm._eps_value,
-        weight_offset=out_norm._weight_offset_value,
-    ).to(output_dtype)
+        return rms_norm_triton(raw_output, out_norm, out=output)
+    return apply_rms_norm_reference(raw_output, out_norm).to(output_dtype)
 
 
 def _launch_gdn_recurrent(  # noqa: PLR0913, PLR0915 - maps validated operands to gdn_recurrent_kernel
@@ -1031,12 +1013,7 @@ def launch_gated_delta_net(  # noqa: PLR0913 - validated gated_delta_net operand
     scale: float,
     use_qk_l2norm: bool,
     l2norm_eps: float,
-    norm_weight: torch.Tensor | None = None,
-    norm_eps: float | None = None,
-    norm_weight_offset: float = 0.0,
-    norm_gate: torch.Tensor | None = None,
-    norm_gate_type: NormGateType = "silu",
-    norm_before_gate: bool = True,
+    norm: Norm | None = None,
     state: torch.Tensor | None,
     state_indices: torch.Tensor | None,
     pending_key: torch.Tensor | None,
@@ -1072,18 +1049,7 @@ def launch_gated_delta_net(  # noqa: PLR0913 - validated gated_delta_net operand
         return torch.empty((batch, 0, h_v, d_v), dtype=query.dtype, device=query.device)
 
     be = select_recurrent_backend(target, backend)
-    out_norm = (
-        Norm.rms(
-            norm_weight,
-            eps=norm_eps,
-            weight_offset=norm_weight_offset,
-            gate=norm_gate,
-            gate_type=norm_gate_type,
-            norm_before_gate=norm_before_gate,
-        )
-        if norm_eps is not None
-        else None
-    )
+    out_norm = norm
 
     commit_conv = commit or update_pending
     # Fuse conv1d inline into gdn_recurrent_kernel when K <= 4, dilation == 1, and any

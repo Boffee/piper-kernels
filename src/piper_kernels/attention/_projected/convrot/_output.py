@@ -113,9 +113,8 @@ def prepare_chunk_projector(
                 convrot_int8_dispatch.rms_norm_rotate_quantize_input(
                     chunk_2d,
                     group_size,
-                    has_rms_norm=False,
-                    norm_gate_2d=gate_2d,
-                    norm_gate_type="sigmoid",
+                    input_gate_2d=gate_2d,
+                    input_gate_type="sigmoid",
                     gate_broadcast_width=gate_broadcast,
                     input_scale=output_input_scale,
                     out=prepared,

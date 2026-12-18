@@ -6,7 +6,7 @@ from collections.abc import Sequence
 
 import torch
 
-from piper_kernels._rms_norm.reference import rms_norm_reference
+from piper_kernels._rms_norm.reference import apply_rms_norm_reference
 from piper_kernels._rms_norm.validation import Norm, validate_norm_instance
 
 
@@ -55,15 +55,11 @@ def all_reduce_reference(
         ).to(dtype=first.dtype)
     if resolved_norm is None:
         return reduced
-    return rms_norm_reference(
-        reduced,
-        None if resolved_norm._weight is None else resolved_norm._weight.to(device=first.device),
-        gate=None if resolved_norm._gate is None else resolved_norm._gate.to(device=first.device),
-        gate_type=resolved_norm._gate_type,
-        norm_before_gate=resolved_norm._norm_before_gate,
-        eps=resolved_norm._eps_value,
-        weight_offset=resolved_norm._weight_offset_value,
+    norm_on_dev = resolved_norm._with_tensors(
+        weight=None if resolved_norm._weight is None else resolved_norm._weight.to(first.device),
+        gate=None if resolved_norm._gate is None else resolved_norm._gate.to(first.device),
     )
+    return apply_rms_norm_reference(reduced, norm_on_dev)
 
 
 def reduce_scatter_reference(

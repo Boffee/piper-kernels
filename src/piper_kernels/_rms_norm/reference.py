@@ -8,7 +8,7 @@ from typing import Literal
 import torch
 from torch.nn import functional as F  # noqa: N812
 
-from .validation import NormGateType
+from .validation import Norm, NormGateType
 
 type ResidualScaleMode = Literal["identity", "hc_sigmoid"]
 
@@ -106,9 +106,37 @@ def rms_norm_reference(  # noqa: PLR0913
         return out.to(x.dtype)
 
 
+def apply_rms_norm_reference(
+    x: torch.Tensor,
+    norm: Norm,
+    *,
+    residual: torch.Tensor | None = None,
+    residual_scale: torch.Tensor | None = None,
+    residual_scale_mode: ResidualScaleMode = "identity",
+    residual_aux: torch.Tensor | None = None,
+    residual_aux_gate: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Apply :func:`rms_norm_reference` from a validated :class:`Norm` specification."""
+    return rms_norm_reference(
+        x,
+        norm._weight,
+        gate=norm._gate,
+        gate_type=norm._gate_type,
+        norm_before_gate=norm._norm_before_gate,
+        eps=norm._eps_value,
+        weight_offset=norm._weight_offset_value,
+        residual=residual,
+        residual_scale=residual_scale,
+        residual_scale_mode=residual_scale_mode,
+        residual_aux=residual_aux,
+        residual_aux_gate=residual_aux_gate,
+    )
+
+
 __all__ = [
     "NormGateType",
     "ResidualScaleMode",
     "apply_residual_combine_reference",
+    "apply_rms_norm_reference",
     "rms_norm_reference",
 ]

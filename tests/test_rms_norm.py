@@ -914,16 +914,11 @@ def test_rms_norm_residual_only_triton_and_ttir_writes(device: str, hidden_dim: 
         ret = rms_norm_triton.rms_norm_triton(
             x,
             None,
-            gate=None,
-            gate_type="silu",
-            eps=1e-6,
-            weight_offset=0.0,
             residual=res,
             residual_scale=rs,
             residual_scale_mode="hc_sigmoid",
             residual_aux=aux,
             residual_aux_gate=ag,
-            apply_norm=False,
         )
         apply_residual_combine_reference(
             x,
@@ -1084,6 +1079,8 @@ def test_norm_factory_and_rms_norm_validation() -> None:
         Norm.layer(bias=1.0)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="gate_type"):
         Norm.rms(gate_type="tanh")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="gate_type requires gate"):
+        Norm.rms(gate_type="sigmoid")
     with pytest.raises(TypeError, match="norm_before_gate must be a bool"):
         Norm.rms(gate=g, norm_before_gate=0)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="norm_before_gate=False requires gate"):

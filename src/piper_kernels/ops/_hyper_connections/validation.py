@@ -74,11 +74,7 @@ class HcPrologue:
         resolved_norm = (
             self.norm
             if (self.norm is None or self.norm._weight is None)
-            else Norm.rms(
-                _resolve(self.norm._weight),
-                eps=self.norm._eps_opt,
-                weight_offset=self.norm._weight_offset_opt,
-            )
+            else self.norm._with_tensors(weight=_resolve(self.norm._weight))
         )
         return HcPrologue(
             residual=self.residual,
@@ -360,11 +356,7 @@ def validate_hc_prepare(  # noqa: PLR0913
     if has_prologue:
         validate_rms_norm(
             x,
-            norm_weight,
-            None,
-            "silu",
-            None if resolved_norm is None else resolved_norm._eps_value,
-            None if resolved_norm is None else resolved_norm._weight_offset_value,
+            resolved_norm,
             residual,
             residual_scale=residual_scale,
             residual_scale_mode=residual_scale_mode,

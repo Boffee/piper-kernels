@@ -244,14 +244,15 @@ def _validate_gdn_call(  # noqa: PLR0913 - mirrors gated_delta_net custom_op sch
     norm_weight_offset: float | None,
     norm_gate: torch.Tensor | None,
     norm_gate_type: str,
-    conv_weight: torch.Tensor | None,
-    conv_bias: torch.Tensor | None,
-    conv_state: torch.Tensor | None,
-    conv_state_pos: torch.Tensor | None,
-    conv_dilation: int,
-    conv_activation: str | None,
-    update_pending: bool = False,
     norm_before_gate: bool = True,
+    conv_weight: torch.Tensor | None = None,
+    conv_bias: torch.Tensor | None = None,
+    conv_state: torch.Tensor | None = None,
+    conv_state_pos: torch.Tensor | None = None,
+    conv_dilation: int = 1,
+    conv_activation: str | None = "silu",
+    update_pending: bool = False,
+    prevalidated_norm: Norm | None = None,
     check_target: bool | None = None,
     consume_prevalidated: bool = False,
 ) -> tuple[ValidatedGdnArgs, tuple[torch.Tensor | None, ...], bool]:
@@ -306,6 +307,7 @@ def _validate_gdn_call(  # noqa: PLR0913 - mirrors gated_delta_net custom_op sch
         norm_weight_offset,
         norm_gate,
         norm_gate_type,
+        norm_before_gate,
         conv_weight,
         conv_bias,
         conv_state,
@@ -313,7 +315,7 @@ def _validate_gdn_call(  # noqa: PLR0913 - mirrors gated_delta_net custom_op sch
         conv_dilation,
         conv_activation,
         update_pending,
-        norm_before_gate,
+        prevalidated_norm=prevalidated_norm,
     )
     fake_or_compiling = (
         is_fake_or_compiling(tensors) if check_target is None else (not check_target)
@@ -361,6 +363,7 @@ def _gated_delta_net_op(  # noqa: PLR0913, PLR0917 - PyTorch custom_op schema re
     norm_weight_offset: float | None,
     norm_gate: torch.Tensor | None,
     norm_gate_type: str,
+    norm_before_gate: bool = True,
     conv_weight: torch.Tensor | None = None,
     conv_bias: torch.Tensor | None = None,
     conv_state: torch.Tensor | None = None,
@@ -368,7 +371,6 @@ def _gated_delta_net_op(  # noqa: PLR0913, PLR0917 - PyTorch custom_op schema re
     conv_dilation: int = 1,
     conv_activation: str | None = "silu",
     update_pending: bool = False,
-    norm_before_gate: bool = True,
 ) -> torch.Tensor:
     validated, _, _ = _validate_gdn_call(
         query,
@@ -394,6 +396,7 @@ def _gated_delta_net_op(  # noqa: PLR0913, PLR0917 - PyTorch custom_op schema re
         norm_weight_offset=norm_weight_offset,
         norm_gate=norm_gate,
         norm_gate_type=norm_gate_type,
+        norm_before_gate=norm_before_gate,
         conv_weight=conv_weight,
         conv_bias=conv_bias,
         conv_state=conv_state,
@@ -401,7 +404,6 @@ def _gated_delta_net_op(  # noqa: PLR0913, PLR0917 - PyTorch custom_op schema re
         conv_dilation=conv_dilation,
         conv_activation=conv_activation,
         update_pending=update_pending,
-        norm_before_gate=norm_before_gate,
         consume_prevalidated=True,
     )
 
@@ -412,7 +414,6 @@ def _gated_delta_net_op(  # noqa: PLR0913, PLR0917 - PyTorch custom_op schema re
         return torch.empty((batch, seq_len, h_v, d_v), dtype=query.dtype, device=query.device)
 
     resolved_scale = (d_k**-0.5) if validated.scale is None else validated.scale
-    gate_type: NormGateType = "silu" if norm_gate_type == "silu" else "sigmoid"
     conv_act: Literal["silu"] | None = "silu" if conv_activation == "silu" else None
     return dispatch.launch_gated_delta_net(
         query,
@@ -425,14 +426,7 @@ def _gated_delta_net_op(  # noqa: PLR0913, PLR0917 - PyTorch custom_op schema re
         scale=resolved_scale,
         use_qk_l2norm=use_qk_l2norm,
         l2norm_eps=validated.l2norm_eps,
-        norm_weight=norm_weight,
-        norm_eps=validated.norm_eps,
-        norm_weight_offset=(
-            0.0 if validated.norm_weight_offset is None else validated.norm_weight_offset
-        ),
-        norm_gate=norm_gate,
-        norm_gate_type=gate_type,
-        norm_before_gate=norm_before_gate,
+        norm=validated.norm,
         state=state,
         state_indices=state_indices,
         pending_key=pending_key,
@@ -476,6 +470,7 @@ def _gated_delta_net_fake(  # noqa: PLR0913, PLR0917 - mirrors custom_op schema
     norm_weight_offset: float | None,
     norm_gate: torch.Tensor | None,
     norm_gate_type: str,
+    norm_before_gate: bool = True,
     conv_weight: torch.Tensor | None = None,
     conv_bias: torch.Tensor | None = None,
     conv_state: torch.Tensor | None = None,
@@ -483,7 +478,6 @@ def _gated_delta_net_fake(  # noqa: PLR0913, PLR0917 - mirrors custom_op schema
     conv_dilation: int = 1,
     conv_activation: str | None = "silu",
     update_pending: bool = False,
-    norm_before_gate: bool = True,
 ) -> torch.Tensor:
     _validate_gdn_call(
         query,
@@ -509,6 +503,7 @@ def _gated_delta_net_fake(  # noqa: PLR0913, PLR0917 - mirrors custom_op schema
         norm_weight_offset=norm_weight_offset,
         norm_gate=norm_gate,
         norm_gate_type=norm_gate_type,
+        norm_before_gate=norm_before_gate,
         conv_weight=conv_weight,
         conv_bias=conv_bias,
         conv_state=conv_state,
@@ -516,7 +511,6 @@ def _gated_delta_net_fake(  # noqa: PLR0913, PLR0917 - mirrors custom_op schema
         conv_dilation=conv_dilation,
         conv_activation=conv_activation,
         update_pending=update_pending,
-        norm_before_gate=norm_before_gate,
         check_target=False,
     )
     return torch.empty(
@@ -689,6 +683,7 @@ def gated_delta_net(  # noqa: PLR0913 - unified decode/prefill/MTP operator sign
         norm_weight_offset=norm_weight_offset,
         norm_gate=norm_gate,
         norm_gate_type=norm_gate_type,
+        norm_before_gate=norm_before_gate,
         conv_weight=conv_weight,
         conv_bias=conv_bias,
         conv_state=conv_state,
@@ -696,7 +691,7 @@ def gated_delta_net(  # noqa: PLR0913 - unified decode/prefill/MTP operator sign
         conv_dilation=conv_dilation,
         conv_activation=conv_activation,
         update_pending=update_pending,
-        norm_before_gate=norm_before_gate,
+        prevalidated_norm=resolved_norm,
     )
     op_args = (
         query,
@@ -718,10 +713,11 @@ def gated_delta_net(  # noqa: PLR0913 - unified decode/prefill/MTP operator sign
         a_log,
         dt_bias,
         norm_weight,
-        validated.norm_eps,
-        validated.norm_weight_offset,
+        norm_eps,
+        norm_weight_offset,
         norm_gate,
         norm_gate_type,
+        norm_before_gate,
         conv_weight,
         conv_bias,
         conv_state,
@@ -729,7 +725,6 @@ def gated_delta_net(  # noqa: PLR0913 - unified decode/prefill/MTP operator sign
         conv_dilation,
         conv_activation,
         update_pending,
-        norm_before_gate,
     )
     with _PREVALIDATED_GDN.bind(tensors, None if fake_or_compiling else validated):
         return torch.ops.piper_kernels.gated_delta_net.default(*op_args)

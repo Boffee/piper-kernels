@@ -77,41 +77,6 @@ class NormSpec:
     flatten_groups: bool = False
     gate_broadcast_width: int = 1
 
-    @property
-    def has_rms_norm(self) -> bool:
-        """Whether RMSNorm is enabled."""
-        return self.norm is not None
-
-    @property
-    def weight(self) -> torch.Tensor | None:
-        """Optional RMSNorm scale tensor."""
-        return None if self.norm is None else self.norm._weight
-
-    @property
-    def eps(self) -> float:
-        """RMSNorm variance stabilization epsilon."""
-        return 1e-6 if self.norm is None else self.norm._eps_value
-
-    @property
-    def weight_offset(self) -> float:
-        """Additive offset applied to ``weight``."""
-        return 0.0 if self.norm is None else self.norm._weight_offset_value
-
-    @property
-    def gate(self) -> torch.Tensor | None:
-        """Effective gating tensor (``norm.gate`` when normalizing, else ``input_gate``)."""
-        return self.input_gate if self.norm is None else self.norm._gate
-
-    @property
-    def gate_type(self) -> NormGateType:
-        """Effective gate activation type."""
-        return self.input_gate_type if self.norm is None else self.norm._gate_type
-
-    @property
-    def norm_before_gate(self) -> bool:
-        """Whether RMSNorm precedes gating."""
-        return True if self.norm is None else self.norm._norm_before_gate
-
 
 @dataclass(frozen=True, slots=True)
 class CollectiveSpec:
@@ -386,16 +351,8 @@ def parse_norm_spec(
         val_x, val_gate, val_res = input, norm_gate, residual
     gate_broadcast_width = 1
     if norm is not None:
-        validate_rms_norm(
-            val_x,
-            norm._weight,
-            val_gate,
-            norm._gate_type,
-            norm._eps_value,
-            norm._weight_offset_value,
-            val_res,
-            norm_before_gate=norm._norm_before_gate,
-        )
+        val_norm = norm if val_gate is norm._gate else norm._with_tensors(gate=val_gate)
+        validate_rms_norm(val_x, val_norm, val_res)
     else:
         if residual is not None:
             if input.dtype not in (torch.float16, torch.bfloat16, torch.float32):
@@ -424,7 +381,8 @@ def parse_norm_spec(
         gate_broadcast_width=gate_broadcast_width,
     )
     if reject_autograd or residual is not None or norm_out is not None:
-        _reject_autograd(input, spec.weight, spec.gate, residual, norm_out, operator=operator)
+        effective_gate = input_gate if norm is None else norm_gate
+        _reject_autograd(input, norm_weight, effective_gate, residual, norm_out, operator=operator)
     return spec
 
 
@@ -468,12 +426,13 @@ def parse_collective_spec(
     )
     _validate_collective_input(input, mb.device)
     if norm_spec is not None:
-        if norm_spec.weight is not None and (
-            norm_spec.weight.is_neg() or norm_spec.weight.is_conj()
-        ):
+        norm = norm_spec.norm
+        norm_weight = None if norm is None else norm._weight
+        eff_gate = norm_spec.input_gate if norm is None else norm._gate
+        if norm_weight is not None and (norm_weight.is_neg() or norm_weight.is_conj()):
             raise ValueError("norm.weight must not use negated or conjugated views with mailbox")
-        if norm_spec.gate is not None and (norm_spec.gate.is_neg() or norm_spec.gate.is_conj()):
-            gate_name = "norm.gate" if norm_spec.has_rms_norm else "input_gate"
+        if eff_gate is not None and (eff_gate.is_neg() or eff_gate.is_conj()):
+            gate_name = "norm.gate" if norm is not None else "input_gate"
             raise ValueError(f"{gate_name} must not use negated or conjugated views with mailbox")
         if norm_spec.residual is not None:
             check_tensor_mutability(norm_spec.residual, name="residual")

@@ -302,13 +302,18 @@ def _apply_norm_or_residual_fallback(
     input: torch.Tensor,  # noqa: A002
     norm_spec: NormSpec,
 ) -> torch.Tensor:
-    if norm_spec.has_rms_norm:
+    norm = norm_spec.norm
+    if norm is not None:
         if norm_spec.grouped_in_row and not norm_spec.flatten_groups:
-            assert norm_spec.weight is not None
-            assert norm_spec.weight.ndim == 2
-            g, h = norm_spec.weight.shape
+            assert norm._weight is not None
+            assert norm._weight.ndim == 2
+            g, h = norm._weight.shape
             x_in = input.unflatten(-1, (g, h))
-            gate_in = None if norm_spec.gate is None else norm_spec.gate.unflatten(-1, (g, h))
+            norm_in = (
+                norm
+                if norm._gate is None
+                else norm._with_tensors(gate=norm._gate.unflatten(-1, (g, h)))
+            )
             res_in = (
                 None if norm_spec.residual is None else norm_spec.residual.unflatten(-1, (g, h))
             )
@@ -318,17 +323,7 @@ def _apply_norm_or_residual_fallback(
                 else None
             )
             with _autocast_disabled(input.device):
-                out_unflat = rms_norm_impl(
-                    x_in,
-                    norm_spec.weight,
-                    gate=gate_in,
-                    gate_type=norm_spec.gate_type,
-                    norm_before_gate=norm_spec.norm_before_gate,
-                    eps=norm_spec.eps,
-                    weight_offset=norm_spec.weight_offset,
-                    residual=res_in,
-                    out=direct_out,
-                )
+                out_unflat = rms_norm_impl(x_in, norm_in, residual=res_in, out=direct_out)
             wrote_directly = direct_out is not None and out_unflat is direct_out
             out = out_unflat.flatten(-2)
         else:
@@ -338,17 +333,7 @@ def _apply_norm_or_residual_fallback(
                 else None
             )
             with _autocast_disabled(input.device):
-                out = rms_norm_impl(
-                    input,
-                    norm_spec.weight,
-                    gate=norm_spec.gate,
-                    gate_type=norm_spec.gate_type,
-                    norm_before_gate=norm_spec.norm_before_gate,
-                    eps=norm_spec.eps,
-                    weight_offset=norm_spec.weight_offset,
-                    residual=norm_spec.residual,
-                    out=direct_out,
-                )
+                out = rms_norm_impl(input, norm, residual=norm_spec.residual, out=direct_out)
             wrote_directly = direct_out is not None and out is direct_out
         if norm_spec.norm_out is not None and input.device.type != "meta":
             if wrote_directly:
@@ -368,9 +353,12 @@ def _apply_norm_or_residual_fallback(
             updated = (residual.to(torch.float32) + current.to(torch.float32)).to(residual.dtype)
             residual.copy_(updated)
             current = updated
-    if norm_spec.gate is not None:
+    if norm_spec.input_gate is not None:
         return _apply_input_gate(
-            current, norm_spec.gate, norm_spec.gate_type, norm_spec.gate_broadcast_width
+            current,
+            norm_spec.input_gate,
+            norm_spec.input_gate_type,
+            norm_spec.gate_broadcast_width,
         )
     return current
 
@@ -386,14 +374,15 @@ def apply_collective_norm_or_residual(
     mb = collective_spec.mailbox
     if norm_spec is None:
         return all_reduce(input, mb, timeout_ns=collective_spec.timeout_ns)
-    if norm_spec.weight is not None and norm_spec.weight.ndim == 2:
+    norm = norm_spec.norm
+    if norm is not None and norm._weight is not None and norm._weight.ndim == 2:
         reduced = all_reduce(input, mb, timeout_ns=collective_spec.timeout_ns)
         return (
             (reduced.flatten(-2) if norm_spec.flatten_groups else reduced)
             if mb._is_warmup_only()
             else _apply_norm_or_residual_fallback(reduced, norm_spec)
         )
-    if not norm_spec.has_rms_norm and norm_spec.gate is not None:
+    if norm is None and norm_spec.input_gate is not None:
         reduced = all_reduce(
             input,
             mb,
@@ -404,7 +393,10 @@ def apply_collective_norm_or_residual(
             reduced
             if mb._is_warmup_only()
             else _apply_input_gate(
-                reduced, norm_spec.gate, norm_spec.gate_type, norm_spec.gate_broadcast_width
+                reduced,
+                norm_spec.input_gate,
+                norm_spec.input_gate_type,
+                norm_spec.gate_broadcast_width,
             )
         )
     norm_out = norm_spec.norm_out
@@ -414,7 +406,7 @@ def apply_collective_norm_or_residual(
         mb,
         out=out_arg,
         residual=norm_spec.residual,
-        norm=norm_spec.norm,
+        norm=norm,
         timeout_ns=collective_spec.timeout_ns,
     )
     if not mb._is_warmup_only() and norm_out is not None and out_arg is None and result.numel() > 0:
@@ -453,13 +445,14 @@ def _try_fused_convrot_int8_collective(
     collective_spec: CollectiveSpec,
     norm_spec: NormSpec | None,
 ) -> PreparedActivation | None:
+    norm = None if norm_spec is None else norm_spec.norm
     if (
         input.device.type != "cuda"
         or _in_fake_mode()
         or isinstance(rows, torch.SymInt)
         or isinstance(in_features, torch.SymInt)
-        or (norm_spec is not None and norm_spec.weight is not None and norm_spec.weight.ndim == 2)
-        or (norm_spec is not None and not norm_spec.has_rms_norm and norm_spec.gate is not None)
+        or (norm is not None and norm._weight is not None and norm._weight.ndim == 2)
+        or (norm_spec is not None and norm is None and norm_spec.input_gate is not None)
         or not runtime.supports_device(input.device)
     ):
         return None
@@ -495,18 +488,20 @@ def _try_fused_convrot_int8_collective(
         if (norm_spec is None or norm_spec.residual is None)
         else _as_2d_view(norm_spec.residual, rows, in_features)
     )
-    gate_2d: torch.Tensor | None = None
-    if norm_spec is not None and norm_spec.gate is not None:
-        if can_view_2d(norm_spec.gate):
-            gate_2d = _as_2d_view(norm_spec.gate, rows, in_features)
+    norm_2d = norm
+    if norm is not None and norm._gate is not None:
+        raw_gate = norm._gate
+        if can_view_2d(raw_gate):
+            gate_2d = _as_2d_view(raw_gate, rows, in_features)
         elif warmup_only:
             gate_2d = torch.empty(
                 (rows, in_features),
-                dtype=norm_spec.gate.dtype,
-                device=norm_spec.gate.device,
+                dtype=raw_gate.dtype,
+                device=raw_gate.device,
             )
         else:
-            gate_2d = _as_2d_view(norm_spec.gate.contiguous(), rows, in_features)
+            gate_2d = _as_2d_view(raw_gate.contiguous(), rows, in_features)
+        norm_2d = norm._with_tensors(gate=gate_2d)
     norm_out_2d = (
         None
         if (norm_spec is None or norm_spec.norm_out is None)
@@ -527,13 +522,7 @@ def _try_fused_convrot_int8_collective(
             is_p2p_push=mb.transport == "p2p_push",
             timeout_ns=collective_spec.timeout_ns,
             residual_2d=res_2d,
-            has_rms_norm=False if norm_spec is None else norm_spec.has_rms_norm,
-            norm_weight=None if norm_spec is None else norm_spec.weight,
-            norm_eps=1e-6 if norm_spec is None else norm_spec.eps,
-            norm_weight_offset=0.0 if norm_spec is None else norm_spec.weight_offset,
-            norm_gate_2d=gate_2d,
-            norm_gate_type="silu" if norm_spec is None else norm_spec.gate_type,
-            norm_before_gate=True if norm_spec is None else norm_spec.norm_before_gate,
+            norm=norm_2d,
             norm_out_2d=norm_out_2d,
             input_scale=input_scale_source,
             warmup_only=warmup_only,
@@ -566,12 +555,15 @@ def _try_fused_convrot_int8_norm(
     input_scale_source: torch.Tensor | None,
     norm_spec: NormSpec,
 ) -> PreparedActivation | None:
+    norm = norm_spec.norm
+    raw_weight = None if norm is None else norm._weight
+    raw_gate = norm_spec.input_gate if norm is None else norm._gate
     is_compiling = torch.compiler.is_compiling()
     is_standalone_fake = (not is_compiling) and _in_fake_mode()
     flatten_groups = norm_spec.flatten_groups
     grouped_ok = True
-    if norm_spec.weight is not None and norm_spec.weight.ndim == 2:
-        g_dim, h_dim = norm_spec.weight.shape
+    if raw_weight is not None and raw_weight.ndim == 2:
+        g_dim, h_dim = raw_weight.shape
         if isinstance(g_dim, torch.SymInt) or isinstance(h_dim, torch.SymInt):
             grouped_ok = False
         elif norm_spec.grouped_in_row:
@@ -588,7 +580,7 @@ def _try_fused_convrot_int8_norm(
             norm_spec.residual is None
             or can_view_2d(norm_spec.residual, flatten_groups=flatten_groups)
         )
-        and (norm_spec.gate is None or can_view_2d(norm_spec.gate, flatten_groups=flatten_groups))
+        and (raw_gate is None or can_view_2d(raw_gate, flatten_groups=flatten_groups))
         and (
             norm_spec.norm_out is None
             or can_view_2d(norm_spec.norm_out, flatten_groups=flatten_groups)
@@ -596,9 +588,7 @@ def _try_fused_convrot_int8_norm(
     )
     if triton_ok and not is_compiling:
         read_tensors = tuple(
-            t
-            for t in (input, norm_spec.weight, norm_spec.gate, input_scale_source)
-            if t is not None
+            t for t in (input, raw_weight, raw_gate, input_scale_source) if t is not None
         )
         if any(t.is_neg() or t.is_conj() for t in read_tensors):
             triton_ok = False
@@ -606,14 +596,14 @@ def _try_fused_convrot_int8_norm(
         return None
     inp = torch.resolve_neg(torch.resolve_conj(input)) if is_compiling else input
     n_weight = (
-        torch.resolve_neg(torch.resolve_conj(norm_spec.weight))
-        if is_compiling and norm_spec.weight is not None
-        else norm_spec.weight
+        torch.resolve_neg(torch.resolve_conj(raw_weight))
+        if is_compiling and raw_weight is not None
+        else raw_weight
     )
     n_gate = (
-        torch.resolve_neg(torch.resolve_conj(norm_spec.gate))
-        if is_compiling and norm_spec.gate is not None
-        else norm_spec.gate
+        torch.resolve_neg(torch.resolve_conj(raw_gate))
+        if is_compiling and raw_gate is not None
+        else raw_gate
     )
     static_scale = (
         torch.resolve_neg(torch.resolve_conj(input_scale_source))
@@ -641,18 +631,15 @@ def _try_fused_convrot_int8_norm(
         if norm_spec.norm_out is None
         else _as_2d_view(norm_spec.norm_out, rows, in_features, flatten_groups=flatten_groups)
     )
+    norm_2d = None if norm is None else norm._with_tensors(weight=n_weight, gate=gate_2d)
     with _autocast_disabled(input.device):
         q_2d, s_1d = int8_weight_dispatch.rms_norm_rotate_quantize_input(
             inp_2d,
             group_size,
             residual_2d=res_2d,
-            has_rms_norm=norm_spec.has_rms_norm,
-            norm_weight=n_weight,
-            norm_eps=norm_spec.eps,
-            norm_weight_offset=norm_spec.weight_offset,
-            norm_gate_2d=gate_2d,
-            norm_gate_type=norm_spec.gate_type,
-            norm_before_gate=norm_spec.norm_before_gate,
+            norm=norm_2d,
+            input_gate_2d=gate_2d if norm is None else None,
+            input_gate_type=norm_spec.input_gate_type,
             gate_broadcast_width=norm_spec.gate_broadcast_width,
             norm_out_2d=norm_out_2d,
             input_scale=static_scale,
@@ -1042,7 +1029,9 @@ def prepare_projection_inputs(
     prep_norm_spec = norm_spec
     prep_collective_spec = collective_spec
     if (norm_spec is not None or collective_spec is not None) and num_unique_descriptors > 1:
-        can_fuse_norm_out = norm_spec is not None and norm_spec.has_rms_norm and activation is None
+        can_fuse_norm_out = (
+            norm_spec is not None and norm_spec.norm is not None and activation is None
+        )
         quant_spec = (
             next((s for s in prepared_specs if s[3][0] == "convrot_int8"), None)
             if can_fuse_norm_out

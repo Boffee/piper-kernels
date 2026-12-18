@@ -18,6 +18,7 @@ from piper_kernels._input_activations import (
     activation_name,
     activation_width,
 )
+from piper_kernels._rms_norm import Norm, NormGateType
 from piper_kernels._triton.grid import supports_warp32_rotation, warp32_launch_config
 from piper_kernels._triton.runtime import cdiv as _cdiv
 from piper_kernels._triton.runtime import device_context
@@ -483,13 +484,9 @@ def rms_norm_rotate_quantize_input(  # noqa: PLR0913 - public fused norm+prep si
     group_size: int,
     *,
     residual_2d: torch.Tensor | None = None,
-    has_rms_norm: bool = True,
-    norm_weight: torch.Tensor | None = None,
-    norm_eps: float = 1e-6,
-    norm_weight_offset: float = 0.0,
-    norm_gate_2d: torch.Tensor | None = None,
-    norm_gate_type: str = "silu",
-    norm_before_gate: bool = True,
+    norm: Norm | None = None,
+    input_gate_2d: torch.Tensor | None = None,
+    input_gate_type: NormGateType = "sigmoid",
     gate_broadcast_width: int = 1,
     norm_out_2d: torch.Tensor | None = None,
     input_scale: torch.Tensor | None = None,
@@ -499,6 +496,13 @@ def rms_norm_rotate_quantize_input(  # noqa: PLR0913 - public fused norm+prep si
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Launch fused ``(residual_add +) (rms_norm +) (gate +) ConvRot + INT8`` on GPU."""
     resolved = AcceleratorTarget.from_device(input_2d.device) if target is None else target
+    has_rms_norm = norm is not None
+    norm_weight = None if norm is None else norm._weight
+    norm_eps = 1e-6 if norm is None else norm._eps_value
+    norm_weight_offset = 0.0 if norm is None else norm._weight_offset_value
+    norm_gate_2d = input_gate_2d if norm is None else norm._gate
+    norm_gate_type: NormGateType = input_gate_type if norm is None else norm._gate_type
+    norm_before_gate = True if norm is None else norm._norm_before_gate
     rows, row_width = input_2d.shape
     row_width_int = int(row_width)
     q_out, scale_out = _resolve_fused_norm_buffers(
@@ -614,13 +618,7 @@ def all_reduce_rms_norm_rotate_quantize_input(  # noqa: PLR0913 - public fused c
     is_p2p_push: bool,
     timeout_ns: int,
     residual_2d: torch.Tensor | None = None,
-    has_rms_norm: bool = True,
-    norm_weight: torch.Tensor | None = None,
-    norm_eps: float = 1e-6,
-    norm_weight_offset: float = 0.0,
-    norm_gate_2d: torch.Tensor | None = None,
-    norm_gate_type: str = "silu",
-    norm_before_gate: bool = True,
+    norm: Norm | None = None,
     norm_out_2d: torch.Tensor | None = None,
     input_scale: torch.Tensor | None = None,
     target: AcceleratorTarget | None = None,
@@ -628,6 +626,13 @@ def all_reduce_rms_norm_rotate_quantize_input(  # noqa: PLR0913 - public fused c
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Launch 1-CTA/row fused ``all_reduce (+ residual) (+ rms_norm) + ConvRot + INT8``."""
     resolved = AcceleratorTarget.from_device(input_2d.device) if target is None else target
+    has_rms_norm = norm is not None
+    norm_weight = None if norm is None else norm._weight
+    norm_eps = 1e-6 if norm is None else norm._eps_value
+    norm_weight_offset = 0.0 if norm is None else norm._weight_offset_value
+    norm_gate_2d = None if norm is None else norm._gate
+    norm_gate_type: NormGateType = "silu" if norm is None else norm._gate_type
+    norm_before_gate = True if norm is None else norm._norm_before_gate
     rows, row_width = input_2d.shape
     q_out = torch.empty((rows, row_width), device=input_2d.device, dtype=torch.int8)
     scale_out = torch.empty((rows,), device=input_2d.device, dtype=torch.float32)

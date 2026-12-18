@@ -18,7 +18,12 @@ from .dispatch import (
     rms_norm_triton,
 )
 from .kernels import rms_norm_kernel
-from .reference import NormGateType, ResidualScaleMode, rms_norm_reference
+from .reference import (
+    NormGateType,
+    ResidualScaleMode,
+    apply_rms_norm_reference,
+    rms_norm_reference,
+)
 from .validation import (
     Norm,
     NormName,
@@ -32,6 +37,7 @@ __all__ = [
     "NormGateType",
     "NormName",
     "ResidualScaleMode",
+    "apply_rms_norm_reference",
     "can_launch_rms_norm",
     "collapse_1d_elem_stride",
     "collapse_2d_row_stride",

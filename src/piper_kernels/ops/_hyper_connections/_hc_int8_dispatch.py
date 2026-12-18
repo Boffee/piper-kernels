@@ -265,18 +265,14 @@ def _optional_elem_stride(tensor: torch.Tensor | None) -> int | torch.SymInt | N
 
 def apply_hc_prologue_standalone(x: torch.Tensor, prologue: HcPrologue) -> torch.Tensor:
     """Materialize ``residual`` / ``rms_norm`` prologue outside fused ConvRot INT8 Stage 1."""
-    norm = prologue.norm
     return rms_norm_impl(
         x,
-        None if norm is None else norm._weight,
-        eps=None if norm is None else norm._eps_value,
-        weight_offset=None if norm is None else norm._weight_offset_value,
+        prologue.norm,
         residual=prologue.residual,
         residual_scale=prologue.residual_scale,
         residual_scale_mode=prologue.residual_scale_mode,
         residual_aux=prologue.residual_aux,
         residual_aux_gate=prologue.residual_aux_gate,
-        apply_norm=norm is not None,
     )
 
 
