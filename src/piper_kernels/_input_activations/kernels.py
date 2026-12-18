@@ -36,17 +36,9 @@ def apply_input_softcap(
 ):
     """Apply smooth pre-activation tanh softcapping ``c * tanh(x / c)`` in FP32."""
     scaled = values / input_softcap
-    if accelerator_backend == "hip":
-        # Sign-safe identity: tanh(u) = sign(u) * (1 - exp(-2|u|)) / (1 + exp(-2|u|)).
-        # Avoids slow OCML libdevice.tanh and never overflows for large |u|.
-        abs_scaled = tl.abs(scaled)
-        exp_neg2 = tl.exp(-2.0 * abs_scaled)
-        tanh_abs = (1.0 - exp_neg2) / (1.0 + exp_neg2)
-        tanh_val = tl.where(scaled >= 0.0, tanh_abs, -tanh_abs)
-    elif accelerator_backend == "cuda":
-        tanh_val = _tanh_approx(scaled)
-    else:
-        tanh_val = libdevice.tanh(scaled)
+    # Use PTX tanh.approx.f32 on CUDA; on HIP, inlined OCML libdevice.tanh avoids
+    # FP32 small-argument cancellation (via a polynomial fast path for |u| <= 0.625).
+    tanh_val = _tanh_approx(scaled) if accelerator_backend == "cuda" else libdevice.tanh(scaled)
     return input_softcap * tanh_val
 
 

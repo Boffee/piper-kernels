@@ -2866,7 +2866,10 @@ def test_offline_moe_relu2_and_input_softcap_zero_spills_and_cache_reuse(
             )
             if target.backend == "hip":
                 for kernel in compiled.values():
-                    assert "ocml_tanh" not in kernel.asm.get("llir", "")
+                    if input_softcap is None:
+                        assert "ocml_tanh" not in kernel.asm.get("llir", "")
+                    else:
+                        assert "s_swappc" not in kernel.asm.get("amdgcn", "")
 
             # Distinct input_softcap values must reuse the exact compiled kernel hashes.
             if input_softcap is not None and rows == 1 and target.arch in ("120", "gfx1201"):

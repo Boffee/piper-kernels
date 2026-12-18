@@ -434,7 +434,9 @@ def _assert_amd_split_k_compiles_without_spills(
         {"num_warps": 4},
     )
     assert "arith.truncf" not in compiled.asm["ttir"]
-    if activation in ("gelu_tanh", "relu2") or has_softcap:
+    if has_softcap:
+        assert "s_swappc" not in compiled.asm["amdgcn"]
+    elif activation in ("gelu_tanh", "relu2"):
         assert "ocml_tanh" not in compiled.asm["llir"]
     if static:
         assert "tt.reduce" not in compiled.asm["ttir"]
@@ -520,7 +522,9 @@ def _assert_amd_streaming_rows_compiles_without_spills(
         {"num_warps": 8},
     )
     assert "arith.truncf" not in compiled.asm["ttir"]
-    if activation in ("gelu_tanh", "relu2") or has_softcap:
+    if has_softcap:
+        assert "s_swappc" not in compiled.asm["amdgcn"]
+    elif activation in ("gelu_tanh", "relu2"):
         assert "ocml_tanh" not in compiled.asm["llir"]
 
 
@@ -608,9 +612,11 @@ def test_amd_preparation_relu2_and_softcap_compile_without_spills(
         {"num_warps": plan.fused_num_warps},
     )
     assert "arith.truncf" not in compiled.asm["ttir"]
-    assert "ocml_tanh" not in compiled.asm["llir"]
     if has_softcap:
+        assert "s_swappc" not in compiled.asm["amdgcn"]
         assert "v_exp_f32" in compiled.asm["amdgcn"]
+    else:
+        assert "ocml_tanh" not in compiled.asm["llir"]
 
     if architecture == "gfx1201":
         _assert_amd_split_k_compiles_without_spills(

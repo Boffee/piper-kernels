@@ -2160,6 +2160,25 @@ def test_gpu_relu2_and_input_softcap_ffn_linear_compile_opcheck_and_graph(  # no
         out_capped = ffn(x, gu_i8, down_i8, activation=Activation.relu2(input_softcap=16.0))
         assert float((out_uncapped.float() - out_capped.float()).abs().max().item()) > 1.0
 
+        # Verify large input_softcap preserves small/unit inputs (no FP32 tanh cancellation to 0).
+        x_unit = torch.randn(16, 256, device=device, dtype=dtype)
+        proj_unit = F.linear(x_unit, gu_i8, gu_bias)
+        for factory in (Activation.relu2, Activation.gelu_tanh):
+            uncapped_ffn = ffn(x_unit, gu_i8, down_i8, activation=factory())
+            huge_cap_ffn = ffn(x_unit, gu_i8, down_i8, activation=factory(input_softcap=1e8))
+            torch.testing.assert_close(huge_cap_ffn, uncapped_ffn, rtol=1e-2, atol=1e-2)
+            (uncapped_lp,) = linear_projections(
+                proj_unit,
+                [(down_i8, down_bias)],
+                activation=factory(),
+            )
+            (huge_cap_lp,) = linear_projections(
+                proj_unit,
+                [(down_i8, down_bias)],
+                activation=factory(input_softcap=1e8),
+            )
+            torch.testing.assert_close(huge_cap_lp, uncapped_lp, rtol=1e-2, atol=1e-2)
+
         # Fullgraph dynamic compile: 1 frame across dynamic rows, and handles dynamic cap.
         counter = CompileCounterWithBackend("inductor" if dtype is torch.bfloat16 else "aot_eager")
         fixed_cap = Activation.relu2(input_softcap=16.0)

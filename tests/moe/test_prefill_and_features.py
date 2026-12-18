@@ -1292,7 +1292,8 @@ def test_gpu_moe_relu2_and_input_softcap_all_formats() -> None:  # noqa: PLR0915
                 expected = reference_for_weights(x, ref_w, ids, wts)
                 assert_matches_reference(actual, expected, weight_format=ref_fmt, dtype=dtype)
 
-    # 2) Confirm softcap materially clamps large-input relu2 outputs vs uncapped relu2.
+    # 2) Confirm softcap materially clamps large-input relu2 outputs vs uncapped relu2,
+    #    and a huge softcap (1e8) approaches uncapped outputs without FP32 cancellation.
     w_i8_uncapped = make_moe_weights(
         4,
         256,
@@ -1309,6 +1310,31 @@ def test_gpu_moe_relu2_and_input_softcap_all_formats() -> None:  # noqa: PLR0915
     out_uncapped = call_moe(x_big, w_i8_uncapped, ids_big, wts_big)
     out_capped = call_moe(x_big, w_i8_capped, ids_big, wts_big)
     assert float((out_uncapped.float() - out_capped.float()).abs().max().item()) > 1.0
+
+    x_unit, ids_unit, wts_unit = _batch(8, scale=1.0)
+    for weight_format, base_w in (
+        ("convrot_int8", w_i8_uncapped),
+        (
+            "unquantized",
+            make_moe_weights(
+                4,
+                256,
+                256,
+                weight_format="unquantized",
+                group_size=0,
+                activation_fn="relu2",
+                dtype=dtype,
+                device="cuda",
+                seed=12621,
+            ),
+        ),
+    ):
+        for act_fn in ("relu2", "gelu_tanh"):
+            w_plain = replace(base_w, activation_fn=act_fn, input_softcap=None)
+            w_huge_cap = replace(base_w, activation_fn=act_fn, input_softcap=1e8)
+            out_plain = call_moe(x_unit, w_plain, ids_unit, wts_unit)
+            out_huge = call_moe(x_unit, w_huge_cap, ids_unit, wts_unit)
+            assert_matches_reference(out_huge, out_plain, weight_format=weight_format, dtype=dtype)
 
     # 3) torch.compile(fullgraph=True, dynamic=True): 1 frame across rows + dynamic input_softcap.
     counter = CompileCounterWithBackend("inductor")
