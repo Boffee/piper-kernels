@@ -1289,8 +1289,23 @@ def test_gpu_moe_relu2_and_input_softcap_all_formats() -> None:  # noqa: PLR0915
             for rows in (1, 4, 32):
                 x, ids, wts = _batch(rows)
                 actual = call_moe(x, weights, ids, wts)
-                expected = reference_for_weights(x, ref_w, ids, wts)
-                assert_matches_reference(actual, expected, weight_format=ref_fmt, dtype=dtype)
+                expected = reference_for_weights(x, ref_w, ids, wts).to(actual.device)
+                assert actual.dtype is dtype
+                assert torch.isfinite(actual).all()
+                # scale=8.0 drives relu2 outputs to ~150-390 in BF16 (1 ULP >= 1.0), so scale atol
+                # to the output peak while keeping tight relative-L2 and elementwise rtol checks.
+                denom = expected.float().norm().clamp_min(1e-6)
+                rel_l2 = float((actual.float() - expected.float()).norm() / denom)
+                assert rel_l2 < 5e-3
+                base_rtol = 3.5e-2 if ref_fmt == "unquantized" else 4e-2
+                base_atol = 2e-2 if ref_fmt == "unquantized" else 4e-2
+                peak = float(expected.float().abs().max().item())
+                torch.testing.assert_close(
+                    actual,
+                    expected,
+                    rtol=base_rtol,
+                    atol=max(base_atol, 2e-3 * peak),
+                )
 
     # 2) Confirm softcap materially clamps large-input relu2 outputs vs uncapped relu2,
     #    and a huge softcap (1e8) approaches uncapped outputs without FP32 cancellation.
