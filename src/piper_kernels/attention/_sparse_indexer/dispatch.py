@@ -8,6 +8,7 @@ from __future__ import annotations
 import torch
 import triton
 
+from piper_kernels._rms_norm import Norm
 from piper_kernels._triton.runtime import device_context, supports_device
 from piper_kernels._triton.targets import AcceleratorTarget, device_sm_count
 
@@ -78,7 +79,7 @@ def sparse_indexer_topk_dispatch(  # noqa: PLR0912, PLR0913, PLR0915
     top_k: int,
     *,
     head_weights: torch.Tensor | None,
-    k_group: int,
+    block_tokens: int,
     scale: float,
     window_left: int,
     eff_right: int,
@@ -131,7 +132,7 @@ def sparse_indexer_topk_dispatch(  # noqa: PLR0912, PLR0913, PLR0915
                 query_offset_scalar,
                 k_blocks,
                 top_k,
-                k_group,
+                block_tokens,
                 window_left,
                 eff_right,
                 has_q_offsets=has_q_off,
@@ -321,7 +322,7 @@ def sparse_indexer_topk_dispatch(  # noqa: PLR0912, PLR0913, PLR0915
                     d_idx,
                     top_k,
                     radix_plan.fused_score_hist_splits,
-                    k_group,
+                    block_tokens,
                     window_left,
                     eff_right,
                     scale,
@@ -378,7 +379,7 @@ def sparse_indexer_topk_dispatch(  # noqa: PLR0912, PLR0913, PLR0915
                     h_idx,
                     d_idx,
                     top_k,
-                    k_group,
+                    block_tokens,
                     window_left,
                     eff_right,
                     scale,
@@ -424,7 +425,7 @@ def sparse_indexer_topk_dispatch(  # noqa: PLR0912, PLR0913, PLR0915
                         k_blocks,
                         top_k,
                         radix_plan.num_splits,
-                        k_group,
+                        block_tokens,
                         window_left,
                         eff_right,
                         has_q_offsets=has_q_off,
@@ -453,7 +454,7 @@ def sparse_indexer_topk_dispatch(  # noqa: PLR0912, PLR0913, PLR0915
                     top_k,
                     radix_plan.num_splits,
                     radix_plan.cand_cap,
-                    k_group,
+                    block_tokens,
                     window_left,
                     eff_right,
                     has_q_offsets=has_q_off,
@@ -489,7 +490,7 @@ def sparse_indexer_topk_dispatch(  # noqa: PLR0912, PLR0913, PLR0915
                     k_blocks,
                     top_k,
                     radix_plan.cand_cap,
-                    k_group,
+                    block_tokens,
                     window_left,
                     eff_right,
                     has_q_offsets=has_q_off,
@@ -531,7 +532,7 @@ def sparse_indexer_topk_dispatch(  # noqa: PLR0912, PLR0913, PLR0915
                     k_blocks,
                     top_k,
                     radix_plan.cand_cap,
-                    k_group,
+                    block_tokens,
                     window_left,
                     eff_right,
                     has_q_offsets=has_q_off,
@@ -553,7 +554,7 @@ def update_sparse_indexer_keys_dispatch_(  # noqa: PLR0913
     raw_keys: torch.Tensor,
     pooled_keys: torch.Tensor,
     *,
-    k_group: int,
+    block_tokens: int,
     tail_keys: torch.Tensor | None,
     tail_cos: torch.Tensor | None,
     tail_sin: torch.Tensor | None,
@@ -562,12 +563,9 @@ def update_sparse_indexer_keys_dispatch_(  # noqa: PLR0913
     start_pos_scalar: int,
     cos: torch.Tensor | None,
     sin: torch.Tensor | None,
-    has_norm: bool,
-    norm_weight: torch.Tensor | None,
-    norm_eps: float,
-    norm_weight_offset: float,
+    norm: Norm | None,
 ) -> torch.Tensor:
-    """Launch fused Qwen4 block-key compression and circular tail-ring updates on GPU."""
+    """Launch fused block-key compression and circular tail-ring updates on GPU."""
     device = raw_keys.device
     if not torch.compiler.is_compiling():
         _require_sparse_indexer_target(device, operator="update_sparse_indexer_keys_")
@@ -579,8 +577,15 @@ def update_sparse_indexer_keys_dispatch_(  # noqa: PLR0913
     if batch == 0:
         return out_num_blocks
 
-    has_tail = k_group > 1 and tail_keys is not None
+    has_tail = block_tokens > 1 and tail_keys is not None
+    has_norm = norm is not None
+    is_layer_norm = norm is not None and norm.name == "layer"
+    norm_weight = None if norm is None else norm._weight
+    norm_bias = None if norm is None else norm._bias
+    norm_eps = 1e-6 if norm is None else norm._eps_value
+    norm_weight_offset = 0.0 if norm is None else norm._weight_offset_value
     has_norm_weight = has_norm and norm_weight is not None
+    has_norm_bias = is_layer_norm and norm_bias is not None
     has_rope = cos is not None and sin is not None
     has_start_pos_tensor = start_pos is not None
     is_int8 = pooled_keys.dtype is torch.int8
@@ -588,7 +593,7 @@ def update_sparse_indexer_keys_dispatch_(  # noqa: PLR0913
     d_rope = int(cos.shape[-1]) if has_rope and cos is not None else 0
     block_d = max(16, next_power_of_2(d_idx))
     tail_ring_size = int(tail_keys.shape[1]) if has_tail and tail_keys is not None else 1
-    num_rope_slots = tail_ring_size // k_group if has_tail else 1
+    num_rope_slots = tail_ring_size // block_tokens if has_tail else 1
 
     tk_buf = tail_keys if has_tail and tail_keys is not None else raw_keys
     stride_tkb = tail_keys.stride(0) if has_tail and tail_keys is not None else 0
@@ -611,14 +616,15 @@ def update_sparse_indexer_keys_dispatch_(  # noqa: PLR0913
     stride_tss = tail_sin.stride(1) if has_tail and has_rope and tail_sin is not None else 0
 
     nw_buf = norm_weight if has_norm_weight and norm_weight is not None else raw_keys
+    nb_buf = norm_bias if has_norm_bias and norm_bias is not None else raw_keys
     sp_buf = start_pos if has_start_pos_tensor and start_pos is not None else out_num_blocks
     stride_sp = start_pos.stride(0) if has_start_pos_tensor and start_pos is not None else 0
 
-    # Upper bound on newly completed blocks (worst case: old_tail_len = k_group - 1).
+    # Upper bound on newly completed blocks (worst case: old_tail_len = block_tokens - 1).
     # Single launch for all sequence lengths (decode, MTP, dynamic compile, and long prefill):
     # CTA g_idx == 0 compresses block 0 (if any) and then updates the circular tail ring.
     is_symbolic_seq = torch.compiler.is_compiling() or isinstance(seq_len, torch.SymInt)
-    raw_max_new_blocks = (seq_len + k_group - 1) // k_group
+    raw_max_new_blocks = (seq_len + block_tokens - 1) // block_tokens
     max_new_blocks = (
         torch.sym_max(1, raw_max_new_blocks) if is_symbolic_seq else max(1, raw_max_new_blocks)
     )
@@ -633,6 +639,7 @@ def update_sparse_indexer_keys_dispatch_(  # noqa: PLR0913
             tc_buf,
             ts_buf,
             nw_buf,
+            nb_buf,
             sp_buf,
             out_num_blocks,
             raw_keys.stride(0),
@@ -654,7 +661,7 @@ def update_sparse_indexer_keys_dispatch_(  # noqa: PLR0913
             start_pos_scalar,
             seq_len,
             max_blocks,
-            k_group,
+            block_tokens,
             tail_ring_size,
             num_rope_slots,
             d_idx,
@@ -663,7 +670,9 @@ def update_sparse_indexer_keys_dispatch_(  # noqa: PLR0913
             norm_weight_offset,
             has_tail=has_tail,
             has_norm=has_norm,
+            is_layer_norm=is_layer_norm,
             has_norm_weight=has_norm_weight,
+            has_norm_bias=has_norm_bias,
             has_rope=has_rope,
             has_start_pos_tensor=has_start_pos_tensor,
             quantize_int8=is_int8,

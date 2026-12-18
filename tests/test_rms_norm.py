@@ -1130,7 +1130,7 @@ def test_norm_op_rejections_across_all_operators() -> None:
     hc_dw = torch.randn(8, 256, dtype=torch.bfloat16)
     hc_uw = torch.randn(4, 8, dtype=torch.bfloat16)
     idx_cache = SparseIndexerKeyCache.empty(
-        1, 4, 64, k_group=4, device="meta", dtype=torch.bfloat16
+        1, 4, 64, block_tokens=4, device="meta", dtype=torch.bfloat16
     )
     idx_rk = torch.empty(1, 4, 64, device="meta", dtype=torch.bfloat16)
     idx_pos = torch.empty(1, device="meta", dtype=torch.int32)
@@ -1159,13 +1159,16 @@ def test_norm_op_rejections_across_all_operators() -> None:
         lambda: linear_projections(x_cpu, [lin_w], norm=n_layer),
         lambda: gated_delta_net(q, k, v, None, beta, norm=n_layer),
         lambda: hc_prepare(hc_x, hc_dw, hc_uw, norm=n_layer),
-        lambda: update_sparse_indexer_keys_(
-            idx_rk, idx_cache, start_pos=idx_pos, norm=Norm.layer(idx_w)
-        ),
         lambda: all_reduce_reference([x_cpu], norm=n_layer),
     ):
         with pytest.raises(ValueError, match=r"does not support Norm\.layer"):
             fn()
+    # update_sparse_indexer_keys_ supports Norm.layer (meta trace succeeds).
+    idx_ln_out = update_sparse_indexer_keys_(
+        idx_rk, idx_cache, start_pos=idx_pos, norm=Norm.layer(idx_w)
+    )
+    assert idx_ln_out.shape == (1,)
+    assert idx_ln_out.dtype is torch.int32
 
     with pytest.raises(ValueError, match="does not support gated Norm"):
         hc_prepare(hc_x, hc_dw, hc_uw, norm=Norm.rms(w, gate=hc_x))

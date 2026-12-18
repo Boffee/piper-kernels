@@ -18,7 +18,7 @@ def sparse_indexer_storage_specs(
     max_blocks: int,
     head_dim: int,
     *,
-    k_group: int = 4,
+    block_tokens: int = 4,
     tail_ring_size: int | None = None,
     rope_dim: int | None = None,
     dtype: torch.dtype = torch.bfloat16,
@@ -28,16 +28,16 @@ def sparse_indexer_storage_specs(
     """Return buffer shapes and dtypes required to allocate a ``SparseIndexerKeyCache``.
 
     Every entry shares leading dimension ``batch_size`` and omits inactive optional fields
-    (``tail_*`` when ``k_group == 1`` or ``rope_dim is None``; ``key_scales`` when ``dtype``
-    is floating-point), so caller-managed slabs (such as ``piper_loader.PageCache``) can be
-    wrapped directly with ``SparseIndexerKeyCache.from_tensors(**views, k_group=k_group)``.
+    (``tail_*`` when ``block_tokens == 1`` or ``rope_dim is None``; ``key_scales`` when ``dtype``
+    is floating-point), so caller-managed slabs (such as ``piper_loader.PageCache``) can be wrapped
+    directly with ``SparseIndexerKeyCache.from_tensors(**views, block_tokens=block_tokens)``.
     All buffers are pure position-addressed arrays and need no zero-initialization or reset.
     """
     (
         resolved_batch,
         resolved_blocks,
         resolved_d,
-        resolved_k_group,
+        resolved_block_tokens,
         resolved_ring_size,
         resolved_rope,
         resolved_tail_dtype,
@@ -46,7 +46,7 @@ def sparse_indexer_storage_specs(
         batch_size,
         max_blocks,
         head_dim,
-        k_group=k_group,
+        block_tokens=block_tokens,
         tail_ring_size=tail_ring_size,
         rope_dim=rope_dim,
         dtype=dtype,
@@ -56,13 +56,13 @@ def sparse_indexer_storage_specs(
     specs: dict[str, tuple[tuple[int, ...], torch.dtype]] = {
         "pooled_keys": ((resolved_batch, resolved_blocks, resolved_d), dtype),
     }
-    if resolved_k_group > 1:
+    if resolved_block_tokens > 1:
         specs["tail_keys"] = (
             (resolved_batch, resolved_ring_size, resolved_d),
             resolved_tail_dtype,
         )
         if resolved_rope is not None:
-            rope_slots = resolved_ring_size // resolved_k_group
+            rope_slots = resolved_ring_size // resolved_block_tokens
             specs["tail_cos"] = ((resolved_batch, rope_slots, resolved_rope), resolved_rope_dtype)
             specs["tail_sin"] = ((resolved_batch, rope_slots, resolved_rope), resolved_rope_dtype)
     if dtype is torch.int8:
@@ -79,11 +79,12 @@ class SparseIndexerKeyCache:
       ``float16``, ``bfloat16``, ``float32``, or symmetric per-block ``int8``.
     - ``tail_keys``: optional ``[batch, tail_ring_size, head_dim]`` circular ring buffer of raw
       (un-normed, un-rotated) floating-point keys indexed by ``pos % tail_ring_size`` when
-      ``k_group > 1`` (``tail_ring_size`` is a positive multiple of ``k_group``; size to
-      ``>= (k_group - 1) + max_verify`` for zero-rollback speculative verification).
-    - ``tail_cos`` / ``tail_sin``: optional ``[batch, tail_ring_size // k_group, rope_dim]``
+      ``block_tokens > 1`` (``tail_ring_size`` is a positive multiple of ``block_tokens``; size to
+      ``>= (block_tokens - 1) + max_verify`` for zero-rollback speculative verification).
+    - ``tail_cos`` / ``tail_sin``: optional ``[batch, tail_ring_size // block_tokens, rope_dim]``
       circular ring buffers of group-start rotary embeddings indexed by
-      ``(pos // k_group) % (tail_ring_size // k_group)`` when ``k_group > 1`` and RoPE is enabled.
+      ``(pos // block_tokens) % (tail_ring_size // block_tokens)`` when ``block_tokens > 1`` and
+      RoPE is enabled.
     - ``key_scales``: required ``[batch, max_blocks]`` ``float32`` per-block dequantization
       scales when ``pooled_keys.dtype is torch.int8`` (``None`` for floating-point caches).
 
@@ -92,7 +93,7 @@ class SparseIndexerKeyCache:
     """
 
     pooled_keys: torch.Tensor
-    k_group: int
+    block_tokens: int
     tail_keys: torch.Tensor | None = None
     tail_cos: torch.Tensor | None = None
     tail_sin: torch.Tensor | None = None
@@ -101,7 +102,7 @@ class SparseIndexerKeyCache:
     def __post_init__(self) -> None:
         validate_cache_tensors(
             self.pooled_keys,
-            k_group=self.k_group,
+            block_tokens=self.block_tokens,
             tail_keys=self.tail_keys,
             tail_cos=self.tail_cos,
             tail_sin=self.tail_sin,
@@ -115,7 +116,7 @@ class SparseIndexerKeyCache:
         max_blocks: int,
         head_dim: int,
         *,
-        k_group: int = 4,
+        block_tokens: int = 4,
         tail_ring_size: int | None = None,
         rope_dim: int | None = None,
         dtype: torch.dtype = torch.bfloat16,
@@ -127,7 +128,7 @@ class SparseIndexerKeyCache:
             batch_size,
             max_blocks,
             head_dim,
-            k_group=k_group,
+            block_tokens=block_tokens,
             tail_ring_size=tail_ring_size,
             rope_dim=rope_dim,
             dtype=dtype,
@@ -142,7 +143,7 @@ class SparseIndexerKeyCache:
         max_blocks: int,
         head_dim: int,
         *,
-        k_group: int = 4,
+        block_tokens: int = 4,
         tail_ring_size: int | None = None,
         rope_dim: int | None = None,
         dtype: torch.dtype = torch.bfloat16,
@@ -155,7 +156,7 @@ class SparseIndexerKeyCache:
             batch_size,
             max_blocks,
             head_dim,
-            k_group=k_group,
+            block_tokens=block_tokens,
             tail_ring_size=tail_ring_size,
             rope_dim=rope_dim,
             dtype=dtype,
@@ -171,7 +172,7 @@ class SparseIndexerKeyCache:
         }
         return cls(
             pooled_keys=buffers["pooled_keys"],
-            k_group=k_group,
+            block_tokens=block_tokens,
             tail_keys=buffers.get("tail_keys"),
             tail_cos=buffers.get("tail_cos"),
             tail_sin=buffers.get("tail_sin"),
@@ -183,7 +184,7 @@ class SparseIndexerKeyCache:
         cls,
         pooled_keys: torch.Tensor,
         *,
-        k_group: int = 4,
+        block_tokens: int = 4,
         tail_keys: torch.Tensor | None = None,
         tail_cos: torch.Tensor | None = None,
         tail_sin: torch.Tensor | None = None,
@@ -192,7 +193,7 @@ class SparseIndexerKeyCache:
         """Wrap caller-owned tensors zero-copy as a validated ``SparseIndexerKeyCache``."""
         return cls(
             pooled_keys=pooled_keys,
-            k_group=k_group,
+            block_tokens=block_tokens,
             tail_keys=tail_keys,
             tail_cos=tail_cos,
             tail_sin=tail_sin,
@@ -248,7 +249,7 @@ class SparseIndexerKeyCache:
         row_slice = slice(resolved_start, resolved_end)
         return type(self)(
             pooled_keys=self.pooled_keys[row_slice],
-            k_group=self.k_group,
+            block_tokens=self.block_tokens,
             tail_keys=None if self.tail_keys is None else self.tail_keys[row_slice],
             tail_cos=None if self.tail_cos is None else self.tail_cos[row_slice],
             tail_sin=None if self.tail_sin is None else self.tail_sin[row_slice],

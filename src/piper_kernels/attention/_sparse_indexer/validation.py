@@ -229,15 +229,15 @@ def _check_tail_device_dtype(
 def _validate_tail_keys(
     tail_keys: torch.Tensor | None,
     *,
-    k_group: int,
+    block_tokens: int,
     batch: _SymInt,
     head_dim: _SymInt,
     device: torch.device,
     pooled_dtype: torch.dtype,
 ) -> int:
-    if k_group > 1:
+    if block_tokens > 1:
         if tail_keys is None:
-            raise ValueError("tail_keys is required when k_group > 1")
+            raise ValueError("tail_keys is required when block_tokens > 1")
         checked = require_strided(tail_keys, name="tail_keys")
         _check_tail_device_dtype(checked, device=device, pooled_dtype=pooled_dtype)
         if checked.ndim != 3 or checked.shape[0] != batch or checked.shape[2] != head_dim:
@@ -247,11 +247,11 @@ def _validate_tail_keys(
             )
         ring_size = checked.shape[1]
         if not isinstance(ring_size, torch.SymInt) and (
-            ring_size < k_group or ring_size % k_group != 0
+            ring_size < block_tokens or ring_size % block_tokens != 0
         ):
             raise ValueError(
-                f"tail_keys ring size must be a positive multiple of k_group ({k_group}), "
-                f"got {ring_size}"
+                f"tail_keys ring size must be a positive multiple of block_tokens "
+                f"({block_tokens}), got {ring_size}"
             )
         _check_last_dim_contiguous(checked, name="tail_keys")
         _check_no_internal_overlap(checked, name="tail_keys")
@@ -261,7 +261,7 @@ def _validate_tail_keys(
         _check_tail_device_dtype(checked, device=device, pooled_dtype=pooled_dtype)
         if tuple(checked.shape) != (batch, 0, head_dim):
             raise ValueError(
-                f"tail_keys must have shape ({batch}, 0, {head_dim}) when k_group == 1, "
+                f"tail_keys must have shape ({batch}, 0, {head_dim}) when block_tokens == 1, "
                 f"got {tuple(checked.shape)}"
             )
     return 0
@@ -270,15 +270,15 @@ def _validate_tail_keys(
 def validate_cache_tensors(
     pooled_keys: torch.Tensor,
     *,
-    k_group: int,
+    block_tokens: int,
     tail_keys: torch.Tensor | None,
     tail_cos: torch.Tensor | None,
     tail_sin: torch.Tensor | None,
     key_scales: torch.Tensor | None,
 ) -> None:
     """Validate all storage, layout, dtype, and aliasing invariants for a key cache."""
-    resolved_k_group = _require_positive_int(k_group, name="k_group")
-    assert isinstance(resolved_k_group, int)
+    resolved_block_tokens = _require_positive_int(block_tokens, name="block_tokens")
+    assert isinstance(resolved_block_tokens, int)
     pooled = require_strided(pooled_keys, name="pooled_keys")
 
     if pooled.ndim != 3:
@@ -306,7 +306,7 @@ def validate_cache_tensors(
     )
     tail_ring_size = _validate_tail_keys(
         tail_keys,
-        k_group=resolved_k_group,
+        block_tokens=resolved_block_tokens,
         batch=batch,
         head_dim=head_dim,
         device=device,
@@ -318,7 +318,7 @@ def validate_cache_tensors(
         cos_name="tail_cos",
         sin_name="tail_sin",
         batch_choices=(batch,),
-        dim1=tail_ring_size // resolved_k_group if resolved_k_group > 1 else 0,
+        dim1=tail_ring_size // resolved_block_tokens if resolved_block_tokens > 1 else 0,
         head_dim=head_dim,
         device=device,
         require_no_overlap=True,
@@ -339,7 +339,7 @@ def validate_cache_spec_args(
     max_blocks: int,
     head_dim: int,
     *,
-    k_group: int,
+    block_tokens: int,
     tail_ring_size: int | None,
     rope_dim: int | None,
     dtype: torch.dtype,
@@ -355,22 +355,22 @@ def validate_cache_spec_args(
     )
     resolved_d = _require_positive_int(head_dim, name="head_dim", maximum=MAX_HEAD_DIM)
     assert isinstance(resolved_d, int)
-    resolved_k_group = _require_positive_int(k_group, name="k_group")
-    assert isinstance(resolved_k_group, int)
+    resolved_block_tokens = _require_positive_int(block_tokens, name="block_tokens")
+    assert isinstance(resolved_block_tokens, int)
 
     if tail_ring_size is None:
-        resolved_ring_size = resolved_k_group if resolved_k_group > 1 else 0
+        resolved_ring_size = resolved_block_tokens if resolved_block_tokens > 1 else 0
     else:
         checked_ring = _require_positive_int(tail_ring_size, name="tail_ring_size")
         assert isinstance(checked_ring, int)
-        if resolved_k_group > 1 and (
-            checked_ring < resolved_k_group or checked_ring % resolved_k_group != 0
+        if resolved_block_tokens > 1 and (
+            checked_ring < resolved_block_tokens or checked_ring % resolved_block_tokens != 0
         ):
             raise ValueError(
-                f"tail_ring_size must be a positive multiple of k_group ({resolved_k_group}), "
-                f"got {checked_ring}"
+                f"tail_ring_size must be a positive multiple of block_tokens "
+                f"({resolved_block_tokens}), got {checked_ring}"
             )
-        resolved_ring_size = checked_ring if resolved_k_group > 1 else 0
+        resolved_ring_size = checked_ring if resolved_block_tokens > 1 else 0
 
     if dtype not in SUPPORTED_POOLED_DTYPES:
         raise ValueError(f"dtype must be float16, bfloat16, float32, or int8, got {dtype}")
@@ -405,7 +405,7 @@ def validate_cache_spec_args(
         resolved_batch,
         resolved_blocks,
         resolved_d,
-        resolved_k_group,
+        resolved_block_tokens,
         resolved_ring_size,
         resolved_rope,
         resolved_tail_dtype,
@@ -476,7 +476,7 @@ def validate_topk_inputs(  # noqa: C901, PLR0912, PLR0913, PLR0915, PLR0917
     key: torch.Tensor,
     top_k: int,
     head_weights: torch.Tensor | None,
-    k_group: _SymInt,
+    block_tokens: _SymInt,
     scale: float | None,
     is_causal: bool,
     window_left: _SymInt,
@@ -553,7 +553,7 @@ def validate_topk_inputs(  # noqa: C901, PLR0912, PLR0913, PLR0915, PLR0917
             )
 
     validate_nonnegative_int(top_k, "sparse_indexer_topk top_k must be a nonnegative integer")
-    _require_positive_int(k_group, name="k_group", allow_symint=True)
+    _require_positive_int(block_tokens, name="block_tokens", allow_symint=True)
     require_bool(is_causal, name="is_causal")
     require_bool(return_open_tail, name="return_open_tail")
 
@@ -594,11 +594,28 @@ def validate_topk_inputs(  # noqa: C901, PLR0912, PLR0913, PLR0915, PLR0917
     return resolved_scale
 
 
+def _validate_norm_1d(
+    tensor: torch.Tensor,
+    *,
+    name: str,
+    device: torch.device,
+    head_dim: int,
+) -> None:
+    require_strided(tensor, name=name)
+    if tensor.device != device:
+        raise ValueError(f"{name} must be on {device}, got {tensor.device}")
+    if tensor.dtype not in SUPPORTED_KEY_DTYPES:
+        raise ValueError(f"{name} dtype must be float16, bfloat16, or float32, got {tensor.dtype}")
+    if tensor.ndim != 1 or tensor.shape[0] != head_dim:
+        raise ValueError(f"{name} must have shape ({head_dim},), got {tuple(tensor.shape)}")
+    _check_last_dim_contiguous(tensor, name=name)
+
+
 def validate_update_keys_inputs(  # noqa: C901, PLR0912, PLR0913, PLR0915
     raw_keys: torch.Tensor,
     *,
     pooled_keys: torch.Tensor,
-    k_group: int,
+    block_tokens: int,
     tail_keys: torch.Tensor | None,
     tail_cos: torch.Tensor | None,
     tail_sin: torch.Tensor | None,
@@ -617,11 +634,12 @@ def validate_update_keys_inputs(  # noqa: C901, PLR0912, PLR0913, PLR0915
         else validate_norm_instance(
             norm,
             operator="update_sparse_indexer_keys_",
-            allowed_names=("rms",),
+            allowed_names=("rms", "layer"),
             allow_gate=False,
         )
     )
     norm_weight = None if resolved_norm is None else resolved_norm._weight
+    norm_bias = None if resolved_norm is None else resolved_norm._bias
 
     device = pooled_keys.device
     batch = int(pooled_keys.shape[0])
@@ -682,11 +700,11 @@ def validate_update_keys_inputs(  # noqa: C901, PLR0912, PLR0913, PLR0915
         device=device,
         require_no_overlap=False,
     )
-    if rope_dim is not None and cos is not None and k_group > 1:
+    if rope_dim is not None and cos is not None and block_tokens > 1:
         if tail_cos is None or tail_sin is None:
             raise ValueError(
                 "cache.tail_cos and cache.tail_sin are required when cos/sin are provided "
-                "with k_group > 1"
+                "with block_tokens > 1"
             )
         cache_rope_dim = int(tail_cos.shape[2])
         if tail_cos.shape[2] != rope_dim:
@@ -699,23 +717,14 @@ def validate_update_keys_inputs(  # noqa: C901, PLR0912, PLR0913, PLR0915
             )
 
     if norm_weight is not None:
-        require_strided(norm_weight, name="norm.weight")
-        if norm_weight.device != device:
-            raise ValueError(f"norm.weight must be on {device}, got {norm_weight.device}")
-        if norm_weight.dtype not in SUPPORTED_KEY_DTYPES:
-            raise ValueError(
-                f"norm.weight dtype must be float16, bfloat16, or float32, got {norm_weight.dtype}"
-            )
-        if norm_weight.ndim != 1 or norm_weight.shape[0] != head_dim:
-            raise ValueError(
-                f"norm.weight must have shape ({head_dim},), got {tuple(norm_weight.shape)}"
-            )
-        _check_last_dim_contiguous(norm_weight, name="norm.weight")
+        _validate_norm_1d(norm_weight, name="norm.weight", device=device, head_dim=head_dim)
+    if norm_bias is not None:
+        _validate_norm_1d(norm_bias, name="norm.bias", device=device, head_dim=head_dim)
 
     mutated: list[tuple[str, torch.Tensor]] = [("cache.pooled_keys", pooled_keys)]
     if key_scales is not None:
         mutated.append(("cache.key_scales", key_scales))
-    if k_group > 1 and tail_keys is not None:
+    if block_tokens > 1 and tail_keys is not None:
         mutated.append(("cache.tail_keys", tail_keys))
         if cos is not None and tail_cos is not None and tail_sin is not None:
             mutated.append(("cache.tail_cos", tail_cos))
@@ -729,6 +738,7 @@ def validate_update_keys_inputs(  # noqa: C901, PLR0912, PLR0913, PLR0915
             ("cos", cos),
             ("sin", sin),
             ("norm.weight", norm_weight),
+            ("norm.bias", norm_bias),
         ):
             if in_tensor is not None and tensors_may_overlap(in_tensor, mut_tensor):
                 raise ValueError(f"{in_name} must not overlap {mut_name} in storage")

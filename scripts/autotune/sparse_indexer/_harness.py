@@ -24,7 +24,7 @@ class SparseIndexerWorkloadSpec:
     h_idx: int
     d_idx: int
     top_k: int
-    k_group: int = 4
+    block_tokens: int = 4
     is_int8: bool = False
     is_fp32: bool = False
     has_weights: bool = True
@@ -39,7 +39,7 @@ class SparseIndexerFixture:
     key_scales: torch.Tensor | None
     head_weights: torch.Tensor | None
     top_k: int
-    k_group: int
+    block_tokens: int
     scale: float
     query_offset_scalar: int
 
@@ -107,9 +107,9 @@ def make_sparse_indexer_fixture(
         key_scales=key_scales,
         head_weights=head_weights,
         top_k=spec.top_k,
-        k_group=spec.k_group,
+        block_tokens=spec.block_tokens,
         scale=float(spec.d_idx) ** -0.5,
-        query_offset_scalar=spec.k_blocks * spec.k_group,
+        query_offset_scalar=spec.k_blocks * spec.block_tokens,
     )
 
 
@@ -123,7 +123,7 @@ def run_sparse_indexer_fixture(
         fix.key,
         fix.top_k,
         head_weights=fix.head_weights,
-        k_group=fix.k_group,
+        block_tokens=fix.block_tokens,
         scale=fix.scale,
         window_left=-1,
         eff_right=0,

@@ -89,8 +89,8 @@ def _bench_indexer_suite(
             ]
         )
 
-    for label, h_idx, d_idx, k_group, top_k, weighted, ctx_tok, seq_q in cases:
-        k_blocks = ctx_tok // k_group
+    for label, h_idx, d_idx, block_tokens, top_k, weighted, ctx_tok, seq_q in cases:
+        k_blocks = ctx_tok // block_tokens
         q = torch.randn((1, seq_q, h_idx, d_idx), device=dev, dtype=dtype)
         if resolved_key_dtype is torch.int8:
             k_raw = torch.randn((1, k_blocks, d_idx), device=dev, dtype=torch.float32)
@@ -108,13 +108,13 @@ def _bench_indexer_suite(
 
         with torch.inference_mode():
             triton_us = bench_cuda_us(
-                lambda q_=q, k_=k, ks_=k_scales, tk_=top_k, w_=w, kg_=k_group, qo_=q_off: (
+                lambda q_=q, k_=k, ks_=k_scales, tk_=top_k, w_=w, bt_=block_tokens, qo_=q_off: (
                     sparse_indexer_topk(
                         q_,
                         k_,
                         tk_,
                         head_weights=w_,
-                        k_group=kg_,
+                        block_tokens=bt_,
                         is_causal=True,
                         query_offset=qo_,
                         key_scales=ks_,
@@ -165,7 +165,7 @@ def _bench_key_compression(
         "pool->norm->group-start RoPE) ==="
     )
     print(
-        f"{'Workload':44s} {'kg':>3s} {'S':>6s} {'D':>4s} "
+        f"{'Workload':44s} {'bt':>3s} {'S':>6s} {'D':>4s} "
         f"{'ring':>4s} {'#k':>3s} {'Triton us':>10s}"
     )
     workloads: tuple[tuple[str, int, int, int, int, int | None], ...] = (
@@ -181,14 +181,14 @@ def _bench_key_compression(
         ("Prefill 64K (D256, full RoPE)", 4, 65536, 256, 256, 16),
         ("Prefill 256K(D256, full RoPE)", 4, 262144, 256, 256, 16),
     )
-    for label, k_group, seq_len, d_idx, rope_dim, tail_ring_size in workloads:
+    for label, block_tokens, seq_len, d_idx, rope_dim, tail_ring_size in workloads:
         is_small_decode = seq_len <= 16
-        max_blocks = max(64, (seq_len // k_group) + 16)
+        max_blocks = max(64, (seq_len // block_tokens) + 16)
         cache = SparseIndexerKeyCache.empty(
             1,
             max_blocks,
             d_idx,
-            k_group=k_group,
+            block_tokens=block_tokens,
             tail_ring_size=tail_ring_size,
             rope_dim=rope_dim,
             dtype=resolved_cache_dtype,
@@ -219,7 +219,7 @@ def _bench_key_compression(
             launched = record_triton_launches(run_step)
             us = bench_cuda_us(run_step, warmup=5, iters=30, cudagraph=cudagraph)
         print(
-            f"{label:44s} {k_group:3d} {seq_len:6d} {d_idx:4d} {cache.tail_ring_size:4d} "
+            f"{label:44s} {block_tokens:3d} {seq_len:6d} {d_idx:4d} {cache.tail_ring_size:4d} "
             f"{len(launched):3d} {us:10.2f}"
         )
 
