@@ -969,6 +969,59 @@ def test_stream_step_wide_two_pass_and_autograd(device: str) -> None:
 
 
 @pytest.mark.parametrize("device", _DEVICES)
+def test_stream_step_2d_and_single_stream_fused_launches(device: str) -> None:
+    """Verify 2-D [G, H] diag h_res and G==1 [..., 1, 1] h_res hit fused stream_step_norm_kernel."""
+    torch.manual_seed(1970)
+    hidden_dim = 256
+    nw = torch.randn(hidden_dim, device=device, dtype=torch.bfloat16) * 0.1 + 1.0
+    norm_cfg = Norm.rms(nw, eps=1e-5)
+
+    # 2-D single-token streams [G, H] with 1-D diagonal h_res [G].
+    s2 = torch.randn(3, hidden_dim, device=device, dtype=torch.bfloat16) * 0.25
+    b2 = torch.randn(hidden_dim, device=device, dtype=torch.bfloat16) * 0.25
+    hr2 = torch.tensor([0.95, 0.97, 0.99], device=device)
+    hp2 = torch.tensor([0.4, 0.3, 0.3], device=device)
+    hpre2 = torch.tensor([0.3, 0.4, 0.3], device=device)
+    with torch.inference_mode():
+        c2, c2_launches = _record_triton_launches(lambda: stream_combine(s2, hpre2, norm=norm_cfg))
+        s2_in = s2.clone()
+        (u2, r2), s2_launches = _record_triton_launches(
+            lambda: stream_step(s2_in, b2, hr2, hp2, hpre2, norm=norm_cfg, out=s2_in)
+        )
+        c2_ref = stream_combine_reference(s2, hpre2, norm=norm_cfg)
+        u2_ref, r2_ref = stream_step_reference(s2, b2, hr2, hp2, hpre2, norm=norm_cfg)
+    assert c2_launches == ["stream_combine_norm_kernel"]
+    assert s2_launches == ["stream_step_norm_kernel"]
+    assert u2 is s2_in
+    torch.testing.assert_close(c2, c2_ref, rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(u2, u2_ref, rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(r2, r2_ref, rtol=1e-2, atol=1e-2)
+
+    # Degenerate G==1 with per-token [T, 1, 1] and 2-D [1, 1] h_res stays on fused diag path.
+    for shape_streams, shape_branch, shape_hres in (
+        ((4, 1, hidden_dim), (4, hidden_dim), (4, 1, 1)),
+        ((1, hidden_dim), (hidden_dim,), (1, 1)),
+    ):
+        sg1 = torch.randn(shape_streams, device=device, dtype=torch.bfloat16) * 0.25
+        bg1 = torch.randn(shape_branch, device=device, dtype=torch.bfloat16) * 0.25
+        hr1 = torch.full(shape_hres, 0.98, device=device)
+        hp1 = torch.tensor([0.5], device=device)
+        hpre1 = torch.tensor([1.0], device=device)
+        with torch.inference_mode():
+            sg1_in = sg1.clone()
+            (ug1, rg1), g1_launches = _record_triton_launches(
+                lambda s_=sg1_in, b_=bg1, hr_=hr1, hp_=hp1, hpr_=hpre1: stream_step(
+                    s_, b_, hr_, hp_, hpr_, norm=norm_cfg, out=s_
+                )
+            )
+            ug1_ref, rg1_ref = stream_step_reference(sg1, bg1, hr1, hp1, hpre1, norm=norm_cfg)
+        assert g1_launches == ["stream_step_norm_kernel"]
+        assert ug1 is sg1_in
+        torch.testing.assert_close(ug1, ug1_ref, rtol=1e-2, atol=1e-2)
+        torch.testing.assert_close(rg1, rg1_ref, rtol=1e-2, atol=1e-2)
+
+
+@pytest.mark.parametrize("device", _DEVICES)
 def test_stream_step_mistral5_compile_and_cudagraph(device: str) -> None:
     """Verify 1-frame dynamic compile and CUDA Graph replay for Mistral 5 Wide Residual + MoE."""
     torch.manual_seed(1980)

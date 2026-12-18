@@ -831,7 +831,6 @@ def stream_combine_triton(
     hidden_dim = int(streams.shape[-1])
     leading_shape = streams.shape[:-2]
     total_rows = math.prod(leading_shape) if leading_shape else 1
-    out = torch.empty((*leading_shape, hidden_dim), dtype=streams.dtype, device=streams.device)
 
     sx_row = collapse_2d_row_stride(streams, trailing_dims=2)
     sh_row: int | torch.SymInt | None = (
@@ -845,6 +844,7 @@ def stream_combine_triton(
     )
 
     if norm is not None and hidden_dim <= _STREAM_NORM_SINGLE_PASS_MAX_DIM:
+        out = torch.empty((*leading_shape, hidden_dim), dtype=streams.dtype, device=streams.device)
         weight = norm._weight
         eps = norm._eps_value
         weight_offset = norm._weight_offset_value
@@ -881,10 +881,9 @@ def stream_combine_triton(
             )
         return out
 
-    combine_out = (
-        out
-        if norm is None
-        else torch.empty((*leading_shape, hidden_dim), dtype=torch.float32, device=streams.device)
+    combine_dtype = streams.dtype if norm is None else torch.float32
+    combine_out = torch.empty(
+        (*leading_shape, hidden_dim), dtype=combine_dtype, device=streams.device
     )
     block_h, num_warps = _select_row_block_h(total_rows)
     grid = (total_rows, triton.cdiv(hidden_dim, block_h))

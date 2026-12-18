@@ -724,7 +724,7 @@ def validate_stream_combine(
         dtype=dtype,
         hidden_dim=hidden_dim,
     )
-    h_pre_is_static = h_pre.ndim == 1 and len(leading) > 0
+    h_pre_is_static = h_pre.ndim == 1
     return h_pre_is_static, resolved_norm
 
 
@@ -745,13 +745,13 @@ def _validate_stream_step_h_res(
         raise ValueError(f"h_res dtype must match streams ({dtype}) or float32, got {h_res.dtype}")
     shape = tuple(h_res.shape)
     if shape == (num_streams,):
-        return "diag", len(leading) > 0
-    if shape == (num_streams, num_streams):
-        return "full", len(leading) > 0
-    if shape == (*leading, num_streams, num_streams):
-        return "full", False
+        return "diag", True
     if shape == (*leading, num_streams, 1):
         return "diag", False
+    if shape == (num_streams, num_streams):
+        return "full", True
+    if shape == (*leading, num_streams, num_streams):
+        return "full", False
     valid = (
         f"{(num_streams,)}, {(num_streams, num_streams)}, "
         f"{(*leading, num_streams, num_streams)}, or {(*leading, num_streams, 1)}"
@@ -836,7 +836,7 @@ def validate_stream_step(
         valid_shapes=valid_vec_shapes,
         ref_name="streams",
     )
-    h_post_is_static = h_post.ndim == 1 and len(leading) > 0
+    h_post_is_static = h_post.ndim == 1
 
     if h_pre is None:
         if norm is not None:
@@ -858,7 +858,7 @@ def validate_stream_step(
             valid_shapes=valid_vec_shapes,
             ref_name="streams",
         )
-        h_pre_is_static = h_pre.ndim == 1 and len(leading) > 0
+        h_pre_is_static = h_pre.ndim == 1
         resolved_norm = _validate_1d_rms_norm(
             norm,
             operator="stream_step",
@@ -881,7 +881,7 @@ def validate_stream_step(
                 valid_shapes=valid_vec_shapes,
                 ref_name="streams",
             )
-            h_pre_aux_is_static = h_pre_aux.ndim == 1 and len(leading) > 0
+            h_pre_aux_is_static = h_pre_aux.ndim == 1
             resolved_norm_aux = _validate_1d_rms_norm(
                 norm_aux,
                 operator="stream_step",
