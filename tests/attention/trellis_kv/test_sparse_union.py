@@ -579,7 +579,7 @@ def test_trellis_qwen4_qsa_end_to_end_prefill_mtp_and_decode() -> None:  # noqa:
     torch.manual_seed(303)
     batch, kv_heads, gqa, head_dim, page_tokens = 1, 2, 6, 256, 64
     q_heads = kv_heads * gqa
-    k_group = 4
+    block_tokens = 4
     top_k = 16
     h_idx, d_idx = 4, 128
 
@@ -589,9 +589,9 @@ def test_trellis_qwen4_qsa_end_to_end_prefill_mtp_and_decode() -> None:  # noqa:
     )
     idx_cache = SparseIndexerKeyCache.empty(
         batch_size=batch,
-        max_blocks=num_pages * (page_tokens // k_group) + 8,
+        max_blocks=num_pages * (page_tokens // block_tokens) + 8,
         head_dim=d_idx,
-        k_group=k_group,
+        block_tokens=block_tokens,
         tail_ring_size=16,
         rope_dim=64,
         device=dev,
@@ -619,7 +619,7 @@ def test_trellis_qwen4_qsa_end_to_end_prefill_mtp_and_decode() -> None:  # noqa:
             q_idx_pre,
             idx_cache.pooled_keys,
             top_k=top_k,
-            k_group=k_group,
+            block_tokens=block_tokens,
             is_causal=True,
             query_offset=q_off_pre,
             num_key_blocks=num_idx_blks,
@@ -627,7 +627,7 @@ def test_trellis_qwen4_qsa_end_to_end_prefill_mtp_and_decode() -> None:  # noqa:
         )
         # Append each query's own 4-token group block so open-group causal tokens are included.
         own_blk = (
-            (torch.arange(q_chunk, device=dev, dtype=torch.int32) + q_off_pre) // k_group
+            (torch.arange(q_chunk, device=dev, dtype=torch.int32) + q_off_pre) // block_tokens
         ).view(1, q_chunk, 1)
         blk_ids_full = torch.cat([blk_ids, own_blk], dim=-1)
         blk_cnts_full = blk_cnts + 1
@@ -666,7 +666,7 @@ def test_trellis_qwen4_qsa_end_to_end_prefill_mtp_and_decode() -> None:  # noqa:
             q_mtp_idx,
             idx_cache.pooled_keys,
             top_k=top_k,
-            k_group=k_group,
+            block_tokens=block_tokens,
             is_causal=True,
             query_offset=128,
             num_key_blocks=num_idx_blks,  # frozen pages only; speculative tokens stay in live tail
@@ -720,7 +720,7 @@ def test_trellis_qwen4_qsa_end_to_end_prefill_mtp_and_decode() -> None:  # noqa:
             q_dec_idx,
             idx_cache.pooled_keys,
             top_k=top_k,
-            k_group=k_group,
+            block_tokens=block_tokens,
             is_causal=True,
             query_offset=130,
             num_key_blocks=num_idx_blks,

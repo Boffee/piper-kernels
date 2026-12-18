@@ -25,14 +25,14 @@ def _as_f32(x):
 def _row_visibility_bounds(
     p_q,
     avail_blocks,
-    k_group,
+    block_tokens,
     window_left,
     eff_right,
 ):
     """Compute scalar ``(b_start, b_end, visible, complete_blocks)`` in int64 for one row."""
     if eff_right >= 0:
         max_tok = p_q + eff_right
-        complete_blocks = tl.where(max_tok >= 0, (max_tok + 1) // k_group, 0)
+        complete_blocks = tl.where(max_tok >= 0, (max_tok + 1) // block_tokens, 0)
         b_end = tl.minimum(avail_blocks, complete_blocks)
     else:
         complete_blocks = avail_blocks
@@ -40,7 +40,7 @@ def _row_visibility_bounds(
 
     if window_left >= 0:
         min_tok = p_q - window_left
-        raw_b_start = tl.where(min_tok > 0, min_tok // k_group, 0)
+        raw_b_start = tl.where(min_tok > 0, min_tok // block_tokens, 0)
         b_start = tl.minimum(raw_b_start, b_end)
     else:
         b_start = tl.zeros((), dtype=tl.int64)
@@ -57,7 +57,7 @@ def _load_row_bounds(
     num_key_blocks_ptr,
     q_offset_scalar,
     k_blocks,
-    k_group,
+    block_tokens,
     window_left,
     eff_right,
     has_q_offsets: tl.constexpr,
@@ -65,7 +65,7 @@ def _load_row_bounds(
 ):
     """Load per-row offset/valid block count and resolve int64 visibility bounds."""
     k_blocks_i64 = _as_i64(k_blocks)
-    k_group_i64 = _as_i64(k_group)
+    block_tokens_i64 = _as_i64(block_tokens)
     win_l_i64 = _as_i64(window_left)
     eff_r_i64 = _as_i64(eff_right)
 
@@ -83,7 +83,7 @@ def _load_row_bounds(
 
     p_q = q_off + q_glob_i64
     b_start, b_end, visible, complete_blocks = _row_visibility_bounds(
-        p_q, avail, k_group_i64, win_l_i64, eff_r_i64
+        p_q, avail, block_tokens_i64, win_l_i64, eff_r_i64
     )
     return p_q, avail, b_start, b_end, visible, complete_blocks
 
@@ -93,17 +93,17 @@ def _row_open_tail(
     p_q,
     avail_blocks,
     complete_blocks,
-    k_group,
+    block_tokens,
     window_left,
     eff_right,
 ):
     """Compute scalar ``(tail_start, tail_len)`` in int32 for one row's open-group tail."""
-    k_group_i64 = _as_i64(k_group)
+    block_tokens_i64 = _as_i64(block_tokens)
     win_l_i64 = _as_i64(window_left)
     eff_r_i64 = _as_i64(eff_right)
     if eff_r_i64 >= 0:
         max_tok = p_q + eff_r_i64
-        raw_tail_start = complete_blocks * k_group_i64
+        raw_tail_start = complete_blocks * block_tokens_i64
         raw_tail_end = tl.maximum(max_tok + 1, 0)
         if win_l_i64 >= 0:
             min_tok = p_q - win_l_i64
@@ -113,6 +113,6 @@ def _row_open_tail(
         tail_start = tl.where(max_tok >= 0, tail_start, 0)
         tail_len = tl.maximum(raw_tail_end - tail_start, 0)
     else:
-        tail_start = avail_blocks * k_group_i64
+        tail_start = avail_blocks * block_tokens_i64
         tail_len = tl.zeros((), dtype=tl.int64)
     return tail_start.to(tl.int32), tail_len.to(tl.int32)

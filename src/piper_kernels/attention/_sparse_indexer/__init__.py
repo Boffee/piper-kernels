@@ -1,4 +1,4 @@
-"""Block-pooled sparse indexer scoring, deterministic top-k, and Qwen4 key compression.
+"""Block-pooled sparse indexer scoring, deterministic top-k, and block-key compression.
 
 Module map:
 - ``_cache.py``: ``SparseIndexerKeyCache`` storage wrapper and open-tail metadata.

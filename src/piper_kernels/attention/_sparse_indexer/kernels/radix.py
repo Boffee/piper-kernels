@@ -372,7 +372,7 @@ def sparse_indexer_short_fill_kernel(
     q_offset_scalar,
     k_blocks,
     top_k,
-    k_group,
+    block_tokens,
     window_left,
     eff_right,
     has_q_offsets: tl.constexpr,
@@ -393,7 +393,7 @@ def sparse_indexer_short_fill_kernel(
         num_key_blocks_ptr,
         q_offset_scalar,
         k_blocks,
-        k_group,
+        block_tokens,
         window_left,
         eff_right,
         has_q_offsets=has_q_offsets,
@@ -405,7 +405,7 @@ def sparse_indexer_short_fill_kernel(
     tl.store(out_counts_ptr + c_off, clamped_count.to(tl.int32))
     if store_open_tail:
         t_start, t_len = _row_open_tail(
-            p_q, avail, complete_blocks, k_group, window_left, eff_right
+            p_q, avail, complete_blocks, block_tokens, window_left, eff_right
         )
         tl.store(out_tail_starts_ptr + c_off, t_start)
         tl.store(out_tail_lens_ptr + c_off, t_len)
@@ -462,7 +462,7 @@ def sparse_indexer_radix_1cta_kernel(
     k_blocks,
     top_k,
     cand_cap,
-    k_group,
+    block_tokens,
     window_left,
     eff_right,
     has_q_offsets: tl.constexpr,
@@ -502,7 +502,7 @@ def sparse_indexer_radix_1cta_kernel(
         num_key_blocks_ptr,
         q_offset_scalar,
         k_blocks,
-        k_group,
+        block_tokens,
         window_left,
         eff_right,
         has_q_offsets=has_q_offsets,
@@ -512,7 +512,7 @@ def sparse_indexer_radix_1cta_kernel(
     c_off = b_i64 * stride_cb + q_glob_i64 * stride_cq
     if store_open_tail:
         t_start, t_len = _row_open_tail(
-            p_q, avail, complete_blocks, k_group, window_left, eff_right
+            p_q, avail, complete_blocks, block_tokens, window_left, eff_right
         )
         tl.store(out_tail_starts_ptr + c_off, t_start)
         tl.store(out_tail_lens_ptr + c_off, t_len)
@@ -682,7 +682,7 @@ def sparse_indexer_radix_hist_kernel(
     k_blocks,
     top_k,
     num_splits,
-    k_group,
+    block_tokens,
     window_left,
     eff_right,
     has_q_offsets: tl.constexpr,
@@ -712,7 +712,7 @@ def sparse_indexer_radix_hist_kernel(
         num_key_blocks_ptr,
         q_offset_scalar,
         k_blocks,
-        k_group,
+        block_tokens,
         window_left,
         eff_right,
         has_q_offsets=has_q_offsets,
@@ -776,7 +776,7 @@ def sparse_indexer_radix_filter_kernel(
     top_k,
     num_splits,
     cand_cap,
-    k_group,
+    block_tokens,
     window_left,
     eff_right,
     has_q_offsets: tl.constexpr,
@@ -806,7 +806,7 @@ def sparse_indexer_radix_filter_kernel(
         num_key_blocks_ptr,
         q_offset_scalar,
         k_blocks,
-        k_group,
+        block_tokens,
         window_left,
         eff_right,
         has_q_offsets=has_q_offsets,
@@ -884,7 +884,7 @@ def sparse_indexer_radix_finalize_kernel(
     k_blocks,
     top_k,
     cand_cap,
-    k_group,
+    block_tokens,
     window_left,
     eff_right,
     has_q_offsets: tl.constexpr,
@@ -917,7 +917,7 @@ def sparse_indexer_radix_finalize_kernel(
         num_key_blocks_ptr,
         q_offset_scalar,
         k_blocks,
-        k_group,
+        block_tokens,
         window_left,
         eff_right,
         has_q_offsets=has_q_offsets,
@@ -927,7 +927,7 @@ def sparse_indexer_radix_finalize_kernel(
     c_off = b_i64 * stride_cb + q_glob_i64 * stride_cq
     if store_open_tail:
         t_start, t_len = _row_open_tail(
-            p_q, avail, complete_blocks, k_group, window_left, eff_right
+            p_q, avail, complete_blocks, block_tokens, window_left, eff_right
         )
         tl.store(out_tail_starts_ptr + c_off, t_start)
         tl.store(out_tail_lens_ptr + c_off, t_len)

@@ -87,7 +87,7 @@ def _vectorized_need_q(
     k_tile_start,
     k_tile_end,
     top_k,
-    k_group_i64,
+    block_tokens_i64,
     win_l_i64,
     eff_r_i64,
     block_q: tl.constexpr,
@@ -96,14 +96,14 @@ def _vectorized_need_q(
     p_q = q_off + (q_start + q_local0).to(tl.int64)
     if eff_r_i64 >= 0:
         max_tok = p_q + eff_r_i64
-        complete_blocks = tl.where(max_tok >= 0, (max_tok + 1) // k_group_i64, 0)
+        complete_blocks = tl.where(max_tok >= 0, (max_tok + 1) // block_tokens_i64, 0)
         b_end_q = tl.minimum(avail, complete_blocks)
     else:
         b_end_q = tl.full((block_q,), avail, dtype=tl.int64)
 
     if win_l_i64 >= 0:
         min_tok = p_q - win_l_i64
-        raw_b_start = tl.where(min_tok > 0, min_tok // k_group_i64, 0)
+        raw_b_start = tl.where(min_tok > 0, min_tok // block_tokens_i64, 0)
         b_start_q = tl.minimum(raw_b_start, b_end_q)
     else:
         b_start_q = tl.zeros((block_q,), dtype=tl.int64)
@@ -145,7 +145,7 @@ def sparse_indexer_score_kernel(  # noqa: C901 - multi-mode Triton score kernel
     num_idx_heads,
     idx_dim,
     top_k,
-    k_group,
+    block_tokens,
     window_left,
     eff_right,
     scale,
@@ -178,7 +178,7 @@ def sparse_indexer_score_kernel(  # noqa: C901 - multi-mode Triton score kernel
 
     b_i64 = _as_i64(pid_b)
     k_blocks_i64 = _as_i64(k_blocks)
-    k_group_i64 = _as_i64(k_group)
+    block_tokens_i64 = _as_i64(block_tokens)
     win_l_i64 = _as_i64(window_left)
     eff_r_i64 = _as_i64(eff_right)
 
@@ -220,10 +220,18 @@ def sparse_indexer_score_kernel(  # noqa: C901 - multi-mode Triton score kernel
             return
         q_group_last = tl.minimum(q_group_start + q_subs * block_q - 1, q_chunk - 1)
         b_start_first, b_end_first, _, _ = _row_visibility_bounds(
-            q_off + (q_start + q_group_start).to(tl.int64), avail, k_group_i64, win_l_i64, eff_r_i64
+            q_off + (q_start + q_group_start).to(tl.int64),
+            avail,
+            block_tokens_i64,
+            win_l_i64,
+            eff_r_i64,
         )
         b_start_last, b_end_last, _, _ = _row_visibility_bounds(
-            q_off + (q_start + q_group_last).to(tl.int64), avail, k_group_i64, win_l_i64, eff_r_i64
+            q_off + (q_start + q_group_last).to(tl.int64),
+            avail,
+            block_tokens_i64,
+            win_l_i64,
+            eff_r_i64,
         )
         if (
             (k_tile_start >= b_end_last)
@@ -305,7 +313,7 @@ def sparse_indexer_score_kernel(  # noqa: C901 - multi-mode Triton score kernel
                     k_tile_start,
                     k_tile_end,
                     top_k,
-                    k_group_i64,
+                    block_tokens_i64,
                     win_l_i64,
                     eff_r_i64,
                     block_q=block_q,
@@ -332,7 +340,7 @@ def sparse_indexer_score_kernel(  # noqa: C901 - multi-mode Triton score kernel
         k_tile_start,
         k_tile_end,
         top_k,
-        k_group_i64,
+        block_tokens_i64,
         win_l_i64,
         eff_r_i64,
         block_q=block_q,
@@ -508,7 +516,7 @@ def sparse_indexer_score_hist_kernel(
     idx_dim,
     top_k,
     num_splits,
-    k_group,
+    block_tokens,
     window_left,
     eff_right,
     scale,
@@ -553,7 +561,7 @@ def sparse_indexer_score_hist_kernel(
         num_key_blocks_ptr,
         q_offset_scalar,
         k_blocks,
-        k_group,
+        block_tokens,
         window_left,
         eff_right,
         has_q_offsets=has_q_offsets,

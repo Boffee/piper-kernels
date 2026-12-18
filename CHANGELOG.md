@@ -15,6 +15,11 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels.attention` (**breaking pre-1.0**, #772): added `Norm.layer(...)` (mean-subtracting
+  LayerNorm with optional `weight`, `bias`, `eps`, and `weight_offset`) support to
+  `update_sparse_indexer_keys_`, and renamed `k_group` → `block_tokens` across
+  `SparseIndexerKeyCache`, `sparse_indexer_storage_specs`, `update_sparse_indexer_keys_`, and
+  `sparse_indexer_topk` (`piper_kernels::sparse_indexer_topk`).
 - `piper_kernels.ops`, `piper_kernels.collectives`, `piper_kernels.attention` (**breaking pre-1.0**,
   #772): added frozen `Norm` configuration (`Norm.rms(...)`, `Norm.layer(...)`) exported from
   `piper_kernels.ops` and replaced flat `norm_*` kwargs with `norm: Norm | None = None` across

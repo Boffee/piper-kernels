@@ -1,4 +1,4 @@
-"""Qwen4 block-key compression (pool -> RMSNorm -> group-start M-RoPE) and circular tail ring."""
+"""Block-key compression (pool -> RMSNorm/LayerNorm -> group-start RoPE) and circular tail ring."""
 
 # Triton JIT kernels use untyped pointer and constexpr signatures not modeled by static type stubs.
 # pyright: reportArgumentType=false, reportAttributeAccessIssue=false, reportCallIssue=false, reportGeneralTypeIssues=false, reportIndexIssue=false, reportOperatorIssue=false, reportOptionalMemberAccess=false, reportUnboundVariable=false
@@ -36,7 +36,7 @@ def _write_tail_ring_for_batch(
     b_i64,
     start_pos,
     seq_len,
-    k_group_i64,
+    block_tokens_i64,
     tail_ring_size,
     num_rope_slots,
     idx_dim,
@@ -60,8 +60,8 @@ def _write_tail_ring_for_batch(
     # Hoist all 64-bit divisions/modulos out of the per-token ring loop.
     pos0 = start_pos + t_start
     ring_slot = pos0 % ring_i64
-    group_off = pos0 % k_group_i64
-    rope_slot = (pos0 // k_group_i64) % rope_slots_i64
+    group_off = pos0 % block_tokens_i64
+    rope_slot = (pos0 // block_tokens_i64) % rope_slots_i64
 
     for i in range(write_cnt):
         t = t_start + _as_i64(i)
@@ -78,7 +78,7 @@ def _write_tail_ring_for_batch(
         next_ring = ring_slot + 1
         ring_slot = tl.where(next_ring < ring_i64, next_ring, _as_i64(0))
         next_off = group_off + 1
-        wrapped = next_off == k_group_i64
+        wrapped = next_off == block_tokens_i64
         group_off = tl.where(wrapped, _as_i64(0), next_off)
         next_rope = rope_slot + 1
         next_rope = tl.where(next_rope < rope_slots_i64, next_rope, _as_i64(0))
@@ -96,6 +96,7 @@ def sparse_indexer_compress_keys_kernel(
     tail_cos_ptr,
     tail_sin_ptr,
     norm_w_ptr,
+    norm_b_ptr,
     start_pos_ptr,
     out_num_blocks_ptr,
     stride_rkb,
@@ -117,7 +118,7 @@ def sparse_indexer_compress_keys_kernel(
     start_pos_scalar,
     seq_len,
     max_blocks,
-    k_group,
+    block_tokens,
     tail_ring_size,
     num_rope_slots,
     idx_dim,
@@ -126,7 +127,9 @@ def sparse_indexer_compress_keys_kernel(
     weight_offset,
     has_tail: tl.constexpr,
     has_norm: tl.constexpr,
+    is_layer_norm: tl.constexpr,
     has_norm_weight: tl.constexpr,
+    has_norm_bias: tl.constexpr,
     has_rope: tl.constexpr,
     has_start_pos_tensor: tl.constexpr,
     quantize_int8: tl.constexpr,
@@ -135,7 +138,7 @@ def sparse_indexer_compress_keys_kernel(
     """Single-launch block-key compression and circular tail-ring update (grid: (blocks, B)).
 
     Every newly completed block ``g_idx`` is compressed in parallel. Because only ``g_idx == 0``
-    ever reads prior open-group slots from ``tail_*`` (``old_tail_len < k_group``), CTA
+    ever reads prior open-group slots from ``tail_*`` (``old_tail_len < block_tokens``), CTA
     ``g_idx == 0`` orders its tail reads with ``tl.debug_barrier()`` and then persists the
     trailing circular ring entries in the same launch—race-free across all sequence lengths.
     """
@@ -146,10 +149,10 @@ def sparse_indexer_compress_keys_kernel(
     else:
         start_pos = tl.maximum(_as_i64(start_pos_scalar), 0)
 
-    k_group_i64 = _as_i64(k_group)
-    old_blocks = start_pos // k_group_i64
-    old_tail_len = start_pos % k_group_i64
-    new_blocks = ((old_tail_len + _as_i64(seq_len)) // k_group_i64).to(tl.int32)
+    block_tokens_i64 = _as_i64(block_tokens)
+    old_blocks = start_pos // block_tokens_i64
+    old_tail_len = start_pos % block_tokens_i64
+    new_blocks = ((old_tail_len + _as_i64(seq_len)) // block_tokens_i64).to(tl.int32)
 
     if g_idx == 0:
         eff_blocks = tl.minimum(old_blocks + _as_i64(new_blocks), _as_i64(max_blocks))
@@ -163,36 +166,45 @@ def sparse_indexer_compress_keys_kernel(
         d_i64 = d_offs.to(tl.int64)
         eff_tail = old_tail_len if has_tail else _as_i64(0)
         rope_slot_0 = old_blocks % _as_i64(num_rope_slots) if has_tail else _as_i64(0)
-        ring_base_0 = rope_slot_0 * k_group_i64
+        ring_base_0 = rope_slot_0 * block_tokens_i64
 
         acc = tl.zeros((block_d,), dtype=tl.float32)
-        for t in range(k_group):
-            vpos = g_i64 * k_group_i64 + _as_i64(t)
+        for t in range(block_tokens):
+            vpos = g_i64 * block_tokens_i64 + _as_i64(t)
             if has_tail and vpos < old_tail_len:
-                # vpos < old_tail_len < k_group and tail_ring_size is a multiple of k_group,
-                # so (old_blocks * k_group + vpos) % tail_ring_size == ring_base_0 + vpos.
+                # vpos < old_tail_len < block_tokens and tail_ring_size is a multiple of
+                # block_tokens, so (old_blocks * block_tokens + vpos) % tail_ring_size ==
+                # ring_base_0 + vpos.
                 base = tail_k_ptr + b_i64 * stride_tkb + (ring_base_0 + vpos) * stride_tks
             else:
                 base = raw_k_ptr + b_i64 * stride_rkb + (vpos - eff_tail) * stride_rks
             acc += tl.load(base + d_i64, mask=d_mask, other=0.0).to(tl.float32)
 
-        pooled = acc * (1.0 / _as_f32(k_group))
+        pooled = acc * (1.0 / _as_f32(block_tokens))
         if has_norm:
-            sq = tl.sum(tl.where(d_mask, pooled * pooled, 0.0), axis=0)
-            inv_rms = tl.rsqrt(sq / _as_f32(idx_dim) + norm_eps)
-            pooled = pooled * inv_rms
+            if is_layer_norm:
+                mean = tl.sum(tl.where(d_mask, pooled, 0.0), axis=0) / _as_f32(idx_dim)
+                centered = tl.where(d_mask, pooled - mean, 0.0)
+                var = tl.sum(centered * centered, axis=0) / _as_f32(idx_dim)
+                pooled = centered * tl.rsqrt(var + norm_eps)
+            else:
+                sq = tl.sum(tl.where(d_mask, pooled * pooled, 0.0), axis=0)
+                pooled = pooled * tl.rsqrt(sq / _as_f32(idx_dim) + norm_eps)
             if has_norm_weight:
                 w = weight_offset + tl.load(norm_w_ptr + d_i64, mask=d_mask, other=0.0).to(
                     tl.float32
                 )
                 pooled = pooled * w
+            if has_norm_bias:
+                b_val = tl.load(norm_b_ptr + d_i64, mask=d_mask, other=0.0).to(tl.float32)
+                pooled = tl.where(d_mask, pooled + b_val, 0.0)
 
         if has_rope:
             if has_tail and g_idx == 0 and old_tail_len > 0:
                 c_base = tail_cos_ptr + b_i64 * stride_tcb + rope_slot_0 * stride_tcs
                 s_base = tail_sin_ptr + b_i64 * stride_tsb + rope_slot_0 * stride_tss
             else:
-                raw_start = g_i64 * k_group_i64 - eff_tail
+                raw_start = g_i64 * block_tokens_i64 - eff_tail
                 c_base = cos_ptr + b_i64 * stride_cb + raw_start * stride_cs
                 s_base = sin_ptr + b_i64 * stride_sb + raw_start * stride_ss
 
@@ -244,7 +256,7 @@ def sparse_indexer_compress_keys_kernel(
             b_i64,
             start_pos,
             seq_len,
-            k_group_i64,
+            block_tokens_i64,
             tail_ring_size,
             num_rope_slots,
             idx_dim,

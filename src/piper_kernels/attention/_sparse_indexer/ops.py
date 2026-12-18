@@ -59,7 +59,7 @@ def _validate_topk_call(  # noqa: PLR0913 - mirrors flat custom_op schema
     top_k: int,
     *,
     head_weights: torch.Tensor | None,
-    k_group: int,
+    block_tokens: int,
     scale: float | None,
     is_causal: bool,
     window_left: int,
@@ -89,7 +89,7 @@ def _validate_topk_call(  # noqa: PLR0913 - mirrors flat custom_op schema
         key,
         top_k,
         head_weights,
-        k_group,
+        block_tokens,
         scale,
         is_causal,
         window_left,
@@ -125,7 +125,7 @@ def _sparse_indexer_topk_op(  # noqa: PLR0913, PLR0917 - PyTorch custom_op schem
     key: torch.Tensor,
     top_k: int,
     head_weights: torch.Tensor | None = None,
-    k_group: int = 1,
+    block_tokens: int = 1,
     scale: float | None = None,
     is_causal: bool = True,
     window_left: int = -1,
@@ -153,7 +153,7 @@ def _sparse_indexer_topk_op(  # noqa: PLR0913, PLR0917 - PyTorch custom_op schem
             key,
             top_k,
             head_weights=head_weights,
-            k_group=k_group,
+            block_tokens=block_tokens,
             scale=scale,
             is_causal=is_causal,
             window_left=window_left,
@@ -176,7 +176,7 @@ def _sparse_indexer_topk_op(  # noqa: PLR0913, PLR0917 - PyTorch custom_op schem
         key,
         top_k,
         head_weights=head_weights,
-        k_group=k_group,
+        block_tokens=block_tokens,
         scale=resolved_scale,
         window_left=window_left,
         eff_right=eff_right,
@@ -194,7 +194,7 @@ def _sparse_indexer_topk_fake(  # noqa: PLR0913, PLR0917
     key: torch.Tensor,
     top_k: int,
     head_weights: torch.Tensor | None = None,
-    k_group: int = 1,
+    block_tokens: int = 1,
     scale: float | None = None,
     is_causal: bool = True,
     window_left: int = -1,
@@ -210,7 +210,7 @@ def _sparse_indexer_topk_fake(  # noqa: PLR0913, PLR0917
         key,
         top_k,
         head_weights=head_weights,
-        k_group=k_group,
+        block_tokens=block_tokens,
         scale=scale,
         is_causal=is_causal,
         window_left=window_left,
@@ -231,7 +231,7 @@ def _sparse_indexer_topk_autograd(  # noqa: PLR0913, PLR0917
     key: torch.Tensor,
     top_k: int,
     head_weights: torch.Tensor | None = None,
-    k_group: int = 1,
+    block_tokens: int = 1,
     scale: float | None = None,
     is_causal: bool = True,
     window_left: int = -1,
@@ -262,7 +262,7 @@ def _sparse_indexer_topk_autograd(  # noqa: PLR0913, PLR0917
             key,
             top_k,
             head_weights,
-            k_group,
+            block_tokens,
             scale,
             is_causal,
             window_left,
@@ -286,7 +286,7 @@ def sparse_indexer_topk(
     top_k: int,
     *,
     head_weights: torch.Tensor | None = None,
-    k_group: int = 1,
+    block_tokens: int = 1,
     scale: float | None = None,
     is_causal: bool = True,
     window_left: int | None = None,
@@ -305,7 +305,7 @@ def sparse_indexer_topk(
     top_k: int,
     *,
     head_weights: torch.Tensor | None = None,
-    k_group: int = 1,
+    block_tokens: int = 1,
     scale: float | None = None,
     is_causal: bool = True,
     window_left: int | None = None,
@@ -323,7 +323,7 @@ def sparse_indexer_topk(  # noqa: PLR0913
     top_k: int,
     *,
     head_weights: torch.Tensor | None = None,
-    k_group: int = 1,
+    block_tokens: int = 1,
     scale: float | None = None,
     is_causal: bool = True,
     window_left: int | None = None,
@@ -352,11 +352,11 @@ def sparse_indexer_topk(  # noqa: PLR0913
         top_k: Nonnegative block selection budget per query row.
         head_weights: Optional per-query, per-head weights of shape ``[batch, seq_q, h_idx]``
             in ``float16``, ``bfloat16``, or ``float32`` (may be signed, e.g. DeepSeek DSA).
-        k_group: Number of raw tokens represented by each pooled block (``4`` for Qwen4 QSA,
-            ``1`` for token-level DSA).
+        block_tokens: Number of raw tokens represented by each pooled block (``4`` for Qwen4
+            QSA, ``1`` for token-level DSA).
         scale: Optional positive finite dot-product scale; defaults to ``d_idx ** -0.5``.
         is_causal: When ``True``, caps upper visibility at logical query token position
-            ``p_q = query_offset + q`` so only complete blocks ``(b + 1) * k_group <= p_q + 1``
+            ``p_q = query_offset + q`` so only complete blocks ``(b + 1) * block_tokens <= p_q + 1``
             are eligible; trailing open-group tokens remain outside ``top_k``.
         window_left: Optional inclusive left token window (``None`` = unlimited).
         window_right: Optional inclusive right token window (``None`` = unlimited; capped to
@@ -367,7 +367,7 @@ def sparse_indexer_topk(  # noqa: PLR0913
             the active valid block count per batch item inside a fixed-capacity ``key`` buffer.
         return_open_tail: When ``True``, also returns ``(tail_starts, tail_lengths)`` of shape
             ``[batch, seq_q]`` (``int32``) describing each query's always-attended open-group
-            token range (``0..k_group - 1`` tokens strictly disjoint from selected block IDs).
+            token range (``0..block_tokens - 1`` tokens strictly disjoint from selected block IDs).
         key_scales: Required ``[batch, k_blocks]`` nonnegative finite ``float32`` per-block
             dequantization scales when ``key.dtype is torch.int8`` (must be ``None`` otherwise).
 
@@ -411,7 +411,7 @@ def sparse_indexer_topk(  # noqa: PLR0913
             key,
             top_k,
             head_weights=head_weights,
-            k_group=k_group,
+            block_tokens=block_tokens,
             scale=scale,
             is_causal=is_causal,
             window_left=resolved_left,
@@ -430,7 +430,7 @@ def sparse_indexer_topk(  # noqa: PLR0913
             key,
             top_k,
             head_weights,
-            k_group,
+            block_tokens,
             resolved_scale if resolved_scale is not None else scale,
             is_causal,
             resolved_left,
@@ -455,17 +455,18 @@ def update_sparse_indexer_keys_(
     sin: torch.Tensor | None = None,
     norm: Norm | None = None,
 ) -> torch.Tensor:
-    """Compress raw indexer keys in ``k_group``-token blocks into ``cache`` in place.
+    """Compress raw indexer keys in ``block_tokens``-token blocks into ``cache`` in place.
 
-    Averages raw un-normed, un-rotated keys across each complete ``k_group``-token block in
-    FP32 first, then applies optional ungated :meth:`Norm.rms` (supporting optional 1-D
-    ``weight`` and ``weight_offset``) and optional group-start split-half M-RoPE using the
-    first token's ``(cos, sin)`` of that block.
+    Averages raw un-normed, un-rotated keys across each complete ``block_tokens``-token block in
+    FP32 first, then applies optional ungated normalization (:meth:`Norm.rms` or
+    :meth:`Norm.layer`, supporting optional 1-D ``weight``, ``bias`` for LayerNorm, ``eps``, and
+    ``weight_offset``) and optional group-start split-half RoPE using the first token's
+    ``(cos, sin)`` of that block.
 
     Maintains open-group raw keys and group-start ``(cos, sin)`` in ``cache``'s circular tail
     rings indexed by ``pos % tail_ring_size`` and
-    ``(pos // k_group) % (tail_ring_size // k_group)`` using the caller-owned read-only
-    ``start_pos`` cursor. Sizing ``tail_ring_size >= (k_group - 1) + max_verify`` gives
+    ``(pos // block_tokens) % (tail_ring_size // block_tokens)`` using the caller-owned read-only
+    ``start_pos`` cursor. Sizing ``tail_ring_size >= (block_tokens - 1) + max_verify`` gives
     zero-rollback CUDA/HIP-Graph speculative verification: advancing ``start_pos`` by accepted
     tokens commits accepted ring slots and completed blocks automatically while rejected entries
     at ``>= new_pos`` are overwritten on the next step.
@@ -480,14 +481,15 @@ def update_sparse_indexer_keys_(
         cos: Optional rotary cosines of shape ``[batch_or_1, seq_len, rope_dim]`` (even
             ``rope_dim <= head_dim``). Must be paired with ``sin``.
         sin: Optional rotary sines matching ``cos`` in shape, dtype, and device.
-        norm: Optional ungated :meth:`Norm.rms` specification applied after block averaging
-            (optional 1-D ``weight`` of shape ``[head_dim]`` on ``cache.device``).
+        norm: Optional ungated :meth:`Norm.rms` or :meth:`Norm.layer` specification applied after
+            block averaging (optional 1-D ``weight`` and LayerNorm ``bias`` of shape ``[head_dim]``
+            on ``cache.device``).
 
     Returns:
         Contiguous 1-D ``int32`` tensor of shape ``[batch]`` giving the effective number of
         complete pooled blocks available in ``cache.pooled_keys``
-        (``clamp((start_pos + seq_len) // k_group, max=cache.max_blocks)``), ready to pass as
-        ``num_key_blocks`` to ``sparse_indexer_topk``.
+        (``clamp((start_pos + seq_len) // block_tokens, max=cache.max_blocks)``), ready to pass
+        as ``num_key_blocks`` to ``sparse_indexer_topk``.
     """
     if not isinstance(cache, SparseIndexerKeyCache):
         raise TypeError(f"cache must be a SparseIndexerKeyCache, got {type(cache).__name__}")
@@ -495,7 +497,7 @@ def update_sparse_indexer_keys_(
     start_pos_tensor, start_pos_scalar, resolved_norm = validate_update_keys_inputs(
         raw_keys,
         pooled_keys=cache.pooled_keys,
-        k_group=cache.k_group,
+        block_tokens=cache.block_tokens,
         tail_keys=cache.tail_keys,
         tail_cos=cache.tail_cos,
         tail_sin=cache.tail_sin,
@@ -506,8 +508,7 @@ def update_sparse_indexer_keys_(
         norm=norm,
     )
     norm_weight = None if resolved_norm is None else resolved_norm._weight
-    norm_eps = 1e-6 if resolved_norm is None else resolved_norm._eps_value
-    norm_weight_offset = 0.0 if resolved_norm is None else resolved_norm._weight_offset_value
+    norm_bias = None if resolved_norm is None else resolved_norm._bias
 
     all_tensors = (
         raw_keys,
@@ -520,6 +521,7 @@ def update_sparse_indexer_keys_(
         cos,
         sin,
         norm_weight,
+        norm_bias,
     )
     reject_autograd(*all_tensors, operator="update_sparse_indexer_keys_")
 
@@ -541,7 +543,7 @@ def update_sparse_indexer_keys_(
     return dispatch.update_sparse_indexer_keys_dispatch_(
         raw_keys,
         cache.pooled_keys,
-        k_group=cache.k_group,
+        block_tokens=cache.block_tokens,
         tail_keys=cache.tail_keys,
         tail_cos=cache.tail_cos,
         tail_sin=cache.tail_sin,
@@ -550,10 +552,7 @@ def update_sparse_indexer_keys_(
         start_pos_scalar=start_pos_scalar,
         cos=cos,
         sin=sin,
-        has_norm=resolved_norm is not None,
-        norm_weight=norm_weight,
-        norm_eps=norm_eps,
-        norm_weight_offset=norm_weight_offset,
+        norm=resolved_norm,
     )
 
 

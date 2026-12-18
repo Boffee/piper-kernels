@@ -367,9 +367,9 @@ Pool and operator contract:
 `SparseIndexerKeyCache`, `sparse_indexer_storage_specs`, `update_sparse_indexer_keys_`,
 and `sparse_indexer_topk` (exported from `piper_kernels.attention`) provide reusable GPU
 block-key compression and fused ReLU-sum scoring + deterministic `topk_per_row` block
-selection for long-context sparse attention (such as Qwen4 QSA with `k_group=4`,
-`D_idx in {128, 256}`, `H_idx in {4, 16}` and DeepSeek DSA / Hy4 Flash with `k_group=1`
-and signed `head_weights`):
+selection for long-context sparse attention (such as Qwen4 QSA with `block_tokens=4`,
+`D_idx in {128, 256}`, `H_idx in {4, 16}` and DeepSeek DSA / Hy4 Flash / Mistral 5 Nano
+with `block_tokens=1` and signed `head_weights`):
 
 ```python
 import torch
@@ -382,7 +382,7 @@ from piper_kernels.ops import Norm
 
 device = torch.device("cuda")
 cache = SparseIndexerKeyCache.empty(
-    batch_size=1, max_blocks=16384, head_dim=256, k_group=4, rope_dim=128, device=device
+    batch_size=1, max_blocks=16384, head_dim=256, block_tokens=4, rope_dim=128, device=device
 )
 raw_k = torch.randn(1, 2051, 256, device=device, dtype=torch.bfloat16)
 cos = torch.randn(1, 2051, 128, device=device, dtype=torch.bfloat16)
@@ -391,7 +391,7 @@ k_norm_w = torch.zeros(256, device=device, dtype=torch.bfloat16)
 q = torch.randn(1, 4, 16, 256, device=device, dtype=torch.bfloat16)
 
 with torch.inference_mode():
-    # Averages raw keys across k_group=4 first, then 1+w RMSNorm, then group-start RoPE.
+    # Averages raw keys across block_tokens=4 first, then 1+w RMSNorm, then group-start RoPE.
     num_blocks = update_sparse_indexer_keys_(
         raw_k, cache, cos=cos, sin=sin, norm=Norm.rms(k_norm_w, weight_offset=1.0)
     )
@@ -399,7 +399,7 @@ with torch.inference_mode():
         q,
         cache.pooled_keys,
         top_k=512,
-        k_group=4,
+        block_tokens=4,
         is_causal=True,
         query_offset=2047,
         num_key_blocks=num_blocks,
@@ -412,21 +412,24 @@ Key contracts:
 - **Block-key compression & zero-rollback circular ring (`update_sparse_indexer_keys_`):**
   Averages un-normed, un-rotated `raw_keys` (`[batch, seq_len, head_dim]`,
   `float16`/`bfloat16`/`float32`, `1 <= head_dim <= 256`) over each complete
-  `k_group`-token group in FP32, then applies optional ungated `Norm.rms`
-  (`weight_offset + weight`, defaulting to `weight_offset=0.0`; pass `1.0`
-  for zero-centered `1 + weight`) and optional split-half group-start RoPE (`cos`, `sin` of
-  shape `[1 or batch, seq_len, rope_dim]` for even `rope_dim <= head_dim`). Takes a
-  caller-owned read-only `start_pos` (nonnegative `int`, default `0`, or 1-D `int32`
-  device tensor `[batch]`, never mutated by the kernel) and stores open-group keys and
-  group-start `(cos, sin)` in `cache`'s circular rings (`tail_keys` of shape
+  `block_tokens`-token group in FP32, then applies optional ungated normalization—either
+  `Norm.rms` (supporting optional 1-D `weight`, `eps`, and `weight_offset` for
+  `weight_offset + weight`, defaulting to `weight_offset=0.0`; pass `1.0` for zero-centered
+  `1 + weight`) or mean-subtracting `Norm.layer` (supporting optional 1-D `weight`, `bias`,
+  `eps`, and `weight_offset`)—followed by optional split-half group-start RoPE (`cos`, `sin`
+  of shape `[1 or batch, seq_len, rope_dim]` for even `rope_dim <= head_dim`). Takes a
+  caller-owned read-only `start_pos` (nonnegative `int`, default `0`, or 1-D `int32` device
+  tensor `[batch]`, never mutated by the kernel) and stores open-group keys and group-start
+  `(cos, sin)` in `cache`'s circular rings (`tail_keys` of shape
   `[batch, tail_ring_size, head_dim]` indexed by `pos % tail_ring_size`; `tail_cos`/`tail_sin`
-  of shape `[batch, tail_ring_size // k_group, rope_dim]` indexed by
-  `(pos // k_group) % (tail_ring_size // k_group)`). For speculative MTP verification with
-  up to `max_verify = K + 1` tokens, allocate `tail_ring_size >= (k_group - 1) + max_verify`
-  (positive multiple of `k_group`, e.g., `16` for `k_group=4, K <= 8`): incoming writes never
-  clobber committed open-group slots, so advancing `start_pos += accepted` commits accepted
-  entries automatically and rejected entries past `new_pos` are overwritten on the next step
-  in a single GPU launch with zero replay or rollback buffers. For `k_group == 1`, no tail
+  of shape `[batch, tail_ring_size // block_tokens, rope_dim]` indexed by
+  `(pos // block_tokens) % (tail_ring_size // block_tokens)`). For speculative MTP
+  verification with up to `max_verify = K + 1` tokens, allocate
+  `tail_ring_size >= (block_tokens - 1) + max_verify` (positive multiple of `block_tokens`,
+  e.g., `16` for `block_tokens=4, K <= 8`): incoming writes never clobber committed
+  open-group slots, so advancing `start_pos += accepted` commits accepted entries
+  automatically and rejected entries past `new_pos` are overwritten on the next step in a
+  single GPU launch with zero replay or rollback buffers. For `block_tokens == 1`, no tail
   ring is allocated and writes land directly at `pooled_keys[:, pos + t]`.
 - **Optional symmetric per-block INT8 cache (`dtype=torch.int8`):** Passing
   `dtype=torch.int8` to `SparseIndexerKeyCache.empty` (with optional floating-point
@@ -445,15 +448,15 @@ Key contracts:
   materializing full `[B, Q, K_blocks]` matrices. Returns `int32` `block_ids`
   (`[batch, seq_q, top_k]`, strictly ascending valid IDs padded with `-1`) and
   `block_counts` (`[batch, seq_q]`), plus optional `(tail_starts, tail_lengths)` when
-  `return_open_tail=True` so trailing open-group tokens (`0..k_group - 1`) remain
+  `return_open_tail=True` so trailing open-group tokens (`0..block_tokens - 1`) remain
   disjoint from selected blocks without duplication. Exact ties (including `0.0` ReLU
   ties) break deterministically by smaller block ID, and rows with
   `visible_blocks <= top_k` bypass scoring.
 - **Caller-managed storage, slicing & arenas:** `sparse_indexer_storage_specs` /
   `SparseIndexerKeyCache.storage_specs` accepts optional `tail_ring_size` (defaulting to
-  `k_group` when `k_group > 1`) and returns the exact `(shape, dtype)` dict of active
-  fields (omitting inactive `tail_*` / `key_scales`, all sharing dim 0 `batch_size`),
-  matching `SparseIndexerKeyCache.from_tensors(**views, k_group=...)` and
+  `block_tokens` when `block_tokens > 1`) and returns the exact `(shape, dtype)` dict of
+  active fields (omitting inactive `tail_*` / `key_scales`, all sharing dim 0 `batch_size`),
+  matching `SparseIndexerKeyCache.from_tensors(**views, block_tokens=...)` and
   `cache.tensors()`. `SparseIndexerKeyCache` carries no internal token counters (all buffers
   are pure position-addressed arrays needing no zero-init or reset; resetting a sequence is
   just setting caller `start_pos = 0`) and supports interleaved per-slot shared arena views
