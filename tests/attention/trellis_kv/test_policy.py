@@ -373,15 +373,17 @@ def test_trellis_kv_amd_sparse_union_schedule_invariants(
 
 def test_trellis_kv_plan_invariants_across_all_arches_and_edge_shapes() -> None:
     """Verify CPU 1-shot plan invariants across every AMD/NVIDIA table and tricky edge shapes."""
-    # Columns: seq_q, gqa, head_dim, is_sparse, sparse_per_query, max_blocks, tail_cap
+    # Columns: seq_q, gqa, head_dim, is_sparse, sparse_per_query, max_blocks, tail_cap, block_tokens
     cases = (
-        (1, 1, 128, False, False, 0, 0),
-        (1, 8, 256, False, False, 0, 64),
-        (2, 24, 128, True, True, 32, 32),
-        (16, 8, 128, True, True, 256, 256),
-        (64, 8, 256, True, True, 1024, 0),
-        (256, 4, 128, True, False, 512, 128),
-        (512, 4, 256, False, False, 0, 256),
+        (1, 1, 128, False, False, 0, 0, 1),
+        (1, 8, 256, False, False, 0, 64, 1),
+        (1, 16, 256, True, False, 2048, 256, 1),
+        (2, 24, 128, True, True, 32, 32, 4),
+        (16, 8, 128, True, True, 256, 256, 4),
+        (64, 8, 256, True, True, 1024, 0, 4),
+        (128, 16, 256, True, True, 2048, 0, 1),
+        (256, 4, 128, True, False, 512, 128, 16),
+        (512, 4, 256, False, False, 0, 256, 1),
     )
     inputs_cls = AttentionInputs
     backends = [
@@ -395,7 +397,16 @@ def test_trellis_kv_plan_invariants_across_all_arches_and_edge_shapes() -> None:
         ],
     ]
     for _arch, plan_fn in backends:
-        for seq_q, gqa, head_dim, is_sparse, per_query, max_blocks, tail_cap in cases:
+        for (
+            seq_q,
+            gqa,
+            head_dim,
+            is_sparse,
+            per_query,
+            max_blocks,
+            tail_cap,
+            block_tokens,
+        ) in cases:
             inp = inputs_cls(
                 batch=1,
                 seq_q=seq_q,
@@ -411,7 +422,7 @@ def test_trellis_kv_plan_invariants_across_all_arches_and_edge_shapes() -> None:
                 is_sparse=is_sparse,
                 sparse_per_query=per_query,
                 has_sparse_window=False,
-                active_pages_hint=256,
+                block_tokens=block_tokens,
                 frozen_left=-1,
                 use_fused_convrot=False,
                 needs_rot_buf=False,
@@ -488,3 +499,65 @@ def test_trellis_kv_validate_tuning_rejects_invalid_tables() -> None:
     )
     assert plan_default.grid_ctas == 128
     assert plan_half.grid_ctas == 64
+
+
+def test_trellis_kv_plan_block_tokens_and_tail_split_k() -> None:
+    """Verify generalized block_tokens tile accounting, union overflow guard, and tail_split_k."""
+    sm120_be = _trellis_kv_nv_backend.make_backend(
+        _trellis_kv_nv_tuning.resolve_arch_tuning(_SM120)
+    )
+    amd_be = _trellis_kv_amd_backend.make_backend(
+        _trellis_kv_amd_tuning.resolve_arch_tuning(AcceleratorTarget("hip", "gfx1201"))
+    )
+
+    # Mistral 5 Nano decode: D=256, GQA=16, K=2048 at block_tokens=1 (2048 tokens) vs
+    # block_tokens=4 (8192 tokens) scales Split-KV tiles cleanly by block_tokens.
+    def _m5_inp(*, block_tokens: int, seq_q: int = 1, max_pages: int = 256, tail_cap: int = 0):
+        return AttentionInputs(
+            batch=1,
+            seq_q=seq_q,
+            q_heads=32,
+            kv_heads=2,
+            head_dim=256,
+            page_tokens=64,
+            max_pages=max_pages,
+            max_blocks=2048,
+            tail_cap=tail_cap,
+            has_frozen=True,
+            has_tail=tail_cap > 0,
+            is_sparse=True,
+            sparse_per_query=seq_q > 1,
+            has_sparse_window=False,
+            block_tokens=block_tokens,
+            frozen_left=-1,
+            use_fused_convrot=False,
+            needs_rot_buf=False,
+        )
+
+    plan_bt1 = sm120_be.plan(_m5_inp(block_tokens=1), num_sms=170)
+    plan_bt4 = sm120_be.plan(_m5_inp(block_tokens=4), num_sms=170)
+    assert plan_bt1.eff_split_k < plan_bt4.eff_split_k
+
+    # Prefill sparse union stays enabled for Mistral 5 Nano (D=256, GQA=16, K=2048, block_tokens=1).
+    for be, units in ((sm120_be, 170), (amd_be, 32)):
+        plan_pre = (
+            be.plan(_m5_inp(block_tokens=1, seq_q=128), num_sms=units)
+            if be is sm120_be
+            else be.plan(_m5_inp(block_tokens=1, seq_q=128), num_wgps=units)
+        )
+        assert plan_pre.use_sparse_union is True
+        assert plan_pre.frozen_pass is not None
+
+    # Sparse union disables cleanly when max_valid_blk exceeds 27-bit hash/bitonic key range.
+    huge_pages = (1 << 27) // 64
+    plan_overflow = sm120_be.plan(
+        _m5_inp(block_tokens=1, seq_q=64, max_pages=huge_pages), num_sms=170
+    )
+    assert plan_overflow.use_sparse_union is False
+
+    # Sparse live tail with tail_cap=256 does NOT force tail_split_k > 1 when CTAs fill the GPU.
+    prefill_tail_plan = sm120_be.plan(
+        replace(_m5_inp(block_tokens=1, seq_q=128, tail_cap=256), batch=4), num_sms=170
+    )
+    assert prefill_tail_plan.use_fused_small_tail is False
+    assert prefill_tail_plan.tail_split_k == 1

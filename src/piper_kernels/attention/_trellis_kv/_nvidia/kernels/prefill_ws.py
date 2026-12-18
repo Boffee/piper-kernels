@@ -36,7 +36,6 @@ from ._attention_helpers import (
 )
 from ._prefill_helpers import (
     _M1_SUB_BYTES,
-    _M1_TILE_BLKS4,
     _M1_TILE_TOK,
     _m1_adjust_window_bounds,
     _m1_decode_store_k_16b_smem,
@@ -74,13 +73,13 @@ def _m1_ws_produce_full_d256_tile(
     v_wpb: gl.constexpr,
     k_bpw: gl.constexpr,
     v_bpw: gl.constexpr,
-    is_sparse_blk4: gl.constexpr,
+    is_sparse: gl.constexpr,
     has_page_table: gl.constexpr,
     has_sparse_window: gl.constexpr,
     has_win_left: gl.constexpr,
     has_win_right: gl.constexpr,
     has_union_mask: gl.constexpr,
-    mask_words: gl.constexpr,
+    block_tokens: gl.constexpr = 1,
 ):
     """4-warp full-D=256 producer tile: load scales once and overlap bursts against decodes."""
     it, tile_idx, slot, phase, stage_off, meta_addr = stage_ctx
@@ -94,8 +93,8 @@ def _m1_ws_produce_full_d256_tile(
     ) = kv_ptrs  # fmt: skip
     p0_pid, p0_tip, p0_val, p0_um = _m1_prefetch_tok_meta(
         tile_idx, tok_w0, tbl, sp_win, zero_u32, page_tok,
-        is_sparse_blk4, has_page_table, has_sparse_window, has_win_left, has_win_right,
-        has_union_mask, mask_words,
+        is_sparse, has_page_table, has_sparse_window, has_win_left, has_win_right,
+        has_union_mask, block_tokens,
     )  # fmt: skip
     p0_p64, p0_t64, p0_ks, p0_vs, p0_kb0 = _m1_load_k_and_scales(
         p0_pid, p0_tip, p0_val, h_kv64, h_meta_off, kv_ptrs, zero_i32, false_v, tid4,
@@ -111,14 +110,14 @@ def _m1_ws_produce_full_d256_tile(
     )  # fmt: skip
     p1_pid, p1_tip, p1_val, p1_um = _m1_prefetch_tok_meta(
         tile_idx, tok_w1, tbl, sp_win, zero_u32, page_tok,
-        is_sparse_blk4, has_page_table, has_sparse_window, has_win_left, has_win_right,
-        has_union_mask, mask_words,
+        is_sparse, has_page_table, has_sparse_window, has_win_left, has_win_right,
+        has_union_mask, block_tokens,
     )  # fmt: skip
     if it >= n_stages:
         mbarrier.wait(empty_bar.index(slot), phase ^ 1)
     _m1_store_stage_meta(
         tok_w0, p0_val, p0_um, p0_ks, p0_vs, zero_i32, lane, tid4, meta_addr,
-        False, has_union_mask, mask_words,
+        False, has_union_mask,
     )  # fmt: skip
     _m1_decode_store_k_16b_smem(p0_kb0, tid4, k_st0 + stage_off, k_bpw, True)
     _m1_decode_transpose_store_v_smem(p0_vb0, tid4, g_lo, v_st0 + stage_off, v_bpw, True)
@@ -138,7 +137,7 @@ def _m1_ws_produce_full_d256_tile(
     )  # fmt: skip
     _m1_store_stage_meta(
         tok_w1, p1_val, p1_um, p1_ks, p1_vs, zero_i32, lane, tid4, meta_addr,
-        False, has_union_mask, mask_words,
+        False, has_union_mask,
     )  # fmt: skip
     _m1_decode_store_k_16b_smem(p1_kb0, tid4, k_st0 + stage_off + _M1_SUB_BYTES, k_bpw, True)
     p1_kb1 = _m1_load_kv_burst(
@@ -193,21 +192,20 @@ def _m1_ws_producer(
     page_tok: gl.constexpr,
     k_bpw: gl.constexpr,
     v_bpw: gl.constexpr,
-    is_sparse_blk4: gl.constexpr,
+    is_sparse: gl.constexpr,
     has_page_table: gl.constexpr,
     has_q_offsets: gl.constexpr,
     has_win_left: gl.constexpr,
     has_win_right: gl.constexpr,
     has_union_mask: gl.constexpr,
-    sparse_group_q: gl.constexpr,
+    block_tokens: gl.constexpr,
 ):
     """Producer partition: decode K/V + transpose V into ring SMEM slots for consumer warps."""
     is_d256: gl.constexpr = head_dim == 256
     full_d256: gl.constexpr = is_d256 and (block_m == 128)
     split_d: gl.constexpr = is_d256 and (block_m == 64)
-    mask_words: gl.constexpr = 4 if sparse_group_q > 16 else 2
     has_sparse_window: gl.constexpr = (
-        (not has_union_mask) and is_sparse_blk4 and (has_win_left or has_win_right)
+        (not has_union_mask) and is_sparse and (has_win_left or has_win_right)
     )
     prod_warps: gl.constexpr = 8 if split_d else 4
     prod_threads: gl.constexpr = prod_warps * 32
@@ -238,7 +236,7 @@ def _m1_ws_producer(
 
     sp_win = _compute_sparse_window_bounds(
         b, q_idx, q_offsets_ptr, q_offset_scalar, window_left, window_right,
-        has_sparse_window, has_q_offsets, has_win_left, has_win_right,
+        has_sparse_window, has_q_offsets, has_win_left, has_win_right, block_tokens,
     )  # fmt: skip
     tbl = (active_items, num_pool_pages, max_pages, pt_row, pt_sp, bt_row, um_row)
     kv_ptrs = (
@@ -271,19 +269,19 @@ def _m1_ws_producer(
             _m1_ws_produce_full_d256_tile(
                 empty_bar, (it, tile_idx, slot, phase, stage_off, meta_addr), warp_ctx,
                 tbl, sp_win, h_kv64, h_meta_off, kv_ptrs,
-                n_stages, page_tok, k_wpb, v_wpb, k_bpw, v_bpw, is_sparse_blk4, has_page_table,
-                has_sparse_window, has_win_left, has_win_right, has_union_mask, mask_words,
+                n_stages, page_tok, k_wpb, v_wpb, k_bpw, v_bpw, is_sparse, has_page_table,
+                has_sparse_window, has_win_left, has_win_right, has_union_mask, block_tokens,
             )  # fmt: skip
         else:
             p0_pid, p0_tip, p0_val, p0_um = _m1_prefetch_tok_meta(
                 tile_idx, tok_w0, tbl, sp_win, zero_u32, page_tok,
-                is_sparse_blk4, has_page_table, has_sparse_window, has_win_left, has_win_right,
-                has_union_mask, mask_words,
+                is_sparse, has_page_table, has_sparse_window, has_win_left, has_win_right,
+                has_union_mask, block_tokens,
             )  # fmt: skip
             p1_pid, p1_tip, p1_val, p1_um = _m1_prefetch_tok_meta(
                 tile_idx, tok_w1, tbl, sp_win, zero_u32, page_tok,
-                is_sparse_blk4, has_page_table, has_sparse_window, has_win_left, has_win_right,
-                has_union_mask, mask_words,
+                is_sparse, has_page_table, has_sparse_window, has_win_left, has_win_right,
+                has_union_mask, block_tokens,
             )  # fmt: skip
             p0_p64, p0_t64, p0_ks, p0_vs, p0_kb = _m1_load_k_and_scales(
                 p0_pid, p0_tip, p0_val, h_kv64, h_meta_off, kv_ptrs, d_half, is_last_d, tid4,
@@ -308,7 +306,7 @@ def _m1_ws_producer(
                     mbarrier.wait(empty_bar.index(slot), phase ^ 1)
                 _m1_store_stage_meta(
                     tok_w0, p0_val, p0_um, p0_ks, p0_vs, d_half, lane, tid4, meta_addr,
-                    split_d, has_union_mask, mask_words,
+                    split_d, has_union_mask,
                 )  # fmt: skip
                 _m1_decode_store_k_16b_smem(p0_kb, tid4, k_st0 + stage_off, k_bpw, split_d)
                 _m1_decode_transpose_store_v_smem(
@@ -319,7 +317,7 @@ def _m1_ws_producer(
                     mbarrier.wait(empty_bar.index(slot), phase ^ 1)
                 _m1_store_stage_meta(
                     tok_w0, p0_val, p0_um, p0_ks, p0_vs, d_half, lane, tid4, meta_addr,
-                    split_d, has_union_mask, mask_words,
+                    split_d, has_union_mask,
                 )  # fmt: skip
                 _m1_decode_store_k_16b_smem(p0_kb, tid4, k_st0 + stage_off, k_bpw, split_d)
                 p1_p64, p1_t64, p1_ks, p1_vs, p1_kb = _m1_load_k_and_scales(
@@ -336,7 +334,7 @@ def _m1_ws_producer(
 
             _m1_store_stage_meta(
                 tok_w1, p1_val, p1_um, p1_ks, p1_vs, d_half, lane, tid4, meta_addr,
-                split_d, has_union_mask, mask_words,
+                split_d, has_union_mask,
             )  # fmt: skip
             _m1_decode_store_k_16b_smem(
                 p1_kb, tid4, k_st0 + stage_off + _M1_SUB_BYTES, k_bpw, split_d
@@ -385,13 +383,15 @@ def _m1_ws_consumer(
     page_tok: gl.constexpr,
     gqa: gl.constexpr,
     pack_gqa: gl.constexpr,
-    is_sparse_blk4: gl.constexpr,
+    is_sparse: gl.constexpr,
     sparse_per_query: gl.constexpr,
     has_win_left: gl.constexpr,
     has_win_right: gl.constexpr,
     has_tail_len: gl.constexpr,
     has_union_mask: gl.constexpr,
     sparse_group_q: gl.constexpr,
+    block_tokens: gl.constexpr,
+    has_num_blocks: gl.constexpr,
 ):
     """4-warp (D=128 bm=64) or 8-warp consumer partition running QK + Softmax + PV."""
     is_d256: gl.constexpr = head_dim == 256
@@ -399,8 +399,8 @@ def _m1_ws_consumer(
     split_d: gl.constexpr = is_d256 and (block_m == 64)
     cons_warps: gl.constexpr = 4 if ((not is_d256) and (block_m == 64)) else 8
     cons_threads: gl.constexpr = cons_warps * 32
-    mask_words: gl.constexpr = 4 if sparse_group_q > 16 else 2
-    has_window: gl.constexpr = (not is_sparse_blk4) and (has_win_left or has_win_right)
+    tile_blks: gl.constexpr = _M1_TILE_TOK // block_tokens
+    has_window: gl.constexpr = (not is_sparse) and (has_win_left or has_win_right)
     n_stages: gl.constexpr = 2 if (is_d256 or (block_m == 64)) else 3
     v_smem_off: gl.constexpr = 16384 if is_d256 else 8192
     stage_bytes: gl.constexpr = 32768 if is_d256 else 16384
@@ -436,9 +436,9 @@ def _m1_ws_consumer(
             b, q_idx, m_block, split_id, q_row0, q_row0 + 8, zero_i32,
             num_pages_ptr, num_blocks_ptr, tail_len_ptr, nb_sb, nb_sq,
             seq_q, max_pages, max_blocks, tail_cap, window_left, window_right, split_k,
-            gqa, pack_gqa, is_sparse_blk4, sparse_per_query,
+            gqa, pack_gqa, is_sparse, sparse_per_query,
             has_window, has_win_left, has_win_right, has_tail_len,
-            block_m, _M1_TILE_TOK, _M1_TILE_BLKS4, page_tok,
+            block_m, _M1_TILE_TOK, tile_blks, page_tok, has_num_blocks,
         )  # fmt: skip
         k_lo0, k_lo1, k_hi0, k_hi1 = _m1_adjust_window_bounds(
             k_lo0, k_lo1, k_hi0, k_hi1, tid4, has_window, has_win_left, has_win_right
@@ -495,7 +495,7 @@ def _m1_ws_consumer(
             (st_qk0, rd_qk0, st_qk1_base + stage_off, rd_qk1_base + stage_off),
             tid4, zero_i32, win, row_bits,
             full_d256, split_d, split_d,
-            has_window, has_win_left, has_win_right, has_union_mask, mask_words,
+            has_window, has_win_left, has_win_right, has_union_mask,
         )  # fmt: skip
         p_frags, sm_state, pv_weights = _m1_softmax_pack_64tok(
             scores, sm_state, meta_addr, tid4, sel_p
@@ -571,7 +571,7 @@ def trellis_kv_prefill_m1_ws_nvidia_kernel(
     gqa: gl.constexpr,
     pack_gqa: gl.constexpr,
     has_page_table: gl.constexpr,
-    is_sparse_blk4: gl.constexpr,
+    is_sparse: gl.constexpr,
     sparse_per_head: gl.constexpr,
     sparse_per_query: gl.constexpr,
     has_q_offsets: gl.constexpr,
@@ -584,6 +584,8 @@ def trellis_kv_prefill_m1_ws_nvidia_kernel(
     page_tok: gl.constexpr,
     k_bpw: gl.constexpr,
     v_bpw: gl.constexpr,
+    block_tokens: gl.constexpr = 1,
+    has_num_blocks: gl.constexpr = True,
     has_union_mask: gl.constexpr = False,
     sparse_group_q: gl.constexpr = 1,
     is_fallback_m0: gl.constexpr = False,
@@ -595,8 +597,8 @@ def trellis_kv_prefill_m1_ws_nvidia_kernel(
     is_d256: gl.constexpr = head_dim == 256
     full_d256: gl.constexpr = is_d256 and (block_m == 128)
     split_d: gl.constexpr = is_d256 and (block_m == 64)
-    mask_words: gl.constexpr = 4 if sparse_group_q > 16 else 2
-    has_window: gl.constexpr = (not is_sparse_blk4) and (has_win_left or has_win_right)
+    tile_blks: gl.constexpr = _M1_TILE_TOK // block_tokens
+    has_window: gl.constexpr = (not is_sparse) and (has_win_left or has_win_right)
     dual_window: gl.constexpr = has_window and has_win_left and has_win_right
     m_blocks_per_q: gl.constexpr = (gqa + block_m - 1) // block_m
     stage_bytes: gl.constexpr = 32768 if is_d256 else 16384
@@ -626,13 +628,13 @@ def trellis_kv_prefill_m1_ws_nvidia_kernel(
     h_kv = h_eff if pack_gqa else (h_eff // gqa)
     q_idx = (
         (m_block if m_blocks_per_q == 1 else (m_block // m_blocks_per_q))
-        if (is_sparse_blk4 and sparse_per_query)
+        if (is_sparse and sparse_per_query)
         else 0
     )
 
     zero_s = gl.zeros((), gl.int32)
     eff_max_pages = _resolve_eff_max_pages(
-        num_pages_ptr, b, max_pages, is_sparse_blk4, has_frozen_page_cap
+        num_pages_ptr, b, max_pages, is_sparse, has_frozen_page_cap
     )
     if has_union_mask:
         nb_off_u = (
@@ -644,7 +646,7 @@ def trellis_kv_prefill_m1_ws_nvidia_kernel(
         skip_cta = raw_nb_u < 0
         active_items = gl.maximum(0, gl.minimum(raw_nb_u, max_blocks))
         active_items = gl.where(eff_max_pages > 0, active_items, 0)
-        total_tiles_u = (active_items + _M1_TILE_BLKS4 - 1) // _M1_TILE_BLKS4
+        total_tiles_u = (active_items + tile_blks - 1) // tile_blks
         tiles_per_split_u = (total_tiles_u + split_k - 1) // split_k
         t_start = split_id * tiles_per_split_u
         t_end = gl.where(skip_cta, t_start, gl.minimum(t_start + tiles_per_split_u, total_tiles_u))
@@ -654,15 +656,15 @@ def trellis_kv_prefill_m1_ws_nvidia_kernel(
             b, q_idx, m_block, split_id, zero_s, zero_s, zero_s,
             num_pages_ptr, num_blocks_ptr, tail_len_ptr, nb_sb, nb_sq,
             seq_q, eff_max_pages, max_blocks, tail_cap, window_left, window_right, split_k,
-            gqa, pack_gqa, is_sparse_blk4, sparse_per_query,
+            gqa, pack_gqa, is_sparse, sparse_per_query,
             has_window, has_win_left, has_win_right, has_tail_len,
-            block_m, _M1_TILE_TOK, _M1_TILE_BLKS4, page_tok,
+            block_m, _M1_TILE_TOK, tile_blks, page_tok, has_num_blocks,
         )  # fmt: skip
 
     pt_row, bt_row, um_row = _m1_sparse_row_ptrs(
         page_table_ptr, blk_table_ptr, union_mask_ptr, b, h_kv, q_idx,
         pt_sb, bt_s0, bt_s1, bt_sq,
-        is_sparse_blk4, sparse_per_head, sparse_per_query, has_union_mask, mask_words,
+        is_sparse, sparse_per_head, sparse_per_query, has_union_mask, block_tokens,
     )  # fmt: skip
 
     kv_smem = gl.allocate_shared_memory(
@@ -689,8 +691,8 @@ def trellis_kv_prefill_m1_ws_nvidia_kernel(
                     tail_cap, window_left, window_right, split_k, b, q_idx, m_block, bh_eff,
                     split_id, t_start, t_end, skip_cta,
                     block_m, head_dim, page_tok, gqa, pack_gqa,
-                    is_sparse_blk4, sparse_per_query, has_win_left, has_win_right, has_tail_len,
-                    has_union_mask, sparse_group_q,
+                    is_sparse, sparse_per_query, has_win_left, has_win_right, has_tail_len,
+                    has_union_mask, sparse_group_q, block_tokens, has_num_blocks,
                 ),
             ),
             (
@@ -702,8 +704,8 @@ def trellis_kv_prefill_m1_ws_nvidia_kernel(
                     q_offsets_ptr, q_offset_scalar, window_left, window_right,
                     k_scale_ptr, v_scale_ptr, k_bs_ptr, v_bs_ptr,
                     k_sc_s0, v_sc_s0, k_bs_s0, v_bs_s0,
-                    block_m, head_dim, page_tok, k_bpw, v_bpw, is_sparse_blk4, has_page_table,
-                    has_q_offsets, has_win_left, has_win_right, has_union_mask, sparse_group_q,
+                    block_m, head_dim, page_tok, k_bpw, v_bpw, is_sparse, has_page_table,
+                    has_q_offsets, has_win_left, has_win_right, has_union_mask, block_tokens,
                 ),
             ),
         ],

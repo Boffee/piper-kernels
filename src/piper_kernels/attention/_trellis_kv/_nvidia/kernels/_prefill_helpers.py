@@ -15,6 +15,7 @@ from __future__ import annotations
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
+from ...kernels._window_bounds import _log2_pow2
 from ._attention_helpers import (
     _load_q_chunk,
     _online_softmax_row,
@@ -47,7 +48,6 @@ from .isa import (
 
 # Uniform 64-token MODE 1 tile geometry and per-stage meta SMEM layout (bytes).
 _M1_TILE_TOK = gl.constexpr(64)
-_M1_TILE_BLKS4 = gl.constexpr(16)
 _M1_SUB_BYTES = gl.constexpr(4096)
 _M1_KS_OFF = gl.constexpr(0)
 _M1_VS_OFF = gl.constexpr(256)
@@ -67,11 +67,11 @@ def _m1_sparse_row_ptrs(
     bt_s0,
     bt_s1,
     bt_sq,
-    is_sparse_blk4: gl.constexpr,
+    is_sparse: gl.constexpr,
     sparse_per_head: gl.constexpr,
     sparse_per_query: gl.constexpr,
     has_union_mask: gl.constexpr,
-    mask_words: gl.constexpr,
+    block_tokens: gl.constexpr,
 ):
     """Compute per-CTA page-table, sparse block-table, and union-mask row base pointers."""
     b64 = b.to(gl.int64)
@@ -79,8 +79,8 @@ def _m1_sparse_row_ptrs(
     bt_row = (
         blk_table_ptr
         + b64 * bt_s0
-        + (h_kv.to(gl.int64) * bt_s1 if (is_sparse_blk4 and sparse_per_head) else 0)
-        + (q_idx.to(gl.int64) * bt_sq if (is_sparse_blk4 and sparse_per_query) else 0)
+        + (h_kv.to(gl.int64) * bt_s1 if (is_sparse and sparse_per_head) else 0)
+        + (q_idx.to(gl.int64) * bt_sq if (is_sparse and sparse_per_query) else 0)
     )
     um_row = (
         union_mask_ptr
@@ -89,7 +89,7 @@ def _m1_sparse_row_ptrs(
             + (h_kv.to(gl.int64) * bt_s1 if (has_union_mask and sparse_per_head) else 0)
             + (q_idx.to(gl.int64) * bt_sq if has_union_mask else 0)
         )
-        * mask_words
+        * block_tokens
     )
     return pt_row, bt_row, um_row
 
@@ -398,25 +398,23 @@ def _m1_prefetch_tok_meta(
     sp_win,
     zero_u32,
     page_tok: gl.constexpr,
-    is_sparse_blk4: gl.constexpr,
+    is_sparse: gl.constexpr,
     has_page_table: gl.constexpr,
     has_sparse_window: gl.constexpr,
     has_win_left: gl.constexpr,
     has_win_right: gl.constexpr,
     has_union_mask: gl.constexpr,
-    mask_words: gl.constexpr,
+    block_tokens: gl.constexpr = 1,
 ):
     """Hop 1: issue page/block-table resolution and optional union-mask loads for 8 tokens/warp."""
+    tile_blks: gl.constexpr = _M1_TILE_TOK // block_tokens
+    log2_bt: gl.constexpr = _log2_pow2(block_tokens)
     active_items, num_pool_pages, max_pages, pt_row, pt_sp, bt_row, um_row = tbl
     sp_blk_lo, sp_rem_lo, sp_blk_hi, sp_rem_hi = sp_win
     if has_union_mask:
-        blk4_slot_w = tile_idx * _M1_TILE_BLKS4 + (tok_w >> 2)
-        in_blks_w = blk4_slot_w < active_items
-        um_word_w = (
-            blk4_slot_w * 4 + (tok_w & 3)
-            if mask_words == 4
-            else (blk4_slot_w * 2 + ((tok_w >> 1) & 1))
-        )
+        blk_slot_w = tile_idx * tile_blks + (tok_w if log2_bt == 0 else (tok_w >> log2_bt))
+        in_blks_w = blk_slot_w < active_items
+        um_word_w = tile_idx * _M1_TILE_TOK + tok_w
         raw_um_w = gl.load(
             um_row + gl.where(in_blks_w, um_word_w, 0).to(gl.int64),
             mask=in_blks_w,
@@ -427,8 +425,9 @@ def _m1_prefetch_tok_meta(
     pid_w, tip_w, val_w = _resolve_tok8(
         tile_idx, tok_w, active_items, num_pool_pages, max_pages,
         pt_row, pt_sp, bt_row, sp_blk_lo, sp_rem_lo, sp_blk_hi, sp_rem_hi,
-        _M1_TILE_TOK, _M1_TILE_BLKS4, page_tok, page_tok // 4,
-        is_sparse_blk4, has_page_table, has_sparse_window, has_win_left, has_win_right,
+        _M1_TILE_TOK, tile_blks, page_tok, page_tok // block_tokens,
+        is_sparse, has_page_table, has_sparse_window, has_win_left, has_win_right,
+        block_tokens,
     )  # fmt: skip
     return pid_w, tip_w, val_w, raw_um_w
 
@@ -482,11 +481,10 @@ def _m1_store_stage_meta(
     meta_addr,
     split_d: gl.constexpr,
     has_union_mask: gl.constexpr,
-    mask_words: gl.constexpr,
 ):
     """Write per-token K/V scale, valid bias, 8-token V-max, and optional union mask to SMEM."""
     um_off: gl.constexpr = 1152 if split_d else 1024
-    sink_off: gl.constexpr = um_off + _M1_TILE_TOK * (4 if mask_words == 4 else 2)
+    sink_off: gl.constexpr = um_off + _M1_TILE_TOK * 4
     vb_w = gl.where(val_w, 0.0, -float("inf"))
     v_wmax = gid8_max_f32(vs_w)
 
@@ -517,16 +515,8 @@ def _m1_store_stage_meta(
     sts_u32(m_a, m_v, 0)
 
     if has_union_mask:
-        if mask_words == 4:
-            is_rep = ((d_half == 0) & (tid4 == 0)) if split_d else (tid4 == 0)
-            st_um = meta_addr + um_off + tok_w * 4
-        else:
-            is_rep = (
-                (((tok_w & 1) == 0) & (d_half == 0) & (tid4 == 0))
-                if split_d
-                else (((tok_w & 1) == 0) & (tid4 == 0))
-            )
-            st_um = meta_addr + um_off + (tok_w >> 1) * 4
+        is_rep = ((d_half == 0) & (tid4 == 0)) if split_d else (tid4 == 0)
+        st_um = meta_addr + um_off + tok_w * 4
         sts_u32(gl.where(is_rep, st_um, meta_addr + sink_off + lane * 4), raw_um_w, 0)
         sched_barrier()
 
@@ -552,22 +542,22 @@ def _m1_stage_8tok_pass(
     k_bpw: gl.constexpr,
     v_bpw: gl.constexpr,
     split_d: gl.constexpr,
-    is_sparse_blk4: gl.constexpr,
+    is_sparse: gl.constexpr,
     has_page_table: gl.constexpr,
     has_sparse_window: gl.constexpr,
     has_win_left: gl.constexpr,
     has_win_right: gl.constexpr,
     has_union_mask: gl.constexpr,
-    mask_words: gl.constexpr,
     overlap_v_load: gl.constexpr,
+    block_tokens: gl.constexpr = 1,
 ):
     """Cooperatively load, decode, transpose V, and stage 8 tokens/warp into SMEM."""
     is_last_d = d_half == 1
     g_lo = (lane >> 2) & 3
     pid_w, tip_w, val_w, raw_um_w = _m1_prefetch_tok_meta(
         tile_idx, tok_w, tbl, sp_win, zero_u32, page_tok,
-        is_sparse_blk4, has_page_table, has_sparse_window, has_win_left, has_win_right,
-        has_union_mask, mask_words,
+        is_sparse, has_page_table, has_sparse_window, has_win_left, has_win_right,
+        has_union_mask, block_tokens,
     )  # fmt: skip
     h_kv64 = h_kv.to(gl.int64)
     h_meta_off = h_kv64 * page_tok
@@ -582,7 +572,7 @@ def _m1_stage_8tok_pass(
         )  # fmt: skip
     _m1_store_stage_meta(
         tok_w, val_w, raw_um_w, ks_w, vs_w, d_half, lane, tid4, meta_addr,
-        split_d, has_union_mask, mask_words,
+        split_d, has_union_mask,
     )  # fmt: skip
     _m1_decode_store_k_16b_smem(k_burst, tid4, k_st, k_bpw, split_d)
     if not overlap_v_load:
@@ -669,25 +659,16 @@ def _m1_scale_sg(
 
 
 @gluon.jit
-def _m1_mask_union_sg(scores, um_rd, row_bits, sg: gl.constexpr, mask_words: gl.constexpr):
-    """Apply MODE 1 per-token union+window bitmasks loaded from SMEM to 4 subgroup scores."""
+def _m1_mask_union_sg(scores, um_rd, row_bits, sg: gl.constexpr):
+    """Apply MODE 1 per-token uint32 union+window bitmasks loaded from SMEM to 4 subgroup scores."""
     row0_bit, row1_bit = row_bits
     neg_inf = -float("inf")
     s0, s1, s2, s3 = scores
-    if mask_words == 4:
-        um_e, um_o = lds_v2_u32(um_rd, sg * 32)
-        s0 = gl.where((um_e & row0_bit) != 0, s0, neg_inf)
-        s1 = gl.where((um_o & row0_bit) != 0, s1, neg_inf)
-        s2 = gl.where((um_e & row1_bit) != 0, s2, neg_inf)
-        s3 = gl.where((um_o & row1_bit) != 0, s3, neg_inf)
-    else:
-        # Shift ``um`` instead of ``row*_bit << 16`` so LLVM LICM cannot hoist 2 extra regs.
-        um = lds_u32(um_rd, sg * 16)
-        um_hi = um >> 16
-        s0 = gl.where((um & row0_bit) != 0, s0, neg_inf)
-        s1 = gl.where((um_hi & row0_bit) != 0, s1, neg_inf)
-        s2 = gl.where((um & row1_bit) != 0, s2, neg_inf)
-        s3 = gl.where((um_hi & row1_bit) != 0, s3, neg_inf)
+    um_e, um_o = lds_v2_u32(um_rd, sg * 32)
+    s0 = gl.where((um_e & row0_bit) != 0, s0, neg_inf)
+    s1 = gl.where((um_o & row0_bit) != 0, s1, neg_inf)
+    s2 = gl.where((um_e & row1_bit) != 0, s2, neg_inf)
+    s3 = gl.where((um_o & row1_bit) != 0, s3, neg_inf)
     sched_barrier()
     return s0, s1, s2, s3
 
@@ -709,7 +690,6 @@ def _m1_scale_mask_subtile(
     has_win_left: gl.constexpr,
     has_win_right: gl.constexpr,
     has_union_mask: gl.constexpr,
-    mask_words: gl.constexpr,
 ):
     """Scale, window-mask, and optional union-mask one 32-token subtile of INT32 QK scores."""
     um_off: gl.constexpr = 1152 if split_d else 1024
@@ -728,13 +708,11 @@ def _m1_scale_mask_subtile(
         qk3, q_scales, ks_rd, vb_rd, win, sub, 3, has_window, has_win_left, has_win_right
     )
     if has_union_mask:
-        um_rd = meta_addr + (
-            (um_off + sub * 128) + tid4 * 8 if mask_words == 4 else (um_off + sub * 64) + tid4 * 4
-        )
-        s0 = _m1_mask_union_sg(s0, um_rd, row_bits, 0, mask_words)
-        s1 = _m1_mask_union_sg(s1, um_rd, row_bits, 1, mask_words)
-        s2 = _m1_mask_union_sg(s2, um_rd, row_bits, 2, mask_words)
-        s3 = _m1_mask_union_sg(s3, um_rd, row_bits, 3, mask_words)
+        um_rd = meta_addr + (um_off + sub * 128) + tid4 * 8
+        s0 = _m1_mask_union_sg(s0, um_rd, row_bits, 0)
+        s1 = _m1_mask_union_sg(s1, um_rd, row_bits, 1)
+        s2 = _m1_mask_union_sg(s2, um_rd, row_bits, 2)
+        s3 = _m1_mask_union_sg(s3, um_rd, row_bits, 3)
     return s0, s1, s2, s3
 
 
@@ -757,7 +735,6 @@ def _m1_qk_tile_64tok(
     has_win_left: gl.constexpr,
     has_win_right: gl.constexpr,
     has_union_mask: gl.constexpr,
-    mask_words: gl.constexpr,
     q_all_smem: gl.constexpr = False,
 ):
     """Compute scaled/masked 64-token QK scores (128d, Split-D exchange, or full 256d)."""
@@ -786,7 +763,7 @@ def _m1_qk_tile_64tok(
             _sum_qk4_from_smem(st_qk0, rd_qk0, 1024),
             _sum_qk4_from_smem(st_qk0, rd_qk0, 1536),
             q_scales, meta_addr, tid4, win, row_bits,
-            0, meta_split_d, has_window, has_win_left, has_win_right, has_union_mask, mask_words,
+            0, meta_split_d, has_window, has_win_left, has_win_right, has_union_mask,
         )  # fmt: skip
         gl.barrier()
         s4, s5, s6, s7 = _m1_scale_mask_subtile(
@@ -795,19 +772,19 @@ def _m1_qk_tile_64tok(
             _sum_qk4_from_smem(st_qk1, rd_qk1, 1024),
             _sum_qk4_from_smem(st_qk1, rd_qk1, 1536),
             q_scales, meta_addr, tid4, win, row_bits,
-            1, meta_split_d, has_window, has_win_left, has_win_right, has_union_mask, mask_words,
+            1, meta_split_d, has_window, has_win_left, has_win_right, has_union_mask,
         )  # fmt: skip
     else:
         s0, s1, s2, s3 = _m1_scale_mask_subtile(
             qk0, qk1, qk2, qk3, q_scales, meta_addr, tid4, win, row_bits,
-            0, meta_split_d, has_window, has_win_left, has_win_right, has_union_mask, mask_words,
+            0, meta_split_d, has_window, has_win_left, has_win_right, has_union_mask,
         )  # fmt: skip
         qk4, qk5, qk6, qk7 = _m1_qk_subtile(
             q_frags, q_ldm_addr, k_ldm_addr, zero_i32, _M1_SUB_BYTES, full_d256, q_all_smem
         )
         s4, s5, s6, s7 = _m1_scale_mask_subtile(
             qk4, qk5, qk6, qk7, q_scales, meta_addr, tid4, win, row_bits,
-            1, meta_split_d, has_window, has_win_left, has_win_right, has_union_mask, mask_words,
+            1, meta_split_d, has_window, has_win_left, has_win_right, has_union_mask,
         )  # fmt: skip
     return (s0, s1, s2, s3, s4, s5, s6, s7)
 

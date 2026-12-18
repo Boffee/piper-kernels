@@ -15,6 +15,15 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels.attention` (**breaking pre-1.0**, #772): renamed `trellis_attention_decode`
+  (`piper_kernels::trellis_attention_decode`) to `trellis_attention`
+  (`piper_kernels::trellis_attention`), generalized sparse block size from hardcoded `4` to
+  `block_tokens: int = 1` (power of 2 in `{1, 2, 4, 8, 16, 32}` dividing `pool.page_tokens`),
+  cleaned up the sparse routing contract to 3-D `[B, Q_or_1, K]` (head-shared, direct output of
+  `sparse_indexer_topk`) or 4-D `[B, Q_or_1, Hkv_or_1, K]` `block_indices` with optional 2-D
+  `[B, Q_or_1]` `num_blocks` (`None` scans all `K` entries skipping `-1`), removed
+  `active_pages_hint`, and lifted the 128-token single-word live-tail mask cap across NVIDIA
+  (`sm80`–`sm121`) and AMD RDNA4 (`gfx1200`/`gfx1201`).
 - `piper_kernels.ops` (**breaking pre-1.0**, #772): unified multi-stream residual execution behind
   model-agnostic `stream_combine(streams, h_pre, *, norm=None)` and
   `stream_step(streams, branch_out, h_res, h_post, h_pre=None, *, norm=None, h_pre_aux=None, norm_aux=None, out=None)`

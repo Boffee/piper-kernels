@@ -17,7 +17,7 @@ from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention import (
     TrellisKVPagePool,
     prepare_attention_qkv,
-    trellis_attention_decode,
+    trellis_attention,
 )
 from piper_kernels.attention._qkv_prepare._amd import backend as amd_backend
 from piper_kernels.attention._qkv_prepare._amd import tuning as amd_tuning
@@ -1547,8 +1547,8 @@ def test_gpu_kv_only_cudagraph_capture_and_replay() -> None:
 
 @_REQUIRE_GPU
 @pytest.mark.gpu
-def test_gpu_integration_with_trellis_attention_decode() -> None:
-    """Verify Qwen4-shaped prepare_attention_qkv feeds trellis_attention_decode directly."""
+def test_gpu_integration_with_trellis_attention() -> None:
+    """Verify Qwen4-shaped prepare_attention_qkv feeds trellis_attention directly."""
     device = torch.device("cuda")
     torch.manual_seed(77)
     pool = TrellisKVPagePool.empty(
@@ -1583,7 +1583,7 @@ def test_gpu_integration_with_trellis_attention_decode() -> None:
                 slot_indices=slot,
             )
             tail_len = torch.tensor([step + 1], dtype=torch.int32, device=device)
-            attn_out = trellis_attention_decode(
+            attn_out = trellis_attention(
                 q_ready,
                 pool,
                 num_pages=num_pages,

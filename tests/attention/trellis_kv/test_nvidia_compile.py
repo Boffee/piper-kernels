@@ -482,7 +482,7 @@ def test_trellis_kv_nvidia_decode_zero_spills(
         gqa=m_real if per_query else 4,
         pack_gqa=True if per_query else (m_real < 64),
         has_page_table=page_tokens != 4,
-        is_sparse_blk4=sparse,
+        is_sparse=sparse,
         sparse_per_head=sparse,
         sparse_per_query=per_query,
         has_q_offsets=sparse and windowed,
@@ -562,6 +562,7 @@ def test_trellis_kv_nvidia_live_tail_zero_spills(
                 "sparse_tail": sparse_tail,
                 "sparse_per_head": sparse_tail,
                 "sparse_per_query": sparse_pq,
+                "block_tokens": 4,
             },
             attrs=LIVE_TAIL_ATTRS,
         ),
@@ -617,8 +618,9 @@ def test_trellis_kv_nvidia_prep_query_zero_spills(
                 "has_tail_mask": has_tm,
                 "sparse_per_head": sph,
                 "sparse_per_query": spq,
-                "blks4_per_page": 16,
+                "blks_per_page": 16,
                 "has_num_pages": has_q,
+                "has_num_blocks": True,
                 "accelerator_backend": "cuda",
             },
             attrs=PREP_Q_ATTRS,
@@ -1009,8 +1011,10 @@ def test_trellis_kv_nvidia_bitonic_union_zero_spills(
                 "has_q_offsets": has_win,
                 "has_win_left": has_win,
                 "has_win_right": has_win,
-                "blks4_per_page": 16,
+                "blks_per_page": 16,
                 "has_frozen_page_cap": has_win,
+                "block_tokens": 4,
+                "has_num_blocks": True,
             },
             attrs=UNION_ATTRS,
         ),
@@ -1024,8 +1028,11 @@ def _compile_hash_union_nvidia(
     *,
     hash_cap: int,
     g_q: int,
-    mask_words: int,
     has_win: bool,
+    blks_per_page: int = 16,
+    block_tokens: int = 4,
+    has_num_blocks: bool = True,
+    sparse_per_head: bool = True,
     expect_ptx: tuple[str, ...] = (),
 ):
     warps = _trellis_nvidia_tuning.NVIDIA_SPARSE_UNION_HASH_WARPS
@@ -1036,15 +1043,16 @@ def _compile_hash_union_nvidia(
             constexprs={
                 "g_q": g_q,
                 "hash_cap": hash_cap,
-                "mask_words": mask_words,
-                "sparse_per_head": True,
+                "sparse_per_head": sparse_per_head,
                 "num_kv_heads": 4,
                 "has_q_offsets": has_win,
                 "has_win_left": has_win,
                 "has_win_right": has_win,
                 "n_warps": warps,
-                "blks4_per_page": 16,
+                "blks_per_page": blks_per_page,
                 "has_frozen_page_cap": has_win,
+                "block_tokens": block_tokens,
+                "has_num_blocks": has_num_blocks,
             },
             attrs=UNION_ATTRS,
         ),
@@ -1055,30 +1063,29 @@ def _compile_hash_union_nvidia(
 
 
 _TRELLIS_HASH_UNION_MODES = (
-    (4096, 16, 2, False),
-    (4096, 16, 2, True),
-    (4096, 32, 4, True),
-    (8192, 16, 2, True),
-    (8192, 32, 4, False),
-    (8192, 32, 4, True),
+    (4096, 16, False),
+    (4096, 16, True),
+    (4096, 32, True),
+    (8192, 16, True),
+    (8192, 32, False),
+    (8192, 32, True),
 )
 _TRELLIS_HASH_UNION_CASES = arch_covering_params(
     _TRELLIS_HASH_UNION_MODES,
     primary=120,
     canaries=[(a, _TRELLIS_HASH_UNION_MODES[i]) for a in (80, 89) for i in (0, 5)],
-    id_fn=lambda a, c: f"sm{a}-cap{c[0]}-gq{c[1]}-mw{c[2]}-w{int(c[3])}",
+    id_fn=lambda a, c: f"sm{a}-cap{c[0]}-gq{c[1]}-w{int(c[2])}",
 )
 
 
 @pytest.mark.parametrize(
-    ("architecture", "hash_cap", "g_q", "mask_words", "has_win"),
+    ("architecture", "hash_cap", "g_q", "has_win"),
     _TRELLIS_HASH_UNION_CASES,
 )
 def test_trellis_kv_nvidia_hash_union_zero_spills(
     architecture: int,
     hash_cap: int,
     g_q: int,
-    mask_words: int,
     has_win: bool,
 ) -> None:
     """Audit zero spills for the native SMEM lock-free hash-table sparse union builder."""
@@ -1086,7 +1093,6 @@ def test_trellis_kv_nvidia_hash_union_zero_spills(
         architecture,
         hash_cap=hash_cap,
         g_q=g_q,
-        mask_words=mask_words,
         has_win=has_win,
         expect_ptx=(
             "atom.relaxed.cta.shared.cas.b32",
@@ -1158,7 +1164,7 @@ def test_trellis_kv_nvidia_union_decode_and_fallback_zero_spills(
         m_real=m_real,
         k_bpw=bpw,
         pack_gqa=bool(spq or m_real < 64),
-        is_sparse_blk4=True,
+        is_sparse=True,
         sparse_per_head=True,
         sparse_per_query=spq,
         has_q_offsets=hwin,
@@ -1179,7 +1185,7 @@ def test_trellis_kv_nvidia_sparse_union_hash_sm86_sm121_zero_spills(
 ) -> None:
     """Keep lightweight SM86/SM121 zero-spill smoke canaries for 64K hash and D256 k6 prefill."""
     if kind == "hash_union":
-        _compile_hash_union_nvidia(architecture, hash_cap=8192, g_q=32, mask_words=4, has_win=True)
+        _compile_hash_union_nvidia(architecture, hash_cap=8192, g_q=32, has_win=True)
         return
     _compile_trellis_decode_nvidia(
         architecture,
@@ -1187,7 +1193,7 @@ def test_trellis_kv_nvidia_sparse_union_hash_sm86_sm121_zero_spills(
         m_real=128,
         k_bpw=6,
         gqa=4,
-        is_sparse_blk4=True,
+        is_sparse=True,
         sparse_per_head=True,
         sparse_per_query=True,
         has_union_mask=True,
@@ -1261,7 +1267,7 @@ def test_trellis_kv_nvidia_d256_qwen4_prefill_zero_spills(
         m_real=m_real,
         k_bpw=bpw,
         gqa=gqa,
-        is_sparse_blk4=is_sparse,
+        is_sparse=is_sparse,
         sparse_per_head=is_sparse,
         sparse_per_query=is_sparse,
         has_win_right=has_win_right,
@@ -1290,7 +1296,6 @@ def test_trellis_kv_nvidia_stage_config_pdl_and_stage1() -> None:
             max_pages=32,
             tail_cap=16,
             has_tail=True,
-            active_pages_hint=32,
             use_fused_convrot=True,
             needs_rot_buf=True,
         ),
@@ -1325,9 +1330,7 @@ def test_trellis_kv_nvidia_stage_config_pdl_and_stage1() -> None:
 
     # SM12x MODE 0 with 256 pages @ tile=128 (eff_split_k=128 > 64) activates 2-stage reduce.
     sm12_stage1 = sm120_be.plan(
-        make_attention_inputs(
-            inputs_cls, max_pages=256, tail_cap=32, has_tail=True, active_pages_hint=256
-        ),
+        make_attention_inputs(inputs_cls, max_pages=256, tail_cap=32, has_tail=True),
         num_sms=170,
     )
     assert sm12_stage1.eff_split_k == 128
@@ -1343,7 +1346,6 @@ def test_trellis_kv_nvidia_stage_config_pdl_and_stage1() -> None:
         make_attention_inputs(
             inputs_cls,
             max_pages=128,
-            active_pages_hint=128,
             use_fused_convrot=True,
             needs_rot_buf=True,
         ),
@@ -1396,7 +1398,6 @@ def test_trellis_kv_nvidia_sparse_union_and_encoder_plan() -> None:
             max_blocks=256,
             is_sparse=True,
             sparse_per_query=True,
-            active_pages_hint=256,
         ),
         num_sms=170,
     )
@@ -1420,7 +1421,6 @@ def test_trellis_kv_nvidia_sparse_union_and_encoder_plan() -> None:
             max_blocks=1536,
             is_sparse=True,
             sparse_per_query=True,
-            active_pages_hint=512,
         ),
         num_sms=170,
     )
@@ -1437,7 +1437,6 @@ def test_trellis_kv_nvidia_sparse_union_and_encoder_plan() -> None:
             max_blocks=4096,
             is_sparse=True,
             sparse_per_query=True,
-            active_pages_hint=512,
         ),
         num_sms=170,
     )
@@ -1456,7 +1455,6 @@ def test_trellis_kv_nvidia_sparse_union_and_encoder_plan() -> None:
             max_blocks=2600,
             is_sparse=True,
             sparse_per_query=True,
-            active_pages_hint=512,
         ),
         num_sms=170,
     )
@@ -1500,7 +1498,6 @@ def test_trellis_kv_sparse_union_reconciles_with_shrunk_frozen_block_m() -> None
         max_blocks=256,
         is_sparse=True,
         sparse_per_query=True,
-        active_pages_hint=256,
     )
     m0_cfg = nv_t.NvidiaDecodeM0Config(bm=16, warps=2, tile=32, ctas=4, maxnreg=255)
     m1_bm64 = nv_t.NvidiaPrefillM1Config(bm=64, warps=8, tile=64, ctas=1)
@@ -1558,7 +1555,7 @@ def test_trellis_kv_nvidia_decode_m0_multi_block_per_query_zero_spills(head_dim:
         k_bpw=4,
         m0_pdl=True,
         gqa=24,
-        is_sparse_blk4=True,
+        is_sparse=True,
         sparse_per_head=True,
         sparse_per_query=True,
         has_frozen_page_cap=True,
@@ -1592,3 +1589,152 @@ def test_trellis_kv_nvidia_compile_matrices_cover_arch_tunings() -> None:
         }
     # Small-N encoder cases derive from ARCH_TUNINGS; verify SM120/SM8x coverage is populated.
     assert {p.values[0] for p in _TRELLIS_SMALL_N_CASES} == {80, 89, 120}
+
+
+@pytest.mark.parametrize("architecture", [80, 120])
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "decode_m0",
+        "prefill_union",
+        "hash_union",
+        "bitonic_union",
+        "live_tail_d256",
+        "live_tail_d128_bn64",
+        "reduce_fused_tail",
+    ],
+)
+def test_trellis_kv_nvidia_block_tokens_1_zero_spills(architecture: int, kind: str) -> None:
+    """Verify Mistral 5 Nano block_tokens=1, num_blocks=None kernels compile spill-free."""
+    if kind == "decode_m0":
+        _compile_trellis_decode_nvidia(
+            architecture,
+            head_dim=256,
+            m_real=16,
+            k_bpw=4,
+            m0_pdl=architecture >= 100,
+            gqa=16,
+            pack_gqa=True,
+            is_sparse=True,
+            sparse_per_head=False,
+            sparse_per_query=False,
+            has_win_left=True,
+            has_win_right=True,
+            has_q_offsets=True,
+            block_tokens=1,
+            has_num_blocks=False,
+            has_frozen_page_cap=True,
+        )
+        return
+    if kind == "prefill_union":
+        m_real = 64 if architecture == 80 else 128
+        _compile_trellis_decode_nvidia(
+            architecture,
+            head_dim=256,
+            m_real=m_real,
+            k_bpw=4,
+            gqa=16,
+            pack_gqa=True,
+            is_sparse=True,
+            sparse_per_head=False,
+            sparse_per_query=True,
+            has_union_mask=True,
+            sparse_group_q=m_real // 16,
+            block_tokens=1,
+            has_num_blocks=True,
+            has_frozen_page_cap=True,
+        )
+        return
+    if kind == "hash_union":
+        _compile_hash_union_nvidia(
+            architecture,
+            hash_cap=4096 if architecture == 80 else 8192,
+            g_q=4 if architecture == 80 else 8,
+            has_win=True,
+            blks_per_page=64,
+            block_tokens=1,
+            has_num_blocks=False,
+            sparse_per_head=False,
+        )
+        return
+    if kind == "bitonic_union":
+        _assert_nvidia_zero_spills(
+            ASTSource(
+                _trellis_triton.trellis_kv_sparse_block_union_kernel,
+                UNION_SIG,
+                constexprs={
+                    "g_q": 4 if architecture == 80 else 8,
+                    "n_pad": 4096,
+                    "sparse_per_head": False,
+                    "sparse_per_query": True,
+                    "num_kv_heads": 2,
+                    "has_q_offsets": True,
+                    "has_win_left": True,
+                    "has_win_right": True,
+                    "blks_per_page": 64,
+                    "has_frozen_page_cap": True,
+                    "block_tokens": 1,
+                    "has_num_blocks": False,
+                },
+                attrs=UNION_ATTRS,
+            ),
+            architecture,
+            {"num_warps": 16},
+        )
+        return
+    if kind in ("live_tail_d256", "live_tail_d128_bn64"):
+        arch = _trellis_nvidia_tuning.resolve_arch_tuning(
+            AcceleratorTarget("cuda", f"sm{architecture}")
+        )
+        assert arch is not None
+        if kind == "live_tail_d256":
+            head_dim, m_probe = 256, 256
+        else:
+            head_dim, m_probe = 128, (256 if architecture == 80 else 128)
+        tail = _trellis_nvidia_tuning.match_rule(arch.tail.rules, head_dim=head_dim, m=m_probe)
+        if kind == "live_tail_d128_bn64":
+            assert tail.bn == 64
+        _assert_nvidia_zero_spills(
+            ASTSource(
+                _trellis_triton.trellis_kv_live_tail_attn_kernel,
+                LIVE_TAIL_SIG,
+                constexprs={
+                    "gqa": 16,
+                    "pack_gqa": False,
+                    "has_left": True,
+                    "has_right": True,
+                    "block_m": tail.bm,
+                    "block_n": tail.bn,
+                    "head_dim": head_dim,
+                    "sparse_tail": True,
+                    "sparse_per_head": False,
+                    "sparse_per_query": True,
+                    "block_tokens": 1,
+                },
+                attrs=LIVE_TAIL_ATTRS,
+            ),
+            architecture,
+            {"num_warps": tail.warps, "num_stages": tail.stages},
+        )
+        return
+    _assert_nvidia_zero_spills(
+        ASTSource(
+            _trellis_triton.trellis_kv_split_reduce_unrotate_kernel,
+            REDUCE_SIG,
+            constexprs=reduce_constexprs(
+                backend="cuda",
+                head_dim=256,
+                block_s=32,
+                fused_tail=True,
+                gqa=16,
+                has_frozen=True,
+                has_gate=True,
+                tail_mask_words=4,
+                block_tokens=1,
+                has_num_pages=True,
+            ),
+            attrs=REDUCE_ATTRS,
+        ),
+        architecture,
+        {"num_warps": 4},
+    )

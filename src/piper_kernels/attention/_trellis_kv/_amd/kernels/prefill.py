@@ -14,6 +14,7 @@ from piper_kernels.attention._kernels.piper._amd._wmma import int8_wmma, uint8_i
 from ...kernels._window_bounds import (
     _ID_SHARED,
     _compute_sparse_window_bounds,
+    _log2_pow2,
     _resolve_eff_max_pages,
 )
 from ._attention_helpers import (
@@ -256,43 +257,44 @@ def _stage_v_generic_m1(
 @gluon.jit
 def _prefetch_sparse_bt_um(
     tile_idx,
-    w_tok,
-    g4,
-    t4,
+    tok_in_tile,
     active_items,
     blk_lim,
     bt_row,
     um_row,
     has_union_mask: gl.constexpr,
-    mask_words: gl.constexpr,
+    block_tokens: gl.constexpr,
 ):
     """Issue sparse block-table (and optional union-mask) loads for ``tile_idx``."""
-    blk4_slot = tile_idx * 16 + w_tok * 4 + g4
-    in_blks = blk4_slot < active_items
-    safe_slot = gl.minimum(blk4_slot, blk_lim)
-    raw_blk4 = gl.load(bt_row + safe_slot.to(gl.int64)).to(gl.int32)
+    tile_blks: gl.constexpr = 64 // block_tokens
+    log2_bt: gl.constexpr = _log2_pow2(block_tokens)
+    blk_slot = tile_idx * tile_blks + (tok_in_tile if log2_bt == 0 else (tok_in_tile >> log2_bt))
+    in_blks = blk_slot < active_items
+    safe_slot = gl.minimum(blk_slot, blk_lim)
+    raw_blk = gl.load(bt_row + safe_slot.to(gl.int64)).to(gl.int32)
     if has_union_mask:
-        um_word_idx = (safe_slot * 2 + (t4 >> 1)) if mask_words == 2 else (safe_slot * 4 + t4)
+        tok_in_blk = 0 if block_tokens == 1 else (tok_in_tile & (block_tokens - 1))
+        um_word_idx = safe_slot * block_tokens + tok_in_blk
         raw_um = gl.load(um_row + um_word_idx.to(gl.int64)).to(gl.uint32)
     else:
-        raw_um = gl.zeros(t4.shape, gl.uint32, t4.type.layout)
-    return in_blks, raw_blk4, raw_um
+        raw_um = gl.zeros(tok_in_tile.shape, gl.uint32, tok_in_tile.type.layout)
+    return in_blks, raw_blk, raw_um
 
 
 @gluon.jit
 def _prefetch_sparse_pt(
     in_blks,
-    raw_blk4,
+    raw_blk,
     max_pages,
     pg_lim,
     pt_row,
     pt_sp,
-    log2_b4: gl.constexpr,
+    log2_bpp: gl.constexpr,
 ):
     """Resolve logical page and issue page-table load for a prefetched sparse block."""
-    blk_ok = in_blks & (raw_blk4 >= 0)
-    blk_nn = gl.where(blk_ok, raw_blk4, 0)
-    logical_p = blk_nn if log2_b4 == 0 else (blk_nn >> log2_b4)
+    blk_ok = in_blks & (raw_blk >= 0)
+    blk_nn = gl.where(blk_ok, raw_blk, 0)
+    logical_p = blk_nn if log2_bpp == 0 else (blk_nn >> log2_bpp)
     lp_ok = blk_ok & (logical_p < max_pages)
     raw_page = gl.load(pt_row + gl.minimum(logical_p, pg_lim).to(gl.int64) * pt_sp).to(gl.int32)
     return blk_nn, lp_ok, raw_page
@@ -330,11 +332,11 @@ def trellis_kv_prefill_m1_amd_kernel(  # noqa: C901 - multi-mode Gluon prefill k
     v_scale_ptr,  # [num_pool_pages, Hkv, PAGE_TOK] fp32
     page_table_ptr,  # [B, max_pages] int32 (dummy when not HAS_PAGE_TABLE)
     num_pages_ptr,  # [B] int32
-    blk_table_ptr,  # [B, (Hkv,) (Q,) max_blocks] int32 (dummy when not IS_SPARSE_BLK4)
-    num_blocks_ptr,  # [B] or [B, Q] or [B, (Hkv,) n_groups] int32
+    blk_table_ptr,  # [B, (Q,) (Hkv,) max_blocks] int32 (dummy when not is_sparse)
+    num_blocks_ptr,  # [B, Q_or_1] or [B, (Hkv,) n_groups] int32
     tail_len_ptr,  # [B] int32 (dummy when not HAS_TAIL_LEN)
     q_offsets_ptr,  # [B] int32 (dummy when not HAS_Q_OFFSETS)
-    union_mask_ptr,  # [B, (Hkv,) n_groups, u_cap, MASK_WORDS] int32
+    union_mask_ptr,  # [B, (Hkv,) n_groups, u_cap, block_tokens] int32
     union_cnt_ptr,  # unused in MODE 1
     out_rot_ptr,  # [B, H_eff, split_k, M_pad, D] fp32
     lse_ptr,  # [B, H_eff, split_k, M_pad] fp32 (base-2 log)
@@ -365,7 +367,7 @@ def trellis_kv_prefill_m1_amd_kernel(  # noqa: C901 - multi-mode Gluon prefill k
     gqa: gl.constexpr,
     pack_gqa: gl.constexpr,
     has_page_table: gl.constexpr,
-    is_sparse_blk4: gl.constexpr,
+    is_sparse: gl.constexpr,
     sparse_per_head: gl.constexpr,
     sparse_per_query: gl.constexpr,
     has_q_offsets: gl.constexpr,
@@ -378,6 +380,8 @@ def trellis_kv_prefill_m1_amd_kernel(  # noqa: C901 - multi-mode Gluon prefill k
     k_bpw: gl.constexpr,
     v_bpw: gl.constexpr,
     l_bits: gl.constexpr,
+    block_tokens: gl.constexpr = 1,
+    has_num_blocks: gl.constexpr = True,
     has_union_mask: gl.constexpr = False,
     sparse_group_q: gl.constexpr = 1,
     is_fallback_m0: gl.constexpr = False,
@@ -385,23 +389,22 @@ def trellis_kv_prefill_m1_amd_kernel(  # noqa: C901 - multi-mode Gluon prefill k
     has_frozen_page_cap: gl.constexpr = False,
 ):
     """AMD gfx1200/gfx1201 cooperative multi-warp prefill kernel (BLOCK_M = 64 / 128 / 256)."""
-    _ = (union_cnt_ptr, n_union_groups, is_fallback_m0, fallback_m_pad)
-    has_window: gl.constexpr = (not is_sparse_blk4) and (has_win_left or has_win_right)
+    _ = (union_cnt_ptr, n_union_groups, sparse_group_q, is_fallback_m0, fallback_m_pad)
+    has_window: gl.constexpr = (not is_sparse) and (has_win_left or has_win_right)
     has_sparse_window: gl.constexpr = (
-        (not has_union_mask) and is_sparse_blk4 and (has_win_left or has_win_right)
+        (not has_union_mask) and is_sparse and (has_win_left or has_win_right)
     )
-    mask_words: gl.constexpr = 4 if sparse_group_q > 16 else 2
+    tile_blks: gl.constexpr = 64 // block_tokens
     m_blocks_per_q: gl.constexpr = (gqa + block_m - 1) // block_m
     n_warps: gl.constexpr = block_m // 16
     threads: gl.constexpr = n_warps * 32
     k_wpb: gl.constexpr = (k_bpw * head_dim) // 32
     v_wpb: gl.constexpr = (v_bpw * head_dim) // 32
     n_kpairs: gl.constexpr = head_dim // 32
-    blks4_per_page: gl.constexpr = page_tok // 4
-    log2_pt: gl.constexpr = (
-        2 if page_tok == 4 else (4 if page_tok == 16 else (5 if page_tok == 32 else 6))
-    )
-    log2_b4: gl.constexpr = log2_pt - 2
+    blks_per_page: gl.constexpr = page_tok // block_tokens
+    log2_pt: gl.constexpr = _log2_pow2(page_tok)
+    log2_bt: gl.constexpr = _log2_pow2(block_tokens)
+    log2_bpp: gl.constexpr = log2_pt - log2_bt
 
     n_w_kp: gl.constexpr = n_warps // 4
     n_kp_per_warp: gl.constexpr = n_kpairs // n_w_kp
@@ -414,7 +417,7 @@ def trellis_kv_prefill_m1_amd_kernel(  # noqa: C901 - multi-mode Gluon prefill k
     q_in_reg: gl.constexpr = (head_dim == 128) or ((block_m == 256) and (not has_window))
     use_b128_k4: gl.constexpr = (k_bpw == 4) and (n_kp_per_warp >= 2)
     use_b128_v4: gl.constexpr = (v_bpw == 4) and (n_kp_per_warp >= 2)
-    fast_prefetch: gl.constexpr = is_sparse_blk4 and has_page_table and (not has_sparse_window)
+    fast_prefetch: gl.constexpr = is_sparse and has_page_table and (not has_sparse_window)
     pref_bt_kp: gl.constexpr = 1 if head_dim == 128 else 3
     pref_pt_kp: gl.constexpr = 2 if head_dim == 128 else 6
 
@@ -427,7 +430,7 @@ def trellis_kv_prefill_m1_amd_kernel(  # noqa: C901 - multi-mode Gluon prefill k
     h_kv = h_eff if pack_gqa else (h_eff // gqa)
     q_idx = (
         (m_block if m_blocks_per_q == 1 else (m_block // m_blocks_per_q))
-        if (is_sparse_blk4 and sparse_per_query)
+        if (is_sparse and sparse_per_query)
         else gl.zeros((), dtype=gl.int64)
     )
 
@@ -449,21 +452,23 @@ def trellis_kv_prefill_m1_amd_kernel(  # noqa: C901 - multi-mode Gluon prefill k
     q_row_base = m_row_scalar + q_row_local.to(gl.int64)
 
     eff_max_pages = _resolve_eff_max_pages(
-        num_pages_ptr, b, max_pages, is_sparse_blk4, has_frozen_page_cap
+        num_pages_ptr, b, max_pages, is_sparse, has_frozen_page_cap
     )
-    if is_sparse_blk4:
-        nb_off = (
-            b * nb_sb
-            + (h_kv * nb_sh if (sparse_per_head and has_union_mask) else 0)
-            + (q_idx * nb_sq if sparse_per_query else 0)
-        )
-        raw_nb = gl.load(num_blocks_ptr + nb_off).to(gl.int32)
-        if has_union_mask:  # noqa: SIM102
+    if is_sparse:
+        if has_union_mask:
+            nb_off = b * nb_sb + (h_kv * nb_sh if sparse_per_head else 0) + q_idx * nb_sq
+            raw_nb = gl.load(num_blocks_ptr + nb_off).to(gl.int32)
             if raw_nb < 0:
                 return
-        active_items = gl.maximum(0, gl.minimum(raw_nb, max_blocks))
+            active_items = gl.maximum(0, gl.minimum(raw_nb, max_blocks))
+        elif has_num_blocks:
+            nb_off = b * nb_sb + (q_idx * nb_sq if sparse_per_query else 0)
+            raw_nb = gl.load(num_blocks_ptr + nb_off).to(gl.int32)
+            active_items = gl.maximum(0, gl.minimum(raw_nb, max_blocks))
+        else:
+            active_items = gl.zeros((), dtype=gl.int32) + max_blocks
         active_items = gl.where(eff_max_pages > 0, active_items, 0)
-        total_tiles = (active_items + 15) // 16
+        total_tiles = (active_items + tile_blks - 1) // tile_blks
     else:
         active_pages = gl.maximum(0, gl.minimum(gl.load(num_pages_ptr + b).to(gl.int32), max_pages))
         active_items = active_pages * page_tok
@@ -471,7 +476,7 @@ def trellis_kv_prefill_m1_amd_kernel(  # noqa: C901 - multi-mode Gluon prefill k
 
     sp_blk_lo, sp_rem_lo, sp_blk_hi, sp_rem_hi = _compute_sparse_window_bounds(
         b, q_idx, q_offsets_ptr, q_offset_scalar, window_left, window_right,
-        has_sparse_window, has_q_offsets, has_win_left, has_win_right,
+        has_sparse_window, has_q_offsets, has_win_left, has_win_right, block_tokens,
     )  # fmt: skip
     t_start, t_end, k_lo_clamped, k_hi_clamped = _compute_dense_window_tile_bounds(
         b, m_block, split_id, split_k, seq_q, active_items, total_tiles,
@@ -497,9 +502,9 @@ def trellis_kv_prefill_m1_amd_kernel(  # noqa: C901 - multi-mode Gluon prefill k
 
     if has_union_mask:
         q_loc_row = q_row_local // gqa
-        q_sh_lo = gl.minimum(q_loc_row, 31 if mask_words == 4 else 15).to(gl.uint32)
+        q_sh = gl.minimum(q_loc_row, 31).to(gl.uint32)
     else:
-        q_sh_lo = gl.zeros([threads], gl.uint32, layout)
+        q_sh = gl.zeros([threads], gl.uint32, layout)
 
     bh_m_scalar = bh_eff * m_pad + m_row_scalar
     q_scale = gl.load(q_scale_ptr + bh_m_scalar + q_row_local)
@@ -562,12 +567,7 @@ def trellis_kv_prefill_m1_amd_kernel(  # noqa: C901 - multi-mode Gluon prefill k
     k_st_split = warp_k_base + lane * 8
     k_ld_lane_base = smem_addr + lane * 8
     ld_m1 = smem_addr + meta_base_off + (half * 8) * 4
-    ld_um = (
-        smem_addr
-        + meta_base_off
-        + _UM_LDS_OFF
-        + (half * 16 if (has_union_mask and mask_words == 2) else half * 32)
-    )
+    ld_um = smem_addr + meta_base_off + _UM_LDS_OFF + half * 32
     st_m1 = smem_addr + meta_base_off + w_kp * 1024 + (w_tok * 16 + lane16) * 4
 
     h_k_bs_off = h_kv * (page_tok * k_wpb)
@@ -577,8 +577,8 @@ def trellis_kv_prefill_m1_amd_kernel(  # noqa: C901 - multi-mode Gluon prefill k
     bt_row = (
         blk_table_ptr
         + b * bt_s0
-        + (h_kv * bt_s1 if (is_sparse_blk4 and sparse_per_head) else 0)
-        + (q_idx * bt_sq if (is_sparse_blk4 and sparse_per_query) else 0)
+        + (h_kv * bt_s1 if (is_sparse and sparse_per_head) else 0)
+        + (q_idx * bt_sq if (is_sparse and sparse_per_query) else 0)
     )
     um_row = (
         union_mask_ptr
@@ -587,25 +587,33 @@ def trellis_kv_prefill_m1_amd_kernel(  # noqa: C901 - multi-mode Gluon prefill k
             + (h_kv * bt_s1 if (has_union_mask and sparse_per_head) else 0)
             + (q_idx * bt_sq if has_union_mask else 0)
         )
-        * mask_words
+        * block_tokens
     )
 
     blk_lim = gl.maximum(active_items - 1, 0)
     pg_lim = gl.maximum(eff_max_pages - 1, 0)
+    tok_in_tile = w_tok * 16 + lane16
+    tok_in_blk = 0 if block_tokens == 1 else (tok_in_tile & (block_tokens - 1))
     if fast_prefetch:
         if t_start < t_end:
-            in_blks, raw_blk4, raw_um = _prefetch_sparse_bt_um(
-                t_start, w_tok, g4, t4, active_items, blk_lim, bt_row, um_row,
-                has_union_mask, mask_words,
+            in_blks, raw_blk, raw_um = _prefetch_sparse_bt_um(
+                t_start, tok_in_tile, active_items, blk_lim, bt_row, um_row,
+                has_union_mask, block_tokens,
             )  # fmt: skip
             blk_nn, lp_ok, raw_page = _prefetch_sparse_pt(
-                in_blks, raw_blk4, eff_max_pages, pg_lim, pt_row, pt_sp, log2_b4
+                in_blks, raw_blk, eff_max_pages, pg_lim, pt_row, pt_sp, log2_bpp
             )
             tok_valid = lp_ok & (raw_page >= 0) & (raw_page < num_pool_pages)
             page_id = gl.where(tok_valid, raw_page, 0)
             tok_in_page = gl.where(
                 tok_valid,
-                t4 if blks4_per_page == 1 else (((blk_nn & (blks4_per_page - 1)) << 2) | t4),
+                (blk_nn & (page_tok - 1))
+                if block_tokens == 1
+                else (
+                    tok_in_blk
+                    if blks_per_page == 1
+                    else (((blk_nn & (blks_per_page - 1)) << log2_bt) | tok_in_blk)
+                ),
                 0,
             )
         else:
@@ -619,8 +627,8 @@ def trellis_kv_prefill_m1_amd_kernel(  # noqa: C901 - multi-mode Gluon prefill k
             tok_valid, page_id, tok_in_page, raw_um = _resolve_tile_tokens_amd(
                 tile_idx, w_tok, lane16, active_items, eff_max_pages, num_pool_pages,
                 bt_row, pt_row, pt_sp, um_row, sp_blk_lo, sp_rem_lo, sp_blk_hi, sp_rem_hi,
-                is_sparse_blk4, has_page_table, has_sparse_window, has_win_left, has_win_right,
-                has_union_mask, mask_words, page_tok, log2_pt, log2_b4, blks4_per_page,
+                is_sparse, has_page_table, has_sparse_window, has_win_left, has_win_right,
+                has_union_mask, page_tok, log2_pt, log2_bpp, blks_per_page, 64, block_tokens,
             )  # fmt: skip
 
         page_id64 = page_id.to(gl.int64)
@@ -643,17 +651,7 @@ def trellis_kv_prefill_m1_amd_kernel(  # noqa: C901 - multi-mode Gluon prefill k
             if has_union_mask
             else gl.where(tok_valid, 0.0, -float("inf")).to(gl.uint32, bitcast=True)
         )
-        st_um = (
-            (
-                smem_addr
-                + meta_base_off
-                + w_kp * 1024
-                + _UM_LDS_OFF
-                + (w_tok * 8 + (lane16 >> 1)) * 4
-            )
-            if (has_union_mask and mask_words == 2)
-            else (st_m1 + _UM_LDS_OFF)
-        )
+        st_um = st_m1 + _UM_LDS_OFF
 
         # Stage 1: Cooperative K (+ V together when DISJOINT_KV: <=2 kps/warp -> 2 barriers/tile).
         if disjoint_kv:
@@ -754,18 +752,15 @@ def trellis_kv_prefill_m1_amd_kernel(  # noqa: C901 - multi-mode Gluon prefill k
             )
 
         # Stage 2: 2-pass QK WMMA + hidden-LDS VOPD Scale & Mask.
-        q_sh_hi = (q_sh_lo + 16) if (has_union_mask and mask_words == 2) else q_sh_lo
         qk0, qk1 = _qk_pass_m1(
             k_ld_lane_base, q_u64_ptr, q_row_u64, 0, False, n_kpairs, q_in_reg, q_regs
         )
         sa, m0 = _scale_mask_8_vopd(
-            qk0, q_scale, ld_m1, ld_um, 0, 0, q_sh_lo, q_sh_hi, s_neginf, 0,
-            has_union_mask, mask_words,
-        )  # fmt: skip
+            qk0, q_scale, ld_m1, ld_um, 0, q_sh, s_neginf, 0, has_union_mask
+        )
         sb, m1 = _scale_mask_8_vopd(
-            qk1, q_scale, ld_m1, ld_um, 64, 32, q_sh_lo, q_sh_hi, s_neginf, 1,
-            has_union_mask, mask_words,
-        )  # fmt: skip
+            qk1, q_scale, ld_m1, ld_um, 64, q_sh, s_neginf, 1, has_union_mask
+        )
         if has_window:
             sa, m0 = _mask_8_scores(sa, 0, rel_lo, rel_hi, has_win_left, has_win_right)
             sb, m1 = _mask_8_scores(sb, 16, rel_lo, rel_hi, has_win_left, has_win_right)
@@ -781,13 +776,11 @@ def trellis_kv_prefill_m1_amd_kernel(  # noqa: C901 - multi-mode Gluon prefill k
             k_ld_lane_base, q_u64_ptr, q_row_p2, 1024, not disjoint_kv, n_kpairs, q_in_reg, q_regs
         )
         sc, m2 = _scale_mask_8_vopd(
-            qk2, q_scale, ld_m1, ld_um, 128, 64, q_sh_lo, q_sh_hi, s_neginf, 0,
-            has_union_mask, mask_words,
-        )  # fmt: skip
+            qk2, q_scale, ld_m1, ld_um, 128, q_sh, s_neginf, 0, has_union_mask
+        )
         sd, m3 = _scale_mask_8_vopd(
-            qk3, q_scale, ld_m1, ld_um, 192, 96, q_sh_lo, q_sh_hi, s_neginf, 1,
-            has_union_mask, mask_words,
-        )  # fmt: skip
+            qk3, q_scale, ld_m1, ld_um, 192, q_sh, s_neginf, 1, has_union_mask
+        )
         if has_window:
             sc, m2 = _mask_8_scores(sc, 32, rel_lo, rel_hi, has_win_left, has_win_right)
             sd, m3 = _mask_8_scores(sd, 48, rel_lo, rel_hi, has_win_left, has_win_right)
@@ -858,9 +851,9 @@ def trellis_kv_prefill_m1_amd_kernel(  # noqa: C901 - multi-mode Gluon prefill k
             v2a, v2b, v3a, v3b = _lds_load_quad_256(k_ld_lane_base, v_lds_off + kp * 2048 + 1024)
             v0a, v0b, v1a, v1b = _wait_dscnt_4u64(v0a, v0b, v1a, v1b, 4)
             if fast_prefetch and (kp == pref_bt_kp):
-                in_blks, raw_blk4, raw_um = _prefetch_sparse_bt_um(
-                    tile_idx + 1, w_tok, g4, t4, active_items, blk_lim, bt_row, um_row,
-                    has_union_mask, mask_words,
+                in_blks, raw_blk, raw_um = _prefetch_sparse_bt_um(
+                    tile_idx + 1, tok_in_tile, active_items, blk_lim, bt_row, um_row,
+                    has_union_mask, block_tokens,
                 )  # fmt: skip
             pv0 = uint8_int8_wmma(p_u64_0, v0a, None, 0, biased_init=True)
             pv1 = uint8_int8_wmma(p_u64_0, v0b, None, 1, biased_init=True)
@@ -875,7 +868,7 @@ def trellis_kv_prefill_m1_amd_kernel(  # noqa: C901 - multi-mode Gluon prefill k
                     _barrier_signal()
             if fast_prefetch and (kp == pref_pt_kp):
                 blk_nn, lp_ok, raw_page = _prefetch_sparse_pt(
-                    in_blks, raw_blk4, eff_max_pages, pg_lim, pt_row, pt_sp, log2_b4
+                    in_blks, raw_blk, eff_max_pages, pg_lim, pt_row, pt_sp, log2_bpp
                 )
             pv0 = uint8_int8_wmma(p_u64_2, v2a, pv0, 0, biased_init=False)
             pv1 = uint8_int8_wmma(p_u64_2, v2b, pv1, 1, biased_init=False)
@@ -910,7 +903,13 @@ def trellis_kv_prefill_m1_amd_kernel(  # noqa: C901 - multi-mode Gluon prefill k
             page_id = gl.where(tok_valid, raw_page, 0)
             tok_in_page = gl.where(
                 tok_valid,
-                t4 if blks4_per_page == 1 else (((blk_nn & (blks4_per_page - 1)) << 2) | t4),
+                (blk_nn & (page_tok - 1))
+                if block_tokens == 1
+                else (
+                    tok_in_blk
+                    if blks_per_page == 1
+                    else (((blk_nn & (blks_per_page - 1)) << log2_bt) | tok_in_blk)
+                ),
                 0,
             )
 

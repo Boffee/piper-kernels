@@ -489,13 +489,14 @@ def make_q(
     )
 
 
-def run_attn(
+def run_attn(  # noqa: PLR0913
     q: torch.Tensor,
     *,
     backend: TrellisKVBackend,
     pool: TrellisKVPagePool | None = None,
-    pages: tuple[torch.Tensor | None, torch.Tensor | None, int] | None = None,
+    pages: tuple[torch.Tensor | None, torch.Tensor | None] | None = None,
     sparse: tuple[torch.Tensor, torch.Tensor] | None = None,
+    block_tokens: int = 1,
     tail: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     window: tuple[int, int] = (-1, -1),
     is_causal: bool = False,
@@ -515,7 +516,7 @@ def run_attn(
         key_bpw = int(pool.key_bpw)
         value_bpw = int(pool.value_bpw)
         k_bs, k_sc, v_bs, v_sc = pool.buffers()
-    pt, np_, hint = pages if pages is not None else (None, None, 0)
+    pt, np_ = pages if pages is not None else (None, None)
     bt, nb = sparse if sparse is not None else (None, None)
     tk, tv, tlen = tail if tail is not None else (None, None, None)
     out, _, _ = run_trellis_kv_attention_dispatch(
@@ -528,13 +529,13 @@ def run_attn(
         np_,
         block_indices=bt,
         num_blocks=nb,
+        block_tokens=block_tokens,
         tail_key=tk,
         tail_value=tv,
         tail_len=tlen,
         sinks=None,
         scale=1.0 / math.sqrt(q.shape[-1]),
         is_causal=is_causal,
-        active_pages_hint=hint,
         window_left=window[0],
         window_right=window[1],
         query_offset_scalar=query_offset_scalar,
@@ -557,7 +558,6 @@ def make_frozen_spill_probe[CfgT](
     probe_pages = (
         torch.arange(2, dtype=torch.int32, device=dev).unsqueeze(0),
         torch.tensor([2], dtype=torch.int32, device=dev),
-        2,
     )
     probe_q = {d: make_q(dev, d, 64, 150) for d in (128, 256)}
 
@@ -599,7 +599,6 @@ def prepare_frozen_stage[CfgT](
                 (
                     torch.arange(n, dtype=torch.int32, device=dev).unsqueeze(0),
                     torch.tensor([n], dtype=torch.int32, device=dev),
-                    n,
                 ),
             )
             for n in FROZEN_PAGE_COUNTS
@@ -666,7 +665,7 @@ def prepare_tail_stage(
 ) -> StageHarness[tuple[int, int], TailConfig]:
     """Bind short+long (64/256) live-tail runners and runtime + general-i64 spill probes."""
     probe_inputs = _make_tail_probes(dev)
-    empty_pages = (None, torch.zeros((1,), dtype=torch.int32, device=dev), 0)
+    empty_pages = (None, torch.zeros((1,), dtype=torch.int32, device=dev))
 
     def spills(shape: tuple[int, int], cfg: TailConfig) -> int:
         d, m = shape
@@ -678,6 +677,7 @@ def prepare_tail_stage(
                 pages=empty_pages,
                 tail=tail_p,
                 sparse=sparse_p,
+                block_tokens=4,
                 window=(128, 128),
             )
             for q_p, tail_p, sparse_p in probe_inputs[d]
@@ -743,7 +743,6 @@ def prepare_sparse_union_stage(
     pages = (
         torch.arange(num_pages, dtype=torch.int32, device=dev).unsqueeze(0),
         torch.tensor([num_pages], dtype=torch.int32, device=dev),
-        num_pages,
     )
 
     def runners(
@@ -764,8 +763,12 @@ def prepare_sparse_union_stage(
             shared_base = torch.arange(
                 total_blks - max_blocks, total_blks, dtype=torch.int32, device=dev
             )
-            bt = shared_base.view(1, 1, max_blocks).expand(1, KV_HEADS, max_blocks).contiguous()
-            nb = torch.tensor([max_blocks], dtype=torch.int32, device=dev)
+            bt = (
+                shared_base.view(1, 1, 1, max_blocks)
+                .expand(1, 1, KV_HEADS, max_blocks)
+                .contiguous()
+            )
+            nb = torch.tensor([[max_blocks]], dtype=torch.int32, device=dev)
             q_offset = num_pages * 64 - seq_q
             return [
                 lambda cfg: run_attn(
@@ -773,6 +776,7 @@ def prepare_sparse_union_stage(
                     pool=pools[d],
                     pages=pages,
                     sparse=(bt, nb),
+                    block_tokens=4,
                     is_causal=True,
                     query_offset_scalar=q_offset,
                     backend=make_be(False, cfg),
@@ -801,6 +805,7 @@ def prepare_sparse_union_stage(
                 pool=pools[d],
                 pages=pages,
                 sparse=sp,
+                block_tokens=4,
                 backend=make_be(True, cfg),
             )
             for sp in sparse_regimes

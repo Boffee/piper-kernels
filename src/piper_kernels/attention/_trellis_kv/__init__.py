@@ -1,10 +1,10 @@
-"""Uncentered paged & 4-token sparse Trellis V=1 L=11 KV pool, kernels, and operators.
+"""Uncentered paged & block-sparse Trellis V=1 L=11 KV pool, kernels, and operators.
 
 Module map:
 - ``_pool.py``: ``TrellisKVPagePool`` container, storage specs, and target capability checks.
-- ``ops.py``: public ``freeze_trellis_kv_pages_`` / ``trellis_attention_decode`` entrypoints
+- ``ops.py``: public ``freeze_trellis_kv_pages_`` / ``trellis_attention`` entrypoints
   and ``torch.library.custom_op`` registrations.
-- ``validation.py``: pure-Python boundary validation for freeze and decode operators.
+- ``validation.py``: pure-Python boundary validation for freeze and attention operators.
 - ``dispatch.py``: shared vendor-neutral host orchestration (chunking, scratch buffers, windows,
   live tail, Split-KV reduction) and NVIDIA/AMD backend routing.
 - ``contracts.py``: 1-shot backend plan and input contracts plus shared codebook constants.
@@ -25,19 +25,19 @@ from __future__ import annotations
 
 from ._pool import (
     TRELLIS_KV_DEFAULT_PAGE_TOKENS,
-    TRELLIS_KV_SPARSE_BLOCK_TOKENS,
     TRELLIS_KV_STATE_BITS,
+    TRELLIS_KV_SUPPORTED_BLOCK_TOKENS,
     TrellisKVPagePool,
     trellis_kv_storage_specs,
 )
-from .ops import freeze_trellis_kv_pages_, trellis_attention_decode
+from .ops import freeze_trellis_kv_pages_, trellis_attention
 
 __all__ = [
     "TRELLIS_KV_DEFAULT_PAGE_TOKENS",
-    "TRELLIS_KV_SPARSE_BLOCK_TOKENS",
     "TRELLIS_KV_STATE_BITS",
+    "TRELLIS_KV_SUPPORTED_BLOCK_TOKENS",
     "TrellisKVPagePool",
     "freeze_trellis_kv_pages_",
-    "trellis_attention_decode",
+    "trellis_attention",
     "trellis_kv_storage_specs",
 ]

@@ -29,7 +29,6 @@ from .contracts import (
     TRELLIS_KV_CSCALE,
     TRELLIS_KV_INV_CODE_SCALE,
     TRELLIS_KV_MB_FIXED,
-    TRELLIS_KV_SPARSE_BLOCK_TOKENS,
     TRELLIS_KV_STATE_BITS,
     AttentionInputs,
     AttentionPlan,
@@ -278,7 +277,7 @@ def freeze_trellis_kv_pages_dispatch(
     )
 
 
-def _resolve_decode_windows(
+def _resolve_attention_windows(
     *,
     has_tail: bool,
     is_causal: bool,
@@ -308,6 +307,8 @@ def _build_sparse_union_buffers(  # noqa: PLR0913
     u_cap: int,
     sparse_per_head: bool,
     sparse_per_query: bool,
+    has_num_blocks: bool,
+    block_tokens: int,
     orig: _SparseRouteBuffers,
     q_offsets_arg: torch.Tensor,
     win_left: int,
@@ -316,20 +317,19 @@ def _build_sparse_union_buffers(  # noqa: PLR0913
     has_q_offsets: bool,
     np_arg: torch.Tensor,
     max_pages: int,
-    blks4_per_page: int,
+    blks_per_page: int,
     has_frozen_page_cap: bool,
     plan: AttentionPlan,
 ) -> _SparseRouteBuffers:
-    """Build exact duplicate-preserving block unions and packed per-token query+window bitmasks."""
+    """Build exact duplicate-preserving block unions and per-token uint32 query+window bitmasks."""
     u_shape = (
         (batch, kv_heads, n_union_groups, u_cap)
         if sparse_per_head
         else (batch, n_union_groups, u_cap)
     )
     c_shape = (batch, kv_heads, n_union_groups) if sparse_per_head else (batch, n_union_groups)
-    mask_words = 4 if frozen_group_q > 16 else 2
     u_blk = torch.empty(u_shape, dtype=torch.int32, device=dev)
-    u_mask = torch.empty((*u_shape, mask_words), dtype=torch.int32, device=dev)
+    u_mask = torch.empty((*u_shape, block_tokens), dtype=torch.int32, device=dev)
     u_cnt = torch.empty(c_shape, dtype=torch.int32, device=dev)
     union_bh = (batch * kv_heads) if sparse_per_head else batch
     hash_cfg = plan.hash_union
@@ -362,14 +362,15 @@ def _build_sparse_union_buffers(  # noqa: PLR0913
         "has_q_offsets": has_q_offsets,
         "has_win_left": win_left >= 0,
         "has_win_right": win_right >= 0,
-        "blks4_per_page": blks4_per_page if has_frozen_page_cap else 16,
+        "blks_per_page": blks_per_page if has_frozen_page_cap else 16,
         "has_frozen_page_cap": has_frozen_page_cap,
+        "block_tokens": block_tokens,
+        "has_num_blocks": has_num_blocks,
     }
     with device_context(dev):
         if hash_cfg is not None:
             hash_cfg.kernel[(n_union_groups, union_bh)](
                 *common_args,
-                mask_words=mask_words,
                 **common_kwargs,
                 **hash_cfg.kwargs,
             )
@@ -399,7 +400,7 @@ def _build_sparse_union_buffers(  # noqa: PLR0913
 
 @dataclass(frozen=True, slots=True)
 class _SparseTailMask:
-    """Allocated (or inactive dummy) sparse live-tail 4-token block bitmask buffer."""
+    """Allocated (or inactive dummy) sparse live-tail block bitmask buffer."""
 
     buf: torch.Tensor
     sb: int
@@ -455,6 +456,8 @@ class _DispatchContext:
     has_frozen: bool
     has_tail: bool
     is_sparse: bool
+    block_tokens: int
+    has_num_blocks: bool
     sparse_per_head: bool
     sparse_per_query: bool
     has_num_pages: bool
@@ -474,6 +477,7 @@ def _prepare_sparse_tail_mask(
     seq_q: int,
     kv_heads: int,
     tail_cap: int,
+    block_tokens: int,
     active: bool,
     per_query: bool,
     per_head: bool,
@@ -492,7 +496,7 @@ def _prepare_sparse_tail_mask(
             per_head=False,
             per_query=False,
         )
-    mask_words = triton.cdiv(tail_cap // TRELLIS_KV_SPARSE_BLOCK_TOKENS, 32)
+    mask_words = triton.cdiv(tail_cap // block_tokens, 32)
     tm_q = seq_q if per_query else 1
     tm_h = kv_heads if per_head else 1
     buf = torch.empty((batch, tm_q, tm_h, mask_words), dtype=torch.int32, device=dev)
@@ -556,11 +560,7 @@ def _make_orig_sparse_route(
         union_mask=dummy_i32,
         union_cnt=dummy_i32,
         bt_s0=_stride_if(block_indices, 0, batch > 1),
-        bt_s1=_stride_if(
-            block_indices,
-            2 if sparse_per_query else 1,
-            sparse_per_head and kv_heads > 1,
-        ),
+        bt_s1=_stride_if(block_indices, 2, sparse_per_head and kv_heads > 1),
         bt_sq=_stride_if(block_indices, 1, sparse_per_query and seq_q > 1),
         nb_sb=_stride_if(num_blocks, 0, batch > 1),
         nb_sh=0,
@@ -569,7 +569,7 @@ def _make_orig_sparse_route(
     )
 
 
-def _alloc_attention_outputs(
+def alloc_attention_outputs(
     query: torch.Tensor,
     *,
     is_convrot: bool,
@@ -582,7 +582,7 @@ def _alloc_attention_outputs(
         final_out = torch.empty((batch, seq_q, q_heads * head_dim), dtype=torch.int8, device=dev)
         final_qscale = torch.empty((batch, seq_q), dtype=torch.float32, device=dev)
         return final_out, final_lse, final_qscale
-    final_out = torch.empty((batch, seq_q, q_heads, head_dim), dtype=query.dtype, device=dev)
+    final_out = torch.empty_like(query, memory_format=torch.contiguous_format)
     final_qscale = torch.empty((0,), dtype=torch.float32, device=dev)
     return final_out, final_lse, final_qscale
 
@@ -634,8 +634,9 @@ def _launch_query_prep(
             has_tail_mask=tm.active,
             sparse_per_head=tm.per_head,
             sparse_per_query=tm.per_query,
-            blks4_per_page=plan.blks4_per_page,
+            blks_per_page=plan.blks_per_page,
             has_num_pages=ctx.has_num_pages,
+            has_num_blocks=ctx.has_num_blocks,
             accelerator_backend=plan.accel_backend,
             num_warps=1,
             **plan.prep_kwargs,
@@ -699,6 +700,8 @@ def _run_frozen_stage(
             u_cap=plan.u_cap,
             sparse_per_head=ctx.sparse_per_head,
             sparse_per_query=ctx.sparse_per_query,
+            has_num_blocks=ctx.has_num_blocks,
+            block_tokens=ctx.block_tokens,
             orig=ctx.orig_route,
             q_offsets_arg=q_offsets_arg,
             win_left=eff_frozen_left,
@@ -707,7 +710,7 @@ def _run_frozen_stage(
             has_q_offsets=query_offsets is not None,
             np_arg=ctx.np_arg,
             max_pages=ctx.max_pages,
-            blks4_per_page=plan.blks4_per_page,
+            blks_per_page=plan.blks_per_page,
             has_frozen_page_cap=ctx.has_frozen_page_cap,
             plan=plan,
         )
@@ -775,7 +778,7 @@ def _run_frozen_stage(
                 gqa=plan.gqa,
                 pack_gqa=True if is_fb else plan.pack_gqa_frozen,
                 has_page_table=has_page_table,
-                is_sparse_blk4=True if is_fb else ctx.is_sparse,
+                is_sparse=True if is_fb else ctx.is_sparse,
                 sparse_per_head=ctx.sparse_per_head,
                 sparse_per_query=True if is_fb else plan.use_per_query_frozen,
                 has_q_offsets=(not use_u) and (query_offsets is not None),
@@ -787,6 +790,8 @@ def _run_frozen_stage(
                 page_tok=ctx.page_tokens,
                 k_bpw=key_bpw,
                 v_bpw=value_bpw,
+                block_tokens=ctx.block_tokens,
+                has_num_blocks=True if use_u else ctx.has_num_blocks,
                 has_union_mask=use_u,
                 sparse_group_q=plan.frozen_group_q,
                 is_fallback_m0=is_fb,
@@ -859,6 +864,7 @@ def _run_separate_tail_stage(
             sparse_tail=tm.active,
             sparse_per_head=tm.per_head,
             sparse_per_query=tm.per_query,
+            block_tokens=ctx.block_tokens,
             num_warps=plan.tail_num_warps,
             num_stages=plan.tail_num_stages,
             **plan.tail_kwargs,
@@ -901,6 +907,7 @@ def _build_fused_tail_kwargs(ctx: _DispatchContext, tail: _TailRuntime) -> dict[
         "sparse_per_head": tm.per_head,
         "sparse_per_query": tm.per_query,
         "tail_mask_words": tm.words if tm.active else 1,
+        "block_tokens": ctx.block_tokens,
     }
 
 
@@ -1095,6 +1102,7 @@ def run_trellis_kv_attention_dispatch(  # noqa: PLR0913
     *,
     block_indices: torch.Tensor | None,
     num_blocks: torch.Tensor | None,
+    block_tokens: int = 1,
     tail_key: torch.Tensor | None,
     tail_value: torch.Tensor | None,
     tail_len: torch.Tensor | None,
@@ -1102,7 +1110,6 @@ def run_trellis_kv_attention_dispatch(  # noqa: PLR0913
     attn_gate: torch.Tensor | None = None,
     scale: float,
     is_causal: bool,
-    active_pages_hint: _SymInt,
     window_left: _SymInt,
     window_right: _SymInt,
     query_offsets: torch.Tensor | None = None,
@@ -1113,10 +1120,10 @@ def run_trellis_kv_attention_dispatch(  # noqa: PLR0913
     value_bpw: int,
     backend: TrellisKVBackend | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Execute Trellis V=1 L=11 paged / 4-token sparse attention + live tail via active backend."""
+    """Execute Trellis V=1 L=11 paged / block-sparse attention + live tail via active backend."""
     dev = query.device
     resolved_backend = (
-        _resolve_backend(dev, op_name="trellis_attention_decode") if backend is None else backend
+        _resolve_backend(dev, op_name="trellis_attention") if backend is None else backend
     )
 
     batch, seq_q, q_heads, head_dim = query.shape
@@ -1124,16 +1131,18 @@ def run_trellis_kv_attention_dispatch(  # noqa: PLR0913
     is_convrot = convrot_group_size > 0
     in_features = q_heads * head_dim
 
-    final_out, final_lse, final_qscale = _alloc_attention_outputs(query, is_convrot=is_convrot)
+    final_out, final_lse, final_qscale = alloc_attention_outputs(query, is_convrot=is_convrot)
     if batch == 0:
         return final_out, final_lse, final_qscale
 
     is_sparse = block_indices is not None
-    sparse_per_query = bool(is_sparse and num_blocks is not None and num_blocks.ndim == 2)
+    has_num_blocks = num_blocks is not None
+    sparse_per_query = bool(is_sparse and block_indices is not None and block_indices.shape[1] > 1)
     sparse_per_head = bool(
         is_sparse
         and block_indices is not None
-        and block_indices.ndim == (4 if sparse_per_query else 3)
+        and block_indices.ndim == 4
+        and block_indices.shape[2] > 1
     )
     max_pages = int(page_table.shape[1]) if page_table is not None else num_pool_pages
     max_blocks = int(block_indices.shape[-1]) if block_indices is not None else 0
@@ -1156,7 +1165,7 @@ def run_trellis_kv_attention_dispatch(  # noqa: PLR0913
             q_heads=q_heads,
         )
 
-    frozen_left, frozen_right, tail_left, tail_right = _resolve_decode_windows(
+    frozen_left, frozen_right, tail_left, tail_right = _resolve_attention_windows(
         has_tail=has_tail,
         is_causal=is_causal,
         window_left=window_left,
@@ -1193,14 +1202,20 @@ def run_trellis_kv_attention_dispatch(  # noqa: PLR0913
             is_sparse=is_sparse,
             sparse_per_query=sparse_per_query,
             has_sparse_window=has_sparse_window,
-            active_pages_hint=int(active_pages_hint),
             frozen_left=frozen_left,
             use_fused_convrot=use_fused_convrot,
             needs_rot_buf=needs_rot_buf,
+            block_tokens=block_tokens,
         ),
     )
     dummy_i32 = (
-        num_blocks if num_blocks is not None else (num_pages if num_pages is not None else tail_len)
+        num_blocks
+        if num_blocks is not None
+        else (
+            num_pages
+            if num_pages is not None
+            else (tail_len if tail_len is not None else block_indices)
+        )
     )
     assert dummy_i32 is not None
     orig_route = _make_orig_sparse_route(
@@ -1228,15 +1243,14 @@ def run_trellis_kv_attention_dispatch(  # noqa: PLR0913
     )
 
     with device_context(dev):
-        use_sparse_tail_mask = (
-            has_tail and is_sparse and (tail_cap >= TRELLIS_KV_SPARSE_BLOCK_TOKENS)
-        )
+        use_sparse_tail_mask = has_tail and is_sparse and (tail_cap >= block_tokens)
         tail_mask = _prepare_sparse_tail_mask(
             dev=dev,
             batch=batch,
             seq_q=seq_q,
             kv_heads=kv_heads,
             tail_cap=tail_cap,
+            block_tokens=block_tokens,
             active=use_sparse_tail_mask,
             per_query=use_sparse_tail_mask and sparse_per_query and (seq_q > 1),
             per_head=use_sparse_tail_mask and sparse_per_head,
@@ -1264,6 +1278,8 @@ def run_trellis_kv_attention_dispatch(  # noqa: PLR0913
             has_frozen=has_frozen,
             has_tail=has_tail,
             is_sparse=is_sparse,
+            block_tokens=block_tokens,
+            has_num_blocks=has_num_blocks,
             sparse_per_head=sparse_per_head,
             sparse_per_query=sparse_per_query,
             has_num_pages=num_pages is not None,
@@ -1314,6 +1330,7 @@ def run_trellis_kv_attention_dispatch(  # noqa: PLR0913
 
 
 __all__ = [
+    "alloc_attention_outputs",
     "freeze_trellis_kv_pages_dispatch",
     "run_trellis_kv_attention_dispatch",
 ]

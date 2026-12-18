@@ -467,7 +467,7 @@ def _prepare_pdl_epilogue(dev: torch.device, target: AcceleratorTarget) -> Stage
             fix[0],
             backend=be,
             pool=pools[fix[2]],
-            pages=(None, np_by_pages[fix[2]], fix[2]),
+            pages=(None, np_by_pages[fix[2]]),
             convrot_group_size=fix[1],
         ),
         seed_base=710,
@@ -502,9 +502,7 @@ def _prepare_pdl_max_prep_grid_x(
             _make_nv_pdl_q(dev, 1, seed, batch=batch),
             np_by_batch[batch],
         ),
-        run_fixture=lambda fix, be: run_attn(
-            fix[0], backend=be, pool=pool, pages=(None, fix[1], 64)
-        ),
+        run_fixture=lambda fix, be: run_attn(fix[0], backend=be, pool=pool, pages=(None, fix[1])),
         seed_base=750,
     )
 
@@ -538,7 +536,7 @@ def _prepare_pdl_max_epilogue_tokens(
         make_be=_NV.field_backend(target, "pdl_max_epilogue_tokens"),
         make_fixture=lambda seq_q, seed: _make_nv_pdl_q(dev, seq_q, seed),
         run_fixture=lambda q_in, be: run_attn(
-            q_in, backend=be, pool=pool, pages=(None, np_, 64), convrot_group_size=128
+            q_in, backend=be, pool=pool, pages=(None, np_), convrot_group_size=128
         ),
         seed_base=790,
     )

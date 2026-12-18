@@ -11,7 +11,7 @@ from torch._dynamo.testing import CompileCounterWithBackend
 from piper_kernels.attention import (
     TrellisKVPagePool,
     freeze_trellis_kv_pages_,
-    trellis_attention_decode,
+    trellis_attention,
 )
 from piper_kernels.attention._trellis_kv.reference import (
     trellis_kv_attention_reference,
@@ -175,11 +175,11 @@ def test_trellis_decode_gate_and_prepare_for_meta() -> None:
         act_per_tensor_scale=mstatic_scale,
     )
 
-    out_g = trellis_attention_decode(mq, mpool, None, mnp, attn_gate=mgate_full)
+    out_g = trellis_attention(mq, mpool, None, mnp, attn_gate=mgate_full)
     assert out_g.shape == (2, 3, 8, 256)
     assert out_g.dtype is torch.bfloat16
 
-    prep_d, lse_d = trellis_attention_decode(
+    prep_d, lse_d = trellis_attention(
         mq, mpool, None, mnp, attn_gate=mgate_scalar, prepare_for=mdense_w, return_lse=True
     )
     assert isinstance(prep_d, PreparedActivation)
@@ -190,9 +190,7 @@ def test_trellis_decode_gate_and_prepare_for_meta() -> None:
     assert lse_d.shape == (2, 3, 8)
     assert lse_d.dtype is torch.float32
 
-    prep_q = trellis_attention_decode(
-        mq, mpool, None, mnp, attn_gate=mgate_full, prepare_for=mint8_w
-    )
+    prep_q = trellis_attention(mq, mpool, None, mnp, attn_gate=mgate_full, prepare_for=mint8_w)
     assert isinstance(prep_q, PreparedActivation)
     assert prep_q.format == "convrot_int8"
     assert prep_q.data.shape == (2, 3, 8 * 256)
@@ -202,7 +200,7 @@ def test_trellis_decode_gate_and_prepare_for_meta() -> None:
     assert prep_q.group_size == 256
     assert prep_q.input_scale_source is None
 
-    prep_s, lse_s = trellis_attention_decode(
+    prep_s, lse_s = trellis_attention(
         mq, mpool, None, mnp, prepare_for=mint8_static_w, return_lse=True
     )
     assert isinstance(prep_s, PreparedActivation)
@@ -263,7 +261,7 @@ def test_trellis_decode_gate_and_prepare_for_validation() -> None:
     )
     for exc_type, match, kw in bad_meta_cases:
         with pytest.raises(exc_type, match=match):
-            trellis_attention_decode(mq, mpool, None, mnp, **kw)  # type: ignore[arg-type]
+            trellis_attention(mq, mpool, None, mnp, **kw)  # type: ignore[arg-type]
 
     cpool = TrellisKVPagePool.empty(2, 2, 128, device=torch.device("cpu"))
     cq = torch.randn((1, 1, 4, 128), dtype=torch.bfloat16)
@@ -272,15 +270,11 @@ def test_trellis_decode_gate_and_prepare_for_validation() -> None:
         torch.randn((256, 4 * 128), dtype=torch.bfloat16), group_size=256
     )
     with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
-        trellis_attention_decode(
-            cq, cpool, None, cnp, attn_gate=torch.randn_like(cq), prepare_for=cw
-        )
+        trellis_attention(cq, cpool, None, cnp, attn_gate=torch.randn_like(cq), prepare_for=cw)
     with pytest.raises(RuntimeError, match="does not support autograd"):
-        trellis_attention_decode(
-            cq, cpool, None, cnp, attn_gate=torch.randn_like(cq).requires_grad_()
-        )
+        trellis_attention(cq, cpool, None, cnp, attn_gate=torch.randn_like(cq).requires_grad_())
     with pytest.raises(RuntimeError, match="does not support autograd"):
-        trellis_attention_decode(
+        trellis_attention(
             cq,
             cpool,
             None,
@@ -331,12 +325,12 @@ def test_trellis_decode_fused_gate_and_prepare_for_parity(
     bias = torch.randn((out_features,), dtype=torch.bfloat16, device=dev, generator=w_gen) * 0.01
 
     with torch.inference_mode():
-        out_fp, lse_fp = trellis_attention_decode(q, pool, pt, npages, **tail_kw, return_lse=True)
+        out_fp, lse_fp = trellis_attention(q, pool, pt, npages, **tail_kw, return_lse=True)
         ref_fp, ref_lse = trellis_kv_attention_reference(q, pool, pt, npages, **tail_kw)
         assert cosine_sim(out_fp, ref_fp) >= 0.9998
         assert (lse_fp - ref_lse).abs().max().item() <= 0.05
 
-        prep_fused, lse_fused = trellis_attention_decode(
+        prep_fused, lse_fused = trellis_attention(
             q, pool, pt, npages, **tail_kw, prepare_for=o_w, return_lse=True
         )
         assert isinstance(prep_fused, PreparedActivation)
@@ -365,12 +359,19 @@ def test_trellis_decode_prepare_for_weight_and_kv_edge_cases() -> None:
     in_features, out_features = 16 * 256, 512
 
     with torch.inference_mode():
-        out_fp = trellis_attention_decode(
-            q, pool, pt, block_indices=bi, num_blocks=nb, attn_gate=gate
+        out_fp = trellis_attention(
+            q, pool, pt, block_indices=bi, num_blocks=nb, block_tokens=4, attn_gate=gate
         )
         # 1. Static act_per_tensor_scale + per-query sparse routes.
-        prep_st = trellis_attention_decode(
-            q, pool, pt, block_indices=bi, num_blocks=nb, attn_gate=gate, prepare_for=o_w_static
+        prep_st = trellis_attention(
+            q,
+            pool,
+            pt,
+            block_indices=bi,
+            num_blocks=nb,
+            block_tokens=4,
+            attn_gate=gate,
+            prepare_for=o_w_static,
         )
         prep_st_ref = prepare_input(out_fp.reshape(2, 4, in_features), o_w_static)
         assert prep_st.input_scale_source is static_scale
@@ -380,8 +381,15 @@ def test_trellis_decode_prepare_for_weight_and_kv_edge_cases() -> None:
         _assert_convrot_prep_parity(prep_st, prep_st_ref, o_w_static)
 
         # 2. Unquantized 2-D prepare_for (zero-copy flatten).
-        prep_unquantized = trellis_attention_decode(
-            q, pool, pt, block_indices=bi, num_blocks=nb, attn_gate=gate, prepare_for=w_hp
+        prep_unquantized = trellis_attention(
+            q,
+            pool,
+            pt,
+            block_indices=bi,
+            num_blocks=nb,
+            block_tokens=4,
+            attn_gate=gate,
+            prepare_for=w_hp,
         )
         assert prep_unquantized.format == "unquantized"
         torch.testing.assert_close(
@@ -397,11 +405,11 @@ def test_trellis_decode_prepare_for_weight_and_kv_edge_cases() -> None:
         # 3. Empty KV pool (has_frozen=False, has_tail=False) with ConvRot dynamic & static scale.
         empty_pool = TrellisKVPagePool.empty(0, 2, 256, device=dev)
         np0 = torch.zeros((2,), dtype=torch.int32, device=dev)
-        prep_e_dyn = trellis_attention_decode(q, empty_pool, None, np0, prepare_for=o_w_dyn)
+        prep_e_dyn = trellis_attention(q, empty_pool, None, np0, prepare_for=o_w_dyn)
         assert (prep_e_dyn.data == 0).all()
         assert prep_e_dyn.scale is not None
         assert (prep_e_dyn.scale == 0).all()
-        prep_e_st = trellis_attention_decode(q, empty_pool, None, np0, prepare_for=o_w_static)
+        prep_e_st = trellis_attention(q, empty_pool, None, np0, prepare_for=o_w_static)
         assert (prep_e_st.data == 0).all()
         assert prep_e_st.scale is not None
         torch.testing.assert_close(prep_e_st.scale, torch.full((2, 4), 0.05, device=dev))
@@ -414,8 +422,8 @@ def test_trellis_decode_prepare_for_weight_and_kv_edge_cases() -> None:
             torch.randn((256, 24 * 256), dtype=torch.bfloat16, device=dev) * 0.02, group_size=256
         )
         np1 = torch.tensor([8], dtype=torch.int32, device=dev)
-        out_w = trellis_attention_decode(q_wide, pool, pt[:1], np1, attn_gate=gate_wide)
-        prep_w = trellis_attention_decode(
+        out_w = trellis_attention(q_wide, pool, pt[:1], np1, attn_gate=gate_wide)
+        prep_w = trellis_attention(
             q_wide, pool, pt[:1], np1, attn_gate=gate_wide, prepare_for=w_wide
         )
         prep_w_ref = prepare_input(out_w.reshape(1, 2, 24 * 256), w_wide)
@@ -432,8 +440,8 @@ def test_trellis_decode_prepare_for_weight_and_kv_edge_cases() -> None:
                 group_size=256,
                 act_per_tensor_scale=(static_scale if use_static else None),
             )
-            out128 = trellis_attention_decode(q128, pool128, pt[:1], np1, attn_gate=g128)
-            prep128 = trellis_attention_decode(
+            out128 = trellis_attention(q128, pool128, pt[:1], np1, attn_gate=g128)
+            prep128 = trellis_attention(
                 q128, pool128, pt[:1], np1, attn_gate=g128, prepare_for=w128
             )
             prep128_ref = prepare_input(out128.reshape(1, 1, hq128 * 128), w128)
@@ -450,8 +458,15 @@ def test_trellis_decode_prepare_for_weight_and_kv_edge_cases() -> None:
             group_size=256,
             logical_dtype=torch.bfloat16,
         )
-        prep_tr = trellis_attention_decode(
-            q, pool, pt, block_indices=bi, num_blocks=nb, attn_gate=gate, prepare_for=o_w_trellis
+        prep_tr = trellis_attention(
+            q,
+            pool,
+            pt,
+            block_indices=bi,
+            num_blocks=nb,
+            block_tokens=4,
+            attn_gate=gate,
+            prepare_for=o_w_trellis,
         )
         _assert_convrot_prep_parity(
             prep_tr, prepare_input(out_fp.reshape(2, 4, in_features), o_w_trellis), o_w_trellis
@@ -473,10 +488,10 @@ def test_trellis_decode_prepare_for_stage1_and_opcheck() -> None:
         pt_hi = torch.arange(64, dtype=torch.int32, device=dev).unsqueeze(0)
         np_hi = torch.tensor([64], dtype=torch.int32, device=dev)
         gate_hi = torch.randn((1, 1, 16, 256), dtype=torch.bfloat16, device=dev)
-        out_hi, lse_hi = trellis_attention_decode(
+        out_hi, lse_hi = trellis_attention(
             q_hi, hi_pool, pt_hi, np_hi, attn_gate=gate_hi, return_lse=True
         )
-        prep_hi, lse_hi_f = trellis_attention_decode(
+        prep_hi, lse_hi_f = trellis_attention(
             q_hi, hi_pool, pt_hi, np_hi, attn_gate=gate_hi, prepare_for=o_w_dyn, return_lse=True
         )
         torch.testing.assert_close(lse_hi_f, lse_hi, atol=1e-4, rtol=1e-4)
@@ -486,7 +501,7 @@ def test_trellis_decode_prepare_for_stage1_and_opcheck() -> None:
 
         for sc_arg in (None, static_scale):
             res_op = torch.library.opcheck(
-                torch.ops.piper_kernels.trellis_attention_decode.default,
+                torch.ops.piper_kernels.trellis_attention.default,
                 (
                     q,
                     *pool.buffers(),
@@ -494,13 +509,13 @@ def test_trellis_decode_prepare_for_stage1_and_opcheck() -> None:
                     None,
                     bi,
                     nb,
+                    4,
                     None,
                     None,
                     None,
                     None,
                     None,
                     True,
-                    0,
                     -1,
                     -1,
                     None,
@@ -533,12 +548,13 @@ def test_trellis_decode_prepare_for_compile_and_graph() -> None:
             nb_in: torch.Tensor,
             g_in: torch.Tensor,
         ) -> tuple[torch.Tensor, torch.Tensor]:
-            prep, lse_out = trellis_attention_decode(
+            prep, lse_out = trellis_attention(
                 q_in,
                 pool,
                 pt_in,
                 block_indices=bi_in,
                 num_blocks=nb_in,
+                block_tokens=4,
                 attn_gate=g_in,
                 prepare_for=o_w_dyn,
                 return_lse=True,
@@ -561,7 +577,8 @@ def test_trellis_decode_prepare_for_compile_and_graph() -> None:
 
         # CUDA/HIP Graph capture & replay with mutated num_blocks + live tail (exercises PDL).
         q_gr = make_peaky_query(rk, 1, 16, 1, seed=9720)
-        bi_gr, nb_gr = bi[:1, 0].contiguous(), torch.tensor([12], dtype=torch.int32, device=dev)
+        bi_gr = bi[:1, :1].contiguous()
+        nb_gr = torch.tensor([[12]], dtype=torch.int32, device=dev)
         g_gr = torch.randn((1, 1, 16, 256), dtype=torch.bfloat16, device=dev)
         tk_gr = torch.randn((1, 16, 2, 256), dtype=torch.bfloat16, device=dev)
         tv_gr = torch.randn((1, 16, 2, 256), dtype=torch.bfloat16, device=dev)
@@ -571,13 +588,14 @@ def test_trellis_decode_prepare_for_compile_and_graph() -> None:
         np_gr = torch.tensor([pt.shape[1]], dtype=torch.int32, device=dev)
 
         def _decode_tail_and_proj() -> tuple[torch.Tensor, torch.Tensor]:
-            prep_t, lse_t = trellis_attention_decode(
+            prep_t, lse_t = trellis_attention(
                 q_gr,
                 pool,
                 pt[:1],
                 np_gr,
                 block_indices=bi_gr,
                 num_blocks=nb_gr,
+                block_tokens=4,
                 tail_key=tk_gr,
                 tail_value=tv_gr,
                 tail_len=tl_gr,
@@ -660,11 +678,11 @@ def test_trellis_unified_convrot_lockfree_edges_and_graph_stress() -> None:  # n
             tl_t = torch.tensor([9, 5], dtype=torch.int32, device=dev)
             gate = torch.randn((batch, seq_q, q_heads, head_dim), dtype=torch.bfloat16, device=dev)
             bi = (
-                torch.tensor([[0, 2], [1, 3]], dtype=torch.int32, device=dev)
+                torch.tensor([[[0, 2]], [[1, 3]]], dtype=torch.int32, device=dev)
                 if sparse_tail
                 else None
             )
-            nb = torch.tensor([2, 2], dtype=torch.int32, device=dev) if sparse_tail else None
+            nb = torch.tensor([[2], [2]], dtype=torch.int32, device=dev) if sparse_tail else None
 
             w_hp = torch.randn((256, in_feats), dtype=torch.bfloat16, device=dev) * 0.05
             o_w_dyn = ConvRotInt8Tensor.from_hp(w_hp, group_size=group_size)
@@ -681,13 +699,14 @@ def test_trellis_unified_convrot_lockfree_edges_and_graph_stress() -> None:  # n
                 o_w = o_w_dyn
 
             (prep, lse_out), launches = record_triton_launches(  # type: ignore[misc]
-                lambda: trellis_attention_decode(
+                lambda: trellis_attention(
                     q,  # noqa: B023
                     pool,  # noqa: B023
                     pt,  # noqa: B023
                     np_t,  # noqa: B023
                     block_indices=bi,  # noqa: B023
                     num_blocks=nb,  # noqa: B023
+                    block_tokens=4,
                     tail_key=tk,  # noqa: B023
                     tail_value=tv,  # noqa: B023
                     tail_len=tl_t,  # noqa: B023
@@ -722,6 +741,7 @@ def test_trellis_unified_convrot_lockfree_edges_and_graph_stress() -> None:  # n
                 np_t,
                 block_indices=bi,
                 num_blocks=nb,
+                block_tokens=4,
                 tail_key=tk,
                 tail_value=tv,
                 tail_len=tl_t,
@@ -773,7 +793,7 @@ def test_trellis_unified_convrot_lockfree_edges_and_graph_stress() -> None:  # n
             # Warmup before capture
             p_warm: PreparedActivation | None = None
             for _ in range(2):
-                p_warm = trellis_attention_decode(
+                p_warm = trellis_attention(
                     q_g,
                     pool,
                     pt_g,
@@ -794,7 +814,7 @@ def test_trellis_unified_convrot_lockfree_edges_and_graph_stress() -> None:  # n
 
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
-                p_cap = trellis_attention_decode(
+                p_cap = trellis_attention(
                     q_g,
                     pool,
                     pt_g,
@@ -884,7 +904,7 @@ def test_trellis_convrot_large_batch_parallel_quant_parity(head_dim: int) -> Non
             group_size=256,
         )
         (prep_lb, lse_lb), launches_lb = record_triton_launches(  # type: ignore[misc]
-            lambda: trellis_attention_decode(
+            lambda: trellis_attention(
                 q_lb,
                 pool,
                 pt_lb,
@@ -949,14 +969,12 @@ def test_trellis_d256_warp32_h4_last_cta_4096_parity() -> None:
                 torch.randn((256, in_feats), dtype=torch.bfloat16, device=dev) * 0.03,
                 group_size=group_size,
             )
-            out_fp, lse_fp = trellis_attention_decode(
-                q, pool, pt, np_t, attn_gate=gate, return_lse=True
-            )
+            out_fp, lse_fp = trellis_attention(q, pool, pt, np_t, attn_gate=gate, return_lse=True)
             ref_fp, rlse_fp = trellis_kv_attention_reference(q, pool, pt, np_t, attn_gate=gate)
             assert cosine_sim(out_fp, ref_fp) >= 0.9998
             assert (lse_fp - rlse_fp).abs().max().item() <= 0.05
 
-            prep_fused, lse_fused = trellis_attention_decode(
+            prep_fused, lse_fused = trellis_attention(
                 q, pool, pt, np_t, attn_gate=gate, prepare_for=o_w, return_lse=True
             )
             assert isinstance(prep_fused, PreparedActivation)
@@ -993,7 +1011,7 @@ def test_trellis_tail_only_convrot_graph_workspace() -> None:
         workspace = GraphWorkspace(dev, counter_capacity=64)
         p_warm: PreparedActivation | None = None
         for _ in range(2):
-            p_warm = trellis_attention_decode(
+            p_warm = trellis_attention(
                 q_to,
                 empty_pool,
                 num_pages=np_to,
@@ -1011,7 +1029,7 @@ def test_trellis_tail_only_convrot_graph_workspace() -> None:
 
         graph = torch.cuda.CUDAGraph()
         with workspace, torch.cuda.graph(graph):
-            p_cap = trellis_attention_decode(
+            p_cap = trellis_attention(
                 q_to,
                 empty_pool,
                 num_pages=np_to,
