@@ -2207,3 +2207,97 @@ def test_leaf_coverage_summary_classifies_writable_invariant_and_untuned_fields(
     assert by_key[("ops/_linear/convrot/trellis/_nvidia", "gemm", "max_rows")] == "untuned"
     assert by_key[("attention/_trellis_kv/_nvidia", "encoder", "l2_budget_mb")] == "untuned"
     assert by_key[("attention/_qkv_prepare/_nvidia", "prepare", "min_ctas_per_sm")] == "untuned"
+
+
+def test_prod_rejection_records_reason_warns_in_report_and_blocks_write_on_parity(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify prod rejections are surfaced loudly and parity failures refuse ``--write``."""
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    target = AcceleratorTarget("cuda", "sm120")
+    c_prod = _SampleCfg(bm=16, warps=2)
+    c_alt = _SampleCfg(bm=32, warps=4)
+
+    def _bench(fn: object, _warmup: int, _rep: int) -> float:
+        assert callable(fn)
+        fn()
+        return 1.0
+
+    # 1) Spill rejection on prod is recorded in ShapeResult, report_to_dict, and format_report.
+    spill_defn = engine.StageDefinition(
+        stage_id="synthetic.prod_spill",
+        backends=("cuda",),
+        description="Prod spill rejection",
+        shapes=((64, 16),),
+        space=(engine.CandidateFamily(_SampleCfg, axes={("bm", "warps"): ((16, 2), (32, 4))}),),
+        prod_cfg=lambda _arch, _s: c_prod,
+        prepare=lambda _d, _t: engine.StageHarness(runners=lambda _s: lambda _c: torch.ones(2)),
+    )
+    spill_harness = engine.StageHarness(
+        runners=lambda _s: lambda _c: torch.ones(2),
+        spills=lambda _s, c: 16 if c == c_prod else 0,
+    )
+    spill_report = engine.tune_stage(
+        spill_defn,
+        spill_harness,
+        target,
+        engine.TournamentConfig(require_zero_spill=True),
+        bench_fn=_bench,
+    )
+    assert spill_report.results[0].winner == c_alt
+    assert spill_report.results[0].prod_ms is None
+    assert spill_report.results[0].prod_rejected == "spill(16B>0B)"
+    formatted = engine.format_report(spill_report)
+    assert "REJECTED:spill(16B>0B)" in formatted
+    assert "[WARN] prod rejected on (64, 16) (spill(16B>0B))" in formatted
+    serialized = engine.report_to_dict(spill_report, stage_id=spill_defn.stage_id)
+    assert serialized["results"][0]["prod_rejected"] == "spill(16B>0B)"
+
+    # 2) Parity rejection on prod refuses --write and exits non-zero without touching files.
+    write_called = False
+
+    def _forbid_write(*_args: object, **_kwargs: object) -> tuple[object, bool]:
+        nonlocal write_called
+        write_called = True
+        return ("never", True)
+
+    monkeypatch.setattr(cli_main, "write_stage_rules", _forbid_write)
+    parity_defn = engine.StageDefinition(
+        stage_id="synthetic.prod_parity",
+        backends=("cuda",),
+        description="Prod parity rejection",
+        tuning=nv_stages.nv_tuning,
+        rules_field="tail",
+        shapes=((64, 16),),
+        space=(engine.CandidateFamily(_SampleCfg, axes={("bm", "warps"): ((16, 2), (32, 4))}),),
+        prod_cfg=lambda _arch, _s: c_prod,
+        build_rules=lambda rep: tuple(r.winner for r in rep.results),
+        validate_candidate=lambda _t, _s, _c: None,
+        prepare=lambda _d, _t: engine.StageHarness(runners=lambda _s: lambda _c: torch.ones(2)),
+    )
+    parity_harness = engine.StageHarness(
+        runners=lambda _s: lambda c: torch.zeros(2) if c == c_prod else torch.ones(2),
+        check=lambda _ref, out: bool((out == 1.0).all()),
+    )
+    parity_report = engine.tune_stage(
+        parity_defn,
+        parity_harness,
+        target,
+        engine.TournamentConfig(require_zero_spill=False),
+        bench_fn=_bench,
+    )
+    assert parity_report.results[0].prod_rejected == "parity"
+    with pytest.raises(SystemExit) as exc_info:
+        cli_main._emit_stage_result(
+            parity_defn,
+            parity_report,
+            target,
+            write=True,
+            provenance={"source": "autotuned"},
+        )
+    assert exc_info.value.code == 1
+    assert not write_called
+    out = capsys.readouterr().out
+    assert "[REFUSED WRITE]" in out
+    assert "prod failed parity" in out

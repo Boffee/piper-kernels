@@ -132,8 +132,23 @@ _NV_VENDOR = SparseProjectionVendor(
     ),
 )
 
-QUERY = register_projection_stage("query", vendor=_NV_VENDOR, seed_base=1100)
-KEY = register_projection_stage("key", vendor=_NV_VENDOR, seed_base=1200)
+# NVIDIA Gluon D128 sparse Q/K programs run at the 255-register ceiling with a 32-byte
+# spill budget matching ``tests/_nvidia_resources.PROJECTION_SPILL_STORE_BUDGET_BYTES``
+# (dense ``emit_summaries=False`` compiles with 0 spills on SM80/SM89/SM120).
+_NVIDIA_QK_MAX_SPILL_BYTES = 32
+
+QUERY = register_projection_stage(
+    "query",
+    vendor=_NV_VENDOR,
+    seed_base=1100,
+    max_spill_bytes=_NVIDIA_QK_MAX_SPILL_BYTES,
+)
+KEY = register_projection_stage(
+    "key",
+    vendor=_NV_VENDOR,
+    seed_base=1200,
+    max_spill_bytes=_NVIDIA_QK_MAX_SPILL_BYTES,
+)
 VALUE = register_projection_stage("value", vendor=_NV_VENDOR, seed_base=1300)
 
 __all__ = ["KEY", "QUERY", "VALUE"]

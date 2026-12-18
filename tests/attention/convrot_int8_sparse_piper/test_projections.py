@@ -10,6 +10,9 @@ from _accelerators import ensure_convrot_int8_linear_ops
 from _accelerators import sparse_piper_native_available as projection_available
 
 from piper_kernels.attention._projected.convrot.int8_sparse_piper import (
+    contracts as projection_contracts,
+)
+from piper_kernels.attention._projected.convrot.int8_sparse_piper import (
     dispatch as projection_dispatch,
 )
 from piper_kernels.attention._projected.convrot.int8_sparse_piper import (
@@ -943,3 +946,198 @@ def test_fused_value_projection_bounds_large_constant_tile_scale(
         value_mean, torch.full_like(value_mean, constant_value), atol=0, rtol=0
     )
     assert bool((value_scale_multiplier >= abs(constant_value) * (2.0**-80) * 255.0).all())
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not projection_available(), reason="requires fused sparse projection support")
+@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize("sequence", [1, 17, 63, 128, 193])
+def test_dense_no_summary_projections_match_sparse_and_handle_empty_batch(
+    head_dim: int, sequence: int
+) -> None:
+    """Verify dense ``emit_summaries=False`` Q/K/V parity, short sequences, and ``B=0``."""
+    if not projection_available(head_dim):
+        pytest.skip("requires fused sparse projection support at this head_dim")
+    torch.manual_seed(937 + head_dim + sequence)
+    heads, width = 4, 256
+    rotary_dim = 48 if head_dim == 64 else 96
+    qdata = torch.randint(-128, 128, (2, sequence, width), device="cuda", dtype=torch.int8)
+    scale = torch.rand((2, sequence), device="cuda") * 0.01 + 0.001
+    w = torch.randint(-128, 128, (heads * head_dim, width), device="cuda", dtype=torch.int8)
+    ws = torch.rand((heads * head_dim, 1), device="cuda") * 0.01 + 0.001
+    norm = torch.rand(head_dim, dtype=torch.bfloat16, device="cuda") + 0.5
+    angles = torch.rand((sequence, rotary_dim), device="cuda")
+    cos, sin = angles.cos(), angles.sin()
+    bias = torch.randn(heads * head_dim, dtype=torch.bfloat16, device="cuda")
+
+    q_dense = projection_dispatch.launch_query_projection_range(
+        qdata,
+        scale,
+        w,
+        ws,
+        norm,
+        cos,
+        sin,
+        1e-5,
+        head_dim**-0.5,
+        0,
+        head_dim=head_dim,
+        bias=bias,
+        emit_summaries=False,
+    )
+    k_dense = torch.ops.piper_kernels.convrot_int8_sparse_piper_project_key.default(
+        qdata,
+        scale,
+        w,
+        ws,
+        norm,
+        cos,
+        sin,
+        1e-5,
+        0,
+        None,
+        bias,
+        head_dim=head_dim,
+        emit_summaries=False,
+    )
+    v_dense = torch.ops.piper_kernels.convrot_int8_sparse_piper_project_value.default(
+        qdata, scale, w, ws, None, head_dim, bias
+    )
+    assert q_dense[2].shape == (0,)
+    assert k_dense[4].shape == (0,)
+    assert k_dense[5].shape == (0,)
+    assert torch.isfinite(q_dense[1]).all()
+    assert torch.isfinite(k_dense[1]).all()
+    assert torch.isfinite(k_dense[3]).all()
+    assert torch.isfinite(v_dense[1]).all()
+    assert torch.isfinite(v_dense[2].float()).all()
+    assert torch.count_nonzero(q_dense[1][:, :, sequence:]) == 0
+
+    if sequence >= 64:
+        q_sparse = projection_dispatch.launch_query_projection_range(
+            qdata,
+            scale,
+            w,
+            ws,
+            norm,
+            cos,
+            sin,
+            1e-5,
+            head_dim**-0.5,
+            0,
+            head_dim=head_dim,
+            bias=bias,
+            emit_summaries=True,
+        )
+        k_sparse = torch.ops.piper_kernels.convrot_int8_sparse_piper_project_key.default(
+            qdata,
+            scale,
+            w,
+            ws,
+            norm,
+            cos,
+            sin,
+            1e-5,
+            0,
+            None,
+            bias,
+            head_dim=head_dim,
+            emit_summaries=True,
+        )
+        assert int((q_dense[0].to(torch.int16) - q_sparse[0].to(torch.int16)).abs().max()) <= 1
+        torch.testing.assert_close(q_dense[1], q_sparse[1], rtol=1e-6, atol=1e-8)
+        for idx in (0, 2):
+            assert (
+                int((k_dense[idx].to(torch.int16) - k_sparse[idx].to(torch.int16)).abs().max()) <= 1
+            )
+        for idx in (1, 3):
+            torch.testing.assert_close(k_dense[idx], k_sparse[idx], rtol=1e-6, atol=1e-8)
+
+    if sequence == 17:
+        empty_q = torch.empty((0, sequence, width), device="cuda", dtype=torch.int8)
+        empty_s = torch.empty((0, sequence), device="cuda", dtype=torch.float32)
+        k0 = torch.ops.piper_kernels.convrot_int8_sparse_piper_project_key.default(
+            empty_q,
+            empty_s,
+            w,
+            ws,
+            norm,
+            cos,
+            sin,
+            1e-5,
+            0,
+            None,
+            bias,
+            head_dim=head_dim,
+            emit_summaries=False,
+        )
+        v0 = torch.ops.piper_kernels.convrot_int8_sparse_piper_project_value.default(
+            empty_q, empty_s, w, ws, None, head_dim, bias
+        )
+        w_o = torch.randint(-128, 128, (width, heads * head_dim), device="cuda", dtype=torch.int8)
+        w_os = torch.rand((width, 1), device="cuda") * 0.01 + 0.001
+        out0 = projection_ops.projected_query_attention_output_op(
+            empty_q,
+            empty_s,
+            w,
+            ws,
+            norm,
+            cos,
+            sin,
+            1e-5,
+            head_dim**-0.5,
+            k0[0],
+            k0[1],
+            k0[2],
+            k0[3],
+            None,
+            None,
+            *v0,
+            projection_contracts.DENSE_RATIO_PROFILE,
+            0,
+            sequence,
+            0,
+            w_o,
+            w_os,
+            None,
+            64,
+            output_dtype=torch.bfloat16,
+            is_dense=True,
+        )
+        assert out0.shape == (0, sequence, width)
+        assert out0.dtype is torch.bfloat16
+        base0 = torch.empty((0, sequence, width), device="cuda", dtype=torch.bfloat16)
+        gate0 = torch.ones((1, width), device="cuda", dtype=torch.bfloat16)
+        idx0 = torch.zeros((0,), device="cuda", dtype=torch.int64)
+        projection_ops.projected_query_attention_residual_add_op(
+            base0,
+            gate0,
+            idx0,
+            False,
+            empty_q,
+            empty_s,
+            w,
+            ws,
+            norm,
+            cos,
+            sin,
+            1e-5,
+            head_dim**-0.5,
+            k0[0],
+            k0[1],
+            k0[2],
+            k0[3],
+            None,
+            None,
+            *v0,
+            projection_contracts.DENSE_RATIO_PROFILE,
+            0,
+            sequence,
+            0,
+            w_o,
+            w_os,
+            None,
+            64,
+            is_dense=True,
+        )
+        assert base0.shape == (0, sequence, width)

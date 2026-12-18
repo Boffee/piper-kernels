@@ -1233,8 +1233,8 @@ def test_gpu_convrot_int8_dense_dispatches_fused_residual_add() -> None:
 @_gpu
 @pytest.mark.gpu
 @pytest.mark.parametrize("head_dim", [64, 128])
-def test_gpu_convrot_int8_dense_k64_window_short_cross_and_empty_batch(head_dim: int) -> None:
-    """Verify unified K64 dense ConvRot fast path covers windows, S<64, cross-attn, and B=0."""
+def test_gpu_convrot_int8_dense_k64_window_short_and_cross_attention(head_dim: int) -> None:
+    """Verify unified K64 dense ConvRot fast path covers windows, S<64, and cross-attention."""
     torch.manual_seed(149 + head_dim)
     q_heads, kv_heads = 4, 2
     dim = q_heads * head_dim

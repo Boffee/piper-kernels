@@ -49,6 +49,7 @@ class ShapeResult[ShapeT, CfgT]:
     prod_ms: float | None
     evaluated: int
     rejected: Mapping[str, int] = field(default=_EMPTY_COUNTS)
+    prod_rejected: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -364,6 +365,7 @@ def report_to_dict(
                 "winner_spills": r.winner_spills,
                 "prod": None if r.prod_cfg is None else format_dataclass_literal(r.prod_cfg),
                 "prod_us": None if r.prod_ms is None else round(r.prod_ms * 1000, 3),
+                **({} if r.prod_rejected is None else {"prod_rejected": r.prod_rejected}),
                 "evaluated": r.evaluated,
                 "rejected": dict(r.rejected),
             }
