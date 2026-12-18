@@ -62,21 +62,6 @@ from piper_kernels.attention._kernels.piper._nvidia.isa import (
     sts_i32_if,
     tid_i32,
 )
-from piper_kernels.attention._kernels.piper._nvidia.tile_ops import (
-    ID_SHARED,
-    chain_pv_addr,
-    cp_async_k_tile,
-    cp_async_v_tile,
-    kv_ldm_offsets,
-    load_q_tile,
-    log2_v_scale,
-    max2,
-    pack_subtile_32tok,
-    pv_kpair_32ch,
-    pv_kpair_paired_k128,
-    qk_subtile_32tok,
-    scale_mask_subtile,
-)
 from piper_kernels.attention._kernels.piper.kernels import (
     advance_tile_max,
     advance_tile_max_safe,
@@ -92,6 +77,21 @@ from piper_kernels.attention._kernels.piper.kernels import (
 
 from ...contracts import TILE_ROWS
 from ...kernels import ATTENTION_DO_NOT_SPECIALIZE
+from ._tile_ops import (
+    ID_SHARED,
+    chain_pv_addr,
+    cp_async_k_tile,
+    cp_async_v_tile,
+    kv_ldm_offsets,
+    load_q_tile,
+    log2_v_scale,
+    max2,
+    pack_subtile_32tok,
+    pv_kpair_32ch,
+    pv_kpair_paired_k128,
+    qk_subtile_32tok,
+    scale_mask_subtile,
+)
 
 _GL_BLOCK_N = gl.constexpr(TILE_ROWS)
 _GL_KB_BYTES = gl.constexpr(TILE_ROWS * 64)

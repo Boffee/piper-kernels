@@ -25,8 +25,8 @@
         "arch": "gfx1201",
         "torch": "2.15.0+rocm10.2.0",
         "triton": "3.9.0",
-        "git": "2ecf6807",
-        "src_hash": "68b34dd16120",
+        "git": "cc79d529",
+        "src_hash": "53d81056bbb4",
         "zero_spill": true
       },
       "attention": {
@@ -35,8 +35,8 @@
         "arch": "gfx1201",
         "torch": "2.15.0+rocm10.2.0",
         "triton": "3.9.0",
-        "git": "2ecf6807",
-        "src_hash": "68b34dd16120",
+        "git": "cc79d529",
+        "src_hash": "53d81056bbb4",
         "zero_spill": true
       }
     },

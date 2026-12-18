@@ -1,4 +1,4 @@
-"""Shared AMD RDNA4 pinned-VOPD Gluon tile primitives for dense and sparse Piper Attention."""
+"""AMD RDNA4 pinned-VOPD Gluon tile primitives for Piper Attention."""
 
 # Gluon device types and layouts are not Python runtime values.
 # pyright: reportArgumentType=false, reportAssignmentType=false, reportAttributeAccessIssue=false

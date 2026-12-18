@@ -1,7 +1,7 @@
-"""Shared NVIDIA SM80+ direct-MMA Gluon tile primitives for dense and sparse Piper Attention.
+"""NVIDIA SM80+ direct-MMA Gluon tile primitives for Piper Attention.
 
 Bank-conflict-free SMEM layouts: 64B swizzle for V and D=64 K; 128B swizzle for
-D=128/256 K; 512 B per-stage metadata holding per-token ``key_scale`` and
+D=128/256 K; per-stage metadata holding per-token ``key_scale`` and
 ``multiplier`` loaded asynchronously via ``cp.async.cg``.
 """
 
@@ -15,12 +15,7 @@ from __future__ import annotations
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
-from piper_kernels.attention._kernels.piper.kernels import (
-    conservative_value_log_scale_bound,
-    max_propagate_nan,
-)
-
-from .isa import (
+from piper_kernels.attention._kernels.piper._nvidia.isa import (
     acc4_update_inplace,
     acc4_update_skipmul,
     cp_async_cg_16,
@@ -36,11 +31,14 @@ from .isa import (
     swizzle_p_u8x4_linear,
     warp_sync,
 )
+from piper_kernels.attention._kernels.piper.kernels import (
+    conservative_value_log_scale_bound,
+    max_propagate_nan,
+)
 
 # Per-stage metadata SMEM offsets (bytes) within a 512-byte metadata slot.
 META_KS_OFF = gl.constexpr(0)
 META_MULT_OFF = gl.constexpr(256)
-META_STAGE_BYTES = gl.constexpr(512)
 ID_SHARED = gl.constexpr(gl.SwizzledSharedLayout(1, 1, 1, [0]))
 
 _GL_MIN_MULT = gl.constexpr(255.0 * 1e-7)
@@ -124,72 +122,6 @@ def cp_async_v_tile(
             v_slot_addr + d * 64 + (c ^ ((d >> 1) & 3)) * 16,
             v_tile_ptr + (idx * 16).to(gl.int64),
         )
-
-
-@gluon.jit
-def cp_async_kv_tile(
-    key_ptr,
-    value_ptr,
-    key_scale_ptr,
-    multiplier_ptr,
-    kv_batch_head,
-    key_storage,
-    k_slot_addr,
-    v_slot_addr,
-    meta_slot_addr,
-    tile,
-    tid,
-    zero_mask,
-    threads: gl.constexpr,
-    head_dim: gl.constexpr,
-):
-    """Issue 16B ``cp.async.cg`` for K, tile-packed V, and per-token K/V scale metadata."""
-    # Anchor tid to tile so LLVM LICM cannot hoist swizzled copy offsets across QK/Softmax/PV.
-    tid_c = tid ^ (tile & zero_mask)
-    kv_tok_base = kv_batch_head * key_storage.to(gl.int64)
-    tile64 = tile.to(gl.int64)
-    k_tile_ptr = key_ptr + (kv_tok_base + tile64 * 64) * head_dim
-    v_tile_ptr = value_ptr + (kv_tok_base + tile64 * 64) * head_dim
-
-    # K copy: 64B swizzle for D=64, 128B swizzle for D=128 and each half of D=256.
-    if head_dim == 64:
-        for s in range(256 // threads):
-            idx = s * threads + tid_c
-            row = idx >> 2
-            c = idx & 3
-            cp_async_cg_16(
-                k_slot_addr + row * 64 + (c ^ ((row >> 1) & 3)) * 16,
-                k_tile_ptr + (idx * 16).to(gl.int64),
-            )
-    else:
-        for s in range(512 // threads):
-            idx = s * threads + tid_c
-            row = idx >> 3
-            c = idx & 7
-            sw_off = row * 128 + (c ^ (row & 7)) * 16
-            g_off = (row * head_dim + c * 16).to(gl.int64)
-            cp_async_cg_16(k_slot_addr + sw_off, k_tile_ptr + g_off)
-            if head_dim == 256:
-                cp_async_cg_16(k_slot_addr + 8192 + sw_off, k_tile_ptr + g_off + 128)
-
-    # V copy: 5-D tile-packed [D, 64] -> 64B swizzle for all head dimensions.
-    for s in range((head_dim * 4) // threads):
-        idx = s * threads + tid_c
-        d = idx >> 2
-        c = idx & 3
-        cp_async_cg_16(
-            v_slot_addr + d * 64 + (c ^ ((d >> 1) & 3)) * 16,
-            v_tile_ptr + (idx * 16).to(gl.int64),
-        )
-
-    # Async copy 64 FP32 key_scales (lanes 0..15) and 64 FP32 multipliers (lanes 16..31).
-    lane32 = tid_c & 31
-    is_mult = lane32 >= 16
-    vec_idx = lane32 & 15
-    tok_base = kv_tok_base + tile64 * 64 + (vec_idx * 4).to(gl.int64)
-    g_meta = gl.where(is_mult, multiplier_ptr + tok_base, key_scale_ptr + tok_base)
-    s_meta = meta_slot_addr + gl.where(is_mult, META_MULT_OFF, META_KS_OFF) + vec_idx * 16
-    cp_async_cg_16_if(s_meta, g_meta, tid_c < 32)
 
 
 @gluon.jit
@@ -663,10 +595,8 @@ __all__ = [
     "ID_SHARED",
     "META_KS_OFF",
     "META_MULT_OFF",
-    "META_STAGE_BYTES",
     "chain_pv_addr",
     "cp_async_k_tile",
-    "cp_async_kv_tile",
     "cp_async_v_tile",
     "kv_ldm_offsets",
     "load_q_tile",

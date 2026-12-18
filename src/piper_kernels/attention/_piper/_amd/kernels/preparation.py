@@ -1,4 +1,4 @@
-"""Pure AMD RDNA4 Gluon key/value operand-preparation kernels for Sparse Piper."""
+"""Pure AMD RDNA4 Gluon query/key/value operand-preparation kernels for Piper Attention."""
 
 # Gluon device parameters and layouts are not Python runtime values.
 # pyright: reportArgumentType=false, reportAssignmentType=false, reportCallIssue=false
@@ -10,8 +10,9 @@ from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
 from piper_kernels._triton.primitives import round_to_int8
-from piper_kernels.attention._kernels.piper._amd import quantization as amd_quantization
 from piper_kernels.attention._kernels.piper.kernels import piper_int8_scale
+
+from . import _quantization as amd_quantization
 
 
 @gluon.jit
@@ -229,6 +230,129 @@ def _quantize_store_value_half(
         aligned_16b,
         half_idx,
     )
+
+
+@gluon.jit(do_not_specialize=amd_quantization.PREP_COMMON_DO_NOT_SPECIALIZE)
+def piper_prepare_query_amd_kernel(
+    query_ptr,
+    query_int8_ptr,
+    query_scale_ptr,
+    query_summary_ptr,
+    block_lengths_ptr,
+    logical_sequence_length,
+    storage_tiles,
+    stride_b,
+    stride_h,
+    stride_n,
+    heads,
+    heads_inner,
+    softmax_scale,
+    head_dim: gl.constexpr,
+    emit_summaries: gl.constexpr,
+    mask_block_lengths: gl.constexpr,
+    mask_rows: gl.constexpr,
+    mask_heads: gl.constexpr,
+    aligned_16b: gl.constexpr,
+):
+    """Per-token quantize queries with signed Hadamard rotation and optional min+max summaries."""
+    batch_index, tile_index, head_base, batch_head_index = amd_quantization.resolve_vec_tile_ids(
+        heads, heads_inner, head_dim
+    )
+    storage_tiles_64 = storage_tiles.to(gl.int64)
+    tile_index_64 = tile_index.to(gl.int64)
+    scale_factor = softmax_scale * amd_quantization.GL_LOG2_E
+    sequence_first_row = tile_index_64 * amd_quantization.GL_TILE_ROWS
+    storage_rows = storage_tiles_64 * amd_quantization.GL_TILE_ROWS
+    n_halves: gl.constexpr = 2 if head_dim == 256 else 1
+
+    col_max_acc = None
+    col_min_acc = None
+    for half_idx in gl.static_range(n_halves):
+        row_start = sequence_first_row + half_idx * 32
+        values, row_valid = amd_quantization.load_tile_vec(
+            query_ptr,
+            batch_index,
+            head_base,
+            tile_index,
+            stride_b,
+            stride_h,
+            stride_n,
+            block_lengths_ptr,
+            logical_sequence_length,
+            heads,
+            head_dim,
+            mask_block_lengths,
+            mask_rows,
+            mask_heads,
+            aligned_16b,
+            half_idx,
+        )
+
+        if emit_summaries:
+            cmax, cmin = amd_quantization.reduce_column_minmax_vec(
+                values,
+                row_valid,
+                mask_rows=mask_rows,
+                broadcast_to_tile=False,
+                head_dim=head_dim,
+            )
+            if half_idx == 0:
+                col_max_acc = cmax
+                col_min_acc = cmin
+            else:
+                col_max_acc = gl.maximum(col_max_acc, cmax)
+                col_min_acc = gl.minimum(col_min_acc, cmin)
+
+        rotated = amd_quantization.apply_signed_hadamard_vec(values, head_dim)
+        query_codes, raw_scale = amd_quantization.quantize_per_token_int8_vec(rotated, head_dim)
+        if mask_rows:
+            if head_dim == 64:
+                valid_scale = gl.convert_layout(row_valid, gl.SliceLayout(1, raw_scale.type.layout))
+                stored_scale = gl.where(valid_scale[:, None], raw_scale * scale_factor, 0.0)
+            else:
+                valid_scale = gl.convert_layout(row_valid, raw_scale.type.layout)
+                stored_scale = gl.where(valid_scale, raw_scale * scale_factor, 0.0)
+        else:
+            stored_scale = raw_scale * scale_factor
+        amd_quantization.store_per_token_scales_vec(
+            query_scale_ptr,
+            stored_scale,
+            batch_index.to(gl.int64) * heads.to(gl.int64) * storage_rows,
+            row_start,
+            storage_rows,
+            head_base,
+            heads,
+            storage_rows,
+            head_dim,
+            False,
+            mask_heads,
+        )
+
+        amd_quantization.store_head_major_vec(
+            query_int8_ptr,
+            query_codes,
+            batch_head_index,
+            tile_index,
+            storage_tiles,
+            head_base,
+            heads,
+            head_dim=head_dim,
+            mask_heads=mask_heads,
+            half_idx=half_idx,
+        )
+
+    if emit_summaries:
+        amd_quantization.store_summary_vec(
+            query_summary_ptr,
+            col_max_acc + col_min_acc,
+            batch_head_index,
+            tile_index,
+            storage_tiles,
+            head_base,
+            heads,
+            head_dim=head_dim,
+            mask_heads=mask_heads,
+        )
 
 
 @gluon.jit(do_not_specialize=(*amd_quantization.PREP_COMMON_DO_NOT_SPECIALIZE, "sparse_key_blocks"))
