@@ -308,18 +308,15 @@ def _paired_tile_step(
 
     kb0, kb1 = lds_load_2f32(kb_row_addr + loc0 * 4)
     if safe_softmax:
-        pair_max, pair_bias, has_b0, has_b1 = pair_tile_max_safe(bm0, kb0, bm1, kb1, has_second)
+        pair_max, pair_bias, kb0_rel, kb1_rel, has_b0, has_b1 = pair_tile_max_safe(
+            bm0, kb0, bm1, kb1, has_second
+        )
         next_max, next_bias, old_weight, current_weight, has_p, safe_pm = advance_tile_max_safe(
             running_max, running_bias, pair_max, pair_bias
         )
-        safe_pb = gl.where(has_p, pair_bias, 0.0)
         base_sh = GL_LOG2_255 - safe_pm
-        sh0 = gl.where(
-            has_b0, base_sh + gl.where(kb0 == safe_pb, 0.0, kb0 - safe_pb), -float("inf")
-        )
-        sh1 = gl.where(
-            has_b1, base_sh + gl.where(kb1 == safe_pb, 0.0, kb1 - safe_pb), -float("inf")
-        )
+        sh0 = gl.where(has_b0, base_sh + kb0_rel, -float("inf"))
+        sh1 = gl.where(has_b1, base_sh + kb1_rel, -float("inf"))
         pf_rec = gl.where(has_p, pair_max + pair_bias, -float("inf"))
     else:
         pair_max, pair_bias, kb0_rel, kb1_rel = pair_tile_max(bm0, kb0, bm1, kb1, has_second)
@@ -1082,6 +1079,7 @@ def sparse_piper_attention_amd_kernel(
     )
     gl.static_assert((window_mode == "none") or skip_dense_routing)
     gl.static_assert((window_mode == "none") or (not mask_block_lengths))
+    gl.static_assert((window_mode == "none") or (not mask_ragged_tail))
     is_causal_mode: gl.constexpr = window_mode == "causal"
     is_windowed_mode: gl.constexpr = window_mode == "windowed"
     is_window_active: gl.constexpr = is_causal_mode or is_windowed_mode
@@ -1102,11 +1100,7 @@ def sparse_piper_attention_amd_kernel(
         else ("dynamic" if (mask_ragged_tail or is_window_active) else "none")
     )
     safe_softmax: gl.constexpr = (
-        mask_block_lengths
-        or per_query_routes
-        or store_lse
-        or is_windowed_mode
-        or (mask_ragged_tail and not is_causal_mode)
+        mask_block_lengths or per_query_routes or store_lse or is_windowed_mode or mask_ragged_tail
     )
     safe_empty: gl.constexpr = per_query_routes or store_lse or is_windowed_mode
     offset_type: gl.constexpr = gl.int64 if wide_context_offsets else gl.int32
@@ -1277,7 +1271,7 @@ def sparse_piper_attention_amd_kernel(
 
         tail_hi = (
             (logical_sequence_length - (sequence_tiles - 1) * _GL_BLOCK_N - 1) - half * 8
-            if (mask_ragged_tail and not is_window_active)
+            if mask_ragged_tail
             else gl.zeros([128], gl.int32, layout)
         )
 

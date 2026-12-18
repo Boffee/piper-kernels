@@ -219,18 +219,24 @@ def test_sparse_amd_per_query_routes_and_sinks_compile_zero_spills(
         "wide_offsets",
     ),
     [
-        pytest.param("gfx1201", 64, "causal", True, False, False, False, id="1201-d64-causal"),
-        pytest.param("gfx1201", 64, "windowed", True, True, True, False, id="1201-d64-win-lse-s"),
-        pytest.param("gfx1201", 128, "causal", True, False, False, False, id="1201-d128-causal"),
-        pytest.param("gfx1201", 128, "windowed", True, True, True, False, id="1201-d128-win-lse-s"),
-        pytest.param("gfx1201", 256, "none", True, True, True, False, id="1201-d256-none-lse-s"),
-        pytest.param("gfx1201", 256, "causal", True, False, False, False, id="1201-d256-causal"),
+        pytest.param("gfx1201", 64, "causal", False, False, False, False, id="1201-d64-causal"),
+        pytest.param("gfx1201", 64, "windowed", False, True, True, False, id="1201-d64-win-lse-s"),
+        pytest.param("gfx1201", 128, "causal", False, False, False, False, id="1201-d128-causal"),
         pytest.param(
-            "gfx1201", 256, "causal", True, True, True, False, id="1201-d256-causal-lse-s"
+            "gfx1201", 128, "windowed", False, True, True, False, id="1201-d128-win-lse-s"
         ),
-        pytest.param("gfx1201", 256, "windowed", True, True, True, False, id="1201-d256-win-lse-s"),
-        pytest.param("gfx1201", 256, "windowed", True, True, True, True, id="1201-d256-win-wide"),
-        pytest.param("gfx1200", 256, "windowed", True, True, True, False, id="1200-d256-win-lse-s"),
+        pytest.param("gfx1201", 256, "none", True, True, True, False, id="1201-d256-none-lse-s"),
+        pytest.param("gfx1201", 256, "causal", False, False, False, False, id="1201-d256-causal"),
+        pytest.param(
+            "gfx1201", 256, "causal", False, True, True, False, id="1201-d256-causal-lse-s"
+        ),
+        pytest.param(
+            "gfx1201", 256, "windowed", False, True, True, False, id="1201-d256-win-lse-s"
+        ),
+        pytest.param("gfx1201", 256, "windowed", False, True, True, True, id="1201-d256-win-wide"),
+        pytest.param(
+            "gfx1200", 256, "windowed", False, True, True, False, id="1200-d256-win-lse-s"
+        ),
     ],
 )
 def test_dense_mode_windows_lse_sinks_compile_zero_spills(

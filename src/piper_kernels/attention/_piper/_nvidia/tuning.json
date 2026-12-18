@@ -32,8 +32,8 @@
         "arch": "sm120",
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
-        "git": "b8ce98a8",
-        "src_hash": "b13c82284632",
+        "git": "98729cf9",
+        "src_hash": "96417f30a8a4",
         "zero_spill": true
       },
       "attention": {
@@ -42,8 +42,8 @@
         "arch": "sm120",
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
-        "git": "75adf80e",
-        "src_hash": "4be88d64d3f2",
+        "git": "98729cf9",
+        "src_hash": "96417f30a8a4",
         "zero_spill": true
       },
       "prep": {
@@ -52,8 +52,8 @@
         "arch": "sm120",
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
-        "git": "b8ce98a8",
-        "src_hash": "b13c82284632",
+        "git": "98729cf9",
+        "src_hash": "96417f30a8a4",
         "zero_spill": true
       }
     },
@@ -66,7 +66,7 @@
     },
     "attention": {
       "rules": [
-        {"d": 64, "cfg": {}},
+        {"d": 64, "cfg": {"paired_k128": true}},
         {"d": 128, "cfg": {"paired_k128": true, "max_registers": 248}},
         {"d": 256, "cfg": {}}
       ]

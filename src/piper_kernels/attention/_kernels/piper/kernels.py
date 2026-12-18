@@ -132,19 +132,21 @@ def pair_tile_max(bm0, kb0, bm1, kb1, has_second):
 
 @gluon.jit
 def pair_tile_max_safe(bm0, kb0, bm1, kb1, has_second):
-    """Select winning ``(max, bias)`` of a K128 tile pair with NaN and ``-inf`` guards."""
-    has_b0 = bm0 != -float("inf")
-    has_b1 = has_second & (bm1 != -float("inf"))
-    nan0 = has_b0 & ((bm0 + kb0) != (bm0 + kb0))
-    nan1 = has_b1 & ((bm1 + kb1) != (bm1 + kb1))
-    m0 = gl.where(nan0, float("nan"), bm0)
-    m1 = gl.where(has_second, gl.where(nan1, float("nan"), bm1), -float("inf"))
+    """Select K128 pair ``(max, bias)`` and relative biases with NaN/``-inf`` guards."""
+    nan0 = (bm0 != -float("inf")) & ((bm0 + kb0) != (bm0 + kb0))
+    nan1 = has_second & (bm1 != -float("inf")) & ((bm1 + kb1) != (bm1 + kb1))
+    has_b0 = ((bm0 != -float("inf")) & (kb0 != -float("inf"))) | nan0
+    has_b1 = has_second & (((bm1 != -float("inf")) & (kb1 != -float("inf"))) | nan1)
+    m0 = gl.where(nan0, float("nan"), gl.where(has_b0, bm0, -float("inf")))
+    m1 = gl.where(nan1, float("nan"), gl.where(has_b1, bm1, -float("inf")))
     kb_diff = gl.where(kb1 == kb0, 0.0, kb1 - kb0)
     delta = (m1 - m0) + kb_diff
     t1_wins = has_b1 & ((~has_b0) | (delta > 0.0) | nan1) & (~nan0)
     pair_max = gl.where(t1_wins, m1, m0)
-    pair_bias = gl.where(t1_wins, kb1, kb0)
-    return pair_max, pair_bias, has_b0, has_b1
+    pair_bias = gl.where(has_b0 | has_b1, gl.where(t1_wins, kb1, kb0), 0.0)
+    kb0_rel = gl.where(kb0 == pair_bias, 0.0, kb0 - pair_bias)
+    kb1_rel = gl.where(kb1 == pair_bias, 0.0, kb1 - pair_bias)
+    return pair_max, pair_bias, kb0_rel, kb1_rel, has_b0, has_b1
 
 
 @gluon.jit

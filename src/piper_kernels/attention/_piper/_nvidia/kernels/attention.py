@@ -674,10 +674,10 @@ def _paired_softmax_pack(
         bm1_t0 = quad_max_propagate_nan_f32(m1_t0)
         bm0_t1 = gl.where(has_second, quad_max_propagate_nan_f32(m0_t1), -float("inf"))
         bm1_t1 = gl.where(has_second, quad_max_propagate_nan_f32(m1_t1), -float("inf"))
-        pm0, pb0, has_b0_t0, has_b0_t1 = pair_tile_max_safe(
+        pm0, pb0, kb0_t0_rel, kb0_t1_rel, has_b0_t0, has_b0_t1 = pair_tile_max_safe(
             bm0_t0, kb0_t0, bm0_t1, kb0_t1, has_second
         )
-        pm1, pb1, has_b1_t0, has_b1_t1 = pair_tile_max_safe(
+        pm1, pb1, kb1_t0_rel, kb1_t1_rel, has_b1_t0, has_b1_t1 = pair_tile_max_safe(
             bm1_t0, kb1_t0, bm1_t1, kb1_t1, has_second
         )
         run_max0, run_bias0, ow0, cw0, has_p0, safe_pm0 = advance_tile_max_safe(
@@ -686,28 +686,10 @@ def _paired_softmax_pack(
         run_max1, run_bias1, ow1, cw1, has_p1, safe_pm1 = advance_tile_max_safe(
             run_max1, run_bias1, pm1, pb1
         )
-        safe_pb0 = gl.where(has_p0, pb0, 0.0)
-        safe_pb1 = gl.where(has_p1, pb1, 0.0)
-        neg_m0_t0 = gl.where(
-            has_b0_t0,
-            gl.where(kb0_t0 == safe_pb0, 0.0, kb0_t0 - safe_pb0) - safe_pm0,
-            -float("inf"),
-        )
-        neg_m1_t0 = gl.where(
-            has_b1_t0,
-            gl.where(kb1_t0 == safe_pb1, 0.0, kb1_t0 - safe_pb1) - safe_pm1,
-            -float("inf"),
-        )
-        neg_m0_t1 = gl.where(
-            has_b0_t1,
-            gl.where(kb0_t1 == safe_pb0, 0.0, kb0_t1 - safe_pb0) - safe_pm0,
-            -float("inf"),
-        )
-        neg_m1_t1 = gl.where(
-            has_b1_t1,
-            gl.where(kb1_t1 == safe_pb1, 0.0, kb1_t1 - safe_pb1) - safe_pm1,
-            -float("inf"),
-        )
+        neg_m0_t0 = gl.where(has_b0_t0, kb0_t0_rel - safe_pm0, -float("inf"))
+        neg_m1_t0 = gl.where(has_b1_t0, kb1_t0_rel - safe_pm1, -float("inf"))
+        neg_m0_t1 = gl.where(has_b0_t1, kb0_t1_rel - safe_pm0, -float("inf"))
+        neg_m1_t1 = gl.where(has_b1_t1, kb1_t1_rel - safe_pm1, -float("inf"))
         pf0_rec = gl.where(has_p0, pm0 + pb0, -float("inf"))
         pf1_rec = gl.where(has_p1, pm1 + pb1, -float("inf"))
     else:
@@ -1609,6 +1591,7 @@ def sparse_piper_attention_nvidia_kernel(
     )
     gl.static_assert((window_mode == "none") or skip_dense_routing)
     gl.static_assert((window_mode == "none") or (not mask_block_lengths))
+    gl.static_assert((window_mode == "none") or (not mask_ragged_tail))
     is_causal_mode: gl.constexpr = window_mode == "causal"
     is_windowed_mode: gl.constexpr = window_mode == "windowed"
     is_window_active: gl.constexpr = is_causal_mode or is_windowed_mode
@@ -1629,10 +1612,7 @@ def sparse_piper_attention_nvidia_kernel(
         else ("dynamic" if (mask_ragged_tail or is_window_active) else "none")
     )
     safe_softmax: gl.constexpr = (
-        mask_block_lengths
-        or per_query_routes
-        or is_windowed_mode
-        or (mask_ragged_tail and not is_causal_mode)
+        mask_block_lengths or per_query_routes or is_windowed_mode or mask_ragged_tail
     )
     safe_empty: gl.constexpr = per_query_routes or store_lse or is_windowed_mode
     two_term_vmean: gl.constexpr = output_ptr.dtype.element_ty != gl.bfloat16
@@ -1773,7 +1753,7 @@ def sparse_piper_attention_nvidia_kernel(
         tail_hi = (
             (zero_i32 + (logical_sequence_length - (sequence_tiles - 1) * _GL_BLOCK_N - 1))
             - lane_tok
-            if (mask_ragged_tail and not is_window_active)
+            if mask_ragged_tail
             else zero_i32
         )
         cfg = _StepCfg(
