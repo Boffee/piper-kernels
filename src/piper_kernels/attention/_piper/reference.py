@@ -71,6 +71,76 @@ def _advance_winner_frame(
     return next_max, next_bias, old_weight, current_weight, has_block, safe_block_max
 
 
+def _accumulate_k64_tile(
+    scores: torch.Tensor,
+    block_bias: torch.Tensor,
+    block_value_int8: torch.Tensor,
+    block_value_scale: torch.Tensor,
+    tile_value_mean: torch.Tensor,
+    numerator: torch.Tensor,
+    denominator: torch.Tensor,
+    running_max: torch.Tensor,
+    running_bias: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Fold one quantized K64/V64 tile into winner-frame FP32 online softmax state."""
+    shifted_scores = torch.where(
+        scores != -float("inf"),
+        scores + torch.log(block_value_scale[..., None, :]),
+        -float("inf"),
+    )
+    block_max = shifted_scores.amax(dim=-1)
+    tile_bias = torch.where(block_max != -float("inf"), block_bias, 0.0)
+    next_max, next_bias, old_weight, current_weight, has_block, safe_block_max = (
+        _advance_winner_frame(running_max, running_bias, scores, block_max, tile_bias)
+    )
+    probabilities = torch.where(
+        has_block[..., None],
+        torch.exp(scores - safe_block_max[..., None]),
+        0.0,
+    )
+    row_sum = probabilities.sum(dim=-1) * current_weight
+    numerator = numerator * old_weight[..., None]
+    denominator = denominator * old_weight + row_sum
+    probability_codes = (
+        (probabilities * block_value_scale[..., None, :] * _P_UINT8_RANGE)
+        .round()
+        .clamp(0, _P_UINT8_RANGE)
+    )
+    partial = torch.matmul(probability_codes, block_value_int8.float())
+    numerator = (
+        numerator
+        + partial * current_weight[..., None]
+        + torch.where(
+            (row_sum > 0.0)[..., None],
+            (row_sum * _P_UINT8_RANGE)[..., None] * tile_value_mean,
+            0.0,
+        )
+    )
+    return numerator, denominator, next_max, next_bias
+
+
+def _finalize_k64_output(
+    numerator: torch.Tensor,
+    denominator: torch.Tensor,
+    running_max: torch.Tensor,
+    running_bias: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Normalize winner-frame online-softmax accumulators into FP32 ``(output, lse)``."""
+    has_any = running_max != -float("inf")
+    safe_denom = torch.where(has_any & (denominator != 0.0), denominator, 1.0)
+    output_f32 = torch.where(
+        has_any[..., None],
+        numerator / (safe_denom[..., None] * _P_UINT8_RANGE),
+        0.0,
+    )
+    lse = torch.where(
+        has_any,
+        (running_max + running_bias) + torch.log(safe_denom),
+        -float("inf"),
+    )
+    return output_f32, lse
+
+
 def _resolve_valid_tile_rows(
     sequence_length: int,
     tile_count: int,
@@ -249,56 +319,21 @@ def reference_piper_attention(  # noqa: PLR0915
                 valid &= (key_positions[None, :] - query_positions[:, None]) <= eff_right
             scores = scores.masked_fill(~valid[None, None, :, :], -float("inf"))
 
-        block_value_scale = value_scale[:, :, start:stop]
-        shifted_scores = torch.where(
-            scores != -float("inf"),
-            scores + torch.log(block_value_scale[:, :, None, :]),
-            -float("inf"),
-        )
-        block_max = shifted_scores.amax(dim=-1)
-        tile_bias = torch.where(block_max != -float("inf"), k_bias[:, :, :, tile_idx], 0.0)
-        next_max, next_bias, old_weight, current_weight, has_block, safe_block_max = (
-            _advance_winner_frame(running_max, running_bias, scores, block_max, tile_bias)
-        )
-        probabilities = torch.where(
-            has_block[..., None],
-            torch.exp(scores - safe_block_max[..., None]),
-            0.0,
+        numerator, denominator, running_max, running_bias = _accumulate_k64_tile(
+            scores,
+            k_bias[:, :, :, tile_idx],
+            value_int8[:, :, start:stop],
+            value_scale[:, :, start:stop],
+            value_mean[:, :, tile_idx : tile_idx + 1].float(),
+            numerator,
+            denominator,
+            running_max,
+            running_bias,
         )
 
-        row_sum = probabilities.sum(dim=-1) * current_weight
-        numerator *= old_weight[..., None]
-        denominator = denominator * old_weight + row_sum
-        probability_codes = (
-            (probabilities * block_value_scale[:, :, None, :] * _P_UINT8_RANGE)
-            .round()
-            .clamp(0, _P_UINT8_RANGE)
-        )
-        partial = torch.matmul(
-            probability_codes,
-            value_int8[:, :, start:stop].float(),
-        )
-        tile_v_mean = value_mean[:, :, tile_idx : tile_idx + 1].float()
-        numerator += partial * current_weight[..., None] + torch.where(
-            (row_sum > 0.0)[..., None],
-            (row_sum * _P_UINT8_RANGE)[..., None] * tile_v_mean,
-            0.0,
-        )
-        running_max = next_max
-        running_bias = next_bias
-
-    has_any = running_max != -float("inf")
-    safe_denom = torch.where(has_any & (denominator != 0.0), denominator, 1.0)
-    output_f32 = torch.where(
-        has_any[..., None],
-        numerator / (safe_denom[..., None] * _P_UINT8_RANGE),
-        0.0,
-    ).reshape(query_bhsd.shape)
-    lse = torch.where(
-        has_any,
-        (running_max + running_bias) + torch.log(safe_denom),
-        -float("inf"),
-    ).reshape(query_bhsd.shape[:3])
+    output_f32, lse = _finalize_k64_output(numerator, denominator, running_max, running_bias)
+    output_f32 = output_f32.reshape(query_bhsd.shape)
+    lse = lse.reshape(query_bhsd.shape[:3])
     if sinks is not None:
         output_f32, lse = fold_attention_sink(output_f32, lse, sinks.view(1, -1, 1))
     output = output_f32.to(output_dtype).transpose(1, 2).contiguous()
@@ -600,6 +635,7 @@ def reference_sparse_piper_attention(  # noqa: PLR0913, PLR0915
                     dtype=torch.float32,
                 )
                 running_max = torch.full_like(denominator, -float("inf"))
+                running_bias = torch.zeros_like(denominator)
 
                 for tile_ordinal, tile_start in enumerate(
                     range(0, key_indices.numel(), _BLOCK_ROWS)
@@ -622,59 +658,28 @@ def reference_sparse_piper_attention(  # noqa: PLR0913, PLR0915
                         * block_query_scale[:, None]
                         * selected_key_scale[None, tile_start:tile_stop]
                         * resolved_scale
-                        + k_bias[:, None]
                     )
                     if valid_keys is not None:
                         scores = scores.masked_fill(
                             ~valid_keys[tile_start:tile_stop][None, :],
                             -float("inf"),
                         )
-                    tile_v_scale = selected_value_scale[tile_start:tile_stop]
-                    shifted_scores = torch.where(
-                        scores != -float("inf"),
-                        scores + torch.log(tile_v_scale[None, :]),
-                        -float("inf"),
-                    )
-                    block_max = shifted_scores.amax(dim=-1)
-                    has_block = block_max != -float("inf")
-                    next_max = torch.maximum(running_max, block_max)
-                    old_weight = torch.where(
-                        running_max != -float("inf"),
-                        torch.exp(running_max - next_max),
-                        0.0,
-                    )
-                    current_weight = torch.where(
-                        has_block,
-                        torch.exp(block_max - next_max),
-                        0.0,
-                    )
-                    safe_block_max = torch.where(has_block, block_max, 0.0)
-                    probabilities = torch.where(
-                        has_block[:, None],
-                        torch.exp(scores - safe_block_max[:, None]),
-                        0.0,
+                    numerator, denominator, running_max, running_bias = _accumulate_k64_tile(
+                        scores,
+                        k_bias,
+                        selected_value[tile_start:tile_stop],
+                        selected_value_scale[tile_start:tile_stop],
+                        selected_value_mean[tile_ordinal].float()[None, :],
+                        numerator,
+                        denominator,
+                        running_max,
+                        running_bias,
                     )
 
-                    tile_mass = probabilities.sum(dim=-1)
-                    numerator *= old_weight[:, None]
-                    denominator = denominator * old_weight + tile_mass * current_weight
-                    probability_codes = (
-                        (probabilities * tile_v_scale[None, :] * _P_UINT8_RANGE)
-                        .round()
-                        .clamp(0, _P_UINT8_RANGE)
-                    )
-                    partial = probability_codes @ selected_value[tile_start:tile_stop].float()
-                    numerator += (
-                        partial * current_weight[:, None]
-                        + (tile_mass * current_weight * _P_UINT8_RANGE)[:, None]
-                        * selected_value_mean[tile_ordinal].float()[None, :]
-                    )
-                    running_max = next_max
-
-                safe_denom = denominator.clamp_min(1e-30)
-                block_output = numerator / (safe_denom[:, None] * _P_UINT8_RANGE)
+                block_output, lse_kv = _finalize_k64_output(
+                    numerator, denominator, running_max, running_bias
+                )
                 if sinks is not None:
-                    lse_kv = running_max + torch.log(safe_denom)
                     block_output, _ = fold_attention_sink(block_output, lse_kv, sinks[head])
                 output_head_major[batch_index, head, query_start:query_stop] = block_output.to(
                     query.dtype

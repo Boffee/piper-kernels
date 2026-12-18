@@ -10,7 +10,7 @@ from _accelerators import exact_sm120_available
 from lib.sparse_piper import reference_prepared_query
 
 from piper_kernels.attention import SparsePiperConfig, sparse_piper_attention
-from piper_kernels.attention._kernels.sparse_piper import kernels as primitives
+from piper_kernels.attention._kernels.piper import storage as primitives
 from piper_kernels.attention._piper import contracts, dispatch
 
 requires_sm120 = pytest.mark.skipif(

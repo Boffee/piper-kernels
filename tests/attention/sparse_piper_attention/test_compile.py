@@ -19,7 +19,7 @@ from triton.experimental.gluon._runtime import GluonASTSource
 
 from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.attention._kernels.sparse_piper.kernels import tile_offset
+from piper_kernels.attention._kernels.piper.kernels import tile_offset
 from piper_kernels.attention._piper._amd import backend as amd_backend
 from piper_kernels.attention._piper._nvidia import backend as nv_backend
 from piper_kernels.attention._piper.contracts import MinmaxScoreInputs

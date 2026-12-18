@@ -67,10 +67,7 @@ type QueryChunkProjector = Callable[[int, int], QueryOutput]
 class PreparedSparseAttentionContext:
     """Global launch state for query chunks that have not been projected yet."""
 
-    quantized_context: (
-        attention_backend.PreparedQuantizedSparsePiperContext
-        | attention_backend.PreparedQuantizedDensePiperContext
-    )
+    quantized_context: attention_backend.PreparedQuantizedSparsePiperContext
     sequence_length: int
     coarse_gate: torch.Tensor | None
     sinks: torch.Tensor | None = None
@@ -495,30 +492,13 @@ def launch_projected_query_chunk(
 ) -> None:
     """Project, optionally route, and launch K64 attention for one sequence window."""
     query, query_scale, query_summary = project_query_chunk(global_start, rows)
-    if isinstance(
-        prepared.quantized_context,
-        attention_backend.PreparedQuantizedDensePiperContext,
-    ):
-        local_attention = attention_backend.prepare_quantized_dense_piper_query(
-            prepared.quantized_context,
-            query,
-            query_scale,
-            global_block_offset=global_start // TILE_ROWS,
-            logical_sequence_length=rows,
-        )
-        attention_backend.launch_quantized_sparse_piper_attention(
-            local_attention,
-            attention_chunk.transpose(1, 2),
-            sinks=prepared.sinks,
-            dense=prepared.dense_launch,
-        )
-        return
     local_attention, coarse_output = attention_backend.prepare_quantized_sparse_piper_query(
         prepared.quantized_context,
         query,
         query_scale,
         query_summary,
         global_block_offset=global_start // TILE_ROWS,
+        logical_sequence_length=rows,
     )
     attention_backend.launch_quantized_sparse_piper_attention(
         local_attention,
@@ -526,6 +506,7 @@ def launch_projected_query_chunk(
         coarse_output=coarse_output,
         coarse_gate=coarse_gate,
         sinks=prepared.sinks,
+        dense=prepared.dense_launch,
     )
 
 
@@ -544,13 +525,7 @@ def run_chunked_projected_query_attention_output(
 ) -> torch.Tensor:
     """Project, optionally route, attend, and consume one bounded Q window at a time."""
     validate_output_dtype(output_dtype)
-    has_coarse_residual = (
-        isinstance(
-            prepared.quantized_context,
-            attention_backend.PreparedQuantizedSparsePiperContext,
-        )
-        and prepared.quantized_context.pooled_value is not None
-    )
+    has_coarse_residual = prepared.quantized_context.pooled_value is not None
     coarse_gate = prepared.coarse_gate
     if has_coarse_residual and (coarse_gate is None) == (project_coarse_gate_chunk is None):
         raise ValueError("coarse attention requires exactly one coarse gate source")

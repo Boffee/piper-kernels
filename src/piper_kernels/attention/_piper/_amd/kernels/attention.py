@@ -66,8 +66,6 @@ from piper_kernels.attention._kernels.piper.kernels import (
     compute_row_window_bounds,
     pair_tile_max,
     pair_tile_max_safe,
-)
-from piper_kernels.attention._kernels.sparse_piper.kernels import (
     resolve_cta_routes,
     schedule_program_coords,
     tile_offset,

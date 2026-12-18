@@ -1,48 +1,23 @@
-"""Shared Triton operand-preparation and Gluon traversal primitives for Sparse Piper."""
+"""Shared Triton quantized Q/K/V tile-storage helpers for Unified K64 Piper Attention."""
 
-# Triton/Gluon device-function parameters and return types are not Python runtime values.
+# Triton JIT device-function parameters and return types are not Python runtime values.
 # pyright: reportArgumentType=false, reportCallIssue=false, reportGeneralTypeIssues=false
 
 from __future__ import annotations
 
 import triton
 import triton.language as tl
-from triton.experimental import gluon
-from triton.experimental.gluon import language as gl
 
 from piper_kernels._triton.primitives import round_to_int8
-from piper_kernels.attention._kernels.piper.kernels import (
-    pack_amd_wmma_token,
-    piper_int8_scale,
-)
 from piper_kernels.attention._kernels.qk_quantization.int8.sage import (
     kernels as qk_quantization,
 )
 
+from .kernels import pack_amd_wmma_token, piper_int8_scale, summarize_block_tiles
+
 _P_UINT8_RANGE = tl.constexpr(255.0)
 # Keep per-tile mean restoration finite when a constant tile has tiny residual scale.
 _VALUE_MEAN_SCALE_FLOOR = tl.constexpr(2.0**-80)
-
-
-@triton.jit
-def summarize_block_tiles(
-    values,
-    valid_rows,
-    mean_pool_summary: tl.constexpr,
-    combine_extrema: tl.constexpr,
-):
-    """Reduce ``[heads,blocks,rows,features]`` through one routing policy."""
-    valid = valid_rows[None, :, :, None]
-    if mean_pool_summary:
-        valid_count = tl.sum(valid_rows.to(tl.int32), axis=1)
-        primary = tl.sum(tl.where(valid, values, 0.0), axis=2) / valid_count[None, :, None]
-        auxiliary = primary
-    else:
-        maximum = tl.max(tl.where(valid, values, -float("inf")), axis=2)
-        minimum = tl.min(tl.where(valid, values, float("inf")), axis=2)
-        primary = maximum + minimum if combine_extrema else maximum  # pyright: ignore[reportOperatorIssue]
-        auxiliary = minimum
-    return primary, auxiliary
 
 
 @triton.jit
@@ -381,152 +356,10 @@ def store_value_tile(
     )
 
 
-@gluon.jit
-def schedule_program_coords(
-    head,
-    local_query_block,
-    heads,
-    global_query_block_offset,
-    sparse_query_blocks,
-    has_dense_query_suffix: gl.constexpr,
-    is_causal_mode: gl.constexpr = False,
-):
-    """Map CTA indices to ``(head, local_query_block)`` for causal or suffix-first scheduling."""
-    if is_causal_mode:
-        local_query_block = gl.num_programs(0) - 1 - local_query_block
-    elif has_dense_query_suffix:
-        query_blocks = gl.num_programs(0)
-        sparse = gl.minimum(
-            gl.maximum(sparse_query_blocks - global_query_block_offset, 0), query_blocks
-        )
-        dense = query_blocks - sparse
-        linear = head * query_blocks + local_query_block
-        dense_programs = heads * dense
-        sparse_linear = linear - dense_programs
-        in_dense = linear < dense_programs
-        head = gl.where(
-            in_dense,
-            linear // gl.maximum(dense, 1),
-            sparse_linear // gl.maximum(sparse, 1),
-        )
-        local_query_block = gl.where(
-            in_dense,
-            sparse + linear % gl.maximum(dense, 1),
-            sparse_linear % gl.maximum(sparse, 1),
-        )
-    return head, local_query_block
-
-
-@gluon.jit
-def resolve_cta_routes(
-    routes_ptr,
-    head_keep_blocks_ptr,
-    route_head_offsets_ptr,
-    route_counts_ptr,
-    batch,
-    head,
-    query_block,
-    global_query_block,
-    sparse_key_blocks,
-    sparse_query_blocks,
-    stride_rb,
-    stride_rq,
-    stride_rr,
-    stride_rh,
-    stride_cnt_b,
-    stride_cnt_h,
-    stride_cnt_q,
-    route_head_group_size: gl.constexpr,
-    per_query_routes: gl.constexpr,
-    skip_dense_routing: gl.constexpr,
-    has_dense_query_suffix: gl.constexpr,
-):
-    """Resolve one CTA's route pointer, sparse tile counts, and routing enable flag."""
-    batch_64 = batch.to(gl.int64)
-    query_block_64 = query_block.to(gl.int64)
-    if per_query_routes:
-        route_head = (head // route_head_group_size).to(gl.int64)
-        route_base = (
-            routes_ptr + batch_64 * stride_rb + route_head * stride_rh + query_block_64 * stride_rq
-        )
-        routed_sparse_tile_count = gl.load(
-            route_counts_ptr
-            + batch_64 * stride_cnt_b
-            + route_head * stride_cnt_h
-            + query_block_64 * stride_cnt_q
-        )
-        if has_dense_query_suffix:
-            use_sparse_routes = global_query_block < sparse_query_blocks
-            selected_sparse_tile_count = gl.where(
-                use_sparse_routes,
-                routed_sparse_tile_count,
-                sparse_key_blocks,
-            )
-        else:
-            use_sparse_routes = True
-            selected_sparse_tile_count = routed_sparse_tile_count
-    elif skip_dense_routing:
-        route_base = routes_ptr
-        routed_sparse_tile_count = sparse_key_blocks
-        selected_sparse_tile_count = sparse_key_blocks
-        use_sparse_routes = False
-    else:
-        head_64 = head.to(gl.int64)
-        route_head_offset = gl.load(route_head_offsets_ptr + head_64)
-        route_base = (
-            routes_ptr
-            + batch_64 * stride_rb
-            + query_block_64 * stride_rq
-            + route_head_offset.to(gl.int64) * stride_rr
-        )
-        routed_sparse_tile_count = gl.load(head_keep_blocks_ptr + head_64)
-        if has_dense_query_suffix:
-            use_sparse_routes = global_query_block < sparse_query_blocks
-            selected_sparse_tile_count = gl.where(
-                use_sparse_routes,
-                routed_sparse_tile_count,
-                sparse_key_blocks,
-            )
-        else:
-            use_sparse_routes = True
-            selected_sparse_tile_count = routed_sparse_tile_count
-    return route_base, routed_sparse_tile_count, selected_sparse_tile_count, use_sparse_routes
-
-
-@gluon.jit
-def tile_offset(
-    routes,
-    position,
-    routed_count,
-    selected_count,
-    sparse_blocks,
-    route_stride,
-    use_routes,
-    mask_route_load: gl.constexpr = False,
-):
-    """Map a traversal position to a K/V tile index."""
-    safe_position = gl.minimum(position, gl.maximum(routed_count - 1, 0))
-    if mask_route_load:
-        route = gl.load(
-            routes + safe_position * route_stride,
-            mask=position < routed_count,
-            other=0,
-        ).to(gl.int32)
-    else:
-        route = gl.load(routes + safe_position * route_stride).to(gl.int32)
-    sparse_tile = gl.where(use_routes, route, position)
-    dense_tile = sparse_blocks + (position - selected_count)
-    return gl.where(position < selected_count, sparse_tile, dense_tile)
-
-
 __all__ = [
     "quantize_value_tile",
-    "resolve_cta_routes",
-    "schedule_program_coords",
     "store_key_tile",
     "store_query_tile",
     "store_value_tile",
-    "summarize_block_tiles",
-    "tile_offset",
     "value_storage_offsets",
 ]

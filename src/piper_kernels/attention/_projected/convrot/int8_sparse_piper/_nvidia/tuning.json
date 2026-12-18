@@ -97,8 +97,8 @@
         "arch": "sm120",
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
-        "git": "0d2612c3",
-        "src_hash": "1349a03bdb47",
+        "git": "6d22715c",
+        "src_hash": "411ea0586e3c",
         "zero_spill": true
       },
       "key": {
@@ -107,8 +107,8 @@
         "arch": "sm120",
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
-        "git": "0d2612c3",
-        "src_hash": "1349a03bdb47",
+        "git": "6d22715c",
+        "src_hash": "411ea0586e3c",
         "zero_spill": true
       },
       "value": {
@@ -117,8 +117,8 @@
         "arch": "sm120",
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
-        "git": "0d2612c3",
-        "src_hash": "1349a03bdb47",
+        "git": "6d22715c",
+        "src_hash": "411ea0586e3c",
         "zero_spill": true
       }
     },

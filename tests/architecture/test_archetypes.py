@@ -139,13 +139,12 @@ PACKAGE_ARCHETYPES: dict[str, tuple[str, frozenset[str]]] = {
     "_triton/_nvidia": ("l0_vendor_toolbox", frozenset()),
     "attention/_kernels": (
         "shared_toolbox",
-        frozenset({"piper", "qk_quantization", "sparse_piper"}),
+        frozenset({"piper", "qk_quantization"}),
     ),
     "attention/_kernels/piper": ("shared_toolbox", frozenset({"_amd", "_nvidia"})),
     "attention/_kernels/piper/_amd": ("shared_vendor_toolbox", frozenset()),
     "attention/_kernels/piper/_nvidia": ("shared_vendor_toolbox", frozenset()),
     "attention/_kernels/qk_quantization/int8/sage": ("shared_toolbox", frozenset()),
-    "attention/_kernels/sparse_piper": ("shared_toolbox", frozenset()),
     "attention/_projected/convrot": (
         "shared_toolbox",
         frozenset({"_amd", "_nvidia", "int8_sparse_piper"}),
