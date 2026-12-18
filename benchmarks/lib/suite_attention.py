@@ -9,7 +9,7 @@ import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention import SparsePiperConfig, piper_attention, sparse_piper_attention
-from piper_kernels.attention._sparse_piper.reference import prepare_reference_sparse_attention
+from piper_kernels.attention._piper.reference import prepare_reference_sparse_attention
 
 from .attention import (
     AttentionConfig,

@@ -2,7 +2,14 @@
 
 from __future__ import annotations
 
-from ._piper import merge_attention_lse, piper_attention
+from ._piper import (
+    SparsePiperConfig,
+    SparseRouting,
+    merge_attention_lse,
+    piper_attention,
+    sparse_piper_attention,
+    sparse_piper_coarse_residual,
+)
 from ._projected import ProjectedAttentionBackend, projected_attention
 from ._qkv_prepare import prepare_attention_qkv
 from ._sparse_indexer import (
@@ -10,12 +17,6 @@ from ._sparse_indexer import (
     sparse_indexer_storage_specs,
     sparse_indexer_topk,
     update_sparse_indexer_keys_,
-)
-from ._sparse_piper import (
-    SparsePiperConfig,
-    SparseRouting,
-    sparse_piper_attention,
-    sparse_piper_coarse_residual,
 )
 from ._trellis_kv import (
     TrellisKVPagePool,

@@ -775,7 +775,6 @@ _INVARIANT_LEAF_FIELDS: frozenset[str] = frozenset(
         "fallback",
         "lds_only_fences",
         "residual_kernels",
-        "supports_quantized_query",
         "swiglu_kernels",
         "use_int8_accumulator_seed",
     }

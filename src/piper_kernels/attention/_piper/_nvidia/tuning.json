@@ -1,49 +1,80 @@
 {
   "sm80": {
-    "provenance": {"status": "initial-offline", "notes": "Ampere SM80 dense Piper direct-MMA double-buffered cp.async Gluon schedule for D=64/128/256."},
-    "attention": {
-      "supports_quantized_query": false,
-      "output_ctas_per_sm": 0,
+    "provenance": {"source": "manual"},
+    "minmax_score": {
       "rules": [
-        {"head_dim": 64, "window_mode": "causal", "cfg": {"block_m": 64, "max_registers": null}},
-        {"head_dim": 64, "cfg": {"block_m": 128, "max_registers": null}},
-        {"head_dim": 128, "cfg": {"block_m": 64, "max_registers": null}},
-        {"head_dim": 256, "cfg": {"block_m": 64, "max_registers": null}}
+        {"cfg": null}
       ]
-    }
+    },
+    "attention": {
+      "rules": [
+        {"d": 64, "cfg": {"paired_k128": false, "max_registers": 168}},
+        {"d": 128, "cfg": {"paired_k128": true, "max_registers": null}},
+        {"d": 256, "cfg": {"paired_k128": false, "max_registers": null}}
+      ]
+    },
+    "prep": {"fused_prep_min_seq_d64": 0, "fused_prep_min_seq_d128": 0, "fused_prep_min_seq_d256": 0}
   },
   "sm86": {
     "inherits": "sm80",
-    "provenance": {"status": "inherited", "source": "sm80", "notes": "Ampere SM86 inherits SM80 dense Piper schedule."}
+    "provenance": {"source": "manual"}
   },
   "sm89": {
     "inherits": "sm80",
-    "provenance": {"status": "initial-offline", "source": "sm80", "notes": "Ada SM89 inherits SM80 dense Piper schedule and enables native quantized-query dense Piper."},
-    "attention": {"supports_quantized_query": true}
+    "provenance": {"source": "manual"}
   },
   "sm120": {
     "provenance": {
-      "status": "autotuned",
-      "gpu": "NVIDIA GeForce RTX 5090",
-      "arch": "sm120",
-      "notes": "Blackwell SM120 dense Piper direct-MMA double-buffered cp.async schedule for D=64/128/256 (zero-spill autotuned on RTX 5090).",
-      "attention": {"source": "autotuned", "gpu": "NVIDIA GeForce RTX 5090", "arch": "sm120", "torch": "2.15.0+cu132", "triton": "3.9.0", "git": "9d5b5b43"}
+      "source": "manual",
+      "minmax_score": {
+        "source": "autotuned",
+        "gpu": "NVIDIA GeForce RTX 5090",
+        "arch": "sm120",
+        "torch": "2.15.0+cu132",
+        "triton": "3.9.0",
+        "git": "b8ce98a8",
+        "src_hash": "b13c82284632",
+        "zero_spill": true
+      },
+      "attention": {
+        "source": "autotuned",
+        "gpu": "NVIDIA GeForce RTX 5090",
+        "arch": "sm120",
+        "torch": "2.15.0+cu132",
+        "triton": "3.9.0",
+        "git": "75adf80e",
+        "src_hash": "4be88d64d3f2",
+        "zero_spill": true
+      },
+      "prep": {
+        "source": "autotuned",
+        "gpu": "NVIDIA GeForce RTX 5090",
+        "arch": "sm120",
+        "torch": "2.15.0+cu132",
+        "triton": "3.9.0",
+        "git": "b8ce98a8",
+        "src_hash": "b13c82284632",
+        "zero_spill": true
+      }
+    },
+    "minmax_score": {
+      "rules": [
+        {"max_query_blocks": 128, "cfg": {"block_m": 32, "block_n": 32, "block_k": 32}},
+        {"max_query_blocks": 256, "cfg": {"block_m": 32, "block_n": 32, "block_k": 16}},
+        {"cfg": {"block_m": 64, "block_n": 32, "block_k": 16}}
+      ]
     },
     "attention": {
-      "supports_quantized_query": true,
-      "output_ctas_per_sm": 2,
       "rules": [
-        {"head_dim": 64, "window_mode": "causal", "cfg": {"block_m": 64, "max_registers": 232}},
-        {"head_dim": 64, "cfg": {"block_m": 64}},
-        {"head_dim": 128, "window_mode": "none", "cfg": {"block_m": 64, "max_registers": 240}},
-        {"head_dim": 128, "cfg": {"block_m": 64}},
-        {"head_dim": 256, "window_mode": "windowed", "cfg": {"block_m": 64}},
-        {"head_dim": 256, "cfg": {"block_m": 128}}
+        {"d": 64, "cfg": {}},
+        {"d": 128, "cfg": {"paired_k128": true, "max_registers": 248}},
+        {"d": 256, "cfg": {}}
       ]
-    }
+    },
+    "prep": {"fused_prep_min_seq_d64": 0, "fused_prep_min_seq_d128": 0, "fused_prep_min_seq_d256": 1024}
   },
   "sm121": {
     "inherits": "sm120",
-    "provenance": {"status": "inherited", "source": "sm120", "notes": "Blackwell SM121 inherits SM120 dense Piper schedule."}
+    "provenance": {"source": "manual"}
   }
 }

@@ -20,7 +20,7 @@ from piper_kernels._residual import (
 )
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention._piper import dispatch as dense_attn_dispatch
-from piper_kernels.attention._sparse_piper.validation import slice_force_blocks_for_heads
+from piper_kernels.attention._piper.validation import slice_force_blocks_for_heads
 from piper_kernels.ops._linear.convrot.int8 import ops as int8_linear_ops
 from piper_kernels.weights._convrot.int8 import ConvRotInt8Tensor
 

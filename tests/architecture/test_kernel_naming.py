@@ -39,11 +39,10 @@ KERNEL_PREFIXES_BY_OWNER: dict[str, tuple[str, ...]] = {
     "ops/_sampling": ("sampling_",),
     "attention/_kernels/piper": ("piper_",),
     "attention/_kernels/qk_quantization/int8/sage": ("sage_",),
-    "attention/_piper": ("piper_",),
+    "attention/_piper": ("piper_", "sparse_piper_"),
     "attention/_projected/convrot/int8_sparse_piper": ("int8_sparse_piper_",),
     "attention/_qkv_prepare": ("qkv_prepare_",),
     "attention/_sparse_indexer": ("sparse_indexer_",),
-    "attention/_sparse_piper": ("sparse_piper_",),
     "attention/_trellis_kv": ("trellis_kv_",),
 }
 _KERNEL_PREFIX_OWNERS_SORTED: tuple[str, ...] = tuple(

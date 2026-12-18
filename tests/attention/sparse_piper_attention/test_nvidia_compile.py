@@ -11,11 +11,11 @@ from triton.backends.compiler import GPUTarget
 from triton.experimental.gluon._runtime import GluonASTSource
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.attention._sparse_piper._nvidia import backend as nv_backend
-from piper_kernels.attention._sparse_piper._nvidia.kernels import (
+from piper_kernels.attention._piper._nvidia import backend as nv_backend
+from piper_kernels.attention._piper._nvidia.kernels import (
     sparse_piper_attention_nvidia_kernel,
 )
-from piper_kernels.attention._sparse_piper.contracts import (
+from piper_kernels.attention._piper.contracts import (
     AttentionInputs,
     AttentionPlan,
 )

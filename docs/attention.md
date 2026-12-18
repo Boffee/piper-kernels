@@ -70,15 +70,16 @@ multi-query attention with one KV head; do not repeat K/V yourself.
 
 Dense Piper uses unified per-token INT8 Q/K and per-token 5-D tile-packed INT8 V across
 both NVIDIA (`sm80`/`sm86`/`sm89`/`sm120`/`sm121`) and AMD RDNA4 (`gfx1200`/`gfx1201`),
-centering K and V independently per 1024-token chunk (`K1024 + V1024`) on both non-causal
-and causal calls. Because chunks share no cross-chunk statistics, token-sharded chunks
-need no cross-chunk state and future tokens in later chunks never affect earlier outputs
-(tokens sharing a causal chunk share its local statistics).
+centering K and V independently per 64-token block (`K64 + V64`) on both non-causal
+and causal calls—the same quantized arithmetic engine used by `sparse_piper_attention`.
+Because blocks share no cross-block statistics, token-sharded chunks need no cross-block
+state and future tokens in later 64-token blocks never affect earlier outputs (tokens
+sharing a causal 64-token block share its local statistics).
 
 Dense Piper requires NVIDIA (`sm80`/`sm86`/`sm89`/`sm120`/`sm121`, running direct-MMA
-multi-stage `cp.async` Gluon kernels) or AMD RDNA4 (`gfx1200`/`gfx1201`, running pinned-VOPD
+K/V ping-pong `cp.async` Gluon kernels) or AMD RDNA4 (`gfx1200`/`gfx1201`, running pinned-VOPD
 Gluon kernels). CPU and unsupported GPUs raise `ValueError`. See
-[`kernels/quantization.py`](../src/piper_kernels/attention/_piper/kernels/quantization.py),
+[`kernels/preparation.py`](../src/piper_kernels/attention/_piper/kernels/preparation.py),
 [`_nvidia/tuning.py`](../src/piper_kernels/attention/_piper/_nvidia/tuning.py),
 and [`_amd/kernels/attention.py`](../src/piper_kernels/attention/_piper/_amd/kernels/attention.py)
 for arithmetic, architecture differences, and scheduling.
@@ -121,10 +122,9 @@ query heads:
   `config.resolve_head_keep_blocks(sparse_key_blocks, num_heads=...)` returns the
   exact per-query-head budgets as a tuple of Python integers. Routes are recomputed from
   the current Q/K values on every call. The default `"minmax"` policy scores extrema
-  summaries; `"mean"` scores block means. Even a full keep budget uses sparse Piper's
-  per-`K64` tile centering (`K64 + V64`) with per-token INT8 Q/K/V quantization and 5-D
-  tile-packed V storage, which differs numerically from dense Piper's `K1024 + V1024`
-  chunk centering.
+  summaries; `"mean"` scores block means. A full keep budget uses the same per-`K64`
+  tile centering (`K64 + V64`) with per-token INT8 Q/K/V quantization and 5-D tile-packed
+  V storage as dense `piper_attention`.
 - **Exact caller-supplied routes (`0.0`):** `SparsePiperConfig(0.0)` (or all-zero
   per-head ratios) skips block summaries, score matmuls, and top-k selection completely
   and reads `force_block_indices` and `force_block_counts` directly in the attention
@@ -152,7 +152,7 @@ direct-MMA K/V ping-pong `cp.async` Gluon kernels) and AMD RDNA4 (`gfx1200`/`gfx
 running pinned-VOPD Gluon kernels) across `head_dim` in `{64, 128, 256}`.
 CPU and unsupported GPUs raise `ValueError` (`meta` and CUDA `FakeTensorMode` shape
 tracing remain supported). Quantized and exact sparse references live in
-[`reference.py`](../src/piper_kernels/attention/_sparse_piper/reference.py)
+[`reference.py`](../src/piper_kernels/attention/_piper/reference.py)
 for parity testing, not runtime fallbacks.
 
 ### Caller-forced blocks (experimental)
@@ -199,7 +199,7 @@ token-major `[batch, sequence, heads, features]` layout and GQA head relationshi
 `coarse_gate` must match `query`'s shape, dtype, and device. Pass `routing="mean"` or
 `"minmax"` and a finite positive `coarse_scale`; `coarse_key_blocks` defaults to all
 available blocks and supports compact tails and `block_lengths`. See
-[ops.py](../src/piper_kernels/attention/_sparse_piper/ops.py).
+[ops.py](../src/piper_kernels/attention/_piper/ops.py).
 Fused `projected_attention` paths can accumulate fine and coarse outputs in FP32 before
 casting, so outputs can differ slightly from standalone addition.
 

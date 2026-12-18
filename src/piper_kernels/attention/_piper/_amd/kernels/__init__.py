@@ -1,5 +1,12 @@
-"""Pure AMD RDNA4 Gluon kernels for dense Piper Attention."""
+"""Pure AMD RDNA4 Gluon GPU kernels for Sparse Piper Attention."""
 
-from .attention import piper_attention_amd_kernel
+from __future__ import annotations
 
-__all__ = ["piper_attention_amd_kernel"]
+from .attention import sparse_piper_attention_amd_kernel
+from .preparation import sparse_piper_prepare_key_amd_kernel, sparse_piper_prepare_value_amd_kernel
+
+__all__ = [
+    "sparse_piper_attention_amd_kernel",
+    "sparse_piper_prepare_key_amd_kernel",
+    "sparse_piper_prepare_value_amd_kernel",
+]

@@ -58,11 +58,10 @@ def _check_environment() -> None:
         SUPPORTED_AMD_ARCHITECTURES,
         AcceleratorTarget,
     )
-    from piper_kernels.attention._piper import dispatch as dense  # noqa: PLC0415
+    from piper_kernels.attention._piper import dispatch as attention  # noqa: PLC0415
     from piper_kernels.attention._projected.convrot.int8_sparse_piper import (  # noqa: PLC0415
         dispatch as fusion,
     )
-    from piper_kernels.attention._sparse_piper import dispatch as attention  # noqa: PLC0415
     from piper_kernels.ops._conv3d.convrot.int8 import dispatch as convolution  # noqa: PLC0415
     from piper_kernels.ops._linear.convrot.int8 import dispatch as linear  # noqa: PLC0415
 
@@ -84,8 +83,8 @@ def _check_environment() -> None:
             "See docs/environments.md."
         )
     probe = torch.empty(0, device="cuda")
-    if dense.select_backend(target) is None:
-        raise SystemExit("ROCm regressions require a native dense Piper backend.")
+    if not attention.supports_target(target):
+        raise SystemExit("ROCm regressions require a native Piper Attention backend.")
     if not convolution.supports_target(target):
         raise SystemExit("ROCm regressions require a native ConvRot INT8 Conv3D backend.")
     if linear.select_linear_backend(probe) is None or fusion.select_output_backend(probe) is None:

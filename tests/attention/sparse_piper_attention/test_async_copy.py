@@ -9,7 +9,7 @@ from _triton_inspection import capture_triton_launch_metadata
 from lib.sparse_piper import reference_prepared_query
 
 from piper_kernels.attention import SparsePiperConfig, sparse_piper_attention
-from piper_kernels.attention._sparse_piper import contracts, dispatch
+from piper_kernels.attention._piper import contracts, dispatch
 
 pytestmark = [
     pytest.mark.gpu,

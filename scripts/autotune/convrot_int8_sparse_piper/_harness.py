@@ -10,6 +10,7 @@ from typing import Any, Protocol
 import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels.attention._piper.contracts import MINMAX_ROUTING
 from piper_kernels.attention._projected.convrot.int8_sparse_piper.contracts import (
     KeyOutput,
     ProjectionOperation,
@@ -31,7 +32,6 @@ from piper_kernels.attention._projected.convrot.int8_sparse_piper.validation imp
     allocate_query_storage,
     allocate_value_storage,
 )
-from piper_kernels.attention._sparse_piper.contracts import MINMAX_ROUTING
 
 from ..engine import (
     RulesBuilder,

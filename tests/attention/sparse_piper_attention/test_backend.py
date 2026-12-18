@@ -23,14 +23,14 @@ from piper_kernels.attention import (
     sparse_piper_attention,
     sparse_piper_coarse_residual,
 )
-from piper_kernels.attention._sparse_piper import (
+from piper_kernels.attention._piper import (
     _launch,
     _prepared,
     contracts,
     dispatch,
 )
-from piper_kernels.attention._sparse_piper._amd import backend as amd_backend
-from piper_kernels.attention._sparse_piper._nvidia import backend as nv_backend
+from piper_kernels.attention._piper._amd import backend as amd_backend
+from piper_kernels.attention._piper._nvidia import backend as nv_backend
 
 
 @pytest.mark.parametrize("head_dim", [64, 128, 256])

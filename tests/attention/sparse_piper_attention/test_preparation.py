@@ -8,9 +8,9 @@ from _triton_inspection import capture_triton_launch_metadata, capture_triton_la
 from piper_kernels.attention import SparsePiperConfig, sparse_piper_attention
 from piper_kernels.attention._kernels._grid import select_block_grid
 from piper_kernels.attention._kernels.qk_quantization.int8.sage import dispatch as qk_quantization
-from piper_kernels.attention._sparse_piper import contracts, dispatch
-from piper_kernels.attention._sparse_piper._nvidia import backend as nv_backend
-from piper_kernels.attention._sparse_piper.reference import mean_pool_block_values
+from piper_kernels.attention._piper import contracts, dispatch
+from piper_kernels.attention._piper._nvidia import backend as nv_backend
+from piper_kernels.attention._piper.reference import mean_pool_block_values
 
 
 def test_select_block_grid_respects_strides_and_cuda_grid_y_limit():

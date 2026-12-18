@@ -9,7 +9,7 @@ feature-ordered SMEM tiles directly under TMA), so each thread holds 4 consecuti
 features of every row it owns, with the other feature bits in registers or its lane quad.
 Loads of cos/sin are then 16 bytes wide, and RoPE pairs stay in registers. The signed
 Hadamard runs five of its seven stages in registers and the other two as butterfly
-shuffles. K stores rotated BF16 rows for sparse (K64) or dense (K1024) key quantization.
+shuffles. K stores rotated BF16 rows for unified K64 key quantization.
 
 V keeps a 2x2 warp grid; ``project_value_tiles`` owns its epilogue layout, and
 ``store_value_codes`` its transposed ``[D128, S]`` code storage.

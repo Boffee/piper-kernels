@@ -1,114 +1,169 @@
-"""AMD RDNA4 (gfx1200/gfx1201) planner backend bridging ``tuning.py`` to ``launch.py``."""
+"""Pure AMD RDNA4 planner backend bridging ``tuning.py`` to ``launch.py``."""
 
 from __future__ import annotations
 
-from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from piper_kernels._triton.targets import AcceleratorTarget
 
+from .._launch import prepare_sparse_piper_operands
 from ..contracts import (
-    KeyPrepOperands,
-    PiperAttentionInputs,
-    PiperAttentionOperands,
-    PiperAttentionPlan,
+    MEAN_ROUTING,
+    TILE_ROWS,
+    AttentionInputs,
+    AttentionPlan,
+    DenseLaunchInputs,
+    MinmaxScoreInputs,
+    MinmaxScorePlan,
+    PreparedAttentionOperands,
     PreparedContextOperands,
     PreparedQueryOperands,
-    ValuePrepOperands,
+    PrepInputs,
+    PrepPlan,
 )
-from .launch import (
-    launch_attention_into,
-    launch_prepare_key_k1024,
-    launch_prepare_value_k1024,
-    run_attention,
+from .launch import launch_attention as _launch_attention
+from .launch import launch_operand_preparation
+from .tuning import (
+    AmdArchTuning,
+    match_attention_rule,
+    match_minmax_score_config,
+    resolve_arch_tuning,
 )
-from .tuning import AmdArchTuning, match_attention_rule, resolve_arch_tuning
 
 if TYPE_CHECKING:
     import torch
 
 
 class AmdBackend:
-    """1-shot AMD RDNA4 (gfx1200/gfx1201) dense Piper Attention planner backend."""
+    """Flat 1-shot AMD RDNA4 (``gfx1200``/``gfx1201``) planner backend for Sparse Piper."""
 
     def __init__(self, arch: AmdArchTuning | None = None) -> None:
         self._arch = arch
 
-    def _arch_for(self, target: AcceleratorTarget) -> AmdArchTuning:
+    def _arch_for_target(self, target: AcceleratorTarget) -> AmdArchTuning:
         if self._arch is not None:
             return self._arch
         arch = resolve_arch_tuning(target)
         if arch is None:
-            raise ValueError(f"Unsupported AMD dense Piper Attention target: {target}")
+            raise ValueError(f"Unsupported AMD Sparse Piper target: {target}")
         return arch
+
+    def _arch_for_device(
+        self,
+        device: torch.device,
+        *,
+        target: AcceleratorTarget | None = None,
+    ) -> AmdArchTuning:
+        if self._arch is not None:
+            return self._arch
+        resolved = AcceleratorTarget.from_device(device) if target is None else target
+        return self._arch_for_target(resolved)
+
+    def plan_minmax_score(
+        self,
+        target: AcceleratorTarget,
+        inputs: MinmaxScoreInputs,
+    ) -> MinmaxScorePlan | None:
+        """Resolve the RDNA4 fused min/max score tile plan."""
+        arch = self._arch_for_target(target)
+        cfg = match_minmax_score_config(arch.minmax_score, query_blocks=inputs.query_blocks)
+        if cfg is None:
+            return None
+        return MinmaxScorePlan(cfg.block_m, cfg.block_n, cfg.block_k, cfg.lds_only_fences)
+
+    def plan_prep(
+        self,
+        target: AcceleratorTarget,
+        inputs: PrepInputs,
+    ) -> PrepPlan:
+        """Resolve RDNA4 fused min/max operand preparation."""
+        self._arch_for_target(target)
+        return PrepPlan(use_fused_prep=inputs.routing_mode != MEAN_ROUTING)
 
     def plan_attention(
         self,
         target: AcceleratorTarget,
-        inputs: PiperAttentionInputs,
-    ) -> PiperAttentionPlan:
-        """Resolve the AMD RDNA4 dense Piper execution plan for ``(target, inputs)``."""
-        arch = self._arch_for(target)
-        cfg = match_attention_rule(
-            arch.attention,
-            head_dim=inputs.head_dim,
-            window_mode=inputs.window_mode,
-        )
-        return PiperAttentionPlan(
-            accel_backend="hip",
-            block_m=64,
-            supports_quantized_query=True,
+        inputs: AttentionInputs,
+    ) -> AttentionPlan:
+        """Resolve the RDNA4 pinned-VOPD wave32 Gluon attention launch plan."""
+        arch = self._arch_for_target(target)
+        return self._plan_attention_for_arch(arch, inputs)
+
+    @staticmethod
+    def _plan_attention_for_arch(
+        arch: AmdArchTuning,
+        inputs: AttentionInputs,
+    ) -> AttentionPlan:
+        cfg = match_attention_rule(arch.attention, head_dim=inputs.head_dim)
+        return AttentionPlan(
+            block_m=TILE_ROWS,
+            num_warps=4,
             max_registers=None,
-            output_ctas_per_sm=0,
             wgp_mode=cfg.wgp_mode,
+            paired_k128=cfg.paired_k128,
         )
 
-    def run_attention(
+    def prepare(
         self,
-        plan: PiperAttentionPlan,
-        operands: PiperAttentionOperands,
-    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        """Run AMD RDNA4 dense Piper preparation and recurrence under ``plan``."""
-        return run_attention(operands, plan=plan)
-
-    def prepare_quantized_context(
-        self,
-        target: AcceleratorTarget,
-        context: PreparedContextOperands,
-    ) -> PreparedContextOperands:
-        """Attach the AMD plan to pre-quantized K/V context operands."""
-        window_mode = "causal" if context.is_causal else "none"
-        plan = self.plan_attention(
-            target,
-            PiperAttentionInputs(head_dim=context.key.shape[-1], window_mode=window_mode),
+        query: torch.Tensor,
+        scale: float,
+        *,
+        sparse_key_blocks: int,
+        combined_key: torch.Tensor,
+        combined_value: torch.Tensor,
+        block_lengths: torch.Tensor | None = None,
+        sparse_query_blocks: int | None = None,
+        emit_summaries: bool = False,
+    ) -> PreparedAttentionOperands:
+        """Allocate and quantize Q/K/V operands into Unified K64 AMD-WMMA 5-D storage."""
+        return prepare_sparse_piper_operands(
+            query,
+            scale,
+            sparse_key_blocks=sparse_key_blocks,
+            combined_key=combined_key,
+            combined_value=combined_value,
+            block_lengths=block_lengths,
+            sparse_query_blocks=sparse_query_blocks,
+            emit_summaries=emit_summaries,
+            launch_kernels=launch_operand_preparation,
         )
-        return replace(context, plan=plan)
 
-    def launch_quantized_into(
+    def launch_attention(
         self,
         context: PreparedContextOperands,
-        query: PreparedQueryOperands,
+        query_state: PreparedQueryOperands,
         output: torch.Tensor,
         *,
+        query_block_offset: int = 0,
+        query_block_count: int | None = None,
+        coarse_output: torch.Tensor | None = None,
+        coarse_gate: torch.Tensor | None = None,
         sinks: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        """Launch pre-quantized AMD dense Piper into caller-owned BHSD output storage."""
-        return launch_attention_into(context, query, output, sinks=sinks)
-
-    def launch_prepare_key_k1024(self, operands: KeyPrepOperands) -> None:
-        """Launch RDNA4 Gluon K1024 key centering and quantization."""
-        launch_prepare_key_k1024(operands)
-
-    def launch_prepare_value_k1024(self, operands: ValuePrepOperands) -> None:
-        """Launch RDNA4 Gluon V1024 value centering and WMMA packing."""
-        launch_prepare_value_k1024(operands)
+        dense: DenseLaunchInputs | None = None,
+        target: AcceleratorTarget | None = None,
+    ) -> None:
+        """Validate and launch one query window for RDNA4 pinned-VOPD execution."""
+        arch = self._arch_for_device(context.key.device, target=target)
+        plan = self._plan_attention_for_arch(arch, AttentionInputs(head_dim=context.key.shape[-1]))
+        _launch_attention(
+            context,
+            query_state,
+            output,
+            plan,
+            query_block_offset=query_block_offset,
+            query_block_count=query_block_count,
+            coarse_output=coarse_output,
+            coarse_gate=coarse_gate,
+            sinks=sinks,
+            dense=dense,
+        )
 
 
 def make_backend(arch: AmdArchTuning | None = None) -> AmdBackend:
-    """Create an AMD dense Piper backend, optionally pinned to ``arch``."""
+    """Create an AMD RDNA4 Sparse Piper backend optionally pinned to ``arch``."""
     return AmdBackend(arch)
 
 
-BACKEND = AmdBackend()
+BACKEND = make_backend()
 
 __all__ = ["BACKEND", "AmdBackend", "make_backend"]

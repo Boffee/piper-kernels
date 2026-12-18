@@ -8,11 +8,11 @@ import pytest
 import torch
 
 from piper_kernels.attention import merge_attention_lse, piper_attention
-from piper_kernels.attention._sparse_piper.contracts import (
+from piper_kernels.attention._piper.contracts import (
     DenseLaunchInputs,
     PreparedQueryOperands,
 )
-from piper_kernels.attention._sparse_piper.dispatch import (
+from piper_kernels.attention._piper.dispatch import (
     launch_quantized_sparse_piper_attention,
     run_dense_k64_attention,
     select_attention_backend,

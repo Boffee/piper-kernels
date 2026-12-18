@@ -7,7 +7,7 @@ from triton.experimental.gluon._runtime import GluonASTSource
 
 from piper_kernels._triton.amd_compiler_workarounds import LDS_ONLY_FENCE_ATTRS
 from piper_kernels.attention._kernels.piper._amd import quantization as amd_quantization
-from piper_kernels.attention._sparse_piper._amd.kernels import (
+from piper_kernels.attention._piper._amd.kernels import (
     sparse_piper_attention_amd_kernel,
     sparse_piper_prepare_key_amd_kernel,
     sparse_piper_prepare_value_amd_kernel,

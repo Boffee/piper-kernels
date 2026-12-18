@@ -7,12 +7,12 @@ from dataclasses import replace
 import pytest
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.attention._sparse_piper import contracts
-from piper_kernels.attention._sparse_piper._amd import backend as amd_backend
-from piper_kernels.attention._sparse_piper._amd import tuning as amd_tuning
-from piper_kernels.attention._sparse_piper._nvidia import backend as nv_backend
-from piper_kernels.attention._sparse_piper._nvidia import tuning as nv_tuning
-from piper_kernels.attention._sparse_piper._nvidia.tuning import (
+from piper_kernels.attention._piper import contracts
+from piper_kernels.attention._piper._amd import backend as amd_backend
+from piper_kernels.attention._piper._amd import tuning as amd_tuning
+from piper_kernels.attention._piper._nvidia import backend as nv_backend
+from piper_kernels.attention._piper._nvidia import tuning as nv_tuning
+from piper_kernels.attention._piper._nvidia.tuning import (
     MinmaxScoreConfig,
     MinmaxScoreRule,
     MinmaxScoreTuning,

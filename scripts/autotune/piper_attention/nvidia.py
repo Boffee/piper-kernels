@@ -1,189 +1,262 @@
-"""NVIDIA SM8x/SM12x Model C autotuning stage definitions for dense Piper Attention."""
+"""NVIDIA SM8x and SM12x Model C autotuning stages for Unified K64 Piper Attention."""
 
 from __future__ import annotations
-
-from collections import Counter
-from collections.abc import Callable
 
 import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.attention._piper._nvidia import launch as nv_launch
+from piper_kernels.attention._piper._nvidia import backend as nv_backend
 from piper_kernels.attention._piper._nvidia import tuning as nv_tuning
-from piper_kernels.attention._piper._tuning import HEAD_DIM_VALUES
-from piper_kernels.attention._piper.contracts import (
-    WINDOW_MODES,
-    PiperAttentionPlan,
-    PreparedContextOperands,
-    PreparedQueryOperands,
-    WindowMode,
-)
+from piper_kernels.attention._piper._tuning import MinmaxScoreConfig
 
 from ..engine import (
     CandidateFamily,
-    Refine,
+    FixedCandidate,
+    Guard,
     StageDefinition,
     StageHarness,
     StageReport,
+    VendorPlugin,
     register_stage,
-    resolve_prod_tuning,
 )
 from ._harness import (
-    AttentionFixture,
+    AttentionWorkloadSpec,
     build_attention_harness,
-    make_attention_fixture,
+    build_prep_harness,
+    register_minmax_score_stage,
 )
 
-type NvidiaAttentionShape = tuple[int, WindowMode]
-
-NVIDIA_ATTENTION_SHAPES: tuple[NvidiaAttentionShape, ...] = tuple(
-    (head_dim, window_mode) for head_dim in HEAD_DIM_VALUES for window_mode in WINDOW_MODES
+_NV = VendorPlugin(
+    backends=("cuda",),
+    tuning=nv_tuning,
+    resolve=nv_tuning.resolve_arch_tuning,
+    make_backend=nv_backend.make_backend,
 )
 
-NVIDIA_ATTENTION_SPACE = (
-    CandidateFamily(
-        nv_tuning.NvidiaAttentionConfig,
-        axes={
-            "block_m": (64, 128),
-            "max_registers": Refine((None, 168, 200, 232, 240), coarse=None),
-        },
-        name="NvidiaAttentionConfig",
-    ),
+_NV_MINMAX_SHAPES: tuple[int, ...] = (16, 64, 128, 256, 1024)
+_NV_ATTENTION_SHAPES: tuple[int, ...] = (64, 128, 256)
+
+_NV_PREP_WORKLOADS: tuple[AttentionWorkloadSpec, ...] = (
+    AttentionWorkloadSpec(batch=1, heads=4, kv_heads=2, seq=512, head_dim=64, keep_ratio=0.5),
+    AttentionWorkloadSpec(batch=1, heads=4, kv_heads=2, seq=1024, head_dim=64, keep_ratio=0.5),
+    AttentionWorkloadSpec(batch=1, heads=4, kv_heads=2, seq=1024, head_dim=64, keep_ratio=1.0),
+    AttentionWorkloadSpec(batch=1, heads=4, kv_heads=2, seq=2048, head_dim=64, keep_ratio=0.5),
+    AttentionWorkloadSpec(batch=1, heads=4, kv_heads=2, seq=256, head_dim=128, keep_ratio=0.5),
+    AttentionWorkloadSpec(batch=1, heads=4, kv_heads=2, seq=512, head_dim=128, keep_ratio=0.5),
+    AttentionWorkloadSpec(batch=1, heads=4, kv_heads=2, seq=1024, head_dim=128, keep_ratio=0.5),
+    AttentionWorkloadSpec(batch=1, heads=4, kv_heads=2, seq=256, head_dim=256, keep_ratio=0.5),
+    AttentionWorkloadSpec(batch=1, heads=4, kv_heads=2, seq=512, head_dim=256, keep_ratio=0.5),
+    AttentionWorkloadSpec(batch=1, heads=4, kv_heads=2, seq=1024, head_dim=256, keep_ratio=0.5),
+)
+
+_NV_PREP_SPARSE_PROBES: tuple[AttentionWorkloadSpec, ...] = (
+    _NV_PREP_WORKLOADS[3],  # D64 seq=2048 sparse
+    _NV_PREP_WORKLOADS[6],  # D128 seq=1024 sparse
+    _NV_PREP_WORKLOADS[9],  # D256 seq=1024 sparse
+)
+
+_NV_PREP_ATTENTION_PROBES: tuple[AttentionWorkloadSpec, ...] = (
+    _NV_PREP_WORKLOADS[0],  # D64 sparse
+    _NV_PREP_WORKLOADS[2],  # D64 full-keep
 )
 
 
-def build_nvidia_attention_rules(
-    report: StageReport[NvidiaAttentionShape, nv_tuning.NvidiaAttentionConfig],
+def _attention_workloads(head_dim: int) -> tuple[AttentionWorkloadSpec, ...]:
+    return (
+        AttentionWorkloadSpec(
+            batch=1,
+            heads=8,
+            kv_heads=4,
+            seq=16384,
+            head_dim=head_dim,
+            keep_ratio=0.25,
+        ),
+        AttentionWorkloadSpec(
+            batch=1,
+            heads=8,
+            kv_heads=4,
+            seq=65536,
+            head_dim=head_dim,
+            keep_ratio=0.25,
+            dense_query_suffix_blocks=2,
+        ),
+        AttentionWorkloadSpec(
+            batch=1,
+            heads=8,
+            kv_heads=4,
+            seq=65536,
+            head_dim=head_dim,
+            keep_ratio=1.0,
+        ),
+        AttentionWorkloadSpec(
+            batch=1,
+            heads=8,
+            kv_heads=4,
+            seq=16384,
+            head_dim=head_dim,
+            keep_ratio=1.0,
+            window_mode="causal",
+            return_lse=True,
+        ),
+    )
+
+
+def _build_nv_attention_rules(
+    rep: StageReport[int, nv_tuning.NvidiaAttentionConfig],
 ) -> tuple[nv_tuning.NvidiaAttentionRule, ...]:
-    """Compress all ``(head_dim, window_mode)`` winners losslessly."""
-    winners = {res.shape: res.winner for res in report.results}
-    rules: list[nv_tuning.NvidiaAttentionRule] = []
-    for head_dim in HEAD_DIM_VALUES:
-        wm_winners = [(wm, winners[(head_dim, wm)]) for wm in WINDOW_MODES]
-        counts = Counter(cfg for _, cfg in wm_winners)
-        default_cfg = max((cfg for _, cfg in wm_winners), key=lambda c: counts[c])
-        for wm, cfg in wm_winners:
-            if cfg != default_cfg:
-                rules.append(
-                    nv_tuning.NvidiaAttentionRule(head_dim=head_dim, window_mode=wm, cfg=cfg)
-                )
-        rules.append(nv_tuning.NvidiaAttentionRule(head_dim=head_dim, cfg=default_cfg))
-    return tuple(rules)
+    return tuple(nv_tuning.NvidiaAttentionRule(d=r.shape, cfg=r.winner) for r in rep.results)
 
 
-_BASE_NVIDIA_PLAN = PiperAttentionPlan(accel_backend="cuda", block_m=64, wgp_mode=False)
-
-
-def _plan_from_cfg(cfg: nv_tuning.NvidiaAttentionConfig) -> PiperAttentionPlan:
-    return PiperAttentionPlan(
-        accel_backend="cuda",
-        block_m=cfg.block_m,
-        max_registers=cfg.max_registers,
-        wgp_mode=False,
+def _nv_attention_override_rules(
+    cfg: nv_tuning.NvidiaAttentionConfig,
+) -> tuple[nv_tuning.NvidiaAttentionRule, ...]:
+    d256_cfg = (
+        nv_tuning.NvidiaAttentionConfig(paired_k128=False, max_registers=cfg.max_registers)
+        if cfg.paired_k128
+        else cfg
+    )
+    return (
+        nv_tuning.NvidiaAttentionRule(d=64, cfg=cfg),
+        nv_tuning.NvidiaAttentionRule(d=128, cfg=cfg),
+        nv_tuning.NvidiaAttentionRule(d=256, cfg=d256_cfg),
     )
 
 
-def _prepare_nvidia_context(fix: AttentionFixture) -> PreparedContextOperands:
-    wl = fix.workload
-    return nv_launch.prepare_context(
-        fix.key_bhsd,
-        fix.value_bhsd,
-        is_causal=wl.is_causal,
-        plan=_BASE_NVIDIA_PLAN,
-        window_left=wl.window_left,
-        window_right=wl.window_right,
-    )
-
-
-def _prepare_nvidia_attention(
+def _prepare_nv_attention(
     dev: torch.device,
     target: AcceleratorTarget,
-) -> StageHarness[NvidiaAttentionShape, nv_tuning.NvidiaAttentionConfig]:
-    resolve_prod_tuning(nv_tuning.resolve_arch_tuning, target)
-    spill_ctx_cache: dict[NvidiaAttentionShape, PreparedContextOperands] = {}
-    spill_q_cache: dict[NvidiaAttentionShape, PreparedQueryOperands] = {}
-
-    def _make_spill_launcher(
-        shape: NvidiaAttentionShape,
-        cfg: nv_tuning.NvidiaAttentionConfig,
-        get_fixture: Callable[[int, WindowMode], AttentionFixture],
-    ) -> Callable[[torch.Tensor, torch.Tensor | None], object]:
-        if shape not in spill_ctx_cache:
-            spill_ctx_cache[shape] = _prepare_nvidia_context(get_fixture(*shape))
-        if shape not in spill_q_cache:
-            fix = get_fixture(*shape)
-            spill_q_cache[shape] = nv_launch.prepare_query(
-                fix.query_bhsd,
-                fix.scale,
-                plan=_BASE_NVIDIA_PLAN,
-            )
-        ctx = spill_ctx_cache[shape]
-        pq = spill_q_cache[shape]
-        plan = _plan_from_cfg(cfg)
-        return lambda out, lse: nv_launch.launch_attention_into(ctx, pq, out, lse=lse, plan=plan)
-
-    def _make_runner(
-        _shape: NvidiaAttentionShape,
-        fix: AttentionFixture,
-        output: torch.Tensor,
-    ) -> Callable[[nv_tuning.NvidiaAttentionConfig], torch.Tensor]:
-        base_ctx = _prepare_nvidia_context(fix)
-        prequant_query = nv_launch.prepare_query(
-            fix.query_bhsd,
-            fix.scale,
-            plan=_BASE_NVIDIA_PLAN,
-        )
-
-        def _run(cfg: nv_tuning.NvidiaAttentionConfig) -> torch.Tensor:
-            return nv_launch.launch_attention_into(
-                base_ctx, prequant_query, output, plan=_plan_from_cfg(cfg)
-            )
-
-        return _run
-
+) -> StageHarness[int, nv_tuning.NvidiaAttentionConfig]:
+    make_be = _NV.rules_backend(target, "attention", _nv_attention_override_rules)
     return build_attention_harness(
         dev,
         target,
-        seed_base=100,
-        make_runner=_make_runner,
-        make_spill_launcher=_make_spill_launcher,
-        make_fixture=make_attention_fixture,
+        base_backend=nv_backend.BACKEND,
+        workloads_for_shape=_attention_workloads,
+        make_be=make_be,
+        seed_base=210,
     )
 
 
+def _nv_prep_spill_workloads(
+    cfg: nv_tuning.NvidiaPrepConfig,
+) -> tuple[AttentionWorkloadSpec, ...]:
+    fused_specs = tuple(
+        spec
+        for spec in _NV_PREP_SPARSE_PROBES
+        if nv_tuning.match_use_fused_prep(
+            cfg,
+            head_dim=spec.head_dim,
+            sequence_length=spec.seq,
+        )
+    )
+    return (*_NV_PREP_ATTENTION_PROBES, *fused_specs)
+
+
+MINMAX_SCORE = register_minmax_score_stage(
+    _NV,
+    description=(
+        "Tune NVIDIA FP32 min/max routing-score tiles vs. PyTorch fallback across "
+        "query-block regimes on SM8x and SM12x."
+    ),
+    shapes=_NV_MINMAX_SHAPES,
+    space=(
+        FixedCandidate(None, reason="PyTorch minmax score fallback"),
+        CandidateFamily(
+            MinmaxScoreConfig,
+            name="MinmaxScoreConfig[cuda]",
+            axes={
+                "block_m": (32, 64, 128),
+                "block_n": (32, 64),
+                "block_k": (16, 32),
+                "lds_only_fences": False,
+            },
+        ),
+    ),
+    seed_base=110,
+    allow_none=True,
+)
+
 ATTENTION = register_stage(
-    StageDefinition[NvidiaAttentionShape, nv_tuning.NvidiaAttentionConfig](
+    StageDefinition[int, nv_tuning.NvidiaAttentionConfig](
         stage_id="piper_attention.attention",
-        backends=("cuda",),
+        backends=_NV.backends,
         description=(
-            "Tune NVIDIA dense Piper Attention (block_m, max_registers) "
-            "rules across head_dim 64/128/256 and all window modes with PTX spill verification."
+            "Tune NVIDIA Unified K64/K128 direct-MMA cp.async Gluon Piper attention "
+            "paired-K128 scheduling and register caps across sparse and dense causal+LSE "
+            "workloads (D=64/128/256)."
         ),
-        tuning=nv_tuning,
+        tuning=_NV.tuning,
         rules_field="attention",
-        shapes=NVIDIA_ATTENTION_SHAPES,
-        space=NVIDIA_ATTENTION_SPACE,
-        spill_key=lambda s, c: (s[0], s[1], c),
-        prod_cfg=lambda arch, s: nv_tuning.match_attention_rule(
-            arch.attention,
-            head_dim=s[0],
-            window_mode=s[1],
+        shapes=_NV_ATTENTION_SHAPES,
+        space=(
+            CandidateFamily(
+                nv_tuning.NvidiaAttentionConfig,
+                name="NvidiaAttentionConfig[d64]",
+                when=Guard("D64 direct-MMA Piper attention", lambda _t, d: d == 64),
+                axes={
+                    "paired_k128": (False, True),
+                    "max_registers": (None, 128, 168),
+                },
+            ),
+            CandidateFamily(
+                nv_tuning.NvidiaAttentionConfig,
+                name="NvidiaAttentionConfig[d128]",
+                when=Guard("D128 direct-MMA Piper attention", lambda _t, d: d == 128),
+                axes={
+                    "paired_k128": (False, True),
+                    "max_registers": (None, 192, 248),
+                },
+            ),
+            CandidateFamily(
+                nv_tuning.NvidiaAttentionConfig,
+                name="NvidiaAttentionConfig[d256]",
+                when=Guard("D256 direct-MMA Piper attention", lambda _t, d: d == 256),
+                axes={
+                    "paired_k128": False,
+                    "max_registers": None,
+                },
+            ),
         ),
-        build_rules=build_nvidia_attention_rules,
-        candidate_rule=lambda s, c: nv_tuning.NvidiaAttentionRule(
-            head_dim=s[0],
-            window_mode=s[1],
-            cfg=c,
-        ),
-        prepare=_prepare_nvidia_attention,
+        spill_key=lambda d, c: (d, c),
+        prod_cfg=lambda arch, d: nv_tuning.match_attention_rule(arch.attention, head_dim=d),
+        build_rules=_build_nv_attention_rules,
+        candidate_rule=lambda head_dim, cfg: nv_tuning.NvidiaAttentionRule(d=head_dim, cfg=cfg),
+        prepare=_prepare_nv_attention,
         coarse_anchor_only=False,
     )
 )
 
-__all__ = [
-    "ATTENTION",
-    "NVIDIA_ATTENTION_SHAPES",
-    "NVIDIA_ATTENTION_SPACE",
-    "NvidiaAttentionShape",
-    "build_nvidia_attention_rules",
-]
+PREP = _NV.register_field_stage(
+    stage_id="piper_attention.prep",
+    description="Tune NVIDIA fused Q/K summary sequence crossovers across D=64/128/256.",
+    patch_field="prep",
+    space=(
+        CandidateFamily(
+            nv_tuning.NvidiaPrepConfig,
+            name="NvidiaPrepConfig[unified_k64]",
+            axes={
+                "fused_prep_min_seq_d64": (0, 1024, 2048),
+                "fused_prep_min_seq_d128": (0, 512, 1024),
+                "fused_prep_min_seq_d256": (0, 512, 1024),
+            },
+        ),
+    ),
+    spill_key=lambda _s, c: (
+        c.fused_prep_min_seq_d64 <= 2048,
+        c.fused_prep_min_seq_d128 <= 2048,
+        c.fused_prep_min_seq_d256 <= 2048,
+    ),
+    prepare=_NV.prepare_field(
+        "prep",
+        lambda dev, target, make_be: build_prep_harness(
+            dev,
+            target,
+            workloads=_NV_PREP_WORKLOADS,
+            spill_workloads=_nv_prep_spill_workloads,
+            make_be=make_be,
+            seed_base=310,
+        ),
+    ),
+)
+
+__all__ = ["ATTENTION", "MINMAX_SCORE", "PREP"]

@@ -4,7 +4,7 @@ import pytest
 import torch
 
 from piper_kernels.attention import SparsePiperConfig, sparse_piper_coarse_residual
-from piper_kernels.attention._sparse_piper.reference import (
+from piper_kernels.attention._piper.reference import (
     coarse_attention_residual,
     mean_pool_block_values,
     reference_exact_sparse_attention,

@@ -119,6 +119,35 @@ def advance_tile_max_safe(running_max, running_bias, block_max, k_bias):
 
 
 @gluon.jit
+def pair_tile_max(bm0, kb0, bm1, kb1, has_second):
+    """Select winning ``(max, bias)`` of a K128 tile pair without forming ``bm + kb``."""
+    kb_diff = gl.where(kb1 == kb0, 0.0, kb1 - kb0)
+    t1_wins = has_second & (((bm1 - bm0) + kb_diff) > 0.0)
+    pair_max = gl.where(t1_wins, bm1, bm0)
+    pair_bias = gl.where(t1_wins, kb1, kb0)
+    kb0_rel = gl.where(kb0 == pair_bias, 0.0, kb0 - pair_bias)
+    kb1_rel = gl.where(kb1 == pair_bias, 0.0, kb1 - pair_bias)
+    return pair_max, pair_bias, kb0_rel, kb1_rel
+
+
+@gluon.jit
+def pair_tile_max_safe(bm0, kb0, bm1, kb1, has_second):
+    """Select winning ``(max, bias)`` of a K128 tile pair with NaN and ``-inf`` guards."""
+    has_b0 = bm0 != -float("inf")
+    has_b1 = has_second & (bm1 != -float("inf"))
+    nan0 = has_b0 & ((bm0 + kb0) != (bm0 + kb0))
+    nan1 = has_b1 & ((bm1 + kb1) != (bm1 + kb1))
+    m0 = gl.where(nan0, float("nan"), bm0)
+    m1 = gl.where(has_second, gl.where(nan1, float("nan"), bm1), -float("inf"))
+    kb_diff = gl.where(kb1 == kb0, 0.0, kb1 - kb0)
+    delta = (m1 - m0) + kb_diff
+    t1_wins = has_b1 & ((~has_b0) | (delta > 0.0) | nan1) & (~nan0)
+    pair_max = gl.where(t1_wins, m1, m0)
+    pair_bias = gl.where(t1_wins, kb1, kb0)
+    return pair_max, pair_bias, has_b0, has_b1
+
+
+@gluon.jit
 def conservative_value_log_scale_bound(value_scale_multiplier):
     """Bound log2(scale) from the positive FP32 multiplier's IEEE-754 bits."""
     return value_scale_multiplier.to(gl.int32, bitcast=True).to(gl.float32) * (1.0 / 8388608.0) - (
@@ -249,5 +278,7 @@ __all__ = [
     "fold_attention_sink_log2",
     "max_propagate_nan",
     "pack_amd_wmma_token",
+    "pair_tile_max",
+    "pair_tile_max_safe",
     "piper_int8_scale",
 ]

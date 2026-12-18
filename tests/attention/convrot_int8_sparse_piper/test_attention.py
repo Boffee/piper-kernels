@@ -12,8 +12,8 @@ from lib.sparse_piper import reference_value_storage
 from torch.nn import functional as F  # noqa: N812
 
 from piper_kernels.attention import SparsePiperConfig, sparse_piper_attention
+from piper_kernels.attention._piper import dispatch as sparse_dispatch
 from piper_kernels.attention._projected.convrot.int8_sparse_piper import dispatch, ops
-from piper_kernels.attention._sparse_piper import dispatch as sparse_dispatch
 
 _ = ops
 _MINMAX_ROUTING = 0

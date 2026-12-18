@@ -10,8 +10,8 @@ from torch._subclasses.fake_tensor import FakeTensor
 
 from piper_kernels._input_activations import PreparedActivation
 from piper_kernels._validation import tensors_may_overlap, validate_positive_finite_float
-from piper_kernels.attention._sparse_piper import SparsePiperConfig
-from piper_kernels.attention._sparse_piper.validation import (
+from piper_kernels.attention._piper import SparsePiperConfig
+from piper_kernels.attention._piper.validation import (
     validate_block_lengths,
     validate_force_blocks,
     validate_sparse_query_blocks,
