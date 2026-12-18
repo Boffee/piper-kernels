@@ -22,9 +22,9 @@ from ..contracts import (
     SparseValueOperands,
 )
 from .kernels import (
-    int8_sparse_piper_project_key_nvidia_kernel,
-    int8_sparse_piper_project_query_nvidia_kernel,
-    int8_sparse_piper_project_value_nvidia_kernel,
+    int8_piper_project_key_nvidia_kernel,
+    int8_piper_project_query_nvidia_kernel,
+    int8_piper_project_value_nvidia_kernel,
 )
 
 
@@ -65,7 +65,7 @@ def launch_query(
         )
 
         def _launch_grid(row_blocks: int, row_block_offset: int, *, mask_rows: bool) -> None:
-            int8_sparse_piper_project_query_nvidia_kernel[(heads, row_blocks, batch)](
+            int8_piper_project_query_nvidia_kernel[(heads, row_blocks, batch)](
                 input_operand,
                 operands.input_scale,
                 weight_operand,
@@ -120,7 +120,7 @@ def launch_key(
         )
 
         def _launch_grid(row_blocks: int, row_block_offset: int, *, mask_rows: bool) -> None:
-            int8_sparse_piper_project_key_nvidia_kernel[(heads, row_blocks, batch)](
+            int8_piper_project_key_nvidia_kernel[(heads, row_blocks, batch)](
                 input_operand,
                 operands.input_scale,
                 weight_operand,
@@ -177,7 +177,7 @@ def launch_value(
         )
 
         def _launch_grid(row_blocks: int, row_block_offset: int, *, mask_rows: bool) -> None:
-            int8_sparse_piper_project_value_nvidia_kernel[(heads, row_blocks, batch)](
+            int8_piper_project_value_nvidia_kernel[(heads, row_blocks, batch)](
                 input_operand,
                 operands.input_scale,
                 weight_operand,

@@ -12,16 +12,16 @@ from _accelerators import rdna4_available, sparse_piper_native_available
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention._piper import contracts
 from piper_kernels.attention._piper._nvidia import tuning as nv_tuning
-from piper_kernels.attention._projected.convrot.int8_sparse_piper.contracts import (
+from piper_kernels.attention._projected.convrot.int8_piper.contracts import (
     SparseProjectionInputs,
 )
-from piper_kernels.attention._projected.convrot.int8_sparse_piper.reference import (
+from piper_kernels.attention._projected.convrot.int8_piper.reference import (
     reference_project_value,
 )
 from scripts.autotune import engine
-from scripts.autotune.convrot_int8_sparse_piper import _harness as sparse_proj_harness
-from scripts.autotune.convrot_int8_sparse_piper import amd as amd_sparse_proj_stages
-from scripts.autotune.convrot_int8_sparse_piper import nvidia as nv_sparse_proj_stages
+from scripts.autotune.convrot_int8_piper import _harness as sparse_proj_harness
+from scripts.autotune.convrot_int8_piper import amd as amd_sparse_proj_stages
+from scripts.autotune.convrot_int8_piper import nvidia as nv_sparse_proj_stages
 from scripts.autotune.piper_attention import _harness as pa_harness
 from scripts.autotune.piper_attention import amd as amd_stages
 from scripts.autotune.piper_attention import nvidia as nv_stages
@@ -268,7 +268,7 @@ def test_piper_attention_autotune_live_gpu_harness_and_spill_probes() -> None:
             assert spill_bytes == 0
 
 
-def test_convrot_int8_sparse_piper_autotune_stages_and_distinct_plans(
+def test_convrot_int8_piper_autotune_stages_and_distinct_plans(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Verify every active sparse ConvRot projection candidate produces a distinct plan on CPU."""
@@ -320,7 +320,7 @@ def test_convrot_int8_sparse_piper_autotune_stages_and_distinct_plans(
             assert_stage_distinguishes_all_candidates(stage_defn, target, captured, device=cpu)
 
 
-def test_convrot_int8_sparse_piper_value_parity_dense_workloads_and_spill_caps() -> None:
+def test_convrot_int8_piper_value_parity_dense_workloads_and_spill_caps() -> None:
     """Verify V dequantized parity handles BF16 mean ties and Q/K tune both sparse and dense."""
     assert nv_sparse_proj_stages.QUERY.max_spill_bytes == 32
     assert nv_sparse_proj_stages.KEY.max_spill_bytes == 32

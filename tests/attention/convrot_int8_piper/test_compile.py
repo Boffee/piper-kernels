@@ -19,23 +19,23 @@ from triton.experimental.gluon._runtime import GluonASTSource
 
 from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.attention._projected.convrot.int8_sparse_piper import contracts, kernels
-from piper_kernels.attention._projected.convrot.int8_sparse_piper._amd import (
+from piper_kernels.attention._projected.convrot.int8_piper import contracts, kernels
+from piper_kernels.attention._projected.convrot.int8_piper._amd import (
     backend as amd_backend,
 )
-from piper_kernels.attention._projected.convrot.int8_sparse_piper._amd import (
+from piper_kernels.attention._projected.convrot.int8_piper._amd import (
     kernels as amd_kernels,
 )
-from piper_kernels.attention._projected.convrot.int8_sparse_piper._amd import (
+from piper_kernels.attention._projected.convrot.int8_piper._amd import (
     launch as amd_launch,
 )
-from piper_kernels.attention._projected.convrot.int8_sparse_piper._amd import (
+from piper_kernels.attention._projected.convrot.int8_piper._amd import (
     tuning as amd_tuning,
 )
-from piper_kernels.attention._projected.convrot.int8_sparse_piper._nvidia import (
+from piper_kernels.attention._projected.convrot.int8_piper._nvidia import (
     backend as nv_backend,
 )
-from piper_kernels.attention._projected.convrot.int8_sparse_piper._nvidia import (
+from piper_kernels.attention._projected.convrot.int8_piper._nvidia import (
     kernels as nv_kernels,
 )
 
@@ -153,7 +153,7 @@ def _compile_triton_projection(
     with_bias: bool = False,
     emit_summaries: bool = True,
 ):
-    function = getattr(kernels, f"int8_sparse_piper_project_{inputs.operation}_kernel")
+    function = getattr(kernels, f"int8_piper_project_{inputs.operation}_kernel")
     constants = {
         "input_features": inputs.input_features,
         "heads": inputs.heads,
@@ -300,7 +300,7 @@ def _compile_amd_gluon_kernel(  # noqa: PLR0913
     emit_summaries: bool = True,
     input_features: int = 5376,
 ):
-    function = getattr(amd_kernels, f"int8_sparse_piper_project_{operation}_amd_kernel")
+    function = getattr(amd_kernels, f"int8_piper_project_{operation}_amd_kernel")
     gluon_cfg = amd_tuning.match_projection_rule(
         getattr(amd_tuning.ARCH_TUNINGS[architecture], operation),
         head_dim=head_dim,
@@ -452,7 +452,7 @@ def test_amd_gluon_value_compile_variants_keep_zero_spills(
 
 
 def _compile_sparse_kernel(architecture, operation, variant, *, input_features, use_tma):
-    function = getattr(nv_kernels, f"int8_sparse_piper_project_{operation}_nvidia_kernel")
+    function = getattr(nv_kernels, f"int8_piper_project_{operation}_nvidia_kernel")
     constants = {
         "input_features": input_features,
         "heads": 3,

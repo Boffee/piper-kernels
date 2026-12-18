@@ -11,16 +11,16 @@ from _triton_inspection import capture_triton_launches
 
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention import SparsePiperConfig
-from piper_kernels.attention._projected.convrot.int8_sparse_piper import (
+from piper_kernels.attention._projected.convrot.int8_piper import (
     contracts,
     dispatch,
     ops,
     validation,
 )
-from piper_kernels.attention._projected.convrot.int8_sparse_piper._amd import (
+from piper_kernels.attention._projected.convrot.int8_piper._amd import (
     backend as amd_backend,
 )
-from piper_kernels.attention._projected.convrot.int8_sparse_piper.reference import (
+from piper_kernels.attention._projected.convrot.int8_piper.reference import (
     reconstruct_key_center,
 )
 
@@ -371,10 +371,10 @@ def test_h3_projections_match_sampled_fp64_math_through_100k(
             0,
             head_dim=head_dim,
         )
-        k = torch.ops.piper_kernels.convrot_int8_sparse_piper_project_key.default(
+        k = torch.ops.piper_kernels.convrot_int8_piper_project_key.default(
             qdata, scale, weights[1], scales[1], norm, cos, sin, 1e-5, 0, head_dim=head_dim
         )
-        v = torch.ops.piper_kernels.convrot_int8_sparse_piper_project_value.default(
+        v = torch.ops.piper_kernels.convrot_int8_piper_project_value.default(
             qdata,
             scale,
             weights[2],
@@ -437,10 +437,10 @@ def test_h3_chunked_output_matches_materialized_boundary_with_bounded_workspace(
     cos, sin = angles.cos(), angles.sin()
     query_args = qdata, scale, weights[0], scales[0], norm, cos, sin, 1e-5, head_dim**-0.5
     q = dispatch.launch_query_projection_range(*query_args, 0, head_dim=head_dim)
-    k = torch.ops.piper_kernels.convrot_int8_sparse_piper_project_key.default(
+    k = torch.ops.piper_kernels.convrot_int8_piper_project_key.default(
         qdata, scale, weights[1], scales[1], norm, cos, sin, 1e-5, 0, head_dim=head_dim
     )
-    v = torch.ops.piper_kernels.convrot_int8_sparse_piper_project_value.default(
+    v = torch.ops.piper_kernels.convrot_int8_piper_project_value.default(
         qdata,
         scale,
         weights[2],
@@ -478,7 +478,7 @@ def test_h3_chunked_output_matches_materialized_boundary_with_bounded_workspace(
     with capture_triton_launches() as launched:
         with torch.cuda.stream(stream):
             ops = torch.ops.piper_kernels
-            actual = ops.convrot_int8_sparse_piper_projected_query_attention_output.default(
+            actual = ops.convrot_int8_piper_projected_query_attention_output.default(
                 *query_args, *attention_tail, *projection_args, chunk_rows
             )
         stream.synchronize()
@@ -885,10 +885,10 @@ def test_amd_triton_fallbacks_cover_odd_d64_heads_unaligned_width_and_rotary():
         q_out = dispatch.launch_query_projection_range(
             qdata, scale, w, ws, norm, cos, sin, 1e-5, head_dim**-0.5, 0, head_dim=head_dim
         )
-        k_out = torch.ops.piper_kernels.convrot_int8_sparse_piper_project_key.default(
+        k_out = torch.ops.piper_kernels.convrot_int8_piper_project_key.default(
             qdata, scale, w, ws, norm, cos, sin, 1e-5, 0, head_dim=head_dim
         )
-        v_out = torch.ops.piper_kernels.convrot_int8_sparse_piper_project_value.default(
+        v_out = torch.ops.piper_kernels.convrot_int8_piper_project_value.default(
             qdata, scale, w, ws, head_dim=head_dim
         )
         assert torch.isfinite(q_out[1]).all()

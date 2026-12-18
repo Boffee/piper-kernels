@@ -395,7 +395,7 @@ def test_gpu_magi2_refiner_layout_block_lengths_empty_rows_and_no_scoring_launch
         "sparse_piper_tiled_radix_select_packed_routes_kernel",
     )
     assert not any(any(bad in name for bad in forbidden) for name in launched), launched
-    assert any("sparse_piper_attention_" in name for name in launched), launched
+    assert any("piper_attention_" in name for name in launched), launched
 
     for blk, valid_len in enumerate(block_lengths.tolist()):
         sl = slice(blk * 64, blk * 64 + valid_len)
@@ -634,7 +634,7 @@ def test_gpu_fused_convrot_int8_projected_attention_zero_keep_routes(
             torch.cuda.synchronize()
 
         assert fast_out is res_fast
-        assert any("sparse_piper_attention_" in name for name in launched), launched
+        assert any("piper_attention_" in name for name in launched), launched
         assert not any(
             "radix_select" in name or "_scatter_force_block_bits" in name for name in launched
         )
@@ -805,7 +805,7 @@ def test_gpu_fused_convrot_int8_zero_keep_routes_with_coarse_residual() -> None:
             )
             torch.cuda.synchronize()
 
-        assert any("sparse_piper_attention_" in name for name in launched), launched
+        assert any("piper_attention_" in name for name in launched), launched
         assert not any(
             "radix_select" in name or "_scatter_force_block_bits" in name for name in launched
         )

@@ -77,7 +77,7 @@ def _load_row_tile(
         "heads_inner",
     )
 )
-def sparse_piper_quantize_value_per_tile_kernel(
+def piper_quantize_value_per_tile_kernel(
     value_ptr,
     value_mean_ptr,
     value_scale_ptr,

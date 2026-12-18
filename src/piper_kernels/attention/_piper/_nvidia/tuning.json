@@ -32,8 +32,8 @@
         "arch": "sm120",
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
-        "git": "6d22715c",
-        "src_hash": "96593a9284cc",
+        "git": "c7b365ce",
+        "src_hash": "17e96249f415",
         "zero_spill": true
       },
       "attention": {
@@ -42,8 +42,8 @@
         "arch": "sm120",
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
-        "git": "6d22715c",
-        "src_hash": "96593a9284cc",
+        "git": "c7b365ce",
+        "src_hash": "17e96249f415",
         "zero_spill": true
       },
       "prep": {
@@ -52,8 +52,8 @@
         "arch": "sm120",
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
-        "git": "6d22715c",
-        "src_hash": "96593a9284cc",
+        "git": "c7b365ce",
+        "src_hash": "17e96249f415",
         "zero_spill": true
       }
     },

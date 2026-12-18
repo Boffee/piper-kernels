@@ -266,7 +266,7 @@ def test_compiled_implementation_resets_compiler_cache_on_exit(monkeypatch, envi
         "sparse_piper",
         "convrot_int8_linear",
         "convrot_int8_conv3d",
-        "convrot_int8_sparse_piper",
+        "convrot_int8_piper",
     ],
 )
 def test_supports_native_backend_resolves_all_suite_backends(backend: NativeBackend) -> None:

@@ -13,7 +13,7 @@ from _accelerators import (
 from torch.utils._python_dispatch import TorchDispatchMode
 
 from piper_kernels.attention import SparsePiperConfig
-from piper_kernels.attention._projected.convrot.int8_sparse_piper import ops as output_fusion
+from piper_kernels.attention._projected.convrot.int8_piper import ops as output_fusion
 
 from .test_attention import (
     _HEAD_DIM,

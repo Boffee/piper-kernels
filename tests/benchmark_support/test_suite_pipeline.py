@@ -11,7 +11,7 @@ from lib import suite_pipeline as pipeline
 from lib.cases import PipelineCase
 from torch._subclasses.fake_tensor import FakeTensorMode
 
-from piper_kernels.attention._projected.convrot.int8_sparse_piper import ops as fused_output
+from piper_kernels.attention._projected.convrot.int8_piper import ops as fused_output
 
 
 def _case(**overrides):

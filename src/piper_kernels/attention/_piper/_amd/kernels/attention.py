@@ -999,7 +999,7 @@ def _run_amd_subtile_window(
 
 
 @gluon.jit(do_not_specialize=_AMD_DO_NOT_SPECIALIZE)
-def sparse_piper_attention_amd_kernel(
+def piper_attention_amd_kernel(
     query_ptr,
     key_ptr,
     value_ptr,
@@ -1390,4 +1390,4 @@ def sparse_piper_attention_amd_kernel(
     )
 
 
-__all__ = ["sparse_piper_attention_amd_kernel"]
+__all__ = ["piper_attention_amd_kernel"]

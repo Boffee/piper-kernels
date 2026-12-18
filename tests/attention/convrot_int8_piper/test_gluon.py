@@ -11,21 +11,21 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 
 from piper_kernels._triton._nvidia import tma as gluon_tma
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.attention._projected.convrot.int8_sparse_piper import (
+from piper_kernels.attention._projected.convrot.int8_piper import (
     contracts,
     dispatch,
     ops,
 )
-from piper_kernels.attention._projected.convrot.int8_sparse_piper._nvidia import (
+from piper_kernels.attention._projected.convrot.int8_piper._nvidia import (
     backend as nv_backend,
 )
-from piper_kernels.attention._projected.convrot.int8_sparse_piper._nvidia import (
+from piper_kernels.attention._projected.convrot.int8_piper._nvidia import (
     launch as nv_launch,
 )
-from piper_kernels.attention._projected.convrot.int8_sparse_piper._nvidia import (
+from piper_kernels.attention._projected.convrot.int8_piper._nvidia import (
     tuning as nv_tuning,
 )
-from piper_kernels.attention._projected.convrot.int8_sparse_piper.reference import (
+from piper_kernels.attention._projected.convrot.int8_piper.reference import (
     reconstruct_key_center,
 )
 
@@ -285,10 +285,10 @@ def test_public_sparse_ops_dispatch_gluon_and_tail_launches_on_hardware(
                 *ops, 1e-5, 128**-0.5, _MINMAX_ROUTING, lengths, head_dim=128
             )
         if operation == "key":
-            return torch.ops.piper_kernels.convrot_int8_sparse_piper_project_key.default(
+            return torch.ops.piper_kernels.convrot_int8_piper_project_key.default(
                 *ops, 1e-5, _MINMAX_ROUTING, lengths, head_dim=128
             )
-        return torch.ops.piper_kernels.convrot_int8_sparse_piper_project_value.default(
+        return torch.ops.piper_kernels.convrot_int8_piper_project_value.default(
             *ops[:4], lengths, head_dim=128
         )
 
@@ -309,11 +309,11 @@ def test_public_sparse_ops_dispatch_gluon_and_tail_launches_on_hardware(
     )
     aligned_launches = trace(operands, block_lengths)
     if plan.uses_gluon:
-        assert aligned_launches.count(f"int8_sparse_piper_project_{operation}_nvidia_kernel") == 2
-        assert f"int8_sparse_piper_project_{operation}_kernel" not in aligned_launches
+        assert aligned_launches.count(f"int8_piper_project_{operation}_nvidia_kernel") == 2
+        assert f"int8_piper_project_{operation}_kernel" not in aligned_launches
     else:
-        assert f"int8_sparse_piper_project_{operation}_nvidia_kernel" not in aligned_launches
-        assert f"int8_sparse_piper_project_{operation}_kernel" in aligned_launches
+        assert f"int8_piper_project_{operation}_nvidia_kernel" not in aligned_launches
+        assert f"int8_piper_project_{operation}_kernel" in aligned_launches
 
     unaligned_sequence = 256 if with_block_lengths else 193
     unaligned_lengths = (
@@ -325,13 +325,13 @@ def test_public_sparse_ops_dispatch_gluon_and_tail_launches_on_hardware(
         "cuda", batch=2, sequence=unaligned_sequence, input_features=272, rotary_dim=96
     )
     triton_launches = trace(unaligned, unaligned_lengths)
-    assert f"int8_sparse_piper_project_{operation}_nvidia_kernel" not in triton_launches
-    assert f"int8_sparse_piper_project_{operation}_kernel" in triton_launches
+    assert f"int8_piper_project_{operation}_nvidia_kernel" not in triton_launches
+    assert f"int8_piper_project_{operation}_kernel" in triton_launches
 
 
 @pytest.mark.parametrize("operation", ["query", "key", "value"])
 def test_sm120_tma_launches_use_descriptors_and_skip_empty_batches(monkeypatch, operation):
-    function = getattr(nv_launch, f"int8_sparse_piper_project_{operation}_nvidia_kernel")
+    function = getattr(nv_launch, f"int8_piper_project_{operation}_nvidia_kernel")
     kernel = MagicMock()
     monkeypatch.setattr(nv_launch, function.__name__, kernel)
     monkeypatch.setattr(torch.cuda, "device", lambda _device=None: nullcontext())
@@ -555,8 +555,8 @@ def test_unaligned_projections_use_the_triton_fallback(operation, operand_index,
     with capture_triton_launches() as launched:
         _launch(nv_backend.BACKEND, operation, operands, actual, window=(0, 193))
         torch.cuda.synchronize()
-    assert f"int8_sparse_piper_project_{operation}_nvidia_kernel" not in launched
-    assert f"int8_sparse_piper_project_{operation}_kernel" in launched
+    assert f"int8_piper_project_{operation}_nvidia_kernel" not in launched
+    assert f"int8_piper_project_{operation}_kernel" in launched
     for left, right in zip(actual, expected, strict=True):
         torch.testing.assert_close(left, right, rtol=0, atol=0)
 

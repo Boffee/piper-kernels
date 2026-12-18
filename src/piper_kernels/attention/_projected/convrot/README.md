@@ -3,7 +3,7 @@
 For public usage, see [projected attention](../../../../../docs/attention.md#projected-attention).
 `piper_kernels.projected_attention` dispatches eligible `ConvRotInt8Tensor` blocks directly
 to the unified K64 fused projection and bounded attention-to-output kernels in
-[`int8_sparse_piper/`](int8_sparse_piper/): Q/K/V projection, per-head RMSNorm, split-half
+[`int8_piper/`](int8_piper/): Q/K/V projection, per-head RMSNorm, split-half
 RoPE, signed-Hadamard smoothing, INT8 Q/K/V quantization, bounded query-window attention
 (dense, causal, sliding-window, cross-attention, or block-sparse), ConvRot INT8 output
 projection, and optional in-place gated residual addition.
@@ -34,11 +34,11 @@ fused FP32 passes without sequence-wide reductions or intermediate BF16 K scratc
 Both dense and sparse ConvRot INT8 `projected_attention` execute through the same four
 custom ops in the `piper_kernels` namespace:
 
-- `convrot_int8_sparse_piper_project_key` (with `emit_summaries=False` for dense)
-- `convrot_int8_sparse_piper_project_value`
-- `convrot_int8_sparse_piper_projected_query_attention_output` (with `is_dense=True`,
+- `convrot_int8_piper_project_key` (with `emit_summaries=False` for dense)
+- `convrot_int8_piper_project_value`
+- `convrot_int8_piper_projected_query_attention_output` (with `is_dense=True`,
   `is_causal`, `window_left`, `window_right` for dense)
-- `convrot_int8_sparse_piper_projected_query_attention_residual_add_`
+- `convrot_int8_piper_projected_query_attention_residual_add_`
 
 Validation reads host metadata only. Fake execution allocates outputs without hardware
 selection or tensor-content checks; see the
@@ -52,11 +52,11 @@ attention-to-output pipeline (`_projected/_pipeline.py`). Typed backend methods 
 caller-owned buffers; target launch choices live in separate NVIDIA/RDNA4 modules. On
 NVIDIA, D128 projections run Gluon kernels built from shared
 [fragments](_nvidia/_fragments.py) using `cp.async` copies on SM8x and TMA loads on SM120,
-with declarative JSON-backed [tuning](int8_sparse_piper/_nvidia/tuning.py). On AMD RDNA4,
+with declarative JSON-backed [tuning](int8_piper/_nvidia/tuning.py). On AMD RDNA4,
 aligned D64/D128 Q/K/V projections run Gluon kernels built from shared 4x2 wave32
 [fragments](_amd/_fragments.py) and declarative JSON-backed
-[tuning](int8_sparse_piper/_amd/tuning.py), falling back to shared Triton launchers
-otherwise. [`int8_sparse_piper/dispatch.py`](int8_sparse_piper/dispatch.py) provides
+[tuning](int8_piper/_amd/tuning.py), falling back to shared Triton launchers
+otherwise. [`int8_piper/dispatch.py`](int8_piper/dispatch.py) provides
 optional selection for eligibility checks and required selection for validated execution.
 
 K/V remain global. Q is projected window-by-window with global RoPE positions and global
@@ -76,7 +76,7 @@ pipeline, including output storage and workspace, with the
 ## In-place residual adds and head slicing
 
 When `projected_attention` receives `residual` and `out=residual`, both dense and sparse
-paths call `convrot_int8_sparse_piper_projected_query_attention_residual_add_`, which uses
+paths call `convrot_int8_piper_projected_query_attention_residual_add_`, which uses
 `base`'s dtype as the output dtype and adds `gate[gate_indices] * projection` into `base`
 without allocating a full-size output.
 

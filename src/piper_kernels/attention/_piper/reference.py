@@ -1,4 +1,4 @@
-"""Portable K64+V64 quantized, exact sparse, coarse, and LSE-merge references for Piper."""
+"""Portable K64+V64 quantized, exact sparse, and coarse references for Piper."""
 
 from __future__ import annotations
 
@@ -17,7 +17,6 @@ from ._budget import (
     _normalize_ratio_profile,
     _resolve_route_layout,
 )
-from ._launch import pytorch_merge_attention_lse as reference_merge_attention_lse
 from ._routing import PackedRoutes, packed_routes_from_sequences
 from .contracts import TILE_ROWS as _BLOCK_ROWS
 from .contracts import PreparedSparseOperands, routing_mode_from_name
@@ -874,7 +873,6 @@ __all__ = [
     "mean_pool_block_values",
     "prepare_reference_sparse_attention",
     "reference_exact_sparse_attention",
-    "reference_merge_attention_lse",
     "reference_piper_attention",
     "reference_sparse_piper_attention",
 ]

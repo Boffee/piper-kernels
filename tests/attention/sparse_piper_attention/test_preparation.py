@@ -230,7 +230,7 @@ def test_fused_qk_compilation_is_reused_across_sequence_shapes(preparation, head
 
     for kernel_name in (
         "sparse_piper_quantize_query_with_summary_kernel",
-        "sparse_piper_quantize_value_per_tile_kernel",
+        "piper_quantize_value_per_tile_kernel",
         "sage_quantize_query_per_token_kernel",
     ):
         functions = [info["function"] for info in records if info.get("name") == kernel_name]

@@ -25,8 +25,8 @@ from piper_kernels.ops._linear.convrot.int8 import ops as int8_linear_ops
 from piper_kernels.weights._convrot.int8 import ConvRotInt8Tensor
 
 from . import reference
-from .convrot.int8_sparse_piper import dispatch as sparse_fusion_backend
-from .convrot.int8_sparse_piper import ops as sparse_ops
+from .convrot.int8_piper import dispatch as sparse_fusion_backend
+from .convrot.int8_piper import ops as sparse_ops
 from .validation import ACTIVATION_DTYPES, ProjectedAttentionPlan, is_convrot_int8
 
 _FAST_NORM_AND_BIAS_DTYPES = (torch.float16, torch.bfloat16, torch.float32)

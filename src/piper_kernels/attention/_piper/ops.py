@@ -31,7 +31,6 @@ from .validation import (
     decode_op_window,
     validate_coarse_residual_inputs,
     validate_force_blocks,
-    validate_lse_waves,
     validate_op_window_bound,
     validate_piper_attention_inputs,
     validate_sparse_attention_inputs,
@@ -231,46 +230,6 @@ def piper_attention(
         sinks,
     )
     return (output, lse) if return_lse else output
-
-
-def merge_attention_lse(
-    outputs: Sequence[torch.Tensor],
-    lses: Sequence[torch.Tensor],
-    *,
-    sinks: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Merge multi-wave attention outputs, natural-log LSE values, and optional sinks.
-
-    Args:
-        outputs: Non-empty sequence of strided attention outputs sharing shape
-            ``[..., head_dim]`` (at least 1-D), device, and dtype in
-            ``{float16, bfloat16, float32, float64}``.
-        lses: Matching-length sequence of strided natural-log LSE tensors sharing
-            shape ``outputs[0].shape[:-1]`` and device, each independently using a dtype
-            in ``{float16, bfloat16, float32, float64}``.
-        sinks: Optional strided natural-log attention sink tensor on the same device
-            with dtype in ``{float16, bfloat16, float32, float64}`` and same-rank shape
-            matching or broadcasting (via size-1 axes, e.g., ``[1, 1, H]`` for
-            ``[B, S, H]``) to ``outputs[0].shape[:-1]``. Adds ``exp(sinks)`` once to
-            the merged softmax denominator with zero value contribution.
-
-    Returns:
-        ``(merged_out, merged_lse)`` with ``merged_out`` cast back to
-        ``outputs[0].dtype`` and ``merged_lse`` in ``float64`` if any input uses
-        ``float64``, otherwise ``float32``. Accumulates under disabled autocast with
-        exact ``-inf`` wave/sink masking and ``NaN`` propagation (``+inf`` LSE or sink
-        yields ``NaN``), supporting differentiable autograd, eager execution, and
-        ``torch.compile(fullgraph=True)``.
-    """
-    ref_shape, ref_dtype, ref_device = validate_lse_waves(outputs, lses, sinks)
-    return dispatch.run_merge_attention_lse(
-        outputs,
-        lses,
-        sinks=sinks,
-        ref_shape=ref_shape,
-        ref_dtype=ref_dtype,
-        ref_device=ref_device,
-    )
 
 
 @dataclass(frozen=True, slots=True, init=False, repr=False)
@@ -590,7 +549,6 @@ def _sparse_piper_attention_op_fake(
 
 __all__ = [
     "SparsePiperConfig",
-    "merge_attention_lse",
     "piper_attention",
     "sparse_piper_attention",
     "sparse_piper_coarse_residual",

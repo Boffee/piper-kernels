@@ -19,29 +19,29 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention import SparsePiperConfig
 from piper_kernels.attention._projected.convrot._launch import resolve_row_block_launches
-from piper_kernels.attention._projected.convrot.int8_sparse_piper import (
+from piper_kernels.attention._projected.convrot.int8_piper import (
     _launch as shared_launch,
 )
-from piper_kernels.attention._projected.convrot.int8_sparse_piper import (
+from piper_kernels.attention._projected.convrot.int8_piper import (
     contracts,
     dispatch,
     ops,
     reference,
     validation,
 )
-from piper_kernels.attention._projected.convrot.int8_sparse_piper._amd import (
+from piper_kernels.attention._projected.convrot.int8_piper._amd import (
     backend as amd_backend,
 )
-from piper_kernels.attention._projected.convrot.int8_sparse_piper._amd import (
+from piper_kernels.attention._projected.convrot.int8_piper._amd import (
     launch as amd_launch,
 )
-from piper_kernels.attention._projected.convrot.int8_sparse_piper._amd import (
+from piper_kernels.attention._projected.convrot.int8_piper._amd import (
     tuning as amd_tuning,
 )
-from piper_kernels.attention._projected.convrot.int8_sparse_piper._nvidia import (
+from piper_kernels.attention._projected.convrot.int8_piper._nvidia import (
     backend as nvidia_backend,
 )
-from piper_kernels.attention._projected.convrot.int8_sparse_piper._nvidia import (
+from piper_kernels.attention._projected.convrot.int8_piper._nvidia import (
     tuning as nvidia_tuning,
 )
 from piper_kernels.ops._linear.convrot.int8 import reference as linear_reference
@@ -93,11 +93,11 @@ def _call(
             *operands, 1e-6, head_dim**-0.5, routing, None, head_dim=head_dim, bias=bias
         )
     if operation == "key":
-        return torch.ops.piper_kernels.convrot_int8_sparse_piper_project_key.default(
+        return torch.ops.piper_kernels.convrot_int8_piper_project_key.default(
             *operands, 1e-6, routing, None, head_dim=head_dim, bias=bias
         )
     qdata, scale, weight, weight_scale, *_ = operands
-    return torch.ops.piper_kernels.convrot_int8_sparse_piper_project_value.default(
+    return torch.ops.piper_kernels.convrot_int8_piper_project_value.default(
         qdata,
         scale,
         weight,
@@ -506,9 +506,9 @@ def _capture_projection(
     backend_kind, arch = target_spec
     _mock_target(monkeypatch, backend_kind, arch, platform="linux")
     functions = {
-        "query": shared_launch.int8_sparse_piper_project_query_kernel,
-        "key": shared_launch.int8_sparse_piper_project_key_kernel,
-        "value": shared_launch.int8_sparse_piper_project_value_kernel,
+        "query": shared_launch.int8_piper_project_query_kernel,
+        "key": shared_launch.int8_piper_project_key_kernel,
+        "value": shared_launch.int8_piper_project_value_kernel,
     }
     function = functions[operation]
     kernel = MagicMock()

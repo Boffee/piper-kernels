@@ -37,7 +37,7 @@ def _assert_sparse_tile_contract(
 
 
 @triton.jit
-def int8_sparse_piper_project_query_kernel(
+def int8_piper_project_query_kernel(
     input_ptr,
     input_scale_ptr,
     weight_ptr,
@@ -144,7 +144,7 @@ def int8_sparse_piper_project_query_kernel(
 
 
 @triton.jit
-def int8_sparse_piper_project_key_kernel(
+def int8_piper_project_key_kernel(
     input_ptr,
     input_scale_ptr,
     weight_ptr,
@@ -247,7 +247,7 @@ def int8_sparse_piper_project_key_kernel(
 
 
 @triton.jit
-def int8_sparse_piper_project_value_kernel(
+def int8_piper_project_value_kernel(
     input_ptr,
     input_scale_ptr,
     weight_ptr,
@@ -325,7 +325,7 @@ def int8_sparse_piper_project_value_kernel(
 
 
 __all__ = [
-    "int8_sparse_piper_project_key_kernel",
-    "int8_sparse_piper_project_query_kernel",
-    "int8_sparse_piper_project_value_kernel",
+    "int8_piper_project_key_kernel",
+    "int8_piper_project_query_kernel",
+    "int8_piper_project_value_kernel",
 ]
