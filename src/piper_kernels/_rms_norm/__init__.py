@@ -17,26 +17,28 @@ from .dispatch import (
     rms_norm_impl,
     rms_norm_triton,
 )
-from .kernels import rms_norm_kernel
-from .reference import NormGateType, ResidualScaleMode, rms_norm_reference
+from .kernels import apply_rms_scale_and_gate, eval_norm_gate, rms_norm_kernel
+from .reference import NormGateType, rms_norm_reference
 from .validation import (
     Norm,
     NormName,
     validate_norm_instance,
     validate_rms_norm,
     validate_rms_norm_residual,
+    validate_rms_norm_weight,
 )
 
 __all__ = [
     "Norm",
     "NormGateType",
     "NormName",
-    "ResidualScaleMode",
+    "apply_rms_scale_and_gate",
     "can_launch_rms_norm",
     "collapse_1d_elem_stride",
     "collapse_2d_row_stride",
     "collapse_outer_dims",
     "collapse_outer_dims_with_residual",
+    "eval_norm_gate",
     "rms_norm",
     "rms_norm_impl",
     "rms_norm_kernel",
@@ -45,4 +47,5 @@ __all__ = [
     "validate_norm_instance",
     "validate_rms_norm",
     "validate_rms_norm_residual",
+    "validate_rms_norm_weight",
 ]

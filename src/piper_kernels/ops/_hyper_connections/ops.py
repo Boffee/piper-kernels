@@ -8,7 +8,7 @@ import torch
 from torch._guards import detect_fake_mode
 from torch.autograd import forward_ad
 
-from piper_kernels._rms_norm import Norm, ResidualScaleMode
+from piper_kernels._rms_norm import Norm
 from piper_kernels._validation import PrevalidationSlot, is_fake_or_compiling, reject_autograd
 from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
 
@@ -16,17 +16,21 @@ from . import dispatch
 from .reference import (
     hc_gate_mix_reference,
     hc_prepare_reference,
-    mhc_combine_reference,
     mhc_prepare_reference,
+    stream_combine_reference,
+    stream_step_reference,
 )
 from .validation import (
     HcPrepareSpec,
     HcPrologue,
+    ResidualScaleMode,
+    StreamStepSpec,
     require_supported_hyper_connections_device,
     validate_hc_gate_mix,
     validate_hc_prepare,
-    validate_mhc_combine,
     validate_mhc_prepare,
+    validate_stream_combine,
+    validate_stream_step,
 )
 
 
@@ -382,8 +386,6 @@ def _call_hc_prepare_reference(
         residual=prologue.residual,
         residual_scale=prologue.residual_scale,
         residual_scale_mode=prologue.residual_scale_mode,
-        residual_aux=prologue.residual_aux,
-        residual_aux_gate=prologue.residual_aux_gate,
         norm=prologue.norm,
     )
 
@@ -479,8 +481,6 @@ def hc_prepare(
     residual: torch.Tensor | None = None,
     residual_scale: torch.Tensor | None = None,
     residual_scale_mode: ResidualScaleMode = "identity",
-    residual_aux: torch.Tensor | None = None,
-    residual_aux_gate: torch.Tensor | None = None,
     norm: Norm | None = None,
 ) -> torch.Tensor: ...
 
@@ -500,8 +500,6 @@ def hc_prepare(
     residual: torch.Tensor | None = None,
     residual_scale: torch.Tensor | None = None,
     residual_scale_mode: ResidualScaleMode = "identity",
-    residual_aux: torch.Tensor | None = None,
-    residual_aux_gate: torch.Tensor | None = None,
     norm: Norm | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]: ...
 
@@ -521,8 +519,6 @@ def hc_prepare(
     residual: torch.Tensor | None = None,
     residual_scale: torch.Tensor | None = None,
     residual_scale_mode: ResidualScaleMode = "identity",
-    residual_aux: torch.Tensor | None = None,
-    residual_aux_gate: torch.Tensor | None = None,
     norm: Norm | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]: ...
 
@@ -541,8 +537,6 @@ def hc_prepare(  # noqa: PLR0913
     residual: torch.Tensor | None = None,
     residual_scale: torch.Tensor | None = None,
     residual_scale_mode: ResidualScaleMode = "identity",
-    residual_aux: torch.Tensor | None = None,
-    residual_aux_gate: torch.Tensor | None = None,
     norm: Norm | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Compute fused low-rank gated Hyper-Connections stream mixing (and optional write gates).
@@ -592,10 +586,6 @@ def hc_prepare(  # noqa: PLR0913
             (requires ``residual``; broadcasts ``input`` ``[..., hidden_dim]`` across streams).
         residual_scale_mode: ``"identity"`` (default) or ``"hc_sigmoid"``
             (``2 * sigmoid(residual_scale / num_streams)``).
-        residual_aux: Optional auxiliary branch delta matching ``input`` shape (requires
-            ``residual``).
-        residual_aux_gate: Optional scalar gate ``[...]`` or ``[..., 1]`` applied as
-            ``sigmoid(residual_aux_gate) * residual_aux`` (requires ``residual_aux``).
         norm: Optional ungated :meth:`Norm.rms` specification applied per stream before
             down/up/mix (supporting 1-D ``[hidden_dim]`` or 2-D
             ``[num_streams, hidden_dim]`` weights and ``weight_offset``).
@@ -619,8 +609,6 @@ def hc_prepare(  # noqa: PLR0913
         residual=residual,
         residual_scale=residual_scale,
         residual_scale_mode=residual_scale_mode,
-        residual_aux=residual_aux,
-        residual_aux_gate=residual_aux_gate,
         norm=norm,
     )
     if isinstance(down_weight, ConvRotInt8Tensor) and isinstance(up_weight, ConvRotInt8Tensor):
@@ -753,7 +741,7 @@ def mhc_prepare(
     Returns:
         ``(branch_in, h_res, h_post)`` where ``branch_in`` has shape ``[..., H]`` in
         ``input.dtype``, ``h_res`` has shape ``[..., G, G]`` in ``float32``, and ``h_post``
-        has shape ``[..., G]`` in ``float32`` (matching :func:`mhc_combine` argument
+        has shape ``[..., G]`` in ``float32`` (matching :func:`stream_step` argument
         order).
     """
     x = input
@@ -810,66 +798,298 @@ def mhc_prepare(
     )
 
 
-def mhc_combine(
-    input: torch.Tensor,  # noqa: A002 - match torch.nn.functional input naming
-    branch_out: torch.Tensor,
-    h_res: torch.Tensor,
-    h_post: torch.Tensor,
-    *,
-    out: torch.Tensor | None = None,
-) -> torch.Tensor:
-    """Compute fused FP32-accumulated ``h_res @ input + h_post * branch_out`` over mHC streams.
+def _resolve_norm_neg_conj(norm: Norm | None) -> Norm | None:
+    if norm is None or norm._weight is None:
+        return norm
+    return Norm.rms(
+        _resolve_neg_conj(norm._weight),
+        eps=norm._eps_opt,
+        weight_offset=norm._weight_offset_opt,
+    )
 
-    Supports both out-of-place (``out=None`` or disjoint ``out``) and zero-extra-VRAM
-    in-place (``out=input``) stream updates.
+
+def stream_combine(
+    streams: torch.Tensor,
+    h_pre: torch.Tensor,
+    *,
+    norm: Norm | None = None,
+) -> torch.Tensor:
+    """Combine multi-stream activations ``sum_g(h_pre[..., g] * streams[..., g, :])`` (+ RMSNorm).
+
+    Supports both static per-layer weights ``h_pre: [G]`` (e.g. Wide Residual) and
+    per-token dynamic weights ``h_pre: [..., G]`` (e.g. mHC / layer-bank aggregation),
+    accumulating in FP32 and optionally fusing ungated :meth:`Norm.rms` in a single
+    GPU pass without materializing the unnormalized combined vector.
 
     Args:
-        input: Multi-stream residual tensor ``[..., num_streams, hidden_dim]`` in
+        streams: Multi-stream residual tensor ``[..., num_streams, hidden_dim]`` in
             ``float16``, ``bfloat16``, or ``float32``.
-        branch_out: Sublayer output tensor ``[..., hidden_dim]`` matching ``input.dtype``
-            or ``float32``.
-        h_res: Per-token stream mixing matrix ``[..., num_streams, num_streams]`` in
-            ``float32`` or ``input.dtype``.
-        h_post: Per-token write-back weights ``[..., num_streams]`` in ``float32``
-            or ``input.dtype``.
-        out: Optional caller-owned destination tensor ``[..., num_streams, hidden_dim]``
-            in ``input.dtype``. Must be non-overlapping internally, disjoint from
-            ``branch_out``, ``h_res``, and ``h_post``, and either disjoint from ``input``
-            or an identical full alias of ``input``. Eager calls validate these aliasing
-            and mutability constraints up front; under ``torch.compile``, callers must
-            uphold them as preconditions (matching :func:`rms_norm`).
+        h_pre: Stream read weights ``[num_streams]`` (static) or ``[..., num_streams]``
+            (per-token) on ``streams.device`` matching ``streams.dtype`` or ``float32``.
+        norm: Optional ungated :meth:`Norm.rms` specification with 1-D weight
+            ``[hidden_dim]`` (or ``weight=None``) applied to the combined vector in FP32.
 
     Returns:
-        Updated multi-stream tensor ``[..., num_streams, hidden_dim]`` in ``input.dtype``
-        (``out`` when provided).
+        Combined activations ``[..., hidden_dim]`` in ``streams.dtype``.
     """
-    x = input
-    validate_mhc_combine(x, branch_out, h_res, h_post, out=out)
-
-    all_tensors = tuple(t for t in (x, branch_out, h_res, h_post, out) if t is not None)
+    h_pre_is_static, resolved_norm = validate_stream_combine(streams, h_pre, norm=norm)
+    leading = streams.shape[:-2]
+    hidden_dim = streams.shape[-1]
+    norm_weight = None if resolved_norm is None else resolved_norm._weight
+    all_tensors = tuple(t for t in (streams, h_pre, norm_weight) if t is not None)
     needs_grad = _needs_autograd(all_tensors)
     return_empty, is_compiling, can_triton = _check_runtime_mode(
-        x.device,
+        streams.device,
         all_tensors,
-        op_name="mhc_combine",
+        op_name="stream_combine",
         needs_grad=needs_grad,
-        is_empty=x.numel() == 0,
+        is_empty=streams.numel() == 0,
     )
     if return_empty:
-        return torch.empty(x.shape, dtype=x.dtype, device=x.device) if out is None else out
-    if can_triton and dispatch.can_launch_mhc_combine(x, branch_out, h_res, h_post, out=out):
+        return torch.empty((*leading, hidden_dim), dtype=streams.dtype, device=streams.device)
+    if can_triton and dispatch.can_launch_stream_combine(
+        streams, h_pre, h_pre_is_static=h_pre_is_static
+    ):
         if is_compiling:
-            x = _resolve_neg_conj(x)
+            streams = _resolve_neg_conj(streams)
+            h_pre = _resolve_neg_conj(h_pre)
+            resolved_norm = _resolve_norm_neg_conj(resolved_norm)
+        return dispatch.stream_combine_triton(
+            streams,
+            h_pre,
+            h_pre_is_static=h_pre_is_static,
+            norm=resolved_norm,
+        )
+    return stream_combine_reference(streams, h_pre, norm=resolved_norm)
+
+
+@overload
+def stream_step(
+    streams: torch.Tensor,
+    branch_out: torch.Tensor,
+    h_res: torch.Tensor | None,
+    h_post: torch.Tensor,
+    h_pre: None = None,
+    *,
+    norm: None = None,
+    h_pre_aux: None = None,
+    norm_aux: None = None,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor: ...
+
+
+@overload
+def stream_step(
+    streams: torch.Tensor,
+    branch_out: torch.Tensor,
+    h_res: torch.Tensor | None,
+    h_post: torch.Tensor,
+    h_pre: torch.Tensor,
+    *,
+    norm: Norm | None = None,
+    h_pre_aux: None = None,
+    norm_aux: None = None,
+    out: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]: ...
+
+
+@overload
+def stream_step(
+    streams: torch.Tensor,
+    branch_out: torch.Tensor,
+    h_res: torch.Tensor | None,
+    h_post: torch.Tensor,
+    h_pre: torch.Tensor,
+    *,
+    norm: Norm | None = None,
+    h_pre_aux: torch.Tensor,
+    norm_aux: Norm | None = None,
+    out: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]: ...
+
+
+@overload
+def stream_step(
+    streams: torch.Tensor,
+    branch_out: torch.Tensor,
+    h_res: torch.Tensor | None,
+    h_post: torch.Tensor,
+    h_pre: torch.Tensor | None = None,
+    *,
+    norm: Norm | None = None,
+    h_pre_aux: torch.Tensor | None = None,
+    norm_aux: Norm | None = None,
+    out: torch.Tensor | None = None,
+) -> (
+    torch.Tensor
+    | tuple[torch.Tensor, torch.Tensor]
+    | tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+): ...
+
+
+def stream_step(
+    streams: torch.Tensor,
+    branch_out: torch.Tensor,
+    h_res: torch.Tensor | None,
+    h_post: torch.Tensor,
+    h_pre: torch.Tensor | None = None,
+    *,
+    norm: Norm | None = None,
+    h_pre_aux: torch.Tensor | None = None,
+    norm_aux: Norm | None = None,
+    out: torch.Tensor | None = None,
+) -> (
+    torch.Tensor
+    | tuple[torch.Tensor, torch.Tensor]
+    | tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+):
+    """Fused multi-stream residual update with optional 1-or-2 reads and independent RMSNorm(s).
+
+    Computes ``updated = (res_term + h_post * branch_out).to(streams.dtype)`` in FP32
+    (supporting out-of-place ``out=None`` or zero-extra-VRAM in-place ``out=streams``),
+    where ``res_term`` is:
+
+    - ``streams`` when ``h_res`` is ``None`` (identity retention),
+    - ``h_res * streams`` when ``h_res`` has shape ``[G]`` (static diagonal retention)
+      or ``[..., G, 1]`` (per-token diagonal retention), or
+    - ``h_res @ streams`` when ``h_res`` has shape ``[G, G]`` (static mixing matrix)
+      or ``[..., G, G]`` (per-token mixing matrix, e.g. from :func:`mhc_prepare`).
+
+    When ``h_pre`` is provided, immediately reads ``sum_g(h_pre[..., g] * updated[..., g, :])``
+    (with optional ungated :meth:`Norm.rms` via ``norm``) in the same GPU kernel pass.
+    When ``h_pre_aux`` is also provided, computes a second independent read (with optional
+    independent :meth:`Norm.rms` via ``norm_aux``, e.g. Shortcut MoE) in the same pass.
+
+    Args:
+        streams: Multi-stream residual tensor ``[..., num_streams, hidden_dim]`` in
+            ``float16``, ``bfloat16``, or ``float32``.
+        branch_out: Sublayer output tensor ``[..., hidden_dim]`` matching ``streams.dtype``
+            or ``float32``.
+        h_res: Residual retention/mixing weights (``None``, ``[G]``, ``[G, G]``,
+            ``[..., G, G]``, or ``[..., G, 1]``) matching ``streams.dtype`` or ``float32``.
+        h_post: Write-back weights ``[G]`` (static) or ``[..., G]`` (per-token) matching
+            ``streams.dtype`` or ``float32``.
+        h_pre: Optional primary read weights ``[G]`` or ``[..., G]``.
+        norm: Optional ungated :meth:`Norm.rms` for the primary read (requires ``h_pre``).
+        h_pre_aux: Optional secondary read weights ``[G]`` or ``[..., G]`` (requires ``h_pre``).
+        norm_aux: Optional ungated :meth:`Norm.rms` for the secondary read (requires
+            ``h_pre_aux``).
+        out: Optional caller-owned destination tensor ``[..., num_streams, hidden_dim]``
+            in ``streams.dtype``. Must be non-overlapping internally, disjoint from all
+            read-only inputs, and either disjoint from ``streams`` or an identical full
+            alias of ``streams``. Eager calls validate aliasing and mutability up front;
+            under ``torch.compile``, callers must uphold them as preconditions.
+
+    Returns:
+        ``updated`` when ``h_pre`` is ``None``; ``(updated, read)`` when ``h_pre`` is
+        provided and ``h_pre_aux`` is ``None``; or ``(updated, read, aux_read)`` when
+        both ``h_pre`` and ``h_pre_aux`` are provided.
+    """
+    spec = validate_stream_step(
+        streams,
+        branch_out,
+        h_res,
+        h_post,
+        h_pre,
+        norm=norm,
+        h_pre_aux=h_pre_aux,
+        norm_aux=norm_aux,
+        out=out,
+    )
+    leading = streams.shape[:-2]
+    hidden_dim = streams.shape[-1]
+    norm_weight = None if spec.norm is None else spec.norm._weight
+    norm_aux_weight = None if spec.norm_aux is None else spec.norm_aux._weight
+    all_tensors = tuple(
+        t
+        for t in (
+            streams,
+            branch_out,
+            h_res,
+            h_post,
+            h_pre,
+            h_pre_aux,
+            norm_weight,
+            norm_aux_weight,
+            out,
+        )
+        if t is not None
+    )
+    needs_grad = _needs_autograd(all_tensors)
+    return_empty, is_compiling, can_triton = _check_runtime_mode(
+        streams.device,
+        all_tensors,
+        op_name="stream_step",
+        needs_grad=needs_grad,
+        is_empty=streams.numel() == 0,
+    )
+    if return_empty:
+        updated_empty = (
+            torch.empty(streams.shape, dtype=streams.dtype, device=streams.device)
+            if out is None
+            else out
+        )
+        if h_pre is None:
+            return updated_empty
+        read_empty = torch.empty((*leading, hidden_dim), dtype=streams.dtype, device=streams.device)
+        if h_pre_aux is None:
+            return updated_empty, read_empty
+        aux_empty = torch.empty((*leading, hidden_dim), dtype=streams.dtype, device=streams.device)
+        return updated_empty, read_empty, aux_empty
+
+    if can_triton and dispatch.can_launch_stream_step(
+        streams,
+        branch_out,
+        h_res,
+        h_post,
+        h_pre,
+        h_pre_aux=h_pre_aux,
+        out=out,
+        spec=spec,
+    ):
+        if is_compiling:
+            streams = _resolve_neg_conj(streams)
             branch_out = _resolve_neg_conj(branch_out)
             h_res = _resolve_neg_conj(h_res)
             h_post = _resolve_neg_conj(h_post)
-        return dispatch.mhc_combine_triton(x, branch_out, h_res, h_post, out=out)
-    return mhc_combine_reference(x, branch_out, h_res, h_post, out=out)
+            h_pre = _resolve_neg_conj(h_pre)
+            h_pre_aux = _resolve_neg_conj(h_pre_aux)
+            spec = StreamStepSpec(
+                res_mode=spec.res_mode,
+                h_res_is_static=spec.h_res_is_static,
+                h_post_is_static=spec.h_post_is_static,
+                h_pre_is_static=spec.h_pre_is_static,
+                h_pre_aux_is_static=spec.h_pre_aux_is_static,
+                norm=_resolve_norm_neg_conj(spec.norm),
+                norm_aux=_resolve_norm_neg_conj(spec.norm_aux),
+            )
+        return dispatch.stream_step_triton(
+            streams,
+            branch_out,
+            h_res,
+            h_post,
+            h_pre,
+            h_pre_aux=h_pre_aux,
+            out=out,
+            spec=spec,
+        )
+    return stream_step_reference(
+        streams,
+        branch_out,
+        h_res,
+        h_post,
+        h_pre,
+        norm=spec.norm,
+        h_pre_aux=h_pre_aux,
+        norm_aux=spec.norm_aux,
+        out=out,
+    )
 
 
 __all__ = [
     "hc_gate_mix",
     "hc_prepare",
-    "mhc_combine",
     "mhc_prepare",
+    "stream_combine",
+    "stream_step",
 ]

@@ -14,12 +14,7 @@ from torch._guards import detect_fake_mode
 from piper_kernels._triton.runtime import device_context, supports_device
 
 from .kernels import rms_norm_kernel
-from .reference import (
-    NormGateType,
-    ResidualScaleMode,
-    apply_residual_combine_reference,
-    rms_norm_reference,
-)
+from .reference import NormGateType, rms_norm_reference
 from .validation import validate_rms_norm
 
 _SINGLE_PASS_MAX_DIM = 8192
@@ -225,28 +220,11 @@ def can_launch_rms_norm(
     x: torch.Tensor,
     gate: torch.Tensor | None,
     residual: torch.Tensor | None = None,
-    *,
-    residual_scale: torch.Tensor | None = None,
-    residual_aux: torch.Tensor | None = None,
-    residual_aux_gate: torch.Tensor | None = None,
 ) -> bool:
     """Return whether ``rms_norm_kernel`` can launch zero-copy for the given inputs."""
     if x.shape[-1] <= 0:
         return False
-    if residual_scale is not None:
-        assert residual is not None
-        base_ok = (
-            collapse_outer_dims_with_residual(residual, gate, None) is not None
-            and collapse_2d_row_stride(x) is not None
-            and collapse_1d_elem_stride(residual_scale) is not None
-        )
-    else:
-        base_ok = collapse_outer_dims_with_residual(x, gate, residual) is not None
-    return (
-        base_ok
-        and (residual_aux is None or collapse_2d_row_stride(residual_aux) is not None)
-        and (residual_aux_gate is None or collapse_1d_elem_stride(residual_aux_gate) is not None)
-    )
+    return collapse_outer_dims_with_residual(x, gate, residual) is not None
 
 
 def _select_rms_norm_schedule(hidden_dim: int) -> tuple[bool, int, int]:
@@ -270,11 +248,7 @@ def _resolve_rms_norm_strides(
     weight: torch.Tensor | None,
     gate: torch.Tensor | None,
     residual: torch.Tensor | None,
-    residual_scale: torch.Tensor | None,
-    residual_aux: torch.Tensor | None,
-    residual_aux_gate: torch.Tensor | None,
 ) -> tuple[
-    tuple[int | torch.SymInt, ...],
     int | torch.SymInt,
     bool,
     int | torch.SymInt,
@@ -291,46 +265,21 @@ def _resolve_rms_norm_strides(
     int | torch.SymInt,
     int | torch.SymInt,
     int | torch.SymInt,
-    int | torch.SymInt,
-    int | torch.SymInt,
-    int | torch.SymInt,
 ]:
-    if residual_scale is not None:
-        assert residual is not None
-        collapsed = collapse_outer_dims_with_residual(residual, gate, None)
-        assert collapsed is not None
-        total_rows, is_2d_strided, n1, n2, sr0, sr1, sr2, _u0, _u1, _u2, sg0, sg1, sg2 = collapsed
-        sx_tok = collapse_2d_row_stride(x)
-        assert sx_tok is not None
-        sx0: int | torch.SymInt = 0
-        sx1: int | torch.SymInt = 0
-        sx2: int | torch.SymInt = sx_tok
-        out_shape: tuple[int | torch.SymInt, ...] = tuple(residual.shape)
-    else:
-        collapsed = collapse_outer_dims_with_residual(x, gate, residual)
-        assert collapsed is not None
-        total_rows, is_2d_strided, n1, n2, sx0, sx1, sx2, sr0, sr1, sr2, sg0, sg1, sg2 = collapsed
-        out_shape = tuple(x.shape)
+    collapsed = collapse_outer_dims_with_residual(x, gate, residual)
+    assert collapsed is not None
+    total_rows, is_2d_strided, n1, n2, sx0, sx1, sx2, sr0, sr1, sr2, sg0, sg1, sg2 = collapsed
 
     if weight is not None and weight.ndim == 2:
         num_groups: int | torch.SymInt = weight.shape[0]
         sw_group: int | torch.SymInt = weight.stride(0)
         sw: int | torch.SymInt = weight.stride(1)
     else:
-        num_groups = (
-            residual.shape[-2] if (residual_scale is not None and residual is not None) else 1
-        )
+        num_groups = 1
         sw_group = 0
         sw = weight.stride(0) if weight is not None else 0
 
-    srs_val = collapse_1d_elem_stride(residual_scale) if residual_scale is not None else 0
-    saux_val = collapse_2d_row_stride(residual_aux) if residual_aux is not None else 0
-    sag_val = collapse_1d_elem_stride(residual_aux_gate) if residual_aux_gate is not None else 0
-    assert srs_val is not None
-    assert saux_val is not None
-    assert sag_val is not None
     return (
-        out_shape,
         total_rows,
         is_2d_strided,
         n1,
@@ -341,9 +290,6 @@ def _resolve_rms_norm_strides(
         sr0,
         sr1,
         sr2,
-        srs_val,
-        saux_val,
-        sag_val,
         num_groups,
         sw_group,
         sw,
@@ -353,7 +299,7 @@ def _resolve_rms_norm_strides(
     )
 
 
-def rms_norm_triton(  # noqa: PLR0913 - mirrors rms_norm_impl keyword contract
+def rms_norm_triton(
     x: torch.Tensor,
     weight: torch.Tensor | None,
     *,
@@ -363,16 +309,10 @@ def rms_norm_triton(  # noqa: PLR0913 - mirrors rms_norm_impl keyword contract
     eps: float,
     weight_offset: float,
     residual: torch.Tensor | None = None,
-    residual_scale: torch.Tensor | None = None,
-    residual_scale_mode: ResidualScaleMode = "identity",
-    residual_aux: torch.Tensor | None = None,
-    residual_aux_gate: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
-    apply_norm: bool = True,
 ) -> torch.Tensor:
-    """Launch fused pure-Triton generalized RMSNorm (or residual-only combine) on ``x.device``."""
+    """Launch fused pure-Triton generalized single-stream RMSNorm on ``x.device``."""
     (
-        out_shape,
         total_rows,
         is_2d_strided,
         n1,
@@ -383,24 +323,15 @@ def rms_norm_triton(  # noqa: PLR0913 - mirrors rms_norm_impl keyword contract
         sr0,
         sr1,
         sr2,
-        srs_row,
-        saux_row,
-        sag_row,
         num_groups,
         sw_group,
         sw,
         sg0,
         sg1,
         sg2,
-    ) = _resolve_rms_norm_strides(
-        x, weight, gate, residual, residual_scale, residual_aux, residual_aux_gate
-    )
+    ) = _resolve_rms_norm_strides(x, weight, gate, residual)
     hidden_dim = int(x.shape[-1])
-    if not apply_norm:
-        assert residual is not None
-        output = residual
-    else:
-        output = out if out is not None else torch.empty(out_shape, dtype=x.dtype, device=x.device)
+    output = out if out is not None else torch.empty(x.shape, dtype=x.dtype, device=x.device)
     single_pass, block_d, num_warps = _select_rms_norm_schedule(hidden_dim)
 
     # Pass output (already mutated) for unused residual and x for unused read-only tensors so
@@ -415,12 +346,9 @@ def rms_norm_triton(  # noqa: PLR0913 - mirrors rms_norm_impl keyword contract
         rms_norm_kernel[(total_rows,)](
             x,
             residual if residual is not None else output,
-            residual_scale if residual_scale is not None else x,
-            residual_aux if residual_aux is not None else x,
-            residual_aux_gate if residual_aux_gate is not None else x,
             weight if weight is not None else x,
             gate if gate is not None else x,
-            output if apply_norm else x,
+            output,
             hidden_dim,
             num_groups,
             n1,
@@ -431,9 +359,6 @@ def rms_norm_triton(  # noqa: PLR0913 - mirrors rms_norm_impl keyword contract
             sr0,
             sr1,
             sr2,
-            srs_row,
-            saux_row,
-            sag_row,
             sw_group,
             sw,
             sg0,
@@ -444,10 +369,6 @@ def rms_norm_triton(  # noqa: PLR0913 - mirrors rms_norm_impl keyword contract
             weight_offset,
             is_2d_strided=is_2d_strided,
             has_residual=residual is not None,
-            has_residual_scale=residual_scale is not None,
-            res_scale_hc_sigmoid=residual_scale_mode == "hc_sigmoid",
-            has_residual_aux=residual_aux is not None,
-            has_residual_aux_gate=residual_aux_gate is not None,
             has_weight=has_weight,
             is_grouped_weight=weight is not None and weight.ndim == 2,
             has_weight_offset=has_weight_offset,
@@ -455,7 +376,6 @@ def rms_norm_triton(  # noqa: PLR0913 - mirrors rms_norm_impl keyword contract
             gate_is_sigmoid=gate_type == "sigmoid",
             single_pass=single_pass,
             block_d=block_d,
-            apply_norm=apply_norm,
             norm_before_gate=norm_before_gate,
             num_warps=num_warps,
         )
@@ -466,7 +386,7 @@ def _resolve_opt(tensor: torch.Tensor | None) -> torch.Tensor | None:
     return None if tensor is None else torch.resolve_neg(torch.resolve_conj(tensor))
 
 
-def rms_norm_impl(  # noqa: PLR0913
+def rms_norm_impl(
     x: torch.Tensor,
     weight: torch.Tensor | None = None,
     *,
@@ -476,18 +396,9 @@ def rms_norm_impl(  # noqa: PLR0913
     eps: float | None = None,
     weight_offset: float | None = None,
     residual: torch.Tensor | None = None,
-    residual_scale: torch.Tensor | None = None,
-    residual_scale_mode: ResidualScaleMode = "identity",
-    residual_aux: torch.Tensor | None = None,
-    residual_aux_gate: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
-    apply_norm: bool = True,
 ) -> torch.Tensor:
-    """Internal generalized RMSNorm / in-place residual-combine dispatcher."""
-    if not apply_norm and (
-        residual is None or weight is not None or gate is not None or out is not None
-    ):
-        raise ValueError("apply_norm=False requires residual and rejects weight, gate, and out")
+    """Internal generalized single-stream RMSNorm dispatcher."""
     resolved_eps, resolved_offset = validate_rms_norm(
         x,
         weight,
@@ -497,27 +408,14 @@ def rms_norm_impl(  # noqa: PLR0913
         weight_offset,
         residual,
         norm_before_gate=norm_before_gate,
-        residual_scale=residual_scale,
-        residual_scale_mode=residual_scale_mode,
-        residual_aux=residual_aux,
-        residual_aux_gate=residual_aux_gate,
     )
     if x.device.type not in ("cuda", "meta"):
         raise ValueError(f"rms_norm requires a supported CUDA or ROCm GPU, got {x.device}")
-    all_tensors = tuple(
-        t
-        for t in (x, weight, gate, residual, residual_scale, residual_aux, residual_aux_gate)
-        if t is not None
-    )
-    out_shape = residual.shape if residual is not None else x.shape
+    all_tensors = tuple(t for t in (x, weight, gate, residual) if t is not None)
     needs_grad = torch.is_grad_enabled() and any(t.requires_grad for t in all_tensors)
-    is_empty = x.numel() == 0 or (residual is not None and residual.numel() == 0)
+    is_empty = x.numel() == 0
     if (x.device.type == "meta" or is_empty) and not needs_grad:
-        return (
-            residual
-            if (not apply_norm and residual is not None)
-            else torch.empty(out_shape, dtype=x.dtype, device=x.device)
-        )
+        return torch.empty(x.shape, dtype=x.dtype, device=x.device)
     is_compiling = torch.compiler.is_compiling()
     is_standalone_fake = (not is_compiling) and (detect_fake_mode(all_tensors) is not None)
     if (
@@ -537,7 +435,6 @@ def rms_norm_impl(  # noqa: PLR0913
         and (x.stride(-1) == 1)
         and (gate is None or gate.stride(-1) == 1)
         and (residual is None or residual.stride(-1) == 1)
-        and (residual_aux is None or residual_aux.stride(-1) == 1)
     )
     if triton_ok and not is_compiling:
         triton_ok = not any(t.is_neg() or t.is_conj() for t in all_tensors)
@@ -545,24 +442,14 @@ def rms_norm_impl(  # noqa: PLR0913
         if is_compiling:
             x = torch.resolve_neg(torch.resolve_conj(x))
             weight, gate = _resolve_opt(weight), _resolve_opt(gate)
-            residual_scale = _resolve_opt(residual_scale)
-            residual_aux = _resolve_opt(residual_aux)
-            residual_aux_gate = _resolve_opt(residual_aux_gate)
-        if can_launch_rms_norm(
-            x,
-            gate,
-            residual,
-            residual_scale=residual_scale,
-            residual_aux=residual_aux,
-            residual_aux_gate=residual_aux_gate,
-        ):
+        if can_launch_rms_norm(x, gate, residual):
             direct_out = (
                 out
                 if (
                     out is not None
                     and out.is_contiguous()
                     and x.is_contiguous()
-                    and tuple(out.shape) == tuple(out_shape)
+                    and tuple(out.shape) == tuple(x.shape)
                     and out.dtype is x.dtype
                     and out.device == x.device
                 )
@@ -577,25 +464,8 @@ def rms_norm_impl(  # noqa: PLR0913
                 eps=resolved_eps,
                 weight_offset=resolved_offset,
                 residual=residual,
-                residual_scale=residual_scale,
-                residual_scale_mode=residual_scale_mode,
-                residual_aux=residual_aux,
-                residual_aux_gate=residual_aux_gate,
                 out=direct_out,
-                apply_norm=apply_norm,
             )
-
-    if not apply_norm:
-        assert residual is not None
-        apply_residual_combine_reference(
-            x,
-            residual,
-            residual_scale=residual_scale,
-            residual_scale_mode=residual_scale_mode,
-            residual_aux=residual_aux,
-            residual_aux_gate=residual_aux_gate,
-        )
-        return residual
 
     return rms_norm_reference(
         x,
@@ -606,14 +476,10 @@ def rms_norm_impl(  # noqa: PLR0913
         eps=resolved_eps,
         weight_offset=resolved_offset,
         residual=residual,
-        residual_scale=residual_scale,
-        residual_scale_mode=residual_scale_mode,
-        residual_aux=residual_aux,
-        residual_aux_gate=residual_aux_gate,
     )
 
 
-def rms_norm(  # noqa: PLR0913
+def rms_norm(
     input: torch.Tensor,  # noqa: A002 - match torch.nn.functional.rms_norm
     weight: torch.Tensor | None = None,
     *,
@@ -623,12 +489,8 @@ def rms_norm(  # noqa: PLR0913
     eps: float | None = None,
     weight_offset: float | None = None,
     residual: torch.Tensor | None = None,
-    residual_scale: torch.Tensor | None = None,
-    residual_scale_mode: ResidualScaleMode = "identity",
-    residual_aux: torch.Tensor | None = None,
-    residual_aux_gate: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Apply FP32-accumulated RMSNorm with optional residual combine, scale, and gate.
+    """Apply FP32-accumulated single-stream RMSNorm with optional residual add and gating.
 
     Supports plain RMSNorm (``gate=None``), 1-D ``weight`` of shape ``[hidden_dim]``
     or 2-D per-group ``weight`` of shape ``[num_groups, hidden_dim]`` matching
@@ -638,26 +500,18 @@ def rms_norm(  # noqa: PLR0913
     or ``"sigmoid"``, applying RMSNorm before gating when ``norm_before_gate=True``
     or multiplying by the gate before RMSNorm when ``norm_before_gate=False``; the
     in-place ``residual`` buffer always receives the ungated residual sum), and fused
-    in-place residual addition (inference-only):
+    single-stream in-place residual addition (inference-only): ``residual`` has shape
+    matching ``input`` and is updated in place to ``(residual + input).to(residual.dtype)``.
 
-    - Plain residual (``residual_scale=None``): ``residual`` has shape matching ``input``
-      and is updated in place to ``(residual + delta).to(residual.dtype)``, where
-      ``delta = input`` (or ``input + residual_aux`` / ``input + sigmoid(residual_aux_gate) *
-      residual_aux`` when ``residual_aux`` is provided).
-    - Scaled multi-stream residual (``residual_scale`` of shape ``[..., num_groups]``):
-      ``residual`` has shape ``[..., num_groups, hidden_dim]``, ``input`` (and optional
-      ``residual_aux``) has shape ``[..., hidden_dim]`` broadcast across streams, and
-      ``residual`` is updated in place to ``(residual + scale * delta).to(residual.dtype)``
-      where ``scale = residual_scale`` (``residual_scale_mode="identity"``) or
-      ``2 * sigmoid(residual_scale / num_groups)`` (``residual_scale_mode="hc_sigmoid"``).
+    For multi-stream residual updates and reads, use :func:`stream_step` and
+    :func:`stream_combine`.
 
     Callers supplying ``residual`` must ensure its elements do not internally alias
     and its storage is disjoint from read inputs and partially-overlapping views of
-    ``input`` (an identical full alias ``residual is input`` is allowed when
-    ``residual_scale=None``); these aliasing preconditions are not scanned at runtime.
-    Runs a single fused Triton kernel on supported GPUs (eager, CUDA Graph, and
-    ``torch.compile``), with GPU PyTorch fallback for autograd (when ``residual=None``)
-    and non-Triton layouts.
+    ``input`` (an identical full alias ``residual is input`` is allowed); these
+    aliasing preconditions are not scanned at runtime. Runs a single fused Triton
+    kernel on supported GPUs (eager, CUDA Graph, and ``torch.compile``), with GPU
+    PyTorch fallback for autograd (when ``residual=None``) and non-Triton layouts.
     """
     return rms_norm_impl(
         input,
@@ -668,10 +522,6 @@ def rms_norm(  # noqa: PLR0913
         eps=eps,
         weight_offset=weight_offset,
         residual=residual,
-        residual_scale=residual_scale,
-        residual_scale_mode=residual_scale_mode,
-        residual_aux=residual_aux,
-        residual_aux_gate=residual_aux_gate,
     )
 
 

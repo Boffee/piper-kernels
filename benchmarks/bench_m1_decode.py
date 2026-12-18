@@ -37,6 +37,7 @@ from piper_kernels.ops import (
     moe_router,
     prepare_input,
     rms_norm,
+    stream_step,
 )
 from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor
 
@@ -1411,14 +1412,9 @@ def _make_hc_prepare_callables(
         wi: torch.Tensor,
     ) -> Callable[[], object]:
         def _call() -> object:
-            normed = rms_norm(
-                branch_out,
-                nw,
-                residual=st,
-                residual_scale=inj_prev,
-                residual_scale_mode="hc_sigmoid",
-                eps=1e-6,
-            )
+            scale = 2.0 * torch.sigmoid(inj_prev.float() / float(st.shape[-2]))
+            updated = stream_step(st, branch_out, None, scale, out=st)
+            normed = rms_norm(updated, nw, eps=1e-6)
             return hc_prepare(normed, wd, wu, inject_weight=wi)
 
         return _call

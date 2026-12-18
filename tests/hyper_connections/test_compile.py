@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
+import torch
 import triton
 from _accelerators import rocm_lds_only_fence_options
 from _compile_matrix import arch_covering_params
@@ -39,14 +40,17 @@ from piper_kernels.ops._hyper_connections.kernels import (
     hc_down_tc_kernel,
     hc_gate_mix_kernel,
     hc_prep_int8_streams_kernel,
+    hc_prologue_kernel,
     hc_reduce_rot_quant_kernel,
     hc_up_mix_int8_tc_kernel,
     hc_up_mix_m1_kernel,
     hc_up_mix_packed_tc_kernel,
-    mhc_combine_kernel,
-    mhc_gather_kernel,
     mhc_rms_proj_kernel,
     mhc_sinkhorn_kernel,
+    stream_combine_kernel,
+    stream_combine_norm_kernel,
+    stream_step_kernel,
+    stream_step_norm_kernel,
 )
 
 _PRIMARY_COMPILE_TARGETS = [
@@ -224,12 +228,12 @@ def test_mhc_sinkhorn_kernel_compiles_zero_spills(
 
 
 @pytest.mark.parametrize(
-    ("block_g", "block_h", "num_warps"),
+    ("static_streams", "block_g", "block_h", "num_warps", "res_mode"),
     [
-        pytest.param(2, 512, 4, id="g2-h512"),
-        pytest.param(4, 128, 2, id="g4-h128"),
-        pytest.param(4, 512, 4, id="g4-h512"),
-        pytest.param(8, 256, 4, id="g8-h256"),
+        pytest.param(3, 2, 128, 2, 1, id="diag-g3-h128"),
+        pytest.param(4, 4, 512, 4, 2, id="full-g4-h512"),
+        pytest.param(8, 8, 256, 4, 2, id="full-g8-h256"),
+        pytest.param(0, 2, 256, 4, 0, id="id-runtime-g-h256"),
     ],
 )
 @pytest.mark.parametrize(
@@ -240,37 +244,155 @@ def test_mhc_sinkhorn_kernel_compiles_zero_spills(
     ],
     ids=lambda t: f"{t.backend}-{t.arch}",
 )
-def test_mhc_gather_and_combine_kernels_compile_zero_spills(
+def test_stream_combine_and_step_kernels_compile_zero_spills(
     target: GPUTarget,
+    static_streams: int,
     block_g: int,
     block_h: int,
     num_warps: int,
+    res_mode: int,
 ) -> None:
-    gather_sig = {
+    combine_sig = {
         "x_ptr": "*bf16",
         "h_pre_ptr": "*fp32",
         "out_ptr": "*bf16",
         "total_rows": "i64",
+        "num_streams": "i32",
         "hidden_dim": "i32",
         "sx_row": "i64",
         "sx_stream": "i64",
+        "sh_row": "i64",
+        "sh_g": "i64",
+        "so_row": "i64",
     }
     compile_and_assert_zero_spills(
         ASTSource(
-            mhc_gather_kernel,
-            gather_sig,
-            constexprs={"num_streams": min(block_g, 6), "block_h": block_h},
+            stream_combine_kernel,
+            combine_sig,
+            constexprs={"static_streams": static_streams, "block_h": block_h},
         ),
         target,
         {"num_warps": num_warps},
     )
 
-    combine_sig = {
+    step_sig = {
         "x_ptr": "*bf16",
         "branch_ptr": "*bf16",
         "h_res_ptr": "*fp32",
         "h_post_ptr": "*fp32",
+        "h_pre_ptr": "*fp32",
+        "h_pre_aux_ptr": "*fp32",
         "out_ptr": "*bf16",
+        "read_out_ptr": "*bf16",
+        "aux_out_ptr": "*bf16",
+        "total_rows": "i64",
+        "num_streams": "i32",
+        "hidden_dim": "i32",
+        "sx_row": "i64",
+        "sx_stream": "i64",
+        "sb_row": "i64",
+        "shr_row": "i64",
+        "shr_i": "i64",
+        "shr_j": "i64",
+        "shp_row": "i64",
+        "shp_g": "i64",
+        "shpre_row": "i64",
+        "shpre_g": "i64",
+        "shaux_row": "i64",
+        "shaux_g": "i64",
+        "so_row": "i64",
+        "so_stream": "i64",
+        "sro_row": "i64",
+        "sao_row": "i64",
+    }
+    compile_and_assert_zero_spills(
+        ASTSource(
+            stream_step_kernel,
+            step_sig,
+            constexprs={
+                "res_mode": res_mode,
+                "static_streams": static_streams,
+                "block_g": block_g,
+                "has_read": True,
+                "has_aux_read": res_mode != 2,
+                "block_h": block_h,
+            },
+        ),
+        target,
+        {"num_warps": num_warps},
+    )
+
+
+@pytest.mark.parametrize(
+    ("res_mode", "static_streams", "block_h", "num_warps", "has_aux"),
+    [
+        pytest.param(0, 3, 4096, 16, True, id="id-dual-g3-h3072"),
+        pytest.param(1, 3, 4096, 16, True, id="mistral5-shortcut-g3-h3072"),
+        pytest.param(1, 3, 8192, 16, True, id="wide-dual-g3-h8192"),
+        pytest.param(1, 0, 2048, 8, False, id="dynamic-g-single-h2048"),
+    ],
+)
+@pytest.mark.parametrize(
+    "target",
+    [
+        *[cuda_target(arch) for arch in (80, 120)],
+        pytest.param(hip_target("gfx1201"), marks=REQUIRES_LINUX_HIP),
+    ],
+    ids=lambda t: f"{t.backend}-{t.arch}",
+)
+def test_stream_norm_kernels_compile_zero_spills(
+    target: GPUTarget,
+    res_mode: int,
+    static_streams: int,
+    block_h: int,
+    num_warps: int,
+    has_aux: bool,
+) -> None:
+    if res_mode == 1:
+        comb_norm_sig = {
+            "x_ptr": "*bf16",
+            "h_pre_ptr": "*fp32",
+            "w_ptr": "*bf16",
+            "out_ptr": "*bf16",
+            "total_rows": "i64",
+            "num_streams": "i32",
+            "hidden_dim": "i32",
+            "sx_row": "i64",
+            "sx_stream": "i64",
+            "sh_row": "i64",
+            "sh_g": "i64",
+            "sw": "i64",
+            "so_row": "i64",
+            "eps": "fp32",
+            "weight_offset": "fp32",
+        }
+        compile_and_assert_zero_spills(
+            ASTSource(
+                stream_combine_norm_kernel,
+                comb_norm_sig,
+                constexprs={
+                    "static_streams": static_streams,
+                    "has_weight": True,
+                    "has_weight_offset": True,
+                    "block_h": block_h,
+                },
+            ),
+            target,
+            {"num_warps": num_warps},
+        )
+
+    step_norm_sig = {
+        "x_ptr": "*bf16",
+        "branch_ptr": "*bf16",
+        "h_res_ptr": "*fp32",
+        "h_post_ptr": "*fp32",
+        "h_pre_ptr": "*fp32",
+        "h_pre_aux_ptr": "*fp32",
+        "nw_ptr": "*bf16",
+        "aux_nw_ptr": "*bf16",
+        "out_ptr": "*bf16",
+        "read_out_ptr": "*bf16",
+        "aux_out_ptr": "*bf16",
         "total_rows": "i64",
         "num_streams": "i32",
         "hidden_dim": "i32",
@@ -280,18 +402,271 @@ def test_mhc_gather_and_combine_kernels_compile_zero_spills(
         "shr_row": "i64",
         "shr_i": "i64",
         "shp_row": "i64",
+        "shp_g": "i64",
+        "shpre_row": "i64",
+        "shpre_g": "i64",
+        "shaux_row": "i64",
+        "shaux_g": "i64",
+        "snw": "i64",
+        "saux_nw": "i64",
         "so_row": "i64",
         "so_stream": "i64",
+        "sro_row": "i64",
+        "sao_row": "i64",
+        "eps": "fp32",
+        "weight_offset": "fp32",
+        "aux_eps": "fp32",
+        "aux_weight_offset": "fp32",
     }
     compile_and_assert_zero_spills(
         ASTSource(
-            mhc_combine_kernel,
-            combine_sig,
-            constexprs={"block_g": block_g, "block_h": block_h},
+            stream_step_norm_kernel,
+            step_norm_sig,
+            constexprs={
+                "res_mode": res_mode,
+                "static_streams": static_streams,
+                "has_aux_read": has_aux,
+                "has_norm": True,
+                "has_norm_weight": True,
+                "has_norm_offset": True,
+                "has_aux_norm": has_aux,
+                "has_aux_norm_weight": has_aux,
+                "has_aux_norm_offset": has_aux,
+                "block_h": block_h,
+            },
         ),
         target,
         {"num_warps": num_warps},
     )
+
+
+@pytest.mark.parametrize(
+    ("single_pass", "block_d", "num_warps", "apply_norm"),
+    [
+        pytest.param(True, 8192, 16, True, id="single-pass-d8192-norm"),
+        pytest.param(True, 2048, 8, False, id="single-pass-d2048-res-only"),
+        pytest.param(False, 1024, 4, True, id="two-pass-norm"),
+        pytest.param(False, 1024, 4, False, id="two-pass-res-only"),
+    ],
+)
+@pytest.mark.parametrize(
+    "target",
+    [
+        *[cuda_target(arch) for arch in (80, 120)],
+        pytest.param(hip_target("gfx1201"), marks=REQUIRES_LINUX_HIP),
+    ],
+    ids=lambda t: f"{t.backend}-{t.arch}",
+)
+def test_hc_prologue_kernel_compiles_zero_spills(
+    target: GPUTarget,
+    single_pass: bool,
+    block_d: int,
+    num_warps: int,
+    apply_norm: bool,
+) -> None:
+    sig = {
+        "x_ptr": "*bf16",
+        "res_ptr": "*bf16",
+        "res_scale_ptr": "*bf16",
+        "w_ptr": "*bf16",
+        "y_ptr": "*bf16",
+        "hidden_dim": "i32",
+        "num_groups": "i32",
+        "n1": "i64",
+        "n2": "i64",
+        "sx0": "i64",
+        "sx1": "i64",
+        "sx2": "i64",
+        "sr0": "i64",
+        "sr1": "i64",
+        "sr2": "i64",
+        "srs_row": "i64",
+        "sw_group": "i64",
+        "sw": "i64",
+        "sy_row": "i64",
+        "eps": "fp32",
+        "weight_offset": "fp32",
+    }
+    constexprs: dict[str, object] = {
+        "is_2d_strided": True,
+        "has_residual": True,
+        "has_residual_scale": True,
+        "res_scale_hc_sigmoid": True,
+        "has_weight": apply_norm,
+        "is_grouped_weight": apply_norm,
+        "has_weight_offset": apply_norm,
+        "single_pass": single_pass,
+        "block_d": block_d,
+        "apply_norm": apply_norm,
+    }
+    compile_and_assert_zero_spills(
+        ASTSource(hc_prologue_kernel, sig, constexprs=constexprs),
+        target,
+        {"num_warps": num_warps},
+    )
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm")
+def test_stream_and_hc_prologue_kernels_ttir_writes() -> None:
+    """Verify TTIR mutation tracking on stream_step, stream_step_norm, and hc_prologue kernels."""
+    from torch._higher_order_ops.triton_kernel_wrap import (  # noqa: PLC0415
+        identify_accessed_tensors,
+    )
+
+    device = "cuda"
+    num_streams, hidden_dim = 3, 3072
+    x_t = torch.randn(2, num_streams, hidden_dim, device=device, dtype=torch.bfloat16)
+    b_t = torch.randn(2, hidden_dim, device=device, dtype=torch.bfloat16)
+    h_ret = torch.ones(num_streams, device=device, dtype=torch.float32)
+    h_post = torch.ones(num_streams, device=device, dtype=torch.float32)
+    h_attn = torch.ones(num_streams, device=device, dtype=torch.float32)
+    h_sc = torch.ones(num_streams, device=device, dtype=torch.float32)
+    w_attn = torch.ones(hidden_dim, device=device, dtype=torch.bfloat16)
+    w_sc = torch.ones(hidden_dim, device=device, dtype=torch.bfloat16)
+    o_t = torch.empty_like(x_t)
+    r_t = torch.empty_like(b_t)
+    a_t = torch.empty_like(b_t)
+
+    for has_read, has_aux in ((False, False), (True, False), (True, True)):
+        step_kw: dict[str, object] = {
+            "x_ptr": x_t,
+            "branch_ptr": b_t,
+            "h_res_ptr": h_ret,
+            "h_post_ptr": h_post,
+            "h_pre_ptr": h_attn if has_read else x_t,
+            "h_pre_aux_ptr": h_sc if has_aux else x_t,
+            "out_ptr": o_t,
+            "read_out_ptr": r_t if has_read else o_t,
+            "aux_out_ptr": a_t if has_aux else o_t,
+            "total_rows": 2,
+            "num_streams": num_streams,
+            "hidden_dim": hidden_dim,
+            "sx_row": num_streams * hidden_dim,
+            "sx_stream": hidden_dim,
+            "sb_row": hidden_dim,
+            "shr_row": 0,
+            "shr_i": 1,
+            "shr_j": 0,
+            "shp_row": 0,
+            "shp_g": 1,
+            "shpre_row": 0,
+            "shpre_g": 1,
+            "shaux_row": 0,
+            "shaux_g": 1,
+            "so_row": num_streams * hidden_dim,
+            "so_stream": hidden_dim,
+            "sro_row": hidden_dim,
+            "sao_row": hidden_dim,
+            "res_mode": 1,
+            "static_streams": num_streams,
+            "block_g": 2,
+            "has_read": has_read,
+            "has_aux_read": has_aux,
+            "block_h": 256,
+        }
+        acc = identify_accessed_tensors(stream_step_kernel, step_kw, {})
+        writes = sorted(d.name for d in acc.read_writes.writes)
+        expected = sorted(
+            ["out_ptr"]
+            + (["read_out_ptr"] if has_read else [])
+            + (["aux_out_ptr"] if has_aux else [])
+        )
+        assert writes == expected
+
+    for has_aux in (False, True):
+        norm_kw: dict[str, object] = {
+            "x_ptr": x_t,
+            "branch_ptr": b_t,
+            "h_res_ptr": h_ret,
+            "h_post_ptr": h_post,
+            "h_pre_ptr": h_attn,
+            "h_pre_aux_ptr": h_sc if has_aux else x_t,
+            "nw_ptr": w_attn,
+            "aux_nw_ptr": w_sc if has_aux else x_t,
+            "out_ptr": o_t,
+            "read_out_ptr": r_t,
+            "aux_out_ptr": a_t if has_aux else o_t,
+            "total_rows": 2,
+            "num_streams": num_streams,
+            "hidden_dim": hidden_dim,
+            "sx_row": num_streams * hidden_dim,
+            "sx_stream": hidden_dim,
+            "sb_row": hidden_dim,
+            "shr_row": 0,
+            "shr_i": 1,
+            "shp_row": 0,
+            "shp_g": 1,
+            "shpre_row": 0,
+            "shpre_g": 1,
+            "shaux_row": 0,
+            "shaux_g": 1,
+            "snw": 1,
+            "saux_nw": 1,
+            "so_row": num_streams * hidden_dim,
+            "so_stream": hidden_dim,
+            "sro_row": hidden_dim,
+            "sao_row": hidden_dim,
+            "eps": 1e-5,
+            "weight_offset": 0.0,
+            "aux_eps": 1e-5,
+            "aux_weight_offset": 0.0,
+            "res_mode": 1,
+            "static_streams": num_streams,
+            "has_aux_read": has_aux,
+            "has_norm": True,
+            "has_norm_weight": True,
+            "has_norm_offset": False,
+            "has_aux_norm": has_aux,
+            "has_aux_norm_weight": has_aux,
+            "has_aux_norm_offset": False,
+            "block_h": 4096,
+        }
+        acc = identify_accessed_tensors(stream_step_norm_kernel, norm_kw, {})
+        writes = sorted(d.name for d in acc.read_writes.writes)
+        expected = sorted(["out_ptr", "read_out_ptr"] + (["aux_out_ptr"] if has_aux else []))
+        assert writes == expected
+
+    for h_dim in (2048, 9216):
+        single_pass = h_dim <= 8192
+        px = torch.randn(2, h_dim, device=device, dtype=torch.bfloat16)
+        pres = torch.randn(2, 4, h_dim, device=device, dtype=torch.bfloat16)
+        prs = torch.randn(2, 4, device=device, dtype=torch.bfloat16)
+        py = torch.empty_like(pres)
+        base_kw: dict[str, object] = {
+            **dict.fromkeys(("sx0", "sx1", "sr0", "sr1", "sw_group", "sw"), 0),
+            **dict.fromkeys(("sx2", "sr2", "sy_row", "hidden_dim"), h_dim),
+            **dict.fromkeys(("n1", "n2", "srs_row"), 1),
+            **dict.fromkeys(("has_weight", "is_grouped_weight", "has_weight_offset"), False),
+            "x_ptr": px,
+            "res_ptr": pres,
+            "res_scale_ptr": prs,
+            "w_ptr": px,
+            "num_groups": 4,
+            "eps": 1e-6,
+            "weight_offset": 0.0,
+            "is_2d_strided": True,
+            "single_pass": single_pass,
+            "block_d": 2048 if single_pass else 1024,
+        }
+        for apply_norm, has_res in ((False, True), (True, True), (True, False)):
+            kw = {
+                **base_kw,
+                "y_ptr": py if apply_norm else pres,
+                **dict.fromkeys(
+                    (
+                        "has_residual",
+                        "has_residual_scale",
+                        "res_scale_hc_sigmoid",
+                    ),
+                    has_res,
+                ),
+                "apply_norm": apply_norm,
+            }
+            acc = identify_accessed_tensors(hc_prologue_kernel, kw, {})
+            writes = sorted(d.name for d in acc.read_writes.writes)
+            expected = sorted((["res_ptr"] if has_res else []) + (["y_ptr"] if apply_norm else []))
+            assert writes == expected
 
 
 def _assert_hc_prepare_kernels_compile_zero_spills(
@@ -840,8 +1215,6 @@ def _assert_hc_prepare_int8_tc_kernels_compile_zero_spills(
             "x_ptr": "*bf16",
             "res_ptr": "*bf16",
             "res_scale_ptr": "*bf16",
-            "aux_ptr": "*bf16",
-            "aux_gate_ptr": "*bf16",
             "nw_ptr": "*bf16",
             "act_scale_ptr": "*fp32",
             "y_norm_ptr": "*bf16",
@@ -853,8 +1226,6 @@ def _assert_hc_prepare_int8_tc_kernels_compile_zero_spills(
             "sx_row": "i32",
             "sr_row": "i32",
             "srs_row": "i32",
-            "saux_row": "i32",
-            "sag_row": "i32",
             "snw_group": "i32",
             "snw_d": "i32",
             "eps": "fp32",
@@ -867,8 +1238,6 @@ def _assert_hc_prepare_int8_tc_kernels_compile_zero_spills(
             "has_residual": True,
             "has_residual_scale": True,
             "res_scale_hc_sigmoid": True,
-            "has_residual_aux": True,
-            "has_residual_aux_gate": True,
             "has_norm": True,
             "has_norm_weight": True,
             "is_grouped_norm_weight": True,

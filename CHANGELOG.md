@@ -15,6 +15,16 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels.ops` (**breaking pre-1.0**, #772): unified multi-stream residual execution behind
+  model-agnostic `stream_combine(streams, h_pre, *, norm=None)` and
+  `stream_step(streams, branch_out, h_res, h_post, h_pre=None, *, norm=None, h_pre_aux=None, norm_aux=None, out=None)`
+  (replacing `mhc_combine`), supporting identity, static/per-token diagonal retention (`[G]` /
+  `[..., G, 1]`), and static/per-token full mixing matrices (`[G, G]` / `[..., G, G]`) plus fused
+  single- or dual-read RMSNorm(s); stripped Hyper-Connections-specific kwargs (`residual_scale`,
+  `residual_scale_mode`, `residual_aux`, `residual_aux_gate`) out of `rms_norm` so Layer 0
+  `_rms_norm` stays strictly single-stream while keeping `hc_prepare`'s prologue self-contained in
+  `ops/_hyper_connections/`, and removed unused `residual_aux` / `residual_aux_gate` kwargs from
+  `hc_prepare`.
 - `piper_kernels.attention` (**breaking pre-1.0**, #772): added `Norm.layer(...)` (mean-subtracting
   LayerNorm with optional `weight`, `bias`, `eps`, and `weight_offset`) support to
   `update_sparse_indexer_keys_`, and renamed `k_group` → `block_tokens` across
