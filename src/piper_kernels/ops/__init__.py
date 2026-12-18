@@ -7,12 +7,19 @@ from piper_kernels._input_activations import (
     PreparedActivation,
     PreparedActivationFormat,
 )
-from piper_kernels._rms_norm import Norm, NormGateType, ResidualScaleMode, rms_norm
+from piper_kernels._rms_norm import Norm, NormGateType, rms_norm
 from piper_kernels._triton.runtime import GraphWorkspace
 
 from ._conv3d import SpatialPaddingMode, conv3d
 from ._ffn import ffn
-from ._hyper_connections import hc_gate_mix, hc_prepare, mhc_combine, mhc_prepare
+from ._hyper_connections import (
+    ResidualScaleMode,
+    hc_gate_mix,
+    hc_prepare,
+    mhc_prepare,
+    stream_combine,
+    stream_step,
+)
 from ._linear import (
     LinearProjectionSpec,
     linear,
@@ -43,7 +50,6 @@ __all__ = [
     "hc_prepare",
     "linear",
     "linear_projections",
-    "mhc_combine",
     "mhc_prepare",
     "moe_ffn",
     "moe_router",
@@ -51,6 +57,8 @@ __all__ = [
     "rms_norm",
     "softplus_decay_gates",
     "speculative_verify",
+    "stream_combine",
+    "stream_step",
     "top_k_top_p_sample",
     "vocab_topk",
 ]

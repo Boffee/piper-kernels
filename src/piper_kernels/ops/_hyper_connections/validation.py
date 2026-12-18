@@ -3,15 +3,16 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Literal
 
 import torch
 from torch._subclasses.fake_tensor import FakeTensor
 
 from piper_kernels._rms_norm import (
     Norm,
-    ResidualScaleMode,
     validate_norm_instance,
-    validate_rms_norm,
+    validate_rms_norm_residual,
+    validate_rms_norm_weight,
 )
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels._validation import (
@@ -30,7 +31,11 @@ from piper_kernels.weights._convrot.int8._quantization import (
 from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
 from piper_kernels.weights._dispatch import QuantizedWeight, require_untransposed
 
+type ResidualScaleMode = Literal["identity", "hc_sigmoid"]
+type StreamResMode = Literal["identity", "diag", "full"]
+
 SUPPORTED_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
+_VALID_RESIDUAL_SCALE_MODES = frozenset({"identity", "hc_sigmoid"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,24 +45,12 @@ class HcPrologue:
     residual: torch.Tensor | None
     residual_scale: torch.Tensor | None
     residual_scale_mode: ResidualScaleMode
-    residual_aux: torch.Tensor | None
-    residual_aux_gate: torch.Tensor | None
     norm: Norm | None
 
     def tensors(self) -> tuple[torch.Tensor, ...]:
         """Return non-``None`` prologue tensor operands."""
         norm_weight = None if self.norm is None else self.norm._weight
-        return tuple(
-            t
-            for t in (
-                self.residual,
-                self.residual_scale,
-                self.residual_aux,
-                self.residual_aux_gate,
-                norm_weight,
-            )
-            if t is not None
-        )
+        return tuple(t for t in (self.residual, self.residual_scale, norm_weight) if t is not None)
 
     def stream_source(self, x: torch.Tensor) -> torch.Tensor:
         """Return the tensor carrying the ``[..., G, H]`` multi-stream shape."""
@@ -84,8 +77,6 @@ class HcPrologue:
             residual=self.residual,
             residual_scale=_resolve(self.residual_scale),
             residual_scale_mode=self.residual_scale_mode,
-            residual_aux=_resolve(self.residual_aux),
-            residual_aux_gate=_resolve(self.residual_aux_gate),
             norm=resolved_norm,
         )
 
@@ -99,6 +90,19 @@ class HcPrepareSpec:
     prologue: HcPrologue | None
 
 
+@dataclass(frozen=True, slots=True)
+class StreamStepSpec:
+    """Validated residual mode, static-weight flags, and norm specs for :func:`stream_step`."""
+
+    res_mode: StreamResMode
+    h_res_is_static: bool
+    h_post_is_static: bool
+    h_pre_is_static: bool
+    h_pre_aux_is_static: bool
+    norm: Norm | None
+    norm_aux: Norm | None
+
+
 def _require_positive_dim(dim: int | torch.SymInt, *, name: str, op: str) -> None:
     if isinstance(dim, torch.SymInt):
         torch._check(dim >= 1, lambda: f"{op} requires {name} >= 1")
@@ -107,15 +111,16 @@ def _require_positive_dim(dim: int | torch.SymInt, *, name: str, op: str) -> Non
 
 
 def _validate_stream_tensor(
-    x: torch.Tensor, *, op: str
+    x: torch.Tensor, *, op: str, name: str = "x"
 ) -> tuple[int | torch.SymInt, int | torch.SymInt]:
-    require_strided(x, name="x", allow_neg_conj=True)
+    require_strided(x, name=name, allow_neg_conj=True)
     if x.ndim < 2:
         raise ValueError(
-            f"x must have shape [..., num_streams, hidden_dim] with ndim >= 2, got {tuple(x.shape)}"
+            f"{name} must have shape [..., num_streams, hidden_dim] with ndim >= 2, "
+            f"got {tuple(x.shape)}"
         )
     if x.dtype not in SUPPORTED_DTYPES:
-        raise ValueError(f"x dtype must be float16, bfloat16, or float32, got {x.dtype}")
+        raise ValueError(f"{name} dtype must be float16, bfloat16, or float32, got {x.dtype}")
     num_streams, hidden_dim = x.shape[-2], x.shape[-1]
     _require_positive_dim(num_streams, name="num_streams", op=op)
     _require_positive_dim(hidden_dim, name="hidden_dim", op=op)
@@ -129,6 +134,7 @@ def _validate_matching_tensor(
     device: torch.device,
     dtype: torch.dtype,
     valid_shapes: tuple[tuple[int | torch.SymInt, ...], ...],
+    ref_name: str = "x",
 ) -> None:
     if tensor is None:
         return
@@ -136,10 +142,48 @@ def _validate_matching_tensor(
     if tensor.device != device:
         raise ValueError(f"{name} must be on {device}, got {tensor.device}")
     if tensor.dtype not in (dtype, torch.float32):
-        raise ValueError(f"{name} dtype must match x ({dtype}) or float32, got {tensor.dtype}")
+        raise ValueError(
+            f"{name} dtype must match {ref_name} ({dtype}) or float32, got {tensor.dtype}"
+        )
     if tuple(tensor.shape) not in valid_shapes:
         expected = " or ".join(str(s) for s in valid_shapes)
         raise ValueError(f"{name} shape {tuple(tensor.shape)} must match {expected}")
+
+
+def _validate_1d_rms_norm(
+    norm: Norm | None,
+    *,
+    operator: str,
+    arg_name: str,
+    device: torch.device,
+    dtype: torch.dtype,
+    hidden_dim: int | torch.SymInt,
+) -> Norm | None:
+    if norm is None:
+        return None
+    resolved = validate_norm_instance(
+        norm, operator=f"{operator} {arg_name}", allowed_names=("rms",), allow_gate=False
+    )
+    weight = resolved._weight
+    if weight is not None:
+        if isinstance(weight, QuantizedWeight):
+            raise TypeError(
+                f"{arg_name}.weight must be an unquantized torch.Tensor, "
+                f"got {type(weight).__name__}"
+            )
+        require_strided(weight, name=f"{arg_name}.weight", allow_neg_conj=True)
+        if weight.device != device:
+            raise ValueError(f"{arg_name}.weight must be on {device}, got {weight.device}")
+        if weight.dtype not in (dtype, torch.float32):
+            raise ValueError(
+                f"{arg_name}.weight dtype must match streams ({dtype}) or float32, "
+                f"got {weight.dtype}"
+            )
+        if weight.ndim != 1 or weight.shape[0] != hidden_dim:
+            raise ValueError(
+                f"{arg_name}.weight must have shape [{hidden_dim}], got {tuple(weight.shape)}"
+            )
+    return resolved
 
 
 def _has_internal_stride_overlap(tensor: torch.Tensor) -> bool:
@@ -185,6 +229,95 @@ def _is_identical_view(a: torch.Tensor, b: torch.Tensor) -> bool:
     return bool(
         a.untyped_storage().data_ptr() == b.untyped_storage().data_ptr()
         and a.storage_offset() == b.storage_offset()
+    )
+
+
+def _validate_hc_prologue_residual(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    *,
+    allow_broadcast_group: bool,
+) -> None:
+    if not allow_broadcast_group:
+        validate_rms_norm_residual(residual, x=x)
+        return
+    require_strided(residual, name="residual", allow_neg_conj=False)
+    if residual.device != x.device:
+        raise ValueError(f"residual must be on {x.device}, got {residual.device}")
+    if residual.dtype is not x.dtype:
+        raise ValueError(f"residual dtype must match x ({x.dtype}), got {residual.dtype}")
+    if residual.ndim < 2 or tuple(x.shape) != (*residual.shape[:-2], residual.shape[-1]):
+        raise ValueError(
+            "residual_scale requires residual shape [..., num_groups, hidden_dim] matching "
+            f"x shape [..., hidden_dim], got residual {tuple(residual.shape)} and "
+            f"x {tuple(x.shape)}"
+        )
+    validate_rms_norm_residual(residual, x=residual)
+
+
+def _validate_hc_prologue(
+    x: torch.Tensor,
+    *,
+    residual: torch.Tensor | None,
+    residual_scale: torch.Tensor | None,
+    residual_scale_mode: str,
+    norm: Norm | None,
+) -> HcPrologue:
+    require_strided(x, name="x", allow_neg_conj=True)
+    if x.ndim < 1:
+        raise ValueError(f"x must have at least 1 dimension, got shape {tuple(x.shape)}")
+    if x.dtype not in SUPPORTED_DTYPES:
+        raise ValueError(f"x dtype must be float16, bfloat16, or float32, got {x.dtype}")
+
+    if residual is not None:
+        _validate_hc_prologue_residual(
+            x, residual, allow_broadcast_group=residual_scale is not None
+        )
+    if residual_scale_mode not in _VALID_RESIDUAL_SCALE_MODES:
+        raise ValueError(
+            f"residual_scale_mode must be one of {sorted(_VALID_RESIDUAL_SCALE_MODES)}, "
+            f"got {residual_scale_mode!r}"
+        )
+    if residual_scale is None:
+        if residual_scale_mode != "identity":
+            raise ValueError("residual_scale_mode requires residual_scale to be provided")
+    else:
+        if residual is None:
+            raise ValueError("residual_scale requires residual to be provided")
+        _validate_matching_tensor(
+            residual_scale,
+            name="residual_scale",
+            device=x.device,
+            dtype=x.dtype,
+            valid_shapes=(tuple(residual.shape[:-1]),),
+        )
+
+    norm_target = residual if (residual is not None and residual_scale is not None) else x
+    norm_weight = None if norm is None else norm._weight
+    validate_rms_norm_weight(
+        norm_weight,
+        norm_target=norm_target,
+        device=x.device,
+        dtype=x.dtype,
+        resolved_offset=0.0 if norm is None else norm._weight_offset_value,
+    )
+
+    if residual is not None:
+        reject_autograd(
+            x,
+            norm_weight,
+            residual,
+            residual_scale,
+            operator="hc_prepare with residual",
+        )
+    resolved_mode: ResidualScaleMode = (
+        "hc_sigmoid" if residual_scale_mode == "hc_sigmoid" else "identity"
+    )
+    return HcPrologue(
+        residual=residual,
+        residual_scale=residual_scale,
+        residual_scale_mode=resolved_mode,
+        norm=norm,
     )
 
 
@@ -334,8 +467,6 @@ def validate_hc_prepare(  # noqa: PLR0913
     residual: torch.Tensor | None = None,
     residual_scale: torch.Tensor | None = None,
     residual_scale_mode: str = "identity",
-    residual_aux: torch.Tensor | None = None,
-    residual_aux_gate: torch.Tensor | None = None,
     norm: Norm | None = None,
 ) -> HcPrepareSpec:
     """Validate metadata for :func:`hc_prepare` and return resolved prologue/activation spec."""
@@ -353,33 +484,15 @@ def validate_hc_prepare(  # noqa: PLR0913
         )
     has_norm = resolved_norm is not None
     has_res_arg = (
-        any(v is not None for v in (residual, residual_scale, residual_aux, residual_aux_gate))
-        or residual_scale_mode != "identity"
+        residual is not None or residual_scale is not None or residual_scale_mode != "identity"
     )
     has_prologue = has_norm or has_res_arg
     if has_prologue:
-        validate_rms_norm(
+        prologue: HcPrologue | None = _validate_hc_prologue(
             x,
-            norm_weight,
-            None,
-            "silu",
-            None if resolved_norm is None else resolved_norm._eps_value,
-            None if resolved_norm is None else resolved_norm._weight_offset_value,
-            residual,
-            residual_scale=residual_scale,
-            residual_scale_mode=residual_scale_mode,
-            residual_aux=residual_aux,
-            residual_aux_gate=residual_aux_gate,
-        )
-        resolved_mode: ResidualScaleMode = (
-            "hc_sigmoid" if residual_scale_mode == "hc_sigmoid" else "identity"
-        )
-        prologue: HcPrologue | None = HcPrologue(
             residual=residual,
             residual_scale=residual_scale,
-            residual_scale_mode=resolved_mode,
-            residual_aux=residual_aux,
-            residual_aux_gate=residual_aux_gate,
+            residual_scale_mode=residual_scale_mode,
             norm=resolved_norm,
         )
         num_streams, hidden_dim = _validate_stream_tensor(
@@ -563,34 +676,6 @@ def validate_mhc_prepare(
     return resolved_norm_eps, resolved_iters, resolved_sinkhorn_eps, resolved_post_scale
 
 
-def _validate_mhc_combine_out(
-    out: torch.Tensor,
-    *,
-    x: torch.Tensor,
-    branch_out: torch.Tensor,
-    h_res: torch.Tensor,
-    h_post: torch.Tensor,
-) -> None:
-    require_strided(out, name="out")
-    if out.device != x.device:
-        raise ValueError(f"out must be on {x.device}, got {out.device}")
-    if out.dtype is not x.dtype:
-        raise ValueError(f"out dtype must match x ({x.dtype}), got {out.dtype}")
-    if tuple(out.shape) != tuple(x.shape):
-        raise ValueError(f"out shape {tuple(out.shape)} must match x shape {tuple(x.shape)}")
-    reject_autograd(x, branch_out, h_res, h_post, out, operator="mhc_combine with out=")
-    if torch.compiler.is_compiling():
-        return
-    check_tensor_mutability(out, name="out")
-    if _has_internal_stride_overlap(out):
-        raise ValueError("out must not use broadcast, negative, or internally overlapping strides")
-    for other_name, other in (("branch_out", branch_out), ("h_res", h_res), ("h_post", h_post)):
-        if tensors_may_overlap(out, other):
-            raise ValueError(f"out must not alias or overlap {other_name}")
-    if tensors_may_overlap(out, x) and not _is_identical_view(out, x):
-        raise ValueError("out must be disjoint from x or an identical full alias of x")
-
-
 def require_supported_hyper_connections_device(
     device: torch.device,
     *,
@@ -608,19 +693,122 @@ def require_supported_hyper_connections_device(
         raise ValueError(f"{op_name} requires a supported CUDA or ROCm GPU, got {device}")
 
 
-def validate_mhc_combine(
-    x: torch.Tensor,
-    branch_out: torch.Tensor,
-    h_res: torch.Tensor,
-    h_post: torch.Tensor,
+def validate_stream_combine(
+    streams: torch.Tensor,
+    h_pre: torch.Tensor,
     *,
-    out: torch.Tensor | None,
+    norm: Norm | None = None,
+) -> tuple[bool, Norm | None]:
+    """Validate metadata for :func:`stream_combine` and return ``(h_pre_is_static, norm)``."""
+    num_streams, hidden_dim = _validate_stream_tensor(streams, op="stream_combine", name="streams")
+    leading = streams.shape[:-2]
+    device = streams.device
+    dtype = streams.dtype
+
+    valid_pre_shapes = (
+        ((num_streams,),) if len(leading) == 0 else ((num_streams,), (*leading, num_streams))
+    )
+    _validate_matching_tensor(
+        h_pre,
+        name="h_pre",
+        device=device,
+        dtype=dtype,
+        valid_shapes=valid_pre_shapes,
+        ref_name="streams",
+    )
+    resolved_norm = _validate_1d_rms_norm(
+        norm,
+        operator="stream_combine",
+        arg_name="norm",
+        device=device,
+        dtype=dtype,
+        hidden_dim=hidden_dim,
+    )
+    h_pre_is_static = h_pre.ndim == 1 and len(leading) > 0
+    return h_pre_is_static, resolved_norm
+
+
+def _validate_stream_step_h_res(
+    h_res: torch.Tensor | None,
+    *,
+    leading: tuple[int | torch.SymInt, ...],
+    num_streams: int | torch.SymInt,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> tuple[StreamResMode, bool]:
+    if h_res is None:
+        return "identity", True
+    require_strided(h_res, name="h_res", allow_neg_conj=True)
+    if h_res.device != device:
+        raise ValueError(f"h_res must be on {device}, got {h_res.device}")
+    if h_res.dtype not in (dtype, torch.float32):
+        raise ValueError(f"h_res dtype must match streams ({dtype}) or float32, got {h_res.dtype}")
+    shape = tuple(h_res.shape)
+    if shape == (num_streams,):
+        return "diag", len(leading) > 0
+    if shape == (num_streams, num_streams):
+        return "full", len(leading) > 0
+    if shape == (*leading, num_streams, num_streams):
+        return "full", False
+    if shape == (*leading, num_streams, 1):
+        return "diag", False
+    valid = (
+        f"{(num_streams,)}, {(num_streams, num_streams)}, "
+        f"{(*leading, num_streams, num_streams)}, or {(*leading, num_streams, 1)}"
+    )
+    raise ValueError(f"h_res shape {shape} must match {valid}")
+
+
+def _validate_stream_step_out(
+    out: torch.Tensor,
+    *,
+    streams: torch.Tensor,
+    read_only_tensors: tuple[tuple[str, torch.Tensor | None], ...],
 ) -> None:
-    """Validate metadata, mutability, and aliasing for :func:`mhc_combine`."""
-    num_streams, hidden_dim = _validate_stream_tensor(x, op="mhc_combine")
-    leading = x.shape[:-2]
-    device = x.device
-    dtype = x.dtype
+    require_strided(out, name="out")
+    if out.device != streams.device:
+        raise ValueError(f"out must be on {streams.device}, got {out.device}")
+    if out.dtype is not streams.dtype:
+        raise ValueError(f"out dtype must match streams ({streams.dtype}), got {out.dtype}")
+    if tuple(out.shape) != tuple(streams.shape):
+        raise ValueError(
+            f"out shape {tuple(out.shape)} must match streams shape {tuple(streams.shape)}"
+        )
+    reject_autograd(
+        streams,
+        out,
+        *(t for _, t in read_only_tensors if t is not None),
+        operator="stream_step with out=",
+    )
+    if torch.compiler.is_compiling():
+        return
+    check_tensor_mutability(out, name="out")
+    if _has_internal_stride_overlap(out):
+        raise ValueError("out must not use broadcast, negative, or internally overlapping strides")
+    for other_name, other in read_only_tensors:
+        if other is not None and tensors_may_overlap(out, other):
+            raise ValueError(f"out must not alias or overlap {other_name}")
+    if tensors_may_overlap(out, streams) and not _is_identical_view(out, streams):
+        raise ValueError("out must be disjoint from streams or an identical full alias of streams")
+
+
+def validate_stream_step(
+    streams: torch.Tensor,
+    branch_out: torch.Tensor,
+    h_res: torch.Tensor | None,
+    h_post: torch.Tensor,
+    h_pre: torch.Tensor | None = None,
+    *,
+    norm: Norm | None = None,
+    h_pre_aux: torch.Tensor | None = None,
+    norm_aux: Norm | None = None,
+    out: torch.Tensor | None = None,
+) -> StreamStepSpec:
+    """Validate metadata, mutability, and aliasing for :func:`stream_step`."""
+    num_streams, hidden_dim = _validate_stream_tensor(streams, op="stream_step", name="streams")
+    leading = streams.shape[:-2]
+    device = streams.device
+    dtype = streams.dtype
 
     _validate_matching_tensor(
         branch_out,
@@ -628,32 +816,120 @@ def validate_mhc_combine(
         device=device,
         dtype=dtype,
         valid_shapes=((*leading, hidden_dim),),
+        ref_name="streams",
     )
-    _validate_matching_tensor(
+    res_mode, h_res_is_static = _validate_stream_step_h_res(
         h_res,
-        name="h_res",
+        leading=leading,
+        num_streams=num_streams,
         device=device,
         dtype=dtype,
-        valid_shapes=((*leading, num_streams, num_streams),),
+    )
+    valid_vec_shapes = (
+        ((num_streams,),) if len(leading) == 0 else ((num_streams,), (*leading, num_streams))
     )
     _validate_matching_tensor(
         h_post,
         name="h_post",
         device=device,
         dtype=dtype,
-        valid_shapes=((*leading, num_streams),),
+        valid_shapes=valid_vec_shapes,
+        ref_name="streams",
     )
+    h_post_is_static = h_post.ndim == 1 and len(leading) > 0
+
+    if h_pre is None:
+        if norm is not None:
+            raise ValueError("stream_step norm requires h_pre to be provided")
+        if h_pre_aux is not None:
+            raise ValueError("stream_step h_pre_aux requires h_pre to be provided")
+        if norm_aux is not None:
+            raise ValueError("stream_step norm_aux requires h_pre_aux to be provided")
+        resolved_norm: Norm | None = None
+        resolved_norm_aux: Norm | None = None
+        h_pre_is_static = False
+        h_pre_aux_is_static = False
+    else:
+        _validate_matching_tensor(
+            h_pre,
+            name="h_pre",
+            device=device,
+            dtype=dtype,
+            valid_shapes=valid_vec_shapes,
+            ref_name="streams",
+        )
+        h_pre_is_static = h_pre.ndim == 1 and len(leading) > 0
+        resolved_norm = _validate_1d_rms_norm(
+            norm,
+            operator="stream_step",
+            arg_name="norm",
+            device=device,
+            dtype=dtype,
+            hidden_dim=hidden_dim,
+        )
+        if h_pre_aux is None:
+            if norm_aux is not None:
+                raise ValueError("stream_step norm_aux requires h_pre_aux to be provided")
+            resolved_norm_aux = None
+            h_pre_aux_is_static = False
+        else:
+            _validate_matching_tensor(
+                h_pre_aux,
+                name="h_pre_aux",
+                device=device,
+                dtype=dtype,
+                valid_shapes=valid_vec_shapes,
+                ref_name="streams",
+            )
+            h_pre_aux_is_static = h_pre_aux.ndim == 1 and len(leading) > 0
+            resolved_norm_aux = _validate_1d_rms_norm(
+                norm_aux,
+                operator="stream_step",
+                arg_name="norm_aux",
+                device=device,
+                dtype=dtype,
+                hidden_dim=hidden_dim,
+            )
+
     if out is not None:
-        _validate_mhc_combine_out(out, x=x, branch_out=branch_out, h_res=h_res, h_post=h_post)
+        _validate_stream_step_out(
+            out,
+            streams=streams,
+            read_only_tensors=(
+                ("branch_out", branch_out),
+                ("h_res", h_res),
+                ("h_post", h_post),
+                ("h_pre", h_pre),
+                ("h_pre_aux", h_pre_aux),
+                ("norm.weight", None if resolved_norm is None else resolved_norm._weight),
+                (
+                    "norm_aux.weight",
+                    None if resolved_norm_aux is None else resolved_norm_aux._weight,
+                ),
+            ),
+        )
+    return StreamStepSpec(
+        res_mode=res_mode,
+        h_res_is_static=h_res_is_static,
+        h_post_is_static=h_post_is_static,
+        h_pre_is_static=h_pre_is_static,
+        h_pre_aux_is_static=h_pre_aux_is_static,
+        norm=resolved_norm,
+        norm_aux=resolved_norm_aux,
+    )
 
 
 __all__ = [
     "SUPPORTED_DTYPES",
     "HcPrepareSpec",
     "HcPrologue",
+    "ResidualScaleMode",
+    "StreamResMode",
+    "StreamStepSpec",
     "require_supported_hyper_connections_device",
     "validate_hc_gate_mix",
     "validate_hc_prepare",
-    "validate_mhc_combine",
     "validate_mhc_prepare",
+    "validate_stream_combine",
+    "validate_stream_step",
 ]

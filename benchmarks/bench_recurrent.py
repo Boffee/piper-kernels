@@ -23,7 +23,9 @@ from piper_kernels.ops import (
     prepare_input,
     rms_norm,
     softplus_decay_gates,
+    stream_step,
 )
+from piper_kernels.ops._hyper_connections import reference as hc_ref
 from piper_kernels.ops._recurrent import reference as recurrent_ref
 from piper_kernels.weights import ConvRotInt8Tensor
 
@@ -215,9 +217,10 @@ def _bench_grouped_hc(device: torch.device, dtype: torch.dtype, *, cudagraph: bo
             x1 = torch.randn(rows, h, device=device, dtype=dtype) * 1e-3
             res_f = torch.randn(rows, 4, h, device=device, dtype=dtype)
             res_u = res_f.clone()
-            rs = torch.randn(rows, 4, device=device, dtype=dtype)
-            aux = torch.randn(rows, h, device=device, dtype=dtype) * 1e-3
-            ag = torch.randn(rows, 1, device=device, dtype=dtype)
+            h_ret = torch.full((4,), 0.99, device=device, dtype=torch.float32)
+            h_post = torch.full((4,), 0.25, device=device, dtype=torch.float32)
+            h_pre = torch.full((4,), 0.5, device=device, dtype=torch.float32)
+            w1 = w4[0].contiguous()
             gate_up = torch.randn(rows, 4 * h, device=device, dtype=dtype)
 
             with torch.inference_mode():
@@ -232,29 +235,15 @@ def _bench_grouped_hc(device: torch.device, dtype: torch.dtype, *, cudagraph: bo
                     cudagraph=cudagraph,
                 )
                 hc_fused_us = _bench_us(
-                    lambda x_=x1, w_=w4, r_=res_f, s_=rs, a_=aux, g_=ag: rms_norm(
-                        x_,
-                        w_,
-                        weight_offset=1.0,
-                        residual=r_,
-                        residual_scale=s_,
-                        residual_scale_mode="hc_sigmoid",
-                        residual_aux=a_,
-                        residual_aux_gate=g_,
+                    lambda x_=x1, w_=w1, r_=res_f, hr_=h_ret, hp_=h_post, hpre_=h_pre: stream_step(
+                        r_, x_, hr_, hp_, hpre_, norm=Norm.rms(w_, weight_offset=1.0), out=r_
                     ),
                     cudagraph=cudagraph,
                 )
                 hc_ref_us = _bench_us(
-                    lambda x_=x1, w_=w4, r_=res_u, s_=rs, a_=aux, g_=ag: (
-                        recurrent_ref.rms_norm_reference(
-                            x_,
-                            w_,
-                            weight_offset=1.0,
-                            residual=r_,
-                            residual_scale=s_,
-                            residual_scale_mode="hc_sigmoid",
-                            residual_aux=a_,
-                            residual_aux_gate=g_,
+                    lambda x_=x1, w_=w1, r_=res_u, hr_=h_ret, hp_=h_post, hpre_=h_pre: (
+                        hc_ref.stream_step_reference(
+                            r_, x_, hr_, hp_, hpre_, norm=Norm.rms(w_, weight_offset=1.0), out=r_
                         )
                     ),
                     warmup=5,
@@ -278,7 +267,8 @@ def _bench_grouped_hc(device: torch.device, dtype: torch.dtype, *, cudagraph: bo
             print(
                 f"  4x{h:4d} M={rows:3d}: grouped={g4_us:5.2f}us "
                 f"({four_1d_us / g4_us:4.2f}x vs 4x1D)"
-                f" | hc+norm={hc_fused_us:5.2f}us ({hc_ref_us / hc_fused_us:4.2f}x vs eager)"
+                f" | stream_step+norm={hc_fused_us:5.2f}us "
+                f"({hc_ref_us / hc_fused_us:4.2f}x vs eager)"
                 f" | mix={mix_us:5.2f}us ({mix_ref_us / mix_us:4.2f}x vs eager)"
             )
 
@@ -291,12 +281,7 @@ def _bench_grouped_hc(device: torch.device, dtype: torch.dtype, *, cudagraph: bo
         nw = torch.randn(4, h, device=device, dtype=dtype)
         for rows in (1, 4, 512):
             x4 = torch.randn(rows, 4, h, device=device, dtype=dtype)
-            x1 = torch.randn(rows, h, device=device, dtype=dtype) * 1e-3
-            res1 = torch.randn(rows, 4, h, device=device, dtype=dtype)
-            rs = torch.randn(rows, 4, device=device, dtype=dtype)
-            aux = torch.randn(rows, h, device=device, dtype=dtype) * 1e-3
-            ag = torch.randn(rows, 1, device=device, dtype=dtype)
-            no = torch.empty_like(res1)
+            no = torch.empty_like(x4)
             with torch.inference_mode():
                 two_op_us = _bench_us(
                     lambda x_=x4, nw_=nw, w_=w_q: prepare_input(
@@ -310,26 +295,9 @@ def _bench_grouped_hc(device: torch.device, dtype: torch.dtype, *, cudagraph: bo
                     ),
                     cudagraph=cudagraph,
                 )
-                hc_two_op_us = _bench_us(
-                    lambda x_=x1, nw_=nw, w_=w_q, r_=res1, s_=rs, a_=aux, g_=ag: prepare_input(
-                        rms_norm(
-                            x_,
-                            nw_,
-                            weight_offset=1.0,
-                            residual=r_,
-                            residual_scale=s_,
-                            residual_scale_mode="hc_sigmoid",
-                            residual_aux=a_,
-                            residual_aux_gate=g_,
-                        ).flatten(-2),
-                        w_,
-                    ),
-                    cudagraph=cudagraph,
-                )
             print(
                 f"  K={4 * h:5d} M={rows:3d}: grouped={fused_us:6.2f}us "
                 f"(2-op={two_op_us:6.2f}us, {two_op_us / fused_us:4.2f}x)"
-                f" | hc+norm+prep(2-op)={hc_two_op_us:6.2f}us"
             )
 
 

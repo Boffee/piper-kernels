@@ -19,7 +19,6 @@ type NormName = Literal["rms", "layer"]
 
 _SUPPORTED_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 _VALID_NORM_GATE_TYPES = frozenset({"silu", "sigmoid"})
-_VALID_RESIDUAL_SCALE_MODES = frozenset({"identity", "hc_sigmoid"})
 
 
 def _validate_norm_eps(eps: float, *, prefix: str) -> float:
@@ -330,22 +329,14 @@ def validate_rms_norm_residual(
     residual: torch.Tensor,
     *,
     x: torch.Tensor,
-    allow_broadcast_group: bool = False,
 ) -> None:
-    """Validate optional in-place ``residual`` operand metadata for RMSNorm."""
+    """Validate optional single-stream in-place ``residual`` operand metadata for RMSNorm."""
     require_strided(residual, name="residual", allow_neg_conj=False)
     if residual.device != x.device:
         raise ValueError(f"residual must be on {x.device}, got {residual.device}")
     if residual.dtype is not x.dtype:
         raise ValueError(f"residual dtype must match x ({x.dtype}), got {residual.dtype}")
-    if allow_broadcast_group:
-        if residual.ndim < 2 or tuple(x.shape) != (*residual.shape[:-2], residual.shape[-1]):
-            raise ValueError(
-                "residual_scale requires residual shape [..., num_groups, hidden_dim] matching "
-                f"x shape [..., hidden_dim], got residual {tuple(residual.shape)} and "
-                f"x {tuple(x.shape)}"
-            )
-    elif tuple(residual.shape) != tuple(x.shape):
+    if tuple(residual.shape) != tuple(x.shape):
         raise ValueError(
             f"residual shape {tuple(residual.shape)} must match x shape {tuple(x.shape)}"
         )
@@ -371,99 +362,15 @@ def validate_rms_norm_residual(
         raise ValueError("residual must not use broadcast or negative strides")
 
 
-def _validate_residual_scale(
-    x: torch.Tensor,
-    residual: torch.Tensor | None,
-    residual_scale: torch.Tensor | None,
-    residual_scale_mode: str,
-) -> None:
-    if residual_scale_mode not in _VALID_RESIDUAL_SCALE_MODES:
-        raise ValueError(
-            f"residual_scale_mode must be one of {sorted(_VALID_RESIDUAL_SCALE_MODES)}, "
-            f"got {residual_scale_mode!r}"
-        )
-    if residual_scale is None:
-        if residual_scale_mode != "identity":
-            raise ValueError("residual_scale_mode requires residual_scale to be provided")
-        return
-    if residual is None:
-        raise ValueError("residual_scale requires residual to be provided")
-    require_strided(residual_scale, name="residual_scale", allow_neg_conj=True)
-    if residual_scale.device != x.device:
-        raise ValueError(f"residual_scale must be on {x.device}, got {residual_scale.device}")
-    if residual_scale.dtype not in (x.dtype, torch.float32):
-        raise ValueError(
-            f"residual_scale dtype must match x ({x.dtype}) or float32, got {residual_scale.dtype}"
-        )
-    if tuple(residual_scale.shape) != tuple(residual.shape[:-1]):
-        raise ValueError(
-            f"residual_scale shape {tuple(residual_scale.shape)} must match "
-            f"residual leading+group shape {tuple(residual.shape[:-1])}"
-        )
-
-
-def _validate_residual_aux(
-    x: torch.Tensor,
-    residual: torch.Tensor | None,
-    residual_aux: torch.Tensor | None,
-    residual_aux_gate: torch.Tensor | None,
-) -> None:
-    if residual_aux is not None:
-        if residual is None:
-            raise ValueError("residual_aux requires residual to be provided")
-        require_strided(residual_aux, name="residual_aux", allow_neg_conj=True)
-        if residual_aux.device != x.device:
-            raise ValueError(f"residual_aux must be on {x.device}, got {residual_aux.device}")
-        if residual_aux.dtype not in (x.dtype, torch.float32):
-            raise ValueError(
-                f"residual_aux dtype must match x ({x.dtype}) or float32, got {residual_aux.dtype}"
-            )
-        if tuple(residual_aux.shape) != tuple(x.shape):
-            raise ValueError(
-                f"residual_aux shape {tuple(residual_aux.shape)} must match "
-                f"x shape {tuple(x.shape)}"
-            )
-    if residual_aux_gate is None:
-        return
-    if residual_aux is None:
-        raise ValueError("residual_aux_gate requires residual_aux to be provided")
-    require_strided(residual_aux_gate, name="residual_aux_gate", allow_neg_conj=True)
-    if residual_aux_gate.device != x.device:
-        raise ValueError(f"residual_aux_gate must be on {x.device}, got {residual_aux_gate.device}")
-    if residual_aux_gate.dtype not in (x.dtype, torch.float32):
-        raise ValueError(
-            f"residual_aux_gate dtype must match x ({x.dtype}) or float32, "
-            f"got {residual_aux_gate.dtype}"
-        )
-    expected_scalar = tuple(x.shape[:-1])
-    expected_col = (*expected_scalar, 1)
-    if tuple(residual_aux_gate.shape) not in (expected_scalar, expected_col):
-        raise ValueError(
-            f"residual_aux_gate shape {tuple(residual_aux_gate.shape)} must match "
-            f"{expected_col} or {expected_scalar}"
-        )
-
-
-def _validate_residual_combine_extras(
-    x: torch.Tensor,
-    residual: torch.Tensor | None,
-    residual_scale: torch.Tensor | None,
-    residual_scale_mode: str,
-    residual_aux: torch.Tensor | None,
-    residual_aux_gate: torch.Tensor | None,
-) -> None:
-    _validate_residual_scale(x, residual, residual_scale, residual_scale_mode)
-    _validate_residual_aux(x, residual, residual_aux, residual_aux_gate)
-
-
-def _validate_rms_norm_weight(
+def validate_rms_norm_weight(
     weight: torch.Tensor | None,
     *,
     norm_target: torch.Tensor,
     device: torch.device,
     dtype: torch.dtype,
-    resolved_offset: float,
+    resolved_offset: float = 0.0,
 ) -> None:
+    """Validate optional 1-D or 2-D grouped RMSNorm weight metadata against ``norm_target``."""
     hidden_dim = norm_target.shape[-1]
     if weight is None:
         if isinstance(resolved_offset, torch.SymFloat):
@@ -508,29 +415,15 @@ def _validate_rms_norm_tensors(
     gate: torch.Tensor | None,
     residual: torch.Tensor | None,
     resolved_offset: float,
-    *,
-    residual_scale: torch.Tensor | None = None,
-    residual_scale_mode: str = "identity",
-    residual_aux: torch.Tensor | None = None,
-    residual_aux_gate: torch.Tensor | None = None,
 ) -> None:
     if residual is not None:
-        validate_rms_norm_residual(residual, x=x, allow_broadcast_group=residual_scale is not None)
-    _validate_residual_combine_extras(
-        x,
-        residual,
-        residual_scale,
-        residual_scale_mode,
-        residual_aux,
-        residual_aux_gate,
-    )
+        validate_rms_norm_residual(residual, x=x)
 
-    norm_target = residual if (residual is not None and residual_scale is not None) else x
     device = x.device
     dtype = x.dtype
-    _validate_rms_norm_weight(
+    validate_rms_norm_weight(
         weight,
-        norm_target=norm_target,
+        norm_target=x,
         device=device,
         dtype=dtype,
         resolved_offset=resolved_offset,
@@ -542,13 +435,11 @@ def _validate_rms_norm_tensors(
             raise ValueError(f"gate must be on {device}, got {gate.device}")
         if gate.dtype not in (dtype, torch.float32):
             raise ValueError(f"gate dtype must match x ({dtype}) or float32, got {gate.dtype}")
-        if tuple(gate.shape) != tuple(norm_target.shape):
-            raise ValueError(
-                f"gate shape {tuple(gate.shape)} must match x shape {tuple(norm_target.shape)}"
-            )
+        if tuple(gate.shape) != tuple(x.shape):
+            raise ValueError(f"gate shape {tuple(gate.shape)} must match x shape {tuple(x.shape)}")
 
 
-def validate_rms_norm(  # noqa: PLR0913
+def validate_rms_norm(
     x: torch.Tensor,
     weight: torch.Tensor | None,
     gate: torch.Tensor | None,
@@ -558,10 +449,6 @@ def validate_rms_norm(  # noqa: PLR0913
     residual: torch.Tensor | None = None,
     *,
     norm_before_gate: bool = True,
-    residual_scale: torch.Tensor | None = None,
-    residual_scale_mode: str = "identity",
-    residual_aux: torch.Tensor | None = None,
-    residual_aux_gate: torch.Tensor | None = None,
 ) -> tuple[float, float]:
     """Validate generalized RMSNorm metadata and return resolved ``(eps, weight_offset)``."""
     require_strided(x, name="x", allow_neg_conj=True)
@@ -583,26 +470,13 @@ def validate_rms_norm(  # noqa: PLR0913
         if weight_offset is None
         else validate_finite_float(weight_offset, "rms_norm weight_offset must be a finite float")
     )
-    _validate_rms_norm_tensors(
-        x,
-        weight,
-        gate,
-        residual,
-        resolved_offset,
-        residual_scale=residual_scale,
-        residual_scale_mode=residual_scale_mode,
-        residual_aux=residual_aux,
-        residual_aux_gate=residual_aux_gate,
-    )
+    _validate_rms_norm_tensors(x, weight, gate, residual, resolved_offset)
     if residual is not None:
         reject_autograd(
             x,
             weight,
             gate,
             residual,
-            residual_scale,
-            residual_aux,
-            residual_aux_gate,
             operator="rms_norm with residual",
         )
     return resolved_eps, resolved_offset
@@ -615,4 +489,5 @@ __all__ = [
     "validate_norm_instance",
     "validate_rms_norm",
     "validate_rms_norm_residual",
+    "validate_rms_norm_weight",
 ]

@@ -11,15 +11,16 @@ from collections.abc import Callable
 import torch
 import torch.nn.functional as F  # noqa: N812
 import triton
+from torch._guards import detect_fake_mode
 
 from piper_kernels._rms_norm import (
     collapse_1d_elem_stride,
     collapse_2d_row_stride,
-    rms_norm_impl,
+    collapse_outer_dims_with_residual,
 )
 from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
 from piper_kernels._triton.grid import warp32_launch_config
-from piper_kernels._triton.runtime import device_context
+from piper_kernels._triton.runtime import device_context, supports_device
 from piper_kernels._triton.targets import AcceleratorTarget, device_sm_count
 from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
 
@@ -34,10 +35,11 @@ from .contracts import (
 from .kernels import (
     hc_down_int8_tc_kernel,
     hc_prep_int8_streams_kernel,
+    hc_prologue_kernel,
     hc_reduce_rot_quant_kernel,
     hc_up_mix_int8_tc_kernel,
 )
-from .reference import _autocast_disabled
+from .reference import _autocast_disabled, hc_prologue_reference
 from .validation import HcPrologue
 
 
@@ -263,20 +265,173 @@ def _optional_elem_stride(tensor: torch.Tensor | None) -> int | torch.SymInt | N
     return collapse_1d_elem_stride(tensor)
 
 
-def apply_hc_prologue_standalone(x: torch.Tensor, prologue: HcPrologue) -> torch.Tensor:
-    """Materialize ``residual`` / ``rms_norm`` prologue outside fused ConvRot INT8 Stage 1."""
+_PROLOGUE_SINGLE_PASS_MAX_DIM = 8192
+_PROLOGUE_TWO_PASS_BLOCK_D = 1024
+
+
+def _select_prologue_schedule(hidden_dim: int) -> tuple[bool, int, int]:
+    if hidden_dim > _PROLOGUE_SINGLE_PASS_MAX_DIM:
+        return False, _PROLOGUE_TWO_PASS_BLOCK_D, 4
+    block_d = max(16, triton.next_power_of_2(hidden_dim))
+    if block_d <= 256:
+        num_warps = 2
+    elif block_d <= 1024:
+        num_warps = 4
+    elif block_d <= 4096:
+        num_warps = 8
+    else:
+        num_warps = 16
+    return True, block_d, num_warps
+
+
+def _can_launch_hc_prologue(x: torch.Tensor, prologue: HcPrologue) -> bool:
+    hidden_dim = x.shape[-1]
+    if isinstance(hidden_dim, torch.SymInt) or hidden_dim <= 0 or x.stride(-1) != 1:
+        return False
+    residual = prologue.residual
+    residual_scale = prologue.residual_scale
+    if residual is not None and residual.stride(-1) != 1:
+        return False
+    if residual_scale is not None:
+        assert residual is not None
+        return (
+            collapse_outer_dims_with_residual(residual, None, None) is not None
+            and collapse_2d_row_stride(x) is not None
+            and collapse_1d_elem_stride(residual_scale) is not None
+        )
+    return collapse_outer_dims_with_residual(x, None, residual) is not None
+
+
+def _launch_hc_prologue_triton(
+    x: torch.Tensor,
+    prologue: HcPrologue,
+    *,
+    is_compiling: bool,
+) -> torch.Tensor:
+    residual = prologue.residual
+    residual_scale = prologue.residual_scale
     norm = prologue.norm
-    return rms_norm_impl(
+    weight = None if norm is None else norm._weight
+    apply_norm = norm is not None
+    out_shape = residual.shape if residual is not None else x.shape
+
+    if residual_scale is not None:
+        assert residual is not None
+        collapsed = collapse_outer_dims_with_residual(residual, None, None)
+        assert collapsed is not None
+        total_rows, is_2d_strided, n1, n2, sr0, sr1, sr2, *_ = collapsed
+        sx_tok = collapse_2d_row_stride(x)
+        assert sx_tok is not None
+        sx0: int | torch.SymInt = 0
+        sx1: int | torch.SymInt = 0
+        sx2: int | torch.SymInt = sx_tok
+    else:
+        collapsed = collapse_outer_dims_with_residual(x, None, residual)
+        assert collapsed is not None
+        total_rows, is_2d_strided, n1, n2, sx0, sx1, sx2, sr0, sr1, sr2, *_ = collapsed
+
+    if weight is not None and weight.ndim == 2:
+        num_groups: int | torch.SymInt = weight.shape[0]
+        sw_group: int | torch.SymInt = weight.stride(0)
+        sw: int | torch.SymInt = weight.stride(1)
+    else:
+        num_groups = (
+            residual.shape[-2] if (residual_scale is not None and residual is not None) else 1
+        )
+        sw_group = 0
+        sw = weight.stride(0) if weight is not None else 0
+
+    srs_row = collapse_1d_elem_stride(residual_scale) if residual_scale is not None else 0
+    assert srs_row is not None
+
+    hidden_dim = int(x.shape[-1])
+    if not apply_norm:
+        assert residual is not None
+        output = residual
+    else:
+        output = torch.empty(out_shape, dtype=x.dtype, device=x.device)
+    single_pass, block_d, num_warps = _select_prologue_schedule(hidden_dim)
+    eps = 1e-6 if norm is None else norm._eps_value
+    weight_offset = 0.0 if norm is None else norm._weight_offset_value
+    has_weight = weight is not None
+    has_weight_offset = has_weight and (
+        is_compiling or isinstance(weight_offset, torch.SymFloat) or weight_offset != 0.0
+    )
+    with device_context(x.device):
+        hc_prologue_kernel[(total_rows,)](
+            x,
+            residual if residual is not None else output,
+            residual_scale if residual_scale is not None else x,
+            weight if weight is not None else x,
+            output,
+            hidden_dim,
+            num_groups,
+            n1,
+            n2,
+            sx0,
+            sx1,
+            sx2,
+            sr0,
+            sr1,
+            sr2,
+            srs_row,
+            sw_group,
+            sw,
+            hidden_dim,
+            eps,
+            weight_offset,
+            is_2d_strided=is_2d_strided,
+            has_residual=residual is not None,
+            has_residual_scale=residual_scale is not None,
+            res_scale_hc_sigmoid=prologue.residual_scale_mode == "hc_sigmoid",
+            has_weight=has_weight,
+            is_grouped_weight=weight is not None and weight.ndim == 2,
+            has_weight_offset=has_weight_offset,
+            single_pass=single_pass,
+            block_d=block_d,
+            apply_norm=apply_norm,
+            num_warps=num_warps,
+        )
+    return output
+
+
+def apply_hc_prologue_standalone(x: torch.Tensor, prologue: HcPrologue) -> torch.Tensor:
+    """Materialize ``residual`` / per-stream ``rms_norm`` prologue outside ConvRot INT8 Stage 1."""
+    residual = prologue.residual
+    apply_norm = prologue.norm is not None
+    out_shape = residual.shape if residual is not None else x.shape
+
+    all_tensors = (x, *prologue.tensors())
+    needs_grad = torch.is_grad_enabled() and any(t.requires_grad for t in all_tensors)
+    is_empty = x.numel() == 0 or (residual is not None and residual.numel() == 0)
+    if (x.device.type == "meta" or is_empty) and not needs_grad:
+        if not apply_norm and residual is not None:
+            return residual
+        return torch.empty(out_shape, dtype=x.dtype, device=x.device)
+
+    is_compiling = torch.compiler.is_compiling()
+    is_standalone_fake = (not is_compiling) and (detect_fake_mode(all_tensors) is not None)
+    triton_ok = (
+        (x.device.type == "cuda")
+        and (not needs_grad)
+        and (not is_standalone_fake)
+        and (is_compiling or supports_device(x.device))
+    )
+    if triton_ok and not is_compiling:
+        triton_ok = not any(t.is_neg() or t.is_conj() for t in all_tensors)
+    if triton_ok:
+        if is_compiling:
+            x = torch.resolve_neg(torch.resolve_conj(x))
+            prologue = prologue.resolve_neg_conj()
+        if _can_launch_hc_prologue(x, prologue):
+            return _launch_hc_prologue_triton(x, prologue, is_compiling=is_compiling)
+
+    return hc_prologue_reference(
         x,
-        None if norm is None else norm._weight,
-        eps=None if norm is None else norm._eps_value,
-        weight_offset=None if norm is None else norm._weight_offset_value,
         residual=prologue.residual,
         residual_scale=prologue.residual_scale,
         residual_scale_mode=prologue.residual_scale_mode,
-        residual_aux=prologue.residual_aux,
-        residual_aux_gate=prologue.residual_aux_gate,
-        apply_norm=norm is not None,
+        norm=prologue.norm,
     )
 
 
@@ -296,8 +451,6 @@ def _resolve_stream_stage1_strides(
         int | torch.SymInt,
         int | torch.SymInt,
         int | torch.SymInt,
-        int | torch.SymInt,
-        int | torch.SymInt,
     ]
     | None
 ):
@@ -306,8 +459,6 @@ def _resolve_stream_stage1_strides(
         return None
     residual = None if prologue is None else prologue.residual
     residual_scale = None if prologue is None else prologue.residual_scale
-    residual_aux = None if prologue is None else prologue.residual_aux
-    residual_aux_gate = None if prologue is None else prologue.residual_aux_gate
     norm = None if prologue is None else prologue.norm
     norm_weight = None if norm is None else norm._weight
     has_norm = norm is not None
@@ -315,9 +466,7 @@ def _resolve_stream_stage1_strides(
     sx_row = _optional_row_stride(x, trailing_dims=1)
     sr_row = _optional_row_stride(residual, trailing_dims=1)
     srs_row = _optional_elem_stride(residual_scale)
-    saux_row = _optional_row_stride(residual_aux, trailing_dims=1)
-    sag_row = _optional_elem_stride(residual_aux_gate)
-    if sx_row is None or sr_row is None or srs_row is None or saux_row is None or sag_row is None:
+    if sx_row is None or sr_row is None or srs_row is None:
         return None
     if has_norm:
         sx_up: int | torch.SymInt | None = num_streams * hidden_dim
@@ -334,7 +483,7 @@ def _resolve_stream_stage1_strides(
     else:
         snw_group = 0
         snw_d = norm_weight.stride(0) if norm_weight is not None else 0
-    return sx_row, sr_row, srs_row, saux_row, sag_row, snw_group, snw_d, sx_up
+    return sx_row, sr_row, srs_row, snw_group, snw_d, sx_up
 
 
 def _launch_int8_m1(  # noqa: PLR0913
@@ -453,8 +602,6 @@ def _launch_int8_tc(  # noqa: PLR0913
         int | torch.SymInt,
         int | torch.SymInt,
         int | torch.SymInt,
-        int | torch.SymInt,
-        int | torch.SymInt,
     ],
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     device = x.device
@@ -462,12 +609,10 @@ def _launch_int8_tc(  # noqa: PLR0913
     has_fused_inj = inject_mode != 0
     n_down = rank + (num_streams if has_fused_inj else 0)
 
-    sx_row_s1, sr_row, srs_row, saux_row, sag_row, snw_group, snw_d, sx_up = stream_strides
+    sx_row_s1, sr_row, srs_row, snw_group, snw_d, sx_up = stream_strides
     residual = None if prologue is None else prologue.residual
     residual_scale = None if prologue is None else prologue.residual_scale
     residual_scale_mode = "identity" if prologue is None else prologue.residual_scale_mode
-    residual_aux = None if prologue is None else prologue.residual_aux
-    residual_aux_gate = None if prologue is None else prologue.residual_aux_gate
     norm = None if prologue is None else prologue.norm
     norm_weight = None if norm is None else norm._weight
     has_norm = norm is not None
@@ -528,8 +673,6 @@ def _launch_int8_tc(  # noqa: PLR0913
             x,
             residual if residual is not None else branch_in,
             residual_scale if residual_scale is not None else x,
-            residual_aux if residual_aux is not None else x,
-            residual_aux_gate if residual_aux_gate is not None else x,
             norm_weight if norm_weight is not None else x,
             down_weight.act_per_tensor_scale
             if down_weight.act_per_tensor_scale is not None
@@ -543,8 +686,6 @@ def _launch_int8_tc(  # noqa: PLR0913
             sx_row_s1,
             sr_row,
             srs_row,
-            saux_row,
-            sag_row,
             snw_group,
             snw_d,
             norm_eps,
@@ -555,8 +696,6 @@ def _launch_int8_tc(  # noqa: PLR0913
             has_residual=residual is not None,
             has_residual_scale=residual_scale is not None,
             res_scale_hc_sigmoid=residual_scale_mode == "hc_sigmoid",
-            has_residual_aux=residual_aux is not None,
-            has_residual_aux_gate=residual_aux_gate is not None,
             has_norm=has_norm,
             has_norm_weight=norm_weight is not None,
             is_grouped_norm_weight=norm_weight is not None and norm_weight.ndim == 2,

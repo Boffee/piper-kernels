@@ -9,10 +9,7 @@ from __future__ import annotations
 import triton
 import triton.language as tl
 
-from piper_kernels._rms_norm.kernels import (
-    apply_rms_scale_and_gate,
-    load_with_optional_residual,
-)
+from piper_kernels._rms_norm.kernels import apply_rms_scale_and_gate
 from piper_kernels._triton.primitives import (
     gdc_launch_dependents,
     gdc_wait,
@@ -21,14 +18,14 @@ from piper_kernels._triton.primitives import (
 )
 from piper_kernels.weights._convrot.kernels import rotate_hadamard_groups
 
+from .hc_prologue import hc_load_with_optional_residual
+
 
 @triton.jit(do_not_specialize=["total_rows"])
 def hc_prep_int8_streams_kernel(
     x_ptr,
     res_ptr,
     res_scale_ptr,
-    aux_ptr,
-    aux_gate_ptr,
     nw_ptr,
     act_scale_ptr,
     y_norm_ptr,
@@ -40,8 +37,6 @@ def hc_prep_int8_streams_kernel(
     sx_row,
     sr_row,
     srs_row,
-    saux_row,
-    sag_row,
     snw_group,
     snw_d,
     eps,
@@ -52,8 +47,6 @@ def hc_prep_int8_streams_kernel(
     has_residual: tl.constexpr,
     has_residual_scale: tl.constexpr,
     res_scale_hc_sigmoid: tl.constexpr,
-    has_residual_aux: tl.constexpr,
-    has_residual_aux_gate: tl.constexpr,
     has_norm: tl.constexpr,
     has_norm_weight: tl.constexpr,
     is_grouped_norm_weight: tl.constexpr,
@@ -76,7 +69,6 @@ def hc_prep_int8_streams_kernel(
 
     x_row_off = (tok_idx if has_residual_scale else pid) * tl.cast(sx_row, tl.int64)
     r_row_off = pid * tl.cast(sr_row, tl.int64)
-    aux_row_off = (tok_idx if has_residual_scale else pid) * tl.cast(saux_row, tl.int64)
     w_group_off = (
         g_idx * tl.cast(snw_group, tl.int64)
         if (has_norm_weight and is_grouped_norm_weight)
@@ -88,29 +80,19 @@ def hc_prep_int8_streams_kernel(
             rs_val = 2.0 * tl.sigmoid(rs_val / tl.cast(num_streams, tl.float32))
     else:
         rs_val = 1.0
-    if has_residual_aux and has_residual_aux_gate:
-        ag_idx = tok_idx if has_residual_scale else pid
-        ag_val = tl.load(aux_gate_ptr + ag_idx * tl.cast(sag_row, tl.int64)).to(tl.float32)
-    else:
-        ag_val = 0.0
 
     offs_h = tl.arange(0, block_h).to(tl.int64)
     h_mask = offs_h < hidden_dim
-    x_val = load_with_optional_residual(
+    x_val = hc_load_with_optional_residual(
         x_ptr,
         res_ptr,
-        aux_ptr,
         x_row_off,
         r_row_off,
-        aux_row_off,
         rs_val,
-        ag_val,
         offs_h,
         h_mask,
         has_residual,
         has_residual_scale,
-        has_residual_aux,
-        has_residual_aux_gate,
     )
     if has_norm:
         inv_rms = tl.rsqrt(tl.sum(x_val * x_val, axis=0) / hidden_dim + eps)

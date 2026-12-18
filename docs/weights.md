@@ -557,37 +557,44 @@ q, k, v = linear_projections(x, [(w_q, b_q), (w_k, b_k), (w_v, b_v)])
   `linear_projections` apply the collective, residual update, and RMSNorm once up front so
   `residual` is never double-added. Precompile mailbox-backed decode calls before the startup host
   barrier with `with mailbox.warmup_only():`.
-- For Hyper-Connections multi-stream combine and mixing, `piper_kernels.ops.rms_norm` accepts
-  grouped 2-D `weight: [G, H]` and optional multi-stream `residual_scale` (`[..., G]`,
-  `residual_scale_mode` in `{"identity", "hc_sigmoid"}`), `residual_aux`, and `residual_aux_gate`
-  to fuse in-place stream residual combine + grouped RMSNorm in one kernel,
-  `piper_kernels.ops.hc_gate_mix(gate, input)` computes FP32-accumulated
-  `(sigmoid(gate) * input).mean(dim=-2)` over `[..., G, H]` streams (accepting `[..., G, H]` or
-  flattened `[..., G * H]` gates), and
-  `piper_kernels.ops.hc_prepare(input, down_weight, up_weight, *, down_bias=None, up_bias=None, inject_weight=None, inject_bias=None, activation="silu", down_scale=None, residual=None, residual_scale=None, residual_scale_mode="identity", residual_aux=None, residual_aux_gate=None, norm=None)`
-  optionally fuses the same in-place stream `residual` combine (`residual_scale`,
-  `residual_scale_mode` in `{"identity", "hc_sigmoid"}`, `residual_aux`, `residual_aux_gate`)
-  and per-stream `Norm.rms` (`weight` 1-D `[H]` or grouped 2-D `[G, H]`, `eps`,
-  `weight_offset`) prologue as `rms_norm` into the low-rank bottleneck projection
-  (`[R, G * H]` multiplied in FP32 by finite `down_scale` before `down_bias` and optional
-  SiLU -> `[G * H, R]`), `sigmoid` gating, stream mean reduction,
-  and optional residual write-gate projection (`inject_weight: [G, G * H]`, unscaled by
-  `down_scale`) without
-  materializing the `[..., G * H]` gate buffer on decode and small-batch paths (returning
-  `branch_in` or `(branch_in, inject_logits)` when `inject_weight` is provided). Both
-  `down_weight` and `up_weight` may be unquantized floating-point tensors (matching `x.dtype` or `float32`) or both
-  standard 2-D untransposed `ConvRotInt8Tensor` weights with logical dtype matching `x.dtype`
-  (in quantized mode, `inject_weight` may be `None`, unquantized, or `ConvRotInt8Tensor`; autograd
-  is rejected, and `residual` is inference-only across all modes and never mutated if validation
-  or device checks fail). For Manifold-Constrained Hyper-Connections (mHC),
-  `piper_kernels.ops.mhc_prepare(x, weight, bias=None, ...)` fuses flat `RMSNorm(G * H)`,
-  routing projection `[G * (G + 2), G * H]` (with any static `norm_weight` and `alpha_*`
-  folded into `weight` once at load time), Sinkhorn-Knopp doubly-stochastic normalization on
-  `[..., G, G]`, and stream collapse into `(branch_in, h_res, h_post)`, and
-  `piper_kernels.ops.mhc_combine(x, branch_out, h_res, h_post, out=...)` computes
-  FP32-accumulated `h_res @ x + h_post * branch_out` (supporting zero-extra-VRAM in-place
-  `out=x` updates; eager validates aliasing/overlap while `torch.compile` treats non-aliasing
-  as a caller precondition matching `rms_norm`).
+- For multi-stream residuals and Hyper-Connections, `piper_kernels.ops.rms_norm` stays strictly
+  single-stream (supporting 1-D `weight: [H]` or grouped 2-D `weight: [G, H]`, `weight_offset`,
+  gating, and single-stream in-place `residual`), while multi-stream execution lives in:
+  - `piper_kernels.ops.stream_combine(streams, h_pre, *, norm=None)`: FP32-accumulated linear
+    stream read `sum_g(h_pre[..., g] * streams[..., g, :])` over `[..., G, H]` supporting both
+    static `[G]` and per-token `[..., G]` weights with optional fused ungated `Norm.rms(...)`.
+  - `piper_kernels.ops.stream_step(streams, branch_out, h_res, h_post, h_pre=None, *, norm=None, h_pre_aux=None, norm_aux=None, out=None)`:
+    fused FP32-accumulated stream update `res_term + h_post * branch_out` supporting identity
+    (`h_res=None`), static or per-token diagonal retention (`[G]` / `[..., G, 1]`), and static or
+    per-token full mixing matrices (`[G, G]` / `[..., G, G]`), with optional zero-extra-VRAM
+    in-place `out=streams` updates (eager validates aliasing/overlap while `torch.compile` treats
+    non-aliasing as a caller precondition matching `rms_norm`), plus optional 1-or-2 fused post-update
+    reads (`h_pre`, `h_pre_aux`) with independent `Norm.rms(...)` (`norm`, `norm_aux`, e.g.
+    Mistral 5 Nano Wide Residual and Shortcut MoE).
+  - `piper_kernels.ops.hc_gate_mix(gate, input)`: FP32-accumulated
+    `(sigmoid(gate) * input).mean(dim=-2)` over `[..., G, H]` streams (accepting `[..., G, H]` or
+    flattened `[..., G * H]` gates).
+  - `piper_kernels.ops.hc_prepare(input, down_weight, up_weight, *, down_bias=None, up_bias=None, inject_weight=None, inject_bias=None, activation="silu", down_scale=None, residual=None, residual_scale=None, residual_scale_mode="identity", norm=None)`:
+    optionally fuses an in-place stream `residual` combine (`residual_scale`,
+    `residual_scale_mode` in `{"identity", "hc_sigmoid"}`)
+    and per-stream `Norm.rms` (`weight` 1-D `[H]` or grouped 2-D `[G, H]`, `eps`,
+    `weight_offset`) prologue into the low-rank bottleneck projection
+    (`[R, G * H]` multiplied in FP32 by finite `down_scale` before `down_bias` and optional
+    SiLU -> `[G * H, R]`), `sigmoid` gating, stream mean reduction,
+    and optional residual write-gate projection (`inject_weight: [G, G * H]`, unscaled by
+    `down_scale`) without
+    materializing the `[..., G * H]` gate buffer on decode and small-batch paths (returning
+    `branch_in` or `(branch_in, inject_logits)` when `inject_weight` is provided). Both
+    `down_weight` and `up_weight` may be unquantized floating-point tensors (matching `x.dtype` or `float32`) or both
+    standard 2-D untransposed `ConvRotInt8Tensor` weights with logical dtype matching `x.dtype`
+    (in quantized mode, `inject_weight` may be `None`, unquantized, or `ConvRotInt8Tensor`; autograd
+    is rejected, and `residual` is inference-only across all modes and never mutated if validation
+    or device checks fail).
+  - `piper_kernels.ops.mhc_prepare(x, weight, bias=None, ...)`: fuses flat `RMSNorm(G * H)`,
+    routing projection `[G * (G + 2), G * H]` (with any static `norm_weight` and `alpha_*`
+    folded into `weight` once at load time), Sinkhorn-Knopp doubly-stochastic normalization on
+    `[..., G, G]`, and stream collapse into `(branch_in, h_res, h_post)` matching `stream_step`
+    argument order.
 - On NVIDIA (`sm80`/`sm86`/`sm89`/`sm120`/`sm121`) and AMD RDNA4 (`gfx1200`/`gfx1201`), 2-D and 3-D `ConvRotTrellisTensor`
   weights prepare the exact same dynamic rotated INT8 `(int8, float32)` snapshot
   (`format="convrot_int8"`) as dynamic 2-D and 3-D `ConvRotInt8Tensor` weights with matching

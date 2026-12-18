@@ -204,8 +204,6 @@ def make_hc_prepare_int8_fixture(
             residual=None,
             residual_scale=None,
             residual_scale_mode="identity",
-            residual_aux=None,
-            residual_aux_gate=None,
             norm=Norm.rms(torch.ones((spec.hidden_dim,), dtype=dtype, device=dev)),
         )
         if spec.with_norm_prologue

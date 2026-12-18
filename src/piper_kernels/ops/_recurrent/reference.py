@@ -13,11 +13,7 @@ from typing import Literal
 import torch
 from torch.nn import functional as F  # noqa: N812
 
-from piper_kernels._rms_norm.reference import (
-    NormGateType,
-    ResidualScaleMode,
-    rms_norm_reference,
-)
+from piper_kernels._rms_norm.reference import NormGateType, rms_norm_reference
 from piper_kernels._rms_norm.validation import Norm, validate_norm_instance
 
 
@@ -574,7 +570,6 @@ def softplus_decay_gates_reference(
 
 __all__ = [
     "NormGateType",
-    "ResidualScaleMode",
     "causal_conv1d_reference",
     "gated_delta_net_reference",
     "rms_norm_reference",
