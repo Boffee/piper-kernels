@@ -28,6 +28,7 @@ from .routing import _load_activate_rotate_tile, _resolve_slot
         "up_bound",
         "gate_alpha",
         "up_bias",
+        "input_softcap",
     ]
 )
 def moe_int8_activate_quant_kernel(
@@ -47,6 +48,7 @@ def moe_int8_activate_quant_kernel(
     up_bound,
     gate_alpha,
     up_bias,
+    input_softcap,
     block_k: tl.constexpr,
     group_size: tl.constexpr,
     single_tile: tl.constexpr,
@@ -58,6 +60,7 @@ def moe_int8_activate_quant_kernel(
     accelerator_backend: tl.constexpr,
     is_clamped: tl.constexpr = False,
     has_affine: tl.constexpr = False,
+    has_softcap: tl.constexpr = False,
     use_warp32: tl.constexpr = False,
     use_pdl: tl.constexpr = False,
 ):
@@ -114,6 +117,7 @@ def moe_int8_activate_quant_kernel(
             up_bound,
             gate_alpha,
             up_bias,
+            input_softcap,
             block_k=block_k,
             group_size=group_size,
             activation_fn=activation_fn,
@@ -121,6 +125,7 @@ def moe_int8_activate_quant_kernel(
             accelerator_backend=accelerator_backend,
             is_clamped=is_clamped,
             has_affine=has_affine,
+            has_softcap=has_softcap,
             use_warp32=use_warp32,
         )
         tl.store(rot_out_ptr + pair * inter_i64 + k_offs.to(tl.int64), vals, mask=k_valid)
@@ -141,6 +146,7 @@ def moe_int8_activate_quant_kernel(
             up_bound,
             gate_alpha,
             up_bias,
+            input_softcap,
             block_k=block_k,
             group_size=group_size,
             activation_fn=activation_fn,
@@ -148,6 +154,7 @@ def moe_int8_activate_quant_kernel(
             accelerator_backend=accelerator_backend,
             is_clamped=is_clamped,
             has_affine=has_affine,
+            has_softcap=has_softcap,
             use_warp32=use_warp32,
         )
         row_amax = tl.max(tl.abs(vals), axis=0)
@@ -173,6 +180,7 @@ def moe_int8_activate_quant_kernel(
                 up_bound,
                 gate_alpha,
                 up_bias,
+                input_softcap,
                 block_k=block_k,
                 group_size=group_size,
                 activation_fn=activation_fn,
@@ -180,6 +188,7 @@ def moe_int8_activate_quant_kernel(
                 accelerator_backend=accelerator_backend,
                 is_clamped=is_clamped,
                 has_affine=has_affine,
+                has_softcap=has_softcap,
                 use_warp32=use_warp32,
             )
             row_amax = tl.maximum(row_amax, tl.max(tl.abs(vals), axis=0))
@@ -202,6 +211,7 @@ def moe_int8_activate_quant_kernel(
                 up_bound,
                 gate_alpha,
                 up_bias,
+                input_softcap,
                 block_k=block_k,
                 group_size=group_size,
                 activation_fn=activation_fn,
@@ -209,6 +219,7 @@ def moe_int8_activate_quant_kernel(
                 accelerator_backend=accelerator_backend,
                 is_clamped=is_clamped,
                 has_affine=has_affine,
+                has_softcap=has_softcap,
                 use_warp32=use_warp32,
             )
             quantized = quantize_int8(vals, row_scale)

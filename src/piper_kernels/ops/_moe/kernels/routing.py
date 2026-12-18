@@ -8,7 +8,7 @@ from __future__ import annotations
 import triton
 import triton.language as tl
 
-from piper_kernels._input_activations.kernels import gelu_tanh, swiglu
+from piper_kernels._input_activations.kernels import apply_unary_activation, swiglu
 from piper_kernels._triton.primitives import gdc_launch_dependents, gdc_wait
 from piper_kernels.weights._convrot.kernels import rotate_hadamard_groups
 
@@ -148,6 +148,7 @@ def _load_activate_rotate_tile(
     up_bound,
     gate_alpha,
     up_bias,
+    input_softcap,
     block_k: tl.constexpr,
     group_size: tl.constexpr,
     activation_fn: tl.constexpr,
@@ -155,6 +156,7 @@ def _load_activate_rotate_tile(
     accelerator_backend: tl.constexpr,
     is_clamped: tl.constexpr = False,
     has_affine: tl.constexpr = False,
+    has_softcap: tl.constexpr = False,
     use_warp32: tl.constexpr = False,
 ):
     """Load intermediates, apply parameterized ``activation_fn``, and optional ConvRot."""
@@ -176,19 +178,19 @@ def _load_activate_rotate_tile(
             is_clamped=is_clamped,
             has_affine=has_affine,
         )
-    elif activation_fn == "gelu_tanh":
-        vals = tl.load(
-            mid_ptr + pair_idx * inter_i64 + k_offs_i64,
-            mask=k_valid,
-            other=0.0,
-        ).to(tl.float32)
-        vals = gelu_tanh(vals, accelerator_backend)
     else:
         vals = tl.load(
             mid_ptr + pair_idx * inter_i64 + k_offs_i64,
             mask=k_valid,
             other=0.0,
         ).to(tl.float32)
+        vals = apply_unary_activation(
+            vals,
+            activation_fn,
+            accelerator_backend,
+            input_softcap=input_softcap,
+            has_softcap=has_softcap,
+        )
     vals = tl.where(k_valid, vals, 0.0)
     if group_size > 0:
         vals = rotate_hadamard_groups(
@@ -202,7 +204,16 @@ def _load_activate_rotate_tile(
     return vals
 
 
-@triton.jit(do_not_specialize=["num_pairs", "gate_bound", "up_bound", "gate_alpha", "up_bias"])
+@triton.jit(
+    do_not_specialize=[
+        "num_pairs",
+        "gate_bound",
+        "up_bound",
+        "gate_alpha",
+        "up_bias",
+        "input_softcap",
+    ]
+)
 def moe_activate_kernel(
     mid_ptr,
     act_ptr,
@@ -213,14 +224,16 @@ def moe_activate_kernel(
     up_bound,
     gate_alpha,
     up_bias,
+    input_softcap,
     block_size: tl.constexpr,
     activation_fn: tl.constexpr,
     up_first: tl.constexpr,
     accelerator_backend: tl.constexpr,
     is_clamped: tl.constexpr = False,
     has_affine: tl.constexpr = False,
+    has_softcap: tl.constexpr = False,
 ):
-    """Apply parameterized SwiGLU or GeLU-tanh for compacted unquantized MoE pairs."""
+    """Apply parameterized SwiGLU, GeLU-tanh, or ReLU² for compacted unquantized MoE pairs."""
     n_tiles = tl.cdiv(intermediate_size, block_size)
     tile_idx, k_idx = _unpack_2d_tile_pid(n_tiles)
     if k_idx >= num_pairs:
@@ -241,6 +254,7 @@ def moe_activate_kernel(
         up_bound,
         gate_alpha,
         up_bias,
+        input_softcap,
         block_k=block_size,
         group_size=0,
         activation_fn=activation_fn,
@@ -248,6 +262,7 @@ def moe_activate_kernel(
         accelerator_backend=accelerator_backend,
         is_clamped=is_clamped,
         has_affine=has_affine,
+        has_softcap=has_softcap,
     )
     tl.store(
         act_ptr + pair_i64 * intermediate_size + offs.to(tl.int64),

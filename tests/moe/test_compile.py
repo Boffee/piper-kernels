@@ -1502,7 +1502,7 @@ def test_offline_nvidia_swiglu_clamped_and_wide_int8_zero_spills(
             intermediate_size=inter_size,
             group_size=gs,
             activation_fn=act,
-            up_first=up_first,
+            up_first=up_first if act == "swiglu" else False,
             **bounds,
         )
         assert "int8_activate_quant" in compiled
@@ -1560,7 +1560,7 @@ def test_offline_amd_swiglu_clamped_and_wide_int8_compile(
             intermediate_size=inter_size,
             group_size=gs,
             activation_fn=act,
-            up_first=up_first,
+            up_first=up_first if act == "swiglu" else False,
             **bounds,
         )
         assert "int8_activate_quant" in compiled
@@ -2818,3 +2818,71 @@ def test_offline_rdna4_trellis_moe_uniform_zero_spills_and_occupancy(
         assert int(vgpr_m.group(1)) <= 64, (
             f"{arch} {k_obj.metadata.name} uniform vgpr={vgpr_m.group(1)} > 64"
         )
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        cuda_target(80),
+        cuda_target(89),
+        cuda_target(120),
+        pytest.param(hip_target("gfx1201"), marks=REQUIRES_LINUX_HIP),
+        pytest.param(hip_target("gfx1200"), marks=REQUIRES_LINUX_HIP),
+    ],
+    ids=["sm80", "sm89", "sm120", "gfx1201", "gfx1200"],
+)
+@pytest.mark.parametrize(
+    ("activation_fn", "input_softcap"),
+    [("relu2", None), ("relu2", 16.0), ("gelu_tanh", 16.0)],
+    ids=["relu2", "relu2-softcap", "gelu_tanh-softcap"],
+)
+def test_offline_moe_relu2_and_input_softcap_zero_spills_and_cache_reuse(
+    target: GPUTarget,
+    activation_fn: Literal["relu2", "gelu_tanh"],
+    input_softcap: float | None,
+) -> None:
+    """Verify relu2 + input_softcap compile spill-free across targets and reuse hashes."""
+    # Keep gfx1200 as a focused canary on convrot_int8 decode while primary targets cover all.
+    formats: tuple[Literal["unquantized", "convrot_int8", "convrot_trellis"], ...] = (
+        ("convrot_int8",)
+        if target.arch == "gfx1200"
+        else ("unquantized", "convrot_int8", "convrot_trellis")
+    )
+    row_cases = (1,) if target.arch == "gfx1200" else (1, 64)
+    for weight_format in formats:
+        for rows in row_cases:
+            compiled = _compile_moe_and_assert_clean(
+                target,
+                weight_format=weight_format,
+                logical_dtype=torch.bfloat16,
+                rows=rows,
+                top_k=4,
+                num_slots=8,
+                hidden_size=512,
+                intermediate_size=512,
+                group_size=0 if weight_format == "unquantized" else 64,
+                activation_fn=activation_fn,
+                input_softcap=input_softcap,
+            )
+            if target.backend == "hip":
+                for kernel in compiled.values():
+                    assert "ocml_tanh" not in kernel.asm.get("llir", "")
+
+            # Distinct input_softcap values must reuse the exact compiled kernel hashes.
+            if input_softcap is not None and rows == 1 and target.arch in ("120", "gfx1201"):
+                compiled_other = compile_moe_kernels(
+                    target,
+                    weight_format=weight_format,
+                    logical_dtype=torch.bfloat16,
+                    rows=rows,
+                    top_k=4,
+                    num_slots=8,
+                    hidden_size=512,
+                    intermediate_size=512,
+                    group_size=0 if weight_format == "unquantized" else 64,
+                    activation_fn=activation_fn,
+                    input_softcap=30.0,
+                )
+                assert {k: v.hash for k, v in compiled.items()} == {
+                    k: v.hash for k, v in compiled_other.items()
+                }

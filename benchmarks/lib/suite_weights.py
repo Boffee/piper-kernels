@@ -194,9 +194,9 @@ def _ffn_launch(
             return F.linear(activated, down)
 
         return run
-    from piper_kernels.ops import ffn
+    from piper_kernels.ops import Activation, ffn
 
-    activation = "gelu_tanh" if case.activation == "gelu" else "swiglu"
+    activation = Activation.gelu_tanh() if case.activation == "gelu" else Activation.swiglu()
     return partial(ffn, source, gate_up, down, activation=activation)
 
 

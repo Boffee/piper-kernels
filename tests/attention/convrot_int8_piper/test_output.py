@@ -123,7 +123,6 @@ def _arguments(
             scale,
             projected_bias,
             _HEADS * _HEAD_DIM,
-            None,
             input_scale,
         )
     return (

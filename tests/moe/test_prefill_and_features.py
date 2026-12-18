@@ -10,7 +10,7 @@ from _accelerators import rdna4_available, sm80_plus_available
 from _triton_inspection import record_triton_launches
 from torch._dynamo.testing import CompileCounter, CompileCounterWithBackend
 
-from piper_kernels.ops import GraphWorkspace
+from piper_kernels.ops import Activation, GraphWorkspace, moe_ffn
 
 from ._helpers import (
     MOE_GPU_AVAILABLE,
@@ -604,8 +604,7 @@ def _assert_moe_custom_ops_pass_opcheck(device: str) -> None:
         "activation": "swiglu",
         "up_first": False,
         "active_slots_hint": 2,
-        "gate_bound": 3.0,
-        "up_bound": 4.0,
+        "act_params": [3.0, 4.0, 1.0, 0.0],
     }
     for kwargs in (min_kwargs, full_kwargs):
         res = torch.library.opcheck(torch.ops.piper_kernels.moe_ffn.default, base_args, kwargs)
@@ -979,7 +978,7 @@ def test_gpu_parameterized_swiglu_moe_magi2_shape_compile_opcheck_and_graph() ->
     )
     compiled_params = torch.compile(
         lambda inp, inp_ids, inp_wts, g_b, u_b, alpha, bias: torch.ops.piper_kernels.moe_ffn(
-            inp, inp_ids, inp_wts, *op_mid, g_b, u_b, alpha, bias
+            inp, inp_ids, inp_wts, *op_mid, [g_b, u_b, alpha, bias]
         ),
         backend="eager",
         fullgraph=True,
@@ -1003,7 +1002,7 @@ def test_gpu_parameterized_swiglu_moe_magi2_shape_compile_opcheck_and_graph() ->
     # opcheck & CUDA / HIP graph capture and replay.
     x_op, ids_op, wts_op = _batch(4, scale=2.0)
     torch.library.opcheck(
-        torch.ops.piper_kernels.moe_ffn, (x_op, ids_op, wts_op, *op_mid, 7.0, 7.0, 1.702, 1.0)
+        torch.ops.piper_kernels.moe_ffn, (x_op, ids_op, wts_op, *op_mid, [7.0, 7.0, 1.702, 1.0])
     )
 
     x_buf, ids_buf, wts_buf = _batch(24)
@@ -1231,3 +1230,165 @@ def test_gpu_moe_fused_splitk_graph_workspace_replay() -> None:
         g_unpooled.replay()
         assert torch.equal(out_unpooled, ref_a), f"{label} unpooled replay a"
     torch.cuda.synchronize()
+
+
+@REQUIRE_MOE_GPU
+def test_gpu_moe_relu2_and_input_softcap_all_formats() -> None:  # noqa: PLR0915
+    """Verify MoE relu2 and input_softcap across formats, regimes, compile, opcheck, and graphs."""
+    device = torch.device("cuda")
+    dtype = torch.bfloat16
+    torch.manual_seed(12600)
+
+    def _batch(rows: int, hidden: int = 256, num_experts: int = 4, scale: float = 8.0):
+        x = torch.randn((rows, hidden), device=device, dtype=dtype) * scale
+        ids = torch.randint(0, num_experts, (rows, 2), device=device, dtype=torch.int64)
+        wts = torch.softmax(torch.randn((rows, 2), device=device, dtype=torch.float32), dim=-1).to(
+            dtype
+        )
+        return x, ids, wts
+
+    act_cases = (
+        ("relu2", None),
+        ("relu2", 16.0),
+        ("gelu_tanh", 16.0),
+    )
+
+    # 1) All 3 formats (unquantized, convrot_int8, convrot_trellis) x decode/batched/prefill.
+    for weight_format in ("unquantized", "convrot_int8", "convrot_trellis"):
+        for act_fn, softcap in act_cases:
+            if weight_format == "convrot_trellis":
+                weights = make_trellis_moe_weights(
+                    4,
+                    256,
+                    256,
+                    group_size=64,
+                    activation_fn=act_fn,
+                    input_softcap=softcap,
+                    dtype=dtype,
+                    device="cuda",
+                    seed=12610,
+                )
+            else:
+                weights = make_moe_weights(
+                    4,
+                    256,
+                    256,
+                    weight_format=weight_format,
+                    group_size=0 if weight_format == "unquantized" else 64,
+                    activation_fn=act_fn,
+                    input_softcap=softcap,
+                    dtype=dtype,
+                    device="cuda",
+                    seed=12610,
+                )
+            trellis_as_int8 = weight_format == "convrot_trellis" and (
+                rdna4_available() or sm80_plus_available()
+            )
+            ref_w = decode_trellis_moe_weights_to_int8(weights) if trellis_as_int8 else weights
+            ref_fmt: MoEFormat = "convrot_int8" if trellis_as_int8 else weight_format
+            for rows in (1, 4, 32):
+                x, ids, wts = _batch(rows)
+                actual = call_moe(x, weights, ids, wts)
+                expected = reference_for_weights(x, ref_w, ids, wts)
+                assert_matches_reference(actual, expected, weight_format=ref_fmt, dtype=dtype)
+
+    # 2) Confirm softcap materially clamps large-input relu2 outputs vs uncapped relu2.
+    w_i8_uncapped = make_moe_weights(
+        4,
+        256,
+        256,
+        weight_format="convrot_int8",
+        group_size=64,
+        activation_fn="relu2",
+        dtype=dtype,
+        device="cuda",
+        seed=12620,
+    )
+    w_i8_capped = replace(w_i8_uncapped, input_softcap=16.0)
+    x_big, ids_big, wts_big = _batch(16, scale=10.0)
+    out_uncapped = call_moe(x_big, w_i8_uncapped, ids_big, wts_big)
+    out_capped = call_moe(x_big, w_i8_capped, ids_big, wts_big)
+    assert float((out_uncapped.float() - out_capped.float()).abs().max().item()) > 1.0
+
+    # 3) torch.compile(fullgraph=True, dynamic=True): 1 frame across rows + dynamic input_softcap.
+    counter = CompileCounterWithBackend("inductor")
+    fixed_act = Activation.relu2(input_softcap=16.0)
+
+    @torch.compile(backend=counter, fullgraph=True, dynamic=True)
+    def compiled_moe_fixed(
+        inp: torch.Tensor, inp_ids: torch.Tensor, inp_wts: torch.Tensor
+    ) -> torch.Tensor:
+        return moe_ffn(
+            inp,
+            w_i8_capped.gate_up,
+            w_i8_capped.down,
+            inp_ids,
+            inp_wts,
+            activation=fixed_act,
+        )
+
+    for rows in (5, 17, 24):
+        xr, ir, wr = _batch(rows)
+        torch.testing.assert_close(
+            compiled_moe_fixed(xr, ir, wr),
+            call_moe(xr, w_i8_capped, ir, wr),
+            rtol=0,
+            atol=0,
+        )
+    assert counter.frame_count == 1
+    torch._dynamo.reset()
+
+    @torch.compile(backend="eager", fullgraph=True, dynamic=True)
+    def compiled_moe_cap(
+        inp: torch.Tensor, inp_ids: torch.Tensor, inp_wts: torch.Tensor, cap: float
+    ) -> torch.Tensor:
+        return moe_ffn(
+            inp,
+            w_i8_capped.gate_up,
+            w_i8_capped.down,
+            inp_ids,
+            inp_wts,
+            activation=Activation.relu2(input_softcap=cap),
+        )
+
+    for rows, cap in ((5, 8.0), (17, 16.0), (24, 30.0)):
+        xr, ir, wr = _batch(rows)
+        torch.testing.assert_close(
+            compiled_moe_cap(xr, ir, wr, cap),
+            call_moe(xr, replace(w_i8_capped, input_softcap=cap), ir, wr),
+            rtol=0,
+            atol=0,
+        )
+    torch._dynamo.reset()
+
+    # 4) opcheck & CUDA / HIP Graph capture and replay for relu2 + input_softcap.
+    x_op, ids_op, wts_op = _batch(4)
+    torch.library.opcheck(
+        torch.ops.piper_kernels.moe_ffn,
+        (
+            x_op,
+            ids_op,
+            wts_op,
+            w_i8_capped.gate_up_qdata,
+            w_i8_capped.gate_up_scale,
+            w_i8_capped.down_qdata,
+            w_i8_capped.down_scale,
+        ),
+        {"group_size": 64, "activation": "relu2", "act_params": [16.0]},
+    )
+
+    x_buf, ids_buf, wts_buf = _batch(16)
+    expected_graph = call_moe(x_buf, w_i8_capped, ids_buf, wts_buf)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out_graph = call_moe(x_buf, w_i8_capped, ids_buf, wts_buf)
+    x_fresh, ids_fresh, wts_fresh = _batch(16)
+    expected_fresh = call_moe(x_fresh, w_i8_capped, ids_fresh, wts_fresh)
+    x_buf.copy_(x_fresh)
+    ids_buf.copy_(ids_fresh)
+    wts_buf.copy_(wts_fresh)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(out_graph, expected_fresh)
+    assert not torch.equal(expected_graph, expected_fresh)

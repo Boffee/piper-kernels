@@ -8,9 +8,9 @@ import torch
 from torch.nn import functional as F  # noqa: N812
 
 from piper_kernels._input_activations import (
-    InputActivation,
+    Activation,
     PreparedActivation,
-    validate_activation_spec,
+    parse_activation,
 )
 from piper_kernels._rms_norm import NormGateType
 from piper_kernels._validation import reject_autograd
@@ -71,12 +71,7 @@ def prepare_input(  # noqa: PLR0913
     input: torch.Tensor,  # noqa: A002 - match linear terminology
     weight: torch.Tensor,
     *,
-    activation: InputActivation | None = None,
-    up_first: bool = False,
-    gate_bound: float | None = None,
-    up_bound: float | None = None,
-    gate_alpha: float | None = None,
-    up_bias: float | None = None,
+    activation: Activation | None = None,
     residual: torch.Tensor | None = None,
     norm_weight: torch.Tensor | None = None,
     norm_eps: float | None = None,
@@ -100,11 +95,11 @@ def prepare_input(  # noqa: PLR0913
 
     When ``residual`` and/or any ``norm_*`` option (``norm_weight``, ``norm_eps``,
     ``norm_weight_offset``, ``norm_gate``) is provided (mutually exclusive with
-    ``activation``/``up_first`` and ``input_gate``), applies optional in-place
+    ``activation`` and ``input_gate``), applies optional in-place
     FP32-accumulated residual addition (``residual = (residual + input).to(residual.dtype)``,
     inference-only) and optional generalized RMSNorm before encoding the snapshot.
     Alternatively, optional ``input_gate`` (mutually exclusive with ``norm_*`` and
-    ``activation``/``up_first``) applies ungated ``x * sigmoid(input_gate)``
+    ``activation``) applies ungated ``x * sigmoid(input_gate)``
     (``input_gate_type="sigmoid"``) or ``x * silu(input_gate)``
     (``input_gate_type="silu"``) in FP32 (or FP64 for FP64 unquantized inputs) right
     before encoding, supporting elementwise ``[..., K]`` or per-group scalar
@@ -124,17 +119,9 @@ def prepare_input(  # noqa: PLR0913
     + ConvRot + INT8 quantize`` runs as a single fused Triton kernel.
     """
     validated_input = validate_input_metadata(input, "prepare_input")
-    activation_spec = validate_activation_spec(
-        activation,
-        up_first=up_first,
-        gate_bound=gate_bound,
-        up_bound=up_bound,
-        gate_alpha=gate_alpha,
-        up_bias=up_bias,
-    )
+    validated_activation = parse_activation(activation, name="prepare_input")
     has_norm_or_residual, _ = check_norm_options(
-        activation_fn=activation_spec.activation_fn,
-        up_first=activation_spec.up_first,
+        activation=validated_activation,
         residual=residual,
         norm_weight=norm_weight,
         norm_eps=norm_eps,
@@ -147,10 +134,8 @@ def prepare_input(  # noqa: PLR0913
     )
     is_stacked = isinstance(weight, torch.Tensor) and weight.ndim == 3
     if is_stacked:
-        if activation_spec.activation_fn is not None:
+        if validated_activation is not None:
             raise ValueError("MoE input preparation does not support activation")
-        if activation_spec.up_first:
-            raise ValueError("MoE input preparation does not support up_first=True")
         validate_stacked_prepare_weight(weight)
     else:
         weight = validate_supported_weight(weight)
@@ -171,7 +156,7 @@ def prepare_input(  # noqa: PLR0913
         weight,
         input_dtype=input_dtype,
         weight_dtype=weight_dtype,
-        activation_fn=activation_spec.activation_fn,
+        activation=validated_activation,
         norm_weight=norm_weight,
         min_leading_dims=1 if is_stacked else 0,
     )
@@ -221,7 +206,7 @@ def prepare_input(  # noqa: PLR0913
         converted_weight,
         leading_shape,
         in_features,
-        activation_spec,
+        validated_activation,
         norm_spec,
         collective_spec,
     )
@@ -289,12 +274,7 @@ def linear_projections(  # noqa: PLR0913
     input: torch.Tensor | PreparedActivation,  # noqa: A002 - match linear terminology
     projections: Sequence[LinearProjectionSpec],
     *,
-    activation: InputActivation | None = None,
-    up_first: bool = False,
-    gate_bound: float | None = None,
-    up_bound: float | None = None,
-    gate_alpha: float | None = None,
-    up_bias: float | None = None,
+    activation: Activation | None = None,
     residual: torch.Tensor | None = None,
     norm_weight: torch.Tensor | None = None,
     norm_eps: float | None = None,
@@ -310,7 +290,7 @@ def linear_projections(  # noqa: PLR0913
 
     ``input`` may be an unquantized floating-point tensor or an already-prepared
     :class:`PreparedActivation` (mutually exclusive with ``activation``,
-    ``up_first``, ``residual``, ``norm_*``, ``input_gate``, and ``mailbox``).
+    ``residual``, ``norm_*``, ``input_gate``, and ``mailbox``).
     Each element of ``projections`` is either a 2-D weight tensor or a
     ``(weight, bias)`` tuple. Sibling weights sharing the same preparation contract
     (including mixed ``ConvRotInt8Tensor`` and ``ConvRotTrellisTensor`` weights with
@@ -328,46 +308,31 @@ def linear_projections(  # noqa: PLR0913
     ``residual`` is ever applied twice.
     """
     if isinstance(input, PreparedActivation):
-        if (
-            any(
-                opt is not None
-                for opt in (
-                    activation,
-                    gate_bound,
-                    up_bound,
-                    gate_alpha,
-                    up_bias,
-                    residual,
-                    norm_weight,
-                    norm_eps,
-                    norm_weight_offset,
-                    norm_gate,
-                    input_gate,
-                    mailbox,
-                    collective_timeout_ns,
-                )
+        if any(
+            opt is not None
+            for opt in (
+                activation,
+                residual,
+                norm_weight,
+                norm_eps,
+                norm_weight_offset,
+                norm_gate,
+                input_gate,
+                mailbox,
+                collective_timeout_ns,
             )
-            or up_first
         ):
             raise ValueError(
-                "Cannot combine PreparedActivation input with activation, up_first, "
+                "Cannot combine PreparedActivation input with activation, "
                 "residual, norm_*, input_gate, or mailbox options"
             )
         return _run_prepared_linear_projections(input, projections)
     validated_input = validate_input_metadata(input, "linear_projections")
     if isinstance(projections, torch.Tensor):
         raise TypeError("projections must be a sequence of weights or (weight, bias) pairs")
-    activation_spec = validate_activation_spec(
-        activation,
-        up_first=up_first,
-        gate_bound=gate_bound,
-        up_bound=up_bound,
-        gate_alpha=gate_alpha,
-        up_bias=up_bias,
-    )
+    validated_activation = parse_activation(activation, name="linear_projections")
     has_norm_or_residual, _ = check_norm_options(
-        activation_fn=activation_spec.activation_fn,
-        up_first=activation_spec.up_first,
+        activation=validated_activation,
         residual=residual,
         norm_weight=norm_weight,
         norm_eps=norm_eps,
@@ -395,7 +360,7 @@ def linear_projections(  # noqa: PLR0913
             normalized,
             autocast_dtype=autocast_dtype,
             input_dtype=input_dtype,
-            activation_fn=activation_spec.activation_fn,
+            activation=validated_activation,
             norm_weight=norm_weight,
         )
     )
@@ -456,7 +421,7 @@ def linear_projections(  # noqa: PLR0913
         prepared_specs,
         num_unique_descriptors,
         leading_shape,
-        activation_spec,
+        validated_activation,
         norm_spec,
         collective_spec,
         warmup_only=warmup_only,

@@ -12,7 +12,7 @@ import triton
 from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
 
-from piper_kernels._input_activations import ActivationSpec
+from piper_kernels._input_activations import Activation, activation_kernel_kwargs
 from piper_kernels._triton import amd_compiler_workarounds
 from piper_kernels._triton.compiler import (
     TRITON_FLOAT_POINTER_TYPES,
@@ -72,6 +72,7 @@ _EXACT_ARG_TYPES: dict[str, str] = {
     "bitstreams_bytes": "i64",
     "gate_alpha": "fp32",
     "gate_bound": "fp32",
+    "input_softcap": "fp32",
     "row_offsets": "*i32",
     "row_offsets_stride": "i64",
     "row_start": "i64",
@@ -234,16 +235,17 @@ def resolve_int8_activate_plan(
 
 
 def activate_constexprs(
-    act: ActivationSpec, backend: str, block_size: int = ACTIVATE_BLOCK_SIZE
+    act: Activation, backend: str, block_size: int = ACTIVATE_BLOCK_SIZE
 ) -> dict[str, object]:
     """Build shared constexpr dict for ``moe_activate_kernel``."""
     return {
         "block_size": block_size,
-        "activation_fn": act.activation_fn,
-        "up_first": act.up_first,
+        "activation_fn": act.name,
+        "up_first": act._up_first,
         "accelerator_backend": backend,
-        "is_clamped": act.is_clamped,
-        "has_affine": act.has_affine,
+        "is_clamped": act._is_clamped,
+        "has_affine": act._has_affine,
+        "has_softcap": act._has_softcap,
     }
 
 
@@ -278,7 +280,7 @@ def weighted_reduce_opts(
 def int8_activate_quant_constexprs(
     plan: Int8ActivatePlan,
     group_size: int,
-    act: ActivationSpec,
+    act: Activation | None,
     has_slot_map: bool,
     use_compact_map: bool,
     backend: str,
@@ -289,13 +291,14 @@ def int8_activate_quant_constexprs(
         "group_size": group_size,
         "single_tile": False if plan.split_i else plan.single_tile,
         "split_i": plan.split_i,
-        "activation_fn": act.activation_fn,
-        "up_first": act.up_first,
+        "activation_fn": None if act is None else act.name,
+        "up_first": False if act is None else act._up_first,
         "has_slot_map": has_slot_map,
         "use_compact_map": use_compact_map,
         "accelerator_backend": backend,
-        "is_clamped": act.is_clamped,
-        "has_affine": act.has_affine,
+        "is_clamped": False if act is None else act._is_clamped,
+        "has_affine": False if act is None else act._has_affine,
+        "has_softcap": False if act is None else act._has_softcap,
         "use_warp32": plan.use_warp32,
         "use_pdl": plan.use_pdl,
     }
@@ -465,7 +468,7 @@ def launch_activate(
     *,
     intermediate_size: int,
     num_pairs: int,
-    activation: ActivationSpec,
+    activation: Activation,
     target: AcceleratorTarget,
     block_size: int = ACTIVATE_BLOCK_SIZE,
 ) -> None:
@@ -479,9 +482,9 @@ def launch_activate(
     const = activate_constexprs(activation, target.backend, block_size)
     with device_context(mid.device):
         moe_activate_kernel[grid](
-            mid, act, compact_to_pair, intermediate_size, num_pairs, activation.gate_bound_value,
-            activation.up_bound_value, activation.gate_alpha_value, activation.up_bias_value,
-            **const, num_warps=4,
+            mid, act, compact_to_pair, intermediate_size, num_pairs, activation._gate_bound_value,
+            activation._up_bound_value, activation._gate_alpha_value, activation._up_bias_value,
+            activation._input_softcap_value, **const, num_warps=4,
         )  # fmt: skip
 
 
@@ -563,7 +566,7 @@ def launch_int8_activate_quant(  # noqa: PLR0913 - launches ConvRot INT8 activat
     group_size: int,
     num_experts: int,
     num_slots: int,
-    activation: ActivationSpec,
+    activation: Activation | None,
     has_slot_map: bool,
     use_compact_map: bool,
     target: AcceleratorTarget,
@@ -576,6 +579,7 @@ def launch_int8_activate_quant(  # noqa: PLR0913 - launches ConvRot INT8 activat
     const = int8_activate_quant_constexprs(
         plan, group_size, activation, has_slot_map, use_compact_map, target.backend
     )
+    act_kw = activation_kernel_kwargs(activation)
     if plan.split_i:
         num_tiles = triton.cdiv(intermediate_size, plan.block_k)
         rot_buf: torch.Tensor | None = torch.empty(
@@ -592,8 +596,9 @@ def launch_int8_activate_quant(  # noqa: PLR0913 - launches ConvRot INT8 activat
         moe_int8_activate_quant_kernel[grid](
             mid, routing_ids, expert_to_slot, q_arg, scale_out, rot_buf, partial_amax,
             intermediate_size, num_experts, num_slots, num_pairs, num_tiles,
-            activation.gate_bound_value, activation.up_bound_value, activation.gate_alpha_value,
-            activation.up_bias_value, **const, num_warps=plan.num_warps, **plan.fence_opts,
+            act_kw["gate_bound"], act_kw["up_bound"], act_kw["gate_alpha"],
+            act_kw["up_bias"], act_kw["input_softcap"], **const,
+            num_warps=plan.num_warps, **plan.fence_opts,
         )  # fmt: skip
         if plan.split_i:
             moe_int8_quantize_split_kernel[(num_pairs, num_tiles)](

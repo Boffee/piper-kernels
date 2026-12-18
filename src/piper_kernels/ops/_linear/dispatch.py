@@ -15,9 +15,10 @@ from torch._subclasses.fake_tensor import is_fake as _is_fake_tensor
 from torch.nn import functional as F  # noqa: N812
 
 from piper_kernels._input_activations import (
-    ActivationSpec,
+    Activation,
     PreparedActivation,
-    apply_activation_spec,
+    apply_activation,
+    pack_activation_op_params,
 )
 from piper_kernels._rms_norm import NormGateType, rms_norm_impl
 from piper_kernels._triton import runtime
@@ -48,7 +49,6 @@ from .validation import (
     is_convrot_trellis,
 )
 
-_DEFAULT_ACTIVATION = ActivationSpec()
 _SUPPORTED_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 # Measured cold-DRAM crossover on RX 9070 XT: M <= 4 beats BLAS for all multi-projection widths
 # (up to 50 MB), while narrow siblings (total_n <= 512, e.g. GDN in_proj_a + in_proj_b) win up to
@@ -433,9 +433,9 @@ def _prepare_unquantized_activation(
     logical_dtype: torch.dtype,
     leading_shape: tuple[int | torch.SymInt, ...],
     in_features: int | torch.SymInt,
-    activation_spec: ActivationSpec,
+    activation: Activation | None,
 ) -> PreparedActivation:
-    activated = apply_activation_spec(input, activation_spec)
+    activated = apply_activation(input, activation)
     if activated.dtype is not logical_dtype:
         activated = activated.to(dtype=logical_dtype)
     return PreparedActivation(
@@ -686,13 +686,11 @@ def _prepare_convrot_int8(
     leading_shape: tuple[int | torch.SymInt, ...],
     in_features: int | torch.SymInt,
     group_size: int,
-    activation_spec: ActivationSpec = _DEFAULT_ACTIVATION,
+    activation: Activation | None = None,
     input_scale_source: torch.Tensor | None = None,
     norm_spec: NormSpec | None = None,
     collective_spec: CollectiveSpec | None = None,
 ) -> PreparedActivation:
-    activation_fn = activation_spec.activation_fn
-    up_first = activation_spec.up_first
     require_quantized_linear_device(input, subject="ConvRot INT8 input preparation requires")
     if norm_spec is not None or collective_spec is not None:
         rows = math.prod(leading_shape)
@@ -713,7 +711,7 @@ def _prepare_convrot_int8(
             )
         source = input
         if collective_spec is not None:
-            if activation_fn is None and not up_first:
+            if activation is None:
                 fused = _try_fused_convrot_int8_collective(
                     input,
                     logical_dtype=logical_dtype,
@@ -742,7 +740,7 @@ def _prepare_convrot_int8(
                     input_scale_source=input_scale_source,
                 )
         if norm_spec is not None:
-            if activation_fn is None and not up_first:
+            if activation is None:
                 fused = _try_fused_convrot_int8_norm(
                     source,
                     logical_dtype=logical_dtype,
@@ -763,13 +761,10 @@ def _prepare_convrot_int8(
         qdata, row_scales = int8_ops.prepare_input(
             source,
             group_size,
-            activation_fn,
+            None if activation is None else activation.name,
             input_scale_source,
-            up_first=up_first,
-            gate_bound=activation_spec.gate_bound,
-            up_bound=activation_spec.up_bound,
-            gate_alpha=activation_spec.gate_alpha,
-            up_bias=activation_spec.up_bias,
+            up_first=False if activation is None else activation._up_first,
+            act_params=pack_activation_op_params(activation),
         )
     return PreparedActivation(
         format="convrot_int8",
@@ -845,7 +840,7 @@ def prepare_validated_input(
     converted_weight: torch.Tensor,
     leading_shape: tuple[int | torch.SymInt, ...],
     in_features: int | torch.SymInt,
-    activation_spec: ActivationSpec,
+    activation: Activation | None,
     norm_spec: NormSpec | None = None,
     collective_spec: CollectiveSpec | None = None,
 ) -> PreparedActivation:
@@ -857,7 +852,7 @@ def prepare_validated_input(
             leading_shape=leading_shape,
             in_features=in_features,
             group_size=converted_weight.group_size,
-            activation_spec=activation_spec,
+            activation=activation,
             input_scale_source=converted_weight.act_per_tensor_scale,
             norm_spec=norm_spec,
             collective_spec=collective_spec,
@@ -875,7 +870,7 @@ def prepare_validated_input(
             leading_shape=leading_shape,
             in_features=in_features,
             group_size=converted_weight.group_size,
-            activation_spec=activation_spec,
+            activation=activation,
             input_scale_source=None,
             norm_spec=norm_spec,
             collective_spec=collective_spec,
@@ -908,7 +903,7 @@ def prepare_validated_input(
         converted_weight.dtype,
         leading_shape,
         in_features,
-        activation_spec,
+        activation,
     )
 
 
@@ -1039,7 +1034,7 @@ def prepare_projection_inputs(
     prepared_specs: Sequence[PreparedSpec],
     num_unique_descriptors: int,
     leading_shape: tuple[int | torch.SymInt, ...],
-    activation_spec: ActivationSpec,
+    activation: Activation | None,
     norm_spec: NormSpec | None,
     collective_spec: CollectiveSpec | None,
     *,
@@ -1051,12 +1046,7 @@ def prepare_projection_inputs(
     prep_norm_spec = norm_spec
     prep_collective_spec = collective_spec
     if (norm_spec is not None or collective_spec is not None) and num_unique_descriptors > 1:
-        can_fuse_norm_out = (
-            norm_spec is not None
-            and norm_spec.has_rms_norm
-            and activation_spec.activation_fn is None
-            and not activation_spec.up_first
-        )
+        can_fuse_norm_out = norm_spec is not None and norm_spec.has_rms_norm and activation is None
         quant_spec = (
             next((s for s in prepared_specs if s[3][0] == "convrot_int8"), None)
             if can_fuse_norm_out
@@ -1075,7 +1065,7 @@ def prepare_projection_inputs(
                 quant_weight,
                 leading_shape,
                 quant_in_features,
-                activation_spec,
+                activation,
                 replace(norm_spec, norm_out=norm_buf),
                 collective_spec,
             )
@@ -1099,7 +1089,7 @@ def prepare_projection_inputs(
                 converted_weight,
                 leading_shape,
                 in_features,
-                activation_spec,
+                activation,
                 prep_norm_spec,
                 prep_collective_spec,
             )

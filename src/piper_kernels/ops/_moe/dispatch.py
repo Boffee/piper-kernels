@@ -9,7 +9,7 @@ from dataclasses import dataclass
 import torch
 import triton
 
-from piper_kernels._input_activations import ActivationSpec
+from piper_kernels._input_activations import Activation
 from piper_kernels._triton import runtime
 from piper_kernels._triton.targets import AcceleratorTarget, device_sm_count
 from piper_kernels.ops._linear.convrot.int8 import dispatch as int8_backend_mod
@@ -104,7 +104,7 @@ class _MoERunContext:
     hidden_size: int
     intermediate_size: int
     gate_up_out: int
-    activation: ActivationSpec
+    activation: Activation
 
 
 def _build_chunk_routing(
@@ -240,7 +240,7 @@ def _run_w8a8_chunk(  # noqa: PLR0913 - shared W8A8 MoE chunk driver
             (routing.num_pairs, ctx.intermediate_size), device=device, dtype=torch.float32
         )
         launch_fused_up(input_q_chunk, input_s_chunk, routing, mid)
-        act_spec = ActivationSpec(activation_fn=None)
+        act_spec: Activation | None = None
     else:
         mid = torch.empty(
             (routing.num_pairs, ctx.gate_up_out), device=device, dtype=out_chunk.dtype
@@ -629,7 +629,6 @@ def _prepare_int8_input_gpu(
         input_2d.contiguous(),
         input_2d.shape[1],
         group_size,
-        activation_fn=None,
         execution_plan=up_prep_plan,
         target=target,
     )
@@ -1075,7 +1074,7 @@ def _dispatch_trellis_moe(
             gate_up_out=ctx.gate_up_out,
             up_block_size=w.gate_up_block_size,
             down_block_size=w.down_block_size,
-            activation_fn=ctx.activation.activation_fn or "swiglu",
+            activation_fn=ctx.activation.name,
             logical_dtype_supported=(out_2d.dtype in _SUPPORTED_LOGICAL_DTYPES),
             up_aligned=(
                 _is_trellis_qdata_u32_aligned(

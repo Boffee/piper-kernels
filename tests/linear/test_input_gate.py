@@ -12,7 +12,7 @@ from _trellis_fixtures import make_trellis_2d
 from _triton_inspection import capture_triton_launches
 from torch.nn import functional
 
-from piper_kernels.ops import linear, linear_projections, prepare_input
+from piper_kernels.ops import Activation, linear, linear_projections, prepare_input
 from piper_kernels.weights import ConvRotInt8Tensor
 
 _REQUIRES_INT8_LINEAR = pytest.mark.skipif(
@@ -54,9 +54,9 @@ def test_input_gate_validation_errors() -> None:
     with pytest.raises(ValueError, match="Cannot combine input_gate with norm_\\*"):
         prepare_input(x, w, input_gate=g, norm_gate=g)
     with pytest.raises(ValueError, match="Cannot combine residual, norm_\\*, or input_gate"):
-        prepare_input(x, w, input_gate=g, activation="gelu_tanh")
+        prepare_input(x, w, input_gate=g, activation=Activation.gelu_tanh())
     with pytest.raises(ValueError, match="Cannot combine residual, norm_\\*, or input_gate"):
-        linear_projections(x, [w], input_gate=g, up_first=True)
+        linear_projections(x, [w], input_gate=g, activation=Activation.swiglu(up_first=True))
 
     with pytest.raises(TypeError, match="input_gate must be an unquantized torch\\.Tensor"):
         prepare_input(x, w, input_gate=0.5)  # type: ignore[arg-type]

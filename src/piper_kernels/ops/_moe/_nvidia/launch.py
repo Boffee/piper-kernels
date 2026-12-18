@@ -11,7 +11,7 @@ import torch
 import triton
 from triton.backends.compiler import GPUTarget
 
-from piper_kernels._input_activations import LOGICAL_DTYPE_KINDS, ActivationSpec
+from piper_kernels._input_activations import LOGICAL_DTYPE_KINDS, Activation
 from piper_kernels._triton.compiler import (
     TRITON_FLOAT_POINTER_TYPES,
     TritonCompileFn,
@@ -150,7 +150,7 @@ def _up_swiglu_opts(
     bs: int,
     slot_map: bool,
     slot_stride: bool,
-    act: ActivationSpec,
+    act: Activation,
     dtype: torch.dtype,
     pdl_w: bool,
     pdl_d: bool,
@@ -162,9 +162,9 @@ def _up_swiglu_opts(
             "block_size": bs,
             "has_slot_map": slot_map,
             "has_slot_stride": slot_stride,
-            "up_first": act.up_first,
-            "is_clamped": act.is_clamped,
-            "has_affine": act.has_affine,
+            "up_first": act._up_first,
+            "is_clamped": act._is_clamped,
+            "has_affine": act._has_affine,
             "logical_dtype_kind": LOGICAL_DTYPE_KINDS[dtype],
             "pdl_wait": pdl_w,
             "pdl_launch_dependents": pdl_d,
@@ -308,8 +308,8 @@ def launch_trellis_up_swiglu(
             r.topk_ids_flat, r.expert_to_slot, operands.output, operands.inter_size,
             w.block_scales.shape[2], meta.bs_bytes, w.block_scales.stride(0),
             w.row_scale.stride(0), meta.roff_slot_stride, meta.slot_byte_stride, meta.uniform_bpb,
-            r.num_experts, operands.num_slots, r.top_k, float(act.gate_bound_value),
-            float(act.up_bound_value), float(act.gate_alpha_value), float(act.up_bias_value),
+            r.num_experts, operands.num_slots, r.top_k, float(act._gate_bound_value),
+            float(act._up_bound_value), float(act._gate_alpha_value), float(act._up_bias_value),
             **const, **opts,
         )  # fmt: skip
 

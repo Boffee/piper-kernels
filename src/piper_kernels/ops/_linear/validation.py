@@ -10,9 +10,9 @@ from typing import Any, Literal, TypeGuard
 import torch
 
 from piper_kernels._input_activations import (
-    InputActivation,
+    Activation,
     PreparedActivation,
-    input_activation_width,
+    activation_width,
 )
 from piper_kernels._rms_norm import (
     NormGateType,
@@ -161,10 +161,9 @@ def validate_stacked_prepare_weight(weight: torch.Tensor) -> None:
         raise ValueError("MoE 3-D weight must be contiguous per expert slot")
 
 
-def check_norm_options(  # noqa: PLR0913
+def check_norm_options(
     *,
-    activation_fn: InputActivation | None,
-    up_first: bool,
+    activation: Activation | None,
     residual: torch.Tensor | None,
     norm_weight: torch.Tensor | None,
     norm_eps: float | None,
@@ -196,10 +195,8 @@ def check_norm_options(  # noqa: PLR0913
     has_any = has_rms_norm or residual is not None or input_gate is not None
     if not has_any:
         return False, False
-    if activation_fn is not None or up_first:
-        raise ValueError(
-            "Cannot combine residual, norm_*, or input_gate options with activation or up_first"
-        )
+    if activation is not None:
+        raise ValueError("Cannot combine residual, norm_*, or input_gate options with activation")
     for name, tensor in (
         ("residual", residual),
         ("norm_weight", norm_weight),
@@ -505,7 +502,7 @@ def _resolve_input_layout(
     input: torch.Tensor,  # noqa: A002
     in_features: int | torch.SymInt,
     *,
-    activation_fn: InputActivation | None,
+    activation: Activation | None,
     norm_weight: torch.Tensor | None,
     min_leading_dims: int = 0,
 ) -> tuple[tuple[int | torch.SymInt, ...], bool, bool]:
@@ -527,7 +524,7 @@ def _resolve_input_layout(
             f"Linear input shape {tuple(input.shape)} with grouped norm_weight "
             f"{tuple(norm_weight.shape)} is incompatible with in_features {in_features}"
         )
-    expected_features = in_features * input_activation_width(activation_fn)
+    expected_features = in_features * activation_width(activation)
     if input.shape[-1] != expected_features:
         raise ValueError(
             f"Linear input has {input.shape[-1]} features, expected {expected_features}"
@@ -546,7 +543,7 @@ def validate_prepare_metadata(
     *,
     input_dtype: torch.dtype,
     weight_dtype: torch.dtype,
-    activation_fn: InputActivation | None,
+    activation: Activation | None,
     norm_weight: torch.Tensor | None = None,
     min_leading_dims: int = 0,
 ) -> tuple[int | torch.SymInt, tuple[int | torch.SymInt, ...], bool, bool]:
@@ -555,7 +552,7 @@ def validate_prepare_metadata(
     leading_shape, grouped_in_row, flatten_groups = _resolve_input_layout(
         input,
         in_features,
-        activation_fn=activation_fn,
+        activation=activation,
         norm_weight=norm_weight,
         min_leading_dims=min_leading_dims,
     )
@@ -773,7 +770,7 @@ def validate_projection_siblings(
     *,
     autocast_dtype: torch.dtype | None,
     input_dtype: torch.dtype,
-    activation_fn: InputActivation | None,
+    activation: Activation | None,
     norm_weight: torch.Tensor | None = None,
 ) -> tuple[
     list[ValidatedProjectionSpec],
@@ -806,7 +803,7 @@ def validate_projection_siblings(
             weight,
             input_dtype=input_dtype,
             weight_dtype=weight_dtype,
-            activation_fn=activation_fn,
+            activation=activation,
             norm_weight=norm_weight,
         )
         if expected_in_features is None:

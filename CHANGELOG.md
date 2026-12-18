@@ -15,6 +15,15 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels.ops` (**breaking pre-1.0**, #772): replaced `InputActivation` and the 6 flat
+  activation kwargs (`activation`, `up_first`, `gate_bound`, `up_bound`, `gate_alpha`, `up_bias`)
+  on `prepare_input`, `linear_projections`, `ffn`, and `moe_ffn` with a single frozen `Activation`
+  object (`Activation.swiglu(...)`, `Activation.gelu_tanh(input_softcap=None)`,
+  `Activation.relu2(input_softcap=None)`), adding Squared-ReLU (`relu2`) and shared pre-activation
+  tanh softcapping (`c * tanh(x / c)` via `input_softcap`) across unquantized, `ConvRotInt8Tensor`,
+  and `ConvRotTrellisTensor` linear/FFN/MoE paths on NVIDIA and AMD RDNA4; packed activation float
+  modifiers into `act_params: float[]?` on `convrot_int8_prepare_input`, `convrot_int8_ffn*`, and
+  `moe_ffn*`, and removed unused activation arguments from `piper_kernels::convrot_int8_linear`.
 - `piper_kernels.attention`: unified dense `piper_attention` and `sparse_piper_attention` onto
   the single Unified K64+V64 engine inside `attention/_piper/` (retiring `attention/_sparse_piper/`
   and the separate K1024/V1024 dense kernels) across NVIDIA (`sm80`–`sm121`) and AMD RDNA4

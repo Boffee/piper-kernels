@@ -76,18 +76,24 @@ activation scale. Numerical values are caller preconditions, not runtime scans;
 see the [validation contract](dev/writing-ops.md#validation-contract).
 
 For explicit activated linears, call `linear_projections` (or `prepare_input` +
-`linear`) from `piper_kernels.ops`. Its
-`activation="gelu_tanh"` applies tanh-approximate GELU; `"swiglu"` consumes
-`[..., 2 * in_features]` ordered as `[gate | up]` by default (`up_first=False`)
-or `[up | gate]` when `up_first=True`, with optional FP32 parameters
-`gate_bound` (`gate = min(gate, gate_bound)`), `up_bound`
+`linear`) from `piper_kernels.ops`, passing an `Activation` configuration:
+`Activation.gelu_tanh(input_softcap=...)` applies tanh-approximate GELU,
+`Activation.relu2(input_softcap=...)` applies Squared-ReLU (`relu(x)^2`), and
+both unary activations accept optional pre-activation tanh softcapping
+`c * tanh(x / c)` via `input_softcap` (for example,
+`Activation.relu2(input_softcap=16.0)` evaluates `relu(16 * tanh(x / 16))^2`).
+`Activation.swiglu(...)` consumes `[..., 2 * in_features]` ordered as
+`[gate | up]` by default (`up_first=False`) or `[up | gate]` when
+`up_first=True`, with optional FP32 hard clipping `gate_bound`
+(`gate = min(gate, gate_bound)`), `up_bound`
 (`up = clamp(up, -up_bound, up_bound)`), `gate_alpha` (sigmoid slope, default
 `1.0`), and `up_bias` (additive up offset, default `0.0`), evaluating
 `(up + up_bias) * (gate * sigmoid(gate_alpha * gate))` (for example,
-`gate_bound=7.0, up_bound=7.0, gate_alpha=1.702, up_bias=1.0` for GPT-OSS /
-MAGI-2 SwiGLU). Omitting `activation` is ordinary linear. Fused preparation
-uses FP32 arithmetic and may choose neighboring INT8 codes compared with
-separately materialized low-precision activations.
+`Activation.swiglu(gate_bound=7.0, up_bound=7.0, gate_alpha=1.702, up_bias=1.0)`
+for GPT-OSS / MAGI-2 SwiGLU). Omitting `activation` (`activation=None`) is
+ordinary linear. Fused preparation uses FP32 arithmetic and may choose
+neighboring INT8 codes compared with separately materialized low-precision
+activations.
 
 ## Look up embedding rows
 
@@ -121,15 +127,18 @@ weights, `ConvRotInt8Tensor`, and `ConvRotTrellisTensor`, including mixed `gate_
 weight formats on plain local tensors (callers manage sharding and collectives outside
 `ffn`).
 
-For `activation="swiglu"` (default), `gate_up_weight` is a single fused
-`[2 * I, H]` matrix ordered as `[gate | up]` when `up_first=False` (default) or
-`[up | gate]` when `up_first=True`. Optional SwiGLU parameters (`gate_bound`,
-`up_bound`, `gate_alpha`, `up_bias`, all `float | None = None`) clamp
-`gate = min(gate, gate_bound)` and `up = clamp(up, -up_bound, up_bound)` when
-set and evaluate `(up + up_bias) * (gate * sigmoid(gate_alpha * gate))` in FP32
-(defaults `gate_alpha=1.0`, `up_bias=0.0`; e.g. `gate_bound=7.0, up_bound=7.0,
-gate_alpha=1.702, up_bias=1.0` for GPT-OSS / MAGI-2). For
-`activation="gelu_tanh"`, `gate_up_weight` has shape `[I, H]`.
+`activation` takes an `Activation` configuration (default `Activation.swiglu()`).
+For `Activation.swiglu(...)`, `gate_up_weight` is a single fused `[2 * I, H]`
+matrix ordered as `[gate | up]` when `up_first=False` (default) or `[up | gate]`
+when `up_first=True`, with optional FP32 hard clipping and affine parameters
+(`gate_bound`, `up_bound`, `gate_alpha`, `up_bias`) evaluating
+`(up + up_bias) * (gate * sigmoid(gate_alpha * gate))` (e.g.
+`Activation.swiglu(gate_bound=7.0, up_bound=7.0, gate_alpha=1.702, up_bias=1.0)`
+for GPT-OSS / MAGI-2). For non-gated activations
+(`Activation.gelu_tanh(input_softcap=...)` and
+`Activation.relu2(input_softcap=...)`), `gate_up_weight` has shape `[I, H]` and
+optional `input_softcap` applies pre-activation `c * tanh(x / c)` in FP32
+(e.g. `Activation.relu2(input_softcap=16.0)` for `relu(16 * tanh(x / 16))^2`).
 
 ```python
 import torch
@@ -228,7 +237,7 @@ constructed, inspected, dequantized, and staged on CPU).
 
 ```python
 import torch
-from piper_kernels.ops import moe_ffn, prepare_input
+from piper_kernels.ops import Activation, moe_ffn, prepare_input
 from piper_kernels.weights import ConvRotInt8Tensor
 
 device = "cuda"
@@ -256,8 +265,7 @@ with torch.inference_mode():
         down_weight,
         topk_ids,
         topk_weights,
-        activation="swiglu",
-        up_first=False,
+        activation=Activation.swiglu(),
         expert_to_slot=expert_to_slot,  # negative or out-of-range slots skip cleanly on-device
         out=residual_out,
         accumulate=True,  # add weighted slot hits into caller-owned out; all-miss leaves out intact
@@ -266,14 +274,15 @@ assert output is residual_out and output.shape == (1, hidden_size)
 assert torch.isfinite(output).all()
 ```
 
-Set `up_first=True` when checkpoints pack `[up | gate]` halves instead of the default
-`[gate | up]` layout, pass `activation="gelu_tanh"` for `tanh`-GELU experts without a paired gate
-projection, or pass optional `gate_bound`, `up_bound`, `gate_alpha` (default `1.0`), and `up_bias`
-(default `0.0`) with `activation="swiglu"` across all MoE formats and `up_first` orders to
-evaluate `(up + up_bias) * (gate * sigmoid(gate_alpha * gate))` after optional
-`gate = min(gate, gate_bound)` and `up = clamp(up, -up_bound, up_bound)` clamping (for example,
-`gate_bound=7.0, up_bound=7.0, gate_alpha=1.702, up_bias=1.0` for GPT-OSS / MAGI-2; passing bounds
-or non-default `gate_alpha`/`up_bias` with `"gelu_tanh"` raises `ValueError`). `prepare_input` with
+Pass `Activation.swiglu(up_first=True, ...)` when checkpoints pack `[up | gate]`
+halves instead of the default `[gate | up]` layout or to configure optional hard
+bounds (`gate_bound`, `up_bound`) and affine parameters (`gate_alpha`,
+`up_bias`) across all MoE formats (for example,
+`Activation.swiglu(gate_bound=7.0, up_bound=7.0, gate_alpha=1.702, up_bias=1.0)`
+for GPT-OSS / MAGI-2). Pass `Activation.gelu_tanh(input_softcap=...)` or
+`Activation.relu2(input_softcap=...)` for non-gated experts without a paired
+gate projection (for example, `Activation.relu2(input_softcap=16.0)` for
+softcapped Squared-ReLU). `prepare_input` with
 a 3-D weight (`torch.Tensor`, `ConvRotInt8Tensor`, or `ConvRotTrellisTensor`) returns an independent
 `PreparedActivation` snapshot safe to reuse across waves even when accumulating into `out=input`
 (storing an independent contiguous floating-point snapshot with `format="unquantized"` for plain 3-D
@@ -508,16 +517,16 @@ q, k, v = linear_projections(x, [(w_q, b_q), (w_k, b_k), (w_v, b_v)])
 
 - Supported targets for `prepare_input` are unquantized floating-point 2-D or 3-D `torch.Tensor`,
   2-D or 3-D `ConvRotInt8Tensor`, and 2-D or 3-D `ConvRotTrellisTensor`.
-- `prepare_input` (for 2-D linear weights) and `linear_projections` also accept `activation`
-  (`None`, `"gelu_tanh"`, or `"swiglu"`), `up_first: bool = False`, and optional SwiGLU parameters
-  `gate_bound`, `up_bound`, `gate_alpha`, and `up_bias` (all `float | None = None`), fusing
+- `prepare_input` (for 2-D linear weights) and `linear_projections` also accept
+  `activation: Activation | None = None` (`Activation.swiglu(...)`,
+  `Activation.gelu_tanh(input_softcap=...)`, or `Activation.relu2(input_softcap=...)`), fusing
   activation, rotation, and quantization into a single preparation pass where supported.
 - `prepare_input` (for both 2-D linear and 3-D stacked MoE weights) and `linear_projections` also
   accept optional fused pre-norm and in-place residual-add parameters (`residual`, `norm_weight`,
   `norm_eps`, `norm_weight_offset`, `norm_gate`, `norm_gate_type`), mutually exclusive with
-  `activation`/`up_first` and `input_gate`, or optional ungated input gating (`input_gate`,
+  `activation` and `input_gate`, or optional ungated input gating (`input_gate`,
   `input_gate_type` in `{"sigmoid", "silu"}`, defaulting to `"sigmoid"`, mutually exclusive with
-  `norm_*` and `activation`/`up_first`) as well as optional GPU collective parameters (`mailbox`,
+  `norm_*` and `activation`) as well as optional GPU collective parameters (`mailbox`,
   `collective_timeout_ns`) for single-node tensor parallelism (`prepare_input` also accepts
   `norm_out` to materialize the pre-rotation normalized hidden state for MoE routers or
   Hyper-Connections stream mixing while emitting the rotated INT8 snapshot for projections).

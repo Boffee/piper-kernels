@@ -7,7 +7,7 @@ from typing import Any
 
 import torch
 
-from piper_kernels._input_activations import ActivationSpec, input_activation_width
+from piper_kernels._input_activations import Activation, activation_width
 from piper_kernels._validation import PrevalidationSlot, is_fake_or_compiling
 from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
 
@@ -21,8 +21,8 @@ from .validation import (
     validate_prepare_input_op,
 )
 
-_PREVALIDATED_INT8_LINEAR: PrevalidationSlot[ActivationSpec] = PrevalidationSlot(
-    "convrot_int8_linear_validated_act"
+_PREVALIDATED_INT8_LINEAR: PrevalidationSlot[bool] = PrevalidationSlot(
+    "convrot_int8_linear_validated"
 )
 _PREVALIDATED_INT8_PREPARED: PrevalidationSlot[bool] = PrevalidationSlot(
     "convrot_int8_linear_prepared_validated"
@@ -44,9 +44,9 @@ def _require_backend_if_real_or_compiling(
 
 def _empty_prepared_outputs(
     input: torch.Tensor,  # noqa: A002
-    act: ActivationSpec,
+    act: Activation | None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    input_width = input.shape[-1] // input_activation_width(act.activation_fn)
+    input_width = input.shape[-1] // activation_width(act)
     return (
         input.new_empty((*input.shape[:-1], input_width), dtype=torch.int8),
         input.new_empty(input.shape[:-1], dtype=torch.float32),
@@ -65,41 +65,26 @@ def _empty_multi_outputs(
 
 
 @torch.library.custom_op("piper_kernels::convrot_int8_linear", mutates_args=())
-def convrot_int8_linear(  # noqa: PLR0913, PLR0917
+def convrot_int8_linear(
     input: torch.Tensor,  # noqa: A002
     weight_qdata: torch.Tensor,
     weight_scale: torch.Tensor,
     bias: torch.Tensor | None,
     group_size: int,
-    activation: str | None = None,
     input_scale: torch.Tensor | None = None,
-    up_first: bool = False,
-    gate_bound: float | None = None,
-    up_bound: float | None = None,
-    gate_alpha: float | None = None,
-    up_bias: float | None = None,
 ) -> torch.Tensor:
     """Dispatch the stable linear operation to a supported implementation."""
     non_null = tuple(
         t for t in (input, weight_qdata, weight_scale, bias, input_scale) if t is not None
     )
-    cached_act = _PREVALIDATED_INT8_LINEAR.consume(non_null)
-    if cached_act is not None:
-        act = cached_act
-    else:
-        act = validate_convrot_int8_linear_op(
+    if not _PREVALIDATED_INT8_LINEAR.consume(non_null):
+        validate_convrot_int8_linear_op(
             input,
             weight_qdata,
             weight_scale,
             bias,
             group_size,
-            activation,
             input_scale,
-            up_first=up_first,
-            gate_bound=gate_bound,
-            up_bound=up_bound,
-            gate_alpha=gate_alpha,
-            up_bias=up_bias,
             symbolic=is_fake_or_compiling(non_null),
         )
     if input.device.type == "meta":
@@ -110,30 +95,18 @@ def convrot_int8_linear(  # noqa: PLR0913, PLR0917
         weight_scale,
         bias,
         group_size,
-        act.activation_fn,
         input_scale,
-        up_first=act.up_first,
-        gate_bound=act.gate_bound,
-        up_bound=act.up_bound,
-        gate_alpha=act.gate_alpha,
-        up_bias=act.up_bias,
     )
 
 
 @convrot_int8_linear.register_fake
-def _linear_fake(  # noqa: PLR0913, PLR0917
+def _linear_fake(
     input: torch.Tensor,  # noqa: A002
     weight_qdata: torch.Tensor,
     weight_scale: torch.Tensor,
     bias: torch.Tensor | None,
     group_size: int,
-    activation: str | None = None,
     input_scale: torch.Tensor | None = None,
-    up_first: bool = False,
-    gate_bound: float | None = None,
-    up_bound: float | None = None,
-    gate_alpha: float | None = None,
-    up_bias: float | None = None,
 ) -> torch.Tensor:
     validate_convrot_int8_linear_op(
         input,
@@ -141,13 +114,7 @@ def _linear_fake(  # noqa: PLR0913, PLR0917
         weight_scale,
         bias,
         group_size,
-        activation,
         input_scale,
-        up_first=up_first,
-        gate_bound=gate_bound,
-        up_bound=up_bound,
-        gate_alpha=gate_alpha,
-        up_bias=up_bias,
         symbolic=True,
     )
     return input.new_empty((*input.shape[:-1], weight_scale.shape[0]))
@@ -160,10 +127,7 @@ def prepare_input(
     activation: str | None = None,
     input_scale: torch.Tensor | None = None,
     up_first: bool = False,
-    gate_bound: float | None = None,
-    up_bound: float | None = None,
-    gate_alpha: float | None = None,
-    up_bias: float | None = None,
+    act_params: Sequence[float] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Dispatch the stable prepare_input operation to a supported implementation."""
     non_null = (input, input_scale) if input_scale is not None else (input,)
@@ -173,10 +137,7 @@ def prepare_input(
         activation,
         input_scale,
         up_first=up_first,
-        gate_bound=gate_bound,
-        up_bound=up_bound,
-        gate_alpha=gate_alpha,
-        up_bias=up_bias,
+        act_params=act_params,
         symbolic=is_fake_or_compiling(non_null),
     )
     if input.device.type == "meta":
@@ -184,13 +145,8 @@ def prepare_input(
     return dispatch.require_linear_backend(input).prepare_input(
         input,
         group_size,
-        act.activation_fn,
         input_scale,
-        up_first=act.up_first,
-        gate_bound=act.gate_bound,
-        up_bound=act.up_bound,
-        gate_alpha=act.gate_alpha,
-        up_bias=act.up_bias,
+        activation=act,
     )
 
 
@@ -201,10 +157,7 @@ def _prepare_input_fake(
     activation: str | None = None,
     input_scale: torch.Tensor | None = None,
     up_first: bool = False,
-    gate_bound: float | None = None,
-    up_bound: float | None = None,
-    gate_alpha: float | None = None,
-    up_bias: float | None = None,
+    act_params: Sequence[float] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     act = validate_prepare_input_op(
         input,
@@ -212,10 +165,7 @@ def _prepare_input_fake(
         activation,
         input_scale,
         up_first=up_first,
-        gate_bound=gate_bound,
-        up_bound=up_bound,
-        gate_alpha=gate_alpha,
-        up_bias=up_bias,
+        act_params=act_params,
         symbolic=True,
     )
     return _empty_prepared_outputs(input, act)
@@ -392,7 +342,7 @@ def run_linear_projections(
         )
 
 
-def linear(  # noqa: PLR0913
+def linear(
     input: torch.Tensor,  # noqa: A002
     qdata: torch.Tensor,
     scale: torch.Tensor,
@@ -400,13 +350,7 @@ def linear(  # noqa: PLR0913
     group_size: int,
     bias: torch.Tensor | None = None,
     *,
-    activation_fn: str | None = None,
     input_scale: torch.Tensor | None = None,
-    up_first: bool = False,
-    gate_bound: float | None = None,
-    up_bound: float | None = None,
-    gate_alpha: float | None = None,
-    up_bias: float | None = None,
 ) -> torch.Tensor:
     """Apply raw ConvRot INT8 storage to a floating-point activation.
 
@@ -415,20 +359,14 @@ def linear(  # noqa: PLR0913
     internal storage-level ABI. Consumers should call
     :func:`torch.nn.functional.linear` with a ``ConvRotInt8Tensor`` weight.
     """
-    act, bias = validate_linear_storage_call(
+    bias = validate_linear_storage_call(
         input,
         qdata,
         scale,
         dtype,
         group_size,
         bias,
-        activation_fn=activation_fn,
         input_scale=input_scale,
-        up_first=up_first,
-        gate_bound=gate_bound,
-        up_bound=up_bound,
-        gate_alpha=gate_alpha,
-        up_bias=up_bias,
     )
     if input.device.type == "meta":
         return input.new_empty((*input.shape[:-1], qdata.shape[0]))
@@ -438,20 +376,14 @@ def linear(  # noqa: PLR0913
         )
     non_null = tuple(t for t in (input, qdata, scale, bias, input_scale) if t is not None)
     _require_backend_if_real_or_compiling(input, non_null)
-    with _PREVALIDATED_INT8_LINEAR.bind(non_null, act):
+    with _PREVALIDATED_INT8_LINEAR.bind(non_null, True):
         return convrot_int8_linear(
             input,
             qdata,
             scale,
             bias,
             group_size,
-            act.activation_fn,
             input_scale,
-            act.up_first,
-            act.gate_bound,
-            act.up_bound,
-            act.gate_alpha,
-            act.up_bias,
         )
 
 

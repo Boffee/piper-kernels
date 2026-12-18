@@ -9,14 +9,13 @@ from collections.abc import Callable
 import torch
 
 from piper_kernels._input_activations import (
-    ActivationSpec,
-    apply_activation_spec,
+    Activation,
+    apply_activation,
+    validate_activation_args,
 )
 from piper_kernels.ops._linear.convrot.int8 import reference as int8_ref
 from piper_kernels.weights._convrot._rotation import rotate_groups
 from piper_kernels.weights.trellis._reference import decode_variable_rows_reference
-
-from .validation import validate_moe_activation
 
 
 def is_gated_activation(activation_fn: str) -> bool:
@@ -89,7 +88,7 @@ def _make_slot_evaluator(  # noqa: PLR0913 - mirrors flat custom-op weight tenso
     logical_dtype: torch.dtype,
     prepared_scale: torch.Tensor | None,
     group_size: int,
-    activation: ActivationSpec,
+    activation: Activation,
     gate_up_block_scales: torch.Tensor | None,
     down_block_scales: torch.Tensor | None,
     gate_up_row_offsets: torch.Tensor | None,
@@ -121,7 +120,7 @@ def _make_slot_evaluator(  # noqa: PLR0913 - mirrors flat custom-op weight tenso
             up_s = torch.index_select(gate_up_scale, 0, safe_slot_1d).squeeze(0)
             up_w = up_q.float() * up_s.unsqueeze(1)
             mid = _select_rows(active_2d, row_sel).float() @ up_w.t()
-            activated = apply_activation_spec(mid, activation).to(logical_dtype)
+            activated = apply_activation(mid, activation).to(logical_dtype)
             act_rot = rotate_groups(activated.float(), group_size)
             down_q = _decode_trellis_slot(
                 down_qdata,
@@ -145,7 +144,7 @@ def _make_slot_evaluator(  # noqa: PLR0913 - mirrors flat custom-op weight tenso
             up_w = torch.index_select(gate_up_qdata, 0, safe_slot_1d).squeeze(0)
             down_w = torch.index_select(down_qdata, 0, safe_slot_1d).squeeze(0)
             mid = torch.nn.functional.linear(_select_rows(input_2d, row_sel).float(), up_w.float())
-            activated = apply_activation_spec(mid, activation).to(logical_dtype)
+            activated = apply_activation(mid, activation).to(logical_dtype)
             return torch.nn.functional.linear(activated.float(), down_w.float())
 
         return eval_unquantized
@@ -171,7 +170,7 @@ def _make_slot_evaluator(  # noqa: PLR0913 - mirrors flat custom-op weight tenso
             up_s,
             logical_dtype,
         )
-        activated = apply_activation_spec(mid, activation)
+        activated = apply_activation(mid, activation)
         down_q, down_s = int8_ref.prepare_input(activated, group_size)
         return int8_ref.linear_prepared(
             down_q,
@@ -255,16 +254,20 @@ def moe_ffn_reference(  # noqa: PLR0913 - mirrors flat custom-op signature
     up_bound: float | None = None,
     gate_alpha: float | None = None,
     up_bias: float | None = None,
+    input_softcap: float | None = None,
     logical_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
     """Run an independent PyTorch reference across routed expert slots."""
-    act = validate_moe_activation(
+    act = validate_activation_args(
         activation_fn,
         up_first=up_first,
         gate_bound=gate_bound,
         up_bound=up_bound,
         gate_alpha=gate_alpha,
         up_bias=up_bias,
+        input_softcap=input_softcap,
+        require_activation=True,
+        name="MoE",
     )
     rows = math.prod(input.shape[:-1])
     hidden_size = input.shape[-1]

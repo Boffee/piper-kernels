@@ -12,7 +12,7 @@ from _triton_inspection import capture_triton_launch_metadata, capture_triton_la
 from torch import nn
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.ops import linear_projections
+from piper_kernels.ops import Activation, linear_projections
 from piper_kernels.ops._linear.convrot.int8 import dispatch as int8_dispatch
 from piper_kernels.ops._linear.convrot.int8._nvidia import backend as nvidia_backend
 from piper_kernels.ops._linear.convrot.int8.kernels import gemm as int8_kernels
@@ -245,8 +245,7 @@ def test_fused_swiglu_preparation_matches_materialized_path(
         actual_qdata,
         actual_scale,
         256,
-        activation_fn="swiglu",
-        up_first=up_first,
+        activation=Activation.swiglu(up_first=up_first),
         num_warps=nvidia_backend.BACKEND.select_execution_plan(
             AcceleratorTarget.from_device(activation.device), in_features=in_features
         ).fused_num_warps,
@@ -296,7 +295,7 @@ def test_fused_gelu_tanh_preparation_matches_materialized_path(
         actual_qdata,
         actual_scale,
         256,
-        activation_fn="gelu_tanh",
+        activation=Activation.gelu_tanh(),
         num_warps=nvidia_backend.BACKEND.select_execution_plan(
             AcceleratorTarget.from_device(raw_input.device), in_features=in_features
         ).fused_num_warps,
@@ -570,7 +569,7 @@ def test_fused_preparation_keeps_rotation_beyond_fp16_range(activation_fn):
         output,
         scale,
         256,
-        activation_fn=activation_fn,
+        activation=Activation.swiglu() if activation_fn == "swiglu" else None,
         num_warps=4,
     )
     expected = torch.zeros_like(output)
@@ -1431,23 +1430,23 @@ def test_sm8x_one_warp_preparation_stays_within_one_code(
         torch.testing.assert_close(scale, expected_scale, rtol=2e-6, atol=0)
 
 
-@pytest.mark.parametrize("activation_fn", [None, "gelu_tanh", "swiglu"])
+@pytest.mark.parametrize("activation", [None, Activation.gelu_tanh(), Activation.swiglu()])
 def test_fused_preparation_validates_input_width_from_qdata(
-    activation_fn: str | None,
+    activation: Activation | None,
 ) -> None:
     rows, in_features = 2, 16
-    expected_width = in_features * (2 if activation_fn == "swiglu" else 1)
-    activation = torch.empty(rows, expected_width + 1)
+    expected_width = in_features * (2 if activation is not None and activation.is_gated else 1)
+    value = torch.empty(rows, expected_width + 1)
     input_qdata = torch.empty(rows, in_features, dtype=torch.int8)
     input_scale = torch.empty(rows, dtype=torch.float32)
 
     with pytest.raises(ValueError, match=f"must have shape \\({rows}, {expected_width}\\)"):
         int8_nvidia._prep_kernels.fused_rotate_quantize_input(
-            activation,
+            value,
             input_qdata,
             input_scale,
             16,
-            activation_fn=activation_fn,  # type: ignore[arg-type]
+            activation=activation,
             num_warps=4,
         )
 
@@ -1505,9 +1504,11 @@ def test_fused_swiglu_linear_matches_materialized_path(
         256,
         bias,
     ).to(dtype)
-    (actual_default,) = linear_projections(raw_gate_up, [(weight, bias)], activation="swiglu")
+    (actual_default,) = linear_projections(
+        raw_gate_up, [(weight, bias)], activation=Activation.swiglu()
+    )
     (actual_up_first,) = linear_projections(
-        raw_up_gate, [(weight, bias)], activation="swiglu", up_first=True
+        raw_up_gate, [(weight, bias)], activation=Activation.swiglu(up_first=True)
     )
 
     assert torch.equal(actual_default, actual_up_first)
@@ -1519,6 +1520,7 @@ def test_fused_swiglu_linear_matches_materialized_path(
     [
         (None, 1, False),
         ("gelu_tanh", 1, True),
+        ("relu2", 1, True),
         ("swiglu", 2, True),
     ],
 )
@@ -1546,13 +1548,26 @@ def test_semantic_linear_fake_kernel_traces_large_shapes_under_fullgraph_compile
         weight_scale: torch.Tensor,
         linear_bias: torch.Tensor | None,
     ) -> torch.Tensor:
-        return torch.ops.piper_kernels.convrot_int8_linear(
+        if activation_fn is None:
+            return torch.ops.piper_kernels.convrot_int8_linear(
+                value,
+                packed,
+                weight_scale,
+                linear_bias,
+                256,
+            )
+        prep_q, prep_s = torch.ops.piper_kernels.convrot_int8_prepare_input(
             value,
+            256,
+            activation_fn,
+        )
+        return torch.ops.piper_kernels.convrot_int8_linear_prepared(
+            prep_q,
+            prep_s,
             packed,
             weight_scale,
             linear_bias,
-            256,
-            activation_fn,
+            value.dtype,
         )
 
     actual = torch.compile(call, backend="eager", fullgraph=True)(
@@ -1575,6 +1590,7 @@ def test_semantic_linear_fake_kernel_traces_large_shapes_under_fullgraph_compile
     [
         (None, 17, 64, 64, 1),
         ("gelu_tanh", 512, 512, 256, 1),
+        ("relu2", 512, 512, 256, 1),
         ("swiglu", 512, 512, 256, 2),
     ],
 )
@@ -1603,10 +1619,16 @@ def test_cuda_semantic_linear_custom_ops_pass_opcheck(
     scale = torch.rand(out_features, 1, dtype=torch.float32, device="cuda") * 0.01
     bias = torch.randn(out_features, dtype=torch.bfloat16, device="cuda")
     ensure_convrot_int8_linear_ops()
-    result = torch.library.opcheck(
-        torch.ops.piper_kernels.convrot_int8_linear.default,
-        (activation, qdata, scale, bias, group_size, activation_fn),
-    )
+    if activation_fn is None:
+        result = torch.library.opcheck(
+            torch.ops.piper_kernels.convrot_int8_linear.default,
+            (activation, qdata, scale, bias, group_size),
+        )
+    else:
+        result = torch.library.opcheck(
+            torch.ops.piper_kernels.convrot_int8_prepare_input.default,
+            (activation, group_size, activation_fn),
+        )
 
     assert set(result.values()) == {"SUCCESS"}
 
@@ -1680,15 +1702,16 @@ def test_cuda_linear_accepts_noncontiguous_vector_bias(
         expected = torch.nn.functional.linear(activation, weight, bias.contiguous())
         actual = torch.nn.functional.linear(activation, weight, bias)
     else:
+        act = getattr(Activation, input_activation)()
         (expected,) = linear_projections(
             activation,
             [(weight, bias.contiguous())],
-            activation=input_activation,
+            activation=act,
         )
         (actual,) = linear_projections(
             activation,
             [(weight, bias)],
-            activation=input_activation,
+            activation=act,
         )
 
     assert torch.equal(actual, expected)
@@ -1777,7 +1800,7 @@ def test_swiglu_linear_runs_under_fullgraph_compile_with_noncontiguous_input(row
     assert not raw_activation.is_contiguous()
 
     def call(value: torch.Tensor) -> torch.Tensor:
-        return linear_projections(value, [weight], activation="swiglu")[0]
+        return linear_projections(value, [weight], activation=Activation.swiglu())[0]
 
     expected = call(raw_activation)
     actual = torch.compile(call, fullgraph=True)(raw_activation)

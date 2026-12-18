@@ -77,7 +77,7 @@ def _plan_moe_operands(
                 gate_up_out=gate_up_out,
                 up_block_size=w.gate_up_block_size,
                 down_block_size=w.down_block_size,
-                activation_fn=w.activation_fn,
+                activation_fn=w.activation.name,
             )
         )
         if plan.decode_plan is not None:
