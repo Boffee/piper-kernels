@@ -1,4 +1,4 @@
-"""Triton-free AMD RDNA4 (gfx1200/gfx1201) tuning schemas and tables for dense Piper Attention."""
+"""AMD RDNA4 tuning schema, matchers, and JSON loader for Sparse Piper Attention."""
 
 from __future__ import annotations
 
@@ -6,110 +6,91 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._triton.targets import SUPPORTED_AMD_ARCHITECTURES, AcceleratorTarget
 from piper_kernels._tuning_io import load_arch_tunings
 
 from .._tuning import (
-    HEAD_DIM_VALUES,
-    validate_head_dim,
-    validate_window_mode,
+    MinmaxScoreConfig,
+    MinmaxScoreRule,
+    MinmaxScoreTuning,
+    match_head_dim_rule,
+    match_minmax_score_config,
+    validate_minmax_score_tuning,
+    validate_paired_attention_rules,
 )
-from ..contracts import WINDOW_MODES, WindowMode
-
-TUNING_DATA_PATH = Path(__file__).with_name("tuning.json")
-VENDOR_STAGES: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
 class AmdAttentionConfig:
-    """Leaf AMD RDNA4 dense Piper Gluon launch choices for one workload regime."""
+    """AMD RDNA4 wave32 Gluon attention workgroup-mode and K64/K128 schedule config."""
 
     wgp_mode: bool = True
+    paired_k128: bool = False
 
 
 @dataclass(frozen=True, slots=True)
 class AmdAttentionRule:
-    """First-match rule over ``(head_dim, window_mode)``."""
+    """First-match RDNA4 attention compiler rule keyed by ``d``."""
 
-    head_dim: int
+    d: int
     cfg: AmdAttentionConfig
-    window_mode: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class AmdAttentionTuning:
-    """Per-architecture AMD RDNA4 dense Piper attention rules."""
+    """Ordered first-match RDNA4 attention rule table."""
 
     rules: tuple[AmdAttentionRule, ...]
 
 
 @dataclass(frozen=True, slots=True)
 class AmdArchTuning:
-    """Complete AMD per-architecture tuning bundle for dense Piper Attention."""
+    """Complete per-GPU AMD RDNA4 tuning profile for Sparse Piper Attention."""
 
+    minmax_score: MinmaxScoreTuning
     attention: AmdAttentionTuning
-
-
-def _rule_matches(
-    rule: AmdAttentionRule,
-    *,
-    head_dim: int,
-    window_mode: WindowMode,
-) -> bool:
-    return rule.head_dim == head_dim and (
-        rule.window_mode is None or rule.window_mode == window_mode
-    )
 
 
 def match_attention_rule(
     tuning: AmdAttentionTuning,
     *,
     head_dim: int,
-    window_mode: WindowMode,
 ) -> AmdAttentionConfig:
-    """Return the first matching ``AmdAttentionConfig`` for ``(head_dim, window_mode)``."""
-    for rule in tuning.rules:
-        if _rule_matches(rule, head_dim=head_dim, window_mode=window_mode):
-            return rule.cfg
-    raise ValueError(
-        "No matching AMD dense Piper attention rule for "
-        f"(head_dim={head_dim}, window_mode={window_mode!r})"
+    """Return the first ``AmdAttentionConfig`` matching ``head_dim``."""
+    return match_head_dim_rule(tuning.rules, head_dim=head_dim, vendor_label="AMD")
+
+
+def _validate_attention_cfg(cfg: AmdAttentionConfig, label: str) -> None:
+    if type(cfg.wgp_mode) is not bool:
+        raise ValueError(f"{label}: wgp_mode must be a bool, got {cfg.wgp_mode!r}")
+
+
+def validate_tuning(tuning: AmdArchTuning, *, arch: str | None = None) -> None:
+    """Validate physical, ABI, and hardware invariants for an AMD RDNA4 tuning table."""
+    if arch is not None and arch not in SUPPORTED_AMD_ARCHITECTURES:
+        raise ValueError(f"Unsupported AMD RDNA4 architecture {arch!r}")
+    label = arch or "amd"
+    validate_minmax_score_tuning(
+        tuning.minmax_score,
+        label=f"{label}.minmax_score",
+        allow_disabled=False,
+        allow_enabled=True,
+        require_lds_only_fences=None,
+    )
+    validate_paired_attention_rules(
+        tuning.attention.rules,
+        label=f"{label}.attention",
+        validate_cfg=_validate_attention_cfg,
     )
 
 
-def validate_attention_config(
-    cfg: AmdAttentionConfig,
-    *,
-    label: str = "amd",
-) -> None:
-    """Validate WGP-mode launch invariants for one config."""
-    if type(cfg.wgp_mode) is not bool:
-        raise ValueError(f"{label}: wgp_mode must be bool, got {cfg.wgp_mode!r}")
-
-
-def validate_tuning(arch_tuning: AmdArchTuning, *, arch: str | None = None) -> None:
-    """Validate all AMD RDNA4 dense Piper tuning invariants for one architecture table."""
-    label = f"piper_attention._amd[{arch or '?'}]"
-    attn = arch_tuning.attention
-    if not attn.rules:
-        raise ValueError(f"{label}: attention.rules must be non-empty")
-    for idx, rule in enumerate(attn.rules):
-        rule_label = f"{label}.attention.rules[{idx}]"
-        validate_head_dim(rule.head_dim, label=rule_label)
-        validate_window_mode(rule.window_mode, label=rule_label)
-        validate_attention_config(rule.cfg, label=rule_label)
-    for head_dim in HEAD_DIM_VALUES:
-        for window_mode in WINDOW_MODES:
-            match_attention_rule(attn, head_dim=head_dim, window_mode=window_mode)
-
-
+TUNING_DATA_PATH = Path(__file__).with_name("tuning.json")
+VENDOR_STAGES: frozenset[str] = frozenset()
 ARCH_TUNINGS: Mapping[str, AmdArchTuning] = load_arch_tunings(TUNING_DATA_PATH, AmdArchTuning)
-for _arch_name, _arch_table in ARCH_TUNINGS.items():
-    validate_tuning(_arch_table, arch=_arch_name)
 
 
 def resolve_arch_tuning(target: AcceleratorTarget) -> AmdArchTuning | None:
-    """Resolve the AMD RDNA4 dense Piper tuning table for ``target``, or ``None`` if unsupported."""
+    """Resolve the per-GPU AMD RDNA4 tuning table for ``target``, or ``None`` if unsupported."""
     return target.resolve_tuning(ARCH_TUNINGS)
 
 
@@ -121,8 +102,11 @@ __all__ = [
     "AmdAttentionConfig",
     "AmdAttentionRule",
     "AmdAttentionTuning",
+    "MinmaxScoreConfig",
+    "MinmaxScoreRule",
+    "MinmaxScoreTuning",
     "match_attention_rule",
+    "match_minmax_score_config",
     "resolve_arch_tuning",
-    "validate_attention_config",
     "validate_tuning",
 ]

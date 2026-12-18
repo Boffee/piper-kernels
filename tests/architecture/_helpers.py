@@ -77,7 +77,6 @@ SHARED_INTERNAL_TOOLBOXES: frozenset[str] = frozenset(
 ALLOWED_COMPOSITE_FEATURE_EDGES: frozenset[tuple[str, str]] = frozenset(
     {
         ("piper_kernels.attention._projected", "piper_kernels.attention._piper"),
-        ("piper_kernels.attention._projected", "piper_kernels.attention._sparse_piper"),
         ("piper_kernels.attention._projected", "piper_kernels.ops._linear"),
         ("piper_kernels.ops._ffn", "piper_kernels.ops._linear"),
         ("piper_kernels.ops._moe", "piper_kernels.ops._linear"),

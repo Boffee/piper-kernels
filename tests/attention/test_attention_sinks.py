@@ -22,10 +22,10 @@ from piper_kernels.attention import (
     projected_attention,
     sparse_piper_attention,
 )
-from piper_kernels.attention._piper.reference import reference_piper_attention
-from piper_kernels.attention._sparse_piper.reference import (
+from piper_kernels.attention._piper.reference import (
     PackedRoutes,
     reference_exact_sparse_attention,
+    reference_piper_attention,
     reference_sparse_piper_attention,
 )
 from piper_kernels.weights import ConvRotInt8Tensor

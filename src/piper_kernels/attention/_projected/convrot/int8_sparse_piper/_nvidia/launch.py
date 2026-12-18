@@ -11,8 +11,8 @@ from typing import Literal
 import torch
 
 from piper_kernels._triton.runtime import device_context
-from piper_kernels.attention._sparse_piper.contracts import MEAN_ROUTING as _MEAN_ROUTING
-from piper_kernels.attention._sparse_piper.contracts import TILE_ROWS
+from piper_kernels.attention._piper.contracts import MEAN_ROUTING as _MEAN_ROUTING
+from piper_kernels.attention._piper.contracts import TILE_ROWS
 
 from ..._nvidia import _gluon_host as gluon_host
 from ..contracts import (

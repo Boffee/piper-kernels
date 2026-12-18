@@ -7,8 +7,8 @@ from __future__ import annotations
 
 from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
 from piper_kernels._triton.runtime import device_context
-from piper_kernels.attention._sparse_piper.contracts import MEAN_ROUTING as _MEAN_ROUTING
-from piper_kernels.attention._sparse_piper.contracts import TILE_ROWS
+from piper_kernels.attention._piper.contracts import MEAN_ROUTING as _MEAN_ROUTING
+from piper_kernels.attention._piper.contracts import TILE_ROWS
 
 from .contracts import (
     SparseKeyOperands,

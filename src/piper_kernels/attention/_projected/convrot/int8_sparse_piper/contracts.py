@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, Protocol
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.attention._sparse_piper._budget import _SparsePiperRatioProfile
+from piper_kernels.attention._piper._budget import _SparsePiperRatioProfile
 
 from .._launch import ProjectionExecutionPlan, ProjectionOperation
 

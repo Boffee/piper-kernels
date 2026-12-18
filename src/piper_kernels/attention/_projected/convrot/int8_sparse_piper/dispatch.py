@@ -10,14 +10,14 @@ import torch
 
 from piper_kernels._residual import ResidualAdd
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.attention._sparse_piper import dispatch as attention_backend
-from piper_kernels.attention._sparse_piper._budget import _SparsePiperRatioProfile
-from piper_kernels.attention._sparse_piper.contracts import (
+from piper_kernels.attention._piper import dispatch as attention_backend
+from piper_kernels.attention._piper._budget import _SparsePiperRatioProfile
+from piper_kernels.attention._piper.contracts import (
     TILE_ROWS,
     DenseLaunchInputs,
     validate_routing_mode,
 )
-from piper_kernels.attention._sparse_piper.validation import validate_output_dtype
+from piper_kernels.attention._piper.validation import validate_output_dtype
 from piper_kernels.attention._validation import validate_attention_sinks
 from piper_kernels.ops._linear.convrot.int8 import dispatch as linear_backend
 from piper_kernels.ops._linear.convrot.int8.dispatch import LinearBackend

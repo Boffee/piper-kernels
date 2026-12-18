@@ -1,4 +1,4 @@
-"""Tests for the portable Piper Attention reference."""
+"""Tests for the portable Unified-K64 Piper Attention reference."""
 
 import pytest
 import torch
@@ -43,11 +43,15 @@ def test_reference_is_close_to_exact_attention(
 
 
 @pytest.mark.parametrize("is_causal", [False, True])
-def test_reference_centering_restores_constant_value_exactly(is_causal: bool) -> None:
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_reference_centering_restores_constant_value(
+    is_causal: bool,
+    dtype: torch.dtype,
+) -> None:
     torch.manual_seed(52)
-    query = torch.randn(1, 65, 2, 64, dtype=torch.float16)
+    query = torch.randn(1, 65, 2, 64, dtype=dtype)
     key = torch.randn_like(query)
-    value_row = torch.randn(1, 1, 2, 64, dtype=torch.float16)
+    value_row = torch.randn(1, 1, 2, 64, dtype=dtype)
     value = value_row.expand_as(query).contiguous()
 
     actual = reference_piper_attention(
@@ -58,23 +62,28 @@ def test_reference_centering_restores_constant_value_exactly(is_causal: bool) ->
         is_causal,
     )
 
-    torch.testing.assert_close(actual, value, atol=0.0, rtol=0.0)
+    if dtype is torch.bfloat16:
+        torch.testing.assert_close(actual, value, atol=0.0, rtol=0.0)
+    else:
+        # V64 block means are stored in BF16; FP16 constant rows preserve BF16 precision.
+        torch.testing.assert_close(actual, value, atol=1e-2, rtol=1e-2)
 
 
-def test_causal_reference_is_independent_of_future_1024_value_tiles() -> None:
+@pytest.mark.parametrize("boundary", [64, 1024])
+def test_causal_reference_is_independent_of_future_value_blocks(boundary: int) -> None:
     torch.manual_seed(53)
-    query = torch.randn(1, 1057, 1, 64, dtype=torch.float16)
+    query = torch.randn(1, boundary + 33, 1, 64, dtype=torch.float16)
     key = torch.randn_like(query)
     value = torch.randn_like(query)
     changed_value = value.clone()
-    changed_value[:, 1024:] = torch.randn_like(changed_value[:, 1024:]) * 32
+    changed_value[:, boundary:] = torch.randn_like(changed_value[:, boundary:]) * 32
 
     original = reference_piper_attention(query, key, value, 64**-0.5, True)
     changed = reference_piper_attention(query, key, changed_value, 64**-0.5, True)
 
     torch.testing.assert_close(
-        original[:, :1024],
-        changed[:, :1024],
+        original[:, :boundary],
+        changed[:, :boundary],
         atol=0.0,
         rtol=0.0,
     )
@@ -110,7 +119,7 @@ def test_reference_large_key_center_bias_stays_finite_in_fp32(is_causal: bool) -
 
 @pytest.mark.parametrize("is_causal", [False, True])
 def test_reference_preserves_score_precision_under_large_k_bias(is_causal: bool) -> None:
-    # A huge shared key offset (k_bias ~ 2e8) must not wash out small intra-chunk
+    # A huge shared key offset (k_bias ~ 2e8) must not wash out small intra-block
     # score differences before softmax exponentiation.
     query = torch.zeros(1, 64, 1, 64, dtype=torch.bfloat16)
     query[:, :, :, :2] = 2.0
@@ -127,7 +136,7 @@ def test_reference_preserves_score_precision_under_large_k_bias(is_causal: bool)
 
 
 @pytest.mark.parametrize("is_causal", [False, True])
-def test_reference_scales_multi_chunk_key_bias(is_causal: bool) -> None:
+def test_reference_scales_multi_block_key_bias(is_causal: bool) -> None:
     torch.manual_seed(54)
     query = torch.zeros(1, 1025, 1, 64, dtype=torch.bfloat16)
     query[:, :, :, 0] = 1.0
@@ -150,39 +159,45 @@ def test_reference_scales_multi_chunk_key_bias(is_causal: bool) -> None:
 
 
 @pytest.mark.parametrize("is_causal", [False, True])
-def test_reference_preserves_intra_chunk_weights_under_large_k_bias(is_causal: bool) -> None:
+def test_reference_preserves_intra_block_weights_under_large_k_bias(is_causal: bool) -> None:
     query = torch.zeros(1, 128, 1, 64, dtype=torch.bfloat16)
     query[:, :, :, :2] = 1.0
     key = torch.zeros_like(query)
     key[:, :, :, 0] = 1.0e9
-    key[:, :64, :, 1] = 8.0
-    key[:, 64:, :, 1] = -8.0
+    # Put +128 / -128 inside each K64 block (>= 2 ULP of 1e9 in FP32 Hadamard) with
+    # scale=0.0625 so k_bias ~ 9e7 would still wash out the +-8 score delta if folded in.
+    for start in (0, 64):
+        key[:, start : start + 32, :, 1] = 128.0
+        key[:, start + 32 : start + 64, :, 1] = -128.0
     value = torch.zeros_like(query)
-    value[:, :64, :, 0] = 1.0
+    for start in (0, 64):
+        value[:, start : start + 32, :, 0] = 1.0
 
-    actual = reference_piper_attention(query, key, value, 1.0, is_causal)
+    actual = reference_piper_attention(query, key, value, 0.0625, is_causal)
 
     assert torch.isfinite(actual).all()
     assert actual[0, -1, 0, 0].item() > 0.9
 
 
-def test_causal_reference_is_independent_of_future_1024_key_chunks() -> None:
-    query = torch.zeros(1, 1027, 1, 64, dtype=torch.bfloat16)
+@pytest.mark.parametrize("boundary", [64, 1024])
+def test_causal_reference_is_independent_of_future_key_blocks(boundary: int) -> None:
+    query = torch.zeros(1, boundary + 3, 1, 64, dtype=torch.bfloat16)
     query[:, :, :, 0] = 1.0
     key = torch.zeros_like(query)
-    key[:, :512, :, 0] = 1.0
-    key[:, 512:1024, :, 0] = -1.0
+    half = boundary // 2
+    key[:, :half, :, 0] = 1.0
+    key[:, half:boundary, :, 0] = -1.0
     value = torch.zeros_like(query)
-    value[:, :512, :, 0] = 1.0
+    value[:, :half, :, 0] = 1.0
     changed_key = key.clone()
-    changed_key[:, 1024, :, 0] = 2.0**60
+    changed_key[:, boundary, :, 0] = 2.0**60
 
     original = reference_piper_attention(query, key, value, 1.0, True)
     changed = reference_piper_attention(query, changed_key, value, 1.0, True)
 
     torch.testing.assert_close(
-        original[:, :1024],
-        changed[:, :1024],
+        original[:, :boundary],
+        changed[:, :boundary],
         atol=0.0,
         rtol=0.0,
     )

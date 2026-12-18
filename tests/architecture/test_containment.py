@@ -89,7 +89,7 @@ REGISTERED_CUSTOM_OPS: frozenset[str] = frozenset(
 # Positive list of public constructor tensor-to-metadata normalizers allowed to read host scalars.
 _CONSTRUCTOR_TENSOR_INIT_HELPERS: frozenset[tuple[str, str]] = frozenset(
     {
-        ("src/piper_kernels/attention/_sparse_piper/_budget.py", "_normalize_head_keep_ratios"),
+        ("src/piper_kernels/attention/_piper/_budget.py", "_normalize_head_keep_ratios"),
         ("src/piper_kernels/cache/_cache.py", "_validate_initial_ids"),
     }
 )
@@ -137,12 +137,7 @@ _TEST_PRIVATE_IMPORT_MAX: dict[str, int] = {
     "tests/attention/convrot_int8_sparse_piper/test_backend.py": 3,
     "tests/attention/convrot_int8_sparse_piper/test_compile.py": 1,
     "tests/attention/convrot_int8_sparse_piper/test_gluon.py": 1,
-    "tests/attention/piper_attention/test_amd.py": 1,
-    "tests/attention/piper_attention/test_amd_compile.py": 1,
-    "tests/attention/piper_attention/test_backend.py": 2,
-    "tests/attention/piper_attention/test_dispatch.py": 1,
-    "tests/attention/piper_attention/test_triton.py": 4,
-    "tests/attention/piper_attention/test_windows.py": 1,
+    "tests/attention/piper_attention/test_triton.py": 2,
     "tests/attention/sparse_piper_attention/test_amd_compile.py": 1,
     "tests/attention/sparse_piper_attention/test_backend.py": 2,
     "tests/attention/sparse_piper_attention/test_preparation.py": 1,
@@ -166,7 +161,6 @@ _TEST_PRIVATE_IMPORT_MAX: dict[str, int] = {
 _TEST_PRIVATE_MONKEYPATCH_MAX: dict[str, int] = {
     "tests/attention/convrot_int8_sparse_piper/test_backend.py": 9,
     "tests/attention/convrot_int8_sparse_piper/test_gluon.py": 2,
-    "tests/attention/piper_attention/test_dispatch.py": 1,
     "tests/ffn/test_ffn.py": 1,
     "tests/linear/convrot/int8/test_backend.py": 11,
     "tests/linear/convrot/int8/test_ops.py": 1,

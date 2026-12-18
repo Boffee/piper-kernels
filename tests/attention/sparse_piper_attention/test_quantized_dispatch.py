@@ -6,9 +6,9 @@ from _accelerators import sparse_piper_native_available
 from lib.sparse_piper import reference_value_storage
 
 from piper_kernels.attention import SparsePiperConfig, sparse_piper_attention
-from piper_kernels.attention._sparse_piper import contracts, dispatch, validation
-from piper_kernels.attention._sparse_piper.contracts import TILE_ROWS
-from piper_kernels.attention._sparse_piper.reference import (
+from piper_kernels.attention._piper import contracts, dispatch, validation
+from piper_kernels.attention._piper.contracts import TILE_ROWS
+from piper_kernels.attention._piper.reference import (
     apply_coarse_attention_residual,
     coarse_attention,
     mean_pool_block_values,

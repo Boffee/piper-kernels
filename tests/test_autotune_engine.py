@@ -2196,9 +2196,7 @@ def test_leaf_coverage_summary_classifies_writable_invariant_and_untuned_fields(
     assert by_key[("ops/_moe/_nvidia", "int8_gemv", "batched_warps_n")] == "writable"
 
     # Hardware/ABI policy fields are classified as invariants.
-    assert (
-        by_key[("attention/_piper/_nvidia", "attention", "supports_quantized_query")] == "invariant"
-    )
+    assert by_key[("attention/_qkv_prepare/_nvidia", "prepare", "default_sm_count")] == "invariant"
     assert (
         by_key[("ops/_conv3d/convrot/int8/_amd", "convolution", "lds_only_fences")] == "invariant"
     )

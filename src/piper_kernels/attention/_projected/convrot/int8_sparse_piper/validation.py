@@ -10,23 +10,23 @@ import torch
 from piper_kernels._residual import ResidualAdd
 from piper_kernels._residual import validate_residual_add as validate_residual_add_operands
 from piper_kernels._validation import validate_positive_finite_float
-from piper_kernels.attention._sparse_piper.contracts import MEAN_ROUTING as _MEAN_ROUTING
-from piper_kernels.attention._sparse_piper.contracts import (
+from piper_kernels.attention._piper.contracts import MEAN_ROUTING as _MEAN_ROUTING
+from piper_kernels.attention._piper.contracts import (
     TILE_ROWS,
     DenseLaunchInputs,
     padded_sequence_length,
     value_storage_shape,
 )
-from piper_kernels.attention._sparse_piper.validation import (
+from piper_kernels.attention._piper.validation import (
     quantized_attention_output_sequence_length as output_sequence_length,
 )
-from piper_kernels.attention._sparse_piper.validation import (
+from piper_kernels.attention._piper.validation import (
     validate_block_lengths,
     validate_coarse_scale,
     validate_force_blocks,
     validate_output_dtype,
 )
-from piper_kernels.attention._sparse_piper.validation import (
+from piper_kernels.attention._piper.validation import (
     validate_quantized_attention_output as validate_output_metadata,
 )
 from piper_kernels.attention._validation import (

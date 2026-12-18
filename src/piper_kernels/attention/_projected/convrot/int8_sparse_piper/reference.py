@@ -9,7 +9,7 @@ import torch
 from piper_kernels.attention._kernels.qk_quantization.int8.sage._rotation import (
     rotate_signed_hadamard_heads,
 )
-from piper_kernels.attention._sparse_piper.contracts import (
+from piper_kernels.attention._piper.contracts import (
     MEAN_ROUTING,
     TILE_ROWS,
     padded_sequence_length,

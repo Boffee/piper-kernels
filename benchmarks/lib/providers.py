@@ -46,12 +46,9 @@ class Implementation[OperationT = Operation[torch.Tensor]]:
 def supports_native_backend(backend: NativeBackend, target: AcceleratorTarget) -> bool:
     """Return whether ``target`` has a native NVIDIA or AMD tuning entry for ``backend``."""
     match backend:
-        case "piper":
+        case "piper" | "sparse_piper":
             from piper_kernels.attention._piper._amd import tuning as amd
             from piper_kernels.attention._piper._nvidia import tuning as nv
-        case "sparse_piper":
-            from piper_kernels.attention._sparse_piper._amd import tuning as amd
-            from piper_kernels.attention._sparse_piper._nvidia import tuning as nv
         case "convrot_int8_linear":
             from piper_kernels.ops._linear.convrot.int8._amd import tuning as amd
             from piper_kernels.ops._linear.convrot.int8._nvidia import tuning as nv

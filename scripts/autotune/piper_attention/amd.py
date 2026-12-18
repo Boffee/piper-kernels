@@ -1,159 +1,160 @@
-"""AMD RDNA4 (gfx1200/gfx1201) Model C autotuning stage definitions for dense Piper Attention."""
+"""AMD RDNA4 Model C autotuning stages for Unified K64 Piper Attention."""
 
 from __future__ import annotations
-
-from collections import Counter
-from collections.abc import Callable
 
 import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.attention._piper._amd import launch as amd_launch
+from piper_kernels.attention._piper._amd import backend as amd_backend
 from piper_kernels.attention._piper._amd import tuning as amd_tuning
-from piper_kernels.attention._piper._tuning import HEAD_DIM_VALUES
-from piper_kernels.attention._piper.contracts import (
-    WINDOW_MODES,
-    PiperAttentionPlan,
-    PreparedContextOperands,
-    PreparedQueryOperands,
-    WindowMode,
-)
+from piper_kernels.attention._piper._tuning import MinmaxScoreConfig
 
 from ..engine import (
     CandidateFamily,
+    Guard,
     StageDefinition,
     StageHarness,
     StageReport,
+    VendorPlugin,
     register_stage,
-    resolve_prod_tuning,
 )
 from ._harness import (
-    AttentionFixture,
+    AttentionWorkloadSpec,
     build_attention_harness,
-    make_attention_fixture,
+    register_minmax_score_stage,
 )
 
-type AmdAttentionShape = tuple[int, WindowMode]
-
-AMD_ATTENTION_SHAPES: tuple[AmdAttentionShape, ...] = tuple(
-    (head_dim, window_mode) for head_dim in HEAD_DIM_VALUES for window_mode in WINDOW_MODES
+_AMD = VendorPlugin(
+    backends=("hip",),
+    tuning=amd_tuning,
+    resolve=amd_tuning.resolve_arch_tuning,
+    make_backend=amd_backend.make_backend,
 )
 
-AMD_ATTENTION_SPACE = (
-    CandidateFamily(
-        amd_tuning.AmdAttentionConfig,
-        axes={"wgp_mode": (True, False)},
-    ),
-)
+_AMD_MINMAX_SHAPES: tuple[int, ...] = (16, 64, 127, 128, 256)
+_AMD_ATTENTION_SHAPES: tuple[int, ...] = (64, 128, 256)
 
 
-def build_amd_attention_rules(
-    report: StageReport[AmdAttentionShape, amd_tuning.AmdAttentionConfig],
-) -> tuple[amd_tuning.AmdAttentionRule, ...]:
-    """Compress all ``(head_dim, window_mode)`` winners losslessly."""
-    winners = {res.shape: res.winner for res in report.results}
-    rules: list[amd_tuning.AmdAttentionRule] = []
-    for head_dim in HEAD_DIM_VALUES:
-        wm_winners = [(wm, winners[(head_dim, wm)]) for wm in WINDOW_MODES]
-        counts = Counter(cfg for _, cfg in wm_winners)
-        default_cfg = max((cfg for _, cfg in wm_winners), key=lambda c: counts[c])
-        for wm, cfg in wm_winners:
-            if cfg != default_cfg:
-                rules.append(
-                    amd_tuning.AmdAttentionRule(head_dim=head_dim, window_mode=wm, cfg=cfg)
-                )
-        rules.append(amd_tuning.AmdAttentionRule(head_dim=head_dim, cfg=default_cfg))
-    return tuple(rules)
-
-
-def _prepare_amd_operands(
-    fix: AttentionFixture,
-) -> tuple[PreparedContextOperands, PreparedQueryOperands]:
-    wl = fix.workload
-    ctx = amd_launch.prepare_context(
-        fix.key_bhsd,
-        fix.value_bhsd,
-        is_causal=wl.is_causal,
-        window_left=wl.window_left,
-        window_right=wl.window_right,
+def _amd_attention_workloads(head_dim: int) -> tuple[AttentionWorkloadSpec, ...]:
+    return (
+        AttentionWorkloadSpec(
+            batch=1, heads=8, kv_heads=4, seq=16384, head_dim=head_dim, keep_ratio=0.25
+        ),
+        AttentionWorkloadSpec(
+            batch=1, heads=8, kv_heads=4, seq=32768, head_dim=head_dim, keep_ratio=0.25
+        ),
+        AttentionWorkloadSpec(
+            batch=1, heads=8, kv_heads=4, seq=16384, head_dim=head_dim, keep_ratio=1.0
+        ),
+        AttentionWorkloadSpec(
+            batch=1,
+            heads=8,
+            kv_heads=4,
+            seq=16384,
+            head_dim=head_dim,
+            keep_ratio=1.0,
+            window_mode="causal",
+            return_lse=True,
+        ),
     )
-    return ctx, amd_launch.prepare_query(fix.query_bhsd, fix.scale)
+
+
+def _amd_attention_override_rules(
+    cfg: amd_tuning.AmdAttentionConfig,
+) -> tuple[amd_tuning.AmdAttentionRule, ...]:
+    d256_cfg = (
+        amd_tuning.AmdAttentionConfig(wgp_mode=cfg.wgp_mode, paired_k128=False)
+        if cfg.paired_k128
+        else cfg
+    )
+    return (
+        amd_tuning.AmdAttentionRule(d=64, cfg=cfg),
+        amd_tuning.AmdAttentionRule(d=128, cfg=cfg),
+        amd_tuning.AmdAttentionRule(d=256, cfg=d256_cfg),
+    )
+
+
+def _build_amd_attention_rules(
+    rep: StageReport[int, amd_tuning.AmdAttentionConfig],
+) -> tuple[amd_tuning.AmdAttentionRule, ...]:
+    return tuple(amd_tuning.AmdAttentionRule(d=r.shape, cfg=r.winner) for r in rep.results)
 
 
 def _prepare_amd_attention(
     dev: torch.device,
     target: AcceleratorTarget,
-) -> StageHarness[AmdAttentionShape, amd_tuning.AmdAttentionConfig]:
-    resolve_prod_tuning(amd_tuning.resolve_arch_tuning, target)
-    spill_cache: dict[AmdAttentionShape, tuple[PreparedContextOperands, PreparedQueryOperands]] = {}
-
-    def _make_spill_launcher(
-        shape: AmdAttentionShape,
-        cfg: amd_tuning.AmdAttentionConfig,
-        get_fixture: Callable[[int, WindowMode], AttentionFixture],
-    ) -> Callable[[torch.Tensor, torch.Tensor | None], object]:
-        if shape not in spill_cache:
-            spill_cache[shape] = _prepare_amd_operands(get_fixture(shape[0], shape[1]))
-        ctx, pq = spill_cache[shape]
-        plan = PiperAttentionPlan(accel_backend="hip", wgp_mode=cfg.wgp_mode)
-        return lambda out, lse: amd_launch.launch_attention_into(ctx, pq, out, lse=lse, plan=plan)
-
-    def _make_runner(
-        _shape: AmdAttentionShape,
-        fix: AttentionFixture,
-        output: torch.Tensor,
-    ) -> Callable[[amd_tuning.AmdAttentionConfig], torch.Tensor]:
-        ctx, pq = _prepare_amd_operands(fix)
-
-        def _run(cfg: amd_tuning.AmdAttentionConfig) -> torch.Tensor:
-            plan = PiperAttentionPlan(accel_backend="hip", wgp_mode=cfg.wgp_mode)
-            return amd_launch.launch_attention_into(ctx, pq, output, plan=plan)
-
-        return _run
-
+) -> StageHarness[int, amd_tuning.AmdAttentionConfig]:
+    make_be = _AMD.rules_backend(target, "attention", _amd_attention_override_rules)
     return build_attention_harness(
         dev,
         target,
-        seed_base=200,
-        make_runner=_make_runner,
-        make_spill_launcher=_make_spill_launcher,
-        make_fixture=make_attention_fixture,
+        base_backend=amd_backend.BACKEND,
+        workloads_for_shape=_amd_attention_workloads,
+        make_be=make_be,
+        seed_base=260,
     )
 
 
+MINMAX_SCORE = register_minmax_score_stage(
+    _AMD,
+    description=(
+        "Tune AMD RDNA4 FP32 min/max routing-score tile geometry and LDS-only fence "
+        "policy across query-block regimes."
+    ),
+    shapes=_AMD_MINMAX_SHAPES,
+    space=(
+        CandidateFamily(
+            MinmaxScoreConfig,
+            name="MinmaxScoreConfig[rdna4]",
+            axes={
+                "block_m": (32, 64, 128),
+                "block_n": (32, 64),
+                "block_k": (16, 32),
+                "lds_only_fences": (True, False),
+            },
+        ),
+    ),
+    seed_base=160,
+)
+
 ATTENTION = register_stage(
-    StageDefinition[AmdAttentionShape, amd_tuning.AmdAttentionConfig](
+    StageDefinition[int, amd_tuning.AmdAttentionConfig](
         stage_id="piper_attention.attention",
-        backends=("hip",),
+        backends=_AMD.backends,
         description=(
-            "Tune AMD RDNA4 dense Piper Attention wgp_mode rules across "
-            "head_dim 64/128/256 and all window modes with AMDGPU VGPR+SGPR spill verification."
+            "Tune AMD RDNA4 pinned-VOPD Gluon unified Piper attention workgroup mode "
+            "(WGP vs CU) and paired-K128 scheduling across sparse and dense workloads."
         ),
-        tuning=amd_tuning,
+        tuning=_AMD.tuning,
         rules_field="attention",
-        shapes=AMD_ATTENTION_SHAPES,
-        space=AMD_ATTENTION_SPACE,
-        spill_key=lambda s, c: (s[0], s[1], c),
-        prod_cfg=lambda arch, s: amd_tuning.match_attention_rule(
-            arch.attention,
-            head_dim=s[0],
-            window_mode=s[1],
+        shapes=_AMD_ATTENTION_SHAPES,
+        space=(
+            CandidateFamily(
+                amd_tuning.AmdAttentionConfig,
+                name="AmdAttentionConfig[d64_d128]",
+                when=Guard("D64/D128 RDNA4 Piper attention", lambda _t, d: d in (64, 128)),
+                axes={
+                    "wgp_mode": (True, False),
+                    "paired_k128": (False, True),
+                },
+            ),
+            CandidateFamily(
+                amd_tuning.AmdAttentionConfig,
+                name="AmdAttentionConfig[d256]",
+                when=Guard("D256 RDNA4 Piper attention", lambda _t, d: d == 256),
+                axes={
+                    "wgp_mode": (True, False),
+                    "paired_k128": False,
+                },
+            ),
         ),
-        build_rules=build_amd_attention_rules,
-        candidate_rule=lambda s, c: amd_tuning.AmdAttentionRule(
-            head_dim=s[0],
-            window_mode=s[1],
-            cfg=c,
-        ),
+        spill_key=lambda d, c: (d, c),
+        prod_cfg=lambda arch, d: amd_tuning.match_attention_rule(arch.attention, head_dim=d),
+        build_rules=_build_amd_attention_rules,
+        candidate_rule=lambda head_dim, cfg: amd_tuning.AmdAttentionRule(d=head_dim, cfg=cfg),
         prepare=_prepare_amd_attention,
         coarse_anchor_only=False,
     )
 )
 
-__all__ = [
-    "AMD_ATTENTION_SHAPES",
-    "AMD_ATTENTION_SPACE",
-    "ATTENTION",
-    "AmdAttentionShape",
-    "build_amd_attention_rules",
-]
+__all__ = ["ATTENTION", "MINMAX_SCORE"]

@@ -11,7 +11,7 @@ from __future__ import annotations
 import torch
 
 from piper_kernels._input_activations import PreparedActivation
-from piper_kernels.attention._sparse_piper import SparsePiperConfig
+from piper_kernels.attention._piper import SparsePiperConfig
 
 from .dispatch import dispatch_projected_attention
 from .validation import (

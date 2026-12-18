@@ -6,8 +6,8 @@ from _accelerators import rdna4_available
 from lib.sparse_piper import reference_prepared_query, reference_value_storage
 
 from piper_kernels.attention import SparsePiperConfig
-from piper_kernels.attention._sparse_piper import contracts, dispatch
-from piper_kernels.attention._sparse_piper.reference import (
+from piper_kernels.attention._piper import contracts, dispatch
+from piper_kernels.attention._piper.reference import (
     prepare_reference_sparse_attention,
     reference_sparse_piper_attention,
 )

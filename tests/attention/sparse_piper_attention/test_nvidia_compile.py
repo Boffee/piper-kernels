@@ -11,11 +11,11 @@ from triton.backends.compiler import GPUTarget
 from triton.experimental.gluon._runtime import GluonASTSource
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.attention._sparse_piper._nvidia import backend as nv_backend
-from piper_kernels.attention._sparse_piper._nvidia.kernels import (
+from piper_kernels.attention._piper._nvidia import backend as nv_backend
+from piper_kernels.attention._piper._nvidia.kernels import (
     sparse_piper_attention_nvidia_kernel,
 )
-from piper_kernels.attention._sparse_piper.contracts import (
+from piper_kernels.attention._piper.contracts import (
     AttentionInputs,
     AttentionPlan,
 )
@@ -244,19 +244,21 @@ def test_nvidia_sparse_per_query_routes_and_sinks_compile_zero_spills(
 @pytest.mark.parametrize(
     ("arch", "head_dim", "window_mode", "mask_ragged_tail", "store_lse", "has_sink"),
     [
-        pytest.param(80, 64, "causal", True, False, False, id="sm80-d64-causal"),
-        pytest.param(80, 128, "windowed", True, True, True, id="sm80-d128-win-lse-s"),
+        pytest.param(80, 64, "causal", False, False, False, id="sm80-d64-causal"),
+        pytest.param(80, 128, "windowed", False, True, True, id="sm80-d128-win-lse-s"),
         pytest.param(80, 256, "none", False, False, False, id="sm80-d256-none"),
-        pytest.param(80, 256, "causal", True, False, False, id="sm80-d256-causal"),
-        pytest.param(80, 256, "windowed", True, True, True, id="sm80-d256-win-lse-s"),
-        pytest.param(86, 256, "causal", True, True, True, id="sm86-d256-causal-lse-s"),
-        pytest.param(89, 256, "causal", True, True, True, id="sm89-d256-causal-lse-s"),
-        pytest.param(120, 64, "windowed", True, True, True, id="sm120-d64-win-lse-s"),
-        pytest.param(120, 128, "causal", True, True, True, id="sm120-d128-causal-lse-s"),
+        pytest.param(80, 256, "none", True, True, True, id="sm80-d256-none-rag-lse-s"),
+        pytest.param(80, 256, "causal", False, False, False, id="sm80-d256-causal"),
+        pytest.param(80, 256, "windowed", False, True, True, id="sm80-d256-win-lse-s"),
+        pytest.param(86, 256, "causal", False, True, True, id="sm86-d256-causal-lse-s"),
+        pytest.param(89, 256, "causal", False, True, True, id="sm89-d256-causal-lse-s"),
+        pytest.param(120, 64, "windowed", False, True, True, id="sm120-d64-win-lse-s"),
+        pytest.param(120, 128, "causal", False, True, True, id="sm120-d128-causal-lse-s"),
         pytest.param(120, 256, "none", False, False, False, id="sm120-d256-none"),
-        pytest.param(120, 256, "causal", True, False, False, id="sm120-d256-causal"),
-        pytest.param(120, 256, "windowed", True, True, True, id="sm120-d256-win-lse-s"),
-        pytest.param(121, 256, "windowed", True, True, True, id="sm121-d256-win-lse-s"),
+        pytest.param(120, 256, "none", True, True, True, id="sm120-d256-none-rag-lse-s"),
+        pytest.param(120, 256, "causal", False, False, False, id="sm120-d256-causal"),
+        pytest.param(120, 256, "windowed", False, True, True, id="sm120-d256-win-lse-s"),
+        pytest.param(121, 256, "windowed", False, True, True, id="sm121-d256-win-lse-s"),
     ],
 )
 def test_nvidia_dense_mode_windows_lse_sinks_compile_zero_spills(

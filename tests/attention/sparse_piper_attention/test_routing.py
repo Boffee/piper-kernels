@@ -19,13 +19,13 @@ from piper_kernels.attention import (
     sparse_piper_attention,
     sparse_piper_coarse_residual,
 )
-from piper_kernels.attention._sparse_piper import (
+from piper_kernels.attention._piper import (
     _budget,
     _routing,
     contracts,
     dispatch,
 )
-from piper_kernels.attention._sparse_piper.reference import (
+from piper_kernels.attention._piper.reference import (
     coarse_attention_residual,
     mean_pool_block_values,
     reference_sparse_piper_attention,

@@ -1,9 +1,4 @@
-"""Triton-free NVIDIA SM8x/SM12x tuning schemas and tables for dense Piper Attention.
-
-Supported NVIDIA targets run the double-buffered ``cp.async`` direct-MMA Gluon kernel
-with unified per-token Q/K scales, 5-D tile-packed V, per-chunk FP32 ``k_bias``,
-and packed UINT8 probability conversion. Ragged lengths reuse one compiled kernel.
-"""
+"""NVIDIA SM8x and SM12x tuning schema, matchers, and JSON loader for Sparse Piper."""
 
 from __future__ import annotations
 
@@ -11,134 +6,132 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._triton.targets import SUPPORTED_NVIDIA_ARCHITECTURES, AcceleratorTarget
 from piper_kernels._tuning_io import load_arch_tunings
 
 from .._tuning import (
-    HEAD_DIM_VALUES,
-    validate_head_dim,
-    validate_window_mode,
-)
-from ..contracts import (
-    BLOCK_M_VALUES,
-    WINDOW_MODES,
-    WindowMode,
+    MinmaxScoreConfig,
+    MinmaxScoreRule,
+    MinmaxScoreTuning,
+    match_head_dim_rule,
+    match_minmax_score_config,
+    validate_minmax_score_tuning,
+    validate_paired_attention_rules,
 )
 
-TUNING_DATA_PATH = Path(__file__).with_name("tuning.json")
-VENDOR_STAGES: frozenset[str] = frozenset()
+_MIN_MAX_REGISTERS = 64
+_MAX_MAX_REGISTERS = 255
 
 
 @dataclass(frozen=True, slots=True)
 class NvidiaAttentionConfig:
-    """Leaf NVIDIA dense Piper Gluon launch choices for one workload regime."""
+    """NVIDIA Unified K64/K128 direct-MMA Gluon attention schedule and register-cap config."""
 
-    block_m: int
+    paired_k128: bool = False
     max_registers: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class NvidiaAttentionRule:
-    """First-match rule over ``(head_dim, window_mode)``."""
+    """First-match NVIDIA attention schedule rule keyed by ``d``."""
 
-    head_dim: int
+    d: int
     cfg: NvidiaAttentionConfig
-    window_mode: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class NvidiaAttentionTuning:
-    """Per-architecture NVIDIA dense Piper attention rules and occupancy flags."""
+    """NVIDIA direct-MMA ``cp.async`` attention rule table."""
 
     rules: tuple[NvidiaAttentionRule, ...]
-    supports_quantized_query: bool = False
-    output_ctas_per_sm: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class NvidiaPrepConfig:
+    """NVIDIA fused Q/K summary preparation sequence-length crossovers."""
+
+    fused_prep_min_seq_d64: int
+    fused_prep_min_seq_d128: int
+    fused_prep_min_seq_d256: int
 
 
 @dataclass(frozen=True, slots=True)
 class NvidiaArchTuning:
-    """Complete NVIDIA per-architecture tuning bundle for dense Piper Attention."""
+    """Complete per-GPU NVIDIA tuning profile for Sparse Piper Attention."""
 
+    minmax_score: MinmaxScoreTuning
     attention: NvidiaAttentionTuning
-
-
-def _rule_matches(
-    rule: NvidiaAttentionRule,
-    *,
-    head_dim: int,
-    window_mode: WindowMode,
-) -> bool:
-    return rule.head_dim == head_dim and (
-        rule.window_mode is None or rule.window_mode == window_mode
-    )
+    prep: NvidiaPrepConfig
 
 
 def match_attention_rule(
     tuning: NvidiaAttentionTuning,
     *,
     head_dim: int,
-    window_mode: WindowMode,
 ) -> NvidiaAttentionConfig:
-    """Return the first matching ``NvidiaAttentionConfig`` for ``(head_dim, window_mode)``."""
-    for rule in tuning.rules:
-        if _rule_matches(rule, head_dim=head_dim, window_mode=window_mode):
-            return rule.cfg
-    raise ValueError(
-        "No matching NVIDIA dense Piper attention rule for "
-        f"(head_dim={head_dim}, window_mode={window_mode!r})"
-    )
+    """Return the first ``NvidiaAttentionConfig`` matching ``head_dim``."""
+    return match_head_dim_rule(tuning.rules, head_dim=head_dim, vendor_label="NVIDIA")
 
 
-def validate_attention_config(
-    cfg: NvidiaAttentionConfig,
-    *,
-    head_dim: int | None = None,
-    label: str = "nvidia",
-) -> None:
-    """Validate tile size and register cap for one config."""
-    _ = head_dim
-    if type(cfg.block_m) is not int or cfg.block_m not in BLOCK_M_VALUES:
-        raise ValueError(f"{label}: block_m must be in {BLOCK_M_VALUES}, got {cfg.block_m!r}")
+def match_use_fused_prep(prep: NvidiaPrepConfig, *, head_dim: int, sequence_length: int) -> bool:
+    """Return whether Q/K quantization fuses min/max routing summaries."""
+    if head_dim == 64:
+        threshold = prep.fused_prep_min_seq_d64
+    elif head_dim == 128:
+        threshold = prep.fused_prep_min_seq_d128
+    else:
+        threshold = prep.fused_prep_min_seq_d256
+    return sequence_length >= threshold
+
+
+def _validate_attention_cfg(cfg: NvidiaAttentionConfig, label: str) -> None:
     if cfg.max_registers is not None and (
-        type(cfg.max_registers) is not int or not (64 <= cfg.max_registers <= 255)
+        isinstance(cfg.max_registers, bool)
+        or not _MIN_MAX_REGISTERS <= cfg.max_registers <= _MAX_MAX_REGISTERS
     ):
         raise ValueError(
-            f"{label}: max_registers must be None or int in 64..255, got {cfg.max_registers!r}"
+            f"{label}: max_registers must be None or in "
+            f"[{_MIN_MAX_REGISTERS}, {_MAX_MAX_REGISTERS}], got {cfg.max_registers!r}"
         )
 
 
-def validate_tuning(arch_tuning: NvidiaArchTuning, *, arch: str | None = None) -> None:
-    """Validate all NVIDIA dense Piper tuning invariants for one architecture table."""
-    label = f"piper_attention._nvidia[{arch or '?'}]"
-    attn = arch_tuning.attention
-    if type(attn.supports_quantized_query) is not bool:
-        raise ValueError(
-            f"{label}: supports_quantized_query must be bool, got {attn.supports_quantized_query!r}"
-        )
-    if type(attn.output_ctas_per_sm) is not int or attn.output_ctas_per_sm < 0:
-        raise ValueError(
-            f"{label}: output_ctas_per_sm must be a nonnegative int, "
-            f"got {attn.output_ctas_per_sm!r}"
-        )
-    if not attn.rules:
-        raise ValueError(f"{label}: attention.rules must be non-empty")
-    for idx, rule in enumerate(attn.rules):
-        rule_label = f"{label}.attention.rules[{idx}]"
-        validate_head_dim(rule.head_dim, label=rule_label)
-        validate_window_mode(rule.window_mode, label=rule_label)
-        validate_attention_config(rule.cfg, head_dim=rule.head_dim, label=rule_label)
-    for head_dim in HEAD_DIM_VALUES:
-        for window_mode in WINDOW_MODES:
-            match_attention_rule(attn, head_dim=head_dim, window_mode=window_mode)
+def _validate_prep_config(cfg: NvidiaPrepConfig, *, label: str) -> None:
+    for name, value in (
+        ("fused_prep_min_seq_d64", cfg.fused_prep_min_seq_d64),
+        ("fused_prep_min_seq_d128", cfg.fused_prep_min_seq_d128),
+        ("fused_prep_min_seq_d256", cfg.fused_prep_min_seq_d256),
+    ):
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise ValueError(f"{label}: {name} must be a non-negative int, got {value!r}")
 
 
+def validate_tuning(tuning: NvidiaArchTuning, *, arch: str | None = None) -> None:
+    """Validate physical, ABI, and hardware-capability invariants for an NVIDIA tuning table."""
+    if arch is not None and arch not in SUPPORTED_NVIDIA_ARCHITECTURES:
+        raise ValueError(f"Unsupported NVIDIA architecture {arch!r}")
+    label = arch or "nvidia"
+    validate_minmax_score_tuning(
+        tuning.minmax_score,
+        label=f"{label}.minmax_score",
+        allow_disabled=True,
+        allow_enabled=True,
+        require_lds_only_fences=False,
+    )
+    validate_paired_attention_rules(
+        tuning.attention.rules,
+        label=f"{label}.attention",
+        validate_cfg=_validate_attention_cfg,
+    )
+    _validate_prep_config(tuning.prep, label=f"{label}.prep")
+
+
+TUNING_DATA_PATH = Path(__file__).with_name("tuning.json")
+VENDOR_STAGES: frozenset[str] = frozenset({"prep"})
 ARCH_TUNINGS: Mapping[str, NvidiaArchTuning] = load_arch_tunings(TUNING_DATA_PATH, NvidiaArchTuning)
-for _arch_name, _arch_table in ARCH_TUNINGS.items():
-    validate_tuning(_arch_table, arch=_arch_name)
 
 
 def resolve_arch_tuning(target: AcceleratorTarget) -> NvidiaArchTuning | None:
-    """Resolve the NVIDIA dense Piper tuning table for ``target``, or ``None`` if unsupported."""
+    """Resolve the per-GPU NVIDIA tuning table for ``target``, or ``None`` if unsupported."""
     return target.resolve_tuning(ARCH_TUNINGS)
 
 
@@ -146,12 +139,17 @@ __all__ = [
     "ARCH_TUNINGS",
     "TUNING_DATA_PATH",
     "VENDOR_STAGES",
+    "MinmaxScoreConfig",
+    "MinmaxScoreRule",
+    "MinmaxScoreTuning",
     "NvidiaArchTuning",
     "NvidiaAttentionConfig",
     "NvidiaAttentionRule",
     "NvidiaAttentionTuning",
+    "NvidiaPrepConfig",
     "match_attention_rule",
+    "match_minmax_score_config",
+    "match_use_fused_prep",
     "resolve_arch_tuning",
-    "validate_attention_config",
     "validate_tuning",
 ]

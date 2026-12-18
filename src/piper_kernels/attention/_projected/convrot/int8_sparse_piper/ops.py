@@ -8,7 +8,7 @@ from typing import Any
 
 import torch
 
-from piper_kernels.attention._sparse_piper._budget import _SparsePiperRatioProfile
+from piper_kernels.attention._piper._budget import _SparsePiperRatioProfile
 
 from .._validation import resolve_head_dim
 from . import dispatch

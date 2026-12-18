@@ -1,1 +1,1 @@
-"""Model C autotuning plugins for dense Piper Attention (NVIDIA SM8x/SM12x and AMD RDNA4)."""
+"""Model C autotuning plugin for Unified K64 Piper Attention (dense & sparse)."""

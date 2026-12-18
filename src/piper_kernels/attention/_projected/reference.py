@@ -10,13 +10,13 @@ from torch.nn import functional
 
 from piper_kernels._input_activations import PreparedActivation
 from piper_kernels._residual import apply_optional_residual
-from piper_kernels.attention._piper import piper_attention
-from piper_kernels.attention._sparse_piper import (
+from piper_kernels.attention._piper import (
     SparsePiperConfig,
+    piper_attention,
     sparse_piper_attention,
     sparse_piper_coarse_residual,
 )
-from piper_kernels.attention._sparse_piper.validation import slice_force_blocks_for_heads
+from piper_kernels.attention._piper.validation import slice_force_blocks_for_heads
 from piper_kernels.attention._validation import apply_attention_gate, fold_attention_sink
 from piper_kernels.ops._linear.ops import linear, linear_projections
 from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor

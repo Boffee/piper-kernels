@@ -2,15 +2,10 @@
 
 import pytest
 import torch
-from _accelerators import mock_cuda_target, sm80_plus_available
-from torch._subclasses.fake_tensor import FakeTensorMode
+from _accelerators import sm80_plus_available
 
 import piper_kernels
-from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention import piper_attention
-from piper_kernels.attention._piper import dispatch as piper_dispatch
-from piper_kernels.attention._piper._nvidia import launch as piper_nvidia_launch
-from piper_kernels.attention._piper.contracts import PiperAttentionInputs
 from piper_kernels.attention._piper.reference import reference_piper_attention
 
 
@@ -21,11 +16,6 @@ def attention():
 
 def _public_inputs() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     query = torch.randn(1, 16, 2, 64, dtype=torch.float16)
-    return query, torch.randn_like(query), torch.randn_like(query)
-
-
-def _inputs(device: str = "cpu") -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    query = torch.randn(1, 2, 16, 64, device=device, dtype=torch.float16)
     return query, torch.randn_like(query), torch.randn_like(query)
 
 
@@ -123,54 +113,6 @@ def test_rejects_invalid_scale(attention, scale: float) -> None:
 
     with pytest.raises(ValueError, match="finite and positive"):
         attention(query, key, value, scale=scale)
-
-
-def test_native_prepare_attention_uses_query_device_before_preprocessing(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    events: list[str] = []
-    guarded_devices: list[torch.device] = []
-
-    class PreprocessingReachedError(RuntimeError):
-        pass
-
-    class DeviceGuard:
-        def __init__(self, device: torch.device) -> None:
-            guarded_devices.append(device)
-
-        def __enter__(self) -> None:
-            events.append("device-enter")
-
-        def __exit__(self, *_args: object) -> None:
-            events.append("device-exit")
-
-    def stop_at_preprocessing(*_args: object, **_kwargs: object) -> None:
-        events.append("preprocessing")
-        raise PreprocessingReachedError
-
-    mock_cuda_target(monkeypatch, (8, 0))
-    monkeypatch.setattr(torch.cuda, "device", DeviceGuard)
-    monkeypatch.setattr(
-        "piper_kernels.attention._piper._launch.prepare_chunk_centered_key",
-        stop_at_preprocessing,
-    )
-    with FakeTensorMode():
-        query, key, value = _inputs("cuda:0")
-    plan = piper_dispatch.plan_attention(
-        AcceleratorTarget.from_device(query.device),
-        PiperAttentionInputs(head_dim=64, window_mode="causal"),
-    )
-
-    with pytest.raises(PreprocessingReachedError):
-        piper_nvidia_launch.prepare_context(
-            key,
-            value,
-            is_causal=True,
-            plan=plan,
-        )
-
-    assert guarded_devices == [query.device]
-    assert events == ["device-enter", "preprocessing", "device-exit"]
 
 
 @pytest.mark.gpu

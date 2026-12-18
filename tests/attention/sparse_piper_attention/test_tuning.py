@@ -7,12 +7,12 @@ from dataclasses import replace
 import pytest
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.attention._sparse_piper import contracts
-from piper_kernels.attention._sparse_piper._amd import backend as amd_backend
-from piper_kernels.attention._sparse_piper._amd import tuning as amd_tuning
-from piper_kernels.attention._sparse_piper._nvidia import backend as nv_backend
-from piper_kernels.attention._sparse_piper._nvidia import tuning as nv_tuning
-from piper_kernels.attention._sparse_piper._nvidia.tuning import (
+from piper_kernels.attention._piper import contracts
+from piper_kernels.attention._piper._amd import backend as amd_backend
+from piper_kernels.attention._piper._amd import tuning as amd_tuning
+from piper_kernels.attention._piper._nvidia import backend as nv_backend
+from piper_kernels.attention._piper._nvidia import tuning as nv_tuning
+from piper_kernels.attention._piper._nvidia.tuning import (
     MinmaxScoreConfig,
     MinmaxScoreRule,
     MinmaxScoreTuning,
@@ -71,7 +71,7 @@ def test_nvidia_sm12x_production_plans_match_reference_policy(arch: str) -> None
 
     assert nv_backend.BACKEND.plan_attention(
         target, contracts.AttentionInputs(64)
-    ) == contracts.AttentionPlan(block_m=64, num_warps=4, max_registers=None, paired_k128=False)
+    ) == contracts.AttentionPlan(block_m=64, num_warps=4, max_registers=None, paired_k128=True)
     assert nv_backend.BACKEND.plan_attention(
         target, contracts.AttentionInputs(128)
     ) == contracts.AttentionPlan(block_m=64, num_warps=4, max_registers=248, paired_k128=True)
@@ -86,7 +86,7 @@ def test_amd_rdna4_production_plans_match_reference_policy(arch: str) -> None:
     if arch == "gfx1201":
         assert amd_backend.BACKEND.plan_minmax_score(
             target, contracts.MinmaxScoreInputs(16)
-        ) == contracts.MinmaxScorePlan(32, 32, 32, lds_only_fences=True)
+        ) == contracts.MinmaxScorePlan(32, 32, 16, lds_only_fences=True)
         assert amd_backend.BACKEND.plan_minmax_score(
             target, contracts.MinmaxScoreInputs(64)
         ) == contracts.MinmaxScorePlan(32, 32, 16, lds_only_fences=True)

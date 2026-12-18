@@ -1,5 +1,7 @@
-"""Pure NVIDIA SM80+/SM12x Gluon kernel for dense Piper Attention."""
+"""Pure NVIDIA Gluon GPU kernels for Sparse Piper Attention."""
 
-from .attention import piper_attention_nvidia_kernel
+from __future__ import annotations
 
-__all__ = ["piper_attention_nvidia_kernel"]
+from .attention import sparse_piper_attention_nvidia_kernel
+
+__all__ = ["sparse_piper_attention_nvidia_kernel"]

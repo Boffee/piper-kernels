@@ -1,1 +1,1 @@
-"""NVIDIA SM8x/SM12x dense Piper Attention backend (import submodules directly)."""
+"""NVIDIA SM8x and SM12x Sparse Piper Attention backend."""

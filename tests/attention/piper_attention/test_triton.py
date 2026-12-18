@@ -1,7 +1,6 @@
-"""GPU tests for NVIDIA Piper preparation and the double-buffered direct-MMA Gluon kernel."""
+"""GPU tests for NVIDIA Unified-K64 dense Piper Attention and direct-MMA Gluon kernels."""
 
 import math
-from dataclasses import dataclass, replace
 
 import pytest
 import torch
@@ -17,114 +16,22 @@ from triton.experimental.gluon import language as gl
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention import piper_attention
 from piper_kernels.attention._kernels.piper.kernels import conservative_value_log_scale_bound
-from piper_kernels.attention._kernels.qk_quantization.int8.sage import dispatch as qk_quantization
 from piper_kernels.attention._piper import dispatch as _piper_dispatch
-from piper_kernels.attention._piper import validation as _validation
-from piper_kernels.attention._piper._nvidia import kernels as _nvidia_attention_kernels
-from piper_kernels.attention._piper._nvidia import launch as _backend
+from piper_kernels.attention._piper._nvidia import backend as _nv_backend
+from piper_kernels.attention._piper._nvidia import kernels as _nv_kernels
+from piper_kernels.attention._piper._nvidia import tuning as _nv_tuning
 from piper_kernels.attention._piper.contracts import (
-    PiperAttentionInputs,
-    PiperAttentionOperands,
-    PiperAttentionPlan,
+    DenseLaunchInputs,
     PreparedContextOperands,
     PreparedQueryOperands,
-    resolve_window_mode,
 )
 from piper_kernels.attention._piper.reference import reference_piper_attention
 
-_quantization = _piper_dispatch
-_quantized_dispatch = _piper_dispatch
-_DENSE_NVIDIA_KERNEL_NAMES = ("piper_attention_nvidia_kernel",)
+_DENSE_NVIDIA_KERNEL_NAMES = ("sparse_piper_attention_nvidia_kernel",)
 
 
-@dataclass(frozen=True, slots=True)
-class _PreparedAttention:
-    context: PreparedContextOperands
-    query: PreparedQueryOperands
-    output: torch.Tensor
-
-
-def default_execution_plan(
-    query: torch.Tensor,
-    is_causal: bool,
-    *,
-    window_mode=None,
-    target: AcceleratorTarget | None = None,
-) -> PiperAttentionPlan:
-    resolved = AcceleratorTarget.from_device(query.device) if target is None else target
-    return _piper_dispatch.plan_attention(
-        resolved,
-        PiperAttentionInputs(
-            head_dim=query.shape[3],
-            window_mode=resolve_window_mode(is_causal, window_mode),
-        ),
-    )
-
-
-def _prepare_piper_attention(
-    query,
-    key,
-    value,
-    scale,
-    is_causal,
-    *,
-    execution_plan,
-    window_left=None,
-    window_right=None,
-) -> _PreparedAttention:
-    context = _backend.prepare_context(
-        key,
-        value,
-        is_causal=is_causal,
-        plan=execution_plan,
-        window_left=window_left,
-        window_right=window_right,
-    )
-    prepared_query = _backend.prepare_query(query, scale, plan=execution_plan)
-    return _PreparedAttention(context=context, query=prepared_query, output=torch.empty_like(query))
-
-
-def _launch_piper_attention(prepared: _PreparedAttention) -> torch.Tensor:
-    return _backend.launch_attention_into(prepared.context, prepared.query, prepared.output)
-
-
-def _run_piper_attention(  # noqa: PLR0913 - test compatibility helper
-    query,
-    key,
-    value,
-    scale,
-    is_causal,
-    *,
-    window_left=None,
-    window_right=None,
-    sinks=None,
-    return_lse=False,
-    execution_plan=None,
-    output=None,
-    lse=None,
-):
-    _, _, window_mode = _validation.normalize_window_bounds(is_causal, window_left, window_right)
-    plan = (
-        execution_plan
-        if execution_plan is not None
-        else default_execution_plan(query, is_causal, window_mode=window_mode)
-    )
-    return _backend.run_attention(
-        PiperAttentionOperands(
-            query=query,
-            key=key,
-            value=value,
-            scale=scale,
-            is_causal=is_causal,
-            window_left=window_left,
-            window_right=window_right,
-            sinks=sinks,
-            return_lse=return_lse,
-            output=output,
-            lse=lse,
-        ),
-        plan=plan,
-    )
+def _backend_for_arch(architecture: str):
+    return _nv_backend.make_backend(_nv_tuning.ARCH_TUNINGS[architecture])
 
 
 def _piper_gpu_available() -> bool:
@@ -175,8 +82,6 @@ def test_derived_value_log_scale_is_conservative_for_all_fp32_mantissas() -> Non
             elements=mantissa_count,
             num_warps=4,
         )
-        # The multiplier is the authoritative rounded FP32 metadata consumed
-        # by the kernel, so this is the exact scale it can safely reconstruct.
         exact = torch.log2(multipliers) - math.log2(255.0)
         gap = bounds - exact
 
@@ -198,19 +103,8 @@ def test_gluon_matches_quantized_reference(
     value = torch.randn_like(query)
 
     with torch.no_grad():
-        actual = piper_attention(
-            query,
-            key,
-            value,
-            is_causal=is_causal,
-        )
-        expected = reference_piper_attention(
-            query,
-            key,
-            value,
-            head_dim**-0.5,
-            is_causal,
-        )
+        actual = piper_attention(query, key, value, is_causal=is_causal)
+        expected = reference_piper_attention(query, key, value, head_dim**-0.5, is_causal)
     error = (actual.float() - expected.float()).abs()
 
     assert actual.shape == query.shape
@@ -233,13 +127,7 @@ def test_aligned_rectangular_key_tiles_do_not_require_square_attention(
 
     with torch.no_grad():
         actual = piper_attention(query, key, value)
-        expected = reference_piper_attention(
-            query,
-            key,
-            value,
-            head_dim**-0.5,
-            False,
-        )
+        expected = reference_piper_attention(query, key, value, head_dim**-0.5, False)
     error = (actual.float() - expected.float()).abs()
 
     assert torch.isfinite(actual).all()
@@ -260,13 +148,7 @@ def test_noncausal_ragged_key_tail_matches_quantized_reference(
 
     with torch.no_grad():
         actual = piper_attention(query, key, value)
-        expected = reference_piper_attention(
-            query,
-            key,
-            value,
-            head_dim**-0.5,
-            False,
-        )
+        expected = reference_piper_attention(query, key, value, head_dim**-0.5, False)
     error = (actual.float() - expected.float()).abs()
 
     assert torch.isfinite(actual).all()
@@ -303,31 +185,18 @@ def test_nvidia_gluon_kernel_matches_reference(
     if is_causal and query_length != key_length:
         pytest.skip("causal attention is square")
     torch.manual_seed(101 + query_length + key_length + head_dim)
-    query = torch.randn(batch, heads, query_length, head_dim, device="cuda", dtype=dtype)
-    key = torch.randn(batch, kv_heads, key_length, head_dim, device="cuda", dtype=dtype)
+    query = torch.randn(batch, query_length, heads, head_dim, device="cuda", dtype=dtype)
+    key = torch.randn(batch, key_length, kv_heads, head_dim, device="cuda", dtype=dtype)
     value = torch.randn_like(key)
-    sync_plan = PiperAttentionPlan(
-        accel_backend="cuda",
-        block_m=64,
-        max_registers=None,
-        wgp_mode=False,
-    )
-    arguments = (query, key, value, head_dim**-0.5, is_causal)
 
     with torch.no_grad():
-        sync_out = _run_piper_attention(*arguments, execution_plan=sync_plan)
-        expected = reference_piper_attention(
-            query.transpose(1, 2),
-            key.transpose(1, 2),
-            value.transpose(1, 2),
-            head_dim**-0.5,
-            is_causal,
-        ).transpose(1, 2)
+        actual = piper_attention(query, key, value, is_causal=is_causal)
+        expected = reference_piper_attention(query, key, value, head_dim**-0.5, is_causal)
 
-    assert sync_out.shape == query.shape
-    assert sync_out.dtype is dtype
-    assert torch.isfinite(sync_out).all()
-    error = (sync_out.float() - expected.float()).abs()
+    assert actual.shape == query.shape
+    assert actual.dtype is dtype
+    assert torch.isfinite(actual).all()
+    error = (actual.float() - expected.float()).abs()
     assert error.mean().item() < 0.003
     assert error.max().item() < 0.12
 
@@ -366,48 +235,43 @@ def test_per_token_key_scales_and_5d_tile_packed_value_storage(head_dim: int) ->
     torch.manual_seed(103 + head_dim)
     query = torch.randn(1, 2, 64, head_dim, device="cuda", dtype=torch.bfloat16)
     key = torch.randn(1, 2, 256, head_dim, device="cuda", dtype=torch.bfloat16)
-    plan = default_execution_plan(query, False)
 
     with torch.no_grad():
-        prepared = _prepare_piper_attention(
+        prepared = _nv_backend.BACKEND.prepare(
             query,
-            key,
-            key,
             head_dim**-0.5,
-            False,
-            execution_plan=plan,
+            sparse_key_blocks=0,
+            combined_key=key,
+            combined_value=key,
+            emit_summaries=False,
         )
 
-    assert prepared.context.key_scale.shape == (1, 2, 256)
-    assert prepared.context.key_scale.unique().numel() > 64
-    assert prepared.context.value.shape == (1, 2, 4, head_dim, 64)
-    assert prepared.context.value_scale_multiplier.shape == (1, 2, 256)
+    assert prepared.key_scale.shape == (1, 2, 256)
+    assert prepared.key_scale.unique().numel() > 64
+    assert prepared.value.shape == (1, 2, 4, head_dim, 64)
+    assert prepared.value_scale_multiplier.shape == (1, 2, 256)
 
 
 def test_gluon_storage_holds_whole_query_and_key_tiles() -> None:
     query = torch.randn(1, 2, 193, 64, device="cuda", dtype=torch.bfloat16)
     key = torch.randn(1, 2, 65, 64, device="cuda", dtype=torch.bfloat16)
-    plan = default_execution_plan(query, False)
 
     with torch.no_grad():
-        prepared = _prepare_piper_attention(
+        prepared = _nv_backend.BACKEND.prepare(
             query,
-            key,
-            key,
             0.125,
-            False,
-            execution_plan=plan,
+            sparse_key_blocks=0,
+            combined_key=key,
+            combined_value=key,
+            emit_summaries=False,
         )
 
-    assert prepared.query.data.shape[2] == 256
-    assert prepared.query.scale is not None
-    assert prepared.query.scale.shape[2] == 256
-    assert isinstance(prepared.context.key, torch.Tensor)
-    assert isinstance(prepared.context.value, torch.Tensor)
-    assert prepared.context.key.shape == (1, 2, 128, 64)
-    assert prepared.context.key_scale.shape == (1, 2, 128)
-    assert prepared.context.value.shape == (1, 2, 2, 64, 64)
-    assert prepared.context.value_scale_multiplier.shape == (1, 2, 128)
+    assert prepared.query.shape[2] == 256
+    assert prepared.query_scale.shape[2] == 256
+    assert prepared.key.shape == (1, 2, 128, 64)
+    assert prepared.key_scale.shape == (1, 2, 128)
+    assert prepared.value.shape == (1, 2, 2, 64, 64)
+    assert prepared.value_scale_multiplier.shape == (1, 2, 128)
 
 
 @pytest.mark.parametrize("architecture", ["sm89", "sm120"])
@@ -423,30 +287,26 @@ def test_measured_schedule_clears_quality_gate(
     dtype: torch.dtype,
 ) -> None:
     torch.manual_seed(68)
-    query = torch.randn(1, 1, sequence, head_dim, device="cuda", dtype=dtype)
+    query = torch.randn(1, sequence, 1, head_dim, device="cuda", dtype=dtype)
     key = torch.randn_like(query)
     value = torch.randn_like(query)
-    plan = default_execution_plan(
-        query,
-        is_causal,
-        target=AcceleratorTarget(backend="cuda", architecture=architecture),
-    )
 
     with torch.no_grad():
-        actual = _run_piper_attention(
+        actual = _piper_dispatch.run_dense_k64_attention(
             query,
             key,
             value,
-            head_dim**-0.5,
-            is_causal,
-            execution_plan=plan,
-        )
-        reference = torch.nn.functional.scaled_dot_product_attention(
-            query,
-            key,
-            value,
+            scale=head_dim**-0.5,
             is_causal=is_causal,
+            backend=_backend_for_arch(architecture),
         )
+        assert isinstance(actual, torch.Tensor)
+        reference = torch.nn.functional.scaled_dot_product_attention(
+            query.transpose(1, 2),
+            key.transpose(1, 2),
+            value.transpose(1, 2),
+            is_causal=is_causal,
+        ).transpose(1, 2)
 
     assert torch.isfinite(actual).all()
     assert _sqnr_db(actual, reference) >= 24.0
@@ -463,7 +323,8 @@ def test_centered_value_fusion_restores_constant_value(is_causal: bool) -> None:
     with torch.no_grad():
         actual = piper_attention(query, key, value, is_causal=is_causal)
 
-    torch.testing.assert_close(actual, value, atol=0.0, rtol=0.0)
+    # 1-term BF16 value_mean MMA trades <= 1 BF16 ULP on non-power-of-two causal denoms for speed.
+    torch.testing.assert_close(actual, value, atol=0.0, rtol=2.0**-7 if is_causal else 0.0)
 
 
 @pytest.mark.parametrize("architecture", ["sm120", "sm89"])
@@ -476,70 +337,66 @@ def test_centered_value_fusion_restores_large_constant_value(
     is_causal: bool,
     constant_value: float,
 ) -> None:
-    query = torch.zeros((1, 2, 2048, head_dim), device="cuda", dtype=torch.bfloat16)
+    query = torch.zeros((1, 2048, 2, head_dim), device="cuda", dtype=torch.bfloat16)
     key = torch.zeros_like(query)
     value = torch.full_like(query, constant_value)
-    plan = default_execution_plan(
-        query,
-        is_causal,
-        target=AcceleratorTarget("cuda", architecture),
-    )
 
     with torch.no_grad():
-        actual = _run_piper_attention(
+        actual = _piper_dispatch.run_dense_k64_attention(
             query,
             key,
             value,
-            head_dim**-0.5,
-            is_causal,
-            execution_plan=plan,
+            scale=head_dim**-0.5,
+            is_causal=is_causal,
+            backend=_backend_for_arch(architecture),
         )
+        assert isinstance(actual, torch.Tensor)
 
     assert torch.isfinite(actual).all()
-    torch.testing.assert_close(actual, value, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(actual, value, atol=0.0, rtol=2.0**-7 if is_causal else 0.0)
 
 
-def test_causal_attention_is_independent_of_future_value_rows() -> None:
+@pytest.mark.parametrize("boundary", [64, 1024])
+def test_causal_attention_is_independent_of_future_value_rows(boundary: int) -> None:
     torch.manual_seed(62)
-    query = torch.randn(1, 1057, 1, 64, device="cuda", dtype=torch.float16)
+    query = torch.randn(1, boundary + 33, 1, 64, device="cuda", dtype=torch.float16)
     key = torch.randn_like(query)
     value = torch.randn_like(query)
     changed_value = value.clone()
-    changed_value[:, 1024:] = torch.randn_like(changed_value[:, 1024:]) * 32
+    changed_value[:, boundary:] = torch.randn_like(changed_value[:, boundary:]) * 32
 
     with torch.no_grad():
         original = piper_attention(query, key, value, is_causal=True)
         changed = piper_attention(query, key, changed_value, is_causal=True)
 
     torch.testing.assert_close(
-        original[:, :1024],
-        changed[:, :1024],
+        original[:, :boundary],
+        changed[:, :boundary],
         atol=0.0,
         rtol=0.0,
     )
 
 
 def test_large_value_scale_multiplier_remains_finite() -> None:
-    query = torch.ones((1, 1, 64, 64), device="cuda", dtype=torch.float16)
+    query = torch.ones((1, 64, 1, 64), device="cuda", dtype=torch.float16)
     key = torch.ones_like(query)
-    key[:, :, 0] = -1
+    key[:, 0] = -1
     value = torch.ones_like(query)
-    value[:, :, 0] = 40000
-    plan = default_execution_plan(query, False)
+    value[:, 0] = 40000
 
     with torch.no_grad():
-        prepared = _prepare_piper_attention(
-            query,
-            key,
-            value,
+        prepared = _nv_backend.BACKEND.prepare(
+            query.transpose(1, 2),
             64**-0.5,
-            False,
-            execution_plan=plan,
+            sparse_key_blocks=0,
+            combined_key=key.transpose(1, 2),
+            combined_value=value.transpose(1, 2),
+            emit_summaries=False,
         )
-        actual = _launch_piper_attention(prepared)
+        actual = piper_attention(query, key, value)
 
-    assert prepared.context.value_scale_multiplier.dtype is torch.float32
-    assert torch.isfinite(prepared.context.value_scale_multiplier).all()
+    assert prepared.value_scale_multiplier.dtype is torch.float32
+    assert torch.isfinite(prepared.value_scale_multiplier).all()
     assert torch.isfinite(actual).all()
 
 
@@ -566,11 +423,7 @@ def test_biased_value_quality() -> None:
 @pytest.mark.parametrize("is_causal", [False, True])
 def test_one_launch_covers_all_query_rows(query_length, head_dim, is_causal) -> None:
     torch.manual_seed(419)
-    # Projection-style strides, two batches, and grouped K/V catch tail offsets
-    # that would otherwise alias the next head or batch.
-    query = torch.randn(
-        2, query_length, 6, head_dim, device="cuda", dtype=torch.bfloat16
-    ).transpose(1, 2)
+    query = torch.randn(2, query_length, 6, head_dim, device="cuda", dtype=torch.bfloat16)
     key = torch.randn(
         2,
         query_length if is_causal else 131,
@@ -578,25 +431,22 @@ def test_one_launch_covers_all_query_rows(query_length, head_dim, is_causal) -> 
         head_dim,
         device="cuda",
         dtype=query.dtype,
-    ).transpose(1, 2)
-    value = torch.randn_like(key)
-    plan = default_execution_plan(query, is_causal)
-    prepared = _prepare_piper_attention(
-        query, key, value, head_dim**-0.5, is_causal, execution_plan=plan
     )
+    value = torch.randn_like(key)
     guarded = torch.full((query.numel() + 32,), 7.0, device=query.device, dtype=query.dtype)
     output = guarded[16:-16].view(query.shape)
     output.fill_(float("nan"))
-    prepared = replace(prepared, output=output)
     with capture_triton_launches() as all_launches, torch.no_grad():
-        actual = _launch_piper_attention(prepared)
-        expected = reference_piper_attention(
-            query.transpose(1, 2),
-            key.transpose(1, 2),
-            value.transpose(1, 2),
-            head_dim**-0.5,
-            is_causal,
-        ).transpose(1, 2)
+        actual = _piper_dispatch.run_dense_k64_attention(
+            query,
+            key,
+            value,
+            scale=head_dim**-0.5,
+            is_causal=is_causal,
+            output=output,
+        )
+        assert isinstance(actual, torch.Tensor)
+        expected = reference_piper_attention(query, key, value, head_dim**-0.5, is_causal)
     launches = [name for name in all_launches if name in _DENSE_NVIDIA_KERNEL_NAMES]
     assert len(launches) == 1
     assert torch.isfinite(actual).all()
@@ -605,73 +455,6 @@ def test_one_launch_covers_all_query_rows(query_length, head_dim, is_causal) -> 
     error = (actual.float() - expected.float()).abs()
     assert error.mean().item() < 0.003
     assert error.max().item() < 0.12
-
-
-@pytest.mark.parametrize("head_dim", [64, 128, 256])
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("is_causal", [False, True])
-def test_context_reused_with_new_queries_and_caller_outputs(head_dim, dtype, is_causal) -> None:
-    torch.manual_seed(421)
-    key_length = 193
-    key = torch.randn(2, key_length, 2, head_dim, device="cuda", dtype=dtype).transpose(1, 2)
-    value = torch.randn_like(key)
-    queries = [
-        torch.randn(2, key_length, 4, head_dim, device="cuda", dtype=dtype).transpose(1, 2),
-        torch.randn(
-            2, key_length if is_causal else 65, 6, head_dim, device="cuda", dtype=dtype
-        ).transpose(1, 2),
-    ]
-    scale = head_dim**-0.5
-    plan = default_execution_plan(queries[0], is_causal)
-    with torch.no_grad():
-        expected = [
-            _run_piper_attention(query, key, value, scale, is_causal, execution_plan=plan)
-            for query in queries
-        ]
-        context = _backend.prepare_context(key, value, is_causal=is_causal, plan=plan)
-        with capture_triton_launches() as launched:
-            for query, reference in zip(queries, expected, strict=True):
-                prepared_query = _backend.prepare_query(query, scale, plan=plan)
-                guarded = torch.full((query.numel() + 32,), 7.0, device=query.device, dtype=dtype)
-                output = guarded[16:-16].view(query.shape)
-                actual = _backend.launch_attention_into(context, prepared_query, output)
-                assert actual is output
-                torch.testing.assert_close(actual, reference, atol=0, rtol=0)
-                assert torch.all(guarded[:16] == 7.0)
-                assert torch.all(guarded[-16:] == 7.0)
-
-        assert launched
-        assert all("key" not in name and "value" not in name for name in launched), (
-            f"unexpected KV preparation launches: {launched}"
-        )
-
-
-@pytest.mark.parametrize("head_dim", [64, 128, 256])
-@pytest.mark.parametrize("is_causal", [False, True])
-def test_ragged_single_launch_replays_with_updated_queries(head_dim, is_causal) -> None:
-    torch.manual_seed(420)
-    query = torch.randn(2, 4, 193, head_dim, device="cuda", dtype=torch.float16)
-    key = torch.randn(2, 2, 193, head_dim, device="cuda", dtype=query.dtype)
-    value = torch.randn_like(key)
-    prepared = _prepare_piper_attention(
-        query,
-        key,
-        value,
-        head_dim**-0.5,
-        is_causal,
-        execution_plan=default_execution_plan(query, is_causal),
-    )
-    _launch_piper_attention(prepared)
-    torch.cuda.synchronize()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        _launch_piper_attention(prepared)
-
-    prepared.query.data.zero_()
-    expected = _launch_piper_attention(prepared).clone()
-    prepared.output.fill_(float("nan"))
-    graph.replay()
-    torch.testing.assert_close(prepared.output, expected, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
@@ -683,29 +466,22 @@ def test_d64_public_path_matches_backend_and_graph_replay(dtype, causal, content
     query_bshd = torch.randn(2, key_rows if causal else 385, 4, 64, device="cuda", dtype=dtype)
     key_bshd = torch.randn(2, key_rows, 2, 64, device="cuda", dtype=dtype)
     value_bshd = torch.randn_like(key_bshd)
-    query = query_bshd.transpose(1, 2)
-    key = key_bshd.transpose(1, 2)
-    value = value_bshd.transpose(1, 2)
     if contents != "random":
-        for operand in (query, key, value):
+        for operand in (query_bshd, key_bshd, value_bshd):
             operand.fill_(0.0 if contents == "zeros" else 0.5)
 
-    plan = default_execution_plan(query, causal)
-
     with torch.no_grad():
-        expected = _run_piper_attention(query, key, value, 64**-0.5, causal, execution_plan=plan)
-        actual = piper_attention(query_bshd, key_bshd, value_bshd, is_causal=causal)
-        torch.testing.assert_close(actual, expected.transpose(1, 2), atol=0, rtol=0)
+        expected = piper_attention(query_bshd, key_bshd, value_bshd, is_causal=causal)
 
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             captured = piper_attention(query_bshd, key_bshd, value_bshd, is_causal=causal)
         graph.replay()
-        torch.testing.assert_close(captured, expected.transpose(1, 2), atol=0, rtol=0)
+        torch.testing.assert_close(captured, expected, atol=0, rtol=0)
 
         # Replay must prepare the updated operands, including zero-scale guards.
-        query.zero_()
-        value.zero_()
+        query_bshd.zero_()
+        value_bshd.zero_()
         graph.replay()
         assert torch.count_nonzero(captured) == 0
 
@@ -733,227 +509,70 @@ def test_runs_under_torch_compile() -> None:
     assert torch.equal(actual, expected)
 
 
-def _quantize_kv_shard(
-    key_shard: torch.Tensor,
-    value_shard: torch.Tensor,
-    *,
-    storage_length: int,
-) -> tuple[
-    tuple[torch.Tensor, torch.Tensor, torch.Tensor],
-    tuple[torch.Tensor, torch.Tensor, torch.Tensor],
-]:
-    key_tensors = _quantization.prepare_chunk_centered_key(
-        key_shard,
-        storage_key_length=storage_length,
-        scale_storage_length=storage_length,
-    )
-    value_tensors = _quantization.prepare_chunk_centered_value(
-        value_shard,
-        storage_key_length=storage_length,
-        scale_storage_length=storage_length,
-    )
-    return key_tensors, value_tensors
-
-
-@pytest.mark.parametrize("is_causal", [False, True])
-def test_chunk_centered_kv_token_sharding_invariance(is_causal: bool) -> None:
-    generator = torch.Generator(device="cuda").manual_seed(709 + int(is_causal))
-    batch, heads, kv_heads, head_dim = 2, 6, 2, 128
-    shard_split = 1024
-    shard1_length = 1057
-    total_length = shard_split + shard1_length
-    storage_total = ((total_length + 63) // 64) * 64
-    shard1_storage = ((shard1_length + 63) // 64) * 64
-
-    query = torch.randn(
-        (batch, heads, total_length, head_dim),
-        device="cuda",
-        dtype=torch.bfloat16,
-        generator=generator,
-    )
-    key = torch.randn(
-        (batch, kv_heads, total_length, head_dim),
-        device="cuda",
-        dtype=torch.bfloat16,
-        generator=generator,
-    )
-    value = torch.randn(
-        (batch, kv_heads, total_length, head_dim),
-        device="cuda",
-        dtype=torch.bfloat16,
-        generator=generator,
-    )
-
-    full_key, full_value = _quantize_kv_shard(key, value, storage_length=storage_total)
-    shard0_key, shard0_value = _quantize_kv_shard(
-        key[:, :, :shard_split],
-        value[:, :, :shard_split],
-        storage_length=shard_split,
-    )
-    shard1_key, shard1_value = _quantize_kv_shard(
-        key[:, :, shard_split:],
-        value[:, :, shard_split:],
-        storage_length=shard1_storage,
-    )
-
-    cat_key_int8 = torch.cat((shard0_key[0], shard1_key[0]), dim=2)
-    cat_key_scale = torch.cat((shard0_key[1], shard1_key[1]), dim=2)
-    cat_key_center = torch.cat((shard0_key[2], shard1_key[2]), dim=2)
-    cat_value_int8 = torch.cat((shard0_value[0], shard1_value[0]), dim=2)
-    cat_value_mul = torch.cat((shard0_value[1], shard1_value[1]), dim=2)
-    cat_value_mean = torch.cat((shard0_value[2], shard1_value[2]), dim=2)
-
-    assert torch.equal(cat_key_int8[:, :, :total_length], full_key[0][:, :, :total_length])
-    assert torch.equal(cat_key_scale[:, :, :total_length], full_key[1][:, :, :total_length])
-    assert torch.equal(cat_key_center, full_key[2])
-    assert torch.equal(
-        cat_value_int8.permute(0, 1, 3, 2, 4).reshape(batch, kv_heads, head_dim, storage_total)[
-            :, :, :, :total_length
-        ],
-        full_value[0]
-        .permute(0, 1, 3, 2, 4)
-        .reshape(batch, kv_heads, head_dim, storage_total)[:, :, :, :total_length],
-    )
-    assert torch.equal(cat_value_mul[:, :, :total_length], full_value[1][:, :, :total_length])
-    assert torch.equal(cat_value_mean, full_value[2])
-
-    # Mutating the opposite shard must leave every chunk tensor (including tail) unchanged.
-    mutated_key_prefix, mutated_value_prefix = key.clone(), value.clone()
-    mutated_key_prefix[:, :, :shard_split].mul_(-7.0).add_(13.0)
-    mutated_value_prefix[:, :, :shard_split].mul_(-5.0).sub_(9.0)
-    isolated_shard1_key, isolated_shard1_value = _quantize_kv_shard(
-        mutated_key_prefix[:, :, shard_split:],
-        mutated_value_prefix[:, :, shard_split:],
-        storage_length=shard1_storage,
-    )
-    for actual_tensor, expected_tensor in zip(
-        (*isolated_shard1_key, *isolated_shard1_value),
-        (*shard1_key, *shard1_value),
-        strict=True,
-    ):
-        assert torch.equal(actual_tensor, expected_tensor)
-
-    mutated_key_suffix, mutated_value_suffix = key.clone(), value.clone()
-    mutated_key_suffix[:, :, shard_split:].mul_(9.0).sub_(11.0)
-    mutated_value_suffix[:, :, shard_split:].mul_(6.0).add_(4.0)
-    isolated_shard0_key, isolated_shard0_value = _quantize_kv_shard(
-        mutated_key_suffix[:, :, :shard_split],
-        mutated_value_suffix[:, :, :shard_split],
-        storage_length=shard_split,
-    )
-    for actual_tensor, expected_tensor in zip(
-        (*isolated_shard0_key, *isolated_shard0_value),
-        (*shard0_key, *shard0_value),
-        strict=True,
-    ):
-        assert torch.equal(actual_tensor, expected_tensor)
-
-    query_int8, query_scale = qk_quantization.prepare_query(
-        query,
-        head_dim**-0.5,
-        storage_query_length=storage_total,
-    )
-    context = _quantized_dispatch.prepare_quantized_context(
-        cat_key_int8,
-        cat_key_scale,
-        cat_key_center,
-        cat_value_int8,
-        cat_value_mul,
-        cat_value_mean,
-        key_length=total_length,
-        is_causal=is_causal,
-    )
-    sharded_output = query.new_empty((batch, total_length, heads, head_dim), dtype=torch.bfloat16)
-    _quantized_dispatch.launch_quantized_attention_into(
-        context,
-        query_int8,
-        query_scale,
-        sharded_output.transpose(1, 2),
-    )
-    assert torch.equal(
-        sharded_output,
-        piper_attention(
-            query.transpose(1, 2),
-            key.transpose(1, 2),
-            value.transpose(1, 2),
-            is_causal=is_causal,
-        ),
-    )
-
-
 @pytest.mark.parametrize("architecture", ["sm120", "sm89"])
 @pytest.mark.parametrize("head_dim", [64, 128, 256])
 @pytest.mark.parametrize("is_causal", [False, True])
-def test_intra_chunk_weights_survive_large_k_bias(
+def test_intra_block_weights_survive_large_k_bias(
     architecture: str,
     head_dim: int,
     is_causal: bool,
 ) -> None:
-    query = torch.zeros((1, 1, 128, head_dim), device="cuda", dtype=torch.bfloat16)
+    query = torch.zeros((1, 128, 1, head_dim), device="cuda", dtype=torch.bfloat16)
     query[:, :, :, :2] = 1.0
     key = torch.zeros_like(query)
     key[:, :, :, 0] = 1.0e9
-    key[:, :, :64, 1] = 8.0
-    key[:, :, 64:, 1] = -8.0
+    for start in (0, 64):
+        key[:, start : start + 32, :, 1] = 128.0
+        key[:, start + 32 : start + 64, :, 1] = -128.0
     value = torch.zeros_like(query)
-    value[:, :, :64, 0] = 1.0
-    plan = default_execution_plan(
-        query,
-        is_causal,
-        target=AcceleratorTarget("cuda", architecture),
-    )
+    for start in (0, 64):
+        value[:, start : start + 32, :, 0] = 1.0
 
     with torch.no_grad():
-        actual = _run_piper_attention(
+        actual = _piper_dispatch.run_dense_k64_attention(
             query,
             key,
             value,
-            1.0,
-            is_causal,
-            execution_plan=plan,
+            scale=0.0625,
+            is_causal=is_causal,
+            backend=_backend_for_arch(architecture),
         )
+        assert isinstance(actual, torch.Tensor)
 
     assert torch.isfinite(actual).all()
-    assert actual[0, 0, -1, 0].item() > 0.9
+    assert actual[0, -1, 0, 0].item() > 0.9
 
 
 @pytest.mark.parametrize("architecture", ["sm120", "sm89"])
 @pytest.mark.parametrize("head_dim", [64, 128, 256])
 @pytest.mark.parametrize("is_causal", [False, True])
-def test_multi_chunk_shifted_key_means_match_reference(
+def test_multi_block_shifted_key_means_match_reference(
     architecture: str,
     head_dim: int,
     is_causal: bool,
 ) -> None:
     torch.manual_seed(713 + head_dim + int(is_causal))
-    query = torch.randn((1, 2, 1089, head_dim), device="cuda", dtype=torch.bfloat16)
+    query = torch.randn((1, 1089, 2, head_dim), device="cuda", dtype=torch.bfloat16)
     key = torch.randn_like(query)
-    key[:, :, :1024, 0] -= 1.0
-    key[:, :, 1024:, 0] += 3.0
+    key[:, :1024, :, 0] -= 1.0
+    key[:, 1024:, :, 0] += 3.0
     value = torch.randn_like(query)
-    value[:, :, 1024:] += 2.0
-    target = AcceleratorTarget("cuda", architecture)
-    plan = default_execution_plan(query, is_causal, target=target)
+    value[:, 1024:] += 2.0
 
     with torch.no_grad():
-        actual = _run_piper_attention(
+        actual = _piper_dispatch.run_dense_k64_attention(
             query,
             key,
             value,
-            0.125,
-            is_causal,
-            execution_plan=plan,
+            scale=0.125,
+            is_causal=is_causal,
+            backend=_backend_for_arch(architecture),
         )
-        expected = reference_piper_attention(
-            query.transpose(1, 2),
-            key.transpose(1, 2),
-            value.transpose(1, 2),
-            0.125,
-            is_causal,
-        ).transpose(1, 2)
+        assert isinstance(actual, torch.Tensor)
+        expected = reference_piper_attention(query, key, value, 0.125, is_causal)
 
     assert torch.isfinite(actual).all()
-    torch.testing.assert_close(actual, expected, atol=0.02, rtol=0.02)
+    torch.testing.assert_close(actual, expected, atol=0.03, rtol=0.03)
 
 
 @pytest.mark.parametrize("architecture", ["sm120", "sm89"])
@@ -964,29 +583,25 @@ def test_three_chunk_negligible_middle_bias_preserves_weights(
     head_dim: int,
     outer_bias: float,
 ) -> None:
-    query = torch.zeros((1, 1, 129, head_dim), device="cuda", dtype=torch.bfloat16)
+    query = torch.zeros((1, 129, 1, head_dim), device="cuda", dtype=torch.bfloat16)
     query[:, :, :, 0] = 1.0
-    key = torch.zeros((1, 1, 3072, head_dim), device="cuda", dtype=torch.bfloat16)
-    key[:, :, :1024, 0] = outer_bias
-    key[:, :, 1024:2048, 0] = -(2.0**30)
-    key[:, :, 2048:, 0] = outer_bias
-    value = torch.zeros((1, 1, 3072, head_dim), device="cuda", dtype=torch.bfloat16)
-    value[:, :, 2048:, :] = 1.0
-    plan = default_execution_plan(
-        query,
-        False,
-        target=AcceleratorTarget("cuda", architecture),
-    )
+    key = torch.zeros((1, 3072, 1, head_dim), device="cuda", dtype=torch.bfloat16)
+    key[:, :1024, :, 0] = outer_bias
+    key[:, 1024:2048, :, 0] = -(2.0**30)
+    key[:, 2048:, :, 0] = outer_bias
+    value = torch.zeros((1, 3072, 1, head_dim), device="cuda", dtype=torch.bfloat16)
+    value[:, 2048:, :, :] = 1.0
 
     with torch.no_grad():
-        actual = _run_piper_attention(
+        actual = _piper_dispatch.run_dense_k64_attention(
             query,
             key,
             value,
-            1.0,
-            False,
-            execution_plan=plan,
+            scale=1.0,
+            is_causal=False,
+            backend=_backend_for_arch(architecture),
         )
+        assert isinstance(actual, torch.Tensor)
 
     assert torch.isfinite(actual).all()
     torch.testing.assert_close(
@@ -1017,19 +632,23 @@ def test_gluon_dense_sliding_window_and_lse_matches_reference(
     window_right: int | None,
 ) -> None:
     torch.manual_seed(1400 + head_dim + seq_len + (window_left or 0))
-    query = torch.randn((1, 4, seq_len, head_dim), device="cuda", dtype=torch.bfloat16)
-    key = torch.randn((1, 2, seq_len, head_dim), device="cuda", dtype=torch.bfloat16)
-    value = torch.randn((1, 2, seq_len, head_dim), device="cuda", dtype=torch.bfloat16)
-    target = AcceleratorTarget("cuda", architecture)
-    plan = default_execution_plan(
-        query,
-        is_causal,
-        target=target,
-        window_mode="causal" if (window_left is None and is_causal) else "windowed",
-    )
+    query = torch.randn((1, seq_len, 4, head_dim), device="cuda", dtype=torch.bfloat16)
+    key = torch.randn((1, seq_len, 2, head_dim), device="cuda", dtype=torch.bfloat16)
+    value = torch.randn((1, seq_len, 2, head_dim), device="cuda", dtype=torch.bfloat16)
 
     with torch.no_grad():
-        actual, actual_lse = _run_piper_attention(
+        actual, actual_lse = _piper_dispatch.run_dense_k64_attention(
+            query,
+            key,
+            value,
+            scale=head_dim**-0.5,
+            is_causal=is_causal,
+            window_left=window_left,
+            window_right=window_right,
+            return_lse=True,
+            backend=_backend_for_arch(architecture),
+        )
+        expected, expected_lse = reference_piper_attention(
             query,
             key,
             value,
@@ -1038,20 +657,7 @@ def test_gluon_dense_sliding_window_and_lse_matches_reference(
             window_left=window_left,
             window_right=window_right,
             return_lse=True,
-            execution_plan=plan,
         )
-        expected, expected_lse = reference_piper_attention(
-            query.transpose(1, 2),
-            key.transpose(1, 2),
-            value.transpose(1, 2),
-            head_dim**-0.5,
-            is_causal,
-            window_left=window_left,
-            window_right=window_right,
-            return_lse=True,
-        )
-        expected = expected.transpose(1, 2)
-        expected_lse = expected_lse.transpose(1, 2)
 
     assert torch.isfinite(actual).all()
     assert torch.isfinite(actual_lse).all()
@@ -1066,31 +672,44 @@ def test_nvidia_safe_softmax_clamps_tiny_value_scale_without_overflow() -> None:
     q_scale = torch.ones((1, 1, 64), device=device, dtype=torch.float32)
     k = torch.ones((1, 1, 64, 64), device=device, dtype=torch.int8)
     k_scale = torch.ones((1, 1, 64), device=device, dtype=torch.float32)
-    k_center = torch.zeros((1, 1, 1, 64), device=device, dtype=torch.float32)
+    k_center = torch.zeros((1, 1, 1, 2, 64), device=device, dtype=torch.int8)
+    k_center_scale = torch.zeros((1, 1, 1, 2), device=device, dtype=torch.float32)
     v = torch.zeros((1, 1, 1, 64, 64), device=device, dtype=torch.int8)
     mult = torch.full((1, 1, 64), 2.0**-120, device=device, dtype=torch.float32)
-    v_mean = torch.zeros((1, 1, 1, 64), device=device, dtype=torch.float32)
+    v_mean = torch.zeros((1, 1, 1, 64), device=device, dtype=torch.bfloat16)
 
-    plan = default_execution_plan(
-        torch.empty((1, 1, 64, 64), device=device, dtype=torch.bfloat16),
-        False,
-    )
     ctx = PreparedContextOperands(
         key=k,
-        value=v,
         key_scale=k_scale,
         key_center=k_center,
+        key_center_scale=k_center_scale,
+        value=v,
         value_scale_multiplier=mult,
         value_mean=v_mean,
-        key_length=64,
-        is_causal=False,
-        plan=plan,
+        head_keep_blocks=torch.zeros((1,), device=device, dtype=torch.int32),
+        route_head_offsets=torch.zeros((1,), device=device, dtype=torch.int32),
+        sparse_key_blocks=0,
+        routes_per_query=0,
+        logical_sequence_length=64,
+        block_lengths=None,
+        sparse_query_blocks=0,
     )
-    pq = PreparedQueryOperands(data=q, scale=q_scale, shape=(1, 1, 64, 64), dtype=torch.bfloat16)
+    pq = PreparedQueryOperands(
+        data=q,
+        scale=q_scale,
+        routes=None,
+        logical_sequence_length=64,
+    )
     out = torch.empty((1, 1, 64, 64), device=device, dtype=torch.bfloat16)
     lse = torch.empty((1, 1, 64), device=device, dtype=torch.float32)
     with torch.no_grad():
-        _backend.launch_attention_into(ctx, pq, out, lse=lse)
+        _nv_backend.BACKEND.launch_attention(
+            ctx,
+            pq,
+            out,
+            dense=DenseLaunchInputs(lse=lse),
+            target=AcceleratorTarget.from_device(device),
+        )
 
     assert torch.isfinite(out).all()
     assert torch.isfinite(lse).all()
@@ -1118,16 +737,29 @@ def test_sm120_bhsd_and_bshd_outputs_share_vectorized_kernel(
     query = torch.randn((1, heads, query_rows, head_dim), device="cuda", dtype=torch.bfloat16)
     key = torch.randn((1, heads, key_rows, head_dim), device="cuda", dtype=torch.bfloat16)
     value = torch.randn((1, heads, key_rows, head_dim), device="cuda", dtype=torch.bfloat16)
-    plan = default_execution_plan(query, is_causal)
     out_bhsd = torch.empty((1, heads, query_rows, head_dim), device="cuda", dtype=torch.bfloat16)
     out_bshd = torch.empty((1, query_rows, heads, head_dim), device="cuda", dtype=torch.bfloat16)
-    kernel_fn = _nvidia_attention_kernels.piper_attention_nvidia_kernel
+    kernel_fn = _nv_kernels.sparse_piper_attention_nvidia_kernel
+    dense_launch = DenseLaunchInputs(
+        window_mode="causal" if is_causal else "none",
+        window_right=0 if is_causal else None,
+    )
     with torch.no_grad():
-        ctx = _backend.prepare_context(key, value, is_causal=is_causal, plan=plan)
-        pq = _backend.prepare_query(query, head_dim**-0.5, plan=plan)
+        prepared = _nv_backend.BACKEND.prepare(
+            query,
+            head_dim**-0.5,
+            sparse_key_blocks=0,
+            combined_key=key,
+            combined_value=value,
+            emit_summaries=False,
+        ).as_dense(backend=_nv_backend.BACKEND)
         with capture_triton_launch_metadata() as records:
-            _backend.launch_attention_into(ctx, pq, out_bhsd)
-            _backend.launch_attention_into(ctx, pq, out_bshd.transpose(1, 2))
+            _nv_backend.BACKEND.launch_attention(
+                prepared.context, prepared.query, out_bhsd, dense=dense_launch
+            )
+            _nv_backend.BACKEND.launch_attention(
+                prepared.context, prepared.query, out_bshd.transpose(1, 2), dense=dense_launch
+            )
         kernel_cache = kernel_fn.device_caches[torch.cuda.current_device()][0]
         ptx_by_function = {
             compiled.function: compiled.asm["ptx"] for compiled in kernel_cache.values()

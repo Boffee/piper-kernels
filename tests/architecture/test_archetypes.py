@@ -24,7 +24,6 @@ FOUR_ROLE_FEATURES: frozenset[str] = frozenset(
         "attention/_projected/convrot/int8_sparse_piper",
         "attention/_qkv_prepare",
         "attention/_sparse_indexer",
-        "attention/_sparse_piper",
         "attention/_trellis_kv",
         "cache/_slot_cache",
         "ops/_conv3d/convrot/int8",
@@ -53,10 +52,8 @@ _FOUR_ROLE_COMMON_PRIVATE_FILES: frozenset[str] = frozenset(
     {"_compile.py", "_launch.py", "_planning.py", "_tuning.py"}
 )
 FOUR_ROLE_EXTRA_PRIVATE_FILES: dict[str, frozenset[str]] = {
+    "attention/_piper": frozenset({"_budget.py", "_coarse.py", "_prepared.py", "_routing.py"}),
     "attention/_sparse_indexer": frozenset({"_cache.py"}),
-    "attention/_sparse_piper": frozenset(
-        {"_budget.py", "_coarse.py", "_prepared.py", "_routing.py"}
-    ),
     "attention/_trellis_kv": frozenset({"_overlap.py", "_pool.py"}),
     "ops/_hyper_connections": frozenset({"_hc_int8_dispatch.py"}),
 }
@@ -107,7 +104,6 @@ PACKAGE_ARCHETYPES: dict[str, tuple[str, frozenset[str]]] = {
                 "_projected",
                 "_qkv_prepare",
                 "_sparse_indexer",
-                "_sparse_piper",
                 "_trellis_kv",
             }
         ),

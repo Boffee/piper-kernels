@@ -8,11 +8,11 @@ import pytest
 import torch
 
 from piper_kernels.attention import merge_attention_lse, piper_attention
-from piper_kernels.attention._sparse_piper.contracts import (
+from piper_kernels.attention._piper.contracts import (
     DenseLaunchInputs,
     PreparedQueryOperands,
 )
-from piper_kernels.attention._sparse_piper.dispatch import (
+from piper_kernels.attention._piper.dispatch import (
     launch_quantized_sparse_piper_attention,
     run_dense_k64_attention,
     select_attention_backend,
@@ -483,3 +483,23 @@ def test_dense_k64_validation_errors(require_native_routing):
     assert got_lse is arena_lse
     assert torch.allclose(got_out, ref_out.float(), atol=2e-2, rtol=2e-2)
     assert torch.equal(got_lse, ref_lse)
+
+
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
+def test_dense_k64_windowed_masked_nan_key_block_does_not_poison_output(
+    require_native_routing,
+    head_dim: int,
+) -> None:
+    """Masked-out key tiles containing NaN must not poison paired_k128 safe_softmax."""
+    device = torch.device("cuda")
+    query = torch.ones((1, 256, 2, head_dim), device=device, dtype=torch.bfloat16)
+    key = torch.ones_like(query)
+    value = torch.ones_like(query)
+    key[:, 128:192] = float("nan")
+
+    with torch.no_grad():
+        actual = piper_attention(query, key, value, window_left=0, window_right=100)
+
+    # Rows 0..27 only see keys 0..127; tile 2 (128..191) is masked out despite CTA 0 visiting it.
+    assert torch.isfinite(actual[:, :28]).all()
+    torch.testing.assert_close(actual[:, :28], value[:, :28], atol=0.0, rtol=2.0**-7)
