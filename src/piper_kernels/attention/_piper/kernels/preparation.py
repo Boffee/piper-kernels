@@ -9,12 +9,10 @@ import triton
 import triton.language as tl
 
 from piper_kernels._triton.primitives import round_to_int8
+from piper_kernels.attention._kernels.piper import kernels as piper_tile_ops
 from piper_kernels.attention._kernels.piper.kernels import piper_int8_scale
 from piper_kernels.attention._kernels.qk_quantization.int8.sage import (
     kernels as qk_quantization,
-)
-from piper_kernels.attention._kernels.sparse_piper import (
-    kernels as sparse_piper_kernels,
 )
 
 _LOG2_E = tl.constexpr(1.4426950408889634)
@@ -310,7 +308,7 @@ def sparse_piper_quantize_query_with_summary_kernel(
         head_dim,
         block_m,
     )
-    summary, _auxiliary = sparse_piper_kernels.summarize_block_tiles(
+    summary, _auxiliary = piper_tile_ops.summarize_block_tiles(
         tl.reshape(values, (1, 1, block_m, head_dim)),
         tl.reshape(valid_rows, (1, block_m)),
         tl.constexpr(False),

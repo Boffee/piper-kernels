@@ -8,7 +8,7 @@ from __future__ import annotations
 import triton
 import triton.language as tl
 
-from piper_kernels.attention._kernels.sparse_piper import kernels as sparse_piper_kernels
+from piper_kernels.attention._kernels.piper import kernels as piper_tile_ops
 
 
 @triton.jit(
@@ -66,7 +66,7 @@ def sparse_piper_block_summary_kernel(
         valid_rows = row_offsets < block_rows
     values = tl.load(input_ptr + input_offsets, mask=valid_rows, other=0.0).to(tl.float32)
 
-    primary, auxiliary = sparse_piper_kernels.summarize_block_tiles(
+    primary, auxiliary = piper_tile_ops.summarize_block_tiles(
         tl.reshape(values, (1, 1, block_rows, head_dim)),
         tl.reshape(valid_rows, (1, block_rows)),
         mean_pool_summary,

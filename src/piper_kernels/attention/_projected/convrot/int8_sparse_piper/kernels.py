@@ -6,7 +6,7 @@
 import triton
 import triton.language as tl
 
-from piper_kernels.attention._kernels.sparse_piper import kernels as sparse_piper_kernels
+from piper_kernels.attention._kernels.piper import storage as piper_tile_ops
 
 from .._tiles import (
     project_rmsnorm_rope_tile,
@@ -117,7 +117,7 @@ def int8_sparse_piper_project_query_kernel(
         bias_ptr=bias_ptr,
     )
 
-    sparse_piper_kernels.store_query_tile(
+    piper_tile_ops.store_query_tile(
         rope,
         query_ptr,
         query_scale_ptr,
@@ -220,7 +220,7 @@ def int8_sparse_piper_project_key_kernel(
         round_rsqrt_to_nearest,
         bias_ptr=bias_ptr,
     )
-    sparse_piper_kernels.store_key_tile(
+    piper_tile_ops.store_key_tile(
         rope,
         key_ptr,
         key_scale_ptr,
@@ -302,7 +302,7 @@ def int8_sparse_piper_project_value_kernel(
         bias_ptr=bias_ptr,
     )
     projection = tl.reshape(projection, (block_m, heads_per_program, head_dim))
-    sparse_piper_kernels.store_value_tile(
+    piper_tile_ops.store_value_tile(
         projection,
         value_ptr,
         value_scale_ptr,

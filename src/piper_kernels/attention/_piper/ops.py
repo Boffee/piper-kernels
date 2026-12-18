@@ -54,34 +54,23 @@ def _triton_piper_attention(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Run Unified-K64 dense/causal/windowed Piper Attention."""
     eff_left, eff_right = decode_op_window(window_left, window_right)
-    if not dispatch.supports_target(AcceleratorTarget.from_device(query.device)):
-        raise ValueError(
-            f"Piper Attention requires a supported CUDA or ROCm GPU, got {query.device}"
-        )
-    output = torch.empty(query.shape, dtype=query.dtype, device=query.device)
-    lse = (
-        torch.empty(query.shape[:3], device=query.device, dtype=torch.float32)
-        if return_lse
-        else None
+    result = dispatch.run_dense_k64_attention(
+        query,
+        key,
+        value,
+        scale=scale,
+        is_causal=is_causal,
+        window_left=eff_left,
+        window_right=eff_right,
+        sinks=sinks,
+        return_lse=return_lse,
+        validate=False,
     )
-    if query.shape[0] > 0:
-        dispatch.run_dense_k64_attention(
-            query,
-            key,
-            value,
-            scale=scale,
-            is_causal=is_causal,
-            window_left=eff_left,
-            window_right=eff_right,
-            sinks=sinks,
-            return_lse=return_lse,
-            output=output,
-            lse=lse,
-        )
     if return_lse:
-        assert lse is not None
-        return output, lse
-    return output, query.new_empty((0,), dtype=torch.float32)
+        assert isinstance(result, tuple)
+        return result
+    assert isinstance(result, torch.Tensor)
+    return result, query.new_empty((0,), dtype=torch.float32)
 
 
 @_triton_piper_attention.register_fake

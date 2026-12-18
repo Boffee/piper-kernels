@@ -290,19 +290,28 @@ def run_sparse_piper_attention(  # noqa: PLR0913
 
 @dataclass(frozen=True, slots=True)
 class PreparedQuantizedSparsePiperContext:
-    """Global sparse-attention state used by independently produced Q chunks."""
+    """Global K64-attention state used by independently produced Q chunks (dense or sparse)."""
 
-    route_layout: _ResolvedRouteLayout | None
-    key_summary: torch.Tensor
-    key_aux: torch.Tensor
-    routing_mode: int
     kernel_context: PreparedContextOperands
     backend: SparsePiperBackend
+    route_layout: _ResolvedRouteLayout | None = None
+    key_summary: torch.Tensor | None = None
+    key_aux: torch.Tensor | None = None
+    routing_mode: int | None = None
     pooled_value: torch.Tensor | None = None
     coarse_scale: float | None = None
     force_block_mask: torch.Tensor | None = None
     per_query_route_indices: torch.Tensor | None = None
     per_query_route_counts: torch.Tensor | None = None
+
+    @property
+    def is_dense(self) -> bool:
+        """Return whether this context runs full-keep dense K64 attention without routing."""
+        return (
+            not self.kernel_context.per_query_routes
+            and self.kernel_context.routes_per_query == 0
+            and self.route_layout is None
+        )
 
 
 def prepare_quantized_sparse_piper_context(  # noqa: PLR0913, PLR0917
@@ -433,13 +442,33 @@ def prepare_quantized_sparse_piper_query(
     context: PreparedQuantizedSparsePiperContext,
     query: torch.Tensor,
     query_scale: torch.Tensor,
-    query_summary: torch.Tensor,
+    query_summary: torch.Tensor | None = None,
     *,
     global_block_offset: int,
+    logical_sequence_length: int | None = None,
 ) -> tuple[PreparedSparseOperands, torch.Tensor | None]:
-    """Route and prepare one compact Q chunk against global K/V state."""
+    """Bind (and route when sparse) one compact Q chunk against global K/V state."""
+    if context.is_dense:
+        return (
+            PreparedSparseOperands(
+                context=context.kernel_context,
+                query=_prepare_sparse_piper_query_from_quantized(
+                    query,
+                    query_scale,
+                    None,
+                    context.kernel_context,
+                    global_block_offset=global_block_offset,
+                    logical_sequence_length=logical_sequence_length,
+                ),
+                backend=context.backend,
+            ),
+            None,
+        )
     route_counts: torch.Tensor | None = None
     coarse_output: torch.Tensor | None = None
+    assert context.key_summary is not None
+    assert context.key_aux is not None
+    assert context.routing_mode is not None
     if context.kernel_context.per_query_routes:
         assert context.per_query_route_indices is not None
         assert context.per_query_route_counts is not None
@@ -447,6 +476,7 @@ def prepare_quantized_sparse_piper_query(
         route_indices = context.per_query_route_indices[:, :, chunk_slice]
         route_counts = context.per_query_route_counts[:, :, chunk_slice]
         if context.pooled_value is not None:
+            assert query_summary is not None
             assert context.coarse_scale is not None
             coarse_output = _coarse_blocks_from_summaries(
                 query_summary,
@@ -458,6 +488,7 @@ def prepare_quantized_sparse_piper_query(
             )
     else:
         assert context.route_layout is not None
+        assert query_summary is not None
         force_block_mask = context.force_block_mask
         if force_block_mask is not None:
             force_block_mask = force_block_mask[
@@ -505,14 +536,6 @@ def prepare_quantized_sparse_piper_query(
     )
 
 
-@dataclass(frozen=True, slots=True)
-class PreparedQuantizedDensePiperContext:
-    """Global dense K64-attention state used by independently produced Q chunks."""
-
-    kernel_context: PreparedContextOperands
-    backend: SparsePiperBackend
-
-
 def prepare_quantized_dense_piper_context(
     key: torch.Tensor,
     key_scale: torch.Tensor,
@@ -525,7 +548,7 @@ def prepare_quantized_dense_piper_context(
     logical_sequence_length: int,
     num_query_heads: int,
     backend: SparsePiperBackend | None = None,
-) -> PreparedQuantizedDensePiperContext:
+) -> PreparedQuantizedSparsePiperContext:
     """Prepare global K/V state for dense full-keep K64 attention over Q chunks."""
     resolved_backend = require_attention_backend(key) if backend is None else backend
     kernel_context = _prepare_sparse_piper_context_from_quantized(
@@ -544,32 +567,9 @@ def prepare_quantized_dense_piper_context(
         per_query_routes=False,
         num_query_heads=num_query_heads,
     )
-    return PreparedQuantizedDensePiperContext(
+    return PreparedQuantizedSparsePiperContext(
         kernel_context=kernel_context,
         backend=resolved_backend,
-    )
-
-
-def prepare_quantized_dense_piper_query(
-    context: PreparedQuantizedDensePiperContext,
-    query: torch.Tensor,
-    query_scale: torch.Tensor,
-    *,
-    global_block_offset: int,
-    logical_sequence_length: int,
-) -> PreparedSparseOperands:
-    """Bind one compact quantized Q chunk against dense K64 K/V state."""
-    return PreparedSparseOperands(
-        context=context.kernel_context,
-        query=_prepare_sparse_piper_query_from_quantized(
-            query,
-            query_scale,
-            None,
-            context.kernel_context,
-            global_block_offset=global_block_offset,
-            logical_sequence_length=logical_sequence_length,
-        ),
-        backend=context.backend,
     )
 
 
@@ -612,19 +612,32 @@ def run_dense_k64_attention(  # noqa: PLR0913
     output: torch.Tensor | None = None,
     lse: torch.Tensor | None = None,
     backend: SparsePiperBackend | None = None,
+    validate: bool = True,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Run dense full-keep attention on the Unified K64 Piper engine."""
-    if not isinstance(is_causal, bool):
-        raise TypeError("Piper Attention is_causal must be a bool")
-    if not isinstance(return_lse, bool):
-        raise TypeError("Piper Attention return_lse must be a bool")
-    eff_scale = validate_attention_inputs("Piper Attention", query, key, value, scale, is_causal)
-    validate_attention_sinks("Piper Attention", sinks, heads=query.shape[2], device=query.device)
-    eff_left, eff_right, window_mode = _normalize_dense_window(
-        is_causal,
-        window_left,
-        window_right,
-    )
+    if validate:
+        if not isinstance(is_causal, bool):
+            raise TypeError("Piper Attention is_causal must be a bool")
+        if not isinstance(return_lse, bool):
+            raise TypeError("Piper Attention return_lse must be a bool")
+        eff_scale = validate_attention_inputs(
+            "Piper Attention", query, key, value, scale, is_causal
+        )
+        validate_attention_sinks(
+            "Piper Attention", sinks, heads=query.shape[2], device=query.device
+        )
+        eff_left, eff_right, window_mode = _normalize_dense_window(
+            is_causal,
+            window_left,
+            window_right,
+        )
+    else:
+        eff_scale = query.shape[-1] ** -0.5 if scale is None else scale
+        eff_left, eff_right, window_mode = normalize_window_bounds(
+            is_causal,
+            window_left,
+            window_right,
+        )
     resolved_backend = select_attention_backend(query) if backend is None else backend
     if resolved_backend is None:
         raise ValueError(
@@ -775,14 +788,12 @@ def run_merge_attention_lse(
 
 
 __all__ = [
-    "PreparedQuantizedDensePiperContext",
     "PreparedQuantizedSparsePiperContext",
     "build_force_block_bitmask",
     "compile_merge_attention_lse",
     "launch_merge_attention_lse_chunk",
     "launch_quantized_sparse_piper_attention",
     "prepare_quantized_dense_piper_context",
-    "prepare_quantized_dense_piper_query",
     "prepare_quantized_sparse_piper_context",
     "prepare_quantized_sparse_piper_query",
     "require_attention_backend",
