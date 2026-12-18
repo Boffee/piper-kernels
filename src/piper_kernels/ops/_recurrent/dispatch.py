@@ -5,12 +5,12 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from typing import Literal
 
 import torch
 
 from piper_kernels._rms_norm import (
+    Norm,
     NormGateType,
     can_launch_rms_norm,
     collapse_outer_dims,
@@ -248,17 +248,6 @@ def can_launch_gdn(d_k: int) -> bool:
     return 1 <= d_k <= GDN_RECURRENT_MAX_DK
 
 
-@dataclass(frozen=True, slots=True)
-class _GdnOutNorm:
-    """Bundled output per-head RMSNorm + optional gate parameters for GDN launchers."""
-
-    weight: torch.Tensor | None
-    eps: float
-    weight_offset: float
-    gate: torch.Tensor | None
-    gate_type: NormGateType
-
-
 def _norm_weight_strides(norm_weight: torch.Tensor | None) -> tuple[int, int]:
     if norm_weight is None:
         return 0, 0
@@ -275,6 +264,7 @@ type _UnpackedOutNorm = tuple[
     bool,
     bool,
     bool,
+    bool,
     int,
     int,
     int,
@@ -284,21 +274,22 @@ type _UnpackedOutNorm = tuple[
 ]
 
 
-def _unpack_out_norm(out_norm: _GdnOutNorm | None, *, fuse_norm: bool) -> _UnpackedOutNorm:
+def _unpack_out_norm(out_norm: Norm | None, *, fuse_norm: bool) -> _UnpackedOutNorm:
     if not fuse_norm or out_norm is None:
-        return None, None, 1e-6, 0.0, False, False, True, 0, 0, 0, 0, 0, 0
-    nw = out_norm.weight
-    ng = out_norm.gate
+        return None, None, 1e-6, 0.0, False, False, True, True, 0, 0, 0, 0, 0, 0
+    nw = out_norm._weight
+    ng = out_norm._gate
     stride_nwh, stride_nw = _norm_weight_strides(nw)
     stride_zb, stride_zt, stride_zh, stride_zd = ng.stride() if ng is not None else (0, 0, 0, 0)
     return (
         nw,
         ng,
-        out_norm.eps,
-        out_norm.weight_offset,
+        out_norm._eps_value,
+        out_norm._weight_offset_value,
         nw is not None,
         ng is not None,
-        out_norm.gate_type == "silu",
+        out_norm._gate_type == "silu",
+        out_norm._norm_before_gate,
         stride_nwh,
         stride_nw,
         stride_zb,
@@ -310,30 +301,32 @@ def _unpack_out_norm(out_norm: _GdnOutNorm | None, *, fuse_norm: bool) -> _Unpac
 
 def _apply_out_norm_fallback(
     raw_output: torch.Tensor,
-    out_norm: _GdnOutNorm,
+    out_norm: Norm,
     *,
     output_dtype: torch.dtype,
 ) -> torch.Tensor:
     """Apply FP32 output RMSNorm + optional gate before casting to ``output_dtype``."""
-    gate = out_norm.gate
+    gate = out_norm._gate
     if (gate is None or gate.stride(-1) == 1) and can_launch_rms_norm(raw_output, gate, None):
         output = torch.empty(raw_output.shape, dtype=output_dtype, device=raw_output.device)
         return rms_norm_triton(
             raw_output,
-            out_norm.weight,
+            out_norm._weight,
             gate=gate,
-            gate_type=out_norm.gate_type,
-            eps=out_norm.eps,
-            weight_offset=out_norm.weight_offset,
+            gate_type=out_norm._gate_type,
+            norm_before_gate=out_norm._norm_before_gate,
+            eps=out_norm._eps_value,
+            weight_offset=out_norm._weight_offset_value,
             out=output,
         )
     return rms_norm_reference(
         raw_output,
-        out_norm.weight,
+        out_norm._weight,
         gate=gate,
-        gate_type=out_norm.gate_type,
-        eps=out_norm.eps,
-        weight_offset=out_norm.weight_offset,
+        gate_type=out_norm._gate_type,
+        norm_before_gate=out_norm._norm_before_gate,
+        eps=out_norm._eps_value,
+        weight_offset=out_norm._weight_offset_value,
     ).to(output_dtype)
 
 
@@ -352,7 +345,7 @@ def _launch_gdn_recurrent(  # noqa: PLR0913, PLR0915 - maps validated operands t
     scale: float,
     use_qk_l2norm: bool,
     l2norm_eps: float,
-    out_norm: _GdnOutNorm | None,
+    out_norm: Norm | None,
     state: torch.Tensor | None,
     state_indices: torch.Tensor | None,
     pending_key: torch.Tensor | None,
@@ -435,6 +428,7 @@ def _launch_gdn_recurrent(  # noqa: PLR0913, PLR0915 - maps validated operands t
         has_norm_weight,
         has_norm_gate,
         norm_gate_silu,
+        norm_before_gate,
         stride_nwh,
         stride_nw,
         stride_zb,
@@ -630,6 +624,7 @@ def _launch_gdn_recurrent(  # noqa: PLR0913, PLR0915 - maps validated operands t
             has_norm_weight=has_norm_weight,
             has_norm_gate=has_norm_gate,
             norm_gate_silu=norm_gate_silu,
+            norm_before_gate=norm_before_gate,
             has_state=has_state,
             has_state_indices=has_state_indices,
             has_pending=has_pending,
@@ -669,7 +664,7 @@ def _launch_gdn_chunked(  # noqa: PLR0913 - orchestrates 5 chunked prefill kerne
     scale: float,
     use_qk_l2norm: bool,
     l2norm_eps: float,
-    out_norm: _GdnOutNorm | None,
+    out_norm: Norm | None,
     state: torch.Tensor | None,
     state_indices: torch.Tensor | None,
     commit: bool,
@@ -707,6 +702,7 @@ def _launch_gdn_chunked(  # noqa: PLR0913 - orchestrates 5 chunked prefill kerne
         has_norm_weight,
         has_norm_gate,
         norm_gate_silu,
+        norm_before_gate,
         stride_nwh,
         stride_nw,
         stride_zb,
@@ -971,6 +967,7 @@ def _launch_gdn_chunked(  # noqa: PLR0913 - orchestrates 5 chunked prefill kerne
             has_norm_weight=has_norm_weight,
             has_norm_gate=has_norm_gate,
             norm_gate_silu=norm_gate_silu,
+            norm_before_gate=norm_before_gate,
             is_fp32=is_fp32,
             pre_decay_q=plan.out_pre_decay_q,
             chunk_size=GDN_CHUNK_SIZE,
@@ -1039,6 +1036,7 @@ def launch_gated_delta_net(  # noqa: PLR0913 - validated gated_delta_net operand
     norm_weight_offset: float = 0.0,
     norm_gate: torch.Tensor | None = None,
     norm_gate_type: NormGateType = "silu",
+    norm_before_gate: bool = True,
     state: torch.Tensor | None,
     state_indices: torch.Tensor | None,
     pending_key: torch.Tensor | None,
@@ -1075,7 +1073,14 @@ def launch_gated_delta_net(  # noqa: PLR0913 - validated gated_delta_net operand
 
     be = select_recurrent_backend(target, backend)
     out_norm = (
-        _GdnOutNorm(norm_weight, norm_eps, norm_weight_offset, norm_gate, norm_gate_type)
+        Norm.rms(
+            norm_weight,
+            eps=norm_eps,
+            weight_offset=norm_weight_offset,
+            gate=norm_gate,
+            gate_type=norm_gate_type,
+            norm_before_gate=norm_before_gate,
+        )
         if norm_eps is not None
         else None
     )

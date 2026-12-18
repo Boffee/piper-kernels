@@ -7,7 +7,7 @@ from piper_kernels._input_activations import (
     PreparedActivation,
     PreparedActivationFormat,
 )
-from piper_kernels._rms_norm import NormGateType, ResidualScaleMode, rms_norm
+from piper_kernels._rms_norm import Norm, NormGateType, ResidualScaleMode, rms_norm
 from piper_kernels._triton.runtime import GraphWorkspace
 
 from ._conv3d import SpatialPaddingMode, conv3d
@@ -29,6 +29,7 @@ __all__ = [
     "GraphWorkspace",
     "LinearProjectionSpec",
     "MoERouterScoring",
+    "Norm",
     "NormGateType",
     "PreparedActivation",
     "PreparedActivationFormat",

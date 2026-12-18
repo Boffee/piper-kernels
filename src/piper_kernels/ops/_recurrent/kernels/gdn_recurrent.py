@@ -8,6 +8,7 @@ from __future__ import annotations
 import triton
 import triton.language as tl
 
+from piper_kernels._rms_norm.kernels import eval_norm_gate
 from piper_kernels._triton.primitives import arrive_last_cta
 
 from .conv1d import _ring_wrap
@@ -74,8 +75,11 @@ def _apply_rms_norm_gate(
     has_norm_gate: tl.constexpr,
     norm_gate_silu: tl.constexpr,
     reduce_axis: tl.constexpr,
+    norm_before_gate: tl.constexpr = True,
 ):
     """Apply FP32 per-head RMSNorm and optional SiLU/sigmoid gate along ``reduce_axis``."""
+    if has_norm_gate and not norm_before_gate:
+        out_val = out_val * eval_norm_gate(z_val, not norm_gate_silu)
     if reduce_axis == 0:
         sq = tl.where(v_mask, out_val * out_val, 0.0)
         rstd = tl.rsqrt(tl.sum(sq, axis=0) / d_v + norm_eps)
@@ -88,9 +92,8 @@ def _apply_rms_norm_gate(
         out_val = out_val * rstd[:, None]
         if has_norm_weight:
             out_val = out_val * nw_val[None, :]
-    if has_norm_gate:
-        gate_act = z_val * tl.sigmoid(z_val) if norm_gate_silu else tl.sigmoid(z_val)
-        out_val = out_val * gate_act
+    if has_norm_gate and norm_before_gate:
+        out_val = out_val * eval_norm_gate(z_val, not norm_gate_silu)
     return out_val
 
 
@@ -323,6 +326,7 @@ def _split_v_epilogue_rms_norm(
     has_norm_weight: tl.constexpr,
     has_norm_gate: tl.constexpr,
     norm_gate_silu: tl.constexpr,
+    norm_before_gate: tl.constexpr,
     full_v: tl.constexpr,
     grid_v: tl.constexpr,
     accelerator_backend: tl.constexpr,
@@ -374,6 +378,7 @@ def _split_v_epilogue_rms_norm(
                 has_norm_gate=has_norm_gate,
                 norm_gate_silu=norm_gate_silu,
                 reduce_axis=0,
+                norm_before_gate=norm_before_gate,
             )
             tl.store(
                 o_head_ptr + t * stride_ot + offs_full,
@@ -490,6 +495,7 @@ def gdn_recurrent_kernel(  # noqa: C901 - unified recurrent GDN + conv1d + pendi
     has_norm_weight: tl.constexpr,
     has_norm_gate: tl.constexpr,
     norm_gate_silu: tl.constexpr,
+    norm_before_gate: tl.constexpr,
     has_state: tl.constexpr,
     has_state_indices: tl.constexpr,
     has_pending: tl.constexpr,
@@ -853,6 +859,7 @@ def gdn_recurrent_kernel(  # noqa: C901 - unified recurrent GDN + conv1d + pendi
                 has_norm_gate=has_norm_gate,
                 norm_gate_silu=norm_gate_silu,
                 reduce_axis=0,
+                norm_before_gate=norm_before_gate,
             )
         if fuse_norm_split_v:
             tl.store(
@@ -901,6 +908,7 @@ def gdn_recurrent_kernel(  # noqa: C901 - unified recurrent GDN + conv1d + pendi
             has_norm_weight=has_norm_weight,
             has_norm_gate=has_norm_gate,
             norm_gate_silu=norm_gate_silu,
+            norm_before_gate=norm_before_gate,
             full_v=full_v,
             grid_v=grid_v,
             accelerator_backend=accelerator_backend,

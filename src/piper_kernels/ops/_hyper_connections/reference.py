@@ -18,6 +18,7 @@ from piper_kernels._rms_norm.reference import (
     apply_residual_combine_reference,
     rms_norm_reference,
 )
+from piper_kernels._rms_norm.validation import Norm, validate_norm_instance
 from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
 from piper_kernels.weights._dispatch import QuantizedWeight
 
@@ -74,9 +75,7 @@ def hc_prepare_reference(
     residual_scale_mode: ResidualScaleMode = "identity",
     residual_aux: torch.Tensor | None = None,
     residual_aux_gate: torch.Tensor | None = None,
-    norm_weight: torch.Tensor | None = None,
-    norm_eps: float | None = None,
-    norm_weight_offset: float | None = None,
+    norm: Norm | None = None,
 ) -> torch.Tensor: ...
 
 
@@ -97,9 +96,7 @@ def hc_prepare_reference(
     residual_scale_mode: ResidualScaleMode = "identity",
     residual_aux: torch.Tensor | None = None,
     residual_aux_gate: torch.Tensor | None = None,
-    norm_weight: torch.Tensor | None = None,
-    norm_eps: float | None = None,
-    norm_weight_offset: float | None = None,
+    norm: Norm | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]: ...
 
 
@@ -120,9 +117,7 @@ def hc_prepare_reference(
     residual_scale_mode: ResidualScaleMode = "identity",
     residual_aux: torch.Tensor | None = None,
     residual_aux_gate: torch.Tensor | None = None,
-    norm_weight: torch.Tensor | None = None,
-    norm_eps: float | None = None,
-    norm_weight_offset: float | None = None,
+    norm: Norm | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]: ...
 
 
@@ -142,19 +137,23 @@ def hc_prepare_reference(  # noqa: PLR0913
     residual_scale_mode: ResidualScaleMode = "identity",
     residual_aux: torch.Tensor | None = None,
     residual_aux_gate: torch.Tensor | None = None,
-    norm_weight: torch.Tensor | None = None,
-    norm_eps: float | None = None,
-    norm_weight_offset: float | None = None,
+    norm: Norm | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Portable FP32-accumulated reference for low-rank gated Hyper-Connections preparation."""
+    resolved_norm = (
+        None
+        if norm is None
+        else validate_norm_instance(
+            norm, operator="hc_prepare_reference", allowed_names=("rms",), allow_gate=False
+        )
+    )
     with _autocast_disabled(x.device):
-        has_norm = any(v is not None for v in (norm_weight, norm_eps, norm_weight_offset))
-        if has_norm:
+        if resolved_norm is not None:
             x_streams = rms_norm_reference(
                 x,
-                norm_weight,
-                eps=1e-6 if norm_eps is None else norm_eps,
-                weight_offset=0.0 if norm_weight_offset is None else norm_weight_offset,
+                resolved_norm._weight,
+                eps=resolved_norm._eps_value,
+                weight_offset=resolved_norm._weight_offset_value,
                 residual=residual,
                 residual_scale=residual_scale,
                 residual_scale_mode=residual_scale_mode,

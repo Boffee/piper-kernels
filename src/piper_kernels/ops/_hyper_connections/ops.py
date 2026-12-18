@@ -8,7 +8,7 @@ import torch
 from torch._guards import detect_fake_mode
 from torch.autograd import forward_ad
 
-from piper_kernels._rms_norm import ResidualScaleMode
+from piper_kernels._rms_norm import Norm, ResidualScaleMode
 from piper_kernels._validation import PrevalidationSlot, is_fake_or_compiling, reject_autograd
 from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
 
@@ -384,9 +384,7 @@ def _call_hc_prepare_reference(
         residual_scale_mode=prologue.residual_scale_mode,
         residual_aux=prologue.residual_aux,
         residual_aux_gate=prologue.residual_aux_gate,
-        norm_weight=prologue.norm_weight,
-        norm_eps=prologue.norm_eps if prologue.has_norm else None,
-        norm_weight_offset=prologue.norm_weight_offset if prologue.has_norm else None,
+        norm=prologue.norm,
     )
 
 
@@ -483,9 +481,7 @@ def hc_prepare(
     residual_scale_mode: ResidualScaleMode = "identity",
     residual_aux: torch.Tensor | None = None,
     residual_aux_gate: torch.Tensor | None = None,
-    norm_weight: torch.Tensor | None = None,
-    norm_eps: float | None = None,
-    norm_weight_offset: float | None = None,
+    norm: Norm | None = None,
 ) -> torch.Tensor: ...
 
 
@@ -506,9 +502,7 @@ def hc_prepare(
     residual_scale_mode: ResidualScaleMode = "identity",
     residual_aux: torch.Tensor | None = None,
     residual_aux_gate: torch.Tensor | None = None,
-    norm_weight: torch.Tensor | None = None,
-    norm_eps: float | None = None,
-    norm_weight_offset: float | None = None,
+    norm: Norm | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]: ...
 
 
@@ -529,9 +523,7 @@ def hc_prepare(
     residual_scale_mode: ResidualScaleMode = "identity",
     residual_aux: torch.Tensor | None = None,
     residual_aux_gate: torch.Tensor | None = None,
-    norm_weight: torch.Tensor | None = None,
-    norm_eps: float | None = None,
-    norm_weight_offset: float | None = None,
+    norm: Norm | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]: ...
 
 
@@ -551,9 +543,7 @@ def hc_prepare(  # noqa: PLR0913
     residual_scale_mode: ResidualScaleMode = "identity",
     residual_aux: torch.Tensor | None = None,
     residual_aux_gate: torch.Tensor | None = None,
-    norm_weight: torch.Tensor | None = None,
-    norm_eps: float | None = None,
-    norm_weight_offset: float | None = None,
+    norm: Norm | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Compute fused low-rank gated Hyper-Connections stream mixing (and optional write gates).
 
@@ -606,12 +596,9 @@ def hc_prepare(  # noqa: PLR0913
             ``residual``).
         residual_aux_gate: Optional scalar gate ``[...]`` or ``[..., 1]`` applied as
             ``sigmoid(residual_aux_gate) * residual_aux`` (requires ``residual_aux``).
-        norm_weight: Optional 1-D ``[hidden_dim]`` or 2-D ``[num_streams, hidden_dim]``
-            RMSNorm weight applied per stream before down/up/mix.
-        norm_eps: Optional non-negative finite RMSNorm epsilon (enables RMSNorm; defaults
-            to ``1e-6`` when any ``norm_*`` option is provided).
-        norm_weight_offset: Optional additive offset added to ``norm_weight``
-            (e.g. ``1.0`` for zero-centered RMSNorm; requires ``norm_weight``).
+        norm: Optional ungated :meth:`Norm.rms` specification applied per stream before
+            down/up/mix (supporting 1-D ``[hidden_dim]`` or 2-D
+            ``[num_streams, hidden_dim]`` weights and ``weight_offset``).
 
     Returns:
         ``branch_in`` of shape ``[..., hidden_dim]`` in ``input.dtype`` when ``inject_weight``
@@ -634,9 +621,7 @@ def hc_prepare(  # noqa: PLR0913
         residual_scale_mode=residual_scale_mode,
         residual_aux=residual_aux,
         residual_aux_gate=residual_aux_gate,
-        norm_weight=norm_weight,
-        norm_eps=norm_eps,
-        norm_weight_offset=norm_weight_offset,
+        norm=norm,
     )
     if isinstance(down_weight, ConvRotInt8Tensor) and isinstance(up_weight, ConvRotInt8Tensor):
         return _hc_prepare_convrot_int8(

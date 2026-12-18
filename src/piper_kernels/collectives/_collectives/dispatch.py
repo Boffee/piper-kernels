@@ -213,8 +213,9 @@ def launch_all_reduce_fused_rows(
     residual_2d = (
         None if epilogue.residual is None else as_2d_view(epilogue.residual, rows, hidden_dim)
     )
+    norm = epilogue.norm
     norm_gate_2d = _prepare_fused_gate_2d(
-        epilogue.norm_gate, rows, hidden_dim, warmup_only=ctx.warmup_only
+        None if norm is None else norm._gate, rows, hidden_dim, warmup_only=ctx.warmup_only
     )
     store_out = not epilogue.out_is_residual
 
@@ -233,15 +234,21 @@ def launch_all_reduce_fused_rows(
     slot_units = slot_elems // vec_elems if is_vec16 else slot_elems
 
     has_residual = residual_2d is not None
-    has_norm_weight = epilogue.has_rms_norm and epilogue.norm_weight is not None
-    has_norm_weight_offset = has_norm_weight and epilogue.norm_weight_offset != 0.0
-    has_norm_gate = epilogue.has_rms_norm and norm_gate_2d is not None
+    has_rms_norm = norm is not None
+    norm_weight = None if norm is None else norm._weight
+    norm_eps = 1e-6 if norm is None else norm._eps_value
+    norm_weight_offset = 0.0 if norm is None else norm._weight_offset_value
+    norm_gate_type = "silu" if norm is None else norm._gate_type
+    norm_before_gate = True if norm is None else norm._norm_before_gate
+    has_norm_weight = has_rms_norm and norm_weight is not None
+    has_norm_weight_offset = has_norm_weight and norm_weight_offset != 0.0
+    has_norm_gate = has_rms_norm and norm_gate_2d is not None
 
     res_arg = residual_2d if residual_2d is not None else result_2d
-    w_arg = epilogue.norm_weight if epilogue.norm_weight is not None else inp_2d
+    w_arg = norm_weight if norm_weight is not None else inp_2d
     g_arg = norm_gate_2d if norm_gate_2d is not None else inp_2d
     sr_row = residual_2d.stride(0) if residual_2d is not None else hidden_dim
-    sw = epilogue.norm_weight.stride(0) if epilogue.norm_weight is not None else 0
+    sw = norm_weight.stride(0) if norm_weight is not None else 0
     sg_row = norm_gate_2d.stride(0) if norm_gate_2d is not None else hidden_dim
 
     _launch_collective_kernel(
@@ -266,8 +273,8 @@ def launch_all_reduce_fused_rows(
             sr_row,
             sw,
             sg_row,
-            epilogue.norm_eps,
-            epilogue.norm_weight_offset,
+            norm_eps,
+            norm_weight_offset,
             ctx.timeout_ns,
         ),
         constexprs={
@@ -278,12 +285,13 @@ def launch_all_reduce_fused_rows(
             "is_p2p_push": ctx.is_p2p_push,
             "is_vec16": is_vec16,
             "has_residual": has_residual,
-            "has_rms_norm": epilogue.has_rms_norm,
+            "has_rms_norm": has_rms_norm,
             "has_norm_weight": has_norm_weight,
             "has_norm_weight_offset": has_norm_weight_offset,
             "w_is_unit_stride": sw == 1,
             "has_norm_gate": has_norm_gate,
-            "gate_is_sigmoid": epilogue.norm_gate_type == "sigmoid",
+            "gate_is_sigmoid": norm_gate_type == "sigmoid",
+            "norm_before_gate": norm_before_gate,
             "store_out": store_out,
         },
         num_warps=num_warps,
@@ -303,14 +311,16 @@ def run_all_reduce_epilogue_fallback(
     launch_all_reduce(inp, reduced, ctx)
     if ctx.warmup_only:
         return out_tensor if out_tensor is not None else reduced
-    if epilogue.has_rms_norm:
+    if epilogue.norm is not None:
+        norm = epilogue.norm
         normed = rms_norm(
             reduced,
-            epilogue.norm_weight,
-            gate=epilogue.norm_gate,
-            gate_type=epilogue.norm_gate_type,
-            eps=epilogue.norm_eps,
-            weight_offset=epilogue.norm_weight_offset,
+            norm._weight,
+            gate=norm._gate,
+            gate_type=norm._gate_type,
+            norm_before_gate=norm._norm_before_gate,
+            eps=norm._eps_value,
+            weight_offset=norm._weight_offset_value,
             residual=epilogue.residual,
         )
         if epilogue.residual is not None:

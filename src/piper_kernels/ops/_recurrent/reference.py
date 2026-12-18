@@ -18,6 +18,7 @@ from piper_kernels._rms_norm.reference import (
     ResidualScaleMode,
     rms_norm_reference,
 )
+from piper_kernels._rms_norm.validation import Norm, validate_norm_instance
 
 
 def _autocast_disabled(device: torch.device) -> AbstractContextManager[object]:
@@ -393,11 +394,7 @@ def gated_delta_net_reference(  # noqa: PLR0913 - schema matches public gated_de
     scale: float | None = None,
     use_qk_l2norm: bool = True,
     l2norm_eps: float = 1e-6,
-    norm_weight: torch.Tensor | None = None,
-    norm_eps: float | None = None,
-    norm_weight_offset: float | None = None,
-    norm_gate: torch.Tensor | None = None,
-    norm_gate_type: NormGateType = "silu",
+    norm: Norm | None = None,
     state: torch.Tensor | None = None,
     state_indices: torch.Tensor | None = None,
     pending_key: torch.Tensor | None = None,
@@ -420,11 +417,14 @@ def gated_delta_net_reference(  # noqa: PLR0913 - schema matches public gated_de
     d_v = value.shape[3]
     device = query.device
     resolved_scale = (d_k**-0.5) if scale is None else scale
-    has_rms_norm = any(
-        arg is not None for arg in (norm_weight, norm_eps, norm_weight_offset, norm_gate)
+    resolved_norm = (
+        None
+        if norm is None
+        else validate_norm_instance(
+            norm, operator="gated_delta_net_reference", allowed_names=("rms",)
+        )
     )
-    resolved_norm_eps = 1e-6 if norm_eps is None else norm_eps
-    resolved_norm_offset = 0.0 if norm_weight_offset is None else norm_weight_offset
+    has_rms_norm = resolved_norm is not None
 
     if batch == 0:
         return torch.empty((0, seq_len, h_v, d_v), dtype=query.dtype, device=device)
@@ -520,14 +520,15 @@ def gated_delta_net_reference(  # noqa: PLR0913 - schema matches public gated_de
                 o_t = (s * q_f32[:, t].unsqueeze(-1)).sum(dim=-2)
                 outputs.append(o_t if has_rms_norm else o_t.to(query.dtype))
             output = torch.stack(outputs, dim=1)
-            if has_rms_norm:
+            if resolved_norm is not None:
                 output = rms_norm_reference(
                     output,
-                    norm_weight,
-                    gate=norm_gate,
-                    gate_type=norm_gate_type,
-                    eps=resolved_norm_eps,
-                    weight_offset=resolved_norm_offset,
+                    resolved_norm._weight,
+                    gate=resolved_norm._gate,
+                    gate_type=resolved_norm._gate_type,
+                    norm_before_gate=resolved_norm._norm_before_gate,
+                    eps=resolved_norm._eps_value,
+                    weight_offset=resolved_norm._weight_offset_value,
                 ).to(query.dtype)
 
         if (

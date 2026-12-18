@@ -121,6 +121,7 @@ def test_fused_norm_rotate_quantize_kernel_compiles_zero_spills(
         "has_norm_weight_offset": has_rms_norm,
         "has_norm_gate": True,
         "gate_is_sigmoid": gate_is_sigmoid,
+        "norm_before_gate": True,
         "has_norm_out": has_rms_norm,
         "has_static_scale": False,
         "single_pass": single_pass,
@@ -140,6 +141,16 @@ def test_fused_norm_rotate_quantize_kernel_compiles_zero_spills(
     if target.backend == "cuda":
         assert ("griddepcontrol.launch_dependents" in compiled.asm["ptx"]) is (
             int(target.arch) >= 100
+        )
+    if has_rms_norm and block_k == 4096 and not grouped_in_row:
+        compile_and_assert_zero_spills(
+            ASTSource(
+                int8_kernels.convrot_int8_rms_norm_rotate_quantize_rows_kernel,
+                sig,
+                constexprs={**constexprs, "norm_before_gate": False},
+            ),
+            target,
+            {"num_warps": num_warps},
         )
 
 
@@ -189,6 +200,7 @@ def test_fused_norm_rotate_quantize_dynamic_matches_eager_codegen(
         "has_norm_weight_offset": True,
         "has_norm_gate": False,
         "gate_is_sigmoid": False,
+        "norm_before_gate": True,
         "has_norm_out": True,
         "has_static_scale": False,
         "single_pass": single_pass,
@@ -289,6 +301,7 @@ def test_all_reduce_rms_norm_rotate_quantize_kernel_compiles_zero_spills(
         "has_norm_weight_offset": True,
         "has_norm_gate": True,
         "gate_is_sigmoid": False,
+        "norm_before_gate": True,
         "has_norm_out": True,
         "has_static_scale": False,
         "accelerator_backend": target.backend,

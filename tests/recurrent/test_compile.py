@@ -241,6 +241,7 @@ def _build_conv_rec_spec(
                 "has_norm_weight": norm_fused,
                 "has_norm_gate": norm_fused,
                 "norm_gate_silu": True,
+                "norm_before_gate": True,
                 "has_state": True,
                 "has_state_indices": True,
                 "has_pending": opts.has_pending,
@@ -352,6 +353,7 @@ def _gdn_conv_spec_groups(
                         "has_norm_weight": False,
                         "has_norm_gate": False,
                         "norm_gate_silu": True,
+                        "norm_before_gate": True,
                         "has_state": True,
                         "has_state_indices": True,
                         "has_pending": False,
@@ -784,7 +786,12 @@ def _gdn_zero_spill_spec_groups(
     }
 
     def _rec_spec(
-        block_k: int, *, d_v: int = 0, fused: bool = False, seq_len: int = 1
+        block_k: int,
+        *,
+        d_v: int = 0,
+        fused: bool = False,
+        seq_len: int = 1,
+        norm_before_gate: bool = True,
     ) -> tuple[ASTSource, int, int | None, bool]:
         rec = be.plan_gdn_recurrent(
             accel,
@@ -822,6 +829,7 @@ def _gdn_zero_spill_spec_groups(
                     "has_norm_weight": norm_fused,
                     "has_norm_gate": norm_fused,
                     "norm_gate_silu": True,
+                    "norm_before_gate": norm_before_gate,
                     "has_state": True,
                     "has_state_indices": True,
                     "has_pending": True,
@@ -871,7 +879,11 @@ def _gdn_zero_spill_spec_groups(
         )
 
     def _out_spec(
-        sig: dict[str, str], sched: GdnChunkPlan, *, fused_norm: bool = False
+        sig: dict[str, str],
+        sched: GdnChunkPlan,
+        *,
+        fused_norm: bool = False,
+        norm_before_gate: bool = True,
     ) -> tuple[ASTSource, int, int | None, bool]:
         return (
             ASTSource(
@@ -883,6 +895,7 @@ def _gdn_zero_spill_spec_groups(
                     "has_norm_weight": fused_norm,
                     "has_norm_gate": fused_norm,
                     "norm_gate_silu": True,
+                    "norm_before_gate": norm_before_gate,
                     "is_fp32": False,
                     "pre_decay_q": sched.out_pre_decay_q,
                     "chunk_size": 64,
@@ -898,6 +911,7 @@ def _gdn_zero_spill_spec_groups(
     recurrent_specs: list[tuple[ASTSource, int, int | None, bool]] = [
         _rec_spec(128),
         _rec_spec(128, d_v=128, fused=True),
+        _rec_spec(128, d_v=128, fused=True, norm_before_gate=False),
         _rec_spec(128, d_v=160, fused=True),
         _rec_spec(64, d_v=64, fused=True),
     ]
@@ -973,6 +987,7 @@ def _gdn_zero_spill_spec_groups(
     chunk_scan_out_specs: list[tuple[ASTSource, int, int | None, bool]] = [
         _scan_spec(sched_bf16, 128),
         _out_spec(out_sig, sched_bf16, fused_norm=True),
+        _out_spec(out_sig, sched_bf16, fused_norm=True, norm_before_gate=False),
         *(
             [_out_spec(out_fp16_sig, sched_fp16, fused_norm=True)]
             if sched_fp16.out_block_v >= 128

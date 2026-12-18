@@ -9,7 +9,12 @@ from typing import Any, Literal, overload
 
 import torch
 
-from piper_kernels._validation import validate_finite_float, validate_positive_finite_float
+from piper_kernels._validation import (
+    decode_compile_float,
+    encode_compile_float,
+    validate_finite_float,
+    validate_positive_finite_float,
+)
 
 from .kernels import GELU_TANH_CUBIC_COEFFICIENT, GELU_TANH_SCALE_COEFFICIENT
 
@@ -28,27 +33,6 @@ _SUPPORTED_INPUT_ACTIVATIONS = (None, *_INPUT_ACTIVATIONS)
 
 def _is_symbolic_scalar(value: object) -> bool:
     return isinstance(value, (torch.SymFloat, torch.SymInt))
-
-
-def _encode_activation_float(value: float | None) -> str | float | None:
-    """Encode concrete floats as lossless hex strings so Dynamo constant-folds captured configs.
-
-    Under ``torch.compile(dynamic=True)``, PyTorch lifts raw ``float`` attributes of captured
-    objects into 0-D CPU tensors + ``.item()`` ``SymFloat``s, triggering a full Inductor retrace
-    at ``custom_op`` boundaries that expect concrete ``float?`` arguments. Storing ``float.hex()``
-    when constructed outside ``torch.compile`` keeps captured ``Activation`` configs at 1 compiled
-    frame with zero tensor lifts, while leaving values constructed inside ``torch.compile``
-    untouched so both literals and dynamic ``SymFloat``s trace cleanly.
-    """
-    if value is None or torch.compiler.is_compiling() or _is_symbolic_scalar(value):
-        return value
-    return float(value).hex()
-
-
-def _decode_activation_float(value: str | float | None) -> float | None:
-    if isinstance(value, str):
-        return float.fromhex(value)
-    return value
 
 
 def _require_default_scalar(value: float, expected: float, message: str) -> None:
@@ -112,11 +96,11 @@ class Activation:
         obj = object.__new__(cls)
         object.__setattr__(obj, "_name", name)
         object.__setattr__(obj, "_up_first", up_first)
-        object.__setattr__(obj, "_gate_bound", _encode_activation_float(gate_bound))
-        object.__setattr__(obj, "_up_bound", _encode_activation_float(up_bound))
-        object.__setattr__(obj, "_gate_alpha", _encode_activation_float(gate_alpha))
-        object.__setattr__(obj, "_up_bias", _encode_activation_float(up_bias))
-        object.__setattr__(obj, "_input_softcap", _encode_activation_float(input_softcap))
+        object.__setattr__(obj, "_gate_bound", encode_compile_float(gate_bound))
+        object.__setattr__(obj, "_up_bound", encode_compile_float(up_bound))
+        object.__setattr__(obj, "_gate_alpha", encode_compile_float(gate_alpha))
+        object.__setattr__(obj, "_up_bias", encode_compile_float(up_bias))
+        object.__setattr__(obj, "_input_softcap", encode_compile_float(input_softcap))
         return obj
 
     @classmethod
@@ -205,23 +189,23 @@ class Activation:
 
     @property
     def _gate_bound_opt(self) -> float | None:
-        return _decode_activation_float(self._gate_bound)
+        return decode_compile_float(self._gate_bound)
 
     @property
     def _up_bound_opt(self) -> float | None:
-        return _decode_activation_float(self._up_bound)
+        return decode_compile_float(self._up_bound)
 
     @property
     def _gate_alpha_opt(self) -> float | None:
-        return _decode_activation_float(self._gate_alpha)
+        return decode_compile_float(self._gate_alpha)
 
     @property
     def _up_bias_opt(self) -> float | None:
-        return _decode_activation_float(self._up_bias)
+        return decode_compile_float(self._up_bias)
 
     @property
     def _input_softcap_opt(self) -> float | None:
-        return _decode_activation_float(self._input_softcap)
+        return decode_compile_float(self._input_softcap)
 
     @property
     def _is_clamped(self) -> bool:

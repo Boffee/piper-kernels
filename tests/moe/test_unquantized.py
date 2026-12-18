@@ -8,7 +8,7 @@ import triton
 from torch._dynamo.testing import CompileCounter
 from torch._subclasses.fake_tensor import FakeTensorMode
 
-from piper_kernels.ops import moe_ffn
+from piper_kernels.ops import Norm, moe_ffn
 from piper_kernels.weights import ConvRotInt8Tensor
 
 from ._helpers import (
@@ -237,7 +237,9 @@ def test_gpu_unquantized_moe_correctness_and_features(dtype: torch.dtype) -> Non
     residual = torch.randn((1, 128), device=device, dtype=dtype)
     norm_weight = torch.randn((128,), device=device, dtype=dtype)
     norm_out = torch.empty_like(x1)
-    prepared = prep_moe(x1, w_slab, residual=residual, norm_weight=norm_weight, norm_out=norm_out)
+    prepared = prep_moe(
+        x1, w_slab, residual=residual, norm=Norm.rms(norm_weight), norm_out=norm_out
+    )
     assert prepared.format == "unquantized"
     assert prepared.scale is None
     assert prepared.data.untyped_storage().data_ptr() != norm_out.untyped_storage().data_ptr()
@@ -386,7 +388,7 @@ def test_gpu_unquantized_moe_prepare_input_rejects_unsupported_device(
     assert residual._version == residual_ver
 
     with pytest.raises(ValueError, match="supported CUDA or ROCm GPU"):
-        prep_moe(x, w, residual=residual, norm_weight=norm_weight, norm_out=norm_out)
+        prep_moe(x, w, residual=residual, norm=Norm.rms(norm_weight), norm_out=norm_out)
     assert torch.equal(residual, residual_orig)
     assert residual._version == residual_ver
     assert torch.equal(norm_out, norm_out_orig)

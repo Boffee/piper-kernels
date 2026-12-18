@@ -15,6 +15,7 @@ from lib.microbench import (
 )
 
 from piper_kernels.ops import (
+    Norm,
     causal_conv1d,
     gated_delta_net,
     hc_gate_mix,
@@ -179,7 +180,7 @@ def _bench_fused_prepare_input(
             with torch.inference_mode():
                 fused_us = _bench_us(
                     lambda x_=x, w_=w_i8, nw_=nw, h_=h1: prepare_input(
-                        x_, w_, residual=h_, norm_weight=nw_, norm_weight_offset=1.0
+                        x_, w_, residual=h_, norm=Norm.rms(nw_, weight_offset=1.0)
                     ),
                     cudagraph=cudagraph,
                 )
@@ -305,7 +306,7 @@ def _bench_grouped_hc(device: torch.device, dtype: torch.dtype, *, cudagraph: bo
                 )
                 fused_us = _bench_us(
                     lambda x_=x4, nw_=nw, w_=w_q, no_=no: prepare_input(
-                        x_, w_, norm_weight=nw_, norm_weight_offset=1.0, norm_out=no_
+                        x_, w_, norm=Norm.rms(nw_, weight_offset=1.0), norm_out=no_
                     ),
                     cudagraph=cudagraph,
                 )

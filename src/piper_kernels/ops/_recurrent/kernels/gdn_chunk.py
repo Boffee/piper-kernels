@@ -653,6 +653,7 @@ def gdn_chunk_output_kernel(
     has_norm_weight: tl.constexpr,
     has_norm_gate: tl.constexpr,
     norm_gate_silu: tl.constexpr,
+    norm_before_gate: tl.constexpr,
     is_fp32: tl.constexpr,
     pre_decay_q: tl.constexpr,
     chunk_size: tl.constexpr,
@@ -810,6 +811,7 @@ def gdn_chunk_output_kernel(
             has_norm_gate=has_norm_gate,
             norm_gate_silu=norm_gate_silu,
             reduce_axis=1,
+            norm_before_gate=norm_before_gate,
         )
 
     tl.store(

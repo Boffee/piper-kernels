@@ -323,6 +323,7 @@ def _apply_norm_or_residual_fallback(
                     norm_spec.weight,
                     gate=gate_in,
                     gate_type=norm_spec.gate_type,
+                    norm_before_gate=norm_spec.norm_before_gate,
                     eps=norm_spec.eps,
                     weight_offset=norm_spec.weight_offset,
                     residual=res_in,
@@ -342,6 +343,7 @@ def _apply_norm_or_residual_fallback(
                     norm_spec.weight,
                     gate=norm_spec.gate,
                     gate_type=norm_spec.gate_type,
+                    norm_before_gate=norm_spec.norm_before_gate,
                     eps=norm_spec.eps,
                     weight_offset=norm_spec.weight_offset,
                     residual=norm_spec.residual,
@@ -412,15 +414,7 @@ def apply_collective_norm_or_residual(
         mb,
         out=out_arg,
         residual=norm_spec.residual,
-        norm_weight=norm_spec.weight if norm_spec.has_rms_norm else None,
-        norm_eps=norm_spec.eps if norm_spec.has_rms_norm else None,
-        norm_weight_offset=(
-            norm_spec.weight_offset
-            if (norm_spec.has_rms_norm and norm_spec.weight is not None)
-            else None
-        ),
-        norm_gate=norm_spec.gate if norm_spec.has_rms_norm else None,
-        norm_gate_type=norm_spec.gate_type,
+        norm=norm_spec.norm,
         timeout_ns=collective_spec.timeout_ns,
     )
     if not mb._is_warmup_only() and norm_out is not None and out_arg is None and result.numel() > 0:
@@ -539,6 +533,7 @@ def _try_fused_convrot_int8_collective(
             norm_weight_offset=0.0 if norm_spec is None else norm_spec.weight_offset,
             norm_gate_2d=gate_2d,
             norm_gate_type="silu" if norm_spec is None else norm_spec.gate_type,
+            norm_before_gate=True if norm_spec is None else norm_spec.norm_before_gate,
             norm_out_2d=norm_out_2d,
             input_scale=input_scale_source,
             warmup_only=warmup_only,
@@ -657,6 +652,7 @@ def _try_fused_convrot_int8_norm(
             norm_weight_offset=norm_spec.weight_offset,
             norm_gate_2d=gate_2d,
             norm_gate_type=norm_spec.gate_type,
+            norm_before_gate=norm_spec.norm_before_gate,
             gate_broadcast_width=norm_spec.gate_broadcast_width,
             norm_out_2d=norm_out_2d,
             input_scale=static_scale,

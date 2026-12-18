@@ -265,17 +265,18 @@ def _optional_elem_stride(tensor: torch.Tensor | None) -> int | torch.SymInt | N
 
 def apply_hc_prologue_standalone(x: torch.Tensor, prologue: HcPrologue) -> torch.Tensor:
     """Materialize ``residual`` / ``rms_norm`` prologue outside fused ConvRot INT8 Stage 1."""
+    norm = prologue.norm
     return rms_norm_impl(
         x,
-        prologue.norm_weight if prologue.has_norm else None,
-        eps=prologue.norm_eps if prologue.has_norm else None,
-        weight_offset=prologue.norm_weight_offset if prologue.has_norm else None,
+        None if norm is None else norm._weight,
+        eps=None if norm is None else norm._eps_value,
+        weight_offset=None if norm is None else norm._weight_offset_value,
         residual=prologue.residual,
         residual_scale=prologue.residual_scale,
         residual_scale_mode=prologue.residual_scale_mode,
         residual_aux=prologue.residual_aux,
         residual_aux_gate=prologue.residual_aux_gate,
-        apply_norm=prologue.has_norm,
+        apply_norm=norm is not None,
     )
 
 
@@ -307,8 +308,9 @@ def _resolve_stream_stage1_strides(
     residual_scale = None if prologue is None else prologue.residual_scale
     residual_aux = None if prologue is None else prologue.residual_aux
     residual_aux_gate = None if prologue is None else prologue.residual_aux_gate
-    norm_weight = None if prologue is None else prologue.norm_weight
-    has_norm = False if prologue is None else prologue.has_norm
+    norm = None if prologue is None else prologue.norm
+    norm_weight = None if norm is None else norm._weight
+    has_norm = norm is not None
 
     sx_row = _optional_row_stride(x, trailing_dims=1)
     sr_row = _optional_row_stride(residual, trailing_dims=1)
@@ -466,10 +468,11 @@ def _launch_int8_tc(  # noqa: PLR0913
     residual_scale_mode = "identity" if prologue is None else prologue.residual_scale_mode
     residual_aux = None if prologue is None else prologue.residual_aux
     residual_aux_gate = None if prologue is None else prologue.residual_aux_gate
-    norm_weight = None if prologue is None else prologue.norm_weight
-    has_norm = False if prologue is None else prologue.has_norm
-    norm_eps = 1e-6 if prologue is None else prologue.norm_eps
-    norm_weight_offset = 0.0 if prologue is None else prologue.norm_weight_offset
+    norm = None if prologue is None else prologue.norm
+    norm_weight = None if norm is None else norm._weight
+    has_norm = norm is not None
+    norm_eps = 1e-6 if norm is None else norm._eps_value
+    norm_weight_offset = 0.0 if norm is None else norm._weight_offset_value
 
     x_q = torch.empty((total_rows, flat_dim), dtype=torch.int8, device=device)
     x_scale = torch.empty((total_rows, num_streams), dtype=torch.float32, device=device)

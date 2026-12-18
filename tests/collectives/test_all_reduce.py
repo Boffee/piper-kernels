@@ -24,7 +24,7 @@ from piper_kernels.collectives import (
     reduce_scatter,
 )
 from piper_kernels.collectives._collectives.reference import all_reduce_reference
-from piper_kernels.ops import linear, linear_projections, prepare_input
+from piper_kernels.ops import Norm, linear, linear_projections, prepare_input
 from piper_kernels.weights import ConvRotInt8Tensor
 
 from ._helpers import (
@@ -317,7 +317,7 @@ def test_mailbox_warmup_validation_with_fake_tensors(monkeypatch: pytest.MonkeyP
         fake_w = torch.empty((64,), dtype=torch.bfloat16, device=dev)
         with mb.warmup_only():
             with mb.warmup_only():
-                out = all_reduce(fake_x, mb, residual=fake_res, norm_weight=fake_w)
+                out = all_reduce(fake_x, mb, residual=fake_res, norm=Norm.rms(fake_w))
                 assert out.shape == (2, 64)
                 rs = reduce_scatter(fake_x, mb, dim=0)
                 assert rs.shape == (1, 64)
@@ -886,20 +886,20 @@ def _verify_live_fused_post_warmup(
                 xs[r],
                 mailboxes[r],
                 residual=res_ar[r],
-                norm_weight=nw,
-                norm_eps=1e-5,
-                norm_weight_offset=1.0,
-                norm_gate=gates[0],
-                norm_gate_type="silu",
+                norm=Norm.rms(
+                    nw,
+                    eps=1e-5,
+                    weight_offset=1.0,
+                    gate=gates[0],
+                    gate_type="silu",
+                ),
                 timeout_ns=3_000_000_000,
             )
             prep = prepare_input(
                 xs[r],
                 w1,
                 residual=res_prep[r],
-                norm_weight=nw,
-                norm_eps=1e-5,
-                norm_weight_offset=1.0,
+                norm=Norm.rms(nw, eps=1e-5, weight_offset=1.0),
                 norm_out=norm_outs[r],
                 mailbox=mailboxes[r],
                 collective_timeout_ns=3_000_000_000,
@@ -909,16 +909,14 @@ def _verify_live_fused_post_warmup(
                 xs[r],
                 [w1, w2],
                 residual=res_lp1[r],
-                norm_weight=nw,
-                norm_eps=1e-5,
+                norm=Norm.rms(nw, eps=1e-5),
                 mailbox=mailboxes[r],
             )
             linear_projections(
                 xs[r],
                 [w_dense, w1],
                 residual=res_lp2[r],
-                norm_weight=nw,
-                norm_eps=1e-5,
+                norm=Norm.rms(nw, eps=1e-5),
                 mailbox=mailboxes[r],
             )
         streams[r].synchronize()
@@ -938,11 +936,7 @@ def _verify_live_fused_post_warmup(
     exp_ar = all_reduce_reference(
         xs,
         residual=res_base,
-        norm_weight=nw,
-        norm_eps=1e-5,
-        norm_weight_offset=1.0,
-        norm_gate=gates[0],
-        norm_gate_type="silu",
+        norm=Norm.rms(nw, eps=1e-5, weight_offset=1.0, gate=gates[0], gate_type="silu"),
     )
     for r in range(2):
         assert int(mailboxes[r].status.item()) == 0
@@ -991,26 +985,19 @@ def test_mailbox_warmup_only_preloads_fused_all_reduce_and_prepare_without_launc
             mailboxes[0],
             out=out_probe,
             residual=res_probe,
-            norm_weight=nw,
-            norm_eps=1e-5,
-            norm_weight_offset=1.0,
-            norm_gate=gate1,
-            norm_gate_type="silu",
+            norm=Norm.rms(nw, eps=1e-5, weight_offset=1.0, gate=gate1, gate_type="silu"),
         )
         all_reduce(
             torch.randn((3, hidden), dtype=torch.bfloat16, device=device),
             mailboxes[0],
             residual=prefill_res_probe,
-            norm_weight=nw,
-            norm_eps=1e-5,
+            norm=Norm.rms(nw, eps=1e-5),
         )
         prepare_input(
             x1,
             w1,
             residual=res_probe,
-            norm_weight=nw,
-            norm_eps=1e-5,
-            norm_weight_offset=1.0,
+            norm=Norm.rms(nw, eps=1e-5, weight_offset=1.0),
             norm_out=norm_probe,
             mailbox=mailboxes[0],
         )
@@ -1018,16 +1005,14 @@ def test_mailbox_warmup_only_preloads_fused_all_reduce_and_prepare_without_launc
             x1,
             [w1, w2],
             residual=res_probe,
-            norm_weight=nw,
-            norm_eps=1e-5,
+            norm=Norm.rms(nw, eps=1e-5),
             mailbox=mailboxes[0],
         )
         lp_mixed = linear_projections(
             x1,
             [w_dense, w1],
             residual=res_probe,
-            norm_weight=nw,
-            norm_eps=1e-5,
+            norm=Norm.rms(nw, eps=1e-5),
             mailbox=mailboxes[0],
         )
     assert tuple(t.shape for t in lp_fused) == ((1, 32), (1, 48))
@@ -1060,7 +1045,7 @@ def test_cold_process_same_device_concurrent_launch() -> None:
     gpu_idx = SUPPORTED_GPUS[0]
     script = f"""
 import threading, torch
-from piper_kernels.ops import prepare_input
+from piper_kernels.ops import Norm, prepare_input
 from piper_kernels.collectives import (
     CollectiveMailbox, all_gather, all_reduce, barrier, collective_mailbox_specs, reduce_scatter
 )
@@ -1138,8 +1123,8 @@ for w in (2, 4):
         res_f = [torch.zeros((1, 576), dtype=torch.bfloat16, device=dev) for _ in range(w)]
         x_f = [xs[r][:1].contiguous() for r in range(w)]
         with mbs[0].warmup_only(), torch.inference_mode():
-            all_reduce(x_f[0], mbs[0], residual=res_f[0], norm_weight=nw)
-            prepare_input(x_f[0], w_i8, residual=res_f[0], norm_weight=nw, mailbox=mbs[0])
+            all_reduce(x_f[0], mbs[0], residual=res_f[0], norm=Norm.rms(nw))
+            prepare_input(x_f[0], w_i8, residual=res_f[0], norm=Norm.rms(nw), mailbox=mbs[0])
         fused_counts = [0, 0]
         def _inc(idx):
             def _hook(*_a, **_kw):
@@ -1148,8 +1133,8 @@ for w in (2, 4):
         tk.runtime.jit_post_compile_hook = _inc(0)
         tk.runtime.kernel_load_start_hook = _inc(1)
         def _fused_pipe(r):
-            all_reduce(x_f[r], mbs[r], residual=res_f[r], norm_weight=nw)
-            prepare_input(x_f[r], w_i8, residual=res_f[r], norm_weight=nw, mailbox=mbs[r])
+            all_reduce(x_f[r], mbs[r], residual=res_f[r], norm=Norm.rms(nw))
+            prepare_input(x_f[r], w_i8, residual=res_f[r], norm=Norm.rms(nw), mailbox=mbs[r])
         _run_concurrent(_fused_pipe)
         tk.runtime.jit_post_compile_hook = None
         tk.runtime.kernel_load_start_hook = None

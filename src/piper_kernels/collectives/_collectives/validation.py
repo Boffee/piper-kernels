@@ -13,7 +13,7 @@ from typing import Literal
 
 import torch
 
-from piper_kernels._rms_norm.reference import NormGateType
+from piper_kernels._rms_norm import Norm, validate_norm_instance
 from piper_kernels._triton.targets import (
     SUPPORTED_AMD_ARCHITECTURES,
     SUPPORTED_NVIDIA_ARCHITECTURES,
@@ -27,7 +27,6 @@ from piper_kernels._validation import (
     storage_byte_span,
     strided_byte_span,
     tensors_may_overlap,
-    validate_finite_float,
 )
 
 CollectiveOp = Literal["all_reduce", "reduce_scatter", "all_gather", "barrier"]
@@ -56,7 +55,6 @@ SUPPORTED_REDUCE_DTYPES: tuple[torch.dtype, ...] = (
     torch.float32,
 )
 _SUPPORTED_COPY_ELEMENT_SIZES: tuple[int, ...] = (1, 2, 4, 8)
-_VALID_NORM_GATE_TYPES = frozenset({"silu", "sigmoid"})
 LINUX_DEFAULT_TIMEOUT_NS = 2_000_000_000
 WINDOWS_DEFAULT_TIMEOUT_NS = 250_000_000
 
@@ -66,12 +64,7 @@ class AllReduceEpilogue:
     """Validated optional residual-add and RMSNorm epilogue operands for ``all_reduce``."""
 
     residual: torch.Tensor | None
-    has_rms_norm: bool
-    norm_weight: torch.Tensor | None
-    norm_eps: float
-    norm_weight_offset: float
-    norm_gate: torch.Tensor | None
-    norm_gate_type: NormGateType
+    norm: Norm | None
     out_is_residual: bool
 
 
@@ -497,7 +490,7 @@ def _validate_residual_arg(
             "residual must either be disjoint from tensor or match its exact storage span"
         )
     if spans_overlap(res_span, w_span) or spans_overlap(res_span, g_span):
-        raise ValueError("residual must be disjoint from norm_weight and norm_gate")
+        raise ValueError("residual must be disjoint from norm.weight and norm.gate")
     return res, res_span
 
 
@@ -506,47 +499,27 @@ def validate_all_reduce_epilogue(
     out_tensor: torch.Tensor | None,
     *,
     residual: torch.Tensor | None,
-    norm_weight: torch.Tensor | None,
-    norm_eps: float | None,
-    norm_weight_offset: float | None,
-    norm_gate: torch.Tensor | None,
-    norm_gate_type: NormGateType,
+    norm: Norm | None,
 ) -> AllReduceEpilogue | None:
     """Validate optional fused residual/RMSNorm args for ``all_reduce``."""
-    if norm_gate_type not in _VALID_NORM_GATE_TYPES:
-        raise ValueError(
-            f"norm_gate_type must be one of {sorted(_VALID_NORM_GATE_TYPES)}, "
-            f"got {norm_gate_type!r}"
-        )
-    has_rms_norm = any(
-        arg is not None for arg in (norm_weight, norm_eps, norm_weight_offset, norm_gate)
+    resolved_norm = (
+        None
+        if norm is None
+        else validate_norm_instance(norm, operator="all_reduce", allowed_names=("rms",))
     )
-    if not has_rms_norm and residual is None:
+    if resolved_norm is None and residual is None:
         return None
     if inp.ndim < 1:
-        raise ValueError("all_reduce with residual or norm_* requires tensor with ndim >= 1")
+        raise ValueError("all_reduce with residual or norm requires tensor with ndim >= 1")
 
-    resolved_eps = (
-        1e-6
-        if norm_eps is None
-        else validate_finite_float(norm_eps, "norm_eps must be finite and non-negative")
-    )
-    if resolved_eps < 0.0:
-        raise ValueError(f"norm_eps must be non-negative, got {resolved_eps}")
-    resolved_offset = (
-        0.0
-        if norm_weight_offset is None
-        else validate_finite_float(norm_weight_offset, "norm_weight_offset must be a finite float")
-    )
-    if resolved_offset != 0.0 and norm_weight is None:
-        raise ValueError("norm_weight_offset requires norm_weight to be provided")
-
+    norm_weight = None if resolved_norm is None else resolved_norm._weight
+    norm_gate = None if resolved_norm is None else resolved_norm._gate
     allowed_aux_dtypes = (inp.dtype, torch.float32)
     w_span = (
         strided_byte_span(
             _validate_aux_tensor(
                 norm_weight,
-                name="norm_weight",
+                name="norm.weight",
                 device=inp.device,
                 allowed_dtypes=allowed_aux_dtypes,
                 expected_shape=(inp.shape[-1],),
@@ -559,7 +532,7 @@ def validate_all_reduce_epilogue(
         strided_byte_span(
             _validate_aux_tensor(
                 norm_gate,
-                name="norm_gate",
+                name="norm.gate",
                 device=inp.device,
                 allowed_dtypes=allowed_aux_dtypes,
                 expected_shape=tuple(inp.shape),
@@ -578,23 +551,18 @@ def validate_all_reduce_epilogue(
     if out_tensor is not None:
         out_span = storage_byte_span(out_tensor)
         if spans_overlap(out_span, w_span) or spans_overlap(out_span, g_span):
-            raise ValueError("out must be disjoint from norm_weight and norm_gate")
+            raise ValueError("out must be disjoint from norm.weight and norm.gate")
         if res_span is not None and spans_overlap(out_span, res_span):
-            if has_rms_norm or out_span != res_span:
+            if resolved_norm is not None or out_span != res_span:
                 raise ValueError(
-                    "out must be disjoint from residual when norm_* is enabled "
+                    "out must be disjoint from residual when norm is enabled "
                     "and must not partially overlap residual"
                 )
             out_is_residual = True
 
     return AllReduceEpilogue(
         residual=residual,
-        has_rms_norm=has_rms_norm,
-        norm_weight=norm_weight,
-        norm_eps=resolved_eps,
-        norm_weight_offset=resolved_offset,
-        norm_gate=norm_gate,
-        norm_gate_type=norm_gate_type,
+        norm=resolved_norm,
         out_is_residual=out_is_residual,
     )
 

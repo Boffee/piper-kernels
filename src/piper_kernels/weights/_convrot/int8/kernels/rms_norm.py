@@ -9,6 +9,7 @@ from __future__ import annotations
 import triton
 import triton.language as tl
 
+from piper_kernels._rms_norm.kernels import eval_norm_gate
 from piper_kernels._triton.collectives import (
     _advance_step,
     _all_reduce_canonical_sum,
@@ -41,6 +42,20 @@ def _load_and_update_residual(
 
 
 @triton.jit
+def _load_norm_gate_act(
+    gate_ptr,
+    g_row_off,
+    offs_i64,
+    mask,
+    gate_is_sigmoid: tl.constexpr,
+    gate_broadcast_width: tl.constexpr = 1,
+):
+    g_offs = offs_i64 if gate_broadcast_width == 1 else (offs_i64 // gate_broadcast_width)
+    g_vals = tl.load(gate_ptr + g_row_off + g_offs, mask=mask, other=0.0).to(tl.float32)
+    return eval_norm_gate(g_vals, gate_is_sigmoid)
+
+
+@triton.jit
 def _apply_norm_scale_gate(
     vals,
     w_ptr,
@@ -63,10 +78,9 @@ def _apply_norm_scale_gate(
             w_vals = w_vals + weight_offset
         vals = vals * w_vals
     if has_norm_gate:
-        g_offs = offs_i64 if gate_broadcast_width == 1 else (offs_i64 // gate_broadcast_width)
-        g_vals = tl.load(gate_ptr + g_row_off + g_offs, mask=mask, other=0.0).to(tl.float32)
-        g_act = tl.sigmoid(g_vals) if gate_is_sigmoid else (g_vals * tl.sigmoid(g_vals))
-        vals = vals * g_act
+        vals = vals * _load_norm_gate_act(
+            gate_ptr, g_row_off, offs_i64, mask, gate_is_sigmoid, gate_broadcast_width
+        )
     return tl.where(mask, vals, 0.0)
 
 
@@ -106,6 +120,7 @@ def _norm_rotate_quantize_tile(
     reciprocal_scale: tl.constexpr,
     gate_broadcast_width: tl.constexpr = 1,
     use_warp32: tl.constexpr = False,
+    norm_before_gate: tl.constexpr = True,
 ):
     """Apply optional residual add, RMSNorm, optional gate, ConvRot, and INT8 quantize."""
     if has_residual:
@@ -114,6 +129,10 @@ def _norm_rotate_quantize_tile(
         tl.store(res_ptr + r_row_off + offs_i64, h_vals, mask=mask)
         vals = h_vals.to(tl.float32)
     if has_rms_norm:
+        if has_norm_gate and not norm_before_gate:
+            vals = vals * _load_norm_gate_act(
+                gate_ptr, g_row_off, offs_i64, mask, gate_is_sigmoid, gate_broadcast_width
+            )
         vals = tl.where(mask, vals, 0.0)
         inv_rms = tl.rsqrt(tl.sum(vals * vals, axis=0) / tl.cast(row_width, tl.float32) + eps)
         vals = vals * inv_rms
@@ -130,7 +149,7 @@ def _norm_rotate_quantize_tile(
             weight_offset,
             has_norm_weight,
             has_norm_weight_offset,
-            has_norm_gate,
+            has_norm_gate and (norm_before_gate or not has_rms_norm),
             gate_is_sigmoid,
             gate_broadcast_width,
         )
@@ -195,6 +214,7 @@ def _rms_norm_rotate_quantize_two_pass(
     reciprocal_scale: tl.constexpr,
     gate_broadcast_width: tl.constexpr = 1,
     use_warp32: tl.constexpr = False,
+    norm_before_gate: tl.constexpr = True,
 ):
     # Linearity of Hadamard rotation lets Pass 1 measure the unnormalized rotated row maximum
     # alongside sum_sq, then scale by inv_rms once before Pass 2 quantizes.
@@ -209,6 +229,11 @@ def _rms_norm_rotate_quantize_two_pass(
             x_ptr, res_ptr, x_row_off, r_row_off, offs_i64, mask, has_residual
         )
         if has_rms_norm:
+            if has_norm_gate and not norm_before_gate:
+                vals = vals * _load_norm_gate_act(
+                    gate_ptr, g_row_off, offs_i64, mask, gate_is_sigmoid, gate_broadcast_width
+                )
+            vals = tl.where(mask, vals, 0.0)
             sum_sq += tl.sum(vals * vals, axis=0)
         if not has_static_scale:
             y_vals = (
@@ -224,7 +249,7 @@ def _rms_norm_rotate_quantize_two_pass(
                     weight_offset,
                     has_norm_weight,
                     has_norm_weight_offset,
-                    has_norm_gate,
+                    has_norm_gate and (norm_before_gate or not has_rms_norm),
                     gate_is_sigmoid,
                     gate_broadcast_width,
                 )
@@ -258,6 +283,10 @@ def _rms_norm_rotate_quantize_two_pass(
         mask = offs < row_width
         vals = tl.load(src_ptr + src_row_off + offs_i64, mask=mask, other=0.0).to(tl.float32)
         if has_rms_norm:
+            if has_norm_gate and not norm_before_gate:
+                vals = vals * _load_norm_gate_act(
+                    gate_ptr, g_row_off, offs_i64, mask, gate_is_sigmoid, gate_broadcast_width
+                )
             vals = vals * inv_rms
         if has_rms_norm or has_norm_gate:
             vals = _apply_norm_scale_gate(
@@ -272,7 +301,7 @@ def _rms_norm_rotate_quantize_two_pass(
                 weight_offset,
                 has_norm_weight,
                 has_norm_weight_offset,
-                has_norm_gate,
+                has_norm_gate and (norm_before_gate or not has_rms_norm),
                 gate_is_sigmoid,
                 gate_broadcast_width,
             )
@@ -332,6 +361,7 @@ def _grouped_in_row_single_pass(
     accelerator_backend: tl.constexpr,
     reciprocal_scale: tl.constexpr,
     use_warp32: tl.constexpr = False,
+    norm_before_gate: tl.constexpr = True,
 ):
     """Single-pass grouped RMSNorm + ConvRot + INT8 for rows with ``block_g * block_k <= 8192``."""
     offs_g = tl.arange(0, block_g)[:, None]
@@ -347,6 +377,12 @@ def _grouped_in_row_single_pass(
         vals = h_vals.to(tl.float32)
     vals = tl.where(mask, vals, 0.0)
     if has_rms_norm:
+        if has_norm_gate and not norm_before_gate:
+            vals = tl.where(
+                mask,
+                vals * _load_norm_gate_act(gate_ptr, g_row_off, elem_off, mask, gate_is_sigmoid),
+                0.0,
+            )
         inv_rms = tl.rsqrt(tl.sum(vals * vals, axis=1) / group_dim + eps)[:, None]
         vals = vals * inv_rms
         if has_norm_weight:
@@ -355,10 +391,8 @@ def _grouped_in_row_single_pass(
             if has_norm_weight_offset:
                 w_vals = w_vals + weight_offset
             vals = vals * w_vals
-        if has_norm_gate:
-            g_vals = tl.load(gate_ptr + g_row_off + elem_off, mask=mask, other=0.0).to(tl.float32)
-            g_act = tl.sigmoid(g_vals) if gate_is_sigmoid else (g_vals * tl.sigmoid(g_vals))
-            vals = vals * g_act
+        if has_norm_gate and norm_before_gate:
+            vals = vals * _load_norm_gate_act(gate_ptr, g_row_off, elem_off, mask, gate_is_sigmoid)
         vals = tl.where(mask, vals, 0.0)
         if has_norm_out:
             tl.store(
@@ -432,6 +466,7 @@ def convrot_int8_rms_norm_rotate_quantize_rows_kernel(
     gate_broadcast_width: tl.constexpr = 1,
     use_warp32: tl.constexpr = False,
     pdl_launch_dependents: tl.constexpr = False,
+    norm_before_gate: tl.constexpr = True,
 ):
     """Fuse optional in-place residual add, RMSNorm, input gate, ConvRot, and INT8 quantize."""
     gdc_launch_dependents(pdl_launch_dependents, 8)
@@ -502,6 +537,7 @@ def convrot_int8_rms_norm_rotate_quantize_rows_kernel(
             accelerator_backend=accelerator_backend,
             reciprocal_scale=reciprocal_scale,
             use_warp32=use_warp32,
+            norm_before_gate=norm_before_gate,
         )
     else:
         w_group_off = (
@@ -547,6 +583,7 @@ def convrot_int8_rms_norm_rotate_quantize_rows_kernel(
                 reciprocal_scale=reciprocal_scale,
                 gate_broadcast_width=gate_broadcast_width,
                 use_warp32=use_warp32,
+                norm_before_gate=norm_before_gate,
             )
         else:
             _rms_norm_rotate_quantize_two_pass(
@@ -583,6 +620,7 @@ def convrot_int8_rms_norm_rotate_quantize_rows_kernel(
                 reciprocal_scale=reciprocal_scale,
                 gate_broadcast_width=gate_broadcast_width,
                 use_warp32=use_warp32,
+                norm_before_gate=norm_before_gate,
             )
 
 
@@ -656,6 +694,7 @@ def convrot_int8_all_reduce_rms_norm_rotate_quantize_rows_kernel(
     reciprocal_scale: tl.constexpr = False,
     use_warp32: tl.constexpr = False,
     pdl_launch_dependents: tl.constexpr = False,
+    norm_before_gate: tl.constexpr = True,
 ):
     """Single-CTA-per-row fused ``all_reduce (+ residual) (+ rms_norm) + ConvRot + INT8``."""
     if tl.load(state_ptr + 2) != 0:
@@ -746,6 +785,7 @@ def convrot_int8_all_reduce_rms_norm_rotate_quantize_rows_kernel(
             accelerator_backend=accelerator_backend,
             reciprocal_scale=reciprocal_scale,
             use_warp32=use_warp32,
+            norm_before_gate=norm_before_gate,
         )
     else:
         tl.atomic_store(state_ptr + 2, base_step, sem="release", scope="gpu")

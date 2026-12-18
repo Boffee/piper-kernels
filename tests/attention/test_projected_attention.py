@@ -21,7 +21,7 @@ from piper_kernels.attention import (
     sparse_piper_attention,
     sparse_piper_coarse_residual,
 )
-from piper_kernels.ops import prepare_input
+from piper_kernels.ops import Norm, prepare_input
 from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor, QuantizedWeight
 from piper_kernels.weights.trellis import TrellisLayout
 
@@ -1105,7 +1105,7 @@ def test_gpu_convrot_int8_dense_cross_attn_head_slices_and_residuals() -> None:
 
     # 2) Aliasing safety: residual=x, out=x with broadcast [B, 1, H] gate + PreparedActivation
     norm_w = torch.randn(dim, device="cuda", dtype=torch.bfloat16) * 0.1 + 1.0
-    prep = prepare_input(x, qw, norm_weight=norm_w, norm_eps=1e-5)
+    prep = prepare_input(x, qw, norm=Norm.rms(norm_w, eps=1e-5))
     b1h_gate = torch.randn(b, 1, dim, device="cuda", dtype=torch.bfloat16) * 0.5
     normed = functional.rms_norm(x.float(), (dim,), norm_w.float(), 1e-5).to(dtype=torch.bfloat16)
     expected_alias = _reference_dense_projected_attention(

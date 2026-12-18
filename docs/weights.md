@@ -522,28 +522,29 @@ q, k, v = linear_projections(x, [(w_q, b_q), (w_k, b_k), (w_v, b_v)])
   `Activation.gelu_tanh(input_softcap=...)`, or `Activation.relu2(input_softcap=...)`), fusing
   activation, rotation, and quantization into a single preparation pass where supported.
 - `prepare_input` (for both 2-D linear and 3-D stacked MoE weights) and `linear_projections` also
-  accept optional fused pre-norm and in-place residual-add parameters (`residual`, `norm_weight`,
-  `norm_eps`, `norm_weight_offset`, `norm_gate`, `norm_gate_type`), mutually exclusive with
-  `activation` and `input_gate`, or optional ungated input gating (`input_gate`,
-  `input_gate_type` in `{"sigmoid", "silu"}`, defaulting to `"sigmoid"`, mutually exclusive with
-  `norm_*` and `activation`) as well as optional GPU collective parameters (`mailbox`,
-  `collective_timeout_ns`) for single-node tensor parallelism (`prepare_input` also accepts
-  `norm_out` to materialize the pre-rotation normalized hidden state for MoE routers or
-  Hyper-Connections stream mixing while emitting the rotated INT8 snapshot for projections).
+  accept optional fused pre-norm (`norm=Norm.rms(...)`, supporting optional `weight`, `eps`,
+  `weight_offset`, `gate`, `gate_type`, and `norm_before_gate`) and in-place residual-add
+  (`residual`) parameters, mutually exclusive with `activation` and `input_gate`, or optional
+  ungated input gating (`input_gate`, `input_gate_type` in `{"sigmoid", "silu"}`, defaulting to
+  `"sigmoid"`, mutually exclusive with `norm` and `activation`) as well as optional GPU collective
+  parameters (`mailbox`, `collective_timeout_ns`) for single-node tensor parallelism
+  (`prepare_input` also accepts `norm_out` to materialize the pre-rotation normalized hidden state
+  for MoE routers or Hyper-Connections stream mixing while emitting the rotated INT8 snapshot for
+  projections).
   `input_gate` accepts strided `float16`/`bfloat16`/`float32` (plus `float64` for FP64 unquantized
   inputs) tensors matching `input`'s leading shape with last dimension `G` dividing `in_features`
   (`K`)—covering elementwise `[..., K]` (e.g., Qwen3.5 / QSA `o_proj` gating) and per-head/group
   scalar broadcast `[..., G]`—applying `x * sigmoid/silu(input_gate)` in FP32 (or FP64 for FP64
   unquantized inputs, differentiable on unquantized 2-D weights) right before encoding, fused into the single
   `ConvRot + INT8` preparation pass on GPU for both `ConvRotInt8Tensor` and `ConvRotTrellisTensor`.
-  `norm_weight` may be 1-D `[H]` or grouped 2-D `[G, H]`; grouped `[G, H]` weights normalize each
+  The `weight` passed to `Norm.rms` may be 1-D `[H]` or grouped 2-D `[G, H]`; grouped `[G, H]` weights normalize each
   group independently over `H` and compose with both per-group weights `[out, H]` and flattened
   weights `[out, G * H]` (accepting either `[..., G, H]` or flattened `[..., G * H]` inputs). When
   `residual` is provided (inference-only), `residual` is updated in place to
   `(residual.float() + x.float()).to(residual.dtype)` (where `x` is the all-reduced tensor when
   `mailbox` is provided) before normalization and encoding, matching
   `piper_kernels.ops.rms_norm(..., residual=residual)` (`residual` and `norm_out` must have no internal
-  element aliasing and must not overlap weights, biases, `norm_weight`, `norm_gate`, each other, or
+  element aliasing and must not overlap weights, biases, `Norm.rms` `weight` or `gate`, each other, or
   partially-overlapping views of `input`; an identical full alias with `input` is allowed). On
   supported GPUs, 2-D and 3-D `ConvRotInt8Tensor` and `ConvRotTrellisTensor` weights
   fuse `(residual_add +) rms_norm (+ gate + norm_out) + ConvRot + INT8 quantize` into a single
@@ -563,11 +564,11 @@ q, k, v = linear_projections(x, [(w_q, b_q), (w_k, b_k), (w_v, b_v)])
   `piper_kernels.ops.hc_gate_mix(gate, input)` computes FP32-accumulated
   `(sigmoid(gate) * input).mean(dim=-2)` over `[..., G, H]` streams (accepting `[..., G, H]` or
   flattened `[..., G * H]` gates), and
-  `piper_kernels.ops.hc_prepare(input, down_weight, up_weight, *, down_bias=None, up_bias=None, inject_weight=None, inject_bias=None, activation="silu", down_scale=None, residual=None, residual_scale=None, residual_scale_mode="identity", residual_aux=None, residual_aux_gate=None, norm_weight=None, norm_eps=None, norm_weight_offset=None)`
+  `piper_kernels.ops.hc_prepare(input, down_weight, up_weight, *, down_bias=None, up_bias=None, inject_weight=None, inject_bias=None, activation="silu", down_scale=None, residual=None, residual_scale=None, residual_scale_mode="identity", residual_aux=None, residual_aux_gate=None, norm=None)`
   optionally fuses the same in-place stream `residual` combine (`residual_scale`,
   `residual_scale_mode` in `{"identity", "hc_sigmoid"}`, `residual_aux`, `residual_aux_gate`)
-  and per-stream `RMSNorm` (`norm_weight` 1-D `[H]` or grouped 2-D `[G, H]`, `norm_eps`,
-  `norm_weight_offset`) prologue as `rms_norm` into the low-rank bottleneck projection
+  and per-stream `Norm.rms` (`weight` 1-D `[H]` or grouped 2-D `[G, H]`, `eps`,
+  `weight_offset`) prologue as `rms_norm` into the low-rank bottleneck projection
   (`[R, G * H]` multiplied in FP32 by finite `down_scale` before `down_bias` and optional
   SiLU -> `[G * H, R]`), `sigmoid` gating, stream mean reduction,
   and optional residual write-gate projection (`inject_weight: [G, G * H]`, unscaled by
@@ -593,7 +594,7 @@ q, k, v = linear_projections(x, [(w_q, b_q), (w_k, b_k), (w_v, b_v)])
   `group_size`. A single `prepare_input` call can be passed directly as `input` to `linear`,
   `linear_projections`, `piper_kernels.ops.ffn`, `piper_kernels.ops.moe_ffn`, and
   `piper_kernels.attention.projected_attention` with bit-exact parity. Quantized
-  input preparation and fused `norm_*` options raise `ValueError` on CPU without mutating
+  input preparation and fused `norm` options raise `ValueError` on CPU without mutating
   `residual`.
 - `linear_projections` validates all sibling operands up front, deduplicates preparation
   by `(format, logical_dtype, group_size, input_scale_source)`,

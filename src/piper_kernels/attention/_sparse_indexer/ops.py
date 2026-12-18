@@ -7,6 +7,7 @@ from typing import Literal, NoReturn, overload
 
 import torch
 
+from piper_kernels._rms_norm import Norm
 from piper_kernels._validation import (
     PrevalidationSlot,
     is_fake_or_compiling,
@@ -452,16 +453,14 @@ def update_sparse_indexer_keys_(
     start_pos: int | torch.Tensor = 0,
     cos: torch.Tensor | None = None,
     sin: torch.Tensor | None = None,
-    norm_weight: torch.Tensor | None = None,
-    norm_eps: float = 1e-6,
-    norm_weight_offset: float = 0.0,
+    norm: Norm | None = None,
 ) -> torch.Tensor:
     """Compress raw indexer keys in ``k_group``-token blocks into ``cache`` in place.
 
     Averages raw un-normed, un-rotated keys across each complete ``k_group``-token block in
-    FP32 first, then applies optional RMSNorm (``norm_weight_offset + norm_weight``, default
-    ``norm_weight_offset=0.0``; pass ``1.0`` for zero-centered ``1 + weight``) and optional
-    group-start split-half M-RoPE using the first token's ``(cos, sin)`` of that block.
+    FP32 first, then applies optional ungated :meth:`Norm.rms` (supporting optional 1-D
+    ``weight`` and ``weight_offset``) and optional group-start split-half M-RoPE using the
+    first token's ``(cos, sin)`` of that block.
 
     Maintains open-group raw keys and group-start ``(cos, sin)`` in ``cache``'s circular tail
     rings indexed by ``pos % tail_ring_size`` and
@@ -481,10 +480,8 @@ def update_sparse_indexer_keys_(
         cos: Optional rotary cosines of shape ``[batch_or_1, seq_len, rope_dim]`` (even
             ``rope_dim <= head_dim``). Must be paired with ``sin``.
         sin: Optional rotary sines matching ``cos`` in shape, dtype, and device.
-        norm_weight: Optional 1-D RMSNorm weight of shape ``[head_dim]`` on ``cache.device``.
-        norm_eps: Nonnegative finite RMSNorm epsilon (default ``1e-6``).
-        norm_weight_offset: Additive offset applied to ``norm_weight`` (default ``0.0`` for
-            standard RMSNorm; pass ``1.0`` for zero-centered ``1 + weight``).
+        norm: Optional ungated :meth:`Norm.rms` specification applied after block averaging
+            (optional 1-D ``weight`` of shape ``[head_dim]`` on ``cache.device``).
 
     Returns:
         Contiguous 1-D ``int32`` tensor of shape ``[batch]`` giving the effective number of
@@ -495,7 +492,7 @@ def update_sparse_indexer_keys_(
     if not isinstance(cache, SparseIndexerKeyCache):
         raise TypeError(f"cache must be a SparseIndexerKeyCache, got {type(cache).__name__}")
 
-    start_pos_tensor, start_pos_scalar, resolved_eps, resolved_offset = validate_update_keys_inputs(
+    start_pos_tensor, start_pos_scalar, resolved_norm = validate_update_keys_inputs(
         raw_keys,
         pooled_keys=cache.pooled_keys,
         k_group=cache.k_group,
@@ -506,10 +503,11 @@ def update_sparse_indexer_keys_(
         start_pos=start_pos,
         cos=cos,
         sin=sin,
-        norm_weight=norm_weight,
-        norm_eps=norm_eps,
-        norm_weight_offset=norm_weight_offset,
+        norm=norm,
     )
+    norm_weight = None if resolved_norm is None else resolved_norm._weight
+    norm_eps = 1e-6 if resolved_norm is None else resolved_norm._eps_value
+    norm_weight_offset = 0.0 if resolved_norm is None else resolved_norm._weight_offset_value
 
     all_tensors = (
         raw_keys,
@@ -552,9 +550,10 @@ def update_sparse_indexer_keys_(
         start_pos_scalar=start_pos_scalar,
         cos=cos,
         sin=sin,
+        has_norm=resolved_norm is not None,
         norm_weight=norm_weight,
-        norm_eps=resolved_eps,
-        norm_weight_offset=resolved_offset,
+        norm_eps=norm_eps,
+        norm_weight_offset=norm_weight_offset,
     )
 
 

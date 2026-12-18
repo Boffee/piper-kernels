@@ -17,6 +17,7 @@ from torch.autograd import forward_ad
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.ops import (
     GraphWorkspace,
+    Norm,
     hc_gate_mix,
     hc_prepare,
     mhc_combine,
@@ -1901,8 +1902,7 @@ def _make_prologue_inputs(
             * 0.5,
             "residual_scale": torch.randn(rows, num_streams, device=device, dtype=dtype) * 0.5,
             "residual_scale_mode": "hc_sigmoid",
-            "norm_weight": 1.0 + 0.1 * torch.randn(hidden_dim, device=device, dtype=dtype),
-            "norm_eps": 1e-6,
+            "norm": Norm.rms(1.0 + 0.1 * torch.randn(hidden_dim, device=device, dtype=dtype)),
         }
     if mode == "full_aux_grouped_offset":
         x = torch.randn(rows, hidden_dim, device=device, dtype=dtype) * 0.5
@@ -1913,9 +1913,11 @@ def _make_prologue_inputs(
             "residual_scale_mode": "identity",
             "residual_aux": torch.randn(rows, hidden_dim, device=device, dtype=dtype) * 0.25,
             "residual_aux_gate": torch.randn(rows, 1, device=device, dtype=dtype) * 0.5,
-            "norm_weight": 0.1 * torch.randn(num_streams, hidden_dim, device=device, dtype=dtype),
-            "norm_eps": 1e-5,
-            "norm_weight_offset": 1.0,
+            "norm": Norm.rms(
+                0.1 * torch.randn(num_streams, hidden_dim, device=device, dtype=dtype),
+                eps=1e-5,
+                weight_offset=1.0,
+            ),
         }
     if mode == "residual_hc_sigmoid_aux_only":
         x = torch.randn(rows, hidden_dim, device=device, dtype=dtype) * 0.5
@@ -1934,9 +1936,9 @@ def _make_prologue_inputs(
             * 0.5,
         }
     if mode == "norm_only_no_weight":
-        return x, {"norm_eps": 1e-6}
+        return x, {"norm": Norm.rms()}
     assert mode == "norm_weight_only"
-    return x, {"norm_weight": 1.0 + 0.1 * torch.randn(hidden_dim, device=device, dtype=dtype)}
+    return x, {"norm": Norm.rms(1.0 + 0.1 * torch.randn(hidden_dim, device=device, dtype=dtype))}
 
 
 def _assert_fused_prologue_launches(
@@ -2188,14 +2190,15 @@ def test_hc_prepare_fused_prologue_convrot_int8_parity_and_launches(
     if mode == "qwen4_hc_sigmoid" and rows <= 6:
         assert res_2op is not None
         assert res_gpu is not None
-        nw = prologue["norm_weight"]
+        norm_spec = prologue["norm"]
         rs = prologue["residual_scale"]
-        assert isinstance(nw, torch.Tensor)
+        assert isinstance(norm_spec, Norm)
+        assert isinstance(norm_spec._weight, torch.Tensor)
         assert isinstance(rs, torch.Tensor)
         with torch.inference_mode():
             normed = rms_norm(
                 x,
-                nw,
+                norm_spec._weight,
                 eps=1e-6,
                 residual=res_2op,
                 residual_scale=rs,
@@ -2267,9 +2270,7 @@ def test_hc_prepare_fused_prologue_dense_parity_and_autograd(
             residual_scale_mode="hc_sigmoid",
             residual_aux=raux,
             residual_aux_gate=ragate,
-            norm_weight=nw,
-            norm_eps=1e-6,
-            norm_weight_offset=0.5,
+            norm=Norm.rms(nw, eps=1e-6, weight_offset=0.5),
         )
         o_ref, i_ref = hc_prepare_reference(
             x,
@@ -2281,9 +2282,7 @@ def test_hc_prepare_fused_prologue_dense_parity_and_autograd(
             residual_scale_mode="hc_sigmoid",
             residual_aux=raux,
             residual_aux_gate=ragate,
-            norm_weight=nw,
-            norm_eps=1e-6,
-            norm_weight_offset=0.5,
+            norm=Norm.rms(nw, eps=1e-6, weight_offset=0.5),
         )
     rtol, atol = standard_dtype_tolerance(dtype)
     torch.testing.assert_close(o_res_only, o_res_ref, rtol=rtol, atol=atol)
@@ -2292,13 +2291,13 @@ def test_hc_prepare_fused_prologue_dense_parity_and_autograd(
     torch.testing.assert_close(i_gpu, i_ref, rtol=rtol, atol=atol)
     torch.testing.assert_close(res_gpu, res_ref, rtol=rtol, atol=atol)
 
-    # Dense weights + norm_weight without residual supports autograd cleanly.
+    # Dense weights + norm without residual supports autograd cleanly.
     if dtype is torch.float32:
         xg = torch.randn(2, num_streams, hidden_dim, device=device, dtype=dtype, requires_grad=True)
         nwg = nw.detach().clone().requires_grad_(True)
         wdg = wd.detach().clone().requires_grad_(True)
         wug = wu.detach().clone().requires_grad_(True)
-        out = hc_prepare(xg, wdg, wug, norm_weight=nwg, norm_eps=1e-6)
+        out = hc_prepare(xg, wdg, wug, norm=Norm.rms(nwg, eps=1e-6))
         out.sum().backward()
         for t in (xg, nwg, wdg, wug):
             assert t.grad is not None
@@ -2335,8 +2334,7 @@ def test_hc_prepare_fused_prologue_compile(device: str) -> None:
             residual=res_in,
             residual_scale=rscale_in,
             residual_scale_mode="hc_sigmoid",
-            norm_weight=w_norm,
-            norm_eps=1e-6,
+            norm=Norm.rms(w_norm, eps=1e-6),
         )
 
     for dynamic, row_list in ((True, (3, 4, 19, 48)), (False, (1,))):
@@ -2358,8 +2356,7 @@ def test_hc_prepare_fused_prologue_compile(device: str) -> None:
                     residual=rc_ref,
                     residual_scale=sc,
                     residual_scale_mode="hc_sigmoid",
-                    norm_weight=nw,
-                    norm_eps=1e-6,
+                    norm=Norm.rms(nw, eps=1e-6),
                 )
                 torch.testing.assert_close(out_c, ref_o, rtol=rtol, atol=atol)
                 torch.testing.assert_close(inj_c, ref_i, rtol=rtol, atol=atol)
@@ -2449,7 +2446,7 @@ def test_hc_prepare_fused_prologue_cudagraph(device: str) -> None:
 
     for rows in (1, 4):
         for with_norm in (True, False):
-            norm_kw: dict[str, object] = {"norm_weight": nw, "norm_eps": 1e-6} if with_norm else {}
+            norm_kw: dict[str, object] = {"norm": Norm.rms(nw, eps=1e-6)} if with_norm else {}
             with torch.inference_mode():
                 gx = torch.randn(rows, hidden_dim, device=device, dtype=dtype) * 0.5
                 gr = torch.randn(rows, num_streams, hidden_dim, device=device, dtype=dtype) * 0.5
@@ -2522,8 +2519,7 @@ def test_hc_prepare_fused_prologue_validation_cpu_and_autograd() -> None:
             residual=cres,
             residual_scale=crscale,
             residual_scale_mode="hc_sigmoid",
-            norm_weight=cnw,
-            norm_eps=1e-6,
+            norm=Norm.rms(cnw, eps=1e-6),
         )
     torch.testing.assert_close(cres, cres_orig, rtol=0.0, atol=0.0)
 
@@ -2540,11 +2536,15 @@ def test_hc_prepare_fused_prologue_validation_cpu_and_autograd() -> None:
             residual_aux_gate=torch.ones(2, num_streams, dtype=torch.bfloat16),
         )
     with pytest.raises(ValueError, match="weight_offset requires weight"):
-        hc_prepare(cx_stream, cwd, cwu, norm_weight_offset=1.0)
+        Norm.rms(weight_offset=1.0)
     with pytest.raises(ValueError, match="finite"):
-        hc_prepare(cx_stream, cwd, cwu, norm_eps=float("nan"))
+        Norm.rms(eps=float("nan"))
     with pytest.raises(ValueError, match="non-negative"):
-        hc_prepare(cx_stream, cwd, cwu, norm_eps=-1e-5)
+        Norm.rms(eps=-1e-5)
+    with pytest.raises(ValueError, match=r"does not support Norm\.layer"):
+        hc_prepare(cx_stream, cwd, cwu, norm=Norm.layer(cnw))
+    with pytest.raises(ValueError, match="does not support gated Norm"):
+        hc_prepare(cx_stream, cwd, cwu, norm=Norm.rms(cnw, gate=torch.ones_like(cx_stream)))
     with pytest.raises(ValueError, match="residual_scale_mode"):
         hc_prepare(
             cx_branch,
@@ -2594,8 +2594,7 @@ def test_hc_prepare_fused_prologue_meta_and_fake() -> None:
         residual=mres,
         residual_scale=mrscale,
         residual_scale_mode="hc_sigmoid",
-        norm_weight=mnw,
-        norm_eps=1e-6,
+        norm=Norm.rms(mnw, eps=1e-6),
     )
     assert (mo.shape, mi.shape, mo.device.type) == ((2, 3, hidden_dim), (2, 3, num_streams), "meta")
 
@@ -2623,8 +2622,7 @@ def test_hc_prepare_fused_prologue_meta_and_fake() -> None:
             residual=fres,
             residual_scale=frscale,
             residual_scale_mode="hc_sigmoid",
-            norm_weight=fnw,
-            norm_eps=1e-6,
+            norm=Norm.rms(fnw, eps=1e-6),
         )
         assert fo.shape == (4, hidden_dim)
 
@@ -2654,10 +2652,10 @@ def test_hc_prepare_fused_prologue_strided_residual(device: str) -> None:
         torch.testing.assert_close(backing_gpu, backing_ref, rtol=1e-2, atol=1e-2)
 
         o2, i2 = hc_prepare(
-            x_stream, wd, wu, inject_weight=wi, residual=res_gpu, norm_weight=nw, norm_eps=1e-6
+            x_stream, wd, wu, inject_weight=wi, residual=res_gpu, norm=Norm.rms(nw, eps=1e-6)
         )
         r2, ri2 = hc_prepare_reference(
-            x_stream, wd, wu, inject_weight=wi, residual=res_ref, norm_weight=nw, norm_eps=1e-6
+            x_stream, wd, wu, inject_weight=wi, residual=res_ref, norm=Norm.rms(nw, eps=1e-6)
         )
         torch.testing.assert_close(o2, r2, rtol=rtol, atol=atol)
         torch.testing.assert_close(i2, ri2, rtol=rtol, atol=atol)
@@ -2837,9 +2835,7 @@ def test_hc_prepare_convrot_int8_down_scale_parity_and_prologue(
                     residual=res_gpu,
                     residual_scale=res_scale,
                     residual_scale_mode="hc_sigmoid",
-                    norm_weight=nw,
-                    norm_eps=1e-6,
-                    norm_weight_offset=1.0,
+                    norm=Norm.rms(nw, eps=1e-6, weight_offset=1.0),
                 )
             )
             ref_out, ref_inj = hc_prepare_reference(
@@ -2854,9 +2850,7 @@ def test_hc_prepare_convrot_int8_down_scale_parity_and_prologue(
                 residual=res_ref,
                 residual_scale=res_scale,
                 residual_scale_mode="hc_sigmoid",
-                norm_weight=nw,
-                norm_eps=1e-6,
-                norm_weight_offset=1.0,
+                norm=Norm.rms(nw, eps=1e-6, weight_offset=1.0),
             )
             _, inj_unscaled = hc_prepare(
                 branch_x,
@@ -2870,9 +2864,7 @@ def test_hc_prepare_convrot_int8_down_scale_parity_and_prologue(
                 residual=res_unscaled,
                 residual_scale=res_scale,
                 residual_scale_mode="hc_sigmoid",
-                norm_weight=nw,
-                norm_eps=1e-6,
-                norm_weight_offset=1.0,
+                norm=Norm.rms(nw, eps=1e-6, weight_offset=1.0),
             )
             torch.testing.assert_close(res_gpu, res_ref, rtol=1e-2, atol=1e-2)
         else:

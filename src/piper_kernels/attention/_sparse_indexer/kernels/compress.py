@@ -126,6 +126,7 @@ def sparse_indexer_compress_keys_kernel(
     weight_offset,
     has_tail: tl.constexpr,
     has_norm: tl.constexpr,
+    has_norm_weight: tl.constexpr,
     has_rope: tl.constexpr,
     has_start_pos_tensor: tl.constexpr,
     quantize_int8: tl.constexpr,
@@ -179,8 +180,12 @@ def sparse_indexer_compress_keys_kernel(
         if has_norm:
             sq = tl.sum(tl.where(d_mask, pooled * pooled, 0.0), axis=0)
             inv_rms = tl.rsqrt(sq / _as_f32(idx_dim) + norm_eps)
-            w = weight_offset + tl.load(norm_w_ptr + d_i64, mask=d_mask, other=0.0).to(tl.float32)
-            pooled = (pooled * inv_rms) * w
+            pooled = pooled * inv_rms
+            if has_norm_weight:
+                w = weight_offset + tl.load(norm_w_ptr + d_i64, mask=d_mask, other=0.0).to(
+                    tl.float32
+                )
+                pooled = pooled * w
 
         if has_rope:
             if has_tail and g_idx == 0 and old_tail_len > 0:

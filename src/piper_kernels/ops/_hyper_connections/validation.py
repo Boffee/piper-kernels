@@ -7,7 +7,12 @@ from dataclasses import dataclass
 import torch
 from torch._subclasses.fake_tensor import FakeTensor
 
-from piper_kernels._rms_norm import ResidualScaleMode, validate_rms_norm
+from piper_kernels._rms_norm import (
+    Norm,
+    ResidualScaleMode,
+    validate_norm_instance,
+    validate_rms_norm,
+)
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels._validation import (
     check_tensor_mutability,
@@ -37,13 +42,11 @@ class HcPrologue:
     residual_scale_mode: ResidualScaleMode
     residual_aux: torch.Tensor | None
     residual_aux_gate: torch.Tensor | None
-    norm_weight: torch.Tensor | None
-    has_norm: bool
-    norm_eps: float
-    norm_weight_offset: float
+    norm: Norm | None
 
     def tensors(self) -> tuple[torch.Tensor, ...]:
         """Return non-``None`` prologue tensor operands."""
+        norm_weight = None if self.norm is None else self.norm._weight
         return tuple(
             t
             for t in (
@@ -51,7 +54,7 @@ class HcPrologue:
                 self.residual_scale,
                 self.residual_aux,
                 self.residual_aux_gate,
-                self.norm_weight,
+                norm_weight,
             )
             if t is not None
         )
@@ -68,16 +71,22 @@ class HcPrologue:
         def _resolve(t: torch.Tensor | None) -> torch.Tensor | None:
             return None if t is None else torch.resolve_neg(torch.resolve_conj(t))
 
+        resolved_norm = (
+            self.norm
+            if (self.norm is None or self.norm._weight is None)
+            else Norm.rms(
+                _resolve(self.norm._weight),
+                eps=self.norm._eps_opt,
+                weight_offset=self.norm._weight_offset_opt,
+            )
+        )
         return HcPrologue(
             residual=self.residual,
             residual_scale=_resolve(self.residual_scale),
             residual_scale_mode=self.residual_scale_mode,
             residual_aux=_resolve(self.residual_aux),
             residual_aux_gate=_resolve(self.residual_aux_gate),
-            norm_weight=_resolve(self.norm_weight),
-            has_norm=self.has_norm,
-            norm_eps=self.norm_eps,
-            norm_weight_offset=self.norm_weight_offset,
+            norm=resolved_norm,
         )
 
 
@@ -327,25 +336,35 @@ def validate_hc_prepare(  # noqa: PLR0913
     residual_scale_mode: str = "identity",
     residual_aux: torch.Tensor | None = None,
     residual_aux_gate: torch.Tensor | None = None,
-    norm_weight: torch.Tensor | None = None,
-    norm_eps: float | None = None,
-    norm_weight_offset: float | None = None,
+    norm: Norm | None = None,
 ) -> HcPrepareSpec:
     """Validate metadata for :func:`hc_prepare` and return resolved prologue/activation spec."""
-    has_norm = any(v is not None for v in (norm_weight, norm_eps, norm_weight_offset))
+    resolved_norm = (
+        None
+        if norm is None
+        else validate_norm_instance(
+            norm, operator="hc_prepare", allowed_names=("rms",), allow_gate=False
+        )
+    )
+    norm_weight = None if resolved_norm is None else resolved_norm._weight
+    if isinstance(norm_weight, QuantizedWeight):
+        raise TypeError(
+            f"norm.weight must be an unquantized torch.Tensor, got {type(norm_weight).__name__}"
+        )
+    has_norm = resolved_norm is not None
     has_res_arg = (
         any(v is not None for v in (residual, residual_scale, residual_aux, residual_aux_gate))
         or residual_scale_mode != "identity"
     )
     has_prologue = has_norm or has_res_arg
     if has_prologue:
-        resolved_eps, resolved_offset = validate_rms_norm(
+        validate_rms_norm(
             x,
-            norm_weight if has_norm else None,
+            norm_weight,
             None,
             "silu",
-            norm_eps,
-            norm_weight_offset,
+            None if resolved_norm is None else resolved_norm._eps_value,
+            None if resolved_norm is None else resolved_norm._weight_offset_value,
             residual,
             residual_scale=residual_scale,
             residual_scale_mode=residual_scale_mode,
@@ -361,10 +380,7 @@ def validate_hc_prepare(  # noqa: PLR0913
             residual_scale_mode=resolved_mode,
             residual_aux=residual_aux,
             residual_aux_gate=residual_aux_gate,
-            norm_weight=norm_weight,
-            has_norm=has_norm,
-            norm_eps=resolved_eps,
-            norm_weight_offset=resolved_offset,
+            norm=resolved_norm,
         )
         num_streams, hidden_dim = _validate_stream_tensor(
             prologue.stream_source(x), op="hc_prepare"

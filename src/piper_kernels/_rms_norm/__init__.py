@@ -19,10 +19,18 @@ from .dispatch import (
 )
 from .kernels import rms_norm_kernel
 from .reference import NormGateType, ResidualScaleMode, rms_norm_reference
-from .validation import validate_rms_norm, validate_rms_norm_residual
+from .validation import (
+    Norm,
+    NormName,
+    validate_norm_instance,
+    validate_rms_norm,
+    validate_rms_norm_residual,
+)
 
 __all__ = [
+    "Norm",
     "NormGateType",
+    "NormName",
     "ResidualScaleMode",
     "can_launch_rms_norm",
     "collapse_1d_elem_stride",
@@ -34,6 +42,7 @@ __all__ = [
     "rms_norm_kernel",
     "rms_norm_reference",
     "rms_norm_triton",
+    "validate_norm_instance",
     "validate_rms_norm",
     "validate_rms_norm_residual",
 ]

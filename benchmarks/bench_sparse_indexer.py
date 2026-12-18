@@ -18,6 +18,7 @@ from piper_kernels.attention import (
     sparse_indexer_topk,
     update_sparse_indexer_keys_,
 )
+from piper_kernels.ops import Norm
 
 
 def _naive_pytorch_topk(
@@ -209,7 +210,7 @@ def _bench_key_compression(
             nw_: torch.Tensor = nw,
         ) -> torch.Tensor:
             return update_sparse_indexer_keys_(
-                raw_, cache_, start_pos=start_pos_, cos=cos_, sin=sin_, norm_weight=nw_
+                raw_, cache_, start_pos=start_pos_, cos=cos_, sin=sin_, norm=Norm.rms(nw_)
             )
 
         with torch.inference_mode():
