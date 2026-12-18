@@ -37,7 +37,6 @@ KERNEL_PREFIXES_BY_OWNER: dict[str, tuple[str, ...]] = {
     "ops/_moe_router": ("moe_router_",),
     "ops/_recurrent": ("causal_conv1d_", "gdn_", "softplus_decay_gates_"),
     "ops/_sampling": ("sampling_",),
-    "attention/_kernels/piper": ("piper_",),
     "attention/_kernels/qk_quantization/int8/sage": ("sage_",),
     "attention/_lse_merge": ("lse_merge_",),
     "attention/_piper": ("piper_", "sparse_piper_"),

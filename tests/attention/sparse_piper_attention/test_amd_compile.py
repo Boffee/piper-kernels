@@ -6,10 +6,10 @@ from _compile_resources import REQUIRES_LINUX_HIP, assert_amdgcn_clean, hip_targ
 from triton.experimental.gluon._runtime import GluonASTSource
 
 from piper_kernels._triton.amd_compiler_workarounds import LDS_ONLY_FENCE_ATTRS
-from piper_kernels.attention._kernels.piper._amd import quantization as amd_quantization
 from piper_kernels.attention._piper._amd.kernels import (
     piper_attention_amd_kernel,
     piper_prepare_key_amd_kernel,
+    piper_prepare_query_amd_kernel,
     piper_prepare_value_amd_kernel,
 )
 
@@ -316,7 +316,7 @@ def _compile_preparation(
     aligned_16b=True,
 ):
     kernels = {
-        "query": amd_quantization.piper_prepare_query_amd_kernel,
+        "query": piper_prepare_query_amd_kernel,
         "key": piper_prepare_key_amd_kernel,
         "value": piper_prepare_value_amd_kernel,
     }
@@ -364,7 +364,7 @@ def _compile_preparation(
     compile_options: dict[str, object] = {
         "num_warps": 8,
         "num_stages": 1,
-        "llvm_fn_attrs": amd_quantization.PREP_LLVM_FN_ATTRS,
+        "llvm_fn_attrs": LDS_ONLY_FENCE_ATTRS,
     }
     if kind == "key":
         compile_options["enable_fp_fusion"] = False

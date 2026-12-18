@@ -6,15 +6,14 @@
 from __future__ import annotations
 
 import torch
+from torch._subclasses.fake_tensor import is_fake
 
+from piper_kernels._triton.amd_compiler_workarounds import (
+    LDS_ONLY_FENCE_ATTRS,
+    UNPINNED_WARP_PIPELINE_ATTRS,
+)
 from piper_kernels._triton.runtime import device_context
 from piper_kernels.attention._kernels._grid import select_block_grid
-from piper_kernels.attention._kernels.piper._amd import quantization as amd_quantization
-from piper_kernels.attention._kernels.piper._amd.launch import (
-    build_attention_llvm_fn_attrs,
-    is_aligned_16b,
-    is_output_aligned_16b,
-)
 
 from .._prepared import validate_attention_launch
 from ..contracts import (
@@ -28,13 +27,54 @@ from ..contracts import (
 from .kernels import (
     piper_attention_amd_kernel,
     piper_prepare_key_amd_kernel,
+    piper_prepare_query_amd_kernel,
     piper_prepare_value_amd_kernel,
+)
+
+WGP_LLVM_FN_ATTRS: tuple[tuple[str, str], ...] = (
+    ("target-features", "-cumode"),
+    *UNPINNED_WARP_PIPELINE_ATTRS,
+    *LDS_ONLY_FENCE_ATTRS,
+)
+CU_LLVM_FN_ATTRS: tuple[tuple[str, str], ...] = (
+    ("target-features", "+cumode"),
+    *UNPINNED_WARP_PIPELINE_ATTRS,
+    *LDS_ONLY_FENCE_ATTRS,
 )
 
 
 def build_llvm_fn_attrs(plan: AttentionPlan) -> tuple[tuple[str, str], ...]:
     """Assemble RDNA4 LLVM function attributes for ``piper_attention_amd_kernel``."""
-    return build_attention_llvm_fn_attrs(wgp_mode=plan.wgp_mode)
+    return WGP_LLVM_FN_ATTRS if plan.wgp_mode else CU_LLVM_FN_ATTRS
+
+
+def _is_output_aligned_16b(
+    output: torch.Tensor,
+    strides: tuple[int, int, int] | None = None,
+) -> bool:
+    """Return whether ``output`` supports 16-byte aligned vectorized stores."""
+    elem_bytes = output.element_size()
+    resolved = (
+        (output.stride(0), output.stride(1), output.stride(2)) if strides is None else strides
+    )
+    return (
+        output.stride(3) == 1
+        and (output.shape[0] == 1 or (resolved[0] * elem_bytes) % 16 == 0)
+        and (output.shape[1] == 1 or (resolved[1] * elem_bytes) % 16 == 0)
+        and (resolved[2] * elem_bytes) % 16 == 0
+        and (is_fake(output) or output.data_ptr() % 16 == 0)
+    )
+
+
+def _is_aligned_16b(tensor: torch.Tensor) -> bool:
+    """Return whether vector loads along features satisfy 16-byte address alignment."""
+    element_bytes = tensor.element_size()
+    return (
+        (8 * element_bytes) % 16 == 0
+        and tensor.stride(3) == 1
+        and (is_fake(tensor) or tensor.data_ptr() % 16 == 0)
+        and all((stride * element_bytes) % 16 == 0 for stride in tensor.stride()[:3])
+    )
 
 
 def launch_operand_preparation(
@@ -67,7 +107,7 @@ def launch_operand_preparation(
             query_grid, query_heads_inner = select_block_grid(
                 query, query_tiles, heads_per_program=heads_per_program
             )
-            amd_quantization.piper_prepare_query_amd_kernel[query_grid](
+            piper_prepare_query_amd_kernel[query_grid](
                 query,
                 operands.query,
                 operands.query_scale,
@@ -90,10 +130,10 @@ def launch_operand_preparation(
                 mask_block_lengths,
                 query_mask_rows,
                 head_dim == 64 and (query_heads % 2 != 0),
-                is_aligned_16b(query),
+                _is_aligned_16b(query),
                 num_warps=8,
                 num_stages=1,
-                llvm_fn_attrs=amd_quantization.PREP_LLVM_FN_ATTRS,
+                llvm_fn_attrs=LDS_ONLY_FENCE_ATTRS,
             )
         if kv_heads > 0 and kv_tiles > 0:
             mask_kv_heads = head_dim == 64 and (kv_heads % 2 != 0)
@@ -122,11 +162,11 @@ def launch_operand_preparation(
                 mask_block_lengths,
                 kv_mask_rows,
                 mask_kv_heads,
-                is_aligned_16b(combined_key),
+                _is_aligned_16b(combined_key),
                 num_warps=8,
                 num_stages=1,
                 enable_fp_fusion=False,
-                llvm_fn_attrs=amd_quantization.PREP_LLVM_FN_ATTRS,
+                llvm_fn_attrs=LDS_ONLY_FENCE_ATTRS,
             )
             value_grid, value_heads_inner = select_block_grid(
                 combined_value, kv_tiles, heads_per_program=heads_per_program
@@ -148,10 +188,10 @@ def launch_operand_preparation(
                 mask_block_lengths,
                 kv_mask_rows,
                 mask_kv_heads,
-                is_aligned_16b(combined_value),
+                _is_aligned_16b(combined_value),
                 num_warps=8,
                 num_stages=1,
-                llvm_fn_attrs=amd_quantization.PREP_LLVM_FN_ATTRS,
+                llvm_fn_attrs=LDS_ONLY_FENCE_ATTRS,
             )
 
 
@@ -184,7 +224,7 @@ def launch_attention(
         1 << 31
     )
     use_64bit_context_offsets = launch.storage_sequence_length * launch.head_dim > (1 << 32)
-    aligned_output = is_output_aligned_16b(output, launch.output_strides)
+    aligned_output = _is_output_aligned_16b(output, launch.output_strides)
     with device_context(output.device):
         grid = (launch.query_block_count, launch.heads, launch.batch)
         piper_attention_amd_kernel[grid](

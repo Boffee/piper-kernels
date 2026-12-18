@@ -6,8 +6,7 @@ Architecture:
   (D=64), ``v[16:79]`` (D=128), or ``v[16:143]`` (D=256).
 - Shares QK WMMA, hidden-LDS per-token K/V scale loading, shifted-score ``v_cvt_pk_u8_f32``
   hardware-RNE softmax packing + ``inv_mult`` FMA sum, wave-uniform skip-when-1.0 rescale,
-  and pipelined Single-K64 / Paired-K128 PV primitives with dense ``piper_attention`` via
-  Layer 0 ``attention/_kernels/piper/_amd/tile_ops.py``.
+  and pipelined Single-K64 / Paired-K128 PV primitives via ``_tile_ops.py``.
 - **16-tile chunked BF16 WMMA ``value_mean``:** Buffers tile masses in-place over ``k_bias``
   and folds 16 BF16 ``value_mean`` rows at 100% WMMA utilization (both half-waves active)
   straight into pinned accumulators via 2-term ``v_wmma_f32_16x16x16_bf16``.
@@ -43,7 +42,21 @@ from piper_kernels.attention._kernels.piper._amd.isa import (
     wait_dscnt0,
     wait_dscnt_pinned8,
 )
-from piper_kernels.attention._kernels.piper._amd.tile_ops import (
+from piper_kernels.attention._kernels.piper.kernels import (
+    advance_tile_max,
+    advance_tile_max_safe,
+    compute_cta_window_tiles,
+    compute_row_window_bounds,
+    pair_tile_max,
+    pair_tile_max_safe,
+    resolve_cta_routes,
+    schedule_program_coords,
+    tile_offset,
+)
+
+from ...contracts import TILE_ROWS
+from ...kernels import ATTENTION_DO_NOT_SPECIALIZE
+from ._tile_ops import (
     GL_LOG2_255,
     GL_SCALE_2P26,
     ID_SHARED,
@@ -59,20 +72,6 @@ from piper_kernels.attention._kernels.piper._amd.tile_ops import (
     stage_scale_slot_lds,
     store_acc8_bank,
 )
-from piper_kernels.attention._kernels.piper.kernels import (
-    advance_tile_max,
-    advance_tile_max_safe,
-    compute_cta_window_tiles,
-    compute_row_window_bounds,
-    pair_tile_max,
-    pair_tile_max_safe,
-    resolve_cta_routes,
-    schedule_program_coords,
-    tile_offset,
-)
-
-from ...contracts import TILE_ROWS
-from ...kernels import ATTENTION_DO_NOT_SPECIALIZE
 
 _GL_BLOCK_N = gl.constexpr(TILE_ROWS)
 _CHUNK_TILES = gl.constexpr(16)
