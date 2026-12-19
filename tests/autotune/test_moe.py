@@ -20,7 +20,11 @@ from scripts.autotune.moe_router import _harness as router_harness
 from scripts.autotune.moe_router import amd as amd_router_stages
 from scripts.autotune.moe_router import nvidia as nv_router_stages
 
-from ._helpers import all_stage_candidates, assert_stage_distinguishes_all_candidates
+from ._helpers import (
+    all_stage_candidates,
+    assert_stage_distinguishes_all_candidates,
+    assert_stage_roundtrip,
+)
 
 
 def _bound_spec(fn: Any) -> Any:
@@ -722,3 +726,108 @@ def test_build_amd_trellis_gemv_rules_round_trip_and_denoise() -> None:
         )
         == gen
     )
+
+
+def test_build_nvidia_trellis_rules_lossless_roundtrip_and_pruning() -> None:
+    """Verify NVIDIA MoE Trellis GEMV and Gluon rule builders prune losslessly with zero leaks."""
+    nv_t = nv_moe_stages.nv_tuning
+    sm80 = AcceleratorTarget("cuda", "sm80")
+    sm120 = AcceleratorTarget("cuda", "sm120")
+
+    # 1. NVIDIA Trellis GEMV: distinct winners, uniform collapse, and prod table equivalence.
+    def _pick_gemv(_base: object, shape: tuple[bool, bool, int]) -> Any:
+        batched, is_down, bs = shape
+        nw = 1 if bs == 64 else (2 if bs == 128 else 4)
+        rpw = 4 if batched else (2 if is_down else 1)
+        mreg = 128 if (bs == 128 and not batched) else None
+        fmreg = 64 if (not batched and ((not is_down) or bs != 64)) else None
+        return nv_t.NvidiaTrellisGemvConfig(
+            num_warps=nw, rows_per_warp=rpw, maxnreg=mreg, fused_maxnreg=fmreg
+        )
+
+    assert_stage_roundtrip(nv_moe_stages.TRELLIS_GEMV, sm120, _pick_gemv)
+
+    c_uni_gemv = nv_t.NvidiaTrellisGemvConfig(num_warps=2, rows_per_warp=2)
+    _, uni_gemv_rules = assert_stage_roundtrip(
+        nv_moe_stages.TRELLIS_GEMV, sm120, lambda _b, _s: c_uni_gemv
+    )
+    assert uni_gemv_rules == (nv_t.NvidiaTrellisGemvRule(cfg=c_uni_gemv),)
+
+    gemv_prod_cfg = nv_moe_stages.TRELLIS_GEMV.prod_cfg
+    assert gemv_prod_cfg is not None
+    for target, expected_max_len in ((sm80, 6), (sm120, 10)):
+        base = nv_t.ARCH_TUNINGS[target.architecture]
+        rebuilt, built_rules = assert_stage_roundtrip(
+            nv_moe_stages.TRELLIS_GEMV, target, gemv_prod_cfg
+        )
+        assert len(built_rules) <= expected_max_len
+        for batched in (False, True):
+            for is_down in (True, False):
+                for bs in (64, 128, 256):
+                    assert nv_t.match_trellis_gemv_config(
+                        rebuilt.trellis_gemv, batched=batched, is_down=is_down, block_size=bs
+                    ) == nv_t.match_trellis_gemv_config(
+                        base.trellis_gemv, batched=batched, is_down=is_down, block_size=bs
+                    )
+
+    # 2. NVIDIA Trellis Gluon: distinct winners, uniform collapse, sm80 wildcard parity, and
+    #    bucket_block_m isolation (is_bs256=False configs never leak into block_size=256).
+    c16_t = nv_t.NvidiaTrellisGluonConfig(16, 32, 1, 4, maxnreg=128)
+    c32_t = nv_t.NvidiaTrellisGluonConfig(32, 32, 2, 2, maxnreg=128)
+    c64_t = nv_t.NvidiaTrellisGluonConfig(64, 64, 4, 2, maxnreg=128)
+    c32_f = nv_t.NvidiaTrellisGluonConfig(32, 32, 2, 2)
+    c64_f = nv_t.NvidiaTrellisGluonConfig(64, 32, 2, 2, maxnreg=128)
+    c128_f = nv_t.NvidiaTrellisGluonConfig(128, 64, 1, 4)
+
+    def _pick_asymmetric_gluon(_base: object, shape: tuple[bool, int]) -> Any:
+        is_bs256, avg_m = shape
+        if is_bs256:
+            return {16: c16_t, 32: c32_t, 64: c64_t, 128: c64_t}[avg_m]
+        return {16: c16_t, 32: c32_f, 64: c64_f, 128: c128_f}[avg_m]
+
+    rebuilt_asym, asym_rules = assert_stage_roundtrip(
+        nv_moe_stages.TRELLIS_GLUON, sm120, _pick_asymmetric_gluon
+    )
+    # avg_m=16 agrees across bs=256/128 -> shared wildcard rule; bs=256 has no block_m=128 rule,
+    # so bucket_block_m=128 on bs=256 must return None (never leak bs=128's c128_f).
+    assert asym_rules[0] == nv_t.NvidiaTrellisGluonRule(is_bs256=None, max_avg_m=16, cfg=c16_t)
+    assert (
+        nv_t.match_trellis_gluon_config(
+            rebuilt_asym.trellis_gluon, avg_m=128, block_size=256, bucket_block_m=128
+        )
+        is None
+    )
+    assert (
+        nv_t.match_trellis_gluon_config(
+            rebuilt_asym.trellis_gluon, avg_m=128, block_size=128, bucket_block_m=128
+        )
+        == c128_f
+    )
+
+    _, uni_gluon_rules = assert_stage_roundtrip(
+        nv_moe_stages.TRELLIS_GLUON, sm120, lambda _b, _s: c16_t
+    )
+    assert uni_gluon_rules == (nv_t.NvidiaTrellisGluonRule(cfg=c16_t),)
+
+    gluon_prod_cfg = nv_moe_stages.TRELLIS_GLUON.prod_cfg
+    assert gluon_prod_cfg is not None
+    _, sm80_gluon_rules = assert_stage_roundtrip(nv_moe_stages.TRELLIS_GLUON, sm80, gluon_prod_cfg)
+    assert sm80_gluon_rules == nv_t.ARCH_TUNINGS["sm80"].trellis_gluon.rules
+    rebuilt_sm120_g, sm120_gluon_rules = assert_stage_roundtrip(
+        nv_moe_stages.TRELLIS_GLUON, sm120, gluon_prod_cfg
+    )
+    assert len(sm120_gluon_rules) == 7
+    base_sm120 = nv_t.ARCH_TUNINGS["sm120"]
+    for bs in (128, 256):
+        for avg_m in (1, 16, 24, 32, 48, 64, 96, 128, 512):
+            assert nv_t.match_trellis_gluon_config(
+                rebuilt_sm120_g.trellis_gluon, avg_m=avg_m, block_size=bs
+            ) == nv_t.match_trellis_gluon_config(
+                base_sm120.trellis_gluon, avg_m=avg_m, block_size=bs
+            )
+        for bucket_bm in (16, 32, 64, 128):
+            assert nv_t.match_trellis_gluon_config(
+                rebuilt_sm120_g.trellis_gluon, avg_m=64, block_size=bs, bucket_block_m=bucket_bm
+            ) == nv_t.match_trellis_gluon_config(
+                base_sm120.trellis_gluon, avg_m=64, block_size=bs, bucket_block_m=bucket_bm
+            )

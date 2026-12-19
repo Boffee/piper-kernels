@@ -97,7 +97,7 @@
         "arch": "sm120",
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
-        "git": "5efa087a",
+        "git": "af36e08e",
         "src_hash": "0896c69e90ae",
         "zero_spill": true,
         "cuda_graph": true
@@ -123,7 +123,7 @@
         {"max_block_k": 128, "max_d_v": 64, "has_rms_norm": true, "max_seq_len": 1, "max_n_h": 1, "cfg": {"block_v": 32, "num_warps": 4, "fuse_norm_split_v": true}},
         {"max_block_k": 128, "max_d_v": 64, "has_rms_norm": true, "max_seq_len": 1, "cfg": {"block_v": 16, "num_warps": 2, "fuse_norm_split_v": true}},
         {"max_block_k": 128, "max_d_v": 64, "has_rms_norm": true, "max_n_h": 1, "cfg": {"block_v": 16, "num_warps": 8}},
-        {"max_block_k": 128, "max_d_v": 64, "has_rms_norm": true, "cfg": {"block_v": 16, "num_warps": 4}},
+        {"max_block_k": 128, "max_d_v": 64, "has_rms_norm": true, "cfg": {"block_v": 16, "num_warps": 2}},
         {"max_block_k": 128, "max_d_v": 128, "has_rms_norm": true, "max_seq_len": 1, "max_n_h": 1, "cfg": {"block_v": 32, "num_warps": 8, "fuse_norm_split_v": true}},
         {"max_block_k": 128, "max_d_v": 128, "has_rms_norm": true, "max_seq_len": 1, "cfg": {"block_v": 32, "num_warps": 4, "fuse_norm_split_v": true}},
         {"max_block_k": 128, "max_d_v": 128, "has_rms_norm": true, "max_n_h": 1, "cfg": {"block_v": 32, "num_warps": 4}},

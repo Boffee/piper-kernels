@@ -2595,3 +2595,43 @@ def test_prod_rejection_records_reason_warns_in_report_and_blocks_write_on_parit
     out = capsys.readouterr().out
     assert "[REFUSED WRITE]" in out
     assert "prod failed parity" in out
+
+
+def test_smooth_monotonic_tier_and_pdl_stage_invariants() -> None:
+    """Verify shared monotonic tier smoother and CUDA Graph + cold-L2 invariants on PDL stages."""
+    c16_a = _SampleCfg(bm=16, warps=2)
+    c16_b = _SampleCfg(bm=16, warps=4)
+    c32 = _SampleCfg(bm=32, warps=2)
+    c64 = _SampleCfg(bm=64, warps=4)
+    c128 = _SampleCfg(bm=128, warps=8)
+
+    assert engine.smooth_monotonic_tier([], [], key=lambda c: c.bm) == []
+    assert engine.smooth_monotonic_tier([16], [c16_a], key=lambda c: c.bm) == [c16_a]
+
+    # Monotonicity + interior tie collapse + key cap preserving steady cfgs[-1].
+    weights = [16, 32, 64, 128, 256, 512, 1024, 2048]
+    cfgs = [c16_a, c16_b, c32, c32, c64, c128, c64, c128]
+    smoothed = engine.smooth_monotonic_tier(
+        weights, cfgs, key=lambda c: c.bm, limit=3, preserve_last=True
+    )
+    assert len(smoothed) == len(cfgs)
+    assert [c.bm for c in smoothed] == sorted(c.bm for c in smoothed)
+    assert smoothed[-1] == c128
+    assert len({c.bm for c in smoothed}) <= 3
+
+    # Higher limit preserves distinct monotonic keys while still eliminating non-monotonic dips.
+    uncapped = engine.smooth_monotonic_tier(
+        [16, 32, 64, 128, 256],
+        [c16_a, c32, c16_a, c64, c128],
+        key=lambda c: c.bm,
+        limit=4,
+    )
+    assert [c.bm for c in uncapped] == [16, 32, 32, 64, 128]
+
+    # Every registered PDL autotune stage must benchmark inside CUDA Graphs with cold L2.
+    pdl_stages = [s for s in engine.discover_plugins() if "pdl" in s.stage_id]
+    pdl_ids = {s.stage_id for s in pdl_stages}
+    assert {"slot_cache.use_pdl", "moe.use_pdl", "trellis_linear.use_pdl"} <= pdl_ids
+    for stage in pdl_stages:
+        assert stage.use_cuda_graph is True, f"{stage.stage_id} must set use_cuda_graph=True"
+        assert stage.cold_l2 is True, f"{stage.stage_id} must set cold_l2=True"

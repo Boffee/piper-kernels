@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import replace
 from functools import cache
@@ -242,34 +243,61 @@ def _match_nv_gemv_prod(
 def build_nvidia_gemv_rules(
     report: StageReport[tuple[int, int, int | None], nv_tuning.NvidiaGemvConfig],
 ) -> tuple[nv_tuning.NvidiaGemvRule, ...]:
-    """Compress winning ``(block_size, rows, max_n_per_sm)`` configs into minimal rules."""
-    compressed = compress_rules(
-        report.results,
-        exact_key=lambda s: (s[0], s[2]),
-        range_key=lambda s: s[1],
-    )
-    ordered = sorted(
-        compressed,
-        key=lambda row: (
-            -row[0][0],
-            bound_sort_key(row[0][1]),
-            bound_sort_key(row[1]),
-        ),
-    )
-    rules = prune_subsumed_rules(
-        [
-            nv_tuning.NvidiaGemvRule(block_size=bs, max_rows=bound, max_n_per_sm=n_per_sm, cfg=cfg)
-            for (bs, n_per_sm), bound, cfg in ordered
-        ],
-        exact=lambda r: r.block_size,
-        bounds=lambda r: (r.max_rows, r.max_n_per_sm),
-        cfg=lambda r: r.cfg,
-    )
-    if not rules:
+    """Losslessly compress ``(block_size, rows, max_n_per_sm)`` winners into minimal rules."""
+    if not report.results:
         raise ValueError("build_nvidia_gemv_rules received empty results")
-    # Promote the final rule to the unconditional catch-all required by validate_tuning().
-    rules[-1] = nv_tuning.NvidiaGemvRule(cfg=rules[-1].cfg)
-    return tuple(rules)
+    by_shape = {r.shape: r.winner for r in report.results}
+    all_bs = tuple(sorted({bs for bs, _, _ in by_shape}, reverse=True))
+    row_vals = sorted({rows for _, rows, _ in by_shape})
+    max_rows = row_vals[-1]
+    n_tiers = sorted({n for _, _, n in by_shape}, key=bound_sort_key)
+    raw: list[nv_tuning.NvidiaGemvRule] = []
+    for n_per_sm in n_tiers:
+        for rows in row_vals:
+            r_bound = None if rows == max_rows else rows
+            present = [
+                (bs, by_shape[(bs, rows, n_per_sm)])
+                for bs in all_bs
+                if (bs, rows, n_per_sm) in by_shape
+            ]
+            if not present:
+                continue
+            cfgs = {cfg for _, cfg in present}
+            is_last_cell = n_per_sm == n_tiers[-1] and rows == max_rows
+            if len(cfgs) == 1 and len(present) == len(all_bs):
+                raw.append(
+                    nv_tuning.NvidiaGemvRule(
+                        block_size=None,
+                        max_rows=r_bound,
+                        max_n_per_sm=None if is_last_cell else n_per_sm,
+                        cfg=present[0][1],
+                    )
+                )
+            elif is_last_cell:
+                counts = Counter(cfg for _, cfg in present)
+                catch_cfg = max(present, key=lambda item: (counts[item[1]], -item[0]))[1]
+                for bs, cfg in present:
+                    if cfg != catch_cfg:
+                        raw.append(nv_tuning.NvidiaGemvRule(block_size=bs, cfg=cfg))
+                raw.append(nv_tuning.NvidiaGemvRule(cfg=catch_cfg))
+            else:
+                for bs, cfg in present:
+                    raw.append(
+                        nv_tuning.NvidiaGemvRule(
+                            block_size=bs,
+                            max_rows=r_bound,
+                            max_n_per_sm=n_per_sm,
+                            cfg=cfg,
+                        )
+                    )
+    return tuple(
+        prune_subsumed_rules(
+            raw,
+            exact=lambda r: (r.block_size,),
+            bounds=lambda r: (r.max_rows, r.max_n_per_sm),
+            cfg=lambda r: r.cfg,
+        )
+    )
 
 
 def _nv_gemv_out_features(n_per_sm: int | None, num_sms: int) -> int:

@@ -25,13 +25,11 @@ from ..engine import (
     StageReport,
     VendorPlugin,
     all_launched_spills,
-    cap_tier_keys,
-    collapse_interior_ties,
     collapse_runs,
-    enforce_monotonic_key,
     prune_identical_tiers,
     register_stage,
     run_cold_weight_ring,
+    smooth_monotonic_tier,
 )
 from ._harness import (
     PreparedLinearFixture,
@@ -57,18 +55,20 @@ def _resolve_no_gemv(target: AcceleratorTarget) -> nv_tuning.NvidiaArchTuning:
 _NV_NO_GEMV = replace(_NV, resolve=_resolve_no_gemv)
 
 # (rows, max_out_features) 2-D sweep grid:
-# - finite max_out_features tiers cover narrow routers (64), GQA K/V (1024), and hidden (4096)
+# - finite max_out_features tiers cover narrow routers (64 on TMA, 128 on SM8x), GQA K/V (1024),
+#   and hidden (4096)
 # - None catch-all tier covers wide FFN / large-model outputs (8192, 14336)
 _NVIDIA_ROW_TIERS: tuple[int, ...] = (8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192)
-_NVIDIA_OUT_TIERS: tuple[int | None, ...] = (64, 1024, 4096, None)
-_NVIDIA_GEMM_SHAPES: tuple[tuple[int, int | None], ...] = tuple(
-    (rows, out_tier) for out_tier in _NVIDIA_OUT_TIERS for rows in _NVIDIA_ROW_TIERS
-)
 
 
-def _nvidia_gemm_workloads(
-    out_tier: int | None, *, non_tma: bool = False
-) -> tuple[tuple[int, int], ...]:
+def _nvidia_gemm_shapes(target: AcceleratorTarget) -> tuple[tuple[int, int | None], ...]:
+    narrow = 64 if target.supports_tma else 128
+    return tuple(
+        (rows, out_tier) for out_tier in (narrow, 1024, 4096, None) for rows in _NVIDIA_ROW_TIERS
+    )
+
+
+def _nvidia_gemm_workloads(out_tier: int | None) -> tuple[tuple[int, int], ...]:
     """Return representative ``(out_features, in_features)`` pairs for one output-width tier."""
     if out_tier is None:
         return ((14336, 4096), (8192, 8192))
@@ -76,7 +76,7 @@ def _nvidia_gemm_workloads(
         return ((4096, 4096), (4096, 12288))
     if out_tier == 1024:
         return ((1024, 4096), (1024, 8192))
-    if non_tma and out_tier == 64:
+    if out_tier == 128:
         return ((64, 4096), (128, 8192))
     return ((out_tier, 4096), (out_tier, 8192))
 
@@ -143,19 +143,14 @@ def _smooth_nvidia_tier(
             if cfgs[i].kernel == "triton":
                 cfgs[i] = steady
 
-    # 2. Enforce monotonically non-decreasing block_m as rows grow while preserving steady
-    #    cfgs[-1] (clamping any intermediate overshoot > steady.block_m first).
-    cfgs = enforce_monotonic_key(cfgs, key=lambda c: c.block_m, preserve_last=True)
-
-    # 3. Collapse isolated 1-point A -> B -> A ties (e.g. w=4/2/4 or group_m=16/0/16 noise).
-    cfgs = collapse_interior_ties(cfgs)
-
-    # 4. Cap distinct block_m tiles per output-width tier at <= 3 to bound compiled kernel cache.
-    cfgs = cap_tier_keys(
+    # 2. Enforce monotonic block_m (preserving steady cfgs[-1]), collapse 1-point interior ties,
+    #    and cap distinct block_m tiles per output-width tier at <= 3 to bound compiled cache.
+    cfgs = smooth_monotonic_tier(
         rows,
         cfgs,
         key=lambda c: c.block_m,
         limit=3,
+        preserve_last=True,
         can_promote=lambda r, cur, nxt: r >= nxt.block_m and nxt.kernel == cur.kernel,
     )
 
@@ -189,12 +184,11 @@ def build_nvidia_gemm_rules(
 
     rules: list[nv_tuning.NvidiaGemmRule] = []
     for tier in prune_identical_tiers(by_tier):
-        rule_out_features = 128 if (non_tma and tier == 64) else tier
         for max_rows, cfg in by_tier[tier]:
             rules.append(
                 nv_tuning.NvidiaGemmRule(
                     max_rows=max_rows,
-                    max_out_features=rule_out_features,
+                    max_out_features=tier,
                     cfg=cfg,
                 )
             )
@@ -230,9 +224,7 @@ def _prepare_nv_gemm(
         target,
         make_backend_for_cfg=make_be,
         spill_probe_shapes=_nvidia_spill_shapes,
-        workloads_for_shape=lambda s: [
-            (s[0], n, k) for n, k in _nvidia_gemm_workloads(s[1], non_tma=not target.supports_tma)
-        ],
+        workloads_for_shape=lambda s: [(s[0], n, k) for n, k in _nvidia_gemm_workloads(s[1])],
         runner_seed_base=100,
         spill_seed_base=700,
     )
@@ -248,7 +240,7 @@ GEMM = register_stage(
         ),
         tuning=nv_tuning,
         rules_field="gemm",
-        shapes=_NVIDIA_GEMM_SHAPES,
+        shapes=_nvidia_gemm_shapes,
         space=(
             CandidateFamily(
                 nv_tuning.NvidiaGemmConfig,

@@ -6,7 +6,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._triton.targets import SUPPORTED_NVIDIA_ARCHITECTURES, AcceleratorTarget
 from piper_kernels._tuning_io import load_arch_tunings
 
 from .._tuning import (
@@ -23,7 +23,6 @@ from .._tuning import (
 
 VENDOR_STAGES: frozenset[str] = frozenset({"use_pdl"})
 
-_NON_PDL_ARCHS = frozenset({"sm80", "sm86", "sm89"})
 _VALID_TRELLIS_BLOCK_SIZES = (64, 128, 256)
 _VALID_TRELLIS_GEMV_WARPS = (1, 2, 4)
 _VALID_TRELLIS_GEMV_RPW = (1, 2, 4)
@@ -220,10 +219,12 @@ def _validate_trellis_gluon(gl: NvidiaTrellisGluonTuning, *, label: str) -> None
 
 def validate_tuning(tuning: NvidiaArchTuning, *, arch: str | None = None) -> None:
     """Validate physical, ABI, and table-completeness invariants for an NVIDIA MoE tuning table."""
+    if arch is not None and arch not in SUPPORTED_NVIDIA_ARCHITECTURES:
+        raise ValueError(f"Unsupported NVIDIA architecture {arch!r}")
     label = arch or "nvidia"
     if not _is_exact_bool(tuning.use_pdl):
         raise ValueError(f"{label}: use_pdl must be a bool, got {tuning.use_pdl!r}")
-    if arch in _NON_PDL_ARCHS and tuning.use_pdl:
+    if arch is not None and tuning.use_pdl and not AcceleratorTarget("cuda", arch).supports_pdl:
         raise ValueError(f"{label}: use_pdl=True is unsupported on {arch}")
     validate_int8_prefill_tuning(tuning.int8_prefill, label=label)
     _validate_int8_gemv(tuning.int8_gemv, label=label)

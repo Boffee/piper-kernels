@@ -15,13 +15,11 @@ from ..engine import (
     StageDefinition,
     StageHarness,
     StageReport,
-    cap_tier_keys,
-    collapse_interior_ties,
     collapse_runs,
-    enforce_monotonic_key,
     prune_identical_tiers,
     register_stage,
     resolve_prod_tuning,
+    smooth_monotonic_tier,
 )
 from ._harness import (
     ConvolutionShape,
@@ -168,14 +166,10 @@ def _smooth_nvidia_convolution_tier(
     entries: list[tuple[int, nv_tuning.NvidiaConvolutionConfig]],
 ) -> list[tuple[int, nv_tuning.NvidiaConvolutionConfig]]:
     """Enforce monotonic ``block_m`` (<=3 tiles) and remove 1-point tie flip-flops."""
-    if len(entries) <= 1:
-        return entries
     rows = [r for r, _ in entries]
-    cfgs = enforce_monotonic_key([c for _, c in entries], key=lambda c: c.block_m)
-    cfgs = collapse_interior_ties(cfgs)
-    cfgs = cap_tier_keys(
+    cfgs = smooth_monotonic_tier(
         rows,
-        cfgs,
+        [c for _, c in entries],
         key=lambda c: c.block_m,
         limit=3,
         can_promote=lambda r, _cur, nxt: r >= nxt.block_m,

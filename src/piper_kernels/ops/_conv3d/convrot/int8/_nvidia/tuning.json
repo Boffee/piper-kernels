@@ -33,8 +33,26 @@
     "inherits": "sm80",
     "provenance": {
       "source": "manual",
-      "preparation": {"source": "autotuned", "gpu": "NVIDIA GeForce RTX 5090", "arch": "sm120", "torch": "2.15.0+cu132", "triton": "3.9.0", "git": "6817c461"},
-      "convolution": {"source": "autotuned", "gpu": "NVIDIA GeForce RTX 5090", "arch": "sm120", "torch": "2.15.0+cu132", "triton": "3.9.0", "git": "6817c461"}
+      "preparation": {
+        "source": "autotuned",
+        "gpu": "NVIDIA GeForce RTX 5090",
+        "arch": "sm120",
+        "torch": "2.15.0+cu132",
+        "triton": "3.9.0",
+        "git": "af36e08e",
+        "src_hash": "ef5cbd752dc5",
+        "zero_spill": true
+      },
+      "convolution": {
+        "source": "autotuned",
+        "gpu": "NVIDIA GeForce RTX 5090",
+        "arch": "sm120",
+        "torch": "2.15.0+cu132",
+        "triton": "3.9.0",
+        "git": "af36e08e",
+        "src_hash": "ef5cbd752dc5",
+        "zero_spill": true
+      }
     },
     "convolution": {
       "descriptor_channels": [128, 256],
@@ -48,15 +66,13 @@
         {"max_rows": 127, "max_outputs": 256, "cfg": {"block_m": 32, "block_n": 32, "block_k": 128, "num_warps": 4, "num_stages": 4}},
         {"max_rows": 1280, "max_outputs": 256, "cfg": {"block_m": 64, "block_n": 32, "block_k": 128, "num_warps": 4, "num_stages": 4}},
         {"max_rows": 5040, "max_outputs": 256, "cfg": {"block_m": 128, "block_n": 64, "block_k": 128, "num_warps": 8, "num_stages": 4}},
-        {"max_rows": 20160, "max_outputs": 256, "cfg": {"block_m": 128, "block_n": 128, "block_k": 64, "num_warps": 4, "num_stages": 3}},
-        {"max_outputs": 256, "cfg": {"block_m": 128, "block_n": 128, "block_k": 64, "num_warps": 4, "num_stages": 4}},
+        {"max_outputs": 256, "cfg": {"block_m": 128, "block_n": 64, "block_k": 128, "num_warps": 8, "num_stages": 3}},
         {"max_rows": 127, "max_outputs": 512, "cfg": {"block_m": 32, "block_n": 32, "block_k": 128, "num_warps": 4, "num_stages": 4}},
         {"max_rows": 1280, "max_outputs": 512, "cfg": {"block_m": 64, "block_n": 64, "block_k": 128, "num_warps": 4, "num_stages": 4}},
-        {"max_outputs": 512, "cfg": {"block_m": 128, "block_n": 128, "block_k": 64, "num_warps": 4, "num_stages": 3}},
+        {"max_outputs": 512, "cfg": {"block_m": 128, "block_n": 64, "block_k": 128, "num_warps": 8, "num_stages": 3}},
         {"max_rows": 127, "cfg": {"block_m": 32, "block_n": 32, "block_k": 128, "num_warps": 4, "num_stages": 4}},
         {"max_rows": 1280, "cfg": {"block_m": 64, "block_n": 128, "block_k": 128, "num_warps": 8, "num_stages": 4}},
-        {"max_rows": 40800, "cfg": {"block_m": 128, "block_n": 128, "block_k": 64, "num_warps": 4, "num_stages": 3}},
-        {"cfg": {"block_m": 128, "block_n": 128, "block_k": 64, "num_warps": 4, "num_stages": 2}}
+        {"cfg": {"block_m": 128, "block_n": 64, "block_k": 128, "num_warps": 8, "num_stages": 3}}
       ]
     },
     "preparation": {
