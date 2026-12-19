@@ -8,6 +8,7 @@ from dataclasses import dataclass, replace
 import pytest
 import torch
 from _accelerators import rdna4_available, sm8x_available, sm12x_available
+from _triton_inspection import record_triton_launches
 from torch._dynamo.testing import CompileCounterWithBackend
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.autograd import forward_ad
@@ -24,6 +25,7 @@ from piper_kernels.attention._qkv_prepare._amd import tuning as amd_tuning
 from piper_kernels.attention._qkv_prepare._nvidia import backend as nvidia_backend
 from piper_kernels.attention._qkv_prepare._nvidia import tuning as nvidia_tuning
 from piper_kernels.attention._qkv_prepare.reference import prepare_attention_qkv_reference
+from piper_kernels.ops import Norm
 
 _OPCHECK_UTILS = (
     "test_schema",
@@ -121,18 +123,36 @@ def test_meta_tracing_shapes_and_modes() -> None:
 
     with torch.inference_mode():
         q_only = prepare_attention_qkv(
-            q, cos=cos, sin=sin, q_norm_weight=qw, norm_weight_offset=1.0, positions=pos
+            q,
+            cos=cos,
+            sin=sin,
+            q_norm=Norm.rms(qw, weight_offset=1.0),
+            positions=pos,
         )
         assert q_only.device.type == "meta"
         assert tuple(q_only.shape) == (2, 5, 16, 256)
+
+        q_nope_weightless = prepare_attention_qkv(
+            q,
+            k,
+            value=v,
+            q_norm=Norm.rms(eps=1e-5),
+            k_norm=Norm.rms(eps=1e-5),
+            k_cache=k_cache,
+            v_cache=v_cache,
+            slot_indices=slots,
+            paged=True,
+        )
+        assert q_nope_weightless.device.type == "meta"
+        assert tuple(q_nope_weightless.shape) == (2, 5, 16, 256)
 
         q_prefill, k_prefill = prepare_attention_qkv(
             q,
             k,
             cos=cos,
             sin=sin,
-            q_norm_weight=qw,
-            k_norm_weight=kw,
+            q_norm=Norm.rms(qw),
+            k_norm=Norm.rms(kw),
             positions=pos,
             return_k=True,
         )
@@ -145,8 +165,8 @@ def test_meta_tracing_shapes_and_modes() -> None:
             cos=cos,
             sin=sin,
             value=v,
-            q_norm_weight=qw,
-            k_norm_weight=kw,
+            q_norm=Norm.rms(qw),
+            k_norm=Norm.rms(kw),
             positions=pos,
             k_cache=k_cache,
             v_cache=v_cache,
@@ -161,8 +181,7 @@ def test_meta_tracing_shapes_and_modes() -> None:
             cos=cos,
             sin=sin,
             value=v,
-            k_norm_weight=kw,
-            norm_weight_offset=1.0,
+            k_norm=Norm.rms(kw, weight_offset=1.0),
             positions=pos,
             k_cache=k_cache,
             v_cache=v_cache,
@@ -176,13 +195,21 @@ def test_meta_tracing_shapes_and_modes() -> None:
             key=k,
             cos=cos,
             sin=sin,
-            k_norm_weight=kw,
-            norm_weight_offset=1.0,
+            k_norm=Norm.rms(kw, weight_offset=1.0),
             positions=pos,
             return_k=True,
         )
         assert k_only_out.device.type == "meta"
         assert tuple(k_only_out.shape) == (2, 5, 2, 256)
+
+        k_only_nope = prepare_attention_qkv(
+            query=None,
+            key=k,
+            k_norm=Norm.rms(),
+            return_k=True,
+        )
+        assert k_only_nope.device.type == "meta"
+        assert tuple(k_only_nope.shape) == (2, 5, 2, 256)
 
 
 def test_fake_tensor_mode_symbolic_shapes_and_symfloat() -> None:
@@ -215,10 +242,8 @@ def test_fake_tensor_mode_symbolic_shapes_and_symfloat() -> None:
             cos=cos,
             sin=sin,
             value=v,
-            q_norm_weight=qw,
-            k_norm_weight=kw,
-            norm_eps=1e-6,
-            norm_weight_offset=1.0,
+            q_norm=Norm.rms(qw, eps=1e-6, weight_offset=1.0),
+            k_norm=Norm.rms(kw, eps=1e-5, weight_offset=1.0),
             positions=pos,
             k_cache=k_cache,
             v_cache=v_cache,
@@ -229,11 +254,23 @@ def test_fake_tensor_mode_symbolic_shapes_and_symfloat() -> None:
         assert tuple(k_out.shape) == (b, s, 2, 256)
         assert q_out.dtype is torch.bfloat16
 
+        q_nope, k_nope = prepare_attention_qkv(
+            q,
+            k,
+            q_norm=Norm.rms(eps=1e-5),
+            k_norm=Norm.rms(eps=1e-5),
+            return_k=True,
+        )
+        assert tuple(q_nope.shape) == (b, s, 16, 256)
+        assert tuple(k_nope.shape) == (b, s, 2, 256)
+
     torch._dynamo.reset()
     counter = CompileCounterWithBackend("eager")
+    qw_meta = torch.empty((64,), dtype=torch.bfloat16, device="meta")
+    fixed_norm = Norm.rms(qw_meta, eps=1e-5, weight_offset=1.0)
 
     def fn_dyn_seq(q_in: torch.Tensor, c: torch.Tensor, s_in: torch.Tensor) -> torch.Tensor:
-        return prepare_attention_qkv(q_in, cos=c, sin=s_in, norm_eps=1e-6, norm_weight_offset=1.0)
+        return prepare_attention_qkv(q_in, cos=c, sin=s_in, q_norm=fixed_norm)
 
     compiled_seq = torch.compile(fn_dyn_seq, backend=counter, fullgraph=True, dynamic=True)
     with torch.inference_mode():
@@ -245,32 +282,59 @@ def test_fake_tensor_mode_symbolic_shapes_and_symfloat() -> None:
                 torch._dynamo.mark_dynamic(t, 1 if t.ndim == 4 else 0)
             assert tuple(compiled_seq(q_meta, c_meta, s_meta).shape) == (1, seq_len, 8, 64)
     assert counter.frame_count == 1
-
     torch._dynamo.reset()
 
+
+def test_nope_and_norm_dynamic_compile_meta() -> None:
+    torch._dynamo.reset()
+    nope_counter = CompileCounterWithBackend("eager")
+    weightless_norm = Norm.rms(eps=1e-5)
+
+    def fn_dyn_nope(q_in: torch.Tensor) -> torch.Tensor:
+        return prepare_attention_qkv(q_in, q_norm=weightless_norm)
+
+    compiled_nope = torch.compile(fn_dyn_nope, backend=nope_counter, fullgraph=True, dynamic=True)
+    with torch.inference_mode():
+        for seq_len in (2, 5, 13):
+            q_meta = torch.empty((1, seq_len, 8, 64), dtype=torch.bfloat16, device="meta")
+            torch._dynamo.mark_dynamic(q_meta, 1)
+            assert tuple(compiled_nope(q_meta).shape) == (1, seq_len, 8, 64)
+    assert nope_counter.frame_count == 1
+
+    torch._dynamo.reset()
+    qw_meta = torch.empty((64,), dtype=torch.bfloat16, device="meta")
+
     def fn_dyn_scalars(
-        q_in: torch.Tensor, c: torch.Tensor, s_in: torch.Tensor, eps: float, offset: float
+        q_in: torch.Tensor,
+        w_in: torch.Tensor,
+        c: torch.Tensor,
+        s_in: torch.Tensor,
+        eps: float,
+        offset: float,
     ) -> torch.Tensor:
-        return prepare_attention_qkv(q_in, cos=c, sin=s_in, norm_eps=eps, norm_weight_offset=offset)
+        return prepare_attention_qkv(
+            q_in, cos=c, sin=s_in, q_norm=Norm.rms(w_in, eps=eps, weight_offset=offset)
+        )
 
     compiled_scalars = torch.compile(fn_dyn_scalars, backend="eager", fullgraph=True, dynamic=True)
+    cold_scalars = torch.compile(fn_dyn_scalars, backend="eager", fullgraph=True, dynamic=True)
     q_meta = torch.empty((1, 4, 8, 64), dtype=torch.bfloat16, device="meta")
     c_meta = torch.empty((4, 32), dtype=torch.bfloat16, device="meta")
     s_meta = torch.empty((4, 32), dtype=torch.bfloat16, device="meta")
     with torch.inference_mode():
-        for eps_val, off_val in ((1e-6, 0.0), (1e-5, 1.0), (1e-4, -0.5)):
-            assert tuple(compiled_scalars(q_meta, c_meta, s_meta, eps_val, off_val).shape) == (
-                1,
-                4,
-                8,
-                64,
-            )
-        for bad_eps in (0.0, -1.0, math.inf, math.nan):
+        for bad_eps in (-1.0, math.inf, -math.inf, math.nan):
             with pytest.raises((ValueError, RuntimeError, torch._dynamo.exc.TorchDynamoException)):
-                compiled_scalars(q_meta, c_meta, s_meta, bad_eps, 0.0)
+                cold_scalars(q_meta, qw_meta, c_meta, s_meta, bad_eps, 0.0)
+        for eps_val, off_val in ((1e-6, 0.0), (1e-5, 1.0), (0.0, -0.5)):
+            assert tuple(
+                compiled_scalars(q_meta, qw_meta, c_meta, s_meta, eps_val, off_val).shape
+            ) == (1, 4, 8, 64)
+        for bad_eps in (-1.0, math.inf, -math.inf, math.nan):
+            with pytest.raises((ValueError, RuntimeError, torch._dynamo.exc.TorchDynamoException)):
+                compiled_scalars(q_meta, qw_meta, c_meta, s_meta, bad_eps, 0.0)
         for bad_offset in (math.inf, -math.inf, math.nan):
             with pytest.raises((ValueError, RuntimeError, torch._dynamo.exc.TorchDynamoException)):
-                compiled_scalars(q_meta, c_meta, s_meta, 1e-6, bad_offset)
+                compiled_scalars(q_meta, qw_meta, c_meta, s_meta, 1e-6, bad_offset)
     torch._dynamo.reset()
 
 
@@ -303,9 +367,7 @@ def test_kv_only_fake_tensor_and_dynamic_compile_meta() -> None:
                 cos=cos,
                 sin=sin,
                 value=v,
-                k_norm_weight=kw,
-                norm_eps=1e-6,
-                norm_weight_offset=1.0,
+                k_norm=Norm.rms(kw, eps=1e-6, weight_offset=1.0),
                 positions=pos,
                 k_cache=k_cache,
                 v_cache=v_cache,
@@ -318,9 +380,7 @@ def test_kv_only_fake_tensor_and_dynamic_compile_meta() -> None:
             key=k,
             cos=cos,
             sin=sin,
-            k_norm_weight=kw,
-            norm_eps=1e-6,
-            norm_weight_offset=1.0,
+            k_norm=Norm.rms(kw, eps=1e-6, weight_offset=1.0),
             positions=pos,
             return_k=True,
         )
@@ -367,14 +427,6 @@ def test_validation_errors_on_meta() -> None:
         )
 
     with pytest.raises(ValueError, match="key is required"):
-        prepare_attention_qkv(
-            q,
-            cos=cos,
-            sin=sin,
-            k_norm_weight=torch.empty((64,), dtype=torch.bfloat16, device="meta"),
-        )
-
-    with pytest.raises(ValueError, match="key is required"):
         prepare_attention_qkv(q, cos=cos, sin=sin, return_k=True)  # type: ignore[call-overload]
 
     with pytest.raises(ValueError, match="slot_indices is required"):
@@ -407,12 +459,6 @@ def test_validation_errors_on_meta() -> None:
             paged=True,
         )
 
-    with pytest.raises(ValueError, match="norm_eps must be a positive finite float"):
-        prepare_attention_qkv(q, cos=cos, sin=sin, norm_eps=0.0)
-
-    with pytest.raises(ValueError, match="norm_weight_offset must be a finite float"):
-        prepare_attention_qkv(q, cos=cos, sin=sin, norm_weight_offset=float("nan"))
-
     with pytest.raises(TypeError, match="paged must be a bool"):
         prepare_attention_qkv(q, cos=cos, sin=sin, paged=1)  # type: ignore[arg-type]
 
@@ -434,17 +480,6 @@ def test_validation_errors_on_meta() -> None:
     with pytest.raises(ValueError, match="at least one of query or key"):
         prepare_attention_qkv(None, cos=cos, sin=sin)  # type: ignore[call-overload]
 
-    with pytest.raises(ValueError, match="query is required when q_norm_weight is provided"):
-        prepare_attention_qkv(
-            None,
-            k,
-            cos=cos,
-            sin=sin,
-            q_norm_weight=torch.empty((64,), dtype=torch.bfloat16, device="meta"),  # type: ignore[arg-type]
-            k_cache=k_cache,
-            slot_indices=slots,
-        )
-
     with pytest.raises(ValueError, match="k_cache or return_k=True"):
         prepare_attention_qkv(None, k, cos=cos, sin=sin)
 
@@ -458,6 +493,77 @@ def test_validation_errors_on_meta() -> None:
             torch.empty((2, 4, 0, 64), dtype=torch.bfloat16, device="meta"),
             cos=cos,
             sin=sin,
+            return_k=True,
+        )
+
+
+def test_nope_and_norm_validation_errors_on_meta() -> None:
+    q = torch.empty((2, 4, 8, 64), dtype=torch.bfloat16, device="meta")
+    k = torch.empty((2, 4, 2, 64), dtype=torch.bfloat16, device="meta")
+    w = torch.empty((64,), dtype=torch.bfloat16, device="meta")
+    cos = torch.empty((4, 32), dtype=torch.bfloat16, device="meta")
+    sin = torch.empty((4, 32), dtype=torch.bfloat16, device="meta")
+    pos = torch.empty((2, 4), dtype=torch.int32, device="meta")
+    k_cache = torch.empty((2, 16, 2, 64), dtype=torch.bfloat16, device="meta")
+    slots = torch.empty((2, 4), dtype=torch.int32, device="meta")
+
+    with pytest.raises(ValueError, match="cos and sin must both be provided or both be None"):
+        prepare_attention_qkv(q, cos=cos)
+
+    with pytest.raises(ValueError, match="cos and sin must both be provided or both be None"):
+        prepare_attention_qkv(q, sin=sin)
+
+    with pytest.raises(ValueError, match="positions requires cos and sin"):
+        prepare_attention_qkv(q, positions=pos)
+
+    with pytest.raises(ValueError, match="key is required"):
+        prepare_attention_qkv(q, cos=cos, sin=sin, k_norm=Norm.rms(w))
+
+    with pytest.raises(ValueError, match="key is required"):
+        prepare_attention_qkv(q, k_norm=Norm.rms())
+
+    with pytest.raises(TypeError, match="must be a Norm or None"):
+        prepare_attention_qkv(q, q_norm=w)  # type: ignore[arg-type]
+
+    with pytest.raises(ValueError, match=r"does not support Norm\.layer"):
+        prepare_attention_qkv(q, q_norm=Norm.layer(w))
+
+    with pytest.raises(ValueError, match="does not support gated Norm"):
+        prepare_attention_qkv(q, q_norm=Norm.rms(w, gate=q))
+
+    with pytest.raises(ValueError, match=r"does not support Norm\.layer"):
+        prepare_attention_qkv(q, k, k_norm=Norm.layer(w), return_k=True)
+
+    with pytest.raises(ValueError, match="does not support gated Norm"):
+        prepare_attention_qkv(q, k, k_norm=Norm.rms(w, gate=k), return_k=True)
+
+    with pytest.raises(ValueError, match=r"must have shape \(64,\)"):
+        prepare_attention_qkv(
+            q, q_norm=Norm.rms(torch.empty((8, 64), dtype=torch.bfloat16, device="meta"))
+        )
+
+    with pytest.raises(ValueError, match="non-negative"):
+        torch.ops.piper_kernels.prepare_attention_qkv(q, None, cos, sin, None, w, -1.0)
+
+    with pytest.raises(ValueError, match="weight_offset requires weight"):
+        torch.ops.piper_kernels.prepare_attention_qkv(q, None, cos, sin, None, None, 1e-6, 1.0)
+
+    with pytest.raises(ValueError, match="query is required when q_norm is provided"):
+        prepare_attention_qkv(
+            None,
+            k,
+            cos=cos,
+            sin=sin,
+            q_norm=Norm.rms(w),  # type: ignore[arg-type]
+            k_cache=k_cache,
+            slot_indices=slots,
+        )
+
+    with pytest.raises(ValueError, match="query is required when q_norm is provided"):
+        prepare_attention_qkv(
+            None,
+            k,
+            q_norm=Norm.rms(),  # type: ignore[arg-type]
             return_k=True,
         )
 
@@ -548,9 +654,8 @@ def test_reference_cpu_sanity() -> None:
         cos=cos,
         sin=sin,
         value=v,
-        q_norm_weight=qw,
-        k_norm_weight=kw,
-        norm_weight_offset=1.0,
+        q_norm=Norm.rms(qw, weight_offset=1.0),
+        k_norm=Norm.rms(kw, weight_offset=1.0),
         positions=pos,
         k_cache=k_cache,
         v_cache=v_cache,
@@ -577,8 +682,7 @@ def test_reference_cpu_sanity() -> None:
         cos=cos,
         sin=sin,
         value=v,
-        k_norm_weight=kw,
-        norm_weight_offset=1.0,
+        k_norm=Norm.rms(kw, weight_offset=1.0),
         positions=pos,
         k_cache=k_cache_kv,
         v_cache=v_cache_kv,
@@ -593,12 +697,20 @@ def test_reference_cpu_sanity() -> None:
         key=k,
         cos=cos,
         sin=sin,
-        k_norm_weight=kw,
-        norm_weight_offset=1.0,
+        k_norm=Norm.rms(kw, weight_offset=1.0),
         positions=pos,
         return_k=True,
     )
     assert torch.equal(k_only_ref, k_out)
+
+    # NoPE + weightless QK-Norm reference sanity
+    q_wl, k_wl = prepare_attention_qkv_reference(
+        q, k, q_norm=Norm.rms(eps=1e-5), k_norm=Norm.rms(eps=1e-5), return_k=True
+    )
+    expected_q_wl = q * torch.rsqrt(q.pow(2).mean(dim=-1, keepdim=True) + 1e-5)
+    expected_k_wl = k * torch.rsqrt(k.pow(2).mean(dim=-1, keepdim=True) + 1e-5)
+    torch.testing.assert_close(q_wl, expected_q_wl, atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(k_wl, expected_k_wl, atol=1e-6, rtol=1e-6)
 
 
 # ---------------------------------------------------------------------------
@@ -613,16 +725,18 @@ class _ParityCase:
     q_heads: int
     kv_heads: int
     head_dim: int
-    rope_dim: int
-    dtype: torch.dtype
-    offset: float
-    use_pos: bool
-    paged: bool
-    use_q_norm: bool
-    use_k_norm: bool
-    use_v: bool
-    return_k: bool
+    rope_dim: int | None = None
+    dtype: torch.dtype = torch.bfloat16
+    offset: float = 0.0
+    use_pos: bool = False
+    paged: bool = False
+    q_norm_mode: str = "weighted"
+    k_norm_mode: str = "weighted"
+    use_v: bool = True
+    return_k: bool = False
     has_cache: bool = True
+    q_eps: float = 1e-6
+    k_eps: float = 1e-6
 
 
 def _make_parity_caches(
@@ -667,43 +781,161 @@ def _make_parity_caches(
     [
         # Qwen4-35B-A3B QSA M=1 decode: D=256, rope=64, 1+w norm, positions table, flat tail KV
         pytest.param(
-            _ParityCase(
-                1, 1, 16, 2, 256, 64, torch.bfloat16, 1.0, True, False, True, True, True, False
-            ),
+            _ParityCase(1, 1, 16, 2, 256, rope_dim=64, offset=1.0, use_pos=True),
             id="qwen4-m1-decode",
         ),
         # Qwen4-35B-A3B MTP speculative decode (S=4) with paged KV + return_k
         pytest.param(
             _ParityCase(
-                1, 4, 16, 2, 256, 64, torch.bfloat16, 1.0, True, True, True, True, True, True
+                1, 4, 16, 2, 256, rope_dim=64, offset=1.0, use_pos=True, paged=True, return_k=True
             ),
             id="qwen4-mtp4-paged",
         ),
-        # Qwen3 / OLMo full split-half RoPE, w norm, FP16
+        # Muse Glimmer global layer: NoPE + weightless QK-Norm, H_q=32, H_kv=2, D=128, paged KV
         pytest.param(
             _ParityCase(
-                2, 3, 32, 8, 128, 128, torch.float16, 0.0, False, False, True, True, True, False
+                2,
+                4,
+                32,
+                2,
+                128,
+                paged=True,
+                q_norm_mode="weightless",
+                k_norm_mode="weightless",
+                return_k=True,
+                q_eps=1e-5,
+                k_eps=1e-5,
             ),
+            id="muse-global-nope-weightless-paged",
+        ),
+        # Muse Glimmer local layer: full RoPE + weightless QK-Norm, H_q=32, H_kv=2, D=128, flat KV
+        pytest.param(
+            _ParityCase(
+                1,
+                5,
+                32,
+                2,
+                128,
+                rope_dim=128,
+                use_pos=True,
+                q_norm_mode="weightless",
+                k_norm_mode="weightless",
+                return_k=True,
+                q_eps=1e-5,
+                k_eps=1e-5,
+            ),
+            id="muse-local-rope-weightless-flat",
+        ),
+        # Partial RoPE + weightless QK-Norm (D=256, rope=64)
+        pytest.param(
+            _ParityCase(
+                2,
+                3,
+                8,
+                2,
+                256,
+                rope_dim=64,
+                dtype=torch.float16,
+                use_pos=True,
+                paged=True,
+                q_norm_mode="weightless",
+                k_norm_mode="weightless",
+                return_k=True,
+            ),
+            id="partial-rope-weightless-fp16",
+        ),
+        # NoPE without QK-Norm (pure strided unpack + flat KV scatter)
+        pytest.param(
+            _ParityCase(2, 3, 16, 4, 128, q_norm_mode="none", k_norm_mode="none", return_k=True),
+            id="nope-no-norm-flat",
+        ),
+        # NoPE with non-power-of-2 D=192 + mixed weightless Q / weighted K + distinct eps
+        pytest.param(
+            _ParityCase(
+                2,
+                5,
+                6,
+                2,
+                192,
+                dtype=torch.float32,
+                offset=1.0,
+                paged=True,
+                q_norm_mode="weightless",
+                return_k=True,
+                q_eps=1e-5,
+                k_eps=1e-4,
+            ),
+            id="nope-nonpow2-d192-mixed-norm-fp32",
+        ),
+        # NoPE wide D=512 + prefill multi-token loop (S=256, D=128)
+        pytest.param(
+            _ParityCase(1, 2, 8, 2, 512, offset=1.0, k_norm_mode="weightless", return_k=True),
+            id="nope-wide-d512",
+        ),
+        pytest.param(
+            _ParityCase(
+                1, 256, 32, 2, 128, paged=True, q_norm_mode="weightless", k_norm_mode="weightless"
+            ),
+            id="nope-prefill-256-d128-paged",
+        ),
+        # NoPE unaligned D=10 & tiny D=2 corners
+        pytest.param(
+            _ParityCase(2, 5, 4, 2, 10, paged=True, q_norm_mode="weightless", return_k=True),
+            id="nope-unaligned-d10-paged",
+        ),
+        pytest.param(
+            _ParityCase(
+                1,
+                2,
+                2,
+                1,
+                2,
+                dtype=torch.float32,
+                q_norm_mode="weightless",
+                k_norm_mode="none",
+                return_k=True,
+            ),
+            id="nope-tiny-d2",
+        ),
+        # Qwen3 / OLMo full split-half RoPE, w norm, FP16
+        pytest.param(
+            _ParityCase(2, 3, 32, 8, 128, rope_dim=128, dtype=torch.float16),
             id="qwen3-fp16-full-rope",
         ),
         # Llama / Mistral: no QK-Norm, full RoPE, paged KV
         pytest.param(
             _ParityCase(
-                2, 2, 32, 8, 128, 128, torch.bfloat16, 0.0, True, True, False, False, True, False
+                2,
+                2,
+                32,
+                8,
+                128,
+                rope_dim=128,
+                use_pos=True,
+                paged=True,
+                q_norm_mode="none",
+                k_norm_mode="none",
             ),
             id="llama-no-norm-paged",
         ),
         # Gemma-4 wide head_dim=512, 1+w norm, full RoPE
         pytest.param(
-            _ParityCase(
-                1, 2, 8, 2, 512, 512, torch.bfloat16, 1.0, True, False, True, True, True, True
-            ),
+            _ParityCase(1, 2, 8, 2, 512, rope_dim=512, offset=1.0, use_pos=True, return_k=True),
             id="gemma-d512-full-rope",
         ),
         # Non-power-of-2 head_dim=192 with partial RoPE=64, Q-norm only, K-cache only, FP32
         pytest.param(
             _ParityCase(
-                2, 5, 6, 2, 192, 64, torch.float32, 0.0, False, False, True, False, False, True
+                2,
+                5,
+                6,
+                2,
+                192,
+                rope_dim=64,
+                dtype=torch.float32,
+                k_norm_mode="none",
+                use_v=False,
+                return_k=True,
             ),
             id="nonpow2-d192-r64-fp32",
         ),
@@ -715,41 +947,37 @@ def _make_parity_caches(
                 16,
                 2,
                 256,
-                64,
-                torch.bfloat16,
-                1.0,
-                True,
-                False,
-                True,
-                True,
-                False,
-                True,
+                rope_dim=64,
+                offset=1.0,
+                use_pos=True,
+                use_v=False,
+                return_k=True,
                 has_cache=False,
             ),
             id="prefill-512-tokens-per-cta",
         ),
         # Paged D=128 prefill exercising multi-token CTA loop + V scatter on NVIDIA
         pytest.param(
-            _ParityCase(
-                1, 256, 32, 8, 128, 128, torch.bfloat16, 0.0, True, True, True, True, True, False
-            ),
+            _ParityCase(1, 256, 32, 8, 128, rope_dim=128, use_pos=True, paged=True),
             id="prefill-256-d128-paged",
         ),
         # Maximum head_dim=1024 with partial RoPE=256 and paged KV
         pytest.param(
             _ParityCase(
-                1, 3, 4, 2, 1024, 256, torch.bfloat16, 1.0, True, True, True, True, True, True
+                1, 3, 4, 2, 1024, rope_dim=256, offset=1.0, use_pos=True, paged=True, return_k=True
             ),
             id="max-d1024-r256-paged",
         ),
         # Non-multiple-of-16 head_dim=10, rope_dim=6 (unspecialized alignment path)
         pytest.param(
-            _ParityCase(2, 5, 4, 2, 10, 6, torch.bfloat16, 1.0, True, True, True, True, True, True),
+            _ParityCase(
+                2, 5, 4, 2, 10, rope_dim=6, offset=1.0, use_pos=True, paged=True, return_k=True
+            ),
             id="unaligned-d10-r6-paged",
         ),
         # Minimum head_dim=2, rope_dim=2 corner
         pytest.param(
-            _ParityCase(1, 2, 2, 1, 2, 2, torch.float32, 1.0, False, False, True, True, True, True),
+            _ParityCase(1, 2, 2, 1, 2, rope_dim=2, dtype=torch.float32, offset=1.0, return_k=True),
             id="tiny-d2-rope2",
         ),
     ],
@@ -764,18 +992,21 @@ def test_gpu_parity_against_reference(case: _ParityCase) -> None:
         case.batch, case.seq_len, case.kv_heads, case.head_dim, dtype=case.dtype, device=device
     )
     v = torch.randn_like(k) if case.use_v else None
-    qw = (
-        torch.randn(case.head_dim, dtype=case.dtype, device=device) * 0.25
-        if case.use_q_norm
-        else None
-    )
-    kw = (
-        torch.randn(case.head_dim, dtype=case.dtype, device=device) * 0.25
-        if case.use_k_norm
-        else None
-    )
 
-    if case.use_pos:
+    def _build_norm(mode: str, eps: float) -> Norm | None:
+        if mode == "none":
+            return None
+        if mode == "weightless":
+            return Norm.rms(eps=eps)
+        w = torch.randn(case.head_dim, dtype=case.dtype, device=device) * 0.25
+        return Norm.rms(w, eps=eps, weight_offset=case.offset)
+
+    q_norm = _build_norm(case.q_norm_mode, case.q_eps)
+    k_norm = _build_norm(case.k_norm_mode, case.k_eps)
+
+    if case.rope_dim is None:
+        cos, sin, positions = None, None, None
+    elif case.use_pos:
         max_pos = max(case.seq_len + 16, 64)
         cos, sin = _make_cos_sin((max_pos, case.rope_dim), dtype=torch.float32, device=device)
         positions = (
@@ -800,10 +1031,8 @@ def test_gpu_parity_against_reference(case: _ParityCase) -> None:
             cos=cos,
             sin=sin,
             value=v,
-            q_norm_weight=qw,
-            k_norm_weight=kw,
-            norm_eps=1e-6,
-            norm_weight_offset=case.offset,
+            q_norm=q_norm,
+            k_norm=k_norm,
             positions=positions,
             k_cache=k_cache,
             v_cache=v_cache,
@@ -817,10 +1046,8 @@ def test_gpu_parity_against_reference(case: _ParityCase) -> None:
             cos=cos,
             sin=sin,
             value=v,
-            q_norm_weight=qw,
-            k_norm_weight=kw,
-            norm_eps=1e-6,
-            norm_weight_offset=case.offset,
+            q_norm=q_norm,
+            k_norm=k_norm,
             positions=positions,
             k_cache=k_cache_ref,
             v_cache=v_cache_ref,
@@ -890,9 +1117,8 @@ def test_gpu_q_only_and_strided_qkv_qgate_views() -> None:
             cos=cos,
             sin=sin,
             value=v_view,
-            q_norm_weight=qw,
-            k_norm_weight=kw,
-            norm_weight_offset=1.0,
+            q_norm=Norm.rms(qw, weight_offset=1.0),
+            k_norm=Norm.rms(kw, weight_offset=1.0),
             positions=pos,
             k_cache=k_cache,
             v_cache=v_cache,
@@ -904,9 +1130,8 @@ def test_gpu_q_only_and_strided_qkv_qgate_views() -> None:
             cos=cos,
             sin=sin,
             value=v_view,
-            q_norm_weight=qw,
-            k_norm_weight=kw,
-            norm_weight_offset=1.0,
+            q_norm=Norm.rms(qw, weight_offset=1.0),
+            k_norm=Norm.rms(kw, weight_offset=1.0),
             positions=pos,
             k_cache=k_cache_ref,
             v_cache=v_cache_ref,
@@ -918,11 +1143,19 @@ def test_gpu_q_only_and_strided_qkv_qgate_views() -> None:
         q_idx_w = torch.randn(128, dtype=torch.bfloat16, device=device) * 0.2
         c_idx, s_idx = _make_cos_sin((seq_len, 128), dtype=torch.bfloat16, device=device, seed=13)
         q_idx_out = prepare_attention_qkv(
-            q_idx, cos=c_idx, sin=s_idx, q_norm_weight=q_idx_w, norm_weight_offset=1.0
+            q_idx, cos=c_idx, sin=s_idx, q_norm=Norm.rms(q_idx_w, weight_offset=1.0)
         )
         q_idx_ref = prepare_attention_qkv_reference(
-            q_idx, cos=c_idx, sin=s_idx, q_norm_weight=q_idx_w, norm_weight_offset=1.0
+            q_idx, cos=c_idx, sin=s_idx, q_norm=Norm.rms(q_idx_w, weight_offset=1.0)
         )
+
+        # NoPE Q-only strided [Q, gate] unpack + weightless QK-Norm
+        q_nope_out = prepare_attention_qkv(q_view, q_norm=Norm.rms(eps=1e-5))
+        q_nope_ref = prepare_attention_qkv_reference(q_view, q_norm=Norm.rms(eps=1e-5))
+
+        # NoPE Q-only strided unpack without norm
+        q_raw_out = prepare_attention_qkv(q_view)
+        q_raw_ref = prepare_attention_qkv_reference(q_view)
 
     assert q_out.is_contiguous()
     torch.testing.assert_close(q_out, q_ref, atol=2e-2, rtol=2e-2)
@@ -932,6 +1165,106 @@ def test_gpu_q_only_and_strided_qkv_qgate_views() -> None:
         assert torch.equal(k_cache[:, untouched], torch.full_like(k_cache[:, untouched], 5.5))
         assert torch.equal(v_cache[:, untouched], torch.full_like(v_cache[:, untouched], 5.5))
     torch.testing.assert_close(q_idx_out, q_idx_ref, atol=2e-2, rtol=2e-2)
+    assert q_nope_out.is_contiguous()
+    torch.testing.assert_close(q_nope_out, q_nope_ref, atol=2e-2, rtol=2e-2)
+    assert q_raw_out.is_contiguous()
+    assert torch.equal(q_raw_out, q_raw_ref)
+
+
+@_REQUIRE_GPU
+@pytest.mark.gpu
+def test_gpu_nope_and_independent_norm_modes() -> None:
+    """Verify NoPE KV-only, independent Q/K Norm configs (eps=0.0, offsets), and empty NoPE."""
+    device = torch.device("cuda")
+    torch.manual_seed(2026)
+
+    with torch.inference_mode():
+        # Independent Q/K norms: Q weightless with eps=0.0, K weighted with offset=1.0 & eps=1e-4
+        q = torch.randn(2, 4, 8, 128, dtype=torch.float32, device=device) + 0.5
+        k = torch.randn(2, 4, 2, 128, dtype=torch.float32, device=device)
+        v = torch.randn_like(k)
+        kw = torch.randn(128, dtype=torch.float32, device=device) * 0.25
+        k_cache = torch.full((2, 12, 2, 128), 3.25, dtype=torch.float32, device=device)
+        v_cache = torch.full_like(k_cache, -2.5)
+        k_ref, v_ref = k_cache.clone(), v_cache.clone()
+        slots = torch.tensor([[0, 2, -1, 12], [1, 3, 5, 7]], dtype=torch.int32, device=device)
+
+        (q_out, k_out), launched = record_triton_launches(
+            lambda: prepare_attention_qkv(
+                q,
+                k,
+                value=v,
+                q_norm=Norm.rms(eps=0.0),
+                k_norm=Norm.rms(kw, eps=1e-4, weight_offset=1.0),
+                k_cache=k_cache,
+                v_cache=v_cache,
+                slot_indices=slots,
+                return_k=True,
+            )
+        )
+        assert launched == ["qkv_prepare_kernel"]
+        q_ref, k_out_ref = prepare_attention_qkv_reference(
+            q,
+            k,
+            value=v,
+            q_norm=Norm.rms(eps=0.0),
+            k_norm=Norm.rms(kw, eps=1e-4, weight_offset=1.0),
+            k_cache=k_ref,
+            v_cache=v_ref,
+            slot_indices=slots,
+            return_k=True,
+        )
+        torch.testing.assert_close(q_out, q_ref, atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(k_out, k_out_ref, atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(k_cache, k_ref, atol=1e-5, rtol=1e-5)
+        assert torch.equal(v_cache, v_ref)
+
+        # KV-only NoPE paged scatter + weightless norm
+        k_paged = torch.full((4, 4, 2, 128), 8.5, dtype=torch.bfloat16, device=device)
+        v_paged = torch.full_like(k_paged, -4.25)
+        k_paged_ref, v_paged_ref = k_paged.clone(), v_paged.clone()
+        k_bf = k.to(torch.bfloat16)
+        v_bf = v.to(torch.bfloat16)
+        paged_slots = torch.tensor(
+            [[0, 5, -1, 16], [2, 7, 11, 15]], dtype=torch.int32, device=device
+        )
+        assert (
+            prepare_attention_qkv(
+                None,
+                k_bf,
+                value=v_bf,
+                k_norm=Norm.rms(eps=1e-5),
+                k_cache=k_paged,
+                v_cache=v_paged,
+                slot_indices=paged_slots,
+                paged=True,
+            )
+            is None
+        )
+        assert (
+            prepare_attention_qkv_reference(
+                None,
+                k_bf,
+                value=v_bf,
+                k_norm=Norm.rms(eps=1e-5),
+                k_cache=k_paged_ref,
+                v_cache=v_paged_ref,
+                slot_indices=paged_slots,
+                paged=True,
+            )
+            is None
+        )
+        torch.testing.assert_close(k_paged, k_paged_ref, atol=2e-2, rtol=2e-2)
+        assert torch.equal(v_paged, v_paged_ref)
+
+        # Empty seq_len=0 NoPE
+        q_s0 = torch.empty((2, 0, 4, 64), dtype=torch.bfloat16, device=device)
+        k_s0 = torch.empty((2, 0, 2, 64), dtype=torch.bfloat16, device=device)
+        q_s0_out, k_s0_out = prepare_attention_qkv(
+            q_s0, k_s0, q_norm=Norm.rms(), k_norm=Norm.rms(), return_k=True
+        )
+        assert tuple(q_s0_out.shape) == (2, 0, 4, 64)
+        assert tuple(k_s0_out.shape) == (2, 0, 2, 64)
 
 
 @_REQUIRE_GPU
@@ -966,8 +1299,7 @@ def test_gpu_kv_only_modes_parity_and_guard_regions() -> None:
             cos=cos,
             sin=sin,
             value=v_view,
-            k_norm_weight=kw,
-            norm_weight_offset=1.0,
+            k_norm=Norm.rms(kw, weight_offset=1.0),
             positions=pos,
             k_cache=k_cache,
             v_cache=v_cache,
@@ -979,8 +1311,7 @@ def test_gpu_kv_only_modes_parity_and_guard_regions() -> None:
             cos=cos,
             sin=sin,
             value=v_view,
-            k_norm_weight=kw,
-            norm_weight_offset=1.0,
+            k_norm=Norm.rms(kw, weight_offset=1.0),
             positions=pos,
             k_cache=k_cache_ref,
             v_cache=v_cache_ref,
@@ -1007,8 +1338,7 @@ def test_gpu_kv_only_modes_parity_and_guard_regions() -> None:
             cos=cos,
             sin=sin,
             value=v_view,
-            k_norm_weight=kw,
-            norm_weight_offset=1.0,
+            k_norm=Norm.rms(kw, weight_offset=1.0),
             positions=pos,
             k_cache=k_paged,
             v_cache=v_paged,
@@ -1022,8 +1352,7 @@ def test_gpu_kv_only_modes_parity_and_guard_regions() -> None:
             cos=cos,
             sin=sin,
             value=v_view,
-            k_norm_weight=kw,
-            norm_weight_offset=1.0,
+            k_norm=Norm.rms(kw, weight_offset=1.0),
             positions=pos,
             k_cache=k_paged_ref,
             v_cache=v_paged_ref,
@@ -1045,8 +1374,7 @@ def test_gpu_kv_only_modes_parity_and_guard_regions() -> None:
             k_pre,
             cos=cos_pre,
             sin=sin_pre,
-            k_norm_weight=kw_pre,
-            norm_weight_offset=0.0,
+            k_norm=Norm.rms(kw_pre),
             return_k=True,
         )
         k_pre_ref = prepare_attention_qkv_reference(
@@ -1054,8 +1382,7 @@ def test_gpu_kv_only_modes_parity_and_guard_regions() -> None:
             k_pre,
             cos=cos_pre,
             sin=sin_pre,
-            k_norm_weight=kw_pre,
-            norm_weight_offset=0.0,
+            k_norm=Norm.rms(kw_pre),
             return_k=True,
         )
         assert k_pre_out.is_contiguous()
@@ -1187,33 +1514,96 @@ def test_gpu_opcheck() -> None:
     v_cache = torch.zeros(2, 16, 2, 64, dtype=torch.bfloat16, device=device)
     slots = torch.tensor([[0, 1, 2], [3, 4, 5]], dtype=torch.int32, device=device)
 
+    k_paged = torch.zeros(8, 4, 2, 64, dtype=torch.bfloat16, device=device)
+    cases = [
+        (q, k, cos, sin, None, qw, 1e-6, 1.0, kw, 1e-6, 1.0, pos, None, None, None, False, True),
+        (
+            q,
+            k,
+            cos,
+            sin,
+            v,
+            qw,
+            1e-6,
+            1.0,
+            kw,
+            1e-5,
+            0.0,
+            pos,
+            k_cache,
+            v_cache,
+            slots,
+            False,
+            False,
+        ),
+        (q, k, cos, sin, None, qw, 1e-6, 0.0, kw, 1e-6, 0.0, pos, k_paged, None, slots, True, True),
+        # NoPE + weightless QK-Norm with flat KV scatter
+        (
+            q,
+            k,
+            None,
+            None,
+            v,
+            None,
+            1e-5,
+            0.0,
+            None,
+            1e-5,
+            0.0,
+            None,
+            k_cache,
+            v_cache,
+            slots,
+            False,
+            True,
+        ),
+        (
+            None,
+            k,
+            cos,
+            sin,
+            v,
+            None,
+            None,
+            None,
+            kw,
+            1e-6,
+            1.0,
+            pos,
+            k_cache,
+            v_cache,
+            slots,
+            False,
+            False,
+        ),
+        # KV-only NoPE + weightless K-Norm
+        (
+            None,
+            k,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            1e-5,
+            0.0,
+            None,
+            None,
+            None,
+            None,
+            False,
+            True,
+        ),
+    ]
     with torch.inference_mode():
-        torch.library.opcheck(
-            torch.ops.piper_kernels.prepare_attention_qkv,
-            (q, k, cos, sin, None, qw, kw, 1e-6, 1.0, pos, None, None, None, False, True),
-            test_utils=_OPCHECK_UTILS,
-        )
-        torch.library.opcheck(
-            torch.ops.piper_kernels.prepare_attention_qkv,
-            (q, k, cos, sin, v, qw, kw, 1e-6, 1.0, pos, k_cache, v_cache, slots, False, False),
-            test_utils=_OPCHECK_UTILS,
-        )
-        k_paged = torch.zeros(8, 4, 2, 64, dtype=torch.bfloat16, device=device)
-        torch.library.opcheck(
-            torch.ops.piper_kernels.prepare_attention_qkv,
-            (q, k, cos, sin, None, qw, kw, 1e-6, 0.0, pos, k_paged, None, slots, True, True),
-            test_utils=_OPCHECK_UTILS,
-        )
-        torch.library.opcheck(
-            torch.ops.piper_kernels.prepare_attention_qkv,
-            (None, k, cos, sin, v, None, kw, 1e-6, 1.0, pos, k_cache, v_cache, slots, False, False),
-            test_utils=_OPCHECK_UTILS,
-        )
-        torch.library.opcheck(
-            torch.ops.piper_kernels.prepare_attention_qkv,
-            (None, k, cos, sin, None, None, kw, 1e-6, 1.0, pos, None, None, None, False, True),
-            test_utils=_OPCHECK_UTILS,
-        )
+        for op_args in cases:
+            torch.library.opcheck(
+                torch.ops.piper_kernels.prepare_attention_qkv,
+                op_args,
+                test_utils=_OPCHECK_UTILS,
+            )
 
 
 @_REQUIRE_GPU
@@ -1228,6 +1618,8 @@ def test_gpu_torch_compile_fullgraph_dynamic() -> None:
     v_cache = torch.zeros(1, 64, 2, 256, dtype=torch.bfloat16, device=device)
 
     counter = CompileCounterWithBackend("inductor")
+    fixed_q_norm = Norm.rms(qw, eps=1e-5, weight_offset=1.0)
+    fixed_k_norm = Norm.rms(kw, eps=1e-5, weight_offset=1.0)
 
     def fn(
         q: torch.Tensor,
@@ -1244,9 +1636,8 @@ def test_gpu_torch_compile_fullgraph_dynamic() -> None:
             cos=cos,
             sin=sin,
             value=v,
-            q_norm_weight=qw,
-            k_norm_weight=kw,
-            norm_weight_offset=1.0,
+            q_norm=fixed_q_norm,
+            k_norm=fixed_k_norm,
             positions=pos,
             k_cache=kc,
             v_cache=vc,
@@ -1279,9 +1670,8 @@ def test_gpu_torch_compile_fullgraph_dynamic() -> None:
                 cos=cos,
                 sin=sin,
                 value=v,
-                q_norm_weight=qw,
-                k_norm_weight=kw,
-                norm_weight_offset=1.0,
+                q_norm=fixed_q_norm,
+                k_norm=fixed_k_norm,
                 positions=pos,
                 k_cache=k_ref,
                 v_cache=v_ref,
@@ -1291,9 +1681,74 @@ def test_gpu_torch_compile_fullgraph_dynamic() -> None:
             torch.testing.assert_close(k_cache, k_ref, atol=2e-2, rtol=2e-2)
             assert torch.equal(v_cache, v_ref)
 
-    assert initial_frames <= 2
+    assert initial_frames == 1
     assert counter.frame_count == initial_frames
     assert counter.op_count >= 1
+    torch._dynamo.reset()
+
+
+@_REQUIRE_GPU
+@pytest.mark.gpu
+def test_gpu_nope_torch_compile_fullgraph_dynamic() -> None:
+    """Verify NoPE + weightless QK-Norm compiles in a single Inductor frame under dynamic=True."""
+    device = torch.device("cuda")
+    torch.manual_seed(35)
+    k_cache = torch.zeros(1, 64, 2, 256, dtype=torch.bfloat16, device=device)
+    v_cache = torch.zeros(1, 64, 2, 256, dtype=torch.bfloat16, device=device)
+    nope_counter = CompileCounterWithBackend("inductor")
+    wl_norm = Norm.rms(eps=1e-5)
+
+    def fn_nope(
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        slots: torch.Tensor,
+        kc: torch.Tensor,
+        vc: torch.Tensor,
+    ) -> torch.Tensor:
+        return prepare_attention_qkv(
+            q,
+            k,
+            value=v,
+            q_norm=wl_norm,
+            k_norm=wl_norm,
+            k_cache=kc,
+            v_cache=vc,
+            slot_indices=slots,
+        )
+
+    torch._dynamo.reset()
+    compiled_nope = torch.compile(fn_nope, fullgraph=True, dynamic=True, backend=nope_counter)
+    with torch.inference_mode():
+        for seq_len in (2, 5, 11):
+            q = torch.randn(1, seq_len, 16, 256, dtype=torch.bfloat16, device=device)
+            k = torch.randn(1, seq_len, 2, 256, dtype=torch.bfloat16, device=device)
+            v = torch.randn(1, seq_len, 2, 256, dtype=torch.bfloat16, device=device)
+            slots = torch.arange(seq_len, device=device, dtype=torch.int32).unsqueeze(0) + 4
+            for t in (q, k, v, slots):
+                torch._dynamo.mark_dynamic(t, 1)
+
+            k_cache.zero_()
+            v_cache.zero_()
+            k_ref, v_ref = k_cache.clone(), v_cache.clone()
+
+            got = compiled_nope(q, k, v, slots, k_cache, v_cache)
+            ref = prepare_attention_qkv_reference(
+                q,
+                k,
+                value=v,
+                q_norm=wl_norm,
+                k_norm=wl_norm,
+                k_cache=k_ref,
+                v_cache=v_ref,
+                slot_indices=slots,
+            )
+            torch.testing.assert_close(got, ref, atol=2e-2, rtol=2e-2)
+            torch.testing.assert_close(k_cache, k_ref, atol=2e-2, rtol=2e-2)
+            assert torch.equal(v_cache, v_ref)
+
+    assert nope_counter.frame_count == 1
+    assert nope_counter.op_count >= 1
     torch._dynamo.reset()
 
 
@@ -1308,6 +1763,7 @@ def test_gpu_kv_only_torch_compile_fullgraph_dynamic() -> None:
     v_cache = torch.zeros(1, 64, 2, 256, dtype=torch.bfloat16, device=device)
 
     kv_counter = CompileCounterWithBackend("inductor")
+    fixed_k_norm = Norm.rms(kw, weight_offset=1.0)
 
     def fn_kv_only(
         k: torch.Tensor,
@@ -1323,8 +1779,7 @@ def test_gpu_kv_only_torch_compile_fullgraph_dynamic() -> None:
             cos=cos,
             sin=sin,
             value=v,
-            k_norm_weight=kw,
-            norm_weight_offset=1.0,
+            k_norm=fixed_k_norm,
             positions=pos,
             k_cache=kc,
             v_cache=vc,
@@ -1335,8 +1790,7 @@ def test_gpu_kv_only_torch_compile_fullgraph_dynamic() -> None:
             key=k,
             cos=cos,
             sin=sin,
-            k_norm_weight=kw,
-            norm_weight_offset=1.0,
+            k_norm=fixed_k_norm,
             positions=pos,
             return_k=True,
         )
@@ -1366,8 +1820,7 @@ def test_gpu_kv_only_torch_compile_fullgraph_dynamic() -> None:
                 cos=cos,
                 sin=sin,
                 value=v,
-                k_norm_weight=kw,
-                norm_weight_offset=1.0,
+                k_norm=fixed_k_norm,
                 positions=pos,
                 k_cache=k_ref,
                 v_cache=v_ref,
@@ -1408,9 +1861,8 @@ def test_gpu_cudagraph_capture_and_replay() -> None:
             cos=cos,
             sin=sin,
             value=v_buf,
-            q_norm_weight=qw,
-            k_norm_weight=kw,
-            norm_weight_offset=1.0,
+            q_norm=Norm.rms(qw, weight_offset=1.0),
+            k_norm=Norm.rms(kw, weight_offset=1.0),
             positions=pos_buf,
             k_cache=k_cache,
             v_cache=v_cache,
@@ -1428,9 +1880,8 @@ def test_gpu_cudagraph_capture_and_replay() -> None:
                 cos=cos,
                 sin=sin,
                 value=v_buf,
-                q_norm_weight=qw,
-                k_norm_weight=kw,
-                norm_weight_offset=1.0,
+                q_norm=Norm.rms(qw, weight_offset=1.0),
+                k_norm=Norm.rms(kw, weight_offset=1.0),
                 positions=pos_buf,
                 k_cache=k_cache,
                 v_cache=v_cache,
@@ -1454,15 +1905,80 @@ def test_gpu_cudagraph_capture_and_replay() -> None:
                 cos=cos,
                 sin=sin,
                 value=v_buf,
-                q_norm_weight=qw,
-                k_norm_weight=kw,
-                norm_weight_offset=1.0,
+                q_norm=Norm.rms(qw, weight_offset=1.0),
+                k_norm=Norm.rms(kw, weight_offset=1.0),
                 positions=pos_buf,
                 k_cache=k_ref,
                 v_cache=v_ref,
                 slot_indices=slot_buf,
             )
             torch.testing.assert_close(q_out_buf, q_ref, atol=2e-2, rtol=2e-2)
+            torch.testing.assert_close(k_cache, k_ref, atol=2e-2, rtol=2e-2)
+            assert torch.equal(v_cache, v_ref)
+
+
+@_REQUIRE_GPU
+@pytest.mark.gpu
+def test_gpu_nope_cudagraph_capture_and_replay() -> None:
+    """Verify NoPE + weightless QK-Norm CUDA/HIP Graph capture and replay."""
+    device = torch.device("cuda")
+    torch.manual_seed(56)
+    q_buf = torch.randn(1, 1, 32, 128, dtype=torch.bfloat16, device=device)
+    k_buf = torch.randn(1, 1, 2, 128, dtype=torch.bfloat16, device=device)
+    v_buf = torch.randn(1, 1, 2, 128, dtype=torch.bfloat16, device=device)
+    slot_buf = torch.tensor([[0]], dtype=torch.int32, device=device)
+    k_cache = torch.zeros(1, 16, 2, 128, dtype=torch.bfloat16, device=device)
+    v_cache = torch.zeros(1, 16, 2, 128, dtype=torch.bfloat16, device=device)
+
+    with torch.inference_mode():
+        _ = prepare_attention_qkv(
+            q_buf,
+            k_buf,
+            value=v_buf,
+            q_norm=Norm.rms(eps=1e-5),
+            k_norm=Norm.rms(eps=1e-5),
+            k_cache=k_cache,
+            v_cache=v_cache,
+            slot_indices=slot_buf,
+        )
+        torch.cuda.synchronize()
+        k_cache.zero_()
+        v_cache.zero_()
+
+        nope_graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(nope_graph):
+            q_nope_buf = prepare_attention_qkv(
+                q_buf,
+                k_buf,
+                value=v_buf,
+                q_norm=Norm.rms(eps=1e-5),
+                k_norm=Norm.rms(eps=1e-5),
+                k_cache=k_cache,
+                v_cache=v_cache,
+                slot_indices=slot_buf,
+            )
+
+        k_ref, v_ref = torch.zeros_like(k_cache), torch.zeros_like(v_cache)
+        for step in range(3):
+            q_buf.copy_(torch.randn_like(q_buf))
+            k_buf.copy_(torch.randn_like(k_buf))
+            v_buf.copy_(torch.randn_like(v_buf))
+            slot_buf.fill_(step * 2 + 1)
+
+            nope_graph.replay()
+            torch.cuda.synchronize()
+
+            q_ref = prepare_attention_qkv_reference(
+                q_buf,
+                k_buf,
+                value=v_buf,
+                q_norm=Norm.rms(eps=1e-5),
+                k_norm=Norm.rms(eps=1e-5),
+                k_cache=k_ref,
+                v_cache=v_ref,
+                slot_indices=slot_buf,
+            )
+            torch.testing.assert_close(q_nope_buf, q_ref, atol=2e-2, rtol=2e-2)
             torch.testing.assert_close(k_cache, k_ref, atol=2e-2, rtol=2e-2)
             assert torch.equal(v_cache, v_ref)
 
@@ -1489,8 +2005,7 @@ def test_gpu_kv_only_cudagraph_capture_and_replay() -> None:
             cos=cos,
             sin=sin,
             value=v_mtp,
-            k_norm_weight=kw,
-            norm_weight_offset=1.0,
+            k_norm=Norm.rms(kw, weight_offset=1.0),
             positions=pos_mtp,
             k_cache=k_cache,
             v_cache=v_cache,
@@ -1508,8 +2023,7 @@ def test_gpu_kv_only_cudagraph_capture_and_replay() -> None:
                 cos=cos,
                 sin=sin,
                 value=v_mtp,
-                k_norm_weight=kw,
-                norm_weight_offset=1.0,
+                k_norm=Norm.rms(kw, weight_offset=1.0),
                 positions=pos_mtp,
                 k_cache=k_cache,
                 v_cache=v_cache,
@@ -1534,8 +2048,7 @@ def test_gpu_kv_only_cudagraph_capture_and_replay() -> None:
                 cos=cos,
                 sin=sin,
                 value=v_mtp,
-                k_norm_weight=kw,
-                norm_weight_offset=1.0,
+                k_norm=Norm.rms(kw, weight_offset=1.0),
                 positions=pos_mtp,
                 k_cache=k_ref,
                 v_cache=v_ref,
@@ -1574,9 +2087,8 @@ def test_gpu_integration_with_trellis_attention() -> None:
                 cos=cos,
                 sin=sin,
                 value=v_raw,
-                q_norm_weight=qw,
-                k_norm_weight=kw,
-                norm_weight_offset=1.0,
+                q_norm=Norm.rms(qw, weight_offset=1.0),
+                k_norm=Norm.rms(kw, weight_offset=1.0),
                 positions=pos,
                 k_cache=tail_k,
                 v_cache=tail_v,
@@ -1637,9 +2149,8 @@ def test_gpu_paged_page_tokens_variants_and_long_seq_grid_cap() -> None:
                 cos=cos,
                 sin=sin,
                 value=v,
-                q_norm_weight=qw,
-                k_norm_weight=kw,
-                norm_weight_offset=1.0,
+                q_norm=Norm.rms(qw, weight_offset=1.0),
+                k_norm=Norm.rms(kw, weight_offset=1.0),
                 positions=pos,
                 k_cache=k_cache,
                 v_cache=v_cache,
@@ -1652,9 +2163,8 @@ def test_gpu_paged_page_tokens_variants_and_long_seq_grid_cap() -> None:
                 cos=cos,
                 sin=sin,
                 value=v,
-                q_norm_weight=qw,
-                k_norm_weight=kw,
-                norm_weight_offset=1.0,
+                q_norm=Norm.rms(qw, weight_offset=1.0),
+                k_norm=Norm.rms(kw, weight_offset=1.0),
                 positions=pos,
                 k_cache=k_ref,
                 v_cache=v_ref,
@@ -1682,9 +2192,8 @@ def test_gpu_paged_page_tokens_variants_and_long_seq_grid_cap() -> None:
             cos=cos_l,
             sin=sin_l,
             value=v_long,
-            q_norm_weight=qw,
-            k_norm_weight=kw,
-            norm_weight_offset=1.0,
+            q_norm=Norm.rms(qw, weight_offset=1.0),
+            k_norm=Norm.rms(kw, weight_offset=1.0),
             positions=pos_l,
             k_cache=k_cache_l,
             v_cache=v_cache_l,
@@ -1702,9 +2211,8 @@ def test_gpu_paged_page_tokens_variants_and_long_seq_grid_cap() -> None:
                 cos=cos_l,
                 sin=sin_l,
                 value=v_long[:, sl],
-                q_norm_weight=qw,
-                k_norm_weight=kw,
-                norm_weight_offset=1.0,
+                q_norm=Norm.rms(qw, weight_offset=1.0),
+                k_norm=Norm.rms(kw, weight_offset=1.0),
                 positions=pos_l[:, sl],
                 k_cache=k_sub_ref,
                 v_cache=v_sub_ref,

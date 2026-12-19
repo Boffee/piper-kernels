@@ -9,6 +9,7 @@ from types import ModuleType
 
 import torch
 
+from piper_kernels._rms_norm import Norm
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention._qkv_prepare._tuning import (
     NUM_WARPS_VALUES,
@@ -143,10 +144,8 @@ def make_qkv_fixture(
             cos=cos,
             sin=sin,
             value=v,
-            q_norm_weight=q_norm,
-            k_norm_weight=k_norm,
-            norm_eps=1e-6,
-            norm_weight_offset=0.0,
+            q_norm=Norm.rms(q_norm),
+            k_norm=Norm.rms(k_norm),
             positions=positions,
             q_out=q_out,
             k_out=k_out,

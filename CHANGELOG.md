@@ -15,6 +15,13 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels.attention` (**breaking pre-1.0**): unified `prepare_attention_qkv`
+  (`piper_kernels::prepare_attention_qkv`) QK-Norm behind independent ungated
+  `q_norm: Norm | None = None` and `k_norm: Norm | None = None` (`Norm.rms`, supporting both
+  weighted `weight_offset + w` and weightless `Norm.rms(None, eps=...)` FP32 RMSNorm, replacing
+  `q_norm_weight`, `k_norm_weight`, `norm_eps`, and `norm_weight_offset`) and made `cos`/`sin`
+  optional for native NoPE layers via a coalesced full-width head path across NVIDIA
+  (`sm80`–`sm121`) and AMD RDNA4 (`gfx1200`/`gfx1201`).
 - `piper_kernels.ops` (**breaking pre-1.0**, #772): generalized `gated_delta_net`
   (`piper_kernels::gated_delta_net`) to multi-step Gated DeltaProduct (`n_h >= 1` via 5-D
   `[B, T, H, n_h, D]` `key`/`value` and 4-D `[B, T, H_v, n_h]` `beta` + pending buffers, with

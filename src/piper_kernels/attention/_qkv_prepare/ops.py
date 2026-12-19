@@ -6,12 +6,13 @@ from typing import Literal, overload
 
 import torch
 
+from piper_kernels._rms_norm import Norm, validate_norm_instance
 from piper_kernels._validation import PrevalidationSlot, is_fake_or_compiling
 
 from .dispatch import prepare_attention_qkv_dispatch
 from .validation import validate_prepare_attention_qkv_inputs
 
-_PREVALIDATED_QKV: PrevalidationSlot[tuple[float, float]] = PrevalidationSlot(
+_PREVALIDATED_QKV: PrevalidationSlot[tuple[Norm | None, Norm | None]] = PrevalidationSlot(
     "prepare_attention_qkv_validated_state"
 )
 
@@ -45,13 +46,15 @@ def _empty_outputs(
 def _prepare_attention_qkv_op(  # noqa: PLR0913, PLR0917 - PyTorch custom_op requires flat args
     query: torch.Tensor | None,
     key: torch.Tensor | None,
-    cos: torch.Tensor,
-    sin: torch.Tensor,
+    cos: torch.Tensor | None = None,
+    sin: torch.Tensor | None = None,
     value: torch.Tensor | None = None,
     q_norm_weight: torch.Tensor | None = None,
+    q_norm_eps: float | None = None,
+    q_norm_weight_offset: float | None = None,
     k_norm_weight: torch.Tensor | None = None,
-    norm_eps: float = 1e-6,
-    norm_weight_offset: float = 0.0,
+    k_norm_eps: float | None = None,
+    k_norm_weight_offset: float | None = None,
     positions: torch.Tensor | None = None,
     k_cache: torch.Tensor | None = None,
     v_cache: torch.Tensor | None = None,
@@ -78,18 +81,20 @@ def _prepare_attention_qkv_op(  # noqa: PLR0913, PLR0917 - PyTorch custom_op req
     )
     cached = _PREVALIDATED_QKV.consume(non_null)
     if cached is not None:
-        resolved_eps, resolved_offset = cached
+        q_norm, k_norm = cached
     else:
-        resolved_eps, resolved_offset = validate_prepare_attention_qkv_inputs(
+        q_norm, k_norm = validate_prepare_attention_qkv_inputs(
             query,
             key,
             cos,
             sin,
             value,
             q_norm_weight,
+            q_norm_eps,
+            q_norm_weight_offset,
             k_norm_weight,
-            norm_eps,
-            norm_weight_offset,
+            k_norm_eps,
+            k_norm_weight_offset,
             positions,
             k_cache,
             v_cache,
@@ -110,10 +115,8 @@ def _prepare_attention_qkv_op(  # noqa: PLR0913, PLR0917 - PyTorch custom_op req
         cos=cos,
         sin=sin,
         value=value,
-        q_norm_weight=q_norm_weight,
-        k_norm_weight=k_norm_weight,
-        norm_eps=resolved_eps,
-        norm_weight_offset=resolved_offset,
+        q_norm=q_norm,
+        k_norm=k_norm,
         positions=positions,
         k_cache=k_cache,
         v_cache=v_cache,
@@ -127,13 +130,15 @@ def _prepare_attention_qkv_op(  # noqa: PLR0913, PLR0917 - PyTorch custom_op req
 def _prepare_attention_qkv_fake(  # noqa: PLR0913, PLR0917
     query: torch.Tensor | None,
     key: torch.Tensor | None,
-    cos: torch.Tensor,
-    sin: torch.Tensor,
+    cos: torch.Tensor | None = None,
+    sin: torch.Tensor | None = None,
     value: torch.Tensor | None = None,
     q_norm_weight: torch.Tensor | None = None,
+    q_norm_eps: float | None = None,
+    q_norm_weight_offset: float | None = None,
     k_norm_weight: torch.Tensor | None = None,
-    norm_eps: float = 1e-6,
-    norm_weight_offset: float = 0.0,
+    k_norm_eps: float | None = None,
+    k_norm_weight_offset: float | None = None,
     positions: torch.Tensor | None = None,
     k_cache: torch.Tensor | None = None,
     v_cache: torch.Tensor | None = None,
@@ -148,9 +153,11 @@ def _prepare_attention_qkv_fake(  # noqa: PLR0913, PLR0917
         sin,
         value,
         q_norm_weight,
+        q_norm_eps,
+        q_norm_weight_offset,
         k_norm_weight,
-        norm_eps,
-        norm_weight_offset,
+        k_norm_eps,
+        k_norm_weight_offset,
         positions,
         k_cache,
         v_cache,
@@ -167,13 +174,11 @@ def prepare_attention_qkv(
     query: torch.Tensor,
     key: torch.Tensor | None = None,
     *,
-    cos: torch.Tensor,
-    sin: torch.Tensor,
+    cos: torch.Tensor | None = None,
+    sin: torch.Tensor | None = None,
     value: torch.Tensor | None = None,
-    q_norm_weight: torch.Tensor | None = None,
-    k_norm_weight: torch.Tensor | None = None,
-    norm_eps: float = 1e-6,
-    norm_weight_offset: float = 0.0,
+    q_norm: Norm | None = None,
+    k_norm: Norm | None = None,
     positions: torch.Tensor | None = None,
     k_cache: torch.Tensor | None = None,
     v_cache: torch.Tensor | None = None,
@@ -188,13 +193,11 @@ def prepare_attention_qkv(
     query: torch.Tensor,
     key: torch.Tensor,
     *,
-    cos: torch.Tensor,
-    sin: torch.Tensor,
+    cos: torch.Tensor | None = None,
+    sin: torch.Tensor | None = None,
     value: torch.Tensor | None = None,
-    q_norm_weight: torch.Tensor | None = None,
-    k_norm_weight: torch.Tensor | None = None,
-    norm_eps: float = 1e-6,
-    norm_weight_offset: float = 0.0,
+    q_norm: Norm | None = None,
+    k_norm: Norm | None = None,
     positions: torch.Tensor | None = None,
     k_cache: torch.Tensor | None = None,
     v_cache: torch.Tensor | None = None,
@@ -209,13 +212,11 @@ def prepare_attention_qkv(
     query: None,
     key: torch.Tensor,
     *,
-    cos: torch.Tensor,
-    sin: torch.Tensor,
+    cos: torch.Tensor | None = None,
+    sin: torch.Tensor | None = None,
     value: torch.Tensor | None = None,
-    q_norm_weight: None = None,
-    k_norm_weight: torch.Tensor | None = None,
-    norm_eps: float = 1e-6,
-    norm_weight_offset: float = 0.0,
+    q_norm: None = None,
+    k_norm: Norm | None = None,
     positions: torch.Tensor | None = None,
     k_cache: torch.Tensor | None = None,
     v_cache: torch.Tensor | None = None,
@@ -230,13 +231,11 @@ def prepare_attention_qkv(
     query: None,
     key: torch.Tensor,
     *,
-    cos: torch.Tensor,
-    sin: torch.Tensor,
+    cos: torch.Tensor | None = None,
+    sin: torch.Tensor | None = None,
     value: torch.Tensor | None = None,
-    q_norm_weight: None = None,
-    k_norm_weight: torch.Tensor | None = None,
-    norm_eps: float = 1e-6,
-    norm_weight_offset: float = 0.0,
+    q_norm: None = None,
+    k_norm: Norm | None = None,
     positions: torch.Tensor | None = None,
     k_cache: torch.Tensor | None = None,
     v_cache: torch.Tensor | None = None,
@@ -250,13 +249,11 @@ def prepare_attention_qkv(  # noqa: PLR0913
     query: torch.Tensor | None,
     key: torch.Tensor | None = None,
     *,
-    cos: torch.Tensor,
-    sin: torch.Tensor,
+    cos: torch.Tensor | None = None,
+    sin: torch.Tensor | None = None,
     value: torch.Tensor | None = None,
-    q_norm_weight: torch.Tensor | None = None,
-    k_norm_weight: torch.Tensor | None = None,
-    norm_eps: float = 1e-6,
-    norm_weight_offset: float = 0.0,
+    q_norm: Norm | None = None,
+    k_norm: Norm | None = None,
     positions: torch.Tensor | None = None,
     k_cache: torch.Tensor | None = None,
     v_cache: torch.Tensor | None = None,
@@ -264,14 +261,16 @@ def prepare_attention_qkv(  # noqa: PLR0913
     paged: bool = False,
     return_k: bool = False,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None:
-    """Fused single-launch QK-Norm, split-half RoPE, and optional flat/paged KV-cache scatter.
+    """Fused single-launch QK-Norm, optional split-half RoPE, and flat/paged KV-cache scatter.
 
     Reads optional strided token-major ``query`` (``[B, S, H_q, D]``), optional ``key`` and
     ``value`` (``[B, S, H_kv, D]``; at least one of ``query`` or ``key`` is required); applies
-    optional per-head FP32 RMSNorm (``norm_weight_offset + w``) and full or partial split-half
-    RoPE (per-token ``cos``/``sin`` or ``positions`` table lookup); writes contiguous ``q_out``
-    (when ``query`` is provided) and/or ``k_out`` (when ``return_k=True``); and optionally
-    scatters rotated ``key`` and ``value`` into flat/ring (``[B, cap, H_kv, D]``) or paged
+    optional independent per-head FP32 RMSNorm via ungated :meth:`Norm.rms` (supporting both
+    weighted ``weight_offset + w`` and weightless ``Norm.rms(None, eps=...)`` normalization) and
+    optional full or partial split-half RoPE (omit ``cos`` and ``sin`` for NoPE layers, or supply
+    per-token ``cos``/``sin`` or a ``positions`` table lookup); writes contiguous ``q_out`` (when
+    ``query`` is provided) and/or ``k_out`` (when ``return_k=True``); and optionally scatters
+    prepared ``key`` and ``value`` into flat/ring (``[B, cap, H_kv, D]``) or paged
     (``[num_pages, page_tokens, H_kv, D]``) caches at ``slot_indices``. In KV-only mode
     (``query=None``), returns ``k_out`` when ``return_k=True`` and ``None`` otherwise.
     Out-of-bounds or negative ``slot_indices`` are safe no-ops; out-of-bounds ``positions``
@@ -281,6 +280,27 @@ def prepare_attention_qkv(  # noqa: PLR0913
     (raises ``ValueError`` on CPU or unsupported GPUs before mutating caches; ``meta`` and
     CUDA ``FakeTensorMode`` tracing remain supported).
     """
+    resolved_q_norm = (
+        None
+        if q_norm is None
+        else validate_norm_instance(
+            q_norm, operator="prepare_attention_qkv", allowed_names=("rms",), allow_gate=False
+        )
+    )
+    resolved_k_norm = (
+        None
+        if k_norm is None
+        else validate_norm_instance(
+            k_norm, operator="prepare_attention_qkv", allowed_names=("rms",), allow_gate=False
+        )
+    )
+    q_norm_weight = None if resolved_q_norm is None else resolved_q_norm._weight
+    q_norm_eps = None if resolved_q_norm is None else resolved_q_norm._eps_value
+    q_norm_weight_offset = None if resolved_q_norm is None else resolved_q_norm._weight_offset_value
+    k_norm_weight = None if resolved_k_norm is None else resolved_k_norm._weight
+    k_norm_eps = None if resolved_k_norm is None else resolved_k_norm._eps_value
+    k_norm_weight_offset = None if resolved_k_norm is None else resolved_k_norm._weight_offset_value
+
     non_null = tuple(
         t
         for t in (
@@ -298,16 +318,18 @@ def prepare_attention_qkv(  # noqa: PLR0913
         )
         if t is not None
     )
-    resolved = validate_prepare_attention_qkv_inputs(
+    validated_q_norm, validated_k_norm = validate_prepare_attention_qkv_inputs(
         query,
         key,
         cos,
         sin,
         value,
         q_norm_weight,
+        q_norm_eps,
+        q_norm_weight_offset,
         k_norm_weight,
-        norm_eps,
-        norm_weight_offset,
+        k_norm_eps,
+        k_norm_weight_offset,
         positions,
         k_cache,
         v_cache,
@@ -316,7 +338,6 @@ def prepare_attention_qkv(  # noqa: PLR0913
         return_k,
         check_target=not is_fake_or_compiling(non_null),
     )
-    resolved_eps, resolved_offset = resolved
     op_args = (
         query,
         key,
@@ -324,9 +345,11 @@ def prepare_attention_qkv(  # noqa: PLR0913
         sin,
         value,
         q_norm_weight,
+        None if validated_q_norm is None else validated_q_norm._eps_value,
+        None if validated_q_norm is None else validated_q_norm._weight_offset_value,
         k_norm_weight,
-        resolved_eps,
-        resolved_offset,
+        None if validated_k_norm is None else validated_k_norm._eps_value,
+        None if validated_k_norm is None else validated_k_norm._weight_offset_value,
         positions,
         k_cache,
         v_cache,
@@ -334,7 +357,7 @@ def prepare_attention_qkv(  # noqa: PLR0913
         paged,
         return_k,
     )
-    with _PREVALIDATED_QKV.bind(non_null, resolved):
+    with _PREVALIDATED_QKV.bind(non_null, (validated_q_norm, validated_k_norm)):
         q_out, k_out = _prepare_attention_qkv_op(*op_args)
     if query is None:
         return k_out if return_k else None
