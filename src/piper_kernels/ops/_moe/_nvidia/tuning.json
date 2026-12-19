@@ -170,15 +170,13 @@
       "rules": [
         {"batched": false, "is_down": true, "block_size": 256, "cfg": {"num_warps": 2, "rows_per_warp": 2}},
         {"batched": false, "is_down": true, "block_size": 128, "cfg": {"num_warps": 4, "rows_per_warp": 2, "maxnreg": 128}},
-        {"batched": false, "is_down": true, "block_size": 64, "cfg": {"num_warps": 2, "rows_per_warp": 2, "maxnreg": 128}},
-        {"batched": false, "is_down": false, "block_size": 256, "cfg": {"num_warps": 4, "rows_per_warp": 2, "maxnreg": 128, "fused_maxnreg": 64}},
-        {"batched": false, "is_down": false, "block_size": 128, "cfg": {"num_warps": 2, "rows_per_warp": 2, "maxnreg": 128, "fused_maxnreg": 64}},
-        {"batched": false, "is_down": false, "block_size": 64, "cfg": {"num_warps": 2, "rows_per_warp": 2, "maxnreg": 128, "fused_maxnreg": 64}},
-        {"batched": true, "is_down": true, "block_size": 256, "cfg": {"num_warps": 4, "rows_per_warp": 4}},
-        {"batched": true, "is_down": true, "block_size": 128, "cfg": {"num_warps": 4, "rows_per_warp": 2}},
-        {"batched": true, "is_down": true, "block_size": 64, "cfg": {"num_warps": 4, "rows_per_warp": 2}},
-        {"batched": true, "is_down": false, "block_size": 256, "cfg": {"num_warps": 4, "rows_per_warp": 2}},
-        {"batched": true, "is_down": false, "block_size": 128, "cfg": {"num_warps": 2, "rows_per_warp": 2}},
+        {"batched": false, "is_down": true, "cfg": {"num_warps": 2, "rows_per_warp": 2, "maxnreg": 128}},
+        {"batched": false, "block_size": 256, "cfg": {"num_warps": 4, "rows_per_warp": 2, "maxnreg": 128, "fused_maxnreg": 64}},
+        {"batched": false, "cfg": {"num_warps": 2, "rows_per_warp": 2, "maxnreg": 128, "fused_maxnreg": 64}},
+        {"is_down": true, "block_size": 256, "cfg": {"num_warps": 4, "rows_per_warp": 4}},
+        {"is_down": true, "cfg": {"num_warps": 4, "rows_per_warp": 2}},
+        {"block_size": 256, "cfg": {"num_warps": 4, "rows_per_warp": 2}},
+        {"block_size": 128, "cfg": {"num_warps": 2, "rows_per_warp": 2}},
         {"cfg": {"num_warps": 4, "rows_per_warp": 4}}
       ]
     },
@@ -193,13 +191,12 @@
     },
     "trellis_gluon": {
       "rules": [
-        {"is_bs256": true, "max_avg_m": 16, "cfg": {"block_m": 16, "block_n": 32, "warps_m": 1, "warps_n": 4, "maxnreg": 128}},
+        {"max_avg_m": 16, "cfg": {"block_m": 16, "block_n": 32, "warps_m": 1, "warps_n": 4, "maxnreg": 128}},
         {"is_bs256": true, "max_avg_m": 32, "cfg": {"block_m": 32, "block_n": 32, "warps_m": 2, "warps_n": 2, "maxnreg": 128}},
-        {"is_bs256": true, "max_avg_m": 64, "cfg": {"block_m": 64, "block_n": 64, "warps_m": 4, "warps_n": 2, "maxnreg": 128}},
-        {"is_bs256": true, "cfg": {"block_m": 128, "block_n": 64, "warps_m": 4, "warps_n": 4, "maxnreg": 128}},
-        {"is_bs256": false, "max_avg_m": 16, "cfg": {"block_m": 16, "block_n": 32, "warps_m": 1, "warps_n": 4, "maxnreg": 128}},
         {"is_bs256": false, "max_avg_m": 32, "cfg": {"block_m": 32, "block_n": 32, "warps_m": 2, "warps_n": 2}},
+        {"is_bs256": true, "max_avg_m": 64, "cfg": {"block_m": 64, "block_n": 64, "warps_m": 4, "warps_n": 2, "maxnreg": 128}},
         {"is_bs256": false, "max_avg_m": 64, "cfg": {"block_m": 64, "block_n": 32, "warps_m": 2, "warps_n": 2, "maxnreg": 128}},
+        {"is_bs256": true, "cfg": {"block_m": 128, "block_n": 64, "warps_m": 4, "warps_n": 4, "maxnreg": 128}},
         {"is_bs256": false, "cfg": {"block_m": 128, "block_n": 64, "warps_m": 1, "warps_n": 4}}
       ]
     }

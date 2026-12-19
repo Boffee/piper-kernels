@@ -337,10 +337,14 @@ def test_default_int8_parity() -> None:
 
 
 def test_convrot_int8_sm8x_tier_smoothing_caps_distinct_configs() -> None:
-    """Verify SM8x dynamic-M smoothing caps configs, preserves steady, and maps N<=128."""
-    sm89_desc = engine.describe_stage_space(nv_int8_stages.GEMM, AcceleratorTarget("cuda", "sm89"))
+    """Verify SM8x dynamic-M smoothing caps configs, preserves steady, and tunes N<=128."""
+    sm89 = AcceleratorTarget("cuda", "sm89")
+    sm120 = AcceleratorTarget("cuda", "sm120")
+    sm89_desc = engine.describe_stage_space(nv_int8_stages.GEMM, sm89)
     assert "Production coverage: 44/44" in sm89_desc
     assert "NvidiaGemmConfig[gluon_tma] (active on 0/44 shapes)" in sm89_desc
+    assert {n for _, n in nv_int8_stages.GEMM.resolve_shapes(sm89)} == {128, 1024, 4096, None}
+    assert {n for _, n in nv_int8_stages.GEMM.resolve_shapes(sm120)} == {64, 1024, 4096, None}
 
     cfg_cls = nv_int8_stages.nv_tuning.NvidiaGemmConfig
     c_16_a = cfg_cls("triton", 16, 64, 128, 4, 4, 0, False, True)
@@ -355,9 +359,9 @@ def test_convrot_int8_sm8x_tier_smoothing_caps_distinct_configs() -> None:
     sm89_report = engine.StageReport(
         name="convrot_int8_linear.gemm (cuda:sm89)",
         results=(
-            # Narrow tier (64) should emit max_out_features=128 on SM8x.
-            engine.ShapeResult((16, 64), c_16_a, 1.0, 0, c_16_a, 1.0, 1),
-            engine.ShapeResult((8192, 64), c_128_triton, 1.0, 0, c_128_triton, 1.0, 1),
+            # Narrow tier is directly 128 on non-TMA targets (no remap hack).
+            engine.ShapeResult((16, 128), c_16_a, 1.0, 0, c_16_a, 1.0, 1),
+            engine.ShapeResult((8192, 128), c_128_triton, 1.0, 0, c_128_triton, 1.0, 1),
             # Tier 4096: steady cfgs[-1] (bm=128, group_m=16) is preserved over M=2048 bm=256,
             # and row-weighted capping drops low-work bm=32 rather than demoting M=512..1024.
             engine.ShapeResult((16, 4096), c_16_b, 1.0, 0, c_16_a, 1.0, 1),
@@ -455,3 +459,57 @@ def test_nvidia_int8_gemv_spill_probe_and_multi_gemm_gemv_isolation(
     for runner in runners:
         runner(prod.multi_gemm)
     assert multi_launches == [4, 8, 16, 4, 16]
+
+
+def test_nvidia_trellis_gemv_rules_lossless_roundtrip_and_pruning() -> None:
+    """Verify NVIDIA Trellis GEMV builder round-trips losslessly and collapses default bs."""
+    nv_t = nv_linear_stages.nv_tuning
+    sm120 = AcceleratorTarget("cuda", "sm120")
+    sm80 = AcceleratorTarget("cuda", "sm80")
+
+    # 1. Arbitrary distinct winners across (bs, rows, n_per_sm) round-trip with zero shadowing.
+    def _pick_distinct(_base: object, shape: tuple[int, int, int | None]) -> Any:
+        bs, rows, n_tier = shape
+        if n_tier is not None:
+            wk = 2 if bs == 256 else (4 if bs == 128 else 8)
+            rpw = 2 if rows > 1 else 1
+            return nv_t.NvidiaGemvConfig(warps_n=1, rows_per_warp=rpw, warps_k=wk)
+        wn = 2 if bs == 256 else (4 if bs == 128 else 1)
+        rpw = 1 if rows == 1 else (2 if rows == 2 else 4)
+        return nv_t.NvidiaGemvConfig(warps_n=wn, rows_per_warp=rpw, warps_k=1)
+
+    assert_stage_roundtrip(nv_linear_stages.GEMV, sm120, _pick_distinct)
+
+    # 2. Uniform bs=128 must not be shadowed when default bs=64 splits on rows.
+    def _pick_uniform_bs128(_base: object, shape: tuple[int, int, int | None]) -> Any:
+        bs, rows, n_tier = shape
+        if n_tier is not None:
+            return nv_t.NvidiaGemvConfig(warps_n=1, rows_per_warp=1, warps_k=4)
+        if bs == 128:
+            return nv_t.NvidiaGemvConfig(warps_n=4, rows_per_warp=2, warps_k=1)
+        return nv_t.NvidiaGemvConfig(warps_n=2, rows_per_warp=1 if rows == 1 else 4, warps_k=1)
+
+    assert_stage_roundtrip(nv_linear_stages.GEMV, sm120, _pick_uniform_bs128)
+
+    # 3. Uniform winners across all shapes collapse to a single unconditional catch-all rule.
+    c_uni = nv_t.NvidiaGemvConfig(warps_n=2, rows_per_warp=2, warps_k=1)
+    _, uni_rules = assert_stage_roundtrip(nv_linear_stages.GEMV, sm120, lambda _b, _s: c_uni)
+    assert uni_rules == (nv_t.NvidiaGemvRule(cfg=c_uni),)
+
+    # 4. Production sm80 and sm120 tables round-trip identically across all (bs, rows, N, SMs).
+    prod_cfg = nv_linear_stages.GEMV.prod_cfg
+    assert prod_cfg is not None
+    for target, expected_max_len in ((sm80, 8), (sm120, 42)):
+        base = nv_t.ARCH_TUNINGS[target.architecture]
+        rebuilt, built_rules = assert_stage_roundtrip(nv_linear_stages.GEMV, target, prod_cfg)
+        assert len(built_rules) <= expected_max_len
+        assert built_rules[-1].block_size is None
+        for bs in (64, 128, 256):
+            for rows in (1, 2, 3, 4, 8):
+                for out_f in (256, 1024, 2048, 4096, 8192):
+                    for num_sms in (32, 80, 108, 170):
+                        assert nv_t.match_gemv_config(
+                            rebuilt, block_size=bs, rows=rows, out_features=out_f, num_sms=num_sms
+                        ) == nv_t.match_gemv_config(
+                            base, block_size=bs, rows=rows, out_features=out_f, num_sms=num_sms
+                        )

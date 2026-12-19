@@ -261,7 +261,7 @@ def test_gdn_nvidia_production_plans(arch: str) -> None:
     )
     assert nv_128_dp_mt == GdnRecurrentPlan(
         block_v=16,
-        num_warps=2 if arch in ("sm86", "sm89") else 4,
+        num_warps=4 if arch == "sm80" else 2,
         lds_only_fences=False,
     )
     nv_128_plain = be.plan_gdn_recurrent(

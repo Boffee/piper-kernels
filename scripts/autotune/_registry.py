@@ -294,6 +294,23 @@ def cap_tier_keys[CfgT](
     return out
 
 
+def smooth_monotonic_tier[CfgT](
+    weights: Sequence[int],
+    cfgs: Sequence[CfgT],
+    *,
+    key: Callable[[CfgT], int],
+    limit: int = 3,
+    preserve_last: bool = False,
+    can_promote: Callable[[int, CfgT, CfgT], bool] | None = None,
+) -> list[CfgT]:
+    """Enforce monotonic ``key(cfg)``, collapse 1-point interior ties, and cap distinct keys."""
+    if len(cfgs) <= 1:
+        return list(cfgs)
+    out = enforce_monotonic_key(cfgs, key=key, preserve_last=preserve_last)
+    out = collapse_interior_ties(out)
+    return cap_tier_keys(weights, out, key=key, limit=limit, can_promote=can_promote)
+
+
 def collapse_runs[CfgT](
     entries: Iterable[tuple[int | None, CfgT]],
     *,
@@ -1365,6 +1382,7 @@ __all__ = [
     "resolve_prod_tuning",
     "resolve_tuning_arch",
     "select_stages",
+    "smooth_monotonic_tier",
     "stage_coverage_summary",
     "stage_provenance_status",
     "validate_stage_patch",

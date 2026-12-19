@@ -54,9 +54,10 @@
         "arch": "sm120",
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
-        "git": "6a9e1a83",
-        "src_hash": "69e2c477b08b",
-        "zero_spill": true
+        "git": "af36e08e",
+        "src_hash": "68d486dff2ac",
+        "zero_spill": true,
+        "cuda_graph": true
       }
     },
     "use_pdl": true,

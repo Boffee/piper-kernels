@@ -30,6 +30,10 @@ def test_nvidia_arch_tuning_invariants_and_rejections() -> None:
     assert sm120.trellis_scratch_bytes == 64 * 1024 * 1024
     assert sm121.trellis_scratch_bytes == 32 * 1024 * 1024
 
+    # Reject unknown NVIDIA architecture name.
+    with pytest.raises(ValueError, match="Unsupported NVIDIA architecture"):
+        nv_tuning.validate_tuning(sm120, arch="sm75")
+
     # Reject PDL on SM80/SM86/SM89.
     for arch in ("sm80", "sm86", "sm89"):
         with pytest.raises(ValueError, match="use_pdl=True"):

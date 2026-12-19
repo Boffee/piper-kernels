@@ -20,7 +20,6 @@ USE_PDL = _NV.register_pdl_stage(
     ),
     enable_reason="PDL planner -> transfer and wave-plan -> wave-map launch overlap",
     prepare=_NV.prepare_field("use_pdl", build_pdl_harness),
-    use_cuda_graph=False,
 )
 
 __all__ = ["EWMA", "S3_FIFO", "TRANSFER", "USE_PDL"]

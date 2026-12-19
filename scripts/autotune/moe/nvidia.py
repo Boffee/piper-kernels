@@ -18,8 +18,9 @@ from ..engine import (
     StageHarness,
     StageReport,
     VendorPlugin,
+    bound_sort_key,
     build_shaped_workload_harness,
-    compress_rules,
+    prune_subsumed_rules,
     register_stage,
 )
 from ._harness import (
@@ -207,20 +208,31 @@ INT8_GEMV = _NV.register_field_stage(
 def build_nvidia_trellis_gemv_rules(
     report: StageReport[_NvTrellisGemvShape, nv_tuning.NvidiaTrellisGemvConfig],
 ) -> tuple[nv_tuning.NvidiaTrellisGemvRule, ...]:
-    """Emit exact per-``(batched, is_down, block_size)`` rules plus an unconditional catch-all."""
+    """Losslessly compress winning ``(batched, is_down, bs)`` GEMV configs into rules."""
     by_shape = {r.shape: r.winner for r in report.results}
     ordered_shapes = [s for s in _NV_TRELLIS_GEMV_SHAPES if s in by_shape]
     if not ordered_shapes:
         raise ValueError("build_nvidia_trellis_gemv_rules received empty results")
-    last_shape = ordered_shapes[-1]
-    rules = [
+    default_batched = ordered_shapes[-1][0]
+    default_is_down_by_batched = {batched: is_down for batched, is_down, _ in ordered_shapes}
+    default_bs_by_pair = {(batched, is_down): bs for batched, is_down, bs in ordered_shapes}
+    raw = [
         nv_tuning.NvidiaTrellisGemvRule(
-            batched=batched, is_down=is_down, block_size=bs, cfg=by_shape[(batched, is_down, bs)]
+            batched=None if batched is default_batched else batched,
+            is_down=None if is_down is default_is_down_by_batched[batched] else is_down,
+            block_size=None if bs == default_bs_by_pair[(batched, is_down)] else bs,
+            cfg=by_shape[(batched, is_down, bs)],
         )
-        for batched, is_down, bs in ordered_shapes[:-1]
+        for batched, is_down, bs in ordered_shapes
     ]
-    rules.append(nv_tuning.NvidiaTrellisGemvRule(cfg=by_shape[last_shape]))
-    return tuple(rules)
+    return tuple(
+        prune_subsumed_rules(
+            raw,
+            exact=lambda r: (r.batched, r.is_down, r.block_size),
+            bounds=lambda _r: (),
+            cfg=lambda r: r.cfg,
+        )
+    )
 
 
 def _nv_trellis_gemv_candidate_rule(
@@ -358,18 +370,45 @@ def build_nvidia_trellis_gluon_rules(
     report: StageReport[_NvTrellisGluonShape, nv_tuning.NvidiaTrellisGluonConfig],
 ) -> tuple[nv_tuning.NvidiaTrellisGluonRule, ...]:
     """Losslessly compress winning ``(is_bs256, avg_m)`` Gluon prefill configs into rules."""
-    compressed = compress_rules(
-        report.results,
-        exact_key=lambda s: s[0],
-        range_key=lambda s: s[1],
-    )
-    ordered = sorted(
-        compressed,
-        key=lambda row: (not row[0], row[1] is None, row[1] or 0),
+    if not report.results:
+        raise ValueError("build_nvidia_trellis_gluon_rules received empty results")
+    by_shape = {r.shape: r.winner for r in report.results}
+    avg_ms = sorted({avg_m for _, avg_m in by_shape})
+    max_m_by_bs = {
+        bs: max(avg_m for is_bs256, avg_m in by_shape if is_bs256 is bs)
+        for bs in (True, False)
+        if any(is_bs256 is bs for is_bs256, _ in by_shape)
+    }
+    raw: list[nv_tuning.NvidiaTrellisGluonRule] = []
+    for avg_m in avg_ms:
+        t_cfg = by_shape.get((True, avg_m))
+        f_cfg = by_shape.get((False, avg_m))
+        t_bound = None if avg_m == max_m_by_bs.get(True) else avg_m
+        f_bound = None if avg_m == max_m_by_bs.get(False) else avg_m
+        if t_cfg is not None and f_cfg is not None and t_cfg == f_cfg and t_bound == f_bound:
+            raw.append(nv_tuning.NvidiaTrellisGluonRule(max_avg_m=t_bound, cfg=t_cfg))
+        else:
+            if t_cfg is not None:
+                raw.append(
+                    nv_tuning.NvidiaTrellisGluonRule(is_bs256=True, max_avg_m=t_bound, cfg=t_cfg)
+                )
+            if f_cfg is not None:
+                raw.append(
+                    nv_tuning.NvidiaTrellisGluonRule(is_bs256=False, max_avg_m=f_bound, cfg=f_cfg)
+                )
+    raw.sort(
+        key=lambda r: (
+            bound_sort_key(r.max_avg_m),
+            0 if r.is_bs256 is True else (1 if r.is_bs256 is False else 2),
+        )
     )
     return tuple(
-        nv_tuning.NvidiaTrellisGluonRule(is_bs256=is_bs256, max_avg_m=bound, cfg=cfg)
-        for is_bs256, bound, cfg in ordered
+        prune_subsumed_rules(
+            raw,
+            exact=lambda r: (r.is_bs256,),
+            bounds=lambda r: (r.max_avg_m,),
+            cfg=lambda r: r.cfg,
+        )
     )
 
 

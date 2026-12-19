@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import dataclasses
 import importlib
 import sys
@@ -164,4 +165,50 @@ def test_stage_vocabulary_detector_catches_overlap() -> None:
         frozenset({"gemm"}),
         {"_amd": frozenset({"gemv"}), "_nvidia": frozenset({"gemv"})},
         {"_amd": {"gemv", "gemm"}, "_nvidia": {"gemv", "gemm"}},
+    )
+
+
+def test_tuning_pdl_capability_and_no_hardcoded_arch_sets() -> None:
+    """Verify PDL checks use AcceleratorTarget capabilities with no hardcoded arch sets."""
+    targets_mod = importlib.import_module("piper_kernels._triton.targets")
+    target_cls = targets_mod.AcceleratorTarget
+    supported_nv = tuple(targets_mod.SUPPORTED_NVIDIA_ARCHITECTURES)
+    all_archs = frozenset(supported_nv) | frozenset(targets_mod.SUPPORTED_AMD_ARCHITECTURES)
+    pdl_checked = 0
+    hardcoded_sets: list[str] = []
+
+    for vendors in four_role_vendor_tuning_modules().values():
+        for mod_name in sorted(vendors.values()):
+            mod = importlib.import_module(mod_name)
+            sample = next(iter(mod.ARCH_TUNINGS.values()))
+            field_names = {f.name for f in dataclasses.fields(type(sample))}
+            if "use_pdl" in field_names:
+                pdl_checked += 1
+                for arch in supported_nv:
+                    if not target_cls("cuda", arch).supports_pdl:
+                        patched = dataclasses.replace(mod.ARCH_TUNINGS[arch], use_pdl=True)
+                        with pytest.raises(ValueError, match="use_pdl"):
+                            mod.validate_tuning(patched, arch=arch)
+
+            mod_file = getattr(mod, "__file__", None)
+            assert isinstance(mod_file, str)
+            tree = ast.parse(Path(mod_file).read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.Set, ast.Tuple, ast.List)):
+                    elts = [
+                        e.value
+                        for e in node.elts
+                        if isinstance(e, ast.Constant) and isinstance(e.value, str)
+                    ]
+                    if (
+                        len(elts) >= 2
+                        and len(elts) == len(node.elts)
+                        and all(e in all_archs for e in elts)
+                    ):
+                        hardcoded_sets.append(f"{mod_name}:{node.lineno}: {elts!r}")
+
+    assert pdl_checked >= 7
+    assert not hardcoded_sets, (
+        "Use AcceleratorTarget capability predicates / SUPPORTED_*_ARCHITECTURES instead of "
+        f"hardcoded architecture sets: {hardcoded_sets}"
     )
