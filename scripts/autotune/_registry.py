@@ -77,6 +77,7 @@ class StageDefinition[ShapeT, CfgT]:
     use_cuda_graph: bool = False
     cold_l2: bool = True
     max_spill_bytes: int = 0
+    smooths_rules: bool = False
 
     def _validate_field_bindings(self) -> None:
         if self.rules_field is not None and self.patch_field is not None:
@@ -123,6 +124,8 @@ class StageDefinition[ShapeT, CfgT]:
             raise ValueError(
                 f"stage {self.stage_id!r}: candidate_patch requires writable tuning and patch_field"
             )
+        if self.smooths_rules and self.rules_field is None:
+            raise ValueError(f"stage {self.stage_id!r}: smooths_rules requires rules_field")
 
     def _validate_writable_tuning(self) -> None:
         assert self.tuning is not None
@@ -343,6 +346,114 @@ def compress_rules[ShapeT, KeyT: Hashable, CfgT](
         for bound, cfg in collapse_runs(entries):
             compressed.append((key, bound, cfg))
     return compressed
+
+
+def _denoise_legal_sequence[ShapeT, CfgT](
+    shapes: Sequence[ShapeT],
+    cfgs: Sequence[CfgT],
+    *,
+    is_legal: Callable[[ShapeT, CfgT], bool] | None,
+) -> list[CfgT]:
+    """Apply ``collapse_interior_ties`` while accepting replacements only if ``is_legal`` passes."""
+    if len(cfgs) < 3:
+        return list(cfgs)
+    denoised = collapse_interior_ties(cfgs)
+    return [
+        new_cfg
+        if (new_cfg != old_cfg and (is_legal is None or is_legal(shape, new_cfg)))
+        else old_cfg
+        for shape, old_cfg, new_cfg in zip(shapes, cfgs, denoised, strict=True)
+    ]
+
+
+def _denoise_interval_runs[ShapeT, KeyT: Hashable, CfgT](
+    entries: Sequence[tuple[ShapeT, KeyT, int | None, int | None, int | None]],
+    winners: list[CfgT],
+    *,
+    is_legal: Callable[[ShapeT, CfgT], bool] | None,
+) -> None:
+    """Denoise 1-point interior flips along contiguous finite ``(lo, hi)`` runs in place."""
+    slices: dict[tuple[KeyT, int | None], list[tuple[int, int, int]]] = defaultdict(list)
+    for idx, (_shape, exact, lo, hi, tier) in enumerate(entries):
+        if lo is not None and hi is not None:
+            slices[(exact, tier)].append((lo, hi, idx))
+    for slice_items in slices.values():
+        runs: list[list[tuple[int, int, int]]] = []
+        for item in sorted(slice_items):
+            if runs and runs[-1][-1][1] + 1 == item[0]:
+                runs[-1].append(item)
+            else:
+                runs.append([item])
+        for run in runs:
+            indices = [idx for _, _, idx in run]
+            denoised = _denoise_legal_sequence(
+                [entries[i][0] for i in indices],
+                [winners[i] for i in indices],
+                is_legal=is_legal,
+            )
+            for idx, cfg in zip(indices, denoised, strict=True):
+                winners[idx] = cfg
+
+
+def compress_interval_rules[ShapeT, KeyT: Hashable, CfgT](
+    results: Sequence[ShapeResult[ShapeT, CfgT]],
+    *,
+    exact_key: Callable[[ShapeT], KeyT],
+    interval_key: Callable[[ShapeT], tuple[int | None, int | None]],
+    tier_key: Callable[[ShapeT], int | None] | None = None,
+    denoise: bool = True,
+    is_legal: Callable[[ShapeT, CfgT], bool] | None = None,
+) -> list[tuple[KeyT, int | None, int | None, int | None, CfgT]]:
+    """Denoise and merge contiguous ``(lo, hi)`` interval + upper-bound tier rules.
+
+    Preserves the first-seen emission order of ``(exact_key, lo, hi)`` buckets from ``results``.
+    When ``denoise`` is True, collapses isolated 1-point ``A -> B -> A`` interior flips along
+    each contiguous finite ``(lo, hi)`` run (per ``(exact_key, tier)``) and along each bucket's
+    ordered ``tier_key`` sequence, accepting replacements only when ``is_legal`` passes.
+    Consecutive identical tier configs collapse via :func:`collapse_runs`, and adjacent
+    contiguous finite ``(lo, hi)`` bands with identical ``(exact_key, tiers)`` merge into one
+    combined interval.
+    """
+    entries: list[tuple[ShapeT, KeyT, int | None, int | None, int | None]] = []
+    winners: list[CfgT] = []
+    for res in results:
+        lo, hi = interval_key(res.shape)
+        tier = None if tier_key is None else tier_key(res.shape)
+        entries.append((res.shape, exact_key(res.shape), lo, hi, tier))
+        winners.append(res.winner)
+
+    if denoise:
+        _denoise_interval_runs(entries, winners, is_legal=is_legal)
+
+    grouped: dict[tuple[KeyT, int | None, int | None], list[tuple[int | None, ShapeT, CfgT]]] = {}
+    for (shape, exact, lo, hi, tier), cfg in zip(entries, winners, strict=True):
+        grouped.setdefault((exact, lo, hi), []).append((tier, shape, cfg))
+
+    merged: list[tuple[KeyT, int | None, int | None, list[tuple[int | None, CfgT]]]] = []
+    for (exact, lo, hi), raw_tiers in grouped.items():
+        ordered_tiers = sorted(raw_tiers, key=lambda item: bound_sort_key(item[0]))
+        tier_cfgs = [cfg for _, _, cfg in ordered_tiers]
+        if denoise:
+            tier_cfgs = _denoise_legal_sequence(
+                [shape for _, shape, _ in ordered_tiers], tier_cfgs, is_legal=is_legal
+            )
+        tiers = collapse_runs(
+            (tier, cfg) for (tier, _, _), cfg in zip(ordered_tiers, tier_cfgs, strict=True)
+        )
+        if (
+            merged
+            and lo is not None
+            and hi is not None
+            and merged[-1][0] == exact
+            and merged[-1][2] is not None
+            and merged[-1][2] + 1 == lo
+            and merged[-1][3] == tiers
+        ):
+            merged[-1] = (exact, merged[-1][1], hi, tiers)
+        else:
+            merged.append((exact, lo, hi, tiers))
+
+    return [(exact, lo, hi, tier, cfg) for exact, lo, hi, tiers in merged for tier, cfg in tiers]
 
 
 def compress_crossover_threshold[ShapeT, CfgT](
@@ -1222,6 +1333,7 @@ __all__ = [
     "collapse_interior_ties",
     "collapse_runs",
     "compress_crossover_threshold",
+    "compress_interval_rules",
     "compress_rules",
     "describe_stage_space",
     "discover_plugins",

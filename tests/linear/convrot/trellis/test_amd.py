@@ -593,9 +593,9 @@ def test_rdna4_wide_k_trellis_linear_uses_split_k_preparation(rows: int) -> None
         (2048, 512, 4, "trellis_int8_dot4_gemv_amd_kernel", 2304),
         (2048, 512, 8, "trellis_w8a8_gemm_amd_kernel", None),
         (4096, 2048, 1, "trellis_int8_dot4_lds_gemv_amd_kernel", 260),
-        (4096, 2048, 8, "trellis_int8_dot4_lds_gemv_amd_kernel", 1032),
+        (4096, 2048, 8, "trellis_int8_dot4_lds_gemv_amd_kernel", 260),
         (6144, 2048, 1, "trellis_int8_dot4_lds_gemv_amd_kernel", 384),
-        (6144, 2048, 8, "trellis_int8_dot4_lds_gemv_amd_kernel", 1544),
+        (6144, 2048, 8, "trellis_int8_dot4_lds_gemv_amd_kernel", 384),
     ],
     ids=[
         "unpadded-1024x512-m1-fast-bpr2",
@@ -605,7 +605,7 @@ def test_rdna4_wide_k_trellis_linear_uses_split_k_preparation(rows: int) -> None
         "padded-4096x2048-m1-lds-gemv",
         "padded-4096x2048-m8-lds-gemv",
         "unpadded-6144x2048-m1-lds-gemv",
-        "padded-6144x2048-m8-lds-gemv",
+        "unpadded-6144x2048-m8-lds-gemv",
     ],
 )
 def test_gpu_rdna4_padded_grid_dispatch_and_int8_parity(

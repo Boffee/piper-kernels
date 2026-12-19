@@ -19,8 +19,8 @@ from piper_kernels.ops import (
 )
 from piper_kernels.ops._recurrent._nvidia.backend import make_backend as make_nvidia_backend
 from piper_kernels.ops._recurrent._nvidia.tuning import resolve_arch_tuning as resolve_nvidia_tuning
-from piper_kernels.ops._recurrent.contracts import GDN_FUSED_CONV_MAX_K
-from piper_kernels.ops._recurrent.dispatch import launch_gated_delta_net
+from piper_kernels.ops._recurrent.contracts import GDN_FUSED_CONV_MAX_K, GdnRecurrentInputs
+from piper_kernels.ops._recurrent.dispatch import launch_gated_delta_net, select_recurrent_backend
 from piper_kernels.ops._recurrent.reference import (
     causal_conv1d_reference,
     gated_delta_net_reference,
@@ -3333,6 +3333,27 @@ def _make_pending_buffers(
     )
 
 
+def _expected_spec_verify_launches(
+    target: AcceleratorTarget,
+    *,
+    d_k: int,
+    d_v: int,
+    seq_len: int,
+    with_norm: bool,
+) -> list[str]:
+    plan = select_recurrent_backend(target).plan_gdn_recurrent(
+        target,
+        GdnRecurrentInputs(
+            block_k=max(16, 1 << (d_k - 1).bit_length()),
+            d_v=d_v,
+            has_rms_norm=with_norm,
+            seq_len=seq_len,
+        ),
+    )
+    fuses_norm = (not with_norm) or plan.block_v >= d_v or plan.fuse_norm_split_v
+    return ["gdn_recurrent_kernel"] if fuses_norm else ["gdn_recurrent_kernel", "rms_norm_kernel"]
+
+
 @pytest.mark.parametrize("device", _DEVICES)
 @pytest.mark.parametrize(
     "case",
@@ -3505,7 +3526,10 @@ def test_gdn_speculative_verify_fused_parity(device: str, case: _SpecVerifyCase)
 
     target = AcceleratorTarget.from_device(q.device)
     if target.is_amd_hip and seq_len < 16 and d_v <= 128:
-        assert launched == ["gdn_recurrent_kernel"], launched
+        expected_launched = _expected_spec_verify_launches(
+            target, d_k=d_k, d_v=d_v, seq_len=seq_len, with_norm=case.with_norm
+        )
+        assert launched == expected_launched, launched
     elif seq_len < 16 and case.with_conv:
         assert launched[0] == "gdn_recurrent_kernel", launched
         assert "causal_conv1d_step_kernel" not in launched, launched
@@ -3694,7 +3718,10 @@ def test_gdn_speculative_verify_multi_round_and_nvidia_split_v_norm(device: str)
             out_v, launched = _record_triton_launches(_verify_step)
             assert isinstance(out_v, torch.Tensor)
             if target.is_amd_hip:
-                assert launched == ["gdn_recurrent_kernel"], launched
+                expected_launched = _expected_spec_verify_launches(
+                    target, d_k=d_k, d_v=d_v, seq_len=verify_len, with_norm=True
+                )
+                assert launched == expected_launched, launched
             for b, c in enumerate(cursors):
                 torch.testing.assert_close(
                     out_v[b], out_truth[b, c : c + verify_len], atol=3e-2, rtol=3e-2
@@ -3777,8 +3804,12 @@ def test_gdn_speculative_verify_graph_workspace_cudagraph(device: str) -> None:
             captured_out, launched = _record_triton_launches(_body)
             assert isinstance(captured_out, torch.Tensor)
             static_out.copy_(captured_out)
-        if AcceleratorTarget.from_device(static_qkv.device).is_amd_hip:
-            assert launched == ["gdn_recurrent_kernel"], launched
+        target = AcceleratorTarget.from_device(static_qkv.device)
+        if target.is_amd_hip:
+            expected_launched = _expected_spec_verify_launches(
+                target, d_k=d_k, d_v=d_v, seq_len=seq_len, with_norm=True
+            )
+            assert launched == expected_launched, launched
 
         for dst, src in zip(states, inits, strict=True):
             dst.copy_(src)

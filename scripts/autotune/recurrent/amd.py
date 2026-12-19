@@ -11,12 +11,9 @@ from ._harness import (
     GDN_CHUNK_FP32_FAMILY,
     GdnChunkShape,
     GdnRecurrentShape,
-    GdnWorkloadSpec,
     register_conv1d_stage,
     register_gdn_chunk_stage,
     register_gdn_recurrent_stage,
-    resolve_max_n_h,
-    resolve_max_seq_len,
 )
 
 _AMD = VendorPlugin(("hip",), amd_tuning, amd_tuning.resolve_arch_tuning, amd_backend.make_backend)
@@ -49,25 +46,6 @@ _AMD_GDN_CHUNK_SHAPES: tuple[GdnChunkShape, ...] = (
 )
 
 
-def _amd_gdn_recurrent_specs(shape: GdnRecurrentShape) -> tuple[GdnWorkloadSpec, ...]:
-    block_k, d_v, has_rms_norm, max_seq_len, max_n_h = shape
-    return (
-        GdnWorkloadSpec(
-            batch=1,
-            seq_len=resolve_max_seq_len(max_seq_len),
-            h_k=8 if d_v <= 64 else 16,
-            h_v=24 if d_v <= 64 else 32,
-            d_k=block_k,
-            d_v=d_v,
-            n_h=resolve_max_n_h(max_n_h),
-            has_state=False,
-            commit=True,
-            has_rms_norm=has_rms_norm,
-            has_conv=True,
-        ),
-    )
-
-
 CONV1D = register_conv1d_stage(
     _AMD,
     description=(
@@ -94,7 +72,6 @@ GDN_RECURRENT = register_gdn_recurrent_stage(
         "block_k, d_v, has_rms_norm, short/multi-step seq_len, and multi-step GDP."
     ),
     shapes=_AMD_GDN_RECURRENT_SHAPES,
-    workloads_for_shape=_amd_gdn_recurrent_specs,
     seed_base=350,
 )
 

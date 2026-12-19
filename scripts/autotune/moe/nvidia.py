@@ -234,9 +234,11 @@ def _nv_trellis_gemv_candidate_rule(
 def _nv_trellis_gemv_workloads(shape: _NvTrellisGemvShape) -> tuple[MoEWorkloadSpec, ...]:
     batched, is_down, bs = shape
     if batched:
+        # num_pairs = 4 * 4 = 16 == 2 * num_slots (8): max legal batched decode density
+        # (active_m = 2 tokens per slot) under _use_trellis_batched_decode().
         specs: tuple[tuple[int, int, int, int, InputActivation], ...] = (
-            (4, 2048, 1024, 2, "swiglu"),
-            (4, 4096, 2048, 2, "swiglu"),
+            (4, 2048, 1024, 4, "swiglu"),
+            (4, 4096, 2048, 4, "swiglu"),
         )
     elif not is_down:
         # Unbatched up_proj: gelu_tanh runs moe_trellis_dp4a_w8a8_gemv_nvidia_kernel (num_warps,

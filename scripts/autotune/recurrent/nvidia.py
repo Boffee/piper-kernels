@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
-
 from piper_kernels.ops._recurrent._nvidia import backend as nv_backend
 from piper_kernels.ops._recurrent._nvidia import tuning as nv_tuning
 from piper_kernels.ops._recurrent._tuning import Conv1dConfig, GdnChunkConfig
@@ -13,12 +11,9 @@ from ._harness import (
     GDN_CHUNK_FP32_FAMILY,
     GdnChunkShape,
     GdnRecurrentShape,
-    GdnWorkloadSpec,
     register_conv1d_stage,
     register_gdn_chunk_stage,
     register_gdn_recurrent_stage,
-    resolve_max_n_h,
-    resolve_max_seq_len,
 )
 
 _NV = VendorPlugin(("cuda",), nv_tuning, nv_tuning.resolve_arch_tuning, nv_backend.make_backend)
@@ -63,27 +58,6 @@ _NV_GDN_CHUNK_SHAPES: tuple[GdnChunkShape, ...] = (
 )
 
 
-def _nv_gdn_recurrent_specs(shape: GdnRecurrentShape) -> tuple[GdnWorkloadSpec, ...]:
-    block_k, d_v, has_rms_norm, max_seq_len, max_n_h = shape
-    seq_len = resolve_max_seq_len(max_seq_len)
-    n_h = resolve_max_n_h(max_n_h)
-    h_k, h_v = (16, 32) if d_v >= 128 else (8, 24)
-    single = GdnWorkloadSpec(
-        batch=1,
-        seq_len=seq_len,
-        h_k=h_k,
-        h_v=h_v,
-        d_k=block_k,
-        d_v=d_v,
-        n_h=n_h,
-        has_state=True,
-        commit=True,
-        has_rms_norm=has_rms_norm,
-        has_conv=True,
-    )
-    return (single, replace(single, batch=8 if seq_len == 1 else 4))
-
-
 CONV1D = register_conv1d_stage(
     _NV,
     description=(
@@ -110,9 +84,7 @@ GDN_RECURRENT = register_gdn_recurrent_stage(
         "block_k, d_v, has_rms_norm, M=1/multi-step, and n_h=1/multi-step GDP."
     ),
     shapes=_NV_GDN_RECURRENT_SHAPES,
-    workloads_for_shape=_nv_gdn_recurrent_specs,
     seed_base=300,
-    use_cuda_graph=True,
 )
 
 GDN_CHUNK = register_gdn_chunk_stage(

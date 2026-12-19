@@ -21,7 +21,7 @@ from ..engine import (
     StageReport,
     VendorPlugin,
     build_shaped_workload_harness,
-    collapse_interior_ties,
+    compress_interval_rules,
     compress_rules,
     register_stage,
 )
@@ -233,14 +233,6 @@ INT8_GEMV = _AMD.register_field_stage(
 # ---------------------------------------------------------------------------
 
 
-type _RuleBand = tuple[
-    tuple[bool | None, bool | None, int | None],
-    int | None,
-    int | None,
-    list[tuple[int | None, amd_tuning.AmdTrellisGemvConfig]],
-]
-
-
 def _is_legal_trellis_gemv_rule(
     shape: _AmdTrellisGemvShape,
     cfg: amd_tuning.AmdTrellisGemvConfig,
@@ -262,82 +254,26 @@ def _is_legal_trellis_gemv_rule(
     return True
 
 
-def _denoise_trellis_gemv_winners(
-    by_shape: dict[_AmdTrellisGemvShape, amd_tuning.AmdTrellisGemvConfig],
-) -> dict[_AmdTrellisGemvShape, amd_tuning.AmdTrellisGemvConfig]:
-    """Collapse isolated 1-point interior jitter flips along contiguous ``bpr`` runs."""
-    out = dict(by_shape)
-    slices: dict[
-        tuple[bool | None, bool | None, int | None, int | None], list[_AmdTrellisGemvShape]
-    ] = {}
-    for shape in _AMD_TRELLIS_GEMV_SHAPES:
-        if shape not in out or shape.min_bpr is None or shape.max_bpr is None:
-            continue
-        key = (shape.batched, shape.is_down, shape.block_size, shape.max_total_rows)
-        slices.setdefault(key, []).append(shape)
-
-    for shapes in slices.values():
-        runs: list[list[_AmdTrellisGemvShape]] = []
-        for s in shapes:
-            if (
-                runs
-                and runs[-1][-1].max_bpr is not None
-                and s.min_bpr is not None
-                and runs[-1][-1].max_bpr + 1 == s.min_bpr
-            ):
-                runs[-1].append(s)
-            else:
-                runs.append([s])
-        for run in runs:
-            if len(run) < 3:
-                continue
-            denoised = collapse_interior_ties([out[s] for s in run])
-            for s, cfg in zip(run, denoised, strict=True):
-                if cfg != out[s] and _is_legal_trellis_gemv_rule(s, cfg):
-                    out[s] = cfg
-    return out
+def _amd_trellis_gemv_exact_key(
+    shape: _AmdTrellisGemvShape,
+) -> tuple[bool, bool | None, int | None]:
+    bs = shape.block_size if (shape.batched or shape.min_bpr is not None) else None
+    return (shape.batched, shape.is_down, bs)
 
 
 def build_amd_trellis_gemv_rules(
     report: StageReport[_AmdTrellisGemvShape, amd_tuning.AmdTrellisGemvConfig],
 ) -> tuple[amd_tuning.AmdTrellisGemvRule, ...]:
     """Emit ordered compressed AMD Trellis GEMV rules plus the unconditional ``1w`` catch-all."""
-    by_shape = _denoise_trellis_gemv_winners({r.shape: r.winner for r in report.results})
-    groups: list[_RuleBand] = []
-    for shape in _AMD_TRELLIS_GEMV_SHAPES:
-        if shape not in by_shape:
-            continue
-        r = shape.rule(by_shape[shape])
-        prefix = (r.batched, r.is_down, r.block_size)
-        if groups and groups[-1][:3] == (prefix, r.min_bpr, r.max_bpr):
-            groups[-1][3].append((r.max_total_rows, r.cfg))
-        else:
-            groups.append((prefix, r.min_bpr, r.max_bpr, [(r.max_total_rows, r.cfg)]))
-
-    merged: list[_RuleBand] = []
-    for prefix, lo, hi, raw_tiers in groups:
-        denoised_cfgs = collapse_interior_ties([cfg for _, cfg in raw_tiers])
-        tiers: list[tuple[int | None, amd_tuning.AmdTrellisGemvConfig]] = []
-        for (max_tr, _), cfg in zip(raw_tiers, denoised_cfgs, strict=True):
-            if tiers and tiers[-1][1] == cfg:
-                tiers[-1] = (max_tr, cfg)
-            else:
-                tiers.append((max_tr, cfg))
-        if tiers[-1][0] is not None:
-            tiers[-1] = (None, tiers[-1][1])
-        if (
-            merged
-            and lo is not None
-            and hi is not None
-            and merged[-1][0] == prefix
-            and merged[-1][2] is not None
-            and merged[-1][2] + 1 == lo
-            and merged[-1][3] == tiers
-        ):
-            merged[-1] = (prefix, merged[-1][1], hi, tiers)
-        else:
-            merged.append((prefix, lo, hi, tiers))
-
+    res_by_shape = {r.shape: r for r in report.results}
+    ordered_results = [res_by_shape[s] for s in _AMD_TRELLIS_GEMV_SHAPES if s in res_by_shape]
+    compressed = compress_interval_rules(
+        ordered_results,
+        exact_key=_amd_trellis_gemv_exact_key,
+        interval_key=lambda s: (s.min_bpr, s.max_bpr),
+        tier_key=lambda s: s.max_total_rows,
+        is_legal=_is_legal_trellis_gemv_rule,
+    )
     rules = [
         amd_tuning.AmdTrellisGemvRule(
             batched=batched,
@@ -348,12 +284,13 @@ def build_amd_trellis_gemv_rules(
             max_total_rows=max_tr,
             cfg=cfg,
         )
-        for (batched, is_down, bs), lo, hi, tiers in merged
-        for max_tr, cfg in tiers
+        for (batched, is_down, bs), lo, hi, max_tr, cfg in compressed
     ]
-    unbatched_cfg = by_shape.get(
-        _UNBATCHED_FALLBACK_SHAPE,
-        amd_tuning.AmdTrellisGemvConfig(kind="1w", num_warps=1, rows_per_warp=1, unroll_k=1),
+    unbatched_res = res_by_shape.get(_UNBATCHED_FALLBACK_SHAPE)
+    unbatched_cfg = (
+        unbatched_res.winner
+        if unbatched_res is not None
+        else amd_tuning.AmdTrellisGemvConfig(kind="1w", num_warps=1, rows_per_warp=1, unroll_k=1)
     )
     rules.append(amd_tuning.AmdTrellisGemvRule(cfg=unbatched_cfg))
     return tuple(rules)
@@ -553,6 +490,7 @@ TRELLIS_GEMV = register_stage(
         prepare=_prepare_amd_trellis_gemv,
         coarse_anchor_only=False,
         use_cuda_graph=True,
+        smooths_rules=True,
     )
 )
 

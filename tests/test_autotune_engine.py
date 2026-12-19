@@ -453,9 +453,15 @@ def test_all_launched_spills_captures_all_kernels_and_validates_contracts(
     assert seen_warmups == [True, True]
     assert JITFunction.run is _stub_jit_run
 
-    # AMD targets automatically include SGPR spills; CUDA targets do not.
+    # AMD targets automatically include SGPR spills (unless overridden); CUDA targets do not.
     assert engine.all_launched_spills(sm120, lambda: jit_sgpr.run(warmup=False)) == 0
     assert engine.all_launched_spills(gfx1201, lambda: jit_sgpr.run(warmup=False)) == 4
+    assert (
+        engine.all_launched_spills(
+            gfx1201, lambda: jit_sgpr.run(warmup=False), include_amd_sgpr=False
+        )
+        == 0
+    )
 
     # require_kernels validates presence and names any missing kernels.
     assert (
@@ -1258,6 +1264,16 @@ def test_composable_series_and_candidate_rule_primitives() -> None:
             rules_field="preparation",
             build_rules=lambda _r: (),
         )
+    with pytest.raises(ValueError, match="smooths_rules requires rules_field"):
+        engine.StageDefinition(
+            stage_id="test.smooths_without_rules",
+            backends=("cuda",),
+            description="smooths_rules without rules_field test",
+            shapes=(1,),
+            space=dummy_space,
+            prepare=lambda _d, _t: engine.StageHarness(runners=lambda _s: ()),
+            smooths_rules=True,
+        )
     lossy_prep = engine.replace(
         nv_conv3d_stages.PREPARATION,
         build_rules=lambda report: (
@@ -1283,21 +1299,12 @@ def _pick_synthetic_winner(core: list[Any], idx: int, mode: str, rng: random.Ran
 
 
 def test_lossless_rule_stages_roundtrip_varied_nonconstant_winners() -> None:
-    """Verify every lossless rules_field stage round-trips varied synthetic winner patterns."""
-    smoothing_stages = {
-        ("hip", "convrot_int8_conv3d.convolution"),
-        ("cuda", "convrot_int8_conv3d.convolution"),
-        ("cuda", "convrot_int8_linear.gemm"),
-        ("cuda", "qkv_prepare.prepare"),
-        ("hip", "qkv_prepare.prepare"),
-        ("hip", "moe.trellis_gemv"),
-    }
-    checked = 0
+    """Verify rules_field stages validate (and lossless stages round-trip) synthetic winners."""
+    lossless_checked = 0
+    smoothed_checked = 0
     for defn in engine.discover_plugins():
         key = (defn.backends[0], defn.stage_id)
         if not defn.is_writable or defn.rules_field is None or defn.prod_cfg is None:
-            continue
-        if key in smoothing_stages:
             continue
         assert defn.tuning is not None
         assert defn.target_field is not None
@@ -1328,11 +1335,99 @@ def test_lossless_rule_stages_roundtrip_varied_nonconstant_winners() -> None:
                 patch = engine.build_stage_patch(defn, rep)
                 patched = engine.apply_stage_patch(base_table, defn.target_field, patch)
                 mod.validate_tuning(patched, arch=arch_name)
-                for res in results:
-                    matched = defn.prod_cfg(patched, res.shape)
-                    assert matched == res.winner, (key, arch_name, mode, res.shape, matched)
-            checked += 1
-    assert checked > 0
+                if not defn.smooths_rules:
+                    for res in results:
+                        matched = defn.prod_cfg(patched, res.shape)
+                        assert matched == res.winner, (key, arch_name, mode, res.shape, matched)
+        if defn.smooths_rules:
+            smoothed_checked += 1
+        else:
+            lossless_checked += 1
+    assert lossless_checked > 0
+    assert smoothed_checked > 0
+
+
+def test_compress_interval_rules_denoise_merge_gaps_and_legality() -> None:
+    """Verify compress_interval_rules denoises legally, preserves gaps, and merges bands."""
+    type _Shape = tuple[str, int | None, int | None, int | None]
+
+    def _mk(items: list[tuple[_Shape, str]]) -> list[engine.ShapeResult[_Shape, str]]:
+        return [engine.ShapeResult(sh, cfg, 1.0, 0, cfg, 1.0, 1) for sh, cfg in items]
+
+    # Contiguous run 1..4 with 1-point flip at 2 denoises and merges; gap before 6 stays separate;
+    # unbounded (None, None) catch-all stays separate.
+    raw = _mk(
+        [
+            (("k", 1, 1, None), "A"),
+            (("k", 2, 2, None), "B"),
+            (("k", 3, 3, None), "A"),
+            (("k", 4, 4, None), "A"),
+            (("k", 6, 6, None), "A"),
+            (("k", None, None, None), "A"),
+        ]
+    )
+    assert engine.compress_interval_rules(
+        raw,
+        exact_key=lambda s: s[0],
+        interval_key=lambda s: (s[1], s[2]),
+        tier_key=lambda s: s[3],
+    ) == [
+        ("k", 1, 4, None, "A"),
+        ("k", 6, 6, None, "A"),
+        ("k", None, None, None, "A"),
+    ]
+    # denoise=False keeps the interior flip verbatim.
+    assert engine.compress_interval_rules(
+        raw,
+        exact_key=lambda s: s[0],
+        interval_key=lambda s: (s[1], s[2]),
+        tier_key=lambda s: s[3],
+        denoise=False,
+    ) == [
+        ("k", 1, 1, None, "A"),
+        ("k", 2, 2, None, "B"),
+        ("k", 3, 4, None, "A"),
+        ("k", 6, 6, None, "A"),
+        ("k", None, None, None, "A"),
+    ]
+    # Legality guard blocks illegal replacement at interval 2 while still allowing legal merges.
+    assert engine.compress_interval_rules(
+        raw,
+        exact_key=lambda s: s[0],
+        interval_key=lambda s: (s[1], s[2]),
+        tier_key=lambda s: s[3],
+        is_legal=lambda s, cfg: not (s[1] == 2 and cfg == "A"),
+    ) == [
+        ("k", 1, 1, None, "A"),
+        ("k", 2, 2, None, "B"),
+        ("k", 3, 4, None, "A"),
+        ("k", 6, 6, None, "A"),
+        ("k", None, None, None, "A"),
+    ]
+    # Tier denoising + collapse_runs + multi-tier band merge across contiguous intervals.
+    tiered = _mk(
+        [
+            (("m", 3, 3, 2047), "A"),
+            (("m", 3, 3, 4095), "B"),
+            (("m", 3, 3, None), "A"),
+            (("m", 4, 4, 2047), "A"),
+            (("m", 4, 4, 4095), "A"),
+            (("m", 4, 4, None), "A"),
+            (("m", 5, 5, 2047), "A"),
+            (("m", 5, 5, 4095), "C"),
+            (("m", 5, 5, None), "C"),
+        ]
+    )
+    assert engine.compress_interval_rules(
+        tiered,
+        exact_key=lambda s: s[0],
+        interval_key=lambda s: (s[1], s[2]),
+        tier_key=lambda s: s[3],
+    ) == [
+        ("m", 3, 4, None, "A"),
+        ("m", 5, 5, 2047, "A"),
+        ("m", 5, 5, None, "C"),
+    ]
 
 
 def test_scalar_and_regime_crossover_patch_stages_end_to_end(tmp_path: Path) -> None:
@@ -1975,6 +2070,46 @@ def test_cold_weight_ring_views_and_benchmarking_rotation() -> None:
     assert out_bench == id(views[-1])
 
 
+def test_cold_weight_ring_enforces_256mib_floor_on_amd_hip(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify AMD HIP ColdWeightRing uses 256 MiB floor despite small reported L2_cache_size."""
+    allocated: list[tuple[tuple[int, ...], torch.dtype]] = []
+
+    class _FakeGen:
+        def __init__(self, *, device: object) -> None:
+            del device
+
+        def manual_seed(self, seed: int) -> _FakeGen:
+            del seed
+            return self
+
+    monkeypatch.setattr(torch.version, "hip", "10.2.0")
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _dev: SimpleNamespace(L2_cache_size=8 * 1024 * 1024),
+    )
+    monkeypatch.setattr(torch, "Generator", _FakeGen)
+    monkeypatch.setattr(
+        torch,
+        "randint",
+        lambda _lo, _hi, shape, *, dtype, **_kw: (
+            allocated.append((tuple(shape), dtype)),
+            torch.zeros(16, dtype=dtype),
+        )[1],
+    )
+    ring_default = engine.ColdWeightRing(torch.device("cuda"), dtype=torch.uint8)
+    assert ring_default.ring_bytes == 256 * 1024 * 1024
+    assert allocated[-1] == ((256 * 1024 * 1024,), torch.uint8)
+
+    # Explicit max_bytes below 256 MiB still caps ring_bytes.
+    ring_capped = engine.ColdWeightRing(
+        torch.device("cuda"), dtype=torch.uint8, max_bytes=128 * 1024 * 1024
+    )
+    assert ring_capped.ring_bytes == 128 * 1024 * 1024
+
+
 def test_unaligned_spills_widens_strides_strips_attrs_and_applies_variants(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2142,6 +2277,20 @@ def test_bench_ms_routes_cold_l2_and_unrolled_cuda_graph_modes(
     assert amd_moe_stages.TRELLIS_GEMV.cold_l2 is True
     assert amd_moe_stages.INT8_GEMV.use_cuda_graph is True
     assert amd_moe_stages.COOP_DECODE.use_cuda_graph is True
+
+    by_key = {(d.backends[0], d.stage_id): d for d in engine.discover_plugins()}
+    for hip_decode_stage in (
+        "trellis_linear.gemv",
+        "trellis_linear.gemv_fused",
+        "hyper_connections.m1",
+        "hyper_connections.int8_m1",
+        "moe_router.tc",
+        "moe_router.simt",
+        "recurrent.gdn_recurrent",
+    ):
+        stage_defn = by_key[("hip", hip_decode_stage)]
+        assert stage_defn.use_cuda_graph is True, hip_decode_stage
+        assert stage_defn.cold_l2 is True, hip_decode_stage
 
     # Verify tune_stage enables graph timing on HIP targets when use_cuda_graph=True.
     hip_events: list[str] = []

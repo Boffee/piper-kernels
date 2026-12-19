@@ -1253,7 +1253,7 @@ def test_gdn_rdna4_m1_decode_zero_vgpr_and_scratch_spills(target: GPUTarget) -> 
     groups = _gdn_zero_spill_spec_groups(target)
     arg_names = gdn_recurrent_kernel.arg_names
 
-    # 1. Single-step (n_h=1, equal_to_1) D_v=128 full-head RMSNorm M=1 decode.
+    # 1. Single-step (n_h=1, equal_to_1) D_v=128 RMSNorm M=1 decode.
     base_source, num_warps, num_stages, lds_only_fences = groups["conv_recurrent_d128"][3]
     sig = {
         k: ("i32" if v == "i64" else v)
@@ -1263,9 +1263,7 @@ def test_gdn_rdna4_m1_decode_zero_vgpr_and_scratch_spills(target: GPUTarget) -> 
     constants = {arg_names[idx[0]]: val for idx, val in base_source.constants.items()}
     constants["seq_len"] = 1
     constants["n_h"] = 1
-    assert constants["block_v"] == 128
-    assert constants["fuse_norm"] is True
-    assert num_warps == 16
+    assert constants["fuse_norm"] or constants["fuse_norm_split_v"]
     compile_and_assert_zero_spills(
         ASTSource(gdn_recurrent_kernel, sig, constexprs=constants),
         target,
@@ -1274,7 +1272,7 @@ def test_gdn_rdna4_m1_decode_zero_vgpr_and_scratch_spills(target: GPUTarget) -> 
         max_sgpr_spills=0,
         max_private_scratch_bytes=0,
         check_global_scratch=True,
-        check_lds_only_fences=lds_only_fences,
+        check_lds_only_fences=lds_only_fences and not constants["fuse_norm_split_v"],
         context=f"{target.arch}-m1-decode",
     )
 
@@ -1286,7 +1284,7 @@ def test_gdn_rdna4_m1_decode_zero_vgpr_and_scratch_spills(target: GPUTarget) -> 
     }
     dp_constants = {arg_names[idx[0]]: val for idx, val in dp_source.constants.items()}
     dp_constants["seq_len"] = 1
-    assert dp_constants["fuse_norm"] is True
+    assert dp_constants["fuse_norm"] or dp_constants["fuse_norm_split_v"]
     compile_and_assert_zero_spills(
         ASTSource(gdn_recurrent_kernel, dp_sig, constexprs=dp_constants),
         target,
@@ -1295,6 +1293,6 @@ def test_gdn_rdna4_m1_decode_zero_vgpr_and_scratch_spills(target: GPUTarget) -> 
         max_sgpr_spills=0,
         max_private_scratch_bytes=0,
         check_global_scratch=True,
-        check_lds_only_fences=dp_lds,
+        check_lds_only_fences=dp_lds and not dp_constants["fuse_norm_split_v"],
         context=f"{target.arch}-m1-dp-decode",
     )

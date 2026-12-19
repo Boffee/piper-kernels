@@ -293,6 +293,7 @@ CONVOLUTION = register_stage(
         build_rules=build_amd_convolution_rules,
         candidate_rule=lambda s, c: _amd_convolution_rule(s[0], s[1], c),
         prepare=_prepare_amd_convolution,
+        smooths_rules=True,
     )
 )
 

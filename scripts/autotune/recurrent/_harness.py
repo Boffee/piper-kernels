@@ -138,6 +138,28 @@ def resolve_max_n_h(max_n_h: int | None, *, fallback: int = 3) -> int:
     return max_n_h if max_n_h is not None else fallback
 
 
+def default_gdn_recurrent_workloads(shape: GdnRecurrentShape) -> tuple[GdnWorkloadSpec, ...]:
+    """Return stateful single- and multi-batch decode workloads for one recurrent GDN shape."""
+    block_k, d_v, has_rms_norm, max_seq_len, max_n_h = shape
+    seq_len = resolve_max_seq_len(max_seq_len)
+    n_h = resolve_max_n_h(max_n_h)
+    h_k, h_v = (16, 32) if d_v >= 128 else (8, 24)
+    single = GdnWorkloadSpec(
+        batch=1,
+        seq_len=seq_len,
+        h_k=h_k,
+        h_v=h_v,
+        d_k=block_k,
+        d_v=d_v,
+        n_h=n_h,
+        has_state=True,
+        commit=True,
+        has_rms_norm=has_rms_norm,
+        has_conv=True,
+    )
+    return (single, replace(single, batch=8 if seq_len == 1 else 4))
+
+
 @dataclass(frozen=True, slots=True)
 class Conv1dFixture:
     """Deterministic synthetic tensors for ``launch_causal_conv1d`` benchmarking."""
@@ -689,28 +711,60 @@ def build_gdn_recurrent_harness(
         be = make_be(shape, cfg)
         specs = spill_specs_for_shape(shape)
         probes = [partial(run_gdn_fixture, _spill_fixture(spec), be) for spec in specs]
-        runtime_spills = all_launched_spills(target, probes)
-        if target.is_nvidia_cuda:
-            _, d_v, has_rms_norm, max_seq_len, max_n_h = shape
-            variants: list[tuple[dict[str, str], dict[str, object]]] = [({}, {})]
-            if max_seq_len is None:
-                variants.append(({"seq_len": "i32"}, {}))
-            if max_n_h is None:
-                extra_const: dict[str, object] = {"has_decay_lower_bound": True}
-                if has_rms_norm and (cfg.block_v >= d_v or cfg.fuse_norm_split_v):
-                    extra_const["norm_before_gate"] = False
-                variants.append(({}, extra_const))
-            cuda_unaligned = max(
-                unaligned_spills(
-                    target,
-                    probe,
-                    kernels=(gdn_recurrent_kernel,),
-                    variants=tuple(variants),
+        # Match tests/recurrent/test_compile.py: specialized M=1 conv+norm decode enforces 0 AMDGPU
+        # SGPR spills even with unaligned i32 strides (contiguous and paged), while unaligned i64 /
+        # multi-step / pending replay enforces 0 VGPR/scratch spills across both CUDA and HIP.
+        runtime_spills = all_launched_spills(
+            target, probes, include_amd_sgpr=target.is_amd_hip and shape[3] == 1
+        )
+        _, d_v, has_rms_norm, max_seq_len, max_n_h = shape
+        variants: list[tuple[dict[str, str], dict[str, object]]] = [
+            ({}, {}),
+            ({"seq_len": "i32", "state_idx_ptr": "*i32"}, {"has_state_indices": True}),
+        ]
+        if has_rms_norm:
+            variants.append(
+                (
+                    {"seq_len": "i32", "state_idx_ptr": "*i32"},
+                    {"has_state_indices": True, "use_qk_l2norm": False},
                 )
-                for probe in probes
             )
-            return max(runtime_spills, cuda_unaligned)
-        return runtime_spills
+        if max_n_h is None:
+            extra_const: dict[str, object] = {"has_decay_lower_bound": True}
+            if has_rms_norm and (cfg.block_v >= d_v or cfg.fuse_norm_split_v):
+                extra_const["norm_before_gate"] = False
+            variants.append(({}, extra_const))
+        unaligned = max(
+            unaligned_spills(
+                target,
+                probe,
+                kernels=(gdn_recurrent_kernel,),
+                variants=tuple(variants),
+                include_amd_sgpr=False,
+            )
+            for probe in probes
+        )
+        if target.is_amd_hip and max_seq_len == 1:
+            m1_sgpr = max(
+                (
+                    unaligned_spills(
+                        target,
+                        probe,
+                        kernels=(gdn_recurrent_kernel,),
+                        widen_i64=None,
+                        variants=(
+                            ({}, {}),
+                            ({"state_idx_ptr": "*i32"}, {"has_state_indices": True}),
+                        ),
+                        include_amd_sgpr=True,
+                    )
+                    for spec, probe in zip(specs, probes, strict=True)
+                    if not spec.has_pending
+                ),
+                default=0,
+            )
+            unaligned = max(unaligned, m1_sgpr)
+        return max(runtime_spills, unaligned)
 
     def _run(fix: GdnFixture, shape: GdnRecurrentShape, cfg: GdnRecurrentConfig) -> torch.Tensor:
         return run_gdn_fixture(fix, make_be(shape, cfg))
@@ -879,11 +933,13 @@ def register_gdn_recurrent_stage[ArchT, BackendT: RecurrentBackend](
     *,
     description: str,
     shapes: Sequence[GdnRecurrentShape],
-    workloads_for_shape: Callable[[GdnRecurrentShape], Sequence[GdnWorkloadSpec]],
     seed_base: int,
+    workloads_for_shape: Callable[
+        [GdnRecurrentShape], Sequence[GdnWorkloadSpec]
+    ] = default_gdn_recurrent_workloads,
     space: tuple[SpaceEntry[GdnRecurrentConfig], ...] = GDN_RECURRENT_SPACE,
     spill_specs_for_shape: Callable[[GdnRecurrentShape], Sequence[GdnWorkloadSpec]] | None = None,
-    use_cuda_graph: bool = False,
+    use_cuda_graph: bool = True,
 ) -> StageDefinition[GdnRecurrentShape, GdnRecurrentConfig]:
     """Register the shared ``recurrent.gdn_recurrent`` stage for one vendor backend."""
     resolved_spill_specs = (
@@ -1003,6 +1059,7 @@ __all__ = [
     "build_gdn_chunk_rules",
     "build_gdn_recurrent_harness",
     "build_gdn_recurrent_rules",
+    "default_gdn_recurrent_workloads",
     "gdn_parity_check",
     "make_conv1d_fixture",
     "make_gdn_fixture",

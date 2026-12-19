@@ -56,19 +56,24 @@ def test_gdn_rdna4_production_plans(arch: str) -> None:
     rec_64 = be.plan_gdn_recurrent(target, GdnRecurrentInputs(block_k=64, d_v=128))
     rec_128 = be.plan_gdn_recurrent(target, GdnRecurrentInputs(block_k=128, d_v=128))
     rec_256 = be.plan_gdn_recurrent(target, GdnRecurrentInputs(block_k=256, d_v=128))
-    if arch == "gfx1201":
-        assert rec_64 == GdnRecurrentPlan(block_v=16, num_warps=2, lds_only_fences=True)
-        assert rec_128 == GdnRecurrentPlan(block_v=16, num_warps=2, lds_only_fences=True)
-        assert rec_256 == GdnRecurrentPlan(block_v=16, num_warps=4, lds_only_fences=True)
-    else:
-        assert rec_64 == GdnRecurrentPlan(block_v=32, num_warps=2, lds_only_fences=True)
-        assert rec_128 == GdnRecurrentPlan(block_v=64, num_warps=8, lds_only_fences=True)
-        assert rec_256 == GdnRecurrentPlan(block_v=32, num_warps=8, lds_only_fences=True)
+    assert rec_64 == GdnRecurrentPlan(block_v=32, num_warps=2, lds_only_fences=True)
+    assert rec_128 == (
+        GdnRecurrentPlan(block_v=32, num_warps=2, lds_only_fences=True)
+        if arch == "gfx1201"
+        else GdnRecurrentPlan(block_v=64, num_warps=8, lds_only_fences=True)
+    )
+    assert rec_256 == GdnRecurrentPlan(
+        block_v=32, num_warps=4 if arch == "gfx1201" else 8, lds_only_fences=True
+    )
 
     rec_128_norm = be.plan_gdn_recurrent(
         target, GdnRecurrentInputs(block_k=128, d_v=128, has_rms_norm=True)
     )
-    assert rec_128_norm == GdnRecurrentPlan(block_v=128, num_warps=16, lds_only_fences=True)
+    assert rec_128_norm == (
+        GdnRecurrentPlan(block_v=32, num_warps=8, lds_only_fences=True, fuse_norm_split_v=True)
+        if arch == "gfx1201"
+        else GdnRecurrentPlan(block_v=128, num_warps=16, lds_only_fences=True)
+    )
     rec_128_v64_norm = be.plan_gdn_recurrent(
         target, GdnRecurrentInputs(block_k=128, d_v=64, has_rms_norm=True, n_h=3)
     )
@@ -76,7 +81,11 @@ def test_gdn_rdna4_production_plans(arch: str) -> None:
     rec_64_norm = be.plan_gdn_recurrent(
         target, GdnRecurrentInputs(block_k=64, d_v=64, has_rms_norm=True)
     )
-    assert rec_64_norm == GdnRecurrentPlan(block_v=64, num_warps=4, lds_only_fences=True)
+    assert rec_64_norm == (
+        GdnRecurrentPlan(block_v=32, num_warps=2, lds_only_fences=True, fuse_norm_split_v=True)
+        if arch == "gfx1201"
+        else GdnRecurrentPlan(block_v=64, num_warps=4, lds_only_fences=True)
+    )
     # Oversized d_v > 128 falls through cleanly to split-V tiling.
     rec_128_v160 = be.plan_gdn_recurrent(
         target, GdnRecurrentInputs(block_k=128, d_v=160, has_rms_norm=True)
@@ -84,31 +93,29 @@ def test_gdn_rdna4_production_plans(arch: str) -> None:
     assert rec_128_v160 == rec_128
 
     # Declarative RDNA4 policy (max_seq_len=1 in tuning.json):
-    # - M=1 with D_v=128 uses full-head RMSNorm (block_v=128, warps=16).
-    # - M >= 2 (2..15) with D_v in (64, 128] uses wait-free split-V fused RMSNorm
-    #   (block_v=32, warps=4, fuse_norm_split_v=True).
+    # - gfx1201 M=1 uses wait-free split-V RMSNorm (32, 8); M>=2 uses split-V (32, 4).
+    # - gfx1200 M=1 uses full-head RMSNorm (128, 16); M>=2 uses wait-free split-V (32, 4).
+    mt_128_norm = GdnRecurrentPlan(
+        block_v=32, num_warps=4, lds_only_fences=True, fuse_norm_split_v=True
+    )
     for seq_len in (1, 2, 3, 4, 6, 8, 15):
-        expected_norm = (
-            GdnRecurrentPlan(block_v=128, num_warps=16, lds_only_fences=True)
-            if seq_len == 1
-            else GdnRecurrentPlan(
-                block_v=32, num_warps=4, lds_only_fences=True, fuse_norm_split_v=True
-            )
-        )
         s_norm = be.plan_gdn_recurrent(
             target,
             GdnRecurrentInputs(block_k=128, d_v=128, has_rms_norm=True, seq_len=seq_len),
         )
-        assert s_norm == expected_norm
+        assert s_norm == (rec_128_norm if seq_len == 1 else mt_128_norm)
         s_plain = be.plan_gdn_recurrent(
             target, GdnRecurrentInputs(block_k=128, d_v=128, seq_len=seq_len)
         )
-        if arch == "gfx1201":
-            expected_plain = GdnRecurrentPlan(block_v=16, num_warps=2, lds_only_fences=True)
-        elif seq_len <= 3:
-            expected_plain = GdnRecurrentPlan(block_v=64, num_warps=8, lds_only_fences=True)
-        else:
-            expected_plain = GdnRecurrentPlan(block_v=32, num_warps=4, lds_only_fences=True)
+        expected_plain = (
+            GdnRecurrentPlan(block_v=32, num_warps=2, lds_only_fences=True)
+            if arch == "gfx1201"
+            else GdnRecurrentPlan(
+                block_v=64 if seq_len <= 3 else 32,
+                num_warps=8 if seq_len <= 3 else 4,
+                lds_only_fences=True,
+            )
+        )
         assert s_plain == expected_plain
     for seq_len in (1, 4, 8, 15):
         s_d64 = be.plan_gdn_recurrent(
@@ -117,8 +124,16 @@ def test_gdn_rdna4_production_plans(arch: str) -> None:
         s_d32 = be.plan_gdn_recurrent(
             target, GdnRecurrentInputs(block_k=128, d_v=32, has_rms_norm=True, seq_len=seq_len)
         )
-        assert s_d64 == GdnRecurrentPlan(block_v=64, num_warps=4, lds_only_fences=True)
-        assert s_d32 == GdnRecurrentPlan(block_v=32, num_warps=8, lds_only_fences=True)
+        s_128_v64 = be.plan_gdn_recurrent(
+            target, GdnRecurrentInputs(block_k=128, d_v=64, has_rms_norm=True, seq_len=seq_len)
+        )
+        assert s_d64 == rec_64_norm
+        assert s_d32 == GdnRecurrentPlan(
+            block_v=32, num_warps=4 if arch == "gfx1201" else 8, lds_only_fences=True
+        )
+        assert s_128_v64 == (
+            mt_128_norm if (arch == "gfx1201" and seq_len > 1) else rec_128_v64_norm
+        )
 
     # Chunked GDN prefill plans across BF16, FP16, and FP32.
     dtypes_16: tuple[GdnDtypeKey, ...] = ("bfloat16", "float16")

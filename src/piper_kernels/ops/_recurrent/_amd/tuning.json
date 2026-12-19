@@ -38,7 +38,17 @@
     "provenance": {
       "source": "manual",
       "conv1d": {"source": "autotuned", "gpu": "AMD Radeon RX 9070 XT", "arch": "gfx1201", "torch": "2.15.0+rocm10.2.0", "triton": "3.9.0", "git": "a6f68c68"},
-      "gdn_recurrent": {"source": "autotuned", "gpu": "AMD Radeon RX 9070 XT", "arch": "gfx1201", "torch": "2.15.0+rocm10.2.0", "triton": "3.9.0", "git": "a6f68c68"},
+      "gdn_recurrent": {
+        "source": "autotuned",
+        "gpu": "AMD Radeon RX 9070 XT",
+        "arch": "gfx1201",
+        "torch": "2.15.0+rocm10.2.0",
+        "triton": "3.9.0",
+        "git": "b1bfccdb",
+        "src_hash": "7a27c502aa97",
+        "zero_spill": true,
+        "cuda_graph": true
+      },
       "gdn_chunk": {"source": "autotuned", "gpu": "AMD Radeon RX 9070 XT", "arch": "gfx1201", "torch": "2.15.0+rocm10.2.0", "triton": "3.9.0", "git": "a6f68c68"}
     },
     "conv1d": {
@@ -50,15 +60,15 @@
     "gdn_recurrent": {
       "rules": [
         {"max_block_k": 64, "max_d_v": 32, "has_rms_norm": true, "cfg": {"block_v": 32, "num_warps": 2}},
-        {"max_block_k": 64, "max_d_v": 64, "has_rms_norm": true, "cfg": {"block_v": 64, "num_warps": 4}},
-        {"max_block_k": 64, "max_d_v": 128, "has_rms_norm": true, "cfg": {"block_v": 128, "num_warps": 8}},
-        {"max_block_k": 64, "cfg": {"block_v": 16, "num_warps": 2}},
-        {"max_block_k": 128, "max_d_v": 32, "has_rms_norm": true, "cfg": {"block_v": 32, "num_warps": 8}},
-        {"max_block_k": 128, "max_d_v": 64, "has_rms_norm": true, "cfg": {"block_v": 64, "num_warps": 8}},
-        {"max_block_k": 128, "max_d_v": 128, "has_rms_norm": true, "max_seq_len": 1, "cfg": {"block_v": 128, "num_warps": 16}},
+        {"max_block_k": 64, "max_d_v": 128, "has_rms_norm": true, "cfg": {"block_v": 32, "num_warps": 2, "fuse_norm_split_v": true}},
+        {"max_block_k": 64, "cfg": {"block_v": 32, "num_warps": 2}},
+        {"max_block_k": 128, "max_d_v": 32, "has_rms_norm": true, "cfg": {"block_v": 32, "num_warps": 4}},
+        {"max_block_k": 128, "max_d_v": 64, "has_rms_norm": true, "max_seq_len": 1, "cfg": {"block_v": 64, "num_warps": 8}},
+        {"max_block_k": 128, "max_d_v": 64, "has_rms_norm": true, "cfg": {"block_v": 32, "num_warps": 4, "fuse_norm_split_v": true}},
+        {"max_block_k": 128, "max_d_v": 128, "has_rms_norm": true, "max_seq_len": 1, "cfg": {"block_v": 32, "num_warps": 8, "fuse_norm_split_v": true}},
         {"max_block_k": 128, "max_d_v": 128, "has_rms_norm": true, "cfg": {"block_v": 32, "num_warps": 4, "fuse_norm_split_v": true}},
-        {"max_block_k": 128, "cfg": {"block_v": 16, "num_warps": 2}},
-        {"cfg": {"block_v": 16, "num_warps": 4}}
+        {"max_block_k": 128, "cfg": {"block_v": 32, "num_warps": 2}},
+        {"cfg": {"block_v": 32, "num_warps": 4}}
       ]
     },
     "gdn_chunk": {

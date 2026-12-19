@@ -241,25 +241,40 @@ def test_amd_gemv_and_fused_rule_builders_preserve_all_winners_without_shadowing
         bs, rows, n_tier, max_k = shape
         if bs == 256 and rows <= amd_tuning.GEMV_MULTIWARP_MAX_ROWS:
             if rows > 1 and max_k == 4096:
-                lds_by_rows = {
+                return {
                     2: amd_tuning.AmdGemvLdsConfig(num_warps=16, rows_per_warp=2),
                     4: amd_tuning.AmdGemvLdsConfig(num_warps=4, rows_per_warp=1),
                     6: amd_tuning.AmdGemvLdsConfig(num_warps=8, rows_per_warp=1),
                     8: amd_tuning.AmdGemvLdsConfig(num_warps=8, rows_per_warp=2),
-                }
-                return lds_by_rows[rows]
+                }[rows]
             if rows == 1 and max_k == 2048 and n_tier is None:
                 return amd_tuning.AmdGemvLdsConfig(num_warps=8, rows_per_warp=2)
-            if rows == 1 and max_k is None:
-                return amd_tuning.AmdGemvSplitkConfig(warps_k=8 if n_tier == 128 else 4)
-            return amd_tuning.AmdGemvSplitkConfig(warps_k=16 if rows == 8 else 8)
-        if bs == 128:
-            return amd_tuning.AmdGemvWaveConfig(unroll_k=4, max_split_k=8 if n_tier == 4 else 1)
-        return amd_tuning.AmdGemvWaveConfig(unroll_k=2, max_split_k=8 if n_tier == 4 else 1)
+            if rows > 1 and max_k is None and n_tier is None:
+                return amd_tuning.AmdGemvWaveConfig(unroll_k=4 if rows == 4 else 1, max_split_k=1)
+            warps_k = (
+                {16: 16, 128: 8}.get(n_tier, 4)
+                if (rows == 1 and max_k is None)
+                else (16 if rows == 8 else 8)
+            )
+            return amd_tuning.AmdGemvSplitkConfig(warps_k=warps_k)
+        return amd_tuning.AmdGemvWaveConfig(
+            unroll_k=4 if bs == 128 else 2, max_split_k=8 if n_tier == 4 else 1
+        )
 
     rebuilt_arch, built_gemv = assert_stage_roundtrip(amd_linear_stages.GEMV, gfx1201, _pick_gemv)
-    # 10 multiwarp rules (4 M=1 + 4 M>1 LDS + 2 M>1 deep-K) + 4 wave rules (bs=128 + catch-all).
-    assert len(built_gemv) == 14
+    # 11 multiwarp rules (5 M=1 + 4 M>1 LDS + 2 M>1 tiny-N deep-K) + 6 wave rules (bs=128 +
+    # tiny-N catch-all + 2 bs=256 M>1 wide-N deep-K wave + universal catch-all).
+    assert len(built_gemv) == 17
+    # Ultra-deep tiny-N bs=256 (K=65536, multiwarp ineligible) still hits tiny-N wave Split-K.
+    tiny_deep_wave = amd_tuning.match_gemv_config(
+        rebuilt_arch,
+        block_size=256,
+        rows=4,
+        out_features=65,
+        in_features=65536,
+        num_sms=32,
+    )
+    assert tiny_deep_wave == amd_tuning.AmdGemvWaveConfig(unroll_k=2, max_split_k=8)
     # Multi-projection M=1 deep-K (allow_splitk=False, bpr=32) resolves to LDS without a hack rule.
     multi_deep = amd_tuning.match_gemv_config(
         rebuilt_arch,
