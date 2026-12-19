@@ -340,17 +340,7 @@ def test_trellis_kv_amd_sparse_union_schedule_invariants(
                         per_query=True,
                         block_tokens=block_tokens,
                     )
-                    tokens = max_blocks * block_tokens
                     if max_blocks <= max_hash_blks:
-                        if (
-                            target.architecture == "gfx1201"
-                            and head_dim == 128
-                            and 9 <= gqa <= 16
-                            and seq_q <= 127
-                            and tokens <= 256
-                        ):
-                            assert sched is None
-                            continue
                         assert sched is not None
                         group_q, block_m, max_ratio, use_hash = sched
                         assert use_hash is True
@@ -516,14 +506,11 @@ def test_trellis_kv_validate_tuning_rejects_invalid_tables() -> None:
                 arch="gfx1201",
             )
 
-    for bad_bounds in ((0, None), (None, 0), (1024, 512)):
-        bad_rule = _trellis_kv_amd_tuning.SparseUnionRule(
-            per_query=True,
-            min_tokens=bad_bounds[0],
-            max_tokens=bad_bounds[1],
-            cfg=None,
-        )
-        with pytest.raises(ValueError, match="token bounds"):
+    for bad_rule in (
+        _trellis_kv_amd_tuning.SparseUnionRule(per_query=True, max_blocks=0, cfg=None),
+        _trellis_kv_amd_tuning.SparseUnionRule(per_query=True, max_tokens=0, cfg=None),
+    ):
+        with pytest.raises(ValueError, match="block/token bounds"):
             _trellis_kv_amd_tuning.validate_tuning(
                 replace(
                     gfx1201,

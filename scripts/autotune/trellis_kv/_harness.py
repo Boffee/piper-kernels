@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Hashable, Mapping, Sequence
+from collections.abc import Callable, Hashable, Mapping
 from dataclasses import replace
 from typing import Any, Protocol
 
@@ -58,13 +58,22 @@ TAIL_SHAPES: tuple[tuple[int, int], ...] = tuple(
     (d, m) for d in (128, 256) for m in (1, 8, 16, 32, 64, 128, 256)
 )
 REDUCE_SHAPES: tuple[int, ...] = (4, 8, 16, 32)
+_SPARSE_UNION_PQ_PAIRS: tuple[tuple[int, int], ...] = (
+    (1024, 1),
+    (2048, 1),
+    (4096, 1),
+    (256, 4),
+    (512, 4),
+    (1024, 4),
+    (2048, 4),
+    (4096, 4),
+)
 SPARSE_UNION_SHAPES: tuple[tuple[bool, int, int, int, int, int], ...] = tuple(
     (True, d, gqa, seq_q, blks, bt)
     for d in (128, 256)
     for gqa in (4, 8, 16)
     for seq_q in (64, 256)
-    for bt in (1, 4)
-    for blks in (256, 512, 1024, 2048, 4096)
+    for blks, bt in _SPARSE_UNION_PQ_PAIRS
 ) + tuple(
     (False, d, gqa, seq_q, blks, bt)
     for d in (128, 256)
@@ -94,6 +103,9 @@ def build_reduce_rules[CfgT](report: StageReport[int, CfgT]) -> tuple[ReduceRule
 _SPARSE_UNION_GQA_BOUNDS = {4: 6, 8: 8, 16: 16}
 
 
+type _SparseUnionRun = tuple[int, int | None, SparseUnionConfig]
+
+
 def _effective_sparse_union_cfg(cfg: SparseUnionConfig, blks: int) -> SparseUnionConfig:
     if isinstance(cfg, SparseUnionHashConfig) and cfg.max_ratio * blks > cfg.max_ucap:
         return replace(cfg, max_ratio=max(2, cfg.max_ucap // blks))
@@ -112,46 +124,21 @@ def _desired_sparse_union_ub_b(cfg: SparseUnionConfig, blks: int, max_band_blks:
     return min(ub, max_band_blks) if max_band_blks is not None else ub
 
 
-def _eval_sparse_union_runs(
-    runs: Sequence[tuple[int, int | None, SparseUnionConfig]], blks: int, toks: int
-) -> SparseUnionConfig:
-    for ub_b, ub_t, cfg in runs:
-        if blks <= ub_b and (ub_t is None or toks <= ub_t):
-            return _effective_sparse_union_cfg(cfg, blks)
-    return None
-
-
-def _merge_matched_hash_cfg(
-    cfg0: SparseUnionConfig, matched: Sequence[tuple[int, int, SparseUnionConfig]]
-) -> SparseUnionConfig:
-    if isinstance(cfg0, SparseUnionHashConfig):
-        ratios: list[int] = []
-        for _, _, rc in matched:
-            if (
-                not isinstance(rc, SparseUnionHashConfig)
-                or rc.bm != cfg0.bm
-                or rc.max_gq != cfg0.max_gq
-                or rc.max_ucap != cfg0.max_ucap
-            ):
-                return cfg0
-            ratios.append(rc.max_ratio)
-        max_r = max(ratios)
-        if max_r != cfg0.max_ratio:
-            return replace(cfg0, max_ratio=max_r)
-    return cfg0
-
-
 def _compress_sparse_union_band(
     pts: list[tuple[int, int, SparseUnionConfig]],
     *,
     max_band_blks: int | None,
-) -> list[tuple[int, int | None, SparseUnionConfig]]:
+    keep_trailing_none: bool,
+) -> list[_SparseUnionRun]:
+    """Compress ``(blks, tokens, cfg)`` points in one block-capacity band losslessly."""
     rem = sorted(pts, key=lambda p: (p[1], p[0]))
-    runs: list[tuple[int, int | None, SparseUnionConfig]] = []
+    runs: list[_SparseUnionRun] = []
     while rem:
         b0, t0, cfg0 = rem[0]
-        desired_b = _desired_sparse_union_ub_b(cfg0, b0, max_band_blks)
-        cand_bs = sorted({rb for rb, _, _ in rem if rb >= b0} | {desired_b})
+        cand_bs = sorted(
+            {rb for rb, _, _ in rem if rb >= b0}
+            | {_desired_sparse_union_ub_b(cfg0, b0, max_band_blks)}
+        )
         cand_ts: list[int | None] = [None, *sorted({rt for _, rt, _ in rem if rt >= t0})]
         best: (
             tuple[tuple[int, bool, int, int], int, int | None, SparseUnionConfig, set[int]] | None
@@ -166,7 +153,20 @@ def _compress_sparse_union_band(
                 if not matched_idx:
                     continue
                 matched = [rem[i] for i in matched_idx]
-                cand_cfg = _merge_matched_hash_cfg(cfg0, matched)
+                cand_cfg = cfg0
+                if isinstance(cfg0, SparseUnionHashConfig) and all(
+                    isinstance(rc, SparseUnionHashConfig)
+                    and (rc.bm, rc.max_gq, rc.max_ucap) == (cfg0.bm, cfg0.max_gq, cfg0.max_ucap)
+                    for _, _, rc in matched
+                ):
+                    cand_cfg = replace(
+                        cfg0,
+                        max_ratio=max(
+                            rc.max_ratio
+                            for _, _, rc in matched
+                            if isinstance(rc, SparseUnionHashConfig)
+                        ),
+                    )
                 if not all(
                     _effective_sparse_union_cfg(cand_cfg, rb) == rcfg for rb, _, rcfg in matched
                 ):
@@ -176,155 +176,75 @@ def _compress_sparse_union_band(
                     best = (score, ub_b, ub_t, cand_cfg, set(matched_idx))
         assert best is not None
         _, ub_b, ub_t, cand_cfg, covered = best
-        if ub_t is not None and ub_b > ub_t:
+        if (
+            ub_t is not None
+            and ub_b > ub_t
+            and {i for i, (rb, rt, _) in enumerate(rem) if rb <= ub_b and rt <= ub_b} == covered
+        ):
             # Extend token bound to match extended hash block cap (e.g. bt=1, K=2560) when safe.
-            ext_idx = {i for i, (rb, rt, _) in enumerate(rem) if rb <= ub_b and rt <= ub_b}
-            if ext_idx == covered:
-                ub_t = ub_b
+            ub_t = ub_b
         if ub_t is not None:
             ub_b = min(ub_b, ub_t)
         runs.append((ub_b, ub_t, cand_cfg))
         rem = [p for i, p in enumerate(rem) if i not in covered]
-    return runs
-
-
-def _compress_sparse_union_blocks(
-    by_shape: dict[tuple[bool, int, int, int, int, int], SparseUnionConfig],
-    blk_bt_pairs: list[tuple[int, int]],
-    *,
-    per_query: bool,
-    head_dim: int,
-    gqa: int,
-    seq_q: int,
-    keep_trailing_none: bool,
-) -> list[tuple[int, int | None, SparseUnionConfig]]:
-    pts = [
-        (blks, blks * bt, by_shape[(per_query, head_dim, gqa, seq_q, blks, bt)])
-        for blks, bt in blk_bt_pairs
-    ]
-    if per_query:
-        # Keep hash-eligible blocks (<= max_ucap // 2) in a disjoint leading band so a low-token
-        # bitonic point like (4096, bt=1 -> 4096 tok) never shadows (2048, bt=2 -> 4096 tok).
-        hash_cap_ub: int | None = max(
-            (cfg.max_ucap // 2 for _, _, cfg in pts if isinstance(cfg, SparseUnionHashConfig)),
-            default=2560,
-        )
-        band_low = [p for p in pts if p[0] <= hash_cap_ub]
-        band_high = [p for p in pts if p[0] > hash_cap_ub]
-    else:
-        hash_cap_ub = None
-        band_low = pts
-        band_high = []
-
-    runs: list[tuple[int, int | None, SparseUnionConfig]] = []
-    if band_low:
-        next_min = min(p[0] for p in band_high) if band_high else None
-        max_low_b = (
-            min(hash_cap_ub, next_min - 1)
-            if (hash_cap_ub is not None and next_min is not None)
-            else None
-        )
-        runs.extend(_compress_sparse_union_band(band_low, max_band_blks=max_low_b))
-    if band_high:
-        runs.extend(_compress_sparse_union_band(band_high, max_band_blks=None))
     if not keep_trailing_none:
         while runs and runs[-1][2] is None:
             runs.pop()
     return runs
 
 
-def _emit_sparse_union_sq_rules(
+def _emit_band_rules(
     *,
     per_query: bool,
     d_val: int | None,
-    min_gqa: int | None,
-    max_gqa: int,
+    gqa_tiers: list[int],
     sq_tiers: list[int],
     min_sq_base: int,
-    prof: dict[int, list[tuple[int, int | None, SparseUnionConfig]]],
-    nvidia_d256_bm128_min_gqa3: bool = True,
+    profs: dict[int, dict[int, list[_SparseUnionRun]]],
 ) -> list[SparseUnionRule]:
-    def _rule_min_gqa(cfg: SparseUnionConfig) -> int | None:
-        if (
-            nvidia_d256_bm128_min_gqa3
-            and min_gqa is None
-            and per_query
-            and d_val == 256
-            and isinstance(cfg, SparseUnionHashConfig)
-            and cfg.bm == 128
-            and cfg.max_gq == 32
-        ):
-            return 3
-        return min_gqa
+    """Collapse adjacent identical ``gqa`` and ``seq_q`` profiles into minimal rules."""
+    gqa_runs: list[tuple[int | None, int, dict[int, list[_SparseUnionRun]]]] = []
+    for gqa in gqa_tiers:
+        ub_gqa = _SPARSE_UNION_GQA_BOUNDS[gqa]
+        prof = profs[gqa]
+        if gqa_runs and gqa_runs[-1][2] == prof:
+            gqa_runs[-1] = (gqa_runs[-1][0], ub_gqa, prof)
+        else:
+            min_g = None if not gqa_runs else gqa_runs[-1][1] + 1
+            gqa_runs.append((min_g, ub_gqa, prof))
 
     rules: list[SparseUnionRule] = []
-    if len(sq_tiers) == 2 and prof[sq_tiers[0]] != prof[sq_tiers[1]]:
-        for max_b, max_t, cfg in prof[sq_tiers[1]]:
-            rules.append(
-                SparseUnionRule(
-                    per_query=per_query,
-                    d=d_val,
-                    min_gqa=_rule_min_gqa(cfg),
-                    max_gqa=max_gqa,
-                    min_seq_q=128,
-                    max_blocks=max_b,
-                    max_tokens=max_t,
-                    cfg=cfg,
-                )
+    for min_g, max_g, prof in gqa_runs:
+        eff_min = None if len(gqa_runs) == 1 else min_g
+        if len(sq_tiers) == 2 and prof[sq_tiers[0]] != prof[sq_tiers[1]]:
+            sq_slices = (
+                (128, None, prof[sq_tiers[1]]),
+                (min_sq_base, 127, prof[sq_tiers[0]]),
             )
-        for max_b, max_t, cfg in prof[sq_tiers[0]]:
-            rules.append(
-                SparseUnionRule(
-                    per_query=per_query,
-                    d=d_val,
-                    min_gqa=_rule_min_gqa(cfg),
-                    max_gqa=max_gqa,
-                    min_seq_q=min_sq_base,
-                    max_seq_q=127,
-                    max_blocks=max_b,
-                    max_tokens=max_t,
-                    cfg=cfg,
-                )
-            )
-    else:
-        for max_b, max_t, cfg in prof[sq_tiers[0]]:
-            rules.append(
-                SparseUnionRule(
-                    per_query=per_query,
-                    d=d_val,
-                    min_gqa=_rule_min_gqa(cfg),
-                    max_gqa=max_gqa,
-                    min_seq_q=min_sq_base,
-                    max_blocks=max_b,
-                    max_tokens=max_t,
-                    cfg=cfg,
-                )
-            )
-    return rules
-
-
-def _trim_sparse_union_d256_runs(
-    raw: list[tuple[int, int | None, SparseUnionConfig]],
-    base_sq: list[tuple[int, int | None, SparseUnionConfig]],
-    d256_pts: list[tuple[int, int, SparseUnionConfig]],
-) -> list[tuple[int, int | None, SparseUnionConfig]]:
-    trimmed = list(raw)
-    while trimmed:
-        cand = trimmed[:-1]
-        combined = cand + base_sq
-        if all(_eval_sparse_union_runs(combined, b, t) == cfg for b, t, cfg in d256_pts):
-            trimmed = cand
         else:
-            break
-    return trimmed
+            sq_slices = ((min_sq_base, None, prof[sq_tiers[0]]),)
+        for min_sq, max_sq, runs in sq_slices:
+            for max_b, max_t, cfg in runs:
+                rules.append(
+                    SparseUnionRule(
+                        per_query=per_query,
+                        d=d_val,
+                        min_gqa=eff_min,
+                        max_gqa=max_g,
+                        min_seq_q=min_sq,
+                        max_seq_q=max_sq,
+                        max_blocks=max_b,
+                        max_tokens=max_t,
+                        cfg=cfg,
+                    )
+                )
+    return rules
 
 
 def build_sparse_union_rules(
     report: StageReport[tuple[bool, int, int, int, int, int], SparseUnionConfig],
-    *,
-    nvidia_d256_bm128_min_gqa3: bool = True,
 ) -> tuple[SparseUnionRule, ...]:
-    """Compress ``(per_query, d, gqa, seq_q, blks, bt)`` winners into ``SparseUnionRule``s."""
+    """Compress ``(per_query, d, gqa, seq_q, blks, bt)`` winners into minimal rules."""
     by_shape = {r.shape: r.winner for r in report.results}
     out: list[SparseUnionRule] = []
     for pq in (True, False):
@@ -335,83 +255,89 @@ def build_sparse_union_rules(
         blk_bt_pairs = sorted({(s[4], s[5]) for s in pq_shapes})
         gqa_tiers = sorted({s[2] for s in pq_shapes})
         sq_tiers = sorted({s[3] for s in pq_shapes})
-        d128_profs = {
-            gqa: {
-                sq: _compress_sparse_union_blocks(
-                    by_shape,
-                    blk_bt_pairs,
-                    per_query=pq,
-                    head_dim=128,
-                    gqa=gqa,
-                    seq_q=sq,
-                    keep_trailing_none=False,
-                )
-                for sq in sq_tiers
-            }
-            for gqa in gqa_tiers
-        }
+        if pq:
+            # Partition hash-eligible blocks (<= max_ucap // 2) before bitonic-only blocks so
+            # low-token bitonic points never shadow higher-token hash points, and shared bitonic
+            # fallbacks collapse across all (gqa, seq_q) buckets into a single catch-all rule.
+            hash_cap_ub = max(
+                (
+                    cfg.max_ucap // 2
+                    for s in pq_shapes
+                    if isinstance((cfg := by_shape[s]), SparseUnionHashConfig)
+                ),
+                default=2560,
+            )
+            low_pairs = [p for p in blk_bt_pairs if p[0] <= hash_cap_ub]
+            high_pairs = [p for p in blk_bt_pairs if p[0] > hash_cap_ub]
+            max_low_b = min(hash_cap_ub, min(p[0] for p in high_pairs) - 1) if high_pairs else None
+            bands: tuple[tuple[list[tuple[int, int]], int | None], ...] = tuple(
+                b for b in ((low_pairs, max_low_b), (high_pairs, None)) if b[0]
+            )
+        else:
+            bands = ((blk_bt_pairs, None),)
 
-        for idx, gqa in enumerate(gqa_tiers):
-            d256_trimmed = {
-                sq: _trim_sparse_union_d256_runs(
-                    _compress_sparse_union_blocks(
-                        by_shape,
-                        blk_bt_pairs,
+        high_by_d: dict[int, dict[int, dict[int, list[_SparseUnionRun]]]] = {}
+        if len(bands) == 2:
+            high_pairs, _ = bands[1]
+            for d in (128, 256):
+                high_by_d[d] = {
+                    gqa: {
+                        sq: _compress_sparse_union_band(
+                            [
+                                (b, b * bt, by_shape[(pq, d, gqa, sq, b, bt)])
+                                for b, bt in high_pairs
+                            ],
+                            max_band_blks=None,
+                            keep_trailing_none=False,
+                        )
+                        for sq in sq_tiers
+                    }
+                    for gqa in gqa_tiers
+                }
+
+        for band_idx, (pairs, max_band_b) in enumerate(bands):
+            by_d: dict[int, dict[int, dict[int, list[_SparseUnionRun]]]] = {}
+            for d in (128, 256):
+                if band_idx == 1:
+                    by_d[d] = high_by_d[d]
+                    continue
+                has_later_band = d in high_by_d and any(
+                    runs for sq_map in high_by_d[d].values() for runs in sq_map.values()
+                )
+                by_d[d] = {
+                    gqa: {
+                        sq: _compress_sparse_union_band(
+                            [(b, b * bt, by_shape[(pq, d, gqa, sq, b, bt)]) for b, bt in pairs],
+                            max_band_blks=max_band_b,
+                            keep_trailing_none=has_later_band,
+                        )
+                        for sq in sq_tiers
+                    }
+                    for gqa in gqa_tiers
+                }
+            if by_d[128] == by_d[256]:
+                out.extend(
+                    _emit_band_rules(
                         per_query=pq,
-                        head_dim=256,
-                        gqa=gqa,
-                        seq_q=sq,
-                        keep_trailing_none=True,
-                    ),
-                    d128_profs[gqa][sq],
-                    [
-                        (blks, blks * bt, by_shape[(pq, 256, gqa, sq, blks, bt)])
-                        for blks, bt in blk_bt_pairs
-                    ],
+                        d_val=None,
+                        gqa_tiers=gqa_tiers,
+                        sq_tiers=sq_tiers,
+                        min_sq_base=min_sq_base,
+                        profs=by_d[128],
+                    )
                 )
-                for sq in sq_tiers
-            }
-            if not any(d256_trimmed.values()):
-                continue
-            min_g = None if idx == 0 else _SPARSE_UNION_GQA_BOUNDS[gqa_tiers[idx - 1]] + 1
-            max_g = _SPARSE_UNION_GQA_BOUNDS[gqa]
-            out.extend(
-                _emit_sparse_union_sq_rules(
-                    per_query=pq,
-                    d_val=256,
-                    min_gqa=min_g,
-                    max_gqa=max_g,
-                    sq_tiers=sq_tiers,
-                    min_sq_base=min_sq_base,
-                    prof=d256_trimmed,
-                    nvidia_d256_bm128_min_gqa3=nvidia_d256_bm128_min_gqa3,
-                )
-            )
-
-        base_runs: list[
-            tuple[int | None, int, dict[int, list[tuple[int, int | None, SparseUnionConfig]]]]
-        ] = []
-        for gqa in gqa_tiers:
-            ub_gqa = _SPARSE_UNION_GQA_BOUNDS[gqa]
-            prof = d128_profs[gqa]
-            if base_runs and base_runs[-1][2] == prof:
-                base_runs[-1] = (base_runs[-1][0], ub_gqa, prof)
             else:
-                min_g = None if not base_runs else base_runs[-1][1] + 1
-                base_runs.append((min_g, ub_gqa, prof))
-        for min_g, max_g, prof in base_runs:
-            eff_min = None if len(base_runs) == 1 else min_g
-            out.extend(
-                _emit_sparse_union_sq_rules(
-                    per_query=pq,
-                    d_val=None,
-                    min_gqa=eff_min,
-                    max_gqa=max_g,
-                    sq_tiers=sq_tiers,
-                    min_sq_base=min_sq_base,
-                    prof=prof,
-                )
-            )
+                for d in (128, 256):
+                    out.extend(
+                        _emit_band_rules(
+                            per_query=pq,
+                            d_val=d,
+                            gqa_tiers=gqa_tiers,
+                            sq_tiers=sq_tiers,
+                            min_sq_base=min_sq_base,
+                            profs=by_d[d],
+                        )
+                    )
     return tuple(out)
 
 
@@ -470,7 +396,11 @@ def build_sparse_union_space(
                 "max_gq": (16, 32),
                 "max_ucap": max_hash_ucap,
                 "max_ratio": Refine(
-                    lambda _t, s: tuple(r for r in (2, 3, 4, 5, 6, 8) if r * s[4] <= max_hash_ucap),
+                    lambda t, s: (
+                        (min(5, max_hash_ucap // s[4]),)
+                        if t.is_amd_hip
+                        else tuple(r for r in (2, 3, 4, 5, 6, 8) if r * s[4] <= max_hash_ucap)
+                    ),
                     coarse=lambda _t, _s, vals: vals[-1],
                 ),
             },
@@ -1148,9 +1078,7 @@ def register_sparse_union_stage[ArchT, BackendT: TrellisKVBackend](
                 bitonic_pad_label=bitonic_pad_label,
             ),
             prod_cfg=match_sparse_union_prod,
-            build_rules=lambda rep: build_sparse_union_rules(
-                rep, nvidia_d256_bm128_min_gqa3=(vendor_name == "NVIDIA")
-            ),
+            build_rules=build_sparse_union_rules,
             candidate_rule=lambda s, c: SparseUnionRule(per_query=s[0], cfg=c),
             prepare=_prepare,
             coarse_anchor_only=False,

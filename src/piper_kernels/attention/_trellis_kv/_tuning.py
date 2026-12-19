@@ -86,9 +86,7 @@ class SparseUnionRule:
     max_gqa: int | None = None
     min_seq_q: int | None = None
     max_seq_q: int | None = None
-    min_blocks: int | None = None
     max_blocks: int | None = None
-    min_tokens: int | None = None
     max_tokens: int | None = None
 
 
@@ -198,9 +196,9 @@ def match_sparse_union_config(
             continue
         if not in_bounds(seq_q, rule.min_seq_q, rule.max_seq_q):
             continue
-        if not in_bounds(max_blocks, rule.min_blocks, rule.max_blocks):
+        if rule.max_blocks is not None and max_blocks > rule.max_blocks:
             continue
-        if not in_bounds(tokens, rule.min_tokens, rule.max_tokens):
+        if rule.max_tokens is not None and tokens > rule.max_tokens:
             continue
         return rule.cfg
     return None
@@ -303,16 +301,10 @@ def validate_sparse_union_tuning(
             f"sparse_union.max_warps must be a power of 2 in 1..16, got {su.max_warps}"
         )
     for rule in su.rules:
-        if (
-            (rule.min_tokens is not None and rule.min_tokens < 1)
-            or (rule.max_tokens is not None and rule.max_tokens < 1)
-            or (
-                rule.min_tokens is not None
-                and rule.max_tokens is not None
-                and rule.min_tokens > rule.max_tokens
-            )
+        if (rule.max_blocks is not None and rule.max_blocks < 1) or (
+            rule.max_tokens is not None and rule.max_tokens < 1
         ):
-            raise ValueError(f"Invalid {vendor} SparseUnionRule token bounds: {rule}")
+            raise ValueError(f"Invalid {vendor} SparseUnionRule block/token bounds: {rule}")
         match rule.cfg:
             case None:
                 pass
