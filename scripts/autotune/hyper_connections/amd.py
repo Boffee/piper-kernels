@@ -149,6 +149,7 @@ M1 = _AMD.register_field_stage(
         c.up_num_stages,
     ),
     prepare=_prepare_amd_m1,
+    use_cuda_graph=True,
 )
 
 TC = _AMD.register_field_stage(
@@ -201,6 +202,7 @@ INT8_M1 = _AMD.register_field_stage(
         ),
     ),
     prepare=_prepare_amd_int8_m1,
+    use_cuda_graph=True,
 )
 
 INT8_TC = _AMD.register_field_stage(

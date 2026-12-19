@@ -107,6 +107,7 @@ TC = _AMD.register_field_stage(
         make_be=_AMD.field_backend(tgt, "tc"),
         seed_base=150,
     ),
+    use_cuda_graph=True,
 )
 
 SIMT = _AMD.register_field_stage(
@@ -136,6 +137,7 @@ SIMT = _AMD.register_field_stage(
         make_be=_AMD.field_backend(tgt, "simt"),
         seed_base=250,
     ),
+    use_cuda_graph=True,
 )
 
 TOPK = register_topk_stage(

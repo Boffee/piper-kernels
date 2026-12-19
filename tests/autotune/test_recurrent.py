@@ -126,3 +126,30 @@ def test_recurrent_autotune_stages_distinguish_all_candidates(
 
         for stage_defn in (mod.CONV1D, mod.GDN_RECURRENT, mod.GDN_CHUNK):
             assert_stage_distinguishes_all_candidates(stage_defn, target, captured, device=cpu)
+
+
+def test_gdn_recurrent_unaligned_variants_respect_equal_to_1_specialization() -> None:
+    """Only multi-step (max_seq_len=None) rules override seq_len to dynamic i32."""
+    cfg_fused = recurrent_harness.GdnRecurrentConfig(
+        block_v=32, num_warps=4, fuse_norm_split_v=True
+    )
+    m1_variants = recurrent_harness._gdn_recurrent_unaligned_variants(
+        (128, 128, True, 1, None), cfg_fused
+    )
+    assert all("seq_len" not in sig for sig, _ in m1_variants)
+    assert ({"state_idx_ptr": "*i32"}, {"has_state_indices": True}) in m1_variants
+    assert (
+        {"state_idx_ptr": "*i32"},
+        {"has_state_indices": True, "use_qk_l2norm": False},
+    ) in m1_variants
+    assert ({}, {"has_decay_lower_bound": True, "norm_before_gate": False}) in m1_variants
+
+    mt_variants = recurrent_harness._gdn_recurrent_unaligned_variants(
+        (128, 128, True, None, 1), cfg_fused
+    )
+    assert ({"seq_len": "i32", "state_idx_ptr": "*i32"}, {"has_state_indices": True}) in mt_variants
+    assert (
+        {"seq_len": "i32", "state_idx_ptr": "*i32"},
+        {"has_state_indices": True, "use_qk_l2norm": False},
+    ) in mt_variants
+    assert all("has_decay_lower_bound" not in const for _, const in mt_variants)

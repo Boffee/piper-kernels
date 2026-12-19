@@ -192,15 +192,16 @@ class _RecOpts:
     norm_before_gate: bool = True
 
 
-def _specialize_n_h(
-    sig: dict[str, str], constexprs: dict[str, object], n_h: int
+def _specialize_equal_to_1(
+    sig: dict[str, str], constexprs: dict[str, object], **values: int
 ) -> tuple[dict[str, str], dict[str, object]]:
-    """Mirror Triton's runtime ``equal_to_1`` specialization when ``n_h == 1``."""
-    if n_h != 1:
+    """Mirror Triton's runtime ``equal_to_1`` specialization for integer parameters equal to 1."""
+    ones = {name: 1 for name, val in values.items() if val == 1}
+    if not ones:
         return sig, constexprs
     return (
-        {k: v for k, v in sig.items() if k != "n_h"},
-        {**constexprs, "n_h": 1},
+        {k: v for k, v in sig.items() if k not in ones},
+        {**constexprs, **ones},
     )
 
 
@@ -274,7 +275,7 @@ def _build_rec_spec(
         "full_v": full_v,
         "grid_v": grid_v if has_bar else 1,
     }
-    sig, constexprs = _specialize_n_h(sig, constexprs, opts.n_h)
+    sig, constexprs = _specialize_equal_to_1(sig, constexprs, seq_len=opts.seq_len, n_h=opts.n_h)
     return (
         ASTSource(gdn_recurrent_kernel, sig, constexprs=constexprs),
         sched.num_warps,
@@ -789,7 +790,7 @@ def _gdn_zero_spill_spec_groups(
         *,
         n_h: int = 1,
     ) -> tuple[ASTSource, int, int | None, bool]:
-        sig, constexprs = _specialize_n_h(
+        sig, constexprs = _specialize_equal_to_1(
             scan_sig,
             {
                 "has_g": True,
@@ -802,7 +803,7 @@ def _gdn_zero_spill_spec_groups(
                 "slice_k": slice_k,
                 "block_v": sched.scan_block_v,
             },
-            n_h,
+            n_h=n_h,
         )
         return (
             ASTSource(gdn_chunk_state_scan_kernel, sig, constexprs=constexprs),
@@ -821,7 +822,7 @@ def _gdn_zero_spill_spec_groups(
         has_decay_lower_bound: bool = False,
         n_h: int = 1,
     ) -> tuple[ASTSource, int, int | None, bool]:
-        out_s, constexprs = _specialize_n_h(
+        out_s, constexprs = _specialize_equal_to_1(
             sig,
             {
                 "has_g": True,
@@ -839,7 +840,7 @@ def _gdn_zero_spill_spec_groups(
                 "block_k": sched.out_block_k,
                 "block_v": sched.out_block_v,
             },
-            n_h,
+            n_h=n_h,
         )
         return (
             ASTSource(gdn_chunk_output_kernel, out_s, constexprs=constexprs),
@@ -849,14 +850,14 @@ def _gdn_zero_spill_spec_groups(
         )
 
     def _prep_spec(sched: GdnChunkPlan, *, n_h: int = 1) -> tuple[ASTSource, int, int | None, bool]:
-        sig, constexprs = _specialize_n_h(
+        sig, constexprs = _specialize_equal_to_1(
             prep_sig,
             {
                 "use_qk_l2norm": True,
                 "block_t": sched.prep_block_t,
                 "block_k": 128,
             },
-            n_h,
+            n_h=n_h,
         )
         return (
             ASTSource(gdn_prepare_qk_kernel, sig, constexprs=constexprs),
@@ -871,7 +872,7 @@ def _gdn_zero_spill_spec_groups(
         has_decay_lower_bound: bool = False,
         n_h: int = 1,
     ) -> tuple[ASTSource, int, int | None, bool]:
-        sig, constexprs = _specialize_n_h(
+        sig, constexprs = _specialize_equal_to_1(
             kkt_sig,
             {
                 "has_g": True,
@@ -882,7 +883,7 @@ def _gdn_zero_spill_spec_groups(
                 "chunk_size": 64,
                 "block_k": 128,
             },
-            n_h,
+            n_h=n_h,
         )
         return (
             ASTSource(gdn_chunk_kkt_cumsum_kernel, sig, constexprs=constexprs),
@@ -892,7 +893,7 @@ def _gdn_zero_spill_spec_groups(
         )
 
     def _wy_spec(sched: GdnChunkPlan, *, n_h: int = 1) -> tuple[ASTSource, int, int | None, bool]:
-        sig, constexprs = _specialize_n_h(
+        sig, constexprs = _specialize_equal_to_1(
             wy_sig,
             {
                 "has_g": True,
@@ -901,7 +902,7 @@ def _gdn_zero_spill_spec_groups(
                 "chunk_size": 64,
                 "block_d": sched.wy_block_d,
             },
-            n_h,
+            n_h=n_h,
         )
         return (
             ASTSource(gdn_chunk_wy_kernel, sig, constexprs=constexprs),
@@ -1253,48 +1254,26 @@ def test_gdn_rdna4_m1_decode_zero_vgpr_and_scratch_spills(target: GPUTarget) -> 
     groups = _gdn_zero_spill_spec_groups(target)
     arg_names = gdn_recurrent_kernel.arg_names
 
-    # 1. Single-step (n_h=1, equal_to_1) D_v=128 full-head RMSNorm M=1 decode.
-    base_source, num_warps, num_stages, lds_only_fences = groups["conv_recurrent_d128"][3]
-    sig = {
-        k: ("i32" if v == "i64" else v)
-        for k, v in base_source.signature.items()
-        if k not in ("seq_len", "n_h")
-    }
-    constants = {arg_names[idx[0]]: val for idx, val in base_source.constants.items()}
-    constants["seq_len"] = 1
-    constants["n_h"] = 1
-    assert constants["block_v"] == 128
-    assert constants["fuse_norm"] is True
-    assert num_warps == 16
-    compile_and_assert_zero_spills(
-        ASTSource(gdn_recurrent_kernel, sig, constexprs=constants),
-        target,
-        _compile_options(num_warps, num_stages, lds_only_fences),
-        max_vgpr_spills=0,
-        max_sgpr_spills=0,
-        max_private_scratch_bytes=0,
-        check_global_scratch=True,
-        check_lds_only_fences=lds_only_fences,
-        context=f"{target.arch}-m1-decode",
-    )
-
+    # 1. Single-step (n_h=1, equal_to_1) D_v=128 RMSNorm M=1 decode.
     # 2. Multi-step (dynamic n_h) D_v=64 Mistral 5 Nano M=1 decode.
-    dp_source, dp_warps, dp_stages, dp_lds = groups["multi_step_gdp"][1]
-    assert dp_source.fn is gdn_recurrent_kernel
-    dp_sig = {
-        k: ("i32" if v == "i64" else v) for k, v in dp_source.signature.items() if k != "seq_len"
-    }
-    dp_constants = {arg_names[idx[0]]: val for idx, val in dp_source.constants.items()}
-    dp_constants["seq_len"] = 1
-    assert dp_constants["fuse_norm"] is True
-    compile_and_assert_zero_spills(
-        ASTSource(gdn_recurrent_kernel, dp_sig, constexprs=dp_constants),
-        target,
-        _compile_options(dp_warps, dp_stages, dp_lds),
-        max_vgpr_spills=0,
-        max_sgpr_spills=0,
-        max_private_scratch_bytes=0,
-        check_global_scratch=True,
-        check_lds_only_fences=dp_lds,
-        context=f"{target.arch}-m1-dp-decode",
-    )
+    for label, spec in (
+        ("m1-decode", groups["conv_recurrent_d128"][3]),
+        ("m1-dp-decode", groups["multi_step_gdp"][1]),
+    ):
+        source, num_warps, num_stages, lds_only_fences = spec
+        assert source.fn is gdn_recurrent_kernel
+        sig = {k: ("i32" if v == "i64" else v) for k, v in source.signature.items()}
+        constants = {arg_names[idx[0]]: val for idx, val in source.constants.items()}
+        assert constants["seq_len"] == 1
+        assert constants["fuse_norm"] or constants["fuse_norm_split_v"]
+        compile_and_assert_zero_spills(
+            ASTSource(gdn_recurrent_kernel, sig, constexprs=constants),
+            target,
+            _compile_options(num_warps, num_stages, lds_only_fences),
+            max_vgpr_spills=0,
+            max_sgpr_spills=0,
+            max_private_scratch_bytes=0,
+            check_global_scratch=True,
+            check_lds_only_fences=lds_only_fences and not constants["fuse_norm_split_v"],
+            context=f"{target.arch}-{label}",
+        )

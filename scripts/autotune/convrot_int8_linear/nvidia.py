@@ -339,6 +339,7 @@ GEMM = register_stage(
             max_rows=s[0], max_out_features=s[1], cfg=c
         ),
         prepare=_prepare_nv_gemm,
+        smooths_rules=True,
     )
 )
 

@@ -307,6 +307,7 @@ CONVOLUTION = register_stage(
             max_rows=s[0], max_outputs=s[1], cfg=c
         ),
         prepare=_prepare_nvidia_convolution,
+        smooths_rules=True,
     )
 )
 

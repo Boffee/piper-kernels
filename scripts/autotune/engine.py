@@ -70,6 +70,7 @@ from ._registry import (
     collapse_interior_ties,
     collapse_runs,
     compress_crossover_threshold,
+    compress_interval_rules,
     compress_rules,
     describe_stage_space,
     discover_plugins,
@@ -133,7 +134,14 @@ class ColdWeightRing:
         min_bytes: int = 64 * 1024 * 1024,
     ) -> None:
         l2_bytes = torch.cuda.get_device_properties(dev).L2_cache_size if dev.type == "cuda" else 0
-        self.ring_bytes = max(min_bytes, min(max_bytes, int(l2_bytes * 2.7)))
+        # AMD HIP reports only L2 (e.g. 8 MiB on RDNA4) and omits Infinity Cache (64 MiB MALL),
+        # so enforce the same 256 MiB eviction floor used by _readonly_l2_flush_buffer().
+        floor_bytes = (
+            min(max_bytes, max(min_bytes, 256 * 1024 * 1024))
+            if (dev.type == "cuda" and torch.version.hip is not None)
+            else min_bytes
+        )
+        self.ring_bytes = max(floor_bytes, min(max_bytes, int(l2_bytes * 2.7)))
         elem_bytes = torch.empty((), dtype=dtype).element_size()
         n_elems = self.ring_bytes // elem_bytes
         low, high = (-127, 128) if dtype.is_signed else (0, 256)
@@ -346,19 +354,22 @@ def all_launched_spills(
     *,
     require_kernels: Sequence[object] = (),
     allow_empty: bool = False,
+    include_amd_sgpr: bool | None = None,
 ) -> int:
     """Return max register/scratch spills across EVERY Triton/Gluon kernel launched by ``run_once``.
 
-    Forces ``warmup=True`` on ``JITFunction.run`` (zero GPU launches), automatically enables
-    AMDGPU SGPR spill inspection on HIP targets, and catches spills in secondary/helper kernels
-    without requiring callers to manually enumerate every kernel function object.
+    Forces ``warmup=True`` on ``JITFunction.run`` (zero GPU launches), defaults AMDGPU SGPR spill
+    inspection to ``target.is_amd_hip`` (override with ``include_amd_sgpr=False`` for kernels
+    whose CI contract allows zero-scratch SGPR-to-VGPR lane spills), and catches spills in
+    secondary/helper kernels without requiring callers to manually enumerate every kernel object.
     """
     extra: dict[str, Any] = {}
     if require_kernels:
         extra["require_kernels"] = require_kernels
     if allow_empty:
         extra["allow_empty"] = allow_empty
-    return triton_spills(None, run_once, include_amd_sgpr=target.is_amd_hip, **extra)
+    check_sgpr = target.is_amd_hip if include_amd_sgpr is None else include_amd_sgpr
+    return triton_spills(None, run_once, include_amd_sgpr=check_sgpr, **extra)
 
 
 def _is_stride_param(name: str) -> bool:
@@ -379,6 +390,7 @@ def unaligned_spills(
     keep_ptr_div16: bool = False,
     widen_i64: Callable[[str], bool] | Iterable[str] | None = _is_stride_param,
     variants: Sequence[tuple[Mapping[str, str], Mapping[str, object]]] = (({}, {}),),
+    include_amd_sgpr: bool | None = None,
 ) -> int:
     """Compile captured kernel ASTs with stripped alignment / i64 strides and report max spills.
 
@@ -387,7 +399,7 @@ def unaligned_spills(
     pointer alignment via ``keep_ptr_div16``), widens matching ``i32`` parameters to ``i64``, and
     compiles each ``(sig_overrides, constexpr_overrides)`` variant through ``triton.compile``.
     """
-    is_hip = target.is_amd_hip
+    check_sgpr = target.is_amd_hip if include_amd_sgpr is None else include_amd_sgpr
     should_widen: Callable[[str], bool]
     if widen_i64 is None:
         should_widen = _never_widen
@@ -435,7 +447,7 @@ def unaligned_spills(
             src = cap.kernel.ASTSource(cap.kernel, sig, constexprs, base_attrs)
             compiled = triton.compile(src, target=cap.target, options=cap.options)
             if compiled is not None:
-                worst = max(worst, compiled_spills(compiled, include_amd_sgpr=is_hip))
+                worst = max(worst, compiled_spills(compiled, include_amd_sgpr=check_sgpr))
     return worst
 
 
@@ -1164,6 +1176,7 @@ __all__ = [
     "collapse_runs",
     "compiled_spills",
     "compress_crossover_threshold",
+    "compress_interval_rules",
     "compress_rules",
     "compute_source_hash",
     "default_allclose",

@@ -69,7 +69,17 @@
       "source": "migrated-production-baseline",
       "arch": "gfx1201",
       "int8_prefill": {"source": "autotuned", "gpu": "AMD Radeon RX 9070 XT", "arch": "gfx1201", "torch": "2.15.0+rocm10.2.0", "triton": "3.9.0", "git": "a6f68c68"},
-      "int8_gemv": {"source": "autotuned", "gpu": "AMD Radeon RX 9070 XT", "arch": "gfx1201", "torch": "2.15.0+rocm10.2.0", "triton": "3.9.0", "git": "a6f68c68"},
+      "int8_gemv": {
+        "source": "autotuned",
+        "gpu": "AMD Radeon RX 9070 XT",
+        "arch": "gfx1201",
+        "torch": "2.15.0+rocm10.2.0",
+        "triton": "3.9.0",
+        "git": "b1bfccdb",
+        "src_hash": "dc8859221fe9",
+        "zero_spill": true,
+        "cuda_graph": true
+      },
       "trellis_gemv": {
         "source": "autotuned",
         "gpu": "AMD Radeon RX 9070 XT",

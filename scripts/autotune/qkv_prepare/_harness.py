@@ -263,6 +263,7 @@ def register_prepare_stage[ArchT](
             candidate_rule=lambda s, c: PrepareRule(max_head_dim=s[0], max_tokens=s[1], cfg=c),
             prepare=_prepare,
             coarse_anchor_only=False,
+            smooths_rules=True,
         )
     )
 
