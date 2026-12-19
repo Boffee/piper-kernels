@@ -252,6 +252,7 @@ def _validate_gdn_call(  # noqa: PLR0913 - mirrors gated_delta_net custom_op sch
     conv_activation: str | None,
     update_pending: bool = False,
     norm_before_gate: bool = True,
+    decay_lower_bound: float | None = None,
     check_target: bool | None = None,
     consume_prevalidated: bool = False,
 ) -> tuple[ValidatedGdnArgs, tuple[torch.Tensor | None, ...], bool]:
@@ -314,6 +315,7 @@ def _validate_gdn_call(  # noqa: PLR0913 - mirrors gated_delta_net custom_op sch
         conv_activation,
         update_pending,
         norm_before_gate,
+        decay_lower_bound,
     )
     fake_or_compiling = (
         is_fake_or_compiling(tensors) if check_target is None else (not check_target)
@@ -369,6 +371,7 @@ def _gated_delta_net_op(  # noqa: PLR0913, PLR0917 - PyTorch custom_op schema re
     conv_activation: str | None = "silu",
     update_pending: bool = False,
     norm_before_gate: bool = True,
+    decay_lower_bound: float | None = None,
 ) -> torch.Tensor:
     validated, _, _ = _validate_gdn_call(
         query,
@@ -402,18 +405,33 @@ def _gated_delta_net_op(  # noqa: PLR0913, PLR0917 - PyTorch custom_op schema re
         conv_activation=conv_activation,
         update_pending=update_pending,
         norm_before_gate=norm_before_gate,
+        decay_lower_bound=decay_lower_bound,
         consume_prevalidated=True,
     )
 
     batch, seq_len, _h_k, d_k = query.shape
     h_v = value.shape[2]
-    d_v = value.shape[3]
+    d_v = value.shape[-1]
     if query.device.type == "meta":
         return torch.empty((batch, seq_len, h_v, d_v), dtype=query.dtype, device=query.device)
 
     resolved_scale = (d_k**-0.5) if validated.scale is None else validated.scale
     gate_type: NormGateType = "silu" if norm_gate_type == "silu" else "sigmoid"
     conv_act: Literal["silu"] | None = "silu" if conv_activation == "silu" else None
+    out_norm = (
+        Norm.rms(
+            norm_weight,
+            eps=validated.norm_eps,
+            weight_offset=(
+                0.0 if validated.norm_weight_offset is None else validated.norm_weight_offset
+            ),
+            gate=norm_gate,
+            gate_type=gate_type,
+            norm_before_gate=norm_before_gate,
+        )
+        if validated.norm_eps is not None
+        else None
+    )
     return dispatch.launch_gated_delta_net(
         query,
         key,
@@ -422,17 +440,11 @@ def _gated_delta_net_op(  # noqa: PLR0913, PLR0917 - PyTorch custom_op schema re
         beta,
         a_log=a_log,
         dt_bias=dt_bias,
+        decay_lower_bound=validated.decay_lower_bound,
         scale=resolved_scale,
         use_qk_l2norm=use_qk_l2norm,
         l2norm_eps=validated.l2norm_eps,
-        norm_weight=norm_weight,
-        norm_eps=validated.norm_eps,
-        norm_weight_offset=(
-            0.0 if validated.norm_weight_offset is None else validated.norm_weight_offset
-        ),
-        norm_gate=norm_gate,
-        norm_gate_type=gate_type,
-        norm_before_gate=norm_before_gate,
+        norm=out_norm,
         state=state,
         state_indices=state_indices,
         pending_key=pending_key,
@@ -484,6 +496,7 @@ def _gated_delta_net_fake(  # noqa: PLR0913, PLR0917 - mirrors custom_op schema
     conv_activation: str | None = "silu",
     update_pending: bool = False,
     norm_before_gate: bool = True,
+    decay_lower_bound: float | None = None,
 ) -> torch.Tensor:
     _validate_gdn_call(
         query,
@@ -517,10 +530,11 @@ def _gated_delta_net_fake(  # noqa: PLR0913, PLR0917 - mirrors custom_op schema
         conv_activation=conv_activation,
         update_pending=update_pending,
         norm_before_gate=norm_before_gate,
+        decay_lower_bound=decay_lower_bound,
         check_target=False,
     )
     return torch.empty(
-        (query.shape[0], query.shape[1], value.shape[2], value.shape[3]),
+        (query.shape[0], query.shape[1], value.shape[2], value.shape[-1]),
         dtype=query.dtype,
         device=query.device,
     )
@@ -535,6 +549,7 @@ def gated_delta_net(  # noqa: PLR0913 - unified decode/prefill/MTP operator sign
     *,
     a_log: torch.Tensor | None = None,
     dt_bias: torch.Tensor | None = None,
+    decay_lower_bound: float | None = None,
     scale: float | None = None,
     use_qk_l2norm: bool = True,
     l2norm_eps: float | None = None,
@@ -555,27 +570,43 @@ def gated_delta_net(  # noqa: PLR0913 - unified decode/prefill/MTP operator sign
     conv_activation: Literal["silu"] | None = "silu",
     update_pending: bool = False,
 ) -> torch.Tensor:
-    """Apply Gated DeltaNet recurrence across decode, MTP verify, and chunked prefill.
+    """Apply Gated DeltaNet / Gated DeltaProduct recurrence across decode, MTP verify, and prefill.
+
+    Supports both single-update Gated DeltaNet (4-D ``key``/``value``, 3-D ``beta``) and
+    multi-update Gated DeltaProduct (5-D ``key``/``value`` with ``n_h >= 1`` sequential
+    Householder updates per token, 4-D ``beta``).
 
     Args:
         query: Query tensor ``[batch, seq_len, h_k, d_k]`` in ``float16``, ``bfloat16``,
             or ``float32`` (arbitrary strides supported; zero-copy packed-QKV views work).
-        key: Key tensor matching ``query`` shape, dtype, and device.
-        value: Value tensor ``[batch, seq_len, h_v, d_v]`` with ``h_v % h_k == 0``
-            (native GQA head sharing) matching ``query`` dtype and device.
+        key: Key tensor matching ``query`` dtype and device, with shape
+            ``[batch, seq_len, h_k, d_k]`` (``n_h = 1``) or
+            ``[batch, seq_len, h_k, n_h, d_k]`` (``n_h >= 1`` sequential updates per token;
+            arbitrary strides supported so step-major ``[B, T, n_h, H_k, D_k]`` passes
+            zero-copy via ``.transpose(2, 3)``).
+        value: Value tensor matching ``query`` dtype and device, with shape
+            ``[batch, seq_len, h_v, d_v]`` (when ``key`` is 4-D) or
+            ``[batch, seq_len, h_v, n_h, d_v]`` (when ``key`` is 5-D), where
+            ``h_v % h_k == 0`` (native GQA head sharing).
         g: Optional decay tensor ``[batch, seq_len, h_v]`` in ``query.dtype`` or
-            ``float32``. When ``a_log`` is ``None``, ``g`` is a precomputed non-positive
-            log-decay (caller precondition: ``g <= 0``; pass ``None`` for plain DeltaNet).
+            ``float32`` (one decay per token per head, applied before the ``n_h`` updates).
+            When ``a_log`` is ``None``, ``g`` is a precomputed non-positive log-decay
+            (caller precondition: ``g <= 0``; pass ``None`` for plain DeltaNet / DeltaProduct).
             When ``a_log`` is provided, ``g`` is the raw decay projection ``a`` transformed
             in FP32 via ``-exp(a_log) * softplus(a + dt_bias)``.
-        beta: Update gate tensor ``[batch, seq_len, h_v]`` in ``query.dtype`` or
-            ``float32``. When ``a_log`` is provided, ``beta`` is the raw update projection
-            ``b`` transformed in FP32 via ``sigmoid(b)``.
+        beta: Update gate tensor in ``query.dtype`` or ``float32`` with shape
+            ``[batch, seq_len, h_v]`` (when ``key`` is 4-D) or
+            ``[batch, seq_len, h_v, n_h]`` (when ``key`` is 5-D). When ``a_log`` is
+            provided, ``beta`` is the raw update projection ``b`` transformed in FP32 via
+            ``sigmoid(b)``.
         a_log: Optional 1-D per-head log-decay multiplier ``[h_v]`` in ``float16``,
             ``bfloat16``, or ``float32``. Enables fused ``softplus_decay_gates`` inside
             ``gated_delta_net`` (also applied to ``pending_g``/``pending_beta``).
         dt_bias: Optional 1-D per-head softplus bias ``[h_v]`` in ``float16``,
             ``bfloat16``, or ``float32`` (requires ``a_log``).
+        decay_lower_bound: Optional finite non-positive floor (``<= 0``) clamping the FP32
+            log-decay via ``max(g, decay_lower_bound)`` (requires ``g``; also applied to
+            ``pending_g``).
         scale: Optional query scaling factor; defaults to ``d_k ** -0.5``.
         use_qk_l2norm: Whether to apply FP32 L2 normalization to ``query`` and ``key``
             (and ``pending_key``) prior to recurrence. When ``False``, callers must pass
@@ -599,14 +630,17 @@ def gated_delta_net(  # noqa: PLR0913 - unified decode/prefill/MTP operator sign
             unchecked caller precondition to avoid inference-time content scans or host
             readbacks; duplicate out-of-range guard slots are allowed). When ``None``,
             row ``b`` maps to slot ``b``.
-        pending_key: Optional uncommitted draft keys ``[batch, pending_cap, h_k, d_k]``.
-        pending_value: Optional uncommitted draft values ``[batch, pending_cap, h_v, d_v]``.
+        pending_key: Optional uncommitted draft keys matching ``key`` rank/tail
+            (``[batch, pending_cap, h_k, d_k]`` or ``[batch, pending_cap, h_k, n_h, d_k]``).
+        pending_value: Optional uncommitted draft values matching ``value`` rank/tail
+            (``[batch, pending_cap, h_v, d_v]`` or ``[batch, pending_cap, h_v, n_h, d_v]``).
         pending_g: Optional uncommitted draft decay ``[batch, pending_cap, h_v]``
             (precomputed ``<= 0`` when ``a_log is None``, raw ``a`` when ``a_log`` is set;
             required iff ``g`` is not ``None`` when pending replay is provided).
-        pending_beta: Optional uncommitted draft update gates ``[batch, pending_cap, h_v]``
-            (precomputed when ``a_log is None``, raw ``b`` when ``a_log`` is set).
-        pending_len: Optional 1-D ``int32`` accepted prefix counts ``[batch]`` clamped to
+        pending_beta: Optional uncommitted draft update gates matching ``beta`` rank/tail
+            (``[batch, pending_cap, h_v]`` or ``[batch, pending_cap, h_v, n_h]``;
+            precomputed when ``a_log is None``, raw ``b`` when ``a_log`` is set).
+        pending_len: Optional 1-D ``int32`` accepted prefix token counts ``[batch]`` clamped to
             ``[0, pending_cap]``, replayed into ``state`` before evaluating ``query/key/value``.
         commit: When ``True`` (default), commit ``state`` (and ``conv_state``) through
             ``pending_*`` (if provided) and the current inputs. When ``False``, evaluate
@@ -614,7 +648,8 @@ def gated_delta_net(  # noqa: PLR0913 - unified decode/prefill/MTP operator sign
             (leaving state untouched when ``pending_*`` is ``None``).
         conv_weight: Optional causal depthwise 1-D convolution weights of shape
             ``[channels, kernel_size]`` or ``[channels, 1, kernel_size]`` where
-            ``channels = 2 * h_k * d_k + h_v * d_v`` ordered ``[Q, K, V]``. Enables
+            ``channels = (1 + n_h) * h_k * d_k + n_h * h_v * d_v`` ordered
+            ``[Q (h_k, d_k), K (h_k, n_h, d_k), V (h_v, n_h, d_v)]``. Enables
             fused ``causal_conv1d`` directly inside ``M=1`` (and race-free short-seq /
             speculative verify) recurrent execution, and seamless ring-mode ``causal_conv1d``
             + chunked prefill for longer sequences. Can be combined with ``pending_*``
@@ -697,6 +732,7 @@ def gated_delta_net(  # noqa: PLR0913 - unified decode/prefill/MTP operator sign
         conv_activation=conv_activation,
         update_pending=update_pending,
         norm_before_gate=norm_before_gate,
+        decay_lower_bound=decay_lower_bound,
     )
     op_args = (
         query,
@@ -730,6 +766,7 @@ def gated_delta_net(  # noqa: PLR0913 - unified decode/prefill/MTP operator sign
         conv_activation,
         update_pending,
         norm_before_gate,
+        validated.decay_lower_bound,
     )
     with _PREVALIDATED_GDN.bind(tensors, None if fake_or_compiling else validated):
         return torch.ops.piper_kernels.gated_delta_net.default(*op_args)
@@ -740,16 +777,21 @@ def softplus_decay_gates(
     b: torch.Tensor,
     a_log: torch.Tensor,
     dt_bias: torch.Tensor | None = None,
+    *,
+    decay_lower_bound: float | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute FP32 Gated DeltaNet / Mamba decay and update gates in a single fused launch.
 
-    Computes ``g = -exp(a_log) * softplus(a + dt_bias)`` (overflow-safe threshold ``20.0``)
-    and ``beta = sigmoid(b)`` in ``float32`` across arbitrary ``[..., num_heads]`` shapes
-    and strided slices (including zero-copy views of packed ``in_proj_ab`` projections).
-    Runs a single Triton kernel on supported GPUs (eager, CUDA Graph, and ``torch.compile``),
-    with GPU PyTorch fallback for autograd and non-Triton layouts.
+    Computes ``g = -exp(a_log) * softplus(a + dt_bias)`` (overflow-safe threshold ``20.0``,
+    optionally floored via ``max(g, decay_lower_bound)``) and ``beta = sigmoid(b)`` in
+    ``float32`` across arbitrary ``[..., num_heads]`` shapes and strided slices (including
+    zero-copy views of packed ``in_proj_ab`` projections). Runs a single Triton kernel on
+    supported GPUs (eager, CUDA Graph, and ``torch.compile``), with GPU PyTorch fallback
+    for autograd and non-Triton layouts.
     """
-    validate_softplus_decay_gates(a, b, a_log, dt_bias)
+    resolved_lower_bound = validate_softplus_decay_gates(
+        a, b, a_log, dt_bias, decay_lower_bound=decay_lower_bound
+    )
     all_tensors = tuple(t for t in (a, b, a_log, dt_bias) if t is not None)
     needs_grad = torch.is_grad_enabled() and any(t.requires_grad for t in all_tensors)
     is_compiling = torch.compiler.is_compiling()
@@ -784,9 +826,13 @@ def softplus_decay_gates(
             if dt_bias is not None:
                 dt_bias = torch.resolve_neg(torch.resolve_conj(dt_bias))
         if dispatch.can_launch_softplus_decay_gates(a, b):
-            return dispatch.launch_softplus_decay_gates(a, b, a_log, dt_bias)
+            return dispatch.launch_softplus_decay_gates(
+                a, b, a_log, dt_bias, decay_lower_bound=resolved_lower_bound
+            )
 
-    return softplus_decay_gates_reference(a, b, a_log, dt_bias)
+    return softplus_decay_gates_reference(
+        a, b, a_log, dt_bias, decay_lower_bound=resolved_lower_bound
+    )
 
 
 __all__ = [

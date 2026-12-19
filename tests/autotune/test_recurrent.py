@@ -87,9 +87,7 @@ def test_recurrent_autotune_stages_distinguish_all_candidates(
             _g: torch.Tensor | None,
             _beta: torch.Tensor,
             *,
-            norm_weight: torch.Tensor | None = None,
-            norm_eps: float | None = None,
-            norm_gate: torch.Tensor | None = None,
+            norm: object | None = None,
             state: torch.Tensor | None = None,
             pending_len: torch.Tensor | None = None,
             commit: bool = True,
@@ -109,9 +107,7 @@ def test_recurrent_autotune_stages_distinguish_all_candidates(
                 )
                 _out.append(("chunk", chunk_plan))
             else:
-                has_rms_norm = (
-                    norm_weight is not None or norm_eps is not None or norm_gate is not None
-                )
+                has_rms_norm = norm is not None
                 has_state = state is not None and state.shape[0] > 0
                 state_contiguous = (not has_state) or (
                     state is not None

@@ -2032,7 +2032,7 @@ def test_gdn_fused_conv_multi_step_read_only_overflow_and_edge_modes(device: str
         )
         torch.testing.assert_close(out_sl, ref_sl, atol=2e-2, rtol=2e-2)
 
-        # 6. Fused conv with use_qk_l2norm=False + RMSNorm caps block_v <= 32 cleanly.
+        # 6. Fused conv with use_qk_l2norm=False + RMSNorm stays fused cleanly.
         nw = torch.randn(d_v, device=device, dtype=torch.bfloat16) * 0.2 + 1.0
         out_nl2, launched_nl2 = _record_triton_launches(
             lambda: gated_delta_net(
@@ -3568,11 +3568,7 @@ def _assert_nvidia_split_v_verify_parity(
             scale=d_k**-0.5,
             use_qk_l2norm=True,
             l2norm_eps=1e-6,
-            norm_weight=norm_weight,
-            norm_eps=1e-6,
-            norm_weight_offset=0.0,
-            norm_gate=z_t,
-            norm_gate_type="silu",
+            norm=Norm.rms(norm_weight, eps=1e-6, weight_offset=0.0, gate=z_t, gate_type="silu"),
             state=st_nv,
             state_indices=None,
             pending_key=pk_nv,
@@ -4085,12 +4081,14 @@ def test_gated_delta_net_norm_before_gate_false_split_v_opcheck_compile_graph(
                     scale=d_k**-0.5,
                     use_qk_l2norm=True,
                     l2norm_eps=1e-6,
-                    norm_weight=nw,
-                    norm_eps=1e-5,
-                    norm_weight_offset=1.0,
-                    norm_gate=ng,
-                    norm_gate_type="silu",
-                    norm_before_gate=False,
+                    norm=Norm.rms(
+                        nw,
+                        eps=1e-5,
+                        weight_offset=1.0,
+                        gate=ng,
+                        gate_type="silu",
+                        norm_before_gate=False,
+                    ),
                     state=st_sv,
                     state_indices=None,
                     pending_key=None,
@@ -4263,3 +4261,1294 @@ def test_gated_delta_net_norm_before_gate_false_split_v_opcheck_compile_graph(
         )
         torch.testing.assert_close(cg_out, cg_ref, rtol=3e-2, atol=3e-2)
         torch.testing.assert_close(st_cg, st_cg_ref, rtol=3e-2, atol=3e-2)
+
+
+def _make_gdp_inputs(  # noqa: PLR0913 - test input fixture mirrors full GDP tensor geometry
+    batch: int,
+    seq_len: int,
+    h_k: int,
+    h_v: int,
+    n_h: int,
+    d_k: int,
+    d_v: int,
+    *,
+    device: str,
+    dtype: torch.dtype,
+    with_g: bool = True,
+    seed: int = 5101,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor]:
+    gen = torch.Generator(device="cpu").manual_seed(seed)
+    q = torch.randn((batch, seq_len, h_k, d_k), generator=gen, dtype=torch.float32).to(
+        device=device, dtype=dtype
+    )
+    k = torch.randn((batch, seq_len, h_k, n_h, d_k), generator=gen, dtype=torch.float32).to(
+        device=device, dtype=dtype
+    )
+    v = torch.randn((batch, seq_len, h_v, n_h, d_v), generator=gen, dtype=torch.float32).to(
+        device=device, dtype=dtype
+    )
+    g = (
+        (
+            -torch.nn.functional.softplus(torch.randn((batch, seq_len, h_v), generator=gen)) * 0.25
+        ).to(device=device, dtype=torch.float32)
+        if with_g
+        else None
+    )
+    beta = torch.sigmoid(torch.randn((batch, seq_len, h_v, n_h), generator=gen)).to(
+        device=device, dtype=torch.float32
+    )
+    return q, k, v, g, beta
+
+
+def test_gated_delta_product_validation_and_meta() -> None:
+    """Validate 5-D multi-step contracts, asymmetric conv channels, and meta tracing."""
+    b, t, h_k, h_v, n_h, d_k, d_v = 2, 4, 2, 4, 3, 16, 8
+    q = torch.empty((b, t, h_k, d_k), device="meta", dtype=torch.bfloat16)
+    k5 = torch.empty((b, t, h_k, n_h, d_k), device="meta", dtype=torch.bfloat16)
+    v5 = torch.empty((b, t, h_v, n_h, d_v), device="meta", dtype=torch.bfloat16)
+    g3 = torch.empty((b, t, h_v), device="meta", dtype=torch.float32)
+    beta4 = torch.empty((b, t, h_v, n_h), device="meta", dtype=torch.float32)
+    nw = torch.empty((h_v, d_v), device="meta", dtype=torch.bfloat16)
+    ng = torch.empty((b, t, h_v, d_v), device="meta", dtype=torch.bfloat16)
+    conv_ch = (1 + n_h) * h_k * d_k + n_h * h_v * d_v
+    cw = torch.empty((conv_ch, 4), device="meta", dtype=torch.bfloat16)
+    cs = torch.empty((b, 8, conv_ch), device="meta", dtype=torch.bfloat16)
+    cpos = torch.empty((b,), device="meta", dtype=torch.int32)
+    pk5 = torch.empty((b, 4, h_k, n_h, d_k), device="meta", dtype=torch.bfloat16)
+    pv5 = torch.empty((b, 4, h_v, n_h, d_v), device="meta", dtype=torch.bfloat16)
+    pg3 = torch.empty((b, 4, h_v), device="meta", dtype=torch.float32)
+    pb4 = torch.empty((b, 4, h_v, n_h), device="meta", dtype=torch.float32)
+    plen = torch.empty((b,), device="meta", dtype=torch.int32)
+
+    out_meta = gated_delta_net(
+        q,
+        k5,
+        v5,
+        g3,
+        beta4,
+        decay_lower_bound=-4.0,
+        norm=Norm.rms(nw, gate=ng, norm_before_gate=False),
+        pending_key=pk5,
+        pending_value=pv5,
+        pending_g=pg3,
+        pending_beta=pb4,
+        pending_len=plen,
+        commit=False,
+        update_pending=True,
+        conv_weight=cw,
+        conv_state=cs,
+        conv_state_pos=cpos,
+    )
+    assert out_meta.shape == (b, t, h_v, d_v)
+    assert out_meta.device.type == "meta"
+
+    # Mixed 4-D / 5-D rank mismatches and n_h mismatches must fail.
+    k4 = torch.empty((b, t, h_k, d_k), device="meta", dtype=torch.bfloat16)
+    v4 = torch.empty((b, t, h_v, d_v), device="meta", dtype=torch.bfloat16)
+    beta3 = torch.empty((b, t, h_v), device="meta", dtype=torch.float32)
+    with pytest.raises(ValueError, match="value must have shape"):
+        gated_delta_net(q, k5, v4, g3, beta4)
+    with pytest.raises(ValueError, match="beta must have shape"):
+        gated_delta_net(q, k5, v5, g3, beta3)
+    with pytest.raises(ValueError, match="value must have shape"):
+        gated_delta_net(q, k4, v5, g3, beta3)
+    with pytest.raises(ValueError, match="beta must have shape"):
+        gated_delta_net(q, k4, v4, g3, beta4)
+    with pytest.raises(ValueError, match="key n_h must be >= 1"):
+        gated_delta_net(
+            q,
+            torch.empty((b, t, h_k, 0, d_k), device="meta", dtype=torch.bfloat16),
+            torch.empty((b, t, h_v, 0, d_v), device="meta", dtype=torch.bfloat16),
+            g3,
+            torch.empty((b, t, h_v, 0), device="meta", dtype=torch.float32),
+        )
+    with pytest.raises(ValueError, match="value must have shape"):
+        gated_delta_net(
+            q,
+            k5,
+            torch.empty((b, t, h_v, 2, d_v), device="meta", dtype=torch.bfloat16),
+            g3,
+            beta4,
+        )
+    with pytest.raises(ValueError, match="pending_key"):
+        gated_delta_net(
+            q,
+            k5,
+            v5,
+            g3,
+            beta4,
+            pending_key=torch.empty((b, 4, h_k, d_k), device="meta", dtype=torch.bfloat16),
+            pending_value=pv5,
+            pending_g=pg3,
+            pending_beta=pb4,
+            pending_len=plen,
+        )
+    with pytest.raises(ValueError, match="pending_beta"):
+        gated_delta_net(
+            q,
+            k5,
+            v5,
+            g3,
+            beta4,
+            pending_key=pk5,
+            pending_value=pv5,
+            pending_g=pg3,
+            pending_beta=torch.empty((b, 4, h_v), device="meta", dtype=torch.float32),
+            pending_len=plen,
+        )
+    with pytest.raises(ValueError, match="weight channels"):
+        gated_delta_net(
+            q,
+            k5,
+            v5,
+            g3,
+            beta4,
+            conv_weight=torch.empty(
+                (2 * h_k * d_k + h_v * d_v, 4), device="meta", dtype=torch.bfloat16
+            ),
+        )
+
+
+def test_gated_delta_product_decay_lower_bound_validation_and_cpu_rejection() -> None:
+    """Validate decay_lower_bound bounds/types and CPU rejection before state mutation."""
+    b, t, h_k, h_v, n_h, d_k, d_v = 2, 4, 2, 4, 3, 16, 8
+    q = torch.empty((b, t, h_k, d_k), device="meta", dtype=torch.bfloat16)
+    k5 = torch.empty((b, t, h_k, n_h, d_k), device="meta", dtype=torch.bfloat16)
+    v5 = torch.empty((b, t, h_v, n_h, d_v), device="meta", dtype=torch.bfloat16)
+    g3 = torch.empty((b, t, h_v), device="meta", dtype=torch.float32)
+    beta4 = torch.empty((b, t, h_v, n_h), device="meta", dtype=torch.float32)
+
+    with pytest.raises(ValueError, match="decay_lower_bound requires g"):
+        gated_delta_net(q, k5, v5, None, beta4, decay_lower_bound=-4.0)
+    with pytest.raises(ValueError, match="decay_lower_bound must be <= 0"):
+        gated_delta_net(q, k5, v5, g3, beta4, decay_lower_bound=0.5)
+    with pytest.raises(ValueError, match="finite float"):
+        gated_delta_net(q, k5, v5, g3, beta4, decay_lower_bound=float("-inf"))
+    with pytest.raises(TypeError, match="decay_lower_bound"):
+        gated_delta_net(q, k5, v5, g3, beta4, decay_lower_bound=True)  # type: ignore[arg-type]
+
+    ma = torch.empty((b, t, h_v), device="meta", dtype=torch.bfloat16)
+    mb = torch.empty((b, t, h_v), device="meta", dtype=torch.bfloat16)
+    mal = torch.empty((h_v,), device="meta", dtype=torch.float32)
+    mg, mbeta = softplus_decay_gates(ma, mb, mal, decay_lower_bound=-5.0)
+    assert mg.shape == ma.shape
+    assert mbeta.shape == mb.shape
+    with pytest.raises(ValueError, match="decay_lower_bound must be <= 0"):
+        softplus_decay_gates(ma, mb, mal, decay_lower_bound=1.0)
+    with pytest.raises(ValueError, match="finite float"):
+        softplus_decay_gates(ma, mb, mal, decay_lower_bound=float("nan"))
+
+    # CPU rejection before mutating state.
+    st_cpu = torch.zeros((b, h_v, d_k, d_v), dtype=torch.float32)
+    with pytest.raises(ValueError, match="CUDA or ROCm GPU"):
+        gated_delta_net(
+            torch.randn(b, t, h_k, d_k, dtype=torch.bfloat16),
+            torch.randn(b, t, h_k, n_h, d_k, dtype=torch.bfloat16),
+            torch.randn(b, t, h_v, n_h, d_v, dtype=torch.bfloat16),
+            -torch.rand(b, t, h_v),
+            torch.rand(b, t, h_v, n_h),
+            state=st_cpu,
+            commit=True,
+        )
+    assert torch.equal(st_cpu, torch.zeros_like(st_cpu))
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+@pytest.mark.parametrize(
+    ("h_k", "h_v", "n_h", "d_k", "d_v", "with_g", "use_l2norm"),
+    [
+        pytest.param(4, 4, 3, 128, 64, True, True, id="mistral5-nh3-128x64"),
+        pytest.param(2, 6, 3, 64, 96, True, True, id="gqa3-nh3-64x96"),
+        pytest.param(2, 4, 2, 96, 80, True, True, id="nonpow2-nh2-96x80"),
+        pytest.param(2, 4, 5, 64, 64, True, True, id="prime-nh5-64x64"),
+        pytest.param(2, 4, 3, 64, 64, False, True, id="plain-dp-nog-nh3"),
+        pytest.param(2, 2, 3, 64, 64, True, False, id="no-l2norm-nh3"),
+        pytest.param(2, 2, 3, 160, 64, True, True, id="wide-dk160-nh3"),
+    ],
+)
+@pytest.mark.parametrize("seq_len", [1, 4, 16, 22, 65])
+def test_gated_delta_product_matches_reference(
+    device: str,
+    dtype: torch.dtype,
+    h_k: int,
+    h_v: int,
+    n_h: int,
+    d_k: int,
+    d_v: int,
+    with_g: bool,
+    use_l2norm: bool,
+    seq_len: int,
+) -> None:
+    """Verify multi-step Gated DeltaProduct parity across decode, boundary, and chunked WY."""
+    batch = 2
+    q, k, v, g, beta = _make_gdp_inputs(
+        batch,
+        seq_len,
+        h_k,
+        h_v,
+        n_h,
+        d_k,
+        d_v,
+        device=device,
+        dtype=dtype,
+        with_g=with_g,
+        seed=5200 + seq_len + n_h * 17 + d_k + d_v,
+    )
+    if not use_l2norm:
+        k = k * (d_k**-0.5)
+    st0 = torch.randn((batch, h_v, d_k, d_v), device=device, dtype=torch.float32) * 0.1
+    st_act = st0.clone()
+    st_ref = st0.clone()
+
+    with torch.inference_mode():
+        actual, launched = _record_triton_launches(
+            lambda: gated_delta_net(
+                q,
+                k,
+                v,
+                g,
+                beta,
+                use_qk_l2norm=use_l2norm,
+                state=st_act,
+                commit=True,
+            )
+        )
+        expected = gated_delta_net_reference(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            use_qk_l2norm=use_l2norm,
+            state=st_ref,
+            commit=True,
+        )
+
+    assert isinstance(actual, torch.Tensor)
+    if seq_len < 16 or d_k > 128:
+        assert launched == ["gdn_recurrent_kernel"], launched
+    else:
+        assert launched == [
+            "gdn_prepare_qk_kernel",
+            "gdn_chunk_kkt_cumsum_kernel",
+            "gdn_chunk_solve_tril_kernel",
+            "gdn_chunk_wy_kernel",
+            "gdn_chunk_state_scan_kernel",
+            "gdn_chunk_output_kernel",
+        ], launched
+
+    rtol, atol = _gdn_tol(dtype)
+    if seq_len >= 16 and dtype is torch.bfloat16:
+        rtol, atol = 5e-2, 6e-2
+    elif seq_len >= 16 and dtype is torch.float16:
+        rtol, atol = 2e-2, 2e-2
+    torch.testing.assert_close(actual, expected, rtol=rtol, atol=atol)
+    torch.testing.assert_close(st_act, st_ref, rtol=rtol, atol=atol)
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_gated_delta_product_nh1_5d_and_step_major_strided_views(device: str) -> None:
+    """5-D n_h=1 matches 4-D bit-for-bit, and transposed step-major views work zero-copy."""
+    batch, h_k, h_v, d_k, d_v = 2, 2, 4, 64, 64
+    for seq_len in (4, 22):
+        q, k4, v4, g, beta3 = _make_inputs(
+            batch,
+            seq_len,
+            h_k,
+            h_v,
+            d_k,
+            d_v,
+            device=device,
+            dtype=torch.bfloat16,
+            seed=5300 + seq_len,
+        )
+        st0 = torch.randn((batch, h_v, d_k, d_v), device=device, dtype=torch.float32) * 0.1
+        st_4d = st0.clone()
+        st_5d = st0.clone()
+        with torch.inference_mode():
+            out_4d = gated_delta_net(q, k4, v4, g, beta3, state=st_4d, commit=True)
+
+            def _run_5d(
+                q_: torch.Tensor = q,
+                k_: torch.Tensor = k4,
+                v_: torch.Tensor = v4,
+                g_: torch.Tensor = g,
+                b_: torch.Tensor = beta3,
+                st_: torch.Tensor = st_5d,
+            ) -> torch.Tensor:
+                return gated_delta_net(
+                    q_,
+                    k_.unsqueeze(3),
+                    v_.unsqueeze(3),
+                    g_,
+                    b_.unsqueeze(3),
+                    state=st_,
+                    commit=True,
+                )
+
+            out_5d, launched_5d = _record_triton_launches(_run_5d)
+        assert isinstance(out_5d, torch.Tensor)
+        if seq_len < 16:
+            assert launched_5d == ["gdn_recurrent_kernel"], launched_5d
+        assert torch.equal(out_4d, out_5d)
+        assert torch.equal(st_4d, st_5d)
+
+        # Step-major [B, T, n_h, H, D] passed zero-copy via .transpose(2, 3), both without and
+        # with asymmetric conv1d (exercises fused recurrent strided loads and chunked _pack_qkv).
+        n_h = 3
+        k_sm = torch.randn((batch, seq_len, n_h, h_k, d_k), device=device, dtype=torch.bfloat16)
+        v_sm = torch.randn((batch, seq_len, n_h, h_v, d_v), device=device, dtype=torch.bfloat16)
+        b_sm = torch.sigmoid(
+            torch.randn((batch, seq_len, n_h, h_v), device=device, dtype=torch.float32)
+        )
+        k_view = k_sm.transpose(2, 3)
+        v_view = v_sm.transpose(2, 3)
+        b_view = b_sm.transpose(2, 3)
+        assert not k_view.is_contiguous()
+        assert not v_view.is_contiguous()
+        assert not b_view.is_contiguous()
+        st_act = st0.clone()
+        st_ref = st0.clone()
+        with torch.inference_mode():
+            out_act = gated_delta_net(q, k_view, v_view, g, b_view, state=st_act, commit=True)
+            out_ref = gated_delta_net_reference(
+                q, k_view, v_view, g, b_view, state=st_ref, commit=True
+            )
+        torch.testing.assert_close(out_act, out_ref, rtol=5e-2, atol=6e-2)
+        torch.testing.assert_close(st_act, st_ref, rtol=5e-2, atol=6e-2)
+
+        conv_ch = (1 + n_h) * h_k * d_k + n_h * h_v * d_v
+        cw = torch.randn((conv_ch, 4), device=device, dtype=torch.bfloat16) * 0.2
+        cb = torch.randn((conv_ch,), device=device, dtype=torch.bfloat16) * 0.05
+        cs_act = torch.randn((batch, 8, conv_ch), device=device, dtype=torch.bfloat16) * 0.2
+        cs_ref = cs_act.clone()
+        cpos = torch.tensor([1, 5], device=device, dtype=torch.int32)
+        st_c_act = st0.clone()
+        st_c_ref = st0.clone()
+        with torch.inference_mode():
+            out_c_act = gated_delta_net(
+                q,
+                k_view,
+                v_view,
+                g,
+                b_view,
+                state=st_c_act,
+                conv_weight=cw,
+                conv_bias=cb,
+                conv_state=cs_act,
+                conv_state_pos=cpos,
+                commit=True,
+            )
+            out_c_ref = gated_delta_net_reference(
+                q,
+                k_view,
+                v_view,
+                g,
+                b_view,
+                state=st_c_ref,
+                conv_weight=cw,
+                conv_bias=cb,
+                conv_state=cs_ref,
+                conv_state_pos=cpos,
+                commit=True,
+            )
+        torch.testing.assert_close(out_c_act, out_c_ref, rtol=5e-2, atol=6e-2)
+        torch.testing.assert_close(st_c_act, st_c_ref, rtol=5e-2, atol=6e-2)
+        torch.testing.assert_close(cs_act, cs_ref, rtol=0.0, atol=0.0)
+
+
+def _assert_softplus_decay_lower_bound_parity(
+    a_raw: torch.Tensor,
+    b_raw: torch.Tensor,
+    a_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    *,
+    device: str,
+) -> None:
+    """Verify standalone softplus_decay_gates with decay_lower_bound (eager, compiled, grad)."""
+    lb = -1.5
+    g_sg, b_sg = softplus_decay_gates(a_raw, b_raw, a_log, dt_bias, decay_lower_bound=lb)
+    g_sg_ref, b_sg_ref = softplus_decay_gates_reference(
+        a_raw, b_raw, a_log, dt_bias, decay_lower_bound=lb
+    )
+    torch.testing.assert_close(g_sg, g_sg_ref, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(b_sg, b_sg_ref, rtol=1e-5, atol=1e-5)
+    assert float(g_sg.min().item()) >= lb - 1e-6
+
+    torch.compiler.reset()
+    sg_counter = CompileCounterWithBackend("inductor")
+    compiled_sg = torch.compile(
+        lambda a_, b_: softplus_decay_gates(a_, b_, a_log, dt_bias, decay_lower_bound=-1.5),
+        backend=sg_counter,
+        fullgraph=True,
+        dynamic=True,
+    )
+    batch, _, h_v = a_raw.shape
+    with torch.inference_mode():
+        for dyn_t in (3, 7):
+            a_dyn = torch.full((batch, dyn_t, h_v), 8.0, device=device, dtype=torch.bfloat16)
+            b_dyn = torch.randn((batch, dyn_t, h_v), device=device, dtype=torch.bfloat16)
+            g_c, b_c = compiled_sg(a_dyn, b_dyn)
+            g_r, b_r = softplus_decay_gates_reference(
+                a_dyn, b_dyn, a_log, dt_bias, decay_lower_bound=lb
+            )
+            torch.testing.assert_close(g_c, g_r, rtol=1e-5, atol=1e-5)
+            torch.testing.assert_close(b_c, b_r, rtol=1e-5, atol=1e-5)
+    assert sg_counter.frame_count == 1
+
+    a_ag = a_raw.detach().float().requires_grad_(True)
+    b_ag = b_raw.detach().float().requires_grad_(True)
+    g_ag, beta_ag = softplus_decay_gates(a_ag, b_ag, a_log, dt_bias, decay_lower_bound=lb)
+    (g_ag.sum() + beta_ag.sum()).backward()
+    assert a_ag.grad is not None
+    assert b_ag.grad is not None
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+@pytest.mark.parametrize("n_h", [1, 3])
+@pytest.mark.parametrize("seq_len", [1, 4, 22, 65])
+def test_gated_delta_net_decay_lower_bound_parity(device: str, n_h: int, seq_len: int) -> None:
+    """Verify decay_lower_bound clamps log-decay on fused, precomputed, and standalone gates."""
+    batch, h_k, h_v, d_k, d_v = 2, 2, 4, 128, 64
+    q, k, v, _, beta = _make_gdp_inputs(
+        batch,
+        seq_len,
+        h_k,
+        h_v,
+        n_h,
+        d_k,
+        d_v,
+        device=device,
+        dtype=torch.bfloat16,
+        seed=5400 + n_h + seq_len,
+    )
+    if n_h == 1:
+        k = k.squeeze(3)
+        v = v.squeeze(3)
+        beta = beta.squeeze(3)
+    # Use large positive raw `a` so unclamped log-decay drops well below lower_bound = -1.5.
+    a_raw = torch.full((batch, seq_len, h_v), 8.0, device=device, dtype=torch.bfloat16)
+    b_raw = torch.randn(beta.shape, device=device, dtype=torch.bfloat16)
+    a_log = torch.full((h_v,), 0.5, device=device, dtype=torch.float32)
+    dt_bias = torch.full((h_v,), 0.25, device=device, dtype=torch.float32)
+    lb = -1.5
+
+    st0 = torch.randn((batch, h_v, d_k, d_v), device=device, dtype=torch.float32) * 0.2
+    st_act = st0.clone()
+    st_ref = st0.clone()
+    st_unclamped = st0.clone()
+    with torch.inference_mode():
+        actual = gated_delta_net(
+            q,
+            k,
+            v,
+            a_raw,
+            b_raw,
+            a_log=a_log,
+            dt_bias=dt_bias,
+            decay_lower_bound=lb,
+            state=st_act,
+            commit=True,
+        )
+        expected = gated_delta_net_reference(
+            q,
+            k,
+            v,
+            a_raw,
+            b_raw,
+            a_log=a_log,
+            dt_bias=dt_bias,
+            decay_lower_bound=lb,
+            state=st_ref,
+            commit=True,
+        )
+        unclamped = gated_delta_net_reference(
+            q,
+            k,
+            v,
+            a_raw,
+            b_raw,
+            a_log=a_log,
+            dt_bias=dt_bias,
+            state=st_unclamped,
+            commit=True,
+        )
+        # Precomputed g path with decay_lower_bound.
+        g_pre = torch.full((batch, seq_len, h_v), -8.0, device=device, dtype=torch.float32)
+        st_pre_act = st0.clone()
+        st_pre_ref = st0.clone()
+        out_pre_act = gated_delta_net(
+            q, k, v, g_pre, beta, decay_lower_bound=lb, state=st_pre_act, commit=True
+        )
+        out_pre_ref = gated_delta_net_reference(
+            q, k, v, g_pre, beta, decay_lower_bound=lb, state=st_pre_ref, commit=True
+        )
+
+    torch.testing.assert_close(actual, expected, rtol=5e-2, atol=6e-2)
+    torch.testing.assert_close(st_act, st_ref, rtol=5e-2, atol=6e-2)
+    assert (actual - unclamped).abs().max().item() > 1e-2
+    assert (st_act - st_unclamped).abs().max().item() > 1e-2
+    torch.testing.assert_close(out_pre_act, out_pre_ref, rtol=5e-2, atol=6e-2)
+    torch.testing.assert_close(st_pre_act, st_pre_ref, rtol=5e-2, atol=6e-2)
+
+    # Standalone softplus_decay_gates with decay_lower_bound (eager + compiled + autograd).
+    if n_h == 1 and seq_len == 4:
+        _assert_softplus_decay_lower_bound_parity(a_raw, b_raw, a_log, dt_bias, device=device)
+
+
+@dataclass
+class _Mistral5GdpFixture:
+    batch: int
+    h_k: int
+    h_v: int
+    n_h: int
+    d_k: int
+    d_v: int
+    conv_ch: int
+    ring_size: int
+    state_indices: torch.Tensor
+    conv_w: torch.Tensor
+    conv_b: torch.Tensor
+    a_log: torch.Tensor
+    dt_bias: torch.Tensor
+    o_norm_w: torch.Tensor
+    st_act: torch.Tensor
+    st_ref: torch.Tensor
+    cs_act: torch.Tensor
+    cs_ref: torch.Tensor
+
+    def slice_step(
+        self, seq_len: int, seed_off: int
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, Norm]:
+        device = self.conv_w.device
+        q_dim = self.h_k * self.d_k
+        k_dim = self.h_k * self.n_h * self.d_k
+        g_loc = torch.Generator(device="cpu").manual_seed(5600 + seed_off)
+        qkv = (torch.randn((self.batch, seq_len, self.conv_ch), generator=g_loc) * 0.5).to(
+            device=device, dtype=torch.bfloat16
+        )
+        q = qkv[:, :, :q_dim].view(self.batch, seq_len, self.h_k, self.d_k)
+        k = qkv[:, :, q_dim : q_dim + k_dim].view(self.batch, seq_len, self.h_k, self.n_h, self.d_k)
+        v = qkv[:, :, q_dim + k_dim :].view(self.batch, seq_len, self.h_v, self.n_h, self.d_v)
+        a = torch.randn((self.batch, seq_len, self.h_v), device=device, dtype=torch.bfloat16) * 0.5
+        b = (
+            torch.randn(
+                (self.batch, seq_len, self.h_v, self.n_h), device=device, dtype=torch.bfloat16
+            )
+            * 0.5
+        )
+        z = (
+            torch.randn(
+                (self.batch, seq_len, self.h_v, self.d_v), device=device, dtype=torch.bfloat16
+            )
+            * 0.5
+        )
+        norm = Norm.rms(self.o_norm_w, eps=1e-5, gate=z, gate_type="silu", norm_before_gate=False)
+        return q, k, v, a, b, norm
+
+
+def _make_mistral5_gdp_fixture(
+    device: str, ring_size: int, kernel_size: int
+) -> _Mistral5GdpFixture:
+    batch, h_k, h_v, n_h, d_k, d_v = 3, 24, 24, 3, 128, 64
+    num_slots = 5
+    conv_ch = (1 + n_h) * h_k * d_k + n_h * h_v * d_v
+    gen = torch.Generator(device="cpu").manual_seed(5500 + ring_size * 10 + kernel_size)
+    st0 = torch.zeros((num_slots, h_v, d_k, d_v), device=device, dtype=torch.float32)
+    cs0 = torch.zeros((num_slots, ring_size, conv_ch), device=device, dtype=torch.bfloat16)
+    return _Mistral5GdpFixture(
+        batch=batch,
+        h_k=h_k,
+        h_v=h_v,
+        n_h=n_h,
+        d_k=d_k,
+        d_v=d_v,
+        conv_ch=conv_ch,
+        ring_size=ring_size,
+        state_indices=torch.tensor([3, -1, 1], device=device, dtype=torch.int32),
+        conv_w=(torch.randn((conv_ch, kernel_size), generator=gen) * 0.25).to(
+            device=device, dtype=torch.bfloat16
+        ),
+        conv_b=(torch.randn((conv_ch,), generator=gen) * 0.1).to(
+            device=device, dtype=torch.bfloat16
+        ),
+        a_log=(torch.randn((h_v,), generator=gen) * 0.2).to(device=device, dtype=torch.float32),
+        dt_bias=(torch.randn((h_v,), generator=gen) * 0.2).to(device=device, dtype=torch.float32),
+        o_norm_w=(torch.randn((h_v, d_v), generator=gen) * 0.2 + 1.0).to(
+            device=device, dtype=torch.bfloat16
+        ),
+        st_act=st0,
+        st_ref=st0.clone(),
+        cs_act=cs0,
+        cs_ref=cs0.clone(),
+    )
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+@pytest.mark.parametrize("ring_size", [8, 7])
+@pytest.mark.parametrize("kernel_size", [1, 4])
+def test_gated_delta_product_mistral5_fused_conv_prefill_decode_mtp_parity(
+    device: str,
+    ring_size: int,
+    kernel_size: int,
+) -> None:
+    """End-to-end Mistral 5 Nano GDP flow: prefill -> decode -> MTP verify + pending replay."""
+    fx = _make_mistral5_gdp_fixture(device, ring_size, kernel_size)
+    cpos = torch.zeros((fx.batch,), device=device, dtype=torch.int32)
+    common = {
+        "a_log": fx.a_log,
+        "dt_bias": fx.dt_bias,
+        "decay_lower_bound": -4.0,
+        "state_indices": fx.state_indices,
+        "conv_weight": fx.conv_w,
+        "conv_bias": fx.conv_b,
+    }
+
+    with torch.inference_mode():
+        # Stage 1: Chunked prefill (T = 22: splits a token across the 64-micro-step boundary).
+        q_pf, k_pf, v_pf, a_pf, b_pf, norm_pf = fx.slice_step(22, 1)
+        out_pf_act = gated_delta_net(
+            q_pf,
+            k_pf,
+            v_pf,
+            a_pf,
+            b_pf,
+            norm=norm_pf,
+            state=fx.st_act,
+            conv_state=fx.cs_act,
+            conv_state_pos=cpos,
+            commit=True,
+            **common,
+        )
+        out_pf_ref = gated_delta_net_reference(
+            q_pf,
+            k_pf,
+            v_pf,
+            a_pf,
+            b_pf,
+            norm=norm_pf,
+            state=fx.st_ref,
+            conv_state=fx.cs_ref,
+            conv_state_pos=cpos,
+            commit=True,
+            **common,
+        )
+        torch.testing.assert_close(out_pf_act, out_pf_ref, rtol=6e-2, atol=8e-2)
+        torch.testing.assert_close(fx.st_act, fx.st_ref, rtol=4e-2, atol=4e-2)
+        torch.testing.assert_close(fx.cs_act, fx.cs_ref, rtol=0.0, atol=0.0)
+        cpos = (cpos + 22) % ring_size
+
+        # Stage 2: Single-token fused decode (single kernel launch!).
+        q_d, k_d, v_d, a_d, b_d, norm_d = fx.slice_step(1, 2)
+        out_d_act, launched_d = _record_triton_launches(
+            lambda: gated_delta_net(
+                q_d,
+                k_d,
+                v_d,
+                a_d,
+                b_d,
+                norm=norm_d,
+                state=fx.st_act,
+                conv_state=fx.cs_act,
+                conv_state_pos=cpos,
+                commit=True,
+                **common,
+            )
+        )
+        assert isinstance(out_d_act, torch.Tensor)
+        assert launched_d == ["gdn_recurrent_kernel"], launched_d
+        out_d_ref = gated_delta_net_reference(
+            q_d,
+            k_d,
+            v_d,
+            a_d,
+            b_d,
+            norm=norm_d,
+            state=fx.st_ref,
+            conv_state=fx.cs_ref,
+            conv_state_pos=cpos,
+            commit=True,
+            **common,
+        )
+        torch.testing.assert_close(out_d_act, out_d_ref, rtol=4e-2, atol=5e-2)
+        torch.testing.assert_close(fx.st_act, fx.st_ref, rtol=4e-2, atol=4e-2)
+        torch.testing.assert_close(fx.cs_act, fx.cs_ref, rtol=0.0, atol=0.0)
+        cpos = (cpos + 1) % ring_size
+
+        # Stage 3: Two back-to-back 4-token MTP speculative verify rounds with update_pending=True.
+        t_v = 4
+        pk_act = torch.zeros(
+            (fx.batch, t_v, fx.h_k, fx.n_h, fx.d_k), device=device, dtype=torch.bfloat16
+        )
+        pv_act = torch.zeros(
+            (fx.batch, t_v, fx.h_v, fx.n_h, fx.d_v), device=device, dtype=torch.bfloat16
+        )
+        pg_act = torch.zeros((fx.batch, t_v, fx.h_v), device=device, dtype=torch.bfloat16)
+        pb_act = torch.zeros((fx.batch, t_v, fx.h_v, fx.n_h), device=device, dtype=torch.bfloat16)
+        pk_ref, pv_ref, pg_ref, pb_ref = (
+            pk_act.clone(),
+            pv_act.clone(),
+            pg_act.clone(),
+            pb_act.clone(),
+        )
+        for rnd, plen_vals in enumerate(([0, 0, 0], [3, 2, 4])):
+            plen = torch.tensor(plen_vals, device=device, dtype=torch.int32)
+            q_v, k_v, v_v, a_v, b_v, norm_v = fx.slice_step(t_v, 10 + rnd)
+            verify_kwargs = {
+                "norm": norm_v,
+                "pending_len": plen,
+                "commit": False,
+                "update_pending": True,
+                "conv_state_pos": cpos,
+                **common,
+            }
+
+            def _run_verify(
+                q_: torch.Tensor = q_v,
+                k_: torch.Tensor = k_v,
+                v_: torch.Tensor = v_v,
+                a_: torch.Tensor = a_v,
+                b_: torch.Tensor = b_v,
+                kw: dict[str, object] = verify_kwargs,
+            ) -> torch.Tensor:
+                return gated_delta_net(
+                    q_,
+                    k_,
+                    v_,
+                    a_,
+                    b_,
+                    state=fx.st_act,
+                    pending_key=pk_act,
+                    pending_value=pv_act,
+                    pending_g=pg_act,
+                    pending_beta=pb_act,
+                    conv_state=fx.cs_act,
+                    **kw,  # type: ignore[arg-type]
+                )
+
+            out_v_act, launched_v = _record_triton_launches(_run_verify)
+            assert isinstance(out_v_act, torch.Tensor)
+            # Fused conv1d + pending replay + multi-step GDP stays in one recurrent launch;
+            # targets skipping split-V norm on seq_len > 1 only append rms_norm_kernel.
+            assert launched_v in (
+                ["gdn_recurrent_kernel"],
+                ["gdn_recurrent_kernel", "rms_norm_kernel"],
+            ), launched_v
+            out_v_ref = gated_delta_net_reference(
+                q_v,
+                k_v,
+                v_v,
+                a_v,
+                b_v,
+                norm=norm_v,
+                state=fx.st_ref,
+                pending_key=pk_ref,
+                pending_value=pv_ref,
+                pending_g=pg_ref,
+                pending_beta=pb_ref,
+                pending_len=plen,
+                commit=False,
+                update_pending=True,
+                conv_state=fx.cs_ref,
+                conv_state_pos=cpos,
+                **common,
+            )
+            torch.testing.assert_close(out_v_act, out_v_ref, rtol=4e-2, atol=5e-2)
+            torch.testing.assert_close(fx.st_act, fx.st_ref, rtol=4e-2, atol=4e-2)
+            torch.testing.assert_close(pk_act, pk_ref, rtol=2e-2, atol=2e-2)
+            torch.testing.assert_close(pv_act, pv_ref, rtol=2e-2, atol=2e-2)
+            torch.testing.assert_close(pg_act, pg_ref, rtol=0.0, atol=0.0)
+            torch.testing.assert_close(pb_act, pb_ref, rtol=0.0, atol=0.0)
+            cpos = (cpos + torch.tensor([3, 2, 4], device=device, dtype=torch.int32)) % ring_size
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_gated_delta_product_opcheck_and_dynamic_compile(device: str) -> None:
+    """Verify opcheck and single-graph dynamic torch.compile for multi-step GDP."""
+    batch, h_k, h_v, n_h, d_k, d_v = 2, 4, 4, 3, 128, 64
+    conv_ch = (1 + n_h) * h_k * d_k + n_h * h_v * d_v
+    q, k, v, _, _ = _make_gdp_inputs(
+        batch, 4, h_k, h_v, n_h, d_k, d_v, device=device, dtype=torch.bfloat16, seed=5700
+    )
+    a = torch.randn((batch, 4, h_v), device=device, dtype=torch.bfloat16) * 0.5
+    b = torch.randn((batch, 4, h_v, n_h), device=device, dtype=torch.bfloat16) * 0.5
+    a_log = torch.randn((h_v,), device=device, dtype=torch.float32) * 0.2
+    dt_bias = torch.randn((h_v,), device=device, dtype=torch.float32) * 0.2
+    nw = torch.randn((h_v, d_v), device=device, dtype=torch.bfloat16) * 0.2 + 1.0
+    ng = torch.randn((batch, 4, h_v, d_v), device=device, dtype=torch.bfloat16) * 0.5
+    cw = torch.randn((conv_ch, 4), device=device, dtype=torch.bfloat16) * 0.2
+    cs0 = torch.randn((batch, 8, conv_ch), device=device, dtype=torch.bfloat16) * 0.2
+    cpos = torch.tensor([2, 5], device=device, dtype=torch.int32)
+    st0 = torch.randn((batch, h_v, d_k, d_v), device=device, dtype=torch.float32) * 0.1
+    pk0 = torch.randn((batch, 4, h_k, n_h, d_k), device=device, dtype=torch.bfloat16) * 0.2
+    pv0 = torch.randn((batch, 4, h_v, n_h, d_v), device=device, dtype=torch.bfloat16) * 0.2
+    pg0 = torch.randn((batch, 4, h_v), device=device, dtype=torch.bfloat16) * 0.2
+    pb0 = torch.randn((batch, 4, h_v, n_h), device=device, dtype=torch.bfloat16) * 0.2
+    plen = torch.tensor([2, 3], device=device, dtype=torch.int32)
+
+    with torch.inference_mode():
+        # 1. torch.library.opcheck on 5-D GDP with pending + conv + norm_before_gate=False + lb.
+        torch.library.opcheck(
+            torch.ops.piper_kernels.gated_delta_net.default,
+            (
+                q,
+                k,
+                v,
+                a,
+                b,
+                None,
+                True,
+                1e-6,
+                st0.clone(),
+                None,
+                pk0.clone(),
+                pv0.clone(),
+                pg0.clone(),
+                pb0.clone(),
+                plen,
+                False,
+                a_log,
+                dt_bias,
+                nw,
+                1e-5,
+                0.0,
+                ng,
+                "silu",
+                cw,
+                None,
+                cs0.clone(),
+                cpos,
+                1,
+                "silu",
+                True,
+                False,
+                -4.0,
+            ),
+            test_utils=("test_schema", "test_faketensor"),
+        )
+
+        # 2. torch.compile(fullgraph=True, dynamic=True) spanning recurrent & chunked WY (1 frame).
+        torch.compiler.reset()
+        counter = CompileCounterWithBackend("inductor")
+        compiled = torch.compile(
+            lambda q_, k_, v_, a_, b_, ng_, st_: gated_delta_net(
+                q_,
+                k_,
+                v_,
+                a_,
+                b_,
+                a_log=a_log,
+                dt_bias=dt_bias,
+                decay_lower_bound=-4.0,
+                norm=Norm.rms(nw, eps=1e-5, gate=ng_, gate_type="silu", norm_before_gate=False),
+                state=st_,
+                commit=True,
+            ),
+            backend=counter,
+            fullgraph=True,
+            dynamic=True,
+        )
+        for dyn_b, dyn_t in ((5, 7), (3, 22), (2, 65)):
+            qd, kd, vd, _, _ = _make_gdp_inputs(
+                dyn_b,
+                dyn_t,
+                h_k,
+                h_v,
+                n_h,
+                d_k,
+                d_v,
+                device=device,
+                dtype=torch.bfloat16,
+                seed=5710 + dyn_t,
+            )
+            ad = torch.randn((dyn_b, dyn_t, h_v), device=device, dtype=torch.bfloat16) * 0.5
+            bd = torch.randn((dyn_b, dyn_t, h_v, n_h), device=device, dtype=torch.bfloat16) * 0.5
+            ngd = torch.randn((dyn_b, dyn_t, h_v, d_v), device=device, dtype=torch.bfloat16) * 0.5
+            st_c = torch.zeros((dyn_b, h_v, d_k, d_v), device=device, dtype=torch.float32)
+            st_r = st_c.clone()
+            out_c = compiled(qd, kd, vd, ad, bd, ngd, st_c)
+            out_r = gated_delta_net_reference(
+                qd,
+                kd,
+                vd,
+                ad,
+                bd,
+                a_log=a_log,
+                dt_bias=dt_bias,
+                decay_lower_bound=-4.0,
+                norm=Norm.rms(nw, eps=1e-5, gate=ngd, gate_type="silu", norm_before_gate=False),
+                state=st_r,
+                commit=True,
+            )
+            torch.testing.assert_close(out_c, out_r, rtol=6e-2, atol=8e-2)
+            torch.testing.assert_close(st_c, st_r, rtol=4e-2, atol=4e-2)
+        assert counter.frame_count == 1
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_gated_delta_product_cudagraph(device: str) -> None:
+    """Verify single-graph CUDA Graph capture & replay for 4-token MTP GDP verify."""
+    batch, h_k, h_v, n_h, d_k, d_v = 2, 4, 4, 3, 128, 64
+    conv_ch = (1 + n_h) * h_k * d_k + n_h * h_v * d_v
+    q, k, v, _, _ = _make_gdp_inputs(
+        batch, 4, h_k, h_v, n_h, d_k, d_v, device=device, dtype=torch.bfloat16, seed=5750
+    )
+    a = torch.randn((batch, 4, h_v), device=device, dtype=torch.bfloat16) * 0.5
+    b = torch.randn((batch, 4, h_v, n_h), device=device, dtype=torch.bfloat16) * 0.5
+    a_log = torch.randn((h_v,), device=device, dtype=torch.float32) * 0.2
+    dt_bias = torch.randn((h_v,), device=device, dtype=torch.float32) * 0.2
+    nw = torch.randn((h_v, d_v), device=device, dtype=torch.bfloat16) * 0.2 + 1.0
+    ng = torch.randn((batch, 4, h_v, d_v), device=device, dtype=torch.bfloat16) * 0.5
+    cw = torch.randn((conv_ch, 4), device=device, dtype=torch.bfloat16) * 0.2
+    cs0 = torch.randn((batch, 8, conv_ch), device=device, dtype=torch.bfloat16) * 0.2
+    cpos = torch.tensor([2, 5], device=device, dtype=torch.int32)
+    st0 = torch.randn((batch, h_v, d_k, d_v), device=device, dtype=torch.float32) * 0.1
+    pk0 = torch.randn((batch, 4, h_k, n_h, d_k), device=device, dtype=torch.bfloat16) * 0.2
+    pv0 = torch.randn((batch, 4, h_v, n_h, d_v), device=device, dtype=torch.bfloat16) * 0.2
+    pg0 = torch.randn((batch, 4, h_v), device=device, dtype=torch.bfloat16) * 0.2
+    pb0 = torch.randn((batch, 4, h_v, n_h), device=device, dtype=torch.bfloat16) * 0.2
+    plen = torch.tensor([2, 3], device=device, dtype=torch.int32)
+    norm_cg = Norm.rms(nw, eps=1e-5, gate=ng, gate_type="silu", norm_before_gate=False)
+    common = {
+        "a_log": a_log,
+        "dt_bias": dt_bias,
+        "decay_lower_bound": -4.0,
+        "norm": norm_cg,
+        "pending_len": plen,
+        "commit": False,
+        "update_pending": True,
+        "conv_weight": cw,
+        "conv_state_pos": cpos,
+    }
+
+    with torch.inference_mode():
+        st_cg = st0.clone()
+        cs_cg = cs0.clone()
+        pk_cg, pv_cg, pg_cg, pb_cg = pk0.clone(), pv0.clone(), pg0.clone(), pb0.clone()
+        _ = gated_delta_net(
+            q,
+            k,
+            v,
+            a,
+            b,
+            state=st_cg.clone(),
+            pending_key=pk_cg.clone(),
+            pending_value=pv_cg.clone(),
+            pending_g=pg_cg.clone(),
+            pending_beta=pb_cg.clone(),
+            conv_state=cs_cg.clone(),
+            **common,
+        )
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            cg_out = gated_delta_net(
+                q,
+                k,
+                v,
+                a,
+                b,
+                state=st_cg,
+                pending_key=pk_cg,
+                pending_value=pv_cg,
+                pending_g=pg_cg,
+                pending_beta=pb_cg,
+                conv_state=cs_cg,
+                **common,
+            )
+        st_cg.copy_(st0)
+        cs_cg.copy_(cs0)
+        pk_cg.copy_(pk0)
+        pv_cg.copy_(pv0)
+        pg_cg.copy_(pg0)
+        pb_cg.copy_(pb0)
+        graph.replay()
+        torch.cuda.synchronize()
+
+        st_ref, cs_ref = st0.clone(), cs0.clone()
+        pk_ref, pv_ref, pg_ref, pb_ref = pk0.clone(), pv0.clone(), pg0.clone(), pb0.clone()
+        cg_ref = gated_delta_net_reference(
+            q,
+            k,
+            v,
+            a,
+            b,
+            state=st_ref,
+            pending_key=pk_ref,
+            pending_value=pv_ref,
+            pending_g=pg_ref,
+            pending_beta=pb_ref,
+            conv_state=cs_ref,
+            **common,
+        )
+        torch.testing.assert_close(cg_out, cg_ref, rtol=4e-2, atol=5e-2)
+        torch.testing.assert_close(st_cg, st_ref, rtol=4e-2, atol=4e-2)
+        torch.testing.assert_close(cs_cg, cs_ref, rtol=0.0, atol=0.0)
+        torch.testing.assert_close(pk_cg, pk_ref, rtol=2e-2, atol=2e-2)
+        torch.testing.assert_close(pv_cg, pv_ref, rtol=2e-2, atol=2e-2)
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_gated_delta_product_unfused_conv_fallback_and_zerocopy_pack(device: str) -> None:
+    """Verify unfused asymmetric conv fallback (dilation=2, tight ring, activation=None)."""
+    batch, seq_len, h_k, h_v, n_h, d_k, d_v = 2, 4, 2, 4, 3, 64, 64
+    q_dim = h_k * d_k
+    k_dim = h_k * n_h * d_k
+    v_dim = h_v * n_h * d_v
+    conv_ch = q_dim + k_dim + v_dim
+    qkv = torch.randn((batch, seq_len, conv_ch), device=device, dtype=torch.bfloat16) * 0.5
+    q = qkv[:, :, :q_dim].view(batch, seq_len, h_k, d_k)
+    k = qkv[:, :, q_dim : q_dim + k_dim].view(batch, seq_len, h_k, n_h, d_k)
+    v = qkv[:, :, q_dim + k_dim :].view(batch, seq_len, h_v, n_h, d_v)
+
+    g = (
+        -torch.nn.functional.softplus(
+            torch.randn((batch, seq_len, h_v), device=device, dtype=torch.float32)
+        )
+        * 0.25
+    )
+    beta = torch.sigmoid(
+        torch.randn((batch, seq_len, h_v, n_h), device=device, dtype=torch.float32)
+    )
+    cw = torch.randn((conv_ch, 4), device=device, dtype=torch.bfloat16) * 0.2
+    # dilation=2 and activation=None exercises the standalone causal_conv1d -> recurrent path.
+    ring_size = 7  # (4 - 1) * 2 + 1
+    cs_act = torch.randn((batch, ring_size, conv_ch), device=device, dtype=torch.bfloat16) * 0.2
+    cs_ref = cs_act.clone()
+    cpos = torch.tensor([1, 4], device=device, dtype=torch.int32)
+    st_act = torch.zeros((batch, h_v, d_k, d_v), device=device, dtype=torch.float32)
+    st_ref = st_act.clone()
+
+    launched: list[str] = []
+    conv_input_ptrs: list[int] = []
+    jit_cls = triton.runtime.JITFunction
+    orig_getitem = jit_cls.__getitem__
+
+    def _wrapped_getitem(self: object, grid: object) -> object:
+        runner = orig_getitem(self, grid)  # type: ignore[arg-type]
+
+        def _launch(*args: object, **kwargs: object) -> object:
+            name = getattr(self, "__name__", str(self))
+            launched.append(name)
+            if name == "causal_conv1d_step_kernel" and args and isinstance(args[0], torch.Tensor):
+                conv_input_ptrs.append(args[0].data_ptr())
+            return runner(*args, **kwargs)
+
+        return _launch
+
+    with torch.inference_mode():
+        jit_cls.__getitem__ = _wrapped_getitem  # type: ignore[method-assign]
+        try:
+            out_act = gated_delta_net(
+                q,
+                k,
+                v,
+                g,
+                beta,
+                state=st_act,
+                commit=True,
+                conv_weight=cw,
+                conv_state=cs_act,
+                conv_state_pos=cpos,
+                conv_dilation=2,
+                conv_activation=None,
+            )
+        finally:
+            jit_cls.__getitem__ = orig_getitem  # type: ignore[method-assign]
+        out_ref = gated_delta_net_reference(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            state=st_ref,
+            commit=True,
+            conv_weight=cw,
+            conv_state=cs_ref,
+            conv_state_pos=cpos,
+            conv_dilation=2,
+            conv_activation=None,
+        )
+    assert launched == ["causal_conv1d_step_kernel", "gdn_recurrent_kernel"], launched
+    assert conv_input_ptrs == [qkv.data_ptr()]
+    torch.testing.assert_close(out_act, out_ref, rtol=4e-2, atol=4e-2)
+    torch.testing.assert_close(st_act, st_ref, rtol=4e-2, atol=4e-2)
+    torch.testing.assert_close(cs_act, cs_ref, rtol=0.0, atol=0.0)
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_gated_delta_product_edge_paths_parity(device: str) -> None:
+    """Cover pending decay clamping, 5-D chunked prefill + pending, and d_v=128 split-V norm."""
+    batch, h_k, h_v, n_h, d_k = 2, 2, 4, 3, 128
+
+    with torch.inference_mode():
+        # 1. decay_lower_bound actively binding inside pending replay (both n_h=1 and n_h=3).
+        d_v = 64
+        lb = -0.3
+        for cur_nh in (1, n_h):
+            q, k, v, _, beta = _make_gdp_inputs(
+                batch,
+                4,
+                h_k,
+                h_v,
+                cur_nh,
+                d_k,
+                d_v,
+                device=device,
+                dtype=torch.bfloat16,
+                seed=5810 + cur_nh,
+            )
+            _, pk, pv, _, pb = _make_gdp_inputs(
+                batch,
+                3,
+                h_k,
+                h_v,
+                cur_nh,
+                d_k,
+                d_v,
+                device=device,
+                dtype=torch.bfloat16,
+                seed=5820 + cur_nh,
+            )
+            if cur_nh == 1:
+                k, v, beta = k.squeeze(3), v.squeeze(3), beta.squeeze(3)
+                pk, pv, pb = pk.squeeze(3), pv.squeeze(3), pb.squeeze(3)
+            g_mild = torch.full((batch, 4, h_v), -0.1, device=device, dtype=torch.float32)
+            # Pending decay well below lb so clamping inside pending replay strictly changes state.
+            pg_deep = torch.full((batch, 3, h_v), -10.0, device=device, dtype=torch.float32)
+            plen = torch.tensor([3, 2], device=device, dtype=torch.int32)
+            st0 = torch.randn((batch, h_v, d_k, d_v), device=device, dtype=torch.float32) * 0.3
+            st_act, st_ref, st_unclamped = st0.clone(), st0.clone(), st0.clone()
+            out_act = gated_delta_net(
+                q,
+                k,
+                v,
+                g_mild,
+                beta,
+                decay_lower_bound=lb,
+                state=st_act,
+                pending_key=pk,
+                pending_value=pv,
+                pending_g=pg_deep,
+                pending_beta=pb,
+                pending_len=plen,
+                commit=False,
+            )
+            out_ref = gated_delta_net_reference(
+                q,
+                k,
+                v,
+                g_mild,
+                beta,
+                decay_lower_bound=lb,
+                state=st_ref,
+                pending_key=pk,
+                pending_value=pv,
+                pending_g=pg_deep,
+                pending_beta=pb,
+                pending_len=plen,
+                commit=False,
+            )
+            out_unclamped = gated_delta_net_reference(
+                q,
+                k,
+                v,
+                g_mild,
+                beta,
+                state=st_unclamped,
+                pending_key=pk,
+                pending_value=pv,
+                pending_g=pg_deep,
+                pending_beta=pb,
+                pending_len=plen,
+                commit=False,
+            )
+            torch.testing.assert_close(out_act, out_ref, rtol=4e-2, atol=5e-2)
+            torch.testing.assert_close(st_act, st_ref, rtol=4e-2, atol=4e-2)
+            assert (out_act - out_unclamped).abs().max().item() > 1e-2
+            assert (st_act - st_unclamped).abs().max().item() > 1e-2
+
+        # 2. 5-D chunked prefill (seq_len >= 16) combined with pending_* + update_pending=True.
+        seq_pf = 22
+        q_pf, k_pf, v_pf, g_pf, b_pf = _make_gdp_inputs(
+            batch, seq_pf, h_k, h_v, n_h, d_k, d_v, device=device, dtype=torch.bfloat16, seed=5830
+        )
+        _, pk_pf, pv_pf, pg_pf, pb_pf = _make_gdp_inputs(
+            batch, seq_pf, h_k, h_v, n_h, d_k, d_v, device=device, dtype=torch.bfloat16, seed=5831
+        )
+        plen_pf = torch.tensor([3, 5], device=device, dtype=torch.int32)
+        st0_pf = torch.randn((batch, h_v, d_k, d_v), device=device, dtype=torch.float32) * 0.2
+        st_pf_act, st_pf_ref = st0_pf.clone(), st0_pf.clone()
+        pk_a, pv_a, pg_a, pb_a = pk_pf.clone(), pv_pf.clone(), pg_pf.clone(), pb_pf.clone()
+        pk_r, pv_r, pg_r, pb_r = pk_pf.clone(), pv_pf.clone(), pg_pf.clone(), pb_pf.clone()
+        out_pf_act = gated_delta_net(
+            q_pf,
+            k_pf,
+            v_pf,
+            g_pf,
+            b_pf,
+            decay_lower_bound=-4.0,
+            state=st_pf_act,
+            pending_key=pk_a,
+            pending_value=pv_a,
+            pending_g=pg_a,
+            pending_beta=pb_a,
+            pending_len=plen_pf,
+            commit=False,
+            update_pending=True,
+        )
+        out_pf_ref = gated_delta_net_reference(
+            q_pf,
+            k_pf,
+            v_pf,
+            g_pf,
+            b_pf,
+            decay_lower_bound=-4.0,
+            state=st_pf_ref,
+            pending_key=pk_r,
+            pending_value=pv_r,
+            pending_g=pg_r,
+            pending_beta=pb_r,
+            pending_len=plen_pf,
+            commit=False,
+            update_pending=True,
+        )
+        torch.testing.assert_close(out_pf_act, out_pf_ref, rtol=6e-2, atol=8e-2)
+        torch.testing.assert_close(st_pf_act, st_pf_ref, rtol=4e-2, atol=4e-2)
+        torch.testing.assert_close(pk_a, pk_r, rtol=0.0, atol=0.0)
+        torch.testing.assert_close(pv_a, pv_r, rtol=0.0, atol=0.0)
+        torch.testing.assert_close(pg_a, pg_r, rtol=0.0, atol=0.0)
+        torch.testing.assert_close(pb_a, pb_r, rtol=0.0, atol=0.0)
+
+        # 3. Multi-step d_v=128 with Norm.rms across decode, verify, and prefill.
+        d_v_wide = 128
+        nw_wide = torch.randn((h_v, d_v_wide), device=device, dtype=torch.bfloat16) * 0.2 + 1.0
+        for seq_w in (1, 4, 22):
+            qw, kw, vw, gw, bw = _make_gdp_inputs(
+                batch,
+                seq_w,
+                h_k,
+                h_v,
+                n_h,
+                d_k,
+                d_v_wide,
+                device=device,
+                dtype=torch.bfloat16,
+                seed=5840 + seq_w,
+            )
+            zw = (
+                torch.randn((batch, seq_w, h_v, d_v_wide), device=device, dtype=torch.bfloat16)
+                * 0.5
+            )
+            norm_w = Norm.rms(nw_wide, eps=1e-5, gate=zw, gate_type="silu", norm_before_gate=False)
+            st_w0 = (
+                torch.randn((batch, h_v, d_k, d_v_wide), device=device, dtype=torch.float32) * 0.1
+            )
+            st_wa, st_wr = st_w0.clone(), st_w0.clone()
+            out_wa = gated_delta_net(qw, kw, vw, gw, bw, norm=norm_w, state=st_wa, commit=True)
+            out_wr = gated_delta_net_reference(
+                qw, kw, vw, gw, bw, norm=norm_w, state=st_wr, commit=True
+            )
+            torch.testing.assert_close(out_wa, out_wr, rtol=6e-2, atol=8e-2)
+            torch.testing.assert_close(st_wa, st_wr, rtol=4e-2, atol=4e-2)

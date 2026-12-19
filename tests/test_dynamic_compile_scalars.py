@@ -21,7 +21,15 @@ from piper_kernels.attention import (
     sparse_piper_attention,
     sparse_piper_coarse_residual,
 )
-from piper_kernels.ops import Activation, Norm, conv3d, ffn, gated_delta_net, prepare_input
+from piper_kernels.ops import (
+    Activation,
+    Norm,
+    conv3d,
+    ffn,
+    gated_delta_net,
+    prepare_input,
+    softplus_decay_gates,
+)
 from piper_kernels.weights import ConvRotInt8Tensor
 
 _INVALID_POSITIVE_FLOATS = (0.0, -1.0, math.inf, -math.inf, math.nan)
@@ -506,6 +514,79 @@ def test_norm_dynamic_scalars_and_captured_config_compile() -> None:
             compiled_dyn(x_meta, 1e-5, bad_offset)
 
 
+def test_decay_lower_bound_dynamic_compile_and_rejection() -> None:
+    """Verify decay_lower_bound traces cleanly under dynamic=True and rejects >0 or non-finite."""
+    q_m = torch.empty((2, 4, 2, 64), device="meta", dtype=torch.bfloat16)
+    k_m = torch.empty((2, 4, 2, 3, 64), device="meta", dtype=torch.bfloat16)
+    v_m = torch.empty((2, 4, 4, 3, 64), device="meta", dtype=torch.bfloat16)
+    g_m = torch.empty((2, 4, 4), device="meta", dtype=torch.float32)
+    b_m = torch.empty((2, 4, 4, 3), device="meta", dtype=torch.bfloat16)
+    a_log_m = torch.empty((4,), device="meta", dtype=torch.float32)
+    dt_bias_m = torch.empty((4,), device="meta", dtype=torch.float32)
+
+    invalid_lbs = (0.5, math.inf, -math.inf, math.nan)
+
+    def run_gdn(lb: float) -> torch.Tensor:
+        return gated_delta_net(q_m, k_m, v_m, g_m, b_m, decay_lower_bound=lb)
+
+    def run_sg(lb: float) -> torch.Tensor:
+        return softplus_decay_gates(g_m, b_m[..., 0], a_log_m, dt_bias_m, decay_lower_bound=lb)[0]
+
+    for fn in (run_gdn, run_sg):
+        for bad_lb in invalid_lbs:
+            with pytest.raises(ValueError, match="decay_lower_bound"):
+                fn(bad_lb)
+        for bad_type in (True, False, 1j):
+            with pytest.raises(TypeError, match="decay_lower_bound"):
+                fn(bad_type)  # type: ignore[arg-type]
+
+        cold = torch.compile(fn, backend="eager", fullgraph=True, dynamic=True)
+        for bad_lb in invalid_lbs:
+            with pytest.raises(_COMPILED_REJECTION_ERRORS):
+                cold(bad_lb)
+
+        warm = torch.compile(fn, backend="eager", fullgraph=True, dynamic=True)
+        for valid_lb in (0.0, -1.5, -8.0):
+            warm(valid_lb)
+        for bad_lb in invalid_lbs:
+            with pytest.raises(_COMPILED_REJECTION_ERRORS):
+                warm(bad_lb)
+
+    # Captured non-default decay_lower_bound traces into 1 dynamic graph across (B, T).
+    gdn_graphs, gdn_capture = _capture_backend()
+    compiled_gdn_bt = torch.compile(
+        lambda q_, k_, v_, g_, b_: gated_delta_net(q_, k_, v_, g_, b_, decay_lower_bound=-4.0),
+        backend=gdn_capture,
+        fullgraph=True,
+        dynamic=True,
+    )
+    for b_sz, t_sz in ((5, 7), (7, 19), (6, 65)):
+        out = compiled_gdn_bt(
+            torch.empty((b_sz, t_sz, 2, 64), device="meta", dtype=torch.bfloat16),
+            torch.empty((b_sz, t_sz, 2, 3, 64), device="meta", dtype=torch.bfloat16),
+            torch.empty((b_sz, t_sz, 4, 3, 64), device="meta", dtype=torch.bfloat16),
+            torch.empty((b_sz, t_sz, 4), device="meta", dtype=torch.float32),
+            torch.empty((b_sz, t_sz, 4, 3), device="meta", dtype=torch.bfloat16),
+        )
+        assert out.shape == (b_sz, t_sz, 4, 64)
+    assert len(gdn_graphs) == 1
+
+    sg_graphs, sg_capture = _capture_backend()
+    compiled_sg_bt = torch.compile(
+        lambda a_, b_: softplus_decay_gates(a_, b_, a_log_m, dt_bias_m, decay_lower_bound=-4.0)[0],
+        backend=sg_capture,
+        fullgraph=True,
+        dynamic=True,
+    )
+    for b_sz, t_sz in ((5, 7), (7, 19), (6, 65)):
+        out = compiled_sg_bt(
+            torch.empty((b_sz, t_sz, 4), device="meta", dtype=torch.bfloat16),
+            torch.empty((b_sz, t_sz, 4), device="meta", dtype=torch.bfloat16),
+        )
+        assert out.shape == (b_sz, t_sz, 4)
+    assert len(sg_graphs) == 1
+
+
 @pytest.mark.gpu
 @pytest.mark.skipif(not convrot_int8_w8a8_available(), reason="requires native ConvRot INT8 GPU")
 def test_norm_captured_non_default_floats_single_frame_inductor_gpu() -> None:
@@ -567,3 +648,25 @@ def test_norm_captured_non_default_floats_single_frame_inductor_gpu() -> None:
             )
             assert out_gdn.shape == (batch, seq, 4, 64)
         assert cc_gdn.frame_count == 1
+
+        cc_gdp = CompileCounterWithBackend("inductor")
+        compiled_gdp = torch.compile(
+            lambda q, k, v, g, beta, st: gated_delta_net(
+                q, k, v, g, beta, decay_lower_bound=-4.0, norm=fixed_gdn_norm, state=st, commit=True
+            ),
+            backend=cc_gdp,
+            fullgraph=True,
+            dynamic=True,
+        )
+        for batch, seq in ((5, 7), (7, 22)):
+            st = torch.zeros(batch, 4, 64, 64, device=device, dtype=torch.float32)
+            out_gdp = compiled_gdp(
+                torch.randn(batch, seq, 2, 64, device=device, dtype=torch.bfloat16),
+                torch.randn(batch, seq, 2, 3, 64, device=device, dtype=torch.bfloat16),
+                torch.randn(batch, seq, 4, 3, 64, device=device, dtype=torch.bfloat16),
+                -torch.rand(batch, seq, 4, device=device, dtype=torch.float32) * 8.0,
+                torch.rand(batch, seq, 4, 3, device=device, dtype=torch.bfloat16),
+                st,
+            )
+            assert out_gdp.shape == (batch, seq, 4, 64)
+        assert cc_gdp.frame_count == 1
