@@ -148,6 +148,48 @@ def test_trellis_kv_nvidia_split_k_invariants(
     )
 
 
+def _assert_nv_per_query_sched(
+    sched: tuple[int, int, int, bool] | None,
+    *,
+    arch_name: str | None,
+    head_dim: int,
+    gqa: int,
+    max_blocks: int,
+    block_tokens: int,
+    max_hash_ucap: int,
+    max_pad: int,
+) -> None:
+    if max_blocks <= max_hash_ucap // 2:
+        if sched is None:
+            # Token-aware sm120/sm121 rules may skip hash on low-token D=128 shapes.
+            assert arch_name in ("sm120", "sm121")
+            assert head_dim == 128
+            assert block_tokens == 1
+            return
+        group_q, block_m, max_ratio, use_hash = sched
+        assert use_hash is True
+        assert 2 <= group_q <= 32
+        assert block_m in ((64,) if arch_name == "sm80" else (64, 128))
+        assert block_m == 64 or (head_dim == 256 and group_q * gqa > 64)
+        assert group_q * gqa <= block_m
+        assert 2 <= max_ratio <= group_q
+        assert min(group_q, max_ratio) * max_blocks <= max_hash_ucap
+        if max_blocks <= 512:
+            assert (
+                min(group_q, max_ratio) * max_blocks
+                <= _trellis_kv_nv_tuning.NVIDIA_SPARSE_UNION_HASH_MAX_UCAP_32K
+            )
+    elif arch_name == "sm80":
+        assert sched is None
+    elif sched is not None:
+        group_q, block_m, max_ratio, use_hash = sched
+        assert use_hash is False
+        assert 2 <= group_q <= 16
+        assert group_q * max_blocks <= max_pad
+        assert block_m == 64
+        assert 2 <= max_ratio <= group_q
+
+
 @pytest.mark.parametrize(
     "target", [_SM80, AcceleratorTarget("cuda", "sm86"), _SM89, _SM120, _SM121]
 )
@@ -158,72 +200,73 @@ def test_trellis_kv_nvidia_sparse_union_schedule_invariants(
 ) -> None:
     arch = _trellis_kv_nv_tuning.resolve_arch_tuning(target)
     assert arch is not None
-    rules = arch.sparse_union.rules
+    su = arch.sparse_union
     max_hash_ucap = _trellis_kv_nv_tuning.NVIDIA_SPARSE_UNION_HASH_MAX_UCAP_64K
-    max_hash_blks = max_hash_ucap // 2
     max_pad = 4096 if target.architecture == "sm80" else 8192
 
-    for gqa in (1, 2, 3, 4, 6, 8, 12, 16):
-        for seq_q in (16, 64, 128, 1024):
-            for max_blocks in (12, 256, 512, 1024, 2048, 2560, 2600, 4096):
-                sched = _trellis_kv_nv_tuning.match_sparse_union(
-                    rules,
-                    head_dim=head_dim,
-                    gqa=gqa,
-                    seq_q=seq_q,
-                    max_blocks=max_blocks,
-                    per_query=True,
-                )
-                if max_blocks <= max_hash_blks:
-                    assert sched is not None
-                    group_q, block_m, max_ratio, use_hash = sched
-                    assert use_hash is True
-                    assert 2 <= group_q <= 32
-                    assert block_m in ((64,) if target.architecture == "sm80" else (64, 128))
-                    assert block_m == 64 or (head_dim == 256 and group_q * gqa > 64)
-                    assert group_q * gqa <= block_m
-                    assert 2 <= max_ratio <= group_q
-                    # Always stays within the 64 KB SMEM hash-union capacity (no bitonic sort).
-                    assert min(group_q, max_ratio) * max_blocks <= max_hash_ucap
-                    if max_blocks <= 512:
-                        # Common topk<=512 stays inside the 32 KB (3 CTAs/SM) hash-union tier.
-                        assert (
-                            min(group_q, max_ratio) * max_blocks
-                            <= _trellis_kv_nv_tuning.NVIDIA_SPARSE_UNION_HASH_MAX_UCAP_32K
-                        )
-                elif target.architecture == "sm80":
-                    assert sched is None
-                else:
-                    assert sched is not None
-                    group_q, block_m, max_ratio, use_hash = sched
-                    assert use_hash is False
-                    # Triton bitonic fallback encodes q_loc in 4 bits (G_Q <= 16).
-                    assert 2 <= group_q <= 16
-                    assert group_q * max_blocks <= max_pad
-                    assert block_m == 64
-                    assert 2 <= max_ratio <= group_q
+    for block_tokens in (1, 4, 16):
+        for gqa in (1, 2, 3, 4, 6, 8, 12, 16):
+            for seq_q in (16, 64, 96, 128, 256, 1024):
+                for max_blocks in (12, 256, 512, 1024, 2048, 2560, 2600, 4096):
+                    sched = _trellis_kv_nv_tuning.match_sparse_union(
+                        su,
+                        head_dim=head_dim,
+                        gqa=gqa,
+                        seq_q=seq_q,
+                        max_blocks=max_blocks,
+                        per_query=True,
+                        block_tokens=block_tokens,
+                    )
+                    _assert_nv_per_query_sched(
+                        sched,
+                        arch_name=target.architecture,
+                        head_dim=head_dim,
+                        gqa=gqa,
+                        max_blocks=max_blocks,
+                        block_tokens=block_tokens,
+                        max_hash_ucap=max_hash_ucap,
+                        max_pad=max_pad,
+                    )
 
     # Per-query topk=1024/2048 at GQA=2/4/8 keeps full BLOCK_M occupancy (no underfilled tiles).
     for gqa_chk, blks_chk in ((4, 1024), (4, 2048), (8, 2048), (2, 1024)):
         full = _trellis_kv_nv_tuning.match_sparse_union(
-            rules, head_dim=head_dim, gqa=gqa_chk, seq_q=256, max_blocks=blks_chk, per_query=True
+            su,
+            head_dim=head_dim,
+            gqa=gqa_chk,
+            seq_q=256,
+            max_blocks=blks_chk,
+            per_query=True,
+            block_tokens=4,
         )
         assert full is not None
         grp_q, bm, _, is_hash = full
         assert is_hash is True
         assert grp_q * gqa_chk == bm
-    # High-GQA D=256 per-query sparse unlocks non-Split-D BLOCK_M=128 (MASK_WORDS=2) on SM86+.
+    # High-GQA D=256 per-query sparse unlocks non-Split-D BLOCK_M=128 on SM86+.
     d256_gqa8 = _trellis_kv_nv_tuning.match_sparse_union(
-        rules, head_dim=head_dim, gqa=8, seq_q=256, max_blocks=1024, per_query=True
+        su,
+        head_dim=head_dim,
+        gqa=8,
+        seq_q=256,
+        max_blocks=1024,
+        per_query=True,
+        block_tokens=4,
     )
     if head_dim == 256 and target.architecture != "sm80":
         assert d256_gqa8 == (16, 128, 5, True)
     else:
-        assert d256_gqa8 == (8, 64, 4, True)
+        assert d256_gqa8 == (8, 64, 5, True)
 
     # 1-D shared sparse routes unlock G_Q=32 / BM=128 on SM86+ (D=128 & D=256) for seq_q >= 128.
     shared_sched = _trellis_kv_nv_tuning.match_sparse_union(
-        rules, head_dim=head_dim, gqa=4, seq_q=256, max_blocks=1024, per_query=False
+        su,
+        head_dim=head_dim,
+        gqa=4,
+        seq_q=256,
+        max_blocks=1024,
+        per_query=False,
+        block_tokens=4,
     )
     if target.architecture != "sm80":
         assert shared_sched == (32, 128, 1, False)
@@ -323,7 +366,7 @@ def test_trellis_kv_amd_sparse_union_schedule_invariants(
 ) -> None:
     arch = _trellis_kv_amd_tuning.resolve_arch_tuning(target)
     assert arch is not None
-    rules = arch.sparse_union.rules
+    su = arch.sparse_union
     max_hash_ucap = _trellis_kv_amd_tuning.AMD_SPARSE_UNION_HASH_MAX_UCAP_64K
     max_hash_blks = max_hash_ucap // 2
 
@@ -332,7 +375,7 @@ def test_trellis_kv_amd_sparse_union_schedule_invariants(
             for seq_q in (16, 64, 96, 128, 256, 1024):
                 for max_blocks in (12, 256, 512, 1024, 1280, 2048, 2560, 2600, 4096):
                     sched = _trellis_kv_amd_tuning.match_sparse_union(
-                        rules,
+                        su,
                         head_dim=head_dim,
                         gqa=gqa,
                         seq_q=seq_q,
@@ -366,7 +409,7 @@ def test_trellis_kv_amd_sparse_union_schedule_invariants(
     # Shared-route 1-D windowing returns ratio=1 and skips tiny seq_q * gqa <= 16 cases.
     assert (
         _trellis_kv_amd_tuning.match_sparse_union(
-            rules,
+            su,
             head_dim=head_dim,
             gqa=4,
             seq_q=4,
@@ -377,7 +420,7 @@ def test_trellis_kv_amd_sparse_union_schedule_invariants(
         is None
     )
     shared = _trellis_kv_amd_tuning.match_sparse_union(
-        rules,
+        su,
         head_dim=head_dim,
         gqa=8,
         seq_q=256,
@@ -507,8 +550,8 @@ def test_trellis_kv_validate_tuning_rejects_invalid_tables() -> None:
             )
 
     for bad_rule in (
-        _trellis_kv_amd_tuning.SparseUnionRule(per_query=True, max_blocks=0, cfg=None),
-        _trellis_kv_amd_tuning.SparseUnionRule(per_query=True, max_tokens=0, cfg=None),
+        _trellis_kv_amd_tuning.SparseUnionRule(per_query=True, max_blocks=0, bm=None),
+        _trellis_kv_amd_tuning.SparseUnionRule(per_query=True, max_tokens=0, bm=None),
     ):
         with pytest.raises(ValueError, match="block/token bounds"):
             _trellis_kv_amd_tuning.validate_tuning(
@@ -516,6 +559,25 @@ def test_trellis_kv_validate_tuning_rejects_invalid_tables() -> None:
                     gfx1201,
                     sparse_union=replace(gfx1201.sparse_union, rules=(bad_rule,)),
                 ),
+                arch="gfx1201",
+            )
+
+    for bad_su, pat in (
+        (replace(gfx1201.sparse_union, hash_max_ucap=9999), "hash_max_ucap"),
+        (replace(gfx1201.sparse_union, hash_max_ratio=1), "hash_max_ratio"),
+        (replace(gfx1201.sparse_union, bitonic_max_pad=3000), "bitonic_max_pad"),
+        (replace(gfx1201.sparse_union, shared_min_rows=0), "shared_min_rows"),
+        (
+            replace(
+                gfx1201.sparse_union,
+                rules=(_trellis_kv_amd_tuning.SparseUnionRule(per_query=True, bm=32),),
+            ),
+            "bm=32",
+        ),
+    ):
+        with pytest.raises(ValueError, match=pat):
+            _trellis_kv_amd_tuning.validate_tuning(
+                replace(gfx1201, sparse_union=bad_su),
                 arch="gfx1201",
             )
 
@@ -587,6 +649,36 @@ def test_trellis_kv_plan_block_tokens_and_tail_split_k() -> None:
     assert amd_bt4.frozen_pass is not None
     assert amd_bt1.frozen_pass.block_m == 128
     assert amd_bt4.frozen_pass.block_m == 256
+    nv_bt1 = sm120_be.plan(replace(_m5_inp(block_tokens=1, seq_q=256), q_heads=8), num_sms=170)
+    nv_bt4 = sm120_be.plan(replace(_m5_inp(block_tokens=4, seq_q=256), q_heads=8), num_sms=170)
+    assert nv_bt1.frozen_pass is not None
+    assert nv_bt4.frozen_pass is not None
+    assert nv_bt1.frozen_pass.block_m == 64
+    assert nv_bt4.frozen_pass.block_m == 128
+
+    # 64 KB hash-union overflow test shape stays on 3x G_Q=16 groups with 64 KB hash across arches.
+    hash64_inp = replace(
+        _m5_inp(block_tokens=4, seq_q=48, max_pages=576),
+        q_heads=4,
+        kv_heads=1,
+        max_blocks=1536,
+    )
+    for arch_plan in (
+        *[
+            _trellis_kv_nv_backend.make_backend(t).plan(hash64_inp, num_sms=82)
+            for t in _trellis_kv_nv_tuning.ARCH_TUNINGS.values()
+        ],
+        *[
+            _trellis_kv_amd_backend.make_backend(t).plan(hash64_inp, num_wgps=32)
+            for t in _trellis_kv_amd_tuning.ARCH_TUNINGS.values()
+        ],
+    ):
+        assert arch_plan.use_sparse_union is True
+        assert arch_plan.hash_union is not None
+        assert arch_plan.hash_union.kwargs["hash_cap"] == 8192
+        assert arch_plan.frozen_group_q == 16
+        assert arch_plan.n_union_groups == 3
+        assert 2560 < arch_plan.u_cap <= 5120
 
     # Sparse union disables cleanly when max_valid_blk exceeds 27-bit hash/bitonic key range.
     huge_pages = (1 << 27) // 64

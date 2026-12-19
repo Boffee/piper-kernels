@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Hashable, Mapping
-from dataclasses import replace
 from typing import Any, Protocol
 
 import torch
@@ -17,15 +16,11 @@ from piper_kernels.attention._trellis_kv import kernels as trellis_kernels
 from piper_kernels.attention._trellis_kv._tuning import (
     ReduceRule,
     Rule,
-    SparseUnionBitonicConfig,
-    SparseUnionConfig,
-    SparseUnionHashConfig,
     SparseUnionRule,
-    SparseUnionSharedConfig,
     SparseUnionTuning,
     TailConfig,
     match_rule,
-    match_sparse_union_config,
+    match_sparse_union_bm,
     match_split_k_rule,
 )
 from piper_kernels.attention._trellis_kv.contracts import TrellisKVBackend
@@ -35,10 +30,8 @@ from piper_kernels.attention._trellis_kv.dispatch import (
 )
 
 from ..engine import (
-    CandidateFamily,
     FixedCandidate,
     Guard,
-    Refine,
     SpaceEntry,
     StageDefinition,
     StageHarness,
@@ -82,10 +75,6 @@ SPARSE_UNION_SHAPES: tuple[tuple[bool, int, int, int, int, int], ...] = tuple(
     for bt in (1, 4)
     for blks in (512, 2048)
 )
-SPARSE_UNION_MIN_GROUP_GUARD = Guard(
-    "at least 2 queries per union group (min(max_gq, bm // gqa, seq_q) >= 2)",
-    lambda _t, s, c: min(c.max_gq, c.bm // s[2], s[3]) >= 2,
-)
 
 
 def build_dm_rules[CfgT](report: StageReport[tuple[int, int], CfgT]) -> tuple[Rule[CfgT], ...]:
@@ -103,46 +92,58 @@ def build_reduce_rules[CfgT](report: StageReport[int, CfgT]) -> tuple[ReduceRule
 _SPARSE_UNION_GQA_BOUNDS = {4: 6, 8: 8, 16: 16}
 
 
-type _SparseUnionRun = tuple[int, int | None, SparseUnionConfig]
+type _SparseUnionRun = tuple[int, int | None, int | None]
 
 
-def _effective_sparse_union_cfg(cfg: SparseUnionConfig, blks: int) -> SparseUnionConfig:
-    if isinstance(cfg, SparseUnionHashConfig) and cfg.max_ratio * blks > cfg.max_ucap:
-        return replace(cfg, max_ratio=max(2, cfg.max_ucap // blks))
-    return cfg
-
-
-def _desired_sparse_union_ub_b(cfg: SparseUnionConfig, blks: int, max_band_blks: int | None) -> int:
-    if isinstance(cfg, SparseUnionHashConfig):
-        ub = max(blks, cfg.max_ucap // 2)
-    elif isinstance(cfg, SparseUnionBitonicConfig):
-        ub = max(blks, cfg.max_pad // 2)
-    elif isinstance(cfg, SparseUnionSharedConfig):
-        ub = max(blks, 8192)
-    else:
+def _desired_sparse_union_ub_b(
+    bm: int | None,
+    blks: int,
+    *,
+    per_query: bool,
+    hash_cap_ub: int,
+    bitonic_ub: int,
+    max_band_blks: int | None,
+) -> int:
+    if bm is None:
         return blks
+    if not per_query:
+        ub = max(blks, 8192)
+    elif blks <= hash_cap_ub:
+        ub = max(blks, hash_cap_ub)
+    else:
+        ub = max(blks, bitonic_ub)
     return min(ub, max_band_blks) if max_band_blks is not None else ub
 
 
 def _compress_sparse_union_band(
-    pts: list[tuple[int, int, SparseUnionConfig]],
+    pts: list[tuple[int, int, int | None]],
     *,
+    per_query: bool,
+    hash_cap_ub: int,
+    bitonic_ub: int,
     max_band_blks: int | None,
     keep_trailing_none: bool,
 ) -> list[_SparseUnionRun]:
-    """Compress ``(blks, tokens, cfg)`` points in one block-capacity band losslessly."""
+    """Compress ``(blks, tokens, bm)`` points in one block-capacity band losslessly."""
     rem = sorted(pts, key=lambda p: (p[1], p[0]))
     runs: list[_SparseUnionRun] = []
     while rem:
-        b0, t0, cfg0 = rem[0]
+        b0, t0, bm0 = rem[0]
         cand_bs = sorted(
             {rb for rb, _, _ in rem if rb >= b0}
-            | {_desired_sparse_union_ub_b(cfg0, b0, max_band_blks)}
+            | {
+                _desired_sparse_union_ub_b(
+                    bm0,
+                    b0,
+                    per_query=per_query,
+                    hash_cap_ub=hash_cap_ub,
+                    bitonic_ub=bitonic_ub,
+                    max_band_blks=max_band_blks,
+                )
+            }
         )
         cand_ts: list[int | None] = [None, *sorted({rt for _, rt, _ in rem if rt >= t0})]
-        best: (
-            tuple[tuple[int, bool, int, int], int, int | None, SparseUnionConfig, set[int]] | None
-        ) = None
+        best: tuple[tuple[int, bool, int, int], int, int | None, set[int]] | None = None
         for ub_b in cand_bs:
             for ub_t in cand_ts:
                 matched_idx = [
@@ -150,32 +151,13 @@ def _compress_sparse_union_band(
                     for i, (rb, rt, _) in enumerate(rem)
                     if rb <= ub_b and (ub_t is None or rt <= ub_t)
                 ]
-                if not matched_idx:
-                    continue
-                matched = [rem[i] for i in matched_idx]
-                cand_cfg = cfg0
-                if isinstance(cfg0, SparseUnionHashConfig) and all(
-                    isinstance(rc, SparseUnionHashConfig)
-                    and (rc.bm, rc.max_gq, rc.max_ucap) == (cfg0.bm, cfg0.max_gq, cfg0.max_ucap)
-                    for _, _, rc in matched
-                ):
-                    cand_cfg = replace(
-                        cfg0,
-                        max_ratio=max(
-                            rc.max_ratio
-                            for _, _, rc in matched
-                            if isinstance(rc, SparseUnionHashConfig)
-                        ),
-                    )
-                if not all(
-                    _effective_sparse_union_cfg(cand_cfg, rb) == rcfg for rb, _, rcfg in matched
-                ):
+                if not matched_idx or not all(rem[i][2] == bm0 for i in matched_idx):
                     continue
                 score = (len(matched_idx), ub_t is None, ub_b, ub_t or 0)
                 if best is None or score > best[0]:
-                    best = (score, ub_b, ub_t, cand_cfg, set(matched_idx))
+                    best = (score, ub_b, ub_t, set(matched_idx))
         assert best is not None
-        _, ub_b, ub_t, cand_cfg, covered = best
+        _, ub_b, ub_t, covered = best
         if (
             ub_t is not None
             and ub_b > ub_t
@@ -185,7 +167,7 @@ def _compress_sparse_union_band(
             ub_t = ub_b
         if ub_t is not None:
             ub_b = min(ub_b, ub_t)
-        runs.append((ub_b, ub_t, cand_cfg))
+        runs.append((ub_b, ub_t, bm0))
         rem = [p for i, p in enumerate(rem) if i not in covered]
     if not keep_trailing_none:
         while runs and runs[-1][2] is None:
@@ -224,7 +206,7 @@ def _emit_band_rules(
         else:
             sq_slices = ((min_sq_base, None, prof[sq_tiers[0]]),)
         for min_sq, max_sq, runs in sq_slices:
-            for max_b, max_t, cfg in runs:
+            for max_b, max_t, bm in runs:
                 rules.append(
                     SparseUnionRule(
                         per_query=per_query,
@@ -235,16 +217,19 @@ def _emit_band_rules(
                         max_seq_q=max_sq,
                         max_blocks=max_b,
                         max_tokens=max_t,
-                        cfg=cfg,
+                        bm=bm,
                     )
                 )
     return rules
 
 
 def build_sparse_union_rules(
-    report: StageReport[tuple[bool, int, int, int, int, int], SparseUnionConfig],
+    report: StageReport[tuple[bool, int, int, int, int, int], int | None],
+    *,
+    hash_cap_ub: int = 2560,
+    bitonic_ub: int = 4096,
 ) -> tuple[SparseUnionRule, ...]:
-    """Compress ``(per_query, d, gqa, seq_q, blks, bt)`` winners into minimal rules."""
+    """Compress ``(per_query, d, gqa, seq_q, blks, bt)`` ``bm`` winners into minimal rules."""
     by_shape = {r.shape: r.winner for r in report.results}
     out: list[SparseUnionRule] = []
     for pq in (True, False):
@@ -256,17 +241,9 @@ def build_sparse_union_rules(
         gqa_tiers = sorted({s[2] for s in pq_shapes})
         sq_tiers = sorted({s[3] for s in pq_shapes})
         if pq:
-            # Partition hash-eligible blocks (<= max_ucap // 2) before bitonic-only blocks so
+            # Partition hash-eligible blocks (<= hash_cap_ub) before bitonic-only blocks so
             # low-token bitonic points never shadow higher-token hash points, and shared bitonic
             # fallbacks collapse across all (gqa, seq_q) buckets into a single catch-all rule.
-            hash_cap_ub = max(
-                (
-                    cfg.max_ucap // 2
-                    for s in pq_shapes
-                    if isinstance((cfg := by_shape[s]), SparseUnionHashConfig)
-                ),
-                default=2560,
-            )
             low_pairs = [p for p in blk_bt_pairs if p[0] <= hash_cap_ub]
             high_pairs = [p for p in blk_bt_pairs if p[0] > hash_cap_ub]
             max_low_b = min(hash_cap_ub, min(p[0] for p in high_pairs) - 1) if high_pairs else None
@@ -287,6 +264,9 @@ def build_sparse_union_rules(
                                 (b, b * bt, by_shape[(pq, d, gqa, sq, b, bt)])
                                 for b, bt in high_pairs
                             ],
+                            per_query=pq,
+                            hash_cap_ub=hash_cap_ub,
+                            bitonic_ub=bitonic_ub,
                             max_band_blks=None,
                             keep_trailing_none=False,
                         )
@@ -308,6 +288,9 @@ def build_sparse_union_rules(
                     gqa: {
                         sq: _compress_sparse_union_band(
                             [(b, b * bt, by_shape[(pq, d, gqa, sq, b, bt)]) for b, bt in pairs],
+                            per_query=pq,
+                            hash_cap_ub=hash_cap_ub,
+                            bitonic_ub=bitonic_ub,
                             max_band_blks=max_band_b,
                             keep_trailing_none=has_later_band,
                         )
@@ -348,9 +331,8 @@ def build_sparse_union_space(
     max_hash_ucap: int,
     bitonic_max_pad: int | Callable[[AcceleratorTarget], int],
     bitonic_pad_label: str,
-) -> tuple[SpaceEntry[Any], ...]:
-    """Build the shared 4-family search space for ``trellis_kv.sparse_union``."""
-    max_bm = max(allowed_bms)
+) -> tuple[SpaceEntry[int | None], ...]:
+    """Build the flat ``bm: int | None`` search space for ``trellis_kv.sparse_union``."""
     pad_fn: Callable[[AcceleratorTarget], int]
     if isinstance(bitonic_max_pad, int):
         fixed_pad = bitonic_max_pad
@@ -359,85 +341,37 @@ def build_sparse_union_space(
             return fixed_pad
 
         pad_fn = _fixed_pad
-        max_pad_axis: Any = fixed_pad
     else:
-        pad_cb = bitonic_max_pad
-        pad_fn = pad_cb
+        pad_fn = bitonic_max_pad
 
-        def _max_pad_axis(target: AcceleratorTarget, _shape: object) -> tuple[int, ...]:
-            return (pad_cb(target),)
-
-        max_pad_axis = _max_pad_axis
-
-    hip_canonical_guard = Guard(
-        "HIP canonicalizes max_gq=32 and skips bm tiles that shrink under gqa",
-        lambda t, s, c: (
-            t.backend != "hip"
-            or (
-                c.max_gq == 32
-                and (c.bm == 64 or min(c.max_gq, c.bm // s[2], s[3]) * s[2] > c.bm // 2)
+    def _bm_allowed(bm: int) -> Guard[Any]:
+        def _check(t: AcceleratorTarget, s: tuple[bool, int, int, int, int, int]) -> bool:
+            pq, d, gqa, seq_q, blks, _bt = s
+            if not pq:
+                gq = min(32, bm // gqa, seq_q)
+                return gq >= 2 and (bm == 64 or gq * gqa > bm // 2)
+            if blks * 2 <= max_hash_ucap:
+                gq = min(32, bm // gqa, seq_q)
+                if gq < 2 or (bm > 64 and gq * gqa <= bm // 2):
+                    return False
+                return (not t.is_nvidia_cuda) or bm == 64 or d == 256
+            return (
+                bm == 64
+                and blks * 2 <= pad_fn(t)
+                and min(16, 64 // gqa, seq_q, pad_fn(t) // blks) >= 2
             )
-        ),
-    )
+
+        return Guard(
+            f"tile bm={bm} fits {vendor} hash<={max_hash_ucap // 2} / "
+            f"bitonic<={bitonic_pad_label} and fills >bm/2 rows",
+            _check,
+        )
 
     return (
         FixedCandidate(None, reason="baseline without sparse block union"),
-        CandidateFamily(
-            SparseUnionHashConfig,
-            when=Guard(
-                f"per-query hash requires >=2x block budget within {vendor} u_cap "
-                f"({max_hash_ucap}) and >=2 grouped queries",
-                lambda _t, s: (
-                    s[0] and s[4] * 2 <= max_hash_ucap and min(32, max_bm // s[2], s[3]) >= 2
-                ),
-            ),
-            axes={
-                "bm": allowed_bms,
-                "max_gq": (16, 32),
-                "max_ucap": max_hash_ucap,
-                "max_ratio": Refine(
-                    lambda t, s: (
-                        (min(5, max_hash_ucap // s[4]),)
-                        if t.is_amd_hip
-                        else tuple(r for r in (2, 3, 4, 5, 6, 8) if r * s[4] <= max_hash_ucap)
-                    ),
-                    coarse=lambda _t, _s, vals: vals[-1],
-                ),
-            },
-            where=(
-                SPARSE_UNION_MIN_GROUP_GUARD,
-                Guard(
-                    "CUDA bm=128 needs D=256 & gq*gqa>64; gqa<=4 bm=64 keeps max_gq=32",
-                    lambda t, s, c: (
-                        t.backend != "cuda"
-                        or (c.bm == 64 and (s[2] > 4 or c.max_gq == 32))
-                        or (
-                            c.bm == 128
-                            and s[1] == 256
-                            and min(c.max_gq, c.bm // s[2], s[3]) * s[2] > 64
-                        )
-                    ),
-                ),
-                hip_canonical_guard,
-            ),
-        ),
-        CandidateFamily(
-            SparseUnionBitonicConfig,
-            when=Guard(
-                f"per-query bitonic requires >=2x block budget within pad cap "
-                f"({bitonic_pad_label}) and >=2 grouped queries",
-                lambda t, s: s[0] and s[4] * 2 <= pad_fn(t) and min(16, 64 // s[2], s[3]) >= 2,
-            ),
-            axes={"bm": 64, "max_gq": 16, "max_ratio": 2, "max_pad": max_pad_axis},
-        ),
-        CandidateFamily(
-            SparseUnionSharedConfig,
-            when=Guard(
-                "shared-mask union applies when per_query=False with >=2 grouped queries",
-                lambda _t, s: (not s[0]) and min(32, max_bm // s[2], s[3]) >= 2,
-            ),
-            axes={"bm": allowed_bms, "max_gq": (16, 32)},
-            where=(SPARSE_UNION_MIN_GROUP_GUARD, hip_canonical_guard),
+        *(
+            FixedCandidate(bm, reason=f"sparse union tile bm={bm}", when=_bm_allowed(bm))
+            for bm in allowed_bms
         ),
     )
 
@@ -448,10 +382,10 @@ class _HasSparseUnion(Protocol):
 
 def match_sparse_union_prod(
     arch: _HasSparseUnion, shape: tuple[bool, int, int, int, int, int]
-) -> SparseUnionConfig:
-    """Look up production ``sparse_union`` config for ``(per_query, d, gqa, seq_q, blks, bt)``."""
+) -> int | None:
+    """Return production ``sparse_union`` target ``bm`` for ``(pq, d, gqa, seq_q, blks, bt)``."""
     per_query, d, gqa, seq_q, blks, block_tokens = shape
-    cfg = match_sparse_union_config(
+    return match_sparse_union_bm(
         arch.sparse_union.rules,
         head_dim=d,
         gqa=gqa,
@@ -460,7 +394,6 @@ def match_sparse_union_prod(
         per_query=per_query,
         block_tokens=block_tokens,
     )
-    return _effective_sparse_union_cfg(cfg, blks)
 
 
 def make_pool(
@@ -772,8 +705,8 @@ def prepare_tail_stage(
 def prepare_sparse_union_stage(
     dev: torch.device,
     *,
-    make_be: Callable[[bool, SparseUnionConfig], TrellisKVBackend],
-) -> StageHarness[tuple[bool, int, int, int, int, int], SparseUnionConfig]:
+    make_be: Callable[[bool, int | None], TrellisKVBackend],
+) -> StageHarness[tuple[bool, int, int, int, int, int], int | None]:
     """Bind per-query (low/high token drift) and shared-mask sparse-union routing runners."""
     num_pages = 256
     pools = {d: make_pool(dev, d, num_pages) for d in (128, 256)}
@@ -784,7 +717,7 @@ def prepare_sparse_union_stage(
 
     def runners(
         shape: tuple[bool, int, int, int, int, int],
-    ) -> list[Callable[[SparseUnionConfig], torch.Tensor]]:
+    ) -> list[Callable[[int | None], torch.Tensor]]:
         per_query, d, gqa, seq_q, max_blocks, block_tokens = shape
         total_blks = num_pages * (64 // block_tokens)
         gen = torch.Generator(device=dev).manual_seed(
@@ -1046,16 +979,16 @@ def register_sparse_union_stage[ArchT, BackendT: TrellisKVBackend](
     max_hash_ucap: int,
     bitonic_max_pad: int | Callable[[AcceleratorTarget], int],
     bitonic_pad_label: str,
-) -> StageDefinition[tuple[bool, int, int, int, int, int], SparseUnionConfig]:
+) -> StageDefinition[tuple[bool, int, int, int, int, int], int | None]:
     """Register a vendor ``trellis_kv.sparse_union`` stage backed by ``vendor.rules_backend``."""
 
     def _prepare(
         dev: torch.device, target: AcceleratorTarget
-    ) -> StageHarness[tuple[bool, int, int, int, int, int], SparseUnionConfig]:
+    ) -> StageHarness[tuple[bool, int, int, int, int, int], int | None]:
         make_be = vendor.rules_backend(
             target,
             "sparse_union",
-            lambda pq, cfg: SparseUnionRule(per_query=pq, cfg=cfg),
+            lambda pq, bm: SparseUnionRule(per_query=pq, bm=bm),
         )
         return prepare_sparse_union_stage(dev, make_be=make_be)
 
@@ -1078,8 +1011,8 @@ def register_sparse_union_stage[ArchT, BackendT: TrellisKVBackend](
                 bitonic_pad_label=bitonic_pad_label,
             ),
             prod_cfg=match_sparse_union_prod,
-            build_rules=build_sparse_union_rules,
-            candidate_rule=lambda s, c: SparseUnionRule(per_query=s[0], cfg=c),
+            build_rules=lambda rep: build_sparse_union_rules(rep, hash_cap_ub=max_hash_ucap // 2),
+            candidate_rule=lambda s, c: SparseUnionRule(per_query=s[0], bm=c),
             prepare=_prepare,
             coarse_anchor_only=False,
             use_cuda_graph=True,
@@ -1092,7 +1025,6 @@ __all__ = [
     "FROZEN_PAGE_COUNTS",
     "KV_HEADS",
     "REDUCE_SHAPES",
-    "SPARSE_UNION_MIN_GROUP_GUARD",
     "SPARSE_UNION_SHAPES",
     "TAIL_LENS",
     "TAIL_SHAPES",

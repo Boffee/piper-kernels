@@ -4,47 +4,20 @@
     "encoder": {"rht_num_warps": 4, "l2_budget_mb": 32},
     "sparse_union": {
       "max_warps": 8,
+      "hash_max_ucap": 5120,
+      "bitonic_max_pad": 8192,
       "rules": [
-        {
-          "per_query": true,
-          "max_gqa": 6,
-          "min_seq_q": 16,
-          "max_blocks": 2560,
-          "max_tokens": 2560,
-          "cfg": {"kind": "hash", "bm": 64, "max_gq": 32, "max_ratio": 5, "max_ucap": 5120}
-        },
-        {"per_query": true, "max_gqa": 6, "min_seq_q": 128, "max_blocks": 2560, "cfg": {"kind": "hash", "bm": 128, "max_gq": 32, "max_ratio": 5, "max_ucap": 5120}},
-        {"per_query": true, "max_gqa": 6, "min_seq_q": 16, "max_blocks": 2560, "cfg": {"kind": "hash", "bm": 64, "max_gq": 32, "max_ratio": 5, "max_ucap": 5120}},
-        {
-          "per_query": true,
-          "min_gqa": 7,
-          "max_gqa": 16,
-          "min_seq_q": 16,
-          "max_blocks": 2560,
-          "max_tokens": 2560,
-          "cfg": {"kind": "hash", "bm": 128, "max_gq": 32, "max_ratio": 5, "max_ucap": 5120}
-        },
-        {
-          "per_query": true,
-          "min_gqa": 7,
-          "max_gqa": 16,
-          "min_seq_q": 128,
-          "max_blocks": 2560,
-          "cfg": {"kind": "hash", "bm": 256, "max_gq": 32, "max_ratio": 5, "max_ucap": 5120}
-        },
-        {
-          "per_query": true,
-          "min_gqa": 7,
-          "max_gqa": 16,
-          "min_seq_q": 16,
-          "max_blocks": 2560,
-          "cfg": {"kind": "hash", "bm": 128, "max_gq": 32, "max_ratio": 5, "max_ucap": 5120}
-        },
-        {"per_query": true, "max_gqa": 16, "min_seq_q": 16, "max_blocks": 4096, "cfg": {"kind": "bitonic", "bm": 64, "max_gq": 16, "max_ratio": 2, "max_pad": 8192}},
-        {"per_query": false, "max_gqa": 6, "min_seq_q": 128, "max_blocks": 8192, "cfg": {"kind": "shared", "bm": 128, "max_gq": 32}},
-        {"per_query": false, "max_gqa": 6, "min_seq_q": 2, "max_blocks": 8192, "cfg": {"kind": "shared", "bm": 64, "max_gq": 32}},
-        {"per_query": false, "min_gqa": 7, "max_gqa": 16, "min_seq_q": 128, "max_blocks": 8192, "cfg": {"kind": "shared", "bm": 256, "max_gq": 32}},
-        {"per_query": false, "min_gqa": 7, "max_gqa": 16, "min_seq_q": 2, "max_blocks": 8192, "cfg": {"kind": "shared", "bm": 128, "max_gq": 32}}
+        {"per_query": true, "max_gqa": 6, "min_seq_q": 16, "max_blocks": 2560, "max_tokens": 2560, "bm": 64},
+        {"per_query": true, "max_gqa": 6, "min_seq_q": 128, "max_blocks": 2560, "bm": 128},
+        {"per_query": true, "max_gqa": 6, "min_seq_q": 16, "max_blocks": 2560, "bm": 64},
+        {"per_query": true, "min_gqa": 7, "max_gqa": 16, "min_seq_q": 16, "max_blocks": 2560, "max_tokens": 2560, "bm": 128},
+        {"per_query": true, "min_gqa": 7, "max_gqa": 16, "min_seq_q": 128, "max_blocks": 2560, "bm": 256},
+        {"per_query": true, "min_gqa": 7, "max_gqa": 16, "min_seq_q": 16, "max_blocks": 2560, "bm": 128},
+        {"per_query": true, "max_gqa": 16, "min_seq_q": 16, "max_blocks": 4096, "bm": 64},
+        {"per_query": false, "max_gqa": 6, "min_seq_q": 128, "max_blocks": 8192, "bm": 128},
+        {"per_query": false, "max_gqa": 6, "min_seq_q": 2, "max_blocks": 8192, "bm": 64},
+        {"per_query": false, "min_gqa": 7, "max_gqa": 16, "min_seq_q": 128, "max_blocks": 8192, "bm": 256},
+        {"per_query": false, "min_gqa": 7, "max_gqa": 16, "min_seq_q": 2, "max_blocks": 8192, "bm": 128}
       ]
     },
     "frozen": {
@@ -90,8 +63,8 @@
         "arch": "gfx1201",
         "torch": "2.15.0+rocm10.2.0",
         "triton": "3.9.0",
-        "git": "4b9d3f5f",
-        "src_hash": "e1f245e7e118",
+        "git": "c2fde3a5",
+        "src_hash": "d9b4e0482376",
         "zero_spill": true
       },
       "frozen": {"source": "autotuned", "gpu": "AMD Radeon RX 9070 XT", "arch": "gfx1201", "torch": "2.15.0+rocm10.2.0", "triton": "3.9.0", "git": "a6f68c68"},
@@ -137,344 +110,46 @@
     "quant": {"last_cta_max_tokens": 16},
     "sparse_union": {
       "rules": [
-        {
-          "per_query": true,
-          "d": 128,
-          "max_gqa": 6,
-          "min_seq_q": 16,
-          "max_blocks": 512,
-          "cfg": {"kind": "hash", "bm": 128, "max_gq": 32, "max_ratio": 5, "max_ucap": 5120}
-        },
-        {
-          "per_query": true,
-          "d": 128,
-          "max_gqa": 6,
-          "min_seq_q": 16,
-          "max_blocks": 2560,
-          "max_tokens": 2560,
-          "cfg": {"kind": "hash", "bm": 64, "max_gq": 32, "max_ratio": 5, "max_ucap": 5120}
-        },
-        {
-          "per_query": true,
-          "d": 128,
-          "max_gqa": 6,
-          "min_seq_q": 16,
-          "max_blocks": 2560,
-          "cfg": {"kind": "hash", "bm": 128, "max_gq": 32, "max_ratio": 5, "max_ucap": 5120}
-        },
-        {
-          "per_query": true,
-          "d": 128,
-          "min_gqa": 7,
-          "max_gqa": 8,
-          "min_seq_q": 128,
-          "max_blocks": 512,
-          "cfg": {"kind": "hash", "bm": 256, "max_gq": 32, "max_ratio": 5, "max_ucap": 5120}
-        },
-        {
-          "per_query": true,
-          "d": 128,
-          "min_gqa": 7,
-          "max_gqa": 8,
-          "min_seq_q": 128,
-          "max_blocks": 2560,
-          "max_tokens": 2560,
-          "cfg": {"kind": "hash", "bm": 128, "max_gq": 32, "max_ratio": 5, "max_ucap": 5120}
-        },
-        {
-          "per_query": true,
-          "d": 128,
-          "min_gqa": 7,
-          "max_gqa": 8,
-          "min_seq_q": 128,
-          "max_blocks": 2560,
-          "cfg": {"kind": "hash", "bm": 256, "max_gq": 32, "max_ratio": 5, "max_ucap": 5120}
-        },
-        {
-          "per_query": true,
-          "d": 128,
-          "min_gqa": 7,
-          "max_gqa": 8,
-          "min_seq_q": 16,
-          "max_seq_q": 127,
-          "max_blocks": 1024,
-          "max_tokens": 1024,
-          "cfg": {"kind": "hash", "bm": 128, "max_gq": 32, "max_ratio": 5, "max_ucap": 5120}
-        },
-        {
-          "per_query": true,
-          "d": 128,
-          "min_gqa": 7,
-          "max_gqa": 8,
-          "min_seq_q": 16,
-          "max_seq_q": 127,
-          "max_blocks": 1024,
-          "cfg": {"kind": "hash", "bm": 256, "max_gq": 32, "max_ratio": 5, "max_ucap": 5120}
-        },
-        {
-          "per_query": true,
-          "d": 128,
-          "min_gqa": 7,
-          "max_gqa": 8,
-          "min_seq_q": 16,
-          "max_seq_q": 127,
-          "max_blocks": 2560,
-          "max_tokens": 2560,
-          "cfg": {"kind": "hash", "bm": 128, "max_gq": 32, "max_ratio": 2, "max_ucap": 5120}
-        },
-        {
-          "per_query": true,
-          "d": 128,
-          "min_gqa": 7,
-          "max_gqa": 8,
-          "min_seq_q": 16,
-          "max_seq_q": 127,
-          "max_blocks": 2560,
-          "cfg": {"kind": "hash", "bm": 256, "max_gq": 32, "max_ratio": 2, "max_ucap": 5120}
-        },
-        {
-          "per_query": true,
-          "d": 128,
-          "min_gqa": 9,
-          "max_gqa": 16,
-          "min_seq_q": 16,
-          "max_blocks": 2560,
-          "cfg": {"kind": "hash", "bm": 256, "max_gq": 32, "max_ratio": 5, "max_ucap": 5120}
-        },
-        {
-          "per_query": true,
-          "d": 256,
-          "max_gqa": 6,
-          "min_seq_q": 128,
-          "max_blocks": 2560,
-          "max_tokens": 2560,
-          "cfg": {"kind": "hash", "bm": 64, "max_gq": 32, "max_ratio": 5, "max_ucap": 5120}
-        },
-        {
-          "per_query": true,
-          "d": 256,
-          "max_gqa": 6,
-          "min_seq_q": 128,
-          "max_blocks": 2560,
-          "cfg": {"kind": "hash", "bm": 128, "max_gq": 32, "max_ratio": 5, "max_ucap": 5120}
-        },
-        {
-          "per_query": true,
-          "d": 256,
-          "max_gqa": 6,
-          "min_seq_q": 16,
-          "max_seq_q": 127,
-          "max_blocks": 2560,
-          "cfg": {"kind": "hash", "bm": 64, "max_gq": 32, "max_ratio": 5, "max_ucap": 5120}
-        },
-        {
-          "per_query": true,
-          "d": 256,
-          "min_gqa": 7,
-          "max_gqa": 8,
-          "min_seq_q": 128,
-          "max_blocks": 2560,
-          "max_tokens": 2560,
-          "cfg": {"kind": "hash", "bm": 128, "max_gq": 32, "max_ratio": 5, "max_ucap": 5120}
-        },
-        {
-          "per_query": true,
-          "d": 256,
-          "min_gqa": 7,
-          "max_gqa": 8,
-          "min_seq_q": 128,
-          "max_blocks": 2560,
-          "cfg": {"kind": "hash", "bm": 256, "max_gq": 32, "max_ratio": 5, "max_ucap": 5120}
-        },
-        {
-          "per_query": true,
-          "d": 256,
-          "min_gqa": 7,
-          "max_gqa": 8,
-          "min_seq_q": 16,
-          "max_seq_q": 127,
-          "max_blocks": 1024,
-          "max_tokens": 1024,
-          "cfg": {"kind": "hash", "bm": 64, "max_gq": 32, "max_ratio": 5, "max_ucap": 5120}
-        },
-        {
-          "per_query": true,
-          "d": 256,
-          "min_gqa": 7,
-          "max_gqa": 8,
-          "min_seq_q": 16,
-          "max_seq_q": 127,
-          "max_blocks": 1024,
-          "cfg": {"kind": "hash", "bm": 128, "max_gq": 32, "max_ratio": 5, "max_ucap": 5120}
-        },
-        {
-          "per_query": true,
-          "d": 256,
-          "min_gqa": 7,
-          "max_gqa": 8,
-          "min_seq_q": 16,
-          "max_seq_q": 127,
-          "max_blocks": 2560,
-          "max_tokens": 2560,
-          "cfg": {"kind": "hash", "bm": 64, "max_gq": 32, "max_ratio": 2, "max_ucap": 5120}
-        },
-        {
-          "per_query": true,
-          "d": 256,
-          "min_gqa": 7,
-          "max_gqa": 8,
-          "min_seq_q": 16,
-          "max_seq_q": 127,
-          "max_blocks": 2560,
-          "cfg": {"kind": "hash", "bm": 128, "max_gq": 32, "max_ratio": 2, "max_ucap": 5120}
-        },
-        {
-          "per_query": true,
-          "d": 256,
-          "min_gqa": 9,
-          "max_gqa": 16,
-          "min_seq_q": 128,
-          "max_blocks": 1024,
-          "max_tokens": 1024,
-          "cfg": {"kind": "hash", "bm": 128, "max_gq": 32, "max_ratio": 5, "max_ucap": 5120}
-        },
-        {
-          "per_query": true,
-          "d": 256,
-          "min_gqa": 9,
-          "max_gqa": 16,
-          "min_seq_q": 128,
-          "max_blocks": 1024,
-          "cfg": {"kind": "hash", "bm": 256, "max_gq": 32, "max_ratio": 5, "max_ucap": 5120}
-        },
-        {
-          "per_query": true,
-          "d": 256,
-          "min_gqa": 9,
-          "max_gqa": 16,
-          "min_seq_q": 128,
-          "max_blocks": 2560,
-          "max_tokens": 2560,
-          "cfg": {"kind": "hash", "bm": 128, "max_gq": 32, "max_ratio": 2, "max_ucap": 5120}
-        },
-        {
-          "per_query": true,
-          "d": 256,
-          "min_gqa": 9,
-          "max_gqa": 16,
-          "min_seq_q": 128,
-          "max_blocks": 2560,
-          "cfg": {"kind": "hash", "bm": 256, "max_gq": 32, "max_ratio": 2, "max_ucap": 5120}
-        },
-        {
-          "per_query": true,
-          "d": 256,
-          "min_gqa": 9,
-          "max_gqa": 16,
-          "min_seq_q": 16,
-          "max_seq_q": 127,
-          "max_blocks": 2560,
-          "max_tokens": 2560,
-          "cfg": {"kind": "hash", "bm": 128, "max_gq": 32, "max_ratio": 5, "max_ucap": 5120}
-        },
-        {
-          "per_query": true,
-          "d": 256,
-          "min_gqa": 9,
-          "max_gqa": 16,
-          "min_seq_q": 16,
-          "max_seq_q": 127,
-          "max_blocks": 2560,
-          "cfg": {"kind": "hash", "bm": 256, "max_gq": 32, "max_ratio": 5, "max_ucap": 5120}
-        },
-        {
-          "per_query": true,
-          "d": 256,
-          "max_gqa": 16,
-          "min_seq_q": 16,
-          "max_blocks": 4096,
-          "cfg": {"kind": "bitonic", "bm": 64, "max_gq": 16, "max_ratio": 2, "max_pad": 8192}
-        },
-        {"per_query": false, "d": 128, "max_gqa": 6, "min_seq_q": 128, "max_blocks": 8192, "cfg": {"kind": "shared", "bm": 128, "max_gq": 32}},
-        {
-          "per_query": false,
-          "d": 128,
-          "max_gqa": 6,
-          "min_seq_q": 2,
-          "max_seq_q": 127,
-          "max_blocks": 512,
-          "max_tokens": 512,
-          "cfg": {"kind": "shared", "bm": 64, "max_gq": 32}
-        },
-        {"per_query": false, "d": 128, "max_gqa": 6, "min_seq_q": 2, "max_seq_q": 127, "max_blocks": 8192, "cfg": {"kind": "shared", "bm": 128, "max_gq": 32}},
-        {"per_query": false, "d": 128, "min_gqa": 7, "max_gqa": 8, "min_seq_q": 128, "max_blocks": 8192, "cfg": {"kind": "shared", "bm": 256, "max_gq": 32}},
-        {
-          "per_query": false,
-          "d": 128,
-          "min_gqa": 7,
-          "max_gqa": 8,
-          "min_seq_q": 2,
-          "max_seq_q": 127,
-          "max_blocks": 512,
-          "max_tokens": 512,
-          "cfg": {"kind": "shared", "bm": 128, "max_gq": 32}
-        },
-        {
-          "per_query": false,
-          "d": 128,
-          "min_gqa": 7,
-          "max_gqa": 8,
-          "min_seq_q": 2,
-          "max_seq_q": 127,
-          "max_blocks": 8192,
-          "cfg": {"kind": "shared", "bm": 256, "max_gq": 32}
-        },
-        {"per_query": false, "d": 128, "min_gqa": 9, "max_gqa": 16, "min_seq_q": 2, "max_blocks": 8192, "cfg": {"kind": "shared", "bm": 256, "max_gq": 32}},
-        {"per_query": false, "d": 256, "max_gqa": 6, "min_seq_q": 2, "max_blocks": 8192, "cfg": {"kind": "shared", "bm": 128, "max_gq": 32}},
-        {"per_query": false, "d": 256, "min_gqa": 7, "max_gqa": 8, "min_seq_q": 128, "max_blocks": 8192, "cfg": {"kind": "shared", "bm": 256, "max_gq": 32}},
-        {
-          "per_query": false,
-          "d": 256,
-          "min_gqa": 7,
-          "max_gqa": 8,
-          "min_seq_q": 2,
-          "max_seq_q": 127,
-          "max_blocks": 2048,
-          "max_tokens": 2048,
-          "cfg": {"kind": "shared", "bm": 128, "max_gq": 32}
-        },
-        {
-          "per_query": false,
-          "d": 256,
-          "min_gqa": 7,
-          "max_gqa": 8,
-          "min_seq_q": 2,
-          "max_seq_q": 127,
-          "max_blocks": 8192,
-          "cfg": {"kind": "shared", "bm": 256, "max_gq": 32}
-        },
-        {"per_query": false, "d": 256, "min_gqa": 9, "max_gqa": 16, "min_seq_q": 128, "max_blocks": 8192, "cfg": {"kind": "shared", "bm": 256, "max_gq": 32}},
-        {
-          "per_query": false,
-          "d": 256,
-          "min_gqa": 9,
-          "max_gqa": 16,
-          "min_seq_q": 2,
-          "max_seq_q": 127,
-          "max_blocks": 512,
-          "max_tokens": 512,
-          "cfg": {"kind": "shared", "bm": 128, "max_gq": 32}
-        },
-        {
-          "per_query": false,
-          "d": 256,
-          "min_gqa": 9,
-          "max_gqa": 16,
-          "min_seq_q": 2,
-          "max_seq_q": 127,
-          "max_blocks": 8192,
-          "cfg": {"kind": "shared", "bm": 256, "max_gq": 32}
-        }
+        {"per_query": true, "d": 128, "max_gqa": 6, "min_seq_q": 16, "max_blocks": 512, "bm": 128},
+        {"per_query": true, "d": 128, "max_gqa": 6, "min_seq_q": 16, "max_blocks": 2560, "max_tokens": 2560, "bm": 64},
+        {"per_query": true, "d": 128, "max_gqa": 6, "min_seq_q": 16, "max_blocks": 2560, "bm": 128},
+        {"per_query": true, "d": 128, "min_gqa": 7, "max_gqa": 8, "min_seq_q": 128, "max_blocks": 512, "bm": 256},
+        {"per_query": true, "d": 128, "min_gqa": 7, "max_gqa": 8, "min_seq_q": 128, "max_blocks": 2560, "max_tokens": 2560, "bm": 128},
+        {"per_query": true, "d": 128, "min_gqa": 7, "max_gqa": 8, "min_seq_q": 128, "max_blocks": 2560, "bm": 256},
+        {"per_query": true, "d": 128, "min_gqa": 7, "max_gqa": 8, "min_seq_q": 16, "max_seq_q": 127, "max_blocks": 1024, "max_tokens": 1024, "bm": 128},
+        {"per_query": true, "d": 128, "min_gqa": 7, "max_gqa": 8, "min_seq_q": 16, "max_seq_q": 127, "max_blocks": 1024, "bm": 256},
+        {"per_query": true, "d": 128, "min_gqa": 7, "max_gqa": 8, "min_seq_q": 16, "max_seq_q": 127, "max_blocks": 2560, "max_tokens": 2560, "bm": 128},
+        {"per_query": true, "d": 128, "min_gqa": 7, "max_gqa": 8, "min_seq_q": 16, "max_seq_q": 127, "max_blocks": 2560, "bm": 256},
+        {"per_query": true, "d": 128, "min_gqa": 9, "max_gqa": 16, "min_seq_q": 16, "max_blocks": 2560, "bm": 256},
+        {"per_query": true, "d": 256, "max_gqa": 6, "min_seq_q": 128, "max_blocks": 2560, "max_tokens": 2560, "bm": 64},
+        {"per_query": true, "d": 256, "max_gqa": 6, "min_seq_q": 128, "max_blocks": 2560, "bm": 128},
+        {"per_query": true, "d": 256, "max_gqa": 6, "min_seq_q": 16, "max_seq_q": 127, "max_blocks": 2560, "bm": 64},
+        {"per_query": true, "d": 256, "min_gqa": 7, "max_gqa": 8, "min_seq_q": 128, "max_blocks": 2560, "max_tokens": 2560, "bm": 128},
+        {"per_query": true, "d": 256, "min_gqa": 7, "max_gqa": 8, "min_seq_q": 128, "max_blocks": 2560, "bm": 256},
+        {"per_query": true, "d": 256, "min_gqa": 7, "max_gqa": 8, "min_seq_q": 16, "max_seq_q": 127, "max_blocks": 2560, "max_tokens": 2560, "bm": 64},
+        {"per_query": true, "d": 256, "min_gqa": 7, "max_gqa": 8, "min_seq_q": 16, "max_seq_q": 127, "max_blocks": 2560, "bm": 128},
+        {"per_query": true, "d": 256, "min_gqa": 9, "max_gqa": 16, "min_seq_q": 128, "max_blocks": 1024, "max_tokens": 1024, "bm": 128},
+        {"per_query": true, "d": 256, "min_gqa": 9, "max_gqa": 16, "min_seq_q": 128, "max_blocks": 1024, "bm": 256},
+        {"per_query": true, "d": 256, "min_gqa": 9, "max_gqa": 16, "min_seq_q": 128, "max_blocks": 2560, "max_tokens": 2560, "bm": 128},
+        {"per_query": true, "d": 256, "min_gqa": 9, "max_gqa": 16, "min_seq_q": 128, "max_blocks": 2560, "bm": 256},
+        {"per_query": true, "d": 256, "min_gqa": 9, "max_gqa": 16, "min_seq_q": 16, "max_seq_q": 127, "max_blocks": 2560, "max_tokens": 2560, "bm": 128},
+        {"per_query": true, "d": 256, "min_gqa": 9, "max_gqa": 16, "min_seq_q": 16, "max_seq_q": 127, "max_blocks": 2560, "bm": 256},
+        {"per_query": true, "d": 256, "max_gqa": 16, "min_seq_q": 16, "max_blocks": 4096, "bm": 64},
+        {"per_query": false, "d": 128, "max_gqa": 6, "min_seq_q": 128, "max_blocks": 8192, "bm": 128},
+        {"per_query": false, "d": 128, "max_gqa": 6, "min_seq_q": 2, "max_seq_q": 127, "max_blocks": 512, "max_tokens": 512, "bm": 64},
+        {"per_query": false, "d": 128, "max_gqa": 6, "min_seq_q": 2, "max_seq_q": 127, "max_blocks": 8192, "bm": 128},
+        {"per_query": false, "d": 128, "min_gqa": 7, "max_gqa": 8, "min_seq_q": 128, "max_blocks": 8192, "bm": 256},
+        {"per_query": false, "d": 128, "min_gqa": 7, "max_gqa": 8, "min_seq_q": 2, "max_seq_q": 127, "max_blocks": 512, "max_tokens": 512, "bm": 128},
+        {"per_query": false, "d": 128, "min_gqa": 7, "max_gqa": 8, "min_seq_q": 2, "max_seq_q": 127, "max_blocks": 8192, "bm": 256},
+        {"per_query": false, "d": 128, "min_gqa": 9, "max_gqa": 16, "min_seq_q": 2, "max_blocks": 8192, "bm": 256},
+        {"per_query": false, "d": 256, "max_gqa": 6, "min_seq_q": 2, "max_blocks": 8192, "bm": 128},
+        {"per_query": false, "d": 256, "min_gqa": 7, "max_gqa": 8, "min_seq_q": 128, "max_blocks": 8192, "bm": 256},
+        {"per_query": false, "d": 256, "min_gqa": 7, "max_gqa": 8, "min_seq_q": 2, "max_seq_q": 127, "max_blocks": 512, "max_tokens": 512, "bm": 256},
+        {"per_query": false, "d": 256, "min_gqa": 7, "max_gqa": 8, "min_seq_q": 2, "max_seq_q": 127, "max_blocks": 2048, "max_tokens": 2048, "bm": 128},
+        {"per_query": false, "d": 256, "min_gqa": 7, "max_gqa": 8, "min_seq_q": 2, "max_seq_q": 127, "max_blocks": 8192, "bm": 256},
+        {"per_query": false, "d": 256, "min_gqa": 9, "max_gqa": 16, "min_seq_q": 128, "max_blocks": 8192, "bm": 256},
+        {"per_query": false, "d": 256, "min_gqa": 9, "max_gqa": 16, "min_seq_q": 2, "max_seq_q": 127, "max_blocks": 512, "max_tokens": 512, "bm": 128},
+        {"per_query": false, "d": 256, "min_gqa": 9, "max_gqa": 16, "min_seq_q": 2, "max_seq_q": 127, "max_blocks": 8192, "bm": 256}
       ]
     }
   }

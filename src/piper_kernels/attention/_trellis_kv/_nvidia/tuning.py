@@ -17,11 +17,7 @@ from piper_kernels._tuning_io import load_arch_tunings
 from .._tuning import (
     ReduceRule,
     Rule,
-    SparseUnionBitonicConfig,
-    SparseUnionConfig,
-    SparseUnionHashConfig,
     SparseUnionRule,
-    SparseUnionSharedConfig,
     SparseUnionTuning,
     TailConfig,
     clamp_sparse_union,
@@ -204,9 +200,6 @@ TAG_TYPES: Mapping[str, type] = MappingProxyType(
         "decode_m0": NvidiaDecodeM0Config,
         "prefill_m1": NvidiaPrefillM1Config,
         "prefill_m1_ws": NvidiaPrefillM1WSConfig,
-        "hash": SparseUnionHashConfig,
-        "bitonic": SparseUnionBitonicConfig,
-        "shared": SparseUnionSharedConfig,
     }
 )
 ARCH_TUNINGS: Mapping[str, NvidiaArchTuning] = load_arch_tunings(
@@ -471,11 +464,7 @@ __all__ = [
     "NvidiaTailTuning",
     "ReduceRule",
     "Rule",
-    "SparseUnionBitonicConfig",
-    "SparseUnionConfig",
-    "SparseUnionHashConfig",
     "SparseUnionRule",
-    "SparseUnionSharedConfig",
     "SparseUnionTuning",
     "TailConfig",
     "clamp_sparse_union",

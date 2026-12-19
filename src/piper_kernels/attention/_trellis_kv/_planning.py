@@ -341,7 +341,7 @@ def prepare_attention_stages[FrozenT: _FrozenTileConfig](
     base = compute_base_geometry(inp)
     union = (
         match_sparse_union(
-            sparse_union.rules,
+            sparse_union,
             head_dim=inp.head_dim,
             gqa=base.gqa,
             seq_q=inp.seq_q,
