@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from piper_kernels._triton.targets import AcceleratorTarget
 
-from .._planning import build_conv1d_plan, build_gdn_chunk_plan
+from .._planning import build_conv1d_plan, build_gdn_chunk_plan, build_gdn_recurrent_plan
 from ..contracts import (
     CausalConv1dInputs,
     CausalConv1dPlan,
@@ -13,12 +13,7 @@ from ..contracts import (
     GdnRecurrentInputs,
     GdnRecurrentPlan,
 )
-from .tuning import (
-    AmdArchTuning,
-    match_gdn_recurrent_config,
-    next_pow2,
-    resolve_arch_tuning,
-)
+from .tuning import AmdArchTuning, resolve_arch_tuning
 
 
 class AmdRecurrentBackend:
@@ -49,40 +44,7 @@ class AmdRecurrentBackend:
     ) -> GdnRecurrentPlan:
         """Resolve zero-spill RDNA4 recurrent GDN decode schedule for ``target``."""
         arch = self._resolve_arch(target)
-        cfg = match_gdn_recurrent_config(
-            arch.gdn_recurrent.rules,
-            block_k=inputs.block_k,
-            seq_len=inputs.seq_len,
-        )
-        rms_max = arch.gdn_recurrent.rms_norm_max_d_v
-        if inputs.block_k <= 64:
-            if cfg.prefer_full_rms_norm and inputs.has_rms_norm and 0 < inputs.d_v <= rms_max:
-                full_v = max(16, next_pow2(inputs.d_v))
-                num_warps = 8 if full_v > 64 else (4 if full_v > 32 else 2)
-                return GdnRecurrentPlan(block_v=full_v, num_warps=num_warps, lds_only_fences=True)
-            return GdnRecurrentPlan(
-                block_v=cfg.block_v, num_warps=cfg.num_warps, lds_only_fences=True
-            )
-        if inputs.block_k <= 128:
-            if inputs.has_rms_norm and 0 < inputs.d_v <= rms_max:
-                if inputs.d_v <= 64 or cfg.prefer_full_rms_norm:
-                    full_v = max(16, next_pow2(inputs.d_v))
-                    return GdnRecurrentPlan(
-                        block_v=full_v,
-                        num_warps=16 if full_v > 64 else 8,
-                        lds_only_fences=True,
-                    )
-                if cfg.fuse_norm_split_v:
-                    return GdnRecurrentPlan(
-                        block_v=32,
-                        num_warps=4,
-                        lds_only_fences=True,
-                        fuse_norm_split_v=True,
-                    )
-            return GdnRecurrentPlan(
-                block_v=cfg.block_v, num_warps=cfg.num_warps, lds_only_fences=True
-            )
-        return GdnRecurrentPlan(block_v=cfg.block_v, num_warps=cfg.num_warps, lds_only_fences=True)
+        return build_gdn_recurrent_plan(arch.gdn_recurrent.rules, inputs, lds_only_fences=True)
 
     def plan_gdn_chunk(
         self,

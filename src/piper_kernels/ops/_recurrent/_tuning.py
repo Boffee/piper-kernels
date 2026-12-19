@@ -11,6 +11,7 @@ CONV1D_WARP_COUNTS: tuple[int, ...] = (1, 2, 4, 8)
 
 GDN_BLOCK_V_VALUES: tuple[int, ...] = (16, 32, 64, 128)
 GDN_WARP_COUNTS: tuple[int, ...] = (2, 4, 8, 16)
+GDN_RECURRENT_BLOCK_K_VALUES: tuple[int, ...] = (16, 32, 64, 128, 256)
 GDN_CHUNK_DTYPE_KEYS: tuple[str, ...] = ("float16", "bfloat16", "float32")
 GDN_CHUNK_BLOCK_K_VALUES: tuple[int, ...] = (16, 32, 64, 128)
 GDN_CHUNK_PREP_BLOCK_T_VALUES: tuple[int, ...] = (8, 16, 32)
@@ -21,6 +22,32 @@ GDN_CHUNK_STAGE_COUNTS: tuple[int, ...] = (1, 2, 3, 4)
 def next_pow2(n: int) -> int:
     """Return the smallest power of two ``>= n`` for positive integer ``n``."""
     return 1 << (n - 1).bit_length() if n > 1 else 1
+
+
+def _check_int_choice(label: str, field: str, val: object, allowed: tuple[int, ...]) -> None:
+    if type(val) is not int or val not in allowed:
+        raise ValueError(f"{label}: {field} must be in {allowed}, got {val!r}")
+
+
+def _check_opt_int_choice(label: str, field: str, val: object, allowed: tuple[int, ...]) -> None:
+    if val is not None and (type(val) is not int or val not in allowed):
+        raise ValueError(f"{label}: {field} must be in {allowed} or None, got {val!r}")
+
+
+def _check_opt_pos_int(label: str, field: str, val: object) -> None:
+    if val is not None and (type(val) is not int or val < 1):
+        raise ValueError(f"{label}: {field} must be a positive int or None, got {val!r}")
+
+
+def _check_bool(label: str, field: str, val: object, *, optional: bool = False) -> None:
+    if (not optional or val is not None) and not isinstance(val, bool):
+        suffix = " or None" if optional else ""
+        raise ValueError(f"{label}: {field} must be a bool{suffix}, got {val!r}")
+
+
+def _check_catch_all(label: str, rule: object, fields: tuple[str, ...]) -> None:
+    if any(getattr(rule, name) is not None for name in fields):
+        raise ValueError(f"{label}: rules must end with an unconditional catch-all rule")
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,6 +76,34 @@ class Conv1dTuning:
 
 
 @dataclass(frozen=True, slots=True)
+class GdnRecurrentConfig:
+    """Static leaf launch knobs for ``gdn_recurrent_kernel``."""
+
+    block_v: int
+    num_warps: int
+    fuse_norm_split_v: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class GdnRecurrentRule:
+    """First-match ``(block_k, d_v, has_rms_norm, seq_len, n_h)`` rule for recurrent GDN."""
+
+    cfg: GdnRecurrentConfig
+    max_block_k: int | None = None
+    max_d_v: int | None = None
+    has_rms_norm: bool | None = None
+    max_seq_len: int | None = None
+    max_n_h: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class GdnRecurrentTuning:
+    """Ordered rule table for recurrent GDN decode."""
+
+    rules: tuple[GdnRecurrentRule, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class GdnChunkConfig:
     """Static leaf launch knobs for chunked GDN prefill kernels."""
 
@@ -68,12 +123,13 @@ class GdnChunkConfig:
 
 @dataclass(frozen=True, slots=True)
 class GdnChunkRule:
-    """First-match ``(dtype, block_k, d_v)`` rule selecting a ``GdnChunkConfig``."""
+    """First-match ``(dtype, block_k, d_v, n_h)`` rule selecting a ``GdnChunkConfig``."""
 
     cfg: GdnChunkConfig
     dtype: str | None = None
     max_block_k: int | None = None
     max_d_v: int | None = None
+    max_n_h: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,26 +141,10 @@ class GdnChunkTuning:
 
 def validate_conv1d_config(cfg: Conv1dConfig, *, label: str = "conv1d") -> None:
     """Validate physical and ABI invariants for one ``Conv1dConfig``."""
-    if type(cfg.block_c) is not int or cfg.block_c not in CONV1D_BLOCK_C_VALUES:
-        raise ValueError(
-            f"{label}: block_c must be in {CONV1D_BLOCK_C_VALUES}, got {cfg.block_c!r}"
-        )
-    if type(cfg.step_warps) is not int or cfg.step_warps not in CONV1D_WARP_COUNTS:
-        raise ValueError(
-            f"{label}: step_warps must be in {CONV1D_WARP_COUNTS}, got {cfg.step_warps!r}"
-        )
-    if (
-        type(cfg.prefill_block_t) is not int
-        or cfg.prefill_block_t not in CONV1D_PREFILL_BLOCK_T_VALUES
-    ):
-        raise ValueError(
-            f"{label}: prefill_block_t must be in {CONV1D_PREFILL_BLOCK_T_VALUES}, "
-            f"got {cfg.prefill_block_t!r}"
-        )
-    if type(cfg.prefill_warps) is not int or cfg.prefill_warps not in CONV1D_WARP_COUNTS:
-        raise ValueError(
-            f"{label}: prefill_warps must be in {CONV1D_WARP_COUNTS}, got {cfg.prefill_warps!r}"
-        )
+    _check_int_choice(label, "block_c", cfg.block_c, CONV1D_BLOCK_C_VALUES)
+    _check_int_choice(label, "step_warps", cfg.step_warps, CONV1D_WARP_COUNTS)
+    _check_int_choice(label, "prefill_block_t", cfg.prefill_block_t, CONV1D_PREFILL_BLOCK_T_VALUES)
+    _check_int_choice(label, "prefill_warps", cfg.prefill_warps, CONV1D_WARP_COUNTS)
 
 
 def validate_conv1d_tuning(tuning: Conv1dTuning, *, label: str = "conv1d") -> None:
@@ -112,21 +152,77 @@ def validate_conv1d_tuning(tuning: Conv1dTuning, *, label: str = "conv1d") -> No
     if not tuning.rules:
         raise ValueError(f"{label}: rules must be non-empty")
     for rule in tuning.rules:
-        if rule.max_channels is not None and (
-            type(rule.max_channels) is not int or rule.max_channels < 1
-        ):
-            raise ValueError(
-                f"{label}: max_channels must be a positive int or None, got {rule.max_channels!r}"
-            )
+        _check_opt_pos_int(label, "max_channels", rule.max_channels)
         validate_conv1d_config(rule.cfg, label=label)
-    if tuning.rules[-1].max_channels is not None:
-        raise ValueError(f"{label}: rules must end with an unconditional catch-all rule")
+    _check_catch_all(label, tuning.rules[-1], ("max_channels",))
 
 
 def match_conv1d_config(rules: Sequence[Conv1dRule], *, channels: int) -> Conv1dConfig:
     """Match the first ``Conv1dRule`` covering ``channels``."""
     for rule in rules:
         if rule.max_channels is None or channels <= rule.max_channels:
+            return rule.cfg
+    return rules[-1].cfg
+
+
+def validate_gdn_recurrent_config(cfg: GdnRecurrentConfig, *, label: str = "gdn_recurrent") -> None:
+    """Validate physical and ABI invariants for one ``GdnRecurrentConfig``."""
+    _check_int_choice(label, "block_v", cfg.block_v, GDN_BLOCK_V_VALUES)
+    _check_int_choice(label, "num_warps", cfg.num_warps, GDN_WARP_COUNTS)
+    _check_bool(label, "fuse_norm_split_v", cfg.fuse_norm_split_v)
+
+
+def validate_gdn_recurrent_tuning(
+    tuning: GdnRecurrentTuning, *, label: str = "gdn_recurrent"
+) -> None:
+    """Validate completeness and bounds for a ``GdnRecurrentTuning`` rule table."""
+    if not tuning.rules:
+        raise ValueError(f"{label}: rules must be non-empty")
+    for rule in tuning.rules:
+        _check_opt_int_choice(label, "max_block_k", rule.max_block_k, GDN_RECURRENT_BLOCK_K_VALUES)
+        _check_opt_pos_int(label, "max_d_v", rule.max_d_v)
+        _check_bool(label, "has_rms_norm", rule.has_rms_norm, optional=True)
+        _check_opt_pos_int(label, "max_seq_len", rule.max_seq_len)
+        _check_opt_pos_int(label, "max_n_h", rule.max_n_h)
+        validate_gdn_recurrent_config(rule.cfg, label=label)
+        if rule.cfg.fuse_norm_split_v and rule.has_rms_norm is False:
+            raise ValueError(
+                f"{label}: fuse_norm_split_v=True is unreachable with has_rms_norm=False"
+            )
+        if (
+            rule.cfg.fuse_norm_split_v
+            and rule.max_d_v is not None
+            and rule.cfg.block_v >= rule.max_d_v
+        ):
+            raise ValueError(
+                f"{label}: fuse_norm_split_v=True requires block_v < max_d_v, "
+                f"got block_v={rule.cfg.block_v}, max_d_v={rule.max_d_v}"
+            )
+    _check_catch_all(
+        label,
+        tuning.rules[-1],
+        ("max_block_k", "max_d_v", "has_rms_norm", "max_seq_len", "max_n_h"),
+    )
+
+
+def match_gdn_recurrent_config(
+    rules: Sequence[GdnRecurrentRule],
+    *,
+    block_k: int,
+    d_v: int,
+    has_rms_norm: bool = False,
+    seq_len: int = 1,
+    n_h: int = 1,
+) -> GdnRecurrentConfig:
+    """Match the first ``GdnRecurrentRule`` covering the recurrent shape inputs."""
+    for rule in rules:
+        if (
+            (rule.max_block_k is None or block_k <= rule.max_block_k)
+            and (rule.max_d_v is None or d_v <= rule.max_d_v)
+            and (rule.has_rms_norm is None or rule.has_rms_norm == has_rms_norm)
+            and (rule.max_seq_len is None or seq_len <= rule.max_seq_len)
+            and (rule.max_n_h is None or n_h <= rule.max_n_h)
+        ):
             return rule.cfg
     return rules[-1].cfg
 
@@ -147,10 +243,8 @@ def validate_gdn_chunk_config(cfg: GdnChunkConfig, *, label: str = "gdn_chunk") 
         ("out_stages", cfg.out_stages, GDN_CHUNK_STAGE_COUNTS),
     )
     for field_name, val, allowed in checks:
-        if type(val) is not int or val not in allowed:
-            raise ValueError(f"{label}: {field_name} must be in {allowed}, got {val!r}")
-    if not isinstance(cfg.out_pre_decay_q, bool):
-        raise ValueError(f"{label}: out_pre_decay_q must be a bool, got {cfg.out_pre_decay_q!r}")
+        _check_int_choice(label, field_name, val, allowed)
+    _check_bool(label, "out_pre_decay_q", cfg.out_pre_decay_q)
 
 
 def validate_gdn_chunk_tuning(tuning: GdnChunkTuning, *, label: str = "gdn_chunk") -> None:
@@ -162,21 +256,11 @@ def validate_gdn_chunk_tuning(tuning: GdnChunkTuning, *, label: str = "gdn_chunk
             raise ValueError(
                 f"{label}: dtype must be in {GDN_CHUNK_DTYPE_KEYS} or None, got {rule.dtype!r}"
             )
-        if rule.max_block_k is not None and (
-            type(rule.max_block_k) is not int or rule.max_block_k not in GDN_CHUNK_BLOCK_K_VALUES
-        ):
-            raise ValueError(
-                f"{label}: max_block_k must be in {GDN_CHUNK_BLOCK_K_VALUES} or None, "
-                f"got {rule.max_block_k!r}"
-            )
-        if rule.max_d_v is not None and (type(rule.max_d_v) is not int or rule.max_d_v < 1):
-            raise ValueError(
-                f"{label}: max_d_v must be a positive int or None, got {rule.max_d_v!r}"
-            )
+        _check_opt_int_choice(label, "max_block_k", rule.max_block_k, GDN_CHUNK_BLOCK_K_VALUES)
+        _check_opt_pos_int(label, "max_d_v", rule.max_d_v)
+        _check_opt_pos_int(label, "max_n_h", rule.max_n_h)
         validate_gdn_chunk_config(rule.cfg, label=label)
-    last = tuning.rules[-1]
-    if last.dtype is not None or last.max_block_k is not None or last.max_d_v is not None:
-        raise ValueError(f"{label}: rules must end with an unconditional catch-all rule")
+    _check_catch_all(label, tuning.rules[-1], ("dtype", "max_block_k", "max_d_v", "max_n_h"))
 
 
 def match_gdn_chunk_config(
@@ -185,13 +269,15 @@ def match_gdn_chunk_config(
     dtype: str,
     block_k: int,
     d_v: int,
+    n_h: int = 1,
 ) -> GdnChunkConfig:
-    """Match the first ``GdnChunkRule`` covering ``(dtype, block_k, d_v)``."""
+    """Match the first ``GdnChunkRule`` covering ``(dtype, block_k, d_v, n_h)``."""
     for rule in rules:
         if (
             (rule.dtype is None or rule.dtype == dtype)
             and (rule.max_block_k is None or block_k <= rule.max_block_k)
             and (rule.max_d_v is None or d_v <= rule.max_d_v)
+            and (rule.max_n_h is None or n_h <= rule.max_n_h)
         ):
             return rule.cfg
     return rules[-1].cfg
@@ -207,6 +293,7 @@ __all__ = [
     "GDN_CHUNK_PREP_BLOCK_T_VALUES",
     "GDN_CHUNK_STAGE_COUNTS",
     "GDN_CHUNK_WY_BLOCK_D_VALUES",
+    "GDN_RECURRENT_BLOCK_K_VALUES",
     "GDN_WARP_COUNTS",
     "Conv1dConfig",
     "Conv1dRule",
@@ -214,11 +301,17 @@ __all__ = [
     "GdnChunkConfig",
     "GdnChunkRule",
     "GdnChunkTuning",
+    "GdnRecurrentConfig",
+    "GdnRecurrentRule",
+    "GdnRecurrentTuning",
     "match_conv1d_config",
     "match_gdn_chunk_config",
+    "match_gdn_recurrent_config",
     "next_pow2",
     "validate_conv1d_config",
     "validate_conv1d_tuning",
     "validate_gdn_chunk_config",
     "validate_gdn_chunk_tuning",
+    "validate_gdn_recurrent_config",
+    "validate_gdn_recurrent_tuning",
 ]
