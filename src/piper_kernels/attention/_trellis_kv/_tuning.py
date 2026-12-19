@@ -19,40 +19,6 @@ class TailConfig:
     stages: int
 
 
-@dataclass(frozen=True, slots=True)
-class SparseUnionHashConfig:
-    """Per-query SMEM/LDS lock-free hash-table sparse block union config."""
-
-    bm: int
-    max_gq: int
-    max_ratio: int
-    max_ucap: int
-
-
-@dataclass(frozen=True, slots=True)
-class SparseUnionBitonicConfig:
-    """Per-query Triton bitonic-sort sparse block union fallback config."""
-
-    bm: int
-    max_gq: int
-    max_ratio: int
-    max_pad: int
-
-
-@dataclass(frozen=True, slots=True)
-class SparseUnionSharedConfig:
-    """1-D shared-route windowed sparse union config (ratio = 1)."""
-
-    bm: int
-    max_gq: int
-    min_rows: int = 17
-
-
-type SparseUnionConfig = (
-    SparseUnionHashConfig | SparseUnionBitonicConfig | SparseUnionSharedConfig | None
-)
-
-
 # ---------------------------------------------------------------------------
 # Flat first-match-wins tuning rules and shared containers
 # ---------------------------------------------------------------------------
@@ -75,12 +41,11 @@ class ReduceRule[T]:
     max_split_k: int | None = None
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, kw_only=True)
 class SparseUnionRule:
-    """First-match-wins sparse-union rule over ``(per_query, d, gqa, seq_q, blocks, tokens)``."""
+    """First-match sparse-union rule mapping shape bounds to target ``bm``."""
 
     per_query: bool
-    cfg: SparseUnionConfig
     d: int | None = None
     min_gqa: int | None = None
     max_gqa: int | None = None
@@ -88,14 +53,19 @@ class SparseUnionRule:
     max_seq_q: int | None = None
     max_blocks: int | None = None
     max_tokens: int | None = None
+    bm: int | None
 
 
 @dataclass(frozen=True, slots=True)
 class SparseUnionTuning:
-    """Sparse-union bitonic fallback warp cap and first-match rule table."""
+    """Sparse-union hardware limits and first-match ``bm`` rule table."""
 
     max_warps: int
+    hash_max_ucap: int
+    bitonic_max_pad: int
     rules: tuple[SparseUnionRule, ...]
+    hash_max_ratio: int = 5
+    shared_min_rows: int = 17
 
 
 # ---------------------------------------------------------------------------
@@ -140,40 +110,39 @@ def _shrink_bm(target_bm: int, active_rows: int) -> int:
 
 
 def clamp_sparse_union(
-    cfg: SparseUnionConfig,
+    su: SparseUnionTuning,
+    bm: int | None,
     *,
     gqa: int,
     seq_q: int,
     max_blocks: int,
+    per_query: bool,
 ) -> tuple[int, int, int, bool] | None:
-    """Apply physical tile, sequence, and SMEM/LDS capacity clamps to a matched union config.
+    """Apply physical tile, sequence, and SMEM/LDS capacity clamps to a matched ``bm``.
 
     Returns ``(group_q, block_m, max_ratio, use_hash)`` or ``None`` when union is skipped.
     """
-    if gqa < 1 or seq_q < 1 or max_blocks < 1:
+    if bm is None or gqa < 1 or seq_q < 1 or max_blocks < 1:
         return None
     result: tuple[int, int, int, bool] | None = None
-    match cfg:
-        case None:
-            result = None
-        case SparseUnionSharedConfig(bm=bm, max_gq=max_gq, min_rows=min_rows):
-            group_q = min(max_gq, bm // gqa, seq_q)
-            if seq_q * gqa >= min_rows and group_q >= 2:
-                result = (group_q, _shrink_bm(bm, group_q * gqa), 1, False)
-        case SparseUnionHashConfig(bm=bm, max_gq=max_gq, max_ratio=max_r, max_ucap=cap):
-            group_q = min(max_gq, bm // gqa, seq_q)
-            ratio = min(group_q, max_r, cap // max_blocks)
-            if group_q >= 2 and ratio >= 2:
-                result = (group_q, _shrink_bm(bm, group_q * gqa), ratio, True)
-        case SparseUnionBitonicConfig(bm=bm, max_gq=max_gq, max_ratio=max_r, max_pad=max_pad):
-            group_q = min(max_gq, bm // gqa, seq_q, max_pad // max_blocks)
-            ratio = min(group_q, max_r)
-            if group_q >= 2 and ratio >= 2:
-                result = (group_q, _shrink_bm(bm, group_q * gqa), ratio, False)
+    if not per_query:
+        group_q = min(32, bm // gqa, seq_q)
+        if seq_q * gqa >= su.shared_min_rows and group_q >= 2:
+            result = (group_q, _shrink_bm(bm, group_q * gqa), 1, False)
+    elif max_blocks * 2 <= su.hash_max_ucap:
+        group_q = min(32, bm // gqa, seq_q)
+        ratio = min(group_q, su.hash_max_ratio, su.hash_max_ucap // max_blocks)
+        if group_q >= 2 and ratio >= 2:
+            result = (group_q, _shrink_bm(bm, group_q * gqa), ratio, True)
+    elif max_blocks * 2 <= su.bitonic_max_pad:
+        group_q = min(16, bm // gqa, seq_q, su.bitonic_max_pad // max_blocks)
+        ratio = min(group_q, 2)
+        if group_q >= 2 and ratio >= 2:
+            result = (group_q, _shrink_bm(bm, group_q * gqa), ratio, False)
     return result
 
 
-def match_sparse_union_config(
+def match_sparse_union_bm(
     rules: tuple[SparseUnionRule, ...],
     *,
     head_dim: int,
@@ -182,8 +151,8 @@ def match_sparse_union_config(
     max_blocks: int,
     per_query: bool,
     block_tokens: int = 1,
-) -> SparseUnionConfig:
-    """Return the first matching ``SparseUnionConfig`` before physical clamps."""
+) -> int | None:
+    """Return the first matching rule's target ``bm`` before physical clamps (or ``None``)."""
     if gqa < 1 or seq_q < 1 or max_blocks < 1 or block_tokens < 1:
         return None
     tokens = max_blocks * block_tokens
@@ -200,12 +169,12 @@ def match_sparse_union_config(
             continue
         if rule.max_tokens is not None and tokens > rule.max_tokens:
             continue
-        return rule.cfg
+        return rule.bm
     return None
 
 
 def match_sparse_union(
-    rules: tuple[SparseUnionRule, ...],
+    su: SparseUnionTuning,
     *,
     head_dim: int,
     gqa: int,
@@ -214,9 +183,9 @@ def match_sparse_union(
     per_query: bool,
     block_tokens: int = 1,
 ) -> tuple[int, int, int, bool] | None:
-    """Match the first ``SparseUnionRule`` and apply physical tile/capacity clamps."""
-    cfg = match_sparse_union_config(
-        rules,
+    """Match the first ``SparseUnionRule`` in ``su`` and apply physical tile/capacity clamps."""
+    bm = match_sparse_union_bm(
+        su.rules,
         head_dim=head_dim,
         gqa=gqa,
         seq_q=seq_q,
@@ -224,7 +193,9 @@ def match_sparse_union(
         per_query=per_query,
         block_tokens=block_tokens,
     )
-    return clamp_sparse_union(cfg, gqa=gqa, seq_q=seq_q, max_blocks=max_blocks)
+    return clamp_sparse_union(
+        su, bm, gqa=gqa, seq_q=seq_q, max_blocks=max_blocks, per_query=per_query
+    )
 
 
 def is_power_of_2(n: int) -> bool:
@@ -295,49 +266,39 @@ def validate_sparse_union_tuning(
     max_hash_ucap: int,
     vendor: str,
 ) -> None:
-    """Validate warp bounds and SMEM/LDS hash or bitonic limits for ``SparseUnionTuning``."""
+    """Validate hardware bounds and rule tile targets for ``SparseUnionTuning``."""
     if su.max_warps < 1 or su.max_warps > 16 or not is_power_of_2(su.max_warps):
         raise ValueError(
             f"sparse_union.max_warps must be a power of 2 in 1..16, got {su.max_warps}"
         )
+    if not 1 <= su.hash_max_ucap <= max_hash_ucap:
+        raise ValueError(
+            f"Invalid {vendor} sparse_union.hash_max_ucap: {su.hash_max_ucap} "
+            f"(must be in 1..{max_hash_ucap})"
+        )
+    if su.hash_max_ratio < 2:
+        raise ValueError(f"Invalid {vendor} sparse_union.hash_max_ratio: {su.hash_max_ratio}")
+    if su.bitonic_max_pad != 0 and (
+        su.bitonic_max_pad < 32 or not is_power_of_2(su.bitonic_max_pad)
+    ):
+        raise ValueError(f"Invalid {vendor} sparse_union.bitonic_max_pad: {su.bitonic_max_pad}")
+    if su.shared_min_rows < 1:
+        raise ValueError(f"Invalid {vendor} sparse_union.shared_min_rows: {su.shared_min_rows}")
     for rule in su.rules:
         if (rule.max_blocks is not None and rule.max_blocks < 1) or (
             rule.max_tokens is not None and rule.max_tokens < 1
         ):
             raise ValueError(f"Invalid {vendor} SparseUnionRule block/token bounds: {rule}")
-        match rule.cfg:
-            case None:
-                pass
-            case SparseUnionHashConfig(bm=bm, max_gq=gq, max_ratio=mr, max_ucap=cap):
-                if (
-                    bm not in allowed_bms
-                    or not 2 <= gq <= 32
-                    or mr < 2
-                    or not 1 <= cap <= max_hash_ucap
-                ):
-                    raise ValueError(f"Invalid {vendor} SparseUnionHashConfig: {rule.cfg}")
-            case SparseUnionBitonicConfig(bm=bm, max_gq=gq, max_ratio=mr, max_pad=pad):
-                if (
-                    bm not in allowed_bms
-                    or not 2 <= gq <= 16
-                    or mr < 2
-                    or pad < 32
-                    or not is_power_of_2(pad)
-                ):
-                    raise ValueError(f"Invalid {vendor} SparseUnionBitonicConfig: {rule.cfg}")
-            case SparseUnionSharedConfig(bm=bm, max_gq=gq, min_rows=min_rows):
-                if bm not in allowed_bms or not 2 <= gq <= 32 or min_rows < 1:
-                    raise ValueError(f"Invalid {vendor} SparseUnionSharedConfig: {rule.cfg}")
+        if rule.bm is not None and rule.bm not in allowed_bms:
+            raise ValueError(
+                f"Invalid {vendor} SparseUnionRule bm={rule.bm} (allowed: {allowed_bms}): {rule}"
+            )
 
 
 __all__ = [
     "ReduceRule",
     "Rule",
-    "SparseUnionBitonicConfig",
-    "SparseUnionConfig",
-    "SparseUnionHashConfig",
     "SparseUnionRule",
-    "SparseUnionSharedConfig",
     "SparseUnionTuning",
     "TailConfig",
     "clamp_sparse_union",
@@ -345,7 +306,7 @@ __all__ = [
     "is_power_of_2",
     "match_rule",
     "match_sparse_union",
-    "match_sparse_union_config",
+    "match_sparse_union_bm",
     "match_split_k_rule",
     "validate_head_dim_rules",
     "validate_reduce_catchall",

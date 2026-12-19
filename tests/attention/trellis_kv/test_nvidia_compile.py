@@ -1396,6 +1396,7 @@ def test_trellis_kv_nvidia_sparse_union_and_encoder_plan() -> None:
             q_heads=8,
             max_pages=256,
             max_blocks=256,
+            block_tokens=4,
             is_sparse=True,
             sparse_per_query=True,
         ),
@@ -1411,7 +1412,7 @@ def test_trellis_kv_nvidia_sparse_union_and_encoder_plan() -> None:
     assert sm12_hash32.prep_kwargs == {}
     assert "pdl_wait" not in sm12_hash32.frozen_pass.kwargs
 
-    # 64K SMEM hash table (2560 < u_cap <= 5120).
+    # 64K SMEM hash table (2560 < u_cap <= 5120); bt=1 at the same max_blocks opts out on sm120.
     sm12_hash64 = sm120_be.plan(
         make_attention_inputs(
             inputs_cls,
@@ -1419,6 +1420,7 @@ def test_trellis_kv_nvidia_sparse_union_and_encoder_plan() -> None:
             q_heads=8,
             max_pages=512,
             max_blocks=1536,
+            block_tokens=4,
             is_sparse=True,
             sparse_per_query=True,
         ),
@@ -1427,14 +1429,29 @@ def test_trellis_kv_nvidia_sparse_union_and_encoder_plan() -> None:
     assert sm12_hash64.use_sparse_union is True
     assert sm12_hash64.hash_union is not None
     assert sm12_hash64.hash_union.kwargs["hash_cap"] == 8192
+    sm12_bt1_optout = sm120_be.plan(
+        make_attention_inputs(
+            inputs_cls,
+            seq_q=64,
+            q_heads=8,
+            max_pages=512,
+            max_blocks=1536,
+            block_tokens=1,
+            is_sparse=True,
+            sparse_per_query=True,
+        ),
+        num_sms=170,
+    )
+    assert sm12_bt1_optout.use_sparse_union is False
 
     # Above 64K SMEM hash cap: bitonic union (16-warp cap); ratio == group_q needs no fallback.
     sm12_bitonic_exact = sm120_be.plan(
         make_attention_inputs(
             inputs_cls,
-            seq_q=64,
+            seq_q=256,
             max_pages=512,
             max_blocks=4096,
+            block_tokens=4,
             is_sparse=True,
             sparse_per_query=True,
         ),
@@ -1450,14 +1467,16 @@ def test_trellis_kv_nvidia_sparse_union_and_encoder_plan() -> None:
     sm12_bitonic_fb = sm120_be.plan(
         make_attention_inputs(
             inputs_cls,
-            seq_q=64,
+            seq_q=256,
             max_pages=512,
             max_blocks=2600,
+            block_tokens=4,
             is_sparse=True,
             sparse_per_query=True,
         ),
         num_sms=170,
     )
+    assert sm12_bitonic_fb.use_sparse_union is True
     assert sm12_bitonic_fb.hash_union is None
     assert sm12_bitonic_fb.fallback_pass is not None
 

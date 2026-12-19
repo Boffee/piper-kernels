@@ -17,11 +17,7 @@ from piper_kernels._tuning_io import load_arch_tunings
 from .._tuning import (
     ReduceRule,
     Rule,
-    SparseUnionBitonicConfig,
-    SparseUnionConfig,
-    SparseUnionHashConfig,
     SparseUnionRule,
-    SparseUnionSharedConfig,
     SparseUnionTuning,
     TailConfig,
     clamp_sparse_union,
@@ -157,9 +153,6 @@ TAG_TYPES: Mapping[str, type] = MappingProxyType(
     {
         "decode_m0": AmdDecodeM0Config,
         "prefill_m1": AmdPrefillM1Config,
-        "hash": SparseUnionHashConfig,
-        "bitonic": SparseUnionBitonicConfig,
-        "shared": SparseUnionSharedConfig,
     }
 )
 ARCH_TUNINGS: Mapping[str, AmdArchTuning] = load_arch_tunings(
@@ -312,11 +305,7 @@ __all__ = [
     "AmdTailTuning",
     "ReduceRule",
     "Rule",
-    "SparseUnionBitonicConfig",
-    "SparseUnionConfig",
-    "SparseUnionHashConfig",
     "SparseUnionRule",
-    "SparseUnionSharedConfig",
     "SparseUnionTuning",
     "TailConfig",
     "clamp_sparse_union",

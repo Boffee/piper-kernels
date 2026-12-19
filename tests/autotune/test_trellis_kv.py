@@ -30,27 +30,23 @@ def test_writable_trellis_kv_sparse_union_and_encoder_roundtrip() -> None:
     with pytest.raises(KeyError, match="Unsupported tuning target"):
         engine.resolve_tuning_arch(nv_stages.nv_tuning, AcceleratorTarget("cuda", "sm90"))
 
-    # Regression: mid-tier Hash winner followed by None/Bitonic must not extrapolate max_ucap // 2
-    # past blk_tiers[idx + 1], and d=256 merged tail runs must not pop against split d=128 runs.
+    # Regression: mid-tier bm winner followed by None must not extrapolate past next tier, and
+    # diverging bt=1 vs bt=4 at blks=2048 must round-trip via max_tokens without shadowing bt=4.
     nv_t = nv_stages.nv_tuning
-    hash_256 = nv_t.SparseUnionHashConfig(bm=64, max_gq=16, max_ratio=8, max_ucap=5120)
-    bitonic = nv_t.SparseUnionBitonicConfig(bm=64, max_gq=16, max_ratio=2, max_pad=8192)
-    shared_64 = nv_t.SparseUnionSharedConfig(bm=64, max_gq=32)
-    shared_128 = nv_t.SparseUnionSharedConfig(bm=128, max_gq=32)
 
     def _pick_sparse_union_edge(
         _base: object, shape: tuple[bool, int, int, int, int, int]
-    ) -> nv_t.SparseUnionConfig:
+    ) -> int | None:
         pq, d, gqa, sq, blks, bt = shape
         if pq:
             if blks == 256:
-                return hash_256
+                return 64
             if blks == 2048 and bt == 1 and gqa == 16 and d == 256:
-                return nv_t.SparseUnionHashConfig(bm=128, max_gq=16, max_ratio=2, max_ucap=5120)
-            return bitonic if (gqa == 4 and blks == 512) else None
+                return 128
+            return 64 if (gqa == 4 and blks == 512) else None
         if d == 128 and gqa == 4 and sq == 256 and blks == 512 and bt == 1:
-            return shared_64
-        return shared_128
+            return 64
+        return 128
 
     rebuilt_su, _ = assert_stage_roundtrip(
         nv_stages.SPARSE_UNION,
@@ -59,9 +55,7 @@ def test_writable_trellis_kv_sparse_union_and_encoder_roundtrip() -> None:
     )
     # Diverging bt=1 vs bt=4 at blks=2048 round-trips cleanly via max_tokens without shadowing bt=4.
     assert nv_stages.SPARSE_UNION.prod_cfg is not None
-    assert nv_stages.SPARSE_UNION.prod_cfg(
-        rebuilt_su, (True, 256, 16, 256, 2048, 1)
-    ) == nv_t.SparseUnionHashConfig(bm=128, max_gq=16, max_ratio=2, max_ucap=5120)
+    assert nv_stages.SPARSE_UNION.prod_cfg(rebuilt_su, (True, 256, 16, 256, 2048, 1)) == 128
     assert nv_stages.SPARSE_UNION.prod_cfg(rebuilt_su, (True, 256, 16, 256, 2048, 4)) is None
 
     # Regression: bpw=3 medium_1pair (benchmarked at 30 pps) must round-trip when distinct from

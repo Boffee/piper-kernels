@@ -768,13 +768,18 @@ def stage_coverage_summary() -> list[tuple[str, str, str]]:
 # or CPU-fallback tests and are intentionally not swept as runtime performance knobs.
 _INVARIANT_LEAF_FIELDS: frozenset[str] = frozenset(
     {
+        "bitonic_max_pad",
         "boundaries",
         "default_sm_count",
         "default_target_ctas",
         "enable_128m_fast_path",
         "fallback",
+        "hash_max_ratio",
+        "hash_max_ucap",
         "lds_only_fences",
+        "max_warps",
         "residual_kernels",
+        "shared_min_rows",
         "swiglu_kernels",
         "use_int8_accumulator_seed",
     }
