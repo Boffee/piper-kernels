@@ -273,11 +273,11 @@ def _gdn_step_f32(
 ) -> torch.Tensor:
     if g_t is not None:
         s = s * torch.exp(g_t).unsqueeze(-1).unsqueeze(-1)
-    if k_t.ndim == 4:
-        for p in range(k_t.shape[2]):
-            s = _gdn_rank1_update_f32(s, k_t[:, :, p, :], v_t[:, :, p, :], beta_t[:, :, p])
-        return s
-    return _gdn_rank1_update_f32(s, k_t, v_t, beta_t)
+    if k_t.ndim == 3:
+        return _gdn_rank1_update_f32(s, k_t, v_t, beta_t)
+    for p in range(k_t.shape[2]):
+        s = _gdn_rank1_update_f32(s, k_t[:, :, p, :], v_t[:, :, p, :], beta_t[:, :, p])
+    return s
 
 
 def _replay_gdn_pending(

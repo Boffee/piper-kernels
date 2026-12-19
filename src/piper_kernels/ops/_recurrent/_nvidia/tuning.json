@@ -11,8 +11,8 @@
       "rms_norm_max_d_v": 64,
       "rules": [
         {"max_block_k": 64, "cfg": {"block_v": 32, "num_warps": 2, "prefer_full_rms_norm": true}},
-        {"max_block_k": 128, "cfg": {"block_v": 16, "num_warps": 2, "wide_v_verify_or_many_heads": true}},
-        {"cfg": {"block_v": 16, "num_warps": 4}}
+        {"max_block_k": 128, "cfg": {"block_v": 16, "num_warps": 4}},
+        {"cfg": {"block_v": 16, "num_warps": 8}}
       ]
     },
     "gdn_chunk": {
@@ -21,22 +21,11 @@
         {
           "dtype": "bfloat16",
           "max_block_k": 64,
-          "max_d_v": 64,
           "cfg": {"prep_block_t": 16, "scan_block_v": 32, "scan_warps": 4, "scan_stages": 2, "out_pre_decay_q": true, "out_block_k": 32, "out_block_v": 64, "out_stages": 3}
         },
         {
           "dtype": "bfloat16",
-          "max_block_k": 64,
-          "cfg": {"prep_block_t": 16, "scan_block_v": 32, "scan_warps": 4, "scan_stages": 2, "out_pre_decay_q": true, "out_block_k": 32, "out_block_v": 128, "out_stages": 3}
-        },
-        {
-          "dtype": "bfloat16",
-          "max_d_v": 64,
           "cfg": {"prep_block_t": 16, "scan_block_v": 16, "scan_warps": 4, "scan_stages": 2, "out_pre_decay_q": true, "out_block_k": 32, "out_block_v": 64, "out_stages": 3}
-        },
-        {
-          "dtype": "bfloat16",
-          "cfg": {"prep_block_t": 16, "scan_block_v": 16, "scan_warps": 4, "scan_stages": 2, "out_pre_decay_q": true, "out_block_k": 32, "out_block_v": 128, "out_stages": 3}
         },
         {"max_block_k": 64, "cfg": {"prep_block_t": 16, "scan_block_v": 32, "scan_warps": 4, "scan_stages": 2, "out_block_k": 32, "out_block_v": 64, "out_stages": 2}},
         {"cfg": {"prep_block_t": 16, "scan_block_v": 16, "scan_warps": 4, "scan_stages": 2, "out_block_k": 32, "out_block_v": 64, "out_stages": 2}}
@@ -46,6 +35,14 @@
   "sm86": {
     "inherits": "sm80",
     "provenance": {"source": "manual"},
+    "gdn_recurrent": {
+      "rms_norm_max_d_v": 64,
+      "rules": [
+        {"max_block_k": 64, "cfg": {"block_v": 32, "num_warps": 2, "prefer_full_rms_norm": true}},
+        {"max_block_k": 128, "cfg": {"block_v": 16, "num_warps": 2, "wide_v_verify_or_many_heads": true}},
+        {"cfg": {"block_v": 16, "num_warps": 4}}
+      ]
+    },
     "gdn_chunk": {
       "rules": [
         {"dtype": "float32", "cfg": {"prep_block_t": 16, "wy_warps": 4, "out_block_v": 32}},

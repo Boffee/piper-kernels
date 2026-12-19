@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
-
 from piper_kernels._triton.targets import AcceleratorTarget
 
 from .._planning import build_conv1d_plan, build_gdn_chunk_plan
@@ -93,15 +91,7 @@ class AmdRecurrentBackend:
     ) -> GdnChunkPlan:
         """Resolve zero-spill RDNA4 chunked GDN prefill schedule for ``target``."""
         arch = self._resolve_arch(target)
-        plan = build_gdn_chunk_plan(arch.gdn_chunk.rules, inputs, lds_only_fences=True)
-        # Multi-step WY and output loops carry per-step pointers/decay alongside wide tiles;
-        # use 8 warps on wide tiles so RDNA4 stays zero-spill without changing n_h=1 tuning.
-        if inputs.is_multi_step:
-            wy_warps = max(plan.wy_warps, 8) if plan.wy_block_d >= 128 else plan.wy_warps
-            out_warps = max(plan.out_warps, 8) if plan.out_block_v >= 64 else plan.out_warps
-            if wy_warps != plan.wy_warps or out_warps != plan.out_warps:
-                return replace(plan, wy_warps=wy_warps, out_warps=out_warps)
-        return plan
+        return build_gdn_chunk_plan(arch.gdn_chunk.rules, inputs, lds_only_fences=True)
 
 
 def make_backend(arch: AmdArchTuning | None = None) -> AmdRecurrentBackend:

@@ -15,6 +15,14 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels.ops` (**breaking pre-1.0**, #772): generalized `gated_delta_net`
+  (`piper_kernels::gated_delta_net`) to multi-step Gated DeltaProduct (`n_h >= 1` via 5-D
+  `[B, T, H, n_h, D]` `key`/`value` and 4-D `[B, T, H_v, n_h]` `beta` + pending buffers, with
+  asymmetric fused `causal_conv1d` over `(1 + n_h) * H_k * D_k + n_h * H_v * D_v` channels) across
+  the unified chunked WY prefill and recurrent kernels, and added optional
+  `decay_lower_bound: float | None = None` (`<= 0`) log-decay clamping to `gated_delta_net` and
+  `softplus_decay_gates` (`piper_kernels::softplus_decay_gates`) on NVIDIA (`sm80`–`sm121`) and AMD
+  RDNA4 (`gfx1200`/`gfx1201`).
 - `piper_kernels.attention` (**breaking pre-1.0**, #772): renamed `trellis_attention_decode`
   (`piper_kernels::trellis_attention_decode`) to `trellis_attention`
   (`piper_kernels::trellis_attention`), generalized sparse block size from hardcoded `4` to

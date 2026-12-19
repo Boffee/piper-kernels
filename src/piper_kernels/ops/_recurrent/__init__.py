@@ -1,4 +1,4 @@
-"""Reusable recurrent and sequence operators (causal conv1d, Gated DeltaNet, decay gates).
+"""Reusable recurrent and sequence operators (causal conv1d, Gated DeltaNet/DeltaProduct, gates).
 
 - ``ops.py``: public entrypoints (``causal_conv1d``, ``gated_delta_net``, ``softplus_decay_gates``)
 - ``validation.py``: compile-safe scalar/tensor metadata, shape, dtype, aliasing, and device checks

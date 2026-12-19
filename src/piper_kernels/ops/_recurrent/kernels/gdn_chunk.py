@@ -26,6 +26,46 @@ def _dot_acc(lhs, rhs, acc, *, is_fp32: tl.constexpr):
 
 
 @triton.jit
+def _load_chunk_g_cumsum(
+    g_head_ptr,
+    a_log_ptr,
+    dt_bias_ptr,
+    hv,
+    tok_t,
+    g_mask,
+    decay_lower_bound,
+    stride_gt,
+    stride_alog,
+    stride_dt,
+    *,
+    fuse_softplus: tl.constexpr,
+    has_dt_bias: tl.constexpr,
+    has_decay_lower_bound: tl.constexpr,
+):
+    """Load, transform, clamp (``-104`` exp-underflow floor), and cumsum one chunk's log-decay."""
+    g_val = tl.load(g_head_ptr + tok_t * stride_gt, mask=g_mask, other=0.0).to(tl.float32)
+    neg_exp_alog = (
+        -tl.exp(tl.load(a_log_ptr + hv * stride_alog).to(tl.float32)) if fuse_softplus else 0.0
+    )
+    dt_val = (
+        tl.load(dt_bias_ptr + hv * stride_dt).to(tl.float32)
+        if (fuse_softplus and has_dt_bias)
+        else 0.0
+    )
+    g_val = _eval_decay_f32(
+        g_val,
+        neg_exp_alog,
+        dt_val,
+        decay_lower_bound,
+        fuse_softplus=fuse_softplus,
+        has_dt_bias=has_dt_bias,
+        has_decay_lower_bound=has_decay_lower_bound,
+    )
+    # Clamp at FP32 exp underflow (-104 -> exp=0) so hard resets keep local diffs intact.
+    return tl.cumsum(tl.where(g_mask, tl.maximum(g_val, -104.0), 0.0), axis=0)
+
+
+@triton.jit
 def _decompose_dp_index(c, n_h, chunk_size: tl.constexpr):
     """Split chunk micro-step indices into ``(tok_t, step_p, step_p_i32)`` using 32-bit div."""
     offs_t_i32 = c.to(tl.int32) * chunk_size + tl.arange(0, chunk_size)
@@ -89,7 +129,6 @@ def gdn_prepare_qk_kernel(
     stride_kob,
     stride_kot,
     stride_koh,
-    is_multi_step: tl.constexpr,
     use_qk_l2norm: tl.constexpr,
     block_t: tl.constexpr,
     block_k: tl.constexpr,
@@ -122,27 +161,12 @@ def gdn_prepare_qk_kernel(
 
     k_base = k_ptr + b * stride_kb + hk * stride_kh
     ko_base = k_out_ptr + b * stride_kob + hk * stride_koh
-    if is_multi_step:
-        for step in range(n_h):
-            _prep_k_step(
-                k_base + step * stride_kp,
-                ko_base,
-                offs_t,
-                offs_t * n_h + step,
-                offs_k,
-                m2,
-                l2norm_eps,
-                stride_kt,
-                stride_kd,
-                stride_kot,
-                use_qk_l2norm=use_qk_l2norm,
-            )
-    else:
+    for step in range(n_h):
         _prep_k_step(
-            k_base,
+            k_base + step * stride_kp,
             ko_base,
             offs_t,
-            offs_t,
+            offs_t * n_h + step,
             offs_k,
             m2,
             l2norm_eps,
@@ -186,7 +210,6 @@ def gdn_chunk_kkt_cumsum_kernel(
     stride_abh,
     stride_ac,
     stride_ar,
-    is_multi_step: tl.constexpr,
     has_g: tl.constexpr,
     fuse_softplus: tl.constexpr,
     has_dt_bias: tl.constexpr,
@@ -208,47 +231,30 @@ def gdn_chunk_kkt_cumsum_kernel(
     offs_k = tl.arange(0, block_k).to(tl.int64)
     k_mask = offs_k < d_k
 
-    if is_multi_step:
-        tok_t, step_p, step_p_i32 = _decompose_dp_index(c, n_h, chunk_size)
-        beta_ptr_t = (
-            beta_ptr + b * stride_bb + tok_t * stride_bt + hv * stride_bh + step_p * stride_bp
-        )
-        g_mask = t_mask & (step_p_i32 == 0)
-    else:
-        tok_t = offs_t
-        beta_ptr_t = beta_ptr + b * stride_bb + offs_t * stride_bt + hv * stride_bh
-        g_mask = t_mask
+    tok_t, step_p, step_p_i32 = _decompose_dp_index(c, n_h, chunk_size)
+    beta_ptr_t = beta_ptr + b * stride_bb + tok_t * stride_bt + hv * stride_bh + step_p * stride_bp
+    g_mask = t_mask & (step_p_i32 == 0)
 
     beta_val = tl.load(beta_ptr_t, mask=t_mask, other=0.0).to(tl.float32)
     if fuse_softplus:
         beta_val = tl.where(t_mask, tl.sigmoid(beta_val), 0.0)
 
     if has_g:
-        g_val = tl.load(
-            g_ptr + b * stride_gb + tok_t * stride_gt + hv * stride_gh,
-            mask=g_mask,
-            other=0.0,
-        ).to(tl.float32)
-        neg_exp_alog = (
-            -tl.exp(tl.load(a_log_ptr + hv * stride_alog).to(tl.float32)) if fuse_softplus else 0.0
-        )
-        dt_val = (
-            tl.load(dt_bias_ptr + hv * stride_dt).to(tl.float32)
-            if (fuse_softplus and has_dt_bias)
-            else 0.0
-        )
-        g_val = _eval_decay_f32(
-            g_val,
-            neg_exp_alog,
-            dt_val,
+        g_cum = _load_chunk_g_cumsum(
+            g_ptr + b * stride_gb + hv * stride_gh,
+            a_log_ptr,
+            dt_bias_ptr,
+            hv,
+            tok_t,
+            g_mask,
             decay_lower_bound,
+            stride_gt,
+            stride_alog,
+            stride_dt,
             fuse_softplus=fuse_softplus,
             has_dt_bias=has_dt_bias,
             has_decay_lower_bound=has_decay_lower_bound,
         )
-        # Clamp at FP32 exp underflow (-104 -> exp=0) so hard resets keep local diffs intact.
-        g_val = tl.where(g_mask, tl.maximum(g_val, -104.0), 0.0)
-        g_cum = tl.cumsum(g_val, axis=0)
         tl.store(
             g_cum_ptr + b * stride_gcb + offs_t * stride_gct + hv * stride_gch,
             g_cum,
@@ -405,7 +411,6 @@ def gdn_chunk_wy_kernel(
     stride_ub,
     stride_ut,
     stride_uh,
-    is_multi_step: tl.constexpr,
     has_g: tl.constexpr,
     fuse_softplus: tl.constexpr,
     is_fp32: tl.constexpr,
@@ -424,21 +429,13 @@ def gdn_chunk_wy_kernel(
     t_mask = offs_t < seq_len
     dot_ty = k_ptr.dtype.element_ty
 
-    if is_multi_step:
-        tok_t, step_p, _ = _decompose_dp_index(c, n_h, chunk_size)
-        beta_val = tl.load(
-            beta_ptr + b * stride_bb + tok_t * stride_bt + hv * stride_bh + step_p * stride_bp,
-            mask=t_mask,
-            other=0.0,
-        ).to(tl.float32)
-        v_row_ptr = v_ptr + b * stride_vb + hv * stride_vh + tok_t * stride_vt + step_p * stride_vp
-    else:
-        beta_val = tl.load(
-            beta_ptr + b * stride_bb + offs_t * stride_bt + hv * stride_bh,
-            mask=t_mask,
-            other=0.0,
-        ).to(tl.float32)
-        v_row_ptr = v_ptr + b * stride_vb + hv * stride_vh + offs_t * stride_vt
+    tok_t, step_p, _ = _decompose_dp_index(c, n_h, chunk_size)
+    beta_val = tl.load(
+        beta_ptr + b * stride_bb + tok_t * stride_bt + hv * stride_bh + step_p * stride_bp,
+        mask=t_mask,
+        other=0.0,
+    ).to(tl.float32)
+    v_row_ptr = v_ptr + b * stride_vb + hv * stride_vh + tok_t * stride_vt + step_p * stride_vp
     if fuse_softplus:
         beta_val = tl.where(t_mask, tl.sigmoid(beta_val), 0.0)
 
@@ -531,7 +528,6 @@ def gdn_chunk_state_scan_kernel(
     stride_vnb,
     stride_vnt,
     stride_vnh,
-    is_multi_step: tl.constexpr,
     has_g: tl.constexpr,
     has_state: tl.constexpr,
     has_state_indices: tl.constexpr,
@@ -599,7 +595,6 @@ def gdn_chunk_state_scan_kernel(
     k_c = k_ptr + b * stride_kb + hk * stride_kh
     u_c = u_ptr + b * stride_ub + hv * stride_uh
     vn_c = v_new_ptr + b * stride_vnb + hv * stride_vnh
-    h_c = h_ptr + bh * stride_hbh
     gc_c = g_cum_ptr + b * stride_gcb + hv * stride_gch if has_g else g_cum_ptr
 
     w_step = chunk_size * stride_wt
@@ -608,25 +603,25 @@ def gdn_chunk_state_scan_kernel(
     vn_step = chunk_size * stride_vnt
     gc_step = chunk_size * stride_gct
 
+    h_base = h_ptr + bh * stride_hbh
     h_next_c = 0
+    h_tok = 0
     for c in range(num_chunks):
-        is_save = (c == h_next_c) if is_multi_step else True
+        is_save = c == h_next_c
+        h_c = h_base + h_tok.to(tl.int64) * stride_hc
         tl.store(
             h_c + offs_k0[:, None] * stride_hk + offs_v[None, :],
             s0.to(h_ty),
-            mask=s0_mask & is_save if is_multi_step else s0_mask,
+            mask=s0_mask & is_save,
         )
         if has_k2:
             tl.store(
                 h_c + offs_k1[:, None] * stride_hk + offs_v[None, :],
                 s1.to(h_ty),
-                mask=s1_mask & is_save if is_multi_step else s1_mask,
+                mask=s1_mask & is_save,
             )
-        if is_multi_step:
-            h_c = tl.where(is_save, h_c + stride_hc, h_c)
-            h_next_c = tl.where(is_save, h_next_c + n_h, h_next_c)
-        else:
-            h_c += stride_hc
+        h_tok = tl.where(is_save, h_tok + 1, h_tok)
+        h_next_c = tl.where(is_save, h_next_c + n_h, h_next_c)
 
         rem_t = seq_len - c * chunk_size
         t_mask = offs_i < rem_t
@@ -711,22 +706,14 @@ def gdn_chunk_state_scan_kernel(
 
 @triton.jit
 def _accum_qh_tile(
-    q_ptr,
-    h_ptr,
-    b,
-    bh,
-    hk,
-    c,
+    q_head_base,
+    h_chunk_base,
     offs_t,
     t_mask,
     offs_v,
     v_mask,
     d_k,
-    stride_qb,
     stride_qt,
-    stride_qh,
-    stride_hbh,
-    stride_hc,
     stride_hk,
     g_exp,
     out,
@@ -735,12 +722,12 @@ def _accum_qh_tile(
     is_fp32: tl.constexpr,
     block_k: tl.constexpr,
 ):
-    dot_ty = q_ptr.dtype.element_ty
+    dot_ty = q_head_base.dtype.element_ty
     for k_start in range(0, d_k, block_k):
         offs_k = k_start + tl.arange(0, block_k).to(tl.int64)
         k_mask = offs_k < d_k
         q_k = tl.load(
-            q_ptr + b * stride_qb + offs_t[:, None] * stride_qt + hk * stride_qh + offs_k[None, :],
+            q_head_base + offs_t[:, None] * stride_qt + offs_k[None, :],
             mask=t_mask[:, None] & k_mask[None, :],
             other=0.0,
         )
@@ -749,7 +736,7 @@ def _accum_qh_tile(
                 (q_k.to(tl.float32) * g_exp) if is_fp32 else (q_k.to(tl.float32) * g_exp).to(dot_ty)
             )
         h_k = tl.load(
-            h_ptr + bh * stride_hbh + c * stride_hc + offs_k[:, None] * stride_hk + offs_v[None, :],
+            h_chunk_base + offs_k[:, None] * stride_hk + offs_v[None, :],
             mask=k_mask[:, None] & v_mask[None, :],
             other=0.0,
         )
@@ -759,21 +746,17 @@ def _accum_qh_tile(
 
 @triton.jit
 def _accum_intra_step(
-    q_ptr,
+    q_head_base,
     k_step_base,
     vn_step_base,
-    b,
-    hk,
+    offs_i,
     offs_t,
     t_mask,
     offs_v,
     v_mask,
-    causal_mask,
     g_chunk,
     d_k,
-    stride_qb,
     stride_qt,
-    stride_qh,
     stride_kt_tok,
     stride_vnt_tok,
     out,
@@ -783,13 +766,13 @@ def _accum_intra_step(
     chunk_size: tl.constexpr,
     block_k: tl.constexpr,
 ):
-    dot_ty = q_ptr.dtype.element_ty
+    dot_ty = q_head_base.dtype.element_ty
     qk = tl.zeros([chunk_size, chunk_size], dtype=tl.float32)
     for k_start in range(0, d_k, block_k):
         offs_k = k_start + tl.arange(0, block_k).to(tl.int64)
         k_mask = offs_k < d_k
         q_k = tl.load(
-            q_ptr + b * stride_qb + offs_t[:, None] * stride_qt + hk * stride_qh + offs_k[None, :],
+            q_head_base + offs_t[:, None] * stride_qt + offs_k[None, :],
             mask=t_mask[:, None] & k_mask[None, :],
             other=0.0,
         )
@@ -799,6 +782,7 @@ def _accum_intra_step(
             other=0.0,
         )
         qk = _dot_acc(q_k, tl.trans(k_k), qk, is_fp32=is_fp32)
+    causal_mask = (offs_i[:, None] >= offs_i[None, :]) & t_mask[:, None] & t_mask[None, :]
     if has_g:
         g_diff = tl.where(causal_mask, g_chunk[:, None] - g_chunk[None, :], 0.0)
         attn = tl.where(causal_mask, qk * tl.exp(g_diff), 0.0)
@@ -818,7 +802,6 @@ def gdn_chunk_output_kernel(
     k_ptr,
     h_ptr,
     v_new_ptr,
-    g_cum_ptr,
     g_ptr,
     a_log_ptr,
     dt_bias_ptr,
@@ -847,9 +830,6 @@ def gdn_chunk_output_kernel(
     stride_vnb,
     stride_vnt,
     stride_vnh,
-    stride_gcb,
-    stride_gct,
-    stride_gch,
     stride_gb,
     stride_gt,
     stride_gh,
@@ -864,7 +844,6 @@ def gdn_chunk_output_kernel(
     stride_ob,
     stride_ot,
     stride_oh,
-    is_multi_step: tl.constexpr,
     has_g: tl.constexpr,
     fuse_softplus: tl.constexpr,
     has_dt_bias: tl.constexpr,
@@ -893,218 +872,98 @@ def gdn_chunk_output_kernel(
     t_mask = offs_t < seq_len
     offs_v = pid_v * block_v + tl.arange(0, block_v).to(tl.int64)
     v_mask = offs_v < d_v
-    dot_ty = q_ptr.dtype.element_ty
 
-    causal_mask = (offs_i[:, None] >= offs_i[None, :]) & t_mask[:, None] & t_mask[None, :]
     if has_g:
-        if is_multi_step:
-            g_val = tl.load(
-                g_ptr + b * stride_gb + offs_t * stride_gt + hv * stride_gh,
-                mask=t_mask,
-                other=0.0,
-            ).to(tl.float32)
-            neg_exp_alog = (
-                -tl.exp(tl.load(a_log_ptr + hv * stride_alog).to(tl.float32))
-                if fuse_softplus
-                else 0.0
-            )
-            dt_val = (
-                tl.load(dt_bias_ptr + hv * stride_dt).to(tl.float32)
-                if (fuse_softplus and has_dt_bias)
-                else 0.0
-            )
-            g_val = _eval_decay_f32(
-                g_val,
-                neg_exp_alog,
-                dt_val,
-                decay_lower_bound,
-                fuse_softplus=fuse_softplus,
-                has_dt_bias=has_dt_bias,
-                has_decay_lower_bound=has_decay_lower_bound,
-            )
-            g_chunk = tl.cumsum(tl.where(t_mask, tl.maximum(g_val, -104.0), 0.0), axis=0)
-        else:
-            g_chunk = tl.load(
-                g_cum_ptr + b * stride_gcb + offs_t * stride_gct + hv * stride_gch,
-                mask=t_mask,
-                other=0.0,
-            ).to(tl.float32)
+        g_chunk = _load_chunk_g_cumsum(
+            g_ptr + b * stride_gb + hv * stride_gh,
+            a_log_ptr,
+            dt_bias_ptr,
+            hv,
+            offs_t,
+            t_mask,
+            decay_lower_bound,
+            stride_gt,
+            stride_alog,
+            stride_dt,
+            fuse_softplus=fuse_softplus,
+            has_dt_bias=has_dt_bias,
+            has_decay_lower_bound=has_decay_lower_bound,
+        )
     else:
         g_chunk = tl.zeros([chunk_size], dtype=tl.float32)
+
+    q_head_base = q_ptr + b * stride_qb + hk * stride_qh
 
     # With pre_decay_q=True (BF16), finish intra-chunk attn @ V_new before loading H so
     # qk/attn die first and block_v=128 fits zero-spill; with pre_decay_q=False (FP16/FP32),
     # multiply exp(G) in FP32 after Q @ H to avoid subnormal underflow on strong decay.
-    if pre_decay_q or is_multi_step:
-        out = tl.zeros([chunk_size, block_v], dtype=tl.float32)
-        if not pre_decay_q:
-            out = _accum_qh_tile(
-                q_ptr,
-                h_ptr,
-                b,
-                bh,
-                hk,
-                c,
-                offs_t,
-                t_mask,
-                offs_v,
-                v_mask,
-                d_k,
-                stride_qb,
-                stride_qt,
-                stride_qh,
-                stride_hbh,
-                stride_hc,
-                stride_hk,
-                g_chunk,
-                out,
-                apply_g=False,
-                is_fp32=is_fp32,
-                block_k=block_k,
-            )
-            if has_g:
-                out = out * tl.exp(g_chunk)[:, None]
-
-        k_step_base = k_ptr + b * stride_kb + hk * stride_kh
-        vn_step_base = v_new_ptr + b * stride_vnb + hv * stride_vnh
-        if is_multi_step:
-            stride_kt_tok = n_h * stride_kt
-            stride_vnt_tok = n_h * stride_vnt
-            for _step in range(n_h):
-                out = _accum_intra_step(
-                    q_ptr,
-                    k_step_base,
-                    vn_step_base,
-                    b,
-                    hk,
-                    offs_t,
-                    t_mask,
-                    offs_v,
-                    v_mask,
-                    causal_mask,
-                    g_chunk,
-                    d_k,
-                    stride_qb,
-                    stride_qt,
-                    stride_qh,
-                    stride_kt_tok,
-                    stride_vnt_tok,
-                    out,
-                    has_g=has_g,
-                    is_fp32=is_fp32,
-                    chunk_size=chunk_size,
-                    block_k=block_k,
-                )
-                k_step_base += stride_kt
-                vn_step_base += stride_vnt
-        else:
-            out = _accum_intra_step(
-                q_ptr,
-                k_step_base,
-                vn_step_base,
-                b,
-                hk,
-                offs_t,
-                t_mask,
-                offs_v,
-                v_mask,
-                causal_mask,
-                g_chunk,
-                d_k,
-                stride_qb,
-                stride_qt,
-                stride_qh,
-                stride_kt,
-                stride_vnt,
-                out,
-                has_g=has_g,
-                is_fp32=is_fp32,
-                chunk_size=chunk_size,
-                block_k=block_k,
-            )
-
-        if pre_decay_q:
-            g_exp = (
-                tl.exp(g_chunk)[:, None] if has_g else tl.zeros([chunk_size, 1], dtype=tl.float32)
-            )
-            out = _accum_qh_tile(
-                q_ptr,
-                h_ptr,
-                b,
-                bh,
-                hk,
-                c,
-                offs_t,
-                t_mask,
-                offs_v,
-                v_mask,
-                d_k,
-                stride_qb,
-                stride_qt,
-                stride_qh,
-                stride_hbh,
-                stride_hc,
-                stride_hk,
-                g_exp,
-                out,
-                apply_g=has_g,
-                is_fp32=is_fp32,
-                block_k=block_k,
-            )
-    else:
-        # Single-step FP16/FP32: fuse Q @ H and Q @ K^T to load each q_k tile only once.
-        inter = tl.zeros([chunk_size, block_v], dtype=tl.float32)
-        qk = tl.zeros([chunk_size, chunk_size], dtype=tl.float32)
-        for k_start in range(0, d_k, block_k):
-            offs_k = k_start + tl.arange(0, block_k).to(tl.int64)
-            k_mask = offs_k < d_k
-            q_k = tl.load(
-                q_ptr
-                + b * stride_qb
-                + offs_t[:, None] * stride_qt
-                + hk * stride_qh
-                + offs_k[None, :],
-                mask=t_mask[:, None] & k_mask[None, :],
-                other=0.0,
-            )
-            h_k = tl.load(
-                h_ptr
-                + bh * stride_hbh
-                + c * stride_hc
-                + offs_k[:, None] * stride_hk
-                + offs_v[None, :],
-                mask=k_mask[:, None] & v_mask[None, :],
-                other=0.0,
-            )
-            inter = _dot_acc(q_k, h_k, inter, is_fp32=is_fp32)
-            k_k = tl.load(
-                k_ptr
-                + b * stride_kb
-                + offs_t[:, None] * stride_kt
-                + hk * stride_kh
-                + offs_k[None, :],
-                mask=t_mask[:, None] & k_mask[None, :],
-                other=0.0,
-            )
-            qk = _dot_acc(q_k, tl.trans(k_k), qk, is_fp32=is_fp32)
-
-        if has_g:
-            inter = inter * tl.exp(g_chunk)[:, None]
-            g_diff = tl.where(causal_mask, g_chunk[:, None] - g_chunk[None, :], 0.0)
-            attn = tl.where(causal_mask, qk * tl.exp(g_diff), 0.0)
-        else:
-            attn = tl.where(causal_mask, qk, 0.0)
-
-        v_new = tl.load(
-            v_new_ptr
-            + b * stride_vnb
-            + offs_t[:, None] * stride_vnt
-            + hv * stride_vnh
-            + offs_v[None, :],
-            mask=t_mask[:, None] & v_mask[None, :],
-            other=0.0,
+    out = tl.zeros([chunk_size, block_v], dtype=tl.float32)
+    if not pre_decay_q:
+        out = _accum_qh_tile(
+            q_head_base,
+            h_ptr + bh * stride_hbh + c * stride_hc,
+            offs_t,
+            t_mask,
+            offs_v,
+            v_mask,
+            d_k,
+            stride_qt,
+            stride_hk,
+            g_chunk,
+            out,
+            apply_g=False,
+            is_fp32=is_fp32,
+            block_k=block_k,
         )
-        out = _dot_acc(attn if is_fp32 else attn.to(dot_ty), v_new, inter, is_fp32=is_fp32)
+        if has_g:
+            out = out * tl.exp(g_chunk)[:, None]
+
+    k_step_base = k_ptr + b * stride_kb + hk * stride_kh
+    vn_step_base = v_new_ptr + b * stride_vnb + hv * stride_vnh
+    stride_kt_tok = n_h * stride_kt
+    stride_vnt_tok = n_h * stride_vnt
+    for _step in range(n_h):
+        out = _accum_intra_step(
+            q_head_base,
+            k_step_base,
+            vn_step_base,
+            offs_i,
+            offs_t,
+            t_mask,
+            offs_v,
+            v_mask,
+            g_chunk,
+            d_k,
+            stride_qt,
+            stride_kt_tok,
+            stride_vnt_tok,
+            out,
+            has_g=has_g,
+            is_fp32=is_fp32,
+            chunk_size=chunk_size,
+            block_k=block_k,
+        )
+        k_step_base += stride_kt
+        vn_step_base += stride_vnt
+
+    if pre_decay_q:
+        g_exp = tl.exp(g_chunk)[:, None] if has_g else tl.zeros([chunk_size, 1], dtype=tl.float32)
+        out = _accum_qh_tile(
+            q_head_base,
+            h_ptr + bh * stride_hbh + c * stride_hc,
+            offs_t,
+            t_mask,
+            offs_v,
+            v_mask,
+            d_k,
+            stride_qt,
+            stride_hk,
+            g_exp,
+            out,
+            apply_g=has_g,
+            is_fp32=is_fp32,
+            block_k=block_k,
+        )
     out = out * scale
     if fuse_norm:
         nw_val = (
