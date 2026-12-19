@@ -2,14 +2,7 @@
   "gfx1200": {
     "provenance": {"source": "migrated-production-baseline", "arch": "gfx1200"},
     "use_int8_accumulator_seed": false,
-    "coop_decode": {
-      "max_avg_m": 8,
-      "coop_grid_pad_ctas": 4,
-      "fused_down_coop_min_top_k": 4,
-      "fused_down_coop_max_bpr": 3,
-      "m1_up_lds_rpw2_min_rows": 2048,
-      "m1_up_lds_rpw4_min_rows": 4096
-    },
+    "coop_decode": {"max_avg_m": 8, "coop_grid_pad_ctas": 4, "fused_down_coop_min_top_k": 4, "fused_down_coop_max_bpr": 3},
     "int8_prefill": {
       "rules": [
         {"max_avg_m": 48, "cfg": {"block_m": 16, "block_n": 64, "block_k": 256, "num_warps": 4, "num_stages": 2, "lds_only_fences": true, "use_iterative_ilp": true}},
@@ -19,23 +12,52 @@
     "int8_gemv": {"max_batched_rows": 4, "unbatched_max_rows": 2, "fused_down_max_pair_ratio_denom": 4, "warps_n": 4, "fused_down_rows_per_warp": 2, "batched_block_m": 4},
     "trellis_gemv": {
       "rules": [
+        {
+          "batched": false,
+          "is_down": false,
+          "block_size": 256,
+          "min_bpr": 3,
+          "max_bpr": 16,
+          "max_total_rows": 2047,
+          "cfg": {"kind": "m1_up_lds", "num_warps": 4, "rows_per_warp": 1, "unroll_k": 1}
+        },
+        {
+          "batched": false,
+          "is_down": false,
+          "block_size": 256,
+          "min_bpr": 3,
+          "max_bpr": 16,
+          "max_total_rows": 4095,
+          "cfg": {"kind": "m1_up_lds", "num_warps": 4, "rows_per_warp": 2, "unroll_k": 1}
+        },
+        {
+          "batched": false,
+          "is_down": false,
+          "block_size": 256,
+          "min_bpr": 3,
+          "max_bpr": 16,
+          "cfg": {"kind": "m1_up_lds", "num_warps": 4, "rows_per_warp": 4, "unroll_k": 1}
+        },
         {"batched": false, "cfg": {"kind": "1w", "num_warps": 1, "rows_per_warp": 1, "unroll_k": 1}},
         {
           "batched": true,
           "block_size": 256,
-          "bpr_values": [1, 2, 3],
+          "min_bpr": 1,
+          "max_bpr": 3,
           "cfg": {"kind": "batched_short", "num_warps": 4, "rows_per_warp": 4, "unroll_k": 1}
         },
         {
           "batched": true,
           "block_size": 256,
-          "bpr_values": [4],
+          "min_bpr": 4,
+          "max_bpr": 4,
           "cfg": {"kind": "batched_lds", "num_warps": 4, "rows_per_warp": 1, "unroll_k": 1}
         },
         {
           "batched": true,
           "block_size": 256,
-          "bpr_values": [5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
+          "min_bpr": 5,
+          "max_bpr": 16,
           "cfg": {"kind": "batched_lds", "num_warps": 8, "rows_per_warp": 1, "unroll_k": 1}
         },
         {"batched": true, "block_size": 256, "cfg": {"kind": "batched_general", "num_warps": 4, "rows_per_warp": 1, "unroll_k": 1}},
@@ -84,23 +106,52 @@
     "int8_gemv": {"max_batched_rows": 8, "unbatched_max_rows": 4, "fused_down_max_pair_ratio_denom": 4, "warps_n": 4, "fused_down_rows_per_warp": 2, "batched_block_m": 4},
     "trellis_gemv": {
       "rules": [
+        {
+          "batched": false,
+          "is_down": false,
+          "block_size": 256,
+          "min_bpr": 3,
+          "max_bpr": 16,
+          "max_total_rows": 2047,
+          "cfg": {"kind": "m1_up_lds", "num_warps": 4}
+        },
+        {
+          "batched": false,
+          "is_down": false,
+          "block_size": 256,
+          "min_bpr": 3,
+          "max_bpr": 16,
+          "max_total_rows": 4095,
+          "cfg": {"kind": "m1_up_lds", "num_warps": 4, "rows_per_warp": 2}
+        },
+        {
+          "batched": false,
+          "is_down": false,
+          "block_size": 256,
+          "min_bpr": 3,
+          "max_bpr": 16,
+          "cfg": {"kind": "m1_up_lds", "num_warps": 4, "rows_per_warp": 4}
+        },
         {"batched": false, "cfg": {"kind": "1w", "num_warps": 1}},
         {
           "batched": true,
           "block_size": 256,
-          "bpr_values": [1, 2, 3],
+          "min_bpr": 1,
+          "max_bpr": 3,
           "cfg": {"kind": "batched_short", "num_warps": 4, "rows_per_warp": 4}
         },
         {
           "batched": true,
           "block_size": 256,
-          "bpr_values": [4],
+          "min_bpr": 4,
+          "max_bpr": 4,
           "cfg": {"kind": "batched_lds", "num_warps": 4}
         },
         {
           "batched": true,
           "block_size": 256,
-          "bpr_values": [5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
+          "min_bpr": 5,
+          "max_bpr": 16,
           "cfg": {"kind": "batched_lds", "num_warps": 8}
         },
         {"batched": true, "block_size": 256, "cfg": {"kind": "batched_general", "num_warps": 4}},
@@ -123,13 +174,6 @@
     },
     "epilogue": {"weighted_reduce_prefill_warps": 4, "activate_prefill_narrow_warps": 2},
     "trellis_scratch_bytes": 33554432,
-    "coop_decode": {
-      "max_avg_m": 8,
-      "coop_grid_pad_ctas": 4,
-      "fused_down_coop_min_top_k": 4,
-      "fused_down_coop_max_bpr": 3,
-      "m1_up_lds_rpw2_min_rows": 2048,
-      "m1_up_lds_rpw4_min_rows": 4096
-    }
+    "coop_decode": {"max_avg_m": 8, "coop_grid_pad_ctas": 4, "fused_down_coop_min_top_k": 4, "fused_down_coop_max_bpr": 3}
   }
 }

@@ -59,28 +59,16 @@ from .launch import (
     resolve_trellis_up_swiglu_grid_n,
 )
 from .tuning import (
+    M1_UP_LDS_MAX_BPR,
+    M1_UP_LDS_MIN_BPR,
     AmdArchTuning,
     match_trellis_gemv_config,
     match_trellis_gluon_config,
     resolve_arch_tuning,
 )
 
-_M1_UP_LDS_MIN_BPR = 3
-_M1_UP_LDS_MAX_BPR = 16
 _TRELLIS_GEMV_WIDE_BLOCK_M = 8
 _DEFAULT_EPILOGUE = EpiloguePlan(2, 2)
-
-
-def _select_m1_up_lds_rpw(
-    out_features: int, num_pairs: int, *, rpw2_min_rows: int, rpw4_min_rows: int
-) -> int:
-    """Pick 1/2/4 rows per warp for M=1 4-warp LDS ``up_proj`` from per-arch row thresholds."""
-    total_rows = out_features * num_pairs
-    if total_rows >= rpw4_min_rows:
-        return 4
-    if total_rows >= rpw2_min_rows:
-        return 2
-    return 1
 
 
 type _AmdDecodeSpecs = tuple[
@@ -124,19 +112,20 @@ def _select_int8_gemv_tile(
 
 def _select_trellis_gemv_launch(
     arch: AmdArchTuning,
+    inp: TrellisMoEPlanInputs,
     *,
     batched: bool,
-    num_pairs: int,
+    chunk_rows: int,
     expected_slots: int,
-    logical_dtype_supported: bool,
-    out_features: int,
-    in_features: int,
-    block_size: int,
-    chunk_rows: int = 1,
-    is_down: bool = False,
+    is_down: bool,
+    allow_m1_up_lds: bool = True,
 ) -> AmdTrellisGemvLaunch | None:
+    out_features = inp.hidden_size if is_down else inp.gate_up_out
+    in_features = inp.intermediate_size if is_down else inp.hidden_size
+    block_size = inp.down_block_size if is_down else inp.up_block_size
+    num_pairs = chunk_rows * inp.top_k
     if (
-        not logical_dtype_supported
+        not inp.logical_dtype_supported
         or out_features <= 0
         or in_features <= 0
         or block_size not in VALID_BLOCK_SIZES
@@ -148,8 +137,11 @@ def _select_trellis_gemv_launch(
     cfg = match_trellis_gemv_config(
         arch.trellis_gemv,
         batched=batched,
+        is_down=is_down,
         block_size=block_size,
         blocks_per_row=in_features // block_size,
+        total_rows=out_features * num_pairs,
+        allow_m1_up_lds=allow_m1_up_lds,
     )
     if not batched:
         bm = 1
@@ -182,54 +174,38 @@ def _resolve_trellis_decode_specs(
     if arch is None or regime == "prefill" or not (inp.up_aligned and inp.down_aligned):
         return None
     eff_batched = regime == "batched"
-    num_pairs = chunk_rows * inp.top_k
 
-    def _sel(out_f: int, in_f: int, bs: int, is_down: bool) -> AmdTrellisGemvLaunch | None:
-        return _select_trellis_gemv_launch(
-            arch,
-            batched=eff_batched,
-            num_pairs=num_pairs,
-            expected_slots=expected_slots,
-            logical_dtype_supported=inp.logical_dtype_supported,
-            out_features=out_f,
-            in_features=in_f,
-            block_size=bs,
-            chunk_rows=chunk_rows,
-            is_down=is_down,
-        )
-
-    up_spec = _sel(inp.gate_up_out, inp.hidden_size, inp.up_block_size, False)
-    down_spec = _sel(inp.hidden_size, inp.intermediate_size, inp.down_block_size, True)
-    if up_spec is None or down_spec is None:
-        return None
-    cd = arch.coop_decode
-    up_lds_eligible = (
+    use_fused_up = (
         not eff_batched
         and inp.up_qdata_align8
-        and inp.gate_up_out > 0
-        and inp.up_block_size == 256
-        and inp.hidden_size % 256 == 0
-        and _M1_UP_LDS_MIN_BPR <= (inp.hidden_size // 256) <= _M1_UP_LDS_MAX_BPR
-    )
-    use_fused_up = (
-        up_lds_eligible
         and inp.activation_fn == "swiglu"
         and inp.gate_up_out == 2 * inp.intermediate_size
         and inp.intermediate_size > 0
+        and inp.up_block_size == 256
+        and inp.hidden_size % 256 == 0
+        and M1_UP_LDS_MIN_BPR <= (inp.hidden_size // 256) <= M1_UP_LDS_MAX_BPR
     )
-    if up_lds_eligible and not use_fused_up:
-        rpw = _select_m1_up_lds_rpw(
-            inp.gate_up_out,
-            num_pairs,
-            rpw2_min_rows=cd.m1_up_lds_rpw2_min_rows,
-            rpw4_min_rows=cd.m1_up_lds_rpw4_min_rows,
-        )
-        up_spec = replace(
-            up_spec,
-            kind="m1_up_lds",
-            num_warps=M1_UP_LDS_WARPS,
-            block_n=M1_UP_LDS_WARPS * rpw,
-        )
+
+    up_spec = _select_trellis_gemv_launch(
+        arch,
+        inp,
+        batched=eff_batched,
+        chunk_rows=chunk_rows,
+        expected_slots=expected_slots,
+        is_down=False,
+        allow_m1_up_lds=(not use_fused_up) and inp.up_qdata_align8,
+    )
+    down_spec = _select_trellis_gemv_launch(
+        arch,
+        inp,
+        batched=eff_batched,
+        chunk_rows=chunk_rows,
+        expected_slots=expected_slots,
+        is_down=True,
+    )
+    if up_spec is None or down_spec is None:
+        return None
+    cd = arch.coop_decode
     use_coop = (
         down_spec.num_warps == 1
         and inp.down_block_size == 256
