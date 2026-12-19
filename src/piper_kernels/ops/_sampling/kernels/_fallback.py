@@ -54,9 +54,12 @@ def _radix_find_topk_threshold(
     freq_pen,
     rep_pen,
     inv_t,
+    logit_scale,
+    logit_softcap,
     has_bitmask: tl.constexpr,
     penalty_state_mode: tl.constexpr,
     has_intra_round: tl.constexpr,
+    accelerator_backend: tl.constexpr,
     include_infs: tl.constexpr,
     block_v: tl.constexpr,
     radix_bins: tl.constexpr,
@@ -108,9 +111,12 @@ def _radix_find_topk_threshold(
                     freq_pen,
                     rep_pen,
                     inv_t,
+                    logit_scale,
+                    logit_softcap,
                     has_bitmask=has_bitmask,
                     penalty_state_mode=penalty_state_mode,
                     has_intra_round=has_intra_round,
+                    accelerator_backend=accelerator_backend,
                     block_v=block_v,
                 )
                 z = tl.reshape(z_2d, [block_v])
@@ -186,9 +192,12 @@ def _find_topp_threshold(
     freq_pen,
     rep_pen,
     inv_t,
+    logit_scale,
+    logit_softcap,
     has_bitmask: tl.constexpr,
     penalty_state_mode: tl.constexpr,
     has_intra_round: tl.constexpr,
+    accelerator_backend: tl.constexpr,
     block_v: tl.constexpr,
 ):
     """Exact 21-pass 4-way subdivision search returning ``(tau_p_u, mass_gt_p, p_tau_p)``."""
@@ -258,9 +267,12 @@ def _find_topp_threshold(
                     freq_pen,
                     rep_pen,
                     inv_t,
+                    logit_scale,
+                    logit_softcap,
                     has_bitmask=has_bitmask,
                     penalty_state_mode=penalty_state_mode,
                     has_intra_round=has_intra_round,
+                    accelerator_backend=accelerator_backend,
                     block_v=block_v,
                 )
                 z = tl.reshape(z_2d, [block_v])
@@ -379,9 +391,12 @@ def _find_exact_thresholds(
     freq_pen,
     rep_pen,
     inv_t,
+    logit_scale,
+    logit_softcap,
     has_bitmask: tl.constexpr,
     penalty_state_mode: tl.constexpr,
     has_intra_round: tl.constexpr,
+    accelerator_backend: tl.constexpr,
     block_v: tl.constexpr,
     radix_bins: tl.constexpr,
 ):
@@ -418,9 +433,12 @@ def _find_exact_thresholds(
             freq_pen,
             rep_pen,
             inv_t,
+            logit_scale,
+            logit_softcap,
             has_bitmask=has_bitmask,
             penalty_state_mode=penalty_state_mode,
             has_intra_round=has_intra_round,
+            accelerator_backend=accelerator_backend,
             include_infs=False,
             block_v=block_v,
             radix_bins=radix_bins,
@@ -444,9 +462,12 @@ def _find_exact_thresholds(
                     freq_pen,
                     rep_pen,
                     inv_t,
+                    logit_scale,
+                    logit_softcap,
                     has_bitmask=has_bitmask,
                     penalty_state_mode=penalty_state_mode,
                     has_intra_round=has_intra_round,
+                    accelerator_backend=accelerator_backend,
                     block_v=block_v,
                 )
                 tile_max = tl.max(z_2d)
@@ -511,9 +532,12 @@ def _find_exact_thresholds(
                 freq_pen,
                 rep_pen,
                 inv_t,
+                logit_scale,
+                logit_softcap,
                 has_bitmask=has_bitmask,
                 penalty_state_mode=penalty_state_mode,
                 has_intra_round=has_intra_round,
+                accelerator_backend=accelerator_backend,
                 block_v=block_v,
             )
 
@@ -595,6 +619,8 @@ def _load_fallback_weight_tile(
     freq_pen,
     rep_pen,
     inv_t,
+    logit_scale,
+    logit_softcap,
     g_max,
     top1_id,
     top_p,
@@ -609,6 +635,7 @@ def _load_fallback_weight_tile(
     has_bitmask: tl.constexpr,
     penalty_state_mode: tl.constexpr,
     has_intra_round: tl.constexpr,
+    accelerator_backend: tl.constexpr,
     block_v: tl.constexpr,
 ):
     """Load one penalized vocab tile and apply exact binary-search survivor masking."""
@@ -625,9 +652,12 @@ def _load_fallback_weight_tile(
         freq_pen,
         rep_pen,
         inv_t,
+        logit_scale,
+        logit_softcap,
         has_bitmask=has_bitmask,
         penalty_state_mode=penalty_state_mode,
         has_intra_round=has_intra_round,
+        accelerator_backend=accelerator_backend,
         block_v=block_v,
     )
     offs = tl.reshape(offs_2d, [block_v])
@@ -707,6 +737,8 @@ def _stream_fallback_cdf_sample(
     freq_pen,
     rep_pen,
     inv_t,
+    logit_scale,
+    logit_softcap,
     inv_surv,
     g_max,
     top1_id,
@@ -723,6 +755,7 @@ def _stream_fallback_cdf_sample(
     has_draft_probs: tl.constexpr,
     has_bitmask: tl.constexpr,
     penalty_state_mode: tl.constexpr,
+    accelerator_backend: tl.constexpr,
     block_v: tl.constexpr,
     use_block_scale: tl.constexpr = False,
 ):
@@ -748,6 +781,8 @@ def _stream_fallback_cdf_sample(
             freq_pen,
             rep_pen,
             inv_t,
+            logit_scale,
+            logit_softcap,
             g_max,
             top1_id,
             top_p,
@@ -762,6 +797,7 @@ def _stream_fallback_cdf_sample(
             has_bitmask=has_bitmask,
             penalty_state_mode=penalty_state_mode,
             has_intra_round=is_verify,
+            accelerator_backend=accelerator_backend,
             block_v=block_v,
         )
         w_tile = _verify_tile_weights(
@@ -820,6 +856,8 @@ def _stream_fallback_cdf_sample(
                 freq_pen,
                 rep_pen,
                 inv_t,
+                logit_scale,
+                logit_softcap,
                 g_max,
                 top1_id,
                 top_p,
@@ -834,6 +872,7 @@ def _stream_fallback_cdf_sample(
                 has_bitmask=has_bitmask,
                 penalty_state_mode=penalty_state_mode,
                 has_intra_round=is_verify,
+                accelerator_backend=accelerator_backend,
                 block_v=block_v,
             )
             w_tile = _verify_tile_weights(

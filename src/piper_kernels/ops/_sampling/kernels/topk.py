@@ -21,6 +21,7 @@ from ._fallback import _radix_find_topk_threshold, _topk_tie_quota_mask
 from ._primitives import (
     _U32_NEG_INF,
     _U32_POS_INF,
+    _apply_logit_transforms,
     _bins_to_u32_bracket,
     _load_compacted_top64,
     _merge_chunk_histograms,
@@ -28,6 +29,28 @@ from ._primitives import (
     _shift_update_chunk_hist,
     _snap_hist_anchor,
 )
+
+
+@triton.jit
+def _load_topk_logits_tile(
+    logits_row_ptr,
+    tile_idx,
+    vocab_size,
+    logit_scale,
+    logit_softcap,
+    accelerator_backend: tl.constexpr,
+    block_v: tl.constexpr,
+):
+    offs = tile_idx * block_v + tl.arange(0, block_v)
+    valid = offs < vocab_size
+    load_other: tl.constexpr = (
+        0.0 if ((logit_scale is not None) or (logit_softcap is not None)) else -float("inf")
+    )
+    z = tl.load(logits_row_ptr + offs.to(tl.int64), mask=valid, other=load_other).to(tl.float32)
+    z = _apply_logit_transforms(
+        z, valid, logit_scale, logit_softcap, accelerator_backend=accelerator_backend
+    )
+    return z, offs, valid
 
 
 @triton.jit
@@ -54,7 +77,10 @@ def sampling_topk_stats_kernel(
     vocab_size,
     num_chunks,
     stride_logits_row,
+    logit_scale,
+    logit_softcap,
     need_hist: tl.constexpr,
+    accelerator_backend: tl.constexpr,
     block_v: tl.constexpr,
     hist_bins: tl.constexpr,
     bin_scale: tl.constexpr,
@@ -74,10 +100,14 @@ def sampling_topk_stats_kernel(
     offs_h = tl.arange(0, hist_bins)
 
     for tile_idx in range(t_start, t_end):
-        offs = tile_idx * block_v + tl.arange(0, block_v)
-        valid = offs < vocab_size
-        z = tl.load(logits_row_ptr + offs.to(tl.int64), mask=valid, other=-float("inf")).to(
-            tl.float32
+        z, offs, valid = _load_topk_logits_tile(
+            logits_row_ptr,
+            tile_idx,
+            vocab_size,
+            logit_scale,
+            logit_softcap,
+            accelerator_backend=accelerator_backend,
+            block_v=block_v,
         )
         tile_max = tl.max(z)
         if tile_max > -float("inf"):
@@ -223,6 +253,9 @@ def sampling_topk_compact_kernel(
     vocab_size,
     num_chunks,
     stride_logits_row,
+    logit_scale,
+    logit_softcap,
+    accelerator_backend: tl.constexpr,
     block_v: tl.constexpr,
     compact_cap: tl.constexpr,
 ):
@@ -240,10 +273,14 @@ def sampling_topk_compact_kernel(
     cand_row_ptr = cand_keys_ptr + row_i64 * compact_cap
 
     for tile_idx in range(t_start, t_end):
-        offs = tile_idx * block_v + tl.arange(0, block_v)
-        valid = offs < vocab_size
-        z = tl.load(logits_row_ptr + offs.to(tl.int64), mask=valid, other=-float("inf")).to(
-            tl.float32
+        z, offs, valid = _load_topk_logits_tile(
+            logits_row_ptr,
+            tile_idx,
+            vocab_size,
+            logit_scale,
+            logit_softcap,
+            accelerator_backend=accelerator_backend,
+            block_v=block_v,
         )
         tile_max = tl.max(z)
         if (tile_max > -float("inf")) & (tile_max >= tau):
@@ -300,6 +337,9 @@ def sampling_topk_fallback_kernel(
     vocab_size,
     k,
     stride_logits_row,
+    logit_scale,
+    logit_softcap,
+    accelerator_backend: tl.constexpr,
     fast_k: tl.constexpr,
     compact_cap: tl.constexpr,
     block_v: tl.constexpr,
@@ -337,9 +377,12 @@ def sampling_topk_fallback_kernel(
             0.0,
             1.0,
             1.0,
+            logit_scale,
+            logit_softcap,
             has_bitmask=False,
             penalty_state_mode=0,
             has_intra_round=False,
+            accelerator_backend=accelerator_backend,
             include_infs=True,
             block_v=block_v,
             radix_bins=radix_bins,
@@ -354,10 +397,14 @@ def sampling_topk_fallback_kernel(
     write_pos = tl.cast(0, tl.int64)
     for tile_idx in range(total_tiles):
         if write_pos < k_i64:
-            offs = tile_idx * block_v + tl.arange(0, block_v)
-            valid = offs < vocab_size
-            z = tl.load(logits_row_ptr + offs.to(tl.int64), mask=valid, other=-float("inf")).to(
-                tl.float32
+            z, offs, valid = _load_topk_logits_tile(
+                logits_row_ptr,
+                tile_idx,
+                vocab_size,
+                logit_scale,
+                logit_softcap,
+                accelerator_backend=accelerator_backend,
+                block_v=block_v,
             )
             u32 = f32_to_sortable_u32(z)
             take, eq_seen = _topk_tie_quota_mask(valid, u32, tau_k_u32, tie_quota_k, eq_seen)

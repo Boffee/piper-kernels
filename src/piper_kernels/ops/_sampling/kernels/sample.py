@@ -60,10 +60,13 @@ def sampling_sample_fallback_kernel(
     rep_default,
     seed_default,
     pos_default,
+    logit_scale,
+    logit_softcap,
     is_ragged: tl.constexpr,
     has_bitmask: tl.constexpr,
     penalty_state_mode: tl.constexpr,
     has_state_indices: tl.constexpr,
+    accelerator_backend: tl.constexpr,
     block_v: tl.constexpr,
     radix_bins: tl.constexpr,
 ):
@@ -146,9 +149,12 @@ def sampling_sample_fallback_kernel(
         freq_pen,
         rep_pen,
         inv_t,
+        logit_scale,
+        logit_softcap,
         has_bitmask=has_bitmask,
         penalty_state_mode=penalty_state_mode,
         has_intra_round=False,
+        accelerator_backend=accelerator_backend,
         block_v=block_v,
         radix_bins=radix_bins,
     )
@@ -168,6 +174,8 @@ def sampling_sample_fallback_kernel(
         freq_pen,
         rep_pen,
         inv_t,
+        logit_scale,
+        logit_softcap,
         tl.cast(1.0, tl.float32),
         g_max,
         top1_id,
@@ -184,6 +192,7 @@ def sampling_sample_fallback_kernel(
         has_draft_probs=False,
         has_bitmask=has_bitmask,
         penalty_state_mode=penalty_state_mode,
+        accelerator_backend=accelerator_backend,
         block_v=block_v,
     )
     tl.store(out_ids_ptr + row_i64, chosen_id)

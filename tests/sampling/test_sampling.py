@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import math
+
 import pytest
 import torch
 from _triton_inspection import capture_triton_launches
+from torch._dynamo.testing import CompileCounterWithBackend
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
@@ -128,6 +131,27 @@ def test_validation_error_contracts() -> None:
         vocab_topk(torch.empty(2, 64, device="meta", dtype=torch.int32), 4)
 
 
+def test_logit_transform_validation_contracts() -> None:
+    logits = torch.empty(2, 64, device="meta", dtype=torch.bfloat16)
+    tlog = torch.empty(2, 4, 64, device="meta", dtype=torch.bfloat16)
+    dt = torch.empty(2, 3, device="meta", dtype=torch.int64)
+    for kw_name in ("logit_scale", "logit_softcap"):
+        for bad_val in (0.0, -1.0, math.inf, -math.inf, math.nan):
+            with pytest.raises(ValueError, match=f"{kw_name} must be finite and positive"):
+                top_k_top_p_sample(logits, **{kw_name: bad_val})
+            with pytest.raises(ValueError, match=f"{kw_name} must be finite and positive"):
+                vocab_topk(logits, 8, **{kw_name: bad_val})
+            with pytest.raises(ValueError, match=f"{kw_name} must be finite and positive"):
+                speculative_verify(tlog, dt, **{kw_name: bad_val})
+        for bad_type in (True, False, 1j, torch.empty((), device="meta", dtype=torch.float32)):
+            with pytest.raises(TypeError, match=f"{kw_name} must be finite and positive"):
+                top_k_top_p_sample(logits, **{kw_name: bad_type})  # type: ignore[arg-type]
+            with pytest.raises(TypeError, match=f"{kw_name} must be finite and positive"):
+                vocab_topk(logits, 8, **{kw_name: bad_type})  # type: ignore[arg-type]
+            with pytest.raises(TypeError, match=f"{kw_name} must be finite and positive"):
+                speculative_verify(tlog, dt, **{kw_name: bad_type})  # type: ignore[arg-type]
+
+
 def test_meta_and_fake_tensor_tracing() -> None:
     logits = torch.empty(2, 3, 128, device="meta", dtype=torch.bfloat16)
     tok = top_k_top_p_sample(logits, top_k=20, top_p=0.9)
@@ -182,6 +206,41 @@ def test_meta_and_fake_tensor_tracing() -> None:
         f_tlog = torch.empty(3, 4, 256, device="cuda", dtype=torch.bfloat16)
         f_dt = torch.empty(3, 3, device="cuda", dtype=torch.int64)
         f_ot, f_na, f_nt = speculative_verify(f_tlog, f_dt, block_verification=True)
+        assert f_ot.shape == (3, 4)
+        assert f_na.shape == (3,)
+        assert f_nt.shape == (3,)
+
+
+def test_logit_transform_meta_and_fake_tensor_tracing() -> None:
+    logits = torch.empty(2, 3, 128, device="meta", dtype=torch.bfloat16)
+    tlog = torch.empty(4, 5, 128, device="meta", dtype=torch.bfloat16)
+    dt = torch.empty(4, 4, device="meta", dtype=torch.int32)
+
+    tok_sc = top_k_top_p_sample(logits, top_k=20, logit_scale=0.5, logit_softcap=30.0)
+    assert tok_sc.shape == (2, 3)
+    tv, ti = vocab_topk(logits, 16, logit_scale=0.5, logit_softcap=30.0)
+    assert tv.shape == (2, 3, 16)
+    assert ti.shape == (2, 3, 16)
+    ot_sc, na_sc, nt_sc = speculative_verify(tlog, dt, logit_scale=0.5, logit_softcap=30.0)
+    assert ot_sc.shape == (4, 5)
+    assert na_sc.shape == (4,)
+    assert nt_sc.shape == (4,)
+
+    with FakeTensorMode(shape_env=ShapeEnv()):
+        f_logits = torch.empty(3, 256, device="cuda", dtype=torch.bfloat16)
+        f_tok, f_prob = top_k_top_p_sample(
+            f_logits, top_k=16, return_probs=True, logit_scale=0.5, logit_softcap=30.0
+        )
+        assert f_tok.shape == (3,)
+        assert f_prob.shape == (3,)
+        f_tv, f_ti = vocab_topk(f_logits, 16, logit_scale=0.5, logit_softcap=30.0)
+        assert f_tv.shape == (3, 16)
+        assert f_ti.shape == (3, 16)
+        f_tlog = torch.empty(3, 4, 256, device="cuda", dtype=torch.bfloat16)
+        f_dt = torch.empty(3, 3, device="cuda", dtype=torch.int64)
+        f_ot, f_na, f_nt = speculative_verify(
+            f_tlog, f_dt, block_verification=True, logit_scale=0.5, logit_softcap=30.0
+        )
         assert f_ot.shape == (3, 4)
         assert f_na.shape == (3,)
         assert f_nt.shape == (3,)
@@ -2114,3 +2173,274 @@ def test_gpu_speculative_verify_block_verification_k3_joint_lossless() -> None:
     joint_emp = torch.bincount(tok0 * 9 + tok1 * 3 + tok2, minlength=27)[:27].float() / n_trials
     joint_exp = (p0[:, None, None] * p1[None, :, None] * p2[None, None, :]).reshape(-1)
     torch.testing.assert_close(joint_emp, joint_exp, atol=0.015, rtol=0.0)
+
+
+def _assert_tensors_equal(
+    actual: tuple[torch.Tensor, ...],
+    expected: tuple[torch.Tensor, ...],
+) -> None:
+    for got, ref in zip(actual, expected, strict=True):
+        assert torch.equal(got, ref)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not _gpu_available(), reason="requires CUDA/ROCm GPU")
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+@pytest.mark.parametrize(
+    ("logit_scale", "logit_softcap"),
+    [(0.25, None), (1.0, None), (None, 30.0), (None, 1e8), (0.5, 12.0)],
+)
+def test_gpu_logit_scale_and_softcap_parity_all_ops(
+    dtype: torch.dtype,
+    logit_scale: float | None,
+    logit_softcap: float | None,
+) -> None:
+    """Verify fused logit_scale + logit_softcap parity across sample, topk, and verify."""
+    torch.manual_seed(9101)
+    vocab = 1029  # Non-multiple of block_v checks OOB lanes stay -inf (never -softcap).
+    xform = {"logit_scale": logit_scale, "logit_softcap": logit_softcap}
+    logits = (torch.randn(4, vocab, device="cuda", dtype=torch.float32) * 20.0).to(dtype)
+    logits[3].fill_(-120.0)
+    logits[3, 5] = -60.0
+
+    for kw in (
+        {"temperature": 0.0, "return_probs": True, **xform},
+        {
+            "temperature": 0.8,
+            "top_k": 24,
+            "top_p": 0.9,
+            "min_p": 0.02,
+            "seed": 17,
+            "pos": 9,
+            "return_probs": True,
+            **xform,
+        },
+    ):
+        tok, prob = top_k_top_p_sample(logits, **kw)
+        rtok, rprob = top_k_top_p_sample_reference(logits, **kw)
+        assert torch.equal(tok, rtok)
+        torch.testing.assert_close(prob, rprob, atol=2e-5, rtol=2e-5)
+
+    val_tol = 1e-4 if dtype is torch.float32 else 0.0
+    for k_val in (1, 16):
+        tv, ti = vocab_topk(logits, k_val, **xform)
+        rtv, rti = vocab_topk_reference(logits, k_val, **xform)
+        assert tv.dtype is dtype
+        assert torch.equal(ti, rti)
+        torch.testing.assert_close(tv, rtv, atol=val_tol, rtol=val_tol)
+
+    tlog = (torch.randn(3, 4, vocab, device="cuda", dtype=torch.float32) * 18.0).to(dtype)
+    dt = torch.randint(0, vocab, (3, 3), device="cuda", dtype=torch.int64)
+    dp = torch.softmax(torch.randn(3, 3, vocab, device="cuda", dtype=torch.float32), dim=-1)
+    for block_v in (False, True):
+        vkw = {
+            "temperature": 0.9,
+            "top_k": 24,
+            "top_p": 0.92,
+            "seed": 23,
+            "pos": 5,
+            "block_verification": block_v,
+            **xform,
+        }
+        _assert_tensors_equal(
+            speculative_verify(tlog, dt, dp, **vkw),
+            speculative_verify_reference(tlog, dt, dp, **vkw),
+        )
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not _gpu_available(), reason="requires CUDA/ROCm GPU")
+def test_gpu_logit_transforms_order_bitmask_and_penalties() -> None:
+    """Verify scale -> softcap -> bitmask -> penalties order and huge-softcap stability."""
+    torch.manual_seed(9102)
+    vocab = 517
+    x = torch.tensor([[100.0, 20.0, -40.0, 5.0]], device="cuda", dtype=torch.float32)
+    vals_both, ids_both = vocab_topk(x, 4, logit_scale=0.2, logit_softcap=5.0)
+    torch.testing.assert_close(
+        vals_both, 5.0 * torch.tanh((x[:, [0, 1, 3, 2]] * 0.2) / 5.0), atol=1e-5, rtol=1e-5
+    )
+    assert ids_both.tolist() == [[0, 1, 3, 2]]
+    vals_huge, _ = vocab_topk(x, 4, logit_softcap=1e8)
+    torch.testing.assert_close(vals_huge, torch.tensor([[100.0, 20.0, 5.0, -40.0]], device="cuda"))
+
+    logits = torch.full((2, vocab), 40.0, device="cuda", dtype=torch.float32)
+    logits[0, 17] = -50.0  # Only allowed token in row 0 -> must stay valid with prob 1.0.
+    allowed = torch.zeros((2, vocab), device="cuda", dtype=torch.bool)
+    allowed[0, 17] = True
+    allowed[1, :8] = True
+    counts = torch.zeros((2, vocab), device="cuda", dtype=torch.int32)
+    counts[1, 0] = 3
+    kw = {
+        "temperature": 0.7,
+        "presence_penalty": 1.0,
+        "frequency_penalty": 0.5,
+        "repetition_penalty": 1.2,
+        "token_counts": counts,
+        "token_bitmask": _pack_bool_mask(allowed),
+        "seed": 31,
+        "pos": 4,
+        "return_probs": True,
+        "logit_scale": 0.5,
+        "logit_softcap": 10.0,
+    }
+    tok_m, prob_m = top_k_top_p_sample(logits, **kw)
+    rtok_m, rprob_m = top_k_top_p_sample_reference(logits, **kw)
+    assert tok_m[0].item() == 17
+    torch.testing.assert_close(prob_m[0], torch.tensor(1.0, device="cuda"), atol=1e-6, rtol=0.0)
+    assert torch.equal(tok_m, rtok_m)
+    torch.testing.assert_close(prob_m, rprob_m, atol=2e-5, rtol=2e-5)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not _gpu_available(), reason="requires CUDA/ROCm GPU")
+def test_gpu_logit_transforms_fallback_paths() -> None:
+    """Exercise all fallback kernels on saturated ties and all--inf rows with scale + softcap."""
+    vocab = 517
+    xform = {"logit_scale": 0.5, "logit_softcap": 30.0}
+    flat_hi = torch.full((3, vocab), 500.0, device="cuda", dtype=torch.float32)
+    flat_hi[1].fill_(-float("inf"))
+    flat_hi[2, :300] = 600.0
+    flat_hi[2, 300:] = -600.0
+
+    with capture_triton_launches() as fb_topk_launches:
+        tv_fb, ti_fb = vocab_topk(flat_hi, 16, **xform)
+    rtv_fb, rti_fb = vocab_topk_reference(flat_hi, 16, **xform)
+    assert "sampling_topk_fallback_kernel" in fb_topk_launches
+    assert torch.equal(ti_fb, rti_fb)
+    torch.testing.assert_close(tv_fb, rtv_fb, atol=1e-5, rtol=1e-5)
+
+    sample_kw = {
+        "temperature": 1.0,
+        "top_p": 0.9,
+        "seed": 41,
+        "pos": 3,
+        "return_probs": True,
+        **xform,
+    }
+    with capture_triton_launches() as fb_samp_launches:
+        tok_fb, prob_fb = top_k_top_p_sample(flat_hi, **sample_kw)
+    rtok_fb, rprob_fb = top_k_top_p_sample_reference(flat_hi, **sample_kw)
+    assert "sampling_sample_fallback_kernel" in fb_samp_launches
+    assert torch.equal(tok_fb, rtok_fb)
+    torch.testing.assert_close(prob_fb, rprob_fb, atol=2e-5, rtol=2e-5)
+
+    tlog_fb = torch.full((2, 3, vocab), 400.0, device="cuda", dtype=torch.float32)
+    tlog_fb[1, :, 320:] = -400.0
+    dt_fb = torch.tensor([[3, 7], [1, 2]], device="cuda", dtype=torch.int64)
+    dp_fb = torch.full((2, 2, vocab), 1.0 / vocab, device="cuda", dtype=torch.float32)
+    verify_kw = {
+        "temperature": 1.0,
+        "top_p": 0.9,
+        "seed": 55,
+        "pos": 2,
+        "block_verification": True,
+        **xform,
+    }
+    with capture_triton_launches() as fb_ver_launches:
+        out_fb = speculative_verify(tlog_fb, dt_fb, dp_fb, **verify_kw)
+    assert "sampling_verify_fallback_thresholds_kernel" in fb_ver_launches
+    assert "sampling_verify_block_residual_fallback_kernel" in fb_ver_launches
+    assert "sampling_verify_fallback_sample_kernel" in fb_ver_launches
+    _assert_tensors_equal(out_fb, speculative_verify_reference(tlog_fb, dt_fb, dp_fb, **verify_kw))
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not _gpu_available(), reason="requires CUDA/ROCm GPU")
+def test_gpu_logit_transforms_opcheck_and_compile() -> None:
+    """Verify opcheck and torch.compile(fullgraph=True, dynamic=True) with zero shape recompiles."""
+    torch.manual_seed(9103)
+    xform = {"logit_scale": 0.5, "logit_softcap": 30.0}
+    logits = (torch.randn(3, 256, device="cuda") * 15.0).to(torch.bfloat16)
+    tlog = (torch.randn(3, 4, 256, device="cuda") * 15.0).to(torch.bfloat16)
+    dt = torch.randint(0, 256, (3, 3), device="cuda", dtype=torch.int64)
+    dp = torch.softmax(torch.randn(3, 3, 256, device="cuda"), dim=-1)
+
+    for op, args, kw in (
+        (
+            torch.ops.piper_kernels.top_k_top_p_sample.default,
+            (logits,),
+            {"top_k": 20, "top_p": 0.9, **xform},
+        ),
+        (torch.ops.piper_kernels.vocab_topk.default, (logits, 16), xform),
+        (
+            torch.ops.piper_kernels.speculative_verify.default,
+            (tlog, dt, dp),
+            {"top_k": 20, "top_p": 0.9, "block_verification": True, **xform},
+        ),
+    ):
+        torch.library.opcheck(op, args, kw, test_utils=("test_schema", "test_faketensor"))
+
+    torch._dynamo.reset()
+    sample_kw = {"temperature": 0.8, "top_k": 20, "top_p": 0.9, "seed": 7, "pos": 3, **xform}
+    verify_kw = {**sample_kw, "block_verification": True}
+    ccs = tuple(CompileCounterWithBackend("inductor") for _ in range(3))
+    c_sample = torch.compile(
+        lambda x: top_k_top_p_sample(x, **sample_kw), backend=ccs[0], fullgraph=True, dynamic=True
+    )
+    c_topk = torch.compile(
+        lambda x: vocab_topk(x, 16, logit_scale=0.5, logit_softcap=30.0),
+        backend=ccs[1],
+        fullgraph=True,
+        dynamic=True,
+    )
+    c_verify = torch.compile(
+        lambda tl_in, dt_in, dp_in: speculative_verify(tl_in, dt_in, dp_in, **verify_kw),
+        backend=ccs[2],
+        fullgraph=True,
+        dynamic=True,
+    )
+    first_counts: tuple[int, ...] | None = None
+    with torch.inference_mode():
+        for b, v in ((2, 512), (5, 1024), (7, 1536)):
+            xb = (torch.randn(b, v, device="cuda") * 15.0).to(torch.bfloat16)
+            assert torch.equal(c_sample(xb), top_k_top_p_sample_reference(xb, **sample_kw))
+            _assert_tensors_equal(c_topk(xb), vocab_topk_reference(xb, 16, **xform))
+
+            tlb = (torch.randn(b, 4, v, device="cuda") * 15.0).to(torch.bfloat16)
+            dtb = torch.randint(0, v, (b, 3), device="cuda", dtype=torch.int64)
+            dpb = torch.softmax(torch.randn(b, 3, v, device="cuda"), dim=-1)
+            _assert_tensors_equal(
+                c_verify(tlb, dtb, dpb), speculative_verify_reference(tlb, dtb, dpb, **verify_kw)
+            )
+            counts = tuple(cc.frame_count for cc in ccs)
+            first_counts = counts if first_counts is None else first_counts
+            assert counts == first_counts
+    assert ccs[1].frame_count == 1
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not _gpu_available(), reason="requires CUDA/ROCm GPU")
+def test_gpu_logit_transforms_cudagraph() -> None:
+    """Verify CUDA / HIP Graph capture and replay with fused logit_scale + logit_softcap."""
+    torch.manual_seed(9104)
+    b_g, k_g, v_g = 4, 3, 2048
+    xform = {"logit_scale": 0.5, "logit_softcap": 30.0}
+    x_buf = (torch.randn(b_g, v_g, device="cuda") * 15.0).to(torch.bfloat16)
+    tl_buf = (torch.randn(b_g, k_g + 1, v_g, device="cuda") * 15.0).to(torch.bfloat16)
+    dt_buf = torch.randint(0, v_g, (b_g, k_g), device="cuda", dtype=torch.int64)
+    dp_buf = torch.softmax(torch.randn(b_g, k_g, v_g, device="cuda"), dim=-1)
+    pos_buf = torch.zeros((b_g,), device="cuda", dtype=torch.int64)
+    sample_kw = {"temperature": 0.8, "top_k": 20, "top_p": 0.9, "seed": 13, "pos": pos_buf, **xform}
+    verify_kw = {**sample_kw, "block_verification": True}
+
+    top_k_top_p_sample(x_buf, **sample_kw)
+    vocab_topk(x_buf, 16, **xform)
+    speculative_verify(tl_buf, dt_buf, dp_buf, **verify_kw)
+    torch.cuda.synchronize()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        g_tok = top_k_top_p_sample(x_buf, **sample_kw)
+        g_tv, g_ti = vocab_topk(x_buf, 16, **xform)
+        g_ver = speculative_verify(tl_buf, dt_buf, dp_buf, **verify_kw)
+    torch.cuda.synchronize()
+
+    x_buf.copy_((torch.randn_like(x_buf, dtype=torch.float32) * 15.0).to(torch.bfloat16))
+    tl_buf.copy_((torch.randn_like(tl_buf, dtype=torch.float32) * 15.0).to(torch.bfloat16))
+    pos_buf.add_(5)
+    graph.replay()
+    torch.cuda.synchronize()
+
+    assert torch.equal(g_tok, top_k_top_p_sample_reference(x_buf, **sample_kw))
+    _assert_tensors_equal((g_tv, g_ti), vocab_topk_reference(x_buf, 16, **xform))
+    _assert_tensors_equal(g_ver, speculative_verify_reference(tl_buf, dt_buf, dp_buf, **verify_kw))

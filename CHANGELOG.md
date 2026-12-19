@@ -7,6 +7,11 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Added
 
+- `piper_kernels.ops`: added optional FP32 `logit_scale: float | None = None` (`z * logit_scale`)
+  and `logit_softcap: float | None = None` (`c * tanh(z / c)`) fusion on logit load to
+  `top_k_top_p_sample`, `vocab_topk`, and `speculative_verify` (using L0 `apply_input_softcap`
+  before bitmask, penalties, temperature, and ranking) across NVIDIA (`sm80`–`sm121`) and AMD
+  RDNA4 (`gfx1200`/`gfx1201`).
 - `piper_kernels.ops`: added `vocab_topk(logits, k)` (`piper_kernels::vocab_topk`) for fast,
   deterministic lowest-ID tie-breaking top-k selection (`1 <= k <= min(vocab_size, 64)`) over
   large vocabularies (1-pass argmax for `k == 1`, 2-pass histogram-pruned fast path + exact radix

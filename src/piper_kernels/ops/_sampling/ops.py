@@ -24,7 +24,9 @@ _PREVALIDATED_SAMPLE: PrevalidationSlot[SamplingControls] = PrevalidationSlot(
 _PREVALIDATED_VERIFY: PrevalidationSlot[SamplingControls] = PrevalidationSlot(
     "sampling_speculative_verify_validated_state"
 )
-_PREVALIDATED_TOPK: PrevalidationSlot[int] = PrevalidationSlot("sampling_vocab_topk_validated_k")
+_PREVALIDATED_TOPK: PrevalidationSlot[tuple[int, float | None, float | None]] = PrevalidationSlot(
+    "sampling_vocab_topk_validated_state"
+)
 
 
 def _alloc_topk_outputs(logits: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -73,6 +75,8 @@ class _RawControls:
     repetition_penalty: float | torch.Tensor
     seed: int | torch.Tensor
     pos: int | torch.Tensor
+    logit_scale: float | None = None
+    logit_softcap: float | None = None
 
     def tensors(self) -> tuple[torch.Tensor, ...]:
         return _only_tensors(
@@ -120,6 +124,8 @@ def _validate_sample(
         seed=raw.seed,
         pos=raw.pos,
         return_probs=return_probs,
+        logit_scale=raw.logit_scale,
+        logit_softcap=raw.logit_softcap,
     )
     require_supported_sampling_device(
         logits.device,
@@ -133,17 +139,19 @@ def _validate_topk(
     logits: torch.Tensor,
     k: int,
     *,
+    logit_scale: float | None,
+    logit_softcap: float | None,
     check_target: bool | None,
-) -> tuple[int, tuple[torch.Tensor, ...]]:
+) -> tuple[tuple[int, float | None, float | None], tuple[torch.Tensor, ...]]:
     tensors = (logits,)
     reject_autograd(*tensors, operator="vocab_topk")
-    validated_k = validate_vocab_topk(logits, k)
+    validated = validate_vocab_topk(logits, k, logit_scale=logit_scale, logit_softcap=logit_softcap)
     require_supported_sampling_device(
         logits.device,
         operator="vocab_topk",
         check_target=(not is_fake_or_compiling(tensors)) if check_target is None else check_target,
     )
-    return validated_k, tensors
+    return validated, tensors
 
 
 def _validate_verify(  # noqa: PLR0913 - mirrors public speculative_verify surface
@@ -196,6 +204,8 @@ def _validate_verify(  # noqa: PLR0913 - mirrors public speculative_verify surfa
         seed=raw.seed,
         pos=raw.pos,
         block_verification=block_verification,
+        logit_scale=raw.logit_scale,
+        logit_softcap=raw.logit_softcap,
     )
     require_supported_sampling_device(
         target_logits.device,
@@ -230,6 +240,8 @@ def _top_k_top_p_sample_op(  # noqa: PLR0913, PLR0917
     seed_tensor: torch.Tensor | None = None,
     pos: int = 0,
     pos_tensor: torch.Tensor | None = None,
+    logit_scale: float | None = None,
+    logit_softcap: float | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     raw = _RawControls(
         _pick(temperature, temperature_tensor),
@@ -241,6 +253,8 @@ def _top_k_top_p_sample_op(  # noqa: PLR0913, PLR0917
         _pick(repetition_penalty, repetition_penalty_tensor),
         _pick(seed, seed_tensor),
         _pick(pos, pos_tensor),
+        logit_scale=logit_scale,
+        logit_softcap=logit_softcap,
     )
     tensors = (
         *_only_tensors(logits, seen_mask, token_counts, state_indices, token_bitmask),
@@ -294,6 +308,8 @@ def _top_k_top_p_sample_fake(  # noqa: PLR0913, PLR0917
     seed_tensor: torch.Tensor | None = None,
     pos: int = 0,
     pos_tensor: torch.Tensor | None = None,
+    logit_scale: float | None = None,
+    logit_softcap: float | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     raw = _RawControls(
         _pick(temperature, temperature_tensor),
@@ -305,6 +321,8 @@ def _top_k_top_p_sample_fake(  # noqa: PLR0913, PLR0917
         _pick(repetition_penalty, repetition_penalty_tensor),
         _pick(seed, seed_tensor),
         _pick(pos, pos_tensor),
+        logit_scale=logit_scale,
+        logit_softcap=logit_softcap,
     )
     _validate_sample(
         logits,
@@ -319,18 +337,46 @@ def _top_k_top_p_sample_fake(  # noqa: PLR0913, PLR0917
 
 
 @torch.library.custom_op("piper_kernels::vocab_topk", mutates_args=())
-def _vocab_topk_op(logits: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor]:
-    validated_k = _PREVALIDATED_TOPK.consume((logits,))
-    if validated_k is None:
-        validated_k, _ = _validate_topk(logits, k, check_target=None)
+def _vocab_topk_op(
+    logits: torch.Tensor,
+    k: int,
+    logit_scale: float | None = None,
+    logit_softcap: float | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    validated = _PREVALIDATED_TOPK.consume((logits,))
+    if validated is None:
+        validated, _ = _validate_topk(
+            logits,
+            k,
+            logit_scale=logit_scale,
+            logit_softcap=logit_softcap,
+            check_target=None,
+        )
+    validated_k, validated_scale, validated_softcap = validated
     if logits.device.type == "meta":
         return _alloc_topk_outputs(logits, validated_k)
-    return dispatch.launch_vocab_topk(logits, validated_k)
+    return dispatch.launch_vocab_topk(
+        logits,
+        validated_k,
+        logit_scale=validated_scale,
+        logit_softcap=validated_softcap,
+    )
 
 
 @_vocab_topk_op.register_fake
-def _vocab_topk_fake(logits: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor]:
-    validated_k, _ = _validate_topk(logits, k, check_target=False)
+def _vocab_topk_fake(
+    logits: torch.Tensor,
+    k: int,
+    logit_scale: float | None = None,
+    logit_softcap: float | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    (validated_k, _validated_scale, _validated_softcap), _ = _validate_topk(
+        logits,
+        k,
+        logit_scale=logit_scale,
+        logit_softcap=logit_softcap,
+        check_target=False,
+    )
     return _alloc_topk_outputs(logits, validated_k)
 
 
@@ -364,6 +410,8 @@ def _speculative_verify_op(  # noqa: PLR0913, PLR0917
     pos: int = 0,
     pos_tensor: torch.Tensor | None = None,
     block_verification: bool = False,
+    logit_scale: float | None = None,
+    logit_softcap: float | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     raw = _RawControls(
         _pick(temperature, temperature_tensor),
@@ -375,6 +423,8 @@ def _speculative_verify_op(  # noqa: PLR0913, PLR0917
         _pick(repetition_penalty, repetition_penalty_tensor),
         _pick(seed, seed_tensor),
         _pick(pos, pos_tensor),
+        logit_scale=logit_scale,
+        logit_softcap=logit_softcap,
     )
     tensors = (
         *_only_tensors(
@@ -453,6 +503,8 @@ def _speculative_verify_fake(  # noqa: PLR0913, PLR0917
     pos: int = 0,
     pos_tensor: torch.Tensor | None = None,
     block_verification: bool = False,
+    logit_scale: float | None = None,
+    logit_softcap: float | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     raw = _RawControls(
         _pick(temperature, temperature_tensor),
@@ -464,6 +516,8 @@ def _speculative_verify_fake(  # noqa: PLR0913, PLR0917
         _pick(repetition_penalty, repetition_penalty_tensor),
         _pick(seed, seed_tensor),
         _pick(pos, pos_tensor),
+        logit_scale=logit_scale,
+        logit_softcap=logit_softcap,
     )
     _validate_verify(
         target_logits,
@@ -500,6 +554,8 @@ def top_k_top_p_sample(
     seed: int | torch.Tensor = 0,
     pos: int | torch.Tensor = 0,
     return_probs: Literal[False] = False,
+    logit_scale: float | None = None,
+    logit_softcap: float | None = None,
 ) -> torch.Tensor: ...
 
 
@@ -521,6 +577,8 @@ def top_k_top_p_sample(
     seed: int | torch.Tensor = 0,
     pos: int | torch.Tensor = 0,
     return_probs: Literal[True],
+    logit_scale: float | None = None,
+    logit_softcap: float | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]: ...
 
 
@@ -542,6 +600,8 @@ def top_k_top_p_sample(
     seed: int | torch.Tensor = 0,
     pos: int | torch.Tensor = 0,
     return_probs: bool = False,
+    logit_scale: float | None = None,
+    logit_softcap: float | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]: ...
 
 
@@ -562,12 +622,18 @@ def top_k_top_p_sample(  # noqa: PLR0913
     seed: int | torch.Tensor = 0,
     pos: int | torch.Tensor = 0,
     return_probs: bool = False,
+    logit_scale: float | None = None,
+    logit_softcap: float | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Stateless GPU top-k / top-p / min-p vocabulary sampling with optional penalties and bitmask.
 
     Applies transforms in vLLM / SGLang / OpenAI order without mutating caller tensors:
-    ``token_bitmask -> penalties (repetition, presence, frequency) -> temperature -> top_k ->
-    top_p -> min_p -> Philox4x32-10 inverse-CDF sample``.
+    ``logit_scale -> logit_softcap -> token_bitmask -> penalties (repetition, presence, frequency)
+    -> temperature -> top_k -> top_p -> min_p -> Philox4x32-10 inverse-CDF sample``.
+
+    When provided, ``logit_scale`` (``z * logit_scale``) and ``logit_softcap``
+    (``c * tanh(z / c)``) are fused in FP32 on logit load before masking, penalties, and
+    temperature scaling. Both must be finite positive floats when not ``None``.
 
     All sampling controls accept Python scalars, 0-D / 1-element GPU tensors, or per-row GPU
     tensors matching ``logits.shape[:-1]`` so mixed greedy (``temperature <= 0``) and stochastic
@@ -590,6 +656,8 @@ def top_k_top_p_sample(  # noqa: PLR0913
         repetition_penalty=repetition_penalty,
         seed=seed,
         pos=pos,
+        logit_scale=logit_scale,
+        logit_softcap=logit_softcap,
     )
     controls, tensors = _validate_sample(
         logits,
@@ -609,24 +677,43 @@ def top_k_top_p_sample(  # noqa: PLR0913
             state_indices,
             token_bitmask,
             *controls.to_op_args(),
+            controls.logit_scale,
+            controls.logit_softcap,
         )
     return (token_ids, token_probs) if return_probs else token_ids
 
 
-def vocab_topk(logits: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor]:
+def vocab_topk(
+    logits: torch.Tensor,
+    k: int,
+    *,
+    logit_scale: float | None = None,
+    logit_softcap: float | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Stateless GPU exact top-k (``1 <= k <= min(vocab_size, 64)``) with lowest-ID tie-breaking.
 
     Returns ``(values, indices)`` of shape ``(*logits.shape[:-1], k)`` sorted descending along the
     last dimension, with ``values.dtype == logits.dtype`` and ``indices.dtype == torch.int64``.
     Ties are broken deterministically in favor of the lowest vocabulary index.
 
+    When provided, optional FP32 ``logit_scale`` (``z * logit_scale``) and ``logit_softcap``
+    (``c * tanh(z / c)``) are fused on logit load before ranking, and ``values`` holds the
+    transformed top-k logits cast to ``logits.dtype``.
+
     Uses a 1-pass argmax path for ``k == 1`` and a 2-pass histogram-pruned fast path with guarded
     exact 8-bit radix fallback for ``2 <= k <= 64``, with zero host syncs so callers can capture it
     inside CUDA/HIP Graphs and ``torch.compile``.
     """
-    validated_k, tensors = _validate_topk(logits, k, check_target=None)
-    with _PREVALIDATED_TOPK.bind(tensors, validated_k):
-        return _vocab_topk_op(logits, validated_k)
+    validated, tensors = _validate_topk(
+        logits,
+        k,
+        logit_scale=logit_scale,
+        logit_softcap=logit_softcap,
+        check_target=None,
+    )
+    validated_k, validated_scale, validated_softcap = validated
+    with _PREVALIDATED_TOPK.bind(tensors, validated):
+        return _vocab_topk_op(logits, validated_k, validated_scale, validated_softcap)
 
 
 def speculative_verify(  # noqa: PLR0913
@@ -650,12 +737,17 @@ def speculative_verify(  # noqa: PLR0913
     seed: int | torch.Tensor = 0,
     pos: int | torch.Tensor = 0,
     block_verification: bool = False,
+    logit_scale: float | None = None,
+    logit_softcap: float | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Stateless GPU Leviathan/Chen or Block Verification over padded or ragged batches.
 
     Verifies up to ``K`` draft tokens per sequence against ``target_logits`` (padded
     ``[B, K + 1, V]`` when ``logit_offsets is None``, or ragged ``[M, V]`` indexed by
-    ``logit_offsets[b] + j``). Returns ``(output_tokens, num_accepted, next_token)`` where:
+    ``logit_offsets[b] + j``). Optional FP32 ``logit_scale`` (``z * logit_scale``) and
+    ``logit_softcap`` (``c * tanh(z / c)``) are fused on ``target_logits`` load before
+    ``token_bitmask``, penalties, temperature, and truncation (``draft_probs`` is unaffected).
+    Returns ``(output_tokens, num_accepted, next_token)`` where:
 
     - ``output_tokens`` (``int64[B, K + 1]``) holds accepted drafts in ``[0 .. num_accepted - 1]``,
       the replacement or bonus token at ``num_accepted``, and ``-1`` padding after ``num_accepted``.
@@ -681,6 +773,8 @@ def speculative_verify(  # noqa: PLR0913
         repetition_penalty=repetition_penalty,
         seed=seed,
         pos=pos,
+        logit_scale=logit_scale,
+        logit_softcap=logit_softcap,
     )
     controls, tensors = _validate_verify(
         target_logits,
@@ -709,6 +803,8 @@ def speculative_verify(  # noqa: PLR0913
             token_bitmask,
             *controls.to_op_args(),
             block_verification,
+            controls.logit_scale,
+            controls.logit_softcap,
         )
 
 
