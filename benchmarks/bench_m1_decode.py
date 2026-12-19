@@ -23,7 +23,7 @@ from lib.microbench import (
 from piper_kernels.attention import (
     TrellisKVPagePool,
     freeze_trellis_kv_pages_,
-    trellis_attention_decode,
+    trellis_attention,
 )
 from piper_kernels.ops import (
     MoERouterScoring,
@@ -1247,9 +1247,13 @@ def _bench_trellis_decode_case(
     common_kw: dict[str, Any] = {
         "num_pages": torch.full((case.batch,), num_pages, dtype=torch.int32, device=device),
         "block_indices": torch.arange(case.num_blocks, dtype=torch.int32, device=device)
-        .expand(case.batch, -1)
+        .view(1, 1, -1)
+        .expand(case.batch, 1, -1)
         .contiguous(),
-        "num_blocks": torch.full((case.batch,), case.num_blocks, dtype=torch.int32, device=device),
+        "num_blocks": torch.full(
+            (case.batch, 1), case.num_blocks, dtype=torch.int32, device=device
+        ),
+        "block_tokens": 4,
         "tail_key": tk,
         "tail_value": torch.randn_like(tk),
         "tail_len": torch.full((case.batch,), case.tail_len, dtype=torch.int32, device=device),
@@ -1277,7 +1281,7 @@ def _bench_trellis_decode_case(
         kp: TrellisKVPagePool, ow: ConvRotTrellisTensor
     ) -> tuple[Callable[[], object], Callable[[], object]]:
         def _unfused() -> object:
-            out = trellis_attention_decode(q, kp, pt, **common_kw)
+            out = trellis_attention(q, kp, pt, **common_kw)
             prep = prepare_input(
                 out.reshape(case.batch, seq_q, in_features),
                 ow,
@@ -1287,7 +1291,7 @@ def _bench_trellis_decode_case(
             return linear(prep, ow)
 
         def _fused() -> object:
-            prep = trellis_attention_decode(q, kp, pt, **common_kw, attn_gate=gate, prepare_for=ow)
+            prep = trellis_attention(q, kp, pt, **common_kw, attn_gate=gate, prepare_for=ow)
             return linear(prep, ow)
 
         return _unfused, _fused
@@ -1306,8 +1310,8 @@ def _bench_trellis_decode_case(
 
 
 def _bench_trellis_decode_epilogue(cfg: _BenchConfig) -> None:
-    """Benchmark unfused vs fused trellis_attention_decode(attn_gate, prepare_for) + o_proj."""
-    cfg.print_banner("trellis_attention_decode + attn_gate + prepare_for -> o_proj")
+    """Benchmark unfused vs fused trellis_attention(attn_gate, prepare_for) + o_proj."""
+    cfg.print_banner("trellis_attention + attn_gate + prepare_for -> o_proj")
     print(
         f"{'Case':46s} {'Pool':>4s} {'Bytes':>8s} {'Unfused':>8s} {'Fused':>8s} "
         f"{'Speedup':>7s} {'GB/s':>7s}  Kernels"

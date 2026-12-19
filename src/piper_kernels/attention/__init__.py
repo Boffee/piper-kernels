@@ -21,7 +21,7 @@ from ._sparse_indexer import (
 from ._trellis_kv import (
     TrellisKVPagePool,
     freeze_trellis_kv_pages_,
-    trellis_attention_decode,
+    trellis_attention,
     trellis_kv_storage_specs,
 )
 
@@ -40,7 +40,7 @@ __all__ = [
     "sparse_indexer_topk",
     "sparse_piper_attention",
     "sparse_piper_coarse_residual",
-    "trellis_attention_decode",
+    "trellis_attention",
     "trellis_kv_storage_specs",
     "update_sparse_indexer_keys_",
 ]

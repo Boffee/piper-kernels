@@ -16,7 +16,7 @@ from piper_kernels.attention import (
     TrellisKVPagePool,
     freeze_trellis_kv_pages_,
     merge_attention_lse,
-    trellis_attention_decode,
+    trellis_attention,
     trellis_kv_storage_specs,
 )
 from piper_kernels.attention._trellis_kv.reference import (
@@ -209,9 +209,7 @@ def test_trellis_pool_strided_and_validation_errors() -> None:
         )
     q_d256 = torch.empty(1, 1, 4, 256, device="meta", dtype=torch.bfloat16)
     with pytest.raises(ValueError, match="head_dim"):
-        trellis_attention_decode(
-            q_d256, pool_d128, None, torch.empty(1, device="meta", dtype=torch.int32)
-        )
+        trellis_attention(q_d256, pool_d128, None, torch.empty(1, device="meta", dtype=torch.int32))
 
 
 def test_trellis_cpu_rejection_autograd_views_and_inference_mode() -> None:
@@ -233,7 +231,7 @@ def test_trellis_cpu_rejection_autograd_views_and_inference_mode() -> None:
     q = torch.randn(1, 2, 4, 128, dtype=torch.bfloat16)
     npages = torch.tensor([1], dtype=torch.int32)
     with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
-        trellis_attention_decode(q, pool, None, npages)
+        trellis_attention(q, pool, None, npages)
 
     # Autograd rejection (reverse and forward AD)
     k_grad = k.clone().requires_grad_(True)
@@ -241,15 +239,15 @@ def test_trellis_cpu_rejection_autograd_views_and_inference_mode() -> None:
         freeze_trellis_kv_pages_(k_grad, v, pool, pids)
     q_grad = q.clone().requires_grad_(True)
     with pytest.raises(RuntimeError, match="inference-only"):
-        trellis_attention_decode(q_grad, pool, None, npages)
+        trellis_attention(q_grad, pool, None, npages)
     with forward_ad.dual_level():
         q_dual = forward_ad.make_dual(q, torch.ones_like(q))
         with pytest.raises(RuntimeError, match="inference-only"):
-            trellis_attention_decode(q_dual, pool, None, npages)
+            trellis_attention(q_dual, pool, None, npages)
 
     # Negated views rejected
     with pytest.raises(ValueError, match="negated or conjugated"):
-        trellis_attention_decode(torch._neg_view(q), pool, None, npages)
+        trellis_attention(torch._neg_view(q), pool, None, npages)
     with pytest.raises(ValueError, match="negated or conjugated"):
         freeze_trellis_kv_pages_(torch._neg_view(k), v, pool, pids)
 
@@ -278,41 +276,74 @@ def test_trellis_cpu_rejection_autograd_views_and_inference_mode() -> None:
 
 def test_trellis_sparse_and_sinks_validation() -> None:
     mpool = TrellisKVPagePool.empty(4, 2, 128, device="meta")
+    mpool4 = TrellisKVPagePool.empty(4, 2, 128, page_tokens=4, device="meta")
     mq = torch.empty(2, 1, 6, 128, device="meta", dtype=torch.bfloat16)
-    mbi = torch.empty(2, 8, device="meta", dtype=torch.int32)
-    mnb = torch.empty(2, device="meta", dtype=torch.int32)
+    mbi = torch.empty(2, 1, 8, device="meta", dtype=torch.int32)
+    mnb = torch.empty(2, 1, device="meta", dtype=torch.int32)
     mnp = torch.empty(2, device="meta", dtype=torch.int32)
     with pytest.raises(ValueError, match="num_pages is required"):
-        trellis_attention_decode(mq, mpool, None, None)
-    with pytest.raises(ValueError, match="block_indices and num_blocks"):
-        trellis_attention_decode(mq, mpool, None, mnp, block_indices=mbi)
-    with pytest.raises(ValueError, match="block_indices and num_blocks"):
-        trellis_attention_decode(mq, mpool, None, mnp, num_blocks=mnb)
-    with pytest.raises(ValueError, match="3-D block_indices"):
-        trellis_attention_decode(
+        trellis_attention(mq, mpool, None, None)
+    # Optional num_blocks=None is valid when block_indices is provided.
+    out_none = trellis_attention(mq, mpool, None, mnp, block_indices=mbi)
+    assert out_none.shape == mq.shape
+    with pytest.raises(ValueError, match="num_blocks requires block_indices"):
+        trellis_attention(mq, mpool, None, mnp, num_blocks=mnb)
+    with pytest.raises(ValueError, match="block_indices must have 3 dims"):
+        trellis_attention(
+            mq,
+            mpool,
+            block_indices=torch.empty(2, 8, device="meta", dtype=torch.int32),
+            num_blocks=mnb,
+        )
+    with pytest.raises(ValueError, match="num_blocks must have 2 dims"):
+        trellis_attention(
+            mq,
+            mpool,
+            block_indices=mbi,
+            num_blocks=torch.empty(2, device="meta", dtype=torch.int32),
+        )
+    with pytest.raises(ValueError, match="3-D block_indices must have shape"):
+        trellis_attention(
             mq,
             mpool,
             block_indices=torch.empty(2, 3, 8, device="meta", dtype=torch.int32),
+            num_blocks=torch.empty(2, 3, device="meta", dtype=torch.int32),
+        )
+    with pytest.raises(ValueError, match="4-D block_indices must have shape"):
+        trellis_attention(
+            mq,
+            mpool,
+            block_indices=torch.empty(2, 1, 3, 8, device="meta", dtype=torch.int32),
             num_blocks=mnb,
         )
     with pytest.raises(ValueError, match="contiguous"):
-        trellis_attention_decode(
+        trellis_attention(
             mq,
             mpool,
-            block_indices=torch.empty(2, 16, device="meta", dtype=torch.int32)[:, ::2],
+            block_indices=torch.empty(2, 1, 16, device="meta", dtype=torch.int32)[:, :, ::2],
             num_blocks=mnb,
         )
+    with pytest.raises(TypeError, match="block_tokens must be an integer"):
+        trellis_attention(mq, mpool, block_indices=mbi, block_tokens=True)
+    with pytest.raises(ValueError, match="block_tokens must be >= 1"):
+        trellis_attention(mq, mpool, block_indices=mbi, block_tokens=0)
+    with pytest.raises(ValueError, match="block_tokens must be <= 32"):
+        trellis_attention(mq, mpool, block_indices=mbi, block_tokens=64)
+    with pytest.raises(ValueError, match="block_tokens must be one of"):
+        trellis_attention(mq, mpool, block_indices=mbi, block_tokens=3)
+    with pytest.raises(ValueError, match=r"block_tokens .* must divide page_tokens"):
+        trellis_attention(mq, mpool4, block_indices=mbi, block_tokens=8)
     with pytest.raises(ValueError, match="sinks must have shape"):
-        trellis_attention_decode(
+        trellis_attention(
             mq, mpool, None, mnp, sinks=torch.empty(4, device="meta", dtype=torch.float32)
         )
     with pytest.raises(ValueError, match="sinks must use"):
-        trellis_attention_decode(
+        trellis_attention(
             mq, mpool, None, mnp, sinks=torch.empty(6, device="meta", dtype=torch.int32)
         )
 
 
-def test_trellis_meta_and_fake_tensor_tracing() -> None:
+def test_trellis_meta_and_fake_tensor_tracing() -> None:  # noqa: PLR0915
     pool_meta = TrellisKVPagePool.empty(
         4, 2, 256, page_tokens=32, key_bpw=5, value_bpw=3, device="meta"
     )
@@ -330,7 +361,7 @@ def test_trellis_meta_and_fake_tensor_tracing() -> None:
     sinks_meta = torch.empty(8, device="meta", dtype=torch.float32)
 
     # Dense paged + tail + sinks on meta
-    out_meta, lse_meta = trellis_attention_decode(
+    out_meta, lse_meta = trellis_attention(
         q_meta,
         pool_meta,
         pt_meta,
@@ -347,20 +378,33 @@ def test_trellis_meta_and_fake_tensor_tracing() -> None:
     assert lse_meta.shape == (2, 7, 8)
     assert lse_meta.dtype is torch.float32
 
-    # 4-token sparse (3-D per-head, num_pages=None) on meta
-    bi_meta = torch.empty(2, 2, 16, device="meta", dtype=torch.int32)
-    nb_meta = torch.empty(2, device="meta", dtype=torch.int32)
-    out_sp, lse_sp = trellis_attention_decode(
+    # 4-token sparse (4-D shared-query per-head, num_pages=None) + 1-token sparse (num_blocks=None)
+    bi_meta = torch.empty(2, 1, 2, 16, device="meta", dtype=torch.int32)
+    nb_meta = torch.empty(2, 1, device="meta", dtype=torch.int32)
+    out_sp, lse_sp = trellis_attention(
         q_meta,
         pool_meta,
         pt_meta,
         block_indices=bi_meta,
         num_blocks=nb_meta,
+        block_tokens=4,
         sinks=sinks_meta,
         return_lse=True,
     )
     assert out_sp.shape == q_meta.shape
     assert lse_sp.shape == (2, 7, 8)
+
+    bi_1tok = torch.empty(2, 7, 16, device="meta", dtype=torch.int32)
+    out_sp1, lse_sp1 = trellis_attention(
+        q_meta,
+        pool_meta,
+        pt_meta,
+        block_indices=bi_1tok,
+        block_tokens=1,
+        return_lse=True,
+    )
+    assert out_sp1.shape == q_meta.shape
+    assert lse_sp1.shape == (2, 7, 8)
 
     # Symbolic CUDA FakeTensorMode tracing (works even without a CUDA GPU)
     shape_env = ShapeEnv()
@@ -379,19 +423,33 @@ def test_trellis_meta_and_fake_tensor_tracing() -> None:
 
         q_fake = torch.empty((sym_b, sym_sq, 8, 128), device="cuda", dtype=torch.float16)
         np_fake = torch.empty((sym_b,), device="cuda", dtype=torch.int32)
-        out_fake, lse_fake = trellis_attention_decode(
-            q_fake, pool_fake, None, np_fake, return_lse=True
-        )
+        out_fake, lse_fake = trellis_attention(q_fake, pool_fake, None, np_fake, return_lse=True)
         assert out_fake.shape == (sym_b, sym_sq, 8, 128)
         assert lse_fake.shape == (sym_b, sym_sq, 8)
 
-        bi_fake = torch.empty((sym_b, 16), device="cuda", dtype=torch.int32)
-        nb_fake = torch.empty((sym_b,), device="cuda", dtype=torch.int32)
-        out_sf, lse_sf = trellis_attention_decode(
-            q_fake, pool_fake, block_indices=bi_fake, num_blocks=nb_fake, return_lse=True
+        bi_fake = torch.empty((sym_b, 1, 16), device="cuda", dtype=torch.int32)
+        nb_fake = torch.empty((sym_b, 1), device="cuda", dtype=torch.int32)
+        out_sf, lse_sf = trellis_attention(
+            q_fake,
+            pool_fake,
+            block_indices=bi_fake,
+            num_blocks=nb_fake,
+            block_tokens=4,
+            return_lse=True,
         )
         assert out_sf.shape == (sym_b, sym_sq, 8, 128)
         assert lse_sf.shape == (sym_b, sym_sq, 8)
+
+        bi_fake_none = torch.empty((sym_b, sym_sq, 16), device="cuda", dtype=torch.int32)
+        out_sfn, lse_sfn = trellis_attention(
+            q_fake,
+            pool_fake,
+            block_indices=bi_fake_none,
+            block_tokens=1,
+            return_lse=True,
+        )
+        assert out_sfn.shape == (sym_b, sym_sq, 8, 128)
+        assert lse_sfn.shape == (sym_b, sym_sq, 8)
 
         # page_tokens=4 symbolic tracing (physical sparse without page_table)
         pool4_fake = TrellisKVPagePool.empty(
@@ -404,8 +462,13 @@ def test_trellis_meta_and_fake_tensor_tracing() -> None:
             pool4_fake,
             torch.empty(1, device="cuda", dtype=torch.int32),
         )
-        out4_fake, lse4_fake = trellis_attention_decode(
-            q_fake, pool4_fake, block_indices=bi_fake, num_blocks=nb_fake, return_lse=True
+        out4_fake, lse4_fake = trellis_attention(
+            q_fake,
+            pool4_fake,
+            block_indices=bi_fake,
+            num_blocks=nb_fake,
+            block_tokens=4,
+            return_lse=True,
         )
         assert out4_fake.shape == (sym_b, sym_sq, 8, 128)
         assert lse4_fake.shape == (sym_b, sym_sq, 8)
@@ -461,7 +524,7 @@ def test_trellis_freeze_and_decode_accuracy_all_rates(
     # Exercise MODE=0 (seq_q=1), MODE=1 BM=64 (seq_q=8), and PACK_GQA=False BM=128 (seq_q=64)
     for seq_q in (1, 8, 64):
         q = make_peaky_query(raw_k, 1, q_heads, seq_q, seed=20 + seq_q)
-        out, lse = trellis_attention_decode(q, pool, page_table, num_active, return_lse=True)
+        out, lse = trellis_attention(q, pool, page_table, num_active, return_lse=True)
         ref_out, ref_lse = trellis_kv_attention_reference(q, pool, page_table, num_active)
         assert torch.isfinite(out).all()
         assert torch.isfinite(lse).all()
@@ -491,7 +554,7 @@ def test_trellis_page_sizes_and_sub_64_token_batches(page_tokens: int, head_dim:
     q1 = make_peaky_query(rk1, 1, 3, 1, seed=102)
     pt1 = torch.tensor([[2]], dtype=torch.int32, device=dev)
     np1 = torch.tensor([1], dtype=torch.int32, device=dev)
-    out1, lse1 = trellis_attention_decode(q1, pool1, pt1, np1, return_lse=True)
+    out1, lse1 = trellis_attention(q1, pool1, pt1, np1, return_lse=True)
     ref1, rlse1 = trellis_kv_attention_reference(q1, pool1, pt1, np1)
     assert cosine_sim(out1, ref1) >= 0.9998
     assert (lse1 - rlse1).abs().max().item() <= 0.05
@@ -512,7 +575,7 @@ def test_trellis_page_sizes_and_sub_64_token_batches(page_tokens: int, head_dim:
     npages = torch.tensor([5, 3], dtype=torch.int32, device=dev)
     for seq_q in (1, 8):
         q = make_peaky_query(rk, 2, q_heads, seq_q, seed=104 + seq_q)
-        out, lse = trellis_attention_decode(q, pool, pt, npages, return_lse=True)
+        out, lse = trellis_attention(q, pool, pt, npages, return_lse=True)
         ref, rlse = trellis_kv_attention_reference(q, pool, pt, npages)
         assert cosine_sim(out, ref) >= 0.9999
         assert (lse - rlse).abs().max().item() <= 0.05
@@ -542,7 +605,7 @@ def test_trellis_4tok_sparse_microblock_decode(
     per_head_blocks: bool,
     seq_q: int,
 ) -> None:
-    """Verify physical & logical 4-token sparse decode (2-D & 3-D block_indices) + tail + sinks."""
+    """Verify physical & logical 4-token sparse decode (3-D & 4-D block_indices) + tail + sinks."""
     dev = torch.device("cuda")
     batch = 2
     num_pool_pages = 20
@@ -567,17 +630,17 @@ def test_trellis_4tok_sparse_microblock_decode(
     )
     freeze_trellis_kv_pages_(rk, rv, pool, phys_perm)
 
-    blks4_per_page = page_tokens // SPARSE_BLOCK_TOKENS
+    blks_per_page = page_tokens // SPARSE_BLOCK_TOKENS
     if use_page_table:
         pt = torch.stack([phys_perm[:10], phys_perm[4:14]], dim=0)  # [2, 10]
-        valid_blks_max = 10 * blks4_per_page
+        valid_blks_max = 10 * blks_per_page
     else:
         pt = None
         # Valid physical blocks from the first 10 filled pages
         valid_pool_blks = torch.cat(
             [
                 torch.arange(
-                    int(p) * blks4_per_page, (int(p) + 1) * blks4_per_page, dtype=torch.int32
+                    int(p) * blks_per_page, (int(p) + 1) * blks_per_page, dtype=torch.int32
                 )
                 for p in phys_perm[:10].tolist()
             ]
@@ -585,7 +648,7 @@ def test_trellis_4tok_sparse_microblock_decode(
 
     gen = torch.Generator(device=dev).manual_seed(202)
     max_blocks = 37  # non-multiple-of-16 to exercise partial 64-token sparse tile!
-    bi_shape = (batch, kv_heads, max_blocks) if per_head_blocks else (batch, max_blocks)
+    bi_shape = (batch, 1, kv_heads, max_blocks) if per_head_blocks else (batch, 1, max_blocks)
 
     if use_page_table:
         bi = torch.randint(
@@ -599,12 +662,12 @@ def test_trellis_4tok_sparse_microblock_decode(
     np_sparse = torch.full(
         (batch,), 10 if use_page_table else num_pool_pages, dtype=torch.int32, device=dev
     )
-    frozen_blks = int(np_sparse[0].item()) * blks4_per_page
+    frozen_blks = int(np_sparse[0].item()) * blks_per_page
     bi[..., 0] = -1
     bi[..., 1] = frozen_blks + 1
     bi[..., 2] = frozen_blks + 4
     bi[..., -1] = 999999
-    num_blocks = torch.tensor([37, 13], dtype=torch.int32, device=dev)
+    num_blocks = torch.tensor([[37], [13]], dtype=torch.int32, device=dev)
 
     q = make_peaky_query(rk, batch, q_heads, seq_q, seed=203)
     tk = torch.randn(
@@ -616,13 +679,14 @@ def test_trellis_4tok_sparse_microblock_decode(
     tl = torch.tensor([29, 0], dtype=torch.int32, device=dev)
     sinks = torch.randn((q_heads,), generator=gen, device=dev, dtype=torch.float32) * 0.5
 
-    out, lse = trellis_attention_decode(
+    out, lse = trellis_attention(
         q,
         pool,
         pt,
         np_sparse,
         block_indices=bi,
         num_blocks=num_blocks,
+        block_tokens=SPARSE_BLOCK_TOKENS,
         tail_key=tk,
         tail_value=tv,
         tail_len=tl,
@@ -637,6 +701,7 @@ def test_trellis_4tok_sparse_microblock_decode(
         np_sparse,
         block_indices=bi,
         num_blocks=num_blocks,
+        block_tokens=SPARSE_BLOCK_TOKENS,
         tail_key=tk,
         tail_value=tv,
         tail_len=tl,
@@ -679,7 +744,7 @@ def test_trellis_learned_attention_sinks_and_empty_visible(
     sinks_mod[0] = 20.0
     sinks_mod[-1] = -float("inf")
 
-    out, lse = trellis_attention_decode(q, pool, pt, npages, sinks=sinks_mod, return_lse=True)
+    out, lse = trellis_attention(q, pool, pt, npages, sinks=sinks_mod, return_lse=True)
     ref_out, ref_lse = trellis_kv_attention_reference(q, pool, pt, npages, sinks=sinks_mod)
 
     assert cosine_sim(out[0], ref_out[0]) >= 0.9998
@@ -693,7 +758,7 @@ def test_trellis_learned_attention_sinks_and_empty_visible(
 
     # Empty 0-page pool with sinks takes the fast path and must match reference
     empty_pool = TrellisKVPagePool.empty(0, kv_heads, head_dim, device=dev)
-    out_e, lse_e = trellis_attention_decode(
+    out_e, lse_e = trellis_attention(
         q[:1],
         empty_pool,
         None,
@@ -750,7 +815,7 @@ def test_trellis_live_tail_and_lse_merge_equivalence(
     tv = tv_base.transpose(1, 2).contiguous().transpose(1, 2)
     tail_len = torch.tensor([137, 37], dtype=torch.int32, device=dev)
 
-    out, lse = trellis_attention_decode(
+    out, lse = trellis_attention(
         q,
         pool,
         page_table,
@@ -776,8 +841,8 @@ def test_trellis_live_tail_and_lse_merge_equivalence(
     assert (lse - ref_lse).abs().max().item() <= 0.08
 
     # Verify two-wave merge_attention_lse equivalence (frozen wave + tail-only wave)
-    out_f, lse_f = trellis_attention_decode(q, pool, page_table, num_pages, return_lse=True)
-    out_t, lse_t = trellis_attention_decode(
+    out_f, lse_f = trellis_attention(q, pool, page_table, num_pages, return_lse=True)
+    out_t, lse_t = trellis_attention(
         q,
         pool,
         torch.empty((batch, 0), dtype=torch.int32, device=dev),
@@ -844,7 +909,7 @@ def test_trellis_sliding_windows(
     else:
         tk = tv = tl = None
 
-    out, lse = trellis_attention_decode(
+    out, lse = trellis_attention(
         q,
         pool,
         page_table,
@@ -907,9 +972,7 @@ def test_trellis_invalid_pages_empty_rows_and_strided_arena() -> None:
         [[4, -1, 0, 99], [-1, 55, -2, 10], [0, 4, -1, -1]], dtype=torch.int32, device=dev
     )
     num_pages = torch.tensor([4, 4, 0], dtype=torch.int32, device=dev)
-    out, lse = trellis_attention_decode(
-        q, pool, page_table, num_pages, active_pages_hint=2, return_lse=True
-    )
+    out, lse = trellis_attention(q, pool, page_table, num_pages, return_lse=True)
     ref_out, ref_lse = trellis_kv_attention_reference(q, pool, page_table, num_pages)
 
     assert cosine_sim(out[0], ref_out[0]) >= 0.9999
@@ -921,13 +984,13 @@ def test_trellis_invalid_pages_empty_rows_and_strided_arena() -> None:
 
     # Zero-page pool and batch=0
     empty_pool = TrellisKVPagePool.empty(0, kv_heads, head_dim, page_tokens=page_tokens, device=dev)
-    out_e, lse_e = trellis_attention_decode(
+    out_e, lse_e = trellis_attention(
         q[:1], empty_pool, None, torch.zeros((1,), dtype=torch.int32, device=dev), return_lse=True
     )
     assert (out_e == 0.0).all()
     assert torch.isneginf(lse_e).all()
 
-    out_b0, lse_b0 = trellis_attention_decode(
+    out_b0, lse_b0 = trellis_attention(
         q[:0], pool, None, torch.empty((0,), dtype=torch.int32, device=dev), return_lse=True
     )
     assert out_b0.shape == (0, 8, q_heads, head_dim)
@@ -956,7 +1019,7 @@ def test_trellis_compile_and_inference_mode() -> None:
         tv = torch.randn_like(tk)
         tl = torch.tensor([19], dtype=torch.int32, device=dev)
         sinks = torch.randn((q_heads,), device=dev, dtype=torch.float32)
-        eager_out, eager_lse = trellis_attention_decode(
+        eager_out, eager_lse = trellis_attention(
             q,
             pool,
             pt,
@@ -993,13 +1056,14 @@ def test_trellis_compile_and_inference_mode() -> None:
         sinks_in: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         freeze_trellis_kv_pages_(k_in, v_in, pool_c, pages_in)
-        return trellis_attention_decode(
+        return trellis_attention(
             q_in,
             pool_c,
             pt_in,
             np_in,
             block_indices=bi_in,
             num_blocks=nb_in,
+            block_tokens=4,
             tail_key=tk_in,
             tail_value=tv_in,
             tail_len=tl_in,
@@ -1012,8 +1076,8 @@ def test_trellis_compile_and_inference_mode() -> None:
     q_c2 = make_peaky_query(raw_k2, 1, q_heads, 9, seed=65)
     pt_c = torch.tensor([[0, 2, 5, 7]], dtype=torch.int32, device=dev)
     np_c = torch.tensor([4], dtype=torch.int32, device=dev)
-    bi_c = torch.arange(0, 32, 2, dtype=torch.int32, device=dev).unsqueeze(0)
-    nb_c = torch.tensor([16], dtype=torch.int32, device=dev)
+    bi_c = torch.arange(0, 32, 2, dtype=torch.int32, device=dev).view(1, 1, -1)
+    nb_c = torch.tensor([[16]], dtype=torch.int32, device=dev)
     tk_c = torch.randn((1, 32, kv_heads, head_dim), device=dev, dtype=torch.bfloat16)
     tv_c = torch.randn_like(tk_c)
     tl_c = torch.tensor([17], dtype=torch.int32, device=dev)
@@ -1027,13 +1091,14 @@ def test_trellis_compile_and_inference_mode() -> None:
         raw_k2, raw_v2, pids_c, q_c2, pt_c, np_c, bi_c, nb_c, tk_c, tv_c, tl_c, sinks_c
     )
     assert counter.frame_count == 1
-    ref_c2, ref_lse_c2 = trellis_attention_decode(
+    ref_c2, ref_lse_c2 = trellis_attention(
         q_c2,
         pool_c,
         pt_c,
         np_c,
         block_indices=bi_c,
         num_blocks=nb_c,
+        block_tokens=4,
         tail_key=tk_c,
         tail_value=tv_c,
         tail_len=tl_c,
@@ -1063,8 +1128,8 @@ def test_trellis_cuda_graph_and_opcheck() -> None:
     q_g = make_peaky_query(raw_k2, 1, q_heads, 4, seed=64)
     pt_c = torch.tensor([[0, 2, 5, 7]], dtype=torch.int32, device=dev)
     np_g = torch.tensor([2], dtype=torch.int32, device=dev)
-    bi_g = torch.arange(0, 32, dtype=torch.int32, device=dev).unsqueeze(0)
-    nb_g = torch.tensor([12], dtype=torch.int32, device=dev)
+    bi_g = torch.arange(0, 32, dtype=torch.int32, device=dev).view(1, 1, -1)
+    nb_g = torch.tensor([[12]], dtype=torch.int32, device=dev)
     tk_c = torch.randn((1, 32, kv_heads, head_dim), device=dev, dtype=torch.bfloat16)
     tv_c = torch.randn_like(tk_c)
     tl_g = torch.tensor([10], dtype=torch.int32, device=dev)
@@ -1072,7 +1137,7 @@ def test_trellis_cuda_graph_and_opcheck() -> None:
 
     # Dense paged HIP/CUDA Graph capture & replay
     for _ in range(2):
-        trellis_attention_decode(
+        trellis_attention(
             q_g,
             pool_c,
             pt_c,
@@ -1086,7 +1151,7 @@ def test_trellis_cuda_graph_and_opcheck() -> None:
     torch.cuda.synchronize()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        out_g, lse_g = trellis_attention_decode(
+        out_g, lse_g = trellis_attention(
             q_g,
             pool_c,
             pt_c,
@@ -1102,7 +1167,7 @@ def test_trellis_cuda_graph_and_opcheck() -> None:
     tl_g.fill_(25)
     graph.replay()
     torch.cuda.synchronize()
-    ref_g, ref_lse_g = trellis_attention_decode(
+    ref_g, ref_lse_g = trellis_attention(
         q_g,
         pool_c,
         pt_c,
@@ -1118,25 +1183,46 @@ def test_trellis_cuda_graph_and_opcheck() -> None:
 
     # 4-token sparse HIP/CUDA Graph capture & replay
     for _ in range(2):
-        trellis_attention_decode(
-            q_g, pool_c, pt_c, block_indices=bi_g, num_blocks=nb_g, sinks=sinks_g, return_lse=True
+        trellis_attention(
+            q_g,
+            pool_c,
+            pt_c,
+            block_indices=bi_g,
+            num_blocks=nb_g,
+            block_tokens=4,
+            sinks=sinks_g,
+            return_lse=True,
         )
     torch.cuda.synchronize()
     graph_sp = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph_sp):
-        out_sp, lse_sp = trellis_attention_decode(
-            q_g, pool_c, pt_c, block_indices=bi_g, num_blocks=nb_g, sinks=sinks_g, return_lse=True
+        out_sp, lse_sp = trellis_attention(
+            q_g,
+            pool_c,
+            pt_c,
+            block_indices=bi_g,
+            num_blocks=nb_g,
+            block_tokens=4,
+            sinks=sinks_g,
+            return_lse=True,
         )
     nb_g.fill_(28)
     graph_sp.replay()
     torch.cuda.synchronize()
-    ref_sp, ref_lse_sp = trellis_attention_decode(
-        q_g, pool_c, pt_c, block_indices=bi_g, num_blocks=nb_g, sinks=sinks_g, return_lse=True
+    ref_sp, ref_lse_sp = trellis_attention(
+        q_g,
+        pool_c,
+        pt_c,
+        block_indices=bi_g,
+        num_blocks=nb_g,
+        block_tokens=4,
+        sinks=sinks_g,
+        return_lse=True,
     )
     assert torch.equal(out_sp, ref_sp)
     assert torch.equal(lse_sp, ref_lse_sp)
 
-    # torch.library.opcheck on freeze, dense decode, and sparse decode
+    # torch.library.opcheck on freeze, dense decode, sparse decode, and num_blocks=None sparse
     res_freeze = torch.library.opcheck(
         torch.ops.piper_kernels.trellis_kv_freeze_pages_.default,
         (raw_k2, raw_v2, *pool_c.buffers(), pids_c),
@@ -1145,7 +1231,7 @@ def test_trellis_cuda_graph_and_opcheck() -> None:
     assert set(res_freeze.values()) == {"SUCCESS"}
 
     res_decode_dense = torch.library.opcheck(
-        torch.ops.piper_kernels.trellis_attention_decode.default,
+        torch.ops.piper_kernels.trellis_attention.default,
         (
             q_g,
             *pool_c.buffers(),
@@ -1153,13 +1239,13 @@ def test_trellis_cuda_graph_and_opcheck() -> None:
             np_g,
             None,
             None,
+            1,
             tk_c,
             tv_c,
             tl_g,
             sinks_g,
             None,
             True,
-            0,
             -1,
             -1,
         ),
@@ -1168,7 +1254,7 @@ def test_trellis_cuda_graph_and_opcheck() -> None:
     assert set(res_decode_dense.values()) == {"SUCCESS"}
 
     res_decode_sparse = torch.library.opcheck(
-        torch.ops.piper_kernels.trellis_attention_decode.default,
+        torch.ops.piper_kernels.trellis_attention.default,
         (
             q_g,
             *pool_c.buffers(),
@@ -1176,19 +1262,42 @@ def test_trellis_cuda_graph_and_opcheck() -> None:
             np_g,
             bi_g,
             nb_g,
+            4,
             tk_c,
             tv_c,
             tl_g,
             sinks_g,
             None,
             True,
-            0,
             -1,
             -1,
         ),
         test_utils=OPCHECK_UTILS,
     )
     assert set(res_decode_sparse.values()) == {"SUCCESS"}
+
+    res_decode_sparse_none = torch.library.opcheck(
+        torch.ops.piper_kernels.trellis_attention.default,
+        (
+            q_g,
+            *pool_c.buffers(),
+            pt_c,
+            np_g,
+            bi_g,
+            None,
+            1,
+            tk_c,
+            tv_c,
+            tl_g,
+            sinks_g,
+            None,
+            True,
+            -1,
+            -1,
+        ),
+        test_utils=OPCHECK_UTILS,
+    )
+    assert set(res_decode_sparse_none.values()) == {"SUCCESS"}
 
 
 @pytest.mark.gpu
@@ -1205,7 +1314,7 @@ def test_trellis_strided_inputs_all_zero_kv_and_sinks_guards() -> None:
     pt = torch.tensor([[0, 99, 1, 99]], dtype=torch.int32, device=dev)[:, ::2]
     np_t = torch.tensor([2], dtype=torch.int32, device=dev)
     sinks = torch.randn((16,), device=dev, dtype=torch.float32)[::2]
-    out, lse = trellis_attention_decode(q, pool, pt, np_t, sinks=sinks, return_lse=True)
+    out, lse = trellis_attention(q, pool, pt, np_t, sinks=sinks, return_lse=True)
     ref, rlse = trellis_kv_attention_reference(q, pool, pt, np_t, sinks=sinks)
     assert torch.isfinite(out).all()
     assert torch.isfinite(lse).all()
@@ -1214,9 +1323,9 @@ def test_trellis_strided_inputs_all_zero_kv_and_sinks_guards() -> None:
 
     # Sinks autograd and negated-view rejection
     with pytest.raises(RuntimeError, match="inference-only"):
-        trellis_attention_decode(q, pool, pt, np_t, sinks=sinks.clone().requires_grad_(True))
+        trellis_attention(q, pool, pt, np_t, sinks=sinks.clone().requires_grad_(True))
     with pytest.raises(ValueError, match="negated or conjugated"):
-        trellis_attention_decode(q, pool, pt, np_t, sinks=torch._neg_view(sinks))
+        trellis_attention(q, pool, pt, np_t, sinks=torch._neg_view(sinks))
 
     # Strided outer-dim freeze inputs and interleaved q_and_gate[..., 0, :] query view
     k_strided = torch.randn((2, 2, 64, 128), device=dev, dtype=torch.bfloat16).transpose(1, 2)
@@ -1227,20 +1336,33 @@ def test_trellis_strided_inputs_all_zero_kv_and_sinks_guards() -> None:
     pt2 = torch.tensor([[2, 3]], dtype=torch.int32, device=dev)
     q_and_gate = torch.randn((1, 4, 8, 2, 128), device=dev, dtype=torch.bfloat16)
     q_interleaved = q_and_gate[..., 0, :]
-    out2, lse2 = trellis_attention_decode(q_interleaved, pool, pt2, np_t, return_lse=True)
+    out2, lse2 = trellis_attention(q_interleaved, pool, pt2, np_t, return_lse=True)
     ref2, rlse2 = trellis_kv_attention_reference(q_interleaved, pool, pt2, np_t)
     assert cosine_sim(out2, ref2) >= 0.9999
     assert (lse2 - rlse2).abs().max().item() <= 0.05
 
     # Sparse decode with empty page_table [B, 0] and positive num_blocks (sinks-only & tail-only)
     empty_pt = torch.empty((1, 0), dtype=torch.int32, device=dev)
-    bi_pos = torch.tensor([[0, 1, 2, 3]], dtype=torch.int32, device=dev)
-    nb_pos = torch.tensor([4], dtype=torch.int32, device=dev)
-    out_ep, lse_ep = trellis_attention_decode(
-        q, pool, empty_pt, block_indices=bi_pos, num_blocks=nb_pos, sinks=sinks, return_lse=True
+    bi_pos = torch.tensor([[[0, 1, 2, 3]]], dtype=torch.int32, device=dev)
+    nb_pos = torch.tensor([[4]], dtype=torch.int32, device=dev)
+    out_ep, lse_ep = trellis_attention(
+        q,
+        pool,
+        empty_pt,
+        block_indices=bi_pos,
+        num_blocks=nb_pos,
+        block_tokens=4,
+        sinks=sinks,
+        return_lse=True,
     )
     ref_ep, rlse_ep = trellis_kv_attention_reference(
-        q, pool, empty_pt, block_indices=bi_pos, num_blocks=nb_pos, sinks=sinks
+        q,
+        pool,
+        empty_pt,
+        block_indices=bi_pos,
+        num_blocks=nb_pos,
+        block_tokens=4,
+        sinks=sinks,
     )
     assert (out_ep == 0.0).all()
     assert torch.allclose(lse_ep, rlse_ep, atol=1e-4)
@@ -1250,13 +1372,14 @@ def test_trellis_strided_inputs_all_zero_kv_and_sinks_guards() -> None:
     tv = torch.randn_like(tk)
     tl = torch.tensor([11], dtype=torch.int32, device=dev)
     np_zero = torch.tensor([0], dtype=torch.int32, device=dev)
-    out_ept, lse_ept = trellis_attention_decode(
+    out_ept, lse_ept = trellis_attention(
         q,
         pool,
         empty_pt,
         np_zero,
         block_indices=bi_pos,
         num_blocks=nb_pos,
+        block_tokens=4,
         tail_key=tk,
         tail_value=tv,
         tail_len=tl,
@@ -1270,6 +1393,7 @@ def test_trellis_strided_inputs_all_zero_kv_and_sinks_guards() -> None:
         np_zero,
         block_indices=bi_pos,
         num_blocks=nb_pos,
+        block_tokens=4,
         tail_key=tk,
         tail_value=tv,
         tail_len=tl,
@@ -1321,7 +1445,7 @@ def test_trellis_high_dynamic_range_fp16_and_bf16_freeze_decode() -> None:
     q_hi = (1e-4 * signs_256).view(1, 1, 1, 256).to(torch.float16).contiguous()
     pt_hi = torch.tensor([[0]], dtype=torch.int32, device=dev)
     np_hi = torch.tensor([1], dtype=torch.int32, device=dev)
-    out_hi, lse_hi = trellis_attention_decode(q_hi, pool_hi, pt_hi, np_hi, return_lse=True)
+    out_hi, lse_hi = trellis_attention(q_hi, pool_hi, pt_hi, np_hi, return_lse=True)
     ref_hi, rlse_hi = trellis_kv_attention_reference(q_hi, pool_hi, pt_hi, np_hi)
     assert torch.isfinite(out_hi).all()
     assert torch.isfinite(lse_hi).all()
@@ -1350,7 +1474,7 @@ def test_trellis_multi_gpu_non_current_device_preserves_device_state() -> None:
     tl = torch.tensor([17], dtype=torch.int32, device=dev1)
     sinks = torch.randn((8,), device=dev1, dtype=torch.float32)
 
-    out, lse = trellis_attention_decode(
+    out, lse = trellis_attention(
         q, pool, pt, np_t, tail_key=tk, tail_value=tv, tail_len=tl, sinks=sinks, return_lse=True
     )
     assert torch.cuda.current_device() == 0
@@ -1393,13 +1517,14 @@ def test_trellis_invalid_ids_ignore_poisoned_page_zero() -> None:
         lse_tol: float = 0.05,
     ) -> None:
         tail_kw = {"tail_key": tk, "tail_value": tv, "tail_len": tl} if with_tail else {}
-        out, lse = trellis_attention_decode(
+        out, lse = trellis_attention(
             q,
             pool,
             page_table,
             num_pages,
             block_indices=block_indices,
             num_blocks=num_blocks,
+            block_tokens=4,
             return_lse=True,
             **tail_kw,
         )
@@ -1410,6 +1535,7 @@ def test_trellis_invalid_ids_ignore_poisoned_page_zero() -> None:
             num_pages,
             block_indices=block_indices,
             num_blocks=num_blocks,
+            block_tokens=4,
             **tail_kw,
         )
         for tensor in (out, lse, ref, rlse):
@@ -1432,14 +1558,14 @@ def test_trellis_invalid_ids_ignore_poisoned_page_zero() -> None:
     # Sparse physical (blocks 4..5 live in page 1) and sparse logical (logical page 0 -> -1)
     _assert_matches(
         None,
-        block_indices=torch.tensor([[-1, 4, 5, 99]], dtype=torch.int32, device=dev),
-        num_blocks=torch.tensor([4], dtype=torch.int32, device=dev),
+        block_indices=torch.tensor([[[-1, 4, 5, 99]]], dtype=torch.int32, device=dev),
+        num_blocks=torch.tensor([[4]], dtype=torch.int32, device=dev),
     )
     _assert_matches(
         torch.tensor([[-1, 1]], dtype=torch.int32, device=dev),
         torch.tensor([2], dtype=torch.int32, device=dev),
-        block_indices=torch.tensor([[0, 4, 5, -1, 99]], dtype=torch.int32, device=dev),
-        num_blocks=torch.tensor([5], dtype=torch.int32, device=dev),
+        block_indices=torch.tensor([[[0, 4, 5, -1, 99]]], dtype=torch.int32, device=dev),
+        num_blocks=torch.tensor([[5]], dtype=torch.int32, device=dev),
         with_tail=True,
     )
 
@@ -1493,7 +1619,7 @@ def test_trellis_m0_compact_high_split_k_two_stage_reduce_and_compile(head_dim: 
             else None
         )
         with torch.inference_mode():
-            out, lse = trellis_attention_decode(
+            out, lse = trellis_attention(
                 q,
                 pool,
                 pt,
@@ -1527,13 +1653,14 @@ def test_trellis_m0_compact_high_split_k_two_stage_reduce_and_compile(head_dim: 
     )
     nb_mtp = torch.full((batch, seq_mtp), max_blks, dtype=torch.int32, device=dev)
     with torch.inference_mode():
-        out_m, lse_m = trellis_attention_decode(
+        out_m, lse_m = trellis_attention(
             q_mtp,
             pool,
             pt,
             np_t,
             block_indices=bi_mtp,
             num_blocks=nb_mtp,
+            block_tokens=SPARSE_BLOCK_TOKENS,
             tail_key=tk,
             tail_value=tv,
             tail_len=tlen,
@@ -1547,6 +1674,7 @@ def test_trellis_m0_compact_high_split_k_two_stage_reduce_and_compile(head_dim: 
             np_t,
             block_indices=bi_mtp,
             num_blocks=nb_mtp,
+            block_tokens=SPARSE_BLOCK_TOKENS,
             tail_key=tk,
             tail_value=tv,
             tail_len=tlen,
@@ -1563,7 +1691,7 @@ def test_trellis_m0_compact_high_split_k_two_stage_reduce_and_compile(head_dim: 
     counter = CompileCounterWithBackend("inductor")
 
     def _run(q_in: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        return trellis_attention_decode(
+        return trellis_attention(
             q_in,
             pool,
             pt,
@@ -1666,8 +1794,8 @@ def test_trellis_page_tokens_4_oob_compile_and_graph(head_dim: int) -> None:
         5, kv_heads, page_tokens, head_dim, device=dev, dtype=torch.bfloat16, seed=9520 + head_dim
     )
     pids_g = torch.tensor([0, 2, 3, 4, 5], dtype=torch.int32, device=dev)
-    bi_g = torch.tensor([[5, 2, 0, 4, 3]], dtype=torch.int32, device=dev)
-    nb_g = torch.tensor([5], dtype=torch.int32, device=dev)
+    bi_g = torch.tensor([[[5, 2, 0, 4, 3]]], dtype=torch.int32, device=dev)
+    nb_g = torch.tensor([[5]], dtype=torch.int32, device=dev)
     q1 = make_peaky_query(rk_g, 1, q_heads, 3, seed=9530 + head_dim)
     q2 = make_peaky_query(rk_g, 1, q_heads, 7, seed=9531 + head_dim)
 
@@ -1682,8 +1810,14 @@ def test_trellis_page_tokens_4_oob_compile_and_graph(head_dim: int) -> None:
         nb_in: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         freeze_trellis_kv_pages_(k_in, v_in, pool, pids_in)
-        return trellis_attention_decode(
-            q_in, pool, None, block_indices=bi_in, num_blocks=nb_in, return_lse=True
+        return trellis_attention(
+            q_in,
+            pool,
+            None,
+            block_indices=bi_in,
+            num_blocks=nb_in,
+            block_tokens=4,
+            return_lse=True,
         )
 
     compiled_p4 = torch.compile(_p4_step, fullgraph=True, dynamic=True, backend=counter_p4)
@@ -1691,7 +1825,7 @@ def test_trellis_page_tokens_4_oob_compile_and_graph(head_dim: int) -> None:
     out_c2, lse_c2 = compiled_p4(rk_g, rv_g, pids_g, q2, bi_g, nb_g)
     assert counter_p4.frame_count == 1
     ref_c2, rlse_c2 = trellis_kv_attention_reference(
-        q2, pool, None, block_indices=bi_g, num_blocks=nb_g
+        q2, pool, None, block_indices=bi_g, num_blocks=nb_g, block_tokens=4
     )
     assert cosine_sim(out_c2, ref_c2) >= 0.9998
     assert (lse_c2 - rlse_c2).abs().max().item() <= 0.05
@@ -1700,20 +1834,38 @@ def test_trellis_page_tokens_4_oob_compile_and_graph(head_dim: int) -> None:
 
     # Graph capture & replay with mutated num_blocks (page_table=None direct physical addressing)
     q_graph = make_peaky_query(rk_g, 1, q_heads, 1, seed=9540 + head_dim)
-    _ = trellis_attention_decode(
-        q_graph, pool, None, block_indices=bi_g, num_blocks=nb_g, return_lse=True
+    _ = trellis_attention(
+        q_graph,
+        pool,
+        None,
+        block_indices=bi_g,
+        num_blocks=nb_g,
+        block_tokens=4,
+        return_lse=True,
     )
     torch.cuda.synchronize()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        out_g, lse_g = trellis_attention_decode(
-            q_graph, pool, None, block_indices=bi_g, num_blocks=nb_g, return_lse=True
+        out_g, lse_g = trellis_attention(
+            q_graph,
+            pool,
+            None,
+            block_indices=bi_g,
+            num_blocks=nb_g,
+            block_tokens=4,
+            return_lse=True,
         )
     nb_g.fill_(3)
     graph.replay()
     torch.cuda.synchronize()
-    ref_g, rlse_g = trellis_attention_decode(
-        q_graph, pool, None, block_indices=bi_g, num_blocks=nb_g, return_lse=True
+    ref_g, rlse_g = trellis_attention(
+        q_graph,
+        pool,
+        None,
+        block_indices=bi_g,
+        num_blocks=nb_g,
+        block_tokens=4,
+        return_lse=True,
     )
     assert torch.equal(out_g, ref_g)
     assert torch.equal(lse_g, rlse_g)

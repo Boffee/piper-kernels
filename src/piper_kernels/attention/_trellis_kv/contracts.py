@@ -11,7 +11,7 @@ if TYPE_CHECKING:
     import torch
 
 TRELLIS_KV_STATE_BITS = 11
-TRELLIS_KV_SPARSE_BLOCK_TOKENS = 4
+TRELLIS_KV_SUPPORTED_BLOCK_TOKENS = (1, 2, 4, 8, 16, 32)
 
 # Rate-adaptive 2-sided QTIP Algorithm 4 wrap-overlap spans (even, <= D // 2) for circular L=11.
 TRELLIS_KV_CIRCULAR_OVERLAP_SPANS: dict[int, int] = {2: 20, 3: 16, 4: 16, 5: 12, 6: 12}
@@ -83,10 +83,10 @@ class AttentionInputs:
     is_sparse: bool
     sparse_per_query: bool
     has_sparse_window: bool
-    active_pages_hint: int
     frozen_left: int
     use_fused_convrot: bool
     needs_rot_buf: bool
+    block_tokens: int = 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -115,7 +115,7 @@ class AttentionPlan:
     gqa: int
     total_tokens: int
     total_rows: int
-    blks4_per_page: int
+    blks_per_page: int
     max_valid_blk: int
     pack_gqa_tail: bool
     h_eff_tail: int
@@ -193,8 +193,8 @@ __all__ = [
     "TRELLIS_KV_CSCALE",
     "TRELLIS_KV_INV_CODE_SCALE",
     "TRELLIS_KV_MB_FIXED",
-    "TRELLIS_KV_SPARSE_BLOCK_TOKENS",
     "TRELLIS_KV_STATE_BITS",
+    "TRELLIS_KV_SUPPORTED_BLOCK_TOKENS",
     "AttentionInputs",
     "AttentionPlan",
     "EncoderOperands",

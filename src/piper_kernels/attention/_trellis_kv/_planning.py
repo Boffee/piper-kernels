@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING, Literal, Protocol
 from ._tuning import Rule, SparseUnionTuning, TailConfig, match_rule, match_sparse_union
 from .contracts import (
     EMPTY_KWARGS,
-    TRELLIS_KV_SPARSE_BLOCK_TOKENS,
     AttentionInputs,
     AttentionPlan,
     FrozenPassPlan,
@@ -44,7 +43,7 @@ class BaseGeometry:
     pack_gqa_tail: bool
     h_eff_tail: int
     m_real_tail: int
-    blks4_per_page: int
+    blks_per_page: int
     max_valid_blk: int
     wants_union: bool
     use_per_query_frozen: bool
@@ -98,11 +97,12 @@ def compute_base_geometry(inp: AttentionInputs) -> BaseGeometry:
     pack_gqa_tail = inp.seq_q < 64
     h_eff_tail = inp.kv_heads if pack_gqa_tail else inp.q_heads
     m_real_tail = (gqa * inp.seq_q) if pack_gqa_tail else inp.seq_q
-    blks4_per_page = inp.page_tokens // TRELLIS_KV_SPARSE_BLOCK_TOKENS
-    max_valid_blk = inp.max_pages * blks4_per_page
+    blks_per_page = inp.page_tokens // inp.block_tokens
+    max_valid_blk = inp.max_pages * blks_per_page
     wants_union = (
         inp.has_frozen
-        and 0 < max_valid_blk <= (1 << 27)
+        and 0 < max_valid_blk < (1 << 27)
+        and (max_valid_blk * inp.block_tokens) <= (1 << 29)
         and (inp.sparse_per_query or (inp.has_sparse_window and inp.seq_q > 1))
     )
     use_per_query_frozen = inp.is_sparse and (
@@ -116,7 +116,7 @@ def compute_base_geometry(inp: AttentionInputs) -> BaseGeometry:
         pack_gqa_tail=pack_gqa_tail,
         h_eff_tail=h_eff_tail,
         m_real_tail=m_real_tail,
-        blks4_per_page=blks4_per_page,
+        blks_per_page=blks_per_page,
         max_valid_blk=max_valid_blk,
         wants_union=wants_union,
         use_per_query_frozen=use_per_query_frozen,
@@ -189,28 +189,20 @@ def _reconcile_union_with_frozen(
 
 def _estimate_frozen_tiles(
     inp: AttentionInputs,
-    base: BaseGeometry,
     *,
     use_sparse_union: bool,
     u_cap: int,
     frozen_tile: int,
 ) -> int:
     if inp.is_sparse:
-        tile_blks4 = frozen_tile // TRELLIS_KV_SPARSE_BLOCK_TOKENS
-        hint_blks = (
-            inp.max_blocks
-            if inp.active_pages_hint <= 0
-            else min(inp.max_blocks, inp.active_pages_hint * base.blks4_per_page)
-        )
+        tile_blks = frozen_tile // inp.block_tokens
         est_blks = (
-            min(u_cap, max(hint_blks, hint_blks + (hint_blks // 2)))
+            min(u_cap, max(inp.max_blocks, inp.max_blocks + (inp.max_blocks // 2)))
             if (use_sparse_union and inp.sparse_per_query)
-            else hint_blks
+            else inp.max_blocks
         )
-        return max(1, cdiv(est_blks, tile_blks4))
-    hint_pages = (
-        inp.max_pages if inp.active_pages_hint <= 0 else min(inp.max_pages, inp.active_pages_hint)
-    )
+        return max(1, cdiv(est_blks, tile_blks))
+    hint_pages = inp.max_pages
     if inp.frozen_left >= 0:
         hint_pages = min(hint_pages, cdiv(inp.seq_q + inp.frozen_left, inp.page_tokens))
     return max(1, cdiv(max(1, hint_pages) * inp.page_tokens, frozen_tile))
@@ -281,7 +273,6 @@ def compute_frozen_geometry(
 
     total_tiles = _estimate_frozen_tiles(
         inp,
-        base,
         use_sparse_union=use_sparse_union,
         u_cap=u_cap,
         frozen_tile=frozen_tile,
@@ -331,10 +322,6 @@ def compute_tail_geometry(
         tail_max_splits,
         max(1, cdiv(tail_target_ctas, max(1, base_ctas_t))),
     )
-    use_sparse_tail_mask = inp.is_sparse and (inp.tail_cap >= TRELLIS_KV_SPARSE_BLOCK_TOKENS)
-    if use_sparse_tail_mask:
-        # Each 32-bit tail-mask word covers 128 tokens in trellis_kv_live_tail_attn_kernel.
-        tail_split_k = max(tail_split_k, cdiv(tail_tiles, max(1, 128 // tail_bn)))
     return m_pad_tail, m_blocks_tail, tail_split_k
 
 
@@ -471,7 +458,7 @@ def build_attention_plan[FrozenT: _FrozenTileConfig](  # noqa: PLR0913 - final p
         gqa=base.gqa,
         total_tokens=base.total_tokens,
         total_rows=base.total_rows,
-        blks4_per_page=base.blks4_per_page,
+        blks_per_page=base.blks_per_page,
         max_valid_blk=base.max_valid_blk,
         pack_gqa_tail=base.pack_gqa_tail,
         h_eff_tail=base.h_eff_tail,

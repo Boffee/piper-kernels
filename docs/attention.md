@@ -3,7 +3,7 @@
 Piper's attention operators approximate attention through quantization. Choose the
 operator for your model's semantics, then check quality on representative inputs.
 All quantized attention compute operators (`piper_attention`,
-`sparse_piper_attention`, `freeze_trellis_kv_pages_`, and `trellis_attention_decode`)
+`sparse_piper_attention`, `freeze_trellis_kv_pages_`, and `trellis_attention`)
 require **NVIDIA (`sm80`/`sm86`/`sm89`/`sm120`/`sm121`)** or **AMD RDNA4 (`gfx1200`/`gfx1201`)** on Linux or 64-bit
 Windows (see [supported accelerators](../README.md#supported-accelerators)) and raise
 `ValueError` on CPU or unsupported GPUs before mutating caller-owned storage (`meta` and
@@ -14,7 +14,7 @@ oracles, not runtime fallbacks).
 |---|---|---|---|
 | `projected_attention` | Full stateless attention block (Q/K/V/O projections, optional QK-Norm, RoPE, dense/sparse attention, learned `sinks`, output `attn_gate`, bounded query chunking, head slicing, residual update) | `[batch, sequence, features]` | FP16, BF16 (FP32/FP64 with `attention="sdpa"`) |
 | `piper_attention` | Every query attends all keys, or causal / sliding-window attention (with optional `sinks`) is needed | `[batch, sequence, heads, features]` | FP16, BF16 |
-| `trellis_attention_decode` | Dense paged or 4-token micro-block sparse decoding against a `TrellisKVPagePool` (`2..6 bpw`, `D=128/256`, optional live tail & learned `sinks`) | Query `[batch, seq_q, q_heads, features]`; paged pool (`4`/`16`/`32`/`64` tok/page) + optional `[batch, tail_cap, kv_heads, features]` | FP16, BF16 |
+| `trellis_attention` | Dense paged or block-sparse attention (`block_tokens` in `{1, 2, 4, 8, 16, 32}`) against a `TrellisKVPagePool` (`2..6 bpw`, `D=128/256`, optional live tail & learned `sinks`) | Query `[batch, seq_q, q_heads, features]`; paged pool (`4`/`16`/`32`/`64` tok/page) + optional `[batch, tail_cap, kv_heads, features]` | FP16, BF16 |
 | `prepare_attention_qkv` | Fused single-launch pre-attention QK-Norm, full/partial split-half RoPE, and flat/paged KV-cache scatter (`2 <= D <= 1024`) | `[batch, seq_len, heads, head_dim]` (outer dims may be strided) | FP16, BF16, FP32 |
 | `sparse_piper_attention` | The model supplies a block layout and per-head sparse budgets via `SparsePiperConfig` (with optional `sinks`) | `[batch, sequence, heads, features]` | FP16, BF16, FP32 |
 
@@ -25,7 +25,7 @@ inference-only (use detached inputs or run under `torch.no_grad()` /
 `torch.inference_mode()`). `piper_attention` and `sparse_piper_attention` require matching
 Q/K/V dtypes and return the query shape and dtype (`piper_attention` also returns
 optional FP32 natural-log `lse` when `return_lse=True`), whereas
-`trellis_attention_decode` reads quantized `TrellisKVPagePool` buffers plus an optional
+`trellis_attention` reads quantized `TrellisKVPagePool` buffers plus an optional
 query-dtype tail and can also return FP32 natural-log `lse` via `return_lse=True`.
 
 ## Dense attention
@@ -58,7 +58,7 @@ query `i` attends key `j` iff `(window_left is None or j >= i - window_left)` an
 `is_causal=True` (caps any positive `window_right` to `0`) and `eff_right = window_right`
 otherwise. Queries whose visible key set is empty return `0.0` output and `-inf` LSE
 (or `sinks` when `sinks` is provided). Optional `sinks` (strided 1-D FP16, BF16, or FP32
-on the query device with shape `[query_heads]`, matching `trellis_attention_decode`) adds
+on the query device with shape `[query_heads]`, matching `trellis_attention`) adds
 `exp(sinks)` to the softmax denominator with zero value contribution
 (`O * sigmoid(LSE - s)` and `logaddexp(LSE, s)`), folded purely in the FP32 epilogue.
 `scale` defaults to `head_dim**-0.5` and, when supplied, must be finite and positive.
@@ -203,13 +203,14 @@ available blocks and supports compact tails and `block_lengths`. See
 Fused `projected_attention` paths can accumulate fine and coarse outputs in FP32 before
 casting, so outputs can differ slightly from standalone addition.
 
-## Paged & 4-token sparse Trellis KV pool (`TrellisKVPagePool`)
+## Paged & block-sparse Trellis KV pool (`TrellisKVPagePool`)
 
 For higher KV compression (`2..6 bpw`, independently configurable via `key_bpw` and
 `value_bpw`), fine-grained paged KV management (`page_tokens` in `{4, 16, 32, 64}`),
-4-token micro-block sparse decoding, learned attention `sinks`, and wider heads
+generalized block-sparse attention (`block_tokens` in `{1, 2, 4, 8, 16, 32}` dividing
+`page_tokens`, default `1`), learned attention `sinks`, and wider heads
 (`head_dim` in `{128, 256}`), use `TrellisKVPagePool`, `trellis_kv_storage_specs`,
-`freeze_trellis_kv_pages_`, and `trellis_attention_decode` (exported from
+`freeze_trellis_kv_pages_`, and `trellis_attention` (exported from
 `piper_kernels.attention`):
 
 ```python
@@ -217,7 +218,7 @@ import torch
 from piper_kernels.attention import (
     TrellisKVPagePool,
     freeze_trellis_kv_pages_,
-    trellis_attention_decode,
+    trellis_attention,
 )
 
 device = torch.device("cuda")
@@ -242,22 +243,19 @@ with torch.inference_mode():
     page_table = torch.tensor([[0, 3, 5, 7]], device=device, dtype=torch.int32)
     num_pages = torch.tensor([4], device=device, dtype=torch.int32)
 
-    # Dense paged decode (with optional learned attention sinks):
+    # Dense paged attention (with optional learned attention sinks):
     sinks = torch.zeros(24, device=device, dtype=torch.float32)
-    out, lse = trellis_attention_decode(
-        query, pool, page_table, num_pages, sinks=sinks, return_lse=True
-    )
+    out, lse = trellis_attention(query, pool, page_table, num_pages, sinks=sinks, return_lse=True)
 
-    # 4-token micro-block sparse decode (logical block IDs via page_table, or
-    # physical block IDs when page_table=None):
-    block_indices = torch.tensor([[0, 3, 17, 42]], device=device, dtype=torch.int32)
-    num_blocks = torch.tensor([4], device=device, dtype=torch.int32)
-    sparse_out = trellis_attention_decode(
+    # Block-sparse attention (default block_tokens=1, or 2/4/8/16/32; logical block IDs
+    # via page_table, or physical block IDs when page_table=None):
+    block_indices = torch.tensor([[[0, 3, 17, 42]]], device=device, dtype=torch.int32)
+    sparse_out = trellis_attention(
         query,
         pool,
         page_table,
         block_indices=block_indices,
-        num_blocks=num_blocks,
+        block_tokens=4,
     )
 ```
 
@@ -281,7 +279,7 @@ Pool and operator contract:
   readbacks. Entries `< 0` or `>= pool.num_pages`, `num_new == 0`, and
   `pool.num_pages == 0` are safe no-ops leaving untouched pages unchanged; valid
   `page_ids` within a single call must be distinct.
-- **Dense paged & 4-token sparse decode:** `trellis_attention_decode` expects token-major
+- **Dense paged & block-sparse attention:** `trellis_attention` expects token-major
   `query` (`[batch, seq_q, q_heads, head_dim]`) and returns `output`
   (`[batch, seq_q, q_heads, head_dim]`, plus FP32 natural-log `lse`
   `[batch, seq_q, q_heads]` when `return_lse=True`). It supports two modes:
@@ -291,37 +289,38 @@ Pool and operator contract:
     (`is_causal`, `window_left`, `window_right`) apply across frozen pages and the
     optional live BF16/FP16 tail (`tail_key`, `tail_value` `[batch, tail_cap, kv_heads, head_dim]`,
     `tail_len`).
-  - **4-token sparse (`block_indices` and `num_blocks` provided together):** Selects
-    4-token micro-blocks in either shared-across-queries mode (`num_blocks` 1-D `[batch]`,
-    `block_indices` 2-D `[batch, max_blocks]` or 3-D `[batch, kv_heads, max_blocks]`) or
-    per-query routing mode (`num_blocks` 2-D `[batch, seq_q]` with contiguous last dim,
-    `block_indices` 3-D `[batch, seq_q, max_blocks]` — matching `sparse_indexer_topk`
-    directly — or 4-D `[batch, seq_q, kv_heads, max_blocks]`). The rank of `num_blocks`
-    unambiguously distinguishes `[batch, kv_heads, max_blocks]` from
-    `[batch, seq_q, max_blocks]` even when `seq_q == kv_heads`. All `block_indices` and
-    `num_blocks` must be `int32` with contiguous last dim; `num_blocks` is clamped to
-    `[0, max_blocks]`. When there is no live tail, `num_pages` is optional; if supplied,
-    frozen pages only attend blocks `< active_pages * (page_tokens // 4)` (where
-    `active_pages` is `num_pages[b]` clamped to `[0, max_pages]`). Combining sparse mode
-    with a live tail (`tail_key`, `tail_value`, `tail_len`) requires contiguous 1-D
-    `int32` `num_pages` (`[batch]`) to define the frozen/tail boundary: frozen pages only
-    attend blocks `< active_pages * (page_tokens // 4)`, complete 4-token blocks inside
-    the live tail attend if and only if their global block ID `frozen_blocks + (t // 4)`
-    appears in `block_indices` (set membership: duplicate tail block IDs attend each tail
-    token at most once), and trailing open-group (`0..3`-token) tail tokens remain
-    unconditionally visible within causal/window bounds—matching textbook QSA over
-    compressed frozen+tail indexer keys (`update_sparse_indexer_keys_` +
-    `sparse_indexer_topk`). When `page_table is None`,
-    block IDs address physical pool blocks `blk // (page_tokens // 4)`; when `page_table`
-    is supplied, block IDs address logical blocks translated through `page_table`.
-    Invalid/OOB block or page IDs are safely masked. By default (`query_offset=None`),
-    every selected sparse block is visible while `is_causal`/`window_left`/`window_right`
-    apply to the optional live tail. Passing optional `query_offset` (non-negative `int` /
-    `SymInt` or contiguous `int32` `[batch]` device tensor; sparse mode only) enables
-    logical-position masking inside selected 4-token blocks (`k_pos = block_id * 4 + offset`
-    against `q_pos = query_offset + q` with `is_causal`, `window_left`, and `window_right`),
+  - **Block-sparse (`block_indices` provided):** Selects `block_tokens`-token blocks
+    (power of 2 in `{1, 2, 4, 8, 16, 32}` dividing `pool.page_tokens`; default `1`,
+    matching `sparse_indexer_topk`). `block_indices` is `int32` with contiguous last dim,
+    either 3-D `[batch, q_or_1, max_blocks]` (head-shared; direct output of
+    `sparse_indexer_topk`, with `q_or_1 in {1, seq_q}`) or 4-D
+    `[batch, q_or_1, kv_heads_or_1, max_blocks]` (per-KV-head or size-1 broadcast head
+    dim). Optional `num_blocks` is 2-D `int32` `[batch, q_or_1]` matching
+    `block_indices.shape[:2]` (contiguous last dim, clamped to `[0, max_blocks]`), or
+    `None` to scan all `max_blocks` entries and skip `-1` sentinels. When there is no live
+    tail, `num_pages` is optional; if supplied, frozen pages only attend blocks
+    `< active_pages * (page_tokens // block_tokens)` (where `active_pages` is
+    `num_pages[b]` clamped to `[0, max_pages]`). Combining sparse mode with a live tail
+    (`tail_key`, `tail_value`, `tail_len`) requires contiguous 1-D `int32` `num_pages`
+    (`[batch]`) to define the frozen/tail boundary: frozen pages only attend blocks
+    `< active_pages * (page_tokens // block_tokens)`, complete `block_tokens`-token blocks
+    inside the live tail attend if and only if their global block ID
+    `frozen_blocks + (t // block_tokens)` appears in `block_indices` (set membership:
+    duplicate tail block IDs attend each tail token at most once), and trailing open-group
+    (`0..block_tokens-1`-token) tail tokens remain unconditionally visible within
+    causal/window bounds—matching `update_sparse_indexer_keys_` + `sparse_indexer_topk`
+    across `block_tokens=1` (e.g. DSA / Mistral 5 Nano) and `block_tokens=4` (e.g. QSA).
+    When `page_table is None`, block IDs address physical pool blocks
+    `blk // (page_tokens // block_tokens)`; when `page_table` is supplied, block IDs
+    address logical blocks translated through `page_table`. Invalid/OOB block or page IDs
+    are safely masked. By default (`query_offset=None`), every selected sparse block is
+    visible while `is_causal`/`window_left`/`window_right` apply to the optional live
+    tail. Passing optional `query_offset` (non-negative `int` / `SymInt` or contiguous
+    `int32` `[batch]` device tensor; sparse mode only) enables logical-position masking
+    inside selected blocks (`k_pos = block_id * block_tokens + offset` against
+    `q_pos = query_offset + q` with `is_causal`, `window_left`, and `window_right`),
     letting chunked sparse prefill freeze full pages first and attend exact partial
-    open-group (`0..3`-token) tail blocks without extra tail work.
+    open-group (`0..block_tokens-1`-token) tail blocks without extra tail work.
 - **Post-sink output gate & fused `o_proj` input preparation:** Optional `attn_gate`
   (strided 4-D `float16`/`bfloat16`/`float32` `[batch, seq_q, q_heads, 1]` per-head scalar
   or `[batch, seq_q, q_heads, head_dim]` elementwise, matching `projected_attention`)
@@ -353,7 +352,7 @@ Pool and operator contract:
   autograd, `float64`, and negated/conjugated views.
 - **Supported targets & graphs:** `TrellisKVPagePool` storage allocation and wrapping
   work on CPU for host staging, and `meta` / CUDA `FakeTensorMode` tracing are supported.
-  Native `freeze_trellis_kv_pages_` and `trellis_attention_decode` compute kernels
+  Native `freeze_trellis_kv_pages_` and `trellis_attention` compute kernels
   target NVIDIA (`sm80`/`sm86`/`sm89`/`sm120`/`sm121`) and AMD RDNA4
   (`gfx1200`/`gfx1201`) across all `seq_q >= 1`,
   `torch.compile(fullgraph=True, dynamic=True)`, and CUDA/HIP Graph capture; CPU and
@@ -652,7 +651,7 @@ Key contracts:
   epilogues—eagerly and under `torch.compile(fullgraph=True, dynamic=True)`.
 - **Modular KV-cached LLM decode:** Keep stateful KV-cached attention modular with
   `prepare_input`, `linear_projections`, `prepare_attention_qkv`,
-  `freeze_trellis_kv_pages_`, and `trellis_attention_decode`.
+  `freeze_trellis_kv_pages_`, and `trellis_attention`.
 
 ## Compilation
 

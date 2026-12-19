@@ -165,12 +165,12 @@ def _plan_trellis_from_run_attn(
     *,
     backend: Any,
     pool: Any,
-    pages: tuple[torch.Tensor | None, torch.Tensor | None, int],
+    pages: tuple[torch.Tensor | None, torch.Tensor | None],
     convrot_group_size: int = 0,
     num_units: int,
     is_amd: bool,
 ) -> Any:
-    pt, np_, hint = pages
+    pt, np_ = pages
     assert pt is None
     assert np_ is not None
     batch, seq_q, q_heads, head_dim = (int(x) for x in q.shape)
@@ -195,7 +195,6 @@ def _plan_trellis_from_run_attn(
         is_sparse=False,
         sparse_per_query=False,
         has_sparse_window=False,
-        active_pages_hint=hint,
         frozen_left=-1,
         use_fused_convrot=use_fused_convrot,
         needs_rot_buf=use_fused_convrot,

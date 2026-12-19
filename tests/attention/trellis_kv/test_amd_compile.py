@@ -65,6 +65,9 @@ def _compile_trellis_m0_amd(  # noqa: PLR0913 - test helper parameters
     page_tokens: int = 64,
     has_page_table: bool = True,
     gqa: int = 8,
+    block_tokens: int = 4,
+    has_num_blocks: bool = True,
+    sparse_per_head: bool | None = None,
 ):
     arch = _trellis_amd_tuning.resolve_arch_tuning(AcceleratorTarget("hip", architecture))
     assert arch is not None
@@ -80,13 +83,15 @@ def _compile_trellis_m0_amd(  # noqa: PLR0913 - test helper parameters
                 v_bpw=v_bpw,
                 gqa=gqa,
                 has_page_table=has_page_table,
-                is_sparse_blk4=sparse,
-                sparse_per_head=sparse,
+                is_sparse=sparse,
+                sparse_per_head=sparse if sparse_per_head is None else sparse_per_head,
                 sparse_per_query=per_query,
                 has_win_left=windowed,
                 has_win_right=windowed,
                 has_tail_len=windowed,
                 page_tok=page_tokens,
+                block_tokens=block_tokens,
+                has_num_blocks=has_num_blocks,
                 l_bits=11,
                 sparse_group_q=8 if is_fallback else 1,
                 is_fallback_m0=is_fallback,
@@ -289,6 +294,7 @@ def test_trellis_kv_amd_live_tail_zero_spills(
                 "sparse_tail": sparse_tail,
                 "sparse_per_head": sparse_tail,
                 "sparse_per_query": sparse_pq,
+                "block_tokens": 4,
             },
             attrs=LIVE_TAIL_ATTRS,
         ),
@@ -340,8 +346,9 @@ def test_trellis_kv_amd_prep_query_zero_spills(
                 "has_tail_mask": has_tm,
                 "sparse_per_head": sph,
                 "sparse_per_query": spq,
-                "blks4_per_page": 16,
+                "blks_per_page": 16,
                 "has_num_pages": has_q,
+                "has_num_blocks": True,
                 "accelerator_backend": "hip",
             },
             attrs=PREP_Q_ATTRS,
@@ -366,15 +373,16 @@ def test_trellis_kv_amd_sparse_union_hash_zero_spills() -> None:
             constexprs={
                 "g_q": 16,
                 "hash_cap": _trellis_amd_tuning.AMD_SPARSE_UNION_HASH_CAP,
-                "mask_words": 2,
                 "sparse_per_head": True,
                 "num_kv_heads": 4,
                 "has_q_offsets": True,
                 "has_win_left": True,
                 "has_win_right": True,
                 "n_warps": _trellis_amd_tuning.AMD_SPARSE_UNION_HASH_WARPS,
-                "blks4_per_page": 16,
+                "blks_per_page": 16,
                 "has_frozen_page_cap": True,
+                "block_tokens": 4,
+                "has_num_blocks": True,
             },
             attrs=UNION_ATTRS,
         ),
@@ -397,7 +405,7 @@ def test_trellis_kv_amd_prefill_m1_union_zero_spills() -> None:
                 block_m=64,
                 k_bpw=4,
                 v_bpw=4,
-                is_sparse_blk4=True,
+                is_sparse=True,
                 sparse_per_head=True,
                 sparse_per_query=True,
                 l_bits=11,
@@ -685,8 +693,9 @@ def test_trellis_kv_amd_gfx1200_smoke_compilation(kind: str) -> None:
                     "has_tail_mask": False,
                     "sparse_per_head": False,
                     "sparse_per_query": False,
-                    "blks4_per_page": 16,
+                    "blks_per_page": 16,
                     "has_num_pages": True,
+                    "has_num_blocks": True,
                     "accelerator_backend": "hip",
                 },
                 attrs=PREP_Q_ATTRS,
@@ -837,7 +846,6 @@ def test_trellis_kv_amd_stage_config() -> None:
             max_pages=16,
             tail_cap=64,
             has_tail=True,
-            active_pages_hint=16,
             use_fused_convrot=True,
             needs_rot_buf=True,
         ),
@@ -866,7 +874,6 @@ def test_trellis_kv_amd_stage_config() -> None:
             max_pages=16,
             tail_cap=192,
             has_tail=True,
-            active_pages_hint=16,
             use_fused_convrot=True,
             needs_rot_buf=True,
         ),
@@ -883,7 +890,6 @@ def test_trellis_kv_amd_stage_config() -> None:
             max_pages=4,
             tail_cap=256,
             has_tail=True,
-            active_pages_hint=4,
             use_fused_convrot=True,
             needs_rot_buf=True,
         ),
@@ -904,7 +910,6 @@ def test_trellis_kv_amd_stage_config() -> None:
             max_blocks=256,
             is_sparse=True,
             sparse_per_query=True,
-            active_pages_hint=256,
         ),
         num_wgps=32,
     )
@@ -925,7 +930,6 @@ def test_trellis_kv_amd_stage_config() -> None:
             max_blocks=2048,
             is_sparse=True,
             sparse_per_query=True,
-            active_pages_hint=512,
         ),
         num_wgps=32,
     )
@@ -967,3 +971,166 @@ def test_trellis_kv_amd_compile_matrices_cover_arch_tunings() -> None:
         assert {(r.cfg.block_s, r.cfg.last_cta_warps) for r in reduce_rules} <= (
             covered_convrot_reduce
         )
+
+
+@pytest.mark.parametrize(
+    "kind",
+    ["decode_m0", "prefill_m1", "hash_union", "live_tail", "reduce_fused_tail", "prep"],
+)
+def test_trellis_kv_amd_block_tokens_1_zero_spills(kind: str) -> None:
+    """Verify block_tokens=1, num_blocks=None kernels compile spill-free on gfx1201."""
+    if kind == "decode_m0":
+        compiled = _compile_trellis_m0_amd(
+            "gfx1201",
+            head_dim=256,
+            k_bpw=4,
+            v_bpw=4,
+            sparse=True,
+            per_query=False,
+            windowed=True,
+            gqa=16,
+            block_tokens=1,
+            has_num_blocks=False,
+            sparse_per_head=False,
+        )
+        assert_amdgcn_clean(
+            compiled, max_sgpr_spills=0, check_global_scratch=True, check_lds_only_fences=True
+        )
+        return
+    if kind == "prefill_m1":
+        compiled = triton.compile(
+            GluonASTSource(
+                _trellis_amd_kernels.trellis_kv_prefill_m1_amd_kernel,
+                DECODE_SIG,
+                constexprs=decode_constexprs(
+                    head_dim=256,
+                    block_m=128,
+                    k_bpw=4,
+                    v_bpw=4,
+                    gqa=16,
+                    is_sparse=True,
+                    sparse_per_head=False,
+                    sparse_per_query=True,
+                    block_tokens=1,
+                    has_num_blocks=True,
+                    l_bits=11,
+                    has_union_mask=True,
+                    sparse_group_q=8,
+                    has_frozen_page_cap=True,
+                ),
+                attrs=DECODE_ATTRS,
+            ),
+            target=hip_target("gfx1201"),
+            options={"num_warps": 8, **amd_compiler_workarounds.lds_only_fence_options(True)},
+        )
+        assert_amdgcn_clean(
+            compiled, max_sgpr_spills=0, check_global_scratch=True, check_lds_only_fences=True
+        )
+        return
+    if kind == "hash_union":
+        compiled = triton.compile(
+            GluonASTSource(
+                _trellis_amd_kernels.trellis_kv_sparse_union_hash_amd_kernel,
+                UNION_SIG,
+                constexprs={
+                    "g_q": 8,
+                    "hash_cap": _trellis_amd_tuning.AMD_SPARSE_UNION_HASH_CAP,
+                    "sparse_per_head": False,
+                    "num_kv_heads": 2,
+                    "has_q_offsets": True,
+                    "has_win_left": True,
+                    "has_win_right": True,
+                    "n_warps": _trellis_amd_tuning.AMD_SPARSE_UNION_HASH_WARPS,
+                    "blks_per_page": 64,
+                    "has_frozen_page_cap": True,
+                    "block_tokens": 1,
+                    "has_num_blocks": False,
+                },
+                attrs=UNION_ATTRS,
+            ),
+            target=hip_target("gfx1201"),
+            options={
+                "num_warps": _trellis_amd_tuning.AMD_SPARSE_UNION_HASH_WARPS,
+                **amd_compiler_workarounds.lds_only_fence_options(True),
+            },
+        )
+        assert_amdgcn_clean(compiled, max_sgpr_spills=0, check_global_scratch=True)
+        return
+    if kind == "live_tail":
+        arch = _trellis_amd_tuning.resolve_arch_tuning(AcceleratorTarget("hip", "gfx1201"))
+        assert arch is not None
+        tail = _trellis_amd_tuning.match_rule(arch.tail.rules, head_dim=256, m=64)
+        compiled = triton.compile(
+            ASTSource(
+                _trellis_triton.trellis_kv_live_tail_attn_kernel,
+                LIVE_TAIL_SIG,
+                constexprs={
+                    "gqa": 16,
+                    "pack_gqa": True,
+                    "has_left": True,
+                    "has_right": True,
+                    "block_m": tail.bm,
+                    "block_n": tail.bn,
+                    "head_dim": 256,
+                    "sparse_tail": True,
+                    "sparse_per_head": False,
+                    "sparse_per_query": True,
+                    "block_tokens": 1,
+                },
+                attrs=LIVE_TAIL_ATTRS,
+            ),
+            target=hip_target("gfx1201"),
+            options={
+                "num_warps": tail.warps,
+                "num_stages": tail.stages,
+                **amd_compiler_workarounds.lds_only_fence_options(True),
+            },
+        )
+        assert_amdgcn_clean(
+            compiled, max_sgpr_spills=0, check_global_scratch=True, check_lds_only_fences=True
+        )
+        return
+    if kind == "reduce_fused_tail":
+        compiled = _compile_reduce_amd(
+            "gfx1201",
+            head_dim=256,
+            block_s=32,
+            num_warps=8,
+            fused_tail=True,
+            gqa=16,
+            tail_mask_words=4,
+            block_tokens=1,
+            has_num_pages=True,
+        )
+        assert_amdgcn_clean(
+            compiled, max_sgpr_spills=0, check_global_scratch=True, check_lds_only_fences=True
+        )
+        return
+    compiled = triton.compile(
+        ASTSource(
+            _trellis_triton.trellis_kv_prep_query_int8_kernel,
+            PREP_Q_SIG,
+            constexprs={
+                "gqa": 16,
+                "pack_gqa": True,
+                "head_dim": 256,
+                "pack_per_query": False,
+                "m_pad_per_q": 1,
+                "frozen_group_q": 1,
+                "pdl_launch_dependents": False,
+                "pdl_max_grid_x": 0,
+                "has_q_prep": True,
+                "has_tail_mask": True,
+                "sparse_per_head": False,
+                "sparse_per_query": True,
+                "blks_per_page": 64,
+                "has_num_pages": True,
+                "has_num_blocks": False,
+                "accelerator_backend": "hip",
+            },
+            attrs=PREP_Q_ATTRS,
+        ),
+        target=hip_target("gfx1201"),
+        options={"num_warps": 1},
+    )
+    assert_amdgcn_clean(compiled, max_sgpr_spills=0, check_global_scratch=True)

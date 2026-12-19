@@ -11,7 +11,7 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from piper_kernels.attention import (
     TrellisKVPagePool,
     freeze_trellis_kv_pages_,
-    trellis_attention_decode,
+    trellis_attention,
     trellis_kv_storage_specs,
 )
 from piper_kernels.cache import (
@@ -757,24 +757,26 @@ def test_gpu_trellis_kv_page_pool_offload_end_to_end(page_tokens: int) -> None:
             assert (phys_slots >= 0).all()
 
             n_active = torch.tensor([5], dtype=torch.int32, device=dev)
-            out_cached = trellis_attention_decode(q, vram_pool, phys_slots.unsqueeze(0), n_active)
-            out_full = trellis_attention_decode(q, full_pool, active_pages.unsqueeze(0), n_active)
+            out_cached = trellis_attention(q, vram_pool, phys_slots.unsqueeze(0), n_active)
+            out_full = trellis_attention(q, full_pool, active_pages.unsqueeze(0), n_active)
             torch.testing.assert_close(out_cached, out_full, rtol=0.0, atol=0.0)
             if page_tokens == 4:
                 torch.testing.assert_close(
-                    trellis_attention_decode(
+                    trellis_attention(
                         q,
                         vram_pool,
                         None,
-                        block_indices=phys_slots.unsqueeze(0),
-                        num_blocks=n_active,
+                        block_indices=phys_slots.view(1, 1, -1),
+                        num_blocks=n_active.view(1, 1),
+                        block_tokens=4,
                     ),
-                    trellis_attention_decode(
+                    trellis_attention(
                         q,
                         full_pool,
                         None,
-                        block_indices=active_pages.unsqueeze(0),
-                        num_blocks=n_active,
+                        block_indices=active_pages.view(1, 1, -1),
+                        num_blocks=n_active.view(1, 1),
+                        block_tokens=4,
                     ),
                     rtol=0.0,
                     atol=0.0,

@@ -1,4 +1,4 @@
-"""Pure-Python boundary validation for Trellis V=1 L=11 KV freeze and decode operators.
+"""Pure-Python boundary validation for Trellis V=1 L=11 KV freeze and attention operators.
 
 Kept free of Triton imports so CPU/meta validation stays portable.
 """
@@ -6,6 +6,7 @@ Kept free of Triton imports so CPU/meta validation stays portable.
 from __future__ import annotations
 
 import torch
+from torch.fx.experimental.symbolic_shapes import statically_known_true
 
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels._validation import (
@@ -19,6 +20,7 @@ from piper_kernels.weights._convrot._prepare import validate_convrot_prep_args
 
 from ._overlap import _SymInt
 from ._pool import (
+    TRELLIS_KV_SUPPORTED_BLOCK_TOKENS,
     _require_bool,
     _require_tensor,
     _require_tensors,
@@ -211,7 +213,7 @@ def validate_trellis_freeze_before_mutating(
     return key_bpw, value_bpw
 
 
-def _validate_decode_query(
+def _validate_attention_query(
     query: torch.Tensor,
     *,
     device: torch.device,
@@ -243,7 +245,7 @@ def _validate_decode_query(
     return batch
 
 
-def _validate_decode_tail_kv(
+def _validate_attention_tail_kv(
     tensor: torch.Tensor,
     *,
     name: str,
@@ -270,7 +272,7 @@ def _validate_decode_tail_kv(
         )
 
 
-def _validate_decode_tail(
+def _validate_attention_tail(
     tail_key: torch.Tensor | None,
     tail_value: torch.Tensor | None,
     tail_len: torch.Tensor | None,
@@ -293,7 +295,7 @@ def _validate_decode_tail(
     assert tail_len is not None
 
     for name, tensor in (("tail_key", tail_key), ("tail_value", tail_value)):
-        _validate_decode_tail_kv(
+        _validate_attention_tail_kv(
             tensor,
             name=name,
             device=device,
@@ -331,7 +333,22 @@ def _validate_page_table(
         )
 
 
-def _validate_sparse_blocks(  # noqa: PLR0912
+def _validate_block_tokens(block_tokens: _SymInt, *, page_tokens: _SymInt) -> None:
+    require_int(block_tokens, name="block_tokens", minimum=1, maximum=32, allow_symint=True)
+    if block_tokens not in TRELLIS_KV_SUPPORTED_BLOCK_TOKENS:
+        supported = ", ".join(map(str, TRELLIS_KV_SUPPORTED_BLOCK_TOKENS))
+        raise ValueError(f"block_tokens must be one of {supported}, got {block_tokens}")
+    if page_tokens % block_tokens != 0:
+        raise ValueError(f"block_tokens ({block_tokens}) must divide page_tokens ({page_tokens})")
+
+
+def _dim_matches_or_one(dim: _SymInt, expected: _SymInt) -> bool:
+    if statically_known_true(dim == 1) or statically_known_true(dim == expected):
+        return True
+    return bool(dim in (expected, 1))
+
+
+def _validate_sparse_blocks(
     block_indices: torch.Tensor | None,
     num_blocks: torch.Tensor | None,
     *,
@@ -340,11 +357,10 @@ def _validate_sparse_blocks(  # noqa: PLR0912
     kv_heads: _SymInt,
     seq_q: _SymInt,
 ) -> None:
-    if (block_indices is None) != (num_blocks is None):
-        raise ValueError("block_indices and num_blocks must both be provided or both omitted")
     if block_indices is None:
+        if num_blocks is not None:
+            raise ValueError("num_blocks requires block_indices")
         return
-    assert num_blocks is not None
     _validate_strided_tensor(
         block_indices,
         name="block_indices",
@@ -353,70 +369,47 @@ def _validate_sparse_blocks(  # noqa: PLR0912
         dtype_label="int32",
         last_dim_contiguous=True,
     )
-    _validate_strided_tensor(
-        num_blocks,
-        name="num_blocks",
-        device=device,
-        dtype=torch.int32,
-        dtype_label="int32",
-    )
-    if num_blocks.ndim == 1:
-        if tuple(num_blocks.shape) != (batch,):
+    if block_indices.ndim not in (3, 4):
+        raise ValueError(
+            "block_indices must have 3 dims [batch, seq_q_or_1, max_blocks] or "
+            "4 dims [batch, seq_q_or_1, kv_heads_or_1, max_blocks], "
+            f"got {tuple(block_indices.shape)}"
+        )
+    q_b = block_indices.shape[1]
+    if block_indices.ndim == 3:
+        if block_indices.shape[0] != batch or not _dim_matches_or_one(q_b, seq_q):
             raise ValueError(
-                f"num_blocks must have shape ({batch},), got {tuple(num_blocks.shape)}"
+                f"3-D block_indices must have shape [{batch}, {seq_q} or 1, max_blocks], "
+                f"got {tuple(block_indices.shape)}"
             )
-        if not num_blocks.is_contiguous():
-            raise ValueError("num_blocks must be contiguous")
-        if block_indices.ndim == 2:
-            if block_indices.shape[0] != batch:
-                raise ValueError(
-                    f"2-D block_indices must have shape [{batch}, max_blocks], "
-                    f"got {tuple(block_indices.shape)}"
-                )
-        elif block_indices.ndim == 3:
-            if block_indices.shape[0] != batch or block_indices.shape[1] != kv_heads:
-                raise ValueError(
-                    f"3-D block_indices must have shape [{batch}, {kv_heads}, max_blocks], "
-                    f"got {tuple(block_indices.shape)}"
-                )
-        else:
+    elif (
+        block_indices.shape[0] != batch
+        or not _dim_matches_or_one(q_b, seq_q)
+        or not _dim_matches_or_one(block_indices.shape[2], kv_heads)
+    ):
+        raise ValueError(
+            "4-D block_indices must have shape "
+            f"[{batch}, {seq_q} or 1, {kv_heads} or 1, max_blocks], "
+            f"got {tuple(block_indices.shape)}"
+        )
+
+    if num_blocks is not None:
+        _validate_strided_tensor(
+            num_blocks,
+            name="num_blocks",
+            device=device,
+            dtype=torch.int32,
+            dtype_label="int32",
+            ndim=2,
+            ndim_desc=f"2 dims [{batch}, {q_b}]",
+        )
+        if num_blocks.shape[0] != batch or num_blocks.shape[1] != q_b:
             raise ValueError(
-                "block_indices with 1-D num_blocks must have 2 dims [batch, max_blocks] or "
-                f"3 dims [batch, kv_heads, max_blocks], got {tuple(block_indices.shape)}"
-            )
-    elif num_blocks.ndim == 2:
-        if tuple(num_blocks.shape) != (batch, seq_q):
-            raise ValueError(
-                f"2-D num_blocks must have shape ({batch}, {seq_q}), got {tuple(num_blocks.shape)}"
+                f"num_blocks must have shape ({batch}, {q_b}) matching block_indices.shape[:2], "
+                f"got {tuple(num_blocks.shape)}"
             )
         if num_blocks.stride(-1) != 1:
-            raise ValueError("2-D num_blocks last dimension must be contiguous")
-        if block_indices.ndim == 3:
-            if block_indices.shape[0] != batch or block_indices.shape[1] != seq_q:
-                raise ValueError(
-                    f"3-D per-query block_indices must have shape [{batch}, {seq_q}, max_blocks], "
-                    f"got {tuple(block_indices.shape)}"
-                )
-        elif block_indices.ndim == 4:
-            if (
-                block_indices.shape[0] != batch
-                or block_indices.shape[1] != seq_q
-                or block_indices.shape[2] != kv_heads
-            ):
-                raise ValueError(
-                    "4-D per-query block_indices must have shape "
-                    f"[{batch}, {seq_q}, {kv_heads}, max_blocks], got {tuple(block_indices.shape)}"
-                )
-        else:
-            raise ValueError(
-                "block_indices with 2-D num_blocks must have 3 dims [batch, seq_q, max_blocks] or "
-                f"4 dims [batch, seq_q, kv_heads, max_blocks], got {tuple(block_indices.shape)}"
-            )
-    else:
-        raise ValueError(
-            f"num_blocks must have 1 dim [batch] or 2 dims [batch, seq_q], "
-            f"got {tuple(num_blocks.shape)}"
-        )
+            raise ValueError("num_blocks last dimension must be contiguous")
 
 
 def _validate_sinks(
@@ -440,7 +433,7 @@ def _validate_sinks(
         raise ValueError(f"sinks must have shape ({q_heads},), got {tuple(sinks.shape)}")
 
 
-def validate_trellis_decode_inputs(  # noqa: PLR0913, PLR0917
+def validate_trellis_attention_inputs(  # noqa: PLR0913, PLR0917
     query: torch.Tensor,
     key_bitstreams: torch.Tensor,
     key_scale: torch.Tensor,
@@ -450,13 +443,13 @@ def validate_trellis_decode_inputs(  # noqa: PLR0913, PLR0917
     num_pages: torch.Tensor | None,
     block_indices: torch.Tensor | None,
     num_blocks: torch.Tensor | None,
+    block_tokens: _SymInt,
     tail_key: torch.Tensor | None,
     tail_value: torch.Tensor | None,
     tail_len: torch.Tensor | None,
     sinks: torch.Tensor | None,
     scale: float | None,
     is_causal: bool,
-    active_pages_hint: _SymInt,
     window_left: _SymInt,
     window_right: _SymInt,
     query_offsets: torch.Tensor | None,
@@ -468,14 +461,14 @@ def validate_trellis_decode_inputs(  # noqa: PLR0913, PLR0917
     check_target: bool,
     scalars_validated: bool = False,
 ) -> tuple[_SymInt, _SymInt, float]:
-    """Validate all inputs for ``trellis_attention_decode`` and return ``(k_bpw, v_bpw, scale)``."""
+    """Validate all inputs for ``trellis_attention`` and return ``(k_bpw, v_bpw, scale)``."""
     require_tensor(query, name="query")
     if query.ndim != 4:
         raise ValueError(
             f"query must have 4 dims [batch, seq_q, q_heads, head_dim], got {tuple(query.shape)}"
         )
     head_dim = query.shape[-1]
-    _, kv_heads, _, key_bpw, value_bpw = _validate_trellis_pool_tensors(
+    _, kv_heads, page_tokens, key_bpw, value_bpw = _validate_trellis_pool_tensors(
         key_bitstreams,
         key_scale,
         value_bitstreams,
@@ -483,8 +476,9 @@ def validate_trellis_decode_inputs(  # noqa: PLR0913, PLR0917
         head_dim=head_dim,
         check_disjoint=False,
     )
+    _validate_block_tokens(block_tokens, page_tokens=page_tokens)
     device = key_bitstreams.device
-    batch = _validate_decode_query(query, device=device, kv_heads=kv_heads, head_dim=head_dim)
+    batch = _validate_attention_query(query, device=device, kv_heads=kv_heads, head_dim=head_dim)
     seq_q = query.shape[1]
     _validate_page_table(page_table, device=device, batch=batch)
     _validate_sparse_blocks(
@@ -495,16 +489,13 @@ def validate_trellis_decode_inputs(  # noqa: PLR0913, PLR0917
         kv_heads=kv_heads,
         seq_q=seq_q,
     )
-    if block_indices is None:
-        if num_pages is None:
-            raise ValueError("num_pages is required when block_indices is None")
-        require_tensor(num_pages, name="num_pages")
-        _validate_int32_1d(num_pages, name="num_pages", device=device, length=batch)
-    elif num_pages is not None:
+    if block_indices is None and num_pages is None:
+        raise ValueError("num_pages is required when block_indices is None")
+    if num_pages is not None:
         require_tensor(num_pages, name="num_pages")
         _validate_int32_1d(num_pages, name="num_pages", device=device, length=batch)
 
-    _validate_decode_tail(
+    _validate_attention_tail(
         tail_key,
         tail_value,
         tail_len,
@@ -520,7 +511,7 @@ def validate_trellis_decode_inputs(  # noqa: PLR0913, PLR0917
         )
     _validate_sinks(sinks, device=device, q_heads=query.shape[2])
     validate_attention_gate(
-        "trellis_attention_decode",
+        "trellis_attention",
         attn_gate,
         batch=batch,
         sequence=seq_q,
@@ -533,7 +524,7 @@ def validate_trellis_decode_inputs(  # noqa: PLR0913, PLR0917
         validate_convrot_prep_args(
             convrot_group_size,
             convrot_input_scale,
-            operator="trellis_attention_decode",
+            operator="trellis_attention",
             in_features=query.shape[2] * head_dim,
             device=device,
             in_features_label="q_heads * head_dim",
@@ -543,17 +534,10 @@ def validate_trellis_decode_inputs(  # noqa: PLR0913, PLR0917
             if scale is None
             else validate_positive_finite_float(
                 scale,
-                "trellis_attention_decode scale must be finite and positive",
+                "trellis_attention scale must be finite and positive",
             )
         )
         require_bool(is_causal, name="is_causal")
-        require_int(
-            active_pages_hint,
-            name="active_pages_hint",
-            minimum=0,
-            maximum=INT64_MAX,
-            allow_symint=True,
-        )
         require_int(
             window_left,
             name="window_left",
@@ -590,7 +574,7 @@ def validate_trellis_decode_inputs(  # noqa: PLR0913, PLR0917
         )
 
     _require_supported_trellis_kv_device(
-        device, op_name="trellis_attention_decode", check_target=check_target
+        device, op_name="trellis_attention", check_target=check_target
     )
     return key_bpw, value_bpw, resolved_scale
 
@@ -602,6 +586,6 @@ __all__ = [
     "require_tensor",
     "require_tensors",
     "supports_trellis_kv_target",
-    "validate_trellis_decode_inputs",
+    "validate_trellis_attention_inputs",
     "validate_trellis_freeze_before_mutating",
 ]

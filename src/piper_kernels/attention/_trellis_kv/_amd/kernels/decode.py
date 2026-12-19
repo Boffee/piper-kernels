@@ -14,6 +14,7 @@ from piper_kernels.attention._kernels.piper._amd._wmma import int8_wmma, uint8_i
 from ...kernels._window_bounds import (
     _ID_SHARED,
     _compute_sparse_window_bounds,
+    _log2_pow2,
     _resolve_eff_max_pages,
 )
 from ._attention_helpers import (
@@ -229,7 +230,7 @@ def _softmax_16_step(
 ):
     """Scale, optionally window-mask, update online softmax, and pack uint8 P for 16 tokens."""
     sc, ml = _scale_mask_8_vopd(
-        qk, q_scale, ld_m0, ld_m0 + 128, meta_off, 0, zu32, zu32, s_neginf, bank, False, 2
+        qk, q_scale, ld_m0, ld_m0 + 128, meta_off, zu32, s_neginf, bank, False
     )
     if has_window:
         sc, ml = _mask_8_scores(sc, tok_off + half * 8, rel_lo, rel_hi, has_win_left, has_win_right)
@@ -286,8 +287,8 @@ def trellis_kv_decode_m0_amd_kernel(
     v_scale_ptr,  # [num_pool_pages, Hkv, PAGE_TOK] fp32
     page_table_ptr,  # [B, max_pages] int32 (dummy when not HAS_PAGE_TABLE)
     num_pages_ptr,  # [B] int32
-    blk_table_ptr,  # [B, (Hkv,) (Q,) max_blocks] int32 (dummy when not IS_SPARSE_BLK4)
-    num_blocks_ptr,  # [B] or [B, Q] int32 (dummy when not IS_SPARSE_BLK4)
+    blk_table_ptr,  # [B, (Q,) (Hkv,) max_blocks] int32 (dummy when not is_sparse)
+    num_blocks_ptr,  # [B, Q_or_1] int32 (dummy when not is_sparse or not has_num_blocks)
     tail_len_ptr,  # [B] int32 (dummy when not HAS_TAIL_LEN)
     q_offsets_ptr,  # [B] int32 (dummy when not HAS_Q_OFFSETS)
     union_mask_ptr,  # unused in MODE 0
@@ -321,7 +322,7 @@ def trellis_kv_decode_m0_amd_kernel(
     gqa: gl.constexpr,
     pack_gqa: gl.constexpr,
     has_page_table: gl.constexpr,
-    is_sparse_blk4: gl.constexpr,
+    is_sparse: gl.constexpr,
     sparse_per_head: gl.constexpr,
     sparse_per_query: gl.constexpr,
     has_q_offsets: gl.constexpr,
@@ -334,6 +335,8 @@ def trellis_kv_decode_m0_amd_kernel(
     k_bpw: gl.constexpr,
     v_bpw: gl.constexpr,
     l_bits: gl.constexpr,
+    block_tokens: gl.constexpr = 1,
+    has_num_blocks: gl.constexpr = True,
     has_union_mask: gl.constexpr = False,
     sparse_group_q: gl.constexpr = 1,
     is_fallback_m0: gl.constexpr = False,
@@ -346,17 +349,16 @@ def trellis_kv_decode_m0_amd_kernel(
     n_warps: gl.constexpr = 2 if split_d else 1
     threads: gl.constexpr = n_warps * 32
     tile_tok: gl.constexpr = 32
-    tile_blks4: gl.constexpr = 8
-    has_window: gl.constexpr = (not is_sparse_blk4) and (has_win_left or has_win_right)
-    has_sparse_window: gl.constexpr = is_sparse_blk4 and (has_win_left or has_win_right)
+    tile_blks: gl.constexpr = tile_tok // block_tokens
+    has_window: gl.constexpr = (not is_sparse) and (has_win_left or has_win_right)
+    has_sparse_window: gl.constexpr = is_sparse and (has_win_left or has_win_right)
     m_blocks_per_q: gl.constexpr = (gqa + block_m - 1) // block_m
     k_wpb: gl.constexpr = (k_bpw * head_dim) // 32
     v_wpb: gl.constexpr = (v_bpw * head_dim) // 32
-    blks4_per_page: gl.constexpr = page_tok // 4
-    log2_pt: gl.constexpr = (
-        2 if page_tok == 4 else (4 if page_tok == 16 else (5 if page_tok == 32 else 6))
-    )
-    log2_b4: gl.constexpr = log2_pt - 2
+    blks_per_page: gl.constexpr = page_tok // block_tokens
+    log2_pt: gl.constexpr = _log2_pow2(page_tok)
+    log2_bt: gl.constexpr = _log2_pow2(block_tokens)
+    log2_bpp: gl.constexpr = log2_pt - log2_bt
 
     m_block = gl.program_id(0).to(gl.int64)
     bh_eff = gl.program_id(1).to(gl.int64)
@@ -375,7 +377,7 @@ def trellis_kv_decode_m0_amd_kernel(
 
     q_idx = (
         (m_block if (is_fallback_m0 or m_blocks_per_q == 1) else (m_block // m_blocks_per_q))
-        if (is_sparse_blk4 and sparse_per_query)
+        if (is_sparse and sparse_per_query)
         else gl.zeros((), dtype=gl.int64)
     )
 
@@ -395,17 +397,20 @@ def trellis_kv_decode_m0_amd_kernel(
         q_row_base = m_block * 16 + lane16.to(gl.int64)
 
     eff_max_pages = _resolve_eff_max_pages(
-        num_pages_ptr, b, max_pages, is_sparse_blk4, has_frozen_page_cap
+        num_pages_ptr, b, max_pages, is_sparse, has_frozen_page_cap
     )
-    if is_sparse_blk4:
-        nb_off = b * nb_sb + (q_idx * nb_sq if sparse_per_query else 0)
-        raw_nb = gl.load(num_blocks_ptr + nb_off).to(gl.int32)
-        active_items = gl.maximum(0, gl.minimum(raw_nb, max_blocks))
+    if is_sparse:
+        if has_num_blocks:
+            nb_off = b * nb_sb + (q_idx * nb_sq if sparse_per_query else 0)
+            raw_nb = gl.load(num_blocks_ptr + nb_off).to(gl.int32)
+            active_items = gl.maximum(0, gl.minimum(raw_nb, max_blocks))
+        else:
+            active_items = gl.zeros((), dtype=gl.int32) + max_blocks
         if has_page_table:
             active_items = gl.where(max_pages > 0, active_items, 0)
         if has_frozen_page_cap:
             active_items = gl.where(eff_max_pages > 0, active_items, 0)
-        total_tiles = (active_items + tile_blks4 - 1) // tile_blks4
+        total_tiles = (active_items + tile_blks - 1) // tile_blks
     else:
         active_pages = gl.maximum(0, gl.minimum(gl.load(num_pages_ptr + b).to(gl.int32), max_pages))
         active_items = active_pages * page_tok
@@ -413,7 +418,7 @@ def trellis_kv_decode_m0_amd_kernel(
 
     sp_blk_lo, sp_rem_lo, sp_blk_hi, sp_rem_hi = _compute_sparse_window_bounds(
         b, q_idx, q_offsets_ptr, q_offset_scalar, window_left, window_right,
-        has_sparse_window, has_q_offsets, has_win_left, has_win_right,
+        has_sparse_window, has_q_offsets, has_win_left, has_win_right, block_tokens,
     )  # fmt: skip
     t_start, t_end, k_lo_clamped, k_hi_clamped = _compute_dense_window_tile_bounds(
         b, m_block, split_id, split_k, seq_q, active_items, total_tiles,
@@ -422,7 +427,7 @@ def trellis_kv_decode_m0_amd_kernel(
         has_win_left, has_win_right, tile_tok,
     )  # fmt: skip
 
-    compact_per_q: gl.constexpr = (not is_fallback_m0) and is_sparse_blk4 and sparse_per_query
+    compact_per_q: gl.constexpr = (not is_fallback_m0) and is_sparse and sparse_per_query
     out_m_step: gl.constexpr = gqa if compact_per_q else block_m
     m_out_stride = m_pad if is_fallback_m0 else ((gqa * seq_q) if pack_gqa else seq_q)
     if is_fallback_m0:
@@ -502,8 +507,8 @@ def trellis_kv_decode_m0_amd_kernel(
     bt_row = (
         blk_table_ptr
         + b * bt_s0
-        + (h_kv * bt_s1 if (is_sparse_blk4 and sparse_per_head) else 0)
-        + (q_idx * bt_sq if (is_sparse_blk4 and sparse_per_query) else 0)
+        + (h_kv * bt_s1 if (is_sparse and sparse_per_head) else 0)
+        + (q_idx * bt_sq if (is_sparse and sparse_per_query) else 0)
     )
     zu32 = gl.zeros([threads], gl.uint32, layout)
     z_i32 = gl.zeros([threads], gl.int32, layout)
@@ -522,14 +527,14 @@ def trellis_kv_decode_m0_amd_kernel(
         tv0, pid0, tip0, _um0 = _resolve_tile_tokens_amd(
             tile_idx, z_i32, lane16, active_items, eff_max_pages, num_pool_pages,
             bt_row, pt_row, pt_sp, bt_row, sp_blk_lo, sp_rem_lo, sp_blk_hi, sp_rem_hi,
-            is_sparse_blk4, has_page_table, has_sparse_window, has_win_left, has_win_right,
-            False, 2, page_tok, log2_pt, log2_b4, blks4_per_page, tile_tok,
+            is_sparse, has_page_table, has_sparse_window, has_win_left, has_win_right,
+            False, page_tok, log2_pt, log2_bpp, blks_per_page, tile_tok, block_tokens,
         )  # fmt: skip
         tv1, pid1, tip1, _um1 = _resolve_tile_tokens_amd(
             tile_idx, o_i32, lane16, active_items, eff_max_pages, num_pool_pages,
             bt_row, pt_row, pt_sp, bt_row, sp_blk_lo, sp_rem_lo, sp_blk_hi, sp_rem_hi,
-            is_sparse_blk4, has_page_table, has_sparse_window, has_win_left, has_win_right,
-            False, 2, page_tok, log2_pt, log2_b4, blks4_per_page, tile_tok,
+            is_sparse, has_page_table, has_sparse_window, has_win_left, has_win_right,
+            False, page_tok, log2_pt, log2_bpp, blks_per_page, tile_tok, block_tokens,
         )  # fmt: skip
         p64_0, t64_0 = pid0.to(gl.int64), tip0.to(gl.int64)
         p64_1, t64_1 = pid1.to(gl.int64), tip1.to(gl.int64)

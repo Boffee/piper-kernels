@@ -14,6 +14,12 @@ LOG2E: tl.constexpr = tl.constexpr(1.4426950408889634)
 LN2: tl.constexpr = tl.constexpr(0.6931471805599453)
 
 
+@triton.constexpr_function
+def _log2_pow2(n: int) -> int:
+    """Return exact integer ``log2(n)`` for a positive power-of-2 constexpr ``n``."""
+    return int(n).bit_length() - 1
+
+
 @triton.jit
 def _signed_hadamard_signs(d, head_dim: tl.constexpr):
     """Deterministic SHA-256('piper-kernels/signed-hadamard/v1') sign vector for D=128 or D=256."""

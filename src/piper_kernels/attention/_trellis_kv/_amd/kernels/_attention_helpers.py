@@ -36,6 +36,8 @@ from piper_kernels.attention._kernels.piper._amd.isa import (  # noqa: F401
     wait_dscnt0 as _wait_dscnt0,
 )
 
+from ...kernels._window_bounds import _apply_sparse_window_mask, _log2_pow2
+
 # Pinned VOPD rescale + de-bias + accumulate into v[16:143] (Trellis decode/prefill).
 _UPD_ACC8_VOPD_ASM = gl.constexpr(
     tuple(
@@ -157,18 +159,6 @@ def _wait_dscnt_4u64(a, b, c, d, cnt: gl.constexpr = 0):
         "=v,=v,=v,=v,0,1,2,3",
         [a, b, c, d],
         dtype=(gl.uint64,) * 4,
-        is_pure=False,
-        pack=1,
-    )
-
-
-@gluon.jit
-def _wait_dscnt_6u64(a, b, c, d, e, f):
-    return gl.inline_asm_elementwise(
-        "s_wait_dscnt 0x0;",
-        "=v,=v,=v,=v,=v,=v,0,1,2,3,4,5",
-        [a, b, c, d, e, f],
-        dtype=(gl.uint64,) * 6,
         is_pure=False,
         pack=1,
     )
@@ -733,23 +723,6 @@ def _xor4_pack_store_pair(
 # Score Scaling, Masking, Softmax, and Pinned VOPD Accumulators
 # ---------------------------------------------------------------------------
 @gluon.jit
-def _bfe_neginf_pair(mw, q_sh_lo, q_sh_hi, s_neginf):
-    """Extract 2 mask bits from one packed uint16x2 union mask (0 -> +0.0f, 1 -> -inf)."""
-    b0, b1 = gl.inline_asm_elementwise(
-        "v_bfe_i32 $0, $2, $3, 1;\n\t"
-        "v_bfe_i32 $1, $2, $4, 1;\n\t"
-        "v_and_b32 $0, $5, $0;\n\t"
-        "v_and_b32 $1, $5, $1;",
-        "=&v,=&v,v,v,v,s",
-        [mw, q_sh_lo, q_sh_hi, s_neginf],
-        dtype=(gl.float32, gl.float32),
-        is_pure=True,
-        pack=1,
-    )
-    return b0, b1
-
-
-@gluon.jit
 def _bfe_neginf_pair_u32(mw0, mw1, q_sh, s_neginf):
     """Extract 2 mask bits from two 32-bit token union masks (0 -> +0.0f, 1 -> -inf)."""
     b0, b1 = gl.inline_asm_elementwise(
@@ -773,39 +746,26 @@ def _scale_mask_8_vopd(
     ks_lds_addr,
     um_lds_addr,
     off_base: gl.constexpr,
-    sp_off_base: gl.constexpr,
-    q_sh_lo,
-    q_sh_hi,
+    q_sh,
     s_neginf,
     bank: gl.constexpr,
     has_union_mask: gl.constexpr,
-    mask_words: gl.constexpr,
 ):
     """Hidden-LDS VOPD score scale + fused union or validity masking (shared MODE 0 & MODE 1)."""
     w01, w23, w45, w67 = _lds_load_4u64(
         ks_lds_addr, off_base + 0, off_base + 8, off_base + 16, off_base + 24, False
     )
-    if has_union_mask and mask_words == 2:
-        u0, u1 = _lds_load_2u64(um_lds_addr, sp_off_base, sp_off_base + 8, False)
-    else:
-        u0, u1, u2, u3 = _lds_load_4u64(
-            um_lds_addr, off_base + 0, off_base + 8, off_base + 16, off_base + 24, False
-        )
+    u0, u1, u2, u3 = _lds_load_4u64(
+        um_lds_addr, off_base + 0, off_base + 8, off_base + 16, off_base + 24, False
+    )
     d0, d1, d2, d3, d4, d5, d6, d7 = _prepare_qk_bank_vopd(qk, q_scale, None, bank, False, False)
-    if has_union_mask and mask_words == 2:
-        w01, w23, w45, w67, u0, u1 = _wait_dscnt_6u64(w01, w23, w45, w67, u0, u1)
-        b0, b1 = _bfe_neginf_pair(u0.to(gl.uint32), q_sh_lo, q_sh_hi, s_neginf)
-        b2, b3 = _bfe_neginf_pair((u0 >> 32).to(gl.uint32), q_sh_lo, q_sh_hi, s_neginf)
-        b4, b5 = _bfe_neginf_pair(u1.to(gl.uint32), q_sh_lo, q_sh_hi, s_neginf)
-        b6, b7 = _bfe_neginf_pair((u1 >> 32).to(gl.uint32), q_sh_lo, q_sh_hi, s_neginf)
-    elif has_union_mask:
-        w01, w23, w45, w67, u0, u1, u2, u3 = _wait_dscnt_8u64(w01, w23, w45, w67, u0, u1, u2, u3)
-        b0, b1 = _bfe_neginf_pair_u32(u0.to(gl.uint32), (u0 >> 32).to(gl.uint32), q_sh_lo, s_neginf)
-        b2, b3 = _bfe_neginf_pair_u32(u1.to(gl.uint32), (u1 >> 32).to(gl.uint32), q_sh_lo, s_neginf)
-        b4, b5 = _bfe_neginf_pair_u32(u2.to(gl.uint32), (u2 >> 32).to(gl.uint32), q_sh_lo, s_neginf)
-        b6, b7 = _bfe_neginf_pair_u32(u3.to(gl.uint32), (u3 >> 32).to(gl.uint32), q_sh_lo, s_neginf)
+    w01, w23, w45, w67, u0, u1, u2, u3 = _wait_dscnt_8u64(w01, w23, w45, w67, u0, u1, u2, u3)
+    if has_union_mask:
+        b0, b1 = _bfe_neginf_pair_u32(u0.to(gl.uint32), (u0 >> 32).to(gl.uint32), q_sh, s_neginf)
+        b2, b3 = _bfe_neginf_pair_u32(u1.to(gl.uint32), (u1 >> 32).to(gl.uint32), q_sh, s_neginf)
+        b4, b5 = _bfe_neginf_pair_u32(u2.to(gl.uint32), (u2 >> 32).to(gl.uint32), q_sh, s_neginf)
+        b6, b7 = _bfe_neginf_pair_u32(u3.to(gl.uint32), (u3 >> 32).to(gl.uint32), q_sh, s_neginf)
     else:
-        w01, w23, w45, w67, u0, u1, u2, u3 = _wait_dscnt_8u64(w01, w23, w45, w67, u0, u1, u2, u3)
         b0, b1 = _f32_lo(u0), _f32_hi(u0)
         b2, b3 = _f32_lo(u1), _f32_hi(u1)
         b4, b5 = _f32_lo(u2), _f32_hi(u2)
@@ -1033,50 +993,45 @@ def _resolve_tile_tokens_amd(
     sp_rem_lo,
     sp_blk_hi,
     sp_rem_hi,
-    is_sparse_blk4: gl.constexpr,
+    is_sparse: gl.constexpr,
     has_page_table: gl.constexpr,
     has_sparse_window: gl.constexpr,
     has_win_left: gl.constexpr,
     has_win_right: gl.constexpr,
     has_union_mask: gl.constexpr,
-    mask_words: gl.constexpr,
     page_tok: gl.constexpr,
     log2_pt: gl.constexpr,
-    log2_b4: gl.constexpr,
-    blks4_per_page: gl.constexpr,
+    log2_bpp: gl.constexpr,
+    blks_per_page: gl.constexpr,
     tile_tok: gl.constexpr = 64,
+    block_tokens: gl.constexpr = 1,
 ):
     """Resolve compact int32 ``(tok_valid, page_id, tok_in_page, raw_um)`` for one tile."""
-    tile_blks4: gl.constexpr = tile_tok // 4
+    tile_blks: gl.constexpr = tile_tok // block_tokens
+    log2_bt: gl.constexpr = _log2_pow2(block_tokens)
     raw_um = gl.zeros(lane16.shape, gl.uint32, lane16.type.layout)
-    if is_sparse_blk4:
-        blk4_slot = tile_idx * tile_blks4 + w_tok * 4 + (lane16 >> 2)
-        in_blks = blk4_slot < active_items
-        raw_blk4 = gl.load(bt_row + gl.where(in_blks, blk4_slot, 0).to(gl.int64)).to(gl.int32)
-        blk_ok = in_blks & (raw_blk4 >= 0)
-        blk_nn = gl.where(blk_ok, raw_blk4, 0)
-        tok_in_blk4 = lane16 & 3
-        if has_sparse_window:
-            if has_win_left:
-                blk_ok = blk_ok & (
-                    (blk_nn > sp_blk_lo) | ((blk_nn == sp_blk_lo) & (tok_in_blk4 >= sp_rem_lo))
-                )
-            if has_win_right:
-                blk_ok = blk_ok & (
-                    (blk_nn < sp_blk_hi) | ((blk_nn == sp_blk_hi) & (tok_in_blk4 <= sp_rem_hi))
-                )
+    if is_sparse:
+        tok_in_tile = w_tok * 16 + lane16
+        blk_slot = tile_idx * tile_blks + (
+            tok_in_tile if log2_bt == 0 else (tok_in_tile >> log2_bt)
+        )
+        in_blks = blk_slot < active_items
+        raw_blk = gl.load(bt_row + gl.where(in_blks, blk_slot, 0).to(gl.int64)).to(gl.int32)
+        blk_ok = in_blks & (raw_blk >= 0)
+        blk_nn = gl.where(blk_ok, raw_blk, 0)
+        tok_in_blk = 0 if block_tokens == 1 else (tok_in_tile & (block_tokens - 1))
+        blk_ok = _apply_sparse_window_mask(
+            blk_ok, blk_nn, tok_in_blk, sp_blk_lo, sp_rem_lo, sp_blk_hi, sp_rem_hi,
+            has_sparse_window, has_win_left, has_win_right, block_tokens,
+        )  # fmt: skip
         if has_union_mask:
-            um_word_idx = (
-                (blk4_slot * 2 + (tok_in_blk4 >> 1))
-                if mask_words == 2
-                else (blk4_slot * 4 + tok_in_blk4)
-            )
+            um_word_idx = tile_idx * tile_tok + tok_in_tile
             raw_um = gl.where(
                 in_blks,
                 gl.load(um_row + gl.where(in_blks, um_word_idx, 0).to(gl.int64)).to(gl.uint32),
                 0,
             )
-        logical_p = blk_nn if log2_b4 == 0 else (blk_nn >> log2_b4)
+        logical_p = blk_nn if log2_bpp == 0 else (blk_nn >> log2_bpp)
         if has_page_table:
             lp_ok = blk_ok & (logical_p < max_pages)
             raw_page = gl.load(pt_row + gl.where(lp_ok, logical_p, 0).to(gl.int64) * pt_sp).to(
@@ -1089,9 +1044,13 @@ def _resolve_tile_tokens_amd(
         page_id = gl.where(tok_valid, raw_page, 0)
         tok_in_page = gl.where(
             tok_valid,
-            tok_in_blk4
-            if blks4_per_page == 1
-            else (((blk_nn & (blks4_per_page - 1)) << 2) | tok_in_blk4),
+            (blk_nn & (page_tok - 1))
+            if block_tokens == 1
+            else (
+                tok_in_blk
+                if blks_per_page == 1
+                else (((blk_nn & (blks_per_page - 1)) << log2_bt) | tok_in_blk)
+            ),
             0,
         )
     else:

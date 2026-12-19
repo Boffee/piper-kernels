@@ -21,22 +21,26 @@ from piper_kernels.weights._convrot._prepare import (
 
 from ._overlap import _SymInt
 from ._pool import TrellisKVPagePool
-from .dispatch import freeze_trellis_kv_pages_dispatch, run_trellis_kv_attention_dispatch
+from .dispatch import (
+    alloc_attention_outputs,
+    freeze_trellis_kv_pages_dispatch,
+    run_trellis_kv_attention_dispatch,
+)
 from .validation import (
     normalize_window_arg,
     require_bool,
     require_int,
     require_tensor,
     require_tensors,
-    validate_trellis_decode_inputs,
+    validate_trellis_attention_inputs,
     validate_trellis_freeze_before_mutating,
 )
 
 _PREVALIDATED_TRELLIS_FREEZE: PrevalidationSlot[tuple[_SymInt, _SymInt]] = PrevalidationSlot(
     "trellis_kv_freeze_pages_validated_state"
 )
-_PREVALIDATED_TRELLIS_DECODE: PrevalidationSlot[tuple[_SymInt, _SymInt, float]] = PrevalidationSlot(
-    "trellis_kv_decode_validated_state"
+_PREVALIDATED_TRELLIS_ATTENTION: PrevalidationSlot[tuple[_SymInt, _SymInt, float]] = (
+    PrevalidationSlot("trellis_kv_attention_validated_state")
 )
 
 
@@ -195,31 +199,8 @@ def freeze_trellis_kv_pages_(
         torch.ops.piper_kernels.trellis_kv_freeze_pages_.default(*tensors)
 
 
-def _alloc_decode_outputs(
-    query: torch.Tensor,
-    convrot_group_size: _SymInt,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Allocate empty ``(output_or_qdata, lse, qscale)`` buffers for meta/fake/batch-0 paths."""
-    lse = torch.empty(query.shape[:3], device=query.device, dtype=torch.float32)
-    if convrot_group_size > 0:
-        return (
-            torch.empty(
-                (query.shape[0], query.shape[1], query.shape[2] * query.shape[3]),
-                device=query.device,
-                dtype=torch.int8,
-            ),
-            lse,
-            torch.empty(query.shape[:2], device=query.device, dtype=torch.float32),
-        )
-    return (
-        torch.empty_like(query, memory_format=torch.contiguous_format),
-        lse,
-        torch.empty((0,), device=query.device, dtype=torch.float32),
-    )
-
-
-@torch.library.custom_op("piper_kernels::trellis_attention_decode", mutates_args=())
-def _trellis_attention_decode_op(  # noqa: PLR0913, PLR0917
+@torch.library.custom_op("piper_kernels::trellis_attention", mutates_args=())
+def _trellis_attention_op(  # noqa: PLR0913, PLR0917
     query: torch.Tensor,
     key_bitstreams: torch.Tensor,
     key_scale: torch.Tensor,
@@ -229,13 +210,13 @@ def _trellis_attention_decode_op(  # noqa: PLR0913, PLR0917
     num_pages: torch.Tensor | None = None,
     block_indices: torch.Tensor | None = None,
     num_blocks: torch.Tensor | None = None,
+    block_tokens: int = 1,
     tail_key: torch.Tensor | None = None,
     tail_value: torch.Tensor | None = None,
     tail_len: torch.Tensor | None = None,
     sinks: torch.Tensor | None = None,
     scale: float | None = None,
     is_causal: bool = True,
-    active_pages_hint: int = 0,
     window_left: int = -1,
     window_right: int = -1,
     query_offsets: torch.Tensor | None = None,
@@ -262,12 +243,12 @@ def _trellis_attention_decode_op(  # noqa: PLR0913, PLR0917
         attn_gate,
         convrot_input_scale,
     )
-    cached = _PREVALIDATED_TRELLIS_DECODE.consume(tensors)
+    cached = _PREVALIDATED_TRELLIS_ATTENTION.consume(tensors)
     if cached is not None:
         key_bpw, value_bpw, resolved_scale = cached
     else:
-        reject_autograd(*tensors, operator="trellis_attention_decode")
-        key_bpw, value_bpw, resolved_scale = validate_trellis_decode_inputs(
+        reject_autograd(*tensors, operator="trellis_attention")
+        key_bpw, value_bpw, resolved_scale = validate_trellis_attention_inputs(
             query,
             key_bitstreams,
             key_scale,
@@ -277,13 +258,13 @@ def _trellis_attention_decode_op(  # noqa: PLR0913, PLR0917
             num_pages,
             block_indices,
             num_blocks,
+            block_tokens,
             tail_key,
             tail_value,
             tail_len,
             sinks,
             scale,
             is_causal,
-            active_pages_hint,
             window_left,
             window_right,
             query_offsets,
@@ -294,7 +275,7 @@ def _trellis_attention_decode_op(  # noqa: PLR0913, PLR0917
             check_target=not is_fake_or_compiling(tensors),
         )
     if query.device.type == "meta" or query.shape[0] == 0:
-        return _alloc_decode_outputs(query, convrot_group_size)
+        return alloc_attention_outputs(query, is_convrot=bool(convrot_group_size > 0))
     return run_trellis_kv_attention_dispatch(
         query,
         key_bitstreams,
@@ -305,6 +286,7 @@ def _trellis_attention_decode_op(  # noqa: PLR0913, PLR0917
         num_pages,
         block_indices=block_indices,
         num_blocks=num_blocks,
+        block_tokens=int(block_tokens),
         tail_key=tail_key,
         tail_value=tail_value,
         tail_len=tail_len,
@@ -312,7 +294,6 @@ def _trellis_attention_decode_op(  # noqa: PLR0913, PLR0917
         attn_gate=attn_gate,
         scale=resolved_scale,
         is_causal=is_causal,
-        active_pages_hint=active_pages_hint,
         window_left=window_left,
         window_right=window_right,
         query_offsets=query_offsets,
@@ -324,8 +305,8 @@ def _trellis_attention_decode_op(  # noqa: PLR0913, PLR0917
     )
 
 
-@_trellis_attention_decode_op.register_fake
-def _trellis_attention_decode_fake(  # noqa: PLR0913, PLR0917
+@_trellis_attention_op.register_fake
+def _trellis_attention_fake(  # noqa: PLR0913, PLR0917
     query: torch.Tensor,
     key_bitstreams: torch.Tensor,
     key_scale: torch.Tensor,
@@ -335,13 +316,13 @@ def _trellis_attention_decode_fake(  # noqa: PLR0913, PLR0917
     num_pages: torch.Tensor | None = None,
     block_indices: torch.Tensor | None = None,
     num_blocks: torch.Tensor | None = None,
+    block_tokens: int = 1,
     tail_key: torch.Tensor | None = None,
     tail_value: torch.Tensor | None = None,
     tail_len: torch.Tensor | None = None,
     sinks: torch.Tensor | None = None,
     scale: float | None = None,
     is_causal: bool = True,
-    active_pages_hint: int = 0,
     window_left: int = -1,
     window_right: int = -1,
     query_offsets: torch.Tensor | None = None,
@@ -368,8 +349,8 @@ def _trellis_attention_decode_fake(  # noqa: PLR0913, PLR0917
         attn_gate,
         convrot_input_scale,
     )
-    reject_autograd(*tensors, operator="trellis_attention_decode")
-    validate_trellis_decode_inputs(
+    reject_autograd(*tensors, operator="trellis_attention")
+    validate_trellis_attention_inputs(
         query,
         key_bitstreams,
         key_scale,
@@ -379,13 +360,13 @@ def _trellis_attention_decode_fake(  # noqa: PLR0913, PLR0917
         num_pages,
         block_indices,
         num_blocks,
+        block_tokens,
         tail_key,
         tail_value,
         tail_len,
         sinks,
         scale,
         is_causal,
-        active_pages_hint,
         window_left,
         window_right,
         query_offsets,
@@ -395,11 +376,11 @@ def _trellis_attention_decode_fake(  # noqa: PLR0913, PLR0917
         convrot_input_scale,
         check_target=False,
     )
-    return _alloc_decode_outputs(query, convrot_group_size)
+    return alloc_attention_outputs(query, is_convrot=bool(convrot_group_size > 0))
 
 
-@torch.library.impl("piper_kernels::trellis_attention_decode", "Autograd")
-def _trellis_attention_decode_autograd(  # noqa: PLR0913, PLR0917
+@torch.library.impl("piper_kernels::trellis_attention", "Autograd")
+def _trellis_attention_autograd(  # noqa: PLR0913, PLR0917
     query: torch.Tensor,
     key_bitstreams: torch.Tensor,
     key_scale: torch.Tensor,
@@ -409,13 +390,13 @@ def _trellis_attention_decode_autograd(  # noqa: PLR0913, PLR0917
     num_pages: torch.Tensor | None = None,
     block_indices: torch.Tensor | None = None,
     num_blocks: torch.Tensor | None = None,
+    block_tokens: int = 1,
     tail_key: torch.Tensor | None = None,
     tail_value: torch.Tensor | None = None,
     tail_len: torch.Tensor | None = None,
     sinks: torch.Tensor | None = None,
     scale: float | None = None,
     is_causal: bool = True,
-    active_pages_hint: int = 0,
     window_left: int = -1,
     window_right: int = -1,
     query_offsets: torch.Tensor | None = None,
@@ -434,13 +415,13 @@ def _trellis_attention_decode_autograd(  # noqa: PLR0913, PLR0917
         num_pages,
         block_indices,
         num_blocks,
+        block_tokens,
         tail_key,
         tail_value,
         tail_len,
         sinks,
         scale,
         is_causal,
-        active_pages_hint,
         window_left,
         window_right,
         query_offsets,
@@ -467,30 +448,30 @@ def _trellis_attention_decode_autograd(  # noqa: PLR0913, PLR0917
         attn_gate,
         convrot_input_scale,
     )
-    if _PREVALIDATED_TRELLIS_DECODE.matches(tensors):
+    if _PREVALIDATED_TRELLIS_ATTENTION.matches(tensors):
         with torch._C._AutoDispatchBelowAutograd():
-            return torch.ops.piper_kernels.trellis_attention_decode.default(*op_args)
-    reject_autograd(*tensors, operator="trellis_attention_decode")
+            return torch.ops.piper_kernels.trellis_attention.default(*op_args)
+    reject_autograd(*tensors, operator="trellis_attention")
     validated = (
         None
         if is_fake_or_compiling(tensors)
-        else validate_trellis_decode_inputs(*op_args, check_target=True)
+        else validate_trellis_attention_inputs(*op_args, check_target=True)
     )
     with (
-        _PREVALIDATED_TRELLIS_DECODE.bind(tensors, validated),
+        _PREVALIDATED_TRELLIS_ATTENTION.bind(tensors, validated),
         torch._C._AutoDispatchBelowAutograd(),
     ):
-        return torch.ops.piper_kernels.trellis_attention_decode.default(*op_args)
+        return torch.ops.piper_kernels.trellis_attention.default(*op_args)
 
 
 for _view_key in ("Negative", "Conjugate"):
-    torch.library.impl("piper_kernels::trellis_attention_decode", _view_key)(
+    torch.library.impl("piper_kernels::trellis_attention", _view_key)(
         _reject_trellis_neg_or_conj_views
     )
 
 
 @overload
-def trellis_attention_decode(
+def trellis_attention(
     query: torch.Tensor,
     pool: TrellisKVPagePool,
     page_table: torch.Tensor | None = None,
@@ -498,6 +479,7 @@ def trellis_attention_decode(
     *,
     block_indices: torch.Tensor | None = None,
     num_blocks: torch.Tensor | None = None,
+    block_tokens: int = 1,
     tail_key: torch.Tensor | None = None,
     tail_value: torch.Tensor | None = None,
     tail_len: torch.Tensor | None = None,
@@ -508,14 +490,13 @@ def trellis_attention_decode(
     window_left: int | None = None,
     window_right: int | None = None,
     return_lse: Literal[False] = False,
-    active_pages_hint: int = 0,
     query_offset: int | torch.Tensor | None = None,
     prepare_for: None = None,
 ) -> torch.Tensor: ...
 
 
 @overload
-def trellis_attention_decode(
+def trellis_attention(
     query: torch.Tensor,
     pool: TrellisKVPagePool,
     page_table: torch.Tensor | None = None,
@@ -523,6 +504,7 @@ def trellis_attention_decode(
     *,
     block_indices: torch.Tensor | None = None,
     num_blocks: torch.Tensor | None = None,
+    block_tokens: int = 1,
     tail_key: torch.Tensor | None = None,
     tail_value: torch.Tensor | None = None,
     tail_len: torch.Tensor | None = None,
@@ -533,14 +515,13 @@ def trellis_attention_decode(
     window_left: int | None = None,
     window_right: int | None = None,
     return_lse: Literal[True],
-    active_pages_hint: int = 0,
     query_offset: int | torch.Tensor | None = None,
     prepare_for: None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]: ...
 
 
 @overload
-def trellis_attention_decode(
+def trellis_attention(
     query: torch.Tensor,
     pool: TrellisKVPagePool,
     page_table: torch.Tensor | None = None,
@@ -548,6 +529,7 @@ def trellis_attention_decode(
     *,
     block_indices: torch.Tensor | None = None,
     num_blocks: torch.Tensor | None = None,
+    block_tokens: int = 1,
     tail_key: torch.Tensor | None = None,
     tail_value: torch.Tensor | None = None,
     tail_len: torch.Tensor | None = None,
@@ -558,14 +540,13 @@ def trellis_attention_decode(
     window_left: int | None = None,
     window_right: int | None = None,
     return_lse: Literal[False] = False,
-    active_pages_hint: int = 0,
     query_offset: int | torch.Tensor | None = None,
     prepare_for: torch.Tensor,
 ) -> PreparedActivation: ...
 
 
 @overload
-def trellis_attention_decode(
+def trellis_attention(
     query: torch.Tensor,
     pool: TrellisKVPagePool,
     page_table: torch.Tensor | None = None,
@@ -573,6 +554,7 @@ def trellis_attention_decode(
     *,
     block_indices: torch.Tensor | None = None,
     num_blocks: torch.Tensor | None = None,
+    block_tokens: int = 1,
     tail_key: torch.Tensor | None = None,
     tail_value: torch.Tensor | None = None,
     tail_len: torch.Tensor | None = None,
@@ -583,14 +565,13 @@ def trellis_attention_decode(
     window_left: int | None = None,
     window_right: int | None = None,
     return_lse: Literal[True],
-    active_pages_hint: int = 0,
     query_offset: int | torch.Tensor | None = None,
     prepare_for: torch.Tensor,
 ) -> tuple[PreparedActivation, torch.Tensor]: ...
 
 
 @overload
-def trellis_attention_decode(
+def trellis_attention(
     query: torch.Tensor,
     pool: TrellisKVPagePool,
     page_table: torch.Tensor | None = None,
@@ -598,6 +579,7 @@ def trellis_attention_decode(
     *,
     block_indices: torch.Tensor | None = None,
     num_blocks: torch.Tensor | None = None,
+    block_tokens: int = 1,
     tail_key: torch.Tensor | None = None,
     tail_value: torch.Tensor | None = None,
     tail_len: torch.Tensor | None = None,
@@ -608,13 +590,12 @@ def trellis_attention_decode(
     window_left: int | None = None,
     window_right: int | None = None,
     return_lse: bool = False,
-    active_pages_hint: int = 0,
     query_offset: int | torch.Tensor | None = None,
     prepare_for: torch.Tensor | None = None,
 ) -> torch.Tensor | PreparedActivation | tuple[torch.Tensor | PreparedActivation, torch.Tensor]: ...
 
 
-def trellis_attention_decode(  # noqa: PLR0913
+def trellis_attention(  # noqa: PLR0913
     query: torch.Tensor,
     pool: TrellisKVPagePool,
     page_table: torch.Tensor | None = None,
@@ -622,6 +603,7 @@ def trellis_attention_decode(  # noqa: PLR0913
     *,
     block_indices: torch.Tensor | None = None,
     num_blocks: torch.Tensor | None = None,
+    block_tokens: int = 1,
     tail_key: torch.Tensor | None = None,
     tail_value: torch.Tensor | None = None,
     tail_len: torch.Tensor | None = None,
@@ -632,28 +614,29 @@ def trellis_attention_decode(  # noqa: PLR0913
     window_left: int | None = None,
     window_right: int | None = None,
     return_lse: bool = False,
-    active_pages_hint: int = 0,
     query_offset: int | torch.Tensor | None = None,
     prepare_for: torch.Tensor | None = None,
 ) -> torch.Tensor | PreparedActivation | tuple[torch.Tensor | PreparedActivation, torch.Tensor]:
-    """Attend grouped queries against a ``TrellisKVPagePool`` (dense paged or 4-token sparse).
+    """Attend grouped queries against a ``TrellisKVPagePool`` (dense paged or block-sparse).
 
     Expects token-major ``query`` ``[B, Q, Hq, D]`` and returns ``output`` ``[B, Q, Hq, D]``
     (plus natural-log FP32 ``lse`` ``[B, Q, Hq]`` when ``return_lse=True``). Supports dense
-    paged decode (via ``page_table`` and ``num_pages``), 4-token micro-block sparse decode
-    (shared-across-queries via ``block_indices`` ``[B, K]`` / ``[B, Hkv, K]`` and
-    ``num_blocks`` ``[B]``, or per-query via ``block_indices`` ``[B, Q, K]`` /
-    ``[B, Q, Hkv, K]`` and ``num_blocks`` ``[B, Q]``, addressed physically when
+    paged attention (via ``page_table`` and ``num_pages``), block-sparse attention with
+    power-of-2 ``block_tokens`` in ``{1, 2, 4, 8, 16, 32}`` dividing ``pool.page_tokens``
+    (default ``1``; ``block_indices`` ``[B, Q_or_1, K]`` head-shared or
+    ``[B, Q_or_1, Hkv_or_1, K]`` per-KV-head, optional ``num_blocks`` ``[B, Q_or_1]`` or
+    ``None`` to scan all ``K`` entries skipping ``-1``; addressed physically when
     ``page_table is None`` or logically through ``page_table``), optional logical-position
     ``query_offset`` (``int`` or ``int32[B]``) for causal/window masking inside selected
     sparse blocks, an optional unfrozen token-major BF16/FP16 live tail (``tail_key`` /
     ``tail_value`` ``[B, T, Hkv, D]``, ``tail_len`` ``[B]``; combining sparse mode with a
     live tail requires ``num_pages`` so frozen pages only attend
-    ``block_id < active_pages * (page_tokens // 4)``, complete 4-token tail blocks attend
-    only when selected in ``block_indices``, and trailing open-group ``0..3`` tail tokens
-    remain visible within causal/window bounds), causal/sliding windows, learned attention
-    ``sinks`` (``[Hq]``), and an optional post-sink sigmoid output gate ``attn_gate``
-    (strided FP16/BF16/FP32 ``[B, Q, Hq, 1]`` or ``[B, Q, Hq, D]``).
+    ``block_id < active_pages * (page_tokens // block_tokens)``, complete ``block_tokens``
+    tail blocks attend only when selected in ``block_indices``, and trailing open-group
+    ``0..block_tokens-1`` tail tokens remain visible within causal/window bounds),
+    causal/sliding windows, learned attention ``sinks`` (``[Hq]``), and an optional
+    post-sink sigmoid output gate ``attn_gate`` (strided FP16/BF16/FP32 ``[B, Q, Hq, 1]``
+    or ``[B, Q, Hq, D]``).
 
     When ``prepare_for`` is given a 2-D output projection weight (``ConvRotInt8Tensor``,
     ``ConvRotTrellisTensor``, or unquantized floating-point ``[out_features, Hq * D]`` matching
@@ -667,13 +650,7 @@ def trellis_attention_decode(  # noqa: PLR0913
         raise TypeError(f"pool must be a TrellisKVPagePool, got {type(pool).__name__}")
     require_bool(return_lse, name="return_lse")
     require_bool(is_causal, name="is_causal")
-    require_int(
-        active_pages_hint,
-        name="active_pages_hint",
-        minimum=0,
-        maximum=INT64_MAX,
-        allow_symint=True,
-    )
+    require_int(block_tokens, name="block_tokens", minimum=1, maximum=32, allow_symint=True)
     resolved_left = normalize_window_arg(window_left, name="window_left")
     resolved_right = normalize_window_arg(window_right, name="window_right")
     q_offsets: torch.Tensor | None = None
@@ -718,7 +695,7 @@ def trellis_attention_decode(  # noqa: PLR0913
             )
         convrot_group_size, convrot_input_scale = validate_prepare_for_weight(
             prepare_for,
-            operator="trellis_attention_decode",
+            operator="trellis_attention",
             device=query.device,
             dtype=query.dtype,
             in_features=query.shape[2] * query.shape[3],
@@ -730,7 +707,7 @@ def trellis_attention_decode(  # noqa: PLR0913
         if scale is None
         else validate_positive_finite_float(
             scale,
-            "trellis_attention_decode scale must be finite and positive",
+            "trellis_attention scale must be finite and positive",
         )
     )
     pool_bufs = pool.buffers()
@@ -751,21 +728,21 @@ def trellis_attention_decode(  # noqa: PLR0913
     )
     validated: tuple[_SymInt, _SymInt, float] | None = None
     if not is_fake_or_compiling(tensors):
-        reject_autograd(*tensors, operator="trellis_attention_decode")
-        validated = validate_trellis_decode_inputs(
+        reject_autograd(*tensors, operator="trellis_attention")
+        validated = validate_trellis_attention_inputs(
             query,
             *pool_bufs,
             page_table,
             num_pages,
             block_indices,
             num_blocks,
+            block_tokens,
             tail_key,
             tail_value,
             tail_len,
             sinks,
             resolved_scale,
             is_causal,
-            active_pages_hint,
             resolved_left,
             resolved_right,
             q_offsets,
@@ -776,21 +753,21 @@ def trellis_attention_decode(  # noqa: PLR0913
             check_target=True,
             scalars_validated=True,
         )
-    with _PREVALIDATED_TRELLIS_DECODE.bind(tensors, validated):
-        output, lse, qscale = torch.ops.piper_kernels.trellis_attention_decode.default(
+    with _PREVALIDATED_TRELLIS_ATTENTION.bind(tensors, validated):
+        output, lse, qscale = torch.ops.piper_kernels.trellis_attention.default(
             query,
             *pool_bufs,
             page_table,
             num_pages,
             block_indices,
             num_blocks,
+            block_tokens,
             tail_key,
             tail_value,
             tail_len,
             sinks,
             resolved_scale,
             is_causal,
-            active_pages_hint,
             resolved_left,
             resolved_right,
             q_offsets,
@@ -823,5 +800,5 @@ def trellis_attention_decode(  # noqa: PLR0913
 
 __all__ = [
     "freeze_trellis_kv_pages_",
-    "trellis_attention_decode",
+    "trellis_attention",
 ]

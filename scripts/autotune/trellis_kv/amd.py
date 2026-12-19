@@ -253,7 +253,7 @@ def _prepare_amd_quant(
         make_be=_AMD.field_backend(target, "quant"),
         make_fixture=_make_fix,
         run_fixture=lambda fix, be: run_attn(
-            fix[0], backend=be, pool=pool, pages=(None, np_, 32), convrot_group_size=fix[1]
+            fix[0], backend=be, pool=pool, pages=(None, np_), convrot_group_size=fix[1]
         ),
         seed_base=620,
     )

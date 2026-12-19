@@ -22,6 +22,7 @@ from ._primitives import (
     LOG2E,
     _clamp_tail_bound,
     _finalize_lse,
+    _log2_pow2,
     _signed_hadamard_signs,
     _wht_inreg_rows,
 )
@@ -164,6 +165,7 @@ def _compute_small_tail_bounds(
     tail_right,
     has_left: tl.constexpr,
     has_right: tl.constexpr,
+    block_tokens: tl.constexpr = 1,
 ):
     """Compute uniform per-query live-tail range ``[t_lo, t_hi_excl)`` and ``open_start``."""
     zero64 = tl.zeros((), dtype=tl.int64)
@@ -186,7 +188,7 @@ def _compute_small_tail_bounds(
         raw_hi_excl = active_tail
 
     t_hi_excl = tl.maximum(t_lo, raw_hi_excl)
-    open_start = raw_hi_excl & (-4)
+    open_start = raw_hi_excl & (-block_tokens)
     return t_lo, t_hi_excl, open_start
 
 
@@ -213,10 +215,21 @@ def _fused_small_tail_1d(
     sparse_tail: tl.constexpr,
     n_blk: tl.constexpr = 8,
     tail_mask_words: tl.constexpr = 1,
+    block_tokens: tl.constexpr = 1,
 ):
     """Fused direct BF16/FP16 small live-tail attention for 1-CTA/head reduce."""
+    log2_bt: tl.constexpr = _log2_pow2(block_tokens)
     t_lo, t_hi_excl, open_start = _compute_small_tail_bounds(
-        tail_len_ptr, b, sq, seq_q, tail_cap, tail_left, tail_right, has_left, has_right
+        tail_len_ptr,
+        b,
+        sq,
+        seq_q,
+        tail_cap,
+        tail_left,
+        tail_right,
+        has_left,
+        has_right,
+        block_tokens=block_tokens,
     )
     m_i = tl.full((), -float("inf"), dtype=tl.float32)
     l_i = tl.zeros((), dtype=tl.float32)
@@ -238,17 +251,22 @@ def _fused_small_tail_1d(
                 if tail_mask_words <= 1:
                     tm_word = tm_w0
                 elif tail_mask_words == 2:
-                    tm_word = tl.where(t_offs < 128, tm_w0, tm_w1)
+                    tm_word = tl.where(t_offs < (32 * block_tokens), tm_w0, tm_w1)
                 else:
-                    w_idx = t_offs >> 7
+                    w_idx = t_offs >> (5 + log2_bt)
                     tm_word = tl.load(
                         tm_ptr + w_idx.to(tl.int64),
                         mask=valid & (w_idx < tail_mask_words),
                         other=0,
                     ).to(tl.uint32)
-                blk_bit = ((t_offs >> 2) & 31).to(tl.uint32)
+                blk_bit = ((t_offs & 31) if log2_bt == 0 else ((t_offs >> log2_bt) & 31)).to(
+                    tl.uint32
+                )
                 in_sel_blk = ((tm_word >> blk_bit) & 1) != 0
-                valid = valid & (in_sel_blk | (t_offs >= open_start))
+                if block_tokens > 1:
+                    valid = valid & (in_sel_blk | (t_offs >= open_start))
+                else:
+                    valid = valid & in_sel_blk
             k_blk = tl.load(
                 tk_base + t_offs.to(tl.int64)[:, None] * tk_st + d[None, :],
                 mask=valid[:, None],
@@ -468,6 +486,7 @@ def trellis_kv_split_reduce_unrotate_kernel(  # noqa: C901 - multi-mode Triton r
     sparse_per_head: tl.constexpr = False,
     sparse_per_query: tl.constexpr = False,
     tail_mask_words: tl.constexpr = 1,
+    block_tokens: tl.constexpr = 1,
     num_pages_ptr=None,
     has_num_pages: tl.constexpr = False,
 ):
@@ -548,6 +567,7 @@ def trellis_kv_split_reduce_unrotate_kernel(  # noqa: C901 - multi-mode Triton r
             sparse_tail=sparse_tail,
             n_blk=tail_n_blk,
             tail_mask_words=tail_mask_words,
+            block_tokens=block_tokens,
         )
 
     gdc_wait(pdl_wait)
@@ -626,6 +646,7 @@ def trellis_kv_split_reduce_unrotate_kernel(  # noqa: C901 - multi-mode Triton r
                 sparse_tail=sparse_tail,
                 n_blk=tail_n_blk,
                 tail_mask_words=tail_mask_words,
+                block_tokens=block_tokens,
             )
         elif tail_split_k == 1:
             lse_t = tl.load(tail_lse_ptr + bh_t * m_pad_tail + m_t)

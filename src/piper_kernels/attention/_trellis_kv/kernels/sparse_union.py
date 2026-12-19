@@ -25,15 +25,6 @@ def _tok_win_mask_i32(
     g_q: tl.constexpr = 16,
 ):
     """Return G_Q-bit query-validity mask for token position ``t`` within ``[lo_b+q, hi_b+q]``."""
-    if g_q <= 16:
-        m = tl.full(t.shape, 0xFFFF, dtype=tl.uint32)
-        if has_win_left:
-            k_max = tl.maximum(0, tl.minimum(16, t - lo_b + 1)).to(tl.uint32)
-            m = m & ((1 << k_max) - 1)
-        if has_win_right:
-            k_min = tl.maximum(0, tl.minimum(16, t - hi_b)).to(tl.uint32)
-            m = m & ((0xFFFF << k_min) & 0xFFFF)
-        return m
     full: tl.constexpr = 0xFFFFFFFF if g_q == 32 else ((1 << g_q) - 1)
     m = tl.full(t.shape, full, dtype=tl.uint32)
     if has_win_left:
@@ -51,7 +42,7 @@ def trellis_kv_sparse_block_union_kernel(
     nb_ptr,  # [B, (seq_q,)] int32
     q_offsets_ptr,  # [B] int32 (used when HAS_Q_OFFSETS)
     out_blk_ptr,  # [B, (Hkv,) n_groups, u_cap] int32
-    out_mask_ptr,  # [B, (Hkv,) n_groups, u_cap, 2] int32 (packed 4x uint16 per-token masks)
+    out_mask_ptr,  # [B, (Hkv,) n_groups, u_cap, block_tokens] int32
     out_cnt_ptr,  # [B, (Hkv,) n_groups] int32 (-1 on overflow > u_cap)
     bt_sb,
     bt_sh,
@@ -75,23 +66,25 @@ def trellis_kv_sparse_block_union_kernel(
     has_q_offsets: tl.constexpr,
     has_win_left: tl.constexpr,
     has_win_right: tl.constexpr,
-    blks4_per_page: tl.constexpr = 16,
+    blks_per_page: tl.constexpr = 16,
     has_frozen_page_cap: tl.constexpr = False,
+    block_tokens: tl.constexpr = 1,
+    has_num_blocks: tl.constexpr = True,
 ):
-    """Build exact duplicate-preserving block unions and per-token query bitmasks.
+    """Build exact duplicate-preserving block unions and per-token uint32 query bitmasks.
 
     When ``SPARSE_PER_QUERY`` is True, each valid block ``0 <= blk < max_valid_blk`` (with
-    ``max_valid_blk <= 2^27``) is packed as ``(blk << 4) | q_loc``, sorted, and merged into
-    union entries preserving exact per-query multiset multiplicity. Groups exceeding ``u_cap``
-    emit ``out_cnt = -1`` for zero-sync fallback. When ``SPARSE_PER_QUERY`` is False, shared
-    blocks are copied directly without sorting so causal/sliding windows fold into per-token
-    ``uint16`` masks identically. Each output block stores two ``int32`` words packing four
-    per-token ``uint16`` query bitmasks ``(tok0 | tok1<<16, tok2 | tok3<<16)``.
+    ``max_valid_blk < 2^27``) is packed as ``(blk << q_bits) | q_loc``, sorted, and merged
+    into union entries preserving exact per-query multiset multiplicity. Groups exceeding
+    ``u_cap`` emit ``out_cnt = -1`` for zero-sync fallback. When ``SPARSE_PER_QUERY`` is
+    False, shared blocks are copied directly without sorting so causal/sliding windows fold
+    into per-token ``uint32`` masks identically (``block_tokens`` words per block).
     """
     pid_g = tl.program_id(0).to(tl.int64)
     bh = tl.program_id(1).to(tl.int64)
     n_groups = tl.num_programs(0).to(tl.int64)
-    mask_words: tl.constexpr = 4 if g_q > 16 else 2
+    q_bits: tl.constexpr = 5 if g_q > 16 else 4
+    q_mask: tl.constexpr = (1 << q_bits) - 1
     if sparse_per_head:
         b = bh // num_kv_heads
         h = bh % num_kv_heads
@@ -137,7 +130,7 @@ def trellis_kv_sparse_block_union_kernel(
     out_base = (bh * n_groups + pid_g) * u_cap
     eff_max_valid_blk = (
         tl.maximum(0, tl.minimum(tl.load(num_pages_ptr + b).to(tl.int32), max_pages))
-        * blks4_per_page
+        * blks_per_page
         if has_frozen_page_cap
         else max_valid_blk
     )
@@ -147,13 +140,16 @@ def trellis_kv_sparse_block_union_kernel(
         q_abs = q0 + q_loc
         in_q = (q_loc < g_q) & (q_abs < seq_q)
 
-        nb = tl.load(
-            nb_ptr + b * nb_sb + tl.where(in_q, q_abs, 0).to(tl.int64) * nb_sq,
-            mask=in_q,
-            other=0,
-        ).to(tl.int32)
-        nb = tl.maximum(0, tl.minimum(nb, max_blocks))
-        valid_slot = in_q & (slot < nb)
+        if has_num_blocks:
+            nb = tl.load(
+                nb_ptr + b * nb_sb + tl.where(in_q, q_abs, 0).to(tl.int64) * nb_sq,
+                mask=in_q,
+                other=0,
+            ).to(tl.int32)
+            nb = tl.maximum(0, tl.minimum(nb, max_blocks))
+            valid_slot = in_q & (slot < nb)
+        else:
+            valid_slot = in_q
 
         bt_off = (
             b * bt_sb
@@ -164,22 +160,22 @@ def trellis_kv_sparse_block_union_kernel(
         blk = tl.load(bt_ptr + bt_off, mask=valid_slot, other=-1).to(tl.int32)
         valid = valid_slot & (blk >= 0) & (blk < eff_max_valid_blk)
         if has_win:
-            t0_in = blk * 4
+            t0_in = blk if block_tokens == 1 else (blk * block_tokens)
             if has_win_left:
-                valid = valid & ((t0_in + 3) >= (lo_b + q_loc))
+                valid = valid & ((t0_in + (block_tokens - 1)) >= (lo_b + q_loc))
             if has_win_right:
                 valid = valid & (t0_in <= (hi_b + q_loc))
 
         sentinel: tl.constexpr = 0xFFFFFFFF
-        key = tl.where(valid, ((blk.to(tl.uint32) << 4) | q_loc.to(tl.uint32)), sentinel)
+        key = tl.where(valid, ((blk.to(tl.uint32) << q_bits) | q_loc.to(tl.uint32)), sentinel)
         s_key = tl.sort(key, dim=0)
 
         s_valid = s_key != sentinel
-        s_blk = (s_key >> 4).to(tl.int32)
-        s_qloc = (s_key & 15).to(tl.uint32)
+        s_blk = (s_key >> q_bits).to(tl.int32)
+        s_qloc = (s_key & q_mask).to(tl.uint32)
 
         prev_key = tl.gather(s_key, tl.maximum(idx - 1, 0), axis=0)
-        prev_blk = (prev_key >> 4).to(tl.int32)
+        prev_blk = (prev_key >> q_bits).to(tl.int32)
         # Start a new union entry on first element, block change, or duplicate (same blk & q_loc).
         is_new = s_valid & ((idx == 0) | (s_blk != prev_blk) | (s_key == prev_key))
 
@@ -197,7 +193,10 @@ def trellis_kv_sparse_block_union_kernel(
         safe_gid = tl.where(do_store, grp_id, 0).to(tl.int64)
         out_cnt_val = tl.where(overflow, -1, total_u)
     else:
-        nb = tl.maximum(0, tl.minimum(tl.load(nb_ptr + b * nb_sb).to(tl.int32), max_blocks))
+        if has_num_blocks:
+            nb = tl.maximum(0, tl.minimum(tl.load(nb_ptr + b * nb_sb).to(tl.int32), max_blocks))
+        else:
+            nb = tl.zeros((), dtype=tl.int32) + max_blocks
         in_s = idx < nb
         bt_off = (
             b * bt_sb + (h * bt_sh if sparse_per_head else 0) + tl.where(in_s, idx, 0).to(tl.int64)
@@ -213,38 +212,17 @@ def trellis_kv_sparse_block_union_kernel(
 
     tl.store(out_cnt_ptr + bh * n_groups + pid_g, out_cnt_val)
     tl.store(out_blk_ptr + out_base + safe_gid, s_blk, mask=do_store)
-    m_base = (out_base + safe_gid) * mask_words
-    if mask_words == 2:
-        if has_win:
-            t0 = s_blk * 4
-            m01 = (
-                grp_mask & _tok_win_mask_i32(t0 + 0, lo_b, hi_b, has_win_left, has_win_right, g_q)
-            ) | (
-                (grp_mask & _tok_win_mask_i32(t0 + 1, lo_b, hi_b, has_win_left, has_win_right, g_q))
-                << 16
-            )
-            tl.store(out_mask_ptr + m_base + 0, m01.to(tl.int32), mask=do_store)
-            m23 = (
-                grp_mask & _tok_win_mask_i32(t0 + 2, lo_b, hi_b, has_win_left, has_win_right, g_q)
-            ) | (
-                (grp_mask & _tok_win_mask_i32(t0 + 3, lo_b, hi_b, has_win_left, has_win_right, g_q))
-                << 16
-            )
-            tl.store(out_mask_ptr + m_base + 1, m23.to(tl.int32), mask=do_store)
-        else:
-            m01 = (grp_mask | (grp_mask << 16)).to(tl.int32)
-            tl.store(out_mask_ptr + m_base + 0, m01, mask=do_store)
-            tl.store(out_mask_ptr + m_base + 1, m01, mask=do_store)
-    elif has_win:
-        t0 = s_blk * 4
-        for j in tl.static_range(4):
+    m_base = (out_base + safe_gid) * block_tokens
+    if has_win:
+        t0 = s_blk if block_tokens == 1 else (s_blk * block_tokens)
+        for j in tl.static_range(block_tokens):
             mj = (
                 grp_mask & _tok_win_mask_i32(t0 + j, lo_b, hi_b, has_win_left, has_win_right, g_q)
             ).to(tl.int32)
             tl.store(out_mask_ptr + m_base + j, mj, mask=do_store)
     else:
         gm_i32 = grp_mask.to(tl.int32)
-        for j in tl.static_range(4):
+        for j in tl.static_range(block_tokens):
             tl.store(out_mask_ptr + m_base + j, gm_i32, mask=do_store)
 
 

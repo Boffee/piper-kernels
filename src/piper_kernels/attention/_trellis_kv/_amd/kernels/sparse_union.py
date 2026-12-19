@@ -127,22 +127,22 @@ def trellis_kv_sparse_union_hash_amd_kernel(
     max_pages,
     g_q: gl.constexpr,
     hash_cap: gl.constexpr,
-    mask_words: gl.constexpr,
     sparse_per_head: gl.constexpr,
     num_kv_heads: gl.constexpr,
     has_q_offsets: gl.constexpr,
     has_win_left: gl.constexpr,
     has_win_right: gl.constexpr,
     n_warps: gl.constexpr,
-    blks4_per_page: gl.constexpr = 16,
+    blks_per_page: gl.constexpr = 16,
     has_frozen_page_cap: gl.constexpr = False,
+    block_tokens: gl.constexpr = 1,
+    has_num_blocks: gl.constexpr = True,
 ):
     """Build exact duplicate-preserving per-query block unions in 32 KB LDS on AMD gfx1200/gfx1201.
 
-    Supports ``G_Q <= 16`` (``MASK_WORDS = 2``: 4x packed ``uint16`` token masks) and
-    ``16 < G_Q <= 32`` (``MASK_WORDS = 4``: 4x ``uint32`` per-token masks) for
-    ``max_valid_blk <= 2^27``. Groups exceeding ``u_cap``, ``HASH_CAP`` probes, or 32
-    identical duplicates within a single query emit ``out_cnt = -1`` for zero-sync fallback.
+    Emits per-token ``uint32`` query+window masks (``block_tokens`` words per block) for
+    ``max_valid_blk < 2^27``. Groups exceeding ``u_cap``, ``HASH_CAP`` probes, or 32 identical
+    duplicates within a single query emit ``out_cnt = -1`` for zero-sync fallback.
     """
     threads: gl.constexpr = n_warps * 32
     slots_per_th: gl.constexpr = hash_cap // threads
@@ -163,7 +163,7 @@ def trellis_kv_sparse_union_hash_amd_kernel(
         has_q_offsets, has_win_left, has_win_right,
     )  # fmt: skip
     eff_max_valid_blk = _resolve_union_max_valid_blk(
-        num_pages_ptr, b, max_pages, max_valid_blk, blks4_per_page, has_frozen_page_cap
+        num_pages_ptr, b, max_pages, max_valid_blk, blks_per_page, has_frozen_page_cap
     )
 
     smem_u32: gl.constexpr = hash_cap * 2
@@ -198,6 +198,7 @@ def trellis_kv_sparse_union_hash_amd_kernel(
         valid_u32, key, q_bit = _load_union_item(
             bt_bh_base, nb_b_base, bt_sq, nb_sq, q0, q_loc, slot, seq_q,
             max_blocks, eff_max_valid_blk, lo_b, hi_b, one_v, g_q, has_win_left, has_win_right,
+            block_tokens, has_num_blocks,
         )  # fmt: skip
         th_ovf = _hash_insert_amd(smem_addr, valid_u32, key, q_bit, th_ovf, hash_cap, mask_lds_off)
         slot = slot + s_step
@@ -287,7 +288,7 @@ def trellis_kv_sparse_union_hash_amd_kernel(
     cur_gid = (warp_base + th_off_in_warp).to(gl.int64)
     _store_union_8slots(
         out_blk_ptr, out_mask_ptr, out_base, cur_gid, ks, ms,
-        overflow, u_cap, lo_b, hi_b, g_q, mask_words, has_win_left, has_win_right,
+        overflow, u_cap, lo_b, hi_b, g_q, has_win_left, has_win_right, block_tokens,
     )  # fmt: skip
 
 

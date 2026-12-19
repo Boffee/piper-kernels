@@ -73,21 +73,22 @@ def _m0_load_meta32(
     v_sc_s0,
     h_meta_off,
     tile_tok: gl.constexpr,
-    tile_blks4: gl.constexpr,
+    tile_blks: gl.constexpr,
     page_tok: gl.constexpr,
-    blks4_per_page: gl.constexpr,
-    is_sparse_blk4: gl.constexpr,
+    blks_per_page: gl.constexpr,
+    is_sparse: gl.constexpr,
     has_page_table: gl.constexpr,
     has_sparse_window: gl.constexpr = False,
     has_win_left: gl.constexpr = False,
     has_win_right: gl.constexpr = False,
+    block_tokens: gl.constexpr = 1,
 ):
     """Coalesced 32-lane metadata load: stores KS/VS/VB in SMEM and keeps ``(pid_32, tip_32)``."""
     pid_32, tip_32, val_32 = _resolve_tok8(
         tile_idx, tok_lane, active_items, num_pool_pages, max_pages, pt_row, pt_sp, bt_row,
         sp_blk_lo, sp_rem_lo, sp_blk_hi, sp_rem_hi,
-        tile_tok, tile_blks4, page_tok, blks4_per_page, is_sparse_blk4, has_page_table,
-        has_sparse_window, has_win_left, has_win_right,
+        tile_tok, tile_blks, page_tok, blks_per_page, is_sparse, has_page_table,
+        has_sparse_window, has_win_left, has_win_right, block_tokens,
     )  # fmt: skip
     p64 = pid_32.to(gl.int64)
     meta_off = (h_meta_off + tip_32).to(gl.int64)
@@ -295,8 +296,8 @@ def trellis_kv_decode_m0_nvidia_kernel(  # noqa: C901 - multi-mode Gluon decode 
     v_scale_ptr,  # [num_pool_pages, Hkv, PAGE_TOK] fp32
     page_table_ptr,  # [B, max_pages] int32 (dummy when not HAS_PAGE_TABLE)
     num_pages_ptr,  # [B] int32
-    blk_table_ptr,  # [B, (Hkv,) (Q,) max_blocks] int32 (dummy when not IS_SPARSE_BLK4)
-    num_blocks_ptr,  # [B] or [B, Q] int32 (dummy when not IS_SPARSE_BLK4)
+    blk_table_ptr,  # [B, (Q,) (Hkv,) max_blocks] int32 (dummy when not is_sparse)
+    num_blocks_ptr,  # [B, Q_or_1] int32 (dummy when not is_sparse or not has_num_blocks)
     tail_len_ptr,  # [B] int32 (dummy when not HAS_TAIL_LEN)
     q_offsets_ptr,  # [B] int32 (dummy when not HAS_Q_OFFSETS)
     union_mask_ptr,  # [B, (Hkv,) n_groups, u_cap, 2] int32 (unused in MODE 0)
@@ -330,7 +331,7 @@ def trellis_kv_decode_m0_nvidia_kernel(  # noqa: C901 - multi-mode Gluon decode 
     gqa: gl.constexpr,
     pack_gqa: gl.constexpr,
     has_page_table: gl.constexpr,
-    is_sparse_blk4: gl.constexpr,
+    is_sparse: gl.constexpr,
     sparse_per_head: gl.constexpr,
     sparse_per_query: gl.constexpr,
     has_q_offsets: gl.constexpr,
@@ -343,6 +344,8 @@ def trellis_kv_decode_m0_nvidia_kernel(  # noqa: C901 - multi-mode Gluon decode 
     page_tok: gl.constexpr,
     k_bpw: gl.constexpr,
     v_bpw: gl.constexpr,
+    block_tokens: gl.constexpr = 1,
+    has_num_blocks: gl.constexpr = True,
     has_union_mask: gl.constexpr = False,
     sparse_group_q: gl.constexpr = 1,
     is_fallback_m0: gl.constexpr = False,
@@ -354,15 +357,15 @@ def trellis_kv_decode_m0_nvidia_kernel(  # noqa: C901 - multi-mode Gluon decode 
     """MODE 0 decode kernel: Split-N (D=128) and Split-D (D=256) with 8 KB SMEM footprint."""
     _ = (union_mask_ptr, nb_sh, has_union_mask)
     split_d: gl.constexpr = head_dim == 256
-    has_window: gl.constexpr = (not is_sparse_blk4) and (has_win_left or has_win_right)
-    has_sparse_window: gl.constexpr = is_sparse_blk4 and (has_win_left or has_win_right)
+    has_window: gl.constexpr = (not is_sparse) and (has_win_left or has_win_right)
+    has_sparse_window: gl.constexpr = is_sparse and (has_win_left or has_win_right)
     m_blocks_per_q: gl.constexpr = (gqa + block_m - 1) // block_m
     threads: gl.constexpr = n_warps * 32
     tile_tok: gl.constexpr = 32 if split_d else (n_warps * 32)
-    tile_blks4: gl.constexpr = tile_tok // 4
+    tile_blks: gl.constexpr = tile_tok // block_tokens
     k_wpb: gl.constexpr = (k_bpw * head_dim) // 32
     v_wpb: gl.constexpr = (v_bpw * head_dim) // 32
-    blks4_per_page: gl.constexpr = page_tok // 4
+    blks_per_page: gl.constexpr = page_tok // block_tokens
 
     m_block = gl.program_id(0)
     bh_eff = gl.program_id(1)
@@ -383,7 +386,7 @@ def trellis_kv_decode_m0_nvidia_kernel(  # noqa: C901 - multi-mode Gluon decode 
 
     q_idx = (
         (m_block if (is_fallback_m0 or m_blocks_per_q == 1) else (m_block // m_blocks_per_q))
-        if (is_sparse_blk4 and sparse_per_query)
+        if (is_sparse and sparse_per_query)
         else 0
     )
 
@@ -407,31 +410,32 @@ def trellis_kv_decode_m0_nvidia_kernel(  # noqa: C901 - multi-mode Gluon decode 
     q_row1 = q_row0 + 8
 
     eff_max_pages = _resolve_eff_max_pages(
-        num_pages_ptr, b, max_pages, is_sparse_blk4, has_frozen_page_cap
+        num_pages_ptr, b, max_pages, is_sparse, has_frozen_page_cap
     )
     active_items, t_start, t_end, k_lo0, k_lo1, k_hi0, k_hi1 = _compute_tile_window_bounds(
         b, q_idx, m_block, split_id, q_row0, q_row1, zero_i32,
         num_pages_ptr, num_blocks_ptr, tail_len_ptr, nb_sb, nb_sq,
         seq_q, eff_max_pages, max_blocks, tail_cap, window_left, window_right, split_k,
-        gqa, pack_gqa, is_sparse_blk4, sparse_per_query,
+        gqa, pack_gqa, is_sparse, sparse_per_query,
         has_window, has_win_left, has_win_right, has_tail_len,
-        block_m, tile_tok, tile_blks4, page_tok,
+        block_m, tile_tok, tile_blks, page_tok, has_num_blocks,
     )  # fmt: skip
     bh_row0 = bh_eff.to(gl.int64) * m_pad + q_row0.to(gl.int64)
-    # In windowed MODE 0 at >= 5 bpw, stream L1-hot q_scale (and recompute CTA-uniform sparse
-    # window bounds inside the meta step) to keep peak live registers <= 168 on SM120.
+    # In windowed MODE 0 at >= 5 bpw, stream L1-hot q_scale; also recompute CTA-uniform sparse
+    # window bounds inside the meta step for >=5 bpw or Split-D to stay <= 168 regs on SM120.
     stream_q_scale: gl.constexpr = (has_window or has_sparse_window) and (
         (k_bpw >= 5) or (v_bpw >= 5)
     )
-    stream_sparse_win: gl.constexpr = has_sparse_window and stream_q_scale
+    stream_sparse_win: gl.constexpr = has_sparse_window and (stream_q_scale or split_d)
     sp_blk_lo, sp_rem_lo, sp_blk_hi, sp_rem_hi = _compute_sparse_window_bounds(
         b, q_idx, q_offsets_ptr, q_offset_scalar, window_left, window_right,
         has_sparse_window and (not stream_sparse_win), has_q_offsets, has_win_left, has_win_right,
+        block_tokens,
     )  # fmt: skip
     gdc_wait(pdl_wait)
     gdc_launch_dependents(pdl_launch_dependents)
     if t_start >= t_end:
-        compact_per_q_e: gl.constexpr = (not is_fallback_m0) and is_sparse_blk4 and sparse_per_query
+        compact_per_q_e: gl.constexpr = (not is_fallback_m0) and is_sparse and sparse_per_query
         compact_multi_blk_e: gl.constexpr = compact_per_q_e and (m_blocks_per_q > 1)
         out_m_step_e: gl.constexpr = gqa if compact_per_q_e else block_m
         m_out_stride_e = m_pad if is_fallback_m0 else ((gqa * seq_q) if pack_gqa else seq_q)
@@ -490,8 +494,8 @@ def trellis_kv_decode_m0_nvidia_kernel(  # noqa: C901 - multi-mode Gluon decode 
     bt_row = (
         blk_table_ptr
         + b.to(gl.int64) * bt_s0
-        + (h_kv.to(gl.int64) * bt_s1 if (is_sparse_blk4 and sparse_per_head) else 0)
-        + (q_idx.to(gl.int64) * bt_sq if (is_sparse_blk4 and sparse_per_query) else 0)
+        + (h_kv.to(gl.int64) * bt_s1 if (is_sparse and sparse_per_head) else 0)
+        + (q_idx.to(gl.int64) * bt_sq if (is_sparse and sparse_per_query) else 0)
     )
 
     pipe_k: gl.constexpr = k_bpw <= 4
@@ -518,13 +522,17 @@ def trellis_kv_decode_m0_nvidia_kernel(  # noqa: C901 - multi-mode Gluon decode 
             m_blk_s = ctaid_i32(0)
             b_s = ctaid_i32(1) // num_eff_heads
             q_idx_s = (
-                (m_blk_s if m_blocks_per_q == 1 else (m_blk_s // m_blocks_per_q))
+                (
+                    m_blk_s
+                    if (is_fallback_m0 or m_blocks_per_q == 1)
+                    else (m_blk_s // m_blocks_per_q)
+                )
                 if sparse_per_query
                 else 0
             )
             cur_sp_blo, cur_sp_rlo, cur_sp_bhi, cur_sp_rhi = _compute_sparse_window_bounds(
                 b_s, q_idx_s, q_offsets_ptr, q_offset_scalar, window_left, window_right,
-                True, has_q_offsets, has_win_left, has_win_right,
+                True, has_q_offsets, has_win_left, has_win_right, block_tokens,
             )  # fmt: skip
         else:
             cur_sp_blo, cur_sp_rlo, cur_sp_bhi, cur_sp_rhi = (
@@ -537,8 +545,8 @@ def trellis_kv_decode_m0_nvidia_kernel(  # noqa: C901 - multi-mode Gluon decode 
             warp_v_smem + meta_off, tile_idx, w_tok_base + lane, lane, active_items, num_pool_pages,
             eff_max_pages, pt_row, pt_sp, bt_row, cur_sp_blo, cur_sp_rlo, cur_sp_bhi, cur_sp_rhi,
             k_scale_ptr, v_scale_ptr, k_sc_s0, v_sc_s0, h_meta_cur,
-            tile_tok, tile_blks4, page_tok, blks4_per_page, is_sparse_blk4, has_page_table,
-            has_sparse_window, has_win_left, has_win_right,
+            tile_tok, tile_blks, page_tok, blks_per_page, is_sparse, has_page_table,
+            has_sparse_window, has_win_left, has_win_right, block_tokens,
         )  # fmt: skip
         ks_rd = warp_v_smem + meta_off + tid4 * 8
         t_abs0 = tile_idx * tile_tok + w_tok_base + tid4 * 2 if has_window else zero_i32
@@ -702,7 +710,7 @@ def trellis_kv_decode_m0_nvidia_kernel(  # noqa: C901 - multi-mode Gluon decode 
         )  # fmt: skip
         warp_sync()
 
-    compact_per_q: gl.constexpr = (not is_fallback_m0) and is_sparse_blk4 and sparse_per_query
+    compact_per_q: gl.constexpr = (not is_fallback_m0) and is_sparse and sparse_per_query
     compact_multi_blk: gl.constexpr = compact_per_q and (m_blocks_per_q > 1)
     out_m_step: gl.constexpr = gqa if compact_per_q else block_m
     m_out_stride = m_pad if is_fallback_m0 else ((gqa * seq_q) if pack_gqa else seq_q)

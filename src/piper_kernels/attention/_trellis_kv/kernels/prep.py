@@ -57,11 +57,12 @@ def trellis_kv_prep_query_int8_kernel(
     has_tail_mask: tl.constexpr = False,
     sparse_per_head: tl.constexpr = False,
     sparse_per_query: tl.constexpr = False,
-    blks4_per_page: tl.constexpr = 16,
+    blks_per_page: tl.constexpr = 16,
     has_num_pages: tl.constexpr = False,
+    has_num_blocks: tl.constexpr = True,
     accelerator_backend: tl.constexpr = "cuda",
 ):
-    """Apply signed-RHT INT8 query prep and/or sparse live-tail 4-token block bitmask packing."""
+    """Apply signed-RHT INT8 query prep and/or sparse live-tail block bitmask packing."""
     gdc_launch_dependents(pdl_launch_dependents, pdl_max_grid_x)
     row_global = tl.program_id(0).to(tl.int64)
 
@@ -137,11 +138,14 @@ def trellis_kv_prep_query_int8_kernel(
             active_pages = tl.maximum(
                 0, tl.minimum(tl.load(num_pages_ptr + b).to(tl.int32), max_pages)
             )
-            word_blk_start = active_pages.to(tl.int64) * blks4_per_page + w_idx * 32
-            nb_off = b * nb_sb + (q_idx * nb_sq if sparse_per_query else 0)
-            active_blks = tl.maximum(
-                0, tl.minimum(tl.load(nb_ptr + nb_off).to(tl.int32), max_blocks)
-            )
+            word_blk_start = active_pages.to(tl.int64) * blks_per_page + w_idx * 32
+            if has_num_blocks:
+                nb_off = b * nb_sb + (q_idx * nb_sq if sparse_per_query else 0)
+                active_blks = tl.maximum(
+                    0, tl.minimum(tl.load(nb_ptr + nb_off).to(tl.int32), max_blocks)
+                )
+            else:
+                active_blks = tl.zeros((), dtype=tl.int32) + max_blocks
 
             scan_blk: tl.constexpr = 256
             scan_lim = tl.where(word_blk_start <= 0x7FFFFFFF, active_blks, 0)
