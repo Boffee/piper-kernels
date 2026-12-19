@@ -39,16 +39,13 @@ class CausalConv1dPlan:
 
 @dataclass(frozen=True, slots=True)
 class GdnRecurrentInputs:
-    """Launch-shape and invariant summary for recurrent GDN schedule planning."""
+    """Launch-shape summary for recurrent GDN schedule planning."""
 
     block_k: int
-    d_v: int = 0
+    d_v: int
     has_rms_norm: bool = False
     seq_len: int = 1
-    total_heads: int = 0
-    commit: bool = True
-    state_contiguous: bool = False
-    has_pending: bool = False
+    n_h: int = 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,6 +65,7 @@ class GdnChunkInputs:
     dtype: GdnDtypeKey
     block_k: int
     d_v: int
+    n_h: int = 1
 
 
 @dataclass(frozen=True, slots=True)

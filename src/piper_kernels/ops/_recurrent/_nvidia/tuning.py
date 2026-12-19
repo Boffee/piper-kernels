@@ -10,50 +10,23 @@ from piper_kernels._triton.targets import SUPPORTED_NVIDIA_ARCHITECTURES, Accele
 from piper_kernels._tuning_io import load_arch_tunings
 
 from .._tuning import (
-    GDN_BLOCK_V_VALUES,
-    GDN_WARP_COUNTS,
     Conv1dConfig,
     Conv1dRule,
     Conv1dTuning,
     GdnChunkConfig,
     GdnChunkRule,
     GdnChunkTuning,
+    GdnRecurrentConfig,
+    GdnRecurrentRule,
+    GdnRecurrentTuning,
     match_conv1d_config,
     match_gdn_chunk_config,
+    match_gdn_recurrent_config,
     next_pow2,
     validate_conv1d_tuning,
     validate_gdn_chunk_tuning,
+    validate_gdn_recurrent_tuning,
 )
-
-_RECURRENT_BLOCK_K_VALUES: tuple[int, ...] = (16, 32, 64, 128, 256)
-
-
-@dataclass(frozen=True, slots=True)
-class NvidiaGdnRecurrentConfig:
-    """NVIDIA leaf knobs for one ``(block_k, seq_len)`` bucket of ``gdn_recurrent_kernel``."""
-
-    block_v: int
-    num_warps: int
-    wide_v_verify_or_many_heads: bool = False
-    prefer_full_rms_norm: bool = False
-    fuse_norm_split_v: bool = False
-
-
-@dataclass(frozen=True, slots=True)
-class NvidiaGdnRecurrentRule:
-    """First-match ``(block_k, seq_len)`` rule selecting an ``NvidiaGdnRecurrentConfig``."""
-
-    cfg: NvidiaGdnRecurrentConfig
-    max_block_k: int | None = None
-    max_seq_len: int | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class NvidiaGdnRecurrentTuning:
-    """Per-GPU NVIDIA recurrent GDN decode tuning table."""
-
-    rms_norm_max_d_v: int
-    rules: tuple[NvidiaGdnRecurrentRule, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,76 +34,8 @@ class NvidiaArchTuning:
     """Complete per-GPU NVIDIA tuning table for recurrent operators."""
 
     conv1d: Conv1dTuning
-    gdn_recurrent: NvidiaGdnRecurrentTuning
+    gdn_recurrent: GdnRecurrentTuning
     gdn_chunk: GdnChunkTuning
-
-
-def _validate_recurrent_config(cfg: NvidiaGdnRecurrentConfig, *, label: str) -> None:
-    if type(cfg.block_v) is not int or cfg.block_v not in GDN_BLOCK_V_VALUES:
-        raise ValueError(f"{label}: block_v must be in {GDN_BLOCK_V_VALUES}, got {cfg.block_v!r}")
-    if type(cfg.num_warps) is not int or cfg.num_warps not in GDN_WARP_COUNTS:
-        raise ValueError(f"{label}: num_warps must be in {GDN_WARP_COUNTS}, got {cfg.num_warps!r}")
-    if not isinstance(cfg.wide_v_verify_or_many_heads, bool):
-        raise ValueError(
-            f"{label}: wide_v_verify_or_many_heads must be a bool, "
-            f"got {cfg.wide_v_verify_or_many_heads!r}"
-        )
-    if not isinstance(cfg.prefer_full_rms_norm, bool):
-        raise ValueError(
-            f"{label}: prefer_full_rms_norm must be a bool, got {cfg.prefer_full_rms_norm!r}"
-        )
-    if not isinstance(cfg.fuse_norm_split_v, bool):
-        raise ValueError(
-            f"{label}: fuse_norm_split_v must be a bool, got {cfg.fuse_norm_split_v!r}"
-        )
-    if cfg.wide_v_verify_or_many_heads and cfg.block_v >= 32:
-        raise ValueError(
-            f"{label}: wide_v_verify_or_many_heads=True requires base block_v < 32, "
-            f"got block_v={cfg.block_v}"
-        )
-
-
-def _validate_recurrent_tuning(tuning: NvidiaGdnRecurrentTuning, *, label: str) -> None:
-    if type(tuning.rms_norm_max_d_v) is not int or tuning.rms_norm_max_d_v not in (0, 32, 64, 128):
-        raise ValueError(
-            f"{label}: rms_norm_max_d_v must be in (0, 32, 64, 128), "
-            f"got {tuning.rms_norm_max_d_v!r}"
-        )
-    if not tuning.rules:
-        raise ValueError(f"{label}: rules must be non-empty")
-    for rule in tuning.rules:
-        if rule.max_block_k is not None and (
-            type(rule.max_block_k) is not int or rule.max_block_k not in _RECURRENT_BLOCK_K_VALUES
-        ):
-            raise ValueError(
-                f"{label}: max_block_k must be in {_RECURRENT_BLOCK_K_VALUES} or None, "
-                f"got {rule.max_block_k!r}"
-            )
-        if rule.max_seq_len is not None and (
-            type(rule.max_seq_len) is not int or rule.max_seq_len < 1
-        ):
-            raise ValueError(
-                f"{label}: max_seq_len must be a positive int or None, got {rule.max_seq_len!r}"
-            )
-        _validate_recurrent_config(rule.cfg, label=label)
-    last = tuning.rules[-1]
-    if last.max_block_k is not None or last.max_seq_len is not None:
-        raise ValueError(f"{label}: rules must end with an unconditional catch-all rule")
-
-
-def match_gdn_recurrent_config(
-    rules: tuple[NvidiaGdnRecurrentRule, ...],
-    *,
-    block_k: int,
-    seq_len: int = 1,
-) -> NvidiaGdnRecurrentConfig:
-    """Match the first ``NvidiaGdnRecurrentRule`` covering ``(block_k, seq_len)``."""
-    for rule in rules:
-        if (rule.max_block_k is None or block_k <= rule.max_block_k) and (
-            rule.max_seq_len is None or seq_len <= rule.max_seq_len
-        ):
-            return rule.cfg
-    return rules[-1].cfg
 
 
 def validate_tuning(tuning: NvidiaArchTuning, *, arch: str | None = None) -> None:
@@ -139,7 +44,7 @@ def validate_tuning(tuning: NvidiaArchTuning, *, arch: str | None = None) -> Non
         raise ValueError(f"Unsupported NVIDIA architecture {arch!r}")
     label = arch or "nvidia"
     validate_conv1d_tuning(tuning.conv1d, label=f"{label}.conv1d")
-    _validate_recurrent_tuning(tuning.gdn_recurrent, label=f"{label}.gdn_recurrent")
+    validate_gdn_recurrent_tuning(tuning.gdn_recurrent, label=f"{label}.gdn_recurrent")
     validate_gdn_chunk_tuning(tuning.gdn_chunk, label=f"{label}.gdn_chunk")
 
 
@@ -163,10 +68,10 @@ __all__ = [
     "GdnChunkConfig",
     "GdnChunkRule",
     "GdnChunkTuning",
+    "GdnRecurrentConfig",
+    "GdnRecurrentRule",
+    "GdnRecurrentTuning",
     "NvidiaArchTuning",
-    "NvidiaGdnRecurrentConfig",
-    "NvidiaGdnRecurrentRule",
-    "NvidiaGdnRecurrentTuning",
     "match_conv1d_config",
     "match_gdn_chunk_config",
     "match_gdn_recurrent_config",

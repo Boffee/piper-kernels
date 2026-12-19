@@ -4042,6 +4042,7 @@ def test_gated_delta_net_norm_before_gate_false_split_v_opcheck_compile_graph(
     device: str,
 ) -> None:
     """Verify split-V epilogue, opcheck, dynamic compile, and CUDAGraph for gate-first norm."""
+    torch.manual_seed(4950)
     batch, h_k, h_v, d_k, d_v = 2, 2, 4, 64, 128
     q, k, v, g, beta = _make_inputs(
         batch, 4, h_k, h_v, d_k, d_v, device=device, dtype=torch.bfloat16, seed=4950
@@ -4710,6 +4711,7 @@ def _assert_softplus_decay_lower_bound_parity(
 @pytest.mark.parametrize("seq_len", [1, 4, 22, 65])
 def test_gated_delta_net_decay_lower_bound_parity(device: str, n_h: int, seq_len: int) -> None:
     """Verify decay_lower_bound clamps log-decay on fused, precomputed, and standalone gates."""
+    torch.manual_seed(5400 + n_h + seq_len)
     batch, h_k, h_v, d_k, d_v = 2, 2, 4, 128, 64
     q, k, v, _, beta = _make_gdp_inputs(
         batch,

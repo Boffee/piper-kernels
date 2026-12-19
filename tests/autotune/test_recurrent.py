@@ -82,52 +82,40 @@ def test_recurrent_autotune_stages_distinguish_all_candidates(
 
         def _capture_gdn(
             query: torch.Tensor,
-            _key: torch.Tensor,
+            key: torch.Tensor,
             value: torch.Tensor,
             _g: torch.Tensor | None,
             _beta: torch.Tensor,
             *,
             norm: object | None = None,
-            state: torch.Tensor | None = None,
             pending_len: torch.Tensor | None = None,
-            commit: bool = True,
             backend: Any,
             _t: AcceleratorTarget = target,
             _out: list[Any] = captured,
             **_kwargs: Any,
         ) -> torch.Tensor:
             batch, seq_len, _h_k, d_k = (int(dim) for dim in query.shape)
+            n_h = int(key.shape[3]) if key.ndim == 5 else 1
             h_v = int(value.shape[2])
-            d_v = int(value.shape[3])
+            d_v = int(value.shape[-1])
             block_k = max(16, _next_pow2(d_k))
             if seq_len >= GDN_CHUNK_MIN_SEQ_LEN and d_k <= GDN_CHUNK_MAX_DK and pending_len is None:
                 chunk_plan = backend.plan_gdn_chunk(
                     _t,
-                    GdnChunkInputs(dtype=_dtype_key(query.dtype), block_k=block_k, d_v=d_v),
+                    GdnChunkInputs(
+                        dtype=_dtype_key(query.dtype), block_k=block_k, d_v=d_v, n_h=n_h
+                    ),
                 )
                 _out.append(("chunk", chunk_plan))
             else:
-                has_rms_norm = norm is not None
-                has_state = state is not None and state.shape[0] > 0
-                state_contiguous = (not has_state) or (
-                    state is not None
-                    and state.stride(-1) == 1
-                    and state.stride(-2) % 16 == 0
-                    and state.stride(1) % 16 == 0
-                    and state.stride(0) % 16 == 0
-                    and state.data_ptr() % 16 == 0
-                    and d_v % 16 == 0
-                )
                 rec_plan = backend.plan_gdn_recurrent(
                     _t,
                     GdnRecurrentInputs(
                         block_k=block_k,
                         d_v=d_v,
-                        has_rms_norm=has_rms_norm,
+                        has_rms_norm=norm is not None,
                         seq_len=seq_len,
-                        total_heads=batch * h_v,
-                        commit=commit,
-                        state_contiguous=state_contiguous,
+                        n_h=n_h,
                     ),
                 )
                 _out.append(("recurrent", rec_plan))

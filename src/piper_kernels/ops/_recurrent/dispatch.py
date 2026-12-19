@@ -352,15 +352,6 @@ def _launch_gdn_recurrent(  # noqa: PLR0913, PLR0915 - maps validated operands t
 
     want_norm = out_norm is not None and seq_len > 0
     block_k = max(16, next_pow2(d_k))
-    state_contiguous = (not has_state) or (
-        state is not None
-        and state.stride(-1) == 1
-        and state.stride(-2) % 16 == 0
-        and state.stride(1) % 16 == 0
-        and state.stride(0) % 16 == 0
-        and state.data_ptr() % 16 == 0
-        and d_v % 16 == 0
-    )
     rec_plan = backend.plan_gdn_recurrent(
         target,
         GdnRecurrentInputs(
@@ -368,10 +359,7 @@ def _launch_gdn_recurrent(  # noqa: PLR0913, PLR0915 - maps validated operands t
             d_v=d_v,
             has_rms_norm=want_norm,
             seq_len=seq_len,
-            total_heads=batch * h_v,
-            commit=commit,
-            state_contiguous=state_contiguous,
-            has_pending=has_pending,
+            n_h=n_h,
         ),
     )
     block_v = rec_plan.block_v
@@ -652,7 +640,7 @@ def _launch_gdn_chunked(  # noqa: PLR0913 - orchestrates 5 chunked prefill kerne
     scan_slice_k = 64 if scan_has_k2 else block_k
     plan = backend.plan_gdn_chunk(
         target,
-        GdnChunkInputs(dtype=_dtype_key(dtype), block_k=block_k, d_v=d_v),
+        GdnChunkInputs(dtype=_dtype_key(dtype), block_k=block_k, d_v=d_v, n_h=n_h),
     )
     fuse_norm = out_norm is not None and plan.out_block_v >= d_v
     # Preserve FP32 activations until post-pass RMSNorm runs when out_block_v < d_v.
