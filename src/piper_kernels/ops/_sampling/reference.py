@@ -114,6 +114,20 @@ def _unpack_bitmask_row(bitmask_row: torch.Tensor, vocab_size: int) -> torch.Ten
     return ((words >> (offs & 31)) & 1) != 0
 
 
+def _apply_logit_transforms(
+    logits: torch.Tensor,
+    *,
+    logit_scale: float | None,
+    logit_softcap: float | None,
+) -> torch.Tensor:
+    z = logits.to(torch.float32)
+    if logit_scale is not None:
+        z = z * logit_scale
+    if logit_softcap is not None:
+        z = logit_softcap * torch.tanh(z / logit_softcap)
+    return z
+
+
 def _apply_row_mask_and_penalties(
     row_logits: torch.Tensor,
     *,
@@ -124,11 +138,15 @@ def _apply_row_mask_and_penalties(
     presence_penalty: float,
     frequency_penalty: float,
     repetition_penalty: float,
+    logit_scale: float | None = None,
+    logit_softcap: float | None = None,
 ) -> torch.Tensor:
-    """Apply optional grammar bitmask and read-only penalties to one FP32 vocab row."""
+    """Apply optional logit scale/softcap, grammar bitmask, and read-only penalties in FP32."""
     vocab_size = row_logits.shape[0]
     device = row_logits.device
-    z = row_logits.to(torch.float32).clone()
+    z = _apply_logit_transforms(
+        row_logits, logit_scale=logit_scale, logit_softcap=logit_softcap
+    ).clone()
     if bitmask_row is not None:
         z = torch.where(
             _unpack_bitmask_row(bitmask_row, vocab_size), z, torch.full_like(z, -math.inf)
@@ -271,6 +289,8 @@ def top_k_top_p_sample_reference(  # noqa: PLR0913
     seed: int | torch.Tensor = 0,
     pos: int | torch.Tensor = 0,
     return_probs: bool = False,
+    logit_scale: float | None = None,
+    logit_softcap: float | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Exact FP32 reference implementation for ``top_k_top_p_sample``."""
     controls = validate_top_k_top_p_sample(
@@ -289,6 +309,8 @@ def top_k_top_p_sample_reference(  # noqa: PLR0913
         seed=seed,
         pos=pos,
         return_probs=return_probs,
+        logit_scale=logit_scale,
+        logit_softcap=logit_softcap,
     )
     leading = tuple(logits.shape[:-1])
     vocab_size = logits.shape[-1]
@@ -320,6 +342,8 @@ def top_k_top_p_sample_reference(  # noqa: PLR0913
             presence_penalty=float(c["presence_penalty"][b].item()),
             frequency_penalty=float(c["frequency_penalty"][b].item()),
             repetition_penalty=float(c["repetition_penalty"][b].item()),
+            logit_scale=controls.logit_scale,
+            logit_softcap=controls.logit_softcap,
         )
         temp_b = float(c["temperature"][b].item())
         probs, argmax_id, raw_prob = _filter_row_distribution(
@@ -338,9 +362,17 @@ def top_k_top_p_sample_reference(  # noqa: PLR0913
     return (out_ids, out_probs.reshape(leading)) if return_probs else out_ids
 
 
-def vocab_topk_reference(logits: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor]:
+def vocab_topk_reference(
+    logits: torch.Tensor,
+    k: int,
+    *,
+    logit_scale: float | None = None,
+    logit_softcap: float | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Exact FP32 reference for ``vocab_topk`` (descending with lowest-ID tie-breaking)."""
-    k = validate_vocab_topk(logits, k)
+    k, validated_scale, validated_softcap = validate_vocab_topk(
+        logits, k, logit_scale=logit_scale, logit_softcap=logit_softcap
+    )
     leading = tuple(logits.shape[:-1])
     vocab_size = logits.shape[-1]
     num_rows = math.prod(leading) if leading else 1
@@ -349,7 +381,11 @@ def vocab_topk_reference(logits: torch.Tensor, k: int) -> tuple[torch.Tensor, to
             torch.empty((*leading, k), device=logits.device, dtype=logits.dtype),
             torch.empty((*leading, k), device=logits.device, dtype=torch.int64),
         )
-    flat = logits.reshape(num_rows, vocab_size).to(torch.float32)
+    flat = _apply_logit_transforms(
+        logits.reshape(num_rows, vocab_size),
+        logit_scale=validated_scale,
+        logit_softcap=validated_softcap,
+    )
     sorted_vals, sorted_ids = torch.sort(flat, dim=-1, descending=True, stable=True)
     return (
         sorted_vals[:, :k].to(logits.dtype).reshape(*leading, k),
@@ -479,6 +515,8 @@ def _verify_single_sequence(  # noqa: PLR0913
     c: dict[str, torch.Tensor],
     output_row: torch.Tensor,
     block_verification: bool = False,
+    logit_scale: float | None = None,
+    logit_softcap: float | None = None,
 ) -> tuple[int, int]:
     vocab_size = target_logits.shape[-1]
     device = target_logits.device
@@ -507,6 +545,8 @@ def _verify_single_sequence(  # noqa: PLR0913
             presence_penalty=float(c["presence_penalty"][b].item()),
             frequency_penalty=float(c["frequency_penalty"][b].item()),
             repetition_penalty=float(c["repetition_penalty"][b].item()),
+            logit_scale=logit_scale,
+            logit_softcap=logit_softcap,
         )
         probs, argmax_id, _ = _filter_row_distribution(
             penalized,
@@ -593,6 +633,8 @@ def speculative_verify_reference(  # noqa: PLR0913
     seed: int | torch.Tensor = 0,
     pos: int | torch.Tensor = 0,
     block_verification: bool = False,
+    logit_scale: float | None = None,
+    logit_softcap: float | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Exact FP32 reference implementation for ``speculative_verify``."""
     controls = validate_speculative_verify(
@@ -615,6 +657,8 @@ def speculative_verify_reference(  # noqa: PLR0913
         seed=seed,
         pos=pos,
         block_verification=block_verification,
+        logit_scale=logit_scale,
+        logit_softcap=logit_softcap,
     )
     batch_size, num_draft = draft_tokens.shape
     device = target_logits.device
@@ -643,6 +687,8 @@ def speculative_verify_reference(  # noqa: PLR0913
             c=c,
             output_row=output_tokens[b],
             block_verification=block_verification,
+            logit_scale=controls.logit_scale,
+            logit_softcap=controls.logit_softcap,
         )
         num_accepted[b], next_token[b] = accepted, emitted
     return output_tokens, num_accepted, next_token

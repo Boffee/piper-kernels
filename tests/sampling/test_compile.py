@@ -28,6 +28,7 @@ from piper_kernels.ops._sampling.contracts import (
     SamplingInputs,
 )
 from piper_kernels.ops._sampling.kernels import (
+    sampling_sample_fallback_kernel,
     sampling_topk_compact_kernel,
     sampling_topk_fallback_kernel,
     sampling_topk_reduce_kernel,
@@ -37,6 +38,8 @@ from piper_kernels.ops._sampling.kernels import (
     sampling_verify_block_residual_fallback_kernel,
     sampling_verify_fallback_sample_kernel,
     sampling_verify_fallback_thresholds_kernel,
+    sampling_vocab_compact_kernel,
+    sampling_vocab_stats_kernel,
 )
 
 # Canonical Triton parameter types shared across sampling/topk/verify kernels.
@@ -54,6 +57,7 @@ _PARAM_TYPES: dict[str, str] = {
     "seed_ptr": "*i64",
     "pos_ptr": "*i64",
     "chunk_max_ptr": "*fp32",
+    "chunk_sum_ptr": "*fp32",
     "chunk_anchor_ptr": "*fp32",
     "tau_ptr": "*fp32",
     "draft_probs_ptr": "*fp32",
@@ -70,6 +74,7 @@ _PARAM_TYPES: dict[str, str] = {
     "fb_f32_ptr": "*fp32",
     "fb_res_mass_ptr": "*fp32",
     "res_scale_ptr": "*fp32",
+    "out_probs_ptr": "*fp32",
     "chunk_hist_ptr": "*i32",
     "cnt_ptr": "*i32",
     "resolved_ptr": "*i32",
@@ -97,6 +102,8 @@ _PARAM_TYPES: dict[str, str] = {
     "pres_default": "fp32",
     "freq_default": "fp32",
     "rep_default": "fp32",
+    "logit_scale": "fp32",
+    "logit_softcap": "fp32",
 }
 
 _COMMON_OPTIONAL_STEP_PTRS = (
@@ -150,24 +157,62 @@ def _sampling_kernel_cases(
     compact_opts: dict[str, object] = {"num_warps": plan.compact_warps}
     reduce_opts: dict[str, object] = {"num_warps": plan.reduce_warps}
     fallback_opts: dict[str, object] = {"num_warps": plan.fallback_warps}
+    no_xform = ("logit_scale", "logit_softcap")
+    step_consts: dict[str, object] = {
+        "has_valid_len": False,
+        "is_ragged": False,
+        "has_bitmask": False,
+        "penalty_state_mode": 0,
+        "has_state_indices": False,
+        "block_v": plan.fallback_block_v,
+    }
+    vocab_none_ptrs = (
+        "draft_tokens_ptr",
+        "logit_offsets_ptr",
+        "bitmask_ptr",
+        "state_ptr",
+        "state_indices_ptr",
+        "temp_ptr",
+        "pres_ptr",
+        "freq_ptr",
+        "rep_ptr",
+    )
 
-    cases: list[tuple[str, ASTSource, dict[str, object]]] = [
-        (
+    cases: list[tuple[str, ASTSource, dict[str, object]]] = []
+
+    def _add_xform(
+        label: str,
+        fn: Any,
+        consts: dict[str, object],
+        opts: dict[str, object],
+        *,
+        none_ptrs: tuple[str, ...] = (),
+        both: bool = True,
+    ) -> None:
+        variants = (("", no_xform), ("_scale_softcap", ())) if both else (("_scale_softcap", ()),)
+        for suffix, xform_none in variants:
+            cases.append(
+                (
+                    f"{label}{suffix}",
+                    _build_source(fn, consts, none_ptrs=(*none_ptrs, *xform_none)),
+                    opts,
+                )
+            )
+
+    for need_hist in (False, True):
+        _add_xform(
             f"topk_stats_hist={need_hist}",
-            _build_source(
-                sampling_topk_stats_kernel,
-                {
-                    "need_hist": need_hist,
-                    "block_v": plan.block_v,
-                    "hist_bins": HIST_BINS,
-                    "bin_scale": HIST_BIN_SCALE,
-                },
-                none_ptrs=("chunk_anchor_ptr", "chunk_hist_ptr") if not need_hist else (),
-            ),
+            sampling_topk_stats_kernel,
+            {
+                "need_hist": need_hist,
+                "block_v": plan.block_v,
+                "hist_bins": HIST_BINS,
+                "bin_scale": HIST_BIN_SCALE,
+            },
             stats_opts,
+            none_ptrs=("chunk_anchor_ptr", "chunk_hist_ptr") if not need_hist else (),
+            both=True,
         )
-        for need_hist in (False, True)
-    ]
 
     for is_k1 in (True, False):
         cases.append(
@@ -199,64 +244,92 @@ def _sampling_kernel_cases(
             )
         )
 
-    step_consts = {
-        "has_valid_len": False,
-        "is_ragged": False,
-        "has_bitmask": False,
-        "penalty_state_mode": 0,
-        "has_state_indices": False,
-        "block_v": plan.fallback_block_v,
-    }
-    cases.extend(
-        [
-            (
-                "topk_compact",
-                _build_source(
-                    sampling_topk_compact_kernel,
-                    {"block_v": plan.block_v, "compact_cap": COMPACT_CAP},
-                ),
-                compact_opts,
+    _add_xform(
+        "topk_compact",
+        sampling_topk_compact_kernel,
+        {"block_v": plan.block_v, "compact_cap": COMPACT_CAP},
+        compact_opts,
+    )
+    cases.append(
+        (
+            "topk_top64",
+            _build_source(
+                sampling_topk_top64_kernel, {"fast_k": FAST_TOP_K, "compact_cap": COMPACT_CAP}
             ),
-            (
-                "topk_top64",
-                _build_source(
-                    sampling_topk_top64_kernel,
-                    {"fast_k": FAST_TOP_K, "compact_cap": COMPACT_CAP},
-                ),
-                reduce_opts,
-            ),
-            (
-                "topk_fallback",
-                _build_source(
-                    sampling_topk_fallback_kernel,
-                    {
-                        "fast_k": FAST_TOP_K,
-                        "compact_cap": COMPACT_CAP,
-                        "block_v": plan.fallback_block_v,
-                        "radix_bins": RADIX_BINS,
-                    },
-                ),
-                fallback_opts,
-            ),
-            (
-                "verify_fallback_thresholds",
-                _build_source(
-                    sampling_verify_fallback_thresholds_kernel,
-                    {**step_consts, "radix_bins": RADIX_BINS},
-                    none_ptrs=(*_COMMON_OPTIONAL_STEP_PTRS, "topk_ptr"),
-                ),
-                fallback_opts,
-            ),
-            (
-                "verify_block_residual_fallback",
-                _build_source(
-                    sampling_verify_block_residual_fallback_kernel,
-                    step_consts,
-                    none_ptrs=_COMMON_OPTIONAL_STEP_PTRS,
-                ),
-                fallback_opts,
-            ),
-        ]
+            reduce_opts,
+        )
+    )
+    _add_xform(
+        "topk_fallback",
+        sampling_topk_fallback_kernel,
+        {
+            "fast_k": FAST_TOP_K,
+            "compact_cap": COMPACT_CAP,
+            "block_v": plan.fallback_block_v,
+            "radix_bins": RADIX_BINS,
+        },
+        fallback_opts,
+    )
+    _add_xform(
+        "vocab_stats",
+        sampling_vocab_stats_kernel,
+        {
+            **step_consts,
+            "is_verify": False,
+            "need_sum_exp": True,
+            "need_hist": True,
+            "block_v": plan.block_v,
+            "hist_bins": HIST_BINS,
+            "bin_scale": HIST_BIN_SCALE,
+        },
+        stats_opts,
+        none_ptrs=("valid_len_ptr", *vocab_none_ptrs),
+        both=False,
+    )
+    _add_xform(
+        "vocab_compact",
+        sampling_vocab_compact_kernel,
+        {
+            "is_verify": False,
+            "is_ragged": False,
+            "has_bitmask": False,
+            "penalty_state_mode": 0,
+            "has_state_indices": False,
+            "block_v": plan.block_v,
+            "compact_cap": COMPACT_CAP,
+        },
+        compact_opts,
+        none_ptrs=vocab_none_ptrs,
+        both=False,
+    )
+    _add_xform(
+        "sample_fallback",
+        sampling_sample_fallback_kernel,
+        {
+            "is_ragged": False,
+            "has_bitmask": False,
+            "penalty_state_mode": 0,
+            "has_state_indices": False,
+            "block_v": plan.fallback_block_v,
+            "radix_bins": RADIX_BINS,
+        },
+        fallback_opts,
+        none_ptrs=(*vocab_none_ptrs, "topk_ptr", "topp_ptr", "minp_ptr", "seed_ptr", "pos_ptr"),
+        both=False,
+    )
+    _add_xform(
+        "verify_fallback_thresholds",
+        sampling_verify_fallback_thresholds_kernel,
+        {**step_consts, "radix_bins": RADIX_BINS},
+        fallback_opts,
+        none_ptrs=(*_COMMON_OPTIONAL_STEP_PTRS, "topk_ptr"),
+    )
+    _add_xform(
+        "verify_block_residual_fallback",
+        sampling_verify_block_residual_fallback_kernel,
+        step_consts,
+        fallback_opts,
+        none_ptrs=_COMMON_OPTIONAL_STEP_PTRS,
     )
 
     for label, need_stoch, has_dp, block_v in (
@@ -299,11 +372,12 @@ def _sampling_kernel_cases(
             )
         )
 
-    for label, has_dp in (
-        ("verify_fallback_sample_block_dirac", False),
-        ("verify_fallback_sample_block_dense", True),
+    for label, has_dp, xform_none in (
+        ("verify_fallback_sample_block_dirac", False, no_xform),
+        ("verify_fallback_sample_block_dense", True, no_xform),
+        ("verify_fallback_sample_block_dense_scale_softcap", True, ()),
     ):
-        none_5b = [*_COMMON_OPTIONAL_STEP_PTRS, "seed_ptr", "pos_ptr"]
+        none_5b = [*_COMMON_OPTIONAL_STEP_PTRS, "seed_ptr", "pos_ptr", *xform_none]
         if not has_dp:
             none_5b.extend(("draft_probs_ptr", "res_scale_ptr"))
         cases.append(
@@ -354,8 +428,15 @@ def test_offline_sampling_amd_compile_zero_spills() -> None:
     acc_target = AcceleratorTarget.from_compiler_target(target)
     for label, source, options in _sampling_kernel_cases(acc_target):
         # Baseline verify_fallback_sample dense on gfx1201 has 2 SGPR spills (4 with block
-        # residual_scale); all other 13 kernels enforce 0 SGPR spills.
-        max_sgpr = 4 if label == "verify_fallback_sample_block_dense" else 0
+        # residual_scale, 6 with both logit_scale + logit_softcap); all other 22 kernels
+        # enforce 0 SGPR spills (and all 24 kernels enforce 0 VGPR / 0 scratch spills).
+        max_sgpr = (
+            6
+            if label == "verify_fallback_sample_block_dense_scale_softcap"
+            else 4
+            if label == "verify_fallback_sample_block_dense"
+            else 0
+        )
         compile_and_assert_zero_spills(
             source,
             target,

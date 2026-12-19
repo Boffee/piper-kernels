@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import triton
 import triton.language as tl
+from triton.language.extra import libdevice
 
 from piper_kernels._triton.primitives import (
     f32_to_sortable_u32,
@@ -254,6 +255,25 @@ def _resolve_step_context(
 
 
 @triton.jit
+def _apply_logit_transforms(
+    z,
+    valid,
+    logit_scale,
+    logit_softcap,
+):
+    """Apply optional FP32 ``logit_scale`` then ``logit_softcap`` (preserving ``-inf`` OOB)."""
+    if logit_scale is not None:
+        z = z * logit_scale
+    if logit_softcap is not None:
+        # Use exact libdevice.tanh on both CUDA and HIP rather than PTX tanh.approx.f32 (~2^-17
+        # error), which flips BF16 rounding midpoints and shifts softmax/CDF draws on large vocabs.
+        z = logit_softcap * libdevice.tanh(z / logit_softcap)
+    if (logit_scale is not None) or (logit_softcap is not None):
+        z = tl.where(valid, z, -float("inf"))
+    return z
+
+
+@triton.jit
 def _load_penalized_scaled_tile(  # noqa: C901 - fused sampling penalty helper
     logits_row_ptr,
     bitmask_row_ptr,
@@ -267,6 +287,8 @@ def _load_penalized_scaled_tile(  # noqa: C901 - fused sampling penalty helper
     freq_pen,
     rep_pen,
     inv_t,
+    logit_scale,
+    logit_softcap,
     has_bitmask: tl.constexpr,
     penalty_state_mode: tl.constexpr,
     has_intra_round: tl.constexpr,
@@ -280,7 +302,11 @@ def _load_penalized_scaled_tile(  # noqa: C901 - fused sampling penalty helper
     offs = w_offs[:, None] * 32 + b_offs[None, :]
     valid = offs < vocab_size
     offs_i64 = offs.to(tl.int64)
-    z = tl.load(logits_row_ptr + offs_i64, mask=valid, other=-float("inf")).to(tl.float32)
+    load_other: tl.constexpr = (
+        0.0 if ((logit_scale is not None) or (logit_softcap is not None)) else -float("inf")
+    )
+    z = tl.load(logits_row_ptr + offs_i64, mask=valid, other=load_other).to(tl.float32)
+    z = _apply_logit_transforms(z, valid, logit_scale, logit_softcap)
 
     if has_bitmask:
         w_valid = (w_offs * 32) < vocab_size

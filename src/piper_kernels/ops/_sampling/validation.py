@@ -50,6 +50,8 @@ class SamplingControls:
     seed: int = 0
     pos: int = 0
     tensors: tuple[torch.Tensor | None, ...] = (None,) * 9
+    logit_scale: float | None = None
+    logit_softcap: float | None = None
 
     @property
     def need_stochastic(self) -> bool:
@@ -68,6 +70,25 @@ class SamplingControls:
             self.pos,
         )
         return tuple(item for pair in zip(scalars, self.tensors, strict=True) for item in pair)
+
+
+def _validate_logit_transforms(
+    logit_scale: float | None,
+    logit_softcap: float | None,
+) -> tuple[float | None, float | None]:
+    validated_scale = (
+        None
+        if logit_scale is None
+        else validate_positive_finite_float(logit_scale, "logit_scale must be finite and positive")
+    )
+    validated_softcap = (
+        None
+        if logit_softcap is None
+        else validate_positive_finite_float(
+            logit_softcap, "logit_softcap must be finite and positive"
+        )
+    )
+    return validated_scale, validated_softcap
 
 
 def _is_symbolic(value: object) -> bool:
@@ -278,12 +299,15 @@ def validate_sampling_controls(  # noqa: PLR0913
     state_indices: torch.Tensor | None,
     seed: int | torch.Tensor,
     pos: int | torch.Tensor,
+    logit_scale: float | None = None,
+    logit_softcap: float | None = None,
     batch_shape: tuple[int | torch.SymInt, ...],
     batch_size: int | torch.SymInt,
     vocab_size: int | torch.SymInt,
     device: torch.device,
 ) -> SamplingControls:
     """Validate and normalize scalar/tensor sampling controls and penalty tables."""
+    validated_scale, validated_softcap = _validate_logit_transforms(logit_scale, logit_softcap)
     shapes = _control_shapes(batch_shape, batch_size)
     raw_floats: dict[str, float | torch.Tensor | None] = {
         "temperature": temperature,
@@ -343,6 +367,8 @@ def validate_sampling_controls(  # noqa: PLR0913
             seed_t,
             pos_t,
         ),
+        logit_scale=validated_scale,
+        logit_softcap=validated_softcap,
     )
 
 
@@ -363,6 +389,8 @@ def validate_top_k_top_p_sample(  # noqa: PLR0913
     seed: int | torch.Tensor,
     pos: int | torch.Tensor,
     return_probs: bool = False,
+    logit_scale: float | None = None,
+    logit_softcap: float | None = None,
 ) -> SamplingControls:
     """Validate inputs for ``top_k_top_p_sample``."""
     _require_bool(return_probs, name="return_probs")
@@ -393,6 +421,8 @@ def validate_top_k_top_p_sample(  # noqa: PLR0913
         state_indices=state_indices,
         seed=seed,
         pos=pos,
+        logit_scale=logit_scale,
+        logit_softcap=logit_softcap,
         batch_shape=leading_shape,
         batch_size=batch_size,
         vocab_size=vocab_size,
@@ -400,7 +430,13 @@ def validate_top_k_top_p_sample(  # noqa: PLR0913
     )
 
 
-def validate_vocab_topk(logits: torch.Tensor, k: int) -> int:
+def validate_vocab_topk(
+    logits: torch.Tensor,
+    k: int,
+    *,
+    logit_scale: float | None = None,
+    logit_softcap: float | None = None,
+) -> tuple[int, float | None, float | None]:
     """Validate inputs for ``vocab_topk`` (``1 <= k <= min(vocab_size, 64)``)."""
     logits = _require_tensor(logits, name="logits", device=logits.device, dtypes=_FLOAT_DTYPES)
     if logits.ndim < 1:
@@ -409,6 +445,7 @@ def validate_vocab_topk(logits: torch.Tensor, k: int) -> int:
     require_int_in_range(vocab_size, name="logits vocab_size", minimum=1, allow_symint=True)
     if isinstance(k, bool) or not isinstance(k, (int, torch.SymInt)):
         raise TypeError(f"k must be an integer, got {type(k).__name__}")
+    validated_scale, validated_softcap = _validate_logit_transforms(logit_scale, logit_softcap)
     if (
         torch.compiler.is_compiling()
         or isinstance(k, torch.SymInt)
@@ -417,13 +454,13 @@ def validate_vocab_topk(logits: torch.Tensor, k: int) -> int:
         torch._check(k >= 1, lambda: "k must be >= 1")
         torch._check(k <= FAST_TOP_K, lambda: f"k must be <= {FAST_TOP_K}")
         torch._check(k <= vocab_size, lambda: "k must be <= vocab_size")
-        return cast(int, k)
+        return cast(int, k), validated_scale, validated_softcap
     max_k = min(vocab_size, FAST_TOP_K)
     if k < 1 or k > max_k:
         raise ValueError(
             f"k must satisfy 1 <= k <= min(vocab_size, {FAST_TOP_K}) ({max_k}), got {k}"
         )
-    return int(k)
+    return int(k), validated_scale, validated_softcap
 
 
 def validate_speculative_verify(  # noqa: PLR0913
@@ -447,6 +484,8 @@ def validate_speculative_verify(  # noqa: PLR0913
     seed: int | torch.Tensor,
     pos: int | torch.Tensor,
     block_verification: bool = False,
+    logit_scale: float | None = None,
+    logit_softcap: float | None = None,
 ) -> SamplingControls:
     """Validate inputs for ``speculative_verify`` (padded 3-D or ragged 2-D target logits)."""
     _require_bool(block_verification, name="block_verification")
@@ -525,6 +564,8 @@ def validate_speculative_verify(  # noqa: PLR0913
         state_indices=state_indices,
         seed=seed,
         pos=pos,
+        logit_scale=logit_scale,
+        logit_softcap=logit_softcap,
         batch_shape=(batch_size,),
         batch_size=batch_size,
         vocab_size=vocab_size,

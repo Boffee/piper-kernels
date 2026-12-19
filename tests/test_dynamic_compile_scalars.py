@@ -29,6 +29,9 @@ from piper_kernels.ops import (
     gated_delta_net,
     prepare_input,
     softplus_decay_gates,
+    speculative_verify,
+    top_k_top_p_sample,
+    vocab_topk,
 )
 from piper_kernels.weights import ConvRotInt8Tensor
 
@@ -670,3 +673,54 @@ def test_norm_captured_non_default_floats_single_frame_inductor_gpu() -> None:
             )
             assert out_gdp.shape == (batch, seq, 4, 64)
         assert cc_gdp.frame_count == 1
+
+
+def test_sampling_logit_transforms_dynamic_compile_and_rejection() -> None:
+    """Verify sampling logit_scale/logit_softcap compile dynamically and reject invalid scalars."""
+    logits_m = torch.empty((2, 64), device="meta", dtype=torch.bfloat16)
+    tlog_m = torch.empty((2, 4, 64), device="meta", dtype=torch.bfloat16)
+    dt_m = torch.empty((2, 3), device="meta", dtype=torch.int64)
+
+    for kw_name in ("logit_scale", "logit_softcap"):
+        _assert_rejects_invalid_positive_scalars(
+            lambda fn, val, _kw=kw_name: fn(logits_m, **{_kw: val}),
+            top_k_top_p_sample,
+            warm_values=(0.5, 30.0),
+        )
+        _assert_rejects_invalid_positive_scalars(
+            lambda fn, val, _kw=kw_name: fn(logits_m, 8, **{_kw: val})[0],
+            vocab_topk,
+            warm_values=(0.5, 30.0),
+        )
+        _assert_rejects_invalid_positive_scalars(
+            lambda fn, val, _kw=kw_name: fn(tlog_m, dt_m, **{_kw: val})[0],
+            speculative_verify,
+            warm_values=(0.5, 30.0),
+        )
+
+    # Captured non-default logit_scale + logit_softcap compile into 1 dynamic graph across shapes.
+    for fn, make_args in (
+        (
+            lambda x: top_k_top_p_sample(x, top_k=16, logit_scale=0.5, logit_softcap=30.0),
+            lambda b, v: (torch.empty((b, v), device="meta", dtype=torch.bfloat16),),
+        ),
+        (
+            lambda x: vocab_topk(x, 16, logit_scale=0.5, logit_softcap=30.0)[0],
+            lambda b, v: (torch.empty((b, v), device="meta", dtype=torch.bfloat16),),
+        ),
+        (
+            lambda tl, dt: speculative_verify(
+                tl, dt, block_verification=True, logit_scale=0.5, logit_softcap=30.0
+            )[0],
+            lambda b, v: (
+                torch.empty((b, 4, v), device="meta", dtype=torch.bfloat16),
+                torch.empty((b, 3), device="meta", dtype=torch.int64),
+            ),
+        ),
+    ):
+        graphs, capture = _capture_backend()
+        compiled = torch.compile(fn, backend=capture, fullgraph=True, dynamic=True)
+        for b_sz, v_sz in ((2, 128), (5, 256), (9, 512)):
+            out = compiled(*make_args(b_sz, v_sz))
+            assert out.shape[0] == b_sz
+        assert len(graphs) == 1

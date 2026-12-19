@@ -147,6 +147,16 @@ class VocabPipelineResult:
     step_kwargs: dict[str, object]
 
 
+def _logit_transform_kwargs(
+    logit_scale: float | None,
+    logit_softcap: float | None,
+) -> dict[str, object]:
+    return {
+        "logit_scale": None if (logit_scale is None or logit_scale == 1.0) else float(logit_scale),
+        "logit_softcap": None if logit_softcap is None else float(logit_softcap),
+    }
+
+
 def _build_step_kwargs(
     step: _VocabStepInputs,
     controls: SamplingControls,
@@ -181,6 +191,7 @@ def _build_step_kwargs(
         "has_bitmask": step.bitmask is not None,
         "penalty_state_mode": step.state_mode,
         "has_state_indices": step.has_idx,
+        **_logit_transform_kwargs(controls.logit_scale, controls.logit_softcap),
     }
 
 
@@ -467,6 +478,8 @@ def launch_vocab_topk(
     logits: torch.Tensor,
     k: int,
     *,
+    logit_scale: float | None = None,
+    logit_softcap: float | None = None,
     backend: SamplingBackend | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Launch 1-pass argmax (``k == 1``) or 2-pass histogram-pruned fast path (``2 <= k <= 64``)."""
@@ -490,6 +503,7 @@ def launch_vocab_topk(
         sm_count=device_sm_count(device),
         backend=backend,
     )
+    transform_kwargs = _logit_transform_kwargs(logit_scale, logit_softcap)
 
     chunk_max = torch.empty((num_rows, plan.num_chunks), device=device, dtype=torch.float32)
     chunk_arg = torch.empty((num_rows, plan.num_chunks), device=device, dtype=torch.int64)
@@ -523,6 +537,7 @@ def launch_vocab_topk(
             hist_bins=HIST_BINS,
             bin_scale=HIST_BIN_SCALE,
             num_warps=plan.stats_warps,
+            **transform_kwargs,
         )
         kernels.sampling_topk_reduce_kernel[(num_rows,)](
             chunk_max,
@@ -558,6 +573,7 @@ def launch_vocab_topk(
                 block_v=plan.block_v,
                 compact_cap=COMPACT_CAP,
                 num_warps=plan.compact_warps,
+                **transform_kwargs,
             )
             kernels.sampling_topk_top64_kernel[(num_rows,)](
                 cand_keys,
@@ -586,6 +602,7 @@ def launch_vocab_topk(
                 block_v=plan.fallback_block_v,
                 radix_bins=RADIX_BINS,
                 num_warps=plan.fallback_warps,
+                **transform_kwargs,
             )
     return out_vals, out_ids
 
