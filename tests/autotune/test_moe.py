@@ -177,7 +177,7 @@ def _resolve_trellis_decode_kernels(
         spec = launch_fn.keywords["spec"]
         if is_amd_hip:
             if fn_name == "launch_trellis_up_swiglu":
-                return "moe_trellis_int8_dot4_up_swiglu_amd_kernel"
+                return "moe_trellis_int8_dot4_up_lds_amd_kernel"
             if fn_name == "launch_trellis_down_fused":
                 return (
                     "moe_trellis_int8_dot4_down_fused_coop_amd_kernel"
@@ -188,7 +188,11 @@ def _resolve_trellis_decode_kernels(
             return (
                 "moe_trellis_int8_batched_amd_kernel"
                 if (dp.batched and spec.kind != "1w")
-                else "moe_trellis_int8_dot4_gemv_amd_kernel"
+                else (
+                    "moe_trellis_int8_dot4_up_lds_amd_kernel"
+                    if spec.kind == "m1_up_lds"
+                    else "moe_trellis_int8_dot4_gemv_amd_kernel"
+                )
             )
         if fn_name == "launch_trellis_up_swiglu":
             return "moe_trellis_dp4a_w8a8_up_swiglu_nvidia_kernel"

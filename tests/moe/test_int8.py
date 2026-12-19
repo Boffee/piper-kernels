@@ -1614,7 +1614,7 @@ def test_gpu_m1_top_k_exceeds_cuda_grid_y_limit() -> None:
         )
     )
     expected_trellis_wide = (
-        "moe_trellis_int8_dot4_up_swiglu_amd_kernel"
+        "moe_trellis_int8_dot4_up_lds_amd_kernel"
         if rdna4_available() and not sm80_plus_available()
         else expected_trellis_gemv
     )

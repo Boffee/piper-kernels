@@ -26,6 +26,7 @@ from piper_kernels.attention import (
     trellis_attention,
 )
 from piper_kernels.ops import (
+    Activation,
     MoERouterScoring,
     Norm,
     causal_conv1d,
@@ -357,6 +358,10 @@ def _bench_moe_router(cfg: _BenchConfig, *, with_prepare_for: bool = False) -> N
         del w_pool, sw_pool, fns, prep_weight
 
 
+_SWIGLU = Activation.swiglu()
+_RELU2_SOFTCAP = Activation.relu2(input_softcap=16.0)
+
+
 @dataclass(frozen=True, slots=True)
 class _MoeTrellisCase:
     label: str
@@ -367,6 +372,7 @@ class _MoeTrellisCase:
     shared_bpb: int
     block_size: int = 256
     prepared: bool = True
+    activation: Activation = _SWIGLU
 
 
 _QWEN4_ROUTED_BPBS: tuple[int, ...] = (80, 96, 112, 128, 144, 160, 176)
@@ -396,6 +402,33 @@ _MOE_TRELLIS_CASES: tuple[_MoeTrellisCase, ...] = (
     ),
     _MoeTrellisCase("unif4 H2048 I512 k9 (128B)", 2048, 512, 9, (128,), 128),
     _MoeTrellisCase("unif6 H2048 I512 k9 (192B)", 2048, 512, 9, (192,), 192),
+    _MoeTrellisCase(
+        "var_latent H768 I512 k10 relu2+sc",
+        768,
+        512,
+        10,
+        _QWEN4_ROUTED_BPBS,
+        192,
+        activation=_RELU2_SOFTCAP,
+    ),
+    _MoeTrellisCase(
+        "var_latent H768 I2048 k10 relu2+sc",
+        768,
+        2048,
+        10,
+        _QWEN4_ROUTED_BPBS,
+        192,
+        activation=_RELU2_SOFTCAP,
+    ),
+    _MoeTrellisCase(
+        "var_wide H2048 I512 k8 relu2+sc",
+        2048,
+        512,
+        8,
+        _QWEN4_ROUTED_BPBS,
+        192,
+        activation=_RELU2_SOFTCAP,
+    ),
 )
 
 
@@ -485,9 +518,10 @@ def _bench_moe_trellis(cfg: _BenchConfig) -> None:
         step = max(0, routed_k - int(routed_k * moe_overlap))
         unique_routed = routed_k + max(0, tokens - 1) * step
         avg_bpb = sum(case.routed_bpbs) / len(case.routed_bpbs)
+        up_out = 2 * case.inter_size if case.activation.is_gated else case.inter_size
         est_call_bytes = int(
             (unique_routed + (1 if has_shared else 0))
-            * (2 * case.inter_size * case.hidden_size + case.hidden_size * case.inter_size)
+            * (up_out * case.hidden_size + case.hidden_size * case.inter_size)
             * (avg_bpb / case.block_size)
         )
         min_sets = 16 if tokens == 1 else 6
@@ -498,7 +532,7 @@ def _bench_moe_trellis(cfg: _BenchConfig) -> None:
         w_up, up_r, up_s = _make_cold_trellis_3d(
             n_routed,
             n_shared,
-            2 * case.inter_size,
+            up_out,
             case.hidden_size,
             routed_bpbs=case.routed_bpbs,
             shared_bpb=case.shared_bpb,
@@ -539,10 +573,11 @@ def _bench_moe_trellis(cfg: _BenchConfig) -> None:
             )
             for s in range(n_sets)
         ]
+        act = case.activation
         fns: list[Callable[[], object]] = [
             (
-                lambda inp=inp, w_up=w_up, w_dn=w_dn, ids=ids, wts=wts, out=out: moe_ffn(
-                    inp, w_up, w_dn, ids, wts, out=out
+                lambda inp=inp, w_up=w_up, w_dn=w_dn, ids=ids, wts=wts, out=out, act=act: moe_ffn(
+                    inp, w_up, w_dn, ids, wts, out=out, activation=act
                 )
             )
             for ids in id_sets

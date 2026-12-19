@@ -6,6 +6,7 @@ from dataclasses import replace
 
 import pytest
 import torch
+from _trellis_fixtures import make_trellis_3d, uniform_to_variable
 from _triton_inspection import record_triton_launches
 from torch._dynamo.testing import CompileCounter
 
@@ -503,7 +504,7 @@ def test_gpu_rdna4_trellis_m1_fused_down_coop_shapes() -> None:
                 )
             )
             expected_up = (
-                "moe_trellis_int8_dot4_up_swiglu_amd_kernel"
+                "moe_trellis_int8_dot4_up_lds_amd_kernel"
                 if (bs == 256 and hidden in (1024, 2048, 3072, 4096))
                 else "moe_trellis_int8_dot4_gemv_amd_kernel"
             )
@@ -781,7 +782,7 @@ def _assert_rdna4_up_swiglu_strided_and_4b(device: torch.device) -> None:
         lambda: call_moe(prep, w_strided, ids, wts, expert_to_slot=slot_map)
     )
     assert launches == [
-        "moe_trellis_int8_dot4_up_swiglu_amd_kernel",
+        "moe_trellis_int8_dot4_up_lds_amd_kernel",
         "moe_int8_activate_quant_kernel",
         "moe_trellis_int8_dot4_down_fused_coop_amd_kernel",
     ]
@@ -832,9 +833,9 @@ def _assert_rdna4_up_swiglu_strided_and_4b(device: torch.device) -> None:
     ids4 = torch.tensor([[0, 2, 4, 6, 1, 3]], device=device, dtype=torch.int64)
     actual_4b, launches_4b = record_triton_launches(lambda: call_moe(x, w_4b, ids4, wts))
     assert "moe_trellis_int8_dot4_gemv_amd_kernel" in launches_4b
-    assert "moe_trellis_int8_dot4_up_swiglu_amd_kernel" not in launches_4b
+    assert "moe_trellis_int8_dot4_up_lds_amd_kernel" not in launches_4b
     actual_full, launches_full = record_triton_launches(lambda: call_moe(x, w_full, ids4, wts))
-    assert "moe_trellis_int8_dot4_up_swiglu_amd_kernel" in launches_full
+    assert "moe_trellis_int8_dot4_up_lds_amd_kernel" in launches_full
     assert torch.equal(actual_full, actual_4b)
     assert_matches_reference(
         actual_4b,
@@ -956,7 +957,7 @@ def test_gpu_rdna4_trellis_fused_up_swiglu_variable_row() -> None:
                 else "moe_trellis_int8_dot4_down_fused_amd_kernel"
             )
             assert launches == [
-                "moe_trellis_int8_dot4_up_swiglu_amd_kernel",
+                "moe_trellis_int8_dot4_up_lds_amd_kernel",
                 "moe_int8_activate_quant_kernel",
                 expected_down,
             ]
@@ -983,7 +984,7 @@ def test_gpu_rdna4_trellis_fused_up_swiglu_variable_row() -> None:
             dtype=dtype,
         )
 
-    # 2. gelu_tanh stays on unfused GEMV and remains accurate.
+    # 2. gelu_tanh routes through 4-warp LDS up_proj (bf16 intermediate) and remains accurate.
     w_gelu = make_trellis_moe_weights(
         10,
         2048,
@@ -1004,7 +1005,7 @@ def test_gpu_rdna4_trellis_fused_up_swiglu_variable_row() -> None:
     prep_g = prep_moe(x_g, w_gelu)
     actual_g, launches_g = record_triton_launches(lambda: call_moe(prep_g, w_gelu, ids_g, wts_g))
     assert launches_g == [
-        "moe_trellis_int8_dot4_gemv_amd_kernel",
+        "moe_trellis_int8_dot4_up_lds_amd_kernel",
         "moe_int8_activate_quant_kernel",
         "moe_trellis_int8_dot4_down_fused_coop_amd_kernel",
     ]
@@ -1037,7 +1038,7 @@ def test_gpu_rdna4_trellis_fused_up_swiglu_variable_row() -> None:
     prep_a = prep_moe(x_a, w_asym)
     actual_a, launches_a = record_triton_launches(lambda: call_moe(prep_a, w_asym, ids_a, wts_a))
     assert launches_a == [
-        "moe_trellis_int8_dot4_up_swiglu_amd_kernel",
+        "moe_trellis_int8_dot4_up_lds_amd_kernel",
         "moe_int8_activate_quant_kernel",
         "moe_trellis_int8_dot4_down_fused_amd_kernel",
     ]
@@ -1183,8 +1184,8 @@ def test_gpu_rdna4_trellis_batched_multiwarp_parity_and_edges() -> None:
     device = torch.device("cuda")
 
     # Realistic MTP/overlapping + shared-expert routing hitting active_m=1..8 and multi-tile
-    # experts across bpr=1..3 (short), bpr=4/8/12/16 (lds, including 2-half 16KB staging),
-    # bs=64/128/bpr=5 (general), and non-pow2 intermediate shapes.
+    # experts across bpr=1..3 (short), bpr=4..16 (lds, incl. non-div-4 bpr=5/6/10 & 2-half 16KB),
+    # bs=64/128/bpr=20 (general), and non-pow2 intermediate shapes.
     shape_cases = (
         (2, 2048, 256, 256, torch.bfloat16),
         (3, 2048, 512, 256, torch.bfloat16),
@@ -1200,6 +1201,10 @@ def test_gpu_rdna4_trellis_batched_multiwarp_parity_and_edges() -> None:
         (4, 512, 320, 256, torch.bfloat16),
         (4, 1280, 512, 256, torch.bfloat16),
         (8, 1280, 512, 256, torch.bfloat16),
+        (4, 1536, 512, 256, torch.bfloat16),
+        (8, 1536, 512, 256, torch.float16),
+        (8, 2560, 512, 256, torch.bfloat16),
+        (4, 5120, 512, 256, torch.bfloat16),
         (4, 512, 256, 128, torch.bfloat16),
         (6, 512, 256, 128, torch.bfloat16),
         (3, 512, 256, 64, torch.float16),
@@ -1452,7 +1457,7 @@ def test_gpu_rdna4_trellis_slot_offsets_align_and_bounds_guards() -> None:
             1,
             5,
             (
-                "moe_trellis_int8_dot4_up_swiglu_amd_kernel",
+                "moe_trellis_int8_dot4_up_lds_amd_kernel",
                 "moe_trellis_int8_dot4_down_fused_coop_amd_kernel",
             ),
         ),
@@ -1460,7 +1465,7 @@ def test_gpu_rdna4_trellis_slot_offsets_align_and_bounds_guards() -> None:
             1,
             2,
             (
-                "moe_trellis_int8_dot4_up_swiglu_amd_kernel",
+                "moe_trellis_int8_dot4_up_lds_amd_kernel",
                 "moe_trellis_int8_dot4_down_fused_amd_kernel",
             ),
         ),
@@ -1528,3 +1533,249 @@ def test_gpu_rdna4_trellis_slot_offsets_align_and_bounds_guards() -> None:
         w_128_g4.down_slot_offsets[1] = bad_val
         assert torch.equal(call_moe(x_128, w_128_g4, ids_128, wts_128), ref_128_miss)
     torch.cuda.synchronize()
+
+
+def _assert_rdna4_m1_up_lds_uniform_and_guards(
+    w_full: MoEFixture,
+    x1: torch.Tensor,
+    ids10: torch.Tensor,
+    wts10: torch.Tensor,
+    out_lds: torch.Tensor,
+    device: torch.device,
+) -> None:
+    """Verify bpr=3 m1_up_lds uniform 3-D parity, 4B fallback, and invalid slot_offsets guards."""
+    dtype = torch.bfloat16
+
+    # 1. Native 3-D uniform (row_offsets=None) matches variable-row bit-exact on bpr=3 relu2+sc.
+    gen = torch.Generator(device="cpu").manual_seed(12591)
+    gu_u = make_trellis_3d(
+        10,
+        512,
+        768,
+        block_size=256,
+        group_size=64,
+        dtype=dtype,
+        device=device,
+        bytes_per_block=128,
+        generator=gen,
+        uniform_3d=True,
+    )
+    dn_u = make_trellis_3d(
+        10,
+        768,
+        512,
+        block_size=256,
+        group_size=64,
+        dtype=dtype,
+        device=device,
+        bytes_per_block=128,
+        generator=gen,
+        uniform_3d=True,
+    )
+    w_unif = MoEFixture(gate_up=gu_u, down=dn_u, activation_fn="relu2", input_softcap=16.0)
+    w_var = MoEFixture(
+        gate_up=uniform_to_variable(gu_u),
+        down=uniform_to_variable(dn_u),
+        activation_fn="relu2",
+        input_softcap=16.0,
+    )
+    out_u, launches_u = record_triton_launches(lambda: call_moe(x1, w_unif, ids10, wts10))
+    assert "moe_trellis_int8_dot4_up_lds_amd_kernel" in launches_u
+    assert torch.equal(out_u, call_moe(x1, w_var, ids10, wts10))
+
+    # 2. 4B-aligned (non-8B) gate_up_qdata falls back cleanly to 1w dot4_gemv matching up_lds.
+    assert w_full.gate_up_block_scales is not None
+    assert w_full.gate_up_scale is not None
+    assert w_full.gate_up_row_offsets is not None
+    assert w_full.gate_up_slot_offsets is not None
+    w_4b = replace(
+        w_full,
+        gate_up=ConvRotTrellisTensor.from_quantized(
+            shift_qdata_by_4b(w_full.gate_up_qdata),
+            w_full.gate_up_block_scales,
+            w_full.gate_up_scale,
+            w_full.gate_up_row_offsets,
+            block_size=256,
+            group_size=64,
+            logical_dtype=dtype,
+            slot_offsets=w_full.gate_up_slot_offsets,
+        ),
+    )
+    out_4b, launches_4b = record_triton_launches(lambda: call_moe(x1, w_4b, ids10, wts10))
+    assert "moe_trellis_int8_dot4_gemv_amd_kernel" in launches_4b
+    assert "moe_trellis_int8_dot4_up_lds_amd_kernel" not in launches_4b
+    assert torch.equal(out_lds, out_4b)
+
+    # 3. Invalid live GPU slot_offsets safely zero the bad slot in up_lds.
+    w_gap8, up_q8, up_off8, _, _ = _repack_moe_fixture_with_gap(
+        w_full, gap_bytes=8, block_size=256, dtype=dtype
+    )
+    assert w_gap8.gate_up_block_scales is not None
+    assert w_gap8.gate_up_scale is not None
+    assert w_gap8.gate_up_row_offsets is not None
+    slot_map_miss = torch.arange(12, device=device, dtype=torch.int64)
+    slot_map_miss[1] = -1
+    ref_miss = call_moe(x1, w_gap8, ids10, wts10, expert_to_slot=slot_map_miss)
+    for bad_val in (4, up_q8.numel() - 4, up_q8.numel() + 64, -8):
+        bad_so = up_off8.clone()
+        bad_so[1] = bad_val
+        w_bad = replace(
+            w_gap8,
+            gate_up=ConvRotTrellisTensor.from_quantized(
+                up_q8,
+                w_gap8.gate_up_block_scales,
+                w_gap8.gate_up_scale,
+                w_gap8.gate_up_row_offsets,
+                block_size=256,
+                group_size=64,
+                logical_dtype=dtype,
+                slot_offsets=bad_so,
+            ),
+        )
+        assert torch.equal(call_moe(x1, w_bad, ids10, wts10), ref_miss)
+
+
+def _assert_rdna4_m1_up_lds_edges_compile_and_graph(device: torch.device) -> None:
+    """Verify bpr=3 m1_up_lds uniform/guard edges, dynamic torch.compile, and HIP Graph."""
+    dtype = torch.bfloat16
+    w_full = make_trellis_moe_weights(
+        12,
+        768,
+        512,
+        group_size=64,
+        activation_fn="relu2",
+        input_softcap=16.0,
+        dtype=dtype,
+        device=device,
+        seed=12590,
+        up_block_size=256,
+        down_block_size=256,
+        code_bits=6.0,
+    )
+    w_full_i8 = decode_trellis_moe_weights_to_int8(w_full)
+    x1 = torch.randn((1, 768), device=device, dtype=dtype) * 0.25
+    ids10 = torch.arange(10, device=device, dtype=torch.int64).unsqueeze(0)
+    wts10 = torch.softmax(torch.randn((1, 10), device=device, dtype=torch.float32), dim=-1).to(
+        dtype
+    )
+    out_lds, launches_lds = record_triton_launches(lambda: call_moe(x1, w_full, ids10, wts10))
+    assert "moe_trellis_int8_dot4_up_lds_amd_kernel" in launches_lds
+    assert_matches_reference(
+        out_lds,
+        reference_for_weights(x1, w_full_i8, ids10, wts10),
+        weight_format="convrot_trellis",
+        dtype=dtype,
+    )
+    _assert_rdna4_m1_up_lds_uniform_and_guards(w_full, x1, ids10, wts10, out_lds, device)
+
+    # torch.compile(fullgraph=True, dynamic=True) across M=(5, 2, 4, 8) (1 frame) + M=1 + Graph.
+    def _run(inp: torch.Tensor, r_ids: torch.Tensor, r_wts: torch.Tensor) -> torch.Tensor:
+        return call_moe(inp, w_full, r_ids, r_wts)
+
+    torch._dynamo.reset()
+    counter = CompileCounter()
+    counted = torch.compile(_run, fullgraph=True, dynamic=True, backend=counter)
+    with torch.inference_mode():
+        # Start with rows=5 (distinct from bpr=3, top_k=10, num_slots=12) to avoid SymInt aliasing.
+        for rows in (5, 2, 4, 8):
+            xm = torch.randn((rows, 768), device=device, dtype=dtype) * 0.25
+            idm = torch.randint(0, 12, (rows, 10), device=device, dtype=torch.int64)
+            wtm = torch.softmax(torch.randn((rows, 10), device=device), dim=-1).to(dtype)
+            counted(xm, idm, wtm)
+    assert counter.frame_count == 1
+
+    torch._dynamo.reset()
+    compiled = torch.compile(_run, fullgraph=True, dynamic=True)
+    with torch.inference_mode():
+        for rows in (3, 1, 2, 4):
+            xm = torch.randn((rows, 768), device=device, dtype=dtype) * 0.25
+            idm = torch.randint(0, 12, (rows, 10), device=device, dtype=torch.int64)
+            wtm = torch.softmax(torch.randn((rows, 10), device=device), dim=-1).to(dtype)
+            assert torch.equal(compiled(xm, idm, wtm), _run(xm, idm, wtm))
+
+    prep1 = prep_moe(x1, w_full)
+    out_g = torch.empty_like(x1)
+    graph = torch.cuda.CUDAGraph()
+    torch.cuda.synchronize()
+    with torch.cuda.graph(graph):
+        call_moe(prep1, w_full, ids10, wts10, out=out_g)
+    out_g.zero_()
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(out_g, out_lds)
+
+
+def test_gpu_rdna4_trellis_m1_up_lds_1input_and_bpr3() -> None:
+    """Verify RDNA4 M=1 4-warp LDS up_proj for 1-input activations and bpr=3..16 shapes."""
+    torch.manual_seed(12501)
+    device = torch.device("cuda")
+
+    cases: tuple[
+        tuple[int, int, int, ActivationKind, float | None, torch.dtype, int],
+        ...,
+    ] = (
+        # bpr=3 (LatentMoE H=768) across rpw=1 (256*2), rpw=2 (256*10), rpw=4 (512*10/768*10),
+        # non-pow2 I=320, relu2/gelu_tanh with and without softcap, and bpr=3 SwiGLU.
+        (768, 256, 2, "relu2", None, torch.bfloat16, 256),
+        (768, 256, 10, "relu2", 16.0, torch.bfloat16, 256),
+        (768, 320, 10, "relu2", 16.0, torch.bfloat16, 64),
+        (768, 512, 10, "relu2", 16.0, torch.bfloat16, 256),
+        (768, 768, 10, "gelu_tanh", 16.0, torch.float16, 256),
+        (768, 1024, 10, "relu2", 16.0, torch.bfloat16, 256),
+        (768, 512, 10, "swiglu", None, torch.bfloat16, 256),
+        # Wide bpr=4, 6, 8, 12, 16 1-input shapes across bf16/fp16/fp32.
+        (1024, 512, 8, "relu2", 16.0, torch.bfloat16, 256),
+        (1536, 768, 8, "relu2", None, torch.bfloat16, 256),
+        (2048, 512, 2, "relu2", 16.0, torch.float16, 256),
+        (3072, 768, 8, "gelu_tanh", None, torch.float32, 256),
+        (4096, 768, 8, "relu2", 16.0, torch.bfloat16, 256),
+    )
+    for idx, (hidden, inter, top_k, act_fn, softcap, dtype, dn_bs) in enumerate(cases):
+        num_slots = max(16, top_k + 4)
+        w = make_trellis_moe_weights(
+            num_slots,
+            hidden,
+            inter,
+            group_size=64,
+            activation_fn=act_fn,
+            input_softcap=softcap,
+            dtype=dtype,
+            device=device,
+            seed=12510 + idx,
+            up_block_size=256,
+            down_block_size=dn_bs,
+            code_bits=6.0,
+        )
+        w_i8 = decode_trellis_moe_weights_to_int8(w)
+        x = torch.randn((1, hidden), device=device, dtype=dtype) * 0.25
+        prep = prep_moe(x, w)
+        ids = torch.arange(top_k, device=device, dtype=torch.int64).unsqueeze(0)
+        wts = torch.softmax(torch.randn((1, top_k), device=device, dtype=torch.float32), dim=-1).to(
+            dtype
+        )
+
+        actual, launches = record_triton_launches(
+            lambda w=w, ids=ids, wts=wts, prep=prep: call_moe(prep, w, ids, wts)
+        )
+        expected_up = "moe_trellis_int8_dot4_up_lds_amd_kernel"
+        expected_down = (
+            "moe_trellis_int8_dot4_down_fused_coop_amd_kernel"
+            if (dn_bs == 256 and top_k >= 4 and inter // 256 <= 3)
+            else "moe_trellis_int8_dot4_down_fused_amd_kernel"
+        )
+        assert launches == [expected_up, "moe_int8_activate_quant_kernel", expected_down]
+        expected_i8 = call_moe(x, w_i8, ids, wts)
+        if top_k < 4 and dtype in (torch.bfloat16, torch.float16):
+            assert torch.equal(actual, expected_i8), f"bit-exact mismatch on case {idx}"
+        elif dtype in (torch.bfloat16, torch.float16):
+            torch.testing.assert_close(actual.float(), expected_i8.float(), atol=1e-5, rtol=1e-2)
+        else:
+            torch.testing.assert_close(actual, expected_i8, atol=1e-6, rtol=1e-6)
+        assert_matches_reference(
+            actual,
+            reference_for_weights(x, w_i8, ids, wts),
+            weight_format="convrot_trellis",
+            dtype=dtype,
+        )
+
+    _assert_rdna4_m1_up_lds_edges_compile_and_graph(device)

@@ -40,7 +40,7 @@ from ..contracts import (
     plan_paired_trellis_gluon_specs,
     resolve_quantized_moe_regime,
 )
-from .kernels import FUSED_UP_SWIGLU_WARPS
+from .kernels import M1_UP_LDS_WARPS
 from .launch import (
     AmdTrellisDownFusedLaunch,
     AmdTrellisGemvLaunch,
@@ -65,9 +65,23 @@ from .tuning import (
     resolve_arch_tuning,
 )
 
-_FUSED_UP_SWIGLU_SUPPORTED_BPR = (4, 8, 12, 16)
+_M1_UP_LDS_MIN_BPR = 3
+_M1_UP_LDS_MAX_BPR = 16
 _TRELLIS_GEMV_WIDE_BLOCK_M = 8
 _DEFAULT_EPILOGUE = EpiloguePlan(2, 2)
+
+
+def _select_m1_up_lds_rpw(
+    out_features: int, num_pairs: int, *, rpw2_min_rows: int, rpw4_min_rows: int
+) -> int:
+    """Pick 1/2/4 rows per warp for M=1 4-warp LDS ``up_proj`` from per-arch row thresholds."""
+    total_rows = out_features * num_pairs
+    if total_rows >= rpw4_min_rows:
+        return 4
+    if total_rows >= rpw2_min_rows:
+        return 2
+    return 1
+
 
 type _AmdDecodeSpecs = tuple[
     bool,
@@ -189,16 +203,33 @@ def _resolve_trellis_decode_specs(
     if up_spec is None or down_spec is None:
         return None
     cd = arch.coop_decode
-    use_fused_up = (
+    up_lds_eligible = (
         not eff_batched
         and inp.up_qdata_align8
+        and inp.gate_up_out > 0
+        and inp.up_block_size == 256
+        and inp.hidden_size % 256 == 0
+        and _M1_UP_LDS_MIN_BPR <= (inp.hidden_size // 256) <= _M1_UP_LDS_MAX_BPR
+    )
+    use_fused_up = (
+        up_lds_eligible
         and inp.activation_fn == "swiglu"
         and inp.gate_up_out == 2 * inp.intermediate_size
         and inp.intermediate_size > 0
-        and inp.up_block_size == 256
-        and inp.hidden_size % 256 == 0
-        and (inp.hidden_size // 256) in _FUSED_UP_SWIGLU_SUPPORTED_BPR
     )
+    if up_lds_eligible and not use_fused_up:
+        rpw = _select_m1_up_lds_rpw(
+            inp.gate_up_out,
+            num_pairs,
+            rpw2_min_rows=cd.m1_up_lds_rpw2_min_rows,
+            rpw4_min_rows=cd.m1_up_lds_rpw4_min_rows,
+        )
+        up_spec = replace(
+            up_spec,
+            kind="m1_up_lds",
+            num_warps=M1_UP_LDS_WARPS,
+            block_n=M1_UP_LDS_WARPS * rpw,
+        )
     use_coop = (
         down_spec.num_warps == 1
         and inp.down_block_size == 256
@@ -302,11 +333,16 @@ class AmdMoEBackend:
         )
 
     def resolve_trellis_up_swiglu_grid_n(
-        self, target: AcceleratorTarget, inter_size: int, num_pairs: int
+        self,
+        target: AcceleratorTarget,
+        inter_size: int,
+        num_pairs: int,
+        *,
+        cta_n: int = M1_UP_LDS_WARPS,
     ) -> int:
-        """Resolve fused 4-warp ``up_proj`` ``grid_x`` dodging gfx1201's 2048-wave cliffs."""
+        """Resolve 4-warp LDS ``up_proj`` ``grid_x`` dodging gfx1201's 2048-wave cliffs."""
         return resolve_trellis_up_swiglu_grid_n(
-            inter_size, num_pairs, pad_ctas=self._pad_ctas(target)
+            inter_size, num_pairs, cta_n=cta_n, pad_ctas=self._pad_ctas(target)
         )
 
     def resolve_trellis_batched_grid_n(
@@ -403,11 +439,12 @@ class AmdMoEBackend:
         if resolved is None:
             return TrellisMoEPlan("prefill", prefill_rows)
         batched, up_spec, dn_spec, fused_up, fused_dn = resolved
-        up_n_tiles = (
-            cdiv(inp.intermediate_size, FUSED_UP_SWIGLU_WARPS) * FUSED_UP_SWIGLU_WARPS
-            if fused_up is not None
-            else cdiv(inp.gate_up_out, up_spec.block_n)
-        )
+        if fused_up is not None:
+            up_n_tiles = cdiv(inp.intermediate_size, M1_UP_LDS_WARPS) * M1_UP_LDS_WARPS
+        elif up_spec.kind == "m1_up_lds":
+            up_n_tiles = cdiv(inp.gate_up_out, up_spec.block_n) * up_spec.num_warps
+        else:
+            up_n_tiles = cdiv(inp.gate_up_out, up_spec.block_n)
         return TrellisMoEPlan(
             "w8a8_decode",
             chunk_rows,

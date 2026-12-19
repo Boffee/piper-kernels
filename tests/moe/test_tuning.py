@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from functools import partial
 from typing import Any
 
 import pytest
 
 from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels.ops._moe import contracts as moe_contracts
 from piper_kernels.ops._moe._amd import backend as amd_backend
 from piper_kernels.ops._moe._amd import tuning as amd_tuning
 from piper_kernels.ops._moe._nvidia import backend as nv_backend
@@ -91,6 +93,10 @@ def test_amd_arch_tuning_invariants_and_rejections() -> None:
     assert gfx1201.epilogue.activate_prefill_narrow_warps == 2
     assert gfx1200.trellis_scratch_bytes == 32 * 1024 * 1024
     assert gfx1201.trellis_scratch_bytes == 32 * 1024 * 1024
+    assert gfx1200.coop_decode.m1_up_lds_rpw2_min_rows == 2048
+    assert gfx1200.coop_decode.m1_up_lds_rpw4_min_rows == 4096
+    assert gfx1201.coop_decode.m1_up_lds_rpw2_min_rows == 2048
+    assert gfx1201.coop_decode.m1_up_lds_rpw4_min_rows == 4096
 
     # Reject non-bool use_int8_accumulator_seed.
     bad_seed: Any = replace(gfx1201, use_int8_accumulator_seed=1)  # type: ignore[arg-type]
@@ -105,6 +111,39 @@ def test_amd_arch_tuning_invariants_and_rejections() -> None:
     bad_bpr = replace(gfx1201, coop_decode=replace(gfx1201.coop_decode, fused_down_coop_max_bpr=4))
     with pytest.raises(ValueError, match="AmdCoopDecodeConfig"):
         amd_tuning.validate_tuning(bad_bpr, arch="gfx1201")
+
+    bad_rpw2 = replace(gfx1201, coop_decode=replace(gfx1201.coop_decode, m1_up_lds_rpw2_min_rows=0))
+    with pytest.raises(ValueError, match="AmdCoopDecodeConfig"):
+        amd_tuning.validate_tuning(bad_rpw2, arch="gfx1201")
+
+    bad_rpw_order = replace(
+        gfx1201,
+        coop_decode=replace(
+            gfx1201.coop_decode, m1_up_lds_rpw2_min_rows=4096, m1_up_lds_rpw4_min_rows=2048
+        ),
+    )
+    with pytest.raises(ValueError, match="AmdCoopDecodeConfig"):
+        amd_tuning.validate_tuning(bad_rpw_order, arch="gfx1201")
+
+    # Reject batched trellis_gemv rules with unroll_k != 1 (batched kernel ignores unroll_k).
+    bad_batched_uk = replace(
+        gfx1201,
+        trellis_gemv=amd_tuning.AmdTrellisGemvTuning(
+            rules=(
+                amd_tuning.AmdTrellisGemvRule(
+                    batched=True,
+                    block_size=256,
+                    bpr_values=(4,),
+                    cfg=amd_tuning.AmdTrellisGemvConfig(
+                        kind="batched_lds", num_warps=4, rows_per_warp=1, unroll_k=2
+                    ),
+                ),
+                gfx1201.trellis_gemv.rules[-1],
+            )
+        ),
+    )
+    with pytest.raises(ValueError, match="batched_lds"):
+        amd_tuning.validate_tuning(bad_batched_uk, arch="gfx1201")
 
     # Reject unbatched_max_rows > max_batched_rows.
     bad_int8 = replace(
@@ -188,3 +227,36 @@ def test_vendor_backends_respect_make_backend_overrides() -> None:
     )
     assert large_amd_be.trellis_scratch_bytes(gfx1201) == 64 * 1024 * 1024
     assert amd_backend.BACKEND.trellis_scratch_bytes(gfx1201) == 32 * 1024 * 1024
+
+    rpw_inp = moe_contracts.TrellisMoEPlanInputs(
+        target=gfx1201,
+        rows=1,
+        top_k=4,
+        num_slots=16,
+        active_slots_hint=0,
+        logical_elem_bytes=2,
+        hidden_size=768,
+        intermediate_size=512,
+        gate_up_out=512,
+        up_block_size=256,
+        down_block_size=256,
+        activation_fn="relu2",
+    )
+    prod_plan = amd_backend.BACKEND.plan_trellis_moe(rpw_inp)
+    assert prod_plan.decode_plan is not None
+    assert isinstance(prod_plan.decode_plan.launch_up, partial)
+    assert prod_plan.decode_plan.launch_up.keywords["spec"].block_n == 8  # total_rows=2048 -> rpw=2
+    low_rpw_be = amd_backend.make_backend(
+        replace(
+            amd_tuning.ARCH_TUNINGS["gfx1201"],
+            coop_decode=replace(
+                amd_tuning.ARCH_TUNINGS["gfx1201"].coop_decode,
+                m1_up_lds_rpw2_min_rows=1024,
+                m1_up_lds_rpw4_min_rows=2048,
+            ),
+        )
+    )
+    low_plan = low_rpw_be.plan_trellis_moe(rpw_inp)
+    assert low_plan.decode_plan is not None
+    assert isinstance(low_plan.decode_plan.launch_up, partial)
+    assert low_plan.decode_plan.launch_up.keywords["spec"].block_n == 16  # rpw=4 override

@@ -18,7 +18,7 @@ from piper_kernels.weights.trellis._amd.b64 import (
     decode_lds_half,
     load_b64_evict,
     load_b64_row_meta,
-    load_bscales_u32_4,
+    load_bscales_packed,
     load_validated_row_meta,
     load_validated_slot_base,
 )
@@ -358,11 +358,11 @@ def _run_batched_short(
 
 
 # ---------------------------------------------------------------------------
-# Mode 1: Wide-K LDS (bs=256, bpr in 4/8/12/16), 4w/8w, <=16KB LDS, 3-blk prefetch
+# Mode 1: Wide-K LDS (bs=256, bpr in 4..16), 4w/8w, <=16KB LDS, 3-blk prefetch
 # ---------------------------------------------------------------------------
 @gluon.jit
 def _run_batched_lds(
-    bs_u32, bscale_u32, row_scale_ptr, row_offsets_ptr, xq_u64, x_scale_ptr, output_ptr,
+    bs_u32, block_scales_ptr, row_scale_ptr, row_offsets_ptr, xq_u64, x_scale_ptr, output_ptr,
     smem_xq, sob, boff, sbase, vbase, bs_slot, slot, rscale_slot_stride, row0, out_features,
     ps, ms, vs, t_2d, w_2d, z_i32, z_i64, z_u8, z_u64,
     bpr: gl.constexpr, smem_bpr: gl.constexpr, nw: gl.constexpr,
@@ -378,12 +378,15 @@ def _run_batched_lds(
     w0 = load_b64_evict(bs_u32, base)
     w1 = load_b64_evict(bs_u32, base + wpb64)
     w2 = load_b64_evict(bs_u32, base + 2 * wpb64)
-    # Cap LDS at 16 KiB (64 x 32 u64) so bpr in (12, 16) at block_m == 8 retains 32 waves/CU.
+    # Cap LDS at 16 KiB (64 x 32 u64) so bpr in 9..16 at block_m == 8 retains 32 waves/CU.
     split_two: gl.constexpr = (active_m > 4) and (bpr > 8)
     stage_bpr: gl.constexpr = 8 if split_two else smem_bpr
     first_blks: gl.constexpr = 8 if split_two else bpr
     load_xq_smem_m(smem_xq, xq_u64, ms, w_2d, t_2d, bpr, stage_bpr, nw, active_m, 0, first_blks)
-    bs0, bs1, bs2, bs3 = load_bscales_u32_4(bscale_u32, (bs_slot + row_safe * bpr) >> 2, bpr // 4)
+    bscale_u32 = block_scales_ptr.to(gl.pointer_type(gl.uint32))
+    bs0, bs1, bs2, bs3 = load_bscales_packed(
+        block_scales_ptr, bscale_u32, bs_slot + row_safe * bpr, bpr
+    )
     gl.barrier()
 
     le_a, lo_a, odd_a, r0_a, d1_a = gluon_step_bits_v2_2(t_2d * 4, sb, wpb, 256, True, False)
@@ -510,7 +513,7 @@ def _dispatch_batched_mode(
         )  # fmt: skip
     elif mode == 1:
         _run_batched_lds(
-            bs_u32, block_scales_ptr.to(gl.pointer_type(gl.uint32)), row_scale_ptr, row_offsets_ptr,
+            bs_u32, block_scales_ptr, row_scale_ptr, row_offsets_ptr,
             xq_u32_ptr.to(gl.pointer_type(gl.uint64)), x_scale_ptr, output_ptr, smem,
             sob, boff, sbase, vbase, bs_slot, slot, rscale_slot_stride, row0, out_features,
             ps, ms, vs, t_2d, w_2d, z_i32, z_i64, z_u8, z_u64, bpr, smem_bpr, nw, active_m,
@@ -610,7 +613,7 @@ def moe_trellis_int8_batched_amd_kernel(
     bs_slot = slot * bscale_slot_stride
     pid_k = gl.program_id(2) if is_splitk else gl.full((), 0, gl.int32)
 
-    smem_bpr: gl.constexpr = 4 if bpr == 4 else (8 if bpr == 8 else 16)
+    smem_bpr: gl.constexpr = 4 if bpr <= 4 else (8 if bpr <= 8 else 16)
     smem_short_rows: gl.constexpr = 4 if block_m <= 4 else 8
     smem_lds_rows: gl.constexpr = 64 if (block_m * smem_bpr > 64) else (block_m * smem_bpr)
     if mode == 0:

@@ -22,7 +22,7 @@ from piper_kernels.weights.trellis._amd.b64 import (
     extract_u8,
     load_b64_evict,
     load_b64_row_meta,
-    load_bscales_u32_4,
+    load_bscales_packed,
     load_row_offset_span,
     load_validated_row_meta,
     load_validated_slot_base,
@@ -42,7 +42,7 @@ from ...kernels._tile_helpers import (
 
 FUSED_DOWN_COOP_WARPS_K = 4
 FUSED_DOWN_COOP_ROWS_PER_CTA = 4
-FUSED_UP_SWIGLU_WARPS = 4
+M1_UP_LDS_WARPS = 4
 
 
 @gluon.jit
@@ -757,6 +757,7 @@ def _decode_pipelined_row(
     bs_words,
     bpr: gl.constexpr,
     has_next_row: gl.constexpr,
+    block_scales_ptr,
     bscale_u32,
     row_offsets_ptr,
     sob,
@@ -800,7 +801,7 @@ def _decode_pipelined_row(
             rel1, wb1, sbase, row_ok, bpr, t_2d, z_i32, z_i64, True, has_row_offsets
         )
         base1, wpb1_64 = rw1 + loff1, wpb1.to(gl.int64)
-        bs1 = load_bscales_u32_4(bscale_u32, (bs_slot + next_row_safe * bpr) >> 2, bpr // 4)
+        bs1 = load_bscales_packed(block_scales_ptr, bscale_u32, bs_slot + next_row_safe * bpr, bpr)
     else:
         ne1, base1, wpb1, wpb1_64, sb1 = ne, base, wpb, wpb64, sb
         bs1 = bs_words
@@ -820,7 +821,7 @@ def _decode_pipelined_row(
 
 @gluon.jit(
     do_not_specialize=[
-        "inter_size",
+        "out_features",
         "bitstreams_bytes",
         "bscale_slot_stride",
         "rscale_slot_stride",
@@ -837,7 +838,7 @@ def _decode_pipelined_row(
         "up_bias",
     ]
 )
-def moe_trellis_int8_dot4_up_swiglu_amd_kernel(
+def moe_trellis_int8_dot4_up_lds_amd_kernel(
     xq_u32_ptr,
     x_scale_ptr,
     bitstreams_ptr,
@@ -848,7 +849,7 @@ def moe_trellis_int8_dot4_up_swiglu_amd_kernel(
     topk_ids_ptr,
     expert_to_slot_ptr,
     output_ptr,
-    inter_size,
+    out_features,
     bitstreams_bytes,
     bscale_slot_stride,
     rscale_slot_stride,
@@ -864,6 +865,8 @@ def moe_trellis_int8_dot4_up_swiglu_amd_kernel(
     gate_alpha,
     up_bias,
     bpr: gl.constexpr,
+    rpw: gl.constexpr,
+    fuse_swiglu: gl.constexpr,
     has_slot_map: gl.constexpr,
     up_first: gl.constexpr = False,
     is_clamped: gl.constexpr = False,
@@ -871,15 +874,19 @@ def moe_trellis_int8_dot4_up_swiglu_amd_kernel(
     logical_dtype_kind: gl.constexpr = "bf16",
     has_row_offsets: gl.constexpr = True,
 ):
-    """Fused 4-warp RDNA4 ``bs=256`` Trellis ``up_proj`` + SwiGLU (variable-row native).
+    """Unified 4-warp RDNA4 ``bs=256`` LDS-cached Trellis ``M=1`` ``up_proj`` (``bpr in 3..16``).
 
-    Caches ``x_q`` in compact LDS (``1..4 KiB``) so ``ds_load_b64`` separates activation loads
-    from ``s_wait_loadcnt``, keeping a 3-block-ahead cold-DRAM weight pipeline continuously in
-    flight across ``gate -> up`` with deferred ``up`` metadata for ``<= 64`` VGPRs (32 waves/CU).
+    Caches ``x_q`` in compact LDS (``1..4 KiB``) with a 3-block-ahead cold-DRAM weight pipeline
+    across rows. When ``fuse_swiglu`` is True, pipelines ``gate -> up`` (``rpw == 1``) and writes
+    FP32 SwiGLU output; otherwise pipelines ``rpw in (1, 2, 4)`` strided rows per warp and writes
+    ``logical_dtype`` directly so 1-input activations avoid FP32 intermediate traffic.
     """
-    gl.static_assert((bpr == 4) | (bpr == 8) | (bpr == 12) | (bpr == 16))
+    gl.static_assert((bpr >= 3) & (bpr <= 16))
+    gl.static_assert((rpw == 1) | (rpw == 2) | (rpw == 4))
+    gl.static_assert((not fuse_swiglu) or (rpw == 1))
+    cta_n: gl.constexpr = 4 * rpw
     pid_n = gl.program_id(0)
-    if pid_n * 4 >= inter_size:
+    if pid_n * cta_n >= out_features:
         return
     pair = gl.program_id(1) + gl.program_id(2) * gl.num_programs(1)
     if pair >= num_pairs:
@@ -891,7 +898,7 @@ def moe_trellis_int8_dot4_up_swiglu_amd_kernel(
         return
 
     _, t_2d, w_ids, w_2d, z_i32, z_i64, z_u8, z_u64 = gluon_wave32_basis(4)
-    col = pid_n * 4 + w_ids
+    col0 = pid_n * cta_n + w_ids
     sob, boff, vbase, sbase = load_validated_slot_base(
         slot_offsets_ptr, row_offsets_ptr, slot, roff_slot_stride, bitstreams_bytes - 8, True, 256,
         slot_byte_stride=slot_byte_stride, has_row_offsets=has_row_offsets,
@@ -899,54 +906,78 @@ def moe_trellis_int8_dot4_up_swiglu_amd_kernel(
     bs_u32 = bitstreams_ptr.to(gl.pointer_type(gl.uint32))
     xq_u64 = xq_u32_ptr.to(gl.pointer_type(gl.uint64))
     bscale_u32 = block_scales_ptr.to(gl.pointer_type(gl.uint32))
+    bs_slot = slot * bscale_slot_stride
 
-    # Kick off first-row metadata + 3-block cold-DRAM weight prefetch before LDS barrier.
-    col_ok, col_safe, ne0, rw0, loff0, wpb0, wpb0_64, sb0 = load_b64_row_meta(
-        row_offsets_ptr, sob, col, inter_size, boff, sbase, vbase, bpr, t_2d, z_i32, z_i64, True,
+    # Kick off first-row metadata, block scales, and 3-block cold-DRAM weight prefetch before sync.
+    col_ok, col_safe, ne, rw0, loff0, wpb, wpb64, sb = load_b64_row_meta(
+        row_offsets_ptr, sob, col0, out_features, boff, sbase, vbase, bpr, t_2d, z_i32, z_i64, True,
         uniform_bpb=uniform_bpb, has_row_offsets=has_row_offsets,
     )  # fmt: skip
-    base0 = rw0 + loff0
-    up_safe = col_safe + inter_size.to(gl.int64)
-    w0 = load_b64_evict(bs_u32, base0)
-    w1 = load_b64_evict(bs_u32, base0 + wpb0_64)
-    w2 = load_b64_evict(bs_u32, base0 + 2 * wpb0_64)
+    base = rw0 + loff0
+    bs_words = load_bscales_packed(block_scales_ptr, bscale_u32, bs_slot + col_safe * bpr, bpr)
+    w0 = load_b64_evict(bs_u32, base)
+    w1 = load_b64_evict(bs_u32, base + wpb64)
+    w2 = load_b64_evict(bs_u32, base + 2 * wpb64)
 
-    smem_bpr: gl.constexpr = 4 if bpr == 4 else (8 if bpr == 8 else 16)
+    smem_bpr: gl.constexpr = 4 if bpr <= 4 else (8 if bpr <= 8 else 16)
     smem_lay: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [1, 0])
     smem_xq = gl.allocate_shared_memory(gl.uint64, [smem_bpr, 32], smem_lay)
     token_idx = (pair // top_k).to(gl.int64)
     load_xq_smem_m(smem_xq, xq_u64, (token_idx,), w_2d, t_2d, bpr, smem_bpr, 4, 1)
-
-    bs_slot = slot * bscale_slot_stride
-    bs0 = load_bscales_u32_4(bscale_u32, (bs_slot + col_safe * bpr) >> 2, bpr // 4)
     gl.barrier()
 
-    sum0, w0, w1, w2, ne1, base1, wpb1, wpb1_64, sb1, bs1 = _decode_pipelined_row(
-        bs_u32, smem_xq, base0, wpb0, wpb0_64, sb0, w0, w1, w2, ne0,
-        t_2d, z_i32, z_u8, z_u64, bs0, bpr, True,
-        bscale_u32, row_offsets_ptr, sob, up_safe, boff, sbase, vbase & col_ok, bs_slot, z_i64,
-        uniform_bpb=uniform_bpb, has_row_offsets=has_row_offsets,
-    )  # fmt: skip
-    sum1, _, _, _, _, _, _, _, _, _ = _decode_pipelined_row(
-        bs_u32, smem_xq, base1, wpb1, wpb1_64, sb1, w0, w1, w2, ne1,
-        t_2d, z_i32, z_u8, z_u64, bs1, bpr, False,
-        bscale_u32, row_offsets_ptr, sob, up_safe, boff, sbase, vbase & col_ok, bs_slot, z_i64,
-        uniform_bpb=uniform_bpb, has_row_offsets=has_row_offsets,
-    )  # fmt: skip
-
+    out_base = pair.to(gl.int64) * out_features.to(gl.int64)
+    rs_slot = slot * rscale_slot_stride
     xs = gl.load(x_scale_ptr + token_idx).to(gl.float32)
-    rs0 = gl.load(row_scale_ptr + slot * rscale_slot_stride + col_safe).to(gl.float32)
-    rs1 = gl.load(row_scale_ptr + slot * rscale_slot_stride + up_safe).to(gl.float32)
-    v0 = round_logical_dtype((sum0.to(gl.float32) * xs) * rs0, logical_dtype_kind)
-    v1 = round_logical_dtype((sum1.to(gl.float32) * xs) * rs1, logical_dtype_kind)
 
-    up_val = v0 if up_first else v1
-    gate_val = v1 if up_first else v0
-    act = gluon_swiglu(
-        up_val, gate_val, gate_bound, up_bound, gate_alpha, up_bias, is_clamped, has_affine
-    )
-    gl.store(
-        output_ptr + pair.to(gl.int64) * inter_size.to(gl.int64) + col_safe,
-        act.to(output_ptr.dtype.element_ty),
-        mask=col_ok,
-    )
+    if fuse_swiglu:
+        up_safe = col_safe + out_features.to(gl.int64)
+        sum0, w0, w1, w2, ne1, base1, wpb1, wpb1_64, sb1, bs1 = _decode_pipelined_row(
+            bs_u32, smem_xq, base, wpb, wpb64, sb, w0, w1, w2, ne,
+            t_2d, z_i32, z_u8, z_u64, bs_words, bpr, True,
+            block_scales_ptr, bscale_u32, row_offsets_ptr, sob, up_safe, boff, sbase,
+            vbase & col_ok, bs_slot, z_i64, uniform_bpb=uniform_bpb,
+            has_row_offsets=has_row_offsets,
+        )  # fmt: skip
+        sum1, _, _, _, _, _, _, _, _, _ = _decode_pipelined_row(
+            bs_u32, smem_xq, base1, wpb1, wpb1_64, sb1, w0, w1, w2, ne1,
+            t_2d, z_i32, z_u8, z_u64, bs1, bpr, False,
+            block_scales_ptr, bscale_u32, row_offsets_ptr, sob, up_safe, boff, sbase,
+            vbase & col_ok, bs_slot, z_i64, uniform_bpb=uniform_bpb,
+            has_row_offsets=has_row_offsets,
+        )  # fmt: skip
+        rs0 = gl.load(row_scale_ptr + rs_slot + col_safe).to(gl.float32)
+        rs1 = gl.load(row_scale_ptr + rs_slot + up_safe).to(gl.float32)
+        v0 = round_logical_dtype((sum0.to(gl.float32) * xs) * rs0, logical_dtype_kind)
+        v1 = round_logical_dtype((sum1.to(gl.float32) * xs) * rs1, logical_dtype_kind)
+        up_val = v0 if up_first else v1
+        gate_val = v1 if up_first else v0
+        act = gluon_swiglu(
+            up_val, gate_val, gate_bound, up_bound, gate_alpha, up_bias, is_clamped, has_affine
+        )
+        gl.store(output_ptr + out_base + col_safe, act.to(output_ptr.dtype.element_ty), mask=col_ok)
+    else:
+        for ri in gl.static_range(rpw):
+            if ri < rpw - 1:
+                next_col = col0 + (ri + 1) * 4
+                next_ok = next_col < out_features
+                next_safe = gl.minimum(next_col, out_features - 1).to(gl.int64)
+            else:
+                next_ok = col_ok
+                next_safe = col_safe
+            sum_r, w0, w1, w2, ne, base, wpb, wpb64, sb, bs_words = _decode_pipelined_row(
+                bs_u32, smem_xq, base, wpb, wpb64, sb, w0, w1, w2, ne,
+                t_2d, z_i32, z_u8, z_u64, bs_words, bpr, ri < rpw - 1,
+                block_scales_ptr, bscale_u32, row_offsets_ptr, sob, next_safe, boff, sbase,
+                vbase & next_ok, bs_slot, z_i64,
+                uniform_bpb=uniform_bpb, has_row_offsets=has_row_offsets,
+            )  # fmt: skip
+            rs = gl.load(row_scale_ptr + rs_slot + col_safe).to(gl.float32)
+            val = (sum_r.to(gl.float32) * xs) * rs
+            gl.store(
+                output_ptr + out_base + col_safe,
+                val.to(output_ptr.dtype.element_ty),
+                mask=col_ok,
+            )
+            col_ok = next_ok
+            col_safe = next_safe

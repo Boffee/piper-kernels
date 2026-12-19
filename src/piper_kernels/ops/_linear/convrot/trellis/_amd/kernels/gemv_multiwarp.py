@@ -31,6 +31,7 @@ from piper_kernels.weights.trellis._amd.b64 import (
     decode_b64_pair,
     decode_lds_half,
     load_b64_evict,
+    load_bscales_packed,
     load_row_base_off,
     load_validated_row_meta,
     prefetch_row_bscales_and_3blks,
@@ -280,18 +281,7 @@ def trellis_int8_dot4_splitk_gemv_amd_kernel(
     xq_base = k0_2d * 32 + t_2d.to(gl.int64)
 
     # Preload block scales & row-0 x_q BEFORE 3-block cold-DRAM weight prefetch.
-    if bpw_k == 4:
-        bs_w = gl.load(bscale_u32 + ((n64 * bpr + k0_1d) >> 2))
-    elif bpw_k == 3:
-        bs_w = (
-            gl.load(bscale_u8_ptr + n64 * bpr + k0_1d).to(gl.uint32)
-            | (gl.load(bscale_u8_ptr + n64 * bpr + k0_1d + 1).to(gl.uint32) << 8)
-            | (gl.load(bscale_u8_ptr + n64 * bpr + k0_1d + 2).to(gl.uint32) << 16)
-        )
-    else:
-        bs_w = gl.load(bscale_u8_ptr + n64 * bpr + k0_1d).to(gl.uint32) | (
-            gl.load(bscale_u8_ptr + n64 * bpr + k0_1d + 1).to(gl.uint32) << 8
-        )
+    bs_w, _, _, _ = load_bscales_packed(bscale_u8_ptr, bscale_u32, n64 * bpr + k0_1d, bpw_k)
 
     x0 = gl.load(xq_u64 + xq_base)
     x1 = gl.load(xq_u64 + xq_base + 32)
