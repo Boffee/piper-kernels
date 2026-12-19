@@ -71,7 +71,6 @@ def sampling_vocab_stats_kernel(
     has_bitmask: tl.constexpr,
     penalty_state_mode: tl.constexpr,
     has_state_indices: tl.constexpr,
-    accelerator_backend: tl.constexpr,
     need_sum_exp: tl.constexpr,
     need_hist: tl.constexpr,
     block_v: tl.constexpr,
@@ -162,7 +161,6 @@ def sampling_vocab_stats_kernel(
             has_bitmask=has_bitmask,
             penalty_state_mode=penalty_state_mode,
             has_intra_round=is_verify,
-            accelerator_backend=accelerator_backend,
             block_v=block_v,
         )
         tile_max = tl.max(z)
@@ -411,7 +409,6 @@ def sampling_vocab_compact_kernel(
     has_bitmask: tl.constexpr,
     penalty_state_mode: tl.constexpr,
     has_state_indices: tl.constexpr,
-    accelerator_backend: tl.constexpr,
     block_v: tl.constexpr,
     compact_cap: tl.constexpr,
 ):
@@ -495,7 +492,6 @@ def sampling_vocab_compact_kernel(
             has_bitmask=has_bitmask,
             penalty_state_mode=penalty_state_mode,
             has_intra_round=is_verify,
-            accelerator_backend=accelerator_backend,
             block_v=block_v,
         )
         tile_max = tl.max(z)

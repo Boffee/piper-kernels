@@ -9,8 +9,8 @@ from __future__ import annotations
 
 import triton
 import triton.language as tl
+from triton.language.extra import libdevice
 
-from piper_kernels._input_activations.kernels import apply_input_softcap
 from piper_kernels._triton.primitives import (
     f32_to_sortable_u32,
     unpack_f32_topk_key,
@@ -260,13 +260,14 @@ def _apply_logit_transforms(
     valid,
     logit_scale,
     logit_softcap,
-    accelerator_backend: tl.constexpr,
 ):
     """Apply optional FP32 ``logit_scale`` then ``logit_softcap`` (preserving ``-inf`` OOB)."""
     if logit_scale is not None:
         z = z * logit_scale
     if logit_softcap is not None:
-        z = apply_input_softcap(z, logit_softcap, accelerator_backend)
+        # Use exact libdevice.tanh on both CUDA and HIP rather than PTX tanh.approx.f32 (~2^-17
+        # error), which flips BF16 rounding midpoints and shifts softmax/CDF draws on large vocabs.
+        z = logit_softcap * libdevice.tanh(z / logit_softcap)
     if (logit_scale is not None) or (logit_softcap is not None):
         z = tl.where(valid, z, -float("inf"))
     return z
@@ -291,7 +292,6 @@ def _load_penalized_scaled_tile(  # noqa: C901 - fused sampling penalty helper
     has_bitmask: tl.constexpr,
     penalty_state_mode: tl.constexpr,
     has_intra_round: tl.constexpr,
-    accelerator_backend: tl.constexpr,
     block_v: tl.constexpr,
 ):
     """Load one ``[block_v // 32, 32]`` tile with coalesced bit masks and idempotent draft rules."""
@@ -306,13 +306,7 @@ def _load_penalized_scaled_tile(  # noqa: C901 - fused sampling penalty helper
         0.0 if ((logit_scale is not None) or (logit_softcap is not None)) else -float("inf")
     )
     z = tl.load(logits_row_ptr + offs_i64, mask=valid, other=load_other).to(tl.float32)
-    z = _apply_logit_transforms(
-        z,
-        valid,
-        logit_scale,
-        logit_softcap,
-        accelerator_backend=accelerator_backend,
-    )
+    z = _apply_logit_transforms(z, valid, logit_scale, logit_softcap)
 
     if has_bitmask:
         w_valid = (w_offs * 32) < vocab_size

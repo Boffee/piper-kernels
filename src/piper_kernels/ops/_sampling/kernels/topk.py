@@ -38,7 +38,6 @@ def _load_topk_logits_tile(
     vocab_size,
     logit_scale,
     logit_softcap,
-    accelerator_backend: tl.constexpr,
     block_v: tl.constexpr,
 ):
     offs = tile_idx * block_v + tl.arange(0, block_v)
@@ -47,9 +46,7 @@ def _load_topk_logits_tile(
         0.0 if ((logit_scale is not None) or (logit_softcap is not None)) else -float("inf")
     )
     z = tl.load(logits_row_ptr + offs.to(tl.int64), mask=valid, other=load_other).to(tl.float32)
-    z = _apply_logit_transforms(
-        z, valid, logit_scale, logit_softcap, accelerator_backend=accelerator_backend
-    )
+    z = _apply_logit_transforms(z, valid, logit_scale, logit_softcap)
     return z, offs, valid
 
 
@@ -80,7 +77,6 @@ def sampling_topk_stats_kernel(
     logit_scale,
     logit_softcap,
     need_hist: tl.constexpr,
-    accelerator_backend: tl.constexpr,
     block_v: tl.constexpr,
     hist_bins: tl.constexpr,
     bin_scale: tl.constexpr,
@@ -106,7 +102,6 @@ def sampling_topk_stats_kernel(
             vocab_size,
             logit_scale,
             logit_softcap,
-            accelerator_backend=accelerator_backend,
             block_v=block_v,
         )
         tile_max = tl.max(z)
@@ -255,7 +250,6 @@ def sampling_topk_compact_kernel(
     stride_logits_row,
     logit_scale,
     logit_softcap,
-    accelerator_backend: tl.constexpr,
     block_v: tl.constexpr,
     compact_cap: tl.constexpr,
 ):
@@ -279,7 +273,6 @@ def sampling_topk_compact_kernel(
             vocab_size,
             logit_scale,
             logit_softcap,
-            accelerator_backend=accelerator_backend,
             block_v=block_v,
         )
         tile_max = tl.max(z)
@@ -339,7 +332,6 @@ def sampling_topk_fallback_kernel(
     stride_logits_row,
     logit_scale,
     logit_softcap,
-    accelerator_backend: tl.constexpr,
     fast_k: tl.constexpr,
     compact_cap: tl.constexpr,
     block_v: tl.constexpr,
@@ -382,7 +374,6 @@ def sampling_topk_fallback_kernel(
             has_bitmask=False,
             penalty_state_mode=0,
             has_intra_round=False,
-            accelerator_backend=accelerator_backend,
             include_infs=True,
             block_v=block_v,
             radix_bins=radix_bins,
@@ -403,7 +394,6 @@ def sampling_topk_fallback_kernel(
                 vocab_size,
                 logit_scale,
                 logit_softcap,
-                accelerator_backend=accelerator_backend,
                 block_v=block_v,
             )
             u32 = f32_to_sortable_u32(z)

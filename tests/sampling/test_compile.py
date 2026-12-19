@@ -158,9 +158,7 @@ def _sampling_kernel_cases(
     reduce_opts: dict[str, object] = {"num_warps": plan.reduce_warps}
     fallback_opts: dict[str, object] = {"num_warps": plan.fallback_warps}
     no_xform = ("logit_scale", "logit_softcap")
-    backend_const: dict[str, object] = {"accelerator_backend": acc_target.backend}
     step_consts: dict[str, object] = {
-        **backend_const,
         "has_valid_len": False,
         "is_ragged": False,
         "has_bitmask": False,
@@ -206,7 +204,6 @@ def _sampling_kernel_cases(
             f"topk_stats_hist={need_hist}",
             sampling_topk_stats_kernel,
             {
-                **backend_const,
                 "need_hist": need_hist,
                 "block_v": plan.block_v,
                 "hist_bins": HIST_BINS,
@@ -250,7 +247,7 @@ def _sampling_kernel_cases(
     _add_xform(
         "topk_compact",
         sampling_topk_compact_kernel,
-        {**backend_const, "block_v": plan.block_v, "compact_cap": COMPACT_CAP},
+        {"block_v": plan.block_v, "compact_cap": COMPACT_CAP},
         compact_opts,
     )
     cases.append(
@@ -266,7 +263,6 @@ def _sampling_kernel_cases(
         "topk_fallback",
         sampling_topk_fallback_kernel,
         {
-            **backend_const,
             "fast_k": FAST_TOP_K,
             "compact_cap": COMPACT_CAP,
             "block_v": plan.fallback_block_v,
@@ -294,7 +290,6 @@ def _sampling_kernel_cases(
         "vocab_compact",
         sampling_vocab_compact_kernel,
         {
-            **backend_const,
             "is_verify": False,
             "is_ragged": False,
             "has_bitmask": False,
@@ -311,7 +306,6 @@ def _sampling_kernel_cases(
         "sample_fallback",
         sampling_sample_fallback_kernel,
         {
-            **backend_const,
             "is_ragged": False,
             "has_bitmask": False,
             "penalty_state_mode": 0,
@@ -434,8 +428,8 @@ def test_offline_sampling_amd_compile_zero_spills() -> None:
     acc_target = AcceleratorTarget.from_compiler_target(target)
     for label, source, options in _sampling_kernel_cases(acc_target):
         # Baseline verify_fallback_sample dense on gfx1201 has 2 SGPR spills (4 with block
-        # residual_scale, 6 with both logit_scale + logit_softcap); all other 20 kernels
-        # enforce 0 SGPR spills (and all 22 kernels enforce 0 VGPR / 0 scratch spills).
+        # residual_scale, 6 with both logit_scale + logit_softcap); all other 22 kernels
+        # enforce 0 SGPR spills (and all 24 kernels enforce 0 VGPR / 0 scratch spills).
         max_sgpr = (
             6
             if label == "verify_fallback_sample_block_dense_scale_softcap"

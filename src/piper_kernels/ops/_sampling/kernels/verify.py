@@ -335,7 +335,6 @@ def sampling_verify_fallback_thresholds_kernel(
     has_bitmask: tl.constexpr,
     penalty_state_mode: tl.constexpr,
     has_state_indices: tl.constexpr,
-    accelerator_backend: tl.constexpr,
     block_v: tl.constexpr,
     radix_bins: tl.constexpr,
 ):
@@ -429,7 +428,6 @@ def sampling_verify_fallback_thresholds_kernel(
         has_bitmask=has_bitmask,
         penalty_state_mode=penalty_state_mode,
         has_intra_round=True,
-        accelerator_backend=accelerator_backend,
         block_v=block_v,
         radix_bins=radix_bins,
     )
@@ -470,7 +468,6 @@ def sampling_verify_fallback_thresholds_kernel(
             has_bitmask=has_bitmask,
             penalty_state_mode=penalty_state_mode,
             has_intra_round=True,
-            accelerator_backend=accelerator_backend,
             block_v=block_v,
         )
         surv_sum += tl.sum(w_tile, axis=0)
@@ -536,7 +533,6 @@ def sampling_verify_block_residual_fallback_kernel(
     has_bitmask: tl.constexpr,
     penalty_state_mode: tl.constexpr,
     has_state_indices: tl.constexpr,
-    accelerator_backend: tl.constexpr,
     block_v: tl.constexpr,
 ):
     """Guarded fallback: exact block-verify residual mass for unresolved dense draft steps."""
@@ -667,7 +663,6 @@ def sampling_verify_block_residual_fallback_kernel(
             has_bitmask=has_bitmask,
             penalty_state_mode=penalty_state_mode,
             has_intra_round=True,
-            accelerator_backend=accelerator_backend,
             block_v=block_v,
         )
         if tl.max(w_raw) > 0.0:
@@ -906,7 +901,6 @@ def sampling_verify_fallback_sample_kernel(
     has_bitmask: tl.constexpr,
     penalty_state_mode: tl.constexpr,
     has_state_indices: tl.constexpr,
-    accelerator_backend: tl.constexpr,
     block_verification: tl.constexpr,
     block_v: tl.constexpr,
 ):
@@ -1029,7 +1023,6 @@ def sampling_verify_fallback_sample_kernel(
         has_draft_probs=has_draft_probs,
         has_bitmask=has_bitmask,
         penalty_state_mode=penalty_state_mode,
-        accelerator_backend=accelerator_backend,
         block_v=block_v,
         use_block_scale=(block_verification and has_draft_probs),
     )

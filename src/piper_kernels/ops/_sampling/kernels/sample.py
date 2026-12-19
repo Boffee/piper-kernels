@@ -66,7 +66,6 @@ def sampling_sample_fallback_kernel(
     has_bitmask: tl.constexpr,
     penalty_state_mode: tl.constexpr,
     has_state_indices: tl.constexpr,
-    accelerator_backend: tl.constexpr,
     block_v: tl.constexpr,
     radix_bins: tl.constexpr,
 ):
@@ -154,7 +153,6 @@ def sampling_sample_fallback_kernel(
         has_bitmask=has_bitmask,
         penalty_state_mode=penalty_state_mode,
         has_intra_round=False,
-        accelerator_backend=accelerator_backend,
         block_v=block_v,
         radix_bins=radix_bins,
     )
@@ -192,7 +190,6 @@ def sampling_sample_fallback_kernel(
         has_draft_probs=False,
         has_bitmask=has_bitmask,
         penalty_state_mode=penalty_state_mode,
-        accelerator_backend=accelerator_backend,
         block_v=block_v,
     )
     tl.store(out_ids_ptr + row_i64, chosen_id)

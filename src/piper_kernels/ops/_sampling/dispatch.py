@@ -150,12 +150,10 @@ class VocabPipelineResult:
 def _logit_transform_kwargs(
     logit_scale: float | None,
     logit_softcap: float | None,
-    accelerator_backend: str,
 ) -> dict[str, object]:
     return {
         "logit_scale": None if (logit_scale is None or logit_scale == 1.0) else float(logit_scale),
         "logit_softcap": None if logit_softcap is None else float(logit_softcap),
-        "accelerator_backend": accelerator_backend,
     }
 
 
@@ -164,8 +162,6 @@ def _build_step_kwargs(
     controls: SamplingControls,
     ctrl_tensors: tuple[torch.Tensor | None, ...],
     ctrl_row_mask: int,
-    *,
-    accelerator_backend: str,
 ) -> dict[str, object]:
     temp_t, _topk_t, _topp_t, _minp_t, pres_t, freq_t, rep_t, _seed_t, _pos_t = ctrl_tensors
     return {
@@ -195,9 +191,7 @@ def _build_step_kwargs(
         "has_bitmask": step.bitmask is not None,
         "penalty_state_mode": step.state_mode,
         "has_state_indices": step.has_idx,
-        **_logit_transform_kwargs(
-            controls.logit_scale, controls.logit_softcap, accelerator_backend
-        ),
+        **_logit_transform_kwargs(controls.logit_scale, controls.logit_softcap),
     }
 
 
@@ -208,7 +202,6 @@ def run_vocab_pipeline(
     ctrl_row_mask: int,
     *,
     plan: SamplingPlan,
-    accelerator_backend: str,
 ) -> VocabPipelineResult:
     """Allocate shared scratch buffers and launch the 2-pass vocab pipeline."""
     device = step.logits.device
@@ -264,9 +257,7 @@ def run_vocab_pipeline(
         gmax_buf = gsum_buf = cnt_buf = tau_buf = fb_bounds_buf = None
         cand_keys = resolved_buf = top_ids = top_probs = p_draft = None
 
-    step_kwargs = _build_step_kwargs(
-        step, controls, ctrl_tensors, ctrl_row_mask, accelerator_backend=accelerator_backend
-    )
+    step_kwargs = _build_step_kwargs(step, controls, ctrl_tensors, ctrl_row_mask)
     has_valid_len = step.valid_len is not None
 
     with device_context(device):
@@ -451,9 +442,7 @@ def launch_top_k_top_p_sample(
         idx_t=idx_t,
         has_idx=has_idx,
     )
-    pipe = run_vocab_pipeline(
-        step, controls, ctrl_tensors, ctrl_row_mask, plan=plan, accelerator_backend=target.backend
-    )
+    pipe = run_vocab_pipeline(step, controls, ctrl_tensors, ctrl_row_mask, plan=plan)
     assert pipe.out_ids is not None
     assert pipe.out_probs is not None
     if controls.need_stochastic:
@@ -514,7 +503,7 @@ def launch_vocab_topk(
         sm_count=device_sm_count(device),
         backend=backend,
     )
-    transform_kwargs = _logit_transform_kwargs(logit_scale, logit_softcap, target.backend)
+    transform_kwargs = _logit_transform_kwargs(logit_scale, logit_softcap)
 
     chunk_max = torch.empty((num_rows, plan.num_chunks), device=device, dtype=torch.float32)
     chunk_arg = torch.empty((num_rows, plan.num_chunks), device=device, dtype=torch.int64)
@@ -694,9 +683,7 @@ def launch_speculative_verify(  # noqa: PLR0913 - validated verify operand surfa
         stride_bm_k=stride_bm_k,
         is_verify=True,
     )
-    pipe = run_vocab_pipeline(
-        step, controls, ctrl_tensors, ctrl_row_mask, plan=plan, accelerator_backend=target.backend
-    )
+    pipe = run_vocab_pipeline(step, controls, ctrl_tensors, ctrl_row_mask, plan=plan)
 
     need_stoch = controls.need_stochastic
     has_block_dense = block_verification and need_stoch and dp_t is not None
