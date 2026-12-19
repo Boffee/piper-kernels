@@ -28,6 +28,7 @@ class ValidatedGdnArgs:
     norm_eps: float | None
     norm_weight_offset: float | None
     conv_weight_2d: torch.Tensor | None
+    decay_lower_bound: float | None = None
 
 
 def _check_ge_sym(
@@ -300,11 +301,29 @@ def validate_causal_conv1d(
     return weight_2d, state_len
 
 
-def _validate_gdn_gate_3d(
+def _validate_decay_lower_bound(
+    decay_lower_bound: float | None,
+    *,
+    operator: str,
+) -> float | None:
+    if decay_lower_bound is None:
+        return None
+    resolved = validate_finite_float(
+        decay_lower_bound,
+        f"{operator} decay_lower_bound must be a finite float <= 0",
+    )
+    if torch.compiler.is_compiling() or isinstance(resolved, torch.SymFloat):
+        torch._check(resolved <= 0.0, lambda: f"{operator} decay_lower_bound must be <= 0")
+    elif resolved > 0.0:
+        raise ValueError(f"{operator} decay_lower_bound must be <= 0, got {resolved}")
+    return resolved
+
+
+def _validate_gdn_gate(
     tensor: torch.Tensor,
     *,
     name: str,
-    shape: tuple[int | torch.SymInt, int | torch.SymInt, int | torch.SymInt],
+    shape: tuple[int | torch.SymInt, ...],
     dtype: torch.dtype,
     device: torch.device,
 ) -> None:
@@ -313,8 +332,95 @@ def _validate_gdn_gate_3d(
         raise ValueError(f"{name} must be on {device}, got {tensor.device}")
     if tensor.dtype not in (dtype, torch.float32):
         raise ValueError(f"{name} dtype must match query ({dtype}) or float32, got {tensor.dtype}")
-    if tensor.ndim != 3 or tuple(tensor.shape) != shape:
+    if tensor.ndim != len(shape) or tuple(tensor.shape) != shape:
         raise ValueError(f"{name} must have shape {list(shape)}, got {tuple(tensor.shape)}")
+
+
+def _validate_gdn_key(
+    key: torch.Tensor,
+    *,
+    batch: int | torch.SymInt,
+    seq_len: int | torch.SymInt,
+    h_k: int | torch.SymInt,
+    d_k: int | torch.SymInt,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> tuple[int | torch.SymInt, bool]:
+    require_strided(key, name="key")
+    if key.device != device or key.dtype is not dtype:
+        raise ValueError(
+            f"key must match query device ({device}) and dtype ({dtype}), "
+            f"got {key.device}, {key.dtype}"
+        )
+    if key.ndim == 4:
+        if tuple(key.shape) != (batch, seq_len, h_k, d_k):
+            raise ValueError(
+                f"key must match query shape {(batch, seq_len, h_k, d_k)} or "
+                f"[{batch}, {seq_len}, {h_k}, n_h, {d_k}], got {tuple(key.shape)}"
+            )
+        return 1, False
+    if key.ndim == 5:
+        if (
+            key.shape[0] != batch
+            or key.shape[1] != seq_len
+            or key.shape[2] != h_k
+            or key.shape[4] != d_k
+        ):
+            raise ValueError(
+                f"key must have shape [{batch}, {seq_len}, {h_k}, n_h, {d_k}], "
+                f"got {tuple(key.shape)}"
+            )
+        n_h = key.shape[3]
+        _check_positive_dim(n_h, "key n_h")
+        return n_h, True
+    raise ValueError(
+        f"key must have shape [{batch}, {seq_len}, {h_k}, {d_k}] or "
+        f"[{batch}, {seq_len}, {h_k}, n_h, {d_k}], got {tuple(key.shape)}"
+    )
+
+
+def _validate_gdn_value(
+    value: torch.Tensor,
+    *,
+    batch: int | torch.SymInt,
+    seq_len: int | torch.SymInt,
+    h_k: int | torch.SymInt,
+    n_h: int | torch.SymInt,
+    is_5d: bool,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> tuple[int | torch.SymInt, int | torch.SymInt]:
+    require_strided(value, name="value")
+    if value.device != device or value.dtype is not dtype:
+        raise ValueError(
+            f"value must match query device ({device}) and dtype ({dtype}), "
+            f"got {value.device}, {value.dtype}"
+        )
+    if is_5d:
+        if (
+            value.ndim != 5
+            or value.shape[0] != batch
+            or value.shape[1] != seq_len
+            or value.shape[3] != n_h
+        ):
+            raise ValueError(
+                f"value must have shape [{batch}, {seq_len}, h_v, {n_h}, d_v], "
+                f"got {tuple(value.shape)}"
+            )
+        h_v, d_v = value.shape[2], value.shape[4]
+    else:
+        if value.ndim != 4 or value.shape[0] != batch or value.shape[1] != seq_len:
+            raise ValueError(
+                f"value must have shape [{batch}, {seq_len}, h_v, d_v], got {tuple(value.shape)}"
+            )
+        h_v, d_v = value.shape[2], value.shape[3]
+    _check_positive_dim(h_v, "value h_v")
+    _check_positive_dim(d_v, "value d_v")
+    if isinstance(h_v, torch.SymInt) or isinstance(h_k, torch.SymInt):
+        torch._check(h_v % h_k == 0, lambda: "value h_v must be divisible by query h_k")
+    elif h_v % h_k != 0:
+        raise ValueError(f"value h_v ({h_v}) must be divisible by query h_k ({h_k})")
+    return h_v, d_v
 
 
 def _validate_gdn_qkv_and_gates(
@@ -330,6 +436,8 @@ def _validate_gdn_qkv_and_gates(
     int | torch.SymInt,
     int | torch.SymInt,
     int | torch.SymInt,
+    int | torch.SymInt,
+    bool,
 ]:
     require_strided(query, name="query")
     if query.ndim != 4:
@@ -344,38 +452,29 @@ def _validate_gdn_qkv_and_gates(
     _check_positive_dim(h_k, "query h_k")
     _check_positive_dim(d_k, "query d_k")
 
-    require_strided(key, name="key")
-    if key.device != device or key.dtype is not dtype or tuple(key.shape) != tuple(query.shape):
-        raise ValueError(
-            f"key must match query device ({device}), dtype ({dtype}), and shape "
-            f"{tuple(query.shape)}, got {key.device}, {key.dtype}, {tuple(key.shape)}"
-        )
+    n_h, is_5d = _validate_gdn_key(
+        key, batch=batch, seq_len=seq_len, h_k=h_k, d_k=d_k, device=device, dtype=dtype
+    )
+    h_v, d_v = _validate_gdn_value(
+        value,
+        batch=batch,
+        seq_len=seq_len,
+        h_k=h_k,
+        n_h=n_h,
+        is_5d=is_5d,
+        device=device,
+        dtype=dtype,
+    )
 
-    require_strided(value, name="value")
-    if value.device != device or value.dtype is not dtype:
-        raise ValueError(
-            f"value must match query device ({device}) and dtype ({dtype}), "
-            f"got {value.device}, {value.dtype}"
-        )
-    if value.ndim != 4 or value.shape[0] != batch or value.shape[1] != seq_len:
-        raise ValueError(
-            f"value must have shape [{batch}, {seq_len}, h_v, d_v], got {tuple(value.shape)}"
-        )
-    h_v = value.shape[2]
-    d_v = value.shape[3]
-    _check_positive_dim(h_v, "value h_v")
-    _check_positive_dim(d_v, "value d_v")
-    if isinstance(h_v, torch.SymInt) or isinstance(h_k, torch.SymInt):
-        torch._check(h_v % h_k == 0, lambda: "value h_v must be divisible by query h_k")
-    elif h_v % h_k != 0:
-        raise ValueError(f"value h_v ({h_v}) must be divisible by query h_k ({h_k})")
-
-    gate_shape = (batch, seq_len, h_v)
-    _validate_gdn_gate_3d(beta, name="beta", shape=gate_shape, dtype=dtype, device=device)
+    g_shape: tuple[int | torch.SymInt, ...] = (batch, seq_len, h_v)
+    beta_shape: tuple[int | torch.SymInt, ...] = (
+        (batch, seq_len, h_v, n_h) if is_5d else (batch, seq_len, h_v)
+    )
+    _validate_gdn_gate(beta, name="beta", shape=beta_shape, dtype=dtype, device=device)
     if g is not None:
-        _validate_gdn_gate_3d(g, name="g", shape=gate_shape, dtype=dtype, device=device)
+        _validate_gdn_gate(g, name="g", shape=g_shape, dtype=dtype, device=device)
 
-    return batch, seq_len, h_k, d_k, h_v, d_v
+    return batch, seq_len, h_k, d_k, h_v, d_v, n_h, is_5d
 
 
 def _validate_pending_writeback_mutability(
@@ -429,13 +528,15 @@ def _validate_gdn_pending(  # noqa: PLR0913 - pending replay + writeback checks
         int | torch.SymInt,
         int | torch.SymInt,
         int | torch.SymInt,
+        int | torch.SymInt,
     ],
+    is_5d: bool,
     seq_len: int | torch.SymInt,
     update_pending: bool,
     dtype: torch.dtype,
     device: torch.device,
 ) -> None:
-    batch, h_k, d_k, h_v, d_v = dims
+    batch, h_k, d_k, h_v, d_v, n_h = dims
     core = (pending_key, pending_value, pending_beta, pending_len)
     provided = sum(t is not None for t in core)
     if provided == 0:
@@ -462,17 +563,17 @@ def _validate_gdn_pending(  # noqa: PLR0913 - pending replay + writeback checks
     assert pending_len is not None
 
     require_strided(pending_key, name="pending_key")
+    expected_pk_tail = (h_k, n_h, d_k) if is_5d else (h_k, d_k)
     if (
         pending_key.device != device
         or pending_key.dtype is not dtype
-        or pending_key.ndim != 4
+        or pending_key.ndim != (5 if is_5d else 4)
         or pending_key.shape[0] != batch
-        or pending_key.shape[2] != h_k
-        or pending_key.shape[3] != d_k
+        or tuple(pending_key.shape[2:]) != expected_pk_tail
     ):
         raise ValueError(
             f"pending_key must match device ({device}), dtype ({dtype}), and shape "
-            f"[{batch}, pending_cap, {h_k}, {d_k}], got {tuple(pending_key.shape)}"
+            f"{[batch, 'pending_cap', *expected_pk_tail]}, got {tuple(pending_key.shape)}"
         )
     p_cap = pending_key.shape[1]
     if update_pending:
@@ -487,24 +588,26 @@ def _validate_gdn_pending(  # noqa: PLR0913 - pending replay + writeback checks
         )
 
     require_strided(pending_value, name="pending_value")
+    expected_pv_shape = (batch, p_cap, h_v, n_h, d_v) if is_5d else (batch, p_cap, h_v, d_v)
     if (
         pending_value.device != device
         or pending_value.dtype is not dtype
-        or tuple(pending_value.shape) != (batch, p_cap, h_v, d_v)
+        or tuple(pending_value.shape) != expected_pv_shape
     ):
         raise ValueError(
             f"pending_value must match device ({device}), dtype ({dtype}), and shape "
-            f"[{batch}, {p_cap}, {h_v}, {d_v}], got {tuple(pending_value.shape)}"
+            f"{list(expected_pv_shape)}, got {tuple(pending_value.shape)}"
         )
 
-    p_gate_shape = (batch, p_cap, h_v)
-    _validate_gdn_gate_3d(
-        pending_beta, name="pending_beta", shape=p_gate_shape, dtype=dtype, device=device
+    p_g_shape: tuple[int | torch.SymInt, ...] = (batch, p_cap, h_v)
+    p_beta_shape: tuple[int | torch.SymInt, ...] = (
+        (batch, p_cap, h_v, n_h) if is_5d else (batch, p_cap, h_v)
+    )
+    _validate_gdn_gate(
+        pending_beta, name="pending_beta", shape=p_beta_shape, dtype=dtype, device=device
     )
     if pending_g is not None:
-        _validate_gdn_gate_3d(
-            pending_g, name="pending_g", shape=p_gate_shape, dtype=dtype, device=device
-        )
+        _validate_gdn_gate(pending_g, name="pending_g", shape=p_g_shape, dtype=dtype, device=device)
     _validate_int32_1d(pending_len, name="pending_len", batch=batch, device=device)
     if update_pending and not torch.compiler.is_compiling():
         for name, t in (
@@ -647,6 +750,7 @@ def _validate_gdn_conv(  # noqa: PLR0913 - groups fused conv metadata validation
         int | torch.SymInt,
         int | torch.SymInt,
         int | torch.SymInt,
+        int | torch.SymInt,
     ],
     seq_len: int | torch.SymInt,
     dtype: torch.dtype,
@@ -668,8 +772,8 @@ def _validate_gdn_conv(  # noqa: PLR0913 - groups fused conv metadata validation
             )
         return None, False
 
-    batch, h_k, d_k, h_v, d_v = dims
-    conv_channels = 2 * h_k * d_k + h_v * d_v
+    batch, h_k, d_k, h_v, d_v, n_h = dims
+    conv_channels = (1 + n_h) * h_k * d_k + n_h * h_v * d_v
     weight_2d, kernel_size = _validate_conv_weight_bias(
         conv_weight, conv_bias, channels=conv_channels, dtype=dtype, device=device
     )
@@ -784,19 +888,28 @@ def validate_gated_delta_net(  # noqa: PLR0913, PLR0917 - mirrors custom_op sche
     conv_activation: str | None = "silu",
     update_pending: bool = False,
     norm_before_gate: bool = True,
+    decay_lower_bound: float | None = None,
 ) -> ValidatedGdnArgs:
     """Validate all ``gated_delta_net`` metadata before mutating any state."""
     resolved_scale, resolved_eps = _validate_gdn_scalar_flags(
         use_qk_l2norm, commit, update_pending, scale, l2norm_eps
     )
+    resolved_decay_lower_bound = _validate_decay_lower_bound(
+        decay_lower_bound, operator="gated_delta_net"
+    )
+    if resolved_decay_lower_bound is not None and g is None:
+        raise ValueError("decay_lower_bound requires g to be provided")
 
-    batch, seq_len, h_k, d_k, h_v, d_v = _validate_gdn_qkv_and_gates(query, key, value, g, beta)
+    batch, seq_len, h_k, d_k, h_v, d_v, n_h, is_5d = _validate_gdn_qkv_and_gates(
+        query, key, value, g, beta
+    )
     device = query.device
     dtype = query.dtype
 
     _validate_gdn_softplus_params(a_log, dt_bias, has_g=g is not None, h_v=h_v, device=device)
+    out_shape_ref = value.select(3, 0) if is_5d else value
     resolved_norm_eps, resolved_norm_offset = _validate_gdn_out_norm(
-        value,
+        out_shape_ref,
         norm_weight,
         norm_eps,
         norm_weight_offset,
@@ -812,7 +925,8 @@ def validate_gated_delta_net(  # noqa: PLR0913, PLR0917 - mirrors custom_op sche
         pending_beta,
         pending_len,
         has_g=g is not None,
-        dims=(batch, h_k, d_k, h_v, d_v),
+        dims=(batch, h_k, d_k, h_v, d_v, n_h),
+        is_5d=is_5d,
         seq_len=seq_len,
         update_pending=update_pending,
         dtype=dtype,
@@ -831,7 +945,7 @@ def validate_gated_delta_net(  # noqa: PLR0913, PLR0917 - mirrors custom_op sche
         conv_state_pos,
         conv_dilation,
         conv_activation,
-        dims=(batch, h_k, d_k, h_v, d_v),
+        dims=(batch, h_k, d_k, h_v, d_v, n_h),
         seq_len=seq_len,
         dtype=dtype,
         device=device,
@@ -897,6 +1011,7 @@ def validate_gated_delta_net(  # noqa: PLR0913, PLR0917 - mirrors custom_op sche
         norm_eps=resolved_norm_eps,
         norm_weight_offset=resolved_norm_offset,
         conv_weight_2d=conv_weight_2d,
+        decay_lower_bound=resolved_decay_lower_bound,
     )
 
 
@@ -905,8 +1020,12 @@ def validate_softplus_decay_gates(
     b: torch.Tensor,
     a_log: torch.Tensor,
     dt_bias: torch.Tensor | None,
-) -> None:
+    decay_lower_bound: float | None = None,
+) -> float | None:
     """Validate inputs for ``softplus_decay_gates``."""
+    resolved_lower_bound = _validate_decay_lower_bound(
+        decay_lower_bound, operator="softplus_decay_gates"
+    )
     require_strided(a, name="a", allow_neg_conj=True)
     if a.ndim < 1:
         raise ValueError(f"a must have at least 1 dimension, got shape {tuple(a.shape)}")
@@ -930,6 +1049,7 @@ def validate_softplus_decay_gates(
         _validate_head_vector_1d(
             dt_bias, name="dt_bias", num_heads=num_heads, device=device, allow_neg_conj=True
         )
+    return resolved_lower_bound
 
 
 def supports_recurrent_target(device: torch.device) -> bool:

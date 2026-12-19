@@ -567,3 +567,25 @@ def test_norm_captured_non_default_floats_single_frame_inductor_gpu() -> None:
             )
             assert out_gdn.shape == (batch, seq, 4, 64)
         assert cc_gdn.frame_count == 1
+
+        cc_gdp = CompileCounterWithBackend("inductor")
+        compiled_gdp = torch.compile(
+            lambda q, k, v, g, beta, st: gated_delta_net(
+                q, k, v, g, beta, decay_lower_bound=-4.0, norm=fixed_gdn_norm, state=st, commit=True
+            ),
+            backend=cc_gdp,
+            fullgraph=True,
+            dynamic=True,
+        )
+        for batch, seq in ((5, 7), (7, 22)):
+            st = torch.zeros(batch, 4, 64, 64, device=device, dtype=torch.float32)
+            out_gdp = compiled_gdp(
+                torch.randn(batch, seq, 2, 64, device=device, dtype=torch.bfloat16),
+                torch.randn(batch, seq, 2, 3, 64, device=device, dtype=torch.bfloat16),
+                torch.randn(batch, seq, 4, 3, 64, device=device, dtype=torch.bfloat16),
+                -torch.rand(batch, seq, 4, device=device, dtype=torch.float32) * 8.0,
+                torch.rand(batch, seq, 4, 3, device=device, dtype=torch.bfloat16),
+                st,
+            )
+            assert out_gdp.shape == (batch, seq, 4, 64)
+        assert cc_gdp.frame_count == 1

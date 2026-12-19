@@ -10,6 +10,7 @@ from functools import cache, partial
 import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels.ops import Norm
 from piper_kernels.ops._recurrent._tuning import (
     Conv1dConfig,
     Conv1dRule,
@@ -92,9 +93,7 @@ class GdnFixture:
     scale: float
     state: torch.Tensor | None
     commit: bool
-    norm_weight: torch.Tensor | None
-    norm_eps: float | None
-    norm_gate: torch.Tensor | None
+    norm: Norm | None
     state_snapshot: torch.Tensor | None = None
 
 
@@ -194,14 +193,13 @@ def make_gdn_fixture(
         if spec.has_state
         else None
     )
-    norm_weight = (
-        (0.5 + torch.rand((spec.d_v,), generator=gen)).to(device=dev, dtype=dtype)
-        if spec.has_rms_norm
-        else None
-    )
-    norm_gate = (
-        (torch.randn((spec.batch, spec.seq_len, spec.h_v, spec.d_v), generator=gen) * 0.25).to(
-            device=dev, dtype=dtype
+    norm = (
+        Norm.rms(
+            (0.5 + torch.rand((spec.d_v,), generator=gen)).to(device=dev, dtype=dtype),
+            eps=1e-6,
+            gate=(
+                torch.randn((spec.batch, spec.seq_len, spec.h_v, spec.d_v), generator=gen) * 0.25
+            ).to(device=dev, dtype=dtype),
         )
         if spec.has_rms_norm
         else None
@@ -215,9 +213,7 @@ def make_gdn_fixture(
         scale=spec.d_k**-0.5,
         state=state,
         commit=spec.commit,
-        norm_weight=norm_weight,
-        norm_eps=1e-6 if spec.has_rms_norm else None,
-        norm_gate=norm_gate,
+        norm=norm,
         state_snapshot=state.clone() if (state is not None and spec.commit) else None,
     )
 
@@ -240,9 +236,7 @@ def run_gdn_fixture(fix: GdnFixture, backend: RecurrentBackend) -> torch.Tensor:
         scale=fix.scale,
         use_qk_l2norm=True,
         l2norm_eps=1e-6,
-        norm_weight=fix.norm_weight,
-        norm_eps=fix.norm_eps,
-        norm_gate=fix.norm_gate,
+        norm=fix.norm,
         state=fix.state,
         state_indices=None,
         pending_key=None,

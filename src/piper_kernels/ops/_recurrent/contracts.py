@@ -68,6 +68,7 @@ class GdnChunkInputs:
     dtype: GdnDtypeKey
     block_k: int
     d_v: int
+    is_multi_step: bool = False
 
 
 @dataclass(frozen=True, slots=True)

@@ -253,6 +253,17 @@ def _l2_normalize_f32(x: torch.Tensor, eps: float) -> torch.Tensor:
     return x * torch.rsqrt((x * x).sum(dim=-1, keepdim=True) + eps)
 
 
+def _gdn_rank1_update_f32(
+    s: torch.Tensor,
+    k_t: torch.Tensor,
+    v_t: torch.Tensor,
+    beta_t: torch.Tensor,
+) -> torch.Tensor:
+    kv_mem = (s * k_t.unsqueeze(-1)).sum(dim=-2)
+    delta = (v_t - kv_mem) * beta_t.unsqueeze(-1)
+    return s + k_t.unsqueeze(-1) * delta.unsqueeze(-2)
+
+
 def _gdn_step_f32(
     s: torch.Tensor,
     k_t: torch.Tensor,
@@ -262,9 +273,11 @@ def _gdn_step_f32(
 ) -> torch.Tensor:
     if g_t is not None:
         s = s * torch.exp(g_t).unsqueeze(-1).unsqueeze(-1)
-    kv_mem = (s * k_t.unsqueeze(-1)).sum(dim=-2)
-    delta = (v_t - kv_mem) * beta_t.unsqueeze(-1)
-    return s + k_t.unsqueeze(-1) * delta.unsqueeze(-2)
+    if k_t.ndim == 4:
+        for p in range(k_t.shape[2]):
+            s = _gdn_rank1_update_f32(s, k_t[:, :, p, :], v_t[:, :, p, :], beta_t[:, :, p])
+        return s
+    return _gdn_rank1_update_f32(s, k_t, v_t, beta_t)
 
 
 def _replay_gdn_pending(
@@ -308,11 +321,17 @@ def _resolve_gdn_gates_f32(
     beta: torch.Tensor,
     a_log: torch.Tensor | None,
     dt_bias: torch.Tensor | None,
+    decay_lower_bound: float | None = None,
 ) -> tuple[torch.Tensor | None, torch.Tensor]:
     if a_log is not None:
         assert g is not None
-        return softplus_decay_gates_reference(g, beta, a_log, dt_bias)
-    return (g.to(torch.float32) if g is not None else None), beta.to(torch.float32)
+        return softplus_decay_gates_reference(
+            g, beta, a_log, dt_bias, decay_lower_bound=decay_lower_bound
+        )
+    g_f32 = g.to(torch.float32) if g is not None else None
+    if g_f32 is not None and decay_lower_bound is not None:
+        g_f32 = torch.clamp(g_f32, min=decay_lower_bound)
+    return g_f32, beta.to(torch.float32)
 
 
 def _apply_gdn_conv_reference(
@@ -329,13 +348,18 @@ def _apply_gdn_conv_reference(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     query, key, value = qkv_tensors
     batch, seq_len, h_k, d_k = query.shape
-    h_v, d_v = value.shape[2], value.shape[3]
-    qk_dim = h_k * d_k
+    is_5d = key.ndim == 5
+    n_h = key.shape[3] if is_5d else 1
+    h_v = value.shape[2]
+    d_v = value.shape[-1]
+    q_dim = h_k * d_k
+    k_dim = h_k * n_h * d_k
+    v_dim = h_v * n_h * d_v
     qkv = torch.cat(
         (
-            query.reshape(batch, seq_len, qk_dim),
-            key.reshape(batch, seq_len, qk_dim),
-            value.reshape(batch, seq_len, h_v * d_v),
+            query.reshape(batch, seq_len, q_dim),
+            key.reshape(batch, seq_len, k_dim),
+            value.reshape(batch, seq_len, v_dim),
         ),
         dim=-1,
     )
@@ -351,9 +375,9 @@ def _apply_gdn_conv_reference(
         commit=commit,
     )
     return (
-        qkv_conv[:, :, :qk_dim].view(batch, seq_len, h_k, d_k),
-        qkv_conv[:, :, qk_dim : 2 * qk_dim].view(batch, seq_len, h_k, d_k),
-        qkv_conv[:, :, 2 * qk_dim :].view(batch, seq_len, h_v, d_v),
+        qkv_conv[:, :, :q_dim].view(query.shape),
+        qkv_conv[:, :, q_dim : q_dim + k_dim].view(key.shape),
+        qkv_conv[:, :, q_dim + k_dim :].view(value.shape),
     )
 
 
@@ -387,6 +411,7 @@ def gated_delta_net_reference(  # noqa: PLR0913 - schema matches public gated_de
     *,
     a_log: torch.Tensor | None = None,
     dt_bias: torch.Tensor | None = None,
+    decay_lower_bound: float | None = None,
     scale: float | None = None,
     use_qk_l2norm: bool = True,
     l2norm_eps: float = 1e-6,
@@ -407,10 +432,10 @@ def gated_delta_net_reference(  # noqa: PLR0913 - schema matches public gated_de
     conv_activation: Literal["silu"] | None = "silu",
     update_pending: bool = False,
 ) -> torch.Tensor:
-    """Step-by-step FP32-accumulated reference for Gated DeltaNet (independent of WY algebra)."""
+    """Step-by-step FP32-accumulated reference for Gated DeltaNet / Gated DeltaProduct."""
     batch, seq_len, h_k, d_k = query.shape
     h_v = value.shape[2]
-    d_v = value.shape[3]
+    d_v = value.shape[-1]
     device = query.device
     resolved_scale = (d_k**-0.5) if scale is None else scale
     resolved_norm = (
@@ -454,7 +479,7 @@ def gated_delta_net_reference(  # noqa: PLR0913 - schema matches public gated_de
             assert pending_beta is not None
             assert pending_len is not None
             eff_pending_g, eff_pending_beta = _resolve_gdn_gates_f32(
-                pending_g, pending_beta, a_log, dt_bias
+                pending_g, pending_beta, a_log, dt_bias, decay_lower_bound=decay_lower_bound
             )
             s = _replay_gdn_pending(
                 s,
@@ -502,7 +527,9 @@ def gated_delta_net_reference(  # noqa: PLR0913 - schema matches public gated_de
                 q_f32 = q_f32.repeat_interleave(gqa_ratio, dim=2)
                 k_f32 = k_f32.repeat_interleave(gqa_ratio, dim=2)
             v_f32 = value.to(torch.float32)
-            g_f32, b_f32 = _resolve_gdn_gates_f32(g, beta, a_log, dt_bias)
+            g_f32, b_f32 = _resolve_gdn_gates_f32(
+                g, beta, a_log, dt_bias, decay_lower_bound=decay_lower_bound
+            )
 
             outputs: list[torch.Tensor] = []
             for t in range(seq_len):
@@ -549,6 +576,8 @@ def softplus_decay_gates_reference(
     b: torch.Tensor,
     a_log: torch.Tensor,
     dt_bias: torch.Tensor | None = None,
+    *,
+    decay_lower_bound: float | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Portable differentiable FP32 reference for GDN/Mamba decay and update gates."""
     with _autocast_disabled(a.device):
@@ -564,6 +593,8 @@ def softplus_decay_gates_reference(
             x = x + dt_bias.to(torch.float32)
         softplus_x = F.softplus(x, beta=1.0, threshold=20.0)
         g = -torch.exp(a_log.to(torch.float32)) * softplus_x
+        if decay_lower_bound is not None:
+            g = torch.clamp(g, min=decay_lower_bound)
         beta = torch.sigmoid(b.to(torch.float32))
         return g, beta
 

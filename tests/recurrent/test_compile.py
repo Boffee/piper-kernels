@@ -186,6 +186,9 @@ class _ConvRecOpts:
     update_pending: bool = False
     force_split_v_norm: bool = False
     o_tmp_dtype: str = "*bf16"
+    is_multi_step: bool = False
+    has_decay_lower_bound: bool = False
+    norm_before_gate: bool = True
 
 
 def _build_conv_rec_spec(
@@ -232,16 +235,18 @@ def _build_conv_rec_spec(
             gdn_recurrent_kernel,
             sig,
             constexprs={
+                "is_multi_step": opts.is_multi_step,
                 "has_g": True,
                 "fuse_softplus": True,
                 "has_dt_bias": True,
+                "has_decay_lower_bound": opts.has_decay_lower_bound,
                 "use_qk_l2norm": opts.use_qk_l2norm,
                 "fuse_norm": fuse_norm,
                 "fuse_norm_split_v": fuse_norm_split_v,
                 "has_norm_weight": norm_fused,
                 "has_norm_gate": norm_fused,
                 "norm_gate_silu": True,
-                "norm_before_gate": True,
+                "norm_before_gate": opts.norm_before_gate,
                 "has_state": True,
                 "has_state_indices": True,
                 "has_pending": opts.has_pending,
@@ -344,9 +349,11 @@ def _gdn_conv_spec_groups(
                     gdn_recurrent_kernel,
                     contig_sig,
                     constexprs={
+                        "is_multi_step": False,
                         "has_g": True,
                         "fuse_softplus": True,
                         "has_dt_bias": True,
+                        "has_decay_lower_bound": False,
                         "use_qk_l2norm": True,
                         "fuse_norm": False,
                         "fuse_norm_split_v": False,
@@ -447,8 +454,22 @@ def _gdn_zero_spill_spec_groups(
     accel = AcceleratorTarget.from_compiler_target(target)
     be = _backend_for(accel)
 
-    def _chunk_plan(dtype: GdnDtypeKey, block_k: int, d_v: int) -> GdnChunkPlan:
-        return be.plan_gdn_chunk(accel, GdnChunkInputs(dtype=dtype, block_k=block_k, d_v=d_v))
+    def _chunk_plan(
+        dtype: GdnDtypeKey,
+        block_k: int,
+        d_v: int,
+        *,
+        is_multi_step: bool = False,
+    ) -> GdnChunkPlan:
+        return be.plan_gdn_chunk(
+            accel,
+            GdnChunkInputs(
+                dtype=dtype,
+                block_k=block_k,
+                d_v=d_v,
+                is_multi_step=is_multi_step,
+            ),
+        )
 
     sched_bf16 = _chunk_plan("bfloat16", 128, 128)
     sched_fp16 = _chunk_plan("float16", 128, 128)
@@ -484,6 +505,7 @@ def _gdn_zero_spill_spec_groups(
                 "h_v",
                 "d_k",
                 "d_v",
+                "n_h",
                 "gqa_ratio",
                 "num_slots",
                 "num_conv_slots",
@@ -495,6 +517,7 @@ def _gdn_zero_spill_spec_groups(
             "i32",
         ),
         "scale": "fp32",
+        "decay_lower_bound": "fp32",
         "l2norm_eps": "fp32",
         "norm_eps": "fp32",
         "norm_weight_offset": "fp32",
@@ -507,10 +530,12 @@ def _gdn_zero_spill_spec_groups(
                 "stride_kb",
                 "stride_kt",
                 "stride_kh",
+                "stride_kp",
                 "stride_kd",
                 "stride_vb",
                 "stride_vt",
                 "stride_vh",
+                "stride_vp",
                 "stride_vd",
                 "stride_gb",
                 "stride_gt",
@@ -518,6 +543,7 @@ def _gdn_zero_spill_spec_groups(
                 "stride_bb",
                 "stride_bt",
                 "stride_bh",
+                "stride_bp",
                 "stride_alog",
                 "stride_dt",
                 "stride_nwh",
@@ -540,10 +566,12 @@ def _gdn_zero_spill_spec_groups(
                 "stride_pkb",
                 "stride_pkt",
                 "stride_pkh",
+                "stride_pkp",
                 "stride_pkd",
                 "stride_pvb",
                 "stride_pvt",
                 "stride_pvh",
+                "stride_pvp",
                 "stride_pvd",
                 "stride_pgb",
                 "stride_pgt",
@@ -551,6 +579,7 @@ def _gdn_zero_spill_spec_groups(
                 "stride_pbb",
                 "stride_pbt",
                 "stride_pbh",
+                "stride_pbp",
                 "stride_pl",
                 "stride_otb",
                 "stride_ott",
@@ -567,7 +596,7 @@ def _gdn_zero_spill_spec_groups(
         "k_ptr": "*bf16",
         "q_out_ptr": "*bf16",
         "k_out_ptr": "*bf16",
-        **dict.fromkeys(("seq_len", "h_k", "d_k"), "i32"),
+        **dict.fromkeys(("seq_len", "h_k", "d_k", "n_h"), "i32"),
         "l2norm_eps": "fp32",
         **dict.fromkeys(
             (
@@ -578,10 +607,14 @@ def _gdn_zero_spill_spec_groups(
                 "stride_kb",
                 "stride_kt",
                 "stride_kh",
+                "stride_kp",
                 "stride_kd",
-                "stride_ob",
-                "stride_ot",
-                "stride_oh",
+                "stride_qob",
+                "stride_qot",
+                "stride_qoh",
+                "stride_kob",
+                "stride_kot",
+                "stride_koh",
             ),
             "i64",
         ),
@@ -594,7 +627,8 @@ def _gdn_zero_spill_spec_groups(
         "dt_bias_ptr": "*fp32",
         "g_cum_ptr": "*fp32",
         "a_ptr": "*fp32",
-        **dict.fromkeys(("seq_len", "h_v", "d_k", "gqa_ratio"), "i32"),
+        **dict.fromkeys(("seq_len", "h_v", "d_k", "n_h", "gqa_ratio"), "i32"),
+        "decay_lower_bound": "fp32",
         **dict.fromkeys(
             (
                 "stride_kb",
@@ -606,6 +640,7 @@ def _gdn_zero_spill_spec_groups(
                 "stride_bb",
                 "stride_bt",
                 "stride_bh",
+                "stride_bp",
                 "stride_alog",
                 "stride_dt",
                 "stride_gcb",
@@ -626,7 +661,7 @@ def _gdn_zero_spill_spec_groups(
         "beta_ptr": "*fp32",
         "w_ptr": "*bf16",
         "u_ptr": "*fp32",
-        **dict.fromkeys(("seq_len", "h_v", "d_k", "d_v", "gqa_ratio"), "i32"),
+        **dict.fromkeys(("seq_len", "h_v", "d_k", "d_v", "n_h", "gqa_ratio"), "i32"),
         **dict.fromkeys(
             (
                 "stride_tbh",
@@ -638,6 +673,7 @@ def _gdn_zero_spill_spec_groups(
                 "stride_vb",
                 "stride_vt",
                 "stride_vh",
+                "stride_vp",
                 "stride_vd",
                 "stride_gcb",
                 "stride_gct",
@@ -645,6 +681,7 @@ def _gdn_zero_spill_spec_groups(
                 "stride_bb",
                 "stride_bt",
                 "stride_bh",
+                "stride_bp",
                 "stride_wb",
                 "stride_wt",
                 "stride_wh",
@@ -665,7 +702,8 @@ def _gdn_zero_spill_spec_groups(
         "h_ptr": "*bf16",
         "v_new_ptr": "*bf16",
         **dict.fromkeys(
-            ("seq_len", "num_chunks", "h_v", "d_k", "d_v", "gqa_ratio", "num_slots"), "i32"
+            ("seq_len", "num_chunks", "h_v", "d_k", "d_v", "n_h", "gqa_ratio", "num_slots"),
+            "i32",
         ),
         **dict.fromkeys(
             (
@@ -702,11 +740,15 @@ def _gdn_zero_spill_spec_groups(
         "h_ptr": "*bf16",
         "v_new_ptr": "*bf16",
         "g_cum_ptr": "*fp32",
+        "g_ptr": "*fp32",
+        "a_log_ptr": "*fp32",
+        "dt_bias_ptr": "*fp32",
         "nw_ptr": "*bf16",
         "z_ptr": "*bf16",
         "o_ptr": "*bf16",
-        **dict.fromkeys(("seq_len", "h_v", "d_k", "d_v", "gqa_ratio"), "i32"),
+        **dict.fromkeys(("seq_len", "h_v", "d_k", "d_v", "n_h", "gqa_ratio"), "i32"),
         "scale": "fp32",
+        "decay_lower_bound": "fp32",
         "norm_eps": "fp32",
         "norm_weight_offset": "fp32",
         **dict.fromkeys(
@@ -726,6 +768,11 @@ def _gdn_zero_spill_spec_groups(
                 "stride_gcb",
                 "stride_gct",
                 "stride_gch",
+                "stride_gb",
+                "stride_gt",
+                "stride_gh",
+                "stride_alog",
+                "stride_dt",
                 "stride_nwh",
                 "stride_nw",
                 "stride_zb",
@@ -783,6 +830,7 @@ def _gdn_zero_spill_spec_groups(
             ),
             "i64",
         ),
+        "decay_lower_bound": "fp32",
     }
 
     def _rec_spec(
@@ -792,6 +840,8 @@ def _gdn_zero_spill_spec_groups(
         fused: bool = False,
         seq_len: int = 1,
         norm_before_gate: bool = True,
+        is_multi_step: bool = False,
+        has_decay_lower_bound: bool = False,
     ) -> tuple[ASTSource, int, int | None, bool]:
         rec = be.plan_gdn_recurrent(
             accel,
@@ -820,9 +870,11 @@ def _gdn_zero_spill_spec_groups(
                 gdn_recurrent_kernel,
                 sig,
                 constexprs={
+                    "is_multi_step": is_multi_step,
                     "has_g": True,
                     "fuse_softplus": fused,
                     "has_dt_bias": fused,
+                    "has_decay_lower_bound": has_decay_lower_bound,
                     "use_qk_l2norm": True,
                     "fuse_norm": fuse_norm,
                     "fuse_norm_split_v": fuse_norm_split_v,
@@ -856,12 +908,18 @@ def _gdn_zero_spill_spec_groups(
             rec.lds_only_fences,
         )
 
-    def _scan_spec(sched: GdnChunkPlan, slice_k: int) -> tuple[ASTSource, int, int | None, bool]:
+    def _scan_spec(
+        sched: GdnChunkPlan,
+        slice_k: int,
+        *,
+        is_multi_step: bool = False,
+    ) -> tuple[ASTSource, int, int | None, bool]:
         return (
             ASTSource(
                 gdn_chunk_state_scan_kernel,
                 scan_sig,
                 constexprs={
+                    "is_multi_step": is_multi_step,
                     "has_g": True,
                     "has_state": True,
                     "has_state_indices": True,
@@ -884,13 +942,19 @@ def _gdn_zero_spill_spec_groups(
         *,
         fused_norm: bool = False,
         norm_before_gate: bool = True,
+        is_multi_step: bool = False,
+        has_decay_lower_bound: bool = False,
     ) -> tuple[ASTSource, int, int | None, bool]:
         return (
             ASTSource(
                 gdn_chunk_output_kernel,
                 sig,
                 constexprs={
+                    "is_multi_step": is_multi_step,
                     "has_g": True,
+                    "fuse_softplus": is_multi_step,
+                    "has_dt_bias": is_multi_step,
+                    "has_decay_lower_bound": has_decay_lower_bound,
                     "fuse_norm": fused_norm,
                     "has_norm_weight": fused_norm,
                     "has_norm_gate": fused_norm,
@@ -908,6 +972,91 @@ def _gdn_zero_spill_spec_groups(
             sched.lds_only_fences,
         )
 
+    def _prep_spec(
+        sched: GdnChunkPlan, *, is_multi_step: bool = False
+    ) -> tuple[ASTSource, int, int | None, bool]:
+        return (
+            ASTSource(
+                gdn_prepare_qk_kernel,
+                prep_sig,
+                constexprs={
+                    "is_multi_step": is_multi_step,
+                    "use_qk_l2norm": True,
+                    "block_t": sched.prep_block_t,
+                    "block_k": 128,
+                },
+            ),
+            4,
+            None,
+            False,
+        )
+
+    def _kkt_spec(
+        sched: GdnChunkPlan,
+        *,
+        is_multi_step: bool = False,
+        has_decay_lower_bound: bool = False,
+    ) -> tuple[ASTSource, int, int | None, bool]:
+        return (
+            ASTSource(
+                gdn_chunk_kkt_cumsum_kernel,
+                kkt_sig,
+                constexprs={
+                    "is_multi_step": is_multi_step,
+                    "has_g": True,
+                    "fuse_softplus": True,
+                    "has_dt_bias": True,
+                    "has_decay_lower_bound": has_decay_lower_bound,
+                    "is_fp32": False,
+                    "chunk_size": 64,
+                    "block_k": 128,
+                },
+            ),
+            4,
+            None,
+            sched.lds_only_fences,
+        )
+
+    def _wy_spec(
+        sched: GdnChunkPlan, *, is_multi_step: bool = False
+    ) -> tuple[ASTSource, int, int | None, bool]:
+        return (
+            ASTSource(
+                gdn_chunk_wy_kernel,
+                wy_sig,
+                constexprs={
+                    "is_multi_step": is_multi_step,
+                    "has_g": True,
+                    "fuse_softplus": True,
+                    "is_fp32": False,
+                    "chunk_size": 64,
+                    "block_d": sched.wy_block_d,
+                },
+            ),
+            sched.wy_warps,
+            1,
+            sched.lds_only_fences,
+        )
+
+    def _gate_spec(
+        *, has_decay_lower_bound: bool = False
+    ) -> tuple[ASTSource, int, int | None, bool]:
+        return (
+            ASTSource(
+                softplus_decay_gates_kernel,
+                gate_sig,
+                constexprs={
+                    "is_2d_strided": False,
+                    "has_dt_bias": True,
+                    "has_decay_lower_bound": has_decay_lower_bound,
+                    "block_h": 64,
+                },
+            ),
+            1,
+            None,
+            False,
+        )
+
     recurrent_specs: list[tuple[ASTSource, int, int | None, bool]] = [
         _rec_spec(128),
         _rec_spec(128, d_v=128, fused=True),
@@ -916,73 +1065,16 @@ def _gdn_zero_spill_spec_groups(
         _rec_spec(64, d_v=64, fused=True),
     ]
     chunk_prep_specs: list[tuple[ASTSource, int, int | None, bool]] = [
+        _prep_spec(sched_bf16),
+        _kkt_spec(sched_bf16),
         (
-            ASTSource(
-                gdn_prepare_qk_kernel,
-                prep_sig,
-                constexprs={
-                    "use_qk_l2norm": True,
-                    "block_t": sched_bf16.prep_block_t,
-                    "block_k": 128,
-                },
-            ),
-            4,
-            None,
-            False,
-        ),
-        (
-            ASTSource(
-                gdn_chunk_kkt_cumsum_kernel,
-                kkt_sig,
-                constexprs={
-                    "has_g": True,
-                    "fuse_softplus": True,
-                    "has_dt_bias": True,
-                    "is_fp32": False,
-                    "chunk_size": 64,
-                    "block_k": 128,
-                },
-            ),
-            4,
-            None,
-            sched_bf16.lds_only_fences,
-        ),
-        (
-            ASTSource(
-                gdn_chunk_solve_tril_kernel,
-                tril_sig,
-                constexprs={},
-            ),
+            ASTSource(gdn_chunk_solve_tril_kernel, tril_sig, constexprs={}),
             sched_bf16.tril_warps,
             None,
             sched_bf16.lds_only_fences,
         ),
-        (
-            ASTSource(
-                gdn_chunk_wy_kernel,
-                wy_sig,
-                constexprs={
-                    "has_g": True,
-                    "fuse_softplus": True,
-                    "is_fp32": False,
-                    "chunk_size": 64,
-                    "block_d": sched_bf16.wy_block_d,
-                },
-            ),
-            sched_bf16.wy_warps,
-            1,
-            sched_bf16.lds_only_fences,
-        ),
-        (
-            ASTSource(
-                softplus_decay_gates_kernel,
-                gate_sig,
-                constexprs={"is_2d_strided": False, "has_dt_bias": True, "block_h": 64},
-            ),
-            1,
-            None,
-            False,
-        ),
+        _wy_spec(sched_bf16),
+        _gate_spec(),
     ]
     chunk_scan_out_specs: list[tuple[ASTSource, int, int | None, bool]] = [
         _scan_spec(sched_bf16, 128),
@@ -994,6 +1086,105 @@ def _gdn_zero_spill_spec_groups(
             else []
         ),
         _out_spec({**out_fp16_sig, "o_ptr": "*fp32"}, sched_fp16, fused_norm=False),
+    ]
+    sched_bf16_v64 = _chunk_plan("bfloat16", 128, 64, is_multi_step=True)
+    multi_step_gdp_specs: list[tuple[ASTSource, int, int | None, bool]] = [
+        _rec_spec(
+            128,
+            d_v=64,
+            fused=True,
+            norm_before_gate=False,
+            is_multi_step=True,
+            has_decay_lower_bound=True,
+        ),
+        _build_conv_rec_spec(
+            target,
+            accel,
+            be,
+            rec_sig,
+            _ConvRecOpts(
+                128,
+                d_v=64,
+                has_rms_norm=True,
+                seq_len=1,
+                pow2_ring=True,
+                is_multi_step=True,
+                has_decay_lower_bound=True,
+                norm_before_gate=False,
+            ),
+        ),
+        _build_conv_rec_spec(
+            target,
+            accel,
+            be,
+            rec_sig,
+            _ConvRecOpts(
+                128,
+                d_v=64,
+                has_rms_norm=True,
+                seq_len=4,
+                pow2_ring=True,
+                commit_x=False,
+                has_pending=True,
+                update_pending=True,
+                is_multi_step=True,
+                has_decay_lower_bound=True,
+                norm_before_gate=False,
+            ),
+        ),
+        _build_conv_rec_spec(
+            target,
+            accel,
+            be,
+            rec_sig,
+            _ConvRecOpts(
+                128,
+                d_v=128,
+                has_rms_norm=True,
+                seq_len=4,
+                pow2_ring=False,
+                commit_x=False,
+                has_pending=True,
+                update_pending=True,
+                force_split_v_norm=True,
+                is_multi_step=True,
+                has_decay_lower_bound=True,
+                norm_before_gate=False,
+            ),
+        ),
+        _build_conv_rec_spec(
+            target,
+            accel,
+            be,
+            rec_sig,
+            _ConvRecOpts(
+                128,
+                d_v=64,
+                has_rms_norm=True,
+                use_qk_l2norm=False,
+                is_multi_step=True,
+            ),
+        ),
+        _prep_spec(sched_bf16_v64, is_multi_step=True),
+        _kkt_spec(sched_bf16_v64, is_multi_step=True, has_decay_lower_bound=True),
+        _wy_spec(sched_bf16_v64, is_multi_step=True),
+        _scan_spec(sched_bf16_v64, 128, is_multi_step=True),
+        _out_spec(
+            out_sig,
+            sched_bf16_v64,
+            fused_norm=True,
+            norm_before_gate=False,
+            is_multi_step=True,
+            has_decay_lower_bound=True,
+        ),
+        _out_spec(
+            {**out_fp16_sig, "o_ptr": "*fp32"},
+            sched_fp16,
+            fused_norm=False,
+            is_multi_step=True,
+            has_decay_lower_bound=True,
+        ),
+        _gate_spec(has_decay_lower_bound=True),
     ]
     if target.backend == "hip":
         sched_d64 = _chunk_plan("bfloat16", 64, 64)
@@ -1015,6 +1206,7 @@ def _gdn_zero_spill_spec_groups(
         "recurrent": recurrent_specs,
         "chunk_prep": chunk_prep_specs,
         "chunk_scan_out": chunk_scan_out_specs,
+        "multi_step_gdp": multi_step_gdp_specs,
         **_gdn_conv_spec_groups(target, accel, be, rec_sig),
     }
 
@@ -1033,6 +1225,7 @@ _GDN_COMMON_GROUPS = (
     "recurrent",
     "chunk_prep",
     "chunk_scan_out",
+    "multi_step_gdp",
     "conv_recurrent_d128",
     "conv_recurrent_aux",
     "conv_recurrent_spec_verify",
@@ -1125,6 +1318,25 @@ def test_gdn_and_gate_kernels_secondary_targets_smoke_compile_zero_spills(
             spec for spec in groups["chunk_scan_out"] if spec[0].fn is gdn_chunk_state_scan_kernel
         ),
         next(spec for spec in groups["chunk_scan_out"] if spec[0].fn is gdn_chunk_output_kernel),
+        next(
+            spec
+            for spec in groups["multi_step_gdp"]
+            if spec[0].fn is gdn_recurrent_kernel
+            and _constexpr(spec[0], "has_conv")
+            and not _constexpr(spec[0], "has_pending")
+        ),
+        next(
+            spec
+            for spec in groups["multi_step_gdp"]
+            if spec[0].fn is gdn_recurrent_kernel
+            and _constexpr(spec[0], "has_pending")
+            and _constexpr(spec[0], "update_pending")
+        ),
+        next(spec for spec in groups["multi_step_gdp"] if spec[0].fn is gdn_chunk_wy_kernel),
+        next(
+            spec for spec in groups["multi_step_gdp"] if spec[0].fn is gdn_chunk_state_scan_kernel
+        ),
+        next(spec for spec in groups["multi_step_gdp"] if spec[0].fn is gdn_chunk_output_kernel),
     ]
     for source, num_warps, num_stages, lds_only_fences in smoke_specs:
         uses_bar = _uses_last_cta_atomics(source)
