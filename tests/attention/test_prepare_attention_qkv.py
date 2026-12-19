@@ -212,7 +212,7 @@ def test_meta_tracing_shapes_and_modes() -> None:
         assert tuple(k_only_nope.shape) == (2, 5, 2, 256)
 
 
-def test_fake_tensor_mode_symbolic_shapes_and_symfloat() -> None:
+def test_fake_tensor_mode_symbolic_shapes() -> None:
     shape_env = ShapeEnv()
     with FakeTensorMode(shape_env=shape_env), torch.inference_mode():
         b = shape_env.create_unbacked_symint()
@@ -867,10 +867,25 @@ def _make_parity_caches(
             ),
             id="nope-nonpow2-d192-mixed-norm-fp32",
         ),
-        # NoPE wide D=512 + prefill multi-token loop (S=256, D=128)
+        # NoPE wide D=512, max D=1024, and prefill multi-token loop (S=256, D=128)
         pytest.param(
             _ParityCase(1, 2, 8, 2, 512, offset=1.0, k_norm_mode="weightless", return_k=True),
             id="nope-wide-d512",
+        ),
+        pytest.param(
+            _ParityCase(
+                1,
+                3,
+                4,
+                2,
+                1024,
+                offset=1.0,
+                paged=True,
+                q_norm_mode="weightless",
+                return_k=True,
+                q_eps=1e-5,
+            ),
+            id="nope-max-d1024-paged",
         ),
         pytest.param(
             _ParityCase(

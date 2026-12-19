@@ -39,7 +39,7 @@ def _prepare_nv_pdl(dev: torch.device, target: AcceleratorTarget) -> StageHarnes
 
     @cache
     def _spill_fixture(
-        tokens: int, q_heads: int, kv_heads: int, head_dim: int, rope_dim: int
+        tokens: int, q_heads: int, kv_heads: int, head_dim: int, rope_dim: int | None
     ) -> QkvFixture:
         return make_qkv_fixture(
             dev,
@@ -48,7 +48,7 @@ def _prepare_nv_pdl(dev: torch.device, target: AcceleratorTarget) -> StageHarnes
             kv_heads=kv_heads,
             head_dim=head_dim,
             rope_dim=rope_dim,
-            seed=900 + tokens + head_dim + rope_dim,
+            seed=900 + tokens + head_dim + (rope_dim or 0),
         )
 
     def spills(tokens: int, use_pdl: bool) -> int:
