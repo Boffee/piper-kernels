@@ -747,7 +747,7 @@ def test_offline_nvidia_trellis_compile_zero_spills(
 
 _RDNA4_TRELLIS_GEMV_EXPECTED_SHARED: dict[str, tuple[int, ...]] = {
     "moe_trellis_int8_dot4_down_fused_coop_amd_kernel": (128,),
-    "moe_trellis_int8_dot4_up_swiglu_amd_kernel": (1024, 2048, 4096),
+    "moe_trellis_int8_dot4_up_lds_amd_kernel": (1024, 2048, 4096),
     "moe_trellis_int8_batched_amd_kernel": (0, 4, 512, 1024, 2048, 4096, 8192, 16384),
 }
 
@@ -2329,18 +2329,25 @@ def test_offline_rdna4_trellis_fused_up_swiglu_and_wave32_activate_quant() -> No
     # 1. Policy gating across hidden_size, block_size, activation, and sparse vs batched rows.
     for arch in ("gfx1200", "gfx1201"):
         target = from_compiler(hip_target(arch))
-        for rows, num_slots, bs, hidden, act_fn, expect_fused in (
-            (1, 16, 256, 1024, "swiglu", True),
-            (1, 16, 256, 2048, "swiglu", True),
-            (1, 16, 256, 3072, "swiglu", True),
-            (1, 16, 256, 4096, "swiglu", True),
-            (2, 16, 256, 2048, "swiglu", False),  # M=2 routes to batched path (M=1 only)
-            (1, 16, 256, 2048, "gelu_tanh", False),
-            (1, 16, 128, 2048, "swiglu", False),
-            (1, 16, 256, 512, "swiglu", False),
-            (1, 16, 256, 768, "swiglu", False),
-            (1, 16, 256, 5120, "swiglu", False),
-            (4, 8, 256, 2048, "swiglu", False),  # dense batched
+        for rows, num_slots, bs, hidden, act_fn, expect_fused, expect_up_kind in (
+            (1, 16, 256, 768, "swiglu", True, "1w"),
+            (1, 16, 256, 1024, "swiglu", True, "1w"),
+            (1, 16, 256, 1536, "swiglu", True, "1w"),
+            (1, 16, 256, 2048, "swiglu", True, "1w"),
+            (1, 16, 256, 3072, "swiglu", True, "1w"),
+            (1, 16, 256, 4096, "swiglu", True, "1w"),
+            (1, 16, 256, 768, "relu2", False, "m1_up_lds"),
+            (1, 16, 256, 1536, "relu2", False, "m1_up_lds"),
+            (1, 16, 256, 2048, "gelu_tanh", False, "m1_up_lds"),
+            (1, 16, 256, 4096, "relu2", False, "m1_up_lds"),
+            (1, 16, 256, 512, "relu2", False, "1w"),
+            (1, 16, 256, 5120, "relu2", False, "1w"),
+            (2, 16, 256, 2048, "swiglu", False, "batched_lds"),  # M=2 routes to batched path
+            (1, 16, 128, 2048, "swiglu", False, "1w"),
+            (1, 16, 128, 2048, "relu2", False, "1w"),
+            (1, 16, 256, 512, "swiglu", False, "1w"),
+            (1, 16, 256, 5120, "swiglu", False, "1w"),
+            (4, 8, 256, 2048, "swiglu", False, "batched_lds"),  # dense batched
         ):
             plan = amd_be.plan_trellis_moe(
                 moe_contracts.TrellisMoEPlanInputs(
@@ -2362,30 +2369,39 @@ def test_offline_rdna4_trellis_fused_up_swiglu_and_wave32_activate_quant() -> No
             assert plan.kind == "w8a8_decode"
             assert plan.decode_plan is not None
             assert plan.decode_plan.use_fused_up_swiglu is expect_fused
+            assert isinstance(plan.decode_plan.launch_up, partial)
+            assert plan.decode_plan.launch_up.keywords["spec"].kind == expect_up_kind
 
     # 2. Wave-cliff dodger keeps neither total waves nor row waves in gfx1201 [2033..2048] mod 2048.
     gfx1201_target = from_compiler(hip_target("gfx1201"))
     fused_up_warps = 4
-    for inter_size, num_pairs in ((512, 6), (512, 8), (512, 9), (256, 8), (2048, 1)):
-        grid_n = amd_be.resolve_trellis_up_swiglu_grid_n(gfx1201_target, inter_size, num_pairs)
-        assert grid_n >= triton.cdiv(inter_size, fused_up_warps)
-        for waves in (
-            grid_n * fused_up_warps * num_pairs,
-            grid_n * fused_up_warps,
-        ):
-            rem = waves % 2048
-            assert not (waves >= 2033 and (rem == 0 or rem >= 2033)), (
-                f"wave cliff hit for I={inter_size} P={num_pairs}: grid_n={grid_n}, waves={waves}"
+    for cta_n in (4, 8, 16):
+        for inter_size, num_pairs in ((512, 6), (512, 8), (512, 9), (512, 10), (256, 8), (2048, 1)):
+            grid_n = amd_be.resolve_trellis_up_swiglu_grid_n(
+                gfx1201_target, inter_size, num_pairs, cta_n=cta_n
             )
+            assert grid_n >= triton.cdiv(inter_size, cta_n)
+            for waves in (
+                grid_n * fused_up_warps * num_pairs,
+                grid_n * fused_up_warps,
+            ):
+                rem = waves % 2048
+                assert not (waves >= 2033 and (rem == 0 or rem >= 2033)), (
+                    f"wave cliff hit for I={inter_size} P={num_pairs} cta_n={cta_n}: "
+                    f"grid_n={grid_n}, waves={waves}"
+                )
 
-    # 3. Full gfx1201 compile audit across bpr in (4, 8, 12, 16), dtypes, clamped/affine,
+    # 3. Full gfx1201 compile audit across bpr in (3, 4, 6, 8, 12, 16), dtypes, clamped/affine,
     #    3-D top_k=70_000, and wave32 ds_bpermute_b32 int8_activate_quant (+ gfx1200 canary).
     for arch, hidden, inter, max_vgprs, dtype, has_slot_map, up_first, clamped, top_k in (
+        ("gfx1201", 768, 512, 64, torch.bfloat16, True, False, False, 10),
         ("gfx1201", 1024, 256, 64, torch.bfloat16, False, False, False, 9),
+        ("gfx1201", 1536, 512, 64, torch.bfloat16, True, True, False, 8),
         ("gfx1201", 2048, 512, 64, torch.bfloat16, True, False, False, 9),
         ("gfx1201", 2048, 512, 64, torch.float16, True, True, True, 70_000),
         ("gfx1201", 3072, 512, 84, torch.float32, False, True, False, 8),
         ("gfx1201", 4096, 512, 84, torch.bfloat16, True, False, True, 6),
+        ("gfx1200", 768, 512, 64, torch.bfloat16, False, False, False, 10),
         ("gfx1200", 2048, 512, 64, torch.bfloat16, False, False, False, 9),
     ):
         compiled = compile_moe_kernels(
@@ -2410,7 +2426,9 @@ def test_offline_rdna4_trellis_fused_up_swiglu_and_wave32_activate_quant() -> No
         assert "trellis_int8_gemv_up_swiglu" in compiled
         assert "trellis_int8_gemv_up" not in compiled
         up_k = compiled["trellis_int8_gemv_up_swiglu"]
-        vgpr_match = re.search(r"\.vgpr_count:\s*(\d+)", up_k.asm["amdgcn"])
+        assert up_k.metadata.name == "moe_trellis_int8_dot4_up_lds_amd_kernel"
+        amdgcn_up = _assert_clean_amd_compile(up_k, arch, max_sgpr_spills=0, check_lds_fences=True)
+        vgpr_match = re.search(r"\.vgpr_count:\s*(\d+)", amdgcn_up)
         assert vgpr_match is not None
         assert int(vgpr_match.group(1)) <= max_vgprs, (
             f"{arch} H={hidden} vgpr={vgpr_match.group(1)} > {max_vgprs}"
@@ -2448,8 +2466,12 @@ def test_offline_rdna4_trellis_fused_up_swiglu_and_wave32_activate_quant() -> No
         assert act_k.metadata.shared <= 64
         assert_lds_only_fences(act_asm, context=f"{arch} int8_activate_quant")
 
-    # Exclusions: gelu_tanh and split_k>1 stay on unfused trellis_int8_gemv_up.
-    for act_fn, split_k in (("gelu_tanh", 1), ("swiglu", 2)):
+    # Exclusions: 1-input uses 4-warp up_lds (not fused swiglu); split_k>1 stays on 1w dot4_gemv.
+    for act_fn, split_k, exp_up_name in (
+        ("gelu_tanh", 1, "moe_trellis_int8_dot4_up_lds_amd_kernel"),
+        ("relu2", 2, "moe_trellis_int8_dot4_gemv_amd_kernel"),
+        ("swiglu", 2, "moe_trellis_int8_dot4_gemv_amd_kernel"),
+    ):
         compiled_ex = compile_moe_kernels(
             hip_target("gfx1201"),
             weight_format="convrot_trellis",
@@ -2466,7 +2488,100 @@ def test_offline_rdna4_trellis_fused_up_swiglu_and_wave32_activate_quant() -> No
         )
         assert "trellis_int8_gemv_up" in compiled_ex
         assert "trellis_int8_gemv_up_swiglu" not in compiled_ex
+        assert compiled_ex["trellis_int8_gemv_up"].metadata.name == exp_up_name
         _assert_amd_trellis_compiled_kernels(compiled_ex, "gfx1201")
+
+
+@REQUIRES_LINUX_HIP
+def test_offline_rdna4_trellis_m1_up_lds_1input_zero_spills() -> None:
+    """Verify 1-input M=1 4-warp LDS up_proj rpw tiers and 0-spill gfx1200/gfx1201 builds."""
+    amd_be = amd_backend.BACKEND
+    from_compiler = AcceleratorTarget.from_compiler_target
+    for arch in ("gfx1200", "gfx1201"):
+        target = from_compiler(hip_target(arch))
+        for inter, top_k, align8, exp_kind, exp_bn in (
+            (256, 2, True, "m1_up_lds", 4),
+            (256, 10, True, "m1_up_lds", 8),
+            (512, 10, True, "m1_up_lds", 16),
+            (512, 10, False, "1w", 1),
+        ):
+            p_rpw = amd_be.plan_trellis_moe(
+                moe_contracts.TrellisMoEPlanInputs(
+                    target=target,
+                    rows=1,
+                    top_k=top_k,
+                    num_slots=16,
+                    active_slots_hint=0,
+                    logical_dtype_supported=True,
+                    logical_elem_bytes=2,
+                    hidden_size=768,
+                    intermediate_size=inter,
+                    gate_up_out=inter,
+                    up_block_size=256,
+                    down_block_size=256,
+                    activation_fn="relu2",
+                    up_qdata_align8=align8,
+                )
+            )
+            assert p_rpw.decode_plan is not None
+            assert isinstance(p_rpw.decode_plan.launch_up, partial)
+            up_s = p_rpw.decode_plan.launch_up.keywords["spec"]
+            assert up_s.kind == exp_kind
+            assert up_s.block_n == exp_bn
+
+    for (
+        arch,
+        hidden,
+        inter,
+        top_k,
+        act_fn,
+        softcap,
+        dtype,
+        has_slot_map,
+        has_row_offsets,
+        exp_lds,
+        max_vgprs,
+    ) in (
+        ("gfx1201", 768, 256, 2, "relu2", None, torch.bfloat16, False, True, 1024, 64),
+        ("gfx1201", 768, 256, 10, "relu2", 16.0, torch.bfloat16, True, True, 1024, 64),
+        ("gfx1201", 768, 512, 10, "relu2", 16.0, torch.bfloat16, True, False, 1024, 64),
+        ("gfx1201", 1024, 512, 8, "gelu_tanh", 16.0, torch.float16, True, True, 1024, 64),
+        ("gfx1201", 1536, 768, 8, "relu2", 16.0, torch.bfloat16, False, True, 2048, 64),
+        ("gfx1201", 2048, 512, 70_000, "gelu_tanh", None, torch.float16, True, True, 2048, 64),
+        ("gfx1201", 3072, 768, 8, "relu2", None, torch.float32, False, True, 4096, 64),
+        ("gfx1201", 4096, 768, 8, "relu2", 16.0, torch.bfloat16, True, False, 4096, 84),
+        ("gfx1200", 768, 512, 10, "relu2", 16.0, torch.bfloat16, False, True, 1024, 64),
+    ):
+        compiled_u = compile_moe_kernels(
+            hip_target(arch),
+            weight_format="convrot_trellis",
+            logical_dtype=dtype,
+            rows=1,
+            top_k=top_k,
+            num_slots=16,
+            hidden_size=hidden,
+            intermediate_size=inter,
+            group_size=64,
+            activation_fn=act_fn,
+            input_softcap=softcap,
+            has_slot_map=has_slot_map,
+            has_row_offsets=has_row_offsets,
+            block_size=256,
+        )
+        assert "trellis_int8_gemv_up" in compiled_u
+        assert "trellis_int8_gemv_up_swiglu" not in compiled_u
+        up_lds_k = compiled_u["trellis_int8_gemv_up"]
+        assert up_lds_k.metadata.name == "moe_trellis_int8_dot4_up_lds_amd_kernel"
+        assert up_lds_k.metadata.shared == exp_lds
+        amdgcn_u = _assert_clean_amd_compile(
+            up_lds_k, arch, max_sgpr_spills=0, check_lds_fences=True
+        )
+        vgpr_m = re.search(r"\.vgpr_count:\s*(\d+)", amdgcn_u)
+        assert vgpr_m is not None
+        assert int(vgpr_m.group(1)) <= max_vgprs, (
+            f"{arch} up_lds H={hidden} I={inter} k={top_k} vgpr={vgpr_m.group(1)} > {max_vgprs}"
+        )
+        _assert_amd_trellis_compiled_kernels(compiled_u, arch)
 
 
 @REQUIRES_LINUX_HIP
@@ -2487,8 +2602,12 @@ def test_offline_rdna4_trellis_batched_multiwarp_zero_spills() -> None:
             (8, 3072, 1024, 256, 8, "batched_lds", "batched_lds"),
             (4, 4096, 512, 256, 4, "batched_lds", "batched_short"),
             (8, 4096, 512, 256, 8, "batched_lds", "batched_short"),
-            (4, 1280, 512, 256, 4, "batched_general", "batched_short"),
-            (8, 1280, 512, 256, 8, "batched_general", "batched_short"),
+            (4, 1280, 512, 256, 4, "batched_lds", "batched_short"),
+            (8, 1280, 512, 256, 8, "batched_lds", "batched_short"),
+            (4, 1536, 512, 256, 4, "batched_lds", "batched_short"),
+            (8, 2560, 512, 256, 8, "batched_lds", "batched_short"),
+            (4, 5120, 512, 256, 4, "batched_general", "batched_short"),
+            (8, 5120, 512, 256, 8, "batched_general", "batched_short"),
             (4, 512, 256, 128, 4, "batched_general", "batched_general"),
             (2, 512, 256, 64, 2, "batched_general", "batched_general"),
             (4, 256, 128, 32, 4, "1w", "1w"),
@@ -2562,6 +2681,11 @@ def test_offline_rdna4_trellis_batched_multiwarp_zero_spills() -> None:
         ("gfx1201", 2, 4096, 512, 256, 1, torch.bfloat16, 8192, 512, 96, 64),
         ("gfx1201", 8, 4096, 512, 256, 1, torch.bfloat16, 16384, 1024, 72, 64),
         ("gfx1201", 4, 512, 256, 256, 1, torch.float16, 512, 512, 64, 64),
+        ("gfx1201", 4, 1280, 512, 256, 1, torch.bfloat16, 8192, 512, 64, 64),
+        ("gfx1201", 8, 1280, 512, 256, 1, torch.bfloat16, 16384, 1024, 64, 64),
+        ("gfx1201", 4, 1536, 512, 256, 1, torch.float16, 8192, 512, 64, 64),
+        ("gfx1201", 8, 2560, 512, 256, 1, torch.bfloat16, 16384, 1024, 64, 64),
+        ("gfx1201", 4, 5120, 512, 256, 1, torch.bfloat16, 0, 512, 64, 64),
         ("gfx1201", 4, 1280, 512, 256, 2, torch.bfloat16, 4, 0, 64, 64),
         ("gfx1201", 8, 1280, 512, 256, 2, torch.bfloat16, 4, 0, 64, 64),
         ("gfx1201", 2, 512, 256, 128, 1, torch.bfloat16, 0, 0, 64, 64),

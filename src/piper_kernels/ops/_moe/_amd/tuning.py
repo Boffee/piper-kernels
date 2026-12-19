@@ -26,7 +26,7 @@ VENDOR_STAGES: frozenset[str] = frozenset({"use_int8_accumulator_seed", "coop_de
 _VALID_BLOCK_SIZES = (16, 32, 64, 128, 256)
 _VALID_TRELLIS_GEMV_KINDS = ("1w", "batched_short", "batched_lds", "batched_general")
 _VALID_SHORT_BPR = frozenset({1, 2, 3})
-_VALID_LDS_BPR = frozenset({4, 8, 12, 16})
+_VALID_LDS_BPR = frozenset(range(4, 17))
 _RDNA4_LDS_CAP_BYTES = 65_536
 _VALID_WMMA_WARP_SHAPES: frozenset[tuple[int, int]] = frozenset(
     {(4, 1), (4, 2), (8, 1), (8, 2), (8, 4), (16, 4), (16, 8)}

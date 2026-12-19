@@ -42,6 +42,39 @@ def load_bscales_u32_4(bscale_u32_ptr, base_u32, n_u32: gl.constexpr):
 
 
 @gluon.jit
+def _pack_u8_word(ptr, off, n_bytes: gl.constexpr):
+    """Pack ``1..4`` consecutive ``uint8`` block scales into one ``uint32`` word."""
+    w = gl.load(ptr + off).to(gl.uint32)
+    if n_bytes >= 2:
+        w = w | (gl.load(ptr + off + 1).to(gl.uint32) << 8)
+    if n_bytes >= 3:
+        w = w | (gl.load(ptr + off + 2).to(gl.uint32) << 16)
+    if n_bytes >= 4:
+        w = w | (gl.load(ptr + off + 3).to(gl.uint32) << 24)
+    return w
+
+
+@gluon.jit
+def load_bscales_packed(block_scales_ptr, bscale_u32, bs_off, n_blks: gl.constexpr):
+    """Load ``1..16`` block scales into 4 packed ``u32`` words (bulk ``u32`` if ``n_blks%4==0``)."""
+    if n_blks % 4 == 0:
+        return load_bscales_u32_4(bscale_u32, bs_off >> 2, n_blks // 4)
+    w0 = _pack_u8_word(block_scales_ptr, bs_off, 4 if n_blks >= 4 else n_blks)
+    w1 = (
+        _pack_u8_word(block_scales_ptr, bs_off + 4, 4 if n_blks >= 8 else n_blks - 4)
+        if n_blks > 4
+        else w0
+    )
+    w2 = (
+        _pack_u8_word(block_scales_ptr, bs_off + 8, 4 if n_blks >= 12 else n_blks - 8)
+        if n_blks > 8
+        else w0
+    )
+    w3 = _pack_u8_word(block_scales_ptr, bs_off + 12, n_blks - 12) if n_blks > 12 else w0
+    return w0, w1, w2, w3
+
+
+@gluon.jit
 def extract_u8(w0, w1, w2, w3, kb: gl.constexpr):
     """Extract byte ``kb`` (0..15) from four preloaded uint32 block-scale words."""
     w = w0 if kb < 4 else (w1 if kb < 8 else (w2 if kb < 12 else w3))
@@ -458,6 +491,7 @@ __all__ = [
     "extract_u8",
     "load_b64_evict",
     "load_b64_row_meta",
+    "load_bscales_packed",
     "load_bscales_u32_4",
     "load_row_base_off",
     "load_row_meta_2d",

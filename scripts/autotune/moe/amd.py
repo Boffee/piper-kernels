@@ -71,7 +71,7 @@ _AMD_TRELLIS_GEMV_SHAPES: tuple[_AmdTrellisGemvShape, ...] = (
     (True, 256, 1),
     (True, 256, 4),
     (True, 256, 8),
-    (True, 256, 5),
+    (True, 256, 20),
     (True, 128, 4),
     (True, 64, 4),
 )
@@ -215,7 +215,7 @@ def _amd_trellis_gemv_candidate_rule(
         return amd_tuning.AmdTrellisGemvRule(batched=True, block_size=256, bpr_values=(4,), cfg=cfg)
     if bs == 256 and bpr == 8:
         return amd_tuning.AmdTrellisGemvRule(
-            batched=True, block_size=256, bpr_values=(8, 12, 16), cfg=cfg
+            batched=True, block_size=256, bpr_values=tuple(range(5, 17)), cfg=cfg
         )
     return amd_tuning.AmdTrellisGemvRule(batched=True, block_size=bs, cfg=cfg)
 
@@ -320,7 +320,7 @@ TRELLIS_GEMV = register_stage(
                 amd_tuning.AmdTrellisGemvConfig,
                 name="AmdTrellisGemvConfig[batched_lds_4w]",
                 when=Guard(
-                    "batched bs=256 LDS-eligible bpr in (4, 8, 12, 16)",
+                    "batched bs=256 LDS-eligible bpr in 4..16",
                     lambda _t, s: s in ((True, 256, 4), (True, 256, 8)),
                 ),
                 axes={
@@ -334,7 +334,7 @@ TRELLIS_GEMV = register_stage(
                 amd_tuning.AmdTrellisGemvConfig,
                 name="AmdTrellisGemvConfig[batched_lds_8w]",
                 when=Guard(
-                    "batched bs=256 deep LDS bpr in (8, 12, 16)",
+                    "batched bs=256 deep LDS bpr in 5..16",
                     lambda _t, s: s == (True, 256, 8),
                 ),
                 axes={
