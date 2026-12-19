@@ -93,10 +93,50 @@ def test_amd_arch_tuning_invariants_and_rejections() -> None:
     assert gfx1201.epilogue.activate_prefill_narrow_warps == 2
     assert gfx1200.trellis_scratch_bytes == 32 * 1024 * 1024
     assert gfx1201.trellis_scratch_bytes == 32 * 1024 * 1024
-    assert gfx1200.coop_decode.m1_up_lds_rpw2_min_rows == 2048
-    assert gfx1200.coop_decode.m1_up_lds_rpw4_min_rows == 4096
-    assert gfx1201.coop_decode.m1_up_lds_rpw2_min_rows == 2048
-    assert gfx1201.coop_decode.m1_up_lds_rpw4_min_rows == 4096
+    assert (
+        amd_tuning.match_trellis_gemv_config(
+            gfx1201.trellis_gemv,
+            batched=False,
+            is_down=False,
+            block_size=256,
+            blocks_per_row=3,
+            total_rows=1024,
+        ).rows_per_warp
+        == 1
+    )
+    assert (
+        amd_tuning.match_trellis_gemv_config(
+            gfx1201.trellis_gemv,
+            batched=False,
+            is_down=False,
+            block_size=256,
+            blocks_per_row=3,
+            total_rows=2048,
+        ).rows_per_warp
+        == 2
+    )
+    assert (
+        amd_tuning.match_trellis_gemv_config(
+            gfx1201.trellis_gemv,
+            batched=False,
+            is_down=False,
+            block_size=256,
+            blocks_per_row=15,
+            total_rows=4096,
+        ).rows_per_warp
+        == 4
+    )
+    assert (
+        amd_tuning.match_trellis_gemv_config(
+            gfx1201.trellis_gemv,
+            batched=False,
+            is_down=False,
+            block_size=256,
+            blocks_per_row=16,
+            total_rows=4096,
+        ).rows_per_warp
+        == 1
+    )
 
     # Reject non-bool use_int8_accumulator_seed.
     bad_seed: Any = replace(gfx1201, use_int8_accumulator_seed=1)  # type: ignore[arg-type]
@@ -112,18 +152,63 @@ def test_amd_arch_tuning_invariants_and_rejections() -> None:
     with pytest.raises(ValueError, match="AmdCoopDecodeConfig"):
         amd_tuning.validate_tuning(bad_bpr, arch="gfx1201")
 
-    bad_rpw2 = replace(gfx1201, coop_decode=replace(gfx1201.coop_decode, m1_up_lds_rpw2_min_rows=0))
-    with pytest.raises(ValueError, match="AmdCoopDecodeConfig"):
-        amd_tuning.validate_tuning(bad_rpw2, arch="gfx1201")
-
-    bad_rpw_order = replace(
+    # Reject inverted min_bpr > max_bpr and illegal m1_up_lds rules (e.g. bpr<3 or is_down=True).
+    bad_range = replace(
         gfx1201,
-        coop_decode=replace(
-            gfx1201.coop_decode, m1_up_lds_rpw2_min_rows=4096, m1_up_lds_rpw4_min_rows=2048
+        trellis_gemv=amd_tuning.AmdTrellisGemvTuning(
+            rules=(
+                amd_tuning.AmdTrellisGemvRule(
+                    batched=True,
+                    block_size=256,
+                    min_bpr=8,
+                    max_bpr=4,
+                    cfg=amd_tuning.AmdTrellisGemvConfig(
+                        kind="batched_lds", num_warps=4, rows_per_warp=1, unroll_k=1
+                    ),
+                ),
+                gfx1201.trellis_gemv.rules[-1],
+            )
         ),
     )
-    with pytest.raises(ValueError, match="AmdCoopDecodeConfig"):
-        amd_tuning.validate_tuning(bad_rpw_order, arch="gfx1201")
+    with pytest.raises(ValueError, match="AmdTrellisGemvRule"):
+        amd_tuning.validate_tuning(bad_range, arch="gfx1201")
+
+    for bad_m1_rule in (
+        amd_tuning.AmdTrellisGemvRule(
+            batched=False,
+            is_down=False,
+            block_size=256,
+            min_bpr=2,
+            max_bpr=16,
+            cfg=amd_tuning.AmdTrellisGemvConfig(kind="m1_up_lds", num_warps=4, rows_per_warp=1),
+        ),
+        amd_tuning.AmdTrellisGemvRule(
+            batched=False,
+            is_down=True,
+            block_size=256,
+            min_bpr=3,
+            max_bpr=16,
+            cfg=amd_tuning.AmdTrellisGemvConfig(kind="m1_up_lds", num_warps=4, rows_per_warp=1),
+        ),
+        amd_tuning.AmdTrellisGemvRule(
+            batched=False,
+            is_down=False,
+            block_size=256,
+            min_bpr=3,
+            max_bpr=16,
+            cfg=amd_tuning.AmdTrellisGemvConfig(kind="m1_up_lds", num_warps=4, rows_per_warp=3),
+        ),
+    ):
+        with pytest.raises(ValueError, match="m1_up_lds"):
+            amd_tuning.validate_tuning(
+                replace(
+                    gfx1201,
+                    trellis_gemv=amd_tuning.AmdTrellisGemvTuning(
+                        rules=(bad_m1_rule, gfx1201.trellis_gemv.rules[-1])
+                    ),
+                ),
+                arch="gfx1201",
+            )
 
     # Reject batched trellis_gemv rules with unroll_k != 1 (batched kernel ignores unroll_k).
     bad_batched_uk = replace(
@@ -133,7 +218,8 @@ def test_amd_arch_tuning_invariants_and_rejections() -> None:
                 amd_tuning.AmdTrellisGemvRule(
                     batched=True,
                     block_size=256,
-                    bpr_values=(4,),
+                    min_bpr=4,
+                    max_bpr=4,
                     cfg=amd_tuning.AmdTrellisGemvConfig(
                         kind="batched_lds", num_warps=4, rows_per_warp=1, unroll_k=2
                     ),
@@ -164,7 +250,8 @@ def test_amd_arch_tuning_invariants_and_rejections() -> None:
                 amd_tuning.AmdTrellisGemvRule(
                     batched=True,
                     block_size=256,
-                    bpr_values=(4,),
+                    min_bpr=4,
+                    max_bpr=4,
                     cfg=amd_tuning.AmdTrellisGemvConfig(
                         kind="batched_lds", num_warps=8, rows_per_warp=1, unroll_k=1
                     ),
@@ -249,14 +336,25 @@ def test_vendor_backends_respect_make_backend_overrides() -> None:
     low_rpw_be = amd_backend.make_backend(
         replace(
             amd_tuning.ARCH_TUNINGS["gfx1201"],
-            coop_decode=replace(
-                amd_tuning.ARCH_TUNINGS["gfx1201"].coop_decode,
-                m1_up_lds_rpw2_min_rows=1024,
-                m1_up_lds_rpw4_min_rows=2048,
+            trellis_gemv=amd_tuning.AmdTrellisGemvTuning(
+                rules=(
+                    amd_tuning.AmdTrellisGemvRule(
+                        batched=False,
+                        is_down=False,
+                        block_size=256,
+                        min_bpr=3,
+                        max_bpr=10,
+                        max_total_rows=4095,
+                        cfg=amd_tuning.AmdTrellisGemvConfig(
+                            kind="m1_up_lds", num_warps=4, rows_per_warp=4
+                        ),
+                    ),
+                    *amd_tuning.ARCH_TUNINGS["gfx1201"].trellis_gemv.rules,
+                )
             ),
         )
     )
     low_plan = low_rpw_be.plan_trellis_moe(rpw_inp)
     assert low_plan.decode_plan is not None
     assert isinstance(low_plan.decode_plan.launch_up, partial)
-    assert low_plan.decode_plan.launch_up.keywords["spec"].block_n == 16  # rpw=4 override
+    assert low_plan.decode_plan.launch_up.keywords["spec"].block_n == 16  # rpw=4 rule override

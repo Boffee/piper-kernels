@@ -1059,7 +1059,7 @@ def tune_stage[ShapeT, CfgT](
             precompile_s += time.perf_counter() - t_pre
 
         effective_cuda_graph = (
-            target.is_nvidia_cuda
+            (target.is_nvidia_cuda or target.is_amd_hip)
             and bench_fn is None
             and (defn.use_cuda_graph if opts.cuda_graph is None else opts.cuda_graph)
         )

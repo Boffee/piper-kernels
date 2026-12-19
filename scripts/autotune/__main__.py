@@ -210,7 +210,7 @@ def _build_parser() -> argparse.ArgumentParser:
         dest="cuda_graph",
         action="store_true",
         default=None,
-        help="Force CUDA Graph timing across all selected NVIDIA stages.",
+        help="Force CUDA/HIP Graph timing across all selected GPU stages.",
     )
     cg_group.add_argument(
         "--no-cuda-graph",
@@ -349,7 +349,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             f"cache={cache_tag}:{cache_dir}, write={args.write})\n\n"
         )
         for defn in stages:
-            effective_cg = target.is_nvidia_cuda and (
+            effective_cg = (target.is_nvidia_cuda or target.is_amd_hip) and (
                 defn.use_cuda_graph if opts.cuda_graph is None else opts.cuda_graph
             )
             prov = make_provenance(

@@ -589,3 +589,136 @@ def test_moe_router_autotune_stages_distinguish_all_candidates(
             assert_stage_distinguishes_all_candidates(
                 stage_defn, target, captured, shapes=(stage_defn.shapes[0],), device=cpu
             )
+
+
+def test_build_amd_trellis_gemv_rules_round_trip_and_denoise() -> None:
+    """Verify AMD Trellis GEMV rule builder round-trips prod and denoises 1-point flips safely."""
+    amd_t = amd_moe_stages.amd_tuning
+    defn = amd_moe_stages.TRELLIS_GEMV
+    assert defn.prod_cfg is not None
+
+    for arch_name in ("gfx1200", "gfx1201"):
+        target = AcceleratorTarget("hip", arch_name)
+        arch = amd_t.ARCH_TUNINGS[arch_name]
+        prod_results = tuple(
+            engine.ShapeResult(
+                shape=s,
+                winner=defn.prod_cfg(arch, s),
+                winner_ms=1.0,
+                winner_spills=0,
+                prod_cfg=defn.prod_cfg(arch, s),
+                prod_ms=1.0,
+                evaluated=1,
+            )
+            for s in defn.resolve_shapes(target)
+        )
+        rules = amd_moe_stages.build_amd_trellis_gemv_rules(
+            engine.StageReport("moe.trellis_gemv", prod_results, 0.0, 0.0, 0.0)
+        )
+        assert rules == arch.trellis_gemv.rules
+        engine.validate_stage_rules(defn, target, rules)
+
+    # Inject an interior 1-point bpr flip (bpr=12 at 4095 -> rpw=1) and an edge cliff
+    # (bpr=16 -> rpw=1 across all tiers) on gfx1200's uniform 3..16 baseline; verify the
+    # interior flip collapses while the edge breakpoint is preserved.
+    target = AcceleratorTarget("hip", "gfx1200")
+    arch = amd_t.ARCH_TUNINGS["gfx1200"]
+    rpw1 = amd_t.AmdTrellisGemvConfig(kind="m1_up_lds", num_warps=4, rows_per_warp=1)
+    rpw2 = amd_t.AmdTrellisGemvConfig(kind="m1_up_lds", num_warps=4, rows_per_warp=2)
+    rpw4 = amd_t.AmdTrellisGemvConfig(kind="m1_up_lds", num_warps=4, rows_per_warp=4)
+    mutated: list[engine.ShapeResult[Any, Any]] = []
+    for s in defn.resolve_shapes(target):
+        w = defn.prod_cfg(arch, s)
+        if (
+            not s.batched
+            and s.is_down is False
+            and ((s.rep_bpr == 12 and s.max_total_rows == 4095) or s.rep_bpr == 16)
+        ):
+            w = rpw1
+        mutated.append(engine.ShapeResult(s, w, 1.0, 0, w, 1.0, 1))
+    rules = amd_moe_stages.build_amd_trellis_gemv_rules(
+        engine.StageReport("moe.trellis_gemv", tuple(mutated), 0.0, 0.0, 0.0)
+    )
+    engine.validate_stage_rules(defn, target, rules)
+    m1_rules = [r for r in rules if r.cfg.kind == "m1_up_lds"]
+    assert m1_rules == [
+        amd_t.AmdTrellisGemvRule(
+            batched=False,
+            is_down=False,
+            block_size=256,
+            min_bpr=3,
+            max_bpr=15,
+            max_total_rows=2047,
+            cfg=rpw1,
+        ),
+        amd_t.AmdTrellisGemvRule(
+            batched=False,
+            is_down=False,
+            block_size=256,
+            min_bpr=3,
+            max_bpr=15,
+            max_total_rows=4095,
+            cfg=rpw2,
+        ),
+        amd_t.AmdTrellisGemvRule(
+            batched=False,
+            is_down=False,
+            block_size=256,
+            min_bpr=3,
+            max_bpr=15,
+            max_total_rows=None,
+            cfg=rpw4,
+        ),
+        amd_t.AmdTrellisGemvRule(
+            batched=False,
+            is_down=False,
+            block_size=256,
+            min_bpr=16,
+            max_bpr=16,
+            max_total_rows=None,
+            cfg=rpw1,
+        ),
+    ]
+
+    # Verify legality guard: an interior flip never propagates batched_lds(8w) onto bpr=4,
+    # and arbitrary valid winners always produce a schema-valid rules table.
+    lds4 = amd_t.AmdTrellisGemvConfig(kind="batched_lds", num_warps=4, rows_per_warp=1)
+    lds8 = amd_t.AmdTrellisGemvConfig(kind="batched_lds", num_warps=8, rows_per_warp=1)
+    gen = amd_t.AmdTrellisGemvConfig(kind="batched_general", num_warps=4, rows_per_warp=1)
+    edge_results = tuple(
+        engine.ShapeResult(
+            s,
+            lds4
+            if (s.batched and s.block_size == 256 and s.min_bpr == 4)
+            else (
+                gen
+                if (s.batched and s.block_size == 256 and s.min_bpr in (3, 5))
+                else (
+                    lds8
+                    if (s.batched and s.block_size == 256 and s.min_bpr == 6)
+                    else defn.prod_cfg(arch, s)
+                )
+            ),
+            1.0,
+            0,
+            defn.prod_cfg(arch, s),
+            1.0,
+            1,
+        )
+        for s in defn.resolve_shapes(target)
+    )
+    edge_rules = amd_moe_stages.build_amd_trellis_gemv_rules(
+        engine.StageReport("moe.trellis_gemv", edge_results, 0.0, 0.0, 0.0)
+    )
+    engine.validate_stage_rules(defn, target, edge_rules)
+    # bpr=4 flanked by gen on bpr=3 and bpr=5 legally collapses to gen, merging 3..5.
+    assert (
+        amd_t.match_trellis_gemv_config(
+            amd_t.AmdTrellisGemvTuning(rules=edge_rules),
+            batched=True,
+            is_down=False,
+            block_size=256,
+            blocks_per_row=4,
+        )
+        == gen
+    )
