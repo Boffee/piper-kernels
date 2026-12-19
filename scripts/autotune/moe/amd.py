@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal
 
 import torch
@@ -21,6 +21,7 @@ from ..engine import (
     StageReport,
     VendorPlugin,
     build_shaped_workload_harness,
+    collapse_interior_ties,
     compress_rules,
     register_stage,
 )
@@ -96,15 +97,12 @@ _UNBATCHED_FALLBACK_SHAPE = _AmdTrellisGemvShape(False, 256, 20)
 
 _AMD_TRELLIS_GEMV_SHAPES: tuple[_AmdTrellisGemvShape, ...] = (
     *(
-        _AmdTrellisGemvShape(False, 256, rep, lo, hi, max_tr, is_down=False)
-        for rep, lo, hi in ((3, 3, 10), (16, 11, 16))
+        _AmdTrellisGemvShape(False, 256, bpr, bpr, bpr, max_tr, is_down=False)
+        for bpr in range(amd_tuning.M1_UP_LDS_MIN_BPR, amd_tuning.M1_UP_LDS_MAX_BPR + 1)
         for max_tr in (2047, 4095, None)
     ),
     _UNBATCHED_FALLBACK_SHAPE,
-    _AmdTrellisGemvShape(True, 256, 1, 1, 3),
-    _AmdTrellisGemvShape(True, 256, 4, 4, 4),
-    _AmdTrellisGemvShape(True, 256, 8, 5, 8),
-    _AmdTrellisGemvShape(True, 256, 12, 9, 16),
+    *(_AmdTrellisGemvShape(True, 256, bpr, bpr, bpr) for bpr in range(1, 17)),
     _AmdTrellisGemvShape(True, 256, 20),
     _AmdTrellisGemvShape(True, 128, 4),
     _AmdTrellisGemvShape(True, 64, 4),
@@ -219,6 +217,7 @@ INT8_GEMV = _AMD.register_field_stage(
         ),
     ),
     spill_key=lambda _s, c: (c.warps_n, c.fused_down_rows_per_warp, c.batched_block_m),
+    use_cuda_graph=True,
     prepare=make_moe_field_prepare(
         _AMD,
         "int8_gemv",
@@ -242,11 +241,68 @@ type _RuleBand = tuple[
 ]
 
 
+def _is_legal_trellis_gemv_rule(
+    shape: _AmdTrellisGemvShape,
+    cfg: amd_tuning.AmdTrellisGemvConfig,
+) -> bool:
+    """Return True if ``shape.rule(cfg)`` satisfies AMD Trellis GEMV schema invariants."""
+    catchall = amd_tuning.AmdTrellisGemvRule(
+        cfg=amd_tuning.AmdTrellisGemvConfig(kind="1w", num_warps=1)
+    )
+    arch = next(iter(amd_tuning.ARCH_TUNINGS.values()))
+    try:
+        amd_tuning.validate_tuning(
+            replace(
+                arch,
+                trellis_gemv=amd_tuning.AmdTrellisGemvTuning(rules=(shape.rule(cfg), catchall)),
+            )
+        )
+    except ValueError:
+        return False
+    return True
+
+
+def _denoise_trellis_gemv_winners(
+    by_shape: dict[_AmdTrellisGemvShape, amd_tuning.AmdTrellisGemvConfig],
+) -> dict[_AmdTrellisGemvShape, amd_tuning.AmdTrellisGemvConfig]:
+    """Collapse isolated 1-point interior jitter flips along contiguous ``bpr`` runs."""
+    out = dict(by_shape)
+    slices: dict[
+        tuple[bool | None, bool | None, int | None, int | None], list[_AmdTrellisGemvShape]
+    ] = {}
+    for shape in _AMD_TRELLIS_GEMV_SHAPES:
+        if shape not in out or shape.min_bpr is None or shape.max_bpr is None:
+            continue
+        key = (shape.batched, shape.is_down, shape.block_size, shape.max_total_rows)
+        slices.setdefault(key, []).append(shape)
+
+    for shapes in slices.values():
+        runs: list[list[_AmdTrellisGemvShape]] = []
+        for s in shapes:
+            if (
+                runs
+                and runs[-1][-1].max_bpr is not None
+                and s.min_bpr is not None
+                and runs[-1][-1].max_bpr + 1 == s.min_bpr
+            ):
+                runs[-1].append(s)
+            else:
+                runs.append([s])
+        for run in runs:
+            if len(run) < 3:
+                continue
+            denoised = collapse_interior_ties([out[s] for s in run])
+            for s, cfg in zip(run, denoised, strict=True):
+                if cfg != out[s] and _is_legal_trellis_gemv_rule(s, cfg):
+                    out[s] = cfg
+    return out
+
+
 def build_amd_trellis_gemv_rules(
     report: StageReport[_AmdTrellisGemvShape, amd_tuning.AmdTrellisGemvConfig],
 ) -> tuple[amd_tuning.AmdTrellisGemvRule, ...]:
     """Emit ordered compressed AMD Trellis GEMV rules plus the unconditional ``1w`` catch-all."""
-    by_shape = {r.shape: r.winner for r in report.results}
+    by_shape = _denoise_trellis_gemv_winners({r.shape: r.winner for r in report.results})
     groups: list[_RuleBand] = []
     for shape in _AMD_TRELLIS_GEMV_SHAPES:
         if shape not in by_shape:
@@ -254,16 +310,19 @@ def build_amd_trellis_gemv_rules(
         r = shape.rule(by_shape[shape])
         prefix = (r.batched, r.is_down, r.block_size)
         if groups and groups[-1][:3] == (prefix, r.min_bpr, r.max_bpr):
-            tiers = groups[-1][3]
-            if tiers[-1][1] == r.cfg:
-                tiers[-1] = (r.max_total_rows, r.cfg)
-            else:
-                tiers.append((r.max_total_rows, r.cfg))
+            groups[-1][3].append((r.max_total_rows, r.cfg))
         else:
             groups.append((prefix, r.min_bpr, r.max_bpr, [(r.max_total_rows, r.cfg)]))
 
     merged: list[_RuleBand] = []
-    for prefix, lo, hi, tiers in groups:
+    for prefix, lo, hi, raw_tiers in groups:
+        denoised_cfgs = collapse_interior_ties([cfg for _, cfg in raw_tiers])
+        tiers: list[tuple[int | None, amd_tuning.AmdTrellisGemvConfig]] = []
+        for (max_tr, _), cfg in zip(raw_tiers, denoised_cfgs, strict=True):
+            if tiers and tiers[-1][1] == cfg:
+                tiers[-1] = (max_tr, cfg)
+            else:
+                tiers.append((max_tr, cfg))
         if tiers[-1][0] is not None:
             tiers[-1] = (None, tiers[-1][1])
         if (
@@ -309,13 +368,14 @@ def _amd_trellis_gemv_workloads(shape: _AmdTrellisGemvShape) -> tuple[MoEWorkloa
         inter: int,
         top_k: int,
         *,
+        hidden_size: int = width,
         group_size: int = 256,
         activation_fn: Literal["relu2", "swiglu"] = "swiglu",
     ) -> MoEWorkloadSpec:
         return MoEWorkloadSpec(
             rows=rows,
             num_slots=num_slots,
-            hidden_size=width,
+            hidden_size=hidden_size,
             intermediate_size=inter,
             top_k=top_k,
             weight_kind="convrot_trellis",
@@ -325,20 +385,35 @@ def _amd_trellis_gemv_workloads(shape: _AmdTrellisGemvShape) -> tuple[MoEWorkloa
         )
 
     if not shape.batched and shape.is_down is False:
-        # 1-input M=1 shapes covering total_rows=1024 (<=2047), 2048 (<=4095), and 4096 (>4095).
-        inter, top_k = {2047: (256, 4), 4095: (256, 8)}.get(shape.max_total_rows or 0, (512, 8))
-        return (_spec(1, 8, inter, top_k, activation_fn="relu2"),)
-    inter = max(shape.block_size, width // 2) if (width // 2) % shape.block_size == 0 else width
-    group_size = 256 if (width % 256 == 0 and inter % 256 == 0) else 64
-    if shape.batched and shape.block_size == 256 and shape.rep_bpr == 12:
-        # Deep batched LDS (bpr=9..16): benchmark both M=4 single-pass and M=8 split_two 16 KiB LDS.
+        # 1-input M=1 shapes covering total_rows=1024 (<=2047), 2048 (<=4095), and 4096/6144.
+        if shape.max_total_rows == 2047:
+            return (_spec(1, 8, 256, 4, activation_fn="relu2"),)
+        if shape.max_total_rows == 4095:
+            return (_spec(1, 8, 256, 8, activation_fn="relu2"),)
         return (
-            _spec(4, 8, inter, 2, group_size=group_size),
-            _spec(8, 2, inter, 2, group_size=group_size),
+            _spec(1, 8, 512, 8, activation_fn="relu2"),
+            _spec(1, 8, 768, 8, activation_fn="relu2"),
         )
+    if shape.batched:
+        # Keep output width >= 1024 so every batched shape saturates the GPU (for narrow
+        # width < 1024, exercise down_proj at in_features=width with hidden=2048).
+        if width < 1024:
+            hidden, inter = 2048, width
+        else:
+            hidden = width
+            inter = max(shape.block_size, (width // (2 * shape.block_size)) * shape.block_size)
+        group_size = 256 if (hidden % 256 == 0 and inter % 256 == 0) else 64
+        # Exercise both M=4 single-pass (active_m=4) and M=8 wide/split-two (active_m=8) across
+        # 4 active expert slots (avg_m = 4 and 8 <= max_avg_m).
+        return (
+            _spec(4, 4, inter, 4, hidden_size=hidden, group_size=group_size),
+            _spec(8, 4, inter, 4, hidden_size=hidden, group_size=group_size),
+        )
+    inter = max(shape.block_size, (width // (2 * shape.block_size)) * shape.block_size)
+    group_size = 256 if (width % 256 == 0 and inter % 256 == 0) else 64
     # Unbatched (False, 256, 20) keeps up_proj on 1w dot4_gemv (bpr=20 > 16) and down_proj on
     # down_fused with fast_bpr2=False (bpr=10 != 2, top_k=2 < 4) for unroll_k.
-    return (_spec(4 if shape.batched else 1, 8, inter, 2, group_size=group_size),)
+    return (_spec(1, 8, inter, 2, group_size=group_size),)
 
 
 def _prepare_amd_trellis_gemv(
@@ -400,7 +475,12 @@ TRELLIS_GEMV = register_stage(
                 name="AmdTrellisGemvConfig[batched_short]",
                 when=Guard(
                     "batched bs=256 short bpr in 1..3",
-                    lambda _t, s: s.batched and s.block_size == 256 and s.max_bpr == 3,
+                    lambda _t, s: (
+                        s.batched
+                        and s.block_size == 256
+                        and s.max_bpr is not None
+                        and s.max_bpr <= 3
+                    ),
                 ),
                 axes={
                     "kind": "batched_short",
@@ -471,6 +551,8 @@ TRELLIS_GEMV = register_stage(
         build_rules=build_amd_trellis_gemv_rules,
         candidate_rule=_AmdTrellisGemvShape.rule,
         prepare=_prepare_amd_trellis_gemv,
+        coarse_anchor_only=False,
+        use_cuda_graph=True,
     )
 )
 
@@ -674,6 +756,7 @@ COOP_DECODE = _AMD.register_field_stage(
         ),
     ),
     spill_key=lambda _s, c: c.coop_grid_pad_ctas,
+    use_cuda_graph=True,
     prepare=make_moe_field_prepare(
         _AMD,
         "coop_decode",

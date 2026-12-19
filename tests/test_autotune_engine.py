@@ -27,6 +27,7 @@ from scripts.autotune import __main__ as cli_main
 from scripts.autotune import _precompile, engine
 from scripts.autotune.convrot_int8_conv3d import nvidia as nv_conv3d_stages
 from scripts.autotune.convrot_int8_linear import nvidia as nv_int8_linear_stages
+from scripts.autotune.moe import amd as amd_moe_stages
 from scripts.autotune.moe import nvidia as nv_moe_stages
 from scripts.autotune.qkv_prepare import nvidia as nv_qkv_stages
 from scripts.autotune.trellis_kv import nvidia as nv_stages
@@ -1289,6 +1290,7 @@ def test_lossless_rule_stages_roundtrip_varied_nonconstant_winners() -> None:
         ("cuda", "convrot_int8_linear.gemm"),
         ("cuda", "qkv_prepare.prepare"),
         ("hip", "qkv_prepare.prepare"),
+        ("hip", "moe.trellis_gemv"),
     }
     checked = 0
     for defn in engine.discover_plugins():
@@ -2136,6 +2138,36 @@ def test_bench_ms_routes_cold_l2_and_unrolled_cuda_graph_modes(
     assert nv_moe_stages.TRELLIS_GEMV.cold_l2 is True
     assert nv_moe_stages.INT8_GEMV.use_cuda_graph is True
     assert nv_moe_stages.INT8_GEMV.cold_l2 is True
+    assert amd_moe_stages.TRELLIS_GEMV.use_cuda_graph is True
+    assert amd_moe_stages.TRELLIS_GEMV.cold_l2 is True
+    assert amd_moe_stages.INT8_GEMV.use_cuda_graph is True
+    assert amd_moe_stages.COOP_DECODE.use_cuda_graph is True
+
+    # Verify tune_stage enables graph timing on HIP targets when use_cuda_graph=True.
+    hip_events: list[str] = []
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    monkeypatch.setattr(
+        engine,
+        "bench_cudagraph_cold_ms",
+        lambda _fn, *, warmup_ms, rep_ms: (hip_events.append(f"hip:{warmup_ms}:{rep_ms}"), 1.0)[1],
+    )
+    hip_defn = engine.StageDefinition[str, int](
+        stage_id="test.hip_graph",
+        backends=("hip",),
+        description="HIP graph timing routing test.",
+        shapes=("s",),
+        space=(engine.FixedCandidate(1, reason="only"),),
+        use_cuda_graph=True,
+        prepare=lambda _d, _t: engine.StageHarness(runners=lambda _s: (lambda _c: torch.zeros(1),)),
+    )
+    engine.tune_stage(
+        hip_defn,
+        hip_defn.prepare(torch.device("cpu"), AcceleratorTarget("hip", "gfx1201")),
+        AcceleratorTarget("hip", "gfx1201"),
+        engine.TournamentConfig(compile_workers=1),
+    )
+    assert hip_events
+    assert all(e.startswith("hip:") for e in hip_events)
 
 
 def test_cli_zero_spill_defaults_enabled_and_allow_spills_opt_out() -> None:

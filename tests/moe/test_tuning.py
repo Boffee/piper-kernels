@@ -121,10 +121,21 @@ def test_amd_arch_tuning_invariants_and_rejections() -> None:
             batched=False,
             is_down=False,
             block_size=256,
-            blocks_per_row=16,
+            blocks_per_row=15,
             total_rows=4096,
         ).rows_per_warp
         == 4
+    )
+    assert (
+        amd_tuning.match_trellis_gemv_config(
+            gfx1201.trellis_gemv,
+            batched=False,
+            is_down=False,
+            block_size=256,
+            blocks_per_row=16,
+            total_rows=4096,
+        ).rows_per_warp
+        == 1
     )
 
     # Reject non-bool use_int8_accumulator_seed.
