@@ -19,6 +19,7 @@ from piper_kernels.attention._qkv_prepare._tuning import (
 )
 from piper_kernels.attention._qkv_prepare.contracts import QKVPrepareOperands, QKVPreparePlan
 from piper_kernels.attention._qkv_prepare.dispatch import launch_prepare_attention_qkv
+from piper_kernels.ops import Norm
 
 from ..engine import (
     CandidateFamily,
@@ -51,17 +52,17 @@ PREPARE_SPACE: tuple[CandidateFamily[PrepareConfig], ...] = (
 )
 
 
-def qkv_workloads(head_dim: int) -> tuple[tuple[int, int, int], ...]:
-    """Return representative ``(q_heads, kv_heads, rope_dim)`` pairs (full + partial RoPE)."""
+def qkv_workloads(head_dim: int) -> tuple[tuple[int, int, int | None], ...]:
+    """Return representative ``(q_heads, kv_heads, rope_dim)`` tuples (full/partial RoPE + NoPE)."""
     if head_dim <= 64:
-        return ((32, 8, 64), (16, 4, 32))
+        return ((32, 8, 64), (16, 4, 32), (32, 4, None))
     if head_dim <= 128:
-        return ((32, 8, 128), (32, 4, 64))
+        return ((32, 8, 128), (32, 4, 64), (32, 2, None))
     if head_dim <= 256:
-        return ((16, 2, 64), (16, 4, 256))
+        return ((16, 2, 64), (16, 4, 256), (16, 2, None))
     if head_dim <= 512:
-        return ((8, 2, 128), (8, 2, 512))
-    return ((4, 1, 256), (4, 1, 1024))
+        return ((8, 2, 128), (8, 2, 512), (8, 2, None))
+    return ((4, 1, 256), (4, 1, 1024), (4, 1, None))
 
 
 def build_prepare_rules(
@@ -114,22 +115,29 @@ def make_qkv_fixture(
     q_heads: int,
     kv_heads: int,
     head_dim: int,
-    rope_dim: int,
+    rope_dim: int | None,
     seed: int,
 ) -> QkvFixture:
-    """Allocate a synthetic paged QK-Norm + RoPE + KV-scatter workload on ``dev``."""
+    """Allocate a synthetic paged QK-Norm + optional RoPE + KV-scatter workload on ``dev``."""
     gen = torch.Generator(device="cpu").manual_seed(seed)
     dtype = torch.bfloat16
     q = torch.randn((1, tokens, q_heads, head_dim), generator=gen, dtype=dtype).to(dev)
     k = torch.randn((1, tokens, kv_heads, head_dim), generator=gen, dtype=dtype).to(dev)
     v = torch.randn((1, tokens, kv_heads, head_dim), generator=gen, dtype=dtype).to(dev)
-    q_norm = torch.ones((head_dim,), dtype=dtype, device=dev)
-    k_norm = torch.ones((head_dim,), dtype=dtype, device=dev)
-    max_pos = max(8192, tokens)
-    angles = torch.randn((max_pos, rope_dim), generator=gen, dtype=torch.float32)
-    cos = torch.cos(angles).to(dtype=dtype, device=dev)
-    sin = torch.sin(angles).to(dtype=dtype, device=dev)
-    positions = torch.arange(tokens, dtype=torch.int32, device=dev)
+    if rope_dim is None:
+        cos: torch.Tensor | None = None
+        sin: torch.Tensor | None = None
+        positions: torch.Tensor | None = None
+        q_norm = Norm.rms(eps=1e-5)
+        k_norm = Norm.rms(eps=1e-5)
+    else:
+        max_pos = max(8192, tokens)
+        angles = torch.randn((max_pos, rope_dim), generator=gen, dtype=torch.float32)
+        cos = torch.cos(angles).to(dtype=dtype, device=dev)
+        sin = torch.sin(angles).to(dtype=dtype, device=dev)
+        positions = torch.arange(tokens, dtype=torch.int32, device=dev)
+        q_norm = Norm.rms(torch.ones((head_dim,), dtype=dtype, device=dev))
+        k_norm = Norm.rms(torch.ones((head_dim,), dtype=dtype, device=dev))
     num_pages = max(1, (tokens + _PAGE_TOKENS - 1) // _PAGE_TOKENS)
     k_cache = torch.zeros((num_pages, _PAGE_TOKENS, kv_heads, head_dim), dtype=dtype, device=dev)
     v_cache = torch.zeros((num_pages, _PAGE_TOKENS, kv_heads, head_dim), dtype=dtype, device=dev)
@@ -143,10 +151,8 @@ def make_qkv_fixture(
             cos=cos,
             sin=sin,
             value=v,
-            q_norm_weight=q_norm,
-            k_norm_weight=k_norm,
-            norm_eps=1e-6,
-            norm_weight_offset=0.0,
+            q_norm=q_norm,
+            k_norm=k_norm,
             positions=positions,
             q_out=q_out,
             k_out=k_out,
@@ -169,7 +175,7 @@ def build_prepare_harness(
 
     @cache
     def _spill_fixture(
-        tokens: int, q_heads: int, kv_heads: int, head_dim: int, rope_dim: int
+        tokens: int, q_heads: int, kv_heads: int, head_dim: int, rope_dim: int | None
     ) -> QkvFixture:
         return make_qkv_fixture(
             dev,
@@ -178,7 +184,7 @@ def build_prepare_harness(
             kv_heads=kv_heads,
             head_dim=head_dim,
             rope_dim=rope_dim,
-            seed=700 + tokens + head_dim + rope_dim,
+            seed=700 + tokens + head_dim + (rope_dim or 0),
         )
 
     def spills(shape: tuple[int, int], cfg: PrepareConfig) -> int:

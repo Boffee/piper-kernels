@@ -15,7 +15,7 @@ oracles, not runtime fallbacks).
 | `projected_attention` | Full stateless attention block (Q/K/V/O projections, optional QK-Norm, RoPE, dense/sparse attention, learned `sinks`, output `attn_gate`, bounded query chunking, head slicing, residual update) | `[batch, sequence, features]` | FP16, BF16 (FP32/FP64 with `attention="sdpa"`) |
 | `piper_attention` | Every query attends all keys, or causal / sliding-window attention (with optional `sinks`) is needed | `[batch, sequence, heads, features]` | FP16, BF16 |
 | `trellis_attention` | Dense paged or block-sparse attention (`block_tokens` in `{1, 2, 4, 8, 16, 32}`) against a `TrellisKVPagePool` (`2..6 bpw`, `D=128/256`, optional live tail & learned `sinks`) | Query `[batch, seq_q, q_heads, features]`; paged pool (`4`/`16`/`32`/`64` tok/page) + optional `[batch, tail_cap, kv_heads, features]` | FP16, BF16 |
-| `prepare_attention_qkv` | Fused single-launch pre-attention QK-Norm, full/partial split-half RoPE, and flat/paged KV-cache scatter (`2 <= D <= 1024`) | `[batch, seq_len, heads, head_dim]` (outer dims may be strided) | FP16, BF16, FP32 |
+| `prepare_attention_qkv` | Fused single-launch pre-attention QK-Norm (`Norm.rms`, weighted or weightless), optional full/partial split-half RoPE (or NoPE), and flat/paged KV-cache scatter (`2 <= D <= 1024`) | `[batch, seq_len, heads, head_dim]` (outer dims may be strided) | FP16, BF16, FP32 |
 | `sparse_piper_attention` | The model supplies a block layout and per-head sparse budgets via `SparsePiperConfig` (with optional `sinks`) | `[batch, sequence, heads, features]` | FP16, BF16, FP32 |
 
 Dense `piper_attention` and `sparse_piper_attention` require head dimensions of 64, 128,
@@ -472,12 +472,14 @@ Key contracts:
 
 `prepare_attention_qkv` (exported from `piper_kernels.attention`) fuses strided Q/K/V
 unpacking (such as packed QKV or interleaved `[Q, gate]` projections), optional per-head
-FP32 RMSNorm, full or partial split-half RoPE, and optional flat or paged KV-cache scatter
+FP32 RMSNorm (weighted or weightless via `Norm.rms`), optional full or partial split-half
+RoPE (omit `cos` and `sin` for NoPE layers), and optional flat or paged KV-cache scatter
 into a single GPU launch:
 
 ```python
 import torch
 from piper_kernels.attention import prepare_attention_qkv
+from piper_kernels.ops import Norm
 
 device = torch.device("cuda")
 q_gate = torch.randn(1, 1, 16, 2, 256, device=device, dtype=torch.bfloat16)
@@ -501,10 +503,20 @@ with torch.inference_mode():
         cos=cos,
         sin=sin,
         value=v,
-        q_norm_weight=qw,
-        k_norm_weight=kw,
-        norm_weight_offset=1.0,
+        q_norm=Norm.rms(qw, weight_offset=1.0),
+        k_norm=Norm.rms(kw, weight_offset=1.0),
         positions=positions,
+        k_cache=tail_k,
+        v_cache=tail_v,
+        slot_indices=slot_indices,
+    )
+    # NoPE + weightless QK-Norm decode (omit cos/sin, pass Norm.rms(eps=...)):
+    q_nope = prepare_attention_qkv(
+        q,
+        k,
+        value=v,
+        q_norm=Norm.rms(eps=1e-5),
+        k_norm=Norm.rms(eps=1e-5),
         k_cache=tail_k,
         v_cache=tail_v,
         slot_indices=slot_indices,
@@ -519,14 +531,19 @@ Key contracts:
   matching `query.dtype` when `query` is provided), and optional `value` (matching `key`'s
   shape and dtype). At least one of `query` or `key` must be provided; last feature
   dimensions must be contiguous, and outer dimensions may be strided. Omit `key` for Q-only
-  norm + RoPE (such as cross-attention or sparse-indexer queries), or pass `query=None`
-  for KV-only K-norm + RoPE + optional KV-cache scatter (such as MTP KV-only catchup and
-  MTP prefill) without allocating a dummy `query` tensor.
-- **Optional QK-Norm:** Supply 1-D `q_norm_weight` and/or `k_norm_weight` (`[head_dim]`,
-  `float16`/`bfloat16`/`float32`), `norm_eps` (positive finite float, default `1e-6`),
-  and `norm_weight_offset` (`0.0` for standard `w` scaling; `1.0` for zero-centered
-  `1 + w` scaling).
-- **Split-half RoPE:** Supply matching `cos` and `sin` (`float16`/`bfloat16`/`float32`,
+  norm + optional RoPE (such as cross-attention or sparse-indexer queries), or pass
+  `query=None` for KV-only K-norm + optional RoPE + KV-cache scatter (such as MTP KV-only
+  catchup and MTP prefill) without allocating a dummy `query` tensor.
+- **Optional QK-Norm (`Norm.rms`):** Pass independent ungated `q_norm` and/or `k_norm`
+  constructed via `Norm.rms(weight=None, *, eps=None, weight_offset=None)`. `weight` may be
+  a 1-D contiguous `[head_dim]` tensor (`float16`/`bfloat16`/`float32`) or `None` for
+  weightless FP32 RMSNorm (used by models such as Llama 4 and Muse Glimmer); `eps` is a
+  nonnegative finite float (default `1e-6`), and `weight_offset` (`0.0` for standard `w`
+  scaling; `1.0` for zero-centered `1 + w` scaling) requires `weight` when nonzero.
+  `Norm.layer` and gated `Norm.rms` are rejected.
+- **Optional split-half RoPE (or NoPE):** Omit both `cos` and `sin` (and `positions`) for
+  NoPE layers—the kernel uses a single coalesced full-width head load/store without reading
+  trig tables. Otherwise supply matching `cos` and `sin` (`float16`/`bfloat16`/`float32`,
   even `rope_dim` in `[2, head_dim]`); channels `[rope_dim:head_dim]` pass through
   unrotated:
   - Per-token mode (`positions=None`): 2-D `[seq_len, rope_dim]` or 3-D

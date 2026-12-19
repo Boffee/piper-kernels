@@ -8,14 +8,13 @@ from __future__ import annotations
 import torch
 from torch._subclasses.fake_tensor import FakeTensor
 
+from piper_kernels._rms_norm import Norm
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels._validation import (
     check_tensor_mutability,
     reject_autograd,
     require_strided,
     tensors_may_overlap,
-    validate_finite_float,
-    validate_positive_finite_float,
 )
 
 from .contracts import MAX_HEAD_DIM
@@ -99,6 +98,23 @@ def _validate_norm_weight(
     _check_last_dim_contiguous(weight, name=name)
 
 
+def _validate_side_norm(
+    weight: torch.Tensor | None,
+    eps: float | None,
+    weight_offset: float | None,
+    *,
+    side: str,
+    head_dim: int | torch.SymInt,
+    device: torch.device,
+) -> Norm | None:
+    if weight is None and eps is None and weight_offset is None:
+        return None
+    norm = Norm.rms(weight, eps=eps, weight_offset=weight_offset)
+    if weight is not None:
+        _validate_norm_weight(weight, name=f"{side}_norm.weight", head_dim=head_dim, device=device)
+    return norm
+
+
 def _validate_batch_seq_indices(
     tensor: torch.Tensor,
     *,
@@ -135,8 +151,8 @@ def _validate_batch_seq_indices(
 
 
 def _validate_rope_inputs(  # noqa: PLR0912
-    cos: torch.Tensor,
-    sin: torch.Tensor,
+    cos: torch.Tensor | None,
+    sin: torch.Tensor | None,
     positions: torch.Tensor | None,
     *,
     batch: int | torch.SymInt,
@@ -144,6 +160,12 @@ def _validate_rope_inputs(  # noqa: PLR0912
     head_dim: int | torch.SymInt,
     device: torch.device,
 ) -> None:
+    if (cos is None) != (sin is None):
+        raise ValueError("cos and sin must both be provided or both be None")
+    if cos is None or sin is None:
+        if positions is not None:
+            raise ValueError("positions requires cos and sin to be provided")
+        return
     require_strided(cos, name="cos", allow_neg_conj=False)
     require_strided(sin, name="sin", allow_neg_conj=False)
     if cos.device != device or sin.device != device:
@@ -313,13 +335,15 @@ def _validate_4d_head_tensor(
 def validate_prepare_attention_qkv_inputs(  # noqa: PLR0912, PLR0913, PLR0917
     query: torch.Tensor | None,
     key: torch.Tensor | None,
-    cos: torch.Tensor,
-    sin: torch.Tensor,
+    cos: torch.Tensor | None,
+    sin: torch.Tensor | None,
     value: torch.Tensor | None,
     q_norm_weight: torch.Tensor | None,
+    q_norm_eps: float | None,
+    q_norm_weight_offset: float | None,
     k_norm_weight: torch.Tensor | None,
-    norm_eps: float,
-    norm_weight_offset: float,
+    k_norm_eps: float | None,
+    k_norm_weight_offset: float | None,
     positions: torch.Tensor | None,
     k_cache: torch.Tensor | None,
     v_cache: torch.Tensor | None,
@@ -328,7 +352,7 @@ def validate_prepare_attention_qkv_inputs(  # noqa: PLR0912, PLR0913, PLR0917
     return_k: bool,
     *,
     check_target: bool,
-) -> tuple[float, float]:
+) -> tuple[Norm | None, Norm | None]:
     """Validate all metadata for ``prepare_attention_qkv`` before mutating any cache."""
     _require_bool(paged, name="paged")
     _require_bool(return_k, name="return_k")
@@ -343,29 +367,42 @@ def validate_prepare_attention_qkv_inputs(  # noqa: PLR0912, PLR0913, PLR0917
         dtype = query.dtype
     else:
         assert key is not None
-        if q_norm_weight is not None:
-            raise ValueError("query is required when q_norm_weight is provided")
+        if any(x is not None for x in (q_norm_weight, q_norm_eps, q_norm_weight_offset)):
+            raise ValueError("query is required when q_norm is provided")
         batch, seq_len, _kv_heads, head_dim = _validate_4d_head_tensor(
             key, name="key", heads_name="key heads"
         )
         device = key.device
         dtype = key.dtype
 
-    resolved_eps = validate_positive_finite_float(
-        norm_eps, "norm_eps must be a positive finite float"
+    q_norm = _validate_side_norm(
+        q_norm_weight,
+        q_norm_eps,
+        q_norm_weight_offset,
+        side="q",
+        head_dim=head_dim,
+        device=device,
     )
-    resolved_offset = validate_finite_float(
-        norm_weight_offset, "norm_weight_offset must be a finite float"
-    )
-
-    if q_norm_weight is not None:
-        _validate_norm_weight(q_norm_weight, name="q_norm_weight", head_dim=head_dim, device=device)
 
     if key is None:
-        if any(x is not None for x in (k_norm_weight, value, k_cache, v_cache, slot_indices)) or (
-            paged or return_k
+        if (
+            any(
+                x is not None
+                for x in (
+                    k_norm_weight,
+                    k_norm_eps,
+                    k_norm_weight_offset,
+                    value,
+                    k_cache,
+                    v_cache,
+                    slot_indices,
+                )
+            )
+            or paged
+            or return_k
         ):
-            raise ValueError("key is required for k_norm_weight, KV scatter, or return_k=True")
+            raise ValueError("key is required for k_norm, KV scatter, or return_k=True")
+        k_norm: Norm | None = None
     else:
         if query is not None:
             k_batch, k_seq, _kv_heads, k_dim = _validate_4d_head_tensor(
@@ -378,10 +415,14 @@ def validate_prepare_attention_qkv_inputs(  # noqa: PLR0912, PLR0913, PLR0917
                     f"key shape {tuple(key.shape)} must match "
                     f"({batch}, {seq_len}, H_kv, {head_dim})"
                 )
-        if k_norm_weight is not None:
-            _validate_norm_weight(
-                k_norm_weight, name="k_norm_weight", head_dim=head_dim, device=device
-            )
+        k_norm = _validate_side_norm(
+            k_norm_weight,
+            k_norm_eps,
+            k_norm_weight_offset,
+            side="k",
+            head_dim=head_dim,
+            device=device,
+        )
         if k_cache is None and not return_k:
             raise ValueError(
                 "prepare_attention_qkv requires k_cache or return_k=True when key is provided"
@@ -420,8 +461,8 @@ def validate_prepare_attention_qkv_inputs(  # noqa: PLR0912, PLR0913, PLR0917
                 ("cos", cos),
                 ("sin", sin),
                 ("value", value),
-                ("q_norm_weight", q_norm_weight),
-                ("k_norm_weight", k_norm_weight),
+                ("q_norm.weight", q_norm_weight),
+                ("k_norm.weight", k_norm_weight),
                 ("positions", positions),
                 ("slot_indices", slot_indices),
             ),
@@ -434,7 +475,7 @@ def validate_prepare_attention_qkv_inputs(  # noqa: PLR0912, PLR0913, PLR0917
             f"prepare_attention_qkv requires an NVIDIA SM8x/SM12x or AMD RDNA4 GPU, got {device}"
         )
 
-    return resolved_eps, resolved_offset
+    return q_norm, k_norm
 
 
 __all__ = [

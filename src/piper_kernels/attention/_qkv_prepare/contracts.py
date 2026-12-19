@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
 
+from piper_kernels._rms_norm import Norm
 from piper_kernels._triton.targets import AcceleratorTarget
 
 if TYPE_CHECKING:
@@ -46,13 +47,11 @@ class QKVPrepareOperands:
 
     query: torch.Tensor | None
     key: torch.Tensor | None
-    cos: torch.Tensor
-    sin: torch.Tensor
+    cos: torch.Tensor | None
+    sin: torch.Tensor | None
     value: torch.Tensor | None
-    q_norm_weight: torch.Tensor | None
-    k_norm_weight: torch.Tensor | None
-    norm_eps: float
-    norm_weight_offset: float
+    q_norm: Norm | None
+    k_norm: Norm | None
     positions: torch.Tensor | None
     q_out: torch.Tensor
     k_out: torch.Tensor

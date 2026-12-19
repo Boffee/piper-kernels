@@ -11,6 +11,8 @@ from typing import Literal, overload
 
 import torch
 
+from piper_kernels._rms_norm.validation import Norm, validate_norm_instance
+
 
 def _autocast_disabled(device: torch.device) -> AbstractContextManager[object]:
     if torch.amp.is_autocast_available(device.type):
@@ -20,17 +22,20 @@ def _autocast_disabled(device: torch.device) -> AbstractContextManager[object]:
 
 def _apply_norm_rope_fp32(
     x: torch.Tensor,
-    cos: torch.Tensor,
-    sin: torch.Tensor,
+    cos: torch.Tensor | None,
+    sin: torch.Tensor | None,
     *,
-    norm_weight: torch.Tensor | None,
-    eps: float,
-    weight_offset: float,
+    norm: Norm | None,
 ) -> torch.Tensor:
     out = x.to(torch.float32)
-    if norm_weight is not None:
-        inv_rms = torch.rsqrt(out.pow(2).mean(dim=-1, keepdim=True) + eps)
-        out = (out * inv_rms) * (norm_weight.to(torch.float32) + weight_offset)
+    if norm is not None:
+        inv_rms = torch.rsqrt(out.pow(2).mean(dim=-1, keepdim=True) + norm._eps_value)
+        out = out * inv_rms
+        if norm._weight is not None:
+            out = out * (norm._weight.to(torch.float32) + norm._weight_offset_value)
+
+    if cos is None or sin is None:
+        return out
 
     rope_dim = cos.shape[-1]
     half = rope_dim // 2
@@ -125,13 +130,11 @@ def prepare_attention_qkv_reference(
     query: torch.Tensor,
     key: torch.Tensor | None = None,
     *,
-    cos: torch.Tensor,
-    sin: torch.Tensor,
+    cos: torch.Tensor | None = None,
+    sin: torch.Tensor | None = None,
     value: torch.Tensor | None = None,
-    q_norm_weight: torch.Tensor | None = None,
-    k_norm_weight: torch.Tensor | None = None,
-    norm_eps: float = 1e-6,
-    norm_weight_offset: float = 0.0,
+    q_norm: Norm | None = None,
+    k_norm: Norm | None = None,
     positions: torch.Tensor | None = None,
     k_cache: torch.Tensor | None = None,
     v_cache: torch.Tensor | None = None,
@@ -146,13 +149,11 @@ def prepare_attention_qkv_reference(
     query: torch.Tensor,
     key: torch.Tensor,
     *,
-    cos: torch.Tensor,
-    sin: torch.Tensor,
+    cos: torch.Tensor | None = None,
+    sin: torch.Tensor | None = None,
     value: torch.Tensor | None = None,
-    q_norm_weight: torch.Tensor | None = None,
-    k_norm_weight: torch.Tensor | None = None,
-    norm_eps: float = 1e-6,
-    norm_weight_offset: float = 0.0,
+    q_norm: Norm | None = None,
+    k_norm: Norm | None = None,
     positions: torch.Tensor | None = None,
     k_cache: torch.Tensor | None = None,
     v_cache: torch.Tensor | None = None,
@@ -167,13 +168,11 @@ def prepare_attention_qkv_reference(
     query: None,
     key: torch.Tensor,
     *,
-    cos: torch.Tensor,
-    sin: torch.Tensor,
+    cos: torch.Tensor | None = None,
+    sin: torch.Tensor | None = None,
     value: torch.Tensor | None = None,
-    q_norm_weight: None = None,
-    k_norm_weight: torch.Tensor | None = None,
-    norm_eps: float = 1e-6,
-    norm_weight_offset: float = 0.0,
+    q_norm: None = None,
+    k_norm: Norm | None = None,
     positions: torch.Tensor | None = None,
     k_cache: torch.Tensor | None = None,
     v_cache: torch.Tensor | None = None,
@@ -188,13 +187,11 @@ def prepare_attention_qkv_reference(
     query: None,
     key: torch.Tensor,
     *,
-    cos: torch.Tensor,
-    sin: torch.Tensor,
+    cos: torch.Tensor | None = None,
+    sin: torch.Tensor | None = None,
     value: torch.Tensor | None = None,
-    q_norm_weight: None = None,
-    k_norm_weight: torch.Tensor | None = None,
-    norm_eps: float = 1e-6,
-    norm_weight_offset: float = 0.0,
+    q_norm: None = None,
+    k_norm: Norm | None = None,
     positions: torch.Tensor | None = None,
     k_cache: torch.Tensor | None = None,
     v_cache: torch.Tensor | None = None,
@@ -208,13 +205,11 @@ def prepare_attention_qkv_reference(  # noqa: PLR0913
     query: torch.Tensor | None,
     key: torch.Tensor | None = None,
     *,
-    cos: torch.Tensor,
-    sin: torch.Tensor,
+    cos: torch.Tensor | None = None,
+    sin: torch.Tensor | None = None,
     value: torch.Tensor | None = None,
-    q_norm_weight: torch.Tensor | None = None,
-    k_norm_weight: torch.Tensor | None = None,
-    norm_eps: float = 1e-6,
-    norm_weight_offset: float = 0.0,
+    q_norm: Norm | None = None,
+    k_norm: Norm | None = None,
     positions: torch.Tensor | None = None,
     k_cache: torch.Tensor | None = None,
     v_cache: torch.Tensor | None = None,
@@ -226,6 +221,28 @@ def prepare_attention_qkv_reference(  # noqa: PLR0913
     primary = query if query is not None else key
     if primary is None:
         raise ValueError("prepare_attention_qkv_reference requires at least one of query or key")
+    if (cos is None) != (sin is None):
+        raise ValueError("cos and sin must both be provided or both be None")
+    resolved_q_norm = (
+        None
+        if q_norm is None
+        else validate_norm_instance(
+            q_norm,
+            operator="prepare_attention_qkv_reference",
+            allowed_names=("rms",),
+            allow_gate=False,
+        )
+    )
+    resolved_k_norm = (
+        None
+        if k_norm is None
+        else validate_norm_instance(
+            k_norm,
+            operator="prepare_attention_qkv_reference",
+            allowed_names=("rms",),
+            allow_gate=False,
+        )
+    )
     batch, seq_len, _, head_dim = primary.shape
     device = primary.device
     with _autocast_disabled(device):
@@ -248,18 +265,14 @@ def prepare_attention_qkv_reference(  # noqa: PLR0913
                 return k_empty
             return (q_empty, k_empty) if k_empty is not None else q_empty
 
-        cos_f32, sin_f32 = _resolve_cos_sin_fp32(
-            cos, sin, positions=positions, batch=batch, seq_len=seq_len
-        )
-        q_out = (
-            _apply_norm_rope_fp32(
-                query,
-                cos_f32,
-                sin_f32,
-                norm_weight=q_norm_weight,
-                eps=norm_eps,
-                weight_offset=norm_weight_offset,
+        if cos is not None and sin is not None:
+            cos_f32, sin_f32 = _resolve_cos_sin_fp32(
+                cos, sin, positions=positions, batch=batch, seq_len=seq_len
             )
+        else:
+            cos_f32, sin_f32 = None, None
+        q_out = (
+            _apply_norm_rope_fp32(query, cos_f32, sin_f32, norm=resolved_q_norm)
             .to(query.dtype)
             .contiguous()
             if query is not None
@@ -270,14 +283,7 @@ def prepare_attention_qkv_reference(  # noqa: PLR0913
             return q_out
 
         k_rot = (
-            _apply_norm_rope_fp32(
-                key,
-                cos_f32,
-                sin_f32,
-                norm_weight=k_norm_weight,
-                eps=norm_eps,
-                weight_offset=norm_weight_offset,
-            )
+            _apply_norm_rope_fp32(key, cos_f32, sin_f32, norm=resolved_k_norm)
             .to(key.dtype)
             .contiguous()
         )

@@ -8,6 +8,7 @@ from __future__ import annotations
 import torch
 import triton
 
+from piper_kernels._rms_norm import Norm
 from piper_kernels._triton.runtime import device_context, device_sm_count, supports_device
 from piper_kernels._triton.targets import AcceleratorTarget
 
@@ -82,27 +83,41 @@ def launch_prepare_attention_qkv(  # noqa: PLR0915 - flat stride unpacking for k
     kv_heads = key.shape[2] if key is not None else 0
     has_cache = k_cache is not None
     has_value_cache = value is not None and v_cache is not None
-    rope_dim = cos.shape[-1]
-    has_pass = rope_dim < head_dim
-    use_positions = positions is not None
+    has_rope = cos is not None and sin is not None
     total_heads = q_heads + (kv_heads if has_key else 0) + (kv_heads if has_value_cache else 0)
 
-    if positions is not None:
-        max_pos = cos.shape[0]
-        stride_cb, stride_cs = 0, cos.stride(0)
-        stride_sb, stride_ss = 0, sin.stride(0)
-        stride_pb, stride_ps = _batch_seq_strides(positions)
-    else:
-        max_pos = 0
-        stride_pb = stride_ps = 0
-        if cos.ndim == 2:
+    if has_rope:
+        assert cos is not None
+        assert sin is not None
+        rope_dim = cos.shape[-1]
+        has_pass = rope_dim < head_dim
+        use_positions = positions is not None
+        if positions is not None:
+            max_pos = cos.shape[0]
             stride_cb, stride_cs = 0, cos.stride(0)
             stride_sb, stride_ss = 0, sin.stride(0)
+            stride_pb, stride_ps = _batch_seq_strides(positions)
         else:
-            stride_cb = 0 if cos.shape[0] == 1 else cos.stride(0)
-            stride_cs = cos.stride(1)
-            stride_sb = 0 if sin.shape[0] == 1 else sin.stride(0)
-            stride_ss = sin.stride(1)
+            max_pos = 0
+            stride_pb = stride_ps = 0
+            if cos.ndim == 2:
+                stride_cb, stride_cs = 0, cos.stride(0)
+                stride_sb, stride_ss = 0, sin.stride(0)
+            else:
+                stride_cb = 0 if cos.shape[0] == 1 else cos.stride(0)
+                stride_cs = cos.stride(1)
+                stride_sb = 0 if sin.shape[0] == 1 else sin.stride(0)
+                stride_ss = sin.stride(1)
+        half_rope_pad = max(2, next_power_of_2(rope_dim // 2))
+        pass_pad = next_power_of_2(head_dim - rope_dim) if has_pass else 1
+    else:
+        rope_dim = 0
+        has_pass = False
+        use_positions = False
+        max_pos = 0
+        stride_cb = stride_cs = stride_sb = stride_ss = stride_pb = stride_ps = 0
+        half_rope_pad = 2
+        pass_pad = 1
 
     if k_cache is not None and slot_indices is not None:
         page_tokens = k_cache.shape[1] if paged else 1
@@ -146,15 +161,20 @@ def launch_prepare_attention_qkv(  # noqa: PLR0915 - flat stride unpacking for k
     if plan.use_pdl:
         launch_opts["launch_pdl"] = True
 
+    q_norm = operands.q_norm
+    k_norm = operands.k_norm
+    q_norm_weight = None if q_norm is None else q_norm._weight
+    k_norm_weight = None if k_norm is None else k_norm._weight
+
     with device_context(device):
         qkv_prepare_kernel[grid](
             query if query is not None else primary,
             key if key is not None else primary,
             value if value is not None else primary,
-            operands.q_norm_weight if operands.q_norm_weight is not None else primary,
-            operands.k_norm_weight if operands.k_norm_weight is not None else primary,
-            cos,
-            sin,
+            q_norm_weight if q_norm_weight is not None else primary,
+            k_norm_weight if k_norm_weight is not None else primary,
+            cos if cos is not None else primary,
+            sin if sin is not None else primary,
             positions if positions is not None else primary,
             operands.q_out if query is not None else primary,
             operands.k_out if return_k else primary,
@@ -170,8 +190,10 @@ def launch_prepare_attention_qkv(  # noqa: PLR0915 - flat stride unpacking for k
             max_pos,
             total_cache_slots,
             page_tokens,
-            float(operands.norm_eps),
-            float(operands.norm_weight_offset),
+            float(q_norm._eps_value) if q_norm is not None else 1e-6,
+            float(q_norm._weight_offset_value) if q_norm is not None else 0.0,
+            float(k_norm._eps_value) if k_norm is not None else 1e-6,
+            float(k_norm._weight_offset_value) if k_norm is not None else 0.0,
             tokens_per_cta,
             stride_qb,
             stride_qs,
@@ -200,14 +222,17 @@ def launch_prepare_attention_qkv(  # noqa: PLR0915 - flat stride unpacking for k
             has_value_cache=has_value_cache,
             has_cache=has_cache,
             return_k=return_k,
-            has_q_norm=operands.q_norm_weight is not None,
-            has_k_norm=operands.k_norm_weight is not None,
+            has_rope=has_rope,
+            has_q_norm=q_norm is not None,
+            has_q_norm_weight=q_norm_weight is not None,
+            has_k_norm=k_norm is not None,
+            has_k_norm_weight=k_norm_weight is not None,
             has_pass=has_pass,
             use_positions=use_positions,
             paged=paged,
             block_d=next_power_of_2(head_dim),
-            half_rope_pad=max(2, next_power_of_2(rope_dim // 2)),
-            pass_pad=next_power_of_2(head_dim - rope_dim) if has_pass else 1,
+            half_rope_pad=half_rope_pad,
+            pass_pad=pass_pad,
             single_token=(tokens_per_cta == 1),
             use_pdl=plan.use_pdl,
             **launch_opts,
@@ -218,13 +243,11 @@ def prepare_attention_qkv_dispatch(  # noqa: PLR0913 - mirrors validated custom_
     query: torch.Tensor | None,
     key: torch.Tensor | None,
     *,
-    cos: torch.Tensor,
-    sin: torch.Tensor,
+    cos: torch.Tensor | None,
+    sin: torch.Tensor | None,
     value: torch.Tensor | None,
-    q_norm_weight: torch.Tensor | None,
-    k_norm_weight: torch.Tensor | None,
-    norm_eps: float,
-    norm_weight_offset: float,
+    q_norm: Norm | None,
+    k_norm: Norm | None,
     positions: torch.Tensor | None,
     k_cache: torch.Tensor | None,
     v_cache: torch.Tensor | None,
@@ -276,10 +299,8 @@ def prepare_attention_qkv_dispatch(  # noqa: PLR0913 - mirrors validated custom_
         cos=cos,
         sin=sin,
         value=value,
-        q_norm_weight=q_norm_weight,
-        k_norm_weight=k_norm_weight,
-        norm_eps=norm_eps,
-        norm_weight_offset=norm_weight_offset,
+        q_norm=q_norm,
+        k_norm=k_norm,
         positions=positions,
         q_out=q_out,
         k_out=k_out,
