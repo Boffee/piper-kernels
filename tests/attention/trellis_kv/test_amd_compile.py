@@ -365,14 +365,22 @@ def test_trellis_kv_amd_prep_query_zero_spills(
             )
 
 
-def test_trellis_kv_amd_sparse_union_hash_zero_spills() -> None:
+@pytest.mark.parametrize("arch", ["gfx1200", "gfx1201"])
+@pytest.mark.parametrize(
+    "hash_cap",
+    [
+        _trellis_amd_tuning.AMD_SPARSE_UNION_HASH_CAP_32K,
+        _trellis_amd_tuning.AMD_SPARSE_UNION_HASH_CAP_64K,
+    ],
+)
+def test_trellis_kv_amd_sparse_union_hash_zero_spills(arch: str, hash_cap: int) -> None:
     compiled_uh = triton.compile(
         GluonASTSource(
             _trellis_amd_kernels.trellis_kv_sparse_union_hash_amd_kernel,
             UNION_SIG,
             constexprs={
                 "g_q": 16,
-                "hash_cap": _trellis_amd_tuning.AMD_SPARSE_UNION_HASH_CAP,
+                "hash_cap": hash_cap,
                 "sparse_per_head": True,
                 "num_kv_heads": 4,
                 "has_q_offsets": True,
@@ -386,13 +394,14 @@ def test_trellis_kv_amd_sparse_union_hash_zero_spills() -> None:
             },
             attrs=UNION_ATTRS,
         ),
-        target=hip_target("gfx1201"),
+        target=hip_target(arch),
         options={
             "num_warps": _trellis_amd_tuning.AMD_SPARSE_UNION_HASH_WARPS,
             **amd_compiler_workarounds.lds_only_fence_options(True),
         },
     )
     assert_amdgcn_clean(compiled_uh, max_sgpr_spills=0, check_global_scratch=True)
+    assert compiled_uh.metadata.shared == hash_cap * 8
 
 
 def test_trellis_kv_amd_prefill_m1_union_zero_spills() -> None:
@@ -901,7 +910,28 @@ def test_trellis_kv_amd_stage_config() -> None:
     assert batch_plan.reduce_block_s == 8
     assert batch_plan.reduce_num_warps == 2
 
-    # Per-query sparse hash union + MODE 0 fallback pass adds 16 trailing guard rows.
+    # 1-shot encoder planning resolves grid sizing and warps cleanly on CPU.
+    enc_plan = amd_be.plan_encoder_for_wgps(
+        bpw=4, head_dim=128, total_tokens=1024, fuse_kv=True, num_wgps=32
+    )
+    assert enc_plan.rht_num_warps == 4
+    assert enc_plan.num_warps == 4
+    assert 1 <= enc_plan.grid_ctas <= 32 * 8
+    enc_launch: Any = enc_plan.launch
+    assert type(enc_launch).__name__ == "AmdEncoderLaunch"
+    assert enc_launch.grid_ctas == enc_plan.grid_ctas
+    assert enc_launch.num_warps == enc_plan.num_warps
+    assert enc_launch.bp_step_stride == 128
+
+
+def test_trellis_kv_amd_sparse_union_stage_plans() -> None:
+    """Verify AMD 32 KB / 64 KB LDS hash union tiers and bitonic/MODE 0 cutoffs on CPU."""
+    inputs_cls = AttentionInputs
+    amd_be = _trellis_amd_backend.make_backend(
+        _trellis_amd_tuning.resolve_arch_tuning(AcceleratorTarget("hip", "gfx1201"))
+    )
+
+    # Per-query sparse 32 KB hash union + MODE 0 fallback pass adds 16 trailing guard rows.
     hash_plan = amd_be.plan(
         make_attention_inputs(
             inputs_cls,
@@ -921,13 +951,32 @@ def test_trellis_kv_amd_stage_config() -> None:
     assert hash_plan.fallback_pass.block_m == 16
     assert hash_plan.m_pad == hash_plan.n_union_groups * hash_plan.frozen_pass.block_m + 16
 
-    # Above 32 KB LDS hash cap: falls cleanly to bitonic union with AMD 8-warp cap.
-    bitonic_plan = amd_be.plan(
+    # Mid-range per-query sparse (2560 < u_cap <= 5120): dispatches to 64 KB LDS hash union.
+    hash64_plan = amd_be.plan(
         make_attention_inputs(
             inputs_cls,
             seq_q=64,
             max_pages=512,
             max_blocks=2048,
+            is_sparse=True,
+            sparse_per_query=True,
+        ),
+        num_wgps=32,
+    )
+    assert hash64_plan.use_sparse_union is True
+    assert hash64_plan.hash_union is not None
+    assert hash64_plan.hash_union.kwargs["hash_cap"] == 8192
+    assert hash64_plan.fallback_pass is not None
+
+    # Above 64 KB LDS hash cap: D=256 falls cleanly to bitonic union with AMD 8-warp cap,
+    # while D=128 (bm=256 prefill_m1) disables bitonic in favor of MODE 0.
+    bitonic_plan = amd_be.plan(
+        make_attention_inputs(
+            inputs_cls,
+            head_dim=256,
+            seq_q=64,
+            max_pages=512,
+            max_blocks=2600,
             is_sparse=True,
             sparse_per_query=True,
         ),
@@ -939,18 +988,19 @@ def test_trellis_kv_amd_stage_config() -> None:
     assert bitonic_plan.bitonic_union_warps == 8
     assert bitonic_plan.fallback_pass is not None
 
-    # 1-shot encoder planning resolves grid sizing and warps cleanly on CPU.
-    enc_plan = amd_be.plan_encoder_for_wgps(
-        bpw=4, head_dim=128, total_tokens=1024, fuse_kv=True, num_wgps=32
+    d128_over_hash = amd_be.plan(
+        make_attention_inputs(
+            inputs_cls,
+            head_dim=128,
+            seq_q=64,
+            max_pages=512,
+            max_blocks=2600,
+            is_sparse=True,
+            sparse_per_query=True,
+        ),
+        num_wgps=32,
     )
-    assert enc_plan.rht_num_warps == 4
-    assert enc_plan.num_warps == 4
-    assert 1 <= enc_plan.grid_ctas <= 32 * 8
-    enc_launch: Any = enc_plan.launch
-    assert type(enc_launch).__name__ == "AmdEncoderLaunch"
-    assert enc_launch.grid_ctas == enc_plan.grid_ctas
-    assert enc_launch.num_warps == enc_plan.num_warps
-    assert enc_launch.bp_step_stride == 128
+    assert d128_over_hash.use_sparse_union is False
 
 
 def test_trellis_kv_amd_compile_matrices_cover_arch_tunings() -> None:
@@ -1028,33 +1078,38 @@ def test_trellis_kv_amd_block_tokens_1_zero_spills(kind: str) -> None:
         )
         return
     if kind == "hash_union":
-        compiled = triton.compile(
-            GluonASTSource(
-                _trellis_amd_kernels.trellis_kv_sparse_union_hash_amd_kernel,
-                UNION_SIG,
-                constexprs={
-                    "g_q": 8,
-                    "hash_cap": _trellis_amd_tuning.AMD_SPARSE_UNION_HASH_CAP,
-                    "sparse_per_head": False,
-                    "num_kv_heads": 2,
-                    "has_q_offsets": True,
-                    "has_win_left": True,
-                    "has_win_right": True,
-                    "n_warps": _trellis_amd_tuning.AMD_SPARSE_UNION_HASH_WARPS,
-                    "blks_per_page": 64,
-                    "has_frozen_page_cap": True,
-                    "block_tokens": 1,
-                    "has_num_blocks": False,
+        for hash_cap in (
+            _trellis_amd_tuning.AMD_SPARSE_UNION_HASH_CAP_32K,
+            _trellis_amd_tuning.AMD_SPARSE_UNION_HASH_CAP_64K,
+        ):
+            compiled = triton.compile(
+                GluonASTSource(
+                    _trellis_amd_kernels.trellis_kv_sparse_union_hash_amd_kernel,
+                    UNION_SIG,
+                    constexprs={
+                        "g_q": 8,
+                        "hash_cap": hash_cap,
+                        "sparse_per_head": False,
+                        "num_kv_heads": 2,
+                        "has_q_offsets": True,
+                        "has_win_left": True,
+                        "has_win_right": True,
+                        "n_warps": _trellis_amd_tuning.AMD_SPARSE_UNION_HASH_WARPS,
+                        "blks_per_page": 64,
+                        "has_frozen_page_cap": True,
+                        "block_tokens": 1,
+                        "has_num_blocks": False,
+                    },
+                    attrs=UNION_ATTRS,
+                ),
+                target=hip_target("gfx1201"),
+                options={
+                    "num_warps": _trellis_amd_tuning.AMD_SPARSE_UNION_HASH_WARPS,
+                    **amd_compiler_workarounds.lds_only_fence_options(True),
                 },
-                attrs=UNION_ATTRS,
-            ),
-            target=hip_target("gfx1201"),
-            options={
-                "num_warps": _trellis_amd_tuning.AMD_SPARSE_UNION_HASH_WARPS,
-                **amd_compiler_workarounds.lds_only_fence_options(True),
-            },
-        )
-        assert_amdgcn_clean(compiled, max_sgpr_spills=0, check_global_scratch=True)
+            )
+            assert_amdgcn_clean(compiled, max_sgpr_spills=0, check_global_scratch=True)
+            assert compiled.metadata.shared == hash_cap * 8
         return
     if kind == "live_tail":
         arch = _trellis_amd_tuning.resolve_arch_tuning(AcceleratorTarget("hip", "gfx1201"))

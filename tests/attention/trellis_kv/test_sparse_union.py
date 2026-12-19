@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 import torch
+from _triton_inspection import record_triton_launches
 from torch._dynamo.testing import CompileCounterWithBackend
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
@@ -1532,7 +1533,7 @@ def test_trellis_bm256_mask32_dense_and_duplicate_overflow_parity(head_dim: int)
             )
             assert_sparse_parity(out_d, lse_d, ref_d, rlse_d)
 
-        # 2. Shared-query sparse with causal + sliding window at G_Q=32 (MASK_WORDS=4).
+        # 2. Shared-query sparse with causal + sliding window at G_Q=32 (u32 mask).
         bi_1d = torch.randint(
             0, total_blks, (batch, 1, kv_heads, 32), dtype=torch.int32, device=dev
         )
@@ -1630,8 +1631,8 @@ def test_trellis_bm256_mask32_dense_and_duplicate_overflow_parity(head_dim: int)
     [
         (False, 20, 12),  # shared-block Triton union path
         (True, 256, 12),  # 32 KB LDS/SMEM hash union
-        (True, 16, 1300),  # NVIDIA 64 KB SMEM hash union / RDNA4 Triton bitonic fallback
-        (True, 16, 2600),  # > 5120 u_cap forces Triton per-query bitonic union on NVIDIA too
+        (True, 16, 1300),  # 64 KB SMEM/LDS hash union on NVIDIA & RDNA4
+        (True, 16, 2600),  # > 5120 u_cap forces Triton per-query bitonic union (D=256)
     ],
 )
 def test_trellis_sparse_union_int64_window_saturation(
@@ -1641,7 +1642,8 @@ def test_trellis_sparse_union_int64_window_saturation(
     dev = torch.device("cuda")
     torch.manual_seed(9137 + seq_q + max_blocks)
     int64_max = (1 << 63) - 1
-    batch, kv_heads, gqa, head_dim, page_tokens, num_pages = 1, 2, 4, 128, 64, 4
+    head_dim = 256 if max_blocks == 2600 else 128
+    batch, kv_heads, gqa, page_tokens, num_pages = 1, 2, 4, 64, 4
     total_blks = (num_pages * page_tokens) // SPARSE_BLOCK_TOKENS
 
     pool = TrellisKVPagePool.empty(
@@ -1720,9 +1722,9 @@ def test_trellis_sparse_union_int64_window_saturation(
 @pytest.mark.parametrize(
     ("head_dim", "gqa", "seq_q"),
     [
-        (128, 2, 69),  # per-query G_Q=32 (MASK_WORDS=4) + tail group
-        (128, 3, 47),  # per-query G_Q=21 (MASK_WORDS=4, non-pow2 GQA) + tail group
-        (256, 2, 37),  # D=256 Split-D per-query G_Q=32 (MASK_WORDS=4) + tail group
+        (128, 2, 69),  # per-query G_Q=32 (u32 mask) + tail group
+        (128, 3, 47),  # per-query G_Q=21 (u32 mask, non-pow2 GQA) + tail group
+        (256, 2, 37),  # D=256 Split-D per-query G_Q=32 (u32 mask) + tail group
     ],
 )
 def test_trellis_sparse_mask32_low_gqa_and_shared_1d_parity(
@@ -1730,7 +1732,7 @@ def test_trellis_sparse_mask32_low_gqa_and_shared_1d_parity(
     gqa: int,
     seq_q: int,
 ) -> None:
-    """Verify MASK_WORDS=4 (G_Q in 17..32) per-query union, overflow, and 1-D shared windowing."""
+    """Verify G_Q in 17..32 (u32 mask) per-query union, overflow, and 1-D shared windowing."""
     dev = torch.device("cuda")
     torch.manual_seed(9200 + head_dim + gqa)
     batch, kv_heads, num_pages, page_tokens, max_blocks = 2, 2, 32, 64, 12
@@ -1784,7 +1786,7 @@ def test_trellis_sparse_mask32_low_gqa_and_shared_1d_parity(
         )
     assert_sparse_parity(out, lse, ref, rlse)
 
-    # Also exercise D=128 GQA=4 shared-query sparse with G_Q=32 / BLOCK_M=128 (MASK_WORDS=4).
+    # Also exercise D=128 GQA=4 shared-query sparse with G_Q=32 / BLOCK_M=128 (u32 mask).
     if head_dim == 128 and gqa == 2:
         q_1d = make_peaky_query(k_raw, batch, kv_heads * 4, 133, seed=9203)
         bi_1d = torch.randint(
@@ -1821,13 +1823,13 @@ def test_trellis_sparse_mask32_low_gqa_and_shared_1d_parity(
 @pytest.mark.gpu
 @REQUIRE_TRELLIS_KV_GPU
 def test_trellis_sparse_union_hash_64k_and_probe_overflow_parity() -> None:
-    """Exercise 64 KB (8192-slot) SMEM hash union: normal, u_cap overflow, and probe overflow."""
+    """Exercise 64 KB (8192-slot) SMEM/LDS hash union: normal, u_cap overflow, probe overflow."""
     dev = torch.device("cuda")
     torch.manual_seed(9301)
     # 576 pages * 64 tok = 36864 tok = 9216 blocks (> 8192 slots to saturate the 64 KB hash table).
     batch, kv_heads, gqa, head_dim, page_tokens, num_pages = 1, 1, 4, 128, 64, 576
     total_blks = num_pages * (page_tokens // SPARSE_BLOCK_TOKENS)
-    seq_q, max_blocks = 48, 1024  # 3 groups of G_Q=16, u_cap=5120 -> 64 KB hash table on NVIDIA.
+    seq_q, max_blocks = 48, 1024  # 3 groups of G_Q=16, u_cap<=5120 -> 64 KB hash on NVIDIA & RDNA4.
 
     pool = TrellisKVPagePool.empty(
         num_pages, kv_heads, head_dim, page_tokens=page_tokens, key_bpw=4, value_bpw=4, device=dev
@@ -1855,16 +1857,19 @@ def test_trellis_sparse_union_hash_64k_and_probe_overflow_parity() -> None:
         bi[0, sq] = (base + (sq - 32) * 576) % total_blks
 
     with torch.inference_mode():
-        out, lse = trellis_attention(
-            q,
-            pool,
-            pt,
-            block_indices=bi,
-            num_blocks=nb,
-            block_tokens=SPARSE_BLOCK_TOKENS,
-            is_causal=False,
-            return_lse=True,
+        (out, lse), launches = record_triton_launches(  # type: ignore[misc]
+            lambda: trellis_attention(
+                q,
+                pool,
+                pt,
+                block_indices=bi,
+                num_blocks=nb,
+                block_tokens=SPARSE_BLOCK_TOKENS,
+                is_causal=False,
+                return_lse=True,
+            )
         )
+        assert any("sparse_union_hash" in name for name in launches)
         ref, rlse = trellis_kv_attention_reference(
             q,
             pool,
@@ -1884,9 +1889,9 @@ def test_trellis_sparse_union_hash_64k_and_probe_overflow_parity() -> None:
     [
         (256, 16, 32, 1, 16),  # hash union + MODE 0 fallback at block_tokens=1, G_Q<=16
         (128, 2, 68, 1, 16),  # hash union + MODE 0 fallback at block_tokens=1, G_Q=32 (u32 mask)
-        (256, 8, 32, 2, 16),  # block_tokens=2 (u16 packed mask)
-        (128, 4, 64, 8, 12),  # block_tokens=8 (4 u16 mask words)
-        (128, 4, 16, 1, 2600),  # bitonic union fallback at block_tokens=1, num_blocks=None
+        (256, 8, 32, 2, 16),  # block_tokens=2 (2 u32 mask words per block)
+        (128, 4, 64, 8, 12),  # block_tokens=8 (8 u32 mask words per block)
+        (256, 4, 16, 1, 2600),  # bitonic union fallback at block_tokens=1, num_blocks=None
     ],
 )
 def test_trellis_sparse_union_block_tokens_variants_and_none_num_blocks(

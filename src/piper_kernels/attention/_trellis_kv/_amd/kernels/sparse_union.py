@@ -104,6 +104,47 @@ def _hash_insert_amd(
 
 
 @gluon.jit
+def _load_count_8slots_amd(
+    th_lds_base,
+    base_off: gl.constexpr,
+    mask_lds_off: gl.constexpr,
+    stride_b: gl.constexpr,
+):
+    """Load 8 (key, mask) slots from LDS via batched 4-loads and return ``(ks, ms, valid_cnt)``."""
+    k0, k1, k2, k3 = _lds_load_4u32(
+        th_lds_base,
+        base_off,
+        base_off + stride_b,
+        base_off + 2 * stride_b,
+        base_off + 3 * stride_b,
+    )
+    k4, k5, k6, k7 = _lds_load_4u32(
+        th_lds_base,
+        base_off + 4 * stride_b,
+        base_off + 5 * stride_b,
+        base_off + 6 * stride_b,
+        base_off + 7 * stride_b,
+    )
+    m0, m1, m2, m3 = _lds_load_4u32(
+        th_lds_base,
+        mask_lds_off + base_off,
+        mask_lds_off + base_off + stride_b,
+        mask_lds_off + base_off + 2 * stride_b,
+        mask_lds_off + base_off + 3 * stride_b,
+    )
+    m4, m5, m6, m7 = _lds_load_4u32(
+        th_lds_base,
+        mask_lds_off + base_off + 4 * stride_b,
+        mask_lds_off + base_off + 5 * stride_b,
+        mask_lds_off + base_off + 6 * stride_b,
+        mask_lds_off + base_off + 7 * stride_b,
+    )
+    ks = (k0, k1, k2, k3, k4, k5, k6, k7)
+    ms = (m0, m1, m2, m3, m4, m5, m6, m7)
+    return ks, ms, _count_valid_8keys(ks)
+
+
+@gluon.jit
 def trellis_kv_sparse_union_hash_amd_kernel(
     bt_ptr,
     nb_ptr,
@@ -138,7 +179,7 @@ def trellis_kv_sparse_union_hash_amd_kernel(
     block_tokens: gl.constexpr = 1,
     has_num_blocks: gl.constexpr = True,
 ):
-    """Build exact duplicate-preserving per-query block unions in 32 KB LDS on AMD gfx1200/gfx1201.
+    """Build exact duplicate-preserving per-query block unions in 32 KB / 64 KB LDS on RDNA4.
 
     Emits per-token ``uint32`` query+window masks (``block_tokens`` words per block) for
     ``max_valid_blk < 2^27``. Groups exceeding ``u_cap``, ``HASH_CAP`` probes, or 32 identical
@@ -171,7 +212,7 @@ def trellis_kv_sparse_union_hash_amd_kernel(
     smem_addr = gl.inline_asm("v_mov_b32 $0, $1;", ("=v", "v"), [smem], gl.int32, is_pure=False)
     mask_lds_off: gl.constexpr = hash_cap * 4
 
-    # 1. Clear key and mask arrays in 32 KB LDS.
+    # 1. Clear key and mask arrays in 32 KB / 64 KB LDS.
     empty_v = gl.full([threads], _EMPTY_HASH_KEY, gl.uint32, layout)
     zero_v = gl.zeros([threads], gl.uint32, layout)
     th_lds_base = smem_addr + tid * 4
@@ -208,28 +249,13 @@ def trellis_kv_sparse_union_hash_amd_kernel(
 
     gl.barrier()
 
-    # 3. Read all 8 (key, mask) slots per thread in 4 batched LDS loads so LDS can hold warp scan.
-    k0, k1, k2, k3 = _lds_load_4u32(th_lds_base, 0, stride_b, 2 * stride_b, 3 * stride_b)
-    k4, k5, k6, k7 = _lds_load_4u32(
-        th_lds_base, 4 * stride_b, 5 * stride_b, 6 * stride_b, 7 * stride_b
-    )
-    m0, m1, m2, m3 = _lds_load_4u32(
-        th_lds_base,
-        mask_lds_off,
-        mask_lds_off + stride_b,
-        mask_lds_off + 2 * stride_b,
-        mask_lds_off + 3 * stride_b,
-    )
-    m4, m5, m6, m7 = _lds_load_4u32(
-        th_lds_base,
-        mask_lds_off + 4 * stride_b,
-        mask_lds_off + 5 * stride_b,
-        mask_lds_off + 6 * stride_b,
-        mask_lds_off + 7 * stride_b,
-    )
-    ks = (k0, k1, k2, k3, k4, k5, k6, k7)
-    ms = (m0, m1, m2, m3, m4, m5, m6, m7)
-    my_cnt = _count_valid_8keys(ks)
+    # 3. Read all thread-owned (key, mask) slots in batched LDS loads so LDS can hold warp scan.
+    ks_lo, ms_lo, my_cnt = _load_count_8slots_amd(th_lds_base, 0, mask_lds_off, stride_b)
+    if slots_per_th == 16:
+        ks_hi, ms_hi, cnt_hi = _load_count_8slots_amd(
+            th_lds_base, 8 * stride_b, mask_lds_off, stride_b
+        )
+        my_cnt = my_cnt + cnt_hi
     w_ovf, _ = gl.inline_asm_elementwise(
         "v_cmp_ne_u32_e32 vcc_lo, 0, $2;\n\t"
         "s_cmp_lg_u32 vcc_lo, 0;\n\t"
@@ -286,10 +312,15 @@ def trellis_kv_sparse_union_hash_amd_kernel(
     # 5. Compact non-empty slots into global union block + mask buffers.
     out_base = (bh * n_groups + pid_g) * u_cap
     cur_gid = (warp_base + th_off_in_warp).to(gl.int64)
-    _store_union_8slots(
-        out_blk_ptr, out_mask_ptr, out_base, cur_gid, ks, ms,
+    cur_gid = _store_union_8slots(
+        out_blk_ptr, out_mask_ptr, out_base, cur_gid, ks_lo, ms_lo,
         overflow, u_cap, lo_b, hi_b, g_q, has_win_left, has_win_right, block_tokens,
     )  # fmt: skip
+    if slots_per_th == 16:
+        _store_union_8slots(
+            out_blk_ptr, out_mask_ptr, out_base, cur_gid, ks_hi, ms_hi,
+            overflow, u_cap, lo_b, hi_b, g_q, has_win_left, has_win_right, block_tokens,
+        )  # fmt: skip
 
 
 __all__ = ["trellis_kv_sparse_union_hash_amd_kernel"]
