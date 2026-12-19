@@ -14,6 +14,7 @@ from ..engine import (
     CandidateFamily,
     FixedCandidate,
     Guard,
+    Refine,
     StageDefinition,
     StageHarness,
     StageReport,
@@ -67,7 +68,7 @@ _AMD_INT8_GEMV_WORKLOADS: tuple[MoEWorkloadSpec, ...] = tuple(
 type _AmdTrellisGemvShape = tuple[bool, int, int]
 
 _AMD_TRELLIS_GEMV_SHAPES: tuple[_AmdTrellisGemvShape, ...] = (
-    (False, 256, 4),
+    (False, 256, 20),
     (True, 256, 1),
     (True, 256, 4),
     (True, 256, 8),
@@ -82,26 +83,33 @@ _AMD_TRELLIS_GLUON_SHAPES: tuple[_AmdTrellisGluonShape, ...] = tuple(
     (div128, avg_m) for div128 in (True, False) for avg_m in (0, 24, 192, 256)
 )
 
+_AMD_COOP_DECODE_SPECS: tuple[tuple[int, int, int, int, int, InputActivation], ...] = (
+    (1, 8, 2048, 256, 2, "swiglu"),
+    (1, 8, 2048, 256, 4, "swiglu"),
+    (1, 8, 2048, 256, 8, "swiglu"),
+    (1, 8, 2048, 512, 8, "swiglu"),
+    (1, 8, 2048, 768, 8, "swiglu"),
+    (1, 8, 2048, 1024, 8, "swiglu"),
+    (8, 2, 2048, 1024, 2, "swiglu"),
+    (12, 2, 2048, 1024, 2, "swiglu"),
+    # 1-input M=1 m1_up_lds workloads at total_rows=1024/2048/4096 (rpw=1/2/4 cutoffs).
+    (1, 8, 768, 256, 4, "relu2"),
+    (1, 8, 768, 256, 8, "relu2"),
+    (1, 8, 768, 512, 8, "relu2"),
+)
+
 _AMD_COOP_DECODE_WORKLOADS: tuple[MoEWorkloadSpec, ...] = tuple(
     MoEWorkloadSpec(
         rows=rows,
         num_slots=slots,
-        hidden_size=2048,
+        hidden_size=hidden,
         intermediate_size=inter,
         top_k=top_k,
         weight_kind="convrot_trellis",
         block_size=256,
+        activation_fn=act,
     )
-    for rows, slots, inter, top_k in (
-        (1, 8, 256, 2),
-        (1, 8, 256, 4),
-        (1, 8, 256, 8),
-        (1, 8, 512, 8),
-        (1, 8, 768, 8),
-        (1, 8, 1024, 8),
-        (8, 2, 1024, 2),
-        (12, 2, 1024, 2),
-    )
+    for rows, slots, hidden, inter, top_k, act in _AMD_COOP_DECODE_SPECS
 )
 
 _AMD_ACCUM_SEED_WORKLOADS: tuple[MoEWorkloadSpec, ...] = (
@@ -231,7 +239,7 @@ def build_amd_trellis_gemv_rules(
         if shape in by_shape
     ]
     unbatched_cfg = by_shape.get(
-        (False, 256, 4),
+        (False, 256, 20),
         amd_tuning.AmdTrellisGemvConfig(kind="1w", num_warps=1, rows_per_warp=1, unroll_k=1),
     )
     rules.append(amd_tuning.AmdTrellisGemvRule(cfg=unbatched_cfg))
@@ -243,10 +251,9 @@ def _amd_trellis_gemv_workloads(shape: _AmdTrellisGemvShape) -> tuple[MoEWorkloa
     width = bs * bpr
     inter = max(bs, width // 2) if (width // 2) % bs == 0 else width
     group_size = 256 if (width % 256 == 0 and inter % 256 == 0) else 64
-    # Unbatched 1w decode: gelu_tanh routes up_proj to moe_trellis_int8_dot4_gemv_amd_kernel
-    # while swiglu routes down_proj to moe_trellis_int8_dot4_down_fused_amd_kernel (both unroll_k).
-    acts: tuple[InputActivation, ...] = ("swiglu",) if batched else ("gelu_tanh", "swiglu")
-    return tuple(
+    # Unbatched (False, 256, 20) keeps up_proj on 1w dot4_gemv (bpr=20 > 16) and down_proj on
+    # down_fused with fast_bpr2=False (bpr=10 != 2, top_k=2 < 4) so both exercise unroll_k.
+    return (
         MoEWorkloadSpec(
             rows=4 if batched else 1,
             num_slots=8,
@@ -256,9 +263,8 @@ def _amd_trellis_gemv_workloads(shape: _AmdTrellisGemvShape) -> tuple[MoEWorkloa
             weight_kind="convrot_trellis",
             block_size=bs,
             group_size=group_size,
-            activation_fn=act,
-        )
-        for act in acts
+            activation_fn="swiglu",
+        ),
     )
 
 
@@ -313,7 +319,7 @@ TRELLIS_GEMV = register_stage(
                     "kind": "batched_short",
                     "num_warps": 4,
                     "rows_per_warp": 4,
-                    "unroll_k": (1, 2),
+                    "unroll_k": 1,
                 },
             ),
             CandidateFamily(
@@ -327,7 +333,7 @@ TRELLIS_GEMV = register_stage(
                     "kind": "batched_lds",
                     "num_warps": 4,
                     "rows_per_warp": 1,
-                    "unroll_k": (1, 2),
+                    "unroll_k": 1,
                 },
             ),
             CandidateFamily(
@@ -341,7 +347,7 @@ TRELLIS_GEMV = register_stage(
                     "kind": "batched_lds",
                     "num_warps": 8,
                     "rows_per_warp": 1,
-                    "unroll_k": (1, 2),
+                    "unroll_k": 1,
                 },
             ),
             CandidateFamily(
@@ -352,7 +358,7 @@ TRELLIS_GEMV = register_stage(
                     "kind": "batched_general",
                     "num_warps": 4,
                     "rows_per_warp": 1,
-                    "unroll_k": (1, 2),
+                    "unroll_k": 1,
                 },
             ),
         ),
@@ -546,12 +552,13 @@ TRELLIS_SCRATCH_BYTES = register_trellis_scratch_stage(
 # AMD cooperative decode thresholds & cliff padding (writable -> coop_decode)
 # ---------------------------------------------------------------------------
 
-# Workload [2] (inter=256 -> bpr=1, top_k=8) satisfies every candidate's coop gate.
+# Workload [2] (inter=256 -> bpr=1, top_k=8) satisfies every candidate's coop gate;
+# workloads [-3:] exercise 1-input m1_up_lds across rpw=1/2/4 row-count tiers.
 COOP_DECODE = _AMD.register_field_stage(
     stage_id="moe.coop_decode",
     description=(
         "Tune AMD RDNA4 cooperative Trellis decode max_avg_m, grid cliff padding, "
-        "and fused-down min_top_k / max_bpr cutoffs."
+        "fused-down min_top_k / max_bpr cutoffs, and 1-input m1_up_lds rpw thresholds."
     ),
     patch_field="coop_decode",
     space=(
@@ -562,15 +569,23 @@ COOP_DECODE = _AMD.register_field_stage(
                 "coop_grid_pad_ctas": (1, 4, 8),
                 "fused_down_coop_min_top_k": (2, 4, 8),
                 "fused_down_coop_max_bpr": (1, 2, 3),
+                ("m1_up_lds_rpw2_min_rows", "m1_up_lds_rpw4_min_rows"): Refine(
+                    ((1024, 2048), (1024, 4096), (2048, 4096), (2048, 8192), (4096, 8192)),
+                    coarse=(2048, 4096),
+                ),
             },
         ),
     ),
-    spill_key=lambda _s, c: c.coop_grid_pad_ctas,
+    spill_key=lambda _s, c: (
+        c.coop_grid_pad_ctas,
+        c.m1_up_lds_rpw2_min_rows,
+        c.m1_up_lds_rpw4_min_rows,
+    ),
     prepare=make_moe_field_prepare(
         _AMD,
         "coop_decode",
         workloads=_AMD_COOP_DECODE_WORKLOADS,
-        spill_workloads=(_AMD_COOP_DECODE_WORKLOADS[2],),
+        spill_workloads=(_AMD_COOP_DECODE_WORKLOADS[2], *_AMD_COOP_DECODE_WORKLOADS[-3:]),
         seed_base=600,
     ),
 )

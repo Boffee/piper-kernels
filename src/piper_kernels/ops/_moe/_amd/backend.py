@@ -67,18 +67,18 @@ from .tuning import (
 
 _M1_UP_LDS_MIN_BPR = 3
 _M1_UP_LDS_MAX_BPR = 16
-_M1_UP_LDS_RPW2_MIN_ROWS = 2048
-_M1_UP_LDS_RPW4_MIN_ROWS = 4096
 _TRELLIS_GEMV_WIDE_BLOCK_M = 8
 _DEFAULT_EPILOGUE = EpiloguePlan(2, 2)
 
 
-def _select_m1_up_lds_rpw(out_features: int, num_pairs: int) -> int:
-    """Pick 1/2/4 rows per warp for M=1 4-warp LDS ``up_proj`` keeping wave occupancy >= 1024."""
+def _select_m1_up_lds_rpw(
+    out_features: int, num_pairs: int, *, rpw2_min_rows: int, rpw4_min_rows: int
+) -> int:
+    """Pick 1/2/4 rows per warp for M=1 4-warp LDS ``up_proj`` from per-arch row thresholds."""
     total_rows = out_features * num_pairs
-    if total_rows >= _M1_UP_LDS_RPW4_MIN_ROWS:
+    if total_rows >= rpw4_min_rows:
         return 4
-    if total_rows >= _M1_UP_LDS_RPW2_MIN_ROWS:
+    if total_rows >= rpw2_min_rows:
         return 2
     return 1
 
@@ -218,7 +218,12 @@ def _resolve_trellis_decode_specs(
         and inp.intermediate_size > 0
     )
     if up_lds_eligible and not use_fused_up:
-        rpw = _select_m1_up_lds_rpw(inp.gate_up_out, num_pairs)
+        rpw = _select_m1_up_lds_rpw(
+            inp.gate_up_out,
+            num_pairs,
+            rpw2_min_rows=cd.m1_up_lds_rpw2_min_rows,
+            rpw4_min_rows=cd.m1_up_lds_rpw4_min_rows,
+        )
         up_spec = replace(
             up_spec,
             kind="m1_up_lds",

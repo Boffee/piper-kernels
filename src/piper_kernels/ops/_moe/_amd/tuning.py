@@ -53,6 +53,8 @@ class AmdCoopDecodeConfig:
     coop_grid_pad_ctas: int
     fused_down_coop_min_top_k: int
     fused_down_coop_max_bpr: int
+    m1_up_lds_rpw2_min_rows: int
+    m1_up_lds_rpw4_min_rows: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -146,6 +148,10 @@ def _validate_coop_decode(cfg: AmdCoopDecodeConfig, *, label: str) -> None:
         or cfg.fused_down_coop_min_top_k < 2
         or not _is_exact_int(cfg.fused_down_coop_max_bpr)
         or not 1 <= cfg.fused_down_coop_max_bpr <= 3
+        or not _is_exact_int(cfg.m1_up_lds_rpw2_min_rows)
+        or cfg.m1_up_lds_rpw2_min_rows <= 0
+        or not _is_exact_int(cfg.m1_up_lds_rpw4_min_rows)
+        or cfg.m1_up_lds_rpw4_min_rows < cfg.m1_up_lds_rpw2_min_rows
     ):
         raise ValueError(f"{label}: invalid AmdCoopDecodeConfig: {cfg}")
 
@@ -202,6 +208,7 @@ def _validate_trellis_gemv(tg: AmdTrellisGemvTuning, *, label: str) -> None:
         if cfg.kind == "batched_short" and (
             cfg.num_warps != 4
             or cfg.rows_per_warp != 4
+            or cfg.unroll_k != 1
             or rule.block_size != 256
             or rule.bpr_values is None
             or not set(rule.bpr_values) <= _VALID_SHORT_BPR
@@ -210,6 +217,7 @@ def _validate_trellis_gemv(tg: AmdTrellisGemvTuning, *, label: str) -> None:
         if cfg.kind == "batched_lds" and (
             cfg.num_warps not in (4, 8)
             or cfg.rows_per_warp != 1
+            or cfg.unroll_k != 1
             or rule.block_size != 256
             or rule.bpr_values is None
             or not set(rule.bpr_values) <= _VALID_LDS_BPR
@@ -217,7 +225,10 @@ def _validate_trellis_gemv(tg: AmdTrellisGemvTuning, *, label: str) -> None:
         ):
             raise ValueError(f"{label}: invalid batched_lds rule: {rule}")
         if cfg.kind == "batched_general" and (
-            cfg.num_warps != 4 or cfg.rows_per_warp != 1 or rule.block_size not in (64, 128, 256)
+            cfg.num_warps != 4
+            or cfg.rows_per_warp != 1
+            or cfg.unroll_k != 1
+            or rule.block_size not in (64, 128, 256)
         ):
             raise ValueError(f"{label}: invalid batched_general rule: {rule}")
     last = tg.rules[-1]

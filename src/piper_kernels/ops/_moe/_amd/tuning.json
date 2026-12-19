@@ -2,7 +2,14 @@
   "gfx1200": {
     "provenance": {"source": "migrated-production-baseline", "arch": "gfx1200"},
     "use_int8_accumulator_seed": false,
-    "coop_decode": {"max_avg_m": 8, "coop_grid_pad_ctas": 4, "fused_down_coop_min_top_k": 4, "fused_down_coop_max_bpr": 3},
+    "coop_decode": {
+      "max_avg_m": 8,
+      "coop_grid_pad_ctas": 4,
+      "fused_down_coop_min_top_k": 4,
+      "fused_down_coop_max_bpr": 3,
+      "m1_up_lds_rpw2_min_rows": 2048,
+      "m1_up_lds_rpw4_min_rows": 4096
+    },
     "int8_prefill": {
       "rules": [
         {"max_avg_m": 48, "cfg": {"block_m": 16, "block_n": 64, "block_k": 256, "num_warps": 4, "num_stages": 2, "lds_only_fences": true, "use_iterative_ilp": true}},
@@ -116,6 +123,13 @@
     },
     "epilogue": {"weighted_reduce_prefill_warps": 4, "activate_prefill_narrow_warps": 2},
     "trellis_scratch_bytes": 33554432,
-    "coop_decode": {"max_avg_m": 8, "coop_grid_pad_ctas": 4, "fused_down_coop_min_top_k": 4, "fused_down_coop_max_bpr": 3}
+    "coop_decode": {
+      "max_avg_m": 8,
+      "coop_grid_pad_ctas": 4,
+      "fused_down_coop_min_top_k": 4,
+      "fused_down_coop_max_bpr": 3,
+      "m1_up_lds_rpw2_min_rows": 2048,
+      "m1_up_lds_rpw4_min_rows": 4096
+    }
   }
 }
