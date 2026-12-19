@@ -588,6 +588,30 @@ def test_trellis_kv_plan_block_tokens_and_tail_split_k() -> None:
     assert amd_bt1.frozen_pass.block_m == 128
     assert amd_bt4.frozen_pass.block_m == 256
 
+    # 64 KB hash-union overflow test shape stays on 3x G_Q=16 groups with 64 KB hash across arches.
+    hash64_inp = replace(
+        _m5_inp(block_tokens=4, seq_q=48, max_pages=576),
+        q_heads=4,
+        kv_heads=1,
+        max_blocks=1536,
+    )
+    for arch_plan in (
+        *[
+            _trellis_kv_nv_backend.make_backend(t).plan(hash64_inp, num_sms=82)
+            for t in _trellis_kv_nv_tuning.ARCH_TUNINGS.values()
+        ],
+        *[
+            _trellis_kv_amd_backend.make_backend(t).plan(hash64_inp, num_wgps=32)
+            for t in _trellis_kv_amd_tuning.ARCH_TUNINGS.values()
+        ],
+    ):
+        assert arch_plan.use_sparse_union is True
+        assert arch_plan.hash_union is not None
+        assert arch_plan.hash_union.kwargs["hash_cap"] == 8192
+        assert arch_plan.frozen_group_q == 16
+        assert arch_plan.n_union_groups == 3
+        assert 2560 < arch_plan.u_cap <= 5120
+
     # Sparse union disables cleanly when max_valid_blk exceeds 27-bit hash/bitonic key range.
     huge_pages = (1 << 27) // 64
     plan_overflow = sm120_be.plan(

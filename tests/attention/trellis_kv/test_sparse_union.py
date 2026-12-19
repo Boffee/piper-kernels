@@ -1827,9 +1827,9 @@ def test_trellis_sparse_union_hash_64k_and_probe_overflow_parity() -> None:
     dev = torch.device("cuda")
     torch.manual_seed(9301)
     # 576 pages * 64 tok = 36864 tok = 9216 blocks (> 8192 slots to saturate the 64 KB hash table).
-    batch, kv_heads, gqa, head_dim, page_tokens, num_pages = 1, 1, 4, 128, 64, 576
+    batch, kv_heads, gqa, head_dim, page_tokens, num_pages = 1, 1, 4, 256, 64, 576
     total_blks = num_pages * (page_tokens // SPARSE_BLOCK_TOKENS)
-    seq_q, max_blocks = 48, 1024  # 3 groups of G_Q=16, u_cap<=5120 -> 64 KB hash on NVIDIA & RDNA4.
+    seq_q, max_blocks = 48, 1536  # 3 groups of G_Q=16, u_cap=4608 -> 64 KB hash on NVIDIA & RDNA4.
 
     pool = TrellisKVPagePool.empty(
         num_pages, kv_heads, head_dim, page_tokens=page_tokens, key_bpw=4, value_bpw=4, device=dev
@@ -1846,10 +1846,10 @@ def test_trellis_sparse_union_hash_64k_and_probe_overflow_parity() -> None:
     bi = torch.empty((batch, seq_q, max_blocks), dtype=torch.int32, device=dev)
     nb = torch.full((batch, seq_q), max_blocks, dtype=torch.int32, device=dev)
     base = torch.arange(max_blocks, dtype=torch.int32, device=dev)
-    # Group 0 (q 0..15): high overlap (~1144 unique blocks <= u_cap=5120 -> stays in MODE 1).
+    # Group 0 (q 0..15): high overlap (1656 unique blocks <= u_cap=4608 -> stays in MODE 1).
     for sq in range(16):
         bi[0, sq] = (base + sq * 8) % total_blks
-    # Group 1 (q 16..31): ~6000 unique blocks (fits in 8192 table, overflows u_cap=5120 -> MODE 0).
+    # Group 1 (q 16..31): 6486 unique blocks (fits in 8192 table, overflows u_cap=4608 -> MODE 0).
     for sq in range(16, 32):
         bi[0, sq] = (base + (sq - 16) * 330) % total_blks
     # Group 2 (q 32..47): 9216 unique blocks (> 8192 slots -> HASH_CAP probe overflow -> MODE 0).
@@ -1870,6 +1870,8 @@ def test_trellis_sparse_union_hash_64k_and_probe_overflow_parity() -> None:
             )
         )
         assert any("sparse_union_hash" in name for name in launches)
+        assert any("prefill_m1" in name for name in launches)
+        assert any("decode_m0" in name for name in launches)
         ref, rlse = trellis_kv_attention_reference(
             q,
             pool,
