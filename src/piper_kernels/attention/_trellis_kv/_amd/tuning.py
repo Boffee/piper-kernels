@@ -36,9 +36,11 @@ from .._tuning import (
     wave_align_split_k,
 )
 
-# Maximum union capacity dispatched to the 4096-slot (32 KB LDS) hash table (~62.5% load factor).
-AMD_SPARSE_UNION_HASH_CAP = 4096
-AMD_SPARSE_UNION_HASH_MAX_UCAP = 2560
+# Maximum union capacities dispatched to 4096-slot (32 KB) and 8192-slot (64 KB) LDS hash tables.
+AMD_SPARSE_UNION_HASH_CAP_32K = 4096
+AMD_SPARSE_UNION_HASH_MAX_UCAP_32K = 2560
+AMD_SPARSE_UNION_HASH_CAP_64K = 8192
+AMD_SPARSE_UNION_HASH_MAX_UCAP_64K = 5120
 AMD_SPARSE_UNION_HASH_MAX_DUPS = 32
 AMD_SPARSE_UNION_HASH_WARPS = 16
 _AMD_CUS_PER_WGP = 2
@@ -280,7 +282,7 @@ def validate_tuning(tuning: AmdArchTuning, *, arch: str | None = None) -> None:
     validate_sparse_union_tuning(
         tuning.sparse_union,
         allowed_bms=(64, 128, 256),
-        max_hash_ucap=AMD_SPARSE_UNION_HASH_MAX_UCAP,
+        max_hash_ucap=AMD_SPARSE_UNION_HASH_MAX_UCAP_64K,
         vendor="AMD",
     )
     if tuning.quant.last_cta_max_tokens < 0:
@@ -288,9 +290,11 @@ def validate_tuning(tuning: AmdArchTuning, *, arch: str | None = None) -> None:
 
 
 __all__ = [
-    "AMD_SPARSE_UNION_HASH_CAP",
+    "AMD_SPARSE_UNION_HASH_CAP_32K",
+    "AMD_SPARSE_UNION_HASH_CAP_64K",
     "AMD_SPARSE_UNION_HASH_MAX_DUPS",
-    "AMD_SPARSE_UNION_HASH_MAX_UCAP",
+    "AMD_SPARSE_UNION_HASH_MAX_UCAP_32K",
+    "AMD_SPARSE_UNION_HASH_MAX_UCAP_64K",
     "AMD_SPARSE_UNION_HASH_WARPS",
     "ARCH_TUNINGS",
     "TAG_TYPES",

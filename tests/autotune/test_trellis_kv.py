@@ -39,22 +39,30 @@ def test_writable_trellis_kv_sparse_union_and_encoder_roundtrip() -> None:
     shared_128 = nv_t.SparseUnionSharedConfig(bm=128, max_gq=32)
 
     def _pick_sparse_union_edge(
-        _base: object, shape: tuple[bool, int, int, int, int]
+        _base: object, shape: tuple[bool, int, int, int, int, int]
     ) -> nv_t.SparseUnionConfig:
-        pq, d, gqa, sq, blks = shape
+        pq, d, gqa, sq, blks, bt = shape
         if pq:
             if blks == 256:
                 return hash_256
+            if blks == 2048 and bt == 1 and gqa == 16 and d == 256:
+                return nv_t.SparseUnionHashConfig(bm=128, max_gq=16, max_ratio=2, max_ucap=5120)
             return bitonic if (gqa == 4 and blks == 512) else None
-        if d == 128 and gqa == 4 and sq == 256 and blks == 512:
+        if d == 128 and gqa == 4 and sq == 256 and blks == 512 and bt == 1:
             return shared_64
         return shared_128
 
-    assert_stage_roundtrip(
+    rebuilt_su, _ = assert_stage_roundtrip(
         nv_stages.SPARSE_UNION,
         AcceleratorTarget("cuda", "sm120"),
         winner_for_shape=_pick_sparse_union_edge,
     )
+    # Diverging bt=1 vs bt=4 at blks=2048 round-trips cleanly via max_tokens without shadowing bt=4.
+    assert nv_stages.SPARSE_UNION.prod_cfg is not None
+    assert nv_stages.SPARSE_UNION.prod_cfg(
+        rebuilt_su, (True, 256, 16, 256, 2048, 1)
+    ) == nv_t.SparseUnionHashConfig(bm=128, max_gq=16, max_ratio=2, max_ucap=5120)
+    assert nv_stages.SPARSE_UNION.prod_cfg(rebuilt_su, (True, 256, 16, 256, 2048, 4)) is None
 
     # Regression: bpw=3 medium_1pair (benchmarked at 30 pps) must round-trip when distinct from
     # throughput (max_pps must cover 30 rather than clamping at 24).

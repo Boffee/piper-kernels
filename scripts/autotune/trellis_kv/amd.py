@@ -138,7 +138,7 @@ SPARSE_UNION = register_sparse_union_stage(
     _AMD,
     vendor_name="AMD",
     allowed_bms=(64, 128, 256),
-    max_hash_ucap=amd_tuning.AMD_SPARSE_UNION_HASH_MAX_UCAP,
+    max_hash_ucap=amd_tuning.AMD_SPARSE_UNION_HASH_MAX_UCAP_64K,
     bitonic_max_pad=8192,
     bitonic_pad_label="8192",
 )

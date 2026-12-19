@@ -1634,7 +1634,7 @@ def test_trellis_mistral5_nano_block_tokens_1_end_to_end() -> None:
                 return_lse=True,
             )
         )
-        assert any("sparse_union" in name or "sparse_block_union" in name for name in launches_128)
+        assert any("sparse_union_hash" in name for name in launches_128)
         assert any("prefill_m1" in name for name in launches_128)
         ref_128, rlse_128 = trellis_kv_attention_reference(
             q128,

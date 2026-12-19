@@ -347,6 +347,7 @@ def prepare_attention_stages[FrozenT: _FrozenTileConfig](
             seq_q=inp.seq_q,
             max_blocks=inp.max_blocks,
             per_query=inp.sparse_per_query,
+            block_tokens=inp.block_tokens,
         )
         if base.wants_union
         else None

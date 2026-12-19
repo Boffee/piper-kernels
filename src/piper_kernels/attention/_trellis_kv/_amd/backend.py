@@ -27,8 +27,10 @@ from .kernels import (
 )
 from .launch import AmdEncoderLaunch, launch_viterbi_encode
 from .tuning import (
-    AMD_SPARSE_UNION_HASH_CAP,
+    AMD_SPARSE_UNION_HASH_CAP_32K,
+    AMD_SPARSE_UNION_HASH_CAP_64K,
     AMD_SPARSE_UNION_HASH_MAX_DUPS,
+    AMD_SPARSE_UNION_HASH_MAX_UCAP_32K,
     AMD_SPARSE_UNION_HASH_WARPS,
     AmdArchTuning,
     AmdDecodeM0Config,
@@ -45,11 +47,23 @@ if TYPE_CHECKING:
 
 _AMD_WGP_LDS_BYTES = 65_536
 _LDS_FENCE_OPTS: Mapping[str, object] = MappingProxyType(lds_only_fence_options(True))
-_HASH_UNION_PLAN = HashUnionPlan(
+_HASH_UNION_32K = HashUnionPlan(
     kernel=trellis_kv_sparse_union_hash_amd_kernel,
     kwargs=MappingProxyType(
         {
-            "hash_cap": AMD_SPARSE_UNION_HASH_CAP,
+            "hash_cap": AMD_SPARSE_UNION_HASH_CAP_32K,
+            "n_warps": AMD_SPARSE_UNION_HASH_WARPS,
+            "num_warps": AMD_SPARSE_UNION_HASH_WARPS,
+            "num_stages": 1,
+            **_LDS_FENCE_OPTS,
+        }
+    ),
+)
+_HASH_UNION_64K = HashUnionPlan(
+    kernel=trellis_kv_sparse_union_hash_amd_kernel,
+    kwargs=MappingProxyType(
+        {
+            "hash_cap": AMD_SPARSE_UNION_HASH_CAP_64K,
             "n_warps": AMD_SPARSE_UNION_HASH_WARPS,
             "num_warps": AMD_SPARSE_UNION_HASH_WARPS,
             "num_stages": 1,
@@ -228,6 +242,15 @@ class AmdBackend:
             eff_split_k=eff_split_k,
             use_last_cta_quant=use_last_cta_quant,
         )
+        hash_union = (
+            (
+                _HASH_UNION_32K
+                if prep.frozen.u_cap <= AMD_SPARSE_UNION_HASH_MAX_UCAP_32K
+                else _HASH_UNION_64K
+            )
+            if prep.frozen.use_hash_union
+            else None
+        )
         return build_attention_plan(
             prep,
             accel_backend="hip",
@@ -236,7 +259,7 @@ class AmdBackend:
             fallback_pass=(
                 _frozen_pass(prep.fallback_cfg) if prep.fallback_cfg is not None else None
             ),
-            hash_union=_HASH_UNION_PLAN if prep.frozen.use_hash_union else None,
+            hash_union=hash_union,
             reduce_block_s=reduce_block_s,
             reduce_num_warps=reduce_num_warps,
             use_last_cta_quant=use_last_cta_quant,
