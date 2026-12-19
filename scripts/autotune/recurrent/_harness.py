@@ -575,14 +575,8 @@ def build_gdn_recurrent_rules(
     return tuple(
         prune_subsumed_rules(
             rules,
-            exact=lambda _r: 0,
-            bounds=lambda r: (
-                r.max_block_k,
-                r.max_d_v,
-                None if r.has_rms_norm is None else 1,
-                r.max_seq_len,
-                r.max_n_h,
-            ),
+            exact=lambda r: r.has_rms_norm,
+            bounds=lambda r: (r.max_block_k, r.max_d_v, r.max_seq_len, r.max_n_h),
             cfg=lambda r: r.cfg,
         )
     )
@@ -676,6 +670,33 @@ def build_conv1d_harness(
     return StageHarness(runners=runners, spills=spills)
 
 
+def _gdn_recurrent_unaligned_variants(
+    shape: GdnRecurrentShape,
+    cfg: GdnRecurrentConfig,
+) -> tuple[tuple[dict[str, str], dict[str, object]], ...]:
+    """Return unaligned/i64 AST variants mirroring Triton's ``equal_to_1`` specialization."""
+    _, d_v, has_rms_norm, max_seq_len, max_n_h = shape
+    # Rules scoped to max_seq_len == 1 only run with seq_len == 1, which Triton always
+    # specializes via equal_to_1; only multi-step (max_seq_len is None) rules see seq_len: i32.
+    paged_sig: dict[str, str] = (
+        {"seq_len": "i32", "state_idx_ptr": "*i32"}
+        if max_seq_len is None
+        else {"state_idx_ptr": "*i32"}
+    )
+    variants: list[tuple[dict[str, str], dict[str, object]]] = [
+        ({}, {}),
+        (paged_sig, {"has_state_indices": True}),
+    ]
+    if has_rms_norm:
+        variants.append((paged_sig, {"has_state_indices": True, "use_qk_l2norm": False}))
+    if max_n_h is None:
+        extra_const: dict[str, object] = {"has_decay_lower_bound": True}
+        if has_rms_norm and (cfg.block_v >= d_v or cfg.fuse_norm_split_v):
+            extra_const["norm_before_gate"] = False
+        variants.append(({}, extra_const))
+    return tuple(variants)
+
+
 def build_gdn_recurrent_harness(
     dev: torch.device,
     target: AcceleratorTarget,
@@ -685,7 +706,7 @@ def build_gdn_recurrent_harness(
     make_be: Callable[[GdnRecurrentShape, GdnRecurrentConfig], RecurrentBackend],
     seed_base: int,
 ) -> StageHarness[GdnRecurrentShape, GdnRecurrentConfig]:
-    """Build a Model C harness for recurrent GDN decode stages with unaligned CUDA spill probes."""
+    """Build a Model C harness for recurrent GDN decode with unaligned CUDA/HIP spill probes."""
 
     @cache
     def _spill_fixture(spec: GdnWorkloadSpec) -> GdnFixture:
@@ -711,35 +732,20 @@ def build_gdn_recurrent_harness(
         be = make_be(shape, cfg)
         specs = spill_specs_for_shape(shape)
         probes = [partial(run_gdn_fixture, _spill_fixture(spec), be) for spec in specs]
+        max_seq_len = shape[3]
         # Match tests/recurrent/test_compile.py: specialized M=1 conv+norm decode enforces 0 AMDGPU
         # SGPR spills even with unaligned i32 strides (contiguous and paged), while unaligned i64 /
         # multi-step / pending replay enforces 0 VGPR/scratch spills across both CUDA and HIP.
         runtime_spills = all_launched_spills(
-            target, probes, include_amd_sgpr=target.is_amd_hip and shape[3] == 1
+            target, probes, include_amd_sgpr=target.is_amd_hip and max_seq_len == 1
         )
-        _, d_v, has_rms_norm, max_seq_len, max_n_h = shape
-        variants: list[tuple[dict[str, str], dict[str, object]]] = [
-            ({}, {}),
-            ({"seq_len": "i32", "state_idx_ptr": "*i32"}, {"has_state_indices": True}),
-        ]
-        if has_rms_norm:
-            variants.append(
-                (
-                    {"seq_len": "i32", "state_idx_ptr": "*i32"},
-                    {"has_state_indices": True, "use_qk_l2norm": False},
-                )
-            )
-        if max_n_h is None:
-            extra_const: dict[str, object] = {"has_decay_lower_bound": True}
-            if has_rms_norm and (cfg.block_v >= d_v or cfg.fuse_norm_split_v):
-                extra_const["norm_before_gate"] = False
-            variants.append(({}, extra_const))
+        variants = _gdn_recurrent_unaligned_variants(shape, cfg)
         unaligned = max(
             unaligned_spills(
                 target,
                 probe,
                 kernels=(gdn_recurrent_kernel,),
-                variants=tuple(variants),
+                variants=variants,
                 include_amd_sgpr=False,
             )
             for probe in probes

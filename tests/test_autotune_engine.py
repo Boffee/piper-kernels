@@ -1430,6 +1430,68 @@ def test_compress_interval_rules_denoise_merge_gaps_and_legality() -> None:
     ]
 
 
+def test_prune_subsumed_rules_wildcards_disjoint_skips_and_conflict_guards() -> None:
+    """Verify wildcard exact keys, disjoint skips, and overlap conflict guards in rule pruning."""
+    type _Rule = tuple[int | None, int | None, int | None, str]
+
+    def _prune(rules: list[_Rule]) -> list[_Rule]:
+        return engine.prune_subsumed_rules(
+            rules,
+            exact=lambda r: r[0],
+            bounds=lambda r: (r[1], r[2]),
+            cfg=lambda r: r[3],
+        )
+
+    # Wildcard exact (None) subsumes matching specific exact, and disjoint exact (128) is skipped
+    # when checking subsumption of 256 by the final wildcard catch-all.
+    assert _prune(
+        [
+            (128, None, 4, "W_NARROW"),
+            (None, None, 4, "W_NARROW"),
+            (256, 4, None, "W_FAST"),
+            (256, 8, None, "W_DEF"),
+            (128, None, None, "W_FAST"),
+            (None, None, None, "W_DEF"),
+        ]
+    ) == [
+        (None, None, 4, "W_NARROW"),
+        (256, 4, None, "W_FAST"),
+        (128, None, None, "W_FAST"),
+        (None, None, None, "W_DEF"),
+    ]
+
+    # An intervening overlapping rule with a different cfg blocks pruning (no shadowing).
+    assert _prune(
+        [
+            (128, None, 4, "B"),
+            (None, None, 4, "C"),
+            (128, None, None, "B"),
+            (None, None, None, "D"),
+        ]
+    ) == [
+        (128, None, 4, "B"),
+        (None, None, 4, "C"),
+        (128, None, None, "B"),
+        (None, None, None, "D"),
+    ]
+
+    # Tuple exact keys support element-wise None wildcards as well.
+    tuple_rules = [
+        ((True, 128), 4, "A"),
+        ((False, 128), 4, "B"),
+        ((None, None), None, "A"),
+    ]
+    assert engine.prune_subsumed_rules(
+        tuple_rules,
+        exact=lambda r: r[0],
+        bounds=lambda r: (r[1],),
+        cfg=lambda r: r[2],
+    ) == [
+        ((False, 128), 4, "B"),
+        ((None, None), None, "A"),
+    ]
+
+
 def test_scalar_and_regime_crossover_patch_stages_end_to_end(tmp_path: Path) -> None:
     """Verify crossover threshold compression and writable scalar/sub-field patch stages."""
 

@@ -287,6 +287,25 @@ def test_amd_gemv_and_fused_rule_builders_preserve_all_winners_without_shadowing
     )
     assert isinstance(multi_deep, amd_tuning.AmdGemvLdsConfig)
 
+    # 1b. Uniform bs=128 wave winners must not be shadowed by a narrower bs=None (bs=64) rule.
+    def _pick_uniform_bs128(
+        _base: object, shape: tuple[int, int, int | None, int | None]
+    ) -> amd_tuning.AmdGemvConfig:
+        bs, rows, n_tier, _ = shape
+        if bs == 256 and rows <= amd_tuning.GEMV_MULTIWARP_MAX_ROWS:
+            return amd_tuning.AmdGemvSplitkConfig(warps_k=8)
+        if bs == 128:
+            return amd_tuning.AmdGemvWaveConfig(unroll_k=4, max_split_k=1)
+        return amd_tuning.AmdGemvWaveConfig(unroll_k=2, max_split_k=8 if n_tier == 4 else 1)
+
+    assert_stage_roundtrip(amd_linear_stages.GEMV, gfx1201, _pick_uniform_bs128)
+
+    # 1c. Committed gfx1201 gemv.rules is already minimal (fixed-point under build_amd_gemv_rules).
+    gemv_prod_cfg = amd_linear_stages.GEMV.prod_cfg
+    assert gemv_prod_cfg is not None
+    _, built_prod = assert_stage_roundtrip(amd_linear_stages.GEMV, gfx1201, gemv_prod_cfg)
+    assert built_prod == amd_tuning.ARCH_TUNINGS["gfx1201"].gemv.rules
+
     # 2. Fused rotquant GEMV: distinct winners across (K, rows, n_per_sm) round-trip cleanly.
     fused_idx = {s: idx for idx, s in enumerate(amd_linear_stages.GEMV_FUSED.shapes)}
 

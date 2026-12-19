@@ -478,6 +478,23 @@ def _bound_le(narrow: int | None, broad: int | None) -> bool:
     return broad is None or (narrow is not None and narrow <= broad)
 
 
+def _exact_parts(val: object) -> tuple[object, ...]:
+    return val if isinstance(val, tuple) else (val,)
+
+
+def _exact_covers(narrow: object, broad: object) -> bool:
+    return all(
+        b is None or a == b for a, b in zip(_exact_parts(narrow), _exact_parts(broad), strict=True)
+    )
+
+
+def _exact_overlaps(left: object, right: object) -> bool:
+    return all(
+        a is None or b is None or a == b
+        for a, b in zip(_exact_parts(left), _exact_parts(right), strict=True)
+    )
+
+
 def prune_subsumed_rules[RuleT](
     rules: Sequence[RuleT],
     *,
@@ -485,29 +502,29 @@ def prune_subsumed_rules[RuleT](
     bounds: Callable[[RuleT], tuple[int | None, ...]],
     cfg: Callable[[RuleT], object],
 ) -> list[RuleT]:
-    """Drop any rule immediately followed by a broader rule with identical ``exact`` and ``cfg``.
+    """Drop rules covered by a later same-``cfg`` rule with no conflicting overlap in between.
 
-    Each element of ``bounds(rule)`` is an upper bound (``None`` means unbounded / catch-all).
-    Iterates to a fixed point so multi-dimensional subsumption chains collapse cleanly.
+    ``exact(rule)`` returns a scalar or tuple of exact-match fields where ``None`` acts as a
+    wildcard; ``bounds(rule)`` returns upper-bound fields (``None`` means unbounded / catch-all).
+    Scans right-to-left in one pass, skipping provably disjoint intervening rules.
     """
-    out = list(rules)
-    changed = True
-    while changed:
-        changed = False
-        pruned: list[RuleT] = []
-        for idx, rule in enumerate(out):
-            if idx + 1 < len(out):
-                nxt = out[idx + 1]
-                if (
-                    exact(rule) == exact(nxt)
-                    and cfg(rule) == cfg(nxt)
-                    and all(_bound_le(a, b) for a, b in zip(bounds(rule), bounds(nxt), strict=True))
+    kept_rev: list[tuple[RuleT, Hashable, tuple[int | None, ...], object]] = []
+    for rule in reversed(rules):
+        ex, bnds, r_cfg = exact(rule), bounds(rule), cfg(rule)
+        subsumed = False
+        for _later, l_ex, l_bnds, l_cfg in reversed(kept_rev):
+            if l_cfg == r_cfg:
+                if _exact_covers(ex, l_ex) and all(
+                    _bound_le(a, b) for a, b in zip(bnds, l_bnds, strict=True)
                 ):
-                    changed = True
-                    continue
-            pruned.append(rule)
-        out = pruned
-    return out
+                    subsumed = True
+                    break
+                continue
+            if _exact_overlaps(ex, l_ex):
+                break
+        if not subsumed:
+            kept_rev.append((rule, ex, bnds, r_cfg))
+    return [rule for rule, _, _, _ in reversed(kept_rev)]
 
 
 def resolve_tuning_arch(tuning_mod: ModuleType, target: AcceleratorTarget) -> str:

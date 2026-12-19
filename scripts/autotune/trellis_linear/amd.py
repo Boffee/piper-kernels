@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 from functools import cache
 
@@ -362,6 +362,15 @@ def _match_amd_gemv_prod(
     )
 
 
+def _prune_amd_gemv_rules(rules: Sequence[amd_tuning.AmdGemvRule]) -> list[amd_tuning.AmdGemvRule]:
+    return prune_subsumed_rules(
+        rules,
+        exact=lambda r: r.block_size,
+        bounds=lambda r: (r.max_rows, r.max_n_per_sm, r.max_in_features),
+        cfg=lambda r: r.cfg,
+    )
+
+
 def _build_multiwarp_gemv_rules(
     mw_res: list[ShapeResult[_AmdGemvShape, amd_tuning.AmdGemvConfig]],
 ) -> tuple[list[amd_tuning.AmdGemvRule], list[amd_tuning.AmdGemvRule]]:
@@ -381,14 +390,6 @@ def _build_multiwarp_gemv_rules(
                 else r.shape[3]
             ),
             cfg=r.winner,
-        )
-
-    def _prune(rules: list[amd_tuning.AmdGemvRule]) -> list[amd_tuning.AmdGemvRule]:
-        return prune_subsumed_rules(
-            rules,
-            exact=lambda r: r.block_size,
-            bounds=lambda r: (r.max_rows, r.max_n_per_sm, r.max_in_features),
-            cfg=lambda r: r.cfg,
         )
 
     m1 = sorted(
@@ -417,59 +418,44 @@ def _build_multiwarp_gemv_rules(
         if r.shape[2] is None and isinstance(r.winner, amd_tuning.AmdGemvWaveConfig)
     ]
     return (
-        [
-            *_prune([_to_rule(r) for r in m1]),
-            *_prune([_to_rule(r) for r in m_gt1_lds_k]),
-            *_prune([_to_rule(r) for r in deep_narrow_or_mw]),
-        ],
-        _prune([_to_rule(r) for r in deep_wide_wave]),
+        _prune_amd_gemv_rules([_to_rule(r) for r in (*m1, *m_gt1_lds_k, *deep_narrow_or_mw)]),
+        [_to_rule(r) for r in deep_wide_wave],
     )
 
 
 def _build_wave_gemv_rules(
     wave_res: list[ShapeResult[_AmdGemvShape, amd_tuning.AmdGemvConfig]],
+    deep_wide_wave: Sequence[amd_tuning.AmdGemvRule],
 ) -> list[amd_tuning.AmdGemvRule]:
-    if not wave_res:
-        return []
     compressed = compress_rules(
         wave_res, exact_key=lambda s: (s[0], s[2]), range_key=lambda s: s[1]
     )
-    by_bs: dict[int, list[tuple[int | None, int | None, amd_tuning.AmdGemvConfig]]] = {}
-    for (bs, n_tier), bound, cfg in sorted(
+    default_bs = min((bs for (bs, _), _, _ in compressed), default=None)
+    # Emit narrow-N (max_n_per_sm is not None) wave rules before bs=256 wide-N deep-K wave rules
+    # and wide-N wave rules, with specific block_size tiers ahead of the block_size=None catch-all,
+    # then let wildcard-aware prune_subsumed_rules collapse all redundant entries shadow-free.
+    ordered = sorted(
         compressed,
-        key=lambda row: (-row[0][0], bound_sort_key(row[0][1]), bound_sort_key(row[1])),
-    ):
-        by_bs.setdefault(bs, []).append((bound, n_tier, cfg))
-    # Prune within each block_size, then emit non-default block_size tiers before the universal
-    # block_size=None tail (sharing the smallest block_size's wave pattern across matching tiers).
-    pruned_by_bs = {
-        bs: [
-            (r.max_rows, r.max_n_per_sm, r.cfg)
-            for r in prune_subsumed_rules(
-                [
-                    amd_tuning.AmdGemvRule(block_size=bs, max_rows=b, max_n_per_sm=n, cfg=c)
-                    for b, n, c in entries
-                ],
-                exact=lambda r: r.block_size,
-                bounds=lambda r: (r.max_rows, r.max_n_per_sm),
-                cfg=lambda r: r.cfg,
-            )
-        ]
-        for bs, entries in by_bs.items()
-    }
-    default_entries = pruned_by_bs[min(pruned_by_bs)]
-    out: list[amd_tuning.AmdGemvRule] = []
-    for bs in sorted(pruned_by_bs, reverse=True):
-        if pruned_by_bs[bs] == default_entries:
-            continue
-        out.extend(
-            amd_tuning.AmdGemvRule(block_size=bs, max_rows=b, max_n_per_sm=n, cfg=c)
-            for b, n, c in pruned_by_bs[bs]
-        )
-    out.extend(
-        amd_tuning.AmdGemvRule(max_rows=b, max_n_per_sm=n, cfg=c) for b, n, c in default_entries
+        key=lambda row: (
+            0 if row[0][1] is not None else 1,
+            0 if row[0][0] != default_bs else 1,
+            -row[0][0],
+            bound_sort_key(row[0][1]),
+            bound_sort_key(row[1]),
+        ),
     )
-    return out
+    raw = [
+        amd_tuning.AmdGemvRule(
+            block_size=None if bs == default_bs else bs,
+            max_rows=bound,
+            max_n_per_sm=n_tier,
+            cfg=cfg,
+        )
+        for (bs, n_tier), bound, cfg in ordered
+    ]
+    narrow = [r for r in raw if r.max_n_per_sm is not None]
+    wide = [r for r in raw if r.max_n_per_sm is None]
+    return _prune_amd_gemv_rules([*narrow, *deep_wide_wave, *wide])
 
 
 def build_amd_gemv_rules(
@@ -487,13 +473,8 @@ def build_amd_gemv_rules(
         if not (r.shape[0] == 256 and r.shape[1] <= amd_tuning.GEMV_MULTIWARP_MAX_ROWS)
     ]
     mw_rules, deep_wide_wave_rules = _build_multiwarp_gemv_rules(mw_res)
-    wave_rules = _build_wave_gemv_rules(wave_res)
-    # Place bs=256 wide-N deep-K wave rules AFTER narrow-N (max_n_per_sm is not None) wave rules
-    # so ultra-deep tiny-N workloads (e.g. N=65, K=65536 where multiwarp Split-K is ineligible)
-    # still hit tiny-N wave Split-K instead of wide-N max_split_k=1.
-    narrow_wave_rules = [r for r in wave_rules if r.max_n_per_sm is not None]
-    wide_wave_rules = [r for r in wave_rules if r.max_n_per_sm is None]
-    rules = [*mw_rules, *narrow_wave_rules, *deep_wide_wave_rules, *wide_wave_rules]
+    wave_rules = _build_wave_gemv_rules(wave_res, deep_wide_wave_rules)
+    rules = [*mw_rules, *wave_rules]
     if not rules or not isinstance(rules[-1].cfg, amd_tuning.AmdGemvWaveConfig):
         rules.append(amd_tuning.AmdGemvRule(cfg=amd_tuning.AmdGemvWaveConfig()))
     else:
