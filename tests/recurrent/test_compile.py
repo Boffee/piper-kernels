@@ -1368,7 +1368,7 @@ def test_gdn_and_gate_kernels_secondary_targets_smoke_compile_zero_spills(
     ],
 )
 def test_gdn_rdna4_m1_decode_zero_vgpr_and_scratch_spills(target: GPUTarget) -> None:
-    """Specialized M=1 fused conv+norm decode compiles with 0 VGPR spills and 0 private scratch."""
+    """Specialized M=1 fused conv+norm decode compiles with 0 VGPR/SGPR spills and 0 scratch."""
     groups = _gdn_zero_spill_spec_groups(target)
     arg_names = gdn_recurrent_kernel.arg_names
 
@@ -1390,6 +1390,7 @@ def test_gdn_rdna4_m1_decode_zero_vgpr_and_scratch_spills(target: GPUTarget) -> 
         target,
         _compile_options(num_warps, num_stages, lds_only_fences),
         max_vgpr_spills=0,
+        max_sgpr_spills=0,
         max_private_scratch_bytes=0,
         check_global_scratch=True,
         check_lds_only_fences=lds_only_fences,
@@ -1410,6 +1411,7 @@ def test_gdn_rdna4_m1_decode_zero_vgpr_and_scratch_spills(target: GPUTarget) -> 
         target,
         _compile_options(dp_warps, dp_stages, dp_lds),
         max_vgpr_spills=0,
+        max_sgpr_spills=0,
         max_private_scratch_bytes=0,
         check_global_scratch=True,
         check_lds_only_fences=dp_lds,

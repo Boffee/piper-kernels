@@ -728,7 +728,7 @@ def gdn_recurrent_kernel(  # noqa: C901 - unified recurrent GDN + conv1d + pendi
     if has_state:
         state_base = state_ptr + s_slot * stride_sb + hv * stride_sh
         s_tile = tl.load(
-            state_base + offs_k[:, None] * stride_sk + offs_v[None, :] * stride_sv,
+            state_base + (offs_k[:, None] * stride_sk + offs_v[None, :] * stride_sv),
             mask=sv_mask & s_valid,
             other=0.0,
         ).to(tl.float32)
@@ -1229,10 +1229,16 @@ def gdn_recurrent_kernel(  # noqa: C901 - unified recurrent GDN + conv1d + pendi
         did_step = (seq_len > 0) | (p_len > 0) if has_pending else (seq_len > 0)
         if did_step:
             state_base = state_ptr + s_slot * stride_sb + hv * stride_sh
-            # Break CSE against the initial state load so neither the [block_k, block_v] pointer
-            # matrix nor its mask is kept live across pending replay and the multi-step loop.
+            # Wide-V tiles (block_v >= 64) span full waves along V so K offsets are wave-uniform;
+            # parenthesizing the inner offset sum keeps RDNA4 M=1 decode at 0 SGPR spills, while
+            # narrow-V tiles break CSE against the initial load to keep sm120 at 0 register spills.
+            state_store_ptrs = (
+                state_base + (offs_v[None, :] * stride_sv + offs_k[:, None] * stride_sk)
+                if block_v >= 64
+                else (state_base + offs_v[None, :] * stride_sv) + offs_k[:, None] * stride_sk
+            )
             tl.store(
-                (state_base + offs_v[None, :] * stride_sv) + offs_k[:, None] * stride_sk,
+                state_store_ptrs,
                 s_tile.to(state_ptr.dtype.element_ty),
                 mask=(v_mask[None, :] & s_valid) & k_mask[:, None],
             )
