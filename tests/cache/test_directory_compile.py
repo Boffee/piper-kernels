@@ -389,7 +389,8 @@ def test_mailbox_doorbell_and_exchange_compile_zero_spills(target: GPUTarget, mo
         "accelerator_backend": "constexpr",
     }
     # slab_flags bit 0 = has_offsets, bit 1 = has_item_bytes, bit 2 = is_vec16 (128-bit vector).
-    slab_flags = 4 if mode == "h2d" else (6 if mode == "swap" else 3)
+    # Covers 2-D vec16 (4), offset-indexed + item_bytes + vec16 (7), and 4B offset fallback (3).
+    slab_flags = 4 if mode == "h2d" else (7 if mode == "swap" else 3)
     attrs: dict[tuple[int, ...], list[tuple[str, int]]] = (
         {(idx,): [("tt.divisibility", 16)] for idx in (0, 3, 4, 5, 6)}
         if (slab_flags & 4) != 0

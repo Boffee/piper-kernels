@@ -463,9 +463,9 @@ def launch_build_wave_map(
 
 
 def _slab_is_vec16(s: ExchangeSlabOperands) -> bool:
-    if s.slot_offsets is not None:
+    if int(s.slot_bytes) % 16 != 0:
         return False
-    if int(s.slot_bytes) % 16 != 0 or int(s.slab_stride) % 16 != 0:
+    if s.slot_offsets is None and int(s.slab_stride) % 16 != 0:
         return False
     if s.slab.numel() > 0 and s.slab.data_ptr() % 16 != 0:
         return False
