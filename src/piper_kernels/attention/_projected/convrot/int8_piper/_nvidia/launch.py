@@ -8,8 +8,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
-import torch
-
 from piper_kernels._triton.runtime import device_context
 from piper_kernels.attention._piper.contracts import MEAN_ROUTING as _MEAN_ROUTING
 from piper_kernels.attention._piper.contracts import TILE_ROWS
@@ -43,9 +41,7 @@ class NvidiaProjectionLaunch:
         return cls(kernel=plan.kernel, num_warps=plan.num_warps)
 
 
-def check_operands_aligned(input_qdata: torch.Tensor, weight_qdata: torch.Tensor) -> bool:
-    """Return whether operands satisfy contiguous 16-byte async-copy / TMA alignment."""
-    return gluon_host.operands_aligned(input_qdata, weight_qdata)
+check_operands_aligned = gluon_host.operands_aligned
 
 
 def launch_query(

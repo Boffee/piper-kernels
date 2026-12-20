@@ -19,7 +19,6 @@ from .contracts import (
     ExchangeSlabOperands,
     SlotCacheBackend,
     SlotCacheInputs,
-    SlotCachePlan,
 )
 from .validation import host_mailbox_slot_layout
 
@@ -61,16 +60,6 @@ def _select_backend(
     if target.is_amd_hip:
         return _get_amd_backend()
     raise ValueError(f"SlotDirectory has no native backend for {target}")
-
-
-def select_slot_cache_plan(
-    target: AcceleratorTarget,
-    inputs: SlotCacheInputs,
-    *,
-    backend: SlotCacheBackend | None = None,
-) -> SlotCachePlan:
-    """Resolve the vendor cache execution plan for ``target`` and ``inputs``."""
-    return _select_backend(target, backend).plan(target, inputs)
 
 
 def launch_directory_plan_fetch(  # noqa: PLR0913 - validated host-less EWMA fetch launcher ABI
@@ -699,5 +688,4 @@ __all__ = [
     "launch_exchange_slabs",
     "launch_s3_fifo_plan_fetch",
     "launch_s3_fifo_plan_put",
-    "select_slot_cache_plan",
 ]

@@ -61,6 +61,7 @@ Pause and discuss tradeoffs with the user before:
 | Task | Read |
 |---|---|
 | Understand how the repo is laid out (start here) | [docs/development.md](docs/development.md) |
+| Generated layer DAG, features, `custom_op`s & ratchets | [ARCHITECTURE.md](ARCHITECTURE.md) |
 | Add or modify an operator / validation contract | [docs/dev/writing-ops.md](docs/dev/writing-ops.md) |
 | Split or optimize NVIDIA / AMD kernels | [docs/dev/accelerators.md](docs/dev/accelerators.md) |
 | Write tests or debug a kernel bug | [docs/dev/testing-and-bugs.md](docs/dev/testing-and-bugs.md) |

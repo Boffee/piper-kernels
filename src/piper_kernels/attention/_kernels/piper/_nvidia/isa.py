@@ -148,26 +148,6 @@ def acc4_update_skipmul(a0, a1, a2, a3, pv0, pv1, pv2, pv3, old_w0, old_w1, pv_s
 
 
 @gluon.jit
-def acc4_fma_inplace(a0, a1, a2, a3, vm_e, vm_o, w0, w1):
-    """In-place tied FP32 FMA ``a += w * vm`` for 4 accumulator lanes (prevents reg cloning)."""
-    return gl.inline_asm_elementwise(
-        asm=(
-            "{\n\t"
-            "fma.rn.f32 $0, $10, $8, $4;\n\t"
-            "fma.rn.f32 $1, $10, $9, $5;\n\t"
-            "fma.rn.f32 $2, $11, $8, $6;\n\t"
-            "fma.rn.f32 $3, $11, $9, $7;\n\t"
-            "}"
-        ),
-        constraints="=f,=f,=f,=f,0,1,2,3,f,f,f,f",
-        args=[a0, a1, a2, a3, vm_e, vm_o, w0, w1],
-        dtype=(gl.float32, gl.float32, gl.float32, gl.float32),
-        is_pure=True,
-        pack=1,
-    )
-
-
-@gluon.jit
 def shfl_bfly_f32(val, mask_imm: gl.constexpr):
     """Warp butterfly float32 shuffle across ``mask_imm``."""
     return gl.inline_asm_elementwise(
@@ -492,7 +472,6 @@ def pack_4f32_to_u8x4_rni(v0, v1, v2, v3):
 
 
 __all__ = [
-    "acc4_fma_inplace",
     "acc4_update_inplace",
     "acc4_update_skipmul",
     "cp_async_cg_16",
