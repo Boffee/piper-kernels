@@ -10,7 +10,6 @@ from piper_kernels.ops._linear.convrot.int8._amd import tuning as amd_tuning
 from piper_kernels.ops._linear.convrot.int8._nvidia import backend as nvidia_backend
 from piper_kernels.ops._linear.convrot.int8._nvidia import tuning as nvidia_tuning
 from piper_kernels.ops._linear.convrot.int8.contracts import LinearExecutionPlan
-from piper_kernels.weights._convrot.int8._packing import fused_preparation_chunks
 
 _SM120 = AcceleratorTarget("cuda", "sm120")
 _NON_TMA_CUDA_ARCHITECTURES = ["sm80", "sm86", "sm89"]
@@ -107,26 +106,28 @@ def test_execution_planning_rejects_unsupported_targets(target):
     ],
 )
 def test_fused_preparation_chunking_and_fusion_extent_contracts(in_features: int) -> None:
-    chunks = fused_preparation_chunks(in_features)
     plan = nvidia_backend.BACKEND.select_execution_plan(_SM120, in_features=in_features)
     _assert_valid_nvidia_schedule(plan)
 
     if in_features > 32_768:
-        assert chunks is None
         assert not plan.fuse_rotation_quantization
         return
 
-    assert chunks is not None
-    chunk_count, chunk_size = chunks
+    assert plan.fuse_rotation_quantization is True
+    chunk_size = plan.fused_num_warps * 256
+    chunk_count = (in_features + chunk_size - 1) // chunk_size
     assert 1 <= chunk_count <= 8
     assert _is_power_of_two(chunk_size)
     assert 256 <= chunk_size <= 4_096
-    if chunk_count == 1:
-        assert chunk_size <= 4_096
+    if in_features <= 4_096:
+        assert chunk_count == 1
+        assert chunk_size == max(256, 1 << (in_features - 1).bit_length())
+    elif in_features <= 6_144:
+        assert (chunk_count, chunk_size) == (3, 2_048)
+    else:
+        assert chunk_size == 4_096
     assert chunk_count * chunk_size >= in_features
     assert (chunk_count - 1) * chunk_size < in_features
-    assert plan.fuse_rotation_quantization is True
-    assert plan.fused_num_warps == chunk_size // 256
 
 
 def test_shape_free_defaults_select_expected_kernel_families() -> None:

@@ -137,38 +137,15 @@ _BLESSED_TEST_ROLE_SEAMS: frozenset[str] = frozenset(
 # Remaining whitebox private-plumbing imports in tests/ (exempting canonical role seams,
 # Layer 0 / layout facades, vendor tuning/backend, and compile seams in test_*compile*.py).
 TEST_PRIVATE_IMPORT_MAX: dict[str, int] = {
-    "tests/attention/convrot_int8_piper/test_backend.py": 3,
-    "tests/attention/convrot_int8_piper/test_compile.py": 1,
-    "tests/attention/convrot_int8_piper/test_gluon.py": 1,
-    "tests/attention/piper_attention/test_triton.py": 2,
-    "tests/attention/sparse_piper_attention/test_backend.py": 2,
+    "tests/attention/piper_attention/test_triton.py": 1,
     "tests/attention/sparse_piper_attention/test_preparation.py": 1,
-    "tests/attention/sparse_piper_attention/test_routing.py": 2,
-    "tests/attention/sparse_piper_attention/test_routing_modes.py": 2,
-    "tests/attention/sparse_piper_attention/test_schedules.py": 2,
-    "tests/linear/convrot/int8/test_amd_compile.py": 3,
-    "tests/linear/convrot/int8/test_backend.py": 1,
-    "tests/linear/convrot/int8/test_nvidia_compile.py": 1,
-    "tests/linear/convrot/int8/test_reference.py": 1,
     "tests/linear/convrot/int8/test_splitk.py": 1,
-    "tests/linear/convrot/int8/test_triton.py": 1,
-    "tests/linear/convrot/int8/test_tuning.py": 1,
     "tests/trellis_format/test_compile.py": 1,
     "tests/trellis_format/test_viterbi.py": 1,
-    "tests/weights/convrot/int8/test_update.py": 1,
-    "tests/weights/convrot/test_rotation.py": 1,
 }
 
-# Legacy private-global monkeypatch ceilings in tests/ (lower/delete as tests decouple).
-TEST_PRIVATE_MONKEYPATCH_MAX: dict[str, int] = {
-    "tests/attention/convrot_int8_piper/test_backend.py": 9,
-    "tests/attention/convrot_int8_piper/test_gluon.py": 2,
-    "tests/ffn/test_ffn.py": 1,
-    "tests/linear/convrot/int8/test_backend.py": 11,
-    "tests/linear/convrot/int8/test_ops.py": 1,
-    "tests/triton/test_amd_compiler_workarounds.py": 2,
-    "tests/weights/convrot/int8/test_update.py": 4,
-}
+# Legacy private-global monkeypatch ceilings in tests/ (zero-allowlist enforced).
+TEST_PRIVATE_MONKEYPATCH_MAX: dict[str, int] = {}
 
 _MONKEYPATCH_TOKEN_RE = re.compile(r"\b(?:setattr|delattr|patch)\b")
 _AST_IMPORT_RE = re.compile(r"\bast\b")

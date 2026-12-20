@@ -20,12 +20,12 @@ from piper_kernels.attention import (
     sparse_piper_coarse_residual,
 )
 from piper_kernels.attention._piper import (
-    _budget,
-    _routing,
     contracts,
     dispatch,
 )
+from piper_kernels.attention._piper._nvidia import backend as nv_backend
 from piper_kernels.attention._piper.reference import (
+    PackedRoutes,
     coarse_attention_residual,
     mean_pool_block_values,
     reference_sparse_piper_attention,
@@ -57,20 +57,74 @@ def _layout(counts, device):
 
 def _expected_routes(scores, counts, *, query_block_offset=0, force_block_mask=None):
     layout = _layout(counts, "cpu")
+    cpu_scores = scores.cpu()
+    batch, _heads, query_blocks, key_blocks = cpu_scores.shape
+    query_stop = query_block_offset + query_blocks
     routes = torch.full(
-        (scores.shape[0], query_block_offset + scores.shape[2] + 2, layout.routes_per_query),
+        (batch, query_stop + 2, layout.routes_per_query),
         0xA5A5,
         dtype=torch.uint16,
     )
-    _routing._select_portable_routes(
-        scores.cpu(),
-        routes,
-        layout.route_head_offsets.tolist(),
-        counts,
-        query_block_offset=query_block_offset,
-        force_block_mask=force_block_mask,
-    )
+    forced = None
+    if force_block_mask is not None:
+        key_ids = torch.arange(key_blocks)
+        words = force_block_mask.cpu()[query_block_offset:query_stop, key_ids // 32]
+        forced = ((words >> (key_ids % 32)) & 1).bool()
+    offsets = layout.route_head_offsets.tolist()
+    for head, count in enumerate(counts):
+        selected = torch.argsort(cpu_scores[:, head], dim=-1, descending=True, stable=True)
+        if forced is not None:
+            priority = forced[None].expand(batch, -1, -1).gather(-1, selected)
+            priority_order = torch.argsort(priority.int(), dim=-1, descending=True, stable=True)
+            selected = selected.gather(-1, priority_order)
+        routes[:, query_block_offset:query_stop, offsets[head] : offsets[head + 1]] = (
+            selected[..., :count].sort(dim=-1).values.to(torch.uint16)
+        )
     return routes
+
+
+def _minmax_score(query, primary, auxiliary, *, score_scale=None):
+    scorer = dispatch.select_minmax_scores(query, primary, auxiliary)
+    assert scorer is not None
+    return scorer(query, primary, auxiliary, score_scale=score_scale)
+
+
+def _prepare_summary_routing_operands(
+    query_summary,
+    key_primary,
+    key_aux,
+    ratios,
+    routing_mode,
+    *,
+    backend=None,
+):
+    batch, heads, query_blocks, head_dim = query_summary.shape
+    kv_heads, key_blocks = key_primary.shape[1], key_primary.shape[2]
+    total_blocks = max(query_blocks, key_blocks)
+    storage_seq = total_blocks * 64
+    device = query_summary.device
+    config = SparsePiperConfig(ratios)
+    context = dispatch.prepare_quantized_sparse_piper_context(
+        torch.empty((batch, kv_heads, storage_seq, head_dim), device=device, dtype=torch.int8),
+        torch.empty((batch, kv_heads, storage_seq), device=device),
+        torch.empty((batch, kv_heads, total_blocks, 2, head_dim), device=device, dtype=torch.int8),
+        torch.empty((batch, kv_heads, total_blocks, 2), device=device),
+        key_primary,
+        key_aux,
+        torch.empty((batch, kv_heads, total_blocks, head_dim, 64), device=device, dtype=torch.int8),
+        torch.empty((batch, kv_heads, storage_seq), device=device),
+        torch.empty((batch, kv_heads, total_blocks, head_dim), device=device, dtype=torch.bfloat16),
+        config._ratio_profile,
+        key_blocks,
+        storage_seq,
+        routing_mode,
+        backend=backend,
+    )
+    query_int8 = torch.empty(
+        (batch, heads, query_blocks * 64, head_dim), device=device, dtype=torch.int8
+    )
+    query_scale = torch.empty((batch, heads, query_blocks * 64), device=device)
+    return context, query_int8, query_scale
 
 
 def _fp64_scores(query, primary, auxiliary, scale=None):
@@ -213,10 +267,12 @@ def test_minmax_routing_matches_explicit_extrema_and_ignores_invalid_tails(padde
     generator = torch.Generator().manual_seed(641 if padded else 55)
     block_lengths = torch.tensor([64, 17, 51], dtype=torch.int32) if padded else None
     seq = 3 * 64 if padded else 2 * 64 + 17
+    head_dim = 64
     query, key, value, gate = [
-        torch.randn((1, seq, 2, 8), dtype=torch.bfloat16, generator=generator) for _ in range(4)
+        torch.randn((1, seq, 2, head_dim), dtype=torch.bfloat16, generator=generator)
+        for _ in range(4)
     ]
-    scale = 8**-0.5
+    scale = head_dim**-0.5
 
     if padded:
         assert block_lengths is not None
@@ -276,23 +332,38 @@ def test_minmax_routing_matches_explicit_extrema_and_ignores_invalid_tails(padde
             ),
             dim=2,
         )
-        query_summary, actual_k_max, actual_k_min = _routing.sequence_block_summaries(
-            q_float, k_float, contracts.MINMAX_ROUTING
+        context, q_int8, q_scale = _prepare_summary_routing_operands(
+            q_s,
+            k_max[:, :, :2].contiguous(),
+            k_min[:, :, :2].contiguous(),
+            (0.5, 1.0),
+            contracts.MINMAX_ROUTING,
+            backend=nv_backend.BACKEND,
         )
-        torch.testing.assert_close(query_summary, q_s)
-        torch.testing.assert_close(actual_k_max, k_max)
-        torch.testing.assert_close(actual_k_min, k_min)
-
-        layout = _budget._resolve_route_layout(
-            _budget._normalize_head_keep_ratios((0.5, 1.0)), 2, query.device
+        prepared, _ = dispatch.prepare_quantized_sparse_piper_query(
+            context, q_int8, q_scale, q_s, global_block_offset=0
         )
-        expected_routes = _routing.packed_routes_from_summaries(
-            q_s, k_max[:, :, :2], k_min[:, :, :2], layout, contracts.MINMAX_ROUTING
+        assert prepared.query.routes is not None
+        assert prepared.context.route_head_offsets is not None
+        assert prepared.context.head_keep_blocks is not None
+        summary_routes = PackedRoutes(
+            indices=prepared.query.routes,
+            route_head_offsets=prepared.context.route_head_offsets,
+            head_keep_blocks=prepared.context.head_keep_blocks,
         )
-        actual_routes = _routing.packed_routes_from_sequences(
-            q_float, k_float[:, :, :128], layout, contracts.MINMAX_ROUTING
+        from_summaries = reference_sparse_piper_attention(
+            query, key, value, summary_routes, sparse_key_blocks=2, scale=scale
         )
-        assert torch.equal(actual_routes.indices, expected_routes.indices)
+        from_sequences = reference_sparse_piper_attention(
+            query,
+            key,
+            value,
+            head_keep_ratios=(0.5, 1.0),
+            sparse_key_blocks=2,
+            scale=scale,
+            routing="minmax",
+        )
+        torch.testing.assert_close(from_sequences, from_summaries, atol=0, rtol=0)
 
         scores = torch.maximum(q_s @ k_max.mT, q_s @ k_min.mT)
         expected = coarse_attention_residual(
@@ -664,22 +735,30 @@ def test_fp32_ordering_and_ties_across_selector_tiles(route_selector, pattern):
 @pytest.mark.parametrize("query_blocks", [64, 27])
 def test_h3_chunk_routes_avoid_host_readback(route_selector, monkeypatch, query_blocks):
     generator = torch.Generator(device="cuda").manual_seed(547)
-    scores = torch.randint(
-        -32, 33, (1, 56, query_blocks, 1562), device="cuda", generator=generator
+    query_summary = torch.randint(
+        -4, 5, (1, 56, query_blocks, 128), device="cuda", generator=generator
     ).float()
-    layout = _layout([391] * 56, scores.device)
-    counts = layout.head_keep_blocks.cpu().tolist()
-    expected = _expected_routes(scores, counts)[:, :query_blocks]
-    # A selected route writer must not take the portable CPU-metadata or per-head-sort path.
-    routes = torch.empty(
-        (1, query_blocks, layout.routes_per_query), dtype=torch.uint16, device=scores.device
+    key_summary = torch.randint(
+        -4, 5, (1, 1, 1562, 128), device="cuda", generator=generator
+    ).float()
+    key_aux = key_summary[:, :, :0]
+    ratios = (391 / 1562,) * 56
+    assert SparsePiperConfig(ratios).resolve_head_keep_blocks(1562) == (391,) * 56
+    scores = _fp64_scores(query_summary, key_summary, key_summary).float()
+    expected = _expected_routes(scores, [391] * 56)[:, :query_blocks]
+    context, q_int8, q_scale = _prepare_summary_routing_operands(
+        query_summary, key_summary, key_aux, ratios, contracts.MEAN_ROUTING
     )
+    # A selected route writer must not take the portable CPU-metadata or per-head-sort path.
     with monkeypatch.context() as patch:
         patch.setattr(torch.Tensor, "cpu", Mock(side_effect=AssertionError("host readback")))
         patch.setattr(torch.Tensor, "tolist", Mock(side_effect=AssertionError("host readback")))
         patch.setattr(torch, "argsort", Mock(side_effect=AssertionError("portable sort")))
-        _routing.write_packed_route_chunk(scores, routes, layout, query_block_offset=0)
-    torch.testing.assert_close(routes.cpu(), expected, atol=0, rtol=0)
+        prepared, _ = dispatch.prepare_quantized_sparse_piper_query(
+            context, q_int8, q_scale, query_summary, global_block_offset=0
+        )
+    assert prepared.query.routes is not None
+    torch.testing.assert_close(prepared.query.routes.cpu(), expected, atol=0, rtol=0)
 
 
 @pytest.mark.gpu
@@ -828,7 +907,7 @@ def test_radix_early_exit_with_forced_tiles_and_extremes(
 @pytest.mark.parametrize("scale", [None, 0.125, -0.5])
 def test_scores_match_fp64_with_strides_tails_and_scaling(summaries, rows, keys, scale):
     tensors = summaries(rows, keys)
-    actual = _routing.routing_scores(*tensors, contracts.MINMAX_ROUTING, score_scale=scale)
+    actual = _minmax_score(*tensors, score_scale=scale)
     expected = _fp64_scores(*tensors, scale)
     assert actual.is_contiguous()
     assert actual.dtype is torch.float32
@@ -840,7 +919,7 @@ def test_scores_match_fp64_with_strides_tails_and_scaling(summaries, rows, keys,
 @pytest.mark.parametrize("scale", [None, 0.125, -0.5])
 def test_large_query_scores_match_fp64_with_shared_kv(summaries, rows, scale):
     tensors = summaries(rows, 513, kv_heads=1)
-    actual = _routing.routing_scores(*tensors, contracts.MINMAX_ROUTING, score_scale=scale)
+    actual = _minmax_score(*tensors, score_scale=scale)
     torch.testing.assert_close(actual.double(), _fp64_scores(*tensors, scale), atol=2e-5, rtol=2e-5)
 
 
@@ -853,7 +932,7 @@ def test_h56_150k_routing_chunks_match_fp64(generator, rows):
         torch.randn((1, 56, blocks, 128), device="cuda", generator=generator)
         for blocks in (rows, 2343, 2343)
     ]
-    actual = _routing.routing_scores(*tensors, contracts.MINMAX_ROUTING)
+    actual = _minmax_score(*tensors)
     # Keep FP64 temporaries bounded while exercising the complete target launch.
     for head in range(56):
         expected = _fp64_scores(*(tensor[:, head : head + 1] for tensor in tensors))
@@ -867,7 +946,7 @@ def test_large_query_routes_preserve_exact_ties_across_chunks(summaries):
     # B=2, H=16, K=1537 -> 196,736 B/q_block -> 64 MiB aligns to 256 blocks, so
     # 385 query blocks span two chunks (256 + 129) and test ties across the boundary.
     query, primary, auxiliary = [
-        tensor.round() for tensor in summaries(385, 1537, heads=16, kv_heads=1)
+        tensor.round().contiguous() for tensor in summaries(385, 1537, heads=16, kv_heads=1)
     ]
     # Repeated keys force ties with nonzero scores; zero query rows also check the
     # lower-index tie policy at both sides of the 256-row routing chunk boundary.
@@ -878,10 +957,10 @@ def test_large_query_routes_preserve_exact_ties_across_chunks(summaries):
     auxiliary[:, :, 64] = auxiliary[:, :, 63]
     query[:, :, [0, 255, 256]] = 0
     counts = tuple((1, 257, 1537)[head % 3] for head in range(16))
-    layout = _budget._resolve_route_layout(
-        _budget._normalize_head_keep_ratios(tuple(count / 1537 for count in counts)),
-        1537,
-        query.device,
+    ratios = tuple(count / 1537 for count in counts)
+    assert SparsePiperConfig(ratios).resolve_head_keep_blocks(1537) == counts
+    context, q_int8, q_scale = _prepare_summary_routing_operands(
+        query, primary, auxiliary, ratios, contracts.MINMAX_ROUTING
     )
     expected_scores = _fp64_scores(query, primary, auxiliary).cpu()
     expected_routes = torch.cat(
@@ -895,12 +974,13 @@ def test_large_query_routes_preserve_exact_ties_across_chunks(summaries):
         dim=-1,
     )
     with capture_triton_launches() as launched:
-        actual = _routing.packed_routes_from_summaries(
-            query, primary, auxiliary, layout, contracts.MINMAX_ROUTING
+        actual, _ = dispatch.prepare_quantized_sparse_piper_query(
+            context, q_int8, q_scale, query, global_block_offset=0
         )
 
+    assert actual.query.routes is not None
     score_launches = [name for name in launched if "minmax_scores" in name]
-    torch.testing.assert_close(actual.indices.cpu().long(), expected_routes, atol=0, rtol=0)
+    torch.testing.assert_close(actual.query.routes.cpu().long(), expected_routes, atol=0, rtol=0)
     assert len(score_launches) == 2
     lower_indices = torch.cat([torch.arange(count) for count in counts])
     torch.testing.assert_close(expected_routes[0, [0, 255, 256]], lower_indices.expand(3, -1))
@@ -909,9 +989,7 @@ def test_large_query_routes_preserve_exact_ties_across_chunks(summaries):
 @pytest.mark.gpu
 def test_minmax_scoring_uses_the_shared_keyword_contract(summaries):
     query, primary, auxiliary = summaries(27, 513)
-    actual = _routing.routing_scores(
-        query, primary, auxiliary, contracts.MINMAX_ROUTING, score_scale=-0.5
-    )
+    actual = _minmax_score(query, primary, auxiliary, score_scale=-0.5)
     expected = _fp64_scores(query, primary, auxiliary, -0.5)
     torch.testing.assert_close(actual.double(), expected, atol=2e-5, rtol=2e-5)
 
@@ -923,7 +1001,7 @@ def test_scores_support_unaligned_feature_views(generator):
         for rows, width in [(27, 137), (513, 139), (513, 141)]
     ]
     assert all(tensor.data_ptr() % 16 != 0 for tensor in tensors)
-    actual = _routing.routing_scores(*tensors, contracts.MINMAX_ROUTING)
+    actual = _minmax_score(*tensors)
     torch.testing.assert_close(actual.double(), _fp64_scores(*tensors), atol=2e-5, rtol=2e-5)
 
 
@@ -938,7 +1016,7 @@ def test_scores_bypass_torch_gemms_and_match_exact_integer_products(
     with monkeypatch.context() as patch:
         patch.setattr(torch, "bmm", Mock(side_effect=AssertionError("unfused scoring")))
         patch.setattr(torch, "baddbmm", Mock(side_effect=AssertionError("unfused scoring")))
-        actual = _routing.routing_scores(*tensors, contracts.MINMAX_ROUTING, score_scale=scale)
+        actual = _minmax_score(*tensors, score_scale=scale)
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
@@ -952,7 +1030,7 @@ def test_scores_preserve_finite_fp32_range(summaries, generator, query_scale, ke
     query.uniform_(-1, 1, generator=generator).mul_(query_scale)
     primary.uniform_(-1, 1, generator=generator).mul_(key_scale)
     auxiliary.uniform_(-1, 1, generator=generator).mul_(key_scale)
-    actual = _routing.routing_scores(query, primary, auxiliary, contracts.MINMAX_ROUTING)
+    actual = _minmax_score(query, primary, auxiliary)
     expected = _fp64_scores(query, primary, auxiliary)
     assert torch.isfinite(actual).all()
     torch.testing.assert_close(actual.double(), expected, atol=1e-4, rtol=2e-5)
@@ -962,7 +1040,7 @@ def test_scores_preserve_finite_fp32_range(summaries, generator, query_scale, ke
 def test_scores_propagate_nan(summaries):
     query, primary, auxiliary = summaries(1, 7)
     auxiliary[:, :, 0, 0] = float("nan")
-    actual = _routing.routing_scores(query, primary, auxiliary, contracts.MINMAX_ROUTING)
+    actual = _minmax_score(query, primary, auxiliary)
     expected = _fp64_scores(query, primary, auxiliary)
     torch.testing.assert_close(actual.double(), expected, atol=2e-5, rtol=2e-5, equal_nan=True)
 
@@ -971,13 +1049,15 @@ def test_scores_propagate_nan(summaries):
 @pytest.mark.parametrize("rows", [64, 384])
 def test_scores_use_nondefault_stream_without_extra_score_storage(summaries, rows):
     tensors = summaries(rows, 1562)
+    scorer = dispatch.select_minmax_scores(*tensors)
+    assert scorer is not None
     torch.cuda.synchronize()
     allocated = torch.cuda.memory_allocated()
     torch.cuda.reset_peak_memory_stats()
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
-        actual = _routing.routing_scores(*tensors, contracts.MINMAX_ROUTING)
+        actual = scorer(*tensors)
     torch.cuda.current_stream().wait_stream(stream)
     torch.cuda.synchronize()
     # The only allocator-backed temporary is the returned score matrix. Large
@@ -997,14 +1077,16 @@ def test_scores_use_nondefault_stream_without_extra_score_storage(summaries, row
 @pytest.mark.parametrize("rows", [27, 384])
 def test_scores_graph_replay_uses_updated_summaries(summaries, generator, rows):
     tensors = summaries(rows, 513)
+    scorer = dispatch.select_minmax_scores(*tensors)
+    assert scorer is not None
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
-        _routing.routing_scores(*tensors, contracts.MINMAX_ROUTING)
+        scorer(*tensors)
     torch.cuda.current_stream().wait_stream(stream)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph, stream=stream):
-        actual = _routing.routing_scores(*tensors, contracts.MINMAX_ROUTING)
+        actual = scorer(*tensors)
     for _ in range(3):
         tensors[0].normal_(generator=generator)
         graph.replay()
@@ -1019,12 +1101,12 @@ def test_workspace_chunking_collapses_small_shapes_and_bounds_long_context_vram(
     small_q, small_p, small_a = (
         tensor.contiguous() for tensor in summaries(385, 513, heads=3, kv_heads=1)
     )
-    small_layout = _budget._resolve_route_layout(
-        _budget._normalize_head_keep_ratios([0.25] * 3), 513, small_q.device
+    small_ctx, small_q_int8, small_q_scale = _prepare_summary_routing_operands(
+        small_q, small_p, small_a, [0.25] * 3, contracts.MINMAX_ROUTING
     )
     with capture_triton_launches() as small_launched:
-        _routing.packed_routes_from_summaries(
-            small_q, small_p, small_a, small_layout, contracts.MINMAX_ROUTING
+        dispatch.prepare_quantized_sparse_piper_query(
+            small_ctx, small_q_int8, small_q_scale, small_q, global_block_offset=0
         )
     assert sum("minmax_scores" in name for name in small_launched) == 1
 
@@ -1033,23 +1115,24 @@ def test_workspace_chunking_collapses_small_shapes_and_bounds_long_context_vram(
     long_q = torch.randn((1, 32, 256, 128), device="cuda", generator=generator)
     long_p = torch.randn((1, 8, 8048, 128), device="cuda", generator=generator)
     long_a = torch.randn((1, 8, 8048, 128), device="cuda", generator=generator)
-    long_layout = _budget._resolve_route_layout(
-        _budget._normalize_head_keep_ratios([0.125] * 32), 8048, long_q.device
+    long_ctx, long_q_int8, long_q_scale = _prepare_summary_routing_operands(
+        long_q, long_p, long_a, [0.125] * 32, contracts.MINMAX_ROUTING
     )
     # Warm up Triton compilation before measuring peak memory.
-    _routing.packed_routes_from_summaries(
-        long_q, long_p, long_a, long_layout, contracts.MINMAX_ROUTING
+    dispatch.prepare_quantized_sparse_piper_query(
+        long_ctx, long_q_int8, long_q_scale, long_q, global_block_offset=0
     )
     torch.cuda.synchronize()
     base_bytes = torch.cuda.memory_allocated()
     torch.cuda.reset_peak_memory_stats()
     with capture_triton_launches() as long_launched:
-        routes = _routing.packed_routes_from_summaries(
-            long_q, long_p, long_a, long_layout, contracts.MINMAX_ROUTING
+        prepared, _ = dispatch.prepare_quantized_sparse_piper_query(
+            long_ctx, long_q_int8, long_q_scale, long_q, global_block_offset=0
         )
     torch.cuda.synchronize()
+    assert prepared.query.routes is not None
     peak_delta = torch.cuda.max_memory_allocated() - base_bytes
-    routes_bytes = routes.indices.numel() * routes.indices.element_size()
+    routes_bytes = prepared.query.routes.numel() * prepared.query.routes.element_size()
     assert sum("minmax_scores" in name for name in long_launched) == 4
     # Peak delta = routes + one <=64 MiB score chunk (plus allocator block rounding).
-    assert peak_delta <= routes_bytes + _routing._SCORE_WORKSPACE_BYTES + 8 * 1024 * 1024
+    assert peak_delta <= routes_bytes + 64 * 1024 * 1024 + 8 * 1024 * 1024

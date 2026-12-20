@@ -45,27 +45,6 @@ _LDS_FENCE_OPT_IN = SimpleNamespace(
 _NO_OPT_IN = SimpleNamespace(llvm_fn_attrs=(("target-features", "+cumode"),))
 
 
-@pytest.mark.parametrize(
-    ("version", "fixed", "applies"),
-    [
-        ((3, 8), None, False),
-        ((3, 9), None, True),
-        ((3, 12), None, True),
-        ((3, 9), (3, 10), True),
-        ((3, 10), (3, 10), False),
-    ],
-)
-def test_workarounds_apply_from_first_release_until_fixed(
-    monkeypatch: pytest.MonkeyPatch,
-    version: tuple[int, int],
-    fixed: tuple[int, int] | None,
-    applies: bool,
-) -> None:
-    monkeypatch.setattr(amd_compiler_workarounds, "_TRITON_VERSION", version)
-
-    assert amd_compiler_workarounds._applies_to_installed_triton((3, 9), fixed) is applies
-
-
 def test_strip_removes_pinned_load_barriers_and_keeps_stage_boundaries() -> None:
     stripped = amd_compiler_workarounds.strip_memory_order_barriers(_KERNEL_IR)
 
@@ -96,23 +75,14 @@ def test_lds_only_fences_leave_kernels_without_untagged_fences_unchanged() -> No
     )
 
 
-@pytest.mark.parametrize("installed_triton_needs_it", [False, True])
-@pytest.mark.parametrize("requested", [False, True])
-def test_lds_only_fence_options_follow_plan_and_installed_triton(
-    monkeypatch: pytest.MonkeyPatch, installed_triton_needs_it: bool, requested: bool
-) -> None:
-    attributes = ((amd_compiler_workarounds._LDS_ONLY_FENCE_MARKER, ""),)
-    monkeypatch.setattr(
-        amd_compiler_workarounds,
-        "LDS_ONLY_FENCE_ATTRS",
-        attributes if installed_triton_needs_it else (),
+def test_lds_only_fence_options_respects_request_flag() -> None:
+    assert amd_compiler_workarounds.lds_only_fence_options(False) == {}
+    expected = (
+        {"llvm_fn_attrs": amd_compiler_workarounds.LDS_ONLY_FENCE_ATTRS}
+        if amd_compiler_workarounds.LDS_ONLY_FENCE_ATTRS
+        else {}
     )
-
-    options = amd_compiler_workarounds.lds_only_fence_options(requested)
-
-    # Plans that do not ask, and Triton releases without the issue, pass no option at all.
-    expected = {"llvm_fn_attrs": attributes} if requested and installed_triton_needs_it else {}
-    assert options == expected
+    assert amd_compiler_workarounds.lds_only_fence_options(True) == expected
 
 
 @pytest.mark.parametrize(
@@ -148,10 +118,12 @@ def test_compiler_hook_rewrites_only_opted_in_kernels(
 
 
 def test_import_applies_workarounds_by_triton_release() -> None:
+    """Verify import-time release gating, option helpers, and ROCm hook registration."""
     cases = [
-        ("7.15", "3.9.0", True, True, True),
-        ("7.15", "3.10.0+gitabc", True, True, True),
         ("7.15", "3.8.0", False, False, False),
+        ("7.15", "3.9.0", True, True, True),
+        ("7.15", "3.10.0+gitabc", True, False, True),
+        ("7.15", "3.12.0", True, False, True),
         (None, "3.9.0", True, True, False),
     ]
     script = f"""
@@ -164,7 +136,7 @@ from triton import knobs
 def previous(*args):
     return 'previous', 'previous-hash'
 
-for hip_version, triton_version, triton_3_9, lds_only_fences, registered in {cases!r}:
+for hip_version, triton_version, applies_unfixed, applies_until_3_10, registered in {cases!r}:
     sys.modules.pop('piper_kernels._triton.amd_compiler_workarounds', None)
     torch.version.hip = hip_version
     torch.version.cuda = None  # ROCm and CPU builds
@@ -172,8 +144,15 @@ for hip_version, triton_version, triton_3_9, lds_only_fences, registered in {cas
     knobs.runtime.add_stages_inspection_hook = previous
     workarounds = importlib.import_module('piper_kernels._triton.amd_compiler_workarounds')
 
-    assert bool(workarounds.UNPINNED_WARP_PIPELINE_ATTRS) is triton_3_9
-    assert bool(workarounds.LDS_ONLY_FENCE_ATTRS) is lds_only_fences
+    assert workarounds._applies_to_installed_triton((3, 9), None) is applies_unfixed
+    assert workarounds._applies_to_installed_triton((3, 9), (3, 10)) is applies_until_3_10
+    assert bool(workarounds.UNPINNED_WARP_PIPELINE_ATTRS) is applies_unfixed
+    assert bool(workarounds.LDS_ONLY_FENCE_ATTRS) is applies_unfixed
+    assert workarounds.lds_only_fence_options(False) == {{}}
+    expected_opts = (
+        {{'llvm_fn_attrs': workarounds.LDS_ONLY_FENCE_ATTRS}} if applies_unfixed else {{}}
+    )
+    assert workarounds.lds_only_fence_options(True) == expected_opts
     hook = knobs.runtime.add_stages_inspection_hook
     if registered:
         assert isinstance(hook, workarounds._StageHook)

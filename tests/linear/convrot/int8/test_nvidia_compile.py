@@ -10,7 +10,6 @@ from triton.experimental.gluon import language as gl
 from triton.experimental.gluon._runtime import GluonASTSource
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.ops._linear import _splitk
 from piper_kernels.ops._linear.convrot.int8 import _compile as int8_compile
 from piper_kernels.ops._linear.convrot.int8 import kernels
 from piper_kernels.ops._linear.convrot.int8._nvidia import backend as nvidia_backend
@@ -1216,7 +1215,7 @@ def _splitk_attrs(out_features: int, in_features: int, *, paired: bool) -> dict:
     return {(index,): [["tt.divisibility", 16]] for index in matmul_divisible}
 
 
-def _compile_nvidia_splitk_kernels(
+def _compile_nvidia_splitk_kernel(
     architecture: int,
     *,
     rows: int,
@@ -1226,8 +1225,7 @@ def _compile_nvidia_splitk_kernels(
     bias_ty: str | None = None,
     paired: bool = False,
     second_bias_ty: str | None = None,
-    num_sms: int = 128,
-) -> dict[str, triton.compiler.CompiledKernel]:
+) -> triton.compiler.CompiledKernel:
     target = cuda_target(architecture)
     accel_target = AcceleratorTarget.from_compiler_target(target)
     plan = nvidia_backend.BACKEND.select_execution_plan(
@@ -1235,26 +1233,13 @@ def _compile_nvidia_splitk_kernels(
     )
     if plan.gemm_kernel in ("gluon_async_copy", "gluon_tma"):
         plan = nvidia_backend.BACKEND.grouped_triton_plan(plan)
-    split_k = _splitk.select_int8_split_k(
-        num_sms,
-        rows=rows,
-        out_features=out_features,
-        in_features=in_features,
-        block_m=plan.gemm_block_m,
-        block_n=plan.gemm_block_n,
-        block_k=plan.gemm_block_k,
-        paired=paired,
-        group_m=plan.gemm_group_m,
-    )
-    if split_k <= 1:
-        return {}
     has_bias = bias_ty is not None
     second_has_bias = paired and second_bias_ty is not None
     second_bias_ptr = (
         second_bias_ty if second_has_bias and second_bias_ty is not None else output_ty
     )
     matmul_attrs = _splitk_attrs(out_features, in_features, paired=paired)
-    matmul_compiled = compile_and_assert_zero_spills(
+    return compile_and_assert_zero_spills(
         ASTSource(
             kernels.int8_gemm_splitk_kernel,
             {
@@ -1294,7 +1279,6 @@ def _compile_nvidia_splitk_kernels(
         target,
         {"num_warps": plan.gemm_num_warps, "num_stages": plan.gemm_num_stages},
     )
-    return {"splitk_matmul": matmul_compiled}
 
 
 _SPLITK_CASES = (
@@ -1323,7 +1307,7 @@ def test_nvidia_splitk_kernels_compile_within_resources(
     bias_ty: str | None,
     second_bias_ty: str | None,
 ) -> None:
-    compiled = _compile_nvidia_splitk_kernels(
+    matmul_kernel = _compile_nvidia_splitk_kernel(
         architecture,
         rows=rows,
         out_features=out_features,
@@ -1331,10 +1315,7 @@ def test_nvidia_splitk_kernels_compile_within_resources(
         bias_ty=bias_ty,
         paired=paired,
         second_bias_ty=second_bias_ty if paired else None,
-        num_sms=128,
     )
-    assert set(compiled) == {"splitk_matmul"}
-    matmul_kernel = compiled["splitk_matmul"]
     matmul_ptx = matmul_kernel.asm["ptx"]
     assert "mma.sync" in matmul_ptx
     if out_features % 16 == 0 and in_features % 16 == 0:
@@ -1343,57 +1324,25 @@ def test_nvidia_splitk_kernels_compile_within_resources(
 
 
 def test_sm120_square_decode_compiles_splitk() -> None:
-    compiled = _compile_nvidia_splitk_kernels(
+    matmul_kernel = _compile_nvidia_splitk_kernel(
         120,
         rows=1,
         out_features=5120,
         in_features=5120,
-        num_sms=170,
     )
-    assert set(compiled) == {"splitk_matmul"}
-    matmul_ptx = compiled["splitk_matmul"].asm["ptx"]
+    matmul_ptx = matmul_kernel.asm["ptx"]
     assert "mma.sync" in matmul_ptx
     assert "cp.async" in matmul_ptx
-
-
-@pytest.mark.parametrize(
-    ("architecture", "rows", "out_features", "in_features", "num_sms"),
-    [
-        (80, 1, 8192, 16384, 108),
-        (120, 32, 512, 16384, 170),
-        (120, 64, 512, 16384, 170),
-        (120, 1, 512, 512, 170),
-        (120, 1, 2, 4_194_304, 170),
-    ],
-)
-def test_nvidia_non_splitk_workloads_skip_splitk_compilation(
-    architecture: int,
-    rows: int,
-    out_features: int,
-    in_features: int,
-    num_sms: int,
-) -> None:
-    assert (
-        _compile_nvidia_splitk_kernels(
-            architecture,
-            rows=rows,
-            out_features=out_features,
-            in_features=in_features,
-            num_sms=num_sms,
-        )
-        == {}
-    )
 
 
 @pytest.mark.parametrize("architecture", [87, 90, 100])
 def test_nvidia_splitk_compile_rejects_unsupported_targets(architecture: int) -> None:
     with pytest.raises(ValueError, match="no optimized tuning"):
-        _compile_nvidia_splitk_kernels(
+        _compile_nvidia_splitk_kernel(
             architecture,
             rows=1,
             out_features=512,
             in_features=16384,
-            num_sms=128,
         )
 
 

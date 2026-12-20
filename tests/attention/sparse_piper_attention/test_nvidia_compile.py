@@ -26,6 +26,18 @@ pytestmark = pytest.mark.skipif(
 
 # SM86/SM89/SM120 have 101,376 B user shared memory per SM; <= 50,688 B allows 2 CTAs/SM.
 _TWO_CTA_SHARED_MEMORY_LIMIT = 50_688
+_VECTORIZED_GLOBAL_STORE_OPS = (
+    "st.global.b32",
+    "st.global.v2",
+    "st.global.v4",
+    "st.global.b64",
+    "st.global.b128",
+)
+
+
+def _assert_vectorized_global_stores(ptx: str) -> None:
+    assert any(op in ptx for op in _VECTORIZED_GLOBAL_STORE_OPS)
+    assert "st.global.b16" not in ptx
 
 
 def _planned_attention(arch: int, head_dim: int) -> AttentionPlan:
@@ -246,6 +258,7 @@ def test_nvidia_sparse_per_query_routes_and_sinks_compile_zero_spills(
         max_registers=plan.max_registers,
     )
     assert compiled.asm["cubin"]
+    _assert_vectorized_global_stores(compiled.asm["ptx"])
     assert compiled.metadata.shared <= _TWO_CTA_SHARED_MEMORY_LIMIT
     assert spill_store_bytes == 0
     assert stack_frame_bytes(compiled) == 0
@@ -284,6 +297,7 @@ def test_nvidia_dense_mode_windows_lse_sinks_compile_zero_spills(
         max_registers=plan.max_registers,
     )
     assert compiled.asm["cubin"]
+    _assert_vectorized_global_stores(compiled.asm["ptx"])
     assert compiled.metadata.shared <= _TWO_CTA_SHARED_MEMORY_LIMIT
     assert spill_store_bytes == 0
     assert stack_frame_bytes(compiled) == 0

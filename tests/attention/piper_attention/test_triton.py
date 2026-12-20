@@ -23,7 +23,6 @@ from piper_kernels.attention import piper_attention
 from piper_kernels.attention._kernels.piper.kernels import conservative_value_log_scale_bound
 from piper_kernels.attention._piper import dispatch as _piper_dispatch
 from piper_kernels.attention._piper._nvidia import backend as _nv_backend
-from piper_kernels.attention._piper._nvidia import kernels as _nv_kernels
 from piper_kernels.attention._piper._nvidia import tuning as _nv_tuning
 from piper_kernels.attention._piper.contracts import (
     DenseLaunchInputs,
@@ -455,7 +454,9 @@ def test_sm120_bhsd_and_bshd_outputs_share_vectorized_kernel(
     value = torch.randn((1, heads, key_rows, head_dim), device="cuda", dtype=torch.bfloat16)
     out_bhsd = torch.empty((1, heads, query_rows, head_dim), device="cuda", dtype=torch.bfloat16)
     out_bshd = torch.empty((1, query_rows, heads, head_dim), device="cuda", dtype=torch.bfloat16)
-    kernel_fn = _nv_kernels.piper_attention_nvidia_kernel
+    unaligned_backing = torch.empty((out_bhsd.numel() + 1,), device="cuda", dtype=torch.bfloat16)
+    out_unaligned = unaligned_backing[1:].view(out_bhsd.shape)
+    assert out_unaligned.data_ptr() % 4 != 0
     dense_launch = DenseLaunchInputs(
         window_mode="causal" if is_causal else "none",
         window_right=0 if is_causal else None,
@@ -476,26 +477,15 @@ def test_sm120_bhsd_and_bshd_outputs_share_vectorized_kernel(
             _nv_backend.BACKEND.launch_attention(
                 prepared.context, prepared.query, out_bshd.transpose(1, 2), dense=dense_launch
             )
-        kernel_cache = kernel_fn.device_caches[torch.cuda.current_device()][0]
-        ptx_by_function = {
-            compiled.function: compiled.asm["ptx"] for compiled in kernel_cache.values()
-        }
+            _nv_backend.BACKEND.launch_attention(
+                prepared.context, prepared.query, out_unaligned, dense=dense_launch
+            )
 
     launched_functions = [
         info["function"] for info in records if info.get("name") in _DENSE_NVIDIA_KERNEL_NAMES
     ]
-    assert len(launched_functions) == 2
+    assert len(launched_functions) == 3
     assert launched_functions[0] == launched_functions[1]
-    ptx = ptx_by_function[launched_functions[0]]
-    assert any(
-        op in ptx
-        for op in (
-            "st.global.b32",
-            "st.global.v2",
-            "st.global.v4",
-            "st.global.b64",
-            "st.global.b128",
-        )
-    )
-    assert "st.global.b16" not in ptx
+    assert launched_functions[0] != launched_functions[2]
     torch.testing.assert_close(out_bshd, out_bhsd.transpose(1, 2), atol=0, rtol=0)
+    torch.testing.assert_close(out_unaligned, out_bhsd, atol=0, rtol=0)

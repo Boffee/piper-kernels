@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Literal, Protocol
 
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention._piper._budget import _SparsePiperRatioProfile
+from piper_kernels.attention._piper.contracts import MEAN_ROUTING
 
 from .._launch import ProjectionExecutionPlan, ProjectionOperation
 
@@ -253,6 +254,7 @@ class SparseProjectionBackend(Protocol):
 __all__ = [
     "DENSE_RATIO_PROFILE",
     "HEAD_DIM_VALUES",
+    "MEAN_ROUTING",
     "SHARED_STAGES",
     "TILE_ROWS",
     "KeyOutput",

@@ -11,7 +11,7 @@ from piper_kernels._triton.targets import SUPPORTED_AMD_ARCHITECTURES, Accelerat
 from piper_kernels._tuning_io import load_arch_tunings
 
 from ..._amd import _isa as amd_isa
-from ..contracts import HEAD_DIM_VALUES
+from ..contracts import HEAD_DIM_VALUES, ProjectionOperation
 
 _WAVES_PER_EU_VALUES: tuple[str | None, ...] = (None, "4,8", "6,8")
 _TRITON_BLOCK_K_VALUES: tuple[int, ...] = (32, 64, 128)
@@ -118,6 +118,35 @@ def resolve_arch_tuning(target: AcceleratorTarget) -> AmdArchTuning | None:
     return target.resolve_tuning(ARCH_TUNINGS)
 
 
+def resolve_gluon_compile_options(
+    operation: ProjectionOperation,
+    *,
+    head_dim: int = 128,
+    rotary_dim: int = 0,
+    mask_rows: bool = False,
+    mask_block_lengths: bool = False,
+    mean_pool_summary: bool = False,
+    emit_summaries: bool = True,
+    waves_per_eu: str | None = None,
+    lds_only_fence_attrs: tuple[tuple[str, str], ...] = (),
+) -> dict[str, object]:
+    """Build RDNA4 Gluon compiler options (occupancy hints, LDS fences, FP fusion)."""
+    use_occupancy_hint = operation != "key" or (
+        head_dim == 64
+        or (
+            rotary_dim < 128
+            and (not mask_rows or mask_block_lengths or mean_pool_summary or not emit_summaries)
+        )
+    )
+    attrs = lds_only_fence_attrs
+    if use_occupancy_hint and waves_per_eu is not None:
+        attrs = (("amdgpu-waves-per-eu", waves_per_eu), *attrs)
+    options: dict[str, object] = {"llvm_fn_attrs": attrs} if attrs else {}
+    if operation == "key":
+        options["enable_fp_fusion"] = False
+    return options
+
+
 __all__ = [
     "ARCH_TUNINGS",
     "TUNING_DATA_PATH",
@@ -128,5 +157,6 @@ __all__ = [
     "AmdProjectionTuning",
     "match_projection_rule",
     "resolve_arch_tuning",
+    "resolve_gluon_compile_options",
     "validate_tuning",
 ]

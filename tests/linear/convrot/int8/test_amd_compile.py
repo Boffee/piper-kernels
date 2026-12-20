@@ -20,17 +20,32 @@ from triton.compiler import ASTSource
 from piper_kernels._triton import amd_compiler_workarounds
 from piper_kernels._triton.grid import warp32_launch_config
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.ops._linear import _splitk
 from piper_kernels.ops._linear.convrot.int8 import _compile, kernels
 from piper_kernels.ops._linear.convrot.int8._amd import backend as amd_backend_mod
-from piper_kernels.ops._linear.convrot.int8._amd import launch as amd
+from piper_kernels.ops._linear.convrot.int8._amd import kernels as amd_kernels
 from piper_kernels.ops._linear.convrot.int8._amd import tuning as amd_tuning
+from piper_kernels.ops._linear.convrot.int8.contracts import LinearExecutionPlan
 from piper_kernels.weights._convrot.int8 import kernels as kernels_weights
-from piper_kernels.weights._convrot.int8._packing import fused_preparation_chunks
 
 amd_backend = amd_backend_mod.BACKEND
 
 pytestmark = REQUIRES_LINUX_HIP
+
+
+def _amd_gemm_llvm_fn_attrs(architecture: str = "gfx1201") -> tuple[tuple[str, str], ...]:
+    plan = amd_backend.multi_gemm_plan(AcceleratorTarget("hip", architecture))
+    assert plan is not None
+    return plan.gemm_llvm_fn_attrs
+
+
+def _amd_gemm_compiler_options(architecture: str = "gfx1201") -> dict[str, object]:
+    return {"llvm_fn_attrs": _amd_gemm_llvm_fn_attrs(architecture)}
+
+
+def _fused_chunks_from_plan(plan: LinearExecutionPlan, width: int) -> tuple[int, int]:
+    assert plan.fuse_rotation_quantization
+    chunk_size = plan.fused_num_warps * 256
+    return (width + chunk_size - 1) // chunk_size, chunk_size
 
 
 @pytest.mark.parametrize(
@@ -80,7 +95,7 @@ def test_amd_paired_projection_compiles_to_matrix_instructions(architecture, ali
         options={
             "num_warps": plan.gemm_num_warps,
             "num_stages": plan.gemm_num_stages,
-            **amd.gemm_compiler_options(),
+            **_amd_gemm_compiler_options(architecture),
         },
     )
     assert "v_wmma_i32" in compiled.asm["amdgcn"]
@@ -144,7 +159,7 @@ def test_rdna4_h3_projection_schedule_compiles(aligned_nk):
         plan,
         aligned_nk=aligned_nk,
         group_m=0,
-        options=amd.gemm_compiler_options(),
+        options=_amd_gemm_compiler_options("gfx1201"),
     )
     assert "v_wmma_i32" in compiled.asm["amdgcn"]
 
@@ -158,7 +173,7 @@ def test_gfx1200_projection_target_smoke_compiles():
         plan,
         aligned_nk=True,
         group_m=plan.gemm_group_m,
-        options=amd.gemm_compiler_options(),
+        options=_amd_gemm_compiler_options("gfx1200"),
     )
     assert "v_wmma_i32" in compiled.asm["amdgcn"]
 
@@ -170,10 +185,11 @@ def test_gfx1200_projection_target_smoke_compiles():
 def test_rdna4_projection_barriers_fence_only_lds():
     target = AcceleratorTarget("hip", "gfx1201")
     plan = amd_backend.select_execution_plan(target, in_features=5_120)
-    options = amd.gemm_compiler_options()
+    llvm_fn_attrs = _amd_gemm_llvm_fn_attrs("gfx1201")
+    options: dict[str, object] = {"llvm_fn_attrs": llvm_fn_attrs}
     lds_only = amd_compiler_workarounds.LDS_ONLY_FENCE_ATTRS
-    global_fences = {
-        "llvm_fn_attrs": tuple(item for item in options["llvm_fn_attrs"] if item not in lds_only)
+    global_fences: dict[str, object] = {
+        "llvm_fn_attrs": tuple(item for item in llvm_fn_attrs if item not in lds_only)
     }
     compile_projection = partial(
         _compile_rdna4_projection,
@@ -254,7 +270,7 @@ def test_gfx1201_production_gemm_rules_compile_without_spills(
         {
             "num_warps": cfg.num_warps,
             "num_stages": cfg.num_stages,
-            **amd.gemm_compiler_options(),
+            **_amd_gemm_compiler_options("gfx1201"),
         },
         max_sgpr_spills=0,
         context=(cfg, aligned_nk),
@@ -264,8 +280,11 @@ def test_gfx1201_production_gemm_rules_compile_without_spills(
 
 def test_amd_activated_preparation_policy_matches_across_rdna4():
     """Verify gfx1200/gfx1201 fused preparation plans and chunking match across model widths."""
-    assert fused_preparation_chunks(12288) == (3, 4096)
-    assert fused_preparation_chunks(9216) == (3, 4096)
+    for width in (9216, 12288):
+        plan = amd_backend.select_execution_plan(
+            AcceleratorTarget("hip", "gfx1201"), in_features=width
+        )
+        assert _fused_chunks_from_plan(plan, width) == (3, 4096)
     for width in (5376, 8192, 9216, 11008, 12288, 14336, 16384, 32768):
         plan_1200 = amd_backend.select_execution_plan(
             AcceleratorTarget("hip", "gfx1200"), in_features=width
@@ -306,9 +325,7 @@ def test_amd_activated_preparation_compiles(architecture, width, dtype, activati
     plan = amd_backend.select_execution_plan(
         AcceleratorTarget("hip", architecture), in_features=width
     )
-    chunks = fused_preparation_chunks(width)
-    assert chunks is not None
-    chunk_count, chunk_size = chunks
+    chunk_count, chunk_size = _fused_chunks_from_plan(plan, width)
     parameterized = activation == "swiglu_param"
     resolved_activation = "swiglu" if parameterized else activation
     constants = {
@@ -577,7 +594,7 @@ def test_amd_preparation_relu2_and_softcap_compile_without_spills(
     """Cover fused, split-K, and streaming RDNA4 preparation for relu2 and input_softcap."""
     target = AcceleratorTarget("hip", architecture)
     plan = amd_backend.select_execution_plan(target, in_features=5376)
-    chunk_count, chunk_size = fused_preparation_chunks(5376)
+    chunk_count, chunk_size = _fused_chunks_from_plan(plan, 5376)
     source = ASTSource(
         kernels_weights.convrot_int8_rotate_quantize_rows_kernel,
         {
@@ -653,7 +670,7 @@ def test_rdna4_unpacked_paired_matmul_compiles_spill_free(
     output_type, fuse_swiglu, full_rows, has_bias, is_clamped, has_affine
 ):
     source = ASTSource(
-        amd.int8_paired_gemm_amd_kernel,
+        amd_kernels.int8_paired_gemm_amd_kernel,
         {
             "input_ptr": "*i8",
             "weight_ptr": "*i8",
@@ -693,7 +710,7 @@ def test_rdna4_unpacked_paired_matmul_compiles_spill_free(
         {
             "num_warps": 8,
             "num_stages": 2,
-            **amd.gemm_compiler_options(),
+            **_amd_gemm_compiler_options("gfx1201"),
         },
         check_lds_only_fences=True,
     )
@@ -715,7 +732,7 @@ def test_rdna4_residual_matmul_compiles_with_bounded_spills(
     block_n, block_k, features, width, full_rows, reusable
 ):
     source = ASTSource(
-        amd.int8_residual_gemm_amd_kernel,
+        amd_kernels.int8_residual_gemm_amd_kernel,
         {
             "input_ptr": "*i8",
             "weight_ptr": "*i8",
@@ -755,7 +772,7 @@ def test_rdna4_residual_matmul_compiles_with_bounded_spills(
         options={
             "num_warps": 8,
             "num_stages": 2,
-            **amd.gemm_compiler_options(),
+            **_amd_gemm_compiler_options("gfx1201"),
         },
     )
     assert "v_wmma_i32" in compiled.asm["amdgcn"]
@@ -768,9 +785,8 @@ def test_rdna4_residual_matmul_compiles_with_bounded_spills(
         )
 
 
-def _compile_amd_splitk_kernels(
+def _compile_amd_splitk_kernel(
     architecture: str,
-    warp_size: int,
     *,
     rows: int,
     out_features: int,
@@ -779,41 +795,15 @@ def _compile_amd_splitk_kernels(
     bias_ty: str | None = None,
     paired: bool = False,
     second_bias_ty: str | None = None,
-    num_sms: int = 64,
-) -> dict[str, triton.compiler.CompiledKernel]:
+    accumulator_seed: int = 0,
+) -> triton.compiler.CompiledKernel:
     target = AcceleratorTarget("hip", architecture)
     plan = amd_backend.select_execution_plan(
         target, in_features=in_features, rows=rows, out_features=out_features
     )
-    group_m = plan.gemm_group_m
-    split_k = _splitk.select_int8_split_k(
-        num_sms,
-        rows=rows,
-        out_features=out_features,
-        in_features=in_features,
-        block_m=plan.gemm_block_m,
-        block_n=plan.gemm_block_n,
-        block_k=plan.gemm_block_k,
-        paired=paired,
-        group_m=group_m,
-    )
-    if split_k <= 1:
-        return {}
-    accumulator_seed = _splitk.splitk_accumulator_seed(
-        target,
-        rows=rows,
-        out_features=out_features,
-        in_features=in_features,
-        block_m=plan.gemm_block_m,
-        block_n=plan.gemm_block_n,
-        block_k=plan.gemm_block_k,
-        paired=paired,
-        split_k=split_k,
-    )
-    assert warp_size == 32
     gpu_target = hip_target(architecture)
     second_has_bias = paired and second_bias_ty is not None
-    matmul_compiled = triton.compile(
+    return triton.compile(
         ASTSource(
             kernels.int8_gemm_splitk_kernel,
             {
@@ -853,16 +843,12 @@ def _compile_amd_splitk_kernels(
         options={
             "num_warps": plan.gemm_num_warps,
             "num_stages": plan.gemm_num_stages,
-            **amd.gemm_compiler_options(),
+            **_amd_gemm_compiler_options(architecture),
         },
     )
-    return {"splitk_matmul": matmul_compiled}
 
 
-@pytest.mark.parametrize(
-    ("architecture", "warp_size"),
-    [("gfx1201", 32)],
-)
+@pytest.mark.parametrize("architecture", ["gfx1201"])
 @pytest.mark.parametrize("paired", [False, True])
 @pytest.mark.parametrize(
     ("rows", "out_features", "in_features", "bias_ty", "second_bias_ty"),
@@ -873,7 +859,6 @@ def _compile_amd_splitk_kernels(
 )
 def test_amd_splitk_kernels_compile_to_matrix_instructions(
     architecture: str,
-    warp_size: int,
     paired: bool,
     rows: int,
     out_features: int,
@@ -881,70 +866,37 @@ def test_amd_splitk_kernels_compile_to_matrix_instructions(
     bias_ty: str | None,
     second_bias_ty: str | None,
 ) -> None:
-    compiled = _compile_amd_splitk_kernels(
+    seed = (
+        amd_backend.gemm_accumulator_seed(AcceleratorTarget("hip", architecture), 4096, 64)
+        if paired and out_features == 512
+        else 0
+    )
+    compiled = _compile_amd_splitk_kernel(
         architecture,
-        warp_size,
         rows=rows,
         out_features=out_features,
         in_features=in_features,
         bias_ty=bias_ty,
         paired=paired,
         second_bias_ty=second_bias_ty if paired else None,
-        num_sms=64,
+        accumulator_seed=seed,
     )
-    assert set(compiled) == {"splitk_matmul"}
-    amdgcn = compiled["splitk_matmul"].asm["amdgcn"]
+    amdgcn = compiled.asm["amdgcn"]
     assert "v_wmma_i32" in amdgcn
     assert_lds_only_fences(amdgcn, context=f"{architecture} splitk_matmul")
-    if architecture != "gfx1201":
-        # gfx1201 splitk_matmul inherits pre-existing 647-909 VGPR spills from the
-        # shared (16, 64, 256) WMMA schedule, which is tracked outside Phase 1 cleanup.
-        assert_amdgcn_clean(compiled["splitk_matmul"], context=f"{architecture} splitk_matmul")
 
 
 def test_gfx1201_seeded_splitk_kernel_compiles() -> None:
-    compiled = _compile_amd_splitk_kernels(
+    seed = amd_backend.gemm_accumulator_seed(AcceleratorTarget("hip", "gfx1201"), 8192, 64)
+    assert seed > 0
+    compiled = _compile_amd_splitk_kernel(
         "gfx1201",
-        32,
         rows=1,
         out_features=2048,
         in_features=16384,
-        num_sms=64,
+        accumulator_seed=seed,
     )
-    assert set(compiled) == {"splitk_matmul"}
-    assert "v_wmma_i32" in compiled["splitk_matmul"].asm["amdgcn"]
-
-
-@pytest.mark.parametrize(
-    ("architecture", "warp_size", "rows", "out_features", "in_features", "num_sms"),
-    [
-        ("gfx1200", 32, 1, 512, 16384, 64),
-        ("gfx1201", 32, 1, 17408, 5120, 32),
-        ("gfx1201", 32, 17, 2048, 4096, 32),
-        ("gfx1201", 32, 32, 512, 16384, 32),
-        ("gfx1201", 32, 64, 512, 16384, 32),
-        ("gfx1201", 32, 1, 512, 512, 32),
-    ],
-)
-def test_amd_non_splitk_workloads_skip_splitk_compilation(
-    architecture: str,
-    warp_size: int,
-    rows: int,
-    out_features: int,
-    in_features: int,
-    num_sms: int,
-) -> None:
-    assert (
-        _compile_amd_splitk_kernels(
-            architecture,
-            warp_size,
-            rows=rows,
-            out_features=out_features,
-            in_features=in_features,
-            num_sms=num_sms,
-        )
-        == {}
-    )
+    assert "v_wmma_i32" in compiled.asm["amdgcn"]
 
 
 _AMD_MULTI_PROJ_CASES = (
