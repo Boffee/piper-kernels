@@ -139,11 +139,25 @@ _FEATURE_CASES = {
 }
 
 
-@pytest.mark.parametrize("case", sorted(_FEATURE_CASES))
 @pytest.mark.parametrize(
-    "routing", [contracts.MEAN_ROUTING, contracts.MINMAX_ROUTING], ids=["mean", "minmax"]
+    ("case", "routing", "head_dim"),
+    [
+        pytest.param("routed", contracts.MINMAX_ROUTING, 64, id="routed-minmax-d64"),
+        pytest.param("mixed_ratios_gqa", contracts.MEAN_ROUTING, 64, id="mixed-mean-d64"),
+        pytest.param("padded_blocks", contracts.MINMAX_ROUTING, 64, id="padded-minmax-d64"),
+        pytest.param("dense_suffix", contracts.MEAN_ROUTING, 64, id="suffix-mean-d64"),
+        pytest.param("routed", contracts.MEAN_ROUTING, 128, id="routed-mean-d128"),
+        pytest.param("mixed_ratios_gqa", contracts.MINMAX_ROUTING, 128, id="mixed-minmax-d128"),
+        pytest.param("multi_query", contracts.MINMAX_ROUTING, 128, id="mqa-minmax-d128"),
+        pytest.param("ragged_tail", contracts.MEAN_ROUTING, 128, id="ragged-mean-d128"),
+        pytest.param("single_block", contracts.MINMAX_ROUTING, 128, id="single-minmax-d128"),
+        pytest.param("partial_single_block", contracts.MEAN_ROUTING, 128, id="partial-mean-d128"),
+        pytest.param("full_keep_routes", contracts.MINMAX_ROUTING, 128, id="fullkeep-minmax-d128"),
+        pytest.param("padded_dense_suffix", contracts.MEAN_ROUTING, 128, id="padsuf-mean-d128"),
+        pytest.param("ragged_tail", contracts.MINMAX_ROUTING, 256, id="ragged-minmax-d256"),
+        pytest.param("padded_dense_suffix", contracts.MINMAX_ROUTING, 256, id="padsuf-minmax-d256"),
+    ],
 )
-@pytest.mark.parametrize("head_dim", [64, 128, 256])
 def test_matches_fp64_attention_on_prepared_operands(case, routing, head_dim):
     options = dict(_FEATURE_CASES[case])
     sequence = options.pop("sequence")

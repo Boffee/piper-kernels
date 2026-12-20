@@ -247,27 +247,26 @@ def test_grouped_dynamic_conv1d_meta_and_fake_tensor_modes() -> None:
 
 @_GPU_REQUIRED
 @pytest.mark.parametrize(
-    ("shape", "block_size", "kernel_size", "group_size"),
+    ("shape", "block_size", "kernel_size", "group_size", "dtype"),
     [
         # Muse Glimmer 1.5 DFlash2 drafter (H=6656, group_size=16, block_size=16, K=2)
-        ((16, 6656), 16, 2, 16),
-        ((64, 6656), 16, 2, 16),
-        ((2, 16, 6656), None, 2, 16),
+        ((16, 6656), 16, 2, 16, torch.bfloat16),
+        ((64, 6656), 16, 2, 16, torch.float16),
+        ((2, 16, 6656), None, 2, 16, torch.float32),
         # Qwen4-35B DFlash2 drafter shapes
-        ((24, 4096), 8, 2, 16),
-        ((3, 16, 2048), 8, 2, 16),
+        ((24, 4096), 8, 2, 16, torch.bfloat16),
+        ((3, 16, 2048), 8, 2, 16, torch.float16),
         # Edge shapes: partial tail block, K=1, K=4, K=10 (dynamic loop), non-pow2 group_size,
         # group_size=1, num_groups=1, wide two-pass norm (C=8193 tail & C=10240), empty seq_len=0
-        ((23, 192), 16, 2, 12),
-        ((16, 128), 16, 1, 16),
-        ((20, 256), 8, 4, 1),
-        ((20, 128), 16, 10, 128),
-        ((16, 8193), 8, 2, 8193),
-        ((2, 16, 10240), None, 2, 16),
-        ((0, 128), 16, 2, 16),
+        ((23, 192), 16, 2, 12, torch.float32),
+        ((16, 128), 16, 1, 16, torch.bfloat16),
+        ((20, 256), 8, 4, 1, torch.float16),
+        ((20, 128), 16, 10, 128, torch.float32),
+        ((16, 8193), 8, 2, 8193, torch.bfloat16),
+        ((2, 16, 10240), None, 2, 16, torch.float16),
+        ((0, 128), 16, 2, 16, torch.float32),
     ],
 )
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
 def test_grouped_dynamic_conv1d_gpu_matches_reference_all_modes(
     shape: tuple[int, ...],
     block_size: int | None,

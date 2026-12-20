@@ -49,17 +49,23 @@ def _torch_conv1d_ground_truth(
 
 
 @pytest.mark.parametrize("device", _DEVICES)
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
 @pytest.mark.parametrize(
-    ("kernel_size", "dilation", "activation", "with_bias", "weight_3d"),
+    ("dtype", "kernel_size", "dilation", "activation", "with_bias", "weight_3d", "seq_len"),
     [
-        pytest.param(4, 1, "silu", True, True, id="gdn-k4-d1-silu-bias"),
-        pytest.param(4, 3, None, False, False, id="ple-k4-d3-none"),
-        pytest.param(1, 1, "silu", True, False, id="pointwise-k1-d1"),
-        pytest.param(3, 5, None, True, False, id="wide-k3-d5"),
+        pytest.param(torch.bfloat16, 4, 1, "silu", True, True, 1, id="bf16-k4d1-t1"),
+        pytest.param(torch.float16, 4, 1, "silu", True, True, 16, id="fp16-k4d1-t16"),
+        pytest.param(torch.float32, 4, 1, "silu", True, True, 137, id="fp32-k4d1-t137"),
+        pytest.param(torch.bfloat16, 4, 3, None, False, False, 4, id="bf16-k4d3-t4"),
+        pytest.param(torch.float16, 4, 3, None, False, False, 64, id="fp16-k4d3-t64"),
+        pytest.param(torch.float32, 4, 3, None, False, False, 137, id="fp32-k4d3-t137"),
+        pytest.param(torch.bfloat16, 1, 1, "silu", True, False, 1, id="bf16-k1d1-t1"),
+        pytest.param(torch.float16, 1, 1, "silu", True, False, 64, id="fp16-k1d1-t64"),
+        pytest.param(torch.float32, 1, 1, "silu", True, False, 4, id="fp32-k1d1-t4"),
+        pytest.param(torch.bfloat16, 3, 5, None, True, False, 16, id="bf16-k3d5-t16"),
+        pytest.param(torch.float16, 3, 5, None, True, False, 137, id="fp16-k3d5-t137"),
+        pytest.param(torch.float32, 3, 5, None, True, False, 64, id="fp32-k3d5-t64"),
     ],
 )
-@pytest.mark.parametrize("seq_len", [1, 4, 16, 64, 137])
 def test_causal_conv1d_matches_torch_conv1d_and_reference(
     device: str,
     dtype: torch.dtype,

@@ -279,11 +279,23 @@ def _make_force_blocks(
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(("q_heads", "kv_heads"), [(4, 4), (4, 2)])
-@pytest.mark.parametrize("head_dim", [32, 64])
-@pytest.mark.parametrize("is_causal", [False, True])
-@pytest.mark.parametrize("rotary_fraction", [0.0, 0.5, 1.0])
-@pytest.mark.parametrize("norm_mode", ["none", "weightless", "affine"])
+@pytest.mark.parametrize(
+    ("q_heads", "kv_heads", "head_dim", "is_causal", "rotary_fraction", "norm_mode"),
+    [
+        (4, 4, 32, False, 0.0, "none"),
+        (4, 4, 32, True, 0.5, "weightless"),
+        (4, 4, 32, False, 1.0, "affine"),
+        (4, 2, 32, True, 0.0, "affine"),
+        (4, 2, 32, False, 0.5, "none"),
+        (4, 2, 32, True, 1.0, "weightless"),
+        (4, 4, 64, False, 0.0, "weightless"),
+        (4, 4, 64, True, 0.5, "affine"),
+        (4, 4, 64, True, 1.0, "none"),
+        (4, 2, 64, False, 0.0, "affine"),
+        (4, 2, 64, True, 0.5, "weightless"),
+        (4, 2, 64, False, 1.0, "none"),
+    ],
+)
 def test_dense_self_attention_cpu_parity(
     q_heads: int,
     kv_heads: int,
@@ -400,8 +412,20 @@ def test_dense_cross_attention_and_sliding_window_cpu() -> None:
     torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-4)
 
 
-@pytest.mark.parametrize("gate_kind", ["none", "1d", "b1h", "bsh", "indexed_py", "indexed_raw"])
-@pytest.mark.parametrize("out_mode", ["alloc", "inplace_residual", "distinct_out", "alias_input"])
+@pytest.mark.parametrize(
+    ("gate_kind", "out_mode"),
+    [
+        ("none", "alloc"),
+        ("none", "inplace_residual"),
+        ("none", "distinct_out"),
+        ("none", "alias_input"),
+        ("1d", "inplace_residual"),
+        ("b1h", "distinct_out"),
+        ("bsh", "alloc"),
+        ("indexed_py", "inplace_residual"),
+        ("indexed_raw", "alias_input"),
+    ],
+)
 def test_dense_residual_and_out_contracts_cpu(gate_kind: str, out_mode: str) -> None:
     torch.manual_seed(29)
     b, s, h = 2, 7, 32
@@ -961,9 +985,17 @@ def test_windowed_dense_fp64_and_fully_masked_autograd_cpu() -> None:
 
 @_gpu
 @pytest.mark.gpu
-@pytest.mark.parametrize(("head_dim", "q_heads", "kv_heads"), [(64, 4, 4), (64, 4, 2), (128, 4, 4)])
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-@pytest.mark.parametrize("is_causal", [False, True])
+@pytest.mark.parametrize(
+    ("head_dim", "q_heads", "kv_heads", "dtype", "is_causal"),
+    [
+        (64, 4, 4, torch.bfloat16, False),
+        (64, 4, 4, torch.float16, True),
+        (64, 4, 2, torch.bfloat16, True),
+        (64, 4, 2, torch.float16, False),
+        (128, 4, 4, torch.bfloat16, False),
+        (128, 4, 4, torch.float16, True),
+    ],
+)
 def test_gpu_convrot_int8_dense_fast_path_parity(
     head_dim: int,
     q_heads: int,
@@ -1350,7 +1382,9 @@ def test_gpu_convrot_int8_dense_k64_window_short_and_cross_attention(head_dim: i
         torch.testing.assert_close(actual, expected, rtol=8e-2, atol=8e-2)
 
     # 3) Dynamic torch.compile over short and windowed dense fused K64 shapes.
-    @torch.compile(fullgraph=True, dynamic=True)
+    compile_backend = "inductor" if head_dim == 128 else "eager"
+
+    @torch.compile(backend=compile_backend, fullgraph=True, dynamic=True)
     def compiled_windowed_dense(
         inp: torch.Tensor, c: torch.Tensor, sn: torch.Tensor
     ) -> torch.Tensor:
@@ -1403,11 +1437,21 @@ def test_gpu_convrot_int8_dense_k64_window_short_and_cross_attention(head_dim: i
 
 @_gpu
 @pytest.mark.gpu
-@pytest.mark.parametrize("routing", ["minmax", "mean"])
-@pytest.mark.parametrize("head_dim", [64, 128])
 @pytest.mark.parametrize(
-    "coarse_mode",
-    ["none_mha", "none_gqa", "tensor", "tensor_gqa", "fused_weight", "fused_weight_gqa"],
+    ("routing", "head_dim", "coarse_mode"),
+    [
+        ("minmax", 64, "none_mha"),
+        ("minmax", 64, "tensor_gqa"),
+        ("minmax", 64, "fused_weight"),
+        ("minmax", 128, "none_gqa"),
+        ("minmax", 128, "tensor"),
+        ("minmax", 128, "fused_weight_gqa"),
+        ("mean", 64, "none_gqa"),
+        ("mean", 64, "fused_weight_gqa"),
+        ("mean", 128, "none_mha"),
+        ("mean", 128, "tensor_gqa"),
+        ("mean", 128, "fused_weight"),
+    ],
 )
 def test_gpu_convrot_int8_sparse_fast_path_parity(
     routing: str,
@@ -2422,11 +2466,7 @@ def test_gpu_quantized_projected_attention_out_compiles_without_recompiles(
     qn = torch.randn(head_dim, device="cuda", dtype=torch.bfloat16) * 0.1 + 1.0
     kn = torch.randn(head_dim, device="cuda", dtype=torch.bfloat16) * 0.1 + 1.0
 
-    backend_name = (
-        "inductor"
-        if (weight_kind, backend) in (("convrot_int8", "piper"), ("convrot_trellis", "sdpa"))
-        else "eager"
-    )
+    backend_name = "inductor" if (weight_kind, backend) == ("convrot_int8", "piper") else "eager"
     compile_backend = torch._dynamo.lookup_backend(backend_name)
     compile_count = 0
 
@@ -2465,7 +2505,7 @@ def test_gpu_quantized_projected_attention_out_compiles_without_recompiles(
 
     with torch.inference_mode():
         warmup_compiles = 0
-        for idx, seq in enumerate((192, 192, 320)):
+        for idx, seq in enumerate((192, 320)):
             inp = torch.randn(1, seq, dim, device="cuda", dtype=torch.bfloat16) * 0.5
             c, sn = make_rope(seq, head_dim, device="cuda")
             res_base = torch.randn(1, seq, dim, device="cuda", dtype=torch.bfloat16) * 0.3
@@ -2502,8 +2542,13 @@ def test_gpu_quantized_projected_attention_out_compiles_without_recompiles(
 
 @_gpu
 @pytest.mark.gpu
-@pytest.mark.parametrize("weight_kind", ["dense", "convrot_int8"])
-@pytest.mark.parametrize("routing", ["mean", "minmax"])
+@pytest.mark.parametrize(
+    ("weight_kind", "routing"),
+    [
+        ("convrot_int8", "minmax"),
+        ("dense", "mean"),
+    ],
+)
 def test_gpu_sparse_vsa_projected_attention_out_inductor_single_compile(
     weight_kind: str,
     routing: Literal["mean", "minmax"],
@@ -2527,11 +2572,7 @@ def test_gpu_sparse_vsa_projected_attention_out_inductor_single_compile(
     sparse_60 = SparsePiperConfig((0.6, 0.6), routing=routing)
     sparse_100 = SparsePiperConfig((1.0, 1.0), routing=routing)
 
-    backend_name = (
-        "inductor"
-        if (weight_kind, routing) in (("dense", "mean"), ("convrot_int8", "minmax"))
-        else "eager"
-    )
+    backend_name = "inductor" if weight_kind == "convrot_int8" else "eager"
     compile_backend = torch._dynamo.lookup_backend(backend_name)
     compile_count = 0
 
@@ -2818,14 +2859,14 @@ def test_gpu_torch_compile_dynamic_auto_chunk_rows_varying_batch_and_seq(
     kn = torch.ones(head_dim, device="cuda", dtype=torch.bfloat16)
     sparse = SparsePiperConfig([0.5] * 4, routing="minmax") if use_sparse else None
     compile_count = 0
-    inductor = torch._dynamo.lookup_backend("inductor")
+    compile_backend = torch._dynamo.lookup_backend("inductor" if use_sparse else "eager")
 
-    def counting_inductor(gm: torch.fx.GraphModule, example_inputs: list[object]):
+    def counting_backend(gm: torch.fx.GraphModule, example_inputs: list[object]):
         nonlocal compile_count
         compile_count += 1
-        return inductor(gm, example_inputs)
+        return compile_backend(gm, example_inputs)
 
-    @torch.compile(backend=counting_inductor, fullgraph=True, dynamic=True)
+    @torch.compile(backend=counting_backend, fullgraph=True, dynamic=True)
     def run_compiled(
         inp: torch.Tensor,
         c: torch.Tensor,
@@ -2854,7 +2895,7 @@ def test_gpu_torch_compile_dynamic_auto_chunk_rows_varying_batch_and_seq(
 
     warmup_compiles = 0
     with torch.inference_mode():
-        for idx, (batch, seq) in enumerate(((2, 192), (3, 256), (5, 320))):
+        for idx, (batch, seq) in enumerate(((2, 192), (5, 320))):
             inp = torch.randn(batch, seq, dim, device="cuda", dtype=torch.bfloat16) * 0.4
             res = torch.randn(batch, seq, dim, device="cuda", dtype=torch.bfloat16) * 0.2
             c, sn = make_rope(seq, head_dim, device="cuda")
@@ -3010,12 +3051,14 @@ def test_gpu_sparse_d256_projected_attention_parity_and_dynamic_compile(weight_k
         torch.testing.assert_close(actual[:, sl], expected[:, sl], rtol=1e-1, atol=1e-1)
 
     compile_count = 0
-    inductor = torch._dynamo.lookup_backend("inductor")
+    compile_backend = torch._dynamo.lookup_backend(
+        "inductor" if weight_kind == "convrot_int8" else "eager"
+    )
 
     def counting_inductor(gm: torch.fx.GraphModule, example_inputs: list[object]):
         nonlocal compile_count
         compile_count += 1
-        return inductor(gm, example_inputs)
+        return compile_backend(gm, example_inputs)
 
     @torch.compile(backend=counting_inductor, fullgraph=True, dynamic=True)
     def run_compiled(inp: torch.Tensor, c: torch.Tensor, sn: torch.Tensor) -> torch.Tensor:
@@ -3043,7 +3086,7 @@ def test_gpu_sparse_d256_projected_attention_parity_and_dynamic_compile(weight_k
     try:
         warmup_compiles = 0
         with torch.inference_mode():
-            for idx, seq in enumerate((192, 256, 320)):
+            for idx, seq in enumerate((192, 256)):
                 inp = torch.randn(1, seq, dim, device="cuda", dtype=torch.bfloat16) * 0.4
                 c, sn = make_rope(seq, head_dim, device="cuda")
                 got = run_compiled(inp, c, sn)

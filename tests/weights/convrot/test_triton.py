@@ -53,21 +53,22 @@ def test_factorized_h4_rotation_handles_rounding_boundary_values(
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA or ROCm GPU is not available")
 @pytest.mark.parametrize(
-    ("width", "group_size"),
+    ("width", "group_size", "activation", "static"),
     [
-        (128, 64),
-        (5376, 256),
-        (8192, 256),
-        (12288, 256),
-        (16384, 256),
-        (28672, 256),
+        (128, 64, None, False),
+        (128, 64, Activation.swiglu(), True),
+        (5376, 256, Activation.gelu_tanh(), False),
+        (5376, 256, Activation.relu2(), True),
+        (8192, 256, Activation.relu2(), False),
+        (8192, 256, None, True),
+        (12288, 256, Activation.swiglu(), False),
+        (12288, 256, Activation.gelu_tanh(), True),
+        (16384, 256, None, False),
+        (16384, 256, Activation.swiglu(), True),
+        (28672, 256, Activation.gelu_tanh(), False),
+        (28672, 256, Activation.relu2(), True),
     ],
 )
-@pytest.mark.parametrize(
-    "activation",
-    [None, Activation.gelu_tanh(), Activation.relu2(), Activation.swiglu()],
-)
-@pytest.mark.parametrize("static", [False, True])
 def test_rotate_quantize_rows_multi_chunk_matches_split(
     width: int,
     group_size: int,

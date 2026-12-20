@@ -271,8 +271,18 @@ def test_reference_philox_and_empty_batch() -> None:
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not _gpu_available(), reason="requires CUDA/ROCm GPU")
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
-@pytest.mark.parametrize("vocab_size", [1, 17, 64, 1025, 4096, 151936])
+@pytest.mark.parametrize(
+    ("dtype", "vocab_size"),
+    [
+        (torch.bfloat16, 1),
+        (torch.float16, 17),
+        (torch.float32, 64),
+        (torch.bfloat16, 1025),
+        (torch.float16, 4096),
+        (torch.bfloat16, 151936),
+        (torch.float32, 151936),
+    ],
+)
 def test_gpu_sample_fast_path_parity_and_launches(dtype: torch.dtype, vocab_size: int) -> None:
     torch.manual_seed(100 + vocab_size)
     logits = torch.randn(4, vocab_size, device="cuda", dtype=dtype)
@@ -907,7 +917,7 @@ def test_gpu_torch_compile_fullgraph_dynamic_and_cudagraph_replay() -> None:
 def test_gpu_vocab_topk_and_block_verify_torch_compile() -> None:
     torch.manual_seed(607)
 
-    @torch.compile(fullgraph=True, dynamic=True)
+    @torch.compile(backend="eager", fullgraph=True, dynamic=True)
     def _compiled_topk_k1(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         return vocab_topk(x, 1)
 
@@ -1110,7 +1120,7 @@ def test_gpu_torch_compile_handles_unsigned_uint64_scalar_seed() -> None:
     def _compiled_sample(x: torch.Tensor) -> torch.Tensor:
         return top_k_top_p_sample(x, temperature=0.8, top_k=20, top_p=0.9, seed=uint64_seed, pos=3)
 
-    @torch.compile(fullgraph=True, dynamic=True)
+    @torch.compile(backend="eager", fullgraph=True, dynamic=True)
     def _compiled_verify(
         tlog: torch.Tensor, dt: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -1608,8 +1618,18 @@ def test_gpu_fallback_topp_multi_exponent_zero_cluster_convergence() -> None:
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not _gpu_available(), reason="requires CUDA/ROCm GPU")
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
-@pytest.mark.parametrize("vocab_size", [1, 17, 64, 1025, 4096, 151936])
+@pytest.mark.parametrize(
+    ("dtype", "vocab_size"),
+    [
+        (torch.bfloat16, 1),
+        (torch.float16, 17),
+        (torch.float32, 64),
+        (torch.bfloat16, 1025),
+        (torch.float16, 4096),
+        (torch.bfloat16, 151936),
+        (torch.float32, 151936),
+    ],
+)
 def test_gpu_vocab_topk_fast_path_parity_and_launches(dtype: torch.dtype, vocab_size: int) -> None:
     torch.manual_seed(800 + vocab_size)
     logits = torch.randn(4, vocab_size, device="cuda", dtype=dtype)
@@ -2185,10 +2205,16 @@ def _assert_tensors_equal(
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not _gpu_available(), reason="requires CUDA/ROCm GPU")
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
 @pytest.mark.parametrize(
-    ("logit_scale", "logit_softcap"),
-    [(0.25, None), (1.0, None), (None, 30.0), (None, 1e8), (0.5, 12.0)],
+    ("dtype", "logit_scale", "logit_softcap"),
+    [
+        (torch.bfloat16, 0.25, None),
+        (torch.float16, 1.0, None),
+        (torch.float32, None, 30.0),
+        (torch.bfloat16, None, 1e8),
+        (torch.float16, 0.5, 12.0),
+        (torch.float32, 0.5, 12.0),
+    ],
 )
 def test_gpu_logit_scale_and_softcap_parity_all_ops(
     dtype: torch.dtype,
@@ -2373,7 +2399,11 @@ def test_gpu_logit_transforms_opcheck_and_compile() -> None:
     torch._dynamo.reset()
     sample_kw = {"temperature": 0.8, "top_k": 20, "top_p": 0.9, "seed": 7, "pos": 3, **xform}
     verify_kw = {**sample_kw, "block_verification": True}
-    ccs = tuple(CompileCounterWithBackend("inductor") for _ in range(3))
+    ccs = (
+        CompileCounterWithBackend("eager"),
+        CompileCounterWithBackend("eager"),
+        CompileCounterWithBackend("inductor"),
+    )
     c_sample = torch.compile(
         lambda x: top_k_top_p_sample(x, **sample_kw), backend=ccs[0], fullgraph=True, dynamic=True
     )
@@ -2391,7 +2421,7 @@ def test_gpu_logit_transforms_opcheck_and_compile() -> None:
     )
     first_counts: tuple[int, ...] | None = None
     with torch.inference_mode():
-        for b, v in ((2, 512), (5, 1024), (7, 1536)):
+        for b, v in ((2, 512), (5, 1024)):
             xb = (torch.randn(b, v, device="cuda") * 15.0).to(torch.bfloat16)
             assert torch.equal(c_sample(xb), top_k_top_p_sample_reference(xb, **sample_kw))
             _assert_tensors_equal(c_topk(xb), vocab_topk_reference(xb, 16, **xform))

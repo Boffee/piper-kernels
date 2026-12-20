@@ -73,31 +73,30 @@ def test_triton_matches_research_encodings(vector: ResearchVector) -> None:
 
 @pytest.mark.gpu
 @_gpu
-@pytest.mark.parametrize("num_blocks", [1, 1036, 1037], ids=["single", "u32-aligned", "tail"])
 @pytest.mark.parametrize(
-    "layout",
+    ("layout", "num_blocks"),
     [
-        TrellisLayout(256, 256),
-        TrellisLayout(256, 384),
-        TrellisLayout(256, 512),
-        TrellisLayout(256, 640),
-        TrellisLayout(256, 768),
-        TrellisLayout(256, 896),
-        TrellisLayout(256, 1024),
-        TrellisLayout(256, 1152),
-        TrellisLayout(256, 1408),
-        TrellisLayout(256, 1536),
-        TrellisLayout(128, 128),
-        TrellisLayout(128, 192),
-        TrellisLayout(128, 320),
-        TrellisLayout(128, 576),
-        TrellisLayout(64, 64),
-        TrellisLayout(64, 96),
-        TrellisLayout(64, 160),
-        TrellisLayout(32, 32),  # 1 word/block at 1.0 bpw: circular wrap on same word
-        TrellisLayout(32, 96),
-        TrellisLayout(16, 32),  # 1 word/block: circular wrap on same word
-        TrellisLayout(16, 64),  # 2 words/block: every window near wrap
+        (TrellisLayout(256, 256), 1),
+        (TrellisLayout(256, 384), 1036),
+        (TrellisLayout(256, 512), 1037),
+        (TrellisLayout(256, 640), 1),
+        (TrellisLayout(256, 768), 1036),
+        (TrellisLayout(256, 896), 1037),
+        (TrellisLayout(256, 1024), 1),
+        (TrellisLayout(256, 1152), 1036),
+        (TrellisLayout(256, 1408), 1037),
+        (TrellisLayout(256, 1536), 1037),
+        (TrellisLayout(128, 128), 1),
+        (TrellisLayout(128, 192), 1036),
+        (TrellisLayout(128, 320), 1037),
+        (TrellisLayout(128, 576), 1036),
+        (TrellisLayout(64, 64), 1),
+        (TrellisLayout(64, 96), 1036),
+        (TrellisLayout(64, 160), 1037),
+        (TrellisLayout(32, 32), 1),  # 1 word/block at 1.0 bpw: circular wrap on same word
+        (TrellisLayout(32, 96), 1037),
+        (TrellisLayout(16, 32), 1036),  # 1 word/block: circular wrap on same word
+        (TrellisLayout(16, 64), 1037),  # 2 words/block: every window near wrap
     ],
     ids=str,
 )

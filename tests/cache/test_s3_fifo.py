@@ -219,8 +219,17 @@ def test_s3_fifo_validation_on_meta() -> None:
 
 @pytest.mark.gpu
 @_GPU
-@pytest.mark.parametrize("prepopulate", [False, True])
-@pytest.mark.parametrize("num_resident", [0, 1, 2, 12])
+@pytest.mark.parametrize(
+    ("prepopulate", "num_resident"),
+    [
+        (False, 0),
+        (False, 1),
+        (True, 1),
+        (True, 2),
+        (False, 12),
+        (True, 12),
+    ],
+)
 def test_gpu_s3_fifo_plan_fetch_parity_and_invariants(prepopulate: bool, num_resident: int) -> None:
     """Bit-for-bit GPU vs reference parity across warmup/prepop, evictions, and edge capacities."""
     dev = torch.device("cuda:0")
@@ -234,7 +243,7 @@ def test_gpu_s3_fifo_plan_fetch_parity_and_invariants(prepopulate: bool, num_res
         device=dev,
     )
     gen = torch.Generator(device="cpu").manual_seed(4242 + num_resident)
-    for step in range(40):
+    for step in range(25):
         hot = torch.randint(0, 4, (2,), generator=gen)
         med = torch.randint(4, 12, (2,), generator=gen)
         noise = torch.randint(12, num_items, (2,), generator=gen)

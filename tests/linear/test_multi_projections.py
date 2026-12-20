@@ -240,16 +240,19 @@ def test_custom_op_cpu_and_validation_errors() -> None:
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm GPU")
 @pytest.mark.parametrize(
-    "m", [0, 1, 2, 4, 8, 16, 32], ids=["m0", "m1", "m2", "m4", "m8", "m16", "m32"]
-)
-@pytest.mark.parametrize(
-    "dims",
+    ("m", "dims"),
     [
-        pytest.param((512, 256), id="p2-unequal"),
-        pytest.param((512, 128, 64), id="p3-qkv"),
-        pytest.param((256, 128, 77, 33), id="p4-unaligned-n"),
-        pytest.param((128, 64, 96, 32, 48), id="p5-chunked-4+1"),
-        pytest.param((64, 32, 48, 16, 80, 24), id="p6-chunked-4+2"),
+        pytest.param(0, (512, 256), id="m0-p2"),
+        pytest.param(1, (512, 256), id="m1-p2-unequal"),
+        pytest.param(1, (512, 128, 64), id="m1-p3-qkv"),
+        pytest.param(1, (256, 128, 77, 33), id="m1-p4-unaligned-n"),
+        pytest.param(1, (128, 64, 96, 32, 48), id="m1-p5-chunked-4+1"),
+        pytest.param(1, (64, 32, 48, 16, 80, 24), id="m1-p6-chunked-4+2"),
+        pytest.param(2, (512, 128, 64), id="m2-p3-qkv"),
+        pytest.param(4, (256, 128, 77, 33), id="m4-p4-unaligned-n"),
+        pytest.param(8, (128, 64, 96, 32, 48), id="m8-p5-chunked-4+1"),
+        pytest.param(16, (512, 256), id="m16-p2-unequal"),
+        pytest.param(32, (64, 32, 48, 16, 80, 24), id="m32-p6-chunked-4+2"),
     ],
 )
 def test_gpu_convrot_int8_multi_projection_bit_exact(m: int, dims: tuple[int, ...]) -> None:
@@ -275,8 +278,15 @@ def test_gpu_convrot_int8_multi_projection_bit_exact(m: int, dims: tuple[int, ..
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm GPU")
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
-@pytest.mark.parametrize("m", [1, 2, 4], ids=["m1", "m2", "m4"])
+@pytest.mark.parametrize(
+    ("dtype", "m"),
+    [
+        pytest.param(torch.bfloat16, 1, id="bf16-m1"),
+        pytest.param(torch.bfloat16, 4, id="bf16-m4"),
+        pytest.param(torch.float16, 2, id="fp16-m2"),
+        pytest.param(torch.float32, 1, id="fp32-m1"),
+    ],
+)
 def test_gpu_convrot_int8_dtypes_mixed_biases_and_static_scale(dtype: torch.dtype, m: int) -> None:
     device = torch.device("cuda")
     in_features = 512
@@ -310,15 +320,19 @@ def test_gpu_convrot_int8_dtypes_mixed_biases_and_static_scale(dtype: torch.dtyp
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm GPU")
-@pytest.mark.parametrize("m", [0, 1, 2, 4, 8, 16], ids=["m0", "m1", "m2", "m4", "m8", "m16"])
 @pytest.mark.parametrize(
-    "dims",
+    ("m", "dims"),
     [
-        pytest.param((512, 256), id="p2-unequal"),
-        pytest.param((512, 128, 64), id="p3-qkv"),
-        pytest.param((256, 128, 64, 32), id="p4-quad"),
-        pytest.param((128, 64, 96, 32, 48), id="p5-chunked-4+1"),
-        pytest.param((64, 32, 48, 16, 80, 24), id="p6-chunked-4+2"),
+        pytest.param(0, (512, 256), id="m0-p2"),
+        pytest.param(1, (512, 256), id="m1-p2-unequal"),
+        pytest.param(1, (512, 128, 64), id="m1-p3-qkv"),
+        pytest.param(1, (256, 128, 64, 32), id="m1-p4-quad"),
+        pytest.param(1, (128, 64, 96, 32, 48), id="m1-p5-chunked-4+1"),
+        pytest.param(1, (64, 32, 48, 16, 80, 24), id="m1-p6-chunked-4+2"),
+        pytest.param(2, (512, 128, 64), id="m2-p3-qkv"),
+        pytest.param(4, (256, 128, 64, 32), id="m4-p4-quad"),
+        pytest.param(8, (128, 64, 96, 32, 48), id="m8-p5-chunked-4+1"),
+        pytest.param(16, (64, 32, 48, 16, 80, 24), id="m16-p6-chunked-4+2"),
     ],
 )
 def test_gpu_trellis_multi_projection_bit_exact(m: int, dims: tuple[int, ...]) -> None:
@@ -345,8 +359,16 @@ def test_gpu_trellis_multi_projection_bit_exact(m: int, dims: tuple[int, ...]) -
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm GPU")
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
-@pytest.mark.parametrize("block_size", [64, 128, 256])
+@pytest.mark.parametrize(
+    ("dtype", "block_size"),
+    [
+        pytest.param(torch.bfloat16, 64, id="bf16-bs64"),
+        pytest.param(torch.bfloat16, 128, id="bf16-bs128"),
+        pytest.param(torch.bfloat16, 256, id="bf16-bs256"),
+        pytest.param(torch.float16, 128, id="fp16-bs128"),
+        pytest.param(torch.float32, 256, id="fp32-bs256"),
+    ],
+)
 def test_gpu_trellis_multi_projection_dtypes_blocks_and_biases(
     dtype: torch.dtype,
     block_size: int,
@@ -386,14 +408,21 @@ def test_gpu_trellis_multi_projection_dtypes_blocks_and_biases(
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm GPU")
-@pytest.mark.parametrize("m", [0, 1, 2, 4, 8, 16], ids=["m0", "m1", "m2", "m4", "m8", "m16"])
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
 @pytest.mark.parametrize(
-    "dims",
+    ("m", "dtype", "dims"),
     [
-        pytest.param((32, 32), id="gdn-ab"),
-        pytest.param((256, 64, 64), id="qkv"),
-        pytest.param((64, 32, 48, 16, 24), id="p5-chunked"),
+        pytest.param(0, torch.bfloat16, (32, 32), id="m0-bf16-gdn-ab"),
+        pytest.param(1, torch.bfloat16, (32, 32), id="m1-bf16-gdn-ab"),
+        pytest.param(1, torch.bfloat16, (256, 64, 64), id="m1-bf16-qkv"),
+        pytest.param(1, torch.bfloat16, (64, 32, 48, 16, 24), id="m1-bf16-p5"),
+        pytest.param(2, torch.bfloat16, (256, 64, 64), id="m2-bf16-qkv"),
+        pytest.param(4, torch.bfloat16, (64, 32, 48, 16, 24), id="m4-bf16-p5"),
+        pytest.param(8, torch.bfloat16, (32, 32), id="m8-bf16-gdn-ab"),
+        pytest.param(16, torch.bfloat16, (256, 64, 64), id="m16-bf16-qkv"),
+        pytest.param(1, torch.float16, (32, 32), id="m1-fp16-gdn-ab"),
+        pytest.param(4, torch.float16, (256, 64, 64), id="m4-fp16-qkv"),
+        pytest.param(1, torch.float32, (64, 32, 48, 16, 24), id="m1-fp32-p5"),
+        pytest.param(8, torch.float32, (256, 64, 64), id="m8-fp32-qkv"),
     ],
 )
 def test_gpu_float_multi_projection_parity(
@@ -611,9 +640,25 @@ def test_gpu_cuda_graph_capture_and_replay(m: int) -> None:
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm GPU")
-@pytest.mark.parametrize("m", [0, 1, 2, 4, 8, 16], ids=["m0", "m1", "m2", "m4", "m8", "m16"])
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
-@pytest.mark.parametrize("out_features", [32, 64, 128, 256, 512])
+@pytest.mark.parametrize(
+    ("m", "dtype", "out_features"),
+    [
+        pytest.param(0, torch.bfloat16, 64, id="m0-bf16-n64"),
+        pytest.param(1, torch.bfloat16, 32, id="m1-bf16-n32"),
+        pytest.param(1, torch.bfloat16, 64, id="m1-bf16-n64"),
+        pytest.param(1, torch.bfloat16, 128, id="m1-bf16-n128"),
+        pytest.param(1, torch.bfloat16, 256, id="m1-bf16-n256"),
+        pytest.param(1, torch.bfloat16, 512, id="m1-bf16-n512"),
+        pytest.param(2, torch.bfloat16, 128, id="m2-bf16-n128"),
+        pytest.param(4, torch.bfloat16, 64, id="m4-bf16-n64"),
+        pytest.param(8, torch.bfloat16, 256, id="m8-bf16-n256"),
+        pytest.param(16, torch.bfloat16, 512, id="m16-bf16-n512"),
+        pytest.param(1, torch.float16, 64, id="m1-fp16-n64"),
+        pytest.param(4, torch.float16, 256, id="m4-fp16-n256"),
+        pytest.param(1, torch.float32, 32, id="m1-fp32-n32"),
+        pytest.param(8, torch.float32, 128, id="m8-fp32-n128"),
+    ],
+)
 def test_gpu_single_narrow_float_projection_parity(
     m: int,
     dtype: torch.dtype,

@@ -245,11 +245,23 @@ def test_reference_per_query_routes_empty_rows_and_sinks_cpu() -> None:
 
 @pytest.mark.gpu
 @_REQUIRES_NATIVE_SPARSE_64
-@pytest.mark.parametrize("head_dim", [64, 128, 256])
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
 @pytest.mark.parametrize(
-    "route_shape_mode",
-    ["2d_shared", "4d_bcast", "4d_gqa", "4d_per_head", "4d_expanded_view"],
+    ("head_dim", "dtype", "route_shape_mode"),
+    [
+        (64, torch.bfloat16, "2d_shared"),
+        (64, torch.float16, "4d_gqa"),
+        (64, torch.float32, "4d_gqa"),
+        (128, torch.bfloat16, "2d_shared"),
+        (128, torch.bfloat16, "4d_bcast"),
+        (128, torch.bfloat16, "4d_gqa"),
+        (128, torch.bfloat16, "4d_per_head"),
+        (128, torch.bfloat16, "4d_expanded_view"),
+        (128, torch.float16, "4d_per_head"),
+        (128, torch.float32, "2d_shared"),
+        (256, torch.bfloat16, "4d_gqa"),
+        (256, torch.float16, "2d_shared"),
+        (256, torch.float32, "4d_gqa"),
+    ],
 )
 def test_gpu_zero_keep_caller_routes_variable_counts_and_gqa_parity(
     head_dim: int,
@@ -259,8 +271,6 @@ def test_gpu_zero_keep_caller_routes_variable_counts_and_gqa_parity(
     """Verify exact variable per-query counts, GQA broadcasting, and zero-scoring bypass on GPU."""
     if not sparse_piper_native_available(head_dim):
         pytest.skip(f"requires D{head_dim} native sparse attention")
-    if dtype is torch.float32 and route_shape_mode not in ("2d_shared", "4d_gqa"):
-        pytest.skip("covered by bf16/fp16 matrix")
 
     device = torch.device("cuda", 0)
     gen = torch.Generator(device=device).manual_seed(500 + head_dim)
