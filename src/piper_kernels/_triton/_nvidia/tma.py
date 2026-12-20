@@ -25,7 +25,10 @@ def build_matrix_descriptor(
         raise ValueError("TMA operands must be contiguous")
     width = matrix.shape[-1]
     tile = [block_rows, _TMA_BLOCK_K]
-    layout = gl.NVMMASharedLayout.get_default_for(tile, gl.int8)
+    layout = gl.NVMMASharedLayout(
+        swizzle_byte_width=_TMA_BLOCK_K if block_rows >= 8 else 0,
+        element_bitwidth=8,
+    )
     with device_context(matrix.device):
         return TensorDescriptor(
             matrix,

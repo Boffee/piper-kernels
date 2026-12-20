@@ -115,22 +115,15 @@ def _stage_step(
     k_chunks: gl.constexpr,
     evict_b: gl.constexpr,
     use_pair_8w: gl.constexpr,
-    always_update_mb: gl.constexpr,
-    never_update_mb: gl.constexpr,
     extra_barrier: gl.constexpr,
     advance_ptrs: gl.constexpr,
 ):
     """Execute one pipelined barrier -> load -> interleaved WMMA/decode -> LDS store step."""
     gl.barrier()
-    if always_update_mb:
+    if update_mb:
         b_sc = _load_evict(b_scale_ptr + bsc_off, evict_b)
         if advance_ptrs:
             bsc_off += 1
-    elif not never_update_mb:
-        if update_mb:
-            b_sc = _load_evict(b_scale_ptr + bsc_off, evict_b)
-            if advance_ptrs:
-                bsc_off += 1
 
     if k_chunks == 1:
         w_src = _load_evict(bs_load_ptr + fixed_idx, evict_b)
@@ -148,11 +141,8 @@ def _stage_step(
 
     # Overlap decode with WMMA by running slice 0 first, then decoding before slices 1..3.
     acc = _wmma_k_slice_range(src_a, src_b, acc, a_dot_layout, b_dot_layout, 0, k_step, k_step)
-    if always_update_mb:
+    if update_mb:
         mb_x4 = gluon_mb_x4_vec(b_sc)[:, None] + zero_b
-    elif not never_update_mb:  # noqa: SIM102 - keep constexpr guard outside runtime check
-        if update_mb:
-            mb_x4 = gluon_mb_x4_vec(b_sc)[:, None] + zero_b
     packed = _decode_b_tile(
         w_src,
         meta,
@@ -314,22 +304,20 @@ def _w8a8_k_loop(
             acc, b_sc, mb_x4, a_off, bsc_off, chunk_base, fixed_idx = _stage_step(
                 a_ptr, bs_load_ptr, b_scale_ptr, smem_a0, smem_b0, smem_a1, smem_b1_u32,
                 acc, a_off, bsc_off, chunk_base, fixed_idx, step_1d, lane_k_2d, is_in_chunk,
-                chunk_base - step_1d, meta, d1_2d, mb_x4, zero_b, b_sc, False,
+                chunk_base - step_1d, meta, d1_2d, mb_x4, zero_b, b_sc, k_chunks == 1,
                 a_dot_layout=a_dot_layout, b_dot_layout=b_dot_layout, block_n=block_n,
                 block_k=block_k, b_u32_cols=b_u32_cols, k_step=k_step, k_chunks=k_chunks,
                 evict_b=evict_b, use_pair_8w=use_pair_8w,
-                always_update_mb=(k_chunks == 1), never_update_mb=(k_chunks == 2),
                 extra_barrier=False, advance_ptrs=True,
             )  # fmt: skip
             # Even chunk: WMMA(stage 1), load+decode -> stage 0
             acc, b_sc, mb_x4, a_off, bsc_off, chunk_base, fixed_idx = _stage_step(
                 a_ptr, bs_load_ptr, b_scale_ptr, smem_a1, smem_b1, smem_a0, smem_b0_u32,
                 acc, a_off, bsc_off, chunk_base, fixed_idx, step_1d, lane_k_2d, is_in_chunk,
-                chunk_base + step_1d, meta, d1_2d, mb_x4, zero_b, b_sc, False,
+                chunk_base + step_1d, meta, d1_2d, mb_x4, zero_b, b_sc, True,
                 a_dot_layout=a_dot_layout, b_dot_layout=b_dot_layout, block_n=block_n,
                 block_k=block_k, b_u32_cols=b_u32_cols, k_step=k_step, k_chunks=k_chunks,
                 evict_b=evict_b, use_pair_8w=use_pair_8w,
-                always_update_mb=True, never_update_mb=False,
                 extra_barrier=False, advance_ptrs=True,
             )  # fmt: skip
 
@@ -337,11 +325,10 @@ def _w8a8_k_loop(
             acc, b_sc, mb_x4, a_off, bsc_off, chunk_base, fixed_idx = _stage_step(
                 a_ptr, bs_load_ptr, b_scale_ptr, smem_a0, smem_b0, smem_a1, smem_b1_u32,
                 acc, a_off, bsc_off, chunk_base, fixed_idx, step_1d, lane_k_2d, is_in_chunk,
-                chunk_base - step_1d, meta, d1_2d, mb_x4, zero_b, b_sc, False,
+                chunk_base - step_1d, meta, d1_2d, mb_x4, zero_b, b_sc, k_chunks == 1,
                 a_dot_layout=a_dot_layout, b_dot_layout=b_dot_layout, block_n=block_n,
                 block_k=block_k, b_u32_cols=b_u32_cols, k_step=k_step, k_chunks=k_chunks,
                 evict_b=evict_b, use_pair_8w=use_pair_8w,
-                always_update_mb=(k_chunks == 1), never_update_mb=(k_chunks == 2),
                 extra_barrier=False, advance_ptrs=False,
             )  # fmt: skip
             gl.barrier()
@@ -368,11 +355,10 @@ def _w8a8_k_loop(
             acc, b_sc, mb_x4, a_off, bsc_off, chunk_base, fixed_idx = _stage_step(
                 a_ptr, bs_load_ptr, b_scale_ptr, smem_a0, smem_b0, smem_a0, smem_b0_u32,
                 acc, a_off, bsc_off, chunk_base, fixed_idx, step_1d, lane_k_2d, is_in_chunk,
-                wrap_c, meta, d1_2d, mb_x4, zero_b, b_sc, sub == 0,
+                wrap_c, meta, d1_2d, mb_x4, zero_b, b_sc, k_chunks == 1 or sub == 0,
                 a_dot_layout=a_dot_layout, b_dot_layout=b_dot_layout, block_n=block_n,
                 block_k=block_k, b_u32_cols=b_u32_cols, k_step=k_step, k_chunks=k_chunks,
                 evict_b=evict_b, use_pair_8w=use_pair_8w,
-                always_update_mb=(k_chunks == 1), never_update_mb=False,
                 extra_barrier=True, advance_ptrs=True,
             )  # fmt: skip
             if k_chunks == 2:
