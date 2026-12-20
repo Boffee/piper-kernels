@@ -6,6 +6,7 @@ import pytest
 import torch
 from _accelerators import rdna4_available, sm80_plus_available
 from _triton_inspection import capture_triton_launches
+from torch._dynamo.testing import CompileCounterWithBackend
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.autograd import forward_ad
 
@@ -140,6 +141,26 @@ def test_grouped_dynamic_conv1d_validation_errors_on_meta() -> None:
             block_size=16,
             residual=torch.empty((8, 64), dtype=torch.bfloat16, device="meta"),
         )
+    with pytest.raises(ValueError, match="norm_weight requires norm_eps"):
+        torch.ops.piper_kernels.grouped_dynamic_conv1d(
+            x,
+            base,
+            delta,
+            16,
+            torch.empty((64,), dtype=torch.bfloat16, device="meta"),
+            None,
+            0.0,
+        )
+    with pytest.raises(ValueError, match="norm_weight_offset requires norm_eps"):
+        torch.ops.piper_kernels.grouped_dynamic_conv1d(
+            x,
+            base,
+            delta,
+            16,
+            None,
+            None,
+            1.0,
+        )
 
 
 def test_grouped_dynamic_conv1d_rejects_autograd_and_aliasing() -> None:
@@ -232,11 +253,12 @@ def test_grouped_dynamic_conv1d_meta_and_fake_tensor_modes() -> None:
         ((24, 4096), 8, 2, 16),
         ((3, 16, 2048), 8, 2, 16),
         # Edge shapes: partial tail block, K=1, K=4, K=10 (dynamic loop), non-pow2 group_size,
-        # group_size=1, num_groups=1, wide two-pass norm (C=10240), empty seq_len=0
+        # group_size=1, num_groups=1, wide two-pass norm (C=8193 tail & C=10240), empty seq_len=0
         ((23, 192), 16, 2, 12),
         ((16, 128), 16, 1, 16),
         ((20, 256), 8, 4, 1),
         ((20, 128), 16, 10, 128),
+        ((16, 8193), 8, 2, 8193),
         ((2, 16, 10240), None, 2, 16),
         ((0, 128), 16, 2, 16),
     ],
@@ -380,8 +402,8 @@ def test_grouped_dynamic_conv1d_non_collapsible_4d_strided_residual() -> None:
     res_raw = torch.randn((2, 3, 8, 64), device=device, dtype=torch.bfloat16) * 0.25
     res = res_raw.transpose(0, 1)
     res_ref = res.clone()
-    w = torch.randn((64,), device=device, dtype=torch.float32) * 0.2 + 1.0
-    norm = Norm.rms(w[::1])
+    w_wide = torch.randn((128,), device=device, dtype=torch.float32) * 0.2 + 1.0
+    norm = Norm.rms(w_wide[::2])
 
     out = grouped_dynamic_conv1d(x, base, delta, block_size=4, residual=res, norm=norm)
     out_ref = grouped_dynamic_conv1d_reference(
@@ -390,9 +412,36 @@ def test_grouped_dynamic_conv1d_non_collapsible_4d_strided_residual() -> None:
     torch.testing.assert_close(res, res_ref, atol=1.6e-2, rtol=1.6e-2)
     torch.testing.assert_close(out, out_ref, atol=1.6e-2, rtol=1.6e-2)
 
+    # Non-unit inner strides on x, base, delta, residual, and norm.weight + interleaved guards.
+    x_str = torch.randn((16, 128), device=device, dtype=torch.bfloat16)[:, ::2]
+    b_str = torch.randn((2, 128), device=device, dtype=torch.float32)[:, ::2]
+    d_str = torch.randn((16, 4, 2), device=device, dtype=torch.bfloat16).transpose(-1, -2)
+    r_arena = torch.full((16, 128), -77.0, device=device, dtype=torch.bfloat16)
+    r_str = r_arena[:, ::2]
+    r_str.copy_(torch.randn((16, 64), device=device, dtype=torch.bfloat16) * 0.2)
+    r_str_ref = r_str.clone()
+    norm_str = Norm.rms(w_wide[::2], weight_offset=0.5)
+    out_str = grouped_dynamic_conv1d(
+        x_str, b_str, d_str, block_size=8, residual=r_str, norm=norm_str
+    )
+    out_str_ref = grouped_dynamic_conv1d_reference(
+        x_str, b_str, d_str, block_size=8, residual=r_str_ref, norm=norm_str
+    )
+    torch.testing.assert_close(r_str, r_str_ref, atol=1.6e-2, rtol=1.6e-2)
+    torch.testing.assert_close(out_str, out_str_ref, atol=1.6e-2, rtol=1.6e-2)
+    assert torch.all(r_arena[:, 1::2] == -77.0)
+
+    # Block boundaries must isolate NaN/Inf from earlier blocks.
+    x_nan = torch.randn((32, 64), device=device, dtype=torch.bfloat16)
+    x_nan[:16] = float("nan")
+    d_nan = torch.randn((32, 4, 4), device=device, dtype=torch.bfloat16)
+    b_nan = torch.randn((4, 64), device=device, dtype=torch.bfloat16)
+    y_nan = grouped_dynamic_conv1d(x_nan, b_nan, d_nan, block_size=16, norm=Norm.rms())
+    assert torch.isfinite(y_nan[16:]).all()
+
 
 @_GPU_REQUIRED
-def test_grouped_dynamic_conv1d_opcheck_compile_and_gpu_graph() -> None:
+def test_grouped_dynamic_conv1d_opcheck_and_compile() -> None:
     device = _gpu_device()
     dtype = torch.bfloat16
     x, base, delta = _make_inputs(
@@ -404,26 +453,27 @@ def test_grouped_dynamic_conv1d_opcheck_compile_and_gpu_graph() -> None:
     # 1. torch.library.opcheck on both custom_ops (stateless + in-place residual, norm, no-base)
     torch.library.opcheck(
         torch.ops.piper_kernels.grouped_dynamic_conv1d,
-        (x, base, delta, 16, True, w, 1e-6, 0.0),
+        (x, base, delta, 16, w, 1e-6, 0.0),
     )
     torch.library.opcheck(
         torch.ops.piper_kernels.grouped_dynamic_conv1d,
-        (x, None, delta, 16, False, None, 1e-6, 0.0),
+        (x, None, delta, 16, None, None, 0.0),
     )
     torch.library.opcheck(
         torch.ops.piper_kernels.grouped_dynamic_conv1d_residual_,
-        (x, base, delta, res.clone(), 16, False, None, 1e-6, 0.0),
+        (x, base, delta, res.clone(), 16, None, None, 0.0),
     )
     torch.library.opcheck(
         torch.ops.piper_kernels.grouped_dynamic_conv1d_residual_,
-        (x, base, delta, res.clone(), 16, True, w, 1e-6, 0.0),
+        (x, base, delta, res.clone(), 16, w, 1e-6, 0.0),
     )
 
-    # 2. torch.compile(fullgraph=True, dynamic=True) across varying sequence lengths and modes
-    norm_spec = Norm.rms(w, eps=1e-6)
+    # 2. torch.compile(fullgraph=True, dynamic=True) across varying sequence lengths & block_size
+    norm_spec = Norm.rms(w, eps=1e-5, weight_offset=0.5)
+    torch.compiler.reset()
+    counter = CompileCounterWithBackend("inductor")
 
-    @torch.compile(fullgraph=True, dynamic=True)
-    def _compiled_step(
+    def _step(
         inp: torch.Tensor,
         b0: torch.Tensor,
         d0: torch.Tensor,
@@ -431,35 +481,56 @@ def test_grouped_dynamic_conv1d_opcheck_compile_and_gpu_graph() -> None:
         d1: torch.Tensor,
         resid_rn: torch.Tensor,
         resid_only: torch.Tensor,
+        bs: int,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        pre = grouped_dynamic_conv1d(inp, b0, d0, block_size=16)
-        y_rn = grouped_dynamic_conv1d(pre, b1, d1, block_size=16, residual=resid_rn, norm=norm_spec)
-        y_r = grouped_dynamic_conv1d(y_rn, None, d1, block_size=16, residual=resid_only)
+        pre = grouped_dynamic_conv1d(inp, b0, d0, block_size=bs)
+        y_rn = grouped_dynamic_conv1d(pre, b1, d1, block_size=bs, residual=resid_rn, norm=norm_spec)
+        y_r = grouped_dynamic_conv1d(y_rn, None, d1, block_size=bs, residual=resid_only)
         return y_rn, y_r
 
-    for tokens in (16, 32, 48):
-        xi, b0, d0 = _make_inputs(
-            (tokens, 256), kernel_size=2, group_size=16, dtype=dtype, device=device, seed=tokens
-        )
-        _, b1, d1 = _make_inputs(
-            (tokens, 256), kernel_size=2, group_size=16, dtype=dtype, device=device, seed=tokens + 1
-        )
-        ri_comp = torch.randn_like(xi) * 0.2
-        ri_eager = ri_comp.clone()
-        ro_comp = torch.randn_like(xi) * 0.2
-        ro_eager = ro_comp.clone()
-        y_comp, y_ro_comp = _compiled_step(xi, b0, d0, b1, d1, ri_comp, ro_comp)
-        pre_eager = grouped_dynamic_conv1d(xi, b0, d0, block_size=16)
-        y_eager = grouped_dynamic_conv1d(
-            pre_eager, b1, d1, block_size=16, residual=ri_eager, norm=norm_spec
-        )
-        y_ro_eager = grouped_dynamic_conv1d(y_eager, None, d1, block_size=16, residual=ro_eager)
-        torch.testing.assert_close(ri_comp, ri_eager, atol=0.0, rtol=0.0)
-        torch.testing.assert_close(y_comp, y_eager, atol=0.0, rtol=0.0)
-        torch.testing.assert_close(ro_comp, ro_eager, atol=0.0, rtol=0.0)
-        torch.testing.assert_close(y_ro_comp, y_ro_eager, atol=0.0, rtol=0.0)
+    _compiled_step = torch.compile(_step, backend=counter, fullgraph=True, dynamic=True)
 
-    # 3. CUDA / HIP Graph capture and replay
+    with torch.inference_mode():
+        for tokens, bs in ((20, 8), (32, 16), (48, 12)):
+            xi, b0, d0 = _make_inputs(
+                (tokens, 256), kernel_size=2, group_size=16, dtype=dtype, device=device, seed=tokens
+            )
+            _, b1, d1 = _make_inputs(
+                (tokens, 256),
+                kernel_size=2,
+                group_size=16,
+                dtype=dtype,
+                device=device,
+                seed=tokens + 1,
+            )
+            ri_comp = torch.randn_like(xi) * 0.2
+            ri_eager = ri_comp.clone()
+            ro_comp = torch.randn_like(xi) * 0.2
+            ro_eager = ro_comp.clone()
+            y_comp, y_ro_comp = _compiled_step(xi, b0, d0, b1, d1, ri_comp, ro_comp, bs)
+            pre_eager = grouped_dynamic_conv1d(xi, b0, d0, block_size=bs)
+            y_eager = grouped_dynamic_conv1d(
+                pre_eager, b1, d1, block_size=bs, residual=ri_eager, norm=norm_spec
+            )
+            y_ro_eager = grouped_dynamic_conv1d(y_eager, None, d1, block_size=bs, residual=ro_eager)
+            torch.testing.assert_close(ri_comp, ri_eager, atol=0.0, rtol=0.0)
+            torch.testing.assert_close(y_comp, y_eager, atol=0.0, rtol=0.0)
+            torch.testing.assert_close(ro_comp, ro_eager, atol=0.0, rtol=0.0)
+            torch.testing.assert_close(y_ro_comp, y_ro_eager, atol=0.0, rtol=0.0)
+    assert counter.frame_count == 1
+
+
+@_GPU_REQUIRED
+def test_grouped_dynamic_conv1d_gpu_graph_capture_and_replay() -> None:
+    device = _gpu_device()
+    dtype = torch.bfloat16
+    x, base, delta = _make_inputs(
+        (32, 256), kernel_size=2, group_size=16, dtype=dtype, device=device, seed=19
+    )
+    w = torch.ones((256,), device=device, dtype=dtype)
+    res = torch.randn_like(x) * 0.2
+    norm_spec = Norm.rms(w, eps=1e-5, weight_offset=0.5)
+
     gx = x.clone()
     gdelta = delta.clone()
     gres = res.clone()

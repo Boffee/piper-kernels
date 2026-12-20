@@ -13,6 +13,7 @@ from piper_kernels._validation import (
     require_int_in_range,
     require_strided,
     tensors_may_overlap,
+    validate_finite_float,
 )
 
 SUPPORTED_DTYPES: tuple[torch.dtype, ...] = (torch.float16, torch.bfloat16, torch.float32)
@@ -25,17 +26,9 @@ class ValidatedDynamicConvArgs:
     """Validated metadata and normalized scalars for ``grouped_dynamic_conv1d``."""
 
     resolved_block_size: _Dim | None
-    has_norm: bool
     norm_weight: torch.Tensor | None
-    norm_eps: float
+    norm_eps: float | None
     norm_weight_offset: float
-
-
-def _check_positive_dim(dim: _Dim, name: str) -> None:
-    if torch.compiler.is_compiling() or isinstance(dim, torch.SymInt):
-        torch._check(dim >= 1, lambda: f"{name} must be >= 1")
-    elif dim < 1:
-        raise ValueError(f"{name} must be >= 1, got {dim}")
 
 
 def _validate_kernel_tensors(
@@ -60,10 +53,12 @@ def _validate_kernel_tensors(
             f"delta_kernel must have shape {[*leading_shape, 'kernel_size', 'num_groups']}, "
             f"got {tuple(delta_kernel.shape)}"
         )
-    kernel_size = delta_kernel.shape[-2]
-    num_groups = delta_kernel.shape[-1]
-    _check_positive_dim(kernel_size, "delta_kernel kernel_size")
-    _check_positive_dim(num_groups, "delta_kernel num_groups")
+    kernel_size = require_int_in_range(
+        delta_kernel.shape[-2], name="delta_kernel kernel_size", minimum=1, allow_symint=True
+    )
+    num_groups = require_int_in_range(
+        delta_kernel.shape[-1], name="delta_kernel num_groups", minimum=1, allow_symint=True
+    )
     if (
         torch.compiler.is_compiling()
         or isinstance(channels, torch.SymInt)
@@ -100,17 +95,17 @@ def _validate_kernel_tensors(
 
 def parse_dynamic_conv_norm(
     norm: Norm | None,
-) -> tuple[bool, torch.Tensor | None, float, float]:
+) -> tuple[torch.Tensor | None, float | None, float]:
     """Unpack an optional ungated ``Norm.rms`` into flat ``custom_op`` arguments."""
     if norm is None:
-        return False, None, 1e-6, 0.0
+        return None, None, 0.0
     resolved = validate_norm_instance(
         norm,
         operator="grouped_dynamic_conv1d",
         allowed_names=("rms",),
         allow_gate=False,
     )
-    return True, resolved._weight, resolved._eps_value, resolved._weight_offset_value
+    return resolved._weight, resolved._eps_value, resolved._weight_offset_value
 
 
 def validate_grouped_dynamic_conv1d(  # noqa: PLR0912 - flat custom_op schema validation
@@ -120,9 +115,8 @@ def validate_grouped_dynamic_conv1d(  # noqa: PLR0912 - flat custom_op schema va
     *,
     block_size: _Dim | None = None,
     residual: torch.Tensor | None = None,
-    has_norm: bool = False,
     norm_weight: torch.Tensor | None = None,
-    norm_eps: float = 1e-6,
+    norm_eps: float | None = None,
     norm_weight_offset: float = 0.0,
 ) -> ValidatedDynamicConvArgs:
     """Validate shapes, dtypes, devices, strides, mutability, and aliasing once at the boundary."""
@@ -134,12 +128,22 @@ def validate_grouped_dynamic_conv1d(  # noqa: PLR0912 - flat custom_op schema va
         )
     if x.dtype not in SUPPORTED_DTYPES:
         raise ValueError(f"input dtype must be float16, bfloat16, or float32, got {x.dtype}")
-    if not isinstance(has_norm, bool):
-        raise TypeError(f"has_norm must be a bool, got {type(has_norm).__name__}")
-    if not has_norm and norm_weight is not None:
-        raise ValueError("norm_weight requires has_norm=True")
 
-    _check_positive_dim(x.shape[-1], "input channels")
+    has_norm = norm_eps is not None
+    if not has_norm:
+        if norm_weight is not None:
+            raise ValueError("norm_weight requires norm_eps to be provided")
+        offset_val = validate_finite_float(
+            norm_weight_offset, "norm_weight_offset must be a finite float"
+        )
+        if torch.compiler.is_compiling() or isinstance(offset_val, torch.SymFloat):
+            torch._check(offset_val == 0.0, lambda: "norm_weight_offset requires norm_eps")
+        elif offset_val != 0.0:
+            raise ValueError(
+                f"norm_weight_offset requires norm_eps to be provided, got {offset_val}"
+            )
+
+    require_int_in_range(x.shape[-1], name="input channels", minimum=1, allow_symint=True)
     if block_size is None:
         if x.ndim == 2:
             raise ValueError("block_size is required for 2-D packed input [total_tokens, channels]")
@@ -151,7 +155,8 @@ def validate_grouped_dynamic_conv1d(  # noqa: PLR0912 - flat custom_op schema va
 
     _validate_kernel_tensors(x, base_kernel, delta_kernel)
 
-    resolved_eps, resolved_offset = 1e-6, 0.0
+    resolved_eps: float | None = None
+    resolved_offset = 0.0
     if has_norm or residual is not None:
         if has_norm and norm_weight is not None:
             require_strided(norm_weight, name="norm.weight", allow_neg_conj=False)
@@ -159,7 +164,7 @@ def validate_grouped_dynamic_conv1d(  # noqa: PLR0912 - flat custom_op schema va
                 raise ValueError(
                     f"norm.weight must be 1-D [{x.shape[-1]}], got shape {tuple(norm_weight.shape)}"
                 )
-        resolved_eps, resolved_offset = validate_rms_norm(
+        eps_val, resolved_offset = validate_rms_norm(
             x,
             norm_weight if has_norm else None,
             None,
@@ -169,6 +174,8 @@ def validate_grouped_dynamic_conv1d(  # noqa: PLR0912 - flat custom_op schema va
             residual,
             has_rms_norm=has_norm,
         )
+        if has_norm:
+            resolved_eps = eps_val
 
     if residual is not None and not torch.compiler.is_compiling():
         check_tensor_mutability(residual, name="residual")
@@ -182,7 +189,6 @@ def validate_grouped_dynamic_conv1d(  # noqa: PLR0912 - flat custom_op schema va
 
     return ValidatedDynamicConvArgs(
         resolved_block_size=resolved_block_size,
-        has_norm=has_norm,
         norm_weight=norm_weight if has_norm else None,
         norm_eps=resolved_eps,
         norm_weight_offset=resolved_offset,

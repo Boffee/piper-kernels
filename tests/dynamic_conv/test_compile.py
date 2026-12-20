@@ -89,6 +89,8 @@ def test_grouped_dynamic_conv1d_compile_zero_spills(
         def _compile_cuda(source: object, tgt: GPUTarget, options: dict[str, object]) -> object:
             compiled, spills = compile_with_spill_stores(source, tgt, options)  # type: ignore[arg-type]
             assert compiled.asm.get("cubin")
+            if has_norm and channels > 8192:
+                assert "bar.sync" in compiled.asm["ptx"]
             spill_counts.append(spills)
             return compiled
 
@@ -120,3 +122,8 @@ def test_grouped_dynamic_conv1d_compile_zero_spills(
         compile_fn=default_triton_compile,
     )
     assert_amdgcn_clean(compiled, max_sgpr_spills=0, check_global_scratch=True)
+    if has_norm and channels > 8192:
+        amdgcn = compiled.asm["amdgcn"]
+        assert "s_wait_storecnt" in amdgcn
+        assert "s_barrier_wait" in amdgcn
+        assert "global_inv" in amdgcn

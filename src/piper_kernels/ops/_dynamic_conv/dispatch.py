@@ -24,7 +24,8 @@ from .kernels import dynamic_conv1d_kernel, dynamic_conv1d_norm_kernel
 
 _MAX_STATIC_K = 8
 _SINGLE_PASS_MAX_CHANNELS = 8192
-_TWO_PASS_BLOCK_C = 1024
+_TWO_PASS_BLOCK_C = 4096
+_TWO_PASS_NUM_WARPS = 8
 _TILED_MAX_BLOCK_C = 512
 
 
@@ -35,13 +36,13 @@ def _select_tiled_schedule(channels: int) -> tuple[int, int]:
 
 def _select_norm_schedule(channels: int) -> tuple[bool, int, int]:
     if channels > _SINGLE_PASS_MAX_CHANNELS:
-        return False, _TWO_PASS_BLOCK_C, 4
+        return False, _TWO_PASS_BLOCK_C, _TWO_PASS_NUM_WARPS
     block_c = max(16, triton.next_power_of_2(channels))
     if block_c <= 256:
         num_warps = 2
     elif block_c <= 1024:
         num_warps = 4
-    elif block_c <= 4096:
+    elif block_c <= 2048:
         num_warps = 8
     else:
         num_warps = 16
@@ -101,9 +102,8 @@ def _launch_3d(
     out: torch.Tensor | None,
     *,
     block_size: int,
-    has_norm: bool,
     norm_weight: torch.Tensor | None,
-    norm_eps: float,
+    norm_eps: float | None,
     norm_weight_offset: float,
 ) -> None:
     batch, seq_len, channels = int(x.shape[0]), int(x.shape[1]), int(x.shape[2])
@@ -113,109 +113,63 @@ def _launch_3d(
 
     kernel_size = int(delta_kernel.shape[2])
     group_size = channels // int(delta_kernel.shape[3])
-    static_k = kernel_size if kernel_size <= _MAX_STATIC_K else 0
-    group_shift = _group_shift_for(group_size)
-    has_base = base_kernel is not None
-    base_ptr = base_kernel if base_kernel is not None else x
-    stride_bk = int(base_kernel.stride(0)) if base_kernel is not None else 0
-    has_residual = residual is not None
-    res_ptr = residual if residual is not None else x
-    out_ptr = out if out is not None else x
     stride_rb, stride_rs, stride_rc = (
         (int(residual.stride(0)), int(residual.stride(1)), int(residual.stride(2)))
         if residual is not None
         else (0, 0, 1)
     )
-    stride_ob, stride_os, stride_oc = (
-        (int(out.stride(0)), int(out.stride(1)), int(out.stride(2)))
-        if out is not None
-        else (0, 0, 1)
+    common_args = (
+        x,
+        base_kernel if base_kernel is not None else x,
+        delta_kernel,
+        residual if residual is not None else x,
+        out if out is not None else x,
+        seq_len,
+        block_size,
+        channels,
+        kernel_size,
+        group_size,
+        int(x.stride(0)),
+        int(x.stride(1)),
+        int(base_kernel.stride(0)) if base_kernel is not None else 0,
+        int(delta_kernel.stride(0)),
+        int(delta_kernel.stride(1)),
+        int(delta_kernel.stride(2)),
+        int(delta_kernel.stride(3)),
+        stride_rb,
+        stride_rs,
+        stride_rc,
     )
-    d_unit_g = int(delta_kernel.stride(3)) == 1
+    common_kwargs = {
+        "static_k": kernel_size if kernel_size <= _MAX_STATIC_K else 0,
+        "group_shift": _group_shift_for(group_size),
+        "has_base": base_kernel is not None,
+        "has_residual": residual is not None,
+    }
 
     with device_context(x.device):
-        if not has_norm:
+        if norm_eps is None:
             block_c, num_warps = _select_tiled_schedule(channels)
             num_c_tiles = triton.cdiv(channels, block_c)
             dynamic_conv1d_kernel[(total_tokens * num_c_tiles,)](
-                x,
-                base_ptr,
-                delta_kernel,
-                res_ptr,
-                out_ptr,
-                seq_len,
-                block_size,
-                channels,
+                *common_args,
                 num_c_tiles,
-                kernel_size,
-                group_size,
-                int(x.stride(0)),
-                int(x.stride(1)),
-                stride_bk,
-                int(delta_kernel.stride(0)),
-                int(delta_kernel.stride(1)),
-                int(delta_kernel.stride(2)),
-                int(delta_kernel.stride(3)),
-                stride_rb,
-                stride_rs,
-                stride_rc,
-                stride_ob,
-                stride_os,
-                stride_oc,
                 block_c=block_c,
-                static_k=static_k,
-                group_shift=group_shift,
-                has_base=has_base,
-                d_unit_g=d_unit_g,
-                has_residual=has_residual,
-                res_unit_c=stride_rc == 1,
-                out_unit_c=stride_oc == 1,
+                **common_kwargs,
                 num_warps=num_warps,
             )
             return
 
         single_pass, block_c, num_warps = _select_norm_schedule(channels)
-        has_norm_weight = norm_weight is not None
-        w_ptr = norm_weight if norm_weight is not None else x
-        stride_w = int(norm_weight.stride(0)) if norm_weight is not None else 0
         dynamic_conv1d_norm_kernel[(total_tokens,)](
-            x,
-            base_ptr,
-            delta_kernel,
-            res_ptr,
-            out_ptr,
-            w_ptr,
-            seq_len,
-            block_size,
-            channels,
-            kernel_size,
-            group_size,
-            int(x.stride(0)),
-            int(x.stride(1)),
-            stride_bk,
-            int(delta_kernel.stride(0)),
-            int(delta_kernel.stride(1)),
-            int(delta_kernel.stride(2)),
-            int(delta_kernel.stride(3)),
-            stride_rb,
-            stride_rs,
-            stride_rc,
-            stride_ob,
-            stride_os,
-            stride_oc,
-            stride_w,
+            *common_args,
+            norm_weight if norm_weight is not None else x,
+            int(norm_weight.stride(0)) if norm_weight is not None else 0,
             float(norm_eps),
             float(norm_weight_offset),
             block_c=block_c,
-            static_k=static_k,
-            group_shift=group_shift,
-            has_base=has_base,
-            d_unit_g=d_unit_g,
-            has_residual=has_residual,
-            res_unit_c=stride_rc == 1,
-            out_unit_c=stride_oc == 1,
-            has_norm_weight=has_norm_weight,
-            w_unit_stride=(not has_norm_weight) or (stride_w == 1),
+            **common_kwargs,
+            has_norm_weight=norm_weight is not None,
             single_pass=single_pass,
             num_warps=num_warps,
         )
@@ -228,13 +182,12 @@ def launch_grouped_dynamic_conv1d(
     *,
     block_size: int,
     residual: torch.Tensor | None = None,
-    has_norm: bool = False,
     norm_weight: torch.Tensor | None = None,
-    norm_eps: float = 1e-6,
+    norm_eps: float | None = None,
     norm_weight_offset: float = 0.0,
 ) -> torch.Tensor:
     """Launch grouped dynamic causal 1-D conv on GPU, handling arbitrary outer strides."""
-    needs_out = (residual is None) or has_norm
+    needs_out = (residual is None) or (norm_eps is not None)
     if x.numel() == 0:
         return (
             torch.empty(x.shape, dtype=x.dtype, device=x.device) if needs_out else x.new_empty((0,))
@@ -256,7 +209,6 @@ def launch_grouped_dynamic_conv1d(
             r3,
             o3,
             block_size=block_size,
-            has_norm=has_norm,
             norm_weight=norm_weight,
             norm_eps=norm_eps,
             norm_weight_offset=norm_weight_offset,
@@ -278,17 +230,12 @@ def compile_dynamic_conv1d_kernel(
     compile_fn: TritonCompileFn = default_triton_compile,
 ) -> triton.compiler.CompiledKernel:
     """Offline-compile the active grouped dynamic conv1d kernel for ``target``."""
-    static_k = kernel_size if kernel_size <= _MAX_STATIC_K else 0
-    group_shift = _group_shift_for(group_size)
     ptr_ty = TRITON_FLOAT_POINTER_TYPES[dtype]
     common_constexprs: dict[str, object] = {
-        "static_k": static_k,
-        "group_shift": group_shift,
+        "static_k": kernel_size if kernel_size <= _MAX_STATIC_K else 0,
+        "group_shift": _group_shift_for(group_size),
         "has_base": has_base,
-        "d_unit_g": True,
         "has_residual": has_residual,
-        "res_unit_c": True,
-        "out_unit_c": True,
     }
     common_overrides: dict[str, str | None] = {
         "x_ptr": ptr_ty,
@@ -314,7 +261,6 @@ def compile_dynamic_conv1d_kernel(
             **common_constexprs,
             "block_c": block_c,
             "has_norm_weight": has_norm_weight,
-            "w_unit_stride": True,
             "single_pass": single_pass,
         },
         overrides={

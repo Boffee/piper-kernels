@@ -20,16 +20,15 @@ _PREVALIDATED_DYNAMIC_CONV: PrevalidationSlot[ValidatedDynamicConvArgs] = Preval
 )
 
 
-def _validate_call(  # noqa: PLR0913 - mirrors flat custom_op schema
+def _validate_call(
     x: torch.Tensor,
     base_kernel: torch.Tensor | None,
     delta_kernel: torch.Tensor,
     *,
     block_size: int | None,
     residual: torch.Tensor | None,
-    has_norm: bool,
     norm_weight: torch.Tensor | None,
-    norm_eps: float,
+    norm_eps: float | None,
     norm_weight_offset: float,
     check_target: bool | None = None,
     consume_prevalidated: bool = False,
@@ -46,7 +45,6 @@ def _validate_call(  # noqa: PLR0913 - mirrors flat custom_op schema
         delta_kernel,
         block_size=block_size,
         residual=residual,
-        has_norm=has_norm,
         norm_weight=norm_weight,
         norm_eps=norm_eps,
         norm_weight_offset=norm_weight_offset,
@@ -62,6 +60,14 @@ def _validate_call(  # noqa: PLR0913 - mirrors flat custom_op schema
     return validated, tensors, fake_or_compiling
 
 
+def _empty_result(
+    x: torch.Tensor, residual: torch.Tensor | None, norm_eps: float | None
+) -> torch.Tensor:
+    if residual is not None and norm_eps is None:
+        return x.new_empty((0,))
+    return torch.empty(x.shape, dtype=x.dtype, device=x.device)
+
+
 def _run_op(
     x: torch.Tensor,
     base_kernel: torch.Tensor | None,
@@ -69,9 +75,8 @@ def _run_op(
     *,
     block_size: int | None,
     residual: torch.Tensor | None,
-    has_norm: bool,
     norm_weight: torch.Tensor | None,
-    norm_eps: float,
+    norm_eps: float | None,
     norm_weight_offset: float,
 ) -> torch.Tensor:
     validated, _, _ = _validate_call(
@@ -80,16 +85,13 @@ def _run_op(
         delta_kernel,
         block_size=block_size,
         residual=residual,
-        has_norm=has_norm,
         norm_weight=norm_weight,
         norm_eps=norm_eps,
         norm_weight_offset=norm_weight_offset,
         consume_prevalidated=True,
     )
     if x.device.type == "meta":
-        if residual is not None and not validated.has_norm:
-            return x.new_empty((0,))
-        return torch.empty(x.shape, dtype=x.dtype, device=x.device)
+        return _empty_result(x, residual, validated.norm_eps)
     assert isinstance(validated.resolved_block_size, int)
     return dispatch.launch_grouped_dynamic_conv1d(
         x,
@@ -97,7 +99,6 @@ def _run_op(
         delta_kernel,
         block_size=validated.resolved_block_size,
         residual=residual,
-        has_norm=validated.has_norm,
         norm_weight=validated.norm_weight,
         norm_eps=validated.norm_eps,
         norm_weight_offset=validated.norm_weight_offset,
@@ -111,9 +112,8 @@ def _fake_op(
     *,
     block_size: int | None,
     residual: torch.Tensor | None,
-    has_norm: bool,
     norm_weight: torch.Tensor | None,
-    norm_eps: float,
+    norm_eps: float | None,
     norm_weight_offset: float,
 ) -> torch.Tensor:
     _validate_call(
@@ -122,15 +122,12 @@ def _fake_op(
         delta_kernel,
         block_size=block_size,
         residual=residual,
-        has_norm=has_norm,
         norm_weight=norm_weight,
         norm_eps=norm_eps,
         norm_weight_offset=norm_weight_offset,
         check_target=False,
     )
-    if residual is not None and not has_norm:
-        return x.new_empty((0,))
-    return torch.empty(x.shape, dtype=x.dtype, device=x.device)
+    return _empty_result(x, residual, norm_eps)
 
 
 # Split stateless (mutates_args=()) vs in-place residual (mutates_args=("residual",)) because
@@ -141,9 +138,8 @@ def _grouped_dynamic_conv1d_op(
     base_kernel: torch.Tensor | None,
     delta_kernel: torch.Tensor,
     block_size: int | None = None,
-    has_norm: bool = False,
     norm_weight: torch.Tensor | None = None,
-    norm_eps: float = 1e-6,
+    norm_eps: float | None = None,
     norm_weight_offset: float = 0.0,
 ) -> torch.Tensor:
     return _run_op(
@@ -152,7 +148,6 @@ def _grouped_dynamic_conv1d_op(
         delta_kernel,
         block_size=block_size,
         residual=None,
-        has_norm=has_norm,
         norm_weight=norm_weight,
         norm_eps=norm_eps,
         norm_weight_offset=norm_weight_offset,
@@ -165,9 +160,8 @@ def _grouped_dynamic_conv1d_fake(
     base_kernel: torch.Tensor | None,
     delta_kernel: torch.Tensor,
     block_size: int | None = None,
-    has_norm: bool = False,
     norm_weight: torch.Tensor | None = None,
-    norm_eps: float = 1e-6,
+    norm_eps: float | None = None,
     norm_weight_offset: float = 0.0,
 ) -> torch.Tensor:
     return _fake_op(
@@ -176,7 +170,6 @@ def _grouped_dynamic_conv1d_fake(
         delta_kernel,
         block_size=block_size,
         residual=None,
-        has_norm=has_norm,
         norm_weight=norm_weight,
         norm_eps=norm_eps,
         norm_weight_offset=norm_weight_offset,
@@ -192,9 +185,8 @@ def _grouped_dynamic_conv1d_residual_op(
     delta_kernel: torch.Tensor,
     residual: torch.Tensor,
     block_size: int | None = None,
-    has_norm: bool = False,
     norm_weight: torch.Tensor | None = None,
-    norm_eps: float = 1e-6,
+    norm_eps: float | None = None,
     norm_weight_offset: float = 0.0,
 ) -> torch.Tensor:
     return _run_op(
@@ -203,7 +195,6 @@ def _grouped_dynamic_conv1d_residual_op(
         delta_kernel,
         block_size=block_size,
         residual=residual,
-        has_norm=has_norm,
         norm_weight=norm_weight,
         norm_eps=norm_eps,
         norm_weight_offset=norm_weight_offset,
@@ -217,9 +208,8 @@ def _grouped_dynamic_conv1d_residual_fake(
     delta_kernel: torch.Tensor,
     residual: torch.Tensor,
     block_size: int | None = None,
-    has_norm: bool = False,
     norm_weight: torch.Tensor | None = None,
-    norm_eps: float = 1e-6,
+    norm_eps: float | None = None,
     norm_weight_offset: float = 0.0,
 ) -> torch.Tensor:
     return _fake_op(
@@ -228,7 +218,6 @@ def _grouped_dynamic_conv1d_residual_fake(
         delta_kernel,
         block_size=block_size,
         residual=residual,
-        has_norm=has_norm,
         norm_weight=norm_weight,
         norm_eps=norm_eps,
         norm_weight_offset=norm_weight_offset,
@@ -285,14 +274,13 @@ def grouped_dynamic_conv1d(
         the updated ``residual`` tensor (when ``residual`` is provided and ``norm is None``),
         or ``norm(residual)`` (when both ``residual`` and ``norm`` are provided).
     """
-    has_norm, norm_weight, norm_eps, norm_weight_offset = parse_dynamic_conv_norm(norm)
+    norm_weight, norm_eps, norm_weight_offset = parse_dynamic_conv_norm(norm)
     validated, tensors, fake_or_compiling = _validate_call(
         input,
         base_kernel,
         delta_kernel,
         block_size=block_size,
         residual=residual,
-        has_norm=has_norm,
         norm_weight=norm_weight,
         norm_eps=norm_eps,
         norm_weight_offset=norm_weight_offset,
@@ -304,7 +292,6 @@ def grouped_dynamic_conv1d(
                 base_kernel,
                 delta_kernel,
                 block_size=block_size,
-                has_norm=has_norm,
                 norm_weight=norm_weight,
                 norm_eps=norm_eps,
                 norm_weight_offset=norm_weight_offset,
@@ -315,12 +302,11 @@ def grouped_dynamic_conv1d(
             delta_kernel,
             residual,
             block_size=block_size,
-            has_norm=has_norm,
             norm_weight=norm_weight,
             norm_eps=norm_eps,
             norm_weight_offset=norm_weight_offset,
         )
-    return out if has_norm else residual
+    return out if norm_eps is not None else residual
 
 
 __all__ = ["grouped_dynamic_conv1d"]

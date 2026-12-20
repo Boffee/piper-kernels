@@ -7,6 +7,12 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Added
 
+- `piper_kernels.ops` (#803): added `grouped_dynamic_conv1d` (`piper_kernels::grouped_dynamic_conv1d`
+  and `piper_kernels::grouped_dynamic_conv1d_residual_`) for FP32-accumulated block-local grouped
+  dynamic causal 1-D convolution over 2-D packed and 3-D+ batched inputs with optional
+  `base_kernel`, zero-copy strided `delta_kernel` views, and optional fused in-place `residual`
+  update + ungated `Norm.rms` epilogue across NVIDIA (`sm80`–`sm121`) and AMD RDNA4
+  (`gfx1200`/`gfx1201`).
 - `piper_kernels.cache` (#800): packed a 256-bit `promoted_mask: uint64[4]` into Cacheline 0
   padding (`HostMailboxSpecs.off_promoted_mask == 32`, zero extra `slot_bytes` or PCIe traffic)
   and carried `num_resident` on `ExchangePlan` / `cache_exchange_slabs_` so exclusive host

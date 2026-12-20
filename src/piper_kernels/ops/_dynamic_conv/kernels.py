@@ -12,13 +12,11 @@ import triton.language as tl
 
 @triton.jit
 def _load_tap_term(
-    x_ptr,
+    x_row,
     base_ptr,
-    delta_ptr,
-    x_tok_off,
+    d_row,
     stride_xs,
     stride_bk,
-    d_tok_off,
     stride_dk,
     offs_c,
     g_offs,
@@ -28,31 +26,26 @@ def _load_tap_term(
 ):
     """Load one causal tap's ``(base + delta) * x[t - tap]`` contribution in FP32."""
     tap64 = tl.cast(tap, tl.int64)
-    xt = tl.load(x_ptr + x_tok_off - tap64 * stride_xs + offs_c, mask=c_mask, other=0.0).to(
-        tl.float32
-    )
-    dt = tl.load(delta_ptr + d_tok_off + tap64 * stride_dk + g_offs, mask=c_mask, other=0.0).to(
-        tl.float32
-    )
+    xt = tl.load(x_row - tap64 * stride_xs + offs_c, mask=c_mask, other=0.0).to(tl.float32)
+    dt = tl.load(d_row + tap64 * stride_dk + g_offs, mask=c_mask, other=0.0).to(tl.float32)
     if has_base:
         bt = tl.load(base_ptr + tap64 * stride_bk + offs_c, mask=c_mask, other=0.0).to(tl.float32)
-        coeff = bt + dt
-    else:
-        coeff = dt
-    return coeff * xt
+        return (bt + dt) * xt
+    return dt * xt
 
 
 @triton.jit
-def _eval_dynamic_conv_tile(
-    x_ptr,
+def _eval_conv_and_residual_tile(
+    x_row,
     base_ptr,
-    delta_ptr,
-    x_tok_off,
+    d_row,
+    r_row,
+    o_row,
     stride_xs,
     stride_bk,
-    d_tok_off,
     stride_dk,
     stride_dg,
+    stride_rc,
     pos,
     offs_c_i32,
     offs_c,
@@ -63,39 +56,39 @@ def _eval_dynamic_conv_tile(
     static_k: tl.constexpr,
     group_shift: tl.constexpr,
     has_base: tl.constexpr,
-    d_unit_g: tl.constexpr,
+    has_residual: tl.constexpr,
+    store_non_residual: tl.constexpr,
 ):
-    """Evaluate FP32-accumulated block-local causal dynamic conv for one channel tile."""
-    g_idx_i32 = (offs_c_i32 >> group_shift) if group_shift >= 0 else (offs_c_i32 // group_size)
-    g_idx = g_idx_i32.to(tl.int64)
-    g_offs = g_idx if d_unit_g else (g_idx * stride_dg)
+    """Evaluate one dynamic conv channel tile, apply optional residual add, and return FP32."""
+    g_idx = ((offs_c_i32 >> group_shift) if group_shift >= 0 else (offs_c_i32 // group_size)).to(
+        tl.int64
+    )
+    g_offs = g_idx * stride_dg
 
+    acc = tl.zeros([block_c], dtype=tl.float32)
     if static_k > 0:
-        acc = _load_tap_term(
-            x_ptr,
-            base_ptr,
-            delta_ptr,
-            x_tok_off,
-            stride_xs,
-            stride_bk,
-            d_tok_off,
-            stride_dk,
-            offs_c,
-            g_offs,
-            c_mask,
-            0,
-            has_base=has_base,
-        )
-        for tap in tl.static_range(1, static_k):
-            if pos >= tap:
-                acc += _load_tap_term(
-                    x_ptr,
+        for tap in tl.static_range(static_k):
+            if tap == 0:
+                acc = _load_tap_term(
+                    x_row,
                     base_ptr,
-                    delta_ptr,
-                    x_tok_off,
+                    d_row,
                     stride_xs,
                     stride_bk,
-                    d_tok_off,
+                    stride_dk,
+                    offs_c,
+                    g_offs,
+                    c_mask,
+                    0,
+                    has_base=has_base,
+                )
+            elif pos >= tap:
+                acc += _load_tap_term(
+                    x_row,
+                    base_ptr,
+                    d_row,
+                    stride_xs,
+                    stride_bk,
                     stride_dk,
                     offs_c,
                     g_offs,
@@ -103,57 +96,52 @@ def _eval_dynamic_conv_tile(
                     tap,
                     has_base=has_base,
                 )
-        return acc
+    else:
+        for tap in range(tl.minimum(pos + 1, kernel_size)):
+            acc += _load_tap_term(
+                x_row,
+                base_ptr,
+                d_row,
+                stride_xs,
+                stride_bk,
+                stride_dk,
+                offs_c,
+                g_offs,
+                c_mask,
+                tap,
+                has_base=has_base,
+            )
 
-    acc = tl.zeros([block_c], dtype=tl.float32)
-    n_taps = tl.minimum(pos + 1, kernel_size)
-    for tap in range(n_taps):
-        acc += _load_tap_term(
-            x_ptr,
-            base_ptr,
-            delta_ptr,
-            x_tok_off,
-            stride_xs,
-            stride_bk,
-            d_tok_off,
-            stride_dk,
-            offs_c,
-            g_offs,
-            c_mask,
-            tap,
-            has_base=has_base,
-        )
-    return acc
+    if has_residual:
+        r_ptrs = r_row + offs_c * stride_rc
+        r_vals = tl.load(r_ptrs, mask=c_mask, other=0.0).to(tl.float32)
+        h_vals = (r_vals + acc).to(r_row.dtype.element_ty)
+        tl.store(r_ptrs, h_vals, mask=c_mask)
+        return tl.where(c_mask, h_vals.to(tl.float32), 0.0)
+    h_vals = acc.to(o_row.dtype.element_ty)
+    if store_non_residual:
+        tl.store(o_row + offs_c, h_vals, mask=c_mask)
+    return tl.where(c_mask, h_vals.to(tl.float32), 0.0)
 
 
 @triton.jit
-def _apply_residual_and_round(
-    vals,
-    res_ptr,
-    out_ptr,
-    r_tok_off,
-    o_tok_off,
+def _store_rms_norm_tile(
+    h_vals,
+    inv_rms,
+    o_row,
+    w_ptr,
     offs_c,
-    stride_rc,
-    stride_oc,
+    stride_w,
     c_mask,
-    has_residual: tl.constexpr,
-    res_unit_c: tl.constexpr,
-    out_unit_c: tl.constexpr,
-    store_non_residual: tl.constexpr,
+    norm_weight_offset,
+    has_norm_weight: tl.constexpr,
 ):
-    """Apply optional in-place residual add, round to target dtype, and return masked FP32."""
-    if has_residual:
-        r_offs = offs_c if res_unit_c else (offs_c * stride_rc)
-        r_vals = tl.load(res_ptr + r_tok_off + r_offs, mask=c_mask, other=0.0).to(tl.float32)
-        h_vals = (r_vals + vals).to(res_ptr.dtype.element_ty)
-        tl.store(res_ptr + r_tok_off + r_offs, h_vals, mask=c_mask)
-        return tl.where(c_mask, h_vals.to(tl.float32), 0.0)
-    h_vals = vals.to(out_ptr.dtype.element_ty)
-    if store_non_residual:
-        o_offs = offs_c if out_unit_c else (offs_c * stride_oc)
-        tl.store(out_ptr + o_tok_off + o_offs, h_vals, mask=c_mask)
-    return tl.where(c_mask, h_vals.to(tl.float32), 0.0)
+    """Scale ``h_vals`` by ``inv_rms`` and optional ``(weight + offset)`` and store to ``o_row``."""
+    out_vals = h_vals * inv_rms
+    if has_norm_weight:
+        w_vals = tl.load(w_ptr + offs_c * stride_w, mask=c_mask, other=0.0).to(tl.float32)
+        out_vals = out_vals * (w_vals + norm_weight_offset)
+    tl.store(o_row + offs_c, out_vals.to(o_row.dtype.element_ty), mask=c_mask)
 
 
 @triton.jit
@@ -166,7 +154,6 @@ def dynamic_conv1d_kernel(
     seq_len,
     block_size,
     channels,
-    num_c_tiles,
     kernel_size,
     group_size,
     stride_xb,
@@ -179,17 +166,12 @@ def dynamic_conv1d_kernel(
     stride_rb,
     stride_rs,
     stride_rc,
-    stride_ob,
-    stride_os,
-    stride_oc,
+    num_c_tiles,
     block_c: tl.constexpr,
     static_k: tl.constexpr,
     group_shift: tl.constexpr,
     has_base: tl.constexpr,
-    d_unit_g: tl.constexpr,
     has_residual: tl.constexpr,
-    res_unit_c: tl.constexpr,
-    out_unit_c: tl.constexpr,
 ):
     """Channel-tiled grouped dynamic causal 1-D conv with optional in-place residual add."""
     pid = tl.program_id(0).to(tl.int64)
@@ -205,16 +187,17 @@ def dynamic_conv1d_kernel(
     c_mask = offs_c_i32 < channels
     offs_c = offs_c_i32.to(tl.int64)
 
-    vals = _eval_dynamic_conv_tile(
-        x_ptr,
+    _eval_conv_and_residual_tile(
+        x_ptr + b * stride_xb + s * stride_xs,
         base_ptr,
-        delta_ptr,
-        b * stride_xb + s * stride_xs,
+        delta_ptr + b * stride_db + s * stride_ds,
+        res_ptr + b * stride_rb + s * stride_rs,
+        out_ptr + pid_tok * tl.cast(channels, tl.int64),
         stride_xs,
         stride_bk,
-        b * stride_db + s * stride_ds,
         stride_dk,
         stride_dg,
+        stride_rc,
         pos,
         offs_c_i32,
         offs_c,
@@ -225,21 +208,7 @@ def dynamic_conv1d_kernel(
         static_k=static_k,
         group_shift=group_shift,
         has_base=has_base,
-        d_unit_g=d_unit_g,
-    )
-    _apply_residual_and_round(
-        vals,
-        res_ptr,
-        out_ptr,
-        b * stride_rb + s * stride_rs,
-        b * stride_ob + s * stride_os,
-        offs_c,
-        stride_rc,
-        stride_oc,
-        c_mask,
         has_residual=has_residual,
-        res_unit_c=res_unit_c,
-        out_unit_c=out_unit_c,
         store_non_residual=True,
     )
 
@@ -251,7 +220,6 @@ def dynamic_conv1d_norm_kernel(
     delta_ptr,
     res_ptr,
     out_ptr,
-    w_ptr,
     seq_len,
     block_size,
     channels,
@@ -267,9 +235,7 @@ def dynamic_conv1d_norm_kernel(
     stride_rb,
     stride_rs,
     stride_rc,
-    stride_ob,
-    stride_os,
-    stride_oc,
+    w_ptr,
     stride_w,
     norm_eps,
     norm_weight_offset,
@@ -277,12 +243,8 @@ def dynamic_conv1d_norm_kernel(
     static_k: tl.constexpr,
     group_shift: tl.constexpr,
     has_base: tl.constexpr,
-    d_unit_g: tl.constexpr,
     has_residual: tl.constexpr,
-    res_unit_c: tl.constexpr,
-    out_unit_c: tl.constexpr,
     has_norm_weight: tl.constexpr,
-    w_unit_stride: tl.constexpr,
     single_pass: tl.constexpr,
 ):
     """Fused grouped dynamic conv + optional in-place residual + FP32 RMSNorm (1- or 2-pass)."""
@@ -292,25 +254,26 @@ def dynamic_conv1d_norm_kernel(
     s = pid_tok - b * seq_len64
     pos = s % tl.cast(block_size, tl.int64)
 
-    x_tok_off = b * stride_xb + s * stride_xs
-    d_tok_off = b * stride_db + s * stride_ds
-    r_tok_off = b * stride_rb + s * stride_rs
-    o_tok_off = b * stride_ob + s * stride_os
+    x_row = x_ptr + b * stride_xb + s * stride_xs
+    d_row = delta_ptr + b * stride_db + s * stride_ds
+    r_row = res_ptr + b * stride_rb + s * stride_rs
+    o_row = out_ptr + pid_tok * tl.cast(channels, tl.int64)
 
     if single_pass:
         offs_c_i32 = tl.arange(0, block_c)
         c_mask = offs_c_i32 < channels
         offs_c = offs_c_i32.to(tl.int64)
-        vals = _eval_dynamic_conv_tile(
-            x_ptr,
+        norm_in = _eval_conv_and_residual_tile(
+            x_row,
             base_ptr,
-            delta_ptr,
-            x_tok_off,
+            d_row,
+            r_row,
+            o_row,
             stride_xs,
             stride_bk,
-            d_tok_off,
             stride_dk,
             stride_dg,
+            stride_rc,
             pos,
             offs_c_i32,
             offs_c,
@@ -321,33 +284,23 @@ def dynamic_conv1d_norm_kernel(
             static_k=static_k,
             group_shift=group_shift,
             has_base=has_base,
-            d_unit_g=d_unit_g,
-        )
-        norm_in = _apply_residual_and_round(
-            vals,
-            res_ptr,
-            out_ptr,
-            r_tok_off,
-            o_tok_off,
-            offs_c,
-            stride_rc,
-            stride_oc,
-            c_mask,
             has_residual=has_residual,
-            res_unit_c=res_unit_c,
-            out_unit_c=out_unit_c,
             store_non_residual=False,
         )
         inv_rms = tl.rsqrt(
             tl.sum(norm_in * norm_in, axis=0) / tl.cast(channels, tl.float32) + norm_eps
         )
-        out_vals = norm_in * inv_rms
-        if has_norm_weight:
-            w_offs = offs_c if w_unit_stride else (offs_c * stride_w)
-            w_vals = tl.load(w_ptr + w_offs, mask=c_mask, other=0.0).to(tl.float32)
-            out_vals = out_vals * (w_vals + norm_weight_offset)
-        o_offs = offs_c if out_unit_c else (offs_c * stride_oc)
-        tl.store(out_ptr + o_tok_off + o_offs, out_vals.to(out_ptr.dtype.element_ty), mask=c_mask)
+        _store_rms_norm_tile(
+            norm_in,
+            inv_rms,
+            o_row,
+            w_ptr,
+            offs_c,
+            stride_w,
+            c_mask,
+            norm_weight_offset,
+            has_norm_weight=has_norm_weight,
+        )
         return
 
     base_offs_i32 = tl.arange(0, block_c)
@@ -356,16 +309,17 @@ def dynamic_conv1d_norm_kernel(
         offs_c_i32 = c_start + base_offs_i32
         c_mask = offs_c_i32 < channels
         offs_c = offs_c_i32.to(tl.int64)
-        vals = _eval_dynamic_conv_tile(
-            x_ptr,
+        norm_in = _eval_conv_and_residual_tile(
+            x_row,
             base_ptr,
-            delta_ptr,
-            x_tok_off,
+            d_row,
+            r_row,
+            o_row,
             stride_xs,
             stride_bk,
-            d_tok_off,
             stride_dk,
             stride_dg,
+            stride_rc,
             pos,
             offs_c_i32,
             offs_c,
@@ -376,43 +330,32 @@ def dynamic_conv1d_norm_kernel(
             static_k=static_k,
             group_shift=group_shift,
             has_base=has_base,
-            d_unit_g=d_unit_g,
-        )
-        norm_in = _apply_residual_and_round(
-            vals,
-            res_ptr,
-            out_ptr,
-            r_tok_off,
-            o_tok_off,
-            offs_c,
-            stride_rc,
-            stride_oc,
-            c_mask,
             has_residual=has_residual,
-            res_unit_c=res_unit_c,
-            out_unit_c=out_unit_c,
             store_non_residual=True,
         )
         sum_sq += norm_in * norm_in
 
     inv_rms = tl.rsqrt(tl.sum(sum_sq, axis=0) / tl.cast(channels, tl.float32) + norm_eps)
+    # Pass 1 stores rounded activations to res_ptr (or out_ptr) and Pass 2 reloads them.
+    # Explicitly order global stores across warps/waves instead of relying on tl.sum's barrier.
+    tl.debug_barrier()
     for c_start in range(0, channels, block_c):
         offs_c_i32 = c_start + base_offs_i32
         c_mask = offs_c_i32 < channels
         offs_c = offs_c_i32.to(tl.int64)
-        if has_residual:
-            r_offs = offs_c if res_unit_c else (offs_c * stride_rc)
-            h_vals = tl.load(res_ptr + r_tok_off + r_offs, mask=c_mask, other=0.0).to(tl.float32)
-        else:
-            o_offs = offs_c if out_unit_c else (offs_c * stride_oc)
-            h_vals = tl.load(out_ptr + o_tok_off + o_offs, mask=c_mask, other=0.0).to(tl.float32)
-        out_vals = h_vals * inv_rms
-        if has_norm_weight:
-            w_offs = offs_c if w_unit_stride else (offs_c * stride_w)
-            w_vals = tl.load(w_ptr + w_offs, mask=c_mask, other=0.0).to(tl.float32)
-            out_vals = out_vals * (w_vals + norm_weight_offset)
-        o_offs = offs_c if out_unit_c else (offs_c * stride_oc)
-        tl.store(out_ptr + o_tok_off + o_offs, out_vals.to(out_ptr.dtype.element_ty), mask=c_mask)
+        src_ptrs = (r_row + offs_c * stride_rc) if has_residual else (o_row + offs_c)
+        h_vals = tl.load(src_ptrs, mask=c_mask, other=0.0).to(tl.float32)
+        _store_rms_norm_tile(
+            h_vals,
+            inv_rms,
+            o_row,
+            w_ptr,
+            offs_c,
+            stride_w,
+            c_mask,
+            norm_weight_offset,
+            has_norm_weight=has_norm_weight,
+        )
 
 
 __all__ = [
