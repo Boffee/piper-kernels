@@ -434,7 +434,6 @@ def _resolve_import_from_edges(
 
 
 @functools.lru_cache(maxsize=1)
-@functools.lru_cache(maxsize=1)
 def known_src_modules() -> frozenset[str]:
     mods: set[str] = set()
     for path in iter_python_files(SRC_ROOT):

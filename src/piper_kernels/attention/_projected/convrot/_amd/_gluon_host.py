@@ -19,7 +19,6 @@ def operands_aligned(
     storage_sequence_length: int,
     rotary_dim: int = 0,
     head_dim: int = 128,
-    output_element_bytes: int = 1,
 ) -> bool:
     """Return whether operands are contiguous and fit signed 32-bit buffer offsets."""
     if not (input_qdata.is_contiguous() and weight_qdata.is_contiguous()):
@@ -35,8 +34,7 @@ def operands_aligned(
         and 128 * input_features < _BUFFER_OFFSET_LIMIT
         and output_features < _BUFFER_OFFSET_LIMIT
         and (sequence_length * max(rotary_dim, 1) + head_dim) * 4 < _BUFFER_OFFSET_LIMIT
-        and heads_per_program * storage_sequence_length * head_dim * output_element_bytes
-        < _BUFFER_OFFSET_LIMIT
+        and heads_per_program * storage_sequence_length * head_dim < _BUFFER_OFFSET_LIMIT
     )
 
 

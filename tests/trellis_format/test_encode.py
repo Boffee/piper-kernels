@@ -1,7 +1,6 @@
 """Tests for trellis encoding."""
 
 import math
-from types import ModuleType
 
 import pytest
 import torch
@@ -16,15 +15,13 @@ from piper_kernels.weights.trellis import (
     resolve_block_size,
     supported_code_bits,
 )
+from piper_kernels.weights.trellis._encoder.dispatch import (
+    encode_matrix,
+    pack_states,
+    pack_states_into,
+)
 from piper_kernels.weights.trellis._reference import compute_states
 from trellis_format._encoding_vectors import ENCODER_VECTORS, EncoderVector, build_rows
-
-
-def _encoder_mod() -> ModuleType:
-    from piper_kernels.weights.trellis._encoder import dispatch  # noqa: PLC0415
-
-    return dispatch
-
 
 _nvidia = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.version.hip is not None,
@@ -51,8 +48,6 @@ _nvidia = pytest.mark.skipif(
     ids=str,
 )
 def test_pack_states_inverts_the_decoder_windows(layout: TrellisLayout) -> None:
-    pack_states = _encoder_mod().pack_states
-
     generator = torch.Generator().manual_seed(0)
     bitstreams = torch.randint(
         0, 256, (5, layout.bytes_per_block), dtype=torch.uint8, generator=generator
@@ -65,8 +60,6 @@ def test_pack_states_inverts_the_decoder_windows(layout: TrellisLayout) -> None:
 @_nvidia
 @pytest.mark.parametrize("vector", ENCODER_VECTORS, ids=lambda v: f"{v.cols}x{v.block_bits}")
 def test_encoder_meets_sqnr_across_vectors(vector: EncoderVector) -> None:
-    encode_matrix = _encoder_mod().encode_matrix
-
     rows = build_rows(vector.rows, vector.cols, vector.seed).cuda()
     layout = TrellisLayout(resolve_block_size(vector.cols), vector.block_bits)
     bitstreams, block_scales, scale = encode_matrix(rows, layout)
@@ -1081,10 +1074,6 @@ def test_from_hp_ldlq_autograd_and_multichunk() -> None:
     ids=str,
 )
 def test_gpu_pack_states_matches_cpu_and_scatter_layouts(layout: TrellisLayout) -> None:
-    enc = _encoder_mod()
-    pack_states = enc.pack_states
-    pack_states_into = enc.pack_states_into
-
     gen = torch.Generator().manual_seed(91)
     n_rows, blocks_per_row = 7, 3
     n_blocks = n_rows * blocks_per_row
