@@ -21,6 +21,7 @@ from piper_kernels.attention._trellis_kv.contracts import (
     TRELLIS_KV_STATE_BITS,
     AttentionInputs,
 )
+from piper_kernels.weights._convrot import kernels as _convrot_kernels
 
 from . import _compile_specs as _cs
 
@@ -406,7 +407,7 @@ def test_trellis_kv_amd_aux_kernels_zero_spills(kind: str, spec: tuple[Any, ...]
     if kind == "quant_groups":
         head_dim, heads_pad = spec
         src = ASTSource(
-            _trellis_triton.trellis_kv_quantize_convrot_groups_kernel,
+            _convrot_kernels.convrot_quantize_head_groups_kernel,
             _cs.QUANT_GROUPS_SIG,
             constexprs={
                 "num_heads_pad": heads_pad,
@@ -422,7 +423,7 @@ def test_trellis_kv_amd_aux_kernels_zero_spills(kind: str, spec: tuple[Any, ...]
         return
     groups_pad, nw, static_scale = spec
     src = ASTSource(
-        _trellis_triton.trellis_kv_quantize_convrot_stride64_kernel,
+        _convrot_kernels.convrot_quantize_head_stride64_kernel,
         _cs.QUANT_STRIDE64_SIG,
         constexprs={
             "num_groups_pad": groups_pad,
@@ -667,8 +668,8 @@ def test_trellis_kv_amd_stage_config_and_sparse_union_plans() -> None:
         8,
     )
     assert (m1.use_fused_small_tail, m1.use_last_cta_quant, m1.run_pre_reduce) == (True, True, None)
-    assert (m1.prep_kwargs, m1.quant_groups_kwargs) == ({}, {})
-    assert m1.tail_kwargs == m1.reduce_kwargs == m1.quant_stride64_kwargs == _LDS_FENCE
+    assert (m1.prep_kwargs, m1.pdl_epilogue_max_tokens) == ({}, 0)
+    assert m1.tail_kwargs == m1.reduce_kwargs == _LDS_FENCE
 
     # seq_q<=8 fuses tails up to cap=192; cap>192 & total_tokens>16 switch to separate tail/quant.
     verify_fused = _plan(batch=1, seq_q=4, max_pages=16, tail_cap=192, **convrot_base)

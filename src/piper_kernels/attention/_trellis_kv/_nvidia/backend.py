@@ -110,8 +110,6 @@ def _build_pdl_kwargs(
     Mapping[str, object],
     Mapping[str, object],
     Mapping[str, object],
-    Mapping[str, object],
-    Mapping[str, object],
 ]:
     """Build Programmatic Dependent Launch edge kwargs (empty mappings when disabled)."""
     decode_pdl_to_reduce = use_decode_pdl and (not launch_separate_tail) and (not needs_stage1)
@@ -147,30 +145,11 @@ def _build_pdl_kwargs(
         reduce_kw["pdl_launch_dependents"] = True
         reduce_kw["pdl_max_grid_x"] = max_epilogue_tokens * q_heads
 
-    if pdl_epilogue:
-        quant_stride64_kw: Mapping[str, object] = {
-            "pdl_wait": True,
-            "pdl_launch_dependents": True,
-            "pdl_max_grid_x": max_epilogue_tokens,
-            "launch_pdl": True,
-        }
-        quant_groups_kw: Mapping[str, object] = {
-            "pdl_wait": True,
-            "pdl_launch_dependents": True,
-            "pdl_max_grid_x": max_epilogue_tokens * q_heads,
-            "launch_pdl": True,
-        }
-    else:
-        quant_stride64_kw = EMPTY_KWARGS
-        quant_groups_kw = EMPTY_KWARGS
-
     return (
         prep_kw,
         frozen_kw,
         tail_kw,
         reduce_kw if reduce_kw else EMPTY_KWARGS,
-        quant_stride64_kw,
-        quant_groups_kw,
     )
 
 
@@ -371,7 +350,7 @@ class NvidiaBackend:
             reduce_split_k=reduce_split_k,
         )
 
-        prep_kw, frozen_pdl_kw, tail_kw, reduce_kw, q64_kw, qgrp_kw = _build_pdl_kwargs(
+        prep_kw, frozen_pdl_kw, tail_kw, reduce_kw = _build_pdl_kwargs(
             use_decode_pdl=use_decode_pdl,
             launch_separate_tail=inp.has_tail and (not prep.use_fused_small_tail),
             needs_stage1=needs_stage1,
@@ -421,11 +400,10 @@ class NvidiaBackend:
             hash_union=hash_union,
             reduce_block_s=reduce_cfg.block_s,
             reduce_num_warps=reduce_cfg.warps,
+            pdl_epilogue_max_tokens=arch.pdl_max_epilogue_tokens if arch.pdl_epilogue else 0,
             prep_kwargs=prep_kw,
             tail_kwargs=tail_kw,
             reduce_kwargs=reduce_kw,
-            quant_stride64_kwargs=q64_kw,
-            quant_groups_kwargs=qgrp_kw,
             run_pre_reduce=run_pre_reduce,
         )
 

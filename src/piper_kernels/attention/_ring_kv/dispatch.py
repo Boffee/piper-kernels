@@ -19,7 +19,11 @@ from piper_kernels._triton.compiler import (
     opt_ptr,
 )
 from piper_kernels._triton.runtime import cdiv, device_context
-from piper_kernels._triton.targets import device_sm_count
+from piper_kernels._triton.targets import AcceleratorTarget, device_sm_count
+from piper_kernels.weights._convrot.int8.dispatch import (
+    ConvRotHeadEpilogue,
+    plan_convrot_head_epilogue,
+)
 
 from .kernels import ring_kv_attention_kernel, ring_kv_split_reduce_kernel
 
@@ -61,6 +65,7 @@ def _reduce_launch_config(
     *,
     split_k: int | None = None,
     block_s: int | None = None,
+    use_last_cta: bool = False,
 ) -> tuple[int, int]:
     """Resolve ``(block_s, num_warps)`` for ``ring_kv_split_reduce_kernel``."""
     if block_s is not None:
@@ -74,23 +79,29 @@ def _reduce_launch_config(
             if split_k is None
             else min(max_block_s, max(4, triton.next_power_of_2(split_k)))
         )
-    return resolved, (4 if (head_dim == 256 or resolved >= 8) else 2)
+    return resolved, (4 if (head_dim == 256 or resolved >= 8 or use_last_cta) else 2)
 
 
 def alloc_outputs(
     query: torch.Tensor,
     *,
     return_lse: bool,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Allocate contiguous ``(output, lse)`` buffers matching ``query``."""
+    is_convrot: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Allocate contiguous ``(output, lse, qscale)`` buffers matching ``query``."""
     batch, seq_q, q_heads, head_dim = query.shape
-    out = query.new_empty((batch, seq_q, q_heads, head_dim))
+    if is_convrot:
+        out = query.new_empty((batch, seq_q, q_heads * head_dim), dtype=torch.int8)
+        qscale = query.new_empty((batch, seq_q), dtype=torch.float32)
+    else:
+        out = query.new_empty((batch, seq_q, q_heads, head_dim))
+        qscale = query.new_empty((0,), dtype=torch.float32)
     lse = (
         query.new_empty((batch, seq_q, q_heads), dtype=torch.float32)
         if return_lse
         else query.new_empty((0,), dtype=torch.float32)
     )
-    return out, lse
+    return out, lse, qscale
 
 
 def select_tile_config(
@@ -185,12 +196,15 @@ def launch_ring_kv_attention(  # noqa: PLR0913 - flat validated dispatch argumen
     eff_left: int | None,
     eff_right: int | None,
     return_lse: bool,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Launch ``ring_kv_attention`` (direct when 1-split with no sinks/gate, else reduce)."""
-    out, lse = alloc_outputs(query, return_lse=return_lse)
+    convrot_group_size: int = 0,
+    convrot_input_scale: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Launch ``ring_kv_attention`` (direct when 1-split with no sinks/gate/prep, else reduce)."""
+    is_convrot = convrot_group_size > 0
+    out, lse, qscale = alloc_outputs(query, return_lse=return_lse, is_convrot=is_convrot)
     batch, seq_q, q_heads, head_dim = query.shape
     if batch == 0:
-        return out, lse
+        return out, lse, qscale
 
     cache_cap = k_cache.shape[1]
     kv_heads = k_cache.shape[2]
@@ -213,9 +227,9 @@ def launch_ring_kv_attention(  # noqa: PLR0913 - flat validated dispatch argumen
 
     has_sinks = sinks is not None
     has_gate = attn_gate is not None
-    # Sinks and attn_gate always run in ring_kv_split_reduce_kernel so ring_kv_attention_kernel
-    # stays lean and 0-spill across all head dims, dtypes, and targets.
-    emit_partials = (sched.split_k > 1) or has_sinks or has_gate
+    # Sinks, attn_gate, and ConvRot prep run in ring_kv_split_reduce_kernel so
+    # ring_kv_attention_kernel stays lean and 0-spill across all head dims, dtypes, and targets.
+    emit_partials = (sched.split_k > 1) or has_sinks or has_gate or is_convrot
     gate_is_scalar = bool(attn_gate is not None and attn_gate.shape[-1] == 1)
 
     if emit_partials:
@@ -278,6 +292,22 @@ def launch_ring_kv_attention(  # noqa: PLR0913 - flat validated dispatch argumen
             num_stages=sched.num_stages,
         )
         if emit_partials:
+            epilogue = (
+                ConvRotHeadEpilogue.prepare(
+                    query,
+                    final_out=out,
+                    final_qscale=qscale,
+                    group_size=convrot_group_size,
+                    input_scale=convrot_input_scale,
+                )
+                if is_convrot
+                else None
+            )
+            reduce_num_warps = (
+                max(4, sched.reduce_num_warps)
+                if (epilogue is not None and epilogue.plan.use_last_cta)
+                else sched.reduce_num_warps
+            )
             sinks_sh = int(sinks.stride(0)) if (sinks is not None and q_heads > 1) else 0
             gate_sd = (
                 int(attn_gate.stride(3)) if (attn_gate is not None and not gate_is_scalar) else 0
@@ -287,7 +317,7 @@ def launch_ring_kv_attention(  # noqa: PLR0913 - flat validated dispatch argumen
                 stage_lse,
                 sinks,
                 attn_gate,
-                out,
+                epilogue.reduce_dst if epilogue is not None else out,
                 lse if return_lse else None,
                 sinks_sh,
                 *_strides3(attn_gate),
@@ -297,7 +327,7 @@ def launch_ring_kv_attention(  # noqa: PLR0913 - flat validated dispatch argumen
                 kv_heads,
                 sched.m_pad,
                 sched.split_k,
-                gqa=gqa,
+                gqa=gqa if sched.pack_gqa else 1,
                 pack_gqa=sched.pack_gqa,
                 store_lse=return_lse,
                 has_sinks=has_sinks,
@@ -305,10 +335,13 @@ def launch_ring_kv_attention(  # noqa: PLR0913 - flat validated dispatch argumen
                 gate_is_scalar=gate_is_scalar,
                 block_s=sched.reduce_block_s,
                 head_dim=head_dim,
-                num_warps=sched.reduce_num_warps,
+                num_warps=reduce_num_warps,
+                **(epilogue.kernel_kwargs if epilogue is not None else {}),
             )
+            if epilogue is not None:
+                epilogue.finalize()
 
-    return out, lse
+    return out, lse, qscale
 
 
 def compile_ring_kv_attention_kernel(  # noqa: PLR0913 - offline compile probe parameters
@@ -319,6 +352,8 @@ def compile_ring_kv_attention_kernel(  # noqa: PLR0913 - offline compile probe p
     gqa: int = 1,
     pack_gqa: bool = False,
     float_dtype: torch.dtype = torch.bfloat16,
+    cache_len_dtype: torch.dtype = torch.int32,
+    window_i64: bool = False,
     has_extra: bool = True,
     has_left: bool = True,
     has_right: bool = False,
@@ -329,6 +364,7 @@ def compile_ring_kv_attention_kernel(  # noqa: PLR0913 - offline compile probe p
 ) -> triton.compiler.CompiledKernel:
     """Compile ``ring_kv_attention_kernel`` offline for ``target``."""
     fp_ptr = TRITON_FLOAT_POINTER_TYPES[float_dtype]
+    cl_ptr = "*i64" if cache_len_dtype is torch.int64 else "*i32"
     block_m, block_n, num_warps, num_stages = select_tile_config(
         head_dim, m_real, prefer_wide_m=prefer_wide_m
     )
@@ -336,13 +372,16 @@ def compile_ring_kv_attention_kernel(  # noqa: PLR0913 - offline compile probe p
         "q_ptr": fp_ptr,
         "kc_ptr": fp_ptr,
         "vc_ptr": fp_ptr,
-        "cache_len_ptr": "*i32",
+        "cache_len_ptr": cl_ptr,
         "ke_ptr": opt_ptr(has_extra, fp_ptr),
         "ve_ptr": opt_ptr(has_extra, fp_ptr),
         "out_ptr": "*fp32" if emit_partials else fp_ptr,
         "lse_ptr": opt_ptr(emit_partials or store_lse, "*fp32"),
         "sm_scale": "fp32",
     }
+    if window_i64:
+        overrides["win_left"] = "i64"
+        overrides["win_right"] = "i64"
     constexprs: dict[str, object] = {
         "gqa": gqa,
         "pack_gqa": pack_gqa,
@@ -373,25 +412,48 @@ def compile_ring_kv_split_reduce_kernel(  # noqa: PLR0913 - offline compile prob
     block_s: int | None = None,
     store_lse: bool = True,
     has_sinks: bool = True,
+    sinks_dtype: torch.dtype = torch.float32,
     has_gate: bool = True,
     gate_is_scalar: bool = False,
     gate_dtype: torch.dtype | None = None,
+    convrot_group_size: int = 0,
+    has_static_scale: bool = False,
+    use_last_cta_quant: bool = False,
+    num_heads_pad: int = 1,
     compile_fn: TritonCompileFn = default_triton_compile,
 ) -> triton.compiler.CompiledKernel:
     """Compile ``ring_kv_split_reduce_kernel`` offline for ``target``."""
     fp_ptr = TRITON_FLOAT_POINTER_TYPES[float_dtype]
+    sinks_ptr = TRITON_FLOAT_POINTER_TYPES[sinks_dtype]
     gate_ptr = TRITON_FLOAT_POINTER_TYPES[float_dtype if gate_dtype is None else gate_dtype]
-    resolved_block_s, num_warps = _reduce_launch_config(head_dim, block_s=block_s)
+    epilogue = plan_convrot_head_epilogue(
+        batch=1,
+        seq_q=1,
+        q_heads=max(1, num_heads_pad),
+        head_dim=head_dim,
+        group_size=convrot_group_size,
+        has_input_scale=has_static_scale,
+        target=AcceleratorTarget.from_compiler_target(target),
+        use_last_cta=use_last_cta_quant,
+    )
+    resolved_block_s, num_warps = _reduce_launch_config(
+        head_dim, block_s=block_s, use_last_cta=epilogue.use_last_cta
+    )
     overrides: dict[str, str | None] = {
         "split_out_ptr": "*fp32",
         "split_lse_ptr": "*fp32",
-        "sinks_ptr": opt_ptr(has_sinks, "*fp32"),
+        "sinks_ptr": opt_ptr(has_sinks, sinks_ptr),
         "gate_ptr": opt_ptr(has_gate, gate_ptr),
-        "out_ptr": fp_ptr,
+        "out_ptr": "*i8" if epilogue.use_fused else fp_ptr,
         "lse_ptr": opt_ptr(store_lse, "*fp32"),
+        "rot_buf_ptr": opt_ptr(epilogue.use_fused, "*fp32"),
+        "grp_amax_ptr": opt_ptr(epilogue.use_fused, "*fp32"),
+        "done_cnt_ptr": opt_ptr(epilogue.use_last_cta, "*i32"),
+        "static_scale_ptr": opt_ptr(epilogue.use_fused, "*fp32"),
+        "scale_ptr": opt_ptr(epilogue.use_fused, "*fp32"),
     }
     constexprs: dict[str, object] = {
-        "gqa": gqa,
+        "gqa": gqa if pack_gqa else 1,
         "pack_gqa": pack_gqa,
         "store_lse": store_lse,
         "has_sinks": has_sinks,
@@ -399,6 +461,15 @@ def compile_ring_kv_split_reduce_kernel(  # noqa: PLR0913 - offline compile prob
         "gate_is_scalar": gate_is_scalar,
         "block_s": resolved_block_s,
         "head_dim": head_dim,
+        "convrot_h4_groups": epilogue.h4_groups,
+        "needs_stride64": epilogue.needs_stride64,
+        "has_static_scale": epilogue.has_static_scale,
+        "use_last_cta_quant": epilogue.use_last_cta,
+        "num_heads_pad": epilogue.num_heads_pad,
+        "accelerator_backend": epilogue.accel_backend,
+        "recip_scale": epilogue.recip_scale,
+        "pdl_launch_dependents": False,
+        **epilogue.reduce_pdl_kwargs,
     }
     src = build_kernel_source(
         ring_kv_split_reduce_kernel, constexprs=constexprs, overrides=overrides

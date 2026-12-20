@@ -20,6 +20,7 @@ from piper_kernels.attention._trellis_kv.contracts import (
     TRELLIS_KV_CIRCULAR_OVERLAP_SPANS,
     AttentionInputs,
 )
+from piper_kernels.weights._convrot import kernels as _convrot_kernels
 
 from . import _compile_specs as _cs
 
@@ -819,12 +820,12 @@ def test_trellis_kv_nvidia_aux_kernels_zero_spills(arch: int, spec: tuple[Any, .
         pdl_base = {"recip_scale": False, "pdl_wait": pdl, "pdl_launch_dependents": pdl}
         if kind == "q_groups":
             _, hd, hp, nw = spec
-            k, sig = _trellis_triton.trellis_kv_quantize_convrot_groups_kernel, _cs.QUANT_GROUPS_SIG
+            k, sig = _convrot_kernels.convrot_quantize_head_groups_kernel, _cs.QUANT_GROUPS_SIG
             consts = {**pdl_base, "num_heads_pad": hp, "head_dim": hd, "pdl_max_grid_x": 128}
         else:
             _, gp, static_s, nw = spec
             k, sig = (
-                _trellis_triton.trellis_kv_quantize_convrot_stride64_kernel,
+                _convrot_kernels.convrot_quantize_head_stride64_kernel,
                 _cs.QUANT_STRIDE64_SIG,
             )
             consts = {
@@ -1099,9 +1100,7 @@ def test_trellis_kv_nvidia_stage_config_pdl_and_stage1() -> None:
     assert all(
         p.frozen_pass.kwargs[k] is True for k in ("pdl_wait", "pdl_launch_dependents", "launch_pdl")
     )
-    assert p.quant_stride64_kwargs["pdl_wait"] is True
-    assert p.quant_stride64_kwargs["launch_pdl"] is True
-    assert p.quant_groups_kwargs["pdl_max_grid_x"] == 128
+    assert p.pdl_epilogue_max_tokens == 8
 
     s1 = _plan_nv(120, 170, max_pages=256, tail_cap=32, has_tail=True)
     assert (s1.eff_split_k, s1.use_fused_small_tail, s1.reduce_block_s, s1.reduce_num_warps) == (
@@ -1118,11 +1117,11 @@ def test_trellis_kv_nvidia_stage_config_pdl_and_stage1() -> None:
     assert sm8.run_pre_reduce is not None
     assert sm8.frozen_pass is not None
     assert "pdl_wait" not in sm8.frozen_pass.kwargs
-    assert (sm8.prep_kwargs, sm8.tail_kwargs, sm8.reduce_kwargs, sm8.quant_groups_kwargs) == (
+    assert (sm8.prep_kwargs, sm8.tail_kwargs, sm8.reduce_kwargs, sm8.pdl_epilogue_max_tokens) == (
         {},
         {},
         {},
-        {},
+        0,
     )
 
     to = _plan_nv(120, 170, tail_cap=16, has_frozen=False, has_tail=True, **cr)
@@ -1134,7 +1133,7 @@ def test_trellis_kv_nvidia_stage_config_pdl_and_stage1() -> None:
     )
     assert "pdl_wait" not in to.reduce_kwargs
     assert to.reduce_kwargs["pdl_launch_dependents"] is True
-    assert to.quant_groups_kwargs["launch_pdl"] is True
+    assert to.pdl_epilogue_max_tokens == 8
 
 
 def test_trellis_kv_nvidia_sparse_union_and_encoder_plan() -> None:

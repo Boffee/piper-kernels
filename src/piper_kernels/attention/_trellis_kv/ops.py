@@ -15,8 +15,8 @@ from piper_kernels._validation import (
     validate_positive_finite_float,
 )
 from piper_kernels.weights._convrot._prepare import (
-    validate_prepare_for_weight,
-    wrap_prepared_activation,
+    validate_head_prepare_for,
+    wrap_head_prepared_output,
 )
 
 from ._overlap import _SymInt
@@ -685,23 +685,9 @@ def trellis_attention(  # noqa: PLR0913
         raise ValueError(
             f"query head_dim ({query.shape[-1]}) must match pool head_dim ({pool.head_dim})"
         )
-    convrot_group_size = 0
-    convrot_input_scale: torch.Tensor | None = None
-    if prepare_for is not None:
-        if query.ndim != 4:
-            raise ValueError(
-                "query must have 4 dims [batch, seq_q, q_heads, head_dim], "
-                f"got {tuple(query.shape)}"
-            )
-        convrot_group_size, convrot_input_scale = validate_prepare_for_weight(
-            prepare_for,
-            operator="trellis_attention",
-            device=query.device,
-            dtype=query.dtype,
-            in_features=query.shape[2] * query.shape[3],
-            expected_in_features_label="q_heads * head_dim",
-            dtype_label="query",
-        )
+    convrot_group_size, convrot_input_scale = validate_head_prepare_for(
+        prepare_for, query=query, operator="trellis_attention"
+    )
     resolved_scale: float | None = (
         None
         if scale is None
@@ -776,23 +762,17 @@ def trellis_attention(  # noqa: PLR0913
             convrot_group_size,
             convrot_input_scale,
         )
-    result: torch.Tensor | PreparedActivation
-    if prepare_for is not None:
-        leading_shape = (query.shape[0], query.shape[1])
-        in_features = query.shape[2] * query.shape[3]
-        result = wrap_prepared_activation(
-            output
-            if convrot_group_size > 0
-            else output.reshape(query.shape[0], query.shape[1], in_features),
-            logical_dtype=query.dtype,
-            leading_shape=leading_shape,
-            in_features=in_features,
+    result: torch.Tensor | PreparedActivation = (
+        wrap_head_prepared_output(
+            output,
+            query=query,
             group_size=convrot_group_size,
-            scale=qscale,
-            input_scale_source=convrot_input_scale,
+            qscale=qscale,
+            input_scale=convrot_input_scale,
         )
-    else:
-        result = output
+        if prepare_for is not None
+        else output
+    )
     if return_lse:
         return result, lse
     return result

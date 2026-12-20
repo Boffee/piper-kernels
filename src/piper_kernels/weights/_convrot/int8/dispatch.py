@@ -5,7 +5,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from types import MappingProxyType
+from typing import Literal
 
 import torch
 import triton
@@ -21,12 +24,16 @@ from piper_kernels._input_activations import (
 from piper_kernels._rms_norm.validation import Norm, unpack_input_norm_launch_args
 from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
 from piper_kernels._triton.grid import supports_warp32_rotation, warp32_launch_config
+from piper_kernels._triton.runtime import acquire_last_cta_counters, device_context
 from piper_kernels._triton.runtime import cdiv as _cdiv
-from piper_kernels._triton.runtime import device_context
 from piper_kernels._triton.runtime import launch_serialized_kernel as _launch_kernel
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.weights._convrot.dispatch import rotate_input
 from piper_kernels.weights._convrot.int8._packing import fused_preparation_chunks
+from piper_kernels.weights._convrot.kernels import (
+    convrot_quantize_head_groups_kernel,
+    convrot_quantize_head_stride64_kernel,
+)
 
 from ._nvidia.backend import use_pdl as _nvidia_use_pdl
 from .kernels import (
@@ -1015,12 +1022,291 @@ def add_(
     )
 
 
+_DEFAULT_LAST_CTA_MAX_TOKENS = 16
+_DEFAULT_PDL_MAX_TOKENS = 16
+_STRIDE64_MAX_IN_FEATURES = 4096
+_EMPTY_EPILOGUE_KWARGS: Mapping[str, object] = MappingProxyType({})
+
+
+@dataclass(frozen=True, slots=True)
+class ConvRotHeadEpiloguePlan:
+    """Resolved schedule flags and PDL/fence kwargs for a head-per-CTA ConvRot INT8 epilogue."""
+
+    is_convrot: bool
+    use_fused: bool
+    needs_stride64: bool
+    needs_rot_buf: bool
+    use_last_cta: bool
+    group_size: int
+    h4_groups: int
+    num_heads_pad: int
+    has_static_scale: bool
+    accel_backend: Literal["cuda", "hip"]
+    recip_scale: bool
+    reduce_pdl_kwargs: Mapping[str, object] = _EMPTY_EPILOGUE_KWARGS
+    quant_stride64_kwargs: Mapping[str, object] = _EMPTY_EPILOGUE_KWARGS
+    quant_groups_kwargs: Mapping[str, object] = _EMPTY_EPILOGUE_KWARGS
+
+
+def convrot_head_epilogue_flags(
+    *,
+    q_heads: int,
+    head_dim: int,
+    group_size: int,
+    has_input_scale: bool,
+) -> tuple[bool, bool]:
+    """Return ``(use_fused, needs_rot_buf)`` for a head-per-CTA ConvRot epilogue."""
+    in_features = q_heads * head_dim
+    use_fused = group_size > 0 and (
+        (group_size <= head_dim)
+        or (group_size == 256 and head_dim == 128 and in_features <= _STRIDE64_MAX_IN_FEATURES)
+    )
+    needs_stride64 = use_fused and (group_size == 256) and (head_dim == 128)
+    needs_rot_buf = use_fused and ((not has_input_scale) or needs_stride64)
+    return use_fused, needs_rot_buf
+
+
+def plan_convrot_head_epilogue(
+    *,
+    batch: int,
+    seq_q: int,
+    q_heads: int,
+    head_dim: int,
+    group_size: int,
+    has_input_scale: bool,
+    target: AcceleratorTarget,
+    use_last_cta: bool | None = None,
+    pdl_max_tokens: int | None = None,
+    pdl_in_kernel_gate: bool = False,
+) -> ConvRotHeadEpiloguePlan:
+    """Resolve fused head-epilogue mode, cross-head stride-64 flag, last-CTA, and PDL kwargs."""
+    is_hip = target.is_amd_hip
+    is_convrot = group_size > 0
+    use_fused, needs_rot_buf = convrot_head_epilogue_flags(
+        q_heads=q_heads,
+        head_dim=head_dim,
+        group_size=group_size,
+        has_input_scale=has_input_scale,
+    )
+    needs_stride64 = use_fused and (group_size == 256) and (head_dim == 128)
+    total_tokens = batch * seq_q
+    # AMD RDNA4 benefits from single-launch last-CTA fusion; NVIDIA prefers parallel quant + PDL.
+    resolved_last_cta = (
+        (is_hip and needs_rot_buf and (total_tokens <= _DEFAULT_LAST_CTA_MAX_TOKENS))
+        if use_last_cta is None
+        else (needs_rot_buf and use_last_cta)
+    )
+    pdl_cap = _DEFAULT_PDL_MAX_TOKENS if pdl_max_tokens is None else pdl_max_tokens
+    pdl_enabled = (
+        use_fused
+        and (not resolved_last_cta)
+        and _use_pdl(target)
+        and (pdl_cap > 0)
+        and (pdl_in_kernel_gate or total_tokens <= pdl_cap)
+    )
+    if pdl_enabled:
+        reduce_pdl_kwargs: Mapping[str, object] = (
+            {"pdl_launch_dependents": True, "pdl_max_grid_x": pdl_cap * q_heads}
+            if pdl_in_kernel_gate
+            else {"pdl_launch_dependents": True}
+        )
+        quant_stride64_kwargs: Mapping[str, object] = {
+            "pdl_wait": True,
+            "pdl_launch_dependents": True,
+            "launch_pdl": True,
+            **({"pdl_max_grid_x": pdl_cap} if pdl_in_kernel_gate else {}),
+        }
+        quant_groups_kwargs: Mapping[str, object] = {
+            "pdl_wait": True,
+            "pdl_launch_dependents": True,
+            "launch_pdl": True,
+            **({"pdl_max_grid_x": pdl_cap * q_heads} if pdl_in_kernel_gate else {}),
+        }
+    elif is_hip:
+        reduce_pdl_kwargs = _EMPTY_EPILOGUE_KWARGS
+        quant_stride64_kwargs = lds_only_fence_options(True)
+        quant_groups_kwargs = _EMPTY_EPILOGUE_KWARGS
+    else:
+        reduce_pdl_kwargs = _EMPTY_EPILOGUE_KWARGS
+        quant_stride64_kwargs = _EMPTY_EPILOGUE_KWARGS
+        quant_groups_kwargs = _EMPTY_EPILOGUE_KWARGS
+
+    return ConvRotHeadEpiloguePlan(
+        is_convrot=is_convrot,
+        use_fused=use_fused,
+        needs_stride64=needs_stride64,
+        needs_rot_buf=needs_rot_buf,
+        use_last_cta=resolved_last_cta,
+        group_size=group_size,
+        h4_groups=min(group_size, head_dim) if use_fused else 0,
+        num_heads_pad=triton.next_power_of_2(q_heads) if resolved_last_cta else 1,
+        has_static_scale=use_fused and has_input_scale,
+        accel_backend="hip" if is_hip else "cuda",
+        recip_scale=is_hip,
+        reduce_pdl_kwargs=reduce_pdl_kwargs,
+        quant_stride64_kwargs=quant_stride64_kwargs,
+        quant_groups_kwargs=quant_groups_kwargs,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class ConvRotHeadEpilogue:
+    """Bound head-per-CTA ConvRot epilogue owning plan, scratch, kernel kwargs, and finalizer."""
+
+    plan: ConvRotHeadEpiloguePlan
+    reduce_dst: torch.Tensor
+    kernel_kwargs: Mapping[str, object]
+    _rot_buf: torch.Tensor
+    _grp_amax: torch.Tensor
+    _static_scale_arg: torch.Tensor
+    _final_out: torch.Tensor
+    _final_qscale: torch.Tensor
+    _input_scale: torch.Tensor | None
+    _total_tokens: int
+    _q_heads: int
+    _head_dim: int
+
+    @classmethod
+    def prepare(
+        cls,
+        query: torch.Tensor,
+        *,
+        final_out: torch.Tensor,
+        final_qscale: torch.Tensor,
+        group_size: int,
+        input_scale: torch.Tensor | None = None,
+        target: AcceleratorTarget | None = None,
+        use_last_cta: bool | None = None,
+        pdl_max_tokens: int | None = None,
+        pdl_in_kernel_gate: bool = False,
+    ) -> ConvRotHeadEpilogue:
+        """Plan and allocate scratch buffers/counters for one head-epilogue launch."""
+        batch, seq_q, q_heads, head_dim = query.shape
+        total_tokens = batch * seq_q
+        dev = query.device
+        resolved_target = AcceleratorTarget.from_device(dev) if target is None else target
+        plan = plan_convrot_head_epilogue(
+            batch=batch,
+            seq_q=seq_q,
+            q_heads=q_heads,
+            head_dim=head_dim,
+            group_size=group_size,
+            has_input_scale=input_scale is not None,
+            target=resolved_target,
+            use_last_cta=use_last_cta,
+            pdl_max_tokens=pdl_max_tokens,
+            pdl_in_kernel_gate=pdl_in_kernel_gate,
+        )
+        reduce_dst = (
+            torch.empty((batch, seq_q, q_heads, head_dim), dtype=query.dtype, device=dev)
+            if (plan.is_convrot and not plan.use_fused)
+            else final_out
+        )
+        rot_buf = (
+            torch.empty((total_tokens * q_heads, head_dim), dtype=torch.float32, device=dev)
+            if plan.needs_rot_buf
+            else final_qscale
+        )
+        grp_amax = (
+            torch.empty((total_tokens, q_heads), dtype=torch.float32, device=dev)
+            if (plan.needs_rot_buf and not plan.needs_stride64)
+            else final_qscale
+        )
+        static_scale_arg = input_scale if input_scale is not None else final_qscale
+        if plan.use_fused:
+            if plan.use_last_cta:
+                with device_context(dev):
+                    done_cnt: torch.Tensor | None = acquire_last_cta_counters(dev, total_tokens)
+            else:
+                done_cnt = None
+            kernel_kwargs: Mapping[str, object] = {
+                "rot_buf_ptr": rot_buf,
+                "grp_amax_ptr": grp_amax,
+                "done_cnt_ptr": done_cnt,
+                "static_scale_ptr": static_scale_arg,
+                "scale_ptr": final_qscale,
+                "convrot_h4_groups": plan.h4_groups,
+                "needs_stride64": plan.needs_stride64,
+                "has_static_scale": plan.has_static_scale,
+                "use_last_cta_quant": plan.use_last_cta,
+                "num_heads_pad": plan.num_heads_pad,
+                "accelerator_backend": plan.accel_backend,
+                "recip_scale": plan.recip_scale,
+                **plan.reduce_pdl_kwargs,
+            }
+        else:
+            kernel_kwargs = _EMPTY_EPILOGUE_KWARGS
+        return cls(
+            plan=plan,
+            reduce_dst=reduce_dst,
+            kernel_kwargs=kernel_kwargs,
+            _rot_buf=rot_buf,
+            _grp_amax=grp_amax,
+            _static_scale_arg=static_scale_arg,
+            _final_out=final_out,
+            _final_qscale=final_qscale,
+            _input_scale=input_scale,
+            _total_tokens=total_tokens,
+            _q_heads=q_heads,
+            _head_dim=head_dim,
+        )
+
+    def finalize(self) -> None:
+        """Finish ConvRot INT8 quantization when not already completed inside the head kernel."""
+        if self._total_tokens == 0:
+            return
+        plan = self.plan
+        if plan.needs_rot_buf and not plan.use_last_cta:
+            with device_context(self._rot_buf.device):
+                if plan.needs_stride64:
+                    num_groups = self._q_heads // 2
+                    num_groups_pad = triton.next_power_of_2(num_groups)
+                    convrot_quantize_head_stride64_kernel[(self._total_tokens,)](
+                        self._rot_buf,
+                        self._static_scale_arg,
+                        self._final_out,
+                        self._final_qscale,
+                        num_groups,
+                        num_groups_pad=num_groups_pad,
+                        has_static_scale=plan.has_static_scale,
+                        recip_scale=plan.recip_scale,
+                        num_warps=min(8, max(2, num_groups_pad // 2)),
+                        **plan.quant_stride64_kwargs,
+                    )
+                    return
+                convrot_quantize_head_groups_kernel[(self._total_tokens * self._q_heads,)](
+                    self._rot_buf,
+                    self._grp_amax,
+                    self._final_out,
+                    self._final_qscale,
+                    self._q_heads,
+                    num_heads_pad=triton.next_power_of_2(self._q_heads),
+                    head_dim=self._head_dim,
+                    recip_scale=plan.recip_scale,
+                    num_warps=1,
+                    **plan.quant_groups_kwargs,
+                )
+        elif plan.is_convrot and not plan.use_fused:
+            in_features = self._q_heads * self._head_dim
+            rotate_quantize_input(
+                self.reduce_dst.reshape(self._total_tokens, in_features),
+                self._final_out.reshape(self._total_tokens, in_features),
+                self._final_qscale.reshape(self._total_tokens),
+                plan.group_size,
+                input_scale=self._input_scale,
+            )
+
+
 __all__ = [
+    "ConvRotHeadEpilogue",
+    "ConvRotHeadEpiloguePlan",
     "add_",
     "addmm_",
     "all_reduce_rms_norm_rotate_quantize_input",
     "can_fuse_grouped_in_row",
+    "convrot_head_epilogue_flags",
     "fused_rotate_quantize_input",
+    "plan_convrot_head_epilogue",
     "quantize_input",
     "rms_norm_rotate_quantize_input",
     "rotate_quantize_input",

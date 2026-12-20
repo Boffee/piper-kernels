@@ -8,7 +8,8 @@ from __future__ import annotations
 import triton
 import triton.language as tl
 
-from piper_kernels._triton.primitives import splitk_tile_bounds
+from piper_kernels._triton.primitives import gdc_launch_dependents, splitk_tile_bounds
+from piper_kernels.weights._convrot.kernels import convrot_store_head_epilogue
 
 _LOG2E: tl.constexpr = tl.constexpr(1.4426950408889634)
 _LN2: tl.constexpr = tl.constexpr(0.6931471805599453)
@@ -353,8 +354,22 @@ def ring_kv_split_reduce_kernel(
     gate_is_scalar: tl.constexpr,
     block_s: tl.constexpr,
     head_dim: tl.constexpr,
+    rot_buf_ptr=None,
+    grp_amax_ptr=None,
+    done_cnt_ptr=None,
+    static_scale_ptr=None,
+    scale_ptr=None,
+    convrot_h4_groups: tl.constexpr = 0,
+    needs_stride64: tl.constexpr = False,
+    has_static_scale: tl.constexpr = False,
+    use_last_cta_quant: tl.constexpr = False,
+    num_heads_pad: tl.constexpr = 1,
+    accelerator_backend: tl.constexpr = "cuda",
+    recip_scale: tl.constexpr = False,
+    pdl_launch_dependents: tl.constexpr = False,
 ):
     """Merge Split-KV FP32 partials (or 1-split epilogue), fold sinks/gate, and emit outputs."""
+    gdc_launch_dependents(pdl_launch_dependents)
     pid = tl.program_id(0)
     hq = pid % num_q_heads
     bsq = pid // num_q_heads
@@ -444,9 +459,31 @@ def ring_kv_split_reduce_kernel(
             gate_val = tl.load(gate_base + d.to(tl.int64) * gate_sd).to(tl.float32)
         out_vec = out_vec * tl.sigmoid(gate_val)
 
-    tl.store(out_ptr + row_id * head_dim + d, out_vec.to(out_ptr.dtype.element_ty))
     if store_lse:
         tl.store(lse_ptr + row_id, lse_nat)
+    convrot_store_head_epilogue(
+        out_vec,
+        row_id,
+        bsq.to(tl.int64),
+        hq,
+        d,
+        out_ptr,
+        scale_ptr,
+        rot_buf_ptr,
+        grp_amax_ptr,
+        done_cnt_ptr,
+        static_scale_ptr,
+        num_q_heads,
+        head_dim,
+        num_heads_pad,
+        convrot_h4_groups,
+        needs_stride64,
+        has_static_scale,
+        use_last_cta_quant,
+        recip_scale,
+        accelerator_backend,
+        allow_hip_warp32_h4=False,
+    )
 
 
 __all__ = ["ring_kv_attention_kernel", "ring_kv_split_reduce_kernel"]

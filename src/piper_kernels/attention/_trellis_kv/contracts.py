@@ -151,13 +151,11 @@ class AttentionPlan:
     reduce_block_s: int
     reduce_num_warps: int
     use_last_cta_quant: bool
-    recip_scale: bool = False
+    pdl_epilogue_max_tokens: int = 0
     # Optional vendor-only compiler/PDL extras and optional 2-stage pre-reduce
     prep_kwargs: Mapping[str, object] = EMPTY_KWARGS
     tail_kwargs: Mapping[str, object] = EMPTY_KWARGS
     reduce_kwargs: Mapping[str, object] = EMPTY_KWARGS
-    quant_stride64_kwargs: Mapping[str, object] = EMPTY_KWARGS
-    quant_groups_kwargs: Mapping[str, object] = EMPTY_KWARGS
     run_pre_reduce: (
         Callable[[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor, int]] | None
     ) = None

@@ -15,7 +15,7 @@ oracles, not runtime fallbacks).
 | `projected_attention` | Full stateless attention block (Q/K/V/O projections, optional QK-Norm, RoPE, dense/sparse attention, learned `sinks`, output `attn_gate`, bounded query chunking, head slicing, residual update) | `[batch, sequence, features]` | FP16, BF16 (FP32/FP64 with `attention="sdpa"`) |
 | `piper_attention` | Every query attends all keys, or causal / sliding-window attention (with optional `sinks`) is needed | `[batch, sequence, heads, features]` | FP16, BF16 |
 | `trellis_attention` | Dense paged or block-sparse attention (`block_tokens` in `{1, 2, 4, 8, 16, 32}`) against a `TrellisKVPagePool` (`2..6 bpw`, `D=128/256`, optional live tail & learned `sinks`) | Query `[batch, seq_q, q_heads, features]`; paged pool (`4`/`16`/`32`/`64` tok/page) + optional `[batch, tail_cap, kv_heads, features]` | FP16, BF16 |
-| `ring_kv_attention` | Unquantized BF16/FP16 FlashAttention over a circular ring KV buffer (`slot = pos % cache_cap`) with optional ephemeral suffix KV (`k_extra`/`v_extra`), sliding windows, `sinks`, and `attn_gate` (DFlash2 drafting & target SWA layers) | Query `[batch, seq_q, q_heads, D]`; ring `[batch, cache_cap, kv_heads, D]` + optional suffix `[batch, seq_extra, kv_heads, D]` | FP16, BF16 |
+| `ring_kv_attention` | Unquantized BF16/FP16 FlashAttention over a circular ring KV buffer (`slot = pos % cache_cap`) with optional ephemeral suffix KV (`k_extra`/`v_extra`), sliding windows, `sinks`, `attn_gate`, and fused `prepare_for=` ConvRot INT8 epilogue (DFlash2 drafting & target SWA layers) | Query `[batch, seq_q, q_heads, D]`; ring `[batch, cache_cap, kv_heads, D]` + optional suffix `[batch, seq_extra, kv_heads, D]` | FP16, BF16 |
 | `prepare_attention_qkv` | Fused single-launch pre-attention QK-Norm (`Norm.rms`, weighted or weightless), optional full/partial split-half RoPE (or NoPE), and flat/paged KV-cache scatter (`2 <= D <= 1024`) | `[batch, seq_len, heads, head_dim]` (outer dims may be strided) | FP16, BF16, FP32 |
 | `sparse_piper_attention` | The model supplies a block layout and per-head sparse budgets via `SparsePiperConfig` (with optional `sinks`) | `[batch, sequence, heads, features]` | FP16, BF16, FP32 |
 
@@ -530,15 +530,18 @@ Key contracts:
   logical positions `[cache_len[b] .. cache_len[b] + seq_extra - 1]` and participate in the
   same fused FP32 online softmax without concatenating or mutating `k_cache`/`v_cache`.
 - **Bottom-right causal & sliding-window alignment:** Query `q` (`0 <= q < seq_q`) sits at
-  logical position `q_pos = cache_len[b] + seq_extra - seq_q + q` and attends visible keys
+  logical position `q_pos = max(0, cache_len[b]) + seq_extra - seq_q + q` and attends visible keys
   `k_pos` satisfying `(window_left is None or k_pos >= q_pos - window_left)` and
   `(eff_right is None or k_pos <= q_pos + eff_right)` where `eff_right = 0` when
   `is_causal=True` (default) and `eff_right = window_right` otherwise. Queries with zero
   visible keys return `0.0` output and `-inf` LSE (or `sinks[h]` when `sinks` is provided).
-- **Optional `sinks`, `attn_gate`, and `return_lse`:** Matches `trellis_attention`—strided
-  1-D `[q_heads]` natural-log `sinks`, strided 4-D `[batch, seq_q, q_heads, 1|head_dim]`
-  post-sink FP32 sigmoid `attn_gate`, and optional FP32 natural-log `lse`
-  (`[batch, seq_q, q_heads]`).
+- **Optional `sinks`, `attn_gate`, `return_lse`, and `prepare_for`:** Matches
+  `trellis_attention`—strided 1-D `[q_heads]` natural-log `sinks`, strided 4-D
+  `[batch, seq_q, q_heads, 1|head_dim]` post-sink FP32 sigmoid `attn_gate`, optional FP32
+  natural-log `lse` (`[batch, seq_q, q_heads]`), and optional `prepare_for=o_proj.weight`
+  (2-D `ConvRotInt8Tensor`, `ConvRotTrellisTensor`, or unquantized float
+  `[out_features, q_heads * head_dim]`) to fuse ConvRot INT8 rotation/quantization into
+  the reduction epilogue and return a `PreparedActivation` ready for `piper_kernels.ops.linear`.
 - **Execution & targets:** Inference-only (rejects autograd and negated/conjugated views),
   supports `meta` / CUDA `FakeTensorMode`, `torch.compile(fullgraph=True, dynamic=True)`,
   and CUDA/HIP Graph capture with zero host readbacks on NVIDIA

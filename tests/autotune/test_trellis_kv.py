@@ -282,8 +282,7 @@ def test_trellis_kv_nvidia_pdl_stages_distinguish_all_candidates(
         transform=lambda rows: tuple(
             (
                 bool(plan.reduce_kwargs.get("pdl_launch_dependents", False)),
-                bool(plan.quant_groups_kwargs.get("pdl_wait", False)),
-                bool(plan.quant_stride64_kwargs.get("pdl_wait", False)),
+                plan.pdl_epilogue_max_tokens > 0,
             )
             for _, plan in rows
         ),

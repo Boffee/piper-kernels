@@ -12,13 +12,12 @@ from functools import cache
 import torch
 import triton
 
-from piper_kernels._triton.runtime import (
-    acquire_last_cta_counters,
-    device_context,
-    supports_device,
-)
+from piper_kernels._triton.runtime import device_context, supports_device
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.weights._convrot.int8.dispatch import rotate_quantize_input
+from piper_kernels.weights._convrot.int8.dispatch import (
+    ConvRotHeadEpilogue,
+    convrot_head_epilogue_flags,
+)
 
 from ._amd.tuning import resolve_arch_tuning as _resolve_amd_tuning
 from ._nvidia.tuning import resolve_arch_tuning as _resolve_nvidia_tuning
@@ -40,8 +39,6 @@ from .contracts import (
 from .kernels import (
     trellis_kv_live_tail_attn_kernel,
     trellis_kv_prep_query_int8_kernel,
-    trellis_kv_quantize_convrot_groups_kernel,
-    trellis_kv_quantize_convrot_stride64_kernel,
     trellis_kv_rht_uncentered_pack_kernel,
     trellis_kv_sparse_block_union_kernel,
     trellis_kv_split_reduce_unrotate_kernel,
@@ -425,19 +422,6 @@ class _TailRuntime:
 
 
 @dataclass(frozen=True, slots=True)
-class _ConvRotEpilogue:
-    """Resolved ConvRot INT8 epilogue flags and operands for the reduce/quantize stage."""
-
-    is_convrot: bool
-    use_fused: bool
-    needs_stride64: bool
-    needs_rot_buf: bool
-    use_last_cta: bool
-    group_size: int
-    input_scale: torch.Tensor | None
-
-
-@dataclass(frozen=True, slots=True)
 class _DispatchContext:
     """Shared validated tensors, geometry, and 1-shot plan for one attention dispatch."""
 
@@ -466,7 +450,6 @@ class _DispatchContext:
     np_arg: torch.Tensor
     orig_route: _SparseRouteBuffers
     tail_mask: _SparseTailMask
-    done_cnt: torch.Tensor
     plan: AttentionPlan
 
 
@@ -920,7 +903,8 @@ def _run_reduce_and_epilogue_stage(
     tail: _TailRuntime,
     sinks: torch.Tensor | None,
     attn_gate: torch.Tensor | None,
-    epilogue: _ConvRotEpilogue,
+    convrot_group_size: int,
+    convrot_input_scale: torch.Tensor | None,
 ) -> None:
     """Run optional pre-reduce, Split-KV unrotate/reduce, and ConvRot INT8 quantization."""
     plan = ctx.plan
@@ -945,26 +929,25 @@ def _run_reduce_and_epilogue_stage(
         reduce_frozen_flat = True
 
     fused_tail_kwargs = _build_fused_tail_kwargs(ctx, tail) if plan.use_fused_small_tail else {}
-    reduce_dst = (
-        torch.empty(
-            (ctx.batch, ctx.seq_q, ctx.q_heads, ctx.head_dim),
-            dtype=ctx.query.dtype,
-            device=ctx.dev,
+    epilogue = (
+        ConvRotHeadEpilogue.prepare(
+            ctx.query,
+            final_out=final_out,
+            final_qscale=final_qscale,
+            group_size=convrot_group_size,
+            input_scale=convrot_input_scale,
+            use_last_cta=plan.use_last_cta_quant,
+            pdl_max_tokens=plan.pdl_epilogue_max_tokens,
+            pdl_in_kernel_gate=True,
         )
-        if (epilogue.is_convrot and not epilogue.use_fused)
-        else final_out
+        if convrot_group_size > 0
+        else None
     )
-    rot_buf = (
-        torch.empty((plan.total_rows, ctx.head_dim), dtype=torch.float32, device=ctx.dev)
-        if epilogue.needs_rot_buf
-        else final_qscale
+    epilogue_and_reduce_kwargs = (
+        {**epilogue.kernel_kwargs, **plan.reduce_kwargs}
+        if epilogue is not None
+        else plan.reduce_kwargs
     )
-    grp_amax = (
-        torch.empty((plan.total_tokens, ctx.q_heads), dtype=torch.float32, device=ctx.dev)
-        if (epilogue.needs_rot_buf and (not epilogue.needs_stride64))
-        else final_qscale
-    )
-    static_scale_arg = epilogue.input_scale if epilogue.input_scale is not None else final_qscale
     with device_context(ctx.dev):
         trellis_kv_split_reduce_unrotate_kernel[(plan.total_rows,)](
             reduce_out_rot,
@@ -972,7 +955,7 @@ def _run_reduce_and_epilogue_stage(
             tail_out,
             tail_lse,
             sinks_arg,
-            reduce_dst,
+            epilogue.reduce_dst if epilogue is not None else final_out,
             final_lse,
             sinks_stride,
             ctx.q_heads,
@@ -1000,95 +983,15 @@ def _run_reduce_and_epilogue_stage(
             has_gate=has_gate,
             gate_is_scalar=gate_is_scalar,
             gate_contig_d=gate_is_scalar or (gate_sd == 1),
-            rot_buf_ptr=rot_buf,
-            grp_amax_ptr=grp_amax,
-            done_cnt_ptr=ctx.done_cnt,
-            static_scale_ptr=static_scale_arg,
-            scale_ptr=final_qscale,
-            convrot_h4_groups=min(epilogue.group_size, ctx.head_dim) if epilogue.use_fused else 0,
-            needs_stride64=epilogue.needs_stride64,
-            has_static_scale=epilogue.use_fused and (epilogue.input_scale is not None),
-            use_last_cta_quant=epilogue.use_last_cta,
-            num_heads_pad=triton.next_power_of_2(ctx.q_heads) if epilogue.use_last_cta else 1,
             block_s=plan.reduce_block_s,
-            accelerator_backend=plan.accel_backend,
-            recip_scale=plan.recip_scale,
             num_pages_ptr=ctx.np_arg,
             has_num_pages=ctx.has_num_pages,
             num_warps=plan.reduce_num_warps,
             **fused_tail_kwargs,
-            **plan.reduce_kwargs,
+            **epilogue_and_reduce_kwargs,
         )
-    if epilogue.needs_rot_buf and (not epilogue.use_last_cta):
-        _launch_parallel_convrot_quantize(
-            rot_buf=rot_buf,
-            grp_amax=grp_amax,
-            convrot_input_scale=epilogue.input_scale,
-            final_out=final_out,
-            final_qscale=final_qscale,
-            total_tokens=plan.total_tokens,
-            q_heads=ctx.q_heads,
-            head_dim=ctx.head_dim,
-            needs_stride64=epilogue.needs_stride64,
-            plan=plan,
-        )
-    elif epilogue.is_convrot and (not epilogue.use_fused):
-        in_features = ctx.q_heads * ctx.head_dim
-        rotate_quantize_input(
-            reduce_dst.reshape(plan.total_tokens, in_features),
-            final_out.reshape(plan.total_tokens, in_features),
-            final_qscale.reshape(plan.total_tokens),
-            epilogue.group_size,
-            input_scale=epilogue.input_scale,
-        )
-
-
-def _launch_parallel_convrot_quantize(
-    *,
-    rot_buf: torch.Tensor,
-    grp_amax: torch.Tensor,
-    convrot_input_scale: torch.Tensor | None,
-    final_out: torch.Tensor,
-    final_qscale: torch.Tensor,
-    total_tokens: int,
-    q_heads: int,
-    head_dim: int,
-    needs_stride64: bool,
-    plan: AttentionPlan,
-) -> None:
-    """Launch parallel ConvRot INT8 quantization after per-head H4 reduce."""
-    with device_context(rot_buf.device):
-        if needs_stride64:
-            static_scale_arg = (
-                convrot_input_scale if convrot_input_scale is not None else final_qscale
-            )
-            num_groups = q_heads // 2
-            num_groups_pad = triton.next_power_of_2(num_groups)
-            trellis_kv_quantize_convrot_stride64_kernel[(total_tokens,)](
-                rot_buf,
-                static_scale_arg,
-                final_out,
-                final_qscale,
-                num_groups,
-                num_groups_pad=num_groups_pad,
-                has_static_scale=convrot_input_scale is not None,
-                recip_scale=plan.recip_scale,
-                num_warps=min(8, max(2, num_groups_pad // 2)),
-                **plan.quant_stride64_kwargs,
-            )
-            return
-        trellis_kv_quantize_convrot_groups_kernel[(total_tokens * q_heads,)](
-            rot_buf,
-            grp_amax,
-            final_out,
-            final_qscale,
-            q_heads,
-            num_heads_pad=triton.next_power_of_2(q_heads),
-            head_dim=head_dim,
-            recip_scale=plan.recip_scale,
-            num_warps=1,
-            **plan.quant_groups_kwargs,
-        )
+    if epilogue is not None:
+        epilogue.finalize()
 
 
 def run_trellis_kv_attention_dispatch(  # noqa: PLR0913
@@ -1129,7 +1032,6 @@ def run_trellis_kv_attention_dispatch(  # noqa: PLR0913
     batch, seq_q, q_heads, head_dim = query.shape
     num_pool_pages, kv_heads, page_tokens, _ = key_bitstreams.shape
     is_convrot = convrot_group_size > 0
-    in_features = q_heads * head_dim
 
     final_out, final_lse, final_qscale = alloc_attention_outputs(query, is_convrot=is_convrot)
     if batch == 0:
@@ -1181,9 +1083,12 @@ def run_trellis_kv_attention_dispatch(  # noqa: PLR0913
         is_sparse and has_query_offset and ((sparse_left >= 0) or (sparse_right >= 0))
     )
 
-    use_fused_convrot = is_convrot and ((convrot_group_size <= head_dim) or (in_features <= 4096))
-    needs_stride64 = use_fused_convrot and (convrot_group_size == 256) and (head_dim == 128)
-    needs_rot_buf = use_fused_convrot and ((convrot_input_scale is None) or needs_stride64)
+    use_fused_convrot, needs_rot_buf = convrot_head_epilogue_flags(
+        q_heads=q_heads,
+        head_dim=head_dim,
+        group_size=convrot_group_size,
+        has_input_scale=convrot_input_scale is not None,
+    )
 
     plan = resolved_backend.plan_attention(
         dev,
@@ -1229,15 +1134,6 @@ def run_trellis_kv_attention_dispatch(  # noqa: PLR0913
         sparse_per_head=sparse_per_head,
         sparse_per_query=sparse_per_query,
     )
-    epilogue = _ConvRotEpilogue(
-        is_convrot=is_convrot,
-        use_fused=use_fused_convrot,
-        needs_stride64=needs_stride64,
-        needs_rot_buf=needs_rot_buf,
-        use_last_cta=plan.use_last_cta_quant,
-        group_size=convrot_group_size,
-        input_scale=convrot_input_scale,
-    )
     tail = _TailRuntime(
         key=tail_key, value=tail_value, length=tail_len, left=tail_left, right=tail_right
     )
@@ -1255,11 +1151,6 @@ def run_trellis_kv_attention_dispatch(  # noqa: PLR0913
             per_query=use_sparse_tail_mask and sparse_per_query and (seq_q > 1),
             per_head=use_sparse_tail_mask and sparse_per_head,
             dummy_i32=dummy_i32,
-        )
-        done_cnt = (
-            acquire_last_cta_counters(dev, plan.total_tokens)
-            if epilogue.use_last_cta
-            else dummy_i32
         )
 
         ctx = _DispatchContext(
@@ -1288,7 +1179,6 @@ def run_trellis_kv_attention_dispatch(  # noqa: PLR0913
             np_arg=num_pages if num_pages is not None else dummy_i32,
             orig_route=orig_route,
             tail_mask=tail_mask,
-            done_cnt=done_cnt,
             plan=plan,
         )
 
@@ -1323,7 +1213,8 @@ def run_trellis_kv_attention_dispatch(  # noqa: PLR0913
             tail=tail,
             sinks=sinks,
             attn_gate=attn_gate,
-            epilogue=epilogue,
+            convrot_group_size=convrot_group_size,
+            convrot_input_scale=convrot_input_scale,
         )
 
     return final_out, final_lse, final_qscale
