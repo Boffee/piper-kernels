@@ -55,6 +55,7 @@ class ExchangePlan:
     evict_items: torch.Tensor | None = None
     src_indices: torch.Tensor | None = None
     dst_slots: torch.Tensor | None = None
+    num_resident: int | None = None
 
 
 def _reject_neg_or_conj(*_args: object, **_kwargs: object) -> NoReturn:
@@ -463,6 +464,7 @@ def _cache_exchange_slabs_impl(  # noqa: PLR0913, PLR0917 - flat custom_op schem
     tag: int,
     flags: int,
     timeout_ns: int,
+    num_resident: int = 0,
 ) -> None:
     operands, num_vram_slots, plan_cap, num_ib, num_put_rows, resolved_slice_len, fake = (
         validate_exchange_slabs_inputs(
@@ -488,6 +490,7 @@ def _cache_exchange_slabs_impl(  # noqa: PLR0913, PLR0917 - flat custom_op schem
             tag=tag,
             flags=flags,
             timeout_ns=timeout_ns,
+            num_resident=num_resident,
         )
     )
     if fake:
@@ -516,6 +519,7 @@ def _cache_exchange_slabs_impl(  # noqa: PLR0913, PLR0917 - flat custom_op schem
         tag=tag,
         flags=flags,
         timeout_ns=timeout_ns,
+        num_resident=num_resident,
     )
 
 
@@ -720,6 +724,7 @@ def cache_plan_fetch_(  # noqa: PLR0913 - public front door with optional caller
         fetch_items=fetch_items,
         evict_items=evict_items,
         dst_slots=dst_slots,
+        num_resident=resolved_dir.num_resident,
     )
 
 
@@ -789,6 +794,7 @@ def cache_plan_put_(
         evict_items=evict_items,
         src_indices=src_indices,
         dst_slots=dst_slots,
+        num_resident=resolved_dir.num_resident,
     )
 
 
@@ -850,7 +856,9 @@ def cache_plan_waves_(
         update_stats,
         decay,
     )
-    return ExchangePlan(num_ops=num_ops, fetch_items=fetch_items)
+    return ExchangePlan(
+        num_ops=num_ops, fetch_items=fetch_items, num_resident=resolved_dir.num_resident
+    )
 
 
 def cache_build_wave_map_(
@@ -908,12 +916,14 @@ def _unpack_exchange_plan(
     evict_items: torch.Tensor | None,
     src_indices: torch.Tensor | None,
     slots: torch.Tensor | None,
+    num_resident: int | None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor | None,
     torch.Tensor | None,
     torch.Tensor | None,
     torch.Tensor | None,
+    int | None,
 ]:
     if plan is not None:
         if not isinstance(plan, ExchangePlan):
@@ -923,9 +933,10 @@ def _unpack_exchange_plan(
         evict_items = plan.evict_items if evict_items is None else evict_items
         src_indices = plan.src_indices if src_indices is None else src_indices
         slots = plan.dst_slots if slots is None else slots
+        num_resident = plan.num_resident if num_resident is None else num_resident
     if num_ops is None:
         raise ValueError(f"{operator}: plan or num_ops is required")
-    return num_ops, fetch_items, evict_items, src_indices, slots
+    return num_ops, fetch_items, evict_items, src_indices, slots, num_resident
 
 
 def cache_exchange_slabs_(  # noqa: PLR0913 - public bidirectional HostMailbox exchange front door
@@ -945,6 +956,7 @@ def cache_exchange_slabs_(  # noqa: PLR0913 - public bidirectional HostMailbox e
     slot_start: int = 0,
     slice_start: int = 0,
     slice_len: int | None = None,
+    num_resident: int | None = None,
     tag: int = 0,
     flags: int = 0,
     timeout_ns: int | None = None,
@@ -956,11 +968,13 @@ def cache_exchange_slabs_(  # noqa: PLR0913 - public bidirectional HostMailbox e
     (``num_ops`` plus ``fetch_items``, ``evict_items``, and/or ``put_sources``). Fast-paths
     ``count <= 0`` and VRAM-only puts with zero evictions entirely on GPU without waking the
     host worker, and resolves up to ``mailbox.specs.max_slabs`` slabs in a single doorbell RTT.
+    When ``num_resident`` is provided (or carried on ``plan``), sets bit ``i`` in Cacheline 0
+    ``promoted_mask`` for each fetched item landing in a resident slot ``< num_resident``.
     """
     operator = "cache_exchange_slabs_"
     if not isinstance(mailbox, HostMailbox):
         raise TypeError(f"{operator} mailbox must be a HostMailbox, got {type(mailbox).__name__}")
-    num_ops, fetch_items, evict_items, src_indices, slots = _unpack_exchange_plan(
+    num_ops, fetch_items, evict_items, src_indices, slots, num_resident = _unpack_exchange_plan(
         plan,
         operator=operator,
         num_ops=num_ops,
@@ -968,6 +982,7 @@ def cache_exchange_slabs_(  # noqa: PLR0913 - public bidirectional HostMailbox e
         evict_items=evict_items,
         src_indices=src_indices,
         slots=slots,
+        num_resident=num_resident,
     )
 
     slab_list = _require_sequence_arg(slabs, name="slabs", operator=operator)
@@ -1008,6 +1023,11 @@ def cache_exchange_slabs_(  # noqa: PLR0913 - public bidirectional HostMailbox e
         if slice_len is None
         else validate_int_in_range(slice_len, name="slice_len", minimum=0, maximum=INT32_MAX)
     )
+    resolved_num_resident = (
+        0
+        if num_resident is None
+        else validate_int_in_range(num_resident, name="num_resident", minimum=0, maximum=INT32_MAX)
+    )
 
     torch.ops.piper_kernels.cache_exchange_slabs_.default(
         slab_list,
@@ -1032,6 +1052,7 @@ def cache_exchange_slabs_(  # noqa: PLR0913 - public bidirectional HostMailbox e
         validate_int_in_range(tag, name="tag", minimum=INT32_MIN, maximum=INT32_MAX),
         validate_int_in_range(flags, name="flags", minimum=INT32_MIN, maximum=INT32_MAX),
         resolved_timeout,
+        resolved_num_resident,
     )
 
 

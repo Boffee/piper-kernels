@@ -542,6 +542,7 @@ def launch_exchange_slabs(  # noqa: PLR0913 - validated bidirectional mailbox ex
     tag: int,
     flags: int,
     timeout_ns: int,
+    num_resident: int = 0,
     target: AcceleratorTarget | None = None,
     backend: SlotCacheBackend | None = None,
 ) -> None:
@@ -598,6 +599,7 @@ def launch_exchange_slabs(  # noqa: PLR0913 - validated bidirectional mailbox ex
 
     pdl_first = slab_chunks[0][3].use_pdl
     pdl_opts: dict[str, object] = {"launch_pdl": True} if pdl_first else {}
+    prom_limit = min(num_resident, num_vram_slots)
 
     with device_context(dev):
         for item_off in range(0, active_len, max_items):
@@ -611,10 +613,13 @@ def launch_exchange_slabs(  # noqa: PLR0913 - validated bidirectional mailbox ex
                     scratch_ptrs,
                     fetch_arg,
                     evict_arg,
+                    slots_arg,
                     num_ops,
                     plan_cap,
                     sub_slice_start,
                     sub_len,
+                    sub_slot_start,
+                    prom_limit,
                     tag,
                     flags,
                     timeout_ns,
@@ -628,6 +633,7 @@ def launch_exchange_slabs(  # noqa: PLR0913 - validated bidirectional mailbox ex
                     max_slabs=max_slabs,
                     has_fetch=has_fetch,
                     has_evict=has_evict,
+                    has_slots=has_slots,
                     use_pdl=pdl_first,
                     accelerator_backend=resolved_target.backend,
                     num_warps=2,

@@ -7,6 +7,12 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Added
 
+- `piper_kernels.cache` (#800): packed a 256-bit `promoted_mask: uint64[4]` into Cacheline 0
+  padding (`HostMailboxSpecs.off_promoted_mask == 32`, zero extra `slot_bytes` or PCIe traffic)
+  and carried `num_resident` on `ExchangePlan` / `cache_exchange_slabs_` so exclusive host
+  stores can release promoted items (including empty-slot warmup/resume promotions) on
+  `done_seq` while retaining temporary scratch loads; documented single-stream `HostMailbox`
+  ownership.
 - `piper_kernels.ops`, `piper_kernels.collectives`: added optional ungated
   `input_norm: Norm | None = None` (`Norm.rms`, requiring `residual`) to `rms_norm`,
   `prepare_input`, `linear_projections`, and `all_reduce`, fusing sandwich post-norm + in-place

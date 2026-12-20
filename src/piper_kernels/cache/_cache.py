@@ -21,6 +21,7 @@ from ._slot_cache.contracts import (
     HOST_MAILBOX_OFF_NUM_EVICT,
     HOST_MAILBOX_OFF_NUM_FETCH,
     HOST_MAILBOX_OFF_NUM_SLABS,
+    HOST_MAILBOX_OFF_PROMOTED_MASK,
     HOST_MAILBOX_OFF_REQ_SEQ,
     HOST_MAILBOX_OFF_STATUS,
     HOST_MAILBOX_OFF_TAG,
@@ -888,6 +889,7 @@ class HostMailboxSpecs:
     off_num_slabs: int
     off_tag: int
     off_flags: int
+    off_promoted_mask: int
     off_ack_seq: int
     off_status: int
     off_done_seq: int
@@ -926,6 +928,7 @@ def host_mailbox_specs(
         off_num_slabs=HOST_MAILBOX_OFF_NUM_SLABS,
         off_tag=HOST_MAILBOX_OFF_TAG,
         off_flags=HOST_MAILBOX_OFF_FLAGS,
+        off_promoted_mask=HOST_MAILBOX_OFF_PROMOTED_MASK,
         off_ack_seq=HOST_MAILBOX_OFF_ACK_SEQ,
         off_status=HOST_MAILBOX_OFF_STATUS,
         off_done_seq=HOST_MAILBOX_OFF_DONE_SEQ,
@@ -943,6 +946,11 @@ class HostMailbox:
     The caller owns the mapped host ring allocation (sized ``specs.ring_bytes``, 64-byte aligned,
     zero-initialized; allocated with ``cudaHostAllocMapped`` on CUDA or ``hipHostMallocCoherent``
     on ROCm/HIP) and runs a host polling worker over it.
+
+    Single-stream ownership: a ``HostMailbox`` owns one GPU ``state[4]`` and one ``scratch_ptrs``
+    buffer, so concurrent GPU streams must each own a separate ``HostMailbox``. Setting
+    ``specs.num_slots >= 2`` pipelines back-to-back exchanges on that single stream against CPU
+    post-``done_seq`` cleanup (bounce drain / pin release) on earlier ring slots.
 
     Once ``status`` latches nonzero (timeout or host error sentinel), the mailbox is permanently
     poisoned and subsequent launches short-circuit immediately so captured CUDA/HIP Graphs never
