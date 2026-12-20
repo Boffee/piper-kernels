@@ -9,13 +9,13 @@ import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels._validation import is_fake_or_compiling, reject_autograd, require_strided
-from piper_kernels.ops._linear.validation import (
+from piper_kernels.ops._linear._common import (
     apply_linear_autocast,
     bind_linear_arguments,
     validate_linear_operands,
 )
 from piper_kernels.weights._convrot._rotation import validate_group_size
-from piper_kernels.weights._convrot.trellis import ConvRotTrellisTensor
+from piper_kernels.weights._convrot.trellis.tensor import ConvRotTrellisTensor
 from piper_kernels.weights._convrot.trellis.validation import (
     validate_storage as validate_trellis_storage,
 )

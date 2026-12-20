@@ -8,7 +8,7 @@ from typing import Literal
 import torch
 from torch._subclasses.fake_tensor import FakeTensor
 
-from piper_kernels._rms_norm import (
+from piper_kernels._rms_norm.validation import (
     Norm,
     validate_norm_instance,
     validate_rms_norm_residual,

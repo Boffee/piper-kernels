@@ -13,7 +13,7 @@ from typing import Literal
 
 import torch
 
-from piper_kernels._rms_norm import Norm, validate_input_norm, validate_norm_instance
+from piper_kernels._rms_norm.validation import Norm, validate_input_norm, validate_norm_instance
 from piper_kernels._triton.targets import (
     SUPPORTED_AMD_ARCHITECTURES,
     SUPPORTED_NVIDIA_ARCHITECTURES,

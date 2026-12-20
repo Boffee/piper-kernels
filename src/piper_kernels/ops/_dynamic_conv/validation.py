@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 import torch
 
-from piper_kernels._rms_norm import Norm, validate_norm_instance, validate_rms_norm
+from piper_kernels._rms_norm.validation import Norm, validate_norm_instance, validate_rms_norm
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels._validation import (
     check_tensor_mutability,

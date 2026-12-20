@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager, nullcontext
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
 import torch
 import triton
@@ -26,28 +26,137 @@ from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_option
 from piper_kernels._triton.grid import can_fuse_all_reduce_rows
 from piper_kernels._triton.runtime import device_context
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.collectives import all_reduce
+from piper_kernels._validation import (
+    INT64_MAX,
+    check_tensor_mutability,
+    reject_autograd,
+    require_int_in_range,
+    require_strided,
+)
+from piper_kernels.collectives import CollectiveMailbox, all_reduce
 from piper_kernels.weights._convrot.int8 import dispatch as int8_weight_dispatch
 from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
 from piper_kernels.weights._convrot.trellis.tensor import ConvRotTrellisTensor
 from piper_kernels.weights._dispatch import QuantizedWeight
 
+from ._common import cast_for_autocast
 from ._storage import same_tensor_storage
 from .convrot.int8 import dispatch as int8_backend
 from .convrot.int8 import ops as int8_ops
 from .convrot.trellis import ops as trellis_ops
 from .kernels import linear_unquantized_multi_gemv_kernel
 from .validation import (
-    CollectiveSpec,
     NormSpec,
     PreparedSpec,
     PrepDescriptor,
     ValidatedProjectionSpec,
-    can_view_2d,
-    cast_for_autocast,
     is_convrot_int8,
     is_convrot_trellis,
 )
+
+
+def _can_view_2d(tensor: torch.Tensor, *, flatten_groups: bool = False) -> bool:
+    """Return whether ``tensor`` is zero-copy 2-D-viewable with unit last stride."""
+    if tensor.ndim < (2 if flatten_groups else 1) or tensor.stride(-1) != 1:
+        return False
+    if tensor.is_contiguous():
+        return True
+    if flatten_groups:
+        g_dim, h_dim = tensor.shape[-2], tensor.shape[-1]
+        if (isinstance(g_dim, torch.SymInt) or g_dim != 1) and tensor.stride(-2) != h_dim:
+            return False
+        outer_shape, outer_strides = tensor.shape[:-2], tensor.stride()[:-2]
+    else:
+        if tensor.ndim <= 2:
+            return True
+        outer_shape, outer_strides = tensor.shape[:-1], tensor.stride()[:-1]
+    prev_stride: int | torch.SymInt | None = None
+    for dim, stride in zip(outer_shape, outer_strides, strict=True):
+        if not isinstance(dim, torch.SymInt) and dim == 1:
+            continue
+        if prev_stride is not None and prev_stride != dim * stride:
+            return False
+        prev_stride = stride
+    return True
+
+
+@dataclass(frozen=True, slots=True)
+class CollectiveSpec:
+    """Validated optional all-reduce mailbox specification for input preparation."""
+
+    mailbox: CollectiveMailbox
+    timeout_ns: int
+
+
+def _validate_collective_input(input: torch.Tensor, device: torch.device) -> None:  # noqa: A002
+    require_strided(input, name="input", allow_neg_conj=False)
+    reject_autograd(input, operator="piper_kernels.collectives")
+    if input.device != device:
+        raise ValueError(f"input must be on {device}, got {input.device}")
+    supported_dtypes = (torch.float16, torch.bfloat16, torch.float32)
+    if input.dtype not in supported_dtypes:
+        raise ValueError(f"input dtype must be one of {supported_dtypes}, got {input.dtype}")
+    if not input.is_contiguous():
+        raise ValueError("input must be contiguous")
+
+
+def parse_collective_spec(
+    input: torch.Tensor,  # noqa: A002
+    *,
+    mailbox: CollectiveMailbox | None,
+    collective_timeout_ns: int | None,
+    norm_spec: NormSpec | None,
+) -> CollectiveSpec | None:
+    """Validate and bundle optional all-reduce mailbox parameters."""
+    if mailbox is None:
+        if collective_timeout_ns is not None:
+            raise ValueError("collective_timeout_ns requires mailbox to be provided")
+        return None
+    if torch.compiler.is_compiling():
+        raise RuntimeError(
+            "mailbox collectives are eager/CUDA-Graph operations and do not support torch.compile"
+        )
+    if not isinstance(mailbox, CollectiveMailbox):
+        raise TypeError(f"mailbox must be a CollectiveMailbox, got {type(mailbox).__name__}")
+    mb = mailbox
+    resolved_timeout = (
+        mb.timeout_ns
+        if collective_timeout_ns is None
+        else require_int_in_range(
+            collective_timeout_ns, name="timeout_ns", minimum=0, maximum=INT64_MAX
+        )
+    )
+    _validate_collective_input(input, mb.device)
+    if norm_spec is not None:
+        if norm_spec.input_norm_weight is not None and (
+            norm_spec.input_norm_weight.is_neg() or norm_spec.input_norm_weight.is_conj()
+        ):
+            raise ValueError(
+                "input_norm.weight must not use negated or conjugated views with mailbox"
+            )
+        if norm_spec.weight is not None and (
+            norm_spec.weight.is_neg() or norm_spec.weight.is_conj()
+        ):
+            raise ValueError("norm.weight must not use negated or conjugated views with mailbox")
+        if norm_spec.gate is not None and (norm_spec.gate.is_neg() or norm_spec.gate.is_conj()):
+            gate_name = "norm.gate" if norm_spec.has_rms_norm else "input_gate"
+            raise ValueError(f"{gate_name} must not use negated or conjugated views with mailbox")
+        if norm_spec.residual is not None:
+            check_tensor_mutability(norm_spec.residual, name="residual")
+            if not _can_view_2d(norm_spec.residual, flatten_groups=norm_spec.flatten_groups):
+                raise ValueError(
+                    "residual must be contiguous or 2-D row-strided with unit last stride "
+                    "when mailbox is provided"
+                )
+        if norm_spec.norm_out is not None and not _can_view_2d(
+            norm_spec.norm_out, flatten_groups=norm_spec.flatten_groups
+        ):
+            raise ValueError(
+                "norm_out must be contiguous or 2-D row-strided with unit last stride "
+                "when mailbox is provided"
+            )
+    return CollectiveSpec(mailbox=mb, timeout_ns=resolved_timeout)
+
 
 _SUPPORTED_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 # Measured cold-DRAM crossover on RX 9070 XT: M <= 4 beats BLAS for all multi-projection widths
@@ -533,7 +642,7 @@ def _try_fused_convrot_int8_collective(
     )
     gate_2d: torch.Tensor | None = None
     if norm_spec is not None and norm_spec.gate is not None:
-        if can_view_2d(norm_spec.gate):
+        if _can_view_2d(norm_spec.gate):
             gate_2d = _as_2d_view(norm_spec.gate, rows, in_features)
         elif warmup_only:
             gate_2d = torch.empty(
@@ -620,15 +729,15 @@ def _try_fused_convrot_int8_norm(
         and input.device.type == "cuda"
         and not is_standalone_fake
         and not isinstance(in_features, torch.SymInt)
-        and can_view_2d(input, flatten_groups=flatten_groups)
+        and _can_view_2d(input, flatten_groups=flatten_groups)
         and (
             norm_spec.residual is None
-            or can_view_2d(norm_spec.residual, flatten_groups=flatten_groups)
+            or _can_view_2d(norm_spec.residual, flatten_groups=flatten_groups)
         )
-        and (norm_spec.gate is None or can_view_2d(norm_spec.gate, flatten_groups=flatten_groups))
+        and (norm_spec.gate is None or _can_view_2d(norm_spec.gate, flatten_groups=flatten_groups))
         and (
             norm_spec.norm_out is None
-            or can_view_2d(norm_spec.norm_out, flatten_groups=flatten_groups)
+            or _can_view_2d(norm_spec.norm_out, flatten_groups=flatten_groups)
         )
     )
     if triton_ok and not is_compiling:
@@ -1255,12 +1364,14 @@ def execute_batched_projections(
 
 
 __all__ = [
+    "CollectiveSpec",
     "UnquantizedProjectionsOp",
     "apply_collective_norm_or_residual",
     "convert_projection_specs",
     "dispatch_unquantized_linear_projections",
     "execute_batched_projections",
     "execute_validated_linear_prepared",
+    "parse_collective_spec",
     "prepare_projection_inputs",
     "prepare_validated_input",
     "require_quantized_linear_device",

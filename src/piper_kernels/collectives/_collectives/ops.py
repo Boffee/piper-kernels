@@ -13,7 +13,7 @@ from typing import Literal
 import torch
 from torch._subclasses.fake_tensor import FakeTensor
 
-from piper_kernels._rms_norm import Norm
+from piper_kernels._rms_norm.validation import Norm
 from piper_kernels._triton.grid import can_fuse_all_reduce_rows
 from piper_kernels._validation import INT64_MAX, require_int_in_range
 

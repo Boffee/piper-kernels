@@ -6,7 +6,7 @@ from typing import Literal
 
 import torch
 
-from piper_kernels._rms_norm import Norm, NormGateType, validate_norm_instance
+from piper_kernels._rms_norm.validation import Norm, NormGateType, validate_norm_instance
 from piper_kernels._validation import PrevalidationSlot, is_fake_or_compiling, reject_autograd
 
 from . import dispatch

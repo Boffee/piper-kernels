@@ -8,7 +8,7 @@ from __future__ import annotations
 import torch
 import triton
 
-from piper_kernels._rms_norm import Norm
+from piper_kernels._rms_norm.validation import Norm
 from piper_kernels._triton.runtime import device_context, supports_device
 from piper_kernels._triton.targets import AcceleratorTarget, device_sm_count
 
