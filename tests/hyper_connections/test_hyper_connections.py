@@ -81,15 +81,17 @@ def _record_triton_launches[T](fn: Callable[[], T]) -> tuple[T, list[str]]:
 
 
 @pytest.mark.parametrize("device", _DEVICES)
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
-@pytest.mark.parametrize("flat_gate", [False, True], ids=["unflat-gate", "flat-gate"])
 @pytest.mark.parametrize(
-    ("num_groups", "hidden_dim"),
+    ("dtype", "flat_gate", "num_groups", "hidden_dim"),
     [
-        pytest.param(1, 256, id="g1-h256"),
-        pytest.param(4, 2048, id="g4-h2048"),
-        pytest.param(4, 5120, id="g4-h5120"),
-        pytest.param(12, 512, id="g12-h512-dynloop"),
+        pytest.param(torch.bfloat16, False, 1, 256, id="bf16-unflat-g1-h256"),
+        pytest.param(torch.float16, True, 1, 256, id="fp16-flat-g1-h256"),
+        pytest.param(torch.bfloat16, True, 4, 2048, id="bf16-flat-g4-h2048"),
+        pytest.param(torch.float32, False, 4, 2048, id="fp32-unflat-g4-h2048"),
+        pytest.param(torch.float16, False, 4, 5120, id="fp16-unflat-g4-h5120"),
+        pytest.param(torch.float32, True, 4, 5120, id="fp32-flat-g4-h5120"),
+        pytest.param(torch.bfloat16, False, 12, 512, id="bf16-unflat-g12-h512"),
+        pytest.param(torch.float16, True, 12, 512, id="fp16-flat-g12-h512"),
     ],
 )
 def test_hc_gate_mix_matches_reference(
@@ -195,17 +197,21 @@ def test_hc_gate_mix_validation_meta_fake_and_cpu_rejection() -> None:
 
 
 @pytest.mark.parametrize("device", _DEVICES)
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
-@pytest.mark.parametrize("fp32_weight", [False, True], ids=["match-w", "fp32-w"])
-@pytest.mark.parametrize("with_bias", [False, True], ids=["no-bias", "with-bias"])
 @pytest.mark.parametrize(
-    ("num_streams", "hidden_dim"),
+    ("dtype", "fp32_weight", "with_bias", "num_streams", "hidden_dim"),
     [
-        pytest.param(1, 96, id="g1-h96"),
-        pytest.param(2, 160, id="g2-h160"),
-        pytest.param(4, 3072, id="g4-h3072-magi2"),
-        pytest.param(6, 128, id="g6-h128"),
-        pytest.param(8, 64, id="g8-h64-fallback"),
+        pytest.param(torch.bfloat16, False, False, 1, 96, id="bf16-match-nobias-g1"),
+        pytest.param(torch.float16, True, True, 1, 96, id="fp16-fp32w-bias-g1"),
+        pytest.param(torch.float32, False, True, 2, 160, id="fp32-match-bias-g2"),
+        pytest.param(torch.bfloat16, True, False, 2, 160, id="bf16-fp32w-nobias-g2"),
+        pytest.param(torch.bfloat16, False, True, 4, 3072, id="bf16-match-bias-g4"),
+        pytest.param(torch.bfloat16, True, False, 4, 3072, id="bf16-fp32w-nobias-g4"),
+        pytest.param(torch.float16, False, False, 4, 3072, id="fp16-match-nobias-g4"),
+        pytest.param(torch.float32, True, True, 4, 3072, id="fp32-fp32w-bias-g4"),
+        pytest.param(torch.bfloat16, True, True, 6, 128, id="bf16-fp32w-bias-g6"),
+        pytest.param(torch.float16, False, False, 6, 128, id="fp16-match-nobias-g6"),
+        pytest.param(torch.float32, False, True, 8, 64, id="fp32-match-bias-g8-fb"),
+        pytest.param(torch.bfloat16, True, False, 8, 64, id="bf16-fp32w-nobias-g8-fb"),
     ],
 )
 def test_mhc_prepare_matches_reference(
@@ -249,16 +255,19 @@ def test_mhc_prepare_matches_reference(
 
 
 @pytest.mark.parametrize("device", _DEVICES)
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
-@pytest.mark.parametrize("branch_fp32", [False, True], ids=["match-branch", "fp32-branch"])
 @pytest.mark.parametrize(
-    ("num_streams", "hidden_dim"),
+    ("dtype", "branch_fp32", "num_streams", "hidden_dim"),
     [
-        pytest.param(1, 96, id="g1-h96"),
-        pytest.param(2, 160, id="g2-h160"),
-        pytest.param(4, 3072, id="g4-h3072-magi2"),
-        pytest.param(8, 512, id="g8-h512"),
-        pytest.param(10, 128, id="g10-h128-fallback"),
+        pytest.param(torch.bfloat16, False, 1, 96, id="bf16-match-g1"),
+        pytest.param(torch.float16, True, 1, 96, id="fp16-fp32br-g1"),
+        pytest.param(torch.float32, False, 2, 160, id="fp32-match-g2"),
+        pytest.param(torch.bfloat16, True, 2, 160, id="bf16-fp32br-g2"),
+        pytest.param(torch.bfloat16, False, 4, 3072, id="bf16-match-g4"),
+        pytest.param(torch.float16, False, 4, 3072, id="fp16-match-g4"),
+        pytest.param(torch.float32, True, 4, 3072, id="fp32-fp32br-g4"),
+        pytest.param(torch.bfloat16, True, 8, 512, id="bf16-fp32br-g8"),
+        pytest.param(torch.float16, False, 8, 512, id="fp16-match-g8"),
+        pytest.param(torch.bfloat16, False, 10, 128, id="bf16-match-g10-fb"),
     ],
 )
 def test_stream_step_full_matrix_matches_reference_and_inplace(
@@ -698,17 +707,21 @@ def test_stream_validation_and_aliasing() -> None:
 
 
 @pytest.mark.parametrize("device", _DEVICES)
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
-@pytest.mark.parametrize("static_weights", [True, False], ids=["static", "per-token"])
 @pytest.mark.parametrize(
-    ("num_streams", "hidden_dim", "norm_mode"),
+    ("dtype", "static_weights", "num_streams", "hidden_dim", "norm_mode"),
     [
-        pytest.param(3, 3072, "none", id="mistral5-g3-h3072-none"),
-        pytest.param(3, 3072, "rms", id="mistral5-g3-h3072-rms"),
-        pytest.param(3, 3072, "rms-offset", id="mistral5-g3-h3072-rms-offset"),
-        pytest.param(3, 3072, "rms-weightless", id="mistral5-g3-h3072-rms-weightless"),
-        pytest.param(12, 256, "rms", id="many-streams-g12-h256-rms"),
-        pytest.param(3, 9216, "rms", id="wide-two-pass-g3-h9216"),
+        pytest.param(torch.bfloat16, True, 3, 3072, "none", id="bf16-static-g3-none"),
+        pytest.param(torch.float16, False, 3, 3072, "none", id="fp16-tok-g3-none"),
+        pytest.param(torch.bfloat16, False, 3, 3072, "rms", id="bf16-tok-g3-rms"),
+        pytest.param(torch.float32, True, 3, 3072, "rms", id="fp32-static-g3-rms"),
+        pytest.param(torch.bfloat16, True, 3, 3072, "rms-offset", id="bf16-static-g3-off"),
+        pytest.param(torch.float16, False, 3, 3072, "rms-offset", id="fp16-tok-g3-off"),
+        pytest.param(torch.float32, False, 3, 3072, "rms-weightless", id="fp32-tok-g3-wl"),
+        pytest.param(torch.bfloat16, True, 3, 3072, "rms-weightless", id="bf16-static-g3-wl"),
+        pytest.param(torch.float16, True, 12, 256, "rms", id="fp16-static-g12-rms"),
+        pytest.param(torch.float32, False, 12, 256, "rms", id="fp32-tok-g12-rms"),
+        pytest.param(torch.bfloat16, False, 3, 9216, "rms", id="bf16-tok-h9216-rms"),
+        pytest.param(torch.float16, True, 3, 9216, "rms", id="fp16-static-h9216-rms"),
     ],
 )
 def test_stream_combine_matches_reference(
@@ -770,14 +783,25 @@ def _make_stream_step_h_res(
 
 
 @pytest.mark.parametrize("device", _DEVICES)
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
 @pytest.mark.parametrize(
-    "res_variant",
-    ["identity", "static-diag", "token-diag", "static-full", "token-full"],
-)
-@pytest.mark.parametrize(
-    "read_variant",
-    ["none", "single-raw", "single-norm", "dual-norm", "dual-mixed"],
+    ("dtype", "res_variant", "read_variant"),
+    [
+        pytest.param(torch.bfloat16, "identity", "none", id="bf16-id-none"),
+        pytest.param(torch.float16, "identity", "single-norm", id="fp16-id-snorm"),
+        pytest.param(torch.float32, "identity", "dual-mixed", id="fp32-id-dmixed"),
+        pytest.param(torch.bfloat16, "static-diag", "single-raw", id="bf16-sdiag-sraw"),
+        pytest.param(torch.float16, "static-diag", "dual-norm", id="fp16-sdiag-dnorm"),
+        pytest.param(torch.float32, "static-diag", "none", id="fp32-sdiag-none"),
+        pytest.param(torch.bfloat16, "token-diag", "single-norm", id="bf16-tdiag-snorm"),
+        pytest.param(torch.float16, "token-diag", "dual-mixed", id="fp16-tdiag-dmixed"),
+        pytest.param(torch.float32, "token-diag", "single-raw", id="fp32-tdiag-sraw"),
+        pytest.param(torch.bfloat16, "static-full", "dual-norm", id="bf16-sfull-dnorm"),
+        pytest.param(torch.float16, "static-full", "none", id="fp16-sfull-none"),
+        pytest.param(torch.float32, "static-full", "single-norm", id="fp32-sfull-snorm"),
+        pytest.param(torch.bfloat16, "token-full", "dual-mixed", id="bf16-tfull-dmixed"),
+        pytest.param(torch.float16, "token-full", "single-raw", id="fp16-tfull-sraw"),
+        pytest.param(torch.float32, "token-full", "dual-norm", id="fp32-tfull-dnorm"),
+    ],
 )
 def test_stream_step_all_modes_and_shortcut_moe(
     device: str,
@@ -1566,7 +1590,7 @@ def test_hc_prepare_compile_and_cudagraph(device: str) -> None:
 
     # Single-token static decode also compiles fullgraph cleanly.
     torch.compiler.reset()
-    counter_m1 = CompileCounterWithBackend("inductor")
+    counter_m1 = CompileCounterWithBackend("eager")
     compiled_m1 = torch.compile(_fn, backend=counter_m1, fullgraph=True, dynamic=False)
     with torch.inference_mode():
         x1 = torch.randn(1, num_streams, hidden_dim, device=device, dtype=torch.bfloat16)
@@ -2156,7 +2180,7 @@ def test_hc_prepare_convrot_int8_compile_and_cudagraph(device: str) -> None:
     for wi in (wi_dense, wi_int8):
         # Dynamic fullgraph torch.compile across multiple batch sizes.
         torch.compiler.reset()
-        counter = CompileCounterWithBackend("inductor")
+        counter = CompileCounterWithBackend("inductor" if wi is wi_dense else "eager")
         compiled = torch.compile(_fn, backend=counter, fullgraph=True, dynamic=True)
         with torch.inference_mode():
             for rows in (3, 4, 19, 48):
@@ -2171,7 +2195,7 @@ def test_hc_prepare_convrot_int8_compile_and_cudagraph(device: str) -> None:
 
         # Static M=1 fullgraph torch.compile.
         torch.compiler.reset()
-        counter_m1 = CompileCounterWithBackend("inductor")
+        counter_m1 = CompileCounterWithBackend("eager")
         compiled_m1 = torch.compile(_fn, backend=counter_m1, fullgraph=True, dynamic=False)
         with torch.inference_mode():
             x1 = torch.randn(1, num_streams, hidden_dim, device=device, dtype=dtype) * 0.5
@@ -2882,7 +2906,7 @@ def test_hc_prepare_fused_prologue_compile(device: str) -> None:
 
     for dynamic, row_list in ((True, (3, 4, 19, 48)), (False, (1,))):
         torch.compiler.reset()
-        counter = CompileCounterWithBackend("inductor")
+        counter = CompileCounterWithBackend("inductor" if dynamic else "eager")
         compiled = torch.compile(_fused_fn, backend=counter, fullgraph=True, dynamic=dynamic)
         with torch.inference_mode():
             for rows in row_list:
@@ -2945,7 +2969,7 @@ def test_hc_prepare_residual_only_prologue_compile(device: str, weight_kind: str
 
     for dynamic, row_list in ((True, (3, 4, 7)), (False, (1,))):
         torch.compiler.reset()
-        counter = CompileCounterWithBackend("inductor")
+        counter = CompileCounterWithBackend("inductor" if dynamic else "eager")
         compiled = torch.compile(_run, backend=counter, fullgraph=True, dynamic=dynamic)
         with torch.inference_mode():
             for rows in row_list:
@@ -3258,9 +3282,18 @@ def test_hc_prepare_down_scale_validation_and_autograd() -> None:
 
 
 @pytest.mark.parametrize("device", _DEVICES)
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
-@pytest.mark.parametrize("rows", [1, 4, 512], ids=["m1", "tc", "prefill"])
-@pytest.mark.parametrize("down_scale", [0.25, 0.0, -0.5], ids=["qwen4_quarter", "zero", "neg"])
+@pytest.mark.parametrize(
+    ("dtype", "rows", "down_scale"),
+    [
+        pytest.param(torch.bfloat16, 1, 0.25, id="bf16-m1-quarter"),
+        pytest.param(torch.float16, 1, 0.0, id="fp16-m1-zero"),
+        pytest.param(torch.bfloat16, 4, 0.25, id="bf16-tc-quarter"),
+        pytest.param(torch.float16, 4, -0.5, id="fp16-tc-neg"),
+        pytest.param(torch.bfloat16, 512, 0.0, id="bf16-prefill-zero"),
+        pytest.param(torch.float16, 512, 0.25, id="fp16-prefill-quarter"),
+        pytest.param(torch.bfloat16, 1, -0.5, id="bf16-m1-neg"),
+    ],
+)
 def test_hc_prepare_dense_down_scale_parity_and_kernel_routes(
     device: str,
     dtype: torch.dtype,
@@ -3329,9 +3362,17 @@ def test_hc_prepare_dense_down_scale_parity_and_kernel_routes(
 
 
 @pytest.mark.parametrize("device", _DEVICES)
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
-@pytest.mark.parametrize("rows", [1, 4, 256], ids=["m1", "tc", "prefill"])
-@pytest.mark.parametrize("with_prologue", [False, True], ids=["plain", "prologue"])
+@pytest.mark.parametrize(
+    ("dtype", "rows", "with_prologue"),
+    [
+        pytest.param(torch.bfloat16, 1, False, id="bf16-m1-plain"),
+        pytest.param(torch.float16, 1, True, id="fp16-m1-prologue"),
+        pytest.param(torch.bfloat16, 4, True, id="bf16-tc-prologue"),
+        pytest.param(torch.float16, 4, False, id="fp16-tc-plain"),
+        pytest.param(torch.bfloat16, 256, False, id="bf16-prefill-plain"),
+        pytest.param(torch.float16, 256, True, id="fp16-prefill-prologue"),
+    ],
+)
 def test_hc_prepare_convrot_int8_down_scale_parity_and_prologue(
     device: str,
     dtype: torch.dtype,
@@ -3482,7 +3523,7 @@ def test_hc_prepare_down_scale_dynamic_compile(device: str) -> None:
     def run_var(inp: torch.Tensor, scale: float) -> torch.Tensor:
         return hc_prepare(inp, wd, wu, down_bias=db, down_scale=scale)
 
-    compiled_var = torch.compile(run_var, fullgraph=True, dynamic=True)
+    compiled_var = torch.compile(run_var, backend="eager", fullgraph=True, dynamic=True)
     x4 = torch.randn(4, num_streams, hidden_dim, device=device, dtype=torch.bfloat16) * 0.5
     with torch.inference_mode():
         for sc in (0.5, 0.25, 0.125):

@@ -28,6 +28,7 @@ KERNEL_PREFIXES_BY_OWNER: dict[str, tuple[str, ...]] = {
     "weights/_convrot/int8": ("convrot_int8_",),
     "weights/_convrot": ("convrot_",),
     "weights/trellis": ("trellis_",),
+    "ops/_candidate_selector": ("candidate_selector_",),
     "ops/_conv3d/convrot/int8": ("conv3d_int8_",),
     "ops/_dynamic_conv": ("dynamic_conv1d_",),
     "ops/_hyper_connections": ("hc_", "mhc_", "stream_"),

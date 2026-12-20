@@ -1,7 +1,8 @@
 # Developing Piper Kernels
 
-[README](../README.md) · [AGENTS.md](../AGENTS.md) · [Environments](environments.md) ·
-[Benchmarks](../benchmarks/README.md) · [Versioning](../VERSIONING.md)
+[README](../README.md) · [Architecture](../ARCHITECTURE.md) · [AGENTS.md](../AGENTS.md) ·
+[Environments](environments.md) · [Benchmarks](../benchmarks/README.md) ·
+[Versioning](../VERSIONING.md)
 
 Start here for the 2-minute mental model of the repo, then open only the focused guide
 for the task you're working on.
@@ -39,7 +40,7 @@ without Inductor FX passes.
 | Area | Owns | Notes |
 |---|---|---|
 | `attention/` | `piper_attention`, `projected_attention`, `prepare_attention_qkv`, `SparsePiperConfig` / `sparse_piper_attention`, `TrellisKVPagePool` / `trellis_attention`, `SparseIndexerKeyCache` / `sparse_indexer_topk`, `merge_attention_lse`, coarse residual | Standalone 4-role features (`_piper/`, `_qkv_prepare/`, `_sparse_indexer/`, `_trellis_kv/`), 3-role `_lse_merge/`, plus `_projected/` orchestrating dense/sparse ConvRot projections. |
-| `ops/` | `prepare_input`, `linear_*`, `ffn`, `moe_ffn`, `moe_router`, `conv3d`, `rms_norm`, `hc_gate_mix`, `hc_prepare`, `mhc_prepare`, `stream_combine`, `stream_step`, `causal_conv1d`, `grouped_dynamic_conv1d`, `gated_delta_net`, `softplus_decay_gates`, `vocab_topk`, `top_k_top_p_sample`, `speculative_verify` | All tuned ops follow the 4-role layout; Hyper-Connections and multi-stream residual ops live in `_hyper_connections/` (keep `_recurrent/` focused on recurrent/sequence ops). |
+| `ops/` | `prepare_input`, `linear_*`, `ffn`, `moe_ffn`, `moe_router`, `conv3d`, `rms_norm`, `hc_gate_mix`, `hc_prepare`, `mhc_prepare`, `stream_combine`, `stream_step`, `causal_conv1d`, `grouped_dynamic_conv1d`, `gated_delta_net`, `softplus_decay_gates`, `vocab_topk`, `top_k_top_p_sample`, `speculative_verify`, `candidate_selector` | All tuned ops follow the 4-role layout; Hyper-Connections and multi-stream residual ops live in `_hyper_connections/` (keep `_recurrent/` focused on recurrent/sequence ops). |
 | `weights/` | `ConvRotInt8Tensor`, `ConvRotTrellisTensor`, `QuantizedWeight`, sharding, `weights.trellis` codec | Generic `from_hp` encoding lives here; calibration capture and model planners live outside this repo. |
 | `collectives/` | Single-node (2–4 GPU) Triton collectives (`all_reduce`, `reduce_scatter`, `all_gather`, `barrier`) over `CollectiveMailbox` | Self-contained Layer 1 domain (depends only on Layer 0). |
 | `cache/` | Host-less GPU slot directories (`SlotDirectory` with `policy="ewma"` / `"s3_fifo"`, `slot_directory_storage_specs`, unified `ExchangePlan`, `cache_plan_fetch_`, `cache_plan_put_`, `cache_plan_waves_`, `cache_build_wave_map_`) and GPU↔CPU `HostMailbox` bidirectional slab exchange (`HostMailbox`, `HostMailboxSpecs`, `host_mailbox_specs`, `cache_exchange_slabs_`) | Self-contained Layer 1 domain (depends only on Layer 0). |
@@ -53,6 +54,7 @@ review logs out of docs.
 | Document | Owns |
 |---|---|
 | [README.md](../README.md) | Package overview, supported accelerators, quick start, doc map |
+| [ARCHITECTURE.md](../ARCHITECTURE.md) | Auto-generated layer DAG, closed-world features, `custom_op` manifest, and active ratchets |
 | [AGENTS.md](../AGENTS.md) | Containment tiers, stop-and-ask tripwires, review & validation policy |
 | `docs/development.md` | Repo mental model, doc ownership, review lenses, commands, commit/PR format |
 | [Writing operators](dev/writing-ops.md) | Feature folder layout, parameterization, validation contract, operator PR checklist |
@@ -103,6 +105,10 @@ uv run ruff format --check .
 uv run pyright
 uv run --no-project --python 3.14 scripts/audit_dependencies.py  # when uv.lock changes
 uv build
+# Inspect live coupling hotspots, import chains, and test-only src/ symbols:
+# uv run python -m tests.architecture --report
+# Regenerate ARCHITECTURE.md after architecture, custom_op, or ratchet changes:
+# uv run python -m tests.architecture --write-doc
 # Regenerate tests/public_api_snapshot.txt after intentional public API or custom_op changes:
 # UPDATE_API_SNAPSHOT=1 uv run pytest tests/architecture
 ```

@@ -7,7 +7,7 @@ from dataclasses import dataclass
 
 import torch
 
-from piper_kernels._rms_norm import validate_rms_norm
+from piper_kernels._rms_norm.validation import validate_rms_norm
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels._validation import (
     require_strided,

@@ -103,8 +103,10 @@ for input and backend support.
 | Measure performance and quality, tune, or inspect generated kernels | [Benchmarks](benchmarks/README.md) |
 
 These docs describe the checked-out revision. Use the matching Git tag for an
-installed release. [AGENTS.md](AGENTS.md) gives repository instructions for coding agents;
-[VERSIONING.md](VERSIONING.md) covers compatibility and releases, and
-[CHANGELOG.md](CHANGELOG.md) records changes between releases.
+installed release. [ARCHITECTURE.md](ARCHITECTURE.md) summarizes the generated
+layer DAG, features, and `custom_op` manifest; [AGENTS.md](AGENTS.md) gives
+repository instructions for coding agents; [VERSIONING.md](VERSIONING.md) covers
+compatibility and releases, and [CHANGELOG.md](CHANGELOG.md) records changes
+between releases.
 
 Licensed under the [Apache License, Version 2.0](LICENSE).

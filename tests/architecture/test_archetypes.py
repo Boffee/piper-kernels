@@ -67,9 +67,10 @@ THREE_ROLE_FEATURES: dict[str, tuple[frozenset[str], frozenset[str]]] = {
     "attention/_lse_merge": (frozenset(), frozenset()),
     "collectives/_collectives": (frozenset(), frozenset()),
     "ops/_ffn": (frozenset(), frozenset()),
+    "ops/_candidate_selector": (frozenset(), frozenset()),
     "ops/_conv3d": (frozenset({"convrot"}), frozenset()),
     "ops/_dynamic_conv": (frozenset(), frozenset()),
-    "ops/_linear": (frozenset({"convrot"}), frozenset({"_splitk.py", "_storage.py"})),
+    "ops/_linear": (frozenset({"convrot"}), frozenset({"_common.py", "_splitk.py", "_storage.py"})),
     "attention/_projected": (frozenset({"convrot"}), frozenset({"_pipeline.py"})),
 }
 _THREE_ROLE_REQUIRED_FILES: frozenset[str] = frozenset(
@@ -117,6 +118,7 @@ PACKAGE_ARCHETYPES: dict[str, tuple[str, frozenset[str]]] = {
         "domain_root",
         frozenset(
             {
+                "_candidate_selector",
                 "_conv3d",
                 "_dynamic_conv",
                 "_ffn",

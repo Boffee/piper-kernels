@@ -18,6 +18,7 @@ from pathlib import Path
 import pytest
 import torch
 
+from . import __main__ as arch_cli
 from ._helpers import (
     ARCHITECTURE_TESTS_DIR,
     PUBLIC_PACKAGE_INITS,
@@ -33,6 +34,12 @@ from ._helpers import (
     public_all_exports_violations,
     read_text,
     vendor_init_docstring_only_violations,
+)
+from ._report import (
+    ARCHITECTURE_DOC_PATH,
+    _transitive_reduction,
+    format_xray_report,
+    render_architecture_doc,
 )
 from .test_containment import REGISTERED_CUSTOM_OPS
 
@@ -329,6 +336,46 @@ def test_versioning_md_lists_all_public_packages() -> None:
         f"VERSIONING.md drift: missing={sorted(expected - documented)}, "
         f"extra={sorted(documented - expected)}"
     )
+
+
+def test_architecture_md_matches_registries_and_xray_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep ARCHITECTURE.md zero-drift with tests/architecture/ and verify CLI & X-Ray."""
+    assert _transitive_reduction({"a": {"b", "c"}, "b": {"c"}, "c": set()}) == {
+        "a": {"b"},
+        "b": {"c"},
+        "c": set(),
+    }
+
+    expected = render_architecture_doc()
+    assert ARCHITECTURE_DOC_PATH.is_file(), (
+        "Missing ARCHITECTURE.md. Generate with: uv run python -m tests.architecture --write-doc"
+    )
+    actual = ARCHITECTURE_DOC_PATH.read_text(encoding="utf-8")
+    if actual != expected:
+        diff = "".join(
+            difflib.unified_diff(
+                actual.splitlines(keepends=True),
+                expected.splitlines(keepends=True),
+                fromfile="ARCHITECTURE.md",
+                tofile="rendered from tests/architecture/",
+            )
+        )
+        raise AssertionError(
+            "ARCHITECTURE.md is out of date! Regenerate with:\n"
+            f"  uv run python -m tests.architecture --write-doc\n\n{diff}"
+        )
+
+    assert arch_cli.main(["--check-doc"]) == 0
+    stale_doc = tmp_path / "ARCHITECTURE.md"
+    stale_doc.write_text("# stale\n", encoding="utf-8")
+    monkeypatch.setattr(arch_cli, "ARCHITECTURE_DOC_PATH", stale_doc)
+    assert arch_cli.main(["--check-doc"]) == 1
+
+    xray = format_xray_report()
+    assert "=== At-a-Glance Structural Scorecard ===" in xray
+    assert "=== Restructuring Hotspots ===" in xray
 
 
 def _callable_convention_violations(qname: str, sig: inspect.Signature) -> list[str]:

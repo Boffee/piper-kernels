@@ -7,8 +7,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-import torch
-
 from piper_kernels._triton.amd_compiler_workarounds import LDS_ONLY_FENCE_ATTRS
 from piper_kernels._triton.runtime import device_context
 from piper_kernels.attention._piper.contracts import MEAN_ROUTING as _MEAN_ROUTING
@@ -87,22 +85,7 @@ def build_key_kernel_options(
     }
 
 
-def check_operands_aligned(
-    input_qdata: torch.Tensor,
-    weight_qdata: torch.Tensor,
-    *,
-    storage_sequence_length: int,
-    rotary_dim: int = 0,
-    head_dim: int = 128,
-) -> bool:
-    """Return whether operands are contiguous and fit signed 32-bit buffer offsets."""
-    return gluon_host.operands_aligned(
-        input_qdata,
-        weight_qdata,
-        storage_sequence_length=storage_sequence_length,
-        rotary_dim=rotary_dim,
-        head_dim=head_dim,
-    )
+check_operands_aligned = gluon_host.operands_aligned
 
 
 def launch_query(

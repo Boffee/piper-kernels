@@ -12,21 +12,22 @@ from piper_kernels._input_activations import (
     PreparedActivation,
     parse_activation,
 )
-from piper_kernels._rms_norm import Norm, NormGateType
+from piper_kernels._rms_norm.validation import Norm, NormGateType
 from piper_kernels._validation import reject_autograd
 from piper_kernels.collectives import CollectiveMailbox
 from piper_kernels.weights._dispatch import QuantizedWeight
 
 from . import dispatch
+from ._common import (
+    autocast_effective_dtype,
+    cast_for_autocast,
+    linear_autocast_dtype,
+)
 from .validation import (
     LinearProjectionSpec,
     ValidatedProjectionSpec,
-    autocast_effective_dtype,
-    cast_for_autocast,
     check_norm_options,
-    linear_autocast_dtype,
     normalize_projection,
-    parse_collective_spec,
     parse_norm_spec,
     validate_input_metadata,
     validate_multi_linear,
@@ -187,7 +188,7 @@ def prepare_input(  # noqa: PLR0913 - public input-preparation signature
         if has_norm_or_residual
         else None
     )
-    collective_spec = parse_collective_spec(
+    collective_spec = dispatch.parse_collective_spec(
         converted_input,
         mailbox=mailbox,
         collective_timeout_ns=collective_timeout_ns,
@@ -370,7 +371,7 @@ def linear_projections(
         if has_norm_or_residual
         else None
     )
-    collective_spec = parse_collective_spec(
+    collective_spec = dispatch.parse_collective_spec(
         converted_input,
         mailbox=mailbox,
         collective_timeout_ns=collective_timeout_ns,

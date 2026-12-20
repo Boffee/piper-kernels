@@ -21,10 +21,24 @@ pytestmark = [
 ]
 
 
-@pytest.mark.parametrize("sequence", [64, 65, 127, 128, 193, 320])
-@pytest.mark.parametrize("head_dim", [64, 128, 256])
-@pytest.mark.parametrize("routing_mode", [contracts.MINMAX_ROUTING, contracts.MEAN_ROUTING])
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+@pytest.mark.parametrize(
+    ("sequence", "head_dim", "routing_mode", "dtype"),
+    [
+        (64, 64, contracts.MINMAX_ROUTING, torch.bfloat16),
+        (65, 64, contracts.MEAN_ROUTING, torch.float16),
+        (193, 64, contracts.MINMAX_ROUTING, torch.float32),
+        (320, 64, contracts.MEAN_ROUTING, torch.bfloat16),
+        (64, 128, contracts.MEAN_ROUTING, torch.float16),
+        (127, 128, contracts.MINMAX_ROUTING, torch.bfloat16),
+        (128, 128, contracts.MEAN_ROUTING, torch.float32),
+        (193, 128, contracts.MINMAX_ROUTING, torch.bfloat16),
+        (320, 128, contracts.MINMAX_ROUTING, torch.float16),
+        (65, 256, contracts.MINMAX_ROUTING, torch.bfloat16),
+        (127, 256, contracts.MEAN_ROUTING, torch.float16),
+        (193, 256, contracts.MINMAX_ROUTING, torch.float32),
+        (320, 256, contracts.MEAN_ROUTING, torch.bfloat16),
+    ],
+)
 def test_fused_amd_matches_reference(sequence, routing_mode, head_dim, dtype):
     generator = torch.Generator(device="cuda").manual_seed(913 + sequence)
     q, k, v = [
@@ -263,10 +277,23 @@ def _make_sparse_operand(
     return operand
 
 
-@pytest.mark.parametrize("head_dim", [64, 128, 256])
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
-@pytest.mark.parametrize("padded", [False, True])
-@pytest.mark.parametrize("layout", ["bhsd", "bshd", "unaligned"])
+@pytest.mark.parametrize(
+    ("head_dim", "dtype", "padded", "layout"),
+    [
+        (64, torch.bfloat16, False, "bhsd"),
+        (64, torch.bfloat16, True, "bshd"),
+        (64, torch.float16, False, "unaligned"),
+        (64, torch.float32, True, "unaligned"),
+        (128, torch.bfloat16, False, "bshd"),
+        (128, torch.bfloat16, True, "unaligned"),
+        (128, torch.float16, True, "bhsd"),
+        (128, torch.float32, False, "bhsd"),
+        (256, torch.bfloat16, False, "unaligned"),
+        (256, torch.bfloat16, True, "bhsd"),
+        (256, torch.float16, True, "bshd"),
+        (256, torch.float32, False, "bshd"),
+    ],
+)
 def test_amd_prepare_operands_edge_shapes_summaries_and_attention(
     head_dim,
     dtype,

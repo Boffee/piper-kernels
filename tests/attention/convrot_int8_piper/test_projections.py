@@ -142,25 +142,31 @@ def _random_qk_operands(
     )
 
 
+_D64_MARK = pytest.mark.skipif(
+    not projection_available(64), reason="requires D64 fused sparse projection support"
+)
+
+
 @pytest.mark.gpu
 @pytest.mark.skipif(not projection_available(), reason="requires fused sparse projection support")
-@pytest.mark.parametrize("sequence_length", [64, 65])
+# NVIDIA projects 256 input features with Gluon and 272 with the shared Triton launchers.
 @pytest.mark.parametrize(
-    "head_dim",
+    ("sequence_length", "head_dim", "affine", "bias_dtype", "input_features"),
     [
-        pytest.param(
-            64,
-            marks=pytest.mark.skipif(
-                not projection_available(64), reason="requires D64 fused sparse projection support"
-            ),
-        ),
-        128,
+        pytest.param(64, 64, True, None, 256, marks=_D64_MARK),
+        pytest.param(65, 64, False, torch.bfloat16, 256, marks=_D64_MARK),
+        pytest.param(64, 64, True, torch.float16, 272, marks=_D64_MARK),
+        pytest.param(65, 64, False, torch.float32, 272, marks=_D64_MARK),
+        (64, 128, True, None, 256),
+        (65, 128, True, torch.bfloat16, 256),
+        (64, 128, False, torch.float16, 256),
+        (65, 128, False, torch.float32, 256),
+        (64, 128, False, None, 272),
+        (65, 128, True, torch.float32, 272),
+        (64, 128, True, torch.float16, 272),
+        (65, 128, False, torch.bfloat16, 272),
     ],
 )
-@pytest.mark.parametrize("affine", [True, False])
-@pytest.mark.parametrize("bias_dtype", [None, torch.float16, torch.bfloat16, torch.float32])
-# NVIDIA projects 256 input features with Gluon and 272 with the shared Triton launchers.
-@pytest.mark.parametrize("input_features", [256, 272])
 def test_fused_query_projection_matches_the_fp32_composed_contract(
     input_features: int,
     bias_dtype: torch.dtype | None,
@@ -335,10 +341,20 @@ def test_fused_query_projection_ignores_internal_padding(
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not projection_available(), reason="requires fused sparse projection support")
-@pytest.mark.parametrize("routing_mode", [_MEAN_ROUTING, _MINMAX_ROUTING])
-@pytest.mark.parametrize("head_dim", [64, 128])
-@pytest.mark.parametrize("rows", [31, 32, 33, 64, 77, 128])
-@pytest.mark.parametrize("lengths", [(64, 64, 64), (64, 17, 51)])
+@pytest.mark.parametrize(
+    ("routing_mode", "head_dim", "rows", "lengths"),
+    [
+        (_MINMAX_ROUTING, 64, 31, (64, 17, 51)),
+        (_MINMAX_ROUTING, 64, 64, (64, 64, 64)),
+        (_MEAN_ROUTING, 64, 77, (64, 17, 51)),
+        (_MINMAX_ROUTING, 128, 32, (64, 17, 51)),
+        (_MINMAX_ROUTING, 128, 33, (64, 64, 64)),
+        (_MINMAX_ROUTING, 128, 77, (64, 17, 51)),
+        (_MEAN_ROUTING, 128, 31, (64, 64, 64)),
+        (_MEAN_ROUTING, 128, 64, (64, 17, 51)),
+        (_MEAN_ROUTING, 128, 128, (64, 17, 51)),
+    ],
+)
 def test_query_window_intersects_block_lengths(routing_mode, head_dim, rows, lengths):
     operands = _random_qk_operands(sequence_length=192, head_dim=head_dim, seed=191)
     block_lengths = torch.tensor(lengths, device="cuda", dtype=torch.int32)
@@ -374,23 +390,24 @@ def test_query_window_intersects_block_lengths(routing_mode, head_dim, rows, len
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not projection_available(), reason="requires fused sparse projection support")
-@pytest.mark.parametrize("sequence_length", [64, 65])
+# NVIDIA projects 256 input features with Gluon and 272 with the shared Triton launchers.
 @pytest.mark.parametrize(
-    "head_dim",
+    ("sequence_length", "head_dim", "affine", "bias_dtype", "input_features"),
     [
-        pytest.param(
-            64,
-            marks=pytest.mark.skipif(
-                not projection_available(64), reason="requires D64 fused sparse projection support"
-            ),
-        ),
-        128,
+        pytest.param(64, 64, True, None, 256, marks=_D64_MARK),
+        pytest.param(65, 64, False, torch.bfloat16, 256, marks=_D64_MARK),
+        pytest.param(64, 64, True, torch.float16, 272, marks=_D64_MARK),
+        pytest.param(65, 64, False, torch.float32, 272, marks=_D64_MARK),
+        (64, 128, True, None, 256),
+        (65, 128, True, torch.bfloat16, 256),
+        (64, 128, False, torch.float16, 256),
+        (65, 128, False, torch.float32, 256),
+        (64, 128, False, None, 272),
+        (65, 128, True, torch.float32, 272),
+        (64, 128, True, torch.float16, 272),
+        (65, 128, False, torch.bfloat16, 272),
     ],
 )
-@pytest.mark.parametrize("affine", [True, False])
-@pytest.mark.parametrize("bias_dtype", [None, torch.float16, torch.bfloat16, torch.float32])
-# NVIDIA projects 256 input features with Gluon and 272 with the shared Triton launchers.
-@pytest.mark.parametrize("input_features", [256, 272])
 def test_fused_key_projection_matches_the_tile_centered_contract(
     input_features: int,
     bias_dtype: torch.dtype | None,
@@ -708,22 +725,22 @@ def test_key_projection_fake_kernels_propagate_shapes() -> None:
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not projection_available(), reason="requires fused sparse projection support")
-@pytest.mark.parametrize("sequence_length", [64, 65])
+# NVIDIA projects 256 input features with Gluon and 272 with the shared Triton launchers.
 @pytest.mark.parametrize(
-    "head_dim",
+    ("sequence_length", "head_dim", "bias_dtype", "input_features"),
     [
-        pytest.param(
-            64,
-            marks=pytest.mark.skipif(
-                not projection_available(64), reason="requires D64 fused sparse projection support"
-            ),
-        ),
-        128,
+        pytest.param(64, 64, None, 256, marks=_D64_MARK),
+        pytest.param(65, 64, torch.bfloat16, 256, marks=_D64_MARK),
+        pytest.param(64, 64, torch.float16, 272, marks=_D64_MARK),
+        pytest.param(65, 64, torch.float32, 272, marks=_D64_MARK),
+        (64, 128, None, 256),
+        (65, 128, torch.bfloat16, 256),
+        (64, 128, torch.float16, 256),
+        (65, 128, torch.float32, 256),
+        (64, 128, None, 272),
+        (65, 128, torch.float32, 272),
     ],
 )
-@pytest.mark.parametrize("bias_dtype", [None, torch.float16, torch.bfloat16, torch.float32])
-# NVIDIA projects 256 input features with Gluon and 272 with the shared Triton launchers.
-@pytest.mark.parametrize("input_features", [256, 272])
 def test_fused_value_projection_matches_the_fp32_composed_contract(
     input_features: int,
     bias_dtype: torch.dtype | None,

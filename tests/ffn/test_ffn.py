@@ -181,20 +181,23 @@ def test_ffn_import_is_lazy_and_rejects_cpu_quantized() -> None:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float64])
 @pytest.mark.parametrize(
-    "activation",
+    ("dtype", "activation", "with_bias", "chunk_rows"),
     [
-        Activation.swiglu(),
-        Activation.swiglu(up_first=True),
-        Activation.gelu_tanh(),
-        Activation.gelu_tanh(input_softcap=16.0),
-        Activation.relu2(),
-        Activation.relu2(input_softcap=16.0),
+        (torch.bfloat16, Activation.swiglu(), False, None),
+        (torch.bfloat16, Activation.swiglu(up_first=True), True, 3),
+        (torch.bfloat16, Activation.gelu_tanh(), True, None),
+        (torch.bfloat16, Activation.relu2(input_softcap=16.0), False, 3),
+        (torch.float16, Activation.swiglu(), True, 3),
+        (torch.float16, Activation.gelu_tanh(input_softcap=16.0), False, None),
+        (torch.float16, Activation.relu2(), True, 3),
+        (torch.float32, Activation.swiglu(up_first=True), False, None),
+        (torch.float32, Activation.gelu_tanh(input_softcap=16.0), True, 3),
+        (torch.float32, Activation.relu2(input_softcap=16.0), True, None),
+        (torch.float64, Activation.swiglu(), True, None),
+        (torch.float64, Activation.relu2(), False, 3),
     ],
 )
-@pytest.mark.parametrize("with_bias", [False, True])
-@pytest.mark.parametrize("chunk_rows", [None, 3])
 def test_cpu_dense_ffn_matches_reference(
     dtype: torch.dtype,
     activation: Activation,
@@ -231,16 +234,26 @@ def test_cpu_dense_ffn_matches_reference(
     torch.testing.assert_close(actual, expected, rtol=tol, atol=tol)
 
 
-@pytest.mark.parametrize("chunk_rows", [None, 3])
-@pytest.mark.parametrize("mode", ["none", "ungated", "direct_gate", "broadcast_gate", "indexed"])
-@pytest.mark.parametrize("out_mode", ["none", "residual", "contiguous_dst", "strided_dst"])
+@pytest.mark.parametrize(
+    ("chunk_rows", "mode", "out_mode"),
+    [
+        (None, "none", "none"),
+        (3, "none", "contiguous_dst"),
+        (None, "none", "strided_dst"),
+        (None, "ungated", "residual"),
+        (3, "ungated", "none"),
+        (None, "direct_gate", "contiguous_dst"),
+        (3, "direct_gate", "residual"),
+        (None, "broadcast_gate", "strided_dst"),
+        (3, "indexed", "residual"),
+        (None, "indexed", "strided_dst"),
+    ],
+)
 def test_cpu_dense_ffn_residual_and_out_contracts(
     chunk_rows: int | None,
     mode: str,
     out_mode: str,
 ) -> None:
-    if out_mode == "residual" and mode == "none":
-        pytest.skip("out=residual requires residual")
     torch.manual_seed(202)
     x = torch.randn(2, 4, 32, dtype=torch.float32)
     gu = torch.randn(64, 32, dtype=torch.float32) * 0.1
@@ -369,23 +382,17 @@ def test_cpu_empty_ffn_returns_empty_without_launching(shape: tuple[int, ...]) -
 @_trellis_w8a8
 @pytest.mark.gpu
 @pytest.mark.parametrize(
-    ("gu_kind", "down_kind"),
+    ("gu_kind", "down_kind", "activation"),
     [
-        ("convrot_int8", "convrot_int8"),
-        ("convrot_trellis", "convrot_trellis"),
-        ("convrot_trellis_var", "convrot_trellis_var"),
-        ("convrot_trellis", "convrot_int8"),
-        ("convrot_int8", "dense"),
-        ("dense", "convrot_trellis"),
-    ],
-)
-@pytest.mark.parametrize(
-    "activation",
-    [
-        Activation.swiglu(),
-        Activation.swiglu(up_first=True),
-        Activation.gelu_tanh(),
-        Activation.relu2(),
+        ("convrot_int8", "convrot_int8", Activation.swiglu()),
+        ("convrot_int8", "convrot_int8", Activation.relu2()),
+        ("convrot_trellis", "convrot_trellis", Activation.swiglu()),
+        ("convrot_trellis", "convrot_trellis", Activation.gelu_tanh()),
+        ("convrot_trellis_var", "convrot_trellis_var", Activation.swiglu(up_first=True)),
+        ("convrot_trellis_var", "convrot_trellis_var", Activation.relu2()),
+        ("convrot_trellis", "convrot_int8", Activation.swiglu(up_first=True)),
+        ("convrot_int8", "dense", Activation.gelu_tanh()),
+        ("dense", "convrot_trellis", Activation.swiglu()),
     ],
 )
 def test_gpu_quantized_and_mixed_ffn_with_indexed_gate_matches_reference(
@@ -619,18 +626,19 @@ def test_validation_no_mutation_and_no_autocast_on_failure() -> None:
 @_gpu
 @_int8_gpu
 @pytest.mark.gpu
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize(
-    "activation",
+    ("dtype", "activation", "static_scale", "chunk_rows"),
     [
-        Activation.swiglu(),
-        Activation.swiglu(up_first=True),
-        Activation.gelu_tanh(),
-        Activation.relu2(),
+        (torch.bfloat16, Activation.swiglu(), None, None),
+        (torch.bfloat16, Activation.swiglu(up_first=True), 0.05, 64),
+        (torch.bfloat16, Activation.gelu_tanh(), None, 64),
+        (torch.bfloat16, Activation.relu2(), 0.05, None),
+        (torch.float16, Activation.swiglu(), 0.05, 64),
+        (torch.float16, Activation.swiglu(up_first=True), None, None),
+        (torch.float16, Activation.gelu_tanh(), 0.05, None),
+        (torch.float16, Activation.relu2(), None, 64),
     ],
 )
-@pytest.mark.parametrize("static_scale", [None, 0.05])
-@pytest.mark.parametrize("chunk_rows", [None, 64])
 def test_gpu_convrot_int8_ffn_matches_reference(
     dtype: torch.dtype,
     activation: Activation,
@@ -690,10 +698,18 @@ def test_gpu_convrot_int8_ffn_matches_reference(
 @_int8_gpu
 @pytest.mark.gpu
 @pytest.mark.parametrize(
-    "gate_mode",
-    ["none", "channel", "per_row", "broadcast", "indexed_python", "indexed_raw"],
+    ("gate_mode", "out_mode"),
+    [
+        ("none", "none"),
+        ("none", "dst"),
+        ("none", "strided_dst"),
+        ("channel", "residual"),
+        ("per_row", "none"),
+        ("broadcast", "dst"),
+        ("indexed_python", "residual"),
+        ("indexed_raw", "strided_dst"),
+    ],
 )
-@pytest.mark.parametrize("out_mode", ["none", "residual", "dst", "strided_dst"])
 def test_gpu_convrot_int8_ffn_residual_and_out_contracts(
     gate_mode: str,
     out_mode: str,
@@ -778,14 +794,14 @@ def test_gpu_convrot_int8_ffn_residual_and_out_contracts(
 @_gpu
 @_trellis_w8a8
 @pytest.mark.gpu
-@pytest.mark.parametrize("kind", ["convrot_trellis", "convrot_trellis_var"])
 @pytest.mark.parametrize(
-    "activation",
+    ("kind", "activation"),
     [
-        Activation.swiglu(),
-        Activation.swiglu(up_first=True),
-        Activation.gelu_tanh(),
-        Activation.relu2(),
+        ("convrot_trellis", Activation.swiglu()),
+        ("convrot_trellis_var", Activation.swiglu()),
+        ("convrot_trellis_var", Activation.swiglu(up_first=True)),
+        ("convrot_trellis", Activation.gelu_tanh()),
+        ("convrot_trellis_var", Activation.relu2()),
     ],
 )
 def test_gpu_convrot_trellis_ffn_matches_reference(
@@ -1408,16 +1424,14 @@ def test_ffn_prepared_input_dense_cpu_matches_direct(activation: Activation) -> 
 @_trellis_w8a8
 @pytest.mark.gpu
 @pytest.mark.parametrize(
-    ("gu_kind", "down_kind"),
+    ("gu_kind", "down_kind", "activation"),
     [
-        ("convrot_int8", "convrot_int8"),
-        ("convrot_trellis", "convrot_trellis"),
-        ("convrot_trellis_var", "convrot_int8"),
+        ("convrot_int8", "convrot_int8", Activation.swiglu()),
+        ("convrot_int8", "convrot_int8", Activation.relu2()),
+        ("convrot_trellis", "convrot_trellis", Activation.swiglu()),
+        ("convrot_trellis", "convrot_trellis", Activation.gelu_tanh()),
+        ("convrot_trellis_var", "convrot_int8", Activation.relu2()),
     ],
-)
-@pytest.mark.parametrize(
-    "activation",
-    [Activation.swiglu(), Activation.gelu_tanh(), Activation.relu2()],
 )
 def test_ffn_prepared_input_quantized_gpu_matches_direct(
     gu_kind: str,

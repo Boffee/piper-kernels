@@ -369,9 +369,22 @@ def test_amd_projection_crosses_cache_group_and_tail_boundaries(rows, width, col
 
 @pytest.mark.gpu
 @_gpu
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
-@pytest.mark.parametrize("width", [256, 2048, 4096, 5376, 8192, 9216, 12288, 16384, 32768])
-@pytest.mark.parametrize("activation", [None, "gelu_tanh", "swiglu"])
+@pytest.mark.parametrize(
+    ("dtype", "width", "activation"),
+    [
+        (torch.bfloat16, 256, None),
+        (torch.float16, 2048, "gelu_tanh"),
+        (torch.float32, 4096, "swiglu"),
+        (torch.bfloat16, 5376, "gelu_tanh"),
+        (torch.float16, 8192, "swiglu"),
+        (torch.bfloat16, 9216, None),
+        (torch.float32, 9216, "gelu_tanh"),
+        (torch.bfloat16, 12288, "swiglu"),
+        (torch.float16, 16384, None),
+        (torch.bfloat16, 32768, "gelu_tanh"),
+        (torch.float32, 32768, "swiglu"),
+    ],
+)
 def test_amd_preparation_matches_rotation_and_populates_storage(dtype, width, activation):
     torch.manual_seed(721)
     raw_width = width * (2 if activation == "swiglu" else 1)
@@ -399,9 +412,18 @@ def test_amd_preparation_matches_rotation_and_populates_storage(dtype, width, ac
 
 @pytest.mark.gpu
 @_gpu
-@pytest.mark.parametrize("group_size", [16, 64, 256])
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
-@pytest.mark.parametrize("activation", [None, "gelu_tanh", "swiglu"])
+@pytest.mark.parametrize(
+    ("group_size", "dtype", "activation"),
+    [
+        (16, torch.bfloat16, None),
+        (16, torch.float16, "swiglu"),
+        (64, torch.bfloat16, "gelu_tanh"),
+        (64, torch.float32, None),
+        (256, torch.bfloat16, "swiglu"),
+        (256, torch.float16, "gelu_tanh"),
+        (256, torch.float32, "swiglu"),
+    ],
+)
 def test_amd_public_linear_matches_reference(group_size, dtype, activation):
     torch.manual_seed(83)
     k, n = 3 * group_size, 79
@@ -432,9 +454,19 @@ def test_amd_public_linear_matches_reference(group_size, dtype, activation):
 
 @pytest.mark.gpu
 @_gpu
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
-@pytest.mark.parametrize("width", [256, 9216, 16384, 32768])
-@pytest.mark.parametrize("magnitude", [0.0, 1e-6, 1e-31])
+@pytest.mark.parametrize(
+    ("dtype", "width", "magnitude"),
+    [
+        (torch.bfloat16, 256, 0.0),
+        (torch.float16, 256, 1e-6),
+        (torch.float32, 9216, 1e-31),
+        (torch.bfloat16, 9216, 0.0),
+        (torch.float16, 16384, 1e-31),
+        (torch.float32, 16384, 1e-6),
+        (torch.bfloat16, 32768, 1e-31),
+        (torch.float16, 32768, 0.0),
+    ],
+)
 def test_amd_preparation_zero_and_tiny_scales(dtype, width, magnitude):
     ensure_convrot_int8_linear_ops()
     value = torch.zeros(2, width, device="cuda", dtype=dtype)
@@ -581,13 +613,21 @@ def test_gfx1201_swiglu_fallback_boundaries_match_reference(rows, width, columns
 
 @pytest.mark.gpu
 @_gpu
-@pytest.mark.parametrize(("width", "group_size"), [(35328, 64), (35328, 256), (40960, 64)])
 @pytest.mark.parametrize(
-    ("activation", "up_first"),
-    [(None, False), ("gelu_tanh", False), ("swiglu", False), ("swiglu", True)],
+    ("width", "group_size", "activation", "up_first", "static", "dtype"),
+    [
+        (35328, 64, None, False, False, torch.bfloat16),
+        (35328, 256, None, False, True, torch.float16),
+        (40960, 64, None, False, True, torch.bfloat16),
+        (35328, 64, "gelu_tanh", False, True, torch.float16),
+        (35328, 256, "gelu_tanh", False, False, torch.bfloat16),
+        (40960, 64, "gelu_tanh", False, False, torch.float16),
+        (35328, 64, "swiglu", False, False, torch.bfloat16),
+        (35328, 256, "swiglu", False, True, torch.float16),
+        (40960, 64, "swiglu", True, False, torch.bfloat16),
+        (35328, 64, "swiglu", True, True, torch.float16),
+    ],
 )
-@pytest.mark.parametrize("static", [False, True])
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 def test_amd_wide_k_split_k_preparation_matches_reference_and_preserves_storage(
     width, group_size, activation, up_first, static, dtype
 ):

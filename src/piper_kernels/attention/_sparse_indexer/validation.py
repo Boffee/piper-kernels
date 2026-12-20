@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import torch
 
-from piper_kernels._rms_norm import Norm, validate_norm_instance
+from piper_kernels._rms_norm.validation import Norm, validate_norm_instance
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels._validation import (
     INT64_MAX,

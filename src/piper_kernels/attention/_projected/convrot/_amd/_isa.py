@@ -68,11 +68,6 @@ class ProjectionRuleLike[ConfigT](Protocol):
     def gluon_eligible(self) -> bool | None: ...
 
 
-def supports_head_dim(head_dim: int) -> bool:
-    """Head widths handled by the RDNA4 projection schedules."""
-    return head_dim in (64, 128)
-
-
 def supports_gluon(
     operation: ProjectionOperation,
     *,
@@ -254,7 +249,6 @@ __all__ = [
     "ProjectionRuleLike",
     "match_projection_rule",
     "supports_gluon",
-    "supports_head_dim",
     "validate_projection_config",
     "validate_projection_stage",
 ]

@@ -5,7 +5,7 @@ from __future__ import annotations
 import torch
 
 from piper_kernels._validation import validate_positive_finite_float
-from piper_kernels.ops._linear.validation import validate_bias_dtype
+from piper_kernels.ops._linear._common import validate_bias_dtype
 
 _SUPPORTED_NORM_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 

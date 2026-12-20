@@ -10,6 +10,7 @@ from piper_kernels._input_activations import (
 from piper_kernels._rms_norm import Norm, NormGateType, rms_norm
 from piper_kernels._triton.runtime import GraphWorkspace
 
+from ._candidate_selector import candidate_selector
 from ._conv3d import SpatialPaddingMode, conv3d
 from ._dynamic_conv import grouped_dynamic_conv1d
 from ._ffn import ffn
@@ -43,6 +44,7 @@ __all__ = [
     "PreparedActivationFormat",
     "ResidualScaleMode",
     "SpatialPaddingMode",
+    "candidate_selector",
     "causal_conv1d",
     "conv3d",
     "ffn",

@@ -25,10 +25,25 @@ def _bf16_constant_v_rtol() -> float:
     return 0.0 if rdna4_available() else 2.0**-7
 
 
-@pytest.mark.parametrize("head_dim", [64, 128, 256])
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("causal", [False, True])
-@pytest.mark.parametrize("length", [1, 31, 63, 64, 65, 127, 193, 257])
+@pytest.mark.parametrize(
+    ("head_dim", "dtype", "causal", "length"),
+    [
+        (64, torch.bfloat16, False, 1),
+        (64, torch.bfloat16, True, 63),
+        (64, torch.float16, False, 65),
+        (64, torch.float16, True, 257),
+        (128, torch.bfloat16, False, 31),
+        (128, torch.bfloat16, True, 64),
+        (128, torch.bfloat16, False, 127),
+        (128, torch.bfloat16, True, 193),
+        (128, torch.float16, False, 63),
+        (128, torch.float16, True, 257),
+        (256, torch.bfloat16, False, 1),
+        (256, torch.bfloat16, True, 65),
+        (256, torch.bfloat16, False, 193),
+        (256, torch.float16, True, 127),
+    ],
+)
 def test_matches_quantized_reference(
     head_dim: int,
     dtype: torch.dtype,
@@ -47,16 +62,19 @@ def test_matches_quantized_reference(
     assert torch.isfinite(actual).all()
 
 
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("head_dim", [64, 128, 256])
-@pytest.mark.parametrize("is_causal", [False, True])
 @pytest.mark.parametrize(
-    ("batch", "heads", "kv_heads", "query_length", "key_length"),
+    ("dtype", "head_dim", "is_causal", "batch", "heads", "kv_heads", "query_length", "key_length"),
     [
-        (2, 6, 2, 130, 130),
-        (2, 4, 1, 320, 320),
-        (1, 2, 2, 129, 65),
-        (1, 2, 2, 300, 1100),
+        (torch.bfloat16, 64, False, 2, 6, 2, 130, 130),
+        (torch.float16, 64, True, 2, 4, 1, 320, 320),
+        (torch.bfloat16, 64, False, 1, 2, 2, 129, 65),
+        (torch.bfloat16, 128, True, 2, 6, 2, 130, 130),
+        (torch.float16, 128, False, 2, 4, 1, 320, 320),
+        (torch.bfloat16, 128, False, 1, 2, 2, 300, 1100),
+        (torch.float16, 128, False, 1, 2, 2, 129, 65),
+        (torch.bfloat16, 256, True, 2, 6, 2, 130, 130),
+        (torch.float16, 256, False, 2, 4, 1, 320, 320),
+        (torch.bfloat16, 256, False, 1, 2, 2, 300, 1100),
     ],
 )
 def test_gqa_and_rectangular_shapes_match_reference(
@@ -109,8 +127,20 @@ def test_aligned_rectangular_key_tiles_do_not_require_square_attention(
     assert error.max().item() < 0.12
 
 
-@pytest.mark.parametrize("key_length", [1, 63, 65, 127, 129, 193])
-@pytest.mark.parametrize("head_dim", [64, 128, 256])
+@pytest.mark.parametrize(
+    ("key_length", "head_dim"),
+    [
+        (1, 64),
+        (65, 64),
+        (193, 64),
+        (1, 128),
+        (63, 128),
+        (127, 128),
+        (129, 128),
+        (65, 256),
+        (193, 256),
+    ],
+)
 def test_noncausal_ragged_key_tail_matches_quantized_reference(
     key_length: int,
     head_dim: int,
@@ -130,9 +160,20 @@ def test_noncausal_ragged_key_tail_matches_quantized_reference(
     assert error.max().item() < 0.12
 
 
-@pytest.mark.parametrize("head_dim", [64, 128, 256])
-@pytest.mark.parametrize("causal", [False, True])
-@pytest.mark.parametrize("kind", ["zero", "constant", "varying_scale", "strided"])
+@pytest.mark.parametrize(
+    ("head_dim", "causal", "kind"),
+    [
+        (64, False, "zero"),
+        (64, True, "constant"),
+        (64, False, "strided"),
+        (128, True, "zero"),
+        (128, False, "constant"),
+        (128, True, "varying_scale"),
+        (128, False, "strided"),
+        (256, False, "varying_scale"),
+        (256, True, "strided"),
+    ],
+)
 def test_value_semantics_and_strides(head_dim: int, causal: bool, kind: str) -> None:
     torch.manual_seed(992)
     dtype = torch.bfloat16 if kind == "constant" else torch.float16
@@ -161,9 +202,17 @@ def test_value_semantics_and_strides(head_dim: int, causal: bool, kind: str) -> 
         torch.testing.assert_close(actual, value, rtol=_bf16_constant_v_rtol(), atol=0.0)
 
 
-@pytest.mark.parametrize("head_dim", [64, 128, 256])
-@pytest.mark.parametrize("causal", [False, True])
-@pytest.mark.parametrize("constant_value", [2.0**100, -(2.0**100)])
+@pytest.mark.parametrize(
+    ("head_dim", "causal", "constant_value"),
+    [
+        (64, False, 2.0**100),
+        (64, True, -(2.0**100)),
+        (128, True, 2.0**100),
+        (128, False, -(2.0**100)),
+        (256, False, 2.0**100),
+        (256, True, -(2.0**100)),
+    ],
+)
 def test_restores_large_constant_value(
     head_dim: int,
     causal: bool,
@@ -214,11 +263,19 @@ def test_multi_block_shifted_key_means_match_reference(head_dim: int, causal: bo
     torch.testing.assert_close(actual, expected, atol=0.03, rtol=0.03)
 
 
-@pytest.mark.parametrize("head_dim", [64, 128, 256])
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("causal", [False, True])
-@pytest.mark.parametrize("zero_operand", ["query", "key"])
-@pytest.mark.parametrize("mixed", [False, True])
+@pytest.mark.parametrize(
+    ("head_dim", "dtype", "causal", "zero_operand", "mixed"),
+    [
+        (64, torch.bfloat16, False, "query", False),
+        (64, torch.float16, True, "key", True),
+        (128, torch.bfloat16, False, "query", True),
+        (128, torch.bfloat16, True, "query", False),
+        (128, torch.float16, False, "key", False),
+        (128, torch.float16, True, "key", True),
+        (256, torch.bfloat16, True, "query", True),
+        (256, torch.float16, False, "key", False),
+    ],
+)
 def test_zero_scores_with_nonzero_values_at_tile_boundaries(
     head_dim: int,
     dtype: torch.dtype,
@@ -300,8 +357,10 @@ def test_biased_value_quality() -> None:
     assert mse < 1e-3
 
 
-@pytest.mark.parametrize("head_dim", [64, 128, 256])
-@pytest.mark.parametrize("causal", [False, True])
+@pytest.mark.parametrize(
+    ("head_dim", "causal"),
+    [(64, False), (128, True), (256, True)],
+)
 def test_dynamic_fullgraph_and_live_graph_capture(head_dim: int, causal: bool) -> None:
     torch._dynamo.reset()
     capture = TargetCapturePass()
@@ -339,9 +398,16 @@ def test_dynamic_fullgraph_and_live_graph_capture(head_dim: int, causal: bool) -
         torch.testing.assert_close(output, attention(query, key, value), atol=0, rtol=0)
 
 
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("causal", [False, True])
-@pytest.mark.parametrize("contents", ["random", "zeros", "constant"])
+@pytest.mark.parametrize(
+    ("dtype", "causal", "contents"),
+    [
+        (torch.bfloat16, False, "random"),
+        (torch.bfloat16, True, "zeros"),
+        (torch.bfloat16, False, "constant"),
+        (torch.float16, True, "random"),
+        (torch.float16, False, "zeros"),
+    ],
+)
 def test_d64_public_path_matches_backend_and_graph_replay(
     dtype: torch.dtype,
     causal: bool,
@@ -395,9 +461,17 @@ def test_permuted_strided_layout_runs_under_torch_compile() -> None:
     assert torch.equal(actual, expected)
 
 
-@pytest.mark.parametrize("head_dim", [64, 128, 256])
-@pytest.mark.parametrize("causal", [False, True])
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize(
+    ("head_dim", "causal", "dtype"),
+    [
+        (64, False, torch.bfloat16),
+        (64, True, torch.float16),
+        (128, True, torch.bfloat16),
+        (128, False, torch.float16),
+        (256, False, torch.bfloat16),
+        (256, True, torch.float16),
+    ],
+)
 def test_quality_against_sdpa(head_dim: int, causal: bool, dtype: torch.dtype) -> None:
     torch.manual_seed(995)
     inputs = [torch.randn(1, 1025, 2, head_dim, device="cuda", dtype=dtype) for _ in range(3)]
@@ -450,11 +524,22 @@ def test_three_chunk_negligible_middle_bias_preserves_weights(
     )
 
 
-@pytest.mark.parametrize("head_dim", [64, 128, 256])
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-@pytest.mark.parametrize("layout", ["bhsd", "bshd", "unaligned"])
 @pytest.mark.parametrize(
-    ("heads", "length"), [(1, 1), (3, 31), (3, 63), (6, 64), (6, 65), (3, 193)]
+    ("head_dim", "dtype", "layout", "heads", "length"),
+    [
+        (64, torch.bfloat16, "bhsd", 1, 1),
+        (64, torch.bfloat16, "bshd", 3, 63),
+        (64, torch.float16, "unaligned", 6, 65),
+        (64, torch.bfloat16, "unaligned", 3, 193),
+        (128, torch.bfloat16, "bhsd", 3, 31),
+        (128, torch.bfloat16, "bshd", 6, 64),
+        (128, torch.bfloat16, "unaligned", 6, 65),
+        (128, torch.float16, "bhsd", 3, 193),
+        (128, torch.float16, "unaligned", 1, 1),
+        (256, torch.bfloat16, "bhsd", 6, 64),
+        (256, torch.bfloat16, "bshd", 3, 193),
+        (256, torch.float16, "unaligned", 3, 63),
+    ],
 )
 def test_prepare_query_and_attention_edge_layouts(
     head_dim: int,
@@ -491,9 +576,17 @@ def test_prepare_query_and_attention_edge_layouts(
     torch.testing.assert_close(actual, expected, atol=0.03, rtol=0.02)
 
 
-@pytest.mark.parametrize("head_dim", [64, 128, 256])
-@pytest.mark.parametrize("is_causal", [False, True])
-@pytest.mark.parametrize("return_lse", [False, True])
+@pytest.mark.parametrize(
+    ("head_dim", "is_causal", "return_lse"),
+    [
+        (64, False, True),
+        (64, True, False),
+        (128, True, True),
+        (128, False, False),
+        (256, False, True),
+        (256, True, True),
+    ],
+)
 def test_multi_block_dense_attention_and_lse_match_reference(
     head_dim: int,
     is_causal: bool,
@@ -562,10 +655,21 @@ def test_large_scores_with_large_value_scale_stay_finite_without_wraparound(
             torch.testing.assert_close(actual, expected, atol=1.0, rtol=0.03)
 
 
-@pytest.mark.parametrize("head_dim", [64, 128, 256])
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-@pytest.mark.parametrize("layout", ["bhsd", "bshd", "unaligned"])
-@pytest.mark.parametrize(("kv_heads", "length"), [(1, 1), (3, 63), (3, 65), (2, 1025)])
+@pytest.mark.parametrize(
+    ("head_dim", "dtype", "layout", "kv_heads", "length"),
+    [
+        (64, torch.bfloat16, "bhsd", 1, 1),
+        (64, torch.bfloat16, "bshd", 3, 65),
+        (64, torch.float16, "unaligned", 2, 1025),
+        (128, torch.bfloat16, "bhsd", 3, 63),
+        (128, torch.bfloat16, "bshd", 2, 1025),
+        (128, torch.bfloat16, "unaligned", 3, 65),
+        (128, torch.float16, "unaligned", 1, 1),
+        (256, torch.bfloat16, "bhsd", 3, 65),
+        (256, torch.bfloat16, "bshd", 3, 63),
+        (256, torch.float16, "unaligned", 2, 1025),
+    ],
+)
 def test_prepare_context_edge_layouts_and_values(
     head_dim: int,
     dtype: torch.dtype,

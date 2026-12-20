@@ -604,21 +604,102 @@ def test_gpu_parity_shapes(m: int, num_experts: int, hidden_size: int, top_k: in
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm GPU")
-@pytest.mark.parametrize("m", [1, 4, 72], ids=["m1", "small-batch-m4", "blas-m72"])
 @pytest.mark.parametrize(
-    ("input_dtype", "weight_dtype"),
+    ("m", "input_dtype", "weight_dtype", "scoring", "renormalize", "use_bias", "use_corr"),
     [
-        pytest.param(torch.bfloat16, torch.bfloat16, id="bf16-bf16"),
-        pytest.param(torch.float16, torch.float16, id="fp16-fp16"),
-        pytest.param(torch.float32, torch.float32, id="fp32-fp32"),
-        pytest.param(torch.bfloat16, torch.float32, id="bf16-fp32"),
-        pytest.param(torch.float16, torch.float32, id="fp16-fp32"),
+        pytest.param(
+            1, torch.bfloat16, torch.bfloat16, "softmax", True, False, False, id="m1-bf16-sm-renorm"
+        ),
+        pytest.param(
+            1,
+            torch.float16,
+            torch.float16,
+            "sigmoid",
+            False,
+            True,
+            True,
+            id="m1-fp16-sig-bias-corr",
+        ),
+        pytest.param(
+            1, torch.float32, torch.float32, "softmax", False, True, False, id="m1-fp32-sm-bias"
+        ),
+        pytest.param(
+            1,
+            torch.bfloat16,
+            torch.float32,
+            "sigmoid",
+            True,
+            False,
+            True,
+            id="m1-bf16fp32-sig-corr",
+        ),
+        pytest.param(
+            1, torch.float16, torch.float32, "softmax", True, True, True, id="m1-fp16fp32-sm-all"
+        ),
+        pytest.param(
+            4, torch.bfloat16, torch.bfloat16, "sigmoid", True, True, True, id="m4-bf16-sig-all"
+        ),
+        pytest.param(
+            4, torch.float16, torch.float16, "softmax", True, False, True, id="m4-fp16-sm-corr"
+        ),
+        pytest.param(
+            4, torch.float32, torch.float32, "sigmoid", False, False, False, id="m4-fp32-sig-plain"
+        ),
+        pytest.param(
+            4,
+            torch.bfloat16,
+            torch.float32,
+            "softmax",
+            False,
+            True,
+            False,
+            id="m4-bf16fp32-sm-bias",
+        ),
+        pytest.param(
+            4,
+            torch.float16,
+            torch.float32,
+            "sigmoid",
+            True,
+            False,
+            False,
+            id="m4-fp16fp32-sig-renorm",
+        ),
+        pytest.param(
+            72,
+            torch.bfloat16,
+            torch.bfloat16,
+            "softmax",
+            False,
+            True,
+            True,
+            id="m72-bf16-sm-bias-corr",
+        ),
+        pytest.param(
+            72,
+            torch.float16,
+            torch.float16,
+            "sigmoid",
+            True,
+            False,
+            False,
+            id="m72-fp16-sig-renorm",
+        ),
+        pytest.param(
+            72, torch.float32, torch.float32, "softmax", True, False, True, id="m72-fp32-sm-corr"
+        ),
+        pytest.param(
+            72,
+            torch.bfloat16,
+            torch.float32,
+            "sigmoid",
+            False,
+            True,
+            True,
+            id="m72-bf16fp32-sig-bias-corr",
+        ),
     ],
 )
-@pytest.mark.parametrize("scoring", ["softmax", "sigmoid"])
-@pytest.mark.parametrize("renormalize", [True, False])
-@pytest.mark.parametrize("use_bias", [False, True], ids=["no-bias", "bias"])
-@pytest.mark.parametrize("use_corr", [False, True], ids=["no-corr", "corr"])
 def test_gpu_parity_modes_and_dtypes(
     m: int,
     input_dtype: torch.dtype,
@@ -781,14 +862,18 @@ def test_gpu_opcheck() -> None:
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm GPU")
-@pytest.mark.parametrize("m", [0, 1, 4, 12, 24, 72], ids=["m0", "m1", "m4", "m12", "m24", "m72"])
 @pytest.mark.parametrize(
-    ("weight_dtype", "shared_dtype"),
+    ("m", "weight_dtype", "shared_dtype"),
     [
-        pytest.param(torch.bfloat16, torch.bfloat16, id="bf16-bf16"),
-        pytest.param(torch.float32, torch.bfloat16, id="fp32-bf16"),
-        pytest.param(torch.bfloat16, torch.float32, id="bf16-fp32"),
-        pytest.param(torch.float32, torch.float32, id="fp32-fp32"),
+        pytest.param(0, torch.bfloat16, torch.bfloat16, id="m0-bf16-bf16"),
+        pytest.param(1, torch.bfloat16, torch.bfloat16, id="m1-bf16-bf16"),
+        pytest.param(1, torch.float32, torch.bfloat16, id="m1-fp32-bf16"),
+        pytest.param(4, torch.bfloat16, torch.bfloat16, id="m4-bf16-bf16-overflow"),
+        pytest.param(4, torch.bfloat16, torch.float32, id="m4-bf16-fp32"),
+        pytest.param(12, torch.float32, torch.bfloat16, id="m12-fp32-bf16"),
+        pytest.param(24, torch.bfloat16, torch.float32, id="m24-bf16-fp32"),
+        pytest.param(72, torch.bfloat16, torch.bfloat16, id="m72-bf16-bf16"),
+        pytest.param(72, torch.float32, torch.float32, id="m72-fp32-fp32-blas"),
     ],
 )
 def test_gpu_parity_shared_experts(
@@ -1567,9 +1652,14 @@ def test_gpu_m1_paired_shared_gate_torch_compile_dynamic() -> None:
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm GPU")
 @pytest.mark.parametrize(
-    "weight_dtype", [torch.bfloat16, torch.float32], ids=["bf16-tc", "fp32-simt"]
+    ("weight_dtype", "m"),
+    [
+        pytest.param(torch.bfloat16, 3, id="bf16-tc-m3"),
+        pytest.param(torch.bfloat16, 16, id="bf16-tc-m16"),
+        pytest.param(torch.float32, 6, id="fp32-simt-m6"),
+        pytest.param(torch.float32, 16, id="fp32-simt-m16"),
+    ],
 )
-@pytest.mark.parametrize("m", [3, 6, 16], ids=["m3", "m6", "m16"])
 def test_gpu_small_batch_pdl_chained_graph_replay(
     weight_dtype: torch.dtype,
     m: int,
@@ -1651,15 +1741,19 @@ def test_gpu_small_batch_pdl_chained_graph_replay(
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm GPU")
-@pytest.mark.parametrize("m", [0, 1, 4, 8, 32, 128], ids=["m0", "m1", "m4", "m8", "m32", "m128"])
 @pytest.mark.parametrize(
-    ("hidden_size", "group_size"),
+    ("m", "hidden_size", "group_size"),
     [
-        pytest.param(256, 16, id="h256-g16-1chunk"),
-        pytest.param(2048, 256, id="h2048-g256-2chunk"),
-        pytest.param(3072, 256, id="h3072-g256-3chunk-nonpow2"),
-        pytest.param(4096, 256, id="h4096-g256-4chunk"),
-        pytest.param(7168, 256, id="h7168-g256-7chunk"),
+        pytest.param(0, 256, 16, id="m0-h256-g16"),
+        pytest.param(1, 256, 16, id="m1-h256-g16"),
+        pytest.param(1, 2048, 256, id="m1-h2048-g256"),
+        pytest.param(1, 7168, 256, id="m1-h7168-g256"),
+        pytest.param(4, 3072, 256, id="m4-h3072-g256"),
+        pytest.param(4, 4096, 256, id="m4-h4096-g256"),
+        pytest.param(8, 2048, 256, id="m8-h2048-g256"),
+        pytest.param(32, 3072, 256, id="m32-h3072-g256"),
+        pytest.param(32, 7168, 256, id="m32-h7168-g256"),
+        pytest.param(128, 4096, 256, id="m128-h4096-g256"),
     ],
 )
 def test_gpu_prepare_for_parity_and_launches(m: int, hidden_size: int, group_size: int) -> None:

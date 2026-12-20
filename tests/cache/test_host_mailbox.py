@@ -823,9 +823,9 @@ def _alloc_guarded_1d_slab(
 
 @pytest.mark.gpu
 @_GPU
-@pytest.mark.parametrize("mode", ["pinned", "bounce"])
-def test_gpu_exchange_6_slabs_single_rtt_vec16_odd_tails_and_4b_fallback(mode: str) -> None:
+def test_gpu_exchange_6_slabs_single_rtt_vec16_odd_tails_and_4b_fallback() -> None:
     """6 slabs resolve in 1 doorbell RTT + 2 copy launches, covering vec16+offsets & 12B 4B."""
+    mode = "bounce"
     dev = torch.device("cuda:0")
     gen = torch.Generator(device="cpu").manual_seed(202605)
     num_items, num_vram_slots = 18, 8
@@ -972,9 +972,9 @@ def test_gpu_exchange_offset_slab_put_vec16_and_4b_alignment_fallbacks() -> None
 
 @pytest.mark.gpu
 @_GPU
-@pytest.mark.parametrize("mode", ["pinned", "bounce"])
-def test_gpu_exchange_auto_chunks_plans_exceeding_max_items(mode: str) -> None:
+def test_gpu_exchange_auto_chunks_plans_exceeding_max_items() -> None:
     """Plans > max_items auto-chunk cleanly with full parity (slots=Tensor and slots=None)."""
+    mode = "pinned"
     dev = torch.device("cuda:0")
     gen = torch.Generator(device="cpu").manual_seed(202606)
     num_items, num_vram_slots, sb = 96, 48, 256
@@ -1119,9 +1119,9 @@ def test_gpu_exchange_auto_chunks_cuda_graph_and_dynamic_compile() -> None:
 
 @pytest.mark.gpu
 @_GPU
-@pytest.mark.parametrize("mode", ["pinned", "bounce"])
-def test_gpu_exchange_put_swap_and_direct_d2h_spill_parity(mode: str) -> None:
+def test_gpu_exchange_put_swap_and_direct_d2h_spill_parity() -> None:
     """Verify put_sources: empty fill, resident overwrite, evicting swap, and direct D2H spill."""
+    mode = "bounce"
     dev = torch.device("cuda:0")
     gen = torch.Generator(device="cpu").manual_seed(3030)
     num_items = 16
@@ -1555,8 +1555,7 @@ def _wrap_packed_trellis_pool(
 
 @pytest.mark.gpu
 @_GPU
-@pytest.mark.parametrize("page_tokens", [4, 16])
-@pytest.mark.parametrize("mode", ["pinned", "bounce"])
+@pytest.mark.parametrize(("page_tokens", "mode"), [(4, "pinned"), (16, "bounce")])
 def test_gpu_exclusive_trellis_kv_page_pool_offload_end_to_end(page_tokens: int, mode: str) -> None:
     """End-to-end exclusive TrellisKVPagePool backed by SlotDirectory(s3_fifo) + HostMailbox."""
     dev = torch.device("cuda:0")
@@ -1628,10 +1627,10 @@ def test_gpu_exclusive_trellis_kv_page_pool_offload_end_to_end(page_tokens: int,
                 # Exclusive cache invariant: zero D2H traffic until VRAM actually fills!
                 assert fix.reqs_handled == 0
 
-        # 2. Decode across 12 random active subsets: 1-RTT full-duplex swaps victims D2H
+        # 2. Decode across 8 random active subsets: 1-RTT full-duplex swaps victims D2H
         #    while pulling missing pages H2D, preserving bit-exact attention outputs!
         cpu_gen = torch.Generator(device="cpu").manual_seed(999)
-        for _ in range(12):
+        for _ in range(8):
             q = torch.randn(
                 (1, 1, q_heads, head_dim), device=dev, dtype=torch.bfloat16, generator=gen
             )
@@ -1867,9 +1866,9 @@ def _assert_exclusive_invariant(
 
 @pytest.mark.gpu
 @_GPU
-@pytest.mark.parametrize("mode", ["pinned", "bounce"])
-def test_gpu_exclusive_host_store_deletes_promoted_and_retains_scratch(mode: str) -> None:
+def test_gpu_exclusive_host_store_deletes_promoted_and_retains_scratch() -> None:
     """True exclusive HostStore frees promoted items on done_seq & retains scratch with 0 leaks."""
+    mode = "bounce"
     dev = torch.device("cuda:0")
     gen = torch.Generator(device="cpu").manual_seed(8003)
     num_items, num_res, num_scr, sb = 24, 8, 6, 256

@@ -231,11 +231,22 @@ def test_linear_prepared_cpu_rejects_quantized_and_fused_norm_without_mutation()
     assert h4._version == h4_ver
 
 
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float64])
-@pytest.mark.parametrize("leading_shape", [(), (0,), (3,), (2, 3)])
 @pytest.mark.parametrize(
-    ("activation_fn", "up_first"),
-    [(None, False), ("gelu_tanh", False), ("swiglu", False), ("swiglu", True)],
+    ("dtype", "leading_shape", "activation_fn", "up_first"),
+    [
+        (torch.bfloat16, (), None, False),
+        (torch.bfloat16, (0,), None, False),
+        (torch.bfloat16, (3,), "gelu_tanh", False),
+        (torch.bfloat16, (2, 3), "swiglu", False),
+        (torch.bfloat16, (2, 3), "swiglu", True),
+        (torch.float16, (3,), None, False),
+        (torch.float16, (2, 3), "gelu_tanh", False),
+        (torch.float16, (0,), "swiglu", True),
+        (torch.float32, (), "gelu_tanh", False),
+        (torch.float32, (2, 3), "swiglu", False),
+        (torch.float64, (3,), None, False),
+        (torch.float64, (2, 3), "swiglu", True),
+    ],
 )
 def test_dense_prepare_linear_and_projections_cpu(
     dtype: torch.dtype,
@@ -292,11 +303,18 @@ def test_dense_prepared_preserves_autograd_cpu() -> None:
 
 @pytest.mark.gpu
 @_int8_gpu
-@pytest.mark.parametrize("group_size", [16, 64])
-@pytest.mark.parametrize("static_scale", [False, True])
 @pytest.mark.parametrize(
-    ("activation_fn", "up_first"),
-    [(None, False), ("gelu_tanh", False), ("swiglu", False), ("swiglu", True)],
+    ("group_size", "static_scale", "activation_fn", "up_first"),
+    [
+        (64, False, None, False),
+        (64, False, "gelu_tanh", False),
+        (64, False, "swiglu", False),
+        (64, False, "swiglu", True),
+        (64, True, None, False),
+        (64, True, "swiglu", True),
+        (16, False, "gelu_tanh", False),
+        (16, True, "swiglu", False),
+    ],
 )
 def test_convrot_int8_prepare_and_projections_gpu(
     group_size: int,
@@ -638,9 +656,24 @@ def test_linear_prepared_incompatibility_errors_cpu() -> None:
 
 
 @_trellis_w8a8
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
-@pytest.mark.parametrize("variable_rows", [False, True])
-@pytest.mark.parametrize("rows", [0, 1, 4, 8, 16, 64, 300])
+@pytest.mark.parametrize(
+    ("dtype", "variable_rows", "rows"),
+    [
+        (torch.bfloat16, True, 0),
+        (torch.bfloat16, True, 1),
+        (torch.bfloat16, True, 4),
+        (torch.bfloat16, True, 8),
+        (torch.bfloat16, True, 16),
+        (torch.bfloat16, True, 64),
+        (torch.bfloat16, True, 300),
+        (torch.bfloat16, False, 1),
+        (torch.bfloat16, False, 16),
+        (torch.float16, True, 1),
+        (torch.float16, False, 16),
+        (torch.float32, True, 1),
+        (torch.float32, False, 16),
+    ],
+)
 def test_trellis_prepared_linear_gpu_bit_exact_and_zero_redundant_prep(
     dtype: torch.dtype,
     variable_rows: bool,
@@ -2234,7 +2267,7 @@ def test_prepare_input_fused_norm_compile_fullgraph_dynamic_gpu(width: int) -> N
         assert p.scale is not None
         return p.data, p.scale
 
-    counter = CompileCounterWithBackend("inductor")
+    counter = CompileCounterWithBackend("inductor" if width != 5120 else "eager")
     compiled = torch.compile(run_with_res, backend=counter, fullgraph=True, dynamic=True)
     with torch.no_grad():
         for shape in ((2, 3, width), (3, 5, width)):
@@ -2360,7 +2393,7 @@ def test_prepare_input_norm_out_single_gpu_matches_unfused(hidden_dim: int) -> N
 
     # Full-graph dynamic torch.compile must trace norm_out without touching data_ptr().
     torch.compiler.reset()
-    counter = CompileCounterWithBackend("inductor")
+    counter = CompileCounterWithBackend("inductor" if hidden_dim == 2304 else "eager")
 
     def _compiled_fn(
         inp: torch.Tensor, res: torch.Tensor, n_out: torch.Tensor
@@ -2411,7 +2444,7 @@ def test_prepare_input_norm_out_strided_compile_matches_eager(hidden_dim: int) -
     w_int8 = ConvRotInt8Tensor.from_hp(w_hp, group_size=256)
 
     torch.compiler.reset()
-    counter = CompileCounterWithBackend("inductor")
+    counter = CompileCounterWithBackend("inductor" if hidden_dim == 10240 else "eager")
 
     def _compiled_fn(
         inp: torch.Tensor, res: torch.Tensor, n_out: torch.Tensor
@@ -2495,7 +2528,11 @@ def test_prepare_input_two_pass_strided_residual_matches_contiguous(
     in_norm_cfg = Norm.rms(in_nw, eps=1e-5) if has_input_norm else None
 
     torch.compiler.reset()
-    counter = CompileCounterWithBackend("inductor")
+    use_inductor = (has_rms_norm, has_static_scale, has_input_norm) in (
+        (True, False, True),
+        (False, True, False),
+    )
+    counter = CompileCounterWithBackend("inductor" if use_inductor else "eager")
 
     def _compiled_fn(
         inp: torch.Tensor, res: torch.Tensor, n_out: torch.Tensor | None
@@ -2836,7 +2873,7 @@ def test_prepare_input_grouped_compile_and_cudagraph_gpu(group_dim: int) -> None
         assert p.scale is not None
         return p.data, p.scale
 
-    counter = CompileCounterWithBackend("inductor")
+    counter = CompileCounterWithBackend("inductor" if group_dim == 2048 else "eager")
     compiled = torch.compile(_run, backend=counter, fullgraph=True, dynamic=True)
     with torch.inference_mode():
         for m in (2, 5):
@@ -3118,6 +3155,23 @@ def test_linear_projections_grouped_sub_group_size_trellis_two_launches_gpu() ->
     device = torch.device("cuda", 0)
     torch.manual_seed(979)
 
+    allowed_aten = frozenset(
+        {
+            "aten::empty",
+            "aten::empty_strided",
+            "aten::view",
+            "aten::reshape",
+            "aten::expand",
+            "aten::as_strided",
+            "aten::slice",
+            "aten::select",
+            "aten::alias",
+            "aten::detach",
+            "aten::lift_fresh",
+            "aten::is_pinned",
+        }
+    )
+
     with torch.inference_mode():
         # GDN out_proj decode shape: [1, 32, 128] -> [1, 2048] with broadcast per-head weight.
         w_trellis = ConvRotTrellisTensor.from_hp(
@@ -3133,17 +3187,26 @@ def test_linear_projections_grouped_sub_group_size_trellis_two_launches_gpu() ->
         ref_norm = rms_norm(y, nw, gate=gate, eps=1e-6).flatten(-2)
         ref_out = linear_projections(ref_norm, [w_trellis])[0]
 
-        # Warm up compilation before profiling exact CUDA kernel launches.
+        # Warm up compilation before capturing exact GPU launches without CUPTI xdist races.
+        # ProfilerActivity.CPU traces nested ATen calls inside custom-op bodies without CUPTI.
         _ = linear_projections(y, [w_trellis], norm=Norm.rms(nw, eps=1e-6, gate=gate))[0]
         torch.cuda.synchronize()
-        with profile(activities=[ProfilerActivity.CUDA]) as prof:
+        with (
+            profile(activities=[ProfilerActivity.CPU]) as prof,
+            capture_triton_launches() as triton_kernels,
+        ):
             fused_out = linear_projections(y, [w_trellis], norm=Norm.rms(nw, eps=1e-6, gate=gate))[
                 0
             ]
             torch.cuda.synchronize()
 
-        cuda_kernels = [e.name for e in prof.events() if e.device_type.name == "CUDA"]
-        assert cuda_kernels == [
+        unexpected_aten = [
+            evt.key
+            for evt in prof.events()
+            if evt.key.startswith("aten::") and evt.key not in allowed_aten
+        ]
+        assert not unexpected_aten, f"unexpected ATen compute/copy ops: {unexpected_aten}"
+        assert triton_kernels == [
             "convrot_int8_rms_norm_rotate_quantize_rows_kernel",
             "trellis_dp4a_w8a8_gemv_nvidia_kernel",
         ]

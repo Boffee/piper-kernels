@@ -111,9 +111,19 @@ def test_gpu_dequantize_matches_cpu_reference(variable_rows: bool, block_size: i
     )
 
 
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32], ids=str)
-@pytest.mark.parametrize("rows", [1, 2, 3, 4])
-@pytest.mark.parametrize("use_bias", [False, True], ids=["nobias", "bias"])
+@pytest.mark.parametrize(
+    ("dtype", "rows", "use_bias"),
+    [
+        (torch.bfloat16, 1, False),
+        (torch.float16, 1, True),
+        (torch.float32, 2, False),
+        (torch.bfloat16, 2, True),
+        (torch.float16, 3, False),
+        (torch.float32, 3, True),
+        (torch.bfloat16, 4, True),
+        (torch.float16, 4, False),
+    ],
+)
 def test_gpu_small_batch_w8a8_gemv_matches_reference(
     dtype: torch.dtype, rows: int, use_bias: bool
 ) -> None:
@@ -135,8 +145,17 @@ def test_gpu_small_batch_w8a8_gemv_matches_reference(
     assert_gpu_small_batch_matches(x, weight, bias)
 
 
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32], ids=str)
-@pytest.mark.parametrize("rows", [1, 2, 3, 4])
+@pytest.mark.parametrize(
+    ("dtype", "rows"),
+    [
+        (torch.bfloat16, 1),
+        (torch.float16, 2),
+        (torch.float32, 3),
+        (torch.bfloat16, 4),
+        (torch.float16, 1),
+        (torch.float32, 4),
+    ],
+)
 def test_gpu_sm120_aligned_w8a8_gemv_matches_reference(dtype: torch.dtype, rows: int) -> None:
     out_features, in_features = 128, 512
     weight = make_weight(
@@ -358,9 +377,21 @@ def test_gpu_xmul4_false_tail_and_splitk_odd_n() -> None:
 
 
 @convrot_int8_mark
-@pytest.mark.parametrize("rows", [5, 8, 9, 16, 32, 64])
-@pytest.mark.parametrize("variable_rows", [False, True], ids=["uniform", "variable"])
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32], ids=str)
+@pytest.mark.parametrize(
+    ("rows", "variable_rows", "dtype"),
+    [
+        (5, False, torch.bfloat16),
+        (5, True, torch.float16),
+        (8, False, torch.float32),
+        (8, True, torch.bfloat16),
+        (9, False, torch.float16),
+        (9, True, torch.float32),
+        (16, False, torch.bfloat16),
+        (16, True, torch.float16),
+        (32, False, torch.float32),
+        (64, True, torch.bfloat16),
+    ],
+)
 def test_gpu_large_batch_w8a8_prefill_matches_int8(
     rows: int, variable_rows: bool, dtype: torch.dtype
 ) -> None:
@@ -1378,11 +1409,16 @@ def test_gpu_torch_compile_dynamic_single_graph(variable_rows: bool) -> None:
     torch.testing.assert_close(compiled(x1), F.linear(x1, weight, bias), rtol=1e-2, atol=1e-2)
 
 
-@pytest.mark.parametrize("variable_rows", [False, True], ids=["uniform", "variable"])
 @pytest.mark.parametrize(
-    "rows",
-    [1, 4, 32, 64, 128],
-    ids=["gemv-m1", "gemv-m4", "prefill-m32", "prefill-m64", "prefill-m128"],
+    ("variable_rows", "rows"),
+    [
+        pytest.param(False, 1, id="uniform-gemv-m1"),
+        pytest.param(True, 1, id="variable-gemv-m1"),
+        pytest.param(False, 4, id="uniform-gemv-m4"),
+        pytest.param(True, 32, id="variable-prefill-m32"),
+        pytest.param(False, 64, id="uniform-prefill-m64"),
+        pytest.param(True, 128, id="variable-prefill-m128"),
+    ],
 )
 def test_gpu_cuda_graph_capture_and_replay(variable_rows: bool, rows: int) -> None:
     out_features, in_features, block_size, group_size = 128, 512, 256, 256

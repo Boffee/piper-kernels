@@ -5,8 +5,8 @@ from __future__ import annotations
 import torch
 
 from piper_kernels._residual import ResidualAdd
+from piper_kernels.ops._linear._common import validate_bias_dtype
 from piper_kernels.ops._linear.convrot.int8.dispatch import LinearBackend
-from piper_kernels.ops._linear.validation import validate_bias_dtype
 from piper_kernels.weights._convrot.int8 import dispatch as convrot_int8_dispatch
 from piper_kernels.weights._convrot.int8._quantization import validate_storage
 

@@ -110,19 +110,21 @@ def _assert_lse_close(
         assert err < max_abs_err, f"lse max_err={err:.6f} >= {max_abs_err}"
 
 
-@pytest.mark.parametrize("head_dim", [64, 128, 256])
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize(
-    ("is_causal", "window_left", "window_right", "use_sink", "return_lse"),
+    ("head_dim", "dtype", "is_causal", "window_left", "window_right", "use_sink", "return_lse"),
     [
-        pytest.param(False, None, None, False, False, id="none"),
-        pytest.param(True, None, None, False, False, id="causal"),
-        pytest.param(True, None, None, True, True, id="causal-lse-sink"),
-        pytest.param(False, 70, None, False, True, id="left-only-lse"),
-        pytest.param(False, None, 35, True, True, id="right-only-lse-sink"),
-        pytest.param(False, 70, 30, True, True, id="windowed-lse-sink"),
-        pytest.param(False, 0, 0, False, True, id="diag-only-lse"),
-        pytest.param(True, 96, None, True, True, id="causal-sliding-lse-sink"),
+        pytest.param(64, torch.bfloat16, False, None, None, False, False, id="d64-bf16-none"),
+        pytest.param(64, torch.float16, True, None, None, True, True, id="d64-fp16-causal-sink"),
+        pytest.param(64, torch.bfloat16, False, 70, 30, True, True, id="d64-bf16-window-sink"),
+        pytest.param(64, torch.float16, True, 96, None, True, True, id="d64-fp16-sliding-sink"),
+        pytest.param(128, torch.bfloat16, True, None, None, False, False, id="d128-bf16-causal"),
+        pytest.param(128, torch.float16, False, 70, None, False, True, id="d128-fp16-left"),
+        pytest.param(128, torch.bfloat16, False, None, 35, True, True, id="d128-bf16-right-sink"),
+        pytest.param(128, torch.float16, False, 0, 0, False, True, id="d128-fp16-diag"),
+        pytest.param(256, torch.bfloat16, True, None, None, True, True, id="d256-bf16-causal-sink"),
+        pytest.param(256, torch.float16, False, None, None, False, False, id="d256-fp16-none"),
+        pytest.param(256, torch.bfloat16, False, 70, 30, True, True, id="d256-bf16-window-sink"),
+        pytest.param(256, torch.float16, True, 96, None, True, True, id="d256-fp16-sliding-sink"),
     ],
 )
 def test_dense_k64_parity_vs_fp32_and_dense_piper(

@@ -8,7 +8,7 @@ from typing import Any
 import torch
 
 from piper_kernels._validation import PrevalidationSlot, is_fake_or_compiling
-from piper_kernels.weights._convrot.trellis import ConvRotTrellisTensor
+from piper_kernels.weights._convrot.trellis.tensor import ConvRotTrellisTensor
 
 from . import dispatch as trellis_dispatch
 from .validation import (

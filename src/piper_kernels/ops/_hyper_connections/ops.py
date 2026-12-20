@@ -8,7 +8,7 @@ import torch
 from torch._guards import detect_fake_mode
 from torch.autograd import forward_ad
 
-from piper_kernels._rms_norm import Norm
+from piper_kernels._rms_norm.validation import Norm
 from piper_kernels._validation import PrevalidationSlot, is_fake_or_compiling, reject_autograd
 from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
 

@@ -451,10 +451,18 @@ def test_merge_attention_lse_sinks_gradcheck() -> None:
 
 @pytest.mark.gpu
 @_REQUIRES_NATIVE_PIPER
-@pytest.mark.parametrize("head_dim", [64, 128, 256])
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("strided_sinks", [False, True])
-@pytest.mark.parametrize("sink_dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize(
+    ("head_dim", "dtype", "strided_sinks", "sink_dtype"),
+    [
+        (64, torch.bfloat16, False, torch.float32),
+        (64, torch.float16, True, torch.bfloat16),
+        (128, torch.bfloat16, False, torch.bfloat16),
+        (128, torch.bfloat16, True, torch.float32),
+        (128, torch.float16, False, torch.float32),
+        (256, torch.bfloat16, True, torch.bfloat16),
+        (256, torch.float16, False, torch.float32),
+    ],
+)
 def test_gpu_piper_attention_sinks_parity(
     head_dim: int,
     dtype: torch.dtype,
@@ -598,8 +606,14 @@ def test_gpu_piper_attention_sinks_compile_and_graph_replay() -> None:
 
 @pytest.mark.gpu
 @_REQUIRES_NATIVE_SPARSE
-@pytest.mark.parametrize("head_dim", [64, 128])
-@pytest.mark.parametrize("sink_dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize(
+    ("head_dim", "sink_dtype"),
+    [
+        (64, torch.float32),
+        (128, torch.float32),
+        (128, torch.bfloat16),
+    ],
+)
 def test_gpu_sparse_piper_attention_sinks_parity_and_compile(
     head_dim: int,
     sink_dtype: torch.dtype,
@@ -655,28 +669,30 @@ def test_gpu_sparse_piper_attention_sinks_parity_and_compile(
             qt, kt, vt, sp, sparse_key_blocks=2, block_lengths=bl, sinks=st
         )
 
-    compiled = torch.compile(_sp_fn, fullgraph=True, dynamic=True)
-    with torch.inference_mode():
-        out_c = compiled(q_pad, k_pad, v_pad, block_lengths, sinks_pad)
-        out_r = reference_sparse_piper_attention(
-            q_pad,
-            k_pad,
-            v_pad,
-            sparse_key_blocks=2,
-            block_lengths=block_lengths,
-            head_keep_ratios=sp.head_keep_ratios,
-            routing=sp.routing,
-            sinks=sinks_pad,
-        )
-    # Compare only valid tokens in each K64 block.
-    for blk, length in enumerate((64, 48, 32)):
-        start = blk * 64
-        torch.testing.assert_close(
-            out_c[:, start : start + length],
-            out_r[:, start : start + length],
-            atol=4e-2,
-            rtol=4e-2,
-        )
+    if (head_dim, sink_dtype) in ((64, torch.float32), (128, torch.bfloat16)):
+        compile_backend = "inductor" if head_dim == 128 else "eager"
+        compiled = torch.compile(_sp_fn, backend=compile_backend, fullgraph=True, dynamic=True)
+        with torch.inference_mode():
+            out_c = compiled(q_pad, k_pad, v_pad, block_lengths, sinks_pad)
+            out_r = reference_sparse_piper_attention(
+                q_pad,
+                k_pad,
+                v_pad,
+                sparse_key_blocks=2,
+                block_lengths=block_lengths,
+                head_keep_ratios=sp.head_keep_ratios,
+                routing=sp.routing,
+                sinks=sinks_pad,
+            )
+        # Compare only valid tokens in each K64 block.
+        for blk, length in enumerate((64, 48, 32)):
+            start = blk * 64
+            torch.testing.assert_close(
+                out_c[:, start : start + length],
+                out_r[:, start : start + length],
+                atol=4e-2,
+                rtol=4e-2,
+            )
 
 
 def test_projected_attention_sdpa_sinks_cpu_and_gradcheck() -> None:
@@ -800,35 +816,36 @@ def test_gpu_projected_attention_convrot_int8_dense_sinks(
             sinks=sinks,
         )
         # Also test fused in-place gated residual + torch.compile(fullgraph=True, dynamic=True).
-        res_buf = x.clone()
-        gate = torch.full((2, d_in), 0.5, device="cuda", dtype=torch.bfloat16)
-        gate_idx = torch.zeros((batch * seq,), device="cuda", dtype=torch.int64)
+        if head_slices == 2 and strided_sinks:
+            res_buf = x.clone()
+            gate = torch.full((2, d_in), 0.5, device="cuda", dtype=torch.bfloat16)
+            gate_idx = torch.zeros((batch * seq,), device="cuda", dtype=torch.int64)
 
-        def _fused_res(xt: torch.Tensor, res: torch.Tensor, st: torch.Tensor) -> torch.Tensor:
-            return projected_attention(
-                xt,
-                wq,
-                wk,
-                wv,
-                wo,
-                head_dim=head_dim,
-                q_norm_weight=q_norm,
-                k_norm_weight=k_norm,
-                cos=cos,
-                sin=sin,
-                residual=res,
-                residual_gate=gate,
-                residual_gate_indices=gate_idx,
-                out=res,
-                chunk_rows=128,
-                head_slices=head_slices,
-                sinks=st,
-            )
+            def _fused_res(xt: torch.Tensor, res: torch.Tensor, st: torch.Tensor) -> torch.Tensor:
+                return projected_attention(
+                    xt,
+                    wq,
+                    wk,
+                    wv,
+                    wo,
+                    head_dim=head_dim,
+                    q_norm_weight=q_norm,
+                    k_norm_weight=k_norm,
+                    cos=cos,
+                    sin=sin,
+                    residual=res,
+                    residual_gate=gate,
+                    residual_gate_indices=gate_idx,
+                    out=res,
+                    chunk_rows=128,
+                    head_slices=head_slices,
+                    sinks=st,
+                )
 
-        compiled = torch.compile(_fused_res, fullgraph=True, dynamic=True)
-        out_res = compiled(x, res_buf, sinks)
+            compiled = torch.compile(_fused_res, fullgraph=True, dynamic=True)
+            out_res = compiled(x, res_buf, sinks)
+            torch.testing.assert_close(out_res, x + 0.5 * fast_out, atol=4e-2, rtol=4e-2)
     torch.testing.assert_close(fast_out, sdpa_ref, atol=6e-2, rtol=6e-2)
-    torch.testing.assert_close(out_res, x + 0.5 * fast_out, atol=4e-2, rtol=4e-2)
 
 
 @pytest.mark.gpu

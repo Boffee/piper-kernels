@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import torch
 
-from piper_kernels._rms_norm import Norm, rms_norm_reference
+from piper_kernels._rms_norm.reference import rms_norm_reference
+from piper_kernels._rms_norm.validation import Norm
 
 
 def grouped_dynamic_conv1d_reference(
