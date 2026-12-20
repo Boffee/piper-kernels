@@ -7,7 +7,7 @@ from collections.abc import Sequence
 import torch
 
 from piper_kernels._rms_norm.reference import rms_norm_reference
-from piper_kernels._rms_norm.validation import Norm, validate_norm_instance
+from piper_kernels._rms_norm.validation import Norm, validate_input_norm, validate_norm_instance
 
 
 def _validate_same_shape_dtype(tensors: Sequence[torch.Tensor]) -> torch.Tensor:
@@ -31,15 +31,18 @@ def all_reduce_reference(
     tensors: Sequence[torch.Tensor],
     *,
     residual: torch.Tensor | None = None,
+    input_norm: Norm | None = None,
     norm: Norm | None = None,
 ) -> torch.Tensor:
-    """Compute the FP32-accumulated SUM of per-rank tensors with optional residual and RMSNorm.
+    """Compute the FP32-accumulated SUM of per-rank tensors with optional sandwich norm.
 
     When ``residual`` is provided, returns the normalized (or post-residual) output
     without mutating ``residual``; callers checking updated residual values can compute
-    ``(residual.float() + all_reduce_reference(tensors).float()).to(residual.dtype)``.
+    ``(residual.float() + delta_f32).to(residual.dtype)``, where ``delta_f32`` is the
+    reduced tensor (normalized in FP32 by ``input_norm`` when provided).
     """
     first = _validate_same_shape_dtype(tensors)
+    resolved_input_norm = validate_input_norm(input_norm, residual, operator="all_reduce_reference")
     resolved_norm = (
         None
         if norm is None
@@ -49,20 +52,25 @@ def all_reduce_reference(
     for rank_tensor in tensors:
         acc = acc + rank_tensor.to(device=first.device, dtype=torch.float32)
     reduced = acc.to(dtype=first.dtype)
-    if residual is not None:
-        reduced = (
-            residual.to(device=first.device, dtype=torch.float32) + reduced.to(torch.float32)
-        ).to(dtype=first.dtype)
-    if resolved_norm is None:
+    if residual is None and resolved_norm is None:
         return reduced
     return rms_norm_reference(
         reduced,
-        None if resolved_norm._weight is None else resolved_norm._weight.to(device=first.device),
-        gate=None if resolved_norm._gate is None else resolved_norm._gate.to(device=first.device),
-        gate_type=resolved_norm._gate_type,
-        norm_before_gate=resolved_norm._norm_before_gate,
-        eps=resolved_norm._eps_value,
-        weight_offset=resolved_norm._weight_offset_value,
+        None
+        if (resolved_norm is None or resolved_norm._weight is None)
+        else resolved_norm._weight.to(device=first.device),
+        gate=None
+        if (resolved_norm is None or resolved_norm._gate is None)
+        else resolved_norm._gate.to(device=first.device),
+        gate_type="silu" if resolved_norm is None else resolved_norm._gate_type,
+        norm_before_gate=True if resolved_norm is None else resolved_norm._norm_before_gate,
+        eps=1e-6 if resolved_norm is None else resolved_norm._eps_value,
+        weight_offset=0.0 if resolved_norm is None else resolved_norm._weight_offset_value,
+        residual=None
+        if residual is None
+        else residual.to(device=first.device, dtype=first.dtype, copy=True),
+        input_norm=resolved_input_norm,
+        has_rms_norm=resolved_norm is not None,
     )
 
 

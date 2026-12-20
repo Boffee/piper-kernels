@@ -15,7 +15,7 @@ from piper_kernels._triton.runtime import device_context, supports_device
 
 from .kernels import rms_norm_kernel
 from .reference import NormGateType, rms_norm_reference
-from .validation import validate_rms_norm
+from .validation import Norm, unpack_input_norm_launch_args, validate_rms_norm
 
 _SINGLE_PASS_MAX_DIM = 8192
 _TWO_PASS_BLOCK_D = 1024
@@ -299,19 +299,23 @@ def _resolve_rms_norm_strides(
     )
 
 
-def rms_norm_triton(
+def _launch_rms_norm_triton(
     x: torch.Tensor,
-    weight: torch.Tensor | None,
+    norm: Norm | None,
     *,
-    gate: torch.Tensor | None,
-    gate_type: NormGateType,
-    norm_before_gate: bool = True,
-    eps: float,
-    weight_offset: float,
-    residual: torch.Tensor | None = None,
-    out: torch.Tensor | None = None,
+    residual: torch.Tensor | None,
+    input_norm: Norm | None,
+    out: torch.Tensor | None,
 ) -> torch.Tensor:
-    """Launch fused pure-Triton generalized single-stream RMSNorm on ``x.device``."""
+    is_compiling = torch.compiler.is_compiling()
+    in_args = unpack_input_norm_launch_args(input_norm, x, resolve_views=is_compiling)
+    has_rms_norm = norm is not None
+    weight = None if norm is None else norm._weight
+    gate = None if norm is None else norm._gate
+    gate_type: NormGateType = "silu" if norm is None else norm._gate_type
+    norm_before_gate = True if norm is None else norm._norm_before_gate
+    eps = 1e-6 if norm is None else norm._eps_value
+    weight_offset = 0.0 if norm is None else norm._weight_offset_value
     (
         total_rows,
         is_2d_strided,
@@ -331,16 +335,19 @@ def rms_norm_triton(
         sg2,
     ) = _resolve_rms_norm_strides(x, weight, gate, residual)
     hidden_dim = int(x.shape[-1])
-    output = out if out is not None else torch.empty(x.shape, dtype=x.dtype, device=x.device)
+    store_out = has_rms_norm or (out is not residual)
+    if not store_out:
+        assert residual is not None
+        output = residual
+    else:
+        output = out if out is not None else torch.empty(x.shape, dtype=x.dtype, device=x.device)
     single_pass, block_d, num_warps = _select_rms_norm_schedule(hidden_dim)
 
     # Pass output (already mutated) for unused residual and x for unused read-only tensors so
     # Dynamo's direct Triton wrapper never falsely marks read-only inputs as mutated.
     has_weight = weight is not None
     has_weight_offset = has_weight and (
-        torch.compiler.is_compiling()
-        or isinstance(weight_offset, torch.SymFloat)
-        or weight_offset != 0.0
+        is_compiling or isinstance(weight_offset, torch.SymFloat) or weight_offset != 0.0
     )
     with device_context(x.device):
         rms_norm_kernel[(total_rows,)](
@@ -367,6 +374,10 @@ def rms_norm_triton(
             hidden_dim,
             eps,
             weight_offset,
+            in_args.weight,
+            in_args.stride,
+            in_args.eps,
+            in_args.weight_offset,
             is_2d_strided=is_2d_strided,
             has_residual=residual is not None,
             has_weight=has_weight,
@@ -377,9 +388,40 @@ def rms_norm_triton(
             single_pass=single_pass,
             block_d=block_d,
             norm_before_gate=norm_before_gate,
+            has_input_norm=in_args.has_input_norm,
+            has_input_norm_weight=in_args.has_weight,
+            has_rms_norm=has_rms_norm,
+            store_out=store_out,
             num_warps=num_warps,
         )
     return output
+
+
+def rms_norm_triton(
+    x: torch.Tensor,
+    weight: torch.Tensor | None,
+    *,
+    gate: torch.Tensor | None,
+    gate_type: NormGateType,
+    norm_before_gate: bool = True,
+    eps: float,
+    weight_offset: float,
+    residual: torch.Tensor | None = None,
+    input_norm: Norm | None = None,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Launch fused pure-Triton generalized single-stream RMSNorm on ``x.device``."""
+    norm = Norm._create(
+        name="rms",
+        weight=weight,
+        bias=None,
+        eps=eps,
+        weight_offset=weight_offset,
+        gate=gate,
+        gate_type=gate_type,
+        norm_before_gate=norm_before_gate,
+    )
+    return _launch_rms_norm_triton(x, norm, residual=residual, input_norm=input_norm, out=out)
 
 
 def _resolve_opt(tensor: torch.Tensor | None) -> torch.Tensor | None:
@@ -388,33 +430,45 @@ def _resolve_opt(tensor: torch.Tensor | None) -> torch.Tensor | None:
 
 def rms_norm_impl(
     x: torch.Tensor,
-    weight: torch.Tensor | None = None,
+    norm: Norm | None = None,
     *,
-    gate: torch.Tensor | None = None,
-    gate_type: NormGateType = "silu",
-    norm_before_gate: bool = True,
-    eps: float | None = None,
-    weight_offset: float | None = None,
     residual: torch.Tensor | None = None,
+    input_norm: Norm | None = None,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Internal generalized single-stream RMSNorm dispatcher."""
+    """Internal single-stream RMSNorm / fused residual-input-norm dispatcher.
+
+    Pass ``norm=None`` with ``residual`` (and optional ``input_norm``) for fused residual
+    updates without post-residual normalization; pass ``out=residual`` to skip allocating
+    and writing a separate output buffer.
+    """
+    has_rms_norm = norm is not None
+    weight = None if norm is None else norm._weight
+    gate = None if norm is None else norm._gate
+    gate_type: NormGateType = "silu" if norm is None else norm._gate_type
+    norm_before_gate = True if norm is None else norm._norm_before_gate
     resolved_eps, resolved_offset = validate_rms_norm(
         x,
         weight,
         gate,
         gate_type,
-        eps,
-        weight_offset,
+        None if norm is None else norm._eps_value,
+        None if norm is None else norm._weight_offset_value,
         residual,
         norm_before_gate=norm_before_gate,
+        input_norm=input_norm,
+        has_rms_norm=has_rms_norm,
     )
     if x.device.type not in ("cuda", "meta"):
         raise ValueError(f"rms_norm requires a supported CUDA or ROCm GPU, got {x.device}")
-    all_tensors = tuple(t for t in (x, weight, gate, residual) if t is not None)
+    in_weight = None if input_norm is None else input_norm._weight
+    all_tensors = tuple(t for t in (x, weight, gate, residual, in_weight) if t is not None)
     needs_grad = torch.is_grad_enabled() and any(t.requires_grad for t in all_tensors)
-    is_empty = x.numel() == 0
-    if (x.device.type == "meta" or is_empty) and not needs_grad:
+    in_place_only = (not has_rms_norm) and (out is not None) and (out is residual)
+    if (x.device.type == "meta" or x.numel() == 0) and not needs_grad:
+        if in_place_only:
+            assert residual is not None
+            return residual
         return torch.empty(x.shape, dtype=x.dtype, device=x.device)
     is_compiling = torch.compiler.is_compiling()
     is_standalone_fake = (not is_compiling) and (detect_fake_mode(all_tensors) is not None)
@@ -426,12 +480,11 @@ def rms_norm_impl(
         and not supports_device(x.device)
     ):
         raise ValueError(f"rms_norm requires a supported CUDA or ROCm GPU, got {x.device}")
-    hidden_dim = x.shape[-1]
     triton_ok = (
         (x.device.type == "cuda")
         and (not needs_grad)
         and (not is_standalone_fake)
-        and (not isinstance(hidden_dim, torch.SymInt))
+        and (not isinstance(x.shape[-1], torch.SymInt))
         and (x.stride(-1) == 1)
         and (gate is None or gate.stride(-1) == 1)
         and (residual is None or residual.stride(-1) == 1)
@@ -444,30 +497,40 @@ def rms_norm_impl(
             weight, gate = _resolve_opt(weight), _resolve_opt(gate)
         if can_launch_rms_norm(x, gate, residual):
             direct_out = (
-                out
-                if (
-                    out is not None
-                    and out.is_contiguous()
-                    and x.is_contiguous()
-                    and tuple(out.shape) == tuple(x.shape)
-                    and out.dtype is x.dtype
-                    and out.device == x.device
+                residual
+                if in_place_only
+                else (
+                    out
+                    if (
+                        out is not None
+                        and out.is_contiguous()
+                        and x.is_contiguous()
+                        and tuple(out.shape) == tuple(x.shape)
+                        and out.dtype is x.dtype
+                        and out.device == x.device
+                    )
+                    else None
                 )
-                else None
             )
-            return rms_norm_triton(
-                x,
-                weight,
-                gate=gate,
-                gate_type=gate_type,
-                norm_before_gate=norm_before_gate,
-                eps=resolved_eps,
-                weight_offset=resolved_offset,
-                residual=residual,
-                out=direct_out,
+            launch_norm = (
+                Norm._create(
+                    name="rms",
+                    weight=weight,
+                    bias=None,
+                    eps=resolved_eps,
+                    weight_offset=resolved_offset,
+                    gate=gate,
+                    gate_type=gate_type,
+                    norm_before_gate=norm_before_gate,
+                )
+                if (has_rms_norm and is_compiling)
+                else norm
+            )
+            return _launch_rms_norm_triton(
+                x, launch_norm, residual=residual, input_norm=input_norm, out=direct_out
             )
 
-    return rms_norm_reference(
+    result = rms_norm_reference(
         x,
         weight,
         gate=gate,
@@ -476,7 +539,13 @@ def rms_norm_impl(
         eps=resolved_eps,
         weight_offset=resolved_offset,
         residual=residual,
+        input_norm=input_norm,
+        has_rms_norm=has_rms_norm,
     )
+    if in_place_only:
+        assert residual is not None
+        return residual
+    return result
 
 
 def rms_norm(
@@ -489,8 +558,9 @@ def rms_norm(
     eps: float | None = None,
     weight_offset: float | None = None,
     residual: torch.Tensor | None = None,
+    input_norm: Norm | None = None,
 ) -> torch.Tensor:
-    """Apply FP32-accumulated single-stream RMSNorm with optional residual add and gating.
+    """Apply FP32-accumulated single-stream RMSNorm with optional sandwich norm and gating.
 
     Supports plain RMSNorm (``gate=None``), 1-D ``weight`` of shape ``[hidden_dim]``
     or 2-D per-group ``weight`` of shape ``[num_groups, hidden_dim]`` matching
@@ -501,27 +571,35 @@ def rms_norm(
     or multiplying by the gate before RMSNorm when ``norm_before_gate=False``; the
     in-place ``residual`` buffer always receives the ungated residual sum), and fused
     single-stream in-place residual addition (inference-only): ``residual`` has shape
-    matching ``input`` and is updated in place to ``(residual + input).to(residual.dtype)``.
+    matching ``input`` and is updated in place to ``(residual + input).to(residual.dtype)``,
+    or ``(residual + input_norm(input)).to(residual.dtype)`` when an ungated
+    :meth:`Norm.rms` ``input_norm`` is provided (sandwich post-norm + residual +
+    pre-norm in one GPU pass).
 
     For multi-stream residual updates and reads, use :func:`stream_step` and
     :func:`stream_combine`.
 
     Callers supplying ``residual`` must ensure its elements do not internally alias
     and its storage is disjoint from read inputs and partially-overlapping views of
-    ``input`` (an identical full alias ``residual is input`` is allowed); these
-    aliasing preconditions are not scanned at runtime. Runs a single fused Triton
-    kernel on supported GPUs (eager, CUDA Graph, and ``torch.compile``), with GPU
-    PyTorch fallback for autograd (when ``residual=None``) and non-Triton layouts.
+    ``input`` (an identical full alias ``residual is input`` is allowed); overlap
+    with ``weight``, ``gate``, and ``input_norm.weight`` is rejected eagerly while
+    internal/partial-``input`` aliasing remains a caller precondition. Runs a single
+    fused Triton kernel on supported GPUs (eager, CUDA Graph, and ``torch.compile``),
+    with GPU PyTorch fallback for autograd (when ``residual=None``) and non-Triton
+    layouts.
     """
     return rms_norm_impl(
         input,
-        weight,
-        gate=gate,
-        gate_type=gate_type,
-        norm_before_gate=norm_before_gate,
-        eps=eps,
-        weight_offset=weight_offset,
+        Norm.rms(
+            weight,
+            eps=eps,
+            weight_offset=weight_offset,
+            gate=gate,
+            gate_type=gate_type,
+            norm_before_gate=norm_before_gate,
+        ),
         residual=residual,
+        input_norm=input_norm,
     )
 
 

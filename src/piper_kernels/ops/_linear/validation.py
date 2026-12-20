@@ -17,6 +17,7 @@ from piper_kernels._input_activations import (
 from piper_kernels._rms_norm import (
     Norm,
     NormGateType,
+    validate_input_norm,
     validate_norm_instance,
     validate_rms_norm,
     validate_rms_norm_residual,
@@ -66,16 +67,22 @@ type ValidatedProjectionSpec = tuple[
 
 @dataclass(frozen=True, slots=True)
 class NormSpec:
-    """Validated optional residual-add, RMSNorm, and input-gating spec for preparation."""
+    """Validated optional sandwich-norm, residual-add, RMSNorm, and input-gate spec."""
 
     residual: torch.Tensor | None
     norm: Norm | None
+    input_norm: Norm | None = None
     input_gate: torch.Tensor | None = None
     input_gate_type: NormGateType = "sigmoid"
     norm_out: torch.Tensor | None = None
     grouped_in_row: bool = False
     flatten_groups: bool = False
     gate_broadcast_width: int = 1
+
+    @property
+    def input_norm_weight(self) -> torch.Tensor | None:
+        """Optional pre-residual RMSNorm scale tensor."""
+        return None if self.input_norm is None else self.input_norm._weight
 
     @property
     def has_rms_norm(self) -> bool:
@@ -199,18 +206,20 @@ def check_norm_options(
     *,
     activation: Activation | None,
     residual: torch.Tensor | None,
+    input_norm: Norm | None = None,
     norm: Norm | None,
     norm_out: torch.Tensor | None = None,
     input_gate: torch.Tensor | None = None,
     input_gate_type: str = "sigmoid",
     operator: str = "prepare_input",
-) -> tuple[bool, Norm | None]:
-    """Validate mutual-exclusion rules for residual, RMSNorm, and input-gate options."""
+) -> tuple[bool, Norm | None, Norm | None]:
+    """Validate mutual-exclusion rules for sandwich norm, residual, RMSNorm, and input-gate."""
     if input_gate_type not in _VALID_NORM_GATE_TYPES:
         raise ValueError(
             f"input_gate_type must be one of {sorted(_VALID_NORM_GATE_TYPES)}, "
             f"got {input_gate_type!r}"
         )
+    resolved_input_norm = validate_input_norm(input_norm, residual, operator=operator)
     resolved_norm = (
         None
         if norm is None
@@ -224,13 +233,15 @@ def check_norm_options(
         )
     has_any = resolved_norm is not None or residual is not None or input_gate is not None
     if not has_any:
-        return False, None
+        return False, None, None
     if activation is not None:
         raise ValueError("Cannot combine residual, norm, or input_gate options with activation")
+    input_norm_weight = None if resolved_input_norm is None else resolved_input_norm._weight
     norm_weight = None if resolved_norm is None else resolved_norm._weight
     norm_gate = None if resolved_norm is None else resolved_norm._gate
     for name, tensor in (
         ("residual", residual),
+        ("input_norm.weight", input_norm_weight),
         ("norm.weight", norm_weight),
         ("norm.gate", norm_gate),
         ("norm_out", norm_out),
@@ -242,7 +253,27 @@ def check_norm_options(
             raise TypeError(
                 f"{name} must be an unquantized torch.Tensor, got {type(tensor).__name__}"
             )
-    return True, resolved_norm
+    if resolved_input_norm is not None and norm_weight is not None and norm_weight.ndim == 2:
+        raise ValueError("input_norm cannot be combined with 2-D grouped norm weight")
+    return True, resolved_norm, resolved_input_norm
+
+
+def _check_disjoint(
+    target_name: str,
+    target: torch.Tensor,
+    others: tuple[tuple[str, torch.Tensor | None], ...],
+) -> None:
+    for other_name, other in others:
+        if other is not None and target is other:
+            raise ValueError(f"{target_name} must be disjoint from {other_name}")
+    if not torch.compiler.is_compiling():
+        target_span = strided_byte_span(target)
+        for other_name, other in others:
+            if other is not None and (
+                tensors_may_overlap(target, other)
+                or spans_overlap(target_span, strided_byte_span(other))
+            ):
+                raise ValueError(f"{target_name} must be disjoint from {other_name}")
 
 
 def _validate_norm_out(
@@ -250,6 +281,7 @@ def _validate_norm_out(
     *,
     x: torch.Tensor,
     residual: torch.Tensor | None,
+    input_norm_weight: torch.Tensor | None,
     norm_weight: torch.Tensor | None,
     norm_gate: torch.Tensor | None,
 ) -> None:
@@ -276,25 +308,18 @@ def _validate_norm_out(
         )
     ):
         raise ValueError("norm_out must not use broadcast or negative strides")
-    for other_name, other in (
-        ("residual", residual),
-        ("norm.weight", norm_weight),
-        ("norm.gate", norm_gate),
-    ):
-        if other is not None and norm_out is other:
-            raise ValueError(f"norm_out must be disjoint from {other_name}")
-    if not torch.compiler.is_compiling():
-        out_span = strided_byte_span(norm_out)
-        for other_name, other in (
+    _check_disjoint(
+        "norm_out",
+        norm_out,
+        (
             ("residual", residual),
+            ("input_norm.weight", input_norm_weight),
             ("norm.weight", norm_weight),
             ("norm.gate", norm_gate),
-        ):
-            if other is not None and (
-                tensors_may_overlap(norm_out, other)
-                or spans_overlap(out_span, strided_byte_span(other))
-            ):
-                raise ValueError(f"norm_out must be disjoint from {other_name}")
+        ),
+    )
+    if not torch.compiler.is_compiling():
+        out_span = strided_byte_span(norm_out)
         in_span = strided_byte_span(x)
         if spans_overlap(in_span, out_span) and in_span != out_span:
             raise ValueError(
@@ -341,20 +366,15 @@ def _validate_input_gate(
     else:
         broadcast_width = int(in_cols // gate_cols)
     if residual is not None:
-        if residual is input_gate:
-            raise ValueError("residual must be disjoint from input_gate")
-        if not torch.compiler.is_compiling() and (
-            tensors_may_overlap(residual, input_gate)
-            or spans_overlap(strided_byte_span(residual), strided_byte_span(input_gate))
-        ):
-            raise ValueError("residual must be disjoint from input_gate")
+        _check_disjoint("residual", residual, (("input_gate", input_gate),))
     return broadcast_width
 
 
-def parse_norm_spec(
+def parse_norm_spec(  # noqa: PLR0913 - bundles validated prepare_input norm kwargs
     input: torch.Tensor,  # noqa: A002
     *,
     residual: torch.Tensor | None,
+    input_norm: Norm | None = None,
     norm: Norm | None,
     norm_out: torch.Tensor | None = None,
     input_gate: torch.Tensor | None = None,
@@ -364,9 +384,10 @@ def parse_norm_spec(
     reject_autograd: bool,
     operator: str,
 ) -> NormSpec:
-    """Validate and bundle optional residual, RMSNorm, and input-gate options."""
+    """Validate and bundle optional sandwich-norm, residual, RMSNorm, and input-gate options."""
     norm_weight = None if norm is None else norm._weight
     norm_gate = None if norm is None else norm._gate
+    input_norm_weight = None if input_norm is None else input_norm._weight
     if grouped_in_row and not flatten_groups:
         assert norm_weight is not None
         assert norm_weight.ndim == 2
@@ -385,37 +406,34 @@ def parse_norm_spec(
     else:
         val_x, val_gate, val_res = input, norm_gate, residual
     gate_broadcast_width = 1
-    if norm is not None:
+    if norm is not None or residual is not None:
         validate_rms_norm(
             val_x,
-            norm._weight,
+            None if norm is None else norm._weight,
             val_gate,
-            norm._gate_type,
-            norm._eps_value,
-            norm._weight_offset_value,
+            "silu" if norm is None else norm._gate_type,
+            None if norm is None else norm._eps_value,
+            None if norm is None else norm._weight_offset_value,
             val_res,
-            norm_before_gate=norm._norm_before_gate,
+            norm_before_gate=True if norm is None else norm._norm_before_gate,
+            input_norm=input_norm,
+            has_rms_norm=norm is not None,
         )
-    else:
-        if residual is not None:
-            if input.dtype not in (torch.float16, torch.bfloat16, torch.float32):
-                raise ValueError(
-                    f"residual add requires float16, bfloat16, or float32 input, got {input.dtype}"
-                )
-            validate_rms_norm_residual(residual, x=input)
-        if input_gate is not None:
-            gate_broadcast_width = _validate_input_gate(input, input_gate, residual=residual)
+    if norm is None and input_gate is not None:
+        gate_broadcast_width = _validate_input_gate(input, input_gate, residual=residual)
     if norm_out is not None:
         _validate_norm_out(
             norm_out,
             x=input,
             residual=residual,
+            input_norm_weight=input_norm_weight,
             norm_weight=norm_weight,
             norm_gate=norm_gate,
         )
     spec = NormSpec(
         residual=residual,
         norm=norm,
+        input_norm=input_norm,
         input_gate=input_gate,
         input_gate_type=input_gate_type,
         norm_out=norm_out,
@@ -424,7 +442,15 @@ def parse_norm_spec(
         gate_broadcast_width=gate_broadcast_width,
     )
     if reject_autograd or residual is not None or norm_out is not None:
-        _reject_autograd(input, spec.weight, spec.gate, residual, norm_out, operator=operator)
+        _reject_autograd(
+            input,
+            spec.weight,
+            spec.input_norm_weight,
+            spec.gate,
+            residual,
+            norm_out,
+            operator=operator,
+        )
     return spec
 
 
@@ -468,6 +494,12 @@ def parse_collective_spec(
     )
     _validate_collective_input(input, mb.device)
     if norm_spec is not None:
+        if norm_spec.input_norm_weight is not None and (
+            norm_spec.input_norm_weight.is_neg() or norm_spec.input_norm_weight.is_conj()
+        ):
+            raise ValueError(
+                "input_norm.weight must not use negated or conjugated views with mailbox"
+            )
         if norm_spec.weight is not None and (
             norm_spec.weight.is_neg() or norm_spec.weight.is_conj()
         ):

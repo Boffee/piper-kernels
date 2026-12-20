@@ -11,6 +11,7 @@ import pytest
 import torch
 import triton.knobs as triton_knobs
 from _accelerators import mock_cuda_target, mock_rocm_target
+from _triton_inspection import capture_triton_launches
 from torch._subclasses.fake_tensor import FakeTensorMode
 
 from piper_kernels.collectives import (
@@ -24,7 +25,7 @@ from piper_kernels.collectives import (
     reduce_scatter,
 )
 from piper_kernels.collectives._collectives.reference import all_reduce_reference
-from piper_kernels.ops import Norm, linear, linear_projections, prepare_input
+from piper_kernels.ops import Norm, linear, linear_projections, prepare_input, rms_norm
 from piper_kernels.weights import ConvRotInt8Tensor
 
 from ._helpers import (
@@ -295,6 +296,47 @@ def test_mailbox_and_op_validation_with_fake_tensors(
                 barrier(mb, timeout_ns=bad_timeout)
 
 
+def test_all_reduce_input_norm_validation_with_fake_tensors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(sys, "platform", "linux")
+    mock_cuda_target(monkeypatch, (12, 0))
+    specs = collective_mailbox_specs(2, transport="p2p_push")
+    with FakeTensorMode():
+        dev = torch.device("cuda", 0)
+        mb = CollectiveMailbox(
+            rank=0,
+            device=dev,
+            data_ptrs=torch.empty(2, dtype=torch.int64, device=dev),
+            flag_ptrs=torch.empty(2, dtype=torch.int64, device=dev),
+            state=torch.empty(3, dtype=torch.int64, device=dev),
+            specs=specs,
+        )
+        x = torch.empty((1, 2304), dtype=torch.bfloat16, device=dev)
+        res = torch.empty_like(x)
+        in_w = torch.empty((2304,), dtype=torch.bfloat16, device=dev)
+        with pytest.raises(ValueError, match="input_norm requires residual"):
+            all_reduce(x, mb, input_norm=Norm.rms(in_w))
+        with pytest.raises(TypeError, match="all_reduce input_norm must be a Norm"):
+            all_reduce(x, mb, residual=res, input_norm=in_w)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="does not support Norm\\.layer"):
+            all_reduce(x, mb, residual=res, input_norm=Norm.layer(in_w))
+        with pytest.raises(ValueError, match="does not support gated Norm"):
+            all_reduce(x, mb, residual=res, input_norm=Norm.rms(in_w, gate=x))
+        with pytest.raises(ValueError, match="input_norm\\.weight must have shape"):
+            all_reduce(
+                x,
+                mb,
+                residual=res,
+                input_norm=Norm.rms(torch.empty((64,), dtype=torch.bfloat16, device=dev)),
+            )
+        with pytest.raises(ValueError, match="residual must be disjoint from input_norm\\.weight"):
+            all_reduce(x, mb, residual=res, input_norm=Norm.rms(res[0]))
+        out_alias = torch.empty_like(x)
+        with pytest.raises(ValueError, match="out must be disjoint from input_norm\\.weight"):
+            all_reduce(x, mb, out=out_alias, residual=res, input_norm=Norm.rms(out_alias[0]))
+
+
 def test_mailbox_warmup_validation_with_fake_tensors(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(sys, "platform", "linux")
     mock_cuda_target(monkeypatch, (12, 0))
@@ -355,6 +397,8 @@ def test_all_reduce_reference_fp32_accumulation() -> None:
     )
     with pytest.raises(ValueError, match="non-empty"):
         all_reduce_reference([])
+    with pytest.raises(ValueError, match="input_norm requires residual"):
+        all_reduce_reference(ranks, input_norm=Norm.rms())
 
 
 # ---------------------------------------------------------------------------
@@ -1238,3 +1282,153 @@ def test_all_reduce_multi_gpu_hardware_parity_and_graph(
         for r in range(2):
             assert int(mailboxes[r].status.item()) == 0
             torch.testing.assert_close(outs[r].cpu(), expected.cpu(), rtol=1e-2, atol=1e-2)
+
+
+def _warmup_sandwich_collective_ops(
+    mb: CollectiveMailbox,
+    x: torch.Tensor,
+    res_base: torch.Tensor,
+    in_cfg: Norm,
+    out_cfg: Norm,
+    w_hp: torch.Tensor,
+    w_i8: ConvRotInt8Tensor,
+) -> None:
+    res_probe = res_base.clone()
+    norm_out_probe = torch.empty_like(res_base)
+    with mb.warmup_only(), torch.inference_mode():
+        all_reduce(x, mb, residual=res_probe, input_norm=in_cfg, norm=out_cfg)
+        all_reduce(x, mb, out=res_probe, residual=res_probe, input_norm=in_cfg)
+        prepare_input(
+            x,
+            w_i8,
+            residual=res_probe,
+            input_norm=in_cfg,
+            norm=out_cfg,
+            norm_out=norm_out_probe,
+            mailbox=mb,
+        )
+        linear_projections(
+            x, [w_hp, w_i8], residual=res_probe, input_norm=in_cfg, norm=out_cfg, mailbox=mb
+        )
+    assert torch.equal(res_probe, res_base)
+    # Precompile non-collective epilogue and GEMM kernels so cold caches never stall mid-collective.
+    with torch.inference_mode():
+        rms_norm(
+            x,
+            out_cfg._weight,
+            eps=out_cfg._eps_value,
+            weight_offset=out_cfg._weight_offset_value,
+            residual=res_base.clone(),
+            input_norm=in_cfg,
+        )
+        linear_projections(x, [], residual=res_base.clone(), input_norm=in_cfg)
+        prep_probe = prepare_input(
+            x,
+            w_i8,
+            residual=res_base.clone(),
+            input_norm=in_cfg,
+            norm=out_cfg,
+            norm_out=norm_out_probe,
+        )
+        linear(prep_probe, w_i8)
+        linear_projections(
+            x, [w_hp, w_i8], residual=res_base.clone(), input_norm=in_cfg, norm=out_cfg
+        )
+    torch.cuda.synchronize(x.device)
+
+
+def _assert_sandwich_collective_launches(rows: int, launches: list[str]) -> None:
+    if rows == 2:
+        assert "collective_all_reduce_fused_rows_kernel" in launches, launches
+        assert "convrot_int8_all_reduce_rms_norm_rotate_quantize_rows_kernel" in launches, launches
+    else:
+        assert "collective_chunked_kernel" in launches, launches
+        assert "rms_norm_kernel" in launches, launches
+        assert "convrot_int8_rms_norm_rotate_quantize_rows_kernel" in launches, launches
+
+
+@pytest.mark.gpu
+@REQUIRES_GPU
+@pytest.mark.parametrize("rows", [2, 3], ids=["fused-decode", "chunked-fallback"])
+def test_all_reduce_and_prepare_input_sandwich_input_norm_single_gpu(rows: int) -> None:
+    """Verify fused decode and chunked fallback sandwich input_norm across collective ops."""
+    device = torch.device("cuda", SUPPORTED_GPUS[0])
+    hidden = 512
+    # max_blocks=2: rows=2 takes single-CTA fused kernel; rows=3 takes chunked + epilogue fallback.
+    mailboxes, _db, _fb, _states = create_same_device_mailboxes(
+        device, 2, transport="p2p_push", slot_bytes=64 * 1024, num_slots=2, max_blocks=2
+    )
+    streams = [torch.cuda.Stream(device=device) for _ in range(2)]
+    torch.manual_seed(2500 + rows)
+    dtype = torch.bfloat16
+    xs = [torch.randn((rows, hidden), dtype=dtype, device=device) for _ in range(2)]
+    res_base = torch.randn((rows, hidden), dtype=dtype, device=device)
+    in_cfg = Norm.rms(
+        torch.randn((hidden,), dtype=dtype, device=device), eps=1e-5, weight_offset=1.0
+    )
+    out_cfg = Norm.rms(
+        torch.randn((hidden,), dtype=dtype, device=device), eps=1e-6, weight_offset=1.0
+    )
+    w_hp = torch.randn((32, hidden), dtype=dtype, device=device) * 0.05
+    w_i8 = ConvRotInt8Tensor.from_hp(w_hp, group_size=256)
+    _warmup_sandwich_collective_ops(mailboxes[0], xs[0], res_base, in_cfg, out_cfg, w_hp, w_i8)
+
+    res_ar = [res_base.clone() for _ in range(2)]
+    res_only = [res_base.clone() for _ in range(2)]
+    res_prep = [res_base.clone() for _ in range(2)]
+    res_lp = [res_base.clone() for _ in range(2)]
+    norm_outs = [torch.empty_like(res_base) for _ in range(2)]
+    ar_outs: list[torch.Tensor | None] = [None, None]
+    ar_only_outs: list[torch.Tensor | None] = [None, None]
+    prep_ys: list[torch.Tensor | None] = [None, None]
+    lp_ys: list[tuple[torch.Tensor, ...] | None] = [None, None]
+
+    def _run_rank(r: int) -> None:
+        with torch.cuda.device(device), torch.cuda.stream(streams[r]), torch.inference_mode():
+            ar_outs[r] = all_reduce(
+                xs[r], mailboxes[r], residual=res_ar[r], input_norm=in_cfg, norm=out_cfg
+            )
+            ar_only_outs[r] = all_reduce(
+                xs[r], mailboxes[r], out=res_only[r], residual=res_only[r], input_norm=in_cfg
+            )
+            prep = prepare_input(
+                xs[r],
+                w_i8,
+                residual=res_prep[r],
+                input_norm=in_cfg,
+                norm=out_cfg,
+                norm_out=norm_outs[r],
+                mailbox=mailboxes[r],
+            )
+            prep_ys[r] = linear(prep, w_i8)
+            lp_ys[r] = linear_projections(
+                xs[r],
+                [w_hp, w_i8],
+                residual=res_lp[r],
+                input_norm=in_cfg,
+                norm=out_cfg,
+                mailbox=mailboxes[r],
+            )
+        streams[r].synchronize()
+
+    with capture_triton_launches() as launches:
+        run_parallel(_run_rank, 2)
+    _assert_sandwich_collective_launches(rows, launches)
+
+    exp_res = all_reduce_reference(xs, residual=res_base, input_norm=in_cfg)
+    exp_normed = all_reduce_reference(xs, residual=res_base, input_norm=in_cfg, norm=out_cfg)
+    exp_i8 = linear(prepare_input(exp_normed, w_i8), w_i8)
+    exp_dense = torch.nn.functional.linear(exp_normed, w_hp)
+    for r in range(2):
+        assert int(mailboxes[r].status.item()) == 0
+        assert ar_only_outs[r] is res_only[r]
+        assert ar_outs[r] is not None
+        assert prep_ys[r] is not None
+        assert lp_ys[r] is not None
+        for got_res in (res_ar[r], res_only[r], res_prep[r], res_lp[r]):
+            torch.testing.assert_close(got_res, exp_res, rtol=1e-2, atol=1e-2)
+        torch.testing.assert_close(ar_outs[r], exp_normed, rtol=1e-2, atol=1e-2)
+        torch.testing.assert_close(norm_outs[r], exp_normed, rtol=1e-2, atol=1e-2)
+        torch.testing.assert_close(prep_ys[r], exp_i8, rtol=2e-2, atol=2e-2)
+        torch.testing.assert_close(lp_ys[r][0], exp_dense, rtol=2e-2, atol=2e-2)
+        torch.testing.assert_close(lp_ys[r][1], exp_i8, rtol=2e-2, atol=2e-2)

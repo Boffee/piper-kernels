@@ -473,6 +473,7 @@ def all_reduce(
     *,
     out: torch.Tensor | None = None,
     residual: torch.Tensor | None = None,
+    input_norm: Norm | None = None,
     norm: Norm | None = None,
     timeout_ns: int | None = None,
 ) -> torch.Tensor:
@@ -485,12 +486,14 @@ def all_reduce(
     launch.
 
     When ``residual`` and/or ``norm`` (:meth:`Norm.rms`) is provided, updates
-    ``residual`` in place to ``(residual + reduced).to(residual.dtype)`` and/or
+    ``residual`` in place to ``(residual + reduced).to(residual.dtype)`` (or
+    ``(residual + input_norm(reduced)).to(residual.dtype)`` when an ungated
+    :meth:`Norm.rms` ``input_norm`` is provided alongside ``residual``) and/or
     applies FP32-accumulated generalized RMSNorm before writing the output. For decode
     shapes that fit in one mailbox slot with ``rows <= mailbox.specs.max_blocks`` and
-    ``hidden_dim <= 8192``, ``all_reduce (+ residual_add) (+ rms_norm)`` runs in a
-    single 1-CTA-per-row Triton kernel; larger shapes fall back transparently to
-    chunked ``all_reduce`` followed by the epilogue.
+    ``hidden_dim <= 8192``, ``all_reduce (+ input_norm + residual_add) (+ rms_norm)``
+    runs in a single 1-CTA-per-row Triton kernel; larger shapes fall back transparently
+    to chunked ``all_reduce`` followed by the epilogue.
 
     On a peer timeout, any timed-out block skips writing its slice to ``out`` (and
     on the single-CTA-per-row fused path skips mutating ``residual``) and latches the
@@ -525,6 +528,7 @@ def all_reduce(
         inp,
         out_tensor,
         residual=residual,
+        input_norm=input_norm,
         norm=norm,
     )
 

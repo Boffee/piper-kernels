@@ -628,6 +628,27 @@ def test_norm_captured_non_default_floats_single_frame_inductor_gpu() -> None:
             assert out.shape == (rows, 128)
         assert cc_arg.frame_count == 1
 
+        in_nw = torch.ones(128, device=device, dtype=torch.bfloat16)
+        fixed_in_norm = Norm.rms(in_nw, eps=1e-5, weight_offset=1.0)
+        cc_sandwich = CompileCounterWithBackend("inductor")
+        compiled_sandwich = torch.compile(
+            lambda inp, res: (
+                prepare_input(
+                    inp, w_i8, residual=res, input_norm=fixed_in_norm, norm=fixed_norm
+                ).data
+            ),
+            backend=cc_sandwich,
+            fullgraph=True,
+            dynamic=True,
+        )
+        for rows in (2, 5, 9):
+            out = compiled_sandwich(
+                torch.randn(rows, 128, device=device, dtype=torch.bfloat16),
+                torch.randn(rows, 128, device=device, dtype=torch.bfloat16),
+            )
+            assert out.shape == (rows, 128)
+        assert cc_sandwich.frame_count == 1
+
         gnw = torch.ones(64, device=device, dtype=torch.bfloat16)
         fixed_gdn_norm = Norm.rms(gnw, eps=1e-5, weight_offset=1.0)
         cc_gdn = CompileCounterWithBackend("inductor")

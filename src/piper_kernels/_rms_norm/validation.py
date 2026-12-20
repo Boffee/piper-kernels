@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Literal, NamedTuple
 
 import torch
 
@@ -11,6 +11,7 @@ from piper_kernels._validation import (
     encode_compile_float,
     reject_autograd,
     require_strided,
+    tensors_may_overlap,
     validate_finite_float,
 )
 
@@ -311,18 +312,78 @@ def validate_norm_instance(
     norm: object,
     *,
     operator: str,
+    arg_name: str = "norm",
     allowed_names: tuple[NormName, ...] = ("rms",),
     allow_gate: bool = True,
 ) -> Norm:
     """Validate that ``norm`` is a ``Norm`` supported by ``operator``."""
     if not isinstance(norm, Norm):
-        raise TypeError(f"{operator} norm must be a Norm or None, got {type(norm).__name__}")
+        raise TypeError(f"{operator} {arg_name} must be a Norm or None, got {type(norm).__name__}")
     if norm.name not in allowed_names:
         supported = ", ".join(f"Norm.{k}" for k in allowed_names)
-        raise ValueError(f"{operator} does not support Norm.{norm.name} (supported: {supported})")
+        prefix = operator if arg_name == "norm" else f"{operator} {arg_name}"
+        raise ValueError(f"{prefix} does not support Norm.{norm.name} (supported: {supported})")
     if not allow_gate and norm.is_gated:
-        raise ValueError(f"{operator} does not support gated Norm")
+        prefix = operator if arg_name == "norm" else f"{operator} {arg_name}"
+        raise ValueError(f"{prefix} does not support gated Norm")
     return norm
+
+
+def validate_input_norm(
+    input_norm: object,
+    residual: torch.Tensor | None,
+    *,
+    operator: str,
+) -> Norm | None:
+    """Validate optional ungated ``Norm.rms`` ``input_norm`` paired with ``residual``."""
+    if input_norm is None:
+        return None
+    resolved = validate_norm_instance(
+        input_norm,
+        operator=operator,
+        arg_name="input_norm",
+        allowed_names=("rms",),
+        allow_gate=False,
+    )
+    if residual is None:
+        raise ValueError("input_norm requires residual to be provided")
+    return resolved
+
+
+class InputNormLaunchArgs(NamedTuple):
+    """Unpacked kernel arguments and constexpr flags for optional ``input_norm``."""
+
+    weight: torch.Tensor
+    stride: int | torch.SymInt
+    eps: float
+    weight_offset: float
+    has_input_norm: bool
+    has_weight: bool
+    is_unit_stride: bool
+
+
+def unpack_input_norm_launch_args(
+    input_norm: Norm | None,
+    fallback_tensor: torch.Tensor,
+    *,
+    resolve_views: bool = False,
+) -> InputNormLaunchArgs:
+    """Extract kernel pointer, stride, scalars, and constexpr flags from optional ``input_norm``."""
+    if input_norm is None:
+        return InputNormLaunchArgs(fallback_tensor, 0, 1e-6, 0.0, False, False, False)
+    w = input_norm._weight
+    if resolve_views and w is not None:
+        w = torch.resolve_neg(torch.resolve_conj(w))
+    stride: int | torch.SymInt = w.stride(0) if w is not None else 0
+    return InputNormLaunchArgs(
+        w if w is not None else fallback_tensor,
+        stride,
+        input_norm._eps_value,
+        input_norm._weight_offset_value,
+        True,
+        w is not None,
+        isinstance(stride, int) and stride == 1,
+    )
 
 
 def validate_rms_norm_residual(
@@ -369,6 +430,8 @@ def validate_rms_norm_weight(
     device: torch.device,
     dtype: torch.dtype,
     resolved_offset: float = 0.0,
+    name: str = "weight",
+    allow_grouped: bool = True,
 ) -> None:
     """Validate optional 1-D or 2-D grouped RMSNorm weight metadata against ``norm_target``."""
     hidden_dim = norm_target.shape[-1]
@@ -380,33 +443,33 @@ def validate_rms_norm_weight(
         elif resolved_offset != 0.0:
             raise ValueError("weight_offset requires weight to be provided")
         return
-    require_strided(weight, name="weight", allow_neg_conj=True)
+    require_strided(weight, name=name, allow_neg_conj=True)
     if weight.device != device:
-        raise ValueError(f"weight must be on {device}, got {weight.device}")
+        raise ValueError(f"{name} must be on {device}, got {weight.device}")
     if weight.dtype not in (dtype, torch.float32):
-        raise ValueError(f"weight dtype must match x ({dtype}) or float32, got {weight.dtype}")
+        raise ValueError(f"{name} dtype must match x ({dtype}) or float32, got {weight.dtype}")
     if weight.ndim == 1:
         if weight.shape[0] != hidden_dim:
-            raise ValueError(f"weight must have shape [{hidden_dim}], got {tuple(weight.shape)}")
+            raise ValueError(f"{name} must have shape [{hidden_dim}], got {tuple(weight.shape)}")
         return
-    if weight.ndim == 2:
+    if allow_grouped and weight.ndim == 2:
         if norm_target.ndim < 2:
             raise ValueError(
-                "2-D grouped weight requires x with at least 2 dimensions, "
-                f"got x shape {tuple(norm_target.shape)} and weight shape {tuple(weight.shape)}"
+                f"2-D grouped {name} requires x with at least 2 dimensions, "
+                f"got x shape {tuple(norm_target.shape)} and {name} shape {tuple(weight.shape)}"
             )
         if weight.shape[0] != norm_target.shape[-2] or weight.shape[1] != hidden_dim:
             raise ValueError(
-                f"weight must have shape [{hidden_dim}] or "
+                f"{name} must have shape [{hidden_dim}] or "
                 f"[{norm_target.shape[-2]}, {hidden_dim}], got {tuple(weight.shape)}"
             )
         return
     expected = (
         f"[{hidden_dim}] or [{norm_target.shape[-2]}, {hidden_dim}]"
-        if norm_target.ndim >= 2
+        if (allow_grouped and norm_target.ndim >= 2)
         else f"[{hidden_dim}]"
     )
-    raise ValueError(f"weight must have shape {expected}, got {tuple(weight.shape)}")
+    raise ValueError(f"{name} must have shape {expected}, got {tuple(weight.shape)}")
 
 
 def _validate_rms_norm_tensors(
@@ -415,21 +478,35 @@ def _validate_rms_norm_tensors(
     gate: torch.Tensor | None,
     residual: torch.Tensor | None,
     resolved_offset: float,
+    input_norm: Norm | None = None,
+    *,
+    has_rms_norm: bool = True,
 ) -> None:
     if residual is not None:
         validate_rms_norm_residual(residual, x=x)
 
     device = x.device
     dtype = x.dtype
-    validate_rms_norm_weight(
-        weight,
-        norm_target=x,
-        device=device,
-        dtype=dtype,
-        resolved_offset=resolved_offset,
-    )
+    if has_rms_norm:
+        validate_rms_norm_weight(
+            weight,
+            norm_target=x,
+            device=device,
+            dtype=dtype,
+            resolved_offset=resolved_offset,
+        )
+    if input_norm is not None:
+        validate_rms_norm_weight(
+            input_norm._weight,
+            norm_target=x,
+            device=device,
+            dtype=dtype,
+            resolved_offset=input_norm._weight_offset_value,
+            name="input_norm.weight",
+            allow_grouped=False,
+        )
 
-    if gate is not None:
+    if has_rms_norm and gate is not None:
         require_strided(gate, name="gate", allow_neg_conj=True)
         if gate.device != device:
             raise ValueError(f"gate must be on {device}, got {gate.device}")
@@ -437,6 +514,16 @@ def _validate_rms_norm_tensors(
             raise ValueError(f"gate dtype must match x ({dtype}) or float32, got {gate.dtype}")
         if tuple(gate.shape) != tuple(x.shape):
             raise ValueError(f"gate shape {tuple(gate.shape)} must match x shape {tuple(x.shape)}")
+
+    if residual is not None and not torch.compiler.is_compiling():
+        in_weight = None if input_norm is None else input_norm._weight
+        for other_name, other in (
+            ("input_norm.weight", in_weight),
+            ("weight", weight if has_rms_norm else None),
+            ("gate", gate if has_rms_norm else None),
+        ):
+            if other is not None and (residual is other or tensors_may_overlap(residual, other)):
+                raise ValueError(f"residual must be disjoint from {other_name}")
 
 
 def validate_rms_norm(
@@ -449,6 +536,8 @@ def validate_rms_norm(
     residual: torch.Tensor | None = None,
     *,
     norm_before_gate: bool = True,
+    input_norm: Norm | None = None,
+    has_rms_norm: bool = True,
 ) -> tuple[float, float]:
     """Validate generalized RMSNorm metadata and return resolved ``(eps, weight_offset)``."""
     require_strided(x, name="x", allow_neg_conj=True)
@@ -456,36 +545,52 @@ def validate_rms_norm(
         raise ValueError(f"x must have at least 1 dimension, got shape {tuple(x.shape)}")
     if x.dtype not in _SUPPORTED_DTYPES:
         raise ValueError(f"x dtype must be float16, bfloat16, or float32, got {x.dtype}")
-    if gate_type not in _VALID_NORM_GATE_TYPES:
-        raise ValueError(
-            f"gate_type must be one of {sorted(_VALID_NORM_GATE_TYPES)}, got {gate_type!r}"
+    if not has_rms_norm and residual is None:
+        raise ValueError("has_rms_norm=False requires residual to be provided")
+    resolved_in = validate_input_norm(input_norm, residual, operator="rms_norm")
+    if has_rms_norm:
+        if gate_type not in _VALID_NORM_GATE_TYPES:
+            raise ValueError(
+                f"gate_type must be one of {sorted(_VALID_NORM_GATE_TYPES)}, got {gate_type!r}"
+            )
+        if not isinstance(norm_before_gate, bool):
+            raise TypeError(
+                f"norm_before_gate must be a bool, got {type(norm_before_gate).__name__}"
+            )
+        if not norm_before_gate and gate is None:
+            raise ValueError("norm_before_gate=False requires gate to be provided")
+        resolved_eps = 1e-6 if eps is None else _validate_norm_eps(eps, prefix="rms_norm")
+        resolved_offset = (
+            0.0
+            if weight_offset is None
+            else validate_finite_float(
+                weight_offset, "rms_norm weight_offset must be a finite float"
+            )
         )
-    if not isinstance(norm_before_gate, bool):
-        raise TypeError(f"norm_before_gate must be a bool, got {type(norm_before_gate).__name__}")
-    if not norm_before_gate and gate is None:
-        raise ValueError("norm_before_gate=False requires gate to be provided")
-    resolved_eps = 1e-6 if eps is None else _validate_norm_eps(eps, prefix="rms_norm")
-    resolved_offset = (
-        0.0
-        if weight_offset is None
-        else validate_finite_float(weight_offset, "rms_norm weight_offset must be a finite float")
+    else:
+        resolved_eps, resolved_offset = 1e-6, 0.0
+    _validate_rms_norm_tensors(
+        x, weight, gate, residual, resolved_offset, resolved_in, has_rms_norm=has_rms_norm
     )
-    _validate_rms_norm_tensors(x, weight, gate, residual, resolved_offset)
     if residual is not None:
         reject_autograd(
             x,
-            weight,
-            gate,
+            weight if has_rms_norm else None,
+            gate if has_rms_norm else None,
             residual,
+            None if resolved_in is None else resolved_in._weight,
             operator="rms_norm with residual",
         )
     return resolved_eps, resolved_offset
 
 
 __all__ = [
+    "InputNormLaunchArgs",
     "Norm",
     "NormGateType",
     "NormName",
+    "unpack_input_norm_launch_args",
+    "validate_input_norm",
     "validate_norm_instance",
     "validate_rms_norm",
     "validate_rms_norm_residual",
