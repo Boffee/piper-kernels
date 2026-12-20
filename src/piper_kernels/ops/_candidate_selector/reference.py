@@ -6,39 +6,9 @@ import math
 
 import torch
 
+from piper_kernels._triton.philox import philox4x32_10_uniforms
+
 from .validation import validate_candidate_selector
-
-_PHILOX_KEY_A = 0x9E3779B9
-_PHILOX_KEY_B = 0xBB67AE85
-_PHILOX_ROUND_A = 0xD2511F53
-_PHILOX_ROUND_B = 0xCD9E8D57
-_PHILOX_SCALE = 4.6566127342e-10
-_MASK32 = 0xFFFFFFFF
-
-
-def _umul32_lo_hi(x: torch.Tensor, const: int) -> tuple[torch.Tensor, torch.Tensor]:
-    p_lo = (x & 0xFFFF) * const
-    p_hi = ((x >> 16) & 0xFFFF) * const
-    mid = p_lo + ((p_hi & 0xFFFF) << 16)
-    return mid & _MASK32, ((p_hi >> 16) + (mid >> 32)) & _MASK32
-
-
-def _philox4x32_10_uniform_lane0(seed: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
-    """Compute lane 0 of Triton's Philox4x32-10 ``uint_to_uniform_float`` bit-for-bit."""
-    s, p = seed.to(torch.int64), pos.to(torch.int64)
-    k0, k1 = s & _MASK32, (s >> 32) & _MASK32
-    c0, c1 = p & _MASK32, (p >> 32) & _MASK32
-    c2, c3 = torch.zeros_like(c0), torch.zeros_like(c0)
-    for _ in range(10):
-        lo0, hi0 = _umul32_lo_hi(c0, _PHILOX_ROUND_A)
-        lo2, hi2 = _umul32_lo_hi(c2, _PHILOX_ROUND_B)
-        c0, c2 = (hi2 ^ c1 ^ k0) & _MASK32, (hi0 ^ c3 ^ k1) & _MASK32
-        c1, c3 = lo2, lo0
-        k0, k1 = (k0 + _PHILOX_KEY_A) & _MASK32, (k1 + _PHILOX_KEY_B) & _MASK32
-    signed = torch.where(c0 >= (1 << 31), c0 - (1 << 32), c0)
-    return (torch.where(signed < 0, ~signed, signed).to(torch.float32) * _PHILOX_SCALE).to(
-        torch.float32
-    )
 
 
 def _expand_control(
@@ -56,16 +26,17 @@ def _expand_control(
 
 
 def _row_probs(scores: torch.Tensor, inv_scale: torch.Tensor) -> torch.Tensor:
-    """Compute FP32 softmax over ``[B, K]`` matching kernel ``±inf`` handling."""
+    """Compute FP32 softmax over ``[B, K]`` matching kernel ``±inf`` and subnormal-T handling."""
     max_s = scores.max(dim=-1, keepdim=True).values
     is_pos_inf = max_s == math.inf
     valid = scores > -math.inf
     safe_max = torch.where(is_pos_inf | (max_s == -math.inf), 0.0, max_s)
     shifted = torch.where(valid, scores - safe_max, 0.0)
+    scaled = torch.where(shifted == 0.0, 0.0, shifted * inv_scale[:, None])
     w = torch.where(
         is_pos_inf,
         (scores == math.inf).to(torch.float32),
-        torch.where(valid, torch.exp(shifted * inv_scale[:, None]), 0.0),
+        torch.where(valid, torch.exp(scaled), 0.0),
     )
     w_sum = w.sum(dim=-1, keepdim=True)
     return w * torch.where(w_sum > 0.0, 1.0 / w_sum, 0.0)
@@ -79,7 +50,7 @@ def _sample_cdf_slots(
 ) -> torch.Tensor:
     """Inverse-CDF sample slot indices over ``probs[B, K]`` with Philox4x32-10 lane 0."""
     top_k = probs.shape[-1]
-    u = _philox4x32_10_uniform_lane0(seed, step_pos)
+    u, _ = philox4x32_10_uniforms(seed, step_pos)
     valid_p = probs > 0.0
     hit = valid_p & (probs.cumsum(dim=-1) > u[:, None])
     first_pos = torch.where(hit, offs_k[None, :], top_k).min(dim=-1).values

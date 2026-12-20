@@ -7,18 +7,17 @@ import math
 import pytest
 import torch
 import torch._dynamo.testing
+from _accelerators import rdna4_available, sm80_plus_available
+from _triton_inspection import capture_triton_launches
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.autograd import forward_ad
 
 from piper_kernels.ops import candidate_selector
 from piper_kernels.ops._candidate_selector.reference import candidate_selector_reference
-from piper_kernels.ops._candidate_selector.validation import supports_candidate_selector_target
 
-_HAS_SUPPORTED_GPU = torch.cuda.is_available() and supports_candidate_selector_target(
-    torch.device("cuda")
-)
 _GPU_REQUIRED = pytest.mark.skipif(
-    not _HAS_SUPPORTED_GPU, reason="requires supported CUDA/ROCm GPU"
+    not (sm80_plus_available() or rdna4_available()),
+    reason="requires supported CUDA/ROCm GPU",
 )
 
 
@@ -241,6 +240,7 @@ def test_meta_and_fake_tensor_shapes(batch: int, seq_len: int) -> None:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.gpu
 @_GPU_REQUIRED
 @pytest.mark.parametrize(
     ("batch", "seq_len", "top_k", "rank", "vocab_size", "float_dtype", "id_dtype"),
@@ -292,6 +292,7 @@ def test_gpu_greedy_parity(
         assert torch.equal(out, sglang_ref)
 
 
+@pytest.mark.gpu
 @_GPU_REQUIRED
 def test_gpu_mixed_float_dtypes_and_strided_views() -> None:
     # Mixed unary_logits (fp32) + codebooks/gate (bf16)
@@ -322,6 +323,7 @@ def test_gpu_mixed_float_dtypes_and_strided_views() -> None:
     assert torch.equal(out_s, ref_s)
 
 
+@pytest.mark.gpu
 @_GPU_REQUIRED
 @pytest.mark.parametrize("seed", [0, 123456789, (1 << 63) + 77])
 def test_gpu_stochastic_and_mixed_batch_controls(seed: int) -> None:
@@ -372,6 +374,7 @@ def test_gpu_stochastic_and_mixed_batch_controls(seed: int) -> None:
     assert torch.equal(o0, r0)
 
 
+@pytest.mark.gpu
 @_GPU_REQUIRED
 def test_gpu_edge_cases_ties_oob_inf_empty_nan_isolation() -> None:
     # Empty batch / seq_len
@@ -431,13 +434,51 @@ def test_gpu_edge_cases_ties_oob_inf_empty_nan_isolation() -> None:
     assert torch.equal(out_es2, ref_es2)
     torch.testing.assert_close(probs_es2, ref_probs_es2, atol=1e-5, rtol=1e-5)
 
-    # NaN isolation across batch rows
+    # NaN isolation across batch rows AND in-bounds clamp when all valid K < block_k lanes are NaN
     unary_nan = unary.clone()
     unary_nan[0, :, :] = math.nan
+    unary_nan[-1, :, :] = math.nan
     out_nan = candidate_selector(cand_ids, unary_nan, gate, anchor, pred_cb, succ_cb)
-    assert torch.equal(out_nan[1:], out_edge[1:])
+    assert torch.equal(out_nan[1:-1], out_edge[1:-1])
+    assert torch.equal(out_nan[0], cand_ids[0, :, 0])
+    assert torch.equal(out_nan[-1], cand_ids[-1, :, 0])
+
+    # Subnormal positive temperature (1/T overflows FP32 to +inf) must not produce 0 * inf = NaN
+    out_sub, probs_sub = candidate_selector(
+        cand_ids,
+        unary,
+        gate,
+        anchor,
+        pred_cb,
+        succ_cb,
+        temperature=1e-40,
+        seed=7,
+        return_probs=True,
+    )
+    ref_sub, ref_probs_sub = candidate_selector_reference(
+        cand_ids,
+        unary,
+        gate,
+        anchor,
+        pred_cb,
+        succ_cb,
+        temperature=1e-40,
+        seed=7,
+        return_probs=True,
+    )
+    assert not bool(probs_sub.isnan().any())
+    assert torch.equal(out_sub, ref_sub)
+    torch.testing.assert_close(probs_sub, ref_probs_sub, atol=1e-5, rtol=1e-5)
+
+    # Per-row all-greedy control tensor without return_probs hits the fast greedy branch cleanly
+    temps_zero = torch.zeros((batch,), device="cuda", dtype=torch.float32)
+    out_zero_t = candidate_selector(
+        cand_ids, unary, gate, anchor, pred_cb, succ_cb, temperature=temps_zero
+    )
+    assert torch.equal(out_zero_t, ref_edge)
 
 
+@pytest.mark.gpu
 @_GPU_REQUIRED
 def test_gpu_opcheck_and_torch_compile_dynamic() -> None:
     inputs = _make_inputs(
@@ -449,6 +490,13 @@ def test_gpu_opcheck_and_torch_compile_dynamic() -> None:
         float_dtype=torch.bfloat16,
         device="cuda",
     )
+    with capture_triton_launches() as greedy_launches:
+        _ = candidate_selector(*inputs)
+    assert greedy_launches == ["candidate_selector_kernel"]
+
+    with capture_triton_launches() as stoch_launches:
+        _ = candidate_selector(*inputs, temperature=0.7, seed=11, pos=2, return_probs=True)
+    assert stoch_launches == ["candidate_selector_kernel"]
     torch.library.opcheck(
         torch.ops.piper_kernels.candidate_selector.default,
         inputs,
@@ -507,6 +555,7 @@ def test_gpu_opcheck_and_torch_compile_dynamic() -> None:
     assert torch.equal(out_ind, candidate_selector_reference(*inputs))
 
 
+@pytest.mark.gpu
 @_GPU_REQUIRED
 def test_gpu_cuda_hip_graph_capture_and_replay() -> None:
     cand_ids, unary, gate, anchor, pred_cb, succ_cb = _make_inputs(
@@ -523,7 +572,7 @@ def test_gpu_cuda_hip_graph_capture_and_replay() -> None:
     seeds = torch.arange(8, device="cuda", dtype=torch.int64)
     positions = torch.zeros((8,), device="cuda", dtype=torch.int64)
 
-    # Warmup before capture
+    # Warmup before capture (match return_probs=True specialization)
     _ = candidate_selector(
         cand_ids,
         unary,
@@ -534,6 +583,7 @@ def test_gpu_cuda_hip_graph_capture_and_replay() -> None:
         temperature=temps,
         seed=seeds,
         pos=positions,
+        return_probs=True,
     )
     torch.cuda.synchronize()
 

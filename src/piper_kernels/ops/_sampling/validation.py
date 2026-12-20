@@ -14,16 +14,16 @@ from piper_kernels._validation import (
     require_int_in_range,
     require_strided,
     validate_finite_float,
+    validate_nonnegative_finite_float,
     validate_nonnegative_int,
     validate_positive_finite_float,
+    validate_seed_int64,
 )
 
 from .contracts import FAST_TOP_K
 
 _FLOAT_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 _INT_DTYPES = (torch.int32, torch.int64)
-_INT64_MIN = -(1 << 63)
-_UINT64_MAX = (1 << 64) - 1
 
 # Each entry maps a float control to (name, default, min_value, min_inclusive, max_value).
 _FLOAT_CONTROL_SPECS: tuple[tuple[str, float, float | None, bool, float | None], ...] = (
@@ -148,19 +148,10 @@ def _validate_float_control(
         )
     if min_value == 0.0 and not min_inclusive:
         scalar = validate_positive_finite_float(value, f"{name} must be finite and positive")
+    elif min_value == 0.0 and min_inclusive:
+        scalar = validate_nonnegative_finite_float(value, f"{name} must be finite and >= 0.0")
     else:
         scalar = validate_finite_float(value, f"{name} must be finite")
-        if min_value is not None:
-            if torch.compiler.is_compiling() or _is_symbolic(scalar):
-                cmp = ">=" if min_inclusive else ">"
-                cond = (scalar >= min_value) if min_inclusive else (scalar > min_value)
-                msg = f"{name} must be {cmp} {min_value}"
-                torch._check(cond, lambda: msg)
-            elif (min_inclusive and scalar < min_value) or (
-                not min_inclusive and scalar <= min_value
-            ):
-                cmp = ">=" if min_inclusive else ">"
-                raise ValueError(f"{name} must be {cmp} {min_value}, got {scalar}")
     if max_value is not None:
         if torch.compiler.is_compiling() or _is_symbolic(scalar):
             msg = f"{name} must be <= {max_value}"
@@ -191,17 +182,7 @@ def _validate_int_control(
         )
         result = tk if isinstance(tk, torch.SymInt) else (0 if tk <= 0 else int(tk))
         return result, None
-    if isinstance(value, bool) or not isinstance(value, (int, torch.SymInt)):
-        raise TypeError(f"{name} must be an integer or Tensor, got {type(value).__name__}")
-    if isinstance(value, torch.SymInt):
-        torch._check(value >= _INT64_MIN, lambda: "seed must fit in 64 bits")
-        torch._check(value <= INT64_MAX, lambda: "seed must fit in signed int64 when symbolic")
-        result = cast(int, value)
-    elif value < _INT64_MIN or value > _UINT64_MAX:
-        raise ValueError(f"seed must fit in 64-bit signed or unsigned integer, got {value}")
-    else:
-        result = value - (1 << 64) if value > INT64_MAX else int(value)
-    return result, None
+    return validate_seed_int64(value, name=name), None
 
 
 def _validate_penalty_state(

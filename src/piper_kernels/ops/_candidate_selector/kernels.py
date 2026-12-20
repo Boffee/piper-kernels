@@ -22,16 +22,18 @@ def _load_seq_ctrl(ptr, b_i64, ctrl_row_mask, bit: tl.constexpr, default_val, dt
 
 @triton.jit
 def _compute_candidate_probs(scores, k_mask, inv_scale):
-    """Compute FP32 softmax probabilities over masked ``scores`` with ``±inf`` safety."""
+    """Compute FP32 softmax probabilities over masked ``scores`` with ``±inf``/subnormal safety."""
     max_s = tl.max(scores, axis=0)
     is_pos_inf = max_s == float("inf")
     valid = k_mask & (scores > -float("inf"))
     safe_max = tl.where(is_pos_inf | (max_s == -float("inf")), 0.0, max_s)
     shifted = tl.where(valid, scores - safe_max, 0.0)
+    # Guard shifted == 0.0 so subnormal temperatures (inv_scale == +inf) avoid 0.0 * inf = NaN.
+    scaled = tl.where(shifted == 0.0, 0.0, shifted * inv_scale)
     w = tl.where(
         is_pos_inf,
         (k_mask & (scores == float("inf"))).to(tl.float32),
-        tl.where(valid, tl.exp(shifted * inv_scale), 0.0),
+        tl.where(valid, tl.exp(scaled), 0.0),
     )
     w_sum = tl.sum(w, axis=0)
     return w * tl.where(w_sum > 0.0, 1.0 / w_sum, 0.0)
@@ -153,25 +155,23 @@ def candidate_selector_kernel(
 
         scores = tl.where(k_mask, unary + dot, -float("inf"))
 
-        if may_be_stochastic:
+        if may_be_stochastic and is_stochastic:
             probs = _compute_candidate_probs(scores, k_mask, inv_scale)
             if out_probs_ptr is not None:
                 tl.store(probs_seq_ptr + t_i64 * top_k_i64 + offs_k, probs, mask=k_mask)
-            if is_stochastic:
-                best_c = _sample_candidate_slot(
-                    probs, k_mask, offs_k, seed, pos + t_i64, block_k=block_k
-                ).to(tl.int64)
-            else:
-                best_c = tl.argmax(scores, axis=0, tie_break_left=True).to(tl.int64)
+            best_c = _sample_candidate_slot(
+                probs, k_mask, offs_k, seed, pos + t_i64, block_k=block_k
+            )
         else:
             if out_probs_ptr is not None:
                 probs = _compute_candidate_probs(scores, k_mask, tl.cast(1.0, tl.float32))
                 tl.store(probs_seq_ptr + t_i64 * top_k_i64 + offs_k, probs, mask=k_mask)
-            best_c = tl.argmax(scores, axis=0, tie_break_left=True).to(tl.int64)
+            best_c = tl.argmax(scores, axis=0, tie_break_left=True)
 
-        chosen = tl.load(cid_base + best_c).to(tl.int64)
-        tl.store(out_seq_ptr + t_i64, chosen)
-        prev_tok = chosen
+        # Clamp in case all valid lanes are NaN and argmax selects a padded -inf lane (>= top_k).
+        best_c_safe = tl.where(best_c < top_k, best_c, 0).to(tl.int64)
+        prev_tok = tl.load(cid_base + best_c_safe).to(tl.int64)
+        tl.store(out_seq_ptr + t_i64, prev_tok)
 
 
 __all__ = ["candidate_selector_kernel"]

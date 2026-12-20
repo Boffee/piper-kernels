@@ -21,7 +21,9 @@ from torch.autograd import forward_ad
 
 _CONCRETE_ADDRESS_SPACE = object()
 _MAX_FINITE_FLOAT_INT = (1 << 1024) - (1 << 970) - 1
+_INT64_MIN = -(1 << 63)
 INT64_MAX = (1 << 63) - 1
+_UINT64_MAX = (1 << 64) - 1
 
 
 def _require_real_scalar(
@@ -109,6 +111,30 @@ def validate_positive_finite_float(
     return converted
 
 
+def validate_nonnegative_finite_float(
+    value: float,
+    message: str,
+    *,
+    type_message: str | None = None,
+) -> float:
+    """Validate and normalize a finite non-negative real scalar across eager and compiled runs.
+
+    ``message`` must remain a static Python string (without interpolating
+    ``value``) so Dynamo keeps ``SymFloat`` inputs symbolic instead of
+    specializing on a formatted message string.
+    """
+    _require_real_scalar(value, message, type_message=type_message)
+    if torch.compiler.is_compiling() or isinstance(value, (torch.SymFloat, torch.SymInt)):
+        converted = _to_compile_float(value, message)
+        torch._check(converted >= 0.0, lambda: message)
+        torch._check(converted < math.inf, lambda: message)
+        return converted
+    converted = _to_eager_float(value, message)
+    if not math.isfinite(converted) or converted < 0.0:  # noqa: TID251 - canonical SymFloat-safe owner
+        raise ValueError(f"{message}, got {converted}")
+    return converted
+
+
 def validate_nonnegative_int(
     value: int,
     message: str,
@@ -131,6 +157,19 @@ def validate_nonnegative_int(
     if value < 0 or value > INT64_MAX:
         raise ValueError(f"{message}, got {value}")
     return value
+
+
+def validate_seed_int64(value: int, *, name: str = "seed") -> int:
+    """Validate a 64-bit signed/unsigned integer seed and normalize uint64 bits to signed int64."""
+    if isinstance(value, bool) or not isinstance(value, (int, torch.SymInt)):
+        raise TypeError(f"{name} must be an integer or Tensor, got {type(value).__name__}")
+    if isinstance(value, torch.SymInt):
+        torch._check(value >= _INT64_MIN, lambda: f"{name} must fit in 64 bits")
+        torch._check(value <= INT64_MAX, lambda: f"{name} must fit in signed int64 when symbolic")
+        return cast(int, value)
+    if value < _INT64_MIN or value > _UINT64_MAX:
+        raise ValueError(f"{name} must fit in 64-bit signed or unsigned integer, got {value}")
+    return value - (1 << 64) if value > INT64_MAX else int(value)
 
 
 def static_positive_finite_float(value: object) -> float | None:
@@ -464,6 +503,8 @@ __all__ = [
     "tensor_storage_key",
     "tensors_may_overlap",
     "validate_finite_float",
+    "validate_nonnegative_finite_float",
     "validate_nonnegative_int",
     "validate_positive_finite_float",
+    "validate_seed_int64",
 ]

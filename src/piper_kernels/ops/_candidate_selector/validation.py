@@ -2,26 +2,23 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import cast
 
 import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels._validation import (
-    INT64_MAX,
     require_int_in_range,
     require_strided,
-    validate_finite_float,
+    validate_nonnegative_finite_float,
     validate_nonnegative_int,
+    validate_seed_int64,
 )
 
 SUPPORTED_FLOAT_DTYPES: tuple[torch.dtype, ...] = (torch.float16, torch.bfloat16, torch.float32)
 SUPPORTED_INT_DTYPES: tuple[torch.dtype, ...] = (torch.int32, torch.int64)
 MAX_TOP_K = 64
-
-_INT64_MIN = -(1 << 63)
-_UINT64_MAX = (1 << 64) - 1
 
 type _Dim = int | torch.SymInt
 
@@ -69,28 +66,7 @@ def _require_tensor(
     return tensor
 
 
-def _validate_scalar_temperature(value: float) -> float:
-    scalar = validate_finite_float(value, "temperature must be a finite float")
-    if torch.compiler.is_compiling() or isinstance(scalar, torch.SymFloat):
-        torch._check(scalar >= 0.0, lambda: "temperature must be >= 0.0")
-    elif scalar < 0.0:
-        raise ValueError(f"temperature must be >= 0.0, got {scalar}")
-    return scalar
-
-
-def _validate_scalar_seed(value: int) -> int:
-    if isinstance(value, bool) or not isinstance(value, (int, torch.SymInt)):
-        raise TypeError(f"seed must be an integer or Tensor, got {type(value).__name__}")
-    if isinstance(value, torch.SymInt):
-        torch._check(value >= _INT64_MIN, lambda: "seed must fit in 64 bits")
-        torch._check(value <= INT64_MAX, lambda: "seed must fit in signed int64 when symbolic")
-        return cast(int, value)
-    if value < _INT64_MIN or value > _UINT64_MAX:
-        raise ValueError(f"seed must fit in 64-bit signed or unsigned integer, got {value}")
-    return value - (1 << 64) if value > INT64_MAX else int(value)
-
-
-def _split_control[T](
+def _validate_control[T](
     value: T | torch.Tensor,
     *,
     name: str,
@@ -98,12 +74,13 @@ def _split_control[T](
     device: torch.device,
     dtypes: tuple[torch.dtype, ...],
     shapes: tuple[tuple[_Dim, ...], ...],
-) -> tuple[T | None, torch.Tensor | None]:
+    validate_scalar: Callable[[T], T],
+) -> tuple[T, torch.Tensor | None]:
     if isinstance(value, torch.Tensor):
         return default, _require_tensor(
             value, name=name, device=device, dtypes=dtypes, shapes=shapes
         )
-    return None, None
+    return validate_scalar(value), None
 
 
 def validate_candidate_selector(
@@ -185,38 +162,44 @@ def validate_candidate_selector(
     )
 
     ctrl_shapes: tuple[tuple[_Dim, ...], ...] = ((), (1,), (batch,))
-    temp_val, temp_t = _split_control(
+    temp_val, temp_t = _validate_control(
         temperature,
         name="temperature",
         default=0.0,
         device=device,
         dtypes=SUPPORTED_FLOAT_DTYPES,
         shapes=ctrl_shapes,
+        validate_scalar=lambda v: validate_nonnegative_finite_float(
+            v, "temperature must be finite and >= 0.0"
+        ),
     )
-    seed_val, seed_t = _split_control(
-        seed, name="seed", default=0, device=device, dtypes=SUPPORTED_INT_DTYPES, shapes=ctrl_shapes
+    seed_val, seed_t = _validate_control(
+        seed,
+        name="seed",
+        default=0,
+        device=device,
+        dtypes=SUPPORTED_INT_DTYPES,
+        shapes=ctrl_shapes,
+        validate_scalar=validate_seed_int64,
     )
-    pos_val, pos_t = _split_control(
-        pos, name="pos", default=0, device=device, dtypes=SUPPORTED_INT_DTYPES, shapes=ctrl_shapes
+    pos_val, pos_t = _validate_control(
+        pos,
+        name="pos",
+        default=0,
+        device=device,
+        dtypes=SUPPORTED_INT_DTYPES,
+        shapes=ctrl_shapes,
+        validate_scalar=lambda v: validate_nonnegative_int(v, "pos must be a non-negative integer"),
     )
 
     return SelectorControls(
-        temperature=_validate_scalar_temperature(cast(float, temperature))
-        if temp_val is None
-        else temp_val,
+        temperature=temp_val,
         temperature_tensor=temp_t,
-        seed=_validate_scalar_seed(cast(int, seed)) if seed_val is None else seed_val,
+        seed=seed_val,
         seed_tensor=seed_t,
-        pos=validate_nonnegative_int(cast(int, pos), "pos must be a non-negative integer")
-        if pos_val is None
-        else pos_val,
+        pos=pos_val,
         pos_tensor=pos_t,
     )
-
-
-def supports_candidate_selector_target(device: torch.device) -> bool:
-    """Return True when ``device``'s accelerator target supports native selector kernels."""
-    return device.type == "cuda" and AcceleratorTarget.from_device(device).is_supported
 
 
 def require_supported_candidate_selector_device(
@@ -230,7 +213,7 @@ def require_supported_candidate_selector_device(
         return
     if device.type != "cuda":
         raise ValueError(f"{operator} requires a CUDA/ROCm GPU device, got {device}")
-    if check_target and not supports_candidate_selector_target(device):
+    if check_target and not AcceleratorTarget.from_device(device).is_supported:
         raise ValueError(
             f"{operator} is not supported on GPU target {AcceleratorTarget.from_device(device)}"
         )
@@ -242,6 +225,5 @@ __all__ = [
     "SUPPORTED_INT_DTYPES",
     "SelectorControls",
     "require_supported_candidate_selector_device",
-    "supports_candidate_selector_target",
     "validate_candidate_selector",
 ]
