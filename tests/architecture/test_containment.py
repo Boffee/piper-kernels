@@ -69,6 +69,8 @@ REGISTERED_CUSTOM_OPS: frozenset[str] = frozenset(
         "piper_kernels::convrot_trellis_linear",
         "piper_kernels::convrot_trellis_linear_projections",
         "piper_kernels::gated_delta_net",
+        "piper_kernels::grouped_dynamic_conv1d",
+        "piper_kernels::grouped_dynamic_conv1d_residual_",
         "piper_kernels::hc_prepare",
         "piper_kernels::linear_projections",
         "piper_kernels::moe_ffn",

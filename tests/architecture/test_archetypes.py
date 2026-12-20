@@ -68,6 +68,7 @@ THREE_ROLE_FEATURES: dict[str, tuple[frozenset[str], frozenset[str]]] = {
     "collectives/_collectives": (frozenset(), frozenset()),
     "ops/_ffn": (frozenset(), frozenset()),
     "ops/_conv3d": (frozenset({"convrot"}), frozenset()),
+    "ops/_dynamic_conv": (frozenset(), frozenset()),
     "ops/_linear": (frozenset({"convrot"}), frozenset({"_splitk.py", "_storage.py"})),
     "attention/_projected": (frozenset({"convrot"}), frozenset({"_pipeline.py"})),
 }
@@ -117,6 +118,7 @@ PACKAGE_ARCHETYPES: dict[str, tuple[str, frozenset[str]]] = {
         frozenset(
             {
                 "_conv3d",
+                "_dynamic_conv",
                 "_ffn",
                 "_hyper_connections",
                 "_linear",
