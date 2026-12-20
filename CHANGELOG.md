@@ -5,6 +5,14 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ## [Unreleased]
 
+### Added
+
+- `piper_kernels.ops`: added `candidate_selector` (`piper_kernels::candidate_selector`), a
+  single-launch fused GPU pairwise path selector over top-k (`1 <= K <= 64`) draft candidates
+  supporting FP32-accumulated bilinear codebook scoring, CUDA/HIP-Graph-safe mixed greedy and
+  Philox4x32-10 temperature sampling, and optional `return_probs=True` candidate probabilities
+  across NVIDIA (`sm80`–`sm121`) and AMD RDNA4 (`gfx1200`/`gfx1201`).
+
 ## [0.10.0] - 2026-12-20
 
 First stable `0.10.0` release graduating the `0.10.0rc1`–`0.10.0rc11` series across NVIDIA

@@ -52,6 +52,7 @@ REGISTERED_CUSTOM_OPS: frozenset[str] = frozenset(
         "piper_kernels::cache_plan_s3_fifo_fetch_",
         "piper_kernels::cache_plan_s3_fifo_put_",
         "piper_kernels::cache_plan_waves_",
+        "piper_kernels::candidate_selector",
         "piper_kernels::causal_conv1d",
         "piper_kernels::convrot_int8_add_",
         "piper_kernels::convrot_int8_addmm_",
