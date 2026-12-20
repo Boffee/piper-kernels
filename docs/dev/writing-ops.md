@@ -48,8 +48,9 @@ src/piper_kernels/<domain>/_<feature>/
   in `tests/architecture/test_archetypes.py` (unapproved files fail closed).
 - **Stick to canonical names:** Use `ops.py`, `validation.py`, `contracts.py`,
   `dispatch.py`, `reference.py`, `kernels/`, and `_nvidia`/`_amd` with `backend.py`,
-  `tuning.py`, and `isa.py` for new and refactored features instead of inventing synonyms
-  (`_functional.py`, `_schedule.py`, `_plan.py`, `driver.py`, `policy.py`).
+  `tuning.py`, `launch.py`, and `kernels/` (putting raw ISA helpers in `kernels/isa.py`,
+  or in shared vendor toolboxes) instead of inventing synonyms (`_functional.py`,
+  `_schedule.py`, `_plan.py`, `driver.py`, `policy.py`).
 - **Keep every `__init__.py` documented:** Required by `tests/architecture/`; give
   each feature's `__init__.py` a short plain-English summary of what it does and which file
   owns what.

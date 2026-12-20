@@ -3,15 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Any, ClassVar, Self, TypeVar, cast
+from typing import Any, ClassVar, Self, cast
 
 import torch
 
 from piper_kernels._stochastic_quantization import signed_seed
 from piper_kernels._validation import validate_finite_float
 from piper_kernels.weights._dispatch import QuantizedWeight, require_untransposed
-
-_WeightT = TypeVar("_WeightT", bound=QuantizedWeight)
 
 
 def validate_real_scalar(
@@ -138,14 +136,14 @@ def validate_add_operands(
     )
 
 
-def run_addmm_(
-    weight: _WeightT,
+def run_addmm_[WeightT: QuantizedWeight](
+    weight: WeightT,
     mat1: object,
     mat2: object,
     *,
     operation: str,
     apply: Callable[[torch.Tensor, torch.Tensor], None],
-) -> _WeightT:
+) -> WeightT:
     """Validate boundary preconditions for ``Tensor.addmm_`` and run ``apply``."""
     require_untransposed(weight, "addmm_")
     if not isinstance(mat1, torch.Tensor) or not isinstance(mat2, torch.Tensor):
@@ -154,13 +152,13 @@ def run_addmm_(
     return weight
 
 
-def run_add_(
-    weight: _WeightT,
+def run_add_[WeightT: QuantizedWeight](
+    weight: WeightT,
     other: object,
     *,
     operation: str,
     apply: Callable[[torch.Tensor], None],
-) -> _WeightT:
+) -> WeightT:
     """Validate boundary preconditions for ``Tensor.add_`` and run ``apply``."""
     require_untransposed(weight, "add_")
     if not isinstance(other, torch.Tensor):

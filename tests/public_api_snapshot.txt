@@ -155,7 +155,7 @@ class CollectiveCapabilities:
 class CollectiveMailbox:
   def __init__(self, *, rank: int, device: torch.device | str | int, data_ptrs: torch.Tensor, flag_ptrs: torch.Tensor, state: torch.Tensor, specs: CollectiveMailboxSpecs, timeout_ns: int | None = None, allow_unvalidated: bool = False) -> None
   def warmup(self, ops: Sequence[CollectiveOp] | Literal['all'] = 'all', *, dtypes: Sequence[torch.dtype] = (torch.bfloat16,), include_unaligned: bool = False) -> None
-  def warmup_only(self) -> Iterator[None]
+  def warmup_only(self) -> Generator[None]
   property capabilities -> CollectiveCapabilities
   property data_ptrs -> torch.Tensor
   property device -> torch.device

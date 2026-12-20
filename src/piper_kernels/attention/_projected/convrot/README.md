@@ -1,7 +1,7 @@
 # ConvRot INT8 projection fusion internals
 
 For public usage, see [projected attention](../../../../../docs/attention.md#projected-attention).
-`piper_kernels.projected_attention` dispatches eligible `ConvRotInt8Tensor` blocks directly
+`piper_kernels.attention.projected_attention` dispatches eligible `ConvRotInt8Tensor` blocks directly
 to the unified K64 fused projection and bounded attention-to-output kernels in
 [`int8_piper/`](int8_piper/): Q/K/V projection, per-head RMSNorm, split-half
 RoPE, signed-Hadamard smoothing, INT8 Q/K/V quantization, bounded query-window attention
@@ -42,7 +42,7 @@ custom ops in the `piper_kernels` namespace:
 
 Validation reads host metadata only. Fake execution allocates outputs without hardware
 selection or tensor-content checks; see the
-[validation contract](../../../../../docs/development.md#validation-contract).
+[validation contract](../../../../../docs/dev/writing-ops.md#validation-contract).
 
 ## Shared ownership and bounded storage
 

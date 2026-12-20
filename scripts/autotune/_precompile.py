@@ -19,7 +19,7 @@ import shutil
 import sys
 import tempfile
 import uuid
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from contextlib import contextmanager, redirect_stdout, suppress
 from contextvars import ContextVar
@@ -57,7 +57,7 @@ def _pick_tmp_cache_root() -> Path | None:
 
 
 @contextmanager
-def ephemeral_triton_cache(*, store_binary_only: bool = False) -> Iterator[Path]:
+def ephemeral_triton_cache(*, store_binary_only: bool = False) -> Generator[Path]:
     """Point Triton's disk cache at an auto-cleaned tmpfs/tempdir for throwaway tuning runs."""
     with (
         tempfile.TemporaryDirectory(

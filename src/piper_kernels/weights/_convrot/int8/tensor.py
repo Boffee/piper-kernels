@@ -76,7 +76,7 @@ class ConvRotInt8Tensor(UpdatableWeightMixin, QuantizedWeight):  # pyright: igno
         dtype: torch.dtype = torch.bfloat16,
         act_per_tensor_scale: torch.Tensor | None = None,
         transposed: bool = False,
-    ) -> "ConvRotInt8Tensor":
+    ) -> ConvRotInt8Tensor:
         validate_storage(qdata, scale, group_size, dtype)
         if qdata.ndim == 3 and act_per_tensor_scale is not None:
             raise ValueError("ConvRot INT8 3-D weights do not support act_per_tensor_scale")
@@ -136,7 +136,7 @@ class ConvRotInt8Tensor(UpdatableWeightMixin, QuantizedWeight):  # pyright: igno
         group_size: int,
         logical_dtype: torch.dtype = torch.bfloat16,
         act_per_tensor_scale: torch.Tensor | None = None,
-    ) -> "ConvRotInt8Tensor":
+    ) -> ConvRotInt8Tensor:
         """Build a weight from quantized storage and canonicalize its layout.
 
         ``qdata`` contains the rotated INT8 weight and ``scale`` contains one
@@ -193,7 +193,7 @@ class ConvRotInt8Tensor(UpdatableWeightMixin, QuantizedWeight):  # pyright: igno
         *,
         group_size: int,
         act_per_tensor_scale: torch.Tensor | None = None,
-    ) -> "ConvRotInt8Tensor":
+    ) -> ConvRotInt8Tensor:
         """Rotate and quantize a high-precision weight into ConvRot INT8 storage."""
         source = hp_tensor.detach()
         if source.ndim == 3 and act_per_tensor_scale is not None:

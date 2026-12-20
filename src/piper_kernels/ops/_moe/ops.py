@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Generator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import replace
@@ -42,7 +42,7 @@ def _validate_before_mutating(ops: MoEOperands) -> tuple[MoEWeightKind, int, int
 
 
 @contextmanager
-def _prevalidated_inplace(ops: MoEOperands) -> Iterator[None]:
+def _prevalidated_inplace(ops: MoEOperands) -> Generator[None]:
     validated = _validate_before_mutating(ops)
     token = _PREVALIDATED_STATE.set((ops.validation_key(), validated))
     try:

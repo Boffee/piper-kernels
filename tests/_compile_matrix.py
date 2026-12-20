@@ -3,18 +3,15 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Collection, Hashable, Iterable, Sequence
-from typing import Any, TypeVar
+from typing import Any
 
 import pytest
 
-_A = TypeVar("_A")
-_T = TypeVar("_T")
 
-
-def dedupe_by_key(items: Iterable[_T], key_fn: Callable[[_T], Hashable]) -> list[_T]:
+def dedupe_by_key[T](items: Iterable[T], key_fn: Callable[[T], Hashable]) -> list[T]:
     """Return the first item for each distinct ``key_fn(item)`` in iteration order."""
     seen: set[Hashable] = set()
-    out: list[_T] = []
+    out: list[T] = []
     for item in items:
         key = key_fn(item)
         if key not in seen:
@@ -23,12 +20,12 @@ def dedupe_by_key(items: Iterable[_T], key_fn: Callable[[_T], Hashable]) -> list
     return out
 
 
-def select_covering_cases(
-    candidates: Iterable[_T],
-    primary_key: Callable[[_T], Hashable],
+def select_covering_cases[T](
+    candidates: Iterable[T],
+    primary_key: Callable[[T], Hashable],
     *,
-    prefer_new: Callable[[_T], Hashable] | None = None,
-) -> list[_T]:
+    prefer_new: Callable[[T], Hashable] | None = None,
+) -> list[T]:
     """Select one representative candidate per distinct ``primary_key``.
 
     When ``prefer_new`` is provided, each primary group picks the first candidate whose
@@ -36,7 +33,7 @@ def select_covering_cases(
     that group). This rotates cleanly across secondary dimensions (e.g., channel widths
     or sparse/window flags) without adding extra compiles.
     """
-    groups: dict[Hashable, list[_T]] = {}
+    groups: dict[Hashable, list[T]] = {}
     for candidate in candidates:
         groups.setdefault(primary_key(candidate), []).append(candidate)
 
@@ -44,7 +41,7 @@ def select_covering_cases(
         return [group[0] for group in groups.values()]
 
     seen_secondary: set[Hashable] = set()
-    selected: list[_T] = []
+    selected: list[T] = []
     for group in groups.values():
         chosen = next((item for item in group if prefer_new(item) not in seen_secondary), group[0])
         seen_secondary.add(prefer_new(chosen))
@@ -52,14 +49,14 @@ def select_covering_cases(
     return selected
 
 
-def arch_cases(
-    cases: Sequence[_T],
+def arch_cases[T, A](
+    cases: Sequence[T],
     *,
-    primary: _A | None = None,
-    split: Sequence[_A] = (),
+    primary: A | None = None,
+    split: Sequence[A] = (),
     both: Collection[int] = (),
-    canaries: Sequence[tuple[_A, _T]] = (),
-) -> list[tuple[_A, _T]]:
+    canaries: Sequence[tuple[A, T]] = (),
+) -> list[tuple[A, T]]:
     """Build ``(arch, case)`` pairs with full primary, round-robin split, and canary coverage.
 
     - ``primary`` receives every entry in ``cases``.
@@ -68,7 +65,7 @@ def arch_cases(
       negative indices) is included on every ``split`` architecture.
     - ``canaries`` appends explicit ``(arch, case)`` smoke checks.
     """
-    pairs: list[tuple[_A, _T]] = []
+    pairs: list[tuple[A, T]] = []
     if primary is not None:
         pairs.extend((primary, case) for case in cases)
 
@@ -85,15 +82,15 @@ def arch_cases(
     return pairs
 
 
-def arch_covering_params(
+def arch_covering_params[A](
     cases: Sequence[tuple[Any, ...]],
     *,
-    primary: _A | None = None,
-    split: Sequence[_A] = (),
+    primary: A | None = None,
+    split: Sequence[A] = (),
     both: Collection[int] = (),
-    canaries: Sequence[tuple[_A, tuple[Any, ...]]] = (),
-    id_fn: Callable[[_A, tuple[Any, ...]], str] | None = None,
-    marks_fn: Callable[[_A, tuple[Any, ...]], Any] | None = None,
+    canaries: Sequence[tuple[A, tuple[Any, ...]]] = (),
+    id_fn: Callable[[A, tuple[Any, ...]], str] | None = None,
+    marks_fn: Callable[[A, tuple[Any, ...]], Any] | None = None,
 ) -> list[Any]:
     """Return ``pytest.param(arch, *case, ...)`` entries for :func:`arch_cases`."""
     params: list[Any] = []

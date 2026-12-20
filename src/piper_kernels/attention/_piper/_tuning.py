@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Protocol, TypeVar
+from typing import Protocol
 
 MINMAX_BLOCK_M_VALUES: tuple[int, ...] = (32, 64, 128)
 MINMAX_BLOCK_N_VALUES: tuple[int, ...] = (32, 64)
@@ -115,24 +115,20 @@ class _PairedAttentionCfg(Protocol):
     def paired_k128(self) -> bool: ...
 
 
-_CfgT = TypeVar("_CfgT", bound=_PairedAttentionCfg)
-_CfgT_co = TypeVar("_CfgT_co", bound=_PairedAttentionCfg, covariant=True)
-
-
-class _HeadDimRule(Protocol[_CfgT_co]):
+class _HeadDimRule[CfgT: _PairedAttentionCfg](Protocol):
     @property
     def d(self) -> int: ...
 
     @property
-    def cfg(self) -> _CfgT_co: ...
+    def cfg(self) -> CfgT: ...
 
 
-def match_head_dim_rule(
-    rules: Sequence[_HeadDimRule[_CfgT]],
+def match_head_dim_rule[CfgT: _PairedAttentionCfg](
+    rules: Sequence[_HeadDimRule[CfgT]],
     *,
     head_dim: int,
     vendor_label: str,
-) -> _CfgT:
+) -> CfgT:
     """Return the first attention config matching ``head_dim``."""
     for rule in rules:
         if rule.d == head_dim:
@@ -140,11 +136,11 @@ def match_head_dim_rule(
     raise ValueError(f"No {vendor_label} attention rule matched head_dim={head_dim}")
 
 
-def validate_paired_attention_rules(
-    rules: Sequence[_HeadDimRule[_CfgT]],
+def validate_paired_attention_rules[CfgT: _PairedAttentionCfg](
+    rules: Sequence[_HeadDimRule[CfgT]],
     *,
     label: str,
-    validate_cfg: Callable[[_CfgT, str], None] | None = None,
+    validate_cfg: Callable[[CfgT, str], None] | None = None,
 ) -> None:
     """Validate completeness and shared ``paired_k128`` invariants for head-dim attention rules."""
     if not rules:

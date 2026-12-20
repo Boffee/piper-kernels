@@ -590,12 +590,12 @@ q, k, v = linear_projections(x, [(w_q, b_q), (w_k, b_k), (w_v, b_v)])
     `down_scale`) without
     materializing the `[..., G * H]` gate buffer on decode and small-batch paths (returning
     `branch_in` or `(branch_in, inject_logits)` when `inject_weight` is provided). Both
-    `down_weight` and `up_weight` may be unquantized floating-point tensors (matching `x.dtype` or `float32`) or both
-    standard 2-D untransposed `ConvRotInt8Tensor` weights with logical dtype matching `x.dtype`
+    `down_weight` and `up_weight` may be unquantized floating-point tensors (matching `input.dtype` or `float32`) or both
+    standard 2-D untransposed `ConvRotInt8Tensor` weights with logical dtype matching `input.dtype`
     (in quantized mode, `inject_weight` may be `None`, unquantized, or `ConvRotInt8Tensor`; autograd
     is rejected, and `residual` is inference-only across all modes and never mutated if validation
     or device checks fail).
-  - `piper_kernels.ops.mhc_prepare(x, weight, bias=None, ...)`: fuses flat `RMSNorm(G * H)`,
+  - `piper_kernels.ops.mhc_prepare(input, weight, bias=None, ...)`: fuses flat `RMSNorm(G * H)`,
     routing projection `[G * (G + 2), G * H]` (with any static `norm_weight` and `alpha_*`
     folded into `weight` once at load time), Sinkhorn-Knopp doubly-stochastic normalization on
     `[..., G, G]`, and stream collapse into `(branch_in, h_res, h_post)` matching `stream_step`
@@ -747,5 +747,5 @@ contracts under `torch.no_grad()` and `torch.inference_mode()`). Use
 `load_state_dict(..., assign=True)` to keep caller-supplied storage, add
 `ConvRotInt8Tensor` to `torch.serialization.safe_globals` for `weights_only=True`,
 and export checkpoints with current `piper_kernels.weights` class paths (former
-`piper_kernels.linear` aliases are removed; packed layouts are unchanged). See
+piper_kernels.linear aliases are removed; packed layouts are unchanged). See
 [CHANGELOG.md](../CHANGELOG.md) when upgrading.

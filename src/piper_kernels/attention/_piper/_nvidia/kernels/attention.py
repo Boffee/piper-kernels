@@ -1032,7 +1032,7 @@ def _run_one_pingpong_step(
         else (
             (loc == (16 - step_tiles))
             if has_next_mode == "always"
-            else ((loc == (16 - step_tiles)) | (~has_next))
+            else ((loc == (16 - step_tiles)) | (~has_next))  # pyright: ignore[reportDeprecated]
         )
     )
     if flush_now:

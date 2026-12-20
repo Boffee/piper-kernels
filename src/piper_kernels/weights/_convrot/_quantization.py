@@ -61,7 +61,8 @@ def validate_activation_scale(
 ) -> None:
     """Validate optional static activation storage without reading device values.
 
-    Finite-positive values are a caller precondition; see docs/development.md#validation-contract.
+    Finite-positive values are a caller precondition; see
+    docs/dev/writing-ops.md#validation-contract.
     """
     if scale is None:
         return

@@ -95,7 +95,7 @@ SHARED_ARCH_PREDICATE_ATTRS: frozenset[str] = frozenset(
 ALLOWED_VENDOR_ENTRY_MODULES: frozenset[str] = frozenset({"backend", "tuning"})
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def iter_python_files(directory: Path) -> tuple[Path, ...]:
     return tuple(
         sorted(path for path in directory.rglob("*.py") if "__pycache__" not in path.parts)
@@ -107,17 +107,17 @@ def has_non_pycache_files(directory: Path) -> bool:
     return any(p.is_file() and "__pycache__" not in p.parts for p in directory.rglob("*"))
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def read_text(path: Path) -> str:
     return Path.read_text(path, encoding="utf-8")
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def parse_source_ast(source: str, filename: str = "<unknown>") -> ast.Module:
     return ast.parse(source, filename=filename)
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def parse_file_ast(path: Path) -> ast.Module:
     return parse_source_ast(read_text(path), str(path))
 
@@ -339,7 +339,7 @@ def inline_import_hits(
     return sorted(hits)
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def resolve_src_import_targets(path: Path) -> frozenset[str]:
     """Return fully-qualified piper_kernels.* module/symbol targets imported by a src file."""
     rel = path.relative_to(SRC_ROOT)

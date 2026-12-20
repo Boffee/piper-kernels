@@ -3,16 +3,15 @@
 [README](../README.md) · [Development](development.md) ·
 [Benchmarks](../benchmarks/README.md)
 
-The repository targets consumer GPUs — **NVIDIA (`sm80`, `sm86`, `sm89`, `sm120`, `sm121`)** and **AMD RDNA4 (`gfx1200`,
-`gfx1201`)** — on Linux and 64-bit Windows; see
-[supported accelerators](../README.md#supported-accelerators). Its `uv` sources
-target the default CUDA development environment. Use separate environments for CUDA and ROCm
-stacks, and keep persistent compiler caches on a local filesystem.
+See [supported accelerators](../README.md#supported-accelerators) for target GPUs and OS
+coverage. The repository's `uv` sources target the default CUDA development environment.
+Use separate environments for CUDA and ROCm stacks, and keep persistent compiler caches on
+a local filesystem.
 
 ## CUDA
 
 ```shell
-uv sync --dev
+uv sync --locked --dev
 ```
 
 Set `PYTEST_XDIST_AUTO_NUM_WORKERS` when adjusting parallel worker memory, or pass
@@ -46,11 +45,10 @@ GPU fault (`HSA_STATUS_ERROR_EXCEPTION`) on out-of-memory instead of raising a
 recoverable OOM error. Attention uses RDNA4 codegen workarounds on Triton 3.9
 ([`_amd/launch.py`](../src/piper_kernels/attention/_piper/_amd/launch.py)).
 
-AMD quantized compute dispatch targets **RDNA4 (`gfx1200`, `gfx1201`)** on Linux and
-Windows (older AMD architectures are unsupported).
-On-device validation currently covers Linux RX 9070 XT (`gfx1201`) only; offline compiler
-checks for `gfx1200` or Windows do not establish hardware correctness or performance. Consult
-the operator guide and run regressions before relying on unmeasured targets.
+On-device AMD validation currently covers Linux RX 9070 XT (`gfx1201`) only; offline
+compiler checks for `gfx1200` or Windows do not establish hardware correctness or
+performance. Consult the operator guide and run regressions before relying on unmeasured
+targets.
 
 ### ROCm regressions
 
@@ -79,8 +77,8 @@ across runs and scopes `TORCHINDUCTOR_CACHE_DIR` under a
 `piper-<custom_op_digest>` subdirectory (defaulting the base directory on Linux
 to `${XDG_CACHE_HOME:-~/.cache}/torch/inductor` when unset so local runs stay
 off `tmpfs` `/tmp`) so `custom_op` signature changes never hit stale FX caches.
-CI persists compiler caches per platform, host ISA, Torch/Triton versions, and
-`custom_op` schema digest, and prints `--durations=20` for slow cases.
+CI persists compiled Triton caches per platform, Triton version, and source/test hashes
+(pruned to live keys on `main` pushes), and prints `--durations=20` for slow cases.
 
 Point both cache variables at a local filesystem supporting executable mappings
 (DLL loading on Windows), with access restricted to the current user; network

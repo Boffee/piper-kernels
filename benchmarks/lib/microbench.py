@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 
 import torch
@@ -88,7 +88,7 @@ def stabilize_gpu_clocks(device: torch.device, *, size: int = 2048, steps: int =
 
 
 @contextmanager
-def capture_triton_launches() -> Iterator[list[str]]:
+def capture_triton_launches() -> Generator[list[str]]:
     """Record every launched Triton kernel name via Triton's ``launch_enter_hook`` chain."""
     launched: list[str] = []
 
