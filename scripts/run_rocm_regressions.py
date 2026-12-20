@@ -21,6 +21,7 @@ _SUITE = (
     "tests/attention/test_gqa.py",
     "tests/attention/test_prepare_attention_qkv.py",
     "tests/attention/test_projected_attention.py",
+    "tests/attention/ring_kv",
     "tests/attention/test_sparse_indexer.py",
     "tests/candidate_selector",
     "tests/cache",

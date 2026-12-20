@@ -1,0 +1,954 @@
+"""Validation, reference, GPU parity, compile, and graph tests for ``ring_kv_attention``."""
+
+from __future__ import annotations
+
+import math
+
+import pytest
+import torch
+import torch._dynamo.testing
+from _accelerators import rdna4_available, sm80_plus_available
+from _triton_inspection import capture_triton_launches
+from torch._subclasses.fake_tensor import FakeTensorMode
+from torch.autograd import forward_ad
+
+from piper_kernels.attention import prepare_attention_qkv, ring_kv_attention
+from piper_kernels.attention._ring_kv import dispatch as _ring_kv_dispatch
+from piper_kernels.attention._ring_kv.reference import ring_kv_attention_reference
+from piper_kernels.ops import Norm
+
+_GPU_REQUIRED = pytest.mark.skipif(
+    not (sm80_plus_available() or rdna4_available()),
+    reason="requires supported CUDA/ROCm GPU",
+)
+
+
+def _make_inputs(  # noqa: PLR0913 - test builder
+    *,
+    batch: int = 2,
+    seq_q: int = 16,
+    q_heads: int = 8,
+    kv_heads: int = 2,
+    head_dim: int = 128,
+    cache_cap: int = 256,
+    cache_lens: list[int] | None = None,
+    seq_extra: int | None = None,
+    dtype: torch.dtype = torch.bfloat16,
+    cache_len_dtype: torch.dtype = torch.int32,
+    device: torch.device | str = "cpu",
+    seed: int = 1234,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor | None,
+    torch.Tensor | None,
+]:
+    dev = torch.device(device)
+    if cache_lens is None:
+        cache_lens = [cache_cap // 2 + i * 17 for i in range(batch)]
+    if dev.type == "meta":
+        q = torch.empty((batch, seq_q, q_heads, head_dim), dtype=dtype, device=dev)
+        kc = torch.empty((batch, cache_cap, kv_heads, head_dim), dtype=dtype, device=dev)
+        vc = torch.empty((batch, cache_cap, kv_heads, head_dim), dtype=dtype, device=dev)
+        cl = torch.empty((batch,), dtype=cache_len_dtype, device=dev)
+        ke = (
+            None
+            if seq_extra is None
+            else torch.empty((batch, seq_extra, kv_heads, head_dim), dtype=dtype, device=dev)
+        )
+        ve = (
+            None
+            if seq_extra is None
+            else torch.empty((batch, seq_extra, kv_heads, head_dim), dtype=dtype, device=dev)
+        )
+        return q, kc, vc, cl, ke, ve
+
+    g = torch.Generator(device="cpu").manual_seed(seed)
+    q = (torch.randn((batch, seq_q, q_heads, head_dim), generator=g) * 0.5).to(dtype).to(dev)
+    kc = (torch.randn((batch, cache_cap, kv_heads, head_dim), generator=g) * 0.5).to(dtype).to(dev)
+    vc = (torch.randn((batch, cache_cap, kv_heads, head_dim), generator=g) * 0.5).to(dtype).to(dev)
+    cl = torch.tensor(cache_lens, dtype=cache_len_dtype, device=dev)
+    if seq_extra is None:
+        ke, ve = None, None
+    else:
+        ke = (
+            (torch.randn((batch, seq_extra, kv_heads, head_dim), generator=g) * 0.5)
+            .to(dtype)
+            .to(dev)
+        )
+        ve = (
+            (torch.randn((batch, seq_extra, kv_heads, head_dim), generator=g) * 0.5)
+            .to(dtype)
+            .to(dev)
+        )
+    return q, kc, vc, cl, ke, ve
+
+
+def _assert_parity(
+    got_out: torch.Tensor,
+    ref_out: torch.Tensor,
+    got_lse: torch.Tensor | None = None,
+    ref_lse: torch.Tensor | None = None,
+    *,
+    dtype: torch.dtype,
+) -> None:
+    atol = 2.5e-2 if dtype is torch.bfloat16 else 6e-3
+    rtol = 2e-2 if dtype is torch.bfloat16 else 5e-3
+    torch.testing.assert_close(got_out, ref_out, atol=atol, rtol=rtol, equal_nan=True)
+    if got_lse is not None and ref_lse is not None:
+        torch.testing.assert_close(got_lse, ref_lse, atol=2e-2, rtol=1e-2, equal_nan=True)
+
+
+# ---------------------------------------------------------------------------
+# CPU / meta / FakeTensor / contract tests (always run)
+# ---------------------------------------------------------------------------
+
+
+def test_cpu_device_raises_value_error() -> None:
+    q, kc, vc, cl, ke, ve = _make_inputs(batch=1, seq_q=4, cache_cap=32, seq_extra=4)
+    with pytest.raises(ValueError, match=r"NVIDIA.*AMD RDNA4"):
+        ring_kv_attention(q, kc, vc, cl, k_extra=ke, v_extra=ve)
+
+
+def test_validation_errors() -> None:
+    q, kc, vc, cl, ke, ve = _make_inputs(
+        batch=2,
+        seq_q=4,
+        q_heads=8,
+        kv_heads=2,
+        head_dim=128,
+        cache_cap=32,
+        seq_extra=4,
+        device="meta",
+    )
+    assert ke is not None
+    assert ve is not None
+
+    with pytest.raises(TypeError, match="is_causal"):
+        ring_kv_attention(q, kc, vc, cl, is_causal=1)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="return_lse"):
+        ring_kv_attention(q, kc, vc, cl, return_lse=1)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="float16 or bfloat16"):
+        ring_kv_attention(q.float(), kc.float(), vc.float(), cl)
+    with pytest.raises(ValueError, match="head_dim"):
+        ring_kv_attention(
+            torch.empty((2, 4, 8, 96), dtype=torch.bfloat16, device="meta"),
+            torch.empty((2, 32, 2, 96), dtype=torch.bfloat16, device="meta"),
+            torch.empty((2, 32, 2, 96), dtype=torch.bfloat16, device="meta"),
+            cl,
+        )
+    with pytest.raises(ValueError, match="query sequence length"):
+        ring_kv_attention(
+            torch.empty((2, 0, 8, 128), dtype=torch.bfloat16, device="meta"), kc, vc, cl
+        )
+    with pytest.raises(ValueError, match="k_cache"):
+        ring_kv_attention(
+            q,
+            torch.empty((2, 0, 2, 128), dtype=torch.bfloat16, device="meta"),
+            torch.empty((2, 0, 2, 128), dtype=torch.bfloat16, device="meta"),
+            cl,
+        )
+    with pytest.raises(ValueError, match="divisible"):
+        ring_kv_attention(
+            q,
+            torch.empty((2, 32, 3, 128), dtype=torch.bfloat16, device="meta"),
+            torch.empty((2, 32, 3, 128), dtype=torch.bfloat16, device="meta"),
+            cl,
+        )
+    with pytest.raises(ValueError, match="cache_len"):
+        ring_kv_attention(q, kc, vc, cl.float())
+    with pytest.raises(ValueError, match="cache_len"):
+        ring_kv_attention(q, kc, vc, cl[:1])
+    with pytest.raises(ValueError, match="k_extra and v_extra"):
+        ring_kv_attention(q, kc, vc, cl, k_extra=ke)
+    with pytest.raises(ValueError, match="k_extra and v_extra"):
+        ring_kv_attention(q, kc, vc, cl, v_extra=ve)
+    with pytest.raises(ValueError, match="k_extra"):
+        ring_kv_attention(q, kc, vc, cl, k_extra=ke, v_extra=ve[:, :2])
+    with pytest.raises(ValueError, match="sinks"):
+        ring_kv_attention(
+            q, kc, vc, cl, sinks=torch.empty((4,), dtype=torch.float32, device="meta")
+        )
+    with pytest.raises(ValueError, match="attn_gate"):
+        ring_kv_attention(
+            q,
+            kc,
+            vc,
+            cl,
+            attn_gate=torch.empty((2, 4, 8, 2), dtype=torch.bfloat16, device="meta"),
+        )
+    with pytest.raises(ValueError, match="scale"):
+        ring_kv_attention(q, kc, vc, cl, scale=0.0)
+    with pytest.raises(ValueError, match="scale"):
+        ring_kv_attention(q, kc, vc, cl, scale=math.nan)
+    with pytest.raises(ValueError, match="window_left"):
+        ring_kv_attention(q, kc, vc, cl, window_left=-1)
+    with pytest.raises(ValueError, match="window_right"):
+        ring_kv_attention(q, kc, vc, cl, window_right=-2)
+    with pytest.raises(ValueError, match="contiguous"):
+        ring_kv_attention(q.transpose(2, 3).contiguous().transpose(2, 3), kc, vc, cl)
+    with pytest.raises(ValueError, match="negated or conjugated"):
+        ring_kv_attention(torch._neg_view(q), kc, vc, cl)
+
+
+def test_reject_autograd_reverse_and_forward() -> None:
+    q, kc, vc, cl, ke, ve = _make_inputs(batch=1, seq_q=4, cache_cap=16, seq_extra=4, device="meta")
+    assert ke is not None
+    assert ve is not None
+    sinks = torch.empty((8,), dtype=torch.float32, device="meta")
+    gate = torch.empty((1, 4, 8, 1), dtype=torch.bfloat16, device="meta")
+
+    with pytest.raises(RuntimeError, match="autograd"):
+        ring_kv_attention(q.clone().requires_grad_(True), kc, vc, cl)
+    with pytest.raises(RuntimeError, match="autograd"):
+        ring_kv_attention(q, kc, vc, cl, k_extra=ke.clone().requires_grad_(True), v_extra=ve)
+    with pytest.raises(RuntimeError, match="autograd"):
+        ring_kv_attention(q, kc, vc, cl, sinks=sinks.clone().requires_grad_(True))
+    with pytest.raises(RuntimeError, match="autograd"):
+        ring_kv_attention(q, kc, vc, cl, attn_gate=gate.clone().requires_grad_(True))
+    with pytest.raises(RuntimeError, match="autograd"):
+        torch.ops.piper_kernels.ring_kv_attention.default(
+            q.clone().requires_grad_(True), kc, vc, cl
+        )
+
+    with forward_ad.dual_level():
+        dual_q = forward_ad.make_dual(q, torch.empty_like(q))
+        with pytest.raises(RuntimeError, match="autograd"):
+            ring_kv_attention(dual_q, kc, vc, cl)
+
+
+def test_meta_and_fake_tensor_tracing() -> None:
+    q, kc, vc, cl, ke, ve = _make_inputs(
+        batch=2,
+        seq_q=16,
+        q_heads=16,
+        kv_heads=2,
+        head_dim=128,
+        cache_cap=2048,
+        seq_extra=16,
+        device="meta",
+    )
+    out = ring_kv_attention(
+        q, kc, vc, cl, k_extra=ke, v_extra=ve, is_causal=False, window_left=2047
+    )
+    assert out.shape == q.shape
+    assert out.dtype == q.dtype
+    assert out.device.type == "meta"
+
+    out2, lse = ring_kv_attention(q, kc, vc, cl, return_lse=True)
+    assert out2.shape == q.shape
+    assert lse.shape == (2, 16, 16)
+    assert lse.dtype == torch.float32
+
+    with FakeTensorMode():
+        fq = torch.empty((1, 8, 16, 256), dtype=torch.float16, device="cuda")
+        fkc = torch.empty((1, 2048, 4, 256), dtype=torch.float16, device="cuda")
+        fvc = torch.empty((1, 2048, 4, 256), dtype=torch.float16, device="cuda")
+        fcl = torch.empty((1,), dtype=torch.int32, device="cuda")
+        fout, flse = ring_kv_attention(fq, fkc, fvc, fcl, return_lse=True)
+        assert fout.shape == fq.shape
+        assert flse.shape == (1, 8, 16)
+        with pytest.raises(TypeError, match="scale"):
+            ring_kv_attention(fq, fkc, fvc, fcl, scale=True)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="scale"):
+            ring_kv_attention(fq, fkc, fvc, fcl, scale=10**400)  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="is_causal"):
+            ring_kv_attention(fq, fkc, fvc, fcl, is_causal=1)  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="return_lse"):
+            ring_kv_attention(fq, fkc, fvc, fcl, return_lse=1)  # type: ignore[arg-type]
+        cpu_q = torch.empty((1, 8, 16, 128), dtype=torch.bfloat16, device="cpu")
+        cpu_kc = torch.empty((1, 64, 2, 128), dtype=torch.bfloat16, device="cpu")
+        cpu_vc = torch.empty((1, 64, 2, 128), dtype=torch.bfloat16, device="cpu")
+        cpu_cl = torch.empty((1,), dtype=torch.int32, device="cpu")
+        with pytest.raises(ValueError, match=r"NVIDIA.*AMD RDNA4"):
+            ring_kv_attention(cpu_q, cpu_kc, cpu_vc, cpu_cl)
+
+
+def test_schedule_selection_splits_and_direct_paths() -> None:
+    # B=1 Muse Glimmer DFlash2 (D=128, Hq=32, Hkv=2, seq_q=16, window=2048) splits for saturation.
+    s_draft = _ring_kv_dispatch.select_schedule(
+        batch=1,
+        seq_q=16,
+        q_heads=32,
+        kv_heads=2,
+        head_dim=128,
+        cache_cap=2048,
+        seq_extra=16,
+        eff_left=2047,
+        num_sms=64,
+    )
+    assert s_draft.pack_gqa is True
+    assert s_draft.split_k > 1
+
+    # Large batch / short cache stays single-kernel (split_k == 1).
+    s_direct = _ring_kv_dispatch.select_schedule(
+        batch=8,
+        seq_q=64,
+        q_heads=16,
+        kv_heads=2,
+        head_dim=128,
+        cache_cap=64,
+        seq_extra=0,
+        eff_left=None,
+        num_sms=64,
+    )
+    assert s_direct.split_k == 1
+
+    # Non-power-of-2 GQA disables pack_gqa so div/mod stay out of the direct-store loop.
+    s_nonpow2 = _ring_kv_dispatch.select_schedule(
+        batch=1,
+        seq_q=16,
+        q_heads=24,
+        kv_heads=8,
+        head_dim=128,
+        cache_cap=256,
+        seq_extra=16,
+        eff_left=None,
+        num_sms=64,
+    )
+    assert s_nonpow2.pack_gqa is False
+
+
+# ---------------------------------------------------------------------------
+# GPU parity, kernel-launch, opcheck, torch.compile, and Graph tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.gpu
+@_GPU_REQUIRED
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("is_causal", [False, True])
+def test_gpu_parity_dflash2_and_swa_wrapped_ring(
+    head_dim: int, dtype: torch.dtype, is_causal: bool
+) -> None:
+    """Verify ring wrap-around + ephemeral extra KV across D=64/128/256, BF16/FP16, causal/bidir."""
+    # Mix pre-wrap, exact-wrap, and multi-wrap lengths across batch elements, plus non-pow2 cap.
+    q, kc, vc, cl, ke, ve = _make_inputs(
+        batch=3,
+        seq_q=16,
+        q_heads=16,
+        kv_heads=2,
+        head_dim=head_dim,
+        cache_cap=300,
+        cache_lens=[45, 300, 1237],
+        seq_extra=16,
+        dtype=dtype,
+        device="cuda",
+        seed=100 + head_dim,
+    )
+    with torch.inference_mode():
+        ref_out, ref_lse = ring_kv_attention_reference(
+            q,
+            kc,
+            vc,
+            cl,
+            k_extra=ke,
+            v_extra=ve,
+            is_causal=is_causal,
+            window_left=255,
+            return_lse=True,
+        )
+        got_out, got_lse = ring_kv_attention(
+            q,
+            kc,
+            vc,
+            cl,
+            k_extra=ke,
+            v_extra=ve,
+            is_causal=is_causal,
+            window_left=255,
+            return_lse=True,
+        )
+    _assert_parity(got_out, ref_out, got_lse, ref_lse, dtype=dtype)
+
+
+@pytest.mark.gpu
+@_GPU_REQUIRED
+@pytest.mark.parametrize(
+    (
+        "name",
+        "batch",
+        "seq_q",
+        "q_heads",
+        "kv_heads",
+        "head_dim",
+        "cache_cap",
+        "cache_lens",
+        "seq_extra",
+        "is_causal",
+        "window_left",
+        "expect_split",
+    ),
+    [
+        # Muse Glimmer 1.5 DFlash2 drafter (Split-KV active at B=1, window=2048)
+        ("glimmer_dflash2", 1, 16, 32, 2, 128, 2048, [5000], 16, False, 2047, True),
+        # Qwen4 DFlash2 drafter (D=256, Split-KV active at B=1)
+        ("qwen4_dflash2", 1, 8, 16, 4, 256, 2048, [4099], 8, False, None, True),
+        # Muse Glimmer target SWA verify with padded ring (no k_extra)
+        ("glimmer_swa_verify", 1, 16, 32, 2, 128, 2064, [9999], None, True, 2047, True),
+        # Muse Glimmer target SWA single-token decode (seq_q=1)
+        ("glimmer_swa_decode", 1, 1, 32, 2, 128, 2048, [7777], None, True, 2047, True),
+        # Direct single-kernel path (small cache, no split)
+        ("direct_small_cache", 2, 16, 8, 2, 128, 64, [40, 100], 16, False, None, False),
+        # Prefill seq_q >= 64 (pack_gqa=False)
+        ("prefill_no_pack", 1, 96, 8, 2, 128, 256, [200], None, True, 127, False),
+        # Multi-head attention without GQA grouping
+        ("mha_gqa1", 2, 12, 4, 4, 128, 128, [30, 260], 12, False, None, False),
+    ],
+)
+def test_gpu_target_workloads_and_kernel_dispatch(  # noqa: PLR0913, PLR0917 - parametrized table
+    name: str,
+    batch: int,
+    seq_q: int,
+    q_heads: int,
+    kv_heads: int,
+    head_dim: int,
+    cache_cap: int,
+    cache_lens: list[int],
+    seq_extra: int | None,
+    is_causal: bool,
+    window_left: int | None,
+    expect_split: bool,
+) -> None:
+    del name
+    q, kc, vc, cl, ke, ve = _make_inputs(
+        batch=batch,
+        seq_q=seq_q,
+        q_heads=q_heads,
+        kv_heads=kv_heads,
+        head_dim=head_dim,
+        cache_cap=cache_cap,
+        cache_lens=cache_lens,
+        seq_extra=seq_extra,
+        dtype=torch.bfloat16,
+        device="cuda",
+        seed=2026,
+    )
+    with torch.inference_mode():
+        ref_out, ref_lse = ring_kv_attention_reference(
+            q,
+            kc,
+            vc,
+            cl,
+            k_extra=ke,
+            v_extra=ve,
+            is_causal=is_causal,
+            window_left=window_left,
+            return_lse=True,
+        )
+        with capture_triton_launches() as launches:
+            got_out, got_lse = ring_kv_attention(
+                q,
+                kc,
+                vc,
+                cl,
+                k_extra=ke,
+                v_extra=ve,
+                is_causal=is_causal,
+                window_left=window_left,
+                return_lse=True,
+            )
+    names = list(launches)
+    if expect_split:
+        assert names == ["ring_kv_attention_kernel", "ring_kv_split_reduce_kernel"]
+    else:
+        assert names == ["ring_kv_attention_kernel"]
+    _assert_parity(got_out, ref_out, got_lse, ref_lse, dtype=torch.bfloat16)
+
+
+@pytest.mark.gpu
+@_GPU_REQUIRED
+@pytest.mark.parametrize("force_split", [False, True])
+@pytest.mark.parametrize("gate_mode", ["none", "scalar", "elementwise"])
+def test_gpu_sinks_attn_gate_and_empty_windows(force_split: bool, gate_mode: str) -> None:
+    """Verify sinks (including -inf) + scalar/elementwise attn_gate on both direct & split paths."""
+    # 4096 tokens at B=1, Hkv=2 triggers split_k=32 > block_s=16 (multi-chunk reduce).
+    cache_cap = 4096 if force_split else 64
+    q, kc, vc, cl, ke, ve = _make_inputs(
+        batch=2,
+        seq_q=8,
+        q_heads=8,
+        kv_heads=2,
+        head_dim=128,
+        cache_cap=cache_cap,
+        cache_lens=[0, cache_cap + 123],  # batch 0 has 0 ring tokens; batch 1 wrapped
+        seq_extra=None,
+        dtype=torch.bfloat16,
+        device="cuda",
+        seed=333,
+    )
+    g = torch.Generator(device="cpu").manual_seed(77)
+    sinks = torch.randn((8,), generator=g, dtype=torch.float32).cuda()
+    sinks[0] = -float("inf")
+    if gate_mode == "none":
+        gate = None
+    elif gate_mode == "scalar":
+        gate = torch.randn((2, 8, 8, 1), generator=g, dtype=torch.bfloat16).cuda()
+    else:
+        # Non-contiguous stride on dim 3 via slicing to test gate_sd handling.
+        gate_backing = torch.randn((2, 8, 8, 256), generator=g, dtype=torch.bfloat16).cuda()
+        gate = gate_backing[:, :, :, ::2]
+
+    with torch.inference_mode():
+        ref_out, ref_lse = ring_kv_attention_reference(
+            q,
+            kc,
+            vc,
+            cl,
+            k_extra=ke,
+            v_extra=ve,
+            sinks=sinks,
+            attn_gate=gate,
+            is_causal=True,
+            window_left=511,
+            return_lse=True,
+        )
+        got_out, got_lse = ring_kv_attention(
+            q,
+            kc,
+            vc,
+            cl,
+            k_extra=ke,
+            v_extra=ve,
+            sinks=sinks,
+            attn_gate=gate,
+            is_causal=True,
+            window_left=511,
+            return_lse=True,
+        )
+    _assert_parity(got_out, ref_out, got_lse, ref_lse, dtype=torch.bfloat16)
+    # Batch 0 has 0 visible keys: output must be 0.0, lse == sinks (including -inf at head 0).
+    assert torch.all(got_out[0] == 0.0)
+    torch.testing.assert_close(got_lse[0], sinks.unsqueeze(0).expand(8, -1))
+
+
+@pytest.mark.gpu
+@_GPU_REQUIRED
+def test_gpu_edge_cases_empty_negative_huge_nan_inactive_and_strided() -> None:
+    """Test empty batch, cache_len<=0, huge int64 cache_len, inactive NaNs, and strided views."""
+    # Empty batch returns empty outputs without launching.
+    q0, kc0, vc0, cl0, _, _ = _make_inputs(batch=0, seq_q=4, cache_cap=16, device="cuda")
+    with torch.inference_mode():
+        out0, lse0 = ring_kv_attention(q0, kc0, vc0, cl0, return_lse=True)
+    assert out0.shape == (0, 4, 8, 128)
+    assert lse0.shape == (0, 4, 8)
+
+    # Inactive slots filled with NaN + negative cache_len + huge int64 cache_len + zero seq_extra
+    q, kc, vc, _, ke0, ve0 = _make_inputs(
+        batch=3,
+        seq_q=4,
+        q_heads=4,
+        kv_heads=2,
+        head_dim=128,
+        cache_cap=17,
+        cache_lens=[0, 0, 0],
+        seq_extra=0,
+        dtype=torch.float16,
+        device="cuda",
+        seed=99,
+    )
+    # Batch 0: negative len (-5 -> clamped to 0), Batch 1: len=5 (slots 5..16 are NaN!),
+    # Batch 2: huge int64 len > 2**40 (wraps cleanly via int64 mod)
+    cl_i64 = torch.tensor([-5, 5, (1 << 42) + 7], dtype=torch.int64, device="cuda")
+    kc[1, 5:] = float("nan")
+    vc[1, 5:] = float("nan")
+    # Strided outer dims via transpose + slice
+    q_strided = q.transpose(1, 2).contiguous().transpose(1, 2)
+    kc_strided = kc.transpose(1, 2).contiguous().transpose(1, 2)
+    vc_strided = vc.transpose(1, 2).contiguous().transpose(1, 2)
+
+    with torch.inference_mode():
+        ref_out, ref_lse = ring_kv_attention_reference(
+            q_strided,
+            kc_strided,
+            vc_strided,
+            cl_i64,
+            k_extra=ke0,
+            v_extra=ve0,
+            is_causal=False,
+            window_left=(1 << 62),
+            window_right=3,
+            return_lse=True,
+        )
+        got_out, got_lse = ring_kv_attention(
+            q_strided,
+            kc_strided,
+            vc_strided,
+            cl_i64,
+            k_extra=ke0,
+            v_extra=ve0,
+            is_causal=False,
+            window_left=(1 << 62),
+            window_right=3,
+            return_lse=True,
+        )
+    _assert_parity(got_out, ref_out, got_lse, ref_lse, dtype=torch.float16)
+    assert torch.isfinite(got_out[1]).all()
+    assert torch.isfinite(got_out[2]).all()
+
+    # INT64_MAX window bounds (no int64 wraparound in kernel or reference) + minimal dims=1
+    q1, kc1, vc1, cl1, ke1, ve1 = _make_inputs(
+        batch=1,
+        seq_q=1,
+        q_heads=4,
+        kv_heads=1,
+        head_dim=256,
+        cache_cap=1,
+        cache_lens=[5],
+        seq_extra=1,
+        dtype=torch.bfloat16,
+        device="cuda",
+        seed=101,
+    )
+    sinks_bf16 = torch.randn((4,), dtype=torch.bfloat16, device="cuda") * 0.2
+    gate_fp32 = torch.randn((1, 1, 4, 256), dtype=torch.float32, device="cuda")
+    int64_max = (1 << 63) - 1
+    with torch.inference_mode():
+        ref1, ref_lse1 = ring_kv_attention_reference(
+            q1,
+            kc1,
+            vc1,
+            cl1,
+            k_extra=ke1,
+            v_extra=ve1,
+            sinks=sinks_bf16,
+            attn_gate=gate_fp32,
+            is_causal=False,
+            window_left=int64_max,
+            window_right=int64_max,
+            return_lse=True,
+        )
+        got1, got_lse1 = ring_kv_attention(
+            q1,
+            kc1,
+            vc1,
+            cl1,
+            k_extra=ke1,
+            v_extra=ve1,
+            sinks=sinks_bf16,
+            attn_gate=gate_fp32,
+            is_causal=False,
+            window_left=int64_max,
+            window_right=int64_max,
+            return_lse=True,
+        )
+    _assert_parity(got1, ref1, got_lse1, ref_lse1, dtype=torch.bfloat16)
+
+
+@pytest.mark.gpu
+@_GPU_REQUIRED
+@pytest.mark.parametrize("force_split", [False, True])
+@pytest.mark.parametrize("use_sinks", [False, True])
+@pytest.mark.parametrize("bad_val", [float("nan"), float("inf")])
+def test_gpu_nan_and_posinf_propagate_without_erasure(
+    force_split: bool, use_sinks: bool, bad_val: float
+) -> None:
+    """NaN and +inf in active K/Q must propagate to both out and lse on direct and split paths."""
+    # 4096 tokens at B=1, Hkv=2 triggers split_k=32 > block_s=16 (multi-chunk reduce).
+    cache_cap = 4096 if force_split else 64
+    q, kc, vc, cl, _, _ = _make_inputs(
+        batch=1,
+        seq_q=4,
+        q_heads=8,
+        kv_heads=2,
+        head_dim=128,
+        cache_cap=cache_cap,
+        cache_lens=[cache_cap],
+        seq_extra=None,
+        dtype=torch.bfloat16,
+        device="cuda",
+        seed=808,
+    )
+    # Inject bad_val into KV head 0 only; KV head 1 (query heads 4..7) remains finite.
+    kc[0, 5, 0, 0] = bad_val
+    # Ensure positive dot product on +inf so scores contain +inf rather than -inf.
+    if math.isinf(bad_val):
+        q[:, :, :4, 0] = 1.0
+    sinks = torch.zeros((8,), dtype=torch.float32, device="cuda") if use_sinks else None
+
+    with torch.inference_mode():
+        ref_out, ref_lse = ring_kv_attention_reference(
+            q, kc, vc, cl, sinks=sinks, is_causal=False, return_lse=True
+        )
+        got_out, got_lse = ring_kv_attention(
+            q, kc, vc, cl, sinks=sinks, is_causal=False, return_lse=True
+        )
+    assert torch.isnan(got_out[:, :, :4, :]).all()
+    assert torch.isnan(got_lse[:, :, :4]).all()
+    assert torch.isfinite(got_out[:, :, 4:, :]).all()
+    assert torch.isfinite(got_lse[:, :, 4:]).all()
+    _assert_parity(got_out, ref_out, got_lse, ref_lse, dtype=torch.bfloat16)
+
+
+@pytest.mark.gpu
+@_GPU_REQUIRED
+def test_gpu_end_to_end_dflash2_prepare_qkv_ring_loop() -> None:
+    """End-to-end multi-step DFlash2 loop: prepare_attention_qkv scatter -> ring_kv_attention."""
+    batch, hq, hkv, head_dim = 1, 16, 2, 128
+    ring_cap = 64
+    block_size = 8
+    g = torch.Generator(device="cpu").manual_seed(42)
+
+    ring_k = torch.full(
+        (batch, ring_cap, hkv, head_dim), float("nan"), dtype=torch.bfloat16, device="cuda"
+    )
+    ring_v = torch.full(
+        (batch, ring_cap, hkv, head_dim), float("nan"), dtype=torch.bfloat16, device="cuda"
+    )
+    full_k: list[torch.Tensor] = []
+    full_v: list[torch.Tensor] = []
+    committed = 0
+
+    with torch.inference_mode():
+        # Run 12 speculative steps accepting 7 tokens each (84 > ring_cap=64 -> tests wrap-around!)
+        for _step in range(12):
+            accepted = 7
+            raw_ctx_k = (
+                (torch.randn((batch, accepted, hkv, head_dim), generator=g) * 0.5).bfloat16().cuda()
+            )
+            raw_ctx_v = (
+                (torch.randn((batch, accepted, hkv, head_dim), generator=g) * 0.5).bfloat16().cuda()
+            )
+            slots = (
+                torch.arange(committed, committed + accepted, dtype=torch.int32, device="cuda")
+                % ring_cap
+            )
+            # KV-only scatter with weightless QK-Norm (Muse Glimmer style)
+            k_normed = prepare_attention_qkv(
+                None,
+                raw_ctx_k,
+                value=raw_ctx_v,
+                k_norm=Norm.rms(eps=1e-5),
+                k_cache=ring_k,
+                v_cache=ring_v,
+                slot_indices=slots,
+                return_k=True,
+            )
+            full_k.append(k_normed)
+            full_v.append(raw_ctx_v)
+            committed += accepted
+
+            # Ephemeral draft block: prepare Q/K without touching ring_k/ring_v
+            raw_q = (
+                (torch.randn((batch, block_size, hq, head_dim), generator=g) * 0.5)
+                .bfloat16()
+                .cuda()
+            )
+            raw_bk = (
+                (torch.randn((batch, block_size, hkv, head_dim), generator=g) * 0.5)
+                .bfloat16()
+                .cuda()
+            )
+            raw_bv = (
+                (torch.randn((batch, block_size, hkv, head_dim), generator=g) * 0.5)
+                .bfloat16()
+                .cuda()
+            )
+            q_ready, bk_ready = prepare_attention_qkv(
+                raw_q,
+                raw_bk,
+                q_norm=Norm.rms(eps=1e-5),
+                k_norm=Norm.rms(eps=1e-5),
+                return_k=True,
+            )
+            cl = torch.tensor([committed], dtype=torch.int32, device="cuda")
+            got = ring_kv_attention(
+                q_ready, ring_k, ring_v, cl, k_extra=bk_ready, v_extra=raw_bv, is_causal=False
+            )
+
+            # Independent ground truth: linear slice of last ring_cap committed tokens + draft block
+            lin_k = torch.cat(full_k, dim=1)[:, -ring_cap:]
+            lin_v = torch.cat(full_v, dim=1)[:, -ring_cap:]
+            cat_k = torch.cat([lin_k, bk_ready], dim=1)
+            cat_v = torch.cat([lin_v, raw_bv], dim=1)
+            ref = (
+                torch.nn.functional.scaled_dot_product_attention(
+                    q_ready.transpose(1, 2).float(),
+                    cat_k.transpose(1, 2).float(),
+                    cat_v.transpose(1, 2).float(),
+                    is_causal=False,
+                    enable_gqa=True,
+                )
+                .transpose(1, 2)
+                .to(torch.bfloat16)
+            )
+            _assert_parity(got, ref, dtype=torch.bfloat16)
+
+
+@pytest.mark.gpu
+@_GPU_REQUIRED
+def test_gpu_opcheck_compile_and_cuda_graph() -> None:
+    """Verify torch.library.opcheck, torch.compile(fullgraph=True, dynamic=True), and Graphs."""
+    q, kc, vc, cl, ke, ve = _make_inputs(
+        batch=1,
+        seq_q=16,
+        q_heads=16,
+        kv_heads=2,
+        head_dim=128,
+        cache_cap=256,
+        cache_lens=[310],
+        seq_extra=16,
+        dtype=torch.bfloat16,
+        device="cuda",
+        seed=555,
+    )
+    sinks = torch.randn((16,), dtype=torch.float32, device="cuda") * 0.1
+    gate = torch.randn((1, 16, 16, 1), dtype=torch.bfloat16, device="cuda")
+
+    with torch.inference_mode():
+        torch.library.opcheck(
+            torch.ops.piper_kernels.ring_kv_attention.default,
+            (q, kc, vc, cl, ke, ve, sinks, gate, None, False, 255, -1, True),
+            test_utils=(
+                "test_schema",
+                "test_faketensor",
+                "test_autograd_registration",
+                "test_aot_dispatch_static",
+                "test_aot_dispatch_dynamic",
+            ),
+        )
+
+        cnt = torch._dynamo.testing.CompileCounter()
+
+        @torch.compile(backend=cnt, fullgraph=True, dynamic=True)
+        def _compiled_fn(
+            q_: torch.Tensor,
+            kc_: torch.Tensor,
+            vc_: torch.Tensor,
+            cl_: torch.Tensor,
+            ke_: torch.Tensor,
+            ve_: torch.Tensor,
+            sinks_: torch.Tensor,
+            gate_: torch.Tensor,
+            wl_: int,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            return ring_kv_attention(
+                q_,
+                kc_,
+                vc_,
+                cl_,
+                k_extra=ke_,
+                v_extra=ve_,
+                sinks=sinks_,
+                attn_gate=gate_,
+                is_causal=False,
+                window_left=wl_,
+                return_lse=True,
+            )
+
+        q1, kc1, vc1, cl1, ke1, ve1 = _make_inputs(
+            batch=3,
+            seq_q=12,
+            q_heads=16,
+            kv_heads=2,
+            head_dim=128,
+            cache_cap=256,
+            cache_lens=[120, 310, 40],
+            seq_extra=10,
+            dtype=torch.bfloat16,
+            device="cuda",
+            seed=555,
+        )
+        gate1 = torch.randn((3, 12, 16, 1), dtype=torch.float32, device="cuda")
+        out1, lse1 = _compiled_fn(q1, kc1, vc1, cl1, ke1, ve1, sinks, gate1, 127)
+        # Second call with different batch, seq_q, seq_extra, cache_cap, and window reuses 1 frame!
+        q2, kc2, vc2, cl2, ke2, ve2 = _make_inputs(
+            batch=4,
+            seq_q=7,
+            q_heads=16,
+            kv_heads=2,
+            head_dim=128,
+            cache_cap=300,
+            cache_lens=[10, 200, 700, 0],
+            seq_extra=5,
+            dtype=torch.bfloat16,
+            device="cuda",
+            seed=556,
+        )
+        gate2 = torch.randn((4, 7, 16, 1), dtype=torch.float32, device="cuda")
+        out2, lse2 = _compiled_fn(q2, kc2, vc2, cl2, ke2, ve2, sinks, gate2, 255)
+        assert cnt.frame_count == 1
+        ref1, ref_lse1 = ring_kv_attention_reference(
+            q1,
+            kc1,
+            vc1,
+            cl1,
+            k_extra=ke1,
+            v_extra=ve1,
+            sinks=sinks,
+            attn_gate=gate1,
+            is_causal=False,
+            window_left=127,
+            return_lse=True,
+        )
+        ref2, ref_lse2 = ring_kv_attention_reference(
+            q2,
+            kc2,
+            vc2,
+            cl2,
+            k_extra=ke2,
+            v_extra=ve2,
+            sinks=sinks,
+            attn_gate=gate2,
+            is_causal=False,
+            window_left=255,
+            return_lse=True,
+        )
+        _assert_parity(out1, ref1, lse1, ref_lse1, dtype=torch.bfloat16)
+        _assert_parity(out2, ref2, lse2, ref_lse2, dtype=torch.bfloat16)
+
+        # Real Inductor fullgraph + dynamic lowering parity check
+        inductor_fn = torch.compile(
+            lambda q_, kc_, vc_, cl_, ke_, ve_, s_, g_, wl_: ring_kv_attention(
+                q_,
+                kc_,
+                vc_,
+                cl_,
+                k_extra=ke_,
+                v_extra=ve_,
+                sinks=s_,
+                attn_gate=g_,
+                is_causal=False,
+                window_left=wl_,
+                return_lse=True,
+            ),
+            fullgraph=True,
+            dynamic=True,
+        )
+        ind_out, ind_lse = inductor_fn(q1, kc1, vc1, cl1, ke1, ve1, sinks, gate1, 127)
+        _assert_parity(ind_out, ref1, ind_lse, ref_lse1, dtype=torch.bfloat16)
+
+        # CUDA/HIP Graph capture and replay with in-place updated cache_len (zero host syncs!)
+        q_g, kc_g, vc_g, cl_g, ke_g, ve_g = _make_inputs(
+            batch=1,
+            seq_q=16,
+            q_heads=32,
+            kv_heads=2,
+            head_dim=128,
+            cache_cap=2048,
+            cache_lens=[100],
+            seq_extra=16,
+            dtype=torch.bfloat16,
+            device="cuda",
+            seed=777,
+        )
+        # Warmup before capture
+        _ = ring_kv_attention(q_g, kc_g, vc_g, cl_g, k_extra=ke_g, v_extra=ve_g, is_causal=False)
+        torch.cuda.synchronize()
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            out_g = ring_kv_attention(
+                q_g, kc_g, vc_g, cl_g, k_extra=ke_g, v_extra=ve_g, is_causal=False
+            )
+        # Replay with cache_len updated past cache_cap (wrapped ring!)
+        cl_g.fill_(3000)
+        graph.replay()
+        torch.cuda.synchronize()
+        ref_g = ring_kv_attention_reference(
+            q_g, kc_g, vc_g, cl_g, k_extra=ke_g, v_extra=ve_g, is_causal=False
+        )
+        _assert_parity(out_g, ref_g, dtype=torch.bfloat16)

@@ -65,6 +65,7 @@ _FOUR_ROLE_VENDOR_FILES: frozenset[str] = frozenset(
 # Tuning-free 3-role features / format routers: rel -> (allowed_subdirs, extra_private_files).
 THREE_ROLE_FEATURES: dict[str, tuple[frozenset[str], frozenset[str]]] = {
     "attention/_lse_merge": (frozenset(), frozenset()),
+    "attention/_ring_kv": (frozenset(), frozenset()),
     "collectives/_collectives": (frozenset(), frozenset()),
     "ops/_ffn": (frozenset(), frozenset()),
     "ops/_candidate_selector": (frozenset(), frozenset()),
@@ -107,6 +108,7 @@ PACKAGE_ARCHETYPES: dict[str, tuple[str, frozenset[str]]] = {
                 "_piper",
                 "_projected",
                 "_qkv_prepare",
+                "_ring_kv",
                 "_sparse_indexer",
                 "_trellis_kv",
             }
