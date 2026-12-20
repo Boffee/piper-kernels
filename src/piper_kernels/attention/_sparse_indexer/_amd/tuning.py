@@ -38,7 +38,11 @@ class AmdScoreConfig:
 
 @dataclass(frozen=True, slots=True)
 class AmdRadixConfig:
-    """AMD RDNA4 radix top-k and CU-scaled fused decode score+hist schedule knobs."""
+    """AMD RDNA4 radix top-k and CU-scaled fused decode score+hist schedule knobs.
+
+    ``finalize_warps`` applies for ``top_k <= 512`` (``finalize_reg_cap=2048``); larger
+    ``top_k > 512`` uses the fixed 16-warp ``finalize_reg_cap=4096`` zero-spill schedule.
+    """
 
     parallel_max_rows: int
     block_n: int

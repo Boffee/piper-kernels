@@ -149,16 +149,22 @@ class AmdSparseIndexerBackend:
                 else 0
             )
 
+        # Large top_k (> 512, e.g. DSA top_k=2048) exceeds reg_cap=2048 on virtually every
+        # row; widening finalize_reg_cap to 4096 with 16 warps and block_n=2048 enables the
+        # single-load in-register path at 0 VGPR/SGPR spills while keeping hist_bits=10 so
+        # score_hist / radix_hist stay 0-spill on RDNA4.
+        large_topk = top_k > 512
+
         return SparseIndexerRadixPlan(
             use_parallel_hist=is_parallel,
             num_splits=num_splits if is_parallel else 1,
             cand_cap=cand_cap,
             block_n=block_n,
-            finalize_block_n=1024,
-            finalize_reg_cap=2048,
+            finalize_block_n=2048 if large_topk else 1024,
+            finalize_reg_cap=4096 if large_topk else 2048,
             hist_warps=cfg.hist_warps,
             filter_warps=cfg.filter_warps,
-            finalize_warps=cfg.finalize_warps,
+            finalize_warps=16 if large_topk else cfg.finalize_warps,
             single_cta_block_n=single_cta_bn,
             single_cta_reg_cap=2048,
             single_cta_warps=cfg.single_cta_warps,
