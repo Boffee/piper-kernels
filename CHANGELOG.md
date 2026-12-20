@@ -5,8 +5,23 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-20
+
+First stable `0.10.0` release graduating the `0.10.0rc1`–`0.10.0rc11` series across NVIDIA
+(`sm80`–`sm121`) and AMD RDNA4 (`gfx1200`/`gfx1201`), finalizing unified `Norm`/`Activation`
+configs, `stream_combine`/`stream_step` multi-stream residuals, `grouped_dynamic_conv1d`,
+multi-step Gated DeltaProduct, native `row_offsets=None` uniform `ConvRotTrellisTensor` storage,
+the unified K64+V64 Piper Attention engine, generalized `trellis_attention` / `SparseIndexerKeyCache`,
+`vocab_topk` + lossless block verification, and host-less `SlotDirectory` + bidirectional
+`HostMailbox` GPU caching.
+
 ### Added
 
+- `piper_kernels.cache` (#805): added `SlotDirectory.copy_scores_from_(other)` (`policy="ewma"`
+  only) to copy inverse-scaled EWMA scores and internal scale state (`ewma_state[1:2]`) onto a
+  rebuilt directory (e.g. after shifting multi-tier `tier_resident_counts` or `num_resident`)
+  with zero host readbacks while keeping residency, cursor, and pin metadata intact and
+  validating autograd, mutability, and storage disjointness before mutating.
 - `piper_kernels.ops` (#803): added `grouped_dynamic_conv1d` (`piper_kernels::grouped_dynamic_conv1d`
   and `piper_kernels::grouped_dynamic_conv1d_residual_`) for FP32-accumulated block-local grouped
   dynamic causal 1-D convolution over 2-D packed and 3-D+ batched inputs with optional
@@ -125,6 +140,26 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
   decode/linear/MoE addressing (unblocking >2 GiB and >8.58 GiB uniform embedding/weight tables)
   while preserving zero-spill compile-time specialization (`has_row_offsets: constexpr`) for both
   uniform and variable-row checkpoints.
+- `piper_kernels.cache` (#804): enabled 128-bit (`v4`/`b128`) vectorized transfers in
+  `cache_exchange_slabs_` for 16-byte-aligned `slot_offsets`-indexed slabs on both NVIDIA and
+  AMD RDNA4.
+- `piper_kernels.ops`, `piper_kernels.attention` (#802): optimized `seq_q=8..16` speculative
+  verification by raising `GDN_CHUNK_MIN_SEQ_LEN` to 20 with fused inline `causal_conv1d` across
+  recurrent GDN/GDP paths, extending `trellis_kv.sparse_union` autotuning to `seq_q=8..16` with
+  explicit `block_tokens` rule bounds, and refreshing RX 9070 XT `gfx1201` tuning rules.
+- `piper_kernels.ops`, `piper_kernels.attention`, `scripts/autotune` (#785, #787, #788, #789,
+  #790, #791, #794, #796): generalized AMD RDNA4 multi-warp Trellis GEMV to arbitrary `K` and
+  `N > 16384`, unified RDNA4 Trellis MoE LDS decode across SwiGLU and 1-input activations for
+  all `bpr`, widened RDNA4 `trellis_kv.sparse_union` to 64 KB LDS, generalized interval-rule
+  compression/pruning and NVIDIA PDL/arch guardrails, enabled cold-L2 HIP Graph decode timing,
+  and refreshed `gfx1201` and `sm120` autotuned rules with zero spills.
+
+### Fixed
+
+- `piper_kernels.ops` (#799): preserved AMD RDNA4 WGP global memory fences and inter-pass
+  barriers in two-pass residual kernels.
+- `piper_kernels.attention` (#802): fixed signed `int64` wraparound in
+  `_compute_sparse_window_bounds` when query offsets approach `INT64_MAX`.
 
 ## [0.10.0rc11] - 2026-12-16
 
@@ -3061,7 +3096,9 @@ RDNA4.
 - Initial ConvRot INT8 tensor, reference implementation, Triton backend, and in-place
   low-rank update support.
 
-[Unreleased]: https://github.com/Boffee/piper-kernels/compare/v0.10.0rc10...HEAD
+[Unreleased]: https://github.com/Boffee/piper-kernels/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/Boffee/piper-kernels/compare/v0.10.0rc11...v0.10.0
+[0.10.0rc11]: https://github.com/Boffee/piper-kernels/compare/v0.10.0rc10...v0.10.0rc11
 [0.10.0rc10]: https://github.com/Boffee/piper-kernels/compare/v0.10.0rc9...v0.10.0rc10
 [0.10.0rc9]: https://github.com/Boffee/piper-kernels/compare/v0.10.0rc8...v0.10.0rc9
 [0.10.0rc8]: https://github.com/Boffee/piper-kernels/compare/v0.10.0rc7...v0.10.0rc8
