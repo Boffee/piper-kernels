@@ -3153,35 +3153,27 @@ def test_prepare_input_grouped_sub_group_size_compile_and_cudagraph_gpu() -> Non
 @pytest.mark.gpu
 @pytest.mark.skipif(not sm80_plus_available(), reason="requires NVIDIA SM80+ GPU")
 def test_linear_projections_grouped_sub_group_size_trellis_two_launches_gpu() -> None:
-    from torch.utils._python_dispatch import TorchDispatchMode  # noqa: PLC0415
+    from torch.profiler import ProfilerActivity, profile  # noqa: PLC0415
 
     device = torch.device("cuda", 0)
     torch.manual_seed(979)
 
-    class _AtenComputeGuard(TorchDispatchMode):
-        def __init__(self) -> None:
-            self.unexpected: list[str] = []
-
-        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
-            name = str(func)
-            if name.startswith("aten.") and not any(
-                allowed in name
-                for allowed in (
-                    "empty",
-                    "view",
-                    "reshape",
-                    "expand",
-                    "as_strided",
-                    "slice",
-                    "select",
-                    "alias",
-                    "detach",
-                    "lift_fresh",
-                    "is_pinned",
-                )
-            ):
-                self.unexpected.append(name)
-            return func(*args, **(kwargs or {}))
+    allowed_aten = frozenset(
+        {
+            "aten::empty",
+            "aten::empty_strided",
+            "aten::view",
+            "aten::reshape",
+            "aten::expand",
+            "aten::as_strided",
+            "aten::slice",
+            "aten::select",
+            "aten::alias",
+            "aten::detach",
+            "aten::lift_fresh",
+            "aten::is_pinned",
+        }
+    )
 
     with torch.inference_mode():
         # GDN out_proj decode shape: [1, 32, 128] -> [1, 2048] with broadcast per-head weight.
@@ -3198,17 +3190,25 @@ def test_linear_projections_grouped_sub_group_size_trellis_two_launches_gpu() ->
         ref_norm = rms_norm(y, nw, gate=gate, eps=1e-6).flatten(-2)
         ref_out = linear_projections(ref_norm, [w_trellis])[0]
 
-        # Warm up compilation before capturing exact GPU kernel launches without CUPTI races.
+        # Warm up compilation before capturing exact GPU launches without CUPTI xdist races.
+        # ProfilerActivity.CPU traces nested ATen calls inside custom-op bodies without CUPTI.
         _ = linear_projections(y, [w_trellis], norm=Norm.rms(nw, eps=1e-6, gate=gate))[0]
         torch.cuda.synchronize()
-        guard = _AtenComputeGuard()
-        with guard, capture_triton_launches() as triton_kernels:
+        with (
+            profile(activities=[ProfilerActivity.CPU]) as prof,
+            capture_triton_launches() as triton_kernels,
+        ):
             fused_out = linear_projections(y, [w_trellis], norm=Norm.rms(nw, eps=1e-6, gate=gate))[
                 0
             ]
             torch.cuda.synchronize()
 
-        assert not guard.unexpected, f"unexpected ATen compute fallbacks: {guard.unexpected}"
+        unexpected_aten = [
+            evt.key
+            for evt in prof.events()
+            if evt.key.startswith("aten::") and evt.key not in allowed_aten
+        ]
+        assert not unexpected_aten, f"unexpected ATen compute/copy ops: {unexpected_aten}"
         assert triton_kernels == [
             "convrot_int8_rms_norm_rotate_quantize_rows_kernel",
             "trellis_dp4a_w8a8_gemv_nvidia_kernel",
