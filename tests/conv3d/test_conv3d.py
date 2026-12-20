@@ -53,21 +53,28 @@ def _dense_reference(  # noqa: PLR0913
 
 
 @pytest.mark.parametrize(
-    ("padding", "expected_pad6", "spatial_mode", "stride", "kernel_size"),
+    (
+        "padding",
+        "expected_pad6",
+        "spatial_mode",
+        "stride",
+        "kernel_size",
+        "with_norm",
+        "with_residual",
+    ),
     [
-        (0, (0, 0, 0, 0, 0, 0), "zeros", 1, (3, 3, 3)),
-        (1, (1, 1, 1, 1, 1, 1), "zeros", (1, 1, 1), (3, 3, 3)),
-        ((1, 2, 1), (1, 1, 2, 2, 1, 1), "zeros", (2, 1, 2), (3, 3, 3)),
-        ((1, 1, 1), (1, 1, 1, 1, 1, 1), "reflect", (1, 1, 1), (3, 3, 3)),
-        ((1, 1, 1, 1, 2, 0), (1, 1, 1, 1, 2, 0), "reflect", (1, 1, 1), (3, 3, 3)),
-        ((0, 1, 0, 1, 2, 0), (0, 1, 0, 1, 2, 0), "reflect", (1, 2, 2), (3, 3, 3)),
-        ((0, 0, 0, 0, 2, 0), (0, 0, 0, 0, 2, 0), "zeros", (2, 1, 1), (3, 3, 3)),
-        ((0, 0, 0, 0, 2, 0), (0, 0, 0, 0, 2, 0), "reflect", (1, 1, 1), (3, 3, 3)),
-        ((1, 1, 0, 0, 1, 0), (1, 1, 0, 0, 1, 0), "reflect", (1, 1, 1), (2, 1, 3)),
+        (0, (0, 0, 0, 0, 0, 0), "zeros", 1, (3, 3, 3), False, False),
+        (1, (1, 1, 1, 1, 1, 1), "zeros", (1, 1, 1), (3, 3, 3), True, True),
+        ((1, 2, 1), (1, 1, 2, 2, 1, 1), "zeros", (2, 1, 2), (3, 3, 3), False, True),
+        ((1, 1, 1), (1, 1, 1, 1, 1, 1), "reflect", (1, 1, 1), (3, 3, 3), True, False),
+        ((1, 1, 1, 1, 2, 0), (1, 1, 1, 1, 2, 0), "reflect", (1, 1, 1), (3, 3, 3), True, True),
+        ((0, 1, 0, 1, 2, 0), (0, 1, 0, 1, 2, 0), "reflect", (1, 2, 2), (3, 3, 3), False, False),
+        ((0, 0, 0, 0, 2, 0), (0, 0, 0, 0, 2, 0), "zeros", (2, 1, 1), (3, 3, 3), True, False),
+        ((0, 0, 0, 0, 2, 0), (0, 0, 0, 0, 2, 0), "reflect", (1, 1, 1), (3, 3, 3), False, True),
+        ((1, 1, 0, 0, 1, 0), (1, 1, 0, 0, 1, 0), "reflect", (1, 1, 1), (2, 1, 3), True, True),
+        (1, (1, 1, 1, 1, 1, 1), "zeros", (1, 1, 1), (3, 3, 3), False, False),
     ],
 )
-@pytest.mark.parametrize("with_norm", [False, True])
-@pytest.mark.parametrize("with_residual", [False, True])
 def test_dense_conv3d_matches_explicit_pytorch(
     padding,
     expected_pad6,

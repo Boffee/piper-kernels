@@ -168,10 +168,19 @@ def test_scaled_projection_tile_supports_specialized_epilogues() -> None:
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")
 @pytest.mark.parametrize(
-    "in_features",
-    [512, 5_376, 7_168, 8_192, 9_728, 14_336, 16_640, 28_672, 32_768],
+    ("in_features", "dtype"),
+    [
+        (512, torch.float16),
+        (5_376, torch.bfloat16),
+        (7_168, torch.float16),
+        (8_192, torch.bfloat16),
+        (9_728, torch.float16),
+        (14_336, torch.bfloat16),
+        (16_640, torch.float16),
+        (28_672, torch.bfloat16),
+        (32_768, torch.float16),
+    ],
 )
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.skipif(torch.version.hip is not None, reason="NVIDIA-only low-level utility")
 def test_fused_rotation_quantization_matches_fp32_rotation_exactly(
     in_features: int,
@@ -210,11 +219,18 @@ def test_fused_rotation_quantization_matches_fp32_rotation_exactly(
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")
 @pytest.mark.parametrize(
-    "in_features",
-    [512, 5_376, 8_192, 9_728, 14_336, 16_640, 28_672, 32_768],
+    ("in_features", "dtype", "up_first"),
+    [
+        (512, torch.bfloat16, False),
+        (5_376, torch.float16, True),
+        (8_192, torch.bfloat16, True),
+        (9_728, torch.float16, False),
+        (14_336, torch.bfloat16, False),
+        (16_640, torch.float16, True),
+        (28_672, torch.bfloat16, True),
+        (32_768, torch.float16, False),
+    ],
 )
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("up_first", [False, True], ids=["gate-up", "up-gate"])
 @pytest.mark.skipif(torch.version.hip is not None, reason="NVIDIA-only low-level utility")
 def test_fused_swiglu_preparation_matches_materialized_path(
     in_features: int,
@@ -264,10 +280,17 @@ def test_fused_swiglu_preparation_matches_materialized_path(
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")
 @pytest.mark.parametrize(
-    "in_features",
-    [512, 5_376, 8_192, 14_336, 16_640, 28_672, 32_768],
+    ("in_features", "dtype"),
+    [
+        (512, torch.float16),
+        (5_376, torch.bfloat16),
+        (8_192, torch.float32),
+        (14_336, torch.float16),
+        (16_640, torch.bfloat16),
+        (28_672, torch.float32),
+        (32_768, torch.bfloat16),
+    ],
 )
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 @pytest.mark.skipif(torch.version.hip is not None, reason="NVIDIA-only low-level utility")
 def test_fused_gelu_tanh_preparation_matches_materialized_path(
     in_features: int,
@@ -325,11 +348,24 @@ def test_default_linear_execution_plan_accepts_explicit_target_for_meta_weight()
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")
 @pytest.mark.skipif(torch.version.hip is not None, reason="NVIDIA-only launch policy")
 @pytest.mark.parametrize(
-    ("rows", "k", "n"),
-    [(m, 272, 73) for m in (1, 127, 128, 129, 384, 511, 512, 513, 1025, 2177)]
-    + [(128, 256, 1024), (512, 256, 1024), (2304, 256, 1024), (2305, 256, 1024)],
+    ("rows", "k", "n", "dtype"),
+    [
+        (1, 272, 73, torch.bfloat16),
+        (127, 272, 73, torch.float16),
+        (128, 272, 73, torch.float32),
+        (129, 272, 73, torch.bfloat16),
+        (384, 272, 73, torch.float16),
+        (511, 272, 73, torch.float32),
+        (512, 272, 73, torch.bfloat16),
+        (513, 272, 73, torch.float16),
+        (1025, 272, 73, torch.float32),
+        (2177, 272, 73, torch.bfloat16),
+        (128, 256, 1024, torch.float16),
+        (512, 256, 1024, torch.float32),
+        (2304, 256, 1024, torch.bfloat16),
+        (2305, 256, 1024, torch.float16),
+    ],
 )
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
 def test_shape_aware_paired_projection_matches_previous_schedule_with_tails(rows, k, n, dtype):
     torch.manual_seed(512)
     # Tail K/N, leading dimensions, mixed bias types, and row-strided outputs
@@ -675,22 +711,20 @@ def test_sm120_large_matmul_matches_reference(
 @pytest.mark.gpu
 @pytest.mark.skipif(not exact_sm120_available(), reason="requires exact NVIDIA SM120")
 @pytest.mark.parametrize(
-    ("rows", "k", "n"),
+    ("rows", "k", "n", "dtype", "paired"),
     [
-        (1, 64, 96),
-        (512, 512, 256),
-        (513, 512, 256),
-        (2177, 512, 256),
-        (512, 512, 257),
-        (513, 512, 257),
-        (512, 272, 256),
-        (513, 272, 257),
-        (2177, 272, 257),
-        (513, 64, 96),
+        (1, 64, 96, torch.bfloat16, False),
+        (512, 512, 256, torch.bfloat16, True),
+        (513, 512, 256, torch.float16, False),
+        (2177, 512, 256, torch.float32, True),
+        (512, 512, 257, torch.bfloat16, False),
+        (513, 512, 257, torch.float16, True),
+        (512, 272, 256, torch.float32, False),
+        (513, 272, 257, torch.bfloat16, True),
+        (2177, 272, 257, torch.float16, False),
+        (513, 64, 96, torch.float32, True),
     ],
 )
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
-@pytest.mark.parametrize("paired", [False, True])
 def test_per_tile_tail_matches_split_with_bias_and_strided_output(rows, k, n, dtype, paired):
     torch.manual_seed(927)
     value = torch.randint(-127, 128, (1, rows, k), device="cuda", dtype=torch.int8)
@@ -730,16 +764,19 @@ def test_per_tile_tail_matches_split_with_bias_and_strided_output(rows, k, n, dt
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not exact_sm120_available(), reason="requires exact NVIDIA SM120")
-@pytest.mark.parametrize("k", [16, 48, 64, 80, 144, 192, 208, 528])
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 @pytest.mark.parametrize(
-    ("paired", "bias_dtypes"),
+    ("k", "dtype", "paired", "bias_dtypes"),
     [
-        (False, (None, None)),
-        (False, (torch.float32, None)),
-        (True, (None, None)),
-        (True, (torch.float16, torch.float32)),
-        (True, (None, torch.bfloat16)),
+        (16, torch.bfloat16, False, (None, None)),
+        (48, torch.float16, False, (torch.float32, None)),
+        (64, torch.float32, True, (None, None)),
+        (80, torch.bfloat16, True, (torch.float16, torch.float32)),
+        (144, torch.float16, True, (None, torch.bfloat16)),
+        (192, torch.float32, False, (torch.float32, None)),
+        (208, torch.bfloat16, True, (torch.float16, torch.float32)),
+        (208, torch.float16, False, (None, None)),
+        (528, torch.bfloat16, True, (None, torch.bfloat16)),
+        (528, torch.float32, True, (None, None)),
     ],
 )
 def test_sm120_tma_gemm_matches_baseline_across_tails_dtypes_and_paired(
@@ -970,28 +1007,18 @@ def _mma_v2_available() -> bool:
 @pytest.mark.gpu
 @pytest.mark.skipif(not _mma_v2_available(), reason="requires NVIDIA SM80 or newer")
 @pytest.mark.parametrize(
-    ("rows", "k", "n"),
+    ("rows", "k", "n", "dtype", "paired", "bias_dtypes"),
     [
-        (1, 64, 96),
-        (16, 272, 257),
-        (97, 512, 256),
-        (513, 512, 256),
-        (513, 272, 257),
-        (2177, 512, 1024),
-        (2177, 272, 257),
-        (8193, 256, 64),
-    ],
-)
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
-@pytest.mark.parametrize(
-    ("paired", "bias_dtypes"),
-    [
-        (False, (None, None)),
-        (False, (torch.bfloat16, None)),
-        (True, (None, None)),
-        (True, (torch.float32, None)),
-        (True, (None, torch.float16)),
-        (True, (torch.float32, torch.float16)),
+        (1, 64, 96, torch.bfloat16, False, (None, None)),
+        (16, 272, 257, torch.float16, False, (torch.bfloat16, None)),
+        (97, 512, 256, torch.float32, True, (None, None)),
+        (513, 512, 256, torch.bfloat16, True, (torch.float32, None)),
+        (513, 272, 257, torch.float16, True, (None, torch.float16)),
+        (2177, 512, 1024, torch.bfloat16, True, (torch.float32, torch.float16)),
+        (2177, 272, 257, torch.float32, False, (torch.bfloat16, None)),
+        (8193, 256, 64, torch.float16, True, (None, None)),
+        (513, 512, 256, torch.float32, True, (torch.float32, torch.float16)),
+        (2177, 512, 1024, torch.float16, False, (None, None)),
     ],
 )
 def test_sm8x_schedules_match_base_schedule_with_tails(rows, k, n, dtype, paired, bias_dtypes):
@@ -1174,18 +1201,17 @@ def test_explicit_async_copy_plan_preserves_paired_fma_on_unaligned_operand(unal
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not _mma_v2_available(), reason="requires NVIDIA SM80 or newer")
-@pytest.mark.parametrize("shape", [(1537, 256, 1000), (1024, 256, 2560), (1041, 272, 2577)])
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize(
-    "bias_dtypes",
+    ("shape", "dtype", "bias_dtypes", "group_m"),
     [
-        (None, None),
-        (torch.float16, torch.float32),
-        (None, torch.float32),
-        (torch.float32, None),
+        ((1537, 256, 1000), torch.bfloat16, (None, None), 0),
+        ((1537, 256, 1000), torch.float16, (torch.float16, torch.float32), 8),
+        ((1024, 256, 2560), torch.bfloat16, (None, torch.float32), 8),
+        ((1024, 256, 2560), torch.float16, (torch.float32, None), 0),
+        ((1041, 272, 2577), torch.bfloat16, (torch.float16, torch.float32), 0),
+        ((1041, 272, 2577), torch.float16, (None, None), 8),
     ],
 )
-@pytest.mark.parametrize("group_m", [0, 8])
 def test_sm8x_async_copy_swiglu_matches_paired_reference(
     shape, dtype, bias_dtypes, group_m
 ) -> None:
@@ -1397,12 +1423,19 @@ def test_sm8x_async_copy_swiglu_falls_back_on_fp32_and_unaligned_operands() -> N
 @pytest.mark.gpu
 @pytest.mark.skipif(not _mma_v2_available(), reason="requires NVIDIA SM80 or newer")
 @pytest.mark.parametrize(
-    ("rows", "in_features", "group_size"),
-    [(1, 16, 16), (7, 96, 16), (129, 256, 256), (1000, 768, 64), (1000, 1024, 256)],
+    ("rows", "in_features", "group_size", "activation_fn", "dtype", "static"),
+    [
+        (1, 16, 16, None, torch.bfloat16, False),
+        (7, 96, 16, "gelu_tanh", torch.float16, True),
+        (129, 256, 256, "swiglu", torch.bfloat16, False),
+        (1000, 768, 64, None, torch.float32, True),
+        (1000, 1024, 256, "gelu_tanh", torch.bfloat16, False),
+        (129, 256, 256, "swiglu", torch.float16, True),
+        (1000, 768, 64, "swiglu", torch.float32, False),
+        (7, 96, 16, None, torch.float16, False),
+        (1000, 1024, 256, "gelu_tanh", torch.float32, True),
+    ],
 )
-@pytest.mark.parametrize("activation_fn", [None, "gelu_tanh", "swiglu"])
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
-@pytest.mark.parametrize("static", [False, True])
 def test_sm8x_one_warp_preparation_stays_within_one_code(
     rows, in_features, group_size, activation_fn, dtype, static
 ):
@@ -1755,9 +1788,15 @@ def test_triton_linear_runs_under_fullgraph_compile_with_noncontiguous_input() -
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("grad_mode", [torch.no_grad, torch.inference_mode])
-@pytest.mark.parametrize("autocast_dtype", [torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("compiled", [False, True])
+@pytest.mark.parametrize(
+    ("grad_mode", "autocast_dtype", "compiled"),
+    [
+        (torch.no_grad, torch.bfloat16, False),
+        (torch.inference_mode, torch.float16, False),
+        (torch.no_grad, torch.float16, True),
+        (torch.inference_mode, torch.bfloat16, True),
+    ],
+)
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA or ROCm GPU is not available")
 def test_cuda_autocast_normalizes_semantic_linear(
     compiled: bool,

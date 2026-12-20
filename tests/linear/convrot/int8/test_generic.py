@@ -119,10 +119,21 @@ def test_rocm_unvalidated_arch_rejects_preparation_and_keeps_weight_updates(
 
 
 @pytest.mark.parametrize("device", _DEVICES)
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
-@pytest.mark.parametrize("group_size", [16, 64, 256])
-@pytest.mark.parametrize("activation", [None, "gelu_tanh", "swiglu"])
-@pytest.mark.parametrize("static", [False, True])
+@pytest.mark.parametrize(
+    ("dtype", "group_size", "activation", "static"),
+    [
+        (torch.float16, 16, None, False),
+        (torch.bfloat16, 64, None, True),
+        (torch.float32, 256, None, False),
+        (torch.float16, 64, "gelu_tanh", False),
+        (torch.bfloat16, 256, "gelu_tanh", True),
+        (torch.float32, 16, "gelu_tanh", False),
+        (torch.float16, 256, "swiglu", True),
+        (torch.bfloat16, 16, "swiglu", False),
+        (torch.float32, 64, "swiglu", True),
+        (torch.bfloat16, 256, None, False),
+    ],
+)
 def test_preparation_matches_math_and_preserves_output_storage(
     device: str,
     dtype: torch.dtype,

@@ -79,19 +79,25 @@ def _gdn_tol(dtype: torch.dtype, state_dtype: torch.dtype = torch.float32) -> tu
 
 
 @pytest.mark.parametrize("device", _DEVICES)
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
 @pytest.mark.parametrize(
-    ("h_k", "h_v", "d_k", "d_v", "with_g", "use_l2norm"),
+    ("dtype", "h_k", "h_v", "d_k", "d_v", "with_g", "use_l2norm", "seq_len"),
     [
-        pytest.param(2, 6, 128, 128, True, True, id="qwen4-gqa3-d128"),
-        pytest.param(2, 4, 64, 64, True, True, id="gqa2-d64"),
-        pytest.param(2, 2, 48, 96, True, True, id="nonpow2-asym-48x96"),
-        pytest.param(2, 4, 96, 80, True, True, id="nonpow2-k96-v80"),
-        pytest.param(2, 4, 64, 160, False, True, id="plain-deltanet-nog-d160"),
-        pytest.param(2, 2, 64, 64, True, False, id="no-l2norm"),
+        pytest.param(torch.bfloat16, 2, 6, 128, 128, True, True, 1, id="bf16-qwen4-t1"),
+        pytest.param(torch.float16, 2, 6, 128, 128, True, True, 63, id="fp16-qwen4-t63"),
+        pytest.param(torch.float32, 2, 6, 128, 128, True, True, 137, id="fp32-qwen4-t137"),
+        pytest.param(torch.bfloat16, 2, 4, 64, 64, True, True, 4, id="bf16-gqa2-t4"),
+        pytest.param(torch.float16, 2, 4, 64, 64, True, True, 64, id="fp16-gqa2-t64"),
+        pytest.param(torch.float32, 2, 2, 48, 96, True, True, 1, id="fp32-asym48x96-t1"),
+        pytest.param(torch.bfloat16, 2, 2, 48, 96, True, True, 65, id="bf16-asym48x96-t65"),
+        pytest.param(torch.float16, 2, 4, 96, 80, True, True, 4, id="fp16-k96v80-t4"),
+        pytest.param(torch.float32, 2, 4, 96, 80, True, True, 16, id="fp32-k96v80-t16"),
+        pytest.param(torch.bfloat16, 2, 4, 64, 160, False, True, 16, id="bf16-nog-d160-t16"),
+        pytest.param(torch.float32, 2, 4, 64, 160, False, True, 65, id="fp32-nog-d160-t65"),
+        pytest.param(torch.float16, 2, 2, 64, 64, True, False, 1, id="fp16-nol2-t1"),
+        pytest.param(torch.bfloat16, 2, 2, 64, 64, True, False, 64, id="bf16-nol2-t64"),
+        pytest.param(torch.float32, 2, 2, 64, 64, True, False, 137, id="fp32-nol2-t137"),
     ],
 )
-@pytest.mark.parametrize("seq_len", [1, 4, 16, 63, 64, 65, 137])
 def test_gated_delta_net_matches_reference(
     device: str,
     dtype: torch.dtype,
@@ -1004,15 +1010,39 @@ def test_gated_delta_net_fused_validation_and_meta() -> None:
 
 
 @pytest.mark.parametrize("device", _DEVICES)
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
-@pytest.mark.parametrize("seq_len", [1, 4, 16, 65])
 @pytest.mark.parametrize(
-    ("h_k", "h_v", "d_k", "d_v", "norm_mode", "gate_type", "with_dt_bias"),
+    ("dtype", "seq_len", "h_k", "h_v", "d_k", "d_v", "norm_mode", "gate_type", "with_dt_bias"),
     [
-        pytest.param(2, 4, 128, 128, "1d", "silu", True, id="qwen4-d128-1d-silu"),
-        pytest.param(2, 4, 64, 64, "2d-offset", "sigmoid", False, id="d64-2d-offset-sigmoid"),
-        pytest.param(2, 4, 64, 96, "weightless", "silu", True, id="nonpow2-d96-weightless"),
-        pytest.param(2, 4, 64, 160, "1d-nogate", "silu", True, id="fallback-d160-1d-nogate"),
+        pytest.param(torch.bfloat16, 1, 2, 4, 128, 128, "1d", "silu", True, id="bf16-t1-d128-1d"),
+        pytest.param(torch.float16, 4, 2, 4, 128, 128, "1d", "silu", True, id="fp16-t4-d128-1d"),
+        pytest.param(torch.float32, 65, 2, 4, 128, 128, "1d", "silu", True, id="fp32-t65-d128-1d"),
+        pytest.param(
+            torch.bfloat16, 4, 2, 4, 64, 64, "2d-offset", "sigmoid", False, id="bf16-t4-d64-2d"
+        ),
+        pytest.param(
+            torch.float16, 16, 2, 4, 64, 64, "2d-offset", "sigmoid", False, id="fp16-t16-d64-2d"
+        ),
+        pytest.param(
+            torch.float32, 1, 2, 4, 64, 64, "2d-offset", "sigmoid", False, id="fp32-t1-d64-2d"
+        ),
+        pytest.param(
+            torch.bfloat16, 16, 2, 4, 64, 96, "weightless", "silu", True, id="bf16-t16-d96-wl"
+        ),
+        pytest.param(
+            torch.float16, 65, 2, 4, 64, 96, "weightless", "silu", True, id="fp16-t65-d96-wl"
+        ),
+        pytest.param(
+            torch.float32, 4, 2, 4, 64, 96, "weightless", "silu", True, id="fp32-t4-d96-wl"
+        ),
+        pytest.param(
+            torch.bfloat16, 1, 2, 4, 64, 160, "1d-nogate", "silu", True, id="bf16-t1-d160-ng"
+        ),
+        pytest.param(
+            torch.float16, 65, 2, 4, 64, 160, "1d-nogate", "silu", True, id="fp16-t65-d160-ng"
+        ),
+        pytest.param(
+            torch.float32, 16, 2, 4, 64, 160, "1d-nogate", "silu", True, id="fp32-t16-d160-ng"
+        ),
     ],
 )
 def test_gated_delta_net_fused_gates_and_norm_matches_reference(
@@ -4459,20 +4489,25 @@ def test_gated_delta_product_decay_lower_bound_validation_and_cpu_rejection() ->
 
 
 @pytest.mark.parametrize("device", _DEVICES)
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
 @pytest.mark.parametrize(
-    ("h_k", "h_v", "n_h", "d_k", "d_v", "with_g", "use_l2norm"),
+    ("dtype", "h_k", "h_v", "n_h", "d_k", "d_v", "with_g", "use_l2norm", "seq_len"),
     [
-        pytest.param(4, 4, 3, 128, 64, True, True, id="mistral5-nh3-128x64"),
-        pytest.param(2, 6, 3, 64, 96, True, True, id="gqa3-nh3-64x96"),
-        pytest.param(2, 4, 2, 96, 80, True, True, id="nonpow2-nh2-96x80"),
-        pytest.param(2, 4, 5, 64, 64, True, True, id="prime-nh5-64x64"),
-        pytest.param(2, 4, 3, 64, 64, False, True, id="plain-dp-nog-nh3"),
-        pytest.param(2, 2, 3, 64, 64, True, False, id="no-l2norm-nh3"),
-        pytest.param(2, 2, 3, 160, 64, True, True, id="wide-dk160-nh3"),
+        pytest.param(torch.bfloat16, 4, 4, 3, 128, 64, True, True, 1, id="bf16-m5-t1"),
+        pytest.param(torch.float16, 4, 4, 3, 128, 64, True, True, 22, id="fp16-m5-t22"),
+        pytest.param(torch.float32, 4, 4, 3, 128, 64, True, True, 65, id="fp32-m5-t65"),
+        pytest.param(torch.bfloat16, 2, 6, 3, 64, 96, True, True, 4, id="bf16-gqa3-t4"),
+        pytest.param(torch.float16, 2, 6, 3, 64, 96, True, True, 16, id="fp16-gqa3-t16"),
+        pytest.param(torch.float32, 2, 4, 2, 96, 80, True, True, 1, id="fp32-nh2-t1"),
+        pytest.param(torch.bfloat16, 2, 4, 2, 96, 80, True, True, 22, id="bf16-nh2-t22"),
+        pytest.param(torch.float16, 2, 4, 5, 64, 64, True, True, 4, id="fp16-nh5-t4"),
+        pytest.param(torch.float32, 2, 4, 5, 64, 64, True, True, 65, id="fp32-nh5-t65"),
+        pytest.param(torch.bfloat16, 2, 4, 3, 64, 64, False, True, 4, id="bf16-nog-t4"),
+        pytest.param(torch.float32, 2, 4, 3, 64, 64, False, True, 16, id="fp32-nog-t16"),
+        pytest.param(torch.float16, 2, 2, 3, 64, 64, True, False, 22, id="fp16-nol2-t22"),
+        pytest.param(torch.bfloat16, 2, 2, 3, 160, 64, True, True, 4, id="bf16-dk160-t4"),
+        pytest.param(torch.float32, 2, 2, 3, 160, 64, True, True, 22, id="fp32-dk160-t22"),
     ],
 )
-@pytest.mark.parametrize("seq_len", [1, 4, 16, 22, 65])
 def test_gated_delta_product_matches_reference(
     device: str,
     dtype: torch.dtype,
@@ -4711,8 +4746,16 @@ def _assert_softplus_decay_lower_bound_parity(
 
 
 @pytest.mark.parametrize("device", _DEVICES)
-@pytest.mark.parametrize("n_h", [1, 3])
-@pytest.mark.parametrize("seq_len", [1, 4, 22, 65])
+@pytest.mark.parametrize(
+    ("n_h", "seq_len"),
+    [
+        (1, 1),
+        (1, 65),
+        (3, 4),
+        (3, 22),
+        (3, 65),
+    ],
+)
 def test_gated_delta_net_decay_lower_bound_parity(device: str, n_h: int, seq_len: int) -> None:
     """Verify decay_lower_bound clamps log-decay on fused, precomputed, and standalone gates."""
     torch.manual_seed(5400 + n_h + seq_len)

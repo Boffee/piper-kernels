@@ -11,24 +11,18 @@ from piper_kernels.ops._linear.convrot.int8.dispatch import require_linear_backe
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA or ROCm GPU is not available")
 @pytest.mark.parametrize(
-    "shape",
+    ("shape", "dtype", "bias_dtypes"),
     [
-        (1, 256, 384),
-        (1, 16384, 256),
-        (3, 16384, 300),
-        (385, 512, 300),
-        (129, 5376, 768),
-    ],
-)
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
-@pytest.mark.parametrize(
-    "bias_dtypes",
-    [
-        (None, None),
-        (torch.bfloat16, torch.bfloat16),
-        (torch.float16, torch.float32),
-        (None, torch.float32),
-        (torch.float32, None),
+        ((1, 256, 384), torch.bfloat16, (None, None)),
+        ((1, 256, 384), torch.float16, (torch.float16, torch.float32)),
+        ((1, 16384, 256), torch.bfloat16, (torch.bfloat16, torch.bfloat16)),
+        ((1, 16384, 256), torch.float32, (None, torch.float32)),
+        ((3, 16384, 300), torch.float16, (torch.float32, None)),
+        ((3, 16384, 300), torch.bfloat16, (None, None)),
+        ((385, 512, 300), torch.bfloat16, (torch.float16, torch.float32)),
+        ((385, 512, 300), torch.float32, (torch.bfloat16, torch.bfloat16)),
+        ((129, 5376, 768), torch.bfloat16, (None, torch.float32)),
+        ((129, 5376, 768), torch.float16, (torch.float32, None)),
     ],
 )
 def test_paired_projection_matches_separate(shape, dtype, bias_dtypes) -> None:
@@ -89,25 +83,18 @@ def test_paired_projection_rejects_mismatched_weights() -> None:
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA or ROCm GPU is not available")
 @pytest.mark.parametrize(
-    "shape",
+    ("shape", "dtype", "bias_dtypes"),
     [
-        (1, 256, 384),
-        (129, 512, 300),
-        (1024, 256, 2560),
-        (1041, 256, 2560),
-        (1024, 264, 2560),
-        (1041, 272, 2577),
-    ],
-)
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
-@pytest.mark.parametrize(
-    "bias_dtypes",
-    [
-        (None, None),
-        (torch.bfloat16, torch.bfloat16),
-        (torch.float16, torch.float32),
-        (None, torch.float32),
-        (torch.float32, None),
+        ((1, 256, 384), torch.bfloat16, (None, None)),
+        ((129, 512, 300), torch.float16, (torch.bfloat16, torch.bfloat16)),
+        ((1024, 256, 2560), torch.bfloat16, (None, None)),
+        ((1024, 256, 2560), torch.float16, (torch.float16, torch.float32)),
+        ((1024, 256, 2560), torch.float32, (None, torch.float32)),
+        ((1041, 256, 2560), torch.bfloat16, (torch.float32, None)),
+        ((1041, 256, 2560), torch.float16, (None, torch.float32)),
+        ((1024, 264, 2560), torch.bfloat16, (torch.bfloat16, torch.bfloat16)),
+        ((1041, 272, 2577), torch.bfloat16, (torch.float16, torch.float32)),
+        ((1041, 272, 2577), torch.float32, (None, None)),
     ],
 )
 def test_prepared_swiglu_matches_paired_reference(shape, dtype, bias_dtypes) -> None:

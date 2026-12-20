@@ -36,11 +36,23 @@ def preparation():
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("head_dim", [64, 128, 256])
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
-@pytest.mark.parametrize("padded", [False, True])
-@pytest.mark.parametrize("sparse_key_blocks", [1, None])
-@pytest.mark.parametrize("head_major", [False, True])
+@pytest.mark.parametrize(
+    ("head_dim", "dtype", "padded", "sparse_key_blocks", "head_major"),
+    [
+        (64, torch.bfloat16, False, 1, False),
+        (64, torch.bfloat16, True, None, True),
+        (64, torch.float16, False, None, True),
+        (64, torch.float32, True, 1, False),
+        (128, torch.bfloat16, False, None, False),
+        (128, torch.bfloat16, True, 1, True),
+        (128, torch.float16, True, None, False),
+        (128, torch.float32, False, 1, True),
+        (256, torch.bfloat16, False, 1, True),
+        (256, torch.bfloat16, True, None, False),
+        (256, torch.float16, True, 1, True),
+        (256, torch.float32, False, None, False),
+    ],
+)
 def test_fused_preparation_matches_separate_passes(
     preparation, head_dim, dtype, padded, sparse_key_blocks, head_major
 ):

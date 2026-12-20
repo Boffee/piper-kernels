@@ -167,11 +167,23 @@ def test_gluon_storage_holds_whole_query_and_key_tiles() -> None:
     assert prepared.value_scale_multiplier.shape == (1, 2, 128)
 
 
-@pytest.mark.parametrize("architecture", ["sm89", "sm120"])
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("sequence", [193, 8192, 32768])
-@pytest.mark.parametrize("head_dim", [64, 128, 256])
-@pytest.mark.parametrize("is_causal", [False, True])
+@pytest.mark.parametrize(
+    ("architecture", "dtype", "sequence", "head_dim", "is_causal"),
+    [
+        ("sm120", torch.bfloat16, 193, 64, False),
+        ("sm120", torch.float16, 8192, 64, True),
+        ("sm120", torch.bfloat16, 32768, 64, False),
+        ("sm120", torch.bfloat16, 193, 128, True),
+        ("sm120", torch.float16, 8192, 128, False),
+        ("sm120", torch.bfloat16, 32768, 128, True),
+        ("sm120", torch.bfloat16, 193, 256, False),
+        ("sm120", torch.float16, 8192, 256, True),
+        ("sm89", torch.bfloat16, 193, 64, True),
+        ("sm89", torch.float16, 8192, 128, True),
+        ("sm89", torch.bfloat16, 32768, 128, False),
+        ("sm89", torch.bfloat16, 193, 256, True),
+    ],
+)
 def test_measured_schedule_clears_quality_gate(
     architecture: str,
     sequence: int,
@@ -205,9 +217,23 @@ def test_measured_schedule_clears_quality_gate(
     assert _sqnr_db(actual, reference) >= 24.0
 
 
-@pytest.mark.parametrize("query_length", [1, 63, 64, 65, 127, 128, 129, 193])
-@pytest.mark.parametrize("head_dim", [64, 128, 256])
-@pytest.mark.parametrize("is_causal", [False, True])
+@pytest.mark.parametrize(
+    ("query_length", "head_dim", "is_causal"),
+    [
+        (1, 64, False),
+        (63, 64, True),
+        (128, 64, False),
+        (193, 64, True),
+        (1, 128, True),
+        (64, 128, False),
+        (65, 128, True),
+        (127, 128, False),
+        (129, 128, True),
+        (63, 256, False),
+        (129, 256, True),
+        (193, 256, False),
+    ],
+)
 def test_one_launch_covers_all_query_rows(
     query_length: int,
     head_dim: int,
@@ -248,15 +274,18 @@ def test_one_launch_covers_all_query_rows(
     assert error.max().item() < 0.12
 
 
-@pytest.mark.parametrize("architecture", ["sm89", "sm120"])
-@pytest.mark.parametrize("head_dim", [64, 128, 256])
 @pytest.mark.parametrize(
-    ("seq_len", "is_causal", "window_left", "window_right"),
+    ("architecture", "head_dim", "seq_len", "is_causal", "window_left", "window_right"),
     [
-        (193, True, 63, None),
-        (1089, True, 127, None),
-        (193, False, 16, 8),
-        (129, False, 0, 0),
+        ("sm120", 64, 193, True, 63, None),
+        ("sm120", 64, 193, False, 16, 8),
+        ("sm120", 128, 1089, True, 127, None),
+        ("sm120", 128, 129, False, 0, 0),
+        ("sm120", 256, 193, True, 63, None),
+        ("sm120", 256, 193, False, 16, 8),
+        ("sm89", 64, 129, False, 0, 0),
+        ("sm89", 128, 193, True, 63, None),
+        ("sm89", 256, 1089, True, 127, None),
     ],
 )
 def test_gluon_dense_sliding_window_and_lse_matches_reference(

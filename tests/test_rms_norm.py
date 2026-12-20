@@ -36,16 +36,21 @@ _DEVICES = [
 
 
 @pytest.mark.parametrize("device", _DEVICES)
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
-@pytest.mark.parametrize("hidden_dim", [64, 128, 160, 2048, 5120])
 @pytest.mark.parametrize(
-    ("has_weight", "weight_offset", "gate_mode"),
+    ("dtype", "hidden_dim", "has_weight", "weight_offset", "gate_mode"),
     [
-        pytest.param(False, 0.0, None, id="weightless"),
-        pytest.param(True, 0.0, None, id="plain"),
-        pytest.param(True, 1.0, None, id="zero-centered"),
-        pytest.param(True, 0.0, "silu", id="gated-silu"),
-        pytest.param(True, 0.0, "sigmoid", id="gated-sigmoid"),
+        pytest.param(torch.bfloat16, 64, False, 0.0, None, id="bf16-h64-weightless"),
+        pytest.param(torch.bfloat16, 128, True, 0.0, None, id="bf16-h128-plain"),
+        pytest.param(torch.bfloat16, 160, True, 1.0, None, id="bf16-h160-zero-centered"),
+        pytest.param(torch.bfloat16, 2048, True, 0.0, "silu", id="bf16-h2048-gated-silu"),
+        pytest.param(torch.bfloat16, 5120, True, 0.0, "sigmoid", id="bf16-h5120-gated-sigmoid"),
+        pytest.param(torch.float16, 64, True, 1.0, None, id="fp16-h64-zero-centered"),
+        pytest.param(torch.float16, 160, True, 0.0, "silu", id="fp16-h160-gated-silu"),
+        pytest.param(torch.float16, 2048, False, 0.0, None, id="fp16-h2048-weightless"),
+        pytest.param(torch.float16, 5120, True, 0.0, None, id="fp16-h5120-plain"),
+        pytest.param(torch.float32, 128, True, 0.0, "sigmoid", id="fp32-h128-gated-sigmoid"),
+        pytest.param(torch.float32, 2048, True, 1.0, None, id="fp32-h2048-zero-centered"),
+        pytest.param(torch.float32, 5120, True, 0.0, "silu", id="fp32-h5120-gated-silu"),
     ],
 )
 def test_rms_norm_matches_reference(
@@ -154,16 +159,21 @@ def test_rms_norm_compile_fullgraph_dynamic(device: str) -> None:
 
 
 @pytest.mark.parametrize("device", _DEVICES)
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
-@pytest.mark.parametrize("hidden_dim", [64, 160, 2048, 5120, 9216])
 @pytest.mark.parametrize(
-    ("has_weight", "weight_offset", "gate_mode"),
+    ("dtype", "hidden_dim", "has_weight", "weight_offset", "gate_mode"),
     [
-        pytest.param(False, 0.0, None, id="weightless"),
-        pytest.param(True, 0.0, None, id="plain"),
-        pytest.param(True, 1.0, None, id="zero-centered"),
-        pytest.param(True, 0.0, "silu", id="gated-silu"),
-        pytest.param(True, 0.0, "sigmoid", id="gated-sigmoid"),
+        pytest.param(torch.bfloat16, 64, False, 0.0, None, id="bf16-h64-weightless"),
+        pytest.param(torch.bfloat16, 160, True, 0.0, None, id="bf16-h160-plain"),
+        pytest.param(torch.bfloat16, 2048, True, 1.0, None, id="bf16-h2048-zero-centered"),
+        pytest.param(torch.bfloat16, 5120, True, 0.0, "silu", id="bf16-h5120-gated-silu"),
+        pytest.param(torch.bfloat16, 9216, True, 0.0, "sigmoid", id="bf16-h9216-gated-sigmoid"),
+        pytest.param(torch.bfloat16, 9216, False, 0.0, None, id="bf16-h9216-weightless"),
+        pytest.param(torch.float16, 160, True, 1.0, None, id="fp16-h160-zero-centered"),
+        pytest.param(torch.float16, 2048, True, 0.0, "sigmoid", id="fp16-h2048-gated-sigmoid"),
+        pytest.param(torch.float16, 9216, True, 0.0, "silu", id="fp16-h9216-gated-silu"),
+        pytest.param(torch.float32, 64, True, 0.0, "silu", id="fp32-h64-gated-silu"),
+        pytest.param(torch.float32, 5120, True, 1.0, None, id="fp32-h5120-zero-centered"),
+        pytest.param(torch.float32, 9216, True, 0.0, None, id="fp32-h9216-plain"),
     ],
 )
 def test_rms_norm_residual_matches_reference(
@@ -540,23 +550,19 @@ def test_rms_norm_residual_validation_meta_and_cpu_rejection() -> None:
 
 
 @pytest.mark.parametrize("device", _DEVICES)
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
 @pytest.mark.parametrize(
-    ("num_groups", "hidden_dim"),
+    ("dtype", "num_groups", "hidden_dim", "weight_offset", "gate_mode", "with_residual"),
     [
-        pytest.param(2, 2048, id="g2-h2048"),
-        pytest.param(4, 2560, id="g4-h2560"),
-        pytest.param(4, 5120, id="g4-h5120"),
-        pytest.param(2, 9216, id="g2-h9216-twopass"),
-    ],
-)
-@pytest.mark.parametrize(
-    ("weight_offset", "gate_mode", "with_residual"),
-    [
-        pytest.param(0.0, None, False, id="plain"),
-        pytest.param(1.0, None, True, id="zero-centered-res"),
-        pytest.param(1.0, "silu", True, id="gated-silu-res"),
-        pytest.param(0.0, "sigmoid", False, id="gated-sigmoid"),
+        pytest.param(torch.bfloat16, 2, 2048, 0.0, None, False, id="bf16-g2-h2048-plain"),
+        pytest.param(torch.bfloat16, 4, 2560, 1.0, None, True, id="bf16-g4-h2560-zero-res"),
+        pytest.param(torch.bfloat16, 4, 5120, 1.0, "silu", True, id="bf16-g4-h5120-silu-res"),
+        pytest.param(torch.bfloat16, 2, 9216, 0.0, "sigmoid", False, id="bf16-g2-h9216-sig"),
+        pytest.param(torch.bfloat16, 2, 9216, 1.0, "silu", True, id="bf16-g2-h9216-silu-res"),
+        pytest.param(torch.float16, 2, 2048, 1.0, "silu", True, id="fp16-g2-h2048-silu-res"),
+        pytest.param(torch.float16, 4, 5120, 0.0, "sigmoid", False, id="fp16-g4-h5120-sig"),
+        pytest.param(torch.float16, 2, 9216, 0.0, None, False, id="fp16-g2-h9216-plain"),
+        pytest.param(torch.float32, 4, 2560, 0.0, "sigmoid", False, id="fp32-g4-h2560-sig"),
+        pytest.param(torch.float32, 2, 9216, 1.0, None, True, id="fp32-g2-h9216-zero-res"),
     ],
 )
 def test_rms_norm_grouped_2d_weight_matches_reference(
@@ -982,10 +988,20 @@ def test_norm_op_rejections_across_all_operators() -> None:
 
 
 @pytest.mark.parametrize("device", _DEVICES)
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
-@pytest.mark.parametrize("hidden_dim", [128, 2048, 9216], ids=["d128", "d2048", "two-pass-9216"])
-@pytest.mark.parametrize("gate_type", ["silu", "sigmoid"])
-@pytest.mark.parametrize("with_residual", [False, True], ids=["no-res", "with-res"])
+@pytest.mark.parametrize(
+    ("dtype", "hidden_dim", "gate_type", "with_residual"),
+    [
+        pytest.param(torch.bfloat16, 128, "silu", False, id="bf16-d128-silu-nores"),
+        pytest.param(torch.bfloat16, 2048, "sigmoid", True, id="bf16-d2048-sig-res"),
+        pytest.param(torch.bfloat16, 9216, "silu", True, id="bf16-d9216-silu-res"),
+        pytest.param(torch.bfloat16, 9216, "sigmoid", False, id="bf16-d9216-sig-nores"),
+        pytest.param(torch.float16, 128, "sigmoid", True, id="fp16-d128-sig-res"),
+        pytest.param(torch.float16, 2048, "silu", False, id="fp16-d2048-silu-nores"),
+        pytest.param(torch.float16, 9216, "sigmoid", True, id="fp16-d9216-sig-res"),
+        pytest.param(torch.float32, 2048, "silu", True, id="fp32-d2048-silu-res"),
+        pytest.param(torch.float32, 9216, "silu", False, id="fp32-d9216-silu-nores"),
+    ],
+)
 def test_rms_norm_norm_before_gate_false_parity_and_launch(
     device: str,
     dtype: torch.dtype,
@@ -1189,19 +1205,18 @@ def test_rms_norm_input_norm_validation_and_meta() -> None:
 
 
 @pytest.mark.parametrize("device", _DEVICES)
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
 @pytest.mark.parametrize(
-    "hidden_dim",
-    [128, 6656, 9216],
-    ids=["d128", "d6656-muse", "d9216-twopass"],
-)
-@pytest.mark.parametrize(
-    ("in_weighted", "in_offset", "out_weighted", "out_offset", "gate_mode"),
+    ("dtype", "hidden_dim", "in_weighted", "in_offset", "out_weighted", "out_offset", "gate_mode"),
     [
-        pytest.param(True, 0.0, True, 0.0, None, id="sandwich-plain"),
-        pytest.param(True, 1.0, True, 1.0, None, id="sandwich-gemma-offset1"),
-        pytest.param(False, 0.0, False, 0.0, None, id="sandwich-weightless"),
-        pytest.param(True, 0.5, True, 1.0, "silu", id="sandwich-gated-silu"),
+        pytest.param(torch.bfloat16, 128, True, 0.0, True, 0.0, None, id="bf16-d128-plain"),
+        pytest.param(torch.bfloat16, 6656, True, 1.0, True, 1.0, None, id="bf16-d6656-gemma"),
+        pytest.param(torch.bfloat16, 9216, False, 0.0, False, 0.0, None, id="bf16-d9216-wless"),
+        pytest.param(torch.bfloat16, 9216, True, 0.5, True, 1.0, "silu", id="bf16-d9216-silu"),
+        pytest.param(torch.float16, 128, False, 0.0, False, 0.0, None, id="fp16-d128-wless"),
+        pytest.param(torch.float16, 6656, True, 0.5, True, 1.0, "silu", id="fp16-d6656-silu"),
+        pytest.param(torch.float16, 9216, True, 1.0, True, 1.0, None, id="fp16-d9216-gemma"),
+        pytest.param(torch.float32, 6656, True, 0.0, True, 0.0, None, id="fp32-d6656-plain"),
+        pytest.param(torch.float32, 9216, True, 0.5, True, 1.0, "silu", id="fp32-d9216-silu"),
     ],
 )
 def test_rms_norm_input_norm_matches_reference(

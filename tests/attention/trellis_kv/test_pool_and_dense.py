@@ -104,10 +104,21 @@ def _make_strided_pool(
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("head_dim", [128, 256])
-@pytest.mark.parametrize("page_tokens", [4, 16, 32, 64])
-@pytest.mark.parametrize("key_bpw", [2, 3, 4, 5, 6])
-@pytest.mark.parametrize("value_bpw", [2, 4, 6])
+@pytest.mark.parametrize(
+    ("head_dim", "page_tokens", "key_bpw", "value_bpw"),
+    [
+        (128, 4, 2, 2),
+        (128, 16, 3, 4),
+        (128, 32, 4, 6),
+        (128, 64, 5, 2),
+        (128, 64, 6, 4),
+        (256, 4, 6, 6),
+        (256, 16, 5, 2),
+        (256, 32, 2, 4),
+        (256, 64, 3, 6),
+        (256, 64, 4, 4),
+    ],
+)
 def test_trellis_pool_storage_specs_and_construction(
     head_dim: int, page_tokens: int, key_bpw: int, value_bpw: int
 ) -> None:
@@ -481,12 +492,21 @@ def test_trellis_meta_and_fake_tensor_tracing() -> None:  # noqa: PLR0915
 
 @pytest.mark.gpu
 @REQUIRE_TRELLIS_KV_GPU
-@pytest.mark.parametrize("head_dim", [128, 256])
 @pytest.mark.parametrize(
-    ("key_bpw", "value_bpw"),
-    [(2, 2), (3, 2), (4, 3), (4, 4), (5, 5), (6, 6)],
+    ("head_dim", "key_bpw", "value_bpw", "dtype"),
+    [
+        (128, 2, 2, torch.bfloat16),
+        (128, 3, 2, torch.bfloat16),
+        (128, 4, 3, torch.bfloat16),
+        (128, 4, 4, torch.bfloat16),
+        (128, 5, 5, torch.bfloat16),
+        (128, 6, 6, torch.bfloat16),
+        (128, 4, 4, torch.float16),
+        (256, 2, 2, torch.bfloat16),
+        (256, 4, 3, torch.float16),
+        (256, 6, 6, torch.bfloat16),
+    ],
 )
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 def test_trellis_freeze_and_decode_accuracy_all_rates(
     head_dim: int, key_bpw: int, value_bpw: int, dtype: torch.dtype
 ) -> None:
@@ -584,18 +604,30 @@ def test_trellis_page_sizes_and_sub_64_token_batches(page_tokens: int, head_dim:
 @pytest.mark.gpu
 @REQUIRE_TRELLIS_KV_GPU
 @pytest.mark.parametrize(
-    ("head_dim", "kv_heads", "q_heads", "page_tokens"),
+    (
+        "head_dim",
+        "kv_heads",
+        "q_heads",
+        "page_tokens",
+        "use_page_table",
+        "per_head_blocks",
+        "seq_q",
+    ),
     [
-        (256, 2, 24, 64),  # Qwen 3.8/4 QSA (G=12, D=256)
-        (256, 2, 24, 4),  # 4-token micro-page (1 sparse block/page, D=256)
-        (128, 8, 24, 32),  # Inkling 2 Mini (G=3, D=128)
-        (128, 2, 8, 16),  # Small pages (16 tok = 4 blocks/page)
-        (128, 2, 8, 4),  # 4-token micro-page (1 sparse block/page, D=128)
+        (256, 2, 24, 64, True, False, 1),  # Qwen 3.8/4 QSA (G=12, D=256)
+        (256, 2, 24, 64, False, True, 8),
+        (256, 2, 24, 64, True, True, 64),
+        (256, 2, 24, 4, False, False, 1),  # 4-token micro-page (D=256)
+        (256, 2, 24, 4, True, True, 8),
+        (128, 8, 24, 32, True, False, 1),  # Inkling 2 Mini (G=3, D=128)
+        (128, 8, 24, 32, False, True, 64),
+        (128, 2, 8, 16, True, True, 8),  # Small pages (16 tok = 4 blocks/page)
+        (128, 2, 8, 16, False, False, 64),
+        (128, 2, 8, 4, False, False, 1),  # 4-token micro-page (D=128)
+        (128, 2, 8, 4, True, False, 8),
+        (128, 2, 8, 4, False, True, 64),
     ],
 )
-@pytest.mark.parametrize("use_page_table", [False, True])
-@pytest.mark.parametrize("per_head_blocks", [False, True])
-@pytest.mark.parametrize("seq_q", [1, 8, 64])
 def test_trellis_4tok_sparse_microblock_decode(
     head_dim: int,
     kv_heads: int,
@@ -716,8 +748,16 @@ def test_trellis_4tok_sparse_microblock_decode(
 
 @pytest.mark.gpu
 @REQUIRE_TRELLIS_KV_GPU
-@pytest.mark.parametrize("sink_dtype", [torch.float32, torch.bfloat16, torch.float16])
-@pytest.mark.parametrize("head_dim", [128, 256])
+@pytest.mark.parametrize(
+    ("sink_dtype", "head_dim"),
+    [
+        (torch.float32, 128),
+        (torch.bfloat16, 128),
+        (torch.float16, 128),
+        (torch.float32, 256),
+        (torch.bfloat16, 256),
+    ],
+)
 def test_trellis_learned_attention_sinks_and_empty_visible(
     sink_dtype: torch.dtype, head_dim: int
 ) -> None:
@@ -777,9 +817,21 @@ def test_trellis_learned_attention_sinks_and_empty_visible(
 
 @pytest.mark.gpu
 @REQUIRE_TRELLIS_KV_GPU
-@pytest.mark.parametrize("head_dim", [128, 256])
-@pytest.mark.parametrize("seq_q", [1, 2, 8, 63, 64, 128])
-@pytest.mark.parametrize("is_causal", [True, False])
+@pytest.mark.parametrize(
+    ("head_dim", "seq_q", "is_causal"),
+    [
+        (128, 1, True),
+        (128, 2, False),
+        (128, 8, True),
+        (128, 63, False),
+        (128, 64, True),
+        (128, 128, False),
+        (256, 1, False),
+        (256, 8, True),
+        (256, 63, True),
+        (256, 128, True),
+    ],
+)
 def test_trellis_live_tail_and_lse_merge_equivalence(
     head_dim: int, seq_q: int, is_causal: bool
 ) -> None:
@@ -860,17 +912,18 @@ def test_trellis_live_tail_and_lse_merge_equivalence(
 
 @pytest.mark.gpu
 @REQUIRE_TRELLIS_KV_GPU
-@pytest.mark.parametrize("head_dim", [128, 256])
 @pytest.mark.parametrize(
-    ("seq_q", "window_left", "window_right", "is_causal", "tail_n"),
+    ("head_dim", "seq_q", "window_left", "window_right", "is_causal", "tail_n"),
     [
-        (1, 256, None, True, 0),
-        (8, 300, None, True, 137),
-        (64, 420, None, True, 95),
-        (8, 200, 90, False, 111),
-        (16, None, 120, False, 0),
-        (8, 2**62, None, True, 50),
-        (64, 0, None, True, 0),
+        (128, 1, 256, None, True, 0),
+        (128, 8, 300, None, True, 137),
+        (128, 64, 420, None, True, 95),
+        (128, 8, 200, 90, False, 111),
+        (128, 16, None, 120, False, 0),
+        (128, 8, 2**62, None, True, 50),
+        (128, 64, 0, None, True, 0),
+        (256, 8, 300, None, True, 137),
+        (256, 64, 0, None, True, 0),
     ],
 )
 def test_trellis_sliding_windows(

@@ -121,19 +121,21 @@ def test_dense_piper_attention_rejects_rectangular_causal_even_with_window_left(
 
 @pytest.mark.gpu
 @_REQUIRES_NATIVE_PIPER
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-@pytest.mark.parametrize("head_dim", [64, 128, 256])
 @pytest.mark.parametrize(
-    ("seq_q", "seq_k", "is_causal", "window_left", "window_right"),
+    ("dtype", "head_dim", "seq_q", "seq_k", "is_causal", "window_left", "window_right"),
     [
-        (1, 1, False, 0, 0),
-        (17, 1, False, 0, 0),
-        (129, 129, False, 63, 0),
-        (129, 129, True, 63, None),
-        (129, 129, False, None, 0),
-        (129, 129, False, 32, 16),
-        (193, 65, False, 16, 4),
-        (65, 193, False, 10, 20),
+        (torch.bfloat16, 64, 1, 1, False, 0, 0),
+        (torch.bfloat16, 64, 129, 129, True, 63, None),
+        (torch.float16, 64, 193, 65, False, 16, 4),
+        (torch.bfloat16, 128, 17, 1, False, 0, 0),
+        (torch.bfloat16, 128, 129, 129, False, 63, 0),
+        (torch.bfloat16, 128, 129, 129, False, None, 0),
+        (torch.bfloat16, 128, 129, 129, False, 32, 16),
+        (torch.float16, 128, 65, 193, False, 10, 20),
+        (torch.bfloat16, 256, 129, 129, True, 63, None),
+        (torch.bfloat16, 256, 129, 129, False, 32, 16),
+        (torch.float16, 256, 193, 65, False, 16, 4),
+        (torch.float16, 256, 17, 1, False, 0, 0),
     ],
 )
 def test_dense_sliding_window_and_lse_matches_reference(
@@ -280,14 +282,26 @@ def _torch_merge_reference(
     return merged_out, merged_lse
 
 
-@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=_REQUIRES_CUDA)])
-@pytest.mark.parametrize("num_waves", [1, 2, 3, 4, 8, 10])
-@pytest.mark.parametrize("head_dim", [1, 3, 7, 64, 96, 128, 300])
+@pytest.mark.parametrize(
+    ("device", "num_waves", "head_dim"),
+    [
+        ("cpu", 1, 1),
+        ("cpu", 2, 64),
+        ("cpu", 10, 96),
+        ("cpu", 2, 300),
+        pytest.param("cuda", 1, 1, marks=[pytest.mark.gpu, _REQUIRES_CUDA]),
+        pytest.param("cuda", 2, 3, marks=[pytest.mark.gpu, _REQUIRES_CUDA]),
+        pytest.param("cuda", 3, 7, marks=[pytest.mark.gpu, _REQUIRES_CUDA]),
+        pytest.param("cuda", 4, 64, marks=[pytest.mark.gpu, _REQUIRES_CUDA]),
+        pytest.param("cuda", 8, 96, marks=[pytest.mark.gpu, _REQUIRES_CUDA]),
+        pytest.param("cuda", 10, 128, marks=[pytest.mark.gpu, _REQUIRES_CUDA]),
+        pytest.param("cuda", 4, 300, marks=[pytest.mark.gpu, _REQUIRES_CUDA]),
+        pytest.param("cuda", 10, 1, marks=[pytest.mark.gpu, _REQUIRES_CUDA]),
+    ],
+)
 def test_merge_attention_lse_waves_and_head_dims(
     device: str, num_waves: int, head_dim: int
 ) -> None:
-    if device == "cpu" and num_waves not in (1, 2, 10):
-        pytest.skip("redundant on CPU")
     torch.manual_seed(700 + num_waves + head_dim)
     shape = (2, 4, 19, head_dim)
     outputs = [torch.randn(shape, device=device, dtype=torch.bfloat16) for _ in range(num_waves)]

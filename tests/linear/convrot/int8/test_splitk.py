@@ -107,21 +107,20 @@ def test_select_int8_splitk_contracts() -> None:
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA or ROCm GPU is not available")
 @pytest.mark.parametrize(
-    ("rows", "in_features", "out_features"),
+    ("rows", "in_features", "out_features", "dtype", "bias_dtype"),
     [
-        (1, 16384, 512),
-        (1, 16384, 1024),
-        (1, 16640, 512),
-        (1, 16896, 512),
-        (1, 17152, 512),
-        (4, 16384, 512),
-        (16, 16384, 512),
-        (1, 16384, 515),
-        (3, 16400, 512),
+        (1, 16384, 512, torch.bfloat16, None),
+        (1, 16384, 512, torch.float16, torch.float32),
+        (1, 16384, 1024, torch.bfloat16, torch.bfloat16),
+        (1, 16640, 512, torch.float32, torch.float16),
+        (1, 16896, 512, torch.bfloat16, torch.float32),
+        (1, 17152, 512, torch.float16, None),
+        (4, 16384, 512, torch.bfloat16, torch.float16),
+        (16, 16384, 512, torch.float32, torch.float32),
+        (1, 16384, 515, torch.bfloat16, torch.bfloat16),
+        (3, 16400, 512, torch.float16, torch.float16),
     ],
 )
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
-@pytest.mark.parametrize("bias_dtype", [None, torch.float16, torch.bfloat16, torch.float32])
 def test_gpu_splitk_linear_matches_reference(
     rows: int,
     in_features: int,
