@@ -31,6 +31,9 @@ jobs:
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
+          save-cache: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          prune-cache: true
+          cache-suffix: v2
           cache-dependency-glob: uv.lock
 
       - name: Install Python
@@ -115,10 +118,9 @@ jobs:
 
       - name: Smoke-test built wheel
         run: |
-          PYTORCH_INDEX=$(uv run --no-sync python -c "import pathlib, tomllib; print(tomllib.loads(pathlib.Path('pyproject.toml').read_text())['tool']['uv']['index'][0]['url'])")
-          uv venv --python 3.14 .wheel-test
-          uv pip install --python .wheel-test/bin/python --offline --index-strategy unsafe-best-match --extra-index-url "$PYTORCH_INDEX" dist/*.whl
-          .wheel-test/bin/python -c "import importlib.metadata, pathlib, piper_kernels; assert '.wheel-test' in str(pathlib.Path(piper_kernels.__file__).resolve()); assert importlib.metadata.version('piper-kernels')"
+          uv pip uninstall --python .venv/bin/python piper-kernels
+          uv pip install --python .venv/bin/python --no-deps dist/*.whl
+          .venv/bin/python -c "import importlib.metadata, pathlib, piper_kernels; p = pathlib.Path(piper_kernels.__file__).resolve(); assert p.is_relative_to(pathlib.Path('.venv').resolve()), p; assert importlib.metadata.version('piper-kernels')"
 
       - name: Upload distributions
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -145,6 +147,9 @@ jobs:
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
+          save-cache: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          prune-cache: true
+          cache-suffix: v2
           cache-dependency-glob: uv.lock
 
       - name: Install Python
