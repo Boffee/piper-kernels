@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import NamedTuple
 
 import torch
 
@@ -33,6 +34,70 @@ class ValidatedGdnArgs:
     norm_weight_offset: float | None
     conv_weight_2d: torch.Tensor | None
     decay_lower_bound: float | None = None
+
+
+class GdnOpArgs(NamedTuple):
+    """Flat operand tuple mirroring the ``piper_kernels::gated_delta_net`` custom_op schema."""
+
+    query: torch.Tensor
+    key: torch.Tensor
+    value: torch.Tensor
+    g: torch.Tensor | None
+    beta: torch.Tensor
+    scale: float | None
+    use_qk_l2norm: bool
+    l2norm_eps: float | None
+    state: torch.Tensor | None
+    state_indices: torch.Tensor | None
+    pending_key: torch.Tensor | None
+    pending_value: torch.Tensor | None
+    pending_g: torch.Tensor | None
+    pending_beta: torch.Tensor | None
+    pending_len: torch.Tensor | None
+    commit: bool
+    a_log: torch.Tensor | None
+    dt_bias: torch.Tensor | None
+    norm_weight: torch.Tensor | None
+    norm_eps: float | None
+    norm_weight_offset: float | None
+    norm_gate: torch.Tensor | None
+    norm_gate_type: str
+    conv_weight: torch.Tensor | None = None
+    conv_bias: torch.Tensor | None = None
+    conv_state: torch.Tensor | None = None
+    conv_state_pos: torch.Tensor | None = None
+    conv_dilation: int = 1
+    conv_activation: str | None = "silu"
+    update_pending: bool = False
+    norm_before_gate: bool = True
+    decay_lower_bound: float | None = None
+    allow_neg_eigval: bool = False
+
+    @property
+    def tensors(self) -> tuple[torch.Tensor | None, ...]:
+        """Return every tensor operand for autograd, FakeTensor, and prevalidation checks."""
+        return (
+            self.query,
+            self.key,
+            self.value,
+            self.g,
+            self.beta,
+            self.state,
+            self.state_indices,
+            self.pending_key,
+            self.pending_value,
+            self.pending_g,
+            self.pending_beta,
+            self.pending_len,
+            self.a_log,
+            self.dt_bias,
+            self.norm_weight,
+            self.norm_gate,
+            self.conv_weight,
+            self.conv_bias,
+            self.conv_state,
+            self.conv_state_pos,
+        )
 
 
 def _check_bool(value: object, name: str) -> None:
@@ -620,12 +685,14 @@ def _validate_gdn_scalar_flags(
     use_qk_l2norm: bool,
     commit: bool,
     update_pending: bool,
+    allow_neg_eigval: bool,
     scale: float | None,
     l2norm_eps: float | None,
 ) -> tuple[float | None, float]:
     _check_bool(use_qk_l2norm, "use_qk_l2norm")
     _check_bool(commit, "commit")
     _check_bool(update_pending, "update_pending")
+    _check_bool(allow_neg_eigval, "allow_neg_eigval")
     if update_pending and commit:
         raise ValueError("update_pending=True requires commit=False")
     resolved_scale = (
@@ -720,86 +787,60 @@ def _check_gdn_overlaps(
                 _check_no_storage_overlap(target, name, (*base_others, *pending_targets[idx + 1 :]))
 
 
-def validate_gated_delta_net(  # noqa: PLR0913, PLR0917 - mirrors custom_op schema
-    query: torch.Tensor,
-    key: torch.Tensor,
-    value: torch.Tensor,
-    g: torch.Tensor | None,
-    beta: torch.Tensor,
-    scale: float | None,
-    use_qk_l2norm: bool,
-    l2norm_eps: float | None,
-    state: torch.Tensor | None,
-    state_indices: torch.Tensor | None,
-    pending_key: torch.Tensor | None,
-    pending_value: torch.Tensor | None,
-    pending_g: torch.Tensor | None,
-    pending_beta: torch.Tensor | None,
-    pending_len: torch.Tensor | None,
-    commit: bool,
-    a_log: torch.Tensor | None,
-    dt_bias: torch.Tensor | None,
-    norm_weight: torch.Tensor | None,
-    norm_eps: float | None,
-    norm_weight_offset: float | None,
-    norm_gate: torch.Tensor | None,
-    norm_gate_type: str,
-    conv_weight: torch.Tensor | None = None,
-    conv_bias: torch.Tensor | None = None,
-    conv_state: torch.Tensor | None = None,
-    conv_state_pos: torch.Tensor | None = None,
-    conv_dilation: int = 1,
-    conv_activation: str | None = "silu",
-    update_pending: bool = False,
-    norm_before_gate: bool = True,
-    decay_lower_bound: float | None = None,
-) -> ValidatedGdnArgs:
+def validate_gated_delta_net(args: GdnOpArgs) -> ValidatedGdnArgs:
     """Validate all ``gated_delta_net`` metadata before mutating any state."""
     resolved_scale, resolved_eps = _validate_gdn_scalar_flags(
-        use_qk_l2norm, commit, update_pending, scale, l2norm_eps
+        args.use_qk_l2norm,
+        args.commit,
+        args.update_pending,
+        args.allow_neg_eigval,
+        args.scale,
+        args.l2norm_eps,
     )
     resolved_decay_lower_bound = _validate_decay_lower_bound(
-        decay_lower_bound, operator="gated_delta_net"
+        args.decay_lower_bound, operator="gated_delta_net"
     )
-    if resolved_decay_lower_bound is not None and g is None:
+    if resolved_decay_lower_bound is not None and args.g is None:
         raise ValueError("decay_lower_bound requires g to be provided")
 
     batch, seq_len, h_k, d_k, h_v, d_v, n_h, is_5d = _validate_gdn_qkv_and_gates(
-        query, key, value, g, beta
+        args.query, args.key, args.value, args.g, args.beta
     )
-    device, dtype = query.device, query.dtype
+    device, dtype = args.query.device, args.query.dtype
     dims: _GdnDims = (batch, h_k, d_k, h_v, d_v, n_h)
 
-    _validate_gdn_softplus(a_log, dt_bias, has_g=g is not None, h_v=h_v, device=device)
+    _validate_gdn_softplus(
+        args.a_log, args.dt_bias, has_g=args.g is not None, h_v=h_v, device=device
+    )
     resolved_norm_eps, resolved_norm_offset = _validate_gdn_out_norm(
-        value.select(3, 0) if is_5d else value,
-        norm_weight,
-        norm_eps,
-        norm_weight_offset,
-        norm_gate,
-        norm_gate_type,
-        norm_before_gate,
+        args.value.select(3, 0) if is_5d else args.value,
+        args.norm_weight,
+        args.norm_eps,
+        args.norm_weight_offset,
+        args.norm_gate,
+        args.norm_gate_type,
+        args.norm_before_gate,
     )
     _validate_gdn_pending(
-        pending_key,
-        pending_value,
-        pending_g,
-        pending_beta,
-        pending_len,
-        has_g=g is not None,
+        args.pending_key,
+        args.pending_value,
+        args.pending_g,
+        args.pending_beta,
+        args.pending_len,
+        has_g=args.g is not None,
         dims=dims,
         is_5d=is_5d,
         seq_len=seq_len,
-        update_pending=update_pending,
+        update_pending=args.update_pending,
         dtype=dtype,
         device=device,
     )
 
-    if state_indices is not None:
-        if state is None and conv_state is None:
+    if args.state_indices is not None:
+        if args.state is None and args.conv_state is None:
             raise ValueError("state_indices requires state or conv_state to be provided")
         _check_tensor(
-            state_indices,
+            args.state_indices,
             name="state_indices",
             device=device,
             dtypes=(torch.int32,),
@@ -807,62 +848,62 @@ def validate_gated_delta_net(  # noqa: PLR0913, PLR0917 - mirrors custom_op sche
         )
 
     conv_weight_2d, will_mutate_conv = _validate_gdn_conv(
-        conv_weight,
-        conv_bias,
-        conv_state,
-        conv_state_pos,
-        conv_dilation,
-        conv_activation,
+        args.conv_weight,
+        args.conv_bias,
+        args.conv_state,
+        args.conv_state_pos,
+        args.conv_dilation,
+        args.conv_activation,
         dims=dims,
         seq_len=seq_len,
         dtype=dtype,
         device=device,
-        state_indices=state_indices,
-        commit=commit,
-        update_pending=update_pending,
+        state_indices=args.state_indices,
+        commit=args.commit,
+        update_pending=args.update_pending,
     )
 
-    will_mutate_state = commit or pending_key is not None
-    if state is not None:
+    will_mutate_state = args.commit or args.pending_key is not None
+    if args.state is not None:
         _validate_gdn_state(
-            state,
+            args.state,
             batch=batch,
             h_v=h_v,
             d_k=d_k,
             d_v=d_v,
             device=device,
-            state_indices=state_indices,
+            state_indices=args.state_indices,
             will_mutate=will_mutate_state,
         )
 
     _check_gdn_overlaps(
-        state,
-        conv_state,
+        args.state,
+        args.conv_state,
         non_pending_reads=(
-            ("query", query),
-            ("key", key),
-            ("value", value),
-            ("g", g),
-            ("beta", beta),
-            ("a_log", a_log),
-            ("dt_bias", dt_bias),
-            ("norm_weight", norm_weight),
-            ("norm_gate", norm_gate),
-            ("state_indices", state_indices),
-            ("pending_len", pending_len),
-            ("conv_weight", conv_weight),
-            ("conv_bias", conv_bias),
-            ("conv_state_pos", conv_state_pos),
+            ("query", args.query),
+            ("key", args.key),
+            ("value", args.value),
+            ("g", args.g),
+            ("beta", args.beta),
+            ("a_log", args.a_log),
+            ("dt_bias", args.dt_bias),
+            ("norm_weight", args.norm_weight),
+            ("norm_gate", args.norm_gate),
+            ("state_indices", args.state_indices),
+            ("pending_len", args.pending_len),
+            ("conv_weight", args.conv_weight),
+            ("conv_bias", args.conv_bias),
+            ("conv_state_pos", args.conv_state_pos),
         ),
         pending_targets=(
-            ("pending_key", pending_key),
-            ("pending_value", pending_value),
-            ("pending_g", pending_g),
-            ("pending_beta", pending_beta),
+            ("pending_key", args.pending_key),
+            ("pending_value", args.pending_value),
+            ("pending_g", args.pending_g),
+            ("pending_beta", args.pending_beta),
         ),
         will_mutate_state=will_mutate_state,
         will_mutate_conv=will_mutate_conv,
-        update_pending=update_pending,
+        update_pending=args.update_pending,
     )
 
     return ValidatedGdnArgs(
@@ -881,8 +922,10 @@ def validate_softplus_decay_gates(
     a_log: torch.Tensor,
     dt_bias: torch.Tensor | None,
     decay_lower_bound: float | None = None,
+    allow_neg_eigval: bool = False,
 ) -> float | None:
     """Validate inputs for ``softplus_decay_gates``."""
+    _check_bool(allow_neg_eigval, "allow_neg_eigval")
     resolved_lower_bound = _validate_decay_lower_bound(
         decay_lower_bound, operator="softplus_decay_gates"
     )
@@ -937,6 +980,7 @@ def require_supported_recurrent_device(
 
 __all__ = [
     "SUPPORTED_DTYPES",
+    "GdnOpArgs",
     "ValidatedGdnArgs",
     "require_supported_recurrent_device",
     "supports_recurrent_target",

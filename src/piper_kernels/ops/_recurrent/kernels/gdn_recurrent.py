@@ -81,6 +81,21 @@ def _eval_decay_f32(
 
 
 @triton.jit
+def _eval_beta_f32(
+    beta_val,
+    *,
+    fuse_softplus: tl.constexpr,
+    allow_neg_eigval: tl.constexpr,
+):
+    """Evaluate FP32 update gate with optional sigmoid and 2x negative-eigenvalue scaling."""
+    if fuse_softplus:
+        beta_val = tl.sigmoid(beta_val)
+    if allow_neg_eigval:
+        beta_val = beta_val * 2.0
+    return beta_val
+
+
+@triton.jit
 def _apply_rms_norm_gate(
     out_val,
     d_v,
@@ -304,14 +319,17 @@ def _replay_rank1_step(
     l2norm_eps,
     *,
     fuse_softplus: tl.constexpr,
+    allow_neg_eigval: tl.constexpr,
     use_qk_l2norm: tl.constexpr,
     keep_1d_layout: tl.constexpr,
 ):
     pk_val = tl.load(pk_p + offs_k * stride_pkd, mask=k_mask, other=0.0).to(tl.float32)
     pv_val = tl.load(pv_p + offs_v * stride_pvd, mask=v_mask, other=0.0).to(tl.float32)
-    pb_val = tl.load(pb_p).to(tl.float32)
-    if fuse_softplus:
-        pb_val = tl.sigmoid(pb_val)
+    pb_val = _eval_beta_f32(
+        tl.load(pb_p).to(tl.float32),
+        fuse_softplus=fuse_softplus,
+        allow_neg_eigval=allow_neg_eigval,
+    )
     if use_qk_l2norm:
         pk_val = _l2_normalize_1d(pk_val, l2norm_eps, keep_1d_layout=keep_1d_layout)
     return _gdn_rank1_step(s_tile, pk_val, pv_val, pb_val)
@@ -359,6 +377,7 @@ def _replay_pending_prefix(
     fuse_softplus: tl.constexpr,
     has_dt_bias: tl.constexpr,
     has_decay_lower_bound: tl.constexpr,
+    allow_neg_eigval: tl.constexpr,
     use_qk_l2norm: tl.constexpr,
     has_state: tl.constexpr,
     commit_x: tl.constexpr,
@@ -397,6 +416,7 @@ def _replay_pending_prefix(
                 stride_pvd,
                 l2norm_eps,
                 fuse_softplus=fuse_softplus,
+                allow_neg_eigval=allow_neg_eigval,
                 use_qk_l2norm=use_qk_l2norm,
                 keep_1d_layout=keep_1d_layout,
             )
@@ -660,6 +680,7 @@ def gdn_recurrent_kernel(  # noqa: C901 - unified recurrent GDN + conv1d + pendi
     fuse_softplus: tl.constexpr,
     has_dt_bias: tl.constexpr,
     has_decay_lower_bound: tl.constexpr,
+    allow_neg_eigval: tl.constexpr,
     use_qk_l2norm: tl.constexpr,
     fuse_norm: tl.constexpr,
     fuse_norm_split_v: tl.constexpr,
@@ -782,6 +803,7 @@ def gdn_recurrent_kernel(  # noqa: C901 - unified recurrent GDN + conv1d + pendi
             fuse_softplus=fuse_softplus,
             has_dt_bias=has_dt_bias,
             has_decay_lower_bound=has_decay_lower_bound,
+            allow_neg_eigval=allow_neg_eigval,
             use_qk_l2norm=use_qk_l2norm,
             has_state=has_state,
             commit_x=commit_x,
@@ -926,7 +948,11 @@ def gdn_recurrent_kernel(  # noqa: C901 - unified recurrent GDN + conv1d + pendi
             vx = tl.load(v_head_ptr + t * stride_vt + offs_v * stride_vd, mask=v_mask, other=0.0)
             raw_b0 = tl.load(b_head_ptr + t * stride_bt)
             raw_g = tl.load(g_head_ptr + t * stride_gt) if has_g else raw_b0
-            b0 = tl.sigmoid(raw_b0.to(tl.float32)) if fuse_softplus else raw_b0.to(tl.float32)
+            b0 = _eval_beta_f32(
+                raw_b0.to(tl.float32),
+                fuse_softplus=fuse_softplus,
+                allow_neg_eigval=allow_neg_eigval,
+            )
             g_val = (
                 _eval_decay_f32(
                     raw_g.to(tl.float32),
@@ -1114,10 +1140,10 @@ def gdn_recurrent_kernel(  # noqa: C901 - unified recurrent GDN + conv1d + pendi
                         ks = _l2_normalize_1d(ks, l2norm_eps, keep_1d_layout=True)
                     else:
                         ks = _keep_1d_layout(ks)
-                    bs = (
-                        tl.sigmoid(raw_bs.to(tl.float32))
-                        if fuse_softplus
-                        else raw_bs.to(tl.float32)
+                    bs = _eval_beta_f32(
+                        raw_bs.to(tl.float32),
+                        fuse_softplus=fuse_softplus,
+                        allow_neg_eigval=allow_neg_eigval,
                     )
                     s_tile = _gdn_rank1_step(s_tile, ks, vs, bs)
             if not use_qk_l2norm:
@@ -1161,7 +1187,11 @@ def gdn_recurrent_kernel(  # noqa: C901 - unified recurrent GDN + conv1d + pendi
                     v_step_ptr + t * stride_vt + offs_v * stride_vd, mask=v_mask, other=0.0
                 ).to(tl.float32)
                 raw_bs = tl.load(b_head_ptr + t * stride_bt + step * stride_bp)
-                bs = tl.sigmoid(raw_bs.to(tl.float32)) if fuse_softplus else raw_bs.to(tl.float32)
+                bs = _eval_beta_f32(
+                    raw_bs.to(tl.float32),
+                    fuse_softplus=fuse_softplus,
+                    allow_neg_eigval=allow_neg_eigval,
+                )
                 if update_pending:
                     _store_pending_step(
                         pk_head_ptr + t * stride_pkt + step * stride_pkp,
@@ -1304,9 +1334,10 @@ def softplus_decay_gates_kernel(
     is_2d_strided: tl.constexpr,
     has_dt_bias: tl.constexpr,
     has_decay_lower_bound: tl.constexpr,
+    allow_neg_eigval: tl.constexpr,
     block_h: tl.constexpr,
 ):
-    """Compute fused FP32 ``g = -exp(a_log) * softplus(a + dt_bias)`` and ``beta = sigmoid(b)``."""
+    """Compute fused FP32 decay ``g`` and update gate ``beta`` (optionally ``2 * sigmoid(b)``)."""
     row = tl.program_id(0).to(tl.int64)
     pid_h = tl.program_id(1).to(tl.int64)
     if is_2d_strided:
@@ -1342,7 +1373,7 @@ def softplus_decay_gates_kernel(
         has_dt_bias=has_dt_bias,
         has_decay_lower_bound=has_decay_lower_bound,
     )
-    beta_val = tl.sigmoid(b_val)
+    beta_val = _eval_beta_f32(b_val, fuse_softplus=True, allow_neg_eigval=allow_neg_eigval)
 
     tl.store(g_ptr + out_row_off + offs_h, g_val, mask=h_mask)
     tl.store(beta_ptr + out_row_off + offs_h, beta_val, mask=h_mask)

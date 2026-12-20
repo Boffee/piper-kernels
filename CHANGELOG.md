@@ -7,6 +7,11 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Added
 
+- `piper_kernels.ops`: added `allow_neg_eigval: bool = False` to `gated_delta_net`
+  (`piper_kernels::gated_delta_net`) and `softplus_decay_gates`, fusing `2 * sigmoid(b)` (or
+  `2 * beta` when precomputed) in FP32 across recurrent decode/verify, pending replay, and
+  chunked WY prefill so Householder state transitions `I - beta * k k^T` span negative
+  eigenvalues in `(-1, 1)` for Gated DeltaNet / DeltaProduct without an extra pass.
 - `piper_kernels.attention`: added `ring_kv_attention` (`piper_kernels::ring_kv_attention`), an
   unquantized BF16/FP16 FlashAttention operator over fixed-capacity circular ring KV caches
   (`slot = pos % cache_cap`, arbitrary `cache_cap >= 1`, `head_dim in {64, 128, 256}`) with

@@ -67,6 +67,7 @@ _GDN_OP_DEFAULTS: dict[str, Any] = {
     "update_pending": False,
     "norm_before_gate": True,
     "decay_lower_bound": None,
+    "allow_neg_eigval": False,
 }
 _GDN_OP_FIELDS = tuple(_GDN_OP_DEFAULTS)
 
@@ -3630,3 +3631,286 @@ def test_gdn_speculative_verify_graph_workspace_cudagraph(device: str) -> None:
             prev_acc = [step % (seq_len + 1), (step * 2 + 1) % (seq_len + 1)]
             pos_cursor = [pos_cursor[0] + prev_acc[0], pos_cursor[1] + prev_acc[1]]
         assert torch.equal(workspace._slab, torch.zeros_like(workspace._slab))
+
+
+def test_allow_neg_eigval_validation_and_meta_tracing() -> None:
+    """Validate allow_neg_eigval type checks and meta tracing without mutating state."""
+    q, k, v = _meta(2, 4, 2, 64), _meta(2, 4, 2, 3, 64), _meta(2, 4, 4, 3, 64)
+    g, b, a_log = _meta(2, 4, 4), _meta(2, 4, 4, 3), _meta(4, dtype=torch.float32)
+
+    assert gated_delta_net(q, k, v, g, b, a_log=a_log, allow_neg_eigval=True).shape == (2, 4, 4, 64)
+    g_m, b_m = softplus_decay_gates(g, b[..., 0], a_log, allow_neg_eigval=True)
+    assert g_m.shape == (2, 4, 4)
+    assert b_m.shape == (2, 4, 4)
+
+    for bad in (1, 0, None, "true"):
+        with pytest.raises(TypeError, match="allow_neg_eigval must be a bool"):
+            gated_delta_net(q, k, v, g, b, allow_neg_eigval=bad)  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="allow_neg_eigval must be a bool"):
+            softplus_decay_gates(g, b[..., 0], a_log, allow_neg_eigval=bad)  # type: ignore[arg-type]
+
+    st_c = torch.randn((1, 4, 64, 64), dtype=torch.float32)
+    st_before = st_c.clone()
+    with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
+        gated_delta_net(
+            torch.randn((1, 2, 2, 64), dtype=torch.bfloat16),
+            torch.randn((1, 2, 2, 64), dtype=torch.bfloat16),
+            torch.randn((1, 2, 4, 64), dtype=torch.bfloat16),
+            None,
+            torch.randn((1, 2, 4), dtype=torch.float32),
+            allow_neg_eigval=True,
+            state=st_c,
+        )
+    assert torch.equal(st_c, st_before)
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+@pytest.mark.parametrize(
+    ("n_h", "seq_len"), [(1, 1), (1, 4), (1, 65), (3, 1), (3, 4), (3, 22), (3, 65)]
+)
+def test_gated_delta_net_allow_neg_eigval_parity(device: str, n_h: int, seq_len: int) -> None:
+    """Verify allow_neg_eigval=True (2x beta) on fused, precomputed, and stateless-decay paths."""
+    seed = 6100 + n_h * 13 + seq_len
+    torch.manual_seed(seed)
+    batch, h_k, h_v, d_k, d_v = 2, 2, 4, 128, 64
+    q, k, v, _, beta = _make_inputs(
+        batch, seq_len, h_k, h_v, d_k, d_v, device=device, dtype=torch.bfloat16, n_h=n_h, seed=seed
+    )
+    a_raw = torch.randn((batch, seq_len, h_v), device=device, dtype=torch.bfloat16) * 0.5
+    b_raw = torch.randn(beta.shape, device=device, dtype=torch.bfloat16) + 1.0
+    a_log = torch.randn((h_v,), device=device, dtype=torch.float32) * 0.2
+    dt_bias = torch.randn((h_v,), device=device, dtype=torch.float32) * 0.2
+    st0 = torch.randn((batch, h_v, d_k, d_v), device=device, dtype=torch.float32) * 0.2
+
+    with torch.inference_mode():
+        st_act = st0.clone()
+        out_act, launched = _assert_gdn_parity(
+            (q, k, v, a_raw, b_raw),
+            tol=(5e-2, 6e-2),
+            launches=True,
+            state=st_act,
+            a_log=a_log,
+            dt_bias=dt_bias,
+            decay_lower_bound=-4.0,
+            allow_neg_eigval=True,
+            commit=True,
+        )
+        if seq_len < GDN_CHUNK_MIN_SEQ_LEN:
+            assert launched == ["gdn_recurrent_kernel"], launched
+        else:
+            assert "gdn_chunk_kkt_cumsum_kernel" in launched, launched
+            assert "gdn_chunk_wy_kernel" in launched, launched
+
+        st_1x = st0.clone()
+        out_1x = gated_delta_net_reference(
+            q, k, v, a_raw, b_raw, a_log=a_log, dt_bias=dt_bias, decay_lower_bound=-4.0, state=st_1x
+        )
+        assert (out_act - out_1x).abs().max().item() > 1e-2
+        assert (st_act - st_1x).abs().max().item() > 1e-2
+
+        g_pre = -torch.rand((batch, seq_len, h_v), device=device, dtype=torch.float32) * 0.5
+        for cur_g in (g_pre, None):
+            _assert_gdn_parity(
+                (q, k, v, cur_g, beta),
+                tol=(5e-2, 6e-2),
+                state=st0.clone(),
+                allow_neg_eigval=True,
+            )
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_allow_neg_eigval_conv_pending_and_wy(device: str) -> None:
+    """Verify fused conv+pending replay, chunked+pending bridge, and adversarial beta~2 WY."""
+    batch, h_k, h_v, n_h, d_k, d_v = 2, 2, 4, 3, 128, 64
+    conv_ch = (1 + n_h) * h_k * d_k + n_h * h_v * d_v
+    torch.manual_seed(6200)
+
+    q, k, v, _, _ = _make_inputs(
+        batch, 4, h_k, h_v, d_k, d_v, device=device, dtype=torch.bfloat16, n_h=n_h, seed=6201
+    )
+    a = torch.randn((batch, 4, h_v), device=device, dtype=torch.bfloat16) * 0.5
+    b = torch.randn((batch, 4, h_v, n_h), device=device, dtype=torch.bfloat16) + 0.8
+    a_log = torch.randn((h_v,), device=device, dtype=torch.float32) * 0.2
+    dt_bias = torch.randn((h_v,), device=device, dtype=torch.float32) * 0.2
+    cw = torch.randn((conv_ch, 4), device=device, dtype=torch.bfloat16) * 0.2
+    cs = torch.randn((batch, 8, conv_ch), device=device, dtype=torch.bfloat16) * 0.2
+    cpos = torch.tensor([1, 3], device=device, dtype=torch.int32)
+    st0 = torch.randn((batch, h_v, d_k, d_v), device=device, dtype=torch.float32) * 0.2
+    pk0 = torch.randn((batch, 4, h_k, n_h, d_k), device=device, dtype=torch.bfloat16) * 0.2
+    pv0 = torch.randn((batch, 4, h_v, n_h, d_v), device=device, dtype=torch.bfloat16) * 0.2
+    pg0 = torch.randn((batch, 4, h_v), device=device, dtype=torch.bfloat16) * 0.5
+    pb0 = torch.randn((batch, 4, h_v, n_h), device=device, dtype=torch.bfloat16) + 0.8
+    plen = torch.tensor([2, 3], device=device, dtype=torch.int32)
+
+    with torch.inference_mode():
+        # 1. Single-kernel fused conv + pending replay + update_pending stores unscaled raw b.
+        pb_a = pb0.clone()
+        _, launched = _assert_gdn_parity(
+            (q, k, v, a, b),
+            conv=(cw, None, cs.clone(), cpos),
+            pend=(pk0.clone(), pv0.clone(), pg0.clone(), pb_a, plen),
+            tol=(5e-2, 6e-2),
+            state_tol=(4e-2, 4e-2),
+            pend_tol=(2e-2, 2e-2),
+            pend_gate_tol=(0.0, 0.0),
+            launches=True,
+            state=st0.clone(),
+            a_log=a_log,
+            dt_bias=dt_bias,
+            decay_lower_bound=-4.0,
+            allow_neg_eigval=True,
+            commit=False,
+            update_pending=True,
+        )
+        assert launched == ["gdn_recurrent_kernel"], launched
+        assert torch.equal(pb_a[:, :4], b)
+
+        # 2. Adversarial Householder reflection (all-positive keys, beta ~ 2.0, g=None) in chunk WY.
+        for dt in (torch.bfloat16, torch.float16, torch.float32):
+            gen = torch.Generator(device="cpu").manual_seed(6210)
+            q_p = torch.rand((1, 64, 2, 64), generator=gen).to(device=device, dtype=dt)
+            k_p = torch.rand((1, 64, 2, 64), generator=gen).to(device=device, dtype=dt)
+            v_p = torch.randn((1, 64, 4, 64), generator=gen).to(device=device, dtype=dt)
+            b_hi = torch.full((1, 64, 4), 0.999, device=device, dtype=torch.float32)
+            tol = (6e-2, 8e-2) if dt is torch.bfloat16 else _gdn_tol(dt)
+            _assert_gdn_parity((q_p, k_p, v_p, None, b_hi), tol=tol, allow_neg_eigval=True)
+
+        # 3. Chunked prefill + pending replay bridge (seq_len=20, state_indices=None).
+        q20, k20, v20, _, _ = _make_inputs(
+            batch, 20, h_k, h_v, d_k, d_v, device=device, dtype=torch.bfloat16, n_h=n_h, seed=6215
+        )
+        a20 = torch.randn((batch, 20, h_v), device=device, dtype=torch.bfloat16) * 0.5
+        b20 = torch.randn((batch, 20, h_v, n_h), device=device, dtype=torch.bfloat16) + 0.5
+        _, bridge_launched = _assert_gdn_parity(
+            (q20, k20, v20, a20, b20),
+            pend=(pk0, pv0, pg0, pb0, plen),
+            tol=(6e-2, 8e-2),
+            state_tol=(4e-2, 4e-2),
+            launches=True,
+            state=st0.clone(),
+            a_log=a_log,
+            dt_bias=dt_bias,
+            allow_neg_eigval=True,
+            commit=True,
+        )
+        assert "gdn_recurrent_kernel" in bridge_launched, bridge_launched
+        assert "gdn_chunk_wy_kernel" in bridge_launched, bridge_launched
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_allow_neg_eigval_opcheck_and_compile(device: str) -> None:
+    """Verify opcheck and single-graph dynamic torch.compile for allow_neg_eigval=True."""
+    batch, h_k, h_v, n_h, d_k, d_v = 2, 2, 4, 3, 128, 64
+    torch.manual_seed(6220)
+    q, k, v, _, _ = _make_inputs(
+        batch, 4, h_k, h_v, d_k, d_v, device=device, dtype=torch.bfloat16, n_h=n_h, seed=6221
+    )
+    a = torch.randn((batch, 4, h_v), device=device, dtype=torch.bfloat16) * 0.5
+    b = torch.randn((batch, 4, h_v, n_h), device=device, dtype=torch.bfloat16) + 0.8
+    a_log = torch.randn((h_v,), device=device, dtype=torch.float32) * 0.2
+    dt_bias = torch.randn((h_v,), device=device, dtype=torch.float32) * 0.2
+    st0 = torch.randn((batch, h_v, d_k, d_v), device=device, dtype=torch.float32) * 0.2
+
+    with torch.inference_mode():
+        _gdn_opcheck(
+            (q, k, v, a, b),
+            state=st0.clone(),
+            a_log=a_log,
+            dt_bias=dt_bias,
+            decay_lower_bound=-4.0,
+            allow_neg_eigval=True,
+        )
+        compiled_gdn, counter = _compile_with_counter(
+            lambda q_, k_, v_, a_, b_, st_: gated_delta_net(
+                q_,
+                k_,
+                v_,
+                a_,
+                b_,
+                a_log=a_log,
+                dt_bias=dt_bias,
+                decay_lower_bound=-4.0,
+                allow_neg_eigval=True,
+                state=st_,
+                commit=True,
+            )
+        )
+        # Keep initial (dyn_b, dyn_t) distinct from h_k=2, n_h=3, h_v=4 to avoid Dynamo duck-sizing.
+        for dyn_b, dyn_t in ((5, 7), (7, 22)):
+            qd, kd, vd, _, _ = _make_inputs(
+                dyn_b, dyn_t, h_k, h_v, d_k, d_v, device=device, dtype=torch.bfloat16, n_h=n_h
+            )
+            ad = torch.randn((dyn_b, dyn_t, h_v), device=device, dtype=torch.bfloat16) * 0.5
+            bd = torch.randn((dyn_b, dyn_t, h_v, n_h), device=device, dtype=torch.bfloat16) + 0.5
+            st_c = torch.zeros((dyn_b, h_v, d_k, d_v), device=device, dtype=torch.float32)
+            st_rf = st_c.clone()
+            oc = compiled_gdn(qd, kd, vd, ad, bd, st_c)
+            or_ = gated_delta_net_reference(
+                qd,
+                kd,
+                vd,
+                ad,
+                bd,
+                a_log=a_log,
+                dt_bias=dt_bias,
+                decay_lower_bound=-4.0,
+                allow_neg_eigval=True,
+                state=st_rf,
+                commit=True,
+            )
+            torch.testing.assert_close(oc, or_, rtol=6e-2, atol=8e-2)
+            torch.testing.assert_close(st_c, st_rf, rtol=4e-2, atol=4e-2)
+        assert counter.frame_count == 1
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_softplus_decay_gates_allow_neg_eigval(device: str) -> None:
+    """Verify standalone softplus_decay_gates(allow_neg_eigval=True) eager, compiled, and grad."""
+    batch, h_v = 2, 4
+    torch.manual_seed(6230)
+    a_log = torch.randn((h_v,), device=device, dtype=torch.float32) * 0.2
+    dt_bias = torch.randn((h_v,), device=device, dtype=torch.float32) * 0.2
+    packed_ab = torch.randn((batch, 6, 2 * h_v), device=device, dtype=torch.bfloat16)
+    a_view, b_view = packed_ab[..., :h_v], packed_ab[..., h_v:]
+
+    with torch.inference_mode():
+        (g_sg, b_sg), sg_launched = record_triton_launches(
+            lambda: softplus_decay_gates(
+                a_view, b_view, a_log, dt_bias, decay_lower_bound=-4.0, allow_neg_eigval=True
+            )
+        )
+        assert sg_launched == ["softplus_decay_gates_kernel"], sg_launched
+        g_ref, b_ref = softplus_decay_gates_reference(
+            a_view, b_view, a_log, dt_bias, decay_lower_bound=-4.0, allow_neg_eigval=True
+        )
+        _, b_1x = softplus_decay_gates(
+            a_view, b_view, a_log, dt_bias, decay_lower_bound=-4.0, allow_neg_eigval=False
+        )
+        torch.testing.assert_close(g_sg, g_ref, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(b_sg, b_ref, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(b_sg, b_1x * 2.0, rtol=1e-6, atol=1e-6)
+
+        compiled_sg, sg_counter = _compile_with_counter(
+            lambda a_, b_: softplus_decay_gates(
+                a_, b_, a_log, dt_bias, decay_lower_bound=-4.0, allow_neg_eigval=True
+            )
+        )
+        for dyn_t in (3, 7):
+            ad = torch.randn((batch, dyn_t, h_v), device=device, dtype=torch.bfloat16)
+            bd = torch.randn((batch, dyn_t, h_v), device=device, dtype=torch.bfloat16)
+            gc, bc = compiled_sg(ad, bd)
+            gr, br = softplus_decay_gates_reference(
+                ad, bd, a_log, dt_bias, decay_lower_bound=-4.0, allow_neg_eigval=True
+            )
+            torch.testing.assert_close(gc, gr, rtol=1e-5, atol=1e-5)
+            torch.testing.assert_close(bc, br, rtol=1e-5, atol=1e-5)
+        assert sg_counter.frame_count == 1
+
+    a_ag = a_view.detach().float().requires_grad_(True)
+    b_ag1 = b_view.detach().float().requires_grad_(True)
+    b_ag2 = b_view.detach().float().requires_grad_(True)
+    softplus_decay_gates(a_ag, b_ag1, a_log, dt_bias, allow_neg_eigval=False)[1].sum().backward()
+    softplus_decay_gates(a_ag, b_ag2, a_log, dt_bias, allow_neg_eigval=True)[1].sum().backward()
+    assert b_ag1.grad is not None
+    assert b_ag2.grad is not None
+    torch.testing.assert_close(b_ag2.grad, b_ag1.grad * 2.0, rtol=1e-5, atol=1e-5)

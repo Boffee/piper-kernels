@@ -8,7 +8,7 @@ from __future__ import annotations
 import triton
 import triton.language as tl
 
-from .gdn_recurrent import _apply_rms_norm_gate, _eval_decay_f32
+from .gdn_recurrent import _apply_rms_norm_gate, _eval_beta_f32, _eval_decay_f32
 
 
 @triton.jit
@@ -214,6 +214,7 @@ def gdn_chunk_kkt_cumsum_kernel(
     fuse_softplus: tl.constexpr,
     has_dt_bias: tl.constexpr,
     has_decay_lower_bound: tl.constexpr,
+    allow_neg_eigval: tl.constexpr,
     is_fp32: tl.constexpr,
     chunk_size: tl.constexpr,
     block_k: tl.constexpr,
@@ -236,8 +237,11 @@ def gdn_chunk_kkt_cumsum_kernel(
     g_mask = t_mask & (step_p_i32 == 0)
 
     beta_val = tl.load(beta_ptr_t, mask=t_mask, other=0.0).to(tl.float32)
+    beta_val = _eval_beta_f32(
+        beta_val, fuse_softplus=fuse_softplus, allow_neg_eigval=allow_neg_eigval
+    )
     if fuse_softplus:
-        beta_val = tl.where(t_mask, tl.sigmoid(beta_val), 0.0)
+        beta_val = tl.where(t_mask, beta_val, 0.0)
 
     if has_g:
         g_cum = _load_chunk_g_cumsum(
@@ -413,6 +417,7 @@ def gdn_chunk_wy_kernel(
     stride_uh,
     has_g: tl.constexpr,
     fuse_softplus: tl.constexpr,
+    allow_neg_eigval: tl.constexpr,
     is_fp32: tl.constexpr,
     chunk_size: tl.constexpr,
     block_d: tl.constexpr,
@@ -436,8 +441,11 @@ def gdn_chunk_wy_kernel(
         other=0.0,
     ).to(tl.float32)
     v_row_ptr = v_ptr + b * stride_vb + hv * stride_vh + tok_t * stride_vt + step_p * stride_vp
+    beta_val = _eval_beta_f32(
+        beta_val, fuse_softplus=fuse_softplus, allow_neg_eigval=allow_neg_eigval
+    )
     if fuse_softplus:
-        beta_val = tl.where(t_mask, tl.sigmoid(beta_val), 0.0)
+        beta_val = tl.where(t_mask, beta_val, 0.0)
 
     t_mat = tl.load(
         t_ptr + bh * stride_tbh + c * stride_tc + offs_i[:, None] * stride_tr + offs_i[None, :]

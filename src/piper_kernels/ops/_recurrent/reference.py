@@ -322,16 +322,25 @@ def _resolve_gdn_gates_f32(
     a_log: torch.Tensor | None,
     dt_bias: torch.Tensor | None,
     decay_lower_bound: float | None = None,
+    allow_neg_eigval: bool = False,
 ) -> tuple[torch.Tensor | None, torch.Tensor]:
     if a_log is not None:
         assert g is not None
         return softplus_decay_gates_reference(
-            g, beta, a_log, dt_bias, decay_lower_bound=decay_lower_bound
+            g,
+            beta,
+            a_log,
+            dt_bias,
+            decay_lower_bound=decay_lower_bound,
+            allow_neg_eigval=allow_neg_eigval,
         )
     g_f32 = g.to(torch.float32) if g is not None else None
     if g_f32 is not None and decay_lower_bound is not None:
         g_f32 = torch.clamp(g_f32, min=decay_lower_bound)
-    return g_f32, beta.to(torch.float32)
+    beta_f32 = beta.to(torch.float32)
+    if allow_neg_eigval:
+        beta_f32 = beta_f32 * 2.0
+    return g_f32, beta_f32
 
 
 def _apply_gdn_conv_reference(
@@ -412,6 +421,7 @@ def gated_delta_net_reference(  # noqa: PLR0913 - schema matches public gated_de
     a_log: torch.Tensor | None = None,
     dt_bias: torch.Tensor | None = None,
     decay_lower_bound: float | None = None,
+    allow_neg_eigval: bool = False,
     scale: float | None = None,
     use_qk_l2norm: bool = True,
     l2norm_eps: float = 1e-6,
@@ -479,7 +489,12 @@ def gated_delta_net_reference(  # noqa: PLR0913 - schema matches public gated_de
             assert pending_beta is not None
             assert pending_len is not None
             eff_pending_g, eff_pending_beta = _resolve_gdn_gates_f32(
-                pending_g, pending_beta, a_log, dt_bias, decay_lower_bound=decay_lower_bound
+                pending_g,
+                pending_beta,
+                a_log,
+                dt_bias,
+                decay_lower_bound=decay_lower_bound,
+                allow_neg_eigval=allow_neg_eigval,
             )
             s = _replay_gdn_pending(
                 s,
@@ -528,7 +543,12 @@ def gated_delta_net_reference(  # noqa: PLR0913 - schema matches public gated_de
                 k_f32 = k_f32.repeat_interleave(gqa_ratio, dim=2)
             v_f32 = value.to(torch.float32)
             g_f32, b_f32 = _resolve_gdn_gates_f32(
-                g, beta, a_log, dt_bias, decay_lower_bound=decay_lower_bound
+                g,
+                beta,
+                a_log,
+                dt_bias,
+                decay_lower_bound=decay_lower_bound,
+                allow_neg_eigval=allow_neg_eigval,
             )
 
             outputs: list[torch.Tensor] = []
@@ -578,6 +598,7 @@ def softplus_decay_gates_reference(
     dt_bias: torch.Tensor | None = None,
     *,
     decay_lower_bound: float | None = None,
+    allow_neg_eigval: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Portable differentiable FP32 reference for GDN/Mamba decay and update gates."""
     with _autocast_disabled(a.device):
@@ -596,6 +617,8 @@ def softplus_decay_gates_reference(
         if decay_lower_bound is not None:
             g = torch.clamp(g, min=decay_lower_bound)
         beta = torch.sigmoid(b.to(torch.float32))
+        if allow_neg_eigval:
+            beta = beta * 2.0
         return g, beta
 
 
