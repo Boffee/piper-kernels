@@ -11,6 +11,7 @@ import triton.language as tl
 
 from piper_kernels._rms_norm.kernels import (
     apply_rms_norm_residual_tile,
+    compute_row_inv_rms_two_pass,
     eval_norm_gate,
     load_scaled_optional_residual_tile,
 )
@@ -232,16 +233,11 @@ def _rms_norm_rotate_quantize_two_pass(
     # Linearity of Hadamard rotation lets Pass 1 measure the unnormalized rotated row maximum
     # alongside sum_sq, then scale by inv_rms once before Pass 2 quantizes.
     chunk_offsets = tl.arange(0, block_k)
-    in_inv_rms = tl.full((), 1.0, dtype=tl.float32)
-    if has_input_norm:
-        in_sum_sq = tl.full((), 0.0, dtype=tl.float32)
-        for chunk_start in range(0, row_width, block_k):
-            offs = chunk_start + chunk_offsets
-            offs_i64 = offs.to(tl.int64)
-            mask = offs < row_width
-            x_tile = tl.load(x_ptr + x_row_off + offs_i64, mask=mask, other=0.0).to(tl.float32)
-            in_sum_sq += tl.sum(x_tile * x_tile, axis=0)
-        in_inv_rms = tl.rsqrt(in_sum_sq / row_width + in_eps)
+    in_inv_rms = (
+        compute_row_inv_rms_two_pass(x_ptr, x_row_off, row_width, in_eps, block_k)
+        if has_input_norm
+        else tl.full((), 1.0, dtype=tl.float32)
+    )
     sum_sq = tl.full((), 0.0, dtype=tl.float32)
     row_amax = tl.full((), 0.0, dtype=tl.float32)
     for chunk_start in range(0, row_width, block_k):
@@ -526,21 +522,18 @@ def convrot_int8_rms_norm_rotate_quantize_rows_kernel(
             (tl.cast(group_dim, tl.uint32) // group_size) * group_size, tl.int32
         )
     width_i64 = tl.cast(aligned_width, tl.int64)
-    out_row_off = row * width_i64
-    if all_row_contiguous:
-        x_row_off = out_row_off
-        r_row_off = out_row_off
-        g_row_off = (
-            out_row_off if gate_broadcast_width == 1 else row * (width_i64 // gate_broadcast_width)
-        )
-        n_row_off = out_row_off
-        aligned_sw_group = tl.cast(aligned_group_dim, tl.int64)
-    else:
-        x_row_off = row * tl.cast(sx_row, tl.int64)
-        r_row_off = row * tl.cast(sr_row, tl.int64)
-        g_row_off = row * tl.cast(sg_row, tl.int64)
-        n_row_off = row * tl.cast(sn_row, tl.int64)
-        aligned_sw_group = tl.cast(sw_group, tl.int64)
+    x_row_stride = width_i64 if all_row_contiguous else tl.cast(sx_row, tl.int64)
+    r_row_stride = width_i64 if all_row_contiguous else tl.cast(sr_row, tl.int64)
+    g_row_stride = (
+        (width_i64 if gate_broadcast_width == 1 else (width_i64 // gate_broadcast_width))
+        if all_row_contiguous
+        else tl.cast(sg_row, tl.int64)
+    )
+    n_row_stride = width_i64 if all_row_contiguous else tl.cast(sn_row, tl.int64)
+    aligned_sw_group = (
+        tl.cast(aligned_group_dim, tl.int64) if all_row_contiguous else tl.cast(sw_group, tl.int64)
+    )
+    x_row_off = row * x_row_stride
 
     if grouped_in_row:
         _grouped_in_row_single_pass(
@@ -556,10 +549,10 @@ def convrot_int8_rms_norm_rotate_quantize_rows_kernel(
             num_groups,
             aligned_group_dim,
             x_row_off,
-            r_row_off,
-            g_row_off,
-            n_row_off,
-            out_row_off,
+            row * r_row_stride,
+            row * g_row_stride,
+            row * n_row_stride,
+            row * width_i64,
             aligned_sw_group,
             sw,
             eps,
@@ -589,13 +582,6 @@ def convrot_int8_rms_norm_rotate_quantize_rows_kernel(
             offs_i64 = offs.to(tl.int64)
             mask = offs < aligned_width
             vals = tl.load(x_ptr + x_row_off + offs_i64, mask=mask, other=0.0).to(tl.float32)
-            r_row_stride = width_i64 if all_row_contiguous else tl.cast(sr_row, tl.int64)
-            g_row_stride = (
-                (width_i64 if gate_broadcast_width == 1 else (width_i64 // gate_broadcast_width))
-                if all_row_contiguous
-                else tl.cast(sg_row, tl.int64)
-            )
-            n_row_stride = width_i64 if all_row_contiguous else tl.cast(sn_row, tl.int64)
             _norm_rotate_quantize_tile(
                 vals,
                 res_ptr,
@@ -652,10 +638,10 @@ def convrot_int8_rms_norm_rotate_quantize_rows_kernel(
                 row,
                 aligned_width,
                 x_row_off,
-                r_row_off,
-                g_row_off,
-                n_row_off,
-                out_row_off,
+                row * r_row_stride,
+                row * g_row_stride,
+                row * n_row_stride,
+                row * width_i64,
                 sw,
                 eps,
                 weight_offset,

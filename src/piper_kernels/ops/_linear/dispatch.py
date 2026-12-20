@@ -20,7 +20,7 @@ from piper_kernels._input_activations import (
     apply_activation,
     pack_activation_op_params,
 )
-from piper_kernels._rms_norm import NormGateType, apply_rms_norm_f32, rms_norm_impl
+from piper_kernels._rms_norm import Norm, NormGateType, rms_norm_impl
 from piper_kernels._triton import runtime
 from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
 from piper_kernels._triton.grid import can_fuse_all_reduce_rows
@@ -301,13 +301,19 @@ def _apply_input_gate(
 def _apply_norm_or_residual_fallback(
     input: torch.Tensor,  # noqa: A002
     norm_spec: NormSpec,
+    *,
+    residual_only: bool = False,
 ) -> torch.Tensor:
-    if norm_spec.has_rms_norm:
-        if norm_spec.grouped_in_row and not norm_spec.flatten_groups:
+    if norm_spec.has_rms_norm or norm_spec.input_norm is not None:
+        if (
+            not residual_only
+            and norm_spec.has_rms_norm
+            and norm_spec.grouped_in_row
+            and not norm_spec.flatten_groups
+        ):
+            assert norm_spec.norm is not None
             assert norm_spec.weight is not None
-            assert norm_spec.weight.ndim == 2
             g, h = norm_spec.weight.shape
-            x_in = input.unflatten(-1, (g, h))
             gate_in = None if norm_spec.gate is None else norm_spec.gate.unflatten(-1, (g, h))
             res_in = (
                 None if norm_spec.residual is None else norm_spec.residual.unflatten(-1, (g, h))
@@ -317,47 +323,60 @@ def _apply_norm_or_residual_fallback(
                 if norm_spec.norm_out is not None and norm_spec.norm_out.is_contiguous()
                 else None
             )
-            with _autocast_disabled(input.device):
-                out_unflat = rms_norm_impl(
-                    x_in,
-                    norm_spec.weight,
+            norm_in = (
+                norm_spec.norm
+                if gate_in is None
+                else Norm._create(
+                    name="rms",
+                    weight=norm_spec.weight,
+                    bias=None,
+                    eps=norm_spec.eps,
+                    weight_offset=norm_spec.weight_offset,
                     gate=gate_in,
                     gate_type=norm_spec.gate_type,
                     norm_before_gate=norm_spec.norm_before_gate,
-                    eps=norm_spec.eps,
-                    weight_offset=norm_spec.weight_offset,
-                    residual=res_in,
-                    out=direct_out,
+                )
+            )
+            with _autocast_disabled(input.device):
+                out_unflat = rms_norm_impl(
+                    input.unflatten(-1, (g, h)), norm_in, residual=res_in, out=direct_out
                 )
             wrote_directly = direct_out is not None and out_unflat is direct_out
             out = out_unflat.flatten(-2)
         else:
+            norm_arg = None if residual_only else norm_spec.norm
             direct_out = (
-                norm_spec.norm_out
-                if norm_spec.norm_out is not None and norm_spec.norm_out.is_contiguous()
-                else None
+                norm_spec.residual
+                if (norm_arg is None and (residual_only or norm_spec.gate is not None))
+                else (
+                    norm_spec.norm_out
+                    if norm_spec.norm_out is not None and norm_spec.norm_out.is_contiguous()
+                    else None
+                )
             )
             with _autocast_disabled(input.device):
                 out = rms_norm_impl(
                     input,
-                    norm_spec.weight,
-                    gate=norm_spec.gate,
-                    gate_type=norm_spec.gate_type,
-                    norm_before_gate=norm_spec.norm_before_gate,
-                    eps=norm_spec.eps,
-                    weight_offset=norm_spec.weight_offset,
+                    norm_arg,
                     residual=norm_spec.residual,
                     input_norm=norm_spec.input_norm,
                     out=direct_out,
                 )
             wrote_directly = direct_out is not None and out is direct_out
-        if norm_spec.norm_out is not None and input.device.type != "meta":
+        if not residual_only and norm_spec.norm_out is not None and input.device.type != "meta":
             if wrote_directly:
                 if not torch.compiler.is_compiling():
                     torch.autograd.graph.increment_version(norm_spec.norm_out)
             else:
                 norm_spec.norm_out.copy_(out)
-        return out.flatten(-2) if norm_spec.flatten_groups else out
+        if residual_only:
+            return out
+        current = out.flatten(-2) if norm_spec.flatten_groups else out
+        if not norm_spec.has_rms_norm and norm_spec.gate is not None:
+            return _apply_input_gate(
+                current, norm_spec.gate, norm_spec.gate_type, norm_spec.gate_broadcast_width
+            )
+        return current
     current = input
     if norm_spec.residual is not None:
         residual = norm_spec.residual
@@ -366,15 +385,10 @@ def _apply_norm_or_residual_fallback(
         ):
             return torch.empty(current.shape, dtype=current.dtype, device=current.device)
         with _autocast_disabled(current.device):
-            delta_f32 = (
-                apply_rms_norm_f32(current.to(torch.float32), norm_spec.input_norm)
-                if norm_spec.input_norm is not None
-                else current.to(torch.float32)
-            )
-            updated = (residual.to(torch.float32) + delta_f32).to(residual.dtype)
+            updated = (residual.to(torch.float32) + current.to(torch.float32)).to(residual.dtype)
             residual.copy_(updated)
             current = updated
-    if norm_spec.gate is not None:
+    if not residual_only and norm_spec.gate is not None:
         return _apply_input_gate(
             current, norm_spec.gate, norm_spec.gate_type, norm_spec.gate_broadcast_width
         )
@@ -385,13 +399,27 @@ def apply_collective_norm_or_residual(
     input: torch.Tensor,  # noqa: A002
     collective_spec: CollectiveSpec | None,
     norm_spec: NormSpec | None,
+    *,
+    residual_only: bool = False,
 ) -> torch.Tensor:
     """Apply optional collective all-reduce, sandwich norm, residual add, RMSNorm, and gate."""
     if collective_spec is None:
-        return input if norm_spec is None else _apply_norm_or_residual_fallback(input, norm_spec)
+        return (
+            input
+            if norm_spec is None
+            else _apply_norm_or_residual_fallback(input, norm_spec, residual_only=residual_only)
+        )
     mb = collective_spec.mailbox
     if norm_spec is None:
         return all_reduce(input, mb, timeout_ns=collective_spec.timeout_ns)
+    if residual_only:
+        return all_reduce(
+            input,
+            mb,
+            residual=norm_spec.residual,
+            input_norm=norm_spec.input_norm,
+            timeout_ns=collective_spec.timeout_ns,
+        )
     if norm_spec.weight is not None and norm_spec.weight.ndim == 2:
         reduced = all_reduce(input, mb, timeout_ns=collective_spec.timeout_ns)
         return (

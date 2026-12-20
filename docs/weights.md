@@ -606,8 +606,8 @@ q, k, v = linear_projections(x, [(w_q, b_q), (w_k, b_k), (w_v, b_v)])
   `group_size`. A single `prepare_input` call can be passed directly as `input` to `linear`,
   `linear_projections`, `piper_kernels.ops.ffn`, `piper_kernels.ops.moe_ffn`, and
   `piper_kernels.attention.projected_attention` with bit-exact parity. Quantized
-  input preparation and fused `norm` options raise `ValueError` on CPU without mutating
-  `residual`.
+  input preparation and fused `norm` / `input_norm` options raise `ValueError` on CPU without
+  mutating `residual`.
 - `linear_projections` validates all sibling operands up front, deduplicates preparation
   by `(format, logical_dtype, group_size, input_scale_source)`,
   and supports `meta`, `FakeTensorMode`, `torch.compile(fullgraph=True, dynamic=True)`,

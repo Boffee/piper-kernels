@@ -20,7 +20,6 @@ from piper_kernels.weights._dispatch import QuantizedWeight
 from . import dispatch
 from .validation import (
     LinearProjectionSpec,
-    NormSpec,
     ValidatedProjectionSpec,
     autocast_effective_dtype,
     cast_for_autocast,
@@ -383,12 +382,9 @@ def linear_projections(
         if collective_spec is not None or (
             norm_spec is not None and norm_spec.residual is not None
         ):
-            res_only = (
-                NormSpec(residual=norm_spec.residual, norm=None, input_norm=norm_spec.input_norm)
-                if (norm_spec is not None and norm_spec.residual is not None)
-                else None
+            dispatch.apply_collective_norm_or_residual(
+                converted_input, collective_spec, norm_spec, residual_only=True
             )
-            dispatch.apply_collective_norm_or_residual(converted_input, collective_spec, res_only)
         return ()
 
     warmup_only = collective_spec is not None and collective_spec.mailbox._is_warmup_only()

@@ -754,18 +754,27 @@ def test_rms_norm_kernel_ttir_writes(device: str, hidden_dim: int) -> None:
         "block_d": 2048 if single_pass else 1024,
     }
     in_w = torch.randn(hidden_dim, device=device, dtype=dtype)
-    for has_res, has_in_norm in ((False, False), (True, False), (True, True)):
+    for has_res, has_in_norm, has_rms, store_out in (
+        (False, False, True, True),
+        (True, False, True, True),
+        (True, True, True, True),
+        (True, True, False, True),
+        (True, True, False, False),
+    ):
         kw = {
             **base_kw,
             "res_ptr": res if has_res else y,
+            "y_ptr": y if store_out else res,
             "in_w_ptr": in_w if has_in_norm else x,
             "has_residual": has_res,
             "has_input_norm": has_in_norm,
             "has_input_norm_weight": has_in_norm,
+            "has_rms_norm": has_rms,
+            "store_out": store_out,
         }
         acc = identify_accessed_tensors(rms_norm_kernel, kw, {})
         writes = sorted(d.name for d in acc.read_writes.writes)
-        expected = sorted((["res_ptr"] if has_res else []) + ["y_ptr"])
+        expected = sorted((["res_ptr"] if has_res else []) + (["y_ptr"] if store_out else []))
         assert writes == expected
 
 
@@ -1155,11 +1164,18 @@ def test_rms_norm_input_norm_validation_and_meta() -> None:
     with pytest.raises(RuntimeError, match="autograd"):
         rms_norm(x, w, residual=res, input_norm=Norm.rms(w_grad))
 
-    # CPU rejection without mutating residual.
+    # CPU rejection and residual overlap rejection without mutating residual.
     x_cpu = torch.randn(2, 64, dtype=torch.bfloat16)
     res_cpu = torch.full_like(x_cpu, 3.0)
     with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
         rms_norm(x_cpu, w_cpu, residual=res_cpu, input_norm=Norm.rms(w_cpu))
+    assert torch.equal(res_cpu, torch.full_like(res_cpu, 3.0))
+    with pytest.raises(ValueError, match="residual must be disjoint from input_norm\\.weight"):
+        rms_norm(x_cpu, w_cpu, residual=res_cpu, input_norm=Norm.rms(res_cpu[0]))
+    with pytest.raises(ValueError, match="residual must be disjoint from weight"):
+        rms_norm(x_cpu, res_cpu[0], residual=res_cpu)
+    with pytest.raises(ValueError, match="residual must be disjoint from gate"):
+        rms_norm(x_cpu, w_cpu, gate=res_cpu, residual=res_cpu)
     assert torch.equal(res_cpu, torch.full_like(res_cpu, 3.0))
 
     # 2-D grouped input_norm weight is rejected; meta tracing succeeds for 1-D / weightless.
@@ -1264,6 +1280,42 @@ def test_rms_norm_input_norm_grouped_alias_and_strided(device: str) -> None:
             yr = rms_norm_reference(buf_ref, wo, residual=buf_ref, input_norm=in_cfg)
             torch.testing.assert_close(buf, buf_ref, rtol=1e-2, atol=1e-2)
             torch.testing.assert_close(y, yr, rtol=1e-2, atol=1e-2)
+
+        # Non-unit-stride input_norm.weight + norm_before_gate=False on fused Triton (1- & 2-pass).
+        for dim in (256, 9216):
+            xd = torch.randn(2, dim, device=device, dtype=torch.bfloat16)
+            gd = torch.randn_like(xd)
+            rd = torch.randn_like(xd)
+            rd_ref = rd.clone()
+            wi_strided = torch.randn(dim * 2, device=device, dtype=torch.bfloat16)[::2]
+            wo_d = torch.randn(dim, device=device, dtype=torch.bfloat16)
+            in_d = Norm.rms(wi_strided, eps=1e-5, weight_offset=1.0)
+            with capture_triton_launches() as d_launches:
+                yd = rms_norm(
+                    xd,
+                    wo_d,
+                    gate=gd,
+                    gate_type="sigmoid",
+                    norm_before_gate=False,
+                    eps=1e-6,
+                    weight_offset=1.0,
+                    residual=rd,
+                    input_norm=in_d,
+                )
+            assert d_launches == ["rms_norm_kernel"], d_launches
+            yd_ref = rms_norm_reference(
+                xd,
+                wo_d,
+                gate=gd,
+                gate_type="sigmoid",
+                norm_before_gate=False,
+                eps=1e-6,
+                weight_offset=1.0,
+                residual=rd_ref,
+                input_norm=in_d,
+            )
+            torch.testing.assert_close(rd, rd_ref, rtol=1e-2, atol=1e-2)
+            torch.testing.assert_close(yd, yd_ref, rtol=1e-2, atol=1e-2)
 
         xs = torch.randn(2, 3, 256, device=device, dtype=torch.bfloat16)[..., ::2]
         rs = torch.randn(2, 3, 256, device=device, dtype=torch.bfloat16)[..., ::2]

@@ -98,12 +98,31 @@ def test_rms_norm_kernel_compiles_zero_spills(
         "block_d": block_d,
         "has_input_norm": not fp32_x_to_fp16,
         "has_input_norm_weight": not fp32_x_to_fp16,
+        "has_rms_norm": True,
+        "store_out": True,
     }
     source = ASTSource(rms_norm_kernel, sig, constexprs=constexprs)
     compile_and_assert_zero_spills(source, target, {"num_warps": num_warps})
     if block_d in (128, 1024) and (not fp32_x_to_fp16):
         compile_and_assert_zero_spills(
             ASTSource(rms_norm_kernel, sig, constexprs={**constexprs, "norm_before_gate": False}),
+            target,
+            {"num_warps": num_warps},
+        )
+    if block_d in (8192, 1024) and (not fp32_x_to_fp16) and (not is_grouped):
+        compile_and_assert_zero_spills(
+            ASTSource(
+                rms_norm_kernel,
+                sig,
+                constexprs={
+                    **constexprs,
+                    "has_rms_norm": False,
+                    "has_weight": False,
+                    "has_weight_offset": False,
+                    "has_gate": False,
+                    "store_out": False,
+                },
+            ),
             target,
             {"num_warps": num_warps},
         )

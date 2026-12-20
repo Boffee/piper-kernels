@@ -8,7 +8,7 @@ from dataclasses import dataclass
 import torch
 import triton.language as tl
 
-from piper_kernels._rms_norm import apply_rms_norm_f32, rms_norm, unpack_input_norm
+from piper_kernels._rms_norm import rms_norm_impl, unpack_input_norm_launch_args
 from piper_kernels._triton.runtime import cdiv, device_context, launch_serialized_kernel
 
 from .kernels import (
@@ -234,9 +234,7 @@ def launch_all_reduce_fused_rows(
     slot_units = slot_elems // vec_elems if is_vec16 else slot_elems
 
     has_residual = residual_2d is not None
-    has_input_norm, in_norm_weight, in_norm_eps, in_norm_weight_offset = unpack_input_norm(
-        epilogue.input_norm
-    )
+    in_args = unpack_input_norm_launch_args(epilogue.input_norm, inp_2d)
 
     has_rms_norm = norm is not None
     norm_weight = None if norm is None else norm._weight
@@ -250,11 +248,9 @@ def launch_all_reduce_fused_rows(
 
     res_arg = residual_2d if residual_2d is not None else result_2d
     w_arg = norm_weight if norm_weight is not None else inp_2d
-    in_w_arg = in_norm_weight if in_norm_weight is not None else inp_2d
     g_arg = norm_gate_2d if norm_gate_2d is not None else inp_2d
     sr_row = residual_2d.stride(0) if residual_2d is not None else hidden_dim
     sw = norm_weight.stride(0) if norm_weight is not None else 0
-    in_sw = in_norm_weight.stride(0) if in_norm_weight is not None else 0
     sg_row = norm_gate_2d.stride(0) if norm_gate_2d is not None else hidden_dim
 
     _launch_collective_kernel(
@@ -282,10 +278,10 @@ def launch_all_reduce_fused_rows(
             norm_eps,
             norm_weight_offset,
             ctx.timeout_ns,
-            in_w_arg,
-            in_sw,
-            in_norm_eps,
-            in_norm_weight_offset,
+            in_args.weight,
+            in_args.stride,
+            in_args.eps,
+            in_args.weight_offset,
         ),
         constexprs={
             "world_size": ctx.world_size,
@@ -303,9 +299,9 @@ def launch_all_reduce_fused_rows(
             "gate_is_sigmoid": norm_gate_type == "sigmoid",
             "norm_before_gate": norm_before_gate,
             "store_out": store_out,
-            "has_input_norm": has_input_norm,
-            "has_input_norm_weight": has_input_norm and in_norm_weight is not None,
-            "in_w_is_unit_stride": in_sw == 1,
+            "has_input_norm": in_args.has_input_norm,
+            "has_input_norm_weight": in_args.has_weight,
+            "in_w_is_unit_stride": in_args.is_unit_stride,
         },
         num_warps=num_warps,
         warmup_only=ctx.warmup_only,
@@ -324,39 +320,29 @@ def run_all_reduce_epilogue_fallback(
     launch_all_reduce(inp, reduced, ctx)
     if ctx.warmup_only:
         return out_tensor if out_tensor is not None else reduced
-    if epilogue.norm is not None:
-        norm = epilogue.norm
-        normed = rms_norm(
-            reduced,
-            norm._weight,
-            gate=norm._gate,
-            gate_type=norm._gate_type,
-            norm_before_gate=norm._norm_before_gate,
-            eps=norm._eps_value,
-            weight_offset=norm._weight_offset_value,
-            residual=epilogue.residual,
-            input_norm=epilogue.input_norm,
-        )
-        if epilogue.residual is not None:
-            torch.autograd.graph.increment_version(epilogue.residual)
-        if out_tensor is not None:
-            out_tensor.copy_(normed)
-            return out_tensor
-        return normed
-
-    assert epilogue.residual is not None
-    delta_f32 = (
-        apply_rms_norm_f32(reduced.to(torch.float32), epilogue.input_norm)
-        if epilogue.input_norm is not None
-        else reduced.to(torch.float32)
+    direct_out = (
+        epilogue.residual
+        if (epilogue.norm is None and epilogue.out_is_residual)
+        else (out_tensor if (out_tensor is not None and out_tensor.is_contiguous()) else None)
     )
-    updated = (epilogue.residual.to(torch.float32) + delta_f32).to(epilogue.residual.dtype)
-    epilogue.residual.copy_(updated)
+    result = rms_norm_impl(
+        reduced,
+        epilogue.norm,
+        residual=epilogue.residual,
+        input_norm=epilogue.input_norm,
+        out=direct_out,
+    )
+    if epilogue.residual is not None:
+        torch.autograd.graph.increment_version(epilogue.residual)
     if out_tensor is not None:
+        if result is out_tensor:
+            if not epilogue.out_is_residual:
+                torch.autograd.graph.increment_version(out_tensor)
+            return out_tensor
         if not epilogue.out_is_residual:
-            out_tensor.copy_(updated)
+            out_tensor.copy_(result)
         return out_tensor
-    return updated
+    return result
 
 
 def launch_reduce_scatter(

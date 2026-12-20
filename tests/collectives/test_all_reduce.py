@@ -11,6 +11,7 @@ import pytest
 import torch
 import triton.knobs as triton_knobs
 from _accelerators import mock_cuda_target, mock_rocm_target
+from _triton_inspection import capture_triton_launches
 from torch._subclasses.fake_tensor import FakeTensorMode
 
 from piper_kernels.collectives import (
@@ -24,7 +25,7 @@ from piper_kernels.collectives import (
     reduce_scatter,
 )
 from piper_kernels.collectives._collectives.reference import all_reduce_reference
-from piper_kernels.ops import Norm, linear, linear_projections, prepare_input
+from piper_kernels.ops import Norm, linear, linear_projections, prepare_input, rms_norm
 from piper_kernels.weights import ConvRotInt8Tensor
 
 from ._helpers import (
@@ -1293,14 +1294,57 @@ def _warmup_sandwich_collective_ops(
     w_i8: ConvRotInt8Tensor,
 ) -> None:
     res_probe = res_base.clone()
+    norm_out_probe = torch.empty_like(res_base)
     with mb.warmup_only(), torch.inference_mode():
         all_reduce(x, mb, residual=res_probe, input_norm=in_cfg, norm=out_cfg)
         all_reduce(x, mb, out=res_probe, residual=res_probe, input_norm=in_cfg)
-        prepare_input(x, w_i8, residual=res_probe, input_norm=in_cfg, norm=out_cfg, mailbox=mb)
+        prepare_input(
+            x,
+            w_i8,
+            residual=res_probe,
+            input_norm=in_cfg,
+            norm=out_cfg,
+            norm_out=norm_out_probe,
+            mailbox=mb,
+        )
         linear_projections(
             x, [w_hp, w_i8], residual=res_probe, input_norm=in_cfg, norm=out_cfg, mailbox=mb
         )
     assert torch.equal(res_probe, res_base)
+    # Precompile non-collective epilogue and GEMM kernels so cold caches never stall mid-collective.
+    with torch.inference_mode():
+        rms_norm(
+            x,
+            out_cfg._weight,
+            eps=out_cfg._eps_value,
+            weight_offset=out_cfg._weight_offset_value,
+            residual=res_base.clone(),
+            input_norm=in_cfg,
+        )
+        linear_projections(x, [], residual=res_base.clone(), input_norm=in_cfg)
+        prep_probe = prepare_input(
+            x,
+            w_i8,
+            residual=res_base.clone(),
+            input_norm=in_cfg,
+            norm=out_cfg,
+            norm_out=norm_out_probe,
+        )
+        linear(prep_probe, w_i8)
+        linear_projections(
+            x, [w_hp, w_i8], residual=res_base.clone(), input_norm=in_cfg, norm=out_cfg
+        )
+    torch.cuda.synchronize(x.device)
+
+
+def _assert_sandwich_collective_launches(rows: int, launches: list[str]) -> None:
+    if rows == 2:
+        assert "collective_all_reduce_fused_rows_kernel" in launches, launches
+        assert "convrot_int8_all_reduce_rms_norm_rotate_quantize_rows_kernel" in launches, launches
+    else:
+        assert "collective_chunked_kernel" in launches, launches
+        assert "rms_norm_kernel" in launches, launches
+        assert "convrot_int8_rms_norm_rotate_quantize_rows_kernel" in launches, launches
 
 
 @pytest.mark.gpu
@@ -1367,7 +1411,9 @@ def test_all_reduce_and_prepare_input_sandwich_input_norm_single_gpu(rows: int) 
             )
         streams[r].synchronize()
 
-    run_parallel(_run_rank, 2)
+    with capture_triton_launches() as launches:
+        run_parallel(_run_rank, 2)
+    _assert_sandwich_collective_launches(rows, launches)
 
     exp_res = all_reduce_reference(xs, residual=res_base, input_norm=in_cfg)
     exp_normed = all_reduce_reference(xs, residual=res_base, input_norm=in_cfg, norm=out_cfg)

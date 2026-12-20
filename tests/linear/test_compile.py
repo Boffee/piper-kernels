@@ -160,6 +160,7 @@ def test_fused_norm_rotate_quantize_kernel_compiles_zero_spills(
         )
 
 
+@pytest.mark.parametrize("has_input_norm", [False, True], ids=["plain", "sandwich"])
 @pytest.mark.parametrize("single_pass", [True, False], ids=["single-pass", "two-pass"])
 @pytest.mark.parametrize(
     "target",
@@ -171,6 +172,7 @@ def test_fused_norm_rotate_quantize_kernel_compiles_zero_spills(
 def test_fused_norm_rotate_quantize_dynamic_matches_eager_codegen(
     target: GPUTarget,
     single_pass: bool,
+    has_input_norm: bool,
 ) -> None:
     """Unspecialized dynamic ``row_width``/strides emit identical vectorized ISA to eager."""
     int8_kernels = _load_int8_kernels()
@@ -222,8 +224,8 @@ def test_fused_norm_rotate_quantize_dynamic_matches_eager_codegen(
         "gate_broadcast_width": 1,
         "use_warp32": False,
         "pdl_launch_dependents": target.backend == "cuda" and int(target.arch) >= 100,
-        "has_input_norm": True,
-        "has_input_norm_weight": True,
+        "has_input_norm": has_input_norm,
+        "has_input_norm_weight": has_input_norm,
     }
     # Inductor dynamic=True marks pointer alignment only, omitting divisibility on SymInt widths.
     dynamic_attrs = {(i,): [["tt.divisibility", 16]] for i in (0, 1, 2, 3, 4, 5, 6, 7, 14, 20)}

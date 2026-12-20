@@ -21,7 +21,6 @@ from piper_kernels._rms_norm import (
     validate_norm_instance,
     validate_rms_norm,
     validate_rms_norm_residual,
-    validate_rms_norm_weight,
 )
 from piper_kernels._validation import (
     INT64_MAX,
@@ -259,6 +258,24 @@ def check_norm_options(
     return True, resolved_norm, resolved_input_norm
 
 
+def _check_disjoint(
+    target_name: str,
+    target: torch.Tensor,
+    others: tuple[tuple[str, torch.Tensor | None], ...],
+) -> None:
+    for other_name, other in others:
+        if other is not None and target is other:
+            raise ValueError(f"{target_name} must be disjoint from {other_name}")
+    if not torch.compiler.is_compiling():
+        target_span = strided_byte_span(target)
+        for other_name, other in others:
+            if other is not None and (
+                tensors_may_overlap(target, other)
+                or spans_overlap(target_span, strided_byte_span(other))
+            ):
+                raise ValueError(f"{target_name} must be disjoint from {other_name}")
+
+
 def _validate_norm_out(
     norm_out: torch.Tensor,
     *,
@@ -291,23 +308,18 @@ def _validate_norm_out(
         )
     ):
         raise ValueError("norm_out must not use broadcast or negative strides")
-    disjoint_others = (
-        ("residual", residual),
-        ("input_norm.weight", input_norm_weight),
-        ("norm.weight", norm_weight),
-        ("norm.gate", norm_gate),
+    _check_disjoint(
+        "norm_out",
+        norm_out,
+        (
+            ("residual", residual),
+            ("input_norm.weight", input_norm_weight),
+            ("norm.weight", norm_weight),
+            ("norm.gate", norm_gate),
+        ),
     )
-    for other_name, other in disjoint_others:
-        if other is not None and norm_out is other:
-            raise ValueError(f"norm_out must be disjoint from {other_name}")
     if not torch.compiler.is_compiling():
         out_span = strided_byte_span(norm_out)
-        for other_name, other in disjoint_others:
-            if other is not None and (
-                tensors_may_overlap(norm_out, other)
-                or spans_overlap(out_span, strided_byte_span(other))
-            ):
-                raise ValueError(f"norm_out must be disjoint from {other_name}")
         in_span = strided_byte_span(x)
         if spans_overlap(in_span, out_span) and in_span != out_span:
             raise ValueError(
@@ -354,36 +366,8 @@ def _validate_input_gate(
     else:
         broadcast_width = int(in_cols // gate_cols)
     if residual is not None:
-        if residual is input_gate:
-            raise ValueError("residual must be disjoint from input_gate")
-        if not torch.compiler.is_compiling() and (
-            tensors_may_overlap(residual, input_gate)
-            or spans_overlap(strided_byte_span(residual), strided_byte_span(input_gate))
-        ):
-            raise ValueError("residual must be disjoint from input_gate")
+        _check_disjoint("residual", residual, (("input_gate", input_gate),))
     return broadcast_width
-
-
-def _validate_unnormed_residual(
-    input: torch.Tensor,  # noqa: A002
-    residual: torch.Tensor,
-    input_norm: Norm | None,
-) -> None:
-    if input.dtype not in (torch.float16, torch.bfloat16, torch.float32):
-        raise ValueError(
-            f"residual add requires float16, bfloat16, or float32 input, got {input.dtype}"
-        )
-    validate_rms_norm_residual(residual, x=input)
-    if input_norm is not None:
-        validate_rms_norm_weight(
-            input_norm._weight,
-            norm_target=input,
-            device=input.device,
-            dtype=input.dtype,
-            resolved_offset=input_norm._weight_offset_value,
-            name="input_norm.weight",
-            allow_grouped=False,
-        )
 
 
 def parse_norm_spec(  # noqa: PLR0913 - bundles validated prepare_input norm kwargs
@@ -422,23 +406,21 @@ def parse_norm_spec(  # noqa: PLR0913 - bundles validated prepare_input norm kwa
     else:
         val_x, val_gate, val_res = input, norm_gate, residual
     gate_broadcast_width = 1
-    if norm is not None:
+    if norm is not None or residual is not None:
         validate_rms_norm(
             val_x,
-            norm._weight,
+            None if norm is None else norm._weight,
             val_gate,
-            norm._gate_type,
-            norm._eps_value,
-            norm._weight_offset_value,
+            "silu" if norm is None else norm._gate_type,
+            None if norm is None else norm._eps_value,
+            None if norm is None else norm._weight_offset_value,
             val_res,
-            norm_before_gate=norm._norm_before_gate,
+            norm_before_gate=True if norm is None else norm._norm_before_gate,
             input_norm=input_norm,
+            has_rms_norm=norm is not None,
         )
-    else:
-        if residual is not None:
-            _validate_unnormed_residual(input, residual, input_norm)
-        if input_gate is not None:
-            gate_broadcast_width = _validate_input_gate(input, input_gate, residual=residual)
+    if norm is None and input_gate is not None:
+        gate_broadcast_width = _validate_input_gate(input, input_gate, residual=residual)
     if norm_out is not None:
         _validate_norm_out(
             norm_out,
