@@ -172,21 +172,6 @@ def validate_seed_int64(value: int, *, name: str = "seed") -> int:
     return value - (1 << 64) if value > INT64_MAX else int(value)
 
 
-def static_positive_finite_float(value: object) -> float | None:
-    """Return a finite positive static Python float, or None for non-static/invalid values."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    try:
-        converted = float(value)
-    except OverflowError:
-        return None
-    return (
-        converted
-        if math.isfinite(converted) and converted > 0.0  # noqa: TID251 - canonical SymFloat-safe owner
-        else None
-    )
-
-
 def encode_compile_float(value: float | None) -> str | float | None:
     """Encode concrete floats as lossless hex strings so Dynamo constant-folds captured configs.
 
@@ -497,7 +482,6 @@ __all__ = [
     "require_int_in_range",
     "require_strided",
     "spans_overlap",
-    "static_positive_finite_float",
     "storage_byte_span",
     "strided_byte_span",
     "tensor_storage_key",

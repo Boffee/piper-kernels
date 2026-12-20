@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING
 
 from piper_kernels._rms_norm import Norm
-from piper_kernels._triton.targets import AcceleratorTarget
 
 if TYPE_CHECKING:
     import torch
@@ -62,24 +61,9 @@ class QKVPrepareOperands:
     return_k: bool
 
 
-class QKVPrepareBackend(Protocol):
-    """Vendor planner protocol resolving shape/occupancy metadata to ``QKVPreparePlan``."""
-
-    def select_plan(
-        self,
-        target: AcceleratorTarget,
-        *,
-        total_tokens: int,
-        total_heads: int,
-        head_dim: int,
-        num_sms: int = 0,
-    ) -> QKVPreparePlan: ...
-
-
 __all__ = [
     "MAX_HEAD_DIM",
     "SHARED_STAGES",
-    "QKVPrepareBackend",
     "QKVPrepareOperands",
     "QKVPreparePlan",
     "next_power_of_2",

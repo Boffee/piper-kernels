@@ -90,13 +90,13 @@ REGISTERED_CUSTOM_OPS: frozenset[str] = frozenset(
 )
 
 # Positive list of public constructor tensor-to-metadata normalizers allowed to read host scalars.
-_CONSTRUCTOR_TENSOR_INIT_HELPERS: frozenset[tuple[str, str]] = frozenset(
+CONSTRUCTOR_TENSOR_INIT_HELPERS: frozenset[tuple[str, str]] = frozenset(
     {
         ("src/piper_kernels/attention/_piper/_budget.py", "_normalize_head_keep_ratios"),
         ("src/piper_kernels/cache/_cache.py", "_validate_initial_ids"),
     }
 )
-_TRITON_ALWAYS_COMPILE_ALLOWLIST: frozenset[str] = frozenset({"tests/_nvidia_resources.py"})
+TRITON_ALWAYS_COMPILE_ALLOWLIST: frozenset[str] = frozenset({"tests/_nvidia_resources.py"})
 _HOST_READBACK_ATTRS: frozenset[str] = frozenset({"item", "cpu", "tolist", "numpy"})
 _PASS_BASE_NAMES: frozenset[str] = frozenset(
     {"CustomGraphPass", "CustomInferenceAwareGraphPass", "CustomPassBase"}
@@ -136,7 +136,7 @@ _BLESSED_TEST_ROLE_SEAMS: frozenset[str] = frozenset(
 
 # Remaining whitebox private-plumbing imports in tests/ (exempting canonical role seams,
 # Layer 0 / layout facades, vendor tuning/backend, and compile seams in test_*compile*.py).
-_TEST_PRIVATE_IMPORT_MAX: dict[str, int] = {
+TEST_PRIVATE_IMPORT_MAX: dict[str, int] = {
     "tests/attention/convrot_int8_piper/test_backend.py": 3,
     "tests/attention/convrot_int8_piper/test_compile.py": 1,
     "tests/attention/convrot_int8_piper/test_gluon.py": 1,
@@ -160,7 +160,7 @@ _TEST_PRIVATE_IMPORT_MAX: dict[str, int] = {
 }
 
 # Legacy private-global monkeypatch ceilings in tests/ (lower/delete as tests decouple).
-_TEST_PRIVATE_MONKEYPATCH_MAX: dict[str, int] = {
+TEST_PRIVATE_MONKEYPATCH_MAX: dict[str, int] = {
     "tests/attention/convrot_int8_piper/test_backend.py": 9,
     "tests/attention/convrot_int8_piper/test_gluon.py": 2,
     "tests/ffn/test_ffn.py": 1,
@@ -408,7 +408,7 @@ def _count_private_monkeypatches_in_source(source: str, filename: str = "<string
     return count
 
 
-def _find_import_cycles(adjacency: dict[str, set[str]]) -> list[list[str]]:
+def find_import_cycles(adjacency: dict[str, set[str]]) -> list[list[str]]:
     """Return sorted strongly connected components representing import cycles."""
     next_index = 0
     indices: dict[str, int] = {}
@@ -667,7 +667,7 @@ def test_feature_fire_doors_and_vendor_isolation() -> None:
 
 def test_no_internal_import_cycles() -> None:
     """Block all internal module import cycles across src/piper_kernels/."""
-    cycles = sorted(tuple(sorted(c)) for c in _find_import_cycles(build_src_module_graph()))
+    cycles = sorted(tuple(sorted(c)) for c in find_import_cycles(build_src_module_graph()))
     assert not cycles, f"Internal import cycles are disallowed in src/piper_kernels/: {cycles}"
 
 
@@ -722,15 +722,15 @@ def test_no_host_readbacks_in_inference_modules() -> None:
         rel_posix = path.relative_to(REPO_ROOT).as_posix()
         for lineno, attr, scope in _host_readback_calls_with_scope(read_text(path), str(path)):
             key = (rel_posix, scope)
-            if key in _CONSTRUCTOR_TENSOR_INIT_HELPERS:
+            if key in CONSTRUCTOR_TENSOR_INIT_HELPERS:
                 seen_helpers.add(key)
             else:
                 offenders.append(f"{rel_posix}:{lineno} in {scope} (.{attr})")
     assert not offenders, f"Host readbacks disallowed on inference paths: {offenders}"
     assert_exact_allowlist(
         seen_helpers,
-        _CONSTRUCTOR_TENSOR_INIT_HELPERS,
-        label="_CONSTRUCTOR_TENSOR_INIT_HELPERS",
+        CONSTRUCTOR_TENSOR_INIT_HELPERS,
+        label="CONSTRUCTOR_TENSOR_INIT_HELPERS",
         guidance="only constructor tensor-to-metadata normalizers may read host scalars",
     )
 
@@ -880,8 +880,8 @@ def test_no_always_compile_in_tests() -> None:
             actual.add(path.relative_to(REPO_ROOT).as_posix())
     assert_exact_allowlist(
         actual,
-        _TRITON_ALWAYS_COMPILE_ALLOWLIST,
-        label="_TRITON_ALWAYS_COMPILE_ALLOWLIST",
+        TRITON_ALWAYS_COMPILE_ALLOWLIST,
+        label="TRITON_ALWAYS_COMPILE_ALLOWLIST",
         guidance="do not disable Triton's persistent compiler cache in tests",
     )
 
@@ -908,8 +908,8 @@ def test_test_private_import_ratchet() -> None:
     }
     assert_per_file_ratchet(
         actual,
-        _TEST_PRIVATE_IMPORT_MAX,
-        label="_TEST_PRIVATE_IMPORT_MAX",
+        TEST_PRIVATE_IMPORT_MAX,
+        label="TEST_PRIVATE_IMPORT_MAX",
         guidance=(
             "import public APIs, canonical role seams (contracts/validation/reference/"
             "dispatch/ops), Layer 0/layout facades, or vendor tuning/backend"
@@ -931,8 +931,8 @@ def test_private_monkeypatch_ratchet() -> None:
             actual[path.relative_to(REPO_ROOT).as_posix()] = count
     assert_per_file_ratchet(
         actual,
-        _TEST_PRIVATE_MONKEYPATCH_MAX,
-        label="_TEST_PRIVATE_MONKEYPATCH_MAX",
+        TEST_PRIVATE_MONKEYPATCH_MAX,
+        label="TEST_PRIVATE_MONKEYPATCH_MAX",
         guidance="test observable contracts or use dependency injection",
     )
 
@@ -996,7 +996,7 @@ def test_containment_detectors_catch_violations() -> None:
         == 0
     )
 
-    assert _find_import_cycles({"a": {"b"}, "b": {"a"}, "c": {"c"}}) == [["a", "b"], ["c"]]
+    assert find_import_cycles({"a": {"b"}, "b": {"a"}, "c": {"c"}}) == [["a", "b"], ["c"]]
     assert _host_readback_calls_with_scope("def fn(x):\n    return x.item()\n") == [
         (2, "item", "fn")
     ]

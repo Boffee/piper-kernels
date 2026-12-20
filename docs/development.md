@@ -1,7 +1,8 @@
 # Developing Piper Kernels
 
-[README](../README.md) · [AGENTS.md](../AGENTS.md) · [Environments](environments.md) ·
-[Benchmarks](../benchmarks/README.md) · [Versioning](../VERSIONING.md)
+[README](../README.md) · [Architecture](../ARCHITECTURE.md) · [AGENTS.md](../AGENTS.md) ·
+[Environments](environments.md) · [Benchmarks](../benchmarks/README.md) ·
+[Versioning](../VERSIONING.md)
 
 Start here for the 2-minute mental model of the repo, then open only the focused guide
 for the task you're working on.
@@ -53,6 +54,7 @@ review logs out of docs.
 | Document | Owns |
 |---|---|
 | [README.md](../README.md) | Package overview, supported accelerators, quick start, doc map |
+| [ARCHITECTURE.md](../ARCHITECTURE.md) | Auto-generated layer DAG, closed-world features, `custom_op` manifest, and active ratchets |
 | [AGENTS.md](../AGENTS.md) | Containment tiers, stop-and-ask tripwires, review & validation policy |
 | `docs/development.md` | Repo mental model, doc ownership, review lenses, commands, commit/PR format |
 | [Writing operators](dev/writing-ops.md) | Feature folder layout, parameterization, validation contract, operator PR checklist |
@@ -103,6 +105,10 @@ uv run ruff format --check .
 uv run pyright
 uv run --no-project --python 3.14 scripts/audit_dependencies.py  # when uv.lock changes
 uv build
+# Inspect live coupling hotspots, import chains, and test-only src/ symbols:
+# uv run python -m tests.architecture --report
+# Regenerate ARCHITECTURE.md after architecture, custom_op, or ratchet changes:
+# uv run python -m tests.architecture --write-doc
 # Regenerate tests/public_api_snapshot.txt after intentional public API or custom_op changes:
 # UPDATE_API_SNAPSHOT=1 uv run pytest tests/architecture
 ```

@@ -101,17 +101,6 @@ class SparseValueOperands:
 
 
 @dataclass(frozen=True, slots=True)
-class SparseGateOperands:
-    """Prepared INT8 ConvRot coarse-gate projection tensors."""
-
-    input_data: torch.Tensor
-    input_scale: torch.Tensor
-    weight_qdata: torch.Tensor
-    weight_scale: torch.Tensor
-    bias: torch.Tensor | None = None
-
-
-@dataclass(frozen=True, slots=True)
 class SparseOutputOperands:
     """Shared operands for bounded sparse projected-query attention-output ops."""
 
@@ -269,7 +258,6 @@ __all__ = [
     "KeyOutput",
     "ProjectionOperation",
     "QueryOutput",
-    "SparseGateOperands",
     "SparseKeyOperands",
     "SparseOutputOperands",
     "SparseProjectionBackend",

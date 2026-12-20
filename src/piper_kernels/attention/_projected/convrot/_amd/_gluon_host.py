@@ -1,4 +1,4 @@
-"""Host-side operand alignment, compiler option, and grid helpers for RDNA4 Gluon projections."""
+"""Host-side operand alignment and grid helpers for RDNA4 Gluon projections."""
 
 from __future__ import annotations
 
@@ -6,20 +6,10 @@ from collections.abc import Iterator
 
 import torch
 
-from piper_kernels._triton.amd_compiler_workarounds import LDS_ONLY_FENCE_ATTRS
-
 from .._launch import resolve_row_block_launches
 from ._isa import GLUON_BLOCK_M
 
 _BUFFER_OFFSET_LIMIT = 1 << 31
-
-
-def build_kernel_options(*, waves_per_eu: str | None = None) -> dict[str, object]:
-    """Build LLVM function attributes keeping LDS-only fences and optional occupancy hints."""
-    attrs: tuple[tuple[str, str], ...] = LDS_ONLY_FENCE_ATTRS
-    if waves_per_eu is not None:
-        attrs = (("amdgpu-waves-per-eu", waves_per_eu), *attrs)
-    return {"llvm_fn_attrs": attrs} if attrs else {}
 
 
 def operands_aligned(
@@ -76,7 +66,6 @@ def iter_row_block_launches(
 
 
 __all__ = [
-    "build_kernel_options",
     "iter_row_block_launches",
     "operands_aligned",
 ]

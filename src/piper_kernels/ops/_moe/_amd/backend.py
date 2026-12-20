@@ -55,7 +55,6 @@ from .launch import (
     launch_trellis_proj,
     launch_trellis_up_swiglu,
     resolve_trellis_batched_grid_n,
-    resolve_trellis_down_fused_coop_grid_n,
     resolve_trellis_up_swiglu_grid_n,
 )
 from .tuning import (
@@ -333,12 +332,6 @@ class AmdMoEBackend:
         return resolve_trellis_batched_grid_n(
             out_features, block_n, grid_tiles, num_warps, pad_ctas=self._pad_ctas(target)
         )
-
-    def resolve_trellis_down_fused_coop_grid_n(
-        self, target: AcceleratorTarget, out_features: int
-    ) -> int:
-        """Resolve cooperative 4-warp x 4-row ``down_fused`` ``grid_x``."""
-        return resolve_trellis_down_fused_coop_grid_n(out_features, pad_ctas=self._pad_ctas(target))
 
     def resolve_trellis_gluon_launch(
         self,
