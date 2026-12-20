@@ -1088,3 +1088,172 @@ def test_directory_ewma_renorm_sampled_large_tier_and_int64_bounds() -> None:
         )
         _assert_fetch_plan_parity(fp_ba, fp_br)
         _assert_dir_parity(big_a, big_r)
+
+
+def test_slot_directory_copy_scores_from_validation_meta_and_fake() -> None:
+    """Validate copy_scores_from_ errors, meta transfer, self no-op, and FakeTensor tracing."""
+    meta = torch.device("meta")
+    ewma_a = SlotDirectory.empty(num_items=32, num_resident=8, num_scratch=4, device=meta)
+    ewma_b = SlotDirectory.empty(
+        num_items=32,
+        num_resident=10,
+        num_scratch=4,
+        tier_resident_counts=(3, 7),
+        item_tier=[0] * 16 + [1] * 16,
+        device=meta,
+    )
+    ewma_small = SlotDirectory.empty(num_items=16, num_resident=4, num_scratch=2, device=meta)
+    s3_a = SlotDirectory.empty(
+        num_items=32, num_resident=8, num_scratch=4, policy="s3_fifo", device=meta
+    )
+
+    ewma_b.copy_scores_from_(ewma_a)
+    ewma_b.copy_scores_from_(ewma_b)
+
+    with pytest.raises(TypeError, match="requires a SlotDirectory"):
+        ewma_b.copy_scores_from_("not-a-dir")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="only supported for policy='ewma'"):
+        s3_a.copy_scores_from_(ewma_a)
+    with pytest.raises(ValueError, match="only supported for policy='ewma'"):
+        s3_a.copy_scores_from_(s3_a)
+    with pytest.raises(ValueError, match="source policy='ewma'"):
+        ewma_b.copy_scores_from_(s3_a)
+    with pytest.raises(ValueError, match="num_items mismatch"):
+        ewma_b.copy_scores_from_(ewma_small)
+
+    with FakeTensorMode():
+        f_old = SlotDirectory.empty(num_items=32, num_resident=6, num_scratch=4, device="cuda")
+        f_new = SlotDirectory.empty(num_items=32, num_resident=9, num_scratch=4, device="cuda")
+        f_new.copy_scores_from_(f_old)
+
+
+@pytest.mark.gpu
+@_GPU
+def test_gpu_slot_directory_copy_scores_from_rebalance_continuity_and_compile() -> None:
+    """Verify EWMA score + scale continuity across tier rebalance, aliasing checks, and compile."""
+    dev = torch.device("cuda:0")
+    item_tier = [0] * 16 + [1] * 16
+    old_dir = SlotDirectory.empty(
+        num_items=32,
+        num_resident=6,
+        num_scratch=4,
+        device=dev,
+        initial_resident_items=[0, 1, 2, 3, 16, 17],
+        tier_resident_counts=(4, 2),
+        item_tier=item_tier,
+    )
+
+    # Warm 350 steps (inv_sc >> 1000) so tier 1 experts [16..20] are hot and [24..31] stay cold.
+    hot_req = torch.tensor([0, 1, 16, 17, 18, 19, 20], dtype=torch.int32, device=dev)
+    for _ in range(350):
+        cache_plan_fetch_(hot_req, old_dir, max_promote=2, decay=0.98, hysteresis=1.05)
+
+    # Rebuild with shifted tier_resident_counts (4,2) -> (2,5) and new total num_resident=7.
+    new_res = [0, 1, 16, 17, 18, 19, 20]
+    new_dir = SlotDirectory.empty(
+        num_items=32,
+        num_resident=7,
+        num_scratch=4,
+        device=dev,
+        initial_resident_items=new_res,
+        tier_resident_counts=(2, 5),
+        item_tier=item_tier,
+    )
+    snap_i2s = new_dir.item_to_slot.clone()
+    snap_s2i = new_dir.slot_to_item.clone()
+    snap_state = new_dir.directory_tensors()[4].clone()
+
+    new_dir.copy_scores_from_(old_dir)
+    assert torch.equal(new_dir.ewma, old_dir.ewma)
+    assert torch.equal(new_dir.item_to_slot, snap_i2s)
+    assert torch.equal(new_dir.slot_to_item, snap_s2i)
+    assert int(new_dir.directory_tensors()[4][0].item()) == 0  # step untouched
+    assert int(new_dir.directory_tensors()[4][1].item()) == int(
+        old_dir.directory_tensors()[4][1].item()
+    )
+    assert torch.equal(new_dir.directory_tensors()[4][2:], snap_state[2:])
+
+    # 1-hit cold miss must NOT evict freshly rebalanced hot tier-1 experts (spills to scratch).
+    cold_miss = torch.tensor([25], dtype=torch.int32, device=dev)
+    fp_cold = cache_plan_fetch_(
+        cold_miss, new_dir, max_promote=2, decay=0.98, hysteresis=1.05, record_evictions=True
+    )
+    assert fp_cold.evict_items is not None
+    assert fp_cold.dst_slots is not None
+    assert int(fp_cold.num_ops.item()) == 1
+    assert int(fp_cold.dst_slots[0].item()) >= new_dir.num_resident  # scratch slot, not resident!
+    assert int(fp_cold.evict_items[0].item()) == -1
+    assert torch.equal(new_dir.slot_to_item, snap_s2i)
+
+    # New hot offloaded item accumulates hits at the SAME scale and promotes after overtaking.
+    warm_item = torch.tensor([26], dtype=torch.int32, device=dev)
+    for _ in range(50):
+        cache_plan_fetch_(warm_item, new_dir, max_promote=1, decay=0.98, hysteresis=1.05)
+    new_dir.clear_scratch_()
+    fp_prom = cache_plan_fetch_(
+        warm_item, new_dir, max_promote=1, decay=0.98, hysteresis=1.05, record_evictions=True
+    )
+    assert fp_prom.dst_slots is not None
+    assert fp_prom.evict_items is not None
+    assert int(fp_prom.num_ops.item()) == 1
+    assert 2 <= int(fp_prom.dst_slots[0].item()) < new_dir.num_resident  # promoted into tier 1!
+    assert int(fp_prom.evict_items[0].item()) >= 16
+
+
+@pytest.mark.gpu
+@_GPU
+def test_gpu_slot_directory_copy_scores_from_aliasing_and_compile() -> None:
+    """Verify device/overlap guards (no partial mutation) and fullgraph torch.compile."""
+    dev = torch.device("cuda:0")
+    old_dir = SlotDirectory.empty(num_items=16, num_resident=4, num_scratch=2, device=dev)
+    new_dir = SlotDirectory.empty(num_items=16, num_resident=6, num_scratch=2, device=dev)
+    meta_dir = SlotDirectory.empty(num_items=16, num_resident=4, num_scratch=2, device="meta")
+    with pytest.raises(ValueError, match="device mismatch"):
+        new_dir.copy_scores_from_(meta_dir)
+
+    specs_d = slot_directory_storage_specs(num_items=8, num_resident=2, num_scratch=1)
+    st_len = specs_d.tensors["ewma_state"][0][0]
+    shared_i64 = torch.zeros((64,), dtype=torch.int64, device=dev)
+    shared_f32 = torch.zeros((32,), dtype=torch.float32, device=dev)
+    t_a = {
+        k: (shared_i64[:st_len] if k == "ewma_state" else torch.zeros(sh, dtype=dt, device=dev))
+        for k, (sh, dt) in specs_d.tensors.items()
+    }
+    t_b = {
+        k: (
+            shared_i64[1 : 1 + st_len]
+            if k == "ewma_state"
+            else torch.zeros(sh, dtype=dt, device=dev)
+        )
+        for k, (sh, dt) in specs_d.tensors.items()
+    }
+    dir_a = SlotDirectory.from_tensors(tensors=t_a, num_items=8, num_resident=2, num_scratch=1)
+    dir_b = SlotDirectory.from_tensors(tensors=t_b, num_items=8, num_resident=2, num_scratch=1)
+    dir_a.ewma.fill_(3.0)
+    dir_b.ewma.fill_(9.0)
+    with pytest.raises(ValueError, match="partial overlap in ewma_state"):
+        dir_a.copy_scores_from_(dir_b)
+    assert torch.all(dir_a.ewma == 3.0)  # no partial mutation before raising
+
+    t_c = {
+        k: (shared_f32[:8] if k == "ewma" else torch.zeros(sh, dtype=dt, device=dev))
+        for k, (sh, dt) in specs_d.tensors.items()
+    }
+    t_d = {
+        k: (shared_f32[1:9] if k == "ewma" else torch.zeros(sh, dtype=dt, device=dev))
+        for k, (sh, dt) in specs_d.tensors.items()
+    }
+    dir_c = SlotDirectory.from_tensors(tensors=t_c, num_items=8, num_resident=2, num_scratch=1)
+    dir_d = SlotDirectory.from_tensors(tensors=t_d, num_items=8, num_resident=2, num_scratch=1)
+    with pytest.raises(ValueError, match="partial overlap in ewma"):
+        dir_c.copy_scores_from_(dir_d)
+
+    def _compiled_transfer(req: torch.Tensor) -> torch.Tensor:
+        new_dir.copy_scores_from_(old_dir)
+        plan = cache_plan_fetch_(req, new_dir, max_promote=1, decay=0.98, hysteresis=1.05)
+        assert plan.slot_ids is not None
+        return plan.slot_ids
+
+    compiled_fn = torch.compile(_compiled_transfer, fullgraph=True, dynamic=True)
+    out = compiled_fn(torch.tensor([0, 4, 8], dtype=torch.int32, device=dev))
+    assert out.shape == (3,)
