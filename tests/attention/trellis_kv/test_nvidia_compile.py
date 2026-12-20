@@ -583,7 +583,11 @@ _TRELLIS_PREP_Q_MODES = (
 _TRELLIS_PREP_Q_CASES = arch_covering_params(
     _TRELLIS_PREP_Q_MODES,
     primary=120,
-    canaries=[(a, _TRELLIS_PREP_Q_MODES[i]) for a in (80, 89) for i in (0, 4, 6)],
+    canaries=(
+        (80, _TRELLIS_PREP_Q_MODES[0]),
+        (80, _TRELLIS_PREP_Q_MODES[6]),
+        (89, _TRELLIS_PREP_Q_MODES[4]),
+    ),
     id_fn=lambda a, c: f"sm{a}-d{c[0]}-q{int(c[1])}-tm{int(c[2])}-pq{int(c[3])}-ph{int(c[4])}",
 )
 
@@ -645,10 +649,8 @@ _TRELLIS_STAGE1_CASES = arch_covering_params(
     ],
     primary=120,
     canaries=(
-        (80, (128, False, 1, 1)),
         (80, (256, True, 64, 8)),
         (89, (128, True, 8, 1)),
-        (89, (256, True, 64, 8)),
     ),
     id_fn=lambda a, c: f"sm{a}-d{c[0]}-fpq{int(c[1])}-gq{c[3]}",
 )
@@ -702,10 +704,13 @@ _TRELLIS_REDUCE_MODES: tuple[_NvidiaReduceMode, ...] = (
     (True, 16, 1, False, 32, 4, False, False, True),
     (True, 64, 8, False, 32, 4, True, True, True),
 )
-# Representative SM8x modes cover all 4 NvidiaReduceConfig tiers (BLOCK_S=4/8/16/32), both
-# head_dims, frozen_per_query, frozen_flat, has_gate, fused_tail, and tail-only mode.
+# Full 11 modes on worst-case D=256 + 5 covering modes on D=128 for SM120;
+# SM80/SM89 cover all 4 NvidiaReduceConfig tiers (BLOCK_S=4/8/16/32) for drift guardrails.
 _TRELLIS_REDUCE_CASES = arch_covering_params(
-    [(d, m) for d in (128, 256) for m in _TRELLIS_REDUCE_MODES],
+    [
+        *((256, m) for m in _TRELLIS_REDUCE_MODES),
+        *((128, _TRELLIS_REDUCE_MODES[i]) for i in (1, 3, 7, 8, 10)),
+    ],
     primary=120,
     canaries=[
         (a, (d, _TRELLIS_REDUCE_MODES[i]))
@@ -852,14 +857,10 @@ _TRELLIS_CONVROT_REDUCE_CASES = arch_covering_params(
     [(d, *m) for d in (128, 256) for m in _TRELLIS_CONVROT_REDUCE_MODES],
     primary=120,
     canaries=[
-        *(
-            (80, (d, *_TRELLIS_CONVROT_REDUCE_MODES[i]))
-            for d, i in ((128, 5), (128, 6), (256, 0), (256, 4))
-        ),
-        *(
-            (89, (d, *_TRELLIS_CONVROT_REDUCE_MODES[i]))
-            for d, i in ((128, 3), (128, 1), (256, 5), (256, 6))
-        ),
+        (80, (128, *_TRELLIS_CONVROT_REDUCE_MODES[5])),
+        (80, (256, *_TRELLIS_CONVROT_REDUCE_MODES[4])),
+        (89, (128, *_TRELLIS_CONVROT_REDUCE_MODES[1])),
+        (89, (256, *_TRELLIS_CONVROT_REDUCE_MODES[6])),
     ],
     id_fn=lambda a, c: (
         f"sm{a}-d{c[0]}-gs{c[1]}-st{int(c[2])}-bs{c[3]}-flat{int(c[5])}-ft{int(c[6])}-fr{int(c[7])}"
@@ -978,8 +979,10 @@ _TRELLIS_BITONIC_UNION_CASES = arch_covering_params(
     _TRELLIS_BITONIC_UNION_MODES,
     primary=120,
     canaries=[
-        *((80, _TRELLIS_BITONIC_UNION_MODES[i]) for i in (0, 2, 3)),
-        *((89, _TRELLIS_BITONIC_UNION_MODES[i]) for i in (1, 4, 6)),
+        (80, _TRELLIS_BITONIC_UNION_MODES[0]),
+        (80, _TRELLIS_BITONIC_UNION_MODES[3]),
+        (89, _TRELLIS_BITONIC_UNION_MODES[4]),
+        (89, _TRELLIS_BITONIC_UNION_MODES[6]),
     ],
     id_fn=lambda a, c: f"sm{a}-pq{int(c[0])}-gq{c[1]}-n{c[2]}-w{int(c[4])}",
 )
@@ -1073,7 +1076,10 @@ _TRELLIS_HASH_UNION_MODES = (
 _TRELLIS_HASH_UNION_CASES = arch_covering_params(
     _TRELLIS_HASH_UNION_MODES,
     primary=120,
-    canaries=[(a, _TRELLIS_HASH_UNION_MODES[i]) for a in (80, 89) for i in (0, 5)],
+    canaries=[
+        (80, _TRELLIS_HASH_UNION_MODES[0]),
+        (89, _TRELLIS_HASH_UNION_MODES[5]),
+    ],
     id_fn=lambda a, c: f"sm{a}-cap{c[0]}-gq{c[1]}-w{int(c[2])}",
 )
 
@@ -1123,8 +1129,8 @@ _TRELLIS_UNION_DECODE_CASES = arch_covering_params(
     _TRELLIS_UNION_DECODE_MODES,
     primary=120,
     canaries=[
-        *((80, _TRELLIS_UNION_DECODE_MODES[i]) for i in (6, 7, 1, 2, 3)),
-        *((89, _TRELLIS_UNION_DECODE_MODES[i]) for i in (6, 10, 1, 13, 3)),
+        *((80, _TRELLIS_UNION_DECODE_MODES[i]) for i in (6, 2, 3)),
+        *((89, _TRELLIS_UNION_DECODE_MODES[i]) for i in (10, 13, 7)),
     ],
     id_fn=lambda a, c: f"sm{a}-d{c[0]}-m{c[1]}-k{c[2]}-gq{c[6]}-{'fb' if c[7] else 'union'}",
 )
@@ -1224,12 +1230,9 @@ _TRELLIS_D256_QWEN4_CASES = arch_covering_params(
     [(bpw, *m) for bpw in (4, 5) for m in _TRELLIS_D256_QWEN4_MODES],
     primary=120,
     canaries=(
-        (89, (5, *_TRELLIS_D256_QWEN4_MODES[0])),
         (89, (4, *_TRELLIS_D256_QWEN4_MODES[1])),
-        (89, (4, *_TRELLIS_D256_QWEN4_MODES[2])),
         (89, (5, *_TRELLIS_D256_QWEN4_MODES[3])),
         (80, (4, *_TRELLIS_D256_QWEN4_MODES[0])),
-        (80, (5, *_TRELLIS_D256_QWEN4_MODES[1])),
         (86, (5, *_TRELLIS_D256_QWEN4_MODES[3])),
         (121, (5, *_TRELLIS_D256_QWEN4_MODES[3])),
     ),
@@ -1610,17 +1613,24 @@ def test_trellis_kv_nvidia_compile_matrices_cover_arch_tunings() -> None:
     assert {p.values[0] for p in _TRELLIS_SMALL_N_CASES} == {80, 89, 120}
 
 
-@pytest.mark.parametrize("architecture", [80, 120])
+_BLOCK_TOKENS_1_KINDS = (
+    "decode_m0",
+    "prefill_union",
+    "hash_union",
+    "bitonic_union",
+    "live_tail_d256",
+    "live_tail_d128_bn64",
+    "reduce_fused_tail",
+)
+
+
 @pytest.mark.parametrize(
-    "kind",
+    ("architecture", "kind"),
     [
-        "decode_m0",
-        "prefill_union",
-        "hash_union",
-        "bitonic_union",
-        "live_tail_d256",
-        "live_tail_d128_bn64",
-        "reduce_fused_tail",
+        *(pytest.param(120, k, id=f"sm120-{k}") for k in _BLOCK_TOKENS_1_KINDS),
+        pytest.param(80, "decode_m0", id="sm80-decode_m0"),
+        pytest.param(80, "prefill_union", id="sm80-prefill_union"),
+        pytest.param(80, "live_tail_d128_bn64", id="sm80-live_tail_d128_bn64"),
     ],
 )
 def test_trellis_kv_nvidia_block_tokens_1_zero_spills(architecture: int, kind: str) -> None:

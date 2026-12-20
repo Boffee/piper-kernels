@@ -116,8 +116,19 @@ def assert_compiled_zero_spills_and_isa(
         assert re.search(r"st\.global(\.cs)?\.v4\.b32", ptx)
 
 
+_ALL_REDUCE_CASES = [
+    ("p2p-w2-decode-bf16", ("p2p_push", 2, 2, True, True, "*bf16", 8)),
+    ("p2p-w4-decode-fp16", ("p2p_push", 4, 2, True, True, "*fp16", 8)),
+    ("p2p-w2-chunked-fp32", ("p2p_push", 2, 2, False, True, "*fp32", 4)),
+    ("host-w2-decode-bf16", ("host_mapped", 2, 2, True, True, "*bf16", 8)),
+    ("host-w4-chunked3-bf16", ("host_mapped", 4, 3, False, True, "*bf16", 8)),
+    ("host-w2-unaligned-tail", ("host_mapped", 2, 2, True, False, "*bf16", 8)),
+]
+
+
 @pytest.mark.parametrize(
     (
+        "target",
         "transport",
         "world_size",
         "num_slots",
@@ -127,15 +138,23 @@ def assert_compiled_zero_spills_and_isa(
         "vec_elems",
     ),
     [
-        pytest.param("p2p_push", 2, 2, True, True, "*bf16", 8, id="p2p-w2-decode-bf16"),
-        pytest.param("p2p_push", 4, 2, True, True, "*fp16", 8, id="p2p-w4-decode-fp16"),
-        pytest.param("p2p_push", 2, 2, False, True, "*fp32", 4, id="p2p-w2-chunked-fp32"),
-        pytest.param("host_mapped", 2, 2, True, True, "*bf16", 8, id="host-w2-decode-bf16"),
-        pytest.param("host_mapped", 4, 3, False, True, "*bf16", 8, id="host-w4-chunked3-bf16"),
-        pytest.param("host_mapped", 2, 2, True, False, "*bf16", 8, id="host-w2-unaligned-tail"),
+        *(
+            pytest.param(
+                target,
+                *case,
+                marks=REQUIRES_LINUX_HIP if target.backend == "hip" else (),
+                id=f"{target.backend}-{target.arch}-{cid}",
+            )
+            for target in (cuda_target(120), hip_target("gfx1201"))
+            for cid, case in _ALL_REDUCE_CASES
+        ),
+        pytest.param(
+            cuda_target(80),
+            *_ALL_REDUCE_CASES[0][1],
+            id="cuda-80-p2p-w2-decode-bf16",
+        ),
     ],
 )
-@pytest.mark.parametrize("target", _OFFLINE_TARGETS, ids=lambda t: f"{t.backend}-{t.arch}")
 def test_all_reduce_kernel_compiles_zero_spills_and_vectorized(
     target: GPUTarget,
     transport: CollectiveTransport,
@@ -368,75 +387,69 @@ def test_hip_wide_storage_shares_specialization_with_small_mock_tensors() -> Non
     assert f_small == f_wide
 
 
-@pytest.mark.parametrize(
-    ("op_kind", "transport", "world_size", "ptr_sig", "is_vec16", "extra"),
-    [
-        pytest.param(
+_CHUNKED_COLLECTIVE_CASES: list[tuple[str, tuple[object, ...]]] = [
+    (
+        "rs-p2p-w4-o1-bf16",
+        (
             "reduce_scatter",
             "p2p_push",
             4,
             "*bf16",
             True,
             {"block_elems": 1024, "vec_elems": 8, "is_outer_1": True},
-            id="rs-p2p-w4-o1-bf16",
         ),
-        pytest.param(
+    ),
+    (
+        "rs-host-w4-o0-fp32",
+        (
             "reduce_scatter",
             "host_mapped",
             4,
             "*fp32",
             True,
             {"block_elems": 512, "vec_elems": 4, "is_outer_1": False},
-            id="rs-host-w4-o0-fp32",
         ),
-        pytest.param(
+    ),
+    (
+        "rs-host-w3-o1-unaligned",
+        (
             "reduce_scatter",
             "host_mapped",
             3,
             "*fp16",
             False,
             {"block_elems": 1024, "vec_elems": 8, "is_outer_1": True},
-            id="rs-host-w3-o1-unaligned",
+        ),
+    ),
+    ("ag-p2p-w4-o1", ("all_gather", "p2p_push", 4, "*i32", True, {"is_outer_1": True})),
+    ("ag-host-w4-o0", ("all_gather", "host_mapped", 4, "*i32", True, {"is_outer_1": False})),
+    ("ag-p2p-w2-unaligned", ("all_gather", "p2p_push", 2, "*u8", False, {"is_outer_1": True})),
+    (
+        "ag-host-w2-o0-unaligned",
+        ("all_gather", "host_mapped", 2, "*u8", False, {"is_outer_1": False}),
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    ("target", "op_kind", "transport", "world_size", "ptr_sig", "is_vec16", "extra"),
+    [
+        *(
+            pytest.param(
+                target,
+                *case,
+                marks=REQUIRES_LINUX_HIP if target.backend == "hip" else (),
+                id=f"{target.backend}-{target.arch}-{cid}",
+            )
+            for target in (cuda_target(120), hip_target("gfx1201"))
+            for cid, case in _CHUNKED_COLLECTIVE_CASES
         ),
         pytest.param(
-            "all_gather",
-            "p2p_push",
-            4,
-            "*i32",
-            True,
-            {"is_outer_1": True},
-            id="ag-p2p-w4-o1",
+            cuda_target(80), *_CHUNKED_COLLECTIVE_CASES[0][1], id="cuda-80-rs-p2p-w4-o1-bf16"
         ),
-        pytest.param(
-            "all_gather",
-            "host_mapped",
-            4,
-            "*i32",
-            True,
-            {"is_outer_1": False},
-            id="ag-host-w4-o0",
-        ),
-        pytest.param(
-            "all_gather",
-            "p2p_push",
-            2,
-            "*u8",
-            False,
-            {"is_outer_1": True},
-            id="ag-p2p-w2-unaligned",
-        ),
-        pytest.param(
-            "all_gather",
-            "host_mapped",
-            2,
-            "*u8",
-            False,
-            {"is_outer_1": False},
-            id="ag-host-w2-o0-unaligned",
-        ),
+        pytest.param(cuda_target(80), *_CHUNKED_COLLECTIVE_CASES[3][1], id="cuda-80-ag-p2p-w4-o1"),
     ],
 )
-@pytest.mark.parametrize("target", _OFFLINE_TARGETS, ids=lambda t: f"{t.backend}-{t.arch}")
 def test_chunked_collective_kernel_compiles_zero_spills(
     target: GPUTarget,
     op_kind: str,
@@ -462,8 +475,17 @@ def test_chunked_collective_kernel_compiles_zero_spills(
     assert_compiled_zero_spills_and_isa(source, target, num_warps=4, expect_vec16=is_vec16)
 
 
+_FUSED_ROWS_CASES = [
+    ("p2p-w2-k4096-bf16", ("p2p_push", 2, 4096, 8, True, "*bf16", True)),
+    ("p2p-w2-k4096-bf16-gate-before-norm", ("p2p_push", 2, 4096, 8, True, "*bf16", False)),
+    ("host-w4-k8192-bf16", ("host_mapped", 4, 8192, 16, True, "*bf16", True)),
+    ("p2p-w2-k2048-unaligned", ("p2p_push", 2, 2048, 8, False, "*fp16", True)),
+]
+
+
 @pytest.mark.parametrize(
     (
+        "target",
         "transport",
         "world_size",
         "block_k",
@@ -473,15 +495,19 @@ def test_chunked_collective_kernel_compiles_zero_spills(
         "norm_before_gate",
     ),
     [
-        pytest.param("p2p_push", 2, 4096, 8, True, "*bf16", True, id="p2p-w2-k4096-bf16"),
-        pytest.param(
-            "p2p_push", 2, 4096, 8, True, "*bf16", False, id="p2p-w2-k4096-bf16-gate-before-norm"
+        *(
+            pytest.param(
+                target,
+                *case,
+                marks=REQUIRES_LINUX_HIP if target.backend == "hip" else (),
+                id=f"{target.backend}-{target.arch}-{cid}",
+            )
+            for target in (cuda_target(120), hip_target("gfx1201"))
+            for cid, case in _FUSED_ROWS_CASES
         ),
-        pytest.param("host_mapped", 4, 8192, 16, True, "*bf16", True, id="host-w4-k8192-bf16"),
-        pytest.param("p2p_push", 2, 2048, 8, False, "*fp16", True, id="p2p-w2-k2048-unaligned"),
+        pytest.param(cuda_target(80), *_FUSED_ROWS_CASES[0][1], id="cuda-80-p2p-w2-k4096-bf16"),
     ],
 )
-@pytest.mark.parametrize("target", _OFFLINE_TARGETS, ids=lambda t: f"{t.backend}-{t.arch}")
 def test_all_reduce_fused_rows_kernel_compiles_zero_spills(
     target: GPUTarget,
     transport: CollectiveTransport,

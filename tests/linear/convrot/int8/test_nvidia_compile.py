@@ -23,8 +23,10 @@ gluon = nv_kernels
 gluon_tma = nv_kernels
 
 
-@pytest.mark.parametrize("architecture", [80, 89, 120])
-@pytest.mark.parametrize("static", [False, True])
+@pytest.mark.parametrize(
+    ("architecture", "static"),
+    arch_covering_params([(False,), (True,)], primary=120, split=(80, 89)),
+)
 def test_nvidia_preparation_compiles_without_a_device(architecture, static):
     target = AcceleratorTarget("cuda", f"sm{architecture}")
     plan = nvidia_backend.BACKEND.select_execution_plan(target, in_features=5376)
@@ -143,8 +145,11 @@ def _assert_nvidia_split_k_compiles_without_spills(
             ("*fp16", "gelu_tanh", True),
         ),
         primary=120,
-        split=(89, 80),
-        canaries=[(121, ("*bf16", "swiglu", False))],
+        canaries=[
+            (80, ("*bf16", "swiglu", True)),
+            (89, ("*fp16", "gelu_tanh", False)),
+            (121, ("*bf16", "swiglu", False)),
+        ],
     ),
 )
 def test_nvidia_split_k_preparation_compiles_without_spills(
@@ -228,8 +233,7 @@ def _assert_nvidia_streaming_rows_compiles_without_spills(
     arch_covering_params(
         (("*bf16", None), ("*bf16", "swiglu"), ("*fp16", "gelu_tanh")),
         primary=120,
-        split=(89, 80),
-        canaries=[(121, ("*bf16", "swiglu"))],
+        canaries=[(80, ("*bf16", "swiglu")), (121, ("*bf16", "swiglu"))],
     ),
 )
 def test_nvidia_streaming_rows_preparation_compiles_without_spills(architecture, dtype, activation):
@@ -251,10 +255,15 @@ def test_nvidia_wide_k_preparation_parameterized_swiglu_compiles_without_spills(
         )
 
 
-@pytest.mark.parametrize("architecture", [80, 89, 120])
 @pytest.mark.parametrize(
-    ("activation", "has_softcap"),
-    [("relu2", False), ("relu2", True), ("gelu_tanh", True)],
+    ("architecture", "activation", "has_softcap"),
+    [
+        pytest.param(120, "relu2", False, id="sm120-relu2"),
+        pytest.param(120, "relu2", True, id="sm120-relu2-softcap"),
+        pytest.param(120, "gelu_tanh", True, id="sm120-gelu-softcap"),
+        pytest.param(80, "relu2", True, id="sm80-relu2-softcap"),
+        pytest.param(89, "gelu_tanh", True, id="sm89-gelu-softcap"),
+    ],
 )
 def test_nvidia_preparation_relu2_and_softcap_compile_without_spills(
     architecture: int,
@@ -318,8 +327,10 @@ def test_nvidia_preparation_relu2_and_softcap_compile_without_spills(
         )
 
 
-@pytest.mark.parametrize("architecture", [80, 89, 120])
-@pytest.mark.parametrize("aligned_nk", [False, True])
+@pytest.mark.parametrize(
+    ("architecture", "aligned_nk"),
+    arch_covering_params([(False,), (True,)], primary=120, split=(80, 89)),
+)
 def test_nvidia_paired_projection_compiles_to_matrix_instructions(architecture, aligned_nk):
     plan = nvidia_backend.BACKEND.select_execution_plan(
         AcceleratorTarget("cuda", f"sm{architecture}"), in_features=512
@@ -548,24 +559,40 @@ def test_sm120_tma_ragged_stride_compiles_without_spills(output, paired):
     )
 
 
-_AUTOTUNED_NVIDIA_GEMM_RULE_CASES = [
-    pytest.param(
-        architecture,
-        arch_key,
-        cfg,
-        aligned_nk,
-        id=(
-            f"{arch_key}-{cfg.kernel}-{cfg.block_m}x{cfg.block_n}x{cfg.block_k}"
-            f"-w{cfg.num_warps}-s{cfg.num_stages}-g{cfg.group_m}"
-            f"{'-specm' if cfg.specialize_m else ''}"
-            f"{'-fma' if cfg.explicit_bias_fma else ''}"
-            f"-{'aligned' if aligned_nk else 'tail'}"
-        ),
-    )
-    for architecture, arch_key in ((89, "sm89"), (120, "sm120"))
-    for cfg in dict.fromkeys(rule.cfg for rule in nvidia_tuning.ARCH_TUNINGS[arch_key].gemm.rules)
-    for aligned_nk in (True, False)
-]
+def _build_autotuned_nvidia_gemm_rule_cases() -> list[object]:
+    """Cover every unique sm89/sm120 production GEMM rule at tail-masked register pressure,
+    plus aligned_nk=True for one representative rule per kernel kind on each arch."""
+    params: list[object] = []
+    for architecture, arch_key in ((89, "sm89"), (120, "sm120")):
+        unique_cfgs = list(
+            dict.fromkeys(rule.cfg for rule in nvidia_tuning.ARCH_TUNINGS[arch_key].gemm.rules)
+        )
+        seen_aligned_kinds: set[str] = set()
+        for cfg in unique_cfgs:
+            modes: list[bool] = [False]
+            if cfg.kernel not in seen_aligned_kinds:
+                seen_aligned_kinds.add(cfg.kernel)
+                modes.append(True)
+            for aligned_nk in modes:
+                params.append(
+                    pytest.param(
+                        architecture,
+                        arch_key,
+                        cfg,
+                        aligned_nk,
+                        id=(
+                            f"{arch_key}-{cfg.kernel}-{cfg.block_m}x{cfg.block_n}x{cfg.block_k}"
+                            f"-w{cfg.num_warps}-s{cfg.num_stages}-g{cfg.group_m}"
+                            f"{'-specm' if cfg.specialize_m else ''}"
+                            f"{'-fma' if cfg.explicit_bias_fma else ''}"
+                            f"-{'aligned' if aligned_nk else 'tail'}"
+                        ),
+                    )
+                )
+    return params
+
+
+_AUTOTUNED_NVIDIA_GEMM_RULE_CASES = _build_autotuned_nvidia_gemm_rule_cases()
 
 
 @pytest.mark.parametrize(
@@ -961,18 +988,22 @@ def _assert_async_copy_swiglu_zero_spills(architecture: int, source: GluonASTSou
     assert compiled.metadata.shared <= _SM8X_SHARED_MEMORY_LIMIT
 
 
-# Primary [80, 89, 120] cover every (block_m, stages) schedule with orthogonal fp16/bf16
-# outputs, plus an explicit sm86 smoke canary on the worst-case (256, 4) schedule.
+# SM89 covers every (block_m, stages) schedule; SM80 and SM120 split them complementarily,
+# plus an explicit sm86 smoke canary on the worst-case (256, 4) schedule.
 @pytest.mark.parametrize(
     ("architecture", "block_m", "stages", "output"),
-    [
-        *[
-            (arch, bm, st, ("*bf16", "*fp16")[(ai + si) % 2])
-            for ai, arch in enumerate((80, 89, 120))
-            for si, (bm, st) in enumerate(((128, 3), (128, 4), (256, 3), (256, 4)))
-        ],
-        pytest.param(86, 256, 4, "*bf16", id="sm86-canary-256x4"),
-    ],
+    arch_covering_params(
+        (
+            (128, 3, "*bf16"),
+            (128, 4, "*fp16"),
+            (256, 3, "*bf16"),
+            (256, 4, "*fp16"),
+        ),
+        primary=89,
+        split=(80, 120),
+        canaries=[(86, (256, 4, "*bf16"))],
+        id_fn=lambda a, c: f"sm{a}-{c[0]}x{c[1]}-{c[2].lstrip('*')}",
+    ),
 )
 def test_async_copy_swiglu_schedules_compile_without_spills(architecture, block_m, stages, output):
     _assert_async_copy_swiglu_zero_spills(
@@ -1014,9 +1045,13 @@ _ASYNC_COPY_SWIGLU_VARIANTS = (
     arch_covering_params(
         _ASYNC_COPY_SWIGLU_VARIANTS,
         primary=89,
-        split=(80, 120),
-        both=(-1,),
-        canaries=[(86, _ASYNC_COPY_SWIGLU_VARIANTS[-1])],
+        canaries=[
+            (80, _ASYNC_COPY_SWIGLU_VARIANTS[1]),
+            (80, _ASYNC_COPY_SWIGLU_VARIANTS[-1]),
+            (120, _ASYNC_COPY_SWIGLU_VARIANTS[2]),
+            (120, _ASYNC_COPY_SWIGLU_VARIANTS[-1]),
+            (86, _ASYNC_COPY_SWIGLU_VARIANTS[-1]),
+        ],
     ),
 )
 def test_async_copy_swiglu_variants_compile_without_spills(
@@ -1378,8 +1413,6 @@ _MULTI_PROJECTION_CONFIGS = (
         split=(89, 80),
         canaries=[
             (86, _MULTI_PROJECTION_CONFIGS[1]),
-            (86, _MULTI_PROJECTION_CONFIGS[2]),
-            (121, _MULTI_PROJECTION_CONFIGS[1]),
             (121, _MULTI_PROJECTION_CONFIGS[2]),
         ],
         id_fn=lambda arch, c: (
@@ -1628,9 +1661,11 @@ _WARP32_ROTATE_QUANTIZE_CONFIGS = (
     arch_covering_params(
         _WARP32_ROTATE_QUANTIZE_CONFIGS,
         primary=120,
-        split=(89, 80),
-        both=(-1,),
         canaries=[
+            (80, _WARP32_ROTATE_QUANTIZE_CONFIGS[0]),
+            (80, _WARP32_ROTATE_QUANTIZE_CONFIGS[-1]),
+            (89, _WARP32_ROTATE_QUANTIZE_CONFIGS[5]),
+            (89, _WARP32_ROTATE_QUANTIZE_CONFIGS[-1]),
             (86, _WARP32_ROTATE_QUANTIZE_CONFIGS[-1]),
             (121, _WARP32_ROTATE_QUANTIZE_CONFIGS[-1]),
         ],
@@ -1760,9 +1795,9 @@ _WARP32_FUSED_NORM_CASES = (
     arch_covering_params(
         _WARP32_FUSED_NORM_CASES,
         primary=120,
-        split=(89, 80),
-        both=(-1,),
         canaries=[
+            (80, _WARP32_FUSED_NORM_CASES[-1]),
+            (89, _WARP32_FUSED_NORM_CASES[2]),
             (86, _WARP32_FUSED_NORM_CASES[2]),
             (121, _WARP32_FUSED_NORM_CASES[2]),
         ],

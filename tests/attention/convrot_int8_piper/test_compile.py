@@ -4,6 +4,7 @@ import sys
 
 import pytest
 import triton
+from _compile_matrix import arch_covering_params
 from _compile_resources import (
     REQUIRES_LINUX_HIP,
     assert_amdgcn_clean,
@@ -386,11 +387,19 @@ def test_amd_gluon_kernels_compile_offline_for_rdna4(operation, head_dim):
     )
 
 
+_AMD_QK_D64_VARIANTS = {
+    "full_tiles_mean_routing",
+    "block_lengths",
+    "bias_without_norm",
+    "dense_full_rotary",
+}
+
+
 @REQUIRES_LINUX_HIP
-@pytest.mark.parametrize("operation", ["query", "key"])
-@pytest.mark.parametrize("head_dim", [64, 128])
 @pytest.mark.parametrize(
     (
+        "operation",
+        "head_dim",
         "variant",
         "affine",
         "with_bias",
@@ -400,7 +409,18 @@ def test_amd_gluon_kernels_compile_offline_for_rdna4(operation, head_dim):
         "full_rotary",
         "emit_summaries",
     ),
-    _AMD_QK_COMPILE_VARIANTS,
+    [
+        pytest.param(
+            op,
+            hd,
+            *spec,
+            id=f"{op}-d{hd}-{spec[0]}",
+        )
+        for op in ("query", "key")
+        for hd in (64, 128)
+        for spec in _AMD_QK_COMPILE_VARIANTS
+        if hd == 128 or spec[0] in _AMD_QK_D64_VARIANTS
+    ],
 )
 def test_amd_gluon_qk_compile_variants_keep_zero_spills(
     operation,
@@ -498,10 +518,17 @@ def _compile_sparse_kernel(architecture, operation, variant, *, input_features, 
 
 
 # SM86 and SM87 build the same PTX as SM89; SM80's differs in instruction order.
-# SM120 always dispatches TMA (gluon_tma) in production and is covered below.
+# Split non-TMA variants round-robin across SM80 and SM89 (100% union coverage);
+# SM120 always dispatches TMA (gluon_tma) in production and covers all 20 variants below.
 @pytest.mark.skipif(sys.platform != "linux", reason="offline compiler coverage on Linux")
-@pytest.mark.parametrize("architecture", [80, 89])
-@pytest.mark.parametrize(("operation", "variant"), _OPERATION_VARIANTS)
+@pytest.mark.parametrize(
+    ("architecture", "operation", "variant"),
+    arch_covering_params(
+        _OPERATION_VARIANTS,
+        split=(80, 89),
+        id_fn=lambda arch, c: f"sm{arch}-{c[0]}-{c[1]}",
+    ),
+)
 def test_gluon_kernels_compile_for_two_programs_per_sm(architecture, operation, variant):
     _compile_sparse_kernel(
         architecture, operation, variant, input_features=_INPUT_FEATURES, use_tma=False

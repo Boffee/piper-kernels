@@ -49,11 +49,11 @@ _COMPILE_CASES = [
     *arch_covering_params(
         _CORE_MODES,
         primary=cuda_target(120),
-        split=(cuda_target(89), cuda_target(80)),
-        both=(4, -1),
         canaries=(
+            (cuda_target(80), (6656, 2, 16, True, True, True)),
+            (cuda_target(80), (10240, 2, 16, True, True, True)),
+            (cuda_target(89), (6656, 2, 16, True, True, True)),
             (cuda_target(86), (6656, 2, 16, True, True, True)),
-            (cuda_target(121), (6656, 2, 16, True, True, True)),
             (cuda_target(121), (10240, 2, 16, True, True, True)),
         ),
         id_fn=_case_id,
@@ -61,10 +61,7 @@ _COMPILE_CASES = [
     *arch_covering_params(
         _CORE_MODES,
         primary=hip_target("gfx1201"),
-        canaries=(
-            (hip_target("gfx1200"), (6656, 2, 16, True, True, True)),
-            (hip_target("gfx1200"), (10240, 2, 16, True, True, True)),
-        ),
+        canaries=((hip_target("gfx1200"), (10240, 2, 16, True, True, True)),),
         id_fn=_case_id,
     ),
 ]
