@@ -464,29 +464,31 @@ def _cache_exchange_slabs_impl(  # noqa: PLR0913, PLR0917 - flat custom_op schem
     flags: int,
     timeout_ns: int,
 ) -> None:
-    operands, num_vram_slots, plan_cap, num_ib, num_put_rows, fake = validate_exchange_slabs_inputs(
-        slabs=slabs,
-        ring_ptr=ring_ptr,
-        mailbox_state=mailbox_state,
-        scratch_ptrs=scratch_ptrs,
-        put_sources=put_sources,
-        slot_offsets=slot_offsets,
-        slot_bytes=slot_bytes,
-        item_bytes=item_bytes,
-        fetch_items=fetch_items,
-        evict_items=evict_items,
-        slots=slots,
-        src_indices=src_indices,
-        num_ops=num_ops,
-        num_ring_slots=num_ring_slots,
-        max_items=max_items,
-        max_slabs=max_slabs,
-        slot_start=slot_start,
-        slice_start=slice_start,
-        slice_len=slice_len,
-        tag=tag,
-        flags=flags,
-        timeout_ns=timeout_ns,
+    operands, num_vram_slots, plan_cap, num_ib, num_put_rows, resolved_slice_len, fake = (
+        validate_exchange_slabs_inputs(
+            slabs=slabs,
+            ring_ptr=ring_ptr,
+            mailbox_state=mailbox_state,
+            scratch_ptrs=scratch_ptrs,
+            put_sources=put_sources,
+            slot_offsets=slot_offsets,
+            slot_bytes=slot_bytes,
+            item_bytes=item_bytes,
+            fetch_items=fetch_items,
+            evict_items=evict_items,
+            slots=slots,
+            src_indices=src_indices,
+            num_ops=num_ops,
+            num_ring_slots=num_ring_slots,
+            max_items=max_items,
+            max_slabs=max_slabs,
+            slot_start=slot_start,
+            slice_start=slice_start,
+            slice_len=slice_len,
+            tag=tag,
+            flags=flags,
+            timeout_ns=timeout_ns,
+        )
     )
     if fake:
         return
@@ -510,7 +512,7 @@ def _cache_exchange_slabs_impl(  # noqa: PLR0913, PLR0917 - flat custom_op schem
         max_slabs=max_slabs,
         slot_start=slot_start,
         slice_start=slice_start,
-        slice_len=slice_len,
+        slice_len=resolved_slice_len,
         tag=tag,
         flags=flags,
         timeout_ns=timeout_ns,
@@ -1001,29 +1003,11 @@ def cache_exchange_slabs_(  # noqa: PLR0913 - public bidirectional HostMailbox e
         else validate_int_in_range(timeout_ns, name="timeout_ns", minimum=0, maximum=INT64_MAX)
     )
 
-    max_items = mailbox.specs.max_items
-    if slice_len is None:
-        ref_t = next(
-            (
-                t
-                for t in (fetch_items, evict_items, slots, src_indices)
-                if isinstance(t, torch.Tensor)
-            ),
-            put_list[0] if (put_list and isinstance(put_list[0], torch.Tensor)) else None,
-        )
-        if ref_t is not None and ref_t.ndim >= 1:
-            fake = is_fake_or_compiling((ref_t, mailbox.state))
-            eff_slice_len: object = (
-                torch.sym_min(ref_t.shape[0], max_items)
-                if fake
-                else min(int(ref_t.shape[0]), max_items)
-            )
-        else:
-            eff_slice_len = 0
-    else:
-        eff_slice_len = validate_int_in_range(
-            slice_len, name="slice_len", minimum=0, maximum=max_items
-        )
+    resolved_slice_len = (
+        -1
+        if slice_len is None
+        else validate_int_in_range(slice_len, name="slice_len", minimum=0, maximum=INT32_MAX)
+    )
 
     torch.ops.piper_kernels.cache_exchange_slabs_.default(
         slab_list,
@@ -1040,11 +1024,11 @@ def cache_exchange_slabs_(  # noqa: PLR0913 - public bidirectional HostMailbox e
         src_indices,
         num_ops,
         mailbox.specs.num_slots,
-        max_items,
+        mailbox.specs.max_items,
         mailbox.specs.max_slabs,
         validate_int_in_range(slot_start, name="slot_start", minimum=0, maximum=INT32_MAX),
         validate_int_in_range(slice_start, name="slice_start", minimum=0, maximum=INT32_MAX),
-        eff_slice_len,
+        resolved_slice_len,
         validate_int_in_range(tag, name="tag", minimum=INT32_MIN, maximum=INT32_MAX),
         validate_int_in_range(flags, name="flags", minimum=INT32_MIN, maximum=INT32_MAX),
         resolved_timeout,

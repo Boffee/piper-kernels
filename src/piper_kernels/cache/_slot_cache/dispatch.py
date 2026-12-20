@@ -545,8 +545,9 @@ def launch_exchange_slabs(  # noqa: PLR0913 - validated bidirectional mailbox ex
     target: AcceleratorTarget | None = None,
     backend: SlotCacheBackend | None = None,
 ) -> None:
-    """Launch 2-stage bidirectional ``HostMailbox`` doorbell + 3-slab chunked exchange."""
-    if slice_len <= 0 or not slabs:
+    """Launch 2-stage bidirectional ``HostMailbox`` doorbell + chunked exchange."""
+    active_len = min(slice_len, max(plan_cap - slice_start, 0))
+    if active_len <= 0 or not slabs:
         return
     has_fetch = fetch_items is not None
     has_evict = evict_items is not None
@@ -558,14 +559,7 @@ def launch_exchange_slabs(  # noqa: PLR0913 - validated bidirectional mailbox ex
     dev = slabs[0].slab.device
     resolved_target = AcceleratorTarget.from_device(dev) if target is None else target
     be = _select_backend(resolved_target, backend)
-    transfer_plan = be.plan_transfer(
-        resolved_target,
-        SlotCacheInputs(
-            max_copies=slice_len,
-            max_slot_bytes=max(int(s.slot_bytes) for s in slabs),
-            use_pdl=has_host,
-        ),
-    )
+    max_chunk_items = min(active_len, max_items)
     off_evict, off_src, off_dst, slot_stride_bytes = host_mailbox_slot_layout(max_items, max_slabs)
 
     fetch_arg = fetch_items if (fetch_items is not None and fetch_items.numel() > 0) else num_ops
@@ -574,102 +568,122 @@ def launch_exchange_slabs(  # noqa: PLR0913 - validated bidirectional mailbox ex
     src_idx_arg = src_indices if (src_indices is not None and src_indices.numel() > 0) else num_ops
     has_slots = slots is not None
     has_src_indices = src_indices is not None
-    pdl_first = transfer_plan.use_pdl
+
+    n_total = len(slabs)
+    slab_chunks = []
+    for chunk_start in range(0, n_total, 3):
+        chunk = slabs[chunk_start : chunk_start + 3]
+        chunk_plan = be.plan_transfer(
+            resolved_target,
+            SlotCacheInputs(
+                max_copies=max_chunk_items,
+                max_slot_bytes=max(int(s.slot_bytes) for s in chunk),
+                use_pdl=(chunk_start == 0) and has_host,
+            ),
+        )
+        slab_args, total_tiles, slab_flags = _pack_exchange_slabs(
+            chunk, block_w=chunk_plan.block_words, fallback=num_ops
+        )
+        slab_chunks.append(
+            (
+                chunk_start,
+                len(chunk),
+                chunk_start + len(chunk) == n_total,
+                chunk_plan,
+                slab_args,
+                total_tiles,
+                slab_flags,
+            )
+        )
+
+    pdl_first = slab_chunks[0][3].use_pdl
     pdl_opts: dict[str, object] = {"launch_pdl": True} if pdl_first else {}
 
     with device_context(dev):
-        if has_host:
-            kernels.slot_cache_mailbox_doorbell_kernel[(1,)](
-                ring_ptr,
-                mailbox_state,
-                scratch_ptrs,
-                fetch_arg,
-                evict_arg,
-                num_ops,
-                plan_cap,
-                slice_start,
-                slice_len,
-                tag,
-                flags,
-                timeout_ns,
-                num_ring_slots,
-                slot_stride_bytes,
-                off_evict,
-                off_src,
-                off_dst,
-                n_slabs=len(slabs),
-                max_items=max_items,
-                max_slabs=max_slabs,
-                has_fetch=has_fetch,
-                has_evict=has_evict,
-                use_pdl=pdl_first,
-                accelerator_backend=resolved_target.backend,
-                num_warps=2,
-                **pdl_opts,
-            )
-
-        n_total = len(slabs)
-        for chunk_start in range(0, n_total, 3):
-            chunk = slabs[chunk_start : chunk_start + 3]
-            is_first = chunk_start == 0
-            is_last = chunk_start + len(chunk) == n_total
-            chunk_plan = (
-                transfer_plan
-                if n_total <= 3
-                else be.plan_transfer(
-                    resolved_target,
-                    SlotCacheInputs(
-                        max_copies=slice_len,
-                        max_slot_bytes=max(int(s.slot_bytes) for s in chunk),
-                        use_pdl=is_first and pdl_first,
-                    ),
+        for item_off in range(0, active_len, max_items):
+            sub_len = min(max_items, active_len - item_off)
+            sub_slice_start = slice_start + item_off
+            sub_slot_start = 0 if has_slots else (slot_start + item_off)
+            if has_host:
+                kernels.slot_cache_mailbox_doorbell_kernel[(1,)](
+                    ring_ptr,
+                    mailbox_state,
+                    scratch_ptrs,
+                    fetch_arg,
+                    evict_arg,
+                    num_ops,
+                    plan_cap,
+                    sub_slice_start,
+                    sub_len,
+                    tag,
+                    flags,
+                    timeout_ns,
+                    num_ring_slots,
+                    slot_stride_bytes,
+                    off_evict,
+                    off_src,
+                    off_dst,
+                    n_slabs=n_total,
+                    max_items=max_items,
+                    max_slabs=max_slabs,
+                    has_fetch=has_fetch,
+                    has_evict=has_evict,
+                    use_pdl=pdl_first,
+                    accelerator_backend=resolved_target.backend,
+                    num_warps=2,
+                    **pdl_opts,
                 )
-            )
-            block_w = chunk_plan.block_words
-            slab_args, total_tiles, slab_flags = _pack_exchange_slabs(
-                chunk, block_w=block_w, fallback=num_ops
-            )
-            grid_n = min(max(1, slice_len * total_tiles), chunk_plan.exchange_max_grid)
-            chunk_pdl = is_first and pdl_first
-            chunk_pdl_opts: dict[str, object] = {"launch_pdl": True} if chunk_pdl else {}
-            kernels.slot_cache_exchange_slabs_u32_kernel[(grid_n,)](
-                *slab_args,
-                ring_ptr,
-                mailbox_state,
-                scratch_ptrs,
-                fetch_arg,
-                evict_arg,
-                slots_arg,
-                src_idx_arg,
-                num_ops,
-                plan_cap,
-                num_vram_slots,
-                num_item_bytes,
-                num_put_rows,
-                slice_start,
-                slice_len,
-                slot_start,
+
+            for (
                 chunk_start,
+                n_chunk,
+                is_last,
+                chunk_plan,
+                slab_args,
                 total_tiles,
-                grid_n,
-                num_ring_slots,
-                slot_stride_bytes,
-                n_slabs=len(chunk),
-                slab_flags=slab_flags,
-                max_items=max_items,
-                max_slabs=max_slabs,
-                has_fetch=has_fetch,
-                has_evict=has_evict,
-                has_put=has_put,
-                has_slots=has_slots,
-                has_src_indices=has_src_indices,
-                signal_done=is_last,
-                use_pdl=chunk_pdl,
-                block_w=block_w,
-                accelerator_backend=resolved_target.backend,
-                num_warps=chunk_plan.num_warps,
-                **chunk_pdl_opts,
-            )
+                slab_flags,
+            ) in slab_chunks:
+                grid_n = min(max(1, sub_len * total_tiles), chunk_plan.exchange_max_grid)
+                chunk_pdl = chunk_plan.use_pdl
+                chunk_pdl_opts: dict[str, object] = {"launch_pdl": True} if chunk_pdl else {}
+                kernels.slot_cache_exchange_slabs_u32_kernel[(grid_n,)](
+                    *slab_args,
+                    ring_ptr,
+                    mailbox_state,
+                    scratch_ptrs,
+                    fetch_arg,
+                    evict_arg,
+                    slots_arg,
+                    src_idx_arg,
+                    num_ops,
+                    plan_cap,
+                    num_vram_slots,
+                    num_item_bytes,
+                    num_put_rows,
+                    sub_slice_start,
+                    sub_len,
+                    sub_slot_start,
+                    chunk_start,
+                    total_tiles,
+                    grid_n,
+                    num_ring_slots,
+                    slot_stride_bytes,
+                    n_slabs=n_chunk,
+                    slab_flags=slab_flags,
+                    max_items=max_items,
+                    max_slabs=max_slabs,
+                    has_fetch=has_fetch,
+                    has_evict=has_evict,
+                    has_put=has_put,
+                    has_slots=has_slots,
+                    has_src_indices=has_src_indices,
+                    signal_done=is_last,
+                    use_pdl=chunk_pdl,
+                    block_w=chunk_plan.block_words,
+                    accelerator_backend=resolved_target.backend,
+                    num_warps=chunk_plan.num_warps,
+                    **chunk_pdl_opts,
+                )
 
 
 __all__ = [

@@ -1133,7 +1133,7 @@ def validate_exchange_slabs_inputs(  # noqa: PLR0913 - flat custom_op bidirectio
     flags: int,
     timeout_ns: int,
     check_target: bool = True,
-) -> tuple[tuple[ExchangeSlabOperands, ...], int, int, int, int, bool]:
+) -> tuple[tuple[ExchangeSlabOperands, ...], int, int, int, int, int, bool]:
     """Validate all inputs for ``piper_kernels::cache_exchange_slabs_``."""
     operator = "cache_exchange_slabs_"
     n_slabs = len(slabs)
@@ -1177,14 +1177,9 @@ def validate_exchange_slabs_inputs(  # noqa: PLR0913 - flat custom_op bidirectio
         ("timeout_ns", timeout_ns, 0, INT64_MAX),
         ("slot_start", slot_start, 0, INT32_MAX),
         ("slice_start", slice_start, 0, INT32_MAX),
-        ("slice_len", slice_len, 0, HOST_MAILBOX_MAX_ITEMS),
+        ("slice_len", slice_len, -1, INT32_MAX),
     ):
         validate_int_in_range(val, name=name, minimum=lo, maximum=hi)
-    _check(
-        slice_len <= max_items,
-        f"{operator}: slice_len ({slice_len}) must be <= max_items ({max_items})",
-        is_fake=fake,
-    )
 
     _validate_tensor_specs(
         (
@@ -1218,10 +1213,19 @@ def validate_exchange_slabs_inputs(  # noqa: PLR0913 - flat custom_op bidirectio
         slabs_mutable=(fetch_items is not None or has_put) and (not fake),
         fake=fake,
     )
+    eff_cap = plan_cap if plan_cap is not None else num_put_rows
+    assert eff_cap is not None
+    if not isinstance(slice_len, torch.SymInt) and slice_len < 0:
+        rem = eff_cap - slice_start
+        eff_slice_len: int | torch.SymInt = (
+            torch.sym_max(rem, 0) if (fake or isinstance(rem, torch.SymInt)) else max(int(rem), 0)
+        )
+    else:
+        eff_slice_len = slice_len
     if slots is None:
         _check(
-            slot_start + slice_len <= num_vram_slots,
-            f"{operator}: slot_start + slice_len ({slot_start + slice_len}) exceeds "
+            slot_start + eff_slice_len <= num_vram_slots,
+            f"{operator}: slot_start + slice_len ({slot_start + eff_slice_len}) exceeds "
             f"slabs slot capacity ({num_vram_slots})",
             is_fake=fake,
         )
@@ -1246,15 +1250,17 @@ def validate_exchange_slabs_inputs(  # noqa: PLR0913 - flat custom_op bidirectio
         is_fake=fake,
     )
     resolved_vram_slots = 0 if fake else int(num_vram_slots)
-    resolved_plan_cap = INT32_MAX if plan_cap is None else (0 if fake else int(plan_cap))
+    resolved_plan_cap = 0 if fake else int(eff_cap)
     resolved_ib_len = 0 if (num_item_bytes is None or fake) else int(num_item_bytes)
     resolved_put_rows = 0 if (num_put_rows is None or fake) else int(num_put_rows)
+    resolved_slice_len = 0 if fake else int(eff_slice_len)
     return (
         specs,
         resolved_vram_slots,
         resolved_plan_cap,
         resolved_ib_len,
         resolved_put_rows,
+        resolved_slice_len,
         fake,
     )
 

@@ -203,13 +203,16 @@ caller's host polling worker:
   `state` buffer). All subsequent launches on that mailbox short-circuit immediately so
   captured CUDA/HIP Graphs never hang or trip Windows WDDM TDR. Never clear `status` alone —
   synchronize both GPU and host worker and recreate or zero both the ring and `mailbox.state`.
-- **Deadlock-free 2-launch architecture & multi-slab chunking:** Every exchange runs a 1-CTA
+- **Deadlock-free 2-launch architecture & automatic chunking:** Every exchange runs a 1-CTA
   doorbell followed by bounded multi-CTA copy launches (overlapped via hardware PDL on
   `sm120`/`sm121` and stream-ordered on `sm80`–`sm89` and `gfx1200`/`gfx1201`), avoiding
   multi-CTA cooperative spin-deadlocks on smaller GPUs and Windows WDDM while leaving SMs free
   for concurrent compute streams. When `len(slabs) > 3` (up to `max_slabs <= 16`), one
   doorbell RTT resolves all slabs and the GPU chunks copy launches in groups of 3 slabs,
-  publishing `done_seq` on the final chunk.
+  publishing `done_seq` on the final chunk. Likewise, when a plan or `slice_len` exceeds
+  `mailbox.specs.max_items`, `cache_exchange_slabs_` automatically chunks the transfer across
+  back-to-back `max_items` slices without truncating (unused trailing chunks exit on GPU with
+  zero host wakeups).
 - **Exclusive ownership of resident vs. scratch slots:** In `cache_plan_fetch_`, promoted items
   receive local slots `< directory.num_resident` while temporary scratch spill items receive
   slots `>= directory.num_resident` (and always report `evict_items[i] == -1`). Exclusive

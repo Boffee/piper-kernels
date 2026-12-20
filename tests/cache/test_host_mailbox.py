@@ -364,6 +364,13 @@ def _host_mailbox_fixture(
         fix.close()
 
 
+def _wait_reqs(fix: _MailboxHostFixture, expected: int) -> None:
+    deadline = time.monotonic() + 2.0
+    while fix.reqs_handled < expected and time.monotonic() < deadline:
+        time.sleep(0.001)
+    assert fix.reqs_handled == expected
+
+
 def _guarded_offsets(
     slot_sizes: list[int], guard_bytes: int
 ) -> tuple[list[int], list[tuple[int, int]], int]:
@@ -505,7 +512,13 @@ def test_host_mailbox_exchange_meta_validation_errors() -> None:
             [slab_m], mb_meta, num_ops=num_m, fetch_items=ids_m, slot_start=6, slice_len=4
         )
     with pytest.raises(ValueError, match="slice_len"):
-        cache_exchange_slabs_([slab_m], mb_meta, num_ops=num_m, fetch_items=ids_m, slice_len=128)
+        cache_exchange_slabs_([slab_m], mb_meta, num_ops=num_m, fetch_items=ids_m, slice_len=-1)
+    # Plans and explicit slices exceeding max_items are valid (auto-chunked at launch).
+    big_ids_m = torch.empty((128,), dtype=torch.int32, device="meta")
+    cache_exchange_slabs_([slab_m], mb_meta, num_ops=num_m, fetch_items=big_ids_m, slots=big_ids_m)
+    cache_exchange_slabs_(
+        [slab_m], mb_meta, num_ops=num_m, fetch_items=big_ids_m, slots=big_ids_m, slice_len=96
+    )
     with pytest.raises(ValueError, match="multiple of 4"):
         cache_exchange_slabs_([slab_m], mb_meta, num_ops=num_m, fetch_items=ids_m, slot_bytes=[6])
     with pytest.raises(ValueError, match="number of slabs"):
@@ -859,6 +872,151 @@ def test_gpu_exchange_5_slabs_single_rtt_vec16_odd_tails_and_4b_fallback(mode: s
             assert torch.equal(ha, hr)
         for lo, hi in guards3:
             assert torch.all(dev_act[3][lo:hi] == 0xAB)
+
+
+@_GPU
+@pytest.mark.parametrize("mode", ["pinned", "bounce"])
+def test_gpu_exchange_auto_chunks_plans_exceeding_max_items(mode: str) -> None:
+    """Plans > max_items auto-chunk cleanly with full parity (slots=Tensor and slots=None)."""
+    dev = torch.device("cuda:0")
+    gen = torch.Generator(device="cpu").manual_seed(202606)
+    num_items, num_vram_slots, sb = 96, 48, 256
+    host_init = [torch.randint(1, 250, (num_items, sb), generator=gen, dtype=torch.uint8)]
+    dev_act = [
+        torch.randint(1, 250, (num_vram_slots, sb), generator=gen, dtype=torch.uint8).to(dev)
+    ]
+    dev_ref = [dev_act[0].clone()]
+    host_ref = [host_init[0].clone()]
+
+    with _host_mailbox_fixture(
+        device=dev,
+        host_store=host_init,
+        num_slots=2,
+        max_items=16,
+        max_slabs=3,
+        mode=mode,
+    ) as fix:
+        # 1. 40-entry plan (37 active ops) with slice_len=None on max_items=16 -> 3 chunks (16+16+8)
+        perm = torch.randperm(num_items, generator=gen)
+        f40 = perm[:40].to(dtype=torch.int32, device=dev)
+        e40 = perm[40:80].to(dtype=torch.int32, device=dev)
+        v40 = torch.randperm(num_vram_slots, generator=gen)[:40].to(dtype=torch.int32, device=dev)
+        n37 = torch.tensor([37], dtype=torch.int32, device=dev)
+        plan40 = ExchangePlan(num_ops=n37, fetch_items=f40, evict_items=e40, dst_slots=v40)
+
+        with capture_triton_launches() as launched:
+            cache_exchange_slabs_(dev_act, fix.mailbox, plan=plan40)
+        assert (
+            launched
+            == [
+                "slot_cache_mailbox_doorbell_kernel",
+                "slot_cache_exchange_slabs_u32_kernel",
+            ]
+            * 3
+        )
+        cache_exchange_slabs_reference_(dev_ref, host_ref, plan=plan40)
+        torch.cuda.synchronize()
+        deadline = time.monotonic() + 2.0
+        while fix.reqs_handled < 3 and time.monotonic() < deadline:
+            time.sleep(0.001)
+        assert fix.reqs_handled == 3
+        assert torch.equal(dev_act[0], dev_ref[0])
+        assert torch.equal(fix.host_store[0], host_ref[0])
+
+        # 2. Contiguous slots=None + slot_start=4 + slice_start=12 + slice_len=None (24 -> 2 chunks)
+        f36 = torch.randperm(num_items, generator=gen)[:36].to(dtype=torch.int32, device=dev)
+        n36 = torch.tensor([36], dtype=torch.int32, device=dev)
+        cache_exchange_slabs_(
+            dev_act, fix.mailbox, num_ops=n36, fetch_items=f36, slot_start=4, slice_start=12
+        )
+        cache_exchange_slabs_reference_(
+            dev_ref, host_ref, num_ops=n36, fetch_items=f36, slot_start=4, slice_start=12
+        )
+        torch.cuda.synchronize()
+        assert int(fix.mailbox.status.item()) == 0
+        assert torch.equal(dev_act[0], dev_ref[0])
+
+
+@_GPU
+def test_gpu_exchange_auto_chunks_cuda_graph_and_dynamic_compile() -> None:
+    """Auto-chunked plans > max_items work under CUDA Graph replay and dynamic torch.compile."""
+    dev = torch.device("cuda:0")
+    gen = torch.Generator(device="cpu").manual_seed(202607)
+    num_items, num_vram_slots, sb = 96, 48, 256
+    host_init = [torch.randint(1, 250, (num_items, sb), generator=gen, dtype=torch.uint8)]
+    dev_act = [
+        torch.randint(1, 250, (num_vram_slots, sb), generator=gen, dtype=torch.uint8).to(dev)
+    ]
+    dev_ref = [dev_act[0].clone()]
+    host_ref = [host_init[0].clone()]
+
+    with _host_mailbox_fixture(
+        device=dev,
+        host_store=host_init,
+        num_slots=2,
+        max_items=16,
+        max_slabs=3,
+        mode="bounce",
+    ) as fix:
+        # 1. CUDA Graph capture of 32-cap plan on max_items=16 alternating num_ops=6, 25, 0.
+        g_fi = torch.arange(32, dtype=torch.int32, device=dev)
+        g_ei = torch.arange(32, 64, dtype=torch.int32, device=dev)
+        g_sl = torch.arange(32, dtype=torch.int32, device=dev)
+        g_n = torch.tensor([6], dtype=torch.int32, device=dev)
+        g_plan = ExchangePlan(num_ops=g_n, fetch_items=g_fi, evict_items=g_ei, dst_slots=g_sl)
+
+        s = torch.cuda.Stream(device=dev)
+        with torch.inference_mode(), torch.cuda.stream(s):
+            cache_exchange_slabs_(dev_act, fix.mailbox, plan=g_plan)
+        torch.cuda.synchronize()
+        cache_exchange_slabs_reference_(dev_ref, host_ref, plan=g_plan)
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.inference_mode(), torch.cuda.graph(graph, stream=s):
+            cache_exchange_slabs_(dev_act, fix.mailbox, plan=g_plan)
+
+        for n_active, exp_reqs_delta in ((6, 1), (25, 2), (0, 0)):
+            reqs_before = fix.reqs_handled
+            g_n.fill_(n_active)
+            graph.replay()
+            torch.cuda.synchronize()
+            _wait_reqs(fix, reqs_before + exp_reqs_delta)
+            cache_exchange_slabs_reference_(dev_ref, host_ref, plan=g_plan)
+            assert torch.equal(dev_act[0], dev_ref[0])
+            assert torch.equal(fix.host_store[0], host_ref[0])
+
+        # 2. torch.compile(fullgraph=True, dynamic=True) crossing max_items (8 -> 24 -> 40).
+        @torch.compile(fullgraph=True, dynamic=True)
+        def compiled_full_plan(
+            fi: torch.Tensor, ei: torch.Tensor, sl: torch.Tensor, n: torch.Tensor
+        ) -> None:
+            cache_exchange_slabs_(
+                dev_act,
+                fix.mailbox,
+                plan=ExchangePlan(num_ops=n, fetch_items=fi, evict_items=ei, dst_slots=sl),
+            )
+
+        reqs_before_compile = fix.reqs_handled
+        with torch.inference_mode():
+            for dyn_len in (8, 24, 40):
+                d_fi = torch.arange(dyn_len, dtype=torch.int32, device=dev)
+                d_ei = torch.arange(48, 48 + dyn_len, dtype=torch.int32, device=dev)
+                d_sl = torch.arange(dyn_len, dtype=torch.int32, device=dev)
+                d_n = torch.tensor([dyn_len], dtype=torch.int32, device=dev)
+                compiled_full_plan(d_fi, d_ei, d_sl, d_n)
+                cache_exchange_slabs_reference_(
+                    dev_ref,
+                    host_ref,
+                    plan=ExchangePlan(
+                        num_ops=d_n, fetch_items=d_fi, evict_items=d_ei, dst_slots=d_sl
+                    ),
+                )
+        torch.cuda.synchronize()
+        # 8 -> 1 chunk, 24 -> 2 chunks, 40 -> 3 chunks (6 host requests total).
+        _wait_reqs(fix, reqs_before_compile + 6)
+        assert int(fix.mailbox.status.item()) == 0
+        assert torch.equal(dev_act[0], dev_ref[0])
+        assert torch.equal(fix.host_store[0], host_ref[0])
 
 
 @_GPU
