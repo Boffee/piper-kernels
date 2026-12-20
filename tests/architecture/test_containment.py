@@ -79,6 +79,7 @@ REGISTERED_CUSTOM_OPS: frozenset[str] = frozenset(
         "piper_kernels::moe_router",
         "piper_kernels::piper_attention",
         "piper_kernels::prepare_attention_qkv",
+        "piper_kernels::ring_kv_attention",
         "piper_kernels::sparse_indexer_topk",
         "piper_kernels::sparse_piper_attention",
         "piper_kernels::speculative_verify",

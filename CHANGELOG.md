@@ -7,6 +7,13 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Added
 
+- `piper_kernels.attention`: added `ring_kv_attention` (`piper_kernels::ring_kv_attention`), an
+  unquantized BF16/FP16 FlashAttention operator over fixed-capacity circular ring KV caches
+  (`slot = pos % cache_cap`, arbitrary `cache_cap >= 1`, `head_dim in {64, 128, 256}`) with
+  optional ephemeral suffix KV (`k_extra`/`v_extra`) fused into one softmax, bottom-right causal
+  and sliding-window bounds, query-major GQA packing, Split-KV saturation, optional `sinks` and
+  post-sink `attn_gate`, and CUDA/HIP-Graph-safe zero-host-readback execution across NVIDIA
+  (`sm80`–`sm121`) and AMD RDNA4 (`gfx1200`/`gfx1201`).
 - `piper_kernels.ops`: added `candidate_selector` (`piper_kernels::candidate_selector`), a
   single-launch fused GPU pairwise path selector over top-k (`1 <= K <= 64`) draft candidates
   supporting FP32-accumulated bilinear codebook scoring, CUDA/HIP-Graph-safe mixed greedy and

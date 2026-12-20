@@ -15,6 +15,7 @@ oracles, not runtime fallbacks).
 | `projected_attention` | Full stateless attention block (Q/K/V/O projections, optional QK-Norm, RoPE, dense/sparse attention, learned `sinks`, output `attn_gate`, bounded query chunking, head slicing, residual update) | `[batch, sequence, features]` | FP16, BF16 (FP32/FP64 with `attention="sdpa"`) |
 | `piper_attention` | Every query attends all keys, or causal / sliding-window attention (with optional `sinks`) is needed | `[batch, sequence, heads, features]` | FP16, BF16 |
 | `trellis_attention` | Dense paged or block-sparse attention (`block_tokens` in `{1, 2, 4, 8, 16, 32}`) against a `TrellisKVPagePool` (`2..6 bpw`, `D=128/256`, optional live tail & learned `sinks`) | Query `[batch, seq_q, q_heads, features]`; paged pool (`4`/`16`/`32`/`64` tok/page) + optional `[batch, tail_cap, kv_heads, features]` | FP16, BF16 |
+| `ring_kv_attention` | Unquantized BF16/FP16 FlashAttention over a circular ring KV buffer (`slot = pos % cache_cap`) with optional ephemeral suffix KV (`k_extra`/`v_extra`), sliding windows, `sinks`, and `attn_gate` (DFlash2 drafting & target SWA layers) | Query `[batch, seq_q, q_heads, D]`; ring `[batch, cache_cap, kv_heads, D]` + optional suffix `[batch, seq_extra, kv_heads, D]` | FP16, BF16 |
 | `prepare_attention_qkv` | Fused single-launch pre-attention QK-Norm (`Norm.rms`, weighted or weightless), optional full/partial split-half RoPE (or NoPE), and flat/paged KV-cache scatter (`2 <= D <= 1024`) | `[batch, seq_len, heads, head_dim]` (outer dims may be strided) | FP16, BF16, FP32 |
 | `sparse_piper_attention` | The model supplies a block layout and per-head sparse budgets via `SparsePiperConfig` (with optional `sinks`) | `[batch, sequence, heads, features]` | FP16, BF16, FP32 |
 
@@ -468,6 +469,82 @@ Key contracts:
   `FakeTensorMode` tracing, `torch.compile(fullgraph=True, dynamic=True)`, and CUDA/HIP
   Graph capture.
 
+## Ring-buffered & ephemeral-suffix KV attention
+
+For unquantized BF16/FP16 sliding-window layers (such as local SWA target layers and
+DFlash2 draft models) or short/medium flat KV caches where keeping KV uncompressed in a
+fixed-size circular ring buffer avoids quantization and page-table overhead, pair
+`prepare_attention_qkv` (scatter at `slot_indices = pos % cache_cap`) with
+`ring_kv_attention` (exported from `piper_kernels.attention`):
+
+```python
+import torch
+from piper_kernels.attention import ring_kv_attention
+
+device = torch.device("cuda")
+q = torch.randn(1, 16, 32, 128, device=device, dtype=torch.bfloat16)
+ring_k = torch.randn(1, 2048, 2, 128, device=device, dtype=torch.bfloat16)
+ring_v = torch.randn(1, 2048, 2, 128, device=device, dtype=torch.bfloat16)
+cache_len = torch.tensor([5000], device=device, dtype=torch.int32)  # wrapped past cache_cap
+block_k = torch.randn(1, 16, 2, 128, device=device, dtype=torch.bfloat16)
+block_v = torch.randn(1, 16, 2, 128, device=device, dtype=torch.bfloat16)
+
+with torch.inference_mode():
+    # DFlash2 bidirectional block drafting: persistent context ring + throwaway block KV
+    draft_out = ring_kv_attention(
+        q,
+        ring_k,
+        ring_v,
+        cache_len,
+        k_extra=block_k,
+        v_extra=block_v,
+        is_causal=False,
+        window_left=2047,
+    )
+    # Target causal sliding-window decode/verify with post-sink sigmoid output gate
+    gate = torch.randn(1, 16, 32, 128, device=device, dtype=torch.bfloat16)
+    swa_out, lse = ring_kv_attention(
+        q,
+        ring_k,
+        ring_v,
+        cache_len,
+        attn_gate=gate,
+        is_causal=True,
+        window_left=2047,
+        return_lse=True,
+    )
+```
+
+Key contracts:
+
+- **Circular ring addressing & arbitrary capacity:** `k_cache` and `v_cache`
+  (`[batch, cache_cap, kv_heads, head_dim]`, `cache_cap >= 1`, `head_dim in {64, 128, 256}`,
+  `float16`/`bfloat16`, contiguous last dim) store logical position `pos` at physical slot
+  `pos % cache_cap`. `cache_len` (1-D strided `[batch]` `int32`/`int64` GPU tensor) gives
+  the monotonically growing committed logical length per sequence (negative entries clamp to
+  `0`; values `> cache_cap` expose the trailing `cache_cap` tokens
+  `[cache_len[b] - cache_cap .. cache_len[b] - 1]`). Inactive slots beyond `cache_len[b]`
+  are never read (`torch.empty` caches are safe).
+- **Optional ephemeral suffix KV (`k_extra`, `v_extra`):** When supplied (matching
+  `[batch, seq_extra, kv_heads, head_dim]`, `seq_extra >= 0`), the suffix tokens sit at
+  logical positions `[cache_len[b] .. cache_len[b] + seq_extra - 1]` and participate in the
+  same fused FP32 online softmax without concatenating or mutating `k_cache`/`v_cache`.
+- **Bottom-right causal & sliding-window alignment:** Query `q` (`0 <= q < seq_q`) sits at
+  logical position `q_pos = cache_len[b] + seq_extra - seq_q + q` and attends visible keys
+  `k_pos` satisfying `(window_left is None or k_pos >= q_pos - window_left)` and
+  `(eff_right is None or k_pos <= q_pos + eff_right)` where `eff_right = 0` when
+  `is_causal=True` (default) and `eff_right = window_right` otherwise. Queries with zero
+  visible keys return `0.0` output and `-inf` LSE (or `sinks[h]` when `sinks` is provided).
+- **Optional `sinks`, `attn_gate`, and `return_lse`:** Matches `trellis_attention`—strided
+  1-D `[q_heads]` natural-log `sinks`, strided 4-D `[batch, seq_q, q_heads, 1|head_dim]`
+  post-sink FP32 sigmoid `attn_gate`, and optional FP32 natural-log `lse`
+  (`[batch, seq_q, q_heads]`).
+- **Execution & targets:** Inference-only (rejects autograd and negated/conjugated views),
+  supports `meta` / CUDA `FakeTensorMode`, `torch.compile(fullgraph=True, dynamic=True)`,
+  and CUDA/HIP Graph capture with zero host readbacks on NVIDIA
+  (`sm80`/`sm86`/`sm89`/`sm120`/`sm121`) and AMD RDNA4 (`gfx1200`/`gfx1201`); CPU and
+  unsupported GPUs raise `ValueError`.
+
 ## Pre-attention QK-Norm, RoPE & KV-cache scatter
 
 `prepare_attention_qkv` (exported from `piper_kernels.attention`) fuses strided Q/K/V
@@ -667,7 +744,7 @@ Key contracts:
   attention-to-output projection, optional `head_slices` K/V slicing, and fused residual
   epilogues—eagerly and under `torch.compile(fullgraph=True, dynamic=True)`.
 - **Modular KV-cached LLM decode:** Keep stateful KV-cached attention modular with
-  `prepare_input`, `linear_projections`, `prepare_attention_qkv`,
+  `prepare_input`, `linear_projections`, `prepare_attention_qkv`, `ring_kv_attention`,
   `freeze_trellis_kv_pages_`, and `trellis_attention`.
 
 ## Compilation
