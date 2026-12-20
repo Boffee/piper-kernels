@@ -15,7 +15,7 @@ from piper_kernels._triton.runtime import device_context, supports_device
 
 from .kernels import rms_norm_kernel
 from .reference import NormGateType, rms_norm_reference
-from .validation import validate_rms_norm
+from .validation import Norm, unpack_input_norm, validate_rms_norm
 
 _SINGLE_PASS_MAX_DIM = 8192
 _TWO_PASS_BLOCK_D = 1024
@@ -309,9 +309,15 @@ def rms_norm_triton(
     eps: float,
     weight_offset: float,
     residual: torch.Tensor | None = None,
+    input_norm: Norm | None = None,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Launch fused pure-Triton generalized single-stream RMSNorm on ``x.device``."""
+    is_compiling = torch.compiler.is_compiling()
+    has_input_norm, in_weight, in_eps, in_weight_offset = unpack_input_norm(
+        input_norm, resolve_views=is_compiling
+    )
+    in_sw: int | torch.SymInt = in_weight.stride(0) if in_weight is not None else 0
     (
         total_rows,
         is_2d_strided,
@@ -338,9 +344,7 @@ def rms_norm_triton(
     # Dynamo's direct Triton wrapper never falsely marks read-only inputs as mutated.
     has_weight = weight is not None
     has_weight_offset = has_weight and (
-        torch.compiler.is_compiling()
-        or isinstance(weight_offset, torch.SymFloat)
-        or weight_offset != 0.0
+        is_compiling or isinstance(weight_offset, torch.SymFloat) or weight_offset != 0.0
     )
     with device_context(x.device):
         rms_norm_kernel[(total_rows,)](
@@ -367,6 +371,10 @@ def rms_norm_triton(
             hidden_dim,
             eps,
             weight_offset,
+            in_weight if in_weight is not None else x,
+            in_sw,
+            in_eps,
+            in_weight_offset,
             is_2d_strided=is_2d_strided,
             has_residual=residual is not None,
             has_weight=has_weight,
@@ -377,6 +385,8 @@ def rms_norm_triton(
             single_pass=single_pass,
             block_d=block_d,
             norm_before_gate=norm_before_gate,
+            has_input_norm=has_input_norm,
+            has_input_norm_weight=has_input_norm and in_weight is not None,
             num_warps=num_warps,
         )
     return output
@@ -396,6 +406,7 @@ def rms_norm_impl(
     eps: float | None = None,
     weight_offset: float | None = None,
     residual: torch.Tensor | None = None,
+    input_norm: Norm | None = None,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Internal generalized single-stream RMSNorm dispatcher."""
@@ -408,10 +419,12 @@ def rms_norm_impl(
         weight_offset,
         residual,
         norm_before_gate=norm_before_gate,
+        input_norm=input_norm,
     )
     if x.device.type not in ("cuda", "meta"):
         raise ValueError(f"rms_norm requires a supported CUDA or ROCm GPU, got {x.device}")
-    all_tensors = tuple(t for t in (x, weight, gate, residual) if t is not None)
+    in_weight = None if input_norm is None else input_norm._weight
+    all_tensors = tuple(t for t in (x, weight, gate, residual, in_weight) if t is not None)
     needs_grad = torch.is_grad_enabled() and any(t.requires_grad for t in all_tensors)
     is_empty = x.numel() == 0
     if (x.device.type == "meta" or is_empty) and not needs_grad:
@@ -464,6 +477,7 @@ def rms_norm_impl(
                 eps=resolved_eps,
                 weight_offset=resolved_offset,
                 residual=residual,
+                input_norm=input_norm,
                 out=direct_out,
             )
 
@@ -476,6 +490,7 @@ def rms_norm_impl(
         eps=resolved_eps,
         weight_offset=resolved_offset,
         residual=residual,
+        input_norm=input_norm,
     )
 
 
@@ -489,8 +504,9 @@ def rms_norm(
     eps: float | None = None,
     weight_offset: float | None = None,
     residual: torch.Tensor | None = None,
+    input_norm: Norm | None = None,
 ) -> torch.Tensor:
-    """Apply FP32-accumulated single-stream RMSNorm with optional residual add and gating.
+    """Apply FP32-accumulated single-stream RMSNorm with optional sandwich norm and gating.
 
     Supports plain RMSNorm (``gate=None``), 1-D ``weight`` of shape ``[hidden_dim]``
     or 2-D per-group ``weight`` of shape ``[num_groups, hidden_dim]`` matching
@@ -501,7 +517,10 @@ def rms_norm(
     or multiplying by the gate before RMSNorm when ``norm_before_gate=False``; the
     in-place ``residual`` buffer always receives the ungated residual sum), and fused
     single-stream in-place residual addition (inference-only): ``residual`` has shape
-    matching ``input`` and is updated in place to ``(residual + input).to(residual.dtype)``.
+    matching ``input`` and is updated in place to ``(residual + input).to(residual.dtype)``,
+    or ``(residual + input_norm(input)).to(residual.dtype)`` when an ungated
+    :meth:`Norm.rms` ``input_norm`` is provided (sandwich post-norm + residual +
+    pre-norm in one GPU pass).
 
     For multi-stream residual updates and reads, use :func:`stream_step` and
     :func:`stream_combine`.
@@ -522,6 +541,7 @@ def rms_norm(
         eps=eps,
         weight_offset=weight_offset,
         residual=residual,
+        input_norm=input_norm,
     )
 
 

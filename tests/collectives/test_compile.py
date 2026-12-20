@@ -300,6 +300,10 @@ def test_hip_wide_storage_shares_specialization_with_small_mock_tensors() -> Non
         1e-5,
         0.0,
         0,
+        small_bf16,
+        1,
+        1e-5,
+        0.0,
         world_size=2,
         num_slots=2,
         block_k=4096,
@@ -314,6 +318,9 @@ def test_hip_wide_storage_shares_specialization_with_small_mock_tensors() -> Non
         has_norm_gate=False,
         gate_is_sigmoid=False,
         store_out=True,
+        has_input_norm=True,
+        has_input_norm_weight=True,
+        in_w_is_unit_stride=True,
     )
     _, f_wide, _ = fused_binder(
         wide_bf16,
@@ -336,6 +343,10 @@ def test_hip_wide_storage_shares_specialization_with_small_mock_tensors() -> Non
         1e-5,
         1.0,
         3_000_000_000,
+        wide_bf16,
+        1,
+        1e-5,
+        1.0,
         world_size=2,
         num_slots=2,
         block_k=4096,
@@ -350,6 +361,9 @@ def test_hip_wide_storage_shares_specialization_with_small_mock_tensors() -> Non
         has_norm_gate=False,
         gate_is_sigmoid=False,
         store_out=True,
+        has_input_norm=True,
+        has_input_norm_weight=True,
+        in_w_is_unit_stride=True,
     )
     assert f_small == f_wide
 
@@ -499,6 +513,10 @@ def test_all_reduce_fused_rows_kernel_compiles_zero_spills(
         "eps": "fp32",
         "weight_offset": "fp32",
         "timeout_ns": "i64",
+        "in_w_ptr": dtype_sig,
+        "in_sw": "i64",
+        "in_eps": "fp32",
+        "in_weight_offset": "fp32",
     }
     constexprs: dict[str, object] = {
         "world_size": world_size,
@@ -516,6 +534,9 @@ def test_all_reduce_fused_rows_kernel_compiles_zero_spills(
         "gate_is_sigmoid": False,
         "store_out": True,
         "norm_before_gate": norm_before_gate,
+        "has_input_norm": True,
+        "has_input_norm_weight": True,
+        "in_w_is_unit_stride": True,
     }
     source = ASTSource(
         collective_kernels.collective_all_reduce_fused_rows_kernel,

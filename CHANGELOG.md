@@ -7,6 +7,12 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Added
 
+- `piper_kernels.ops`, `piper_kernels.collectives`: added optional ungated
+  `input_norm: Norm | None = None` (`Norm.rms`, requiring `residual`) to `rms_norm`,
+  `prepare_input`, `linear_projections`, and `all_reduce`, fusing sandwich post-norm + in-place
+  FP32 residual add + pre-norm (and optional `all_reduce`, `norm_out`, ConvRot H4, and INT8
+  quantization) into a single GPU pass across NVIDIA (`sm80`–`sm121`) and AMD RDNA4
+  (`gfx1200`/`gfx1201`).
 - `piper_kernels.ops`: added optional FP32 `logit_scale: float | None = None` (`z * logit_scale`)
   and `logit_softcap: float | None = None` (`c * tanh(z / c)`) fusion on logit load to
   `top_k_top_p_sample`, `vocab_topk`, and `speculative_verify` (applied before bitmask, penalties,

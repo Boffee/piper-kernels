@@ -20,7 +20,7 @@ from piper_kernels._input_activations import (
     apply_activation,
     pack_activation_op_params,
 )
-from piper_kernels._rms_norm import NormGateType, rms_norm_impl
+from piper_kernels._rms_norm import NormGateType, apply_rms_norm_f32, rms_norm_impl
 from piper_kernels._triton import runtime
 from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
 from piper_kernels._triton.grid import can_fuse_all_reduce_rows
@@ -347,6 +347,7 @@ def _apply_norm_or_residual_fallback(
                     eps=norm_spec.eps,
                     weight_offset=norm_spec.weight_offset,
                     residual=norm_spec.residual,
+                    input_norm=norm_spec.input_norm,
                     out=direct_out,
                 )
             wrote_directly = direct_out is not None and out is direct_out
@@ -365,7 +366,12 @@ def _apply_norm_or_residual_fallback(
         ):
             return torch.empty(current.shape, dtype=current.dtype, device=current.device)
         with _autocast_disabled(current.device):
-            updated = (residual.to(torch.float32) + current.to(torch.float32)).to(residual.dtype)
+            delta_f32 = (
+                apply_rms_norm_f32(current.to(torch.float32), norm_spec.input_norm)
+                if norm_spec.input_norm is not None
+                else current.to(torch.float32)
+            )
+            updated = (residual.to(torch.float32) + delta_f32).to(residual.dtype)
             residual.copy_(updated)
             current = updated
     if norm_spec.gate is not None:
@@ -380,7 +386,7 @@ def apply_collective_norm_or_residual(
     collective_spec: CollectiveSpec | None,
     norm_spec: NormSpec | None,
 ) -> torch.Tensor:
-    """Apply optional collective all-reduce, residual add, RMSNorm, and input gate."""
+    """Apply optional collective all-reduce, sandwich norm, residual add, RMSNorm, and gate."""
     if collective_spec is None:
         return input if norm_spec is None else _apply_norm_or_residual_fallback(input, norm_spec)
     mb = collective_spec.mailbox
@@ -398,6 +404,7 @@ def apply_collective_norm_or_residual(
             input,
             mb,
             residual=norm_spec.residual,
+            input_norm=norm_spec.input_norm,
             timeout_ns=collective_spec.timeout_ns,
         )
         return (
@@ -414,6 +421,7 @@ def apply_collective_norm_or_residual(
         mb,
         out=out_arg,
         residual=norm_spec.residual,
+        input_norm=norm_spec.input_norm,
         norm=norm_spec.norm,
         timeout_ns=collective_spec.timeout_ns,
     )
@@ -527,6 +535,7 @@ def _try_fused_convrot_int8_collective(
             is_p2p_push=mb.transport == "p2p_push",
             timeout_ns=collective_spec.timeout_ns,
             residual_2d=res_2d,
+            input_norm=None if norm_spec is None else norm_spec.input_norm,
             has_rms_norm=False if norm_spec is None else norm_spec.has_rms_norm,
             norm_weight=None if norm_spec is None else norm_spec.weight,
             norm_eps=1e-6 if norm_spec is None else norm_spec.eps,
@@ -597,7 +606,13 @@ def _try_fused_convrot_int8_norm(
     if triton_ok and not is_compiling:
         read_tensors = tuple(
             t
-            for t in (input, norm_spec.weight, norm_spec.gate, input_scale_source)
+            for t in (
+                input,
+                norm_spec.weight,
+                norm_spec.input_norm_weight,
+                norm_spec.gate,
+                input_scale_source,
+            )
             if t is not None
         )
         if any(t.is_neg() or t.is_conj() for t in read_tensors):
@@ -646,6 +661,7 @@ def _try_fused_convrot_int8_norm(
             inp_2d,
             group_size,
             residual_2d=res_2d,
+            input_norm=norm_spec.input_norm,
             has_rms_norm=norm_spec.has_rms_norm,
             norm_weight=n_weight,
             norm_eps=norm_spec.eps,

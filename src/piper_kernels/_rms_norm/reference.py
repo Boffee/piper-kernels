@@ -7,13 +7,28 @@ from contextlib import AbstractContextManager, nullcontext
 import torch
 from torch.nn import functional as F  # noqa: N812
 
-from .validation import NormGateType
+from .validation import Norm, NormGateType
 
 
 def _autocast_disabled(device: torch.device) -> AbstractContextManager[object]:
     if torch.amp.is_autocast_available(device.type):
         return torch.amp.autocast(device_type=device.type, enabled=False)
     return nullcontext()
+
+
+def apply_rms_norm_f32(x_f32: torch.Tensor, norm: Norm) -> torch.Tensor:
+    """Apply ungated FP32 RMSNorm from a validated ``Norm.rms`` config."""
+    inv_rms = torch.rsqrt(x_f32.pow(2).mean(dim=-1, keepdim=True) + norm._eps_value)
+    out = x_f32 * inv_rms
+    weight = norm._weight
+    if weight is not None:
+        scale = weight.to(device=x_f32.device, dtype=torch.float32)
+        offset = norm._weight_offset_value
+        # Avoid branching on SymFloat under torch.compile(dynamic=True).
+        if torch.compiler.is_compiling() or isinstance(offset, torch.SymFloat) or offset != 0.0:
+            scale = scale + offset
+        out = out * scale
+    return out
 
 
 def rms_norm_reference(
@@ -26,8 +41,9 @@ def rms_norm_reference(
     eps: float = 1e-6,
     weight_offset: float = 0.0,
     residual: torch.Tensor | None = None,
+    input_norm: Norm | None = None,
 ) -> torch.Tensor:
-    """Portable FP32-accumulated reference for plain, grouped, gated, and residual-add RMSNorm."""
+    """Portable FP32-accumulated reference for plain, grouped, gated, and sandwich-norm RMSNorm."""
     with _autocast_disabled(x.device):
         if x.numel() == 0:
             out = x.new_zeros(x.shape, dtype=torch.float32)
@@ -39,12 +55,13 @@ def rms_norm_reference(
                 out = out + gate.to(torch.float32) * 0.0
             return out.to(x.dtype)
 
+        x_f32 = x.to(torch.float32)
+        if input_norm is not None:
+            x_f32 = apply_rms_norm_f32(x_f32, input_norm)
         if residual is not None:
-            updated = (residual.to(torch.float32) + x.to(torch.float32)).to(residual.dtype)
+            updated = (residual.to(torch.float32) + x_f32).to(residual.dtype)
             residual.copy_(updated)
             x_f32 = updated.to(torch.float32)
-        else:
-            x_f32 = x.to(torch.float32)
         gate_act: torch.Tensor | None = None
         if gate is not None:
             gate_f32 = gate.to(torch.float32)
@@ -66,5 +83,6 @@ def rms_norm_reference(
 
 __all__ = [
     "NormGateType",
+    "apply_rms_norm_f32",
     "rms_norm_reference",
 ]

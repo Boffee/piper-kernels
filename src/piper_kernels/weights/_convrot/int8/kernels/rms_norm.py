@@ -9,7 +9,11 @@ from __future__ import annotations
 import triton
 import triton.language as tl
 
-from piper_kernels._rms_norm.kernels import eval_norm_gate
+from piper_kernels._rms_norm.kernels import (
+    apply_rms_norm_residual_tile,
+    eval_norm_gate,
+    load_scaled_optional_residual_tile,
+)
 from piper_kernels._triton.collectives import (
     _advance_step,
     _all_reduce_canonical_sum,
@@ -20,25 +24,6 @@ from piper_kernels._triton.primitives import gdc_launch_dependents, int8_scale_f
 from piper_kernels.weights._convrot.kernels import rotate_hadamard_groups
 
 from .quantize import quantize_int8
-
-
-@triton.jit
-def _load_and_update_residual(
-    x_ptr,
-    res_ptr,
-    x_row_off,
-    r_row_off,
-    offs_i64,
-    mask,
-    has_residual: tl.constexpr,
-):
-    vals = tl.load(x_ptr + x_row_off + offs_i64, mask=mask, other=0.0).to(tl.float32)
-    if has_residual:
-        r_vals = tl.load(res_ptr + r_row_off + offs_i64, mask=mask, other=0.0).to(tl.float32)
-        h_vals = (vals + r_vals).to(res_ptr.dtype.element_ty)
-        tl.store(res_ptr + r_row_off + offs_i64, h_vals, mask=mask)
-        vals = h_vals.to(tl.float32)
-    return vals
 
 
 @triton.jit
@@ -97,15 +82,18 @@ def _norm_rotate_quantize_tile(
     static_scale_ptr,
     row,
     row_width,
-    r_row_off,
-    g_row_off,
-    n_row_off,
-    out_row_off,
+    r_row_stride,
+    g_row_stride,
+    n_row_stride,
     offs_i64,
     sw,
     mask,
     eps,
     weight_offset,
+    in_w_ptr,
+    in_sw,
+    in_eps,
+    in_weight_offset,
     group_size: tl.constexpr,
     has_residual: tl.constexpr,
     has_rms_norm: tl.constexpr,
@@ -121,17 +109,36 @@ def _norm_rotate_quantize_tile(
     gate_broadcast_width: tl.constexpr = 1,
     use_warp32: tl.constexpr = False,
     norm_before_gate: tl.constexpr = True,
+    has_input_norm: tl.constexpr = False,
+    has_input_norm_weight: tl.constexpr = False,
+    in_w_is_unit_stride: tl.constexpr = False,
 ):
-    """Apply optional residual add, RMSNorm, optional gate, ConvRot, and INT8 quantize."""
-    if has_residual:
-        r_vals = tl.load(res_ptr + r_row_off + offs_i64, mask=mask, other=0.0).to(tl.float32)
-        h_vals = (vals + r_vals).to(res_ptr.dtype.element_ty)
-        tl.store(res_ptr + r_row_off + offs_i64, h_vals, mask=mask)
-        vals = h_vals.to(tl.float32)
+    """Apply optional input norm, residual add, RMSNorm, gate, ConvRot, and INT8 quantize."""
+    vals = apply_rms_norm_residual_tile(
+        vals,
+        res_ptr,
+        row * r_row_stride,
+        in_w_ptr,
+        offs_i64,
+        in_sw,
+        mask,
+        row_width,
+        in_eps,
+        in_weight_offset,
+        has_input_norm=has_input_norm,
+        has_input_norm_weight=has_input_norm_weight,
+        has_residual=has_residual,
+        in_w_is_unit_stride=in_w_is_unit_stride,
+    )
     if has_rms_norm:
         if has_norm_gate and not norm_before_gate:
             vals = vals * _load_norm_gate_act(
-                gate_ptr, g_row_off, offs_i64, mask, gate_is_sigmoid, gate_broadcast_width
+                gate_ptr,
+                row * g_row_stride,
+                offs_i64,
+                mask,
+                gate_is_sigmoid,
+                gate_broadcast_width,
             )
         vals = tl.where(mask, vals, 0.0)
         inv_rms = tl.rsqrt(tl.sum(vals * vals, axis=0) / tl.cast(row_width, tl.float32) + eps)
@@ -142,7 +149,7 @@ def _norm_rotate_quantize_tile(
             w_ptr,
             w_group_off,
             gate_ptr,
-            g_row_off,
+            row * g_row_stride,
             offs_i64,
             sw,
             mask,
@@ -155,7 +162,7 @@ def _norm_rotate_quantize_tile(
         )
         if has_norm_out:
             tl.store(
-                norm_out_ptr + n_row_off + offs_i64,
+                norm_out_ptr + row * n_row_stride + offs_i64,
                 vals.to(norm_out_ptr.dtype.element_ty),
                 mask=mask,
             )
@@ -175,7 +182,7 @@ def _norm_rotate_quantize_tile(
         row_amax = tl.max(tl.abs(rotated), axis=0)
         scale = tl.maximum(int8_scale_from_max(row_amax, reciprocal_scale), 1e-30)
     quantized = quantize_int8(rotated, scale)
-    tl.store(q_ptr + out_row_off + offs_i64, quantized, mask=mask)
+    tl.store(q_ptr + row * tl.cast(row_width, tl.int64) + offs_i64, quantized, mask=mask)
     tl.store(scale_ptr + row, scale)
 
 
@@ -200,6 +207,10 @@ def _rms_norm_rotate_quantize_two_pass(
     sw,
     eps,
     weight_offset,
+    in_w_ptr,
+    in_sw,
+    in_eps,
+    in_weight_offset,
     group_size: tl.constexpr,
     has_residual: tl.constexpr,
     has_rms_norm: tl.constexpr,
@@ -215,18 +226,42 @@ def _rms_norm_rotate_quantize_two_pass(
     gate_broadcast_width: tl.constexpr = 1,
     use_warp32: tl.constexpr = False,
     norm_before_gate: tl.constexpr = True,
+    has_input_norm: tl.constexpr = False,
+    has_input_norm_weight: tl.constexpr = False,
 ):
     # Linearity of Hadamard rotation lets Pass 1 measure the unnormalized rotated row maximum
     # alongside sum_sq, then scale by inv_rms once before Pass 2 quantizes.
+    chunk_offsets = tl.arange(0, block_k)
+    in_inv_rms = tl.full((), 1.0, dtype=tl.float32)
+    if has_input_norm:
+        in_sum_sq = tl.full((), 0.0, dtype=tl.float32)
+        for chunk_start in range(0, row_width, block_k):
+            offs = chunk_start + chunk_offsets
+            offs_i64 = offs.to(tl.int64)
+            mask = offs < row_width
+            x_tile = tl.load(x_ptr + x_row_off + offs_i64, mask=mask, other=0.0).to(tl.float32)
+            in_sum_sq += tl.sum(x_tile * x_tile, axis=0)
+        in_inv_rms = tl.rsqrt(in_sum_sq / row_width + in_eps)
     sum_sq = tl.full((), 0.0, dtype=tl.float32)
     row_amax = tl.full((), 0.0, dtype=tl.float32)
-    chunk_offsets = tl.arange(0, block_k)
     for chunk_start in range(0, row_width, block_k):
         offs = chunk_start + chunk_offsets
         offs_i64 = offs.to(tl.int64)
         mask = offs < row_width
-        vals = _load_and_update_residual(
-            x_ptr, res_ptr, x_row_off, r_row_off, offs_i64, mask, has_residual
+        vals = load_scaled_optional_residual_tile(
+            x_ptr,
+            res_ptr,
+            in_w_ptr,
+            x_row_off,
+            r_row_off,
+            offs_i64,
+            in_sw,
+            mask,
+            in_inv_rms,
+            in_weight_offset,
+            has_input_norm=has_input_norm,
+            has_input_norm_weight=has_input_norm_weight,
+            has_residual=has_residual,
         )
         if has_rms_norm:
             if has_norm_gate and not norm_before_gate:
@@ -446,6 +481,10 @@ def convrot_int8_rms_norm_rotate_quantize_rows_kernel(
     sn_row,
     eps,
     weight_offset,
+    in_w_ptr,
+    in_sw,
+    in_eps,
+    in_weight_offset,
     group_size: tl.constexpr,
     has_residual: tl.constexpr,
     has_rms_norm: tl.constexpr,
@@ -467,8 +506,10 @@ def convrot_int8_rms_norm_rotate_quantize_rows_kernel(
     use_warp32: tl.constexpr = False,
     pdl_launch_dependents: tl.constexpr = False,
     norm_before_gate: tl.constexpr = True,
+    has_input_norm: tl.constexpr = False,
+    has_input_norm_weight: tl.constexpr = False,
 ):
-    """Fuse optional in-place residual add, RMSNorm, input gate, ConvRot, and INT8 quantize."""
+    """Fuse optional sandwich RMSNorm, residual add, input gate, ConvRot, and INT8 quantize."""
     gdc_launch_dependents(pdl_launch_dependents, 8)
     row = tl.program_id(0).to(tl.int64)
     if row >= rows:
@@ -548,6 +589,13 @@ def convrot_int8_rms_norm_rotate_quantize_rows_kernel(
             offs_i64 = offs.to(tl.int64)
             mask = offs < aligned_width
             vals = tl.load(x_ptr + x_row_off + offs_i64, mask=mask, other=0.0).to(tl.float32)
+            r_row_stride = width_i64 if all_row_contiguous else tl.cast(sr_row, tl.int64)
+            g_row_stride = (
+                (width_i64 if gate_broadcast_width == 1 else (width_i64 // gate_broadcast_width))
+                if all_row_contiguous
+                else tl.cast(sg_row, tl.int64)
+            )
+            n_row_stride = width_i64 if all_row_contiguous else tl.cast(sn_row, tl.int64)
             _norm_rotate_quantize_tile(
                 vals,
                 res_ptr,
@@ -560,15 +608,18 @@ def convrot_int8_rms_norm_rotate_quantize_rows_kernel(
                 static_scale_ptr,
                 row,
                 aligned_width,
-                r_row_off,
-                g_row_off,
-                n_row_off,
-                out_row_off,
+                r_row_stride,
+                g_row_stride,
+                n_row_stride,
                 offs_i64,
                 sw,
                 mask,
                 eps,
                 weight_offset,
+                in_w_ptr,
+                in_sw,
+                in_eps,
+                in_weight_offset,
                 group_size=group_size,
                 has_residual=has_residual,
                 has_rms_norm=has_rms_norm,
@@ -584,6 +635,8 @@ def convrot_int8_rms_norm_rotate_quantize_rows_kernel(
                 gate_broadcast_width=gate_broadcast_width,
                 use_warp32=use_warp32,
                 norm_before_gate=norm_before_gate,
+                has_input_norm=has_input_norm,
+                has_input_norm_weight=has_input_norm_weight,
             )
         else:
             _rms_norm_rotate_quantize_two_pass(
@@ -606,6 +659,10 @@ def convrot_int8_rms_norm_rotate_quantize_rows_kernel(
                 sw,
                 eps,
                 weight_offset,
+                in_w_ptr,
+                in_sw,
+                in_eps,
+                in_weight_offset,
                 group_size=group_size,
                 has_residual=has_residual,
                 has_rms_norm=has_rms_norm,
@@ -621,6 +678,8 @@ def convrot_int8_rms_norm_rotate_quantize_rows_kernel(
                 gate_broadcast_width=gate_broadcast_width,
                 use_warp32=use_warp32,
                 norm_before_gate=norm_before_gate,
+                has_input_norm=has_input_norm,
+                has_input_norm_weight=has_input_norm_weight,
             )
 
 
@@ -648,6 +707,8 @@ def convrot_int8_rms_norm_rotate_quantize_rows_kernel(
         "sg_row",
         "sn_row",
         "timeout_ns",
+        "in_w_ptr",
+        "in_sw",
     ),
 )
 def convrot_int8_all_reduce_rms_norm_rotate_quantize_rows_kernel(
@@ -675,6 +736,10 @@ def convrot_int8_all_reduce_rms_norm_rotate_quantize_rows_kernel(
     eps,
     weight_offset,
     timeout_ns: tl.int64,
+    in_w_ptr,
+    in_sw: tl.int64,
+    in_eps,
+    in_weight_offset,
     group_size: tl.constexpr,
     world_size: tl.constexpr,
     num_slots: tl.constexpr,
@@ -695,8 +760,11 @@ def convrot_int8_all_reduce_rms_norm_rotate_quantize_rows_kernel(
     use_warp32: tl.constexpr = False,
     pdl_launch_dependents: tl.constexpr = False,
     norm_before_gate: tl.constexpr = True,
+    has_input_norm: tl.constexpr = False,
+    has_input_norm_weight: tl.constexpr = False,
+    in_w_is_unit_stride: tl.constexpr = False,
 ):
-    """Single-CTA-per-row fused ``all_reduce (+ residual) (+ rms_norm) + ConvRot + INT8``."""
+    """Single-CTA/row fused ``all_reduce + sandwich norm + ConvRot + INT8``."""
     if tl.load(state_ptr + 2) != 0:
         return
 
@@ -763,15 +831,18 @@ def convrot_int8_all_reduce_rms_norm_rotate_quantize_rows_kernel(
             static_scale_ptr,
             row,
             row_width,
-            row * sr_row,
-            row * sg_row,
-            row * sn_row,
-            x_row_off,
+            sr_row,
+            sg_row,
+            sn_row,
             offs,
             sw,
             mask,
             eps,
             weight_offset,
+            in_w_ptr,
+            in_sw,
+            in_eps,
+            in_weight_offset,
             group_size=group_size,
             has_residual=has_residual,
             has_rms_norm=has_rms_norm,
@@ -786,6 +857,9 @@ def convrot_int8_all_reduce_rms_norm_rotate_quantize_rows_kernel(
             reciprocal_scale=reciprocal_scale,
             use_warp32=use_warp32,
             norm_before_gate=norm_before_gate,
+            has_input_norm=has_input_norm,
+            has_input_norm_weight=has_input_norm_weight,
+            in_w_is_unit_stride=in_w_is_unit_stride,
         )
     else:
         tl.atomic_store(state_ptr + 2, base_step, sem="release", scope="gpu")

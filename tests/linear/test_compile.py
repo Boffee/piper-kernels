@@ -110,6 +110,10 @@ def test_fused_norm_rotate_quantize_kernel_compiles_zero_spills(
         "sn_row": "i64",
         "eps": "fp32",
         "weight_offset": "fp32",
+        "in_w_ptr": "*bf16",
+        "in_sw": "i64",
+        "in_eps": "fp32",
+        "in_weight_offset": "fp32",
     }
     constexprs: dict[str, object] = {
         "group_size": 256 if has_rms_norm else 64,
@@ -133,6 +137,8 @@ def test_fused_norm_rotate_quantize_kernel_compiles_zero_spills(
         "gate_broadcast_width": gate_broadcast_width,
         "use_warp32": False,
         "pdl_launch_dependents": target.backend == "cuda" and int(target.arch) >= 100,
+        "has_input_norm": has_rms_norm and not is_grouped_weight,
+        "has_input_norm_weight": has_rms_norm and not is_grouped_weight,
     }
     source = ASTSource(
         int8_kernels.convrot_int8_rms_norm_rotate_quantize_rows_kernel, sig, constexprs=constexprs
@@ -187,10 +193,14 @@ def test_fused_norm_rotate_quantize_dynamic_matches_eager_codegen(
         "sn_row": "i32",
         "eps": "fp32",
         "weight_offset": "fp32",
+        "in_w_ptr": "*bf16",
+        "in_eps": "fp32",
+        "in_weight_offset": "fp32",
     }
     constexprs: dict[str, object] = {
         "num_groups": 1,
         "sw": 1,
+        "in_sw": 1,
         "group_size": 256,
         "has_residual": True,
         "has_rms_norm": True,
@@ -212,11 +222,14 @@ def test_fused_norm_rotate_quantize_dynamic_matches_eager_codegen(
         "gate_broadcast_width": 1,
         "use_warp32": False,
         "pdl_launch_dependents": target.backend == "cuda" and int(target.arch) >= 100,
+        "has_input_norm": True,
+        "has_input_norm_weight": True,
     }
     # Inductor dynamic=True marks pointer alignment only, omitting divisibility on SymInt widths.
-    dynamic_attrs = {(i,): [["tt.divisibility", 16]] for i in (0, 1, 2, 3, 4, 5, 6, 7, 14)}
+    dynamic_attrs = {(i,): [["tt.divisibility", 16]] for i in (0, 1, 2, 3, 4, 5, 6, 7, 14, 20)}
     eager_attrs = {
-        (i,): [["tt.divisibility", 16]] for i in (0, 1, 2, 3, 4, 5, 6, 7, 9, 11, 12, 13, 14, 16, 17)
+        (i,): [["tt.divisibility", 16]]
+        for i in (0, 1, 2, 3, 4, 5, 6, 7, 9, 11, 12, 13, 14, 16, 17, 20)
     }
     dynamic_source = ASTSource(
         int8_kernels.convrot_int8_rms_norm_rotate_quantize_rows_kernel,
@@ -286,6 +299,10 @@ def test_all_reduce_rms_norm_rotate_quantize_kernel_compiles_zero_spills(
         "eps": "fp32",
         "weight_offset": "fp32",
         "timeout_ns": "i64",
+        "in_w_ptr": "*bf16",
+        "in_sw": "i64",
+        "in_eps": "fp32",
+        "in_weight_offset": "fp32",
     }
     constexprs: dict[str, object] = {
         "group_size": 256,
@@ -308,6 +325,9 @@ def test_all_reduce_rms_norm_rotate_quantize_kernel_compiles_zero_spills(
         "reciprocal_scale": target.backend == "hip",
         "use_warp32": block_k <= 4096,
         "pdl_launch_dependents": target.backend == "cuda" and target.arch >= 120,
+        "has_input_norm": True,
+        "has_input_norm_weight": True,
+        "in_w_is_unit_stride": True,
     }
     source = ASTSource(
         int8_kernels.convrot_int8_all_reduce_rms_norm_rotate_quantize_rows_kernel,

@@ -80,6 +80,10 @@ def test_rms_norm_kernel_compiles_zero_spills(
         "sy_row": "i64",
         "eps": "fp32",
         "weight_offset": "fp32",
+        "in_w_ptr": out_ty,
+        "in_sw": "i64",
+        "in_eps": "fp32",
+        "in_weight_offset": "fp32",
     }
     constexprs: dict[str, object] = {
         "is_2d_strided": False,
@@ -92,6 +96,8 @@ def test_rms_norm_kernel_compiles_zero_spills(
         "norm_before_gate": True,
         "single_pass": single_pass,
         "block_d": block_d,
+        "has_input_norm": not fp32_x_to_fp16,
+        "has_input_norm_weight": not fp32_x_to_fp16,
     }
     source = ASTSource(rms_norm_kernel, sig, constexprs=constexprs)
     compile_and_assert_zero_spills(source, target, {"num_warps": num_warps})

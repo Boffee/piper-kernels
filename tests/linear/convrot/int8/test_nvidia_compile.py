@@ -1804,6 +1804,13 @@ def test_nvidia_warp32_fused_norm_prepare_compiles_without_spills_or_rotation_sm
         "pdl_launch_dependents": architecture >= 100,
         **flags,
     }
+    has_in = bool(constexprs["has_residual"]) and not bool(constexprs["is_grouped_weight"])
+    constexprs.update(
+        {
+            "has_input_norm": has_in,
+            "has_input_norm_weight": has_in,
+        }
+    )
     source = ASTSource(
         kernels_weights.convrot_int8_rms_norm_rotate_quantize_rows_kernel,
         {
@@ -1827,9 +1834,13 @@ def test_nvidia_warp32_fused_norm_prepare_compiles_without_spills_or_rotation_sm
             "sn_row": "i32",
             "eps": "fp32",
             "weight_offset": "fp32",
+            "in_w_ptr": dtype,
+            "in_sw": "i32",
+            "in_eps": "fp32",
+            "in_weight_offset": "fp32",
         },
         constexprs=constexprs,
-        attrs={(i,): [["tt.divisibility", 16]] for i in range(8)},
+        attrs={(i,): [["tt.divisibility", 16]] for i in (*range(8), 20)},
     )
     tile_elems = block_g * block_k
     compiled = compile_and_assert_zero_spills(

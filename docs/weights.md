@@ -523,8 +523,11 @@ q, k, v = linear_projections(x, [(w_q, b_q), (w_k, b_k), (w_v, b_v)])
   activation, rotation, and quantization into a single preparation pass where supported.
 - `prepare_input` (for both 2-D linear and 3-D stacked MoE weights) and `linear_projections` also
   accept optional fused pre-norm (`norm=Norm.rms(...)`, supporting optional `weight`, `eps`,
-  `weight_offset`, `gate`, `gate_type`, and `norm_before_gate`) and in-place residual-add
-  (`residual`) parameters, mutually exclusive with `activation` and `input_gate`, or optional
+  `weight_offset`, `gate`, `gate_type`, and `norm_before_gate`), in-place residual-add
+  (`residual`), and optional pre-residual sandwich norm (`input_norm=Norm.rms(...)`, ungated 1-D
+  weight or weightless, requiring `residual` and mutually exclusive with 2-D grouped `norm`)
+  parameters, mutually exclusive with `activation` and `input_gate` (`residual` + `input_norm`
+  still composes with `input_gate` when `norm=None`), or optional
   ungated input gating (`input_gate`, `input_gate_type` in `{"sigmoid", "silu"}`, defaulting to
   `"sigmoid"`, mutually exclusive with `norm` and `activation`) as well as optional GPU collective
   parameters (`mailbox`, `collective_timeout_ns`) for single-node tensor parallelism
@@ -541,25 +544,27 @@ q, k, v = linear_projections(x, [(w_q, b_q), (w_k, b_k), (w_v, b_v)])
   group independently over `H` and compose with both per-group weights `[out, H]` and flattened
   weights `[out, G * H]` (accepting either `[..., G, H]` or flattened `[..., G * H]` inputs). When
   `residual` is provided (inference-only), `residual` is updated in place to
-  `(residual.float() + x.float()).to(residual.dtype)` (where `x` is the all-reduced tensor when
-  `mailbox` is provided) before normalization and encoding, matching
-  `piper_kernels.ops.rms_norm(..., residual=residual)` (`residual` and `norm_out` must have no internal
-  element aliasing and must not overlap weights, biases, `Norm.rms` `weight` or `gate`, each other, or
-  partially-overlapping views of `input`; an identical full alias with `input` is allowed). On
-  supported GPUs, 2-D and 3-D `ConvRotInt8Tensor` and `ConvRotTrellisTensor` weights
-  fuse `(residual_add +) rms_norm (+ gate + norm_out) + ConvRot + INT8 quantize` into a single
-  Triton kernel (including grouped `[G, H]` per-group rows and single-pass flattened rows where
-  `H % group_size == 0` and `next_pow2(G) * max(group_size, next_pow2(H)) <= 8192`, composing
+  `(residual.float() + x.float()).to(residual.dtype)`—or
+  `(residual.float() + input_norm(x)).to(residual.dtype)` when `input_norm` is supplied (where `x`
+  is the all-reduced tensor when `mailbox` is provided)—before normalization and encoding, matching
+  `piper_kernels.ops.rms_norm(..., residual=residual, input_norm=input_norm)` (`residual` and
+  `norm_out` must have no internal element aliasing and must not overlap weights, biases,
+  `input_norm` or `norm` weights/gates, each other, or partially-overlapping views of `input`; an
+  identical full alias with `input` is allowed). On supported GPUs, 2-D and 3-D
+  `ConvRotInt8Tensor` and `ConvRotTrellisTensor` weights fuse
+  `(input_norm + residual_add +) rms_norm (+ gate + norm_out) + ConvRot + INT8 quantize` into a
+  single Triton kernel (including grouped `[G, H]` per-group rows and single-pass flattened rows
+  where `H % group_size == 0` and `next_pow2(G) * max(group_size, next_pow2(H)) <= 8192`, composing
   grouped `rms_norm` + `prepare_input` for wider or non-divisible grouped rows), and when `mailbox`
   is supplied for decode shapes fitting one mailbox slot (`rows <= mailbox.specs.max_blocks`,
-  `K <= 8192`), fuse all five stages (`all_reduce` through INT8 quantization) into one 1-CTA-per-row
+  `K <= 8192`), fuse all stages (`all_reduce` through INT8 quantization) into one 1-CTA-per-row
   kernel with transparent two-kernel fallback for wider/prefill shapes. Heterogeneous
-  `linear_projections` apply the collective, residual update, and RMSNorm once up front so
-  `residual` is never double-added. Precompile mailbox-backed decode calls before the startup host
-  barrier with `with mailbox.warmup_only():`.
+  `linear_projections` apply the collective, input norm, residual update, and RMSNorm once up front
+  so `residual` is never double-added. Precompile mailbox-backed decode calls before the startup
+  host barrier with `with mailbox.warmup_only():`.
 - For multi-stream residuals and Hyper-Connections, `piper_kernels.ops.rms_norm` stays strictly
   single-stream (supporting 1-D `weight: [H]` or grouped 2-D `weight: [G, H]`, `weight_offset`,
-  gating, and single-stream in-place `residual`), while multi-stream execution lives in:
+  gating, single-stream in-place `residual`, and optional sandwich `input_norm=Norm.rms(...)`), while multi-stream execution lives in:
   - `piper_kernels.ops.stream_combine(streams, h_pre, *, norm=None)`: FP32-accumulated linear
     stream read `sum_g(h_pre[..., g] * streams[..., g, :])` over `[..., G, H]` supporting both
     static `[G]` and per-token `[..., G]` weights with optional fused ungated `Norm.rms(...)`.

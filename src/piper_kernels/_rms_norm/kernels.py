@@ -10,23 +10,108 @@ import triton.language as tl
 
 
 @triton.jit
-def _load_optional_residual(
-    x_ptr,
+def _scale_and_add_residual_tile(
+    vals,
     res_ptr,
-    x_row_off,
     r_row_off,
-    offs_d,
-    d_mask,
+    in_w_ptr,
+    offs,
+    in_sw,
+    mask,
+    in_inv_rms,
+    in_weight_offset,
+    has_input_norm: tl.constexpr,
+    has_input_norm_weight: tl.constexpr,
+    in_w_is_unit_stride: tl.constexpr,
     has_residual: tl.constexpr,
 ):
-    """Load an input tile in FP32 with optional single-stream in-place residual addition."""
-    x_val = tl.load(x_ptr + x_row_off + offs_d, mask=d_mask, other=0.0).to(tl.float32)
+    """Apply optional precomputed input RMSNorm scaling and in-place residual add to ``vals``."""
+    if has_input_norm:
+        vals = vals * in_inv_rms
+        if has_input_norm_weight:
+            in_w_offs = offs if in_w_is_unit_stride else (offs * in_sw)
+            in_w = tl.load(in_w_ptr + in_w_offs, mask=mask, other=0.0).to(tl.float32)
+            vals = vals * (in_w + in_weight_offset)
     if has_residual:
-        r_val = tl.load(res_ptr + r_row_off + offs_d, mask=d_mask, other=0.0).to(tl.float32)
-        h_val = (r_val + x_val).to(res_ptr.dtype.element_ty)
-        tl.store(res_ptr + r_row_off + offs_d, h_val, mask=d_mask)
-        x_val = h_val.to(tl.float32)
-    return x_val
+        r_vals = tl.load(res_ptr + r_row_off + offs, mask=mask, other=0.0).to(tl.float32)
+        h_vals = (r_vals + vals).to(res_ptr.dtype.element_ty)
+        tl.store(res_ptr + r_row_off + offs, h_vals, mask=mask)
+        vals = h_vals.to(tl.float32)
+    return vals
+
+
+@triton.jit
+def apply_rms_norm_residual_tile(
+    vals,
+    res_ptr,
+    r_row_off,
+    in_w_ptr,
+    offs,
+    in_sw,
+    mask,
+    row_width,
+    in_eps,
+    in_weight_offset,
+    has_input_norm: tl.constexpr,
+    has_input_norm_weight: tl.constexpr,
+    has_residual: tl.constexpr,
+    in_w_is_unit_stride: tl.constexpr = False,
+):
+    """Apply optional single-pass FP32 input RMSNorm and in-place residual add to a row tile."""
+    in_inv_rms = tl.full((), 1.0, dtype=tl.float32)
+    if has_input_norm:
+        vals = tl.where(mask, vals, 0.0)
+        in_inv_rms = tl.rsqrt(tl.sum(vals * vals, axis=0) / tl.cast(row_width, tl.float32) + in_eps)
+    return _scale_and_add_residual_tile(
+        vals,
+        res_ptr,
+        r_row_off,
+        in_w_ptr,
+        offs,
+        in_sw,
+        mask,
+        in_inv_rms,
+        in_weight_offset,
+        has_input_norm=has_input_norm,
+        has_input_norm_weight=has_input_norm_weight,
+        in_w_is_unit_stride=in_w_is_unit_stride,
+        has_residual=has_residual,
+    )
+
+
+@triton.jit
+def load_scaled_optional_residual_tile(
+    x_ptr,
+    res_ptr,
+    in_w_ptr,
+    x_row_off,
+    r_row_off,
+    offs,
+    in_sw,
+    mask,
+    in_inv_rms,
+    in_weight_offset,
+    has_input_norm: tl.constexpr,
+    has_input_norm_weight: tl.constexpr,
+    has_residual: tl.constexpr,
+):
+    """Load an FP32 tile with precomputed two-pass input RMSNorm scaling and residual add."""
+    vals = tl.load(x_ptr + x_row_off + offs, mask=mask, other=0.0).to(tl.float32)
+    return _scale_and_add_residual_tile(
+        vals,
+        res_ptr,
+        r_row_off,
+        in_w_ptr,
+        offs,
+        in_sw,
+        mask,
+        in_inv_rms,
+        in_weight_offset,
+        has_input_norm=has_input_norm,
+        has_input_norm_weight=has_input_norm_weight,
+        in_w_is_unit_stride=False,
+        has_residual=has_residual,
+    )
 
 
 @triton.jit
@@ -135,6 +220,10 @@ def rms_norm_kernel(
     sy_row,
     eps,
     weight_offset,
+    in_w_ptr,
+    in_sw,
+    in_eps,
+    in_weight_offset,
     is_2d_strided: tl.constexpr,
     has_residual: tl.constexpr,
     has_weight: tl.constexpr,
@@ -145,8 +234,10 @@ def rms_norm_kernel(
     single_pass: tl.constexpr,
     block_d: tl.constexpr,
     norm_before_gate: tl.constexpr = True,
+    has_input_norm: tl.constexpr = False,
+    has_input_norm_weight: tl.constexpr = False,
 ):
-    """Apply FP32-accumulated single-stream RMSNorm with optional residual add and gating."""
+    """Apply FP32-accumulated single-stream RMSNorm with optional sandwich norm and gating."""
     row = tl.program_id(0).to(tl.int64)
     y_row_off = row * sy_row
     x_row_off, r_row_off, g_row_off, w_group_off = _resolve_rms_norm_row_offsets(
@@ -172,14 +263,21 @@ def rms_norm_kernel(
     if single_pass:
         offs_d = tl.arange(0, block_d).to(tl.int64)
         d_mask = offs_d < hidden_dim
-        x_val = _load_optional_residual(
-            x_ptr,
+        x_val = tl.load(x_ptr + x_row_off + offs_d, mask=d_mask, other=0.0).to(tl.float32)
+        x_val = apply_rms_norm_residual_tile(
+            x_val,
             res_ptr,
-            x_row_off,
             r_row_off,
+            in_w_ptr,
             offs_d,
+            in_sw,
             d_mask,
-            has_residual,
+            hidden_dim,
+            in_eps,
+            in_weight_offset,
+            has_input_norm=has_input_norm,
+            has_input_norm_weight=has_input_norm_weight,
+            has_residual=has_residual,
         )
         if has_gate and not norm_before_gate:
             x_val = x_val * _load_gate_act(gate_ptr, g_row_off, offs_d, d_mask, gate_is_sigmoid)
@@ -201,19 +299,34 @@ def rms_norm_kernel(
         )
         tl.store(y_ptr + y_row_off + offs_d, out.to(y_ptr.dtype.element_ty), mask=d_mask)
     else:
-        # Two-pass reduction for very wide hidden dimensions (hidden_dim > _SINGLE_PASS_MAX_DIM).
+        # Multi-pass reduction for very wide hidden dimensions (hidden_dim > _SINGLE_PASS_MAX_DIM).
+        in_inv_rms = tl.full((), 1.0, dtype=tl.float32)
+        if has_input_norm:
+            in_sum_sq = tl.zeros([block_d], dtype=tl.float32)
+            for d_start in range(0, hidden_dim, block_d):
+                offs_d = d_start + tl.arange(0, block_d).to(tl.int64)
+                d_mask = offs_d < hidden_dim
+                x_tile = tl.load(x_ptr + x_row_off + offs_d, mask=d_mask, other=0.0).to(tl.float32)
+                in_sum_sq += x_tile * x_tile
+            in_inv_rms = tl.rsqrt(tl.sum(in_sum_sq, axis=0) / hidden_dim + in_eps)
         sum_sq = tl.zeros([block_d], dtype=tl.float32)
         for d_start in range(0, hidden_dim, block_d):
             offs_d = d_start + tl.arange(0, block_d).to(tl.int64)
             d_mask = offs_d < hidden_dim
-            x_tile = _load_optional_residual(
+            x_tile = load_scaled_optional_residual_tile(
                 x_ptr,
                 res_ptr,
+                in_w_ptr,
                 x_row_off,
                 r_row_off,
                 offs_d,
+                in_sw,
                 d_mask,
-                has_residual,
+                in_inv_rms,
+                in_weight_offset,
+                has_input_norm=has_input_norm,
+                has_input_norm_weight=has_input_norm_weight,
+                has_residual=has_residual,
             )
             if has_gate and not norm_before_gate:
                 x_tile = x_tile * _load_gate_act(
@@ -250,7 +363,9 @@ def rms_norm_kernel(
 
 
 __all__ = [
+    "apply_rms_norm_residual_tile",
     "apply_rms_scale_and_gate",
     "eval_norm_gate",
+    "load_scaled_optional_residual_tile",
     "rms_norm_kernel",
 ]

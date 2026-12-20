@@ -18,6 +18,7 @@ from piper_kernels._input_activations import (
     activation_name,
     activation_width,
 )
+from piper_kernels._rms_norm import Norm, unpack_input_norm
 from piper_kernels._triton.grid import supports_warp32_rotation, warp32_launch_config
 from piper_kernels._triton.runtime import cdiv as _cdiv
 from piper_kernels._triton.runtime import device_context
@@ -483,6 +484,7 @@ def rms_norm_rotate_quantize_input(  # noqa: PLR0913 - public fused norm+prep si
     group_size: int,
     *,
     residual_2d: torch.Tensor | None = None,
+    input_norm: Norm | None = None,
     has_rms_norm: bool = True,
     norm_weight: torch.Tensor | None = None,
     norm_eps: float = 1e-6,
@@ -497,7 +499,7 @@ def rms_norm_rotate_quantize_input(  # noqa: PLR0913 - public fused norm+prep si
     out: tuple[torch.Tensor, torch.Tensor] | None = None,
     target: AcceleratorTarget | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Launch fused ``(residual_add +) (rms_norm +) (gate +) ConvRot + INT8`` on GPU."""
+    """Launch fused ``(input_norm + residual_add +) (rms_norm +) (gate +) ConvRot + INT8``."""
     resolved = AcceleratorTarget.from_device(input_2d.device) if target is None else target
     rows, row_width = input_2d.shape
     row_width_int = int(row_width)
@@ -507,6 +509,11 @@ def rms_norm_rotate_quantize_input(  # noqa: PLR0913 - public fused norm+prep si
     if isinstance(rows, int) and rows == 0:
         return q_out, scale_out
 
+    is_compiling = torch.compiler.is_compiling()
+    has_input_norm, input_norm_weight, input_norm_eps, input_norm_weight_offset = unpack_input_norm(
+        input_norm, resolve_views=is_compiling
+    )
+    in_sw: int | torch.SymInt = input_norm_weight.stride(0) if input_norm_weight is not None else 0
     is_grouped_weight, num_groups_int, group_dim_raw, group_dim_int, sw_group, sw = (
         _resolve_norm_group_layout(
             row_width,
@@ -521,15 +528,14 @@ def rms_norm_rotate_quantize_input(  # noqa: PLR0913 - public fused norm+prep si
 
     has_norm_weight = has_rms_norm and norm_weight is not None
     has_norm_weight_offset = has_norm_weight and (
-        torch.compiler.is_compiling()
-        or isinstance(norm_weight_offset, torch.SymFloat)
-        or norm_weight_offset != 0.0
+        is_compiling or isinstance(norm_weight_offset, torch.SymFloat) or norm_weight_offset != 0.0
     )
 
     # Pass already-mutated q_out for unused outputs and scale_out for unused static_scale so
     # Dynamo never falsely marks read-only inputs as mutated.
     res_arg = residual_2d if residual_2d is not None else q_out
     w_arg = norm_weight if norm_weight is not None else input_2d
+    in_w_arg = input_norm_weight if input_norm_weight is not None else input_2d
     g_arg = norm_gate_2d if norm_gate_2d is not None else input_2d
     n_arg = norm_out_2d if norm_out_2d is not None else q_out
     static_arg = input_scale if input_scale is not None else scale_out
@@ -572,6 +578,10 @@ def rms_norm_rotate_quantize_input(  # noqa: PLR0913 - public fused norm+prep si
             norm_out_2d.stride(0) if norm_out_2d is not None else row_width_int,
             norm_eps,
             norm_weight_offset,
+            in_w_arg,
+            in_sw,
+            input_norm_eps,
+            input_norm_weight_offset,
             group_size=group_size,
             has_residual=residual_2d is not None,
             has_rms_norm=has_rms_norm,
@@ -593,6 +603,8 @@ def rms_norm_rotate_quantize_input(  # noqa: PLR0913 - public fused norm+prep si
             use_warp32=use_warp32,
             pdl_launch_dependents=pdl_launch_dependents,
             norm_before_gate=norm_before_gate,
+            has_input_norm=has_input_norm,
+            has_input_norm_weight=has_input_norm and input_norm_weight is not None,
             num_warps=num_warps,
             **compiler_options,
         )
@@ -614,6 +626,7 @@ def all_reduce_rms_norm_rotate_quantize_input(  # noqa: PLR0913 - public fused c
     is_p2p_push: bool,
     timeout_ns: int,
     residual_2d: torch.Tensor | None = None,
+    input_norm: Norm | None = None,
     has_rms_norm: bool = True,
     norm_weight: torch.Tensor | None = None,
     norm_eps: float = 1e-6,
@@ -626,7 +639,7 @@ def all_reduce_rms_norm_rotate_quantize_input(  # noqa: PLR0913 - public fused c
     target: AcceleratorTarget | None = None,
     warmup_only: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Launch 1-CTA/row fused ``all_reduce (+ residual) (+ rms_norm) + ConvRot + INT8``."""
+    """Launch 1-CTA/row fused ``all_reduce + sandwich norm + ConvRot + INT8``."""
     resolved = AcceleratorTarget.from_device(input_2d.device) if target is None else target
     rows, row_width = input_2d.shape
     q_out = torch.empty((rows, row_width), device=input_2d.device, dtype=torch.int8)
@@ -655,8 +668,13 @@ def all_reduce_rms_norm_rotate_quantize_input(  # noqa: PLR0913 - public fused c
     slot_units = slot_elems // vec_elems if is_vec16 else slot_elems
 
     has_norm_weight = has_rms_norm and norm_weight is not None
+    has_input_norm, input_norm_weight, input_norm_eps, input_norm_weight_offset = unpack_input_norm(
+        input_norm
+    )
+    in_sw = input_norm_weight.stride(0) if input_norm_weight is not None else 0
     res_arg = residual_2d if residual_2d is not None else q_out
     w_arg = norm_weight if norm_weight is not None else input_2d
+    in_w_arg = input_norm_weight if input_norm_weight is not None else input_2d
     g_arg = norm_gate_2d if norm_gate_2d is not None else input_2d
     n_arg = norm_out_2d if norm_out_2d is not None else q_out
     static_arg = input_scale if input_scale is not None else scale_out
@@ -690,6 +708,10 @@ def all_reduce_rms_norm_rotate_quantize_input(  # noqa: PLR0913 - public fused c
             norm_eps,
             norm_weight_offset,
             timeout_ns,
+            in_w_arg,
+            in_sw,
+            input_norm_eps,
+            input_norm_weight_offset,
         ),
         constexprs={
             "group_size": group_size,
@@ -712,6 +734,9 @@ def all_reduce_rms_norm_rotate_quantize_input(  # noqa: PLR0913 - public fused c
             "use_warp32": use_warp32,
             "pdl_launch_dependents": pdl_launch_dependents,
             "norm_before_gate": norm_before_gate,
+            "has_input_norm": has_input_norm,
+            "has_input_norm_weight": has_input_norm and input_norm_weight is not None,
+            "in_w_is_unit_stride": in_sw == 1,
         },
         num_warps=num_warps,
         warmup_only=warmup_only,

@@ -19,7 +19,7 @@ from __future__ import annotations
 import triton
 import triton.language as tl
 
-from piper_kernels._rms_norm.kernels import eval_norm_gate
+from piper_kernels._rms_norm.kernels import apply_rms_norm_residual_tile, eval_norm_gate
 from piper_kernels._triton.collectives import (
     _advance_step,
     _aligned_ptrs,
@@ -1104,6 +1104,8 @@ def collective_barrier_kernel(
         "sw",
         "sg_row",
         "timeout_ns",
+        "in_w_ptr",
+        "in_sw",
     ),
 )
 def collective_all_reduce_fused_rows_kernel(
@@ -1127,6 +1129,10 @@ def collective_all_reduce_fused_rows_kernel(
     eps,
     weight_offset,
     timeout_ns: tl.int64,
+    in_w_ptr,
+    in_sw: tl.int64,
+    in_eps,
+    in_weight_offset,
     world_size: tl.constexpr,
     num_slots: tl.constexpr,
     block_k: tl.constexpr,
@@ -1142,8 +1148,11 @@ def collective_all_reduce_fused_rows_kernel(
     gate_is_sigmoid: tl.constexpr,
     store_out: tl.constexpr,
     norm_before_gate: tl.constexpr = True,
+    has_input_norm: tl.constexpr = False,
+    has_input_norm_weight: tl.constexpr = False,
+    in_w_is_unit_stride: tl.constexpr = False,
 ):
-    """Single-CTA-per-row fused ``all_reduce (+ residual_add) (+ rms_norm)`` for decode."""
+    """Single-CTA-per-row fused ``all_reduce (+ input_norm + residual) (+ rms_norm)`` for decode."""
     if tl.load(state_ptr + 2) != 0:
         return
 
@@ -1199,12 +1208,22 @@ def collective_all_reduce_fused_rows_kernel(
         )
         # Round reduced sum to x.dtype before epilogue to match unfused all_reduce + rms_norm.
         vals = acc.to(elem_ty).to(tl.float32)
-        if has_residual:
-            r_row_off = row * sr_row
-            r_vals = tl.load(res_ptr + r_row_off + offs, mask=mask, other=0.0).to(tl.float32)
-            h_vals = (vals + r_vals).to(res_ptr.dtype.element_ty)
-            tl.store(res_ptr + r_row_off + offs, h_vals, mask=mask)
-            vals = h_vals.to(tl.float32)
+        vals = apply_rms_norm_residual_tile(
+            vals,
+            res_ptr,
+            row * sr_row,
+            in_w_ptr,
+            offs,
+            in_sw,
+            mask,
+            row_width,
+            in_eps,
+            in_weight_offset,
+            has_input_norm=has_input_norm,
+            has_input_norm_weight=has_input_norm_weight,
+            has_residual=has_residual,
+            in_w_is_unit_stride=in_w_is_unit_stride,
+        )
         if has_rms_norm:
             if has_norm_gate and not norm_before_gate:
                 g_row_off = row * sg_row
