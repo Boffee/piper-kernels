@@ -1139,7 +1139,7 @@ def test_slot_directory_copy_scores_from_validation_meta_and_fake() -> None:
 def test_gpu_slot_directory_copy_scores_from_rebalance_continuity() -> None:
     """Verify EWMA score + scale continuity across multi-tier rebalancing."""
     dev = torch.device("cuda:0")
-    item_tier = [0] * 16 + [1] * 16
+    item_tier = torch.tensor([0] * 16 + [1] * 16, dtype=torch.int32, device=dev)
     old_dir = SlotDirectory.empty(
         num_items=32,
         num_resident=6,
@@ -1215,13 +1215,15 @@ def test_gpu_slot_directory_copy_scores_from_guards() -> None:
     specs_d = slot_directory_storage_specs(num_items=8, num_resident=2, num_scratch=1)
     st_len = specs_d.tensors["ewma_state"][0][0]
 
-    def _from_overrides(**overrides: torch.Tensor) -> SlotDirectory:
+    def _from_overrides(
+        *, item_tier: torch.Tensor | None = None, **overrides: torch.Tensor
+    ) -> SlotDirectory:
         tensors = {
             k: overrides.get(k, torch.zeros(sh, dtype=dt, device=dev))
             for k, (sh, dt) in specs_d.tensors.items()
         }
         return SlotDirectory.from_tensors(
-            tensors=tensors, num_items=8, num_resident=2, num_scratch=1
+            tensors=tensors, num_items=8, num_resident=2, num_scratch=1, item_tier=item_tier
         )
 
     meta_dir = SlotDirectory.empty(num_items=8, num_resident=2, num_scratch=1, device="meta")
@@ -1240,6 +1242,14 @@ def test_gpu_slot_directory_copy_scores_from_guards() -> None:
         (
             _from_overrides(ewma=shared_i64.view(torch.float32)[:8]),
             _from_overrides(ewma_state=shared_i64[:st_len]),
+        ),
+        (
+            _from_overrides(ewma=shared_f32[:8]),
+            _from_overrides(item_to_slot=shared_f32[:8].view(torch.int32)),
+        ),
+        (
+            _from_overrides(ewma=shared_f32[:8]),
+            _from_overrides(item_tier=shared_f32[:8].view(torch.int32)),
         ),
     )
     for dst_d, src_d in alias_pairs:

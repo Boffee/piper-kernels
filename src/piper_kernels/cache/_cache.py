@@ -741,18 +741,12 @@ class SlotDirectory:
         dst_ewma, dst_state = self._policy_tensors
         src_ewma, src_state = other._policy_tensors
         reject_autograd(dst_ewma, src_ewma, operator="SlotDirectory.copy_scores_from_")
-        fake = is_fake_or_compiling((dst_ewma, dst_state, src_ewma, src_state))
-        if not fake:
+        if not is_fake_or_compiling((dst_ewma, dst_state)):
             check_tensor_mutability(dst_ewma, name="ewma")
             check_tensor_mutability(dst_state, name="ewma_state")
         if self is other:
             return
-        validate_cache_storage_disjoint(
-            directories=(("ewma", dst_ewma), ("ewma_state", dst_state)),
-            device_slabs=(),
-            offsets=(("other.ewma", src_ewma), ("other.ewma_state", src_state)),
-            is_fake=fake,
-        )
+        other._check_disjoint_from(("dst.ewma", dst_ewma), ("dst.ewma_state", dst_state))
         dst_ewma.copy_(src_ewma)
         dst_state[1:2].copy_(src_state[1:2])
 
