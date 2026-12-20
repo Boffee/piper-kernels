@@ -18,7 +18,7 @@ from piper_kernels._input_activations import (
     activation_name,
     activation_width,
 )
-from piper_kernels._rms_norm import Norm, unpack_input_norm_launch_args
+from piper_kernels._rms_norm.validation import Norm, unpack_input_norm_launch_args
 from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
 from piper_kernels._triton.grid import supports_warp32_rotation, warp32_launch_config
 from piper_kernels._triton.runtime import cdiv as _cdiv

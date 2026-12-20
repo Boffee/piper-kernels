@@ -70,7 +70,7 @@ THREE_ROLE_FEATURES: dict[str, tuple[frozenset[str], frozenset[str]]] = {
     "ops/_candidate_selector": (frozenset(), frozenset()),
     "ops/_conv3d": (frozenset({"convrot"}), frozenset()),
     "ops/_dynamic_conv": (frozenset(), frozenset()),
-    "ops/_linear": (frozenset({"convrot"}), frozenset({"_splitk.py", "_storage.py"})),
+    "ops/_linear": (frozenset({"convrot"}), frozenset({"_common.py", "_splitk.py", "_storage.py"})),
     "attention/_projected": (frozenset({"convrot"}), frozenset({"_pipeline.py"})),
 }
 _THREE_ROLE_REQUIRED_FILES: frozenset[str] = frozenset(

@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from piper_kernels._rms_norm import Norm
+from piper_kernels._rms_norm.validation import Norm
 
 if TYPE_CHECKING:
     import torch

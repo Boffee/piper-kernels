@@ -17,16 +17,18 @@ from piper_kernels._input_activations import (
     parse_activation,
     validate_activation_op_args,
 )
-from piper_kernels.ops._linear.validation import (
+from piper_kernels.ops._linear._common import (
     SUPPORTED_BIAS_DTYPES,
     autocast_effective_dtype,
-    is_convrot_int8,
-    is_convrot_trellis,
     linear_autocast_dtype,
     validate_bias_dtype,
+)
+from piper_kernels.ops._linear._common import cast_for_autocast as cast_dtype
+from piper_kernels.ops._linear.validation import (
+    is_convrot_int8,
+    is_convrot_trellis,
     validate_prepared_compatibility,
 )
-from piper_kernels.ops._linear.validation import cast_for_autocast as cast_dtype
 from piper_kernels.weights._convrot._quantization import validate_activation_scale
 from piper_kernels.weights._convrot.int8._quantization import validate_storage
 from piper_kernels.weights._convrot.trellis.validation import (

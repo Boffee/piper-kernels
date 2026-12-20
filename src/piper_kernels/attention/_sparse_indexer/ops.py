@@ -7,7 +7,7 @@ from typing import Literal, NoReturn, overload
 
 import torch
 
-from piper_kernels._rms_norm import Norm
+from piper_kernels._rms_norm.validation import Norm
 from piper_kernels._validation import (
     PrevalidationSlot,
     is_fake_or_compiling,

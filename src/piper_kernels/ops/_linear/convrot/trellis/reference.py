@@ -2,8 +2,8 @@
 
 import torch
 
+from piper_kernels.ops._linear._common import empty_linear_output
 from piper_kernels.ops._linear.convrot.int8 import reference as int8_reference
-from piper_kernels.ops._linear.validation import empty_linear_output
 from piper_kernels.weights.trellis._reference import decode_variable_rows_reference
 
 

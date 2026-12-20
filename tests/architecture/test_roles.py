@@ -110,6 +110,10 @@ ROLE_SPECS: dict[str, RoleSpec] = {
         forbid_jit=False,
         require_public_all=True,
     ),
+    "common_validation": RoleSpec(
+        forbid_triton="all",
+        require_public_all=True,
+    ),
     "validation": RoleSpec(
         forbid_triton="all",
         require_public_all=True,
@@ -155,7 +159,7 @@ _CONTRACTS_EXT = frozenset(
         "piper_kernels._triton.targets",
         "piper_kernels._input_activations",
         "piper_kernels._residual",
-        "piper_kernels._rms_norm",
+        "piper_kernels._rms_norm.validation",
         "piper_kernels._validation",
         "piper_kernels.weights.trellis._layout",
     }
@@ -166,11 +170,8 @@ _OPS_VAL_EXT = frozenset(
         "piper_kernels._triton.targets",
         "piper_kernels._input_activations",
         "piper_kernels._residual",
-        "piper_kernels._rms_norm",
-        "piper_kernels._rms_norm.reference",
+        "piper_kernels._rms_norm.validation",
         "piper_kernels.attention._validation",
-        "piper_kernels.attention._kernels.qk_quantization.int8.sage.reference",
-        "piper_kernels.collectives",
         "piper_kernels.weights._dispatch",
         "piper_kernels.weights.trellis._layout",
     }
@@ -241,7 +242,6 @@ ROLE_IMPORT_RULES: dict[str, RoleImportRule] = {
             "piper_kernels._triton",
             "piper_kernels._input_activations",
             "piper_kernels._residual",
-            "piper_kernels._rms_norm",
             "piper_kernels._validation",
             "piper_kernels.attention._kernels",
             "piper_kernels.weights._convrot",
@@ -275,6 +275,14 @@ ROLE_IMPORT_RULES: dict[str, RoleImportRule] = {
         allow_l0_pure_jit=True,
         composite_suffixes=(".kernels",),
     ),
+    "common_validation": RoleImportRule(
+        external_exact=frozenset(
+            {
+                "piper_kernels._validation",
+                "piper_kernels.weights._dispatch",
+            }
+        ),
+    ),
     "validation": RoleImportRule(
         allow_own_extra_private=True,
         allow_three_role_child_contracts=True,
@@ -282,8 +290,8 @@ ROLE_IMPORT_RULES: dict[str, RoleImportRule] = {
         parent_shared=frozenset({"_validation", "_output"}),
         external_exact=_OPS_VAL_EXT,
         external_prefixes=("piper_kernels.weights._convrot",),
-        parent_feature_suffixes=(".validation", ".contracts", "._splitk"),
-        composite_suffixes=(".validation", ".contracts", "._splitk"),
+        parent_feature_suffixes=(".validation", ".contracts", "._common", "._splitk"),
+        composite_suffixes=(".validation", ".contracts", "._common", "._splitk"),
         allow_composite_root=True,
         composite_prefixes=("piper_kernels.attention._projected.convrot",),
     ),
@@ -292,7 +300,12 @@ ROLE_IMPORT_RULES: dict[str, RoleImportRule] = {
         allow_own_extra_private=True,
         contracts_mode="any",
         parent_shared=frozenset({"_validation"}),
-        external_exact=_OPS_VAL_EXT | {"piper_kernels._triton.grid", "piper_kernels.cache._cache"},
+        external_exact=_OPS_VAL_EXT
+        | {
+            "piper_kernels._triton.grid",
+            "piper_kernels.cache._cache",
+            "piper_kernels.collectives",
+        },
         external_prefixes=("piper_kernels.weights._convrot",),
         parent_feature_suffixes=(".validation", ".contracts", "._splitk"),
         composite_suffixes=(".validation", ".contracts", "._splitk", ".ops", "._budget"),
@@ -800,9 +813,13 @@ def _audit_three_role_feature(feat_rel: str, four_role_dirs: tuple[Path, ...]) -
             "shared_kernels"
             if rel == Path("kernels.py")
             else (
-                rel.stem
-                if len(rel.parts) == 1 and rel.stem in ("ops", "validation", "dispatch")
-                else None
+                "common_validation"
+                if rel == Path("_common.py")
+                else (
+                    rel.stem
+                    if len(rel.parts) == 1 and rel.stem in ("ops", "validation", "dispatch")
+                    else None
+                )
             )
         )
         if role is None:
@@ -1041,6 +1058,46 @@ def test_l0_jit_modules_are_pure_gpu_compute() -> None:
             '__all__ = ["v"]\n',
             {"piper_kernels.ops._linear.convrot.int8.ops"},
             "ops",
+        ),
+        (
+            "validation",
+            "ops/_linear",
+            None,
+            '__all__ = ["v"]\n',
+            {"piper_kernels.collectives"},
+            "collectives",
+        ),
+        (
+            "validation",
+            "ops/_linear",
+            None,
+            '__all__ = ["v"]\n',
+            {"piper_kernels._rms_norm"},
+            "_rms_norm",
+        ),
+        (
+            "contracts",
+            "attention/_qkv_prepare",
+            None,
+            '__all__ = ["A"]\n',
+            {"piper_kernels._rms_norm"},
+            "_rms_norm",
+        ),
+        (
+            "ops",
+            "ops/_linear",
+            None,
+            '__all__ = ["f"]\n',
+            {"piper_kernels._rms_norm"},
+            "_rms_norm",
+        ),
+        (
+            "common_validation",
+            "ops/_linear",
+            None,
+            '__all__ = ["v"]\n',
+            {"piper_kernels.weights._convrot.int8.tensor"},
+            "weights._convrot.int8.tensor",
         ),
     ],
 )

@@ -6,7 +6,7 @@ from typing import Literal, overload
 
 import torch
 
-from piper_kernels._rms_norm import Norm, validate_norm_instance
+from piper_kernels._rms_norm.validation import Norm, validate_norm_instance
 from piper_kernels._validation import PrevalidationSlot, is_fake_or_compiling
 
 from .dispatch import prepare_attention_qkv_dispatch
