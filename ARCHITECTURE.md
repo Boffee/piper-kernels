@@ -72,5 +72,5 @@ Active legacy ratchets in [`test_containment.py`](tests/architecture/test_contai
 
 - **Constructor host-readback helpers (2):** `src/piper_kernels/attention/_piper/_budget.py:_normalize_head_keep_ratios`, `src/piper_kernels/cache/_cache.py:_validate_initial_ids`
 - **Triton `always_compile` allowlist (1):** `tests/_nvidia_resources.py`
-- **Test private-import ceilings (20 files, 29 total):** exact per-file ratchets in `TEST_PRIVATE_IMPORT_MAX`
-- **Test private-monkeypatch ceilings (7 files, 30 total):** exact per-file ratchets in `TEST_PRIVATE_MONKEYPATCH_MAX`
+- **Test private-import ceilings (5 files, 5 total):** exact per-file ratchets in `TEST_PRIVATE_IMPORT_MAX`
+- **Test private-monkeypatch ceilings (0 files, 0 total):** exact per-file ratchets in `TEST_PRIVATE_MONKEYPATCH_MAX`

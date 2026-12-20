@@ -13,7 +13,6 @@ from _accelerators import (
     mock_triton_driver,
 )
 from _compile_capture import AotTargetCapture
-from _oracles import apply_activation
 from _triton_inspection import capture_triton_launches
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.autograd import forward_ad
@@ -21,89 +20,8 @@ from torch.fx.experimental.symbolic_shapes import ShapeEnv
 from torch.nn import functional as F  # noqa: N812
 
 from piper_kernels.ops import Activation, linear, linear_projections, prepare_input
-from piper_kernels.ops._linear.convrot.int8 import (
-    dispatch,
-    ops,
-    reference,
-)
+from piper_kernels.ops._linear.convrot.int8 import ops, reference
 from piper_kernels.weights import ConvRotInt8Tensor
-
-
-class _RecordingBackend:
-    """A CPU test implementation using the existing quantized reference contract."""
-
-    def __init__(self):
-        self.calls = []
-
-    def linear(
-        self,
-        value,
-        weight_qdata,
-        weight_scale,
-        bias,
-        group_size,
-        input_scale=None,
-    ):
-        self.calls.append("linear")
-        return reference.linear(
-            value,
-            weight_qdata,
-            weight_scale,
-            group_size,
-            bias,
-            input_scale=input_scale,
-        )
-
-    def prepare_input(
-        self,
-        value,
-        group_size,
-        input_scale=None,
-        *,
-        activation=None,
-        out=None,
-    ):
-        self.calls.append("prepare")
-        act_fn = None if activation is None else activation.name
-        up_first = False if activation is None else activation._up_first
-        softcap = None if activation is None else activation._input_softcap_opt
-        prepared = reference.prepare_input(
-            apply_activation(value, act_fn, up_first=up_first, input_softcap=softcap),
-            group_size,
-            input_scale,
-        )
-        if out is None:
-            return prepared
-        for output, prepared_value in zip(out, prepared, strict=True):
-            output.copy_(prepared_value)
-        return out
-
-    def linear_prepared(
-        self,
-        input_qdata,
-        input_scale,
-        weight_qdata,
-        weight_scale,
-        bias,
-        logical_dtype,
-        *,
-        out=None,
-        second_projection=None,
-    ):
-        self.calls.append("project")
-        result = reference.linear_prepared(
-            input_qdata, input_scale, weight_qdata, weight_scale, logical_dtype, bias
-        )
-        if second_projection is not None:
-            weight, scale, second_bias = second_projection
-            second = reference.linear_prepared(
-                input_qdata, input_scale, weight, scale, logical_dtype, second_bias
-            )
-            result = torch.cat((result, second), dim=-1)
-        if out is None:
-            return result
-        out.copy_(result)
-        return out
 
 
 def _operands(
@@ -191,15 +109,47 @@ def test_linear_storage_entrypoint_rejects_convolution_weights(device):
         ops.linear(torch.empty(1, 3, device=device), qdata, scale, torch.float32, 64)
 
 
-def test_compiled_prepared_linear_resolves_backend_at_execution(monkeypatch):
-    selected = [_RecordingBackend()]
-    monkeypatch.setattr(dispatch, "select_linear_backend", lambda value: selected[0])
-    value, weight, bias = _operands()
+def test_compiled_prepared_linear_captures_custom_ops_on_meta():
+    value = torch.empty(2, 3, 32, device="meta", dtype=torch.bfloat16)
+    weight_qdata = torch.empty(7, 32, device="meta", dtype=torch.int8)
+    weight_scale = torch.empty(7, 1, device="meta", dtype=torch.float32)
+    bias = torch.empty(7, device="meta", dtype=torch.bfloat16)
 
-    def two_projections(x, w_qdata, w_scale, bias):
+    def two_projections(x, w_qdata, w_scale, linear_bias):
         qdata, row_scales = ops.prepare_input(x, 16)
         return (
-            ops.linear_prepared(qdata, row_scales, w_qdata, w_scale, bias, x.dtype),
+            ops.linear_prepared(qdata, row_scales, w_qdata, w_scale, linear_bias, x.dtype),
+            ops.linear_prepared(qdata, row_scales, w_qdata[:5], w_scale[:5], None, x.dtype),
+        )
+
+    capture = AotTargetCapture()
+    compiled = torch.compile(two_projections, fullgraph=True, backend=capture.backend())
+    with torch.inference_mode(), forbid_triton_driver("compile accessed Triton driver"):
+        first, second = compiled(value, weight_qdata, weight_scale, bias)
+        assert first.shape == (2, 3, 7)
+        assert second.shape == (2, 3, 5)
+        assert first.dtype is second.dtype is torch.bfloat16
+        assert (
+            capture.targets.count(torch.ops.piper_kernels.convrot_int8_prepare_input.default) == 1
+        )
+        assert (
+            capture.targets.count(torch.ops.piper_kernels.convrot_int8_linear_prepared.default) == 2
+        )
+        assert torch.ops.piper_kernels.convrot_int8_linear.default not in capture.targets
+        compile_count = capture.calls
+        compiled(value, weight_qdata, weight_scale, bias)
+        assert capture.calls == compile_count
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not convrot_int8_w8a8_available(), reason="requires INT8 linear backend")
+def test_gpu_compiled_prepared_linear_resolves_backend_at_execution(monkeypatch):
+    value, weight, bias = _operands(device="cuda", dtype=torch.bfloat16)
+
+    def two_projections(x, w_qdata, w_scale, linear_bias):
+        qdata, row_scales = ops.prepare_input(x, 16)
+        return (
+            ops.linear_prepared(qdata, row_scales, w_qdata, w_scale, linear_bias, x.dtype),
             ops.linear_prepared(qdata, row_scales, w_qdata[:5], w_scale[:5], None, x.dtype),
         )
 
@@ -207,10 +157,8 @@ def test_compiled_prepared_linear_resolves_backend_at_execution(monkeypatch):
     compiled = torch.compile(two_projections, fullgraph=True, backend=capture.backend())
     with torch.inference_mode():
         expected = two_projections(value, weight.qdata, weight.scale, bias)
-        selected[0].calls.clear()
         actual = compiled(value, weight.qdata, weight.scale, bias)
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-        assert selected[0].calls == ["prepare", "project", "project"]
         assert (
             capture.targets.count(torch.ops.piper_kernels.convrot_int8_prepare_input.default) == 1
         )
@@ -219,16 +167,19 @@ def test_compiled_prepared_linear_resolves_backend_at_execution(monkeypatch):
         )
         assert torch.ops.piper_kernels.convrot_int8_linear.default not in capture.targets
 
-        previous = selected[0]
-        previous.calls.clear()
-        selected[0] = _RecordingBackend()
         compile_count = capture.calls
-        actual = compiled(value, weight.qdata, weight.scale, bias)
+        with capture_triton_launches() as launched:
+            replayed = compiled(value, weight.qdata, weight.scale, bias)
+        torch.testing.assert_close(replayed, expected, rtol=0, atol=0)
+        assert launched
+        assert capture.calls == compile_count
 
-    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-    assert selected[0].calls == ["prepare", "project", "project"]
-    assert previous.calls == []
-    assert capture.calls == compile_count
+        # Changing the detected target between replays proves backend selection
+        # executes at runtime inside the custom ops rather than being baked in.
+        mock_cuda_target(monkeypatch, (7, 0))
+        with pytest.raises(ValueError, match="optimized linear is unavailable"):
+            compiled(value, weight.qdata, weight.scale, bias)
+        assert capture.calls == compile_count
 
 
 @pytest.mark.parametrize("static", [False, True])

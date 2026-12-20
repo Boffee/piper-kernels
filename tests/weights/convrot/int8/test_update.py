@@ -7,13 +7,34 @@ from _triton_inspection import capture_triton_launches
 
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.weights import ConvRotInt8Tensor
-from piper_kernels.weights._convrot.int8 import _update as int8_updates
 
 _GPU_MARKS = [
     pytest.mark.gpu,
     pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm GPU"),
 ]
 _DEVICES = [pytest.param("cuda", marks=_GPU_MARKS)]
+
+
+class _UnsupportedRocmProperties:
+    def __init__(self, real: object) -> None:
+        self._real = real
+        self.gcnArchName = "gfx1100"
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._real, name)
+
+
+def _force_batched_addmm_target(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Route ``addmm_`` to its batched GPU fallback via public PyTorch capability probes."""
+    if torch.version.hip is not None:
+        real_props = torch.cuda.get_device_properties
+        monkeypatch.setattr(
+            torch.cuda,
+            "get_device_properties",
+            lambda device=None: _UnsupportedRocmProperties(real_props(device)),
+        )
+    else:
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _device=None: (7, 5))
 
 
 @pytest.mark.parametrize("device", ["cpu", "meta"])
@@ -33,22 +54,6 @@ def test_update_storage_entrypoints_reject_convolution_weights(device, operation
     }
     with pytest.raises(NotImplementedError, match="2-D"):
         calls[operation]()
-
-    direct_calls = {
-        "add": lambda: int8_updates.add_(
-            weight.qdata, weight.scale, torch.float32, 64, torch.empty(weight.shape, device=device)
-        ),
-        "addmm": lambda: int8_updates.addmm_(
-            weight.qdata,
-            weight.scale,
-            torch.float32,
-            64,
-            torch.empty(2, 1, device=device),
-            torch.empty(1, 3, device=device),
-        ),
-    }
-    with pytest.raises(ValueError, match="requires 2-D qdata"):
-        direct_calls[operation]()
 
 
 @pytest.mark.gpu
@@ -384,7 +389,6 @@ def test_addmm_matches_full_product(
     monkeypatch, dtype, autocast_dtype, seed, width, group_size, batched, rows
 ):
     from piper_kernels.weights._convrot import dispatch as rotation_triton  # noqa: PLC0415
-    from piper_kernels.weights._convrot.int8 import dispatch as int8_triton  # noqa: PLC0415
 
     torch.manual_seed(674)
     weight = ConvRotInt8Tensor.from_quantized(
@@ -406,14 +410,25 @@ def test_addmm_matches_full_product(
     rotated_right = torch.empty_like(right.contiguous())
     rotation_triton.rotate_input(right.contiguous(), rotated_right, group_size, num_warps=4)
     qdata, scale = weight.qdata, weight.scale
-    monkeypatch.setattr(int8_triton, "_UPDATE_WORKSPACE_BYTES", 7 * width * left.element_size())
-    if batched:
-        monkeypatch.setattr(int8_triton, "_supports_fused_addmm", lambda *args, **kwargs: False)
 
     with torch.autocast("cuda", dtype=autocast_dtype, enabled=autocast_dtype is not None):
         # The original full-product path is the oracle, including matmul autocast.
         product = torch.mm(left, rotated_right)
-        weight.addmm_(left, right, beta=0.5, alpha=0.25, rounding_seed=seed)
+        with monkeypatch.context() as mp:
+            if batched:
+                _force_batched_addmm_target(mp)
+            with capture_triton_launches() as launched:
+                weight.addmm_(left, right, beta=0.5, alpha=0.25, rounding_seed=seed)
+
+    if batched:
+        assert "convrot_int8_merge_lora_tiles_kernel" not in launched
+        requant_launches = launched.count("convrot_int8_requantize_update_rows_kernel")
+        if rows * width * left.element_size() > 32 * 1024 * 1024:
+            assert requant_launches > 1
+        else:
+            assert requant_launches == 1
+    else:
+        assert "convrot_int8_merge_lora_tiles_kernel" in launched
 
     unrotated = torch.empty_like(product, dtype=torch.float32)
     rotation_triton.rotate_input(product.float(), unrotated, group_size, num_warps=4)
@@ -431,12 +446,10 @@ def test_addmm_matches_full_product(
 @pytest.mark.parametrize("operand", ["left", "right"])
 @pytest.mark.parametrize("storage", ["scale", "qdata"])
 def test_addmm_snapshots_factors_aliasing_weight_storage(monkeypatch, batched, operand, storage):
-    from piper_kernels.weights._convrot.int8 import dispatch as int8_triton  # noqa: PLC0415
-
     # Enough row tiles to overwrite early rows while later tiles still read
-    # their factors. The right factor fits one column tile, whose scale is
-    # written directly; the broadcast left factor spans row batches too.
-    rows, width = 8192, 256
+    # their factors. In batched mode, 33024 * 256 * 4 B > 32 MiB naturally splits
+    # across two row batches without patching the workspace constant.
+    rows, width = (33024 if batched else 8192), 256
     weight = ConvRotInt8Tensor.from_quantized(
         torch.zeros(rows, width, device="cuda", dtype=torch.int8),
         torch.linspace(0.01, 1, rows, device="cuda")[:, None],
@@ -450,14 +463,19 @@ def test_addmm_snapshots_factors_aliasing_weight_storage(monkeypatch, batched, o
     right = values[None, :] if operand == "right" else torch.ones(1, width, device="cuda")
     expected = weight.clone()
     qdata, scale = weight.qdata, weight.scale
-    if batched:
-        monkeypatch.setattr(int8_triton, "_supports_fused_addmm", lambda *args, **kwargs: False)
-        monkeypatch.setattr(
-            int8_triton, "_UPDATE_WORKSPACE_BYTES", 256 * width * left.element_size()
-        )
 
-    expected.addmm_(left.clone(), right.clone(), beta=0, alpha=2)
-    weight.addmm_(left, right, beta=0, alpha=2)
+    with monkeypatch.context() as mp:
+        if batched:
+            _force_batched_addmm_target(mp)
+        expected.addmm_(left.clone(), right.clone(), beta=0, alpha=2)
+        with capture_triton_launches() as launched:
+            weight.addmm_(left, right, beta=0, alpha=2)
+
+    if batched:
+        assert "convrot_int8_merge_lora_tiles_kernel" not in launched
+        assert launched.count("convrot_int8_requantize_update_rows_kernel") == 2
+    else:
+        assert "convrot_int8_merge_lora_tiles_kernel" in launched
 
     assert weight.qdata is qdata
     assert weight.scale is scale

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -21,7 +20,7 @@ from _accelerators import (
     sm80_plus_available,
 )
 from _compile_capture import AotTargetCapture, FunctionalTargetCapturePass, TargetCapturePass
-from _oracles import InputCastCounter, apply_activation
+from _oracles import InputCastCounter
 from _trellis_fixtures import make_trellis_2d
 from _triton_inspection import capture_triton_launches
 from torch._dynamo.testing import CompileCounterWithBackend
@@ -40,7 +39,6 @@ from piper_kernels.ops import (
     prepare_input,
 )
 from piper_kernels.ops._ffn.reference import apply_residual, ffn_slice
-from piper_kernels.ops._linear.convrot.int8 import dispatch as int8_linear_dispatch
 from piper_kernels.ops._linear.convrot.int8 import reference as int8_reference
 from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor, QuantizedWeight
 from piper_kernels.weights.trellis import TrellisLayout
@@ -2383,176 +2381,12 @@ def test_chunked_noncontiguous_ffn_flattens_input_once_cpu() -> None:
     torch.testing.assert_close(out_prep_chunked, out_prep_ref, rtol=1e-5, atol=1e-5)
 
 
-@pytest.fixture
-def operations(monkeypatch):
-    # Deliberately exposes no target, execution plan, or vendor kernel utilities.
-    def prepare(
-        input,  # noqa: A002
-        group_size,
-        *,
-        activation: Activation | None = None,
-        input_scale=None,
-        out=None,
-    ):
-        eff_fn = None if activation is None else activation.name
-        eff_up_first = False if activation is None else activation._up_first
-        eff_softcap = None if activation is None else activation._input_softcap_opt
-        prepared = int8_reference.prepare_input(
-            apply_activation(input, eff_fn, up_first=eff_up_first, input_softcap=eff_softcap),
-            group_size,
-            input_scale=input_scale,
-        )
-        if out is None:
-            return prepared
-        for destination, source in zip(out, prepared, strict=True):
-            destination.copy_(source)
-        return out
-
-    def project(qdata, scale, weight, weight_scale, bias, dtype, *, out, second_projection=None):
-        result = int8_reference.linear_prepared(qdata, scale, weight, weight_scale, dtype, bias)
-        if second_projection is not None:
-            second_weight, second_scale, second_bias = second_projection
-            second = int8_reference.linear_prepared(
-                qdata, scale, second_weight, second_scale, dtype, second_bias
-            )
-            result = torch.cat((result, second), dim=-1)
-        out.copy_(result)
-        return out
-
-    backend = SimpleNamespace(
-        prepare_input=Mock(side_effect=prepare),
-        linear_prepared=Mock(side_effect=project),
-        supports_prepared_swiglu=Mock(return_value=False),
-    )
-    select = Mock(return_value=backend)
-    monkeypatch.setattr(int8_linear_dispatch, "require_linear_backend", select)
-    return backend, select
-
-
 def _weight(rows, width, offset=0):
     return (
         ((torch.arange(rows * width).reshape(rows, width) + offset) % 7 - 3).to(torch.int8),
         torch.full((rows, 1), 0.03),
         torch.linspace(-0.1, 0.1, rows),
     )
-
-
-@pytest.mark.parametrize("chunk_rows", [1, 4, 16])
-@pytest.mark.parametrize("up_first", [False, True])
-def test_ffn_uses_operations_with_fused_gate_up_and_reused_buffers(
-    operations, chunk_rows, up_first
-):
-    backend, select = operations
-    value = torch.linspace(-1, 1, 160).reshape(2, 5, 16)
-    gate_up, down = _weight(64, 16), _weight(20, 32)
-    actual = torch.ops.piper_kernels.convrot_int8_ffn(
-        value,
-        *gate_up,
-        16,
-        *down,
-        16,
-        "swiglu",
-        chunk_rows,
-        None,
-        None,
-        up_first,
-    )
-    projected = int8_reference.linear(value, *gate_up[:2], 16, gate_up[2])
-    expected = int8_reference.linear(
-        projected, *down[:2], 16, down[2], activation_fn="swiglu", up_first=up_first
-    )
-    # Chunked and full-batch CPU arithmetic can differ by FP32 roundoff.
-    # Numerical agreement is approximate; dispatch and storage checks below stay exact.
-    torch.testing.assert_close(actual, expected, rtol=1e-6, atol=1e-8)
-    select.assert_called_once_with(value)
-    chunks = (10 + chunk_rows - 1) // chunk_rows
-    assert backend.prepare_input.call_count == backend.linear_prepared.call_count == 2 * chunks
-    preparations = backend.prepare_input.call_args_list
-    assert [
-        None if call.kwargs.get("activation") is None else call.kwargs["activation"].name
-        for call in preparations
-    ] == [None, "swiglu"] * chunks
-    assert [
-        False if call.kwargs.get("activation") is None else call.kwargs["activation"]._up_first
-        for call in preparations[1::2]
-    ] == [up_first] * chunks
-    assert len({call.kwargs["out"][0].data_ptr() for call in preparations}) == 1
-    assert len({call.kwargs["out"][1].data_ptr() for call in preparations}) == 1
-    for index, call in enumerate(backend.linear_prepared.call_args_list):
-        if index % 2 == 0:
-            assert call.args[2] is gate_up[0]
-            assert call.kwargs["out"].shape[-1] == 64
-        else:
-            assert call.args[2] is down[0]
-
-
-@pytest.mark.parametrize("chunk_rows", [1, 4, 16])
-@pytest.mark.parametrize("up_first", [False, True])
-def test_ffn_uses_fused_swiglu_operation_and_halves_projection_workspace(
-    operations, chunk_rows, up_first
-):
-    backend, select = operations
-    value = torch.linspace(-1, 1, 160).reshape(2, 5, 16)
-    gate_up, down = _weight(64, 16), _weight(20, 32)
-
-    def project_swiglu(
-        qdata,
-        scale,
-        weight,
-        weight_scale,
-        bias,
-        second_projection,
-        dtype,
-        *,
-        activation=None,
-        out,
-    ):
-        second_weight, second_scale, second_bias = second_projection
-        up_result = int8_reference.linear_prepared(qdata, scale, weight, weight_scale, dtype, bias)
-        gate_result = int8_reference.linear_prepared(
-            qdata, scale, second_weight, second_scale, dtype, second_bias
-        )
-        paired = torch.cat((gate_result, up_result), dim=-1)
-        act_fn = "swiglu" if activation is None else activation.name
-        out.copy_(apply_activation(paired, act_fn, dtype=dtype))
-        return out
-
-    backend.supports_prepared_swiglu = Mock(return_value=True)
-    backend.linear_prepared_swiglu = Mock(side_effect=project_swiglu)
-
-    actual = torch.ops.piper_kernels.convrot_int8_ffn(
-        value,
-        *gate_up,
-        16,
-        *down,
-        16,
-        "swiglu",
-        chunk_rows,
-        None,
-        None,
-        up_first,
-    )
-    projected = int8_reference.linear(value, *gate_up[:2], 16, gate_up[2])
-    expected = int8_reference.linear(
-        projected, *down[:2], 16, down[2], activation_fn="swiglu", up_first=up_first
-    )
-    torch.testing.assert_close(actual, expected, rtol=1e-6, atol=1e-8)
-    select.assert_called_once_with(value)
-    backend.supports_prepared_swiglu.assert_called_once()
-    chunks = (10 + chunk_rows - 1) // chunk_rows
-    assert backend.linear_prepared_swiglu.call_count == chunks
-    assert backend.linear_prepared.call_count == chunks
-    assert [
-        None if call.kwargs.get("activation") is None else call.kwargs["activation"].name
-        for call in backend.prepare_input.call_args_list
-    ] == [
-        None,
-        None,
-    ] * chunks
-    assert all(
-        call.kwargs["out"].shape[-1] == 32 for call in backend.linear_prepared_swiglu.call_args_list
-    )
-    assert all(call.args[2] is down[0] for call in backend.linear_prepared.call_args_list)
 
 
 def test_ffn_rejects_missing_backend_before_allocating_workspace(monkeypatch):
@@ -2566,34 +2400,181 @@ def test_ffn_rejects_missing_backend_before_allocating_workspace(monkeypatch):
     allocate.assert_not_called()
 
 
+@_gpu
+@_int8_gpu
+@pytest.mark.gpu
+@pytest.mark.parametrize(
+    "activation",
+    [Activation.swiglu(), Activation.swiglu(up_first=True), Activation.gelu_tanh()],
+)
 @pytest.mark.parametrize("chunk_rows", [1, 4, 16])
-def test_ffn_core_supports_one_source_gelu_topology(operations, chunk_rows):
-    backend, select = operations
-    value = torch.linspace(-1, 1, 160).reshape(2, 5, 16)
-    up, down = _weight(32, 16), _weight(20, 32)
-    actual = torch.ops.piper_kernels.convrot_int8_ffn(
-        value, *up, 16, *down, 16, "gelu_tanh", chunk_rows
+def test_gpu_convrot_int8_ffn_chunks_launches_and_matches_reference(
+    activation: Activation,
+    chunk_rows: int,
+) -> None:
+    """Chunked ConvRot INT8 FFN runs 2 preps + 2 GEMMs per chunk across gated/one-source ops."""
+    torch.manual_seed(2440)
+    device = torch.device("cuda")
+    dtype = torch.bfloat16
+    hidden, intermediate, out_features = 64, 64, 32
+    gu_rows = 2 * intermediate if activation.is_gated else intermediate
+    x = torch.randn(2, 5, hidden, device=device, dtype=dtype) * 0.25
+    gu = _make_weight(
+        "convrot_int8", gu_rows, hidden, dtype=dtype, device=device, seed=2441, group_size=64
     )
-    projected = int8_reference.linear(value, *up[:2], 16, up[2])
-    expected = int8_reference.linear(
-        projected,
-        *down[:2],
-        16,
-        down[2],
-        activation_fn="gelu_tanh",
+    down = _make_weight(
+        "convrot_int8",
+        out_features,
+        intermediate,
+        dtype=dtype,
+        device=device,
+        seed=2442,
+        group_size=64,
     )
-    torch.testing.assert_close(actual, expected, rtol=1e-6, atol=1e-8)
-    select.assert_called_once_with(value)
+    gu_bias = torch.randn(gu_rows, device=device, dtype=dtype) * 0.05
+    down_bias = torch.randn(out_features, device=device, dtype=dtype) * 0.05
+
+    with torch.inference_mode():
+        # Warm up JIT kernels outside launch capture.
+        unchunked = ffn(
+            x,
+            gu,
+            down,
+            gate_up_bias=gu_bias,
+            down_bias=down_bias,
+            activation=activation,
+            chunk_rows=16,
+        )
+        with capture_triton_launches() as launched:
+            actual = ffn(
+                x,
+                gu,
+                down,
+                gate_up_bias=gu_bias,
+                down_bias=down_bias,
+                activation=activation,
+                chunk_rows=chunk_rows,
+            )
+
+        assert isinstance(gu, ConvRotInt8Tensor)
+        assert isinstance(down, ConvRotInt8Tensor)
+        projected = int8_reference.linear(x, gu.qdata, gu.scale, gu.group_size, gu_bias)
+        expected = int8_reference.linear(
+            projected,
+            down.qdata,
+            down.scale,
+            down.group_size,
+            down_bias,
+            activation_fn=activation.name,
+            up_first=activation._up_first,
+        )
+
     chunks = (10 + chunk_rows - 1) // chunk_rows
-    assert backend.prepare_input.call_count == backend.linear_prepared.call_count == 2 * chunks
-    preparations = backend.prepare_input.call_args_list
-    assert [
-        None if call.kwargs.get("activation") is None else call.kwargs["activation"].name
-        for call in preparations
-    ] == [
-        None,
-        "gelu_tanh",
-    ] * chunks
-    assert all(
-        call.kwargs["out"].shape[-1] == 32 for call in backend.linear_prepared.call_args_list[::2]
+    prep_launches = [
+        name for name in launched if any(tok in name.lower() for tok in ("rotate", "quantize"))
+    ]
+    gemm_launches = [
+        name for name in launched if not any(tok in name.lower() for tok in ("rotate", "quantize"))
+    ]
+    assert len(prep_launches) == 2 * chunks
+    assert len(gemm_launches) == 2 * chunks
+    assert torch.equal(actual, unchunked)
+    rel_l2 = ((actual.float() - expected.float()).norm() / expected.float().norm()).item()
+    assert rel_l2 < 1e-2
+
+
+@_gpu
+@_int8_gpu
+@pytest.mark.gpu
+@pytest.mark.parametrize("up_first", [False, True])
+def test_gpu_convrot_int8_ffn_fused_swiglu_chunks_and_bounds_workspace(
+    up_first: bool,
+) -> None:
+    """Chunked fused SwiGLU launches once per chunk and halves the projection workspace."""
+    torch.manual_seed(2490 + int(up_first))
+    device = torch.device("cuda")
+    dtype = torch.bfloat16
+    # 2 chunks of 1029 rows each cross fused-SwiGLU thresholds on SM12x, SM8x, and gfx1201.
+    chunk_rows = 1029
+    rows = 2 * chunk_rows
+    hidden, intermediate, out_features = 256, 2560, 256
+    x = torch.randn(rows, hidden, device=device, dtype=dtype) * 0.25
+    gu = _make_weight(
+        "convrot_int8",
+        2 * intermediate,
+        hidden,
+        dtype=dtype,
+        device=device,
+        seed=2491,
+        group_size=64,
     )
+    down = _make_weight(
+        "convrot_int8",
+        out_features,
+        intermediate,
+        dtype=dtype,
+        device=device,
+        seed=2492,
+        group_size=64,
+    )
+    gu_bias = torch.randn(2 * intermediate, device=device, dtype=dtype) * 0.05
+    down_bias = torch.randn(out_features, device=device, dtype=dtype) * 0.05
+    act = Activation.swiglu(up_first=up_first)
+
+    expected_fused_kernel: str | None = None
+    if exact_gfx1201_available():
+        expected_fused_kernel = "int8_paired_gemm_amd_kernel"
+    elif sm12x_available():
+        expected_fused_kernel = "int8_tma_swiglu_gemm_nvidia_kernel"
+    elif sm8x_available():
+        expected_fused_kernel = "int8_async_copy_swiglu_gemm_nvidia_kernel"
+
+    with torch.inference_mode():
+        # Warm up before measuring launches and steady-state peak workspace allocation.
+        _ = ffn(
+            x,
+            gu,
+            down,
+            gate_up_bias=gu_bias,
+            down_bias=down_bias,
+            activation=act,
+            chunk_rows=chunk_rows,
+        )
+        torch.cuda.synchronize()
+        baseline = torch.cuda.memory_allocated()
+        torch.cuda.reset_peak_memory_stats()
+
+        with capture_triton_launches() as launched:
+            actual = ffn(
+                x,
+                gu,
+                down,
+                gate_up_bias=gu_bias,
+                down_bias=down_bias,
+                activation=act,
+                chunk_rows=chunk_rows,
+            )
+        torch.cuda.synchronize()
+        peak_scratch = torch.cuda.max_memory_allocated() - baseline
+
+        expected = _reference_ffn(
+            x,
+            gu,
+            down,
+            gate_up_bias=gu_bias,
+            down_bias=down_bias,
+            activation=act,
+        )
+
+    rel_l2 = ((actual.float() - expected.float()).norm() / expected.float().norm()).item()
+    assert rel_l2 < 1e-2
+    prep_launches = [
+        name for name in launched if any(tok in name.lower() for tok in ("rotate", "quantize"))
+    ]
+    assert len(prep_launches) == 4
+    if expected_fused_kernel is not None:
+        fused_launches = [name for name in launched if expected_fused_kernel in name]
+        assert len(fused_launches) == 2
+        # Output (~1.0 MiB) + halved projection workspace (~5.0 MiB) + prepared scratch (~2.5 MiB)
+        # stays well below an unfused single-chunk projection workspace alone (~10.0 MiB + scratch).
+        assert peak_scratch < 11 * 1024 * 1024

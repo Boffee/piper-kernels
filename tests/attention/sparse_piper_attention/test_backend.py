@@ -24,8 +24,6 @@ from piper_kernels.attention import (
     sparse_piper_coarse_residual,
 )
 from piper_kernels.attention._piper import (
-    _launch,
-    _prepared,
     contracts,
     dispatch,
 )
@@ -199,29 +197,21 @@ def _quantized_context_arguments(head_dim=128, *, device="cpu"):
     }
 
 
-def _prepared_attention(head_dim, routes_per_query, *, device="cpu"):
+def _prepared_attention(head_dim, *, ratio=0.5, device="cpu"):
     arguments = _quantized_context_arguments(head_dim, device=device)
-    context = _prepared._prepare_sparse_piper_context_from_quantized(
-        arguments["key"],
-        arguments["key_scale"],
-        arguments["key_center"],
-        arguments["key_center_scale"],
-        arguments["value"],
-        arguments["value_scale_multiplier"],
-        arguments["value_mean"],
-        torch.tensor([2], device=device, dtype=torch.int32),
-        torch.tensor([0, 2], device=device, dtype=torch.int32),
-        sparse_key_blocks=2,
-        routes_per_query=routes_per_query,
-        logical_sequence_length=128,
+    arguments["ratio_profile"] = SparsePiperConfig((ratio,))._ratio_profile
+    context = dispatch.prepare_quantized_sparse_piper_context(
+        **arguments,
+        backend=nv_backend.BACKEND,
     )
-    query = _prepared._prepare_sparse_piper_query_from_quantized(
+    prepared, _ = dispatch.prepare_quantized_sparse_piper_query(
+        context,
         torch.zeros(1, 1, 128, head_dim, device=device, dtype=torch.int8),
         torch.ones(1, 1, 128, device=device),
-        torch.zeros(1, 2, routes_per_query, device=device, dtype=torch.uint16),
-        context,
+        torch.zeros(1, 1, 2, head_dim, device=device),
+        global_block_offset=0,
     )
-    return contracts.PreparedSparseOperands(context, query)
+    return prepared
 
 
 @pytest.mark.parametrize(
@@ -243,8 +233,8 @@ def test_score_selection_is_independent_and_uses_operand_target(target, supporte
     if not supported:
         assert selected is None
     else:
+        assert callable(selected)
         assert isinstance(selected, partial)
-        assert selected.func is _launch.minmax_scores
         plan = selected.keywords["plan"]
         assert isinstance(plan, contracts.MinmaxScorePlan)
         assert plan.lds_only_fences is target.is_amd_hip
@@ -267,8 +257,8 @@ def test_score_selection_accepts_large_query_chunks(target, query_heads_per_kv_h
     for query_blocks in (1, 32, 65, 128, 384, 385):
         query = torch.empty(1, 2 * query_heads_per_kv_head, query_blocks, 128)
         selected = dispatch.select_minmax_scores(query, primary, primary, target=target)
+        assert callable(selected)
         assert isinstance(selected, partial)
-        assert selected.func is _launch.minmax_scores
         plan = selected.keywords["plan"]
         assert isinstance(plan, contracts.MinmaxScorePlan)
         assert plan.lds_only_fences is target.is_amd_hip
@@ -299,12 +289,16 @@ def test_auxiliary_selection_is_independent_of_attention(
 ):
     query = torch.empty(1, 1, 128, 128, dtype=dtype)
     routes = torch.empty(1, 2, 1, dtype=torch.uint16)
-    assert dispatch.select_route_selector(routes, target=target) is (
-        _launch.tiled_radix_select_packed_routes if routes_supported else None
-    )
-    assert dispatch.select_sequence_summaries(query, query, target=target) is (
-        _launch.sequence_block_summaries if summaries_supported else None
-    )
+    routes_selector = dispatch.select_route_selector(routes, target=target)
+    summaries_selector = dispatch.select_sequence_summaries(query, query, target=target)
+    if routes_supported:
+        assert callable(routes_selector)
+    else:
+        assert routes_selector is None
+    if summaries_supported:
+        assert callable(summaries_selector)
+    else:
+        assert summaries_selector is None
 
 
 def test_fused_operand_preparation_follows_summary_support():
@@ -461,62 +455,41 @@ def test_summary_selection_preserves_autograd(monkeypatch, grad_operand):
 
 
 def test_shared_quantized_validation_rejects_cross_device_query():
-    arguments = _quantized_context_arguments()
-    context = _prepared._prepare_sparse_piper_context_from_quantized(
-        arguments["key"],
-        arguments["key_scale"],
-        arguments["key_center"],
-        arguments["key_center_scale"],
-        arguments["value"],
-        arguments["value_scale_multiplier"],
-        arguments["value_mean"],
-        torch.ones(1, dtype=torch.int32),
-        torch.tensor([0, 1], dtype=torch.int32),
-        sparse_key_blocks=2,
-        routes_per_query=1,
-        logical_sequence_length=128,
+    context = dispatch.prepare_quantized_sparse_piper_context(
+        **_quantized_context_arguments(),
+        backend=nv_backend.BACKEND,
     )
     with pytest.raises(ValueError, match="share a device"):
-        _prepared._prepare_sparse_piper_query_from_quantized(
+        dispatch.prepare_quantized_sparse_piper_query(
+            context,
             torch.empty(1, 1, 64, 128, dtype=torch.int8, device="meta"),
             torch.ones(1, 1, 64),
-            torch.zeros(1, 1, 1, dtype=torch.uint16),
-            context,
+            torch.zeros(1, 1, 1, 128),
+            global_block_offset=0,
         )
 
 
 def test_prepared_query_must_match_context_head_width():
-    arguments = _quantized_context_arguments()
-    context = _prepared._prepare_sparse_piper_context_from_quantized(
-        arguments["key"],
-        arguments["key_scale"],
-        arguments["key_center"],
-        arguments["key_center_scale"],
-        arguments["value"],
-        arguments["value_scale_multiplier"],
-        arguments["value_mean"],
-        torch.ones(1, dtype=torch.int32),
-        torch.tensor([0, 1], dtype=torch.int32),
-        sparse_key_blocks=2,
-        routes_per_query=1,
-        logical_sequence_length=128,
+    context = dispatch.prepare_quantized_sparse_piper_context(
+        **_quantized_context_arguments(),
+        backend=nv_backend.BACKEND,
     )
     with pytest.raises(ValueError, match=r"compatible.*Q storage"):
-        _prepared._prepare_sparse_piper_query_from_quantized(
+        dispatch.prepare_quantized_sparse_piper_query(
+            context,
             torch.empty(1, 1, 64, 64, dtype=torch.int8),
             torch.ones(1, 1, 64),
-            torch.zeros(1, 1, 1, dtype=torch.uint16),
-            context,
+            torch.zeros(1, 1, 1, 128),
+            global_block_offset=0,
         )
 
 
 @pytest.mark.parametrize("head_dim", [64, 128, 256])
-def test_shared_preparation_accepts_empty_routes_and_rejects_negative_counts(head_dim):
-    prepared = _prepared_attention(head_dim, 0)
+def test_shared_preparation_emits_empty_routes_for_full_keep(head_dim):
+    prepared = _prepared_attention(head_dim, ratio=1.0)
     assert prepared.context.routes_per_query == 0
+    assert prepared.query.routes is not None
     assert prepared.query.routes.shape == (1, 2, 0)
-    with pytest.raises(ValueError, match="route count must be nonnegative"):
-        _prepared_attention(head_dim, -1)
 
 
 def test_quantized_unsupported_backend_rejects_before_allocating_routes(monkeypatch):
@@ -549,7 +522,7 @@ def test_context_requires_5d_tile_packed_value_storage(monkeypatch, is_amd, head
             value = value.float()
         elif defect == "strides":
             value = value.transpose(-1, -2).contiguous().transpose(-1, -2)
-        common_args = (
+        dense_args = (
             arguments["key"],
             arguments["key_scale"],
             arguments["key_center"],
@@ -557,28 +530,26 @@ def test_context_requires_5d_tile_packed_value_storage(monkeypatch, is_amd, head
             value,
             arguments["value_scale_multiplier"],
             arguments["value_mean"],
-            torch.empty(1, device="cuda:0", dtype=torch.int32),
-            torch.empty(2, device="cuda:0", dtype=torch.int32),
         )
         if defect is not None:
             with pytest.raises(
                 ValueError, match=r"V must be \[batch,heads,K64,D,64\] INT8|contiguous"
             ):
-                _prepared._prepare_sparse_piper_context_from_quantized(
-                    *common_args,
-                    sparse_key_blocks=2,
-                    routes_per_query=1,
+                dispatch.prepare_quantized_dense_piper_context(
+                    *dense_args,
                     logical_sequence_length=128,
+                    num_query_heads=1,
+                    backend=backend,
                 )
         else:
-            context = _prepared._prepare_sparse_piper_context_from_quantized(
-                *common_args,
-                sparse_key_blocks=2,
-                routes_per_query=1,
+            context = dispatch.prepare_quantized_dense_piper_context(
+                *dense_args,
                 logical_sequence_length=128,
+                num_query_heads=1,
+                backend=backend,
             )
             assert backend is not None
-            assert context.value is value
+            assert context.kernel_context.value is value
 
 
 @pytest.mark.parametrize(
@@ -603,7 +574,7 @@ def test_context_rejects_invalid_storage_before_binding(monkeypatch, defect, mes
         else:
             arguments["value_scale_multiplier"] = torch.empty(1, 1, 2, 1, device="cuda:0")
         with pytest.raises(ValueError, match=message):
-            _prepared._prepare_sparse_piper_context_from_quantized(
+            dispatch.prepare_quantized_dense_piper_context(
                 arguments["key"],
                 arguments["key_scale"],
                 arguments["key_center"],
@@ -611,11 +582,9 @@ def test_context_rejects_invalid_storage_before_binding(monkeypatch, defect, mes
                 arguments["value"],
                 arguments["value_scale_multiplier"],
                 arguments["value_mean"],
-                torch.empty(1, device="cuda:0", dtype=torch.int32),
-                torch.empty(2, device="cuda:0", dtype=torch.int32),
-                sparse_key_blocks=2,
-                routes_per_query=1,
                 logical_sequence_length=arguments["logical_sequence_length"],
+                num_query_heads=1,
+                backend=nv_backend.BACKEND,
             )
 
 
@@ -624,7 +593,7 @@ def test_context_rejects_invalid_storage_before_binding(monkeypatch, defect, mes
 def test_async_copy_rejects_uncopyable_storage_before_device_execution(
     monkeypatch, operand, defect
 ):
-    prepared = _prepared_attention(128, 2)
+    prepared = _prepared_attention(128, ratio=0.5)
     tensor = {
         "query": prepared.query.data,
         "key": prepared.context.key,

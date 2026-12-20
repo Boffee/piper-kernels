@@ -4,6 +4,7 @@ import pytest
 import torch
 from _accelerators import forbid_triton_driver, sparse_piper_native_available
 from _triton_inspection import capture_triton_launch_metadata, capture_triton_launches
+from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.utils._python_dispatch import TorchDispatchMode
 
 from piper_kernels.attention import (
@@ -12,12 +13,12 @@ from piper_kernels.attention import (
     sparse_piper_coarse_residual,
 )
 from piper_kernels.attention._piper import (
-    _budget,
-    _routing,
     contracts,
     dispatch,
 )
+from piper_kernels.attention._piper._nvidia import backend as nv_backend
 from piper_kernels.attention._piper.reference import (
+    PackedRoutes,
     coarse_attention,
     reference_sparse_piper_attention,
 )
@@ -85,23 +86,99 @@ class _ForbidRoutingOps(TorchDispatchMode):
         return result
 
 
-def _resolve_layout(ratios, sparse_key_blocks: int, device: torch.device):
-    return _budget._resolve_route_layout(
-        _budget._normalize_head_keep_ratios(ratios), sparse_key_blocks, device
+class _RecordScoreChunks(TorchDispatchMode):
+    def __init__(self, group_size: int, key_blocks: int) -> None:
+        self._group_size = group_size
+        self._key_blocks = key_blocks
+        self.chunks: list[int] = []
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        result = func(*args, **(kwargs or {}))
+        if (
+            func in (torch.ops.aten.bmm.default, torch.ops.aten.baddbmm.default)
+            and isinstance(result, torch.Tensor)
+            and result.ndim == 3
+            and result.shape[2] == self._key_blocks
+        ):
+            self.chunks.append(result.shape[1] // self._group_size)
+        return result
+
+
+def _make_quantized_routing_context(
+    key_summary: torch.Tensor,
+    key_aux: torch.Tensor,
+    ratios,
+    *,
+    sparse_key_blocks: int,
+    total_blocks: int,
+    routing_mode: int,
+    value_mean: torch.Tensor | None = None,
+    **extra_kwargs,
+) -> dispatch.PreparedQuantizedSparsePiperContext:
+    batch, kv_heads, _k_blocks, head_dim = key_summary.shape
+    storage = total_blocks * 64
+    device = key_summary.device
+    resolved_value_mean = (
+        torch.empty((batch, kv_heads, total_blocks, head_dim), device=device, dtype=torch.bfloat16)
+        if value_mean is None
+        else value_mean
+    )
+    return dispatch.prepare_quantized_sparse_piper_context(
+        torch.empty((batch, kv_heads, storage, head_dim), device=device, dtype=torch.int8),
+        torch.empty((batch, kv_heads, storage), device=device),
+        torch.empty((batch, kv_heads, total_blocks, 2, head_dim), device=device, dtype=torch.int8),
+        torch.empty((batch, kv_heads, total_blocks, 2), device=device),
+        key_summary,
+        key_aux,
+        torch.empty((batch, kv_heads, total_blocks, head_dim, 64), device=device, dtype=torch.int8),
+        torch.empty((batch, kv_heads, storage), device=device),
+        resolved_value_mean,
+        SparsePiperConfig(ratios)._ratio_profile,
+        sparse_key_blocks,
+        storage,
+        routing_mode,
+        backend=nv_backend.BACKEND,
+        **extra_kwargs,
     )
 
 
-def _forced_layout(counts: list[int], device: torch.device) -> _budget._ResolvedRouteLayout:
-    offsets = [0]
-    for count in counts:
-        offsets.append(offsets[-1] + count)
-    return _budget._ResolvedRouteLayout(
-        torch.tensor(counts, dtype=torch.int32, device=device),
-        torch.tensor(offsets, dtype=torch.int32, device=device),
-        offsets[-1],
-        tuple(counts),
-        tuple(offsets),
-    )
+def _measure_cpu_score_chunk(
+    batch: int,
+    heads: int,
+    kv_heads: int,
+    query_blocks: int,
+    key_blocks: int,
+    routing_mode: int,
+    *,
+    include_probabilities: bool = False,
+) -> int:
+    total_blocks = max(query_blocks, key_blocks)
+    with FakeTensorMode():
+        key_summary = torch.empty((batch, kv_heads, key_blocks, 128))
+        key_aux = (
+            key_summary[:, :, :0]
+            if routing_mode == contracts.MEAN_ROUTING
+            else torch.empty_like(key_summary)
+        )
+        context = _make_quantized_routing_context(
+            key_summary,
+            key_aux,
+            (0.5,) * heads,
+            sparse_key_blocks=key_blocks,
+            total_blocks=total_blocks,
+            routing_mode=routing_mode,
+            coarse_scale=0.125 if include_probabilities else None,
+            coarse_key_blocks=key_blocks if include_probabilities else None,
+        )
+        q_int8 = torch.empty((batch, heads, query_blocks * 64, 128), dtype=torch.int8)
+        q_scale = torch.empty((batch, heads, query_blocks * 64))
+        q_summary = torch.empty((batch, heads, query_blocks, 128))
+        with _RecordScoreChunks(heads // kv_heads, key_blocks) as recorder:
+            dispatch.prepare_quantized_sparse_piper_query(
+                context, q_int8, q_scale, q_summary, global_block_offset=0
+            )
+    assert recorder.chunks
+    return recorder.chunks[0]
 
 
 def _oracle(
@@ -138,111 +215,119 @@ def force_device(request):
 
 @pytest.mark.parametrize("routing_mode", [contracts.MINMAX_ROUTING, contracts.MEAN_ROUTING])
 def test_full_keep_routing_skips_summaries_and_scores(routing_mode):
-    query = torch.randn(2, 3, 193, 64)
-    key = torch.randn(2, 3, 192, 64)
-    layout = _resolve_layout([0.999] * 3, 3, query.device)
+    q_summary = torch.randn(2, 3, 4, 64)
+    k_summary = torch.randn(2, 3, 3, 64)
+    k_aux = (
+        k_summary[:, :, :0] if routing_mode == contracts.MEAN_ROUTING else torch.randn(2, 3, 3, 64)
+    )
+    context = _make_quantized_routing_context(
+        k_summary,
+        k_aux,
+        [0.999] * 3,
+        sparse_key_blocks=3,
+        total_blocks=4,
+        routing_mode=routing_mode,
+    )
+    q_int8 = torch.empty((2, 3, 4 * 64, 64), dtype=torch.int8)
+    q_scale = torch.empty((2, 3, 4 * 64))
     with _EmptyRoutesOnly():
-        result = _routing.packed_routes_from_sequences(query, key, layout, routing_mode)
-    assert result.indices.shape == (2, 4, 0)
+        prepared, _ = dispatch.prepare_quantized_sparse_piper_query(
+            context, q_int8, q_scale, q_summary, global_block_offset=0
+        )
+    assert prepared.query.routes is not None
+    assert prepared.query.routes.shape == (2, 4, 0)
 
 
 @pytest.mark.parametrize("head_dim", [64, 128])
 def test_full_keep_routing_preserves_coarse_output(head_dim):
     query = torch.randn(1, 2, 4, head_dim)
     key = torch.randn(1, 2, 3, head_dim)
-    value = torch.randn(1, 2, 3, head_dim)
-    layout = _resolve_layout([1.0] * 2, 2, query.device)
+    value_mean = torch.randn(1, 2, 4, head_dim, dtype=torch.bfloat16)
+    context = _make_quantized_routing_context(
+        key,
+        key[:, :, :0],
+        [1.0] * 2,
+        sparse_key_blocks=2,
+        total_blocks=4,
+        routing_mode=contracts.MEAN_ROUTING,
+        value_mean=value_mean,
+        coarse_scale=0.125,
+        coarse_key_blocks=3,
+    )
+    q_int8 = torch.empty((1, 2, 4 * 64, head_dim), dtype=torch.int8)
+    q_scale = torch.empty((1, 2, 4 * 64))
     with _ForbidRoutingOps(_SELECTION_OPS):
-        result = _routing.packed_routes_and_coarse_from_summaries(
-            query,
-            key,
-            key[:, :, :0],
-            value,
-            layout,
-            sparse_key_blocks=2,
-            coarse_scale=0.125,
-            routing_mode=contracts.MEAN_ROUTING,
+        prepared, coarse_output = dispatch.prepare_quantized_sparse_piper_query(
+            context, q_int8, q_scale, query, global_block_offset=0
         )
-    expected = torch.softmax((query @ key.mT) * 0.125, dim=-1) @ value
-    torch.testing.assert_close(result.coarse_output, expected)
-    assert result.routes.indices.shape == (1, 4, 0)
+    expected = torch.softmax((query @ key.mT) * 0.125, dim=-1) @ value_mean[:, :, :3].float()
+    assert coarse_output is not None
+    assert prepared.query.routes is not None
+    torch.testing.assert_close(coarse_output, expected)
+    assert prepared.query.routes.shape == (1, 4, 0)
 
 
 @pytest.mark.parametrize("head_dim", [64, 128, 256])
 def test_full_keep_empty_routes_match_portable_reference(head_dim):
-    operands = [torch.randn(1, 2, 193, head_dim, dtype=torch.bfloat16) for _ in range(3)]
-    query, key, _ = operands
-    layout = _resolve_layout([1.0, 1.0], 3, query.device)
-    empty_routes = _routing.packed_routes_from_sequences(
-        query,
-        key[:, :, :192],
-        layout,
-        contracts.MINMAX_ROUTING,
+    operands = [torch.randn(1, 193, 2, head_dim, dtype=torch.bfloat16) for _ in range(3)]
+    route_head_offsets = torch.tensor([0, 3, 6], dtype=torch.int32)
+    head_keep_blocks = torch.tensor([3, 3], dtype=torch.int32)
+    empty_routes = PackedRoutes(
+        indices=torch.empty((1, 4, 0), dtype=torch.uint16),
+        route_head_offsets=route_head_offsets,
+        head_keep_blocks=head_keep_blocks,
     )
-    assert empty_routes.indices.shape == (1, 4, 0)
-    explicit_routes = _routing.PackedRoutes(
+    explicit_routes = PackedRoutes(
         indices=torch.tensor([0, 1, 2] * 2, dtype=torch.uint16).expand(1, 4, 6),
-        route_head_offsets=layout.route_head_offsets,
-        head_keep_blocks=layout.head_keep_blocks,
+        route_head_offsets=route_head_offsets,
+        head_keep_blocks=head_keep_blocks,
     )
-    outputs = [
-        reference_sparse_piper_attention(
-            *(tensor.transpose(1, 2) for tensor in operands),
-            routes,
-            sparse_key_blocks=3,
-            scale=head_dim**-0.5,
-        )
-        for routes in (explicit_routes, empty_routes)
-    ]
-    torch.testing.assert_close(outputs[0], outputs[1], atol=0, rtol=0)
+    explicit_out = reference_sparse_piper_attention(
+        *operands, explicit_routes, sparse_key_blocks=3, scale=head_dim**-0.5
+    )
+    empty_out = reference_sparse_piper_attention(
+        *operands, empty_routes, sparse_key_blocks=3, scale=head_dim**-0.5
+    )
+    auto_out = reference_sparse_piper_attention(
+        *operands,
+        sparse_key_blocks=3,
+        scale=head_dim**-0.5,
+        head_keep_ratios=(1.0, 1.0),
+        routing="minmax",
+    )
+    torch.testing.assert_close(explicit_out, empty_out, atol=0, rtol=0)
+    torch.testing.assert_close(explicit_out, auto_out, atol=0, rtol=0)
 
 
 def test_score_chunk_selection_bounds_workspace_and_aligns_tiles():
     """Score chunk sizing respects byte budgets, live matrix count, and tile alignment."""
     # On CPU, unfused minmax allocates 2 FP32 matrices (8 B/elem); mean allocates 1 (4 B/elem).
-    q = torch.empty((1, 32, 1024, 128), device="meta", dtype=torch.float32)
-    k = torch.empty((1, 8, 512, 128), device="meta", dtype=torch.float32)
-    k_empty = torch.empty((1, 8, 0, 128), device="meta", dtype=torch.float32)
-
     # Mean: 32 * 512 * 4 = 64 KiB / block -> 64 MiB fits all 1024 query blocks in 1 chunk.
-    assert _routing._select_score_chunk_blocks(q, k, k_empty, contracts.MEAN_ROUTING) == 1024
+    assert _measure_cpu_score_chunk(1, 32, 8, 1024, 512, contracts.MEAN_ROUTING) == 1024
     # Unfused minmax: 128 KiB / block -> 512 blocks (aligned multiple of 128).
-    assert _routing._select_score_chunk_blocks(q, k, k, contracts.MINMAX_ROUTING) == 512
+    assert _measure_cpu_score_chunk(1, 32, 8, 1024, 512, contracts.MINMAX_ROUTING) == 512
     # Mean + coarse probabilities: 128 KiB / block -> 512 blocks.
     assert (
-        _routing._select_score_chunk_blocks(
-            q, k, k_empty, contracts.MEAN_ROUTING, include_probabilities=True
+        _measure_cpu_score_chunk(
+            1, 32, 8, 1024, 512, contracts.MEAN_ROUTING, include_probabilities=True
         )
         == 512
     )
     # Unfused minmax + coarse probabilities: 3 matrices (192 KiB / block) -> 341 -> aligned 256.
     assert (
-        _routing._select_score_chunk_blocks(
-            q, k, k, contracts.MINMAX_ROUTING, include_probabilities=True
+        _measure_cpu_score_chunk(
+            1, 32, 8, 1024, 512, contracts.MINMAX_ROUTING, include_probabilities=True
         )
         == 256
     )
 
     # Large K_blocks (8048) aligns down to 64 (mean) / 32 (unfused minmax).
-    k_long = torch.empty((1, 8, 8048, 128), device="meta", dtype=torch.float32)
-    assert _routing._select_score_chunk_blocks(q, k_long, k_empty, contracts.MEAN_ROUTING) == 64
-    assert _routing._select_score_chunk_blocks(q, k_long, k_long, contracts.MINMAX_ROUTING) == 32
+    assert _measure_cpu_score_chunk(1, 32, 8, 1024, 8048, contracts.MEAN_ROUTING) == 64
+    assert _measure_cpu_score_chunk(1, 32, 8, 1024, 8048, contracts.MINMAX_ROUTING) == 32
 
-    # Extreme budget clamps cleanly to >= 1 block, and empty batches avoid division by zero.
-    assert (
-        _routing._select_score_chunk_blocks(
-            q, k_long, k_long, contracts.MINMAX_ROUTING, workspace_bytes=1024
-        )
-        == 1
-    )
-    q_empty_batch = torch.empty((0, 1, 2, 4), device="meta", dtype=torch.float32)
-    k_empty_batch = torch.empty((0, 1, 2, 4), device="meta", dtype=torch.float32)
-    assert (
-        _routing._select_score_chunk_blocks(
-            q_empty_batch, k_empty_batch, k_empty_batch[:, :, :0], contracts.MEAN_ROUTING
-        )
-        == 2
-    )
+    # Extreme footprint clamps cleanly to >= 1 block, and empty batches avoid division by zero.
+    assert _measure_cpu_score_chunk(64, 32, 8, 2, 10_000, contracts.MINMAX_ROUTING) == 1
+    assert _measure_cpu_score_chunk(0, 1, 1, 2, 2, contracts.MEAN_ROUTING) == 2
 
 
 # --- Forced-block routing tests ---
@@ -252,11 +337,14 @@ def test_score_chunk_selection_bounds_workspace_and_aligns_tiles():
 @pytest.mark.parametrize("num_key_blocks", [65, 513])
 def test_forced_routes_keep_exact_budget_and_scores(force_device, ties, num_key_blocks):
     budgets = [3, 17, num_key_blocks]
-    scores = torch.randint(
-        -5, 6, (2, 3, 6, num_key_blocks), generator=torch.Generator().manual_seed(83)
-    ).float()
+    ratios = tuple(count / num_key_blocks for count in budgets)
+    assert SparsePiperConfig(ratios).resolve_head_keep_blocks(num_key_blocks) == tuple(budgets)
+    generator = torch.Generator().manual_seed(83)
+    query_summary = torch.randint(-2, 3, (2, 3, 6, 64), generator=generator).float()
+    key_summary = torch.randint(-2, 3, (2, 3, num_key_blocks, 64), generator=generator).float()
     if ties:
-        scores.zero_()
+        query_summary.zero_()
+    scores = query_summary @ key_summary.mT
     # Cover both membership-word boundaries and the selector's 512-key tile boundary.
     last_key = num_key_blocks - 1
     ids = torch.tensor(
@@ -265,45 +353,95 @@ def test_forced_routes_keep_exact_budget_and_scores(force_device, ties, num_key_
     )
     counts = torch.tensor([0, 1, 3, 2, 3, 0], dtype=torch.int32)
     expected = _oracle(scores, ids, counts, budgets)
-    layout = _forced_layout(budgets, force_device)
-    routes = torch.empty((2, 6, layout.routes_per_query), dtype=torch.uint16, device=force_device)
-    force_block_mask = dispatch.build_force_block_bitmask(
-        ids.to(force_device), counts.to(force_device), num_key_blocks
+
+    ids_full = torch.zeros((num_key_blocks, 4), dtype=torch.int32)
+    ids_full[:6] = ids
+    counts_full = torch.zeros((num_key_blocks,), dtype=torch.int32)
+    counts_full[:6] = counts
+    k_sum_dev = key_summary.to(force_device)
+    context = _make_quantized_routing_context(
+        k_sum_dev,
+        k_sum_dev[:, :, :0],
+        ratios,
+        sparse_key_blocks=num_key_blocks,
+        total_blocks=num_key_blocks,
+        routing_mode=contracts.MEAN_ROUTING,
+        force_block_indices=ids_full.to(force_device),
+        force_block_counts=counts_full.to(force_device),
     )
-    actual_scores = scores.to(force_device)
+    chunks = []
+    q_sum_dev = query_summary.to(force_device)
     for start, stop in ((0, 2), (2, 6)):
-        _routing.write_packed_route_chunk(
-            actual_scores[:, :, start:stop],
-            routes,
-            layout,
-            query_block_offset=start,
-            force_block_mask=force_block_mask,
+        q_blocks = stop - start
+        q_int8 = torch.empty((2, 3, q_blocks * 64, 64), device=force_device, dtype=torch.int8)
+        q_scale = torch.empty((2, 3, q_blocks * 64), device=force_device)
+        prepared, _ = dispatch.prepare_quantized_sparse_piper_query(
+            context,
+            q_int8,
+            q_scale,
+            q_sum_dev[:, :, start:stop].contiguous(),
+            global_block_offset=start,
         )
-    torch.testing.assert_close(routes.cpu(), expected, atol=0, rtol=0)
-    torch.testing.assert_close(actual_scores.cpu(), scores, atol=0, rtol=0)
+        assert prepared.query.routes is not None
+        chunks.append(prepared.query.routes.cpu())
+    torch.testing.assert_close(torch.cat(chunks, dim=1), expected, atol=0, rtol=0)
+
+    if force_device.type == "cuda":
+        routes = torch.empty((2, 6, sum(budgets)), dtype=torch.uint16, device=force_device)
+        selector = dispatch.select_route_selector(routes)
+        assert selector is not None
+        force_block_mask = dispatch.build_force_block_bitmask(
+            ids.to(force_device), counts.to(force_device), num_key_blocks
+        )
+        head_keep_blocks = torch.tensor(budgets, dtype=torch.int32, device=force_device)
+        offsets = [0]
+        for count in budgets:
+            offsets.append(offsets[-1] + count)
+        route_head_offsets = torch.tensor(offsets, dtype=torch.int32, device=force_device)
+        actual_scores = scores.to(force_device)
+        for start, stop in ((0, 2), (2, 6)):
+            selector(
+                actual_scores[:, :, start:stop],
+                routes,
+                head_keep_blocks,
+                route_head_offsets,
+                query_block_offset=start,
+                force_block_mask=force_block_mask,
+            )
+        torch.testing.assert_close(routes.cpu(), expected, atol=0, rtol=0)
+        torch.testing.assert_close(actual_scores.cpu(), scores, atol=0, rtol=0)
 
 
 def test_forced_routes_leave_coarse_attention_unchanged(force_device):
     query_summary = torch.randn(1, 2, 4, 64, device=force_device)
     key_summary = torch.randn(1, 2, 9, 64, device=force_device)
-    values = torch.randn(1, 2, 9, 64, device=force_device)
-    ids = torch.tensor([[7, 6]] * 4, device=force_device, dtype=torch.int32)
-    counts = torch.full((4,), 2, dtype=torch.int32, device=force_device)
+    value_mean = torch.randn(1, 2, 9, 64, device=force_device, dtype=torch.bfloat16)
+    ids = torch.tensor([[7, 6]] * 9, device=force_device, dtype=torch.int32)
+    counts = torch.full((9,), 2, dtype=torch.int32, device=force_device)
     coarse_scale = 0.125
-    expected = coarse_attention((query_summary @ key_summary.mT) * coarse_scale, values)
-    result = _routing.packed_routes_and_coarse_from_summaries(
-        query_summary,
+    expected = coarse_attention((query_summary @ key_summary.mT) * coarse_scale, value_mean.float())
+    context = _make_quantized_routing_context(
         key_summary,
         key_summary[:, :, :0],
-        values,
-        _forced_layout([2, 4], force_device),
+        (0.25, 0.5),
         sparse_key_blocks=8,
-        coarse_scale=coarse_scale,
+        total_blocks=9,
         routing_mode=contracts.MEAN_ROUTING,
-        force_block_mask=dispatch.build_force_block_bitmask(ids, counts, 8),
+        value_mean=value_mean,
+        coarse_scale=coarse_scale,
+        coarse_key_blocks=9,
+        force_block_indices=ids,
+        force_block_counts=counts,
     )
-    torch.testing.assert_close(result.coarse_output, expected, atol=1e-5, rtol=1e-5)
-    assert set(result.routes.indices[0, 0, :2].cpu().tolist()) == {6, 7}
+    q_int8 = torch.empty((1, 2, 4 * 64, 64), device=force_device, dtype=torch.int8)
+    q_scale = torch.empty((1, 2, 4 * 64), device=force_device)
+    prepared, coarse_output = dispatch.prepare_quantized_sparse_piper_query(
+        context, q_int8, q_scale, query_summary, global_block_offset=0
+    )
+    assert coarse_output is not None
+    assert prepared.query.routes is not None
+    torch.testing.assert_close(coarse_output, expected, atol=1e-5, rtol=1e-5)
+    assert set(prepared.query.routes[0, 0, :2].cpu().tolist()) == {6, 7}
 
 
 @pytest.mark.gpu
@@ -484,19 +622,48 @@ def test_graph_replay_reads_mutated_forced_ids_and_counts():
 @pytest.mark.parametrize("ratio", [0.999, 1.0])
 def test_full_keep_cpu_routing_skips_selection_and_emits_empty_routes(routing, head_dim, ratio):
     torch.manual_seed(701)
-    query = torch.randn(1, 2, 193, head_dim, dtype=torch.bfloat16)
-    key = torch.randn(1, 2, 192, head_dim, dtype=torch.bfloat16)
+    query = torch.randn(1, 193, 2, head_dim, dtype=torch.bfloat16)
+    key = torch.randn(1, 193, 2, head_dim, dtype=torch.bfloat16)
+    value = torch.randn(1, 193, 2, head_dim, dtype=torch.bfloat16)
     full_keep = SparsePiperConfig((ratio, ratio), routing=routing)
     assert full_keep.resolve_head_keep_blocks(3) == (3, 3)
 
-    layout = _resolve_layout((ratio, ratio), 3, query.device)
+    q_summary = torch.randn(1, 2, 4, head_dim)
+    k_summary = torch.randn(1, 2, 3, head_dim)
+    k_aux = (
+        k_summary[:, :, :0]
+        if full_keep._routing_mode == contracts.MEAN_ROUTING
+        else torch.randn(1, 2, 3, head_dim)
+    )
+    context = _make_quantized_routing_context(
+        k_summary,
+        k_aux,
+        (ratio, ratio),
+        sparse_key_blocks=3,
+        total_blocks=4,
+        routing_mode=full_keep._routing_mode,
+    )
+    q_int8 = torch.empty((1, 2, 4 * 64, head_dim), dtype=torch.int8)
+    q_scale = torch.empty((1, 2, 4 * 64))
     with (
         forbid_triton_driver("CPU full-keep routing invoked GPU kernels"),
         _ForbidRoutingOps(_SELECTION_OPS),
     ):
-        routes = _routing.packed_routes_from_sequences(query, key, layout, full_keep._routing_mode)
-    assert routes.indices.shape == (1, 4, 0)
-    assert routes.indices.dtype is torch.uint16
+        prepared, _ = dispatch.prepare_quantized_sparse_piper_query(
+            context, q_int8, q_scale, q_summary, global_block_offset=0
+        )
+        ref_out = reference_sparse_piper_attention(
+            query,
+            key,
+            value,
+            sparse_key_blocks=3,
+            head_keep_ratios=(ratio, ratio),
+            routing=routing,
+        )
+    assert prepared.query.routes is not None
+    assert prepared.query.routes.shape == (1, 4, 0)
+    assert prepared.query.routes.dtype is torch.uint16
+    assert ref_out.shape == query.shape
 
 
 @pytest.mark.parametrize("head_dim", [64, 128])
@@ -513,10 +680,21 @@ def test_full_keep_preserves_coarse_residual_without_selection(head_dim):
 
 
 def test_full_keep_keeps_input_validation():
-    query = torch.randn(1, 3, 64, 128)
-    layout = _resolve_layout([1.0] * 3, 1, query.device)
+    k_summary = torch.randn(1, 1, 1, 128)
+    context = _make_quantized_routing_context(
+        k_summary,
+        k_summary[:, :, :0],
+        [1.0] * 3,
+        sparse_key_blocks=1,
+        total_blocks=1,
+        routing_mode=contracts.MEAN_ROUTING,
+    )
+    q_int8 = torch.empty((1, 3, 64, 128), dtype=torch.int8)
+    q_scale = torch.empty((1, 3, 64))
     with pytest.raises(ValueError, match="batch/head/feature"):
-        _routing.packed_routes_from_sequences(query, query[:, :2], layout, contracts.MEAN_ROUTING)
+        dispatch.prepare_quantized_sparse_piper_query(
+            context, q_int8, q_scale, torch.randn(1, 3, 1, 64), global_block_offset=0
+        )
     public_query = torch.randn(1, 64, 3, 128)
     config = SparsePiperConfig((1.0, 1.0, 1.0))
     with pytest.raises(ValueError, match="matching batch/sequence/features"):

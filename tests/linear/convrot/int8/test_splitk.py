@@ -15,9 +15,12 @@ from _triton_inspection import capture_triton_launches
 from torch.nn import functional as F  # noqa: N812
 
 import piper_kernels.ops  # noqa: F401 - register ConvRot custom ops
+from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.ops import GraphWorkspace
 from piper_kernels.ops._linear._splitk import select_int8_split_k
 from piper_kernels.ops._linear.convrot.int8 import reference
+from piper_kernels.ops._linear.convrot.int8._amd import backend as amd_backend_mod
+from piper_kernels.ops._linear.convrot.int8._nvidia import backend as nvidia_backend_mod
 from piper_kernels.weights import ConvRotInt8Tensor
 
 _TUNED_SPLITK_AVAILABLE = exact_gfx1201_available() or exact_sm120_available() or sm8x_available()
@@ -102,6 +105,58 @@ def test_select_int8_splitk_contracts() -> None:
         )
         == 1
     )
+
+
+@pytest.mark.parametrize(
+    ("backend_kind", "arch", "rows", "out_features", "in_features", "num_sms", "expect_splitk"),
+    [
+        ("cuda", "sm120", 1, 5120, 5120, 170, True),
+        ("cuda", "sm80", 1, 8192, 16384, 108, False),
+        ("cuda", "sm120", 32, 512, 16384, 170, False),
+        ("cuda", "sm120", 64, 512, 16384, 170, False),
+        ("cuda", "sm120", 1, 512, 512, 170, False),
+        ("cuda", "sm120", 1, 2, 4_194_304, 170, False),
+        ("hip", "gfx1201", 1, 512, 16384, 64, True),
+        ("hip", "gfx1201", 1, 2048, 16384, 64, True),
+        ("hip", "gfx1200", 1, 512, 16384, 64, False),
+        ("hip", "gfx1201", 1, 17408, 5120, 32, False),
+        ("hip", "gfx1201", 17, 2048, 4096, 32, False),
+        ("hip", "gfx1201", 32, 512, 16384, 32, False),
+        ("hip", "gfx1201", 64, 512, 16384, 32, False),
+        ("hip", "gfx1201", 1, 512, 512, 32, False),
+    ],
+)
+def test_vendor_plan_splitk_selection_boundaries(
+    backend_kind: str,
+    arch: str,
+    rows: int,
+    out_features: int,
+    in_features: int,
+    num_sms: int,
+    expect_splitk: bool,
+) -> None:
+    target = AcceleratorTarget(backend_kind, arch)
+    if backend_kind == "cuda":
+        plan = nvidia_backend_mod.BACKEND.select_execution_plan(
+            target, in_features=in_features, rows=rows, out_features=out_features
+        )
+        if plan.gemm_kernel in ("gluon_async_copy", "gluon_tma"):
+            plan = nvidia_backend_mod.BACKEND.grouped_triton_plan(plan)
+    else:
+        plan = amd_backend_mod.BACKEND.select_execution_plan(
+            target, in_features=in_features, rows=rows, out_features=out_features
+        )
+    split_k = select_int8_split_k(
+        num_sms,
+        rows=rows,
+        out_features=out_features,
+        in_features=in_features,
+        block_m=plan.gemm_block_m,
+        block_n=plan.gemm_block_n,
+        block_k=plan.gemm_block_k,
+        group_m=plan.gemm_group_m,
+    )
+    assert (split_k > 1) is expect_splitk
 
 
 @pytest.mark.gpu

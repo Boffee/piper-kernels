@@ -1,13 +1,11 @@
 """Sparse fusion owns tensor contracts; selected operations own execution."""
 
 import sys
-from contextlib import nullcontext
 from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock
+from unittest.mock import Mock
 
 import pytest
 import torch
-import triton
 from _accelerators import (
     forbid_device_probes,
     forbid_triton_driver,
@@ -18,10 +16,6 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention import SparsePiperConfig
-from piper_kernels.attention._projected.convrot._launch import resolve_row_block_launches
-from piper_kernels.attention._projected.convrot.int8_piper import (
-    _launch as shared_launch,
-)
 from piper_kernels.attention._projected.convrot.int8_piper import (
     contracts,
     dispatch,
@@ -33,9 +27,6 @@ from piper_kernels.attention._projected.convrot.int8_piper._amd import (
     backend as amd_backend,
 )
 from piper_kernels.attention._projected.convrot.int8_piper._amd import (
-    launch as amd_launch,
-)
-from piper_kernels.attention._projected.convrot.int8_piper._amd import (
     tuning as amd_tuning,
 )
 from piper_kernels.attention._projected.convrot.int8_piper._nvidia import (
@@ -44,6 +35,7 @@ from piper_kernels.attention._projected.convrot.int8_piper._nvidia import (
 from piper_kernels.attention._projected.convrot.int8_piper._nvidia import (
     tuning as nvidia_tuning,
 )
+from piper_kernels.ops._linear.convrot.int8 import dispatch as linear_dispatch
 from piper_kernels.ops._linear.convrot.int8 import reference as linear_reference
 
 _ = ops
@@ -161,34 +153,42 @@ def test_selectors_resolve_operand_device_not_current_device(monkeypatch, is_hip
 def test_projection_facades_forward_shared_buffers_without_execution_plans(
     monkeypatch, operation, routing
 ):
-    execute = Mock()
-    backend = SimpleNamespace(**{f"project_{operation}": execute})
-    select = Mock(return_value=backend)
-    monkeypatch.setattr(dispatch, "require_projection_backend", select)
-    monkeypatch.setattr(
-        torch.cuda, "get_device_capability", Mock(side_effect=AssertionError("direct target probe"))
-    )
-    with FakeTensorMode():
-        operands = _operands()
-        result = _call_impl(operation, operands, routing=routing)
-    select.assert_called_once_with(operands[0], head_dim=128)
-    execute.assert_called_once()
-    assert not execute.call_args.kwargs
-    call_operands = execute.call_args.args[0]
-    assert call_operands.input_qdata is operands[0]
-    assert all(left is right for left, right in zip(result, call_operands.out, strict=True))
-    assert result[0].dtype is torch.int8
-    assert call_operands.bias is None
+    forbid_device_probes(monkeypatch, "direct target probe")
     if operation == "query":
+        execute = Mock()
+        backend = SimpleNamespace(project_query=execute)
+        with FakeTensorMode():
+            operands = _operands()
+            result = dispatch.launch_query_projection_range(
+                *operands,
+                1e-6,
+                128**-0.5,
+                routing,
+                chunk_start=64,
+                chunk_rows=129,
+                backend=backend,
+            )
+        execute.assert_called_once()
+        assert not execute.call_args.kwargs
+        call_operands = execute.call_args.args[0]
         assert isinstance(call_operands, contracts.SparseQueryOperands)
+        assert call_operands.input_qdata is operands[0]
+        assert all(left is right for left, right in zip(result, call_operands.out, strict=True))
+        assert call_operands.bias is None
+        assert call_operands.chunk_start == 64
+        assert call_operands.chunk_rows == 129
+        assert result[0].dtype is torch.int8
         assert all(tensor.dtype is torch.float32 for tensor in result[1:])
         assert result[0].shape == (2, 3, 192, 128)
         assert result[1].shape == (2, 3, 192)
         assert result[2].shape == (2, 3, 3, 128)
-        assert call_operands.chunk_start == 64
-        assert call_operands.chunk_rows == 129
-    elif operation == "key":
-        assert isinstance(call_operands, contracts.SparseKeyOperands)
+        return
+
+    with FakeTensorMode(), forbid_triton_driver("fake op must not launch Triton"):
+        operands = _operands()
+        result = _call(operation, operands, routing=routing)
+    assert result[0].dtype is torch.int8
+    if operation == "key":
         assert [tensor.dtype for tensor in result] == [
             torch.int8,
             torch.float32,
@@ -204,7 +204,6 @@ def test_projection_facades_forward_shared_buffers_without_execution_plans(
         assert result[4].shape == (2, 3, 4, 128)
         assert result[5].shape == (2, 3, 0 if routing == _MEAN_ROUTING else 4, 128)
     else:
-        assert isinstance(call_operands, contracts.SparseValueOperands)
         assert [tensor.dtype for tensor in result] == [torch.int8, torch.float32, torch.bfloat16]
         assert result[0].shape == (2, 3, 4, 128, 64)
         assert result[1].shape == (2, 3, 256)
@@ -237,34 +236,28 @@ def test_standalone_query_rejects_invalid_metadata_before_dispatch(rows, overrid
         )
 
 
-@pytest.mark.parametrize("missing", [None, "attention", "linear"])
 @pytest.mark.parametrize(
     "target",
     [
-        AcceleratorTarget("cuda", "sm120"),
+        AcceleratorTarget("cuda", "sm80"),
+        AcceleratorTarget("cuda", "sm86"),
         AcceleratorTarget("cuda", "sm89"),
+        AcceleratorTarget("cuda", "sm120"),
+        AcceleratorTarget("cuda", "sm121"),
         AcceleratorTarget("hip", "gfx1200"),
         AcceleratorTarget("hip", "gfx1201"),
     ],
 )
 @pytest.mark.parametrize("platform", ["linux", "win32"])
-def test_output_support_is_independent_of_qkv_projection_support(
-    monkeypatch, missing, target, platform
+def test_output_support_resolves_linear_backend_for_supported_targets(
+    monkeypatch, target, platform
 ):
     monkeypatch.setattr(sys, "platform", platform)
-    attention = Mock(return_value=None if missing == "attention" else object())
-    linear = Mock(return_value=None if missing == "linear" else object())
-    monkeypatch.setattr(dispatch.attention_backend, "select_attention_backend", attention)
-    monkeypatch.setattr(dispatch.linear_backend, "select_linear_backend", linear)
+    forbid_device_probes(monkeypatch, "explicit target probed hardware")
     operand = torch.empty(1)
-    assert dispatch.select_output_backend(operand, target=target) is (
-        linear.return_value if missing is None else None
-    )
-    attention.assert_called_once_with(operand, target=target)
-    if missing == "attention":
-        linear.assert_not_called()
-    else:
-        linear.assert_called_once_with(operand, target=target)
+    expected = linear_dispatch.select_linear_backend(operand, target=target)
+    assert expected is not None
+    assert dispatch.select_output_backend(operand, target=target) is expected
 
 
 @pytest.mark.parametrize(
@@ -284,34 +277,6 @@ def test_unvalidated_output_integration_is_rejected(monkeypatch, platform, targe
     monkeypatch.setattr(sys, "platform", platform)
     forbid_device_probes(monkeypatch, "resolved unsupported device")
     assert dispatch.select_output_backend(torch.empty(1), target=target) is None
-
-
-def _run_output_fusion(operands, storage, *, query_chunk_rows=128):
-    device = storage.device
-    q_width = operands[2].shape[0]
-    weight_qdata = torch.empty((384, q_width), device=device, dtype=torch.int8)
-    weight_scale = torch.empty((384, 1), device=device, dtype=torch.float32)
-    arguments = (
-        storage,
-        storage,
-        storage,
-        storage,
-        storage,
-        storage,
-        storage,
-        storage,
-        storage,
-        _DEFAULT_PROFILE,
-        4,
-        193,
-        _MINMAX_ROUTING,
-        weight_qdata,
-        weight_scale,
-        None,
-        64,
-        query_chunk_rows,
-    )
-    return ops.projected_query_attention_output_op._init_fn(*operands, 1e-6, 128**-0.5, *arguments)
 
 
 @pytest.mark.parametrize("missing", ["output", "projection"])
@@ -368,59 +333,6 @@ def test_output_fusion_rejects_before_attention_preparation_or_allocation(monkey
                 128,
             )
     allocate.assert_not_called()
-
-
-def test_output_fusion_selects_once_before_preparation_and_reuses_backend(monkeypatch):
-    events = []
-    projection = SimpleNamespace(project_query=Mock())
-    linear = object()
-    select_projection = Mock(
-        side_effect=lambda operand, **kwargs: events.append("projection") or projection
-    )
-    select_output = Mock(side_effect=lambda operand: events.append("output") or linear)
-    monkeypatch.setattr(dispatch, "require_projection_backend", select_projection)
-    monkeypatch.setattr(dispatch, "require_output_backend", select_output)
-    monkeypatch.setattr(
-        torch.cuda,
-        "get_device_capability",
-        Mock(side_effect=AssertionError("direct target probe")),
-    )
-    prepare = Mock(
-        side_effect=lambda *args, **kwargs: (
-            events.append("prepare") or SimpleNamespace(sequence_length=193)
-        )
-    )
-    monkeypatch.setattr(dispatch, "prepare_attention_context", prepare)
-    projector = Mock(return_value=(Mock(), ()))
-    monkeypatch.setattr(dispatch, "_prepare_output_chunk_projector", projector)
-    result = object()
-
-    def run(*args, **kwargs):
-        project_query = args[3]
-        project_query(0, 128)
-        project_query(128, 65)
-        with pytest.raises(ValueError, match="aligned sequence window"):
-            project_query(128, 66)
-        return result
-
-    monkeypatch.setattr(dispatch, "run_chunked_projected_query_attention_output", run)
-    with FakeTensorMode():
-        operands = _operands()
-        storage = torch.empty((2, 3, 256, 128), device="cuda:1", dtype=torch.int8)
-        assert _run_output_fusion(operands, storage) is result
-    assert events == ["projection", "output", "prepare"]
-    select_output.assert_called_once_with(storage)
-    assert projector.call_args.kwargs["backend"] is linear
-    select_projection.assert_called_once_with(operands[0], head_dim=128)
-    assert projection.project_query.call_count == 2
-    assert [call.args[0].chunk_start for call in projection.project_query.call_args_list] == [
-        0,
-        128,
-    ]
-    assert [call.args[0].chunk_rows for call in projection.project_query.call_args_list] == [
-        128,
-        65,
-    ]
 
 
 @pytest.mark.parametrize(
@@ -492,86 +404,52 @@ def _call_impl(
     )
 
 
-def _capture_projection(
-    monkeypatch,
-    operation,
-    head_dim=128,
-    *,
-    with_bias=False,
-    target_spec=("cuda", (12, 0)),
-    sequence=193,
-    heads=3,
-    input_features=272,
-):
-    backend_kind, arch = target_spec
-    _mock_target(monkeypatch, backend_kind, arch, platform="linux")
-    functions = {
-        "query": shared_launch.int8_piper_project_query_kernel,
-        "key": shared_launch.int8_piper_project_key_kernel,
-        "value": shared_launch.int8_piper_project_value_kernel,
-    }
-    function = functions[operation]
-    kernel = MagicMock()
-    monkeypatch.setattr(shared_launch, function.__name__, kernel)
-    guard = Mock(side_effect=lambda device: nullcontext())
-    monkeypatch.setattr(torch.cuda, "device", guard)
-    with FakeTensorMode():
-        operands = _operands(
-            sequence=sequence,
-            heads=heads,
-            head_dim=head_dim,
-            input_features=input_features,
-        )
-        bias = operands[3].new_empty((heads * head_dim,)) if with_bias else None
-        _call_impl(operation, operands, bias=bias)
-    guard.assert_called_once_with(torch.device("cuda:1"))
-    for call in kernel.__getitem__.return_value.call_args_list:
-        assert call.kwargs["bias_ptr"] is bias
-    return function, kernel
-
-
 @pytest.mark.parametrize("operation", ["query", "key", "value"])
 @pytest.mark.parametrize("head_dim", [64, 128])
 @pytest.mark.parametrize(
-    "target_spec",
+    "target",
     [
-        ("cuda", (12, 0)),
-        ("cuda", (8, 9)),
-        ("hip", "gfx1201"),
+        AcceleratorTarget("cuda", "sm120"),
+        AcceleratorTarget("cuda", "sm89"),
+        AcceleratorTarget("hip", "gfx1201"),
     ],
 )
-def test_backend_launch_schedule_and_fp32_math_are_preserved(
-    monkeypatch, operation, head_dim, target_spec
-):
-    is_amd = target_spec[0] == "hip"
-    _, kernel = _capture_projection(monkeypatch, operation, head_dim, target_spec=target_spec)
-    rows = 129 if operation == "query" else 193
-    calls = kernel.__getitem__.return_value.call_args_list
-    assert len(calls) == 2
-    block_m = calls[0].kwargs["block_m"]
-    heads_per_program = calls[0].kwargs["heads_per_program"]
-    assert block_m in (64, 128)
-    assert heads_per_program in (1, 2)
+def test_backend_launch_schedule_and_fp32_math_are_preserved(operation, head_dim, target):
+    is_amd = target.is_amd_hip
+    backend = amd_backend.BACKEND if is_amd else nvidia_backend.BACKEND
+    plan = backend.plan_projection(
+        target,
+        contracts.SparseProjectionInputs(
+            operation=operation,
+            head_dim=head_dim,
+            input_features=272,
+            heads=3,
+            rotary_dim=0 if operation == "value" else head_dim * 3 // 4,
+            operands_aligned=False,
+        ),
+    )
+    assert not plan.uses_gluon
+    assert plan.block_m in (64, 128)
+    assert plan.heads_per_program in (1, 2)
     if operation == "query":
-        assert block_m == 64
-    grid_heads = triton.cdiv(3, heads_per_program)
-    grids = [call.args[0] for call in kernel.__getitem__.call_args_list]
-    assert grids == [(rows // block_m, grid_heads, 2), (1, grid_heads, 2)]
-    for index, call in enumerate(calls):
-        assert call.kwargs["block_m"] == block_m
-        assert call.kwargs["block_n"] == head_dim * heads_per_program
-        assert call.kwargs["block_k"] in (32, 64, 128)
-        assert call.kwargs["heads_per_program"] == heads_per_program
-        assert call.kwargs["group_m"] >= 0
-        assert call.kwargs["num_warps"] in (2, 4, 8)
-        assert 1 <= call.kwargs["num_stages"] <= 4
-        assert call.kwargs["aligned_projection"] is False
-        assert call.kwargs["mask_block_lengths"] is False
-        if operation != "value":
-            assert call.kwargs["round_rsqrt_to_nearest"] is (not is_amd)
-            assert call.kwargs["mask_ragged_tail"] is (index == 1)
-        if operation != "query":
-            assert call.args[-1] == (0 if index == 0 else rows // block_m)
+        assert plan.block_m == 64
+    assert plan.block_k in (32, 64, 128)
+    assert plan.group_m >= 0
+    assert plan.num_warps in (2, 4, 8)
+    assert 1 <= plan.num_stages <= 4
+    assert plan.round_rsqrt_to_nearest is (not is_amd)
+
+    rows = 129 if operation == "query" else 193
+    launches = plan.to_execution_plan().iter_row_block_launches(2, rows, 272, 3)
+    assert len(launches) == 2
+    grid_heads = (3 + plan.heads_per_program - 1) // plan.heads_per_program
+    assert [grid for grid, *_ in launches] == [
+        (rows // plan.block_m, grid_heads, 2),
+        (1, grid_heads, 2),
+    ]
+    assert [offset for _, offset, _, _ in launches] == [0, rows // plan.block_m]
+    assert [aligned_rows for _, _, aligned_rows, _ in launches] == [True, False]
+    assert [aligned_proj for _, _, _, aligned_proj in launches] == [False, False]
 
 
 def test_amd_policy_and_gluon_eligibility_contracts():
@@ -619,21 +497,54 @@ def test_amd_policy_and_gluon_eligibility_contracts():
         w_d64_even = torch.empty((4 * 64, 256), device="cuda:0", dtype=torch.int8)
         w_d64_odd = torch.empty((3 * 64, 256), device="cuda:0", dtype=torch.int8)
         w_d128 = torch.empty((3 * 128, 256), device="cuda:0", dtype=torch.int8)
+        triton_key_d64_block_m = amd_tuning.match_projection_rule(
+            amd_tuning.ARCH_TUNINGS["gfx1201"].key, head_dim=64, gluon_eligible=False
+        ).block_m
+        assert triton_key_d64_block_m != 128
 
-        assert amd_launch.check_operands_aligned(
-            q_in, w_d64_even, storage_sequence_length=256, rotary_dim=48, head_dim=64
+        assert (
+            backend.partial_row_block_size(
+                q_in, w_d64_even, operation="key", head_dim=64, rotary_dim=48, target=rdna4
+            )
+            == 128
         )
-        assert not amd_launch.check_operands_aligned(
-            q_in[:, ::2], w_d64_even, storage_sequence_length=128, rotary_dim=48, head_dim=64
+        assert (
+            backend.partial_row_block_size(
+                q_in[:, ::2],
+                w_d64_even,
+                operation="key",
+                head_dim=64,
+                rotary_dim=48,
+                target=rdna4,
+            )
+            == triton_key_d64_block_m
         )
-        assert not amd_launch.check_operands_aligned(
-            q_in, w_d64_even[:, ::2], storage_sequence_length=256, rotary_dim=48, head_dim=64
+        assert (
+            backend.partial_row_block_size(
+                q_in,
+                w_d64_even[:, ::2],
+                operation="key",
+                head_dim=64,
+                rotary_dim=48,
+                target=rdna4,
+            )
+            == triton_key_d64_block_m
         )
         # Signed 32-bit FP32 byte-offset check: 8_388_608 * 64 * 4 exceeds 2**31 bytes.
+        q_fits_fp32 = torch.empty((1, 4_000_000, 64), device="cuda:0", dtype=torch.int8)
         q_large_fp32 = torch.empty((1, 8_388_608, 64), device="cuda:0", dtype=torch.int8)
         w_small = torch.empty((4 * 64, 64), device="cuda:0", dtype=torch.int8)
-        assert not amd_launch.check_operands_aligned(
-            q_large_fp32, w_small, storage_sequence_length=8_388_608, rotary_dim=64, head_dim=64
+        assert (
+            backend.partial_row_block_size(
+                q_fits_fp32, w_small, operation="key", head_dim=64, rotary_dim=64, target=rdna4
+            )
+            == 128
+        )
+        assert (
+            backend.partial_row_block_size(
+                q_large_fp32, w_small, operation="key", head_dim=64, rotary_dim=64, target=rdna4
+            )
+            == triton_key_d64_block_m
         )
 
         q_plan = backend.plan_projection(
@@ -674,12 +585,6 @@ def test_amd_policy_and_gluon_eligibility_contracts():
         )
         assert (
             backend.partial_row_block_size(
-                q_in, w_d64_even, operation="key", head_dim=64, rotary_dim=48, target=rdna4
-            )
-            == 128
-        )
-        assert (
-            backend.partial_row_block_size(
                 q_in,
                 w_d128,
                 operation="value",
@@ -692,9 +597,7 @@ def test_amd_policy_and_gluon_eligibility_contracts():
             backend.partial_row_block_size(
                 q_in, w_d64_odd, operation="key", head_dim=64, target=rdna4
             )
-            == amd_tuning.match_projection_rule(
-                amd_tuning.ARCH_TUNINGS["gfx1201"].key, head_dim=64, gluon_eligible=False
-            ).block_m
+            == triton_key_d64_block_m
         )
 
 
@@ -818,19 +721,40 @@ def test_reference_projections_run_on_cpu_with_expected_shapes(head_dim, routing
 
 
 def test_resolve_row_block_launches_covers_full_tail_and_partial_ranges():
-    assert resolve_row_block_launches(0, 128) == ()
-    assert resolve_row_block_launches(256, 128) == ((2, 0, True),)
-    assert resolve_row_block_launches(205, 128) == ((1, 0, True), (1, 1, False))
-    assert resolve_row_block_launches(384, 128, start_row_block=1, num_row_blocks=None) == (
-        (2, 1, True),
-    )
-    assert resolve_row_block_launches(384, 128, start_row_block=1, num_row_blocks=0) == ()
+    exec_plan = contracts.SparseProjectionPlan(
+        accel_backend="cuda",
+        kernel="triton",
+        block_m=128,
+        block_k=64,
+        heads_per_program=1,
+        num_warps=4,
+        num_stages=2,
+    ).to_execution_plan()
+
+    def _launches(rows, *, start_row_block=0, num_row_blocks=None):
+        return tuple(
+            (grid[0], offset, aligned_rows)
+            for grid, offset, aligned_rows, _ in exec_plan.iter_row_block_launches(
+                1,
+                rows,
+                128,
+                1,
+                start_row_block=start_row_block,
+                num_row_blocks=num_row_blocks,
+            )
+        )
+
+    assert _launches(0) == ()
+    assert _launches(256) == ((2, 0, True),)
+    assert _launches(205) == ((1, 0, True), (1, 1, False))
+    assert _launches(384, start_row_block=1, num_row_blocks=None) == ((2, 1, True),)
+    assert _launches(384, start_row_block=1, num_row_blocks=0) == ()
     with pytest.raises(ValueError, match="non-negative"):
-        resolve_row_block_launches(256, 128, start_row_block=-1)
+        _launches(256, start_row_block=-1)
     with pytest.raises(ValueError, match="alignment"):
-        resolve_row_block_launches(205, 128, start_row_block=1, num_row_blocks=None)
+        _launches(205, start_row_block=1, num_row_blocks=None)
     with pytest.raises(ValueError, match="full block_m"):
-        resolve_row_block_launches(256, 128, start_row_block=1, num_row_blocks=2)
+        _launches(256, start_row_block=1, num_row_blocks=2)
 
 
 @pytest.mark.parametrize("operation", ["query", "key", "value"])

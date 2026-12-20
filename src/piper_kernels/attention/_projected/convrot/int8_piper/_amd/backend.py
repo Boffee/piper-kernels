@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Literal
 
+from piper_kernels._triton.amd_compiler_workarounds import LDS_ONLY_FENCE_ATTRS
 from piper_kernels._triton.targets import AcceleratorTarget
 
 from ..._amd import _isa as amd_isa
 from .._launch import launch_triton_key, launch_triton_query, launch_triton_value
 from ..contracts import (
+    MEAN_ROUTING,
     ProjectionOperation,
     SparseKeyOperands,
     SparseProjectionInputs,
@@ -28,6 +30,7 @@ from .tuning import (
     AmdProjectionTuning,
     match_projection_rule,
     resolve_arch_tuning,
+    resolve_gluon_compile_options,
 )
 
 if TYPE_CHECKING:
@@ -43,6 +46,53 @@ def _stage_tuning(
     if operation == "key":
         return arch.key
     return arch.value
+
+
+def _build_gluon_launch(
+    plan: SparseProjectionPlan,
+    operation: ProjectionOperation,
+    *,
+    head_dim: int = 128,
+    rotary_dim: int = 0,
+    mask_block_lengths: bool = False,
+    mean_pool_summary: bool = False,
+    emit_summaries: bool = True,
+) -> AmdProjectionLaunch:
+    if plan.kernel != "gluon":
+        raise ValueError(f"Unsupported AMD Gluon projection kernel: {plan.kernel!r}")
+    fence_attrs = LDS_ONLY_FENCE_ATTRS if plan.lds_only_fences else ()
+    options = resolve_gluon_compile_options(
+        operation,
+        head_dim=head_dim,
+        rotary_dim=rotary_dim,
+        mask_rows=False,
+        mask_block_lengths=mask_block_lengths,
+        mean_pool_summary=mean_pool_summary,
+        emit_summaries=emit_summaries,
+        waves_per_eu=plan.waves_per_eu,
+        lds_only_fence_attrs=fence_attrs,
+    )
+    tail_options = (
+        resolve_gluon_compile_options(
+            "key",
+            head_dim=head_dim,
+            rotary_dim=rotary_dim,
+            mask_rows=True,
+            mask_block_lengths=mask_block_lengths,
+            mean_pool_summary=mean_pool_summary,
+            emit_summaries=emit_summaries,
+            waves_per_eu=plan.waves_per_eu,
+            lds_only_fence_attrs=fence_attrs,
+        )
+        if operation == "key"
+        else None
+    )
+    return AmdProjectionLaunch(
+        num_warps=plan.num_warps,
+        group_m=plan.group_m,
+        options=options,
+        tail_options=tail_options,
+    )
 
 
 class AmdSparseProjectionBackend:
@@ -193,7 +243,7 @@ class AmdSparseProjectionBackend:
             else plan
         )
         if resolved.uses_gluon:
-            launch_query(operands, AmdProjectionLaunch.from_plan(resolved))
+            launch_query(operands, _build_gluon_launch(resolved, "query"))
             return
         launch_triton_query(operands, resolved)
 
@@ -220,7 +270,18 @@ class AmdSparseProjectionBackend:
             else plan
         )
         if resolved.uses_gluon:
-            launch_key(operands, AmdProjectionLaunch.from_plan(resolved))
+            launch_key(
+                operands,
+                _build_gluon_launch(
+                    resolved,
+                    "key",
+                    head_dim=key.shape[3],
+                    rotary_dim=operands.cos.shape[1],
+                    mask_block_lengths=operands.block_lengths is not None,
+                    mean_pool_summary=operands.routing_mode == MEAN_ROUTING,
+                    emit_summaries=operands.emit_summaries,
+                ),
+            )
             return
         launch_triton_key(operands, resolved)
 
@@ -246,7 +307,7 @@ class AmdSparseProjectionBackend:
             else plan
         )
         if resolved.uses_gluon:
-            launch_value(operands, AmdProjectionLaunch.from_plan(resolved))
+            launch_value(operands, _build_gluon_launch(resolved, "value"))
             return
         launch_triton_value(operands, resolved)
 

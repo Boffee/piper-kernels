@@ -5,9 +5,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 
-from piper_kernels._triton.amd_compiler_workarounds import LDS_ONLY_FENCE_ATTRS
 from piper_kernels._triton.runtime import device_context
 from piper_kernels.attention._piper.contracts import MEAN_ROUTING as _MEAN_ROUTING
 from piper_kernels.attention._piper.contracts import TILE_ROWS
@@ -15,7 +15,6 @@ from piper_kernels.attention._piper.contracts import TILE_ROWS
 from ..._amd import _gluon_host as gluon_host
 from ..contracts import (
     SparseKeyOperands,
-    SparseProjectionPlan,
     SparseQueryOperands,
     SparseValueOperands,
 )
@@ -32,57 +31,8 @@ class AmdProjectionLaunch:
 
     num_warps: int
     group_m: int
-    lds_only_fences: bool = True
-    waves_per_eu: str | None = None
-
-    @classmethod
-    def from_plan(cls, plan: SparseProjectionPlan) -> AmdProjectionLaunch:
-        """Build an RDNA4 Gluon launch spec from a planned ``SparseProjectionPlan``."""
-        if plan.kernel != "gluon":
-            raise ValueError(f"Unsupported AMD Gluon projection kernel: {plan.kernel!r}")
-        return cls(
-            num_warps=plan.num_warps,
-            group_m=plan.group_m,
-            lds_only_fences=plan.lds_only_fences,
-            waves_per_eu=plan.waves_per_eu,
-        )
-
-
-def build_kernel_options(
-    *,
-    waves_per_eu: str | None = None,
-    lds_only_fences: bool = True,
-) -> dict[str, object]:
-    """Build RDNA4 LLVM function attributes for LDS-only fences and optional occupancy hints."""
-    attrs: tuple[tuple[str, str], ...] = LDS_ONLY_FENCE_ATTRS if lds_only_fences else ()
-    if waves_per_eu is not None:
-        attrs = (("amdgpu-waves-per-eu", waves_per_eu), *attrs)
-    return {"llvm_fn_attrs": attrs} if attrs else {}
-
-
-def build_key_kernel_options(
-    head_dim: int,
-    rotary_dim: int,
-    *,
-    mask_rows: bool,
-    mask_block_lengths: bool,
-    mean_pool_summary: bool,
-    emit_summaries: bool = True,
-    waves_per_eu: str | None = "6,8",
-    lds_only_fences: bool = True,
-) -> dict[str, object]:
-    """Apply ``waves_per_eu`` on D64 and D128 R<=96 fast paths; relax ragged minmax tails/R128."""
-    use_occupancy_hint = head_dim == 64 or (
-        rotary_dim < 128
-        and (not mask_rows or mask_block_lengths or mean_pool_summary or not emit_summaries)
-    )
-    return {
-        **build_kernel_options(
-            waves_per_eu=waves_per_eu if use_occupancy_hint else None,
-            lds_only_fences=lds_only_fences,
-        ),
-        "enable_fp_fusion": False,
-    }
+    options: Mapping[str, object]
+    tail_options: Mapping[str, object] | None = None
 
 
 check_operands_aligned = gluon_host.operands_aligned
@@ -98,10 +48,6 @@ def launch_query(
     if batch == 0 or operands.chunk_rows == 0:
         return
     mask_block_lengths = operands.block_lengths is not None
-    options = build_kernel_options(
-        waves_per_eu=launch.waves_per_eu,
-        lds_only_fences=launch.lds_only_fences,
-    )
 
     with device_context(operands.input_qdata.device):
         for grid_x, row_blocks, row_block_offset, mask_rows in gluon_host.iter_row_block_launches(
@@ -138,7 +84,7 @@ def launch_query(
                 group_m=launch.group_m,
                 emit_summaries=operands.emit_summaries,
                 num_warps=launch.num_warps,
-                **options,
+                **launch.options,
             )
 
 
@@ -155,6 +101,7 @@ def launch_key(
     mask_block_lengths = operands.block_lengths is not None
     rotary_dim = operands.cos.shape[1]
     mean_pool_summary = operands.routing_mode == _MEAN_ROUTING
+    tail_options = launch.options if launch.tail_options is None else launch.tail_options
 
     with device_context(operands.input_qdata.device):
         for grid_x, row_blocks, row_block_offset, mask_rows in gluon_host.iter_row_block_launches(
@@ -165,16 +112,7 @@ def launch_key(
             start_row_block=operands.start_row_block,
             num_row_blocks=operands.num_row_blocks,
         ):
-            options = build_key_kernel_options(
-                head_dim,
-                rotary_dim,
-                mask_rows=mask_rows,
-                mask_block_lengths=mask_block_lengths,
-                mean_pool_summary=mean_pool_summary,
-                emit_summaries=operands.emit_summaries,
-                waves_per_eu=launch.waves_per_eu,
-                lds_only_fences=launch.lds_only_fences,
-            )
+            options = tail_options if mask_rows else launch.options
             int8_piper_project_key_amd_kernel[(grid_x, batch)](
                 operands.input_qdata,
                 operands.input_scale,
@@ -221,10 +159,6 @@ def launch_value(
     if batch == 0 or sequence_length == 0:
         return
     mask_block_lengths = operands.block_lengths is not None
-    options = build_kernel_options(
-        waves_per_eu=launch.waves_per_eu,
-        lds_only_fences=launch.lds_only_fences,
-    )
 
     with device_context(operands.input_qdata.device):
         for grid_x, row_blocks, row_block_offset, mask_rows in gluon_host.iter_row_block_launches(
@@ -256,14 +190,12 @@ def launch_value(
                 mask_rows=mask_rows,
                 group_m=launch.group_m,
                 num_warps=launch.num_warps,
-                **options,
+                **launch.options,
             )
 
 
 __all__ = [
     "AmdProjectionLaunch",
-    "build_kernel_options",
-    "build_key_kernel_options",
     "check_operands_aligned",
     "launch_key",
     "launch_query",

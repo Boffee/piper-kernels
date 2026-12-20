@@ -1,12 +1,16 @@
 """NVIDIA projects D128 heads with Gluon kernels and other shapes with the Triton launchers."""
 
-from contextlib import nullcontext
-from unittest.mock import MagicMock, Mock
+from unittest.mock import Mock
 
 import pytest
 import torch
-from _accelerators import exact_sm120_available, mock_cuda_target, sm8x_available
-from _triton_inspection import capture_triton_launches
+from _accelerators import (
+    exact_sm120_available,
+    forbid_triton_driver,
+    mock_cuda_target,
+    sm8x_available,
+)
+from _triton_inspection import capture_triton_launch_metadata, capture_triton_launches
 from torch._subclasses.fake_tensor import FakeTensorMode
 
 from piper_kernels._triton._nvidia import tma as gluon_tma
@@ -20,9 +24,6 @@ from piper_kernels.attention._projected.convrot.int8_piper._nvidia import (
     backend as nv_backend,
 )
 from piper_kernels.attention._projected.convrot.int8_piper._nvidia import (
-    launch as nv_launch,
-)
-from piper_kernels.attention._projected.convrot.int8_piper._nvidia import (
     tuning as nv_tuning,
 )
 from piper_kernels.attention._projected.convrot.int8_piper.reference import (
@@ -31,7 +32,6 @@ from piper_kernels.attention._projected.convrot.int8_piper.reference import (
 
 _ = ops
 
-_SM120_TARGET = AcceleratorTarget("cuda", "sm120")
 _MEAN_ROUTING = 1
 _MINMAX_ROUTING = 0
 _CUDA_ARCHS = [(8, 0), (8, 6), (8, 9), (12, 0)]
@@ -145,7 +145,11 @@ def _default_plan(
             input_features=input_qdata.shape[2],
             heads=weight_qdata.shape[0] // head_dim,
             rotary_dim=rotary_dim,
-            operands_aligned=nv_launch.check_operands_aligned(input_qdata, weight_qdata),
+            operands_aligned=(
+                gluon_tma.async_copy_operands_aligned(input_qdata, weight_qdata)
+                and input_qdata.is_contiguous()
+                and weight_qdata.is_contiguous()
+            ),
         ),
     )
 
@@ -330,35 +334,20 @@ def test_public_sparse_ops_dispatch_gluon_and_tail_launches_on_hardware(
 
 
 @pytest.mark.parametrize("operation", ["query", "key", "value"])
-def test_sm120_tma_launches_use_descriptors_and_skip_empty_batches(monkeypatch, operation):
-    function = getattr(nv_launch, f"int8_piper_project_{operation}_nvidia_kernel")
-    kernel = MagicMock()
-    monkeypatch.setattr(nv_launch, function.__name__, kernel)
-    monkeypatch.setattr(torch.cuda, "device", lambda _device=None: nullcontext())
-    descriptors = [object(), object()]
-    descriptor_builder = Mock(side_effect=descriptors)
-    monkeypatch.setattr(gluon_tma, "build_matrix_descriptor", descriptor_builder)
+def test_sm120_tma_skips_empty_batches_without_device_or_driver_access(monkeypatch, operation):
+    guard = Mock(side_effect=AssertionError("entered device context for empty batch"))
+    monkeypatch.setattr(torch.cuda, "device", guard)
     tma_plan = _gluon_plan("gluon_tma")
-    with FakeTensorMode():
-        operands = _operands("cuda:1", batch=1, sequence=128)
-        out = _outputs(operation, "cuda:1", storage=128, batch=1)
-        _launch(nv_backend.BACKEND, operation, operands, out, window=(0, 128), plan=tma_plan)
-    assert descriptor_builder.call_count == 2
-    kernel.__getitem__.return_value.assert_called_once()
-    call = kernel.__getitem__.return_value.call_args
-    assert call.args[0] is descriptors[0]
-    assert call.args[2] is descriptors[1]
-
-    descriptor_builder.reset_mock()
-    kernel.reset_mock()
-    with FakeTensorMode():
+    with (
+        FakeTensorMode(),
+        forbid_triton_driver("accessed Triton driver for empty batch"),
+    ):
         empty_operands = _operands("cuda:1", batch=0, sequence=128)
         empty_out = _outputs(operation, "cuda:1", storage=128, batch=0)
         _launch(
             nv_backend.BACKEND, operation, empty_operands, empty_out, window=(0, 128), plan=tma_plan
         )
-    descriptor_builder.assert_not_called()
-    kernel.__getitem__.assert_not_called()
+    guard.assert_not_called()
 
 
 def _assert_matches(actual, expected, operation):
@@ -496,6 +485,10 @@ def test_execution_plan_checks_both_operand_pointer_alignments(
             head_dim=128,
             rotary_dim=96,
         )
+        if capability == (8, 9):
+            assert nv_backend.BACKEND.partial_row_block_size(
+                operands[0], operands[2], operation="key", head_dim=128, rotary_dim=96
+            ) == (128 if offset % 16 == 0 else 64)
     gluon_kernel = "gluon_tma" if capability == (12, 0) else "gluon_async_copy"
     assert plan.kernel == (gluon_kernel if offset % 16 == 0 else "triton")
 
@@ -516,6 +509,13 @@ def test_execution_plan_requires_contiguous_operands(monkeypatch, capability, op
             head_dim=128,
             rotary_dim=96,
         )
+        if capability == (8, 9):
+            assert (
+                nv_backend.BACKEND.partial_row_block_size(
+                    operands[0], operands[2], operation="key", head_dim=128, rotary_dim=96
+                )
+                == 64
+            )
     assert plan.kernel == "triton"
 
 
@@ -616,23 +616,33 @@ def test_sm120_tma_projections_match_async_copy(operation, input_features, mean_
     window = (64, 129)
     storage = _padded_sequence_length(window[1] if operation == "query" else sequence)
     plan = _gluon_plan("gluon_tma")
+    kernel_name = f"int8_piper_project_{operation}_nvidia_kernel"
     outputs = []
+    launched_by_plan = []
     for execution_plan in (plan, _gluon_plan("gluon_async_copy")):
         out = _outputs(
             operation, "cuda", storage=storage, batch=batch, heads=heads, mean_routing=mean_routing
         )
-        _launch(
-            nv_backend.BACKEND,
-            operation,
-            operands,
-            out,
-            block_lengths=lengths,
-            bias=bias,
-            window=window,
-            routing_mode=_MEAN_ROUTING if mean_routing else _MINMAX_ROUTING,
-            plan=execution_plan,
+        with capture_triton_launch_metadata() as records:
+            _launch(
+                nv_backend.BACKEND,
+                operation,
+                operands,
+                out,
+                block_lengths=lengths,
+                bias=bias,
+                window=window,
+                routing_mode=_MEAN_ROUTING if mean_routing else _MINMAX_ROUTING,
+                plan=execution_plan,
+            )
+            torch.cuda.synchronize()
+        launched_by_plan.append(
+            {info["function"] for info in records if info.get("name") == kernel_name}
         )
         outputs.append(out)
+    assert launched_by_plan[0]
+    assert launched_by_plan[1]
+    assert launched_by_plan[0].isdisjoint(launched_by_plan[1])
     for actual, expected in zip(*outputs, strict=True):
         assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
 

@@ -7,14 +7,13 @@ from dataclasses import FrozenInstanceError
 import pytest
 import torch
 from _accelerators import convrot_int8_w8a8_available
-from _oracles import rotate_groups
+from _oracles import dynamic_quantize_rows, rotate_groups
 from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
 
 from piper_kernels.ops import Activation, ffn, linear_projections, moe_ffn, prepare_input
 from piper_kernels.ops._linear.convrot.int8 import reference as int8_ref
 from piper_kernels.ops._linear.convrot.int8.reference import linear
 from piper_kernels.weights import ConvRotInt8Tensor
-from piper_kernels.weights._convrot._quantization import dynamic_quantize_rows
 
 
 @pytest.mark.parametrize(
@@ -37,6 +36,22 @@ def test_int8_normalization_avoids_bfloat16_double_rounding(device) -> None:
     expected = torch.tensor([[85, 127]], dtype=torch.int8, device=device)
     actual, scale = dynamic_quantize_rows(values)
     assert torch.equal(actual, expected)
+
+    # Rotate into a 16-element BF16 row whose H16 rotation is bit-exact so
+    # production reference.prepare_input and ConvRotInt8Tensor.from_hp hit the
+    # exact same rounding boundary.
+    rotated_row = torch.zeros((1, 16), dtype=torch.bfloat16, device=device)
+    rotated_row[0, :2] = values[0]
+    raw_row = rotate_groups(rotated_row, 16)
+    expected_row = torch.zeros((1, 16), dtype=torch.int8, device=device)
+    expected_row[0, :2] = expected[0]
+    prep_q, prep_scale = int8_ref.prepare_input(raw_row, 16)
+    assert torch.equal(prep_q, expected_row)
+    torch.testing.assert_close(prep_scale, scale.squeeze(-1))
+    weight = ConvRotInt8Tensor.from_hp(raw_row, group_size=16)
+    assert torch.equal(weight.qdata, expected_row)
+    torch.testing.assert_close(weight.scale, scale)
+
     if device == "cuda":
         from piper_kernels.weights._convrot.int8 import (  # noqa: PLC0415
             dispatch as int8_weight_dispatch,
@@ -364,17 +379,20 @@ def test_public_linear_rejects_wrong_raw_width(activation: torch.Tensor) -> None
 
 
 def test_dynamic_quantize_rows_handles_underflowing_float16_scale() -> None:
-    value = torch.zeros(2, 16, dtype=torch.float16)
-    value[0, 0] = 1e-6
+    rotated = torch.zeros(2, 16, dtype=torch.float16)
+    rotated[0, 0] = 1e-6
+    raw = rotate_groups(rotated, 16)
 
-    qdata, scale = dynamic_quantize_rows(value)
+    qdata, scale = int8_ref.prepare_input(raw, 16)
+    weight = ConvRotInt8Tensor.from_hp(raw, group_size=16)
 
-    assert qdata[0, 0] == 127
-    assert torch.count_nonzero(qdata[0, 1:]) == 0
-    assert torch.count_nonzero(qdata[1]) == 0
-    assert scale[0, 0] > 0
-    assert scale[0, 0].to(torch.float16) == 0
-    assert scale[1, 0] == pytest.approx(1e-30)
+    for actual_q, actual_scale in ((qdata, scale), (weight.qdata, weight.scale.squeeze(-1))):
+        assert actual_q[0, 0] == 127
+        assert torch.count_nonzero(actual_q[0, 1:]) == 0
+        assert torch.count_nonzero(actual_q[1]) == 0
+        assert actual_scale[0] > 0
+        assert actual_scale[0].to(torch.float16) == 0
+        assert actual_scale[1] == pytest.approx(1e-30)
 
 
 def test_parameterized_swiglu_reference_semantics_and_validation() -> None:

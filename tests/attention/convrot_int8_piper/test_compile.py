@@ -18,7 +18,10 @@ from triton.compiler import ASTSource
 from triton.experimental.gluon import language as gl
 from triton.experimental.gluon._runtime import GluonASTSource
 
-from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
+from piper_kernels._triton.amd_compiler_workarounds import (
+    LDS_ONLY_FENCE_ATTRS,
+    lds_only_fence_options,
+)
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention._projected.convrot.int8_piper import contracts, kernels
 from piper_kernels.attention._projected.convrot.int8_piper._amd import (
@@ -26,9 +29,6 @@ from piper_kernels.attention._projected.convrot.int8_piper._amd import (
 )
 from piper_kernels.attention._projected.convrot.int8_piper._amd import (
     kernels as amd_kernels,
-)
-from piper_kernels.attention._projected.convrot.int8_piper._amd import (
-    launch as amd_launch,
 )
 from piper_kernels.attention._projected.convrot.int8_piper._amd import (
     tuning as amd_tuning,
@@ -290,7 +290,7 @@ def test_amd_aligned_value_projection_compiles_without_vgpr_spills(head_dim):
 
 def _compile_amd_gluon_kernel(  # noqa: PLR0913
     architecture: str,
-    operation: str,
+    operation: contracts.ProjectionOperation,
     *,
     head_dim: int,
     rotary_dim: int,
@@ -334,22 +334,16 @@ def _compile_amd_gluon_kernel(  # noqa: PLR0913
             attributes[(index,)] = [["tt.divisibility", 16]]
         else:
             signature[name] = "i32"
-    extra = (
-        amd_launch.build_key_kernel_options(
-            head_dim,
-            rotary_dim,
-            mask_rows=mask_rows,
-            mask_block_lengths=mask_block_lengths,
-            mean_pool_summary=mean_pool_summary,
-            emit_summaries=emit_summaries,
-            waves_per_eu=gluon_cfg.waves_per_eu,
-            lds_only_fences=gluon_cfg.lds_only_fences,
-        )
-        if operation == "key"
-        else amd_launch.build_kernel_options(
-            waves_per_eu=gluon_cfg.waves_per_eu,
-            lds_only_fences=gluon_cfg.lds_only_fences,
-        )
+    extra = amd_tuning.resolve_gluon_compile_options(
+        operation,
+        head_dim=head_dim,
+        rotary_dim=rotary_dim,
+        mask_rows=mask_rows,
+        mask_block_lengths=mask_block_lengths,
+        mean_pool_summary=mean_pool_summary,
+        emit_summaries=emit_summaries,
+        waves_per_eu=gluon_cfg.waves_per_eu,
+        lds_only_fence_attrs=LDS_ONLY_FENCE_ATTRS if gluon_cfg.lds_only_fences else (),
     )
     compiled = triton.compile(
         GluonASTSource(function, signature, constexprs=constants, attrs=attributes),
