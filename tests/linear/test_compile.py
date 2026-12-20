@@ -369,3 +369,95 @@ def test_can_fuse_grouped_in_row_sub_group_size_contracts() -> None:
         (32, 128, 0),
     ):
         assert not int8_dispatch.can_fuse_grouped_in_row(g, h, gs), (g, h, gs)
+
+
+@pytest.mark.parametrize(
+    ("has_rms_norm", "has_static_scale"),
+    [
+        pytest.param(False, True, id="no-norm-static-1pass"),
+        pytest.param(False, False, id="no-norm-dyn-2pass"),
+        pytest.param(True, True, id="norm-static-2pass"),
+    ],
+)
+@pytest.mark.parametrize(
+    "target",
+    [
+        *[pytest.param(cuda_target(arch), id=f"cuda-{arch}") for arch in (80, 120)],
+        pytest.param(hip_target(), id="hip-gfx1201", marks=REQUIRES_LINUX_HIP),
+    ],
+)
+def test_two_pass_residual_streaming_and_inter_pass_barrier(
+    target: GPUTarget,
+    has_rms_norm: bool,
+    has_static_scale: bool,
+) -> None:
+    """Wide residual prep streams in 1 pass without reductions and barriers Pass 1->2 otherwise."""
+    int8_kernels = _load_int8_kernels()
+    sig = {
+        "x_ptr": "*bf16",
+        "res_ptr": "*bf16",
+        "w_ptr": "*bf16",
+        "gate_ptr": "*bf16",
+        "norm_out_ptr": "*bf16" if has_rms_norm else "*i8",
+        "q_ptr": "*i8",
+        "scale_ptr": "*fp32",
+        "static_scale_ptr": "*fp32",
+        "rows": "i32",
+        "row_width": "i32",
+        "num_groups": "i32",
+        "group_dim": "i32",
+        "sx_row": "i32",
+        "sr_row": "i32",
+        "sw_group": "i32",
+        "sw": "i32",
+        "sg_row": "i32",
+        "sn_row": "i32",
+        "eps": "fp32",
+        "weight_offset": "fp32",
+        "in_w_ptr": "*bf16",
+        "in_sw": "i32",
+        "in_eps": "fp32",
+        "in_weight_offset": "fp32",
+    }
+    constexprs: dict[str, object] = {
+        "group_size": 256,
+        "has_residual": True,
+        "has_rms_norm": has_rms_norm,
+        "has_norm_weight": has_rms_norm,
+        "is_grouped_weight": False,
+        "grouped_in_row": False,
+        "has_norm_weight_offset": has_rms_norm,
+        "has_norm_gate": False,
+        "gate_is_sigmoid": False,
+        "norm_before_gate": True,
+        "has_norm_out": has_rms_norm,
+        "has_static_scale": has_static_scale,
+        "single_pass": False,
+        "block_g": 1,
+        "block_k": 2048,
+        "accelerator_backend": target.backend,
+        "reciprocal_scale": target.backend == "hip",
+        "all_row_contiguous": False,
+        "gate_broadcast_width": 1,
+        "use_warp32": True,
+        "pdl_launch_dependents": False,
+        "has_input_norm": False,
+        "has_input_norm_weight": False,
+    }
+    source = ASTSource(
+        int8_kernels.convrot_int8_rms_norm_rotate_quantize_rows_kernel,
+        sig,
+        constexprs=constexprs,
+        attrs={(i,): [["tt.divisibility", 16]] for i in (*range(8), 20)},
+    )
+    compiled = compile_and_assert_zero_spills(source, target, {"num_warps": 8})
+    needs_two_passes = has_rms_norm or not has_static_scale
+    assert compiled.asm["ttgir"].count("scf.for ") == (2 if needs_two_passes else 1)
+    if needs_two_passes:
+        if target.backend == "hip":
+            amdgcn = compiled.asm["amdgcn"]
+            assert "s_wait_storecnt" in amdgcn
+            assert "s_barrier_wait" in amdgcn
+            assert "global_inv" in amdgcn
+        else:
+            assert "bar.sync" in compiled.asm["ptx"]

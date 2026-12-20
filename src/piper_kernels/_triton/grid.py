@@ -5,7 +5,6 @@ from __future__ import annotations
 import torch
 
 from ._amd.grid import rdna4_wave32_grid_x
-from .amd_compiler_workarounds import lds_only_fence_options
 from .targets import AcceleratorTarget
 
 _WARP32_GROUP_SIZES = (16, 64, 256)
@@ -70,19 +69,13 @@ def warp32_launch_config(
     group_size: int,
     *,
     default_num_warps: int,
-) -> tuple[bool, int, int | torch.SymInt, dict[str, object]]:
-    """Resolve ``(use_warp32, num_warps, grid_x, compiler_options)`` for 1-CTA/row launches."""
+) -> tuple[bool, int, int | torch.SymInt]:
+    """Resolve ``(use_warp32, num_warps, grid_x)`` for 1-CTA/row warp32 launches."""
     if not supports_warp32_rotation(target, block_size, group_size):
-        return False, default_num_warps, rows, {}
+        return False, default_num_warps, rows
     num_warps = warp32_num_warps(block_size)
-    if target.is_amd_hip:
-        return (
-            True,
-            num_warps,
-            rdna4_wave32_grid_x(rows, num_warps),
-            lds_only_fence_options(True),
-        )
-    return True, num_warps, rows, {}
+    grid_x = rdna4_wave32_grid_x(rows, num_warps) if target.is_amd_hip else rows
+    return True, num_warps, grid_x
 
 
 def can_fuse_all_reduce_rows(

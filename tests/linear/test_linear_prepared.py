@@ -2427,10 +2427,11 @@ def test_prepare_input_norm_out_strided_compile_matches_eager(hidden_dim: int) -
             xi = torch.randn((rows, hidden_dim + 1), dtype=torch.bfloat16, device=device)[
                 :, :hidden_dim
             ]
-            ri_c = torch.randn((rows, hidden_dim + 1), dtype=torch.bfloat16, device=device)[
-                :, :hidden_dim
-            ]
-            ri_e = ri_c.clone()
+            ri_base = torch.randn((rows, hidden_dim + 1), dtype=torch.bfloat16, device=device)
+            ri_c = ri_base.clone()[:, :hidden_dim]
+            ri_e = ri_base.clone()[:, :hidden_dim]
+            ri_ref = ri_base[:, :hidden_dim].clone()
+            no_ref = rms_norm_reference(xi, nw, eps=1e-5, weight_offset=1.0, residual=ri_ref)
             no_c = torch.empty((rows, hidden_dim + 1), dtype=torch.bfloat16, device=device)[
                 :, :hidden_dim
             ]
@@ -2446,10 +2447,128 @@ def test_prepare_input_norm_out_strided_compile_matches_eager(hidden_dim: int) -
                 norm_out=no_e,
             )
             assert pe.scale is not None
+            assert torch.equal(ri_e, ri_ref)
             assert torch.equal(ri_c, ri_e)
+            torch.testing.assert_close(no_e, no_ref, atol=2e-2, rtol=2e-2)
             assert torch.equal(no_c, no_e)
             assert torch.equal(qc, pe.data)
             assert torch.equal(sc, pe.scale)
+    assert counter.frame_count == 1
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA/ROCm GPU")
+@pytest.mark.parametrize(
+    ("has_rms_norm", "has_static_scale", "has_input_norm"),
+    [
+        pytest.param(True, False, False, id="norm-dyn"),
+        pytest.param(True, True, False, id="norm-static"),
+        pytest.param(False, False, False, id="no-norm-dyn"),
+        pytest.param(False, True, False, id="no-norm-static"),
+        pytest.param(True, False, True, id="sandwich-dyn"),
+        pytest.param(False, True, True, id="sandwich-no-norm-static"),
+    ],
+)
+def test_prepare_input_two_pass_strided_residual_matches_contiguous(
+    has_rms_norm: bool,
+    has_static_scale: bool,
+    has_input_norm: bool,
+) -> None:
+    """Two-pass strided residual updates stay coherent across Pass 1 and Pass 2 in eager/compile."""
+    device = torch.device("cuda", 0)
+    hidden_dim = 10240
+    seed = 313 + int(has_rms_norm) * 10 + int(has_static_scale) * 3 + int(has_input_norm)
+    torch.manual_seed(seed)
+    nw = torch.randn((hidden_dim,), dtype=torch.bfloat16, device=device) if has_rms_norm else None
+    in_nw = (
+        torch.randn((hidden_dim,), dtype=torch.bfloat16, device=device) if has_input_norm else None
+    )
+    w_hp = torch.randn((64, hidden_dim), dtype=torch.bfloat16, device=device)
+    act_scale = torch.tensor(0.05, dtype=torch.float32, device=device) if has_static_scale else None
+    w_int8 = ConvRotInt8Tensor.from_hp(w_hp, group_size=256, act_per_tensor_scale=act_scale)
+    norm_cfg = Norm.rms(nw, eps=1e-5, weight_offset=1.0) if has_rms_norm else None
+    in_norm_cfg = Norm.rms(in_nw, eps=1e-5) if has_input_norm else None
+
+    torch.compiler.reset()
+    counter = CompileCounterWithBackend("inductor")
+
+    def _compiled_fn(
+        inp: torch.Tensor, res: torch.Tensor, n_out: torch.Tensor | None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        p = prepare_input(
+            inp,
+            w_int8,
+            residual=res,
+            input_norm=in_norm_cfg,
+            norm=norm_cfg,
+            norm_out=n_out,
+        )
+        assert p.scale is not None
+        return p.data, p.scale
+
+    compiled = torch.compile(_compiled_fn, backend=counter, fullgraph=True, dynamic=True)
+    with torch.inference_mode():
+        for rows in (2, 5):
+            xi = torch.randn((rows, hidden_dim + 1), dtype=torch.bfloat16, device=device)[
+                :, :hidden_dim
+            ]
+            ri_base = torch.randn((rows, hidden_dim + 1), dtype=torch.bfloat16, device=device)
+            ri_contig = ri_base[:, :hidden_dim].contiguous().clone()
+            no_contig = (
+                torch.empty((rows, hidden_dim), dtype=torch.bfloat16, device=device)
+                if has_rms_norm
+                else None
+            )
+            p_contig = prepare_input(
+                xi.contiguous(),
+                w_int8,
+                residual=ri_contig,
+                input_norm=in_norm_cfg,
+                norm=norm_cfg,
+                norm_out=no_contig,
+            )
+            assert p_contig.scale is not None
+
+            ri_e = ri_base.clone()[:, :hidden_dim]
+            no_e = (
+                torch.empty((rows, hidden_dim + 1), dtype=torch.bfloat16, device=device)[
+                    :, :hidden_dim
+                ]
+                if has_rms_norm
+                else None
+            )
+            p_e = prepare_input(
+                xi,
+                w_int8,
+                residual=ri_e,
+                input_norm=in_norm_cfg,
+                norm=norm_cfg,
+                norm_out=no_e,
+            )
+            assert p_e.scale is not None
+
+            ri_c = ri_base.clone()[:, :hidden_dim]
+            no_c = (
+                torch.empty((rows, hidden_dim + 1), dtype=torch.bfloat16, device=device)[
+                    :, :hidden_dim
+                ]
+                if has_rms_norm
+                else None
+            )
+            q_c, s_c = compiled(xi, ri_c, no_c)
+
+            assert torch.equal(ri_e, ri_contig)
+            assert torch.equal(ri_c, ri_contig)
+            if has_rms_norm:
+                assert no_contig is not None
+                assert no_e is not None
+                assert no_c is not None
+                assert torch.equal(no_e, no_contig)
+                assert torch.equal(no_c, no_contig)
+            assert torch.equal(p_e.data, p_contig.data)
+            assert torch.equal(p_e.scale, p_contig.scale)
+            assert torch.equal(q_c, p_contig.data)
+            assert torch.equal(s_c, p_contig.scale)
     assert counter.frame_count == 1
 
 

@@ -646,7 +646,7 @@ def _launch_int8_tc(  # noqa: PLR0913
     hip_opts = lds_only_fence_options(plan.lds_only_fences)
 
     block_h_prep = max(256, triton.next_power_of_2(hidden_dim))
-    use_warp32, prep_warps, prep_grid_x, prep_opts = warp32_launch_config(
+    use_warp32, prep_warps, prep_grid_x = warp32_launch_config(
         target,
         total_rows * num_streams,
         block_h_prep,
@@ -706,7 +706,7 @@ def _launch_int8_tc(  # noqa: PLR0913
             use_warp32=use_warp32,
             use_pdl=plan.use_pdl,
             num_warps=prep_warps,
-            **{**hip_opts, **prep_opts},
+            **hip_opts,
             **pdl_opts,
         )
         hc_down_int8_tc_kernel[

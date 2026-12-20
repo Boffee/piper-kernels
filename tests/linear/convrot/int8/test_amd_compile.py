@@ -18,6 +18,7 @@ from _compile_resources import (
 from triton.compiler import ASTSource
 
 from piper_kernels._triton import amd_compiler_workarounds
+from piper_kernels._triton.grid import warp32_launch_config
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.ops._linear import _splitk
 from piper_kernels.ops._linear.convrot.int8 import _compile, kernels
@@ -1119,7 +1120,31 @@ _AMD_WAVE32_FUSED_NORM_CASES = (
             "single_pass": False,
         },
     ),
+    (
+        1,
+        2048,
+        256,
+        "*bf16",
+        {
+            "has_residual": False,
+            "has_rms_norm": True,
+            "has_norm_weight": True,
+            "single_pass": False,
+        },
+    ),
 )
+
+
+def _wave32_fused_norm_case_id(arch: str, case: tuple[object, ...]) -> str:
+    flags = case[4]
+    assert isinstance(flags, dict)
+    suffix = (
+        ""
+        if flags.get("single_pass", True)
+        else ("-2pass-res" if flags.get("has_residual") else "-2pass")
+    )
+    dtype_str = str(case[3])[1:]
+    return f"{arch}-g{case[0]}-k{case[1]}-{dtype_str}{suffix}"
 
 
 @pytest.mark.parametrize(
@@ -1128,9 +1153,7 @@ _AMD_WAVE32_FUSED_NORM_CASES = (
         _AMD_WAVE32_FUSED_NORM_CASES,
         primary="gfx1201",
         canaries=[("gfx1200", _AMD_WAVE32_FUSED_NORM_CASES[2])],
-        id_fn=lambda a, c: (
-            f"{a}-g{c[0]}-k{c[1]}-{c[3][1:]}{'' if c[4].get('single_pass', True) else '-2pass'}"
-        ),
+        id_fn=_wave32_fused_norm_case_id,
     ),
 )
 def test_amd_wave32_fused_norm_prepare_compiles_without_spills_or_rotation_lds(
@@ -1205,15 +1228,116 @@ def test_amd_wave32_fused_norm_prepare_compiles_without_spills_or_rotation_lds(
         attrs={(i,): [["tt.divisibility", 16]] for i in (*range(8), 20)},
     )
     tile_elems = block_g * block_k
+    lds_only = bool(constexprs["single_pass"]) or not bool(constexprs["has_residual"])
     compiled = compile_and_assert_zero_spills(
         source,
         hip_target(architecture),
         {
             "num_warps": tile_elems // 256,
-            **amd_compiler_workarounds.lds_only_fence_options(True),
+            **amd_compiler_workarounds.lds_only_fence_options(lds_only),
         },
-        check_lds_only_fences=True,
+        check_lds_only_fences=lds_only,
     )
     assert "ds_bpermute_b32" in compiled.asm["amdgcn"]
     assert "sizePerThread = [1], threadsPerWarp = [32]" in compiled.asm["ttgir"]
     assert compiled.metadata.shared <= 64
+    if not lds_only:
+        assert "s_wait_storecnt" in compiled.asm["amdgcn"]
+        assert "global_inv" in compiled.asm["amdgcn"]
+
+
+@pytest.mark.parametrize(
+    ("has_rms_norm", "has_static_scale", "has_norm_out"),
+    [
+        pytest.param(True, False, True, id="rms-norm-dyn-scale"),
+        pytest.param(True, True, True, id="rms-norm-static-scale"),
+        pytest.param(False, False, False, id="no-norm-dyn-scale"),
+        pytest.param(False, True, False, id="no-norm-static-scale-1pass"),
+    ],
+)
+def test_amd_wave32_two_pass_strided_residual_preserves_global_fences(
+    has_rms_norm: bool,
+    has_static_scale: bool,
+    has_norm_out: bool,
+) -> None:
+    """Two-pass residual reloads keep full WGP global fences; no-reduction static streams 1-pass."""
+    target = AcceleratorTarget("hip", "gfx1201")
+    use_warp32, num_warps, grid_x = warp32_launch_config(target, 2, 2048, 256, default_num_warps=8)
+    assert (use_warp32, num_warps) == (True, 8)
+    assert grid_x >= 2
+
+    reloads_residual = has_rms_norm or not has_static_scale
+    lds_only = not reloads_residual
+    source = ASTSource(
+        kernels_weights.convrot_int8_rms_norm_rotate_quantize_rows_kernel,
+        {
+            "x_ptr": "*bf16",
+            "res_ptr": "*bf16",
+            "w_ptr": "*bf16",
+            "gate_ptr": "*bf16",
+            "norm_out_ptr": "*bf16" if has_norm_out else "*i8",
+            "q_ptr": "*i8",
+            "scale_ptr": "*fp32",
+            "static_scale_ptr": "*fp32",
+            "rows": "i32",
+            "row_width": "i32",
+            "num_groups": "i32",
+            "group_dim": "i32",
+            "sx_row": "i32",
+            "sr_row": "i32",
+            "sw_group": "i32",
+            "sw": "i32",
+            "sg_row": "i32",
+            "sn_row": "i32",
+            "eps": "fp32",
+            "weight_offset": "fp32",
+            "in_w_ptr": "*bf16",
+            "in_sw": "i32",
+            "in_eps": "fp32",
+            "in_weight_offset": "fp32",
+        },
+        constexprs={
+            "group_size": 256,
+            "has_residual": True,
+            "has_rms_norm": has_rms_norm,
+            "has_norm_weight": has_rms_norm,
+            "is_grouped_weight": False,
+            "grouped_in_row": False,
+            "has_norm_weight_offset": has_rms_norm,
+            "has_norm_gate": False,
+            "gate_is_sigmoid": False,
+            "norm_before_gate": True,
+            "has_norm_out": has_norm_out,
+            "has_static_scale": has_static_scale,
+            "single_pass": False,
+            "block_g": 1,
+            "block_k": 2048,
+            "accelerator_backend": "hip",
+            "reciprocal_scale": True,
+            "all_row_contiguous": False,
+            "gate_broadcast_width": 1,
+            "use_warp32": True,
+            "pdl_launch_dependents": False,
+            "has_input_norm": False,
+            "has_input_norm_weight": False,
+        },
+        attrs={(i,): [["tt.divisibility", 16]] for i in (*range(8), 20)},
+    )
+    compiled = compile_and_assert_zero_spills(
+        source,
+        hip_target("gfx1201"),
+        {
+            "num_warps": 8,
+            **amd_compiler_workarounds.lds_only_fence_options(lds_only),
+        },
+        check_lds_only_fences=lds_only,
+    )
+    amdgcn = compiled.asm["amdgcn"]
+    assert "ds_bpermute_b32" in amdgcn
+    if reloads_residual:
+        assert "s_wait_storecnt" in amdgcn
+        assert "s_barrier_wait" in amdgcn
+        assert "global_inv" in amdgcn
+        assert compiled.asm["ttgir"].count("scf.for ") == 2
+    else:
+        assert compiled.asm["ttgir"].count("scf.for ") == 1
