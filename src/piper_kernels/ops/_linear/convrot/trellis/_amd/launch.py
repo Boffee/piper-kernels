@@ -64,6 +64,7 @@ class AmdGemvLdsLaunch:
     block_m: int
     num_warps: int
     rows_per_warp: int = 1
+    tile_b: int = 0
 
 
 type AmdGemvMultiWarpLaunch = AmdGemvSplitkLaunch | AmdGemvLdsLaunch
@@ -213,6 +214,10 @@ def _multiwarp_splitk_constexprs(
     }
 
 
+def _effective_lds_rpw(spec: AmdGemvLdsLaunch) -> int:
+    return 1 if spec.tile_b > 0 else spec.rows_per_warp
+
+
 def _lds_constexprs(
     spec: AmdGemvLdsLaunch,
     *,
@@ -222,11 +227,13 @@ def _lds_constexprs(
     num_projs: int = 1,
     bias_mask: int = 0,
 ) -> dict[str, object]:
+    tile_b = spec.tile_b
     out: dict[str, object] = {
         "nw": spec.num_warps,
         "block_m": spec.block_m,
-        "multi_row": spec.rows_per_warp > 1,
-        "bpr": blocks_per_row,
+        "multi_row": _effective_lds_rpw(spec) > 1,
+        "bpr_static": blocks_per_row if tile_b == 0 else 0,
+        "tile_b": tile_b,
         "has_row_offsets": has_row_offsets,
     }
     if num_projs > 1:
@@ -385,7 +392,7 @@ def launch_gemv_multiwarp_splitk(
     spec: AmdGemvSplitkLaunch,
 ) -> None:
     """Launch AMD multi-warp in-CTA Split-K prepared Trellis GEMV."""
-    n = block_scales.shape[0]
+    n, blocks_per_row = block_scales.shape
     grid_n = dodge_rdna4_wave_cliff(n, spec.num_warps)
     constexprs = _multiwarp_splitk_constexprs(
         spec, has_bias=bias is not None, has_row_offsets=row_offsets is not None
@@ -402,6 +409,7 @@ def launch_gemv_multiwarp_splitk(
             output,
             input_qdata.shape[0],
             n,
+            blocks_per_row,
             uniform_bpb(bitstreams, block_scales, row_offsets),
             **constexprs,
             num_warps=spec.num_warps,
@@ -423,9 +431,8 @@ def launch_gemv_multiwarp_lds(
 ) -> None:
     """Launch AMD multi-warp LDS-cached prepared Trellis GEMV."""
     n, blocks_per_row = block_scales.shape
-    grid_n = dodge_rdna4_wave_cliff(
-        triton.cdiv(n, spec.num_warps * spec.rows_per_warp), spec.num_warps
-    )
+    rows_per_warp = _effective_lds_rpw(spec)
+    grid_n = dodge_rdna4_wave_cliff(triton.cdiv(n, spec.num_warps * rows_per_warp), spec.num_warps)
     constexprs = _lds_constexprs(
         spec,
         blocks_per_row=blocks_per_row,
@@ -444,7 +451,8 @@ def launch_gemv_multiwarp_lds(
             output,
             input_qdata.shape[0],
             n,
-            spec.rows_per_warp,
+            blocks_per_row,
+            rows_per_warp,
             uniform_bpb(bitstreams, block_scales, row_offsets),
             **constexprs,
             num_warps=spec.num_warps,
@@ -460,7 +468,8 @@ def launch_gemv_multi_lds(
     spec: AmdGemvLdsLaunch,
 ) -> None:
     """Launch AMD multi-warp LDS-cached ``x_q`` GEMV across 2..4 sibling projections."""
-    cta_n = spec.num_warps * spec.rows_per_warp
+    rows_per_warp = _effective_lds_rpw(spec)
+    cta_n = spec.num_warps * rows_per_warp
     total_ctas = sum(triton.cdiv(slots.ns[i], cta_n) for i in range(slots.num_projs))
     grid_n = dodge_rdna4_wave_cliff(total_ctas, spec.num_warps)
     constexprs = _lds_constexprs(
@@ -476,7 +485,8 @@ def launch_gemv_multi_lds(
             input_scale.reshape(-1),
             *_multi_proj_args(slots),
             slots.m,
-            spec.rows_per_warp,
+            slots.blocks_per_row,
+            rows_per_warp,
             **constexprs,
             num_warps=spec.num_warps,
             **lds_only_fence_options(True),

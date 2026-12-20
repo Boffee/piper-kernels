@@ -51,6 +51,8 @@ from .tuning import (
     match_gemv_fused_config,
     match_gemv_max_rows,
     resolve_arch_tuning,
+    resolve_lds_tile_b,
+    resolve_splitk_bpw,
     resolve_splitk_warps,
 )
 
@@ -66,11 +68,6 @@ def _multiwarp_base_aligned(inp: LinearPlanInputs) -> bool:
         and inp.bs_len_align >= 8
         and (inp.min_stream_bytes is None or inp.min_stream_bytes >= 8)
     )
-
-
-def _multiwarp_bscale_aligned(inp: LinearPlanInputs, spec: AmdGemvMultiWarpLaunch) -> bool:
-    need_bscale_u32 = isinstance(spec, AmdGemvLdsLaunch) or spec.bpw_k == 4
-    return not need_bscale_u32 or inp.bscale_ptr_align >= 4
 
 
 def _gemv_aligned(inp: LinearPlanInputs, *, is_multi: bool) -> bool:
@@ -195,13 +192,15 @@ def _resolve_gemv_spec(
         return AmdGemvSplitkLaunch(
             block_m=inp.rows,
             num_warps=wk,
-            bpw_k=blocks_per_row // wk,
+            bpw_k=resolve_splitk_bpw(blocks_per_row, wk),
         )
     if isinstance(cfg, AmdGemvLdsConfig):
+        tile_b = resolve_lds_tile_b(blocks_per_row, inp.rows)
         return AmdGemvLdsLaunch(
             block_m=inp.rows,
             num_warps=clamp_lds_warps(blocks_per_row, cfg.num_warps),
-            rows_per_warp=cfg.rows_per_warp,
+            rows_per_warp=1 if tile_b > 0 else cfg.rows_per_warp,
+            tile_b=tile_b,
         )
     return _build_wave_launch(
         arch,
@@ -227,9 +226,7 @@ def _select_gemv_launch(
         arch, inp, bounds, is_multi=is_multi, allow_multiwarp=_multiwarp_base_aligned(inp)
     )
     if isinstance(spec, (AmdGemvSplitkLaunch, AmdGemvLdsLaunch)):
-        if _multiwarp_bscale_aligned(inp, spec):
-            return spec
-        spec = _resolve_gemv_spec(arch, inp, bounds, is_multi=is_multi, allow_multiwarp=False)
+        return spec
     return (
         spec if isinstance(spec, AmdGemvLaunch) and _gemv_aligned(inp, is_multi=is_multi) else None
     )

@@ -402,7 +402,7 @@ def _run_batched_lds(
             le_a, lo_a, odd_a, r0_a, d1_a,
             le_b, lo_b, odd_b, r0_b, d1_b,
             init_accs, z_u8, z_u64,
-            acc_layout, 8, 0, 8, bpr, active_m, 1, True, True,
+            acc_layout, 8, 0, 8, bpr, active_m, 1, True, smem_kb_off=0,
         )  # fmt: skip
         gl.barrier()
         load_xq_smem_m(smem_xq, xq_u64, ms, w_2d, t_2d, bpr, 8, nw, active_m, 8, bpr - 8)
@@ -413,7 +413,7 @@ def _run_batched_lds(
             le_a, lo_a, odd_a, r0_a, d1_a,
             le_b, lo_b, odd_b, r0_b, d1_b,
             accs, z_u8, z_u64,
-            acc_layout, 8, 8, bpr - 8, bpr, active_m, 1, True, True,
+            acc_layout, 8, 8, bpr - 8, bpr, active_m, 1, True, smem_kb_off=0,
         )  # fmt: skip
     else:
         _, _, _, accs = decode_lds_half(

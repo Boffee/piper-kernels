@@ -69,20 +69,22 @@ _AMD_SPLITK_ROW_CUTOFFS: tuple[int, ...] = tuple(
 type _AmdGemvShape = tuple[int, int, int | None, int | None]
 
 # Prepared AMD GEMV sweep regimes: (block_size, rows, max_n_per_sm, max_in_features).
-# - bs=256 M=1: shallow-K tiny-N vs wide-N, deep-K tiny-N (<=16/SM) vs mid-N (<=128/SM) vs wide-N
-# - bs=256 M=2..8: LDS-eligible (K<=4096) vs deep-K tiny-N (<=16/SM) vs wide-N (Split-K vs wave)
+# - bs=256 M=1: shallow-K (<=2048), mid-K (<=4096), deep-K tiny/mid/wide-N
+# - bs=256 M=2..8: whole-LDS (<=4096) vs deep-K (>4096) tiny/mid/wide-N
 # - wave (bs=128/64 + bs=256 fallback): tiny-N deep-K Split-K (n_per_sm=4) vs general N catch-all
 _AMD_GEMV_SHAPES: tuple[_AmdGemvShape, ...] = (
     (256, 1, 16, 2048),
     (256, 1, None, 2048),
     (256, 1, 16, None),
-    (256, 1, 128, None),
+    (256, 1, None, 4096),
+    (256, 1, 192, None),
     (256, 1, None, None),
     (256, 2, None, 4096),
     (256, 4, None, 4096),
     (256, 4, 16, None),
     (256, 4, None, None),
     (256, 6, None, 4096),
+    (256, 6, None, None),
     (256, 8, None, 4096),
     (256, 8, 16, None),
     (256, 8, None, None),
@@ -375,51 +377,41 @@ def _build_multiwarp_gemv_rules(
     mw_res: list[ShapeResult[_AmdGemvShape, amd_tuning.AmdGemvConfig]],
 ) -> tuple[list[amd_tuning.AmdGemvRule], list[amd_tuning.AmdGemvRule]]:
     def _to_rule(r: ShapeResult[_AmdGemvShape, amd_tuning.AmdGemvConfig]) -> amd_tuning.AmdGemvRule:
-        # For M>1, LDS is already ABI-restricted to bpr<=16 (K<=4096), so omitting
-        # max_in_features=4096 on M>1 LDS rules keeps M>1 K>4096 falling through to Split-K while
-        # also giving multi-proj M=1 K>4096 (allow_splitk=False) a fast LDS match.
         return amd_tuning.AmdGemvRule(
             block_size=256,
             max_rows=r.shape[1],
             max_n_per_sm=r.shape[2],
-            max_in_features=(
-                None
-                if r.shape[1] > 1
-                and r.shape[3] == 4096
-                and isinstance(r.winner, amd_tuning.AmdGemvLdsConfig)
-                else r.shape[3]
-            ),
+            max_in_features=r.shape[3],
             cfg=r.winner,
         )
 
-    m1 = sorted(
-        (r for r in mw_res if r.shape[1] == 1),
-        key=lambda r: (bound_sort_key(r.shape[3]), bound_sort_key(r.shape[2])),
-    )
-    # Partition M>1 into K<=4096 and deep-K (K>4096) groups: LDS rules are ABI-ineligible for
-    # M>1 K>4096 and non-LDS K<=4096 rules keep max_in_features=4096, so emitting K<=4096 before
-    # deep-K is shadow-free and lets identical winners collapse across M=2..8.
-    m_gt1_lds_k = sorted(
-        (r for r in mw_res if r.shape[1] > 1 and r.shape[3] is not None),
-        key=lambda r: (r.shape[1], bound_sort_key(r.shape[3]), bound_sort_key(r.shape[2])),
-    )
-    m_gt1_deep_k = sorted(
-        (r for r in mw_res if r.shape[1] > 1 and r.shape[3] is None),
-        key=lambda r: (r.shape[1], bound_sort_key(r.shape[2])),
-    )
-    deep_narrow_or_mw = [
-        r
-        for r in m_gt1_deep_k
-        if r.shape[2] is not None or not isinstance(r.winner, amd_tuning.AmdGemvWaveConfig)
-    ]
-    deep_wide_wave = [
-        r
-        for r in m_gt1_deep_k
-        if r.shape[2] is None and isinstance(r.winner, amd_tuning.AmdGemvWaveConfig)
-    ]
+    def _sort_key(
+        r: ShapeResult[_AmdGemvShape, amd_tuning.AmdGemvConfig],
+    ) -> tuple[int, int, int, int, int]:
+        _, rows, max_n, max_k = r.shape
+        n_unb, n_val = bound_sort_key(max_n)
+        if max_k == 2048:
+            return (0, rows, n_unb, n_val, 0)
+        if rows == 1 and max_k is None and max_n == 16:
+            return (1, 0, 0, 0, 0)
+        if max_k is not None:
+            return (2, max_k, rows, n_unb, n_val)
+        return (3, n_unb, n_val, rows, 0)
+
+    # Order shadow-free: K<=2048 -> M=1 tiny-N deep-K -> K<=4096 (by M) -> deep-K (by N, then M).
+    # Peel trailing wide-N deep-K wave fallbacks so they compress with the wave catch-all.
+    ordered = sorted(mw_res, key=_sort_key)
+    split = len(ordered)
+    while (
+        split > 0
+        and ordered[split - 1].shape[2] is None
+        and ordered[split - 1].shape[3] is None
+        and isinstance(ordered[split - 1].winner, amd_tuning.AmdGemvWaveConfig)
+    ):
+        split -= 1
     return (
-        _prune_amd_gemv_rules([_to_rule(r) for r in (*m1, *m_gt1_lds_k, *deep_narrow_or_mw)]),
-        [_to_rule(r) for r in deep_wide_wave],
+        _prune_amd_gemv_rules([_to_rule(r) for r in ordered[:split]]),
+        [_to_rule(r) for r in ordered[split:]],
     )
 
 
@@ -488,17 +480,19 @@ def build_amd_gemv_rules(
 _AMD_GEMV_WORKLOAD_SPECS: dict[_AmdGemvShape, tuple[tuple[int, int], ...]] = {
     (256, 1, 16, 2048): ((16, 1024), (16, 2048)),
     (256, 1, None, 2048): ((64, 2048), (128, 2048), (256, 2048)),
-    (256, 1, 16, None): ((8, 4096), (16, 4096), (8, 8192), (8, 16384)),
-    (256, 1, 128, None): ((64, 4096), (128, 4096), (64, 8192), (128, 8192)),
-    (256, 1, None, None): ((256, 4096), (256, 8192)),
+    (256, 1, 16, None): ((8, 4096), (16, 4096), (8, 6656), (8, 8192), (8, 19968)),
+    (256, 1, None, 4096): ((64, 3840), (128, 4096), (256, 4096)),
+    (256, 1, 192, None): ((64, 6656), (145, 6656), (168, 5376)),
+    (256, 1, None, None): ((208, 19968), (256, 8192), (1024, 6656)),
     (256, 2, None, 4096): ((64, 3072), (64, 4096), (128, 4096), (256, 4096)),
-    (256, 4, None, 4096): ((64, 3072), (64, 4096), (128, 4096), (256, 4096)),
-    (256, 4, 16, None): ((8, 8192), (16, 8192)),
-    (256, 4, None, None): ((64, 8192), (256, 8192), (64, 12288)),
+    (256, 4, None, 4096): ((64, 3840), (64, 4096), (128, 4096), (256, 4096)),
+    (256, 4, 16, None): ((8, 6656), (8, 8192), (8, 19968)),
+    (256, 4, None, None): ((145, 6656), (256, 8192), (208, 19968), (1024, 6656)),
     (256, 6, None, 4096): ((64, 2048), (192, 2048), (64, 4096), (128, 4096), (256, 4096)),
+    (256, 6, None, None): ((128, 6656), (208, 19968)),
     (256, 8, None, 4096): ((64, 2048), (192, 2048), (64, 4096), (128, 4096), (256, 4096)),
-    (256, 8, 16, None): ((8, 8192), (16, 8192)),
-    (256, 8, None, None): ((64, 8192), (256, 8192), (64, 12288)),
+    (256, 8, 16, None): ((8, 6656), (8, 8192), (8, 19968)),
+    (256, 8, None, None): ((128, 6656), (208, 19968)),
     (128, 1, 4, None): ((4, 32768),),
     (128, 1, None, None): ((64, 4096), (256, 4096), (256, 8192)),
     (64, 1, 4, None): ((4, 32768),),
@@ -551,7 +545,7 @@ def _probe_amd_gemv_spills(
         probe_ks: tuple[int, ...] = (
             (2048,)
             if max_k == 2048
-            else ((3072, 4096) if max_k == 4096 else (4096, 6144, 8192, 12288))
+            else ((3072, 4096) if max_k == 4096 else (4096, 6656, 8192, 19968))
         )
         probes: list[Callable[[], object]] = []
         for k in probe_ks:
@@ -560,32 +554,41 @@ def _probe_amd_gemv_spills(
             if wk <= 0:
                 continue
             fix, bias = fixture_fn(256, rows, k)
-            spec = amd_launch.AmdGemvSplitkLaunch(block_m=block_m, num_warps=wk, bpw_k=bpr // wk)
+            spec = amd_launch.AmdGemvSplitkLaunch(
+                block_m=block_m, num_warps=wk, bpw_k=amd_tuning.resolve_splitk_bpw(bpr, wk)
+            )
             probes.extend(
                 _make_prepared_probe(amd_launch.launch_gemv_multiwarp_splitk, fix, pb, spec)
                 for pb in (None, bias)
             )
-        return triton_spills(amd_kernels.trellis_int8_dot4_splitk_gemv_amd_kernel, probes)
+        return triton_spills(
+            amd_kernels.trellis_int8_dot4_splitk_gemv_amd_kernel, probes, include_amd_sgpr=True
+        )
 
     if isinstance(cfg, amd_tuning.AmdGemvLdsConfig):
         probe_ks = (
-            (1024, 2048)
+            (768, 1024, 2048)
             if max_k == 2048
-            else ((3072, 4096) if max_k == 4096 else ((4096, 8192) if rows == 1 else (4096,)))
+            else ((3840, 4096) if max_k == 4096 else (6656, 8192, 19968))
         )
         probes = []
         for k in probe_ks:
+            bpr = k // 256
+            tile_b = amd_tuning.resolve_lds_tile_b(bpr, rows)
             fix, bias = fixture_fn(256, rows, k)
             spec = amd_launch.AmdGemvLdsLaunch(
                 block_m=block_m,
-                num_warps=amd_tuning.clamp_lds_warps(k // 256, cfg.num_warps),
-                rows_per_warp=cfg.rows_per_warp,
+                num_warps=amd_tuning.clamp_lds_warps(bpr, cfg.num_warps),
+                rows_per_warp=1 if tile_b > 0 else cfg.rows_per_warp,
+                tile_b=tile_b,
             )
             probes.extend(
                 _make_prepared_probe(amd_launch.launch_gemv_multiwarp_lds, fix, pb, spec)
                 for pb in (None, bias)
             )
-        return triton_spills(amd_kernels.trellis_int8_dot4_lds_gemv_amd_kernel, probes)
+        return triton_spills(
+            amd_kernels.trellis_int8_dot4_lds_gemv_amd_kernel, probes, include_amd_sgpr=True
+        )
 
     fix, bias = fixture_fn(bs, rows, max(4096, 32 * bs))
     base_spec = amd_launch.AmdGemvLaunch(
@@ -681,14 +684,16 @@ GEMV = register_stage(
                 amd_tuning.AmdGemvLdsConfig,
                 name="AmdGemvLdsConfig",
                 when=Guard(
-                    "multi-warp LDS x_q requires bs=256, rows <= 8, and K <= 4096 when rows > 1",
-                    lambda _t, s: (
-                        s[0] == 256
-                        and s[1] <= amd_tuning.GEMV_MULTIWARP_MAX_ROWS
-                        and (s[1] == 1 or s[3] is not None)
-                    ),
+                    "multi-warp LDS x_q requires bs=256 and rows <= 8",
+                    lambda _t, s: s[0] == 256 and s[1] <= amd_tuning.GEMV_MULTIWARP_MAX_ROWS,
                 ),
                 axes={"num_warps": (4, 8, 16), "rows_per_warp": (1, 2, 4)},
+                where=(
+                    Guard(
+                        "K-tiled streaming LDS (rows > 4, K > 4096) runs 1 row/warp",
+                        lambda _t, s, c: not (s[1] > 4 and s[3] is None) or c.rows_per_warp == 1,
+                    ),
+                ),
             ),
             CandidateFamily(
                 amd_tuning.AmdGemvWaveConfig,
