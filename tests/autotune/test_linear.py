@@ -233,26 +233,31 @@ def test_amd_gemv_and_fused_rule_builders_preserve_all_winners_without_shadowing
     gfx1201 = AcceleratorTarget("hip", "gfx1201")
 
     # 1. Prepared GEMV: distinct winners across (bs, rows, n_per_sm, max_k) must not shadow each
-    #    other, M>1 K<=4096 LDS rules omit redundant max_in_features=4096 and automatically cover
-    #    multi-proj M=1 K>4096 (allow_splitk=False), and matching wave tiers collapse to catch-all.
+    #    other, deep-K M=1..6 LDS rules cover multi-proj K>4096 (allow_splitk=False), and
+    #    matching wave tiers collapse to catch-all.
     def _pick_gemv(
         _base: object, shape: tuple[int, int, int | None, int | None]
     ) -> amd_tuning.AmdGemvConfig:
         bs, rows, n_tier, max_k = shape
         if bs == 256 and rows <= amd_tuning.GEMV_MULTIWARP_MAX_ROWS:
-            if rows > 1 and max_k == 4096:
+            if max_k == 4096:
                 return {
+                    1: amd_tuning.AmdGemvLdsConfig(num_warps=16, rows_per_warp=1),
                     2: amd_tuning.AmdGemvLdsConfig(num_warps=16, rows_per_warp=2),
                     4: amd_tuning.AmdGemvLdsConfig(num_warps=4, rows_per_warp=1),
                     6: amd_tuning.AmdGemvLdsConfig(num_warps=8, rows_per_warp=1),
                     8: amd_tuning.AmdGemvLdsConfig(num_warps=8, rows_per_warp=2),
                 }[rows]
-            if rows == 1 and max_k == 2048 and n_tier is None:
-                return amd_tuning.AmdGemvLdsConfig(num_warps=8, rows_per_warp=2)
-            if rows > 1 and max_k is None and n_tier is None:
-                return amd_tuning.AmdGemvWaveConfig(unroll_k=4 if rows == 4 else 1, max_split_k=1)
+            fixed_cfgs: dict[tuple[int, int | None, int | None], amd_tuning.AmdGemvConfig] = {
+                (1, None, 2048): amd_tuning.AmdGemvLdsConfig(num_warps=8, rows_per_warp=2),
+                (6, None, None): amd_tuning.AmdGemvLdsConfig(num_warps=16, rows_per_warp=1),
+                (8, None, None): amd_tuning.AmdGemvWaveConfig(unroll_k=1, max_split_k=1),
+                (4, None, None): amd_tuning.AmdGemvLdsConfig(num_warps=16, rows_per_warp=2),
+            }
+            if (rows, n_tier, max_k) in fixed_cfgs:
+                return fixed_cfgs[(rows, n_tier, max_k)]
             warps_k = (
-                {16: 16, 128: 8}.get(n_tier, 4)
+                {16: 16, 192: 8}.get(n_tier, 4)
                 if (rows == 1 and max_k is None)
                 else (16 if rows == 8 else 8)
             )
@@ -262,16 +267,23 @@ def test_amd_gemv_and_fused_rule_builders_preserve_all_winners_without_shadowing
         )
 
     rebuilt_arch, built_gemv = assert_stage_roundtrip(amd_linear_stages.GEMV, gfx1201, _pick_gemv)
-    # 11 multiwarp rules (5 M=1 + 4 M>1 LDS + 2 M>1 tiny-N deep-K) + 6 wave rules (bs=128 +
-    # tiny-N catch-all + 2 bs=256 M>1 wide-N deep-K wave + universal catch-all).
-    assert len(built_gemv) == 17
-    # Ultra-deep tiny-N bs=256 (K=65536, multiwarp ineligible) still hits tiny-N wave Split-K.
-    tiny_deep_wave = amd_tuning.match_gemv_config(
+    assert len(built_gemv) == 19
+    # Ultra-deep tiny-N bs=256 (K=65536) hits generalized Split-K; bs=64 hits wave Split-K.
+    tiny_deep_mw = amd_tuning.match_gemv_config(
         rebuilt_arch,
         block_size=256,
         rows=4,
         out_features=65,
         in_features=65536,
+        num_sms=32,
+    )
+    assert tiny_deep_mw == amd_tuning.AmdGemvSplitkConfig(warps_k=8)
+    tiny_deep_wave = amd_tuning.match_gemv_config(
+        rebuilt_arch,
+        block_size=64,
+        rows=1,
+        out_features=65,
+        in_features=32768,
         num_sms=32,
     )
     assert tiny_deep_wave == amd_tuning.AmdGemvWaveConfig(unroll_k=2, max_split_k=8)

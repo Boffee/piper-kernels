@@ -57,7 +57,7 @@ pytestmark = [pytest.mark.gpu, gpu_mark]
         (1, 65, 512, 256, 64, 144, False, torch.bfloat16),
         (2, 65, 512, 256, 64, 160, False, torch.bfloat16),
         (1, 65, 512, 256, 64, 176, False, torch.float16),
-        (4, 129, 768, 256, 64, 192, False, torch.bfloat16),
+        (4, 129, 512, 256, 64, 192, False, torch.bfloat16),
         (8, 129, 512, 256, 64, 192, False, torch.bfloat16),
         (2, 77, 512, 32, 16, None, True, torch.bfloat16),
         (3, 65, 512, 128, 16, None, True, torch.float16),
@@ -894,6 +894,22 @@ def test_gpu_rdna4_fused_rotquant_gemv_edge_cases_compile_and_hip_graph() -> Non
         (6144, 2048, 6, torch.bfloat16),
         (2048, 8192, 1, torch.bfloat16),
         (2048, 6144, 1, torch.bfloat16),
+        (517, 768, 1, torch.bfloat16),
+        (2048, 2560, 4, torch.bfloat16),
+        (517, 3840, 8, torch.float16),
+        (1024, 5376, 4, torch.bfloat16),
+        (4640, 6656, 1, torch.bfloat16),
+        (1029, 6656, 6, torch.float16),
+        (20480, 2560, 1, torch.bfloat16),
+        (1024, 13056, 1, torch.bfloat16),
+        (1024, 14336, 4, torch.bfloat16),
+        (1024, 16384, 1, torch.bfloat16),
+        (1029, 19968, 1, torch.bfloat16),
+        (1024, 19968, 4, torch.float32),
+        (1024, 19968, 6, torch.bfloat16),
+        (256, 6656, 1, torch.bfloat16),
+        (256, 19968, 4, torch.bfloat16),
+        (256, 19968, 8, torch.bfloat16),
     ],
     ids=[
         "wgp-scaled-256x8192-m1-bf16",
@@ -923,6 +939,22 @@ def test_gpu_rdna4_fused_rotquant_gemv_edge_cases_compile_and_hip_graph() -> Non
         "lds-r1-6144x2048-m6-bf16",
         "lds-r2-2048x8192-bpr32-bf16",
         "lds-r2-2048x6144-bpr24-bf16",
+        "lds-bpr3-odd-n517-k768-m1",
+        "lds-bpr10-k2560-m4",
+        "lds-bpr15-odd-n517-k3840-m8",
+        "lds-bpr21-k5376-m4",
+        "lds-bpr26-k6656-m1",
+        "lds-tiled-bpr26-odd-n1029-m6",
+        "lds-large-n20480-k2560-m1",
+        "lds-tiled-bpr51-h2-k13056-m1",
+        "lds-tiled-bpr56-k14336-m4",
+        "lds-tiled-bpr64-rem0-k16384-m1",
+        "lds-tiled-bpr78-odd-n1029-k19968-m1",
+        "lds-tiled-bpr78-k19968-m4-fp32",
+        "lds-tiled-bpr78-k19968-m6",
+        "splitk-gen-bpr26-n256-m1",
+        "splitk-gen-bpr78-n256-m4",
+        "splitk-gen-bpr78-n256-m8",
     ],
 )
 def test_gpu_rdna4_multiwarp_prepared_gemv_bit_exact_parity(
@@ -989,10 +1021,14 @@ def test_gpu_rdna4_multiwarp_prepared_gemv_bit_exact_parity(
 
 @rdna4_mark
 def test_gpu_rdna4_multiwarp_prepared_edge_cases_and_fallback() -> None:
-    # 1. Non-zero row_offsets[0] slice invariance on both Split-K and LDS kernels.
+    # 1. Non-zero row_offsets[0] slice invariance on Split-K, whole-LDS (including odd-aligned
+    #    non-div4 bpr=26 block_scales slice), and K-tiled LDS (bpr=78).
     for out_features, in_features, expected_kernel, sl_start, sl_end in (
         (128, 8192, "trellis_int8_dot4_splitk_gemv_amd_kernel", 13, 109),
+        (128, 6656, "trellis_int8_dot4_splitk_gemv_amd_kernel", 11, 97),
         (2048, 4096, "trellis_int8_dot4_lds_gemv_amd_kernel", 19, 1061),
+        (2048, 6656, "trellis_int8_dot4_lds_gemv_amd_kernel", 17, 1043),
+        (1024, 19968, "trellis_int8_dot4_lds_gemv_amd_kernel", 15, 783),
     ):
         weight = make_weight(
             out_features,
@@ -1076,6 +1112,48 @@ def test_gpu_rdna4_multiwarp_prepared_edge_cases_and_fallback() -> None:
     assert mis_launched == ["trellis_int8_dot4_gemv_amd_kernel"], mis_launched
     assert torch.equal(mis_out, linear(prep_mis, w_mis_base))
 
+    # 3. Native uniform row_offsets=None parity across whole-LDS (bpr=26), tiled-LDS (bpr=78),
+    #    and generalized Split-K (narrow N, bpr=78).
+    for out_f, in_f, rows_u, expected_k in (
+        (1029, 6656, 4, "trellis_int8_dot4_lds_gemv_amd_kernel"),
+        (1024, 19968, 4, "trellis_int8_dot4_lds_gemv_amd_kernel"),
+        (256, 19968, 4, "trellis_int8_dot4_splitk_gemv_amd_kernel"),
+    ):
+        w_base = make_weight(
+            out_f,
+            in_f,
+            block_size=256,
+            group_size=256,
+            dtype=torch.bfloat16,
+            device="cuda",
+            bytes_per_block=128,
+            seed=1695 + out_f + in_f,
+        )
+        w_u = ConvRotTrellisTensor.from_quantized(
+            w_base.bitstreams.view(out_f, -1),
+            w_base.block_scales,
+            w_base.scale,
+            None,
+            block_size=256,
+            group_size=256,
+            logical_dtype=torch.bfloat16,
+        )
+        assert w_u.row_offsets is None
+        dec_u = decode_trellis_to_int8(
+            w_u.bitstreams,
+            w_u.block_scales,
+            w_u.scale,
+            None,
+            block_size=256,
+            group_size=256,
+            logical_dtype=torch.bfloat16,
+        )
+        x_u = torch.randn(rows_u, in_f, dtype=torch.bfloat16, device="cuda") * 0.1
+        prep_u = prepare_input(x_u, w_u)
+        out_u, launched_u = record_triton_launches(lambda p=prep_u, w=w_u: linear(p, w))
+        assert launched_u == [expected_k], launched_u
+        assert torch.equal(out_u, F.linear(x_u, dec_u))
+
 
 @rdna4_mark
 def test_gpu_rdna4_multiwarp_multi_proj_compile_and_hip_graph() -> None:
@@ -1089,6 +1167,10 @@ def test_gpu_rdna4_multiwarp_multi_proj_compile_and_hip_graph() -> None:
         ((4096, 512, 512), 2048, 5, (True, False, True)),
         ((4096, 4096, 2048), 2048, 6, (False, True, False)),
         ((2048, 2048), 4096, 8, (True, True)),
+        ((10240, 10240), 6656, 1, (True, False)),
+        ((2048, 2048), 6656, 4, (True, True)),
+        ((1024, 1029), 19968, 1, (False, True)),
+        ((1024, 1024), 19968, 4, (True, True)),
     ):
         ws = [
             make_weight(

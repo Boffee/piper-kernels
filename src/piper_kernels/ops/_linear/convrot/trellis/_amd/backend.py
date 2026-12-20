@@ -36,6 +36,7 @@ from .launch import (
     launch_gemv_multi_lds,
     launch_gemv_multiwarp_lds,
     launch_gemv_multiwarp_splitk,
+    resolve_lds_bscale_mode,
 )
 from .tuning import (
     GEMV_FUSED_IN_FEATURES,
@@ -51,6 +52,8 @@ from .tuning import (
     match_gemv_fused_config,
     match_gemv_max_rows,
     resolve_arch_tuning,
+    resolve_lds_tile_b,
+    resolve_splitk_bpw,
     resolve_splitk_warps,
 )
 
@@ -69,7 +72,7 @@ def _multiwarp_base_aligned(inp: LinearPlanInputs) -> bool:
 
 
 def _multiwarp_bscale_aligned(inp: LinearPlanInputs, spec: AmdGemvMultiWarpLaunch) -> bool:
-    need_bscale_u32 = isinstance(spec, AmdGemvLdsLaunch) or spec.bpw_k == 4
+    need_bscale_u32 = isinstance(spec, AmdGemvSplitkLaunch) and spec.bpw_k == 4
     return not need_bscale_u32 or inp.bscale_ptr_align >= 4
 
 
@@ -195,13 +198,15 @@ def _resolve_gemv_spec(
         return AmdGemvSplitkLaunch(
             block_m=inp.rows,
             num_warps=wk,
-            bpw_k=blocks_per_row // wk,
+            bpw_k=resolve_splitk_bpw(blocks_per_row, wk),
         )
     if isinstance(cfg, AmdGemvLdsConfig):
+        tile_b = resolve_lds_tile_b(blocks_per_row, inp.rows)
         return AmdGemvLdsLaunch(
             block_m=inp.rows,
             num_warps=clamp_lds_warps(blocks_per_row, cfg.num_warps),
-            rows_per_warp=cfg.rows_per_warp,
+            rows_per_warp=1 if tile_b > 0 else cfg.rows_per_warp,
+            tile_b=tile_b,
         )
     return _build_wave_launch(
         arch,
@@ -456,6 +461,15 @@ class AmdBackend:
         bounds = _gemv_common_valid(arch, inp)
 
         def _cand(name: str, spec: AmdLaunchSpec) -> CompileCandidate:
+            bscale_mode = (
+                resolve_lds_bscale_mode(
+                    inp.in_features // inp.block_size,
+                    row_counts=(inp.out_features,),
+                    ptr_aligned=inp.bscale_ptr_align >= 4,
+                )
+                if isinstance(spec, AmdGemvLdsLaunch)
+                else None
+            )
             return CompileCandidate(
                 name,
                 partial(
@@ -465,6 +479,7 @@ class AmdBackend:
                     in_features=inp.in_features,
                     num_projs=inp.num_projs,
                     has_row_offsets=inp.has_row_offsets,
+                    bscale_mode=bscale_mode,
                 ),
                 spec,
             )

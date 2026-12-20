@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import torch
@@ -64,6 +65,7 @@ class AmdGemvLdsLaunch:
     block_m: int
     num_warps: int
     rows_per_warp: int = 1
+    tile_b: int = 0
 
 
 type AmdGemvMultiWarpLaunch = AmdGemvSplitkLaunch | AmdGemvLdsLaunch
@@ -213,20 +215,41 @@ def _multiwarp_splitk_constexprs(
     }
 
 
+def resolve_lds_bscale_mode(
+    blocks_per_row: int,
+    *,
+    row_counts: Sequence[int] = (),
+    ptr_aligned: bool = True,
+) -> int:
+    """Resolve LDS ``bscale_mode`` (``2`` bulk u32, ``1`` shifted u32, ``0`` u8 fallback)."""
+    if not ptr_aligned:
+        return 0
+    if blocks_per_row % 4 == 0:
+        return 2
+    if all((n * blocks_per_row) % 4 == 0 for n in row_counts):
+        return 1
+    return 0
+
+
 def _lds_constexprs(
     spec: AmdGemvLdsLaunch,
     *,
     blocks_per_row: int,
+    bscale_mode: int,
     has_row_offsets: bool,
     has_bias: bool = False,
     num_projs: int = 1,
     bias_mask: int = 0,
 ) -> dict[str, object]:
+    tile_b = spec.tile_b
     out: dict[str, object] = {
         "nw": spec.num_warps,
         "block_m": spec.block_m,
-        "multi_row": spec.rows_per_warp > 1,
-        "bpr": blocks_per_row,
+        "multi_row": tile_b == 0 and spec.rows_per_warp > 1,
+        "bpr_static": blocks_per_row if tile_b == 0 else 0,
+        "tile_b": tile_b,
+        "rem_b": (blocks_per_row % tile_b) if tile_b > 0 else 0,
+        "bscale_mode": bscale_mode,
         "has_row_offsets": has_row_offsets,
     }
     if num_projs > 1:
@@ -385,7 +408,7 @@ def launch_gemv_multiwarp_splitk(
     spec: AmdGemvSplitkLaunch,
 ) -> None:
     """Launch AMD multi-warp in-CTA Split-K prepared Trellis GEMV."""
-    n = block_scales.shape[0]
+    n, blocks_per_row = block_scales.shape
     grid_n = dodge_rdna4_wave_cliff(n, spec.num_warps)
     constexprs = _multiwarp_splitk_constexprs(
         spec, has_bias=bias is not None, has_row_offsets=row_offsets is not None
@@ -402,6 +425,7 @@ def launch_gemv_multiwarp_splitk(
             output,
             input_qdata.shape[0],
             n,
+            blocks_per_row,
             uniform_bpb(bitstreams, block_scales, row_offsets),
             **constexprs,
             num_warps=spec.num_warps,
@@ -429,6 +453,11 @@ def launch_gemv_multiwarp_lds(
     constexprs = _lds_constexprs(
         spec,
         blocks_per_row=blocks_per_row,
+        bscale_mode=resolve_lds_bscale_mode(
+            blocks_per_row,
+            row_counts=(n,),
+            ptr_aligned=block_scales.data_ptr() % 4 == 0,
+        ),
         has_bias=bias is not None,
         has_row_offsets=row_offsets is not None,
     )
@@ -444,6 +473,7 @@ def launch_gemv_multiwarp_lds(
             output,
             input_qdata.shape[0],
             n,
+            blocks_per_row,
             spec.rows_per_warp,
             uniform_bpb(bitstreams, block_scales, row_offsets),
             **constexprs,
@@ -467,6 +497,11 @@ def launch_gemv_multi_lds(
         spec,
         num_projs=slots.num_projs,
         blocks_per_row=slots.blocks_per_row,
+        bscale_mode=resolve_lds_bscale_mode(
+            slots.blocks_per_row,
+            row_counts=slots.ns[: slots.num_projs],
+            ptr_aligned=all(t.data_ptr() % 4 == 0 for t in slots.block_scales[: slots.num_projs]),
+        ),
         bias_mask=slots.bias_mask,
         has_row_offsets=slots.has_row_offsets,
     )
@@ -476,6 +511,7 @@ def launch_gemv_multi_lds(
             input_scale.reshape(-1),
             *_multi_proj_args(slots),
             slots.m,
+            slots.blocks_per_row,
             spec.rows_per_warp,
             **constexprs,
             num_warps=spec.num_warps,
@@ -558,6 +594,7 @@ def compile_spec(
     in_features: int,
     num_projs: int = 1,
     has_row_offsets: bool = True,
+    bscale_mode: int | None = None,
 ) -> triton.compiler.CompiledKernel:
     """Compile any resolved AMD Trellis linear launch spec offline."""
     out_ty, bias_ty = _float_tys(input_dtype, bias_dtype)
@@ -597,9 +634,13 @@ def compile_spec(
             else trellis_int8_dot4_lds_gemv_amd_kernel
         )
         bias_mask = ((1 << num_projs) - 1) if has_bias else 0
+        resolved_bscale_mode = (
+            resolve_lds_bscale_mode(blocks_per_row) if bscale_mode is None else bscale_mode
+        )
         constexprs = _lds_constexprs(
             spec,
             blocks_per_row=blocks_per_row,
+            bscale_mode=resolved_bscale_mode,
             has_bias=has_bias,
             num_projs=num_projs,
             bias_mask=bias_mask,
@@ -686,4 +727,5 @@ __all__ = [
     "launch_gemv_multi_lds",
     "launch_gemv_multiwarp_lds",
     "launch_gemv_multiwarp_splitk",
+    "resolve_lds_bscale_mode",
 ]

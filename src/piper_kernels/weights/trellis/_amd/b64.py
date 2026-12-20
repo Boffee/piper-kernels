@@ -55,23 +55,62 @@ def _pack_u8_word(ptr, off, n_bytes: gl.constexpr):
 
 
 @gluon.jit
+def _load_bscales_u8_4(ptr, bs_off, n_blks: gl.constexpr):
+    """Pack ``1..16`` consecutive ``uint8`` block scales into four ``uint32`` words."""
+    w0 = _pack_u8_word(ptr, bs_off, 4 if n_blks >= 4 else n_blks)
+    w1 = _pack_u8_word(ptr, bs_off + 4, 4 if n_blks >= 8 else n_blks - 4) if n_blks > 4 else w0
+    w2 = _pack_u8_word(ptr, bs_off + 8, 4 if n_blks >= 12 else n_blks - 8) if n_blks > 8 else w0
+    w3 = _pack_u8_word(ptr, bs_off + 12, n_blks - 12) if n_blks > 12 else w0
+    return w0, w1, w2, w3
+
+
+@gluon.jit
+def _align_u32_pair(lo, hi, sh):
+    """Extract 4 consecutive bytes at byte offset ``sh // 8`` from adjacent ``uint32`` words."""
+    combined = (hi.to(gl.uint64) << 32) | lo.to(gl.uint64)
+    return (combined >> sh.to(gl.uint64)).to(gl.uint32)
+
+
+@gluon.jit
+def load_bscales_chunk(
+    bscale_u8_ptr,
+    bscale_u32_ptr,
+    bs_off,
+    max_u32_idx,
+    n_blks: gl.constexpr,
+    bscale_mode: gl.constexpr,
+):
+    """Load ``1..16`` block scales into 4 packed ``u32`` words for any ``bpr`` and alignment.
+
+    ``bscale_mode`` selects the load path:
+    - ``2``: exact 4-byte-aligned bulk ``uint32`` loads (when ``n_blks % 4 == 0``),
+    - ``1``: shifted 4-byte-aligned ``uint32`` loads (<=5 words, when total bytes ``% 4 == 0``),
+    - ``0``: universal 1-byte ``uint8`` packing fallback.
+    """
+    if bscale_mode == 2 and (n_blks % 4 == 0):
+        return load_bscales_u32_4(bscale_u32_ptr, bs_off >> 2, n_blks // 4)
+    if bscale_mode >= 1:
+        w_base = bs_off >> 2
+        sh = ((bs_off & 3) << 3).to(gl.uint32)
+        u0 = gl.load(bscale_u32_ptr + gl.minimum(w_base, max_u32_idx))
+        u1 = gl.load(bscale_u32_ptr + gl.minimum(w_base + 1, max_u32_idx)) if n_blks > 1 else u0
+        u2 = gl.load(bscale_u32_ptr + gl.minimum(w_base + 2, max_u32_idx)) if n_blks > 5 else u1
+        u3 = gl.load(bscale_u32_ptr + gl.minimum(w_base + 3, max_u32_idx)) if n_blks > 9 else u2
+        u4 = gl.load(bscale_u32_ptr + gl.minimum(w_base + 4, max_u32_idx)) if n_blks > 13 else u3
+        w0 = _align_u32_pair(u0, u1, sh)
+        w1 = _align_u32_pair(u1, u2, sh) if n_blks > 4 else w0
+        w2 = _align_u32_pair(u2, u3, sh) if n_blks > 8 else w0
+        w3 = _align_u32_pair(u3, u4, sh) if n_blks > 12 else w0
+        return w0, w1, w2, w3
+    return _load_bscales_u8_4(bscale_u8_ptr, bs_off, n_blks)
+
+
+@gluon.jit
 def load_bscales_packed(block_scales_ptr, bscale_u32, bs_off, n_blks: gl.constexpr):
     """Load ``1..16`` block scales into 4 packed ``u32`` words (bulk ``u32`` if ``n_blks%4==0``)."""
     if n_blks % 4 == 0:
         return load_bscales_u32_4(bscale_u32, bs_off >> 2, n_blks // 4)
-    w0 = _pack_u8_word(block_scales_ptr, bs_off, 4 if n_blks >= 4 else n_blks)
-    w1 = (
-        _pack_u8_word(block_scales_ptr, bs_off + 4, 4 if n_blks >= 8 else n_blks - 4)
-        if n_blks > 4
-        else w0
-    )
-    w2 = (
-        _pack_u8_word(block_scales_ptr, bs_off + 8, 4 if n_blks >= 12 else n_blks - 8)
-        if n_blks > 8
-        else w0
-    )
-    w3 = _pack_u8_word(block_scales_ptr, bs_off + 12, n_blks - 12) if n_blks > 12 else w0
-    return w0, w1, w2, w3
+    return _load_bscales_u8_4(block_scales_ptr, bs_off, n_blks)
 
 
 @gluon.jit
@@ -282,6 +321,7 @@ def load_row_meta_2d(
 @gluon.jit
 def prefetch_row_bscales_and_3blks(
     row_offsets_ptr,
+    bscale_u8_ptr,
     bscale_u32_ptr,
     bs_u32_ptr,
     base_off,
@@ -292,14 +332,13 @@ def prefetch_row_bscales_and_3blks(
     z_i64,
     bpr: gl.constexpr,
     uniform_bpb=0,
+    bscale_mode: gl.constexpr = 2,
     has_row_offsets: gl.constexpr = True,
 ):
     """Load 2-D row metadata, then FIFO-ordered ``block_scales`` BEFORE 3-block weight prefetch."""
     n_halves: gl.constexpr = 2 if bpr > 16 else 1
     half_b: gl.constexpr = 16 if bpr > 16 else bpr
     rem_b: gl.constexpr = bpr - half_b
-    n_u32_h: gl.constexpr = half_b // 4
-    n_u32_r: gl.constexpr = rem_b // 4 if rem_b > 0 else 1
 
     rok, rsafe, rne, rwpb, rwpb64, rsb, rbase = load_row_meta_2d(
         row_offsets_ptr,
@@ -313,10 +352,14 @@ def prefetch_row_bscales_and_3blks(
         uniform_bpb=uniform_bpb,
         has_row_offsets=has_row_offsets,
     )
-    bs_a0, bs_a1, bs_a2, bs_a3 = load_bscales_u32_4(bscale_u32_ptr, rsafe * (bpr // 4), n_u32_h)
+    max_u32_idx = ((out_features.to(gl.int64) * bpr) >> 2) - 1
+    bs_row_off = rsafe * bpr
+    bs_a0, bs_a1, bs_a2, bs_a3 = load_bscales_chunk(
+        bscale_u8_ptr, bscale_u32_ptr, bs_row_off, max_u32_idx, half_b, bscale_mode
+    )
     if n_halves == 2:
-        bs_b0, bs_b1, bs_b2, bs_b3 = load_bscales_u32_4(
-            bscale_u32_ptr, rsafe * (bpr // 4) + 4, n_u32_r
+        bs_b0, bs_b1, bs_b2, bs_b3 = load_bscales_chunk(
+            bscale_u8_ptr, bscale_u32_ptr, bs_row_off + 16, max_u32_idx, rem_b, bscale_mode
         )
     else:
         bs_b0, bs_b1, bs_b2, bs_b3 = bs_a0, bs_a1, bs_a2, bs_a3
@@ -448,31 +491,35 @@ def decode_lds_half(
     fence_every: gl.constexpr,
     fence_all_m: gl.constexpr = True,
     reset_smem_kb: gl.constexpr = False,
+    clamp_prefetch: gl.constexpr = False,
+    smem_kb_off: gl.constexpr = -1,
 ):
     """Decode ``n_blks`` (<=16) LDS-cached blocks for any ``block_m`` with 3-block prefetch."""
+    smem_base: gl.constexpr = (
+        smem_kb_off if smem_kb_off >= 0 else (0 if reset_smem_kb else kb_offset)
+    )
     for kb in gl.static_range(n_blks):
-        wn = (
-            load_b64_evict(bs_u32, rbase + (kb_offset + kb + 3) * rwpb64)
-            if kb_offset + kb + 3 < bpr
-            else w0
-        )
+        if clamp_prefetch:
+            pk = gl.minimum(kb_offset + kb + 3, bpr - 1).to(gl.int64)
+            wn = load_b64_evict(bs_u32, rbase + pk * rwpb64)
+        else:
+            wn = (
+                load_b64_evict(bs_u32, rbase + (kb_offset + kb + 3) * rwpb64)
+                if kb_offset + kb + 3 < bpr
+                else w0
+            )
         sc = extract_u8(bs0, bs1, bs2, bs3, kb)[:, None] + z_u8
         pa, pb = decode_b64_pair(
             w0, sc, le_a, lo_a, odd_a, r0_a, d1_a, le_b, lo_b, odd_b, r0_b, d1_b
         )
         next_accs = ()
         for mi in gl.static_range(block_m):
-            x = (
-                smem_xq.slice(
-                    mi * smem_bpr + (kb if reset_smem_kb else (kb_offset + kb)), 1, dim=0
-                ).load(acc_layout)
-                + z_u64
-            )
+            x = smem_xq.slice(mi * smem_bpr + smem_base + kb, 1, dim=0).load(acc_layout) + z_u64
             a = gluon_dot4_i32_i8(pa, x.to(gl.uint32), accs[mi])
             a = gluon_dot4_i32_i8(pb, (x >> 32).to(gl.uint32), a)
             next_accs += (a,)
         accs = next_accs
-        if ((kb + 1) % fence_every == 0) and (kb_offset + kb < bpr - 1):
+        if ((kb + 1) % fence_every == 0) and (clamp_prefetch or (kb_offset + kb < bpr - 1)):
             if fence_all_m:
                 accs = fence_accs(accs, block_m)
             else:
@@ -491,6 +538,7 @@ __all__ = [
     "extract_u8",
     "load_b64_evict",
     "load_b64_row_meta",
+    "load_bscales_chunk",
     "load_bscales_packed",
     "load_bscales_u32_4",
     "load_row_base_off",

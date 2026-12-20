@@ -21,8 +21,7 @@ _RDNA4_LDS_CAP_BYTES = 65_536
 _VALID_WMMA_WARP_SHAPES: frozenset[tuple[int, int]] = frozenset(
     {(4, 1), (4, 2), (8, 1), (8, 2), (8, 4), (16, 4), (16, 8), (32, 8), (32, 16)}
 )
-_MULTIWARP_MAX_OUT_FEATURES = 16384
-_MULTIWARP_LDS_BPR: tuple[int, ...] = (4, 8, 12, 16, 24, 32)
+_MULTIWARP_LDS_MIN_BPR = 3
 _MULTIWARP_SPLITK_WARPS: tuple[int, ...] = (2, 4, 8, 16)
 _MULTIWARP_SPLITK_BPW: tuple[int, ...] = (2, 3, 4)
 
@@ -60,7 +59,7 @@ class AmdGemvLdsConfig:
 
 @dataclass(frozen=True, slots=True)
 class AmdGemvWaveConfig:
-    """Single-warp wave32 ``v_dot4`` GEMV leaf (universal fallback, ``bs!=256``, ``N>16384``)."""
+    """Single-warp wave32 ``v_dot4`` GEMV leaf (universal fallback, ``bs!=256``, ``bpr<3``)."""
 
     unroll_k: int = 2
     max_split_k: int = 8
@@ -187,16 +186,34 @@ def _is_power_of_2(n: int) -> bool:
 
 
 def resolve_splitk_warps(blocks_per_row: int, target_warps_k: int) -> int:
-    """Return closest legal ``warps_k`` dividing ``blocks_per_row`` (preferring ``<= target``)."""
+    """Return closest legal ``warps_k`` (preferring static exact divisors, ``<= target``)."""
     legal = [
         wk
         for wk in _MULTIWARP_SPLITK_WARPS
         if blocks_per_row % wk == 0 and (blocks_per_row // wk) in _MULTIWARP_SPLITK_BPW
     ]
     if not legal:
+        legal = [wk for wk in _MULTIWARP_SPLITK_WARPS if blocks_per_row >= 2 * wk]
+    if not legal:
         return 0
     le = [wk for wk in legal if wk <= target_warps_k]
     return le[-1] if le else legal[0]
+
+
+def resolve_splitk_bpw(blocks_per_row: int, warps_k: int) -> int:
+    """Return static ``bpw_k`` in ``(2, 3, 4)`` when exact, else ``0`` for the general K-loop."""
+    if warps_k > 0 and blocks_per_row % warps_k == 0:
+        bpw = blocks_per_row // warps_k
+        if bpw in _MULTIWARP_SPLITK_BPW:
+            return bpw
+    return 0
+
+
+def resolve_lds_tile_b(blocks_per_row: int, rows: int) -> int:
+    """Return K-tile width: ``0`` for whole-``x_q`` LDS (``<= 32 KiB``), else ``16`` or ``32``."""
+    if blocks_per_row <= 16 or (blocks_per_row <= 32 and rows <= 4):
+        return 0
+    return 32 if rows == 1 else 16
 
 
 def clamp_lds_warps(blocks_per_row: int, num_warps: int) -> int:
@@ -390,7 +407,7 @@ def _gemv_cfg_eligible(
             allow_splitk
             and block_size == 256
             and 1 <= rows <= GEMV_MULTIWARP_MAX_ROWS
-            and 1 <= out_features <= _MULTIWARP_MAX_OUT_FEATURES
+            and out_features >= 1
             and resolve_splitk_warps(blocks_per_row, cfg.warps_k) > 0
         )
     if isinstance(cfg, AmdGemvLdsConfig):
@@ -398,9 +415,8 @@ def _gemv_cfg_eligible(
             allow_lds
             and block_size == 256
             and 1 <= rows <= GEMV_MULTIWARP_MAX_ROWS
-            and 1 <= out_features <= _MULTIWARP_MAX_OUT_FEATURES
-            and blocks_per_row in _MULTIWARP_LDS_BPR
-            and (blocks_per_row <= 16 or rows == 1)
+            and out_features >= 1
+            and blocks_per_row >= _MULTIWARP_LDS_MIN_BPR
         )
     return True
 
@@ -508,6 +524,8 @@ __all__ = [
     "match_gemv_fused_config",
     "match_gemv_max_rows",
     "resolve_arch_tuning",
+    "resolve_lds_tile_b",
+    "resolve_splitk_bpw",
     "resolve_splitk_warps",
     "validate_tuning",
 ]

@@ -1358,12 +1358,29 @@ def test_rdna4_fused_rotquant_gemv_policy_exclusions() -> None:
         (1, 8192, 2048, torch.float32, torch.float32, 1, "gemv_multiwarp"),
         (1, 2048, 8192, torch.bfloat16, None, 1, "gemv_multiwarp"),
         (1, 2048, 6144, torch.bfloat16, torch.bfloat16, 1, "gemv_multiwarp"),
+        (1, 2048, 768, torch.bfloat16, None, 1, "gemv_multiwarp"),
+        (8, 4096, 3840, torch.float16, torch.float32, 1, "gemv_multiwarp"),
+        (4, 517, 6656, torch.bfloat16, torch.bfloat16, 1, "gemv_multiwarp"),
+        (4, 39936, 6656, torch.bfloat16, torch.bfloat16, 1, "gemv_multiwarp"),
+        (1, 202752, 6656, torch.bfloat16, None, 1, "gemv_multiwarp"),
+        (6, 4640, 6656, torch.bfloat16, torch.float32, 1, "gemv_multiwarp"),
+        (1, 4096, 13056, torch.bfloat16, None, 1, "gemv_multiwarp"),
+        (4, 4096, 14336, torch.bfloat16, torch.bfloat16, 1, "gemv_multiwarp"),
+        (1, 6656, 19968, torch.bfloat16, None, 1, "gemv_multiwarp"),
+        (4, 6656, 19968, torch.bfloat16, torch.float32, 1, "gemv_multiwarp"),
+        (6, 517, 19968, torch.float16, torch.float16, 1, "gemv_multiwarp"),
+        (1, 256, 6656, torch.bfloat16, None, 1, "gemv_multiwarp"),
+        (4, 256, 19968, torch.bfloat16, torch.float32, 1, "gemv_multiwarp"),
+        (8, 256, 19968, torch.bfloat16, None, 1, "gemv_multiwarp"),
         (1, 5120, 2048, torch.bfloat16, None, 3, "gemv_multi_lds"),
         (1, 10240, 2048, torch.bfloat16, torch.bfloat16, 3, "gemv_multi_lds"),
         (1, 9216, 2048, torch.float16, torch.float32, 4, "gemv_multi_lds"),
         (4, 4096, 4096, torch.bfloat16, None, 2, "gemv_multi_lds"),
         (6, 5120, 2048, torch.bfloat16, torch.bfloat16, 3, "gemv_multi_lds"),
         (8, 4096, 4096, torch.bfloat16, None, 2, "gemv_multi_lds"),
+        (1, 39936, 6656, torch.bfloat16, torch.bfloat16, 2, "gemv_multi_lds"),
+        (4, 39936, 6656, torch.bfloat16, None, 2, "gemv_multi_lds"),
+        (1, 13312, 19968, torch.bfloat16, None, 2, "gemv_multi_lds"),
     ],
     ids=[
         "splitk-256x8192-m1-bf16",
@@ -1384,12 +1401,29 @@ def test_rdna4_fused_rotquant_gemv_policy_exclusions() -> None:
         "lds-r2-8192x2048-m1-fp32",
         "lds-r2-2048x8192-bpr32-m1",
         "lds-r2-2048x6144-bpr24-m1",
+        "lds-bpr3-k768-m1",
+        "lds-bpr15-k3840-m8",
+        "lds-bpr26-u8bscale-m4",
+        "lds-bpr26-n39936-m4",
+        "lds-bpr26-n202752-m1",
+        "lds-tiled-bpr26-m6",
+        "lds-tiled-bpr51-h2-k13056-m1",
+        "lds-tiled-bpr56-k14336-m4",
+        "lds-tiled-bpr78-k19968-m1",
+        "lds-tiled-bpr78-k19968-m4",
+        "lds-tiled-bpr78-u8bscale-m6",
+        "splitk-gen-bpr26-m1",
+        "splitk-gen-bpr78-m4",
+        "splitk-gen-bpr78-m8",
         "multi-lds-r1-qsa-qkv-m1",
         "multi-lds-r2-gdn-in-m1",
         "multi-lds-r2-qkvg-fp16-fp32bias",
         "multi-lds-r1-dual-m4",
         "multi-lds-r1-qsa-qkv-m6",
         "multi-lds-r1-dual-m8",
+        "multi-lds-n39936-bpr26-m1",
+        "multi-lds-n39936-bpr26-m4",
+        "multi-lds-tiled-bpr78-m1",
     ],
 )
 def test_rdna4_multiwarp_prepared_gemv_offline_compile_zero_spills_and_fences(
@@ -1423,14 +1457,12 @@ def test_rdna4_multiwarp_prepared_gemv_offline_compile_zero_spills_and_fences(
 def test_rdna4_multiwarp_prepared_gemv_policy_exclusions() -> None:
     target = hip_target()
     for rows, out_f, in_f, bs, num_projs in (
-        (1, 248320, 2048, 256, 1),
         (9, 2048, 4096, 256, 1),
         (1, 2048, 4096, 128, 1),
+        (1, 2048, 256, 256, 1),
         (1, 2048, 512, 256, 1),
-        (1, 2048, 768, 256, 1),
-        (2, 2048, 5120, 256, 1),
-        (1, 20480, 2048, 256, 2),
-        (2, 4096, 8192, 256, 2),
+        (8, 4640, 6656, 256, 1),
+        (8, 6656, 19968, 256, 2),
     ):
         kernels = _capture_compile_asts(
             target,
@@ -1444,6 +1476,29 @@ def test_rdna4_multiwarp_prepared_gemv_policy_exclusions() -> None:
         )
         assert "gemv_multiwarp" not in kernels, (rows, out_f, in_f, bs, num_projs)
         assert "gemv_multi_lds" not in kernels, (rows, out_f, in_f, bs, num_projs)
+
+    # Large N > 16384, arbitrary bpr >= 3, and deep-K M <= 6 now plan multi-warp LDS cleanly.
+    for rows, out_f, in_f, num_projs, expected_key in (
+        (1, 248320, 2048, 1, "gemv_multiwarp"),
+        (1, 202752, 6656, 1, "gemv_multiwarp"),
+        (1, 2048, 768, 1, "gemv_multiwarp"),
+        (4, 39936, 6656, 1, "gemv_multiwarp"),
+        (1, 6656, 19968, 1, "gemv_multiwarp"),
+        (6, 6656, 19968, 1, "gemv_multiwarp"),
+        (1, 39936, 6656, 2, "gemv_multi_lds"),
+        (4, 13312, 19968, 2, "gemv_multi_lds"),
+    ):
+        kernels = _capture_compile_asts(
+            target,
+            rows=rows,
+            out_features=out_f,
+            input_features=in_f,
+            block_size=256,
+            input_dtype=torch.bfloat16,
+            num_sms=32,
+            num_projs=num_projs,
+        )
+        assert expected_key in kernels, (rows, out_f, in_f, num_projs)
 
     # Multi-warp N/SM rule tiers scale with WGP count across RDNA4 SKUs.
     for arch, num_wgps, out_f, in_f, expected_name in (
@@ -1488,6 +1543,7 @@ def test_rdna4_multiwarp_prepared_gemv_policy_exclusions() -> None:
         (1, 512, 4096, 256, 1),
         (4, 4096, 2688, 128, 1),
         (1, 64, 65536, 256, 1),
+        (4, 6656, 19968, 256, 1),
         (32, 4096, 2048, 256, 1),
         (16, 128, 256, 32, 1),
         (4, 2048, 2048, 256, 3),
@@ -1497,6 +1553,7 @@ def test_rdna4_multiwarp_prepared_gemv_policy_exclusions() -> None:
         "m1-narrow-bs256-uniform",
         "m4-bs128-uniform",
         "m1-splitk-uniform",
+        "m4-tiled-bpr78-uniform",
         "m32-gemm-uniform",
         "m16-bs32-decode-uniform",
         "m4-multi3-uniform",
