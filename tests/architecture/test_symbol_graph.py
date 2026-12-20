@@ -167,78 +167,100 @@ def _attr_chain(node: ast.Attribute) -> tuple[str, ...] | None:
     return None
 
 
+def _scope_header_exprs(
+    sub: ast.Module | ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef,
+) -> list[ast.AST]:
+    if isinstance(sub, ast.Module):
+        return []
+    if isinstance(sub, ast.ClassDef):
+        return [
+            *sub.decorator_list,
+            *sub.bases,
+            *(kw.value for kw in sub.keywords),
+            *sub.type_params,
+        ]
+    all_args = (
+        *sub.args.posonlyargs,
+        *sub.args.args,
+        *sub.args.kwonlyargs,
+        *(a for a in (sub.args.vararg, sub.args.kwarg) if a is not None),
+    )
+    return [
+        *sub.decorator_list,
+        *sub.args.defaults,
+        *(d for d in sub.args.kw_defaults if d is not None),
+        *(a.annotation for a in all_args if a.annotation is not None),
+        *([sub.returns] if sub.returns is not None else []),
+        *sub.type_params,
+    ]
+
+
 def _extract_refs(
     node: ast.AST, module: str, base_bindings: dict[str, str], pkg_parts: list[str]
-) -> tuple[set[str], set[str]]:
-    """Return ``(qualified_symbol_refs, attr_names)`` referenced inside ``node``."""
+) -> tuple[set[str], set[str], set[str]]:
+    """Return ``(qualified_symbol_refs, attr_names, value_refs)`` referenced inside ``node``."""
     top_refs: set[str] = set()
     attr_names: set[str] = set()
+    value_refs: set[str] = set()
 
-    def visit(sub: ast.AST, bindings: dict[str, str]) -> None:
-        if isinstance(sub, ast.Module):
-            mod_bindings = _bind_scope(sub.body, bindings, pkg_parts)
-            for stmt in sub.body:
-                visit(stmt, mod_bindings)
-            return
-        if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            all_args = (
-                *sub.args.posonlyargs,
-                *sub.args.args,
-                *sub.args.kwonlyargs,
-                *(a for a in (sub.args.vararg, sub.args.kwarg) if a is not None),
-            )
-            for expr in (
-                *sub.decorator_list,
-                *sub.args.defaults,
-                *(d for d in sub.args.kw_defaults if d is not None),
-                *(a.annotation for a in all_args if a.annotation is not None),
-                *([sub.returns] if sub.returns is not None else []),
-                *sub.type_params,
-            ):
+    def visit(sub: ast.AST, bindings: dict[str, str], *, in_attr_value: bool = False) -> None:
+        if isinstance(sub, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            for expr in _scope_header_exprs(sub):
                 visit(expr, bindings)
-            fn_bindings = _bind_scope(sub.body, bindings, pkg_parts)
+            inner = _bind_scope(sub.body, bindings, pkg_parts)
             for stmt in sub.body:
-                visit(stmt, fn_bindings)
-            return
-        if isinstance(sub, ast.ClassDef):
-            for expr in (
-                *sub.decorator_list,
-                *sub.bases,
-                *(kw.value for kw in sub.keywords),
-                *sub.type_params,
-            ):
-                visit(expr, bindings)
-            cls_bindings = _bind_scope(sub.body, bindings, pkg_parts)
-            for stmt in sub.body:
-                visit(stmt, cls_bindings)
+                visit(stmt, inner)
             return
         if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load):
-            top_refs.add(bindings.get(sub.id, f"{module}:{sub.id}"))
-        elif isinstance(sub, ast.Attribute) and isinstance(sub.ctx, ast.Load):
-            attr_names.add(sub.attr)
-            if (chain := _attr_chain(sub)) is not None:
-                _record_attr_chain(chain, bindings, module, top_refs)
+            ref = bindings.get(sub.id, f"{module}:{sub.id}")
+            top_refs.add(ref)
+            if not in_attr_value:
+                value_refs.add(ref)
+            return
+        if isinstance(sub, ast.Attribute):
+            if isinstance(sub.ctx, ast.Load):
+                attr_names.add(sub.attr)
+                if (chain := _attr_chain(sub)) is not None:
+                    _record_attr_chain(
+                        chain,
+                        bindings,
+                        module,
+                        top_refs,
+                        value_refs=None if in_attr_value else value_refs,
+                    )
+            visit(sub.value, bindings, in_attr_value=True)
+            return
         for child in ast.iter_child_nodes(sub):
             visit(child, bindings)
 
     visit(node, base_bindings)
-    return top_refs, attr_names
+    return top_refs, attr_names, value_refs
 
 
 def _record_attr_chain(
-    chain: tuple[str, ...], bindings: dict[str, str], module: str, top_refs: set[str]
+    chain: tuple[str, ...],
+    bindings: dict[str, str],
+    module: str,
+    top_refs: set[str],
+    *,
+    value_refs: set[str] | None = None,
 ) -> None:
     head, *tail = chain
+    added: list[str]
     if (bound := bindings.get(head)) is None:
-        top_refs.add(f"{module}:{'.'.join(chain)}")
-        return
-    if ":" in bound:
-        top_refs.add(f"{bound}.{'.'.join(tail)}")
-        top_refs.add(f"{bound.replace(':', '.')}:{'.'.join(tail)}")
+        added = [f"{module}:{'.'.join(chain)}"]
+    elif ":" in bound:
+        added = [
+            f"{bound}.{'.'.join(tail)}",
+            f"{bound.replace(':', '.')}:{'.'.join(tail)}",
+        ]
     elif len(tail) == 1:
-        top_refs.add(f"{bound}:{tail[0]}")
+        added = [f"{bound}:{tail[0]}"]
     else:
-        top_refs.add(f"{bound}.{'.'.join(tail[:-1])}:{tail[-1]}")
+        added = [f"{bound}.{'.'.join(tail[:-1])}:{tail[-1]}"]
+    top_refs.update(added)
+    if value_refs is not None:
+        value_refs.update(added)
 
 
 def _is_all_assignment(stmt: ast.stmt) -> bool:
@@ -526,9 +548,10 @@ def _is_method_hook_decorator(dec: ast.expr, bindings: dict[str, str], module: s
 
 def _collect_external_dir_refs(
     repo_root: Path, dirs: Iterable[Path], pkg: str
-) -> tuple[set[str], set[str]]:
+) -> tuple[set[str], set[str], set[str]]:
     top_refs: set[str] = set()
     attr_refs: set[str] = set()
+    val_refs: set[str] = set()
     pkg_prefixes = (f"{pkg}.", f"{pkg}:")
     for directory in dirs:
         if not directory.is_dir():
@@ -539,12 +562,13 @@ def _collect_external_dir_refs(
             parts = rel.parts[:-1] if is_init else rel.with_suffix("").parts
             pkg_parts = list(parts if is_init else parts[:-1])
             tree = parse_file_ast(path)
-            rt, ra = _extract_refs(tree, ".".join(parts), {}, pkg_parts)
+            rt, ra, rv = _extract_refs(tree, ".".join(parts), {}, pkg_parts)
             imp_mods = _collect_imported_modules(tree.body, pkg_parts, pkg)
             if imp_mods or any(r == pkg or r.startswith(pkg_prefixes) for r in rt):
                 top_refs |= rt | imp_mods
                 attr_refs |= ra
-    return top_refs, attr_refs
+                val_refs |= rv
+    return top_refs, attr_refs, val_refs
 
 
 def _collect_public_exports(mod_name: str, tree: ast.Module, root_top_refs: set[str]) -> set[str]:
@@ -576,29 +600,31 @@ class _GraphIndex:
     modules: set[str]
     alias_edges: dict[str, str]
     seams_by_id: set[str]
-    symbol_refs: dict[str, tuple[set[str], set[str]]]
+    symbol_refs: dict[str, tuple[set[str], set[str], set[str]]]
     mod_symbols: dict[str, dict[str, str]]
     mod_imports: dict[str, set[str]]
-    mod_top_refs: dict[str, tuple[set[str], set[str]]]
+    mod_top_refs: dict[str, tuple[set[str], set[str], set[str]]]
     method_owner: dict[str, str]
     cls_methods: dict[str, dict[str, tuple[str, bool]]]
     initial_roots: set[str]
     passthroughs: dict[str, str]
 
-    def add_refs(self, sid: str, rt: set[str], ra: set[str]) -> None:
+    def add_refs(self, sid: str, rt: set[str], ra: set[str], rv: set[str]) -> None:
         if sid in self.symbol_refs:
             self.symbol_refs[sid][0].update(rt)
             self.symbol_refs[sid][1].update(ra)
+            self.symbol_refs[sid][2].update(rv)
         else:
-            self.symbol_refs[sid] = (set(rt), set(ra))
+            self.symbol_refs[sid] = (set(rt), set(ra), set(rv))
 
-    def add_mod_top(self, mod_name: str, rt: set[str], ra: set[str]) -> None:
+    def add_mod_top(self, mod_name: str, rt: set[str], ra: set[str], rv: set[str]) -> None:
         entry = self.mod_top_refs.get(mod_name)
         if entry is None:
-            self.mod_top_refs[mod_name] = (set(rt), set(ra))
+            self.mod_top_refs[mod_name] = (set(rt), set(ra), set(rv))
         else:
             entry[0].update(rt)
             entry[1].update(ra)
+            entry[2].update(rv)
 
 
 @dataclass(slots=True)
@@ -608,6 +634,7 @@ class _ReachState:
     reachable: set[str]
     reachable_mods: set[str]
     expanded_mods: set[str]
+    value_mods: set[str]
     seen_attrs: set[str]
     queue: deque[str]
 
@@ -621,6 +648,29 @@ def _mark_module_reachable(mod_name: str, state: _ReachState) -> None:
         cur = cur.rsplit(".", 1)[0]
 
 
+def _record_value_mod(ref: str, state: _ReachState) -> None:
+    graph = state.graph
+    for target in _resolve_aliases(ref, graph.alias_edges):
+        if target in graph.modules:
+            state.value_mods.add(target)
+        elif ":" in target:
+            mod_part, sym_part = target.split(":", 1)
+            if (submod := f"{mod_part}.{sym_part}") in graph.modules:
+                state.value_mods.add(submod)
+
+
+def _activate_dotted_ref(mod_part: str, sym_part: str, state: _ReachState) -> None:
+    graph = state.graph
+    head_part, rest_part = sym_part.split(".", 1)
+    if (submod_head := f"{mod_part}.{head_part}") in graph.modules:
+        _activate_ref(f"{submod_head}:{rest_part}", state)
+    if (alias_target := graph.alias_edges.get(f"{mod_part}:{head_part}")) is not None:
+        if ":" in alias_target:
+            _activate_ref(f"{alias_target}.{rest_part}", state)
+        if (target_mod := alias_target.replace(":", ".")) in graph.modules:
+            _activate_ref(f"{target_mod}:{rest_part}", state)
+
+
 def _activate_ref(ref: str, state: _ReachState) -> None:
     if ref in state.visited:
         return
@@ -632,14 +682,12 @@ def _activate_ref(ref: str, state: _ReachState) -> None:
         _activate_ref(target, state)
     if ":" in ref:
         mod_part, sym_part = ref.split(":", 1)
+        if mod_part in graph.modules:
+            _mark_module_reachable(mod_part, state)
         if (submod := f"{mod_part}.{sym_part}") in graph.modules:
             _mark_module_reachable(submod, state)
         if "." in sym_part:
-            cls_part, meth_part = sym_part.split(".", 1)
-            if (cls_target := graph.alias_edges.get(f"{mod_part}:{cls_part}")) is not None and (
-                ":" in cls_target
-            ):
-                _activate_ref(f"{cls_target}.{meth_part}", state)
+            _activate_dotted_ref(mod_part, sym_part, state)
     if (owner := graph.method_owner.get(ref)) is not None:
         _activate_ref(owner, state)
     if ref in graph.symbol_refs and ref not in state.reachable:
@@ -657,10 +705,12 @@ def _expand_reachable_modules(state: _ReachState) -> bool:
         for imp_mod in state.graph.mod_imports.get(mod_name, ()):
             _mark_module_reachable(imp_mod, state)
         if (top := state.graph.mod_top_refs.get(mod_name)) is not None:
-            rt, ra = top
+            rt, ra, rv = top
             state.seen_attrs |= ra
             for ref in rt:
                 _activate_ref(ref, state)
+            for vref in rv:
+                _record_value_mod(vref, state)
     return True
 
 
@@ -671,8 +721,8 @@ def _activate_discovered_symbols(state: _ReachState) -> None:
         for mid, (mname, is_hook) in meths.items():
             if mid not in state.reachable and (is_hook or mname in state.seen_attrs):
                 _activate_ref(mid, state)
-    for rmod in list(state.reachable_mods):
-        for sid, sname in state.graph.mod_symbols.get(rmod, {}).items():
+    for vmod in list(state.value_mods):
+        for sid, sname in state.graph.mod_symbols.get(vmod, {}).items():
             if sid not in state.reachable and sname in state.seen_attrs:
                 _activate_ref(sid, state)
 
@@ -682,6 +732,7 @@ def _propagate_reachability(
     *,
     seed_refs: set[str],
     seed_attrs: set[str],
+    seed_value_refs: set[str],
     public_class_ids: set[str],
 ) -> set[str]:
     state = _ReachState(
@@ -690,11 +741,14 @@ def _propagate_reachability(
         reachable=set(),
         reachable_mods=set(),
         expanded_mods=set(),
+        value_mods=set(),
         seen_attrs=set(seed_attrs),
         queue=deque(),
     )
     for ref in seed_refs:
         _activate_ref(ref, state)
+    for vref in seed_value_refs:
+        _record_value_mod(vref, state)
     for cid in public_class_ids:
         for mid, (mname, _) in graph.cls_methods.get(cid, {}).items():
             if not mname.startswith("_"):
@@ -702,9 +756,11 @@ def _propagate_reachability(
 
     while state.queue or (state.reachable_mods - state.expanded_mods):
         while state.queue:
-            rt, ra = graph.symbol_refs[state.queue.popleft()]
+            rt, ra, rv = graph.symbol_refs[state.queue.popleft()]
             for ref in rt:
                 _activate_ref(ref, state)
+            for vref in rv:
+                _record_value_mod(vref, state)
             state.seen_attrs |= ra
         _expand_reachable_modules(state)
         _activate_discovered_symbols(state)
@@ -753,26 +809,25 @@ def _record_class_stmt(
     is_seam = cid in graph.seams_by_id
     cls_rt: set[str] = set()
     cls_ra: set[str] = set()
+    cls_rv: set[str] = set()
     body_rt: set[str] = set()
-    for expr in (
-        *stmt.decorator_list,
-        *stmt.bases,
-        *(kw.value for kw in stmt.keywords),
-        *stmt.type_params,
-    ):
-        rt, ra = _extract_refs(expr, mod_name, mod.bindings, mod.pkg_parts)
+    for expr in _scope_header_exprs(stmt):
+        rt, ra, rv = _extract_refs(expr, mod_name, mod.bindings, mod.pkg_parts)
         cls_rt |= rt
         cls_ra |= ra
+        cls_rv |= rv
     for item in stmt.body:
         if not isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            rt, ra = _extract_refs(item, mod_name, mod.bindings, mod.pkg_parts)
+            rt, ra, rv = _extract_refs(item, mod_name, mod.bindings, mod.pkg_parts)
             body_rt |= rt
             cls_ra |= ra
+            cls_rv |= rv
             continue
-        m_rt, m_ra = _extract_refs(item, mod_name, mod.bindings, mod.pkg_parts)
+        m_rt, m_ra, m_rv = _extract_refs(item, mod_name, mod.bindings, mod.pkg_parts)
         if item.name.startswith("__") and item.name.endswith("__"):
             cls_rt |= m_rt
             cls_ra |= m_ra
+            cls_rv |= m_rv
             continue
         mid = f"{mod_name}:{stmt.name}.{item.name}"
         is_hook = (
@@ -784,7 +839,7 @@ def _record_class_stmt(
                 for dec in item.decorator_list
             )
         )
-        graph.add_refs(mid, m_rt, m_ra)
+        graph.add_refs(mid, m_rt, m_ra, m_rv)
         graph.method_owner[mid] = cid
         prev = graph.cls_methods[cid].get(mid)
         graph.cls_methods[cid][mid] = (item.name, is_hook or (prev is not None and prev[1]))
@@ -799,7 +854,7 @@ def _record_class_stmt(
             if r.startswith(mod_prefix)
             and f"{cid}.{(name := r.removeprefix(mod_prefix))}" in cid_methods
         }
-    graph.add_refs(cid, cls_rt, cls_ra)
+    graph.add_refs(cid, cls_rt, cls_ra, cls_rv)
     graph.mod_symbols[mod_name][cid] = stmt.name
 
 
@@ -866,17 +921,17 @@ def _index_module_symbols(
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
             sid = f"{mod_name}:{stmt.name}"
             if any(_is_registrar_decorator(dec) for dec in stmt.decorator_list):
-                graph.add_mod_top(mod_name, {sid}, set())
-            rt, ra = _extract_refs(stmt, mod_name, mod.bindings, mod.pkg_parts)
-            graph.add_refs(sid, rt, ra)
+                graph.add_mod_top(mod_name, {sid}, set(), set())
+            rt, ra, rv = _extract_refs(stmt, mod_name, mod.bindings, mod.pkg_parts)
+            graph.add_refs(sid, rt, ra, rv)
             graph.mod_symbols[mod_name][sid] = stmt.name
             if pt := _is_pure_passthrough(stmt, is_method=False, local_fn_arities=local_fn_arities):
                 graph.passthroughs[sid] = pt
         elif isinstance(stmt, ast.ClassDef):
             _record_class_stmt(stmt, mod_name=mod_name, mod=mod, graph=graph)
         else:
-            rt, ra = _extract_refs(stmt, mod_name, mod.bindings, mod.pkg_parts)
-            graph.add_mod_top(mod_name, rt, ra)
+            rt, ra, rv = _extract_refs(stmt, mod_name, mod.bindings, mod.pkg_parts)
+            graph.add_mod_top(mod_name, rt, ra, rv)
     return exports
 
 
@@ -924,8 +979,12 @@ def analyze_symbol_graph(
         initial_roots=set(),
         passthroughs={},
     )
-    prod_top_refs, prod_attr_refs = _collect_external_dir_refs(repo_root, prod_external_dirs, pkg)
-    test_top_refs, test_attr_refs = _collect_external_dir_refs(repo_root, test_dirs, pkg)
+    prod_top_refs, prod_attr_refs, prod_val_refs = _collect_external_dir_refs(
+        repo_root, prod_external_dirs, pkg
+    )
+    test_top_refs, test_attr_refs, test_val_refs = _collect_external_dir_refs(
+        repo_root, test_dirs, pkg
+    )
     public_exports: set[str] = set()
     for mod_name, mod in sorted(modules.items()):
         public_exports |= _index_module_symbols(
@@ -941,12 +1000,14 @@ def analyze_symbol_graph(
         graph,
         seed_refs=graph.initial_roots | prod_top_refs,
         seed_attrs=prod_attr_refs,
+        seed_value_refs=prod_val_refs,
         public_class_ids=public_class_ids,
     )
     all_reachable = _propagate_reachability(
         graph,
         seed_refs=graph.initial_roots | prod_top_refs | test_top_refs,
         seed_attrs=prod_attr_refs | test_attr_refs,
+        seed_value_refs=prod_val_refs | test_val_refs,
         public_class_ids=public_class_ids,
     )
     unreachable = tuple(
@@ -1044,6 +1105,27 @@ def test_symbol_graph_detectors_catch_violations(tmp_path: Path) -> None:
         "def dead_reference() -> int:\n    return 0\n",
         encoding="utf-8",
     )
+    (src / "_mod_a.py").write_text(
+        "FLAG = 0\n\ndef live_a() -> int:\n    return 1\n\n"
+        "def shared_name() -> int:\n    return 2\n",
+        encoding="utf-8",
+    )
+    (src / "_mod_b.py").write_text(
+        "def shared_name() -> int:\n    return 3\n",
+        encoding="utf-8",
+    )
+    (src / "_mod_c.py").write_text(
+        "def fn_from() -> int:\n    return 5\n\ndef fn_imp() -> int:\n    return 6\n",
+        encoding="utf-8",
+    )
+    (src / "_pkg_reexport.py").write_text(
+        "import mini._mod_c as m_imp\nfrom . import _mod_c as m_from\n",
+        encoding="utf-8",
+    )
+    (src / "_mod_val.py").write_text(
+        "def via_value() -> int:\n    return 4\n",
+        encoding="utf-8",
+    )
     (src / "_api.py").write_text(
         dedent(
             """
@@ -1051,7 +1133,7 @@ def test_symbol_graph_detectors_catch_violations(tmp_path: Path) -> None:
             from typing import Protocol, runtime_checkable
             from typing import runtime_checkable as rc
 
-            from . import sub
+            from . import _mod_a, _mod_b, _mod_val, _pkg_reexport, sub
 
             @runtime_checkable
             class PublicProto(Protocol):
@@ -1131,8 +1213,22 @@ def test_symbol_graph_detectors_catch_violations(tmp_path: Path) -> None:
             def _op_fake(x: int) -> int:
                 return _fake_helper(x)
 
+            def _get_val_mod():
+                return _mod_val
+
             def public_fn(x: int) -> int:
-                _ = (DataLeaf(1, 2, 3), BehDeep(), DeepViaSubpkg(), passthrough_fn(x))
+                _mod_a.FLAG = 1
+                _ = (
+                    DataLeaf(1, 2, 3),
+                    BehDeep(),
+                    DeepViaSubpkg(),
+                    passthrough_fn(x),
+                    _mod_a.live_a(),
+                    _mod_b.shared_name(),
+                    _pkg_reexport.m_from.fn_from(),
+                    _pkg_reexport.m_imp.fn_imp(),
+                    _get_val_mod().via_value(),
+                )
                 return PublicObj().live_method(x)
             """
         ).lstrip(),
@@ -1156,6 +1252,14 @@ def test_symbol_graph_detectors_catch_violations(tmp_path: Path) -> None:
     assert "mini._api:PublicObj._dead_method" in report.unreachable_symbols
     assert "mini._dead_unimported:_never_called" in report.unreachable_symbols
     assert "mini.reference:dead_reference" in report.unreachable_symbols
+    assert "mini._mod_a:shared_name" in report.unreachable_symbols
+    assert "mini._mod_a:live_a" not in report.unreachable_symbols
+    assert "mini._mod_b:shared_name" not in report.unreachable_symbols
+    assert "mini._mod_c:fn_from" not in report.unreachable_symbols
+    assert "mini._mod_c:fn_imp" not in report.unreachable_symbols
+    assert "mini.sub.mod:SubBase" not in report.unreachable_symbols
+    assert "mini.sub.mod:SubMid" not in report.unreachable_symbols
+    assert "mini._mod_val:via_value" not in report.unreachable_symbols
     assert "mini._api:test_only_helper" not in report.unreachable_symbols
     assert "mini._api:test_only_helper" in report.test_only_symbols
     assert "mini._api:_op_fake" not in report.unreachable_symbols
