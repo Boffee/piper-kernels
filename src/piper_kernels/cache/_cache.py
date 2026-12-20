@@ -1,56 +1,64 @@
-"""Caller-owned tiered slab descriptors, storage specs, ``SlotCache``, and ``SlotDirectory``."""
+"""Caller-owned ``SlotDirectory`` (EWMA & S3-FIFO) and ``HostMailbox`` handles."""
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import MISSING, dataclass
 from dataclasses import fields as dataclass_fields
 from typing import Literal
 
 import torch
 
+from piper_kernels._validation import INT64_MAX
+
+from ._slot_cache.contracts import (
+    HOST_MAILBOX_ALIGNMENT,
+    HOST_MAILBOX_OFF_ACK_SEQ,
+    HOST_MAILBOX_OFF_DONE_SEQ,
+    HOST_MAILBOX_OFF_FETCH_ITEMS,
+    HOST_MAILBOX_OFF_FLAGS,
+    HOST_MAILBOX_OFF_FREE_GEN,
+    HOST_MAILBOX_OFF_NUM_EVICT,
+    HOST_MAILBOX_OFF_NUM_FETCH,
+    HOST_MAILBOX_OFF_NUM_SLABS,
+    HOST_MAILBOX_OFF_REQ_SEQ,
+    HOST_MAILBOX_OFF_STATUS,
+    HOST_MAILBOX_OFF_TAG,
+    HOST_MAILBOX_STATE_ELEMENTS,
+)
 from ._slot_cache.validation import (
     EWMA_META_LEN,
     INT32_MAX,
     S3_FIFO_META_LEN,
     SLOT_BYTES_ALIGNMENT,
+    default_mailbox_timeout_ns,
     ewma_state_len,
+    host_mailbox_slot_layout,
     is_fake_or_compiling,
     reject_autograd,
     require_int_in_range,
     require_strided,
     require_supported_device,
+    resolve_device_arg,
     s3_fifo_ring_layout,
     s3_fifo_state_len,
     validate_cache_storage_disjoint,
     validate_directory_tensor,
     validate_directory_tier_counts,
-    validate_slab_side,
+    validate_host_mailbox_specs_args,
     validate_slot_range_int32,
 )
 
 CachePolicy = Literal["ewma", "s3_fifo"]
 
-_SUPPORTED_POLICIES: tuple[CachePolicy, ...] = ("ewma", "s3_fifo")
-_SUPPORTED_SLOT_CACHE_POLICIES: tuple[CachePolicy, ...] = ("s3_fifo",)
-_SUPPORTED_DIRECTORY_POLICIES: tuple[CachePolicy, ...] = ("ewma",)
-
-S3_FIFO_DIRECTORY_FIELDS: tuple[str, ...] = (
-    "item_to_slot",
-    "item_to_host",
-    "slot_to_item",
-    "scratch_items",
+_BASE_FIELDS: tuple[str, ...] = ("item_to_slot", "slot_to_item", "scratch_items")
+EWMA_SLOT_DIRECTORY_FIELDS: tuple[str, ...] = (*_BASE_FIELDS, "ewma", "ewma_state")
+S3_FIFO_SLOT_DIRECTORY_FIELDS: tuple[str, ...] = (
+    *_BASE_FIELDS,
     "step",
     "s3_state",
     "s3_flags",
     "s3_stamp",
-)
-EWMA_SLOT_DIRECTORY_FIELDS: tuple[str, ...] = (
-    "item_to_slot",
-    "slot_to_item",
-    "scratch_items",
-    "ewma",
-    "ewma_state",
 )
 
 
@@ -73,62 +81,6 @@ def _construct_frozen[T](
     return inst
 
 
-def _validate_wrapped_directory_tensors(
-    tensors: Mapping[str, torch.Tensor],
-    *,
-    fields: tuple[str, ...],
-    specs: SlotCacheSpecs | SlotDirectorySpecs,
-    slot_base: int,
-    owner: str,
-    extra_tensors: tuple[torch.Tensor | None, ...] = (),
-) -> tuple[int, torch.device, bool]:
-    resolved_base = require_int_in_range(slot_base, name="slot_base", minimum=0, maximum=INT32_MAX)
-    validate_slot_range_int32(resolved_base, specs.num_resident + specs.num_scratch)
-    missing = [k for k in fields if k not in tensors]
-    extra = [k for k in tensors if k not in fields]
-    if missing or extra:
-        raise ValueError(f"{owner} tensor mismatch: missing={missing}, extra={extra}")
-    device = require_strided(tensors["item_to_slot"], name="item_to_slot").device
-    if device.type not in ("cuda", "meta"):
-        raise ValueError(f"{owner} tensors must be on a CUDA/ROCm GPU or meta device, got {device}")
-    all_t: tuple[torch.Tensor | None, ...] = (*tensors.values(), *extra_tensors)
-    fake = is_fake_or_compiling(all_t)
-    reject_autograd(*all_t, operator=owner)
-    for name, (shape, dtype) in specs.tensors.items():
-        validate_directory_tensor(
-            tensors[name],
-            name=name,
-            device=device,
-            dtype=dtype,
-            expected_shape=shape,
-            check_mutable=False,
-        )
-    return resolved_base, device, fake
-
-
-def _validate_policy(
-    policy: object, *, supported: tuple[CachePolicy, ...], owner: str
-) -> CachePolicy:
-    if policy not in _SUPPORTED_POLICIES:
-        raise ValueError(f"policy must be one of {_SUPPORTED_POLICIES}, got {policy!r}")
-    if policy not in supported:
-        raise ValueError(f"{owner} currently supports policy in {supported}, got {policy!r}")
-    return policy
-
-
-def _validate_slot_specs_dims(
-    *, num_items: int, num_resident: int, num_scratch: int
-) -> tuple[int, int, int]:
-    n_items = require_int_in_range(num_items, name="num_items", minimum=1, maximum=INT32_MAX)
-    n_res = require_int_in_range(num_resident, name="num_resident", minimum=0, maximum=INT32_MAX)
-    n_scr = require_int_in_range(num_scratch, name="num_scratch", minimum=0, maximum=INT32_MAX)
-    if n_res + n_scr == 0:
-        raise ValueError("num_resident + num_scratch must be >= 1")
-    if n_res + n_scr > INT32_MAX:
-        raise ValueError(f"num_resident + num_scratch ({n_res + n_scr}) must fit in signed int32")
-    return n_items, n_res, n_scr
-
-
 def _validate_initial_ids(
     raw_items: Sequence[int] | torch.Tensor,
     *,
@@ -137,7 +89,7 @@ def _validate_initial_ids(
     num_items: int,
 ) -> tuple[list[int], set[int]]:
     if isinstance(raw_items, torch.Tensor):
-        reject_autograd(raw_items, operator="SlotCache.empty")
+        reject_autograd(raw_items, operator="SlotDirectory.empty")
         if raw_items.dtype not in (
             torch.int8,
             torch.uint8,
@@ -189,154 +141,12 @@ def _clear_slot_owners(
     owners.fill_(-1)
 
 
-def _apply_initial_resident_list(
-    *,
-    item_to_slot: torch.Tensor,
-    slot_to_item: torch.Tensor,
-    slot_base: int,
-    res_list: list[int],
-    device: torch.device,
-) -> list[int]:
-    if res_list:
-        slot_to_item[: len(res_list)].copy_(
-            torch.tensor(res_list, dtype=torch.int32, device=device)
-        )
-    used_slots = [idx for idx, item in enumerate(res_list) if item >= 0]
-    if used_slots:
-        res_items = torch.tensor(
-            [res_list[s] for s in used_slots], dtype=torch.int64, device=device
-        )
-        slots = torch.tensor(used_slots, dtype=torch.int32, device=device)
-        item_to_slot.index_copy_(0, res_items, slots + slot_base)
-    return used_slots
-
-
-@dataclass(frozen=True, slots=True)
-class TieredSlab:
-    """Paired ``(pinned host, device)`` ``uint8`` byte slab for inclusive UVA slot transport."""
-
-    host: torch.Tensor
-    device: torch.Tensor
-    host_offsets: torch.Tensor | None = None
-    device_offsets: torch.Tensor | None = None
-    slot_bytes: int | None = None
-
-    def __post_init__(self) -> None:
-        tensors = (self.host, self.device, self.host_offsets, self.device_offsets)
-        fake = is_fake_or_compiling(tensors)
-        reject_autograd(*tensors, operator="TieredSlab")
-        _, _, _, host_bytes, _ = validate_slab_side(
-            self.host,
-            self.host_offsets,
-            name="TieredSlab.host",
-            expected_device_type="cpu",
-            expected_device=None,
-            slot_bytes=self.slot_bytes,
-            expected_slots=None,
-            require_pinned=True,
-            check_mutable=False,
-            is_fake=fake,
-        )
-        dev = self.device.device
-        if dev.type not in ("cuda", "meta"):
-            raise ValueError(f"TieredSlab.device must be a CUDA/ROCm GPU or meta tensor, got {dev}")
-        _, _, _, dev_bytes, _ = validate_slab_side(
-            self.device,
-            self.device_offsets,
-            name="TieredSlab.device",
-            expected_device_type=dev.type,
-            expected_device=dev,
-            slot_bytes=host_bytes if self.slot_bytes is None else self.slot_bytes,
-            expected_slots=None,
-            require_pinned=False,
-            check_mutable=False,
-            is_fake=fake,
-        )
-        if host_bytes != dev_bytes:
-            raise ValueError(
-                f"TieredSlab host slot_bytes ({host_bytes}) must match device ({dev_bytes})"
-            )
-        if self.host_offsets is not None and self.host_offsets.device != dev:
-            raise ValueError(
-                f"TieredSlab.host_offsets must reside on {dev}, got {self.host_offsets.device}"
-            )
-        if self.device_offsets is not None and self.device_offsets.device != dev:
-            raise ValueError(
-                f"TieredSlab.device_offsets must reside on {dev}, got {self.device_offsets.device}"
-            )
-
-    @property
-    def resolved_slot_bytes(self) -> int:
-        if self.slot_bytes is not None:
-            return self.slot_bytes
-        return int(self.device.shape[1])
-
-    @property
-    def num_host_slots(self) -> int:
-        return int(
-            self.host_offsets.shape[0] if self.host_offsets is not None else self.host.shape[0]
-        )
-
-    @property
-    def num_device_slots(self) -> int:
-        return int(
-            self.device_offsets.shape[0]
-            if self.device_offsets is not None
-            else self.device.shape[0]
-        )
-
-
-@dataclass(frozen=True, slots=True)
-class SlotCacheSpecs:
-    """Exact shapes and dtypes for caller-owned ``SlotCache`` directory tensors."""
-
-    num_items: int
-    num_resident: int
-    num_scratch: int
-    policy: CachePolicy
-    tensors: dict[str, tuple[tuple[int, ...], torch.dtype]]
-
-
-def slot_cache_storage_specs(
-    *,
-    num_items: int,
-    num_resident: int,
-    num_scratch: int = 0,
-    policy: CachePolicy = "s3_fifo",
-) -> SlotCacheSpecs:
-    """Return exact tensor shapes and dtypes for caller-allocated ``SlotCache`` directory state."""
-    resolved_policy = _validate_policy(
-        policy, supported=_SUPPORTED_SLOT_CACHE_POLICIES, owner="SlotCache"
-    )
-    n_items, n_res, n_scr = _validate_slot_specs_dims(
-        num_items=num_items, num_resident=num_resident, num_scratch=num_scratch
-    )
-    spec_tensors: dict[str, tuple[tuple[int, ...], torch.dtype]] = {
-        "item_to_slot": ((n_items,), torch.int32),
-        "item_to_host": ((n_items,), torch.int32),
-        "slot_to_item": ((n_res,), torch.int32),
-        "scratch_items": ((n_scr,), torch.int32),
-        "step": ((1,), torch.int64),
-        "s3_state": ((s3_fifo_state_len(n_items, n_res),), torch.int32),
-        "s3_flags": ((n_items,), torch.uint8),
-        "s3_stamp": ((n_res,), torch.int64),
-    }
-    return SlotCacheSpecs(
-        num_items=n_items,
-        num_resident=n_res,
-        num_scratch=n_scr,
-        policy=resolved_policy,
-        tensors=spec_tensors,
-    )
-
-
 def _reset_s3_fifo_state_empty(s3_state: torch.Tensor, *, num_resident: int) -> None:
     """Reset packed S3-FIFO state to an all-free stack using traceable device ops."""
     s3_state.fill_(-1)
     s3_state[:S3_FIFO_META_LEN].zero_()
     if num_resident > 0:
         free_off = S3_FIFO_META_LEN
-        # Push free slots in descending order so stack pops yield ascending slots 0, 1, 2, ...
         s3_state[free_off : free_off + num_resident].copy_(
             torch.arange(num_resident - 1, -1, -1, dtype=torch.int32, device=s3_state.device)
         )
@@ -344,9 +154,14 @@ def _reset_s3_fifo_state_empty(s3_state: torch.Tensor, *, num_resident: int) -> 
 
 
 def _init_s3_fifo_state(
-    s3_state: torch.Tensor, *, num_resident: int, used_slots: list[int]
+    policy_tensors: tuple[torch.Tensor, ...],
+    *,
+    num_resident: int,
+    res_list: list[int] | None,
+    used_slots: list[int],
 ) -> None:
-    """Populate packed S3-FIFO meta, free stack, Main/Small rings, and ghost_pos."""
+    del res_list
+    s3_state = policy_tensors[1]
     if not used_slots:
         _reset_s3_fifo_state_empty(s3_state, num_resident=num_resident)
         return
@@ -391,361 +206,90 @@ def _init_s3_fifo_state(
     s3_state[:S3_FIFO_META_LEN].copy_(torch.tensor(meta, dtype=torch.int32, device=dev))
 
 
-def _populate_initial_mappings(
-    cache: SlotCache,
-    initial_resident_items: Sequence[int] | torch.Tensor | None,
-    initial_host_items: Sequence[int] | torch.Tensor | None,
-) -> None:
-    dev = cache.device
-    if initial_resident_items is None and initial_host_items is None:
-        mapped = min(cache.num_items, cache.num_host_slots)
-        if mapped > 0:
-            cache.item_to_host[:mapped].copy_(torch.arange(mapped, dtype=torch.int32, device=dev))
-        _reset_s3_fifo_state_empty(cache._policy_tensors[0], num_resident=cache.num_resident)
-        return
-
-    res_list: list[int] | None = None
-    if initial_resident_items is not None:
-        res_list, _ = _validate_initial_ids(
-            initial_resident_items,
-            name="initial_resident_items",
-            max_len=cache.num_resident,
-            num_items=cache.num_items,
-        )
-    host_list: list[int] | None = None
-    if initial_host_items is not None:
-        host_list, _ = _validate_initial_ids(
-            initial_host_items,
-            name="initial_host_items",
-            max_len=cache.num_host_slots,
-            num_items=cache.num_items,
-        )
-
-    used_slots = (
-        _apply_initial_resident_list(
-            item_to_slot=cache.item_to_slot,
-            slot_to_item=cache._slot_to_item,
-            slot_base=cache.slot_base,
-            res_list=res_list,
-            device=dev,
-        )
-        if res_list is not None
-        else []
-    )
-    if host_list is not None:
-        valid_h_slots = [idx for idx, item in enumerate(host_list) if item >= 0]
-        if valid_h_slots:
-            h_items = torch.tensor(
-                [host_list[s] for s in valid_h_slots], dtype=torch.int64, device=dev
-            )
-            h_slots = torch.tensor(valid_h_slots, dtype=torch.int32, device=dev)
-            cache.item_to_host.index_copy_(0, h_items, h_slots)
-    _init_s3_fifo_state(
-        cache._policy_tensors[0], num_resident=cache.num_resident, used_slots=used_slots
-    )
-
-
-@dataclass(frozen=True, slots=True, init=False)
-class SlotCache:
-    """Caller-owned inclusive pinned-host <-> device UVA slot cache handle (S3-FIFO).
-
-    Construct via :meth:`empty` or :meth:`from_tensors`. Callers rely on ``item_to_slot``
-    and ``item_to_host`` as the stable seam; remaining directory state is opaque.
-    """
-
-    slabs: tuple[TieredSlab, ...]
-    num_items: int
-    num_resident: int
-    num_scratch: int
-    num_host_slots: int
-    policy: CachePolicy
-    slot_base: int
-    item_to_slot: torch.Tensor
-    item_to_host: torch.Tensor
-    _slot_to_item: torch.Tensor
-    _scratch_items: torch.Tensor
-    _step: torch.Tensor
-    _policy_tensors: tuple[torch.Tensor, ...]
-
-    def __init__(self) -> None:
-        raise TypeError("Construct SlotCache via SlotCache.empty() or SlotCache.from_tensors()")
-
-    @classmethod
-    def _create(cls, **kwargs: object) -> SlotCache:
-        return _construct_frozen(cls, _SLOT_CACHE_FIELD_DEFAULTS, kwargs)
-
-    @property
-    def device(self) -> torch.device:
-        return self.item_to_slot.device
-
-    @classmethod
-    def storage_specs(
-        cls,
-        *,
-        num_items: int,
-        num_resident: int,
-        num_scratch: int = 0,
-        policy: CachePolicy = "s3_fifo",
-    ) -> SlotCacheSpecs:
-        return slot_cache_storage_specs(
-            num_items=num_items,
-            num_resident=num_resident,
-            num_scratch=num_scratch,
-            policy=policy,
-        )
-
-    @classmethod
-    def from_tensors(
-        cls,
-        *,
-        slabs: Sequence[TieredSlab],
-        tensors: Mapping[str, torch.Tensor],
-        num_items: int,
-        num_resident: int,
-        num_scratch: int = 0,
-        policy: CachePolicy = "s3_fifo",
-        slot_base: int = 0,
-    ) -> SlotCache:
-        """Validate and wrap caller-owned directory tensors zero-copy around ``slabs``."""
-        specs = slot_cache_storage_specs(
-            num_items=num_items,
-            num_resident=num_resident,
-            num_scratch=num_scratch,
-            policy=policy,
-        )
-        num_dev_slots = specs.num_resident + specs.num_scratch
-        if not isinstance(slabs, Sequence) or isinstance(slabs, (str, bytes)) or not slabs:
-            raise ValueError("slabs must be a non-empty sequence of TieredSlab instances")
-        slab_tuple = tuple(slabs)
-        for idx, slab in enumerate(slab_tuple):
-            if not isinstance(slab, TieredSlab):
-                raise TypeError(f"slabs[{idx}] must be a TieredSlab")
-        fields = S3_FIFO_DIRECTORY_FIELDS
-        resolved_base, device, fake = _validate_wrapped_directory_tensors(
-            tensors,
-            fields=fields,
-            specs=specs,
-            slot_base=slot_base,
-            owner="SlotCache",
-            extra_tensors=tuple(
-                t for s in slab_tuple for t in (s.host, s.device, s.host_offsets, s.device_offsets)
-            ),
-        )
-        n_host = slab_tuple[0].num_host_slots
-        for idx, slab in enumerate(slab_tuple):
-            if slab.device.device != device:
-                raise ValueError(f"slabs[{idx}].device must be on {device}")
-            if slab.num_device_slots != num_dev_slots:
-                raise ValueError(f"slabs[{idx}] device slot count must equal {num_dev_slots}")
-            if slab.num_host_slots != n_host:
-                raise ValueError(f"slabs[{idx}] host slot count must match slabs[0] ({n_host})")
-        validate_cache_storage_disjoint(
-            directories=tuple((k, tensors[k]) for k in fields),
-            device_slabs=tuple(
-                (f"slabs[{i}].device", s.device, s.device_offsets is not None)
-                for i, s in enumerate(slab_tuple)
-            ),
-            offsets=(
-                *((f"slabs[{i}].host_offsets", s.host_offsets) for i, s in enumerate(slab_tuple)),
-                *(
-                    (f"slabs[{i}].device_offsets", s.device_offsets)
-                    for i, s in enumerate(slab_tuple)
-                ),
-            ),
-            host_slabs=tuple(
-                (f"slabs[{i}].host", s.host, s.host_offsets is not None)
-                for i, s in enumerate(slab_tuple)
-            ),
-            check_host_slabs=False,
-            is_fake=fake,
-        )
-        return cls._create(
-            slabs=slab_tuple,
-            num_items=specs.num_items,
-            num_resident=specs.num_resident,
-            num_scratch=specs.num_scratch,
-            num_host_slots=n_host,
-            policy=specs.policy,
-            slot_base=resolved_base,
-            item_to_slot=tensors["item_to_slot"],
-            item_to_host=tensors["item_to_host"],
-            _slot_to_item=tensors["slot_to_item"],
-            _scratch_items=tensors["scratch_items"],
-            _step=tensors["step"],
-            _policy_tensors=(tensors["s3_state"], tensors["s3_flags"], tensors["s3_stamp"]),
-        )
-
-    @classmethod
-    def empty(
-        cls,
-        *,
-        slabs: Sequence[TieredSlab],
-        num_items: int,
-        num_resident: int,
-        num_scratch: int = 0,
-        policy: CachePolicy = "s3_fifo",
-        slot_base: int = 0,
-        item_to_slot: torch.Tensor | None = None,
-        initial_resident_items: Sequence[int] | torch.Tensor | None = None,
-        initial_host_items: Sequence[int] | torch.Tensor | None = None,
-    ) -> SlotCache:
-        """Allocate and initialize GPU directory state for ``slabs``."""
-        specs = slot_cache_storage_specs(
-            num_items=num_items,
-            num_resident=num_resident,
-            num_scratch=num_scratch,
-            policy=policy,
-        )
-        slab_tuple = tuple(slabs)
-        if not slab_tuple:
-            raise ValueError("slabs must contain at least 1 TieredSlab")
-        if item_to_slot is not None:
-            require_strided(item_to_slot, name="item_to_slot")
-        dev = slab_tuple[0].device.device
-        fake_init = is_fake_or_compiling(
-            (
-                item_to_slot,
-                *(
-                    t
-                    for s in slab_tuple
-                    for t in (s.host, s.device, s.host_offsets, s.device_offsets)
-                ),
-            )
-        )
-        if not fake_init and dev.type == "cuda":
-            require_supported_device(dev, operator="SlotCache.empty")
-        s_len = s3_fifo_state_len(specs.num_items, specs.num_resident)
-        tensors: dict[str, torch.Tensor] = {
-            "item_to_slot": (
-                torch.full((specs.num_items,), -1, dtype=torch.int32, device=dev)
-                if item_to_slot is None
-                else item_to_slot
-            ),
-            "item_to_host": torch.full((specs.num_items,), -1, dtype=torch.int32, device=dev),
-            "slot_to_item": torch.full((specs.num_resident,), -1, dtype=torch.int32, device=dev),
-            "scratch_items": torch.full((specs.num_scratch,), -1, dtype=torch.int32, device=dev),
-            "step": torch.zeros((1,), dtype=torch.int64, device=dev),
-            "s3_state": torch.full((s_len,), -1, dtype=torch.int32, device=dev),
-            "s3_flags": torch.zeros((specs.num_items,), dtype=torch.uint8, device=dev),
-            "s3_stamp": torch.zeros((specs.num_resident,), dtype=torch.int64, device=dev),
-        }
-        cache = cls.from_tensors(
-            slabs=slab_tuple,
-            tensors=tensors,
-            num_items=specs.num_items,
-            num_resident=specs.num_resident,
-            num_scratch=specs.num_scratch,
-            policy=specs.policy,
-            slot_base=slot_base,
-        )
-        if dev.type == "meta":
-            return cache
-        _populate_initial_mappings(cache, initial_resident_items, initial_host_items)
-        return cache
-
-    def clear_scratch_(self) -> None:
-        """Clear transient scratch slot mappings while keeping resident slots and state intact."""
-        _clear_slot_owners(
-            self.item_to_slot,
-            self._scratch_items,
-            num_items=self.num_items,
-            base_slot=self.slot_base + self.num_resident,
-        )
-        self._policy_tensors[0][10:11].zero_()
-
-    def reset_scores_(self) -> None:
-        """Reset S3-FIFO frequencies and ghost ring while keeping resident slots intact."""
-        self._step.zero_()
-        s3_state, s3_flags, s3_stamp = self._policy_tensors
-        s3_flags.zero_()
-        s3_stamp.zero_()
-        s3_state[6:9].zero_()
-        ghost_start = S3_FIFO_META_LEN + 2 * self.num_resident
-        if ghost_start < s3_state.numel():
-            s3_state[ghost_start:].fill_(-1)
-
-    def reset_(self) -> None:
-        """Reset S3-FIFO state and clear both transient scratch and resident slot mappings."""
-        self.reset_scores_()
-        self.clear_scratch_()
-        _clear_slot_owners(
-            self.item_to_slot,
-            self._slot_to_item,
-            num_items=self.num_items,
-            base_slot=self.slot_base,
-        )
-        _reset_s3_fifo_state_empty(self._policy_tensors[0], num_resident=self.num_resident)
-
-    def directory_tensors(self) -> tuple[torch.Tensor, ...]:
-        """Return internal directory tensors in canonical op-argument order."""
-        return (
-            self.item_to_slot,
-            self.item_to_host,
-            self._slot_to_item,
-            self._scratch_items,
-            self._step,
-            *self._policy_tensors,
-        )
-
-
-_SLOT_CACHE_FIELD_DEFAULTS: tuple[tuple[str, object], ...] = tuple(
-    (f.name, f.default) for f in dataclass_fields(SlotCache)
-)
-
-
-@dataclass(frozen=True, slots=True)
-class SlotDirectorySpecs:
-    """Exact shapes and dtypes for caller-owned ``SlotDirectory`` metadata tensors."""
-
-    num_items: int
-    num_resident: int
-    num_scratch: int
-    policy: CachePolicy
-    tensors: dict[str, tuple[tuple[int, ...], torch.dtype]]
-
-
-def slot_directory_storage_specs(
+def _init_ewma_state(
+    policy_tensors: tuple[torch.Tensor, ...],
     *,
-    num_items: int,
     num_resident: int,
-    num_scratch: int = 0,
-    policy: CachePolicy = "ewma",
-) -> SlotDirectorySpecs:
-    """Return exact tensor shapes and dtypes for caller-allocated ``SlotDirectory`` state."""
-    resolved_policy = _validate_policy(
-        policy, supported=_SUPPORTED_DIRECTORY_POLICIES, owner="SlotDirectory"
-    )
-    n_items, n_res, n_scr = _validate_slot_specs_dims(
-        num_items=num_items, num_resident=num_resident, num_scratch=num_scratch
-    )
-    spec_tensors: dict[str, tuple[tuple[int, ...], torch.dtype]] = {
-        "item_to_slot": ((n_items,), torch.int32),
-        "slot_to_item": ((n_res,), torch.int32),
-        "scratch_items": ((n_scr,), torch.int32),
-        "ewma": ((n_items,), torch.float32),
-        "ewma_state": ((ewma_state_len(n_res, n_scr),), torch.int64),
-    }
-    return SlotDirectorySpecs(
-        num_items=n_items,
-        num_resident=n_res,
-        num_scratch=n_scr,
-        policy=resolved_policy,
-        tensors=spec_tensors,
-    )
-
-
-def _init_ewma_empty_cursor(ewma_state: torch.Tensor, res_list: list[int]) -> None:
+    res_list: list[int] | None,
+    used_slots: list[int],
+) -> None:
+    del num_resident, used_slots
+    if res_list is None:
+        return
     first_empty = 0
     while first_empty < len(res_list) and res_list[first_empty] >= 0:
         first_empty += 1
     if first_empty > 0:
-        ewma_state[2:3].fill_(first_empty)
+        policy_tensors[1][2:3].fill_(first_empty)
+
+
+def _reset_ewma_scores(policy_tensors: tuple[torch.Tensor, ...], *, num_resident: int) -> None:
+    del num_resident
+    ewma, ewma_state = policy_tensors
+    ewma.zero_()
+    ewma_state[:2].zero_()
+    if ewma_state.numel() > EWMA_META_LEN:
+        ewma_state[EWMA_META_LEN:].zero_()
+
+
+def _reset_s3_scores(policy_tensors: tuple[torch.Tensor, ...], *, num_resident: int) -> None:
+    step, s3_state, s3_flags, s3_stamp = policy_tensors
+    step.zero_()
+    s3_flags.zero_()
+    s3_stamp.zero_()
+    s3_state[6:9].zero_()
+    ghost_start = S3_FIFO_META_LEN + 2 * num_resident
+    if ghost_start < s3_state.numel():
+        s3_state[ghost_start:].fill_(-1)
+
+
+@dataclass(frozen=True, slots=True)
+class _PolicySpec:
+    fields: tuple[str, ...]
+    policy_specs: Callable[[int, int, int], dict[str, tuple[tuple[int, ...], torch.dtype]]]
+    init_state: Callable[..., None]
+    clear_scratch_hook: Callable[[tuple[torch.Tensor, ...]], object]
+    reset_scores: Callable[..., None]
+    reset_empty: Callable[[tuple[torch.Tensor, ...], int], object]
+
+
+_POLICY_SPECS: dict[CachePolicy, _PolicySpec] = {
+    "ewma": _PolicySpec(
+        fields=EWMA_SLOT_DIRECTORY_FIELDS,
+        policy_specs=lambda n_items, n_res, n_scr: {
+            "ewma": ((n_items,), torch.float32),
+            "ewma_state": ((ewma_state_len(n_res, n_scr),), torch.int64),
+        },
+        init_state=_init_ewma_state,
+        clear_scratch_hook=lambda _pt: None,
+        reset_scores=_reset_ewma_scores,
+        reset_empty=lambda pt, _n_res: pt[1][2:3].zero_(),
+    ),
+    "s3_fifo": _PolicySpec(
+        fields=S3_FIFO_SLOT_DIRECTORY_FIELDS,
+        policy_specs=lambda n_items, n_res, _n_scr: {
+            "step": ((1,), torch.int64),
+            "s3_state": ((s3_fifo_state_len(n_items, n_res),), torch.int32),
+            "s3_flags": ((n_items,), torch.uint8),
+            "s3_stamp": ((n_res,), torch.int64),
+        },
+        init_state=_init_s3_fifo_state,
+        clear_scratch_hook=lambda pt: pt[1][10:11].zero_(),
+        reset_scores=_reset_s3_scores,
+        reset_empty=lambda pt, n_res: _reset_s3_fifo_state_empty(pt[1], num_resident=n_res),
+    ),
+}
+
+
+def _policy_spec(policy: object) -> tuple[CachePolicy, _PolicySpec]:
+    if policy not in _POLICY_SPECS:
+        raise ValueError(f"policy must be one of {tuple(_POLICY_SPECS)}, got {policy!r}")
+    return policy, _POLICY_SPECS[policy]
 
 
 def _build_directory_tier_ranges(
     res_counts: tuple[int, ...], *, device: torch.device
 ) -> torch.Tensor | None:
-    """Build static ``int32 [2, T]`` tier lookup ``[res_lo, res_hi]`` for multi-tier directories."""
     if len(res_counts) <= 1:
         return None
     r_lo: list[int] = []
@@ -794,37 +338,6 @@ def _normalize_item_tier(
     return torch.tensor(vals, dtype=torch.int32, device=device)
 
 
-def _resolve_directory_device(
-    device: torch.device | str | None,
-    item_to_slot: torch.Tensor | None,
-    item_tier: Sequence[int] | torch.Tensor | None,
-    *,
-    is_fake: bool,
-) -> torch.device:
-    if device is not None:
-        dev = torch.device(device)
-    elif item_to_slot is not None:
-        dev = item_to_slot.device
-    elif isinstance(item_tier, torch.Tensor):
-        dev = item_tier.device
-    else:
-        raise ValueError(
-            "SlotDirectory.empty requires device when neither item_to_slot nor tensor item_tier "
-            "is provided"
-        )
-    if dev.type not in ("cuda", "meta"):
-        raise ValueError(f"SlotDirectory requires a CUDA/ROCm GPU or meta device, got {dev}")
-    if not is_fake and dev.type == "cuda":
-        require_supported_device(dev, operator="SlotDirectory.empty")
-    if dev.type == "cuda" and dev.index is None:
-        dev = (
-            torch.empty((0,), device=dev).device
-            if is_fake
-            else torch.device("cuda", torch.cuda.current_device())
-        )
-    return dev
-
-
 def _validate_commit_indices(
     raw: Sequence[int] | torch.Tensor,
     *,
@@ -858,14 +371,82 @@ def _validate_commit_indices(
     return torch.tensor(vals, dtype=torch.int64, device=device)
 
 
+@dataclass(frozen=True, slots=True)
+class SlotDirectorySpecs:
+    """Exact shapes and dtypes for caller-owned ``SlotDirectory`` metadata tensors."""
+
+    num_items: int
+    num_resident: int
+    num_scratch: int
+    policy: CachePolicy
+    tensors: dict[str, tuple[tuple[int, ...], torch.dtype]]
+
+
+def slot_directory_storage_specs(
+    *,
+    num_items: int,
+    num_resident: int,
+    num_scratch: int = 0,
+    policy: CachePolicy = "ewma",
+) -> SlotDirectorySpecs:
+    """Return exact tensor shapes and dtypes for caller-allocated ``SlotDirectory`` state."""
+    resolved_policy, pspec = _policy_spec(policy)
+    n_items = require_int_in_range(num_items, name="num_items", minimum=1, maximum=INT32_MAX)
+    n_res = require_int_in_range(num_resident, name="num_resident", minimum=0, maximum=INT32_MAX)
+    n_scr = require_int_in_range(num_scratch, name="num_scratch", minimum=0, maximum=INT32_MAX)
+    if n_res + n_scr == 0:
+        raise ValueError("num_resident + num_scratch must be >= 1")
+    if n_res + n_scr > INT32_MAX:
+        raise ValueError(f"num_resident + num_scratch ({n_res + n_scr}) must fit in signed int32")
+    spec_tensors: dict[str, tuple[tuple[int, ...], torch.dtype]] = {
+        "item_to_slot": ((n_items,), torch.int32),
+        "slot_to_item": ((n_res,), torch.int32),
+        "scratch_items": ((n_scr,), torch.int32),
+        **pspec.policy_specs(n_items, n_res, n_scr),
+    }
+    return SlotDirectorySpecs(
+        num_items=n_items,
+        num_resident=n_res,
+        num_scratch=n_scr,
+        policy=resolved_policy,
+        tensors=spec_tensors,
+    )
+
+
+def _resolve_empty_device(
+    device: torch.device | str | None,
+    item_to_slot: torch.Tensor | None,
+    item_tier: Sequence[int] | torch.Tensor | None,
+    *,
+    is_fake: bool,
+) -> torch.device:
+    raw_dev = (
+        device
+        if device is not None
+        else (
+            item_to_slot.device
+            if item_to_slot is not None
+            else (item_tier.device if isinstance(item_tier, torch.Tensor) else None)
+        )
+    )
+    if raw_dev is None:
+        raise ValueError(
+            "SlotDirectory.empty requires device when neither item_to_slot nor tensor "
+            "item_tier is provided"
+        )
+    dev = resolve_device_arg(raw_dev, operator="SlotDirectory", is_fake=is_fake)
+    if not is_fake and dev.type == "cuda":
+        require_supported_device(dev, operator="SlotDirectory.empty")
+    return dev
+
+
 @dataclass(frozen=True, slots=True, init=False)
 class SlotDirectory:
-    """Host-less GPU slot-residency directory handle (pure metadata, zero byte slabs).
+    """Host-less GPU slot-residency directory handle supporting ``'ewma'`` and ``'s3_fifo'``.
 
-    Construct via :meth:`empty` or :meth:`from_tensors`. Callers rely on
-    ``item_to_slot`` (global indices ``slot_base + local_slot``) as the stable seam,
-    plus read-only ``ewma`` / ``slot_to_item`` accessors and :meth:`commit_resident_`
-    for step-boundary rebalancing. Internal policy tensors stay opaque to callers.
+    Construct via :meth:`empty` or :meth:`from_tensors`. Callers rely on ``item_to_slot``
+    (global indices ``slot_base + local_slot``) and read-only ``slot_to_item`` as the stable
+    seam; internal policy state stays opaque.
     """
 
     num_items: int
@@ -905,11 +486,11 @@ class SlotDirectory:
 
     @property
     def ewma(self) -> torch.Tensor:
-        """Read-only inverse-scaled relative EWMA scores ``float32[num_items]``.
-
-        Values share a step-local global inverse scale factor and are valid for
-        relative ratio / hysteresis comparisons, not absolute magnitude thresholds.
-        """
+        """Read-only inverse-scaled relative EWMA scores ``float32[num_items]`` (EWMA only)."""
+        if self.policy != "ewma":
+            raise ValueError(
+                f"SlotDirectory.ewma is only available for policy='ewma', got {self.policy!r}"
+            )
         return self._policy_tensors[0]
 
     @classmethod
@@ -948,9 +529,12 @@ class SlotDirectory:
             num_scratch=num_scratch,
             policy=policy,
         )
+        pspec = _POLICY_SPECS[specs.policy]
         res_counts = validate_directory_tier_counts(
             tier_resident_counts, num_resident=specs.num_resident, policy=specs.policy
         )
+        if specs.policy != "ewma" and item_tier is not None:
+            raise ValueError("SlotDirectory item_tier is only supported for policy='ewma'")
         if len(res_counts) > 1 and item_tier is None:
             raise ValueError("multi-tier SlotDirectory requires item_tier")
         if item_tier is not None and not isinstance(item_tier, torch.Tensor):
@@ -958,18 +542,36 @@ class SlotDirectory:
                 "SlotDirectory.from_tensors item_tier must be an int32 tensor, "
                 f"got {type(item_tier).__name__}"
             )
-        fields = EWMA_SLOT_DIRECTORY_FIELDS
-        resolved_base, device, fake = _validate_wrapped_directory_tensors(
-            tensors,
-            fields=fields,
-            specs=specs,
-            slot_base=slot_base,
-            owner="SlotDirectory",
-            extra_tensors=(item_tier,),
+
+        resolved_base = require_int_in_range(
+            slot_base, name="slot_base", minimum=0, maximum=INT32_MAX
         )
-        resolved_tier: torch.Tensor | None = None
-        if item_tier is not None:
-            resolved_tier = validate_directory_tensor(
+        validate_slot_range_int32(resolved_base, specs.num_resident + specs.num_scratch)
+        missing = [k for k in pspec.fields if k not in tensors]
+        extra = [k for k in tensors if k not in pspec.fields]
+        if missing or extra:
+            raise ValueError(f"SlotDirectory tensor mismatch: missing={missing}, extra={extra}")
+        device = require_strided(tensors["item_to_slot"], name="item_to_slot").device
+        if device.type not in ("cuda", "meta"):
+            raise ValueError(
+                f"SlotDirectory tensors must be on a CUDA/ROCm GPU or meta device, got {device}"
+            )
+        all_t: tuple[torch.Tensor | None, ...] = (*tensors.values(), item_tier)
+        fake = is_fake_or_compiling(all_t)
+        reject_autograd(*all_t, operator="SlotDirectory")
+        for name, (shape, dtype) in specs.tensors.items():
+            validate_directory_tensor(
+                tensors[name],
+                name=name,
+                device=device,
+                dtype=dtype,
+                expected_shape=shape,
+                check_mutable=False,
+            )
+        resolved_tier = (
+            None
+            if item_tier is None
+            else validate_directory_tensor(
                 item_tier,
                 name="item_tier",
                 device=device,
@@ -977,12 +579,14 @@ class SlotDirectory:
                 expected_shape=(specs.num_items,),
                 check_mutable=False,
             )
+        )
         validate_cache_storage_disjoint(
-            directories=tuple((k, tensors[k]) for k in fields),
+            directories=tuple((k, tensors[k]) for k in pspec.fields),
             device_slabs=(),
             offsets=(("item_tier", resolved_tier),),
             is_fake=fake,
         )
+        policy_fields = pspec.fields[len(_BASE_FIELDS) :]
         return cls._create(
             num_items=specs.num_items,
             num_resident=specs.num_resident,
@@ -992,7 +596,7 @@ class SlotDirectory:
             item_to_slot=tensors["item_to_slot"],
             _slot_to_item=tensors["slot_to_item"],
             _scratch_items=tensors["scratch_items"],
-            _policy_tensors=(tensors["ewma"], tensors["ewma_state"]),
+            _policy_tensors=tuple(tensors[k] for k in policy_fields),
             tier_resident_counts=res_counts,
             item_tier=resolved_tier,
             _tier_ranges=_build_directory_tier_ranges(res_counts, device=device),
@@ -1020,20 +624,22 @@ class SlotDirectory:
             num_scratch=num_scratch,
             policy=policy,
         )
+        pspec = _POLICY_SPECS[specs.policy]
+        if specs.policy != "ewma" and item_tier is not None:
+            raise ValueError("SlotDirectory item_tier is only supported for policy='ewma'")
         if item_to_slot is not None:
             require_strided(item_to_slot, name="item_to_slot")
         fake_init = is_fake_or_compiling(
             (item_to_slot, item_tier if isinstance(item_tier, torch.Tensor) else None)
         )
-        dev = _resolve_directory_device(device, item_to_slot, item_tier, is_fake=fake_init)
+        dev = _resolve_empty_device(device, item_to_slot, item_tier, is_fake=fake_init)
         res_counts = validate_directory_tier_counts(
             tier_resident_counts, num_resident=specs.num_resident, policy=specs.policy
         )
-        num_tiers = len(res_counts)
-        if num_tiers > 1 and item_tier is None:
+        if len(res_counts) > 1 and item_tier is None:
             raise ValueError("multi-tier SlotDirectory requires item_tier")
         resolved_tier = _normalize_item_tier(
-            item_tier, num_items=specs.num_items, num_tiers=num_tiers, device=dev
+            item_tier, num_items=specs.num_items, num_tiers=len(res_counts), device=dev
         )
         res_list: list[int] | None = None
         if initial_resident_items is not None:
@@ -1044,21 +650,16 @@ class SlotDirectory:
                 num_items=specs.num_items,
             )
 
-        tensors: dict[str, torch.Tensor] = {
-            "item_to_slot": (
-                torch.full((specs.num_items,), -1, dtype=torch.int32, device=dev)
-                if item_to_slot is None
-                else item_to_slot
-            ),
-            "slot_to_item": torch.full((specs.num_resident,), -1, dtype=torch.int32, device=dev),
-            "scratch_items": torch.full((specs.num_scratch,), -1, dtype=torch.int32, device=dev),
-            "ewma": torch.zeros((specs.num_items,), dtype=torch.float32, device=dev),
-            "ewma_state": torch.zeros(
-                (ewma_state_len(specs.num_resident, specs.num_scratch),),
-                dtype=torch.int64,
-                device=dev,
-            ),
-        }
+        neg_one_fields = frozenset({"item_to_slot", "slot_to_item", "scratch_items", "s3_state"})
+        tensors: dict[str, torch.Tensor] = {}
+        for name, (shape, dtype) in specs.tensors.items():
+            if name == "item_to_slot" and item_to_slot is not None:
+                tensors[name] = item_to_slot
+            elif name in neg_one_fields:
+                tensors[name] = torch.full(shape, -1, dtype=dtype, device=dev)
+            else:
+                tensors[name] = torch.zeros(shape, dtype=dtype, device=dev)
+
         directory = cls.from_tensors(
             tensors=tensors,
             num_items=specs.num_items,
@@ -1069,37 +670,47 @@ class SlotDirectory:
             tier_resident_counts=tier_resident_counts,
             item_tier=resolved_tier,
         )
-        if dev.type == "meta" or res_list is None:
+        if dev.type == "meta":
             return directory
-        _apply_initial_resident_list(
-            item_to_slot=directory.item_to_slot,
-            slot_to_item=directory._slot_to_item,
-            slot_base=directory.slot_base,
+        used_slots: list[int] = []
+        if res_list is not None:
+            if res_list:
+                directory._slot_to_item[: len(res_list)].copy_(
+                    torch.tensor(res_list, dtype=torch.int32, device=dev)
+                )
+            used_slots = [idx for idx, item in enumerate(res_list) if item >= 0]
+            if used_slots:
+                res_items = torch.tensor(
+                    [res_list[s] for s in used_slots], dtype=torch.int64, device=dev
+                )
+                slots_t = torch.tensor(used_slots, dtype=torch.int32, device=dev)
+                directory.item_to_slot.index_copy_(0, res_items, slots_t + directory.slot_base)
+        pspec.init_state(
+            directory._policy_tensors,
+            num_resident=directory.num_resident,
             res_list=res_list,
-            device=dev,
+            used_slots=used_slots,
         )
-        _init_ewma_empty_cursor(directory._policy_tensors[1], res_list)
         return directory
 
     def clear_scratch_(self) -> None:
-        """Clear scratch slot mappings while keeping resident slots and policy scores intact."""
+        """Clear scratch slot mappings while keeping resident slots and policy state intact."""
         _clear_slot_owners(
             self.item_to_slot,
             self._scratch_items,
             num_items=self.num_items,
             base_slot=self.slot_base + self.num_resident,
         )
+        _POLICY_SPECS[self.policy].clear_scratch_hook(self._policy_tensors)
 
     def reset_scores_(self) -> None:
-        """Reset policy metadata (EWMA scores/step/pin stamps) while keeping residency intact."""
-        ewma, ewma_state = self._policy_tensors
-        ewma.zero_()
-        ewma_state[:2].zero_()
-        if ewma_state.numel() > EWMA_META_LEN:
-            ewma_state[EWMA_META_LEN:].zero_()
+        """Reset policy metadata (EWMA scores/stamps or S3-FIFO freqs/ghost) keeping residency."""
+        _POLICY_SPECS[self.policy].reset_scores(
+            self._policy_tensors, num_resident=self.num_resident
+        )
 
     def reset_(self) -> None:
-        """Reset scores and clear both scratch and resident slot mappings."""
+        """Reset policy state and clear both scratch and resident slot mappings."""
         self.reset_scores_()
         self.clear_scratch_()
         _clear_slot_owners(
@@ -1108,12 +719,12 @@ class SlotDirectory:
             num_items=self.num_items,
             base_slot=self.slot_base,
         )
-        self._policy_tensors[1][2:3].zero_()
+        _POLICY_SPECS[self.policy].reset_empty(self._policy_tensors, self.num_resident)
 
     def _check_disjoint_from(self, *named_tensors: tuple[str, torch.Tensor | None]) -> None:
-        """Reject storage overlap between caller tensors and any directory-owned storage."""
+        fields = _POLICY_SPECS[self.policy].fields
         owned: tuple[tuple[str, torch.Tensor], ...] = (
-            *zip(EWMA_SLOT_DIRECTORY_FIELDS, self.directory_tensors(), strict=True),
+            *zip(fields, self.directory_tensors(), strict=True),
             *(
                 (name, t)
                 for name, t in (("item_tier", self.item_tier), ("tier_ranges", self._tier_ranges))
@@ -1122,10 +733,7 @@ class SlotDirectory:
         )
         fake = is_fake_or_compiling((*(t for _, t in owned), *(t for _, t in named_tensors)))
         validate_cache_storage_disjoint(
-            directories=owned,
-            device_slabs=(),
-            offsets=named_tensors,
-            is_fake=fake,
+            directories=owned, device_slabs=(), offsets=named_tensors, is_fake=fake
         )
 
     def commit_resident_(
@@ -1133,7 +741,12 @@ class SlotDirectory:
         items: Sequence[int] | torch.Tensor,
         resident_slots: Sequence[int] | torch.Tensor,
     ) -> None:
-        """Atomically record caller-transferred resident placements without host readbacks."""
+        """Atomically record caller-transferred resident placements (``policy='ewma'`` only)."""
+        if self.policy != "ewma":
+            raise ValueError(
+                "SlotDirectory.commit_resident_ is only supported for policy='ewma'; "
+                "use initial_resident_items or cache_plan_put_ for policy='s3_fifo'"
+            )
         dev = self.device
         items_t = _validate_commit_indices(items, name="items", upper=self.num_items, device=dev)
         slots_t = _validate_commit_indices(
@@ -1153,11 +766,8 @@ class SlotDirectory:
         ewma_state = self._policy_tensors[1]
         self._check_disjoint_from(("items", items_t), ("resident_slots", slots_t))
 
-        items_i64 = items_t.to(torch.int64)
-        items_i32 = items_t.to(torch.int32)
-        slots_i64 = slots_t.to(torch.int64)
-        slots_i32 = slots_t.to(torch.int32)
-
+        items_i64, items_i32 = items_t.to(torch.int64), items_t.to(torch.int32)
+        slots_i64, slots_i32 = slots_t.to(torch.int64), slots_t.to(torch.int32)
         pair_valid = (
             (items_i64 >= 0)
             & (items_i64 < self.num_items)
@@ -1166,85 +776,84 @@ class SlotDirectory:
         )
         safe_items = torch.where(pair_valid, items_i64, 0)
         safe_slots = torch.where(pair_valid, slots_i64, 0)
-
         old_occ = self._slot_to_item.index_select(0, safe_slots)
         old_e_slot = self.item_to_slot.index_select(0, safe_items).to(torch.int64)
 
         occ_valid = pair_valid & (old_occ >= 0) & (old_occ < self.num_items)
         safe_occ = torch.where(occ_valid, old_occ, 0).to(torch.int64)
         cur_occ_slot = self.item_to_slot.index_select(0, safe_occ)
-        evict_vals = torch.where(
-            occ_valid & (cur_occ_slot == (slots_i32 + self.slot_base)),
-            torch.full_like(cur_occ_slot, -1),
-            cur_occ_slot,
+        self.item_to_slot.scatter_reduce_(
+            0,
+            safe_occ,
+            torch.where(
+                occ_valid & (cur_occ_slot == (slots_i32 + self.slot_base)),
+                torch.full_like(cur_occ_slot, -1),
+                cur_occ_slot,
+            ),
+            reduce="amin",
+            include_self=True,
         )
-        self.item_to_slot.scatter_reduce_(0, safe_occ, evict_vals, reduce="amin", include_self=True)
 
         res_end = self.slot_base + self.num_resident
         if self.num_scratch > 0:
-            scr_end = res_end + self.num_scratch
-            was_scr = pair_valid & (old_e_slot >= res_end) & (old_e_slot < scr_end)
+            was_scr = (
+                pair_valid & (old_e_slot >= res_end) & (old_e_slot < res_end + self.num_scratch)
+            )
             safe_scr = torch.where(was_scr, old_e_slot - res_end, 0)
             cur_scr = self._scratch_items.index_select(0, safe_scr)
-            scr_vals = torch.where(
-                was_scr & (cur_scr == items_i32), torch.full_like(cur_scr, -1), cur_scr
-            )
             self._scratch_items.scatter_reduce_(
-                0, safe_scr, scr_vals, reduce="amin", include_self=True
+                0,
+                safe_scr,
+                torch.where(
+                    was_scr & (cur_scr == items_i32), torch.full_like(cur_scr, -1), cur_scr
+                ),
+                reduce="amin",
+                include_self=True,
             )
 
         was_res = pair_valid & (old_e_slot >= self.slot_base) & (old_e_slot < res_end)
         old_res_local = old_e_slot - self.slot_base
         safe_res = torch.where(was_res, old_res_local, 0)
         cur_res = self._slot_to_item.index_select(0, safe_res)
-        res_vals = torch.where(
-            was_res & (cur_res == items_i32), torch.full_like(cur_res, -1), cur_res
+        self._slot_to_item.scatter_reduce_(
+            0,
+            safe_res,
+            torch.where(was_res & (cur_res == items_i32), torch.full_like(cur_res, -1), cur_res),
+            reduce="amin",
+            include_self=True,
         )
-        self._slot_to_item.scatter_reduce_(0, safe_res, res_vals, reduce="amin", include_self=True)
         min_vacated = torch.where(was_res, old_res_local, self.num_resident).amin().view(1)
         ewma_state[2:3].copy_(torch.minimum(ewma_state[2:3], min_vacated))
 
         # Clear valid targets to -1 before amax-writing so invalid GPU sentinels stay exact no-ops.
-        cur_target_slots = self._slot_to_item.index_select(0, safe_slots)
-        self._slot_to_item.scatter_reduce_(
-            0,
-            safe_slots,
-            torch.where(pair_valid, torch.full_like(cur_target_slots, -1), cur_target_slots),
-            reduce="amin",
-            include_self=True,
-        )
-        cur_target_items = self.item_to_slot.index_select(0, safe_items)
-        self.item_to_slot.scatter_reduce_(
-            0,
-            safe_items,
-            torch.where(pair_valid, torch.full_like(cur_target_items, -1), cur_target_items),
-            reduce="amin",
-            include_self=True,
-        )
-        self._slot_to_item.scatter_reduce_(
-            0,
-            safe_slots,
-            torch.where(pair_valid, items_i32, torch.full_like(items_i32, -1)),
-            reduce="amax",
-            include_self=True,
-        )
-        self.item_to_slot.scatter_reduce_(
-            0,
-            safe_items,
-            torch.where(pair_valid, slots_i32 + self.slot_base, torch.full_like(slots_i32, -1)),
-            reduce="amax",
-            include_self=True,
-        )
+        for dst_t, safe_idx, new_vals in (
+            (self._slot_to_item, safe_slots, items_i32),
+            (self.item_to_slot, safe_items, slots_i32 + self.slot_base),
+        ):
+            cur_t = dst_t.index_select(0, safe_idx)
+            neg_one = torch.full_like(cur_t, -1)
+            dst_t.scatter_reduce_(
+                0,
+                safe_idx,
+                torch.where(pair_valid, neg_one, cur_t),
+                reduce="amin",
+                include_self=True,
+            )
+            dst_t.scatter_reduce_(
+                0,
+                safe_idx,
+                torch.where(pair_valid, new_vals, neg_one),
+                reduce="amax",
+                include_self=True,
+            )
 
     def directory_tensors(self) -> tuple[torch.Tensor, ...]:
         """Return internal directory tensors in canonical op-argument order."""
-        ewma, ewma_state = self._policy_tensors
         return (
             self.item_to_slot,
             self._slot_to_item,
             self._scratch_items,
-            ewma,
-            ewma_state,
+            *self._policy_tensors,
         )
 
 
@@ -1253,17 +862,210 @@ _SLOT_DIRECTORY_FIELD_DEFAULTS: tuple[tuple[str, object], ...] = tuple(
 )
 
 
+@dataclass(frozen=True, slots=True)
+class HostMailboxSpecs:
+    """Exact byte layout, alignment, and tensor shapes for a caller-owned ``HostMailbox`` ring.
+
+    Each ring slot starts with 4 isolated 64-byte cachelines (GPU->CPU ``req_seq`` + header,
+    CPU->GPU ``ack_seq`` + ``status``, GPU->CPU ``done_seq``, CPU->GPU ``free_gen``), followed
+    by 64-byte-aligned ``fetch_items``, ``evict_items``, ``src_ptrs[max_slabs, max_items]``,
+    and ``dst_ptrs[max_slabs, max_items]`` arrays.
+    """
+
+    num_slots: int
+    max_items: int
+    max_slabs: int
+    alignment_bytes: int
+    slot_bytes: int
+    ring_bytes: int
+    state_shape: tuple[int]
+    state_dtype: torch.dtype
+    scratch_ptrs_shape: tuple[int, int]
+    scratch_ptrs_dtype: torch.dtype
+    off_req_seq: int
+    off_num_fetch: int
+    off_num_evict: int
+    off_num_slabs: int
+    off_tag: int
+    off_flags: int
+    off_ack_seq: int
+    off_status: int
+    off_done_seq: int
+    off_free_gen: int
+    off_fetch_items: int
+    off_evict_items: int
+    off_src_ptrs: int
+    off_dst_ptrs: int
+
+
+def host_mailbox_specs(
+    *,
+    num_slots: int = 2,
+    max_items: int = 64,
+    max_slabs: int = 3,
+) -> HostMailboxSpecs:
+    """Return exact mapped host ring byte layout and GPU control shapes for ``HostMailbox``."""
+    n_slots, m_items, m_slabs = validate_host_mailbox_specs_args(
+        num_slots=num_slots, max_items=max_items, max_slabs=max_slabs
+    )
+    off_evict, off_src, off_dst, slot_bytes = host_mailbox_slot_layout(m_items, m_slabs)
+    return HostMailboxSpecs(
+        num_slots=n_slots,
+        max_items=m_items,
+        max_slabs=m_slabs,
+        alignment_bytes=HOST_MAILBOX_ALIGNMENT,
+        slot_bytes=slot_bytes,
+        ring_bytes=n_slots * slot_bytes,
+        state_shape=(HOST_MAILBOX_STATE_ELEMENTS,),
+        state_dtype=torch.int64,
+        scratch_ptrs_shape=(2 * m_slabs, m_items),
+        scratch_ptrs_dtype=torch.int64,
+        off_req_seq=HOST_MAILBOX_OFF_REQ_SEQ,
+        off_num_fetch=HOST_MAILBOX_OFF_NUM_FETCH,
+        off_num_evict=HOST_MAILBOX_OFF_NUM_EVICT,
+        off_num_slabs=HOST_MAILBOX_OFF_NUM_SLABS,
+        off_tag=HOST_MAILBOX_OFF_TAG,
+        off_flags=HOST_MAILBOX_OFF_FLAGS,
+        off_ack_seq=HOST_MAILBOX_OFF_ACK_SEQ,
+        off_status=HOST_MAILBOX_OFF_STATUS,
+        off_done_seq=HOST_MAILBOX_OFF_DONE_SEQ,
+        off_free_gen=HOST_MAILBOX_OFF_FREE_GEN,
+        off_fetch_items=HOST_MAILBOX_OFF_FETCH_ITEMS,
+        off_evict_items=off_evict,
+        off_src_ptrs=off_src,
+        off_dst_ptrs=off_dst,
+    )
+
+
+class HostMailbox:
+    """Validated GPU-side handle over a caller-owned mapped host mailbox ring.
+
+    The caller owns the mapped host ring allocation (sized ``specs.ring_bytes``, 64-byte aligned,
+    zero-initialized; allocated with ``cudaHostAllocMapped`` on CUDA or ``hipHostMallocCoherent``
+    on ROCm/HIP) and runs a host polling worker over it.
+
+    Once ``status`` latches nonzero (timeout or host error sentinel), the mailbox is permanently
+    poisoned and subsequent launches short-circuit immediately so captured CUDA/HIP Graphs never
+    hang or trip Windows WDDM TDR.
+    """
+
+    __slots__ = ("_device", "_ring_ptr", "_scratch_ptrs", "_specs", "_state", "_timeout_ns")
+
+    def __init__(
+        self,
+        *,
+        device: torch.device | str | int,
+        ring_ptr: torch.Tensor,
+        specs: HostMailboxSpecs,
+        state: torch.Tensor | None = None,
+        scratch_ptrs: torch.Tensor | None = None,
+        timeout_ns: int | None = None,
+    ) -> None:
+        if not isinstance(specs, HostMailboxSpecs):
+            raise TypeError(f"specs must be a HostMailboxSpecs, got {type(specs).__name__}")
+        all_t: tuple[torch.Tensor | None, ...] = (ring_ptr, state, scratch_ptrs)
+        fake = is_fake_or_compiling(all_t)
+        resolved_device = resolve_device_arg(device, operator="HostMailbox", is_fake=fake)
+        reject_autograd(*all_t, operator="HostMailbox")
+        if not fake and resolved_device.type == "cuda":
+            require_supported_device(resolved_device, operator="HostMailbox")
+
+        validated_ring = validate_directory_tensor(
+            ring_ptr,
+            name="ring_ptr",
+            device=resolved_device,
+            dtype=torch.int64,
+            expected_shape=(1,),
+            check_mutable=False,
+        )
+        validated_state = (
+            torch.zeros(specs.state_shape, dtype=specs.state_dtype, device=resolved_device)
+            if state is None
+            else validate_directory_tensor(
+                state,
+                name="state",
+                device=resolved_device,
+                dtype=specs.state_dtype,
+                expected_shape=specs.state_shape,
+                check_mutable=not fake,
+            )
+        )
+        validated_scratch = (
+            torch.zeros(
+                specs.scratch_ptrs_shape, dtype=specs.scratch_ptrs_dtype, device=resolved_device
+            )
+            if scratch_ptrs is None
+            else validate_directory_tensor(
+                scratch_ptrs,
+                name="scratch_ptrs",
+                device=resolved_device,
+                dtype=specs.scratch_ptrs_dtype,
+                expected_shape=specs.scratch_ptrs_shape,
+                check_mutable=not fake,
+            )
+        )
+        validate_cache_storage_disjoint(
+            directories=(("state", validated_state), ("scratch_ptrs", validated_scratch)),
+            device_slabs=(),
+            offsets=(("ring_ptr", validated_ring),),
+            is_fake=fake,
+        )
+        resolved_timeout = (
+            default_mailbox_timeout_ns()
+            if timeout_ns is None
+            else require_int_in_range(timeout_ns, name="timeout_ns", minimum=0, maximum=INT64_MAX)
+        )
+
+        self._device = resolved_device
+        self._specs = specs
+        self._ring_ptr = validated_ring
+        self._state = validated_state
+        self._scratch_ptrs = validated_scratch
+        self._timeout_ns = resolved_timeout
+
+    @property
+    def device(self) -> torch.device:
+        return self._device
+
+    @property
+    def specs(self) -> HostMailboxSpecs:
+        return self._specs
+
+    @property
+    def ring_ptr(self) -> torch.Tensor:
+        """Return the ``int64[1]`` GPU tensor holding the mapped host ring device pointer."""
+        return self._ring_ptr
+
+    @property
+    def state(self) -> torch.Tensor:
+        """Return local ``[seq, arrive, status, active_seq]`` GPU state."""
+        return self._state
+
+    @property
+    def status(self) -> torch.Tensor:
+        """Return a zero-copy ``int64[1]`` device view of the fault/timeout poison latch slot."""
+        return self._state[2:3]
+
+    @property
+    def scratch_ptrs(self) -> torch.Tensor:
+        """Return the GPU-cached ``int64[2 * max_slabs, max_items]`` indirect pointer scratch."""
+        return self._scratch_ptrs
+
+    @property
+    def timeout_ns(self) -> int:
+        return self._timeout_ns
+
+
 __all__ = [
     "EWMA_SLOT_DIRECTORY_FIELDS",
-    "S3_FIFO_DIRECTORY_FIELDS",
     "S3_FIFO_META_LEN",
+    "S3_FIFO_SLOT_DIRECTORY_FIELDS",
     "SLOT_BYTES_ALIGNMENT",
     "CachePolicy",
-    "SlotCache",
-    "SlotCacheSpecs",
+    "HostMailbox",
+    "HostMailboxSpecs",
     "SlotDirectory",
     "SlotDirectorySpecs",
-    "TieredSlab",
-    "slot_cache_storage_specs",
+    "host_mailbox_specs",
     "slot_directory_storage_specs",
 ]

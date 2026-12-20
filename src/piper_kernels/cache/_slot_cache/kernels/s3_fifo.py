@@ -1,4 +1,4 @@
-"""Pure Triton JIT batch-vectorized S3-FIFO (Small/Main/Ghost) directory kernels."""
+"""Pure Triton JIT host-less S3-FIFO (Small/Main/Ghost) ``SlotDirectory`` planner kernels."""
 
 # Triton JIT kernels use untyped pointer and constexpr signatures not modeled by static type stubs.
 # pyright: reportArgumentType=false, reportCallIssue=false, reportGeneralTypeIssues=false, reportOperatorIssue=false
@@ -16,25 +16,38 @@ _META_LEN = tl.constexpr(S3_FIFO_META_LEN)
 
 
 @triton.jit
-def _write_out_slots(
+def _pad_i32_neg_one(ptr, start, end, block: tl.constexpr):
+    """Fill ``ptr[start:end]`` with ``-1`` (no-op when ``start >= end``)."""
+    offs = tl.arange(0, block)
+    neg_one = tl.full((block,), -1, dtype=tl.int32)
+    p_base = start
+    while p_base < end:
+        p_idx = p_base + offs
+        tl.store(ptr + p_idx, neg_one, mask=p_idx < end)
+        p_base += block
+
+
+@triton.jit
+def _write_out_slots_subrange(
     ids_ptr,
     item_to_slot_ptr,
     out_slots_ptr,
     num_ids,
-    num_items,
+    item_offset,
+    item_count,
     block: tl.constexpr,
     cm: tl.constexpr = "",
 ):
-    """Map ``ids_ptr[0..num_ids)`` to ``item_to_slot`` (64-bit bounds check, ``-1`` if invalid)."""
+    """Map local ``ids_ptr[0..num_ids)`` within ``[0, item_count)`` to ``item_to_slot``."""
     offs = tl.arange(0, block)
     q_base = 0
     while q_base < num_ids:
         q_idx = q_base + offs
         in_q = q_idx < num_ids
         raw_e = tl.load(ids_ptr + q_idx, mask=in_q, other=-1).to(tl.int64)
-        valid = in_q & (raw_e >= 0) & (raw_e < num_items)
-        e_i32 = tl.where(valid, raw_e, 0).to(tl.int32)
-        slot = tl.load(item_to_slot_ptr + e_i32, mask=valid, other=-1, cache_modifier=cm)
+        valid = in_q & (raw_e >= 0) & (raw_e < item_count)
+        global_e = tl.where(valid, raw_e + item_offset, 0).to(tl.int32)
+        slot = tl.load(item_to_slot_ptr + global_e, mask=valid, other=-1, cache_modifier=cm)
         tl.store(out_slots_ptr + q_idx, tl.where(valid, slot, -1), mask=in_q)
         q_base += block
 
@@ -307,24 +320,26 @@ def _s3_commit_slots_batch(
     cur_step,
     slot_base,
     item_to_slot_ptr,
-    item_to_host_ptr,
     slot_to_item_ptr,
     s3_stamp_ptr,
-    copy_host_ids_ptr,
-    copy_dev_slots_ptr,
-    emit_fetch_copies: tl.constexpr,
+    out_miss_items_ptr,
+    out_dst_slots_ptr,
+    out_evicted_items_ptr,
+    emit_fetch_plan: tl.constexpr,
+    has_evict_out: tl.constexpr,
     batch_w: tl.constexpr,
     cm: tl.constexpr,
 ):
-    """Commit directory tables, packed stamps, and optional fetch copy ops for a batch."""
+    """Commit directory tables, packed stamps, and optional fetch/evict plan outputs."""
     b_offs = tl.arange(0, batch_w)
     occ_valid = in_b & (occ_b >= 0)
     safe_occ = tl.where(occ_valid, occ_b, 0)
     tl.store(item_to_slot_ptr + safe_occ, -1, mask=occ_valid, cache_modifier=cm)
-    if emit_fetch_copies:
-        h_b = tl.load(item_to_host_ptr + e_b, mask=in_b, other=-1)
-        tl.store(copy_host_ids_ptr + m_done + b_offs, h_b, mask=in_b)
-        tl.store(copy_dev_slots_ptr + m_done + b_offs, v_b, mask=in_b)
+    if emit_fetch_plan:
+        tl.store(out_miss_items_ptr + m_done + b_offs, e_b, mask=in_b)
+        tl.store(out_dst_slots_ptr + m_done + b_offs, v_b, mask=in_b)
+    if has_evict_out:
+        tl.store(out_evicted_items_ptr + m_done + b_offs, occ_b, mask=in_b)
     tl.store(slot_to_item_ptr + v_b, e_b, mask=in_b, cache_modifier=cm)
     tl.store(item_to_slot_ptr + e_b, slot_base + v_b, mask=in_b, cache_modifier=cm)
     tl.store(s3_stamp_ptr + v_b, cur_step << 2, mask=in_b, cache_modifier=cm)
@@ -339,19 +354,20 @@ def _s3_admit_batch_engine(  # noqa: C901 - fused S3-FIFO admit engine kernel
     num_items,
     num_resident,
     item_to_slot_ptr,
-    item_to_host_ptr,
     slot_to_item_ptr,
     s3_state_ptr,
     s3_stamp_ptr,
     work_buf_ptr,
-    copy_host_ids_ptr,
-    copy_dev_slots_ptr,
-    emit_fetch_copies: tl.constexpr,
+    out_miss_items_ptr,
+    out_dst_slots_ptr,
+    out_evicted_items_ptr,
+    emit_fetch_plan: tl.constexpr,
+    has_evict_out: tl.constexpr,
     batch_w: tl.constexpr,
     scan_w: tl.constexpr,
     cm: tl.constexpr,
 ):
-    """Shared batch-vectorized S3-FIFO admission engine for ``fetch`` and ``put``."""
+    """Shared batch-vectorized S3-FIFO admission engine for ``plan_fetch`` and ``plan_put``."""
     small_cap, main_cap, ghost_cap, rings_len = _s3_ring_caps(num_resident)
     free_ptr = s3_state_ptr + tl.cast(_META_LEN, tl.int64)
     small_ptr = free_ptr + num_resident
@@ -423,12 +439,13 @@ def _s3_admit_batch_engine(  # noqa: C901 - fused S3-FIFO admit engine kernel
             cur_step,
             slot_base,
             item_to_slot_ptr,
-            item_to_host_ptr,
             slot_to_item_ptr,
             s3_stamp_ptr,
-            copy_host_ids_ptr,
-            copy_dev_slots_ptr,
-            emit_fetch_copies,
+            out_miss_items_ptr,
+            out_dst_slots_ptr,
+            out_evicted_items_ptr,
+            emit_fetch_plan,
+            has_evict_out,
             batch_w,
             cm,
         )
@@ -518,7 +535,6 @@ def _s3_admit_batch_engine(  # noqa: C901 - fused S3-FIFO admit engine kernel
 
                 main_clipped = 0
                 if n_main > 0:
-                    # Single inlined Main CLOCK loop: pass 0 (rem_f=0), optional fast-forward pass.
                     got_m = 0
                     cut_m = main_cap
                     last_m_pos = m_head
@@ -646,12 +662,13 @@ def _s3_admit_batch_engine(  # noqa: C901 - fused S3-FIFO admit engine kernel
                         cur_step,
                         slot_base,
                         item_to_slot_ptr,
-                        item_to_host_ptr,
                         slot_to_item_ptr,
                         s3_stamp_ptr,
-                        copy_host_ids_ptr,
-                        copy_dev_slots_ptr,
-                        emit_fetch_copies,
+                        out_miss_items_ptr,
+                        out_dst_slots_ptr,
+                        out_evicted_items_ptr,
+                        emit_fetch_plan,
+                        has_evict_out,
                         batch_w,
                         cm,
                     )
@@ -672,10 +689,9 @@ def _s3_admit_batch_engine(  # noqa: C901 - fused S3-FIFO admit engine kernel
 
 
 @triton.jit
-def slot_cache_s3_fifo_fetch_kernel(
+def slot_cache_s3_fifo_plan_fetch_kernel(
     requested_ids_ptr,
     item_to_slot_ptr,
-    item_to_host_ptr,
     slot_to_item_ptr,
     scratch_items_ptr,
     step_ptr,
@@ -683,28 +699,31 @@ def slot_cache_s3_fifo_fetch_kernel(
     s3_flags_ptr,
     s3_stamp_ptr,
     ws_ptr,
+    out_miss_items_ptr,
+    out_dst_slots_ptr,
+    out_evicted_items_ptr,
+    out_num_misses_ptr,
     out_slots_ptr,
     num_requested,
     num_items,
+    item_offset,
+    item_count,
     num_resident,
     num_scratch,
-    num_host_slots,
     slot_base,
     max_promote,
-    mc_stride,
+    max_plan,
     nr_stride,
     promote: tl.constexpr,
+    has_evict_out: tl.constexpr,
     cm: tl.constexpr,
     use_pdl: tl.constexpr,
     block: tl.constexpr,
     batch_w: tl.constexpr,
     scan_w: tl.constexpr,
 ):
-    """Fused batch-vectorized S3-FIFO fetch planner with packed ``(stamp << 2) | freq``."""
-    num_copies_ptr = ws_ptr
-    copy_host_ids_ptr = ws_ptr + 16
-    copy_dev_slots_ptr = copy_host_ids_ptr + mc_stride
-    miss_buf_ptr = copy_dev_slots_ptr + mc_stride
+    """Fused host-less S3-FIFO fetch planner emitting VRAM plan + aligned evictions."""
+    miss_buf_ptr = ws_ptr
     work_buf_ptr = miss_buf_ptr + nr_stride
 
     cur_step = tl.load(step_ptr) + 1
@@ -721,6 +740,17 @@ def slot_cache_s3_fifo_fetch_kernel(
         cm,
     )
 
+    if (num_requested <= 0) | (item_count <= 0):
+        if num_requested > 0:
+            _pad_i32_neg_one(out_slots_ptr, 0, num_requested, block)
+        _pad_i32_neg_one(out_miss_items_ptr, 0, max_plan, block)
+        _pad_i32_neg_one(out_dst_slots_ptr, 0, max_plan, block)
+        if has_evict_out:
+            _pad_i32_neg_one(out_evicted_items_ptr, 0, max_plan, block)
+        tl.store(out_num_misses_ptr, 0)
+        gdc_launch_dependents(use_pdl)
+        return
+
     slot_base_i64 = tl.cast(slot_base, tl.int64)
     res_end_i64 = slot_base_i64 + num_resident
     offs = tl.arange(0, block)
@@ -733,8 +763,8 @@ def slot_cache_s3_fifo_fetch_kernel(
         q_idx = q_base + offs
         in_q = q_idx < num_requested
         raw_e = tl.load(requested_ids_ptr + q_idx, mask=in_q, other=-1).to(tl.int64)
-        valid = in_q & (raw_e >= 0) & (raw_e < num_items)
-        e = tl.where(valid, raw_e, 0).to(tl.int32)
+        valid = in_q & (raw_e >= 0) & (raw_e < item_count)
+        e = tl.where(valid, raw_e + item_offset, 0).to(tl.int32)
         cur_s = tl.load(item_to_slot_ptr + e, mask=valid, other=-1, cache_modifier=cm).to(tl.int64)
         is_hit = valid & (cur_s >= slot_base_i64) & (cur_s < res_end_i64)
 
@@ -749,10 +779,8 @@ def slot_cache_s3_fifo_fetch_kernel(
         tl.debug_barrier()
         tl.store(s3_stamp_ptr + local_v, new_pk, mask=need_pin, cache_modifier=cm)
 
-        is_nonhit = valid & (~is_hit)
-        if tl.max(is_nonhit.to(tl.int32), axis=0) != 0:
-            h_idx = tl.load(item_to_host_ptr + e, mask=is_nonhit, other=-1)
-            cand = is_nonhit & (h_idx >= 0) & (h_idx < num_host_slots)
+        cand = valid & (~is_hit)
+        if tl.max(cand.to(tl.int32), axis=0) != 0:
             if q_base > 0:
                 cand = cand & (
                     tl.load(s3_flags_ptr + e, mask=cand, other=1, cache_modifier=cm) == 0
@@ -779,7 +807,11 @@ def slot_cache_s3_fifo_fetch_kernel(
 
     # Zero-miss fast exit: speculative out_slots is final and s3_state[10] == 0.
     if num_misses == 0:
-        tl.store(num_copies_ptr, 0)
+        _pad_i32_neg_one(out_miss_items_ptr, 0, max_plan, block)
+        _pad_i32_neg_one(out_dst_slots_ptr, 0, max_plan, block)
+        if has_evict_out:
+            _pad_i32_neg_one(out_evicted_items_ptr, 0, max_plan, block)
+        tl.store(out_num_misses_ptr, 0)
         gdc_launch_dependents(use_pdl)
         return
 
@@ -799,14 +831,15 @@ def slot_cache_s3_fifo_fetch_kernel(
             num_items,
             num_resident,
             item_to_slot_ptr,
-            item_to_host_ptr,
             slot_to_item_ptr,
             s3_state_ptr,
             s3_stamp_ptr,
             work_buf_ptr,
-            copy_host_ids_ptr,
-            copy_dev_slots_ptr,
+            out_miss_items_ptr,
+            out_dst_slots_ptr,
+            out_evicted_items_ptr,
             True,
+            has_evict_out,
             batch_w,
             scan_w,
             cm,
@@ -819,17 +852,27 @@ def slot_cache_s3_fifo_fetch_kernel(
         s_idx = s_off + b_offs
         in_s = s_idx < n_scr
         e_s = tl.load(miss_buf_ptr + m_done + s_idx, mask=in_s, other=0, cache_modifier=cm)
-        h_s = tl.load(item_to_host_ptr + e_s, mask=in_s, other=-1)
         local_s = num_resident + s_idx
         tl.store(scratch_items_ptr + s_idx, e_s, mask=in_s)
         tl.store(item_to_slot_ptr + e_s, slot_base + local_s, mask=in_s, cache_modifier=cm)
-        tl.store(copy_host_ids_ptr + m_done + s_idx, h_s, mask=in_s)
-        tl.store(copy_dev_slots_ptr + m_done + s_idx, local_s, mask=in_s)
+        tl.store(out_miss_items_ptr + m_done + s_idx, e_s, mask=in_s)
+        tl.store(out_dst_slots_ptr + m_done + s_idx, local_s, mask=in_s)
+        if has_evict_out:
+            tl.store(
+                out_evicted_items_ptr + m_done + s_idx,
+                tl.full((batch_w,), -1, dtype=tl.int32),
+                mask=in_s,
+            )
         s_off += batch_w
     if n_scr > 0:
         tl.store(s3_state_ptr + 10, n_scr, cache_modifier=cm)
 
-    tl.store(num_copies_ptr, m_done + n_scr)
+    total_copies = m_done + n_scr
+    _pad_i32_neg_one(out_miss_items_ptr, total_copies, max_plan, block)
+    _pad_i32_neg_one(out_dst_slots_ptr, total_copies, max_plan, block)
+    if has_evict_out:
+        _pad_i32_neg_one(out_evicted_items_ptr, total_copies, max_plan, block)
+    tl.store(out_num_misses_ptr, total_copies)
     gdc_launch_dependents(use_pdl)
 
     # 3. Clear multi-tile seen flags and write final resolved output slots.
@@ -842,16 +885,22 @@ def slot_cache_s3_fifo_fetch_kernel(
             tl.store(s3_flags_ptr + e_m, tl.cast(0, tl.uint8), mask=in_m, cache_modifier=cm)
             m_clr += batch_w
     tl.debug_barrier()
-    _write_out_slots(
-        requested_ids_ptr, item_to_slot_ptr, out_slots_ptr, num_requested, num_items, block, cm
+    _write_out_slots_subrange(
+        requested_ids_ptr,
+        item_to_slot_ptr,
+        out_slots_ptr,
+        num_requested,
+        item_offset,
+        item_count,
+        block,
+        cm,
     )
 
 
 @triton.jit
-def slot_cache_s3_fifo_put_kernel(
+def slot_cache_s3_fifo_plan_put_kernel(
     item_ids_ptr,
     item_to_slot_ptr,
-    item_to_host_ptr,
     slot_to_item_ptr,
     scratch_items_ptr,
     step_ptr,
@@ -859,13 +908,19 @@ def slot_cache_s3_fifo_put_kernel(
     s3_flags_ptr,
     s3_stamp_ptr,
     ws_ptr,
+    out_src_indices_ptr,
+    out_dst_slots_ptr,
+    out_evict_items_ptr,
+    out_num_ops_ptr,
     out_slots_ptr,
     num_put,
     num_items,
+    item_offset,
+    item_count,
     num_resident,
     num_scratch,
-    num_host_slots,
     slot_base,
+    max_plan,
     np_stride,
     admit: tl.constexpr,
     cm: tl.constexpr,
@@ -874,15 +929,13 @@ def slot_cache_s3_fifo_put_kernel(
     batch_w: tl.constexpr,
     scan_w: tl.constexpr,
 ):
-    """Fused batch-vectorized S3-FIFO inclusive write-through planner."""
-    num_copies_ptr = ws_ptr
-    copy_src_ids_ptr = ws_ptr + 16
-    copy_host_ids_ptr = copy_src_ids_ptr + np_stride
-    copy_dev_slots_ptr = copy_host_ids_ptr + np_stride
-    dedup_item_ptr = copy_dev_slots_ptr + np_stride
+    """Fused host-less S3-FIFO put planner emitting admissions, victims, and direct-D2H spills."""
+    dedup_item_ptr = ws_ptr
     dedup_src_ptr = dedup_item_ptr + np_stride
     admit_buf_ptr = dedup_src_ptr + np_stride
-    work_buf_ptr = admit_buf_ptr + np_stride
+    admit_u_idx_ptr = admit_buf_ptr + np_stride
+    admit_evict_ptr = admit_u_idx_ptr + np_stride
+    work_buf_ptr = admit_evict_ptr + np_stride
 
     cur_step = tl.load(step_ptr) + 1
     tl.store(step_ptr, cur_step)
@@ -898,8 +951,13 @@ def slot_cache_s3_fifo_put_kernel(
         cm,
     )
 
-    if num_put <= 0:
-        tl.store(num_copies_ptr, 0)
+    if (num_put <= 0) | (item_count <= 0):
+        if num_put > 0:
+            _pad_i32_neg_one(out_slots_ptr, 0, num_put, block)
+        _pad_i32_neg_one(out_src_indices_ptr, 0, max_plan, block)
+        _pad_i32_neg_one(out_dst_slots_ptr, 0, max_plan, block)
+        _pad_i32_neg_one(out_evict_items_ptr, 0, max_plan, block)
+        tl.store(out_num_ops_ptr, 0)
         gdc_launch_dependents(use_pdl)
         return
 
@@ -917,8 +975,8 @@ def slot_cache_s3_fifo_put_kernel(
         q_idx = q_base + offs
         in_q = q_idx < num_put
         raw_e = tl.load(item_ids_ptr + q_idx, mask=in_q, other=-1).to(tl.int64)
-        valid = in_q & (raw_e >= 0) & (raw_e < num_items)
-        e = tl.where(valid, raw_e, 0).to(tl.int32)
+        valid = in_q & (raw_e >= 0) & (raw_e < item_count)
+        e = tl.where(valid, raw_e + item_offset, 0).to(tl.int32)
         cand = valid
         if tile_idx < (num_tiles - 1):
             cand = cand & (tl.load(s3_flags_ptr + e, mask=cand, other=1, cache_modifier=cm) == 0)
@@ -964,15 +1022,16 @@ def slot_cache_s3_fifo_put_kernel(
 
     # Fast no-op exit (e.g. commit_ids = [-1] on non-commit decode steps inside CUDA Graphs).
     if num_unique == 0:
-        tl.store(num_copies_ptr, 0)
+        _pad_i32_neg_one(out_src_indices_ptr, 0, max_plan, block)
+        _pad_i32_neg_one(out_dst_slots_ptr, 0, max_plan, block)
+        _pad_i32_neg_one(out_evict_items_ptr, 0, max_plan, block)
+        tl.store(out_num_ops_ptr, 0)
         gdc_launch_dependents(use_pdl)
-        q_base = 0
-        while q_base < num_put:
-            q_idx = q_base + offs
-            tl.store(out_slots_ptr + q_idx, -1, mask=q_idx < num_put)
-            q_base += block
+        _pad_i32_neg_one(out_slots_ptr, 0, num_put, block)
         return
 
+    tl.debug_barrier()
+    _pad_i32_neg_one(out_evict_items_ptr, 0, num_unique, block)
     tl.debug_barrier()
 
     # 2. Compact chronological admission candidates & run shared batch S3-FIFO admission engine.
@@ -990,18 +1049,18 @@ def slot_cache_s3_fifo_put_kernel(
                 tl.int64
             )
             is_res = in_u & (cur_s >= slot_base_i64) & (cur_s < res_end_i64)
-            h_u = tl.load(item_to_host_ptr + e_u, mask=in_u, other=-1)
-            need_adm = in_u & (~is_res) & (h_u >= 0) & (h_u < num_host_slots)
+            need_adm = in_u & (~is_res)
             n_chunk = tl.sum(need_adm.to(tl.int32), axis=0)
             if n_chunk > 0:
                 rk_a = tl.cumsum(need_adm.to(tl.int32), axis=0) - 1
                 tl.store(admit_buf_ptr + n_admit + rk_a, e_u, mask=need_adm, cache_modifier=cm)
+                tl.store(admit_u_idx_ptr + n_admit + rk_a, u_idx, mask=need_adm, cache_modifier=cm)
                 n_admit += n_chunk
             u_base += batch_w
 
         if n_admit > 0:
             tl.debug_barrier()
-            _s3_admit_batch_engine(
+            m_done = _s3_admit_batch_engine(
                 admit_buf_ptr,
                 n_admit,
                 cur_step,
@@ -1009,22 +1068,31 @@ def slot_cache_s3_fifo_put_kernel(
                 num_items,
                 num_resident,
                 item_to_slot_ptr,
-                item_to_host_ptr,
                 slot_to_item_ptr,
                 s3_state_ptr,
                 s3_stamp_ptr,
                 work_buf_ptr,
-                copy_host_ids_ptr,
-                copy_dev_slots_ptr,
+                out_src_indices_ptr,
+                out_dst_slots_ptr,
+                admit_evict_ptr,
                 False,
+                True,
                 batch_w,
                 scan_w,
                 cm,
             )
             tl.debug_barrier()
+            a_base = 0
+            while a_base < m_done:
+                a_idx = a_base + b_offs
+                in_a = a_idx < m_done
+                u_pos = tl.load(admit_u_idx_ptr + a_idx, mask=in_a, other=0, cache_modifier=cm)
+                occ = tl.load(admit_evict_ptr + a_idx, mask=in_a, other=-1, cache_modifier=cm)
+                tl.store(out_evict_items_ptr + u_pos, occ, mask=in_a & (occ >= 0))
+                a_base += batch_w
+            tl.debug_barrier()
 
-    # 3. Emit chronological copy plan, clear multi-tile seen flags, and write out_slots.
-    total_copies = 0
+    # 3. Emit chronological put plan (dst_slot >= 0 -> VRAM (+ optional victim); < 0 -> direct D2H).
     u_base = 0
     while u_base < num_unique:
         u_idx = u_base + b_offs
@@ -1032,24 +1100,35 @@ def slot_cache_s3_fifo_put_kernel(
         rev_idx = num_unique - 1 - u_idx
         e_u = tl.load(dedup_item_ptr + rev_idx, mask=in_u, other=0, cache_modifier=cm)
         src_u = tl.load(dedup_src_ptr + rev_idx, mask=in_u, other=0, cache_modifier=cm)
-        h_u = tl.load(item_to_host_ptr + e_u, mask=in_u, other=-1)
-        h_valid = in_u & (h_u >= 0) & (h_u < num_host_slots)
         cur_s = tl.load(item_to_slot_ptr + e_u, mask=in_u, other=-1, cache_modifier=cm).to(tl.int64)
         is_res = in_u & (cur_s >= slot_base_i64) & (cur_s < res_end_i64)
         target_v = tl.where(is_res, (cur_s - slot_base_i64).to(tl.int32), -1)
-        emit = in_u & (is_res | h_valid)
-        n_emit = tl.sum(emit.to(tl.int32), axis=0)
-        if n_emit > 0:
-            rk_e = tl.cumsum(emit.to(tl.int32), axis=0) - 1
-            tl.store(copy_src_ids_ptr + total_copies + rk_e, src_u, mask=emit)
-            tl.store(copy_host_ids_ptr + total_copies + rk_e, tl.where(h_valid, h_u, -1), mask=emit)
-            tl.store(copy_dev_slots_ptr + total_copies + rk_e, target_v, mask=emit)
-            total_copies += n_emit
+        tl.store(out_src_indices_ptr + u_idx, src_u, mask=in_u)
+        tl.store(out_dst_slots_ptr + u_idx, target_v, mask=in_u)
+        tl.store(out_evict_items_ptr + u_idx, e_u, mask=in_u & (~is_res))
         if multi_tile:
             tl.store(s3_flags_ptr + e_u, tl.cast(0, tl.uint8), mask=in_u, cache_modifier=cm)
         u_base += batch_w
 
-    tl.store(num_copies_ptr, total_copies)
+    _pad_i32_neg_one(out_src_indices_ptr, num_unique, max_plan, block)
+    _pad_i32_neg_one(out_dst_slots_ptr, num_unique, max_plan, block)
+    _pad_i32_neg_one(out_evict_items_ptr, num_unique, max_plan, block)
+    tl.store(out_num_ops_ptr, num_unique)
     gdc_launch_dependents(use_pdl)
     tl.debug_barrier()
-    _write_out_slots(item_ids_ptr, item_to_slot_ptr, out_slots_ptr, num_put, num_items, block, cm)
+    _write_out_slots_subrange(
+        item_ids_ptr,
+        item_to_slot_ptr,
+        out_slots_ptr,
+        num_put,
+        item_offset,
+        item_count,
+        block,
+        cm,
+    )
+
+
+__all__ = [
+    "slot_cache_s3_fifo_plan_fetch_kernel",
+    "slot_cache_s3_fifo_plan_put_kernel",
+]

@@ -74,7 +74,7 @@ def build_s3_fifo_plan(
     use_pdl: bool = False,
     multi_warp_cm: str = "",
 ) -> SlotCacheS3FifoPlan:
-    """Resolve an S3-FIFO fetch and put directory planner launch configuration."""
+    """Resolve an S3-FIFO ``SlotDirectory`` fetch and put planner launch configuration."""
     return SlotCacheS3FifoPlan(
         block_w=s3_cfg.block_w,
         num_warps=s3_cfg.num_warps,
@@ -89,15 +89,14 @@ def build_transfer_plan(
     *,
     use_pdl: bool = False,
 ) -> SlotCacheTransferPlan:
-    """Resolve a UVA byte-slab transfer, write-through, and scatter launch configuration."""
+    """Resolve a bidirectional ``HostMailbox`` byte-slab exchange launch configuration."""
     block_w, tiles_per_item, tr_warps = select_transfer_geometry(inputs.max_slot_bytes, tr_cfg)
     return SlotCacheTransferPlan(
         block_words=block_w,
         tiles_per_item=tiles_per_item,
         num_warps=tr_warps,
-        max_grid=tr_cfg.max_grid,
+        exchange_max_grid=tr_cfg.exchange_max_grid,
         use_pdl=_effective_pdl(use_pdl, inputs),
-        scatter_max_grid=tr_cfg.scatter_max_grid,
     )
 
 
@@ -144,7 +143,7 @@ class SlotCachePlannerBase[ArchT: _SlotCacheArchTable]:
     def plan_s3_fifo(
         self, target: AcceleratorTarget, inputs: SlotCacheInputs
     ) -> SlotCacheS3FifoPlan:
-        """Resolve S3-FIFO fetch and put directory planner config for ``target``."""
+        """Resolve S3-FIFO ``SlotDirectory`` fetch and put planner config for ``target``."""
         arch = self._resolve_arch(target)
         return build_s3_fifo_plan(
             arch.s3_fifo,
@@ -156,12 +155,12 @@ class SlotCachePlannerBase[ArchT: _SlotCacheArchTable]:
     def plan_transfer(
         self, target: AcceleratorTarget, inputs: SlotCacheInputs
     ) -> SlotCacheTransferPlan:
-        """Resolve UVA byte-slab transfer, write-through, and scatter config for ``target``."""
+        """Resolve bidirectional ``HostMailbox`` slab-exchange config for ``target``."""
         arch = self._resolve_arch(target)
         return build_transfer_plan(arch.transfer, inputs, use_pdl=self._arch_use_pdl(arch))
 
     def plan(self, target: AcceleratorTarget, inputs: SlotCacheInputs) -> SlotCachePlan:
-        """Resolve EWMA, S3-FIFO, and transfer/scatter stage plans for ``target``."""
+        """Resolve EWMA, S3-FIFO, and bidirectional transfer stage plans for ``target``."""
         arch = self._resolve_arch(target)
         return build_slot_cache_plan(
             arch.ewma,

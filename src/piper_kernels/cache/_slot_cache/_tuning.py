@@ -8,8 +8,7 @@ WARP_COUNTS: tuple[int, ...] = (1, 2, 4, 8, 16)
 SCAN_BLOCK_SIZES: tuple[int, ...] = (64, 128, 256, 512, 1024)
 S3_BLOCK_SIZES: tuple[int, ...] = (128, 256, 512, 1024)
 TRANSFER_BLOCK_WORDS: tuple[int, ...] = (256, 512, 1024, 2048, 4096, 8192)
-MAX_TRANSFER_GRID_LIMIT = 4096
-MAX_SCATTER_GRID_LIMIT = 64
+MAX_EXCHANGE_GRID_LIMIT = 64
 
 
 def next_pow2(n: int) -> int:
@@ -29,7 +28,7 @@ class EwmaConfig:
 
 @dataclass(frozen=True, slots=True)
 class S3FifoConfig:
-    """Shared S3-FIFO fetch and put directory planner launch knobs."""
+    """Shared S3-FIFO ``SlotDirectory`` fetch and put planner launch knobs."""
 
     block_w: int
     num_warps: int
@@ -37,14 +36,13 @@ class S3FifoConfig:
 
 @dataclass(frozen=True, slots=True)
 class TransferConfig:
-    """Shared UVA byte-slab transfer, write-through, and scatter geometry knobs."""
+    """Shared bidirectional ``HostMailbox`` byte-slab exchange geometry knobs."""
 
     small_warps: int
     medium_block_words: int
     large_block_words: int
     large_warps: int
-    max_grid: int
-    scatter_max_grid: int = 16
+    exchange_max_grid: int = 16
 
 
 _DEFAULT_TRANSFER_CONFIG = TransferConfig(
@@ -52,8 +50,7 @@ _DEFAULT_TRANSFER_CONFIG = TransferConfig(
     medium_block_words=1024,
     large_block_words=4096,
     large_warps=8,
-    max_grid=512,
-    scatter_max_grid=16,
+    exchange_max_grid=16,
 )
 
 
@@ -98,17 +95,12 @@ def validate_transfer_config(cfg: TransferConfig, *, label: str = "transfer") ->
         field="large_block_words",
     )
     _require_in_ints(cfg.large_warps, WARP_COUNTS, label=label, field="large_warps")
-    if type(cfg.max_grid) is not int or not (1 <= cfg.max_grid <= MAX_TRANSFER_GRID_LIMIT):
-        raise ValueError(
-            f"{label}: max_grid must be an int in [1, {MAX_TRANSFER_GRID_LIMIT}], "
-            f"got {cfg.max_grid!r}"
-        )
-    if type(cfg.scatter_max_grid) is not int or not (
-        1 <= cfg.scatter_max_grid <= MAX_SCATTER_GRID_LIMIT
+    if type(cfg.exchange_max_grid) is not int or not (
+        1 <= cfg.exchange_max_grid <= MAX_EXCHANGE_GRID_LIMIT
     ):
         raise ValueError(
-            f"{label}: scatter_max_grid must be an int in [1, {MAX_SCATTER_GRID_LIMIT}], "
-            f"got {cfg.scatter_max_grid!r}"
+            f"{label}: exchange_max_grid must be an int in [1, {MAX_EXCHANGE_GRID_LIMIT}], "
+            f"got {cfg.exchange_max_grid!r}"
         )
 
 
@@ -143,8 +135,7 @@ def select_transfer_geometry(
 
 
 __all__ = [
-    "MAX_SCATTER_GRID_LIMIT",
-    "MAX_TRANSFER_GRID_LIMIT",
+    "MAX_EXCHANGE_GRID_LIMIT",
     "S3_BLOCK_SIZES",
     "SCAN_BLOCK_SIZES",
     "TRANSFER_BLOCK_WORDS",

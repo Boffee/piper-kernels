@@ -1,4 +1,4 @@
-"""Compile-safe metadata, alignment, pinning, and target validation for ``cache``.
+"""Compile-safe metadata, alignment, mailbox, and target validation for ``cache``.
 
 Kept Triton-, ``@jit``-, ``device_context``-, and ``dispatch``-free so portable CPU and offline
 checks work without importing Triton or GPU backends.
@@ -7,11 +7,10 @@ checks work without importing Triton or GPU backends.
 from __future__ import annotations
 
 import sys
-from collections.abc import Iterable, Sequence, Sized
+from collections.abc import Callable, Iterable, Sequence, Sized
 
 import torch
 from torch._guards import detect_fake_mode
-from torch._subclasses.fake_tensor import FakeTensor
 
 from piper_kernels._triton.targets import (
     SUPPORTED_AMD_ARCHITECTURES,
@@ -20,35 +19,61 @@ from piper_kernels._triton.targets import (
 )
 from piper_kernels._validation import (
     INT64_MAX,
+    PrevalidationSlot,
     check_tensor_mutability,
     reject_autograd,
     require_int_in_range,
     require_strided,
-    spans_overlap,
-    strided_byte_span,
+    tensors_may_overlap,
     validate_finite_float,
+)
+from piper_kernels._validation import (
+    is_fake_or_compiling as _base_is_fake_or_compiling,
 )
 
 from .contracts import (
     EWMA_META_LEN,
     EWMA_RENORM_THRESH,
     EWMA_SAMPLE_K,
+    HOST_MAILBOX_ALIGNMENT,
+    HOST_MAILBOX_LINUX_DEFAULT_TIMEOUT_NS,
+    HOST_MAILBOX_MAX_ITEMS,
+    HOST_MAILBOX_MAX_SLABS,
+    HOST_MAILBOX_MAX_SLOTS,
+    HOST_MAILBOX_MIN_ITEMS,
+    HOST_MAILBOX_MIN_SLOTS,
+    HOST_MAILBOX_OFF_FETCH_ITEMS,
+    HOST_MAILBOX_STATE_ELEMENTS,
+    HOST_MAILBOX_WINDOWS_DEFAULT_TIMEOUT_NS,
     S3_FIFO_META_LEN,
-    ScatterSlabOperands,
-    UvaSlabOperands,
+    ExchangeSlabOperands,
 )
 
+INT32_MIN = -(1 << 31)
 INT32_MAX = (1 << 31) - 1
 SLOT_BYTES_ALIGNMENT = 4
 _SUPPORTED_ID_DTYPES = (torch.int32, torch.int64)
 
 
+def align_up(value: int, alignment: int) -> int:
+    """Round ``value`` up to the next multiple of ``alignment``."""
+    return ((value + alignment - 1) // alignment) * alignment
+
+
+def default_mailbox_timeout_ns() -> int:
+    """Return the platform-safe default ``HostMailbox`` poll timeout in nanoseconds."""
+    if sys.platform == "win32":
+        return HOST_MAILBOX_WINDOWS_DEFAULT_TIMEOUT_NS
+    return HOST_MAILBOX_LINUX_DEFAULT_TIMEOUT_NS
+
+
 def is_fake_or_compiling(tensors: tuple[torch.Tensor | None, ...]) -> bool:
     """Return True when tracing under Dynamo, FakeTensorMode, or meta tensors."""
-    real = tuple(t for t in tensors if t is not None)
-    if torch.compiler.is_compiling() or detect_fake_mode(real) is not None:
-        return True
-    return any(isinstance(t, FakeTensor) or t.device.type == "meta" for t in real)
+    return (
+        _base_is_fake_or_compiling(tensors)
+        or detect_fake_mode(()) is not None
+        or any(isinstance(t, torch.Tensor) and t.device.type == "meta" for t in tensors)
+    )
 
 
 def _check(cond: bool | torch.SymBool, msg: str, *, is_fake: bool) -> None:
@@ -68,12 +93,9 @@ def validate_int_in_range(
     value: object, *, name: str, minimum: int, maximum: int = INT64_MAX
 ) -> int | torch.SymInt:
     """Validate an integer or ``SymInt`` within ``[minimum, maximum]``."""
-    if isinstance(value, bool) or not isinstance(value, (int, torch.SymInt)):
-        raise TypeError(f"{name} must be an integer, got {type(value).__name__}")
-    sym = isinstance(value, torch.SymInt) or torch.compiler.is_compiling()
-    _check(value >= minimum, f"{name} must be >= {minimum}", is_fake=sym)
-    _check(value <= maximum, f"{name} must be <= {maximum}", is_fake=sym)
-    return value
+    return require_int_in_range(
+        value, name=name, minimum=minimum, maximum=maximum, allow_symint=True
+    )
 
 
 def require_positive_aligned_bytes(
@@ -120,6 +142,33 @@ def require_supported_device(device: torch.device, *, operator: str) -> None:
             f"{operator}: unsupported accelerator {target.architecture!r} "
             f"(requires NVIDIA {nv} or AMD {amd})"
         )
+
+
+def resolve_device_arg(
+    device: torch.device | str | int, *, operator: str, is_fake: bool = False
+) -> torch.device:
+    """Normalize a GPU or meta device argument without triggering host syncs."""
+    if isinstance(device, bool):
+        raise TypeError(f"{operator}: device must be torch.device, str, or int, got bool")
+    if isinstance(device, int):
+        if device < 0:
+            raise ValueError(f"{operator}: device index must be >= 0, got {device}")
+        dev = torch.device("cuda", device)
+    elif isinstance(device, (str, torch.device)):
+        dev = torch.device(device)
+    else:
+        raise TypeError(
+            f"{operator}: device must be torch.device, str, or int, got {type(device).__name__}"
+        )
+    if dev.type not in ("cuda", "meta"):
+        raise ValueError(f"{operator}: requires a CUDA/ROCm GPU or meta device, got {dev}")
+    if dev.type == "cuda" and dev.index is None:
+        dev = (
+            torch.empty((0,), device=dev).device
+            if (is_fake or torch.compiler.is_compiling())
+            else torch.device("cuda", torch.cuda.current_device())
+        )
+    return dev
 
 
 def _validate_op_preamble(
@@ -194,27 +243,18 @@ def validate_slab_side(
     offsets: object,
     *,
     name: str,
-    expected_device_type: str,
-    expected_device: torch.device | None,
+    expected_device: torch.device,
     slot_bytes: int | torch.SymInt | None,
     expected_slots: int | None,
-    require_pinned: bool,
     check_mutable: bool,
     is_fake: bool,
 ) -> tuple[torch.Tensor, torch.Tensor | None, int, int | torch.SymInt, int]:
-    """Validate one side (host or device) of a ``TieredSlab`` or scatter slab."""
+    """Validate one GPU ``uint8`` slab or put-source staging tensor."""
     checked = require_strided(tensor, name=name)
     if checked.dtype is not torch.uint8:
         raise ValueError(f"{name} must have dtype uint8, got {checked.dtype}")
-    if expected_device is not None:
-        if checked.device != expected_device:
-            raise ValueError(f"{name} must be on {expected_device}, got {checked.device}")
-    elif checked.device.type != expected_device_type and not (
-        is_fake and checked.device.type == "meta"
-    ):
-        raise ValueError(f"{name} must be on {expected_device_type}, got {checked.device}")
-    if require_pinned and not is_fake and checked.device.type == "cpu" and not checked.is_pinned():
-        raise ValueError(f"{name} must be pinned CPU memory (allocate with pin_memory=True)")
+    if checked.device != expected_device:
+        raise ValueError(f"{name} must be on {expected_device}, got {checked.device}")
     if check_mutable:
         check_tensor_mutability(checked, name=name)
     if not is_fake:
@@ -222,7 +262,6 @@ def validate_slab_side(
             raise ValueError(f"{name} storage offset must be {SLOT_BYTES_ALIGNMENT}-byte aligned")
         if checked.numel() > 0 and checked.data_ptr() % SLOT_BYTES_ALIGNMENT != 0:
             raise ValueError(f"{name} data pointer must be {SLOT_BYTES_ALIGNMENT}-byte aligned")
-
     return _validate_slab_layout(
         checked,
         offsets,
@@ -269,14 +308,53 @@ def s3_fifo_ring_layout(num_resident: int) -> tuple[int, int, int, int]:
         return 0, 1, 0, 2
     small_cap = max(1, num_resident // 10)
     main_cap = num_resident - small_cap
-    ghost_cap = main_cap
-    return small_cap, main_cap, ghost_cap, 2 * num_resident + ghost_cap
+    return small_cap, main_cap, main_cap, 2 * num_resident + main_cap
 
 
 def s3_fifo_state_len(num_items: int, num_resident: int) -> int:
     """Return packed ``s3_state`` ``int32`` length for ``(num_items, num_resident)``."""
     _, _, _, rings_len = s3_fifo_ring_layout(num_resident)
     return S3_FIFO_META_LEN + rings_len + num_items
+
+
+def host_mailbox_slot_layout(max_items: int, max_slabs: int) -> tuple[int, int, int, int]:
+    """Return ``(off_evict_items, off_src_ptrs, off_dst_ptrs, slot_bytes)`` (all 64B-aligned)."""
+    items_bytes = align_up(4 * max_items, HOST_MAILBOX_ALIGNMENT)
+    ptrs_bytes = align_up(8 * max_slabs * max_items, HOST_MAILBOX_ALIGNMENT)
+    off_evict = HOST_MAILBOX_OFF_FETCH_ITEMS + items_bytes
+    off_src = off_evict + items_bytes
+    off_dst = off_src + ptrs_bytes
+    return off_evict, off_src, off_dst, off_dst + ptrs_bytes
+
+
+def validate_host_mailbox_specs_args(
+    *, num_slots: int, max_items: int, max_slabs: int, allow_symint: bool = False
+) -> tuple[int, int, int]:
+    """Validate ``host_mailbox_specs`` parameters (concrete or symbolic)."""
+    n_slots = require_int_in_range(
+        num_slots,
+        name="num_slots",
+        minimum=HOST_MAILBOX_MIN_SLOTS,
+        maximum=HOST_MAILBOX_MAX_SLOTS,
+        allow_symint=allow_symint,
+    )
+    m_items = require_int_in_range(
+        max_items,
+        name="max_items",
+        minimum=HOST_MAILBOX_MIN_ITEMS,
+        maximum=HOST_MAILBOX_MAX_ITEMS,
+        allow_symint=allow_symint,
+    )
+    if not isinstance(m_items, torch.SymInt) and (m_items & (m_items - 1)) != 0:
+        raise ValueError(f"max_items must be a power of two, got {m_items}")
+    m_slabs = require_int_in_range(
+        max_slabs,
+        name="max_slabs",
+        minimum=1,
+        maximum=HOST_MAILBOX_MAX_SLABS,
+        allow_symint=allow_symint,
+    )
+    return n_slots, m_items, m_slabs
 
 
 def validate_slot_range_int32(slot_base: int, num_dev_slots: int) -> None:
@@ -297,39 +375,12 @@ def validate_slot_range_int32(slot_base: int, num_dev_slots: int) -> None:
     )
 
 
-def _collect_spans(
-    items: tuple[tuple[str, torch.Tensor | None], ...],
-) -> list[tuple[str, tuple[int, int, int]]]:
-    spans: list[tuple[str, tuple[int, int, int]]] = []
-    for name, tensor in items:
-        if tensor is None:
-            continue
-        span = strided_byte_span(tensor)
-        if span is not None:
-            spans.append((name, span))
-    return spans
-
-
-def _reject_cross_overlap(
-    left: list[tuple[str, tuple[int, int, int]]],
-    right: list[tuple[str, tuple[int, int, int]]],
+def _check_disjoint_from_group(
+    name: str, tensor: torch.Tensor, group: Sequence[tuple[str, torch.Tensor]]
 ) -> None:
-    for name_a, span_a in left:
-        for name_b, span_b in right:
-            if spans_overlap(span_a, span_b):
-                raise ValueError(f"{name_a} must not alias {name_b} in storage")
-
-
-def _reject_pairwise_slab_overlap(slabs: tuple[tuple[str, torch.Tensor, bool], ...]) -> None:
-    seen: list[tuple[str, tuple[int, int, int], bool]] = []
-    for name, tensor, is_indexed in slabs:
-        span = strided_byte_span(tensor)
-        if span is None:
-            continue
-        for other_name, other_span, other_indexed in seen:
-            if not (is_indexed and other_indexed) and spans_overlap(span, other_span):
-                raise ValueError(f"{name} must not alias {other_name} in storage")
-        seen.append((name, span, is_indexed))
+    for other_name, other_t in group:
+        if tensors_may_overlap(tensor, other_t):
+            raise ValueError(f"{name} must not alias {other_name} in storage")
 
 
 def validate_cache_storage_disjoint(
@@ -337,26 +388,25 @@ def validate_cache_storage_disjoint(
     directories: tuple[tuple[str, torch.Tensor], ...],
     device_slabs: tuple[tuple[str, torch.Tensor, bool], ...],
     offsets: tuple[tuple[str, torch.Tensor | None], ...] = (),
-    host_slabs: tuple[tuple[str, torch.Tensor, bool], ...] = (),
-    check_host_slabs: bool = False,
     is_fake: bool,
 ) -> None:
-    """Validate storage non-aliasing across directory tensors, offsets, and slabs."""
+    """Validate non-aliasing across mutable state tensors, read-only metadata, and slabs."""
     if is_fake:
         return
-    dir_spans = _collect_spans(directories)
-    for i, (name_a, span_a) in enumerate(dir_spans):
-        for name_b, span_b in dir_spans[i + 1 :]:
-            if spans_overlap(span_a, span_b):
+    ro = tuple((n, t) for n, t in offsets if t is not None)
+    for i, (name_a, ten_a) in enumerate(directories):
+        for name_b, ten_b in directories[i + 1 :]:
+            if tensors_may_overlap(ten_a, ten_b):
                 raise ValueError(f"{name_b} must not alias {name_a} in storage")
-    off_spans = _collect_spans(offsets)
-    _reject_cross_overlap(off_spans, dir_spans)
-    dev_spans = _collect_spans(tuple((n, t) for n, t, _ in device_slabs))
-    _reject_cross_overlap(dev_spans, dir_spans)
-    _reject_cross_overlap(dev_spans, off_spans)
-    _reject_pairwise_slab_overlap(device_slabs)
-    if check_host_slabs:
-        _reject_pairwise_slab_overlap(host_slabs)
+        for name_r, ten_r in ro:
+            if tensors_may_overlap(ten_r, ten_a):
+                raise ValueError(f"{name_r} must not alias {name_a} in storage")
+    for i, (name_s, ten_s, idx_s) in enumerate(device_slabs):
+        _check_disjoint_from_group(name_s, ten_s, directories)
+        _check_disjoint_from_group(name_s, ten_s, ro)
+        for name_o, ten_o, idx_o in device_slabs[:i]:
+            if not (idx_s and idx_o) and tensors_may_overlap(ten_s, ten_o):
+                raise ValueError(f"{name_s} must not alias {name_o} in storage")
 
 
 def validate_decay(decay: float) -> float:
@@ -367,14 +417,6 @@ def validate_decay(decay: float) -> float:
     _check(resolved > 0.0, "decay must be in (0.0, 1.0]", is_fake=sym)
     _check(resolved <= 1.0, "decay must be in (0.0, 1.0]", is_fake=sym)
     return resolved
-
-
-def validate_even_scratch(num_scratch: int, *, operator: str) -> None:
-    """Validate ``num_scratch >= 2`` and even for ping-pong double-buffered wave staging."""
-    sym = isinstance(num_scratch, torch.SymInt) or torch.compiler.is_compiling()
-    msg = f"{operator} with double_buffer=True requires even num_scratch >= 2"
-    _check(num_scratch >= 2, msg, is_fake=sym)
-    _check(num_scratch % 2 == 0, msg, is_fake=sym)
 
 
 def validate_hysteresis(hysteresis: float) -> float:
@@ -399,197 +441,6 @@ def validate_id_tensor(
     return checked
 
 
-def validate_slabs(  # noqa: PLR0913 - flat custom_op slab-bundle validation
-    *,
-    operator: str,
-    hosts: list[torch.Tensor],
-    devices: list[torch.Tensor],
-    host_offsets: list[torch.Tensor | None],
-    dev_offsets: list[torch.Tensor | None],
-    slot_bytes: list[int],
-    device: torch.device,
-    num_dev_slots: int,
-    host_mutable: bool,
-    fake: bool,
-    dir_specs: Sequence[tuple[str, torch.Tensor, torch.dtype, tuple[int, ...], bool]],
-    extra_readonly: Sequence[tuple[str, torch.Tensor | None]] = (),
-    sources: list[torch.Tensor] | None = None,
-    num_put: int = 0,
-) -> tuple[int, tuple[UvaSlabOperands, ...], tuple[tuple[torch.Tensor, int], ...]]:
-    """Validate paired host/device slabs, optional put sources, and storage non-aliasing."""
-    n_slabs = len(hosts)
-    specs: list[UvaSlabOperands] = []
-    src_specs: list[tuple[torch.Tensor, int]] = []
-    n_host: int | None = None
-    for i in range(n_slabs):
-        raw_sb = slot_bytes[i]
-        if isinstance(raw_sb, torch.SymInt):
-            sb: int | torch.SymInt | None = raw_sb
-        else:
-            validate_int_in_range(raw_sb, name=f"slot_bytes[{i}]", minimum=0, maximum=INT64_MAX)
-            sb = None if raw_sb == 0 else raw_sb
-        h_t, ho_t, nh, hb, hs = validate_slab_side(
-            hosts[i],
-            host_offsets[i],
-            name=f"hosts[{i}]",
-            expected_device_type="cpu",
-            expected_device=None,
-            slot_bytes=sb,
-            expected_slots=n_host,
-            require_pinned=True,
-            check_mutable=host_mutable,
-            is_fake=fake,
-        )
-        d_t, do_t, _, db, ds = validate_slab_side(
-            devices[i],
-            dev_offsets[i],
-            name=f"devices[{i}]",
-            expected_device_type=device.type,
-            expected_device=device,
-            slot_bytes=hb,
-            expected_slots=num_dev_slots,
-            require_pinned=False,
-            check_mutable=True,
-            is_fake=fake,
-        )
-        _check(db == hb, f"{operator} slab[{i}] slot_bytes mismatch: {hb} vs {db}", is_fake=fake)
-        if ho_t is not None and ho_t.device != device:
-            raise ValueError(f"{operator} host_offsets[{i}] must be on {device}")
-        if do_t is not None and do_t.device != device:
-            raise ValueError(f"{operator} dev_offsets[{i}] must be on {device}")
-        if sources is not None:
-            s_t, _, _, _, ss = validate_slab_side(
-                sources[i],
-                None,
-                name=f"sources[{i}]",
-                expected_device_type=device.type,
-                expected_device=device,
-                slot_bytes=hb,
-                expected_slots=num_put,
-                require_pinned=False,
-                check_mutable=False,
-                is_fake=fake,
-            )
-            src_specs.append((s_t, ss))
-        if n_host is None:
-            n_host = nh
-        specs.append(UvaSlabOperands(h_t, d_t, ho_t, do_t, hb, hs, ds))
-    assert n_host is not None
-    readonly: list[tuple[str, torch.Tensor | None]] = [
-        *((f"host_offsets[{i}]", s.host_offsets) for i, s in enumerate(specs)),
-        *((f"dev_offsets[{i}]", s.device_offsets) for i, s in enumerate(specs)),
-        *extra_readonly,
-        *((f"sources[{i}]", s_t) for i, (s_t, _) in enumerate(src_specs)),
-    ]
-    validate_cache_storage_disjoint(
-        directories=tuple((n, t) for n, t, _, _, _ in dir_specs),
-        device_slabs=tuple(
-            (f"devices[{i}]", s.device, s.device_offsets is not None) for i, s in enumerate(specs)
-        ),
-        offsets=tuple(readonly),
-        host_slabs=tuple(
-            (f"hosts[{i}]", s.host, s.host_offsets is not None) for i, s in enumerate(specs)
-        ),
-        check_host_slabs=host_mutable,
-        is_fake=fake,
-    )
-    return n_host, tuple(specs), tuple(src_specs)
-
-
-def validate_cache_inputs(  # noqa: PLR0913 - flat custom_op boundary validator
-    *,
-    operator: str,
-    hosts: list[torch.Tensor],
-    devices: list[torch.Tensor],
-    host_offsets: list[torch.Tensor | None],
-    dev_offsets: list[torch.Tensor | None],
-    slot_bytes: list[int],
-    item_to_slot: torch.Tensor,
-    item_to_host: torch.Tensor,
-    slot_to_item: torch.Tensor,
-    scratch_items: torch.Tensor,
-    step: torch.Tensor,
-    s3_state: torch.Tensor,
-    s3_flags: torch.Tensor,
-    s3_stamp: torch.Tensor,
-    slot_base: int,
-    host_mutable: bool,
-    check_target: bool = True,
-    extra_readonly: tuple[tuple[str, torch.Tensor | None], ...] = (),
-    sources: list[torch.Tensor] | None = None,
-    num_put: int = 0,
-) -> tuple[int, tuple[UvaSlabOperands, ...], tuple[tuple[torch.Tensor, int], ...], bool]:
-    """Validate all directory, target, scalar, and slab operands for an S3-FIFO ``SlotCache`` op."""
-    n_slabs = len(hosts)
-    if n_slabs < 1 or not (
-        len(devices) == len(host_offsets) == len(dev_offsets) == len(slot_bytes) == n_slabs
-    ):
-        raise ValueError(f"{operator}: slab argument lists must be non-empty with equal length")
-    if sources is not None and len(sources) != n_slabs:
-        raise ValueError(
-            f"{operator}: sources length ({len(sources)}) must match slabs ({n_slabs})"
-        )
-
-    device = item_to_slot.device
-    num_items = item_to_slot.shape[0]
-    num_resident = slot_to_item.shape[0]
-    num_scratch = scratch_items.shape[0]
-    all_t: tuple[torch.Tensor | None, ...] = (
-        *hosts,
-        *devices,
-        *host_offsets,
-        *dev_offsets,
-        *(sources or ()),
-        item_to_slot,
-        item_to_host,
-        slot_to_item,
-        scratch_items,
-        step,
-        s3_state,
-        s3_flags,
-        s3_stamp,
-        *(t for _, t in extra_readonly),
-    )
-    fake = _validate_op_preamble(all_t, device=device, operator=operator, check_target=check_target)
-
-    validate_int_in_range(num_items, name="num_items", minimum=1, maximum=INT32_MAX)
-    num_dev_slots = num_resident + num_scratch
-    validate_slot_range_int32(slot_base, num_dev_slots)
-
-    dir_specs = (
-        ("item_to_slot", item_to_slot, torch.int32, (num_items,), True),
-        ("item_to_host", item_to_host, torch.int32, (num_items,), False),
-        ("slot_to_item", slot_to_item, torch.int32, (num_resident,), True),
-        ("scratch_items", scratch_items, torch.int32, (num_scratch,), True),
-        ("step", step, torch.int64, (1,), True),
-        ("s3_state", s3_state, torch.int32, (s3_fifo_state_len(num_items, num_resident),), True),
-        ("s3_flags", s3_flags, torch.uint8, (num_items,), True),
-        ("s3_stamp", s3_stamp, torch.int64, (num_resident,), True),
-    )
-    for name, tensor, dtype, shape, mut in dir_specs:
-        validate_directory_tensor(
-            tensor, name=name, device=device, dtype=dtype, expected_shape=shape, check_mutable=mut
-        )
-
-    n_host, specs, src_specs = validate_slabs(
-        operator=operator,
-        hosts=hosts,
-        devices=devices,
-        host_offsets=host_offsets,
-        dev_offsets=dev_offsets,
-        slot_bytes=slot_bytes,
-        device=device,
-        num_dev_slots=num_dev_slots,
-        host_mutable=host_mutable,
-        fake=fake,
-        dir_specs=dir_specs,
-        extra_readonly=extra_readonly,
-        sources=sources,
-        num_put=num_put,
-    )
-    return n_host, specs, src_specs, fake
-
-
 def validate_directory_tier_counts(
     tier_resident_counts: object, *, num_resident: int, policy: str
 ) -> tuple[int, ...]:
@@ -611,44 +462,6 @@ def validate_directory_tier_counts(
     return res_counts
 
 
-def validate_directory_tier_metadata(
-    item_tier: torch.Tensor | None,
-    tier_ranges: torch.Tensor | None,
-    *,
-    num_items: int | torch.SymInt,
-    device: torch.device,
-    operator: str,
-) -> int:
-    """Validate optional ``SlotDirectory`` per-item tier map and ``int32[2, T]`` tier ranges."""
-    num_tiers = 1
-    if tier_ranges is not None:
-        tr = require_strided(tier_ranges, name="tier_ranges")
-        if (
-            tr.device != device
-            or tr.dtype is not torch.int32
-            or tr.ndim != 2
-            or tr.shape[0] != 2
-            or tr.shape[1] < 1
-            or not tr.is_contiguous()
-        ):
-            raise ValueError(
-                f"{operator}: tier_ranges must be contiguous int32 [2, num_tiers] on {device}"
-            )
-        num_tiers = int(tr.shape[1])
-        if num_tiers > 1 and item_tier is None:
-            raise ValueError(f"{operator}: multi-tier tier_ranges requires item_tier")
-    if item_tier is not None:
-        validate_directory_tensor(
-            item_tier,
-            name="item_tier",
-            device=device,
-            dtype=torch.int32,
-            expected_shape=(num_items,),
-            check_mutable=False,
-        )
-    return num_tiers
-
-
 def validate_item_subrange(
     item_offset: object,
     item_count: object,
@@ -666,24 +479,21 @@ def validate_item_subrange(
     )
     _check(off <= num_items, "item_offset must be <= num_items", is_fake=sym)
     if item_count is None:
-        cnt: int | torch.SymInt = num_items - off
-    else:
-        cnt = validate_int_in_range(item_count, name="item_count", minimum=0, maximum=INT32_MAX)
-        sym = sym or isinstance(cnt, torch.SymInt)
-        _check(
-            off + cnt <= num_items,
-            "item_offset + item_count must be <= num_items",
-            is_fake=sym,
-        )
+        return off, num_items - off
+    cnt = validate_int_in_range(item_count, name="item_count", minimum=0, maximum=INT32_MAX)
+    sym = sym or isinstance(cnt, torch.SymInt)
+    _check(off + cnt <= num_items, "item_offset + item_count must be <= num_items", is_fake=sym)
     return off, cnt
 
 
 def _sym_or_int_min(
     a: int | torch.SymInt, b: int | torch.SymInt, *, is_fake: bool
 ) -> int | torch.SymInt:
-    if is_fake or isinstance(a, torch.SymInt) or isinstance(b, torch.SymInt):
-        return torch.sym_min(a, b)
-    return min(a, b)
+    return (
+        torch.sym_min(a, b)
+        if (is_fake or isinstance(a, torch.SymInt) or isinstance(b, torch.SymInt))
+        else min(a, b)
+    )
 
 
 def _validate_1d_i32_tensor(
@@ -709,33 +519,11 @@ def _validate_1d_i32_tensor(
     return length
 
 
-def _validate_directory_ewma_tensors(
+def _validate_tensor_specs(
+    specs: tuple[tuple[str, torch.Tensor, torch.dtype, tuple[int | torch.SymInt, ...], bool], ...],
     *,
-    item_to_slot: torch.Tensor,
-    scratch_items: torch.Tensor,
-    ewma: torch.Tensor,
-    ewma_state: torch.Tensor,
-    num_resident: int,
-    mut_dir: bool,
-    mut_stats: bool,
-    slot_to_item: torch.Tensor | None = None,
+    device: torch.device,
 ) -> tuple[tuple[str, torch.Tensor], ...]:
-    device = item_to_slot.device
-    num_items = item_to_slot.shape[0]
-    num_scratch = scratch_items.shape[0]
-    state_len = ewma_state_len(num_resident, num_scratch)
-    specs: list[tuple[str, torch.Tensor, torch.dtype, tuple[int | torch.SymInt, ...], bool]] = [
-        ("item_to_slot", item_to_slot, torch.int32, (num_items,), mut_dir),
-    ]
-    if slot_to_item is not None:
-        specs.append(("slot_to_item", slot_to_item, torch.int32, (num_resident,), mut_dir))
-    specs.extend(
-        (
-            ("scratch_items", scratch_items, torch.int32, (num_scratch,), mut_dir),
-            ("ewma", ewma, torch.float32, (num_items,), mut_stats),
-            ("ewma_state", ewma_state, torch.int64, (state_len,), mut_stats),
-        )
-    )
     for name, tensor, dtype, shape, check_mut in specs:
         validate_directory_tensor(
             tensor,
@@ -748,7 +536,152 @@ def _validate_directory_ewma_tensors(
     return tuple((name, tensor) for name, tensor, _, _, _ in specs)
 
 
-def validate_directory_plan_inputs(  # noqa: PLR0913 - unified host-less directory planner validator
+def _validate_plan_common(
+    *,
+    operator: str,
+    ids: tuple[str, torch.Tensor],
+    dir_specs: tuple[
+        tuple[str, torch.Tensor, torch.dtype, tuple[int | torch.SymInt, ...], bool], ...
+    ],
+    outputs: tuple[
+        tuple[str, torch.Tensor],
+        tuple[tuple[str, torch.Tensor | None], ...],
+        tuple[str, torch.Tensor],
+    ],
+    readonly_extras: tuple[tuple[str, torch.Tensor | None], ...],
+    range_dims: tuple[int, int, int, int, int],
+    min_cap_fn: Callable[
+        [int | torch.SymInt, int | torch.SymInt, bool], tuple[int | torch.SymInt, str]
+    ],
+    check_target: bool,
+) -> tuple[torch.Tensor, int | torch.SymInt, int | torch.SymInt, bool]:
+    """Shared validation core for EWMA fetch, EWMA waves, S3-FIFO fetch, and S3-FIFO put."""
+    ids_name, ids_tensor = ids
+    out_primary, out_siblings, out_count = outputs
+    slot_base, num_resident, num_scratch, item_offset, item_count = range_dims
+    item_to_slot = dir_specs[0][1]
+    device = item_to_slot.device
+    all_t: tuple[torch.Tensor | None, ...] = (
+        ids_tensor,
+        *(t for _, t, _, _, _ in dir_specs),
+        out_primary[1],
+        *(t for _, t in out_siblings),
+        out_count[1],
+        *(t for _, t in readonly_extras),
+    )
+    fake = _validate_op_preamble(all_t, device=device, operator=operator, check_target=check_target)
+    checked_ids = validate_id_tensor(ids_tensor, name=ids_name, operator=operator, device=device)
+
+    num_items = item_to_slot.shape[0]
+    validate_int_in_range(num_items, name="num_items", minimum=1, maximum=INT32_MAX)
+    validate_int_in_range(num_resident, name="num_resident", minimum=0, maximum=INT32_MAX)
+    validate_int_in_range(num_scratch, name="num_scratch", minimum=0, maximum=INT32_MAX)
+    validate_slot_range_int32(slot_base, num_resident + num_scratch)
+    off, cnt = validate_item_subrange(item_offset, item_count, num_items=num_items, is_fake=fake)
+
+    mut_dir = not fake
+    checked_dir = _validate_tensor_specs(
+        tuple((n, t, dt, sh, cm and mut_dir) for n, t, dt, sh, cm in dir_specs),
+        device=device,
+    )
+    op_cap = _validate_1d_i32_tensor(
+        out_primary[1], name=out_primary[0], device=device, check_mutable=mut_dir
+    )
+    active_outs: list[tuple[str, torch.Tensor]] = [out_primary]
+    for sib_name, sib_t in out_siblings:
+        if sib_t is None:
+            continue
+        validate_directory_tensor(
+            sib_t,
+            name=sib_name,
+            device=device,
+            dtype=torch.int32,
+            expected_shape=(op_cap,),
+            check_mutable=mut_dir,
+        )
+        active_outs.append((sib_name, sib_t))
+    validate_directory_tensor(
+        out_count[1],
+        name=out_count[0],
+        device=device,
+        dtype=torch.int32,
+        expected_shape=(1,),
+        check_mutable=mut_dir,
+    )
+    active_outs.append(out_count)
+
+    min_cap, cap_label = min_cap_fn(checked_ids.numel(), cnt, fake)
+    _check(
+        op_cap >= min_cap,
+        f"{operator}: {out_primary[0]} length ({op_cap}) must be >= {cap_label} ({min_cap})",
+        is_fake=fake,
+    )
+    validate_cache_storage_disjoint(
+        directories=(*checked_dir, *active_outs),
+        device_slabs=(),
+        offsets=((ids_name, checked_ids), *readonly_extras),
+        is_fake=fake,
+    )
+    return checked_ids, off, cnt, fake
+
+
+def _fetch_min_cap(
+    req_numel: int | torch.SymInt,
+    cnt: int | torch.SymInt,
+    *,
+    num_resident: int,
+    num_scratch: int,
+    promote: bool,
+    max_promote: int,
+    fake: bool,
+) -> tuple[int | torch.SymInt, str]:
+    if not promote or num_resident == 0:
+        eff_max: int | torch.SymInt = 0
+    elif max_promote < 0:
+        eff_max = req_numel
+    else:
+        eff_max = _sym_or_int_min(req_numel, max_promote, is_fake=fake)
+    min_cap = _sym_or_int_min(
+        _sym_or_int_min(req_numel, eff_max + num_scratch, is_fake=fake), cnt, is_fake=fake
+    )
+    return min_cap, "max possible ops"
+
+
+def _validate_directory_tier_metadata(
+    item_tier: torch.Tensor | None,
+    tier_ranges: torch.Tensor | None,
+    *,
+    num_items: int | torch.SymInt,
+    device: torch.device,
+    operator: str,
+) -> None:
+    if tier_ranges is not None:
+        tr = require_strided(tier_ranges, name="tier_ranges")
+        if (
+            tr.device != device
+            or tr.dtype is not torch.int32
+            or tr.ndim != 2
+            or tr.shape[0] != 2
+            or tr.shape[1] < 1
+            or not tr.is_contiguous()
+        ):
+            raise ValueError(
+                f"{operator}: tier_ranges must be contiguous int32 [2, num_tiers] on {device}"
+            )
+        if int(tr.shape[1]) > 1 and item_tier is None:
+            raise ValueError(f"{operator}: multi-tier tier_ranges requires item_tier")
+    if item_tier is not None:
+        validate_directory_tensor(
+            item_tier,
+            name="item_tier",
+            device=device,
+            dtype=torch.int32,
+            expected_shape=(num_items,),
+            check_mutable=False,
+        )
+
+
+def validate_directory_plan_inputs(  # noqa: PLR0913 - unified EWMA directory planner validator
     *,
     operator: str,
     requested_ids: torch.Tensor,
@@ -757,8 +690,8 @@ def validate_directory_plan_inputs(  # noqa: PLR0913 - unified host-less directo
     ewma: torch.Tensor,
     ewma_state: torch.Tensor,
     item_tier: torch.Tensor | None,
-    out_miss_items: torch.Tensor,
-    out_num_misses: torch.Tensor,
+    out_fetch_items: torch.Tensor,
+    out_num_ops: torch.Tensor,
     slot_base: int,
     item_offset: int,
     item_count: int,
@@ -766,6 +699,7 @@ def validate_directory_plan_inputs(  # noqa: PLR0913 - unified host-less directo
     slot_to_item: torch.Tensor | None = None,
     tier_ranges: torch.Tensor | None = None,
     out_dst_slots: torch.Tensor | None = None,
+    out_evict_items: torch.Tensor | None = None,
     promote: bool = True,
     max_promote: int = -1,
     hysteresis: float = 0.0,
@@ -774,7 +708,7 @@ def validate_directory_plan_inputs(  # noqa: PLR0913 - unified host-less directo
     update_stats: bool = True,
     check_target: bool = True,
 ) -> tuple[torch.Tensor, int | torch.SymInt, int | torch.SymInt, float, float, bool]:
-    """Validate inputs for ``cache_plan_fetch_`` or ``cache_plan_waves_``."""
+    """Validate inputs for EWMA ``cache_plan_fetch_`` or ``cache_plan_waves_``."""
     resolved_decay = validate_decay(decay)
     is_fetch = out_dst_slots is not None
     if is_fetch:
@@ -791,110 +725,193 @@ def validate_directory_plan_inputs(  # noqa: PLR0913 - unified host-less directo
         n_res = num_resident
         mut_stats = update_stats
 
-    device = item_to_slot.device
-    all_t: tuple[torch.Tensor | None, ...] = (
-        requested_ids,
-        item_to_slot,
-        slot_to_item,
-        scratch_items,
-        ewma,
-        ewma_state,
-        item_tier,
-        tier_ranges,
-        out_miss_items,
-        out_dst_slots,
-        out_num_misses,
-    )
-    fake = _validate_op_preamble(all_t, device=device, operator=operator, check_target=check_target)
-    req = validate_id_tensor(requested_ids, name="requested_ids", operator=operator, device=device)
-
     num_items = item_to_slot.shape[0]
     num_scratch = scratch_items.shape[0]
-    validate_int_in_range(num_items, name="num_items", minimum=1, maximum=INT32_MAX)
-    validate_int_in_range(n_res, name="num_resident", minimum=0, maximum=INT32_MAX)
-    validate_int_in_range(num_scratch, name="num_scratch", minimum=0, maximum=INT32_MAX)
-    validate_slot_range_int32(slot_base, n_res + num_scratch)
-    off, cnt = validate_item_subrange(item_offset, item_count, num_items=num_items, is_fake=fake)
-    validate_directory_tier_metadata(
-        item_tier, tier_ranges, num_items=num_items, device=device, operator=operator
+    _validate_directory_tier_metadata(
+        item_tier, tier_ranges, num_items=num_items, device=item_to_slot.device, operator=operator
     )
-
-    mut_dir = not fake
-    dir_tensors = _validate_directory_ewma_tensors(
-        item_to_slot=item_to_slot,
-        slot_to_item=slot_to_item,
-        scratch_items=scratch_items,
-        ewma=ewma,
-        ewma_state=ewma_state,
-        num_resident=n_res,
-        mut_dir=mut_dir,
-        mut_stats=mut_stats and mut_dir,
-    )
-    miss_cap = _validate_1d_i32_tensor(
-        out_miss_items, name="out_miss_items", device=device, check_mutable=mut_dir
-    )
-    validate_directory_tensor(
-        out_num_misses,
-        name="out_num_misses",
-        device=device,
-        dtype=torch.int32,
-        expected_shape=(1,),
-        check_mutable=mut_dir,
-    )
-
-    req_numel = req.numel()
-    if is_fetch:
-        assert out_dst_slots is not None
-        if not promote or n_res == 0:
-            eff_max_promote: int | torch.SymInt = 0
-        elif max_promote < 0:
-            eff_max_promote = req_numel
-        else:
-            eff_max_promote = _sym_or_int_min(req_numel, max_promote, is_fake=fake)
-        min_cap = _sym_or_int_min(
-            _sym_or_int_min(req_numel, eff_max_promote + num_scratch, is_fake=fake),
-            cnt,
-            is_fake=fake,
+    ewma_specs: list[
+        tuple[str, torch.Tensor, torch.dtype, tuple[int | torch.SymInt, ...], bool]
+    ] = [
+        ("item_to_slot", item_to_slot, torch.int32, (num_items,), True),
+    ]
+    if slot_to_item is not None:
+        ewma_specs.append(("slot_to_item", slot_to_item, torch.int32, (n_res,), True))
+    ewma_specs.extend(
+        (
+            ("scratch_items", scratch_items, torch.int32, (num_scratch,), True),
+            ("ewma", ewma, torch.float32, (num_items,), mut_stats),
+            (
+                "ewma_state",
+                ewma_state,
+                torch.int64,
+                (ewma_state_len(n_res, num_scratch),),
+                mut_stats,
+            ),
         )
-        cap_label = "max possible misses"
-        validate_directory_tensor(
-            out_dst_slots,
-            name="out_dst_slots",
-            device=device,
-            dtype=torch.int32,
-            expected_shape=(miss_cap,),
-            check_mutable=mut_dir,
-        )
-    else:
-        min_cap = _sym_or_int_min(req_numel, cnt, is_fake=fake)
-        cap_label = "min(requested_ids.numel(), item_count)"
-    _check(
-        miss_cap >= min_cap,
-        f"{operator}: out_miss_items length ({miss_cap}) must be >= {cap_label} ({min_cap})",
-        is_fake=fake,
     )
-    validate_cache_storage_disjoint(
-        directories=(
-            *dir_tensors,
-            ("out_miss_items", out_miss_items),
-            *((("out_dst_slots", out_dst_slots),) if out_dst_slots is not None else ()),
-            ("out_num_misses", out_num_misses),
+    req, off, cnt, fake = _validate_plan_common(
+        operator=operator,
+        ids=("requested_ids", requested_ids),
+        dir_specs=tuple(ewma_specs),
+        outputs=(
+            ("out_fetch_items", out_fetch_items),
+            (
+                (("out_dst_slots", out_dst_slots), ("out_evict_items", out_evict_items))
+                if is_fetch
+                else ()
+            ),
+            ("out_num_ops", out_num_ops),
         ),
-        device_slabs=(),
-        offsets=(
-            ("requested_ids", req),
-            ("item_tier", item_tier),
-            ("tier_ranges", tier_ranges),
+        readonly_extras=(("item_tier", item_tier), ("tier_ranges", tier_ranges)),
+        range_dims=(slot_base, n_res, num_scratch, item_offset, item_count),
+        min_cap_fn=(
+            (
+                lambda n, c, f: _fetch_min_cap(
+                    n,
+                    c,
+                    num_resident=n_res,
+                    num_scratch=num_scratch,
+                    promote=promote,
+                    max_promote=max_promote,
+                    fake=f,
+                )
+            )
+            if is_fetch
+            else (
+                lambda n, c, f: (_sym_or_int_min(n, c, is_fake=f), "min(requested_ids, item_count)")
+            )
         ),
-        is_fake=fake,
+        check_target=check_target,
     )
     return req, off, cnt, resolved_decay, resolved_hyst, fake
 
 
+def _s3_dir_specs(
+    item_to_slot: torch.Tensor,
+    slot_to_item: torch.Tensor,
+    scratch_items: torch.Tensor,
+    step: torch.Tensor,
+    s3_state: torch.Tensor,
+    s3_flags: torch.Tensor,
+    s3_stamp: torch.Tensor,
+) -> tuple[tuple[str, torch.Tensor, torch.dtype, tuple[int | torch.SymInt, ...], bool], ...]:
+    num_items = item_to_slot.shape[0]
+    num_resident = slot_to_item.shape[0]
+    num_scratch = scratch_items.shape[0]
+    return (
+        ("item_to_slot", item_to_slot, torch.int32, (num_items,), True),
+        ("slot_to_item", slot_to_item, torch.int32, (num_resident,), True),
+        ("scratch_items", scratch_items, torch.int32, (num_scratch,), True),
+        ("step", step, torch.int64, (1,), True),
+        ("s3_state", s3_state, torch.int32, (s3_fifo_state_len(num_items, num_resident),), True),
+        ("s3_flags", s3_flags, torch.uint8, (num_items,), True),
+        ("s3_stamp", s3_stamp, torch.int64, (num_resident,), True),
+    )
+
+
+def validate_s3_fifo_plan_fetch_inputs(  # noqa: PLR0913 - S3-FIFO fetch planner validator
+    *,
+    requested_ids: torch.Tensor,
+    item_to_slot: torch.Tensor,
+    slot_to_item: torch.Tensor,
+    scratch_items: torch.Tensor,
+    step: torch.Tensor,
+    s3_state: torch.Tensor,
+    s3_flags: torch.Tensor,
+    s3_stamp: torch.Tensor,
+    out_fetch_items: torch.Tensor,
+    out_dst_slots: torch.Tensor,
+    out_evict_items: torch.Tensor | None,
+    out_num_ops: torch.Tensor,
+    slot_base: int,
+    item_offset: int,
+    item_count: int,
+    promote: bool,
+    max_promote: int,
+    check_target: bool = True,
+) -> tuple[torch.Tensor, int | torch.SymInt, int | torch.SymInt, bool]:
+    """Validate inputs for host-less S3-FIFO ``cache_plan_fetch_``."""
+    require_bool(promote, name="promote")
+    validate_int_in_range(max_promote, name="max_promote", minimum=-1)
+    n_res = slot_to_item.shape[0]
+    n_scr = scratch_items.shape[0]
+    return _validate_plan_common(
+        operator="cache_plan_fetch_",
+        ids=("requested_ids", requested_ids),
+        dir_specs=_s3_dir_specs(
+            item_to_slot, slot_to_item, scratch_items, step, s3_state, s3_flags, s3_stamp
+        ),
+        outputs=(
+            ("out_fetch_items", out_fetch_items),
+            (("out_dst_slots", out_dst_slots), ("out_evict_items", out_evict_items)),
+            ("out_num_ops", out_num_ops),
+        ),
+        readonly_extras=(),
+        range_dims=(slot_base, n_res, n_scr, item_offset, item_count),
+        min_cap_fn=lambda n, c, f: _fetch_min_cap(
+            n,
+            c,
+            num_resident=n_res,
+            num_scratch=n_scr,
+            promote=promote,
+            max_promote=max_promote,
+            fake=f,
+        ),
+        check_target=check_target,
+    )
+
+
+def validate_s3_fifo_plan_put_inputs(  # noqa: PLR0913 - S3-FIFO put planner validator
+    *,
+    item_ids: torch.Tensor,
+    item_to_slot: torch.Tensor,
+    slot_to_item: torch.Tensor,
+    scratch_items: torch.Tensor,
+    step: torch.Tensor,
+    s3_state: torch.Tensor,
+    s3_flags: torch.Tensor,
+    s3_stamp: torch.Tensor,
+    out_src_indices: torch.Tensor,
+    out_dst_slots: torch.Tensor,
+    out_evict_items: torch.Tensor,
+    out_num_ops: torch.Tensor,
+    slot_base: int,
+    item_offset: int,
+    item_count: int,
+    admit: bool,
+    check_target: bool = True,
+) -> tuple[torch.Tensor, int | torch.SymInt, int | torch.SymInt, bool]:
+    """Validate inputs for host-less S3-FIFO ``cache_plan_put_``."""
+    require_bool(admit, name="admit")
+    return _validate_plan_common(
+        operator="cache_plan_put_",
+        ids=("item_ids", item_ids),
+        dir_specs=_s3_dir_specs(
+            item_to_slot, slot_to_item, scratch_items, step, s3_state, s3_flags, s3_stamp
+        ),
+        outputs=(
+            ("out_src_indices", out_src_indices),
+            (("out_dst_slots", out_dst_slots), ("out_evict_items", out_evict_items)),
+            ("out_num_ops", out_num_ops),
+        ),
+        readonly_extras=(),
+        range_dims=(
+            slot_base,
+            slot_to_item.shape[0],
+            scratch_items.shape[0],
+            item_offset,
+            item_count,
+        ),
+        min_cap_fn=lambda n, c, f: (_sym_or_int_min(n, c, is_fake=f), "max unique puts"),
+        check_target=check_target,
+    )
+
+
 def validate_build_wave_map_inputs(
     *,
-    miss_items: torch.Tensor,
-    num_misses: torch.Tensor,
+    fetch_items: torch.Tensor,
+    num_ops: torch.Tensor,
     wave_to_slot: torch.Tensor,
     num_resident: int,
     num_scratch: int,
@@ -907,9 +924,12 @@ def validate_build_wave_map_inputs(
     operator = "cache_build_wave_map_"
     require_bool(double_buffer, name="double_buffer")
     device = wave_to_slot.device
-    all_t: tuple[torch.Tensor, ...] = (miss_items, num_misses, wave_to_slot)
-    fake = _validate_op_preamble(all_t, device=device, operator=operator, check_target=check_target)
-
+    fake = _validate_op_preamble(
+        (fetch_items, num_ops, wave_to_slot),
+        device=device,
+        operator=operator,
+        check_target=check_target,
+    )
     _validate_1d_i32_tensor(
         wave_to_slot, name="wave_to_slot", device=device, minimum=1, check_mutable=not fake
     )
@@ -917,14 +937,16 @@ def validate_build_wave_map_inputs(
     validate_int_in_range(num_scratch, name="num_scratch", minimum=0, maximum=INT32_MAX)
     _check(num_scratch > 0, f"{operator} requires num_scratch > 0", is_fake=fake)
     if double_buffer:
-        validate_even_scratch(num_scratch, operator=operator)
+        sym = isinstance(num_scratch, torch.SymInt) or torch.compiler.is_compiling()
+        msg = f"{operator} with double_buffer=True requires even num_scratch >= 2"
+        _check(num_scratch >= 2, msg, is_fake=sym)
+        _check(num_scratch % 2 == 0, msg, is_fake=sym)
     validate_int_in_range(wave, name="wave", minimum=0, maximum=INT64_MAX)
     validate_slot_range_int32(slot_base, num_resident + num_scratch)
-
-    _validate_1d_i32_tensor(miss_items, name="miss_items", device=device)
+    _validate_1d_i32_tensor(fetch_items, name="fetch_items", device=device)
     validate_directory_tensor(
-        num_misses,
-        name="num_misses",
+        num_ops,
+        name="num_ops",
         device=device,
         dtype=torch.int32,
         expected_shape=(1,),
@@ -933,217 +955,333 @@ def validate_build_wave_map_inputs(
     validate_cache_storage_disjoint(
         directories=(("wave_to_slot", wave_to_slot),),
         device_slabs=(),
-        offsets=(("miss_items", miss_items), ("num_misses", num_misses)),
+        offsets=(("fetch_items", fetch_items), ("num_ops", num_ops)),
         is_fake=fake,
     )
     return fake
 
 
-def _validate_scatter_plan_tensors(
+def _validate_uniform_1d_i32_group(
+    named_tensors: tuple[tuple[str, torch.Tensor | None], ...],
     *,
     operator: str,
     device: torch.device,
-    item_ids: torch.Tensor | None,
-    dst_slots: torch.Tensor | None,
-    item_bytes: list[torch.Tensor | None],
-    dst_slot_start: int,
+    minimum: int,
     fake: bool,
-) -> tuple[int | torch.SymInt | None, int | torch.SymInt | None]:
-    """Validate optional scatter index and per-item byte-length metadata tensors."""
-    if any(ib is not None for ib in item_bytes) and item_ids is None:
-        raise ValueError(f"{operator}: item_ids is required when item_bytes is provided")
-
-    plan_cap: int | torch.SymInt | None = None
-    if item_ids is not None:
-        plan_cap = _validate_1d_i32_tensor(item_ids, name="item_ids", device=device)
-    if dst_slots is not None:
-        _check(
-            dst_slot_start == 0,
-            f"{operator}: dst_slot_start must be 0 when dst_slots is provided",
-            is_fake=fake,
-        )
-        ds_cap = _validate_1d_i32_tensor(dst_slots, name="dst_slots", device=device)
-        if plan_cap is not None:
-            _check(
-                ds_cap == plan_cap,
-                f"{operator}: dst_slots length ({ds_cap}) must match item_ids length ({plan_cap})",
-                is_fake=fake,
-            )
-        plan_cap = ds_cap
-
-    num_item_bytes: int | torch.SymInt | None = None
-    for i, ib in enumerate(item_bytes):
-        if ib is None:
+) -> int | torch.SymInt | None:
+    expected: int | torch.SymInt | None = None
+    for name, tensor in named_tensors:
+        if tensor is None:
             continue
-        ib_len = _validate_1d_i32_tensor(ib, name=f"item_bytes[{i}]", device=device, minimum=1)
-        if num_item_bytes is None:
-            num_item_bytes = ib_len
+        length = _validate_1d_i32_tensor(tensor, name=name, device=device, minimum=minimum)
+        if expected is None:
+            expected = length
         else:
             _check(
-                ib_len == num_item_bytes,
-                f"{operator}: item_bytes[{i}] length ({ib_len}) must match ({num_item_bytes})",
+                length == expected,
+                f"{operator}: {name} length ({length}) must match ({expected})",
                 is_fake=fake,
             )
+    return expected
+
+
+def _validate_exchange_plan_tensors(
+    *,
+    operator: str,
+    device: torch.device,
+    fetch_items: torch.Tensor | None,
+    evict_items: torch.Tensor | None,
+    slots: torch.Tensor | None,
+    src_indices: torch.Tensor | None,
+    item_bytes: list[torch.Tensor | None],
+    has_put_sources: bool,
+    slot_start: int,
+    fake: bool,
+) -> tuple[int | torch.SymInt | None, int | torch.SymInt | None]:
+    if has_put_sources and fetch_items is not None:
+        raise ValueError(f"{operator}: fetch_items and put_sources are mutually exclusive")
+    if fetch_items is None and evict_items is None and not has_put_sources:
+        raise ValueError(
+            f"{operator}: at least one of fetch_items, evict_items, or put_sources is required"
+        )
+    if src_indices is not None and not has_put_sources:
+        raise ValueError(f"{operator}: src_indices requires put_sources")
+    if any(ib is not None for ib in item_bytes) and fetch_items is None and evict_items is None:
+        raise ValueError(f"{operator}: item_bytes requires fetch_items or evict_items")
+
+    plan_cap = _validate_uniform_1d_i32_group(
+        (
+            ("fetch_items", fetch_items),
+            ("evict_items", evict_items),
+            ("slots", slots),
+            ("src_indices", src_indices),
+        ),
+        operator=operator,
+        device=device,
+        minimum=0,
+        fake=fake,
+    )
+    if slots is not None:
+        _check(
+            slot_start == 0,
+            f"{operator}: slot_start must be 0 when slots is provided",
+            is_fake=fake,
+        )
+    num_item_bytes = _validate_uniform_1d_i32_group(
+        tuple((f"item_bytes[{i}]", ib) for i, ib in enumerate(item_bytes)),
+        operator=operator,
+        device=device,
+        minimum=1,
+        fake=fake,
+    )
     return plan_cap, num_item_bytes
 
 
-def validate_scatter_slabs_inputs(  # noqa: PLR0913 - flat custom_op slab-scatter validator
+def _validate_exchange_slab_operands(
     *,
-    src_slabs: list[torch.Tensor],
-    dst_slabs: list[torch.Tensor],
-    dst_offsets: list[torch.Tensor | None],
+    operator: str,
+    device: torch.device,
+    slabs: list[torch.Tensor],
+    put_sources: list[torch.Tensor],
+    slot_offsets: list[torch.Tensor | None],
     slot_bytes: list[int],
     item_bytes: list[torch.Tensor | None],
-    item_ids: torch.Tensor | None,
-    dst_slots: torch.Tensor | None,
-    num_items: torch.Tensor,
-    dst_slot_start: int,
-    slice_start: int,
-    slice_len: int,
-    check_target: bool = True,
-) -> tuple[tuple[ScatterSlabOperands, ...], int, int, int, bool]:
-    """Validate all inputs for ``piper_kernels::cache_scatter_slabs_``."""
-    operator = "cache_scatter_slabs_"
-    n_slabs = len(src_slabs)
-    if n_slabs < 1 or not (
-        len(dst_slabs) == len(dst_offsets) == len(slot_bytes) == len(item_bytes) == n_slabs
-    ):
-        raise ValueError(f"{operator}: slab argument lists must be non-empty with equal length")
-
-    device = require_strided(dst_slabs[0], name="dst_slabs[0]").device
-    all_t: tuple[torch.Tensor | None, ...] = (
-        *src_slabs,
-        *dst_slabs,
-        *dst_offsets,
-        *item_bytes,
-        item_ids,
-        dst_slots,
-        num_items,
-    )
-    fake = _validate_op_preamble(all_t, device=device, operator=operator, check_target=check_target)
-
-    validate_directory_tensor(
-        num_items,
-        name="num_items",
-        device=device,
-        dtype=torch.int32,
-        expected_shape=(1,),
-        check_mutable=False,
-    )
-    validate_int_in_range(slice_start, name="slice_start", minimum=0, maximum=INT32_MAX)
-    validate_int_in_range(slice_len, name="slice_len", minimum=0, maximum=INT32_MAX)
-    validate_int_in_range(dst_slot_start, name="dst_slot_start", minimum=0, maximum=INT32_MAX)
-    plan_cap, num_item_bytes = _validate_scatter_plan_tensors(
-        operator=operator,
-        device=device,
-        item_ids=item_ids,
-        dst_slots=dst_slots,
-        item_bytes=item_bytes,
-        dst_slot_start=dst_slot_start,
-        fake=fake,
-    )
-
-    specs: list[ScatterSlabOperands] = []
-    chunk_slots: int | torch.SymInt | None = None
-    num_dst_slots: int | torch.SymInt | None = None
-    for i in range(n_slabs):
+    slabs_mutable: bool,
+    fake: bool,
+) -> tuple[tuple[ExchangeSlabOperands, ...], int | torch.SymInt, int | torch.SymInt | None]:
+    has_put = len(put_sources) > 0
+    specs: list[ExchangeSlabOperands] = []
+    num_vram_slots: int | torch.SymInt | None = None
+    num_put_rows: int | torch.SymInt | None = None
+    for i, slab_t in enumerate(slabs):
         raw_sb = slot_bytes[i]
         if isinstance(raw_sb, torch.SymInt):
             sb: int | torch.SymInt | None = raw_sb
         else:
             validate_int_in_range(raw_sb, name=f"slot_bytes[{i}]", minimum=0, maximum=INT64_MAX)
             sb = None if raw_sb == 0 else raw_sb
-        s_t, _, n_src, s_bytes, s_stride = validate_slab_side(
-            src_slabs[i],
-            None,
-            name=f"src_slabs[{i}]",
-            expected_device_type="cpu",
-            expected_device=None,
-            slot_bytes=sb,
-            expected_slots=chunk_slots,
-            require_pinned=True,
-            check_mutable=False,
-            is_fake=fake,
-        )
-        if chunk_slots is None:
-            chunk_slots = n_src
-            validate_int_in_range(
-                chunk_slots, name="src_slabs[0].shape[0]", minimum=1, maximum=INT32_MAX
-            )
         d_t, do_t, n_dst, d_bytes, d_stride = validate_slab_side(
-            dst_slabs[i],
-            dst_offsets[i],
-            name=f"dst_slabs[{i}]",
-            expected_device_type=device.type,
+            slab_t,
+            slot_offsets[i],
+            name=f"slabs[{i}]",
             expected_device=device,
-            slot_bytes=s_bytes,
-            expected_slots=num_dst_slots,
-            require_pinned=False,
-            check_mutable=not fake,
+            slot_bytes=sb,
+            expected_slots=num_vram_slots,
+            check_mutable=slabs_mutable,
             is_fake=fake,
         )
-        if num_dst_slots is None:
-            num_dst_slots = n_dst
-            validate_int_in_range(num_dst_slots, name="num_dst_slots", minimum=1, maximum=INT32_MAX)
-        _check(d_bytes == s_bytes, f"{operator} slab[{i}] slot_bytes mismatch", is_fake=fake)
+        if num_vram_slots is None:
+            num_vram_slots = n_dst
+            validate_int_in_range(
+                num_vram_slots, name="num_vram_slots", minimum=1, maximum=INT32_MAX
+            )
         if do_t is not None and do_t.device != device:
-            raise ValueError(f"{operator} dst_offsets[{i}] must be on {device}")
+            raise ValueError(f"{operator}: slot_offsets[{i}] must be on {device}")
+        p_t: torch.Tensor | None = None
+        p_stride = 0
+        if has_put:
+            p_t, _, n_put, p_bytes, p_stride = validate_slab_side(
+                put_sources[i],
+                None,
+                name=f"put_sources[{i}]",
+                expected_device=device,
+                slot_bytes=d_bytes,
+                expected_slots=num_put_rows,
+                check_mutable=False,
+                is_fake=fake,
+            )
+            _check(p_bytes == d_bytes, f"{operator}: put_sources[{i}] width mismatch", is_fake=fake)
+            if num_put_rows is None:
+                num_put_rows = n_put
         specs.append(
-            ScatterSlabOperands(
-                src=s_t,
-                dst=d_t,
-                dst_offsets=do_t,
-                slot_bytes=s_bytes,
-                src_stride=s_stride,
-                dst_stride=d_stride,
+            ExchangeSlabOperands(
+                slab=d_t,
+                slot_offsets=do_t,
+                slot_bytes=d_bytes,
+                slab_stride=d_stride,
                 item_bytes=item_bytes[i],
+                put_source=p_t,
+                put_stride=p_stride,
             )
         )
+    assert num_vram_slots is not None
+    return tuple(specs), num_vram_slots, num_put_rows
 
-    assert chunk_slots is not None
-    assert num_dst_slots is not None
+
+def validate_exchange_slabs_inputs(  # noqa: PLR0913 - flat custom_op bidirectional exchange validator
+    *,
+    slabs: list[torch.Tensor],
+    ring_ptr: torch.Tensor,
+    mailbox_state: torch.Tensor,
+    scratch_ptrs: torch.Tensor,
+    put_sources: list[torch.Tensor],
+    slot_offsets: list[torch.Tensor | None],
+    slot_bytes: list[int],
+    item_bytes: list[torch.Tensor | None],
+    fetch_items: torch.Tensor | None,
+    evict_items: torch.Tensor | None,
+    slots: torch.Tensor | None,
+    src_indices: torch.Tensor | None,
+    num_ops: torch.Tensor,
+    num_ring_slots: int,
+    max_items: int,
+    max_slabs: int,
+    slot_start: int,
+    slice_start: int,
+    slice_len: int,
+    tag: int,
+    flags: int,
+    timeout_ns: int,
+    check_target: bool = True,
+) -> tuple[tuple[ExchangeSlabOperands, ...], int, int, int, int, bool]:
+    """Validate all inputs for ``piper_kernels::cache_exchange_slabs_``."""
+    operator = "cache_exchange_slabs_"
+    n_slabs = len(slabs)
+    if n_slabs < 1:
+        raise ValueError(f"{operator}: number of slabs ({n_slabs}) must be in [1, {max_slabs}]")
+    if not (len(slot_offsets) == len(slot_bytes) == len(item_bytes) == n_slabs):
+        raise ValueError(f"{operator}: slab metadata lists must match len(slabs) ({n_slabs})")
+    has_put = len(put_sources) > 0
+    if has_put and len(put_sources) != n_slabs:
+        raise ValueError(
+            f"{operator}: put_sources length ({len(put_sources)}) must match len(slabs) ({n_slabs})"
+        )
+
+    device = require_strided(slabs[0], name="slabs[0]").device
+    all_t: tuple[torch.Tensor | None, ...] = (
+        *slabs,
+        *put_sources,
+        *slot_offsets,
+        *item_bytes,
+        ring_ptr,
+        mailbox_state,
+        scratch_ptrs,
+        fetch_items,
+        evict_items,
+        slots,
+        src_indices,
+        num_ops,
+    )
+    fake = _validate_op_preamble(all_t, device=device, operator=operator, check_target=check_target)
+    validate_host_mailbox_specs_args(
+        num_slots=num_ring_slots, max_items=max_items, max_slabs=max_slabs, allow_symint=fake
+    )
     _check(
-        slice_len <= chunk_slots,
-        f"{operator}: slice_len ({slice_len}) exceeds src_slabs capacity ({chunk_slots})",
+        n_slabs <= max_slabs,
+        f"{operator}: number of slabs ({n_slabs}) must be in [1, {max_slabs}]",
         is_fake=fake,
     )
-    if dst_slots is None:
+    for name, val, lo, hi in (
+        ("tag", tag, INT32_MIN, INT32_MAX),
+        ("flags", flags, INT32_MIN, INT32_MAX),
+        ("timeout_ns", timeout_ns, 0, INT64_MAX),
+        ("slot_start", slot_start, 0, INT32_MAX),
+        ("slice_start", slice_start, 0, INT32_MAX),
+        ("slice_len", slice_len, 0, HOST_MAILBOX_MAX_ITEMS),
+    ):
+        validate_int_in_range(val, name=name, minimum=lo, maximum=hi)
+    _check(
+        slice_len <= max_items,
+        f"{operator}: slice_len ({slice_len}) must be <= max_items ({max_items})",
+        is_fake=fake,
+    )
+
+    _validate_tensor_specs(
+        (
+            ("ring_ptr", ring_ptr, torch.int64, (1,), False),
+            ("mailbox_state", mailbox_state, torch.int64, (HOST_MAILBOX_STATE_ELEMENTS,), not fake),
+            ("scratch_ptrs", scratch_ptrs, torch.int64, (2 * max_slabs, max_items), not fake),
+            ("num_ops", num_ops, torch.int32, (1,), False),
+        ),
+        device=device,
+    )
+    plan_cap, num_item_bytes = _validate_exchange_plan_tensors(
+        operator=operator,
+        device=device,
+        fetch_items=fetch_items,
+        evict_items=evict_items,
+        slots=slots,
+        src_indices=src_indices,
+        item_bytes=item_bytes,
+        has_put_sources=has_put,
+        slot_start=slot_start,
+        fake=fake,
+    )
+    specs, num_vram_slots, num_put_rows = _validate_exchange_slab_operands(
+        operator=operator,
+        device=device,
+        slabs=slabs,
+        put_sources=put_sources,
+        slot_offsets=slot_offsets,
+        slot_bytes=slot_bytes,
+        item_bytes=item_bytes,
+        slabs_mutable=(fetch_items is not None or has_put) and (not fake),
+        fake=fake,
+    )
+    if slots is None:
         _check(
-            dst_slot_start + slice_len <= num_dst_slots,
-            f"{operator}: dst_slot_start + slice_len ({dst_slot_start + slice_len}) exceeds "
-            f"dst_slabs slot capacity ({num_dst_slots})",
+            slot_start + slice_len <= num_vram_slots,
+            f"{operator}: slot_start + slice_len ({slot_start + slice_len}) exceeds "
+            f"slabs slot capacity ({num_vram_slots})",
             is_fake=fake,
         )
 
-    readonly: list[tuple[str, torch.Tensor | None]] = [
-        *((f"dst_offsets[{i}]", s.dst_offsets) for i, s in enumerate(specs)),
+    readonly: tuple[tuple[str, torch.Tensor | None], ...] = (
+        ("ring_ptr", ring_ptr),
+        *((f"slot_offsets[{i}]", s.slot_offsets) for i, s in enumerate(specs)),
         *((f"item_bytes[{i}]", s.item_bytes) for i, s in enumerate(specs)),
-        ("item_ids", item_ids),
-        ("dst_slots", dst_slots),
-        ("num_items", num_items),
-    ]
+        *((f"put_sources[{i}]", s.put_source) for i, s in enumerate(specs)),
+        ("fetch_items", fetch_items),
+        ("evict_items", evict_items),
+        ("slots", slots),
+        ("src_indices", src_indices),
+        ("num_ops", num_ops),
+    )
     validate_cache_storage_disjoint(
-        directories=(),
+        directories=(("mailbox_state", mailbox_state), ("scratch_ptrs", scratch_ptrs)),
         device_slabs=tuple(
-            (f"dst_slabs[{i}]", s.dst, s.dst_offsets is not None) for i, s in enumerate(specs)
+            (f"slabs[{i}]", s.slab, s.slot_offsets is not None) for i, s in enumerate(specs)
         ),
-        offsets=tuple(readonly),
+        offsets=readonly,
         is_fake=fake,
     )
-    resolved_plan_cap = INT32_MAX if plan_cap is None else int(plan_cap) if not fake else 0
-    resolved_ib_len = 0 if num_item_bytes is None else int(num_item_bytes) if not fake else 0
-    resolved_dst_slots = 0 if fake else int(num_dst_slots)
-    return tuple(specs), resolved_dst_slots, resolved_plan_cap, resolved_ib_len, fake
+    resolved_vram_slots = 0 if fake else int(num_vram_slots)
+    resolved_plan_cap = INT32_MAX if plan_cap is None else (0 if fake else int(plan_cap))
+    resolved_ib_len = 0 if (num_item_bytes is None or fake) else int(num_item_bytes)
+    resolved_put_rows = 0 if (num_put_rows is None or fake) else int(num_put_rows)
+    return (
+        specs,
+        resolved_vram_slots,
+        resolved_plan_cap,
+        resolved_ib_len,
+        resolved_put_rows,
+        fake,
+    )
 
 
 __all__ = [
     "EWMA_META_LEN",
     "EWMA_RENORM_THRESH",
     "EWMA_SAMPLE_K",
+    "HOST_MAILBOX_ALIGNMENT",
+    "HOST_MAILBOX_LINUX_DEFAULT_TIMEOUT_NS",
+    "HOST_MAILBOX_MAX_ITEMS",
+    "HOST_MAILBOX_MAX_SLABS",
+    "HOST_MAILBOX_MAX_SLOTS",
+    "HOST_MAILBOX_MIN_ITEMS",
+    "HOST_MAILBOX_MIN_SLOTS",
+    "HOST_MAILBOX_OFF_FETCH_ITEMS",
+    "HOST_MAILBOX_STATE_ELEMENTS",
+    "HOST_MAILBOX_WINDOWS_DEFAULT_TIMEOUT_NS",
     "INT32_MAX",
+    "INT32_MIN",
     "S3_FIFO_META_LEN",
     "SLOT_BYTES_ALIGNMENT",
+    "PrevalidationSlot",
+    "align_up",
+    "default_mailbox_timeout_ns",
     "ewma_state_len",
+    "host_mailbox_slot_layout",
     "is_fake_or_compiling",
     "reject_autograd",
     "require_bool",
@@ -1151,23 +1289,23 @@ __all__ = [
     "require_positive_aligned_bytes",
     "require_strided",
     "require_supported_device",
+    "resolve_device_arg",
     "s3_fifo_ring_layout",
     "s3_fifo_state_len",
     "validate_build_wave_map_inputs",
-    "validate_cache_inputs",
     "validate_cache_storage_disjoint",
     "validate_decay",
     "validate_directory_plan_inputs",
     "validate_directory_tensor",
     "validate_directory_tier_counts",
-    "validate_directory_tier_metadata",
-    "validate_even_scratch",
+    "validate_exchange_slabs_inputs",
+    "validate_host_mailbox_specs_args",
     "validate_hysteresis",
     "validate_id_tensor",
     "validate_int_in_range",
     "validate_item_subrange",
-    "validate_scatter_slabs_inputs",
+    "validate_s3_fifo_plan_fetch_inputs",
+    "validate_s3_fifo_plan_put_inputs",
     "validate_slab_side",
-    "validate_slabs",
     "validate_slot_range_int32",
 ]

@@ -68,6 +68,7 @@ def _install_plan_capture(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
                 plan.fetch_multi_tile,
                 plan.fetch_num_warps,
                 plan.fetch_cache_modifier,
+                plan.use_pdl,
             )
         )
 
@@ -87,6 +88,7 @@ def _install_plan_capture(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
                 plan.wave_map_block,
                 plan.wave_map_num_warps,
                 plan.wave_map_cache_modifier,
+                plan.use_pdl,
             )
         )
 
@@ -99,7 +101,7 @@ def _install_plan_capture(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
         target: AcceleratorTarget,
         backend: Any,
         **_kwargs: Any,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int]:
+    ) -> torch.Tensor:
         num_req = int(requested_ids_flat.shape[0])
         max_copies = min(num_req, max_promote + int(scratch_items.shape[0]))
         plan = backend.plan_s3_fifo(
@@ -107,14 +109,7 @@ def _install_plan_capture(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
             SlotCacheInputs(num_requested=num_req, max_copies=max_copies, use_pdl=use_pdl),
         )
         captured.append(("s3_fetch", plan))
-        z = torch.zeros((max(1, max_copies),), dtype=torch.int32)
-        return (
-            z,
-            z,
-            torch.ones((1,), dtype=torch.int32),
-            torch.zeros((num_req,), dtype=torch.int32),
-            max_copies,
-        )
+        return torch.zeros((num_req,), dtype=torch.int32)
 
     def _cap_s3_put(
         *,
@@ -123,57 +118,16 @@ def _install_plan_capture(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
         target: AcceleratorTarget,
         backend: Any,
         **_kwargs: Any,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int]:
+    ) -> torch.Tensor:
         num_put = int(item_ids_flat.shape[0])
         plan = backend.plan_s3_fifo(
             target,
             SlotCacheInputs(num_requested=num_put, max_copies=num_put, use_pdl=use_pdl),
         )
         captured.append(("s3_put", plan))
-        z = torch.zeros((max(1, num_put),), dtype=torch.int32)
-        return (
-            z,
-            z,
-            z,
-            torch.ones((1,), dtype=torch.int32),
-            torch.zeros((num_put,), dtype=torch.int32),
-            num_put,
-        )
+        return torch.zeros((num_put,), dtype=torch.int32)
 
-    def _cap_transfer(
-        slabs: Any,
-        *,
-        max_copies: int,
-        use_pdl: bool = False,
-        target: AcceleratorTarget,
-        backend: Any,
-        **_kwargs: Any,
-    ) -> None:
-        max_bytes = max(int(s.slot_bytes) for s in slabs)
-        plan = backend.plan_transfer(
-            target,
-            SlotCacheInputs(max_copies=max_copies, max_slot_bytes=max_bytes, use_pdl=use_pdl),
-        )
-        grid_n = min(max_copies * plan.tiles_per_item, plan.max_grid)
-        captured.append(("transfer", plan.block_words, plan.num_warps, grid_n, plan.use_pdl))
-
-    def _cap_put(
-        *,
-        slot_bytes: int,
-        max_copies: int,
-        use_pdl: bool = False,
-        target: AcceleratorTarget,
-        backend: Any,
-        **_kwargs: Any,
-    ) -> None:
-        plan = backend.plan_transfer(
-            target,
-            SlotCacheInputs(max_copies=max_copies, max_slot_bytes=int(slot_bytes), use_pdl=use_pdl),
-        )
-        grid_n = min(max_copies * plan.tiles_per_item, plan.max_grid)
-        captured.append(("uva_put", plan.block_words, plan.num_warps, grid_n, plan.use_pdl))
-
-    def _cap_scatter(
+    def _cap_exchange(
         slabs: Any,
         *,
         slice_len: int,
@@ -185,17 +139,15 @@ def _install_plan_capture(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
         plan = backend.plan_transfer(
             target, SlotCacheInputs(max_copies=slice_len, max_slot_bytes=max_bytes)
         )
-        grid_n = min(slice_len * plan.tiles_per_item, plan.scatter_max_grid)
-        captured.append(("scatter", plan.block_words, plan.num_warps, grid_n))
+        grid_n = min(slice_len * plan.tiles_per_item, plan.exchange_max_grid)
+        captured.append(("exchange", plan.block_words, plan.num_warps, grid_n, plan.use_pdl))
 
     monkeypatch.setattr(cache_harness, "launch_directory_plan_fetch", _cap_dir_fetch)
     monkeypatch.setattr(cache_harness, "launch_directory_plan_waves", _cap_dir_waves)
     monkeypatch.setattr(cache_harness, "launch_build_wave_map", _cap_build_wave_map)
-    monkeypatch.setattr(cache_harness, "launch_s3_fifo_fetch_plan", _cap_s3_fetch)
-    monkeypatch.setattr(cache_harness, "launch_s3_fifo_put_plan", _cap_s3_put)
-    monkeypatch.setattr(cache_harness, "launch_uva_transfer_slabs", _cap_transfer)
-    monkeypatch.setattr(cache_harness, "launch_uva_put", _cap_put)
-    monkeypatch.setattr(cache_harness, "launch_scatter_slabs", _cap_scatter)
+    monkeypatch.setattr(cache_harness, "launch_s3_fifo_plan_fetch", _cap_s3_fetch)
+    monkeypatch.setattr(cache_harness, "launch_s3_fifo_plan_put", _cap_s3_put)
+    monkeypatch.setattr(cache_harness, "launch_exchange_slabs", _cap_exchange)
     return captured
 
 
@@ -236,11 +188,11 @@ def test_slot_cache_spill_probes_invoke_expected_kernels(
     for target, stage_defn, expected_count in (
         (AcceleratorTarget("cuda", "sm120"), nv_cache_stages.EWMA, 5),
         (AcceleratorTarget("cuda", "sm120"), nv_cache_stages.S3_FIFO, 2),
-        (AcceleratorTarget("cuda", "sm120"), nv_cache_stages.TRANSFER, 5),
-        (AcceleratorTarget("cuda", "sm120"), nv_cache_stages.USE_PDL, 4),
+        (AcceleratorTarget("cuda", "sm120"), nv_cache_stages.TRANSFER, 3),
+        (AcceleratorTarget("cuda", "sm120"), nv_cache_stages.USE_PDL, 3),
         (AcceleratorTarget("hip", "gfx1201"), amd_cache_stages.EWMA, 5),
         (AcceleratorTarget("hip", "gfx1201"), amd_cache_stages.S3_FIFO, 2),
-        (AcceleratorTarget("hip", "gfx1201"), amd_cache_stages.TRANSFER, 5),
+        (AcceleratorTarget("hip", "gfx1201"), amd_cache_stages.TRANSFER, 3),
     ):
         probed_kernels: list[tuple[str, bool, int]] = []
         monkeypatch.setattr(
@@ -260,90 +212,37 @@ def test_slot_cache_spill_probes_invoke_expected_kernels(
         assert probed_kernels == [("None", target.is_amd_hip, expected_count)]
 
 
-def test_uva_transfer_harness_resets_device_destination(
+def test_exchange_harness_resets_device_destination(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """run_uva_transfer zeroes stale device bytes before launch so partial/noop writes fail."""
+    """run_exchange_slabs zeroes stale device bytes before launch so partial/noop writes fail."""
     cpu = torch.device("cpu")
     target = AcceleratorTarget("cuda", "sm120")
     be = nv_backend.BACKEND
-    tr_fix = cache_harness.make_transfer_fixture(
-        cpu, num_slots=4, slot_bytes=16, with_src=False, seed=701
-    )
-    tr_fix.slab.device.fill_(0xAA)
+    tr_fix = cache_harness.make_transfer_fixture(cpu, num_slots=4, slot_bytes=16, seed=701)
+    assert tr_fix.slab.put_source is not None
+    tr_fix.slab.slab.fill_(0xAA)
 
-    def _good_transfer(slabs: Any, **_kwargs: Any) -> None:
+    def _good_exchange(slabs: Any, **_kwargs: Any) -> None:
         slab = slabs[0]
-        assert int(slab.device.sum().item()) == 0
-        slab.device.copy_(slab.host)
+        assert int(slab.slab.sum().item()) == 0
+        slab.slab.copy_(slab.put_source)
 
-    monkeypatch.setattr(cache_harness, "launch_uva_transfer_slabs", _good_transfer)
-    ref_tr = cache_harness.run_uva_transfer(tr_fix, target, be).clone()
-    assert torch.equal(ref_tr, tr_fix.slab.host)
+    monkeypatch.setattr(cache_harness, "launch_exchange_slabs", _good_exchange)
+    ref_tr = cache_harness.run_exchange_slabs(tr_fix, target, be).clone()
+    assert torch.equal(ref_tr, tr_fix.slab.put_source)
 
-    def _partial_transfer(slabs: Any, **_kwargs: Any) -> None:
+    def _partial_exchange(slabs: Any, **_kwargs: Any) -> None:
         slab = slabs[0]
-        assert int(slab.device.sum().item()) == 0
-        slab.device[:2].copy_(slab.host[:2])
+        assert int(slab.slab.sum().item()) == 0
+        slab.slab[:2].copy_(slab.put_source[:2])
 
-    monkeypatch.setattr(cache_harness, "launch_uva_transfer_slabs", _partial_transfer)
+    monkeypatch.setattr(cache_harness, "launch_exchange_slabs", _partial_exchange)
     assert not cache_harness.exact_tensor_parity(
-        ref_tr, cache_harness.run_uva_transfer(tr_fix, target, be)
+        ref_tr, cache_harness.run_exchange_slabs(tr_fix, target, be)
     )
 
-    monkeypatch.setattr(cache_harness, "launch_uva_transfer_slabs", lambda *_a, **_kw: None)
-    out_noop = cache_harness.run_uva_transfer(tr_fix, target, be)
+    monkeypatch.setattr(cache_harness, "launch_exchange_slabs", lambda *_a, **_kw: None)
+    out_noop = cache_harness.run_exchange_slabs(tr_fix, target, be)
     assert int(out_noop.sum().item()) == 0
     assert not cache_harness.exact_tensor_parity(ref_tr, out_noop)
-
-
-def test_uva_put_harness_resets_and_verifies_host_and_device(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """run_uva_put resets stale host and device slabs before launch and verifies both slabs."""
-    cpu = torch.device("cpu")
-    target = AcceleratorTarget("cuda", "sm120")
-    be = nv_backend.BACKEND
-    put_fix = cache_harness.make_transfer_fixture(
-        cpu, num_slots=4, slot_bytes=16, with_src=True, seed=702
-    )
-    assert put_fix.src is not None
-    put_fix.slab.device.fill_(0xAA)
-    put_fix.slab.host.fill_(0xBB)
-
-    def _make_stub(*, write_device: bool, host_rows: int) -> Any:
-        def _stub(
-            *,
-            src: torch.Tensor,
-            host: torch.Tensor,
-            device: torch.Tensor,
-            **_kwargs: Any,
-        ) -> None:
-            assert int(device.sum().item()) == 0
-            assert int(host.sum().item()) == 0
-            if write_device:
-                device.copy_(src)
-            if host_rows > 0:
-                host[:host_rows].copy_(src[:host_rows])
-
-        return _stub
-
-    monkeypatch.setattr(cache_harness, "launch_uva_put", _make_stub(write_device=True, host_rows=4))
-    ref_put = cache_harness.run_uva_put(put_fix, target, be).clone()
-    assert ref_put.shape == (2, 4, 16)
-    assert torch.equal(ref_put[0], put_fix.src)
-    assert torch.equal(ref_put[1], put_fix.src)
-
-    for write_device, host_rows in ((True, 0), (True, 2), (False, 4)):
-        monkeypatch.setattr(
-            cache_harness,
-            "launch_uva_put",
-            _make_stub(write_device=write_device, host_rows=host_rows),
-        )
-        out = cache_harness.run_uva_put(put_fix, target, be)
-        assert not cache_harness.exact_tensor_parity(ref_put, out)
-
-    monkeypatch.setattr(cache_harness, "launch_uva_put", _make_stub(write_device=True, host_rows=4))
-    assert cache_harness.exact_tensor_parity(
-        ref_put, cache_harness.run_uva_put(put_fix, target, be)
-    )

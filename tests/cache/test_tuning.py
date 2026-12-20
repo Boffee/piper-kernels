@@ -73,6 +73,7 @@ def test_production_plan_parity_across_all_seven_canonical_gpus() -> None:
 
         small_w = 2 if arch in ("sm120", "sm121") else 4
         large_bw = 2048 if arch in ("sm120", "sm121") else 4096
+        exp_ex_grid = 32 if arch in ("sm120", "sm121") else 16
         for slot_bytes, exp_bw, exp_tiles, exp_warps in (
             (128, 64, 1, small_w),
             (256, 64, 1, small_w),
@@ -91,15 +92,13 @@ def test_production_plan_parity_across_all_seven_canonical_gpus() -> None:
                 tr.block_words,
                 tr.tiles_per_item,
                 tr.num_warps,
-                tr.max_grid,
-                tr.scatter_max_grid,
+                tr.exchange_max_grid,
                 tr.use_pdl,
             ) == (
                 exp_bw,
                 exp_tiles,
                 exp_warps,
-                512,
-                16,
+                exp_ex_grid,
                 exp_pdl,
             )
 
@@ -123,7 +122,7 @@ def test_production_plan_parity_across_all_seven_canonical_gpus() -> None:
         assert small.ewma.wave_map_cache_modifier == ""
         assert small.s3_fifo.cache_modifier == ".cg"
         assert large.ewma.fetch_cache_modifier == ".cg"
-        assert large.transfer.scatter_max_grid == 16
+        assert large.transfer.exchange_max_grid == 16
         transfer_key = (
             large.transfer.block_words,
             large.transfer.tiles_per_item,
@@ -142,9 +141,7 @@ def test_make_backend_overrides_produce_distinct_plans() -> None:
             use_pdl=False,
             ewma=replace(nv_base.ewma, small_block_scan=128, large_block_scan=256, large_warps=8),
             s3_fifo=replace(nv_base.s3_fifo, block_w=256, num_warps=4),
-            transfer=replace(
-                nv_base.transfer, large_block_words=2048, max_grid=256, scatter_max_grid=8
-            ),
+            transfer=replace(nv_base.transfer, large_block_words=2048, exchange_max_grid=8),
         )
     )
     inp_small = SlotCacheInputs(num_requested=16, max_copies=8, max_slot_bytes=65536, use_pdl=True)
@@ -154,7 +151,7 @@ def test_make_backend_overrides_produce_distinct_plans() -> None:
     assert nv_small != nv_backend.BACKEND.plan(sm120, inp_small)
     assert nv_large != nv_backend.BACKEND.plan(sm120, inp_large)
     assert nv_small.ewma.wave_map_block == 256
-    assert nv_large.transfer.scatter_max_grid == 8
+    assert nv_large.transfer.exchange_max_grid == 8
 
     gfx1201 = AcceleratorTarget("hip", "gfx1201")
     amd_base = amd_tuning.ARCH_TUNINGS["gfx1201"]
@@ -163,7 +160,7 @@ def test_make_backend_overrides_produce_distinct_plans() -> None:
             amd_base,
             ewma=replace(amd_base.ewma, small_warps=2),
             s3_fifo=replace(amd_base.s3_fifo, num_warps=4),
-            transfer=replace(amd_base.transfer, small_warps=2, max_grid=1024),
+            transfer=replace(amd_base.transfer, small_warps=2, exchange_max_grid=32),
         )
     )
     overridden = amd_override.plan(gfx1201, inp_small)
@@ -198,29 +195,19 @@ def test_validate_tuning_rejects_invalid_configs_and_unsupported_targets() -> No
             replace(nv_base, s3_fifo=replace(nv_base.s3_fifo, block_w=64)),
             arch="sm80",
         )
-    with pytest.raises(ValueError, match="max_grid"):
+    with pytest.raises(ValueError, match="exchange_max_grid"):
         nv_tuning.validate_tuning(
-            replace(nv_base, transfer=replace(nv_base.transfer, max_grid=0)),
+            replace(nv_base, transfer=replace(nv_base.transfer, exchange_max_grid=0)),
             arch="sm80",
         )
-    with pytest.raises(ValueError, match="max_grid"):
+    with pytest.raises(ValueError, match="exchange_max_grid"):
         nv_tuning.validate_tuning(
-            replace(nv_base, transfer=replace(nv_base.transfer, max_grid=True)),  # type: ignore[arg-type]
+            replace(nv_base, transfer=replace(nv_base.transfer, exchange_max_grid=128)),
             arch="sm80",
         )
-    with pytest.raises(ValueError, match="scatter_max_grid"):
+    with pytest.raises(ValueError, match="exchange_max_grid"):
         nv_tuning.validate_tuning(
-            replace(nv_base, transfer=replace(nv_base.transfer, scatter_max_grid=0)),
-            arch="sm80",
-        )
-    with pytest.raises(ValueError, match="scatter_max_grid"):
-        nv_tuning.validate_tuning(
-            replace(nv_base, transfer=replace(nv_base.transfer, scatter_max_grid=128)),
-            arch="sm80",
-        )
-    with pytest.raises(ValueError, match="scatter_max_grid"):
-        nv_tuning.validate_tuning(
-            replace(nv_base, transfer=replace(nv_base.transfer, scatter_max_grid=True)),  # type: ignore[arg-type]
+            replace(nv_base, transfer=replace(nv_base.transfer, exchange_max_grid=True)),  # type: ignore[arg-type]
             arch="sm80",
         )
 

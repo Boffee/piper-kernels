@@ -8,7 +8,7 @@ import torch.nn.functional as F  # noqa: N812
 from _accelerators import forbid_device_probes
 
 from piper_kernels.attention import SparseIndexerKeyCache, merge_attention_lse
-from piper_kernels.cache import SlotCache
+from piper_kernels.cache import SlotDirectory
 from piper_kernels.ops import (
     PreparedActivationFormat,
     causal_conv1d,
@@ -26,8 +26,8 @@ from piper_kernels.weights import (
 
 
 def test_public_surface_runtime_contracts() -> None:
-    with pytest.raises(TypeError, match=r"SlotCache\.empty"):
-        SlotCache()
+    with pytest.raises(TypeError, match=r"SlotDirectory\.empty"):
+        SlotDirectory()
 
     default_idx_cache = SparseIndexerKeyCache.empty(1, 4, 64)
     assert default_idx_cache.device == torch.device("cpu")

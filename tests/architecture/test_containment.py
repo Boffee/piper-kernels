@@ -47,11 +47,11 @@ from ._helpers import (
 REGISTERED_CUSTOM_OPS: frozenset[str] = frozenset(
     {
         "piper_kernels::cache_build_wave_map_",
+        "piper_kernels::cache_exchange_slabs_",
         "piper_kernels::cache_plan_fetch_",
+        "piper_kernels::cache_plan_s3_fifo_fetch_",
+        "piper_kernels::cache_plan_s3_fifo_put_",
         "piper_kernels::cache_plan_waves_",
-        "piper_kernels::cache_s3_fifo_fetch_",
-        "piper_kernels::cache_s3_fifo_put_",
-        "piper_kernels::cache_scatter_slabs_",
         "piper_kernels::causal_conv1d",
         "piper_kernels::convrot_int8_add_",
         "piper_kernels::convrot_int8_addmm_",
