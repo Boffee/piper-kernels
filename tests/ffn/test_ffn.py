@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import nullcontext
+from typing import Any
 from unittest.mock import Mock
 
 import pytest
@@ -36,55 +38,65 @@ from piper_kernels.ops import (
     PreparedActivation,
     ffn,
     linear,
+    linear_projections,
     prepare_input,
 )
 from piper_kernels.ops._ffn.reference import apply_residual, ffn_slice
 from piper_kernels.ops._linear.convrot.int8 import reference as int8_reference
-from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor, QuantizedWeight
+from piper_kernels.weights import ConvRotInt8Tensor, QuantizedWeight
 from piper_kernels.weights.trellis import TrellisLayout
 
-_gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm")
-_trellis_w8a8 = pytest.mark.skipif(
+_BF16 = torch.bfloat16
+_SWIGLU = Activation.swiglu()
+_gpu_skip = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm")
+_trellis_skip = pytest.mark.skipif(
     not (sm80_plus_available() or rdna4_available()),
     reason="requires NVIDIA SM80+ or AMD RDNA4 for Trellis W8A8",
 )
-_int8_gpu = pytest.mark.skipif(
+_int8_skip = pytest.mark.skipif(
     not convrot_int8_w8a8_available(),
     reason="requires an optimized ConvRot INT8 GPU backend",
 )
 
 
-_DEFAULT_SWIGLU = Activation.swiglu()
+def _gpu[T](fn: T) -> T:
+    return pytest.mark.gpu(_gpu_skip(fn))
+
+
+def _trellis_w8a8[T](fn: T) -> T:
+    return pytest.mark.gpu(_trellis_skip(fn))
+
+
+def _int8_gpu[T](fn: T) -> T:
+    return pytest.mark.gpu(_int8_skip(fn))
+
+
+def _raises(
+    exc: type[BaseException], match: str | None, fn: Callable[..., Any], *args: Any, **kw: Any
+) -> None:
+    with pytest.raises(exc, match=match):
+        fn(*args, **kw)
 
 
 def _reference_ffn(
     x: torch.Tensor,
-    gate_up_weight: torch.Tensor,
-    down_weight: torch.Tensor,
+    gu: torch.Tensor,
+    down: torch.Tensor,
     *,
     gate_up_bias: torch.Tensor | None = None,
     down_bias: torch.Tensor | None = None,
-    activation: Activation = _DEFAULT_SWIGLU,
+    activation: Activation = _SWIGLU,
     residual: torch.Tensor | None = None,
     residual_gate: torch.Tensor | None = None,
     residual_gate_indices: torch.Tensor | None = None,
     python_indexing: bool = True,
 ) -> torch.Tensor:
-    """Reference FFN matching the unified operator's quantized/unquantized contract."""
-    if not isinstance(gate_up_weight, (ConvRotInt8Tensor, ConvRotTrellisTensor)) and not isinstance(
-        down_weight, (ConvRotInt8Tensor, ConvRotTrellisTensor)
-    ):
-        output = ffn_slice(x, gate_up_weight, down_weight, gate_up_bias, down_bias, activation)
+    """Reference FFN delegating to canonical ``ops._ffn.reference`` and ``linear``."""
+    if isinstance(gu, QuantizedWeight) or isinstance(down, QuantizedWeight):
+        proj = linear(prepare_input(x, gu), gu, gate_up_bias)
+        output = linear(prepare_input(proj, down, activation=activation), down, down_bias)
     else:
-        prep_in = prepare_input(x, gate_up_weight)
-        projected = linear(prep_in, gate_up_weight, gate_up_bias)
-        prep_act = prepare_input(
-            projected,
-            down_weight,
-            activation=activation,
-        )
-        output = linear(prep_act, down_weight, down_bias)
-
+        output = ffn_slice(x, gu, down, gate_up_bias, down_bias, activation)
     return apply_residual(
         output,
         residual=residual,
@@ -97,139 +109,354 @@ def _reference_ffn(
 
 def _make_weight(
     kind: str,
-    out_features: int,
-    in_features: int,
+    out_f: int,
+    in_f: int,
     *,
     dtype: torch.dtype,
     device: str | torch.device,
     seed: int,
-    group_size: int = 64,
+    gs: int = 64,
     static_scale: float | None = None,
 ) -> torch.Tensor:
     torch.manual_seed(seed)
-    source = torch.randn(out_features, in_features, dtype=dtype, device="cpu") * 0.05
+    src = torch.randn(out_f, in_f, dtype=dtype, device="cpu") * 0.05
     if kind == "dense":
-        return source.to(device)
+        return src.to(device)
+    act_s = None if static_scale is None else torch.tensor(static_scale, dtype=torch.float32)
     if kind == "convrot_int8":
-        act_scale = (
-            None if static_scale is None else torch.tensor(static_scale, dtype=torch.float32)
-        )
-        return ConvRotInt8Tensor.from_hp(
-            source, group_size=group_size, act_per_tensor_scale=act_scale
-        ).to(device)
+        return ConvRotInt8Tensor.from_hp(src, group_size=gs, act_per_tensor_scale=act_s).to(device)
     if kind in ("convrot_trellis", "convrot_trellis_var"):
-        act_scale = (
-            None if static_scale is None else torch.tensor(static_scale, dtype=torch.float32)
-        )
-        block_size = 64
         widths: tuple[int, ...] | None = None
         if kind == "convrot_trellis_var":
-            lo = TrellisLayout.from_code_bits(block_size, 3.0).bytes_per_block
-            hi = TrellisLayout.from_code_bits(block_size, 5.5).bytes_per_block
-            mid = (((lo + hi) // 2) // 4) * 4
-            widths = (lo, mid, hi)
+            lo = TrellisLayout.from_code_bits(64, 3.0).bytes_per_block
+            hi = TrellisLayout.from_code_bits(64, 5.5).bytes_per_block
+            widths = (lo, (((lo + hi) // 2) // 4) * 4, hi)
         return make_trellis_2d(
-            out_features,
-            in_features,
-            block_size=block_size,
-            group_size=group_size,
+            out_f,
+            in_f,
+            block_size=64,
+            group_size=gs,
             dtype=dtype,
             device=device,
             widths=widths,
-            act_per_tensor_scale=act_scale,
+            act_per_tensor_scale=act_s,
             block_scale_range=(1, 200),
             seed=seed,
         )
     raise AssertionError(f"unknown weight kind {kind!r}")
 
 
+def _make_pair(
+    gu_kind: str,
+    dn_kind: str,
+    dims: tuple[int, int, int],
+    *,
+    act: Activation = _SWIGLU,
+    dtype: torch.dtype = _BF16,
+    device: str | torch.device = "cuda",
+    seed: int = 1,
+    gs: int = 64,
+    scales: tuple[float | None, float | None] = (None, None),
+) -> tuple[torch.Tensor, torch.Tensor]:
+    h, inter, out_f = dims
+    gu_rows = 2 * inter if act.is_gated else inter
+    kw: dict[str, Any] = {"dtype": dtype, "device": device, "gs": gs}
+    return (
+        _make_weight(gu_kind, gu_rows, h, seed=seed, static_scale=scales[0], **kw),
+        _make_weight(dn_kind, out_f, inter, seed=seed + 1, static_scale=scales[1], **kw),
+    )
+
+
+def _rel_l2(actual: torch.Tensor, expected: torch.Tensor) -> float:
+    return ((actual.float() - expected.float()).norm() / expected.float().norm()).item()
+
+
+def _fused_swiglu_kernel() -> str | None:
+    if exact_gfx1201_available():
+        return "int8_paired_gemm_amd_kernel"
+    if sm12x_available():
+        return "int8_tma_swiglu_gemm_nvidia_kernel"
+    if sm8x_available():
+        return "int8_async_copy_swiglu_gemm_nvidia_kernel"
+    return None
+
+
+def _prep_launches(launched: list[str]) -> list[str]:
+    return [n for n in launched if "rotate" in n.lower() or "quantize" in n.lower()]
+
+
+def _build_gate_and_out(
+    res: torch.Tensor | None,
+    shape: tuple[int, int, int],
+    gate_mode: str,
+    out_mode: str,
+    *,
+    sentinel: float,
+    scale: float = 1.0,
+) -> tuple[
+    torch.Tensor | None, torch.Tensor | None, bool, torch.Tensor | None, torch.Tensor | None
+]:
+    b, s, out_f = shape
+    dev = "cpu" if res is None else res.device
+    dt = torch.float32 if res is None else res.dtype
+    gate: torch.Tensor | None = None
+    idx: torch.Tensor | None = None
+    py_idx = True
+    if gate_mode in ("direct_gate", "channel"):
+        gate = torch.randn(out_f, device=dev, dtype=dt) * scale
+    elif gate_mode == "per_row":
+        gate = torch.randn(b, s, out_f, device=dev, dtype=dt) * scale
+    elif gate_mode in ("broadcast_gate", "broadcast"):
+        gate = torch.randn(1, s, out_f, device=dev, dtype=dt) * scale
+    elif gate_mode == "indexed":
+        gate = torch.randn(3, out_f, device=dev, dtype=dt) * scale
+        idx = torch.tensor([-1, 0, 2, -2, 1, 0, -3, 2], device=dev, dtype=torch.int64)
+    elif gate_mode == "indexed_python":
+        gate = torch.randn(4, out_f, device=dev, dtype=dt) * scale
+        idx = torch.randint(-4, 4, (b * s,), device=dev, dtype=torch.int64)
+    elif gate_mode == "indexed_raw":
+        gate = torch.randn(4, out_f, device=dev, dtype=dt) * scale
+        idx = torch.randint(0, 4, (b * s,), device=dev, dtype=torch.int32)
+        py_idx = False
+
+    backing: torch.Tensor | None = None
+    out: torch.Tensor | None = None
+    if out_mode == "residual":
+        out = res
+    elif out_mode in ("contiguous_dst", "dst"):
+        out = torch.empty(b, s, out_f, device=dev, dtype=dt)
+    elif out_mode == "strided_dst":
+        backing = torch.full((b, s, 2 * out_f), sentinel, device=dev, dtype=dt)
+        out = backing[..., ::2]
+    return gate, idx, py_idx, backing, out
+
+
+def _assert_ffn_cudagraph(
+    s_in: torch.Tensor,
+    s_res: torch.Tensor,
+    gu: torch.Tensor,
+    down: torch.Tensor,
+    *,
+    act: Activation = _SWIGLU,
+    gate: torch.Tensor | None = None,
+    idx: torch.Tensor | None = None,
+    fresh_scale: float = 0.2,
+) -> None:
+    kw: dict[str, Any] = {"activation": act, "residual_gate": gate, "residual_gate_indices": idx}
+    ffn(s_in, gu, down, residual=s_res.clone(), out=s_res.clone(), **kw)
+    torch.cuda.synchronize()
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        s_out = ffn(s_in, gu, down, residual=s_res, out=s_res, **kw)
+    fi, fr = torch.randn_like(s_in) * fresh_scale, torch.randn_like(s_res) * 0.25
+    exp = ffn(fi, gu, down, residual=fr.clone(), **kw)
+    s_in.copy_(fi)
+    s_res.copy_(fr)
+    g.replay()
+    torch.cuda.synchronize()
+    assert s_out.data_ptr() == s_res.data_ptr()
+    torch.testing.assert_close(s_out, exp, rtol=0, atol=0)
+
+
+def _run_residual_out_contract(
+    x: torch.Tensor,
+    gu: torch.Tensor,
+    down: torch.Tensor,
+    res: torch.Tensor | None,
+    gate_mode: str,
+    out_mode: str,
+    *,
+    sentinel: float,
+    scale: float = 1.0,
+    chunk_rows: int | None = None,
+    rel_tol: float | None = None,
+) -> None:
+    shape = (x.shape[0], x.shape[1], down.shape[0])
+    res_orig = None if res is None else res.clone()
+    gate, idx, py_idx, backing, out = _build_gate_and_out(
+        res, shape, gate_mode, out_mode, sentinel=sentinel, scale=scale
+    )
+    exp = _reference_ffn(
+        x,
+        gu,
+        down,
+        residual=res_orig,
+        residual_gate=gate,
+        residual_gate_indices=idx,
+        python_indexing=py_idx,
+    )
+    actual = ffn(
+        x,
+        gu,
+        down,
+        residual=res,
+        residual_gate=gate,
+        residual_gate_indices=idx,
+        python_indexing=py_idx,
+        out=out,
+        chunk_rows=chunk_rows,
+    )
+    if rel_tol is None:
+        torch.testing.assert_close(actual, exp, rtol=1e-5, atol=1e-5)
+        if out is not None:
+            assert actual is out
+    else:
+        assert _rel_l2(actual, exp) < rel_tol
+        if out is not None:
+            assert actual.data_ptr() == out.data_ptr()
+    if res is not None and out is not res and res_orig is not None:
+        torch.testing.assert_close(res, res_orig, rtol=0, atol=0)
+    if backing is not None:
+        assert torch.all(backing[..., 1::2] == sentinel)
+
+
+def _int8_pair_op_args(gu: ConvRotInt8Tensor, down: ConvRotInt8Tensor) -> tuple[object, ...]:
+    return (gu.qdata, gu.scale, None, gu.group_size, down.qdata, down.scale, None, down.group_size)
+
+
+def _opcheck_int8_ffn(
+    inp: torch.Tensor,
+    gu: ConvRotInt8Tensor,
+    down: ConvRotInt8Tensor,
+    *,
+    act_name: str = "swiglu",
+    up_first: bool = False,
+    prep_scale: torch.Tensor | None = None,
+    params: list[float] | None = None,
+    dtype: torch.dtype | None = None,
+) -> None:
+    args: tuple[object, ...] = (
+        inp,
+        *_int8_pair_op_args(gu, down),
+        act_name,
+        64,
+        None,
+        None,
+        up_first,
+    )
+    if prep_scale is not None or params is not None or dtype is not None:
+        args = (*args, prep_scale, params, dtype)
+    torch.library.opcheck(torch.ops.piper_kernels.convrot_int8_ffn.default, args)
+
+
+def _ref_int8_down(
+    proj: torch.Tensor, dn: ConvRotInt8Tensor, bias: torch.Tensor, act: Activation
+) -> torch.Tensor:
+    return int8_reference.linear(
+        proj,
+        dn.qdata,
+        dn.scale,
+        dn.group_size,
+        bias,
+        activation_fn=act.name,
+        up_first=act._up_first,
+        gate_bound=act._gate_bound_opt,
+        up_bound=act._up_bound_opt,
+        gate_alpha=act._gate_alpha_opt,
+        up_bias=act._up_bias_opt,
+        input_softcap=act._input_softcap_opt,
+    )
+
+
+def _assert_compile_1frame_ffn(
+    gu: torch.Tensor,
+    dn: torch.Tensor,
+    act: Activation,
+    rows_list: tuple[int, ...],
+    *,
+    backend: str,
+    dtype: torch.dtype = _BF16,
+    scale: float = 2.5,
+) -> None:
+    ctr = CompileCounterWithBackend(backend)
+    cfn = torch.compile(
+        lambda inp: ffn(inp, gu, dn, activation=act), backend=ctr, fullgraph=True, dynamic=True
+    )
+    for rows in rows_list:
+        xi = torch.randn(rows, gu.shape[1], device="cuda", dtype=dtype) * scale
+        torch.testing.assert_close(cfn(xi), ffn(xi, gu, dn, activation=act), rtol=0, atol=0)
+    assert ctr.frame_count == 1
+
+
+def _assert_dense_autograd(
+    ts: tuple[torch.Tensor, ...],
+    *,
+    act: Activation = _SWIGLU,
+    with_res: bool = False,
+    chunk_rows: int | None = None,
+    tol: float = 1e-5,
+) -> torch.Tensor:
+    res, gate = (ts[5], ts[6]) if with_res else (None, None)
+    actual = ffn(
+        ts[0],
+        ts[1],
+        ts[2],
+        gate_up_bias=ts[3],
+        down_bias=ts[4],
+        activation=act,
+        residual=res,
+        residual_gate=gate,
+        chunk_rows=chunk_rows,
+    )
+    refs = [t.detach().clone().requires_grad_(True) for t in ts]
+    exp = _reference_ffn(
+        refs[0],
+        refs[1],
+        refs[2],
+        gate_up_bias=refs[3],
+        down_bias=refs[4],
+        activation=act,
+        residual=refs[5] if with_res else None,
+        residual_gate=refs[6] if with_res else None,
+    )
+    torch.testing.assert_close(actual, exp, rtol=tol, atol=tol)
+    go = torch.randn_like(actual)
+    actual.backward(go)
+    exp.backward(go)
+    for ta, tr in zip(ts, refs, strict=True):
+        assert ta.grad is not None
+        assert tr.grad is not None
+        torch.testing.assert_close(ta.grad, tr.grad, rtol=tol, atol=tol)
+    return actual
+
+
 # ---------------------------------------------------------------------------
-# Lazy-import & CPU quantized rejection contracts
-# ---------------------------------------------------------------------------
-
-
-def test_ffn_import_is_lazy_and_rejects_cpu_quantized() -> None:
-    """Verify dense CPU FFN works and CPU quantized FFN rejects without mutating buffers.
-
-    Cold-process lazy-DTensor import isolation is verified in
-    tests/triton/test_optional_dependencies.py.
-    """
-    torch.manual_seed(11)
-    x = torch.randn(2, 5, 64, dtype=torch.bfloat16)
-    gu_dense = torch.randn(256, 64, dtype=torch.bfloat16) * 0.05
-    down_dense = torch.randn(64, 128, dtype=torch.bfloat16) * 0.05
-    out_dense = ffn(x, gu_dense, down_dense)
-    assert out_dense.shape == (2, 5, 64)
-
-    gu_i8 = ConvRotInt8Tensor.from_hp(gu_dense, group_size=64)
-    down_i8 = ConvRotInt8Tensor.from_hp(down_dense, group_size=64)
-    gu_tr = make_trellis_2d(256, 64, block_size=64, group_size=64, seed=12)
-    down_tr = make_trellis_2d(64, 128, block_size=64, group_size=64, seed=13)
-    for gu_w, down_w in ((gu_i8, down_i8), (gu_tr, down_tr), (gu_tr, down_i8)):
-        out_buf = torch.full((2, 5, 64), -7.0, dtype=torch.bfloat16)
-        res_buf = torch.full((2, 5, 64), 3.0, dtype=torch.bfloat16)
-        with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
-            ffn(x, gu_w, down_w, residual=res_buf, out=out_buf)
-        assert torch.all(out_buf == -7.0)
-        assert torch.all(res_buf == 3.0)
-
-
-# ---------------------------------------------------------------------------
-# CPU Dense FFN & autograd contracts
+# CPU Dense FFN, autograd, aliasing, empty & validation contracts
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
-    ("dtype", "activation", "with_bias", "chunk_rows"),
+    ("dtype", "act", "with_bias", "chunk_rows"),
     [
-        (torch.bfloat16, Activation.swiglu(), False, None),
-        (torch.bfloat16, Activation.swiglu(up_first=True), True, 3),
-        (torch.bfloat16, Activation.gelu_tanh(), True, None),
-        (torch.bfloat16, Activation.relu2(input_softcap=16.0), False, 3),
-        (torch.float16, Activation.swiglu(), True, 3),
+        (_BF16, _SWIGLU, False, None),
+        (_BF16, Activation.swiglu(up_first=True), True, 3),
+        (_BF16, Activation.gelu_tanh(), True, None),
+        (_BF16, Activation.relu2(input_softcap=16.0), False, 3),
+        (torch.float16, _SWIGLU, True, 3),
         (torch.float16, Activation.gelu_tanh(input_softcap=16.0), False, None),
         (torch.float16, Activation.relu2(), True, 3),
         (torch.float32, Activation.swiglu(up_first=True), False, None),
         (torch.float32, Activation.gelu_tanh(input_softcap=16.0), True, 3),
         (torch.float32, Activation.relu2(input_softcap=16.0), True, None),
-        (torch.float64, Activation.swiglu(), True, None),
+        (torch.float64, _SWIGLU, True, None),
         (torch.float64, Activation.relu2(), False, 3),
     ],
 )
 def test_cpu_dense_ffn_matches_reference(
-    dtype: torch.dtype,
-    activation: Activation,
-    with_bias: bool,
-    chunk_rows: int | None,
+    dtype: torch.dtype, act: Activation, with_bias: bool, chunk_rows: int | None
 ) -> None:
     torch.manual_seed(201)
-    hidden, intermediate, out_features = 32, 48, 24
-    gu_rows = 2 * intermediate if activation.is_gated else intermediate
-    x = torch.randn(2, 5, hidden, dtype=dtype)
-    gu = torch.randn(gu_rows, hidden, dtype=dtype) * 0.1
-    down = torch.randn(out_features, intermediate, dtype=dtype) * 0.1
-    gu_bias = torch.randn(gu_rows, dtype=dtype) * 0.05 if with_bias else None
-    down_bias = torch.randn(out_features, dtype=dtype) * 0.05 if with_bias else None
-
+    gu_rows = 96 if act.is_gated else 48
+    x = torch.randn(2, 5, 32, dtype=dtype)
+    gu, down = torch.randn(gu_rows, 32, dtype=dtype) * 0.1, torch.randn(24, 48, dtype=dtype) * 0.1
+    gu_b = torch.randn(gu_rows, dtype=dtype) * 0.05 if with_bias else None
+    dn_b = torch.randn(24, dtype=dtype) * 0.05 if with_bias else None
     actual = ffn(
-        x,
-        gu,
-        down,
-        gate_up_bias=gu_bias,
-        down_bias=down_bias,
-        activation=activation,
-        chunk_rows=chunk_rows,
+        x, gu, down, gate_up_bias=gu_b, down_bias=dn_b, activation=act, chunk_rows=chunk_rows
     )
-    expected = _reference_ffn(
-        x,
-        gu,
-        down,
-        gate_up_bias=gu_bias,
-        down_bias=down_bias,
-        activation=activation,
-    )
-    tol = 1e-2 if dtype in (torch.float16, torch.bfloat16) else 1e-5
-    torch.testing.assert_close(actual, expected, rtol=tol, atol=tol)
+    exp = _reference_ffn(x, gu, down, gate_up_bias=gu_b, down_bias=dn_b, activation=act)
+    tol = 1e-2 if dtype in (torch.float16, _BF16) else 1e-5
+    torch.testing.assert_close(actual, exp, rtol=tol, atol=tol)
 
 
 @pytest.mark.parametrize(
@@ -248,203 +475,203 @@ def test_cpu_dense_ffn_matches_reference(
     ],
 )
 def test_cpu_dense_ffn_residual_and_out_contracts(
-    chunk_rows: int | None,
-    mode: str,
-    out_mode: str,
+    chunk_rows: int | None, mode: str, out_mode: str
 ) -> None:
     torch.manual_seed(202)
-    x = torch.randn(2, 4, 32, dtype=torch.float32)
-    gu = torch.randn(64, 32, dtype=torch.float32) * 0.1
-    down = torch.randn(24, 32, dtype=torch.float32) * 0.1
-    residual = None if mode == "none" else torch.randn(2, 4, 24, dtype=torch.float32)
-    residual_orig = None if residual is None else residual.clone()
-
-    residual_gate: torch.Tensor | None = None
-    residual_gate_indices: torch.Tensor | None = None
-    python_indexing = True
-    if mode == "direct_gate":
-        residual_gate = torch.randn(24, dtype=torch.float32)
-    elif mode == "broadcast_gate":
-        residual_gate = torch.randn(1, 4, 24, dtype=torch.float32)
-    elif mode == "indexed":
-        residual_gate = torch.randn(3, 24, dtype=torch.float32)
-        residual_gate_indices = torch.tensor([-1, 0, 2, -2, 1, 0, -3, 2], dtype=torch.int64)
-        python_indexing = True
-
-    backing: torch.Tensor | None = None
-    out: torch.Tensor | None = None
-    if out_mode == "residual":
-        out = residual
-    elif out_mode == "contiguous_dst":
-        out = torch.empty(2, 4, 24, dtype=torch.float32)
-    elif out_mode == "strided_dst":
-        backing = torch.full((2, 4, 48), -77.0, dtype=torch.float32)
-        out = backing[..., ::2]
-
-    expected = _reference_ffn(
-        x,
-        gu,
-        down,
-        residual=residual_orig,
-        residual_gate=residual_gate,
-        residual_gate_indices=residual_gate_indices,
-        python_indexing=python_indexing,
+    x, gu, down = torch.randn(2, 4, 32), torch.randn(64, 32) * 0.1, torch.randn(24, 32) * 0.1
+    res = None if mode == "none" else torch.randn(2, 4, 24)
+    _run_residual_out_contract(
+        x, gu, down, res, mode, out_mode, sentinel=-77.0, chunk_rows=chunk_rows
     )
-    actual = ffn(
-        x,
-        gu,
-        down,
-        residual=residual,
-        residual_gate=residual_gate,
-        residual_gate_indices=residual_gate_indices,
-        python_indexing=python_indexing,
-        out=out,
-        chunk_rows=chunk_rows,
-    )
-    torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-5)
-    if out is not None:
-        assert actual is out
-    if residual is not None and out is not residual:
-        assert residual_orig is not None
-        torch.testing.assert_close(residual, residual_orig, rtol=0, atol=0)
-    if backing is not None:
-        assert torch.all(backing[..., 1::2] == -77.0)
 
 
 @pytest.mark.parametrize("chunk_rows", [None, 3])
-@pytest.mark.parametrize("with_residual", [False, True])
-def test_cpu_dense_ffn_autograd(chunk_rows: int | None, with_residual: bool) -> None:
+@pytest.mark.parametrize("with_res", [False, True])
+def test_cpu_dense_ffn_autograd(chunk_rows: int | None, with_res: bool) -> None:
     torch.manual_seed(203)
-    x = torch.randn(2, 4, 16, dtype=torch.float64, requires_grad=True)
-    gu = (torch.randn(32, 16, dtype=torch.float64) * 0.1).requires_grad_(True)
-    down = (torch.randn(12, 16, dtype=torch.float64) * 0.1).requires_grad_(True)
-    gu_b = torch.randn(32, dtype=torch.float64, requires_grad=True)
-    down_b = torch.randn(12, dtype=torch.float64, requires_grad=True)
-    res = torch.randn(2, 4, 12, dtype=torch.float64, requires_grad=True) if with_residual else None
-    gate = torch.randn(12, dtype=torch.float64, requires_grad=True) if with_residual else None
-
-    out = ffn(
-        x,
-        gu,
-        down,
-        gate_up_bias=gu_b,
-        down_bias=down_b,
-        residual=res,
-        residual_gate=gate,
-        chunk_rows=chunk_rows,
-    )
-    loss = out.square().sum()
-    loss.backward()
-    actual_grads = [t.grad.clone() for t in (x, gu, down, gu_b, down_b, res, gate) if t is not None]
-
-    for t in (x, gu, down, gu_b, down_b, res, gate):
-        if t is not None:
-            t.grad = None
-    ref_out = _reference_ffn(
-        x,
-        gu,
-        down,
-        gate_up_bias=gu_b,
-        down_bias=down_b,
-        residual=res,
-        residual_gate=gate,
-    )
-    ref_out.square().sum().backward()
-    expected_grads = [
-        t.grad.clone() for t in (x, gu, down, gu_b, down_b, res, gate) if t is not None
+    ts: list[torch.Tensor] = [
+        torch.randn(2, 4, 16, dtype=torch.float64, requires_grad=True),
+        (torch.randn(32, 16, dtype=torch.float64) * 0.1).requires_grad_(True),
+        (torch.randn(12, 16, dtype=torch.float64) * 0.1).requires_grad_(True),
+        torch.randn(32, dtype=torch.float64, requires_grad=True),
+        torch.randn(12, dtype=torch.float64, requires_grad=True),
     ]
-    for actual_g, expected_g in zip(actual_grads, expected_grads, strict=True):
-        torch.testing.assert_close(actual_g, expected_g, rtol=1e-6, atol=1e-6)
+    if with_res:
+        ts += [
+            torch.randn(2, 4, 12, dtype=torch.float64, requires_grad=True),
+            torch.randn(12, dtype=torch.float64, requires_grad=True),
+        ]
+    _assert_dense_autograd(tuple(ts), with_res=with_res, chunk_rows=chunk_rows, tol=1e-6)
 
 
-@pytest.mark.parametrize("shape", [(0, 64), (2, 0, 64), (4, 64)])
-def test_cpu_empty_ffn_returns_empty_without_launching(shape: tuple[int, ...]) -> None:
-    out_features = 0 if shape == (4, 64) else 32
-    x = torch.empty(shape, dtype=torch.bfloat16)
-    gu = torch.empty(128, 64, dtype=torch.bfloat16)
-    down = torch.empty(out_features, 64, dtype=torch.bfloat16)
-    out = ffn(x, gu, down)
-    assert out.shape == (*shape[:-1], out_features)
-    assert out.dtype is torch.bfloat16
-    dst = torch.empty((*shape[:-1], out_features), dtype=torch.bfloat16)
-    assert ffn(x, gu, down, out=dst) is dst
-
-
-# ---------------------------------------------------------------------------
-# GPU Quantized & Mixed FFN indexed-gate contracts
-# ---------------------------------------------------------------------------
-
-
-@_gpu
-@_int8_gpu
-@_trellis_w8a8
-@pytest.mark.gpu
 @pytest.mark.parametrize(
-    ("gu_kind", "down_kind", "activation"),
+    ("kind", "params"),
     [
-        ("convrot_int8", "convrot_int8", Activation.swiglu()),
-        ("convrot_int8", "convrot_int8", Activation.relu2()),
-        ("convrot_trellis", "convrot_trellis", Activation.swiglu()),
-        ("convrot_trellis", "convrot_trellis", Activation.gelu_tanh()),
-        ("convrot_trellis_var", "convrot_trellis_var", Activation.swiglu(up_first=True)),
-        ("convrot_trellis_var", "convrot_trellis_var", Activation.relu2()),
-        ("convrot_trellis", "convrot_int8", Activation.swiglu(up_first=True)),
-        ("convrot_int8", "dense", Activation.gelu_tanh()),
-        ("dense", "convrot_trellis", Activation.swiglu()),
+        ("swiglu", (7.0, 7.0, 1.702, 1.0)),
+        ("swiglu", (8.0, 5.0, 1.5, 0.5)),
+        ("swiglu", (7.0, None, None, None)),
+        ("swiglu", (None, None, 1.702, 1.0)),
+        ("relu2", None),
+        ("relu2", 16.0),
+        ("gelu_tanh", 16.0),
     ],
 )
-def test_gpu_quantized_and_mixed_ffn_with_indexed_gate_matches_reference(
-    gu_kind: str,
-    down_kind: str,
-    activation: Activation,
-) -> None:
-    hidden, intermediate, out_features = 64, 64, 32
-    gu_rows = 2 * intermediate if activation.is_gated else intermediate
-    dtype = torch.bfloat16
-    device = torch.device("cuda")
-    torch.manual_seed(301)
-    x = torch.randn(2, 3, hidden, device=device, dtype=dtype) * 0.2
-    gu = _make_weight(gu_kind, gu_rows, hidden, dtype=dtype, device=device, seed=302)
-    down = _make_weight(down_kind, out_features, intermediate, dtype=dtype, device=device, seed=303)
-    gu_bias = torch.randn(gu_rows, device=device, dtype=dtype) * 0.02
-    down_bias = torch.randn(out_features, device=device, dtype=dtype) * 0.02
-    residual = torch.randn(2, 3, out_features, device=device, dtype=dtype) * 0.1
-    gate = torch.randn(2, out_features, device=device, dtype=dtype) * 0.5
-    indices = torch.tensor([0, 1, 0, 1, 1, 0], device=device, dtype=torch.int64)
+def test_cpu_dense_ffn_parameterized_and_softcap_autograd(kind: str, params: Any) -> None:
+    if kind == "swiglu":
+        gb, ub, al, b = params
+        runs = [
+            (
+                Activation.swiglu(
+                    up_first=uf, gate_bound=gb, up_bound=ub, gate_alpha=al, up_bias=b
+                ),
+                3.0,
+                1.0,
+                Activation.swiglu(up_first=uf),
+            )
+            for uf in (False, True)
+        ]
+    else:
+        fac = Activation.relu2 if kind == "relu2" else Activation.gelu_tanh
+        runs = [(fac(input_softcap=params), 8.0, 10.0, None if params is None else fac())]
 
+    for act, x_scale, min_delta, plain_act in runs:
+        torch.manual_seed(1702 if act.is_gated else 1730)
+        gu_rows = 64 if act.is_gated else 32
+        ts = (
+            (torch.randn(2, 5, 24) * x_scale).requires_grad_(True),
+            (torch.randn(gu_rows, 24) * 0.8).requires_grad_(True),
+            (torch.randn(20, 32) * 0.5).requires_grad_(True),
+            (torch.randn(gu_rows) * 0.25).requires_grad_(True),
+            (torch.randn(20) * 0.25).requires_grad_(True),
+        )
+        actual = _assert_dense_autograd(ts, act=act)
+        if plain_act is not None:
+            d = [t.detach() for t in ts]
+            plain = _reference_ffn(
+                d[0], d[1], d[2], gate_up_bias=d[3], down_bias=d[4], activation=plain_act
+            )
+            assert float((actual.detach() - plain).abs().max().item()) > min_delta
+
+
+def test_cpu_dense_empty_ffn_shapes_out_and_autograd() -> None:
+    for shape in ((0, 64), (2, 0, 64), (4, 64)):
+        out_f = 0 if shape == (4, 64) else 32
+        x, gu, dn = (
+            torch.empty(shape, dtype=_BF16),
+            torch.empty(128, 64, dtype=_BF16),
+            torch.empty(out_f, 64, dtype=_BF16),
+        )
+        out = ffn(x, gu, dn)
+        assert (out.shape, out.dtype) == ((*shape[:-1], out_f), _BF16)
+        dst = torch.empty((*shape[:-1], out_f), dtype=_BF16)
+        assert ffn(x, gu, dn, out=dst) is dst
+
+    for rows, out_f in ((0, 12), (3, 0)):
+        ts = (
+            torch.randn(rows, 16, dtype=torch.float64, requires_grad=True),
+            torch.randn(32, 16, dtype=torch.float64, requires_grad=True),
+            torch.randn(out_f, 16, dtype=torch.float64, requires_grad=True),
+            torch.randn(32, dtype=torch.float64, requires_grad=True),
+            torch.randn(out_f, dtype=torch.float64, requires_grad=True),
+            torch.randn(rows, out_f, dtype=torch.float64, requires_grad=True),
+            torch.randn(out_f, dtype=torch.float64, requires_grad=True),
+        )
+        out = ffn(
+            ts[0],
+            ts[1],
+            ts[2],
+            gate_up_bias=ts[3],
+            down_bias=ts[4],
+            residual=ts[5],
+            residual_gate=ts[6],
+        )
+        assert (out.shape, out.requires_grad) == ((rows, out_f), True)
+        for t, g in zip(ts, torch.autograd.grad(out.sum(), ts), strict=True):
+            assert g.shape == t.shape
+            assert torch.all(g == 0)
+
+
+@pytest.mark.parametrize("chunk_rows", [None, 1])
+def test_aliased_out_protects_input_and_operands_cpu(chunk_rows: int | None) -> None:
+    torch.manual_seed(980)
+    gu, down = torch.randn(32, 16) * 0.2, torch.randn(16, 16) * 0.2
+    x, res = torch.randn(4, 16), torch.zeros(4, 16)
+    xb = x.clone()
+    o1 = ffn(xb, gu, down, residual=res, out=xb, chunk_rows=chunk_rows)
+    assert o1 is xb
+    torch.testing.assert_close(o1, _reference_ffn(x, gu, down, residual=res), rtol=1e-5, atol=1e-5)
+
+    buf = torch.randn(6, 16)
+    es = _reference_ffn(buf[:-1].clone(), gu, down)
+    os_ = ffn(buf[:-1], gu, down, out=buf[1:], chunk_rows=chunk_rows)
+    assert os_.data_ptr() == buf[1:].data_ptr()
+    torch.testing.assert_close(os_, es, rtol=1e-5, atol=1e-5)
+
+    x3, r3, g3 = torch.randn(4, 16), torch.randn(4, 16), torch.randn(4, 16)
+    g3b = g3.clone()
+    og = ffn(x3, gu, down, residual=r3, residual_gate=g3b, out=g3b, chunk_rows=chunk_rows)
+    assert og is g3b
+    torch.testing.assert_close(
+        og, _reference_ffn(x3, gu, down, residual=r3, residual_gate=g3), rtol=1e-5, atol=1e-5
+    )
+
+
+def test_chunked_noncontiguous_ffn_flattens_input_once_cpu() -> None:
+    """Chunked generic FFN flattens noncontiguous 3-D inputs once before slicing chunks."""
+    torch.manual_seed(1801)
+    base = torch.randn(5, 3, 16)
+    gu, down = torch.randn(32, 16, requires_grad=True), torch.randn(16, 16, requires_grad=True)
+    seen: list[torch.UntypedStorage] = []
+
+    class _RecMM(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            if (
+                func is torch.ops.aten.mm.default
+                and len(args) >= 2
+                and isinstance(args[0], torch.Tensor)
+                and isinstance(args[1], torch.Tensor)
+                and tuple(args[1].shape) == (16, 32)
+            ):
+                seen.append(args[0].untyped_storage())
+            return func(*args, **(kwargs or {}))
+
+    bg = base.detach().clone().requires_grad_(True)
+    saved: list[torch.UntypedStorage] = []
+    nbytes = base.numel() * base.element_size()
+
+    def _pack(t: torch.Tensor) -> torch.Tensor:
+        if t.untyped_storage().nbytes() == nbytes:
+            saved.append(t.untyped_storage())
+        return t
+
+    with _RecMM(), torch.autograd.graph.saved_tensors_hooks(_pack, lambda t: t):
+        oc = ffn(bg.transpose(0, 1), gu, down, chunk_rows=4)
+    assert (len(seen), len({s.data_ptr() for s in seen})) == (4, 1)
+    assert len(saved) >= 4
+    assert len({s.data_ptr() for s in saved}) == 1
+    oc.sum().backward()
+
+    refs = [t.detach().clone().requires_grad_(True) for t in (base, gu, down)]
+    or_ = ffn(refs[0].transpose(0, 1), refs[1], refs[2], chunk_rows=64)
+    or_.sum().backward()
+    torch.testing.assert_close(oc, or_, rtol=1e-5, atol=1e-5)
+    for ta, tr in zip((bg, gu, down), refs, strict=True):
+        assert ta.grad is not None
+        assert tr.grad is not None
+        torch.testing.assert_close(ta.grad, tr.grad, rtol=1e-5, atol=1e-5)
+
+    seen.clear()
     with torch.no_grad():
-        actual = ffn(
-            x,
-            gu,
-            down,
-            gate_up_bias=gu_bias,
-            down_bias=down_bias,
-            activation=activation,
-            residual=residual,
-            residual_gate=gate,
-            residual_gate_indices=indices,
-        )
-        expected = _reference_ffn(
-            x,
-            gu,
-            down,
-            gate_up_bias=gu_bias,
-            down_bias=down_bias,
-            activation=activation,
-            residual=residual,
-            residual_gate=gate,
-            residual_gate_indices=indices,
-        )
-    torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
-
-
-# ---------------------------------------------------------------------------
-# Probe-free meta & FakeTensorMode contracts
-# ---------------------------------------------------------------------------
+        x_nc = base.transpose(0, 1)
+        with _RecMM():
+            op = ffn(prepare_input(x_nc, gu.detach()), gu.detach(), down.detach(), chunk_rows=4)
+        opr = ffn(x_nc, gu.detach(), down.detach(), chunk_rows=64)
+    assert (len(seen), len({s.data_ptr() for s in seen})) == (4, 1)
+    torch.testing.assert_close(op, opr, rtol=1e-5, atol=1e-5)
 
 
 @pytest.mark.parametrize(
-    ("device", "gu_kind", "down_kind"),
+    ("device", "gu_kind", "dn_kind"),
     [
         ("meta", "dense", "dense"),
         ("meta", "convrot_int8", "convrot_int8"),
@@ -458,243 +685,350 @@ def test_gpu_quantized_and_mixed_ffn_with_indexed_gate_matches_reference(
     ],
 )
 def test_meta_and_fake_tensor_are_probe_free(
-    monkeypatch: pytest.MonkeyPatch,
-    device: str,
-    gu_kind: str,
-    down_kind: str,
+    monkeypatch: pytest.MonkeyPatch, device: str, gu_kind: str, dn_kind: str
 ) -> None:
-    hidden, intermediate, out_features = 64, 64, 32
-    gu_cpu = _make_weight(
-        gu_kind, 2 * intermediate, hidden, dtype=torch.bfloat16, device="cpu", seed=401
-    )
-    down_cpu = _make_weight(
-        down_kind, out_features, intermediate, dtype=torch.bfloat16, device="cpu", seed=402
-    )
-
+    gu_c, dn_c = _make_pair(gu_kind, dn_kind, (64, 64, 32), device="cpu", seed=401)
     guard = forbid_device_probes(monkeypatch, "meta/FakeTensor ffn probed device")
-
     with forbid_triton_driver():
         if device == "meta":
             x = torch.empty(
-                2,
-                5,
-                hidden,
-                dtype=torch.bfloat16,
-                device="meta",
-                requires_grad=(gu_kind == "dense"),
+                2, 5, 64, dtype=_BF16, device="meta", requires_grad=(gu_kind == "dense")
             )
-            gu = gu_cpu.to("meta")
-            down = down_cpu.to("meta")
-            out = ffn(x, gu, down)
-            assert out.device.type == "meta"
-            assert out.shape == (2, 5, out_features)
-            assert out.dtype is torch.bfloat16
-            assert out.requires_grad is (gu_kind == "dense")
+            out = ffn(x, gu_c.to("meta"), dn_c.to("meta"))
+            assert (out.device.type, out.shape, out.dtype, out.requires_grad) == (
+                "meta",
+                (2, 5, 32),
+                _BF16,
+                gu_kind == "dense",
+            )
         else:
-            with FakeTensorMode() as fake_mode:
-                x = torch.empty(2, 5, hidden, dtype=torch.bfloat16, device=device)
-                gu = fake_mode.from_tensor(gu_cpu).to(device)
-                down = fake_mode.from_tensor(down_cpu).to(device)
-                dst = torch.empty(2, 5, out_features, dtype=torch.bfloat16, device=device)
-                out = ffn(x, gu, down)
-                assert out.shape == (2, 5, out_features)
-                assert out.device.type == device
-                assert ffn(x, gu, down, out=dst) is dst
+            with FakeTensorMode() as fm:
+                x = torch.empty(2, 5, 64, dtype=_BF16, device=device)
+                gu, dn = fm.from_tensor(gu_c).to(device), fm.from_tensor(dn_c).to(device)
+                dst = torch.empty(2, 5, 32, dtype=_BF16, device=device)
+                out = ffn(x, gu, dn)
+                assert (out.shape, out.device.type) == ((2, 5, 32), device)
+                assert ffn(x, gu, dn, out=dst) is dst
     assert guard.call_count == 0
 
 
-# ---------------------------------------------------------------------------
-# Boundary validation & no-mutation-on-error contracts
-# ---------------------------------------------------------------------------
+def test_validation_errors_no_mutation_and_no_backend_alloc_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    torch.manual_seed(11)
+    x = torch.randn(2, 4, 64, dtype=_BF16)
+    gu, dn = _make_pair("convrot_int8", "convrot_int8", (64, 64, 32), device="cpu", seed=501)
+    gu_t, dn_t = _make_pair(
+        "convrot_trellis", "convrot_trellis", (64, 64, 32), device="cpu", seed=12
+    )
+    assert ffn(
+        x, torch.randn(128, 64, dtype=_BF16) * 0.05, torch.randn(32, 64, dtype=_BF16) * 0.05
+    ).shape == (2, 4, 32)
 
-
-def test_validation_errors_and_no_mutation_on_failure() -> None:
-    x = torch.randn(2, 4, 64, dtype=torch.bfloat16)
-    gu = _make_weight("convrot_int8", 128, 64, dtype=torch.bfloat16, device="cpu", seed=501)
-    down = _make_weight("convrot_int8", 32, 64, dtype=torch.bfloat16, device="cpu", seed=502)
-
-    with pytest.raises(TypeError, match="unquantized tensor or PreparedActivation input"):
-        ffn(gu, gu, down)
-    with pytest.raises(ValueError, match="non-scalar floating-point"):
-        ffn(torch.tensor(1.0, dtype=torch.bfloat16), gu, down)
-    with pytest.raises(ValueError, match="non-scalar floating-point"):
-        ffn(torch.ones(2, 64, dtype=torch.int32), gu, down)
-    with pytest.raises(TypeError, match="activation must be an Activation"):
-        ffn(x, gu, down, activation="relu")  # type: ignore[arg-type]
-    with pytest.raises(TypeError, match="activation must be an Activation"):
-        ffn(x, gu, down, activation=None)  # type: ignore[arg-type]
-    with pytest.raises(TypeError, match="up_first"):
-        Activation.swiglu(up_first=1)  # type: ignore[arg-type]
-    with pytest.raises(ValueError, match="chunk_rows"):
-        ffn(x, gu, down, chunk_rows=0)
-    with pytest.raises(ValueError, match="chunk_rows"):
-        ffn(x, gu, down, chunk_rows=True)
-    with pytest.raises(ValueError, match="2-D"):
-        ffn(x, torch.randn(2, 128, 64, dtype=torch.bfloat16), down)
-    with pytest.raises(NotImplementedError, match="transposed"):
-        ffn(x, gu.t(), down)
-    with pytest.raises(ValueError, match="features"):
-        ffn(torch.randn(2, 32, dtype=torch.bfloat16), gu, down)
-    with pytest.raises(ValueError, match="gate_up_weight"):
-        ffn(x, gu, down, activation=Activation.gelu_tanh())
-    with pytest.raises(ValueError, match="gate_up_weight"):
-        ffn(x, gu, down, activation=Activation.relu2())
-    with pytest.raises(ValueError, match="logical dtype"):
-        ffn(x.float(), gu, down)
-    with pytest.raises(ValueError, match="gate_up bias"):
-        ffn(x, gu, down, gate_up_bias=torch.zeros(64, dtype=torch.bfloat16))
-    with pytest.raises(ValueError, match="residual_gate requires residual"):
-        ffn(x, gu, down, residual_gate=torch.ones(32, dtype=torch.bfloat16))
-    with pytest.raises(ValueError, match="residual_gate_indices requires residual_gate"):
-        ffn(
-            x,
-            gu,
-            down,
-            residual=torch.zeros(2, 4, 32, dtype=torch.bfloat16),
-            residual_gate_indices=torch.zeros(8, dtype=torch.int64),
+    for gw, dw in ((gu, dn), (gu_t, dn_t), (gu_t, dn)):
+        ob, rb = torch.full((2, 4, 32), -7.0, dtype=_BF16), torch.full((2, 4, 32), 3.0, dtype=_BF16)
+        _raises(
+            ValueError, "requires a supported CUDA or ROCm GPU", ffn, x, gw, dw, residual=rb, out=ob
         )
-    with pytest.raises(ValueError, match="broadcastable"):
-        ffn(
-            x,
-            gu,
-            down,
-            residual=torch.zeros(2, 4, 32, dtype=torch.bfloat16),
-            residual_gate=torch.ones(5, 32, dtype=torch.bfloat16),
-        )
+        assert torch.all(ob == -7.0)
+        assert torch.all(rb == 3.0)
 
-    # Unsupported quantized format.
-    class _UnsupportedQuantizedWeight(QuantizedWeight):
+    class _BadWeight(QuantizedWeight):
         def __new__(cls):
             return torch.Tensor._make_wrapper_subclass(
-                cls, (128, 64), dtype=torch.bfloat16, requires_grad=False
+                cls, (128, 64), dtype=_BF16, requires_grad=False
             )
 
-    unsupported_w = _UnsupportedQuantizedWeight()
-    with pytest.raises(TypeError, match="does not support quantized"):
-        ffn(x, unsupported_w, down)
+    zres = torch.zeros(2, 4, 32, dtype=_BF16)
+    g1, g_bad = torch.ones(32, dtype=_BF16), torch.ones(5, 32, dtype=_BF16)
+    bad_ffn: tuple[tuple[type[BaseException], str, tuple[Any, ...], dict[str, Any]], ...] = (
+        (TypeError, "unquantized tensor or PreparedActivation", (gu, gu, dn), {}),
+        (ValueError, "non-scalar floating-point", (torch.tensor(1.0, dtype=_BF16), gu, dn), {}),
+        (
+            ValueError,
+            "non-scalar floating-point",
+            (torch.ones(2, 64, dtype=torch.int32), gu, dn),
+            {},
+        ),
+        (TypeError, "activation must be an Activation", (x, gu, dn), {"activation": "relu"}),
+        (TypeError, "activation must be an Activation", (x, gu, dn), {"activation": None}),
+        (ValueError, "chunk_rows", (x, gu, dn), {"chunk_rows": 0}),
+        (ValueError, "chunk_rows", (x, gu, dn), {"chunk_rows": True}),
+        (ValueError, "2-D", (x, torch.randn(2, 128, 64, dtype=_BF16), dn), {}),
+        (NotImplementedError, "transposed", (x, gu.t(), dn), {}),
+        (ValueError, "features", (torch.randn(2, 32, dtype=_BF16), gu, dn), {}),
+        (ValueError, "gate_up_weight", (x, gu, dn), {"activation": Activation.gelu_tanh()}),
+        (ValueError, "gate_up_weight", (x, gu, dn), {"activation": Activation.relu2()}),
+        (ValueError, "logical dtype", (x.float(), gu, dn), {}),
+        (ValueError, "gate_up bias", (x, gu, dn), {"gate_up_bias": torch.zeros(64, dtype=_BF16)}),
+        (ValueError, "residual_gate requires residual", (x, gu, dn), {"residual_gate": g1}),
+        (
+            ValueError,
+            "requires residual_gate",
+            (x, gu, dn),
+            {"residual": zres, "residual_gate_indices": torch.zeros(8, dtype=torch.int64)},
+        ),
+        (ValueError, "broadcastable", (x, gu, dn), {"residual": zres, "residual_gate": g_bad}),
+        (TypeError, "does not support quantized", (x, _BadWeight(), dn), {}),
+    )
+    for exc, match, args, kw in bad_ffn:
+        _raises(exc, match, ffn, *args, **kw)
+    _raises(TypeError, "up_first", Activation.swiglu, up_first=1)
 
-
-def test_validation_no_mutation_and_no_autocast_on_failure() -> None:
-    x = torch.randn(2, 4, 64, dtype=torch.bfloat16)
-    gu = _make_weight("convrot_int8", 128, 64, dtype=torch.bfloat16, device="cpu", seed=503)
-    down = _make_weight("convrot_int8", 32, 64, dtype=torch.bfloat16, device="cpu", seed=504)
-
-    # Quantized autograd rejected without mutating out.
-    out = torch.full((2, 4, 32), -9.0, dtype=torch.bfloat16)
-    x_grad = x.clone().requires_grad_(True)
-    with pytest.raises(RuntimeError, match="inference-only"):
-        ffn(x_grad, gu, down, out=out)
+    out, res = torch.full((2, 4, 32), -9.0, dtype=_BF16), torch.full((2, 4, 32), 5.0, dtype=_BF16)
+    dgu = torch.randn(128, 64, dtype=_BF16, requires_grad=True)
+    ddn = torch.randn(32, 64, dtype=_BF16, requires_grad=True)
+    _raises(RuntimeError, "inference-only", ffn, x.clone().requires_grad_(True), gu, dn, out=out)
+    _raises(RuntimeError, "out=", ffn, x, dgu, ddn, out=out)
     assert torch.all(out == -9.0)
 
-    # Dense out= with autograd rejected without mutating out.
-    dense_gu = torch.randn(128, 64, dtype=torch.bfloat16, requires_grad=True)
-    dense_down = torch.randn(32, 64, dtype=torch.bfloat16, requires_grad=True)
-    with pytest.raises(RuntimeError, match="out="):
-        ffn(x, dense_gu, dense_down, out=out)
-    assert torch.all(out == -9.0)
-
-    # Validation failure never casts input under autocast.
-    x_fp32 = torch.randn(2, 4, 64, dtype=torch.float32)
-    with (
-        torch.autocast("cpu", dtype=torch.bfloat16),
-        InputCastCounter(x_fp32) as casts,
-        pytest.raises(ValueError, match="gate_up bias"),
+    xf = torch.randn(2, 4, 64)
+    for match, kw in (
+        ("gate_up bias", {"gate_up_bias": torch.zeros(7, dtype=_BF16)}),
+        ("requires a supported CUDA or ROCm GPU", {"residual": res, "out": out}),
     ):
-        ffn(x_fp32, gu, down, gate_up_bias=torch.zeros(7, dtype=torch.bfloat16))
-    assert casts.count == 0
-
-    # CPU quantized rejection never mutates out/residual or casts under autocast.
-    res = torch.full((2, 4, 32), 5.0, dtype=torch.bfloat16)
-    with (
-        torch.autocast("cpu", dtype=torch.bfloat16),
-        InputCastCounter(x_fp32) as casts_cpu,
-        pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"),
-    ):
-        ffn(x_fp32, gu, down, residual=res, out=out)
-    assert casts_cpu.count == 0
+        with torch.autocast("cpu", dtype=_BF16), InputCastCounter(xf) as ctr:
+            _raises(ValueError, match, ffn, xf, gu, dn, **kw)
+        assert ctr.count == 0
     assert torch.all(out == -9.0)
     assert torch.all(res == 5.0)
 
+    q_gu = (torch.arange(64 * 16).reshape(64, 16) % 7 - 3).to(torch.int8)
+    q_dn = (torch.arange(20 * 32).reshape(20, 32) % 7 - 3).to(torch.int8)
+    gu_t3 = (q_gu, torch.full((64, 1), 0.03), torch.linspace(-0.1, 0.1, 64))
+    dn_t3 = (q_dn, torch.full((20, 1), 0.03), torch.linspace(-0.1, 0.1, 20))
+    forbid_device_probes(monkeypatch, "CPU FFN probed GPU hardware")
+    alloc = Mock(side_effect=AssertionError("workspace allocated without a backend"))
+    monkeypatch.setattr(torch, "empty", alloc)
+    op = torch.ops.piper_kernels.convrot_int8_ffn
+    _raises(
+        ValueError,
+        "optimized linear is unavailable",
+        op,
+        torch.ones(5, 16),
+        *gu_t3,
+        16,
+        *dn_t3,
+        16,
+        "swiglu",
+        4,
+    )
+    alloc.assert_not_called()
+
+
+def test_ffn_rejects_dtensor_operands() -> None:
+    if not dist.is_available():
+        pytest.skip("requires torch.distributed")
+    created = not dist.is_initialized()
+    if created:
+        dist.init_process_group("fake", store=FakeStore(), rank=0, world_size=1)
+    try:
+        dx = DTensor.from_local(
+            torch.randn(2, 16), DeviceMesh("cpu", [0]), [Replicate()], run_check=False
+        )
+        _raises(TypeError, "plain local tensors", ffn, dx, torch.randn(32, 16), torch.randn(16, 16))
+    finally:
+        if created and dist.is_initialized():
+            dist.destroy_process_group()
+
 
 # ---------------------------------------------------------------------------
-# GPU ConvRot INT8 fast path contracts
+# PreparedActivation input contracts (CPU & GPU)
 # ---------------------------------------------------------------------------
 
 
-@_gpu
-@_int8_gpu
-@pytest.mark.gpu
+@pytest.mark.parametrize("act", [_SWIGLU, Activation.gelu_tanh(), Activation.relu2()])
+def test_ffn_prepared_input_dense_cpu_matches_direct(act: Activation) -> None:
+    torch.manual_seed(985)
+    gu, dn = _make_pair("dense", "dense", (64, 64, 64), act=act, device="cpu", seed=1)
+    x, res = torch.randn(3, 2, 64, dtype=_BF16) * 0.25, torch.randn(3, 2, 64, dtype=_BF16) * 0.25
+    prep = prepare_input(x, gu)
+    assert torch.equal(ffn(prep, gu, dn, activation=act), ffn(x, gu, dn, activation=act))
+    assert torch.equal(
+        ffn(prep, gu, dn, activation=act, residual=res, chunk_rows=2),
+        ffn(x, gu, dn, activation=act, residual=res, chunk_rows=2),
+    )
+
+
+def test_ffn_prepared_input_dense_autograd_aliasing_meta_and_validation() -> None:
+    torch.manual_seed(986)
+    gu = torch.randn(128, 64, dtype=torch.float64, requires_grad=True)
+    dn = torch.randn(64, 64, dtype=torch.float64, requires_grad=True)
+    x = torch.randn(5, 64, dtype=torch.float64, requires_grad=True)
+    od, op = ffn(x, gu, dn, chunk_rows=2), ffn(prepare_input(x, gu), gu, dn, chunk_rows=2)
+    torch.testing.assert_close(op, od)
+    for ga, gb in zip(
+        torch.autograd.grad(op.sum(), (x, gu, dn)),
+        torch.autograd.grad(od.sum(), (x, gu, dn)),
+        strict=True,
+    ):
+        torch.testing.assert_close(ga, gb)
+
+    buf = torch.randn(5, 64, dtype=_BF16)
+    gu_bf, dn_bf = gu.detach().to(_BF16), dn.detach().to(_BF16)
+    out_shift = buf[1:]
+    es = ffn(buf[:-1].clone(), gu_bf, dn_bf, chunk_rows=2)
+    as_ = ffn(prepare_input(buf[:-1], gu_bf), gu_bf, dn_bf, out=out_shift, chunk_rows=2)
+    assert as_ is out_shift
+    assert torch.equal(as_, es)
+
+    wi, wi_dn = _make_pair("convrot_int8", "convrot_int8", (64, 64, 64), device="cpu", seed=3)
+    wi16 = _make_weight("convrot_int8", 128, 64, dtype=_BF16, device="cpu", seed=5, gs=16)
+    x_bf = torch.randn(3, 64, dtype=_BF16)
+    pi8 = PreparedActivation(
+        "convrot_int8", torch.zeros(3, 64, dtype=torch.int8), _BF16, (3,), 64, torch.ones(3), 64
+    )
+    bad = PreparedActivation(
+        "convrot_int8", torch.zeros(3, 80, dtype=torch.int8), _BF16, (3,), 80, torch.ones(3), 64
+    )
+    _raises(TypeError, None, ffn, x_bf, wi, wi_dn, prepared_input=pi8)
+    _raises(ValueError, "features", ffn, bad, wi, wi_dn)
+    _raises(
+        ValueError,
+        "logical dtype",
+        ffn,
+        prepare_input(x_bf, gu_bf),
+        gu.detach().float(),
+        dn.detach().float(),
+    )
+    _raises(ValueError, "incompatible", ffn, pi8, wi16, wi_dn)
+
+    for dev in ("meta", "cpu"):
+        with nullcontext() if dev == "meta" else FakeTensorMode():
+            xm = torch.empty((2, 64), device=dev, dtype=_BF16)
+            gum, dnm = (
+                torch.empty((128, 64), device=dev, dtype=_BF16),
+                torch.empty((64, 64), device=dev, dtype=_BF16),
+            )
+            assert ffn(prepare_input(xm, gum), gum, dnm).shape == (2, 64)
+
+
+# ---------------------------------------------------------------------------
+# GPU Quantized, Trellis & Mixed-Format FFN contracts
+# ---------------------------------------------------------------------------
+
+
+@_trellis_w8a8
 @pytest.mark.parametrize(
-    ("dtype", "activation", "static_scale", "chunk_rows"),
+    ("gu_kind", "dn_kind", "act", "indexed", "chunk_rows"),
     [
-        (torch.bfloat16, Activation.swiglu(), None, None),
-        (torch.bfloat16, Activation.swiglu(up_first=True), 0.05, 64),
-        (torch.bfloat16, Activation.gelu_tanh(), None, 64),
-        (torch.bfloat16, Activation.relu2(), 0.05, None),
-        (torch.float16, Activation.swiglu(), 0.05, 64),
+        ("convrot_int8", "convrot_int8", _SWIGLU, True, None),
+        ("convrot_int8", "convrot_int8", Activation.relu2(), True, None),
+        ("convrot_trellis", "convrot_trellis", _SWIGLU, True, None),
+        ("convrot_trellis", "convrot_trellis", Activation.gelu_tanh(), True, None),
+        (
+            "convrot_trellis_var",
+            "convrot_trellis_var",
+            Activation.swiglu(up_first=True),
+            True,
+            None,
+        ),
+        ("convrot_trellis_var", "convrot_trellis_var", Activation.relu2(), True, None),
+        ("convrot_trellis", "convrot_int8", Activation.swiglu(up_first=True), True, None),
+        ("convrot_int8", "dense", Activation.gelu_tanh(), True, None),
+        ("dense", "convrot_trellis", _SWIGLU, True, None),
+        ("convrot_trellis", "convrot_trellis", _SWIGLU, False, 32),
+        ("convrot_trellis_var", "convrot_trellis_var", _SWIGLU, False, 32),
+        ("convrot_trellis_var", "convrot_trellis_var", Activation.swiglu(up_first=True), False, 32),
+        ("convrot_trellis", "convrot_trellis", Activation.gelu_tanh(), False, 32),
+        ("convrot_trellis_var", "convrot_trellis_var", Activation.relu2(), False, 32),
+        ("convrot_trellis", "convrot_int8", _SWIGLU, False, 16),
+        ("convrot_int8", "convrot_trellis", _SWIGLU, False, 16),
+        ("convrot_trellis", "dense", _SWIGLU, False, 16),
+        ("dense", "convrot_int8", _SWIGLU, False, 16),
+    ],
+)
+def test_gpu_quantized_trellis_and_mixed_ffn_matches_reference(
+    gu_kind: str, dn_kind: str, act: Activation, indexed: bool, chunk_rows: int | None
+) -> None:
+    torch.manual_seed(301 if indexed else 801)
+    dims = (64, 64, 32) if indexed else (256, 256, 128)
+    seq = 3 if indexed else (40 if chunk_rows == 32 else 24)
+    gu, dn = _make_pair(gu_kind, dn_kind, dims, act=act, seed=302 if indexed else 802)
+    x = torch.randn(2, seq, dims[0], device="cuda", dtype=_BF16) * 0.2
+    with_extra = indexed or chunk_rows == 32
+    gu_b = torch.randn(gu.shape[0], device="cuda", dtype=_BF16) * 0.02 if with_extra else None
+    dn_b = torch.randn(dims[2], device="cuda", dtype=_BF16) * 0.02 if with_extra else None
+    res = (
+        torch.randn(2, seq, dims[2], device="cuda", dtype=_BF16) * (0.1 if indexed else 0.3)
+        if with_extra
+        else None
+    )
+    gate = torch.randn(2, dims[2], device="cuda", dtype=_BF16) * 0.5 if indexed else None
+    idx = torch.tensor([0, 1, 0, 1, 1, 0], device="cuda", dtype=torch.int64) if indexed else None
+    inplace = not indexed and chunk_rows == 32
+
+    with torch.no_grad():
+        exp = _reference_ffn(
+            x,
+            gu,
+            dn,
+            gate_up_bias=gu_b,
+            down_bias=dn_b,
+            activation=act,
+            residual=None if res is None else res.clone(),
+            residual_gate=gate,
+            residual_gate_indices=idx,
+        )
+        actual = ffn(
+            x,
+            gu,
+            dn,
+            gate_up_bias=gu_b,
+            down_bias=dn_b,
+            activation=act,
+            residual=res,
+            residual_gate=gate,
+            residual_gate_indices=idx,
+            out=res if inplace else None,
+            chunk_rows=chunk_rows,
+        )
+    if inplace and res is not None:
+        assert actual.data_ptr() == res.data_ptr()
+    tol = 2e-2 if indexed else 1e-2
+    torch.testing.assert_close(actual, exp, rtol=tol, atol=tol)
+
+
+@_int8_gpu
+@pytest.mark.parametrize(
+    ("dtype", "act", "static_scale", "chunk_rows"),
+    [
+        (_BF16, _SWIGLU, None, None),
+        (_BF16, Activation.swiglu(up_first=True), 0.05, 64),
+        (_BF16, Activation.gelu_tanh(), None, 64),
+        (_BF16, Activation.relu2(), 0.05, None),
+        (torch.float16, _SWIGLU, 0.05, 64),
         (torch.float16, Activation.swiglu(up_first=True), None, None),
         (torch.float16, Activation.gelu_tanh(), 0.05, None),
         (torch.float16, Activation.relu2(), None, 64),
     ],
 )
 def test_gpu_convrot_int8_ffn_matches_reference(
-    dtype: torch.dtype,
-    activation: Activation,
-    static_scale: float | None,
-    chunk_rows: int | None,
+    dtype: torch.dtype, act: Activation, static_scale: float | None, chunk_rows: int | None
 ) -> None:
-    hidden, intermediate, out_features = 256, 512, 192
-    gu_rows = 2 * intermediate if activation.is_gated else intermediate
     torch.manual_seed(601)
-    x = torch.randn(2, 65, hidden, device="cuda", dtype=dtype) * 0.2
-    gu = _make_weight(
+    # Match down's static scale to SwiGLU's O(0.005..0.05) outputs so INT8 avoids {-1,0,1} collapse.
+    gu, dn = _make_pair(
         "convrot_int8",
-        gu_rows,
-        hidden,
+        "convrot_int8",
+        (256, 512, 192),
+        act=act,
         dtype=dtype,
-        device="cuda",
         seed=602,
-        static_scale=static_scale,
+        scales=(static_scale, None if static_scale is None else 0.001),
     )
-    down = _make_weight(
-        "convrot_int8",
-        out_features,
-        intermediate,
-        dtype=dtype,
-        device="cuda",
-        seed=603,
-        # SwiGLU outputs are O(0.005..0.05) for x*0.2 & w*0.05; match down's static scale so
-        # INT8 quantization uses realistic dynamic range instead of degenerate {-1, 0, 1} bins.
-        static_scale=None if static_scale is None else 0.001,
-    )
-    gu_bias = torch.randn(gu_rows, device="cuda", dtype=torch.float32) * 0.02
-    down_bias = torch.randn(out_features, device="cuda", dtype=dtype) * 0.02
-
+    x = torch.randn(2, 65, 256, device="cuda", dtype=dtype) * 0.2
+    gu_b = torch.randn(gu.shape[0], device="cuda", dtype=torch.float32) * 0.02
+    dn_b = torch.randn(192, device="cuda", dtype=dtype) * 0.02
     with torch.no_grad():
         actual = ffn(
-            x,
-            gu,
-            down,
-            gate_up_bias=gu_bias,
-            down_bias=down_bias,
-            activation=activation,
-            chunk_rows=chunk_rows,
+            x, gu, dn, gate_up_bias=gu_b, down_bias=dn_b, activation=act, chunk_rows=chunk_rows
         )
-        expected = _reference_ffn(
-            x,
-            gu,
-            down,
-            gate_up_bias=gu_bias,
-            down_bias=down_bias,
-            activation=activation,
-        )
-    rel_l2 = ((actual.float() - expected.float()).norm() / expected.float().norm()).item()
-    assert rel_l2 < 1e-2
+        exp = _reference_ffn(x, gu, dn, gate_up_bias=gu_b, down_bias=dn_b, activation=act)
+    assert _rel_l2(actual, exp) < 1e-2
 
 
-@_gpu
 @_int8_gpu
-@pytest.mark.gpu
 @pytest.mark.parametrize(
     ("gate_mode", "out_mode"),
     [
@@ -708,242 +1042,133 @@ def test_gpu_convrot_int8_ffn_matches_reference(
         ("indexed_raw", "strided_dst"),
     ],
 )
-def test_gpu_convrot_int8_ffn_residual_and_out_contracts(
-    gate_mode: str,
-    out_mode: str,
-) -> None:
+def test_gpu_convrot_int8_ffn_residual_and_out_contracts(gate_mode: str, out_mode: str) -> None:
     torch.manual_seed(610)
-    hidden, intermediate, out_features = 256, 256, 128
-    x = torch.randn(2, 65, hidden, device="cuda", dtype=torch.bfloat16) * 0.2
-    gu = _make_weight(
-        "convrot_int8", 2 * intermediate, hidden, dtype=torch.bfloat16, device="cuda", seed=611
-    )
-    down = _make_weight(
-        "convrot_int8", out_features, intermediate, dtype=torch.bfloat16, device="cuda", seed=612
-    )
-    residual = torch.randn(2, 65, out_features, device="cuda", dtype=torch.bfloat16) * 0.5
-    residual_orig = residual.clone()
-
-    residual_gate: torch.Tensor | None = None
-    residual_gate_indices: torch.Tensor | None = None
-    python_indexing = True
-    if gate_mode == "channel":
-        residual_gate = torch.randn(out_features, device="cuda", dtype=torch.bfloat16) * 0.5
-    elif gate_mode == "per_row":
-        residual_gate = torch.randn(2, 65, out_features, device="cuda", dtype=torch.bfloat16) * 0.5
-    elif gate_mode == "broadcast":
-        residual_gate = torch.randn(1, 65, out_features, device="cuda", dtype=torch.bfloat16) * 0.5
-    elif gate_mode == "indexed_python":
-        residual_gate = torch.randn(4, out_features, device="cuda", dtype=torch.bfloat16) * 0.5
-        residual_gate_indices = torch.randint(-4, 4, (130,), device="cuda", dtype=torch.int64)
-        python_indexing = True
-    elif gate_mode == "indexed_raw":
-        residual_gate = torch.randn(4, out_features, device="cuda", dtype=torch.bfloat16) * 0.5
-        residual_gate_indices = torch.randint(0, 4, (130,), device="cuda", dtype=torch.int32)
-        python_indexing = False
-
-    backing: torch.Tensor | None = None
-    out: torch.Tensor | None = None
-    if out_mode == "residual":
-        out = residual
-    elif out_mode == "dst":
-        out = torch.empty_like(residual)
-    elif out_mode == "strided_dst":
-        backing = torch.full((2, 65, 2 * out_features), -33.0, device="cuda", dtype=torch.bfloat16)
-        out = backing[..., ::2]
-
+    gu, dn = _make_pair("convrot_int8", "convrot_int8", (256, 256, 128), seed=611)
+    x = torch.randn(2, 65, 256, device="cuda", dtype=_BF16) * 0.2
+    res = torch.randn(2, 65, 128, device="cuda", dtype=_BF16) * 0.5
     with torch.no_grad():
-        expected = _reference_ffn(
+        _run_residual_out_contract(
             x,
             gu,
-            down,
-            residual=residual_orig,
-            residual_gate=residual_gate,
-            residual_gate_indices=residual_gate_indices,
-            python_indexing=python_indexing,
-        )
-        actual = ffn(
-            x,
-            gu,
-            down,
-            residual=residual,
-            residual_gate=residual_gate,
-            residual_gate_indices=residual_gate_indices,
-            python_indexing=python_indexing,
-            out=out,
+            dn,
+            res,
+            gate_mode,
+            out_mode,
+            sentinel=-33.0,
+            scale=0.5,
             chunk_rows=64,
+            rel_tol=1e-2,
         )
 
-    rel_l2 = ((actual.float() - expected.float()).norm() / expected.float().norm()).item()
-    assert rel_l2 < 1e-2
-    if out is not None:
-        assert actual.data_ptr() == out.data_ptr()
-    if out is not residual:
-        torch.testing.assert_close(residual, residual_orig, rtol=0, atol=0)
-    if backing is not None:
-        assert torch.all(backing[..., 1::2] == -33.0)
 
-
-# ---------------------------------------------------------------------------
-# GPU ConvRot Trellis & Mixed-Format FFN contracts
-# ---------------------------------------------------------------------------
-
-
-@_gpu
 @_trellis_w8a8
-@pytest.mark.gpu
-@pytest.mark.parametrize(
-    ("kind", "activation"),
-    [
-        ("convrot_trellis", Activation.swiglu()),
-        ("convrot_trellis_var", Activation.swiglu()),
-        ("convrot_trellis_var", Activation.swiglu(up_first=True)),
-        ("convrot_trellis", Activation.gelu_tanh()),
-        ("convrot_trellis_var", Activation.relu2()),
-    ],
-)
-def test_gpu_convrot_trellis_ffn_matches_reference(
-    kind: str,
-    activation: Activation,
-) -> None:
-    hidden, intermediate, out_features = 256, 256, 128
-    gu_rows = 2 * intermediate if activation.is_gated else intermediate
-    dtype = torch.bfloat16
-    torch.manual_seed(801)
-    x = torch.randn(2, 40, hidden, device="cuda", dtype=dtype) * 0.2
-    gu = _make_weight(kind, gu_rows, hidden, dtype=dtype, device="cuda", seed=802)
-    down = _make_weight(kind, out_features, intermediate, dtype=dtype, device="cuda", seed=803)
-    gu_bias = torch.randn(gu_rows, device="cuda", dtype=dtype) * 0.02
-    down_bias = torch.randn(out_features, device="cuda", dtype=dtype) * 0.02
-    residual = torch.randn(2, 40, out_features, device="cuda", dtype=dtype) * 0.3
-
+def test_gpu_mixed_int8_trellis_noncontiguous_and_validation_gpu() -> None:
+    torch.manual_seed(960)
+    x = (torch.randn(2, 33, 512, device="cuda", dtype=_BF16) * 0.2)[..., ::2]
+    res = (torch.randn(2, 33, 256, device="cuda", dtype=_BF16) * 0.3)[..., ::2]
+    assert not x.is_contiguous()
+    assert not res.is_contiguous()
+    gu_i, dn_i = _make_pair("convrot_int8", "convrot_int8", (256, 256, 128), seed=961)
+    dn_t = _make_weight("convrot_trellis", 128, 256, dtype=_BF16, device="cuda", seed=963)
     with torch.no_grad():
-        expected = _reference_ffn(
-            x,
-            gu,
-            down,
-            gate_up_bias=gu_bias,
-            down_bias=down_bias,
-            activation=activation,
-            residual=residual.clone(),
-        )
-        actual = ffn(
-            x,
-            gu,
-            down,
-            gate_up_bias=gu_bias,
-            down_bias=down_bias,
-            activation=activation,
-            residual=residual,
-            out=residual,
-            chunk_rows=32,
-        )
-    assert actual.data_ptr() == residual.data_ptr()
-    torch.testing.assert_close(actual, expected, rtol=1e-2, atol=1e-2)
+        for dn, tol in ((dn_i, 1e-2), (dn_t, 2e-2)):
+            assert (
+                _rel_l2(
+                    ffn(x, gu_i, dn, residual=res),
+                    _reference_ffn(x.contiguous(), gu_i, dn, residual=res.contiguous()),
+                )
+                < tol
+            )
+
+    out = torch.full((1, 32, 256), -42.0, device="cuda", dtype=_BF16)
+    gu_s, dn_s = _make_pair("convrot_int8", "convrot_int8", (256, 256, 256), seed=970)
+    _raises(
+        ValueError,
+        "residual_gate_indices",
+        ffn,
+        torch.randn(1, 32, 256, device="cuda", dtype=_BF16),
+        gu_s,
+        dn_s,
+        residual=torch.ones(1, 32, 256, device="cuda", dtype=_BF16),
+        residual_gate=torch.ones(2, 256, device="cuda", dtype=_BF16),
+        residual_gate_indices=torch.zeros(31, device="cuda", dtype=torch.int32),
+        out=out,
+    )
+    assert torch.all(out == -42.0)
 
 
 @_gpu
-@_trellis_w8a8
-@pytest.mark.gpu
-@pytest.mark.parametrize(
-    ("gu_kind", "down_kind"),
-    [
-        ("convrot_trellis", "convrot_int8"),
-        ("convrot_int8", "convrot_trellis"),
-        ("convrot_trellis", "dense"),
-        ("dense", "convrot_int8"),
-    ],
-)
-def test_gpu_mixed_format_ffn_matches_reference(gu_kind: str, down_kind: str) -> None:
-    hidden, intermediate, out_features = 256, 256, 128
-    dtype = torch.bfloat16
-    torch.manual_seed(810)
-    x = torch.randn(2, 24, hidden, device="cuda", dtype=dtype) * 0.2
-    gu = _make_weight(gu_kind, 2 * intermediate, hidden, dtype=dtype, device="cuda", seed=811)
-    down = _make_weight(down_kind, out_features, intermediate, dtype=dtype, device="cuda", seed=812)
-
+def test_gpu_dense_chunked_residual_matches_unchunked() -> None:
+    torch.manual_seed(984)
+    x, gu, dn = (
+        torch.randn(4, 32, device="cuda", dtype=_BF16),
+        torch.randn(64, 32, device="cuda", dtype=_BF16) * 0.1,
+        torch.randn(16, 32, device="cuda", dtype=_BF16) * 0.1,
+    )
+    res, gate = (
+        torch.randn(4, 16, device="cuda", dtype=_BF16),
+        torch.randn(16, device="cuda", dtype=_BF16),
+    )
     with torch.no_grad():
-        expected = _reference_ffn(x, gu, down)
-        actual = ffn(x, gu, down, chunk_rows=16)
-    torch.testing.assert_close(actual, expected, rtol=1e-2, atol=1e-2)
+        torch.testing.assert_close(
+            ffn(x, gu, dn, residual=res, residual_gate=gate, chunk_rows=1),
+            ffn(x, gu, dn, residual=res, residual_gate=gate),
+            rtol=1e-2,
+            atol=1e-2,
+        )
 
 
 # ---------------------------------------------------------------------------
-# Autocast single-cast & SM70 portable compile fallback contracts
+# GPU Autocast, SM70, compile, opcheck, CUDA Graph, aliased out & PreparedActivation
 # ---------------------------------------------------------------------------
 
 
-@_gpu
 @_int8_gpu
-@pytest.mark.gpu
 def test_gpu_autocast_converts_input_once() -> None:
     torch.manual_seed(901)
-    x_fp32 = torch.randn(16, 256, device="cuda", dtype=torch.float32) * 0.2
-    gu = _make_weight("convrot_int8", 512, 256, dtype=torch.bfloat16, device="cuda", seed=902)
-    down = _make_weight("convrot_int8", 128, 256, dtype=torch.bfloat16, device="cuda", seed=903)
-
-    with (
-        torch.no_grad(),
-        torch.autocast("cuda", dtype=torch.bfloat16),
-        InputCastCounter(x_fp32) as casts,
-    ):
-        actual = ffn(x_fp32, gu, down)
-    assert casts.count == 1
-    assert actual.dtype is torch.bfloat16
+    xf = torch.randn(16, 256, device="cuda") * 0.2
+    gu, dn = _make_pair("convrot_int8", "convrot_int8", (256, 256, 128), seed=902)
+    with torch.no_grad(), torch.autocast("cuda", dtype=_BF16), InputCastCounter(xf) as ctr:
+        actual = ffn(xf, gu, dn)
+    assert ctr.count == 1
+    assert actual.dtype is _BF16
     with torch.no_grad():
-        expected = ffn(x_fp32.to(torch.bfloat16), gu, down)
-    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        torch.testing.assert_close(actual, ffn(xf.to(_BF16), gu, dn), rtol=0, atol=0)
 
 
 @_gpu
-@pytest.mark.gpu
-def test_sm70_rejects_convrot_int8_ffn_without_mutation(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_sm70_rejects_convrot_int8_ffn_without_mutation(monkeypatch: pytest.MonkeyPatch) -> None:
     if torch.version.hip is not None:
         pytest.skip("SM70 capability mock runs on NVIDIA CUDA builds")
     torch.manual_seed(910)
-    x = torch.randn(8, 128, device="cuda", dtype=torch.bfloat16) * 0.2
-    gu = _make_weight("convrot_int8", 256, 128, dtype=torch.bfloat16, device="cuda", seed=911)
-    down = _make_weight("convrot_int8", 64, 128, dtype=torch.bfloat16, device="cuda", seed=912)
-    res = torch.full((8, 64), 3.0, device="cuda", dtype=torch.bfloat16)
-    out = torch.full((8, 64), -11.0, device="cuda", dtype=torch.bfloat16)
-    res_ver = res._version
-    out_ver = out._version
+    x = torch.randn(8, 128, device="cuda", dtype=_BF16) * 0.2
+    gu, dn = _make_pair("convrot_int8", "convrot_int8", (128, 128, 64), seed=911)
+    res, out = (
+        torch.full((8, 64), 3.0, device="cuda", dtype=_BF16),
+        torch.full((8, 64), -11.0, device="cuda", dtype=_BF16),
+    )
+    rv, ov = res._version, out._version
+    # Ensure Dynamo indexes real get_device_capability before SM70 patching (DTensor-safe).
+    torch.compile(lambda: torch.cuda.get_device_capability(0), backend="eager")()
     mock_cuda_target(monkeypatch, (7, 0))
-
     with torch.no_grad():
-        with pytest.raises(ValueError, match="unavailable"):
-            ffn(x, gu, down, residual=res, out=out)
+        _raises(ValueError, "unavailable", ffn, x, gu, dn, residual=res, out=out)
         assert torch.all(res == 3.0)
         assert torch.all(out == -11.0)
-        assert res._version == res_ver
-        assert out._version == out_ver
-
-        # PyTorch 2.15 Dynamo rejects tracing unittest.mock.Mock; use a plain callable for compile.
+        assert (res._version, out._version) == (rv, ov)
         monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _device=None: (7, 0))
         torch.compiler.reset()
         compiled = torch.compile(
-            lambda inp: ffn(inp, gu, down),
-            backend="eager",
-            fullgraph=True,
-            dynamic=True,
+            lambda inp: ffn(inp, gu, dn), backend="eager", fullgraph=True, dynamic=True
         )
         with pytest.raises((ValueError, torch._dynamo.exc.Unsupported), match="unavailable"):
             compiled(x)
 
 
-# ---------------------------------------------------------------------------
-# torch.compile (fullgraph + dynamic), opcheck, and CUDA Graph contracts
-# ---------------------------------------------------------------------------
-
-
-@_gpu
-@_int8_gpu
 @_trellis_w8a8
-@pytest.mark.gpu
 @pytest.mark.parametrize(
-    ("gu_kind", "down_kind", "expected_op"),
+    ("gu_kind", "dn_kind", "expected_op"),
     [
         ("convrot_int8", "convrot_int8", "piper_kernels.convrot_int8_ffn.default"),
         ("convrot_trellis", "convrot_trellis", "piper_kernels.convrot_trellis_linear.default"),
@@ -951,161 +1176,71 @@ def test_sm70_rejects_convrot_int8_ffn_without_mutation(
     ],
 )
 def test_gpu_ffn_fullgraph_dynamic_compile_reuses_single_frame(
-    gu_kind: str,
-    down_kind: str,
-    expected_op: str,
+    gu_kind: str, dn_kind: str, expected_op: str
 ) -> None:
-    hidden, intermediate, out_features = 256, 256, 128
-    dtype = torch.bfloat16
-    gu = _make_weight(gu_kind, 2 * intermediate, hidden, dtype=dtype, device="cuda", seed=920)
-    down = _make_weight(down_kind, out_features, intermediate, dtype=dtype, device="cuda", seed=921)
-
-    if gu_kind == down_kind:
-        capture: TargetCapturePass | AotTargetCapture = TargetCapturePass()
+    gu, dn = _make_pair(gu_kind, dn_kind, (256, 256, 128), seed=920)
+    if gu_kind == dn_kind:
+        cap: TargetCapturePass | AotTargetCapture = TargetCapturePass()
         compiled = torch.compile(
-            lambda inp: ffn(inp, gu, down),
+            lambda inp: ffn(inp, gu, dn),
             fullgraph=True,
             dynamic=True,
-            options={"post_grad_custom_pre_pass": capture},
+            options={"post_grad_custom_pre_pass": cap},
         )
     else:
-        capture = AotTargetCapture()
+        cap = AotTargetCapture()
         compiled = torch.compile(
-            lambda inp: ffn(inp, gu, down),
-            backend=capture.backend(),
-            fullgraph=True,
-            dynamic=True,
+            lambda inp: ffn(inp, gu, dn), backend=cap.backend(), fullgraph=True, dynamic=True
         )
-
     with torch.no_grad():
         for seq in (65, 130):
-            x = torch.randn(1, seq, hidden, device="cuda", dtype=dtype) * 0.2
-            actual = compiled(x)
-            eager = ffn(x, gu, down)
-            torch.testing.assert_close(actual, eager, rtol=1e-2, atol=1e-2)
-
-    assert capture.calls == 1
-    assert expected_op in capture.target_names
+            x = torch.randn(1, seq, 256, device="cuda", dtype=_BF16) * 0.2
+            torch.testing.assert_close(compiled(x), ffn(x, gu, dn), rtol=1e-2, atol=1e-2)
+    assert cap.calls == 1
+    assert expected_op in cap.target_names
 
 
-@_gpu
 @_int8_gpu
-@pytest.mark.gpu
-def test_gpu_ffn_inplace_residual_compile_emits_update_op() -> None:
-    hidden, intermediate = 256, 256
-    dtype = torch.bfloat16
-    gu = _make_weight(
-        "convrot_int8", 2 * intermediate, hidden, dtype=dtype, device="cuda", seed=930
-    )
-    down = _make_weight("convrot_int8", hidden, intermediate, dtype=dtype, device="cuda", seed=931)
-    gate = torch.randn(4, hidden, device="cuda", dtype=dtype) * 0.2
+def test_gpu_ffn_inplace_compile_opcheck_and_cudagraph() -> None:
+    gu, dn = _make_pair("convrot_int8", "convrot_int8", (256, 256, 256), seed=930)
+    assert isinstance(gu, ConvRotInt8Tensor)
+    assert isinstance(dn, ConvRotInt8Tensor)
+    gate = torch.randn(4, 256, device="cuda", dtype=_BF16) * 0.2
 
-    capture = FunctionalTargetCapturePass()
+    cap = FunctionalTargetCapturePass()
     compiled = torch.compile(
         lambda inp, gi: ffn(
-            inp,
-            gu,
-            down,
-            residual=inp,
-            residual_gate=gate,
-            residual_gate_indices=gi,
-            out=inp,
+            inp, gu, dn, residual=inp, residual_gate=gate, residual_gate_indices=gi, out=inp
         ),
         fullgraph=True,
         dynamic=True,
-        options={"post_grad_custom_pre_pass": capture},
+        options={"post_grad_custom_pre_pass": cap},
     )
-
     with torch.no_grad():
         for seq in (65, 130):
-            x = torch.randn(1, seq, hidden, device="cuda", dtype=dtype) * 0.2
+            x = torch.randn(1, seq, 256, device="cuda", dtype=_BF16) * 0.2
             gi = torch.randint(0, 4, (seq,), device="cuda", dtype=torch.int64)
-            expected = ffn(
-                x.clone(),
-                gu,
-                down,
-                residual=x.clone(),
-                residual_gate=gate,
-                residual_gate_indices=gi,
+            exp = ffn(
+                x.clone(), gu, dn, residual=x.clone(), residual_gate=gate, residual_gate_indices=gi
             )
-            result = compiled(x, gi)
-            assert result.data_ptr() == x.data_ptr()
-            torch.testing.assert_close(x, expected, rtol=1e-2, atol=1e-2)
+            assert compiled(x, gi).data_ptr() == x.data_ptr()
+            torch.testing.assert_close(x, exp, rtol=1e-2, atol=1e-2)
+    assert cap.calls == 1
+    assert "piper_kernels.convrot_int8_ffn_update_.default" in cap.target_names
 
-    assert capture.calls == 1
-    assert "piper_kernels.convrot_int8_ffn_update_.default" in capture.target_names
-
-
-@_gpu
-@_int8_gpu
-@pytest.mark.gpu
-def test_gpu_ffn_custom_ops_pass_opcheck() -> None:
-    hidden, intermediate = 256, 256
-    dtype = torch.bfloat16
-    gu = _make_weight(
-        "convrot_int8", 2 * intermediate, hidden, dtype=dtype, device="cuda", seed=940
-    )
-    down = _make_weight("convrot_int8", hidden, intermediate, dtype=dtype, device="cuda", seed=941)
-    x = torch.randn(1, 65, hidden, device="cuda", dtype=dtype) * 0.2
-    gate = torch.randn(3, hidden, device="cuda", dtype=dtype) * 0.2
-    indices = torch.randint(0, 3, (65,), device="cuda", dtype=torch.int32)
-
-    # Trigger public registration of both plain and update custom ops via compile.
-    counter = CompileCounterWithBackend("eager")
-    with torch.no_grad():
-        torch.compile(lambda inp: ffn(inp, gu, down), backend=counter, fullgraph=True)(x)
-        torch.compile(
-            lambda inp, gi: ffn(
-                inp,
-                gu,
-                down,
-                residual=inp,
-                residual_gate=gate,
-                residual_gate_indices=gi,
-                out=inp,
-            ),
-            backend=counter,
-            fullgraph=True,
-        )(x.clone(), indices)
-
-    assert isinstance(gu, ConvRotInt8Tensor)
-    assert isinstance(down, ConvRotInt8Tensor)
-    for up_first in (False, True):
-        torch.library.opcheck(
-            torch.ops.piper_kernels.convrot_int8_ffn.default,
-            (
-                x,
-                gu.qdata,
-                gu.scale,
-                None,
-                gu.group_size,
-                down.qdata,
-                down.scale,
-                None,
-                down.group_size,
-                "swiglu",
-                64,
-                None,
-                None,
-                up_first,
-            ),
-        )
+    x_op = torch.randn(1, 65, 256, device="cuda", dtype=_BF16) * 0.2
+    idx_op = torch.randint(0, 4, (65,), device="cuda", dtype=torch.int32)
+    for uf in (False, True):
+        _opcheck_int8_ffn(x_op, gu, dn, up_first=uf)
     torch.library.opcheck(
         torch.ops.piper_kernels.convrot_int8_ffn_update_.default,
         (
-            x,
-            gu.qdata,
-            gu.scale,
-            None,
-            gu.group_size,
-            down.qdata,
-            down.scale,
-            None,
-            down.group_size,
+            x_op,
+            *_int8_pair_op_args(gu, dn),
             "swiglu",
-            x.clone(),
+            x_op.clone(),
             gate,
-            indices,
+            idx_op,
             True,
             64,
             None,
@@ -1115,1466 +1250,411 @@ def test_gpu_ffn_custom_ops_pass_opcheck() -> None:
             False,
         ),
     )
-
-
-@_gpu
-@_int8_gpu
-@pytest.mark.gpu
-def test_gpu_ffn_cuda_graph_capture_and_replay() -> None:
-    hidden, intermediate = 256, 256
-    dtype = torch.bfloat16
-    gu = _make_weight(
-        "convrot_int8", 2 * intermediate, hidden, dtype=dtype, device="cuda", seed=950
-    )
-    down = _make_weight("convrot_int8", hidden, intermediate, dtype=dtype, device="cuda", seed=951)
-    gate = torch.randn(3, hidden, device="cuda", dtype=dtype) * 0.2
-    indices = torch.randint(0, 3, (128,), device="cuda", dtype=torch.int32)
-
-    static_in = torch.randn(1, 128, hidden, device="cuda", dtype=dtype) * 0.2
-    static_res = torch.randn(1, 128, hidden, device="cuda", dtype=dtype) * 0.2
-
     with torch.no_grad():
-        # Warmup outside capture.
-        ffn(
-            static_in,
+        _assert_ffn_cudagraph(
+            torch.randn(1, 128, 256, device="cuda", dtype=_BF16) * 0.2,
+            torch.randn(1, 128, 256, device="cuda", dtype=_BF16) * 0.2,
             gu,
-            down,
-            residual=static_res.clone(),
-            residual_gate=gate,
-            residual_gate_indices=indices,
-            out=static_res.clone(),
+            dn,
+            gate=gate,
+            idx=torch.randint(0, 4, (128,), device="cuda", dtype=torch.int32),
         )
-        torch.cuda.synchronize()
-
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            static_out = ffn(
-                static_in,
-                gu,
-                down,
-                residual=static_res,
-                residual_gate=gate,
-                residual_gate_indices=indices,
-                out=static_res,
-            )
-
-        fresh_in = torch.randn_like(static_in) * 0.2
-        fresh_res = torch.randn_like(static_res) * 0.2
-        expected = ffn(
-            fresh_in,
-            gu,
-            down,
-            residual=fresh_res.clone(),
-            residual_gate=gate,
-            residual_gate_indices=indices,
-        )
-        static_in.copy_(fresh_in)
-        static_res.copy_(fresh_res)
-        graph.replay()
-        torch.cuda.synchronize()
-        assert static_out.data_ptr() == static_res.data_ptr()
-        torch.testing.assert_close(static_out, expected, rtol=0, atol=0)
 
 
-@_gpu
 @_int8_gpu
-@_trellis_w8a8
-@pytest.mark.gpu
-def test_gpu_mixed_int8_and_trellis_and_noncontiguous_inputs() -> None:
-    torch.manual_seed(960)
-    hidden, intermediate, out_features = 256, 256, 128
-    dtype = torch.bfloat16
-    x_backing = torch.randn(2, 33, 2 * hidden, device="cuda", dtype=dtype) * 0.2
-    x = x_backing[..., ::2]
-    res_backing = torch.randn(2, 33, 2 * out_features, device="cuda", dtype=dtype) * 0.3
-    res = res_backing[..., ::2]
-    assert not x.is_contiguous()
-    assert not res.is_contiguous()
-
-    gu_i8 = _make_weight(
-        "convrot_int8", 2 * intermediate, hidden, dtype=dtype, device="cuda", seed=961
-    )
-    down_i8 = _make_weight(
-        "convrot_int8", out_features, intermediate, dtype=dtype, device="cuda", seed=962
-    )
-    down_tr = _make_weight(
-        "convrot_trellis", out_features, intermediate, dtype=dtype, device="cuda", seed=963
-    )
-
-    with torch.no_grad():
-        actual_i8 = ffn(x, gu_i8, down_i8, residual=res)
-        expected_i8 = _reference_ffn(x.contiguous(), gu_i8, down_i8, residual=res.contiguous())
-        rel_i8 = (
-            (actual_i8.float() - expected_i8.float()).norm() / expected_i8.float().norm()
-        ).item()
-        assert rel_i8 < 1e-2
-
-        actual_mixed = ffn(x, gu_i8, down_tr, residual=res)
-        expected_mixed = _reference_ffn(x.contiguous(), gu_i8, down_tr, residual=res.contiguous())
-        rel_mixed = (
-            (actual_mixed.float() - expected_mixed.float()).norm() / expected_mixed.float().norm()
-        ).item()
-        assert rel_mixed < 2e-2
-
-
-@_gpu
-@_int8_gpu
-@pytest.mark.gpu
-def test_gpu_validation_failure_does_not_mutate_out() -> None:
-    hidden, intermediate = 256, 256
-    dtype = torch.bfloat16
-    x = torch.randn(1, 32, hidden, device="cuda", dtype=dtype)
-    gu = _make_weight(
-        "convrot_int8", 2 * intermediate, hidden, dtype=dtype, device="cuda", seed=970
-    )
-    down = _make_weight("convrot_int8", hidden, intermediate, dtype=dtype, device="cuda", seed=971)
-    residual = torch.ones(1, 32, hidden, device="cuda", dtype=dtype)
-    out = torch.full((1, 32, hidden), -42.0, device="cuda", dtype=dtype)
-    bad_indices = torch.zeros(31, device="cuda", dtype=torch.int32)
-    gate = torch.ones(2, hidden, device="cuda", dtype=dtype)
-
-    with pytest.raises(ValueError, match="residual_gate_indices"):
-        ffn(
-            x,
-            gu,
-            down,
-            residual=residual,
-            residual_gate=gate,
-            residual_gate_indices=bad_indices,
-            out=out,
-        )
-    assert torch.all(out == -42.0)
-
-
-@pytest.mark.parametrize("chunk_rows", [None, 1])
-def test_aliased_out_protects_input_and_operands_cpu(chunk_rows: int | None) -> None:
-    torch.manual_seed(980)
-    gu = torch.randn(32, 16, dtype=torch.float32) * 0.2
-    down = torch.randn(16, 16, dtype=torch.float32) * 0.2
-
-    # Case 1: out is input while residual is a separate zero tensor.
-    x = torch.randn(4, 16, dtype=torch.float32)
-    residual = torch.zeros_like(x)
-    expected = _reference_ffn(x, gu, down, residual=residual)
-    x_buf = x.clone()
-    actual = ffn(x_buf, gu, down, residual=residual, out=x_buf, chunk_rows=chunk_rows)
-    assert actual is x_buf
-    torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-5)
-
-    # Case 2: out is a shifted overlapping view of input.
-    buf = torch.randn(6, 16, dtype=torch.float32)
-    expected_shifted = _reference_ffn(buf[:-1].clone(), gu, down)
-    actual_shifted = ffn(buf[:-1], gu, down, out=buf[1:], chunk_rows=chunk_rows)
-    assert actual_shifted.data_ptr() == buf[1:].data_ptr()
-    torch.testing.assert_close(actual_shifted, expected_shifted, rtol=1e-5, atol=1e-5)
-
-    # Case 3: out aliases residual_gate.
-    x3 = torch.randn(4, 16, dtype=torch.float32)
-    r3 = torch.randn(4, 16, dtype=torch.float32)
-    gate3 = torch.randn(4, 16, dtype=torch.float32)
-    expected_gate = _reference_ffn(x3, gu, down, residual=r3, residual_gate=gate3)
-    gate3_buf = gate3.clone()
-    actual_gate = ffn(
-        x3, gu, down, residual=r3, residual_gate=gate3_buf, out=gate3_buf, chunk_rows=chunk_rows
-    )
-    assert actual_gate is gate3_buf
-    torch.testing.assert_close(actual_gate, expected_gate, rtol=1e-5, atol=1e-5)
-
-
-@_gpu
-@_int8_gpu
-@pytest.mark.gpu
 @pytest.mark.parametrize("compiled", [False, True])
 def test_gpu_aliased_out_input_with_separate_residual(compiled: bool) -> None:
     torch.manual_seed(981)
-    hidden, intermediate = 256, 256
-    dtype = torch.bfloat16
-    gu = _make_weight(
-        "convrot_int8", 2 * intermediate, hidden, dtype=dtype, device="cuda", seed=982
-    )
-    down = _make_weight("convrot_int8", hidden, intermediate, dtype=dtype, device="cuda", seed=983)
-    x = torch.randn(1, 32, hidden, device="cuda", dtype=dtype) * 0.2
-    residual = torch.zeros_like(x)
-
-    chunk_rows = None if compiled else 16
+    gu, dn = _make_pair("convrot_int8", "convrot_int8", (256, 256, 256), seed=982)
+    x = torch.randn(1, 32, 256, device="cuda", dtype=_BF16) * 0.2
+    res = torch.zeros_like(x)
+    cr = None if compiled else 16
     with torch.no_grad():
-        expected = ffn(x.clone(), gu, down, residual=residual.clone(), chunk_rows=chunk_rows)
+        exp = ffn(x.clone(), gu, dn, residual=res.clone(), chunk_rows=cr)
+        xb = x.clone()
         if compiled:
             fn = torch.compile(
-                lambda inp, res: ffn(inp, gu, down, residual=res, out=inp.view_as(inp)),
+                lambda inp, r: ffn(inp, gu, dn, residual=r, out=inp.view_as(inp)),
                 fullgraph=True,
                 dynamic=True,
             )
-            x_buf = x.clone()
-            actual = fn(x_buf, residual)
+            actual = fn(xb, res)
         else:
-            x_buf = x.clone()
-            actual = ffn(x_buf, gu, down, residual=residual, out=x_buf, chunk_rows=chunk_rows)
-    assert actual.data_ptr() == x_buf.data_ptr()
-    assert expected.abs().max().item() > 0.0
-    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+            actual = ffn(xb, gu, dn, residual=res, out=xb, chunk_rows=cr)
+    assert actual.data_ptr() == xb.data_ptr()
+    assert exp.abs().max().item() > 0.0
+    torch.testing.assert_close(actual, exp, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("empty_kind", ["zero_rows", "zero_out_features"])
-def test_cpu_dense_empty_ffn_preserves_autograd(empty_kind: str) -> None:
-    rows = 0 if empty_kind == "zero_rows" else 3
-    out_features = 12 if empty_kind == "zero_rows" else 0
-    x = torch.randn(rows, 16, dtype=torch.float64, requires_grad=True)
-    gu = torch.randn(32, 16, dtype=torch.float64, requires_grad=True)
-    down = torch.randn(out_features, 16, dtype=torch.float64, requires_grad=True)
-    gu_b = torch.randn(32, dtype=torch.float64, requires_grad=True)
-    down_b = torch.randn(out_features, dtype=torch.float64, requires_grad=True)
-    res = torch.randn(rows, out_features, dtype=torch.float64, requires_grad=True)
-    gate = torch.randn(out_features, dtype=torch.float64, requires_grad=True)
-
-    out = ffn(
-        x,
-        gu,
-        down,
-        gate_up_bias=gu_b,
-        down_bias=down_b,
-        residual=res,
-        residual_gate=gate,
-    )
-    assert out.shape == (rows, out_features)
-    assert out.requires_grad
-    grads = torch.autograd.grad(out.sum(), (x, gu, down, gu_b, down_b, res, gate))
-    for tensor, grad in zip((x, gu, down, gu_b, down_b, res, gate), grads, strict=True):
-        assert grad.shape == tensor.shape
-        assert torch.all(grad == 0)
-
-
-@_gpu
-@pytest.mark.gpu
-def test_gpu_dense_chunked_residual_matches_unchunked() -> None:
-    torch.manual_seed(984)
-    x = torch.randn(4, 32, device="cuda", dtype=torch.bfloat16)
-    gu = torch.randn(64, 32, device="cuda", dtype=torch.bfloat16) * 0.1
-    down = torch.randn(16, 32, device="cuda", dtype=torch.bfloat16) * 0.1
-    res = torch.randn(4, 16, device="cuda", dtype=torch.bfloat16)
-    gate = torch.randn(16, device="cuda", dtype=torch.bfloat16)
-
-    with torch.no_grad():
-        unchunked = ffn(x, gu, down, residual=res, residual_gate=gate)
-        chunked = ffn(x, gu, down, residual=res, residual_gate=gate, chunk_rows=1)
-    torch.testing.assert_close(chunked, unchunked, rtol=1e-2, atol=1e-2)
-
-
-def test_ffn_rejects_dtensor_operands() -> None:
-    if not dist.is_available():
-        pytest.skip("requires torch.distributed")
-    created_pg = not dist.is_initialized()
-    if created_pg:
-        dist.init_process_group("fake", store=FakeStore(), rank=0, world_size=1)
-    try:
-        mesh = DeviceMesh("cpu", [0])
-        dx = DTensor.from_local(torch.randn(2, 16), mesh, [Replicate()], run_check=False)
-        gu = torch.randn(32, 16)
-        down = torch.randn(16, 16)
-        with pytest.raises(TypeError, match="plain local tensors"):
-            ffn(dx, gu, down)
-    finally:
-        if created_pg and dist.is_initialized():
-            dist.destroy_process_group()
-
-
-@pytest.mark.parametrize(
-    "activation",
-    [Activation.swiglu(), Activation.gelu_tanh(), Activation.relu2()],
-)
-def test_ffn_prepared_input_dense_cpu_matches_direct(activation: Activation) -> None:
-    torch.manual_seed(985)
-    in_features, inter_features, out_features = 64, 64, 64
-    gu_out = inter_features * (2 if activation.is_gated else 1)
-    gu = _make_weight("dense", gu_out, in_features, dtype=torch.bfloat16, device="cpu", seed=1)
-    down = _make_weight(
-        "dense", out_features, inter_features, dtype=torch.bfloat16, device="cpu", seed=2
-    )
-    x = torch.randn(3, 2, in_features, dtype=torch.bfloat16) * 0.25
-    res = torch.randn(3, 2, out_features, dtype=torch.bfloat16) * 0.25
-    prep = prepare_input(x, gu)
-
-    expected = ffn(x, gu, down, activation=activation)
-    actual = ffn(prep, gu, down, activation=activation)
-    assert torch.equal(actual, expected)
-
-    expected_res = ffn(
-        x,
-        gu,
-        down,
-        activation=activation,
-        residual=res,
-        chunk_rows=2,
-    )
-    actual_res = ffn(
-        prep,
-        gu,
-        down,
-        activation=activation,
-        residual=res,
-        chunk_rows=2,
-    )
-    assert torch.equal(actual_res, expected_res)
-
-
-@_gpu
-@_int8_gpu
 @_trellis_w8a8
-@pytest.mark.gpu
 @pytest.mark.parametrize(
-    ("gu_kind", "down_kind", "activation"),
+    ("gu_kind", "dn_kind", "act"),
     [
-        ("convrot_int8", "convrot_int8", Activation.swiglu()),
+        ("convrot_int8", "convrot_int8", _SWIGLU),
         ("convrot_int8", "convrot_int8", Activation.relu2()),
-        ("convrot_trellis", "convrot_trellis", Activation.swiglu()),
+        ("convrot_trellis", "convrot_trellis", _SWIGLU),
         ("convrot_trellis", "convrot_trellis", Activation.gelu_tanh()),
         ("convrot_trellis_var", "convrot_int8", Activation.relu2()),
     ],
 )
 def test_ffn_prepared_input_quantized_gpu_matches_direct(
-    gu_kind: str,
-    down_kind: str,
-    activation: Activation,
+    gu_kind: str, dn_kind: str, act: Activation
 ) -> None:
     torch.manual_seed(985)
-    device = torch.device("cuda")
-    in_features, inter_features, out_features = 64, 64, 64
-    gu_out = inter_features * (2 if activation.is_gated else 1)
-    gu = _make_weight(gu_kind, gu_out, in_features, dtype=torch.bfloat16, device=device, seed=1)
-    down = _make_weight(
-        down_kind, out_features, inter_features, dtype=torch.bfloat16, device=device, seed=2
+    gu, dn = _make_pair(gu_kind, dn_kind, (64, 64, 64), act=act, seed=1)
+    x, res = (
+        torch.randn(3, 2, 64, device="cuda", dtype=_BF16) * 0.25,
+        torch.randn(3, 2, 64, device="cuda", dtype=_BF16) * 0.25,
     )
-    x = torch.randn(3, 2, in_features, device=device, dtype=torch.bfloat16) * 0.25
-    res = torch.randn(3, 2, out_features, device=device, dtype=torch.bfloat16) * 0.25
     with torch.no_grad():
         prep = prepare_input(x, gu)
-        expected = ffn(x, gu, down, activation=activation)
-        actual = ffn(prep, gu, down, activation=activation)
-        assert torch.equal(actual, expected)
-
-        expected_res = ffn(
-            x,
-            gu,
-            down,
-            activation=activation,
-            residual=res,
-            chunk_rows=2,
+        assert torch.equal(ffn(prep, gu, dn, activation=act), ffn(x, gu, dn, activation=act))
+        assert torch.equal(
+            ffn(prep, gu, dn, activation=act, residual=res, chunk_rows=2),
+            ffn(x, gu, dn, activation=act, residual=res, chunk_rows=2),
         )
-        actual_res = ffn(
-            prep,
-            gu,
-            down,
-            activation=activation,
-            residual=res,
-            chunk_rows=2,
-        )
-        assert torch.equal(actual_res, expected_res)
-
-
-def test_ffn_prepared_input_dense_autograd_aliasing_meta_and_validation() -> None:
-    torch.manual_seed(986)
-    in_features, inter_features, out_features = 64, 64, 64
-    gu = torch.randn(2 * inter_features, in_features, dtype=torch.float64, requires_grad=True)
-    down = torch.randn(out_features, inter_features, dtype=torch.float64, requires_grad=True)
-    x = torch.randn(5, in_features, dtype=torch.float64, requires_grad=True)
-    prep = prepare_input(x, gu)
-
-    out_direct = ffn(x, gu, down, chunk_rows=2)
-    out_prep = ffn(prep, gu, down, chunk_rows=2)
-    torch.testing.assert_close(out_prep, out_direct)
-    grads_direct = torch.autograd.grad(out_direct.sum(), (x, gu, down), retain_graph=True)
-    grads_prep = torch.autograd.grad(out_prep.sum(), (x, gu, down))
-    for g_a, g_b in zip(grads_prep, grads_direct, strict=True):
-        torch.testing.assert_close(g_a, g_b)
-
-    # Aliasing protection when out overlaps PreparedActivation storage.
-    buf = torch.randn(5, in_features, dtype=torch.bfloat16)
-    gu_bf = gu.detach().to(torch.bfloat16)
-    down_bf = down.detach().to(torch.bfloat16)
-    x_shift = buf[:-1]
-    out_shift = buf[1:]
-    prep_shift = prepare_input(x_shift, gu_bf)
-    expected_shift = ffn(x_shift.clone(), gu_bf, down_bf, chunk_rows=2)
-    actual_shift = ffn(prep_shift, gu_bf, down_bf, out=out_shift, chunk_rows=2)
-    assert actual_shift is out_shift
-    assert torch.equal(actual_shift, expected_shift)
-
-    # Validation errors.
-    w_i8 = _make_weight(
-        "convrot_int8", 2 * inter_features, in_features, dtype=torch.bfloat16, device="cpu", seed=3
-    )
-    w_i8_down = _make_weight(
-        "convrot_int8", out_features, inter_features, dtype=torch.bfloat16, device="cpu", seed=4
-    )
-    w_i8_16 = _make_weight(
-        "convrot_int8",
-        2 * inter_features,
-        in_features,
-        dtype=torch.bfloat16,
-        device="cpu",
-        seed=5,
-        group_size=16,
-    )
-    x_bf = torch.randn(3, in_features, dtype=torch.bfloat16)
-    prep_i8 = PreparedActivation(
-        format="convrot_int8",
-        data=torch.zeros(3, in_features, dtype=torch.int8),
-        logical_dtype=torch.bfloat16,
-        leading_shape=(3,),
-        in_features=in_features,
-        scale=torch.ones(3, dtype=torch.float32),
-        group_size=64,
-    )
-    with pytest.raises(TypeError):
-        ffn(x_bf, w_i8, w_i8_down, prepared_input=prep_i8)  # type: ignore[call-arg]
-    bad_width = PreparedActivation(
-        format="convrot_int8",
-        data=torch.zeros(3, in_features + 16, dtype=torch.int8),
-        logical_dtype=torch.bfloat16,
-        leading_shape=(3,),
-        in_features=in_features + 16,
-        scale=torch.ones(3, dtype=torch.float32),
-        group_size=64,
-    )
-    with pytest.raises(ValueError, match="features"):
-        ffn(bad_width, w_i8, w_i8_down)
-    with pytest.raises(ValueError, match="logical dtype"):
-        ffn(
-            prepare_input(x_bf, gu_bf),
-            gu.detach().float(),
-            down.detach().float(),
-        )
-    with pytest.raises(ValueError, match="incompatible"):
-        ffn(prep_i8, w_i8_16, w_i8_down)
-
-    # Meta and FakeTensorMode accept valid PreparedActivation directly.
-    x_meta = torch.empty((2, in_features), device="meta", dtype=torch.bfloat16)
-    gu_meta = torch.empty((2 * inter_features, in_features), device="meta", dtype=torch.bfloat16)
-    down_meta = torch.empty((out_features, inter_features), device="meta", dtype=torch.bfloat16)
-    prep_meta = prepare_input(x_meta, gu_meta)
-    assert ffn(prep_meta, gu_meta, down_meta).shape == (2, out_features)
-    with FakeTensorMode():
-        fx = torch.empty((2, in_features), dtype=torch.bfloat16)
-        fgu = torch.empty((2 * inter_features, in_features), dtype=torch.bfloat16)
-        fdown = torch.empty((out_features, inter_features), dtype=torch.bfloat16)
-        fprep = prepare_input(fx, fgu)
-        assert ffn(fprep, fgu, fdown).shape == (2, out_features)
 
 
 @_int8_gpu
-@pytest.mark.gpu
-@pytest.mark.parametrize(
-    "activation",
-    [Activation.swiglu(), Activation.gelu_tanh(), Activation.relu2()],
-)
+@pytest.mark.parametrize("act", [_SWIGLU, Activation.gelu_tanh(), Activation.relu2()])
 def test_gpu_convrot_int8_ffn_prepared_input_eager_compiled_and_launch_count(
-    activation: Activation,
+    act: Activation,
 ) -> None:
     torch.manual_seed(987)
-    device = torch.device("cuda")
-    in_features, inter_features, out_features = 256, 256, 256
-    gu_out = inter_features * (2 if activation.is_gated else 1)
-    gu = _make_weight(
-        "convrot_int8",
-        gu_out,
-        in_features,
-        dtype=torch.bfloat16,
-        device=device,
-        seed=11,
-        group_size=256,
+    gu, dn = _make_pair("convrot_int8", "convrot_int8", (256, 256, 256), act=act, seed=11, gs=256)
+    x, res = (
+        torch.randn(6, 256, device="cuda", dtype=_BF16) * 0.25,
+        torch.randn(6, 256, device="cuda", dtype=_BF16) * 0.25,
     )
-    down = _make_weight(
-        "convrot_int8",
-        out_features,
-        inter_features,
-        dtype=torch.bfloat16,
-        device=device,
-        seed=12,
-        group_size=256,
-    )
-    x = torch.randn(6, in_features, device=device, dtype=torch.bfloat16) * 0.25
-    res = torch.randn(6, out_features, device=device, dtype=torch.bfloat16) * 0.25
     prep = prepare_input(x, gu)
-
-    # Eager (chunked + unchunked + residual in-place) matches direct execution bit-for-bit.
-    expected = ffn(x, gu, down, activation=activation, chunk_rows=4)
-    actual = ffn(
-        prep,
-        gu,
-        down,
-        activation=activation,
-        chunk_rows=4,
+    assert torch.equal(
+        ffn(prep, gu, dn, activation=act, chunk_rows=4),
+        ffn(x, gu, dn, activation=act, chunk_rows=4),
     )
-    assert torch.equal(actual, expected)
 
-    res_direct = res.clone()
-    res_prep = res.clone()
-    ffn(
-        x,
-        gu,
-        down,
-        activation=activation,
-        residual=res_direct,
-        out=res_direct,
+    rd, rp = res.clone(), res.clone()
+    ffn(x, gu, dn, activation=act, residual=rd, out=rd)
+    ffn(prep, gu, dn, activation=act, residual=rp, out=rp)
+    assert torch.equal(rp, rd)
+
+    with capture_triton_launches() as dl:
+        ffn(x, gu, dn, activation=act)
+    with capture_triton_launches() as rl:
+        ffn(prep, gu, dn, activation=act)
+    assert len(_prep_launches(rl)) == len(_prep_launches(dl)) - 1
+
+    be = "inductor" if act.name == "swiglu" else "aot_eager"
+    c_plain = torch.compile(
+        lambda inp: ffn(prepare_input(inp, gu), gu, dn, activation=act),
+        backend=be,
+        fullgraph=True,
+        dynamic=True,
     )
-    ffn(
-        prep,
-        gu,
-        down,
-        activation=activation,
-        residual=res_prep,
-        out=res_prep,
+    c_res = torch.compile(
+        lambda inp, b: ffn(prepare_input(inp, gu), gu, dn, activation=act, residual=b),
+        backend=be,
+        fullgraph=True,
+        dynamic=True,
     )
-    assert torch.equal(res_prep, res_direct)
-
-    # Confirm PreparedActivation eliminates the gate_up input preparation launch on GPU.
-    def _count_prep_launches(fn: Callable[[], torch.Tensor]) -> int:
-        with capture_triton_launches() as launched:
-            fn()
-        return len([n for n in launched if any(tok in n.lower() for tok in ("rotate", "quantize"))])
-
-    direct_preps = _count_prep_launches(lambda: ffn(x, gu, down, activation=activation))
-    reused_preps = _count_prep_launches(lambda: ffn(prep, gu, down, activation=activation))
-    assert reused_preps == direct_preps - 1
-
-    # Fullgraph dynamic torch.compile with PreparedActivation for plain and residual update ops.
-    compile_backend = "inductor" if activation.name == "swiglu" else "aot_eager"
-
-    @torch.compile(backend=compile_backend, fullgraph=True, dynamic=True)
-    def compiled_plain(inp: torch.Tensor) -> torch.Tensor:
-        p = prepare_input(inp, gu)
-        return ffn(p, gu, down, activation=activation)
-
-    @torch.compile(backend=compile_backend, fullgraph=True, dynamic=True)
-    def compiled_res(inp: torch.Tensor, base: torch.Tensor) -> torch.Tensor:
-        p = prepare_input(inp, gu)
-        return ffn(p, gu, down, activation=activation, residual=base)
-
     for rows in (3, 9):
-        xi = torch.randn(rows, in_features, device=device, dtype=torch.bfloat16) * 0.25
-        bi = torch.randn(rows, out_features, device=device, dtype=torch.bfloat16) * 0.25
-        assert torch.equal(compiled_plain(xi), ffn(xi, gu, down, activation=activation))
-        assert torch.equal(
-            compiled_res(xi, bi),
-            ffn(xi, gu, down, activation=activation, residual=bi),
+        xi, bi = (
+            torch.randn(rows, 256, device="cuda", dtype=_BF16) * 0.25,
+            torch.randn(rows, 256, device="cuda", dtype=_BF16) * 0.25,
         )
+        assert torch.equal(c_plain(xi), ffn(xi, gu, dn, activation=act))
+        assert torch.equal(c_res(xi, bi), ffn(xi, gu, dn, activation=act, residual=bi))
 
 
-@pytest.mark.parametrize("up_first", [False, True])
-@pytest.mark.parametrize(
-    ("gate_bound", "up_bound", "gate_alpha", "up_bias"),
-    [
-        (7.0, 7.0, 1.702, 1.0),
-        (8.0, 5.0, 1.5, 0.5),
-        (7.0, None, None, None),
-        (None, None, 1.702, 1.0),
-    ],
-)
-def test_cpu_dense_ffn_parameterized_swiglu_parity_and_autograd(
-    up_first: bool,
-    gate_bound: float | None,
-    up_bound: float | None,
-    gate_alpha: float | None,
-    up_bias: float | None,
-) -> None:
-    torch.manual_seed(1702 + int(up_first))
-    hidden, intermediate, out_features = 24, 32, 20
-    # Large scale saturates clamped bounds and amplifies slope/bias differences.
-    x = (torch.randn(2, 5, hidden, dtype=torch.float32) * 3.0).requires_grad_(True)
-    gu = (torch.randn(2 * intermediate, hidden, dtype=torch.float32) * 0.8).requires_grad_(True)
-    down = (torch.randn(out_features, intermediate, dtype=torch.float32) * 0.5).requires_grad_(True)
-    gu_bias = (torch.randn(2 * intermediate, dtype=torch.float32) * 0.25).requires_grad_(True)
-    down_bias = (torch.randn(out_features, dtype=torch.float32) * 0.25).requires_grad_(True)
-    act = Activation.swiglu(
-        up_first=up_first,
-        gate_bound=gate_bound,
-        up_bound=up_bound,
-        gate_alpha=gate_alpha,
-        up_bias=up_bias,
-    )
-
-    actual = ffn(x, gu, down, gate_up_bias=gu_bias, down_bias=down_bias, activation=act)
-    refs = [t.detach().clone().requires_grad_(True) for t in (x, gu, down, gu_bias, down_bias)]
-    expected = _reference_ffn(
-        refs[0], refs[1], refs[2], gate_up_bias=refs[3], down_bias=refs[4], activation=act
-    )
-    torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-5)
-
-    plain = _reference_ffn(
-        x.detach(),
-        gu.detach(),
-        down.detach(),
-        gate_up_bias=gu_bias.detach(),
-        down_bias=down_bias.detach(),
-        activation=Activation.swiglu(up_first=up_first),
-    )
-    assert float((actual.detach() - plain).abs().max().item()) > 1.0
-
-    grad_out = torch.randn_like(actual)
-    actual.backward(grad_out)
-    expected.backward(grad_out)
-    for actual_t, ref_t in zip((x, gu, down, gu_bias, down_bias), refs, strict=True):
-        assert actual_t.grad is not None
-        assert ref_t.grad is not None
-        torch.testing.assert_close(actual_t.grad, ref_t.grad, rtol=1e-5, atol=1e-5)
+# ---------------------------------------------------------------------------
+# GPU Parameterized SwiGLU & ReLU2 / input_softcap contracts
+# ---------------------------------------------------------------------------
 
 
-@_gpu
 @_int8_gpu
-@pytest.mark.gpu
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("dtype", [_BF16, torch.float16])
 @pytest.mark.parametrize("up_first", [False, True])
 def test_gpu_convrot_int8_ffn_parameterized_swiglu_unfused_and_linear_projections(
-    dtype: torch.dtype,
-    up_first: bool,
+    dtype: torch.dtype, up_first: bool
 ) -> None:
-    from piper_kernels.ops import linear_projections  # noqa: PLC0415
-
-    torch.manual_seed(1710 + int(up_first) + (0 if dtype is torch.bfloat16 else 100))
-    device = torch.device("cuda")
-    tol = (2e-2, 2e-2) if dtype is torch.bfloat16 else (1e-2, 1e-2)
-
-    gu_small = _make_weight("convrot_int8", 384, 128, dtype=dtype, device="cuda", seed=1711)
-    down_small = _make_weight("convrot_int8", 128, 192, dtype=dtype, device="cuda", seed=1712)
-    gu_bias_s = torch.randn(384, device=device, dtype=dtype) * 0.2
-    down_bias_s = torch.randn(128, device=device, dtype=dtype) * 0.2
-    x_small = torch.randn(17, 128, device=device, dtype=dtype) * 3.0
-    res_small = torch.randn(17, 128, device=device, dtype=dtype) * 0.25
+    torch.manual_seed(1710 + int(up_first) + (0 if dtype is _BF16 else 100))
+    tol = 2e-2 if dtype is _BF16 else 1e-2
+    gu, dn = _make_pair("convrot_int8", "convrot_int8", (128, 192, 128), dtype=dtype, seed=1711)
+    assert isinstance(dn, ConvRotInt8Tensor)
+    gu_b, dn_b = (
+        torch.randn(384, device="cuda", dtype=dtype) * 0.2,
+        torch.randn(128, device="cuda", dtype=dtype) * 0.2,
+    )
+    x, res = (
+        torch.randn(17, 128, device="cuda", dtype=dtype) * 3.0,
+        torch.randn(17, 128, device="cuda", dtype=dtype) * 0.25,
+    )
 
     with torch.inference_mode():
-        proj_s = F.linear(x_small, gu_small, gu_bias_s)
-        for g_b, u_b, alpha, bias in (
+        proj = F.linear(x, gu, gu_b)
+        for gb, ub, al, b in (
             (7.0, 7.0, 1.702, 1.0),
             (7.0, None, None, None),
             (None, None, 1.5, 0.5),
         ):
             act = Activation.swiglu(
-                up_first=up_first,
-                gate_bound=g_b,
-                up_bound=u_b,
-                gate_alpha=alpha,
-                up_bias=bias,
+                up_first=up_first, gate_bound=gb, up_bound=ub, gate_alpha=al, up_bias=b
             )
-            out_s = ffn(
-                x_small,
-                gu_small,
-                down_small,
-                gate_up_bias=gu_bias_s,
-                down_bias=down_bias_s,
-                residual=res_small,
-                activation=act,
+            out = ffn(x, gu, dn, gate_up_bias=gu_b, down_bias=dn_b, residual=res, activation=act)
+            dref = _ref_int8_down(proj, dn, dn_b, act)
+            torch.testing.assert_close(
+                out, (res.float() + dref.float()).to(dtype), rtol=tol, atol=tol
             )
-            down_ref_s = int8_reference.linear(
-                proj_s,
-                down_small.qdata,
-                down_small.scale,
-                down_small.group_size,
-                down_bias_s,
-                activation_fn="swiglu",
-                up_first=up_first,
-                gate_bound=g_b,
-                up_bound=u_b,
-                gate_alpha=alpha,
-                up_bias=bias,
-            )
-            ref_s = (res_small.float() + down_ref_s.float()).to(dtype)
-            torch.testing.assert_close(out_s, ref_s, rtol=tol[0], atol=tol[1])
-
-            (lp_out,) = linear_projections(
-                proj_s,
-                [(down_small, down_bias_s)],
-                activation=act,
-            )
-            torch.testing.assert_close(lp_out, down_ref_s, rtol=tol[0], atol=tol[1])
+            lp = linear_projections(proj, [(dn, dn_b)], activation=act)[0]
+            torch.testing.assert_close(lp, dref, rtol=tol, atol=tol)
 
 
-@_gpu
 @_int8_gpu
-@pytest.mark.gpu
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("dtype", [_BF16, torch.float16])
 @pytest.mark.parametrize("up_first", [False, True])
 def test_gpu_convrot_int8_ffn_parameterized_swiglu_fused_epilogue(
-    dtype: torch.dtype,
-    up_first: bool,
+    dtype: torch.dtype, up_first: bool
 ) -> None:
-    torch.manual_seed(1715 + int(up_first) + (0 if dtype is torch.bfloat16 else 100))
-    device = torch.device("cuda")
-    # Shape crosses fused-SwiGLU dispatch thresholds on gfx1201 (rows > 64, I % 128 == 0),
-    # SM12x TMA (rows * ceil(I / 256) >= 128 * 72), and SM8x async-copy
-    # (rows >= 256, rows * ceil(I / 128) >= 256 * 48), with non-tile-multiple tail rows.
-    rows, in_features, inter_features, out_features = 1029, 256, 2560, 256
-    gu_big = _make_weight(
-        "convrot_int8", 2 * inter_features, in_features, dtype=dtype, device="cuda", seed=1713
+    torch.manual_seed(1715 + int(up_first) + (0 if dtype is _BF16 else 100))
+    # Crosses fused-SwiGLU dispatch thresholds on gfx1201, SM12x TMA, and SM8x async-copy.
+    gu, dn = _make_pair("convrot_int8", "convrot_int8", (256, 2560, 256), dtype=dtype, seed=1713)
+    gu_b = torch.randn(5120, device="cuda", dtype=dtype) * 0.2
+    dn_b = torch.randn(256, device="cuda", dtype=dtype) * 0.2
+    x = torch.randn(1029, 256, device="cuda", dtype=dtype) * 3.0
+    exp_k = _fused_swiglu_kernel()
+    cfgs = (
+        (7.0, 7.0, 1.702, 1.0),
+        (8.0, 5.0, 1.5, 0.5),
+        (7.0, None, None, None),
+        (None, None, 1.702, 1.0),
     )
-    down_big = _make_weight(
-        "convrot_int8", out_features, inter_features, dtype=dtype, device="cuda", seed=1714
-    )
-    gu_bias_b = torch.randn(2 * inter_features, device=device, dtype=dtype) * 0.2
-    down_bias_b = torch.randn(out_features, device=device, dtype=dtype) * 0.2
-    x_big = torch.randn(rows, in_features, device=device, dtype=dtype) * 3.0
-
-    expected_fused_kernel: str | None = None
-    if exact_gfx1201_available():
-        expected_fused_kernel = "int8_paired_gemm_amd_kernel"
-    elif sm12x_available():
-        expected_fused_kernel = "int8_tma_swiglu_gemm_nvidia_kernel"
-    elif sm8x_available():
-        expected_fused_kernel = "int8_async_copy_swiglu_gemm_nvidia_kernel"
 
     with torch.inference_mode():
         first_out: torch.Tensor | None = None
-        for idx, (g_b, u_b, alpha, bias) in enumerate(
-            (
-                (7.0, 7.0, 1.702, 1.0),
-                (8.0, 5.0, 1.5, 0.5),
-                (7.0, None, None, None),
-                (None, None, 1.702, 1.0),
-            )
-        ):
+        for idx, (gb, ub, al, b) in enumerate(cfgs):
             act = Activation.swiglu(
-                up_first=up_first,
-                gate_bound=g_b,
-                up_bound=u_b,
-                gate_alpha=alpha,
-                up_bias=bias,
+                up_first=up_first, gate_bound=gb, up_bound=ub, gate_alpha=al, up_bias=b
             )
             with capture_triton_launches() as launched:
-                out = ffn(
-                    x_big,
-                    gu_big,
-                    down_big,
-                    gate_up_bias=gu_bias_b,
-                    down_bias=down_bias_b,
-                    activation=act,
-                )
+                out = ffn(x, gu, dn, gate_up_bias=gu_b, down_bias=dn_b, activation=act)
             if idx == 0:
                 first_out = out
-            if expected_fused_kernel is not None:
-                assert any(expected_fused_kernel in name for name in launched), (
-                    f"expected fused parameterized SwiGLU GEMM epilogue "
-                    f"({expected_fused_kernel}), saw: {launched}"
-                )
-            ref = _reference_ffn(
-                x_big,
-                gu_big,
-                down_big,
-                gate_up_bias=gu_bias_b,
-                down_bias=down_bias_b,
-                activation=act,
-            )
-            rel_l2 = ((out.float() - ref.float()).norm() / ref.float().norm()).item()
-            assert rel_l2 < 1e-2
+            if exp_k is not None:
+                assert any(exp_k in name for name in launched), launched
+            ref = _reference_ffn(x, gu, dn, gate_up_bias=gu_b, down_bias=dn_b, activation=act)
+            assert _rel_l2(out, ref) < 1e-2
 
-        out_plain = ffn(
-            x_big,
-            gu_big,
-            down_big,
-            gate_up_bias=gu_bias_b,
-            down_bias=down_bias_b,
-            activation=Activation.swiglu(up_first=up_first),
-        )
+        plain_act = Activation.swiglu(up_first=up_first)
+        out_plain = ffn(x, gu, dn, gate_up_bias=gu_b, down_bias=dn_b, activation=plain_act)
         assert first_out is not None
         assert float((first_out.float() - out_plain.float()).abs().max().item()) > 0.5
 
 
-@_gpu
-@_int8_gpu
 @_trellis_w8a8
-@pytest.mark.gpu
 def test_gpu_parameterized_swiglu_ffn_trellis_compile_opcheck_and_graph() -> None:
     torch.manual_seed(1720)
-    device = torch.device("cuda")
-    dtype = torch.bfloat16
-    gu_i8 = _make_weight("convrot_int8", 512, 256, dtype=dtype, device="cuda", seed=1721)
-    down_i8 = _make_weight("convrot_int8", 256, 256, dtype=dtype, device="cuda", seed=1722)
-    gu_tr = _make_weight("convrot_trellis", 512, 256, dtype=dtype, device="cuda", seed=1723)
-    down_tr = _make_weight("convrot_trellis", 256, 256, dtype=dtype, device="cuda", seed=1724)
+    gu_i, dn_i = _make_pair("convrot_int8", "convrot_int8", (256, 256, 256), seed=1721)
+    gu_t, dn_t = _make_pair("convrot_trellis", "convrot_trellis", (256, 256, 256), seed=1723)
+    assert isinstance(gu_i, ConvRotInt8Tensor)
+    assert isinstance(dn_i, ConvRotInt8Tensor)
     gpt_oss = Activation.swiglu(gate_bound=7.0, up_bound=7.0, gate_alpha=1.702, up_bias=1.0)
 
     with torch.inference_mode():
-        # ConvRot Trellis + mixed INT8/Trellis parity with parameterized SwiGLU.
-        x_tr = torch.randn(32, 256, device=device, dtype=dtype) * 2.5
-        for gu_w, down_w in ((gu_tr, down_tr), (gu_i8, down_tr), (gu_tr, down_i8)):
-            actual = ffn(x_tr, gu_w, down_w, activation=gpt_oss)
-            expected = _reference_ffn(x_tr, gu_w, down_w, activation=gpt_oss)
-            torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
-
-        # Fullgraph dynamic compile stays at 1 frame for both plain & parameterized SwiGLU.
-        for use_params in (False, True):
-            counter = CompileCounterWithBackend("inductor" if use_params else "aot_eager")
-
-            if use_params:
-
-                @torch.compile(backend=counter, fullgraph=True, dynamic=True)
-                def compiled_fn(inp: torch.Tensor) -> torch.Tensor:
-                    return ffn(
-                        inp,
-                        gu_i8,
-                        down_i8,
-                        activation=gpt_oss,
-                    )
-
-                ref_act = gpt_oss
-            else:
-
-                @torch.compile(backend=counter, fullgraph=True, dynamic=True)
-                def compiled_fn(inp: torch.Tensor) -> torch.Tensor:
-                    return ffn(inp, gu_i8, down_i8, activation=Activation.swiglu())
-
-                ref_act = Activation.swiglu()
-
-            for rows in (5, 19, 144):
-                xi = torch.randn(rows, 256, device=device, dtype=dtype) * 2.5
-                torch.testing.assert_close(
-                    compiled_fn(xi),
-                    ffn(xi, gu_i8, down_i8, activation=ref_act),
-                    rtol=0,
-                    atol=0,
-                )
-            assert counter.frame_count == 1
-
-        @torch.compile(backend="eager", fullgraph=True, dynamic=True)
-        def compiled_ffn_params(
-            inp: torch.Tensor, g_b: float, u_b: float, alpha: float, bias: float
-        ) -> torch.Tensor:
-            return ffn(
-                inp,
-                gu_i8,
-                down_i8,
-                activation=Activation.swiglu(
-                    gate_bound=g_b,
-                    up_bound=u_b,
-                    gate_alpha=alpha,
-                    up_bias=bias,
-                ),
+        xt = torch.randn(32, 256, device="cuda", dtype=_BF16) * 2.5
+        for gw, dw in ((gu_t, dn_t), (gu_i, dn_t), (gu_t, dn_i)):
+            exp = _reference_ffn(xt, gw, dw, activation=gpt_oss)
+            torch.testing.assert_close(
+                ffn(xt, gw, dw, activation=gpt_oss), exp, rtol=2e-2, atol=2e-2
             )
 
-        for rows, g_b, u_b, alpha, bias in (
+        _assert_compile_1frame_ffn(gu_i, dn_i, _SWIGLU, (5, 19, 144), backend="aot_eager")
+        _assert_compile_1frame_ffn(gu_i, dn_i, gpt_oss, (5, 19, 144), backend="inductor")
+
+        def _dyn(inp: torch.Tensor, gb: float, ub: float, al: float, b: float) -> torch.Tensor:
+            a = Activation.swiglu(gate_bound=gb, up_bound=ub, gate_alpha=al, up_bias=b)
+            return ffn(inp, gu_i, dn_i, activation=a)
+
+        c_dyn = torch.compile(_dyn, backend="eager", fullgraph=True, dynamic=True)
+        for rows, gb, ub, al, b in (
             (5, 7.0, 7.0, 1.702, 1.0),
             (19, 8.0, 6.0, 1.5, 0.5),
             (144, 5.5, 9.0, 2.0, -0.25),
         ):
-            xi = torch.randn(rows, 256, device=device, dtype=dtype) * 2.5
+            xi = torch.randn(rows, 256, device="cuda", dtype=_BF16) * 2.5
             torch.testing.assert_close(
-                compiled_ffn_params(xi, g_b, u_b, alpha, bias),
-                ffn(
-                    xi,
-                    gu_i8,
-                    down_i8,
-                    activation=Activation.swiglu(
-                        gate_bound=g_b,
-                        up_bound=u_b,
-                        gate_alpha=alpha,
-                        up_bias=bias,
-                    ),
-                ),
-                rtol=0,
-                atol=0,
+                c_dyn(xi, gb, ub, al, b), _dyn(xi, gb, ub, al, b), rtol=0, atol=0
             )
 
-        # opcheck on convrot_int8_ffn (raw & prepared) and convrot_int8_prepare_input.
-        x_op = torch.randn(8, 256, device=device, dtype=dtype) * 2.0
-        prep_op = prepare_input(x_op, gu_i8)
-        assert prep_op.scale is not None
-        for op_inp, op_scale, op_dt in (
-            (x_op, None, None),
-            (prep_op.data, prep_op.scale, dtype),
-        ):
-            torch.library.opcheck(
-                torch.ops.piper_kernels.convrot_int8_ffn,
-                (
-                    op_inp,
-                    gu_i8.qdata,
-                    gu_i8.scale,
-                    None,
-                    gu_i8.group_size,
-                    down_i8.qdata,
-                    down_i8.scale,
-                    None,
-                    down_i8.group_size,
-                    "swiglu",
-                    64,
-                    None,
-                    None,
-                    False,
-                    op_scale,
-                    [7.0, 7.0, 1.702, 1.0],
-                    op_dt,
-                ),
-            )
+        x_op = torch.randn(8, 256, device="cuda", dtype=_BF16) * 2.0
+        p_op = prepare_input(x_op, gu_i)
+        assert p_op.scale is not None
+        params = [7.0, 7.0, 1.702, 1.0]
+        _opcheck_int8_ffn(x_op, gu_i, dn_i, params=params)
+        _opcheck_int8_ffn(p_op.data, gu_i, dn_i, prep_scale=p_op.scale, params=params, dtype=_BF16)
+        x_p = torch.randn(8, 512, device="cuda", dtype=_BF16) * 2.0
         torch.library.opcheck(
             torch.ops.piper_kernels.convrot_int8_prepare_input,
-            (
-                torch.randn(8, 512, device=device, dtype=dtype) * 2.0,
-                64,
-                "swiglu",
-                None,
-                False,
-                [7.0, 7.0, 1.702, 1.0],
-            ),
+            (x_p, 64, "swiglu", None, False, params),
         )
-
-        # CUDA / HIP graph capture and replay.
-        static_in = torch.randn(128, 256, device=device, dtype=dtype) * 2.5
-        static_res = torch.randn(128, 256, device=device, dtype=dtype) * 0.25
-        ffn(
-            static_in,
-            gu_i8,
-            down_i8,
-            residual=static_res.clone(),
-            out=static_res.clone(),
-            activation=gpt_oss,
-        )
-        torch.cuda.synchronize()
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            static_out = ffn(
-                static_in,
-                gu_i8,
-                down_i8,
-                residual=static_res,
-                out=static_res,
-                activation=gpt_oss,
-            )
-        fresh_in = torch.randn_like(static_in) * 2.5
-        fresh_res = torch.randn_like(static_res) * 0.25
-        expected_g = ffn(
-            fresh_in,
-            gu_i8,
-            down_i8,
-            residual=fresh_res.clone(),
-            activation=gpt_oss,
-        )
-        static_in.copy_(fresh_in)
-        static_res.copy_(fresh_res)
-        graph.replay()
-        torch.cuda.synchronize()
-        assert static_out.data_ptr() == static_res.data_ptr()
-        torch.testing.assert_close(static_out, expected_g, rtol=0, atol=0)
+        s_in = torch.randn(128, 256, device="cuda", dtype=_BF16) * 2.5
+        s_res = torch.randn(128, 256, device="cuda", dtype=_BF16) * 0.25
+        _assert_ffn_cudagraph(s_in, s_res, gu_i, dn_i, act=gpt_oss, fresh_scale=2.5)
 
 
-@pytest.mark.parametrize(
-    "activation",
-    [
-        Activation.relu2(),
-        Activation.relu2(input_softcap=16.0),
-        Activation.gelu_tanh(input_softcap=16.0),
-    ],
-)
-def test_cpu_dense_ffn_relu2_and_input_softcap_autograd(activation: Activation) -> None:
-    torch.manual_seed(1730)
-    hidden, intermediate, out_features = 24, 32, 20
-    # Large input scale ensures softcap saturation is strongly exercised.
-    x = (torch.randn(2, 5, hidden, dtype=torch.float32) * 8.0).requires_grad_(True)
-    gu = (torch.randn(intermediate, hidden, dtype=torch.float32) * 0.8).requires_grad_(True)
-    down = (torch.randn(out_features, intermediate, dtype=torch.float32) * 0.5).requires_grad_(True)
-    gu_bias = (torch.randn(intermediate, dtype=torch.float32) * 0.25).requires_grad_(True)
-    down_bias = (torch.randn(out_features, dtype=torch.float32) * 0.25).requires_grad_(True)
-
-    actual = ffn(x, gu, down, gate_up_bias=gu_bias, down_bias=down_bias, activation=activation)
-    refs = [t.detach().clone().requires_grad_(True) for t in (x, gu, down, gu_bias, down_bias)]
-    expected = _reference_ffn(
-        refs[0], refs[1], refs[2], gate_up_bias=refs[3], down_bias=refs[4], activation=activation
-    )
-    torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-5)
-
-    if activation._input_softcap is not None:
-        uncapped = _reference_ffn(
-            x.detach(),
-            gu.detach(),
-            down.detach(),
-            gate_up_bias=gu_bias.detach(),
-            down_bias=down_bias.detach(),
-            activation=getattr(Activation, activation.name)(),
-        )
-        assert float((actual.detach() - uncapped).abs().max().item()) > 10.0
-
-    grad_out = torch.randn_like(actual)
-    actual.backward(grad_out)
-    expected.backward(grad_out)
-    for actual_t, ref_t in zip((x, gu, down, gu_bias, down_bias), refs, strict=True):
-        assert actual_t.grad is not None
-        assert ref_t.grad is not None
-        torch.testing.assert_close(actual_t.grad, ref_t.grad, rtol=1e-5, atol=1e-5)
-
-
-@_gpu
-@_int8_gpu
 @_trellis_w8a8
-@pytest.mark.gpu
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-def test_gpu_relu2_and_input_softcap_ffn_linear_compile_opcheck_and_graph(  # noqa: PLR0915
+@pytest.mark.parametrize("dtype", [_BF16, torch.float16])
+def test_gpu_relu2_and_input_softcap_ffn_linear_compile_opcheck_and_graph(
     dtype: torch.dtype,
 ) -> None:
-    from piper_kernels.ops import linear_projections  # noqa: PLC0415
-
-    torch.manual_seed(1740 + (0 if dtype is torch.bfloat16 else 100))
-    device = torch.device("cuda")
-
-    gu_i8 = _make_weight("convrot_int8", 256, 256, dtype=dtype, device="cuda", seed=1741)
-    down_i8 = _make_weight("convrot_int8", 128, 256, dtype=dtype, device="cuda", seed=1742)
-    gu_tr = _make_weight("convrot_trellis", 256, 256, dtype=dtype, device="cuda", seed=1743)
-    down_tr = _make_weight("convrot_trellis", 128, 256, dtype=dtype, device="cuda", seed=1744)
-    gu_bias = torch.randn(256, device=device, dtype=dtype) * 0.2
-    down_bias = torch.randn(128, device=device, dtype=dtype) * 0.2
-    # Large input scale ensures pre-activation values exceed softcap=16.0.
-    x = torch.randn(19, 256, device=device, dtype=dtype) * 8.0
-    res = torch.randn(19, 128, device=device, dtype=dtype) * 0.25
-
-    acts = (
-        Activation.relu2(),
-        Activation.relu2(input_softcap=16.0),
-        Activation.gelu_tanh(input_softcap=16.0),
+    torch.manual_seed(1740 + (0 if dtype is _BF16 else 100))
+    r2 = Activation.relu2()
+    gu_i, dn_i = _make_pair(
+        "convrot_int8", "convrot_int8", (256, 256, 128), act=r2, dtype=dtype, seed=1741
     )
+    gu_t, dn_t = _make_pair(
+        "convrot_trellis", "convrot_trellis", (256, 256, 128), act=r2, dtype=dtype, seed=1743
+    )
+    assert isinstance(gu_i, ConvRotInt8Tensor)
+    assert isinstance(dn_i, ConvRotInt8Tensor)
+    gu_b = torch.randn(256, device="cuda", dtype=dtype) * 0.2
+    dn_b = torch.randn(128, device="cuda", dtype=dtype) * 0.2
+    x = torch.randn(19, 256, device="cuda", dtype=dtype) * 8.0
+    res = torch.randn(19, 128, device="cuda", dtype=dtype) * 0.25
+    acts = (r2, Activation.relu2(input_softcap=16.0), Activation.gelu_tanh(input_softcap=16.0))
 
     with torch.inference_mode():
-        proj_i8 = F.linear(x, gu_i8, gu_bias)
+        proj_i = F.linear(x, gu_i, gu_b)
         for act in acts:
-            for gu_w, down_w in ((gu_i8, down_i8), (gu_tr, down_tr), (gu_tr, down_i8)):
-                actual = ffn(
-                    x,
-                    gu_w,
-                    down_w,
-                    gate_up_bias=gu_bias,
-                    down_bias=down_bias,
-                    residual=res,
-                    activation=act,
-                )
-                expected = _reference_ffn(
-                    x,
-                    gu_w,
-                    down_w,
-                    gate_up_bias=gu_bias,
-                    down_bias=down_bias,
-                    residual=res,
-                    activation=act,
-                )
-                rel_l2 = (
-                    (actual.float() - expected.float()).norm() / expected.float().norm()
-                ).item()
-                assert rel_l2 < 1e-2
+            kw: dict[str, Any] = {
+                "gate_up_bias": gu_b,
+                "down_bias": dn_b,
+                "residual": res,
+                "activation": act,
+            }
+            for gw, dw in ((gu_i, dn_i), (gu_t, dn_t), (gu_t, dn_i)):
+                assert _rel_l2(ffn(x, gw, dw, **kw), _reference_ffn(x, gw, dw, **kw)) < 1e-2
+            lp = linear_projections(proj_i, [(dn_i, dn_b)], activation=act)[0]
+            assert _rel_l2(lp, _ref_int8_down(proj_i, dn_i, dn_b, act)) < 1e-2
 
-            (lp_out,) = linear_projections(proj_i8, [(down_i8, down_bias)], activation=act)
-            lp_ref = int8_reference.linear(
-                proj_i8,
-                down_i8.qdata,
-                down_i8.scale,
-                down_i8.group_size,
-                down_bias,
-                activation_fn=act.name,
-                input_softcap=act._input_softcap_opt,
+        diff = (
+            (
+                ffn(x, gu_i, dn_i, activation=r2).float()
+                - ffn(x, gu_i, dn_i, activation=acts[1]).float()
             )
-            lp_rel_l2 = ((lp_out.float() - lp_ref.float()).norm() / lp_ref.float().norm()).item()
-            assert lp_rel_l2 < 1e-2
-
-        # Verify softcap makes a substantial difference vs uncapped relu2 on large inputs.
-        out_uncapped = ffn(x, gu_i8, down_i8, activation=Activation.relu2())
-        out_capped = ffn(x, gu_i8, down_i8, activation=Activation.relu2(input_softcap=16.0))
-        assert float((out_uncapped.float() - out_capped.float()).abs().max().item()) > 1.0
-
-        # Verify large input_softcap preserves small/unit inputs (no FP32 tanh cancellation to 0).
-        x_unit = torch.randn(16, 256, device=device, dtype=dtype)
-        proj_unit = F.linear(x_unit, gu_i8, gu_bias)
-        for factory in (Activation.relu2, Activation.gelu_tanh):
-            uncapped_ffn = ffn(x_unit, gu_i8, down_i8, activation=factory())
-            huge_cap_ffn = ffn(x_unit, gu_i8, down_i8, activation=factory(input_softcap=1e8))
-            torch.testing.assert_close(huge_cap_ffn, uncapped_ffn, rtol=1e-2, atol=1e-2)
-            (uncapped_lp,) = linear_projections(
-                proj_unit,
-                [(down_i8, down_bias)],
-                activation=factory(),
-            )
-            (huge_cap_lp,) = linear_projections(
-                proj_unit,
-                [(down_i8, down_bias)],
-                activation=factory(input_softcap=1e8),
-            )
-            torch.testing.assert_close(huge_cap_lp, uncapped_lp, rtol=1e-2, atol=1e-2)
-
-        # Fullgraph dynamic compile: 1 frame across dynamic rows, and handles dynamic cap.
-        counter = CompileCounterWithBackend("inductor" if dtype is torch.bfloat16 else "aot_eager")
-        fixed_cap = Activation.relu2(input_softcap=16.0)
-
-        @torch.compile(backend=counter, fullgraph=True, dynamic=True)
-        def compiled_fixed(inp: torch.Tensor) -> torch.Tensor:
-            return ffn(inp, gu_i8, down_i8, activation=fixed_cap)
-
-        for rows in (5, 19, 65):
-            xi = torch.randn(rows, 256, device=device, dtype=dtype) * 6.0
+            .abs()
+            .max()
+        )
+        assert float(diff.item()) > 1.0
+        xu = torch.randn(16, 256, device="cuda", dtype=dtype)
+        pu = F.linear(xu, gu_i, gu_b)
+        for fac in (Activation.relu2, Activation.gelu_tanh):
+            a_big, a_raw = fac(input_softcap=1e8), fac()
             torch.testing.assert_close(
-                compiled_fixed(xi),
-                ffn(xi, gu_i8, down_i8, activation=fixed_cap),
-                rtol=0,
-                atol=0,
+                ffn(xu, gu_i, dn_i, activation=a_big),
+                ffn(xu, gu_i, dn_i, activation=a_raw),
+                rtol=1e-2,
+                atol=1e-2,
             )
-        assert counter.frame_count == 1
+            lp_big = linear_projections(pu, [(dn_i, dn_b)], activation=a_big)[0]
+            lp_raw = linear_projections(pu, [(dn_i, dn_b)], activation=a_raw)[0]
+            torch.testing.assert_close(lp_big, lp_raw, rtol=1e-2, atol=1e-2)
 
-        @torch.compile(backend="eager", fullgraph=True, dynamic=True)
-        def compiled_softcap(inp: torch.Tensor, cap: float) -> torch.Tensor:
-            return ffn(inp, gu_i8, down_i8, activation=Activation.relu2(input_softcap=cap))
-
+        cap16 = acts[1]
+        be = "inductor" if dtype is _BF16 else "aot_eager"
+        _assert_compile_1frame_ffn(
+            gu_i, dn_i, cap16, (5, 19, 65), backend=be, dtype=dtype, scale=6.0
+        )
+        c_cap = torch.compile(
+            lambda inp, c: ffn(inp, gu_i, dn_i, activation=Activation.relu2(input_softcap=c)),
+            backend="eager",
+            fullgraph=True,
+            dynamic=True,
+        )
         for rows, cap in ((5, 8.0), (19, 16.0), (65, 30.0)):
-            xi = torch.randn(rows, 256, device=device, dtype=dtype) * 6.0
+            xi = torch.randn(rows, 256, device="cuda", dtype=dtype) * 6.0
+            a_c = Activation.relu2(input_softcap=cap)
             torch.testing.assert_close(
-                compiled_softcap(xi, cap),
-                ffn(xi, gu_i8, down_i8, activation=Activation.relu2(input_softcap=cap)),
-                rtol=0,
-                atol=0,
+                c_cap(xi, cap), ffn(xi, gu_i, dn_i, activation=a_c), rtol=0, atol=0
             )
 
-        if dtype is torch.bfloat16:
-            # opcheck for relu2 + input_softcap on convrot_int8_ffn and convrot_int8_prepare_input.
-            x_op = torch.randn(8, 256, device=device, dtype=dtype) * 6.0
-            torch.library.opcheck(
-                torch.ops.piper_kernels.convrot_int8_ffn,
-                (
-                    x_op,
-                    gu_i8.qdata,
-                    gu_i8.scale,
-                    None,
-                    gu_i8.group_size,
-                    down_i8.qdata,
-                    down_i8.scale,
-                    None,
-                    down_i8.group_size,
-                    "relu2",
-                    64,
-                    None,
-                    None,
-                    False,
-                    None,
-                    [16.0],
-                    None,
-                ),
-            )
+        if dtype is _BF16:
+            x_op = torch.randn(8, 256, device="cuda", dtype=dtype) * 6.0
+            _opcheck_int8_ffn(x_op, gu_i, dn_i, act_name="relu2", params=[16.0])
             torch.library.opcheck(
                 torch.ops.piper_kernels.convrot_int8_prepare_input,
-                (
-                    x_op,
-                    64,
-                    "relu2",
-                    None,
-                    False,
-                    [16.0],
-                ),
+                (x_op, 64, "relu2", None, False, [16.0]),
             )
-
-            # CUDA / HIP graph capture & replay with Activation.relu2(input_softcap=16.0).
-            static_in = torch.randn(32, 256, device=device, dtype=dtype) * 6.0
-            static_res = torch.randn(32, 128, device=device, dtype=dtype) * 0.25
-            act_cap = Activation.relu2(input_softcap=16.0)
-            ffn(
-                static_in,
-                gu_i8,
-                down_i8,
-                residual=static_res.clone(),
-                out=static_res.clone(),
-                activation=act_cap,
-            )
-            torch.cuda.synchronize()
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph):
-                static_out = ffn(
-                    static_in,
-                    gu_i8,
-                    down_i8,
-                    residual=static_res,
-                    out=static_res,
-                    activation=act_cap,
-                )
-            fresh_in = torch.randn_like(static_in) * 6.0
-            fresh_res = torch.randn_like(static_res) * 0.25
-            expected_g = ffn(
-                fresh_in,
-                gu_i8,
-                down_i8,
-                residual=fresh_res.clone(),
-                activation=act_cap,
-            )
-            static_in.copy_(fresh_in)
-            static_res.copy_(fresh_res)
-            graph.replay()
-            torch.cuda.synchronize()
-            assert static_out.data_ptr() == static_res.data_ptr()
-            torch.testing.assert_close(static_out, expected_g, rtol=0, atol=0)
+            s_in = torch.randn(32, 256, device="cuda", dtype=dtype) * 6.0
+            s_res = torch.randn(32, 128, device="cuda", dtype=dtype) * 0.25
+            _assert_ffn_cudagraph(s_in, s_res, gu_i, dn_i, act=cap16, fresh_scale=6.0)
 
 
-def test_chunked_noncontiguous_ffn_flattens_input_once_cpu() -> None:
-    """Chunked generic FFN flattens noncontiguous 3-D inputs once before slicing chunks."""
-    torch.manual_seed(1801)
-    base = torch.randn(5, 3, 16, dtype=torch.float32)
-    x_nc = base.transpose(0, 1)  # [3, 5, 16], non-view-flattenable leading dims
-    assert not x_nc.is_contiguous()
-    gu = torch.randn(32, 16, dtype=torch.float32, requires_grad=True)
-    down = torch.randn(16, 16, dtype=torch.float32, requires_grad=True)
-
-    # Keep UntypedStorage refs alive across chunks so distinct per-chunk copies cannot
-    # recycle the same address under no_grad().
-    seen_gate_up_storages: list[torch.UntypedStorage] = []
-
-    class _RecordGateUpInputMode(TorchDispatchMode):
-        def __torch_dispatch__(
-            self,
-            func: Callable[..., object],
-            types: tuple[type, ...],
-            args: tuple[object, ...] = (),
-            kwargs: dict[str, object] | None = None,
-        ) -> object:
-            if (
-                func is torch.ops.aten.mm.default
-                and len(args) >= 2
-                and isinstance(args[0], torch.Tensor)
-                and isinstance(args[1], torch.Tensor)
-                and tuple(args[1].shape) == (16, 32)
-            ):
-                seen_gate_up_storages.append(args[0].untyped_storage())
-            return func(*args, **(kwargs or {}))
-
-    # 1) Dense tensor with autograd across 4 chunks shares one flattened input storage
-    #    both in forward dispatch and in tensors retained for backward.
-    base_grad = base.detach().clone().requires_grad_(True)
-    x_grad = base_grad.transpose(0, 1)
-    saved_input_storages: list[torch.UntypedStorage] = []
-    full_input_bytes = base.numel() * base.element_size()
-
-    def _pack_hook(tensor: torch.Tensor) -> torch.Tensor:
-        if tensor.untyped_storage().nbytes() == full_input_bytes:
-            saved_input_storages.append(tensor.untyped_storage())
-        return tensor
-
-    with (
-        _RecordGateUpInputMode(),
-        torch.autograd.graph.saved_tensors_hooks(_pack_hook, lambda t: t),
-    ):
-        out_chunked = ffn(x_grad, gu, down, chunk_rows=4)
-    assert len(seen_gate_up_storages) == 4
-    assert len({s.data_ptr() for s in seen_gate_up_storages}) == 1
-    assert len(saved_input_storages) >= 4
-    assert len({s.data_ptr() for s in saved_input_storages}) == 1
-    out_chunked.sum().backward()
-
-    base_ref = base.detach().clone().requires_grad_(True)
-    gu_ref = gu.detach().clone().requires_grad_(True)
-    down_ref = down.detach().clone().requires_grad_(True)
-    out_ref = ffn(base_ref.transpose(0, 1), gu_ref, down_ref, chunk_rows=64)
-    out_ref.sum().backward()
-    torch.testing.assert_close(out_chunked, out_ref, rtol=1e-5, atol=1e-5)
-    assert base_grad.grad is not None
-    assert base_ref.grad is not None
-    assert gu.grad is not None
-    assert gu_ref.grad is not None
-    assert down.grad is not None
-    assert down_ref.grad is not None
-    torch.testing.assert_close(base_grad.grad, base_ref.grad, rtol=1e-5, atol=1e-5)
-    torch.testing.assert_close(gu.grad, gu_ref.grad, rtol=1e-5, atol=1e-5)
-    torch.testing.assert_close(down.grad, down_ref.grad, rtol=1e-5, atol=1e-5)
-
-    # 2) Noncontiguous dense PreparedActivation also flattens once across chunks.
-    seen_gate_up_storages.clear()
-    with torch.no_grad():
-        prep_nc = prepare_input(x_nc, gu.detach())
-        with _RecordGateUpInputMode():
-            out_prep_chunked = ffn(prep_nc, gu.detach(), down.detach(), chunk_rows=4)
-        out_prep_ref = ffn(x_nc, gu.detach(), down.detach(), chunk_rows=64)
-    assert len(seen_gate_up_storages) == 4
-    assert len({s.data_ptr() for s in seen_gate_up_storages}) == 1
-    torch.testing.assert_close(out_prep_chunked, out_prep_ref, rtol=1e-5, atol=1e-5)
+# ---------------------------------------------------------------------------
+# GPU Chunked launches & workspace peak memory contracts
+# ---------------------------------------------------------------------------
 
 
-def _weight(rows, width, offset=0):
-    return (
-        ((torch.arange(rows * width).reshape(rows, width) + offset) % 7 - 3).to(torch.int8),
-        torch.full((rows, 1), 0.03),
-        torch.linspace(-0.1, 0.1, rows),
-    )
-
-
-def test_ffn_rejects_missing_backend_before_allocating_workspace(monkeypatch):
-    value = torch.ones(5, 16)
-    gate_up, down = _weight(64, 16), _weight(20, 32)
-    forbid_device_probes(monkeypatch, "CPU FFN probed GPU hardware")
-    allocate = Mock(side_effect=AssertionError("workspace allocated without a backend"))
-    monkeypatch.setattr(torch, "empty", allocate)
-    with pytest.raises(ValueError, match="optimized linear is unavailable"):
-        torch.ops.piper_kernels.convrot_int8_ffn(value, *gate_up, 16, *down, 16, "swiglu", 4)
-    allocate.assert_not_called()
-
-
-@_gpu
 @_int8_gpu
-@pytest.mark.gpu
-@pytest.mark.parametrize(
-    "activation",
-    [Activation.swiglu(), Activation.swiglu(up_first=True), Activation.gelu_tanh()],
-)
+@pytest.mark.parametrize("act", [_SWIGLU, Activation.swiglu(up_first=True), Activation.gelu_tanh()])
 @pytest.mark.parametrize("chunk_rows", [1, 4, 16])
 def test_gpu_convrot_int8_ffn_chunks_launches_and_matches_reference(
-    activation: Activation,
-    chunk_rows: int,
+    act: Activation, chunk_rows: int
 ) -> None:
     """Chunked ConvRot INT8 FFN runs 2 preps + 2 GEMMs per chunk across gated/one-source ops."""
     torch.manual_seed(2440)
-    device = torch.device("cuda")
-    dtype = torch.bfloat16
-    hidden, intermediate, out_features = 64, 64, 32
-    gu_rows = 2 * intermediate if activation.is_gated else intermediate
-    x = torch.randn(2, 5, hidden, device=device, dtype=dtype) * 0.25
-    gu = _make_weight(
-        "convrot_int8", gu_rows, hidden, dtype=dtype, device=device, seed=2441, group_size=64
-    )
-    down = _make_weight(
-        "convrot_int8",
-        out_features,
-        intermediate,
-        dtype=dtype,
-        device=device,
-        seed=2442,
-        group_size=64,
-    )
-    gu_bias = torch.randn(gu_rows, device=device, dtype=dtype) * 0.05
-    down_bias = torch.randn(out_features, device=device, dtype=dtype) * 0.05
+    gu, dn = _make_pair("convrot_int8", "convrot_int8", (64, 64, 32), act=act, seed=2441)
+    assert isinstance(gu, ConvRotInt8Tensor)
+    assert isinstance(dn, ConvRotInt8Tensor)
+    x = torch.randn(2, 5, 64, device="cuda", dtype=_BF16) * 0.25
+    gu_b = torch.randn(gu.shape[0], device="cuda", dtype=_BF16) * 0.05
+    dn_b = torch.randn(32, device="cuda", dtype=_BF16) * 0.05
 
     with torch.inference_mode():
-        # Warm up JIT kernels outside launch capture.
-        unchunked = ffn(
-            x,
-            gu,
-            down,
-            gate_up_bias=gu_bias,
-            down_bias=down_bias,
-            activation=activation,
-            chunk_rows=16,
-        )
+        unchunked = ffn(x, gu, dn, gate_up_bias=gu_b, down_bias=dn_b, activation=act, chunk_rows=16)
         with capture_triton_launches() as launched:
             actual = ffn(
-                x,
-                gu,
-                down,
-                gate_up_bias=gu_bias,
-                down_bias=down_bias,
-                activation=activation,
-                chunk_rows=chunk_rows,
+                x, gu, dn, gate_up_bias=gu_b, down_bias=dn_b, activation=act, chunk_rows=chunk_rows
             )
-
-        assert isinstance(gu, ConvRotInt8Tensor)
-        assert isinstance(down, ConvRotInt8Tensor)
-        projected = int8_reference.linear(x, gu.qdata, gu.scale, gu.group_size, gu_bias)
-        expected = int8_reference.linear(
-            projected,
-            down.qdata,
-            down.scale,
-            down.group_size,
-            down_bias,
-            activation_fn=activation.name,
-            up_first=activation._up_first,
-        )
+        proj = int8_reference.linear(x, gu.qdata, gu.scale, gu.group_size, gu_b)
+        exp = _ref_int8_down(proj, dn, dn_b, act)
 
     chunks = (10 + chunk_rows - 1) // chunk_rows
-    prep_launches = [
-        name for name in launched if any(tok in name.lower() for tok in ("rotate", "quantize"))
-    ]
-    gemm_launches = [
-        name for name in launched if not any(tok in name.lower() for tok in ("rotate", "quantize"))
-    ]
-    assert len(prep_launches) == 2 * chunks
-    assert len(gemm_launches) == 2 * chunks
+    preps = _prep_launches(launched)
+    assert len(preps) == 2 * chunks
+    assert len(launched) - len(preps) == 2 * chunks
     assert torch.equal(actual, unchunked)
-    rel_l2 = ((actual.float() - expected.float()).norm() / expected.float().norm()).item()
-    assert rel_l2 < 1e-2
+    assert _rel_l2(actual, exp) < 1e-2
 
 
-@_gpu
 @_int8_gpu
-@pytest.mark.gpu
 @pytest.mark.parametrize("up_first", [False, True])
-def test_gpu_convrot_int8_ffn_fused_swiglu_chunks_and_bounds_workspace(
-    up_first: bool,
-) -> None:
+def test_gpu_convrot_int8_ffn_fused_swiglu_chunks_and_bounds_workspace(up_first: bool) -> None:
     """Chunked fused SwiGLU launches once per chunk and halves the projection workspace."""
     torch.manual_seed(2490 + int(up_first))
-    device = torch.device("cuda")
-    dtype = torch.bfloat16
-    # 2 chunks of 1029 rows each cross fused-SwiGLU thresholds on SM12x, SM8x, and gfx1201.
-    chunk_rows = 1029
-    rows = 2 * chunk_rows
-    hidden, intermediate, out_features = 256, 2560, 256
-    x = torch.randn(rows, hidden, device=device, dtype=dtype) * 0.25
-    gu = _make_weight(
-        "convrot_int8",
-        2 * intermediate,
-        hidden,
-        dtype=dtype,
-        device=device,
-        seed=2491,
-        group_size=64,
+    cr = 1029
+    gu, dn = _make_pair("convrot_int8", "convrot_int8", (256, 2560, 256), seed=2491)
+    x = torch.randn(2 * cr, 256, device="cuda", dtype=_BF16) * 0.25
+    gu_b, dn_b = (
+        torch.randn(5120, device="cuda", dtype=_BF16) * 0.05,
+        torch.randn(256, device="cuda", dtype=_BF16) * 0.05,
     )
-    down = _make_weight(
-        "convrot_int8",
-        out_features,
-        intermediate,
-        dtype=dtype,
-        device=device,
-        seed=2492,
-        group_size=64,
-    )
-    gu_bias = torch.randn(2 * intermediate, device=device, dtype=dtype) * 0.05
-    down_bias = torch.randn(out_features, device=device, dtype=dtype) * 0.05
     act = Activation.swiglu(up_first=up_first)
-
-    expected_fused_kernel: str | None = None
-    if exact_gfx1201_available():
-        expected_fused_kernel = "int8_paired_gemm_amd_kernel"
-    elif sm12x_available():
-        expected_fused_kernel = "int8_tma_swiglu_gemm_nvidia_kernel"
-    elif sm8x_available():
-        expected_fused_kernel = "int8_async_copy_swiglu_gemm_nvidia_kernel"
+    exp_k = _fused_swiglu_kernel()
 
     with torch.inference_mode():
-        # Warm up before measuring launches and steady-state peak workspace allocation.
-        _ = ffn(
-            x,
-            gu,
-            down,
-            gate_up_bias=gu_bias,
-            down_bias=down_bias,
-            activation=act,
-            chunk_rows=chunk_rows,
-        )
+        _ = ffn(x, gu, dn, gate_up_bias=gu_b, down_bias=dn_b, activation=act, chunk_rows=cr)
         torch.cuda.synchronize()
-        baseline = torch.cuda.memory_allocated()
+        base = torch.cuda.memory_allocated()
         torch.cuda.reset_peak_memory_stats()
-
         with capture_triton_launches() as launched:
             actual = ffn(
-                x,
-                gu,
-                down,
-                gate_up_bias=gu_bias,
-                down_bias=down_bias,
-                activation=act,
-                chunk_rows=chunk_rows,
+                x, gu, dn, gate_up_bias=gu_b, down_bias=dn_b, activation=act, chunk_rows=cr
             )
         torch.cuda.synchronize()
-        peak_scratch = torch.cuda.max_memory_allocated() - baseline
+        peak = torch.cuda.max_memory_allocated() - base
+        exp = _reference_ffn(x, gu, dn, gate_up_bias=gu_b, down_bias=dn_b, activation=act)
 
-        expected = _reference_ffn(
-            x,
-            gu,
-            down,
-            gate_up_bias=gu_bias,
-            down_bias=down_bias,
-            activation=act,
-        )
-
-    rel_l2 = ((actual.float() - expected.float()).norm() / expected.float().norm()).item()
-    assert rel_l2 < 1e-2
-    prep_launches = [
-        name for name in launched if any(tok in name.lower() for tok in ("rotate", "quantize"))
-    ]
-    assert len(prep_launches) == 4
-    if expected_fused_kernel is not None:
-        fused_launches = [name for name in launched if expected_fused_kernel in name]
-        assert len(fused_launches) == 2
-        # Output (~1.0 MiB) + halved projection workspace (~5.0 MiB) + prepared scratch (~2.5 MiB)
-        # stays well below an unfused single-chunk projection workspace alone (~10.0 MiB + scratch).
-        assert peak_scratch < 11 * 1024 * 1024
+    assert _rel_l2(actual, exp) < 1e-2
+    assert len(_prep_launches(launched)) == 4
+    if exp_k is not None:
+        assert sum(exp_k in name for name in launched) == 2
+        assert peak < 11 * 1024 * 1024
