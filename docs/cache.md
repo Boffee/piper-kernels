@@ -174,7 +174,9 @@ caller's host polling worker:
   and item IDs), `num_fetch: int32` (8), `num_evict: int32` (12), `num_slabs: int32` (16),
   `tag: int32` (20), `flags: int32` (24).
 - **Cacheline 1 (CPU → GPU):** `ack_seq: int64` (offset 64, release-store after populating
-  `src_ptrs`/`dst_ptrs` and `status`), `status: int32` (72, `0` = OK, nonzero = error sentinel).
+  `src_ptrs`/`dst_ptrs` and `status`), `status: int32` (72, `0` = OK, nonzero = error sentinel;
+  on nonzero `status`, the GPU latches `mailbox.status` and short-circuits without executing
+  copies or signaling `done_seq`, so host workers must not wait for `done_seq` on error).
 - **Cacheline 2 (GPU → CPU):** `done_seq: int64` (offset 128, release-store after all GPU
   blocks finish reading `src_ptrs` and flushing D2H writes to `dst_ptrs`, allowing the host
   worker to drop read/write pins or drain bounce buffers).

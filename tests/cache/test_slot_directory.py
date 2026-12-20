@@ -298,6 +298,7 @@ def test_slot_directory_meta_validation_errors() -> None:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.gpu
 @_GPU
 def test_plan_fetch_parity_subrange_evictions_scratch_and_packed_ctrl() -> None:
     """Verify reference parity for fetch planning, evictions, subranges, scratch, and ctrl pack."""
@@ -427,6 +428,7 @@ def test_plan_fetch_parity_subrange_evictions_scratch_and_packed_ctrl() -> None:
     _assert_dir_parity(act, ref)
 
 
+@pytest.mark.gpu
 @_GPU
 def test_plan_fetch_multitier_evictions_and_unowned_items_parity() -> None:
     """Multi-tier eviction stays strictly within each item's tier and records exact victims."""
@@ -484,6 +486,7 @@ def test_plan_fetch_multitier_evictions_and_unowned_items_parity() -> None:
         assert torch.all(act.item_to_slot[25:] == -1)
 
 
+@pytest.mark.gpu
 @_GPU
 def test_plan_fetch_and_waves_multi_tile_parity() -> None:
     """Verify multi-tile (>512 requests) parity for both cache_plan_fetch_ and cache_plan_waves_."""
@@ -562,6 +565,7 @@ def test_plan_fetch_and_waves_multi_tile_parity() -> None:
     assert torch.equal(act.item_to_slot, i2s_before)
 
 
+@pytest.mark.gpu
 @_GPU
 def test_slot_directory_commit_resident_and_lifecycle() -> None:
     """commit_resident_ handles evictions, scratch promotions, swaps, and empty_cursor."""
@@ -629,6 +633,7 @@ def test_slot_directory_commit_resident_and_lifecycle() -> None:
     assert torch.all(d.directory_tensors()[4] == 0)
 
 
+@pytest.mark.gpu
 @_GPU
 def test_slot_directory_commit_resident_gpu_sentinels() -> None:
     """Invalid/sentinel GPU tensor entries in commit_resident_ are exact GPU-side no-ops."""
@@ -660,6 +665,7 @@ def test_slot_directory_commit_resident_gpu_sentinels() -> None:
     assert int(d.item_to_slot[12].item()) == d.slot_base + 3
 
 
+@pytest.mark.gpu
 @_GPU
 def test_directory_opcheck() -> None:
     """Verify torch.library.opcheck across EWMA directory planner custom_ops."""
@@ -724,6 +730,7 @@ def test_directory_opcheck() -> None:
     )
 
 
+@pytest.mark.gpu
 @_GPU
 def test_directory_torch_compile_fullgraph() -> None:
     """Verify torch.compile(fullgraph=True, dynamic=True) over decode and wave planners."""
@@ -801,6 +808,7 @@ def test_directory_torch_compile_fullgraph() -> None:
         _assert_dir_parity(d_act, d_ref)
 
 
+@pytest.mark.gpu
 @_GPU
 def test_directory_cuda_graph_replay() -> None:
     """Verify CUDA Graph capture and replay with changing inputs and zero host syncs."""
@@ -870,6 +878,7 @@ def test_directory_cuda_graph_replay() -> None:
             _assert_dir_parity(d_g, d_gref)
 
 
+@pytest.mark.gpu
 @_GPU
 def test_directory_edge_cases_empty_and_oversized_buffers() -> None:
     """Cover empty requests, zero resident/scratch, and oversized output buffers."""
@@ -953,6 +962,7 @@ def test_directory_edge_cases_empty_and_oversized_buffers() -> None:
     _assert_dir_parity(res_only, res_ref)
 
 
+@pytest.mark.gpu
 @_GPU
 def test_directory_gpu_safety_guards() -> None:
     """Aliasing and autograd fail before mutating GPU directory state."""
@@ -1033,6 +1043,7 @@ def test_directory_gpu_safety_guards() -> None:
         SlotDirectory.from_tensors(tensors=bad_tensors, num_items=16, num_resident=4, num_scratch=0)
 
 
+@pytest.mark.gpu
 @_GPU
 def test_directory_ewma_renorm_sampled_large_tier_and_int64_bounds() -> None:
     """Cover EWMA inverse-scale renorm (>2^24), large-tier sampling (>32), and int64 non-wrap."""

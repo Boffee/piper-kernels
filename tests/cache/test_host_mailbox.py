@@ -532,6 +532,7 @@ def test_host_mailbox_exchange_meta_validation_errors() -> None:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.gpu
 @_GPU
 def test_gpu_exchange_zero_work_and_vram_only_put_skip_host_wakeup() -> None:
     """count<=0, all -1 IDs, and non-evicting GPU puts complete on GPU with 0 host wakeups."""
@@ -675,6 +676,7 @@ def _build_three_slab_swap_fixture(
     )
 
 
+@pytest.mark.gpu
 @_GPU
 @pytest.mark.parametrize("mode", ["pinned", "bounce"])
 def test_gpu_exchange_full_duplex_swap_3_slabs_guards_tails_and_ring_wrap(mode: str) -> None:
@@ -764,6 +766,7 @@ def test_gpu_exchange_full_duplex_swap_3_slabs_guards_tails_and_ring_wrap(mode: 
             assert torch.all(dev_act[2][lo:hi] == 0xAB)
 
 
+@pytest.mark.gpu
 @_GPU
 @pytest.mark.parametrize("mode", ["pinned", "bounce"])
 def test_gpu_exchange_5_slabs_single_rtt_vec16_odd_tails_and_4b_fallback(mode: str) -> None:
@@ -874,6 +877,7 @@ def test_gpu_exchange_5_slabs_single_rtt_vec16_odd_tails_and_4b_fallback(mode: s
             assert torch.all(dev_act[3][lo:hi] == 0xAB)
 
 
+@pytest.mark.gpu
 @_GPU
 @pytest.mark.parametrize("mode", ["pinned", "bounce"])
 def test_gpu_exchange_auto_chunks_plans_exceeding_max_items(mode: str) -> None:
@@ -937,6 +941,7 @@ def test_gpu_exchange_auto_chunks_plans_exceeding_max_items(mode: str) -> None:
         assert torch.equal(dev_act[0], dev_ref[0])
 
 
+@pytest.mark.gpu
 @_GPU
 def test_gpu_exchange_auto_chunks_cuda_graph_and_dynamic_compile() -> None:
     """Auto-chunked plans > max_items work under CUDA Graph replay and dynamic torch.compile."""
@@ -1019,6 +1024,7 @@ def test_gpu_exchange_auto_chunks_cuda_graph_and_dynamic_compile() -> None:
         assert torch.equal(fix.host_store[0], host_ref[0])
 
 
+@pytest.mark.gpu
 @_GPU
 @pytest.mark.parametrize("mode", ["pinned", "bounce"])
 def test_gpu_exchange_put_swap_and_direct_d2h_spill_parity(mode: str) -> None:
@@ -1080,6 +1086,7 @@ def test_gpu_exchange_put_swap_and_direct_d2h_spill_parity(mode: str) -> None:
             assert torch.equal(ha, hr)
 
 
+@pytest.mark.gpu
 @_GPU
 def test_gpu_exchange_contiguous_wave_mode_and_ewma_wave_pipeline() -> None:
     """Verify EWMA wave planning + double-buffered contiguous mailbox H2D wave streaming."""
@@ -1146,6 +1153,7 @@ def test_gpu_exchange_contiguous_wave_mode_and_ewma_wave_pipeline() -> None:
                     assert torch.equal(slab_act[s_id].cpu(), host_data[0][e])
 
 
+@pytest.mark.gpu
 @_GPU
 def test_gpu_exchange_fault_error_sentinel_and_timeout_poison_latch() -> None:
     """Worker error status and frozen timeout latch mailbox.status != 0 and short-circuit."""
@@ -1221,6 +1229,7 @@ def test_gpu_exchange_fault_error_sentinel_and_timeout_poison_latch() -> None:
         assert (time.monotonic() - t1) * 1000.0 < 15.0
 
 
+@pytest.mark.gpu
 @_GPU
 def test_gpu_exchange_opcheck_and_compile() -> None:
     """Verify torch.library.opcheck and torch.compile(fullgraph=True, dynamic=True)."""
@@ -1318,6 +1327,7 @@ def test_gpu_exchange_opcheck_and_compile() -> None:
         assert int(fix.mailbox.status.item()) == 0
 
 
+@pytest.mark.gpu
 @_GPU
 def test_gpu_exchange_cuda_graph_2stream_overlap() -> None:
     """Verify 2-stream double-buffered CUDA Graph capture & replay with reference parity."""
@@ -1571,6 +1581,7 @@ def test_gpu_exclusive_trellis_kv_page_pool_offload_end_to_end(page_tokens: int,
         assert int(fix.mailbox.status.item()) == 0
 
 
+@pytest.mark.gpu
 @_GPU
 def test_gpu_exchange_aliasing_and_autograd_guards() -> None:
     """Aliasing, CPU slabs, and autograd inputs fail before mutating GPU slabs or mailbox."""
