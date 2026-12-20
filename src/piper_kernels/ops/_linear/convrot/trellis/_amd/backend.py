@@ -36,7 +36,6 @@ from .launch import (
     launch_gemv_multi_lds,
     launch_gemv_multiwarp_lds,
     launch_gemv_multiwarp_splitk,
-    resolve_lds_bscale_mode,
 )
 from .tuning import (
     GEMV_FUSED_IN_FEATURES,
@@ -69,11 +68,6 @@ def _multiwarp_base_aligned(inp: LinearPlanInputs) -> bool:
         and inp.bs_len_align >= 8
         and (inp.min_stream_bytes is None or inp.min_stream_bytes >= 8)
     )
-
-
-def _multiwarp_bscale_aligned(inp: LinearPlanInputs, spec: AmdGemvMultiWarpLaunch) -> bool:
-    need_bscale_u32 = isinstance(spec, AmdGemvSplitkLaunch) and spec.bpw_k == 4
-    return not need_bscale_u32 or inp.bscale_ptr_align >= 4
 
 
 def _gemv_aligned(inp: LinearPlanInputs, *, is_multi: bool) -> bool:
@@ -232,9 +226,7 @@ def _select_gemv_launch(
         arch, inp, bounds, is_multi=is_multi, allow_multiwarp=_multiwarp_base_aligned(inp)
     )
     if isinstance(spec, (AmdGemvSplitkLaunch, AmdGemvLdsLaunch)):
-        if _multiwarp_bscale_aligned(inp, spec):
-            return spec
-        spec = _resolve_gemv_spec(arch, inp, bounds, is_multi=is_multi, allow_multiwarp=False)
+        return spec
     return (
         spec if isinstance(spec, AmdGemvLaunch) and _gemv_aligned(inp, is_multi=is_multi) else None
     )
@@ -461,15 +453,6 @@ class AmdBackend:
         bounds = _gemv_common_valid(arch, inp)
 
         def _cand(name: str, spec: AmdLaunchSpec) -> CompileCandidate:
-            bscale_mode = (
-                resolve_lds_bscale_mode(
-                    inp.in_features // inp.block_size,
-                    row_counts=(inp.out_features,),
-                    ptr_aligned=inp.bscale_ptr_align >= 4,
-                )
-                if isinstance(spec, AmdGemvLdsLaunch)
-                else None
-            )
             return CompileCandidate(
                 name,
                 partial(
@@ -479,7 +462,6 @@ class AmdBackend:
                     in_features=inp.in_features,
                     num_projs=inp.num_projs,
                     has_row_offsets=inp.has_row_offsets,
-                    bscale_mode=bscale_mode,
                 ),
                 spec,
             )

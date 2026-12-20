@@ -29,7 +29,6 @@ from triton.experimental.gluon import language as gl
 
 from piper_kernels._triton._amd.gluon_wave32 import (
     fence_accs,
-    fence_i32,
     gluon_wave32_basis,
     load_xq_smem_m,
 )
@@ -37,8 +36,7 @@ from piper_kernels.weights.trellis._amd.b64 import (
     decode_b64_pair,
     decode_lds_half,
     load_b64_evict,
-    load_bscales_chunk,
-    load_bscales_packed,
+    load_bscales_u8_4,
     load_row_base_off,
     load_row_meta_2d,
     load_validated_row_meta,
@@ -51,49 +49,11 @@ from .gemv import _select_amd_multi_proj
 
 
 @gluon.jit
-def _fence_u64(v):
-    """Scheduling barrier on a ``uint64`` value bounding simultaneous ``x_q`` loads."""
-    lo = fence_i32(v.to(gl.int32)).to(gl.uint32).to(gl.uint64)
-    hi = fence_i32((v >> 32).to(gl.int32)).to(gl.uint32).to(gl.uint64)
-    return lo | (hi << 32)
-
-
-@gluon.jit
-def _load_xq_tile(
-    smem_xq,
-    xq_u64,
-    m_safes,
-    w_2d,
-    t_2d,
-    bpr64,
-    kb_start,
-    tile_b: gl.constexpr,
-    nw: gl.constexpr,
-    active_m: gl.constexpr,
-    clamp_bpr: gl.constexpr,
-    fence_step: gl.constexpr,
-):
-    """Cooperatively stage a ``tile_b``-block activation chunk starting at ``kb_start`` into LDS."""
-    k_u64 = bpr64 * 32
-    b_passes: gl.constexpr = tile_b // nw
-    for bp in gl.static_range(b_passes):
-        xb_raw = kb_start + bp * nw + w_2d
-        xb = gl.minimum(xb_raw.to(gl.int64), bpr64 - 1) if clamp_bpr else xb_raw.to(gl.int64)
-        off_t = xb * 32 + t_2d.to(gl.int64)
-        for mi in gl.static_range(active_m):
-            val = gl.load(xq_u64 + m_safes[mi] * k_u64 + off_t)
-            if fence_step > 0 and ((mi + 1) % fence_step == 0):
-                val = _fence_u64(val)
-            smem_xq.slice(mi * tile_b + bp * nw, nw, dim=0).store(val)
-
-
-@gluon.jit
 def _run_lds_tile_stage(
     smem_xq,
     xq_u64,
     bs_u32,
     bscale_u8_ptr,
-    bscale_u32,
     m_safes,
     w_2d,
     t_2d,
@@ -102,7 +62,7 @@ def _run_lds_tile_stage(
     rbase,
     rwpb64,
     bs_row_base,
-    max_u32_idx,
+    max_bs_off,
     k_off,
     ws,
     step_a,
@@ -114,23 +74,19 @@ def _run_lds_tile_stage(
     nw: gl.constexpr,
     block_m: gl.constexpr,
     tile_b: gl.constexpr,
-    stage_b: gl.constexpr,
-    bscale_mode: gl.constexpr,
-    clamp_bpr: gl.constexpr,
+    is_tail: gl.constexpr,
     fence_step: gl.constexpr,
 ):
-    """Stage one ``tile_b`` LDS chunk and decode ``stage_b`` (<=32) blocks across 1..2 halves."""
-    h1: gl.constexpr = 16 if stage_b > 16 else stage_b
-    h2: gl.constexpr = stage_b - h1
+    """Stage one ``tile_b`` (16 or 32) LDS chunk and decode 1..2 halves (full or runtime tail)."""
     w0, w1, w2 = ws
     le_a, lo_a, odd_a, r0_a, d1_a = step_a
     le_b, lo_b, odd_b, r0_b, d1_b = step_b
-    bs0, bs1, bs2, bs3 = load_bscales_chunk(
-        bscale_u8_ptr, bscale_u32, bs_row_base + k_off, max_u32_idx, h1, bscale_mode
+    bs0, bs1, bs2, bs3 = load_bscales_u8_4(
+        bscale_u8_ptr, bs_row_base + k_off, 16, max_bs_off if is_tail else None
     )
-    _load_xq_tile(
-        smem_xq, xq_u64, m_safes, w_2d, t_2d, bpr64, k_off,
-        tile_b, nw, block_m, clamp_bpr, fence_step,
+    load_xq_smem_m(
+        smem_xq, xq_u64, m_safes, w_2d, t_2d, bpr64, tile_b, nw, block_m,
+        kb_start=k_off, n_blks=tile_b, clamp_bpr=is_tail, fence_step=fence_step,
     )  # fmt: skip
     gl.barrier()
     w0, w1, w2, accs = decode_lds_half(
@@ -139,12 +95,12 @@ def _run_lds_tile_stage(
         le_a, lo_a, odd_a, r0_a, d1_a,
         le_b, lo_b, odd_b, r0_b, d1_b,
         accs, z_u8, z_u64,
-        acc_layout, tile_b, k_off, h1, bpr, block_m, 1,
-        clamp_prefetch=True, smem_kb_off=0,
+        acc_layout, tile_b, k_off, 16, bpr, block_m, 1,
+        clamp_prefetch=True, smem_kb_off=0, mask_k=is_tail,
     )  # fmt: skip
-    if h2 > 0:
-        bs0, bs1, bs2, bs3 = load_bscales_chunk(
-            bscale_u8_ptr, bscale_u32, bs_row_base + k_off + 16, max_u32_idx, h2, bscale_mode
+    if tile_b == 32 and (not is_tail or k_off + 16 < bpr):
+        bs0, bs1, bs2, bs3 = load_bscales_u8_4(
+            bscale_u8_ptr, bs_row_base + k_off + 16, 16, max_bs_off if is_tail else None
         )
         w0, w1, w2, accs = decode_lds_half(
             bs_u32, rbase, rwpb64, smem_xq,
@@ -152,8 +108,8 @@ def _run_lds_tile_stage(
             le_a, lo_a, odd_a, r0_a, d1_a,
             le_b, lo_b, odd_b, r0_b, d1_b,
             accs, z_u8, z_u64,
-            acc_layout, tile_b, k_off + 16, h2, bpr, block_m, 1,
-            clamp_prefetch=True, smem_kb_off=16,
+            acc_layout, tile_b, k_off + 16, 16, bpr, block_m, 1,
+            clamp_prefetch=True, smem_kb_off=16, mask_k=is_tail,
         )  # fmt: skip
     return (w0, w1, w2), accs
 
@@ -288,7 +244,6 @@ def _run_lds_tiled_cta(
     x_scale_ptr,
     bs_u32,
     bscale_u8_ptr,
-    bscale_u32,
     rscale_ptr,
     bias_ptr,
     row_offsets_ptr,
@@ -311,20 +266,16 @@ def _run_lds_tiled_cta(
     nw: gl.constexpr,
     block_m: gl.constexpr,
     tile_b: gl.constexpr,
-    rem_b: gl.constexpr,
-    bscale_mode: gl.constexpr,
     has_bias: gl.constexpr,
     has_row_offsets: gl.constexpr,
 ):
-    """K-tiled streaming LDS GEMV body for arbitrary runtime ``bpr`` (<=32 KiB LDS, <=64 VGPR)."""
+    """K-tiled streaming LDS GEMV body for arbitrary runtime ``bpr`` (<=32 KiB LDS, 0 spills)."""
     smem_m: gl.constexpr = (
         1 if block_m == 1 else (2 if block_m == 2 else (4 if block_m <= 4 else 8))
     )
     fence_step: gl.constexpr = 4 if block_m > 4 else 0
 
     bpr64 = bpr.to(gl.int64)
-    max_u32_idx = ((out_features.to(gl.int64) * bpr64) >> 2) - 1
-
     rok, rsafe, rne, rwpb, rwpb64, rsb, rbase = load_row_meta_2d(
         row_offsets_ptr,
         base_off,
@@ -338,6 +289,7 @@ def _run_lds_tiled_cta(
         has_row_offsets=has_row_offsets,
     )
     bs_row_base = rsafe * bpr64
+    max_bs_off = bs_row_base + bpr64 - 1
     full_chunks = bpr // tile_b
 
     ws = (
@@ -358,24 +310,24 @@ def _run_lds_tiled_cta(
     for _ in gl.static_range(block_m):
         accs += (z_i32,)
 
+    # Unconditional end-of-loop WAR barrier avoids compiler-inserted duplicate LDS barriers and
+    # covers both backedge reuse and the optional runtime tail (full_chunks >= 1 for tile_b > 0).
     for c in range(full_chunks):
-        if c > 0:
-            gl.barrier()
         ws, accs = _run_lds_tile_stage(
-            smem_xq, xq_u64, bs_u32, bscale_u8_ptr, bscale_u32,
-            m_safes, w_2d, t_2d, bpr, bpr64, rbase, rwpb64, bs_row_base, max_u32_idx,
+            smem_xq, xq_u64, bs_u32, bscale_u8_ptr,
+            m_safes, w_2d, t_2d, bpr, bpr64, rbase, rwpb64, bs_row_base, max_bs_off,
             c * tile_b, ws, step_a, step_b, accs, z_u8, z_u64,
-            acc_layout, nw, block_m, tile_b, tile_b, bscale_mode, False, fence_step,
+            acc_layout, nw, block_m, tile_b, False, fence_step,
         )  # fmt: skip
+        gl.barrier()
 
-    if rem_b > 0:
-        if full_chunks > 0:
-            gl.barrier()
+    tail_k = full_chunks * tile_b
+    if tail_k < bpr:
         ws, accs = _run_lds_tile_stage(
-            smem_xq, xq_u64, bs_u32, bscale_u8_ptr, bscale_u32,
-            m_safes, w_2d, t_2d, bpr, bpr64, rbase, rwpb64, bs_row_base, max_u32_idx,
-            full_chunks * tile_b, ws, step_a, step_b, accs, z_u8, z_u64,
-            acc_layout, nw, block_m, tile_b, rem_b, bscale_mode, True, fence_step,
+            smem_xq, xq_u64, bs_u32, bscale_u8_ptr,
+            m_safes, w_2d, t_2d, bpr, bpr64, rbase, rwpb64, bs_row_base, max_bs_off,
+            tail_k, ws, step_a, step_b, accs, z_u8, z_u64,
+            acc_layout, nw, block_m, tile_b, True, fence_step,
         )  # fmt: skip
 
     xs = ()
@@ -409,8 +361,6 @@ def _run_lds_gemv_cta(
     multi_row: gl.constexpr,
     bpr_static: gl.constexpr,
     tile_b: gl.constexpr,
-    rem_b: gl.constexpr,
-    bscale_mode: gl.constexpr,
     has_bias: gl.constexpr,
     has_row_offsets: gl.constexpr = True,
 ):
@@ -420,21 +370,20 @@ def _run_lds_gemv_cta(
 
     bs_u32 = bs_u8_ptr.to(gl.pointer_type(gl.uint32))
     xq_u64 = xq_u32_ptr.to(gl.pointer_type(gl.uint64))
-    bscale_u32 = bscale_u8_ptr.to(gl.pointer_type(gl.uint32))
     base_off = load_row_base_off(row_offsets_ptr, has_row_offsets)
 
     if tile_b > 0:
         _run_lds_tiled_cta(
-            xq_u64, x_scale_ptr, bs_u32, bscale_u8_ptr, bscale_u32,
+            xq_u64, x_scale_ptr, bs_u32, bscale_u8_ptr,
             rscale_ptr, bias_ptr, row_offsets_ptr, out_ptr, base_off,
             cta_n0, rows, out_features, bpr_rt, has_bias_active, uniform_bpb,
             t_2d, w_ids, w_2d, z_i32, z_i64, z_u8, z_u64,
-            acc_layout, nw, block_m, tile_b, rem_b, bscale_mode, has_bias, has_row_offsets,
+            acc_layout, nw, block_m, tile_b, has_bias, has_row_offsets,
         )  # fmt: skip
         return
 
     # Single-stage whole-x_q LDS (bpr_static in 3..32, <= 32 KiB LDS).
-    # M=1 always stays <= 64 VGPR with fence_every=4; M=2..4 at bpr>16 uses 1 to stay <= 64 VGPR.
+    # M=1 uses fence_every=4 (0 spills, full occupancy); M=2..4 at bpr>16 uses 1 to keep VGPRs low.
     fence_every: gl.constexpr = (
         4 if (block_m == 1 or (multi_row and block_m <= 4 and bpr_static <= 16)) else 1
     )
@@ -455,9 +404,9 @@ def _run_lds_gemv_cta(
         r0_bs_b0, r0_bs_b1, r0_bs_b2, r0_bs_b3,
         p_w0, p_w1, p_w2,
     ) = prefetch_row_bscales_and_3blks(
-        row_offsets_ptr, bscale_u8_ptr, bscale_u32, bs_u32, base_off,
+        row_offsets_ptr, bscale_u8_ptr, bs_u32, base_off,
         cta_n0 + w_ids, out_features, t_2d, z_i32, z_i64, bpr_static,
-        uniform_bpb=uniform_bpb, bscale_mode=bscale_mode, has_row_offsets=has_row_offsets,
+        uniform_bpb=uniform_bpb, has_row_offsets=has_row_offsets,
     )  # fmt: skip
 
     smem_lay: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [1, 0])
@@ -492,9 +441,9 @@ def _run_lds_gemv_cta(
                 bs_b0, bs_b1, bs_b2, bs_b3,
                 w0, w1, w2,
             ) = prefetch_row_bscales_and_3blks(
-                row_offsets_ptr, bscale_u8_ptr, bscale_u32, bs_u32, base_off,
+                row_offsets_ptr, bscale_u8_ptr, bs_u32, base_off,
                 cta_n0 + ri * nw + w_ids, out_features, t_2d, z_i32, z_i64, bpr_static,
-                uniform_bpb=uniform_bpb, bscale_mode=bscale_mode, has_row_offsets=has_row_offsets,
+                uniform_bpb=uniform_bpb, has_row_offsets=has_row_offsets,
             )  # fmt: skip
             _decode_store_lds_row(
                 rok, rsafe, rne, rwpb, rwpb64, rsb, rbase,
@@ -564,7 +513,6 @@ def trellis_int8_dot4_splitk_gemv_amd_kernel(
 
     bs_u32 = bs_u8_ptr.to(gl.pointer_type(gl.uint32))
     xq_u64 = xq_u32_ptr.to(gl.pointer_type(gl.uint64))
-    bscale_u32 = bscale_u8_ptr.to(gl.pointer_type(gl.uint32))
 
     accs = ()
     m_safes = ()
@@ -585,7 +533,7 @@ def trellis_int8_dot4_splitk_gemv_amd_kernel(
         xq_base = k0_2d * 32 + t_2d.to(gl.int64)
 
         # Preload block scales & row-0 x_q BEFORE 3-block cold-DRAM weight prefetch.
-        bs_w, _, _, _ = load_bscales_packed(bscale_u8_ptr, bscale_u32, n64 * bpr + k0_1d, bpw_k)
+        bs_w, _, _, _ = load_bscales_u8_4(bscale_u8_ptr, n64 * bpr + k0_1d, bpw_k)
 
         x0 = gl.load(xq_u64 + xq_base)
         x1 = gl.load(xq_u64 + xq_base + 32)
@@ -716,8 +664,6 @@ def trellis_int8_dot4_lds_gemv_amd_kernel(
     multi_row: gl.constexpr,
     bpr_static: gl.constexpr,
     tile_b: gl.constexpr,
-    rem_b: gl.constexpr,
-    bscale_mode: gl.constexpr,
     has_bias: gl.constexpr,
     has_row_offsets: gl.constexpr = True,
 ):
@@ -731,8 +677,7 @@ def trellis_int8_dot4_lds_gemv_amd_kernel(
         row_offsets_ptr, out_ptr, cta_n0, rows, out_features, bpr_rt, True, rows_per_warp,
         uniform_bpb,
         nw=nw, block_m=block_m, multi_row=multi_row, bpr_static=bpr_static,
-        tile_b=tile_b, rem_b=rem_b, bscale_mode=bscale_mode, has_bias=has_bias,
-        has_row_offsets=has_row_offsets,
+        tile_b=tile_b, has_bias=has_bias, has_row_offsets=has_row_offsets,
     )  # fmt: skip
 
 
@@ -767,8 +712,6 @@ def trellis_int8_dot4_multi_lds_gemv_amd_kernel(
     multi_row: gl.constexpr,
     bpr_static: gl.constexpr,
     tile_b: gl.constexpr,
-    rem_b: gl.constexpr,
-    bscale_mode: gl.constexpr,
     bias_mask: gl.constexpr,
     has_row_offsets: gl.constexpr = True,
 ):  # fmt: skip
@@ -799,8 +742,7 @@ def trellis_int8_dot4_multi_lds_gemv_amd_kernel(
         roff_ptr, out_ptr, local_pid * cta_n, rows, out_n, bpr_rt, hb, rows_per_warp,
         ubpb_p,
         nw=nw, block_m=block_m, multi_row=multi_row, bpr_static=bpr_static,
-        tile_b=tile_b, rem_b=rem_b, bscale_mode=bscale_mode, has_bias=(bias_mask != 0),
-        has_row_offsets=has_row_offsets,
+        tile_b=tile_b, has_bias=(bias_mask != 0), has_row_offsets=has_row_offsets,
     )  # fmt: skip
 
 

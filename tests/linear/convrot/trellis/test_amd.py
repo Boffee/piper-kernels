@@ -899,8 +899,11 @@ def test_gpu_rdna4_fused_rotquant_gemv_edge_cases_compile_and_hip_graph() -> Non
         (517, 3840, 8, torch.float16),
         (1024, 5376, 4, torch.bfloat16),
         (4640, 6656, 1, torch.bfloat16),
+        (10001, 6656, 1, torch.bfloat16),
         (1029, 6656, 6, torch.float16),
         (20480, 2560, 1, torch.bfloat16),
+        (1024, 8448, 1, torch.bfloat16),
+        (1024, 12544, 1, torch.bfloat16),
         (1024, 13056, 1, torch.bfloat16),
         (1024, 14336, 4, torch.bfloat16),
         (1024, 16384, 1, torch.bfloat16),
@@ -944,8 +947,11 @@ def test_gpu_rdna4_fused_rotquant_gemv_edge_cases_compile_and_hip_graph() -> Non
         "lds-bpr15-odd-n517-k3840-m8",
         "lds-bpr21-k5376-m4",
         "lds-bpr26-k6656-m1",
+        "lds-bpr26-odd-n10001-r2-m1",
         "lds-tiled-bpr26-odd-n1029-m6",
         "lds-large-n20480-k2560-m1",
+        "lds-tiled-bpr33-rem1-k8448-m1",
+        "lds-tiled-bpr49-h2-rem1-k12544-m1",
         "lds-tiled-bpr51-h2-k13056-m1",
         "lds-tiled-bpr56-k14336-m4",
         "lds-tiled-bpr64-rem0-k16384-m1",
@@ -1111,6 +1117,36 @@ def test_gpu_rdna4_multiwarp_prepared_edge_cases_and_fallback() -> None:
     mis_out, mis_launched = record_triton_launches(lambda: linear(prep_mis, w_mis))
     assert mis_launched == ["trellis_int8_dot4_gemv_amd_kernel"], mis_launched
     assert torch.equal(mis_out, linear(prep_mis, w_mis_base))
+
+    # 2b. 1B/2B-aligned block_scales still runs Split-K bpw_k=4 (no bscale alignment fallback).
+    w_sk_base = make_weight(
+        256,
+        8192,
+        block_size=256,
+        group_size=256,
+        dtype=torch.bfloat16,
+        device="cuda",
+        row_widths=variable_row_widths(256, 256),
+        seed=1689,
+    )
+    bsc_pad = torch.empty(w_sk_base.block_scales.numel() + 2, dtype=torch.uint8, device="cuda")
+    bsc_view = bsc_pad[2:].view_as(w_sk_base.block_scales)
+    bsc_view.copy_(w_sk_base.block_scales)
+    assert bsc_view.data_ptr() % 4 == 2
+    w_sk_mis = ConvRotTrellisTensor.from_quantized(
+        w_sk_base.bitstreams,
+        bsc_view,
+        w_sk_base.scale,
+        w_sk_base.row_offsets,
+        block_size=256,
+        group_size=256,
+        logical_dtype=torch.bfloat16,
+    )
+    x_sk = torch.randn(1, 8192, dtype=torch.bfloat16, device="cuda") * 0.1
+    prep_sk = prepare_input(x_sk, w_sk_mis)
+    sk_out, sk_launched = record_triton_launches(lambda: linear(prep_sk, w_sk_mis))
+    assert sk_launched == ["trellis_int8_dot4_splitk_gemv_amd_kernel"], sk_launched
+    assert torch.equal(sk_out, linear(prep_sk, w_sk_base))
 
     # 3. Native uniform row_offsets=None parity across whole-LDS (bpr=26), tiled-LDS (bpr=78),
     #    and generalized Split-K (narrow N, bpr=78).

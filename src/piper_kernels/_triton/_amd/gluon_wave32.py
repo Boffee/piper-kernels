@@ -53,17 +53,11 @@ def fence_accs(accs, block_m: gl.constexpr):
 
 
 @gluon.jit
-def _store_xq_smem_lane(
-    smem_xq,
-    xq_u64,
-    m_i,
-    off_t,
-    dst_row: gl.constexpr,
-    nw: gl.constexpr,
-    k_u64: gl.constexpr,
-):
-    val = gl.load(xq_u64 + m_i.to(gl.int64) * k_u64 + off_t)
-    smem_xq.slice(dst_row, nw, dim=0).store(val)
+def _fence_u64(v):
+    """Zero-instruction scheduling barrier bounding simultaneous ``uint64`` loads."""
+    lo = fence_i32(v.to(gl.int32)).to(gl.uint32).to(gl.uint64)
+    hi = fence_i32((v >> 32).to(gl.int32)).to(gl.uint32).to(gl.uint64)
+    return lo | (hi << 32)
 
 
 @gluon.jit
@@ -73,26 +67,37 @@ def load_xq_smem_m(
     m_safes,
     w_2d,
     t_2d,
-    bpr: gl.constexpr,
+    bpr,
     smem_bpr: gl.constexpr,
     nw: gl.constexpr,
     active_m: gl.constexpr,
-    kb_start: gl.constexpr = 0,
+    kb_start=0,
     n_blks: gl.constexpr = 0,
+    clamp_bpr: gl.constexpr = False,
+    fence_step: gl.constexpr = 0,
 ):
     """Cooperatively stage ``active_m`` rows of packed ``uint64`` activation blocks into LDS."""
-    k_u64: gl.constexpr = bpr * 32
+    k_u64 = bpr * 32
     stage_blks: gl.constexpr = bpr if n_blks == 0 else n_blks
     b_passes: gl.constexpr = (stage_blks + nw - 1) // nw
     needs_clamp: gl.constexpr = (stage_blks % nw) != 0
     for bp in gl.static_range(b_passes):
         xb_raw = bp * nw + w_2d
-        xb = gl.minimum(xb_raw, stage_blks - 1).to(gl.int64) if needs_clamp else xb_raw.to(gl.int64)
-        off_t = (kb_start + xb) * 32 + t_2d.to(gl.int64)
-        for mi in gl.static_range(active_m):
-            _store_xq_smem_lane(
-                smem_xq, xq_u64, m_safes[mi], off_t, mi * smem_bpr + bp * nw, nw, k_u64
+        if clamp_bpr:
+            xb = gl.minimum((kb_start + xb_raw).to(gl.int64), bpr.to(gl.int64) - 1)
+            off_t = xb * 32 + t_2d.to(gl.int64)
+        else:
+            xb = (
+                gl.minimum(xb_raw, stage_blks - 1).to(gl.int64)
+                if needs_clamp
+                else xb_raw.to(gl.int64)
             )
+            off_t = (kb_start + xb) * 32 + t_2d.to(gl.int64)
+        for mi in gl.static_range(active_m):
+            val = gl.load(xq_u64 + m_safes[mi].to(gl.int64) * k_u64 + off_t)
+            if fence_step > 0 and ((mi + 1) % fence_step == 0):
+                val = _fence_u64(val)
+            smem_xq.slice(mi * smem_bpr + bp * nw, nw, dim=0).store(val)
 
 
 __all__ = [

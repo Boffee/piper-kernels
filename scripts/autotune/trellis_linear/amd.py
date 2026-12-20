@@ -561,11 +561,13 @@ def _probe_amd_gemv_spills(
                 _make_prepared_probe(amd_launch.launch_gemv_multiwarp_splitk, fix, pb, spec)
                 for pb in (None, bias)
             )
-        return triton_spills(amd_kernels.trellis_int8_dot4_splitk_gemv_amd_kernel, probes)
+        return triton_spills(
+            amd_kernels.trellis_int8_dot4_splitk_gemv_amd_kernel, probes, include_amd_sgpr=True
+        )
 
     if isinstance(cfg, amd_tuning.AmdGemvLdsConfig):
         probe_ks = (
-            (1024, 2048)
+            (768, 1024, 2048)
             if max_k == 2048
             else ((3840, 4096) if max_k == 4096 else (6656, 8192, 19968))
         )
@@ -584,7 +586,9 @@ def _probe_amd_gemv_spills(
                 _make_prepared_probe(amd_launch.launch_gemv_multiwarp_lds, fix, pb, spec)
                 for pb in (None, bias)
             )
-        return triton_spills(amd_kernels.trellis_int8_dot4_lds_gemv_amd_kernel, probes)
+        return triton_spills(
+            amd_kernels.trellis_int8_dot4_lds_gemv_amd_kernel, probes, include_amd_sgpr=True
+        )
 
     fix, bias = fixture_fn(bs, rows, max(4096, 32 * bs))
     base_spec = amd_launch.AmdGemvLaunch(

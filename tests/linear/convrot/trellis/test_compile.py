@@ -1403,7 +1403,7 @@ def test_rdna4_fused_rotquant_gemv_policy_exclusions() -> None:
         "lds-r2-2048x6144-bpr24-m1",
         "lds-bpr3-k768-m1",
         "lds-bpr15-k3840-m8",
-        "lds-bpr26-u8bscale-m4",
+        "lds-bpr26-odd-n517-m4",
         "lds-bpr26-n39936-m4",
         "lds-bpr26-n202752-m1",
         "lds-tiled-bpr26-m6",
@@ -1411,7 +1411,7 @@ def test_rdna4_fused_rotquant_gemv_policy_exclusions() -> None:
         "lds-tiled-bpr56-k14336-m4",
         "lds-tiled-bpr78-k19968-m1",
         "lds-tiled-bpr78-k19968-m4",
-        "lds-tiled-bpr78-u8bscale-m6",
+        "lds-tiled-bpr78-odd-n517-m6",
         "splitk-gen-bpr26-m1",
         "splitk-gen-bpr78-m4",
         "splitk-gen-bpr78-m8",
@@ -1452,6 +1452,10 @@ def test_rdna4_multiwarp_prepared_gemv_offline_compile_zero_spills_and_fences(
     amdgcn = kernels[expected_key].asm["amdgcn"]
     assert "v_dot4_i32_i8" in amdgcn
     assert_lds_only_fences(amdgcn, context=f"{arch} {expected_key}")
+    # Guard against compiler-inserted redundant LDS barriers (1 for whole-LDS/Split-K, 3 for tiled).
+    assert len(re.findall(r"\bs_barrier_signal\b", amdgcn)) <= 3, (
+        f"redundant s_barrier_signal in {arch} {expected_key} ({rows}x{out_features}x{in_features})"
+    )
 
 
 def test_rdna4_multiwarp_prepared_gemv_policy_exclusions() -> None:
@@ -1533,6 +1537,44 @@ def test_rdna4_multiwarp_prepared_gemv_policy_exclusions() -> None:
             num_sms=num_wgps,
         )
         assert ks["gemv_multiwarp"].fn.__name__ == expected_name
+
+    # Tiled LDS shares one compiled specialization across arbitrary K (zero rem_b / bscale_mode).
+    tiled_sigs = {
+        (
+            ks["gemv_multiwarp"].fn.__name__,
+            tuple(sorted(ks["gemv_multiwarp"].constants.items())),
+        )
+        for out_f, in_f in ((6656, 13056), (6656, 16384), (6657, 19968))
+        for ks in (
+            _capture_compile_asts(
+                target,
+                rows=1,
+                out_features=out_f,
+                input_features=in_f,
+                block_size=256,
+                input_dtype=torch.bfloat16,
+                num_sms=32,
+            ),
+        )
+    }
+    assert len(tiled_sigs) == 1, tiled_sigs
+
+    # Universal u8-coalesced bscale loading eliminates bscale_ptr_align fallbacks on Split-K & LDS.
+    gfx1201 = AcceleratorTarget("hip", "gfx1201")
+    for out_f, in_f in ((256, 8192), (2048, 6656)):
+        plan = amd_backend.BACKEND.plan_prepared(
+            LinearPlanInputs(
+                target=gfx1201,
+                rows=1,
+                out_features=out_f,
+                in_features=in_f,
+                block_size=256,
+                num_sms=32,
+                bscale_ptr_align=1,
+            )
+        )
+        assert plan.kernel is not None
+        assert plan.kernel.name == "gemv_multiwarp"
 
 
 @pytest.mark.parametrize("target", _PRIMARY_ISA_TARGETS)
