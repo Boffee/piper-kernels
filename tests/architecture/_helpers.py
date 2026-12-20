@@ -434,6 +434,17 @@ def _resolve_import_from_edges(
 
 
 @functools.lru_cache(maxsize=1)
+@functools.lru_cache(maxsize=1)
+def known_src_modules() -> frozenset[str]:
+    mods: set[str] = set()
+    for path in iter_python_files(SRC_ROOT):
+        rel = path.relative_to(SRC_ROOT)
+        parts = rel.parts[:-1] if rel.name == "__init__.py" else (*rel.parts[:-1], rel.stem)
+        mods.add(".".join(("piper_kernels", *parts)))
+    return frozenset(mods)
+
+
+@functools.lru_cache(maxsize=1)
 def build_src_module_graph() -> dict[str, set[str]]:
     """Build exact internal module dependency adjacency map across src/piper_kernels/."""
     mod_for_path: dict[Path, str] = {}
@@ -454,11 +465,6 @@ def build_src_module_graph() -> dict[str, set[str]]:
             elif isinstance(node, ast.ImportFrom):
                 adjacency[mod].update(_resolve_import_from_edges(node, mod, rel, known))
     return adjacency
-
-
-@functools.lru_cache(maxsize=1)
-def known_src_modules() -> frozenset[str]:
-    return frozenset(build_src_module_graph())
 
 
 @functools.lru_cache(maxsize=1)

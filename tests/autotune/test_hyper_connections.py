@@ -53,7 +53,7 @@ def _install_hc_plan_capture(
                 captured.append(("blas", total_rows))
             else:
                 captured.append(("tc", replace(plan, max_fused_rows=0)))
-        return torch.empty((total_rows, hidden_dim), dtype=x.dtype)
+        return torch.empty((total_rows, hidden_dim), dtype=x.dtype, device="meta")
 
     def _capture_int8(
         x: torch.Tensor,
@@ -83,7 +83,7 @@ def _install_hc_plan_capture(
             captured.append(("int8_fallback", total_rows))
         else:
             captured.append(("int8_tc", replace(tc_plan, max_fused_rows=0)))
-        return torch.empty((total_rows, hidden_dim), dtype=x.dtype)
+        return torch.empty((total_rows, hidden_dim), dtype=x.dtype, device="meta")
 
     def _capture_mhc(
         x: torch.Tensor,
@@ -107,9 +107,9 @@ def _install_hc_plan_capture(
         )
         captured.append(("mhc_proj", plan))
         return (
-            torch.empty((rows, hidden_dim), dtype=x.dtype),
-            torch.empty((rows, num_streams, num_streams), dtype=torch.float32),
-            torch.empty((rows, num_streams), dtype=torch.float32),
+            torch.empty((rows, hidden_dim), dtype=x.dtype, device="meta"),
+            torch.empty((rows, num_streams, num_streams), dtype=torch.float32, device="meta"),
+            torch.empty((rows, num_streams), dtype=torch.float32, device="meta"),
         )
 
     monkeypatch.setattr(hc_harness, "hc_prepare_triton", _capture_hc)
@@ -118,40 +118,159 @@ def _install_hc_plan_capture(
     return captured
 
 
+def _install_meta_hc_fixtures(monkeypatch: pytest.MonkeyPatch) -> None:
+    meta = torch.device("meta")
+
+    def _meta_hc(
+        _dev: torch.device,
+        spec: hc_harness.HcPrepareWorkloadSpec,
+        *,
+        seed: int = 0,
+    ) -> hc_harness.HcPrepareFixture:
+        del seed
+        flat_dim = spec.num_streams * spec.hidden_dim
+        dtype = torch.bfloat16
+        return hc_harness.HcPrepareFixture(
+            x=torch.empty((spec.rows, spec.num_streams, spec.hidden_dim), dtype=dtype, device=meta),
+            down_weight=torch.empty((spec.rank, flat_dim), dtype=dtype, device=meta),
+            up_weight=torch.empty((flat_dim, spec.rank), dtype=dtype, device=meta),
+            down_bias=torch.empty((spec.rank,), dtype=dtype, device=meta),
+            up_bias=torch.empty((flat_dim,), dtype=dtype, device=meta),
+            inject_weight=(
+                torch.empty((spec.num_streams, flat_dim), dtype=dtype, device=meta)
+                if spec.has_inject
+                else None
+            ),
+            inject_bias=(
+                torch.empty((spec.num_streams,), dtype=dtype, device=meta)
+                if spec.has_inject
+                else None
+            ),
+        )
+
+    def _meta_hc_int8(
+        _dev: torch.device,
+        spec: hc_harness.HcPrepareWorkloadSpec,
+        *,
+        seed: int = 0,
+    ) -> hc_harness.HcPrepareInt8Fixture:
+        del seed
+        flat_dim = spec.num_streams * spec.hidden_dim
+        dtype = torch.bfloat16
+        up_gs = 256 if spec.rank % 256 == 0 else (64 if spec.rank % 64 == 0 else 16)
+        down_w = hc_harness.ConvRotInt8Tensor.from_quantized(
+            torch.empty((spec.rank, flat_dim), dtype=torch.int8, device=meta),
+            torch.empty((spec.rank,), dtype=torch.float32, device=meta),
+            group_size=256,
+            logical_dtype=dtype,
+        )
+        up_w = hc_harness.ConvRotInt8Tensor.from_quantized(
+            torch.empty((flat_dim, spec.rank), dtype=torch.int8, device=meta),
+            torch.empty((flat_dim,), dtype=torch.float32, device=meta),
+            group_size=up_gs,
+            logical_dtype=dtype,
+        )
+        prologue = (
+            hc_harness.HcPrologue(
+                residual=None,
+                residual_scale=None,
+                residual_scale_mode="identity",
+                norm=hc_harness.Norm.rms(torch.empty((spec.hidden_dim,), dtype=dtype, device=meta)),
+            )
+            if spec.with_norm_prologue
+            else None
+        )
+        return hc_harness.HcPrepareInt8Fixture(
+            x=torch.empty((spec.rows, spec.num_streams, spec.hidden_dim), dtype=dtype, device=meta),
+            down_weight=down_w,
+            up_weight=up_w,
+            down_bias=torch.empty((spec.rank,), dtype=dtype, device=meta),
+            up_bias=torch.empty((flat_dim,), dtype=dtype, device=meta),
+            inject_weight=(
+                torch.empty((spec.num_streams, flat_dim), dtype=dtype, device=meta)
+                if spec.has_inject
+                else None
+            ),
+            inject_bias=(
+                torch.empty((spec.num_streams,), dtype=dtype, device=meta)
+                if spec.has_inject
+                else None
+            ),
+            prologue=prologue,
+        )
+
+    def _meta_mhc(
+        _dev: torch.device,
+        *,
+        use_ieee_dot: bool,
+        split_fp32_w: bool,
+        block_n: int,
+        rows: int = 128,
+        hidden_dim: int = 2048,
+        seed: int = 0,
+    ) -> hc_harness.MhcPrepareFixture:
+        del seed
+        num_streams = 4 if block_n <= 32 else 6
+        flat_dim = num_streams * hidden_dim
+        out_dim = num_streams * (num_streams + 2)
+        x_dtype = torch.float32 if use_ieee_dot else torch.bfloat16
+        w_dtype = torch.float32 if (use_ieee_dot or split_fp32_w) else torch.bfloat16
+        return hc_harness.MhcPrepareFixture(
+            x=torch.empty((rows, num_streams, hidden_dim), dtype=x_dtype, device=meta),
+            weight=torch.empty((out_dim, flat_dim), dtype=w_dtype, device=meta),
+            bias=torch.empty((out_dim,), dtype=w_dtype, device=meta),
+        )
+
+    monkeypatch.setattr(hc_harness, "make_hc_prepare_fixture", _meta_hc)
+    monkeypatch.setattr(hc_harness, "make_hc_prepare_int8_fixture", _meta_hc_int8)
+    monkeypatch.setattr(nv_hc_stages, "make_hc_prepare_int8_fixture", _meta_hc_int8)
+    monkeypatch.setattr(hc_harness, "make_mhc_prepare_fixture", _meta_mhc)
+
+
+@pytest.mark.parametrize(
+    ("backend", "arch", "num_sms"),
+    [
+        ("cuda", "sm80", 108),
+        ("cuda", "sm86", 82),
+        ("cuda", "sm89", 128),
+        ("cuda", "sm120", 170),
+        ("cuda", "sm121", 48),
+        ("hip", "gfx1200", 16),
+        ("hip", "gfx1201", 32),
+    ],
+    ids=["sm80", "sm86", "sm89", "sm120", "sm121", "gfx1200", "gfx1201"],
+)
 def test_hyper_connections_autotune_stages_distinguish_all_candidates(
     monkeypatch: pytest.MonkeyPatch,
+    backend: str,
+    arch: str,
+    num_sms: int,
 ) -> None:
     """Verify every hyper_connections stage distinguishes all active candidates on all 7 GPUs."""
     cpu = torch.device("cpu")
-    nv_stages_all = (
-        nv_hc_stages.M1,
-        nv_hc_stages.TC,
-        nv_hc_stages.INT8_M1,
-        nv_hc_stages.INT8_TC,
-        nv_hc_stages.MHC_PROJ,
-        nv_hc_stages.USE_PDL,
+    _install_meta_hc_fixtures(monkeypatch)
+    target = AcceleratorTarget(backend, arch)
+    stages = (
+        (
+            nv_hc_stages.M1,
+            nv_hc_stages.TC,
+            nv_hc_stages.INT8_M1,
+            nv_hc_stages.INT8_TC,
+            nv_hc_stages.MHC_PROJ,
+            nv_hc_stages.USE_PDL,
+        )
+        if backend == "cuda"
+        else (
+            amd_hc_stages.M1,
+            amd_hc_stages.TC,
+            amd_hc_stages.INT8_M1,
+            amd_hc_stages.INT8_TC,
+            amd_hc_stages.MHC_PROJ,
+        )
     )
-    amd_stages_all = (
-        amd_hc_stages.M1,
-        amd_hc_stages.TC,
-        amd_hc_stages.INT8_M1,
-        amd_hc_stages.INT8_TC,
-        amd_hc_stages.MHC_PROJ,
-    )
-    targets = (
-        (AcceleratorTarget("cuda", "sm80"), 108, nv_stages_all),
-        (AcceleratorTarget("cuda", "sm86"), 82, nv_stages_all),
-        (AcceleratorTarget("cuda", "sm89"), 128, nv_stages_all),
-        (AcceleratorTarget("cuda", "sm120"), 170, nv_stages_all),
-        (AcceleratorTarget("cuda", "sm121"), 48, nv_stages_all),
-        (AcceleratorTarget("hip", "gfx1200"), 16, amd_stages_all),
-        (AcceleratorTarget("hip", "gfx1201"), 32, amd_stages_all),
-    )
-
-    for target, num_sms, stages in targets:
-        captured = _install_hc_plan_capture(monkeypatch, target, num_sms)
-        for stage_defn in stages:
-            assert_stage_distinguishes_all_candidates(stage_defn, target, captured, device=cpu)
+    captured = _install_hc_plan_capture(monkeypatch, target, num_sms)
+    for stage_defn in stages:
+        assert_stage_distinguishes_all_candidates(stage_defn, target, captured, device=cpu)
 
 
 def test_tc_spill_probes_respect_max_fused_rows_cutoff(

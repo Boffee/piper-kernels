@@ -95,6 +95,24 @@ def build_nvidia_gemm_rules(
     )
 
 
+@cache
+def _validate_nv_gemm_rule_cached(
+    arch_name: str,
+    max_rows: int,
+    cfg: nv_tuning.NvidiaGemmRegimeConfig,
+) -> str | None:
+    base = nv_tuning.ARCH_TUNINGS[arch_name]
+    rule = nv_tuning.NvidiaGemmRule(max_rows=max_rows, cfg=cfg)
+    try:
+        nv_tuning.validate_tuning(
+            replace(base, gemm=replace(base.gemm, rules=(rule,))),
+            arch=arch_name,
+        )
+    except ValueError as exc:
+        return str(exc)
+    return None
+
+
 def _validate_nv_gemm_cand(
     target: AcceleratorTarget,
     rows: int,
@@ -102,11 +120,9 @@ def _validate_nv_gemm_cand(
 ) -> None:
     base = _NV.resolve_prod(target)
     arch_name = resolve_tuning_arch(nv_tuning, target)
-    rule = nv_tuning.NvidiaGemmRule(max_rows=max(rows, base.gemm.max_rows), cfg=cfg)
-    nv_tuning.validate_tuning(
-        replace(base, gemm=replace(base.gemm, rules=(rule,))),
-        arch=arch_name,
-    )
+    err = _validate_nv_gemm_rule_cached(arch_name, max(rows, base.gemm.max_rows), cfg)
+    if err is not None:
+        raise ValueError(err)
 
 
 def _prepare_nv_gemm(

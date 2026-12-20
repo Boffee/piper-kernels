@@ -42,6 +42,8 @@ type CandidateRunner[CfgT] = Callable[[CfgT], Any]
 type RulesBuilder = Callable[[StageReport[Any, Any]], tuple[Any, ...]]
 type PatchBuilder = Callable[[StageReport[Any, Any]], object]
 
+_CACHE_MISS = object()
+
 
 @dataclass(frozen=True, slots=True)
 class StageHarness[ShapeT, CfgT]:
@@ -718,13 +720,43 @@ def write_stage_rules(
     )
 
 
+def _memoize_validation[KeyT](
+    validate_fn: Callable[[], None],
+    cache_dict: dict[KeyT, str | None],
+    key: KeyT,
+) -> None:
+    try:
+        err: object = cache_dict.get(key, _CACHE_MISS)
+    except TypeError:
+        validate_fn()
+        return
+    if err is not _CACHE_MISS:
+        if isinstance(err, str):
+            raise ValueError(err)
+        return
+    try:
+        validate_fn()
+    except ValueError as exc:
+        cache_dict[key] = str(exc)
+        raise
+    cache_dict[key] = None
+
+
 def make_candidate_validator[ShapeT, CfgT](
     defn: StageDefinition[ShapeT, CfgT],
     target: AcceleratorTarget,
 ) -> CandidateValidator[ShapeT, CfgT] | None:
     """Return a single-candidate legality validator backed by ``validate_tuning``."""
     if defn.validate_candidate is not None:
-        return defn.validate_candidate
+        raw_validator = defn.validate_candidate
+        seen_cand: dict[tuple[AcceleratorTarget, ShapeT, CfgT], str | None] = {}
+
+        def _cached_validate(tgt: AcceleratorTarget, shape: ShapeT, cfg: CfgT) -> None:
+            _memoize_validation(
+                lambda: raw_validator(tgt, shape, cfg), seen_cand, (tgt, shape, cfg)
+            )
+
+        return _cached_validate
     if defn.candidate_patch is not None:
         assert defn.tuning is not None
         assert defn.patch_field is not None
@@ -733,14 +765,19 @@ def make_candidate_validator[ShapeT, CfgT](
         arch_name = resolve_tuning_arch(defn.tuning, target)
         base_tbl = mod.ARCH_TUNINGS[arch_name]
         cand_patch_fn = defn.candidate_patch
+        seen_patch: dict[tuple[AcceleratorTarget, ShapeT, CfgT], str | None] = {}
 
         def _validate_patch(tgt: AcceleratorTarget, shape: ShapeT, cfg: CfgT) -> None:
-            patch = cand_patch_fn(shape, cfg)
-            if tgt == target:
-                candidate_tbl = apply_stage_patch(base_tbl, patch_field, patch)
-                mod.validate_tuning(candidate_tbl, arch=arch_name)
-            else:
-                validate_stage_patch(defn, tgt, patch)
+            def _check() -> None:
+                patch = cand_patch_fn(shape, cfg)
+                if tgt == target:
+                    mod.validate_tuning(
+                        apply_stage_patch(base_tbl, patch_field, patch), arch=arch_name
+                    )
+                else:
+                    validate_stage_patch(defn, tgt, patch)
+
+            _memoize_validation(_check, seen_patch, (tgt, shape, cfg))
 
         return _validate_patch
     if defn.candidate_rule is None:
@@ -754,16 +791,21 @@ def make_candidate_validator[ShapeT, CfgT](
     stage_obj = getattr(base_tbl, field_name)
     base_rules: tuple[object, ...] = tuple(stage_obj.rules)
     cand_rule_fn = defn.candidate_rule
+    seen_rule: dict[tuple[AcceleratorTarget, object], str | None] = {}
 
     def _validate_rule(tgt: AcceleratorTarget, shape: ShapeT, cfg: CfgT) -> None:
         rule = cand_rule_fn(shape, cfg)
-        if tgt == target:
-            candidate_tbl = replace(
-                base_tbl, **{field_name: replace(stage_obj, rules=(rule, *base_rules))}
-            )
-            mod.validate_tuning(candidate_tbl, arch=arch_name)
-        else:
-            validate_stage_rules(defn, tgt, (rule, *base_rules))
+
+        def _check() -> None:
+            if tgt == target:
+                candidate_tbl = replace(
+                    base_tbl, **{field_name: replace(stage_obj, rules=(rule, *base_rules))}
+                )
+                mod.validate_tuning(candidate_tbl, arch=arch_name)
+            else:
+                validate_stage_rules(defn, tgt, (rule, *base_rules))
+
+        _memoize_validation(_check, seen_rule, (tgt, rule))
 
     return _validate_rule
 

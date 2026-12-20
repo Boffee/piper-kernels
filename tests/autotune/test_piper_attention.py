@@ -273,6 +273,18 @@ def test_convrot_int8_piper_autotune_stages_and_distinct_plans(
 ) -> None:
     """Verify every active sparse ConvRot projection candidate produces a distinct plan on CPU."""
     cpu = torch.device("cpu")
+
+    def _meta_proj_fixture(
+        _dev: torch.device,
+        spec: sparse_proj_harness.ProjectionWorkloadSpec,
+        *,
+        seed: int = 100,
+    ) -> SimpleNamespace:
+        del seed
+        return SimpleNamespace(spec=spec, primary_output=torch.empty((1,), device="meta"))
+
+    monkeypatch.setattr(sparse_proj_harness, "make_projection_fixture", _meta_proj_fixture)
+
     targets = (
         (
             AcceleratorTarget("cuda", "sm89"),

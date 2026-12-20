@@ -340,7 +340,10 @@ def test_reference_sinks_match_appended_zero_value_oracle() -> None:
     torch.testing.assert_close(exact_sp, sp_oracle, atol=1e-2, rtol=1e-2)
 
 
-@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=_REQUIRES_CUDA)])
+@pytest.mark.parametrize(
+    "device",
+    ["cpu", pytest.param("cuda", marks=[pytest.mark.gpu, _REQUIRES_CUDA])],
+)
 @pytest.mark.parametrize("num_waves", [1, 2, 3, 10])
 @pytest.mark.parametrize("broadcast_sinks", [False, True])
 def test_merge_attention_lse_sinks_waves_and_broadcast(
@@ -363,6 +366,7 @@ def test_merge_attention_lse_sinks_waves_and_broadcast(
     torch.testing.assert_close(actual_lse, ref_lse, atol=2e-3, rtol=2e-3)
 
 
+@pytest.mark.gpu
 @_REQUIRES_CUDA
 def test_merge_attention_lse_sinks_edge_cases_and_compile() -> None:
     # 1) All -inf waves + finite sink -> zero output and LSE == sink.

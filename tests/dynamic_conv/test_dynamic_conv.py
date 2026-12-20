@@ -13,10 +13,14 @@ from torch.autograd import forward_ad
 from piper_kernels.ops import Norm, grouped_dynamic_conv1d, rms_norm
 from piper_kernels.ops._dynamic_conv.reference import grouped_dynamic_conv1d_reference
 
-_GPU_REQUIRED = pytest.mark.skipif(
+_GPU_REQUIRED_SKIP = pytest.mark.skipif(
     not (sm80_plus_available() or rdna4_available()),
     reason="Supported CUDA or ROCm GPU required",
 )
+
+
+def _GPU_REQUIRED(fn):  # noqa: N802
+    return pytest.mark.gpu(_GPU_REQUIRED_SKIP(fn))
 
 
 def _gpu_device() -> torch.device:

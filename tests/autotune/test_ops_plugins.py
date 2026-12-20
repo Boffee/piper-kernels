@@ -135,6 +135,49 @@ def test_sampling_autotune_stages_distinguish_all_candidates(
         (AcceleratorTarget("hip", "gfx1201"), 32, amd_sampling_stages),
     )
 
+    def _light_sample_workload(
+        _dev: torch.device,
+        *,
+        batch_size: int,
+        vocab_size: int,
+        controls: Any,
+        flat_zeros: bool,
+        seed: int,
+    ) -> sampling_harness.SampleWorkload:
+        del seed
+        val = 0.0 if flat_zeros else 1.0
+        logits = torch.full((1, 1), val, dtype=torch.bfloat16).expand(batch_size, vocab_size)
+        return sampling_harness.SampleWorkload(logits=logits, controls=controls)
+
+    def _light_verify_workload(
+        _dev: torch.device,
+        *,
+        batch_size: int,
+        num_draft: int,
+        vocab_size: int,
+        controls: Any,
+        flat_zeros: bool,
+        seed: int,
+        with_draft_probs: bool = False,
+        with_seen_mask: bool = False,
+        block_verification: bool = False,
+    ) -> sampling_harness.VerifyWorkload:
+        del seed, with_draft_probs, with_seen_mask
+        val = 0.0 if flat_zeros else 1.0
+        target_logits = torch.full((1, 1, 1), val, dtype=torch.bfloat16).expand(
+            batch_size, num_draft + 1, vocab_size
+        )
+        draft_tokens = torch.empty((batch_size, num_draft), dtype=torch.int64, device="meta")
+        return sampling_harness.VerifyWorkload(
+            target_logits=target_logits,
+            draft_tokens=draft_tokens,
+            controls=controls,
+            block_verification=block_verification,
+        )
+
+    monkeypatch.setattr(sampling_harness, "make_sample_workload", _light_sample_workload)
+    monkeypatch.setattr(sampling_harness, "make_verify_workload", _light_verify_workload)
+
     for target, sm_count, mod in targets:
         captured: list[Any] = []
 
@@ -153,7 +196,7 @@ def test_sampling_autotune_stages_distinguish_all_candidates(
                 SamplingInputs(num_rows=int(logits.shape[0]), vocab_size=int(logits.shape[-1])),
                 sm_count=_sms,
             )
-            _out.append(("sample", plan, bool((logits == 0).all()), controls.top_k))
+            _out.append(("sample", plan, bool(logits[0, 0].item() == 0), controls.top_k))
             return torch.empty((logits.shape[0],), dtype=torch.int64), torch.empty((1,))
 
         def _capture_verify(
@@ -174,7 +217,7 @@ def test_sampling_autotune_stages_distinguish_all_candidates(
                 SamplingInputs(num_rows=total_steps, vocab_size=int(target_logits.shape[-1])),
                 sm_count=_sms,
             )
-            _out.append(("verify", plan, bool((target_logits == 0).all()), controls.top_k))
+            _out.append(("verify", plan, bool(target_logits[0, 0, 0].item() == 0), controls.top_k))
             return (
                 torch.empty((draft_tokens.shape[0], draft_tokens.shape[1] + 1), dtype=torch.int64),
                 torch.empty((1,), dtype=torch.int32),

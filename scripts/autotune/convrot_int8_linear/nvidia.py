@@ -61,6 +61,28 @@ _NV_NO_GEMV = replace(_NV, resolve=_resolve_no_gemv)
 _NVIDIA_ROW_TIERS: tuple[int, ...] = (8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192)
 
 
+@cache
+def _validate_nv_gemm_cfg_cached(arch: str, cfg: nv_tuning.NvidiaGemmConfig) -> str | None:
+    try:
+        nv_tuning.validate_gemm_config(cfg, arch=arch)
+    except ValueError as exc:
+        return str(exc)
+    return None
+
+
+def _validate_nv_gemm_cand(
+    target: AcceleratorTarget,
+    shape: tuple[int, int | None],
+    cfg: nv_tuning.NvidiaGemmConfig,
+) -> None:
+    max_rows, max_out_features = shape
+    if max_rows <= 0 or (max_out_features is not None and max_out_features <= 0):
+        raise ValueError(f"{target.architecture}: invalid NvidiaGemmRule shape {shape!r}")
+    err = _validate_nv_gemm_cfg_cached(target.architecture, cfg)
+    if err is not None:
+        raise ValueError(err)
+
+
 def _nvidia_gemm_shapes(target: AcceleratorTarget) -> tuple[tuple[int, int | None], ...]:
     narrow = 64 if target.supports_tma else 128
     return tuple(
@@ -327,9 +349,7 @@ GEMM = register_stage(
         ),
         prod_cfg=_match_nv_gemm_prod,
         build_rules=build_nvidia_gemm_rules,
-        candidate_rule=lambda s, c: nv_tuning.NvidiaGemmRule(
-            max_rows=s[0], max_out_features=s[1], cfg=c
-        ),
+        validate_candidate=_validate_nv_gemm_cand,
         prepare=_prepare_nv_gemm,
         smooths_rules=True,
     )

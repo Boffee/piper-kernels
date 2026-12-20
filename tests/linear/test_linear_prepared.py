@@ -41,14 +41,22 @@ from piper_kernels.weights.trellis import TrellisLayout
 _T = TypeVar("_T")
 
 _gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm")
-_trellis_w8a8 = pytest.mark.skipif(
+_trellis_w8a8_skip = pytest.mark.skipif(
     not (sm80_plus_available() or rdna4_available()),
     reason="requires NVIDIA SM80+ or AMD RDNA4 for Trellis W8A8 prepared linear",
 )
-_int8_gpu = pytest.mark.skipif(
+_int8_gpu_skip = pytest.mark.skipif(
     not convrot_int8_w8a8_available(),
     reason="requires an optimized ConvRot INT8 GPU backend",
 )
+
+
+def _trellis_w8a8(fn: _T) -> _T:
+    return pytest.mark.gpu(_trellis_w8a8_skip(fn))
+
+
+def _int8_gpu(fn: _T) -> _T:
+    return pytest.mark.gpu(_int8_gpu_skip(fn))
 
 
 def _make_activation(

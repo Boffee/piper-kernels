@@ -39,6 +39,40 @@ def test_sparse_indexer_autotune_stages_distinguish_all_candidates(
 ) -> None:
     """Verify every sparse_indexer autotune stage distinguishes all candidates on all 7 GPUs."""
     cpu = torch.device("cpu")
+    meta = torch.device("meta")
+
+    def _meta_indexer_fixture(
+        _dev: torch.device,
+        spec: indexer_harness.SparseIndexerWorkloadSpec,
+        *,
+        seed: int,
+    ) -> indexer_harness.SparseIndexerFixture:
+        del seed
+        q_dtype = torch.float32 if spec.is_fp32 else torch.bfloat16
+        k_dtype = torch.int8 if spec.is_int8 else q_dtype
+        return indexer_harness.SparseIndexerFixture(
+            query=torch.empty(
+                (spec.batch, spec.seq_q, spec.h_idx, spec.d_idx), dtype=q_dtype, device=meta
+            ),
+            key=torch.empty((spec.batch, spec.k_blocks, spec.d_idx), dtype=k_dtype, device=meta),
+            key_scales=(
+                torch.empty((spec.batch, spec.k_blocks), dtype=torch.float32, device=meta)
+                if spec.is_int8
+                else None
+            ),
+            head_weights=(
+                torch.empty((spec.batch, spec.seq_q, spec.h_idx), dtype=torch.float32, device=meta)
+                if spec.has_weights
+                else None
+            ),
+            top_k=spec.top_k,
+            block_tokens=spec.block_tokens,
+            scale=float(spec.d_idx) ** -0.5,
+            query_offset_scalar=spec.k_blocks * spec.block_tokens,
+        )
+
+    monkeypatch.setattr(indexer_harness, "make_sparse_indexer_fixture", _meta_indexer_fixture)
+
     nv_all = (nv_stages.SCORE, nv_stages.RADIX, nv_stages.USE_PDL)
     amd_all = (amd_stages.SCORE, amd_stages.RADIX)
     targets: tuple[
