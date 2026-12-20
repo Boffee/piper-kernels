@@ -805,11 +805,27 @@ def test_gpu_exchange_full_duplex_swap_3_slabs_guards_tails_and_ring_wrap(mode: 
             assert torch.all(dev_act[2][lo:hi] == 0xAB)
 
 
+def _alloc_guarded_1d_slab(
+    dev: torch.device,
+    gen: torch.Generator,
+    num_slots: int,
+    slot_width: int,
+    guard_bytes: int,
+) -> tuple[torch.Tensor, torch.Tensor, list[tuple[int, int]]]:
+    offs, guards, total = _guarded_offsets([slot_width] * num_slots, guard_bytes)
+    slab = torch.full((total,), 0xAB, dtype=torch.uint8, device=dev)
+    for s_i in range(num_slots):
+        slab[offs[s_i] : offs[s_i] + slot_width].copy_(
+            torch.randint(1, 250, (slot_width,), generator=gen, dtype=torch.uint8).to(dev)
+        )
+    return slab, torch.tensor(offs, dtype=torch.int64, device=dev), guards
+
+
 @pytest.mark.gpu
 @_GPU
 @pytest.mark.parametrize("mode", ["pinned", "bounce"])
-def test_gpu_exchange_5_slabs_single_rtt_vec16_odd_tails_and_4b_fallback(mode: str) -> None:
-    """5 slabs resolve in 1 doorbell RTT + 2 copy launches, covering vec16+odd tails & 12B 4B."""
+def test_gpu_exchange_6_slabs_single_rtt_vec16_odd_tails_and_4b_fallback(mode: str) -> None:
+    """6 slabs resolve in 1 doorbell RTT + 2 copy launches, covering vec16+offsets & 12B 4B."""
     dev = torch.device("cuda:0")
     gen = torch.Generator(device="cpu").manual_seed(202605)
     num_items, num_vram_slots = 18, 8
@@ -817,9 +833,10 @@ def test_gpu_exchange_5_slabs_single_rtt_vec16_odd_tails_and_4b_fallback(mode: s
     # Slab 0: 2-D 16B-aligned large (4096 B, is_vec16=True)
     # Slab 1: 2-D 16B-aligned WITH odd item_bytes (256 B, is_vec16=True + has_item_bytes=True)
     # Slab 2: 2-D non-16B-aligned 4B fallback (12 B, is_vec16=False)
-    # Slab 3: 1-D offset-indexed with guard regions (64 B, has_offsets=True, is_vec16=False)
+    # Slab 3: 1-D offset-indexed with 32B guard regions (64 B, has_offsets=True, is_vec16=True)
     # Slab 4: 2-D 16B-aligned medium (512 B, is_vec16=True) — lands in 2nd copy chunk!
-    widths = (4096, 256, 12, 64, 512)
+    # Slab 5: 1-D offset-indexed 4B fallback (12 B, 4B guards, has_offsets=True, is_vec16=False)
+    widths = (4096, 256, 12, 64, 512, 12)
     host_init = [
         torch.randint(1, 250, (num_items, w), generator=gen, dtype=torch.uint8) for w in widths
     ]
@@ -827,26 +844,20 @@ def test_gpu_exchange_5_slabs_single_rtt_vec16_odd_tails_and_4b_fallback(mode: s
     ib1_vals = [0, 1, 2, 3, 4, 15, 16, 17, 18, 19, 21, 31, 32, 33, 253, 254, 255, 256]
     ib1_dev = torch.tensor(ib1_vals, dtype=torch.int32, device=dev)
 
-    offs3, guards3, total3 = _guarded_offsets([64] * num_vram_slots, 32)
-    so3 = torch.tensor(offs3, dtype=torch.int64, device=dev)
-
     d0 = torch.randint(1, 250, (num_vram_slots, 4096), generator=gen, dtype=torch.uint8).to(dev)
     d1 = torch.full((num_vram_slots, 256), 0xAB, dtype=torch.uint8, device=dev)
     d2 = torch.randint(1, 250, (num_vram_slots, 12), generator=gen, dtype=torch.uint8).to(dev)
-    d3 = torch.full((total3,), 0xAB, dtype=torch.uint8, device=dev)
-    for s_i in range(num_vram_slots):
-        d3[offs3[s_i] : offs3[s_i] + 64].copy_(
-            torch.randint(1, 250, (64,), generator=gen, dtype=torch.uint8).to(dev)
-        )
+    d3, so3, guards3 = _alloc_guarded_1d_slab(dev, gen, num_vram_slots, 64, 32)
     d4 = torch.randint(1, 250, (num_vram_slots, 512), generator=gen, dtype=torch.uint8).to(dev)
+    d5, so5, guards5 = _alloc_guarded_1d_slab(dev, gen, num_vram_slots, 12, 4)
 
-    dev_act = [d0, d1, d2, d3, d4]
+    dev_act = [d0, d1, d2, d3, d4, d5]
     dev_ref = [t.clone() for t in dev_act]
     host_ref = [t.clone() for t in host_init]
-    so_list: list[torch.Tensor | None] = [None, None, None, so3, None]
+    so_list: list[torch.Tensor | None] = [None, None, None, so3, None, so5]
     sb_list = list(widths)
-    ib_list: list[torch.Tensor | None] = [None, ib1_dev, None, None, None]
-    ib_cpu: list[list[int] | None] = [None, ib1_vals, None, None, None]
+    ib_list: list[torch.Tensor | None] = [None, ib1_dev, None, None, None, None]
+    ib_cpu: list[list[int] | None] = [None, ib1_vals, None, None, None, None]
 
     with _host_mailbox_fixture(
         device=dev,
@@ -906,7 +917,7 @@ def test_gpu_exchange_5_slabs_single_rtt_vec16_odd_tails_and_4b_fallback(mode: s
         while fix.reqs_handled < 3 and time.monotonic() < deadline:
             time.sleep(0.001)
         assert fix.reqs_handled == 3
-        assert fix.seen_num_slabs == [5, 5, 5]
+        assert fix.seen_num_slabs == [6, 6, 6]
         assert int(fix.mailbox.status.item()) == 0
         for a, r in zip(dev_act, dev_ref, strict=True):
             assert torch.equal(a, r)
@@ -914,6 +925,49 @@ def test_gpu_exchange_5_slabs_single_rtt_vec16_odd_tails_and_4b_fallback(mode: s
             assert torch.equal(ha, hr)
         for lo, hi in guards3:
             assert torch.all(dev_act[3][lo:hi] == 0xAB)
+        for lo, hi in guards5:
+            assert torch.all(dev_act[5][lo:hi] == 0xAB)
+
+
+@pytest.mark.gpu
+@_GPU
+def test_gpu_exchange_offset_slab_put_vec16_and_4b_alignment_fallbacks() -> None:
+    """Verify offset-indexed put parity for 16B vec16, 4B base ptr, and non-16B put stride."""
+    dev = torch.device("cuda:0")
+    gen = torch.Generator(device="cpu").manual_seed(202606)
+    specs = host_mailbox_specs(num_slots=2, max_items=16, max_slabs=3)
+    mb = HostMailbox(
+        device=dev, ring_ptr=torch.zeros((1,), dtype=torch.int64, device=dev), specs=specs
+    )
+    so = torch.tensor([0, 64, 128, 192], dtype=torch.int64, device=dev)
+    slots = torch.tensor([2, 0], dtype=torch.int32, device=dev)
+    num_ops = torch.tensor([2], dtype=torch.int32, device=dev)
+    put_aligned = torch.randint(1, 250, (2, 64), generator=gen, dtype=torch.uint8).to(dev)
+    put_strided = torch.randint(1, 250, (2, 72), generator=gen, dtype=torch.uint8).to(dev)[:, :64]
+    raw_base = torch.zeros((260,), dtype=torch.uint8, device=dev)
+
+    # 1. 16B-aligned offset slab + 16B put_source (vec16=True)
+    # 2. 4B-aligned base pointer (raw_base[4:], vec16=False)
+    # 3. Non-16B put_source row stride (72B, vec16=False)
+    for slab, put_src in (
+        (torch.zeros((256,), dtype=torch.uint8, device=dev), put_aligned),
+        (raw_base[4:], put_aligned),
+        (torch.zeros((256,), dtype=torch.uint8, device=dev), put_strided),
+    ):
+        cache_exchange_slabs_(
+            [slab],
+            mb,
+            num_ops=num_ops,
+            slots=slots,
+            put_sources=[put_src],
+            slot_offsets=[so],
+            slot_bytes=[64],
+        )
+        torch.cuda.synchronize()
+        assert torch.equal(slab[128:192], put_src[0])
+        assert torch.equal(slab[0:64], put_src[1])
+        assert torch.all(slab[64:128] == 0)
+        assert torch.all(slab[192:256] == 0)
 
 
 @pytest.mark.gpu

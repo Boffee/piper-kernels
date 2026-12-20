@@ -191,12 +191,13 @@ caller's host polling worker:
   `dst_ptrs: uint64[max_slabs, max_items]`. Pointers are GPU-accessible device addresses (`0`
   skips that item/direction); the host worker transparently returns direct mapped pinned
   pointers for zero-copy hits or bounce-buffer pointers for pageable/storage fallback.
-- **Pointer alignment for 128-bit vector transfers:** For any 2-D slab without `slot_offsets`
-  whose `slot_bytes`, row stride (`slab.stride(0)`), and base address (`slab.data_ptr()`) are
-  multiples of 16 bytes, `cache_exchange_slabs_` issues 128-bit (`v4`/`b128`) streaming
-  loads/stores on both NVIDIA and AMD RDNA4, and **requires nonzero `src_ptrs`/`dst_ptrs` for
-  that slab to be 16-byte aligned** (4-byte alignment suffices for non-16B-aligned or
-  offset-indexed slabs).
+- **Pointer alignment for 128-bit vector transfers:** For any slab whose `slot_bytes` and base
+  address (`slab.data_ptr()`) are multiples of 16 bytes (and whose row stride `slab.stride(0)`
+  is a multiple of 16 bytes for 2-D slabs), `cache_exchange_slabs_` issues 128-bit
+  (`v4`/`b128`) streaming loads/stores on both NVIDIA and AMD RDNA4, and **requires nonzero
+  `src_ptrs`/`dst_ptrs` (and any `slot_offsets` entries) for that slab to be 16-byte aligned**
+  (4-byte alignment suffices when `slot_bytes`, `slab.stride(0)`, or `slab.data_ptr()` is not
+  16-byte aligned).
 
 ## Layout, validation, and graph contracts
 
