@@ -9,7 +9,7 @@ from typing import Literal
 
 import torch
 
-from piper_kernels._validation import INT64_MAX
+from piper_kernels._validation import INT64_MAX, check_tensor_mutability
 
 from ._slot_cache.contracts import (
     HOST_MAILBOX_ALIGNMENT,
@@ -709,6 +709,46 @@ class SlotDirectory:
         _POLICY_SPECS[self.policy].reset_scores(
             self._policy_tensors, num_resident=self.num_resident
         )
+
+    def copy_scores_from_(self, other: SlotDirectory) -> None:
+        """Copy inverse-scaled EWMA scores and scale state from another ``SlotDirectory``.
+
+        Preserves relative EWMA continuity across rebuilt directories (for example, after
+        shifting multi-tier ``tier_resident_counts`` or ``num_resident``) without disturbing
+        this directory's residency, empty-slot cursor, or step/pin metadata. Supported for
+        ``policy='ewma'`` only; performs zero host readbacks or syncs.
+        """
+        if not isinstance(other, SlotDirectory):
+            raise TypeError(
+                "SlotDirectory.copy_scores_from_ requires a SlotDirectory, "
+                f"got {type(other).__name__}"
+            )
+        if self.policy != "ewma" or other.policy != "ewma":
+            raise ValueError(
+                "SlotDirectory.copy_scores_from_ is only supported for policy='ewma', "
+                f"got dst={self.policy!r}, src={other.policy!r}"
+            )
+        if self.num_items != other.num_items:
+            raise ValueError(
+                "SlotDirectory.copy_scores_from_: num_items mismatch "
+                f"({self.num_items} != {other.num_items})"
+            )
+        if self.device != other.device:
+            raise ValueError(
+                "SlotDirectory.copy_scores_from_: device mismatch "
+                f"({self.device} != {other.device})"
+            )
+        dst_ewma, dst_state = self._policy_tensors
+        src_ewma, src_state = other._policy_tensors
+        reject_autograd(dst_ewma, src_ewma, operator="SlotDirectory.copy_scores_from_")
+        if not is_fake_or_compiling((dst_ewma, dst_state)):
+            check_tensor_mutability(dst_ewma, name="ewma")
+            check_tensor_mutability(dst_state, name="ewma_state")
+        if self is other:
+            return
+        other._check_disjoint_from(("dst.ewma", dst_ewma), ("dst.ewma_state", dst_state))
+        dst_ewma.copy_(src_ewma)
+        dst_state[1:2].copy_(src_state[1:2])
 
     def reset_(self) -> None:
         """Reset policy state and clear both scratch and resident slot mappings."""
