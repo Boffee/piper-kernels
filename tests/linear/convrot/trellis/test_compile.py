@@ -1363,12 +1363,11 @@ def test_rdna4_fused_rotquant_gemv_policy_exclusions() -> None:
         (4, 517, 6656, torch.bfloat16, torch.bfloat16, 1, "gemv_multiwarp"),
         (4, 39936, 6656, torch.bfloat16, torch.bfloat16, 1, "gemv_multiwarp"),
         (1, 202752, 6656, torch.bfloat16, None, 1, "gemv_multiwarp"),
-        (6, 4640, 6656, torch.bfloat16, torch.float32, 1, "gemv_multiwarp"),
         (1, 4096, 13056, torch.bfloat16, None, 1, "gemv_multiwarp"),
         (4, 4096, 14336, torch.bfloat16, torch.bfloat16, 1, "gemv_multiwarp"),
         (1, 6656, 19968, torch.bfloat16, None, 1, "gemv_multiwarp"),
         (4, 6656, 19968, torch.bfloat16, torch.float32, 1, "gemv_multiwarp"),
-        (6, 517, 19968, torch.float16, torch.float16, 1, "gemv_multiwarp"),
+        (4, 517, 19968, torch.float16, torch.float16, 1, "gemv_multiwarp"),
         (1, 256, 6656, torch.bfloat16, None, 1, "gemv_multiwarp"),
         (4, 256, 19968, torch.bfloat16, torch.float32, 1, "gemv_multiwarp"),
         (8, 256, 19968, torch.bfloat16, None, 1, "gemv_multiwarp"),
@@ -1406,12 +1405,11 @@ def test_rdna4_fused_rotquant_gemv_policy_exclusions() -> None:
         "lds-bpr26-odd-n517-m4",
         "lds-bpr26-n39936-m4",
         "lds-bpr26-n202752-m1",
-        "lds-tiled-bpr26-m6",
         "lds-tiled-bpr51-h2-k13056-m1",
         "lds-tiled-bpr56-k14336-m4",
         "lds-tiled-bpr78-k19968-m1",
         "lds-tiled-bpr78-k19968-m4",
-        "lds-tiled-bpr78-odd-n517-m6",
+        "lds-tiled-bpr78-odd-n517-m4",
         "splitk-gen-bpr26-m1",
         "splitk-gen-bpr78-m4",
         "splitk-gen-bpr78-m8",
@@ -1465,6 +1463,7 @@ def test_rdna4_multiwarp_prepared_gemv_policy_exclusions() -> None:
         (1, 2048, 4096, 128, 1),
         (1, 2048, 256, 256, 1),
         (1, 2048, 512, 256, 1),
+        (6, 6656, 19968, 256, 1),
         (8, 4640, 6656, 256, 1),
         (8, 6656, 19968, 256, 2),
     ):
@@ -1481,14 +1480,13 @@ def test_rdna4_multiwarp_prepared_gemv_policy_exclusions() -> None:
         assert "gemv_multiwarp" not in kernels, (rows, out_f, in_f, bs, num_projs)
         assert "gemv_multi_lds" not in kernels, (rows, out_f, in_f, bs, num_projs)
 
-    # Large N > 16384, arbitrary bpr >= 3, and deep-K M <= 6 now plan multi-warp LDS cleanly.
+    # Large N > 16384, arbitrary bpr >= 3, and deep-K M <= 4 now plan multi-warp LDS cleanly.
     for rows, out_f, in_f, num_projs, expected_key in (
         (1, 248320, 2048, 1, "gemv_multiwarp"),
         (1, 202752, 6656, 1, "gemv_multiwarp"),
         (1, 2048, 768, 1, "gemv_multiwarp"),
         (4, 39936, 6656, 1, "gemv_multiwarp"),
         (1, 6656, 19968, 1, "gemv_multiwarp"),
-        (6, 6656, 19968, 1, "gemv_multiwarp"),
         (1, 39936, 6656, 2, "gemv_multi_lds"),
         (4, 13312, 19968, 2, "gemv_multi_lds"),
     ):

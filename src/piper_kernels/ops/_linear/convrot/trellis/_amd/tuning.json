@@ -14,7 +14,7 @@
         {"block_size": 256, "max_rows": 1, "max_n_per_sm": 127, "max_in_features": 4096, "cfg": {"kind": "lds", "num_warps": 8, "rows_per_warp": 1}},
         {"block_size": 256, "max_rows": 1, "cfg": {"kind": "lds", "num_warps": 8, "rows_per_warp": 2}},
         {"block_size": 256, "max_rows": 8, "max_in_features": 4096, "cfg": {"kind": "lds", "num_warps": 8, "rows_per_warp": 1}},
-        {"block_size": 256, "max_rows": 6, "cfg": {"kind": "lds", "num_warps": 16, "rows_per_warp": 1}},
+        {"block_size": 256, "max_rows": 4, "cfg": {"kind": "lds", "num_warps": 16, "rows_per_warp": 1}},
         {"max_n_per_sm": 16, "cfg": {"kind": "wave", "unroll_k": 2, "max_split_k": 8}},
         {"cfg": {"kind": "wave", "unroll_k": 2, "max_split_k": 1}}
       ]
@@ -111,7 +111,17 @@
     "provenance": {
       "source": "manual",
       "gemm": {"source": "autotuned", "gpu": "AMD Radeon RX 9070 XT", "arch": "gfx1201", "torch": "2.15.0+rocm10.2.0", "triton": "3.9.0", "git": "a6f68c68"},
-      "gemv": {"source": "manual"},
+      "gemv": {
+        "source": "autotuned",
+        "gpu": "AMD Radeon RX 9070 XT",
+        "arch": "gfx1201",
+        "torch": "2.15.0+rocm10.2.0",
+        "triton": "3.9.0",
+        "git": "23585c69",
+        "src_hash": "488d4d41c015",
+        "zero_spill": true,
+        "cuda_graph": true
+      },
       "gemv_fused": {
         "source": "autotuned",
         "gpu": "AMD Radeon RX 9070 XT",
@@ -207,10 +217,11 @@
         {"block_size": 256, "max_rows": 6, "max_in_features": 4096, "cfg": {"kind": "lds", "num_warps": 8, "rows_per_warp": 2}},
         {"block_size": 256, "max_rows": 8, "max_in_features": 4096, "cfg": {"kind": "lds", "num_warps": 16, "rows_per_warp": 2}},
         {"block_size": 256, "max_rows": 8, "max_n_per_sm": 16, "cfg": {"kind": "splitk", "warps_k": 8}},
-        {"block_size": 256, "max_rows": 1, "max_n_per_sm": 192, "cfg": {"kind": "lds", "num_warps": 16, "rows_per_warp": 1}},
+        {"block_size": 256, "max_rows": 1, "max_n_per_sm": 192, "cfg": {"kind": "lds", "num_warps": 16}},
         {"block_size": 256, "max_rows": 1, "cfg": {"kind": "lds", "num_warps": 16, "rows_per_warp": 2}},
-        {"block_size": 256, "max_rows": 6, "cfg": {"kind": "lds", "num_warps": 16, "rows_per_warp": 1}},
+        {"block_size": 256, "max_rows": 4, "cfg": {"kind": "lds", "num_warps": 16}},
         {"max_n_per_sm": 4, "cfg": {"kind": "wave", "unroll_k": 4}},
+        {"block_size": 256, "max_rows": 6, "cfg": {"kind": "wave", "unroll_k": 4, "max_split_k": 1}},
         {"block_size": 128, "cfg": {"kind": "wave", "unroll_k": 4, "max_split_k": 1}},
         {"cfg": {"kind": "wave", "max_split_k": 1}}
       ]
