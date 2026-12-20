@@ -283,10 +283,13 @@ def test_mailbox_doorbell_and_exchange_compile_zero_spills(target: GPUTarget, mo
         "scratch_ptrs_ptr": "*i64",
         "fetch_items_ptr": "*i32",
         "evict_items_ptr": "*i32",
+        "slots_ptr": "*i32",
         "num_ops_ptr": "*i32",
         "plan_cap": "i32",
         "slice_start": "i32",
         "slice_len": "i32",
+        "slot_start": "i32",
+        "prom_limit": "i32",
         "tag": "i32",
         "flags": "i32",
         "timeout_ns": "i64",
@@ -300,20 +303,26 @@ def test_mailbox_doorbell_and_exchange_compile_zero_spills(target: GPUTarget, mo
         "max_slabs": "constexpr",
         "has_fetch": "constexpr",
         "has_evict": "constexpr",
+        "has_slots": "constexpr",
         "use_pdl": "constexpr",
         "accelerator_backend": "constexpr",
     }
-    # Verify both default (n_slabs=2, max_slabs=3) and wide multi-slab (n_slabs=5, max_slabs=8).
-    for n_slabs, max_slabs in ((2, 3), (5, 8)):
+    # Verify default (n_slabs=2, max_items=64), wide slabs (5/8), and full 256-bit promoted_mask.
+    for n_slabs, max_items, max_slabs, has_slots in (
+        (2, 64, 3, True),
+        (5, 64, 8, False),
+        (1, 256, 3, True),
+    ):
         doorbell_src = ASTSource(
             cache_kernels.slot_cache_mailbox_doorbell_kernel,
             doorbell_sig,
             constexprs={
                 "n_slabs": n_slabs,
-                "max_items": 64,
+                "max_items": max_items,
                 "max_slabs": max_slabs,
                 "has_fetch": has_fetch,
                 "has_evict": has_evict,
+                "has_slots": has_slots,
                 "use_pdl": use_pdl,
                 "accelerator_backend": target.backend,
             },

@@ -1132,6 +1132,7 @@ def validate_exchange_slabs_inputs(  # noqa: PLR0913 - flat custom_op bidirectio
     tag: int,
     flags: int,
     timeout_ns: int,
+    num_resident: int = 0,
     check_target: bool = True,
 ) -> tuple[tuple[ExchangeSlabOperands, ...], int, int, int, int, int, bool]:
     """Validate all inputs for ``piper_kernels::cache_exchange_slabs_``."""
@@ -1178,6 +1179,7 @@ def validate_exchange_slabs_inputs(  # noqa: PLR0913 - flat custom_op bidirectio
         ("slot_start", slot_start, 0, INT32_MAX),
         ("slice_start", slice_start, 0, INT32_MAX),
         ("slice_len", slice_len, -1, INT32_MAX),
+        ("num_resident", num_resident, 0, INT32_MAX),
     ):
         validate_int_in_range(val, name=name, minimum=lo, maximum=hi)
 

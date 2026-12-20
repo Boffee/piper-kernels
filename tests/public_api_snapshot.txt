@@ -59,11 +59,12 @@ def update_sparse_indexer_keys_(raw_keys: torch.Tensor, cache: SparseIndexerKeyC
 [piper_kernels.cache]
 type CachePolicy = Literal['ewma', 's3_fifo']
 class ExchangePlan:
-  def __init__(self, num_ops: torch.Tensor, slot_ids: torch.Tensor | None = None, fetch_items: torch.Tensor | None = None, evict_items: torch.Tensor | None = None, src_indices: torch.Tensor | None = None, dst_slots: torch.Tensor | None = None) -> None
+  def __init__(self, num_ops: torch.Tensor, slot_ids: torch.Tensor | None = None, fetch_items: torch.Tensor | None = None, evict_items: torch.Tensor | None = None, src_indices: torch.Tensor | None = None, dst_slots: torch.Tensor | None = None, num_resident: int | None = None) -> None
   field dst_slots: torch.Tensor | None
   field evict_items: torch.Tensor | None
   field fetch_items: torch.Tensor | None
   field num_ops: torch.Tensor
+  field num_resident: int | None
   field slot_ids: torch.Tensor | None
   field src_indices: torch.Tensor | None
 class HostMailbox:
@@ -76,7 +77,7 @@ class HostMailbox:
   property status -> torch.Tensor
   property timeout_ns -> int
 class HostMailboxSpecs:
-  def __init__(self, num_slots: int, max_items: int, max_slabs: int, alignment_bytes: int, slot_bytes: int, ring_bytes: int, state_shape: tuple[int], state_dtype: torch.dtype, scratch_ptrs_shape: tuple[int, int], scratch_ptrs_dtype: torch.dtype, off_req_seq: int, off_num_fetch: int, off_num_evict: int, off_num_slabs: int, off_tag: int, off_flags: int, off_ack_seq: int, off_status: int, off_done_seq: int, off_free_gen: int, off_fetch_items: int, off_evict_items: int, off_src_ptrs: int, off_dst_ptrs: int) -> None
+  def __init__(self, num_slots: int, max_items: int, max_slabs: int, alignment_bytes: int, slot_bytes: int, ring_bytes: int, state_shape: tuple[int], state_dtype: torch.dtype, scratch_ptrs_shape: tuple[int, int], scratch_ptrs_dtype: torch.dtype, off_req_seq: int, off_num_fetch: int, off_num_evict: int, off_num_slabs: int, off_tag: int, off_flags: int, off_promoted_mask: int, off_ack_seq: int, off_status: int, off_done_seq: int, off_free_gen: int, off_fetch_items: int, off_evict_items: int, off_src_ptrs: int, off_dst_ptrs: int) -> None
   field alignment_bytes: int
   field max_items: int
   field max_slabs: int
@@ -91,6 +92,7 @@ class HostMailboxSpecs:
   field off_num_evict: int
   field off_num_fetch: int
   field off_num_slabs: int
+  field off_promoted_mask: int
   field off_req_seq: int
   field off_src_ptrs: int
   field off_status: int
@@ -131,7 +133,7 @@ class SlotDirectorySpecs:
   field policy: CachePolicy
   field tensors: dict[str, tuple[tuple[int, ...], torch.dtype]]
 def cache_build_wave_map_(plan: ExchangePlan, directory: SlotDirectory, wave: int, *, out: torch.Tensor | None = None, double_buffer: bool = False) -> torch.Tensor
-def cache_exchange_slabs_(slabs: Sequence[torch.Tensor], mailbox: HostMailbox, *, plan: ExchangePlan | None = None, num_ops: torch.Tensor | None = None, fetch_items: torch.Tensor | None = None, evict_items: torch.Tensor | None = None, put_sources: Sequence[torch.Tensor] | None = None, src_indices: torch.Tensor | None = None, slot_offsets: Sequence[torch.Tensor | None] | None = None, slot_bytes: Sequence[int] | None = None, item_bytes: Sequence[torch.Tensor | None] | None = None, slots: torch.Tensor | None = None, slot_start: int = 0, slice_start: int = 0, slice_len: int | None = None, tag: int = 0, flags: int = 0, timeout_ns: int | None = None) -> None
+def cache_exchange_slabs_(slabs: Sequence[torch.Tensor], mailbox: HostMailbox, *, plan: ExchangePlan | None = None, num_ops: torch.Tensor | None = None, fetch_items: torch.Tensor | None = None, evict_items: torch.Tensor | None = None, put_sources: Sequence[torch.Tensor] | None = None, src_indices: torch.Tensor | None = None, slot_offsets: Sequence[torch.Tensor | None] | None = None, slot_bytes: Sequence[int] | None = None, item_bytes: Sequence[torch.Tensor | None] | None = None, slots: torch.Tensor | None = None, slot_start: int = 0, slice_start: int = 0, slice_len: int | None = None, num_resident: int | None = None, tag: int = 0, flags: int = 0, timeout_ns: int | None = None) -> None
 def cache_plan_fetch_(requested_ids: torch.Tensor, directory: SlotDirectory, *, item_offset: int = 0, item_count: int | None = None, promote: bool = True, max_promote: int | None = None, decay: float | None = None, hysteresis: float | None = None, record_evictions: bool = False, out_fetch_items: torch.Tensor | None = None, out_dst_slots: torch.Tensor | None = None, out_evict_items: torch.Tensor | None = None, out_num_ops: torch.Tensor | None = None) -> ExchangePlan
 def cache_plan_put_(item_ids: torch.Tensor, directory: SlotDirectory, *, item_offset: int = 0, item_count: int | None = None, admit: bool = True, out_src_indices: torch.Tensor | None = None, out_dst_slots: torch.Tensor | None = None, out_evict_items: torch.Tensor | None = None, out_num_ops: torch.Tensor | None = None) -> ExchangePlan
 def cache_plan_waves_(requested_ids: torch.Tensor, directory: SlotDirectory, *, item_offset: int = 0, item_count: int | None = None, update_stats: bool = True, decay: float = 0.99, out_fetch_items: torch.Tensor | None = None, out_num_ops: torch.Tensor | None = None) -> ExchangePlan
@@ -425,7 +427,7 @@ module weights -> piper_kernels.weights
 
 [custom_ops]
 piper_kernels::cache_build_wave_map_(Tensor fetch_items, Tensor num_ops, Tensor(a2!) wave_to_slot, SymInt num_resident, SymInt num_scratch, SymInt slot_base, SymInt wave, bool double_buffer=False) -> ()
-piper_kernels::cache_exchange_slabs_(Tensor(a0!)[] slabs, Tensor ring_ptr, Tensor(a2!) mailbox_state, Tensor(a3!) scratch_ptrs, Tensor[] put_sources, Tensor?[] slot_offsets, SymInt[] slot_bytes, Tensor?[] item_bytes, Tensor? fetch_items, Tensor? evict_items, Tensor? slots, Tensor? src_indices, Tensor num_ops, SymInt num_ring_slots, SymInt max_items, SymInt max_slabs, SymInt slot_start, SymInt slice_start, SymInt slice_len, SymInt tag, SymInt flags, SymInt timeout_ns) -> ()
+piper_kernels::cache_exchange_slabs_(Tensor(a0!)[] slabs, Tensor ring_ptr, Tensor(a2!) mailbox_state, Tensor(a3!) scratch_ptrs, Tensor[] put_sources, Tensor?[] slot_offsets, SymInt[] slot_bytes, Tensor?[] item_bytes, Tensor? fetch_items, Tensor? evict_items, Tensor? slots, Tensor? src_indices, Tensor num_ops, SymInt num_ring_slots, SymInt max_items, SymInt max_slabs, SymInt slot_start, SymInt slice_start, SymInt slice_len, SymInt tag, SymInt flags, SymInt timeout_ns, SymInt num_resident=0) -> ()
 piper_kernels::cache_plan_fetch_(Tensor requested_ids, Tensor(a1!) item_to_slot, Tensor(a2!) slot_to_item, Tensor(a3!) scratch_items, Tensor(a4!) ewma, Tensor(a5!) ewma_state, Tensor? item_tier, Tensor? tier_ranges, Tensor(a8!) out_fetch_items, Tensor(a9!) out_dst_slots, Tensor(a10!)? out_evict_items, Tensor(a11!) out_num_ops, SymInt slot_base, SymInt item_offset, SymInt item_count, bool promote, SymInt max_promote, float decay, float hysteresis) -> Tensor
 piper_kernels::cache_plan_s3_fifo_fetch_(Tensor requested_ids, Tensor(a1!) item_to_slot, Tensor(a2!) slot_to_item, Tensor(a3!) scratch_items, Tensor(a4!) step, Tensor(a5!) s3_state, Tensor(a6!) s3_flags, Tensor(a7!) s3_stamp, Tensor(a8!) out_fetch_items, Tensor(a9!) out_dst_slots, Tensor(a10!)? out_evict_items, Tensor(a11!) out_num_ops, SymInt slot_base, SymInt item_offset, SymInt item_count, bool promote, SymInt max_promote) -> Tensor
 piper_kernels::cache_plan_s3_fifo_put_(Tensor item_ids, Tensor(a1!) item_to_slot, Tensor(a2!) slot_to_item, Tensor(a3!) scratch_items, Tensor(a4!) step, Tensor(a5!) s3_state, Tensor(a6!) s3_flags, Tensor(a7!) s3_stamp, Tensor(a8!) out_src_indices, Tensor(a9!) out_dst_slots, Tensor(a10!) out_evict_items, Tensor(a11!) out_num_ops, SymInt slot_base, SymInt item_offset, SymInt item_count, bool admit) -> Tensor

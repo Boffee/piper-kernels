@@ -338,6 +338,7 @@ def _pack_fetch_plan_outputs(
     out_bufs: tuple[
         torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None
     ],
+    num_resident: int,
     device: torch.device,
 ) -> ExchangePlan:
     fetch_out, dst_out, evict_out = plans
@@ -362,6 +363,7 @@ def _pack_fetch_plan_outputs(
         fetch_items=m_pad,
         evict_items=ev_pad,
         dst_slots=d_pad,
+        num_resident=num_resident,
     )
 
 
@@ -451,6 +453,7 @@ def _s3_fifo_plan_fetch_reference_(  # noqa: PLR0913 - mirrors public cache_plan
         max_plan=max_plan,
         record_evictions=record_evictions,
         out_bufs=(out_fetch_items, out_dst_slots, out_evict_items, out_num_ops),
+        num_resident=directory.num_resident,
         device=dev,
     )
 
@@ -540,6 +543,7 @@ def cache_plan_put_reference_(
         evict_items=e_pad,
         src_indices=s_pad,
         dst_slots=d_pad,
+        num_resident=directory.num_resident,
     )
 
 
@@ -839,6 +843,7 @@ def cache_plan_fetch_reference_(  # noqa: PLR0913 - mirrors public cache_plan_fe
         max_plan=max_plan,
         record_evictions=record_evictions,
         out_bufs=(out_fetch_items, out_dst_slots, out_evict_items, out_num_ops),
+        num_resident=directory.num_resident,
         device=dev,
     )
 
@@ -914,7 +919,7 @@ def cache_plan_waves_reference_(
         misses + [-1] * (max_cap - n_m), out=out_fetch_items, device=dev
     )
     n_t = _copy_or_return_plan_tensor([n_m], out=out_num_ops, device=dev)
-    return ExchangePlan(num_ops=n_t, fetch_items=m_pad)
+    return ExchangePlan(num_ops=n_t, fetch_items=m_pad, num_resident=directory.num_resident)
 
 
 def cache_build_wave_map_reference_(

@@ -172,7 +172,10 @@ caller's host polling worker:
   requires coherent host visibility over PCIe.
 - **Cacheline 0 (GPU → CPU):** `req_seq: int64` (offset 0, release-store after writing header
   and item IDs), `num_fetch: int32` (8), `num_evict: int32` (12), `num_slabs: int32` (16),
-  `tag: int32` (20), `flags: int32` (24).
+  `tag: int32` (20), `flags: int32` (24), `promoted_mask: uint64[4]` (offset 32,
+  `specs.off_promoted_mask`, packed into Cacheline 0 padding with 0 extra bytes in `slot_bytes`
+  and 0 extra PCIe traffic; bit `i` = `(promoted_mask[i >> 6] >> (i & 63)) & 1` is set iff
+  `fetch_items[i]` landed in a resident slot `< num_resident`).
 - **Cacheline 1 (CPU → GPU):** `ack_seq: int64` (offset 64, release-store after populating
   `src_ptrs`/`dst_ptrs` and `status`), `status: int32` (72, `0` = OK, nonzero = error sentinel;
   on nonzero `status`, the GPU latches `mailbox.status` and short-circuits without executing
@@ -215,11 +218,19 @@ caller's host polling worker:
   `mailbox.specs.max_items`, `cache_exchange_slabs_` automatically chunks the transfer across
   back-to-back `max_items` slices without truncating (unused trailing chunks exit on GPU with
   zero host wakeups).
+- **Single-stream `HostMailbox` ownership:** Each `HostMailbox` owns one GPU `state[4]` and one
+  `scratch_ptrs` buffer, so concurrent GPU streams must each own their own `HostMailbox`.
+  `num_slots >= 2` pipelines consecutive exchanges on that single stream against CPU
+  post-`done_seq` cleanup (bounce drain / pin release) on earlier ring slots.
 - **Exclusive ownership of resident vs. scratch slots:** In `cache_plan_fetch_`, promoted items
   receive local slots `< directory.num_resident` while temporary scratch spill items receive
-  slots `>= directory.num_resident` (and always report `evict_items[i] == -1`). Exclusive
-  host stores must retain copies of scratch-loaded items and only release host ownership when
-  items are promoted to resident slots.
+  slots `>= directory.num_resident` (and always report `evict_items[i] == -1`). `ExchangePlan`
+  carries `num_resident` automatically into `cache_exchange_slabs_` (or pass `num_resident=`
+  explicitly for raw tensors), which sets bit `i` in Cacheline 0 `promoted_mask` iff
+  `fetch_items[i]` landed in a resident slot. Exclusive host stores must keep `src_ptrs` alive
+  through `ack_seq` → `done_seq` and, upon observing `done_seq` (with `status == 0`), release
+  `fetch_items[i]` iff bit `i` of `promoted_mask` is `1` (covering both swaps and promotions
+  into empty resident slots) and retain `fetch_items[i]` iff bit `i` is `0` (temporary scratch).
 - **Lifecycle resets:** `clear_scratch_()` clears scratch mappings while keeping resident slots
   and policy state intact; `reset_scores_()` resets policy scores/stamps/ghost state while
   keeping residency intact; `reset_()` clears all mappings and resets policy state.

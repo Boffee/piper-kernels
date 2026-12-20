@@ -35,6 +35,7 @@ from ..contracts import (
     HOST_MAILBOX_OFF_NUM_EVICT,
     HOST_MAILBOX_OFF_NUM_FETCH,
     HOST_MAILBOX_OFF_NUM_SLABS,
+    HOST_MAILBOX_OFF_PROMOTED_MASK,
     HOST_MAILBOX_OFF_REQ_SEQ,
     HOST_MAILBOX_OFF_STATUS,
     HOST_MAILBOX_OFF_TAG,
@@ -46,6 +47,7 @@ _OFF_NUM_EVICT = tl.constexpr(HOST_MAILBOX_OFF_NUM_EVICT)
 _OFF_NUM_SLABS = tl.constexpr(HOST_MAILBOX_OFF_NUM_SLABS)
 _OFF_TAG = tl.constexpr(HOST_MAILBOX_OFF_TAG)
 _OFF_FLAGS = tl.constexpr(HOST_MAILBOX_OFF_FLAGS)
+_OFF_PROMOTED_MASK = tl.constexpr(HOST_MAILBOX_OFF_PROMOTED_MASK)
 _OFF_ACK_SEQ = tl.constexpr(HOST_MAILBOX_OFF_ACK_SEQ)
 _OFF_STATUS = tl.constexpr(HOST_MAILBOX_OFF_STATUS)
 _OFF_DONE_SEQ = tl.constexpr(HOST_MAILBOX_OFF_DONE_SEQ)
@@ -328,16 +330,57 @@ def _exchange_slab_tile(
 
 
 @triton.jit
+def _store_promoted_mask(
+    slot_u8,
+    slots_ptr,
+    fi,
+    ioffs,
+    in_slice,
+    plan_idx,
+    slot_start,
+    prom_limit,
+    any_fetch,
+    max_items: tl.constexpr,
+    has_fetch: tl.constexpr,
+    has_slots: tl.constexpr,
+):
+    """Pack 256-bit promoted_mask (uint64[4]) into Cacheline 0 offsets 32..63."""
+    is_prom = tl.zeros((max_items,), dtype=tl.int1)
+    if has_fetch and ((any_fetch != 0) & (prom_limit > 0)):
+        slot_v = (
+            tl.load(slots_ptr + plan_idx, mask=in_slice, other=-1)
+            if has_slots
+            else (tl.cast(slot_start, tl.int32) + ioffs)
+        )
+        is_prom = in_slice & (fi >= 0) & (slot_v >= 0) & (slot_v < prom_limit)
+    pm_ptr = (slot_u8 + _OFF_PROMOTED_MASK).to(tl.pointer_type(tl.uint64))
+    word_idx = ioffs >> 6
+    bit_val = tl.cast(1, tl.uint64) << (ioffs & 63).to(tl.uint64)
+    for w in tl.static_range(4):
+        if w * 64 < max_items:
+            w_mask = tl.sum(
+                tl.where(is_prom & (word_idx == w), bit_val, tl.cast(0, tl.uint64)),
+                axis=0,
+            )
+        else:
+            w_mask = tl.cast(0, tl.uint64)
+        tl.store(pm_ptr + w, w_mask, cache_modifier=".cs")
+
+
+@triton.jit
 def slot_cache_mailbox_doorbell_kernel(
     ring_ptr_ptr,
     state_ptr,
     scratch_ptrs_ptr,
     fetch_items_ptr,
     evict_items_ptr,
+    slots_ptr,
     num_ops_ptr,
     plan_cap,
     slice_start,
     slice_len,
+    slot_start,
+    prom_limit,
     tag,
     flags,
     timeout_ns,
@@ -351,6 +394,7 @@ def slot_cache_mailbox_doorbell_kernel(
     max_slabs: tl.constexpr,
     has_fetch: tl.constexpr,
     has_evict: tl.constexpr,
+    has_slots: tl.constexpr,
     use_pdl: tl.constexpr,
     accelerator_backend: tl.constexpr,
 ):
@@ -413,6 +457,20 @@ def slot_cache_mailbox_doorbell_kernel(
     )
     tl.store((slot_u8 + _OFF_TAG).to(tl.pointer_type(tl.int32)), tag, cache_modifier=".cs")
     tl.store((slot_u8 + _OFF_FLAGS).to(tl.pointer_type(tl.int32)), flags, cache_modifier=".cs")
+    _store_promoted_mask(
+        slot_u8,
+        slots_ptr,
+        fi,
+        ioffs,
+        in_slice,
+        plan_idx,
+        slot_start,
+        prom_limit,
+        any_fetch,
+        max_items,
+        has_fetch,
+        has_slots,
+    )
 
     if has_fetch and (any_fetch != 0):
         tl.store(
