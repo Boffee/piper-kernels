@@ -9,7 +9,7 @@ from typing import Literal
 
 import torch
 
-from piper_kernels._validation import INT64_MAX, check_tensor_mutability, tensors_may_overlap
+from piper_kernels._validation import INT64_MAX, check_tensor_mutability
 
 from ._slot_cache.contracts import (
     HOST_MAILBOX_ALIGNMENT,
@@ -723,53 +723,38 @@ class SlotDirectory:
                 "SlotDirectory.copy_scores_from_ requires a SlotDirectory, "
                 f"got {type(other).__name__}"
             )
-        if self.policy != "ewma":
+        if self.policy != "ewma" or other.policy != "ewma":
             raise ValueError(
-                f"SlotDirectory.copy_scores_from_ is only supported for policy='ewma', "
-                f"got {self.policy!r}"
-            )
-        if other.policy != "ewma":
-            raise ValueError(
-                "SlotDirectory.copy_scores_from_ requires source policy='ewma', "
-                f"got {other.policy!r}"
+                "SlotDirectory.copy_scores_from_ is only supported for policy='ewma', "
+                f"got dst={self.policy!r}, src={other.policy!r}"
             )
         if self.num_items != other.num_items:
             raise ValueError(
-                f"SlotDirectory.copy_scores_from_: num_items mismatch "
+                "SlotDirectory.copy_scores_from_: num_items mismatch "
                 f"({self.num_items} != {other.num_items})"
             )
         if self.device != other.device:
             raise ValueError(
-                f"SlotDirectory.copy_scores_from_: device mismatch "
+                "SlotDirectory.copy_scores_from_: device mismatch "
                 f"({self.device} != {other.device})"
             )
         dst_ewma, dst_state = self._policy_tensors
         src_ewma, src_state = other._policy_tensors
-        dst_inv = dst_state[1:2]
-        src_inv = src_state[1:2]
+        reject_autograd(dst_ewma, src_ewma, operator="SlotDirectory.copy_scores_from_")
         fake = is_fake_or_compiling((dst_ewma, dst_state, src_ewma, src_state))
-        if not fake and self.device.type != "meta":
+        if not fake:
             check_tensor_mutability(dst_ewma, name="ewma")
             check_tensor_mutability(dst_state, name="ewma_state")
         if self is other:
             return
-        if not fake and self.device.type != "meta":
-            if tensors_may_overlap(dst_ewma, src_state) or tensors_may_overlap(dst_state, src_ewma):
-                raise ValueError("SlotDirectory.copy_scores_from_: overlapping score storage")
-            if (
-                tensors_may_overlap(dst_ewma, src_ewma)
-                and dst_ewma.data_ptr() != src_ewma.data_ptr()
-            ):
-                raise ValueError("SlotDirectory.copy_scores_from_: partial overlap in ewma storage")
-            if (
-                tensors_may_overlap(dst_state, src_state)
-                and dst_state.data_ptr() != src_state.data_ptr()
-            ):
-                raise ValueError(
-                    "SlotDirectory.copy_scores_from_: partial overlap in ewma_state storage"
-                )
+        validate_cache_storage_disjoint(
+            directories=(("ewma", dst_ewma), ("ewma_state", dst_state)),
+            device_slabs=(),
+            offsets=(("other.ewma", src_ewma), ("other.ewma_state", src_state)),
+            is_fake=fake,
+        )
         dst_ewma.copy_(src_ewma)
-        dst_inv.copy_(src_inv)
+        dst_state[1:2].copy_(src_state[1:2])
 
     def reset_(self) -> None:
         """Reset policy state and clear both scratch and resident slot mappings."""
