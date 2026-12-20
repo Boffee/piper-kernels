@@ -29,10 +29,10 @@ without Inductor FX passes.
 ### One operator call, top to bottom
 
 1. **Front door (`ops.py`):** Public signature, docstring, and `custom_op` / `register_fake`.
-2. **Bouncer (`validation.py`):** Validates shapes, dtypes, devices, and aliasing once in Python.
+2. **Bouncer (`validation.py`) & contracts (`contracts.py`):** Validates shapes, dtypes, devices, and aliasing once in Python against vendor-neutral input/plan types.
 3. **Orchestration (`dispatch.py`):** Shared Python chunking, scratch buffers, and coarse vendor routing.
-4. **Vendor backend (`_nvidia/backend.py`, `_amd/backend.py`) & tuning (`tuning.py`):** Single vendor entry point plus Triton-free GPU schedule selection.
-5. **Compute kernels (`kernels/`, `_nvidia/`, `_amd/`):** Triton/Gluon kernels wrapped in `device_context`.
+4. **Vendor backend (`_nvidia/backend.py`, `_amd/backend.py`) & tuning (`tuning.py`/`tuning.json`):** Single vendor entry point plus Triton-free GPU schedule selection.
+5. **Launch & compute (`launch.py`, `kernels/`, `_nvidia/kernels/`, `_amd/kernels/`):** Thin `device_context` launchers invoking pure Triton/Gluon kernels.
 
 ### Where things live today
 
@@ -45,15 +45,52 @@ without Inductor FX passes.
 | `cache/` | Host-less GPU slot directories (`SlotDirectory` with `policy="ewma"` / `"s3_fifo"`, `slot_directory_storage_specs`, unified `ExchangePlan`, `cache_plan_fetch_`, `cache_plan_put_`, `cache_plan_waves_`, `cache_build_wave_map_`) and GPU↔CPU `HostMailbox` bidirectional slab exchange (`HostMailbox`, `HostMailboxSpecs`, `host_mailbox_specs`, `cache_exchange_slabs_`) | Self-contained Layer 1 domain (depends only on Layer 0). |
 | Layer 0 (`_*`) | Triton runtime/targets & collective primitives, SymFloat-safe `_validation.py`, residual add, generalized RMSNorm, input activations, stochastic rounding | Put shared boundary helpers and cross-feature `@triton.jit` fusion primitives here. |
 
-## Task guides (open only what you need)
+## Guides and documentation ownership
 
-| When you are… | Open |
+Edit in place with one owner per explanation; keep implementation plans, branch names, and
+review logs out of docs.
+
+| Document | Owns |
 |---|---|
-| Adding or changing an operator, layout, or validation | [Writing operators](dev/writing-ops.md) |
-| Splitting or tuning NVIDIA vs. AMD kernels | [Accelerators & tuning](dev/accelerators.md) |
-| Writing tests or debugging a kernel failure | [Testing & debugging](dev/testing-and-bugs.md) |
-| Setting up CUDA, ROCm, or compiler caches | [Environments](environments.md) |
-| Measuring speed/quality or running offline tuners | [Benchmarks](../benchmarks/README.md) |
+| [README.md](../README.md) | Package overview, supported accelerators, quick start, doc map |
+| [AGENTS.md](../AGENTS.md) | Containment tiers, stop-and-ask tripwires, review & validation policy |
+| `docs/development.md` | Repo mental model, doc ownership, review lenses, commands, commit/PR format |
+| [Writing operators](dev/writing-ops.md) | Feature folder layout, parameterization, validation contract, operator PR checklist |
+| [Accelerators & tuning](dev/accelerators.md) | NVIDIA vs. AMD split, 4-role vendor layout, Model C autotuning, target detection |
+| [Testing & debugging](dev/testing-and-bugs.md) | Kernel bug triage, test seams, offline compile gotchas, automated guardrails |
+| [Environments](environments.md) | CUDA/ROCm environment setup, compiler caches, ROCm regression runner |
+| [Benchmarks](../benchmarks/README.md) | Benchmark suite, measurement protocol, offline autotuner CLI |
+| [VERSIONING.md](../VERSIONING.md) | Release policy and public package compatibility boundaries |
+| Other `docs/*.md` | Strictly caller-facing API contracts ([attention](attention.md), [cache](cache.md), [weights](weights.md)) |
+| Module `__init__.py` & symbol docstrings | Internal package maps and operator/storage contracts |
+
+## Reviews
+
+Non-trivial changes finish with a **Pass 1 → blind Pass 2 (Simplify-after-Green)** pass
+(policy and trigger rules in [AGENTS.md](../AGENTS.md#workflow-and-validation)):
+
+1. **Pass 1 (build to green):** implement the change cleanly and pass all relevant checks.
+2. **Blind Pass 2 (Simplify-after-Green):** **zoom out first**—check whether the overall
+   size and machinery fit the Containment Tier and can be solved in less code by deleting
+   speculative abstractions, redundant helpers, or defensive boilerplate. Verify every
+   claim against code before editing; tighten real gaps in tests, guardrails, and doc/link
+   consistency; reject out-of-scope churn; and re-run validation.
+
+Apply these review lenses during Pass 2:
+
+1. **Architecture & Simplicity (always):** verify one-way layer DAG, feature fire doors,
+   vendor walls, concrete ownership over proxy wrappers/speculative abstractions,
+   single-source knobs, and zero quirks pushed into shared core, dead code, or weakened
+   guardrails/tests.
+2. **GPU Correctness & Compile Safety (ops, kernels, `custom_op`s, weight storage):**
+   metadata validated once before mutating caller storage, zero host readbacks or stream
+   syncs on inference/wrap paths, `device_context` on every native launch, `reference.py`
+   parity, `torch.compile(fullgraph=True, dynamic=True)` + `opcheck`, aliasing/guard-region
+   safety, fast-path verification (no silent fallback), and register-spill/SMEM budgets.
+3. **Cross-Vendor Parity (`_nvidia/`, `_amd/`, tuning, shared `dispatch.py`):** shared
+   orchestration stays vendor-agnostic, hardware predicates stay inside
+   `_nvidia/`/`_amd/`/`_triton/`, and `tuning.json` provenance + `validate_tuning`
+   invariants hold across supported NVIDIA and RDNA4 targets.
 
 ## Checks, commits & PRs
 
@@ -64,11 +101,16 @@ uv run pytest
 uv run ruff check .
 uv run ruff format --check .
 uv run pyright
+uv run --no-project --python 3.14 scripts/audit_dependencies.py  # when uv.lock changes
 uv build
 # Regenerate tests/public_api_snapshot.txt after intentional public API or custom_op changes:
 # UPDATE_API_SNAPSHOT=1 uv run pytest tests/architecture
 ```
 
-- **Commits:** Imperative subject `<= 72` chars (no `feat:` prefix), 72-column body explaining why.
-- **PRs:** Lead with a short plain-English TL;DR (problem, design, caller impact), then list checks/hardware used, any unvalidated target/OS, and any change to `_REGISTERED_CUSTOM_OPS` or legacy allowlists.
+- **Supply-chain & CI:** Commit `uv.lock`, install with `--locked`, keep dev/test tools in
+  `[dependency-groups]`, and respect the 7-day cooldown in
+  [`dependabot.yml`](../.github/dependabot.yml) unless patching an active advisory. Run
+  `scripts/audit_dependencies.py` whenever `uv.lock` changes.
+- **Commits:** Conventional Commits (`<type>(<scope>): <imperative subject>` `<= 72` chars, e.g. `feat(ops): ...`, `fix(amd): ...`, `perf(cache): ...`, `refactor(autotune): ...`; add `!` for breaking changes) with a 72-column body explaining *why*.
+- **PRs:** Lead with a short plain-English TL;DR (problem, design, caller impact), then list checks/hardware used, any unvalidated target/OS, and any change to `REGISTERED_CUSTOM_OPS` or legacy allowlists.
 - **Changelog:** Add a 1–2 sentence caller-impact bullet under `## [Unreleased]` in `CHANGELOG.md` for observable API, behavior, numerical, perf, mutation, or storage changes. See [VERSIONING.md](../VERSIONING.md) for releases.

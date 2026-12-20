@@ -8,8 +8,9 @@ Portable PyTorch references define the corresponding numerical operations.
 
 Use the operators directly or install quantized weights in PyTorch modules.
 Applications own model loading, checkpoint naming, and device placement;
-[Piper Offload](https://github.com/Boffee/piper-offload) uses these weight formats
-for its model runtime.
+[Piper Loader](https://github.com/Boffee/piper-loader) and
+[Piper Engine](https://github.com/Boffee/piper-engine) build on these operators
+and weight formats.
 
 ## Supported accelerators
 
@@ -24,9 +25,10 @@ for its model runtime.
     `>= 64 KiB` opt-in shared memory). Checkpoints encoded on NVIDIA run natively on
     both NVIDIA and AMD RDNA4.
 
-CPU and other GPUs are unsupported for quantized compute operators and raise `ValueError`
-before mutating caller-owned outputs, KV pools, or state. Hardware validation covers
-NVIDIA (`sm80`/`sm86`/`sm89`/`sm120`) on Linux and Windows and AMD RX 9070 XT (`gfx1201`) on Linux; see
+CPU and other GPUs are unsupported for GPU compute operators (quantized and GPU-only ops,
+collectives, and slot caches) and raise `ValueError` before mutating caller-owned outputs,
+KV pools, or state. Hardware validation covers NVIDIA (`sm80`/`sm86`/`sm89`/`sm120`) on
+Linux and Windows and AMD RX 9070 XT (`gfx1201`) on Linux; see
 [environments](docs/environments.md) for CUDA/ROCm setup details.
 
 ## Installation
@@ -52,21 +54,17 @@ and requires Triton unconditionally:
   and its matching GPU device packages; see
   [AMD validation coverage](docs/environments.md#rocm).
 
-Quantized compute operators (`piper_kernels.attention`, `piper_kernels.ops`,
-in-place weight updates), GPU-driven Triton collectives
-(`piper_kernels.collectives`), and GPU-driven fixed-slot caches
-(`piper_kernels.cache`) require a [supported GPU](#supported-accelerators)
-and raise `ValueError` on CPU or unsupported GPUs before mutating caller-owned
-outputs, KV pools, or state. Top-level `piper_kernels` exports the five canonical domain
-namespaces (`attention`, `cache`, `collectives`, `ops`, `weights`, with `weights.trellis`
-under `weights`); import operators, containers, and types directly from their owning domain. CPU
-support is retained for weight storage/offload (`ConvRotInt8Tensor.from_hp`,
-`from_quantized`, `from_storage`, `as_storage`, `dequantize`, sharding,
-row-slice planning, pinning), `TrellisKVPagePool` / `trellis_kv_storage_specs`
-host staging, `slot_directory_storage_specs` / `host_mailbox_specs` layout queries,
-`merge_attention_lse`, `sparse_piper_coarse_residual`, row-only
-quantized `F.embedding` lookups (including `mmap` host tables), plain unquantized
-`torch.Tensor` linear/FFN/Conv3D calls, and `meta`/`FakeTensorMode` tracing.
+Top-level `piper_kernels` exports the five canonical domain namespaces
+(`attention`, `cache`, `collectives`, `ops`, `weights`, with `weights.trellis`
+under `weights`); import operators, containers, and types directly from their
+owning domain. CPU support is retained for weight storage/offload
+(`ConvRotInt8Tensor.from_hp`, `from_quantized`, `from_storage`, `as_storage`,
+`dequantize`, sharding, row-slice planning, pinning), `TrellisKVPagePool` /
+`trellis_kv_storage_specs` host staging, `slot_directory_storage_specs` /
+`host_mailbox_specs` layout queries, `merge_attention_lse`,
+`sparse_piper_coarse_residual`, row-only quantized `F.embedding` lookups
+(including `mmap` host tables), plain unquantized `torch.Tensor` linear/FFN/Conv3D
+calls, and `meta`/`FakeTensorMode` tracing.
 
 ## Quick start
 
@@ -89,10 +87,9 @@ print(output.shape)  # torch.Size([1, 128, 2, 64])
 ```
 
 Quantized attention approximates floating-point attention, and fused
-projection/attention operators can change rounding. CPU and unsupported GPUs
-raise `ValueError` (`meta` and CUDA `FakeTensorMode` shape tracing remain
-supported). Measure numerical quality and full-operator latency on your
-workload; see [attention](docs/attention.md) for input and backend support.
+projection/attention operators can change rounding. Measure numerical quality
+and full-operator latency on your workload; see [attention](docs/attention.md)
+for input and backend support.
 
 ## Guides
 

@@ -35,8 +35,8 @@ Match rigor to blast radius, following the one-way layer graph and fire doors en
   folder's `backend.py`/`tuning.py` seam, and keep hardware-arch predicates inside
   `_nvidia/`/`_amd/`). Share API (`ops.py`), validation, `reference.py`, and host
   orchestration (`dispatch.py`) once; freely split vendor entry points (`backend.py`),
-  Triton-free tuning (`tuning.py`), raw ISA (`isa.py`), and
-  perf-critical compute kernels into `_nvidia/` and `_amd/`.
+  Triton-free tuning (`tuning.py`), raw ISA (`kernels/isa.py` or shared vendor toolboxes),
+  and perf-critical compute kernels into `_nvidia/` and `_amd/`.
 
 ## Stop and ask before inventing machinery
 
@@ -53,9 +53,8 @@ Pause and discuss tradeoffs with the user before:
 - Keep each change focused on one concern; core owns reusable ops, generic formats, and
   collectives—no model-specific configs or calibration. Pre-1.0: delete superseded code in
   the same PR; do not add legacy shims or CPU compute fallbacks.
-- Actively look for simplifications during diff review. When a cleaner design goes beyond
-  the current task, present options in tiers (**small local cleanup** vs. **deeper/breaking
-  contract simplification**) with their payoffs for the user to decide.
+- Prefer concrete ownership, narrow single-owner interfaces, and one canonical knob per
+  concept—avoid proxy-forwarding wrappers or redundant runtime fallbacks.
 
 ## Open the guide you need
 
@@ -65,15 +64,32 @@ Pause and discuss tradeoffs with the user before:
 | Add or modify an operator / validation contract | [docs/dev/writing-ops.md](docs/dev/writing-ops.md) |
 | Split or optimize NVIDIA / AMD kernels | [docs/dev/accelerators.md](docs/dev/accelerators.md) |
 | Write tests or debug a kernel bug | [docs/dev/testing-and-bugs.md](docs/dev/testing-and-bugs.md) |
-| Public API contracts | [docs/attention.md](docs/attention.md), [docs/weights.md](docs/weights.md) |
+| Public API contracts | [docs/attention.md](docs/attention.md), [docs/cache.md](docs/cache.md), [docs/weights.md](docs/weights.md) |
 | CUDA / ROCm environment setup & caches | [docs/environments.md](docs/environments.md) |
 
-## Validation
+## Workflow and validation
 
-- Verify public contracts, `reference.py` parity, `torch.compile(fullgraph=True, dynamic=True)`,
-  and *which* GPU kernel actually ran (watch for GPU-side fallbacks); tighten
-  `tests/architecture/` allowlists whenever cleanup lands.
-- Iterate on targeted `pytest` files, then run `uv run ruff check .`,
+- **Bugs & review findings:** Reproduce/verify before editing and fix root cause at its
+  owner by simplifying, generalizing, or deleting the faulty mechanism—not bolting on
+  guards or special cases (additive patches are the rare exception when simplification
+  genuinely cannot resolve the issue). Prove bug fixes with a red-first regression test
+  and check sibling variants for the same root cause.
+- **Reviews (Pass 1 → blind Pass 2):** Once Pass 1 is green on any non-trivial change
+  (features, refactors, kernel/tuning edits, multi-file changes, docs, or guardrails), run
+  a **blind fresh-context Pass 2 (Simplify-after-Green)** subagent given only the task
+  goal, `git diff`, and validation commands—never Pass 1's conversation or rationale—using
+  the [Reviews](docs/development.md#reviews) lenses (always **Architecture & Simplicity**;
+  add **GPU Correctness & Compile Safety** for ops/kernels/`custom_op`s and **Cross-Vendor
+  Parity** for `_nvidia/`/`_amd/`/tuning). Skip Pass 2 only for tiny local edits (do one
+  brief diff self-check). Surface broader cleanups beyond the current task in tiers
+  (**small local cleanup** vs. **deeper/breaking contract simplification**) with payoffs
+  for the user to decide.
+- **Validation:** Verify public contracts, `reference.py` parity,
+  `torch.compile(fullgraph=True, dynamic=True)`, and *which* GPU kernel actually ran
+  (watch for GPU-side fallbacks); tighten `tests/architecture/` allowlists whenever
+  cleanup lands. Iterate on targeted `pytest` files, then run `uv run ruff check .`,
   `uv run ruff format --check .`, `uv run pyright`, `uv run pytest`, and `uv build` once
-  before finishing (skip runtime suites for doc-only changes; verify links and heading
-  anchors instead). Report exact checks, hardware used, and any unvalidated target or OS.
+  before finishing (plus `uv run --no-project --python 3.14 scripts/audit_dependencies.py`
+  whenever `uv.lock` changes; for doc-only changes, run
+  `uv run pytest tests/architecture/test_public_api_and_docs.py` instead). Report exact
+  checks, hardware used, and any unvalidated target or OS.

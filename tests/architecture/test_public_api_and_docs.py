@@ -5,13 +5,17 @@ from __future__ import annotations
 import ast
 import difflib
 import importlib
+import importlib.util
 import inspect
 import os
 import re
+import sys
+import textwrap
 import types
 import typing
 from pathlib import Path
 
+import pytest
 import torch
 
 from ._helpers import (
@@ -283,6 +287,7 @@ def test_public_api_signatures_are_self_contained() -> None:
         "Callable",
         "ClassVar",
         "False",
+        "Generator",
         "Iterator",
         "Literal",
         "Mapping",
@@ -407,41 +412,62 @@ def test_public_api_conventions() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Markdown links & heading anchors
+# Markdown links, heading anchors & code-in-docs hygiene
 # ---------------------------------------------------------------------------
 
+_FENCE_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})(.*)$")
+_INLINE_CODE_RE = re.compile(r"(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)")
 
-def _strip_markdown_code(text: str) -> str:
-    lines: list[str] = []
+
+def _scan_markdown_fences(text: str) -> tuple[list[str], list[tuple[int, str, str]], int | None]:
+    """Return ``(prose_lines, [(start_line, lang, dedented_body)], unclosed_line)``."""
+    prose: list[str] = []
+    blocks: list[tuple[int, str, str]] = []
     fence: tuple[str, int] | None = None
-    for line in text.splitlines():
-        if m := re.match(r"^\s*(`{3,}|~{3,})", line):
-            marker = m.group(1)
-            if fence is None:
-                fence = (marker[0], len(marker))
-                continue
-            if marker[0] == fence[0] and len(marker) >= fence[1]:
-                fence = None
-                continue
+    start_line = 0
+    lang = ""
+    buf: list[str] = []
+
+    for lineno, line in enumerate(text.splitlines(), start=1):
         if fence is None:
-            lines.append(re.sub(r"`[^`]*`", "", line))
-    return "\n".join(lines)
+            match = _FENCE_RE.match(line)
+            if match and not (match.group(1)[0] == "`" and "`" in match.group(2)):
+                marker = match.group(1)
+                fence = (marker[0], len(marker))
+                start_line = lineno
+                info = match.group(2).strip()
+                lang = info.split()[0].lower() if info else ""
+                buf = []
+                prose.append("")
+                continue
+            prose.append(line)
+            continue
+
+        stripped = line.strip()
+        if len(stripped) >= fence[1] and set(stripped) == {fence[0]}:
+            blocks.append((start_line, lang, textwrap.dedent("\n".join(buf))))
+            fence = None
+            buf = []
+        else:
+            buf.append(line)
+        prose.append("")
+
+    return prose, blocks, (start_line if fence is not None else None)
+
+
+def _inline_code_span_text(raw: str) -> str:
+    """Normalize a CommonMark inline code span, unwrapping nested backticks if present."""
+    span = raw.strip()
+    if len(span) >= 2 and span[0] == "`" and span[-1] == "`":
+        span = span.strip("`").strip()
+    return span
 
 
 def _markdown_heading_slugs(text: str) -> set[str]:
+    prose, _, _ = _scan_markdown_fences(text)
     counts: dict[str, int] = {}
     slugs: set[str] = set()
-    fence: tuple[str, int] | None = None
-    for line in text.splitlines():
-        if m := re.match(r"^\s*(`{3,}|~{3,})", line):
-            marker = m.group(1)
-            if fence is None:
-                fence = (marker[0], len(marker))
-            elif marker[0] == fence[0] and len(marker) >= fence[1]:
-                fence = None
-            continue
-        if fence is not None:
-            continue
+    for line in prose:
         if hm := re.match(r"^\s*#{1,6}\s+(.+?)\s*$", line):
             raw = (
                 re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", hm.group(1))
@@ -461,7 +487,9 @@ def _markdown_link_violations(
 ) -> list[str]:
     issues: list[str] = []
     rel_src = md_path.resolve().relative_to(repo_root).as_posix()
-    for match in re.finditer(r"!?\[[^\]]*\]\(([^)]+)\)", _strip_markdown_code(text)):
+    prose, _, _ = _scan_markdown_fences(text)
+    cleaned = "\n".join(_INLINE_CODE_RE.sub("", line) for line in prose)
+    for match in re.finditer(r"!?\[[^\]]*\]\(([^)]+)\)", cleaned):
         target = match.group(1).strip().split()[0].strip("<>")
         if not target or re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", target):
             continue
@@ -472,10 +500,134 @@ def _markdown_link_violations(
             continue
         if anchor and resolved.is_file() and resolved.suffix.lower() == ".md":
             if resolved not in slug_cache:
-                slug_cache[resolved] = _markdown_heading_slugs(resolved.read_text(encoding="utf-8"))
+                slug_cache[resolved] = _markdown_heading_slugs(read_text(resolved))
             if anchor not in slug_cache[resolved]:
                 issues.append(f"{rel_src}: missing anchor #{anchor} in {target!r}")
     return issues
+
+
+def _live_doc_files(repo_root: Path = REPO_ROOT) -> list[Path]:
+    """Return non-changelog Markdown files checked for live Python blocks and symbol refs."""
+    return sorted(
+        {
+            *(p for p in repo_root.glob("*.md") if p.name != "CHANGELOG.md"),
+            *(repo_root / "docs").rglob("*.md"),
+            *(repo_root / "benchmarks").rglob("*.md"),
+            *(repo_root / "src").rglob("*.md"),
+        }
+    )
+
+
+def _broken_pkg_imports_in_tree(
+    tree: ast.AST,
+    *,
+    rel: str,
+    line_offset: int = 0,
+    pkg: str = "piper_kernels",
+) -> list[str]:
+    """Verify every ``import <pkg>...`` / ``from <pkg>... import ...`` resolves via importlib."""
+    prefix = f"{pkg}."
+    broken: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == pkg or alias.name.startswith(prefix):
+                    try:
+                        importlib.import_module(alias.name)
+                    except Exception as exc:
+                        broken.append(f"{rel}:{line_offset + node.lineno}: {alias.name} ({exc})")
+        elif (
+            isinstance(node, ast.ImportFrom)
+            and node.level == 0
+            and node.module
+            and (node.module == pkg or node.module.startswith(prefix))
+        ):
+            lineno = line_offset + node.lineno
+            try:
+                mod = importlib.import_module(node.module)
+            except Exception as exc:
+                broken.append(f"{rel}:{lineno}: {node.module} ({exc})")
+                continue
+            for alias in node.names:
+                if alias.name == "*" or hasattr(mod, alias.name):
+                    continue
+                try:
+                    importlib.import_module(f"{node.module}.{alias.name}")
+                except Exception as exc:
+                    broken.append(f"{rel}:{lineno}: {node.module}.{alias.name} ({exc})")
+    return broken
+
+
+def _expand_backtick_ref_targets(span: str, *, pkg: str) -> list[str]:
+    brace_re = re.compile(rf"^({re.escape(pkg)}(?:\.[A-Za-z_][A-Za-z0-9_]*)*)\.\{{([^}}]+)\}}$")
+    if brace := brace_re.match(span):
+        prefix = brace.group(1)
+        items = [part.strip() for part in brace.group(2).split(",")]
+        if items and all(item.isidentifier() for item in items):
+            return [f"{prefix}.{item}" for item in items]
+        return []
+    head = span.split("(", 1)[0].strip().removesuffix(".*")
+    if head == pkg:
+        return []
+    parts = head.split(".")
+    return [head] if all(part.isidentifier() for part in parts) else []
+
+
+def _resolve_pkg_target(target: str) -> str | None:
+    """Resolve a dotted ``pkg.submod[.Symbol[.attr]]`` path via importlib, returning error text."""
+    parts = target.split(".")
+    mod_len = 0
+    for length in range(1, len(parts) + 1):
+        spec = importlib.util.find_spec(".".join(parts[:length]))
+        if spec is None:
+            break
+        mod_len = length
+        if spec.submodule_search_locations is None:
+            break
+    if mod_len == 0:
+        return f"unknown module {target!r}"
+    try:
+        obj: object = importlib.import_module(".".join(parts[:mod_len]))
+    except Exception as exc:
+        return f"failed to import {'.'.join(parts[:mod_len])!r} ({exc})"
+    for attr in parts[mod_len:]:
+        if not hasattr(obj, attr):
+            return f"missing attribute {attr!r}"
+        obj = getattr(obj, attr)
+    return None
+
+
+def _doc_code_and_ref_violations(
+    doc_path: Path,
+    *,
+    repo_root: Path,
+    pkg: str = "piper_kernels",
+) -> list[str]:
+    """Verify fenced Python blocks and inline ``<pkg>.*`` code spans in one pass."""
+    rel = doc_path.resolve().relative_to(repo_root.resolve()).as_posix()
+    prose, blocks, unclosed = _scan_markdown_fences(read_text(doc_path))
+    errors = [f"{rel}:{unclosed}: unclosed fenced code block"] if unclosed is not None else []
+
+    for start_line, lang, content in blocks:
+        if lang not in ("python", "py"):
+            continue
+        try:
+            tree = ast.parse(content, filename=f"{rel}:{start_line}")
+        except SyntaxError as exc:
+            errors.append(f"{rel}:{start_line + (exc.lineno or 1)}: Python syntax error: {exc.msg}")
+            continue
+        errors.extend(_broken_pkg_imports_in_tree(tree, rel=rel, line_offset=start_line, pkg=pkg))
+
+    prefix = f"{pkg}."
+    for lineno, line in enumerate(prose, start=1):
+        for match in _INLINE_CODE_RE.finditer(line):
+            span = _inline_code_span_text(match.group(2))
+            if not span.startswith(prefix):
+                continue
+            for target in _expand_backtick_ref_targets(span, pkg=pkg):
+                if err := _resolve_pkg_target(target):
+                    errors.append(f"{rel}:{lineno}: stale {pkg} reference `{span}` ({err})")
+    return errors
 
 
 def test_markdown_links_and_anchors(tmp_path: Path) -> None:
@@ -485,17 +637,23 @@ def test_markdown_links_and_anchors(tmp_path: Path) -> None:
     sample_doc = synth_root / "sample.md"
     sample_text = (
         "[ok](target.md#foo-1)\n"
+        "`` `foo [not-a-link](missing.md) ``\n"
         "```md\n[ignored](missing.md)\n```\n"
         "[bad](missing.md) [bad2](target.md#nope)\n"
+        "[multi\nline](missing2.md)\n"
     )
     sample_doc.write_text(sample_text, encoding="utf-8")
-    assert len(_markdown_link_violations(sample_doc, sample_text, synth_root, {})) == 2
+    link_issues = _markdown_link_violations(sample_doc, sample_text, synth_root, {})
+    assert len(link_issues) == 3
+    assert any("missing.md" in err for err in link_issues)
+    assert any("#nope" in err for err in link_issues)
+    assert any("missing2.md" in err for err in link_issues)
 
     repo_root = REPO_ROOT.resolve()
     md_files = sorted(
         {
+            *_live_doc_files(REPO_ROOT),
             *REPO_ROOT.glob("*.md"),
-            *(REPO_ROOT / "docs").rglob("*.md"),
             *(REPO_ROOT / ".github").rglob("*.md"),
         }
     )
@@ -503,11 +661,59 @@ def test_markdown_links_and_anchors(tmp_path: Path) -> None:
     issues = [
         issue
         for md_path in md_files
-        for issue in _markdown_link_violations(
-            md_path, md_path.read_text(encoding="utf-8"), repo_root, slug_cache
-        )
+        for issue in _markdown_link_violations(md_path, read_text(md_path), repo_root, slug_cache)
     ]
     assert not issues, f"Broken Markdown links or heading anchors: {issues}"
+
+
+def test_docs_python_blocks_and_backtick_refs_resolve(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify fenced Python blocks and inline ``piper_kernels.*`` refs stay in sync with src/."""
+    pkg = "_doc_hygiene_test_pkg"
+    (tmp_path / pkg / "ops").mkdir(parents=True)
+    (tmp_path / pkg / "__init__.py").write_text("", encoding="utf-8")
+    (tmp_path / pkg / "ops" / "__init__.py").write_text(
+        "from ._impl import Child, ok\n", encoding="utf-8"
+    )
+    (tmp_path / pkg / "ops" / "_impl.py").write_text(
+        "class Base:\n    def inherited(self) -> None: ...\n"
+        "class Child(Base):\n    def run(self) -> None: ...\n"
+        "def ok() -> int:\n    return 1\n",
+        encoding="utf-8",
+    )
+    sample = tmp_path / "doc.md"
+    sample.write_text(
+        f"Valid: `{pkg}.*`, `{pkg}.ops.{{ok, Child}}`, "
+        f"`{pkg}.ops.Child.run()`, `{pkg}.ops.Child.inherited()`.\n"
+        f"Stale: `{pkg}.ops.ghost`, `{pkg}.ops.Child.missing`, "
+        f"`{pkg}.ops.{{ok, nope}}`, `` `{pkg}.ops.nested_ghost` ``.\n"
+        f"```python\nfrom {pkg}.ops import ok, ghost\n```\n"
+        "```python\ndef broken(:\n```\n",
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    importlib.invalidate_caches()
+    try:
+        synth_errs = _doc_code_and_ref_violations(sample, repo_root=tmp_path, pkg=pkg)
+    finally:
+        for mod_name in [m for m in sys.modules if m == pkg or m.startswith(f"{pkg}.")]:
+            sys.modules.pop(mod_name, None)
+
+    assert len(synth_errs) == 6
+    assert any("ghost" in e and "stale" not in e for e in synth_errs)
+    assert any("syntax error" in e for e in synth_errs)
+    assert any(f"{pkg}.ops.ghost" in e for e in synth_errs)
+    assert any("Child.missing" in e for e in synth_errs)
+    assert any("nope" in e for e in synth_errs)
+    assert any("nested_ghost" in e for e in synth_errs)
+
+    errors = [
+        err
+        for doc in _live_doc_files()
+        for err in _doc_code_and_ref_violations(doc, repo_root=REPO_ROOT)
+    ]
+    assert not errors, "\n".join(errors)
 
 
 # ---------------------------------------------------------------------------
@@ -682,35 +888,9 @@ def test_operator_tests_do_not_import_scripts() -> None:
 def _broken_piper_imports_in_file(path: Path) -> list[str]:
     if "piper_kernels" not in read_text(path):
         return []
-    rel = path.relative_to(REPO_ROOT).as_posix()
-    broken: list[str] = []
-    for node in ast.walk(parse_file_ast(path)):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                if alias.name == "piper_kernels" or alias.name.startswith("piper_kernels."):
-                    try:
-                        importlib.import_module(alias.name)
-                    except Exception as exc:
-                        broken.append(f"{rel}:{node.lineno}: {alias.name} ({exc})")
-        elif (
-            isinstance(node, ast.ImportFrom)
-            and node.level == 0
-            and node.module
-            and (node.module == "piper_kernels" or node.module.startswith("piper_kernels."))
-        ):
-            try:
-                mod = importlib.import_module(node.module)
-            except Exception as exc:
-                broken.append(f"{rel}:{node.lineno}: {node.module} ({exc})")
-                continue
-            for alias in node.names:
-                if alias.name == "*" or hasattr(mod, alias.name):
-                    continue
-                try:
-                    importlib.import_module(f"{node.module}.{alias.name}")
-                except Exception as exc:
-                    broken.append(f"{rel}:{node.lineno}: {node.module}.{alias.name} ({exc})")
-    return broken
+    return _broken_pkg_imports_in_tree(
+        parse_file_ast(path), rel=path.relative_to(REPO_ROOT).as_posix()
+    )
 
 
 def test_scripts_imports_and_rocm_suite_resolve() -> None:

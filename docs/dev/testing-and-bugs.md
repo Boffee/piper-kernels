@@ -23,16 +23,16 @@ Open this guide when writing tests or tracking down a kernel bug or compilation 
 Keep tests narrow, local, and lazily importing backends; share one parametrized suite
 across orthogonal formats and variants instead of cloned test directories.
 
-- **Allowed imports:** Public APIs, feature `reference.py` modules (the single authoritative
-  math oracle—do not duplicate references in `tests/`), feature `contracts.py` public types,
-  `piper_kernels._triton.targets` (`AcceleratorTarget`), and public exports of migrated vendor
-  `tuning/` and `backend.py` seams. Offline kernel-compile suites (`test_*compile*.py`) may also
-  import public `*.kernels` exports (`*_kernel` and `ALL_CAPS` ABI constants) and
-  `piper_kernels._triton.amd_compiler_workarounds` for `ASTSource` / `GluonASTSource` spill and
-  ISA checks; regular functional/runtime tests may not.
-- **Avoid whitebox coupling:** Do not import internal GPU plumbing/dispatch, monkeypatch
-  private globals, assert hardcoded tile tuples, or inspect `src/` ASTs outside
-  `tests/architecture/`. Keep performance timings in `benchmarks/`.
+- **Allowed imports:** Public APIs, canonical feature role seams (`reference.py` as the single
+  authoritative math oracle—do not duplicate references in `tests/`—plus `contracts.py`,
+  `validation.py`, `dispatch.py`, and `ops.py`), Layer 0 facades (including
+  `piper_kernels._triton.targets` and `piper_kernels._triton.amd_compiler_workarounds`), and
+  public vendor `tuning.py`/`tuning/` and `backend.py` seams. Offline kernel-compile suites
+  (`test_*compile*.py`) may also import public `*.kernels` exports (`*_kernel` and `ALL_CAPS`
+  ABI constants) and `*._compile` helpers; regular functional/runtime tests may not.
+- **Avoid whitebox coupling:** Do not import private GPU launch/kernel plumbing (outside
+  `test_*compile*.py`), monkeypatch private globals, assert hardcoded tile tuples, or inspect
+  `src/` ASTs outside `tests/architecture/`. Keep performance timings in `benchmarks/`.
 - **Assert observable invariants:** Fused op in `torch.compile(fullgraph=True,
   dynamic=True)` graph, compile/launch counts, spill/stack/shared-memory budgets, storage
   aliasing/guard regions, and numerical parity against `reference.py`.
@@ -51,19 +51,19 @@ across orthogonal formats and variants instead of cloned test directories.
   workers, and cover distinct codegen paths rather than Cartesian target/flag products
   (don't multiply identical-ISA targets like `gfx1200` and `gfx1201` across every flag).
 - **Hardware markers:** Mark GPU tests with `@pytest.mark.gpu`. CI and pre-commit run
-  portable checks with `CUDA_VISIBLE_DEVICES=""`. Run
+  portable checks with `CUDA_VISIBLE_DEVICES=""` and `-m "not gpu"`. Run
   [`scripts/run_rocm_regressions.py`](../../scripts/run_rocm_regressions.py) for RDNA4
   validation (see [ROCm regressions](../environments.md#rocm-regressions)).
 
-## Automated guardrails (`tests/architecture/`)
+## Automated guardrails (`tests/architecture/` & Ruff)
 
 | Check | What it enforces |
 |---|---|
 | Public surface | Only the 7 declared package `__init__.py` modules are unprefixed; `__all__` is consistent |
 | Closed-world archetypes & roles | Every directory under `src/piper_kernels/` belongs to an explicit archetype; every role module satisfies its declarative `ROLE_SPECS` and positive `ROLE_IMPORT_RULES` |
 | Domain DAG & fire doors | One-way layers (`L0 → weights/collectives/cache → ops → attention`), no Layer 1 peer edges, zero domain-layer or cross-feature `_nvidia/`/`_amd/` violations |
-| Package docs | Every package `__init__.py` carries an overview docstring |
+| Package & doc hygiene | Every package `__init__.py` carries an overview docstring; every Markdown link, heading anchor, fenced Python block, and inline `` `piper_kernels.*` `` reference resolves |
 | `custom_op` manifest & FX ban | All `custom_op`s listed in `REGISTERED_CUSTOM_OPS`; zero Inductor FX passes |
 | Runtime safety | Every native Triton/Gluon launch wrapped in `device_context`; zero inference host readbacks; no raw `math.isfinite`/`isnan`/`isinf` in `src/` |
-| Import hygiene | Zero internal `TYPE_CHECKING` imports in `src/` (external `torch`/`triton` guards in pure-CPU planners/contracts allowed; zero `TYPE_CHECKING` in `scripts/` & `benchmarks/`); zero inline imports (`# noqa: PLC0415`) in `src/` outside sanctioned `dispatch.py` lazy `._nvidia.backend`/`._amd.backend` doors and lazy `torch._dynamo.*`/`torch._functorch.*` compile hooks |
-| Test & script hygiene | No new private-plumbing test imports (exempting `*.reference`, `*.contracts`, `_triton.targets`, public vendor `tuning`/`backend` seams, and public `*.kernels` + `_triton.amd_compiler_workarounds` in `test_*compile*.py`), private monkeypatches, `always_compile`, AST tests, or broken `scripts/` imports |
+| Import & lint hygiene | Zero internal `TYPE_CHECKING` imports in `src/` (external `torch`/`triton` guards in pure-CPU planners/contracts allowed; zero `TYPE_CHECKING` in `scripts/` & `benchmarks/`); zero inline imports (`# noqa: PLC0415`) in `src/` outside sanctioned `dispatch.py` lazy `._nvidia.backend`/`._amd.backend` doors and lazy `torch._dynamo.*`/`torch._functorch.*` compile hooks; zero file-level `# ruff: noqa` in `src/` and zero blanket `# type: ignore` / `# pyright: ignore` comments (Ruff `PGH003`) |
+| Test & script hygiene | No new private-plumbing test imports (exempting blessed role, Layer 0, vendor `tuning`/`backend`, and compile seams above), private monkeypatches, `always_compile`, AST tests, or broken `scripts/` imports |

@@ -10,7 +10,7 @@ import contextlib
 import decimal
 import math
 import numbers
-from collections.abc import Iterator, Sequence
+from collections.abc import Generator, Sequence
 from contextvars import ContextVar
 from typing import cast
 
@@ -242,7 +242,7 @@ class PrevalidationSlot[T]:
         self._var: ContextVar[tuple[tuple[int, ...], T] | None] = ContextVar(name, default=None)
 
     @contextlib.contextmanager
-    def bind(self, tensors: Sequence[torch.Tensor | None], value: T | None) -> Iterator[None]:
+    def bind(self, tensors: Sequence[torch.Tensor | None], value: T | None) -> Generator[None]:
         """Bind ``value`` to ``tensors``' object IDs for one eager ``custom_op`` call."""
         if value is None or torch.compiler.is_compiling():
             yield

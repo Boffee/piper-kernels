@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import sys
 import threading
-from collections.abc import Iterator, Sequence
+from collections.abc import Generator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from typing import Literal
@@ -390,7 +390,7 @@ class CollectiveMailbox:
         return replace(self._default_launch_ctx, timeout_ns=timeout_ns, warmup_only=warmup_only)
 
     @contextmanager
-    def warmup_only(self) -> Iterator[None]:
+    def warmup_only(self) -> Generator[None]:
         """Compile and load collective modules invoked with this mailbox without launching.
 
         While active on the current thread, collective operators using this mailbox

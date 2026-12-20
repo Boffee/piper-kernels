@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import TypeVar
 
 import pytest
 import torch
@@ -38,8 +37,6 @@ from piper_kernels.ops._recurrent.reference import rms_norm_reference
 from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor, QuantizedWeight
 from piper_kernels.weights.trellis import TrellisLayout
 
-_T = TypeVar("_T")
-
 _gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm")
 _trellis_w8a8_skip = pytest.mark.skipif(
     not (sm80_plus_available() or rdna4_available()),
@@ -51,11 +48,11 @@ _int8_gpu_skip = pytest.mark.skipif(
 )
 
 
-def _trellis_w8a8(fn: _T) -> _T:
+def _trellis_w8a8[T](fn: T) -> T:
     return pytest.mark.gpu(_trellis_w8a8_skip(fn))
 
 
-def _int8_gpu(fn: _T) -> _T:
+def _int8_gpu[T](fn: T) -> T:
     return pytest.mark.gpu(_int8_gpu_skip(fn))
 
 
@@ -155,7 +152,7 @@ def _decode_trellis_as_int8(weight: ConvRotTrellisTensor) -> ConvRotInt8Tensor:
     return target
 
 
-def _record_triton_launches(fn: Callable[[], _T]) -> tuple[_T, list[str]]:
+def _record_triton_launches[T](fn: Callable[[], T]) -> tuple[T, list[str]]:
     with capture_triton_launches() as launched:
         result = fn()
     return result, launched
@@ -1406,7 +1403,7 @@ def test_unified_prepare_input_shared_across_linear_ffn_and_moe_gpu(moe_kind: st
     _ = moe_ffn(x, moe_gu, moe_down, topk_ids, topk_weights)
     _ = moe_ffn(prep, moe_gu, moe_down, topk_ids, topk_weights)
 
-    def _count_preps(fn: Callable[[], _T]) -> tuple[_T, int]:
+    def _count_preps[T](fn: Callable[[], T]) -> tuple[T, int]:
         out, launches = _record_triton_launches(fn)
         return out, len([name for name in launches if _is_int8_prep_kernel(name)])
 

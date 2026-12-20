@@ -14,6 +14,26 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
+  dependency-audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+
+      - name: Install Python
+        run: uv python install 3.14
+
+      - name: Audit uv.lock against OSV
+        timeout-minutes: 5
+        run: uv run --no-project --python 3.14 scripts/audit_dependencies.py
+
   validate:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -48,7 +68,11 @@ jobs:
       - name: Check formatting
         run: uv run ruff format --check .
 
+      # Pyright empties its type cache above 90% of the Node heap and can then crash ("Expected
+      # variance to be inferred"). Match the heap limit to the runner's 8 GB so it never flushes.
       - name: Type check
+        env:
+          NODE_OPTIONS: --max-old-space-size=8192
         run: uv run pyright
 
       # Release bumps modify uv.lock / pyproject.toml without changing Triton. Keying the
@@ -88,7 +112,9 @@ jobs:
           restore-keys: |
             triton-v2-${{ runner.os }}-${{ runner.arch }}-py314-triton-${{ steps.triton-version.outputs.triton }}-
 
+      # A step timeout fails the step and keeps its log; the job timeout cancels it and drops it.
       - name: Test portable backends
+        timeout-minutes: 25
         env:
           PIPER_CI_TRACK_TRITON_CACHE: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.triton-cache-main.outputs.cache-hit != 'true' }}
           PIPER_CI_TRITON_USED_KEYS_DIR: ${{ runner.temp }}/triton-used-keys
@@ -100,7 +126,7 @@ jobs:
             export TRITON_CACHE_MANAGER="ci_triton_cache:TrackingFileCacheManager"
             export PIPER_CI_TRITON_TRACK_CACHE_DIR="$TRITON_CACHE_DIR"
           fi
-          uv run --no-sync pytest -m "not gpu" --durations=20
+          uv run --no-sync pytest -m "not gpu" --timeout=600 --durations=20
 
       - name: Prune unused Triton cache entries (main)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.triton-cache-main.outputs.cache-hit != 'true'
@@ -120,6 +146,7 @@ jobs:
         run: |
           uv pip uninstall --python .venv/bin/python piper-kernels
           uv pip install --python .venv/bin/python --no-deps dist/*.whl
+          uv pip check --python .venv/bin/python
           .venv/bin/python -c "import importlib.metadata, pathlib, piper_kernels; p = pathlib.Path(piper_kernels.__file__).resolve(); assert p.is_relative_to(pathlib.Path('.venv').resolve()), p; assert importlib.metadata.version('piper-kernels')"
 
       - name: Upload distributions
@@ -190,8 +217,10 @@ jobs:
           restore-keys: |
             triton-win-v1-${{ runner.os }}-${{ runner.arch }}-py314-triton-${{ steps.triton-windows.outputs.version }}-
 
+      # A step timeout fails the step and keeps its log; the job timeout cancels it and drops it.
       - name: Test Windows Triton and platform integration
         shell: bash
+        timeout-minutes: 20
         env:
           PIPER_CI_TRACK_TRITON_CACHE: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.triton-cache-win-main.outputs.cache-hit != 'true' }}
           PIPER_CI_TRITON_USED_KEYS_DIR: ${{ runner.temp }}/triton-used-keys
@@ -203,7 +232,7 @@ jobs:
             export TRITON_CACHE_MANAGER="ci_triton_cache:TrackingFileCacheManager"
             export PIPER_CI_TRITON_TRACK_CACHE_DIR="$TRITON_CACHE_DIR"
           fi
-          uv run --no-sync pytest tests/triton tests/attention/piper_attention/test_backend.py tests/attention/sparse_piper_attention/test_compile.py -m "not gpu"
+          uv run --no-sync pytest tests/triton tests/attention/piper_attention/test_backend.py tests/attention/sparse_piper_attention/test_compile.py -m "not gpu" --timeout=600
 
       - name: Prune unused Triton cache entries (Windows main)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.triton-cache-win-main.outputs.cache-hit != 'true'
