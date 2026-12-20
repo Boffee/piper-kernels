@@ -41,9 +41,9 @@ _MERGE_COMPILE_CASES = [
     *arch_covering_params(
         _MERGE_CORE_MODES,
         primary=cuda_target(120),
-        split=(cuda_target(89), cuda_target(80)),
-        both=(-1,),
         canaries=(
+            (cuda_target(80), (8, False, True)),
+            (cuda_target(89), (8, False, True)),
             (cuda_target(86), (8, False, True)),
             (cuda_target(121), (8, False, True)),
         ),

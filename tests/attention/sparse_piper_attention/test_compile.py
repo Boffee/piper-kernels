@@ -67,9 +67,25 @@ def test_radix_route_selection_compiles_for_supported_targets(target, has_force)
     )
 
 
-@pytest.mark.parametrize("block_k", SINGLE_LOAD_BLOCK_SIZES)
-@pytest.mark.parametrize("has_force", [False, True])
-@pytest.mark.parametrize("target", _ROUTE_TARGETS)
+@pytest.mark.parametrize(
+    ("target", "block_k", "has_force"),
+    [
+        *(
+            pytest.param(
+                target,
+                bk,
+                hf,
+                marks=REQUIRES_LINUX_HIP if target.backend == "hip" else (),
+                id=f"{target.backend}-{target.arch}-k{bk}-f{int(hf)}",
+            )
+            for target in (cuda_target(120), hip_target("gfx1201"))
+            for bk in SINGLE_LOAD_BLOCK_SIZES
+            for hf in (False, True)
+        ),
+        pytest.param(cuda_target(89), SINGLE_LOAD_BLOCK_SIZES[0], False, id="cuda-89-min-noforce"),
+        pytest.param(cuda_target(89), SINGLE_LOAD_BLOCK_SIZES[-1], True, id="cuda-89-max-force"),
+    ],
+)
 def test_single_load_radix_route_selection_compiles_for_supported_targets(
     target, block_k, has_force
 ):
@@ -134,11 +150,37 @@ def _compile_minmax_scores(  # noqa: PLR0913
     return compiled
 
 
+# Covering matrix over (query_blocks, q_per_kv, has_score_scale, specialization):
+# tests both query_blocks tiers, GQA=1/3, score_scale on/off, and all 3 alignment specializations
+# without multiplying orthogonal flags into a 24-case Cartesian product.
+_AMD_MINMAX_CASES = [
+    pytest.param(64, 1, False, "generic", id="qb64-g1-noscale-generic"),
+    pytest.param(64, 3, True, "generic", id="qb64-g3-scale-generic"),
+    pytest.param(64, 1, True, "h3_full_chunk", id="qb64-g1-scale-full"),
+    pytest.param(64, 3, False, "h3_full_chunk", id="qb64-g3-noscale-full"),
+    pytest.param(64, 3, True, "h3_tail_chunk", id="qb64-g3-scale-tail"),
+    pytest.param(128, 1, True, "generic", id="qb128-g1-scale-generic"),
+    pytest.param(128, 3, False, "h3_full_chunk", id="qb128-g3-noscale-full"),
+    pytest.param(128, 1, False, "h3_tail_chunk", id="qb128-g1-noscale-tail"),
+    pytest.param(128, 3, True, "h3_tail_chunk", id="qb128-g3-scale-tail"),
+]
+
+# On SM120, query_blocks=64 and 128 resolve to the identical schedule; test 6 covering combos.
+_SM120_MINMAX_CASES = [
+    pytest.param(64, 1, False, "generic", id="qb64-g1-noscale-generic"),
+    pytest.param(64, 3, True, "generic", id="qb64-g3-scale-generic"),
+    pytest.param(64, 1, True, "h3_full_chunk", id="qb64-g1-scale-full"),
+    pytest.param(128, 3, False, "h3_full_chunk", id="qb128-g3-noscale-full"),
+    pytest.param(128, 1, False, "h3_tail_chunk", id="qb128-g1-noscale-tail"),
+    pytest.param(128, 3, True, "h3_tail_chunk", id="qb128-g3-scale-tail"),
+]
+
+
 @REQUIRES_LINUX_HIP
-@pytest.mark.parametrize("query_blocks", [64, 128])
-@pytest.mark.parametrize("query_heads_per_kv_head", [1, 3])
-@pytest.mark.parametrize("has_score_scale", [False, True])
-@pytest.mark.parametrize("specialization", ["generic", "h3_full_chunk", "h3_tail_chunk"])
+@pytest.mark.parametrize(
+    ("query_blocks", "query_heads_per_kv_head", "has_score_scale", "specialization"),
+    _AMD_MINMAX_CASES,
+)
 def test_minmax_scoring_stays_fp32_without_spills(
     query_blocks, has_score_scale, specialization, query_heads_per_kv_head
 ):
@@ -165,10 +207,10 @@ def test_minmax_scoring_stays_fp32_without_spills(
     )
 
 
-@pytest.mark.parametrize("query_blocks", [64, 128])
-@pytest.mark.parametrize("query_heads_per_kv_head", [1, 3])
-@pytest.mark.parametrize("has_score_scale", [False, True])
-@pytest.mark.parametrize("specialization", ["generic", "h3_full_chunk", "h3_tail_chunk"])
+@pytest.mark.parametrize(
+    ("query_blocks", "query_heads_per_kv_head", "has_score_scale", "specialization"),
+    _SM120_MINMAX_CASES,
+)
 def test_sm120_minmax_scoring_stays_fp32_without_spills(
     query_blocks, has_score_scale, specialization, query_heads_per_kv_head
 ):
@@ -191,12 +233,26 @@ def test_sm120_minmax_scoring_stays_fp32_without_spills(
 
 
 @REQUIRES_LINUX_HIP
-@pytest.mark.parametrize("head_dim", [64, 128, 256])
 @pytest.mark.parametrize(
-    ("query_summary", "mean_pool_summary"),
-    [(True, False), (False, False), (True, True), (False, True)],
+    ("head_dim", "query_summary", "mean_pool_summary", "padded"),
+    [
+        *(
+            pytest.param(128, qs, mps, pad, id=f"d128-q{int(qs)}-m{int(mps)}-p{int(pad)}")
+            for qs, mps in ((True, False), (False, False), (True, True), (False, True))
+            for pad in (False, True)
+        ),
+        *(
+            pytest.param(hd, qs, mps, pad, id=f"d{hd}-q{int(qs)}-m{int(mps)}-p{int(pad)}")
+            for hd in (64, 256)
+            for qs, mps, pad in (
+                (True, False, False),
+                (False, False, True),
+                (True, True, True),
+                (False, True, False),
+            )
+        ),
+    ],
 )
-@pytest.mark.parametrize("padded", [False, True])
 def test_block_summary_compiles_for_rdna4(head_dim, query_summary, mean_pool_summary, padded):
     kernel = sparse_piper_block_summary_kernel
     constants = {

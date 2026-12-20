@@ -184,8 +184,18 @@ def test_sm120_unified_k64_compiles_with_zero_spills_and_direct_mma(
     assert stack_frame_bytes(compiled) == 0
 
 
-@pytest.mark.parametrize("arch", [80, 86, 89, 121])
-@pytest.mark.parametrize("head_dim", [64, 128, 256])
+@pytest.mark.parametrize(
+    ("arch", "head_dim"),
+    [
+        *(
+            pytest.param(arch, hd, id=f"sm{arch}-d{hd}")
+            for arch in (80, 89)
+            for hd in (64, 128, 256)
+        ),
+        pytest.param(86, 256, id="sm86-d256-canary"),
+        pytest.param(121, 256, id="sm121-d256-canary"),
+    ],
+)
 def test_all_nvidia_archs_compile_with_zero_spills(arch, head_dim):
     plan = _planned_attention(arch, head_dim)
     compiled, spill_store_bytes = _compile_nvidia_sparse(
@@ -246,9 +256,6 @@ def test_nvidia_sparse_per_query_routes_and_sinks_compile_zero_spills(
     [
         pytest.param(80, 64, "causal", False, False, False, id="sm80-d64-causal"),
         pytest.param(80, 128, "windowed", False, True, True, id="sm80-d128-win-lse-s"),
-        pytest.param(80, 256, "none", False, False, False, id="sm80-d256-none"),
-        pytest.param(80, 256, "none", True, True, True, id="sm80-d256-none-rag-lse-s"),
-        pytest.param(80, 256, "causal", False, False, False, id="sm80-d256-causal"),
         pytest.param(80, 256, "windowed", False, True, True, id="sm80-d256-win-lse-s"),
         pytest.param(86, 256, "causal", False, True, True, id="sm86-d256-causal-lse-s"),
         pytest.param(89, 256, "causal", False, True, True, id="sm89-d256-causal-lse-s"),

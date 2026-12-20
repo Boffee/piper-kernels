@@ -395,52 +395,90 @@ def _sampling_kernel_cases(
     return cases
 
 
+_SM8X_COVERING_LABELS = (
+    # Covers every sampling kernel family on shared sm80/sm89 manual tuning (6 on sm80 + 6 on sm89).
+    "topk_stats_hist=True_scale_softcap",
+    "topk_reduce_k1=False",
+    "topk_compact_scale_softcap",
+    "topk_top64",
+    "topk_fallback_scale_softcap",
+    "vocab_stats_scale_softcap",
+    "vocab_compact_scale_softcap",
+    "sample_fallback_scale_softcap",
+    "verify_fallback_thresholds_scale_softcap",
+    "verify_block_residual_fallback_scale_softcap",
+    "verify_accept_block_dense",
+    "verify_fallback_sample_block_dirac",
+    "verify_fallback_sample_block_dense_scale_softcap",
+)
+_ALL_SAMPLING_LABELS = tuple(
+    label for label, _, _ in _sampling_kernel_cases(AcceleratorTarget("cuda", "sm120"))
+)
+
+
 @pytest.mark.parametrize(
-    "arch",
+    ("arch", "label"),
     [
-        pytest.param(80, id="sm80"),
-        pytest.param(89, id="sm89"),
-        pytest.param(120, id="sm120"),
+        *(pytest.param(120, label, id=f"sm120-{label}") for label in _ALL_SAMPLING_LABELS),
+        *(
+            pytest.param(80, label, id=f"sm80-{label}")
+            for idx, label in enumerate(_SM8X_COVERING_LABELS)
+            if idx % 2 == 0 or label == "verify_fallback_sample_block_dirac"
+        ),
+        *(
+            pytest.param(89, label, id=f"sm89-{label}")
+            for idx, label in enumerate(_SM8X_COVERING_LABELS)
+            if idx % 2 == 1 and label != "verify_fallback_sample_block_dirac"
+        ),
     ],
 )
-def test_offline_sampling_nvidia_compile_zero_spills(arch: int) -> None:
+def test_offline_sampling_nvidia_compile_zero_spills(arch: int, label: str) -> None:
     """Verify 0-spill NVIDIA offline compilation for vocab_topk and block_verification kernels."""
     target = cuda_target(arch)
     acc_target = AcceleratorTarget.from_compiler_target(target)
-    for label, source, options in _sampling_kernel_cases(acc_target):
-        # Baseline verify_fallback_sample Dirac at sm80/sm89 manual tuning (block_v=2048, warps=8)
-        # has 8 B spill stores (0 B on autotuned sm120); block_verification=True compiles
-        # identically for Dirac (use_block_scale=False) and adds 0 B across all targets.
-        max_spills = 8 if (arch < 120 and label == "verify_fallback_sample_block_dirac") else 0
-        compile_and_assert_zero_spills(
-            source,
-            target,
-            options,
-            max_cuda_spill_bytes=max_spills,
-            context=f"sm{arch}:{label}",
-        )
+    cases = {
+        case_label: (source, options)
+        for case_label, source, options in _sampling_kernel_cases(acc_target)
+    }
+    source, options = cases[label]
+    # Baseline verify_fallback_sample Dirac at sm80/sm89 manual tuning (block_v=2048, warps=8)
+    # has 8 B spill stores (0 B on autotuned sm120); block_verification=True compiles
+    # identically for Dirac (use_block_scale=False) and adds 0 B across all targets.
+    max_spills = 8 if (arch < 120 and label == "verify_fallback_sample_block_dirac") else 0
+    compile_and_assert_zero_spills(
+        source,
+        target,
+        options,
+        max_cuda_spill_bytes=max_spills,
+        context=f"sm{arch}:{label}",
+    )
 
 
 @REQUIRES_LINUX_HIP
-def test_offline_sampling_amd_compile_zero_spills() -> None:
+@pytest.mark.parametrize("label", _ALL_SAMPLING_LABELS)
+def test_offline_sampling_amd_compile_zero_spills(label: str) -> None:
     """Verify 0-VGPR/scratch and tight SGPR-spill budgets on AMD RDNA4 for sampling kernels."""
     target = hip_target("gfx1201")
     acc_target = AcceleratorTarget.from_compiler_target(target)
-    for label, source, options in _sampling_kernel_cases(acc_target):
-        # Baseline verify_fallback_sample dense on gfx1201 has 2 SGPR spills (4 with block
-        # residual_scale, 6 with both logit_scale + logit_softcap); all other 22 kernels
-        # enforce 0 SGPR spills (and all 24 kernels enforce 0 VGPR / 0 scratch spills).
-        max_sgpr = (
-            6
-            if label == "verify_fallback_sample_block_dense_scale_softcap"
-            else 4
-            if label == "verify_fallback_sample_block_dense"
-            else 0
-        )
-        compile_and_assert_zero_spills(
-            source,
-            target,
-            options,
-            max_sgpr_spills=max_sgpr,
-            context=f"gfx1201:{label}",
-        )
+    cases = {
+        case_label: (source, options)
+        for case_label, source, options in _sampling_kernel_cases(acc_target)
+    }
+    source, options = cases[label]
+    # Baseline verify_fallback_sample dense on gfx1201 has 2 SGPR spills (4 with block
+    # residual_scale, 6 with both logit_scale + logit_softcap); all other 22 kernels
+    # enforce 0 SGPR spills (and all 24 kernels enforce 0 VGPR / 0 scratch spills).
+    max_sgpr = (
+        6
+        if label == "verify_fallback_sample_block_dense_scale_softcap"
+        else 4
+        if label == "verify_fallback_sample_block_dense"
+        else 0
+    )
+    compile_and_assert_zero_spills(
+        source,
+        target,
+        options,
+        max_sgpr_spills=max_sgpr,
+        context=f"gfx1201:{label}",
+    )

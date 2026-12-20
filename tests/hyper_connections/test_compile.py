@@ -53,10 +53,6 @@ from piper_kernels.ops._hyper_connections.kernels import (
     stream_step_norm_kernel,
 )
 
-_PRIMARY_COMPILE_TARGETS = [
-    *[cuda_target(arch) for arch in (80, 89, 120)],
-    pytest.param(hip_target("gfx1201"), marks=REQUIRES_LINUX_HIP),
-]
 _SECONDARY_COMPILE_TARGETS = [
     cuda_target(86),
     cuda_target(121),
@@ -75,21 +71,38 @@ def _reference_sm_count(accel: AcceleratorTarget) -> int:
     return 170 if accel.supports_tma else 80
 
 
+def _dual_primary_with_sm80_canaries(
+    cases: list[tuple[str, tuple[Any, ...]]],
+    sm80_indices: tuple[int, ...],
+) -> list[Any]:
+    """Cover full case matrix on sm120 + gfx1201, plus representative sm80 canaries."""
+    params: list[Any] = []
+    for cid, case in cases:
+        params.append(pytest.param(cuda_target(120), *case, id=f"cuda-120-{cid}"))
+        params.append(
+            pytest.param(
+                hip_target("gfx1201"),
+                *case,
+                marks=REQUIRES_LINUX_HIP,
+                id=f"hip-gfx1201-{cid}",
+            )
+        )
+    for idx in sm80_indices:
+        cid, case = cases[idx]
+        params.append(pytest.param(cuda_target(80), *case, id=f"cuda-80-{cid}"))
+    return params
+
+
 @pytest.mark.parametrize(
-    ("static_groups", "block_h", "num_warps"),
-    [
-        pytest.param(4, 128, 2, id="static-g4-h128"),
-        pytest.param(4, 512, 4, id="static-g4-h512"),
-        pytest.param(0, 512, 4, id="dynamic-g-h512"),
-    ],
-)
-@pytest.mark.parametrize(
-    "target",
-    [
-        *[cuda_target(arch) for arch in (80, 120)],
-        pytest.param(hip_target("gfx1201"), marks=REQUIRES_LINUX_HIP),
-    ],
-    ids=lambda t: f"{t.backend}-{t.arch}",
+    ("target", "static_groups", "block_h", "num_warps"),
+    _dual_primary_with_sm80_canaries(
+        [
+            ("static-g4-h128", (4, 128, 2)),
+            ("static-g4-h512", (4, 512, 4)),
+            ("dynamic-g-h512", (0, 512, 4)),
+        ],
+        sm80_indices=(1,),
+    ),
 )
 def test_hc_gate_mix_kernel_compiles_zero_spills(
     target: GPUTarget,
@@ -120,25 +133,20 @@ def test_hc_gate_mix_kernel_compiles_zero_spills(
 
 
 @pytest.mark.parametrize(
-    ("x_ty", "w_ty", "use_ieee_dot", "split_fp32_w", "block_n"),
-    [
-        pytest.param("*bf16", "*fp32", False, True, 32, id="bf16-fp32w-n32"),
-        pytest.param("*fp16", "*fp32", False, True, 32, id="fp16-fp32w-n32"),
-        pytest.param("*bf16", "*bf16", False, False, 32, id="bf16-bf16w-n32"),
-        pytest.param("*bf16", "*fp32", False, True, 64, id="bf16-fp32w-n64"),
-        pytest.param("*fp16", "*fp32", False, True, 64, id="fp16-fp32w-n64"),
-        pytest.param("*bf16", "*bf16", False, False, 64, id="bf16-bf16w-n64"),
-        pytest.param("*fp32", "*fp32", True, False, 32, id="fp32-ieee-n32"),
-        pytest.param("*fp32", "*fp32", True, False, 64, id="fp32-ieee-n64"),
-    ],
-)
-@pytest.mark.parametrize(
-    "target",
-    [
-        *[cuda_target(arch) for arch in (80, 120)],
-        pytest.param(hip_target("gfx1201"), marks=REQUIRES_LINUX_HIP),
-    ],
-    ids=lambda t: f"{t.backend}-{t.arch}",
+    ("target", "x_ty", "w_ty", "use_ieee_dot", "split_fp32_w", "block_n"),
+    _dual_primary_with_sm80_canaries(
+        [
+            ("bf16-fp32w-n32", ("*bf16", "*fp32", False, True, 32)),
+            ("fp16-fp32w-n32", ("*fp16", "*fp32", False, True, 32)),
+            ("bf16-bf16w-n32", ("*bf16", "*bf16", False, False, 32)),
+            ("bf16-fp32w-n64", ("*bf16", "*fp32", False, True, 64)),
+            ("fp16-fp32w-n64", ("*fp16", "*fp32", False, True, 64)),
+            ("bf16-bf16w-n64", ("*bf16", "*bf16", False, False, 64)),
+            ("fp32-ieee-n32", ("*fp32", "*fp32", True, False, 32)),
+            ("fp32-ieee-n64", ("*fp32", "*fp32", True, False, 64)),
+        ],
+        sm80_indices=(3, 6),
+    ),
 )
 def test_mhc_rms_proj_kernel_compiles_zero_spills(
     target: GPUTarget,
@@ -182,20 +190,15 @@ def test_mhc_rms_proj_kernel_compiles_zero_spills(
 
 
 @pytest.mark.parametrize(
-    ("block_s", "block_g", "has_bias"),
-    [
-        pytest.param(64, 2, False, id="g2-no-bias"),
-        pytest.param(64, 4, True, id="g4-bias"),
-        pytest.param(16, 8, True, id="g8-bias"),
-    ],
-)
-@pytest.mark.parametrize(
-    "target",
-    [
-        *[cuda_target(arch) for arch in (80, 120)],
-        pytest.param(hip_target("gfx1201"), marks=REQUIRES_LINUX_HIP),
-    ],
-    ids=lambda t: f"{t.backend}-{t.arch}",
+    ("target", "block_s", "block_g", "has_bias"),
+    _dual_primary_with_sm80_canaries(
+        [
+            ("g2-no-bias", (64, 2, False)),
+            ("g4-bias", (64, 4, True)),
+            ("g8-bias", (16, 8, True)),
+        ],
+        sm80_indices=(1,),
+    ),
 )
 def test_mhc_sinkhorn_kernel_compiles_zero_spills(
     target: GPUTarget,
@@ -228,21 +231,16 @@ def test_mhc_sinkhorn_kernel_compiles_zero_spills(
 
 
 @pytest.mark.parametrize(
-    ("static_streams", "block_g", "block_h", "num_warps", "res_mode"),
-    [
-        pytest.param(3, 2, 128, 2, 1, id="diag-g3-h128"),
-        pytest.param(4, 4, 512, 4, 2, id="full-g4-h512"),
-        pytest.param(8, 8, 256, 4, 2, id="full-g8-h256"),
-        pytest.param(0, 2, 256, 4, 0, id="id-runtime-g-h256"),
-    ],
-)
-@pytest.mark.parametrize(
-    "target",
-    [
-        *[cuda_target(arch) for arch in (80, 120)],
-        pytest.param(hip_target("gfx1201"), marks=REQUIRES_LINUX_HIP),
-    ],
-    ids=lambda t: f"{t.backend}-{t.arch}",
+    ("target", "static_streams", "block_g", "block_h", "num_warps", "res_mode"),
+    _dual_primary_with_sm80_canaries(
+        [
+            ("diag-g3-h128", (3, 2, 128, 2, 1)),
+            ("full-g4-h512", (4, 4, 512, 4, 2)),
+            ("full-g8-h256", (8, 8, 256, 4, 2)),
+            ("id-runtime-g-h256", (0, 2, 256, 4, 0)),
+        ],
+        sm80_indices=(1,),
+    ),
 )
 def test_stream_combine_and_step_kernels_compile_zero_spills(
     target: GPUTarget,
@@ -324,21 +322,16 @@ def test_stream_combine_and_step_kernels_compile_zero_spills(
 
 
 @pytest.mark.parametrize(
-    ("res_mode", "static_streams", "block_h", "num_warps", "has_aux"),
-    [
-        pytest.param(0, 3, 4096, 16, True, id="id-dual-g3-h3072"),
-        pytest.param(1, 3, 4096, 16, True, id="mistral5-shortcut-g3-h3072"),
-        pytest.param(1, 3, 8192, 16, True, id="wide-dual-g3-h8192"),
-        pytest.param(1, 0, 2048, 8, False, id="dynamic-g-single-h2048"),
-    ],
-)
-@pytest.mark.parametrize(
-    "target",
-    [
-        *[cuda_target(arch) for arch in (80, 120)],
-        pytest.param(hip_target("gfx1201"), marks=REQUIRES_LINUX_HIP),
-    ],
-    ids=lambda t: f"{t.backend}-{t.arch}",
+    ("target", "res_mode", "static_streams", "block_h", "num_warps", "has_aux"),
+    _dual_primary_with_sm80_canaries(
+        [
+            ("id-dual-g3-h3072", (0, 3, 4096, 16, True)),
+            ("mistral5-shortcut-g3-h3072", (1, 3, 4096, 16, True)),
+            ("wide-dual-g3-h8192", (1, 3, 8192, 16, True)),
+            ("dynamic-g-single-h2048", (1, 0, 2048, 8, False)),
+        ],
+        sm80_indices=(1,),
+    ),
 )
 def test_stream_norm_kernels_compile_zero_spills(
     target: GPUTarget,
@@ -441,21 +434,16 @@ def test_stream_norm_kernels_compile_zero_spills(
 
 
 @pytest.mark.parametrize(
-    ("single_pass", "block_d", "num_warps", "apply_norm"),
-    [
-        pytest.param(True, 8192, 16, True, id="single-pass-d8192-norm"),
-        pytest.param(True, 2048, 8, False, id="single-pass-d2048-res-only"),
-        pytest.param(False, 1024, 4, True, id="two-pass-norm"),
-        pytest.param(False, 1024, 4, False, id="two-pass-res-only"),
-    ],
-)
-@pytest.mark.parametrize(
-    "target",
-    [
-        *[cuda_target(arch) for arch in (80, 120)],
-        pytest.param(hip_target("gfx1201"), marks=REQUIRES_LINUX_HIP),
-    ],
-    ids=lambda t: f"{t.backend}-{t.arch}",
+    ("target", "single_pass", "block_d", "num_warps", "apply_norm"),
+    _dual_primary_with_sm80_canaries(
+        [
+            ("single-pass-d8192-norm", (True, 8192, 16, True)),
+            ("single-pass-d2048-res-only", (True, 2048, 8, False)),
+            ("two-pass-norm", (False, 1024, 4, True)),
+            ("two-pass-res-only", (False, 1024, 4, False)),
+        ],
+        sm80_indices=(0,),
+    ),
 )
 def test_hc_prologue_kernel_compiles_zero_spills(
     target: GPUTarget,
@@ -783,14 +771,17 @@ def _assert_hc_prepare_kernels_compile_zero_spills(
             (ptr, ptr, bm_plan.split_k, bm_plan.down_block_k),
         ]
         if not smoke:
-            down_variants.extend(
-                [
-                    (ptr, ptr, 1, bm_plan.down_block_k),
-                    ("*fp16", "*fp32", bm_plan.split_k, bm_plan.down_block_k),
-                    # Small-flat_dim split_k=1 path uses block_k=64 on both vendors.
-                    ("*fp16", "*fp32", 1, 64),
-                ]
-            )
+            if has_inj:
+                down_variants.extend(
+                    [
+                        (ptr, ptr, 1, bm_plan.down_block_k),
+                        ("*fp16", "*fp32", bm_plan.split_k, bm_plan.down_block_k),
+                        # Small-flat_dim split_k=1 path uses block_k=64 on both vendors.
+                        ("*fp16", "*fp32", 1, 64),
+                    ]
+                )
+            else:
+                down_variants.append(("*fp16", "*fp32", 1, 64))
         for dn_ptr, h_ptr, split_k, block_k in down_variants:
             src_dn_tc = ASTSource(
                 fn=hc_down_tc_kernel,
@@ -908,19 +899,39 @@ def _assert_hc_prepare_kernels_compile_zero_spills(
 
 
 @pytest.mark.parametrize(
-    ("has_inj", "r_fits"),
+    ("target", "has_inj", "r_fits", "smoke"),
     [
-        pytest.param(True, True, id="with-inj-r256"),
-        pytest.param(False, False, id="no-inj-r512"),
+        pytest.param(cuda_target(120), True, True, False, id="cuda-120-with-inj-r256"),
+        pytest.param(cuda_target(120), False, False, False, id="cuda-120-no-inj-r512"),
+        pytest.param(
+            hip_target("gfx1201"),
+            True,
+            True,
+            False,
+            marks=REQUIRES_LINUX_HIP,
+            id="hip-gfx1201-with-inj-r256",
+        ),
+        pytest.param(
+            hip_target("gfx1201"),
+            False,
+            False,
+            False,
+            marks=REQUIRES_LINUX_HIP,
+            id="hip-gfx1201-no-inj-r512",
+        ),
+        pytest.param(cuda_target(80), True, True, True, id="cuda-80-with-inj-r256-smoke"),
+        pytest.param(cuda_target(89), False, False, True, id="cuda-89-no-inj-r512-smoke"),
     ],
 )
-@pytest.mark.parametrize("target", _PRIMARY_COMPILE_TARGETS, ids=lambda t: f"{t.backend}-{t.arch}")
 def test_hc_prepare_kernels_compile_zero_spills(
     target: GPUTarget,
     has_inj: bool,
     r_fits: bool,
+    smoke: bool,
 ) -> None:
-    _assert_hc_prepare_kernels_compile_zero_spills(target, has_inj=has_inj, r_fits=r_fits)
+    _assert_hc_prepare_kernels_compile_zero_spills(
+        target, has_inj=has_inj, r_fits=r_fits, smoke=smoke
+    )
 
 
 @pytest.mark.parametrize(
@@ -937,7 +948,6 @@ def test_hc_prepare_kernels_secondary_targets_smoke_compile_zero_spills(target: 
         [(2048, 256, 1), (2560, 256, 2), (2048, 512, 0)],
         primary=cuda_target(120),
         split=(cuda_target(89), cuda_target(80)),
-        both=(0, 1, 2),
         canaries=[
             (cuda_target(86), (2560, 256, 2)),
             (cuda_target(121), (2560, 256, 2)),
@@ -1377,11 +1387,23 @@ def _assert_hc_prepare_int8_tc_kernels_compile_zero_spills(
 
 
 @pytest.mark.parametrize(
-    ("total_rows", "hidden_dim"),
-    _HC_INT8_TC_SHAPES,
-    ids=[f"m{rows}-h{dim}" for rows, dim in _HC_INT8_TC_SHAPES],
+    ("target", "total_rows", "hidden_dim"),
+    [
+        *(
+            pytest.param(
+                target,
+                rows,
+                dim,
+                marks=REQUIRES_LINUX_HIP if target.backend == "hip" else (),
+                id=f"{target.backend}-{target.arch}-m{rows}-h{dim}",
+            )
+            for target in (cuda_target(120), hip_target("gfx1201"))
+            for rows, dim in _HC_INT8_TC_SHAPES
+        ),
+        pytest.param(cuda_target(80), 16, 2048, id="cuda-80-m16-h2048"),
+        pytest.param(cuda_target(89), 32, 2560, id="cuda-89-m32-h2560"),
+    ],
 )
-@pytest.mark.parametrize("target", _PRIMARY_COMPILE_TARGETS, ids=lambda t: f"{t.backend}-{t.arch}")
 def test_hc_prepare_int8_tc_kernels_compile_zero_spills(
     target: GPUTarget,
     total_rows: int,

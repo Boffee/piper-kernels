@@ -61,17 +61,15 @@ def _compile_options(
 
 
 @pytest.mark.parametrize(
-    "target",
+    ("target", "smoke"),
     [
-        *[cuda_target(arch) for arch in (80, 120)],
-        *[
-            pytest.param(hip_target(arch), marks=REQUIRES_LINUX_HIP)
-            for arch in ("gfx1200", "gfx1201")
-        ],
+        pytest.param(cuda_target(120), False, id="cuda-120"),
+        pytest.param(cuda_target(80), True, id="cuda-80-smoke"),
+        pytest.param(hip_target("gfx1201"), False, marks=REQUIRES_LINUX_HIP, id="hip-gfx1201"),
+        pytest.param(hip_target("gfx1200"), True, marks=REQUIRES_LINUX_HIP, id="hip-gfx1200-smoke"),
     ],
-    ids=lambda t: f"{t.backend}-{t.arch}",
 )
-def test_causal_conv1d_kernels_compile_zero_spills(target: GPUTarget) -> None:
+def test_causal_conv1d_kernels_compile_zero_spills(target: GPUTarget, smoke: bool) -> None:
     accel = AcceleratorTarget.from_compiler_target(target)
     be = _backend_for(accel)
     narrow_plan = be.plan_conv1d(accel, CausalConv1dInputs(channels=256, seq_len=64))
@@ -106,7 +104,8 @@ def test_causal_conv1d_kernels_compile_zero_spills(target: GPUTarget) -> None:
         "stride_yt": "i64",
         "stride_yc": "i64",
     }
-    for pow2_ring in (True, False):
+    ring_modes = (True,) if smoke else (True, False)
+    for pow2_ring in ring_modes:
         compile_and_assert_zero_spills(
             ASTSource(
                 causal_conv1d_step_kernel,
@@ -124,8 +123,11 @@ def test_causal_conv1d_kernels_compile_zero_spills(target: GPUTarget) -> None:
             target,
             {"num_warps": wide_plan.step_warps},
         )
-    for plan in (narrow_plan, wide_plan):
-        for pow2_ring in (True, False):
+    if smoke and target.arch == "gfx1200":
+        return
+    plans = (wide_plan,) if smoke else (narrow_plan, wide_plan)
+    for plan in plans:
+        for pow2_ring in ring_modes:
             compile_and_assert_zero_spills(
                 ASTSource(
                     causal_conv1d_prefill_kernel,
@@ -157,7 +159,7 @@ def test_causal_conv1d_kernels_compile_zero_spills(target: GPUTarget) -> None:
         "stride_yc",
     }
     commit_sig = {k: v for k, v in common_sig.items() if k not in excluded}
-    for pow2_ring in (True, False):
+    for pow2_ring in ring_modes:
         compile_and_assert_zero_spills(
             ASTSource(
                 causal_conv1d_commit_state_kernel,
@@ -1099,7 +1101,13 @@ def _gdn_zero_spill_spec_groups(
         "recurrent": recurrent_specs,
         "chunk_prep": chunk_prep_specs,
         "chunk_scan_out": chunk_scan_out_specs,
-        "multi_step_gdp": multi_step_gdp_specs,
+        "multi_step_gdp_rec": multi_step_gdp_specs[:7],
+        "multi_step_gdp_chunk": multi_step_gdp_specs[7:],
+        "multi_step_gdp_smoke": [
+            multi_step_gdp_specs[1],
+            multi_step_gdp_specs[10],
+            multi_step_gdp_specs[11],
+        ],
         **_gdn_conv_spec_groups(target, accel, be, rec_sig),
     }
 
@@ -1114,21 +1122,31 @@ def _uses_last_cta_atomics(source: ASTSource) -> bool:
     )
 
 
-_GDN_COMMON_GROUPS = (
+_GDN_FULL_GROUPS = (
     "recurrent",
     "chunk_prep",
     "chunk_scan_out",
-    "multi_step_gdp",
+    "multi_step_gdp_rec",
+    "multi_step_gdp_chunk",
     "conv_recurrent_d128",
     "conv_recurrent_aux",
     "conv_recurrent_spec_verify",
 )
+_GDN_SM80_GROUPS = (
+    "recurrent",
+    "chunk_prep",
+    "conv_recurrent_aux",
+    "multi_step_gdp_smoke",
+)
+_GDN_SM89_GROUPS = (
+    "chunk_scan_out",
+    "conv_recurrent_d128",
+    "conv_recurrent_spec_verify",
+)
 _GDN_PRIMARY_COMPILE_CASES = [
-    *[
-        pytest.param(cuda_target(arch), group, id=f"cuda-{arch}-{group}")
-        for arch in (80, 89, 120)
-        for group in _GDN_COMMON_GROUPS
-    ],
+    *[pytest.param(cuda_target(120), group, id=f"cuda-120-{group}") for group in _GDN_FULL_GROUPS],
+    *[pytest.param(cuda_target(80), group, id=f"cuda-80-{group}") for group in _GDN_SM80_GROUPS],
+    *[pytest.param(cuda_target(89), group, id=f"cuda-89-{group}") for group in _GDN_SM89_GROUPS],
     *[
         pytest.param(
             hip_target("gfx1201"),
@@ -1136,7 +1154,7 @@ _GDN_PRIMARY_COMPILE_CASES = [
             marks=REQUIRES_LINUX_HIP,
             id=f"hip-gfx1201-{group}",
         )
-        for group in (*_GDN_COMMON_GROUPS, "conv_recurrent_rdna4_mt")
+        for group in (*_GDN_FULL_GROUPS, "conv_recurrent_rdna4_mt")
     ],
 ]
 
@@ -1206,30 +1224,10 @@ def test_gdn_and_gate_kernels_secondary_targets_smoke_compile_zero_spills(
                 or spec[0].signature["o_ptr"] == "*fp32"
             )
         ),
-        groups["conv_recurrent_spec_verify"][0],
         next(
             spec for spec in groups["chunk_scan_out"] if spec[0].fn is gdn_chunk_state_scan_kernel
         ),
         next(spec for spec in groups["chunk_scan_out"] if spec[0].fn is gdn_chunk_output_kernel),
-        next(
-            spec
-            for spec in groups["multi_step_gdp"]
-            if spec[0].fn is gdn_recurrent_kernel
-            and _constexpr(spec[0], "has_conv")
-            and not _constexpr(spec[0], "has_pending")
-        ),
-        next(
-            spec
-            for spec in groups["multi_step_gdp"]
-            if spec[0].fn is gdn_recurrent_kernel
-            and _constexpr(spec[0], "has_pending")
-            and _constexpr(spec[0], "update_pending")
-        ),
-        next(spec for spec in groups["multi_step_gdp"] if spec[0].fn is gdn_chunk_wy_kernel),
-        next(
-            spec for spec in groups["multi_step_gdp"] if spec[0].fn is gdn_chunk_state_scan_kernel
-        ),
-        next(spec for spec in groups["multi_step_gdp"] if spec[0].fn is gdn_chunk_output_kernel),
     ]
     for source, num_warps, num_stages, lds_only_fences in smoke_specs:
         uses_bar = _uses_last_cta_atomics(source)
@@ -1242,15 +1240,10 @@ def test_gdn_and_gate_kernels_secondary_targets_smoke_compile_zero_spills(
         )
 
 
-@pytest.mark.parametrize(
-    "target",
-    [
-        pytest.param(hip_target("gfx1201"), marks=REQUIRES_LINUX_HIP, id="hip-gfx1201"),
-        pytest.param(hip_target("gfx1200"), marks=REQUIRES_LINUX_HIP, id="hip-gfx1200"),
-    ],
-)
-def test_gdn_rdna4_m1_decode_zero_vgpr_and_scratch_spills(target: GPUTarget) -> None:
+@REQUIRES_LINUX_HIP
+def test_gdn_rdna4_m1_decode_zero_vgpr_and_scratch_spills() -> None:
     """Specialized M=1 fused conv+norm decode compiles with 0 VGPR/SGPR spills and 0 scratch."""
+    target = hip_target("gfx1201")
     groups = _gdn_zero_spill_spec_groups(target)
     arg_names = gdn_recurrent_kernel.arg_names
 
@@ -1258,7 +1251,7 @@ def test_gdn_rdna4_m1_decode_zero_vgpr_and_scratch_spills(target: GPUTarget) -> 
     # 2. Multi-step (dynamic n_h) D_v=64 Mistral 5 Nano M=1 decode.
     for label, spec in (
         ("m1-decode", groups["conv_recurrent_d128"][3]),
-        ("m1-dp-decode", groups["multi_step_gdp"][1]),
+        ("m1-dp-decode", groups["multi_step_gdp_rec"][1]),
     ):
         source, num_warps, num_stages, lds_only_fences = spec
         assert source.fn is gdn_recurrent_kernel

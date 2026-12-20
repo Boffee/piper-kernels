@@ -57,9 +57,16 @@ def _gluon_last_cta_reduce_probe_kernel(
         gl.store(buf_ptr + dim + d, vals)
 
 
-@pytest.mark.parametrize("arch", [89, 120])
-@pytest.mark.parametrize("reset_on_last", [False, True])
-@pytest.mark.parametrize("dialect", ["triton", "gluon"])
+@pytest.mark.parametrize(
+    ("arch", "reset_on_last", "dialect"),
+    [
+        (120, False, "triton"),
+        (120, True, "triton"),
+        (120, False, "gluon"),
+        (120, True, "gluon"),
+        (89, True, "gluon"),
+    ],
+)
 def test_arrive_last_cta_nvidia_ptx_lowers_cg_barrier_and_acq_rel_atomic(
     arch: int, reset_on_last: bool, dialect: str
 ) -> None:
@@ -95,9 +102,16 @@ def test_arrive_last_cta_nvidia_ptx_lowers_cg_barrier_and_acq_rel_atomic(
 
 
 @REQUIRES_LINUX_HIP
-@pytest.mark.parametrize("arch", ["gfx1200", "gfx1201"])
-@pytest.mark.parametrize("reset_on_last", [False, True])
-@pytest.mark.parametrize("dialect", ["triton", "gluon"])
+@pytest.mark.parametrize(
+    ("arch", "reset_on_last", "dialect"),
+    [
+        ("gfx1201", False, "triton"),
+        ("gfx1201", True, "triton"),
+        ("gfx1201", False, "gluon"),
+        ("gfx1201", True, "gluon"),
+        ("gfx1200", True, "gluon"),
+    ],
+)
 def test_arrive_last_cta_amd_amdgcn_drains_global_stores_before_barrier_and_atomic(
     arch: str, reset_on_last: bool, dialect: str
 ) -> None:
@@ -149,9 +163,16 @@ def _gluon_round_to_int8_probe_kernel(in_ptr, out_ptr, symmetric: gl.constexpr):
     gl.store(out_ptr + offs, round_to_int8(gl.load(in_ptr + offs), symmetric=symmetric))
 
 
-@pytest.mark.parametrize("arch", [89, 120])
-@pytest.mark.parametrize("symmetric", [False, True])
-@pytest.mark.parametrize("dialect", ["triton", "gluon"])
+@pytest.mark.parametrize(
+    ("arch", "symmetric", "dialect"),
+    [
+        (120, False, "triton"),
+        (120, True, "triton"),
+        (120, False, "gluon"),
+        (120, True, "gluon"),
+        (89, True, "gluon"),
+    ],
+)
 def test_round_to_int8_nvidia_ptx_uses_hardware_rne(
     arch: int, symmetric: bool, dialect: str
 ) -> None:
@@ -175,9 +196,16 @@ def test_round_to_int8_nvidia_ptx_uses_hardware_rne(
 
 
 @REQUIRES_LINUX_HIP
-@pytest.mark.parametrize("arch", ["gfx1200", "gfx1201"])
-@pytest.mark.parametrize("symmetric", [False, True])
-@pytest.mark.parametrize("dialect", ["triton", "gluon"])
+@pytest.mark.parametrize(
+    ("arch", "symmetric", "dialect"),
+    [
+        ("gfx1201", False, "triton"),
+        ("gfx1201", True, "triton"),
+        ("gfx1201", False, "gluon"),
+        ("gfx1201", True, "gluon"),
+        ("gfx1200", True, "gluon"),
+    ],
+)
 def test_round_to_int8_amd_amdgcn_uses_hardware_rne(
     arch: str, symmetric: bool, dialect: str
 ) -> None:

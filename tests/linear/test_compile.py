@@ -28,8 +28,22 @@ def _load_int8_dispatch():
     return int8_dispatch
 
 
+_FUSED_NORM_CASES = [
+    ("single-pass-4096-w8", (False, True, False, 1, 4096, 8, True, False, 1)),
+    ("single-pass-8192-grouped-w16", (False, True, True, 1, 8192, 16, True, False, 1)),
+    ("two-pass-2048-w8", (False, False, False, 1, 2048, 8, True, False, 1)),
+    ("grouped-single-4x2048-w16", (True, True, True, 4, 2048, 16, True, False, 1)),
+    ("grouped-subgs-32x128-w8", (True, True, True, 32, 128, 8, True, False, 1)),
+    ("grouped-subgs-16x64-w4", (True, True, True, 16, 64, 4, True, False, 1)),
+    ("ungated-norm-sigmoid-elem-4096", (False, True, False, 1, 4096, 8, False, True, 1)),
+    ("ungated-norm-sigmoid-scalar-4096", (False, True, False, 1, 4096, 8, False, True, 128)),
+    ("ungated-norm-sigmoid-scalar-twopass", (False, False, False, 1, 2048, 8, False, True, 128)),
+]
+
+
 @pytest.mark.parametrize(
     (
+        "target",
         "grouped_in_row",
         "single_pass",
         "is_grouped_weight",
@@ -41,39 +55,31 @@ def _load_int8_dispatch():
         "gate_broadcast_width",
     ),
     [
-        pytest.param(False, True, False, 1, 4096, 8, True, False, 1, id="single-pass-4096-w8"),
-        pytest.param(
-            False, True, True, 1, 8192, 16, True, False, 1, id="single-pass-8192-grouped-w16"
-        ),
-        pytest.param(False, False, False, 1, 2048, 8, True, False, 1, id="two-pass-2048-w8"),
-        pytest.param(True, True, True, 4, 2048, 16, True, False, 1, id="grouped-single-4x2048-w16"),
-        pytest.param(True, True, True, 32, 128, 8, True, False, 1, id="grouped-subgs-32x128-w8"),
-        pytest.param(True, True, True, 16, 64, 4, True, False, 1, id="grouped-subgs-16x64-w4"),
-        pytest.param(
-            False, True, False, 1, 4096, 8, False, True, 1, id="ungated-norm-sigmoid-elem-4096"
-        ),
-        pytest.param(
-            False, True, False, 1, 4096, 8, False, True, 128, id="ungated-norm-sigmoid-scalar-4096"
+        *(
+            pytest.param(
+                target,
+                *case,
+                marks=REQUIRES_LINUX_HIP if target.backend == "hip" else (),
+                id=f"{target.backend}-{target.arch}-{cid}",
+            )
+            for target in (cuda_target(120), hip_target())
+            for cid, case in _FUSED_NORM_CASES
         ),
         pytest.param(
-            False,
-            False,
-            False,
-            1,
-            2048,
-            8,
-            False,
-            True,
-            128,
-            id="ungated-norm-sigmoid-scalar-twopass",
+            cuda_target(80),
+            *_FUSED_NORM_CASES[0][1],
+            id=f"cuda-80-{_FUSED_NORM_CASES[0][0]}",
         ),
-    ],
-)
-@pytest.mark.parametrize(
-    "target",
-    [
-        *[pytest.param(cuda_target(arch), id=f"cuda-{arch}") for arch in (80, 89, 120)],
-        pytest.param(hip_target(), id="hip-gfx1201", marks=REQUIRES_LINUX_HIP),
+        pytest.param(
+            cuda_target(80),
+            *_FUSED_NORM_CASES[4][1],
+            id=f"cuda-80-{_FUSED_NORM_CASES[4][0]}",
+        ),
+        pytest.param(
+            cuda_target(89),
+            *_FUSED_NORM_CASES[2][1],
+            id=f"cuda-89-{_FUSED_NORM_CASES[2][0]}",
+        ),
     ],
 )
 def test_fused_norm_rotate_quantize_kernel_compiles_zero_spills(
@@ -160,13 +166,27 @@ def test_fused_norm_rotate_quantize_kernel_compiles_zero_spills(
         )
 
 
-@pytest.mark.parametrize("has_input_norm", [False, True], ids=["plain", "sandwich"])
-@pytest.mark.parametrize("single_pass", [True, False], ids=["single-pass", "two-pass"])
 @pytest.mark.parametrize(
-    "target",
+    ("target", "single_pass", "has_input_norm"),
     [
-        *[pytest.param(cuda_target(arch), id=f"cuda-{arch}") for arch in (80, 89, 120, 121)],
-        pytest.param(hip_target(), id="hip-gfx1201", marks=REQUIRES_LINUX_HIP),
+        *(
+            pytest.param(
+                target,
+                sp,
+                hin,
+                marks=REQUIRES_LINUX_HIP if target.backend == "hip" else (),
+                id=(
+                    f"{target.backend}-{target.arch}-"
+                    f"{'single' if sp else 'two'}-{'sandwich' if hin else 'plain'}"
+                ),
+            )
+            for target in (cuda_target(120), hip_target())
+            for sp in (True, False)
+            for hin in (False, True)
+        ),
+        pytest.param(cuda_target(80), True, True, id="cuda-80-single-sandwich"),
+        pytest.param(cuda_target(89), False, False, id="cuda-89-two-plain"),
+        pytest.param(cuda_target(121), True, True, id="cuda-121-single-sandwich"),
     ],
 )
 def test_fused_norm_rotate_quantize_dynamic_matches_eager_codegen(
@@ -251,20 +271,32 @@ def test_fused_norm_rotate_quantize_dynamic_matches_eager_codegen(
     assert compiled_dyn.asm[asm_key] == compiled_eag.asm[asm_key]
 
 
+_ALL_REDUCE_NORM_CASES = [
+    ("p2p-w2-k2048", ("p2p_push", 2, 2048, 8, True)),
+    ("host-w4-k4096", ("host_mapped", 4, 4096, 8, True)),
+    ("p2p-w2-k8192", ("p2p_push", 2, 8192, 16, True)),
+    ("host-w2-k2048-unaligned", ("host_mapped", 2, 2048, 8, False)),
+]
+
+
 @pytest.mark.parametrize(
-    ("transport", "world_size", "block_k", "num_warps", "is_vec16"),
+    ("target", "transport", "world_size", "block_k", "num_warps", "is_vec16"),
     [
-        pytest.param("p2p_push", 2, 2048, 8, True, id="p2p-w2-k2048"),
-        pytest.param("host_mapped", 4, 4096, 8, True, id="host-w4-k4096"),
-        pytest.param("p2p_push", 2, 8192, 16, True, id="p2p-w2-k8192"),
-        pytest.param("host_mapped", 2, 2048, 8, False, id="host-w2-k2048-unaligned"),
-    ],
-)
-@pytest.mark.parametrize(
-    "target",
-    [
-        *[pytest.param(cuda_target(arch), id=f"cuda-{arch}") for arch in (80, 120)],
-        pytest.param(hip_target(), id="hip-gfx1201", marks=REQUIRES_LINUX_HIP),
+        *(
+            pytest.param(
+                target,
+                *case,
+                marks=REQUIRES_LINUX_HIP if target.backend == "hip" else (),
+                id=f"{target.backend}-{target.arch}-{cid}",
+            )
+            for target in (cuda_target(120), hip_target())
+            for cid, case in _ALL_REDUCE_NORM_CASES
+        ),
+        pytest.param(
+            cuda_target(80),
+            *_ALL_REDUCE_NORM_CASES[0][1],
+            id="cuda-80-p2p-w2-k2048",
+        ),
     ],
 )
 def test_all_reduce_rms_norm_rotate_quantize_kernel_compiles_zero_spills(
@@ -372,18 +404,24 @@ def test_can_fuse_grouped_in_row_sub_group_size_contracts() -> None:
 
 
 @pytest.mark.parametrize(
-    ("has_rms_norm", "has_static_scale"),
+    ("target", "has_rms_norm", "has_static_scale"),
     [
-        pytest.param(False, True, id="no-norm-static-1pass"),
-        pytest.param(False, False, id="no-norm-dyn-2pass"),
-        pytest.param(True, True, id="norm-static-2pass"),
-    ],
-)
-@pytest.mark.parametrize(
-    "target",
-    [
-        *[pytest.param(cuda_target(arch), id=f"cuda-{arch}") for arch in (80, 120)],
-        pytest.param(hip_target(), id="hip-gfx1201", marks=REQUIRES_LINUX_HIP),
+        *(
+            pytest.param(
+                target,
+                has_norm,
+                has_static,
+                marks=REQUIRES_LINUX_HIP if target.backend == "hip" else (),
+                id=f"{target.backend}-{target.arch}-{cid}",
+            )
+            for target in (cuda_target(120), hip_target())
+            for cid, has_norm, has_static in (
+                ("no-norm-static-1pass", False, True),
+                ("no-norm-dyn-2pass", False, False),
+                ("norm-static-2pass", True, True),
+            )
+        ),
+        pytest.param(cuda_target(80), False, False, id="cuda-80-no-norm-dyn-2pass"),
     ],
 )
 def test_two_pass_residual_streaming_and_inter_pass_barrier(

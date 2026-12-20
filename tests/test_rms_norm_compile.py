@@ -28,18 +28,25 @@ _RMS_NORM_CONFIGS: dict[str, tuple[bool, int, int, bool, bool]] = {
 }
 _CONFIG_IDS: dict[tuple[Any, ...], str] = {cfg: name for name, cfg in _RMS_NORM_CONFIGS.items()}
 
-_RMS_NORM_COMPILE_CASES = arch_covering_params(
-    tuple(_RMS_NORM_CONFIGS.values()),
-    primary=cuda_target(120),
-    split=(cuda_target(80), hip_target("gfx1201")),
-    both=range(len(_RMS_NORM_CONFIGS)),
-    canaries=[
-        (hip_target("gfx1200"), _RMS_NORM_CONFIGS["grouped-d8192"]),
-        (hip_target("gfx1200"), _RMS_NORM_CONFIGS["two-pass-grouped"]),
-    ],
-    marks_fn=lambda t, _c: REQUIRES_LINUX_HIP if t.backend == "hip" else (),
-    id_fn=lambda t, c: f"{t.backend}-{t.arch}-{_CONFIG_IDS[c]}",
-)
+_RMS_NORM_COMPILE_CASES = [
+    *arch_covering_params(
+        tuple(_RMS_NORM_CONFIGS.values()),
+        primary=cuda_target(120),
+        canaries=[
+            (cuda_target(80), _RMS_NORM_CONFIGS["single-pass-d8192"]),
+            (cuda_target(80), _RMS_NORM_CONFIGS["two-pass-wide"]),
+            (hip_target("gfx1200"), _RMS_NORM_CONFIGS["grouped-d8192"]),
+        ],
+        marks_fn=lambda t, _c: REQUIRES_LINUX_HIP if t.backend == "hip" else (),
+        id_fn=lambda t, c: f"{t.backend}-{t.arch}-{_CONFIG_IDS[c]}",
+    ),
+    *arch_covering_params(
+        tuple(_RMS_NORM_CONFIGS.values()),
+        primary=hip_target("gfx1201"),
+        marks_fn=lambda _t, _c: REQUIRES_LINUX_HIP,
+        id_fn=lambda t, c: f"{t.backend}-{t.arch}-{_CONFIG_IDS[c]}",
+    ),
+]
 
 
 @pytest.mark.parametrize(

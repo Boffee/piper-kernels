@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import re
 import sys
+from collections.abc import Collection
 from dataclasses import dataclass
+from typing import Any, cast
 
 import pytest
 import triton
@@ -137,3 +139,42 @@ def compile_and_assert_zero_spills(
         f"cuda spill_stores={spills} > {max_cuda_spill_bytes}{label}"
     )
     return compiled
+
+
+@dataclass(frozen=True, slots=True)
+class _SkippedMetadata:
+    name: str
+    shared: int = 0
+    num_warps: int = 0
+
+
+class SkippedKernel:
+    """Placeholder returned for bystander kernels skipped in targeted offline compile tests."""
+
+    def __init__(self, name: str) -> None:
+        self.metadata = _SkippedMetadata(name=name)
+        self.asm: dict[str, str] = {}
+        self.hash = f"skipped:{name}"
+
+
+def only_compile_fns(
+    fn_names: Collection[str],
+    base_compiler: Any = None,
+) -> Any:
+    """Wrap a Triton compiler callback to compile only ``fn_names`` and stub bystanders."""
+    allowed = frozenset(fn_names)
+    delegate = triton.compile if base_compiler is None else base_compiler
+
+    def _filtered(
+        src: ASTSource,
+        target: GPUTarget,
+        options: dict[str, object],
+    ) -> CompiledKernel:
+        name = src.fn.__name__
+        if name not in allowed:
+            return cast(CompiledKernel, SkippedKernel(name))
+        if delegate is triton.compile:
+            return delegate(src, target=target, options=options)
+        return delegate(src, target, options)
+
+    return _filtered

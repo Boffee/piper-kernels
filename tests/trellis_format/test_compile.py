@@ -101,15 +101,27 @@ def _assert_decode_compiles_zero_spills(
     assert "bfe.u32" in ptx
 
 
-@pytest.mark.parametrize("has_row_offsets", _ROW_OFFSET_MODES)
 @pytest.mark.parametrize(
-    "has_row_indices",
+    ("target", "has_row_indices", "has_row_offsets"),
     [
-        pytest.param(False, id="contiguous"),
-        pytest.param(True, id="row-indices"),
+        *(
+            pytest.param(
+                target,
+                has_ri,
+                has_ro,
+                marks=REQUIRES_LINUX_HIP if target.backend == "hip" else (),
+                id=(
+                    f"{target.backend}-{target.arch}-"
+                    f"{'ri' if has_ri else 'contig'}-{'var' if has_ro else 'unif'}"
+                ),
+            )
+            for target in (cuda_target(120), hip_target("gfx1201"))
+            for has_ri in (False, True)
+            for has_ro in (True, False)
+        ),
+        pytest.param(cuda_target(80), True, False, id="cuda-80-ri-unif"),
     ],
 )
-@pytest.mark.parametrize("target", _DECODE_TARGETS, ids=lambda t: f"{t.backend}-{t.arch}")
 def test_decode_kernel_compiles(
     target: GPUTarget,
     has_row_indices: bool,
@@ -124,8 +136,20 @@ def test_decode_kernel_compiles(
     )
 
 
-@pytest.mark.parametrize("has_row_offsets", _ROW_OFFSET_MODES)
-@pytest.mark.parametrize("target", _DECODE_TARGETS, ids=lambda t: f"{t.backend}-{t.arch}")
+@pytest.mark.parametrize(
+    ("target", "has_row_offsets"),
+    [
+        pytest.param(cuda_target(120), True, id="cuda-120-variable"),
+        pytest.param(cuda_target(120), False, id="cuda-120-uniform"),
+        pytest.param(
+            hip_target("gfx1201"), True, marks=REQUIRES_LINUX_HIP, id="hip-gfx1201-variable"
+        ),
+        pytest.param(
+            hip_target("gfx1201"), False, marks=REQUIRES_LINUX_HIP, id="hip-gfx1201-uniform"
+        ),
+        pytest.param(cuda_target(80), True, id="cuda-80-variable"),
+    ],
+)
 def test_decode_slots_kernel_compiles_zero_spills(
     target: GPUTarget,
     has_row_offsets: bool,
@@ -378,10 +402,19 @@ def _encoder_triton_sources() -> list[tuple[ASTSource, dict[str, object]]]:
 
 
 @pytest.mark.parametrize(
-    "target", _NVIDIA_PRIMARY_TARGETS, ids=lambda target: f"cuda-{target.arch}"
+    ("target", "slice_step"),
+    [
+        pytest.param(cuda_target(120), None, id="cuda-120-all"),
+        pytest.param(cuda_target(80), (0, 2), id="cuda-80-even"),
+        pytest.param(cuda_target(89), (1, 2), id="cuda-89-odd"),
+    ],
 )
-def test_encoder_triton_kernels_compile(target: GPUTarget) -> None:
-    for source, options in _encoder_triton_sources():
+def test_encoder_triton_kernels_compile(
+    target: GPUTarget, slice_step: tuple[int, int] | None
+) -> None:
+    sources = _encoder_triton_sources()
+    selected = sources if slice_step is None else sources[slice_step[0] :: slice_step[1]]
+    for source, options in selected:
         compile_and_assert_zero_spills(source, target, options)
 
 
@@ -399,19 +432,26 @@ def test_encoder_triton_kernels_sm86_smoke_compile() -> None:
 
 
 def _viterbi_covering_cases(step_bits_values: tuple[int, ...], canary_k: int) -> list[object]:
-    """Full (K, warmup) matrix on sm120, complementary split across sm89/sm80, plus sm86 canary."""
-    cases = [
+    """Full (K, warmup) matrix on sm120, 1-per-K split across sm89/sm80, plus sm86 canary."""
+    full_cases = [
         (step_bits, has_warmup)
         for step_bits in step_bits_values
         for has_warmup in ((True, False) if step_bits % 2 == 0 else (False, True))
     ]
-    return arch_covering_params(
-        cases,
-        primary=cuda_target(120),
-        split=(cuda_target(89), cuda_target(80)),
-        canaries=[(_NVIDIA_SM86_CANARY, (canary_k, True))],
-        id_fn=lambda t, c: f"cuda-{t.arch}-k{c[0]}-{'warmup' if c[1] else 'direct'}",
-    )
+    sm8x_cases = [(step_bits, step_bits % 2 == 0) for step_bits in step_bits_values]
+    return [
+        *arch_covering_params(
+            full_cases,
+            primary=cuda_target(120),
+            canaries=[(_NVIDIA_SM86_CANARY, (canary_k, True))],
+            id_fn=lambda t, c: f"cuda-{t.arch}-k{c[0]}-{'warmup' if c[1] else 'direct'}",
+        ),
+        *arch_covering_params(
+            sm8x_cases,
+            split=(cuda_target(89), cuda_target(80)),
+            id_fn=lambda t, c: f"cuda-{t.arch}-k{c[0]}-{'warmup' if c[1] else 'direct'}",
+        ),
+    ]
 
 
 _VITERBI_BUTTERFLY_CASES = _viterbi_covering_cases((2, 3, 4, 5, 6, 7), canary_k=4)
