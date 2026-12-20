@@ -298,6 +298,7 @@ def test_merge_attention_lse_waves_and_head_dims(
     torch.testing.assert_close(actual_lse, ref_lse, atol=1e-4, rtol=1e-4)
 
 
+@pytest.mark.gpu
 @_REQUIRES_CUDA
 @pytest.mark.parametrize("shape", [(17,), (3, 33), (2, 5, 19, 65), (2, 3, 4, 5, 17)])
 def test_merge_attention_lse_ranks_and_non_contiguous_strided_layouts(
@@ -325,6 +326,7 @@ def test_merge_attention_lse_ranks_and_non_contiguous_strided_layouts(
     torch.testing.assert_close(actual_lse, ref_lse, atol=2e-3, rtol=2e-3)
 
 
+@pytest.mark.gpu
 @_REQUIRES_CUDA
 def test_merge_attention_lse_special_float_edge_cases() -> None:
     # 1) -inf LSE wave containing NaN in output must NOT poison active wave.
@@ -378,6 +380,7 @@ def test_merge_attention_lse_fallbacks_float64_neg_and_autograd() -> None:
         torch.testing.assert_close(m_lse, ref_lse, atol=1e-5, rtol=1e-5)
 
 
+@pytest.mark.gpu
 @_REQUIRES_CUDA
 def test_merge_attention_lse_torch_compile_single_triton_launch() -> None:
     def _fn(

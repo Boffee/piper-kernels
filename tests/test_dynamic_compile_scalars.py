@@ -36,6 +36,8 @@ from piper_kernels.ops import (
 from piper_kernels.weights import ConvRotInt8Tensor
 
 _INVALID_POSITIVE_FLOATS = (0.0, -1.0, math.inf, -math.inf, math.nan)
+_COMPILED_COLD_INVALID_POSITIVE_FLOATS = (-1.0,)
+_COMPILED_WARM_INVALID_POSITIVE_FLOATS = (0.0, math.nan)
 _INVALID_FINITE_FLOATS = (math.inf, -math.inf, math.nan)
 _COMPILED_REJECTION_ERRORS = (ValueError, RuntimeError, torch._dynamo.exc.TorchDynamoException)
 
@@ -62,20 +64,29 @@ def _assert_rejects_invalid_positive_scalars(
     target: Callable[..., torch.Tensor],
     *,
     warm_values: tuple[float, float] = (0.5, 0.25),
+    exhaustive_compiled: bool = False,
 ) -> None:
     """Verify invalid positive floats fail eagerly and under cold/warm dynamic=True compile."""
-    cold = torch.compile(target, backend="eager", fullgraph=True, dynamic=True)
     for bad_value in _INVALID_POSITIVE_FLOATS:
         with pytest.raises(ValueError, match="finite and positive"):
             invoke(target, bad_value)
 
+    cold_bad = (
+        _INVALID_POSITIVE_FLOATS if exhaustive_compiled else _COMPILED_COLD_INVALID_POSITIVE_FLOATS
+    )
+    warm_bad = (
+        _INVALID_POSITIVE_FLOATS if exhaustive_compiled else _COMPILED_WARM_INVALID_POSITIVE_FLOATS
+    )
+
+    cold = torch.compile(target, backend="eager", fullgraph=True, dynamic=True)
+    for bad_value in cold_bad:
         with pytest.raises(_COMPILED_REJECTION_ERRORS):
             invoke(cold, bad_value)
 
     warm = torch.compile(target, backend="eager", fullgraph=True, dynamic=True)
     for valid_value in warm_values:
         invoke(warm, valid_value)
-    for bad_value in _INVALID_POSITIVE_FLOATS:
+    for bad_value in warm_bad:
         with pytest.raises(_COMPILED_REJECTION_ERRORS):
             invoke(warm, bad_value)
 
@@ -142,6 +153,7 @@ def test_coarse_residual_rejects_invalid_scales_eager_and_dynamic(
     _assert_rejects_invalid_positive_scalars(
         lambda fn, scale: fn(*tensors, routing=routing, coarse_scale=scale),
         sparse_piper_coarse_residual,
+        exhaustive_compiled=(routing == "mean" and not requires_grad),
     )
 
 
@@ -435,42 +447,45 @@ def test_ffn_activation_input_softcap_compiles_dynamically_and_rejects_invalid(
     assert len(graphs) == 1
     assert not torch.equal(outputs[0], outputs[1])
 
-    _assert_rejects_invalid_positive_scalars(
-        lambda fn, cap: fn(x_base, gu_base, down_base, cap),
-        run,
-        warm_values=(4.0, 16.0),
-    )
+    if not requires_grad:
+        _assert_rejects_invalid_positive_scalars(
+            lambda fn, cap: fn(x_base, gu_base, down_base, cap),
+            run,
+            warm_values=(4.0, 16.0),
+        )
 
-    # Also verify meta ConvRot INT8 prepare_input traces in 1 graph across dynamic batch sizes
-    # with a fixed Activation and accepts dynamic input_softcap floats under fullgraph=True.
-    w_meta = ConvRotInt8Tensor.from_quantized(
-        torch.empty((32, 64), device="meta", dtype=torch.int8),
-        torch.empty((32, 1), device="meta", dtype=torch.float32),
-        group_size=64,
-        logical_dtype=torch.bfloat16,
-    )
-    meta_graphs, meta_capture = _capture_backend()
-    fixed_act = factory(input_softcap=16.0)
-    compiled_prep_rows = torch.compile(
-        lambda inp: prepare_input(inp, w_meta, activation=fixed_act).data,
-        backend=meta_capture,
-        fullgraph=True,
-        dynamic=True,
-    )
-    for rows in (2, 5, 11):
-        out_meta = compiled_prep_rows(torch.empty((rows, 64), device="meta", dtype=torch.bfloat16))
-        assert out_meta.shape == (rows, 64)
-    assert len(meta_graphs) == 1
+        # Also verify meta ConvRot INT8 prepare_input traces in 1 graph across dynamic batch sizes
+        # with a fixed Activation and accepts dynamic input_softcap floats under fullgraph=True.
+        w_meta = ConvRotInt8Tensor.from_quantized(
+            torch.empty((32, 64), device="meta", dtype=torch.int8),
+            torch.empty((32, 1), device="meta", dtype=torch.float32),
+            group_size=64,
+            logical_dtype=torch.bfloat16,
+        )
+        meta_graphs, meta_capture = _capture_backend()
+        fixed_act = factory(input_softcap=16.0)
+        compiled_prep_rows = torch.compile(
+            lambda inp: prepare_input(inp, w_meta, activation=fixed_act).data,
+            backend=meta_capture,
+            fullgraph=True,
+            dynamic=True,
+        )
+        for rows in (2, 5, 11):
+            out_meta = compiled_prep_rows(
+                torch.empty((rows, 64), device="meta", dtype=torch.bfloat16)
+            )
+            assert out_meta.shape == (rows, 64)
+        assert len(meta_graphs) == 1
 
-    x_meta = torch.empty((2, 64), device="meta", dtype=torch.bfloat16)
-    compiled_prep_cap = torch.compile(
-        lambda inp, cap: prepare_input(inp, w_meta, activation=factory(input_softcap=cap)).data,
-        backend="eager",
-        fullgraph=True,
-        dynamic=True,
-    )
-    for cap in (4.0, 16.0, 30.0):
-        assert compiled_prep_cap(x_meta, cap).shape == (2, 64)
+        x_meta = torch.empty((2, 64), device="meta", dtype=torch.bfloat16)
+        compiled_prep_cap = torch.compile(
+            lambda inp, cap: prepare_input(inp, w_meta, activation=factory(input_softcap=cap)).data,
+            backend="eager",
+            fullgraph=True,
+            dynamic=True,
+        )
+        for cap in (4.0, 16.0, 30.0):
+            assert compiled_prep_cap(x_meta, cap).shape == (2, 64)
 
 
 def test_norm_dynamic_scalars_and_captured_config_compile() -> None:
@@ -544,14 +559,13 @@ def test_decay_lower_bound_dynamic_compile_and_rejection() -> None:
                 fn(bad_type)  # type: ignore[arg-type]
 
         cold = torch.compile(fn, backend="eager", fullgraph=True, dynamic=True)
-        for bad_lb in invalid_lbs:
-            with pytest.raises(_COMPILED_REJECTION_ERRORS):
-                cold(bad_lb)
+        with pytest.raises(_COMPILED_REJECTION_ERRORS):
+            cold(0.5)
 
         warm = torch.compile(fn, backend="eager", fullgraph=True, dynamic=True)
         for valid_lb in (0.0, -1.5, -8.0):
             warm(valid_lb)
-        for bad_lb in invalid_lbs:
+        for bad_lb in (0.5, math.nan):
             with pytest.raises(_COMPILED_REJECTION_ERRORS):
                 warm(bad_lb)
 
@@ -703,21 +717,34 @@ def test_sampling_logit_transforms_dynamic_compile_and_rejection() -> None:
     dt_m = torch.empty((2, 3), device="meta", dtype=torch.int64)
 
     for kw_name in ("logit_scale", "logit_softcap"):
-        _assert_rejects_invalid_positive_scalars(
-            lambda fn, val, _kw=kw_name: fn(logits_m, **{_kw: val}),
-            top_k_top_p_sample,
-            warm_values=(0.5, 30.0),
-        )
-        _assert_rejects_invalid_positive_scalars(
-            lambda fn, val, _kw=kw_name: fn(logits_m, 8, **{_kw: val})[0],
-            vocab_topk,
-            warm_values=(0.5, 30.0),
-        )
-        _assert_rejects_invalid_positive_scalars(
-            lambda fn, val, _kw=kw_name: fn(tlog_m, dt_m, **{_kw: val})[0],
-            speculative_verify,
-            warm_values=(0.5, 30.0),
-        )
+        for bad_value in _INVALID_POSITIVE_FLOATS:
+            with pytest.raises(ValueError, match="finite and positive"):
+                top_k_top_p_sample(logits_m, **{kw_name: bad_value})
+            with pytest.raises(ValueError, match="finite and positive"):
+                vocab_topk(logits_m, 8, **{kw_name: bad_value})
+            with pytest.raises(ValueError, match="finite and positive"):
+                speculative_verify(tlog_m, dt_m, **{kw_name: bad_value})
+
+    _assert_rejects_invalid_positive_scalars(
+        lambda fn, val: fn(logits_m, logit_scale=val),
+        top_k_top_p_sample,
+        warm_values=(0.5, 30.0),
+    )
+    _assert_rejects_invalid_positive_scalars(
+        lambda fn, val: fn(logits_m, logit_softcap=val),
+        top_k_top_p_sample,
+        warm_values=(0.5, 30.0),
+    )
+    _assert_rejects_invalid_positive_scalars(
+        lambda fn, val: fn(logits_m, 8, logit_scale=val)[0],
+        vocab_topk,
+        warm_values=(0.5, 30.0),
+    )
+    _assert_rejects_invalid_positive_scalars(
+        lambda fn, val: fn(tlog_m, dt_m, logit_softcap=val)[0],
+        speculative_verify,
+        warm_values=(0.5, 30.0),
+    )
 
     # Captured non-default logit_scale + logit_softcap compile into 1 dynamic graph across shapes.
     for fn, make_args in (

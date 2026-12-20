@@ -140,9 +140,9 @@ def validate_gemm_config(cfg: NvidiaGemmConfig, *, arch: str | None = None) -> N
     if cfg.kernel not in GEMM_KERNEL_VALUES:
         raise ValueError("ConvRot GEMM kernel must be triton, gluon_async_copy, or gluon_tma")
     if (
-        arch is not None
+        cfg.kernel == "gluon_tma"
+        and arch is not None
         and not AcceleratorTarget("cuda", arch).supports_tma
-        and cfg.kernel == "gluon_tma"
     ):
         raise ValueError(f"{label}: gluon_tma requires TMA hardware")
     if type(cfg.group_m) is not int or cfg.group_m not in GEMM_GROUP_M_VALUES:
@@ -210,9 +210,9 @@ def validate_tuning(tuning: NvidiaArchTuning, *, arch: str | None = None) -> Non
         if kname not in GEMM_KERNEL_VALUES:
             raise ValueError(f"{label}: unknown epilogue kernel {kname!r}")
         if (
-            arch is not None
+            kname == "gluon_tma"
+            and arch is not None
             and not AcceleratorTarget("cuda", arch).supports_tma
-            and kname == "gluon_tma"
         ):
             raise ValueError(f"{label}: gluon_tma epilogue requires TMA hardware")
     for rule in gm.rules:

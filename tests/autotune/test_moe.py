@@ -286,13 +286,90 @@ def _scratch_window(
     return 1, n_chunk
 
 
+def _make_meta_moe_fixture(
+    _dev: torch.device,
+    spec: moe_harness.MoEWorkloadSpec,
+    seed: int = 101,
+) -> moe_harness.MoEFixture:
+    """Build exact-shape meta-device ``MoEFixture`` for pure-CPU planner/probe tests."""
+    del seed
+    meta = torch.device("meta")
+    inp = torch.empty((spec.rows, spec.hidden_size), device=meta, dtype=spec.dtype)
+    out = torch.empty_like(inp)
+    topk_ids = torch.empty((spec.rows, spec.top_k), device=meta, dtype=torch.int32)
+    topk_weights = torch.empty((spec.rows, spec.top_k), device=meta, dtype=spec.dtype)
+    gate_up_out = spec.intermediate_size * (2 if spec.activation_fn == "swiglu" else 1)
+    activation = moe_harness.validate_activation_args(
+        spec.activation_fn, require_activation=True, name="MoE"
+    )
+    if spec.weight_kind == "convrot_int8":
+        weights = moe_harness.MoEWeightOperands(
+            gate_up_qdata=torch.empty(
+                (spec.num_slots, gate_up_out, spec.hidden_size), device=meta, dtype=torch.int8
+            ),
+            gate_up_scale=torch.empty(
+                (spec.num_slots, gate_up_out), device=meta, dtype=torch.float32
+            ),
+            down_qdata=torch.empty(
+                (spec.num_slots, spec.hidden_size, spec.intermediate_size),
+                device=meta,
+                dtype=torch.int8,
+            ),
+            down_scale=torch.empty(
+                (spec.num_slots, spec.hidden_size), device=meta, dtype=torch.float32
+            ),
+            group_size=spec.group_size,
+            activation=activation,
+        )
+    elif spec.weight_kind == "convrot_trellis":
+        bpb = moe_harness.TrellisLayout.from_code_bits(spec.block_size, 4.0).bytes_per_block
+        up_bpr = spec.hidden_size // spec.block_size
+        dn_bpr = spec.intermediate_size // spec.block_size
+        weights = moe_harness.MoEWeightOperands(
+            gate_up_qdata=torch.empty(
+                (spec.num_slots, gate_up_out, up_bpr * bpb), device=meta, dtype=torch.uint8
+            ),
+            gate_up_scale=torch.empty(
+                (spec.num_slots, gate_up_out), device=meta, dtype=torch.float32
+            ),
+            down_qdata=torch.empty(
+                (spec.num_slots, spec.hidden_size, dn_bpr * bpb), device=meta, dtype=torch.uint8
+            ),
+            down_scale=torch.empty(
+                (spec.num_slots, spec.hidden_size), device=meta, dtype=torch.float32
+            ),
+            group_size=spec.group_size,
+            activation=activation,
+            gate_up_block_scales=torch.empty(
+                (spec.num_slots, gate_up_out, up_bpr), device=meta, dtype=torch.uint8
+            ),
+            down_block_scales=torch.empty(
+                (spec.num_slots, spec.hidden_size, dn_bpr), device=meta, dtype=torch.uint8
+            ),
+            gate_up_block_size=spec.block_size,
+            down_block_size=spec.block_size,
+        )
+    else:
+        raise ValueError(f"Unsupported MoE autotune weight_kind: {spec.weight_kind!r}")
+    return moe_harness.MoEFixture(
+        spec=spec,
+        operands=contracts.MoEOperands(
+            input=inp,
+            topk_ids=topk_ids,
+            topk_weights=topk_weights,
+            weights=weights,
+            out=out,
+            active_slots_hint=spec.active_slots_hint,
+        ),
+    )
+
+
 def test_all_moe_spill_probes_match_dispatched_kernels(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Verify every spill probe across all 15 MoE stages launches its kernel with right SGPR."""
     cpu = torch.device("cpu")
-    orig_make = moe_harness.make_moe_fixture
-    cached_make = cache(lambda dev, spec, seed=101: orig_make(dev, spec, seed=seed))
+    cached_make = cache(_make_meta_moe_fixture)
     monkeypatch.setattr(moe_harness, "make_moe_fixture", cached_make)
     monkeypatch.setattr(nv_moe_stages, "make_moe_fixture", cached_make)
     monkeypatch.setattr(amd_moe_stages, "make_moe_fixture", cached_make)
@@ -488,8 +565,7 @@ def test_moe_autotune_stages_distinguish_all_candidates(
 ) -> None:
     """Verify every MoE autotune stage distinguishes all active candidates across all 7 GPUs."""
     cpu = torch.device("cpu")
-    orig_make = moe_harness.make_moe_fixture
-    cached_make = cache(lambda dev, spec, seed=101: orig_make(dev, spec, seed=seed))
+    cached_make = cache(_make_meta_moe_fixture)
     monkeypatch.setattr(moe_harness, "make_moe_fixture", cached_make)
     monkeypatch.setattr(nv_moe_stages, "make_moe_fixture", cached_make)
     monkeypatch.setattr(amd_moe_stages, "make_moe_fixture", cached_make)

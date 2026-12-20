@@ -925,21 +925,28 @@ def test_declarative_search_space_schema_refine_legality_and_describe() -> None:
         engine.validate_stage_space(drift_stage)
 
 
-def test_all_registered_autotune_search_spaces_are_valid_on_cpu() -> None:
-    """Exhaustively validate every registered stage's search space on every GPU arch (CPU-only)."""
-    all_stages = engine.discover_plugins()
-    assert all_stages
+_REGISTERED_AUTOTUNE_OPS: tuple[str, ...] = tuple(
+    sorted({defn.stage_id.split(".", 1)[0] for defn in engine.discover_plugins()})
+)
+
+
+@pytest.mark.parametrize("op_name", _REGISTERED_AUTOTUNE_OPS)
+def test_registered_autotune_search_spaces_are_valid_on_cpu(op_name: str) -> None:
+    """Exhaustively validate every registered stage's search space for ``op_name`` on CPU."""
+    op_stages = [
+        defn for defn in engine.discover_plugins() if defn.stage_id.split(".", 1)[0] == op_name
+    ]
+    assert op_stages
 
     # Every candidate across every arch in ARCH_TUNINGS must satisfy validate_tuning(),
     # every active family must produce >=1 candidate, every registered stage must be writable
     # with 100% production coverage and lossless round-tripping, and --describe must succeed.
-    by_op_backend: dict[tuple[str, str], list[str]] = {}
-    for defn in all_stages:
+    by_backend: dict[str, list[str]] = {}
+    for defn in op_stages:
         assert defn.is_writable, f"Registered autotune stage {defn.stage_id!r} must be writable"
         engine.validate_stage_space(defn)
-        op = defn.stage_id.split(".", 1)[0]
         for backend in defn.backends:
-            by_op_backend.setdefault((op, backend), []).append(defn.stage_id)
+            by_backend.setdefault(backend, []).append(defn.stage_id)
         if defn.tuning is not None:
             feature_pkg = defn.tuning.__name__.rsplit(".", 2)[0]
             contracts_mod = importlib.import_module(f"{feature_pkg}.contracts")
@@ -965,15 +972,23 @@ def test_all_registered_autotune_search_spaces_are_valid_on_cpu() -> None:
 
     sm120 = AcceleratorTarget("cuda", "sm120")
     gfx1201 = AcceleratorTarget("hip", "gfx1201")
-    for (op, backend), expected_ids in sorted(by_op_backend.items()):
+    for backend, expected_ids in sorted(by_backend.items()):
         probe_target = sm120 if backend == "cuda" else gfx1201
-        assert [s.stage_id for s in engine.select_stages([op], target=probe_target)] == expected_ids
+        assert [s.stage_id for s in engine.select_stages([op_name], target=probe_target)] == (
+            expected_ids
+        )
+
+
+def test_registered_autotune_global_coverage_and_registry_guards() -> None:
+    """Verify full tuning.json stage coverage, partial-shape description, and registry errors."""
+    sm120 = AcceleratorTarget("cuda", "sm120")
+    gfx1201 = AcceleratorTarget("hip", "gfx1201")
 
     # Partial-shape subsets must not drop candidates on missing catch-all dims.
     partial_frozen = engine.replace(nv_stages.FROZEN, shapes=((128, 16),))
     assert "28 coarse / 132 total candidates" in engine.describe_stage_space(partial_frozen, sm120)
 
-    # Every field across all 32 vendor ArchTuning tables is writable (0 manual/report-only).
+    # Every field across all vendor ArchTuning tables is writable (0 manual/report-only).
     coverage = engine.stage_coverage_summary()
     assert coverage
     assert all(status == "writable" for _, _, status in coverage), (

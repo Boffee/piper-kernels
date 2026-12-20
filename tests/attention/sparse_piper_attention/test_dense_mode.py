@@ -18,6 +18,8 @@ from piper_kernels.attention._piper.dispatch import (
     select_attention_backend,
 )
 
+pytestmark = pytest.mark.gpu
+
 
 def _fp32_attention_reference(
     query: torch.Tensor,

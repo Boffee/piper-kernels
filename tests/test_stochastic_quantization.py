@@ -147,6 +147,7 @@ def test_integer_rounding_preserves_deterministic_terminal_codes() -> None:
     assert torch.equal(rounded, deterministic)
 
 
+@pytest.mark.gpu
 def test_codebook_selection_rejects_a_mismatched_device() -> None:
     if not torch.cuda.is_available():
         pytest.skip("CUDA is not available")

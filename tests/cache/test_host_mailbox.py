@@ -1719,6 +1719,7 @@ def _pm_bits(pm: tuple[int, int, int, int], count: int) -> list[int]:
     return [((pm[i >> 6] >> (i & 63)) & 1) for i in range(count)]
 
 
+@pytest.mark.gpu
 @_GPU
 @pytest.mark.parametrize("policy", ["ewma", "s3_fifo"])
 def test_gpu_exchange_promoted_mask_bits_and_edge_cases(policy: str) -> None:
@@ -1796,6 +1797,7 @@ def test_gpu_exchange_promoted_mask_bits_and_edge_cases(policy: str) -> None:
         assert _pm_bits(fix.seen_promoted_masks[4], 4) == [1, 0, 0, 1]
 
 
+@pytest.mark.gpu
 @_GPU
 def test_gpu_exchange_promoted_mask_auto_chunk_and_256_bits() -> None:
     """Verify promoted_mask across auto-chunked >max_items plans and all 4 uint64 words (256b)."""
@@ -1863,6 +1865,7 @@ def _assert_exclusive_invariant(
         assert torch.equal(fix.host_store[0][item_i], truth[item_i])
 
 
+@pytest.mark.gpu
 @_GPU
 @pytest.mark.parametrize("mode", ["pinned", "bounce"])
 def test_gpu_exclusive_host_store_deletes_promoted_and_retains_scratch(mode: str) -> None:

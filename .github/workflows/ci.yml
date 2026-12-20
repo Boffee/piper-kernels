@@ -20,7 +20,6 @@ jobs:
     env:
       CUDA_VISIBLE_DEVICES: ""
       TRITON_CACHE_DIR: ${{ github.workspace }}/artifacts/triton-cache
-      TORCHINDUCTOR_CACHE_DIR: ${{ github.workspace }}/artifacts/torchinductor-cache
 
     steps:
       - name: Check out repository
@@ -49,25 +48,17 @@ jobs:
       - name: Type check
         run: uv run pyright
 
-      # Hosted runners vary between AVX2, AVX-512, and AMX CPUs, and release bumps
-      # modify uv.lock / pyproject.toml without changing compiler toolchains. Keying
-      # caches on installed Torch/Triton versions avoids 20-minute cold recompiles.
-      - name: Identify compiler target and toolchain versions
-        id: compiler-target
+      # Release bumps modify uv.lock / pyproject.toml without changing Triton. Keying the
+      # cache on the installed Triton version avoids cold recompiles without importing torch.
+      - name: Identify Triton version
+        id: triton-version
         run: |
           uv run --no-sync python - <<'PY' >> "$GITHUB_OUTPUT"
           import importlib.metadata
           import re
-          from torch._inductor.cpu_vec_isa import pick_vec_isa
-          from tests.conftest import custom_op_schema_digest
 
-          def sanitize(value: str) -> str:
-              return re.sub(r"[^0-9A-Za-z._-]", "-", value)
-
-          print("isa=" + sanitize(str(pick_vec_isa())))
-          print("torch=" + sanitize(importlib.metadata.version("torch")))
-          print("triton=" + sanitize(importlib.metadata.version("triton")))
-          print("custom_ops=" + sanitize(custom_op_schema_digest()))
+          triton_ver = importlib.metadata.version("triton")
+          print("triton=" + re.sub(r"[^0-9A-Za-z._-]", "-", triton_ver))
           PY
 
       # Triton caches compiled GPU binaries (cubin/hsaco/ptx/amdgcn) and ptxas
@@ -81,29 +72,18 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ env.TRITON_CACHE_DIR }}
-          key: triton-v2-${{ runner.os }}-${{ runner.arch }}-py314-triton-${{ steps.compiler-target.outputs.triton }}-${{ hashFiles('src/**/*.py', 'tests/**/*.py') }}
+          key: triton-v2-${{ runner.os }}-${{ runner.arch }}-py314-triton-${{ steps.triton-version.outputs.triton }}-${{ hashFiles('src/**/*.py', 'tests/**/*.py') }}
           restore-keys: |
-            triton-v2-${{ runner.os }}-${{ runner.arch }}-py314-triton-${{ steps.compiler-target.outputs.triton }}-
+            triton-v2-${{ runner.os }}-${{ runner.arch }}-py314-triton-${{ steps.triton-version.outputs.triton }}-
 
       - name: Restore compiled Triton kernels (PR)
         if: github.event_name != 'push' || github.ref != 'refs/heads/main'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ env.TRITON_CACHE_DIR }}
-          key: triton-v2-${{ runner.os }}-${{ runner.arch }}-py314-triton-${{ steps.compiler-target.outputs.triton }}-${{ hashFiles('src/**/*.py', 'tests/**/*.py') }}
+          key: triton-v2-${{ runner.os }}-${{ runner.arch }}-py314-triton-${{ steps.triton-version.outputs.triton }}-${{ hashFiles('src/**/*.py', 'tests/**/*.py') }}
           restore-keys: |
-            triton-v2-${{ runner.os }}-${{ runner.arch }}-py314-triton-${{ steps.compiler-target.outputs.triton }}-
-
-      - name: Cache compiled Inductor kernels
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ env.TORCHINDUCTOR_CACHE_DIR }}
-          # Include custom_ops in the restore prefix so custom_op schema edits
-          # never restore incompatible FX graphs or accumulate multiple piper-*
-          # subdirectories in one cached archive.
-          key: inductor-v4-${{ runner.os }}-${{ runner.arch }}-${{ steps.compiler-target.outputs.isa }}-py314-torch-${{ steps.compiler-target.outputs.torch }}-triton-${{ steps.compiler-target.outputs.triton }}-ops-${{ steps.compiler-target.outputs.custom_ops }}-${{ hashFiles('src/**/*.py') }}
-          restore-keys: |
-            inductor-v4-${{ runner.os }}-${{ runner.arch }}-${{ steps.compiler-target.outputs.isa }}-py314-torch-${{ steps.compiler-target.outputs.torch }}-triton-${{ steps.compiler-target.outputs.triton }}-ops-${{ steps.compiler-target.outputs.custom_ops }}-
+            triton-v2-${{ runner.os }}-${{ runner.arch }}-py314-triton-${{ steps.triton-version.outputs.triton }}-
 
       - name: Test portable backends
         env:
@@ -117,7 +97,7 @@ jobs:
             export TRITON_CACHE_MANAGER="ci_triton_cache:TrackingFileCacheManager"
             export PIPER_CI_TRITON_TRACK_CACHE_DIR="$TRITON_CACHE_DIR"
           fi
-          uv run --no-sync pytest --durations=20
+          uv run --no-sync pytest -m "not gpu" --durations=20
 
       - name: Prune unused Triton cache entries (main)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.triton-cache-main.outputs.cache-hit != 'true'
@@ -135,9 +115,10 @@ jobs:
 
       - name: Smoke-test built wheel
         run: |
+          PYTORCH_INDEX=$(uv run --no-sync python -c "import pathlib, tomllib; print(tomllib.loads(pathlib.Path('pyproject.toml').read_text())['tool']['uv']['index'][0]['url'])")
           uv venv --python 3.14 .wheel-test
-          uv pip install --python .wheel-test/bin/python dist/*.whl
-          .wheel-test/bin/python -c "import importlib.metadata, piper_kernels; assert importlib.metadata.version('piper-kernels')"
+          uv pip install --python .wheel-test/bin/python --offline --index-strategy unsafe-best-match --extra-index-url "$PYTORCH_INDEX" dist/*.whl
+          .wheel-test/bin/python -c "import importlib.metadata, pathlib, piper_kernels; assert '.wheel-test' in str(pathlib.Path(piper_kernels.__file__).resolve()); assert importlib.metadata.version('piper-kernels')"
 
       - name: Upload distributions
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -191,7 +172,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ env.TRITON_CACHE_DIR }}
-          key: triton-win-v1-${{ runner.os }}-${{ runner.arch }}-py314-triton-${{ steps.triton-windows.outputs.version }}-${{ hashFiles('src/**/*.py', 'tests/attention/**/*.py', 'tests/triton/**/*.py') }}
+          key: triton-win-v1-${{ runner.os }}-${{ runner.arch }}-py314-triton-${{ steps.triton-windows.outputs.version }}-${{ hashFiles('src/**/*.py', 'tests/triton/**/*.py', 'tests/attention/piper_attention/test_backend.py', 'tests/attention/sparse_piper_attention/test_compile.py') }}
           restore-keys: |
             triton-win-v1-${{ runner.os }}-${{ runner.arch }}-py314-triton-${{ steps.triton-windows.outputs.version }}-
 
@@ -200,11 +181,11 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ env.TRITON_CACHE_DIR }}
-          key: triton-win-v1-${{ runner.os }}-${{ runner.arch }}-py314-triton-${{ steps.triton-windows.outputs.version }}-${{ hashFiles('src/**/*.py', 'tests/attention/**/*.py', 'tests/triton/**/*.py') }}
+          key: triton-win-v1-${{ runner.os }}-${{ runner.arch }}-py314-triton-${{ steps.triton-windows.outputs.version }}-${{ hashFiles('src/**/*.py', 'tests/triton/**/*.py', 'tests/attention/piper_attention/test_backend.py', 'tests/attention/sparse_piper_attention/test_compile.py') }}
           restore-keys: |
             triton-win-v1-${{ runner.os }}-${{ runner.arch }}-py314-triton-${{ steps.triton-windows.outputs.version }}-
 
-      - name: Test portable attention backends and Triton integration
+      - name: Test Windows Triton and platform integration
         shell: bash
         env:
           PIPER_CI_TRACK_TRITON_CACHE: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.triton-cache-win-main.outputs.cache-hit != 'true' }}
@@ -217,7 +198,7 @@ jobs:
             export TRITON_CACHE_MANAGER="ci_triton_cache:TrackingFileCacheManager"
             export PIPER_CI_TRITON_TRACK_CACHE_DIR="$TRITON_CACHE_DIR"
           fi
-          uv run --no-sync pytest tests/attention tests/triton -m "not gpu"
+          uv run --no-sync pytest tests/triton tests/attention/piper_attention/test_backend.py tests/attention/sparse_piper_attention/test_compile.py -m "not gpu"
 
       - name: Prune unused Triton cache entries (Windows main)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.triton-cache-win-main.outputs.cache-hit != 'true'
