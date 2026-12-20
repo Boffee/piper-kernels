@@ -11,6 +11,7 @@ from piper_kernels._rms_norm import Norm, NormGateType, rms_norm
 from piper_kernels._triton.runtime import GraphWorkspace
 
 from ._conv3d import SpatialPaddingMode, conv3d
+from ._dynamic_conv import grouped_dynamic_conv1d
 from ._ffn import ffn
 from ._hyper_connections import (
     ResidualScaleMode,
@@ -46,6 +47,7 @@ __all__ = [
     "conv3d",
     "ffn",
     "gated_delta_net",
+    "grouped_dynamic_conv1d",
     "hc_gate_mix",
     "hc_prepare",
     "linear",
