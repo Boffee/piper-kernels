@@ -10,20 +10,18 @@ import torch
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.cache._slot_cache._tuning import EwmaConfig, S3FifoConfig, TransferConfig
 from piper_kernels.cache._slot_cache.contracts import (
+    HOST_MAILBOX_STATE_ELEMENTS,
     S3_FIFO_META_LEN,
-    ScatterSlabOperands,
+    ExchangeSlabOperands,
     SlotCacheBackend,
-    UvaSlabOperands,
 )
 from piper_kernels.cache._slot_cache.dispatch import (
     launch_build_wave_map,
     launch_directory_plan_fetch,
     launch_directory_plan_waves,
-    launch_s3_fifo_fetch_plan,
-    launch_s3_fifo_put_plan,
-    launch_scatter_slabs,
-    launch_uva_put,
-    launch_uva_transfer_slabs,
+    launch_exchange_slabs,
+    launch_s3_fifo_plan_fetch,
+    launch_s3_fifo_plan_put,
 )
 from piper_kernels.cache._slot_cache.validation import ewma_state_len, s3_fifo_state_len
 
@@ -67,8 +65,7 @@ TRANSFER_SPACE: tuple[CandidateFamily[TransferConfig], ...] = (
             "medium_block_words": (512, 1024),
             "large_block_words": (2048, 4096),
             "large_warps": (4, 8),
-            "max_grid": Refine((256, 512, 1024), coarse=512),
-            "scatter_max_grid": Refine((8, 16, 32), coarse=16),
+            "exchange_max_grid": Refine((8, 16, 32), coarse=16),
         },
     ),
 )
@@ -100,6 +97,7 @@ class EwmaFixture:
     ewma_state: torch.Tensor
     out_miss_items: torch.Tensor
     out_dst_slots: torch.Tensor
+    out_evicted_items: torch.Tensor
     out_num_misses: torch.Tensor
     wave_to_slot: torch.Tensor
     wave_miss_items: torch.Tensor
@@ -113,19 +111,21 @@ class EwmaFixture:
 
 @dataclass(frozen=True, slots=True)
 class S3FifoFixture:
-    """Resettable synthetic GPU directory tensors for inclusive S3-FIFO fetch/put."""
+    """Resettable synthetic GPU directory tensors for host-less S3-FIFO planners."""
 
     ids: torch.Tensor
     item_to_slot: torch.Tensor
-    item_to_host: torch.Tensor
     slot_to_item: torch.Tensor
     scratch_items: torch.Tensor
     step: torch.Tensor
     s3_state: torch.Tensor
     s3_flags: torch.Tensor
     s3_stamp: torch.Tensor
+    out_miss_items: torch.Tensor
+    out_dst_slots: torch.Tensor
+    out_evicted_items: torch.Tensor
+    out_num_misses: torch.Tensor
     snapshots: tuple[tuple[torch.Tensor, torch.Tensor], ...]
-    num_host_slots: int
     max_promote: int
 
     def reset(self) -> None:
@@ -134,17 +134,15 @@ class S3FifoFixture:
 
 @dataclass(frozen=True, slots=True)
 class TransferFixture:
-    """Deterministic UVA transfer, write-through put, or scatter fixture."""
+    """Deterministic ``cache_exchange_slabs_`` GPU byte-slab copy fixture."""
 
-    slab: UvaSlabOperands
-    copy_host_ids: torch.Tensor
-    copy_dev_slots: torch.Tensor
-    num_copies: torch.Tensor
-    max_copies: int
-    dev_zeros: torch.Tensor
-    src: torch.Tensor | None = None
-    copy_src_ids: torch.Tensor | None = None
-    host_verify: torch.Tensor | None = None
+    slab: ExchangeSlabOperands
+    ring_ptr: torch.Tensor
+    mailbox_state: torch.Tensor
+    scratch_ptrs: torch.Tensor
+    slots: torch.Tensor
+    num_ops: torch.Tensor
+    max_items: int
 
 
 def make_ewma_fixture(
@@ -181,6 +179,7 @@ def make_ewma_fixture(
         ewma_state=ewma_state,
         out_miss_items=torch.empty((miss_cap,), dtype=torch.int32, device=dev),
         out_dst_slots=torch.empty((miss_cap,), dtype=torch.int32, device=dev),
+        out_evicted_items=torch.empty((miss_cap,), dtype=torch.int32, device=dev),
         out_num_misses=torch.empty((1,), dtype=torch.int32, device=dev),
         wave_to_slot=torch.full((num_items,), -1, dtype=torch.int32, device=dev),
         wave_miss_items=torch.arange(
@@ -201,10 +200,9 @@ def make_s3_fifo_fixture(
     num_ids: int,
     seed: int,
 ) -> S3FifoFixture:
-    """Build a deterministic resettable inclusive S3-FIFO fixture."""
+    """Build a deterministic resettable host-less S3-FIFO fixture."""
     gen = torch.Generator(device="cpu").manual_seed(seed)
     item_to_slot = torch.full((num_items,), -1, dtype=torch.int32, device=dev)
-    item_to_host = torch.arange(num_items, dtype=torch.int32, device=dev)
     slot_to_item = torch.full((num_resident,), -1, dtype=torch.int32, device=dev)
     scratch_items = torch.full((num_scratch,), -1, dtype=torch.int32, device=dev)
     step = torch.zeros((1,), dtype=torch.int64, device=dev)
@@ -220,19 +218,22 @@ def make_s3_fifo_fixture(
     s3_flags = torch.zeros((num_items,), dtype=torch.uint8, device=dev)
     s3_stamp = torch.zeros((num_resident,), dtype=torch.int64, device=dev)
     ids = torch.randint(0, num_items, (num_ids,), generator=gen, dtype=torch.int32).to(dev)
+    plan_cap = min(num_ids, num_items)
     return S3FifoFixture(
         ids=ids,
         item_to_slot=item_to_slot,
-        item_to_host=item_to_host,
         slot_to_item=slot_to_item,
         scratch_items=scratch_items,
         step=step,
         s3_state=s3_state,
         s3_flags=s3_flags,
         s3_stamp=s3_stamp,
+        out_miss_items=torch.empty((plan_cap,), dtype=torch.int32, device=dev),
+        out_dst_slots=torch.empty((plan_cap,), dtype=torch.int32, device=dev),
+        out_evicted_items=torch.empty((plan_cap,), dtype=torch.int32, device=dev),
+        out_num_misses=torch.empty((1,), dtype=torch.int32, device=dev),
         snapshots=_snapshots(
             item_to_slot,
-            item_to_host,
             slot_to_item,
             scratch_items,
             step,
@@ -240,7 +241,6 @@ def make_s3_fifo_fixture(
             s3_flags,
             s3_stamp,
         ),
-        num_host_slots=num_items,
         max_promote=num_ids,
     )
 
@@ -250,75 +250,31 @@ def make_transfer_fixture(
     *,
     num_slots: int,
     slot_bytes: int,
-    with_src: bool,
     seed: int,
 ) -> TransferFixture:
-    """Build a deterministic UVA gather, write-through put, or scatter slab fixture."""
+    """Build a deterministic GPU slab-exchange fixture (VRAM put_sources path)."""
     gen = torch.Generator(device="cpu").manual_seed(seed)
-    pin = dev.type == "cuda"
-    host = torch.randint(1, 256, (num_slots, slot_bytes), generator=gen, dtype=torch.uint8)
-    if pin:
-        host = host.pin_memory()
     device_slab = torch.zeros((num_slots, slot_bytes), dtype=torch.uint8, device=dev)
-    dev_zeros = torch.zeros_like(device_slab)
-    slab = UvaSlabOperands(
-        host=host,
-        device=device_slab,
-        host_offsets=None,
-        device_offsets=None,
-        slot_bytes=slot_bytes,
-        host_stride=slot_bytes,
-        dev_stride=slot_bytes,
+    put_src = torch.randint(1, 256, (num_slots, slot_bytes), generator=gen, dtype=torch.uint8).to(
+        dev
     )
-    copy_ids = torch.arange(num_slots, dtype=torch.int32, device=dev)
-    num_copies = torch.tensor([num_slots], dtype=torch.int32, device=dev)
-    src: torch.Tensor | None = None
-    copy_src_ids: torch.Tensor | None = None
-    host_verify: torch.Tensor | None = None
-    if with_src:
-        src = torch.randint(1, 256, (num_slots, slot_bytes), generator=gen, dtype=torch.uint8).to(
-            dev
-        )
-        copy_src_ids = copy_ids
-        host_verify = torch.empty_like(device_slab)
+    slab = ExchangeSlabOperands(
+        slab=device_slab,
+        slot_offsets=None,
+        slot_bytes=slot_bytes,
+        slab_stride=slot_bytes,
+        put_source=put_src,
+        put_stride=slot_bytes,
+    )
+    max_items = 64
     return TransferFixture(
         slab=slab,
-        copy_host_ids=copy_ids,
-        copy_dev_slots=copy_ids,
-        num_copies=num_copies,
-        max_copies=num_slots,
-        dev_zeros=dev_zeros,
-        src=src,
-        copy_src_ids=copy_src_ids,
-        host_verify=host_verify,
-    )
-
-
-def _s3_fifo_fetch(
-    fix: S3FifoFixture,
-    target: AcceleratorTarget,
-    backend: SlotCacheBackend,
-    *,
-    use_pdl: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int]:
-    fix.reset()
-    return launch_s3_fifo_fetch_plan(
-        requested_ids_flat=fix.ids,
-        item_to_slot=fix.item_to_slot,
-        item_to_host=fix.item_to_host,
-        slot_to_item=fix.slot_to_item,
-        scratch_items=fix.scratch_items,
-        step=fix.step,
-        s3_state=fix.s3_state,
-        s3_flags=fix.s3_flags,
-        s3_stamp=fix.s3_stamp,
-        num_host_slots=fix.num_host_slots,
-        slot_base=0,
-        promote=True,
-        max_promote=fix.max_promote,
-        use_pdl=use_pdl,
-        target=target,
-        backend=backend,
+        ring_ptr=torch.zeros((1,), dtype=torch.int64, device=dev),
+        mailbox_state=torch.zeros((HOST_MAILBOX_STATE_ELEMENTS,), dtype=torch.int64, device=dev),
+        scratch_ptrs=torch.zeros((6, max_items), dtype=torch.int64, device=dev),
+        slots=torch.arange(num_slots, dtype=torch.int32, device=dev),
+        num_ops=torch.tensor([num_slots], dtype=torch.int32, device=dev),
+        max_items=max_items,
     )
 
 
@@ -340,6 +296,7 @@ def run_directory_plan_fetch(
         tier_ranges=None,
         out_miss_items=fix.out_miss_items,
         out_dst_slots=fix.out_dst_slots,
+        out_evicted_items=fix.out_evicted_items,
         out_num_misses=fix.out_num_misses,
         slot_base=0,
         item_offset=0,
@@ -410,8 +367,30 @@ def run_s3_fifo_fetch(
     *,
     use_pdl: bool = False,
 ) -> torch.Tensor:
-    """Reset ``fix`` and execute ``launch_s3_fifo_fetch_plan`` with ``backend``."""
-    return _s3_fifo_fetch(fix, target, backend, use_pdl=use_pdl)[3]
+    """Reset ``fix`` and execute ``launch_s3_fifo_plan_fetch`` with ``backend``."""
+    fix.reset()
+    return launch_s3_fifo_plan_fetch(
+        requested_ids_flat=fix.ids,
+        item_to_slot=fix.item_to_slot,
+        slot_to_item=fix.slot_to_item,
+        scratch_items=fix.scratch_items,
+        step=fix.step,
+        s3_state=fix.s3_state,
+        s3_flags=fix.s3_flags,
+        s3_stamp=fix.s3_stamp,
+        out_miss_items=fix.out_miss_items,
+        out_dst_slots=fix.out_dst_slots,
+        out_evicted_items=fix.out_evicted_items,
+        out_num_misses=fix.out_num_misses,
+        slot_base=0,
+        item_offset=0,
+        item_count=int(fix.item_to_slot.shape[0]),
+        promote=True,
+        max_promote=fix.max_promote,
+        use_pdl=use_pdl,
+        target=target,
+        backend=backend,
+    )
 
 
 def run_s3_fifo_put(
@@ -421,122 +400,67 @@ def run_s3_fifo_put(
     *,
     use_pdl: bool = False,
 ) -> torch.Tensor:
-    """Reset ``fix`` and execute ``launch_s3_fifo_put_plan`` with ``backend``."""
+    """Reset ``fix`` and execute ``launch_s3_fifo_plan_put`` with ``backend``."""
     fix.reset()
-    _, _, _, _, out_slots, _ = launch_s3_fifo_put_plan(
+    return launch_s3_fifo_plan_put(
         item_ids_flat=fix.ids,
         item_to_slot=fix.item_to_slot,
-        item_to_host=fix.item_to_host,
         slot_to_item=fix.slot_to_item,
         scratch_items=fix.scratch_items,
         step=fix.step,
         s3_state=fix.s3_state,
         s3_flags=fix.s3_flags,
         s3_stamp=fix.s3_stamp,
-        num_host_slots=fix.num_host_slots,
+        out_src_indices=fix.out_miss_items,
+        out_dst_slots=fix.out_dst_slots,
+        out_evict_items=fix.out_evicted_items,
+        out_num_ops=fix.out_num_misses,
         slot_base=0,
+        item_offset=0,
+        item_count=int(fix.item_to_slot.shape[0]),
         admit=True,
         use_pdl=use_pdl,
         target=target,
         backend=backend,
     )
-    return out_slots
 
 
-def run_uva_transfer(
+def run_exchange_slabs(
     fix: TransferFixture,
     target: AcceleratorTarget,
     backend: SlotCacheBackend,
-    *,
-    use_pdl: bool = False,
 ) -> torch.Tensor:
-    """Reset device slab on-stream, run ``launch_uva_transfer_slabs``, and return device slab."""
+    """Reset device slab on-stream, run ``launch_exchange_slabs``, and return device slab."""
     if not is_benchmarking():
-        fix.slab.device.zero_()
-    launch_uva_transfer_slabs(
+        fix.slab.slab.zero_()
+    n_slots = int(fix.slots.shape[0])
+    launch_exchange_slabs(
         (fix.slab,),
-        copy_host_ids=fix.copy_host_ids,
-        copy_dev_slots=fix.copy_dev_slots,
-        num_copies=fix.num_copies,
-        max_copies=fix.max_copies,
-        use_pdl=use_pdl,
-        target=target,
-        backend=backend,
-    )
-    return fix.slab.device
-
-
-def run_uva_put(
-    fix: TransferFixture,
-    target: AcceleratorTarget,
-    backend: SlotCacheBackend,
-    *,
-    use_pdl: bool = False,
-) -> torch.Tensor:
-    """Reset device and host slabs on-stream, run ``launch_uva_put``, and return both slabs."""
-    assert fix.src is not None
-    assert fix.copy_src_ids is not None
-    assert fix.host_verify is not None
-    verifying = not is_benchmarking()
-    if verifying:
-        fix.slab.device.zero_()
-        fix.slab.host.copy_(fix.dev_zeros, non_blocking=True)
-    launch_uva_put(
-        src=fix.src,
-        host=fix.slab.host,
-        device=fix.slab.device,
-        host_offsets=fix.slab.host_offsets,
-        device_offsets=fix.slab.device_offsets,
-        slot_bytes=fix.slab.slot_bytes,
-        src_row_stride_bytes=int(fix.slab.slot_bytes),
-        host_row_stride_bytes=fix.slab.host_stride,
-        device_row_stride_bytes=fix.slab.dev_stride,
-        copy_src_ids=fix.copy_src_ids,
-        copy_host_ids=fix.copy_host_ids,
-        copy_dev_slots=fix.copy_dev_slots,
-        num_copies=fix.num_copies,
-        max_copies=fix.max_copies,
-        use_pdl=use_pdl,
-        target=target,
-        backend=backend,
-    )
-    if verifying:
-        fix.host_verify.copy_(fix.slab.host, non_blocking=True)
-        return torch.stack((fix.slab.device, fix.host_verify))
-    return fix.slab.device
-
-
-def run_scatter_slabs(
-    fix: TransferFixture,
-    target: AcceleratorTarget,
-    backend: SlotCacheBackend,
-) -> torch.Tensor:
-    """Reset device slab on-stream, run ``launch_scatter_slabs``, and return device slab."""
-    if not is_benchmarking():
-        fix.slab.device.zero_()
-    scatter_op = ScatterSlabOperands(
-        src=fix.slab.host,
-        dst=fix.slab.device,
-        dst_offsets=None,
-        slot_bytes=fix.slab.slot_bytes,
-        src_stride=fix.slab.host_stride,
-        dst_stride=fix.slab.dev_stride,
-    )
-    launch_scatter_slabs(
-        (scatter_op,),
-        item_ids=None,
-        dst_slots=fix.copy_dev_slots,
-        num_items=fix.num_copies,
-        num_dst_slots=fix.max_copies,
-        plan_cap=fix.max_copies,
+        ring_ptr=fix.ring_ptr,
+        mailbox_state=fix.mailbox_state,
+        scratch_ptrs=fix.scratch_ptrs,
+        fetch_items=None,
+        evict_items=None,
+        slots=fix.slots,
+        src_indices=None,
+        num_ops=fix.num_ops,
+        num_vram_slots=n_slots,
+        plan_cap=n_slots,
         num_item_bytes=0,
-        dst_slot_start=0,
+        num_put_rows=n_slots,
+        num_ring_slots=2,
+        max_items=fix.max_items,
+        max_slabs=3,
+        slot_start=0,
         slice_start=0,
-        slice_len=fix.max_copies,
+        slice_len=min(n_slots, fix.max_items),
+        tag=0,
+        flags=0,
+        timeout_ns=1_000_000_000,
         target=target,
         backend=backend,
     )
-    return fix.slab.device
+    return fix.slab.slab
 
 
 def build_ewma_harness(
@@ -582,7 +506,7 @@ def build_s3_fifo_harness(
     target: AcceleratorTarget,
     make_be: Callable[[S3FifoConfig], SlotCacheBackend],
 ) -> StageHarness[str, S3FifoConfig]:
-    """Build a Model C harness covering inclusive S3-FIFO fetch and write-through put."""
+    """Build a Model C harness covering host-less S3-FIFO fetch and put planners."""
     fix_fetch = make_s3_fifo_fixture(
         dev, num_items=512, num_resident=128, num_scratch=16, num_ids=128, seed=201
     )
@@ -614,38 +538,27 @@ def build_transfer_harness(
     target: AcceleratorTarget,
     make_be: Callable[[TransferConfig], SlotCacheBackend],
 ) -> StageHarness[str, TransferConfig]:
-    """Build a Model C harness covering UVA gather, write-through put, and slab scatter."""
-    fix_small = make_transfer_fixture(dev, num_slots=16, slot_bytes=2048, with_src=False, seed=301)
-    fix_med = make_transfer_fixture(dev, num_slots=32, slot_bytes=16384, with_src=False, seed=302)
-    fix_large = make_transfer_fixture(
-        dev, num_slots=260, slot_bytes=65536, with_src=False, seed=303
-    )
-    fix_put = make_transfer_fixture(dev, num_slots=32, slot_bytes=16384, with_src=True, seed=304)
-    # 16 slots * 4 tiles (at block_words=4096) = 64 tiles > 32 so scatter_max_grid 8/16/32 differ.
-    fix_scatter = make_transfer_fixture(
-        dev, num_slots=16, slot_bytes=65536, with_src=False, seed=305
-    )
+    """Build a Model C harness covering ``cache_exchange_slabs_`` slab geometry."""
+    fix_small = make_transfer_fixture(dev, num_slots=16, slot_bytes=2048, seed=301)
+    fix_med = make_transfer_fixture(dev, num_slots=32, slot_bytes=16384, seed=302)
+    fix_large = make_transfer_fixture(dev, num_slots=32, slot_bytes=65536, seed=303)
 
     def spills(_shape: str, cfg: TransferConfig) -> int:
         be = make_be(cfg)
         return all_launched_spills(
             target,
             [
-                lambda: run_uva_transfer(fix_small, target, be),
-                lambda: run_uva_transfer(fix_med, target, be),
-                lambda: run_uva_transfer(fix_large, target, be),
-                lambda: run_uva_put(fix_put, target, be),
-                lambda: run_scatter_slabs(fix_scatter, target, be),
+                lambda: run_exchange_slabs(fix_small, target, be),
+                lambda: run_exchange_slabs(fix_med, target, be),
+                lambda: run_exchange_slabs(fix_large, target, be),
             ],
         )
 
     def runners(_shape: str) -> list[Callable[[TransferConfig], torch.Tensor]]:
         return [
-            lambda cfg: run_uva_transfer(fix_small, target, make_be(cfg)),
-            lambda cfg: run_uva_transfer(fix_med, target, make_be(cfg)),
-            lambda cfg: run_uva_transfer(fix_large, target, make_be(cfg)),
-            lambda cfg: run_uva_put(fix_put, target, make_be(cfg)),
-            lambda cfg: run_scatter_slabs(fix_scatter, target, make_be(cfg)),
+            lambda cfg: run_exchange_slabs(fix_small, target, make_be(cfg)),
+            lambda cfg: run_exchange_slabs(fix_med, target, make_be(cfg)),
+            lambda cfg: run_exchange_slabs(fix_large, target, make_be(cfg)),
         ]
 
     return StageHarness(runners=runners, spills=spills, check=exact_tensor_parity)
@@ -656,30 +569,13 @@ def build_pdl_harness(
     target: AcceleratorTarget,
     make_be: Callable[[bool], SlotCacheBackend],
 ) -> StageHarness[str, bool]:
-    """Build a Model C harness covering S3-FIFO -> UVA transfer and wave-plan -> wave-map PDL."""
+    """Build a Model C harness covering wave-plan -> wave-map and S3-FIFO PDL."""
     fix_s3 = make_s3_fifo_fixture(
         dev, num_items=256, num_resident=64, num_scratch=16, num_ids=64, seed=502
     )
-    fix_tr = make_transfer_fixture(dev, num_slots=256, slot_bytes=16384, with_src=False, seed=503)
     fix_ewma = make_ewma_fixture(
         dev, num_items=512, num_resident=128, num_scratch=16, num_requested=128, seed=504
     )
-
-    def _run_s3_pair(be: SlotCacheBackend) -> torch.Tensor:
-        copy_h, copy_v, num_copies, out_slots, max_copies = _s3_fifo_fetch(
-            fix_s3, target, be, use_pdl=True
-        )
-        launch_uva_transfer_slabs(
-            (fix_tr.slab,),
-            copy_host_ids=copy_h,
-            copy_dev_slots=copy_v,
-            num_copies=num_copies,
-            max_copies=max_copies,
-            use_pdl=True,
-            target=target,
-            backend=be,
-        )
-        return out_slots
 
     def _run_waves_pair(be: SlotCacheBackend) -> torch.Tensor:
         run_directory_plan_waves(fix_ewma, target, be)
@@ -703,7 +599,6 @@ def build_pdl_harness(
             target,
             [
                 lambda: run_s3_fifo_fetch(fix_s3, target, be, use_pdl=True),
-                lambda: run_uva_transfer(fix_tr, target, be, use_pdl=True),
                 lambda: run_directory_plan_waves(fix_ewma, target, be),
                 lambda: run_build_wave_map(fix_ewma, target, be),
             ],
@@ -711,7 +606,7 @@ def build_pdl_harness(
 
     def runners(_shape: str) -> list[Callable[[bool], torch.Tensor]]:
         return [
-            lambda on: _run_s3_pair(make_be(on)),
+            lambda on: run_s3_fifo_fetch(fix_s3, target, make_be(on), use_pdl=True),
             lambda on: _run_waves_pair(make_be(on)),
         ]
 
@@ -751,7 +646,7 @@ def register_shared_stages[ArchT, BackendT: SlotCacheBackend](
         vendor.register_field_stage(
             stage_id="slot_cache.transfer",
             description=(
-                f"Tune {vendor_label} UVA byte-slab transfer, write-through, and scatter block "
+                f"Tune {vendor_label} bidirectional HostMailbox byte-slab exchange block "
                 "widths, warps, and grid caps."
             ),
             patch_field="transfer",
@@ -786,9 +681,7 @@ __all__ = [
     "run_build_wave_map",
     "run_directory_plan_fetch",
     "run_directory_plan_waves",
+    "run_exchange_slabs",
     "run_s3_fifo_fetch",
     "run_s3_fifo_put",
-    "run_scatter_slabs",
-    "run_uva_put",
-    "run_uva_transfer",
 ]

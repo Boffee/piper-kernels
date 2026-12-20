@@ -17,31 +17,41 @@ EWMA_RENORM_THRESH = float(1 << 24)
 EWMA_SAMPLE_K = 32
 S3_FIFO_META_LEN = 11
 
+# HostMailbox binary wire ABI constants (64-byte cacheline-aligned per slot).
+HOST_MAILBOX_ALIGNMENT = 64
+HOST_MAILBOX_STATE_ELEMENTS = 4  # [seq, arrive, status, active_seq]
+HOST_MAILBOX_MAX_SLABS = 16
+HOST_MAILBOX_MIN_SLOTS = 2
+HOST_MAILBOX_MAX_SLOTS = 64
+HOST_MAILBOX_MIN_ITEMS = 16
+HOST_MAILBOX_MAX_ITEMS = 256
+HOST_MAILBOX_LINUX_DEFAULT_TIMEOUT_NS = 5_000_000_000
+HOST_MAILBOX_WINDOWS_DEFAULT_TIMEOUT_NS = 500_000_000
+
+HOST_MAILBOX_OFF_REQ_SEQ = 0
+HOST_MAILBOX_OFF_NUM_FETCH = 8
+HOST_MAILBOX_OFF_NUM_EVICT = 12
+HOST_MAILBOX_OFF_NUM_SLABS = 16
+HOST_MAILBOX_OFF_TAG = 20
+HOST_MAILBOX_OFF_FLAGS = 24
+HOST_MAILBOX_OFF_ACK_SEQ = 64
+HOST_MAILBOX_OFF_STATUS = 72
+HOST_MAILBOX_OFF_DONE_SEQ = 128
+HOST_MAILBOX_OFF_FREE_GEN = 192
+HOST_MAILBOX_OFF_FETCH_ITEMS = 256
+
 
 @dataclass(frozen=True, slots=True)
-class UvaSlabOperands:
-    """Per-slab metadata bundle for single- or fused multi-slab H2D UVA transfers."""
+class ExchangeSlabOperands:
+    """Per-slab metadata bundle for bidirectional ``HostMailbox`` slab exchanges."""
 
-    host: torch.Tensor
-    device: torch.Tensor
-    host_offsets: torch.Tensor | None
-    device_offsets: torch.Tensor | None
+    slab: torch.Tensor
+    slot_offsets: torch.Tensor | None
     slot_bytes: int | torch.SymInt
-    host_stride: int
-    dev_stride: int
-
-
-@dataclass(frozen=True, slots=True)
-class ScatterSlabOperands:
-    """Per-slab metadata bundle for predicated pinned-host -> device slab scatters."""
-
-    src: torch.Tensor
-    dst: torch.Tensor
-    dst_offsets: torch.Tensor | None
-    slot_bytes: int | torch.SymInt
-    src_stride: int
-    dst_stride: int
+    slab_stride: int
     item_bytes: torch.Tensor | None = None
+    put_source: torch.Tensor | None = None
+    put_stride: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -71,7 +81,7 @@ class SlotCacheEwmaPlan:
 
 @dataclass(frozen=True, slots=True)
 class SlotCacheS3FifoPlan:
-    """Resolved S3-FIFO fetch and put directory planner launch configuration."""
+    """Resolved S3-FIFO ``SlotDirectory`` fetch and put planner launch configuration."""
 
     block_w: int
     num_warps: int
@@ -81,19 +91,18 @@ class SlotCacheS3FifoPlan:
 
 @dataclass(frozen=True, slots=True)
 class SlotCacheTransferPlan:
-    """Resolved UVA byte-slab transfer, write-through, and scatter launch configuration."""
+    """Resolved bidirectional ``HostMailbox`` byte-slab exchange launch configuration."""
 
     block_words: int
     tiles_per_item: int
     num_warps: int
-    max_grid: int
+    exchange_max_grid: int
     use_pdl: bool
-    scatter_max_grid: int = 16
 
 
 @dataclass(frozen=True, slots=True)
 class SlotCachePlan:
-    """Complete execution plan for ``SlotCache`` and ``SlotDirectory`` stages on a target GPU."""
+    """Complete execution plan for ``SlotDirectory`` and ``HostMailbox`` stages on a target GPU."""
 
     ewma: SlotCacheEwmaPlan
     s3_fifo: SlotCacheS3FifoPlan
@@ -133,14 +142,33 @@ __all__ = [
     "EWMA_META_LEN",
     "EWMA_RENORM_THRESH",
     "EWMA_SAMPLE_K",
+    "HOST_MAILBOX_ALIGNMENT",
+    "HOST_MAILBOX_LINUX_DEFAULT_TIMEOUT_NS",
+    "HOST_MAILBOX_MAX_ITEMS",
+    "HOST_MAILBOX_MAX_SLABS",
+    "HOST_MAILBOX_MAX_SLOTS",
+    "HOST_MAILBOX_MIN_ITEMS",
+    "HOST_MAILBOX_MIN_SLOTS",
+    "HOST_MAILBOX_OFF_ACK_SEQ",
+    "HOST_MAILBOX_OFF_DONE_SEQ",
+    "HOST_MAILBOX_OFF_FETCH_ITEMS",
+    "HOST_MAILBOX_OFF_FLAGS",
+    "HOST_MAILBOX_OFF_FREE_GEN",
+    "HOST_MAILBOX_OFF_NUM_EVICT",
+    "HOST_MAILBOX_OFF_NUM_FETCH",
+    "HOST_MAILBOX_OFF_NUM_SLABS",
+    "HOST_MAILBOX_OFF_REQ_SEQ",
+    "HOST_MAILBOX_OFF_STATUS",
+    "HOST_MAILBOX_OFF_TAG",
+    "HOST_MAILBOX_STATE_ELEMENTS",
+    "HOST_MAILBOX_WINDOWS_DEFAULT_TIMEOUT_NS",
     "S3_FIFO_META_LEN",
     "SHARED_STAGES",
-    "ScatterSlabOperands",
+    "ExchangeSlabOperands",
     "SlotCacheBackend",
     "SlotCacheEwmaPlan",
     "SlotCacheInputs",
     "SlotCachePlan",
     "SlotCacheS3FifoPlan",
     "SlotCacheTransferPlan",
-    "UvaSlabOperands",
 ]

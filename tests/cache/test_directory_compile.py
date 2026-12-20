@@ -1,4 +1,4 @@
-"""Offline NVIDIA + AMD RDNA4 Triton compilation and zero-spill tests for ``SlotDirectory`` ops."""
+"""Offline NVIDIA + AMD RDNA4 Triton compilation and zero-spill tests for ``cache`` kernels."""
 
 from __future__ import annotations
 
@@ -23,8 +23,9 @@ _OFFLINE_TARGETS = [
 @pytest.mark.parametrize("target", _OFFLINE_TARGETS)
 @pytest.mark.parametrize("multi_tier", [False, True])
 @pytest.mark.parametrize("multi_tile", [False, True])
+@pytest.mark.parametrize("has_evict_out", [False, True])
 def test_directory_plan_fetch_compiles_zero_spills(
-    target: GPUTarget, multi_tier: bool, multi_tile: bool
+    target: GPUTarget, multi_tier: bool, multi_tile: bool, has_evict_out: bool
 ) -> None:
     """Compile ``slot_cache_directory_plan_fetch_kernel`` offline on NVIDIA and AMD RDNA4."""
     cm = ".cg" if target.backend == "hip" and multi_tile else ""
@@ -42,6 +43,7 @@ def test_directory_plan_fetch_compiles_zero_spills(
         "miss_buf_ptr": "*i32",
         "out_miss_items_ptr": "*i32",
         "out_dst_slots_ptr": "*i32",
+        "out_evicted_items_ptr": "*i32",
         "out_num_misses_ptr": "*i32",
         "out_slots_ptr": "*i32",
         "num_requested": "i32",
@@ -61,6 +63,7 @@ def test_directory_plan_fetch_compiles_zero_spills(
         "has_item_tier": "constexpr",
         "multi_tier": "constexpr",
         "multi_tile": "constexpr",
+        "has_evict_out": "constexpr",
         "block_q": "constexpr",
         "block_scan": "constexpr",
         "cm": "constexpr",
@@ -71,6 +74,7 @@ def test_directory_plan_fetch_compiles_zero_spills(
         "has_item_tier": multi_tier,
         "multi_tier": multi_tier,
         "multi_tile": multi_tile,
+        "has_evict_out": has_evict_out,
         "block_q": 512 if multi_tile else 64,
         "block_scan": 512 if multi_tile else 64,
         "cm": cm,
@@ -162,67 +166,257 @@ def test_directory_plan_waves_and_build_wave_map_compile_zero_spills(
 
 
 @pytest.mark.parametrize("target", _OFFLINE_TARGETS)
-@pytest.mark.parametrize("has_dst_slots", [True, False])
-@pytest.mark.parametrize("slab_flags", [0, 3])
-def test_scatter_slabs_compiles_zero_spills(
-    target: GPUTarget, has_dst_slots: bool, slab_flags: int
-) -> None:
-    """Compile ``slot_cache_scatter_slabs_u32_kernel`` offline on NVIDIA and AMD RDNA4."""
-    sig = {
-        "src0_ptr": "*u8",
-        "dst0_ptr": "*u8",
-        "do0_ptr": "*i64",
-        "ib0_ptr": "*i32",
-        "bytes0": "i32",
-        "ss0": "i32",
-        "ds0": "i32",
-        "tiles0": "i32",
-        "src1_ptr": "*u8",
-        "dst1_ptr": "*u8",
-        "do1_ptr": "*i64",
-        "ib1_ptr": "*i32",
-        "bytes1": "i32",
-        "ss1": "i32",
-        "ds1": "i32",
-        "tiles1": "i32",
-        "src2_ptr": "*u8",
-        "dst2_ptr": "*u8",
-        "do2_ptr": "*i64",
-        "ib2_ptr": "*i32",
-        "bytes2": "i32",
-        "ss2": "i32",
-        "ds2": "i32",
-        "item_ids_ptr": "*i32",
-        "dst_slots_ptr": "*i32",
-        "num_items_ptr": "*i32",
+@pytest.mark.parametrize("has_evict_out", [False, True])
+def test_s3_fifo_planners_compile_zero_spills(target: GPUTarget, has_evict_out: bool) -> None:
+    """Compile host-less S3-FIFO fetch and put planner kernels offline on NVIDIA and AMD RDNA4."""
+    cm = ".cg" if target.backend == "hip" else ""
+    use_pdl = target.backend == "cuda" and int(target.arch) >= 120
+    fetch_sig = {
+        "requested_ids_ptr": "*i32",
+        "item_to_slot_ptr": "*i32",
+        "slot_to_item_ptr": "*i32",
+        "scratch_items_ptr": "*i32",
+        "step_ptr": "*i64",
+        "s3_state_ptr": "*i32",
+        "s3_flags_ptr": "*u8",
+        "s3_stamp_ptr": "*i64",
+        "ws_ptr": "*i32",
+        "out_miss_items_ptr": "*i32",
+        "out_dst_slots_ptr": "*i32",
+        "out_evicted_items_ptr": "*i32",
+        "out_num_misses_ptr": "*i32",
+        "out_slots_ptr": "*i32",
+        "num_requested": "i32",
+        "num_items": "i32",
+        "item_offset": "i32",
+        "item_count": "i32",
+        "num_resident": "i32",
+        "num_scratch": "i32",
+        "slot_base": "i32",
+        "max_promote": "i32",
+        "max_plan": "i32",
+        "nr_stride": "i32",
+        "promote": "constexpr",
+        "has_evict_out": "constexpr",
+        "cm": "constexpr",
+        "use_pdl": "constexpr",
+        "block": "constexpr",
+        "batch_w": "constexpr",
+        "scan_w": "constexpr",
+    }
+    fetch_src = ASTSource(
+        cache_kernels.slot_cache_s3_fifo_plan_fetch_kernel,
+        fetch_sig,
+        constexprs={
+            "promote": True,
+            "has_evict_out": has_evict_out,
+            "cm": cm,
+            "use_pdl": use_pdl,
+            "block": 512,
+            "batch_w": 512,
+            "scan_w": 512,
+        },
+        attrs={},
+    )
+    compile_and_assert_zero_spills(fetch_src, target, options={"num_warps": 8})
+
+    if not has_evict_out:
+        put_sig = {
+            "item_ids_ptr": "*i32",
+            "item_to_slot_ptr": "*i32",
+            "slot_to_item_ptr": "*i32",
+            "scratch_items_ptr": "*i32",
+            "step_ptr": "*i64",
+            "s3_state_ptr": "*i32",
+            "s3_flags_ptr": "*u8",
+            "s3_stamp_ptr": "*i64",
+            "ws_ptr": "*i32",
+            "out_src_indices_ptr": "*i32",
+            "out_dst_slots_ptr": "*i32",
+            "out_evict_items_ptr": "*i32",
+            "out_num_ops_ptr": "*i32",
+            "out_slots_ptr": "*i32",
+            "num_put": "i32",
+            "num_items": "i32",
+            "item_offset": "i32",
+            "item_count": "i32",
+            "num_resident": "i32",
+            "num_scratch": "i32",
+            "slot_base": "i32",
+            "max_plan": "i32",
+            "np_stride": "i32",
+            "admit": "constexpr",
+            "cm": "constexpr",
+            "use_pdl": "constexpr",
+            "block": "constexpr",
+            "batch_w": "constexpr",
+            "scan_w": "constexpr",
+        }
+        put_src = ASTSource(
+            cache_kernels.slot_cache_s3_fifo_plan_put_kernel,
+            put_sig,
+            constexprs={
+                "admit": True,
+                "cm": cm,
+                "use_pdl": use_pdl,
+                "block": 512,
+                "batch_w": 512,
+                "scan_w": 512,
+            },
+            attrs={},
+        )
+        compile_and_assert_zero_spills(put_src, target, options={"num_warps": 8})
+
+
+@pytest.mark.parametrize("target", _OFFLINE_TARGETS)
+@pytest.mark.parametrize("mode", ["h2d", "swap", "put_evict"])
+def test_mailbox_doorbell_and_exchange_compile_zero_spills(target: GPUTarget, mode: str) -> None:
+    """Compile doorbell and vectorized multi-slab exchange kernels offline with zero spills."""
+    use_pdl = target.backend == "cuda" and int(target.arch) >= 120
+    has_fetch = mode in ("h2d", "swap")
+    has_evict = mode in ("swap", "put_evict")
+    has_put = mode == "put_evict"
+
+    doorbell_sig = {
+        "ring_ptr_ptr": "*i64",
+        "state_ptr": "*i64",
+        "scratch_ptrs_ptr": "*i64",
+        "fetch_items_ptr": "*i32",
+        "evict_items_ptr": "*i32",
+        "num_ops_ptr": "*i32",
         "plan_cap": "i32",
-        "num_dst_slots": "i32",
-        "num_item_bytes": "i32",
         "slice_start": "i32",
         "slice_len": "i32",
-        "dst_slot_start": "i32",
+        "tag": "i32",
+        "flags": "i32",
+        "timeout_ns": "i64",
+        "num_ring_slots": "i32",
+        "slot_stride_bytes": "i64",
+        "off_evict_items": "i64",
+        "off_src_ptrs": "i64",
+        "off_dst_ptrs": "i64",
+        "n_slabs": "constexpr",
+        "max_items": "constexpr",
+        "max_slabs": "constexpr",
+        "has_fetch": "constexpr",
+        "has_evict": "constexpr",
+        "use_pdl": "constexpr",
+        "accelerator_backend": "constexpr",
+    }
+    # Verify both default (n_slabs=2, max_slabs=3) and wide multi-slab (n_slabs=5, max_slabs=8).
+    for n_slabs, max_slabs in ((2, 3), (5, 8)):
+        doorbell_src = ASTSource(
+            cache_kernels.slot_cache_mailbox_doorbell_kernel,
+            doorbell_sig,
+            constexprs={
+                "n_slabs": n_slabs,
+                "max_items": 64,
+                "max_slabs": max_slabs,
+                "has_fetch": has_fetch,
+                "has_evict": has_evict,
+                "use_pdl": use_pdl,
+                "accelerator_backend": target.backend,
+            },
+            attrs={},
+        )
+        compile_and_assert_zero_spills(doorbell_src, target, options={"num_warps": 2})
+
+    ex_sig = {
+        "slab0_ptr": "*u8",
+        "so0_ptr": "*i64",
+        "ib0_ptr": "*i32",
+        "put0_ptr": "*u8",
+        "bytes0": "i32",
+        "ss0": "i32",
+        "ps0": "i32",
+        "tiles0": "i32",
+        "slab1_ptr": "*u8",
+        "so1_ptr": "*i64",
+        "ib1_ptr": "*i32",
+        "put1_ptr": "*u8",
+        "bytes1": "i32",
+        "ss1": "i32",
+        "ps1": "i32",
+        "tiles1": "i32",
+        "slab2_ptr": "*u8",
+        "so2_ptr": "*i64",
+        "ib2_ptr": "*i32",
+        "put2_ptr": "*u8",
+        "bytes2": "i32",
+        "ss2": "i32",
+        "ps2": "i32",
+        "ring_ptr_ptr": "*i64",
+        "state_ptr": "*i64",
+        "scratch_ptrs_ptr": "*i64",
+        "fetch_items_ptr": "*i32",
+        "evict_items_ptr": "*i32",
+        "slots_ptr": "*i32",
+        "src_indices_ptr": "*i32",
+        "num_ops_ptr": "*i32",
+        "plan_cap": "i32",
+        "num_vram_slots": "i32",
+        "num_item_bytes": "i32",
+        "num_put_rows": "i32",
+        "slice_start": "i32",
+        "slice_len": "i32",
+        "slot_start": "i32",
+        "slab_offset": "i32",
         "total_tiles": "i32",
+        "num_blocks": "i32",
+        "num_ring_slots": "i32",
+        "slot_stride_bytes": "i64",
         "n_slabs": "constexpr",
         "slab_flags": "constexpr",
-        "has_dst_slots": "constexpr",
+        "max_items": "constexpr",
+        "max_slabs": "constexpr",
+        "has_fetch": "constexpr",
+        "has_evict": "constexpr",
+        "has_put": "constexpr",
+        "has_slots": "constexpr",
+        "has_src_indices": "constexpr",
+        "signal_done": "constexpr",
+        "use_pdl": "constexpr",
         "block_w": "constexpr",
+        "accelerator_backend": "constexpr",
     }
+    # slab_flags bit 0 = has_offsets, bit 1 = has_item_bytes, bit 2 = is_vec16 (128-bit vector).
+    slab_flags = 4 if mode == "h2d" else (6 if mode == "swap" else 3)
     attrs: dict[tuple[int, ...], list[tuple[str, int]]] = (
-        {(idx,): [("tt.divisibility", 16)] for idx in (0, 1, 4, 5, 6)} if slab_flags == 0 else {}
+        {(idx,): [("tt.divisibility", 16)] for idx in (0, 3, 4, 5, 6)}
+        if (slab_flags & 4) != 0
+        else {}
     )
-    src = ASTSource(
-        cache_kernels.slot_cache_scatter_slabs_u32_kernel,
-        sig,
+    ex_src = ASTSource(
+        cache_kernels.slot_cache_exchange_slabs_u32_kernel,
+        ex_sig,
         constexprs={
             "n_slabs": 1,
             "slab_flags": slab_flags,
-            "has_dst_slots": has_dst_slots,
-            "block_w": 4096,
+            "max_items": 64,
+            "max_slabs": 3,
+            "has_fetch": has_fetch,
+            "has_evict": has_evict,
+            "has_put": has_put,
+            "has_slots": True,
+            "has_src_indices": has_put,
+            "signal_done": True,
+            "use_pdl": use_pdl,
+            "block_w": 2048 if (target.backend == "cuda" and int(target.arch) >= 120) else 4096,
+            "accelerator_backend": target.backend,
         },
         attrs=attrs,
     )
-    compiled = compile_and_assert_zero_spills(src, target, options={"num_warps": 8})
-    if target.backend == "cuda" and slab_flags == 0:
-        ptx = compiled.asm["ptx"]
-        assert ("ld.global.v4" in ptx) or ("ld.global.b128" in ptx)
-        assert ("st.global.v4" in ptx) or ("st.global.b128" in ptx)
+    compiled = compile_and_assert_zero_spills(ex_src, target, options={"num_warps": 8})
+    if (slab_flags & 4) != 0:
+        if target.backend == "cuda":
+            ptx = compiled.asm["ptx"]
+            assert (
+                ("ld.global.cs.v4" in ptx) or ("ld.global.v4" in ptx) or ("ld.global.b128" in ptx)
+            )
+            assert (
+                ("st.global.cs.v4" in ptx) or ("st.global.v4" in ptx) or ("st.global.b128" in ptx)
+            )
+        else:
+            amdgcn = compiled.asm["amdgcn"]
+            assert "global_load_b128" in amdgcn
+            assert "global_store_b128" in amdgcn

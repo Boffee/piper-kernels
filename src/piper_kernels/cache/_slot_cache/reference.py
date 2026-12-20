@@ -7,8 +7,8 @@ from collections.abc import Callable, Sequence
 
 import torch
 
-from .._cache import SlotCache, SlotDirectory, TieredSlab
-from .ops import FetchPlan, WavePlan
+from .._cache import SlotDirectory
+from .ops import ExchangePlan
 from .validation import (
     EWMA_META_LEN,
     EWMA_RENORM_THRESH,
@@ -122,38 +122,6 @@ def _find_victim_sampled_ref(
     return fb_slot, fb_score, empty_cursor
 
 
-def _copy_slab_1way(slab: TieredSlab, host_idx: int, dev_slot: int) -> None:
-    nbytes = slab.resolved_slot_bytes
-    if slab.host_offsets is not None:
-        h_off = int(slab.host_offsets[host_idx].item())
-        src = slab.host[h_off : h_off + nbytes]
-    else:
-        src = slab.host[host_idx, :nbytes]
-    if slab.device_offsets is not None:
-        d_off = int(slab.device_offsets[dev_slot].item())
-        slab.device[d_off : d_off + nbytes].copy_(src)
-    else:
-        slab.device[dev_slot, :nbytes].copy_(src)
-
-
-def _put_slab_row(slab: TieredSlab, src_row: torch.Tensor, host_idx: int, dev_slot: int) -> None:
-    nbytes = slab.resolved_slot_bytes
-    row = src_row[:nbytes]
-    if dev_slot >= 0:
-        if slab.device_offsets is not None:
-            d_off = int(slab.device_offsets[dev_slot].item())
-            slab.device[d_off : d_off + nbytes].copy_(row)
-        else:
-            slab.device[dev_slot, :nbytes].copy_(row)
-    if host_idx >= 0:
-        row_cpu = row.detach().cpu()
-        if slab.host_offsets is not None:
-            h_off = int(slab.host_offsets[host_idx].item())
-            slab.host[h_off : h_off + nbytes].copy_(row_cpu)
-        else:
-            slab.host[host_idx, :nbytes].copy_(row_cpu)
-
-
 def _clear_scratch_list(
     i2s: list[int],
     scr: list[int],
@@ -172,35 +140,43 @@ def _clear_scratch_list(
         scr[j] = -1
 
 
-class _S3RefState:
-    """Mutable host mirror of packed inclusive S3-FIFO state for exact bit-for-bit parity."""
+def _copy_or_return_plan_tensor(
+    values: list[int], *, out: torch.Tensor | None, device: torch.device
+) -> torch.Tensor:
+    src = torch.tensor(values, dtype=torch.int32, device=device)
+    if out is not None:
+        out.copy_(src)
+        return out
+    return src
 
-    def __init__(self, cache: SlotCache) -> None:
+
+class _S3RefState:
+    """Mutable host mirror of packed host-less S3-FIFO state for exact bit-for-bit parity."""
+
+    def __init__(self, directory: SlotDirectory) -> None:
         (
             self.item_to_slot_t,
-            self.item_to_host_t,
             self.slot_to_item_t,
             self.scratch_items_t,
             self.step_t,
             self.state_t,
             self.flags_t,
             self.stamp_t,
-        ) = cache.directory_tensors()
-        self.cache = cache
+        ) = directory.directory_tensors()
+        self.directory = directory
         self.i2s: list[int] = self.item_to_slot_t.detach().cpu().tolist()
-        self.i2h: list[int] = self.item_to_host_t.detach().cpu().tolist()
         self.s2i: list[int] = self.slot_to_item_t.detach().cpu().tolist()
         self.scr: list[int] = self.scratch_items_t.detach().cpu().tolist()
         self.state: list[int] = self.state_t.detach().cpu().tolist()
         self.flags: list[int] = self.flags_t.detach().cpu().tolist()
         self.stamp: list[int] = self.stamp_t.detach().cpu().tolist()
         self.small_cap, self.main_cap, self.ghost_cap, rings_len = s3_fifo_ring_layout(
-            cache.num_resident
+            directory.num_resident
         )
         self.free_off = S3_FIFO_META_LEN
-        self.small_off = self.free_off + cache.num_resident
+        self.small_off = self.free_off + directory.num_resident
         self.main_off = self.small_off + self.small_cap
-        self.ghost_off = self.small_off + cache.num_resident
+        self.ghost_off = self.small_off + directory.num_resident
         self.gpos_off = self.free_off + rings_len
         self.main_all_pinned = False
         self.step_t.add_(1)
@@ -208,8 +184,8 @@ class _S3RefState:
         _clear_scratch_list(
             self.i2s,
             self.scr,
-            n_items=cache.num_items,
-            base_scratch_slot=cache.slot_base + cache.num_resident,
+            n_items=directory.num_items,
+            base_scratch_slot=directory.slot_base + directory.num_resident,
             count=self.state[10],
         )
         self.state[10] = 0
@@ -234,7 +210,7 @@ class _S3RefState:
         if self.state[8] >= self.ghost_cap:
             g_head = self.state[6]
             ev_g = self._ring_pop(self.ghost_off, self.ghost_cap, 6)
-            if 0 <= ev_g < self.cache.num_items and self.state[self.gpos_off + ev_g] == g_head:
+            if 0 <= ev_g < self.directory.num_items and self.state[self.gpos_off + ev_g] == g_head:
                 self.state[self.gpos_off + ev_g] = -1
         g_tail = self.state[7]
         self._ring_push(item_e, self.ghost_off, self.ghost_cap, 6)
@@ -320,12 +296,13 @@ class _S3RefState:
             return self._admit_warmup(want_main), False
         return self._admit_evict(prefer_main=want_main)
 
-    def commit_admit(self, e: int, *, transfer_from_host: bool) -> int:
+    def commit_admit(self, e: int) -> tuple[int, int]:
+        """Admit item ``e`` into a resident slot, returning ``(local_slot, evicted_occupant)``."""
         g_pos = self.state[self.gpos_off + e]
         want_main = 0 <= g_pos < self.ghost_cap
         v, rec_g = self.admit_slot(want_main)
         if v < 0:
-            return -1
+            return -1, -1
         if want_main:
             self.state[self.ghost_off + g_pos] = -1
             self.state[self.gpos_off + e] = -1
@@ -334,17 +311,13 @@ class _S3RefState:
             self.ghost_push(occ_v)
         if occ_v >= 0:
             self.i2s[occ_v] = -1
-        if transfer_from_host:
-            h_idx = self.i2h[e]
-            for slab in self.cache.slabs:
-                _copy_slab_1way(slab, h_idx, v)
         self.s2i[v] = e
-        self.i2s[e] = self.cache.slot_base + v
+        self.i2s[e] = self.directory.slot_base + v
         self.stamp[v] = self.cur_step << 2
-        return v
+        return v, occ_v
 
     def flush(self) -> None:
-        dev = self.cache.device
+        dev = self.directory.device
         self.item_to_slot_t.copy_(torch.tensor(self.i2s, dtype=torch.int32, device=dev))
         self.slot_to_item_t.copy_(torch.tensor(self.s2i, dtype=torch.int32, device=dev))
         self.scratch_items_t.copy_(torch.tensor(self.scr, dtype=torch.int32, device=dev))
@@ -353,104 +326,221 @@ class _S3RefState:
         self.stamp_t.copy_(torch.tensor(self.stamp, dtype=torch.int64, device=dev))
 
 
-def cache_fetch_reference_(
-    requested_ids: torch.Tensor,
-    cache: SlotCache,
+def _pack_fetch_plan_outputs(
+    plans: tuple[list[int], list[int], list[int]],
     *,
-    promote: bool = True,
-    max_promote: int | None = None,
-) -> torch.Tensor:
-    """Reference implementation of ``cache_fetch_`` for inclusive S3-FIFO ``SlotCache``."""
-    st = _S3RefState(cache)
+    i2s: list[int],
+    req_flat: list[int],
+    req_shape: torch.Size,
+    subrange: tuple[int, int],
+    max_plan: int,
+    record_evictions: bool,
+    out_bufs: tuple[
+        torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None
+    ],
+    device: torch.device,
+) -> ExchangePlan:
+    fetch_out, dst_out, evict_out = plans
+    item_offset, cnt = subrange
+    out_fetch_items, out_dst_slots, out_evict_items, out_num_ops = out_bufs
+    n_m = len(fetch_out)
+    pad = [-1] * (max_plan - n_m)
+    m_pad = _copy_or_return_plan_tensor(fetch_out + pad, out=out_fetch_items, device=device)
+    d_pad = _copy_or_return_plan_tensor(dst_out + pad, out=out_dst_slots, device=device)
+    want_evict = record_evictions or out_evict_items is not None
+    ev_pad = (
+        _copy_or_return_plan_tensor(evict_out + pad, out=out_evict_items, device=device)
+        if want_evict
+        else None
+    )
+    n_t = _copy_or_return_plan_tensor([n_m], out=out_num_ops, device=device)
+    out_flat = [i2s[int(r) + item_offset] if 0 <= int(r) < cnt else -1 for r in req_flat]
+    slot_ids = torch.tensor(out_flat, dtype=torch.int32, device=device).view(req_shape)
+    return ExchangePlan(
+        num_ops=n_t,
+        slot_ids=slot_ids,
+        fetch_items=m_pad,
+        evict_items=ev_pad,
+        dst_slots=d_pad,
+    )
+
+
+def _s3_fifo_plan_fetch_reference_(  # noqa: PLR0913 - mirrors public cache_plan_fetch_ signature
+    requested_ids: torch.Tensor,
+    directory: SlotDirectory,
+    *,
+    item_offset: int,
+    item_count: int | None,
+    promote: bool,
+    max_promote: int | None,
+    record_evictions: bool,
+    out_fetch_items: torch.Tensor | None,
+    out_dst_slots: torch.Tensor | None,
+    out_evict_items: torch.Tensor | None,
+    out_num_ops: torch.Tensor | None,
+) -> ExchangePlan:
+    dev = directory.device
+    cnt = (directory.num_items - item_offset) if item_count is None else item_count
+    st = _S3RefState(directory)
     req_flat = requested_ids.detach().cpu().reshape(-1).tolist()
-    slot_lo = cache.slot_base
-    slot_hi = slot_lo + cache.num_resident
+    slot_lo = directory.slot_base
+    slot_hi = slot_lo + directory.num_resident
+
+    eff_max = len(req_flat) if max_promote is None else min(len(req_flat), max_promote)
+    if not promote or directory.num_resident == 0:
+        eff_max = 0
+    default_cap = min(len(req_flat), eff_max + directory.num_scratch, cnt)
+    max_plan = (
+        int(out_fetch_items.shape[0])
+        if out_fetch_items is not None
+        else (
+            int(out_dst_slots.shape[0])
+            if out_dst_slots is not None
+            else (int(out_evict_items.shape[0]) if out_evict_items is not None else default_cap)
+        )
+    )
+
     seen_miss: set[int] = set()
     misses: list[int] = []
-
     for raw_e in req_flat:
-        e = int(raw_e)
-        if not (0 <= e < cache.num_items):
+        r = int(raw_e)
+        if not (0 <= r < cnt):
             continue
+        e = r + item_offset
         cur_slot = st.i2s[e]
         if slot_lo <= cur_slot < slot_hi:
             local_v = cur_slot - slot_lo
             if (st.stamp[local_v] >> 2) != st.cur_step:
                 st.stamp[local_v] = (st.cur_step << 2) | min((st.stamp[local_v] & 3) + 1, 3)
-        elif 0 <= st.i2h[e] < cache.num_host_slots and e not in seen_miss:
+        elif e not in seen_miss:
             seen_miss.add(e)
             misses.append(e)
 
-    eff_max = len(misses) if max_promote is None else min(len(misses), max_promote)
     promotes_done = 0
     scratch_used = 0
+    miss_out: list[int] = []
+    dst_out: list[int] = []
+    evict_out: list[int] = []
     for e in misses:
         promoted = False
-        if (
-            promote
-            and cache.num_resident > 0
-            and promotes_done < eff_max
-            and st.commit_admit(e, transfer_from_host=True) >= 0
-        ):
-            promotes_done += 1
-            promoted = True
-        if not promoted and scratch_used < cache.num_scratch:
-            local_s = cache.num_resident + scratch_used
-            for slab in cache.slabs:
-                _copy_slab_1way(slab, st.i2h[e], local_s)
+        if promote and directory.num_resident > 0 and promotes_done < eff_max:
+            v, occ = st.commit_admit(e)
+            if v >= 0:
+                miss_out.append(e)
+                dst_out.append(v)
+                evict_out.append(occ)
+                promotes_done += 1
+                promoted = True
+        if not promoted and scratch_used < directory.num_scratch:
+            local_s = directory.num_resident + scratch_used
             st.scr[scratch_used] = e
-            st.i2s[e] = cache.slot_base + local_s
+            st.i2s[e] = directory.slot_base + local_s
+            miss_out.append(e)
+            dst_out.append(local_s)
+            evict_out.append(-1)
             scratch_used += 1
 
     st.state[10] = scratch_used
     st.flush()
-    out_flat = [st.i2s[int(e)] if 0 <= int(e) < cache.num_items else -1 for e in req_flat]
-    return torch.tensor(out_flat, dtype=torch.int32, device=cache.device).view(requested_ids.shape)
+    return _pack_fetch_plan_outputs(
+        (miss_out, dst_out, evict_out),
+        i2s=st.i2s,
+        req_flat=req_flat,
+        req_shape=requested_ids.shape,
+        subrange=(item_offset, cnt),
+        max_plan=max_plan,
+        record_evictions=record_evictions,
+        out_bufs=(out_fetch_items, out_dst_slots, out_evict_items, out_num_ops),
+        device=dev,
+    )
 
 
-def cache_put_reference_(
+def cache_plan_put_reference_(
     item_ids: torch.Tensor,
-    cache: SlotCache,
-    sources: Sequence[torch.Tensor],
+    directory: SlotDirectory,
     *,
+    item_offset: int = 0,
+    item_count: int | None = None,
     admit: bool = True,
-) -> torch.Tensor:
-    """Reference implementation of ``cache_put_`` for inclusive S3-FIFO ``SlotCache``."""
-    st = _S3RefState(cache)
+    out_src_indices: torch.Tensor | None = None,
+    out_dst_slots: torch.Tensor | None = None,
+    out_evict_items: torch.Tensor | None = None,
+    out_num_ops: torch.Tensor | None = None,
+) -> ExchangePlan:
+    """Reference implementation of ``cache_plan_put_`` for host-less S3-FIFO ``SlotDirectory``."""
+    dev = directory.device
+    cnt = (directory.num_items - item_offset) if item_count is None else item_count
+    st = _S3RefState(directory)
     ids_flat = item_ids.detach().cpu().reshape(-1).tolist()
-    slot_lo = cache.slot_base
-    slot_hi = slot_lo + cache.num_resident
+    slot_lo = directory.slot_base
+    slot_hi = slot_lo + directory.num_resident
+
+    default_cap = min(len(ids_flat), cnt)
+    max_plan = (
+        int(out_src_indices.shape[0])
+        if out_src_indices is not None
+        else (
+            int(out_dst_slots.shape[0])
+            if out_dst_slots is not None
+            else (int(out_evict_items.shape[0]) if out_evict_items is not None else default_cap)
+        )
+    )
 
     seen: set[int] = set()
-    dedup: list[tuple[int, int]] = []
+    dedup_rev: list[tuple[int, int]] = []
     for i in range(len(ids_flat) - 1, -1, -1):
-        e = int(ids_flat[i])
-        if 0 <= e < cache.num_items and e not in seen:
+        r = int(ids_flat[i])
+        if not (0 <= r < cnt):
+            continue
+        e = r + item_offset
+        if e not in seen:
             seen.add(e)
-            dedup.append((e, i))
+            dedup_rev.append((e, i))
             cur_slot = st.i2s[e]
             if slot_lo <= cur_slot < slot_hi:
                 local_v = cur_slot - slot_lo
                 st.stamp[local_v] = (st.cur_step << 2) | (st.stamp[local_v] & 3)
 
-    for e, src_i in reversed(dedup):
-        h_idx = st.i2h[e]
-        h_valid = 0 <= h_idx < cache.num_host_slots
+    src_out: list[int] = []
+    dst_out: list[int] = []
+    evict_out: list[int] = []
+    for e, src_i in reversed(dedup_rev):
         cur_slot = st.i2s[e]
-        target_v = -1
         if slot_lo <= cur_slot < slot_hi:
             target_v = cur_slot - slot_lo
             st.stamp[target_v] = (st.cur_step << 2) | (st.stamp[target_v] & 3)
-        elif admit and cache.num_resident > 0 and h_valid:
-            target_v = st.commit_admit(e, transfer_from_host=False)
-
-        if target_v >= 0 or h_valid:
-            for slab, src in zip(cache.slabs, sources, strict=True):
-                _put_slab_row(slab, src[src_i], h_idx if h_valid else -1, target_v)
+            evict_id = -1
+        elif admit and directory.num_resident > 0:
+            target_v, occ = st.commit_admit(e)
+            evict_id = occ if target_v >= 0 else e
+        else:
+            target_v = -1
+            evict_id = e
+        src_out.append(src_i)
+        dst_out.append(target_v)
+        evict_out.append(evict_id)
 
     st.flush()
-    out_flat = [st.i2s[int(e)] if 0 <= int(e) < cache.num_items else -1 for e in ids_flat]
-    return torch.tensor(out_flat, dtype=torch.int32, device=cache.device).view(item_ids.shape)
+    n_ops = len(src_out)
+    s_pad = _copy_or_return_plan_tensor(
+        src_out + [-1] * (max_plan - n_ops), out=out_src_indices, device=dev
+    )
+    d_pad = _copy_or_return_plan_tensor(
+        dst_out + [-1] * (max_plan - n_ops), out=out_dst_slots, device=dev
+    )
+    e_pad = _copy_or_return_plan_tensor(
+        evict_out + [-1] * (max_plan - n_ops), out=out_evict_items, device=dev
+    )
+    n_t = _copy_or_return_plan_tensor([n_ops], out=out_num_ops, device=dev)
+    out_flat = [st.i2s[int(r) + item_offset] if 0 <= int(r) < cnt else -1 for r in ids_flat]
+    slot_ids = torch.tensor(out_flat, dtype=torch.int32, device=dev).view(item_ids.shape)
+    return ExchangePlan(
+        num_ops=n_t,
+        slot_ids=slot_ids,
+        evict_items=e_pad,
+        src_indices=s_pad,
+        dst_slots=d_pad,
+    )
 
 
 def _directory_tier_ranges(directory: SlotDirectory) -> list[tuple[int, int]]:
@@ -528,6 +618,7 @@ def _spill_candidate_to_scratch(
     cur_step: int,
     miss_out: list[int],
     dst_out: list[int],
+    evict_out: list[int],
 ) -> bool:
     """Assign ``best_e`` to the coldest unpinned scratch slot; return False if all are pinned."""
     best_scr, _ = _min_unpinned_slot(
@@ -549,6 +640,7 @@ def _spill_candidate_to_scratch(
     i2s[best_e] = slot_lo + local_s
     miss_out.append(best_e)
     dst_out.append(local_s)
+    evict_out.append(-1)
     return True
 
 
@@ -567,8 +659,8 @@ def _resolve_directory_fetch_candidates(  # noqa: PLR0913 - internal reference o
     empty_cursor: int,
     eff_max: int,
     hysteresis: float,
-) -> tuple[list[int], list[int], int]:
-    """Promote hot misses or spill into persistent scratch, returning ``(miss, dst, cursor)``."""
+) -> tuple[list[int], list[int], list[int], int]:
+    """Promote hot misses or spill into scratch, returning ``(miss, dst, evict, cursor)``."""
     slot_lo = directory.slot_base
     multi_tier = len(tier_ranges) > 1
     can_promote = eff_max > 0
@@ -576,6 +668,7 @@ def _resolve_directory_fetch_candidates(  # noqa: PLR0913 - internal reference o
     promotes_done = 0
     miss_out: list[int] = []
     dst_out: list[int] = []
+    evict_out: list[int] = []
     hyst_f32 = _f32(hysteresis)
 
     for cand_ord, best_e in enumerate(candidates):
@@ -607,6 +700,7 @@ def _resolve_directory_fetch_candidates(  # noqa: PLR0913 - internal reference o
                 i2s[best_e] = slot_lo + best_v
                 miss_out.append(best_e)
                 dst_out.append(best_v)
+                evict_out.append(occ_v)
                 promotes_done += 1
                 can_promote = promotes_done < eff_max
                 promoted = True
@@ -624,18 +718,9 @@ def _resolve_directory_fetch_candidates(  # noqa: PLR0913 - internal reference o
                 cur_step=cur_step,
                 miss_out=miss_out,
                 dst_out=dst_out,
+                evict_out=evict_out,
             )
-    return miss_out, dst_out, empty_cursor
-
-
-def _copy_or_return_plan_tensor(
-    values: list[int], *, out: torch.Tensor | None, device: torch.device
-) -> torch.Tensor:
-    src = torch.tensor(values, dtype=torch.int32, device=device)
-    if out is not None:
-        out.copy_(src)
-        return out
-    return src
+    return miss_out, dst_out, evict_out, empty_cursor
 
 
 def cache_plan_fetch_reference_(  # noqa: PLR0913 - mirrors public cache_plan_fetch_ signature
@@ -646,14 +731,33 @@ def cache_plan_fetch_reference_(  # noqa: PLR0913 - mirrors public cache_plan_fe
     item_count: int | None = None,
     promote: bool = True,
     max_promote: int | None = None,
-    decay: float = 0.99,
-    hysteresis: float = 1.05,
-    out_miss_items: torch.Tensor | None = None,
+    decay: float | None = None,
+    hysteresis: float | None = None,
+    record_evictions: bool = False,
+    out_fetch_items: torch.Tensor | None = None,
     out_dst_slots: torch.Tensor | None = None,
-    out_num_misses: torch.Tensor | None = None,
-) -> FetchPlan:
-    """Reference implementation of ``cache_plan_fetch_`` for ``SlotDirectory``."""
+    out_evict_items: torch.Tensor | None = None,
+    out_num_ops: torch.Tensor | None = None,
+) -> ExchangePlan:
+    """Reference implementation of ``cache_plan_fetch_`` for EWMA and S3-FIFO ``SlotDirectory``."""
+    if directory.policy == "s3_fifo":
+        return _s3_fifo_plan_fetch_reference_(
+            requested_ids,
+            directory,
+            item_offset=item_offset,
+            item_count=item_count,
+            promote=promote,
+            max_promote=max_promote,
+            record_evictions=record_evictions,
+            out_fetch_items=out_fetch_items,
+            out_dst_slots=out_dst_slots,
+            out_evict_items=out_evict_items,
+            out_num_ops=out_num_ops,
+        )
+
     dev = directory.device
+    resolved_decay = 0.99 if decay is None else decay
+    resolved_hyst = 1.05 if hysteresis is None else hysteresis
     cnt = (directory.num_items - item_offset) if item_count is None else item_count
     req_flat = requested_ids.detach().cpu().reshape(-1).tolist()
     ewma_t, ewma_state_t = directory._policy_tensors
@@ -661,7 +765,7 @@ def cache_plan_fetch_reference_(  # noqa: PLR0913 - mirrors public cache_plan_fe
     state_list = ewma_state_t.detach().cpu().tolist()
     cur_step = int(state_list[0]) + 1
     state_list[0] = cur_step
-    ew, inv_sc, state_list[1] = _advance_ewma_inv_scale(ew, state_list[1], decay)
+    ew, inv_sc, state_list[1] = _advance_ewma_inv_scale(ew, state_list[1], resolved_decay)
     pin_stamp = [int(x) for x in state_list[EWMA_META_LEN:]]
     ew_list = ew.tolist()
     i2s = directory.item_to_slot.detach().cpu().tolist()
@@ -679,9 +783,13 @@ def cache_plan_fetch_reference_(  # noqa: PLR0913 - mirrors public cache_plan_fe
         eff_max = 0
     default_cap = min(len(req_flat), eff_max + directory.num_scratch, cnt)
     max_plan = (
-        int(out_miss_items.shape[0])
-        if out_miss_items is not None
-        else (int(out_dst_slots.shape[0]) if out_dst_slots is not None else default_cap)
+        int(out_fetch_items.shape[0])
+        if out_fetch_items is not None
+        else (
+            int(out_dst_slots.shape[0])
+            if out_dst_slots is not None
+            else (int(out_evict_items.shape[0]) if out_evict_items is not None else default_cap)
+        )
     )
 
     candidates = _score_directory_fetch_tiles(
@@ -699,7 +807,7 @@ def cache_plan_fetch_reference_(  # noqa: PLR0913 - mirrors public cache_plan_fe
         inv_sc_f32=_f32(inv_sc),
         can_stage=eff_max > 0 or directory.num_scratch > 0,
     )
-    miss_out, dst_out, state_list[2] = _resolve_directory_fetch_candidates(
+    miss_out, dst_out, evict_out, state_list[2] = _resolve_directory_fetch_candidates(
         candidates,
         directory=directory,
         i2s=i2s,
@@ -712,7 +820,7 @@ def cache_plan_fetch_reference_(  # noqa: PLR0913 - mirrors public cache_plan_fe
         cur_step=cur_step,
         empty_cursor=int(state_list[2]),
         eff_max=eff_max,
-        hysteresis=hysteresis,
+        hysteresis=resolved_hyst,
     )
 
     state_list[EWMA_META_LEN:] = pin_stamp
@@ -722,17 +830,17 @@ def cache_plan_fetch_reference_(  # noqa: PLR0913 - mirrors public cache_plan_fe
     directory._slot_to_item.copy_(torch.tensor(s2i, dtype=torch.int32, device=dev))
     directory._scratch_items.copy_(torch.tensor(scr, dtype=torch.int32, device=dev))
 
-    n_m = len(miss_out)
-    m_pad = _copy_or_return_plan_tensor(
-        miss_out + [-1] * (max_plan - n_m), out=out_miss_items, device=dev
+    return _pack_fetch_plan_outputs(
+        (miss_out, dst_out, evict_out),
+        i2s=i2s,
+        req_flat=req_flat,
+        req_shape=requested_ids.shape,
+        subrange=(item_offset, cnt),
+        max_plan=max_plan,
+        record_evictions=record_evictions,
+        out_bufs=(out_fetch_items, out_dst_slots, out_evict_items, out_num_ops),
+        device=dev,
     )
-    d_pad = _copy_or_return_plan_tensor(
-        dst_out + [-1] * (max_plan - n_m), out=out_dst_slots, device=dev
-    )
-    n_t = _copy_or_return_plan_tensor([n_m], out=out_num_misses, device=dev)
-    out_flat = [i2s[int(r) + item_offset] if 0 <= int(r) < cnt else -1 for r in req_flat]
-    slot_ids = torch.tensor(out_flat, dtype=torch.int32, device=dev).view(requested_ids.shape)
-    return FetchPlan(slot_ids=slot_ids, miss_items=m_pad, dst_slots=d_pad, num_misses=n_t)
 
 
 def cache_plan_waves_reference_(
@@ -743,10 +851,10 @@ def cache_plan_waves_reference_(
     item_count: int | None = None,
     update_stats: bool = True,
     decay: float = 0.99,
-    out_miss_items: torch.Tensor | None = None,
-    out_num_misses: torch.Tensor | None = None,
-) -> WavePlan:
-    """Reference implementation of ``cache_plan_waves_`` for ``SlotDirectory``."""
+    out_fetch_items: torch.Tensor | None = None,
+    out_num_ops: torch.Tensor | None = None,
+) -> ExchangePlan:
+    """Reference implementation of ``cache_plan_waves_`` for EWMA ``SlotDirectory``."""
     dev = directory.device
     cnt = (directory.num_items - item_offset) if item_count is None else item_count
     i2s = directory.item_to_slot.detach().cpu().tolist()
@@ -798,18 +906,19 @@ def cache_plan_waves_reference_(
     misses = [
         e for e in range(directory.num_items) if counts[e] > 0 and i2s[e] < 0 and _can_miss(e)
     ]
-    miss_cap = (
-        int(out_miss_items.shape[0]) if out_miss_items is not None else min(len(req_flat), cnt)
+    n_m = len(misses)
+    max_cap = (
+        int(out_fetch_items.shape[0]) if out_fetch_items is not None else min(len(req_flat), cnt)
     )
-    miss_t = _copy_or_return_plan_tensor(
-        misses + [-1] * (miss_cap - len(misses)), out=out_miss_items, device=dev
+    m_pad = _copy_or_return_plan_tensor(
+        misses + [-1] * (max_cap - n_m), out=out_fetch_items, device=dev
     )
-    num_t = _copy_or_return_plan_tensor([len(misses)], out=out_num_misses, device=dev)
-    return WavePlan(miss_items=miss_t, num_misses=num_t)
+    n_t = _copy_or_return_plan_tensor([n_m], out=out_num_ops, device=dev)
+    return ExchangePlan(num_ops=n_t, fetch_items=m_pad)
 
 
 def cache_build_wave_map_reference_(
-    plan: WavePlan,
+    plan: ExchangePlan,
     directory: SlotDirectory,
     wave: int,
     *,
@@ -817,95 +926,153 @@ def cache_build_wave_map_reference_(
     double_buffer: bool = False,
 ) -> torch.Tensor:
     """Reference implementation of ``cache_build_wave_map_``."""
+    if plan.fetch_items is None:
+        raise ValueError("cache_build_wave_map_reference_ requires plan.fetch_items")
     dev = directory.device
     buf_size = directory.num_scratch // 2 if double_buffer else directory.num_scratch
-    buf_offset = (wave & 1) * buf_size if double_buffer else 0
-    wave_list = [-1] * directory.num_items
-    max_misses = min(int(plan.miss_items.shape[0]), directory.num_items)
-    total = max(0, min(int(plan.num_misses.detach().cpu().item()), max_misses))
-    start = wave * buf_size
-    if start < total:
-        miss_list = plan.miss_items.detach().cpu().tolist()
-        count = min(total - start, buf_size)
-        for j in range(count):
-            e = int(miss_list[start + j])
-            if 0 <= e < directory.num_items:
-                wave_list[e] = directory.slot_base + directory.num_resident + buf_offset + j
-    return _copy_or_return_plan_tensor(wave_list, out=out, device=dev)
+    buf_offset = (int(wave) & 1) * buf_size if double_buffer else 0
+    miss_list = plan.fetch_items.detach().cpu().tolist()
+    total = min(max(int(plan.num_ops[0].item()), 0), len(miss_list), directory.num_items)
+    start = int(wave) * buf_size
+    count = min(max(total - start, 0), buf_size)
+    wave_map = [-1] * directory.num_items
+    slot_origin = directory.slot_base + directory.num_resident + buf_offset
+    for j in range(count):
+        e = int(miss_list[start + j])
+        if 0 <= e < directory.num_items:
+            wave_map[e] = slot_origin + j
+    return _copy_or_return_plan_tensor(wave_map, out=out, device=dev)
 
 
-def cache_scatter_slabs_reference_(  # noqa: PLR0913 - mirrors public cache_scatter_slabs_ signature
-    src_slabs: Sequence[torch.Tensor],
-    dst_slabs: Sequence[torch.Tensor],
+def _slab_slice(
+    slab: torch.Tensor, offsets: torch.Tensor | None, slot: int, nbytes: int
+) -> torch.Tensor:
+    if offsets is not None:
+        off = int(offsets[slot].item())
+        return slab[off : off + nbytes]
+    return slab[slot, :nbytes]
+
+
+def _resolve_ref_bytes(item_id: int, item_bytes: torch.Tensor | None, slot_bytes: int) -> int:
+    if item_bytes is None:
+        return slot_bytes
+    if not (0 <= item_id < int(item_bytes.shape[0])):
+        return 0
+    return min(max(int(item_bytes[item_id].item()), 0), slot_bytes)
+
+
+def _apply_ref_exchange_slab(  # noqa: PLR0913 - internal reference oracle helper
+    slab: torch.Tensor,
+    host_slab: torch.Tensor,
+    offset: torch.Tensor | None,
+    ib: torch.Tensor | None,
+    put_src: torch.Tensor | None,
     *,
-    num_items: torch.Tensor,
-    dst_offsets: Sequence[torch.Tensor | None] | None = None,
+    sb: int,
+    v_id: int,
+    v_ok: bool,
+    f_id: int,
+    e_id: int,
+    p_row: int,
+    p_ok: bool,
+) -> None:
+    if e_id >= 0:
+        n_d2h = _resolve_ref_bytes(e_id, ib, sb)
+        if n_d2h > 0:
+            if v_ok:
+                host_slab[e_id, :n_d2h].copy_(_slab_slice(slab, offset, v_id, n_d2h).detach().cpu())
+            elif p_ok and put_src is not None:
+                host_slab[e_id, :n_d2h].copy_(put_src[p_row, :n_d2h].detach().cpu())
+    if not v_ok:
+        return
+    if f_id >= 0:
+        n_h2d = _resolve_ref_bytes(f_id, ib, sb)
+        if n_h2d > 0:
+            _slab_slice(slab, offset, v_id, n_h2d).copy_(host_slab[f_id, :n_h2d].to(slab.device))
+    elif p_ok and put_src is not None:
+        _slab_slice(slab, offset, v_id, sb).copy_(put_src[p_row, :sb])
+
+
+def cache_exchange_slabs_reference_(  # noqa: PLR0913 - mirrors cache_exchange_slabs_ semantics
+    slabs: Sequence[torch.Tensor],
+    host_store: Sequence[torch.Tensor],
+    *,
+    plan: ExchangePlan | None = None,
+    num_ops: torch.Tensor | None = None,
+    fetch_items: torch.Tensor | None = None,
+    evict_items: torch.Tensor | None = None,
+    put_sources: Sequence[torch.Tensor] | None = None,
+    src_indices: torch.Tensor | None = None,
+    slot_offsets: Sequence[torch.Tensor | None] | None = None,
     slot_bytes: Sequence[int] | None = None,
-    item_ids: torch.Tensor | None = None,
     item_bytes: Sequence[torch.Tensor | None] | None = None,
-    dst_slots: torch.Tensor | None = None,
-    dst_slot_start: int = 0,
+    slots: torch.Tensor | None = None,
+    slot_start: int = 0,
     slice_start: int = 0,
     slice_len: int | None = None,
 ) -> None:
-    """Reference implementation of ``cache_scatter_slabs_``."""
-    n_slabs = len(src_slabs)
-    eff_slice_len = int(src_slabs[0].shape[0]) if slice_len is None else int(slice_len)
-    do_list = [None] * n_slabs if dst_offsets is None else list(dst_offsets)
+    """Reference oracle for bidirectional ``cache_exchange_slabs_`` over CPU ``host_store``."""
+    if plan is not None:
+        num_ops = plan.num_ops if num_ops is None else num_ops
+        fetch_items = plan.fetch_items if fetch_items is None else fetch_items
+        evict_items = plan.evict_items if evict_items is None else evict_items
+        src_indices = plan.src_indices if src_indices is None else src_indices
+        slots = plan.dst_slots if slots is None else slots
+    if num_ops is None:
+        raise ValueError("cache_exchange_slabs_reference_: plan or num_ops is required")
+    n_slabs = len(slabs)
+    offs_list = [None] * n_slabs if slot_offsets is None else list(slot_offsets)
     ib_list = [None] * n_slabs if item_bytes is None else list(item_bytes)
-    sb_list = (
-        [int(s.shape[1]) for s in src_slabs] if slot_bytes is None else [int(b) for b in slot_bytes]
-    )
-    ids_list = item_ids.detach().cpu().tolist() if item_ids is not None else None
-    slots_list = dst_slots.detach().cpu().tolist() if dst_slots is not None else None
-    plan_cap = (
-        len(slots_list)
-        if slots_list is not None
-        else (len(ids_list) if ids_list is not None else (1 << 31) - 1)
-    )
-    total = max(0, min(int(num_items.detach().cpu().item()), plan_cap))
-    count = max(0, min(total - slice_start, eff_slice_len))
+    sbytes = [
+        int(slabs[i].shape[1]) if (slot_bytes is None or slot_bytes[i] == 0) else int(slot_bytes[i])
+        for i in range(n_slabs)
+    ]
+    ref_caps = [
+        int(t.shape[0]) for t in (fetch_items, evict_items, slots, src_indices) if t is not None
+    ]
+    plan_cap = min(ref_caps) if ref_caps else (int(put_sources[0].shape[0]) if put_sources else 0)
+    total = min(max(int(num_ops[0].item()), 0), plan_cap)
+    eff_len = plan_cap if slice_len is None else int(slice_len)
+    count = min(max(total - int(slice_start), 0), eff_len)
     if count <= 0:
         return
-    num_dst_slots = (
-        int(do_list[0].shape[0]) if do_list[0] is not None else int(dst_slabs[0].shape[0])
+
+    num_vram_slots = (
+        int(offs_list[0].shape[0]) if offs_list[0] is not None else int(slabs[0].shape[0])
     )
-    for k in range(n_slabs):
-        src_k = src_slabs[k]
-        dst_k = dst_slabs[k]
-        do_k = do_list[k]
-        ib_raw = ib_list[k]
-        ib_k = ib_raw.detach().cpu().tolist() if ib_raw is not None else None
-        sb_k = sb_list[k]
-        for local_j in range(count):
-            plan_idx = slice_start + local_j
-            if slots_list is not None:
-                v_id = int(slots_list[plan_idx])
-                if not (0 <= v_id < num_dst_slots):
-                    continue
-            else:
-                v_id = dst_slot_start + local_j
-            if ib_k is not None:
-                assert ids_list is not None
-                e_id = int(ids_list[plan_idx])
-                nbytes = max(0, min(int(ib_k[e_id]), sb_k)) if 0 <= e_id < len(ib_k) else 0
-            else:
-                nbytes = sb_k
-            if nbytes <= 0:
-                continue
-            payload = src_k[local_j, :nbytes].to(device=dst_k.device)
-            if do_k is not None:
-                off = int(do_k[v_id].detach().cpu().item())
-                dst_k[off : off + nbytes].copy_(payload)
-            else:
-                dst_k[v_id, :nbytes].copy_(payload)
+    for j in range(count):
+        idx = int(slice_start) + j
+        v_id = int(slots[idx].item()) if slots is not None else int(slot_start) + j
+        v_ok = 0 <= v_id < num_vram_slots
+        f_id = int(fetch_items[idx].item()) if fetch_items is not None else -1
+        e_id = int(evict_items[idx].item()) if evict_items is not None else -1
+        p_row = (
+            int(src_indices[idx].item())
+            if (put_sources is not None and src_indices is not None)
+            else idx
+        )
+        p_ok = put_sources is not None and 0 <= p_row < int(put_sources[0].shape[0])
+        for s in range(n_slabs):
+            _apply_ref_exchange_slab(
+                slabs[s],
+                host_store[s],
+                offs_list[s],
+                ib_list[s],
+                put_sources[s] if put_sources is not None else None,
+                sb=sbytes[s],
+                v_id=v_id,
+                v_ok=v_ok,
+                f_id=f_id,
+                e_id=e_id,
+                p_row=p_row,
+                p_ok=p_ok,
+            )
 
 
 __all__ = [
     "cache_build_wave_map_reference_",
-    "cache_fetch_reference_",
+    "cache_exchange_slabs_reference_",
     "cache_plan_fetch_reference_",
+    "cache_plan_put_reference_",
     "cache_plan_waves_reference_",
-    "cache_put_reference_",
-    "cache_scatter_slabs_reference_",
 ]

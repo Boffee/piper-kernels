@@ -327,6 +327,7 @@ def slot_cache_directory_plan_fetch_kernel(  # noqa: C901 - fused host-less EWMA
     miss_buf_ptr,
     out_miss_items_ptr,
     out_dst_slots_ptr,
+    out_evicted_items_ptr,
     out_num_misses_ptr,
     out_slots_ptr,
     num_requested,
@@ -346,6 +347,7 @@ def slot_cache_directory_plan_fetch_kernel(  # noqa: C901 - fused host-less EWMA
     has_item_tier: tl.constexpr,
     multi_tier: tl.constexpr,
     multi_tile: tl.constexpr,
+    has_evict_out: tl.constexpr,
     block_q: tl.constexpr,
     block_scan: tl.constexpr,
     cm: tl.constexpr,
@@ -363,6 +365,8 @@ def slot_cache_directory_plan_fetch_kernel(  # noqa: C901 - fused host-less EWMA
             _pad_neg_one(out_slots_ptr, 0, num_requested, block_q)
         _pad_neg_one(out_miss_items_ptr, 0, max_plan, block_q)
         _pad_neg_one(out_dst_slots_ptr, 0, max_plan, block_q)
+        if has_evict_out:
+            _pad_neg_one(out_evicted_items_ptr, 0, max_plan, block_q)
         tl.store(out_num_misses_ptr, 0)
         return
 
@@ -446,6 +450,8 @@ def slot_cache_directory_plan_fetch_kernel(  # noqa: C901 - fused host-less EWMA
     if num_misses == 0:
         _pad_neg_one(out_miss_items_ptr, 0, max_plan, block_q)
         _pad_neg_one(out_dst_slots_ptr, 0, max_plan, block_q)
+        if has_evict_out:
+            _pad_neg_one(out_evicted_items_ptr, 0, max_plan, block_q)
         tl.store(out_num_misses_ptr, 0)
         return
 
@@ -531,6 +537,8 @@ def slot_cache_directory_plan_fetch_kernel(  # noqa: C901 - fused host-less EWMA
                         tl.store(item_to_slot_ptr + best_e, slot_base + best_v, cache_modifier=cm)
                         tl.store(out_miss_items_ptr + total_copies, best_e)
                         tl.store(out_dst_slots_ptr + total_copies, best_v)
+                        if has_evict_out:
+                            tl.store(out_evicted_items_ptr + total_copies, occ_v)
                         total_copies += 1
                         promotes_done += 1
                         if promotes_done >= max_promote:
@@ -572,6 +580,8 @@ def slot_cache_directory_plan_fetch_kernel(  # noqa: C901 - fused host-less EWMA
                     tl.store(item_to_slot_ptr + best_e, slot_base + local_s, cache_modifier=cm)
                     tl.store(out_miss_items_ptr + total_copies, best_e)
                     tl.store(out_dst_slots_ptr + total_copies, local_s)
+                    if has_evict_out:
+                        tl.store(out_evicted_items_ptr + total_copies, -1)
                     total_copies += 1
                 else:
                     can_scratch = 0
@@ -583,6 +593,8 @@ def slot_cache_directory_plan_fetch_kernel(  # noqa: C901 - fused host-less EWMA
         tl.store(ewma_state_ptr + 2, empty_cursor.to(tl.int64), cache_modifier=cm)
     _pad_neg_one(out_miss_items_ptr, total_copies, max_plan, block_q)
     _pad_neg_one(out_dst_slots_ptr, total_copies, max_plan, block_q)
+    if has_evict_out:
+        _pad_neg_one(out_evicted_items_ptr, total_copies, max_plan, block_q)
     tl.store(out_num_misses_ptr, total_copies)
     tl.debug_barrier()
 

@@ -1,26 +1,27 @@
 # GPU Slot Caches
 
-`piper_kernels.cache` provides two clean, GPU-driven fixed-slot cache abstractions without host
-readbacks or synchronization, preserving `torch.compile(fullgraph=True, dynamic=True)` and
-CUDA/HIP Graph capture:
+`piper_kernels.cache` provides one unified, domain-agnostic, GPU-driven fixed-slot caching
+toolkit without host readbacks or synchronizations, preserving
+`torch.compile(fullgraph=True, dynamic=True)` and CUDA/HIP Graph capture:
 
-- **Host-less residency directories + predicated slab scatter (`SlotDirectory` +
-  `cache_plan_fetch_` / `cache_plan_waves_` / `cache_build_wave_map_` /
-  `cache_scatter_slabs_`):** pure GPU-only EWMA residency/eviction planning separated from byte
-  transport for immutable externally staged stores (such as 4-tier VRAM → RAM → NVMe weight
-  offload using small pinned staging buffers).
-- **Inclusive pinned-host ↔ device UVA caches (`SlotCache` + `cache_fetch_` / `cache_put_`):**
-  self-contained S3-FIFO write-through UVA transport for mutable GPU-produced caches (such as
-  paged/sparse KV pools where pinned host RAM holds a backing copy and VRAM caches a hot subset
-  with free evictions).
+- **Host-less residency directories (`SlotDirectory` + `cache_plan_fetch_` / `cache_plan_put_` /
+  `cache_plan_waves_` / `cache_build_wave_map_`):** pure GPU-only residency, eviction, and wave
+  planning supporting both `policy="ewma"` (frequency-scored multi-tier residency + wave
+  streaming) and `policy="s3_fifo"` (Small/Main/Ghost scan-resistant residency + exclusive put
+  planning).
+- **Bidirectional GPU↔CPU mailbox exchange (`HostMailbox` + `cache_exchange_slabs_`):**
+  caller-owned mapped host ring using non-RMW system-scope `release`/`acquire` polling,
+  zero-copy indirect host pointers (`src_ptrs` / `dst_ptrs`), 1-RTT full-duplex in-place swap
+  (evict D2H + fetch H2D concurrently), GPU-source `put` swaps, and `timeout_ns` poison
+  recovery.
 
-Native cache execution operators (`cache_fetch_`, `cache_put_`, `cache_plan_fetch_`,
-`cache_plan_waves_`, `cache_build_wave_map_`, `cache_scatter_slabs_`) require **NVIDIA
+Native cache execution operators (`cache_plan_fetch_`, `cache_plan_put_`, `cache_plan_waves_`,
+`cache_build_wave_map_`, `cache_exchange_slabs_`) require **NVIDIA
 (`sm80`/`sm86`/`sm89`/`sm120`/`sm121`)** or **AMD RDNA4 (`gfx1200`/`gfx1201`)** on Linux or
 64-bit Windows (see [supported accelerators](../README.md#supported-accelerators)) and raise
 `ValueError` on CPU or unsupported GPUs before mutating caller-owned storage.
-`slot_cache_storage_specs`, `slot_directory_storage_specs`, `TieredSlab`, `SlotCache`, and
-`SlotDirectory` also support `meta` and CUDA `FakeTensorMode` shape tracing.
+`slot_directory_storage_specs`, `host_mailbox_specs`, `SlotDirectory`, and `HostMailbox` also
+support `meta` and CUDA `FakeTensorMode` shape tracing.
 
 ## Public surface
 
@@ -28,43 +29,39 @@ Exported from `piper_kernels.cache`:
 
 | Symbol | Purpose |
 |---|---|
-| `SlotDirectory` | Pure host-less GPU residency directory handle (`policy="ewma"`), owning zero byte slabs, optional multi-tier `tier_resident_counts` / `item_tier`, read-only `ewma` / `slot_to_item` accessors, and zero-readback `commit_resident_()` |
+| `SlotDirectory` | Pure host-less GPU residency directory handle (`policy="ewma"` or `"s3_fifo"`), owning zero byte slabs; optional multi-tier `tier_resident_counts` / `item_tier`, `ewma`, and `commit_resident_()` for `"ewma"` |
 | `SlotDirectorySpecs` / `slot_directory_storage_specs` | Exact metadata tensor shapes and dtypes for caller-managed `SlotDirectory` allocation |
-| `FetchPlan` | GPU fetch plan (`slot_ids`, `miss_items`, directory-local `dst_slots`, `num_misses`) returned by `cache_plan_fetch_` |
-| `WavePlan` | GPU active-miss plan (`miss_items` padded with `-1`, plus `num_misses`) returned by `cache_plan_waves_` |
-| `cache_plan_fetch_` | Single-launch O(K) GPU EWMA fetch planner on `SlotDirectory` writing `(miss_items, dst_slots, num_misses)` strictly in VRAM without re-staging active scratch hits |
-| `cache_plan_waves_` | Single-launch O(K) GPU planner on `SlotDirectory` that clears stale persistent scratch mappings, compacts unique active offloaded misses, and optionally updates EWMA via O(1) inverse-scale decay |
+| `ExchangePlan` | Unified GPU plan (`num_ops`, optional `slot_ids`, `fetch_items`, `evict_items`, `src_indices`, `dst_slots`) returned by `cache_plan_fetch_`, `cache_plan_put_`, and `cache_plan_waves_` and accepted directly by `cache_exchange_slabs_(..., plan=...)` |
+| `HostMailbox` | Validated GPU handle over a caller-owned mapped host ring (`ring_ptr`, `state[4]`, `.status` poison latch, `scratch_ptrs`, `timeout_ns`) |
+| `HostMailboxSpecs` / `host_mailbox_specs` | Exact 64-byte-aligned binary ring wire layout (`max_slabs` up to 16, default 3), field byte offsets, and GPU control tensor shapes |
+| `cache_plan_fetch_` | Single-launch GPU fetch planner on `SlotDirectory` (`"ewma"` or `"s3_fifo"`), optionally recording 1-to-1 aligned `evict_items` |
+| `cache_plan_put_` | Single-launch GPU put planner on `SlotDirectory(policy="s3_fifo")` with last-write-wins dedup, resident admission/eviction, and non-admitted D2H spill IDs |
+| `cache_plan_waves_` | Single-launch O(K) GPU wave planner on `SlotDirectory(policy="ewma")` clearing stale scratch mappings and compacting unique offloaded misses |
 | `cache_build_wave_map_` | Single-CTA GPU wave-only `wave_to_slot` map builder for `SlotDirectory` (supports `double_buffer=True`, zero mutations to `item_to_slot`) |
-| `cache_scatter_slabs_` | Pure GPU-predicated pinned-host → VRAM scatter over 1..N slabs (indexed `dst_slots` or consecutive `dst_slot_start`, optional per-item `item_bytes`, zero PCIe reads on empty chunks) |
-| `TieredSlab` | Paired `(pinned CPU host, GPU device)` `uint8` byte slab descriptor (2-D fixed-stride or 1-D byte arena with static `int64` GPU offsets) |
-| `SlotCache` | Frozen handle over `1..N` `TieredSlab`s and caller-owned inclusive S3-FIFO directory tensors (`item_to_slot` and `item_to_host` are the stable public seam) |
-| `SlotCacheSpecs` / `slot_cache_storage_specs` | Exact directory tensor shapes and dtypes for caller-managed `SlotCache` allocation |
-| `cache_fetch_` | Resolve requested item IDs into device slots, pulling misses H2D from pinned host RAM on GPU (`SlotCache`, `policy="s3_fifo"`) |
-| `cache_put_` | Single-pass GPU write-through from staging sources to pinned host RAM and VRAM (`SlotCache`, `policy="s3_fifo"`) |
+| `cache_exchange_slabs_` | Bidirectional multi-slab (up to `max_slabs <= 16` in 1 doorbell RTT) GPU↔Host byte mover over `HostMailbox`: H2D fetch, D2H save, 1-RTT full-duplex in-place swap, and GPU-source `put` swap |
 | `CachePolicy` | `Literal["ewma", "s3_fifo"]` |
 
-## Choosing the right abstraction
+## Choosing a policy
 
-| Abstraction | Best for | Behavior |
+| Policy | Best for | Behavior |
 |---|---|---|
-| `SlotDirectory` (`policy="ewma"`) + `cache_scatter_slabs_` | **Immutable weight offload** (e.g., 4-tier VRAM → RAM → NVMe MoE banks, mixed-bitrate tiers) | Separates GPU residency decisions from byte transport (zero multi-GB pinned slabs, zero D2H writeback swaps). `O(1)` global inverse-scale decay + deterministic power-of-32 sampled victims (exact scan for tiers `<= 32` slots) + `hysteresis` + persistent inclusive scratch keep `cache_plan_fetch_` `O(num_requested)` independent of `num_items`/`num_resident`. |
-| `SlotCache` (`policy="s3_fifo"`) + `cache_fetch_` / `cache_put_` | **Mutable paged / sparse KV caches** (`N = 4K–100K+` blocks) | Inclusive write-through: pinned host RAM holds a full backing copy (`item_to_host[id]`) and VRAM caches a hot subset with free evictions (0 PCIe write-back). Fixed 10% Small / 90% Main / 90% Ghost rings with 2-bit CLOCK frequencies run in amortized `O(num_requested + num_scratch)` independent of `num_items` with zero host syncs. |
+| `policy="ewma"` | **Read-only hot-subset caching & wave streaming** (e.g., offloaded weights, mixed-tier banks) | `O(1)` global inverse-scale decay + deterministic power-of-32 sampled victims + `hysteresis` + persistent scratch hits + `cache_plan_waves_` / `cache_build_wave_map_` (`double_buffer=True`) + `commit_resident_()`. |
+| `policy="s3_fifo"` | **Exclusive read/write fixed-slot pools** (e.g., paged/sparse state caches with `N = 4K–100K+` items) | Fixed 10% Small / 90% Main / 90% Ghost rings with 2-bit CLOCK frequencies, amortized `O(num_requested + num_scratch)`, `cache_plan_fetch_(..., record_evictions=True)` + `cache_plan_put_`. |
 
 ## Quick start
 
-### Host-staged immutable weight offload (`SlotDirectory` + `cache_scatter_slabs_`)
-
-For immutable weights backed by an external host/NVMe store and small pinned staging buffers,
-separate GPU directory planning from predicated slab scatter:
+### Read-only fetch + 2-stream wave streaming (`policy="ewma"`)
 
 ```python
 import torch
 from piper_kernels.cache import (
+    HostMailbox,
     SlotDirectory,
     cache_build_wave_map_,
+    cache_exchange_slabs_,
     cache_plan_fetch_,
     cache_plan_waves_,
-    cache_scatter_slabs_,
+    host_mailbox_specs,
 )
 
 device = torch.device("cuda")
@@ -77,143 +74,152 @@ directory = SlotDirectory.empty(
     initial_resident_items=list(range(128)),
 )
 
-with torch.inference_mode():
-    # Pre-allocated GPU buffers (disjoint slices of one control tensor allow 1 tiny D2H copy).
-    ctrl = torch.empty((1 + 16,), dtype=torch.int32, device=device)
-    dst_slots = torch.empty((16,), dtype=torch.int32, device=device)
+specs = host_mailbox_specs(num_slots=2, max_items=64, max_slabs=3)
+# Caller allocates zeroed 64B-aligned mapped host ring of `specs.ring_bytes`, starts host worker,
+# and passes its GPU-accessible device pointer in `ring_ptr`:
+mailbox = HostMailbox(device=device, ring_ptr=ring_ptr, specs=specs)
 
-    # Decode: plan on GPU (bounds-checked per-layer subrange), stage misses on host, scatter to VRAM.
+with torch.inference_mode():
+    # Decode: plan on GPU (bounds-checked per-partition subrange), then H2D fetch via mailbox.
     plan = cache_plan_fetch_(
         topk_ids,
         directory,
         item_offset=layer_idx * 128,
         item_count=128,
         max_promote=2,
-        out_num_misses=ctrl[:1],
-        out_miss_items=ctrl[1:],
-        out_dst_slots=dst_slots,
     )
-    # Caller copies `ctrl` D2H async, stages chunk into pinned `staging_slabs`, then scatters:
-    cache_scatter_slabs_(
-        staging_slabs,
+    cache_exchange_slabs_(
         dev_slabs,
-        num_items=plan.num_misses,
-        dst_offsets=dev_offsets,
-        item_ids=plan.miss_items,
+        mailbox,
+        plan=plan,
+        slot_offsets=dev_offsets,
+        slot_bytes=slab_bytes,
         item_bytes=item_bytes,
-        dst_slots=plan.dst_slots,
-        slice_start=0,
-        slice_len=chunk_slots,
+        tag=layer_idx,
     )
 
-    # Prefill waves: plan misses, build wave map once per wave, scatter chunks into scratch.
+    # Prefill waves: plan misses, build double-buffered wave map, stream chunks into scratch.
     wave_plan = cache_plan_waves_(
         topk_ids,
         directory,
         item_offset=layer_idx * 128,
         item_count=128,
-        out_num_misses=ctrl[:1],
-        out_miss_items=ctrl[1:],
     )
     wave_map = cache_build_wave_map_(wave_plan, directory, wave=0, double_buffer=True)
-    cache_scatter_slabs_(
-        staging_slabs,
+    cache_exchange_slabs_(
         dev_slabs,
-        num_items=wave_plan.num_misses,
-        dst_offsets=dev_offsets,
-        item_ids=wave_plan.miss_items,
-        item_bytes=item_bytes,
-        dst_slots=None,
-        dst_slot_start=directory.num_resident,
+        mailbox,
+        plan=wave_plan,
+        slot_start=directory.num_resident,
         slice_start=0,
         slice_len=chunk_slots,
+        slot_offsets=dev_offsets,
+        slot_bytes=slab_bytes,
+        item_bytes=item_bytes,
+        tag=layer_idx,
     )
-
-# Step-boundary rebalance: caller transfers hot items to victim VRAM slots, then commits atomically.
-directory.commit_resident_(promoted_items, victim_slots)
 ```
 
-Pass `double_buffer=True` to `cache_build_wave_map_` (requires even `directory.num_scratch >= 2`)
-to alternate between scratch halves `[0..H)` and `[H..2H)` (`H = directory.num_scratch // 2`,
-`base = (wave & 1) * H`) and overlap `moe_ffn` on a compute stream with staging/scattering the
-next wave on a copy stream using two alternating `out=` buffers (`wave_maps[w & 1]`). Because
-`cache_plan_waves_` unconditionally clears stale persistent scratch mappings in-kernel before
-scanning and `cache_build_wave_map_` never mutates `directory.item_to_slot`, Wave 0 stays
-strictly resident-only and race-free across eager calls and CUDA/HIP Graph replays.
-
-### Paged / sparse KV cache (`SlotCache` + `s3_fifo` + `cache_put_`)
+### Exclusive read/write fetch & put (`policy="s3_fifo"` + 1-RTT full-duplex swap)
 
 ```python
 import torch
-from piper_kernels.cache import SlotCache, TieredSlab, cache_fetch_, cache_put_
+from piper_kernels.cache import (
+    SlotDirectory,
+    cache_exchange_slabs_,
+    cache_plan_fetch_,
+    cache_plan_put_,
+)
 
-device = torch.device("cuda")
-slot_bytes = 2176  # e.g. one packed 4-token Trellis KV block (4-byte aligned)
-host_kv = torch.empty((65536, slot_bytes), dtype=torch.uint8, pin_memory=True)
-dev_kv = torch.empty((4096 + 64, slot_bytes), dtype=torch.uint8, device=device)
-
-kv_cache = SlotCache.empty(
-    slabs=(TieredSlab(host=host_kv, device=dev_kv),),
+directory = SlotDirectory.empty(
     num_items=65536,
     num_resident=4096,
     num_scratch=64,
     policy="s3_fifo",
+    device=device,
 )
 
 with torch.inference_mode():
-    # Commit completed block(s) from a small GPU staging tensor [M, slot_bytes].
-    # Pass `commit_ids = [-1]` on non-commit decode steps for a zero-work no-op inside CUDA Graphs.
-    cache_put_(commit_ids, kv_cache, sources=(staging_bytes,), admit=True)
+    # Commit newly produced GPU items: VRAM-only (0 CPU wakeups) when no victims are evicted,
+    # in-place D2H victim save + VRAM write on eviction, or direct D2H spill when not admitted.
+    put_plan = cache_plan_put_(commit_ids, directory, admit=True)
+    cache_exchange_slabs_(
+        dev_slabs,
+        mailbox,
+        plan=put_plan,
+        put_sources=staging_sources,
+    )
 
-    # Pull top-k sparse blocks into VRAM (O(K) per step, zero host syncs).
-    active_slots = cache_fetch_(topk_block_ids, kv_cache)
+    # Fetch missing items with 1-to-1 aligned evicted victims: 1 doorbell round-trip +
+    # full-duplex simultaneous D2H victim save & H2D miss load in one GPU kernel!
+    fetch_plan = cache_plan_fetch_(topk_block_ids, directory, record_evictions=True)
+    cache_exchange_slabs_(
+        dev_slabs,
+        mailbox,
+        plan=fetch_plan,
+    )
 ```
+
+## HostMailbox wire contract
+
+`host_mailbox_specs(num_slots=2, max_items=64, max_slabs=3)` (supporting `1 <= max_slabs <= 16`)
+defines the exact 64-byte-aligned per-slot wire layout shared between GPU kernels and the
+caller's host polling worker:
+
+- **Host memory coherence:** Allocate the ring in fine-grained, system-coherent mapped host
+  memory (`cudaHostAllocMapped` on CUDA; **`hipHostMallocCoherent`** on AMD ROCm/HIP). Do not
+  use non-coherent mapped buffers on ROCm, as GPU system-scope `release`/`acquire` polling
+  requires coherent host visibility over PCIe.
+- **Cacheline 0 (GPU → CPU):** `req_seq: int64` (offset 0, release-store after writing header
+  and item IDs), `num_fetch: int32` (8), `num_evict: int32` (12), `num_slabs: int32` (16),
+  `tag: int32` (20), `flags: int32` (24).
+- **Cacheline 1 (CPU → GPU):** `ack_seq: int64` (offset 64, release-store after populating
+  `src_ptrs`/`dst_ptrs` and `status`), `status: int32` (72, `0` = OK, nonzero = error sentinel;
+  on nonzero `status`, the GPU latches `mailbox.status` and short-circuits without executing
+  copies or signaling `done_seq`, so host workers must not wait for `done_seq` on error).
+- **Cacheline 2 (GPU → CPU):** `done_seq: int64` (offset 128, release-store after all GPU
+  blocks finish reading `src_ptrs` and flushing D2H writes to `dst_ptrs`, allowing the host
+  worker to drop read/write pins or drain bounce buffers).
+- **Cacheline 3 (CPU → GPU):** `free_gen: int64` (offset 192, exact-equality generation counter
+  written by the host worker as `gen + 1` once a ring slot's post-`done_seq` cleanup finishes,
+  polled by the GPU when reusing that ring slot for generation `gen >= 1`).
+- **Payload arrays (64-byte aligned from offset 256):** `fetch_items: int32[max_items]`,
+  `evict_items: int32[max_items]`, `src_ptrs: uint64[max_slabs, max_items]`,
+  `dst_ptrs: uint64[max_slabs, max_items]`. Pointers are GPU-accessible device addresses (`0`
+  skips that item/direction); the host worker transparently returns direct mapped pinned
+  pointers for zero-copy hits or bounce-buffer pointers for pageable/storage fallback.
+- **Pointer alignment for 128-bit vector transfers:** For any 2-D slab without `slot_offsets`
+  whose `slot_bytes`, row stride (`slab.stride(0)`), and base address (`slab.data_ptr()`) are
+  multiples of 16 bytes, `cache_exchange_slabs_` issues 128-bit (`v4`/`b128`) streaming
+  loads/stores on both NVIDIA and AMD RDNA4, and **requires nonzero `src_ptrs`/`dst_ptrs` for
+  that slab to be 16-byte aligned** (4-byte alignment suffices for non-16B-aligned or
+  offset-indexed slabs).
 
 ## Layout, validation, and graph contracts
 
-- **Host-less `SlotDirectory` contracts:**
-  - `SlotDirectory` owns pure GPU metadata (zero byte slabs) and supports optional multi-tier
-    resident partitions via `tier_resident_counts` + `item_tier: int32[num_items]` (`0..T-1` for
-    evictable tiers, `-1` for unowned or resident-only items excluded from eviction and miss
-    planning).
-  - `cache_plan_fetch_` and `cache_plan_waves_` accept bounds-checked local-to-global ID windows
-    `(item_offset, item_count)` (out-of-range positive IDs `>= item_count` map to `-1` and never
-    touch neighboring partitions) and caller-owned GPU output buffers (`out_miss_items`,
-    `out_dst_slots`, `out_num_misses`), allowing disjoint slices of a single packed control tensor
-    (`ctrl[:1]` + `ctrl[1:]`). When running under `torch.inference_mode()`, allocate any packed
-    control buffer inside `torch.inference_mode()` (or pass separate tensors) so slice views
-    remain mutable.
-  - `cache_plan_fetch_` preserves active scratch hits in-place without emitting them into
-    `miss_items`, and writes directory-local `dst_slots` in `[0, num_resident + num_scratch)`
-    (ready to pass directly to `cache_scatter_slabs_`).
-  - `directory.commit_resident_(items, resident_slots)` atomically updates resident placements,
-    evicts replaced occupants, clears promoted scratch or moved resident entries, and lowers
-    `empty_cursor` without host readbacks.
-- **Predicated multi-slab scatter (`cache_scatter_slabs_`):**
-  - Pure pinned-host → GPU byte transport over `[slice_start, slice_start + slice_len)` with zero
-    directory or wave-map side effects; fuses up to 3 slabs per Triton launch and caps the grid to
-    the vendor-tuned `scatter_max_grid` (16 CTAs by default) to saturate PCIe without hogging SMs.
-  - Supports 2-D `uint8` slabs (4-byte-aligned width/stride) and contiguous 1-D `uint8` arenas
-    with static `int64` GPU `dst_offsets`, indexed (`dst_slots`) or contiguous (`dst_slot_start`)
-    destination placement, and optional per-item `item_bytes[k]` (copying exact byte lengths,
-    including non-4-byte-aligned tails, without touching trailing padding or guard bytes).
-  - Exits immediately with zero PCIe reads and zero VRAM writes when `slice_start >= num_items[0]`.
-- **Inclusive `SlotCache` multi-slab & 1-D byte arenas:**
-  - `SlotCache` accepts `1..N` `TieredSlab`s driven by one S3-FIFO directory decision (fused into
-    1 H2D UVA launch per group of up to 3 slabs, with SM100+ PDL overlap). Each slab side can be a
-    2-D `uint8` tensor (`[num_slots, slot_bytes]`, contiguous or 4-byte-aligned row stride) or a
-    contiguous 1-D `uint8` arena indexed by a static `int64` GPU `offsets` tensor with explicit
-    4-byte-aligned `slot_bytes`.
-  - Multiple `SlotCache` or `SlotDirectory` handles may share one caller-owned `item_to_slot`
-    tensor across disjoint `[slot_base, slot_base + num_resident + num_scratch)` ranges
-    (`slot_base + num_resident + num_scratch - 1 <= 2**31 - 1`).
-  - `cache_put_` accepts one 2-D GPU `uint8` source `[item_ids.numel(), slot_bytes]` per slab
-    (disjoint from cache storage). Duplicate valid IDs within one call use last-write-wins with
-    zero write races; when `admit=False`, already-resident items still update in VRAM alongside
-    pinned host RAM so VRAM never goes stale.
-- **Invalid/sentinel IDs & lifecycle resets:**
-  - `requested_ids` and `item_ids` accept `int32` or `int64` GPU tensors of any shape. Entries
-    `< 0` or out of bounds (checked in 64-bit before narrowing) are GPU-side no-ops returning `-1`.
-  - `clear_scratch_()` clears only scratch mappings while preserving resident slots and policy
-    scores; `reset_scores_()` resets policy metadata while keeping residency intact; `reset_()`
-    additionally clears scratch and resident mappings (and resets S3-FIFO rings / EWMA cursor).
+- **Zero-work fast paths:** `cache_exchange_slabs_` exits immediately on GPU without signaling
+  the host worker when `slice_start >= num_ops[0]`, when all item IDs in the slice are `< 0`,
+  or on GPU-source `put` steps with zero evictions.
+- **Fault / timeout poison latch:** On poll timeout or nonzero host `status`, `HostMailbox`
+  latches the failing step into `mailbox.status` (`state[2:3]` of the 4-element `int64`
+  `state` buffer). All subsequent launches on that mailbox short-circuit immediately so
+  captured CUDA/HIP Graphs never hang or trip Windows WDDM TDR. Never clear `status` alone —
+  synchronize both GPU and host worker and recreate or zero both the ring and `mailbox.state`.
+- **Deadlock-free 2-launch architecture & automatic chunking:** Every exchange runs a 1-CTA
+  doorbell followed by bounded multi-CTA copy launches (overlapped via hardware PDL on
+  `sm120`/`sm121` and stream-ordered on `sm80`–`sm89` and `gfx1200`/`gfx1201`), avoiding
+  multi-CTA cooperative spin-deadlocks on smaller GPUs and Windows WDDM while leaving SMs free
+  for concurrent compute streams. When `len(slabs) > 3` (up to `max_slabs <= 16`), one
+  doorbell RTT resolves all slabs and the GPU chunks copy launches in groups of 3 slabs,
+  publishing `done_seq` on the final chunk. Likewise, when a plan or `slice_len` exceeds
+  `mailbox.specs.max_items`, `cache_exchange_slabs_` automatically chunks the transfer across
+  back-to-back `max_items` slices without truncating (unused trailing chunks exit on GPU with
+  zero host wakeups).
+- **Exclusive ownership of resident vs. scratch slots:** In `cache_plan_fetch_`, promoted items
+  receive local slots `< directory.num_resident` while temporary scratch spill items receive
+  slots `>= directory.num_resident` (and always report `evict_items[i] == -1`). Exclusive
+  host stores must retain copies of scratch-loaded items and only release host ownership when
+  items are promoted to resident slots.
+- **Lifecycle resets:** `clear_scratch_()` clears scratch mappings while keeping resident slots
+  and policy state intact; `reset_scores_()` resets policy scores/stamps/ghost state while
+  keeping residency intact; `reset_()` clears all mappings and resets policy state.

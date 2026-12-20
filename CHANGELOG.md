@@ -25,6 +25,16 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels.cache` (**breaking pre-1.0**, #795): unified GPU caching onto host-less
+  `SlotDirectory` (now supporting both `policy="ewma"` and `policy="s3_fifo"`, optional 1-to-1
+  aligned `evict_items` on `cache_plan_fetch_`, new `cache_plan_put_`, and unified `ExchangePlan`
+  replacing `FetchPlan`/`PutPlan`/`WavePlan`) plus caller-owned `HostMailbox` /
+  `host_mailbox_specs` (up to `max_slabs <= 16` in 1 doorbell RTT) and 128-bit vectorized
+  bidirectional `cache_exchange_slabs_(..., plan=...)` (supporting H2D fetch, zero-copy D2H
+  `dst_ptrs` save, 1-RTT full-duplex in-place evict+fetch swap, and GPU-source `put` swap with
+  `timeout_ns` poison safety across NVIDIA `sm80`–`sm121` and AMD RDNA4 `gfx1200`/`gfx1201`);
+  removed inclusive UVA `SlotCache`, `SlotCacheSpecs`, `slot_cache_storage_specs`, `TieredSlab`,
+  `cache_fetch_`, `cache_put_`, and standalone `cache_scatter_slabs_`.
 - `piper_kernels.attention` (**breaking pre-1.0**): unified `prepare_attention_qkv`
   (`piper_kernels::prepare_attention_qkv`) QK-Norm behind independent ungated
   `q_norm: Norm | None = None` and `k_norm: Norm | None = None` (`Norm.rms`, supporting both
