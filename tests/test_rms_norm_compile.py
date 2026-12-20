@@ -102,7 +102,15 @@ def test_rms_norm_kernel_compiles_zero_spills(
         "store_out": True,
     }
     source = ASTSource(rms_norm_kernel, sig, constexprs=constexprs)
-    compile_and_assert_zero_spills(source, target, {"num_warps": num_warps})
+    compiled = compile_and_assert_zero_spills(source, target, {"num_warps": num_warps})
+    if not single_pass and not fp32_x_to_fp16:
+        if target.backend == "hip":
+            amdgcn = compiled.asm["amdgcn"]
+            assert "s_wait_storecnt" in amdgcn
+            assert "s_barrier_wait" in amdgcn
+            assert "global_inv" in amdgcn
+        else:
+            assert "bar.sync" in compiled.asm["ptx"]
     if block_d in (128, 1024) and (not fp32_x_to_fp16):
         compile_and_assert_zero_spills(
             ASTSource(rms_norm_kernel, sig, constexprs={**constexprs, "norm_before_gate": False}),

@@ -357,6 +357,11 @@ def rms_norm_kernel(
                 tl.store(y_ptr + y_row_off + offs_d, x_tile.to(y_ptr.dtype.element_ty), mask=d_mask)
         if has_rms_norm:
             inv_rms = tl.rsqrt(tl.sum(sum_sq, axis=0) / hidden_dim + eps)
+            if has_residual:
+                # Pass 1 stores updated residuals to res_ptr and Pass 2 reloads res_ptr.
+                # Explicitly order global stores across warps/waves rather than relying
+                # on tl.sum's internal LDS reduction barrier to fence global memory.
+                tl.debug_barrier()
             for d_start in range(0, hidden_dim, block_d):
                 offs_d = d_start + tl.arange(0, block_d).to(tl.int64)
                 d_mask = offs_d < hidden_dim

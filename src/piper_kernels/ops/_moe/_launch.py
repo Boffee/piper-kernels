@@ -220,13 +220,13 @@ def resolve_int8_activate_plan(
         prefill_narrow_warps=prefill_narrow_warps,
     )
     split_i = use_int8_activate_split(num_pairs, intermediate_size)
-    use_warp32, num_warps, grid_x, warp32_opts = (
+    use_warp32, num_warps, grid_x = (
         warp32_launch_config(target, num_pairs, block_k, group_size, default_num_warps=num_warps)
         if group_size > 0
-        else (False, num_warps, num_pairs, {})
+        else (False, num_warps, num_pairs)
     )
     use_pdl = allow_pdl and (not use_compact_map) and (not split_i)
-    fence_opts = warp32_opts or amd_compiler_workarounds.lds_only_fence_options(lds_only_fences)
+    fence_opts = amd_compiler_workarounds.lds_only_fence_options(lds_only_fences)
     if use_pdl:
         fence_opts = {**fence_opts, "launch_pdl": True}
     return Int8ActivatePlan(

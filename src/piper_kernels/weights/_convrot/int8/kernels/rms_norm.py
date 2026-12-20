@@ -231,7 +231,9 @@ def _rms_norm_rotate_quantize_two_pass(
     has_input_norm_weight: tl.constexpr = False,
 ):
     # Linearity of Hadamard rotation lets Pass 1 measure the unnormalized rotated row maximum
-    # alongside sum_sq, then scale by inv_rms once before Pass 2 quantizes.
+    # alongside sum_sq, then scale by inv_rms once before Pass 2 quantizes. When neither
+    # RMSNorm nor dynamic scaling needs a row reduction, stream in a single pass instead.
+    needs_first_pass = has_rms_norm or not has_static_scale
     chunk_offsets = tl.arange(0, block_k)
     in_inv_rms = (
         compute_row_inv_rms_two_pass(x_ptr, x_row_off, row_width, in_eps, block_k)
@@ -240,62 +242,63 @@ def _rms_norm_rotate_quantize_two_pass(
     )
     sum_sq = tl.full((), 0.0, dtype=tl.float32)
     row_amax = tl.full((), 0.0, dtype=tl.float32)
-    for chunk_start in range(0, row_width, block_k):
-        offs = chunk_start + chunk_offsets
-        offs_i64 = offs.to(tl.int64)
-        mask = offs < row_width
-        vals = load_scaled_optional_residual_tile(
-            x_ptr,
-            res_ptr,
-            in_w_ptr,
-            x_row_off,
-            r_row_off,
-            offs_i64,
-            in_sw,
-            mask,
-            in_inv_rms,
-            in_weight_offset,
-            has_input_norm=has_input_norm,
-            has_input_norm_weight=has_input_norm_weight,
-            has_residual=has_residual,
-        )
-        if has_rms_norm:
-            if has_norm_gate and not norm_before_gate:
-                vals = vals * _load_norm_gate_act(
-                    gate_ptr, g_row_off, offs_i64, mask, gate_is_sigmoid, gate_broadcast_width
-                )
-            vals = tl.where(mask, vals, 0.0)
-            sum_sq += tl.sum(vals * vals, axis=0)
-        if not has_static_scale:
-            y_vals = (
-                _apply_norm_scale_gate(
-                    vals,
-                    w_ptr,
-                    w_group_off,
-                    gate_ptr,
-                    g_row_off,
-                    offs_i64,
-                    sw,
-                    mask,
-                    weight_offset,
-                    has_norm_weight,
-                    has_norm_weight_offset,
-                    has_norm_gate and (norm_before_gate or not has_rms_norm),
-                    gate_is_sigmoid,
-                    gate_broadcast_width,
-                )
-                if (has_rms_norm or has_norm_gate)
-                else tl.where(mask, vals, 0.0)
+    if needs_first_pass:
+        for chunk_start in range(0, row_width, block_k):
+            offs = chunk_start + chunk_offsets
+            offs_i64 = offs.to(tl.int64)
+            mask = offs < row_width
+            vals = load_scaled_optional_residual_tile(
+                x_ptr,
+                res_ptr,
+                in_w_ptr,
+                x_row_off,
+                r_row_off,
+                offs_i64,
+                in_sw,
+                mask,
+                in_inv_rms,
+                in_weight_offset,
+                has_input_norm=has_input_norm,
+                has_input_norm_weight=has_input_norm_weight,
+                has_residual=has_residual,
             )
-            rot = rotate_hadamard_groups(
-                y_vals,
-                block_k,
-                group_size,
-                normalize=True,
-                use_warp32=use_warp32,
-                accelerator_backend=accelerator_backend,
-            )
-            row_amax = tl.maximum(row_amax, tl.max(tl.abs(rot), axis=0))
+            if has_rms_norm:
+                if has_norm_gate and not norm_before_gate:
+                    vals = vals * _load_norm_gate_act(
+                        gate_ptr, g_row_off, offs_i64, mask, gate_is_sigmoid, gate_broadcast_width
+                    )
+                vals = tl.where(mask, vals, 0.0)
+                sum_sq += tl.sum(vals * vals, axis=0)
+            if not has_static_scale:
+                y_vals = (
+                    _apply_norm_scale_gate(
+                        vals,
+                        w_ptr,
+                        w_group_off,
+                        gate_ptr,
+                        g_row_off,
+                        offs_i64,
+                        sw,
+                        mask,
+                        weight_offset,
+                        has_norm_weight,
+                        has_norm_weight_offset,
+                        has_norm_gate and (norm_before_gate or not has_rms_norm),
+                        gate_is_sigmoid,
+                        gate_broadcast_width,
+                    )
+                    if (has_rms_norm or has_norm_gate)
+                    else tl.where(mask, vals, 0.0)
+                )
+                rot = rotate_hadamard_groups(
+                    y_vals,
+                    block_k,
+                    group_size,
+                    normalize=True,
+                    use_warp32=use_warp32,
+                    accelerator_backend=accelerator_backend,
+                )
+                row_amax = tl.maximum(row_amax, tl.max(tl.abs(rot), axis=0))
 
     inv_rms = (
         tl.rsqrt(sum_sq / row_width + eps) if has_rms_norm else tl.full((), 1.0, dtype=tl.float32)
@@ -306,13 +309,37 @@ def _rms_norm_rotate_quantize_two_pass(
         scale = tl.maximum(int8_scale_from_max(row_amax * inv_rms, reciprocal_scale), 1e-30)
     tl.store(scale_ptr + row, scale)
 
+    if needs_first_pass and has_residual:
+        # Pass 1 stores updated residuals to res_ptr and Pass 2 reloads res_ptr.
+        # Triton may assign different CTA thread layouts to the store and reload
+        # (e.g. sizePerThread=[1] vs [8] on strided rows), so explicitly order
+        # global stores across warps/waves rather than relying on reduction barriers.
+        tl.debug_barrier()
+
     src_ptr = res_ptr if has_residual else x_ptr
     src_row_off = r_row_off if has_residual else x_row_off
     for chunk_start in range(0, row_width, block_k):
         offs = chunk_start + chunk_offsets
         offs_i64 = offs.to(tl.int64)
         mask = offs < row_width
-        vals = tl.load(src_ptr + src_row_off + offs_i64, mask=mask, other=0.0).to(tl.float32)
+        if needs_first_pass:
+            vals = tl.load(src_ptr + src_row_off + offs_i64, mask=mask, other=0.0).to(tl.float32)
+        else:
+            vals = load_scaled_optional_residual_tile(
+                x_ptr,
+                res_ptr,
+                in_w_ptr,
+                x_row_off,
+                r_row_off,
+                offs_i64,
+                in_sw,
+                mask,
+                in_inv_rms,
+                in_weight_offset,
+                has_input_norm=has_input_norm,
+                has_input_norm_weight=has_input_norm_weight,
+                has_residual=has_residual,
+            )
         if has_rms_norm:
             if has_norm_gate and not norm_before_gate:
                 vals = vals * _load_norm_gate_act(

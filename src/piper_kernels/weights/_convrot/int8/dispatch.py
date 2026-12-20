@@ -19,6 +19,7 @@ from piper_kernels._input_activations import (
     activation_width,
 )
 from piper_kernels._rms_norm import Norm, unpack_input_norm_launch_args
+from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
 from piper_kernels._triton.grid import supports_warp32_rotation, warp32_launch_config
 from piper_kernels._triton.runtime import cdiv as _cdiv
 from piper_kernels._triton.runtime import device_context
@@ -106,7 +107,7 @@ def fused_rotate_quantize_input(
     if fused_chunks is None:
         raise ValueError(f"fused preparation does not support row width {k}")
     chunk_count, chunk_size = fused_chunks
-    use_warp32, launch_warps, grid_x, compiler_options = warp32_launch_config(
+    use_warp32, launch_warps, grid_x = warp32_launch_config(
         resolved, m, chunk_size, group_size, default_num_warps=4
     )
     if not use_warp32:
@@ -129,7 +130,7 @@ def fused_rotate_quantize_input(
             rows=rows_arg,
             pdl_launch_dependents=_use_pdl(resolved),
             num_warps=launch_warps,
-            **compiler_options,
+            **lds_only_fence_options(resolved.is_amd_hip),
         )
 
 
@@ -210,9 +211,10 @@ def split_rotate_quantize_input(
     act_fn = activation_name(activation)
     up_first = False if activation is None else activation._up_first
     act_kwargs = activation_kernel_kwargs(activation)
-    split_warp32, _, _, split_opts = warp32_launch_config(
+    split_warp32, _, _ = warp32_launch_config(
         resolved, m, _SPLIT_K_BLOCK_K, group_size, default_num_warps=_SPLIT_K_NUM_WARPS
     )
+    fence_opts = lds_only_fence_options(resolved.is_amd_hip)
     with device_context(input.device):
         if has_static:
             convrot_int8_rotate_quantize_split_k_kernel[(m, num_tiles)](
@@ -234,12 +236,12 @@ def split_rotate_quantize_input(
                 **act_kwargs,
                 use_warp32=split_warp32,
                 num_warps=_SPLIT_K_NUM_WARPS,
-                **split_opts,
+                **fence_opts,
             )
             return
 
         if m >= streaming_min_rows:
-            stream_warp32, _, _, stream_opts = warp32_launch_config(
+            stream_warp32, _, _ = warp32_launch_config(
                 resolved,
                 m,
                 _STREAMING_K_BLOCK_K,
@@ -260,7 +262,7 @@ def split_rotate_quantize_input(
                 **act_kwargs,
                 use_warp32=stream_warp32,
                 num_warps=_STREAMING_K_NUM_WARPS,
-                **stream_opts,
+                **fence_opts,
             )
             return
 
@@ -291,7 +293,7 @@ def split_rotate_quantize_input(
                 **act_kwargs,
                 use_warp32=split_warp32,
                 num_warps=_SPLIT_K_NUM_WARPS,
-                **split_opts,
+                **fence_opts,
             )
             convrot_int8_quantize_split_k_rows_kernel[(n_rows, num_tiles)](
                 rot_buf,
@@ -547,9 +549,17 @@ def rms_norm_rotate_quantize_input(  # noqa: PLR0913 - public fused norm+prep si
     )
 
     tile_elems = block_g * block_k if grouped_in_row else block_k
-    use_warp32, num_warps, grid_x, compiler_options = warp32_launch_config(
+    use_warp32, num_warps, grid_x = warp32_launch_config(
         resolved, rows, tile_elems, group_size, default_num_warps=num_warps
     )
+    # Two-pass residual kernels store res_ptr in Pass 1 and reload it in Pass 2; Triton may
+    # assign different wave layouts to the store and reload (e.g. non-contiguous row strides),
+    # so RDNA4 workgroup barriers must retain store waits and L0 invalidation across CUs.
+    # When neither RMSNorm nor dynamic scaling needs Pass 1, the kernel streams in one pass.
+    reloads_residual = (
+        (not single_pass) and (residual_2d is not None) and (has_rms_norm or input_scale is None)
+    )
+    compiler_options = lds_only_fence_options(resolved.is_amd_hip and not reloads_residual)
     pdl_launch_dependents = _use_pdl(resolved)
 
     with device_context(input_2d.device):
@@ -651,7 +661,7 @@ def all_reduce_rms_norm_rotate_quantize_input(  # noqa: PLR0913 - public fused c
     block_k = max(group_size, triton.next_power_of_2(row_width_int))
     num_warps = _select_fused_norm_warps(block_k)
     # Keep grid=(rows,) for _advance_step; only enable warp32 when the launch preserves 1 CTA/row.
-    use_warp32, num_warps, grid_x, _ = warp32_launch_config(
+    use_warp32, num_warps, grid_x = warp32_launch_config(
         resolved, rows, block_k, group_size, default_num_warps=num_warps
     )
     if grid_x != rows:
