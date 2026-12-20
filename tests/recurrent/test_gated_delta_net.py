@@ -19,7 +19,7 @@ from piper_kernels.ops import (
 )
 from piper_kernels.ops._recurrent._nvidia.backend import make_backend as make_nvidia_backend
 from piper_kernels.ops._recurrent._nvidia.tuning import resolve_arch_tuning as resolve_nvidia_tuning
-from piper_kernels.ops._recurrent.contracts import GDN_FUSED_CONV_MAX_K
+from piper_kernels.ops._recurrent.contracts import GDN_CHUNK_MIN_SEQ_LEN, GDN_FUSED_CONV_MAX_K
 from piper_kernels.ops._recurrent.dispatch import launch_gated_delta_net
 from piper_kernels.ops._recurrent.reference import (
     causal_conv1d_reference,
@@ -553,11 +553,12 @@ def test_gated_delta_net_pending_replay_preserves_invalid_slot_outputs_for_long_
     assert torch.equal(state_pool[[0, 2, 3]], guard_before)
 
     # Large negative hard-reset gate (g=-1e8) preserves subsequent local decay in chunked prefill.
-    q_r = torch.ones((1, 16, 1, 16), device=device, dtype=torch.float32)
-    k_r = torch.ones((1, 16, 1, 16), device=device, dtype=torch.float32) * (16**-0.5)
-    v_r = torch.ones((1, 16, 1, 16), device=device, dtype=torch.float32)
-    b_r = torch.full((1, 16, 1), 0.5, device=device, dtype=torch.float32)
-    g_r = torch.full((1, 16, 1), -1.0, device=device, dtype=torch.float32)
+    chunk_t = GDN_CHUNK_MIN_SEQ_LEN
+    q_r = torch.ones((1, chunk_t, 1, 16), device=device, dtype=torch.float32)
+    k_r = torch.ones((1, chunk_t, 1, 16), device=device, dtype=torch.float32) * (16**-0.5)
+    v_r = torch.ones((1, chunk_t, 1, 16), device=device, dtype=torch.float32)
+    b_r = torch.full((1, chunk_t, 1), 0.5, device=device, dtype=torch.float32)
+    g_r = torch.full((1, chunk_t, 1), -1.0, device=device, dtype=torch.float32)
     g_r[:, 0, :] = -1e8
     with torch.inference_mode():
         o_r = gated_delta_net(q_r, k_r, v_r, g_r, b_r, use_qk_l2norm=False, scale=1.0)
@@ -604,16 +605,17 @@ def test_gated_delta_net_chunked_strong_decay_and_adversarial_keys(
 
     # 3. FP16 large canceling WY residual: U overflows FP16 (-73728) before u - ws (-57344) cancels.
     if dtype is torch.float16:
-        q_c = torch.zeros((1, 16, 1, 16), device=device, dtype=torch.float16)
+        chunk_t = GDN_CHUNK_MIN_SEQ_LEN
+        q_c = torch.zeros((1, chunk_t, 1, 16), device=device, dtype=torch.float16)
         q_c[:, :, :, 0] = 1.0
-        k_c = torch.zeros((1, 16, 1, 16), device=device, dtype=torch.float16)
+        k_c = torch.zeros((1, chunk_t, 1, 16), device=device, dtype=torch.float16)
         k_c[0, 0, 0, 0] = 1.0
         k_c[0, 1, 0, 0] = 0.5
         k_c[0, 1, 0, 1] = 0.5
-        v_c = torch.zeros((1, 16, 1, 16), device=device, dtype=torch.float16)
+        v_c = torch.zeros((1, chunk_t, 1, 16), device=device, dtype=torch.float16)
         v_c[0, 0, 0, 0] = 49152.0
         v_c[0, 1, 0, 0] = -49152.0
-        b_c = torch.ones((1, 16, 1), device=device, dtype=torch.float32)
+        b_c = torch.ones((1, chunk_t, 1), device=device, dtype=torch.float32)
         st_c = torch.zeros((1, 1, 16, 16), device=device, dtype=torch.float32)
         st_c[0, 0, 0, 0] = 49152.0
         st_c[0, 0, 1, 0] = -32768.0
@@ -1118,7 +1120,9 @@ def test_gated_delta_net_fused_gates_and_norm_matches_reference(
     rtol, atol = _gdn_tol(dtype)
     # Chunked BF16 RMSNorm divides by per-head RMS (~0.15), amplifying ~0.005 WY rounding ~6x.
     out_rtol, out_atol = (
-        (5e-2, 8e-2) if (dtype is torch.bfloat16 and seq_len >= 16) else (rtol, atol)
+        (5e-2, 8e-2)
+        if (dtype is torch.bfloat16 and seq_len >= GDN_CHUNK_MIN_SEQ_LEN)
+        else (rtol, atol)
     )
     assert actual.dtype is dtype
     torch.testing.assert_close(actual, expected, rtol=out_rtol, atol=out_atol)
@@ -1765,15 +1769,15 @@ def test_gdn_fused_conv_m1_and_prefill_to_decode_parity(
                 sl[:, :, 2 * qk_dim :].view(batch, t1 - t0, h_v, d_v),
             )
 
-        q0, k0, v0 = _views(0, 18)
-        z0 = z_full[:, :18] if z_full is not None else None
+        q0, k0, v0 = _views(0, 20)
+        z0 = z_full[:, :20] if z_full is not None else None
         norm0 = Norm.rms(nw, gate=z0) if with_norm else None
         out_pre = gated_delta_net(
             q0,
             k0,
             v0,
-            a_full[:, :18],
-            b_full[:, :18],
+            a_full[:, :20],
+            b_full[:, :20],
             norm=norm0,
             state=state_pool,
             conv_state=conv_pool,
@@ -1785,8 +1789,8 @@ def test_gdn_fused_conv_m1_and_prefill_to_decode_parity(
             q0,
             k0,
             v0,
-            a_full[:, :18],
-            b_full[:, :18],
+            a_full[:, :20],
+            b_full[:, :20],
             norm=norm0,
             state=state_ref,
             conv_state=conv_ref,
@@ -1797,9 +1801,9 @@ def test_gdn_fused_conv_m1_and_prefill_to_decode_parity(
         torch.testing.assert_close(out_pre, out_pre_ref, atol=atol, rtol=rtol)
         assert torch.equal(conv_pool, conv_ref)
         _run_unfused_conv_gdn(
-            qkv_full[:, :18],
-            a_full[:, :18],
-            b_full[:, :18],
+            qkv_full[:, :20],
+            a_full[:, :20],
+            b_full[:, :20],
             dims,
             cw=cw,
             cb=cb,
@@ -1809,8 +1813,8 @@ def test_gdn_fused_conv_m1_and_prefill_to_decode_parity(
             gdn_kw={**shared, "norm": norm0, "state": state_unfused},
         )
 
-        step_pos = pos + 18
-        for t in range(18, total_t):
+        step_pos = pos + 20
+        for t in range(20, total_t):
             qt, kt, vt = _views(t, t + 1)
             zt = z_full[:, t : t + 1] if z_full is not None else None
             norm_t = Norm.rms(nw, gate=zt) if with_norm else None
@@ -4527,7 +4531,7 @@ def test_gated_delta_product_matches_reference(
         )
 
     assert isinstance(actual, torch.Tensor)
-    if seq_len < 16 or d_k > 128:
+    if seq_len < GDN_CHUNK_MIN_SEQ_LEN or d_k > 128:
         assert launched == ["gdn_recurrent_kernel"], launched
     else:
         assert launched == [
@@ -4540,9 +4544,9 @@ def test_gated_delta_product_matches_reference(
         ], launched
 
     rtol, atol = _gdn_tol(dtype)
-    if seq_len >= 16 and dtype is torch.bfloat16:
+    if seq_len >= GDN_CHUNK_MIN_SEQ_LEN and dtype is torch.bfloat16:
         rtol, atol = 5e-2, 6e-2
-    elif seq_len >= 16 and dtype is torch.float16:
+    elif seq_len >= GDN_CHUNK_MIN_SEQ_LEN and dtype is torch.float16:
         rtol, atol = 2e-2, 2e-2
     torch.testing.assert_close(actual, expected, rtol=rtol, atol=atol)
     torch.testing.assert_close(st_act, st_ref, rtol=rtol, atol=atol)
@@ -5554,3 +5558,110 @@ def test_gated_delta_product_edge_paths_parity(device: str) -> None:
             )
             torch.testing.assert_close(out_wa, out_wr, rtol=6e-2, atol=8e-2)
             torch.testing.assert_close(st_wa, st_wr, rtol=4e-2, atol=4e-2)
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+@pytest.mark.parametrize(
+    ("seq_len", "n_h", "d_v", "indexed"),
+    [
+        pytest.param(16, 1, 128, False, id="gdn-seq16-unindexed"),
+        pytest.param(16, 1, 128, True, id="gdn-seq16-indexed"),
+        pytest.param(16, 3, 64, False, id="gdp-seq16-unindexed"),
+        pytest.param(16, 3, 64, True, id="gdp-seq16-indexed"),
+        pytest.param(20, 1, 128, True, id="gdn-seq20-indexed-pending-fused-conv"),
+    ],
+)
+def test_gated_delta_net_speculative_verify_fuses_conv_and_recurrent(
+    device: str,
+    seq_len: int,
+    n_h: int,
+    d_v: int,
+    indexed: bool,
+) -> None:
+    """Verify 16-token GDN/GDP & indexed pending replay stay on 1-kernel fused conv+recurrent."""
+    torch.manual_seed(5900 + seq_len + n_h * 17 + int(indexed))
+    batch, h_k, h_v, d_k = 2, 2, 4, 128
+    ring_size = 32
+    c_dim = (1 + n_h) * h_k * d_k + n_h * h_v * d_v
+    if n_h == 1:
+        q, k, v, g, beta = _make_inputs(
+            batch, seq_len, h_k, h_v, d_k, d_v, device=device, dtype=torch.bfloat16, seed=5901
+        )
+        _, pk, pv, pg, pb = _make_inputs(
+            batch, seq_len, h_k, h_v, d_k, d_v, device=device, dtype=torch.bfloat16, seed=5902
+        )
+    else:
+        q, k, v, g, beta = _make_gdp_inputs(
+            batch, seq_len, h_k, h_v, n_h, d_k, d_v, device=device, dtype=torch.bfloat16, seed=5903
+        )
+        _, pk, pv, pg, pb = _make_gdp_inputs(
+            batch, seq_len, h_k, h_v, n_h, d_k, d_v, device=device, dtype=torch.bfloat16, seed=5904
+        )
+    assert g is not None
+    assert pg is not None
+    cw = torch.randn((c_dim, 4), device=device, dtype=torch.bfloat16) * 0.2
+    cb = torch.randn((c_dim,), device=device, dtype=torch.bfloat16) * 0.05
+    slots = torch.tensor([2, -1], device=device, dtype=torch.int32) if indexed else None
+    num_slots = 4 if indexed else batch
+    st0 = torch.randn((num_slots, h_v, d_k, d_v), device=device, dtype=torch.float32) * 0.1
+    cs0 = torch.randn((num_slots, ring_size, c_dim), device=device, dtype=torch.bfloat16) * 0.2
+    cpos = torch.tensor([5, 9], device=device, dtype=torch.int32)
+    plen = torch.tensor([3, 2], device=device, dtype=torch.int32)
+
+    st_a, st_r = st0.clone(), st0.clone()
+    cs_a, cs_r = cs0.clone(), cs0.clone()
+    pk_a, pv_a, pg_a, pb_a = pk.clone(), pv.clone(), pg.clone(), pb.clone()
+    pk_r, pv_r, pg_r, pb_r = pk.clone(), pv.clone(), pg.clone(), pb.clone()
+
+    with torch.inference_mode():
+        out_a, launched = _record_triton_launches(
+            lambda: gated_delta_net(
+                q,
+                k,
+                v,
+                g,
+                beta,
+                state=st_a,
+                state_indices=slots,
+                pending_key=pk_a,
+                pending_value=pv_a,
+                pending_g=pg_a,
+                pending_beta=pb_a,
+                pending_len=plen,
+                commit=False,
+                conv_weight=cw,
+                conv_bias=cb,
+                conv_state=cs_a,
+                conv_state_pos=cpos,
+                update_pending=True,
+            )
+        )
+        out_r = gated_delta_net_reference(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            state=st_r,
+            state_indices=slots,
+            pending_key=pk_r,
+            pending_value=pv_r,
+            pending_g=pg_r,
+            pending_beta=pb_r,
+            pending_len=plen,
+            commit=False,
+            conv_weight=cw,
+            conv_bias=cb,
+            conv_state=cs_r,
+            conv_state_pos=cpos,
+            update_pending=True,
+        )
+
+    assert launched == ["gdn_recurrent_kernel"], launched
+    torch.testing.assert_close(out_a, out_r, rtol=4e-2, atol=5e-2)
+    torch.testing.assert_close(st_a, st_r, rtol=3e-2, atol=3e-2)
+    assert torch.equal(cs_a, cs_r)
+    torch.testing.assert_close(pk_a, pk_r, rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(pv_a, pv_r, rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(pg_a, pg_r, rtol=0.0, atol=0.0)
+    torch.testing.assert_close(pb_a, pb_r, rtol=0.0, atol=0.0)

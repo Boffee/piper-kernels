@@ -966,13 +966,22 @@ def launch_gated_delta_net(  # noqa: PLR0913 - validated gated_delta_net operand
     be = select_recurrent_backend(target, backend)
     out_norm = norm
 
+    # Keep indexed pending replay on the fused recurrent path so out-of-range guard
+    # slots retain their replayed state in registers while skipping state writeback.
+    use_recurrent = (
+        seq_len < GDN_CHUNK_MIN_SEQ_LEN
+        or d_k > GDN_CHUNK_MAX_DK
+        or (has_pending and has_state and state_indices is not None)
+    )
     commit_conv = commit or update_pending
-    # Fuse conv1d inline into gdn_recurrent_kernel when K <= 4, dilation == 1, and any
-    # conv_state writeback is cross-CTA race-free (read-only verify, stateless, or ring slots
-    # written by this step do not overlap the (K - 1) history slots read by peer CTAs).
+    # Fuse conv1d inline into gdn_recurrent_kernel whenever the recurrent path runs,
+    # K <= 4, dilation == 1, and any conv_state writeback is cross-CTA race-free (read-only
+    # verify, stateless, or ring slots written by this step do not overlap the (K - 1)
+    # history slots read by peer CTAs).
     fuse_conv = (
         conv_weight is not None
-        and 1 <= seq_len < GDN_CHUNK_MIN_SEQ_LEN
+        and use_recurrent
+        and seq_len >= 1
         and conv_dilation == 1
         and conv_weight.shape[1] <= GDN_FUSED_CONV_MAX_K
         and (
@@ -1003,13 +1012,7 @@ def launch_gated_delta_net(  # noqa: PLR0913 - validated gated_delta_net operand
         key = qkv_conv[:, :, q_dim : q_dim + k_dim].view(key.shape)
         value = qkv_conv[:, :, q_dim + k_dim :].view(value.shape)
 
-    # Keep indexed pending replay on the fused recurrent path so out-of-range guard
-    # slots retain their replayed state in registers while skipping state writeback.
-    if (
-        seq_len < GDN_CHUNK_MIN_SEQ_LEN
-        or d_k > GDN_CHUNK_MAX_DK
-        or (has_pending and has_state and state_indices is not None)
-    ):
+    if use_recurrent:
         output, norm_fused = _launch_gdn_recurrent(
             query,
             key,

@@ -61,14 +61,18 @@ def _compute_sparse_window_bounds(
         if has_q_offsets
         else (zero64 + q_offset_scalar)
     )
-    q_pos64 = q_off64 + q_idx.to(gl.int64)
+    q_idx64 = q_idx.to(gl.int64)
     max_blk64 = zero64 + 0x7FFFFFFF
     max_tok64 = (max_blk64 << log2_bt) | (block_tokens - 1)
 
     if has_win_left:
         wl64 = zero64 + window_left
-        lo_all = q_pos64 <= 0
-        k_lo64 = gl.where(lo_all, zero64, q_pos64 - wl64)
+        # Subtract wl64 before adding q_idx64 when q_off64 >= 0 so q_off64 near INT64_MAX
+        # never wraps; add q_idx64 first when q_off64 < 0 so q_off64 near INT64_MIN never wraps.
+        d_nonneg = gl.minimum(q_off64 - wl64, max_tok64 + 1) + q_idx64
+        q_neg = q_off64 + q_idx64
+        d_neg = gl.where(q_neg <= 0, zero64, q_neg - wl64)
+        k_lo64 = gl.where(q_off64 >= 0, d_nonneg, d_neg)
         lo_clamped = gl.maximum(zero64, k_lo64)
         lo_oob = k_lo64 > max_tok64
         sp_blk_lo = gl.where(
@@ -85,10 +89,16 @@ def _compute_sparse_window_bounds(
 
     if has_win_right:
         wr64 = zero64 + window_right
-        hi_above_max = q_pos64 > max_tok64
-        headroom = gl.where(hi_above_max, zero64, max_tok64 - q_pos64)
-        hi_all = hi_above_max | (wr64 >= headroom)
-        k_hi64 = gl.where(hi_all, max_tok64, q_pos64 + wr64)
+        # Clamp q_off64 before adding q_idx64 so q_off64 near INT64_MAX never wraps, and
+        # handle negative q_pos_hi separately so max_tok64 - q_pos_hi never overflows int64.
+        q_pos_hi = gl.minimum(q_off64, max_tok64 + 1) + q_idx64
+        hi_above_max = q_pos_hi > max_tok64
+        k_hi_nonneg = gl.where(
+            hi_above_max | (wr64 >= (max_tok64 - gl.maximum(zero64, q_pos_hi))),
+            max_tok64,
+            q_pos_hi + wr64,
+        )
+        k_hi64 = gl.where(q_pos_hi >= 0, k_hi_nonneg, gl.minimum(max_tok64, q_pos_hi + wr64))
         hi_neg = k_hi64 < 0
         hi_clamped = gl.maximum(zero64, k_hi64)
         sp_blk_hi = gl.where(
