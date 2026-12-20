@@ -355,6 +355,50 @@ def test_trellis_kv_amd_split_k_invariants(
         assert sk_k512 == 64
 
 
+def _assert_amd_per_query_sched(
+    sched: tuple[int, int, int, bool] | None,
+    *,
+    arch_name: str | None,
+    head_dim: int,
+    gqa: int,
+    seq_q: int,
+    max_blocks: int,
+    max_hash_ucap: int,
+) -> None:
+    max_hash_blks = max_hash_ucap // 2
+    if max_blocks <= max_hash_blks:
+        if sched is None:
+            # Small-seq_q / low-token opt-outs (seq_q < 32 on autotuned gfx1201,
+            # or seq_q < 16 on manual gfx1200) legitimately stay on decode_m0.
+            assert (arch_name == "gfx1201" and seq_q < 32) or (
+                arch_name == "gfx1200" and seq_q < 16
+            )
+            return
+        group_q, block_m, max_ratio, use_hash = sched
+        assert use_hash is True
+        assert 2 <= group_q <= 32
+        assert block_m in (64, 128, 256)
+        assert group_q * gqa <= block_m
+        assert 2 <= max_ratio <= group_q
+        # Stay inside 64 KB LDS hash union (never fall back to bitonic).
+        assert min(group_q, max_ratio) * max_blocks <= max_hash_ucap
+        return
+    if arch_name == "gfx1201" and head_dim == 128:
+        # On gfx1201 D=128, prefill_m1 uses bm=256 so decode_m0 beats bitonic.
+        assert sched is None
+        return
+    if sched is None:
+        assert (arch_name == "gfx1201" and seq_q < 32) or (arch_name == "gfx1200" and seq_q < 16)
+        return
+    group_q, block_m, max_ratio, use_hash = sched
+    assert use_hash is False
+    assert 2 <= group_q <= 16
+    assert block_m in (64, 128, 256)
+    assert group_q * gqa <= block_m
+    assert 2 <= max_ratio <= group_q
+    assert group_q * max_blocks <= 8192
+
+
 @pytest.mark.parametrize(
     "target",
     [AcceleratorTarget("hip", "gfx1200"), AcceleratorTarget("hip", "gfx1201")],
@@ -368,11 +412,10 @@ def test_trellis_kv_amd_sparse_union_schedule_invariants(
     assert arch is not None
     su = arch.sparse_union
     max_hash_ucap = _trellis_kv_amd_tuning.AMD_SPARSE_UNION_HASH_MAX_UCAP_64K
-    max_hash_blks = max_hash_ucap // 2
 
     for block_tokens in (1, 4, 16):
         for gqa in (1, 2, 3, 4, 6, 8, 12, 16):
-            for seq_q in (16, 64, 96, 128, 256, 1024):
+            for seq_q in (8, 16, 64, 96, 128, 256, 1024):
                 for max_blocks in (12, 256, 512, 1024, 1280, 2048, 2560, 2600, 4096):
                     sched = _trellis_kv_amd_tuning.match_sparse_union(
                         su,
@@ -383,28 +426,41 @@ def test_trellis_kv_amd_sparse_union_schedule_invariants(
                         per_query=True,
                         block_tokens=block_tokens,
                     )
-                    if max_blocks <= max_hash_blks:
-                        assert sched is not None
-                        group_q, block_m, max_ratio, use_hash = sched
-                        assert use_hash is True
-                        assert 2 <= group_q <= 32
-                        assert block_m in (64, 128, 256)
-                        assert group_q * gqa <= block_m
-                        assert 2 <= max_ratio <= group_q
-                        # Stay inside 64 KB LDS hash union (never fall back to bitonic).
-                        assert min(group_q, max_ratio) * max_blocks <= max_hash_ucap
-                    elif target.architecture == "gfx1201" and head_dim == 128:
-                        # On gfx1201 D=128, prefill_m1 uses bm=256 so decode_m0 beats bitonic.
-                        assert sched is None
-                    else:
-                        assert sched is not None
-                        group_q, block_m, max_ratio, use_hash = sched
-                        assert use_hash is False
-                        assert 2 <= group_q <= 16
-                        assert block_m in (64, 128, 256)
-                        assert group_q * gqa <= block_m
-                        assert 2 <= max_ratio <= group_q
-                        assert group_q * max_blocks <= 8192
+                    _assert_amd_per_query_sched(
+                        sched,
+                        arch_name=target.architecture,
+                        head_dim=head_dim,
+                        gqa=gqa,
+                        seq_q=seq_q,
+                        max_blocks=max_blocks,
+                        max_hash_ucap=max_hash_ucap,
+                    )
+
+    if target.architecture == "gfx1201":
+        # DFlash2 block_size=8 QSA (bt=4, K=512) activates hash union; low-token bt=1 opts out.
+        qsa_sq8 = _trellis_kv_amd_tuning.match_sparse_union(
+            su,
+            head_dim=head_dim,
+            gqa=8,
+            seq_q=8,
+            max_blocks=512,
+            per_query=True,
+            block_tokens=4,
+        )
+        assert qsa_sq8 is not None
+        assert qsa_sq8[3] is True
+        assert (
+            _trellis_kv_amd_tuning.match_sparse_union(
+                su,
+                head_dim=head_dim,
+                gqa=8,
+                seq_q=16,
+                max_blocks=512,
+                per_query=True,
+                block_tokens=1,
+            )
+            is None
+        )
 
     # Shared-route 1-D windowing returns ratio=1 and skips tiny seq_q * gqa <= 16 cases.
     assert (
@@ -545,6 +601,22 @@ def test_trellis_kv_validate_tuning_rejects_invalid_tables() -> None:
                 replace(
                     gfx1201,
                     encoder=replace(gfx1201.encoder, wgp_max_threads=bad_threads),
+                ),
+                arch="gfx1201",
+            )
+
+    for bad_rule in (
+        _trellis_kv_amd_tuning.SparseUnionRule(per_query=True, min_block_tokens=0, bm=None),
+        _trellis_kv_amd_tuning.SparseUnionRule(per_query=True, max_block_tokens=0, bm=None),
+        _trellis_kv_amd_tuning.SparseUnionRule(
+            per_query=True, min_block_tokens=4, max_block_tokens=2, bm=None
+        ),
+    ):
+        with pytest.raises(ValueError, match="block_tokens bounds"):
+            _trellis_kv_amd_tuning.validate_tuning(
+                replace(
+                    gfx1201,
+                    sparse_union=replace(gfx1201.sparse_union, rules=(bad_rule,)),
                 ),
                 arch="gfx1201",
             )

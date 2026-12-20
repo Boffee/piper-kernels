@@ -1632,7 +1632,8 @@ def test_trellis_bm256_mask32_dense_and_duplicate_overflow_parity(head_dim: int)
         (False, 20, 12),  # shared-block Triton union path
         (True, 256, 12),  # 32 KB LDS/SMEM hash union
         (True, 16, 1300),  # 64 KB SMEM/LDS hash union on NVIDIA & RDNA4
-        (True, 16, 2600),  # > 5120 u_cap forces Triton per-query bitonic union (D=256)
+        (True, 16, 2600),  # MODE 0 sparse fallback on gfx1201 / bitonic union on NVIDIA
+        (True, 32, 2600),  # > 5120 u_cap forces Triton per-query bitonic union (D=256)
     ],
 )
 def test_trellis_sparse_union_int64_window_saturation(

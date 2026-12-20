@@ -31,30 +31,33 @@ def test_writable_trellis_kv_sparse_union_and_encoder_roundtrip() -> None:
         engine.resolve_tuning_arch(nv_stages.nv_tuning, AcceleratorTarget("cuda", "sm90"))
 
     # Regression: mid-tier bm winner followed by None must not extrapolate past next tier, and
-    # diverging bt=1 vs bt=4 at blks=2048 must round-trip via max_tokens without shadowing bt=4.
+    # diverging bt=1 vs bt=4 at blks=2048 must round-trip via block_tokens bounds without shadowing.
     nv_t = nv_stages.nv_tuning
 
     def _pick_sparse_union_edge(
         _base: object, shape: tuple[bool, int, int, int, int, int]
     ) -> int | None:
         pq, d, gqa, sq, blks, bt = shape
-        if pq:
-            if blks == 256:
-                return 64
-            if blks == 2048 and bt == 1 and gqa == 16 and d == 256:
-                return 128
-            return 64 if (gqa == 4 and blks == 512) else None
-        if d == 128 and gqa == 4 and sq == 256 and blks == 512 and bt == 1:
-            return 64
-        return 128
+        if not pq:
+            return 64 if (d == 128 and gqa == 4 and sq == 256 and blks == 512 and bt == 1) else 128
+        if sq == 8:
+            return 64 if (bt == 4 and blks == 512 and gqa == 8) else None
+        if sq == 16 and bt == 1 and blks == 512:
+            return None
+        if blks == 2048 and bt == 1 and gqa == 16 and d == 256:
+            return 128
+        return 64 if (blks == 256 or (gqa == 4 and blks == 512)) else None
 
     rebuilt_su, _ = assert_stage_roundtrip(
         nv_stages.SPARSE_UNION,
         AcceleratorTarget("cuda", "sm120"),
         winner_for_shape=_pick_sparse_union_edge,
     )
-    # Diverging bt=1 vs bt=4 at blks=2048 round-trips cleanly via max_tokens without shadowing bt=4.
+    # Diverging bt=1 vs bt=4 at blks=2048 and seq_q=8/16 tiers round-trip cleanly without shadowing.
     assert nv_stages.SPARSE_UNION.prod_cfg is not None
+    assert nv_stages.SPARSE_UNION.prod_cfg(rebuilt_su, (True, 256, 8, 8, 512, 4)) == 64
+    assert nv_stages.SPARSE_UNION.prod_cfg(rebuilt_su, (True, 256, 8, 8, 512, 1)) is None
+    assert nv_stages.SPARSE_UNION.prod_cfg(rebuilt_su, (True, 256, 16, 16, 512, 1)) is None
     assert nv_stages.SPARSE_UNION.prod_cfg(rebuilt_su, (True, 256, 16, 256, 2048, 1)) == 128
     assert nv_stages.SPARSE_UNION.prod_cfg(rebuilt_su, (True, 256, 16, 256, 2048, 4)) is None
 

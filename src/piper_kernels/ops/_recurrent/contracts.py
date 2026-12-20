@@ -11,7 +11,8 @@ SHARED_STAGES: frozenset[str] = frozenset({"conv1d", "gdn_recurrent", "gdn_chunk
 
 CONV1D_STEP_MAX_SEQ_LEN = 16
 GDN_CHUNK_SIZE = 64
-GDN_CHUNK_MIN_SEQ_LEN = 16
+# Keep speculative verification (up to 16 tokens + 1 anchor) on fused recurrent; chunked wins >= 20.
+GDN_CHUNK_MIN_SEQ_LEN = 20
 GDN_CHUNK_MAX_DK = 128
 GDN_RECURRENT_MAX_DK = 256
 GDN_FUSED_CONV_MAX_K = 4
