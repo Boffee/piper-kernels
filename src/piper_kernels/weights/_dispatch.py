@@ -755,7 +755,23 @@ def _stack_dispatch(
 
 
 class QuantizedWeight(torch.Tensor):
-    """Base tensor subclass for Piper quantized weights and zero-copy storage transport."""
+    """Base tensor subclass for Piper quantized weights and zero-copy storage transport.
+
+    Provides format-independent checkpoint transport (:meth:`as_storage`, :meth:`from_storage`,
+    :func:`~piper_kernels.weights.encode_weight_metadata` /
+    :func:`~piper_kernels.weights.decode_weight_metadata`), meta-safe :attr:`capabilities`,
+    offline host validation (:meth:`validate_cpu_slots`), zero-I/O storage planning
+    (:meth:`row_slice_plan`, :meth:`col_slice_plan`, :meth:`slot_slice_plans`,
+    :meth:`cat_plan`, :meth:`stack_plan`, :meth:`align_storage_layout_plan`),
+    :meth:`align_storage_layout`, and :meth:`empty_active` / :meth:`transcode_into`.
+
+    Compatible untransposed 2-D/3-D weights support ``torch.cat`` / ``torch.stack`` along
+    ``dim=0`` (owning copy; ``ConvRotTrellisTensor`` rejects ``cat``/``stack`` inside
+    ``torch.compile``) and zero-copy ``unsqueeze(0)`` (2-D -> 3-D rejects
+    ``act_per_tensor_scale``). Use ``load_state_dict(..., assign=True)`` to preserve wrapped
+    storage and register subclasses with ``torch.serialization.safe_globals`` for
+    ``weights_only=True``.
+    """
 
     tensor_data_names: ClassVar[tuple[str, ...]]
     tensor_attribute_names: ClassVar[tuple[str, ...]]

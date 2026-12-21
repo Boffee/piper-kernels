@@ -273,7 +273,8 @@ def prepare_attention_qkv(  # noqa: PLR0913
     prepared ``key`` and ``value`` into flat/ring (``[B, cap, H_kv, D]``) or paged
     (``[num_pages, page_tokens, H_kv, D]``) caches at ``slot_indices``. In KV-only mode
     (``query=None``), returns ``k_out`` when ``return_k=True`` and ``None`` otherwise.
-    Out-of-bounds or negative ``slot_indices`` are safe no-ops; out-of-bounds ``positions``
+    Out-of-bounds or negative ``slot_indices`` are safe no-ops (valid slots within one call
+    must be distinct—a caller precondition, not host-scanned); out-of-bounds ``positions``
     apply identity rotation.
 
     Inference-only on NVIDIA SM8x/SM12x and AMD RDNA4 (``gfx1200``/``gfx1201``) GPUs

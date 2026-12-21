@@ -85,10 +85,14 @@ def projected_attention(  # noqa: PLR0913
       quantized, and mixed weights (FP16/BF16, ``head_dim`` 64, 128, or 256, inference-only,
       supported NVIDIA SM8x/SM12x or AMD RDNA4 GPU; ``meta`` and CUDA ``FakeTensorMode``
       tracing supported). When all weights are eligible ``ConvRotInt8Tensor`` (``head_dim``
-      64 or 128) with per-head Q/K RMSNorm and split-half RoPE on SM89/SM120 or AMD RDNA4,
+      64 or 128) with per-head Q/K RMSNorm and split-half RoPE on supported NVIDIA
+      (``sm80``/``sm86``/``sm89``/``sm120``/``sm121``) or AMD RDNA4 GPUs,
       dispatches directly to fused direct-to-INT8 Q/K/V projection, bounded ``chunk_rows``
-      query-window attention-to-output projection, optional ``head_slices`` K/V slicing,
-      and fused in-place gated residual updates (when ``out is residual``).
+      query-window attention-to-output projection, optional ``head_slices`` K/V slicing
+      (ignored on ``ConvRotTrellisTensor`` weights after head-divisibility validation),
+      and fused in-place gated residual updates (when ``out is residual``). Multi-chunk
+      fused paths and ``SparsePiperConfig`` disable automatic Inductor CUDA graph capture
+      (``cudagraph_unsafe``); use explicit CUDA graphs when shapes/profiles are fixed.
     - ``"sdpa"``: runs floating-point PyTorch SDPA (unquantized, quantized, or mixed weights;
       CPU/GPU, FP16/BF16/FP32/FP64, arbitrary ``head_dim``, and autograd for unquantized
       weights with ``out=None``). Bypasses the fused ConvRot INT8 attention path and

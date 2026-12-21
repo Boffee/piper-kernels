@@ -295,8 +295,7 @@ def _render_features_and_ratchets() -> list[str]:
         "",
         "## Enforced Guardrails & Legacy Ratchets",
         "",
-        "Zero-allowlist CI checks (see "
-        "[`docs/dev/testing-and-bugs.md`](docs/dev/testing-and-bugs.md) for the full table): "
+        "Zero-allowlist CI checks (enforced in [`tests/architecture/`](tests/architecture/)): "
         "0 internal import cycles, 0 unreachable symbols, 0 pure pass-through callables, "
         "concrete behavioral inheritance depth ≤ 1, and 0 private `@runtime_checkable` protocols.",
         "",
@@ -329,7 +328,8 @@ def render_architecture_doc() -> str:
         "",
         "Piper Kernels enforces a closed-world, strictly acyclic module DAG defined in "
         "[`tests/architecture/`](tests/architecture/). See "
-        "[`docs/development.md`](docs/development.md) for the prose mental model and guides, "
+        "[`docs/development.md`](docs/development.md) for templates, validation contracts, "
+        "gotchas, and commands, "
         "or run `uv run python -m tests.architecture --report` for the live Restructuring X-Ray.",
         "",
         "## Layered Dependency DAG",

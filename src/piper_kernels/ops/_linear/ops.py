@@ -109,7 +109,10 @@ def prepare_input(  # noqa: PLR0913 - public input-preparation signature
     or flattened ``[..., G * H]`` inputs). Optional ``norm_out`` (requires ``norm``)
     writes the pre-rotation normalized hidden state into caller-owned storage (e.g.
     to feed an MoE router or Hyper-Connections gate mix while reusing the rotated
-    INT8 snapshot for projections/experts). When ``mailbox`` (a
+    INT8 snapshot for projections/experts). ``residual`` and ``norm_out`` must have no
+    internal element aliasing and must not overlap weights, biases, norm weights/gates,
+    each other, or partial views of ``input`` (an identical full alias with ``input`` is
+    allowed; validated eagerly, caller precondition under ``torch.compile``). When ``mailbox`` (a
     :class:`~piper_kernels.collectives.CollectiveMailbox`) is provided, performs an
     FP32-accumulated SUM ``all_reduce`` across ranks before input_norm/residual/norm/encoding;
     for decode shapes fitting one mailbox slot with ``rows <= mailbox.specs.max_blocks``

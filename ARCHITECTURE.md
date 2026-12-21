@@ -3,7 +3,7 @@
 
 # Architecture
 
-Piper Kernels enforces a closed-world, strictly acyclic module DAG defined in [`tests/architecture/`](tests/architecture/). See [`docs/development.md`](docs/development.md) for the prose mental model and guides, or run `uv run python -m tests.architecture --report` for the live Restructuring X-Ray.
+Piper Kernels enforces a closed-world, strictly acyclic module DAG defined in [`tests/architecture/`](tests/architecture/). See [`docs/development.md`](docs/development.md) for templates, validation contracts, gotchas, and commands, or run `uv run python -m tests.architecture --report` for the live Restructuring X-Ray.
 
 ## Layered Dependency DAG
 
@@ -66,7 +66,7 @@ Exact manifest enforced by `REGISTERED_CUSTOM_OPS` in [`test_containment.py`](te
 
 ## Enforced Guardrails & Legacy Ratchets
 
-Zero-allowlist CI checks (see [`docs/dev/testing-and-bugs.md`](docs/dev/testing-and-bugs.md) for the full table): 0 internal import cycles, 0 unreachable symbols, 0 pure pass-through callables, concrete behavioral inheritance depth ≤ 1, and 0 private `@runtime_checkable` protocols.
+Zero-allowlist CI checks (enforced in [`tests/architecture/`](tests/architecture/)): 0 internal import cycles, 0 unreachable symbols, 0 pure pass-through callables, concrete behavioral inheritance depth ≤ 1, and 0 private `@runtime_checkable` protocols.
 
 Active legacy ratchets in [`test_containment.py`](tests/architecture/test_containment.py) (stale or resolved entries fail CI):
 
