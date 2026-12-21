@@ -2,22 +2,25 @@
 
 from __future__ import annotations
 
+import contextlib
 import math
 
 import pytest
 import torch
 import torch._dynamo.testing
 from _accelerators import rdna4_available, sm80_plus_available
+from _trellis_fixtures import make_trellis_2d
 from _triton_inspection import capture_triton_launches
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.autograd import forward_ad
 
-from piper_kernels._triton.targets import device_sm_count
+from piper_kernels._triton.targets import AcceleratorTarget, device_sm_count
 from piper_kernels.attention import prepare_attention_qkv, ring_kv_attention
 from piper_kernels.attention._ring_kv import dispatch as _ring_kv_dispatch
 from piper_kernels.attention._ring_kv.reference import ring_kv_attention_reference
-from piper_kernels.ops import Norm, PreparedActivation, linear, prepare_input
-from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor
+from piper_kernels.ops import GraphWorkspace, Norm, PreparedActivation, linear, prepare_input
+from piper_kernels.weights import ConvRotInt8Tensor
+from piper_kernels.weights._convrot.int8.dispatch import plan_convrot_head_epilogue
 
 _GPU_REQUIRED = pytest.mark.skipif(
     not (sm80_plus_available() or rdna4_available()),
@@ -1160,7 +1163,16 @@ def test_gpu_prepare_for_fused_epilogue_and_linear_parity(
             act_per_tensor_scale=torch.tensor(0.05, dtype=torch.float32, device="cuda"),
         )
     elif weight_kind == "trellis":
-        o_w = ConvRotTrellisTensor.from_hp(w_hp, group_size=group_size, code_bits=4.0)
+        o_w = make_trellis_2d(
+            256,
+            in_features,
+            block_size=256,
+            group_size=group_size,
+            code_bits=4.0,
+            dtype=torch.bfloat16,
+            device="cuda",
+            seed=902 + head_dim + group_size,
+        )
     else:
         o_w = w_hp
 
@@ -1182,21 +1194,22 @@ def test_gpu_prepare_for_fused_epilogue_and_linear_parity(
             )
         assert isinstance(prep, PreparedActivation)
         names = list(launches)
-        is_fused = group_size > 0 and (
-            group_size <= head_dim
-            or (group_size == 256 and head_dim == 128 and in_features <= 4096)
+        plan = plan_convrot_head_epilogue(
+            batch=batch,
+            seq_q=seq_q,
+            q_heads=q_heads,
+            head_dim=head_dim,
+            group_size=group_size,
+            has_input_scale=(weight_kind == "int8_static"),
+            target=AcceleratorTarget.from_device(q.device),
         )
-        if is_fused:
+        if plan.use_fused:
             assert "convrot_int8_rotate_quantize_rows_kernel" not in names
             assert "ring_kv_split_reduce_kernel" in names
-            total_tokens = batch * seq_q
-            needs_s64 = (group_size == 256) and (head_dim == 128)
-            needs_rot_buf = (weight_kind != "int8_static") or needs_s64
-            use_last_cta = rdna4_available() and needs_rot_buf and (total_tokens <= 16)
-            if needs_rot_buf and not use_last_cta:
+            if plan.needs_rot_buf and not plan.use_last_cta:
                 expected_q = (
                     "convrot_quantize_head_stride64_kernel"
-                    if needs_s64
+                    if plan.needs_stride64
                     else "convrot_quantize_head_groups_kernel"
                 )
                 assert names[-1] == expected_q
@@ -1236,6 +1249,72 @@ def test_gpu_prepare_for_fused_epilogue_and_linear_parity(
 
 @pytest.mark.gpu
 @_GPU_REQUIRED
+def test_gpu_prepare_for_empty_and_direct_fallback() -> None:
+    """Verify empty batch, zero-visible-keys, and 1-split direct wide-group ConvRot fallback."""
+    o_w = make_trellis_2d(
+        256,
+        4096,
+        block_size=256,
+        group_size=256,
+        code_bits=4.0,
+        dtype=torch.bfloat16,
+        device="cuda",
+        seed=952,
+    )
+    g = torch.Generator(device="cpu").manual_seed(953)
+    with torch.inference_mode():
+        q0, kc0, vc0, cl0, _, _ = _make_inputs(
+            batch=0, seq_q=4, q_heads=32, kv_heads=2, head_dim=128, cache_cap=64, device="cuda"
+        )
+        p0 = ring_kv_attention(q0, kc0, vc0, cl0, prepare_for=o_w)
+        assert isinstance(p0, PreparedActivation)
+        assert p0.data.shape == (0, 4, 4096)
+
+        q_e, kc_e, vc_e, cl_e, _, _ = _make_inputs(
+            batch=1,
+            seq_q=4,
+            q_heads=32,
+            kv_heads=2,
+            head_dim=128,
+            cache_cap=64,
+            cache_lens=[0],
+            device="cuda",
+        )
+        prep_e, lse_e = ring_kv_attention(q_e, kc_e, vc_e, cl_e, return_lse=True, prepare_for=o_w)
+        assert isinstance(prep_e, PreparedActivation)
+        assert prep_e.scale is not None
+        assert torch.all(prep_e.data == 0)
+        assert torch.all(prep_e.scale == 0.0)
+        assert torch.all(torch.isneginf(lse_e))
+
+        # 1-split direct wide-group fallback (D=64, gs=256, no sinks/gate) skips split_reduce
+        q_fb, kc_fb, vc_fb, cl_fb, _, _ = _make_inputs(
+            batch=2,
+            seq_q=4,
+            q_heads=8,
+            kv_heads=2,
+            head_dim=64,
+            cache_cap=64,
+            cache_lens=[48, 80],
+            device="cuda",
+            seed=955,
+        )
+        w_fb = ConvRotInt8Tensor.from_hp(
+            (torch.randn((256, 512), generator=g) * 0.05).to(torch.bfloat16).cuda(),
+            group_size=256,
+        )
+        with capture_triton_launches() as fb_launches:
+            prep_fb = ring_kv_attention(q_fb, kc_fb, vc_fb, cl_fb, prepare_for=w_fb)
+        assert "ring_kv_split_reduce_kernel" not in fb_launches
+        assert "convrot_int8_rotate_quantize_rows_kernel" in fb_launches
+        ref_fb = ring_kv_attention_reference(q_fb, kc_fb, vc_fb, cl_fb, prepare_for=w_fb)
+        torch.testing.assert_close(
+            linear(prep_fb, w_fb).float(), linear(ref_fb, w_fb).float(), atol=1e-1, rtol=1e-1
+        )
+
+
+@pytest.mark.gpu
+@_GPU_REQUIRED
 def test_gpu_prepare_for_opcheck_compile_and_cuda_graph() -> None:
     """Verify opcheck, torch.compile(fullgraph=True, dynamic=True), and Graphs with prepare_for."""
     q, kc, vc, cl, ke, ve = _make_inputs(
@@ -1253,8 +1332,16 @@ def test_gpu_prepare_for_opcheck_compile_and_cuda_graph() -> None:
     )
     g = torch.Generator(device="cpu").manual_seed(951)
     gate = torch.randn((1, 16, 32, 128), generator=g, dtype=torch.bfloat16).cuda()
-    w_hp = (torch.randn((256, 4096), generator=g) * 0.05).to(torch.bfloat16).cuda()
-    o_w = ConvRotTrellisTensor.from_hp(w_hp, group_size=256, code_bits=4.0)
+    o_w = make_trellis_2d(
+        256,
+        4096,
+        block_size=256,
+        group_size=256,
+        code_bits=4.0,
+        dtype=torch.bfloat16,
+        device="cuda",
+        seed=952,
+    )
     static_scale = torch.tensor(0.05, dtype=torch.float32, device="cuda")
 
     with torch.inference_mode():
@@ -1271,32 +1358,6 @@ def test_gpu_prepare_for_opcheck_compile_and_cuda_graph() -> None:
                     "test_aot_dispatch_dynamic",
                 ),
             )
-
-        # Empty batch with prepare_for returns empty PreparedActivation without launching
-        q0, kc0, vc0, cl0, _, _ = _make_inputs(
-            batch=0, seq_q=4, q_heads=32, kv_heads=2, head_dim=128, cache_cap=64, device="cuda"
-        )
-        p0 = ring_kv_attention(q0, kc0, vc0, cl0, prepare_for=o_w)
-        assert isinstance(p0, PreparedActivation)
-        assert p0.data.shape == (0, 4, 4096)
-
-        # All-empty-window prepare_for (cache_len=0, k_extra=None): zero output + zero scale
-        q_e, kc_e, vc_e, cl_e, _, _ = _make_inputs(
-            batch=1,
-            seq_q=4,
-            q_heads=32,
-            kv_heads=2,
-            head_dim=128,
-            cache_cap=64,
-            cache_lens=[0],
-            device="cuda",
-        )
-        prep_e, lse_e = ring_kv_attention(q_e, kc_e, vc_e, cl_e, return_lse=True, prepare_for=o_w)
-        assert isinstance(prep_e, PreparedActivation)
-        assert torch.all(prep_e.data == 0)
-        assert prep_e.scale is not None
-        assert torch.all(prep_e.scale == 0.0)
-        assert torch.all(torch.isneginf(lse_e))
 
         # Fullgraph dynamic compile: ring_kv_attention(..., prepare_for=o_w) -> ops.linear
         cnt = torch._dynamo.testing.CompileCounter()
@@ -1352,26 +1413,28 @@ def test_gpu_prepare_for_opcheck_compile_and_cuda_graph() -> None:
             ind_y.float(), linear(ref_y_prep, o_w).float(), atol=1e-1, rtol=1e-1
         )
 
-        # CUDA/HIP Graph capture + multi-replay (verifies self-resetting last-CTA counters!)
-        _ = linear(
-            ring_kv_attention(
-                q, kc, vc, cl, attn_gate=gate, is_causal=True, window_left=2047, prepare_for=o_w
-            ),
-            o_w,
-        )
-        torch.cuda.synchronize()
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            prep_g = ring_kv_attention(
-                q, kc, vc, cl, attn_gate=gate, is_causal=True, window_left=2047, prepare_for=o_w
+        # CUDA/HIP Graph capture + multi-replay (default & zero-memset GraphWorkspace ring!)
+        ws = GraphWorkspace(q.device)
+        for use_ws in (False, True):
+            _ = linear(
+                ring_kv_attention(
+                    q, kc, vc, cl, attn_gate=gate, is_causal=True, window_left=2047, prepare_for=o_w
+                ),
+                o_w,
             )
-            out_g = linear(prep_g, o_w)
-        for step in range(5):
-            cl.fill_(3000 + step * 17)
-            graph.replay()
-        torch.cuda.synchronize()
-        ref_g = ring_kv_attention_reference(
-            q, kc, vc, cl, attn_gate=gate, is_causal=True, window_left=2047
-        )
-        expected_g = linear(prepare_input(ref_g.reshape(1, 16, 4096), o_w), o_w)
-        torch.testing.assert_close(out_g.float(), expected_g.float(), atol=1e-1, rtol=1e-1)
+            torch.cuda.synchronize()
+            graph = torch.cuda.CUDAGraph()
+            with ws if use_ws else contextlib.nullcontext(), torch.cuda.graph(graph):
+                prep_g = ring_kv_attention(
+                    q, kc, vc, cl, attn_gate=gate, is_causal=True, window_left=2047, prepare_for=o_w
+                )
+                out_g = linear(prep_g, o_w)
+            for step in range(5):
+                cl.fill_(3000 + step * 17)
+                graph.replay()
+            torch.cuda.synchronize()
+            ref_g = ring_kv_attention_reference(
+                q, kc, vc, cl, attn_gate=gate, is_causal=True, window_left=2047
+            )
+            expected_g = linear(prepare_input(ref_g.reshape(1, 16, 4096), o_w), o_w)
+            torch.testing.assert_close(out_g.float(), expected_g.float(), atol=1e-1, rtol=1e-1)

@@ -16,7 +16,7 @@ from piper_kernels._triton.runtime import device_context, supports_device
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.weights._convrot.int8.dispatch import (
     ConvRotHeadEpilogue,
-    convrot_head_epilogue_flags,
+    convrot_head_needs_rot_buf,
 )
 
 from ._amd.tuning import resolve_arch_tuning as _resolve_amd_tuning
@@ -938,15 +938,14 @@ def _run_reduce_and_epilogue_stage(
             input_scale=convrot_input_scale,
             use_last_cta=plan.use_last_cta_quant,
             pdl_max_tokens=plan.pdl_epilogue_max_tokens,
-            pdl_in_kernel_gate=True,
         )
         if convrot_group_size > 0
         else None
     )
     epilogue_and_reduce_kwargs = (
-        {**epilogue.kernel_kwargs, **plan.reduce_kwargs}
-        if epilogue is not None
-        else plan.reduce_kwargs
+        {**plan.reduce_kwargs, **epilogue.kernel_kwargs}
+        if (epilogue is not None and epilogue.kernel_kwargs)
+        else {**plan.reduce_kwargs, "accelerator_backend": plan.accel_backend}
     )
     with device_context(ctx.dev):
         trellis_kv_split_reduce_unrotate_kernel[(plan.total_rows,)](
@@ -1083,7 +1082,7 @@ def run_trellis_kv_attention_dispatch(  # noqa: PLR0913
         is_sparse and has_query_offset and ((sparse_left >= 0) or (sparse_right >= 0))
     )
 
-    use_fused_convrot, needs_rot_buf = convrot_head_epilogue_flags(
+    needs_rot_buf = convrot_head_needs_rot_buf(
         q_heads=q_heads,
         head_dim=head_dim,
         group_size=convrot_group_size,
@@ -1108,7 +1107,6 @@ def run_trellis_kv_attention_dispatch(  # noqa: PLR0913
             sparse_per_query=sparse_per_query,
             has_sparse_window=has_sparse_window,
             frozen_left=frozen_left,
-            use_fused_convrot=use_fused_convrot,
             needs_rot_buf=needs_rot_buf,
             block_tokens=block_tokens,
         ),

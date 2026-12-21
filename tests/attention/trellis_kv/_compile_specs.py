@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from collections.abc import Callable, Iterable, Sequence
 from typing import Any
 
@@ -233,7 +232,6 @@ def reduce_constexprs(
         "use_last_cta_quant": False,
         "num_heads_pad": 1,
         "accelerator_backend": backend,
-        "recip_scale": backend == "hip",
         "pdl_wait": False,
         "pdl_launch_dependents": False,
         "pdl_max_grid_x": 0,
@@ -249,31 +247,6 @@ def reduce_constexprs(
     }
     consts.update(overrides)
     return consts
-
-
-def assert_warp32_lane_layout(compiled: Any, *, expected_instr: str) -> None:
-    """Assert every warp32 butterfly inline-asm op uses a 1:1 32-lane per-warp TTGIR layout."""
-    ttgir: str = compiled.asm["ttgir"]
-    layouts = dict(re.findall(r"#(blocked\d*|linear\d*|slice\d*)\s*=\s*(#ttg\.[^\n]+)", ttgir))
-    hits = [line for line in ttgir.splitlines() if expected_instr in line]
-    assert hits, f"Expected {expected_instr!r} in TTGIR"
-    for line in hits:
-        match = re.search(r"tensor<([^>]+)>", line)
-        assert match is not None, f"Missing tensor type on warp32 op: {line}"
-        ty = match.group(1)
-        assert ty.startswith("32x"), f"Expected 32-lane tensor on warp32 op, got {ty}"
-        lref = re.search(r"#(blocked\d*|linear\d*|slice\d*)", ty)
-        assert lref is not None, f"Missing layout ref on warp32 op: {ty}"
-        ldef = layouts.get(lref.group(1), "")
-        ok_blocked = "sizePerThread = [1]" in ldef and "threadsPerWarp = [32]" in ldef
-        ok_linear = (
-            "register = []" in ldef
-            and "lane = [[1], [2], [4], [8], [16]]" in ldef
-            and "warp = []" in ldef
-        )
-        assert ok_blocked or ok_linear, (
-            f"Unsafe non-1:1 warp32 layout {ldef!r} on {expected_instr!r}: {line}"
-        )
 
 
 def make_attention_inputs(inputs_cls: Any, **overrides: Any) -> Any:
@@ -295,7 +268,6 @@ def make_attention_inputs(inputs_cls: Any, **overrides: Any) -> Any:
         "has_sparse_window": False,
         "block_tokens": 1,
         "frozen_left": -1,
-        "use_fused_convrot": False,
         "needs_rot_buf": False,
     }
     fields.update(overrides)

@@ -84,7 +84,6 @@ class AttentionInputs:
     sparse_per_query: bool
     has_sparse_window: bool
     frozen_left: int
-    use_fused_convrot: bool
     needs_rot_buf: bool
     block_tokens: int = 1
 

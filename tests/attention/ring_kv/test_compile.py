@@ -8,7 +8,13 @@ import sys
 import pytest
 import torch
 from _compile_matrix import arch_covering_params
-from _compile_resources import compile_and_assert_zero_spills, cuda_target, hip_target
+from _compile_resources import (
+    assert_lds_only_fences,
+    assert_warp32_lane_layout,
+    compile_and_assert_zero_spills,
+    cuda_target,
+    hip_target,
+)
 from triton.backends.compiler import GPUTarget
 
 from piper_kernels._triton.compiler import build_kernel_source
@@ -282,25 +288,41 @@ def test_ring_kv_i64_and_narrow_sinks_compile_zero_spills(target: GPUTarget, hea
 
 
 @pytest.mark.parametrize(
-    "target",
+    ("target", "head_dim", "group_size", "static_scale", "use_last_cta", "block_s"),
     [
-        pytest.param(cuda_target(120), id="cuda-120"),
-        pytest.param(cuda_target(89), id="cuda-89"),
-        pytest.param(cuda_target(80), id="cuda-80"),
-        pytest.param(hip_target("gfx1201"), id="hip-gfx1201"),
-    ],
-)
-@pytest.mark.parametrize(
-    ("head_dim", "group_size", "static_scale", "use_last_cta", "block_s"),
-    [
-        pytest.param(64, 64, False, True, None, id="d64-gs64-dyn-last"),
-        pytest.param(128, 64, True, False, None, id="d128-gs64-static"),
-        pytest.param(128, 256, False, True, None, id="d128-gs256-s64-last"),
-        pytest.param(128, 256, False, True, 1, id="d128-gs256-s64-s1-last"),
-        pytest.param(128, 256, False, False, 1, id="d128-gs256-s64-s1-par"),
-        pytest.param(256, 256, False, True, None, id="d256-gs256-dyn-last"),
-        pytest.param(256, 256, False, False, None, id="d256-gs256-dyn-par"),
-        pytest.param(256, 256, True, False, 1, id="d256-gs256-static-s1"),
+        # NVIDIA real runtime specializations (parallel quant + SM120 PDL, static direct)
+        *(
+            pytest.param(t, hd, gs, st, False, bs, id=f"{tid}-{cid}")
+            for tid, t in (
+                ("cuda-120", cuda_target(120)),
+                ("cuda-89", cuda_target(89)),
+                ("cuda-80", cuda_target(80)),
+            )
+            for cid, hd, gs, st, bs in (
+                ("d64-gs64-dyn-s1", 64, 64, False, 1),
+                ("d128-gs64-static", 128, 64, True, None),
+                ("d128-gs256-s64-par", 128, 256, False, None),
+                ("d128-gs256-s64-s1-par", 128, 256, False, 1),
+                ("d256-gs256-dyn-par", 256, 256, False, None),
+                ("d256-gs256-static-s1", 256, 256, True, 1),
+            )
+        ),
+        # AMD RDNA4 last-CTA + parallel + D=256 warp32 H4 (gs=16/64/256) specializations
+        *(
+            pytest.param(hip_target("gfx1201"), hd, gs, st, lc, bs, id=f"hip-gfx1201-{cid}")
+            for cid, hd, gs, st, lc, bs in (
+                ("d64-gs64-dyn-last", 64, 64, False, True, None),
+                ("d128-gs64-static", 128, 64, True, False, None),
+                ("d128-gs256-s64-last", 128, 256, False, True, None),
+                ("d128-gs256-s64-s1-last", 128, 256, False, True, 1),
+                ("d128-gs256-s64-s1-par", 128, 256, False, False, 1),
+                ("d256-gs16-dyn-last", 256, 16, False, True, None),
+                ("d256-gs64-dyn-last", 256, 64, False, True, None),
+                ("d256-gs256-dyn-last", 256, 256, False, True, None),
+                ("d256-gs256-dyn-par", 256, 256, False, False, None),
+                ("d256-gs256-static-s1", 256, 256, True, False, 1),
+            )
+        ),
     ],
 )
 def test_ring_kv_convrot_epilogue_compile_zero_spills(
@@ -311,8 +333,8 @@ def test_ring_kv_convrot_epilogue_compile_zero_spills(
     use_last_cta: bool,
     block_s: int | None,
 ) -> None:
-    """Audit zero spills for fused ConvRot head epilogue in ring_kv_split_reduce_kernel."""
-    _ring_kv_dispatch.compile_ring_kv_split_reduce_kernel(
+    """Audit zero spills, LDS-only fences, arrive_last_cta ordering, and RDNA4 D=256 warp32 H4."""
+    compiled = _ring_kv_dispatch.compile_ring_kv_split_reduce_kernel(
         target,
         head_dim=head_dim,
         gqa=8,
@@ -329,6 +351,18 @@ def test_ring_kv_convrot_epilogue_compile_zero_spills(
         num_heads_pad=32 if head_dim == 128 else 16,
         compile_fn=_STRICT_COMPILE_FN,
     )
+    if target.backend == "hip":
+        amdgcn = compiled.asm["amdgcn"]
+        if use_last_cta:
+            assert "s_wait_storecnt 0x0" in amdgcn
+            assert "global_atomic_add_u32" in amdgcn
+            assert "global_atomic_swap_b32" in amdgcn
+            assert "scope:SCOPE_DEV" in amdgcn
+        else:
+            assert_lds_only_fences(amdgcn)
+            assert "global_atomic_add_u32" not in amdgcn
+        if head_dim == 256:
+            assert_warp32_lane_layout(compiled, expected_instr="ds_bpermute_b32")
 
 
 @pytest.mark.parametrize(

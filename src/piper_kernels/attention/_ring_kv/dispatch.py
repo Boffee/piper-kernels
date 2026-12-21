@@ -11,6 +11,7 @@ import torch
 import triton
 from triton.backends.compiler import GPUTarget
 
+from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
 from piper_kernels._triton.compiler import (
     TRITON_FLOAT_POINTER_TYPES,
     TritonCompileFn,
@@ -227,9 +228,28 @@ def launch_ring_kv_attention(  # noqa: PLR0913 - flat validated dispatch argumen
 
     has_sinks = sinks is not None
     has_gate = attn_gate is not None
-    # Sinks, attn_gate, and ConvRot prep run in ring_kv_split_reduce_kernel so
+    target = AcceleratorTarget.from_device(dev)
+    epilogue = (
+        ConvRotHeadEpilogue.prepare(
+            query,
+            final_out=out,
+            final_qscale=qscale,
+            group_size=convrot_group_size,
+            input_scale=convrot_input_scale,
+            target=target,
+        )
+        if is_convrot
+        else None
+    )
+    # Sinks, attn_gate, and fused ConvRot prep run in ring_kv_split_reduce_kernel so
     # ring_kv_attention_kernel stays lean and 0-spill across all head dims, dtypes, and targets.
-    emit_partials = (sched.split_k > 1) or has_sinks or has_gate or is_convrot
+    # Wide-group non-fused ConvRot falls through directly to out/reduce_dst when 1-split.
+    emit_partials = (
+        (sched.split_k > 1)
+        or has_sinks
+        or has_gate
+        or (epilogue is not None and epilogue.plan.use_fused)
+    )
     gate_is_scalar = bool(attn_gate is not None and attn_gate.shape[-1] == 1)
 
     if emit_partials:
@@ -244,7 +264,7 @@ def launch_ring_kv_attention(  # noqa: PLR0913 - flat validated dispatch argumen
             device=dev,
         )
     else:
-        stage_out = out
+        stage_out = epilogue.reduce_dst if epilogue is not None else out
         stage_lse = lse if return_lse else None
 
     ke_arg = k_extra if has_extra else None
@@ -292,17 +312,6 @@ def launch_ring_kv_attention(  # noqa: PLR0913 - flat validated dispatch argumen
             num_stages=sched.num_stages,
         )
         if emit_partials:
-            epilogue = (
-                ConvRotHeadEpilogue.prepare(
-                    query,
-                    final_out=out,
-                    final_qscale=qscale,
-                    group_size=convrot_group_size,
-                    input_scale=convrot_input_scale,
-                )
-                if is_convrot
-                else None
-            )
             reduce_num_warps = (
                 max(4, sched.reduce_num_warps)
                 if (epilogue is not None and epilogue.plan.use_last_cta)
@@ -311,6 +320,11 @@ def launch_ring_kv_attention(  # noqa: PLR0913 - flat validated dispatch argumen
             sinks_sh = int(sinks.stride(0)) if (sinks is not None and q_heads > 1) else 0
             gate_sd = (
                 int(attn_gate.stride(3)) if (attn_gate is not None and not gate_is_scalar) else 0
+            )
+            epilogue_kwargs = (
+                epilogue.kernel_kwargs
+                if (epilogue is not None and epilogue.kernel_kwargs)
+                else {"accelerator_backend": "hip" if target.is_amd_hip else "cuda"}
             )
             ring_kv_split_reduce_kernel[(batch * seq_q * q_heads,)](
                 stage_out,
@@ -336,10 +350,11 @@ def launch_ring_kv_attention(  # noqa: PLR0913 - flat validated dispatch argumen
                 block_s=sched.reduce_block_s,
                 head_dim=head_dim,
                 num_warps=reduce_num_warps,
-                **(epilogue.kernel_kwargs if epilogue is not None else {}),
+                **lds_only_fence_options(target.is_amd_hip),
+                **epilogue_kwargs,
             )
-            if epilogue is not None:
-                epilogue.finalize()
+    if epilogue is not None:
+        epilogue.finalize()
 
     return out, lse, qscale
 
@@ -436,6 +451,11 @@ def compile_ring_kv_split_reduce_kernel(  # noqa: PLR0913 - offline compile prob
         target=AcceleratorTarget.from_compiler_target(target),
         use_last_cta=use_last_cta_quant,
     )
+    if convrot_group_size > 0 and not epilogue.use_fused:
+        raise ValueError(
+            "compile_ring_kv_split_reduce_kernel requested non-fused ConvRot epilogue "
+            f"(head_dim={head_dim}, group_size={convrot_group_size}, num_heads_pad={num_heads_pad})"
+        )
     resolved_block_s, num_warps = _reduce_launch_config(
         head_dim, block_s=block_s, use_last_cta=epilogue.use_last_cta
     )
@@ -461,20 +481,16 @@ def compile_ring_kv_split_reduce_kernel(  # noqa: PLR0913 - offline compile prob
         "gate_is_scalar": gate_is_scalar,
         "block_s": resolved_block_s,
         "head_dim": head_dim,
-        "convrot_h4_groups": epilogue.h4_groups,
-        "needs_stride64": epilogue.needs_stride64,
-        "has_static_scale": epilogue.has_static_scale,
-        "use_last_cta_quant": epilogue.use_last_cta,
-        "num_heads_pad": epilogue.num_heads_pad,
-        "accelerator_backend": epilogue.accel_backend,
-        "recip_scale": epilogue.recip_scale,
-        "pdl_launch_dependents": False,
-        **epilogue.reduce_pdl_kwargs,
+        **epilogue.reduce_constexprs(),
     }
     src = build_kernel_source(
         ring_kv_split_reduce_kernel, constexprs=constexprs, overrides=overrides
     )
-    return compile_fn(src, target, {"num_warps": num_warps})
+    return compile_fn(
+        src,
+        target,
+        {"num_warps": num_warps, **lds_only_fence_options(target.backend == "hip")},
+    )
 
 
 __all__ = [

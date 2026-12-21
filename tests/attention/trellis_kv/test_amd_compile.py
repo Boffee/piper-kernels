@@ -5,7 +5,12 @@ from typing import Any
 import pytest
 import triton
 from _compile_matrix import arch_covering_params
-from _compile_resources import REQUIRES_LINUX_HIP, assert_amdgcn_clean, hip_target
+from _compile_resources import (
+    REQUIRES_LINUX_HIP,
+    assert_amdgcn_clean,
+    assert_warp32_lane_layout,
+    hip_target,
+)
 from triton.compiler import ASTSource
 from triton.experimental.gluon._runtime import GluonASTSource
 
@@ -293,7 +298,7 @@ def test_trellis_kv_amd_prep_query_zero_spills(arch: str, spec: tuple[Any, ...])
     )
     compiled, _ = _compile_clean(src, arch, num_warps=1)
     if has_q:
-        _cs.assert_warp32_lane_layout(compiled, expected_instr="ds_bpermute_b32")
+        assert_warp32_lane_layout(compiled, expected_instr="ds_bpermute_b32")
         if not has_tm:
             assert compiled.metadata.shared == 0, (
                 f"Expected 0 B LDS for wave32 WHT D={head_dim}, got {compiled.metadata.shared}"
@@ -571,7 +576,7 @@ def test_trellis_kv_amd_convrot_reduce_zero_spills(arch: str, spec: tuple[Any, .
         has_num_pages=has_frozen,
     )
     if head_dim == 256:
-        _cs.assert_warp32_lane_layout(compiled, expected_instr="ds_bpermute_b32")
+        assert_warp32_lane_layout(compiled, expected_instr="ds_bpermute_b32")
     if needs_done_cnt:
         for instr in (
             "s_wait_storecnt 0x0",
@@ -655,7 +660,7 @@ def test_trellis_kv_amd_viterbi_encoder_zero_spills(
 def test_trellis_kv_amd_stage_config_and_sparse_union_plans() -> None:
     """Verify AMD gfx120x stage planning, encoder launch, and 32 KB/64 KB/bitonic union tiers."""
     amd_be = _amd_be.make_backend(_resolve_arch("gfx1201"))
-    convrot_base = {"has_tail": True, "use_fused_convrot": True, "needs_rot_buf": True}
+    convrot_base = {"has_tail": True, "needs_rot_buf": True}
 
     def _plan(**kw: Any) -> Any:
         return amd_be.plan(_cs.make_attention_inputs(AttentionInputs, **kw), num_wgps=32)

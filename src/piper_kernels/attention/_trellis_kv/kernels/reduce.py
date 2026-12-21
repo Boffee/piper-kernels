@@ -339,7 +339,6 @@ def trellis_kv_split_reduce_unrotate_kernel(
     use_last_cta_quant: tl.constexpr = False,
     num_heads_pad: tl.constexpr = 1,
     accelerator_backend: tl.constexpr = "cuda",
-    recip_scale: tl.constexpr = False,
     pdl_wait: tl.constexpr = False,
     pdl_launch_dependents: tl.constexpr = False,
     pdl_max_grid_x: tl.constexpr = 0,
@@ -605,9 +604,7 @@ def trellis_kv_split_reduce_unrotate_kernel(
         needs_stride64,
         has_static_scale,
         use_last_cta_quant,
-        recip_scale,
         accelerator_backend,
-        allow_hip_warp32_h4=True,
     )
 
 

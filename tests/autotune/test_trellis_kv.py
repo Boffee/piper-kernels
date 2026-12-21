@@ -10,6 +10,7 @@ import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention._trellis_kv.contracts import AttentionInputs
+from piper_kernels.weights._convrot.int8.dispatch import convrot_head_needs_rot_buf
 from scripts.autotune import engine
 from scripts.autotune.trellis_kv import amd as amd_stages
 from scripts.autotune.trellis_kv import nvidia as nv_stages
@@ -181,9 +182,11 @@ def _plan_trellis_from_run_attn(
     batch, seq_q, q_heads, head_dim = (int(x) for x in q.shape)
     assert tuple(np_.shape) == (batch,)
     num_pool_pages, kv_heads, page_tokens, _ = (int(x) for x in pool.key_bitstreams.shape)
-    is_convrot = convrot_group_size > 0
-    use_fused_convrot = is_convrot and (
-        (convrot_group_size <= head_dim) or (q_heads * head_dim <= 4096)
+    needs_rot_buf = convrot_head_needs_rot_buf(
+        q_heads=q_heads,
+        head_dim=head_dim,
+        group_size=convrot_group_size,
+        has_input_scale=False,
     )
     inp = AttentionInputs(
         batch=batch,
@@ -201,8 +204,7 @@ def _plan_trellis_from_run_attn(
         sparse_per_query=False,
         has_sparse_window=False,
         frozen_left=-1,
-        use_fused_convrot=use_fused_convrot,
-        needs_rot_buf=use_fused_convrot,
+        needs_rot_buf=needs_rot_buf,
     )
     return backend.plan(inp, num_wgps=num_units) if is_amd else backend.plan(inp, num_sms=num_units)
 
@@ -265,13 +267,12 @@ def test_trellis_kv_nvidia_pdl_stages_distinguish_all_candidates(
         device=cpu,
         expected_count=4,
         transform=lambda rows: tuple(
-            bool(plan.reduce_kwargs.get("pdl_launch_dependents", False))
-            and (plan.total_rows <= int(plan.reduce_kwargs["pdl_max_grid_x"]))
+            plan.pdl_epilogue_max_tokens > 0 and (plan.total_tokens <= plan.pdl_epilogue_max_tokens)
             for _, plan in rows
         ),
     )
 
-    # 3. pdl_epilogue: False vs True differ in reduce/quant PDL kwargs.
+    # 3. pdl_epilogue: False vs True differ in epilogue PDL token cap.
     assert_stage_distinguishes_all_candidates(
         nv_stages.PDL_EPILOGUE,
         sm120,
@@ -279,13 +280,7 @@ def test_trellis_kv_nvidia_pdl_stages_distinguish_all_candidates(
         shapes=("pdl_epilogue",),
         device=cpu,
         expected_count=2,
-        transform=lambda rows: tuple(
-            (
-                bool(plan.reduce_kwargs.get("pdl_launch_dependents", False)),
-                plan.pdl_epilogue_max_tokens > 0,
-            )
-            for _, plan in rows
-        ),
+        transform=lambda rows: tuple(plan.pdl_epilogue_max_tokens > 0 for _, plan in rows),
     )
 
 

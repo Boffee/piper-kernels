@@ -5,18 +5,18 @@ from __future__ import annotations
 from piper_kernels._triton import amd_compiler_workarounds
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.weights._convrot.int8.dispatch import (
-    convrot_head_epilogue_flags,
+    convrot_head_needs_rot_buf,
     plan_convrot_head_epilogue,
 )
 
 
-def test_plan_convrot_head_epilogue_nvidia_host_and_in_kernel_pdl() -> None:
-    """Verify SM12x host-gated PDL, in-kernel-gated PDL (trellis_kv), and SM8x no-PDL."""
+def test_plan_convrot_head_epilogue_nvidia_pdl_and_caps() -> None:
+    """Verify SM12x unified in-kernel PDL gating (default & custom caps) and SM8x no-PDL."""
     sm120 = AcceleratorTarget("cuda", "sm120")
     sm89 = AcceleratorTarget("cuda", "sm89")
 
-    # Standard host-gated SM120 decode (total_tokens <= 16): PDL enabled, no per-Hq grid cap.
-    p_host = plan_convrot_head_epilogue(
+    # Default SM120 cap (16 tokens): unified in-kernel gate emits pdl_max_grid_x.
+    p_def = plan_convrot_head_epilogue(
         batch=1,
         seq_q=1,
         q_heads=32,
@@ -25,75 +25,65 @@ def test_plan_convrot_head_epilogue_nvidia_host_and_in_kernel_pdl() -> None:
         has_input_scale=False,
         target=sm120,
     )
-    assert p_host.use_fused is True
-    assert p_host.needs_stride64 is True
-    assert p_host.needs_rot_buf is True
-    assert p_host.use_last_cta is False
-    assert p_host.reduce_pdl_kwargs == {"pdl_launch_dependents": True}
-    assert p_host.quant_stride64_kwargs == {
+    assert p_def.use_fused is True
+    assert p_def.needs_stride64 is True
+    assert p_def.needs_rot_buf is True
+    assert p_def.use_last_cta is False
+    assert p_def.pdl_max_tokens == 16
+    assert p_def.reduce_constexprs() == {
+        "convrot_h4_groups": 128,
+        "needs_stride64": True,
+        "has_static_scale": False,
+        "use_last_cta_quant": False,
+        "num_heads_pad": 1,
+        "accelerator_backend": "cuda",
+        "pdl_launch_dependents": True,
+        "pdl_max_grid_x": 512,
+    }
+    assert p_def.quant_launch_kwargs() == {
         "pdl_wait": True,
         "pdl_launch_dependents": True,
         "launch_pdl": True,
+        "pdl_max_grid_x": 16,
     }
-    assert p_host.quant_groups_kwargs == p_host.quant_stride64_kwargs
 
-    # Above host PDL cap (> 16 tokens): host-gated PDL disables cleanly.
-    p_large = plan_convrot_head_epilogue(
-        batch=2,
-        seq_q=16,
-        q_heads=32,
-        head_dim=128,
-        group_size=256,
-        has_input_scale=False,
-        target=sm120,
-    )
-    assert p_large.reduce_pdl_kwargs == {}
-    assert p_large.quant_stride64_kwargs == {}
-    assert p_large.quant_groups_kwargs == {}
-
-    # In-kernel-gated PDL (trellis_kv autotuned pdl_max_epilogue_tokens=8): emits pdl_max_grid_x.
+    # Custom cap (trellis_kv autotuned pdl_epilogue_max_tokens=8) with parallel groups quant.
     p_trellis = plan_convrot_head_epilogue(
         batch=4,
         seq_q=8,
         q_heads=16,
         head_dim=128,
-        group_size=256,
+        group_size=64,
         has_input_scale=False,
         target=sm120,
         use_last_cta=False,
         pdl_max_tokens=8,
-        pdl_in_kernel_gate=True,
     )
-    assert p_trellis.reduce_pdl_kwargs == {"pdl_launch_dependents": True, "pdl_max_grid_x": 128}
-    assert p_trellis.quant_stride64_kwargs == {
-        "pdl_wait": True,
-        "pdl_launch_dependents": True,
-        "launch_pdl": True,
-        "pdl_max_grid_x": 8,
-    }
-    assert p_trellis.quant_groups_kwargs == {
+    assert p_trellis.pdl_max_tokens == 8
+    assert p_trellis.reduce_constexprs()["pdl_max_grid_x"] == 128
+    assert p_trellis.quant_launch_kwargs() == {
         "pdl_wait": True,
         "pdl_launch_dependents": True,
         "launch_pdl": True,
         "pdl_max_grid_x": 128,
     }
 
-    # SM89 disables PDL even when caller passes a positive pdl_max_tokens.
-    for pdl_max_tokens, in_kernel_gate in ((None, False), (8, True)):
-        p_sm89 = plan_convrot_head_epilogue(
+    # Explicit pdl_max_tokens=0 and SM89 both disable PDL cleanly.
+    for target, cap in ((sm120, 0), (sm89, None), (sm89, 8)):
+        p_off = plan_convrot_head_epilogue(
             batch=1,
             seq_q=1,
             q_heads=32,
             head_dim=128,
             group_size=256,
             has_input_scale=False,
-            target=sm89,
-            pdl_max_tokens=pdl_max_tokens,
-            pdl_in_kernel_gate=in_kernel_gate,
+            target=target,
+            pdl_max_tokens=cap,
         )
-        assert p_sm89.reduce_pdl_kwargs == {}
-        assert p_sm89.quant_stride64_kwargs == {}
-        assert p_sm89.quant_groups_kwargs == {}
+        assert p_off.pdl_max_tokens == 0
+        assert p_off.reduce_constexprs()["pdl_launch_dependents"] is False
+        assert p_off.reduce_constexprs()["pdl_max_grid_x"] == 0
+        assert p_off.quant_launch_kwargs() == {}
 
 
 def test_plan_convrot_head_epilogue_static_amd_and_fallbacks() -> None:
@@ -116,6 +106,7 @@ def test_plan_convrot_head_epilogue_static_amd_and_fallbacks() -> None:
         assert p_static.has_static_scale is True
         assert p_static.needs_rot_buf is False
         assert p_static.use_last_cta is False
+        assert p_static.quant_launch_kwargs() == {}
 
     # Static scale with D=128, gs=256: still needs rot_buf for cross-head stride-64 butterfly.
     p_static_s64 = plan_convrot_head_epilogue(
@@ -143,13 +134,12 @@ def test_plan_convrot_head_epilogue_static_amd_and_fallbacks() -> None:
         target=gfx1201,
     )
     assert p_small.use_last_cta is True
-    assert p_small.recip_scale is True
+    assert p_small.accel_backend == "hip"
     assert p_small.num_heads_pad == 16
-    assert p_small.reduce_pdl_kwargs == {}
-    assert p_small.quant_stride64_kwargs == amd_compiler_workarounds.lds_only_fence_options(True)
-    assert p_small.quant_groups_kwargs == {}
+    assert p_small.pdl_max_tokens == 0
+    assert p_small.quant_launch_kwargs() == {}
 
-    p_large = plan_convrot_head_epilogue(
+    p_large_s64 = plan_convrot_head_epilogue(
         batch=2,
         seq_q=16,
         q_heads=16,
@@ -158,15 +148,31 @@ def test_plan_convrot_head_epilogue_static_amd_and_fallbacks() -> None:
         has_input_scale=False,
         target=gfx1201,
     )
-    assert p_large.use_last_cta is False
-    assert p_large.num_heads_pad == 1
-    assert p_large.quant_stride64_kwargs == amd_compiler_workarounds.lds_only_fence_options(True)
+    assert p_large_s64.use_last_cta is False
+    assert p_large_s64.num_heads_pad == 1
+    expected_lds_opts = amd_compiler_workarounds.lds_only_fence_options(True)
+    assert p_large_s64.quant_launch_kwargs() == expected_lds_opts
+
+    p_large_grp = plan_convrot_head_epilogue(
+        batch=2,
+        seq_q=16,
+        q_heads=16,
+        head_dim=128,
+        group_size=64,
+        has_input_scale=False,
+        target=gfx1201,
+    )
+    assert p_large_grp.use_last_cta is False
+    assert p_large_grp.quant_launch_kwargs() == {}
 
     # Wide-group fallback: D=64/gs=256 and D=128/gs=256 with in_features > 4096 (q_heads=48).
     for q_heads, head_dim in ((8, 64), (48, 128)):
-        assert convrot_head_epilogue_flags(
-            q_heads=q_heads, head_dim=head_dim, group_size=256, has_input_scale=False
-        ) == (False, False)
+        assert (
+            convrot_head_needs_rot_buf(
+                q_heads=q_heads, head_dim=head_dim, group_size=256, has_input_scale=False
+            )
+            is False
+        )
         p_fb = plan_convrot_head_epilogue(
             batch=1,
             seq_q=1,
@@ -176,7 +182,8 @@ def test_plan_convrot_head_epilogue_static_amd_and_fallbacks() -> None:
             has_input_scale=False,
             target=gfx1201,
         )
-        assert p_fb.is_convrot is True
+        assert p_fb.group_size == 256
         assert p_fb.use_fused is False
         assert p_fb.h4_groups == 0
         assert p_fb.use_last_cta is False
+        assert p_fb.pdl_max_tokens == 0

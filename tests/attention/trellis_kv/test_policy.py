@@ -540,7 +540,6 @@ def test_trellis_kv_plan_invariants_across_all_arches_and_edge_shapes() -> None:
                 has_sparse_window=False,
                 block_tokens=block_tokens,
                 frozen_left=-1,
-                use_fused_convrot=False,
                 needs_rot_buf=False,
             )
             plan = plan_fn(inp)
@@ -694,7 +693,6 @@ def test_trellis_kv_plan_block_tokens_and_tail_split_k() -> None:
             has_sparse_window=False,
             block_tokens=block_tokens,
             frozen_left=-1,
-            use_fused_convrot=False,
             needs_rot_buf=False,
         )
 

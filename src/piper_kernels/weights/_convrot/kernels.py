@@ -239,10 +239,10 @@ def _quantize_convrot_token_last_cta(
     num_heads_pad: tl.constexpr,
     needs_stride64: tl.constexpr,
     has_static_scale: tl.constexpr,
-    recip_scale: tl.constexpr,
     accelerator_backend: tl.constexpr = "cuda",
 ):
     """Quantize one token's L2-coherent rotated heads to INT8 inside the last finishing CTA."""
+    recip_scale: tl.constexpr = accelerator_backend == "hip"
     if needs_stride64:
         num_groups_pad: tl.constexpr = 1 if num_heads_pad < 2 else (num_heads_pad // 2)
         _quantize_convrot_stride64_token(
@@ -311,17 +311,14 @@ def convrot_store_head_epilogue(
     needs_stride64: tl.constexpr,
     has_static_scale: tl.constexpr,
     use_last_cta_quant: tl.constexpr,
-    recip_scale: tl.constexpr = False,
     accelerator_backend: tl.constexpr = "cuda",
-    allow_hip_warp32_h4: tl.constexpr = False,
 ):
     """Store one head vector directly or apply fused ConvRot H4 + INT8 head epilogue."""
     if convrot_h4_groups > 0:
-        # allow_hip_warp32_h4=True requires a TTGIR-verified 1:1 32-lane wave layout
-        # (assert_warp32_lane_layout); callers without that audit keep it False.
+        # Callers at head_dim=256 on HIP are audited for 1:1 32-lane wave layout
+        # (assert_warp32_lane_layout) in their offline compile suites.
         use_w32_h4: tl.constexpr = (
-            allow_hip_warp32_h4
-            and accelerator_backend == "hip"
+            accelerator_backend == "hip"
             and head_dim == 256
             and (
                 convrot_h4_groups == 16  # noqa: PLR1714 - Triton constexpr avoids set membership
@@ -369,7 +366,6 @@ def convrot_store_head_epilogue(
                     num_heads_pad,
                     needs_stride64,
                     has_static_scale,
-                    recip_scale,
                     accelerator_backend,
                 )
         else:

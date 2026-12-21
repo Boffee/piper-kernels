@@ -143,26 +143,6 @@ def ring_kv_attention_reference(
 ) -> tuple[PreparedActivation, torch.Tensor]: ...
 
 
-@overload
-def ring_kv_attention_reference(
-    query: torch.Tensor,
-    k_cache: torch.Tensor,
-    v_cache: torch.Tensor,
-    cache_len: torch.Tensor,
-    *,
-    k_extra: torch.Tensor | None = None,
-    v_extra: torch.Tensor | None = None,
-    sinks: torch.Tensor | None = None,
-    attn_gate: torch.Tensor | None = None,
-    scale: float | None = None,
-    is_causal: bool = True,
-    window_left: int | None = None,
-    window_right: int | None = None,
-    return_lse: bool = False,
-    prepare_for: torch.Tensor | None = None,
-) -> torch.Tensor | PreparedActivation | tuple[torch.Tensor | PreparedActivation, torch.Tensor]: ...
-
-
 def ring_kv_attention_reference(  # noqa: PLR0913 - mirrors public operator signature
     query: torch.Tensor,
     k_cache: torch.Tensor,

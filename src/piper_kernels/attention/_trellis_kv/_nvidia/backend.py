@@ -101,10 +101,7 @@ def _build_pdl_kwargs(
     launch_separate_tail: bool,
     needs_stage1: bool,
     pdl_epilogue: bool,
-    use_fused_convrot: bool,
-    q_heads: int,
     max_prep_grid_x: int,
-    max_epilogue_tokens: int,
 ) -> tuple[
     Mapping[str, object],
     Mapping[str, object],
@@ -136,21 +133,10 @@ def _build_pdl_kwargs(
         else EMPTY_KWARGS
     )
     tail_kw: Mapping[str, object] = {"launch_pdl": True} if use_decode_pdl else EMPTY_KWARGS
-
-    reduce_kw: dict[str, object] = {}
-    if reduce_pdl_wait:
-        reduce_kw["pdl_wait"] = True
-        reduce_kw["launch_pdl"] = True
-    if use_fused_convrot and pdl_epilogue:
-        reduce_kw["pdl_launch_dependents"] = True
-        reduce_kw["pdl_max_grid_x"] = max_epilogue_tokens * q_heads
-
-    return (
-        prep_kw,
-        frozen_kw,
-        tail_kw,
-        reduce_kw if reduce_kw else EMPTY_KWARGS,
+    reduce_kw: Mapping[str, object] = (
+        {"pdl_wait": True, "launch_pdl": True} if reduce_pdl_wait else EMPTY_KWARGS
     )
+    return prep_kw, frozen_kw, tail_kw, reduce_kw
 
 
 class NvidiaBackend:
@@ -355,10 +341,7 @@ class NvidiaBackend:
             launch_separate_tail=inp.has_tail and (not prep.use_fused_small_tail),
             needs_stage1=needs_stage1,
             pdl_epilogue=arch.pdl_epilogue,
-            use_fused_convrot=inp.use_fused_convrot,
-            q_heads=inp.q_heads,
             max_prep_grid_x=arch.pdl_max_prep_grid_x,
-            max_epilogue_tokens=arch.pdl_max_epilogue_tokens,
         )
         run_pre_reduce = (
             partial(
