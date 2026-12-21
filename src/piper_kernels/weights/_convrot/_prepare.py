@@ -278,9 +278,59 @@ def prepare_activation_reference(
     )
 
 
+def validate_head_prepare_for(
+    prepare_for: torch.Tensor | None,
+    *,
+    query: torch.Tensor,
+    operator: str,
+) -> tuple[int, torch.Tensor | None]:
+    """Validate optional 2-D ``prepare_for`` weight against a 4-D ``[B, S, Hq, D]`` query."""
+    if prepare_for is None:
+        return 0, None
+    require_strided(query, name=f"{operator} query")
+    if query.ndim != 4:
+        raise ValueError(
+            f"{operator} query must have shape [batch, sequence, heads, head_dim], "
+            f"got {tuple(query.shape)}"
+        )
+    return validate_prepare_for_weight(
+        prepare_for,
+        operator=operator,
+        device=query.device,
+        dtype=query.dtype,
+        in_features=query.shape[2] * query.shape[3],
+        expected_in_features_label="q_heads * head_dim",
+        dtype_label="query",
+    )
+
+
+def wrap_head_prepared_output(
+    out: torch.Tensor,
+    *,
+    query: torch.Tensor,
+    group_size: int,
+    qscale: torch.Tensor | None = None,
+    input_scale: torch.Tensor | None = None,
+) -> PreparedActivation:
+    """Wrap 4-D float or 3-D ConvRot INT8 head-attention output into :class:`PreparedActivation`."""
+    batch, seq_q, q_heads, head_dim = query.shape
+    in_features = q_heads * head_dim
+    return wrap_prepared_activation(
+        out if group_size > 0 else out.reshape(batch, seq_q, in_features),
+        logical_dtype=query.dtype,
+        leading_shape=(batch, seq_q),
+        in_features=in_features,
+        group_size=group_size,
+        scale=qscale,
+        input_scale_source=input_scale,
+    )
+
+
 __all__ = [
     "prepare_activation_reference",
     "validate_convrot_prep_args",
+    "validate_head_prepare_for",
     "validate_prepare_for_weight",
+    "wrap_head_prepared_output",
     "wrap_prepared_activation",
 ]

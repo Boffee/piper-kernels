@@ -8,6 +8,8 @@ import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels._validation import (
+    is_fake_or_compiling,
+    reject_autograd,
     require_strided,
     validate_nonnegative_int,
     validate_positive_finite_float,
@@ -18,6 +20,7 @@ from piper_kernels.attention._validation import (
     validate_attention_gate,
     validate_attention_sinks,
 )
+from piper_kernels.weights._convrot._prepare import validate_convrot_prep_args
 
 _OP = "ring_kv_attention"
 _SUPPORTED_DTYPES = (torch.float16, torch.bfloat16)
@@ -151,10 +154,24 @@ def validate_ring_kv_attention_inputs(  # noqa: PLR0913, PLR0917 - matches custo
     window_left: int,
     window_right: int,
     return_lse: bool,
+    convrot_group_size: int = 0,
+    convrot_input_scale: torch.Tensor | None = None,
     *,
     check_target: bool = True,
 ) -> ValidatedRingKVAttention:
     """Validate ``ring_kv_attention`` metadata and return normalized scalar controls."""
+    tensors = (
+        query,
+        k_cache,
+        v_cache,
+        cache_len,
+        k_extra,
+        v_extra,
+        sinks,
+        attn_gate,
+        convrot_input_scale,
+    )
+    reject_autograd(*tensors, operator=_OP)
     if not isinstance(is_causal, bool):
         raise TypeError(f"{_OP} is_causal must be a bool, got {type(is_causal).__name__}")
     if not isinstance(return_lse, bool):
@@ -213,6 +230,16 @@ def validate_ring_kv_attention_inputs(  # noqa: PLR0913, PLR0917 - matches custo
         device=dev,
         check_autograd=False,
     )
+    if convrot_input_scale is not None:
+        require_strided(convrot_input_scale, name=f"{_OP} convrot_input_scale")
+    validate_convrot_prep_args(
+        convrot_group_size,
+        convrot_input_scale,
+        operator=_OP,
+        in_features=q_heads * head_dim,
+        device=dev,
+        in_features_label="q_heads * head_dim",
+    )
 
     resolved_scale = (
         float(head_dim) ** -0.5
@@ -224,7 +251,10 @@ def validate_ring_kv_attention_inputs(  # noqa: PLR0913, PLR0917 - matches custo
     eff_left, eff_right, _ = normalize_window_bounds(is_causal, wl, wr)
 
     if dev.type not in ("cuda", "meta") or (
-        check_target and dev.type == "cuda" and not AcceleratorTarget.from_device(dev).is_supported
+        check_target
+        and dev.type == "cuda"
+        and not is_fake_or_compiling(tensors)
+        and not AcceleratorTarget.from_device(dev).is_supported
     ):
         raise ValueError(
             f"{_OP} requires a supported NVIDIA (sm80/sm86/sm89/sm120/sm121) or "

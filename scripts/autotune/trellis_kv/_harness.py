@@ -909,7 +909,6 @@ def prepare_reduce_stage(
                     has_sinks=False,
                     block_s=cfg.block_s,
                     accelerator_backend=target.backend,
-                    recip_scale=is_hip,
                     num_warps=cfg.warps,
                     **extra_kw,
                 )

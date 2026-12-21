@@ -2,12 +2,19 @@
 
 from __future__ import annotations
 
+from typing import Literal, overload
+
 import torch
 
+from piper_kernels._input_activations import PreparedActivation
 from piper_kernels.attention._validation import (
     apply_attention_gate,
     fold_attention_sink,
     normalize_window_bounds,
+)
+from piper_kernels.weights._convrot._prepare import (
+    prepare_activation_reference,
+    validate_head_prepare_for,
 )
 
 
@@ -56,6 +63,86 @@ def _attend_single_sequence(
     return out_b, lse_b
 
 
+@overload
+def ring_kv_attention_reference(
+    query: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    cache_len: torch.Tensor,
+    *,
+    k_extra: torch.Tensor | None = None,
+    v_extra: torch.Tensor | None = None,
+    sinks: torch.Tensor | None = None,
+    attn_gate: torch.Tensor | None = None,
+    scale: float | None = None,
+    is_causal: bool = True,
+    window_left: int | None = None,
+    window_right: int | None = None,
+    return_lse: Literal[False] = False,
+    prepare_for: None = None,
+) -> torch.Tensor: ...
+
+
+@overload
+def ring_kv_attention_reference(
+    query: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    cache_len: torch.Tensor,
+    *,
+    k_extra: torch.Tensor | None = None,
+    v_extra: torch.Tensor | None = None,
+    sinks: torch.Tensor | None = None,
+    attn_gate: torch.Tensor | None = None,
+    scale: float | None = None,
+    is_causal: bool = True,
+    window_left: int | None = None,
+    window_right: int | None = None,
+    return_lse: Literal[True],
+    prepare_for: None = None,
+) -> tuple[torch.Tensor, torch.Tensor]: ...
+
+
+@overload
+def ring_kv_attention_reference(
+    query: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    cache_len: torch.Tensor,
+    *,
+    k_extra: torch.Tensor | None = None,
+    v_extra: torch.Tensor | None = None,
+    sinks: torch.Tensor | None = None,
+    attn_gate: torch.Tensor | None = None,
+    scale: float | None = None,
+    is_causal: bool = True,
+    window_left: int | None = None,
+    window_right: int | None = None,
+    return_lse: Literal[False] = False,
+    prepare_for: torch.Tensor,
+) -> PreparedActivation: ...
+
+
+@overload
+def ring_kv_attention_reference(
+    query: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    cache_len: torch.Tensor,
+    *,
+    k_extra: torch.Tensor | None = None,
+    v_extra: torch.Tensor | None = None,
+    sinks: torch.Tensor | None = None,
+    attn_gate: torch.Tensor | None = None,
+    scale: float | None = None,
+    is_causal: bool = True,
+    window_left: int | None = None,
+    window_right: int | None = None,
+    return_lse: Literal[True],
+    prepare_for: torch.Tensor,
+) -> tuple[PreparedActivation, torch.Tensor]: ...
+
+
 def ring_kv_attention_reference(  # noqa: PLR0913 - mirrors public operator signature
     query: torch.Tensor,
     k_cache: torch.Tensor,
@@ -71,7 +158,8 @@ def ring_kv_attention_reference(  # noqa: PLR0913 - mirrors public operator sign
     window_left: int | None = None,
     window_right: int | None = None,
     return_lse: bool = False,
-) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    prepare_for: torch.Tensor | None = None,
+) -> torch.Tensor | PreparedActivation | tuple[torch.Tensor | PreparedActivation, torch.Tensor]:
     """Compute exact FP32 ring-buffered + ephemeral-suffix KV attention for parity testing."""
     batch, seq_q, q_heads, head_dim = query.shape
     cache_cap = k_cache.shape[1]
@@ -122,7 +210,17 @@ def ring_kv_attention_reference(  # noqa: PLR0913 - mirrors public operator sign
         out_all = apply_attention_gate(out_all, attn_gate)
 
     out_cast = out_all.to(dtype=query.dtype)
-    return (out_cast, lse_all) if return_lse else out_cast
+    result: torch.Tensor | PreparedActivation = out_cast
+    if prepare_for is not None:
+        convrot_group_size, convrot_input_scale = validate_head_prepare_for(
+            prepare_for, query=query, operator="ring_kv_attention"
+        )
+        result = prepare_activation_reference(
+            out_cast.reshape(batch, seq_q, q_heads * head_dim),
+            group_size=convrot_group_size,
+            input_scale=convrot_input_scale,
+        )
+    return (result, lse_all) if return_lse else result
 
 
 __all__ = ["ring_kv_attention_reference"]

@@ -68,6 +68,31 @@ def assert_lds_only_fences(amdgcn: str, *, context: object = "") -> None:
         assert _GLOBAL_INV_RE.search(amdgcn) is None, f"unexpected global_inv{label}"
 
 
+def assert_warp32_lane_layout(compiled: CompiledKernel, *, expected_instr: str) -> None:
+    """Assert every warp32 butterfly inline-asm op uses a 1:1 32-lane per-warp TTGIR layout."""
+    ttgir: str = compiled.asm["ttgir"]
+    layouts = dict(re.findall(r"#(blocked\d*|linear\d*|slice\d*)\s*=\s*(#ttg\.[^\n]+)", ttgir))
+    hits = [line for line in ttgir.splitlines() if expected_instr in line]
+    assert hits, f"Expected {expected_instr!r} in TTGIR"
+    for line in hits:
+        match = re.search(r"tensor<([^>]+)>", line)
+        assert match is not None, f"Missing tensor type on warp32 op: {line}"
+        ty = match.group(1)
+        assert ty.startswith("32x"), f"Expected 32-lane tensor on warp32 op, got {ty}"
+        lref = re.search(r"#(blocked\d*|linear\d*|slice\d*)", ty)
+        assert lref is not None, f"Missing layout ref on warp32 op: {ty}"
+        ldef = layouts.get(lref.group(1), "")
+        ok_blocked = "sizePerThread = [1]" in ldef and "threadsPerWarp = [32]" in ldef
+        ok_linear = (
+            "register = []" in ldef
+            and "lane = [[1], [2], [4], [8], [16]]" in ldef
+            and "warp = []" in ldef
+        )
+        assert ok_blocked or ok_linear, (
+            f"Unsafe non-1:1 warp32 layout {ldef!r} on {expected_instr!r}: {line}"
+        )
+
+
 def assert_amdgcn_clean(
     compiled: CompiledKernel,
     *,

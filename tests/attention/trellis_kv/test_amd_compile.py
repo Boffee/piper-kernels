@@ -5,7 +5,12 @@ from typing import Any
 import pytest
 import triton
 from _compile_matrix import arch_covering_params
-from _compile_resources import REQUIRES_LINUX_HIP, assert_amdgcn_clean, hip_target
+from _compile_resources import (
+    REQUIRES_LINUX_HIP,
+    assert_amdgcn_clean,
+    assert_warp32_lane_layout,
+    hip_target,
+)
 from triton.compiler import ASTSource
 from triton.experimental.gluon._runtime import GluonASTSource
 
@@ -21,6 +26,7 @@ from piper_kernels.attention._trellis_kv.contracts import (
     TRELLIS_KV_STATE_BITS,
     AttentionInputs,
 )
+from piper_kernels.weights._convrot import kernels as _convrot_kernels
 
 from . import _compile_specs as _cs
 
@@ -292,7 +298,7 @@ def test_trellis_kv_amd_prep_query_zero_spills(arch: str, spec: tuple[Any, ...])
     )
     compiled, _ = _compile_clean(src, arch, num_warps=1)
     if has_q:
-        _cs.assert_warp32_lane_layout(compiled, expected_instr="ds_bpermute_b32")
+        assert_warp32_lane_layout(compiled, expected_instr="ds_bpermute_b32")
         if not has_tm:
             assert compiled.metadata.shared == 0, (
                 f"Expected 0 B LDS for wave32 WHT D={head_dim}, got {compiled.metadata.shared}"
@@ -406,7 +412,7 @@ def test_trellis_kv_amd_aux_kernels_zero_spills(kind: str, spec: tuple[Any, ...]
     if kind == "quant_groups":
         head_dim, heads_pad = spec
         src = ASTSource(
-            _trellis_triton.trellis_kv_quantize_convrot_groups_kernel,
+            _convrot_kernels.convrot_quantize_head_groups_kernel,
             _cs.QUANT_GROUPS_SIG,
             constexprs={
                 "num_heads_pad": heads_pad,
@@ -422,7 +428,7 @@ def test_trellis_kv_amd_aux_kernels_zero_spills(kind: str, spec: tuple[Any, ...]
         return
     groups_pad, nw, static_scale = spec
     src = ASTSource(
-        _trellis_triton.trellis_kv_quantize_convrot_stride64_kernel,
+        _convrot_kernels.convrot_quantize_head_stride64_kernel,
         _cs.QUANT_STRIDE64_SIG,
         constexprs={
             "num_groups_pad": groups_pad,
@@ -570,7 +576,7 @@ def test_trellis_kv_amd_convrot_reduce_zero_spills(arch: str, spec: tuple[Any, .
         has_num_pages=has_frozen,
     )
     if head_dim == 256:
-        _cs.assert_warp32_lane_layout(compiled, expected_instr="ds_bpermute_b32")
+        assert_warp32_lane_layout(compiled, expected_instr="ds_bpermute_b32")
     if needs_done_cnt:
         for instr in (
             "s_wait_storecnt 0x0",
@@ -654,7 +660,7 @@ def test_trellis_kv_amd_viterbi_encoder_zero_spills(
 def test_trellis_kv_amd_stage_config_and_sparse_union_plans() -> None:
     """Verify AMD gfx120x stage planning, encoder launch, and 32 KB/64 KB/bitonic union tiers."""
     amd_be = _amd_be.make_backend(_resolve_arch("gfx1201"))
-    convrot_base = {"has_tail": True, "use_fused_convrot": True, "needs_rot_buf": True}
+    convrot_base = {"has_tail": True, "needs_rot_buf": True}
 
     def _plan(**kw: Any) -> Any:
         return amd_be.plan(_cs.make_attention_inputs(AttentionInputs, **kw), num_wgps=32)
@@ -667,8 +673,8 @@ def test_trellis_kv_amd_stage_config_and_sparse_union_plans() -> None:
         8,
     )
     assert (m1.use_fused_small_tail, m1.use_last_cta_quant, m1.run_pre_reduce) == (True, True, None)
-    assert (m1.prep_kwargs, m1.quant_groups_kwargs) == ({}, {})
-    assert m1.tail_kwargs == m1.reduce_kwargs == m1.quant_stride64_kwargs == _LDS_FENCE
+    assert (m1.prep_kwargs, m1.pdl_epilogue_max_tokens) == ({}, 0)
+    assert m1.tail_kwargs == m1.reduce_kwargs == _LDS_FENCE
 
     # seq_q<=8 fuses tails up to cap=192; cap>192 & total_tokens>16 switch to separate tail/quant.
     verify_fused = _plan(batch=1, seq_q=4, max_pages=16, tail_cap=192, **convrot_base)

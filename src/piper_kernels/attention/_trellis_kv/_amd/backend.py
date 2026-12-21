@@ -263,10 +263,8 @@ class AmdBackend:
             reduce_block_s=reduce_block_s,
             reduce_num_warps=reduce_num_warps,
             use_last_cta_quant=use_last_cta_quant,
-            recip_scale=True,
             tail_kwargs=_LDS_FENCE_OPTS,
             reduce_kwargs=_LDS_FENCE_OPTS,
-            quant_stride64_kwargs=_LDS_FENCE_OPTS,
         )
 
 

@@ -440,12 +440,10 @@ def build_attention_plan[FrozenT: _FrozenTileConfig](  # noqa: PLR0913 - final p
     reduce_block_s: int,
     reduce_num_warps: int,
     use_last_cta_quant: bool = False,
-    recip_scale: bool = False,
+    pdl_epilogue_max_tokens: int = 0,
     prep_kwargs: Mapping[str, object] = EMPTY_KWARGS,
     tail_kwargs: Mapping[str, object] = EMPTY_KWARGS,
     reduce_kwargs: Mapping[str, object] = EMPTY_KWARGS,
-    quant_stride64_kwargs: Mapping[str, object] = EMPTY_KWARGS,
-    quant_groups_kwargs: Mapping[str, object] = EMPTY_KWARGS,
     run_pre_reduce: (
         Callable[[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor, int]] | None
     ) = None,
@@ -492,12 +490,10 @@ def build_attention_plan[FrozenT: _FrozenTileConfig](  # noqa: PLR0913 - final p
         reduce_block_s=reduce_block_s,
         reduce_num_warps=reduce_num_warps,
         use_last_cta_quant=use_last_cta_quant,
-        recip_scale=recip_scale,
+        pdl_epilogue_max_tokens=pdl_epilogue_max_tokens,
         prep_kwargs=prep_kwargs,
         tail_kwargs=tail_kwargs,
         reduce_kwargs=reduce_kwargs,
-        quant_stride64_kwargs=quant_stride64_kwargs,
-        quant_groups_kwargs=quant_groups_kwargs,
         run_pre_reduce=run_pre_reduce,
     )
 
