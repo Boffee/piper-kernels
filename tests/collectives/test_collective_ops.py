@@ -1,14 +1,11 @@
-"""Contract, single-GPU, and 2-GPU tests for SP/TP/EP collective ops.
-
-Covers ``reduce_scatter`` and ``all_gather`` plus mixed-collective CUDA/HIP Graph capture
-across ``all_reduce``, ``reduce_scatter``, ``all_gather``, and ``barrier`` sharing one
-``CollectiveMailbox``.
-"""
+"""Contract, single-GPU, and 2-GPU tests for SP/TP/EP collective ops."""
 
 from __future__ import annotations
 
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from contextlib import AbstractContextManager, nullcontext
+from typing import Any
 
 import pytest
 import torch
@@ -29,13 +26,7 @@ from piper_kernels.collectives._collectives.reference import (
     all_reduce_reference,
     reduce_scatter_reference,
 )
-from piper_kernels.ops import (
-    Norm,
-    linear,
-    linear_projections,
-    prepare_input,
-    rms_norm,
-)
+from piper_kernels.ops import Norm, linear, linear_projections, prepare_input, rms_norm
 from piper_kernels.weights import ConvRotInt8Tensor
 
 from ._helpers import (
@@ -48,274 +39,47 @@ from ._helpers import (
     tolerance,
 )
 
+_BF16, _FP16, _FP32 = torch.bfloat16, torch.float16, torch.float32
 
-def _fake_mailbox(world_size: int = 2, rank: int = 0) -> CollectiveMailbox:
-    specs = collective_mailbox_specs(world_size, transport="host_mapped")
-    dev = torch.device("cuda", 0)
-    return CollectiveMailbox(
-        rank=rank,
-        device=dev,
-        data_ptrs=torch.empty(world_size, dtype=torch.int64, device=dev),
-        flag_ptrs=torch.empty(world_size, dtype=torch.int64, device=dev),
-        state=torch.empty(specs.state_shape, dtype=torch.int64, device=dev),
-        specs=specs,
-        allow_unvalidated=True,
-    )
+# ---------------------------------------------------------------------------
+# Local test helpers
+# ---------------------------------------------------------------------------
 
 
-def _sample_tensor(
-    shape: tuple[int, ...],
-    dtype: torch.dtype,
-    device: torch.device,
-    seed: int,
+def _expect_err(
+    match: str, fn: Callable[[], object], exc: type[BaseException] = ValueError
+) -> None:
+    with pytest.raises(exc, match=match):
+        fn()
+
+
+def _setup_same_device(
+    world_size: int, **kw: Any
+) -> tuple[
+    torch.device,
+    list[CollectiveMailbox],
+    list[torch.cuda.Stream],
+    list[torch.Tensor],
+    list[torch.Tensor],
+    list[torch.Tensor],
+]:
+    dev = torch.device("cuda", SUPPORTED_GPUS[0])
+    mbs, dbs, fbs, states = create_same_device_mailboxes(dev, world_size, **kw)
+    return dev, mbs, [torch.cuda.Stream(device=dev) for _ in range(world_size)], dbs, fbs, states
+
+
+def _sample(
+    shape: tuple[int, ...], dtype: torch.dtype, device: torch.device, seed: int
 ) -> torch.Tensor:
     gen = torch.Generator(device="cpu").manual_seed(seed)
     if dtype is torch.bool:
         return (torch.randint(0, 2, shape, generator=gen, dtype=torch.int8) != 0).to(device)
     if dtype in (torch.int8, torch.uint8, torch.int16, torch.int32, torch.int64):
-        low = 0 if dtype is torch.uint8 else -64
-        high = 127 if dtype is torch.uint8 else 64
+        low, high = (0, 127) if dtype is torch.uint8 else (-64, 64)
         return torch.randint(low, high, shape, generator=gen, dtype=dtype).to(device)
     if dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
-        return torch.randn(shape, generator=gen, dtype=torch.float32).to(device=device, dtype=dtype)
+        return torch.randn(shape, generator=gen, dtype=_FP32).to(device=device, dtype=dtype)
     return torch.randn(shape, generator=gen, dtype=dtype).to(device)
-
-
-# ---------------------------------------------------------------------------
-# Portable reference & boundary validation tests (FakeTensor / CPU)
-# ---------------------------------------------------------------------------
-
-
-def test_reference_oracles_basic_and_errors() -> None:
-    torch.manual_seed(7)
-    xs = [torch.randn((4, 6), dtype=torch.bfloat16) for _ in range(2)]
-    rs0 = reduce_scatter_reference(xs, dim=0)
-    assert len(rs0) == 2
-    assert tuple(rs0[0].shape) == (2, 6)
-    torch.testing.assert_close(torch.cat(rs0, dim=0), all_reduce_reference(xs))
-
-    rs_neg = reduce_scatter_reference(xs, dim=-1)
-    assert tuple(rs_neg[0].shape) == (4, 3)
-    torch.testing.assert_close(torch.cat(rs_neg, dim=-1), all_reduce_reference(xs))
-
-    ag = all_gather_reference(xs, dim=-1)
-    assert tuple(ag.shape) == (4, 12)
-    assert torch.equal(ag, torch.cat(xs, dim=-1))
-
-    with pytest.raises(ValueError, match="divisible"):
-        reduce_scatter_reference([torch.randn(3), torch.randn(3)], dim=0)
-
-
-def test_collective_ops_validation_with_fake_tensors(monkeypatch: pytest.MonkeyPatch) -> None:
-    dev = torch.device("cuda", 0)
-    mock_cuda_target(monkeypatch, (12, 0))
-    with FakeTensorMode():
-        mb = _fake_mailbox(world_size=2, rank=0)
-        x = torch.empty((4, 8), dtype=torch.bfloat16, device=dev)
-
-        # reduce_scatter validation
-        with pytest.raises(ValueError, match="divisible"):
-            reduce_scatter(torch.empty((3, 8), dtype=torch.bfloat16, device=dev), mb)
-        with pytest.raises(ValueError, match="out of range"):
-            reduce_scatter(x, mb, dim=2)
-        with pytest.raises(ValueError, match="dtype"):
-            reduce_scatter(torch.empty((4, 8), dtype=torch.int32, device=dev), mb)
-        with pytest.raises(ValueError, match="out must have shape"):
-            reduce_scatter(x, mb, out=torch.empty((4, 8), dtype=torch.bfloat16, device=dev))
-        with pytest.raises(RuntimeError, match="does not support autograd"):
-            reduce_scatter(
-                torch.empty((4, 8), dtype=torch.bfloat16, device=dev, requires_grad=True), mb
-            )
-        rs_empty = reduce_scatter(torch.empty((0, 8), dtype=torch.bfloat16, device=dev), mb)
-        assert tuple(rs_empty.shape) == (0, 8)
-
-        # all_gather validation
-        with pytest.raises(ValueError, match="at least 1 dimension"):
-            all_gather(torch.empty((), dtype=torch.bfloat16, device=dev), mb)
-        with pytest.raises(ValueError, match="not supported for byte-copy"):
-            all_gather(torch.empty((4, 8), dtype=torch.complex64, device=dev), mb)
-        with pytest.raises(ValueError, match="out must have shape"):
-            all_gather(x, mb, dim=-1, out=torch.empty((8, 8), dtype=torch.bfloat16, device=dev))
-        ag_empty = all_gather(torch.empty((0, 8), dtype=torch.int8, device=dev), mb, dim=0)
-        assert tuple(ag_empty.shape) == (0, 8)
-
-
-# ---------------------------------------------------------------------------
-# Live single-GPU concurrent-stream tests (parity, edge cases, timeout)
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.gpu
-@REQUIRES_GPU
-@pytest.mark.parametrize("transport", ["p2p_push", "host_mapped"])
-@pytest.mark.parametrize("world_size", [2, 3, 4])
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
-def test_reduce_scatter_same_device_matches_reference(
-    transport: CollectiveTransport,
-    world_size: int,
-    dtype: torch.dtype,
-) -> None:
-    device = torch.device("cuda", SUPPORTED_GPUS[0])
-    # Small slot_bytes (2 KiB) exercises both single-chunk and multi-chunk streaming.
-    mailboxes, _db, _fb, states = create_same_device_mailboxes(
-        device, world_size, transport=transport, slot_bytes=2048, num_slots=2, max_blocks=2
-    )
-    streams = [torch.cuda.Stream(device=device) for _ in range(world_size)]
-    rtol, atol = tolerance(dtype)
-
-    cases = [
-        ((world_size, 576), 0, False),  # dim=0, outer=1
-        ((1, world_size * 384), -1, False),  # dim=-1, outer=1 (decode)
-        ((4, world_size * 256), -1, False),  # dim=-1, outer=4 (strided batched)
-        ((world_size * 4, 384), 0, True),  # dim=0, multi-chunk, in-place rank shard
-    ]
-    for idx, (shape, dim, inplace_shard) in enumerate(cases):
-        inputs = [
-            _sample_tensor(shape, dtype, device, 1000 + idx * 31 + r) for r in range(world_size)
-        ]
-        expected = reduce_scatter_reference(inputs, dim=dim)
-        outs: list[torch.Tensor | None] = [None] * world_size
-
-        def _run(
-            r: int,
-            *,
-            _inputs: list[torch.Tensor] = inputs,
-            _outs: list[torch.Tensor | None] = outs,
-            _dim: int = dim,
-            _inplace: bool = inplace_shard,
-        ) -> None:
-            with (
-                torch.cuda.device(device),
-                torch.cuda.stream(streams[r]),
-                torch.no_grad(),
-            ):
-                if _inplace:
-                    shard_rows = _inputs[r].shape[0] // world_size
-                    out_arg = _inputs[r][r * shard_rows : (r + 1) * shard_rows]
-                else:
-                    out_arg = None
-                _outs[r] = reduce_scatter(_inputs[r], mailboxes[r], dim=_dim, out=out_arg)
-            streams[r].synchronize()
-
-        run_parallel(_run, world_size)
-        for r in range(world_size):
-            assert int(mailboxes[r].status.item()) == 0
-            out_r = outs[r]
-            assert out_r is not None
-            torch.testing.assert_close(out_r, expected[r], rtol=rtol, atol=atol)
-        assert all(int(s[0].item()) == int(states[0][0].item()) for s in states)
-
-
-@pytest.mark.gpu
-@REQUIRES_GPU
-@pytest.mark.parametrize("transport", ["p2p_push", "host_mapped"])
-def test_reduce_scatter_canonical_rank_order_exact_for_three_ranks(
-    transport: CollectiveTransport,
-) -> None:
-    device = torch.device("cuda", SUPPORTED_GPUS[0])
-    mailboxes, _db, _fb, _states = create_same_device_mailboxes(
-        device, 3, transport=transport, slot_bytes=2048, num_slots=2, max_blocks=2
-    )
-    streams = [torch.cuda.Stream(device=device) for _ in range(3)]
-    for shape, dim in [((3, 64), 0), ((4, 3 * 128), -1)]:
-        inputs = [
-            torch.full(shape, 16777216.0, dtype=torch.float32, device=device),
-            torch.full(shape, -16777216.0, dtype=torch.float32, device=device),
-            torch.full(shape, 1.0, dtype=torch.float32, device=device),
-        ]
-        expected = reduce_scatter_reference(inputs, dim=dim)
-        outs: list[torch.Tensor | None] = [None, None, None]
-
-        def _run(
-            r: int,
-            *,
-            _inputs: list[torch.Tensor] = inputs,
-            _outs: list[torch.Tensor | None] = outs,
-            _dim: int = dim,
-        ) -> None:
-            with (
-                torch.cuda.device(device),
-                torch.cuda.stream(streams[r]),
-                torch.inference_mode(),
-            ):
-                _outs[r] = reduce_scatter(_inputs[r], mailboxes[r], dim=_dim)
-            streams[r].synchronize()
-
-        run_parallel(_run, 3)
-        for r in range(3):
-            assert int(mailboxes[r].status.item()) == 0
-            out_r = outs[r]
-            assert out_r is not None
-            assert torch.equal(out_r, expected[r])
-
-
-@pytest.mark.gpu
-@REQUIRES_GPU
-@pytest.mark.parametrize("transport", ["p2p_push", "host_mapped"])
-@pytest.mark.parametrize("world_size", [2, 3, 4])
-def test_all_gather_same_device_matches_reference(
-    transport: CollectiveTransport,
-    world_size: int,
-) -> None:
-    device = torch.device("cuda", SUPPORTED_GPUS[0])
-    mailboxes, _db, _fb, states = create_same_device_mailboxes(
-        device, world_size, transport=transport, slot_bytes=2048, num_slots=2, max_blocks=2
-    )
-    streams = [torch.cuda.Stream(device=device) for _ in range(world_size)]
-
-    cases = [
-        ((1, 576), torch.bfloat16, 0, False),
-        ((1, 576), torch.float32, -1, False),
-        ((4, 192), torch.int8, -1, False),  # outer > 1, 1-byte dtype
-        ((3, 31), torch.bool, 0, False),  # unaligned byte size, bool
-        ((2, 512), torch.int64, 0, True),  # multi-chunk, in-place self-shard (skip_self_copy)
-        ((2, 128), torch.float8_e4m3fn, -1, False),  # fp8 outer > 1
-    ]
-    for idx, (shape, dtype, dim, inplace_self) in enumerate(cases):
-        if inplace_self:
-            out_shape = (shape[0] * world_size, *shape[1:])
-            out_bufs = [
-                torch.empty(out_shape, dtype=dtype, device=device) for _ in range(world_size)
-            ]
-            inputs = []
-            for r in range(world_size):
-                shard = _sample_tensor(shape, dtype, device, 2000 + idx * 31 + r)
-                out_bufs[r][r * shape[0] : (r + 1) * shape[0]].copy_(shard)
-                inputs.append(out_bufs[r][r * shape[0] : (r + 1) * shape[0]])
-        else:
-            out_bufs = [None] * world_size
-            inputs = [
-                _sample_tensor(shape, dtype, device, 2000 + idx * 31 + r) for r in range(world_size)
-            ]
-        expected = all_gather_reference(inputs, dim=dim)
-        outs: list[torch.Tensor | None] = [None] * world_size
-
-        def _run(
-            r: int,
-            *,
-            _inputs: list[torch.Tensor] = inputs,
-            _out_bufs: list[torch.Tensor | None] = out_bufs,
-            _outs: list[torch.Tensor | None] = outs,
-            _dim: int = dim,
-        ) -> None:
-            with (
-                torch.cuda.device(device),
-                torch.cuda.stream(streams[r]),
-                torch.inference_mode(),
-            ):
-                _outs[r] = all_gather(_inputs[r], mailboxes[r], dim=_dim, out=_out_bufs[r])
-            streams[r].synchronize()
-
-        run_parallel(_run, world_size)
-        for r in range(world_size):
-            assert int(mailboxes[r].status.item()) == 0
-            out_r = outs[r]
-            assert out_r is not None
-            if inplace_self:
-                assert out_bufs[r] is not None
-                assert out_r.data_ptr() == out_bufs[r].data_ptr()
-            assert torch.equal(out_r.view(torch.uint8), expected.view(torch.uint8))
-        assert all(int(s[0].item()) == int(states[0][0].item()) for s in states)
 
 
 def _misaligned_view(tensor: torch.Tensor) -> torch.Tensor:
@@ -327,167 +91,540 @@ def _misaligned_view(tensor: torch.Tensor) -> torch.Tensor:
     return view
 
 
-@pytest.mark.gpu
-@REQUIRES_GPU
-@pytest.mark.parametrize("transport", ["p2p_push", "host_mapped"])
-def test_all_gather_mixed_rank_alignment_multi_cta(
-    transport: CollectiveTransport,
-) -> None:
-    """Mixed aligned (``*i32``) and unaligned (``*u8``) ranks must share 2048B CTA ownership."""
-    device = torch.device("cuda", SUPPORTED_GPUS[0])
-    # slot_bytes=16384 and max_blocks=4 force multi-CTA grids (num_blocks=4) on >= 8 KiB payloads.
-    mailboxes, _db, _fb, states = create_same_device_mailboxes(
-        device, 2, transport=transport, slot_bytes=16384, num_slots=2, max_blocks=4
-    )
-    # Preload both aligned and unaligned modules since rank 0 (is_vec16=True) and rank 1
-    # (is_vec16=False) launch distinct module variants concurrently on the same GPU.
-    mailboxes[0].warmup(ops=("all_gather",), dtypes=(), include_unaligned=True)
-    streams = [torch.cuda.Stream(device=device) for _ in range(2)]
-
-    def _run_pair(fn: Callable[[int], torch.Tensor], expected: list[torch.Tensor]) -> None:
-        outs: list[torch.Tensor | None] = [None, None]
-
-        def _worker(r: int) -> None:
-            with torch.cuda.device(device), torch.cuda.stream(streams[r]), torch.inference_mode():
-                outs[r] = fn(r)
-            streams[r].synchronize()
-
-        run_parallel(_worker, 2)
-        for r in range(2):
-            assert int(mailboxes[r].status.item()) == 0
-            out_r = outs[r]
-            assert out_r is not None
-            assert torch.equal(out_r, expected[r])
-
-    # all_gather outer=1 and outer>1: rank 0 aligned (is_vec16=True), rank 1 misaligned (False).
-    # 40 KiB/rank (> 2 * slot_bytes) exercises both multi-CTA tiles and ring-slot wraparound.
-    for shape, dim, seed in [((1, 20480), 0, 8100), ((4, 5120), -1, 8110)]:
-        ag_inputs = [
-            _sample_tensor(shape, torch.bfloat16, device, seed),
-            _misaligned_view(_sample_tensor(shape, torch.bfloat16, device, seed + 1)),
-        ]
-        exp_ag = all_gather_reference(ag_inputs, dim=dim)
-        _run_pair(
-            lambda r, xs=ag_inputs, d=dim: all_gather(xs[r], mailboxes[r], dim=d), [exp_ag] * 2
-        )
-    assert int(states[0][0].item()) == int(states[1][0].item())
-
-
-@pytest.mark.gpu
-@REQUIRES_GPU
-@pytest.mark.parametrize("transport", ["p2p_push", "host_mapped"])
-def test_all_gather_singleton_non_unit_stride(
-    transport: CollectiveTransport,
-) -> None:
-    """Contiguous singleton views with stride > 1 must work without copying inputs."""
-    device = torch.device("cuda", SUPPORTED_GPUS[0])
-    mailboxes, _db, _fb, states = create_same_device_mailboxes(
-        device, 2, transport=transport, slot_bytes=4096, num_slots=2, max_blocks=2
-    )
-    streams = [torch.cuda.Stream(device=device) for _ in range(2)]
-
-    src_backings = [
-        torch.tensor([11.5, -1.0], device=device),
-        torch.tensor([23.25, -2.0], device=device),
-    ]
-    singletons = [b[::2] for b in src_backings]
-    assert all(s.is_contiguous() and s.stride() == (2,) for s in singletons)
-
-    outs: list[torch.Tensor | None] = [None, None]
+def _run_on_streams[T](
+    devices: torch.device | Sequence[torch.device],
+    streams: Sequence[torch.cuda.Stream],
+    fn: Callable[[int], T],
+    *,
+    mode: Callable[[], AbstractContextManager[object]] = torch.inference_mode,
+    start_bar: threading.Barrier | None = None,
+) -> list[T]:
+    devs = [devices] * len(streams) if isinstance(devices, torch.device) else list(devices)
+    results: list[Any] = [None] * len(streams)
 
     def _worker(r: int) -> None:
-        with torch.cuda.device(device), torch.cuda.stream(streams[r]), torch.no_grad():
-            outs[r] = all_gather(singletons[r], mailboxes[r], dim=0)
+        if start_bar is not None:
+            start_bar.wait()
+        with torch.cuda.device(devs[r]), torch.cuda.stream(streams[r]), mode():
+            results[r] = fn(r)
         streams[r].synchronize()
 
-    run_parallel(_worker, 2)
-    exp_ag = all_gather_reference(singletons, dim=0)
+    run_parallel(_worker, len(streams))
+    return results
+
+
+def _assert_all_ok(mailboxes: Sequence[CollectiveMailbox]) -> None:
+    assert all(int(mb.status.item()) == 0 for mb in mailboxes)
+
+
+def _assert_timeout_preserves_buffers(
+    device: torch.device,
+    mailbox: CollectiveMailbox,
+    flag_bufs: Sequence[torch.Tensor],
+    state: torch.Tensor,
+    sentinels: Sequence[torch.Tensor],
+    fn: Callable[[list[torch.Tensor]], object],
+) -> list[torch.Tensor]:
+    for fb in flag_bufs:
+        fb.zero_()
+    state.zero_()
+    probes = [s.clone() for s in sentinels]
+    with torch.inference_mode():
+        fn(probes)
+    torch.cuda.synchronize(device)
+    assert int(mailbox.status.item()) == 1
+    assert all(torch.equal(p, s) for p, s in zip(probes, sentinels, strict=True))
+    return probes
+
+
+def _capture_and_replay_two_gpu_steps(
+    devs: Sequence[torch.device],
+    chain_fn: Callable[[int], None],
+    in_bufs: Sequence[Sequence[torch.Tensor]],
+    steps: int,
+    make_step_cpu: Callable[[int], Sequence[Any]],
+    check_steps: set[int],
+    on_check: Callable[[Sequence[Any]], None],
+) -> None:
+    streams = [torch.cuda.Stream(device=d) for d in devs]
+    _run_on_streams(devs, streams, chain_fn)
+    graphs = [torch.cuda.CUDAGraph() for _ in range(2)]
     for r in range(2):
-        assert int(mailboxes[r].status.item()) == 0
-        out_r = outs[r]
-        assert out_r is not None
-        assert torch.equal(out_r, exp_ag)
+        with (
+            torch.cuda.device(devs[r]),
+            torch.cuda.graph(graphs[r], stream=streams[r]),
+            torch.inference_mode(),
+        ):
+            chain_fn(r)
+    start_bar = threading.Barrier(2)
+    for step in range(steps):
+        step_cpu = make_step_cpu(step)
+        for r in range(2):
+            for dsts, src in zip(in_bufs, step_cpu, strict=True):
+                dsts[r].copy_(src[r] if isinstance(src, list) else src)
+            torch.cuda.synchronize(devs[r])
+        _run_on_streams(
+            devs, streams, lambda r: graphs[r].replay(), mode=nullcontext, start_bar=start_bar
+        )
+        if step in check_steps:
+            on_check(step_cpu)
+
+
+# ---------------------------------------------------------------------------
+# Portable reference & boundary validation tests (FakeTensor / CPU)
+# ---------------------------------------------------------------------------
+
+
+def test_reference_oracles_basic_and_errors() -> None:
+    torch.manual_seed(7)
+    xs = [torch.randn((4, 6), dtype=_BF16) for _ in range(2)]
+    ar = all_reduce_reference(xs)
+    for dim, shard_shape in ((0, (2, 6)), (-1, (4, 3))):
+        rs = reduce_scatter_reference(xs, dim=dim)
+        assert (len(rs), tuple(rs[0].shape)) == (2, shard_shape)
+        torch.testing.assert_close(torch.cat(rs, dim=dim), ar)
+    ag = all_gather_reference(xs, dim=-1)
+    assert (tuple(ag.shape), torch.equal(ag, torch.cat(xs, dim=-1))) == ((4, 12), True)
+    _expect_err("divisible", lambda: reduce_scatter_reference([torch.randn(3), torch.randn(3)]))
+
+
+def test_collective_ops_validation_with_fake_tensors(monkeypatch: pytest.MonkeyPatch) -> None:
+    dev, i64 = torch.device("cuda", 0), torch.int64
+    mock_cuda_target(monkeypatch, (12, 0))
+    with FakeTensorMode():
+
+        def _e(*shape: int, dtype: torch.dtype = _BF16, **kw: Any) -> torch.Tensor:
+            return torch.empty(shape, dtype=dtype, device=dev, **kw)
+
+        specs = collective_mailbox_specs(2, transport="host_mapped")
+        mb = CollectiveMailbox(
+            rank=0,
+            device=dev,
+            data_ptrs=_e(2, dtype=i64),
+            flag_ptrs=_e(2, dtype=i64),
+            state=_e(*specs.state_shape, dtype=i64),
+            specs=specs,
+            allow_unvalidated=True,
+        )
+        x, xf, res, w, proj = _e(4, 8), _e(2, 64), _e(2, 64), _e(64), _e(32, 64)
+        nw = Norm.rms(w)
+
+        def _ar(t: torch.Tensor = xf, **kw: Any) -> torch.Tensor:
+            return all_reduce(t, mb, **kw)
+
+        def _pi(t: torch.Tensor = xf, w_: torch.Tensor = proj, **kw: Any) -> Any:
+            return prepare_input(t, w_, **kw)
+
+        _expect_err(
+            "does not support autograd",
+            lambda: reduce_scatter(_e(4, 8, requires_grad=True), mb),
+            RuntimeError,
+        )
+        for match, fn in (
+            ("divisible", lambda: reduce_scatter(_e(3, 8), mb)),
+            ("out of range", lambda: reduce_scatter(x, mb, dim=2)),
+            ("dtype", lambda: reduce_scatter(_e(4, 8, dtype=torch.int32), mb)),
+            ("out must have shape", lambda: reduce_scatter(x, mb, out=_e(4, 8))),
+            ("at least 1 dimension", lambda: all_gather(_e(), mb)),
+            (
+                "not supported for byte-copy",
+                lambda: all_gather(_e(4, 8, dtype=torch.complex64), mb),
+            ),
+            ("out must have shape", lambda: all_gather(x, mb, dim=-1, out=_e(8, 8))),
+            ("ndim >= 1", lambda: _ar(_e(), norm=Norm.rms(eps=1e-5))),
+            ("weight_offset requires weight", lambda: Norm.rms(weight_offset=1.0)),
+            ("eps must be non-negative", lambda: Norm.rms(eps=-1e-5)),
+            ("gate_type", lambda: Norm.rms(w, gate_type="gelu")),  # type: ignore[arg-type]
+            (r"does not support Norm\.layer", lambda: _ar(norm=Norm.layer(w))),
+            ("must have shape", lambda: _ar(norm=Norm.rms(_e(32)))),
+            ("disjoint from residual", lambda: _ar(residual=res, norm=nw, out=res)),
+            ("norm_out requires norm", lambda: _pi(norm_out=_e(2, 64))),
+            ("collective_timeout_ns requires mailbox", lambda: _pi(collective_timeout_ns=1000)),
+            (
+                "collective_timeout_ns requires mailbox",
+                lambda: linear_projections(xf, [proj], collective_timeout_ns=1000),
+            ),
+            ("must be contiguous", lambda: _pi(xf.t(), _e(32, 2), mailbox=mb)),
+            ("disjoint from residual", lambda: _pi(residual=res, norm=nw, norm_out=res)),
+        ):
+            _expect_err(match, fn)
+
+        e0_8, e0_64 = _e(0, 8), _e(0, 64)
+        pi0 = _pi(e0_64, residual=_e(0, 64), norm=nw, norm_out=_e(0, 64), mailbox=mb)
+        assert (
+            tuple(reduce_scatter(e0_8, mb).shape),
+            tuple(all_gather(_e(0, 8, dtype=torch.int8), mb, dim=0).shape),
+            tuple(_ar(e0_64, residual=_e(0, 64), norm=nw).shape),
+            tuple(pi0.data.shape),
+        ) == ((0, 8), (0, 8), (0, 64), (0, 64))
+
+
+# ---------------------------------------------------------------------------
+# Live single-GPU concurrent-stream tests (parity, edge cases, timeout)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.gpu
+@REQUIRES_GPU
+@pytest.mark.parametrize("transport", ["p2p_push", "host_mapped"])
+@pytest.mark.parametrize("world_size", [2, 3, 4])
+@pytest.mark.parametrize("dtype", [_BF16, _FP16, _FP32])
+def test_reduce_scatter_same_device_matches_reference(
+    transport: CollectiveTransport, world_size: int, dtype: torch.dtype
+) -> None:
+    dev, mbs, streams, _db, _fb, states = _setup_same_device(
+        world_size, transport=transport, slot_bytes=2048, num_slots=2, max_blocks=2
+    )
+    rtol, atol = tolerance(dtype)
+    for idx, (shape, dim, inplace) in enumerate(
+        (
+            ((world_size, 576), 0, False),  # dim=0, outer=1
+            ((1, world_size * 384), -1, False),  # dim=-1, outer=1 (decode)
+            ((4, world_size * 256), -1, False),  # dim=-1, outer=4 (strided batched)
+            ((world_size * 4, 384), 0, True),  # dim=0, multi-chunk, in-place rank shard
+        )
+    ):
+        xs = [_sample(shape, dtype, dev, 1000 + idx * 31 + r) for r in range(world_size)]
+        expected, sr = reduce_scatter_reference(xs, dim=dim), shape[0] // world_size
+        outs = _run_on_streams(
+            dev,
+            streams,
+            lambda r, _xs=xs, _d=dim, _ip=inplace, _sr=sr: reduce_scatter(
+                _xs[r], mbs[r], dim=_d, out=_xs[r][r * _sr : (r + 1) * _sr] if _ip else None
+            ),
+            mode=torch.no_grad,
+        )
+        _assert_all_ok(mbs)
+        for r, out_r in enumerate(outs):
+            torch.testing.assert_close(out_r, expected[r], rtol=rtol, atol=atol)
+        assert all(int(s[0].item()) == int(states[0][0].item()) for s in states)
+
+
+@pytest.mark.gpu
+@REQUIRES_GPU
+@pytest.mark.parametrize("transport", ["p2p_push", "host_mapped"])
+def test_reduce_scatter_canonical_rank_order_exact_for_three_ranks(
+    transport: CollectiveTransport,
+) -> None:
+    dev, mbs, streams, _db, _fb, _ = _setup_same_device(
+        3, transport=transport, slot_bytes=2048, num_slots=2, max_blocks=2
+    )
+    for shape, dim in (((3, 64), 0), ((4, 3 * 128), -1)):
+        xs = [torch.full(shape, v, dtype=_FP32, device=dev) for v in (16777216.0, -16777216.0, 1.0)]
+        expected = reduce_scatter_reference(xs, dim=dim)
+        outs = _run_on_streams(
+            dev, streams, lambda r, _xs=xs, _d=dim: reduce_scatter(_xs[r], mbs[r], dim=_d)
+        )
+        _assert_all_ok(mbs)
+        for r, out_r in enumerate(outs):
+            assert torch.equal(out_r, expected[r])
+
+
+@pytest.mark.gpu
+@REQUIRES_GPU
+@pytest.mark.parametrize("transport", ["p2p_push", "host_mapped"])
+@pytest.mark.parametrize("world_size", [2, 3, 4])
+def test_all_gather_same_device_matches_reference(
+    transport: CollectiveTransport, world_size: int
+) -> None:
+    dev, mbs, streams, _db, _fb, states = _setup_same_device(
+        world_size, transport=transport, slot_bytes=2048, num_slots=2, max_blocks=2
+    )
+    for idx, (shape, dtype, dim, inplace) in enumerate(
+        (
+            ((1, 576), _BF16, 0, False),
+            ((1, 576), _FP32, -1, False),
+            ((4, 192), torch.int8, -1, False),  # outer > 1, 1-byte dtype
+            ((3, 31), torch.bool, 0, False),  # unaligned byte size, bool
+            ((2, 512), torch.int64, 0, True),  # multi-chunk, in-place self-shard (skip_self_copy)
+            ((2, 128), torch.float8_e4m3fn, -1, False),  # fp8 outer > 1
+        )
+    ):
+        shards = [_sample(shape, dtype, dev, 2000 + idx * 31 + r) for r in range(world_size)]
+        out_bufs: list[torch.Tensor | None] = [None] * world_size
+        inputs = shards
+        if inplace:
+            bufs = [
+                torch.zeros((shape[0] * world_size, *shape[1:]), dtype=dtype, device=dev)
+                for _ in range(world_size)
+            ]
+            out_bufs = list(bufs)
+            inputs = [
+                bufs[r][r * shape[0] : (r + 1) * shape[0]].copy_(shards[r])
+                for r in range(world_size)
+            ]
+        expected = all_gather_reference(inputs, dim=dim)
+        outs = _run_on_streams(
+            dev,
+            streams,
+            lambda r, _xs=inputs, _ob=out_bufs, _d=dim: all_gather(
+                _xs[r], mbs[r], dim=_d, out=_ob[r]
+            ),
+        )
+        _assert_all_ok(mbs)
+        for r, out_r in enumerate(outs):
+            if out_bufs[r] is not None:
+                assert out_r.data_ptr() == out_bufs[r].data_ptr()
+            assert torch.equal(out_r.view(torch.uint8), expected.view(torch.uint8))
+        assert all(int(s[0].item()) == int(states[0][0].item()) for s in states)
+
+
+@pytest.mark.gpu
+@REQUIRES_GPU
+@pytest.mark.parametrize("transport", ["p2p_push", "host_mapped"])
+def test_all_gather_alignment_and_singleton_stride(transport: CollectiveTransport) -> None:
+    """Verify mixed aligned/unaligned multi-CTA ownership and singleton stride > 1 views."""
+    dev, mbs, streams, _db, _fb, states = _setup_same_device(
+        2, transport=transport, slot_bytes=16384, num_slots=2, max_blocks=4
+    )
+    mbs[0].warmup(ops=("all_gather",), dtypes=(), include_unaligned=True)
+    for shape, dim, seed in (((1, 20480), 0, 8100), ((4, 5120), -1, 8110)):
+        xs = [
+            _sample(shape, _BF16, dev, seed),
+            _misaligned_view(_sample(shape, _BF16, dev, seed + 1)),
+        ]
+        exp = all_gather_reference(xs, dim=dim)
+        outs = _run_on_streams(
+            dev, streams, lambda r, _xs=xs, _d=dim: all_gather(_xs[r], mbs[r], dim=_d)
+        )
+        _assert_all_ok(mbs)
+        assert all(torch.equal(o, exp) for o in outs)
     assert int(states[0][0].item()) == int(states[1][0].item())
+
+    _, mb_s, _, _dbs, _fbs, st_s = _setup_same_device(
+        2, transport=transport, slot_bytes=4096, num_slots=2, max_blocks=2
+    )
+    singletons = [torch.tensor(v, device=dev)[::2] for v in ([11.5, -1.0], [23.25, -2.0])]
+    assert all((s.is_contiguous(), s.stride()) == (True, (2,)) for s in singletons)
+    outs_s = _run_on_streams(
+        dev, streams, lambda r: all_gather(singletons[r], mb_s[r], dim=0), mode=torch.no_grad
+    )
+    _assert_all_ok(mb_s)
+    exp_s = all_gather_reference(singletons, dim=0)
+    assert all(torch.equal(o, exp_s) for o in outs_s)
+    assert int(st_s[0][0].item()) == int(st_s[1][0].item())
 
 
 @pytest.mark.gpu
 @REQUIRES_GPU
 def test_collective_ops_aliasing_version_and_timeout_guards() -> None:
-    device = torch.device("cuda", SUPPORTED_GPUS[0])
-    mailboxes, _db, flag_bufs, states = create_same_device_mailboxes(
-        device, 2, transport="p2p_push", slot_bytes=4096, max_blocks=2, timeout_ns=0
+    dev, mbs, streams, _db, fbs, states = _setup_same_device(
+        2, transport="p2p_push", slot_bytes=4096, max_blocks=2, timeout_ns=0
     )
-    streams = [torch.cuda.Stream(device=device) for _ in range(2)]
 
-    # Aliasing rejections fail before mutating storage.
-    buf = torch.arange(16, dtype=torch.float32, device=device).reshape(4, 4)
+    buf = torch.arange(16, dtype=_FP32, device=dev).reshape(4, 4)
     buf_orig = buf.clone()
-    with pytest.raises(ValueError, match="own rank shard"):
-        reduce_scatter(buf, mailboxes[0], out=buf[2:4])  # rank 0 passing rank 1's shard
-    with pytest.raises(ValueError, match="own rank shard"):
-        all_gather(buf[2:4], mailboxes[0], out=buf)  # rank 0 aliasing rank 1's shard
+    _expect_err("own rank shard", lambda: reduce_scatter(buf, mbs[0], out=buf[2:4]))
+    _expect_err("own rank shard", lambda: all_gather(buf[2:4], mbs[0], out=buf))
     assert torch.equal(buf, buf_orig)
 
-    # Autograd version-counter increment prevents silent backward corruption on out=.
-    w = torch.randn((2, 8), dtype=torch.float32, device=device, requires_grad=True)
-    out_t = torch.randn((2, 8), dtype=torch.float32, device=device)
-    loss = (w * out_t).sum()
-    ver0 = out_t._version
-    rs_in = [torch.randn((4, 8), dtype=torch.float32, device=device) for _ in range(2)]
-
-    def _run_rs(r: int) -> None:
-        with torch.cuda.device(device), torch.cuda.stream(streams[r]):
-            reduce_scatter(
-                rs_in[r], mailboxes[r], out=out_t if r == 0 else None, timeout_ns=2_000_000_000
-            )
-        streams[r].synchronize()
-
-    run_parallel(_run_rs, 2)
+    w = torch.randn((2, 8), dtype=_FP32, device=dev, requires_grad=True)
+    out_t = torch.randn((2, 8), dtype=_FP32, device=dev)
+    loss, ver0 = (w * out_t).sum(), out_t._version
+    rs_in = [torch.randn((4, 8), dtype=_FP32, device=dev) for _ in range(2)]
+    _run_on_streams(
+        dev,
+        streams,
+        lambda r: reduce_scatter(
+            rs_in[r], mbs[r], out=out_t if r == 0 else None, timeout_ns=2_000_000_000
+        ),
+        mode=nullcontext,
+    )
     assert out_t._version > ver0
-    with pytest.raises(RuntimeError, match="modified by an inplace operation"):
-        loss.backward()
+    _expect_err("modified by an inplace operation", loss.backward, RuntimeError)
 
-    # Timeout poison-latch across reduce_scatter and all_gather leaves out untouched.
+    sentinel = torch.full((2, 8), 5.5, dtype=_FP32, device=dev)
     for fn in (
-        lambda out: reduce_scatter(
-            torch.ones((4, 8), dtype=torch.float32, device=device), mailboxes[0], out=out
-        ),
-        lambda out: all_gather(
-            torch.ones((1, 8), dtype=torch.float32, device=device), mailboxes[0], out=out
-        ),
+        lambda ps: reduce_scatter(torch.ones((4, 8), dtype=_FP32, device=dev), mbs[0], out=ps[0]),
+        lambda ps: all_gather(torch.ones((1, 8), dtype=_FP32, device=dev), mbs[0], out=ps[0]),
     ):
-        for fb in flag_bufs:
-            fb.zero_()
-        states[0].zero_()
-        sentinel = torch.full((2, 8), 5.5, dtype=torch.float32, device=device)
-        out_probe = sentinel.clone()
-        with torch.inference_mode():
-            fn(out_probe)
-        torch.cuda.synchronize(device)
-        assert int(mailboxes[0].status.item()) == 1
-        assert torch.equal(out_probe, sentinel)
+        _assert_timeout_preserves_buffers(dev, mbs[0], fbs, states[0], [sentinel], fn)
 
 
-# ---------------------------------------------------------------------------
-# Live 2-physical-GPU mixed-collective parity + multi-replay CUDA/HIP Graph
-# ---------------------------------------------------------------------------
-
-
-def _assert_mixed_outputs(
-    mailboxes: list[CollectiveMailbox],
-    cpu_inputs: tuple[list[torch.Tensor], list[torch.Tensor]],
-    gpu_outputs: tuple[list[torch.Tensor], list[torch.Tensor], list[torch.Tensor]],
+@pytest.mark.gpu
+@REQUIRES_GPU
+@pytest.mark.parametrize("transport", ["p2p_push", "host_mapped"])
+@pytest.mark.parametrize("world_size", [2, 3])
+def test_fused_all_reduce_residual_rms_norm_same_device(
+    transport: CollectiveTransport, world_size: int
 ) -> None:
-    ar_cpu, rs_cpu = cpu_inputs
-    ar_out, rs_out, ag_out = gpu_outputs
-    exp_ar = all_reduce_reference(ar_cpu)
-    exp_rs = reduce_scatter_reference(rs_cpu, dim=0)
-    exp_ag = all_gather_reference(exp_rs, dim=0)
-    for r in range(2):
-        assert int(mailboxes[r].status.item()) == 0
-        torch.testing.assert_close(ar_out[r].cpu(), exp_ar, rtol=1e-2, atol=1e-2)
-        torch.testing.assert_close(rs_out[r].cpu(), exp_rs[r], rtol=1e-2, atol=1e-2)
-        torch.testing.assert_close(ag_out[r].cpu(), exp_ag, rtol=1e-2, atol=1e-2)
+    # max_blocks=2 exercises both fused 1-CTA/row (rows<=2) and prefill fallback (rows=4).
+    dev, mbs, streams, _db, fbs, states = _setup_same_device(
+        world_size, transport=transport, slot_bytes=64 * 1024, num_slots=2, max_blocks=2
+    )
+    cases = (
+        ((1, 2304), _BF16, True, True, 1.0, "silu", True, False, False),
+        ((1, 2304), _BF16, True, True, 1.0, "silu", False, False, False),
+        ((2, 5120), _BF16, True, True, 0.0, "sigmoid", True, False, False),
+        ((2, 5120), _BF16, True, True, 0.0, "sigmoid", False, False, False),
+        ((1, 1024), _BF16, False, True, 0.0, None, True, False, False),
+        ((1, 577), _FP16, True, False, 0.0, "silu", True, True, False),
+        ((2, 512), _FP32, True, True, 0.0, None, True, False, True),
+        ((4, 1024), _BF16, True, True, 0.5, "silu", True, False, False),  # fallback
+        ((4, 1024), _BF16, True, True, 0.5, "silu", False, False, False),  # fallback
+    )
+    for idx, case in enumerate(cases):
+        shape, dtype, with_res, with_norm, off, gtype, nbg, out_is_res, res_is_in = case
+        rtol, atol = tolerance(dtype)
+        xs = [_sample(shape, dtype, dev, 9000 + idx * 17 + r) for r in range(world_size)]
+        orig_xs = [x.clone() for x in xs]
+        res_base = _sample(shape, dtype, dev, 9100 + idx) if with_res else None
+        residuals: list[torch.Tensor | None] = [
+            xs[r] if res_is_in else (None if res_base is None else res_base.clone())
+            for r in range(world_size)
+        ]
+        res_v = [None if res is None else res._version for res in residuals]
+        nw = _sample((shape[-1],), dtype, dev, 9200 + idx) if with_norm else None
+        gate = _sample(shape, dtype, dev, 9300 + idx) if (with_norm and gtype is not None) else None
+        gt = "sigmoid" if gtype == "sigmoid" else "silu"
+        off_v = off if nw is not None else 0.0
+        norm_spec = (
+            Norm.rms(
+                nw, eps=1e-5, weight_offset=off_v, gate=gate, gate_type=gt, norm_before_gate=nbg
+            )
+            if with_norm
+            else None
+        )
+        outs = _run_on_streams(
+            dev,
+            streams,
+            lambda r, _xs=xs, _rs=residuals, _n=norm_spec, _o=out_is_res: all_reduce(
+                _xs[r], mbs[r], out=_rs[r] if _o else None, residual=_rs[r], norm=_n
+            ),
+            mode=torch.no_grad,
+        )
+        _assert_all_ok(mbs)
+        ref_red = all_reduce_reference(orig_xs)
+        for r, out_r in enumerate(outs):
+            res_init = orig_xs[r] if res_is_in else res_base
+            exp_out = all_reduce_reference(orig_xs, residual=res_init, norm=norm_spec)
+            torch.testing.assert_close(out_r, exp_out, rtol=rtol, atol=atol)
+            res_r, bv = residuals[r], res_v[r]
+            if res_r is not None and res_init is not None and bv is not None:
+                assert res_r._version > bv
+                exp_r = (res_init.float() + ref_red.float()).to(dtype)
+                torch.testing.assert_close(res_r, exp_r, rtol=rtol, atol=atol)
+                if out_is_res:
+                    assert out_r.data_ptr() == res_r.data_ptr()
+
+    sentinels = [torch.full((1, 256), v, dtype=_BF16, device=dev) for v in (3.25, -7.5)]
+    ones = torch.ones((1, 256), dtype=_BF16, device=dev)
+    n1 = Norm.rms(torch.ones((256,), dtype=_BF16, device=dev))
+    res_p, out_p = _assert_timeout_preserves_buffers(
+        dev,
+        mbs[0],
+        fbs,
+        states[0],
+        sentinels,
+        lambda ps: all_reduce(ones, mbs[0], out=ps[1], residual=ps[0], norm=n1, timeout_ns=0),
+    )
+    states[0].zero_()
+    _expect_err(
+        r"does not support Norm\.layer",
+        lambda: all_reduce(ones, mbs[0], out=out_p, residual=res_p, norm=Norm.layer()),
+    )
+    _expect_err(
+        "norm must be a Norm or None", lambda: all_reduce(ones, mbs[0], norm="rms"), TypeError
+    )  # type: ignore[arg-type]
+    assert (torch.equal(res_p, sentinels[0]), torch.equal(out_p, sentinels[1])) == (True, True)
+
+
+@pytest.mark.gpu
+@REQUIRES_GPU
+@pytest.mark.parametrize("transport", ["p2p_push", "host_mapped"])
+def test_prepare_input_and_linear_projections_with_mailbox_same_device(
+    transport: CollectiveTransport,
+) -> None:
+    hidden = 2304
+    dev, mbs, streams, _db, fbs, states = _setup_same_device(
+        2, transport=transport, slot_bytes=64 * 1024, num_slots=2, max_blocks=2
+    )
+
+    def _s(shape: tuple[int, ...], seed: int) -> torch.Tensor:
+        return _sample(shape, _BF16, dev, seed)
+
+    w1 = ConvRotInt8Tensor.from_hp(_s((64, hidden), 9500), group_size=256)
+    w2 = ConvRotInt8Tensor.from_hp(_s((48, hidden), 9501), group_size=256)
+    w_dense = _s((32, hidden), 9502)
+    moe_w = ConvRotInt8Tensor.from_hp(_s((2, 512, hidden), 9503), group_size=256)
+    nw = _s((hidden,), 9505)
+    n_off, n_plain = Norm.rms(nw, eps=1e-5, weight_offset=1.0), Norm.rms(nw, eps=1e-5)
+
+    for rows, w_obj in ((2, w1), (2, moe_w), (4, w1)):
+        xs = [_s((rows, hidden), 9600 + rows + r) for r in range(2)]
+        res0 = _s((rows, hidden), 9610 + rows)
+        res_r, norm_o = [res0.clone() for _ in range(2)], [torch.empty_like(res0) for _ in range(2)]
+        res_v, norm_v = [t._version for t in res_r], [t._version for t in norm_o]
+        preps = _run_on_streams(
+            dev,
+            streams,
+            lambda r, _xs=xs, _rs=res_r, _no=norm_o, _w=w_obj: prepare_input(
+                _xs[r], _w, residual=_rs[r], norm=n_off, norm_out=_no[r], mailbox=mbs[r]
+            ),
+            mode=torch.no_grad,
+        )
+        _assert_all_ok(mbs)
+        ref_red, ref_res = all_reduce_reference(xs), res0.clone()
+        with torch.inference_mode():
+            ref_norm = rms_norm(ref_red, nw, eps=1e-5, weight_offset=1.0, residual=ref_res)
+            ref_prep = prepare_input(ref_red, w_obj, residual=res0.clone(), norm=n_off)
+        for r, prep_r in enumerate(preps):
+            assert (res_r[r]._version > res_v[r], norm_o[r]._version > norm_v[r]) == (True, True)
+            torch.testing.assert_close(res_r[r], ref_res, rtol=1e-2, atol=1e-2)
+            torch.testing.assert_close(norm_o[r], ref_norm, rtol=1e-2, atol=1e-2)
+            got_p, exp_p, tol = (
+                (linear(prep_r, w_obj), linear(ref_prep, w_obj), 2e-2)
+                if w_obj.ndim == 2
+                else (prep_r.scale, ref_prep.scale, 1e-2)
+            )
+            torch.testing.assert_close(got_p, exp_p, rtol=tol, atol=tol)
+
+    for specs in ([w1, w2], [w_dense, w1], []):
+        xs = [_s((1, hidden), 9700 + len(specs) + r) for r in range(2)]
+        res0 = _s((1, hidden), 9710 + len(specs))
+        res_r = [res0.clone() for _ in range(2)]
+        outs_lp = _run_on_streams(
+            dev,
+            streams,
+            lambda r, _xs=xs, _rs=res_r, _sp=specs: linear_projections(
+                _xs[r], _sp, residual=_rs[r], norm=n_plain, mailbox=mbs[r]
+            ),
+            mode=torch.no_grad,
+        )
+        _assert_all_ok(mbs)
+        ref_res = res0.clone()
+        with torch.inference_mode():
+            ref_outs = linear_projections(
+                all_reduce_reference(xs), specs, residual=ref_res, norm=n_plain
+            )
+        for r, out_r in enumerate(outs_lp):
+            torch.testing.assert_close(res_r[r], ref_res, rtol=1e-2, atol=1e-2)
+            assert len(out_r) == len(ref_outs)
+            for got_t, exp_t in zip(out_r, ref_outs, strict=True):
+                torch.testing.assert_close(got_t, exp_t, rtol=2e-2, atol=2e-2)
+
+    ones = torch.ones((1, hidden), dtype=_BF16, device=dev)
+    _assert_timeout_preserves_buffers(
+        dev,
+        mbs[0],
+        fbs,
+        states[0],
+        [torch.full((1, hidden), v, dtype=_BF16, device=dev) for v in (2.5, -4.5)],
+        lambda ps: prepare_input(
+            ones,
+            w1,
+            residual=ps[0],
+            norm=Norm.rms(nw),
+            norm_out=ps[1],
+            mailbox=mbs[0],
+            collective_timeout_ns=0,
+        ),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Live 2-physical-GPU mixed-collective parity + multi-replay CUDA/HIP Graphs
+# ---------------------------------------------------------------------------
 
 
 @pytest.mark.gpu
@@ -497,555 +634,44 @@ def test_mixed_collectives_two_physical_gpus_and_graph_replay(
     transport: CollectiveTransport,
 ) -> None:
     devs = [torch.device("cuda", SUPPORTED_GPUS[0]), torch.device("cuda", SUPPORTED_GPUS[1])]
-    # Use 64 KiB slots so the multi-chunk and single-chunk paths both run across real GPUs.
-    with multi_gpu_mailboxes(devs, transport, slot_bytes=64 * 1024, num_slots=2) as mailboxes:
-        for mb in mailboxes:
-            mb.warmup(ops="all", dtypes=(torch.bfloat16,))
-        streams = [torch.cuda.Stream(device=d) for d in devs]
-
-        # Static graph buffers for all 4 collectives chained on one mailbox.
-        ar_in = [_sample_tensor((1, 2304), torch.bfloat16, d, 6100 + r) for r, d in enumerate(devs)]
+    cpu = torch.device("cpu")
+    with multi_gpu_mailboxes(devs, transport, slot_bytes=64 * 1024, num_slots=2) as mbs:
+        for mb in mbs:
+            mb.warmup(ops="all", dtypes=(_BF16,))
+        ar_in = [_sample((1, 2304), _BF16, d, 6100 + r) for r, d in enumerate(devs)]
+        rs_in = [_sample((2, 2304), _BF16, d, 6200 + r) for r, d in enumerate(devs)]
         ar_out = [torch.empty_like(t) for t in ar_in]
-
-        rs_in = [_sample_tensor((2, 2304), torch.bfloat16, d, 6200 + r) for r, d in enumerate(devs)]
-        rs_out = [torch.empty((1, 2304), dtype=torch.bfloat16, device=d) for d in devs]
-
-        ag_out = [torch.empty((2, 2304), dtype=torch.bfloat16, device=d) for d in devs]
+        rs_out = [torch.empty((1, 2304), dtype=_BF16, device=d) for d in devs]
+        ag_out = [torch.empty((2, 2304), dtype=_BF16, device=d) for d in devs]
 
         def _chain(r: int) -> None:
-            all_reduce(ar_in[r], mailboxes[r], out=ar_out[r])
-            reduce_scatter(rs_in[r], mailboxes[r], dim=0, out=rs_out[r])
-            all_gather(rs_out[r], mailboxes[r], dim=0, out=ag_out[r])
-            barrier(mailboxes[r])
+            all_reduce(ar_in[r], mbs[r], out=ar_out[r])
+            reduce_scatter(rs_in[r], mbs[r], dim=0, out=rs_out[r])
+            all_gather(rs_out[r], mbs[r], dim=0, out=ag_out[r])
+            barrier(mbs[r])
 
-        def _eager(r: int) -> None:
-            with torch.cuda.device(devs[r]), torch.cuda.stream(streams[r]), torch.inference_mode():
-                _chain(r)
-            streams[r].synchronize()
-
-        run_parallel(_eager, 2)
-
-        graphs = [torch.cuda.CUDAGraph() for _ in range(2)]
-        for r in range(2):
-            with (
-                torch.cuda.device(devs[r]),
-                torch.cuda.graph(graphs[r], stream=streams[r]),
-                torch.inference_mode(),
-            ):
-                _chain(r)
-
-        start_bar = threading.Barrier(2)
-        cpu = torch.device("cpu")
-        for step in range(30):
-            ar_cpu = [
-                _sample_tensor((1, 2304), torch.bfloat16, cpu, 7100 + step * 4 + r)
-                for r in range(2)
-            ]
-            rs_cpu = [
-                _sample_tensor((2, 2304), torch.bfloat16, cpu, 7200 + step * 4 + r)
-                for r in range(2)
-            ]
+        def _check(step_cpu: Sequence[Any]) -> None:
+            ar_c, rs_c = step_cpu
+            _assert_all_ok(mbs)
+            exp_ar, exp_rs = all_reduce_reference(ar_c), reduce_scatter_reference(rs_c, dim=0)
+            exp_ag = all_gather_reference(exp_rs, dim=0)
             for r in range(2):
-                ar_in[r].copy_(ar_cpu[r])
-                rs_in[r].copy_(rs_cpu[r])
-                torch.cuda.synchronize(devs[r])
+                for got, exp in ((ar_out[r], exp_ar), (rs_out[r], exp_rs[r]), (ag_out[r], exp_ag)):
+                    torch.testing.assert_close(got.cpu(), exp, rtol=1e-2, atol=1e-2)
 
-            def _replay(r: int) -> None:
-                start_bar.wait()
-                with torch.cuda.device(devs[r]), torch.cuda.stream(streams[r]):
-                    graphs[r].replay()
-                streams[r].synchronize()
-
-            run_parallel(_replay, 2)
-
-            if step in (0, 14, 29):
-                _assert_mixed_outputs(
-                    mailboxes,
-                    (ar_cpu, rs_cpu),
-                    (ar_out, rs_out, ag_out),
-                )
-
-        # Both GPUs must have identical final monotonic step count (1 eager + 30 replays) * 4 ops.
-        assert int(mailboxes[0].state[0].item()) == 31 * 4
-        assert int(mailboxes[1].state[0].item()) == 31 * 4
-
-
-def test_fused_all_reduce_and_prepare_validation_with_fake_tensors(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    dev = torch.device("cuda", 0)
-    mock_cuda_target(monkeypatch, (12, 0))
-    with FakeTensorMode():
-        mb = _fake_mailbox(world_size=2, rank=0)
-        x = torch.empty((2, 64), dtype=torch.bfloat16, device=dev)
-        res = torch.empty_like(x)
-        w = torch.empty((64,), dtype=torch.bfloat16, device=dev)
-        proj = torch.empty((32, 64), dtype=torch.bfloat16, device=dev)
-
-        # all_reduce fused residual / norm validation
-        with pytest.raises(ValueError, match="ndim >= 1"):
-            all_reduce(
-                torch.empty((), dtype=torch.bfloat16, device=dev), mb, norm=Norm.rms(eps=1e-5)
-            )
-        with pytest.raises(ValueError, match="weight_offset requires weight"):
-            Norm.rms(weight_offset=1.0)
-        with pytest.raises(ValueError, match="eps must be non-negative"):
-            Norm.rms(eps=-1e-5)
-        with pytest.raises(ValueError, match="gate_type"):
-            Norm.rms(w, gate_type="gelu")  # type: ignore[arg-type]
-        with pytest.raises(ValueError, match=r"does not support Norm\.layer"):
-            all_reduce(x, mb, norm=Norm.layer(w))
-        with pytest.raises(ValueError, match="must have shape"):
-            all_reduce(x, mb, norm=Norm.rms(torch.empty((32,), dtype=torch.bfloat16, device=dev)))
-        with pytest.raises(ValueError, match="disjoint from residual"):
-            all_reduce(x, mb, residual=res, norm=Norm.rms(w), out=res)
-        ar_empty = all_reduce(
-            torch.empty((0, 64), dtype=torch.bfloat16, device=dev),
-            mb,
-            residual=torch.empty((0, 64), dtype=torch.bfloat16, device=dev),
-            norm=Norm.rms(w),
-        )
-        assert tuple(ar_empty.shape) == (0, 64)
-
-        # prepare_input / linear_projections norm_out & mailbox validation
-        with pytest.raises(ValueError, match="norm_out requires norm"):
-            prepare_input(x, proj, norm_out=torch.empty_like(x))
-        with pytest.raises(ValueError, match="collective_timeout_ns requires mailbox"):
-            prepare_input(x, proj, collective_timeout_ns=1000)
-        with pytest.raises(ValueError, match="collective_timeout_ns requires mailbox"):
-            linear_projections(x, [proj], collective_timeout_ns=1000)
-        with pytest.raises(ValueError, match="must be contiguous"):
-            prepare_input(x.t(), torch.empty((32, 2), dtype=torch.bfloat16, device=dev), mailbox=mb)
-        with pytest.raises(ValueError, match="disjoint from residual"):
-            prepare_input(x, proj, residual=res, norm=Norm.rms(w), norm_out=res)
-        prep_empty = prepare_input(
-            torch.empty((0, 64), dtype=torch.bfloat16, device=dev),
-            proj,
-            residual=torch.empty((0, 64), dtype=torch.bfloat16, device=dev),
-            norm=Norm.rms(w),
-            norm_out=torch.empty((0, 64), dtype=torch.bfloat16, device=dev),
-            mailbox=mb,
-        )
-        assert tuple(prep_empty.data.shape) == (0, 64)
-
-
-@pytest.mark.gpu
-@REQUIRES_GPU
-@pytest.mark.parametrize("transport", ["p2p_push", "host_mapped"])
-@pytest.mark.parametrize("world_size", [2, 3])
-def test_fused_all_reduce_residual_rms_norm_same_device(
-    transport: CollectiveTransport,
-    world_size: int,
-) -> None:
-    device = torch.device("cuda", SUPPORTED_GPUS[0])
-    # max_blocks=2 exercises both fused 1-CTA/row (rows<=2) and prefill fallback (rows=4).
-    mailboxes, _db, flag_bufs, states = create_same_device_mailboxes(
-        device, world_size, transport=transport, slot_bytes=64 * 1024, num_slots=2, max_blocks=2
-    )
-    streams = [torch.cuda.Stream(device=device) for _ in range(world_size)]
-
-    # Each tuple specifies shape, dtype, residual/norm flags, offset, gate type,
-    # norm_before_gate, and aliasing.
-    cases = [
-        ((1, 2304), torch.bfloat16, True, True, 1.0, "silu", True, False, False),
-        ((1, 2304), torch.bfloat16, True, True, 1.0, "silu", False, False, False),
-        ((2, 5120), torch.bfloat16, True, True, 0.0, "sigmoid", True, False, False),
-        ((2, 5120), torch.bfloat16, True, True, 0.0, "sigmoid", False, False, False),
-        ((1, 1024), torch.bfloat16, False, True, 0.0, None, True, False, False),
-        ((1, 577), torch.float16, True, False, 0.0, "silu", True, True, False),
-        ((2, 512), torch.float32, True, True, 0.0, None, True, False, True),
-        ((4, 1024), torch.bfloat16, True, True, 0.5, "silu", True, False, False),  # fallback
-        ((4, 1024), torch.bfloat16, True, True, 0.5, "silu", False, False, False),  # fallback
-    ]
-    for idx, (
-        shape,
-        dtype,
-        with_res,
-        with_norm,
-        offset,
-        gate_type,
-        norm_before_gate,
-        out_is_res,
-        res_is_in,
-    ) in enumerate(cases):
-        rtol, atol = tolerance(dtype)
-        inputs = [
-            _sample_tensor(shape, dtype, device, 9000 + idx * 17 + r) for r in range(world_size)
-        ]
-        orig_inputs = [x.clone() for x in inputs]
-        res_base = _sample_tensor(shape, dtype, device, 9100 + idx) if with_res else None
-        residuals: list[torch.Tensor | None] = [
-            (inputs[r] if res_is_in else (None if res_base is None else res_base.clone()))
-            for r in range(world_size)
-        ]
-        res_versions_before = [None if res is None else res._version for res in residuals]
-        nw = _sample_tensor((shape[-1],), dtype, device, 9200 + idx) if with_norm else None
-        gate = (
-            _sample_tensor(shape, dtype, device, 9300 + idx)
-            if (with_norm and gate_type is not None)
-            else None
-        )
-        norm_spec = (
-            Norm.rms(
-                nw,
-                eps=1e-5,
-                weight_offset=offset if nw is not None else 0.0,
-                gate=gate,
-                gate_type="sigmoid" if gate_type == "sigmoid" else "silu",
-                norm_before_gate=norm_before_gate,
-            )
-            if with_norm
-            else None
-        )
-        outs: list[torch.Tensor | None] = [None] * world_size
-
-        def _run(
-            r: int,
-            *,
-            _xs: list[torch.Tensor] = inputs,
-            _rs: list[torch.Tensor | None] = residuals,
-            _outs: list[torch.Tensor | None] = outs,
-            _norm: Norm | None = norm_spec,
-            _out_is_res: bool = out_is_res,
-        ) -> None:
-            with torch.cuda.device(device), torch.cuda.stream(streams[r]), torch.no_grad():
-                out_arg = _rs[r] if _out_is_res else None
-                _outs[r] = all_reduce(
-                    _xs[r],
-                    mailboxes[r],
-                    out=out_arg,
-                    residual=_rs[r],
-                    norm=_norm,
-                )
-            streams[r].synchronize()
-
-        run_parallel(_run, world_size)
-        ref_reduced = all_reduce_reference(orig_inputs)
-        for r in range(world_size):
-            assert int(mailboxes[r].status.item()) == 0
-            out_r = outs[r]
-            assert out_r is not None
-            res_init = orig_inputs[r] if res_is_in else res_base
-            exp_out = all_reduce_reference(
-                orig_inputs,
-                residual=res_init,
-                norm=norm_spec,
-            )
-            torch.testing.assert_close(out_r, exp_out, rtol=rtol, atol=atol)
-            if with_res:
-                res_r = residuals[r]
-                assert res_r is not None
-                assert res_init is not None
-                before_v = res_versions_before[r]
-                assert before_v is not None
-                assert res_r._version > before_v
-                exp_res = (res_init.float() + ref_reduced.float()).to(dtype)
-                torch.testing.assert_close(res_r, exp_res, rtol=rtol, atol=atol)
-                if out_is_res:
-                    assert out_r.data_ptr() == res_r.data_ptr()
-
-    _assert_fused_all_reduce_timeout_and_norm_rejections(device, mailboxes[0], flag_bufs, states[0])
-
-
-def _assert_fused_all_reduce_timeout_and_norm_rejections(
-    device: torch.device,
-    mailbox: CollectiveMailbox,
-    flag_bufs: list[torch.Tensor],
-    state: torch.Tensor,
-) -> None:
-    # Timeout on fused path leaves residual and caller-owned out completely untouched.
-    for fb in flag_bufs:
-        fb.zero_()
-    state.zero_()
-    res_sentinel = torch.full((1, 256), 3.25, dtype=torch.bfloat16, device=device)
-    out_sentinel = torch.full((1, 256), -7.5, dtype=torch.bfloat16, device=device)
-    res_probe = res_sentinel.clone()
-    out_probe = out_sentinel.clone()
-    with torch.inference_mode():
-        all_reduce(
-            torch.ones((1, 256), dtype=torch.bfloat16, device=device),
-            mailbox,
-            out=out_probe,
-            residual=res_probe,
-            norm=Norm.rms(torch.ones((256,), dtype=torch.bfloat16, device=device)),
-            timeout_ns=0,
-        )
-    torch.cuda.synchronize(device)
-    assert int(mailbox.status.item()) == 1
-    assert torch.equal(res_probe, res_sentinel)
-    assert torch.equal(out_probe, out_sentinel)
-
-    # Unsupported Norm variants are rejected before launching or mutating storage.
-    state.zero_()
-    with pytest.raises(ValueError, match=r"does not support Norm\.layer"):
-        all_reduce(
-            torch.ones((1, 256), dtype=torch.bfloat16, device=device),
-            mailbox,
-            out=out_probe,
-            residual=res_probe,
-            norm=Norm.layer(),
-        )
-    with pytest.raises(TypeError, match="norm must be a Norm or None"):
-        all_reduce(
-            torch.ones((1, 256), dtype=torch.bfloat16, device=device),
-            mailbox,
-            norm="rms",  # type: ignore[arg-type]
-        )
-    assert torch.equal(res_probe, res_sentinel)
-    assert torch.equal(out_probe, out_sentinel)
-
-
-def _verify_prepare_mailbox_case(
-    *,
-    device: torch.device,
-    mailboxes: list[CollectiveMailbox],
-    streams: list[torch.cuda.Stream],
-    rows: int,
-    hidden: int,
-    weight_obj: ConvRotInt8Tensor,
-    nw: torch.Tensor,
-) -> None:
-    xs = [_sample_tensor((rows, hidden), torch.bfloat16, device, 9600 + rows + r) for r in range(2)]
-    res0 = _sample_tensor((rows, hidden), torch.bfloat16, device, 9610 + rows)
-    res_ranks = [res0.clone() for _ in range(2)]
-    norm_outs = [torch.empty_like(res0) for _ in range(2)]
-    res_versions = [t._version for t in res_ranks]
-    norm_versions = [t._version for t in norm_outs]
-    preps: list[object] = [None, None]
-
-    def _run_prep(r: int) -> None:
-        with torch.cuda.device(device), torch.cuda.stream(streams[r]), torch.no_grad():
-            preps[r] = prepare_input(
-                xs[r],
-                weight_obj,
-                residual=res_ranks[r],
-                norm=Norm.rms(nw, eps=1e-5, weight_offset=1.0),
-                norm_out=norm_outs[r],
-                mailbox=mailboxes[r],
-            )
-        streams[r].synchronize()
-
-    run_parallel(_run_prep, 2)
-    ref_reduced = all_reduce_reference(xs)
-    ref_res_norm = res0.clone()
-    ref_res_prep = res0.clone()
-    with torch.inference_mode():
-        ref_norm = rms_norm(ref_reduced, nw, eps=1e-5, weight_offset=1.0, residual=ref_res_norm)
-        ref_prep = prepare_input(
-            ref_reduced,
-            weight_obj,
-            residual=ref_res_prep,
-            norm=Norm.rms(nw, eps=1e-5, weight_offset=1.0),
-        )
-    for r in range(2):
-        assert int(mailboxes[r].status.item()) == 0
-        assert res_ranks[r]._version > res_versions[r]
-        assert norm_outs[r]._version > norm_versions[r]
-        torch.testing.assert_close(res_ranks[r], ref_res_norm, rtol=1e-2, atol=1e-2)
-        torch.testing.assert_close(norm_outs[r], ref_norm, rtol=1e-2, atol=1e-2)
-        prep_r = preps[r]
-        assert prep_r is not None
-        if weight_obj.ndim == 2:
-            torch.testing.assert_close(
-                linear(prep_r, weight_obj),  # type: ignore[arg-type]
-                linear(ref_prep, weight_obj),
-                rtol=2e-2,
-                atol=2e-2,
-            )
-        else:
-            torch.testing.assert_close(
-                prep_r.scale,  # type: ignore[attr-defined]
-                ref_prep.scale,
-                rtol=1e-2,
-                atol=1e-2,
-            )
-
-
-def _verify_linear_projections_mailbox_case(
-    *,
-    device: torch.device,
-    mailboxes: list[CollectiveMailbox],
-    streams: list[torch.cuda.Stream],
-    hidden: int,
-    specs: list[torch.Tensor],
-    nw: torch.Tensor,
-) -> None:
-    xs = [
-        _sample_tensor((1, hidden), torch.bfloat16, device, 9700 + len(specs) + r) for r in range(2)
-    ]
-    res0 = _sample_tensor((1, hidden), torch.bfloat16, device, 9710 + len(specs))
-    res_ranks = [res0.clone() for _ in range(2)]
-    outs_lp: list[tuple[torch.Tensor, ...] | None] = [None, None]
-
-    def _run_lp(r: int) -> None:
-        with torch.cuda.device(device), torch.cuda.stream(streams[r]), torch.no_grad():
-            outs_lp[r] = linear_projections(
-                xs[r],
-                specs,
-                residual=res_ranks[r],
-                norm=Norm.rms(nw, eps=1e-5),
-                mailbox=mailboxes[r],
-            )
-        streams[r].synchronize()
-
-    run_parallel(_run_lp, 2)
-    ref_reduced = all_reduce_reference(xs)
-    ref_res = res0.clone()
-    with torch.inference_mode():
-        ref_outs = linear_projections(
-            ref_reduced, specs, residual=ref_res, norm=Norm.rms(nw, eps=1e-5)
-        )
-    for r in range(2):
-        assert int(mailboxes[r].status.item()) == 0
-        torch.testing.assert_close(res_ranks[r], ref_res, rtol=1e-2, atol=1e-2)
-        out_r = outs_lp[r]
-        assert out_r is not None
-        assert len(out_r) == len(ref_outs)
-        for got_t, exp_t in zip(out_r, ref_outs, strict=True):
-            torch.testing.assert_close(got_t, exp_t, rtol=2e-2, atol=2e-2)
-
-
-@pytest.mark.gpu
-@REQUIRES_GPU
-@pytest.mark.parametrize("transport", ["p2p_push", "host_mapped"])
-def test_prepare_input_and_linear_projections_with_mailbox_same_device(
-    transport: CollectiveTransport,
-) -> None:
-    device = torch.device("cuda", SUPPORTED_GPUS[0])
-    # max_blocks=2 tests both fused 1-CTA/row (rows=1..2) and prefill fallback (rows=4).
-    mailboxes, _db, flag_bufs, states = create_same_device_mailboxes(
-        device, 2, transport=transport, slot_bytes=64 * 1024, num_slots=2, max_blocks=2
-    )
-    streams = [torch.cuda.Stream(device=device) for _ in range(2)]
-
-    hidden = 2304
-    w1 = ConvRotInt8Tensor.from_hp(
-        _sample_tensor((64, hidden), torch.bfloat16, device, 9500), group_size=256
-    )
-    w2 = ConvRotInt8Tensor.from_hp(
-        _sample_tensor((48, hidden), torch.bfloat16, device, 9501), group_size=256
-    )
-    w_dense = _sample_tensor((32, hidden), torch.bfloat16, device, 9502)
-    moe_w = ConvRotInt8Tensor.from_hp(
-        _sample_tensor((2, 512, hidden), torch.bfloat16, device, 9503),
-        group_size=256,
-    )
-    nw = _sample_tensor((hidden,), torch.bfloat16, device, 9505)
-
-    for rows, weight_obj in [(2, w1), (2, moe_w), (4, w1)]:
-        _verify_prepare_mailbox_case(
-            device=device,
-            mailboxes=mailboxes,
-            streams=streams,
-            rows=rows,
-            hidden=hidden,
-            weight_obj=weight_obj,
-            nw=nw,
-        )
-
-    for specs in ([w1, w2], [w_dense, w1], []):
-        _verify_linear_projections_mailbox_case(
-            device=device,
-            mailboxes=mailboxes,
-            streams=streams,
-            hidden=hidden,
-            specs=specs,
-            nw=nw,
-        )
-
-    # Timeout on fused ConvRot collective prepare_input leaves residual and norm_out untouched.
-    for fb in flag_bufs:
-        fb.zero_()
-    states[0].zero_()
-    res_sentinel = torch.full((1, hidden), 2.5, dtype=torch.bfloat16, device=device)
-    norm_sentinel = torch.full((1, hidden), -4.5, dtype=torch.bfloat16, device=device)
-    res_probe = res_sentinel.clone()
-    norm_probe = norm_sentinel.clone()
-    with torch.inference_mode():
-        prepare_input(
-            torch.ones((1, hidden), dtype=torch.bfloat16, device=device),
-            w1,
-            residual=res_probe,
-            norm=Norm.rms(nw),
-            norm_out=norm_probe,
-            mailbox=mailboxes[0],
-            collective_timeout_ns=0,
-        )
-    torch.cuda.synchronize(device)
-    assert int(mailboxes[0].status.item()) == 1
-    assert torch.equal(res_probe, res_sentinel)
-    assert torch.equal(norm_probe, norm_sentinel)
-
-
-def _assert_fused_chain_outputs(
-    *,
-    step_inputs: tuple[list[torch.Tensor], torch.Tensor, list[torch.Tensor], torch.Tensor],
-    nw_cpu: torch.Tensor,
-    weights_ref: tuple[ConvRotInt8Tensor, ConvRotInt8Tensor],
-    mailboxes: list[CollectiveMailbox],
-    outputs: dict[str, list[torch.Tensor]],
-) -> None:
-    ar_cpu, ar_res_cpu, prep_cpu, prep_res_cpu = step_inputs
-    w1_ref, w2_ref = weights_ref
-    exp_ar_norm = all_reduce_reference(ar_cpu, residual=ar_res_cpu, norm=Norm.rms(nw_cpu, eps=1e-5))
-    exp_router = all_reduce_reference(
-        prep_cpu, residual=prep_res_cpu, norm=Norm.rms(nw_cpu, eps=1e-5)
-    )
-    ref_dev = w1_ref.device
-    nw_dev = nw_cpu.to(ref_dev)
-    with torch.inference_mode():
-        prep_res_dev = prep_res_cpu.to(ref_dev).clone()
-        exp_y1 = linear(
-            prepare_input(
-                all_reduce_reference(prep_cpu).to(ref_dev),
-                w1_ref,
-                residual=prep_res_dev,
-                norm=Norm.rms(nw_dev, eps=1e-5),
+        _capture_and_replay_two_gpu_steps(
+            devs,
+            _chain,
+            (ar_in, rs_in),
+            30,
+            lambda s: (
+                [_sample((1, 2304), _BF16, cpu, 7100 + s * 4 + r) for r in range(2)],
+                [_sample((2, 2304), _BF16, cpu, 7200 + s * 4 + r) for r in range(2)],
             ),
-            w1_ref,
-        ).cpu()
-        exp_y2 = linear(
-            prepare_input(
-                all_reduce_reference([exp_ar_norm, exp_ar_norm]).to(ref_dev),
-                w2_ref,
-                residual=prep_res_dev.clone(),
-                norm=Norm.rms(nw_dev, eps=1e-5),
-            ),
-            w2_ref,
-        ).cpu()
-    for r in range(2):
-        assert int(mailboxes[r].status.item()) == 0
-        torch.testing.assert_close(outputs["ar"][r].cpu(), exp_ar_norm, rtol=1e-2, atol=1e-2)
-        torch.testing.assert_close(outputs["router"][r].cpu(), exp_router, rtol=1e-2, atol=1e-2)
-        torch.testing.assert_close(outputs["y1"][r].cpu(), exp_y1, rtol=2e-2, atol=2e-2)
-        torch.testing.assert_close(outputs["y2"][r].cpu(), exp_y2, rtol=2e-2, atol=2e-2)
-
-
-def _precompile_fused_chain_for_rank(
-    mailbox: CollectiveMailbox,
-    *,
-    ar_pair: tuple[torch.Tensor, torch.Tensor],
-    prep_pair: tuple[torch.Tensor, torch.Tensor],
-    nw: torch.Tensor,
-    weights: tuple[ConvRotInt8Tensor, ConvRotInt8Tensor],
-    out_pair: tuple[torch.Tensor, torch.Tensor],
-) -> None:
-    ar_in, ar_res = ar_pair
-    prep_in, prep_res = prep_pair
-    w1, w2 = weights
-    out_ar, out_router = out_pair
-    with torch.cuda.device(mailbox.device), mailbox.warmup_only(), torch.inference_mode():
-        norm_spec = Norm.rms(nw, eps=1e-5)
-        all_reduce(ar_in, mailbox, out=out_ar, residual=ar_res, norm=norm_spec)
-        prepare_input(
-            prep_in,
-            w1,
-            residual=prep_res,
-            norm=norm_spec,
-            norm_out=out_router,
-            mailbox=mailbox,
+            {0, 14, 29},
+            _check,
         )
-        linear_projections(out_ar, [w1, w2], residual=prep_res, norm=norm_spec, mailbox=mailbox)
+        assert [int(mb.state[0].item()) for mb in mbs] == [31 * 4, 31 * 4]
 
 
 @pytest.mark.gpu
@@ -1056,119 +682,97 @@ def test_fused_all_reduce_and_prepare_two_physical_gpus_and_graph_replay(
 ) -> None:
     devs = [torch.device("cuda", SUPPORTED_GPUS[0]), torch.device("cuda", SUPPORTED_GPUS[1])]
     hidden, cpu = 2304, torch.device("cpu")
-    with multi_gpu_mailboxes(devs, transport, slot_bytes=64 * 1024, num_slots=2) as mailboxes:
-        streams = [torch.cuda.Stream(device=d) for d in devs]
-        nw_cpu = _sample_tensor((hidden,), torch.bfloat16, cpu, 9800)
+
+    def _c(shape: tuple[int, ...], seed: int) -> torch.Tensor:
+        return _sample(shape, _BF16, cpu, seed)
+
+    with multi_gpu_mailboxes(devs, transport, slot_bytes=64 * 1024, num_slots=2) as mbs:
+        nw_cpu = _c((hidden,), 9800)
         nws = [nw_cpu.to(d) for d in devs]
-        w1_hp = _sample_tensor((64, hidden), torch.bfloat16, cpu, 9801)
-        w2_hp = _sample_tensor((48, hidden), torch.bfloat16, cpu, 9802)
+        w1_hp, w2_hp = _c((64, hidden), 9801), _c((48, hidden), 9802)
         w1s = [ConvRotInt8Tensor.from_hp(w1_hp.to(d), group_size=256) for d in devs]
         w2s = [ConvRotInt8Tensor.from_hp(w2_hp.to(d), group_size=256) for d in devs]
+        in_bufs = tuple(
+            [_sample((1, hidden), _BF16, d, base + (r if vary else 0)) for r, d in enumerate(devs)]
+            for base, vary in ((9810, True), (9820, False), (9830, True), (9840, False))
+        )
+        ar_in, ar_res, prep_in, prep_res = in_bufs
+        out_ar = [torch.empty_like(t) for t in ar_in]
+        out_router = [torch.empty_like(t) for t in prep_in]
+        out_y1 = [torch.empty((1, 64), dtype=_BF16, device=d) for d in devs]
+        out_y2 = [torch.empty((1, 48), dtype=_BF16, device=d) for d in devs]
 
-        ar_in = [
-            _sample_tensor((1, hidden), torch.bfloat16, d, 9810 + r) for r, d in enumerate(devs)
-        ]
-        ar_res = [_sample_tensor((1, hidden), torch.bfloat16, d, 9820) for d in devs]
-        prep_in = [
-            _sample_tensor((1, hidden), torch.bfloat16, d, 9830 + r) for r, d in enumerate(devs)
-        ]
-        prep_res = [_sample_tensor((1, hidden), torch.bfloat16, d, 9840) for d in devs]
-        outputs = {
-            "ar": [torch.empty_like(t) for t in ar_in],
-            "router": [torch.empty_like(t) for t in prep_in],
-            "y1": [torch.empty((1, 64), dtype=torch.bfloat16, device=d) for d in devs],
-            "y2": [torch.empty((1, 48), dtype=torch.bfloat16, device=d) for d in devs],
-        }
-
-        def _chain(r: int) -> None:
+        def _chain(r: int, *, run_gemms: bool = True) -> None:
             norm_r = Norm.rms(nws[r], eps=1e-5)
-            all_reduce(
-                ar_in[r],
-                mailboxes[r],
-                out=outputs["ar"][r],
-                residual=ar_res[r],
-                norm=norm_r,
-            )
+            all_reduce(ar_in[r], mbs[r], out=out_ar[r], residual=ar_res[r], norm=norm_r)
             prep = prepare_input(
                 prep_in[r],
                 w1s[r],
                 residual=prep_res[r],
                 norm=norm_r,
-                norm_out=outputs["router"][r],
-                mailbox=mailboxes[r],
+                norm_out=out_router[r],
+                mailbox=mbs[r],
             )
-            outputs["y1"][r].copy_(linear(prep, w1s[r]))
             _y1, y2 = linear_projections(
-                outputs["ar"][r],
-                [w1s[r], w2s[r]],
-                residual=prep_res[r],
-                norm=norm_r,
-                mailbox=mailboxes[r],
+                out_ar[r], [w1s[r], w2s[r]], residual=prep_res[r], norm=norm_r, mailbox=mbs[r]
             )
-            outputs["y2"][r].copy_(y2)
+            if run_gemms:
+                out_y1[r].copy_(linear(prep, w1s[r]))
+                out_y2[r].copy_(y2)
 
         for r in range(2):
-            _precompile_fused_chain_for_rank(
-                mailboxes[r],
-                ar_pair=(ar_in[r], ar_res[r]),
-                prep_pair=(prep_in[r], prep_res[r]),
-                nw=nws[r],
-                weights=(w1s[r], w2s[r]),
-                out_pair=(outputs["ar"][r], outputs["router"][r]),
-            )
+            with torch.cuda.device(devs[r]), mbs[r].warmup_only(), torch.inference_mode():
+                _chain(r, run_gemms=False)
 
-        def _warmup(r: int) -> None:
-            with torch.cuda.device(devs[r]), torch.cuda.stream(streams[r]), torch.inference_mode():
-                _chain(r)
-            streams[r].synchronize()
-
-        run_parallel(_warmup, 2)
-        graphs = [torch.cuda.CUDAGraph() for _ in range(2)]
-        for r in range(2):
-            with (
-                torch.cuda.device(devs[r]),
-                torch.cuda.graph(graphs[r], stream=streams[r]),
-                torch.inference_mode(),
+        def _check(step_cpu: Sequence[Any]) -> None:
+            ar_c, ar_rc, pr_c, pr_rc = step_cpu
+            _assert_all_ok(mbs)
+            norm_cpu, norm_dev = Norm.rms(nw_cpu, eps=1e-5), Norm.rms(nws[0], eps=1e-5)
+            exp_ar = all_reduce_reference(ar_c, residual=ar_rc, norm=norm_cpu)
+            exp_router = all_reduce_reference(pr_c, residual=pr_rc, norm=norm_cpu)
+            with torch.inference_mode():
+                # Sequential in-place residual mutation mirrors _chain(r): prepare_input updates
+                # pr_dev before linear_projections reads it for exp_y2.
+                pr_dev = pr_rc.to(devs[0])
+                exp_y1 = linear(
+                    prepare_input(
+                        all_reduce_reference(pr_c).to(devs[0]),
+                        w1s[0],
+                        residual=pr_dev,
+                        norm=norm_dev,
+                    ),
+                    w1s[0],
+                ).cpu()
+                exp_y2 = linear(
+                    prepare_input(
+                        all_reduce_reference([exp_ar, exp_ar]).to(devs[0]),
+                        w2s[0],
+                        residual=pr_dev.clone(),
+                        norm=norm_dev,
+                    ),
+                    w2s[0],
+                ).cpu()
+            for got_l, exp, tol in (
+                (out_ar, exp_ar, 1e-2),
+                (out_router, exp_router, 1e-2),
+                (out_y1, exp_y1, 2e-2),
+                (out_y2, exp_y2, 2e-2),
             ):
-                _chain(r)
+                for r in range(2):
+                    torch.testing.assert_close(got_l[r].cpu(), exp, rtol=tol, atol=tol)
 
-        start_bar = threading.Barrier(2)
-
-        def _replay(r: int) -> None:
-            start_bar.wait()
-            with torch.cuda.device(devs[r]), torch.cuda.stream(streams[r]):
-                graphs[r].replay()
-            streams[r].synchronize()
-
-        for step in range(20):
-            step_inputs = (
-                [
-                    _sample_tensor((1, hidden), torch.bfloat16, cpu, 9900 + step * 4 + r)
-                    for r in range(2)
-                ],
-                _sample_tensor((1, hidden), torch.bfloat16, cpu, 9910 + step),
-                [
-                    _sample_tensor((1, hidden), torch.bfloat16, cpu, 9920 + step * 4 + r)
-                    for r in range(2)
-                ],
-                _sample_tensor((1, hidden), torch.bfloat16, cpu, 9930 + step),
-            )
-            for r in range(2):
-                ar_in[r].copy_(step_inputs[0][r])
-                ar_res[r].copy_(step_inputs[1])
-                prep_in[r].copy_(step_inputs[2][r])
-                prep_res[r].copy_(step_inputs[3])
-                torch.cuda.synchronize(devs[r])
-            run_parallel(_replay, 2)
-            if step in (0, 19):
-                _assert_fused_chain_outputs(
-                    step_inputs=step_inputs,
-                    nw_cpu=nw_cpu,
-                    weights_ref=(w1s[0], w2s[0]),
-                    mailboxes=mailboxes,
-                    outputs=outputs,
-                )
-
-        # (1 warmup + 20 replays) * 3 collectives per chain = 63 monotonic steps on both GPUs.
-        assert int(mailboxes[0].state[0].item()) == 21 * 3
-        assert int(mailboxes[1].state[0].item()) == 21 * 3
+        _capture_and_replay_two_gpu_steps(
+            devs,
+            _chain,
+            in_bufs,
+            20,
+            lambda s: (
+                [_c((1, hidden), 9900 + s * 4 + r) for r in range(2)],
+                _c((1, hidden), 9910 + s),
+                [_c((1, hidden), 9920 + s * 4 + r) for r in range(2)],
+                _c((1, hidden), 9930 + s),
+            ),
+            {0, 19},
+            _check,
+        )
+        assert [int(mb.state[0].item()) for mb in mbs] == [21 * 3, 21 * 3]

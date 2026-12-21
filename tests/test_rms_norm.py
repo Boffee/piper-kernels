@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager, nullcontext
+from typing import Any
 
 import pytest
 import torch
 from _oracles import standard_dtype_tolerance
 from _triton_inspection import capture_triton_launches
 from torch._dynamo.testing import CompileCounterWithBackend
+from torch._higher_order_ops.triton_kernel_wrap import identify_accessed_tensors
 from torch._subclasses.fake_tensor import FakeTensorMode
 
 from piper_kernels import _rms_norm as rms_norm_triton
@@ -28,739 +32,562 @@ from piper_kernels.weights import ConvRotInt8Tensor
 
 rms_norm_kernel = rms_norm_triton.rms_norm_kernel
 
+_BF16, _FP16, _FP32 = torch.bfloat16, torch.float16, torch.float32
+_p = pytest.param
 _gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm")
+_DEVICES = [_p("cuda", marks=[pytest.mark.gpu, _gpu])]
 
-_DEVICES = [
-    pytest.param("cuda", marks=[pytest.mark.gpu, _gpu]),
-]
+
+# ---------------------------------------------------------------------------
+# Local test helpers
+# ---------------------------------------------------------------------------
+
+
+def _expect_err(
+    match: str, fn: Callable[[], object], exc: type[BaseException] = ValueError
+) -> None:
+    with pytest.raises(exc, match=match):
+        fn()
+
+
+@contextmanager
+def _single_frame_compile[F: Callable[..., Any]](fn: F, *, dynamic: bool = True) -> Iterator[F]:
+    torch.compiler.reset()
+    counter = CompileCounterWithBackend("inductor")
+    try:
+        yield torch.compile(fn, backend=counter, fullgraph=True, dynamic=dynamic)  # type: ignore[misc]
+        assert counter.frame_count == 1
+    finally:
+        torch.compiler.reset()
+
+
+def _graph_replay[T](
+    fn: Callable[[], T],
+    reloads: Sequence[tuple[torch.Tensor, torch.Tensor]],
+    *,
+    warmup: Callable[[], object] | None = None,
+) -> T:
+    (warmup or fn)()
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = fn()
+    for dst, src in reloads:
+        dst.copy_(src)
+    graph.replay()
+    torch.cuda.synchronize()
+    return out
+
+
+def _check_rms_norm_parity(
+    x: torch.Tensor,
+    weight: torch.Tensor | None,
+    *,
+    residual: torch.Tensor | None = None,
+    expected_launch: str | None = None,
+    exact_residual: bool = True,
+    check_x_unchanged: bool = False,
+    **norm_kw: Any,
+) -> torch.Tensor:
+    x_ref = x.clone()
+    res_ref = None if residual is None else (x_ref if residual is x else residual.clone())
+    with torch.inference_mode():
+        cm: Any = capture_triton_launches() if expected_launch is not None else nullcontext()
+        with cm as launches:
+            actual = rms_norm(x, weight, residual=residual, **norm_kw)
+        if expected_launch == "exact":
+            assert launches == ["rms_norm_kernel"], launches
+        elif expected_launch == "present":
+            assert "rms_norm_kernel" in launches, launches
+        expected = rms_norm_reference(x_ref, weight, residual=res_ref, **norm_kw)
+    rtol, atol = standard_dtype_tolerance(x.dtype)
+    assert (actual.dtype, actual.device) == (x.dtype, x.device)
+    if check_x_unchanged:
+        torch.testing.assert_close(x, x_ref, rtol=0.0, atol=0.0)
+    if residual is not None and res_ref is not None:
+        r_rtol, r_atol = (0.0, 0.0) if exact_residual else (rtol, atol)
+        torch.testing.assert_close(residual, res_ref, rtol=r_rtol, atol=r_atol)
+    torch.testing.assert_close(actual, expected, rtol=rtol, atol=atol)
+    return actual
+
+
+# ---------------------------------------------------------------------------
+# GPU numerical parity tests
+# ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("device", _DEVICES)
 @pytest.mark.parametrize(
-    ("dtype", "hidden_dim", "has_weight", "weight_offset", "gate_mode"),
+    ("dtype", "shape", "w_mode", "weight_offset", "gate_mode", "norm_before_gate", "with_res"),
     [
-        pytest.param(torch.bfloat16, 64, False, 0.0, None, id="bf16-h64-weightless"),
-        pytest.param(torch.bfloat16, 128, True, 0.0, None, id="bf16-h128-plain"),
-        pytest.param(torch.bfloat16, 160, True, 1.0, None, id="bf16-h160-zero-centered"),
-        pytest.param(torch.bfloat16, 2048, True, 0.0, "silu", id="bf16-h2048-gated-silu"),
-        pytest.param(torch.bfloat16, 5120, True, 0.0, "sigmoid", id="bf16-h5120-gated-sigmoid"),
-        pytest.param(torch.float16, 64, True, 1.0, None, id="fp16-h64-zero-centered"),
-        pytest.param(torch.float16, 160, True, 0.0, "silu", id="fp16-h160-gated-silu"),
-        pytest.param(torch.float16, 2048, False, 0.0, None, id="fp16-h2048-weightless"),
-        pytest.param(torch.float16, 5120, True, 0.0, None, id="fp16-h5120-plain"),
-        pytest.param(torch.float32, 128, True, 0.0, "sigmoid", id="fp32-h128-gated-sigmoid"),
-        pytest.param(torch.float32, 2048, True, 1.0, None, id="fp32-h2048-zero-centered"),
-        pytest.param(torch.float32, 5120, True, 0.0, "silu", id="fp32-h5120-gated-silu"),
+        # Plain (no residual)
+        _p(_BF16, (2, 3, 64), "none", 0.0, None, True, False, id="bf16-h64-weightless"),
+        _p(_BF16, (2, 3, 128), "1d", 0.0, None, True, False, id="bf16-h128-plain"),
+        _p(_BF16, (2, 3, 160), "1d", 1.0, None, True, False, id="bf16-h160-zero-centered"),
+        _p(_BF16, (2, 3, 2048), "1d", 0.0, "silu", True, False, id="bf16-h2048-gated-silu"),
+        _p(_BF16, (2, 3, 5120), "1d", 0.0, "sigmoid", True, False, id="bf16-h5120-gated-sigmoid"),
+        _p(_FP16, (2, 3, 64), "1d", 1.0, None, True, False, id="fp16-h64-zero-centered"),
+        _p(_FP16, (2, 3, 160), "1d", 0.0, "silu", True, False, id="fp16-h160-gated-silu"),
+        _p(_FP16, (2, 3, 2048), "none", 0.0, None, True, False, id="fp16-h2048-weightless"),
+        _p(_FP16, (2, 3, 5120), "1d", 0.0, None, True, False, id="fp16-h5120-plain"),
+        _p(_FP32, (2, 3, 128), "1d", 0.0, "sigmoid", True, False, id="fp32-h128-gated-sigmoid"),
+        _p(_FP32, (2, 3, 2048), "1d", 1.0, None, True, False, id="fp32-h2048-zero-centered"),
+        _p(_FP32, (2, 3, 5120), "1d", 0.0, "silu", True, False, id="fp32-h5120-gated-silu"),
+        # Residual (single-pass + two-pass h=9216)
+        _p(_BF16, (2, 3, 64), "none", 0.0, None, True, True, id="res-bf16-h64-weightless"),
+        _p(_BF16, (2, 3, 160), "1d", 0.0, None, True, True, id="res-bf16-h160-plain"),
+        _p(_BF16, (2, 3, 2048), "1d", 1.0, None, True, True, id="res-bf16-h2048-zero-centered"),
+        _p(_BF16, (2, 3, 5120), "1d", 0.0, "silu", True, True, id="res-bf16-h5120-gated-silu"),
+        _p(_BF16, (2, 3, 9216), "1d", 0.0, "sigmoid", True, True, id="res-bf16-h9216-gated-sig"),
+        _p(_BF16, (2, 3, 9216), "none", 0.0, None, True, True, id="res-bf16-h9216-weightless"),
+        _p(_FP16, (2, 3, 160), "1d", 1.0, None, True, True, id="res-fp16-h160-zero-centered"),
+        _p(_FP16, (2, 3, 2048), "1d", 0.0, "sigmoid", True, True, id="res-fp16-h2048-gated-sig"),
+        _p(_FP16, (2, 3, 9216), "1d", 0.0, "silu", True, True, id="res-fp16-h9216-gated-silu"),
+        _p(_FP32, (2, 3, 64), "1d", 0.0, "silu", True, True, id="res-fp32-h64-gated-silu"),
+        _p(_FP32, (2, 3, 5120), "1d", 1.0, None, True, True, id="res-fp32-h5120-zero-centered"),
+        _p(_FP32, (2, 3, 9216), "1d", 0.0, None, True, True, id="res-fp32-h9216-plain"),
+        # Grouped 2-D weight
+        _p(_BF16, (2, 3, 2, 2048), "2d", 0.0, None, True, False, id="grp-bf16-g2-h2048-plain"),
+        _p(_BF16, (2, 3, 4, 2560), "2d", 1.0, None, True, True, id="grp-bf16-g4-h2560-zero-res"),
+        _p(_BF16, (2, 3, 4, 5120), "2d", 1.0, "silu", True, True, id="grp-bf16-g4-h5120-silu-res"),
+        _p(_BF16, (2, 3, 2, 9216), "2d", 0.0, "sigmoid", True, False, id="grp-bf16-g2-h9216-sig"),
+        _p(_BF16, (2, 3, 2, 9216), "2d", 1.0, "silu", True, True, id="grp-bf16-g2-h9216-silu-res"),
+        _p(_FP16, (2, 3, 2, 2048), "2d", 1.0, "silu", True, True, id="grp-fp16-g2-h2048-silu-res"),
+        _p(_FP16, (2, 3, 4, 5120), "2d", 0.0, "sigmoid", True, False, id="grp-fp16-g4-h5120-sig"),
+        _p(_FP16, (2, 3, 2, 9216), "2d", 0.0, None, True, False, id="grp-fp16-g2-h9216-plain"),
+        _p(_FP32, (2, 3, 4, 2560), "2d", 0.0, "sigmoid", True, False, id="grp-fp32-g4-h2560-sig"),
+        _p(_FP32, (2, 3, 2, 9216), "2d", 1.0, None, True, True, id="grp-fp32-g2-h9216-zero-res"),
+        # Mamba2-style gate-before-norm (norm_before_gate=False)
+        _p(_BF16, (2, 3, 128), "1d", 1.0, "silu", False, False, id="gbn-bf16-d128-silu-nores"),
+        _p(_BF16, (2, 3, 2048), "1d", 1.0, "sigmoid", False, True, id="gbn-bf16-d2048-sig-res"),
+        _p(_BF16, (2, 3, 9216), "1d", 1.0, "silu", False, True, id="gbn-bf16-d9216-silu-res"),
+        _p(_BF16, (2, 3, 9216), "1d", 1.0, "sigmoid", False, False, id="gbn-bf16-d9216-sig-nores"),
+        _p(_FP16, (2, 3, 128), "1d", 1.0, "sigmoid", False, True, id="gbn-fp16-d128-sig-res"),
+        _p(_FP16, (2, 3, 2048), "1d", 1.0, "silu", False, False, id="gbn-fp16-d2048-silu-nores"),
+        _p(_FP16, (2, 3, 9216), "1d", 1.0, "sigmoid", False, True, id="gbn-fp16-d9216-sig-res"),
+        _p(_FP32, (2, 3, 2048), "1d", 1.0, "silu", False, True, id="gbn-fp32-d2048-silu-res"),
+        _p(_FP32, (2, 3, 9216), "1d", 1.0, "silu", False, False, id="gbn-fp32-d9216-silu-nores"),
     ],
 )
 def test_rms_norm_matches_reference(
     device: str,
     dtype: torch.dtype,
-    hidden_dim: int,
-    has_weight: bool,
+    shape: tuple[int, ...],
+    w_mode: str,
     weight_offset: float,
     gate_mode: NormGateType | None,
+    norm_before_gate: bool,
+    with_res: bool,
 ) -> None:
-    torch.manual_seed(401 + hidden_dim)
-    x = torch.randn(2, 3, hidden_dim, device=device, dtype=dtype)
-    weight = torch.randn(hidden_dim, device=device, dtype=dtype) if has_weight else None
+    h = shape[-1]
+    torch.manual_seed(401 + h + int(with_res) * 100 + int(not norm_before_gate) * 1000)
+    x = torch.randn(shape, device=device, dtype=dtype)
+    w_shape = (shape[-2], h) if w_mode == "2d" else (h,)
+    weight = None if w_mode == "none" else torch.randn(w_shape, device=device, dtype=dtype)
     gate = torch.randn_like(x) if gate_mode is not None else None
-    gate_type: NormGateType = gate_mode if gate_mode is not None else "silu"
-
-    with torch.inference_mode():
-        actual = rms_norm(
-            x,
-            weight,
-            gate=gate,
-            gate_type=gate_type,
-            eps=1e-6,
-            weight_offset=weight_offset,
-        )
-        expected = rms_norm_reference(
-            x,
-            weight,
-            gate=gate,
-            gate_type=gate_type,
-            eps=1e-6,
-            weight_offset=weight_offset,
-        )
-    rtol, atol = standard_dtype_tolerance(dtype)
-    assert actual.dtype is dtype
-    assert actual.device == x.device
-    torch.testing.assert_close(actual, expected, rtol=rtol, atol=atol)
-
-
-@pytest.mark.parametrize("device", _DEVICES)
-def test_rms_norm_strided_packed_slices_and_fallbacks(device: str) -> None:
-    torch.manual_seed(411)
-    # 4-D non-contiguous view mimicking Q/K/V sliced from a packed projection [B, T, C_total].
-    packed = torch.randn(2, 7, 16 * 128 + 32 * 128, device=device, dtype=torch.bfloat16)
-    x_4d = packed[..., : 16 * 128].view(2, 7, 16, 128)
-    gate_4d = packed[..., 16 * 128 : 32 * 128].view(2, 7, 16, 128)
-    assert not x_4d.is_contiguous()
-    w = torch.randn(128, device=device, dtype=torch.float32)
-
-    # 1-D vector, 5-D non-collapsible strided view, and non-unit last-dim fallback.
-    x_1d = torch.randn(128, device=device, dtype=torch.bfloat16)
-    x_5d = torch.randn(2, 3, 2, 4, 128, device=device, dtype=torch.bfloat16).transpose(1, 3)
-    x_last_strided = torch.randn(2, 5, 256, device=device, dtype=torch.bfloat16)[..., ::2]
-
-    with torch.inference_mode():
-        for inp, gate in (
-            (x_4d, gate_4d),
-            (x_1d, None),
-            (x_5d, None),
-            (x_last_strided, None),
-            (torch._neg_view(x_4d), torch._neg_view(gate_4d)),
-        ):
-            actual = rms_norm(inp, w, gate=gate, gate_type="sigmoid")
-            expected = rms_norm_reference(inp, w, gate=gate, gate_type="sigmoid")
-            torch.testing.assert_close(actual, expected, rtol=1e-2, atol=1e-2)
-
-
-@pytest.mark.parametrize("device", _DEVICES)
-def test_rms_norm_compile_fullgraph_dynamic(device: str) -> None:
-    torch.compiler.reset()
-    w = torch.randn(128, device=device, dtype=torch.bfloat16)
-
-    def run(inp: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
-        return rms_norm(inp, w, gate=gate, gate_type="sigmoid")
-
-    backend = "inductor" if device == "cuda" else "aot_eager"
-    counter = CompileCounterWithBackend(backend)
-    compiled = torch.compile(run, backend=counter, fullgraph=True, dynamic=True)
-
-    with torch.no_grad():
-        for shape in ((2, 5, 32, 128), (3, 7, 32, 128)):
-            x = torch.randn(shape, device=device, dtype=torch.bfloat16)
-            g = torch.randn(shape, device=device, dtype=torch.bfloat16)
-            actual = compiled(x, g)
-            expected = rms_norm_reference(x, w, gate=g, gate_type="sigmoid")
-            torch.testing.assert_close(actual, expected, rtol=1e-2, atol=1e-2)
-    assert counter.frame_count == 1
-
-    torch.compiler.reset()
-    compiled_neg = torch.compile(
-        lambda inp, gate: rms_norm(
-            torch._neg_view(inp), w, gate=torch._neg_view(gate), gate_type="sigmoid"
-        ),
-        backend=backend,
-        fullgraph=True,
+    res = torch.randn_like(x) if with_res else None
+    kw: dict[str, Any] = {
+        "gate": gate,
+        "gate_type": "silu" if gate_mode is None else gate_mode,
+        "eps": 1e-6 if norm_before_gate else 1e-5,
+        "weight_offset": weight_offset,
+        "norm_before_gate": norm_before_gate,
+    }
+    if not norm_before_gate:
+        assert gate is not None
+        assert weight is not None
+        x, kw["gate"], weight = x * 0.5, gate * 1.5, weight * 0.3
+        res = None if res is None else res * 0.5
+        res_cmp = None if res is None else res.clone()
+        actual = _check_rms_norm_parity(x, weight, residual=res, expected_launch="present", **kw)
+        with torch.inference_mode():
+            norm_first = rms_norm_reference(
+                x, weight, residual=res_cmp, **{**kw, "norm_before_gate": True}
+            )
+        assert (actual.float() - norm_first.float()).abs().max().item() > 0.1
+        return
+    _check_rms_norm_parity(
+        x,
+        weight,
+        residual=res,
+        exact_residual=w_mode != "2d",
+        check_x_unchanged=with_res and w_mode != "2d",
+        **kw,
     )
-    with torch.no_grad():
-        x_n = torch.randn(2, 4, 16, 128, device=device, dtype=torch.bfloat16)
-        g_n = torch.randn(2, 4, 16, 128, device=device, dtype=torch.bfloat16)
-        torch.testing.assert_close(
-            compiled_neg(x_n, g_n),
-            rms_norm_reference(-x_n, w, gate=-g_n, gate_type="sigmoid"),
-            rtol=1e-2,
-            atol=1e-2,
-        )
 
 
 @pytest.mark.parametrize("device", _DEVICES)
 @pytest.mark.parametrize(
-    ("dtype", "hidden_dim", "has_weight", "weight_offset", "gate_mode"),
+    ("dtype", "hidden_dim", "in_w", "in_off", "out_w", "out_off", "gate_mode"),
     [
-        pytest.param(torch.bfloat16, 64, False, 0.0, None, id="bf16-h64-weightless"),
-        pytest.param(torch.bfloat16, 160, True, 0.0, None, id="bf16-h160-plain"),
-        pytest.param(torch.bfloat16, 2048, True, 1.0, None, id="bf16-h2048-zero-centered"),
-        pytest.param(torch.bfloat16, 5120, True, 0.0, "silu", id="bf16-h5120-gated-silu"),
-        pytest.param(torch.bfloat16, 9216, True, 0.0, "sigmoid", id="bf16-h9216-gated-sigmoid"),
-        pytest.param(torch.bfloat16, 9216, False, 0.0, None, id="bf16-h9216-weightless"),
-        pytest.param(torch.float16, 160, True, 1.0, None, id="fp16-h160-zero-centered"),
-        pytest.param(torch.float16, 2048, True, 0.0, "sigmoid", id="fp16-h2048-gated-sigmoid"),
-        pytest.param(torch.float16, 9216, True, 0.0, "silu", id="fp16-h9216-gated-silu"),
-        pytest.param(torch.float32, 64, True, 0.0, "silu", id="fp32-h64-gated-silu"),
-        pytest.param(torch.float32, 5120, True, 1.0, None, id="fp32-h5120-zero-centered"),
-        pytest.param(torch.float32, 9216, True, 0.0, None, id="fp32-h9216-plain"),
+        _p(_BF16, 128, True, 0.0, True, 0.0, None, id="bf16-d128-plain"),
+        _p(_BF16, 6656, True, 1.0, True, 1.0, None, id="bf16-d6656-gemma"),
+        _p(_BF16, 9216, False, 0.0, False, 0.0, None, id="bf16-d9216-wless"),
+        _p(_BF16, 9216, True, 0.5, True, 1.0, "silu", id="bf16-d9216-silu"),
+        _p(_FP16, 128, False, 0.0, False, 0.0, None, id="fp16-d128-wless"),
+        _p(_FP16, 6656, True, 0.5, True, 1.0, "silu", id="fp16-d6656-silu"),
+        _p(_FP16, 9216, True, 1.0, True, 1.0, None, id="fp16-d9216-gemma"),
+        _p(_FP32, 6656, True, 0.0, True, 0.0, None, id="fp32-d6656-plain"),
+        _p(_FP32, 9216, True, 0.5, True, 1.0, "silu", id="fp32-d9216-silu"),
     ],
 )
-def test_rms_norm_residual_matches_reference(
+def test_rms_norm_input_norm_matches_reference(
     device: str,
     dtype: torch.dtype,
     hidden_dim: int,
-    has_weight: bool,
-    weight_offset: float,
+    in_w: bool,
+    in_off: float,
+    out_w: bool,
+    out_off: float,
     gate_mode: NormGateType | None,
 ) -> None:
-    torch.manual_seed(501 + hidden_dim)
+    torch.manual_seed(1500 + hidden_dim)
     x = torch.randn(2, 3, hidden_dim, device=device, dtype=dtype)
-    x_orig = x.clone()
-    residual = torch.randn_like(x)
-    residual_ref = residual.clone()
-    weight = torch.randn(hidden_dim, device=device, dtype=dtype) if has_weight else None
-    gate = torch.randn_like(x) if gate_mode is not None else None
-    gate_type: NormGateType = gate_mode if gate_mode is not None else "silu"
-
-    with torch.inference_mode():
-        actual = rms_norm(
-            x,
-            weight,
-            gate=gate,
-            gate_type=gate_type,
-            eps=1e-6,
-            weight_offset=weight_offset,
-            residual=residual,
-        )
-        expected = rms_norm_reference(
-            x,
-            weight,
-            gate=gate,
-            gate_type=gate_type,
-            eps=1e-6,
-            weight_offset=weight_offset,
-            residual=residual_ref,
-        )
-    rtol, atol = standard_dtype_tolerance(dtype)
-    assert actual.dtype is dtype
-    assert actual.device == x.device
-    torch.testing.assert_close(x, x_orig, rtol=0.0, atol=0.0)
-    torch.testing.assert_close(residual, residual_ref, rtol=0.0, atol=0.0)
-    torch.testing.assert_close(actual, expected, rtol=rtol, atol=atol)
-
-
-@pytest.mark.parametrize("device", _DEVICES)
-def test_rms_norm_residual_strided_alias_and_fallbacks(device: str) -> None:
-    torch.manual_seed(511)
-    # 4-D non-contiguous view mimicking packed slices [B, T, H, D].
-    packed = torch.randn(2, 7, 16 * 128 + 32 * 128, device=device, dtype=torch.bfloat16)
-    x_4d = packed[..., : 16 * 128].view(2, 7, 16, 128)
-    gate_4d = packed[..., 16 * 128 : 32 * 128].view(2, 7, 16, 128)
-    res_buf = torch.randn(2, 7, 32 * 128, device=device, dtype=torch.bfloat16)
-    res_4d = res_buf[..., : 16 * 128].view(2, 7, 16, 128)
-    assert not x_4d.is_contiguous()
-    assert not res_4d.is_contiguous()
-    w = torch.randn(128, device=device, dtype=torch.float32)
-
-    # 1-D vector, 5-D non-collapsible strided view, non-unit last-dim fallback, and neg x view.
-    x_1d = torch.randn(128, device=device, dtype=torch.bfloat16)
-    res_1d = torch.randn_like(x_1d)
-    x_5d = torch.randn(2, 3, 2, 4, 128, device=device, dtype=torch.bfloat16).transpose(1, 3)
-    res_5d = torch.randn(2, 3, 2, 4, 128, device=device, dtype=torch.bfloat16).transpose(1, 3)
-    x_last_strided = torch.randn(2, 5, 256, device=device, dtype=torch.bfloat16)[..., ::2]
-    res_last_strided = torch.randn(2, 5, 256, device=device, dtype=torch.bfloat16)[..., ::2]
-    res_neg_x = torch.randn(2, 7, 16, 128, device=device, dtype=torch.bfloat16)
-
-    with torch.inference_mode():
-        for inp, res, gate in (
-            (x_4d, res_4d, gate_4d),
-            (x_1d, res_1d, None),
-            (x_5d, res_5d, None),
-            (x_last_strided, res_last_strided, None),
-            (torch._neg_view(x_4d), res_neg_x, torch._neg_view(gate_4d)),
-        ):
-            res_ref = res.clone()
-            actual = rms_norm(inp, w, gate=gate, gate_type="sigmoid", residual=res)
-            expected = rms_norm_reference(inp, w, gate=gate, gate_type="sigmoid", residual=res_ref)
-            torch.testing.assert_close(res, res_ref, rtol=0.0, atol=0.0)
-            torch.testing.assert_close(actual, expected, rtol=1e-2, atol=1e-2)
-
-        # Identical alias (residual is x) across single-pass and two-pass widths.
-        for dim in (128, 9216):
-            alias_x = torch.randn(2, 3, dim, device=device, dtype=torch.bfloat16)
-            alias_ref = alias_x.clone()
-            alias_w = torch.randn(dim, device=device, dtype=torch.bfloat16)
-            actual_a = rms_norm(alias_x, alias_w, weight_offset=1.0, residual=alias_x)
-            expected_a = rms_norm_reference(
-                alias_ref, alias_w, weight_offset=1.0, residual=alias_ref
-            )
-            torch.testing.assert_close(alias_x, alias_ref, rtol=0.0, atol=0.0)
-            torch.testing.assert_close(actual_a, expected_a, rtol=1e-2, atol=1e-2)
-
-        # Non-overlapping interleaved strided views succeed on both CPU and GPU.
-        inter_buf = torch.randn(64, device=device, dtype=torch.bfloat16)
-        for inter_shape, inter_strides in (
-            ((3, 2), (2, 3)),
-            ((3, 2, 4), (8, 12, 1)),
-            ((2, 2, 2), (2, 3, 6)),
-        ):
-            res_inter = torch.as_strided(inter_buf, inter_shape, inter_strides)
-            res_inter_ref = res_inter.clone()
-            x_inter = torch.randn(inter_shape, device=device, dtype=torch.bfloat16)
-            w_inter = torch.randn(inter_shape[-1], device=device, dtype=torch.bfloat16)
-            out_inter = rms_norm(x_inter, w_inter, residual=res_inter)
-            exp_inter = rms_norm_reference(x_inter, w_inter, residual=res_inter_ref)
-            torch.testing.assert_close(res_inter, res_inter_ref, rtol=0.0, atol=0.0)
-            torch.testing.assert_close(out_inter, exp_inter, rtol=1e-2, atol=1e-2)
-
-
-@pytest.mark.parametrize("device", _DEVICES)
-def test_rms_norm_residual_compile_fullgraph_dynamic(device: str) -> None:
-    dims = (128, 5120, 9216) if device == "cuda" else (128,)
-    backend = "inductor" if device == "cuda" else "aot_eager"
-    for dim in dims:
-        torch.compiler.reset()
-        w = torch.randn(dim, device=device, dtype=torch.bfloat16)
-
-        def run(inp: torch.Tensor, res: torch.Tensor, w_: torch.Tensor = w) -> torch.Tensor:
-            return rms_norm(inp, w_, weight_offset=1.0, residual=res)
-
-        counter = CompileCounterWithBackend(backend)
-        compiled = torch.compile(run, backend=counter, fullgraph=True, dynamic=True)
-
-        with torch.no_grad():
-            for shape in ((2, 3, dim), (3, 5, dim)):
-                x = torch.randn(shape, device=device, dtype=torch.bfloat16)
-                x_orig = x.clone()
-                res = torch.randn(shape, device=device, dtype=torch.bfloat16)
-                res_ref = res.clone()
-                actual = compiled(x, res)
-                expected = rms_norm_reference(x, w, weight_offset=1.0, residual=res_ref)
-                torch.testing.assert_close(x, x_orig, rtol=0.0, atol=0.0)
-                torch.testing.assert_close(res, res_ref, rtol=0.0, atol=0.0)
-                torch.testing.assert_close(actual, expected, rtol=1e-2, atol=1e-2)
-        assert counter.frame_count == 1
-
-    # Verify residual=None never falsely marks x as mutated under torch.compile.
-    torch.compiler.reset()
-    w0 = torch.randn(128, device=device, dtype=torch.bfloat16)
-    counter_ro = CompileCounterWithBackend(backend)
-    compiled_ro = torch.compile(
-        lambda inp: rms_norm(inp, w0, weight_offset=1.0),
-        backend=counter_ro,
-        fullgraph=True,
-        dynamic=True,
+    iw = torch.randn(hidden_dim, device=device, dtype=dtype) if in_w else None
+    ow = torch.randn(hidden_dim, device=device, dtype=dtype) if out_w else None
+    _check_rms_norm_parity(
+        x,
+        ow,
+        gate=torch.randn_like(x) if gate_mode is not None else None,
+        gate_type="silu" if gate_mode is None else gate_mode,
+        eps=1e-6,
+        weight_offset=out_off,
+        residual=torch.randn_like(x),
+        input_norm=Norm.rms(iw, eps=1e-5, weight_offset=in_off),
+        expected_launch="exact",
+        exact_residual=False,
+        check_x_unchanged=True,
     )
-    with torch.no_grad():
-        x_ro = torch.randn(2, 4, 128, device=device, dtype=torch.bfloat16)
-        x_ro_orig = x_ro.clone()
-        out_ro = compiled_ro(x_ro)
-        torch.testing.assert_close(x_ro, x_ro_orig, rtol=0.0, atol=0.0)
-        torch.testing.assert_close(
-            out_ro, rms_norm_reference(x_ro, w0, weight_offset=1.0), rtol=1e-2, atol=1e-2
+
+
+# ---------------------------------------------------------------------------
+# Strided views, aliasing, fallbacks, autograd, and empty edges
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_rms_norm_strided_alias_and_fallbacks(device: str) -> None:
+    def _r(*shape: int, dtype: torch.dtype = _BF16) -> torch.Tensor:
+        return torch.randn(shape, device=device, dtype=dtype)
+
+    torch.manual_seed(411)
+    packed = _r(2, 7, 48 * 128)
+    x_4d = packed[..., : 16 * 128].view(2, 7, 16, 128)
+    g_4d = packed[..., 16 * 128 : 32 * 128].view(2, 7, 16, 128)
+    res_4d = _r(2, 7, 32 * 128)[..., : 16 * 128].view(2, 7, 16, 128)
+    assert (x_4d.is_contiguous(), res_4d.is_contiguous()) == (False, False)
+    w = _r(128, dtype=_FP32)
+
+    views = (
+        (x_4d, res_4d, g_4d),
+        (_r(128), _r(128), None),
+        (_r(2, 3, 2, 4, 128).transpose(1, 3), _r(2, 3, 2, 4, 128).transpose(1, 3), None),
+        (_r(2, 5, 256)[..., ::2], _r(2, 5, 256)[..., ::2], None),
+        (torch._neg_view(x_4d), _r(2, 7, 16, 128), torch._neg_view(g_4d)),
+    )
+    for inp, res, gate in views:
+        _check_rms_norm_parity(inp, w, gate=gate, gate_type="sigmoid")
+        _check_rms_norm_parity(inp, w, gate=gate, gate_type="sigmoid", residual=res)
+
+    for dim in (128, 9216):
+        ax, buf = _r(2, 3, dim), _r(2, dim)
+        _check_rms_norm_parity(ax, _r(dim), weight_offset=1.0, residual=ax)
+        _check_rms_norm_parity(
+            buf,
+            _r(dim),
+            residual=buf,
+            input_norm=Norm.rms(_r(dim), eps=1e-5, weight_offset=1.0),
+            exact_residual=False,
         )
-    assert counter_ro.frame_count == 1
 
+    inter_buf = _r(64)
+    for shape, strides in (((3, 2), (2, 3)), ((3, 2, 4), (8, 12, 1)), ((2, 2, 2), (2, 3, 6))):
+        _check_rms_norm_parity(
+            _r(*shape), _r(shape[-1]), residual=torch.as_strided(inter_buf, shape, strides)
+        )
 
-@pytest.mark.gpu
-@_gpu
-def test_rms_norm_cudagraph_and_noncurrent_device() -> None:
-    shape = (2, 4, 48, 128)
-    w = torch.randn(128, device="cuda", dtype=torch.bfloat16)
-    static_x = torch.randn(shape, device="cuda", dtype=torch.bfloat16)
-    static_g = torch.randn(shape, device="cuda", dtype=torch.bfloat16)
-    static_h = torch.randn(shape, device="cuda", dtype=torch.bfloat16)
-
-    with torch.inference_mode():
-        _ = rms_norm(static_x, w, gate=static_g, gate_type="sigmoid")
-        _ = rms_norm(static_x, w, gate=static_g, gate_type="sigmoid", residual=static_h.clone())
-        torch.cuda.synchronize()
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            cg_out = rms_norm(static_x, w, gate=static_g, gate_type="sigmoid")
-        graph_res = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph_res):
-            cg_res_out = rms_norm(
-                static_x, w, gate=static_g, gate_type="sigmoid", residual=static_h
-            )
-
-        new_x = torch.randn_like(static_x)
-        new_g = torch.randn_like(static_g)
-        new_h = torch.randn_like(static_h)
-        static_x.copy_(new_x)
-        static_g.copy_(new_g)
-        static_h.copy_(new_h)
-        graph.replay()
-        graph_res.replay()
-        torch.cuda.synchronize()
-        ref = rms_norm_reference(new_x, w, gate=new_g, gate_type="sigmoid")
-        torch.testing.assert_close(cg_out, ref, rtol=1e-2, atol=1e-2)
-        h_ref = new_h.clone()
-        res_ref = rms_norm_reference(new_x, w, gate=new_g, gate_type="sigmoid", residual=h_ref)
-        torch.testing.assert_close(static_h, h_ref, rtol=0.0, atol=0.0)
-        torch.testing.assert_close(cg_res_out, res_ref, rtol=1e-2, atol=1e-2)
-
-    if torch.cuda.device_count() >= 2:
-        with torch.cuda.device(0):
-            dev1 = torch.device("cuda", 1)
-            x1 = torch.randn(shape, device=dev1, dtype=torch.bfloat16)
-            g1 = torch.randn(shape, device=dev1, dtype=torch.bfloat16)
-            h1 = torch.randn(shape, device=dev1, dtype=torch.bfloat16)
-            h1_ref = h1.clone()
-            w1 = torch.randn(128, device=dev1, dtype=torch.bfloat16)
-            with torch.inference_mode():
-                y1 = rms_norm(x1, w1, gate=g1, gate_type="silu", residual=h1)
-                y1_ref = rms_norm_reference(x1, w1, gate=g1, gate_type="silu", residual=h1_ref)
-            assert torch.cuda.current_device() == 0
-            assert y1.device == dev1
-            torch.testing.assert_close(h1, h1_ref, rtol=0.0, atol=0.0)
-            torch.testing.assert_close(y1, y1_ref, rtol=1e-2, atol=1e-2)
+    _check_rms_norm_parity(_r(2, 6, 4, 256)[:, ::2], _r(8, 512)[::2, ::2], weight_offset=1.0)
+    xg, wg = _r(2, 4, 256), _r(4, 256)
+    gg = torch.randn_like(xg)
+    for w_opt in (wg, None):
+        _check_rms_norm_parity(xg, w_opt, gate=gg, gate_type="silu", norm_before_gate=False)
+    _check_rms_norm_parity(
+        xg,
+        wg,
+        residual=torch.randn_like(xg),
+        input_norm=Norm.rms(_r(256), eps=1e-5, weight_offset=1.0),
+        exact_residual=False,
+    )
+    for dim in (256, 9216):
+        xd = _r(2, dim)
+        _check_rms_norm_parity(
+            xd,
+            _r(dim),
+            gate=torch.randn_like(xd),
+            gate_type="sigmoid",
+            norm_before_gate=False,
+            eps=1e-6,
+            weight_offset=1.0,
+            residual=torch.randn_like(xd),
+            input_norm=Norm.rms(_r(dim * 2)[::2], eps=1e-5, weight_offset=1.0),
+            expected_launch="exact",
+            exact_residual=False,
+        )
+    _check_rms_norm_parity(
+        _r(2, 3, 256)[..., ::2],
+        _r(128, dtype=_FP32),
+        residual=_r(2, 3, 256)[..., ::2],
+        input_norm=Norm.rms(torch._neg_view(_r(128, dtype=_FP32)), eps=1e-5),
+        exact_residual=False,
+    )
 
 
 @pytest.mark.gpu
 @_gpu
 def test_rms_norm_autograd_and_empty_edges() -> None:
-    x = torch.randn(2, 4, 64, device="cuda", dtype=torch.float32, requires_grad=True)
-    w = torch.randn(64, device="cuda", dtype=torch.float32, requires_grad=True)
-    g = torch.randn(2, 4, 64, device="cuda", dtype=torch.float32, requires_grad=True)
-    x_ref = x.detach().clone().requires_grad_(True)
-    w_ref = w.detach().clone().requires_grad_(True)
-    g_ref = g.detach().clone().requires_grad_(True)
+    def _rg(*shape: int) -> torch.Tensor:
+        return torch.randn(shape, device="cuda", dtype=_FP32, requires_grad=True)
 
-    rms_norm(x, w, gate=g, gate_type="sigmoid", weight_offset=1.0).sum().backward()
-    rms_norm_reference(
-        x_ref, w_ref, gate=g_ref, gate_type="sigmoid", weight_offset=1.0
-    ).sum().backward()
-    assert x.grad is not None
-    assert x_ref.grad is not None
-    assert w.grad is not None
-    assert w_ref.grad is not None
-    assert g.grad is not None
-    assert g_ref.grad is not None
-    torch.testing.assert_close(x.grad, x_ref.grad, rtol=1e-5, atol=1e-5)
-    torch.testing.assert_close(w.grad, w_ref.grad, rtol=1e-5, atol=1e-5)
-    torch.testing.assert_close(g.grad, g_ref.grad, rtol=1e-5, atol=1e-5)
+    for gtype, nbg, shape, grad_tol in (
+        ("sigmoid", True, (2, 4, 64), 1e-5),
+        ("silu", False, (2, 3, 128), 1e-4),
+        ("sigmoid", False, (2, 3, 128), 1e-4),
+    ):
+        x, w, g = _rg(*shape), _rg(shape[-1]), _rg(*shape)
+        xr, wr, gr = (t.detach().clone().requires_grad_(True) for t in (x, w, g))
+        grad_out = torch.ones_like(x) if nbg else torch.randn_like(x)
+        kw: dict[str, Any] = {"gate_type": gtype, "weight_offset": 1.0, "norm_before_gate": nbg}
+        ya, yr = rms_norm(x, w, gate=g, **kw), rms_norm_reference(xr, wr, gate=gr, **kw)
+        torch.testing.assert_close(ya, yr, rtol=1e-5, atol=1e-5)
+        ya.backward(grad_out)
+        yr.backward(grad_out)
+        for got, ref in ((x.grad, xr.grad), (w.grad, wr.grad), (g.grad, gr.grad)):
+            assert got is not None
+            assert ref is not None
+            torch.testing.assert_close(got, ref, rtol=grad_tol, atol=grad_tol)
+
+    xg, wg = _rg(2, 4, 128), _rg(4, 128)
+    rms_norm(xg, wg, weight_offset=1.0).sum().backward()
+    assert (xg.grad is not None, wg.grad is not None) == (True, True)
+
+    empty_y = rms_norm(torch.empty((2, 0, 128), device="cuda", dtype=_BF16))
+    assert (empty_y.shape, empty_y.requires_grad) == ((2, 0, 128), False)
+    assert rms_norm(
+        torch.empty((2, 0, 64), device="cuda", dtype=_BF16),
+        torch.randn(64, device="cuda", dtype=_BF16),
+        residual=torch.empty((2, 0, 64), device="cuda", dtype=_BF16),
+    ).shape == (2, 0, 64)
+
+    for x_shape, x_dt, x_grad, with_g in (
+        ((0, 64), _BF16, True, True),
+        ((0, 64), _FP32, False, False),
+        ((2, 0), _FP32, True, False),
+    ):
+        xe = torch.empty(x_shape, device="cuda", dtype=x_dt, requires_grad=x_grad)
+        we = _rg(x_shape[-1])
+        ge = torch.empty(x_shape, device="cuda", dtype=x_dt, requires_grad=True) if with_g else None
+        ye = rms_norm(xe, we, gate=ge, gate_type="sigmoid")
+        assert (ye.requires_grad, ye.grad_fn is not None) == (True, True)
+        ye.sum().backward()
+        assert we.grad is not None
+        torch.testing.assert_close(we.grad, torch.zeros_like(we))
+        if x_grad:
+            assert xe.grad is not None
+            assert xe.grad.shape == x_shape
+        if ge is not None:
+            assert ge.grad is not None
+            assert ge.grad.shape == x_shape
+
+
+# ---------------------------------------------------------------------------
+# torch.compile(fullgraph=True, dynamic=True), CUDA Graphs, multi-GPU, & TTIR
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_rms_norm_compile_fullgraph_dynamic(device: str) -> None:
+    torch.manual_seed(1455)
+
+    def _r(*shape: int) -> torch.Tensor:
+        return torch.randn(shape, device=device, dtype=_BF16)
+
+    def _check(
+        shapes: Sequence[tuple[int, ...]],
+        fn: Callable[..., torch.Tensor],
+        ref_fn: Callable[..., torch.Tensor],
+        *,
+        kind: str = "x",
+        dynamic: bool = True,
+        res_tol: float = 0.0,
+    ) -> None:
+        with _single_frame_compile(fn, dynamic=dynamic) as compiled, torch.no_grad():
+            for shape in shapes:
+                x = _r(*shape)
+                x_orig = x.clone()
+                if kind == "x_gate":
+                    g = _r(*shape)
+                    torch.testing.assert_close(compiled(x, g), ref_fn(x, g), rtol=1e-2, atol=1e-2)
+                elif kind == "x_res":
+                    r = _r(*shape)
+                    r_ref = r.clone()
+                    got, exp = compiled(x, r), ref_fn(x, r_ref)
+                    torch.testing.assert_close(x, x_orig, rtol=0.0, atol=0.0)
+                    torch.testing.assert_close(r, r_ref, rtol=res_tol, atol=res_tol)
+                    torch.testing.assert_close(got, exp, rtol=1e-2, atol=1e-2)
+                else:
+                    torch.testing.assert_close(compiled(x), ref_fn(x), rtol=1e-2, atol=1e-2)
+                    torch.testing.assert_close(x, x_orig, rtol=0.0, atol=0.0)
+
+    w128 = _r(128)
+    _check(
+        ((2, 5, 32, 128), (3, 7, 32, 128)),
+        lambda x, g: rms_norm(x, w128, gate=g, gate_type="sigmoid"),
+        lambda x, g: rms_norm_reference(x, w128, gate=g, gate_type="sigmoid"),
+        kind="x_gate",
+    )
+    _check(
+        ((2, 4, 16, 128),),
+        lambda x, g: rms_norm(
+            torch._neg_view(x), w128, gate=torch._neg_view(g), gate_type="sigmoid"
+        ),
+        lambda x, g: rms_norm_reference(-x, w128, gate=-g, gate_type="sigmoid"),
+        kind="x_gate",
+        dynamic=False,
+    )
+    for dim in (128, 5120, 9216):
+        wd = _r(dim)
+        _check(
+            ((2, 3, dim), (3, 5, dim)),
+            lambda x, r, _w=wd: rms_norm(x, _w, weight_offset=1.0, residual=r),
+            lambda x, r, _w=wd: rms_norm_reference(x, _w, weight_offset=1.0, residual=r),
+            kind="x_res",
+        )
+    _check(
+        ((2, 4, 128),),
+        lambda x: rms_norm(x, w128, weight_offset=1.0),
+        lambda x: rms_norm_reference(x, w128, weight_offset=1.0),
+    )
+    wg = _r(4, 2048)
+    _check(
+        ((2, 4, 2048), (5, 4, 2048)),
+        lambda x, r: rms_norm(x, wg, weight_offset=1.0, residual=r),
+        lambda x, r: rms_norm_reference(x, wg, weight_offset=1.0, residual=r),
+        kind="x_res",
+        res_tol=1e-2,
+    )
+    for dim in (256, 9216):
+        wc, in_cfg = _r(dim), Norm.rms(_r(dim), eps=1e-5, weight_offset=1.0)
+        _check(
+            ((2, dim), (5, dim)),
+            lambda x, g, _w=wc: rms_norm(
+                x, _w, gate=g, gate_type="silu", weight_offset=1.0, norm_before_gate=False
+            ),
+            lambda x, g, _w=wc: rms_norm_reference(
+                x, _w, gate=g, gate_type="silu", weight_offset=1.0, norm_before_gate=False
+            ),
+            kind="x_gate",
+        )
+        _check(
+            ((2, dim), (5, dim)),
+            lambda x, r, _w=wc, _in=in_cfg: rms_norm(
+                x, _w, eps=1e-5, weight_offset=1.0, residual=r, input_norm=_in
+            ),
+            lambda x, r, _w=wc, _in=in_cfg: rms_norm_reference(
+                x, _w, eps=1e-5, weight_offset=1.0, residual=r, input_norm=_in
+            ),
+            kind="x_res",
+            res_tol=1e-2,
+        )
 
 
 @pytest.mark.gpu
 @_gpu
-def test_rms_norm_empty_edges_gpu() -> None:
-    # Empty tensor edges (non-grad and residual).
-    empty_y = rms_norm(torch.empty((2, 0, 128), device="cuda", dtype=torch.bfloat16))
-    assert empty_y.shape == (2, 0, 128)
-    assert not empty_y.requires_grad
-    empty_x = torch.empty((2, 0, 64), device="cuda", dtype=torch.bfloat16)
-    empty_h = torch.empty((2, 0, 64), device="cuda", dtype=torch.bfloat16)
-    empty_w = torch.randn(64, device="cuda", dtype=torch.bfloat16)
-    assert rms_norm(empty_x, empty_w, residual=empty_h).shape == (2, 0, 64)
+def test_rms_norm_cudagraph_and_noncurrent_device() -> None:
+    torch.manual_seed(756)
 
-    # Empty autograd connectivity on GPU.
-    x_e = torch.empty((0, 64), device="cuda", dtype=torch.bfloat16, requires_grad=True)
-    w_e = torch.randn(64, device="cuda", dtype=torch.float32, requires_grad=True)
-    g_e = torch.empty((0, 64), device="cuda", dtype=torch.bfloat16, requires_grad=True)
-    y_e = rms_norm(x_e, w_e, gate=g_e, gate_type="sigmoid")
-    assert y_e.requires_grad
-    assert y_e.grad_fn is not None
-    y_e.sum().backward()
-    assert x_e.grad is not None
-    assert x_e.grad.shape == (0, 64)
-    assert w_e.grad is not None
-    torch.testing.assert_close(w_e.grad, torch.zeros_like(w_e))
-    assert g_e.grad is not None
-    assert g_e.grad.shape == (0, 64)
+    def _r(*shape: int, dev: str | torch.device = "cuda") -> torch.Tensor:
+        return torch.randn(shape, device=dev, dtype=_BF16)
 
-    w_only = torch.randn(64, device="cuda", dtype=torch.float32, requires_grad=True)
-    y_w = rms_norm(torch.empty((0, 64), device="cuda", dtype=torch.float32), w_only)
-    assert y_w.requires_grad
-    assert y_w.grad_fn is not None
-    y_w.sum().backward()
-    assert w_only.grad is not None
-    torch.testing.assert_close(w_only.grad, torch.zeros_like(w_only))
-
-    x_d0 = torch.empty((2, 0), device="cuda", dtype=torch.float32, requires_grad=True)
-    w_d0 = torch.empty((0,), device="cuda", dtype=torch.float32, requires_grad=True)
-    y_d0 = rms_norm(x_d0, w_d0)
-    assert y_d0.requires_grad
-    y_d0.sum().backward()
-    assert x_d0.grad is not None
-    assert x_d0.grad.shape == (2, 0)
-    assert w_d0.grad is not None
-    assert w_d0.grad.shape == (0,)
-
-
-def test_rms_norm_validation_meta_and_cpu_rejection() -> None:
-    # Meta device propagation (with and without autograd).
-    meta_y = rms_norm(torch.empty((2, 3, 128), device="meta", dtype=torch.bfloat16))
-    assert meta_y.device.type == "meta"
-    assert meta_y.shape == (2, 3, 128)
-    assert not meta_y.requires_grad
-    for meta_shape in ((2, 3, 64), (0, 64)):
-        mx = torch.empty(meta_shape, device="meta", dtype=torch.float32, requires_grad=True)
-        mw = torch.empty((64,), device="meta", dtype=torch.float32, requires_grad=True)
-        my = rms_norm(mx, mw)
-        assert my.device.type == "meta"
-        assert my.shape == meta_shape
-        assert my.requires_grad
-        assert my.grad_fn is not None
-
-    # Reference empty autograd connectivity stays covered on CPU.
-    x_e = torch.empty((0, 64), dtype=torch.bfloat16, requires_grad=True)
-    w_e = torch.randn(64, dtype=torch.float32, requires_grad=True)
-    g_e = torch.empty((0, 64), dtype=torch.bfloat16, requires_grad=True)
-    y_e = rms_norm_reference(x_e, w_e, gate=g_e, gate_type="sigmoid")
-    y_e.sum().backward()
-    assert w_e.grad is not None
-    torch.testing.assert_close(w_e.grad, torch.zeros_like(w_e))
-
-    # Validation errors.
-    with pytest.raises(TypeError, match=r"torch\.Tensor"):
-        rms_norm([1.0])  # type: ignore[arg-type]
-    with pytest.raises(ValueError, match="weight_offset"):
-        rms_norm(torch.randn(2, 64), None, weight_offset=1.0)
-    with pytest.raises(ValueError, match="gate_type"):
-        rms_norm(torch.randn(2, 64), gate=torch.randn(2, 64), gate_type="relu")  # type: ignore[arg-type]
-    with pytest.raises(ValueError, match="non-negative"):
-        rms_norm(torch.randn(2, 64), eps=-1e-6)
-    with pytest.raises(ValueError, match="gate shape"):
-        rms_norm(torch.randn(2, 64), gate=torch.randn(2, 32))
-
-    # CPU runtime execution is rejected.
-    with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
-        rms_norm(torch.randn(2, 64), torch.ones(64))
-
-
-def test_rms_norm_residual_validation_meta_and_cpu_rejection() -> None:
-    x = torch.randn(4, 64, dtype=torch.bfloat16)
-    h = torch.randn(4, 64, dtype=torch.bfloat16)
-    h_orig = h.clone()
-    h_version = h._version
-    w = torch.randn(64, dtype=torch.bfloat16)
-
-    # Meta edge propagates shape/dtype cleanly without a GPU.
-    meta_x = torch.empty((2, 3, 128), device="meta", dtype=torch.bfloat16)
-    meta_h = torch.empty((2, 3, 128), device="meta", dtype=torch.bfloat16)
-    meta_y = rms_norm(meta_x, residual=meta_h)
-    assert meta_y.device.type == "meta"
-    assert meta_y.shape == (2, 3, 128)
-
-    # Validation errors must never mutate residual.
-    with pytest.raises(TypeError, match=r"torch\.Tensor"):
-        rms_norm(x, w, residual=[1.0])  # type: ignore[arg-type]
-    with pytest.raises(ValueError, match="residual shape"):
-        rms_norm(x, w, residual=torch.randn(2, 64, dtype=torch.bfloat16))
-    with pytest.raises(ValueError, match="residual dtype"):
-        rms_norm(x, w, residual=torch.randn(4, 64, dtype=torch.float32))
-    with pytest.raises(ValueError, match="negated or conjugated"):
-        rms_norm(x, w, residual=torch._neg_view(h))
-    with pytest.raises(ValueError, match="broadcast or negative strides"):
-        rms_norm(x, w, residual=h[:1].expand(4, 64))
-
-    # Autograd rejected whenever residual is supplied.
-    with pytest.raises(RuntimeError, match="autograd"):
-        rms_norm(x.clone().requires_grad_(True), w, residual=h)
-    with pytest.raises(RuntimeError, match="autograd"):
-        rms_norm(x, w, residual=h.clone().requires_grad_(True))
-    with pytest.raises(RuntimeError, match="autograd"):
-        rms_norm(x, w.clone().requires_grad_(True), residual=h)
-
-    # Mutating an inference tensor outside inference_mode fails before mutation.
-    with torch.inference_mode():
-        inf_h = torch.randn(4, 64, dtype=torch.bfloat16)
-    inf_h_orig = inf_h.clone()
-    with pytest.raises(RuntimeError, match="InferenceMode"):
-        rms_norm(x, w, residual=inf_h)
-    torch.testing.assert_close(inf_h, inf_h_orig, rtol=0.0, atol=0.0)
-
-    # CPU runtime execution is rejected before mutating residual.
-    with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
-        rms_norm(x, w, weight_offset=1.0, residual=h)
-    torch.testing.assert_close(h, h_orig, rtol=0.0, atol=0.0)
-    assert h._version == h_version
-
-
-@pytest.mark.parametrize("device", _DEVICES)
-@pytest.mark.parametrize(
-    ("dtype", "num_groups", "hidden_dim", "weight_offset", "gate_mode", "with_residual"),
-    [
-        pytest.param(torch.bfloat16, 2, 2048, 0.0, None, False, id="bf16-g2-h2048-plain"),
-        pytest.param(torch.bfloat16, 4, 2560, 1.0, None, True, id="bf16-g4-h2560-zero-res"),
-        pytest.param(torch.bfloat16, 4, 5120, 1.0, "silu", True, id="bf16-g4-h5120-silu-res"),
-        pytest.param(torch.bfloat16, 2, 9216, 0.0, "sigmoid", False, id="bf16-g2-h9216-sig"),
-        pytest.param(torch.bfloat16, 2, 9216, 1.0, "silu", True, id="bf16-g2-h9216-silu-res"),
-        pytest.param(torch.float16, 2, 2048, 1.0, "silu", True, id="fp16-g2-h2048-silu-res"),
-        pytest.param(torch.float16, 4, 5120, 0.0, "sigmoid", False, id="fp16-g4-h5120-sig"),
-        pytest.param(torch.float16, 2, 9216, 0.0, None, False, id="fp16-g2-h9216-plain"),
-        pytest.param(torch.float32, 4, 2560, 0.0, "sigmoid", False, id="fp32-g4-h2560-sig"),
-        pytest.param(torch.float32, 2, 9216, 1.0, None, True, id="fp32-g2-h9216-zero-res"),
-    ],
-)
-def test_rms_norm_grouped_2d_weight_matches_reference(
-    device: str,
-    dtype: torch.dtype,
-    num_groups: int,
-    hidden_dim: int,
-    weight_offset: float,
-    gate_mode: NormGateType | None,
-    with_residual: bool,
-) -> None:
-    torch.manual_seed(601 + num_groups * 100 + hidden_dim)
-    x = torch.randn(2, 3, num_groups, hidden_dim, device=device, dtype=dtype)
-    weight = torch.randn(num_groups, hidden_dim, device=device, dtype=dtype)
-    gate = torch.randn_like(x) if gate_mode is not None else None
-    res = torch.randn_like(x) if with_residual else None
-    res_ref = res.clone() if res is not None else None
-    with torch.inference_mode():
-        y = rms_norm(
-            x,
-            weight,
-            gate=gate,
-            gate_type="silu" if gate_mode is None else gate_mode,
-            eps=1e-6,
-            weight_offset=weight_offset,
-            residual=res,
+    def _check_graph(
+        shape: tuple[int, ...],
+        w: torch.Tensor,
+        *,
+        with_gate: bool = False,
+        with_res: bool = True,
+        res_tol: float = 0.0,
+        **kw: Any,
+    ) -> None:
+        sx, nx = _r(*shape), _r(*shape)
+        sg, sr = (torch.randn_like(sx) if f else None for f in (with_gate, with_res))
+        ng, nr = (torch.randn_like(sx) if f else None for f in (with_gate, with_res))
+        nr_ref = None if nr is None else nr.clone()
+        reloads = [
+            (a, b) for a, b in ((sx, nx), (sg, ng), (sr, nr)) if a is not None and b is not None
+        ]
+        out = _graph_replay(
+            lambda: rms_norm(sx, w, gate=sg, residual=sr, **kw),
+            reloads,
+            warmup=lambda: rms_norm(
+                sx, w, gate=sg, residual=None if sr is None else sr.clone(), **kw
+            ),
         )
-        y_ref = rms_norm_reference(
-            x,
-            weight,
-            gate=gate,
-            gate_type="silu" if gate_mode is None else gate_mode,
-            eps=1e-6,
-            weight_offset=weight_offset,
-            residual=res_ref,
+        torch.testing.assert_close(
+            out, rms_norm_reference(nx, w, gate=ng, residual=nr_ref, **kw), rtol=1e-2, atol=1e-2
         )
-    rtol, atol = standard_dtype_tolerance(dtype)
-    torch.testing.assert_close(y, y_ref, rtol=rtol, atol=atol)
-    if res is not None and res_ref is not None:
-        torch.testing.assert_close(res, res_ref, rtol=rtol, atol=atol)
+        if sr is not None and nr_ref is not None:
+            torch.testing.assert_close(sr, nr_ref, rtol=res_tol, atol=res_tol)
 
-
-@pytest.mark.parametrize("device", _DEVICES)
-def test_rms_norm_grouped_strided_and_autograd(device: str) -> None:
-    torch.manual_seed(750)
-    # Strided 2-D weight + strided input views + autograd on grouped weight.
-    x_buf = torch.randn(2, 6, 4, 256, device=device, dtype=torch.bfloat16)
-    x_strided = x_buf[:, ::2]
-    w_buf = torch.randn(8, 512, device=device, dtype=torch.bfloat16)
-    w_strided = w_buf[::2, ::2]
+    w128, w2k = _r(128), _r(2048)
     with torch.inference_mode():
-        y_s = rms_norm(x_strided, w_strided, weight_offset=1.0)
-        y_s_ref = rms_norm_reference(x_strided, w_strided, weight_offset=1.0)
-    torch.testing.assert_close(y_s, y_s_ref, rtol=1e-2, atol=1e-2)
-
-    # Read-only grouped autograd preserves gradients for x and 2-D weight.
-    xg = torch.randn(2, 4, 128, device=device, dtype=torch.float32, requires_grad=True)
-    wg = torch.randn(4, 128, device=device, dtype=torch.float32, requires_grad=True)
-    yg = rms_norm(xg, wg, weight_offset=1.0)
-    yg.sum().backward()
-    assert xg.grad is not None
-    assert wg.grad is not None
-
-
-@pytest.mark.parametrize("device", _DEVICES)
-def test_rms_norm_grouped_compile_graph_and_device(device: str) -> None:
-    torch.manual_seed(755)
-    # Full-graph dynamic torch.compile for grouped 2-D weight + single-stream residual.
-    torch.compiler.reset()
-    counter = CompileCounterWithBackend("inductor")
-    w_q4 = torch.randn(4, 2048, device=device, dtype=torch.bfloat16)
-
-    def _grouped_norm(blk: torch.Tensor, res: torch.Tensor) -> torch.Tensor:
-        return rms_norm(blk, w_q4, weight_offset=1.0, residual=res)
-
-    compiled = torch.compile(_grouped_norm, backend=counter, fullgraph=True, dynamic=True)
-    with torch.inference_mode():
-        for m in (2, 5):
-            bx = torch.randn(m, 4, 2048, device=device, dtype=torch.bfloat16)
-            br = torch.randn(m, 4, 2048, device=device, dtype=torch.bfloat16)
-            br_ref = br.clone()
-            yc = compiled(bx, br)
-            ye = _grouped_norm(bx, br_ref)
-            torch.testing.assert_close(yc, ye, rtol=1e-2, atol=1e-2)
-            torch.testing.assert_close(br, br_ref, rtol=1e-2, atol=1e-2)
-    assert counter.frame_count == 1
+        _check_graph((2, 4, 48, 128), w128, with_gate=True, with_res=False, gate_type="sigmoid")
+        _check_graph((2, 4, 48, 128), w128, with_gate=True, with_res=True, gate_type="sigmoid")
+        _check_graph((4, 4, 2048), _r(4, 2048), res_tol=1e-2, weight_offset=1.0)
+        _check_graph((3, 2048), w2k, with_gate=True, norm_before_gate=False)
+        _check_graph(
+            (3, 2048), w2k, res_tol=1e-2, input_norm=Norm.rms(_r(2048), eps=1e-5, weight_offset=1.0)
+        )
 
     if torch.cuda.device_count() >= 2:
         with torch.cuda.device(0):
             dev1 = torch.device("cuda", 1)
-            x1 = torch.randn(2, 4, 256, device=dev1, dtype=torch.bfloat16)
-            w1 = torch.randn(4, 256, device=dev1, dtype=torch.bfloat16)
+            x1 = _r(2, 4, 48, 128, dev=dev1)
+            g1, h1, w1 = torch.randn_like(x1), torch.randn_like(x1), _r(128, dev=dev1)
+            h1_ref = h1.clone()
             with torch.inference_mode():
-                y1 = rms_norm(x1, w1, weight_offset=1.0)
-            assert torch.cuda.current_device() == 0
-            assert y1.device == dev1
+                y1 = rms_norm(x1, w1, gate=g1, gate_type="silu", residual=h1)
+                y1_ref = rms_norm_reference(x1, w1, gate=g1, gate_type="silu", residual=h1_ref)
+                y1_g = rms_norm(_r(2, 4, 256, dev=dev1), _r(4, 256, dev=dev1), weight_offset=1.0)
+            assert (torch.cuda.current_device(), y1.device, y1_g.device) == (0, dev1, dev1)
+            torch.testing.assert_close(h1, h1_ref, rtol=0.0, atol=0.0)
+            torch.testing.assert_close(y1, y1_ref, rtol=1e-2, atol=1e-2)
 
 
-@pytest.mark.parametrize("device", _DEVICES)
-def test_rms_norm_grouped_cudagraph_replay(device: str) -> None:
-    torch.manual_seed(756)
-    w_q4 = torch.randn(4, 2048, device=device, dtype=torch.bfloat16)
-
-    def _grouped_norm(blk: torch.Tensor, res: torch.Tensor) -> torch.Tensor:
-        return rms_norm(blk, w_q4, weight_offset=1.0, residual=res)
-
-    with torch.inference_mode():
-        gx = torch.randn(4, 4, 2048, device=device, dtype=torch.bfloat16)
-        gr = torch.randn(4, 4, 2048, device=device, dtype=torch.bfloat16)
-        _ = _grouped_norm(gx, gr.clone())
-        torch.cuda.synchronize()
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            gy = _grouped_norm(gx, gr)
-        nx = torch.randn_like(gx)
-        nr = torch.randn_like(gr)
-        nr_ref = nr.clone()
-        gx.copy_(nx)
-        gr.copy_(nr)
-        graph.replay()
-        torch.cuda.synchronize()
-        ny_ref = _grouped_norm(nx, nr_ref)
-        torch.testing.assert_close(gy, ny_ref, rtol=1e-2, atol=1e-2)
-        torch.testing.assert_close(gr, nr_ref, rtol=1e-2, atol=1e-2)
-
-
-def test_rms_norm_grouped_validation_meta_and_fake() -> None:
-    x = torch.randn(2, 3, 4, 64, dtype=torch.bfloat16)
-    res = torch.randn(2, 3, 4, 64, dtype=torch.bfloat16)
-    res_orig = res.clone()
-    w_2d = torch.randn(4, 64, dtype=torch.bfloat16)
-
-    # Meta and FakeTensorMode propagation.
-    meta_y = rms_norm(
-        torch.empty((2, 3, 4, 64), device="meta", dtype=torch.bfloat16),
-        torch.empty((4, 64), device="meta", dtype=torch.bfloat16),
-        weight_offset=1.0,
-        residual=torch.empty((2, 3, 4, 64), device="meta", dtype=torch.bfloat16),
-    )
-    assert meta_y.device.type == "meta"
-    assert meta_y.shape == (2, 3, 4, 64)
-
-    with FakeTensorMode():
-        fake_y = rms_norm(
-            torch.empty((2, 3, 4, 64), device="cuda", dtype=torch.bfloat16),
-            torch.empty((4, 64), device="cuda", dtype=torch.bfloat16),
-            residual=torch.empty((2, 3, 4, 64), device="cuda", dtype=torch.bfloat16),
-        )
-        assert fake_y.shape == (2, 3, 4, 64)
-
-    # Validation errors must not mutate residual, and HC-only kwargs are rejected.
-    with pytest.raises(ValueError, match="at least 2 dimensions"):
-        rms_norm(torch.randn(64, dtype=torch.bfloat16), w_2d)
-    with pytest.raises(ValueError, match="weight must have shape"):
-        rms_norm(x, torch.randn(2, 64, dtype=torch.bfloat16))
-    with pytest.raises(TypeError, match="residual_scale"):
-        rms_norm(x, w_2d, residual=res, residual_scale=torch.ones(2, 3, 4))  # type: ignore[call-arg]
-    torch.testing.assert_close(res, res_orig, rtol=0.0, atol=0.0)
+def _fill(value: object, names: str) -> dict[str, object]:
+    return dict.fromkeys(names.split(), value)
 
 
 @pytest.mark.parametrize("device", _DEVICES)
 @pytest.mark.parametrize("hidden_dim", [2048, 9216], ids=["single-pass", "two-pass"])
 def test_rms_norm_kernel_ttir_writes(device: str, hidden_dim: int) -> None:
     """Verify single/two-pass rms_norm_kernel reports exact TTIR write targets."""
-    from torch._higher_order_ops.triton_kernel_wrap import (  # noqa: PLC0415
-        identify_accessed_tensors,
-    )
-
-    dtype = torch.bfloat16
-    x = torch.randn(2, hidden_dim, device=device, dtype=dtype)
-    res = torch.randn(2, hidden_dim, device=device, dtype=dtype)
-    y = torch.empty_like(x)
-    single_pass = hidden_dim <= 8192
-    base_kw: dict[str, object] = {
-        **dict.fromkeys(("sx0", "sx1", "sr0", "sr1", "sw_group", "sw", "sg0", "sg1"), 0),
-        **dict.fromkeys(("sx2", "sr2", "sg2", "sy_row", "hidden_dim"), hidden_dim),
-        **dict.fromkeys(("n1", "n2", "num_groups"), 1),
-        **dict.fromkeys(
-            ("has_weight", "is_grouped_weight", "has_weight_offset", "has_gate", "gate_is_sigmoid"),
-            False,
-        ),
+    x = torch.randn(2, hidden_dim, device=device, dtype=_BF16)
+    res, y = torch.randn_like(x), torch.empty_like(x)
+    in_w = torch.randn(hidden_dim, device=device, dtype=_BF16)
+    sp = hidden_dim <= 8192
+    base: dict[str, object] = {
+        **_fill(0, "sx0 sx1 sr0 sr1 sw_group sw sg0 sg1"),
+        **_fill(hidden_dim, "sx2 sr2 sg2 sy_row hidden_dim"),
+        **_fill(1, "n1 n2 num_groups in_sw"),
+        **_fill(False, "has_weight is_grouped_weight has_weight_offset has_gate gate_is_sigmoid"),
+        **_fill(1e-6, "eps in_eps"),
+        **_fill(0.0, "weight_offset in_weight_offset"),
+        **_fill(x, "x_ptr w_ptr gate_ptr"),
         "norm_before_gate": True,
-        "x_ptr": x,
-        "w_ptr": x,
-        "gate_ptr": x,
-        "y_ptr": y,
-        "eps": 1e-6,
-        "weight_offset": 0.0,
-        "in_w_ptr": x,
-        "in_sw": 1,
-        "in_eps": 1e-6,
-        "in_weight_offset": 0.0,
         "is_2d_strided": True,
-        "single_pass": single_pass,
-        "block_d": 2048 if single_pass else 1024,
+        "single_pass": sp,
+        "block_d": 2048 if sp else 1024,
     }
-    in_w = torch.randn(hidden_dim, device=device, dtype=dtype)
-    for has_res, has_in_norm, has_rms, store_out in (
+    for has_res, has_in, has_rms, store_out in (
         (False, False, True, True),
         (True, False, True, True),
         (True, True, True, True),
@@ -768,53 +595,199 @@ def test_rms_norm_kernel_ttir_writes(device: str, hidden_dim: int) -> None:
         (True, True, False, False),
     ):
         kw = {
-            **base_kw,
+            **base,
             "res_ptr": res if has_res else y,
             "y_ptr": y if store_out else res,
-            "in_w_ptr": in_w if has_in_norm else x,
+            "in_w_ptr": in_w if has_in else x,
             "has_residual": has_res,
-            "has_input_norm": has_in_norm,
-            "has_input_norm_weight": has_in_norm,
+            "has_input_norm": has_in,
+            "has_input_norm_weight": has_in,
             "has_rms_norm": has_rms,
             "store_out": store_out,
         }
         acc = identify_accessed_tensors(rms_norm_kernel, kw, {})
-        writes = sorted(d.name for d in acc.read_writes.writes)
         expected = sorted((["res_ptr"] if has_res else []) + (["y_ptr"] if store_out else []))
-        assert writes == expected
+        assert sorted(d.name for d in acc.read_writes.writes) == expected
 
 
-def test_norm_value_object_properties_equality_and_repr() -> None:
-    """Verify frozen Norm API, defaults, equality/hashing, immutability, and zero-sync repr."""
-    with pytest.raises(TypeError, match="Construct Norm via Norm\\.rms"):
-        Norm()
+# ---------------------------------------------------------------------------
+# Portable validation, meta/FakeTensor tracing, CPU rejection, and Norm API
+# ---------------------------------------------------------------------------
 
-    w = torch.ones(64, dtype=torch.bfloat16)
-    b = torch.zeros(64, dtype=torch.bfloat16)
-    g = torch.ones(2, 64, dtype=torch.bfloat16)
+
+def test_rms_norm_meta_fake_and_cpu_reference() -> None:
+    def _m(*shape: int, dtype: torch.dtype = _BF16, **kw: Any) -> torch.Tensor:
+        return torch.empty(shape, device="meta", dtype=dtype, **kw)
+
+    meta_y = rms_norm(_m(2, 3, 128))
+    assert (meta_y.device.type, meta_y.shape, meta_y.requires_grad) == ("meta", (2, 3, 128), False)
+    for meta_shape in ((2, 3, 64), (0, 64)):
+        my = rms_norm(
+            _m(*meta_shape, dtype=_FP32, requires_grad=True),
+            _m(64, dtype=_FP32, requires_grad=True),
+        )
+        assert (my.device.type, my.shape, my.requires_grad, my.grad_fn is not None) == (
+            "meta",
+            meta_shape,
+            True,
+            True,
+        )
+
+    meta_res_y = rms_norm(_m(2, 3, 128), residual=_m(2, 3, 128))
+    assert (meta_res_y.device.type, meta_res_y.shape) == ("meta", (2, 3, 128))
+    mx_g, mw_g = _m(2, 3, 4, 64), _m(4, 64)
+    assert rms_norm(mx_g, mw_g, weight_offset=1.0, residual=_m(2, 3, 4, 64)).shape == mx_g.shape
+
+    mx_in, mres_in, mw_in = _m(2, 4, 64), _m(2, 4, 64), _m(64)
+    in_meta = Norm.rms(mw_in, eps=1e-5, weight_offset=1.0)
+    for w_out, in_n in ((mw_in, in_meta), (None, Norm.rms()), (mw_g, in_meta)):
+        assert rms_norm(mx_in, w_out, residual=mres_in, input_norm=in_n).shape == mx_in.shape
+
+    with FakeTensorMode():
+        fake_y = rms_norm(
+            torch.empty((2, 3, 4, 64), device="cuda", dtype=_BF16),
+            torch.empty((4, 64), device="cuda", dtype=_BF16),
+            residual=torch.empty((2, 3, 4, 64), device="cuda", dtype=_BF16),
+        )
+        assert fake_y.shape == (2, 3, 4, 64)
+
+    w_e = torch.randn(64, dtype=_FP32, requires_grad=True)
+    rms_norm_reference(
+        torch.empty((0, 64), dtype=_BF16, requires_grad=True),
+        w_e,
+        gate=torch.empty((0, 64), dtype=_BF16, requires_grad=True),
+        gate_type="sigmoid",
+    ).sum().backward()
+    assert w_e.grad is not None
+    torch.testing.assert_close(w_e.grad, torch.zeros_like(w_e))
+
+
+def test_rms_norm_validation_and_cpu_rejection() -> None:
+    def _m(*shape: int, dtype: torch.dtype = _BF16, **kw: Any) -> torch.Tensor:
+        return torch.empty(shape, device="meta", dtype=dtype, **kw)
+
+    x, h, w = (
+        torch.randn(4, 64, dtype=_BF16),
+        torch.full((4, 64), 3.0, dtype=_BF16),
+        torch.randn(64, dtype=_BF16),
+    )
+    h_orig, h_ver = h.clone(), h._version
+    xg, w_2d = torch.randn(2, 3, 4, 64, dtype=_BF16), torch.randn(4, 64, dtype=_BF16)
+    res_g, res_g_orig = (t := torch.randn_like(xg)), t.clone()
+    mx, mres, mw, mw_g = _m(2, 4, 64), _m(2, 4, 64), _m(64), _m(4, 64)
+
+    for exc, match, fn in (
+        (TypeError, r"torch\.Tensor", lambda: rms_norm([1.0])),  # type: ignore[arg-type]
+        (
+            TypeError,
+            "norm_before_gate must be a bool",
+            lambda: rms_norm(x, w, gate=x, norm_before_gate=0),
+        ),  # type: ignore[arg-type]
+        (TypeError, r"torch\.Tensor", lambda: rms_norm(x, w, residual=[1.0])),  # type: ignore[arg-type]
+        (
+            TypeError,
+            "residual_scale",
+            lambda: rms_norm(xg, w_2d, residual=res_g, residual_scale=torch.ones(2, 3, 4)),
+        ),  # type: ignore[call-arg]
+        (
+            TypeError,
+            "rms_norm input_norm must be a Norm",
+            lambda: rms_norm(mx, mw, residual=mres, input_norm=mw),
+        ),  # type: ignore[arg-type]
+        (RuntimeError, "autograd", lambda: rms_norm(x.clone().requires_grad_(True), w, residual=h)),
+        (RuntimeError, "autograd", lambda: rms_norm(x, w, residual=h.clone().requires_grad_(True))),
+        (RuntimeError, "autograd", lambda: rms_norm(x, w.clone().requires_grad_(True), residual=h)),
+        (
+            RuntimeError,
+            "autograd",
+            lambda: rms_norm(
+                mx, mw, residual=mres, input_norm=Norm.rms(_m(64, requires_grad=True))
+            ),
+        ),
+    ):
+        _expect_err(match, fn, exc)
+    gpu_msg = "requires a supported CUDA or ROCm GPU"
+    for match, kw in (
+        ("weight_offset", {"weight": None, "weight_offset": 1.0}),
+        ("gate_type", {"gate": x, "gate_type": "relu"}),
+        ("non-negative", {"eps": -1e-6}),
+        ("gate shape", {"gate": torch.randn(4, 32, dtype=_BF16)}),
+        ("norm_before_gate=False requires gate", {"weight": w, "norm_before_gate": False}),
+        ("residual shape", {"weight": w, "residual": torch.randn(2, 64, dtype=_BF16)}),
+        ("residual dtype", {"weight": w, "residual": torch.randn(4, 64, dtype=_FP32)}),
+        ("negated or conjugated", {"weight": w, "residual": torch._neg_view(h)}),
+        ("broadcast or negative strides", {"weight": w, "residual": h[:1].expand(4, 64)}),
+        (
+            r"residual must be disjoint from input_norm\.weight",
+            {"weight": w, "residual": h, "input_norm": Norm.rms(h[0])},
+        ),
+        ("residual must be disjoint from weight", {"weight": h[0], "residual": h}),
+        ("residual must be disjoint from gate", {"weight": w, "gate": h, "residual": h}),
+        (gpu_msg, {"weight": w}),
+        (gpu_msg, {"weight": w, "weight_offset": 1.0, "residual": h}),
+        (gpu_msg, {"weight": w, "residual": h, "input_norm": Norm.rms(w)}),
+    ):
+        _expect_err(match, lambda _kw=kw: rms_norm(x, **_kw))
+    _expect_err("at least 2 dimensions", lambda: rms_norm(torch.randn(64, dtype=_BF16), w_2d))
+    _expect_err("weight must have shape", lambda: rms_norm(xg, torch.randn(2, 64, dtype=_BF16)))
+    _expect_err("input_norm requires residual", lambda: rms_norm(mx, mw, input_norm=Norm.rms(mw)))
+    for match, w_out, in_n in (
+        (r"does not support Norm\.layer", mw, Norm.layer(mw)),
+        ("does not support gated Norm", mw, Norm.rms(mw, gate=mx)),
+        (r"input_norm\.weight must have shape", mw, Norm.rms(_m(32))),
+        (r"input_norm\.weight dtype", mw, Norm.rms(_m(64, dtype=_FP16))),
+        (r"input_norm\.weight must be on", mw, Norm.rms(w)),
+        (r"input_norm\.weight must have shape \[64\]", mw_g, Norm.rms(mw_g)),
+    ):
+        _expect_err(
+            match, lambda _wo=w_out, _in=in_n: rms_norm(mx, _wo, residual=mres, input_norm=_in)
+        )
+    torch.testing.assert_close(h, h_orig, rtol=0.0, atol=0.0)
+    assert h._version == h_ver
+    torch.testing.assert_close(res_g, res_g_orig, rtol=0.0, atol=0.0)
+
+    with torch.inference_mode():
+        inf_h = torch.randn(4, 64, dtype=_BF16)
+    inf_h_orig = inf_h.clone()
+    _expect_err("InferenceMode", lambda: rms_norm(x, w, residual=inf_h), RuntimeError)
+    torch.testing.assert_close(inf_h, inf_h_orig, rtol=0.0, atol=0.0)
+
+
+def test_norm_value_object_and_factory_validation() -> None:
+    """Verify frozen Norm API, defaults, equality/hashing, immutability, repr, and validation."""
+
+    def _fields(n: Norm) -> tuple[object, ...]:
+        return (
+            n.name,
+            n.is_gated,
+            n._weight,
+            n._bias,
+            n._gate,
+            n._eps_value,
+            n._weight_offset_value,
+            n._gate_type,
+            n._norm_before_gate,
+        )
+
+    _expect_err(r"Construct Norm via Norm\.rms", Norm, TypeError)
+    w, b, g = (
+        torch.ones(64, dtype=_BF16),
+        torch.zeros(64, dtype=_BF16),
+        torch.ones(2, 64, dtype=_BF16),
+    )
 
     n_default = Norm.rms()
-    assert (n_default.name, n_default.is_gated) == ("rms", False)
-    assert (n_default._weight, n_default._bias, n_default._gate) == (None, None, None)
-    assert (
-        n_default._eps_value,
-        n_default._weight_offset_value,
-        n_default._gate_type,
-        n_default._norm_before_gate,
-    ) == (
-        1e-6,
-        0.0,
-        "silu",
-        True,
-    )
+    assert _fields(n_default) == ("rms", False, None, None, None, 1e-6, 0.0, "silu", True)
     assert repr(n_default) == "Norm.rms()"
 
     n_rms = Norm.rms(w)
-    n_rms_explicit = Norm.rms(w, eps=1e-6, weight_offset=0.0)
-    n_rms_none = Norm.rms(w, eps=None, weight_offset=None)
-    assert n_rms == n_rms_explicit == n_rms_none
-    assert hash(n_rms) == hash(n_rms_explicit) == hash(n_rms_none)
-    assert {n_rms: 1}[n_rms_explicit] == 1
+    n_rms_e, n_rms_n = (
+        Norm.rms(w, eps=1e-6, weight_offset=0.0),
+        Norm.rms(w, eps=None, weight_offset=None),
+    )
+    assert n_rms == n_rms_e == n_rms_n
+    assert hash(n_rms) == hash(n_rms_e) == hash(n_rms_n)
+    assert {n_rms: 1}[n_rms_e] == 1
     assert n_rms != Norm.rms(w.clone())
     assert n_rms != Norm.layer(w)
     assert n_rms != "not a norm"
@@ -822,577 +795,109 @@ def test_norm_value_object_properties_equality_and_repr() -> None:
     n_gated = Norm.rms(
         w, eps=1e-5, weight_offset=1.0, gate=g, gate_type="sigmoid", norm_before_gate=False
     )
-    assert (n_gated.name, n_gated.is_gated) == ("rms", True)
-    assert (
-        n_gated._eps_value,
-        n_gated._weight_offset_value,
-        n_gated._gate,
-        n_gated._gate_type,
-        n_gated._norm_before_gate,
-    ) == (1e-5, 1.0, g, "sigmoid", False)
-    assert n_gated == Norm.rms(
+    n_gated_i = Norm.rms(
         w, eps=1e-5, weight_offset=1, gate=g, gate_type="sigmoid", norm_before_gate=False
     )
-    assert hash(n_gated) == hash(
-        Norm.rms(w, eps=1e-5, weight_offset=1, gate=g, gate_type="sigmoid", norm_before_gate=False)
-    )
+    assert _fields(n_gated) == ("rms", True, w, None, g, 1e-5, 1.0, "sigmoid", False)
+    assert (n_gated, hash(n_gated)) == (n_gated_i, hash(n_gated_i))
     r_gated = repr(n_gated)
     assert r_gated.startswith("Norm.rms(")
-    for token in (
-        "eps=1e-05",
-        "weight_offset=1.0",
-        "gate_type='sigmoid'",
-        "norm_before_gate=False",
-    ):
-        assert token in r_gated
+    for tok in ("eps=1e-05", "weight_offset=1.0", "gate_type='sigmoid'", "norm_before_gate=False"):
+        assert tok in r_gated
 
     n_layer = Norm.layer(w, b, eps=1e-5, weight_offset=0.5)
-    assert (n_layer.name, n_layer.is_gated) == ("layer", False)
-    assert (
-        n_layer._weight,
-        n_layer._bias,
-        n_layer._eps_value,
-        n_layer._weight_offset_value,
-        n_layer._gate,
-        n_layer._gate_type,
-        n_layer._norm_before_gate,
-    ) == (w, b, 1e-5, 0.5, None, "silu", True)
+    assert _fields(n_layer) == ("layer", False, w, b, None, 1e-5, 0.5, "silu", True)
     assert repr(n_layer).startswith("Norm.layer(")
-
-    meta_norm = Norm.layer(
-        torch.empty(32, device="meta", dtype=torch.bfloat16),
-        torch.empty(32, device="meta", dtype=torch.bfloat16),
+    assert "device='meta'" in repr(
+        Norm.layer(
+            torch.empty(32, device="meta", dtype=_BF16), torch.empty(32, device="meta", dtype=_BF16)
+        )
     )
-    assert "device='meta'" in repr(meta_norm)
 
     with pytest.raises(AttributeError, match="immutable"):
         n_rms.name = "layer"  # type: ignore[misc]
     with pytest.raises(AttributeError, match="immutable"):
         del n_rms._eps
 
-
-def test_norm_factory_and_rms_norm_validation() -> None:
-    """Verify Norm.rms, Norm.layer, and standalone rms_norm scalar/flag validation."""
-    w = torch.ones(64, dtype=torch.bfloat16)
-    g = torch.ones(2, 64, dtype=torch.bfloat16)
-
-    with pytest.raises(TypeError, match="weight must be a Tensor or None"):
-        Norm.rms([1.0])  # type: ignore[arg-type]
-    with pytest.raises(TypeError, match="gate must be a Tensor or None"):
-        Norm.rms(gate=1.0)  # type: ignore[arg-type]
-    with pytest.raises(TypeError, match="weight must be a Tensor or None"):
-        Norm.layer(1.0)  # type: ignore[arg-type]
-    with pytest.raises(TypeError, match="bias must be a Tensor or None"):
-        Norm.layer(bias=1.0)  # type: ignore[arg-type]
-    with pytest.raises(ValueError, match="gate_type"):
-        Norm.rms(gate_type="tanh")  # type: ignore[arg-type]
-    with pytest.raises(TypeError, match="norm_before_gate must be a bool"):
-        Norm.rms(gate=g, norm_before_gate=0)  # type: ignore[arg-type]
-    with pytest.raises(ValueError, match="norm_before_gate=False requires gate"):
-        Norm.rms(w, norm_before_gate=False)
+    for exc, match, fn in (
+        (TypeError, "weight must be a Tensor or None", lambda: Norm.rms([1.0])),  # type: ignore[arg-type]
+        (TypeError, "gate must be a Tensor or None", lambda: Norm.rms(gate=1.0)),  # type: ignore[arg-type]
+        (TypeError, "weight must be a Tensor or None", lambda: Norm.layer(1.0)),  # type: ignore[arg-type]
+        (TypeError, "bias must be a Tensor or None", lambda: Norm.layer(bias=1.0)),  # type: ignore[arg-type]
+        (ValueError, "gate_type", lambda: Norm.rms(gate_type="tanh")),  # type: ignore[arg-type]
+        (
+            TypeError,
+            "norm_before_gate must be a bool",
+            lambda: Norm.rms(gate=g, norm_before_gate=0),
+        ),  # type: ignore[arg-type]
+        (
+            ValueError,
+            "norm_before_gate=False requires gate",
+            lambda: Norm.rms(w, norm_before_gate=False),
+        ),
+        (ValueError, "weight_offset requires weight", lambda: Norm.rms(weight_offset=1.0)),
+        (ValueError, "weight_offset requires weight", lambda: Norm.layer(weight_offset=1.0)),
+        (TypeError, "eps", lambda: Norm.rms(eps=True)),
+        (TypeError, "weight_offset", lambda: Norm.rms(w, weight_offset=False)),
+    ):
+        _expect_err(match, fn, exc)
     for bad_eps in (-1e-6, math.nan, math.inf, -math.inf):
-        with pytest.raises(ValueError, match="eps"):
-            Norm.rms(w, eps=bad_eps)
-        with pytest.raises(ValueError, match="eps"):
-            Norm.layer(w, eps=bad_eps)
+        for ctor in (Norm.rms, Norm.layer):
+            _expect_err("eps", lambda _c=ctor, _e=bad_eps: _c(w, eps=_e))
     for bad_off in (math.nan, math.inf, -math.inf):
-        with pytest.raises(ValueError, match="weight_offset"):
-            Norm.rms(w, weight_offset=bad_off)
-        with pytest.raises(ValueError, match="weight_offset"):
-            Norm.layer(w, weight_offset=bad_off)
-    with pytest.raises(ValueError, match="weight_offset requires weight"):
-        Norm.rms(weight_offset=1.0)
-    with pytest.raises(ValueError, match="weight_offset requires weight"):
-        Norm.layer(weight_offset=1.0)
-    with pytest.raises(TypeError, match="eps"):
-        Norm.rms(eps=True)
-    with pytest.raises(TypeError, match="weight_offset"):
-        Norm.rms(w, weight_offset=False)
-
-    x_cpu = torch.randn(2, 64, dtype=torch.bfloat16)
-    with pytest.raises(ValueError, match="norm_before_gate=False requires gate"):
-        rms_norm(x_cpu, w, norm_before_gate=False)
-    with pytest.raises(TypeError, match="norm_before_gate must be a bool"):
-        rms_norm(x_cpu, w, gate=g, norm_before_gate=0)  # type: ignore[arg-type]
+        for ctor in (Norm.rms, Norm.layer):
+            _expect_err("weight_offset", lambda _c=ctor, _o=bad_off: _c(w, weight_offset=_o))
 
 
 def test_norm_op_rejections_across_all_operators() -> None:
     """Verify all 6 migrated ops reject unsupported Norm kinds, gated norms, and QuantizedWeight."""
-    w = torch.ones(64, dtype=torch.bfloat16)
-    b = torch.zeros(64, dtype=torch.bfloat16)
-    n_layer = Norm.layer(w, b, eps=1e-5, weight_offset=0.5)
-    x_cpu = torch.randn(2, 64, dtype=torch.bfloat16)
-    lin_w = torch.randn(32, 64, dtype=torch.bfloat16)
-    w_q = ConvRotInt8Tensor.from_hp(torch.randn(64, 64, dtype=torch.bfloat16), group_size=64)
-    q = torch.randn(1, 2, 2, 16, dtype=torch.bfloat16)
-    k = torch.randn(1, 2, 2, 16, dtype=torch.bfloat16)
-    v = torch.randn(1, 2, 2, 16, dtype=torch.bfloat16)
-    beta = torch.randn(1, 2, 2, dtype=torch.float32)
-    hc_x = torch.randn(2, 4, 64, dtype=torch.bfloat16)
-    hc_dw = torch.randn(8, 256, dtype=torch.bfloat16)
-    hc_uw = torch.randn(4, 8, dtype=torch.bfloat16)
-    idx_cache = SparseIndexerKeyCache.empty(
-        1, 4, 64, block_tokens=4, device="meta", dtype=torch.bfloat16
-    )
-    idx_rk = torch.empty(1, 4, 64, device="meta", dtype=torch.bfloat16)
-    idx_pos = torch.empty(1, device="meta", dtype=torch.int32)
-    idx_w = torch.empty(64, device="meta", dtype=torch.bfloat16)
-    idx_g = torch.empty(1, 4, 64, device="meta", dtype=torch.bfloat16)
+
+    def _r(*shape: int, dtype: torch.dtype = _BF16) -> torch.Tensor:
+        return torch.randn(shape, dtype=dtype)
+
+    def _m(*shape: int, dtype: torch.dtype = _BF16) -> torch.Tensor:
+        return torch.empty(shape, device="meta", dtype=dtype)
+
+    w, b = torch.ones(64, dtype=_BF16), torch.zeros(64, dtype=_BF16)
+    x_cpu, lin_w, w_q = _r(2, 64), _r(32, 64), ConvRotInt8Tensor.from_hp(_r(64, 64), group_size=64)
+    q, k, v, beta = _r(1, 2, 2, 16), _r(1, 2, 2, 16), _r(1, 2, 2, 16), _r(1, 2, 2, dtype=_FP32)
+    hc_x, hc_dw, hc_uw = _r(2, 4, 64), _r(8, 256), _r(4, 8)
+    idx_cache = SparseIndexerKeyCache.empty(1, 4, 64, block_tokens=4, device="meta", dtype=_BF16)
+    idx_rk, idx_g, idx_pos, idx_w = _m(1, 4, 64), _m(1, 4, 64), _m(1, dtype=torch.int32), _m(64)
+
+    def _call_ops(norm: Any) -> tuple[Callable[[], object], ...]:
+        return (
+            lambda: prepare_input(x_cpu, lin_w, norm=norm),
+            lambda: linear_projections(x_cpu, [lin_w], norm=norm),
+            lambda: gated_delta_net(q, k, v, None, beta, norm=norm),
+            lambda: hc_prepare(hc_x, hc_dw, hc_uw, norm=norm),
+            lambda: all_reduce_reference([x_cpu], norm=norm),
+        )
 
     for bad_norm in ("rms", 123):
         for fn in (
-            lambda n=bad_norm: prepare_input(x_cpu, lin_w, norm=n),  # type: ignore[arg-type]
-            lambda n=bad_norm: linear_projections(x_cpu, [lin_w], norm=n),  # type: ignore[arg-type]
-            lambda n=bad_norm: gated_delta_net(q, k, v, None, beta, norm=n),  # type: ignore[arg-type]
-            lambda n=bad_norm: hc_prepare(hc_x, hc_dw, hc_uw, norm=n),  # type: ignore[arg-type]
-            lambda n=bad_norm: update_sparse_indexer_keys_(
-                idx_rk,
-                idx_cache,
-                start_pos=idx_pos,
-                norm=n,  # type: ignore[arg-type]
+            *_call_ops(bad_norm),
+            lambda _n=bad_norm: update_sparse_indexer_keys_(
+                idx_rk, idx_cache, start_pos=idx_pos, norm=_n
             ),
-            lambda n=bad_norm: all_reduce_reference([x_cpu], norm=n),  # type: ignore[arg-type]
         ):
-            with pytest.raises(TypeError, match="norm must be a Norm or None"):
-                fn()
-
-    for fn in (
-        lambda: prepare_input(x_cpu, lin_w, norm=n_layer),
-        lambda: linear_projections(x_cpu, [lin_w], norm=n_layer),
-        lambda: gated_delta_net(q, k, v, None, beta, norm=n_layer),
-        lambda: hc_prepare(hc_x, hc_dw, hc_uw, norm=n_layer),
-        lambda: all_reduce_reference([x_cpu], norm=n_layer),
-    ):
-        with pytest.raises(ValueError, match=r"does not support Norm\.layer"):
-            fn()
-    # update_sparse_indexer_keys_ supports Norm.layer (meta trace succeeds).
-    idx_ln_out = update_sparse_indexer_keys_(
+            _expect_err("norm must be a Norm or None", fn, TypeError)
+    for fn in _call_ops(Norm.layer(w, b, eps=1e-5, weight_offset=0.5)):
+        _expect_err(r"does not support Norm\.layer", fn)
+    idx_out = update_sparse_indexer_keys_(
         idx_rk, idx_cache, start_pos=idx_pos, norm=Norm.layer(idx_w)
     )
-    assert idx_ln_out.shape == (1,)
-    assert idx_ln_out.dtype is torch.int32
-
-    with pytest.raises(ValueError, match="does not support gated Norm"):
-        hc_prepare(hc_x, hc_dw, hc_uw, norm=Norm.rms(w, gate=hc_x))
-    with pytest.raises(ValueError, match="does not support gated Norm"):
-        update_sparse_indexer_keys_(
+    assert (idx_out.shape, idx_out.dtype) == ((1,), torch.int32)
+    for fn in (
+        lambda: hc_prepare(hc_x, hc_dw, hc_uw, norm=Norm.rms(w, gate=hc_x)),
+        lambda: update_sparse_indexer_keys_(
             idx_rk, idx_cache, start_pos=idx_pos, norm=Norm.rms(idx_w, gate=idx_g)
-        )
-
-    with pytest.raises(TypeError, match=r"unquantized torch\.Tensor"):
-        prepare_input(x_cpu, lin_w, norm=Norm.rms(w_q))
-    with pytest.raises(TypeError, match=r"unquantized torch\.Tensor"):
-        linear_projections(x_cpu, [lin_w], norm=Norm.rms(w_q))
-    with pytest.raises(TypeError, match=r"unquantized torch\.Tensor"):
-        hc_prepare(hc_x, hc_dw, hc_uw, norm=Norm.rms(w_q))
-
-
-@pytest.mark.parametrize("device", _DEVICES)
-@pytest.mark.parametrize(
-    ("dtype", "hidden_dim", "gate_type", "with_residual"),
-    [
-        pytest.param(torch.bfloat16, 128, "silu", False, id="bf16-d128-silu-nores"),
-        pytest.param(torch.bfloat16, 2048, "sigmoid", True, id="bf16-d2048-sig-res"),
-        pytest.param(torch.bfloat16, 9216, "silu", True, id="bf16-d9216-silu-res"),
-        pytest.param(torch.bfloat16, 9216, "sigmoid", False, id="bf16-d9216-sig-nores"),
-        pytest.param(torch.float16, 128, "sigmoid", True, id="fp16-d128-sig-res"),
-        pytest.param(torch.float16, 2048, "silu", False, id="fp16-d2048-silu-nores"),
-        pytest.param(torch.float16, 9216, "sigmoid", True, id="fp16-d9216-sig-res"),
-        pytest.param(torch.float32, 2048, "silu", True, id="fp32-d2048-silu-res"),
-        pytest.param(torch.float32, 9216, "silu", False, id="fp32-d9216-silu-nores"),
-    ],
-)
-def test_rms_norm_norm_before_gate_false_parity_and_launch(
-    device: str,
-    dtype: torch.dtype,
-    hidden_dim: int,
-    gate_type: NormGateType,
-    with_residual: bool,
-) -> None:
-    """Verify Mamba2-style ``RMSNorm(x * act(gate))`` across single/two-pass and residual."""
-    torch.manual_seed(1401 + hidden_dim + int(gate_type == "sigmoid"))
-    x = torch.randn(2, 3, hidden_dim, device=device, dtype=dtype) * 0.5
-    gate = torch.randn(2, 3, hidden_dim, device=device, dtype=dtype) * 1.5
-    weight = torch.randn(hidden_dim, device=device, dtype=dtype) * 0.3
-    res = torch.randn_like(x) * 0.5 if with_residual else None
-    res_ref = None if res is None else res.clone()
-    res_before_gate = None if res is None else res.clone()
-
-    with torch.inference_mode():
-        with capture_triton_launches() as launches:
-            actual = rms_norm(
-                x,
-                weight,
-                gate=gate,
-                gate_type=gate_type,
-                eps=1e-5,
-                weight_offset=1.0,
-                residual=res,
-                norm_before_gate=False,
-            )
-        assert "rms_norm_kernel" in launches, launches
-        expected = rms_norm_reference(
-            x,
-            weight,
-            gate=gate,
-            gate_type=gate_type,
-            eps=1e-5,
-            weight_offset=1.0,
-            residual=res_ref,
-            norm_before_gate=False,
-        )
-        norm_first = rms_norm_reference(
-            x,
-            weight,
-            gate=gate,
-            gate_type=gate_type,
-            eps=1e-5,
-            weight_offset=1.0,
-            residual=res_before_gate,
-            norm_before_gate=True,
-        )
-    rtol, atol = standard_dtype_tolerance(dtype)
-    torch.testing.assert_close(actual, expected, rtol=rtol, atol=atol)
-    # Gate-before-norm must materially differ from norm-before-gate.
-    assert (actual.float() - norm_first.float()).abs().max().item() > 0.1
-    if res is not None:
-        assert res_ref is not None
-        # Residual buffer always receives the UNGATED residual sum.
-        torch.testing.assert_close(res, res_ref, rtol=0.0, atol=0.0)
-
-
-@pytest.mark.parametrize("device", _DEVICES)
-def test_rms_norm_norm_before_gate_false_grouped_and_autograd(device: str) -> None:
-    """Verify grouped weight, weightless, and autograd backward parity for gate-before-norm."""
-    torch.manual_seed(1450)
-    xg = torch.randn(2, 4, 256, device=device, dtype=torch.bfloat16)
-    gg = torch.randn_like(xg)
-    wg = torch.randn(4, 256, device=device, dtype=torch.bfloat16)
-    with torch.inference_mode():
-        for w_opt in (wg, None):
-            y = rms_norm(xg, w_opt, gate=gg, gate_type="silu", norm_before_gate=False)
-            y_ref = rms_norm_reference(xg, w_opt, gate=gg, gate_type="silu", norm_before_gate=False)
-            torch.testing.assert_close(y, y_ref, rtol=1e-2, atol=1e-2)
-
-    for gtype in ("silu", "sigmoid"):
-        xa = torch.randn(2, 3, 128, device=device, dtype=torch.float32, requires_grad=True)
-        wa = torch.randn(128, device=device, dtype=torch.float32, requires_grad=True)
-        ga = torch.randn(2, 3, 128, device=device, dtype=torch.float32, requires_grad=True)
-        xr = xa.detach().clone().requires_grad_(True)
-        wr = wa.detach().clone().requires_grad_(True)
-        gr = ga.detach().clone().requires_grad_(True)
-        grad_out = torch.randn_like(xa)
-        ya = rms_norm(xa, wa, gate=ga, gate_type=gtype, weight_offset=1.0, norm_before_gate=False)
-        yr = rms_norm_reference(
-            xr, wr, gate=gr, gate_type=gtype, weight_offset=1.0, norm_before_gate=False
-        )
-        torch.testing.assert_close(ya, yr, rtol=1e-5, atol=1e-5)
-        ya.backward(grad_out)
-        yr.backward(grad_out)
-        assert xa.grad is not None
-        assert xr.grad is not None
-        assert wa.grad is not None
-        assert wr.grad is not None
-        assert ga.grad is not None
-        assert gr.grad is not None
-        torch.testing.assert_close(xa.grad, xr.grad, rtol=1e-4, atol=1e-4)
-        torch.testing.assert_close(wa.grad, wr.grad, rtol=1e-4, atol=1e-4)
-        torch.testing.assert_close(ga.grad, gr.grad, rtol=1e-4, atol=1e-4)
-
-
-@pytest.mark.parametrize("device", _DEVICES)
-def test_rms_norm_norm_before_gate_false_compile_and_cudagraph(device: str) -> None:
-    """Verify dynamic fullgraph compile and CUDA Graph replay for gate-before-norm."""
-    torch.manual_seed(1455)
-    for hidden_dim in (256, 9216):
-        torch.compiler.reset()
-        w_c = torch.randn(hidden_dim, device=device, dtype=torch.bfloat16)
-        counter = CompileCounterWithBackend("inductor")
-        compiled = torch.compile(
-            lambda inp, g_, w_=w_c: rms_norm(
-                inp, w_, gate=g_, gate_type="silu", weight_offset=1.0, norm_before_gate=False
-            ),
-            backend=counter,
-            fullgraph=True,
-            dynamic=True,
-        )
-        with torch.inference_mode():
-            for rows in (2, 5):
-                xc = torch.randn(rows, hidden_dim, device=device, dtype=torch.bfloat16)
-                gc = torch.randn(rows, hidden_dim, device=device, dtype=torch.bfloat16)
-                yc = compiled(xc, gc)
-                yr = rms_norm_reference(
-                    xc, w_c, gate=gc, gate_type="silu", weight_offset=1.0, norm_before_gate=False
-                )
-                torch.testing.assert_close(yc, yr, rtol=1e-2, atol=1e-2)
-        assert counter.frame_count == 1
-
-    w_g = torch.randn(2048, device=device, dtype=torch.bfloat16)
-    with torch.inference_mode():
-        sx = torch.randn(3, 2048, device=device, dtype=torch.bfloat16)
-        sg = torch.randn_like(sx)
-        sr = torch.randn_like(sx)
-        _ = rms_norm(sx, w_g, gate=sg, residual=sr.clone(), norm_before_gate=False)
-        torch.cuda.synchronize()
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            sy = rms_norm(sx, w_g, gate=sg, residual=sr, norm_before_gate=False)
-        nx = torch.randn_like(sx)
-        ng = torch.randn_like(sg)
-        nr = torch.randn_like(sr)
-        nr_ref = nr.clone()
-        sx.copy_(nx)
-        sg.copy_(ng)
-        sr.copy_(nr)
-        graph.replay()
-        torch.cuda.synchronize()
-        ny_ref = rms_norm_reference(nx, w_g, gate=ng, residual=nr_ref, norm_before_gate=False)
-        torch.testing.assert_close(sy, ny_ref, rtol=1e-2, atol=1e-2)
-        torch.testing.assert_close(sr, nr_ref, rtol=0.0, atol=0.0)
-
-
-def test_rms_norm_input_norm_validation_and_meta() -> None:
-    """Verify input_norm validation, requires-residual, autograd rejection, and meta tracing."""
-    x = torch.empty(2, 4, 64, device="meta", dtype=torch.bfloat16)
-    res = torch.empty_like(x)
-    w = torch.empty(64, device="meta", dtype=torch.bfloat16)
-    w_bad_shape = torch.empty(32, device="meta", dtype=torch.bfloat16)
-    w_bad_dtype = torch.empty(64, device="meta", dtype=torch.float16)
-    w_cpu = torch.ones(64, dtype=torch.bfloat16)
-    g = torch.empty_like(x)
-
-    with pytest.raises(ValueError, match="input_norm requires residual"):
-        rms_norm(x, w, input_norm=Norm.rms(w))
-    with pytest.raises(TypeError, match="rms_norm input_norm must be a Norm"):
-        rms_norm(x, w, residual=res, input_norm=w)  # type: ignore[arg-type]
-    with pytest.raises(ValueError, match="does not support Norm\\.layer"):
-        rms_norm(x, w, residual=res, input_norm=Norm.layer(w))
-    with pytest.raises(ValueError, match="does not support gated Norm"):
-        rms_norm(x, w, residual=res, input_norm=Norm.rms(w, gate=g))
-    with pytest.raises(ValueError, match="input_norm\\.weight must have shape"):
-        rms_norm(x, w, residual=res, input_norm=Norm.rms(w_bad_shape))
-    with pytest.raises(ValueError, match="input_norm\\.weight dtype"):
-        rms_norm(x, w, residual=res, input_norm=Norm.rms(w_bad_dtype))
-    with pytest.raises(ValueError, match="input_norm\\.weight must be on"):
-        rms_norm(x, w, residual=res, input_norm=Norm.rms(w_cpu))
-
-    w_grad = torch.empty(64, device="meta", dtype=torch.bfloat16, requires_grad=True)
-    with pytest.raises(RuntimeError, match="autograd"):
-        rms_norm(x, w, residual=res, input_norm=Norm.rms(w_grad))
-
-    # CPU rejection and residual overlap rejection without mutating residual.
-    x_cpu = torch.randn(2, 64, dtype=torch.bfloat16)
-    res_cpu = torch.full_like(x_cpu, 3.0)
-    with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
-        rms_norm(x_cpu, w_cpu, residual=res_cpu, input_norm=Norm.rms(w_cpu))
-    assert torch.equal(res_cpu, torch.full_like(res_cpu, 3.0))
-    with pytest.raises(ValueError, match="residual must be disjoint from input_norm\\.weight"):
-        rms_norm(x_cpu, w_cpu, residual=res_cpu, input_norm=Norm.rms(res_cpu[0]))
-    with pytest.raises(ValueError, match="residual must be disjoint from weight"):
-        rms_norm(x_cpu, res_cpu[0], residual=res_cpu)
-    with pytest.raises(ValueError, match="residual must be disjoint from gate"):
-        rms_norm(x_cpu, w_cpu, gate=res_cpu, residual=res_cpu)
-    assert torch.equal(res_cpu, torch.full_like(res_cpu, 3.0))
-
-    # 2-D grouped input_norm weight is rejected; meta tracing succeeds for 1-D / weightless.
-    w_2d = torch.empty(4, 64, device="meta", dtype=torch.bfloat16)
-    with pytest.raises(ValueError, match="input_norm\\.weight must have shape \\[64\\]"):
-        rms_norm(x, w_2d, residual=res, input_norm=Norm.rms(w_2d))
-    in_meta = Norm.rms(w, eps=1e-5, weight_offset=1.0)
-    assert rms_norm(x, w, residual=res, input_norm=in_meta).shape == x.shape
-    assert rms_norm(x, None, residual=res, input_norm=Norm.rms()).shape == x.shape
-    assert rms_norm(x, w_2d, residual=res, input_norm=in_meta).shape == x.shape
-
-
-@pytest.mark.parametrize("device", _DEVICES)
-@pytest.mark.parametrize(
-    ("dtype", "hidden_dim", "in_weighted", "in_offset", "out_weighted", "out_offset", "gate_mode"),
-    [
-        pytest.param(torch.bfloat16, 128, True, 0.0, True, 0.0, None, id="bf16-d128-plain"),
-        pytest.param(torch.bfloat16, 6656, True, 1.0, True, 1.0, None, id="bf16-d6656-gemma"),
-        pytest.param(torch.bfloat16, 9216, False, 0.0, False, 0.0, None, id="bf16-d9216-wless"),
-        pytest.param(torch.bfloat16, 9216, True, 0.5, True, 1.0, "silu", id="bf16-d9216-silu"),
-        pytest.param(torch.float16, 128, False, 0.0, False, 0.0, None, id="fp16-d128-wless"),
-        pytest.param(torch.float16, 6656, True, 0.5, True, 1.0, "silu", id="fp16-d6656-silu"),
-        pytest.param(torch.float16, 9216, True, 1.0, True, 1.0, None, id="fp16-d9216-gemma"),
-        pytest.param(torch.float32, 6656, True, 0.0, True, 0.0, None, id="fp32-d6656-plain"),
-        pytest.param(torch.float32, 9216, True, 0.5, True, 1.0, "silu", id="fp32-d9216-silu"),
-    ],
-)
-def test_rms_norm_input_norm_matches_reference(
-    device: str,
-    dtype: torch.dtype,
-    hidden_dim: int,
-    in_weighted: bool,
-    in_offset: float,
-    out_weighted: bool,
-    out_offset: float,
-    gate_mode: NormGateType | None,
-) -> None:
-    torch.manual_seed(1500 + hidden_dim)
-    x = torch.randn(2, 3, hidden_dim, device=device, dtype=dtype)
-    x_orig = x.clone()
-    res = torch.randn_like(x)
-    res_ref = res.clone()
-    in_w = torch.randn(hidden_dim, device=device, dtype=dtype) if in_weighted else None
-    out_w = torch.randn(hidden_dim, device=device, dtype=dtype) if out_weighted else None
-    gate = torch.randn_like(x) if gate_mode is not None else None
-    gate_type: NormGateType = gate_mode if gate_mode is not None else "silu"
-    in_norm = Norm.rms(in_w, eps=1e-5, weight_offset=in_offset)
-
-    with torch.inference_mode():
-        with capture_triton_launches() as launches:
-            actual = rms_norm(
-                x,
-                out_w,
-                gate=gate,
-                gate_type=gate_type,
-                eps=1e-6,
-                weight_offset=out_offset,
-                residual=res,
-                input_norm=in_norm,
-            )
-        assert launches == ["rms_norm_kernel"], launches
-        expected = rms_norm_reference(
-            x,
-            out_w,
-            gate=gate,
-            gate_type=gate_type,
-            eps=1e-6,
-            weight_offset=out_offset,
-            residual=res_ref,
-            input_norm=in_norm,
-        )
-    rtol, atol = standard_dtype_tolerance(dtype)
-    torch.testing.assert_close(x, x_orig, rtol=0.0, atol=0.0)
-    torch.testing.assert_close(res, res_ref, rtol=rtol, atol=atol)
-    torch.testing.assert_close(actual, expected, rtol=rtol, atol=atol)
-
-
-@pytest.mark.parametrize("device", _DEVICES)
-def test_rms_norm_input_norm_grouped_alias_and_strided(device: str) -> None:
-    """Verify grouped weights, residual-is-x alias, and strided/neg fallbacks for input_norm."""
-    torch.manual_seed(1555)
-    with torch.inference_mode():
-        xg = torch.randn(2, 4, 256, device=device, dtype=torch.bfloat16)
-        w1_in = torch.randn(256, device=device, dtype=torch.bfloat16)
-        w2_out = torch.randn(4, 256, device=device, dtype=torch.bfloat16)
-        rg = torch.randn_like(xg)
-        rg_ref = rg.clone()
-        in_cfg = Norm.rms(w1_in, eps=1e-5, weight_offset=1.0)
-        y = rms_norm(xg, w2_out, residual=rg, input_norm=in_cfg)
-        yr = rms_norm_reference(xg, w2_out, residual=rg_ref, input_norm=in_cfg)
-        torch.testing.assert_close(rg, rg_ref, rtol=1e-2, atol=1e-2)
-        torch.testing.assert_close(y, yr, rtol=1e-2, atol=1e-2)
-
-        for dim in (128, 9216):
-            buf = torch.randn(2, dim, device=device, dtype=torch.bfloat16)
-            buf_ref = buf.clone()
-            wi = torch.randn(dim, device=device, dtype=torch.bfloat16)
-            wo = torch.randn(dim, device=device, dtype=torch.bfloat16)
-            in_cfg = Norm.rms(wi, eps=1e-5, weight_offset=1.0)
-            y = rms_norm(buf, wo, residual=buf, input_norm=in_cfg)
-            yr = rms_norm_reference(buf_ref, wo, residual=buf_ref, input_norm=in_cfg)
-            torch.testing.assert_close(buf, buf_ref, rtol=1e-2, atol=1e-2)
-            torch.testing.assert_close(y, yr, rtol=1e-2, atol=1e-2)
-
-        # Non-unit-stride input_norm.weight + norm_before_gate=False on fused Triton (1- & 2-pass).
-        for dim in (256, 9216):
-            xd = torch.randn(2, dim, device=device, dtype=torch.bfloat16)
-            gd = torch.randn_like(xd)
-            rd = torch.randn_like(xd)
-            rd_ref = rd.clone()
-            wi_strided = torch.randn(dim * 2, device=device, dtype=torch.bfloat16)[::2]
-            wo_d = torch.randn(dim, device=device, dtype=torch.bfloat16)
-            in_d = Norm.rms(wi_strided, eps=1e-5, weight_offset=1.0)
-            with capture_triton_launches() as d_launches:
-                yd = rms_norm(
-                    xd,
-                    wo_d,
-                    gate=gd,
-                    gate_type="sigmoid",
-                    norm_before_gate=False,
-                    eps=1e-6,
-                    weight_offset=1.0,
-                    residual=rd,
-                    input_norm=in_d,
-                )
-            assert d_launches == ["rms_norm_kernel"], d_launches
-            yd_ref = rms_norm_reference(
-                xd,
-                wo_d,
-                gate=gd,
-                gate_type="sigmoid",
-                norm_before_gate=False,
-                eps=1e-6,
-                weight_offset=1.0,
-                residual=rd_ref,
-                input_norm=in_d,
-            )
-            torch.testing.assert_close(rd, rd_ref, rtol=1e-2, atol=1e-2)
-            torch.testing.assert_close(yd, yd_ref, rtol=1e-2, atol=1e-2)
-
-        xs = torch.randn(2, 3, 256, device=device, dtype=torch.bfloat16)[..., ::2]
-        rs = torch.randn(2, 3, 256, device=device, dtype=torch.bfloat16)[..., ::2]
-        rs_ref = rs.clone()
-        wi_s = torch.randn(128, device=device, dtype=torch.float32)
-        wo_s = torch.randn(128, device=device, dtype=torch.float32)
-        in_neg = Norm.rms(torch._neg_view(wi_s), eps=1e-5)
-        ys = rms_norm(xs, wo_s, residual=rs, input_norm=in_neg)
-        ys_ref = rms_norm_reference(xs, wo_s, residual=rs_ref, input_norm=in_neg)
-        torch.testing.assert_close(rs, rs_ref, rtol=1e-2, atol=1e-2)
-        torch.testing.assert_close(ys, ys_ref, rtol=1e-2, atol=1e-2)
-
-
-@pytest.mark.parametrize("device", _DEVICES)
-def test_rms_norm_input_norm_compile_and_cudagraph(device: str) -> None:
-    """Verify dynamic fullgraph compile and CUDA/HIP Graph replay for input_norm."""
-    torch.manual_seed(1556)
-    for hidden_dim in (256, 9216):
-        torch.compiler.reset()
-        wi_c = torch.randn(hidden_dim, device=device, dtype=torch.bfloat16)
-        wo_c = torch.randn(hidden_dim, device=device, dtype=torch.bfloat16)
-        in_cfg_c = Norm.rms(wi_c, eps=1e-5, weight_offset=1.0)
-        counter = CompileCounterWithBackend("inductor")
-        compiled = torch.compile(
-            lambda inp, r_, w_=wo_c, in_=in_cfg_c: rms_norm(
-                inp, w_, eps=1e-5, weight_offset=1.0, residual=r_, input_norm=in_
-            ),
-            backend=counter,
-            fullgraph=True,
-            dynamic=True,
-        )
-        with torch.inference_mode():
-            for rows in (2, 5):
-                xc = torch.randn(rows, hidden_dim, device=device, dtype=torch.bfloat16)
-                rc = torch.randn_like(xc)
-                rc_ref = rc.clone()
-                yc = compiled(xc, rc)
-                yr = rms_norm_reference(
-                    xc, wo_c, eps=1e-5, weight_offset=1.0, residual=rc_ref, input_norm=in_cfg_c
-                )
-                torch.testing.assert_close(rc, rc_ref, rtol=1e-2, atol=1e-2)
-                torch.testing.assert_close(yc, yr, rtol=1e-2, atol=1e-2)
-        assert counter.frame_count == 1
-
-    wi_g = torch.randn(2048, device=device, dtype=torch.bfloat16)
-    wo_g = torch.randn(2048, device=device, dtype=torch.bfloat16)
-    in_cfg_g = Norm.rms(wi_g, eps=1e-5, weight_offset=1.0)
-    with torch.inference_mode():
-        sx = torch.randn(3, 2048, device=device, dtype=torch.bfloat16)
-        sr = torch.randn_like(sx)
-        _ = rms_norm(sx, wo_g, residual=sr.clone(), input_norm=in_cfg_g)
-        torch.cuda.synchronize()
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            sy = rms_norm(sx, wo_g, residual=sr, input_norm=in_cfg_g)
-        nx = torch.randn_like(sx)
-        nr = torch.randn_like(sr)
-        nr_ref = nr.clone()
-        sx.copy_(nx)
-        sr.copy_(nr)
-        graph.replay()
-        torch.cuda.synchronize()
-        ny_ref = rms_norm_reference(nx, wo_g, residual=nr_ref, input_norm=in_cfg_g)
-        torch.testing.assert_close(sr, nr_ref, rtol=1e-2, atol=1e-2)
-        torch.testing.assert_close(sy, ny_ref, rtol=1e-2, atol=1e-2)
+        ),
+    ):
+        _expect_err("does not support gated Norm", fn)
+    for fn in (
+        lambda: prepare_input(x_cpu, lin_w, norm=Norm.rms(w_q)),
+        lambda: linear_projections(x_cpu, [lin_w], norm=Norm.rms(w_q)),
+        lambda: hc_prepare(hc_x, hc_dw, hc_uw, norm=Norm.rms(w_q)),
+    ):
+        _expect_err(r"unquantized torch\.Tensor", fn, TypeError)

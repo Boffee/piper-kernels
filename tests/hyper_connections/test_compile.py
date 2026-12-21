@@ -15,6 +15,7 @@ from _compile_resources import (
     cuda_target,
     hip_target,
 )
+from torch._higher_order_ops.triton_kernel_wrap import identify_accessed_tensors
 from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
 
@@ -31,6 +32,7 @@ from piper_kernels.ops._hyper_connections._nvidia.kernels import (
 )
 from piper_kernels.ops._hyper_connections.contracts import (
     HcPrepareInputs,
+    HcPrepareTcPlan,
     HyperConnectionsBackend,
     MhcRmsProjInputs,
 )
@@ -53,12 +55,117 @@ from piper_kernels.ops._hyper_connections.kernels import (
     stream_step_norm_kernel,
 )
 
-_SECONDARY_COMPILE_TARGETS = [
-    cuda_target(86),
-    cuda_target(121),
-    pytest.param(hip_target("gfx1200"), marks=REQUIRES_LINUX_HIP),
-]
+_p = pytest.param
+_SM80, _SM86, _SM89, _SM120, _SM121 = (cuda_target(a) for a in (80, 86, 89, 120, 121))
+_GFX1200, _GFX1201 = hip_target("gfx1200"), hip_target("gfx1201")
 _HC_INT8_TC_SHAPES = ((16, 2048), (16, 2560), (16, 4096), (32, 2048), (32, 2560))
+
+_KERNEL_SIGS: dict[Any, str] = {
+    hc_gate_mix_kernel: (
+        "*bf16: gate_ptr x_ptr out_ptr; i32: num_groups hidden_dim; "
+        "i64: total_rows sg_row sg_group sx_row sx_group so_row"
+    ),
+    stream_combine_kernel: (
+        "*bf16: x_ptr out_ptr; *fp32: h_pre_ptr; i32: num_streams hidden_dim; "
+        "i64: total_rows sx_row sx_stream sh_row sh_g so_row"
+    ),
+    stream_step_kernel: (
+        "*bf16: x_ptr branch_ptr out_ptr read_out_ptr aux_out_ptr; "
+        "*fp32: h_res_ptr h_post_ptr h_pre_ptr h_pre_aux_ptr; i32: num_streams hidden_dim; "
+        "i64: total_rows sx_row sx_stream sb_row shr_row shr_i shr_j shp_row shp_g "
+        "shpre_row shpre_g shaux_row shaux_g so_row so_stream sro_row sao_row"
+    ),
+    stream_combine_norm_kernel: (
+        "*bf16: x_ptr w_ptr out_ptr; *fp32: h_pre_ptr; i32: num_streams hidden_dim; "
+        "i64: total_rows sx_row sx_stream sh_row sh_g sw so_row; fp32: eps weight_offset"
+    ),
+    stream_step_norm_kernel: (
+        "*bf16: x_ptr branch_ptr nw_ptr aux_nw_ptr out_ptr read_out_ptr aux_out_ptr; "
+        "*fp32: h_res_ptr h_post_ptr h_pre_ptr h_pre_aux_ptr; i32: num_streams hidden_dim; "
+        "i64: total_rows sx_row sx_stream sb_row shr_row shr_i shp_row shp_g shpre_row shpre_g "
+        "shaux_row shaux_g snw saux_nw so_row so_stream sro_row sao_row; "
+        "fp32: eps weight_offset aux_eps aux_weight_offset"
+    ),
+    hc_prologue_kernel: (
+        "*bf16: x_ptr res_ptr res_scale_ptr w_ptr y_ptr; i32: hidden_dim num_groups; "
+        "i64: n1 n2 sx0 sx1 sx2 sr0 sr1 sr2 srs_row sw_group sw sy_row; fp32: eps weight_offset"
+    ),
+    hc_down_m1_kernel: (
+        "*bf16: x_ptr w_down_ptr w_inj_ptr; *fp32: partials_ptr; "
+        "i32: rank flat_dim n_down sw_down_row sw_inj_row"
+    ),
+    hc_up_mix_m1_kernel: (
+        "*fp32: partials_ptr; *bf16: w_up_ptr x_ptr down_bias_ptr up_bias_ptr inj_bias_ptr "
+        "out_ptr inj_out_ptr; i32: rank hidden_dim n_down sw_up_row; fp32: down_scale"
+    ),
+    hc_reduce_rot_quant_kernel: (
+        "*fp32: partials_ptr up_act_scale_ptr hs_ptr; *bf16: down_bias_ptr inj_bias_ptr "
+        "inj_out_ptr; *i8: hq_ptr; i32: total_rows rank num_streams n_down active_split_k; "
+        "fp32: down_scale"
+    ),
+    hc_down_int8_m1_nvidia_kernel: (
+        "*bf16: x_ptr winj_unquantized_ptr; *u32: wq_u32_ptr winj_q_u32_ptr; "
+        "*fp32: ws_ptr act_scale_ptr winj_s_ptr partials_ptr; "
+        "i32: flat_dim rank n_down sw_inj_row active_split_k"
+    ),
+    hc_up_mix_int8_m1_nvidia_kernel: (
+        "*u32: hq_u32_ptr wq_u32_ptr; *fp32: hs_ptr ws_ptr; "
+        "*bf16: ub_ptr x_ptr out_ptr; i32: rank_u32 hidden_dim"
+    ),
+    hc_down_int8_m1_amd_kernel: (
+        "*bf16: x_ptr winj_unquantized_ptr down_bias_ptr inj_bias_ptr inj_out_ptr; "
+        "*i64: wq_i64_ptr winj_q_i64_ptr; *fp32: ws_ptr act_scale_ptr winj_s_ptr h_act_ptr; "
+        "i32: flat_dim rank n_down sw_inj_row; fp32: down_scale"
+    ),
+    hc_up_mix_int8_m1_amd_kernel: (
+        "*fp32: h_act_ptr up_act_scale_ptr ws_ptr; *i64: wq_i64_ptr; "
+        "*bf16: ub_ptr x_ptr out_ptr; i32: rank hidden_dim"
+    ),
+    hc_prep_int8_streams_kernel: (
+        "*bf16: x_ptr res_ptr res_scale_ptr nw_ptr y_norm_ptr; *fp32: act_scale_ptr xs_ptr; "
+        "*i8: xq_ptr; i32: total_rows num_streams hidden_dim sx_row sr_row srs_row snw_group "
+        "snw_d; fp32: eps weight_offset"
+    ),
+    hc_down_int8_tc_kernel: (
+        "*i8: xq_ptr wq_ptr winj_q_ptr; *fp32: xs_ptr ws_ptr winj_s_ptr partials_ptr; "
+        "*bf16: x_hp_ptr winj_unquantized_ptr; "
+        "i32: total_rows rank flat_dim n_down sx_hp_row sw_inj_row"
+    ),
+    hc_up_mix_int8_tc_kernel: (
+        "*i8: hq_ptr wq_ptr; *fp32: hs_ptr ws_ptr; *bf16: x_ptr up_bias_ptr out_ptr; "
+        "i32: total_rows rank hidden_dim sx_row"
+    ),
+}
+_UP_MIX_PACKED_TC_ATTRS = {
+    (hc_up_mix_packed_tc_kernel.arg_names.index(n),): [["tt.divisibility", 16]]
+    for n in (
+        "h_act_ptr",
+        "w_up_ptr",
+        "x_ptr",
+        "up_bias_ptr",
+        "out_ptr",
+        "rank",
+        "hidden_dim",
+        "sx_row",
+        "sw_up_row",
+    )
+}
+
+
+def _fill(value: object, names: str) -> dict[str, object]:
+    return dict.fromkeys(names.split(), value)
+
+
+def _flags(on: str = "", off: str = "", **extra: object) -> dict[str, object]:
+    return {**_fill(True, on), **_fill(False, off), **extra}
+
+
+def _hc_inputs(
+    h: int = 2048, r: int = 256, *, g: int = 4, inj: bool = True, rows: int = 1
+) -> HcPrepareInputs:
+    return HcPrepareInputs(
+        num_streams=g, hidden_dim=h, rank=r, n_down=r + (g if inj else 0), total_rows=rows
+    )
 
 
 def _backend_for(accel: AcceleratorTarget) -> HyperConnectionsBackend:
@@ -71,25 +178,88 @@ def _reference_sm_count(accel: AcceleratorTarget) -> int:
     return 170 if accel.supports_tma else 80
 
 
+def _compile(
+    fn: Any,
+    target: GPUTarget,
+    consts: dict[str, object],
+    warps: int,
+    stages: int | None = None,
+    *,
+    sig: str | None = None,
+    attrs: dict[Any, Any] | None = None,
+    hip_fences: bool = False,
+) -> Any:
+    spec = _KERNEL_SIGS[fn] if sig is None else sig
+    sig_dict = {
+        n: ty.strip() for c in spec.split(";") for ty, ns in [c.split(":")] for n in ns.split()
+    }
+    opts: dict[str, object] = {"num_warps": warps}
+    if stages is not None:
+        opts["num_stages"] = stages
+    is_hip = target.backend == "hip"
+    if hip_fences and is_hip:
+        opts.update(rocm_lds_only_fence_options())
+    src = (
+        ASTSource(fn, sig_dict, constexprs=consts)
+        if attrs is None
+        else ASTSource(fn, sig_dict, constexprs=consts, attrs=attrs)
+    )
+    if hip_fences:
+        return compile_and_assert_zero_spills(src, target, opts, check_lds_only_fences=is_hip)
+    return compile_and_assert_zero_spills(src, target, opts)
+
+
+def _compile_reduce_rot_quant(
+    target: GPUTarget,
+    has_inj: bool,
+    split_k: int,
+    block_r: int,
+    use_pdl: bool,
+    warps: int,
+    stages: int,
+    *,
+    hip_fences: bool = False,
+) -> Any:
+    consts = _flags(
+        "use_silu has_down_bias",
+        "has_static_scale",
+        has_inj=has_inj,
+        has_inj_bias=has_inj,
+        split_k=split_k,
+        group_size=64,
+        inv_sqrt_g=0.125,
+        block_r=block_r,
+        block_g=4,
+        accelerator_backend=target.backend,
+        use_pdl=use_pdl,
+    )
+    return _compile(
+        hc_reduce_rot_quant_kernel, target, consts, warps, stages, hip_fences=hip_fences
+    )
+
+
+def _assert_split_k_aligned(plan: HcPrepareTcPlan, hidden_dim: int) -> int:
+    k_per_split = (
+        ((4 * hidden_dim + plan.split_k - 1) // plan.split_k + plan.down_block_k - 1)
+        // plan.down_block_k
+        * plan.down_block_k
+    )
+    assert k_per_split <= hidden_dim
+    assert hidden_dim % k_per_split == 0
+    return k_per_split
+
+
 def _dual_primary_with_sm80_canaries(
-    cases: list[tuple[str, tuple[Any, ...]]],
-    sm80_indices: tuple[int, ...],
+    cases: list[tuple[str, tuple[Any, ...]]], sm80_indices: tuple[int, ...]
 ) -> list[Any]:
     """Cover full case matrix on sm120 + gfx1201, plus representative sm80 canaries."""
     params: list[Any] = []
     for cid, case in cases:
-        params.append(pytest.param(cuda_target(120), *case, id=f"cuda-120-{cid}"))
-        params.append(
-            pytest.param(
-                hip_target("gfx1201"),
-                *case,
-                marks=REQUIRES_LINUX_HIP,
-                id=f"hip-gfx1201-{cid}",
-            )
-        )
+        params.append(_p(_SM120, *case, id=f"cuda-120-{cid}"))
+        params.append(_p(_GFX1201, *case, marks=REQUIRES_LINUX_HIP, id=f"hip-gfx1201-{cid}"))
     for idx in sm80_indices:
         cid, case = cases[idx]
-        params.append(pytest.param(cuda_target(80), *case, id=f"cuda-80-{cid}"))
+        params.append(_p(_SM80, *case, id=f"cuda-80-{cid}"))
     return params
 
 
@@ -105,31 +275,11 @@ def _dual_primary_with_sm80_canaries(
     ),
 )
 def test_hc_gate_mix_kernel_compiles_zero_spills(
-    target: GPUTarget,
-    static_groups: int,
-    block_h: int,
-    num_warps: int,
+    target: GPUTarget, static_groups: int, block_h: int, num_warps: int
 ) -> None:
-    ptr_ty = "*bf16"
-    sig = {
-        "gate_ptr": ptr_ty,
-        "x_ptr": ptr_ty,
-        "out_ptr": ptr_ty,
-        "total_rows": "i64",
-        "num_groups": "i32",
-        "hidden_dim": "i32",
-        "sg_row": "i64",
-        "sg_group": "i64",
-        "sx_row": "i64",
-        "sx_group": "i64",
-        "so_row": "i64",
-    }
-    source = ASTSource(
-        hc_gate_mix_kernel,
-        sig,
-        constexprs={"static_groups": static_groups, "block_h": block_h},
+    _compile(
+        hc_gate_mix_kernel, target, {"static_groups": static_groups, "block_h": block_h}, num_warps
     )
-    compile_and_assert_zero_spills(source, target, {"num_warps": num_warps})
 
 
 @pytest.mark.parametrize(
@@ -149,85 +299,45 @@ def test_hc_gate_mix_kernel_compiles_zero_spills(
     ),
 )
 def test_mhc_rms_proj_kernel_compiles_zero_spills(
-    target: GPUTarget,
-    x_ty: str,
-    w_ty: str,
-    use_ieee_dot: bool,
-    split_fp32_w: bool,
-    block_n: int,
+    target: GPUTarget, x_ty: str, w_ty: str, use_ieee_dot: bool, split_fp32_w: bool, block_n: int
 ) -> None:
     accel = AcceleratorTarget.from_compiler_target(target)
     plan = _backend_for(accel).plan_mhc_rms_proj(
         accel,
-        MhcRmsProjInputs(
-            use_ieee_dot=use_ieee_dot,
-            split_fp32_w=split_fp32_w,
-            block_n=block_n,
-        ),
+        MhcRmsProjInputs(use_ieee_dot=use_ieee_dot, split_fp32_w=split_fp32_w, block_n=block_n),
     )
-    sig: dict[str, str] = {
-        "x_ptr": x_ty,
-        "w_ptr": w_ty,
-        "phi_ptr": "*fp32",
-        "total_rows": "i64",
-        "out_dim": "i32",
-        "flat_dim": "i32",
-        "sx_row": "i64",
-        "sw_out": "i64",
-        "norm_eps": "fp32",
-    }
-    constexprs: dict[str, object] = {
+    sig = (
+        f"{x_ty}: x_ptr; {w_ty}: w_ptr; *fp32: phi_ptr; i32: out_dim flat_dim; "
+        "i64: total_rows sx_row sw_out; fp32: norm_eps"
+    )
+    consts = {
         "use_ieee_dot": use_ieee_dot,
         "split_fp32_w": split_fp32_w,
         "block_m": plan.block_m,
         "block_n": block_n,
         "block_k": plan.block_k,
     }
-    source = ASTSource(mhc_rms_proj_kernel, sig, constexprs=constexprs)
-    compile_and_assert_zero_spills(
-        source, target, {"num_warps": plan.num_warps, "num_stages": plan.num_stages}
-    )
+    _compile(mhc_rms_proj_kernel, target, consts, plan.num_warps, plan.num_stages, sig=sig)
 
 
 @pytest.mark.parametrize(
     ("target", "block_s", "block_g", "has_bias"),
     _dual_primary_with_sm80_canaries(
-        [
-            ("g2-no-bias", (64, 2, False)),
-            ("g4-bias", (64, 4, True)),
-            ("g8-bias", (16, 8, True)),
-        ],
+        [("g2-no-bias", (64, 2, False)), ("g4-bias", (64, 4, True)), ("g8-bias", (16, 8, True))],
         sm80_indices=(1,),
     ),
 )
 def test_mhc_sinkhorn_kernel_compiles_zero_spills(
-    target: GPUTarget,
-    block_s: int,
-    block_g: int,
-    has_bias: bool,
+    target: GPUTarget, block_s: int, block_g: int, has_bias: bool
 ) -> None:
-    sig: dict[str, str] = {
-        "phi_ptr": "*fp32",
-        "h_pre_ptr": "*fp32",
-        "h_post_ptr": "*fp32",
-        "h_res_ptr": "*fp32",
-        "total_rows": "i64",
-        "num_streams": "i32",
-        "sinkhorn_eps": "fp32",
-        "post_scale": "fp32",
-        "sinkhorn_iters": "i32",
-    }
-    constexprs: dict[str, object] = {
-        "has_bias": has_bias,
-        "block_s": block_s,
-        "block_g": block_g,
-    }
-    if has_bias:
-        sig["bias_ptr"] = "*fp32"
-    else:
-        constexprs["bias_ptr"] = None
-    source = ASTSource(mhc_sinkhorn_kernel, sig, constexprs=constexprs)
-    compile_and_assert_zero_spills(source, target, {"num_warps": 4})
+    sig = (
+        f"*fp32: phi_ptr h_pre_ptr h_post_ptr h_res_ptr{' bias_ptr' if has_bias else ''}; "
+        "i64: total_rows; i32: num_streams sinkhorn_iters; fp32: sinkhorn_eps post_scale"
+    )
+    consts: dict[str, object] = {"has_bias": has_bias, "block_s": block_s, "block_g": block_g}
+    if not has_bias:
+        consts["bias_ptr"] = None
+    _compile(mhc_sinkhorn_kernel, target, consts, 4, sig=sig)
 
 
 @pytest.mark.parametrize(
@@ -250,74 +360,24 @@ def test_stream_combine_and_step_kernels_compile_zero_spills(
     num_warps: int,
     res_mode: int,
 ) -> None:
-    combine_sig = {
-        "x_ptr": "*bf16",
-        "h_pre_ptr": "*fp32",
-        "out_ptr": "*bf16",
-        "total_rows": "i64",
-        "num_streams": "i32",
-        "hidden_dim": "i32",
-        "sx_row": "i64",
-        "sx_stream": "i64",
-        "sh_row": "i64",
-        "sh_g": "i64",
-        "so_row": "i64",
-    }
-    compile_and_assert_zero_spills(
-        ASTSource(
-            stream_combine_kernel,
-            combine_sig,
-            constexprs={"static_streams": static_streams, "block_h": block_h},
-        ),
+    _compile(
+        stream_combine_kernel,
         target,
-        {"num_warps": num_warps},
+        {"static_streams": static_streams, "block_h": block_h},
+        num_warps,
     )
-
-    step_sig = {
-        "x_ptr": "*bf16",
-        "branch_ptr": "*bf16",
-        "h_res_ptr": "*fp32",
-        "h_post_ptr": "*fp32",
-        "h_pre_ptr": "*fp32",
-        "h_pre_aux_ptr": "*fp32",
-        "out_ptr": "*bf16",
-        "read_out_ptr": "*bf16",
-        "aux_out_ptr": "*bf16",
-        "total_rows": "i64",
-        "num_streams": "i32",
-        "hidden_dim": "i32",
-        "sx_row": "i64",
-        "sx_stream": "i64",
-        "sb_row": "i64",
-        "shr_row": "i64",
-        "shr_i": "i64",
-        "shr_j": "i64",
-        "shp_row": "i64",
-        "shp_g": "i64",
-        "shpre_row": "i64",
-        "shpre_g": "i64",
-        "shaux_row": "i64",
-        "shaux_g": "i64",
-        "so_row": "i64",
-        "so_stream": "i64",
-        "sro_row": "i64",
-        "sao_row": "i64",
-    }
-    compile_and_assert_zero_spills(
-        ASTSource(
-            stream_step_kernel,
-            step_sig,
-            constexprs={
-                "res_mode": res_mode,
-                "static_streams": static_streams,
-                "block_g": block_g,
-                "has_read": True,
-                "has_aux_read": res_mode != 2,
-                "block_h": block_h,
-            },
-        ),
+    _compile(
+        stream_step_kernel,
         target,
-        {"num_warps": num_warps},
+        _flags(
+            "has_read",
+            res_mode=res_mode,
+            static_streams=static_streams,
+            block_g=block_g,
+            has_aux_read=res_mode != 2,
+            block_h=block_h,
+        ),
+        num_warps,
     )
 
 
@@ -342,95 +402,20 @@ def test_stream_norm_kernels_compile_zero_spills(
     has_aux: bool,
 ) -> None:
     if res_mode == 1:
-        comb_norm_sig = {
-            "x_ptr": "*bf16",
-            "h_pre_ptr": "*fp32",
-            "w_ptr": "*bf16",
-            "out_ptr": "*bf16",
-            "total_rows": "i64",
-            "num_streams": "i32",
-            "hidden_dim": "i32",
-            "sx_row": "i64",
-            "sx_stream": "i64",
-            "sh_row": "i64",
-            "sh_g": "i64",
-            "sw": "i64",
-            "so_row": "i64",
-            "eps": "fp32",
-            "weight_offset": "fp32",
-        }
-        compile_and_assert_zero_spills(
-            ASTSource(
-                stream_combine_norm_kernel,
-                comb_norm_sig,
-                constexprs={
-                    "static_streams": static_streams,
-                    "has_weight": True,
-                    "has_weight_offset": True,
-                    "block_h": block_h,
-                },
-            ),
+        _compile(
+            stream_combine_norm_kernel,
             target,
-            {"num_warps": num_warps},
+            _flags("has_weight has_weight_offset", static_streams=static_streams, block_h=block_h),
+            num_warps,
         )
-
-    step_norm_sig = {
-        "x_ptr": "*bf16",
-        "branch_ptr": "*bf16",
-        "h_res_ptr": "*fp32",
-        "h_post_ptr": "*fp32",
-        "h_pre_ptr": "*fp32",
-        "h_pre_aux_ptr": "*fp32",
-        "nw_ptr": "*bf16",
-        "aux_nw_ptr": "*bf16",
-        "out_ptr": "*bf16",
-        "read_out_ptr": "*bf16",
-        "aux_out_ptr": "*bf16",
-        "total_rows": "i64",
-        "num_streams": "i32",
-        "hidden_dim": "i32",
-        "sx_row": "i64",
-        "sx_stream": "i64",
-        "sb_row": "i64",
-        "shr_row": "i64",
-        "shr_i": "i64",
-        "shp_row": "i64",
-        "shp_g": "i64",
-        "shpre_row": "i64",
-        "shpre_g": "i64",
-        "shaux_row": "i64",
-        "shaux_g": "i64",
-        "snw": "i64",
-        "saux_nw": "i64",
-        "so_row": "i64",
-        "so_stream": "i64",
-        "sro_row": "i64",
-        "sao_row": "i64",
-        "eps": "fp32",
-        "weight_offset": "fp32",
-        "aux_eps": "fp32",
-        "aux_weight_offset": "fp32",
-    }
-    compile_and_assert_zero_spills(
-        ASTSource(
-            stream_step_norm_kernel,
-            step_norm_sig,
-            constexprs={
-                "res_mode": res_mode,
-                "static_streams": static_streams,
-                "has_aux_read": has_aux,
-                "has_norm": True,
-                "has_norm_weight": True,
-                "has_norm_offset": True,
-                "has_aux_norm": has_aux,
-                "has_aux_norm_weight": has_aux,
-                "has_aux_norm_offset": has_aux,
-                "block_h": block_h,
-            },
-        ),
-        target,
-        {"num_warps": num_warps},
+    consts = _flags(
+        "has_norm has_norm_weight has_norm_offset",
+        res_mode=res_mode,
+        static_streams=static_streams,
+        block_h=block_h,
+        **_fill(has_aux, "has_aux_read has_aux_norm has_aux_norm_weight has_aux_norm_offset"),
     )
+    _compile(stream_step_norm_kernel, target, consts, num_warps)
 
 
 @pytest.mark.parametrize(
@@ -446,636 +431,329 @@ def test_stream_norm_kernels_compile_zero_spills(
     ),
 )
 def test_hc_prologue_kernel_compiles_zero_spills(
-    target: GPUTarget,
-    single_pass: bool,
-    block_d: int,
-    num_warps: int,
-    apply_norm: bool,
+    target: GPUTarget, single_pass: bool, block_d: int, num_warps: int, apply_norm: bool
 ) -> None:
-    sig = {
-        "x_ptr": "*bf16",
-        "res_ptr": "*bf16",
-        "res_scale_ptr": "*bf16",
-        "w_ptr": "*bf16",
-        "y_ptr": "*bf16",
-        "hidden_dim": "i32",
-        "num_groups": "i32",
-        "n1": "i64",
-        "n2": "i64",
-        "sx0": "i64",
-        "sx1": "i64",
-        "sx2": "i64",
-        "sr0": "i64",
-        "sr1": "i64",
-        "sr2": "i64",
-        "srs_row": "i64",
-        "sw_group": "i64",
-        "sw": "i64",
-        "sy_row": "i64",
-        "eps": "fp32",
-        "weight_offset": "fp32",
-    }
-    constexprs: dict[str, object] = {
-        "is_2d_strided": True,
-        "has_residual": True,
-        "has_residual_scale": True,
-        "res_scale_hc_sigmoid": True,
-        "has_weight": apply_norm,
-        "is_grouped_weight": apply_norm,
-        "has_weight_offset": apply_norm,
-        "single_pass": single_pass,
-        "block_d": block_d,
-        "apply_norm": apply_norm,
-    }
-    compile_and_assert_zero_spills(
-        ASTSource(hc_prologue_kernel, sig, constexprs=constexprs),
-        target,
-        {"num_warps": num_warps},
+    consts = _flags(
+        "is_2d_strided has_residual has_residual_scale res_scale_hc_sigmoid",
+        single_pass=single_pass,
+        block_d=block_d,
+        apply_norm=apply_norm,
+        **_fill(apply_norm, "has_weight is_grouped_weight has_weight_offset"),
     )
+    _compile(hc_prologue_kernel, target, consts, num_warps)
+
+
+def _assert_ttir_writes(kernel: Any, kw: dict[str, object], expected: list[str]) -> None:
+    assert sorted(
+        d.name for d in identify_accessed_tensors(kernel, kw, {}).read_writes.writes
+    ) == sorted(expected)
 
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm")
 def test_stream_and_hc_prologue_kernels_ttir_writes() -> None:
     """Verify TTIR mutation tracking on stream_step, stream_step_norm, and hc_prologue kernels."""
-    from torch._higher_order_ops.triton_kernel_wrap import (  # noqa: PLC0415
-        identify_accessed_tensors,
+    dev, g, h = "cuda", 3, 3072
+    x_t, b_t = (
+        torch.randn(2, g, h, device=dev, dtype=torch.bfloat16),
+        torch.randn(2, h, device=dev, dtype=torch.bfloat16),
     )
+    h_ret, h_post, h_attn, h_sc = (torch.ones(g, device=dev, dtype=torch.float32) for _ in range(4))
+    w_attn, w_sc = (torch.ones(h, device=dev, dtype=torch.bfloat16) for _ in range(2))
+    o_t, r_t, a_t = torch.empty_like(x_t), torch.empty_like(b_t), torch.empty_like(b_t)
 
-    device = "cuda"
-    num_streams, hidden_dim = 3, 3072
-    x_t = torch.randn(2, num_streams, hidden_dim, device=device, dtype=torch.bfloat16)
-    b_t = torch.randn(2, hidden_dim, device=device, dtype=torch.bfloat16)
-    h_ret = torch.ones(num_streams, device=device, dtype=torch.float32)
-    h_post = torch.ones(num_streams, device=device, dtype=torch.float32)
-    h_attn = torch.ones(num_streams, device=device, dtype=torch.float32)
-    h_sc = torch.ones(num_streams, device=device, dtype=torch.float32)
-    w_attn = torch.ones(hidden_dim, device=device, dtype=torch.bfloat16)
-    w_sc = torch.ones(hidden_dim, device=device, dtype=torch.bfloat16)
-    o_t = torch.empty_like(x_t)
-    r_t = torch.empty_like(b_t)
-    a_t = torch.empty_like(b_t)
-
+    sbase: dict[str, object] = {
+        **_fill(0, "shr_row shp_row shpre_row shaux_row"),
+        **_fill(1, "shr_i shp_g shpre_g shaux_g res_mode"),
+        **_fill(g * h, "sx_row so_row"),
+        **_fill(h, "sx_stream sb_row so_stream sro_row sao_row hidden_dim"),
+        **_fill(g, "num_streams static_streams"),
+        "x_ptr": x_t,
+        "branch_ptr": b_t,
+        "h_res_ptr": h_ret,
+        "h_post_ptr": h_post,
+        "out_ptr": o_t,
+        "total_rows": 2,
+    }
     for has_read, has_aux in ((False, False), (True, False), (True, True)):
-        step_kw: dict[str, object] = {
-            "x_ptr": x_t,
-            "branch_ptr": b_t,
-            "h_res_ptr": h_ret,
-            "h_post_ptr": h_post,
+        kw = {
+            **sbase,
             "h_pre_ptr": h_attn if has_read else x_t,
             "h_pre_aux_ptr": h_sc if has_aux else x_t,
-            "out_ptr": o_t,
             "read_out_ptr": r_t if has_read else o_t,
             "aux_out_ptr": a_t if has_aux else o_t,
-            "total_rows": 2,
-            "num_streams": num_streams,
-            "hidden_dim": hidden_dim,
-            "sx_row": num_streams * hidden_dim,
-            "sx_stream": hidden_dim,
-            "sb_row": hidden_dim,
-            "shr_row": 0,
-            "shr_i": 1,
             "shr_j": 0,
-            "shp_row": 0,
-            "shp_g": 1,
-            "shpre_row": 0,
-            "shpre_g": 1,
-            "shaux_row": 0,
-            "shaux_g": 1,
-            "so_row": num_streams * hidden_dim,
-            "so_stream": hidden_dim,
-            "sro_row": hidden_dim,
-            "sao_row": hidden_dim,
-            "res_mode": 1,
-            "static_streams": num_streams,
             "block_g": 2,
             "has_read": has_read,
             "has_aux_read": has_aux,
             "block_h": 256,
         }
-        acc = identify_accessed_tensors(stream_step_kernel, step_kw, {})
-        writes = sorted(d.name for d in acc.read_writes.writes)
-        expected = sorted(
+        _assert_ttir_writes(
+            stream_step_kernel,
+            kw,
             ["out_ptr"]
             + (["read_out_ptr"] if has_read else [])
-            + (["aux_out_ptr"] if has_aux else [])
+            + (["aux_out_ptr"] if has_aux else []),
         )
-        assert writes == expected
 
+    nbase: dict[str, object] = {
+        **sbase,
+        "h_pre_ptr": h_attn,
+        "nw_ptr": w_attn,
+        "read_out_ptr": r_t,
+        **_fill(1, "snw saux_nw"),
+        **_fill(1e-5, "eps aux_eps"),
+        **_fill(0.0, "weight_offset aux_weight_offset"),
+        **_flags("has_norm has_norm_weight", "has_norm_offset has_aux_norm_offset", block_h=4096),
+    }
     for has_aux in (False, True):
-        norm_kw: dict[str, object] = {
-            "x_ptr": x_t,
-            "branch_ptr": b_t,
-            "h_res_ptr": h_ret,
-            "h_post_ptr": h_post,
-            "h_pre_ptr": h_attn,
+        kw = {
+            **nbase,
             "h_pre_aux_ptr": h_sc if has_aux else x_t,
-            "nw_ptr": w_attn,
             "aux_nw_ptr": w_sc if has_aux else x_t,
-            "out_ptr": o_t,
-            "read_out_ptr": r_t,
             "aux_out_ptr": a_t if has_aux else o_t,
-            "total_rows": 2,
-            "num_streams": num_streams,
-            "hidden_dim": hidden_dim,
-            "sx_row": num_streams * hidden_dim,
-            "sx_stream": hidden_dim,
-            "sb_row": hidden_dim,
-            "shr_row": 0,
-            "shr_i": 1,
-            "shp_row": 0,
-            "shp_g": 1,
-            "shpre_row": 0,
-            "shpre_g": 1,
-            "shaux_row": 0,
-            "shaux_g": 1,
-            "snw": 1,
-            "saux_nw": 1,
-            "so_row": num_streams * hidden_dim,
-            "so_stream": hidden_dim,
-            "sro_row": hidden_dim,
-            "sao_row": hidden_dim,
-            "eps": 1e-5,
-            "weight_offset": 0.0,
-            "aux_eps": 1e-5,
-            "aux_weight_offset": 0.0,
-            "res_mode": 1,
-            "static_streams": num_streams,
-            "has_aux_read": has_aux,
-            "has_norm": True,
-            "has_norm_weight": True,
-            "has_norm_offset": False,
-            "has_aux_norm": has_aux,
-            "has_aux_norm_weight": has_aux,
-            "has_aux_norm_offset": False,
-            "block_h": 4096,
+            **_fill(has_aux, "has_aux_read has_aux_norm has_aux_norm_weight"),
         }
-        acc = identify_accessed_tensors(stream_step_norm_kernel, norm_kw, {})
-        writes = sorted(d.name for d in acc.read_writes.writes)
-        expected = sorted(["out_ptr", "read_out_ptr"] + (["aux_out_ptr"] if has_aux else []))
-        assert writes == expected
+        _assert_ttir_writes(
+            stream_step_norm_kernel,
+            kw,
+            ["out_ptr", "read_out_ptr"] + (["aux_out_ptr"] if has_aux else []),
+        )
 
     for h_dim in (2048, 9216):
-        single_pass = h_dim <= 8192
-        px = torch.randn(2, h_dim, device=device, dtype=torch.bfloat16)
-        pres = torch.randn(2, 4, h_dim, device=device, dtype=torch.bfloat16)
-        prs = torch.randn(2, 4, device=device, dtype=torch.bfloat16)
-        py = torch.empty_like(pres)
-        base_kw: dict[str, object] = {
-            **dict.fromkeys(("sx0", "sx1", "sr0", "sr1", "sw_group", "sw"), 0),
-            **dict.fromkeys(("sx2", "sr2", "sy_row", "hidden_dim"), h_dim),
-            **dict.fromkeys(("n1", "n2", "srs_row"), 1),
-            **dict.fromkeys(("has_weight", "is_grouped_weight", "has_weight_offset"), False),
-            "x_ptr": px,
-            "res_ptr": pres,
-            "res_scale_ptr": prs,
-            "w_ptr": px,
-            "num_groups": 4,
-            "eps": 1e-6,
-            "weight_offset": 0.0,
-            "is_2d_strided": True,
-            "single_pass": single_pass,
-            "block_d": 2048 if single_pass else 1024,
+        sp = h_dim <= 8192
+        px, pres = (
+            torch.randn(2, h_dim, device=dev, dtype=torch.bfloat16),
+            torch.randn(2, 4, h_dim, device=dev, dtype=torch.bfloat16),
+        )
+        prs, py = torch.randn_like(pres), torch.empty_like(pres)
+        pbase: dict[str, object] = {
+            **_fill(0, "sx0 sx1 sr0 sr1 sw_group sw"),
+            **_fill(h_dim, "sx2 sr2 sy_row hidden_dim"),
+            **_fill(1, "n1 n2 srs_row"),
+            **_fill(px, "x_ptr w_ptr"),
+            **_flags(
+                "is_2d_strided",
+                "has_weight is_grouped_weight has_weight_offset",
+                res_ptr=pres,
+                res_scale_ptr=prs,
+                num_groups=4,
+                eps=1e-6,
+                weight_offset=0.0,
+                single_pass=sp,
+                block_d=2048 if sp else 1024,
+            ),
         }
         for apply_norm, has_res in ((False, True), (True, True), (True, False)):
             kw = {
-                **base_kw,
+                **pbase,
                 "y_ptr": py if apply_norm else pres,
-                **dict.fromkeys(
-                    (
-                        "has_residual",
-                        "has_residual_scale",
-                        "res_scale_hc_sigmoid",
-                    ),
-                    has_res,
-                ),
                 "apply_norm": apply_norm,
+                **_fill(has_res, "has_residual has_residual_scale res_scale_hc_sigmoid"),
             }
-            acc = identify_accessed_tensors(hc_prologue_kernel, kw, {})
-            writes = sorted(d.name for d in acc.read_writes.writes)
-            expected = sorted((["res_ptr"] if has_res else []) + (["y_ptr"] if apply_norm else []))
-            assert writes == expected
-
-
-def _assert_hc_prepare_kernels_compile_zero_spills(
-    target: GPUTarget,
-    *,
-    has_inj: bool,
-    r_fits: bool,
-    smoke: bool = False,
-) -> None:
-    accel = AcceleratorTarget.from_compiler_target(target)
-    num_sms = _reference_sm_count(accel)
-    rank = 256 if r_fits else 512
-    n_down = rank + (4 if has_inj else 0)
-    backend = _backend_for(accel)
-    m1_plan = backend.plan_m1(
-        accel,
-        HcPrepareInputs(num_streams=4, hidden_dim=2048, rank=rank, n_down=n_down, total_rows=1),
-        num_sms=num_sms,
-    )
-    tc_plan = backend.plan_tc(
-        accel,
-        HcPrepareInputs(num_streams=4, hidden_dim=2048, rank=rank, n_down=n_down, total_rows=16),
-        num_sms=num_sms,
-    )
-    ptr = "*bf16"
-
-    # 1. hc_down_m1_kernel
-    src_dn_m1 = ASTSource(
-        fn=hc_down_m1_kernel,
-        signature={
-            "x_ptr": ptr,
-            "w_down_ptr": ptr,
-            "w_inj_ptr": ptr,
-            "partials_ptr": "*fp32",
-            "rank": "i32",
-            "flat_dim": "i32",
-            "n_down": "i32",
-            "sw_down_row": "i32",
-            "sw_inj_row": "i32",
-        },
-        constexprs={
-            "has_inj": has_inj,
-            "split_k": m1_plan.split_k,
-            "block_n": m1_plan.down_block_n,
-            "block_k": m1_plan.down_block_k,
-            "use_pdl": m1_plan.use_pdl,
-        },
-    )
-    compile_and_assert_zero_spills(
-        src_dn_m1,
-        target,
-        {"num_warps": m1_plan.down_num_warps, "num_stages": m1_plan.down_num_stages},
-    )
-
-    # 2. hc_up_mix_m1_kernel
-    src_up_m1 = ASTSource(
-        fn=hc_up_mix_m1_kernel,
-        signature={
-            "partials_ptr": "*fp32",
-            "w_up_ptr": ptr,
-            "x_ptr": ptr,
-            "down_bias_ptr": ptr,
-            "up_bias_ptr": ptr,
-            "inj_bias_ptr": ptr,
-            "out_ptr": ptr,
-            "inj_out_ptr": ptr,
-            "rank": "i32",
-            "hidden_dim": "i32",
-            "n_down": "i32",
-            "sw_up_row": "i32",
-            "down_scale": "fp32",
-        },
-        constexprs={
-            "num_streams": 4,
-            "block_g": 4,
-            "use_silu": True,
-            "has_down_bias": True,
-            "has_up_bias": True,
-            "has_inj": has_inj,
-            "has_inj_bias": has_inj,
-            "split_k": m1_plan.split_k,
-            "r_fits": r_fits,
-            "block_h": m1_plan.up_block_h,
-            "block_r": m1_plan.up_block_r,
-            "use_pdl": m1_plan.use_pdl,
-        },
-    )
-    compile_and_assert_zero_spills(
-        src_up_m1,
-        target,
-        {"num_warps": m1_plan.up_num_warps, "num_stages": m1_plan.up_num_stages},
-    )
-
-    # 3. hc_down_tc_kernel (unified fused Split-K + split_k=1 direct store for BF16 & FP16)
-    tc_block_ms = (16,) if smoke else (16, 32)
-    for bm_tc in tc_block_ms:
-        bm_plan = (
-            tc_plan
-            if bm_tc == tc_plan.block_m
-            else backend.plan_tc(
-                accel,
-                HcPrepareInputs(
-                    num_streams=4,
-                    hidden_dim=2048,
-                    rank=rank,
-                    n_down=n_down,
-                    total_rows=32 if bm_tc == 32 else 16,
-                ),
-                num_sms=num_sms,
-            )
-        )
-        # Tuples of (io_ptr, h_act_ptr, split_k, block_k).
-        down_variants: list[tuple[str, str, int, int]] = [
-            (ptr, ptr, bm_plan.split_k, bm_plan.down_block_k),
-        ]
-        if not smoke:
-            if has_inj:
-                down_variants.extend(
-                    [
-                        (ptr, ptr, 1, bm_plan.down_block_k),
-                        ("*fp16", "*fp32", bm_plan.split_k, bm_plan.down_block_k),
-                        # Small-flat_dim split_k=1 path uses block_k=64 on both vendors.
-                        ("*fp16", "*fp32", 1, 64),
-                    ]
-                )
-            else:
-                down_variants.append(("*fp16", "*fp32", 1, 64))
-        for dn_ptr, h_ptr, split_k, block_k in down_variants:
-            src_dn_tc = ASTSource(
-                fn=hc_down_tc_kernel,
-                signature={
-                    "x_ptr": dn_ptr,
-                    "w_down_ptr": dn_ptr,
-                    "w_inj_ptr": dn_ptr,
-                    "partials_ptr": "*fp32" if split_k > 1 else h_ptr,
-                    "done_cnt_ptr": "*i32" if split_k > 1 else h_ptr,
-                    "down_bias_ptr": dn_ptr,
-                    "inj_bias_ptr": dn_ptr,
-                    "h_act_ptr": h_ptr,
-                    "inj_out_ptr": dn_ptr,
-                    "total_rows": "i32",
-                    "rank": "i32",
-                    "num_streams": "i32",
-                    "flat_dim": "i32",
-                    "n_down": "i32",
-                    "sx_row": "i32",
-                    "sw_down_row": "i32",
-                    "sw_inj_row": "i32",
-                    "down_scale": "fp32",
-                },
-                constexprs={
-                    "use_silu": True,
-                    "has_down_bias": True,
-                    "has_inj": has_inj,
-                    "has_inj_bias": has_inj,
-                    "split_k": split_k,
-                    "block_m": bm_tc,
-                    "block_n": bm_plan.down_block_n,
-                    "block_k": block_k,
-                    "accelerator_backend": accel.backend,
-                    "use_pdl": bm_plan.use_pdl,
-                },
-            )
-            compile_and_assert_zero_spills(
-                src_dn_tc,
-                target,
-                {"num_warps": bm_plan.down_num_warps, "num_stages": bm_plan.down_num_stages},
-            )
-
-    # 4. hc_up_mix_packed_tc_kernel (BF16 direct + FP16 dynamic FP32-h_act rescaling)
-    up_aligned = (
-        "h_act_ptr",
-        "w_up_ptr",
-        "x_ptr",
-        "up_bias_ptr",
-        "out_ptr",
-        "rank",
-        "hidden_dim",
-        "sx_row",
-        "sw_up_row",
-    )
-    up_attrs = {
-        (hc_up_mix_packed_tc_kernel.arg_names.index(name),): [["tt.divisibility", 16]]
-        for name in up_aligned
-    }
-    up_block_ms = (16,) if smoke else (16, 32)
-    tc_variants = ((ptr, ptr, False),) if smoke else ((ptr, ptr, False), ("*fp16", "*fp32", True))
-    for bm_tc in up_block_ms:
-        bm_plan = (
-            tc_plan
-            if bm_tc == tc_plan.block_m
-            else backend.plan_tc(
-                accel,
-                HcPrepareInputs(
-                    num_streams=4,
-                    hidden_dim=2048,
-                    rank=rank,
-                    n_down=n_down,
-                    total_rows=32 if bm_tc == 32 else 16,
-                ),
-                num_sms=num_sms,
-            )
-        )
-        for tc_ptr, h_ptr, scale_h_fp32 in tc_variants:
-            up_br = (
-                min(bm_plan.up_block_r, 128)
-                if (scale_h_fp32 and bm_tc > 16)
-                else bm_plan.up_block_r
-            )
-            src_up_tc = ASTSource(
-                fn=hc_up_mix_packed_tc_kernel,
-                signature={
-                    "h_act_ptr": h_ptr,
-                    "w_up_ptr": tc_ptr,
-                    "x_ptr": tc_ptr,
-                    "up_bias_ptr": tc_ptr,
-                    "out_ptr": tc_ptr,
-                    "total_rows": "i32",
-                    "rank": "i32",
-                    "hidden_dim": "i32",
-                    "sx_row": "i32",
-                    "sw_up_row": "i32",
-                },
-                constexprs={
-                    "num_streams": 4,
-                    "block_g": 4,
-                    "scale_h_fp32": scale_h_fp32,
-                    "has_up_bias": True,
-                    "r_fits": rank <= up_br,
-                    "block_m": bm_tc,
-                    "block_h": bm_plan.up_block_h,
-                    "block_r": up_br,
-                    "use_pdl": bm_plan.use_pdl,
-                },
-                attrs=up_attrs,
-            )
-            compile_and_assert_zero_spills(
-                src_up_tc,
-                target,
-                {"num_warps": bm_plan.up_num_warps, "num_stages": bm_plan.up_num_stages},
+            _assert_ttir_writes(
+                hc_prologue_kernel,
+                kw,
+                (["res_ptr"] if has_res else []) + (["y_ptr"] if apply_norm else []),
             )
 
 
 @pytest.mark.parametrize(
     ("target", "has_inj", "r_fits", "smoke"),
     [
-        pytest.param(cuda_target(120), True, True, False, id="cuda-120-with-inj-r256"),
-        pytest.param(cuda_target(120), False, False, False, id="cuda-120-no-inj-r512"),
-        pytest.param(
-            hip_target("gfx1201"),
-            True,
-            True,
-            False,
-            marks=REQUIRES_LINUX_HIP,
-            id="hip-gfx1201-with-inj-r256",
-        ),
-        pytest.param(
-            hip_target("gfx1201"),
-            False,
-            False,
-            False,
-            marks=REQUIRES_LINUX_HIP,
-            id="hip-gfx1201-no-inj-r512",
-        ),
-        pytest.param(cuda_target(80), True, True, True, id="cuda-80-with-inj-r256-smoke"),
-        pytest.param(cuda_target(89), False, False, True, id="cuda-89-no-inj-r512-smoke"),
+        _p(_SM120, True, True, False, id="cuda-120-with-inj-r256"),
+        _p(_SM120, False, False, False, id="cuda-120-no-inj-r512"),
+        _p(_GFX1201, True, True, False, marks=REQUIRES_LINUX_HIP, id="hip-gfx1201-with-inj-r256"),
+        _p(_GFX1201, False, False, False, marks=REQUIRES_LINUX_HIP, id="hip-gfx1201-no-inj-r512"),
+        _p(_SM80, True, True, True, id="cuda-80-with-inj-r256-smoke"),
+        _p(_SM89, False, False, True, id="cuda-89-no-inj-r512-smoke"),
+        _p(_SM86, True, True, True, id="cuda-86-smoke"),
+        _p(_SM121, True, True, True, id="cuda-121-smoke"),
+        _p(_GFX1200, True, True, True, marks=REQUIRES_LINUX_HIP, id="hip-gfx1200-smoke"),
     ],
 )
 def test_hc_prepare_kernels_compile_zero_spills(
-    target: GPUTarget,
-    has_inj: bool,
-    r_fits: bool,
-    smoke: bool,
+    target: GPUTarget, has_inj: bool, r_fits: bool, smoke: bool
 ) -> None:
-    _assert_hc_prepare_kernels_compile_zero_spills(
-        target, has_inj=has_inj, r_fits=r_fits, smoke=smoke
+    accel = AcceleratorTarget.from_compiler_target(target)
+    num_sms, rank, backend = _reference_sm_count(accel), 256 if r_fits else 512, _backend_for(accel)
+    m1 = backend.plan_m1(accel, _hc_inputs(2048, rank, inj=has_inj), num_sms=num_sms)
+    tc_plans = {
+        bm: backend.plan_tc(accel, _hc_inputs(2048, rank, inj=has_inj, rows=bm), num_sms=num_sms)
+        for bm in ((16,) if smoke else (16, 32))
+    }
+
+    _compile(
+        hc_down_m1_kernel,
+        target,
+        {
+            "has_inj": has_inj,
+            "split_k": m1.split_k,
+            "block_n": m1.down_block_n,
+            "block_k": m1.down_block_k,
+            "use_pdl": m1.use_pdl,
+        },
+        m1.down_num_warps,
+        m1.down_num_stages,
+    )
+    _compile(
+        hc_up_mix_m1_kernel,
+        target,
+        _flags(
+            "use_silu has_down_bias has_up_bias",
+            num_streams=4,
+            block_g=4,
+            has_inj=has_inj,
+            has_inj_bias=has_inj,
+            split_k=m1.split_k,
+            r_fits=r_fits,
+            block_h=m1.up_block_h,
+            block_r=m1.up_block_r,
+            use_pdl=m1.use_pdl,
+        ),
+        m1.up_num_warps,
+        m1.up_num_stages,
     )
 
+    up_variants = (
+        (("*bf16", "*bf16", False),)
+        if smoke
+        else (("*bf16", "*bf16", False), ("*fp16", "*fp32", True))
+    )
+    for bm_tc, plan in tc_plans.items():
+        down_variants = [("*bf16", "*bf16", plan.split_k, plan.down_block_k)]
+        if not smoke:
+            down_variants.extend(
+                [
+                    ("*bf16", "*bf16", 1, plan.down_block_k),
+                    ("*fp16", "*fp32", plan.split_k, plan.down_block_k),
+                    ("*fp16", "*fp32", 1, 64),
+                ]
+                if has_inj
+                else [("*fp16", "*fp32", 1, 64)]
+            )
+        for dn_ptr, h_ptr, split_k, block_k in down_variants:
+            p_ty, d_ty = ("*fp32", "*i32") if split_k > 1 else (h_ptr, h_ptr)
+            sig = (
+                f"{dn_ptr}: x_ptr w_down_ptr w_inj_ptr down_bias_ptr inj_bias_ptr inj_out_ptr; "
+                f"{h_ptr}: h_act_ptr; {p_ty}: partials_ptr; {d_ty}: done_cnt_ptr; "
+                "i32: total_rows rank num_streams flat_dim n_down sx_row sw_down_row sw_inj_row; "
+                "fp32: down_scale"
+            )
+            consts = _flags(
+                "use_silu has_down_bias",
+                has_inj=has_inj,
+                has_inj_bias=has_inj,
+                split_k=split_k,
+                block_m=bm_tc,
+                block_n=plan.down_block_n,
+                block_k=block_k,
+                accelerator_backend=accel.backend,
+                use_pdl=plan.use_pdl,
+            )
+            _compile(
+                hc_down_tc_kernel,
+                target,
+                consts,
+                plan.down_num_warps,
+                plan.down_num_stages,
+                sig=sig,
+            )
 
-@pytest.mark.parametrize(
-    "target", _SECONDARY_COMPILE_TARGETS, ids=lambda t: f"{t.backend}-{t.arch}"
-)
-def test_hc_prepare_kernels_secondary_targets_smoke_compile_zero_spills(target: GPUTarget) -> None:
-    """Smoke-check identical-ISA secondary targets across all 4 hc_prepare kernel families."""
-    _assert_hc_prepare_kernels_compile_zero_spills(target, has_inj=True, r_fits=True, smoke=True)
+        for tc_ptr, h_ptr, scale_h_fp32 in up_variants:
+            up_br = min(plan.up_block_r, 128) if (scale_h_fp32 and bm_tc > 16) else plan.up_block_r
+            sig = (
+                f"{h_ptr}: h_act_ptr; {tc_ptr}: w_up_ptr x_ptr up_bias_ptr out_ptr; "
+                "i32: total_rows rank hidden_dim sx_row sw_up_row"
+            )
+            consts = _flags(
+                "has_up_bias",
+                num_streams=4,
+                block_g=4,
+                scale_h_fp32=scale_h_fp32,
+                r_fits=rank <= up_br,
+                block_m=bm_tc,
+                block_h=plan.up_block_h,
+                block_r=up_br,
+                use_pdl=plan.use_pdl,
+            )
+            _compile(
+                hc_up_mix_packed_tc_kernel,
+                target,
+                consts,
+                plan.up_num_warps,
+                plan.up_num_stages,
+                sig=sig,
+                attrs=_UP_MIX_PACKED_TC_ATTRS,
+            )
 
 
 @pytest.mark.parametrize(
     ("target", "hidden_dim", "rank", "inject_mode"),
     arch_covering_params(
         [(2048, 256, 1), (2560, 256, 2), (2048, 512, 0)],
-        primary=cuda_target(120),
-        split=(cuda_target(89), cuda_target(80)),
-        canaries=[
-            (cuda_target(86), (2560, 256, 2)),
-            (cuda_target(121), (2560, 256, 2)),
-        ],
+        primary=_SM120,
+        split=(_SM89, _SM80),
+        canaries=[(_SM86, (2560, 256, 2)), (_SM121, (2560, 256, 2))],
         id_fn=lambda t, c: f"cuda-{t.arch}-h{c[0]}-r{c[1]}-inj{c[2]}",
     ),
 )
 def test_hc_prepare_int8_m1_nvidia_kernels_compile_zero_spills_and_pdl(
-    target: GPUTarget,
-    hidden_dim: int,
-    rank: int,
-    inject_mode: int,
+    target: GPUTarget, hidden_dim: int, rank: int, inject_mode: int
 ) -> None:
     accel = AcceleratorTarget.from_compiler_target(target)
-    plan = nv_backend.BACKEND.plan_int8_m1(
-        accel,
-        HcPrepareInputs(
-            num_streams=4,
-            hidden_dim=hidden_dim,
-            rank=rank,
-            n_down=rank + (4 if inject_mode != 0 else 0),
-            total_rows=1,
-        ),
-    )
-    spec: Any = plan.spec
+    spec: Any = nv_backend.BACKEND.plan_int8_m1(
+        accel, _hc_inputs(hidden_dim, rank, inj=inject_mode != 0)
+    ).spec
     assert spec is not None
-    expect_pdl = accel.supports_pdl
 
-    src_down = ASTSource(
-        fn=hc_down_int8_m1_nvidia_kernel,
-        signature={
-            "x_ptr": "*bf16",
-            "wq_u32_ptr": "*u32",
-            "ws_ptr": "*fp32",
-            "act_scale_ptr": "*fp32",
-            "winj_unquantized_ptr": "*bf16",
-            "winj_q_u32_ptr": "*u32",
-            "winj_s_ptr": "*fp32",
-            "partials_ptr": "*fp32",
-            "flat_dim": "i32",
-            "rank": "i32",
-            "n_down": "i32",
-            "sw_inj_row": "i32",
-            "active_split_k": "i32",
-        },
-        constexprs={
-            "inject_mode": inject_mode,
-            "has_static_scale": False,
-            "group_size": 64,
-            "inv_sqrt_g": 0.125,
-            "block_n": spec.down_block_n,
-            "block_k": spec.down_block_k,
-            "one_shot": spec.down_one_shot,
-            "use_pdl": spec.use_pdl,
-        },
-    )
-    ptx_down = compile_and_assert_zero_spills(
-        src_down, target, {"num_warps": spec.down_num_warps, "num_stages": 2}
+    ptx_down = _compile(
+        hc_down_int8_m1_nvidia_kernel,
+        target,
+        _flags(
+            "",
+            "has_static_scale",
+            inject_mode=inject_mode,
+            group_size=64,
+            inv_sqrt_g=0.125,
+            block_n=spec.down_block_n,
+            block_k=spec.down_block_k,
+            one_shot=spec.down_one_shot,
+            use_pdl=spec.use_pdl,
+        ),
+        spec.down_num_warps,
+        2,
     ).asm["ptx"]
-    assert ("griddepcontrol" in ptx_down) is expect_pdl
     assert "0f4b400000" in ptx_down.lower()
     assert "prmt.b32" in ptx_down
     assert "cvt.rni" not in ptx_down
 
-    src_red = ASTSource(
-        fn=hc_reduce_rot_quant_kernel,
-        signature={
-            "partials_ptr": "*fp32",
-            "down_bias_ptr": "*bf16",
-            "inj_bias_ptr": "*bf16",
-            "up_act_scale_ptr": "*fp32",
-            "hq_ptr": "*i8",
-            "hs_ptr": "*fp32",
-            "inj_out_ptr": "*bf16",
-            "total_rows": "i32",
-            "rank": "i32",
-            "num_streams": "i32",
-            "n_down": "i32",
-            "active_split_k": "i32",
-            "down_scale": "fp32",
-        },
-        constexprs={
-            "use_silu": True,
-            "has_down_bias": True,
-            "has_inj": inject_mode != 0,
-            "has_inj_bias": inject_mode != 0,
-            "has_static_scale": False,
-            "split_k": spec.reduce_split_k,
-            "group_size": 64,
-            "inv_sqrt_g": 0.125,
-            "block_r": spec.reduce_block_r,
-            "block_g": 4,
-            "accelerator_backend": "cuda",
-            "use_pdl": spec.use_pdl,
-        },
-    )
-    comp_red = compile_and_assert_zero_spills(
-        src_red, target, {"num_warps": spec.reduce_num_warps, "num_stages": 2}
-    )
-    assert ("griddepcontrol" in comp_red.asm["ptx"]) is expect_pdl
-
-    src_up = ASTSource(
-        fn=hc_up_mix_int8_m1_nvidia_kernel,
-        signature={
-            "hq_u32_ptr": "*u32",
-            "hs_ptr": "*fp32",
-            "wq_u32_ptr": "*u32",
-            "ws_ptr": "*fp32",
-            "ub_ptr": "*bf16",
-            "x_ptr": "*bf16",
-            "out_ptr": "*bf16",
-            "rank_u32": "i32",
-            "hidden_dim": "i32",
-        },
-        constexprs={
-            "num_streams": 4,
-            "block_g": 4,
-            "has_ub": True,
-            "use_pdl": spec.use_pdl,
-            "r_fits": (rank // 4) <= spec.up_block_r_u32,
-            "block_h": spec.up_block_h,
-            "block_r_u32": spec.up_block_r_u32,
-        },
-    )
-    comp_up = compile_and_assert_zero_spills(
-        src_up, target, {"num_warps": spec.up_num_warps, "num_stages": 2}
-    )
-    assert ("griddepcontrol" in comp_up.asm["ptx"]) is expect_pdl
+    ptx_red = _compile_reduce_rot_quant(
+        target,
+        inject_mode != 0,
+        spec.reduce_split_k,
+        spec.reduce_block_r,
+        spec.use_pdl,
+        spec.reduce_num_warps,
+        2,
+    ).asm["ptx"]
+    ptx_up = _compile(
+        hc_up_mix_int8_m1_nvidia_kernel,
+        target,
+        _flags(
+            "has_ub",
+            num_streams=4,
+            block_g=4,
+            use_pdl=spec.use_pdl,
+            r_fits=(rank // 4) <= spec.up_block_r_u32,
+            block_h=spec.up_block_h,
+            block_r_u32=spec.up_block_r_u32,
+        ),
+        spec.up_num_warps,
+        2,
+    ).asm["ptx"]
+    for ptx in (ptx_down, ptx_red, ptx_up):
+        assert ("griddepcontrol" in ptx) is accel.supports_pdl
 
 
 @pytest.mark.parametrize(
@@ -1088,8 +766,8 @@ def test_hc_prepare_int8_m1_nvidia_kernels_compile_zero_spills_and_pdl(
             (8, 2048, 256, 1, 64),
             (8, 300, 1024, 0, 16),
         ],
-        primary=hip_target("gfx1201"),
-        canaries=[(hip_target("gfx1200"), (4, 2560, 256, 2, 64))],
+        primary=_GFX1201,
+        canaries=[(_GFX1200, (4, 2560, 256, 2, 64))],
         marks_fn=lambda _t, _c: REQUIRES_LINUX_HIP,
         id_fn=lambda t, c: f"hip-{t.arch}-g{c[0]}-h{c[1]}-r{c[2]}-inj{c[3]}-gs{c[4]}",
     ),
@@ -1103,198 +781,113 @@ def test_hc_prepare_int8_m1_amd_kernels_compile_zero_spills_and_isa(
     group_size: int,
 ) -> None:
     accel = AcceleratorTarget.from_compiler_target(target)
-    plan = amd_backend.BACKEND.plan_int8_m1(
-        accel,
-        HcPrepareInputs(
-            num_streams=num_streams,
-            hidden_dim=hidden_dim,
-            rank=rank,
-            n_down=rank + (num_streams if inject_mode != 0 else 0),
-            total_rows=1,
-        ),
-    )
-    spec: Any = plan.spec
+    spec: Any = amd_backend.BACKEND.plan_int8_m1(
+        accel, _hc_inputs(hidden_dim, rank, g=num_streams, inj=inject_mode != 0)
+    ).spec
     assert spec is not None
-    hip_opts = rocm_lds_only_fence_options()
     block_g = 1 << (num_streams - 1).bit_length() if num_streams > 1 else 1
     inv_sqrt_g = group_size**-0.5
 
-    src_down = ASTSource(
-        fn=hc_down_int8_m1_amd_kernel,
-        signature={
-            "x_ptr": "*bf16",
-            "wq_i64_ptr": "*i64",
-            "ws_ptr": "*fp32",
-            "act_scale_ptr": "*fp32",
-            "winj_unquantized_ptr": "*bf16",
-            "winj_q_i64_ptr": "*i64",
-            "winj_s_ptr": "*fp32",
-            "h_act_ptr": "*fp32",
-            "down_bias_ptr": "*bf16",
-            "inj_bias_ptr": "*bf16",
-            "inj_out_ptr": "*bf16",
-            "flat_dim": "i32",
-            "rank": "i32",
-            "n_down": "i32",
-            "sw_inj_row": "i32",
-            "down_scale": "fp32",
-        },
-        constexprs={
-            "inject_mode": inject_mode,
-            "has_static_scale": False,
-            "use_silu": True,
-            "has_down_bias": True,
-            "has_inj_bias": inject_mode != 0,
-            "group_size": group_size,
-            "inv_sqrt_g": inv_sqrt_g,
-            "block_n": spec.down_block_n,
-            "block_k": spec.down_block_k,
-        },
-    )
-    asm_down = compile_and_assert_zero_spills(
-        src_down,
+    asm_down = _compile(
+        hc_down_int8_m1_amd_kernel,
         target,
-        {"num_warps": spec.down_num_warps, "num_stages": 1, **hip_opts},
-        check_lds_only_fences=True,
+        _flags(
+            "use_silu has_down_bias",
+            "has_static_scale",
+            inject_mode=inject_mode,
+            has_inj_bias=inject_mode != 0,
+            group_size=group_size,
+            inv_sqrt_g=inv_sqrt_g,
+            block_n=spec.down_block_n,
+            block_k=spec.down_block_k,
+        ),
+        spec.down_num_warps,
+        1,
+        hip_fences=True,
     ).asm["amdgcn"]
-    assert "v_dot4_i32_i8" in asm_down
-    assert "global_load_b64" in asm_down
     assert "0x4b400000" in asm_down.lower()
     assert "v_perm_b32" in asm_down
     assert "v_rndne_f32" not in asm_down
 
-    src_up = ASTSource(
-        fn=hc_up_mix_int8_m1_amd_kernel,
-        signature={
-            "h_act_ptr": "*fp32",
-            "up_act_scale_ptr": "*fp32",
-            "wq_i64_ptr": "*i64",
-            "ws_ptr": "*fp32",
-            "ub_ptr": "*bf16",
-            "x_ptr": "*bf16",
-            "out_ptr": "*bf16",
-            "rank": "i32",
-            "hidden_dim": "i32",
-        },
-        constexprs={
-            "num_streams": num_streams,
-            "block_g": block_g,
-            "has_ub": True,
-            "has_static_scale": False,
-            "group_size": group_size,
-            "inv_sqrt_g": inv_sqrt_g,
-            "block_r": spec.up_block_r_u32 * 4,
-            "block_h": spec.up_block_h,
-        },
-    )
-    asm_up = compile_and_assert_zero_spills(
-        src_up,
+    asm_up = _compile(
+        hc_up_mix_int8_m1_amd_kernel,
         target,
-        {"num_warps": spec.up_num_warps, "num_stages": 1, **hip_opts},
-        check_lds_only_fences=True,
+        _flags(
+            "has_ub",
+            "has_static_scale",
+            num_streams=num_streams,
+            block_g=block_g,
+            group_size=group_size,
+            inv_sqrt_g=inv_sqrt_g,
+            block_r=spec.up_block_r_u32 * 4,
+            block_h=spec.up_block_h,
+        ),
+        spec.up_num_warps,
+        1,
+        hip_fences=True,
     ).asm["amdgcn"]
-    assert "v_dot4_i32_i8" in asm_up
-    assert "global_load_b64" in asm_up
+    for asm in (asm_down, asm_up):
+        assert "v_dot4_i32_i8" in asm
+        assert "global_load_b64" in asm
 
 
-def _assert_hc_prepare_int8_tc_kernels_compile_zero_spills(
-    target: GPUTarget,
-    *,
-    total_rows: int,
-    hidden_dim: int,
+@pytest.mark.parametrize(
+    ("target", "total_rows", "hidden_dim", "check_all_shapes"),
+    [
+        *(
+            _p(
+                target,
+                rows,
+                dim,
+                False,
+                marks=REQUIRES_LINUX_HIP if target.backend == "hip" else (),
+                id=f"{target.backend}-{target.arch}-m{rows}-h{dim}",
+            )
+            for target in (_SM120, _GFX1201)
+            for rows, dim in _HC_INT8_TC_SHAPES
+        ),
+        _p(_SM80, 16, 2048, False, id="cuda-80-m16-h2048"),
+        _p(_SM89, 32, 2560, False, id="cuda-89-m32-h2560"),
+        _p(_SM86, 32, 2560, True, id="cuda-86-smoke"),
+        _p(_SM121, 32, 2560, True, id="cuda-121-smoke"),
+        _p(_GFX1200, 32, 2560, True, marks=REQUIRES_LINUX_HIP, id="hip-gfx1200-smoke"),
+    ],
+)
+def test_hc_prepare_int8_tc_kernels_compile_zero_spills(
+    target: GPUTarget, total_rows: int, hidden_dim: int, check_all_shapes: bool
 ) -> None:
     accel = AcceleratorTarget.from_compiler_target(target)
-    plan = _backend_for(accel).plan_int8_tc(
-        accel,
-        HcPrepareInputs(
-            num_streams=4,
-            hidden_dim=hidden_dim,
-            rank=256,
-            n_down=260,
-            total_rows=total_rows,
-        ),
-        num_sms=_reference_sm_count(accel),
+    backend, num_sms = _backend_for(accel), _reference_sm_count(accel)
+    if check_all_shapes:
+        for rows, dim in _HC_INT8_TC_SHAPES:
+            _assert_split_k_aligned(
+                backend.plan_int8_tc(accel, _hc_inputs(dim, 256, rows=rows), num_sms=num_sms), dim
+            )
+    plan = backend.plan_int8_tc(
+        accel, _hc_inputs(hidden_dim, 256, rows=total_rows), num_sms=num_sms
     )
-
-    hip_opts = rocm_lds_only_fence_options() if accel.is_amd_hip else {}
-    streams_block_h = 2048 if (total_rows == 16 and hidden_dim <= 2048) else 4096
-    streams_warps = 8 if streams_block_h <= 2048 else 16
-    src_streams = ASTSource(
-        fn=hc_prep_int8_streams_kernel,
-        signature={
-            "x_ptr": "*bf16",
-            "res_ptr": "*bf16",
-            "res_scale_ptr": "*bf16",
-            "nw_ptr": "*bf16",
-            "act_scale_ptr": "*fp32",
-            "y_norm_ptr": "*bf16",
-            "xq_ptr": "*i8",
-            "xs_ptr": "*fp32",
-            "total_rows": "i32",
-            "num_streams": "i32",
-            "hidden_dim": "i32",
-            "sx_row": "i32",
-            "sr_row": "i32",
-            "srs_row": "i32",
-            "snw_group": "i32",
-            "snw_d": "i32",
-            "eps": "fp32",
-            "weight_offset": "fp32",
-        },
-        constexprs={
-            "block_h": streams_block_h,
-            "group_size": 64,
-            "inv_sqrt_g": 0.125,
-            "has_residual": True,
-            "has_residual_scale": True,
-            "res_scale_hc_sigmoid": True,
-            "has_norm": True,
-            "has_norm_weight": True,
-            "is_grouped_norm_weight": True,
-            "has_norm_weight_offset": True,
-            "write_y_norm": True,
-            "has_static_scale": False,
-            "accelerator_backend": accel.backend,
-            "use_warp32": True,
-            "use_pdl": plan.use_pdl,
-        },
-    )
-    compile_and_assert_zero_spills(
-        src_streams,
+    streams_bh = 2048 if (total_rows == 16 and hidden_dim <= 2048) else 4096
+    _compile(
+        hc_prep_int8_streams_kernel,
         target,
-        {"num_warps": streams_warps, **hip_opts},
-        check_lds_only_fences=accel.is_amd_hip,
+        _flags(
+            "has_residual has_residual_scale res_scale_hc_sigmoid has_norm has_norm_weight "
+            "is_grouped_norm_weight has_norm_weight_offset write_y_norm use_warp32",
+            "has_static_scale",
+            block_h=streams_bh,
+            group_size=64,
+            inv_sqrt_g=0.125,
+            accelerator_backend=accel.backend,
+            use_pdl=plan.use_pdl,
+        ),
+        8 if streams_bh <= 2048 else 16,
+        hip_fences=True,
     )
-
-    flat_dim = 4 * hidden_dim
-    k_per_split = (
-        ((flat_dim + plan.split_k - 1) // plan.split_k + plan.down_block_k - 1)
-        // plan.down_block_k
-        * plan.down_block_k
-    )
-    assert k_per_split <= hidden_dim
-    assert hidden_dim % k_per_split == 0
-    down_one_shot = k_per_split == plan.down_block_k
-    src_down = ASTSource(
-        fn=hc_down_int8_tc_kernel,
-        signature={
-            "xq_ptr": "*i8",
-            "xs_ptr": "*fp32",
-            "wq_ptr": "*i8",
-            "ws_ptr": "*fp32",
-            "x_hp_ptr": "*bf16",
-            "winj_unquantized_ptr": "*bf16",
-            "winj_q_ptr": "*i8",
-            "winj_s_ptr": "*fp32",
-            "partials_ptr": "*fp32",
-            "total_rows": "i32",
-            "rank": "i32",
-            "flat_dim": "i32",
-            "n_down": "i32",
-            "sx_hp_row": "i32",
-            "sw_inj_row": "i32",
-        },
-        constexprs={
+    k_per_split = _assert_split_k_aligned(plan, hidden_dim)
+    _compile(
+        hc_down_int8_tc_kernel,
+        target,
+        {
             "inject_mode": 1,
             "split_k": plan.split_k,
             "block_m": plan.block_m,
@@ -1303,144 +896,36 @@ def _assert_hc_prepare_int8_tc_kernels_compile_zero_spills(
             "use_pdl": plan.use_pdl,
             "num_streams": 4,
             "hidden_dim": hidden_dim,
-            "one_shot": down_one_shot,
+            "one_shot": k_per_split == plan.down_block_k,
         },
+        plan.down_num_warps,
+        plan.down_num_stages,
+        hip_fences=True,
     )
-    compile_and_assert_zero_spills(
-        src_down,
+    _compile_reduce_rot_quant(
         target,
-        {"num_warps": plan.down_num_warps, "num_stages": plan.down_num_stages, **hip_opts},
-        check_lds_only_fences=accel.is_amd_hip,
+        True,
+        triton.next_power_of_2(plan.split_k),
+        plan.reduce_block_n,
+        plan.use_pdl,
+        plan.reduce_num_warps,
+        plan.reduce_num_stages,
+        hip_fences=True,
     )
-
-    src_red = ASTSource(
-        fn=hc_reduce_rot_quant_kernel,
-        signature={
-            "partials_ptr": "*fp32",
-            "down_bias_ptr": "*bf16",
-            "inj_bias_ptr": "*bf16",
-            "up_act_scale_ptr": "*fp32",
-            "hq_ptr": "*i8",
-            "hs_ptr": "*fp32",
-            "inj_out_ptr": "*bf16",
-            "total_rows": "i32",
-            "rank": "i32",
-            "num_streams": "i32",
-            "n_down": "i32",
-            "active_split_k": "i32",
-            "down_scale": "fp32",
-        },
-        constexprs={
-            "use_silu": True,
-            "has_down_bias": True,
-            "has_inj": True,
-            "has_inj_bias": True,
-            "has_static_scale": False,
-            "split_k": triton.next_power_of_2(plan.split_k),
-            "group_size": 64,
-            "inv_sqrt_g": 0.125,
-            "block_r": plan.reduce_block_n,
-            "block_g": 4,
-            "accelerator_backend": accel.backend,
-            "use_pdl": plan.use_pdl,
-        },
-    )
-    compile_and_assert_zero_spills(
-        src_red,
+    _compile(
+        hc_up_mix_int8_tc_kernel,
         target,
-        {"num_warps": plan.reduce_num_warps, "num_stages": plan.reduce_num_stages, **hip_opts},
-        check_lds_only_fences=accel.is_amd_hip,
-    )
-
-    src_up = ASTSource(
-        fn=hc_up_mix_int8_tc_kernel,
-        signature={
-            "hq_ptr": "*i8",
-            "hs_ptr": "*fp32",
-            "wq_ptr": "*i8",
-            "ws_ptr": "*fp32",
-            "x_ptr": "*bf16",
-            "up_bias_ptr": "*bf16",
-            "out_ptr": "*bf16",
-            "total_rows": "i32",
-            "rank": "i32",
-            "hidden_dim": "i32",
-            "sx_row": "i32",
-        },
-        constexprs={
-            "num_streams": 4,
-            "block_g": 4,
-            "has_up_bias": True,
-            "r_fits": plan.up_block_r >= 256,
-            "block_m": plan.block_m,
-            "block_h": plan.up_block_h,
-            "block_r": plan.up_block_r,
-            "use_pdl": plan.use_pdl,
-        },
-    )
-    compile_and_assert_zero_spills(
-        src_up,
-        target,
-        {"num_warps": plan.up_num_warps, "num_stages": plan.up_num_stages, **hip_opts},
-        check_lds_only_fences=accel.is_amd_hip,
-    )
-
-
-@pytest.mark.parametrize(
-    ("target", "total_rows", "hidden_dim"),
-    [
-        *(
-            pytest.param(
-                target,
-                rows,
-                dim,
-                marks=REQUIRES_LINUX_HIP if target.backend == "hip" else (),
-                id=f"{target.backend}-{target.arch}-m{rows}-h{dim}",
-            )
-            for target in (cuda_target(120), hip_target("gfx1201"))
-            for rows, dim in _HC_INT8_TC_SHAPES
+        _flags(
+            "has_up_bias",
+            num_streams=4,
+            block_g=4,
+            r_fits=plan.up_block_r >= 256,
+            block_m=plan.block_m,
+            block_h=plan.up_block_h,
+            block_r=plan.up_block_r,
+            use_pdl=plan.use_pdl,
         ),
-        pytest.param(cuda_target(80), 16, 2048, id="cuda-80-m16-h2048"),
-        pytest.param(cuda_target(89), 32, 2560, id="cuda-89-m32-h2560"),
-    ],
-)
-def test_hc_prepare_int8_tc_kernels_compile_zero_spills(
-    target: GPUTarget,
-    total_rows: int,
-    hidden_dim: int,
-) -> None:
-    _assert_hc_prepare_int8_tc_kernels_compile_zero_spills(
-        target, total_rows=total_rows, hidden_dim=hidden_dim
+        plan.up_num_warps,
+        plan.up_num_stages,
+        hip_fences=True,
     )
-
-
-@pytest.mark.parametrize(
-    "target", _SECONDARY_COMPILE_TARGETS, ids=lambda t: f"{t.backend}-{t.arch}"
-)
-def test_hc_prepare_int8_tc_kernels_secondary_targets_smoke_compile_zero_spills(
-    target: GPUTarget,
-) -> None:
-    """Verify Split-K alignment on all 5 shapes and smoke-compile all 4 TC kernels."""
-    accel = AcceleratorTarget.from_compiler_target(target)
-    num_sms = _reference_sm_count(accel)
-    for total_rows, hidden_dim in _HC_INT8_TC_SHAPES:
-        plan = _backend_for(accel).plan_int8_tc(
-            accel,
-            HcPrepareInputs(
-                num_streams=4,
-                hidden_dim=hidden_dim,
-                rank=256,
-                n_down=260,
-                total_rows=total_rows,
-            ),
-            num_sms=num_sms,
-        )
-        flat_dim = 4 * hidden_dim
-        k_per_split = (
-            ((flat_dim + plan.split_k - 1) // plan.split_k + plan.down_block_k - 1)
-            // plan.down_block_k
-            * plan.down_block_k
-        )
-        assert k_per_split <= hidden_dim
-        assert hidden_dim % k_per_split == 0
-    _assert_hc_prepare_int8_tc_kernels_compile_zero_spills(target, total_rows=32, hidden_dim=2560)
