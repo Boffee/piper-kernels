@@ -7,6 +7,12 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Added
 
+- `piper_kernels.cache` (#821): added `SlotDirectory.invalidate_(items)` for step-boundary,
+  zero-host-readback per-item invalidation and VRAM slot reclamation across both
+  `policy="s3_fifo"` (reclaiming vacated slots onto `free_stack`, compacting Small/Main rings,
+  clearing matching Ghost entries, and honoring Ghost-to-Main promotion while clearing Ghost
+  entries on free-slot admission) and `policy="ewma"` (clearing mappings, lowering
+  `empty_cursor`, and zeroing `ewma[items]`).
 - `piper_kernels.ops`: added `allow_neg_eigval: bool = False` to `gated_delta_net`
   (`piper_kernels::gated_delta_net`) and `softplus_decay_gates`, fusing `2 * sigmoid(b)` (or
   `2 * beta` when precomputed) in FP32 across recurrent decode/verify, pending replay, and

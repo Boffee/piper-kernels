@@ -29,7 +29,7 @@ Exported from `piper_kernels.cache`:
 
 | Symbol | Purpose |
 |---|---|
-| `SlotDirectory` | Pure host-less GPU residency directory handle (`policy="ewma"` or `"s3_fifo"`), owning zero byte slabs; optional multi-tier `tier_resident_counts` / `item_tier`, `ewma`, `copy_scores_from_()`, and `commit_resident_()` for `"ewma"` |
+| `SlotDirectory` | Pure host-less GPU residency directory handle (`policy="ewma"` or `"s3_fifo"`), owning zero byte slabs; supports per-item `invalidate_()` for both policies plus optional multi-tier `tier_resident_counts` / `item_tier`, `ewma`, `copy_scores_from_()`, and `commit_resident_()` for `"ewma"` |
 | `SlotDirectorySpecs` / `slot_directory_storage_specs` | Exact metadata tensor shapes and dtypes for caller-managed `SlotDirectory` allocation |
 | `ExchangePlan` | Unified GPU plan (`num_ops`, optional `slot_ids`, `fetch_items`, `evict_items`, `src_indices`, `dst_slots`) returned by `cache_plan_fetch_`, `cache_plan_put_`, and `cache_plan_waves_` and accepted directly by `cache_exchange_slabs_(..., plan=...)` |
 | `HostMailbox` | Validated GPU handle over a caller-owned mapped host ring (`ring_ptr`, `state[4]`, `.status` poison latch, `scratch_ptrs`, `timeout_ns`) |
@@ -232,10 +232,16 @@ caller's host polling worker:
   through `ack_seq` → `done_seq` and, upon observing `done_seq` (with `status == 0`), release
   `fetch_items[i]` iff bit `i` of `promoted_mask` is `1` (covering both swaps and promotions
   into empty resident slots) and retain `fetch_items[i]` iff bit `i` is `0` (temporary scratch).
-- **Lifecycle resets & score transfer:** `clear_scratch_()` clears scratch mappings while
-  keeping resident slots and policy state intact; `reset_scores_()` resets policy
-  scores/stamps/ghost state while keeping residency intact; `copy_scores_from_(other)`
-  (`policy="ewma"` only) copies both `ewma` and its internal scale state onto a rebuilt
-  directory (e.g., after shifting `tier_resident_counts` or `num_resident`) with zero host
-  readbacks while leaving residency and cursor/pin metadata intact; `reset_()` clears all
-  mappings and resets policy state.
+- **Lifecycle resets, per-item invalidation & score transfer:** `invalidate_(items)`
+  (step-boundary, zero host readbacks, supported for both `"s3_fifo"` and `"ewma"`) clears
+  matching resident and scratch mappings owned by the directory, reclaims vacated S3-FIFO slots
+  directly onto `free_stack` while compacting Small/Main rings and clearing matching Ghost
+  entries (or lowers the EWMA empty-slot cursor and zeros `ewma[items]`), treats empty,
+  duplicate, or untracked IDs as no-ops, and validates `[0, num_items)` on Python sequences
+  while ignoring out-of-range GPU tensor sentinels (such as `-1` padding); `clear_scratch_()`
+  clears scratch mappings while keeping resident slots and policy state intact;
+  `reset_scores_()` resets policy scores/stamps/ghost state while keeping residency intact;
+  `copy_scores_from_(other)` (`policy="ewma"` only) copies both `ewma` and its internal scale
+  state onto a rebuilt directory (e.g., after shifting `tier_resident_counts` or
+  `num_resident`) with zero host readbacks while leaving residency and cursor/pin metadata
+  intact; `reset_()` clears all mappings and resets policy state.

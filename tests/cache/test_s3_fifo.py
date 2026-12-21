@@ -22,6 +22,7 @@ from piper_kernels.cache._slot_cache.reference import (
     cache_plan_fetch_reference_,
     cache_plan_put_reference_,
 )
+from piper_kernels.cache._slot_cache.validation import S3_FIFO_META_LEN, s3_fifo_ring_layout
 
 type _T = torch.Tensor
 type _D = SlotDirectory
@@ -85,19 +86,51 @@ def _assert_plan_eq(a: ExchangePlan, b: ExchangePlan) -> None:
             assert torch.equal(va, vb), f"field {field} mismatch"
 
 
-def _verify_invariants(d: _D) -> None:
+def _verify_invariants(d: _D, *, allow_scratch_holes: bool = False) -> None:
+    """Verify full bidirectional tables, ring/free-stack partition, stamps, and ghost mapping."""
     i2s, s2i = d.item_to_slot.cpu().tolist(), d.slot_to_item.cpu().tolist()
-    scr, meta = d.directory_tensors()[2].cpu().tolist(), _state(d)[:11].cpu().tolist()
-    s_len, m_len, free_top, scr_used = meta[2], meta[5], meta[9], meta[10]
-    assert s_len + m_len + free_top == d.num_resident
+    scr, st = d.directory_tensors()[2].cpu().tolist(), _state(d).cpu().tolist()
+    stamp = d.directory_tensors()[6].cpu().tolist()
+    n_res, sb = d.num_resident, d.slot_base
+    s_h, s_t, s_l = st[0], st[1], st[2]
+    m_h, m_t, m_l = st[3], st[4], st[5]
+    free_top, scr_used = st[9], st[10]
+    assert s_l + m_l + free_top == n_res
     assert 0 <= scr_used <= d.num_scratch
-    assert all(x >= 0 for x in scr[:scr_used])
+    if not allow_scratch_holes:
+        assert all(x >= 0 for x in scr[:scr_used])
     assert all(x == -1 for x in scr[scr_used:])
-    for local_s, occ in enumerate(s2i):
-        if occ >= 0:
-            assert i2s[occ] == d.slot_base + local_s
-    for s_idx, occ in enumerate(scr[:scr_used]):
-        assert i2s[occ] == d.slot_base + d.num_resident + s_idx
+    sc, mc, gc, rings_len = s3_fifo_ring_layout(n_res)
+    free_off = S3_FIFO_META_LEN
+    small_off, main_off = free_off + n_res, free_off + n_res + sc
+    for head, tail, length, cap in ((s_h, s_t, s_l, sc), (m_h, m_t, m_l, mc)):
+        if cap > 0:
+            assert 0 <= head < cap
+            assert 0 <= tail < cap
+            assert (head + length) % cap == tail
+    free_slots = st[free_off : free_off + free_top]
+    small_slots = [st[small_off + ((s_h + i) % sc)] for i in range(s_l)]
+    main_slots = [st[main_off + ((m_h + i) % mc)] for i in range(m_l)]
+    assert sorted(free_slots + small_slots + main_slots) == list(range(n_res))
+    assert all(s2i[v] == -1 and stamp[v] == 0 for v in free_slots)
+    assert all(0 <= s2i[v] < d.num_items for v in small_slots + main_slots)
+    assert all(i2s[occ] == sb + local_s for local_s, occ in enumerate(s2i) if occ >= 0)
+    assert all(
+        s_idx < scr_used and i2s[occ] == sb + n_res + s_idx
+        for s_idx, occ in enumerate(scr)
+        if occ >= 0
+    )
+    if gc > 0:
+        ghost_ring = st[small_off + n_res : small_off + n_res + gc]
+        gpos = st[free_off + rings_len : free_off + rings_len + d.num_items]
+        for pos, item in enumerate(ghost_ring):
+            if item >= 0:
+                assert gpos[item] == pos
+                assert not (sb <= i2s[item] < sb + n_res)
+        for item, pos in enumerate(gpos):
+            if pos >= 0:
+                assert 0 <= pos < gc
+                assert ghost_ring[pos] == item
 
 
 def _fp(
@@ -615,3 +648,252 @@ def test_gpu_s3_fifo_large_k512_residency_regimes_parity(res_frac: float) -> Non
         req = torch.randperm(n_items, generator=gen)[:512].to(device=dev, dtype=torch.int32)
         _fp(req, gd, rd, ev=True)
     _verify_invariants(gd)
+
+
+def _inv(ids: Sequence[int] | _T, gd: _D, rd: _D) -> None:
+    gd.invalidate_(ids)
+    rd.invalidate_(ids)
+
+
+def _setup_populated_s3_with_ghost_and_scratch(dev: torch.device) -> tuple[_D, _D, int]:
+    """Create a 10-slot S3-FIFO pair with Main 0..8, Small 23, Ghost 20..22, and Scratch 40..41."""
+    gd, rd = _pair(64, 10, 3, False, dev)
+    _fp(_rng(0, 10, dev), gd, rd, st=False)
+    for _ in range(2):
+        _fp(_rng(0, 9, dev), gd, rd, st=False)
+    for scan_id in (20, 21, 22, 23):
+        _fp(_i32([scan_id], dev), gd, rd, st=False, ev=True)
+    _fp(_i32([40, 41], dev), gd, rd, promote=False)
+    _verify_invariants(gd)
+    _, _, _, rings_len = s3_fifo_ring_layout(10)
+    return gd, rd, S3_FIFO_META_LEN + rings_len
+
+
+@pytest.mark.gpu
+@_GPU
+def test_gpu_s3_fifo_invalidate_reclaims_slots_and_avoids_evictions() -> None:
+    """invalidate_() reclaims Small/Main slots to free_stack, clears ghost/scratch, zero evicts."""
+    dev = torch.device("cuda:0")
+    gd, rd, gpos_off = _setup_populated_s3_with_ghost_and_scratch(dev)
+
+    # Sentinel-only GPU tensor must be a bit-for-bit no-op (even with non-zero ring heads).
+    snap = [t.clone() for t in gd.directory_tensors()]
+    gd.invalidate_(_i64([-1, 64, 1 << 35], dev))
+    assert all(torch.equal(c, b) for c, b in zip(gd.directory_tensors(), snap, strict=True))
+
+    st = _state(gd)
+    assert int(st[gpos_off + 20].item()) >= 0
+    assert int(st[gpos_off + 21].item()) >= 0
+    assert int(gd.item_to_slot[23].item()) >= 0
+
+    # Invalidate 2 Main (2, 5), 1 Small (23), 1 Ghost (20), 1 Scratch (40), duplicates, sentinels.
+    gd.invalidate_(_i64([2, 5, 23, 20, 40, 2, 55, -1, 999], dev))
+    rd.invalidate_([2, 5, 23, 20, 40, 55])
+    _assert_s3_eq(gd, rd)
+    _verify_invariants(gd, allow_scratch_holes=True)
+
+    assert (int(st[9].item()), int(st[gpos_off + 20].item())) == (3, -1)
+    assert int(st[gpos_off + 21].item()) >= 0
+    assert (int(gd.item_to_slot[40].item()), int(gd.item_to_slot[41].item())) == (-1, 11)
+
+    # Sub-phase A (s_len < small_cap, m_len < main_cap): ghost hit 21 goes directly to Main,
+    # while cold misses 50, 51 enter Small (zero evictions, ghost cleared).
+    fp_g = _fp(_i32([21, 50, 51], dev), gd, rd, inv=True, ev=True)
+    assert torch.all(_req(fp_g.evict_items) == -1)
+    assert (int(st[9].item()), int(st[gpos_off + 21].item())) == (0, -1)
+    small_slot = int(st[S3_FIFO_META_LEN + 10].item())
+    assert int(gd.slot_to_item[small_slot].item()) == 51
+    assert int(gd.item_to_slot[21].item()) != small_slot
+
+    # Sub-phase A (m_len == main_cap, s_len < small_cap): invalidate Small only -> ghost hit 22
+    # falls back to Small and clears its Ghost entry without evicting Main.
+    _inv([51], gd, rd)
+    fp_sm = _fp(_i32([22], dev), gd, rd, inv=True, ev=True)
+    assert torch.all(_req(fp_sm.evict_items) == -1)
+    assert int(st[gpos_off + 22].item()) == -1
+    assert int(gd.slot_to_item[int(st[S3_FIFO_META_LEN + 10].item())].item()) == 22
+
+    # Invalidate 2 more items via a non-contiguous slice and confirm cache_plan_put_ reuses slots.
+    _inv(_i32([0, 99, 1, 99], dev)[::2], gd, rd)
+    _verify_invariants(gd)
+    assert int(st[9].item()) == 2
+    pp_g = _pp(_i32([60, 61], dev), gd, rd, inv=True, admit=True)
+    assert torch.all(_req(pp_g.evict_items) == -1)
+
+    # Cleared ghost item 20 must enter Small (not Main) on next fetch without a spurious ghost hit.
+    _fp(_i32([20], dev), gd, rd, inv=True)
+    assert int(gd.slot_to_item[int(st[S3_FIFO_META_LEN + 10].item())].item()) == 20
+
+
+@pytest.mark.gpu
+@_GPU
+def test_gpu_s3_fifo_invalidate_subphase_a_to_b_handoff_and_graph_replay() -> None:
+    """Verify Sub-phase A ghost->Main routing, A->B handoff, clipping, and CUDA/HIP Graph replay."""
+    dev = torch.device("cuda:0")
+    gd, rd, gpos_off = _setup_populated_s3_with_ghost_and_scratch(dev)
+    st = _state(gd)
+
+    # Sub-phase A with s_len == small_cap: free 1 Main slot while Small holds 23; ghost hit 21
+    # goes straight to Main without disturbing Small (23 stays in Small, zero evictions).
+    _inv([2], gd, rd)
+    assert (int(st[2].item()), int(st[9].item())) == (1, 1)
+    fp_main = _fp(_i32([21], dev), gd, rd, inv=True, ev=True)
+    assert torch.all(_req(fp_main.evict_items) == -1)
+    assert int(st[gpos_off + 21].item()) == -1
+    assert int(gd.slot_to_item[int(st[S3_FIFO_META_LEN + 10].item())].item()) == 23
+
+    # Single-call Sub-phase A->B handoff: free 1 Main + 1 Small, then admit 4 misses spanning
+    # Sub-phase A (ghost hit 20 -> Main, cold 50 -> Small) -> Sub-phase B (ghost hit 22 + cold 51).
+    _inv([5, 23], gd, rd)
+    assert int(st[9].item()) == 2
+    fp_g = _fp(_i32([20, 50, 22, 51], dev), gd, rd, inv=True, ev=True)
+    ev = _req(fp_g.evict_items)
+    assert torch.all(ev[:2] == -1)
+    assert torch.all(ev[2:4] >= 0)
+    assert (int(st[gpos_off + 20].item()), int(st[gpos_off + 22].item())) == (-1, -1)
+
+    # Exercise Sub-phase A m_rem clipping (2 ghost hits with m_rem=1, s_rem=1) and s_rem clipping
+    # -> s_len == small_cap transition in one call (num_resident=20 -> small_cap=2, main_cap=18).
+    gc, rc = _pair(64, 20, 2, False, dev)
+    for req in (_rng(0, 20, dev), _rng(0, 18, dev), _rng(0, 18, dev)):
+        _fp(req, gc, rc, st=False)
+    for scan_id in (30, 31, 32, 33, 34):
+        _fp(_i32([scan_id], dev), gc, rc, st=False, ev=True)
+    _inv([33, 0], gc, rc)
+    assert torch.all(_req(_fp(_i32([30, 31], dev), gc, rc, inv=True, ev=True).evict_items) == -1)
+    _inv([34, 1, 2], gc, rc)
+    ev_c = _req(_fp(_i32([40, 41, 32, 42], dev), gc, rc, inv=True, ev=True).evict_items)
+    assert torch.all(ev_c[:3] == -1)
+    assert int(ev_c[3].item()) >= 0
+
+    # Capture & replay invalidate_(padded_buf) + cache_plan_fetch_ in a single CUDA/HIP Graph.
+    inv_buf, fetch_buf = _i32([-1, -1], dev), _i32([50, 51], dev)
+    f_ev = torch.empty((2,), dtype=torch.int32, device=dev)
+    fetch_kw = {
+        "out_fetch_items": torch.empty((2,), dtype=torch.int32, device=dev),
+        "out_dst_slots": torch.empty((2,), dtype=torch.int32, device=dev),
+        "out_evict_items": f_ev,
+        "out_num_ops": torch.empty((1,), dtype=torch.int32, device=dev),
+    }
+    with torch.inference_mode():
+        _inv(inv_buf, gd, rd)
+        cache_plan_fetch_(fetch_buf, gd, **fetch_kw)
+        cache_plan_fetch_reference_(fetch_buf, rd, record_evictions=True)
+    torch.cuda.synchronize()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.inference_mode(), torch.cuda.graph(graph):
+        gd.invalidate_(inv_buf)
+        cache_plan_fetch_(fetch_buf, gd, **fetch_kw)
+
+    for inv_vals, req_vals in (([50, -1], [52, 51]), ([51, 52], [53, 54])):
+        inv_buf.copy_(_i32(inv_vals, dev))
+        fetch_buf.copy_(_i32(req_vals, dev))
+        graph.replay()
+        torch.cuda.synchronize()
+        rd.invalidate_(inv_buf)
+        fp_ref = cache_plan_fetch_reference_(fetch_buf, rd, record_evictions=True)
+        assert torch.equal(f_ev, _req(fp_ref.evict_items))
+        assert torch.all(f_ev == -1)
+        _assert_s3_eq(gd, rd)
+        _verify_invariants(gd)
+
+
+@pytest.mark.gpu
+@_GPU
+@pytest.mark.parametrize("num_resident", [0, 1, 2, 12])
+def test_gpu_s3_fifo_invalidate_interleaved_randomized_parity(num_resident: int) -> None:
+    """Interleaved fetch, put, and invalidate_ maintain exact parity and invariants across sizes."""
+    dev, num_items = torch.device("cuda:0"), 32
+    gd, rd = _pair(num_items, num_resident, 3, num_resident > 0, dev, base=5)
+    gen = torch.Generator(device="cpu").manual_seed(8210 + num_resident)
+    for step in range(30):
+        op = step % 3
+        if op == 0:
+            req = torch.randint(-1, num_items + 2, (6,), generator=gen, dtype=torch.int32).to(dev)
+            _fp(req, gd, rd, st=False, ev=True)
+        elif op == 1:
+            ids = torch.randint(-1, num_items + 2, (4,), generator=gen, dtype=torch.int64).to(dev)
+            _pp(ids, gd, rd, st=False, admit=(step % 2 == 0))
+        else:
+            k = int(torch.randint(0, 8, (1,), generator=gen).item())
+            inv: list[int] | _T = (
+                torch.randint(0, num_items, (k,), generator=gen).tolist()
+                if step % 6 == 2
+                else torch.randint(-2, num_items + 3, (k,), generator=gen, dtype=torch.int32).to(
+                    dev
+                )
+            )
+            _inv(inv, gd, rd)
+        _assert_s3_eq(gd, rd)
+        _verify_invariants(gd, allow_scratch_holes=True)
+
+
+@pytest.mark.gpu
+@_GPU
+def test_gpu_s3_fifo_invalidate_guards_and_compile_parity() -> None:
+    """Verify aliasing, autograd, mutability, slot_base isolation, and torch.compile parity."""
+    dev = torch.device("cuda:0")
+    gd, rd = _pair(24, 8, 2, True, dev)
+    snap = [t.clone() for t in gd.directory_tensors()]
+    for aliased in (gd.slot_to_item, gd.slot_to_item[::2], gd.item_to_slot[:4], _state(gd)[:4]):
+        with pytest.raises(ValueError, match="must not alias"):
+            gd.invalidate_(aliased)
+    assert all(torch.equal(c, b) for c, b in zip(gd.directory_tensors(), snap, strict=True))
+
+    with torch.inference_mode():
+        inf_d = SlotDirectory.empty(
+            num_items=16,
+            num_resident=4,
+            num_scratch=1,
+            policy="s3_fifo",
+            device=dev,
+            initial_resident_items=[0, 1],
+        )
+    with pytest.raises(RuntimeError, match="Cannot mutate inference"):
+        inf_d.invalidate_([0])
+    assert int(inf_d.item_to_slot[0].item()) == 0
+
+    shared_i2s = torch.full((16,), -1, dtype=torch.int32, device=dev)
+    dir_a = SlotDirectory.empty(
+        num_items=16,
+        num_resident=4,
+        num_scratch=0,
+        policy="s3_fifo",
+        device=dev,
+        slot_base=0,
+        item_to_slot=shared_i2s,
+        initial_resident_items=[0, 1],
+    )
+    dir_b = SlotDirectory.empty(
+        num_items=16,
+        num_resident=4,
+        num_scratch=0,
+        policy="s3_fifo",
+        device=dev,
+        slot_base=4,
+        item_to_slot=shared_i2s,
+        initial_resident_items=[8, 9],
+    )
+    dir_a.invalidate_([0, 8])
+    assert (
+        int(shared_i2s[0].item()),
+        int(shared_i2s[8].item()),
+        int(dir_b.slot_to_item[0].item()),
+    ) == (-1, 4, 8)
+
+    @torch.compile(fullgraph=True, dynamic=True)
+    def inv_and_fetch(inv_ids: _T, req_ids: _T) -> _T:
+        gd.invalidate_(inv_ids)
+        return _req(cache_plan_fetch_(req_ids, gd, record_evictions=True).evict_items)
+
+    with torch.inference_mode():
+        for inv_l, req_l in (([0, 3], [10, 11]), ([1, 2, 7], [12, 13, 14])):
+            inv_t, req_t = _i32(inv_l, dev), _i32(req_l, dev)
+            ev = inv_and_fetch(inv_t, req_t)
+            rd.invalidate_(inv_t)
+            fp_r = cache_plan_fetch_reference_(req_t, rd, record_evictions=True)
+            assert torch.equal(ev, _req(fp_r.evict_items))
+            assert torch.all(ev == -1)
+            _assert_s3_eq(gd, rd)
+        _verify_invariants(gd)
