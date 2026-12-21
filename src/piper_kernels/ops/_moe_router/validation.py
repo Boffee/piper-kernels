@@ -279,16 +279,15 @@ def validate_moe_router_prepare_for(
     )
 
 
-def supports_moe_router_target(device: torch.device) -> bool:
-    """Return True when ``device``'s accelerator target supports native ``moe_router`` kernels."""
-    return device.type == "cuda" and AcceleratorTarget.from_device(device).is_supported
+def require_supported_moe_router_device(device: torch.device) -> None:
+    """Reject non-GPU/non-meta devices using pure metadata (zero hardware probe)."""
+    if device.type not in ("cuda", "meta"):
+        raise ValueError(f"moe_router requires a supported CUDA or ROCm GPU, got {device}")
 
 
-def require_supported_moe_router_device(device: torch.device, *, check_target: bool) -> None:
-    """Reject CPU and unsupported GPU targets before launching or mutating."""
-    if device.type not in ("cuda", "meta") or (
-        check_target and device.type == "cuda" and not supports_moe_router_target(device)
-    ):
+def require_supported_moe_router_target(device: torch.device) -> None:
+    """Reject CPU and unsupported GPU targets before launching native router kernels."""
+    if device.type != "cuda" or not AcceleratorTarget.from_device(device).is_supported:
         raise ValueError(f"moe_router requires a supported CUDA or ROCm GPU, got {device}")
 
 
@@ -297,7 +296,7 @@ __all__ = [
     "SUPPORTED_SCORING",
     "MoERouterScoring",
     "require_supported_moe_router_device",
-    "supports_moe_router_target",
+    "require_supported_moe_router_target",
     "validate_moe_router",
     "validate_moe_router_convrot_prep",
     "validate_moe_router_prepare_for",

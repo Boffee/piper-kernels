@@ -32,6 +32,7 @@ from .validation import (
     require_int,
     require_tensor,
     require_tensors,
+    supports_trellis_kv_target,
     validate_trellis_attention_inputs,
     validate_trellis_freeze_before_mutating,
 )
@@ -46,6 +47,41 @@ _PREVALIDATED_TRELLIS_ATTENTION: PrevalidationSlot[tuple[_SymInt, _SymInt, float
 
 def _reject_trellis_neg_or_conj_views(*_args: object, **_kwargs: object) -> NoReturn:
     raise ValueError("operators on TrellisKVPagePool must not use negated or conjugated views")
+
+
+def _validate_trellis_freeze_eager(
+    key: torch.Tensor,
+    value: torch.Tensor,
+    key_bitstreams: torch.Tensor,
+    key_scale: torch.Tensor,
+    value_bitstreams: torch.Tensor,
+    value_scale: torch.Tensor,
+    page_ids: torch.Tensor,
+) -> tuple[_SymInt, _SymInt]:
+    reject_autograd(
+        key,
+        value,
+        key_bitstreams,
+        key_scale,
+        value_bitstreams,
+        value_scale,
+        page_ids,
+        operator="freeze_trellis_kv_pages_",
+    )
+    rates = validate_trellis_freeze_before_mutating(
+        key,
+        value,
+        key_bitstreams,
+        key_scale,
+        value_bitstreams,
+        value_scale,
+        page_ids,
+    )
+    if key.device.type == "cuda" and not supports_trellis_kv_target(key.device):
+        raise ValueError(
+            f"freeze_trellis_kv_pages_ requires a supported CUDA or ROCm GPU, got {key.device}"
+        )
+    return rates
 
 
 @torch.library.custom_op(
@@ -80,12 +116,7 @@ def _trellis_kv_freeze_pages_op(
         key_bpw, value_bpw = cached
     else:
         reject_autograd(*tensors, operator="freeze_trellis_kv_pages_")
-        key_bpw, value_bpw = validate_trellis_freeze_before_mutating(
-            *tensors,
-            check_target=not is_fake_or_compiling(tensors),
-        )
-    if key.device.type == "meta" or key.shape[0] == 0 or key_bitstreams.shape[0] == 0:
-        return
+        key_bpw, value_bpw = validate_trellis_freeze_before_mutating(*tensors)
     freeze_trellis_kv_pages_dispatch(
         key,
         value,
@@ -119,7 +150,7 @@ def _trellis_kv_freeze_pages_fake(
         page_ids,
     )
     reject_autograd(*tensors, operator="freeze_trellis_kv_pages_")
-    validate_trellis_freeze_before_mutating(*tensors, check_target=False)
+    validate_trellis_freeze_before_mutating(*tensors)
 
 
 @torch.library.impl("piper_kernels::trellis_kv_freeze_pages_", "Autograd")
@@ -145,12 +176,11 @@ def _trellis_kv_freeze_pages_autograd(
         with torch._C._AutoDispatchBelowAutograd():
             torch.ops.piper_kernels.trellis_kv_freeze_pages_.default(*tensors)
         return
-    reject_autograd(*tensors, operator="freeze_trellis_kv_pages_")
-    rates = (
-        None
-        if is_fake_or_compiling(tensors)
-        else validate_trellis_freeze_before_mutating(*tensors, check_target=True)
-    )
+    if is_fake_or_compiling(tensors):
+        reject_autograd(*tensors, operator="freeze_trellis_kv_pages_")
+        rates: tuple[_SymInt, _SymInt] | None = None
+    else:
+        rates = _validate_trellis_freeze_eager(*tensors)
     with _PREVALIDATED_TRELLIS_FREEZE.bind(tensors, rates), torch._C._AutoDispatchBelowAutograd():
         torch.ops.piper_kernels.trellis_kv_freeze_pages_.default(*tensors)
 
@@ -193,8 +223,7 @@ def freeze_trellis_kv_pages_(
     )
     rates: tuple[_SymInt, _SymInt] | None = None
     if not is_fake_or_compiling(tensors):
-        reject_autograd(*tensors, operator="freeze_trellis_kv_pages_")
-        rates = validate_trellis_freeze_before_mutating(*tensors, check_target=True)
+        rates = _validate_trellis_freeze_eager(*tensors)
     with _PREVALIDATED_TRELLIS_FREEZE.bind(tensors, rates):
         torch.ops.piper_kernels.trellis_kv_freeze_pages_.default(*tensors)
 
@@ -272,10 +301,7 @@ def _trellis_attention_op(  # noqa: PLR0913, PLR0917
             attn_gate,
             convrot_group_size,
             convrot_input_scale,
-            check_target=not is_fake_or_compiling(tensors),
         )
-    if query.device.type == "meta" or query.shape[0] == 0:
-        return alloc_attention_outputs(query, is_convrot=bool(convrot_group_size > 0))
     return run_trellis_kv_attention_dispatch(
         query,
         key_bitstreams,
@@ -374,7 +400,6 @@ def _trellis_attention_fake(  # noqa: PLR0913, PLR0917
         attn_gate,
         convrot_group_size,
         convrot_input_scale,
-        check_target=False,
     )
     return alloc_attention_outputs(query, is_convrot=bool(convrot_group_size > 0))
 
@@ -453,9 +478,7 @@ def _trellis_attention_autograd(  # noqa: PLR0913, PLR0917
             return torch.ops.piper_kernels.trellis_attention.default(*op_args)
     reject_autograd(*tensors, operator="trellis_attention")
     validated = (
-        None
-        if is_fake_or_compiling(tensors)
-        else validate_trellis_attention_inputs(*op_args, check_target=True)
+        None if is_fake_or_compiling(tensors) else validate_trellis_attention_inputs(*op_args)
     )
     with (
         _PREVALIDATED_TRELLIS_ATTENTION.bind(tensors, validated),
@@ -736,7 +759,6 @@ def trellis_attention(  # noqa: PLR0913
             attn_gate,
             convrot_group_size,
             convrot_input_scale,
-            check_target=True,
             scalars_validated=True,
         )
     with _PREVALIDATED_TRELLIS_ATTENTION.bind(tensors, validated):

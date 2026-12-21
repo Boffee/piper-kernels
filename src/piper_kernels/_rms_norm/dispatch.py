@@ -9,9 +9,9 @@ import math
 
 import torch
 import triton
-from torch._guards import detect_fake_mode
 
 from piper_kernels._triton.runtime import device_context, supports_device
+from piper_kernels._validation import in_fake_mode
 
 from .kernels import rms_norm_kernel
 from .reference import NormGateType, rms_norm_reference
@@ -465,13 +465,8 @@ def rms_norm_impl(
     all_tensors = tuple(t for t in (x, weight, gate, residual, in_weight) if t is not None)
     needs_grad = torch.is_grad_enabled() and any(t.requires_grad for t in all_tensors)
     in_place_only = (not has_rms_norm) and (out is not None) and (out is residual)
-    if (x.device.type == "meta" or x.numel() == 0) and not needs_grad:
-        if in_place_only:
-            assert residual is not None
-            return residual
-        return torch.empty(x.shape, dtype=x.dtype, device=x.device)
     is_compiling = torch.compiler.is_compiling()
-    is_standalone_fake = (not is_compiling) and (detect_fake_mode(all_tensors) is not None)
+    is_standalone_fake = (not is_compiling) and in_fake_mode(all_tensors)
     if (
         x.device.type == "cuda"
         and not is_compiling
@@ -480,6 +475,11 @@ def rms_norm_impl(
         and not supports_device(x.device)
     ):
         raise ValueError(f"rms_norm requires a supported CUDA or ROCm GPU, got {x.device}")
+    if (x.device.type == "meta" or x.numel() == 0) and not needs_grad:
+        if in_place_only:
+            assert residual is not None
+            return residual
+        return torch.empty(x.shape, dtype=x.dtype, device=x.device)
     triton_ok = (
         (x.device.type == "cuda")
         and (not needs_grad)

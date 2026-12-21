@@ -6,9 +6,8 @@ from collections.abc import Mapping
 from typing import cast
 
 import torch
-from torch._guards import detect_fake_mode
-from torch._subclasses.fake_tensor import FakeTensor
 
+from piper_kernels._validation import is_fake_or_compiling, is_fake_tensor
 from piper_kernels.weights._convrot._quantization import (
     SUPPORTED_LOGICAL_DTYPES,
     validate_activation_scale,
@@ -59,9 +58,7 @@ def validate_bitstream_alignment(bitstreams: torch.Tensor, *, prefix: str) -> No
         )
     if (
         bitstreams.device.type != "meta"
-        and not torch.compiler.is_compiling()
-        and not isinstance(bitstreams, FakeTensor)
-        and detect_fake_mode() is None
+        and not is_fake_or_compiling((bitstreams,))
         and bitstreams.numel() > 0
         and bitstreams.data_ptr() % 4 != 0
     ):
@@ -85,7 +82,7 @@ def _materialize_uniform_row_offsets(
         raise ValueError(
             f"ConvRot Trellis uniform row_offsets exceed int32 range ({rows} * {bytes_per_block})"
         )
-    if like is not None and (like.device.type == "meta" or isinstance(like, FakeTensor)):
+    if like is not None and (like.device.type == "meta" or is_fake_tensor(like)):
         shape = (rows + 1,) if num_slots is None else (num_slots, rows + 1)
         return like.new_empty(shape, dtype=torch.int32)
     device = torch.device("cpu") if like is None else like.device
@@ -105,7 +102,7 @@ def _materialize_uniform_slot_offsets(
     *,
     like: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    if like is not None and (like.device.type == "meta" or isinstance(like, FakeTensor)):
+    if like is not None and (like.device.type == "meta" or is_fake_tensor(like)):
         return like.new_empty((num_slots,), dtype=torch.int64)
     device = torch.device("cpu") if like is None else like.device
     if num_slots == 0 or slot_stride == 0:
@@ -156,7 +153,7 @@ def _resolve_varrow_cpu_slots(
             for name in expected_names
             if isinstance(tensor := getattr(weight, name), torch.Tensor)
             and tensor.device.type == "cpu"
-            and not isinstance(tensor, FakeTensor)
+            and not is_fake_tensor(tensor)
         }
         if len(auto) == len(expected_names):
             cs = auto
@@ -540,7 +537,7 @@ def resolve_cpu_slot_offsets(
     if (
         weight_slot_offsets is not None
         and weight_slot_offsets.device.type == "cpu"
-        and not isinstance(weight_slot_offsets, FakeTensor)
+        and not is_fake_tensor(weight_slot_offsets)
     ):
         return weight_slot_offsets.detach().to(device="cpu", dtype=torch.int64)
     return None

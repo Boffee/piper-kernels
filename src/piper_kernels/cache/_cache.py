@@ -35,7 +35,7 @@ from ._slot_cache.validation import (
     default_mailbox_timeout_ns,
     ewma_state_len,
     host_mailbox_slot_layout,
-    is_fake_or_compiling,
+    is_symbolic_or_meta,
     reject_autograd,
     require_int_in_range,
     require_strided,
@@ -100,7 +100,7 @@ def _validate_initial_ids(
             torch.int64,
         ):
             raise ValueError(f"{name} tensor must have integer dtype, got {raw_items.dtype}")
-        if is_fake_or_compiling((raw_items,)):
+        if is_symbolic_or_meta((raw_items,)):
             raise ValueError(
                 f"{name} must be a concrete tensor or Python sequence, not a FakeTensor/meta tensor"
             )
@@ -679,7 +679,7 @@ class SlotDirectory:
                 f"SlotDirectory tensors must be on a CUDA/ROCm GPU or meta device, got {device}"
             )
         all_t: tuple[torch.Tensor | None, ...] = (*tensors.values(), item_tier)
-        fake = is_fake_or_compiling(all_t)
+        fake = is_symbolic_or_meta(all_t, device=device)
         reject_autograd(*all_t, operator="SlotDirectory")
         for name, (shape, dtype) in specs.tensors.items():
             validate_directory_tensor(
@@ -751,7 +751,7 @@ class SlotDirectory:
             raise ValueError("SlotDirectory item_tier is only supported for policy='ewma'")
         if item_to_slot is not None:
             require_strided(item_to_slot, name="item_to_slot")
-        fake_init = is_fake_or_compiling(
+        fake_init = is_symbolic_or_meta(
             (item_to_slot, item_tier if isinstance(item_tier, torch.Tensor) else None)
         )
         dev = _resolve_empty_device(device, item_to_slot, item_tier, is_fake=fake_init)
@@ -859,7 +859,7 @@ class SlotDirectory:
         dst_ewma, dst_state = self._policy_tensors
         src_ewma, src_state = other._policy_tensors
         reject_autograd(dst_ewma, src_ewma, operator="SlotDirectory.copy_scores_from_")
-        if not is_fake_or_compiling((dst_ewma, dst_state)):
+        if not is_symbolic_or_meta((dst_ewma, dst_state), device=self.device):
             check_tensor_mutability(dst_ewma, name="ewma")
             check_tensor_mutability(dst_state, name="ewma_state")
         if self is other:
@@ -885,7 +885,9 @@ class SlotDirectory:
                 if t is not None
             ),
         )
-        fake = is_fake_or_compiling((*(t for _, t in owned), *(t for _, t in named_tensors)))
+        fake = is_symbolic_or_meta(
+            (*(t for _, t in owned), *(t for _, t in named_tensors)), device=self.device
+        )
         validate_cache_storage_disjoint(
             directories=owned, device_slabs=(), offsets=named_tensors, is_fake=fake
         )
@@ -914,7 +916,7 @@ class SlotDirectory:
         )
         dir_tensors = self.directory_tensors()
         reject_autograd(*dir_tensors, operator="SlotDirectory.invalidate_")
-        if not is_fake_or_compiling((*dir_tensors, items_t)):
+        if not is_symbolic_or_meta((*dir_tensors, items_t), device=dev):
             for name, tensor in zip(pspec.fields, dir_tensors, strict=True):
                 check_tensor_mutability(tensor, name=name)
         self._check_disjoint_from(("items", items_t))
@@ -1162,8 +1164,9 @@ class HostMailbox:
         if not isinstance(specs, HostMailboxSpecs):
             raise TypeError(f"specs must be a HostMailboxSpecs, got {type(specs).__name__}")
         all_t: tuple[torch.Tensor | None, ...] = (ring_ptr, state, scratch_ptrs)
-        fake = is_fake_or_compiling(all_t)
-        resolved_device = resolve_device_arg(device, operator="HostMailbox", is_fake=fake)
+        fake_or_meta = is_symbolic_or_meta(all_t)
+        resolved_device = resolve_device_arg(device, operator="HostMailbox", is_fake=fake_or_meta)
+        fake = fake_or_meta or resolved_device.type == "meta"
         reject_autograd(*all_t, operator="HostMailbox")
         if not fake and resolved_device.type == "cuda":
             require_supported_device(resolved_device, operator="HostMailbox")

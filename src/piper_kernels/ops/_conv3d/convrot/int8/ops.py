@@ -7,7 +7,7 @@ from typing import Any, cast
 
 import torch
 
-from piper_kernels._validation import PrevalidationSlot, is_fake_or_compiling
+from piper_kernels._validation import PrevalidationSlot
 from piper_kernels.weights._convrot.int8 import ConvRotInt8Tensor
 
 from . import dispatch
@@ -16,6 +16,7 @@ from .validation import (
     bind_conv3d_arguments,
     convolution_parameters,
     require_supported_conv3d_device,
+    require_supported_conv3d_target,
     validate_common,
     validate_inference,
     validate_optional_norm,
@@ -64,7 +65,7 @@ def convrot_int8_conv3d(  # noqa: PLR0913, PLR0917
     )
     cached = _PREVALIDATED_CONV3D.consume(non_null)
     if cached is None:
-        shape = validate_common(
+        validate_common(
             input,
             weight_qdata,
             weight_scale,
@@ -77,11 +78,7 @@ def convrot_int8_conv3d(  # noqa: PLR0913, PLR0917
             residual,
         )
         validate_optional_norm(input, norm_weight, norm_bias, norm_groups, norm_epsilon)
-        require_supported_conv3d_device(
-            input.device, check_target=not is_fake_or_compiling(non_null)
-        )
-        if input.device.type == "meta":
-            return input.new_empty(shape, dtype=torch.float16)
+    require_supported_conv3d_target(input.device)
     operands = Conv3dOperands(
         weight_qdata=weight_qdata,
         weight_scale=weight_scale,
@@ -133,7 +130,7 @@ def _conv3d_fake(  # noqa: PLR0913, PLR0917
         residual,
     )
     validate_optional_norm(input, norm_weight, norm_bias, norm_groups, norm_epsilon)
-    require_supported_conv3d_device(input.device, check_target=False)
+    require_supported_conv3d_device(input.device)
     return input.new_empty(shape, dtype=torch.float16)
 
 
@@ -182,7 +179,7 @@ def _run_unpacked_conv3d(  # noqa: PLR0913
         )
         if t is not None
     )
-    require_supported_conv3d_device(input.device, check_target=not is_fake_or_compiling(non_null))
+    require_supported_conv3d_device(input.device)
     with _PREVALIDATED_CONV3D.bind(non_null, True):
         return convrot_int8_conv3d(
             input,

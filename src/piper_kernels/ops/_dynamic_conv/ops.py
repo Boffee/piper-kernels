@@ -12,11 +12,12 @@ from .validation import (
     ValidatedDynamicConvArgs,
     parse_dynamic_conv_norm,
     require_supported_dynamic_conv_device,
+    require_supported_dynamic_conv_target,
     validate_grouped_dynamic_conv1d,
 )
 
-_PREVALIDATED_DYNAMIC_CONV: PrevalidationSlot[ValidatedDynamicConvArgs] = PrevalidationSlot(
-    "piper_grouped_dynamic_conv1d_validated_state"
+_PREVALIDATED_DYNAMIC_CONV: PrevalidationSlot[tuple[ValidatedDynamicConvArgs, bool]] = (
+    PrevalidationSlot("piper_grouped_dynamic_conv1d_validated_state")
 )
 
 
@@ -30,14 +31,14 @@ def _validate_call(
     norm_weight: torch.Tensor | None,
     norm_eps: float | None,
     norm_weight_offset: float,
-    check_target: bool | None = None,
     consume_prevalidated: bool = False,
 ) -> tuple[ValidatedDynamicConvArgs, tuple[torch.Tensor | None, ...], bool]:
     tensors: tuple[torch.Tensor | None, ...] = (x, base_kernel, delta_kernel, residual, norm_weight)
     if consume_prevalidated:
         cached = _PREVALIDATED_DYNAMIC_CONV.consume(tensors)
         if cached is not None:
-            return cached, tensors, False
+            validated, target_checked = cached
+            return validated, tensors, target_checked
     reject_autograd(*tensors, operator="grouped_dynamic_conv1d")
     validated = validate_grouped_dynamic_conv1d(
         x,
@@ -49,15 +50,8 @@ def _validate_call(
         norm_eps=norm_eps,
         norm_weight_offset=norm_weight_offset,
     )
-    fake_or_compiling = (
-        is_fake_or_compiling(tensors) if check_target is None else (not check_target)
-    )
-    require_supported_dynamic_conv_device(
-        x.device,
-        operator="grouped_dynamic_conv1d",
-        check_target=not fake_or_compiling,
-    )
-    return validated, tensors, fake_or_compiling
+    require_supported_dynamic_conv_device(x.device, operator="grouped_dynamic_conv1d")
+    return validated, tensors, False
 
 
 def _empty_result(
@@ -79,7 +73,7 @@ def _run_op(
     norm_eps: float | None,
     norm_weight_offset: float,
 ) -> torch.Tensor:
-    validated, _, _ = _validate_call(
+    validated, _, target_checked = _validate_call(
         x,
         base_kernel,
         delta_kernel,
@@ -90,8 +84,8 @@ def _run_op(
         norm_weight_offset=norm_weight_offset,
         consume_prevalidated=True,
     )
-    if x.device.type == "meta":
-        return _empty_result(x, residual, validated.norm_eps)
+    if not target_checked:
+        require_supported_dynamic_conv_target(x.device, operator="grouped_dynamic_conv1d")
     assert isinstance(validated.resolved_block_size, int)
     return dispatch.launch_grouped_dynamic_conv1d(
         x,
@@ -125,7 +119,6 @@ def _fake_op(
         norm_weight=norm_weight,
         norm_eps=norm_eps,
         norm_weight_offset=norm_weight_offset,
-        check_target=False,
     )
     return _empty_result(x, residual, norm_eps)
 
@@ -275,7 +268,7 @@ def grouped_dynamic_conv1d(
         or ``norm(residual)`` (when both ``residual`` and ``norm`` are provided).
     """
     norm_weight, norm_eps, norm_weight_offset = parse_dynamic_conv_norm(norm)
-    validated, tensors, fake_or_compiling = _validate_call(
+    validated, tensors, _ = _validate_call(
         input,
         base_kernel,
         delta_kernel,
@@ -285,7 +278,13 @@ def grouped_dynamic_conv1d(
         norm_eps=norm_eps,
         norm_weight_offset=norm_weight_offset,
     )
-    with _PREVALIDATED_DYNAMIC_CONV.bind(tensors, None if fake_or_compiling else validated):
+    target_checked = (
+        residual is not None and input.device.type == "cuda" and not is_fake_or_compiling(tensors)
+    )
+    if target_checked:
+        # Validate target before ADInplaceOrView bumps residual._version on unsupported GPUs.
+        require_supported_dynamic_conv_target(input.device, operator="grouped_dynamic_conv1d")
+    with _PREVALIDATED_DYNAMIC_CONV.bind(tensors, (validated, target_checked)):
         if residual is None:
             return _grouped_dynamic_conv1d_op(
                 input,

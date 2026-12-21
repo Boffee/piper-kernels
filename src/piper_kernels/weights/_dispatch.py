@@ -10,10 +10,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple, Self, cast
 
 import torch
-from torch._subclasses.fake_tensor import FakeTensor
 from torch.utils._python_dispatch import return_and_correct_aliasing
 
 from piper_kernels._source_hash import package_source_digest
+from piper_kernels._validation import is_fake_tensor
 
 if TYPE_CHECKING:
     from torch._ops import OpOverload
@@ -181,7 +181,7 @@ def validate_cpu_slot_mapping(
             raise ValueError(
                 f"{type(weight).__name__} {operation} slot {name!r} must use strided layout"
             )
-        if isinstance(value, FakeTensor) or value.device.type != "cpu":
+        if is_fake_tensor(value) or value.device.type != "cpu":
             raise ValueError(
                 f"{type(weight).__name__} {operation} slot {name!r} must be a materialized CPU "
                 f"tensor, got {value.device}"

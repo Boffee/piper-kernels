@@ -459,7 +459,7 @@ def _is_trellis_qdata_u32_aligned(
     return (
         span_bytes >= min_bytes
         and span_bytes % align_bytes == 0
-        and (qdata.is_meta or qdata.data_ptr() % align_bytes == 0)
+        and qdata.data_ptr() % align_bytes == 0
     )
 
 

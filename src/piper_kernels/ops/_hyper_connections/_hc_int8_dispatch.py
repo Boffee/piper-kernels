@@ -11,7 +11,6 @@ from collections.abc import Callable
 import torch
 import torch.nn.functional as F  # noqa: N812
 import triton
-from torch._guards import detect_fake_mode
 
 from piper_kernels._rms_norm import (
     collapse_1d_elem_stride,
@@ -22,6 +21,7 @@ from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_option
 from piper_kernels._triton.grid import warp32_launch_config
 from piper_kernels._triton.runtime import device_context, supports_device
 from piper_kernels._triton.targets import AcceleratorTarget, device_sm_count
+from piper_kernels._validation import in_fake_mode
 from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
 
 from .contracts import (
@@ -410,7 +410,7 @@ def apply_hc_prologue_standalone(x: torch.Tensor, prologue: HcPrologue) -> torch
         return torch.empty(out_shape, dtype=x.dtype, device=x.device)
 
     is_compiling = torch.compiler.is_compiling()
-    is_standalone_fake = (not is_compiling) and (detect_fake_mode(all_tensors) is not None)
+    is_standalone_fake = (not is_compiling) and in_fake_mode(all_tensors)
     triton_ok = (
         (x.device.type == "cuda")
         and (not needs_grad)

@@ -10,7 +10,6 @@ import sys
 from collections.abc import Callable, Iterable, Sequence, Sized
 
 import torch
-from torch._guards import detect_fake_mode
 
 from piper_kernels._triton.targets import (
     SUPPORTED_AMD_ARCHITECTURES,
@@ -19,16 +18,13 @@ from piper_kernels._triton.targets import (
 )
 from piper_kernels._validation import (
     INT64_MAX,
-    PrevalidationSlot,
     check_tensor_mutability,
+    is_fake_or_compiling,
     reject_autograd,
     require_int_in_range,
     require_strided,
     tensors_may_overlap,
     validate_finite_float,
-)
-from piper_kernels._validation import (
-    is_fake_or_compiling as _base_is_fake_or_compiling,
 )
 
 from .contracts import (
@@ -67,11 +63,15 @@ def default_mailbox_timeout_ns() -> int:
     return HOST_MAILBOX_LINUX_DEFAULT_TIMEOUT_NS
 
 
-def is_fake_or_compiling(tensors: tuple[torch.Tensor | None, ...]) -> bool:
-    """Return True when tracing under Dynamo, FakeTensorMode, or meta tensors."""
+def is_symbolic_or_meta(
+    tensors: Sequence[torch.Tensor | None],
+    *,
+    device: torch.device | None = None,
+) -> bool:
+    """Return True when tracing under Dynamo, ``FakeTensorMode``, or ``meta`` tensors."""
     return (
-        _base_is_fake_or_compiling(tensors)
-        or detect_fake_mode(()) is not None
+        is_fake_or_compiling(tensors)
+        or (device is not None and device.type == "meta")
         or any(isinstance(t, torch.Tensor) and t.device.type == "meta" for t in tensors)
     )
 
@@ -176,13 +176,12 @@ def _validate_op_preamble(
     *,
     device: torch.device,
     operator: str,
-    check_target: bool,
 ) -> bool:
-    fake = is_fake_or_compiling(tensors)
+    fake = is_symbolic_or_meta(tensors, device=device)
     reject_autograd(*tensors, operator=operator)
     if device.type not in ("cuda", "meta"):
         raise ValueError(f"{operator} requires a CUDA or ROCm GPU, got {device}")
-    if check_target and not fake and device.type == "cuda":
+    if not fake and device.type == "cuda":
         require_supported_device(device, operator=operator)
     return fake
 
@@ -553,7 +552,6 @@ def _validate_plan_common(
     min_cap_fn: Callable[
         [int | torch.SymInt, int | torch.SymInt, bool], tuple[int | torch.SymInt, str]
     ],
-    check_target: bool,
 ) -> tuple[torch.Tensor, int | torch.SymInt, int | torch.SymInt, bool]:
     """Shared validation core for EWMA fetch, EWMA waves, S3-FIFO fetch, and S3-FIFO put."""
     ids_name, ids_tensor = ids
@@ -569,7 +567,7 @@ def _validate_plan_common(
         out_count[1],
         *(t for _, t in readonly_extras),
     )
-    fake = _validate_op_preamble(all_t, device=device, operator=operator, check_target=check_target)
+    fake = _validate_op_preamble(all_t, device=device, operator=operator)
     checked_ids = validate_id_tensor(ids_tensor, name=ids_name, operator=operator, device=device)
 
     num_items = item_to_slot.shape[0]
@@ -706,7 +704,6 @@ def validate_directory_plan_inputs(  # noqa: PLR0913 - unified EWMA directory pl
     num_resident: int = 0,
     num_tiers: int = 1,
     update_stats: bool = True,
-    check_target: bool = True,
 ) -> tuple[torch.Tensor, int | torch.SymInt, int | torch.SymInt, float, float, bool]:
     """Validate inputs for EWMA ``cache_plan_fetch_`` or ``cache_plan_waves_``."""
     resolved_decay = validate_decay(decay)
@@ -782,7 +779,6 @@ def validate_directory_plan_inputs(  # noqa: PLR0913 - unified EWMA directory pl
                 lambda n, c, f: (_sym_or_int_min(n, c, is_fake=f), "min(requested_ids, item_count)")
             )
         ),
-        check_target=check_target,
     )
     return req, off, cnt, resolved_decay, resolved_hyst, fake
 
@@ -829,7 +825,6 @@ def validate_s3_fifo_plan_fetch_inputs(  # noqa: PLR0913 - S3-FIFO fetch planner
     item_count: int,
     promote: bool,
     max_promote: int,
-    check_target: bool = True,
 ) -> tuple[torch.Tensor, int | torch.SymInt, int | torch.SymInt, bool]:
     """Validate inputs for host-less S3-FIFO ``cache_plan_fetch_``."""
     require_bool(promote, name="promote")
@@ -858,7 +853,6 @@ def validate_s3_fifo_plan_fetch_inputs(  # noqa: PLR0913 - S3-FIFO fetch planner
             max_promote=max_promote,
             fake=f,
         ),
-        check_target=check_target,
     )
 
 
@@ -880,7 +874,6 @@ def validate_s3_fifo_plan_put_inputs(  # noqa: PLR0913 - S3-FIFO put planner val
     item_offset: int,
     item_count: int,
     admit: bool,
-    check_target: bool = True,
 ) -> tuple[torch.Tensor, int | torch.SymInt, int | torch.SymInt, bool]:
     """Validate inputs for host-less S3-FIFO ``cache_plan_put_``."""
     require_bool(admit, name="admit")
@@ -904,7 +897,6 @@ def validate_s3_fifo_plan_put_inputs(  # noqa: PLR0913 - S3-FIFO put planner val
             item_count,
         ),
         min_cap_fn=lambda n, c, f: (_sym_or_int_min(n, c, is_fake=f), "max unique puts"),
-        check_target=check_target,
     )
 
 
@@ -918,7 +910,6 @@ def validate_build_wave_map_inputs(
     slot_base: int,
     wave: int,
     double_buffer: bool,
-    check_target: bool = True,
 ) -> bool:
     """Validate all inputs for ``piper_kernels::cache_build_wave_map_``."""
     operator = "cache_build_wave_map_"
@@ -928,7 +919,6 @@ def validate_build_wave_map_inputs(
         (fetch_items, num_ops, wave_to_slot),
         device=device,
         operator=operator,
-        check_target=check_target,
     )
     _validate_1d_i32_tensor(
         wave_to_slot, name="wave_to_slot", device=device, minimum=1, check_mutable=not fake
@@ -1133,7 +1123,6 @@ def validate_exchange_slabs_inputs(  # noqa: PLR0913 - flat custom_op bidirectio
     flags: int,
     timeout_ns: int,
     num_resident: int = 0,
-    check_target: bool = True,
 ) -> tuple[tuple[ExchangeSlabOperands, ...], int, int, int, int, int, bool]:
     """Validate all inputs for ``piper_kernels::cache_exchange_slabs_``."""
     operator = "cache_exchange_slabs_"
@@ -1163,7 +1152,7 @@ def validate_exchange_slabs_inputs(  # noqa: PLR0913 - flat custom_op bidirectio
         src_indices,
         num_ops,
     )
-    fake = _validate_op_preamble(all_t, device=device, operator=operator, check_target=check_target)
+    fake = _validate_op_preamble(all_t, device=device, operator=operator)
     validate_host_mailbox_specs_args(
         num_slots=num_ring_slots, max_items=max_items, max_slabs=max_slabs, allow_symint=fake
     )
@@ -1285,12 +1274,11 @@ __all__ = [
     "INT32_MIN",
     "S3_FIFO_META_LEN",
     "SLOT_BYTES_ALIGNMENT",
-    "PrevalidationSlot",
     "align_up",
     "default_mailbox_timeout_ns",
     "ewma_state_len",
     "host_mailbox_slot_layout",
-    "is_fake_or_compiling",
+    "is_symbolic_or_meta",
     "reject_autograd",
     "require_bool",
     "require_int_in_range",

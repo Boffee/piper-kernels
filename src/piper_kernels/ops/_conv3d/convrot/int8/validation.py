@@ -262,16 +262,15 @@ def validate_optional_norm(
     return True
 
 
-def supports_conv3d_target(device: torch.device) -> bool:
-    """Return True when ``device``'s accelerator target supports ConvRot INT8 Conv3D."""
-    return device.type == "cuda" and AcceleratorTarget.from_device(device).is_supported
+def require_supported_conv3d_device(device: torch.device) -> None:
+    """Reject non-GPU/non-meta devices using pure metadata (zero hardware probe)."""
+    if device.type not in ("cuda", "meta"):
+        raise ValueError(f"ConvRot INT8 Conv3D requires a supported CUDA or ROCm GPU, got {device}")
 
 
-def require_supported_conv3d_device(device: torch.device, *, check_target: bool) -> None:
-    """Reject CPU and unsupported GPU targets before launching or mutating."""
-    if device.type not in ("cuda", "meta") or (
-        check_target and device.type == "cuda" and not supports_conv3d_target(device)
-    ):
+def require_supported_conv3d_target(device: torch.device) -> None:
+    """Reject CPU and unsupported GPU targets before launching Conv3D kernels."""
+    if device.type != "cuda" or not AcceleratorTarget.from_device(device).is_supported:
         raise ValueError(f"ConvRot INT8 Conv3D requires a supported CUDA or ROCm GPU, got {device}")
 
 
@@ -285,7 +284,7 @@ __all__ = [
     "bind_conv3d_arguments",
     "convolution_parameters",
     "require_supported_conv3d_device",
-    "supports_conv3d_target",
+    "require_supported_conv3d_target",
     "validate_common",
     "validate_inference",
     "validate_optional_norm",

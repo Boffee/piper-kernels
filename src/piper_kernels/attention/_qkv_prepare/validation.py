@@ -6,12 +6,11 @@ Kept free of Triton imports so CPU/meta validation and policy tests stay portabl
 from __future__ import annotations
 
 import torch
-from torch._subclasses.fake_tensor import FakeTensor
 
 from piper_kernels._rms_norm.validation import Norm
-from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels._validation import (
     check_tensor_mutability,
+    is_fake_tensor,
     reject_autograd,
     require_strided,
     tensors_may_overlap,
@@ -23,18 +22,13 @@ _FLOAT_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 _INDEX_DTYPES = (torch.int32, torch.int64)
 
 
-def supports_qkv_prepare_target(device: torch.device) -> bool:
-    """Return True when ``device``'s accelerator target supports ``prepare_attention_qkv``."""
-    return device.type == "cuda" and AcceleratorTarget.from_device(device).is_supported
-
-
 def _require_bool(value: object, *, name: str) -> None:
     if not isinstance(value, bool):
         raise TypeError(f"{name} must be a bool, got {type(value).__name__}")
 
 
 def _is_symbolic(tensor: torch.Tensor) -> bool:
-    return torch.compiler.is_compiling() or isinstance(tensor, FakeTensor)
+    return torch.compiler.is_compiling() or is_fake_tensor(tensor)
 
 
 def _check_last_dim_contiguous(tensor: torch.Tensor, *, name: str) -> None:
@@ -350,8 +344,6 @@ def validate_prepare_attention_qkv_inputs(  # noqa: PLR0912, PLR0913, PLR0917
     slot_indices: torch.Tensor | None,
     paged: bool,
     return_k: bool,
-    *,
-    check_target: bool,
 ) -> tuple[Norm | None, Norm | None]:
     """Validate all metadata for ``prepare_attention_qkv`` before mutating any cache."""
     _require_bool(paged, name="paged")
@@ -468,9 +460,7 @@ def validate_prepare_attention_qkv_inputs(  # noqa: PLR0912, PLR0913, PLR0917
             ),
         )
 
-    if device.type not in ("cuda", "meta") or (
-        check_target and device.type == "cuda" and not supports_qkv_prepare_target(device)
-    ):
+    if device.type not in ("cuda", "meta"):
         raise ValueError(
             f"prepare_attention_qkv requires an NVIDIA SM8x/SM12x or AMD RDNA4 GPU, got {device}"
         )
@@ -479,6 +469,5 @@ def validate_prepare_attention_qkv_inputs(  # noqa: PLR0912, PLR0913, PLR0917
 
 
 __all__ = [
-    "supports_qkv_prepare_target",
     "validate_prepare_attention_qkv_inputs",
 ]

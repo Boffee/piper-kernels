@@ -10,6 +10,7 @@ import torch
 from piper_kernels._rms_norm.validation import Norm
 from piper_kernels._validation import (
     PrevalidationSlot,
+    in_fake_mode,
     is_fake_or_compiling,
     reject_autograd,
     validate_nonnegative_int,
@@ -69,7 +70,6 @@ def _validate_topk_call(  # noqa: PLR0913 - mirrors flat custom_op schema
     num_key_blocks: torch.Tensor | None,
     return_open_tail: bool,
     key_scales: torch.Tensor | None,
-    check_target: bool,
     check_autograd: bool = True,
 ) -> float:
     if check_autograd:
@@ -99,7 +99,6 @@ def _validate_topk_call(  # noqa: PLR0913 - mirrors flat custom_op schema
         num_key_blocks,
         return_open_tail,
         key_scales,
-        check_target=check_target,
     )
 
 
@@ -163,12 +162,8 @@ def _sparse_indexer_topk_op(  # noqa: PLR0913, PLR0917 - PyTorch custom_op schem
             num_key_blocks=num_key_blocks,
             return_open_tail=return_open_tail,
             key_scales=key_scales,
-            check_target=not is_fake_or_compiling(non_null),
             check_autograd=not _TOPK_AUTOGRAD_CHECKED.consume(non_null),
         )
-
-    if query.device.type == "meta":
-        return _alloc_topk_outputs(query, top_k=top_k, return_open_tail=return_open_tail)
 
     eff_right = 0 if is_causal else window_right
     return dispatch.sparse_indexer_topk_dispatch(
@@ -220,7 +215,6 @@ def _sparse_indexer_topk_fake(  # noqa: PLR0913, PLR0917
         num_key_blocks=num_key_blocks,
         return_open_tail=return_open_tail,
         key_scales=key_scales,
-        check_target=False,
     )
     return _alloc_topk_outputs(query, top_k=top_k, return_open_tail=return_open_tail)
 
@@ -421,7 +415,6 @@ def sparse_indexer_topk(  # noqa: PLR0913
             num_key_blocks=num_key_blocks,
             return_open_tail=return_open_tail,
             key_scales=key_scales,
-            check_target=True,
         )
 
     with _PREVALIDATED_TOPK.bind(non_null, resolved_scale):
@@ -527,17 +520,12 @@ def update_sparse_indexer_keys_(
 
     device = cache.device
     batch = cache.batch_size
-    is_compiling = torch.compiler.is_compiling()
-    fake_check = (raw_keys,) if start_pos_tensor is None else (raw_keys, start_pos_tensor)
-    is_fake_eager = not is_compiling and is_fake_or_compiling(fake_check)
-
     require_supported_sparse_indexer_device(
         device,
         operator="update_sparse_indexer_keys_",
-        check_target=not is_compiling and not is_fake_eager,
     )
 
-    if device.type == "meta" or is_fake_eager:
+    if device.type == "meta" or (not torch.compiler.is_compiling() and in_fake_mode(all_tensors)):
         return torch.empty((batch,), dtype=torch.int32, device=device)
 
     return dispatch.update_sparse_indexer_keys_dispatch_(

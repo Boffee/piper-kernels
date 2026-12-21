@@ -5,7 +5,6 @@ from __future__ import annotations
 import torch
 
 from piper_kernels._rms_norm.validation import Norm, validate_norm_instance
-from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels._validation import (
     INT64_MAX,
     require_int_in_range,
@@ -453,21 +452,13 @@ def validate_cache_slice_bounds(
     return resolved_start, resolved_end
 
 
-def supports_sparse_indexer_target(device: torch.device) -> bool:
-    """Return True when ``device``'s accelerator target supports native sparse indexer kernels."""
-    return device.type == "cuda" and AcceleratorTarget.from_device(device).is_supported
-
-
 def require_supported_sparse_indexer_device(
     device: torch.device,
     *,
     operator: str,
-    check_target: bool,
 ) -> None:
-    """Reject CPU and unsupported GPU targets before allocating or mutating."""
-    if device.type not in ("cuda", "meta") or (
-        check_target and device.type == "cuda" and not supports_sparse_indexer_target(device)
-    ):
+    """Reject CPU and non-CUDA/meta devices before allocating or mutating."""
+    if device.type not in ("cuda", "meta"):
         raise ValueError(f"{operator} requires a supported CUDA or ROCm GPU, got {device}")
 
 
@@ -486,8 +477,6 @@ def validate_topk_inputs(  # noqa: C901, PLR0912, PLR0913, PLR0915, PLR0917
     num_key_blocks: torch.Tensor | None,
     return_open_tail: bool,
     key_scales: torch.Tensor | None,
-    *,
-    check_target: bool,
 ) -> float:
     """Validate all metadata, shapes, dtypes, and scalar controls for ``sparse_indexer_topk``."""
     require_strided(query, name="query")
@@ -588,9 +577,7 @@ def validate_topk_inputs(  # noqa: C901, PLR0912, PLR0913, PLR0915, PLR0917
         )
     )
 
-    require_supported_sparse_indexer_device(
-        device, operator="sparse_indexer_topk", check_target=check_target
-    )
+    require_supported_sparse_indexer_device(device, operator="sparse_indexer_topk")
     return resolved_scale
 
 
@@ -753,7 +740,6 @@ __all__ = [
     "normalize_optional_window",
     "require_bool",
     "require_supported_sparse_indexer_device",
-    "supports_sparse_indexer_target",
     "validate_cache_slice_bounds",
     "validate_cache_spec_args",
     "validate_cache_tensors",

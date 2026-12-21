@@ -46,11 +46,8 @@ def _require_supported_trellis_kv_device(
     device: torch.device,
     *,
     op_name: str,
-    check_target: bool,
 ) -> None:
-    if device.type not in ("cuda", "meta") or (
-        check_target and device.type == "cuda" and not supports_trellis_kv_target(device)
-    ):
+    if device.type not in ("cuda", "meta"):
         raise ValueError(f"{op_name} requires a supported CUDA or ROCm GPU, got {device}")
 
 
@@ -149,8 +146,6 @@ def validate_trellis_freeze_before_mutating(
     value_bitstreams: torch.Tensor,
     value_scale: torch.Tensor,
     page_ids: torch.Tensor,
-    *,
-    check_target: bool,
 ) -> tuple[_SymInt, _SymInt]:
     """Validate all inputs and storage disjointness before mutating ``TrellisKVPagePool``."""
     require_tensors((("key", key), ("value", value), ("page_ids", page_ids)))
@@ -206,9 +201,7 @@ def validate_trellis_freeze_before_mutating(
                 if tensors_may_overlap(read_tensor, pool_tensor):
                     raise ValueError(f"{read_name} must not overlap {pool_name} in storage")
 
-    _require_supported_trellis_kv_device(
-        device, op_name="freeze_trellis_kv_pages_", check_target=check_target
-    )
+    _require_supported_trellis_kv_device(device, op_name="freeze_trellis_kv_pages_")
 
     return key_bpw, value_bpw
 
@@ -458,7 +451,6 @@ def validate_trellis_attention_inputs(  # noqa: PLR0913, PLR0917
     convrot_group_size: _SymInt = 0,
     convrot_input_scale: torch.Tensor | None = None,
     *,
-    check_target: bool,
     scalars_validated: bool = False,
 ) -> tuple[_SymInt, _SymInt, float]:
     """Validate all inputs for ``trellis_attention`` and return ``(k_bpw, v_bpw, scale)``."""
@@ -573,9 +565,7 @@ def validate_trellis_attention_inputs(  # noqa: PLR0913, PLR0917
             "query_offset is only supported in sparse mode (when block_indices is provided)"
         )
 
-    _require_supported_trellis_kv_device(
-        device, op_name="trellis_attention", check_target=check_target
-    )
+    _require_supported_trellis_kv_device(device, op_name="trellis_attention")
     return key_bpw, value_bpw, resolved_scale
 
 

@@ -7,13 +7,14 @@ from typing import Literal, overload
 import torch
 
 from piper_kernels._rms_norm.validation import Norm, validate_norm_instance
+from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels._validation import PrevalidationSlot, is_fake_or_compiling
 
-from .dispatch import prepare_attention_qkv_dispatch
+from .dispatch import prepare_attention_qkv_dispatch, require_qkv_prepare_target
 from .validation import validate_prepare_attention_qkv_inputs
 
-_PREVALIDATED_QKV: PrevalidationSlot[tuple[Norm | None, Norm | None]] = PrevalidationSlot(
-    "prepare_attention_qkv_validated_state"
+_PREVALIDATED_QKV: PrevalidationSlot[tuple[Norm | None, Norm | None, AcceleratorTarget | None]] = (
+    PrevalidationSlot("prepare_attention_qkv_validated_state")
 )
 
 
@@ -81,7 +82,7 @@ def _prepare_attention_qkv_op(  # noqa: PLR0913, PLR0917 - PyTorch custom_op req
     )
     cached = _PREVALIDATED_QKV.consume(non_null)
     if cached is not None:
-        q_norm, k_norm = cached
+        q_norm, k_norm, target = cached
     else:
         q_norm, k_norm = validate_prepare_attention_qkv_inputs(
             query,
@@ -101,13 +102,8 @@ def _prepare_attention_qkv_op(  # noqa: PLR0913, PLR0917 - PyTorch custom_op req
             slot_indices,
             paged,
             return_k,
-            check_target=not is_fake_or_compiling(non_null),
         )
-
-    primary = query if query is not None else key
-    assert primary is not None
-    if primary.device.type == "meta":
-        return _empty_outputs(query, key, return_k=return_k)
+        target = None
 
     return prepare_attention_qkv_dispatch(
         query,
@@ -123,6 +119,7 @@ def _prepare_attention_qkv_op(  # noqa: PLR0913, PLR0917 - PyTorch custom_op req
         slot_indices=slot_indices,
         paged=paged,
         return_k=return_k,
+        target=target,
     )
 
 
@@ -164,7 +161,6 @@ def _prepare_attention_qkv_fake(  # noqa: PLR0913, PLR0917
         slot_indices,
         paged,
         return_k,
-        check_target=False,
     )
     return _empty_outputs(query, key, return_k=return_k)
 
@@ -337,8 +333,12 @@ def prepare_attention_qkv(  # noqa: PLR0913
         slot_indices,
         paged,
         return_k,
-        check_target=not is_fake_or_compiling(non_null),
     )
+    primary = query if query is not None else key
+    assert primary is not None
+    target: AcceleratorTarget | None = None
+    if primary.device.type == "cuda" and not is_fake_or_compiling(non_null):
+        target = require_qkv_prepare_target(primary.device)
     op_args = (
         query,
         key,
@@ -358,7 +358,7 @@ def prepare_attention_qkv(  # noqa: PLR0913
         paged,
         return_k,
     )
-    with _PREVALIDATED_QKV.bind(non_null, (validated_q_norm, validated_k_norm)):
+    with _PREVALIDATED_QKV.bind(non_null, (validated_q_norm, validated_k_norm, target)):
         q_out, k_out = _prepare_attention_qkv_op(*op_args)
     if query is None:
         return k_out if return_k else None

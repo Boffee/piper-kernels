@@ -16,7 +16,7 @@ from typing import Any, Self
 import torch
 import triton
 import triton.runtime
-from torch._guards import detect_fake_mode
+from torch._guards import detect_fake_mode  # noqa: TID251 - L0 leaf cannot import _validation
 
 from piper_kernels._triton.targets import AcceleratorTarget, device_sm_count
 

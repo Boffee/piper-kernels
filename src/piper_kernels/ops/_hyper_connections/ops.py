@@ -5,11 +5,10 @@ from __future__ import annotations
 from typing import Literal, cast, overload
 
 import torch
-from torch._guards import detect_fake_mode
 from torch.autograd import forward_ad
 
 from piper_kernels._rms_norm.validation import Norm
-from piper_kernels._validation import PrevalidationSlot, is_fake_or_compiling, reject_autograd
+from piper_kernels._validation import PrevalidationSlot, in_fake_mode, reject_autograd
 from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
 
 from . import dispatch
@@ -26,6 +25,7 @@ from .validation import (
     ResidualScaleMode,
     StreamStepSpec,
     require_supported_hyper_connections_device,
+    require_supported_hyper_connections_target,
     validate_hc_gate_mix,
     validate_hc_prepare,
     validate_mhc_prepare,
@@ -68,16 +68,13 @@ def _check_runtime_mode(
     is_empty: bool,
 ) -> tuple[bool, bool, bool]:
     """Validate GPU backend support once and return ``(return_empty, is_compiling, can_triton)``."""
-    if (device.type == "meta" or is_empty) and not needs_grad:
-        require_supported_hyper_connections_device(device, op_name=op_name, check_target=False)
-        return True, False, False
+    require_supported_hyper_connections_device(device, op_name=op_name)
     is_compiling = torch.compiler.is_compiling()
-    is_standalone_fake = (not is_compiling) and (detect_fake_mode(all_tensors) is not None)
-    require_supported_hyper_connections_device(
-        device,
-        op_name=op_name,
-        check_target=(not is_compiling) and (not is_standalone_fake) and (not needs_grad),
-    )
+    is_standalone_fake = (not is_compiling) and in_fake_mode(all_tensors)
+    if device.type == "cuda" and not is_compiling and not is_standalone_fake and not needs_grad:
+        require_supported_hyper_connections_target(device, op_name=op_name)
+    if (device.type == "meta" or is_empty) and not needs_grad:
+        return True, False, False
     can_triton = (device.type == "cuda") and (not needs_grad) and (not is_standalone_fake)
     if can_triton and not is_compiling:
         can_triton = not any(t.is_neg() or t.is_conj() for t in all_tensors)
@@ -149,14 +146,10 @@ def _hc_prepare_op(
             activation=activation,
             down_scale=down_scale,
         )
-        require_supported_hyper_connections_device(
-            input.device,
-            op_name="hc_prepare",
-            check_target=not is_fake_or_compiling(tensors),
-        )
         use_silu, resolved_scale = spec.use_silu, spec.down_scale
     else:
         use_silu, resolved_scale = cached
+    require_supported_hyper_connections_target(input.device, op_name="hc_prepare")
 
     if input.numel() == 0:
         return _alloc_hc_prepare_outputs(input, has_inject=inject_weight is not None)
@@ -234,11 +227,7 @@ def _hc_prepare_fake(
         activation=activation,
         down_scale=down_scale,
     )
-    require_supported_hyper_connections_device(
-        input.device,
-        op_name="hc_prepare",
-        check_target=False,
-    )
+    require_supported_hyper_connections_device(input.device, op_name="hc_prepare")
     return _alloc_hc_prepare_outputs(input, has_inject=inject_weight is not None)
 
 

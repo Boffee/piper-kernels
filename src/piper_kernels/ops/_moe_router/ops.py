@@ -7,13 +7,14 @@ from typing import overload
 import torch
 
 from piper_kernels._input_activations import PreparedActivation
-from piper_kernels._validation import PrevalidationSlot, is_fake_or_compiling, reject_autograd
+from piper_kernels._validation import PrevalidationSlot, reject_autograd
 from piper_kernels.weights._convrot._prepare import wrap_prepared_activation
 
 from . import dispatch
 from .validation import (
     MoERouterScoring,
     require_supported_moe_router_device,
+    require_supported_moe_router_target,
     validate_moe_router,
     validate_moe_router_convrot_prep,
     validate_moe_router_prepare_for,
@@ -57,7 +58,6 @@ def _validate_router_op(  # noqa: PLR0913 - mirrors custom_op schema
     shared_gate_weight: torch.Tensor | None,
     convrot_group_size: int,
     convrot_input_scale: torch.Tensor | None,
-    check_target: bool,
 ) -> tuple[MoERouterScoring, float, int, int]:
     tensors = (input, weight, bias, correction_bias, shared_gate_weight, convrot_input_scale)
     reject_autograd(*tensors, operator="moe_router")
@@ -79,7 +79,7 @@ def _validate_router_op(  # noqa: PLR0913 - mirrors custom_op schema
         hidden_size=input.shape[-1],
         device=input.device,
     )
-    require_supported_moe_router_device(input.device, check_target=check_target)
+    require_supported_moe_router_device(input.device)
     return resolved_scoring, resolved_scale, resolved_shared, resolved_group_size
 
 
@@ -115,14 +115,11 @@ def _moe_router_op(  # noqa: PLR0913, PLR0917
                 shared_gate_weight=shared_gate_weight,
                 convrot_group_size=convrot_group_size,
                 convrot_input_scale=convrot_input_scale,
-                check_target=not is_fake_or_compiling(tensors),
             )
         )
     else:
         resolved_scoring, resolved_scale, resolved_shared, resolved_group_size = cached
-    total_k = top_k + resolved_shared
-    if input.device.type == "meta":
-        return _alloc_router_outputs(input, total_k=total_k, convrot_group_size=resolved_group_size)
+    require_supported_moe_router_target(input.device)
 
     return dispatch.moe_router_dispatch(
         input,
@@ -168,7 +165,6 @@ def _moe_router_fake(  # noqa: PLR0913, PLR0917
         shared_gate_weight=shared_gate_weight,
         convrot_group_size=convrot_group_size,
         convrot_input_scale=convrot_input_scale,
-        check_target=False,
     )
     return _alloc_router_outputs(
         input, total_k=top_k + resolved_shared, convrot_group_size=resolved_group_size
@@ -319,9 +315,7 @@ def moe_router(  # noqa: PLR0913
             prepare_for, input=input
         )
     tensors = (input, weight, bias, correction_bias, shared_gate_weight, convrot_input_scale)
-    require_supported_moe_router_device(
-        input.device, check_target=not is_fake_or_compiling(tensors)
-    )
+    require_supported_moe_router_device(input.device)
     with _PREVALIDATED_MOE_ROUTER.bind(
         tensors, (resolved_scoring, resolved_scale, resolved_shared, convrot_group_size)
     ):

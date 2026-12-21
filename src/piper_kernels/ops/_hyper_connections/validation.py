@@ -6,7 +6,6 @@ from dataclasses import dataclass
 from typing import Literal
 
 import torch
-from torch._subclasses.fake_tensor import FakeTensor
 
 from piper_kernels._rms_norm.validation import (
     Norm,
@@ -17,6 +16,7 @@ from piper_kernels._rms_norm.validation import (
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels._validation import (
     check_tensor_mutability,
+    is_fake_tensor,
     reject_autograd,
     require_strided,
     tensors_may_overlap,
@@ -190,7 +190,7 @@ def _has_internal_stride_overlap(tensor: torch.Tensor) -> bool:
     if (
         torch.compiler.is_compiling()
         or tensor.device.type == "meta"
-        or isinstance(tensor, FakeTensor)
+        or is_fake_tensor(tensor)
         or tensor.numel() <= 1
     ):
         return False
@@ -216,8 +216,8 @@ def _is_identical_view(a: torch.Tensor, b: torch.Tensor) -> bool:
     if (
         torch.compiler.is_compiling()
         or a.device.type == "meta"
-        or isinstance(a, FakeTensor)
-        or isinstance(b, FakeTensor)
+        or is_fake_tensor(a)
+        or is_fake_tensor(b)
     ):
         return False
     if a.device != b.device or a.dtype is not b.dtype or tuple(a.shape) != tuple(b.shape):
@@ -680,16 +680,19 @@ def require_supported_hyper_connections_device(
     device: torch.device,
     *,
     op_name: str,
-    check_target: bool = True,
 ) -> None:
-    """Reject CPU and unsupported GPUs before mutating or dispatching."""
+    """Reject non-GPU/non-meta devices using pure metadata (zero hardware probe)."""
     if device.type not in ("cuda", "meta"):
         raise ValueError(f"{op_name} requires a supported CUDA or ROCm GPU, got {device}")
-    if (
-        device.type == "cuda"
-        and check_target
-        and not AcceleratorTarget.from_device(device).is_supported
-    ):
+
+
+def require_supported_hyper_connections_target(
+    device: torch.device,
+    *,
+    op_name: str,
+) -> None:
+    """Reject CPU and unsupported GPU hardware targets before mutating or dispatching."""
+    if device.type != "cuda" or not AcceleratorTarget.from_device(device).is_supported:
         raise ValueError(f"{op_name} requires a supported CUDA or ROCm GPU, got {device}")
 
 
@@ -927,6 +930,7 @@ __all__ = [
     "StreamResMode",
     "StreamStepSpec",
     "require_supported_hyper_connections_device",
+    "require_supported_hyper_connections_target",
     "validate_hc_gate_mix",
     "validate_hc_prepare",
     "validate_mhc_prepare",

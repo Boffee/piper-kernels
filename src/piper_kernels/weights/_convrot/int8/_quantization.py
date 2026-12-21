@@ -1,9 +1,8 @@
 """Portable ConvRot INT8 weight quantization and storage validation."""
 
 import torch
-from torch._guards import detect_fake_mode
-from torch._subclasses.fake_tensor import FakeTensor
 
+from piper_kernels._validation import in_fake_mode
 from piper_kernels.weights._convrot._quantization import (
     SUPPORTED_LOGICAL_DTYPES,
     dynamic_quantize_rows,
@@ -20,7 +19,7 @@ def quantize_weight(
     """Quantize a linear, stacked 3-D, or OI-DHW convolution weight per output channel."""
     validate_hp_weight(weight, group_size, ndims=(2, 3, 5))
     if weight.ndim == 3:
-        is_concrete = not isinstance(weight, FakeTensor) and detect_fake_mode() is None
+        is_concrete = not in_fake_mode((weight,))
         if is_concrete and not bool(torch.isfinite(weight).all()):
             raise ValueError("cannot quantize non-finite ConvRot INT8 weights")
         if weight.numel() == 0:

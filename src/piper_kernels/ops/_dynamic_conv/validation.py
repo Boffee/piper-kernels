@@ -195,21 +195,23 @@ def validate_grouped_dynamic_conv1d(  # noqa: PLR0912 - flat custom_op schema va
     )
 
 
-def supports_dynamic_conv_target(device: torch.device) -> bool:
-    """Return True when ``device``'s accelerator target supports native dynamic conv kernels."""
-    return device.type == "cuda" and AcceleratorTarget.from_device(device).is_supported
-
-
 def require_supported_dynamic_conv_device(
     device: torch.device,
     *,
     operator: str,
-    check_target: bool,
+) -> None:
+    """Reject non-GPU/non-meta devices using pure metadata (zero hardware probe)."""
+    if device.type not in ("cuda", "meta"):
+        raise ValueError(f"{operator} requires a supported CUDA or ROCm GPU, got {device}")
+
+
+def require_supported_dynamic_conv_target(
+    device: torch.device,
+    *,
+    operator: str,
 ) -> None:
     """Reject CPU and unsupported GPU targets before launching or mutating."""
-    if device.type not in ("cuda", "meta") or (
-        check_target and device.type == "cuda" and not supports_dynamic_conv_target(device)
-    ):
+    if device.type != "cuda" or not AcceleratorTarget.from_device(device).is_supported:
         raise ValueError(f"{operator} requires a supported CUDA or ROCm GPU, got {device}")
 
 
@@ -218,6 +220,6 @@ __all__ = [
     "ValidatedDynamicConvArgs",
     "parse_dynamic_conv_norm",
     "require_supported_dynamic_conv_device",
-    "supports_dynamic_conv_target",
+    "require_supported_dynamic_conv_target",
     "validate_grouped_dynamic_conv1d",
 ]

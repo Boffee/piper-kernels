@@ -7,8 +7,7 @@ from typing import Any
 
 import torch
 
-from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels._validation import is_fake_or_compiling, reject_autograd, require_strided
+from piper_kernels._validation import reject_autograd, require_strided
 from piper_kernels.ops._linear._common import (
     apply_linear_autocast,
     bind_linear_arguments,
@@ -25,16 +24,9 @@ from piper_kernels.weights._dispatch import require_untransposed
 _FLOAT_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 
 
-def supports_trellis_linear_target(device: torch.device) -> bool:
-    """Return True when ``device``'s accelerator target supports ConvRot Trellis linear."""
-    return device.type == "cuda" and AcceleratorTarget.from_device(device).is_supported
-
-
-def require_supported_trellis_device(device: torch.device, *, check_target: bool) -> None:
-    """Reject CPU and unsupported GPU targets before launching or mutating."""
-    if device.type not in ("cuda", "meta") or (
-        check_target and device.type == "cuda" and not supports_trellis_linear_target(device)
-    ):
+def _require_supported_trellis_device(device: torch.device) -> None:
+    """Reject non-GPU devices before dispatching to ConvRot Trellis kernels."""
+    if device.type not in ("cuda", "meta"):
         raise ValueError(
             f"ConvRot Trellis linear requires a supported CUDA or ROCm GPU, got {device}"
         )
@@ -131,7 +123,6 @@ def validate_trellis_linear_op(  # noqa: PLR0913
     logical_dtype: torch.dtype | None,
     *,
     symbolic: bool,
-    check_target: bool,
 ) -> torch.dtype:
     """Validate direct ``convrot_trellis_linear`` custom-op arguments and return output dtype."""
     require_strided(input, name="input", allow_neg_conj=True)
@@ -191,11 +182,11 @@ def validate_trellis_linear_op(  # noqa: PLR0913
             )
 
     reject_autograd(input, scale, block_scales, bias, input_scale, operator="ConvRot linear")
-    require_supported_trellis_device(input.device, check_target=check_target)
+    _require_supported_trellis_device(input.device)
     return out_dtype
 
 
-def validate_multi_args(  # noqa: PLR0913
+def validate_multi_args(
     input: torch.Tensor,  # noqa: A002
     input_scale: torch.Tensor,
     bitstreams: Sequence[torch.Tensor],
@@ -207,7 +198,6 @@ def validate_multi_args(  # noqa: PLR0913
     logical_dtype: torch.dtype,
     *,
     symbolic: bool,
-    check_target: bool,
 ) -> None:
     """Validate sibling prepared ConvRot Trellis projection arguments and reject autograd."""
     count = len(bitstreams)
@@ -266,7 +256,7 @@ def validate_multi_args(  # noqa: PLR0913
                 )
 
     reject_autograd(input_scale, *scales, *block_scales, *biases, operator="ConvRot linear")
-    require_supported_trellis_device(input.device, check_target=check_target)
+    _require_supported_trellis_device(input.device)
 
 
 def validate_linear_dispatch_args(
@@ -306,23 +296,11 @@ def validate_linear_dispatch_args(
         bias=bias,
         extra_grad_tensor=converted_weight.block_scales,
     )
-    non_null = (
-        converted_input,
-        converted_weight.bitstreams,
-        converted_weight.block_scales,
-        converted_weight.scale,
-        *(() if converted_weight.row_offsets is None else (converted_weight.row_offsets,)),
-        *(() if canonical_bias is None else (canonical_bias,)),
-    )
-    require_supported_trellis_device(
-        converted_input.device, check_target=not is_fake_or_compiling(non_null)
-    )
+    _require_supported_trellis_device(converted_input.device)
     return converted_input, converted_weight, canonical_bias
 
 
 __all__ = [
-    "require_supported_trellis_device",
-    "supports_trellis_linear_target",
     "validate_linear_dispatch_args",
     "validate_multi_args",
     "validate_trellis_linear_op",

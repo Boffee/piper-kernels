@@ -8,7 +8,6 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 import torch
-from torch._guards import detect_fake_mode
 
 from piper_kernels._input_activations import (
     Activation,
@@ -17,6 +16,7 @@ from piper_kernels._input_activations import (
     parse_activation,
     validate_activation_op_args,
 )
+from piper_kernels._validation import in_fake_mode
 from piper_kernels.ops._linear._common import (
     SUPPORTED_BIAS_DTYPES,
     autocast_effective_dtype,
@@ -700,7 +700,7 @@ def validate_ffn(  # noqa: PLR0913
         )
 
     is_meta_or_fake = input_device.type == "meta" or (
-        not torch.compiler.is_compiling() and detect_fake_mode() is not None
+        not torch.compiler.is_compiling() and in_fake_mode((device_tensor,))
     )
     return ValidatedFfn(
         activation=validated_activation,

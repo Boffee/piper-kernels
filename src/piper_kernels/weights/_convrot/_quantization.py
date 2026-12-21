@@ -5,11 +5,10 @@ from __future__ import annotations
 from collections.abc import Sequence
 
 import torch
-from torch._guards import detect_fake_mode
-from torch._subclasses.fake_tensor import FakeTensor
 from torch._subclasses.functional_tensor import FunctionalTensor
 
 from piper_kernels._stochastic_quantization import stochastic_round_to_int
+from piper_kernels._validation import in_fake_mode
 from piper_kernels.weights._convrot._rotation import rotate_groups, validate_group_size
 
 SUPPORTED_LOGICAL_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
@@ -86,12 +85,7 @@ def _same_act_scale(left: torch.Tensor, right: torch.Tensor) -> bool:
     left, right = _unwrap_functional(left), _unwrap_functional(right)
     if left is right:
         return True
-    if (
-        left.device.type == "meta"
-        or isinstance(left, FakeTensor)
-        or isinstance(right, FakeTensor)
-        or detect_fake_mode() is not None
-    ):
+    if left.device.type == "meta" or in_fake_mode((left, right)):
         return bool(
             left.storage_offset() == right.storage_offset()
             and left.untyped_storage()._cdata == right.untyped_storage()._cdata

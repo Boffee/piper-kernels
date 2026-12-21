@@ -3,9 +3,9 @@
 import math
 
 import torch
-from torch._guards import detect_fake_mode
 
 from piper_kernels._triton import runtime
+from piper_kernels._validation import is_fake_or_compiling
 from piper_kernels.weights._convrot.dispatch import rotate_input
 
 SUPPORTED_GROUP_SIZES = (16, 64, 256)
@@ -60,8 +60,7 @@ def rotate_groups(value: torch.Tensor, group_size: int) -> torch.Tensor:
         and value.dtype is torch.float32
         and value.numel() > 0
         and not value.requires_grad
-        and not torch.compiler.is_compiling()
-        and detect_fake_mode() is None
+        and not is_fake_or_compiling((value,))
         and runtime.supports_device(value.device)
     ):
         flat = value.reshape(-1, features).resolve_neg().contiguous()

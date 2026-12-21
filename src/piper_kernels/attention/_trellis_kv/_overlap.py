@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import torch
-from torch._subclasses.fake_tensor import FakeTensor
+
+from piper_kernels._validation import is_fake_tensor
 
 _ALIGNMENT_BYTES = 16
 
@@ -20,7 +21,7 @@ def _validate_alignment(tensor: torch.Tensor, *, name: str) -> None:
         )
     if (
         not torch.compiler.is_compiling()
-        and not isinstance(tensor, FakeTensor)
+        and not is_fake_tensor(tensor)
         and tensor.device.type != "meta"
     ):
         ptr = tensor.data_ptr()
