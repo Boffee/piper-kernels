@@ -1,5 +1,7 @@
 """AMD support boundaries and on-device coverage of the shared INT8 contract."""
 
+from __future__ import annotations
+
 import sys
 from dataclasses import replace
 from types import SimpleNamespace
@@ -16,6 +18,7 @@ from _compile_capture import TargetCapturePass
 from _oracles import apply_activation, dynamic_quantize_rows, rotate_groups
 from _triton_inspection import capture_triton_launches
 from torch._subclasses.fake_tensor import FakeTensorMode
+from torch.nn import functional as F  # noqa: N812
 from torch.utils._python_dispatch import TorchDispatchMode
 
 from piper_kernels._triton.targets import AcceleratorTarget
@@ -27,11 +30,15 @@ from piper_kernels.ops._linear.convrot.int8._amd import tuning as amd_tuning
 from piper_kernels.weights import ConvRotInt8Tensor
 
 amd_backend = amd_backend_mod.BACKEND
+_BF16, _FP16, _FP32 = torch.bfloat16, torch.float16, torch.float32
+_K_SPLITK = "convrot_int8_rotate_quantize_split_k_kernel"
+_K_SPLITK_ROWS = "convrot_int8_quantize_split_k_rows_kernel"
+_K_STREAM = "convrot_int8_rotate_quantize_streaming_rows_kernel"
+_K_ROWS = "convrot_int8_rotate_quantize_rows_kernel"
 
 pytestmark = pytest.mark.skipif(
     sys.platform not in ("linux", "win32"), reason="requires Linux or Windows ROCm"
 )
-
 _gpu = pytest.mark.skipif(
     torch.version.hip is None or not torch.cuda.is_available(),
     reason="requires a supported ROCm GPU",
@@ -39,106 +46,150 @@ _gpu = pytest.mark.skipif(
 
 
 def _routes_updates_to_triton(rows: int = 2, width: int = 256) -> bool:
-    """Return whether ``ConvRotInt8Tensor`` updates route ``(rows, width)`` to Triton custom ops."""
-    add_op = torch.ops.piper_kernels.convrot_int8_add_.default
-    addmm_op = torch.ops.piper_kernels.convrot_int8_addmm_.default
-    dispatched: list[object] = []
+    ops = (
+        torch.ops.piper_kernels.convrot_int8_add_.default,
+        torch.ops.piper_kernels.convrot_int8_addmm_.default,
+    )
+    seen: list[object] = []
 
-    class RecordUpdateOps(TorchDispatchMode):
+    class RecordOps(TorchDispatchMode):
         def __torch_dispatch__(self, func, types, args=(), kwargs=None):
-            if func in (add_op, addmm_op):
-                dispatched.append(func)
+            if func in ops:
+                seen.append(func)
             return func(*args, **(kwargs or {}))
 
     with FakeTensorMode():
-        weight = ConvRotInt8Tensor.from_quantized(
+        w = ConvRotInt8Tensor.from_quantized(
             torch.empty(rows, width, dtype=torch.int8, device="cuda"),
-            torch.ones(rows, 1, dtype=torch.float32, device="cuda"),
+            torch.ones(rows, 1, dtype=_FP32, device="cuda"),
             group_size=64,
-            logical_dtype=torch.bfloat16,
+            logical_dtype=_BF16,
         )
-        update = torch.empty(rows, width, dtype=torch.bfloat16, device="cuda")
-        mat1 = torch.empty(rows, 4, dtype=torch.bfloat16, device="cuda")
-        mat2 = torch.empty(4, width, dtype=torch.bfloat16, device="cuda")
-        with RecordUpdateOps():
-            weight.add_(update)
-            weight.addmm_(mat1, mat2)
-    return dispatched == [add_op, addmm_op]
+        with RecordOps():
+            w.add_(torch.empty(rows, width, dtype=_BF16, device="cuda"))
+            w.addmm_(
+                torch.empty(rows, 4, dtype=_BF16, device="cuda"),
+                torch.empty(4, width, dtype=_BF16, device="cuda"),
+            )
+    return seen == list(ops)
 
 
-@pytest.mark.parametrize("architecture", ["gfx1200", "gfx1201"])
+def _act_cfg(act: str | None, up_first: bool = False) -> Activation | None:
+    if act is None:
+        return None
+    return Activation.swiglu(up_first=up_first) if act == "swiglu" else Activation.gelu_tanh()
+
+
+def _make_weights(
+    cols: int,
+    width: int,
+    count: int,
+    sf: float = 0.01,
+    bdt: torch.dtype = _FP32,
+    zero: bool = False,
+) -> list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+    bfn = torch.zeros if zero else torch.randn
+    return [
+        (
+            torch.randint(-127, 128, (cols, width), device="cuda", dtype=torch.int8),
+            torch.rand(cols, device="cuda") * sf,
+            bfn(cols, device="cuda", dtype=bdt),
+        )
+        for _ in range(count)
+    ]
+
+
+def _assert_rot_match(
+    q: torch.Tensor, s: torch.Tensor, value: torch.Tensor, gs: int, act: str | None
+) -> None:
+    rotated = rotate_groups(apply_activation(value, act).float(), gs)
+    _, exp_s = dynamic_quantize_rows(rotated)
+    assert ((q.float() * s[..., None] - rotated).abs() <= 0.51 * s[..., None] + 1e-7).all()
+    torch.testing.assert_close(s, exp_s.squeeze(-1), rtol=3e-7 if act is None else 2e-5, atol=1e-7)
+
+
+def _assert_wide_k_ref(
+    q: torch.Tensor,
+    s: torch.Tensor,
+    val: torch.Tensor,
+    gs: int,
+    act: str | None = None,
+    up_first: bool = False,
+    scale: torch.Tensor | None = None,
+) -> None:
+    eq, es = reference.prepare_input(
+        apply_activation(val.float(), act, up_first=up_first), gs, scale
+    )
+    assert (q.short() - eq.short()).abs().max().item() <= 1
+    torch.testing.assert_close(s, es, rtol=3e-7 if act is None else 2e-5, atol=1e-7)
+
+
+def _device_streaming_rows() -> int:
+    props = torch.cuda.get_device_properties(torch.cuda.current_device())
+    arch = getattr(props, "gcnArchName", "").split(":", 1)[0].lower()
+    return max(256, (4 if arch.startswith(("gfx11", "gfx12")) else 2) * props.multi_processor_count)
+
+
+@pytest.mark.parametrize("arch", ["gfx1200", "gfx1201"])
 @pytest.mark.parametrize("platform", ["linux", "win32", "darwin"])
-def test_amd_selection_and_independent_auxiliary_support(monkeypatch, architecture, platform):
+def test_amd_selection_and_independent_auxiliary_support(
+    monkeypatch: pytest.MonkeyPatch, arch: str, platform: str
+) -> None:
     monkeypatch.setattr(sys, "platform", platform)
-    mock_rocm_target(monkeypatch, architecture)
-    mock_triton_driver(monkeypatch, backend="hip", arch=architecture)
-    value = SimpleNamespace(device=torch.device("cuda"), shape=(2, 256), numel=lambda: 512)
-    supported = platform in ("linux", "win32")
-    assert (int8_dispatch.select_linear_backend(value) is not None) is supported
+    mock_rocm_target(monkeypatch, arch)
+    mock_triton_driver(monkeypatch, backend="hip", arch=arch)
+    val = SimpleNamespace(device=torch.device("cuda"), shape=(2, 256), numel=lambda: 512)
+    assert (int8_dispatch.select_linear_backend(val) is not None) is (
+        platform in ("linux", "win32")
+    )
     assert _routes_updates_to_triton()
 
 
-@pytest.mark.parametrize(
-    "target",
-    [
+def test_amd_policy_and_dispatch_reject_unvalidated_targets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bad_hip = (
+        AcceleratorTarget("hip", a) for a in ("gfx942", "gfx1036", "gfx1100", "gfx1151", "gfx9999")
+    )
+    for t in (
         AcceleratorTarget("hip"),
-        AcceleratorTarget("hip", "gfx942"),
-        AcceleratorTarget("hip", "gfx1036"),
-        AcceleratorTarget("hip", "gfx1100"),
-        AcceleratorTarget("hip", "gfx1151"),
-        AcceleratorTarget("hip", "gfx9999"),
+        *bad_hip,
         AcceleratorTarget("cuda", "sm120"),
         AcceleratorTarget("cpu"),
-    ],
-)
-def test_amd_policy_rejects_unvalidated_targets(target):
-    assert amd_tuning.resolve_arch_tuning(target) is None
-    with pytest.raises(ValueError, match="no optimized tuning"):
-        amd_backend.select_execution_plan(target, in_features=256)
+    ):
+        assert amd_tuning.resolve_arch_tuning(t) is None
+        with pytest.raises(ValueError, match="no optimized tuning"):
+            amd_backend.select_execution_plan(t, in_features=256)
 
-
-def test_amd_unvalidated_arch_rejects_linear_and_preparation(monkeypatch):
     mock_rocm_target(monkeypatch, "gfx1036")
-    value = SimpleNamespace(device=torch.device("cuda"), shape=(2, 256), numel=lambda: 512)
-    assert int8_dispatch.select_linear_backend(value) is None
+    val = SimpleNamespace(device=torch.device("cuda"), shape=(2, 256), numel=lambda: 512)
+    assert int8_dispatch.select_linear_backend(val) is None
     with pytest.raises(ValueError, match="optimized linear is unavailable"):
-        int8_dispatch.require_linear_backend(value)
+        int8_dispatch.require_linear_backend(val)
     assert _routes_updates_to_triton()
 
 
-@pytest.mark.parametrize("width", [256, 2048, 4096, 5376, 8192, 9216, 12288, 16384, 32768, 49152])
-def test_rdna4_preparation_policy(width):
-    expected_fused_warps = {
-        256: 1,
-        2048: 8,
-        4096: 16,
-        5376: 8,
-        8192: 16,
-        9216: 16,
-        12288: 16,
-        16384: 16,
-        32768: 16,
-        49152: 4,
-    }[width]
-    plan = amd_backend.select_execution_plan(AcceleratorTarget("hip", "gfx1201"), in_features=width)
-    assert plan.fuse_rotation_quantization is (width <= 32768)
-    assert plan.fused_num_warps == expected_fused_warps
-    if width <= 32768:
-        chunk_size = plan.fused_num_warps * 256
-        chunk_count = (width + chunk_size - 1) // chunk_size
-        assert 1 <= chunk_count <= 8
-        assert 256 <= chunk_size <= 4096
-    assert 1 <= plan.fused_num_warps <= 16
-    assert (plan.fused_num_warps & (plan.fused_num_warps - 1)) == 0
-    assert plan.gemm_block_m > 0
-    assert plan.gemm_block_n > 0
-    assert plan.gemm_block_k > 0
-    assert plan.gemm_num_stages >= 1
+def test_rdna4_preparation_matmul_and_seed_policies() -> None:
+    t1, t0, sel = (
+        AcceleratorTarget("hip", "gfx1201"),
+        AcceleratorTarget("hip", "gfx1200"),
+        amd_backend.select_execution_plan,
+    )
+    widths = (256, 2048, 4096, 5376, 8192, 9216, 12288, 16384, 32768, 49152)
+    for w, exp_warps in zip(widths, (1, 8, 16, 8, 16, 16, 16, 16, 16, 4), strict=True):
+        p = sel(t1, in_features=w)
+        assert (p.fuse_rotation_quantization, p.fused_num_warps) == (w <= 32768, exp_warps)
+        if w <= 32768:
+            chunk = p.fused_num_warps * 256
+            assert 1 <= (w + chunk - 1) // chunk <= 8
+            assert 256 <= chunk <= 4096
+        assert 1 <= p.fused_num_warps <= 16
+        assert (p.fused_num_warps & (p.fused_num_warps - 1)) == 0
+        assert min(p.gemm_block_m, p.gemm_block_n, p.gemm_block_k) > 0
+        assert p.gemm_num_stages >= 1
 
-
-@pytest.mark.parametrize(
-    ("architecture", "rows", "outputs", "width", "expected_nk"),
-    [
+    # Wide-K selection for aligned strides.
+    for arch, r, n, w, nk in (
         ("gfx1201", 4096, 6144, 16384, (128, 128)),
         ("gfx1201", 4096, 6144, 16448, (256, 64)),
         ("gfx1201", 2048, 2048, 8192, (128, 128)),
@@ -146,177 +197,104 @@ def test_rdna4_preparation_policy(width):
         ("gfx1201", 4096, 2048, 24576, (128, 128)),
         ("gfx1201", 1024, 1024, 16384, (256, 64)),
         ("gfx1200", 4096, 6144, 16384, (256, 64)),
-    ],
-)
-def test_amd_matmul_selects_wide_k_for_aligned_strides(
-    architecture, rows, outputs, width, expected_nk
-):
-    plan = amd_backend.select_execution_plan(
-        AcceleratorTarget("hip", architecture), in_features=width, rows=rows, out_features=outputs
-    )
-    assert (plan.gemm_block_n, plan.gemm_block_k) == expected_nk
-    assert plan.gemm_group_m == 8
+    ):
+        p = sel(AcceleratorTarget("hip", arch), in_features=w, rows=r, out_features=n)
+        assert (p.gemm_block_n, p.gemm_block_k, p.gemm_group_m) == (*nk, 8)
 
-
-def test_gfx1201_short_batch_matmul_schedules():
-    gfx1201 = AcceleratorTarget("hip", "gfx1201")
-    gfx1200 = AcceleratorTarget("hip", "gfx1200")
-    short_plans = {
-        rows: amd_backend.select_execution_plan(
-            gfx1201, in_features=5376, rows=rows, out_features=14336
-        )
-        for rows in (1, 16, 17, 32, 33, 64)
+    # Short-batch ungrouped M tiles and accumulator seed overflow bounds.
+    short = {
+        r: sel(t1, in_features=5376, rows=r, out_features=14336) for r in (1, 16, 17, 32, 33, 64)
     }
-    for rows, plan in short_plans.items():
-        # Every short batch up to 64 rows stays on one ungrouped M tile so weights stream once.
-        assert plan.gemm_block_m >= rows
-        assert plan.gemm_group_m == 0
-
-    wide_plan = amd_backend.select_execution_plan(
-        gfx1201, in_features=5376, rows=65, out_features=14336
-    )
-    assert wide_plan.gemm_block_m == 128
-    assert wide_plan.gemm_group_m == 8
+    for r, p in short.items():
+        assert p.gemm_block_m >= r
+        assert p.gemm_group_m == 0
+    wide = sel(t1, in_features=5376, rows=65, out_features=14336)
+    assert (wide.gemm_block_m, wide.gemm_group_m) == (128, 8)
+    assert short[16].gemm_block_m < short[17].gemm_block_m == short[32].gemm_block_m
     assert (
-        short_plans[16].gemm_block_m
-        < short_plans[17].gemm_block_m
-        == short_plans[32].gemm_block_m
-        < short_plans[33].gemm_block_m
-        == short_plans[64].gemm_block_m
-        < wide_plan.gemm_block_m
+        short[32].gemm_block_m
+        < short[33].gemm_block_m
+        == short[64].gemm_block_m
+        < wide.gemm_block_m
     )
+    for r, n in ((128, 5376), (128, 8192), (129, 5376)):
+        p = sel(t1, in_features=8192, rows=r, out_features=n)
+        assert (p.gemm_block_m, p.gemm_group_m) == (128, 8)
+    assert sel(t0, in_features=5376, rows=32, out_features=5376) == sel(t0, in_features=5376)
 
-    for rows, outputs in ((128, 5376), (128, 8192), (129, 5376)):
-        plan = amd_backend.select_execution_plan(
-            gfx1201, in_features=8192, rows=rows, out_features=outputs
-        )
-        assert plan.gemm_block_m == 128
-        assert plan.gemm_group_m == 8
-
-    assert amd_backend.select_execution_plan(
-        gfx1200, in_features=5376, rows=32, out_features=5376
-    ) == amd_backend.select_execution_plan(gfx1200, in_features=5376)
-
-
-def test_gfx1201_accumulator_seed_fits_every_int8_partial_sum():
-    target = AcceleratorTarget("hip", "gfx1201")
-    seed = amd_backend.gemm_accumulator_seed(target, 4096, 64)
+    seed = amd_backend.gemm_accumulator_seed(t1, 4096, 64)
+    last_safe = (2**31 - 1 - seed) // (128 * 128)
     assert seed > 0
-    assert amd_backend.gemm_accumulator_seed(target, 4096, 63) == 0
-    last_safe_width = (2**31 - 1 - seed) // (128 * 128)
-    assert amd_backend.gemm_accumulator_seed(target, last_safe_width, 64) == seed
-    assert amd_backend.gemm_accumulator_seed(target, last_safe_width + 1, 64) == 0
-    assert amd_backend.gemm_accumulator_seed(AcceleratorTarget("hip", "gfx1200"), 4096, 64) == 0
-
-
-@pytest.mark.parametrize(
-    ("arch", "dtype", "rows", "outputs", "width", "stride", "expected"),
-    [
-        ("gfx1201", torch.bfloat16, 4096, 14336, 5376, 28672, True),
-        ("gfx1201", torch.bfloat16, 2816, 16384, 6144, 32768, True),
-        ("gfx1201", torch.bfloat16, 20480, 8192, 2048, 16384, True),
-        ("gfx1201", torch.bfloat16, 20480, 14336, 5376, 28672, True),
-        ("gfx1201", torch.float32, 20480, 14336, 5376, 28672, False),
-        ("gfx1200", torch.bfloat16, 4096, 14336, 5376, 28672, False),
-        ("gfx1201", torch.bfloat16, 4096, 6144, 8192, 12288, False),
-        ("gfx1201", torch.bfloat16, 4096, 320, 512, 640, False),
-        ("gfx1201", torch.bfloat16, 4096, 512, 224, 1024, False),
-        ("gfx1201", torch.bfloat16, 100000, 14336, 5376, 28672, False),
-    ],
-)
-def test_gfx1201_paired_matmul_selection_boundaries(
-    arch, dtype, rows, outputs, width, stride, expected
-):
-    target = AcceleratorTarget("hip", arch)
-    plan = amd_backend.select_execution_plan(
-        target, in_features=width, rows=rows, out_features=outputs
-    )
     assert (
-        amd_backend.supports_paired_gemm(
-            target,
-            plan,
-            dtype,
-            rows=rows,
-            in_features=width,
-            out_features=outputs,
-            output_row_stride=stride,
+        amd_backend.gemm_accumulator_seed(t1, 4096, 63),
+        amd_backend.gemm_accumulator_seed(t1, last_safe, 64),
+        amd_backend.gemm_accumulator_seed(t1, last_safe + 1, 64),
+        amd_backend.gemm_accumulator_seed(t0, 4096, 64),
+    ) == (0, seed, 0, 0)
+
+
+def test_gfx1201_paired_and_swiglu_selection_boundaries() -> None:
+    sel = amd_backend.select_execution_plan
+    for arch, dt, r, n, k, stride, custom_n128, exp in (
+        ("gfx1201", _BF16, 4096, 14336, 5376, 28672, False, True),
+        ("gfx1201", _BF16, 2816, 16384, 6144, 32768, False, True),
+        ("gfx1201", _BF16, 20480, 8192, 2048, 16384, False, True),
+        ("gfx1201", _BF16, 20480, 14336, 5376, 28672, False, True),
+        ("gfx1201", _FP32, 20480, 14336, 5376, 28672, False, False),
+        ("gfx1200", _BF16, 4096, 14336, 5376, 28672, False, False),
+        ("gfx1201", _BF16, 4096, 6144, 8192, 12288, False, False),
+        ("gfx1201", _BF16, 4096, 320, 512, 640, False, False),
+        ("gfx1201", _BF16, 4096, 512, 224, 1024, False, False),
+        ("gfx1201", _BF16, 100000, 14336, 5376, 28672, False, False),
+        ("gfx1201", _BF16, 4096, 14336, 5376, 28672, True, False),
+    ):
+        t = AcceleratorTarget("hip", arch)
+        p = sel(t, in_features=k, rows=r, out_features=n)
+        p = replace(p, gemm_block_n=128) if custom_n128 else p
+        assert (
+            amd_backend.supports_paired_gemm(
+                t, p, dt, rows=r, in_features=k, out_features=n, output_row_stride=stride
+            )
+            is exp
         )
-        is expected
-    )
 
-
-def test_gfx1201_paired_matmul_respects_custom_plan():
-    target = AcceleratorTarget("hip", "gfx1201")
-    plan = replace(
-        amd_backend.select_execution_plan(target, in_features=5376, rows=4096, out_features=14336),
-        gemm_block_n=128,
+    swiglu_cases: tuple[tuple[str, torch.dtype, int | None, int, int, bool], ...] = (
+        ("gfx1201", _BF16, None, 14336, 5376, True),
+        ("gfx1201", _FP16, None, 16384, 6144, True),
+        ("gfx1201", _BF16, 65, 14336, 5376, True),
+        ("gfx1201", _BF16, 64, 14336, 5376, False),
+        ("gfx1201", _BF16, 200000, 14336, 5376, False),
+        ("gfx1201", _FP32, None, 14336, 5376, False),
+        ("gfx1200", _BF16, None, 14336, 5376, False),
+        ("gfx1201", _BF16, 4096, 6144, 8192, False),
+        ("gfx1201", _BF16, 4096, 320, 512, False),
+        ("gfx1201", _BF16, 4096, 512, 224, False),
     )
-    assert not amd_backend.supports_paired_gemm(
-        target,
-        plan,
-        torch.bfloat16,
-        rows=4096,
-        in_features=5376,
-        out_features=14336,
-        output_row_stride=28672,
-    )
-
-
-@pytest.mark.parametrize(
-    ("arch", "dtype", "rows", "outputs", "width", "expected"),
-    [
-        ("gfx1201", torch.bfloat16, None, 14336, 5376, True),
-        ("gfx1201", torch.float16, None, 16384, 6144, True),
-        ("gfx1201", torch.bfloat16, 65, 14336, 5376, True),
-        ("gfx1201", torch.bfloat16, 64, 14336, 5376, False),
-        ("gfx1201", torch.bfloat16, 200000, 14336, 5376, False),
-        ("gfx1201", torch.float32, None, 14336, 5376, False),
-        ("gfx1200", torch.bfloat16, None, 14336, 5376, False),
-        ("gfx1201", torch.bfloat16, 4096, 6144, 8192, False),
-        ("gfx1201", torch.bfloat16, 4096, 320, 512, False),
-        ("gfx1201", torch.bfloat16, 4096, 512, 224, False),
-    ],
-)
-def test_gfx1201_swiglu_epilogue_selection_boundaries(arch, dtype, rows, outputs, width, expected):
-    target = AcceleratorTarget("hip", arch)
-    plan = amd_backend.select_execution_plan(
-        target, in_features=width, rows=4096 if rows is None else rows, out_features=outputs
-    )
-    assert (
-        amd_backend.supports_swiglu_epilogue(
-            target,
-            plan,
-            dtype,
-            in_features=width,
-            out_features=outputs,
-            rows=rows,
+    for arch, dt, r, n, k, exp in swiglu_cases:
+        t = AcceleratorTarget("hip", arch)
+        p = sel(t, in_features=k, rows=4096 if r is None else r, out_features=n)
+        assert (
+            amd_backend.supports_swiglu_epilogue(t, p, dt, in_features=k, out_features=n, rows=r)
+            is exp
         )
-        is expected
-    )
 
 
 @pytest.mark.gpu
 @_gpu
-def test_amd_projection_recovers_integer_sum_before_fp32_rounding():
-    # 2**24 - 1 is exact in FP32, but its seeded sum crosses a binade.
-    width = 4096
-    a = torch.zeros(1024, width, device="cuda", dtype=torch.int8)
-    b = torch.zeros(2048, width, device="cuda", dtype=torch.int8)
-    a[:, :2048] = -128
-    b[:, :2048] = -64
-    a[:, 2048] = 1
-    b[:, 2048] = -1
-    amd = int8_dispatch.require_linear_backend(a)
-    result = amd.linear_prepared(
-        a, torch.ones(1024, device="cuda"), b, torch.ones(2048, device="cuda"), None, torch.float32
+def test_amd_projection_recovers_integer_sum_before_fp32_rounding() -> None:
+    a = torch.zeros(1024, 4096, device="cuda", dtype=torch.int8)
+    b = torch.zeros(2048, 4096, device="cuda", dtype=torch.int8)
+    a[:, :2048], b[:, :2048], a[:, 2048], b[:, 2048] = -128, -64, 1, -1
+    out = int8_dispatch.require_linear_backend(a).linear_prepared(
+        a, torch.ones(1024, device="cuda"), b, torch.ones(2048, device="cuda"), None, _FP32
     )
-    assert torch.equal(result, torch.full_like(result, 2**24 - 1))
+    assert torch.equal(out, torch.full_like(out, 2**24 - 1))
 
 
 @pytest.mark.gpu
 @_gpu
 @pytest.mark.parametrize(
-    ("rows", "width", "columns"),
+    "shape",
     [
         (1023, 256, 335),
         (1024, 256, 335),
@@ -327,526 +305,341 @@ def test_amd_projection_recovers_integer_sum_before_fp32_rounding():
     ],
 )
 @pytest.mark.parametrize("paired", [False, True])
-def test_amd_projection_crosses_cache_group_and_tail_boundaries(rows, width, columns, paired):
+def test_amd_projection_crosses_cache_group_and_tail_boundaries(
+    shape: tuple[int, int, int], paired: bool
+) -> None:
+    rows, width, cols = shape
     torch.manual_seed(893)
-    qdata = torch.randint(-127, 128, (rows, width), device="cuda", dtype=torch.int8)
+    q = torch.randint(-127, 128, (rows, width), device="cuda", dtype=torch.int8)
     scale = torch.rand(rows, device="cuda") * 0.01
-    weights = [
+    ws = _make_weights(cols, width, 2 if paired else 1, zero=True)
+    exp = [
         (
-            torch.randint(-127, 128, (columns, width), device="cuda", dtype=torch.int8),
-            torch.rand(columns, device="cuda") * 0.01,
-            # Zero bias keeps this indexing regression bitwise-checkable against
-            # separate PyTorch ops (nonzero bias may be fused into an FP32 FMA).
-            torch.zeros(columns, device="cuda"),
-        )
-        for _ in range(2 if paired else 1)
+            torch._int_mm(q, F.pad(w, (0, 0, 0, (-cols) % 8)).T)[:, :cols].float()
+            * scale[:, None]
+            * s[None, :]
+            + b
+        ).bfloat16()
+        for w, s, b in ws
     ]
-    expected = []
-    for weight, weight_scale, bias in weights:
-        padded_weight = torch.nn.functional.pad(weight, (0, 0, 0, (-columns) % 8))
-        value = torch._int_mm(qdata, padded_weight.T)[:, :columns].float()
-        value = value * scale[:, None] * weight_scale[None, :]
-        expected.append((value + bias).bfloat16())
-    storage = torch.full(
-        (rows, columns * len(weights) + 7), float("nan"), device="cuda", dtype=torch.bfloat16
+    total = cols * len(ws)
+    buf = torch.full((rows, total + 7), float("nan"), device="cuda", dtype=_BF16)
+    out = buf[:, :total]
+    actual = int8_dispatch.require_linear_backend(q).linear_prepared(
+        q, scale, *ws[0], _BF16, out=out, second_projection=ws[1] if paired else None
     )
-    output = storage[:, : columns * len(weights)]
-    amd = int8_dispatch.require_linear_backend(qdata)
-    actual = amd.linear_prepared(
-        qdata,
-        scale,
-        weights[0][0],
-        weights[0][1],
-        weights[0][2],
-        torch.bfloat16,
-        out=output,
-        second_projection=weights[1] if paired else None,
-    )
-    assert actual is output
-    assert torch.equal(actual, torch.cat(expected, dim=-1))
-    assert storage[:, columns * len(weights) :].isnan().all()
+    assert actual is out
+    assert torch.equal(actual, torch.cat(exp, dim=-1))
+    assert buf[:, total:].isnan().all()
 
 
 @pytest.mark.gpu
 @_gpu
-@pytest.mark.parametrize(
-    ("dtype", "width", "activation"),
-    [
-        (torch.bfloat16, 256, None),
-        (torch.float16, 2048, "gelu_tanh"),
-        (torch.float32, 4096, "swiglu"),
-        (torch.bfloat16, 5376, "gelu_tanh"),
-        (torch.float16, 8192, "swiglu"),
-        (torch.bfloat16, 9216, None),
-        (torch.float32, 9216, "gelu_tanh"),
-        (torch.bfloat16, 12288, "swiglu"),
-        (torch.float16, 16384, None),
-        (torch.bfloat16, 32768, "gelu_tanh"),
-        (torch.float32, 32768, "swiglu"),
-    ],
-)
-def test_amd_preparation_matches_rotation_and_populates_storage(dtype, width, activation):
-    torch.manual_seed(721)
-    raw_width = width * (2 if activation == "swiglu" else 1)
-    # Noncontiguous input and multidimensional leading shape.
-    value = torch.randn(2, 3, raw_width * 2, device="cuda", dtype=dtype)[..., ::2]
-    output = (
-        torch.empty(2, 3, width, device="cuda", dtype=torch.int8),
-        torch.empty(2, 3, device="cuda"),
-    )
-    implementation = int8_dispatch.require_linear_backend(value)
-    act = None if activation is None else getattr(Activation, activation)()
-    actual = implementation.prepare_input(value, 256, activation=act, out=output)
-    activated = apply_activation(value, activation)
-    rotated = rotate_groups(activated.float(), 256)
-    _, expected_scale = dynamic_quantize_rows(rotated)
-    assert actual is output
-    # Nearest rounding has half a quantization step of error. Allow a small
-    # margin for FP32 activation/reduction ordering, not intermediate BF16 casts.
-    decoded = actual[0].float() * actual[1][..., None]
-    assert ((decoded - rotated.float()).abs() <= 0.51 * actual[1][..., None] + 1e-7).all()
-    torch.testing.assert_close(
-        actual[1], expected_scale.squeeze(-1), rtol=3e-7 if activation is None else 2e-5, atol=1e-7
-    )
-
-
-@pytest.mark.gpu
-@_gpu
-@pytest.mark.parametrize(
-    ("group_size", "dtype", "activation"),
-    [
-        (16, torch.bfloat16, None),
-        (16, torch.float16, "swiglu"),
-        (64, torch.bfloat16, "gelu_tanh"),
-        (64, torch.float32, None),
-        (256, torch.bfloat16, "swiglu"),
-        (256, torch.float16, "gelu_tanh"),
-        (256, torch.float32, "swiglu"),
-    ],
-)
-def test_amd_public_linear_matches_reference(group_size, dtype, activation):
-    torch.manual_seed(83)
-    k, n = 3 * group_size, 79
-    qdata = torch.randint(-127, 128, (n, k), device="cuda", dtype=torch.int8)
-    scale = torch.rand(n, 1, device="cuda") * 0.01
-    bias = torch.randn(n * 2, device="cuda", dtype=torch.float32)[::2]
-    value = torch.randn(129, k * (2 if activation == "swiglu" else 1), device="cuda", dtype=dtype)
-    weight = ConvRotInt8Tensor.from_quantized(
-        qdata, scale, group_size=group_size, logical_dtype=dtype
-    )
+def test_amd_preparation_public_linear_and_scale_boundaries() -> None:
     ensure_convrot_int8_linear_ops()
-    act = None if activation is None else getattr(Activation, activation)()
-    (actual,) = linear_projections(value, [(weight, bias)], activation=act)
-    prepared = torch.ops.piper_kernels.convrot_int8_prepare_input(value, group_size, activation)
-    expected = reference.linear_prepared(*prepared, qdata, scale, dtype, bias)
-    torch.testing.assert_close(actual, expected, rtol=2 * torch.finfo(dtype).eps, atol=1e-6)
-    rotated = rotate_groups(apply_activation(value, activation).float(), group_size)
-    _, expected_scale = dynamic_quantize_rows(rotated)
-    decoded = prepared[0].float() * prepared[1][..., None]
-    assert ((decoded - rotated).abs() <= 0.51 * prepared[1][..., None] + 1e-7).all()
-    torch.testing.assert_close(
-        prepared[1],
-        expected_scale.squeeze(-1),
-        rtol=3e-7 if activation is None else 2e-5,
-        atol=1e-7,
-    )
+    prep_op = torch.ops.piper_kernels.convrot_int8_prepare_input
+
+    # 1. Noncontiguous 3D prepare_input with explicit out storage across widths & activations.
+    for dt, width, act in (
+        (_BF16, 256, None),
+        (_FP16, 2048, "gelu_tanh"),
+        (_FP32, 4096, "swiglu"),
+        (_BF16, 5376, "gelu_tanh"),
+        (_FP16, 8192, "swiglu"),
+        (_BF16, 9216, None),
+        (_FP32, 9216, "gelu_tanh"),
+        (_BF16, 12288, "swiglu"),
+        (_FP16, 16384, None),
+        (_BF16, 32768, "gelu_tanh"),
+        (_FP32, 32768, "swiglu"),
+    ):
+        torch.manual_seed(721)
+        val = torch.randn(2, 3, width * (4 if act == "swiglu" else 2), device="cuda", dtype=dt)[
+            ..., ::2
+        ]
+        out = (
+            torch.full((2, 3, width), 77, device="cuda", dtype=torch.int8),
+            torch.full((2, 3), -77.0, device="cuda"),
+        )
+        actual = int8_dispatch.require_linear_backend(val).prepare_input(
+            val, 256, activation=_act_cfg(act), out=out
+        )
+        assert actual is out
+        _assert_rot_match(actual[0], actual[1], val, 256, act)
+
+    # 2. Public linear_projections across group sizes, dtypes, and activations.
+    for gs, dt, act in (
+        (16, _BF16, None),
+        (16, _FP16, "swiglu"),
+        (64, _BF16, "gelu_tanh"),
+        (64, _FP32, None),
+        (256, _BF16, "swiglu"),
+        (256, _FP16, "gelu_tanh"),
+        (256, _FP32, "swiglu"),
+    ):
+        torch.manual_seed(83)
+        k, n = 3 * gs, 79
+        qd = torch.randint(-127, 128, (n, k), device="cuda", dtype=torch.int8)
+        sc, b = (
+            torch.rand(n, 1, device="cuda") * 0.01,
+            torch.randn(n * 2, device="cuda", dtype=_FP32)[::2],
+        )
+        val = torch.randn(129, k * (2 if act == "swiglu" else 1), device="cuda", dtype=dt)
+        w = ConvRotInt8Tensor.from_quantized(qd, sc, group_size=gs, logical_dtype=dt)
+        (got,) = linear_projections(val, [(w, b)], activation=_act_cfg(act))
+        prepared = prep_op(val, gs, act)
+        torch.testing.assert_close(
+            got,
+            reference.linear_prepared(*prepared, qd, sc, dt, b),
+            rtol=2 * torch.finfo(dt).eps,
+            atol=1e-6,
+        )
+        _assert_rot_match(prepared[0], prepared[1], val, gs, act)
+
+    # 3. Zero/tiny scales and scalar reciprocal FP32 ULP rounding.
+    for dt, width, mag in (
+        (_BF16, 256, 0.0),
+        (_FP16, 256, 1e-6),
+        (_FP32, 9216, 1e-31),
+        (_BF16, 9216, 0.0),
+        (_FP16, 16384, 1e-31),
+        (_FP32, 16384, 1e-6),
+        (_BF16, 32768, 1e-31),
+        (_FP16, 32768, 0.0),
+    ):
+        val = torch.zeros(2, width, device="cuda", dtype=dt)
+        val[:, 0] = mag
+        got = prep_op(val, 256)
+        eq, es = dynamic_quantize_rows(rotate_groups(val.float(), 256))
+        assert torch.equal(got[0], eq)
+        torch.testing.assert_close(got[1], es.squeeze(-1), rtol=0, atol=0)
+    for width in (256, 9216, 16384, 32768):
+        val = torch.full((2, width), 3.25, dtype=_BF16, device="cuda")
+        got, exp = prep_op(val, 256), reference.prepare_input(val, 256)
+        assert torch.equal(got[0], exp[0])
+        assert torch.equal(got[1], exp[1])
 
 
 @pytest.mark.gpu
 @_gpu
-@pytest.mark.parametrize(
-    ("dtype", "width", "magnitude"),
-    [
-        (torch.bfloat16, 256, 0.0),
-        (torch.float16, 256, 1e-6),
-        (torch.float32, 9216, 1e-31),
-        (torch.bfloat16, 9216, 0.0),
-        (torch.float16, 16384, 1e-31),
-        (torch.float32, 16384, 1e-6),
-        (torch.bfloat16, 32768, 1e-31),
-        (torch.float16, 32768, 0.0),
-    ],
-)
-def test_amd_preparation_zero_and_tiny_scales(dtype, width, magnitude):
-    ensure_convrot_int8_linear_ops()
-    value = torch.zeros(2, width, device="cuda", dtype=dtype)
-    value[:, 0] = magnitude
-    actual = torch.ops.piper_kernels.convrot_int8_prepare_input(value, 256)
-    rotated = rotate_groups(value.float(), 256)
-    expected_qdata, expected_scale = dynamic_quantize_rows(rotated)
-    expected = expected_qdata, expected_scale.squeeze(-1)
-    assert torch.equal(actual[0], expected[0])
-    torch.testing.assert_close(actual[1], expected[1], rtol=0, atol=0)
-
-
-@pytest.mark.gpu
-@_gpu
-@pytest.mark.parametrize("width", [256, 9216, 16384, 32768])
-def test_amd_scale_matches_pytorch_scalar_reciprocal_rounding(width):
-    # 3.25 / 127 and 3.25 * float32(1 / 127) differ by one FP32 ULP.
-    # A regular normalized Hadamard leaves this constant input unchanged.
-    value = torch.full((2, width), 3.25, dtype=torch.bfloat16, device="cuda")
-    ensure_convrot_int8_linear_ops()
-    actual = torch.ops.piper_kernels.convrot_int8_prepare_input(value, 256)
-    expected = reference.prepare_input(value, 256)
-    assert torch.equal(actual[0], expected[0])
-    assert torch.equal(actual[1], expected[1])
-
-
-@pytest.mark.gpu
-@_gpu
-def test_amd_compiled_shared_preparation():
+def test_amd_compiled_shared_preparation() -> None:
     ensure_convrot_int8_linear_ops()
     torch.manual_seed(294)
-    weight = ConvRotInt8Tensor.from_hp(
-        torch.randn(79, 256, device="cuda", dtype=torch.bfloat16), group_size=256
-    )
-    other = ConvRotInt8Tensor.from_hp(
-        torch.randn(63, 256, device="cuda", dtype=torch.bfloat16), group_size=256
-    )
-    value = torch.randn(17, 256, device="cuda", dtype=torch.bfloat16)
+    w0 = ConvRotInt8Tensor.from_hp(torch.randn(79, 256, device="cuda", dtype=_BF16), group_size=256)
+    w1 = ConvRotInt8Tensor.from_hp(torch.randn(63, 256, device="cuda", dtype=_BF16), group_size=256)
+    val = torch.randn(17, 256, device="cuda", dtype=_BF16)
 
-    def project(value):
-        return linear_projections(value, [weight, other])
+    def project(inp: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        return linear_projections(inp, [w0, w1])
 
-    expected = project(value)
-    capture = TargetCapturePass()
-    call = torch.compile(project, fullgraph=True, options={"post_grad_custom_pre_pass": capture})
-    call(value)
-    with capture_triton_launches() as launched:
-        actual = call(value)
-    assert capture.targets.count(torch.ops.piper_kernels.convrot_int8_prepare_input.default) == 1
-    assert (
-        capture.targets.count(torch.ops.piper_kernels.convrot_int8_linear_projections.default) == 1
-    )
-    assert any("quantize" in name for name in launched)
-    for result, reference_result in zip(actual, expected, strict=True):
-        torch.testing.assert_close(result, reference_result, rtol=0, atol=0)
+    expected = project(val)
+    torch.compiler.reset()
+    try:
+        cap = TargetCapturePass()
+        call = torch.compile(project, fullgraph=True, options={"post_grad_custom_pre_pass": cap})
+        call(val)
+        with capture_triton_launches() as launched:
+            actual = call(val)
+        assert cap.targets.count(torch.ops.piper_kernels.convrot_int8_prepare_input.default) == 1
+        assert (
+            cap.targets.count(torch.ops.piper_kernels.convrot_int8_linear_projections.default) == 1
+        )
+        assert any("quantize" in name for name in launched)
+        for got, ref in zip(actual, expected, strict=True):
+            torch.testing.assert_close(got, ref, rtol=0, atol=0)
+    finally:
+        torch.compiler.reset()
 
 
 @pytest.mark.gpu
 @_gpu
 @pytest.mark.parametrize("rows", [1, 32, 33, 63, 64, 65, 128])
 @pytest.mark.parametrize("paired", [False, True])
-def test_amd_short_batch_projections_match_reference(rows, paired):
+def test_amd_short_batch_projections_match_reference(rows: int, paired: bool) -> None:
     ensure_convrot_int8_linear_ops()
     torch.manual_seed(913 + rows)
-    width, columns = 512, 320
-    dtype = torch.bfloat16
-    x = torch.randn((rows, width), device="cuda", dtype=dtype)
-    qdata, scale = torch.ops.piper_kernels.convrot_int8_prepare_input(x, 256)
-    amd = int8_dispatch.require_linear_backend(qdata)
-    weights = [
-        (
-            torch.randint(-127, 128, (columns, width), device="cuda", dtype=torch.int8),
-            torch.rand(columns, device="cuda") * 0.02,
-            torch.randn(columns, device="cuda", dtype=dtype),
-        )
-        for _ in range(2 if paired else 1)
-    ]
-    actual = amd.linear_prepared(
-        qdata,
-        scale,
-        weights[0][0],
-        weights[0][1],
-        weights[0][2],
-        dtype,
-        second_projection=weights[1] if paired else None,
+    x = torch.randn((rows, 512), device="cuda", dtype=_BF16)
+    q, s = torch.ops.piper_kernels.convrot_int8_prepare_input(x, 256)
+    ws = _make_weights(320, 512, 2 if paired else 1, sf=0.02, bdt=_BF16)
+    actual = int8_dispatch.require_linear_backend(q).linear_prepared(
+        q, s, *ws[0], _BF16, second_projection=ws[1] if paired else None
     )
-    expected = torch.cat(
-        [reference.linear_prepared(qdata, scale, w, ws, dtype, b) for w, ws, b in weights],
-        dim=-1,
-    )
-    torch.testing.assert_close(actual, expected, rtol=2 * torch.finfo(dtype).eps, atol=1e-5)
+    exp = torch.cat([reference.linear_prepared(q, s, w, sw, _BF16, b) for w, sw, b in ws], dim=-1)
+    rtol = 2 * torch.finfo(_BF16).eps
+    torch.testing.assert_close(actual, exp, rtol=rtol, atol=1e-5)
     if not paired:
-        weight = ConvRotInt8Tensor.from_quantized(
-            weights[0][0], weights[0][1][:, None], group_size=256, logical_dtype=dtype
+        w = ConvRotInt8Tensor.from_quantized(
+            ws[0][0], ws[0][1][:, None], group_size=256, logical_dtype=_BF16
         )
-        end_to_end = torch.nn.functional.linear(x, weight, weights[0][2])
-        torch.testing.assert_close(end_to_end, expected, rtol=2 * torch.finfo(dtype).eps, atol=1e-5)
+        torch.testing.assert_close(F.linear(x, w, ws[0][2]), exp, rtol=rtol, atol=1e-5)
 
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not exact_gfx1201_available(), reason="requires ROCm gfx1201")
 @pytest.mark.parametrize(
-    ("rows", "width", "columns", "expected_fused"),
-    [
-        (64, 256, 2560, False),
-        (65, 256, 2560, True),
-        (1024, 8192, 2048, False),
-    ],
+    "spec", [(64, 256, 2560, False), (65, 256, 2560, True), (1024, 8192, 2048, False)]
 )
-def test_gfx1201_swiglu_fallback_boundaries_match_reference(rows, width, columns, expected_fused):
+def test_gfx1201_swiglu_fallback_boundaries_match_reference(
+    spec: tuple[int, int, int, bool],
+) -> None:
+    rows, width, cols, exp_fused = spec
     torch.manual_seed(917 + rows)
-    dtype = torch.bfloat16
-    qdata = torch.randint(-127, 128, (rows, width), device="cuda", dtype=torch.int8)
-    scale = torch.rand(rows, device="cuda") * 0.01
-    weights = [
-        (
-            torch.randint(-127, 128, (columns, width), device="cuda", dtype=torch.int8),
-            torch.rand(columns, device="cuda") * 0.01,
-            torch.randn(columns, device="cuda", dtype=torch.float32),
-        )
-        for _ in range(2)
-    ]
-    amd = int8_dispatch.require_linear_backend(qdata)
-    assert (
-        amd.supports_prepared_swiglu(weights[0][0], weights[1][0], dtype, rows=rows)
-        is expected_fused
+    q, s = (
+        torch.randint(-127, 128, (rows, width), device="cuda", dtype=torch.int8),
+        torch.rand(rows, device="cuda") * 0.01,
     )
-    args = (qdata, scale, weights[0][0], weights[0][1], weights[0][2])
-    second = weights[1]
-    paired = amd.linear_prepared(*args, dtype, second_projection=second)
-    up_part, gate_part = paired.chunk(2, dim=-1)
-    expected = (up_part.float() * torch.nn.functional.silu(gate_part.float())).to(dtype)
-    actual = amd.linear_prepared_swiglu(*args, second, dtype)
-    if expected_fused:
-        torch.testing.assert_close(
-            actual,
-            expected,
-            rtol=2 * torch.finfo(dtype).eps,
-            atol=torch.finfo(dtype).smallest_normal,
-        )
-    else:
-        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-
-
-@pytest.mark.gpu
-@_gpu
-@pytest.mark.parametrize(
-    ("width", "group_size", "activation", "up_first", "static", "dtype"),
-    [
-        (35328, 64, None, False, False, torch.bfloat16),
-        (35328, 256, None, False, True, torch.float16),
-        (40960, 64, None, False, True, torch.bfloat16),
-        (35328, 64, "gelu_tanh", False, True, torch.float16),
-        (35328, 256, "gelu_tanh", False, False, torch.bfloat16),
-        (40960, 64, "gelu_tanh", False, False, torch.float16),
-        (35328, 64, "swiglu", False, False, torch.bfloat16),
-        (35328, 256, "swiglu", False, True, torch.float16),
-        (40960, 64, "swiglu", True, False, torch.bfloat16),
-        (35328, 64, "swiglu", True, True, torch.float16),
-    ],
-)
-def test_amd_wide_k_split_k_preparation_matches_reference_and_preserves_storage(
-    width, group_size, activation, up_first, static, dtype
-):
-    ensure_convrot_int8_linear_ops()
-    torch.manual_seed(1103 + width + group_size)
-    raw_width = width * (2 if activation == "swiglu" else 1)
-    value = torch.randn(3, raw_width, device="cuda", dtype=dtype)
-    q_storage = torch.full((3 * width + 7,), 77, device="cuda", dtype=torch.int8)
-    s_storage = torch.full((3 + 7,), -77.0, device="cuda", dtype=torch.float32)
-    output = (q_storage[3:-4].reshape(3, width), s_storage[3:-4].reshape(3))
-    input_scale = torch.tensor(0.035, device="cuda", dtype=torch.float32) if static else None
-
-    implementation = int8_dispatch.require_linear_backend(value)
-    act = (
-        None
-        if activation is None
-        else (
-            Activation.swiglu(up_first=up_first)
-            if activation == "swiglu"
-            else Activation.gelu_tanh()
-        )
+    ws = _make_weights(cols, width, 2)
+    amd = int8_dispatch.require_linear_backend(q)
+    assert amd.supports_prepared_swiglu(ws[0][0], ws[1][0], _BF16, rows=rows) is exp_fused
+    up, gate = amd.linear_prepared(q, s, *ws[0], _BF16, second_projection=ws[1]).chunk(2, dim=-1)
+    exp = (up.float() * F.silu(gate.float())).to(_BF16)
+    got = amd.linear_prepared_swiglu(q, s, *ws[0], ws[1], _BF16)
+    rtol, atol = (
+        (2 * torch.finfo(_BF16).eps, torch.finfo(_BF16).smallest_normal) if exp_fused else (0, 0)
     )
+    torch.testing.assert_close(got, exp, rtol=rtol, atol=atol)
+
+
+def _run_guarded_wide_k(
+    x: torch.Tensor,
+    gs: int,
+    sentinel: int,
+    exp_launches: list[str],
+    act: str | None = None,
+    up_first: bool = False,
+    scale: torch.Tensor | None = None,
+) -> None:
+    rows, width = x.shape[0], x.shape[1] // (2 if act == "swiglu" else 1)
+    q_buf = torch.full((rows * width + 7,), sentinel, device="cuda", dtype=torch.int8)
+    s_buf = torch.full((rows + 7,), -float(sentinel), device="cuda", dtype=_FP32)
+    out = (q_buf[3:-4].reshape(rows, width), s_buf[3:-4].reshape(rows))
     with capture_triton_launches() as launched:
-        actual = implementation.prepare_input(
-            value,
-            group_size,
-            input_scale,
-            activation=act,
-            out=output,
+        actual = int8_dispatch.require_linear_backend(x).prepare_input(
+            x, gs, scale, activation=_act_cfg(act, up_first), out=out
         )
-    assert actual is output
-    assert "convrot_int8_rotate_quantize_rows_kernel" not in launched
-    assert launched == (
-        ["convrot_int8_rotate_quantize_split_k_kernel"]
-        if static
-        else [
-            "convrot_int8_rotate_quantize_split_k_kernel",
-            "convrot_int8_quantize_split_k_rows_kernel",
-        ]
-    )
-    activated = apply_activation(value.float(), activation, up_first=up_first)
-    expected_q, expected_s = reference.prepare_input(activated, group_size, input_scale)
-    assert (actual[0].short() - expected_q.short()).abs().max().item() <= 1
-    torch.testing.assert_close(
-        actual[1], expected_s, rtol=3e-7 if activation is None else 2e-5, atol=1e-7
-    )
-    assert (q_storage[:3] == 77).all()
-    assert (q_storage[-4:] == 77).all()
-    assert (s_storage[:3] == -77.0).all()
-    assert (s_storage[-4:] == -77.0).all()
-
-
-def _device_streaming_rows() -> int:
-    """Return a batch size guaranteed to exceed the active ROCm device's streaming cutoff."""
-    props = torch.cuda.get_device_properties(torch.cuda.current_device())
-    arch = getattr(props, "gcnArchName", "").split(":", 1)[0].lower()
-    multiplier = 4 if arch.startswith(("gfx11", "gfx12")) else 2
-    return max(256, multiplier * props.multi_processor_count)
+    assert actual is out
+    assert _K_ROWS not in launched
+    assert launched == exp_launches
+    _assert_wide_k_ref(actual[0], actual[1], x, gs, act, up_first, scale)
+    assert (q_buf[:3] == sentinel).all()
+    assert (q_buf[-4:] == sentinel).all()
+    assert (s_buf[:3] == -float(sentinel)).all()
+    assert (s_buf[-4:] == -float(sentinel)).all()
 
 
 @pytest.mark.gpu
 @_gpu
-def test_amd_wide_k_streaming_and_chunked_split_k_match_reference():
+def test_amd_wide_k_split_k_streaming_chunked_and_overflow() -> None:
     ensure_convrot_int8_linear_ops()
-    torch.manual_seed(1207)
+    prep = torch.ops.piper_kernels.convrot_int8_prepare_input
     stream_rows = _device_streaming_rows()
-    # Large batch at/above the device's streaming cutoff takes the zero-workspace 1-kernel path
-    # for widths above the K <= 32768 single-pass limit.
-    width = 40960
-    group_size = 64
-    value = torch.randn(stream_rows, 2 * width, device="cuda", dtype=torch.bfloat16)
 
-    with capture_triton_launches() as launched:
-        actual_q, actual_s = torch.ops.piper_kernels.convrot_int8_prepare_input(
-            value, group_size, "swiglu"
-        )
-    assert launched == ["convrot_int8_rotate_quantize_streaming_rows_kernel"]
-    expected_q, expected_s = reference.prepare_input(
-        apply_activation(value.float(), "swiglu"), group_size
-    )
-    assert (actual_q.short() - expected_q.short()).abs().max().item() <= 1
-    torch.testing.assert_close(actual_s, expected_s, rtol=2e-5, atol=1e-7)
+    # 1. Small-batch Split-K across dtypes, activations, up_first, static scales, and guards.
+    for width, gs, act, up_first, static, dt in (
+        (35328, 64, None, False, False, _BF16),
+        (35328, 256, None, False, True, _FP16),
+        (40960, 64, None, False, True, _BF16),
+        (35328, 64, "gelu_tanh", False, True, _FP16),
+        (35328, 256, "gelu_tanh", False, False, _BF16),
+        (40960, 64, "gelu_tanh", False, False, _FP16),
+        (35328, 64, "swiglu", False, False, _BF16),
+        (35328, 256, "swiglu", False, True, _FP16),
+        (40960, 64, "swiglu", True, False, _BF16),
+        (35328, 64, "swiglu", True, True, _FP16),
+    ):
+        torch.manual_seed(1103 + width + gs)
+        x = torch.randn(3, width * (2 if act == "swiglu" else 1), device="cuda", dtype=dt)
+        sc = torch.tensor(0.035, device="cuda", dtype=_FP32) if static else None
+        exp_k = [_K_SPLITK] if static else [_K_SPLITK, _K_SPLITK_ROWS]
+        _run_guarded_wide_k(x, gs, 77, exp_k, act, up_first, sc)
 
-    # Streaming-K also handles non-multiple-of-2048 width, up_first=True, and storage guards.
-    stream_width = 35328
-    stream_x = torch.randn(stream_rows, 2 * stream_width, device="cuda", dtype=torch.bfloat16)
-    q_storage = torch.full((stream_rows * stream_width + 7,), 55, device="cuda", dtype=torch.int8)
-    s_storage = torch.full((stream_rows + 7,), -55.0, device="cuda", dtype=torch.float32)
-    stream_out = (
-        q_storage[3:-4].reshape(stream_rows, stream_width),
-        s_storage[3:-4].reshape(stream_rows),
-    )
-    implementation = int8_dispatch.require_linear_backend(stream_x)
+    # 2. Streaming-K (40960 & guarded 35328 up_first) and multi-chunk Split-K (16 x 589824).
+    torch.manual_seed(1207)
+    val = torch.randn(stream_rows, 2 * 40960, device="cuda", dtype=_BF16)
     with capture_triton_launches() as launched:
-        actual_stream = implementation.prepare_input(
-            stream_x, group_size, activation=Activation.swiglu(up_first=True), out=stream_out
-        )
-    assert actual_stream is stream_out
-    assert launched == ["convrot_int8_rotate_quantize_streaming_rows_kernel"]
-    exp_stream_q, exp_stream_s = reference.prepare_input(
-        apply_activation(stream_x.float(), "swiglu", up_first=True), group_size
-    )
-    assert (actual_stream[0].short() - exp_stream_q.short()).abs().max().item() <= 1
-    torch.testing.assert_close(actual_stream[1], exp_stream_s, rtol=2e-5, atol=1e-7)
-    assert (q_storage[:3] == 55).all()
-    assert (q_storage[-4:] == 55).all()
-    assert (s_storage[:3] == -55.0).all()
-    assert (s_storage[-4:] == -55.0).all()
+        q, s = prep(val, 64, "swiglu")
+    assert launched == [_K_STREAM]
+    _assert_wide_k_ref(q, s, val, 64, "swiglu")
 
-    # Small batch (16 < streaming cutoff on every ROCm GPU) with ultra-wide K
-    # (16 * 589824 * 4 = 36 MiB > 32 MiB cap) exercises multi-chunk 2-stage Split-K batching.
-    chunk_x = torch.randn(16, 589824, device="cuda", dtype=torch.bfloat16)
+    sx = torch.randn(stream_rows, 2 * 35328, device="cuda", dtype=_BF16)
+    _run_guarded_wide_k(sx, 64, 55, [_K_STREAM], "swiglu", True)
+
+    chunk_x = torch.randn(16, 589824, device="cuda", dtype=_BF16)
     with capture_triton_launches() as launched:
-        chunk_q, chunk_s = torch.ops.piper_kernels.convrot_int8_prepare_input(chunk_x, 256)
-    assert launched.count("convrot_int8_rotate_quantize_split_k_kernel") >= 2
-    assert launched.count("convrot_int8_quantize_split_k_rows_kernel") >= 2
-    exp_chunk_q, exp_chunk_s = reference.prepare_input(chunk_x.float(), 256)
-    assert (chunk_q.short() - exp_chunk_q.short()).abs().max().item() <= 1
-    torch.testing.assert_close(chunk_s, exp_chunk_s, rtol=3e-7, atol=1e-7)
+        cq, cs = prep(chunk_x, 256)
+    assert launched.count(_K_SPLITK) >= 2
+    assert launched.count(_K_SPLITK_ROWS) >= 2
+    _assert_wide_k_ref(cq, cs, chunk_x, 256)
+
+    # 3. Large-magnitude BF16 inputs avoid intermediate overflow on Split-K and Streaming-K.
+    for static in (False, True):
+        sc = torch.tensor(1e36, device="cuda", dtype=_FP32) if static else None
+        for rows in (2, stream_rows):
+            big = torch.full((rows, 35328), 1e38, dtype=_BF16, device="cuda")
+            aq, as_ = prep(big, 256, None, sc)
+            eq, es = reference.prepare_input(big, 256, sc)
+            assert as_.isfinite().all()
+            assert torch.equal(aq, eq)
+            assert torch.equal(as_, es)
 
 
 @pytest.mark.gpu
 @_gpu
-def test_amd_wide_k_compile_cudagraph_and_end_to_end_linear():
+def test_amd_wide_k_compile_cudagraph_and_end_to_end_linear() -> None:
     ensure_convrot_int8_linear_ops()
     torch.manual_seed(1208)
-    group_size = 64
-    graph_width = 35328
-    stream_rows = _device_streaming_rows()
+    gs, width, stream_rows = 64, 35328, _device_streaming_rows()
+    prep = torch.ops.piper_kernels.convrot_int8_prepare_input
 
-    # Fullgraph torch.compile and CUDA Graph capture/replay for both Split-K (M=8) and
-    # Streaming-K (M=stream_rows) on a non-multiple-of-2048 width.
-    replay_x: torch.Tensor | None = None
-    replay_ref_q: torch.Tensor | None = None
-    replay_ref_s: torch.Tensor | None = None
-    for batch_rows in (8, stream_rows):
-        graph_x = torch.randn(batch_rows, graph_width, device="cuda", dtype=torch.bfloat16)
-        eager_q, eager_s = torch.ops.piper_kernels.convrot_int8_prepare_input(graph_x, group_size)
-        compiled = torch.compile(
-            lambda t: torch.ops.piper_kernels.convrot_int8_prepare_input(t, group_size),
-            fullgraph=True,
+    def _run(t: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        return prep(t, gs)
+
+    replay: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+    torch.compiler.reset()
+    try:
+        for batch_rows in (8, stream_rows):
+            x = torch.randn(batch_rows, width, device="cuda", dtype=_BF16)
+            eq, es = _run(x)
+            cq, cs = torch.compile(_run, fullgraph=True)(x)
+            assert torch.equal(cq, eq)
+            assert torch.equal(cs, es)
+
+            static_x = x.clone()
+            torch.cuda.synchronize()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                cg_q, cg_s = _run(static_x)
+            rx = torch.randn_like(static_x)
+            static_x.copy_(rx)
+            graph.replay()
+            torch.cuda.synchronize()
+            rq, rs = _run(rx)
+            assert torch.equal(cg_q, rq)
+            assert torch.equal(cg_s, rs)
+            replay = (rx, rq, rs)
+    finally:
+        torch.compiler.reset()
+
+    assert replay is not None
+    rx, rq, rs = replay
+    wq = torch.randint(-127, 128, (96, width), device="cuda", dtype=torch.int8)
+    ws = torch.rand(96, 1, device="cuda", dtype=_FP32) * 0.01
+    bias = torch.randn(96, device="cuda", dtype=_BF16)
+    rtol = 2 * torch.finfo(_BF16).eps
+
+    for sc, req_k, forbid_ks in (
+        (None, _K_STREAM, ()),
+        (torch.tensor(0.035, device="cuda", dtype=_FP32), _K_SPLITK, (_K_SPLITK_ROWS, _K_STREAM)),
+    ):
+        w = ConvRotInt8Tensor.from_quantized(
+            wq, ws, group_size=gs, logical_dtype=_BF16, act_per_tensor_scale=sc
         )
-        comp_q, comp_s = compiled(graph_x)
-        assert torch.equal(comp_q, eager_q)
-        assert torch.equal(comp_s, eager_s)
-
-        static_x = graph_x.clone()
-        torch.cuda.synchronize()
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            cg_q, cg_s = torch.ops.piper_kernels.convrot_int8_prepare_input(static_x, group_size)
-        replay_x = torch.randn_like(static_x)
-        static_x.copy_(replay_x)
-        graph.replay()
-        torch.cuda.synchronize()
-        replay_ref_q, replay_ref_s = torch.ops.piper_kernels.convrot_int8_prepare_input(
-            replay_x, group_size
+        with capture_triton_launches() as launched:
+            out = F.linear(rx, w, bias)
+        assert req_k in launched
+        for fk in forbid_ks:
+            assert fk not in launched
+        pq, ps = (rq, rs) if sc is None else prep(rx, gs, None, sc)
+        torch.testing.assert_close(
+            out, reference.linear_prepared(pq, ps, wq, ws, _BF16, bias), rtol=rtol, atol=1e-5
         )
-        assert torch.equal(cg_q, replay_ref_q)
-        assert torch.equal(cg_s, replay_ref_s)
-
-    assert replay_x is not None
-    assert replay_ref_q is not None
-    assert replay_ref_s is not None
-    # End-to-end wide-K F.linear (dynamic Streaming-K and static single-pass).
-    weight_q = torch.randint(-127, 128, (96, graph_width), device="cuda", dtype=torch.int8)
-    weight_s = torch.rand(96, 1, device="cuda", dtype=torch.float32) * 0.01
-    bias = torch.randn(96, device="cuda", dtype=torch.bfloat16)
-    weight = ConvRotInt8Tensor.from_quantized(
-        weight_q, weight_s, group_size=group_size, logical_dtype=torch.bfloat16
-    )
-    with capture_triton_launches() as launched:
-        actual_out = torch.nn.functional.linear(replay_x, weight, bias)
-    assert "convrot_int8_rotate_quantize_streaming_rows_kernel" in launched
-    expected_out = reference.linear_prepared(
-        replay_ref_q, replay_ref_s, weight_q, weight_s, torch.bfloat16, bias
-    )
-    torch.testing.assert_close(
-        actual_out, expected_out, rtol=2 * torch.finfo(torch.bfloat16).eps, atol=1e-5
-    )
-
-    static_scale = torch.tensor(0.035, device="cuda", dtype=torch.float32)
-    static_weight = ConvRotInt8Tensor.from_quantized(
-        weight_q,
-        weight_s,
-        group_size=group_size,
-        logical_dtype=torch.bfloat16,
-        act_per_tensor_scale=static_scale,
-    )
-    with capture_triton_launches() as launched:
-        actual_static_out = torch.nn.functional.linear(replay_x, static_weight, bias)
-    assert "convrot_int8_rotate_quantize_split_k_kernel" in launched
-    assert "convrot_int8_quantize_split_k_rows_kernel" not in launched
-    assert "convrot_int8_rotate_quantize_streaming_rows_kernel" not in launched
-    static_q, static_s = torch.ops.piper_kernels.convrot_int8_prepare_input(
-        replay_x, group_size, None, static_scale
-    )
-    expected_static_out = reference.linear_prepared(
-        static_q, static_s, weight_q, weight_s, torch.bfloat16, bias
-    )
-    torch.testing.assert_close(
-        actual_static_out, expected_static_out, rtol=2 * torch.finfo(torch.bfloat16).eps, atol=1e-5
-    )
-
-
-@pytest.mark.gpu
-@_gpu
-@pytest.mark.parametrize("static", [False, True])
-def test_amd_wide_k_large_magnitude_avoids_intermediate_overflow(static):
-    ensure_convrot_int8_linear_ops()
-    stream_rows = _device_streaming_rows()
-    input_scale = torch.tensor(1e36, device="cuda", dtype=torch.float32) if static else None
-    # Cover both small-batch Split-K (rows=2) and large-batch Streaming-K (rows=stream_rows).
-    for rows in (2, stream_rows):
-        value = torch.full((rows, 35328), 1e38, dtype=torch.bfloat16, device="cuda")
-        actual_q, actual_s = torch.ops.piper_kernels.convrot_int8_prepare_input(
-            value, 256, None, input_scale
-        )
-        expected_q, expected_s = reference.prepare_input(value, 256, input_scale)
-        assert actual_s.isfinite().all()
-        assert torch.equal(actual_q, expected_q)
-        assert torch.equal(actual_s, expected_s)

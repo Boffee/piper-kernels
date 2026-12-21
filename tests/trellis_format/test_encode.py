@@ -1,14 +1,18 @@
 """Tests for trellis encoding."""
 
-import math
+from __future__ import annotations
+
+from typing import Any
 
 import pytest
 import torch
 import torch.nn.functional as F  # noqa: N812
+from _oracles import rotate_groups
 from _trellis_fixtures import decode_trellis_to_int8
+from torch.testing import assert_close
 
 from piper_kernels.ops import moe_ffn
-from piper_kernels.weights import ConvRotTrellisTensor
+from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor
 from piper_kernels.weights.trellis import (
     TrellisHessian,
     TrellisLayout,
@@ -23,37 +27,143 @@ from piper_kernels.weights.trellis._encoder.dispatch import (
 from piper_kernels.weights.trellis._reference import compute_states
 from trellis_format._encoding_vectors import ENCODER_VECTORS, EncoderVector, build_rows
 
+type _T = torch.Tensor
+type _W = ConvRotTrellisTensor
+
 _nvidia = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.version.hip is not None,
     reason="trellis encoding requires an NVIDIA GPU",
 )
+_SMALL_PACK_PAIRS = ((128, 128), (128, 576), (64, 64), (64, 288), (32, 32), (16, 32), (16, 96))
+_CPU_PACK_LAYOUTS = [
+    TrellisLayout(*p) for p in (*((256, b) for b in (256, 384, 512, 640, 1152)), *_SMALL_PACK_PAIRS)
+]
+_GPU_PACK_LAYOUTS = [
+    TrellisLayout(*p) for p in (*((256, 256 + 128 * k) for k in range(11)), *_SMALL_PACK_PAIRS)
+]
 
 
-@pytest.mark.parametrize(
-    "layout",
-    [
-        TrellisLayout(256, 256),
-        TrellisLayout(256, 384),
-        TrellisLayout(256, 512),
-        TrellisLayout(256, 640),
-        TrellisLayout(256, 1152),
-        TrellisLayout(128, 128),
-        TrellisLayout(128, 576),
-        TrellisLayout(64, 64),
-        TrellisLayout(64, 288),
-        TrellisLayout(32, 32),
-        TrellisLayout(16, 32),
-        TrellisLayout(16, 96),
-    ],
-    ids=str,
-)
-def test_pack_states_inverts_the_decoder_windows(layout: TrellisLayout) -> None:
-    generator = torch.Generator().manual_seed(0)
-    bitstreams = torch.randint(
-        0, 256, (5, layout.bytes_per_block), dtype=torch.uint8, generator=generator
+def _sqnr_db(ref: _T, approx: _T) -> float:
+    noise = (ref.double() - approx.double()).square().sum()
+    return float(10 * torch.log10(ref.double().square().sum() / noise))
+
+
+def _randn_w(
+    shape: tuple[int, ...],
+    seed: int,
+    scale: float = 0.02,
+    gen_dtype: torch.dtype = torch.float32,
+    out_dtype: torch.dtype | None = None,
+) -> _T:
+    gen = torch.Generator().manual_seed(seed)
+    t = (torch.randn(shape, generator=gen, dtype=gen_dtype) * scale).cuda()
+    return t if out_dtype is None else t.to(out_dtype)
+
+
+def _decode_int8(enc: _W, gs: int | None = None) -> ConvRotInt8Tensor:
+    return decode_trellis_to_int8(
+        enc.bitstreams,
+        enc.block_scales,
+        enc.scale,
+        enc.row_offsets,
+        block_size=enc.block_size,
+        group_size=enc.group_size if gs is None else gs,
     )
 
-    assert torch.equal(pack_states(compute_states(bitstreams, layout), layout), bitstreams)
+
+def _decode_f32(enc: _W, gs: int | None = None) -> _T:
+    return _decode_int8(enc, gs).dequantize(torch.float32)
+
+
+def _assert_enc_eq(a: _W, b: _W, *, row_off: bool = False, slot_off: bool = False) -> None:
+    assert torch.equal(a.bitstreams, b.bitstreams)
+    assert torch.equal(a.block_scales, b.block_scales)
+    assert torch.equal(a.scale, b.scale)
+    if row_off:
+        if b.row_offsets is None:
+            assert a.row_offsets is None
+        else:
+            assert a.row_offsets is not None
+            assert torch.equal(a.row_offsets, b.row_offsets)
+    if slot_off:
+        assert a.slot_offsets is not None
+        assert b.slot_offsets is not None
+        assert torch.equal(a.slot_offsets, b.slot_offsets)
+
+
+def _assert_row_eq(
+    var_t: _W, ref_t: _W, b0: int, b1: int, dst: Any, src: Any, *, close: bool = False
+) -> None:
+    ref_bs = ref_t.bitstreams.reshape(-1) if src is None else ref_t.bitstreams[src]
+    ref_sc = ref_t.scale if src is None else ref_t.scale[src]
+    assert torch.equal(var_t.bitstreams[b0:b1], ref_bs)
+    assert torch.equal(
+        var_t.block_scales[dst], ref_t.block_scales if src is None else ref_t.block_scales[src]
+    )
+    if close:
+        assert_close(var_t.scale[dst], ref_sc, rtol=1e-6, atol=1e-9)
+    else:
+        assert torch.equal(var_t.scale[dst], ref_sc)
+
+
+def _assert_zero_large_and_indep(
+    cols: int,
+    gs: int,
+    z_cb: float,
+    l_cb: float,
+    l_gs: int,
+    l_seed: int,
+    min_sqnr: float,
+    z_rows: int,
+    *,
+    h: TrellisHessian | None = None,
+    close: bool = False,
+) -> None:
+    from_hp = ConvRotTrellisTensor.from_hp
+    kw: dict[str, Any] = {"group_size": gs, "code_bits": z_cb, "hessian": h}
+    flat = torch.full((1, cols), 0.02, device="cuda")
+    imp = torch.zeros_like(flat)
+    imp[0, 0] = 1.0
+    s_f, s_i = from_hp(flat, **kw), from_hp(imp, **kw)
+    mixed = from_hp(torch.cat((flat, imp, flat), dim=0), **kw)
+    seq = (s_f, s_i, s_f)
+    assert torch.equal(mixed.bitstreams, torch.cat([s.bitstreams for s in seq]))
+    assert torch.equal(mixed.block_scales, torch.cat([s.block_scales for s in seq]))
+    exp_sc = torch.cat([s.scale for s in seq])
+    if close:
+        assert_close(mixed.scale, exp_sc, rtol=1e-6, atol=1e-9)
+    else:
+        assert torch.equal(mixed.scale, exp_sc)
+
+    z_enc = from_hp(torch.zeros(z_rows, cols, device="cuda"), **kw)
+    assert bool(torch.isfinite(z_enc.scale).all())
+    assert float(_decode_f32(z_enc, gs).abs().max()) < 1e-5
+
+    lw = _randn_w((8, 512), l_seed, scale=1e20)
+    l_enc = from_hp(lw, group_size=l_gs, code_bits=l_cb, hessian=h)
+    l_dec = _decode_f32(l_enc, l_gs)
+    assert bool(torch.isfinite(l_enc.scale).all())
+    assert bool(torch.isfinite(l_enc.block_scales.float()).all())
+    assert bool(torch.isfinite(l_dec).all())
+    assert _sqnr_db(lw, l_dec) > min_sqnr
+
+
+def _correlated_hessian(
+    cols: int, *, num_samples: int = 2048, seed: int = 11, device: torch.device | str = "cpu"
+) -> tuple[_T, _T]:
+    gen = torch.Generator().manual_seed(seed)
+    chunks = [torch.randn((num_samples, 256), generator=gen)]
+    for _ in range(1, (cols + 255) // 256):
+        chunks.append(0.85 * chunks[-1] + 0.52 * torch.randn((num_samples, 256), generator=gen))
+    act = torch.cat(chunks, dim=1)[:, :cols].to(device=device)
+    return (act.T @ act) / num_samples, act
+
+
+@pytest.mark.parametrize("layout", _CPU_PACK_LAYOUTS, ids=str)
+def test_pack_states_inverts_the_decoder_windows(layout: TrellisLayout) -> None:
+    gen = torch.Generator().manual_seed(0)
+    bits = torch.randint(0, 256, (5, layout.bytes_per_block), dtype=torch.uint8, generator=gen)
+    assert torch.equal(pack_states(compute_states(bits, layout), layout), bits)
 
 
 @pytest.mark.gpu
@@ -61,27 +171,15 @@ def test_pack_states_inverts_the_decoder_windows(layout: TrellisLayout) -> None:
 @pytest.mark.parametrize("vector", ENCODER_VECTORS, ids=lambda v: f"{v.cols}x{v.block_bits}")
 def test_encoder_meets_sqnr_across_vectors(vector: EncoderVector) -> None:
     rows = build_rows(vector.rows, vector.cols, vector.seed).cuda()
-    layout = TrellisLayout(resolve_block_size(vector.cols), vector.block_bits)
-    bitstreams, block_scales, scale = encode_matrix(rows, layout)
-    row_offsets = (
-        torch.arange(rows.shape[0] + 1, dtype=torch.int32, device=rows.device)
-        * layout.bytes_per_block
+    lay = TrellisLayout(resolve_block_size(vector.cols), vector.block_bits)
+    bits, bscales, scale = encode_matrix(rows, lay)
+    offs = (
+        torch.arange(rows.shape[0] + 1, dtype=torch.int32, device=rows.device) * lay.bytes_per_block
     )
-
-    decoded = decode_trellis_to_int8(
-        bitstreams.reshape(-1),
-        block_scales,
-        scale,
-        row_offsets,
-        block_size=layout.block_size,
-        group_size=16,
+    dec = decode_trellis_to_int8(
+        bits.reshape(-1), bscales, scale, offs, block_size=lay.block_size, group_size=16
     )
-    assert _sqnr_db(rows, decoded.qdata.float() * decoded.scale) > vector.min_sqnr_db
-
-
-def _sqnr_db(reference: torch.Tensor, approximation: torch.Tensor) -> float:
-    noise = (reference.double() - approximation.double()).square().sum()
-    return float(10 * torch.log10(reference.double().square().sum() / noise))
+    assert _sqnr_db(rows, dec.qdata.float() * dec.scale) > vector.min_sqnr_db
 
 
 @pytest.mark.parametrize(
@@ -91,181 +189,84 @@ def _sqnr_db(reference: torch.Tensor, approximation: torch.Tensor) -> float:
 @pytest.mark.gpu
 @_nvidia
 def test_from_hp_round_trips_through_int8_decode(code_bits: float, min_sqnr_db: float) -> None:
-    weight = (torch.randn(48, 1024, generator=torch.Generator().manual_seed(1)) * 0.02).cuda()
-    weight = weight.to(torch.bfloat16)
-
-    encoded = ConvRotTrellisTensor.from_hp(weight, group_size=256, code_bits=code_bits)
-    decoded = decode_trellis_to_int8(
-        encoded.bitstreams,
-        encoded.block_scales,
-        encoded.scale,
-        encoded.row_offsets,
-        block_size=encoded.block_size,
-        group_size=256,
+    weight = _randn_w((48, 1024), 1, out_dtype=torch.bfloat16)
+    enc = ConvRotTrellisTensor.from_hp(weight, group_size=256, code_bits=code_bits)
+    dec = _decode_int8(enc, 256)
+    lay = TrellisLayout.from_code_bits(256, code_bits)
+    assert (enc.block_size, lay.block_size, enc.dtype, dec.dtype) == (
+        256,
+        256,
+        torch.bfloat16,
+        torch.bfloat16,
     )
-
-    layout = TrellisLayout.from_code_bits(256, code_bits)
-    assert encoded.block_size == layout.block_size == 256
-    assert encoded.dtype == torch.bfloat16
-    assert encoded.bitstreams.shape == (48, 4 * layout.bytes_per_block)
-    assert encoded.bitstreams.dtype == torch.uint8
-    assert encoded.block_scales.shape == (48, 4)
-    assert encoded.block_scales.dtype == torch.uint8
-    assert encoded.scale.shape == (48, 1)
-    assert encoded.scale.dtype == torch.float32
-    assert encoded.row_offsets is None
-    assert decoded.dtype == torch.bfloat16
-    assert _sqnr_db(weight, decoded.dequantize(torch.float32)) > min_sqnr_db
-    assert _sqnr_db(weight, encoded.dequantize(torch.float32)) > min_sqnr_db
+    assert (enc.bitstreams.shape, enc.bitstreams.dtype) == (
+        (48, 4 * lay.bytes_per_block),
+        torch.uint8,
+    )
+    assert (enc.block_scales.shape, enc.block_scales.dtype) == ((48, 4), torch.uint8)
+    assert (enc.scale.shape, enc.scale.dtype, enc.row_offsets) == ((48, 1), torch.float32, None)
+    assert _sqnr_db(weight, dec.dequantize(torch.float32)) > min_sqnr_db
+    assert _sqnr_db(weight, enc.dequantize(torch.float32)) > min_sqnr_db
 
 
 @pytest.mark.gpu
 @_nvidia
 def test_from_hp_encodes_outlier_rows() -> None:
-    generator = torch.Generator().manual_seed(2)
-    heterogeneous = torch.randn(8, 512, generator=generator) * 0.02
-    heterogeneous[:, 0:64] *= 4.0
-    heterogeneous[:, 256:320] *= 4.0
-    heterogeneous_cuda = heterogeneous.cuda()
-
-    heterogeneous_encoded = ConvRotTrellisTensor.from_hp(
-        heterogeneous_cuda, group_size=64, code_bits=4.5
+    gen, from_hp = torch.Generator().manual_seed(2), ConvRotTrellisTensor.from_hp
+    het = torch.randn(8, 512, generator=gen) * 0.02
+    het[:, 0:64] *= 4.0
+    het[:, 256:320] *= 4.0
+    het_cuda = het.cuda()
+    assert (
+        _sqnr_db(het_cuda, _decode_f32(from_hp(het_cuda, group_size=64, code_bits=4.5), 64)) > 22.0
     )
-    heterogeneous_decoded = decode_trellis_to_int8(
-        heterogeneous_encoded.bitstreams,
-        heterogeneous_encoded.block_scales,
-        heterogeneous_encoded.scale,
-        heterogeneous_encoded.row_offsets,
-        block_size=heterogeneous_encoded.block_size,
-        group_size=64,
-    ).dequantize(torch.float32)
-    assert _sqnr_db(heterogeneous_cuda, heterogeneous_decoded) > 22.0
 
-    h4_row = torch.tensor((1.0, 1.0, 1.0, -1.0)) / 2.0
-    h256_row = h4_row
-    for _ in range(3):
-        h256_row = torch.kron(h256_row, h4_row)
-    spike_row = torch.randn(4, 512, generator=generator) * 0.02
-    spike_row[:, :256] += 10.0 * 0.02 * h256_row
-    spike_cuda = spike_row.cuda()
-
-    spike_encoded = ConvRotTrellisTensor.from_hp(spike_cuda, group_size=256, code_bits=4.5)
-    spike_decoded = decode_trellis_to_int8(
-        spike_encoded.bitstreams,
-        spike_encoded.block_scales,
-        spike_encoded.scale,
-        spike_encoded.row_offsets,
-        block_size=spike_encoded.block_size,
-        group_size=256,
-    ).dequantize(torch.float32)
-    assert _sqnr_db(spike_cuda, spike_decoded) > 20.5
+    h4 = torch.tensor((1.0, 1.0, 1.0, -1.0)) / 2.0
+    h256 = torch.kron(torch.kron(torch.kron(h4, h4), h4), h4)
+    spike = torch.randn(4, 512, generator=gen) * 0.02
+    spike[:, :256] += 10.0 * 0.02 * h256
+    spike_cuda = spike.cuda()
+    assert (
+        _sqnr_db(spike_cuda, _decode_f32(from_hp(spike_cuda, group_size=256, code_bits=4.5), 256))
+        > 20.5
+    )
 
 
 @pytest.mark.gpu
 @_nvidia
-def test_row_encodings_are_independent_of_neighboring_rows() -> None:
-    # At group size 16 a lone impulse spreads over 16 of the block's 256 weights.
-    # Its peak seed exceeds its RMS seed, while a constant row has just one seed.
-    flat = torch.full((1, 256), 0.02, device="cuda")
-    impulse = torch.zeros_like(flat)
-    impulse[0, 0] = 1
-    flat_encoded, impulse_encoded = (
-        ConvRotTrellisTensor.from_hp(row, group_size=16, code_bits=4.0) for row in (flat, impulse)
+def test_from_hp_datafree_edge_cases() -> None:
+    """Verify row independence, zeros, empty rows, non-finite rejection, and 1e20 weights."""
+    from_hp = ConvRotTrellisTensor.from_hp
+    _assert_zero_large_and_indep(256, 16, 4.0, 4.5, 256, 3, 24.5, 3)
+
+    empty_w = torch.zeros(0, 256, device="cuda")
+    empty = from_hp(empty_w, group_size=16, code_bits=4.0)
+    empty_var = from_hp(empty_w, group_size=16, code_bits=torch.empty((0,), dtype=torch.float32))
+    assert (empty.bitstreams.shape, empty.row_offsets, empty.scale.shape) == (
+        (0, TrellisLayout.from_code_bits(256, 4.0).bytes_per_block),
+        None,
+        (0, 1),
     )
-    separate = (flat_encoded, impulse_encoded, flat_encoded)
-    mixed = ConvRotTrellisTensor.from_hp(
-        torch.cat((flat, impulse, flat)), group_size=16, code_bits=4.0
-    )
-
-    assert torch.equal(mixed.bitstreams, torch.cat([s.bitstreams for s in separate]))
-    assert torch.equal(mixed.block_scales, torch.cat([s.block_scales for s in separate]))
-    assert torch.equal(mixed.scale, torch.cat([s.scale for s in separate]))
-
-
-@pytest.mark.gpu
-@_nvidia
-def test_from_hp_encodes_zero_rows_and_no_rows() -> None:
-    weight = torch.zeros(3, 256, device="cuda")
-
-    encoded = ConvRotTrellisTensor.from_hp(weight, group_size=16, code_bits=4.0)
-    decoded = decode_trellis_to_int8(
-        encoded.bitstreams,
-        encoded.block_scales,
-        encoded.scale,
-        encoded.row_offsets,
-        block_size=encoded.block_size,
-        group_size=16,
-    ).dequantize(torch.float32)
-    empty = ConvRotTrellisTensor.from_hp(weight[:0], group_size=16, code_bits=4.0)
-    empty_var = ConvRotTrellisTensor.from_hp(
-        weight[:0], group_size=16, code_bits=torch.empty((0,), dtype=torch.float32)
-    )
-
-    assert bool(torch.isfinite(encoded.scale).all())
-    assert float(decoded.abs().max()) < 1e-5
-    assert empty.bitstreams.shape == (0, TrellisLayout.from_code_bits(256, 4.0).bytes_per_block)
-    assert empty.row_offsets is None
-    assert empty.scale.shape == (0, 1)
-    assert empty_var.bitstreams.shape == (0,)
+    assert (empty_var.bitstreams.shape, empty_var.scale.shape) == ((0,), (0, 1))
     assert empty_var.row_offsets is not None
-    assert empty_var.row_offsets.shape == (1,)
-    assert int(empty_var.row_offsets[0].item()) == 0
-    assert empty_var.scale.shape == (0, 1)
+    assert (empty_var.row_offsets.shape, int(empty_var.row_offsets[0].item())) == ((1,), 0)
 
-
-@pytest.mark.gpu
-@_nvidia
-def test_from_hp_rejects_non_finite_weights() -> None:
-    weight = torch.zeros(2, 256, device="cuda")
-    weight[1, 7] = float("nan")
-
-    with pytest.raises(ValueError, match="finite"):
-        ConvRotTrellisTensor.from_hp(weight, group_size=256, code_bits=4.0)
-    with pytest.raises(ValueError, match="finite"):
-        ConvRotTrellisTensor.from_hp(
-            weight, group_size=256, code_bits=torch.tensor([2.5, 4.5], dtype=torch.float32)
-        )
-
-
-@pytest.mark.gpu
-@_nvidia
-def test_from_hp_encodes_large_finite_weights_without_overflow() -> None:
-    weight = (torch.randn(8, 512, generator=torch.Generator().manual_seed(3)) * 1e20).cuda()
-
-    encoded = ConvRotTrellisTensor.from_hp(weight, group_size=256, code_bits=4.5)
-    decoded = decode_trellis_to_int8(
-        encoded.bitstreams,
-        encoded.block_scales,
-        encoded.scale,
-        encoded.row_offsets,
-        block_size=encoded.block_size,
-        group_size=256,
-    ).dequantize(torch.float32)
-
-    assert bool(torch.isfinite(encoded.scale).all())
-    assert bool(torch.isfinite(encoded.block_scales.float()).all())
-    assert bool(torch.isfinite(decoded).all())
-    assert _sqnr_db(weight, decoded) > 24.5
+    bad = torch.zeros(2, 256, device="cuda")
+    bad[1, 7] = float("nan")
+    for cb in (4.0, torch.tensor([2.5, 4.5], dtype=torch.float32)):
+        with pytest.raises(ValueError, match="finite"):
+            from_hp(bad, group_size=256, code_bits=cb)
 
 
 @pytest.mark.parametrize(
     ("cols", "block_size", "code_bits"),
     [
-        (512, None, 1.0),
-        (512, None, 1.5),
-        (512, None, 2.0),
-        (512, None, 4.5),
+        *((512, None, cb) for cb in (1.0, 1.5, 2.0, 4.5)),
         (512, 128, 1.5),
         (512, 128, 4.5),
         (512, 64, 1.0),
         (512, 64, 3.5),
-        (384, None, 1.0),
-        (384, None, 1.5),
-        (384, None, 2.0),
-        (384, None, 2.5),
-        (384, None, 3.0),
-        (384, None, 4.5),
-        (384, None, 6.0),
+        *((384, None, cb) for cb in (1.0, 1.5, 2.0, 2.5, 3.0, 4.5, 6.0)),
         (384, 64, 4.5),
     ],
 )
@@ -274,493 +275,279 @@ def test_from_hp_encodes_large_finite_weights_without_overflow() -> None:
 def test_from_hp_explicit_block_size_and_uniform_tensor_code_bits(
     cols: int, block_size: int | None, code_bits: float
 ) -> None:
-    weight = (torch.randn(4, cols, generator=torch.Generator().manual_seed(cols)) * 0.02).cuda()
-    weight = weight.to(torch.bfloat16)
-
-    scalar_enc = ConvRotTrellisTensor.from_hp(
-        weight, group_size=64, code_bits=code_bits, block_size=block_size
+    weight, from_hp = (
+        _randn_w((4, cols), cols, out_dtype=torch.bfloat16),
+        ConvRotTrellisTensor.from_hp,
     )
-    tensor_enc = ConvRotTrellisTensor.from_hp(
-        weight,
-        group_size=64,
-        code_bits=torch.full((4,), code_bits, dtype=torch.float32),
-        block_size=block_size,
+    s_enc = from_hp(weight, group_size=64, code_bits=code_bits, block_size=block_size)
+    t_enc = from_hp(
+        weight, group_size=64, code_bits=torch.full((4,), code_bits), block_size=block_size
     )
-
-    expected_block = resolve_block_size(cols) if block_size is None else block_size
-    expected_layout = TrellisLayout.from_code_bits(expected_block, code_bits)
-    assert scalar_enc.block_size == expected_block
-    assert scalar_enc.block_scales.shape == (4, cols // expected_block)
-    assert scalar_enc.bitstreams.shape == (
-        4,
-        (cols // expected_block) * expected_layout.bytes_per_block,
+    exp_bs = resolve_block_size(cols) if block_size is None else block_size
+    exp_lay = TrellisLayout.from_code_bits(exp_bs, code_bits)
+    assert (s_enc.block_size, s_enc.block_scales.shape, s_enc.row_offsets) == (
+        exp_bs,
+        (4, cols // exp_bs),
+        None,
     )
-    assert scalar_enc.row_offsets is None
-    assert tensor_enc.row_offsets is not None
-    assert torch.equal(scalar_enc.bitstreams.reshape(-1), tensor_enc.bitstreams)
-    assert torch.equal(scalar_enc.block_scales, tensor_enc.block_scales)
-    assert torch.equal(scalar_enc.scale, tensor_enc.scale)
+    assert s_enc.bitstreams.shape == (4, (cols // exp_bs) * exp_lay.bytes_per_block)
+    assert t_enc.row_offsets is not None
+    assert torch.equal(s_enc.bitstreams.reshape(-1), t_enc.bitstreams)
+    assert torch.equal(s_enc.block_scales, t_enc.block_scales)
+    assert torch.equal(s_enc.scale, t_enc.scale)
     assert torch.equal(
-        tensor_enc.row_offsets.cpu(),
-        torch.arange(5, dtype=torch.int32) * expected_layout.bytes_per_block,
+        t_enc.row_offsets.cpu(), torch.arange(5, dtype=torch.int32) * exp_lay.bytes_per_block
     )
 
 
-@pytest.mark.parametrize(
-    ("weight", "group_size", "code_bits", "block_size", "message"),
-    [
-        (torch.zeros(2, 256), 256, 4.5, None, "NVIDIA CUDA device"),
-        (torch.zeros(2, 256, 3, 1), 256, 4.5, None, "2-D or 3-D"),
-        (torch.zeros(2, 256, dtype=torch.float64), 256, 4.5, None, "float64"),
-        (torch.zeros(2, 320), 256, 4.5, None, "not divisible by group size 256"),
-        (torch.zeros(2, 256), 32, 4.5, None, "group size must be one of"),
-        (torch.zeros(2, 256), 256, 0.5, None, "code_bits for block size 256"),
-        (torch.zeros(2, 256), 256, 4.3, None, "code_bits for block size 256"),
-        (torch.zeros(2, 256), 256, 1.0, 16, "code_bits for block size 16"),
-        (torch.zeros(2, 256), 256, 2.5, 16, "code_bits for block size 16"),
-        (torch.zeros(2, 256), 256, 1.5, 32, "code_bits for block size 32"),
-        (torch.zeros(2, 256), 256, 3.5, 32, "code_bits for block size 32"),
-        (torch.zeros(2, 320), 64, 4.0, 128, "positive multiple of block_size 128"),
-        (torch.zeros(2, 0), 64, 4.0, 64, "positive multiple of block_size 64"),
-        (torch.zeros(2, 0), 64, 4.0, None, "positive multiple of 16"),
-    ],
-)
-def test_from_hp_validates_its_arguments(
-    weight: torch.Tensor,
-    group_size: int,
-    code_bits: float,
-    block_size: int | None,
-    message: str,
-) -> None:
-    with pytest.raises(ValueError, match=message):
-        ConvRotTrellisTensor.from_hp(
-            weight, group_size=group_size, code_bits=code_bits, block_size=block_size
-        )
+def test_from_hp_validates_arguments() -> None:
+    """Validate device, rank, dtype, divisibility, block/group sizes, and code_bits inputs."""
+    w2, w4 = torch.zeros(2, 256), torch.zeros(4, 256)
+
+    def _bad(
+        msg: str,
+        w: _T = w2,
+        *,
+        gs: int = 256,
+        cb: object = 4.5,
+        bs: int | None = None,
+        exc: type[Exception] = ValueError,
+    ) -> None:
+        with pytest.raises(exc, match=msg):
+            ConvRotTrellisTensor.from_hp(w, group_size=gs, code_bits=cb, block_size=bs)  # type: ignore[arg-type]
+
+    _bad("NVIDIA CUDA device")
+    _bad("2-D or 3-D", torch.zeros(2, 256, 3, 1))
+    _bad("float64", torch.zeros(2, 256, dtype=torch.float64))
+    _bad("not divisible by group size 256", torch.zeros(2, 320))
+    _bad("group size must be one of", gs=32)
+    for cb, bs, eb in (
+        (0.5, None, 256),
+        (4.3, None, 256),
+        (1.0, 16, 16),
+        (2.5, 16, 16),
+        (1.5, 32, 32),
+        (3.5, 32, 32),
+    ):
+        _bad(f"code_bits for block size {eb}", cb=cb, bs=bs)
+    _bad("positive multiple of block_size 128", torch.zeros(2, 320), gs=64, cb=4.0, bs=128)
+    _bad("positive multiple of block_size 64", torch.zeros(2, 0), gs=64, cb=4.0, bs=64)
+    _bad("positive multiple of 16", torch.zeros(2, 0), gs=64, cb=4.0)
+    for cb in (True, "4.5"):
+        _bad("real number or torch.Tensor", w4, cb=cb, exc=TypeError)
+    for cb in (torch.tensor(4.5), torch.full((3,), 4.5), torch.full((4, 1), 4.5)):
+        _bad(r"must have shape \(4,\)", w4, cb=cb)
+    _bad(r"must have shape \(2, 4\)", torch.zeros(2, 4, 256), cb=torch.full((4,), 4.5))
+    for cb in (
+        torch.ones((4,), dtype=torch.bool),
+        torch.full((4,), 4.0 + 0j, dtype=torch.complex64),
+    ):
+        _bad("real numeric dtype", w4, cb=cb)
+    _bad("meta device", w4, cb=torch.empty((4,), device="meta"))
+    for v in (float("nan"), float("inf")):
+        _bad("must be finite", w4, cb=torch.tensor([4.0, v, 4.0, 4.0]))
+    _bad("code_bits for block size 256", w4, cb=torch.tensor([2.0, 4.3, 4.5, 6.0]))
+    _bad("code_bits for block size 16", w4, cb=torch.tensor([2, 3, 4, 6], dtype=torch.int32), bs=16)
+    _bad("code_bits for block size 256", w4, cb=torch.tensor([2, 7, 4, 6], dtype=torch.int32))
 
 
-@pytest.mark.parametrize(
-    ("weight_shape", "code_bits", "block_size", "exc", "message"),
-    [
-        ((4, 256), True, None, TypeError, "code_bits must be a real number or torch.Tensor"),
-        ((4, 256), "4.5", None, TypeError, "code_bits must be a real number or torch.Tensor"),
-        ((4, 256), torch.tensor(4.5), None, ValueError, r"must have shape \(4,\)"),
-        ((4, 256), torch.full((3,), 4.5), None, ValueError, r"must have shape \(4,\)"),
-        ((4, 256), torch.full((4, 1), 4.5), None, ValueError, r"must have shape \(4,\)"),
-        ((2, 4, 256), torch.full((4,), 4.5), None, ValueError, r"must have shape \(2, 4\)"),
-        (
-            (4, 256),
-            torch.ones((4,), dtype=torch.bool),
-            None,
-            ValueError,
-            "real numeric dtype",
-        ),
-        (
-            (4, 256),
-            torch.full((4,), 4.0 + 0j, dtype=torch.complex64),
-            None,
-            ValueError,
-            "real numeric dtype",
-        ),
-        (
-            (4, 256),
-            torch.empty((4,), device="meta"),
-            None,
-            ValueError,
-            "meta device",
-        ),
-        (
-            (4, 256),
-            torch.tensor([4.0, float("nan"), 4.0, 4.0]),
-            None,
-            ValueError,
-            "must be finite",
-        ),
-        (
-            (4, 256),
-            torch.tensor([4.0, float("inf"), 4.0, 4.0]),
-            None,
-            ValueError,
-            "must be finite",
-        ),
-        (
-            (4, 256),
-            torch.tensor([2.0, 4.3, 4.5, 6.0]),
-            None,
-            ValueError,
-            "code_bits for block size 256",
-        ),
-        (
-            (4, 256),
-            torch.tensor([2, 3, 4, 6], dtype=torch.int32),
-            16,
-            ValueError,
-            "code_bits for block size 16",
-        ),
-        (
-            (4, 256),
-            torch.tensor([2, 7, 4, 6], dtype=torch.int32),
-            None,
-            ValueError,
-            "code_bits for block size 256",
-        ),
-    ],
-)
-def test_from_hp_validates_code_bits_tensor_arguments(
-    weight_shape: tuple[int, ...],
-    code_bits: object,
-    block_size: int | None,
-    exc: type[Exception],
-    message: str,
-) -> None:
-    weight = torch.zeros(weight_shape)
-    with pytest.raises(exc, match=message):
-        ConvRotTrellisTensor.from_hp(
-            weight,
-            group_size=256,
-            code_bits=code_bits,  # type: ignore[arg-type]
-            block_size=block_size,
-        )
+def test_trellis_hessian_and_from_hp_hessian_validation() -> None:
+    """Validate TrellisHessian construction, factorization inputs, and from_hp Hessian checks."""
+    vh, mh, w4 = torch.eye(256), torch.empty((256, 256), device="meta"), torch.zeros(4, 256)
+    fh = TrellisHessian.from_hessian
+    factor = fh(vh, group_size=256, block_size=256)
+    w_grp, w_blk = fh(vh, group_size=64, block_size=256), fh(vh, group_size=256, block_size=128)
 
+    def _bad_h(msg: str, h: object = vh, exc: type[Exception] = ValueError, **kw: Any) -> None:
+        with pytest.raises(exc, match=msg):
+            fh(h, **{"group_size": 64, **kw})  # type: ignore[arg-type]
 
-def _regular_hadamard_block(size: int, dtype: torch.dtype) -> torch.Tensor:
-    h4 = torch.tensor(
-        ((1, 1, 1, -1), (1, 1, -1, 1), (1, -1, 1, 1), (-1, 1, 1, 1)),
-        dtype=dtype,
-    )
-    mat = h4
-    cur = 4
-    while cur < size:
-        mat = torch.kron(mat, h4)
-        cur *= 4
-    return mat / math.sqrt(size)
+    def _bad_ctor(msg: str, fb: object, exc: type[Exception] = ValueError) -> None:
+        with pytest.raises(exc, match=msg):
+            TrellisHessian(fb, group_size=64, block_size=256)  # type: ignore[arg-type]
 
+    def _bad_hp(msg: str, exc: type[Exception] = ValueError, **kw: Any) -> None:
+        with pytest.raises(exc, match=msg):
+            ConvRotTrellisTensor.from_hp(w4, group_size=256, code_bits=4.5, **kw)
 
-def _rotate_groups_ref(value: torch.Tensor, group_size: int) -> torch.Tensor:
-    mat = _regular_hadamard_block(group_size, value.dtype).to(value.device)
-    features = value.shape[-1]
-    return torch.matmul(value.reshape(-1, features // group_size, group_size), mat).reshape(
-        value.shape
-    )
-
-
-def _correlated_hessian(
-    cols: int,
-    *,
-    num_samples: int = 2048,
-    seed: int = 11,
-    device: torch.device | str = "cpu",
-) -> tuple[torch.Tensor, torch.Tensor]:
-    generator = torch.Generator().manual_seed(seed)
-    chunks = [torch.randn((num_samples, 256), generator=generator)]
-    for _ in range(1, (cols + 255) // 256):
-        chunks.append(
-            0.85 * chunks[-1] + 0.52 * torch.randn((num_samples, 256), generator=generator)
-        )
-    activations = torch.cat(chunks, dim=1)[:, :cols].to(device=device)
-    hessian = (activations.T @ activations) / num_samples
-    return hessian, activations
+    _bad_h(r"torch\.Tensor", "invalid", TypeError)
+    _bad_ctor(r"torch\.Tensor", "invalid", TypeError)
+    _bad_h("meta", mh)
+    _bad_h("meta", device="meta")
+    _bad_ctor("meta", mh)
+    _bad_h("group size", group_size=32)
+    _bad_h("power of two in", block_size=512)
+    _bad_h("divisible by group size", torch.eye(320), group_size=256)
+    _bad_h("divisible by block size", torch.eye(320), block_size=128)
+    _bad_h("square 2-D", torch.ones(256, 128))
+    _bad_h("floating-point dtype", torch.ones(256, 256, dtype=torch.int8))
+    _bad_h("non-negative", damping=-0.01)
+    _bad_h("real scalar", exc=TypeError, damping=True)
+    _bad_h("finite", torch.full((256, 256), float("nan")))
+    _bad_h("not positive definite", -torch.eye(256), damping=0.01)
+    _bad_ctor("contiguous float32", torch.eye(256, dtype=torch.float64))
+    _bad_ctor("contiguous float32", torch.eye(256).t())
+    _bad_hp("hessian_damping requires hessian", hessian_damping=0.01)
+    _bad_hp("cannot be passed with a pre-factored", hessian=factor, hessian_damping=0.01)
+    _bad_hp(r"torch\.Tensor, TrellisHessian, or None", TypeError, hessian="invalid")
+    _bad_hp(r"trellis Hessian shape .* does not match", hessian=torch.eye(512))
+    _bad_hp("group_size 64 does not match 256", hessian=w_grp)
+    _bad_hp("block_size 128 does not match 256", hessian=w_blk)
+    _bad_hp("meta", hessian=mh)
 
 
 @pytest.mark.parametrize(("group_size", "cols"), [(16, 512), (64, 448), (256, 512)])
 def test_trellis_hessian_structure_and_factorization_identity(group_size: int, cols: int) -> None:
-    generator = torch.Generator().manual_seed(group_size + cols)
-    x = torch.randn(cols + 64, cols, generator=generator, dtype=torch.float64)
+    gen = torch.Generator().manual_seed(group_size + cols)
+    x = torch.randn(cols + 64, cols, generator=gen, dtype=torch.float64)
     hessian = (x.T @ x) / x.shape[0]
     factor = TrellisHessian.from_hessian(hessian.float(), group_size=group_size, damping=0.01)
 
-    expected_block = resolve_block_size(cols)
-    assert factor.group_size == group_size
-    assert factor.block_size == expected_block
+    exp_bs = resolve_block_size(cols)
+    assert (factor.group_size, factor.block_size, factor.feedback.dtype, factor.feedback.shape) == (
+        group_size,
+        exp_bs,
+        torch.float32,
+        (cols, cols),
+    )
     assert factor.damping == pytest.approx(0.01)
-    assert factor.feedback.dtype is torch.float32
     assert factor.feedback.is_contiguous()
-    assert factor.feedback.shape == (cols, cols)
     assert factor.to("cpu") is factor
 
-    eye_block = torch.eye(expected_block, dtype=torch.float32)
-    blocks = cols // expected_block
-    for b in range(blocks):
-        s, e = b * expected_block, (b + 1) * expected_block
-        torch.testing.assert_close(factor.feedback[s:e, s:e], eye_block, atol=1e-6, rtol=1e-6)
-        if e < cols:
-            assert float(factor.feedback[s:e, e:].abs().max()) == 0.0
-
-    # Verify feedback[e:, s:e] @ L[s:e, s:e] == L[e:, s:e] and algebraic update cancellation.
-    h_rot = _rotate_groups_ref(_rotate_groups_ref(hessian, group_size).t(), group_size)
+    eye_block, blocks = torch.eye(exp_bs, dtype=torch.float32), cols // exp_bs
+    h_rot = rotate_groups(rotate_groups(hessian, group_size).t(), group_size)
     h_rot = 0.5 * (h_rot + h_rot.t())
     h_rot.diagonal().add_(factor.damping * float(h_rot.diagonal().mean().item()))
     l_chol = torch.linalg.cholesky(h_rot).float()
-    for b in range(blocks - 1):
-        s, e = b * expected_block, (b + 1) * expected_block
-        torch.testing.assert_close(
-            factor.feedback[e:, s:e] @ l_chol[s:e, s:e], l_chol[e:, s:e], atol=1e-4, rtol=1e-4
-        )
+    for b in range(blocks):
+        s, e = b * exp_bs, (b + 1) * exp_bs
+        assert_close(factor.feedback[s:e, s:e], eye_block, atol=1e-6, rtol=1e-6)
+        if e < cols:
+            assert float(factor.feedback[s:e, e:].abs().max()) == 0.0
+            assert_close(
+                factor.feedback[e:, s:e] @ l_chol[s:e, s:e], l_chol[e:, s:e], atol=1e-4, rtol=1e-4
+            )
 
-    w_orig = torch.randn(12, cols, generator=generator, dtype=torch.float32)
-    w_work = w_orig.clone()
-    w_targets = torch.empty_like(w_orig)
-    w_hat = torch.empty_like(w_orig)
+    w_orig = torch.randn(12, cols, generator=gen, dtype=torch.float32)
+    w_work, w_targets, w_hat = w_orig.clone(), torch.empty_like(w_orig), torch.empty_like(w_orig)
     for b in range(blocks - 1, -1, -1):
-        s, e = b * expected_block, (b + 1) * expected_block
+        s, e = b * exp_bs, (b + 1) * exp_bs
         w_targets[:, s:e] = w_work[:, s:e]
         w_hat[:, s:e] = w_targets[:, s:e] if b < blocks - 1 else (w_targets[:, s:e] * 0.9)
         if b > 0:
             w_work[:, :s].addmm_(w_orig[:, s:e] - w_hat[:, s:e], factor.feedback[s:e, :s])
-    torch.testing.assert_close(
-        (w_orig - w_hat) @ factor.feedback, w_targets - w_hat, atol=1e-4, rtol=1e-4
-    )
+    assert_close((w_orig - w_hat) @ factor.feedback, w_targets - w_hat, atol=1e-4, rtol=1e-4)
 
 
 def test_trellis_hessian_scale_invariance_psd_and_zero_fallback() -> None:
-    generator = torch.Generator().manual_seed(7)
-    x = torch.randn(64, 512, generator=generator)
+    x = torch.randn(64, 512, generator=torch.Generator().manual_seed(7))
     psd = (x.T @ x) / x.shape[0]
-    spd = psd + 0.1 * torch.eye(512)
+    spd, fh = psd + 0.1 * torch.eye(512), TrellisHessian.from_hessian
 
-    base = TrellisHessian.from_hessian(spd, group_size=64, damping=0.01)
-    scaled = TrellisHessian.from_hessian(spd * 100.0, group_size=64, damping=0.01)
-    torch.testing.assert_close(base.feedback, scaled.feedback, atol=1e-5, rtol=1e-5)
-
+    assert_close(
+        fh(spd, group_size=64, damping=0.01).feedback,
+        fh(spd * 100.0, group_size=64, damping=0.01).feedback,
+        atol=1e-5,
+        rtol=1e-5,
+    )
     assert TrellisHessian(torch.eye(256), group_size=256, block_size=256).damping == pytest.approx(
         0.1
     )
-    default_factor = TrellisHessian.from_hessian(spd, group_size=64)
-    explicit_default = TrellisHessian.from_hessian(spd, group_size=64, damping=0.1)
-    assert default_factor.damping == pytest.approx(0.1)
-    assert torch.equal(default_factor.feedback, explicit_default.feedback)
+    default_f, explicit_f = fh(spd, group_size=64), fh(spd, group_size=64, damping=0.1)
+    assert default_f.damping == pytest.approx(0.1)
+    assert torch.equal(default_f.feedback, explicit_f.feedback)
 
-    # Undamped rank-deficient PSD matrix fails Cholesky; positive damping retries cleanly.
     with pytest.raises(ValueError, match="not positive definite"):
-        TrellisHessian.from_hessian(psd, group_size=64, damping=0.0)
-    slightly_indef = psd - 2e-5 * float(psd.diagonal().mean().item()) * torch.eye(512)
-    escalated = TrellisHessian.from_hessian(slightly_indef, group_size=64, damping=1e-5)
-    assert escalated.damping > 1e-5
+        fh(psd, group_size=64, damping=0.0)
+    indef = psd - 2e-5 * float(psd.diagonal().mean().item()) * torch.eye(512)
+    assert fh(indef, group_size=64, damping=1e-5).damping > 1e-5
 
-    zeros = TrellisHessian.from_hessian(torch.zeros(256, 256), group_size=256, damping=0.01)
+    zeros = fh(torch.zeros(256, 256), group_size=256, damping=0.01)
     assert zeros.damping == pytest.approx(0.01)
-    torch.testing.assert_close(zeros.feedback, torch.eye(256))
+    assert_close(zeros.feedback, torch.eye(256))
 
     huge = torch.eye(256, dtype=torch.float64) * 1e308
     huge_ref = huge.clone()
-    huge_factor = TrellisHessian.from_hessian(huge, group_size=256)
-    torch.testing.assert_close(huge_factor.feedback, torch.eye(256))
+    assert_close(fh(huge, group_size=256).feedback, torch.eye(256))
     assert torch.equal(huge, huge_ref)
-
-    tiny = torch.eye(256, dtype=torch.float64) * 1e-200
-    tiny_factor = TrellisHessian.from_hessian(tiny, group_size=256)
-    torch.testing.assert_close(tiny_factor.feedback, torch.eye(256))
+    assert_close(
+        fh(torch.eye(256, dtype=torch.float64) * 1e-200, group_size=256).feedback, torch.eye(256)
+    )
 
     eye_256 = torch.eye(256, dtype=torch.float64)
     ill_spd = torch.zeros((512, 512), dtype=torch.float64)
     ill_spd[:256, :256] = 1e-80 * eye_256
-    ill_spd[256:, :256] = 1e-40 * eye_256
-    ill_spd[:256, 256:] = 1e-40 * eye_256
+    ill_spd[256:, :256] = ill_spd[:256, 256:] = 1e-40 * eye_256
     ill_spd[256:, 256:] = 2.0 * eye_256
     with pytest.raises(ValueError, match="overflowed float32"):
-        TrellisHessian.from_hessian(ill_spd, group_size=256, damping=0.0)
-
-
-def test_trellis_hessian_validation() -> None:
-    with pytest.raises(TypeError, match=r"torch\.Tensor"):
-        TrellisHessian.from_hessian("invalid", group_size=64)  # type: ignore[arg-type]
-    with pytest.raises(TypeError, match=r"torch\.Tensor"):
-        TrellisHessian("invalid", group_size=64, block_size=256)  # type: ignore[arg-type]
-
-    valid_h = torch.eye(256)
-    meta_h = torch.empty((256, 256), device="meta")
-    with pytest.raises(ValueError, match="meta"):
-        TrellisHessian.from_hessian(meta_h, group_size=64)
-    with pytest.raises(ValueError, match="meta"):
-        TrellisHessian.from_hessian(valid_h, group_size=64, device="meta")
-    with pytest.raises(ValueError, match="meta"):
-        TrellisHessian(meta_h, group_size=64, block_size=256)
-    with pytest.raises(ValueError, match="group size"):
-        TrellisHessian.from_hessian(valid_h, group_size=32)
-    with pytest.raises(ValueError, match="power of two in"):
-        TrellisHessian.from_hessian(valid_h, group_size=64, block_size=512)
-    with pytest.raises(ValueError, match="divisible by group size"):
-        TrellisHessian.from_hessian(torch.eye(320), group_size=256)
-    with pytest.raises(ValueError, match="divisible by block size"):
-        TrellisHessian.from_hessian(torch.eye(320), group_size=64, block_size=128)
-    with pytest.raises(ValueError, match="square 2-D"):
-        TrellisHessian.from_hessian(torch.ones(256, 128), group_size=64)
-    with pytest.raises(ValueError, match="floating-point dtype"):
-        TrellisHessian.from_hessian(torch.ones(256, 256, dtype=torch.int8), group_size=64)
-    with pytest.raises(ValueError, match="non-negative"):
-        TrellisHessian.from_hessian(valid_h, group_size=64, damping=-0.01)
-    with pytest.raises(TypeError, match="real scalar"):
-        TrellisHessian.from_hessian(valid_h, group_size=64, damping=True)
-    with pytest.raises(ValueError, match="finite"):
-        TrellisHessian.from_hessian(torch.full((256, 256), float("nan")), group_size=64)
-    with pytest.raises(ValueError, match="not positive definite"):
-        TrellisHessian.from_hessian(-torch.eye(256), group_size=64, damping=0.01)
-
-    with pytest.raises(ValueError, match="contiguous float32"):
-        TrellisHessian(torch.eye(256, dtype=torch.float64), group_size=64, block_size=256)
-    with pytest.raises(ValueError, match="contiguous float32"):
-        TrellisHessian(torch.eye(256).t(), group_size=64, block_size=256)
-
-
-def test_from_hp_hessian_validation() -> None:
-    valid_h = torch.eye(256)
-    weight = torch.zeros(4, 256)
-    factor = TrellisHessian.from_hessian(valid_h, group_size=256, block_size=256)
-    with pytest.raises(ValueError, match="hessian_damping requires hessian"):
-        ConvRotTrellisTensor.from_hp(weight, group_size=256, code_bits=4.5, hessian_damping=0.01)
-    with pytest.raises(ValueError, match="cannot be passed with a pre-factored"):
-        ConvRotTrellisTensor.from_hp(
-            weight, group_size=256, code_bits=4.5, hessian=factor, hessian_damping=0.01
-        )
-    with pytest.raises(TypeError, match=r"torch\.Tensor, TrellisHessian, or None"):
-        ConvRotTrellisTensor.from_hp(
-            weight,
-            group_size=256,
-            code_bits=4.5,
-            hessian="invalid",  # type: ignore[arg-type]
-        )
-    with pytest.raises(ValueError, match=r"trellis Hessian shape .* does not match"):
-        ConvRotTrellisTensor.from_hp(weight, group_size=256, code_bits=4.5, hessian=torch.eye(512))
-    wrong_group = TrellisHessian.from_hessian(valid_h, group_size=64, block_size=256)
-    with pytest.raises(ValueError, match="group_size 64 does not match 256"):
-        ConvRotTrellisTensor.from_hp(weight, group_size=256, code_bits=4.5, hessian=wrong_group)
-    wrong_block = TrellisHessian.from_hessian(valid_h, group_size=256, block_size=128)
-    with pytest.raises(ValueError, match="block_size 128 does not match 256"):
-        ConvRotTrellisTensor.from_hp(weight, group_size=256, code_bits=4.5, hessian=wrong_block)
-    with pytest.raises(ValueError, match="meta"):
-        ConvRotTrellisTensor.from_hp(
-            weight,
-            group_size=256,
-            code_bits=4.5,
-            hessian=torch.empty((256, 256), device="meta"),
-        )
+        fh(ill_spd, group_size=256, damping=0.0)
 
 
 @pytest.mark.parametrize(
-    ("code_bits", "min_gain_db"),
-    [(1.0, 0.8), (1.5, 1.2), (2.0, 1.5), (2.5, 2.0), (4.0, 2.0)],
+    ("code_bits", "min_gain_db"), [(1.0, 0.8), (1.5, 1.2), (2.0, 1.5), (2.5, 2.0), (4.0, 2.0)]
 )
 @pytest.mark.gpu
 @_nvidia
 def test_from_hp_ldlq_improves_correlated_output_sqnr(code_bits: float, min_gain_db: float) -> None:
-    cols, group_size = 1024, 256
-    hessian_cpu, activations_cpu = _correlated_hessian(cols, seed=40 + int(code_bits * 10))
-    hessian = hessian_cpu.cuda()
-    activations = activations_cpu.cuda()
-    weight = (torch.randn(128, cols, generator=torch.Generator().manual_seed(5)) * 0.02).cuda()
-    weight = weight.to(torch.bfloat16)
+    cols, gs, from_hp = 1024, 256, ConvRotTrellisTensor.from_hp
+    h_cpu, act_cpu = _correlated_hessian(cols, seed=40 + int(code_bits * 10))
+    hessian, act = h_cpu.cuda(), act_cpu.cuda()
+    weight = _randn_w((128, cols), 5, out_dtype=torch.bfloat16)
 
-    datafree = ConvRotTrellisTensor.from_hp(weight, group_size=group_size, code_bits=code_bits)
-    pre_factored = TrellisHessian.from_hessian(hessian, group_size=group_size)
-    assert pre_factored.damping == pytest.approx(0.1)
-    ldlq_pre = ConvRotTrellisTensor.from_hp(
-        weight, group_size=group_size, code_bits=code_bits, hessian=pre_factored
-    )
-    ldlq_raw = ConvRotTrellisTensor.from_hp(
-        weight, group_size=group_size, code_bits=code_bits, hessian=hessian
-    )
-    ldlq_cpu_h = ConvRotTrellisTensor.from_hp(
-        weight, group_size=group_size, code_bits=code_bits, hessian=hessian_cpu
-    )
-
-    for other in (ldlq_raw, ldlq_cpu_h):
-        assert torch.equal(ldlq_pre.bitstreams, other.bitstreams)
-        assert torch.equal(ldlq_pre.block_scales, other.block_scales)
-        assert torch.equal(ldlq_pre.scale, other.scale)
+    datafree = from_hp(weight, group_size=gs, code_bits=code_bits)
+    pre_f = TrellisHessian.from_hessian(hessian, group_size=gs)
+    assert pre_f.damping == pytest.approx(0.1)
+    ldlq_pre = from_hp(weight, group_size=gs, code_bits=code_bits, hessian=pre_f)
+    for h_in in (hessian, h_cpu):
+        _assert_enc_eq(
+            ldlq_pre,
+            from_hp(weight, group_size=gs, code_bits=code_bits, hessian=h_in),
+            row_off=True,
+        )
         assert ldlq_pre.row_offsets is None
-        assert other.row_offsets is None
 
-    ref_out = F.linear(activations, weight.float())
-    df_w = decode_trellis_to_int8(
-        datafree.bitstreams,
-        datafree.block_scales,
-        datafree.scale,
-        datafree.row_offsets,
-        block_size=datafree.block_size,
-        group_size=group_size,
-    ).dequantize(torch.float32)
-    ldlq_w = decode_trellis_to_int8(
-        ldlq_pre.bitstreams,
-        ldlq_pre.block_scales,
-        ldlq_pre.scale,
-        ldlq_pre.row_offsets,
-        block_size=ldlq_pre.block_size,
-        group_size=group_size,
-    ).dequantize(torch.float32)
-
-    df_sqnr = _sqnr_db(ref_out, F.linear(activations, df_w))
-    ldlq_sqnr = _sqnr_db(ref_out, F.linear(activations, ldlq_w))
-    assert ldlq_sqnr - df_sqnr > min_gain_db
+    ref_out = F.linear(act, weight.float())
+    assert (
+        _sqnr_db(ref_out, F.linear(act, _decode_f32(ldlq_pre)))
+        - _sqnr_db(ref_out, F.linear(act, _decode_f32(datafree)))
+        > min_gain_db
+    )
 
 
 @pytest.mark.gpu
 @_nvidia
 def test_from_hp_ldlq_variable_rows_mixed_rates() -> None:
-    cols, group_size = 1024, 256
-    blocks = cols // 256
-    hessian_cpu, activations_cpu = _correlated_hessian(cols, seed=99)
-    activations = activations_cpu.cuda()
-    weight = (
-        torch.randn(32, cols, generator=torch.Generator().manual_seed(101), dtype=torch.bfloat16)
-        * 0.02
-    ).cuda()
-    factor = TrellisHessian.from_hessian(hessian_cpu, group_size=group_size, device="cuda")
+    cols, gs, blocks, from_hp = 1024, 256, 4, ConvRotTrellisTensor.from_hp
+    h_cpu, act_cpu = _correlated_hessian(cols, seed=99)
+    act, weight = act_cpu.cuda(), _randn_w((32, cols), 101, gen_dtype=torch.bfloat16)
+    factor = TrellisHessian.from_hessian(h_cpu, group_size=gs, device="cuda")
 
-    # Interleaved mixed code_bits across rows (including 1.0 & 1.5 bpw), passed on CPU and GPU.
-    rate_list = [
-        1.0 if i % 4 == 0 else (1.5 if i % 4 == 1 else (3.5 if i % 4 == 2 else 5.0))
-        for i in range(32)
-    ]
+    rate_list = [(1.0, 1.5, 3.5, 5.0)[i % 4] for i in range(32)]
     rates_cpu = torch.tensor(rate_list, dtype=torch.float32)
-    rates_gpu = rates_cpu.to(device="cuda", dtype=torch.bfloat16)
-
-    df_direct = ConvRotTrellisTensor.from_hp(weight, group_size=group_size, code_bits=rates_cpu)
-    h_direct = ConvRotTrellisTensor.from_hp(
-        weight, group_size=group_size, code_bits=rates_cpu, hessian=factor
+    df_direct = from_hp(weight, group_size=gs, code_bits=rates_cpu)
+    h_direct = from_hp(weight, group_size=gs, code_bits=rates_cpu, hessian=factor)
+    _assert_enc_eq(
+        h_direct,
+        from_hp(
+            weight, group_size=gs, code_bits=rates_cpu.to("cuda", torch.bfloat16), hessian=factor
+        ),
+        row_off=True,
     )
-    h_direct_gpu_rates = ConvRotTrellisTensor.from_hp(
-        weight, group_size=group_size, code_bits=rates_gpu, hessian=factor
-    )
-    assert torch.equal(h_direct.bitstreams, h_direct_gpu_rates.bitstreams)
-    assert torch.equal(h_direct.block_scales, h_direct_gpu_rates.block_scales)
-    assert torch.equal(h_direct.scale, h_direct_gpu_rates.scale)
-    assert torch.equal(h_direct.row_offsets, h_direct_gpu_rates.row_offsets)
 
-    expected_widths = [TrellisLayout.from_code_bits(256, r).bytes_per_block for r in rate_list]
-    expected_offsets = torch.zeros(len(rate_list) + 1, dtype=torch.int32)
-    expected_offsets[1:] = torch.tensor(expected_widths, dtype=torch.int32).cumsum(0)
-    assert torch.equal(h_direct.row_offsets.cpu(), expected_offsets)
-    assert h_direct.bitstreams.numel() == blocks * sum(expected_widths)
+    widths = [TrellisLayout.from_code_bits(256, r).bytes_per_block for r in rate_list]
+    exp_off = torch.zeros(len(rate_list) + 1, dtype=torch.int32)
+    exp_off[1:] = torch.tensor(widths, dtype=torch.int32).cumsum(0)
+    assert h_direct.row_offsets is not None
+    assert torch.equal(h_direct.row_offsets.cpu(), exp_off)
+    assert h_direct.bitstreams.numel() == blocks * sum(widths)
 
-    # Bit-exact parity against per-row uniform encoding for every row.
     for r_idx, rate in enumerate(rate_list):
-        single = ConvRotTrellisTensor.from_hp(
-            weight[r_idx : r_idx + 1], group_size=group_size, code_bits=rate, hessian=factor
-        )
-        byte_start = int(expected_offsets[r_idx].item()) * blocks
-        byte_end = int(expected_offsets[r_idx + 1].item()) * blocks
-        assert torch.equal(h_direct.bitstreams[byte_start:byte_end], single.bitstreams.reshape(-1))
-        assert torch.equal(h_direct.block_scales[r_idx : r_idx + 1], single.block_scales)
-        torch.testing.assert_close(
-            h_direct.scale[r_idx : r_idx + 1], single.scale, rtol=1e-6, atol=1e-9
-        )
+        single = from_hp(weight[r_idx : r_idx + 1], group_size=gs, code_bits=rate, hessian=factor)
+        b0, b1 = int(exp_off[r_idx].item()) * blocks, int(exp_off[r_idx + 1].item()) * blocks
+        _assert_row_eq(h_direct, single, b0, b1, slice(r_idx, r_idx + 1), None, close=True)
 
-    df_int8 = decode_trellis_to_int8(
-        df_direct.bitstreams,
-        df_direct.block_scales,
-        df_direct.scale,
-        df_direct.row_offsets,
-        block_size=256,
-        group_size=group_size,
-    )
-    h_int8 = decode_trellis_to_int8(
-        h_direct.bitstreams,
-        h_direct.block_scales,
-        h_direct.scale,
-        h_direct.row_offsets,
-        block_size=256,
-        group_size=group_size,
-    )
-    torch.testing.assert_close(
+    df_int8, h_int8 = _decode_int8(df_direct), _decode_int8(h_direct)
+    assert_close(
         h_direct.dequantize(torch.float32).cpu(),
         h_direct.cpu().dequantize(torch.float32),
         rtol=1e-5,
@@ -768,109 +555,76 @@ def test_from_hp_ldlq_variable_rows_mixed_rates() -> None:
     )
     assert _sqnr_db(h_direct.dequantize(torch.float32), h_int8.dequantize(torch.float32)) > 25.0
 
-    x_bf16 = activations[:16].to(torch.bfloat16)
-    ref_out = F.linear(x_bf16, weight)
-    df_out = F.linear(x_bf16, df_int8)
-    h_out = F.linear(x_bf16, h_direct)
-    assert _sqnr_db(ref_out, h_out) - _sqnr_db(ref_out, df_out) > 1.5
-    ref_low_m = F.linear(x_bf16[:4], weight)
-    df_low_m = F.linear(x_bf16[:4], df_int8)
-    h_low_m = F.linear(x_bf16[:4], h_direct)
-    assert _sqnr_db(ref_low_m, h_low_m) - _sqnr_db(ref_low_m, df_low_m) > 1.5
+    x_bf16 = act[:16].to(torch.bfloat16)
+    for x_in in (x_bf16, x_bf16[:4]):
+        ref_out = F.linear(x_in, weight)
+        assert (
+            _sqnr_db(ref_out, F.linear(x_in, h_direct)) - _sqnr_db(ref_out, F.linear(x_in, df_int8))
+            > 1.5
+        )
 
 
 @pytest.mark.gpu
 @_nvidia
 def test_from_hp_3d_variable_rows_and_shared_hessian() -> None:
-    num_slots, out_features, in_features = 3, 24, 512
-    blocks = in_features // 128
-    weight = (
-        torch.randn(
-            num_slots,
-            out_features,
-            in_features,
-            generator=torch.Generator().manual_seed(303),
-            dtype=torch.bfloat16,
-        )
-        * 0.02
-    ).cuda()
-    # Different row rate profiles AND different total byte sizes across slots.
-    rates = torch.empty((num_slots, out_features), dtype=torch.float32)
-    rates[0] = torch.tensor([2.0 if r % 2 == 0 else 3.5 for r in range(out_features)])
-    rates[1] = torch.tensor([4.5 if r < 12 else 6.0 for r in range(out_features)])
-    rates[2] = torch.tensor([2.5, 3.0, 4.0, 5.5] * (out_features // 4))
-
-    hessian_cpu, _ = _correlated_hessian(in_features, seed=304)
-    factor = TrellisHessian.from_hessian(hessian_cpu, group_size=64, block_size=128, device="cuda")
-
-    stacked_df = ConvRotTrellisTensor.from_hp(
-        weight, group_size=64, code_bits=rates, block_size=128
+    num_slots, out_f, in_f, from_hp = 3, 24, 512, ConvRotTrellisTensor.from_hp
+    weight = _randn_w((num_slots, out_f, in_f), 303, gen_dtype=torch.bfloat16)
+    rates = torch.stack(
+        [
+            torch.tensor([2.0 if r % 2 == 0 else 3.5 for r in range(out_f)]),
+            torch.tensor([4.5 if r < 12 else 6.0 for r in range(out_f)]),
+            torch.tensor([2.5, 3.0, 4.0, 5.5] * (out_f // 4)),
+        ]
     )
-    stacked_h = ConvRotTrellisTensor.from_hp(
-        weight, group_size=64, code_bits=rates, block_size=128, hessian=factor
-    )
-    stacked_raw_h = ConvRotTrellisTensor.from_hp(
-        weight, group_size=64, code_bits=rates.cuda(), block_size=128, hessian=hessian_cpu
-    )
-    assert torch.equal(stacked_h.bitstreams, stacked_raw_h.bitstreams)
-    assert torch.equal(stacked_h.block_scales, stacked_raw_h.block_scales)
-    assert torch.equal(stacked_h.scale, stacked_raw_h.scale)
-    assert torch.equal(stacked_h.row_offsets, stacked_raw_h.row_offsets)
-    assert stacked_h.slot_offsets is not None
-    assert stacked_raw_h.slot_offsets is not None
-    assert torch.equal(stacked_h.slot_offsets, stacked_raw_h.slot_offsets)
+    h_cpu, _ = _correlated_hessian(in_f, seed=304)
+    factor = TrellisHessian.from_hessian(h_cpu, group_size=64, block_size=128, device="cuda")
 
-    # Bit-exact parity against per-slot 2-D encoding (both data-free and with shared Hessian).
+    stacked_df = from_hp(weight, group_size=64, code_bits=rates, block_size=128)
+    stacked_h = from_hp(weight, group_size=64, code_bits=rates, block_size=128, hessian=factor)
+    stacked_raw = from_hp(
+        weight, group_size=64, code_bits=rates.cuda(), block_size=128, hessian=h_cpu
+    )
+    _assert_enc_eq(stacked_h, stacked_raw, row_off=True, slot_off=True)
+
     cursor = 0
     for s in range(num_slots):
-        per_slot_df = ConvRotTrellisTensor.from_hp(
-            weight[s], group_size=64, code_bits=rates[s], block_size=128
-        )
-        per_slot_h = ConvRotTrellisTensor.from_hp(
+        per_df = from_hp(weight[s], group_size=64, code_bits=rates[s], block_size=128)
+        per_h = from_hp(
             weight[s], group_size=64, code_bits=rates[s], block_size=128, hessian=factor
         )
-        nbytes = per_slot_h.bitstreams.numel()
-        assert stacked_df.slot_offsets is not None
-        assert int(stacked_df.slot_offsets[s].item()) == cursor
-        assert int(stacked_h.slot_offsets[s].item()) == cursor
-        assert torch.equal(stacked_df.bitstreams[cursor : cursor + nbytes], per_slot_df.bitstreams)
-        assert torch.equal(stacked_df.block_scales[s], per_slot_df.block_scales)
-        assert torch.equal(stacked_df.scale[s], per_slot_df.scale)
-        assert torch.equal(stacked_df.row_offsets[s], per_slot_df.row_offsets)
-        assert torch.equal(stacked_h.bitstreams[cursor : cursor + nbytes], per_slot_h.bitstreams)
-        assert torch.equal(stacked_h.block_scales[s], per_slot_h.block_scales)
-        assert torch.equal(stacked_h.scale[s], per_slot_h.scale)
-        assert torch.equal(stacked_h.row_offsets[s], per_slot_h.row_offsets)
+        nbytes = per_h.bitstreams.numel()
+        for stacked, per_slot in ((stacked_df, per_df), (stacked_h, per_h)):
+            assert stacked.slot_offsets is not None
+            assert stacked.row_offsets is not None
+            assert per_slot.row_offsets is not None
+            assert int(stacked.slot_offsets[s].item()) == cursor
+            _assert_row_eq(stacked, per_slot, cursor, cursor + nbytes, s, None)
+            assert torch.equal(stacked.row_offsets[s], per_slot.row_offsets)
         cursor += nbytes
-    assert stacked_h.bitstreams.numel() == cursor
-    assert stacked_h.block_scales.shape == (num_slots, out_features, blocks)
+    assert (stacked_h.bitstreams.numel(), stacked_h.block_scales.shape) == (
+        cursor,
+        (num_slots, out_f, in_f // 128),
+    )
 
-    # End-to-end MoE execution using variable-row 3-D encoded weights (int32 integer rates too).
-    w_up = (
-        torch.randn(2, 128, 256, generator=torch.Generator().manual_seed(305), dtype=torch.bfloat16)
-        * 0.02
-    ).cuda()
-    w_dn = (
-        torch.randn(2, 256, 64, generator=torch.Generator().manual_seed(306), dtype=torch.bfloat16)
-        * 0.02
-    ).cuda()
-    up_rates = torch.tensor(
+    up_r = torch.tensor(
         [[4 if r < 64 else 5 for r in range(128)], [3 if r % 2 == 0 else 6 for r in range(128)]],
         dtype=torch.int32,
     )
-    dn_rates = torch.tensor(
+    dn_r = torch.tensor(
         [
             [3.5 if r < 128 else 4.5 for r in range(256)],
             [4.0 if r % 2 == 0 else 5.0 for r in range(256)],
-        ],
-        dtype=torch.float32,
+        ]
     )
-    t_up = ConvRotTrellisTensor.from_hp(w_up, group_size=64, code_bits=up_rates)
-    t_dn = ConvRotTrellisTensor.from_hp(w_dn, group_size=64, code_bits=dn_rates)
+    t_up = from_hp(
+        _randn_w((2, 128, 256), 305, gen_dtype=torch.bfloat16), group_size=64, code_bits=up_r
+    )
+    t_dn = from_hp(
+        _randn_w((2, 256, 64), 306, gen_dtype=torch.bfloat16), group_size=64, code_bits=dn_r
+    )
     x = torch.randn(4, 256, device="cuda", dtype=torch.bfloat16)
     ids = torch.tensor([[0, 1], [1, 0], [0, 1], [1, 0]], device="cuda", dtype=torch.int64)
-    probs = torch.full((4, 2), 0.5, device="cuda", dtype=torch.bfloat16)
-    out = moe_ffn(x, t_up, t_dn, ids, probs)
+    out = moe_ffn(x, t_up, t_dn, ids, torch.full((4, 2), 0.5, device="cuda", dtype=torch.bfloat16))
     assert out.shape == x.shape
     assert torch.isfinite(out).all()
 
@@ -878,152 +632,64 @@ def test_from_hp_3d_variable_rows_and_shared_hessian() -> None:
 @pytest.mark.gpu
 @_nvidia
 def test_from_hp_ldlq_edge_cases() -> None:
-    # Single block (K == 256) has no earlier blocks, so Block-LDLQ matches data-free bit-exactly.
-    w_single = (
-        torch.randn(8, 256, generator=torch.Generator().manual_seed(201), dtype=torch.bfloat16)
-        * 0.02
-    ).cuda()
+    from_hp = ConvRotTrellisTensor.from_hp
+    w_single = _randn_w((8, 256), 201, gen_dtype=torch.bfloat16)
     h_single, _ = _correlated_hessian(256, seed=202, device="cuda")
-    s_df = ConvRotTrellisTensor.from_hp(w_single, group_size=256, code_bits=3.5)
-    s_h = ConvRotTrellisTensor.from_hp(w_single, group_size=256, code_bits=3.5, hessian=h_single)
-    assert torch.equal(s_df.bitstreams, s_h.bitstreams)
-    assert torch.equal(s_df.block_scales, s_h.block_scales)
-    assert torch.equal(s_df.scale, s_h.scale)
+    _assert_enc_eq(
+        from_hp(w_single, group_size=256, code_bits=3.5),
+        from_hp(w_single, group_size=256, code_bits=3.5, hessian=h_single),
+    )
 
-    # Empty, all-zero, large finite weights, row-independence, and non-pow2 width (448 -> 64).
-    h512 = _correlated_hessian(512, seed=203)[0].cuda()
-    factor_512 = TrellisHessian.from_hessian(h512, group_size=64)
-    empty = ConvRotTrellisTensor.from_hp(
+    f512 = TrellisHessian.from_hessian(_correlated_hessian(512, seed=203)[0].cuda(), group_size=64)
+    empty = from_hp(
         torch.empty((0, 512), device="cuda", dtype=torch.bfloat16),
         group_size=64,
         code_bits=3.5,
-        hessian=factor_512,
+        hessian=f512,
     )
-    assert empty.bitstreams.shape == (0, 2 * 112)
-    assert empty.row_offsets is None
+    assert (empty.bitstreams.shape, empty.row_offsets) == ((0, 2 * 112), None)
+    _assert_zero_large_and_indep(512, 64, 3.5, 4.5, 64, 204, 22.0, 4, h=f512, close=True)
 
-    zero_s = ConvRotTrellisTensor.from_hp(
-        torch.zeros((4, 512), device="cuda"),
-        group_size=64,
-        code_bits=3.5,
-        hessian=factor_512,
-    )
-    zero_dec = decode_trellis_to_int8(
-        zero_s.bitstreams,
-        zero_s.block_scales,
-        zero_s.scale,
-        zero_s.row_offsets,
-        block_size=256,
-        group_size=64,
-    ).dequantize(torch.float32)
-    assert bool(torch.isfinite(zero_s.scale).all())
-    assert float(zero_dec.abs().max()) < 1e-5
-
-    large_w = (torch.randn(8, 512, generator=torch.Generator().manual_seed(204)) * 1e20).cuda()
-    large_s = ConvRotTrellisTensor.from_hp(
-        large_w, group_size=64, code_bits=4.5, hessian=factor_512
-    )
-    large_dec = decode_trellis_to_int8(
-        large_s.bitstreams,
-        large_s.block_scales,
-        large_s.scale,
-        large_s.row_offsets,
-        block_size=256,
-        group_size=64,
-    ).dequantize(torch.float32)
-    assert bool(torch.isfinite(large_dec).all())
-    assert _sqnr_db(large_w, large_dec) > 22.0
-
-    flat = torch.full((1, 512), 0.02, device="cuda")
-    impulse = torch.zeros_like(flat)
-    impulse[0, 0] = 1.0
-    s_flat = ConvRotTrellisTensor.from_hp(flat, group_size=64, code_bits=3.5, hessian=factor_512)
-    s_imp = ConvRotTrellisTensor.from_hp(impulse, group_size=64, code_bits=3.5, hessian=factor_512)
-    s_cat = ConvRotTrellisTensor.from_hp(
-        torch.cat((flat, impulse, flat), dim=0),
-        group_size=64,
-        code_bits=3.5,
-        hessian=factor_512,
-    )
-    assert torch.equal(
-        s_cat.bitstreams, torch.cat((s_flat.bitstreams, s_imp.bitstreams, s_flat.bitstreams))
-    )
-    assert torch.equal(
-        s_cat.block_scales,
-        torch.cat((s_flat.block_scales, s_imp.block_scales, s_flat.block_scales)),
-    )
-    torch.testing.assert_close(
-        s_cat.scale, torch.cat((s_flat.scale, s_imp.scale, s_flat.scale)), rtol=1e-6, atol=1e-9
-    )
-
-    # Width divisible by 64 but not 256 (448 -> block_size 64) and CPU-to-GPU factor movement.
     h448_cpu, x448_cpu = _correlated_hessian(448, seed=205)
-    f448_cpu = TrellisHessian.from_hessian(h448_cpu, group_size=64)
-    w448 = (torch.randn(16, 448, generator=torch.Generator().manual_seed(206)) * 0.02).cuda()
+    f448_cpu, w448 = TrellisHessian.from_hessian(h448_cpu, group_size=64), _randn_w((16, 448), 206)
     with pytest.raises(ValueError, match="does not match weight device"):
-        ConvRotTrellisTensor.from_hp(w448, group_size=64, code_bits=3.5, hessian=f448_cpu)
+        from_hp(w448, group_size=64, code_bits=3.5, hessian=f448_cpu)
     f448_gpu = f448_cpu.to("cuda")
     assert f448_gpu.to("cuda") is f448_gpu
     assert f448_gpu.to(f448_gpu.feedback.device) is f448_gpu
-    s448 = ConvRotTrellisTensor.from_hp(w448, group_size=64, code_bits=3.5, hessian=f448_gpu)
+    s448 = from_hp(w448, group_size=64, code_bits=3.5, hessian=f448_gpu)
     assert s448.block_size == 64
-    w448_dec = decode_trellis_to_int8(
-        s448.bitstreams,
-        s448.block_scales,
-        s448.scale,
-        s448.row_offsets,
-        block_size=64,
-        group_size=64,
-    ).dequantize(torch.float32)
     x448 = x448_cpu.cuda()
-    assert _sqnr_db(F.linear(x448, w448), F.linear(x448, w448_dec)) > 20.0
+    assert _sqnr_db(F.linear(x448, w448), F.linear(x448, _decode_f32(s448))) > 20.0
 
 
 @pytest.mark.gpu
 @_nvidia
 def test_from_hp_ldlq_autograd_and_multichunk() -> None:
-    # Autograd / no_grad safety when feedback or weights carry requires_grad=True.
-    h768 = _correlated_hessian(768, seed=207)[0].cuda()
-    f768 = TrellisHessian.from_hessian(h768, group_size=256)
-    f768_grad = TrellisHessian(
+    from_hp = ConvRotTrellisTensor.from_hp
+    f768 = TrellisHessian.from_hessian(_correlated_hessian(768, seed=207)[0].cuda(), group_size=256)
+    f768_g = TrellisHessian(
         f768.feedback.clone().requires_grad_(True),
         group_size=256,
         block_size=256,
         damping=f768.damping,
     )
-    w768_grad = (
-        (torch.randn(8, 768, generator=torch.Generator().manual_seed(208)) * 0.02)
-        .cuda()
-        .to(torch.bfloat16)
-        .requires_grad_(True)
-    )
-    s_clean = ConvRotTrellisTensor.from_hp(w768_grad, group_size=256, code_bits=3.5, hessian=f768)
-    s_grad = ConvRotTrellisTensor.from_hp(
-        w768_grad, group_size=256, code_bits=3.5, hessian=f768_grad
-    )
+    w_g = _randn_w((8, 768), 208, out_dtype=torch.bfloat16).requires_grad_(True)
+    s_grad = from_hp(w_g, group_size=256, code_bits=3.5, hessian=f768_g)
     assert not s_grad.scale.requires_grad
-    assert torch.equal(s_grad.bitstreams, s_clean.bitstreams)
-    assert torch.equal(s_grad.block_scales, s_clean.block_scales)
-    assert torch.equal(s_grad.scale, s_clean.scale)
+    _assert_enc_eq(s_grad, from_hp(w_g, group_size=256, code_bits=3.5, hessian=f768))
 
-    # Multi-chunk Block-LDLQ (> 4096 rows) matches encoding the tail chunk directly.
-    h512_chunk, x512_chunk = _correlated_hessian(512, seed=209, device="cuda")
-    factor_chunk = TrellisHessian.from_hessian(h512_chunk, group_size=256)
-    w_big = (
-        torch.randn(4100, 512, generator=torch.Generator().manual_seed(210), dtype=torch.bfloat16)
-        * 0.02
-    ).cuda()
-    s_big = ConvRotTrellisTensor.from_hp(w_big, group_size=256, code_bits=3.5, hessian=factor_chunk)
-    assert s_big.bitstreams.shape == (4100, 2 * 112)
-    assert s_big.row_offsets is None
-    s_tail_h = ConvRotTrellisTensor.from_hp(
-        w_big[4096:], group_size=256, code_bits=3.5, hessian=factor_chunk
-    )
-    s_tail_df = ConvRotTrellisTensor.from_hp(w_big[4096:], group_size=256, code_bits=3.5)
+    h512, x512 = _correlated_hessian(512, seed=209, device="cuda")
+    f_chunk = TrellisHessian.from_hessian(h512, group_size=256)
+    w_big = _randn_w((4100, 512), 210, gen_dtype=torch.bfloat16)
+    s_big = from_hp(w_big, group_size=256, code_bits=3.5, hessian=f_chunk)
+    assert (s_big.bitstreams.shape, s_big.row_offsets) == ((4100, 2 * 112), None)
+    s_tail_h = from_hp(w_big[4096:], group_size=256, code_bits=3.5, hessian=f_chunk)
+    s_tail_df = from_hp(w_big[4096:], group_size=256, code_bits=3.5)
+    assert s_tail_h.row_offsets is None
     assert torch.equal(s_big.bitstreams[4096:], s_tail_h.bitstreams)
     assert torch.equal(s_big.block_scales[4096:], s_tail_h.block_scales)
-    assert s_tail_h.row_offsets is None
-    torch.testing.assert_close(s_big.scale[4096:], s_tail_h.scale, rtol=1e-6, atol=1e-9)
+    assert_close(s_big.scale[4096:], s_tail_h.scale, rtol=1e-6, atol=1e-9)
 
     tail_h_dec = decode_trellis_to_int8(
         s_big.bitstreams[4096:],
@@ -1033,167 +699,89 @@ def test_from_hp_ldlq_autograd_and_multichunk() -> None:
         block_size=256,
         group_size=256,
     ).dequantize(torch.float32)
-    tail_df_dec = decode_trellis_to_int8(
-        s_tail_df.bitstreams,
-        s_tail_df.block_scales,
-        s_tail_df.scale,
-        s_tail_df.row_offsets,
-        block_size=256,
-        group_size=256,
-    ).dequantize(torch.float32)
-    ref_tail_out = F.linear(x512_chunk, w_big[4096:].float())
-    assert _sqnr_db(ref_tail_out, F.linear(x512_chunk, tail_h_dec)) > _sqnr_db(
-        ref_tail_out, F.linear(x512_chunk, tail_df_dec)
+    ref_out = F.linear(x512, w_big[4096:].float())
+    assert _sqnr_db(ref_out, F.linear(x512, tail_h_dec)) > _sqnr_db(
+        ref_out, F.linear(x512, _decode_f32(s_tail_df))
     )
 
 
 @pytest.mark.gpu
 @_nvidia
-@pytest.mark.parametrize(
-    "layout",
-    [
-        TrellisLayout(256, 256),
-        TrellisLayout(256, 384),
-        TrellisLayout(256, 512),
-        TrellisLayout(256, 640),
-        TrellisLayout(256, 768),
-        TrellisLayout(256, 896),
-        TrellisLayout(256, 1024),
-        TrellisLayout(256, 1152),
-        TrellisLayout(256, 1280),
-        TrellisLayout(256, 1408),
-        TrellisLayout(256, 1536),
-        TrellisLayout(128, 128),
-        TrellisLayout(128, 576),
-        TrellisLayout(64, 64),
-        TrellisLayout(64, 288),
-        TrellisLayout(32, 32),
-        TrellisLayout(16, 32),
-        TrellisLayout(16, 96),
-    ],
-    ids=str,
-)
+@pytest.mark.parametrize("layout", _GPU_PACK_LAYOUTS, ids=str)
 def test_gpu_pack_states_matches_cpu_and_scatter_layouts(layout: TrellisLayout) -> None:
-    gen = torch.Generator().manual_seed(91)
-    n_rows, blocks_per_row = 7, 3
-    n_blocks = n_rows * blocks_per_row
-    bitstreams = torch.randint(
-        0, 256, (n_blocks, layout.bytes_per_block), dtype=torch.uint8, generator=gen
+    gen, n_rows, bpr = torch.Generator().manual_seed(91), 7, 3
+    bits = torch.randint(
+        0, 256, (n_rows * bpr, layout.bytes_per_block), dtype=torch.uint8, generator=gen
     )
-    states_cpu = compute_states(bitstreams, layout)
-    states_gpu = states_cpu.cuda()
+    states_gpu = compute_states(bits, layout).cuda()
+    assert torch.equal(pack_states(states_gpu, layout).cpu(), bits)
 
-    # Contiguous GPU pack_states matches CPU reference bit-exactly.
-    got_contig = pack_states(states_gpu, layout)
-    assert torch.equal(got_contig.cpu(), bitstreams)
-
-    # 1-D byte-start scatter (both all-blocks-at-once and per-column offset modes).
     bpb = layout.bytes_per_block
-    row_stride = blocks_per_row * bpb + 16  # non-contiguous gap between rows
+    row_stride = bpr * bpb + 16
     row_starts = torch.arange(n_rows, dtype=torch.int64, device="cuda") * row_stride + 8
     flat_all = torch.zeros((n_rows * row_stride + 32,), dtype=torch.uint8, device="cuda")
-    pack_states_into(
-        states_gpu,
-        layout,
-        flat_all,
-        row_starts,
-        blocks_per_row=blocks_per_row,
-    )
+    pack_states_into(states_gpu, layout, flat_all, row_starts, blocks_per_row=bpr)
     flat_col = torch.zeros_like(flat_all)
-    for col in range(blocks_per_row):
+    for col in range(bpr):
         pack_states_into(
-            states_gpu[col::blocks_per_row],
-            layout,
-            flat_col,
-            row_starts,
-            block_byte_offset=col * bpb,
+            states_gpu[col::bpr], layout, flat_col, row_starts, block_byte_offset=col * bpb
         )
     assert torch.equal(flat_all, flat_col)
     for r in range(n_rows):
         off = int(row_starts[r].item())
-        expected_row = bitstreams[r * blocks_per_row : (r + 1) * blocks_per_row].reshape(-1)
-        assert torch.equal(flat_all[off : off + blocks_per_row * bpb].cpu(), expected_row)
+        assert torch.equal(
+            flat_all[off : off + bpr * bpb].cpu(), bits[r * bpr : (r + 1) * bpr].reshape(-1)
+        )
 
 
 @pytest.mark.gpu
 @_nvidia
 def test_from_hp_variable_all_rates_and_multichunk_parity() -> None:
     """All 11 rungs concurrently (1.0..6.0 bpw butterfly + SMEM) and multi-chunk parity."""
-    rungs = supported_code_bits(256)
+    from_hp, rungs = ConvRotTrellisTensor.from_hp, supported_code_bits(256)
     rows, cols = 96, 512
-    weight = (
-        torch.randn(rows, cols, generator=torch.Generator().manual_seed(404), dtype=torch.bfloat16)
-        * 0.02
-    ).cuda()
+    weight = _randn_w((rows, cols), 404, gen_dtype=torch.bfloat16)
     rates = torch.tensor([rungs[r % len(rungs)] for r in range(rows)], dtype=torch.float32)
-    hessian_cpu, _ = _correlated_hessian(cols, seed=405)
-    factor = TrellisHessian.from_hessian(hessian_cpu, group_size=256, block_size=256, device="cuda")
-
-    # Single-chunk 9-rate DataFree & Block-LDLQ match per-rate uniform encoding bit-exactly.
-    var_df = ConvRotTrellisTensor.from_hp(weight, group_size=256, code_bits=rates)
-    var_h = ConvRotTrellisTensor.from_hp(weight, group_size=256, code_bits=rates, hessian=factor)
+    factor = TrellisHessian.from_hessian(
+        _correlated_hessian(cols, seed=405)[0], group_size=256, block_size=256, device="cuda"
+    )
+    var_df = from_hp(weight, group_size=256, code_bits=rates)
+    var_h = from_hp(weight, group_size=256, code_bits=rates, hessian=factor)
+    assert var_df.row_offsets is not None
     blocks = cols // 256
     for rung in rungs:
         idx = torch.nonzero(rates == rung, as_tuple=False).reshape(-1)
-        idx_gpu = idx.cuda()
-        ref_df = ConvRotTrellisTensor.from_hp(
-            weight.index_select(0, idx_gpu), group_size=256, code_bits=rung
-        )
-        ref_h = ConvRotTrellisTensor.from_hp(
-            weight.index_select(0, idx_gpu), group_size=256, code_bits=rung, hessian=factor
-        )
-        bpb = TrellisLayout.from_code_bits(256, rung).bytes_per_block
-        row_bytes = bpb * blocks
+        w_sel = weight.index_select(0, idx.cuda())
+        ref_df = from_hp(w_sel, group_size=256, code_bits=rung)
+        ref_h = from_hp(w_sel, group_size=256, code_bits=rung, hessian=factor)
+        row_bytes = TrellisLayout.from_code_bits(256, rung).bytes_per_block * blocks
         for pos, row_i in enumerate(idx.tolist()):
             start = int(var_df.row_offsets[row_i].item()) * blocks
-            assert torch.equal(
-                var_df.bitstreams[start : start + row_bytes],
-                ref_df.bitstreams[pos],
-            )
-            assert torch.equal(var_df.block_scales[row_i], ref_df.block_scales[pos])
-            assert torch.equal(var_df.scale[row_i], ref_df.scale[pos])
-            assert torch.equal(
-                var_h.bitstreams[start : start + row_bytes],
-                ref_h.bitstreams[pos],
-            )
-            assert torch.equal(var_h.block_scales[row_i], ref_h.block_scales[pos])
-            assert torch.equal(var_h.scale[row_i], ref_h.scale[pos])
+            _assert_row_eq(var_df, ref_df, start, start + row_bytes, row_i, pos)
+            _assert_row_eq(var_h, ref_h, start, start + row_bytes, row_i, pos)
 
-    # Real multi-chunk rate-grouped packing on 3-D stacked weights (> 4096 rows at K=4096).
     mc_slots, mc_out, mc_in = 3, 1368, 4096
-    mc_total = mc_slots * mc_out
     mc_blocks = mc_in // 256
-    w_mc = (
-        torch.randn(
-            mc_slots,
-            mc_out,
-            mc_in,
-            generator=torch.Generator().manual_seed(406),
-            dtype=torch.bfloat16,
-        )
-        * 0.02
-    ).cuda()
-    r_mc = torch.tensor([rungs[i % len(rungs)] for i in range(mc_total)], dtype=torch.float32).view(
+    w_mc = _randn_w((mc_slots, mc_out, mc_in), 406, gen_dtype=torch.bfloat16)
+    r_mc = torch.tensor([rungs[i % len(rungs)] for i in range(mc_slots * mc_out)]).view(
         mc_slots, mc_out
     )
-    mc_enc = ConvRotTrellisTensor.from_hp(w_mc, group_size=256, code_bits=r_mc)
+    mc_enc = from_hp(w_mc, group_size=256, code_bits=r_mc)
     assert mc_enc.slot_offsets is not None
-    # Verify sampled rows from every slot and rate rung match single-row uniform encoding bit-exact.
+    assert mc_enc.row_offsets is not None
     for slot_i in range(mc_slots):
-        slot_base = int(mc_enc.slot_offsets[slot_i].item())
+        base = int(mc_enc.slot_offsets[slot_i].item())
         for row_i in range(len(rungs)):
-            rung = float(r_mc[slot_i, row_i].item())
-            ref_row = ConvRotTrellisTensor.from_hp(
-                w_mc[slot_i, row_i : row_i + 1], group_size=256, code_bits=rung
+            ref_row = from_hp(
+                w_mc[slot_i, row_i : row_i + 1],
+                group_size=256,
+                code_bits=float(r_mc[slot_i, row_i].item()),
             )
-            start = slot_base + int(mc_enc.row_offsets[slot_i, row_i].item()) * mc_blocks
-            end = slot_base + int(mc_enc.row_offsets[slot_i, row_i + 1].item()) * mc_blocks
-            assert torch.equal(mc_enc.bitstreams[start:end], ref_row.bitstreams.reshape(-1))
-            assert torch.equal(mc_enc.block_scales[slot_i, row_i], ref_row.block_scales[0])
-            assert torch.equal(mc_enc.scale[slot_i, row_i], ref_row.scale[0])
+            b0 = base + int(mc_enc.row_offsets[slot_i, row_i].item()) * mc_blocks
+            b1 = base + int(mc_enc.row_offsets[slot_i, row_i + 1].item()) * mc_blocks
+            _assert_row_eq(mc_enc, ref_row, b0, b1, (slot_i, row_i), 0)
 
-    # Non-finite rejection still fires inside the multi-chunk path.
     bad = w_mc.clone()
     bad[-1, -1, 5] = float("inf")
     with pytest.raises(ValueError, match="finite"):
-        ConvRotTrellisTensor.from_hp(bad, group_size=256, code_bits=r_mc)
+        from_hp(bad, group_size=256, code_bits=r_mc)

@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
 import pytest
 import torch
 from _accelerators import convrot_int8_w8a8_available, rdna4_available, sm80_plus_available
+from _triton_inspection import record_triton_launches
+from torch._dynamo.testing import CompileCounterWithBackend
 from torch.nn import functional as F  # noqa: N812
 
 from piper_kernels.ops import Activation, PreparedActivation, moe_ffn, prepare_input
@@ -16,13 +19,25 @@ from piper_kernels.ops._moe import reference as moe_reference
 from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor
 from piper_kernels.weights.trellis import TrellisLayout, resolve_block_size
 
-MoEFormat = Literal[
-    "convrot_int8",
-    "convrot_trellis",
-]
-
-
+MoEFormat = Literal["convrot_int8", "convrot_trellis"]
+AllMoEFormat = Literal["unquantized", "convrot_int8", "convrot_trellis"]
 ActivationKind = Literal["gelu_tanh", "relu2", "swiglu"]
+
+_BF16, _FP16, _FP32 = torch.bfloat16, torch.float16, torch.float32
+
+
+def _qdata_of(tensor: torch.Tensor) -> torch.Tensor:
+    if isinstance(tensor, ConvRotTrellisTensor):
+        return tensor.bitstreams
+    if isinstance(tensor, ConvRotInt8Tensor):
+        return tensor.qdata
+    return tensor
+
+
+def _scale_2d(tensor: torch.Tensor) -> torch.Tensor | None:
+    if isinstance(tensor, (ConvRotInt8Tensor, ConvRotTrellisTensor)):
+        return tensor.scale.squeeze(2)
+    return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,21 +70,11 @@ class MoEFixture:
         return Activation.gelu_tanh(input_softcap=self.input_softcap)
 
     def __post_init__(self) -> None:
-        gu_scale = (
-            self.gate_up.scale.squeeze(2)
-            if isinstance(self.gate_up, (ConvRotInt8Tensor, ConvRotTrellisTensor))
-            else None
-        )
-        dn_scale = (
-            self.down.scale.squeeze(2)
-            if isinstance(self.down, (ConvRotInt8Tensor, ConvRotTrellisTensor))
-            else None
-        )
-        object.__setattr__(self, "gate_up_scale", gu_scale)
-        object.__setattr__(self, "down_scale", dn_scale)
+        object.__setattr__(self, "gate_up_scale", _scale_2d(self.gate_up))
+        object.__setattr__(self, "down_scale", _scale_2d(self.down))
 
     @property
-    def weight_format(self) -> Literal["unquantized", "convrot_int8", "convrot_trellis"]:
+    def weight_format(self) -> AllMoEFormat:
         if isinstance(self.gate_up, ConvRotTrellisTensor):
             return "convrot_trellis"
         if isinstance(self.gate_up, ConvRotInt8Tensor):
@@ -104,19 +109,11 @@ class MoEFixture:
 
     @property
     def gate_up_qdata(self) -> torch.Tensor:
-        if isinstance(self.gate_up, ConvRotTrellisTensor):
-            return self.gate_up.bitstreams
-        if isinstance(self.gate_up, ConvRotInt8Tensor):
-            return self.gate_up.qdata
-        return self.gate_up
+        return _qdata_of(self.gate_up)
 
     @property
     def down_qdata(self) -> torch.Tensor:
-        if isinstance(self.down, ConvRotTrellisTensor):
-            return self.down.bitstreams
-        if isinstance(self.down, ConvRotInt8Tensor):
-            return self.down.qdata
-        return self.down
+        return _qdata_of(self.down)
 
     @property
     def gate_up_block_scales(self) -> torch.Tensor | None:
@@ -152,29 +149,9 @@ class MoEFixture:
 
     @classmethod
     def from_unquantized(
-        cls,
-        gate_up_weight: torch.Tensor,
-        down_weight: torch.Tensor,
-        *,
-        activation_fn: ActivationKind = "swiglu",
-        up_first: bool = False,
-        gate_bound: float | None = None,
-        up_bound: float | None = None,
-        gate_alpha: float | None = None,
-        up_bias: float | None = None,
-        input_softcap: float | None = None,
+        cls, gate_up_weight: torch.Tensor, down_weight: torch.Tensor, **act_kw: Any
     ) -> MoEFixture:
-        return cls(
-            gate_up=gate_up_weight,
-            down=down_weight,
-            activation_fn=activation_fn,
-            up_first=up_first,
-            gate_bound=gate_bound,
-            up_bound=up_bound,
-            gate_alpha=gate_alpha,
-            up_bias=up_bias,
-            input_softcap=input_softcap,
-        )
+        return cls(gate_up=gate_up_weight, down=down_weight, **act_kw)
 
     @classmethod
     def from_quantized(  # noqa: PLR0913 - mirrors 3-D ConvRot constructors for tests
@@ -186,8 +163,6 @@ class MoEFixture:
         *,
         logical_dtype: torch.dtype,
         group_size: int = 0,
-        activation_fn: ActivationKind = "swiglu",
-        up_first: bool = False,
         gate_up_block_scales: torch.Tensor | None = None,
         down_block_scales: torch.Tensor | None = None,
         gate_up_row_offsets: torch.Tensor | None = None,
@@ -196,111 +171,80 @@ class MoEFixture:
         down_slot_offsets: torch.Tensor | None = None,
         gate_up_block_size: int = 0,
         down_block_size: int = 0,
-        gate_bound: float | None = None,
-        up_bound: float | None = None,
-        gate_alpha: float | None = None,
-        up_bias: float | None = None,
-        input_softcap: float | None = None,
+        **act_kw: Any,
     ) -> MoEFixture:
-        if gate_up_block_scales is not None or down_block_scales is not None:
-            assert gate_up_block_scales is not None
-            assert down_block_scales is not None
-            gate_up: torch.Tensor = ConvRotTrellisTensor.from_quantized(
-                gate_up_qdata,
-                gate_up_block_scales,
-                gate_up_scale,
-                gate_up_row_offsets,
-                block_size=gate_up_block_size,
-                group_size=group_size,
-                logical_dtype=logical_dtype,
-                slot_offsets=gate_up_slot_offsets,
+        is_trellis = gate_up_block_scales is not None or down_block_scales is not None
+
+        def _build(
+            qd: torch.Tensor,
+            sc: torch.Tensor,
+            bs: torch.Tensor | None,
+            ro: torch.Tensor | None,
+            so: torch.Tensor | None,
+            bsz: int,
+        ) -> torch.Tensor:
+            if is_trellis:
+                assert bs is not None
+                return ConvRotTrellisTensor.from_quantized(
+                    qd,
+                    bs,
+                    sc,
+                    ro,
+                    block_size=bsz,
+                    group_size=group_size,
+                    logical_dtype=logical_dtype,
+                    slot_offsets=so,
+                )
+            return ConvRotInt8Tensor.from_quantized(
+                qd, sc, group_size=group_size, logical_dtype=logical_dtype
             )
-            down: torch.Tensor = ConvRotTrellisTensor.from_quantized(
-                down_qdata,
-                down_block_scales,
-                down_scale,
-                down_row_offsets,
-                block_size=down_block_size,
-                group_size=group_size,
-                logical_dtype=logical_dtype,
-                slot_offsets=down_slot_offsets,
-            )
-        else:
-            gate_up = ConvRotInt8Tensor.from_quantized(
-                gate_up_qdata,
-                gate_up_scale,
-                group_size=group_size,
-                logical_dtype=logical_dtype,
-            )
-            down = ConvRotInt8Tensor.from_quantized(
-                down_qdata,
-                down_scale,
-                group_size=group_size,
-                logical_dtype=logical_dtype,
-            )
+
         return cls(
-            gate_up=gate_up,
-            down=down,
-            activation_fn=activation_fn,
-            up_first=up_first,
-            gate_bound=gate_bound,
-            up_bound=up_bound,
-            gate_alpha=gate_alpha,
-            up_bias=up_bias,
-            input_softcap=input_softcap,
+            gate_up=_build(
+                gate_up_qdata,
+                gate_up_scale,
+                gate_up_block_scales,
+                gate_up_row_offsets,
+                gate_up_slot_offsets,
+                gate_up_block_size,
+            ),
+            down=_build(
+                down_qdata,
+                down_scale,
+                down_block_scales,
+                down_row_offsets,
+                down_slot_offsets,
+                down_block_size,
+            ),
+            **act_kw,
         )
 
     @classmethod
-    def from_hp(  # noqa: PLR0913 - mirrors weight construction for tests
+    def from_hp(
         cls,
         gate_up_hp: torch.Tensor,
         down_hp: torch.Tensor,
         *,
-        weight_format: Literal["unquantized", "convrot_int8", "convrot_trellis"] = "convrot_int8",
+        weight_format: AllMoEFormat = "convrot_int8",
         group_size: int | None = None,
-        activation_fn: ActivationKind = "swiglu",
-        up_first: bool = False,
         code_bits: float | torch.Tensor = 4.5,
         block_size: int | None = None,
-        gate_bound: float | None = None,
-        up_bound: float | None = None,
-        gate_alpha: float | None = None,
-        up_bias: float | None = None,
-        input_softcap: float | None = None,
+        **act_kw: Any,
     ) -> MoEFixture:
         resolved_gs = (
             (0 if weight_format == "unquantized" else 64) if group_size is None else group_size
         )
-        if weight_format == "unquantized":
-            gate_up: torch.Tensor = gate_up_hp.detach()
-            down: torch.Tensor = down_hp.detach()
-        elif weight_format == "convrot_trellis":
-            gate_up = ConvRotTrellisTensor.from_hp(
-                gate_up_hp,
-                group_size=resolved_gs,
-                code_bits=code_bits,
-                block_size=block_size,
-            )
-            down = ConvRotTrellisTensor.from_hp(
-                down_hp,
-                group_size=resolved_gs,
-                code_bits=code_bits,
-                block_size=block_size,
-            )
-        else:
-            gate_up = ConvRotInt8Tensor.from_hp(gate_up_hp, group_size=resolved_gs)
-            down = ConvRotInt8Tensor.from_hp(down_hp, group_size=resolved_gs)
-        return cls(
-            gate_up=gate_up,
-            down=down,
-            activation_fn=activation_fn,
-            up_first=up_first,
-            gate_bound=gate_bound,
-            up_bound=up_bound,
-            gate_alpha=gate_alpha,
-            up_bias=up_bias,
-            input_softcap=input_softcap,
-        )
+
+        def _encode(hp: torch.Tensor) -> torch.Tensor:
+            if weight_format == "unquantized":
+                return hp.detach()
+            if weight_format == "convrot_trellis":
+                return ConvRotTrellisTensor.from_hp(
+                    hp, group_size=resolved_gs, code_bits=code_bits, block_size=block_size
+                )
+            return ConvRotInt8Tensor.from_hp(hp, group_size=resolved_gs)
+
+        return cls(gate_up=_encode(gate_up_hp), down=_encode(down_hp), **act_kw)
 
 
 def call_moe(
@@ -337,13 +281,9 @@ REQUIRE_MULTI_MOE_GPU = pytest.mark.skipif(
     torch.cuda.device_count() < 2 or not MOE_GPU_AVAILABLE,
     reason="requires >= 2 supported MoE GPUs",
 )
-REQUIRE_SM80_GPU = pytest.mark.skipif(
-    not sm80_plus_available(),
-    reason="requires NVIDIA SM80+ GPU",
-)
+REQUIRE_SM80_GPU = pytest.mark.skipif(not sm80_plus_available(), reason="requires NVIDIA SM80+ GPU")
 REQUIRE_RDNA4_GPU = pytest.mark.skipif(
-    not rdna4_available(),
-    reason="requires supported AMD RDNA4 GPU",
+    not rdna4_available(), reason="requires supported AMD RDNA4 GPU"
 )
 
 
@@ -353,7 +293,7 @@ def make_dense_weights(
     intermediate_size: int,
     *,
     activation_fn: ActivationKind = "swiglu",
-    dtype: torch.dtype = torch.bfloat16,
+    dtype: torch.dtype = _BF16,
     device: str | torch.device = "cpu",
     seed: int = 101,
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -439,30 +379,25 @@ def make_trellis_moe_weights(  # noqa: PLR0913 - test fixture mirrors MoEFixture
     *,
     group_size: int = 64,
     activation_fn: ActivationKind = "swiglu",
-    up_first: bool = False,
-    dtype: torch.dtype = torch.bfloat16,
+    dtype: torch.dtype = _BF16,
     device: str | torch.device = "cpu",
     seed: int = 101,
-    gate_bound: float | None = None,
-    up_bound: float | None = None,
-    gate_alpha: float | None = None,
-    up_bias: float | None = None,
-    input_softcap: float | None = None,
     up_block_size: int | None = None,
     down_block_size: int | None = None,
     code_bits: float = 4.5,
+    **act_kw: Any,
 ) -> MoEFixture:
     generator = torch.Generator(device="cpu").manual_seed(seed)
     up_out = intermediate_size * (2 if moe_reference.is_gated_activation(activation_fn) else 1)
-    resolved_up_bs = resolve_block_size(hidden_size) if up_block_size is None else up_block_size
-    resolved_dn_bs = (
+    res_up_bs = resolve_block_size(hidden_size) if up_block_size is None else up_block_size
+    res_dn_bs = (
         resolve_block_size(intermediate_size) if down_block_size is None else down_block_size
     )
     up_qd, up_bs, up_sc, up_ro, up_so = make_trellis_proj_slab(
         num_slots,
         up_out,
         hidden_size,
-        block_size=resolved_up_bs,
+        block_size=res_up_bs,
         generator=generator,
         device=device,
         code_bits=code_bits,
@@ -471,7 +406,7 @@ def make_trellis_moe_weights(  # noqa: PLR0913 - test fixture mirrors MoEFixture
         num_slots,
         hidden_size,
         intermediate_size,
-        block_size=resolved_dn_bs,
+        block_size=res_dn_bs,
         generator=generator,
         device=device,
         code_bits=code_bits,
@@ -484,96 +419,77 @@ def make_trellis_moe_weights(  # noqa: PLR0913 - test fixture mirrors MoEFixture
         logical_dtype=dtype,
         group_size=group_size,
         activation_fn=activation_fn,
-        up_first=up_first,
         gate_up_block_scales=up_bs,
         down_block_scales=dn_bs,
         gate_up_row_offsets=up_ro,
         down_row_offsets=dn_ro,
         gate_up_slot_offsets=up_so,
         down_slot_offsets=dn_so,
-        gate_up_block_size=resolved_up_bs,
-        down_block_size=resolved_dn_bs,
-        gate_bound=gate_bound,
-        up_bound=up_bound,
-        gate_alpha=gate_alpha,
-        up_bias=up_bias,
-        input_softcap=input_softcap,
+        gate_up_block_size=res_up_bs,
+        down_block_size=res_dn_bs,
+        **act_kw,
+    )
+
+
+def _trellis_slot_tensor(
+    proj: torch.Tensor, slot: int, *, on_cpu: bool = False
+) -> ConvRotTrellisTensor:
+    assert isinstance(proj, ConvRotTrellisTensor)
+    assert proj.row_offsets is not None
+    assert proj.slot_offsets is not None
+    stream = proj.bitstreams[int(proj.slot_offsets[slot].item()) :]
+    bs, sc, ro = proj.block_scales[slot], proj.scale.squeeze(2)[slot], proj.row_offsets[slot]
+    if on_cpu:
+        stream, bs, sc, ro = stream.cpu(), bs.cpu(), sc.cpu(), ro.cpu()
+    return ConvRotTrellisTensor.from_quantized(
+        stream,
+        bs,
+        sc,
+        ro,
+        block_size=proj.block_size,
+        group_size=proj.group_size,
+        logical_dtype=proj.dtype,
     )
 
 
 def decode_trellis_moe_weights_to_int8(weights: MoEFixture) -> MoEFixture:
-    assert weights.gate_up_block_scales is not None
-    assert weights.down_block_scales is not None
-    assert weights.gate_up_row_offsets is not None
-    assert weights.down_row_offsets is not None
-    assert weights.gate_up_slot_offsets is not None
-    assert weights.down_slot_offsets is not None
-    num_slots = weights.num_slots
-    up_int8: list[torch.Tensor] = []
-    dn_int8: list[torch.Tensor] = []
-    for slot in range(num_slots):
-        up_stream = weights.gate_up_qdata[int(weights.gate_up_slot_offsets[slot].item()) :]
-        dn_stream = weights.down_qdata[int(weights.down_slot_offsets[slot].item()) :]
-        up_trellis = ConvRotTrellisTensor.from_quantized(
-            up_stream,
-            weights.gate_up_block_scales[slot],
-            weights.gate_up_scale[slot],
-            weights.gate_up_row_offsets[slot],
-            block_size=weights.gate_up_block_size,
+    assert weights.gate_up_scale is not None
+    assert weights.down_scale is not None
+
+    def _decode_proj(proj: torch.Tensor, scale: torch.Tensor) -> ConvRotInt8Tensor:
+        decoded: list[torch.Tensor] = []
+        for slot in range(weights.num_slots):
+            slot_t = _trellis_slot_tensor(proj, slot)
+            active = slot_t.empty_active(ConvRotInt8Tensor, device=slot_t.device)
+            assert isinstance(active, ConvRotInt8Tensor)
+            slot_t.transcode_into(active)
+            decoded.append(active.qdata)
+        return ConvRotInt8Tensor.from_quantized(
+            torch.stack(decoded).contiguous(),
+            scale.contiguous(),
             group_size=weights.group_size,
             logical_dtype=weights.logical_dtype,
         )
-        up_t = up_trellis.empty_active(ConvRotInt8Tensor, device=up_trellis.device)
-        assert isinstance(up_t, ConvRotInt8Tensor)
-        up_trellis.transcode_into(up_t)
-        dn_trellis = ConvRotTrellisTensor.from_quantized(
-            dn_stream,
-            weights.down_block_scales[slot],
-            weights.down_scale[slot],
-            weights.down_row_offsets[slot],
-            block_size=weights.down_block_size,
-            group_size=weights.group_size,
-            logical_dtype=weights.logical_dtype,
-        )
-        dn_t = dn_trellis.empty_active(ConvRotInt8Tensor, device=dn_trellis.device)
-        assert isinstance(dn_t, ConvRotInt8Tensor)
-        dn_trellis.transcode_into(dn_t)
-        up_int8.append(up_t.qdata)
-        dn_int8.append(dn_t.qdata)
-    return MoEFixture.from_quantized(
-        torch.stack(up_int8).contiguous(),
-        weights.gate_up_scale.contiguous(),
-        torch.stack(dn_int8).contiguous(),
-        weights.down_scale.contiguous(),
-        logical_dtype=weights.logical_dtype,
-        group_size=weights.group_size,
-        activation_fn=weights.activation_fn,
-        up_first=weights.up_first,
-        gate_bound=weights.gate_bound,
-        up_bound=weights.up_bound,
-        gate_alpha=weights.gate_alpha,
-        up_bias=weights.up_bias,
-        input_softcap=weights.input_softcap,
+
+    return replace(
+        weights,
+        gate_up=_decode_proj(weights.gate_up, weights.gate_up_scale),
+        down=_decode_proj(weights.down, weights.down_scale),
     )
 
 
-def make_moe_weights(  # noqa: PLR0913 - test fixture mirrors MoEFixture fields
+def make_moe_weights(
     num_slots: int,
     hidden_size: int,
     intermediate_size: int,
     *,
-    weight_format: MoEFormat,
+    weight_format: AllMoEFormat,
     group_size: int = 64,
     activation_fn: ActivationKind = "swiglu",
-    up_first: bool = False,
-    dtype: torch.dtype = torch.bfloat16,
+    dtype: torch.dtype = _BF16,
     device: str | torch.device = "cpu",
     seed: int = 101,
-    gate_bound: float | None = None,
-    up_bound: float | None = None,
-    gate_alpha: float | None = None,
-    up_bias: float | None = None,
-    input_softcap: float | None = None,
+    **act_kw: Any,
 ) -> MoEFixture:
     if weight_format == "convrot_trellis":
         return make_trellis_moe_weights(
@@ -582,15 +498,10 @@ def make_moe_weights(  # noqa: PLR0913 - test fixture mirrors MoEFixture fields
             intermediate_size,
             group_size=group_size,
             activation_fn=activation_fn,
-            up_first=up_first,
             dtype=dtype,
             device=device,
             seed=seed,
-            gate_bound=gate_bound,
-            up_bound=up_bound,
-            gate_alpha=gate_alpha,
-            up_bias=up_bias,
-            input_softcap=input_softcap,
+            **act_kw,
         )
     gate_up_hp, down_hp = make_dense_weights(
         num_slots,
@@ -607,12 +518,7 @@ def make_moe_weights(  # noqa: PLR0913 - test fixture mirrors MoEFixture fields
         weight_format=weight_format,
         group_size=group_size,
         activation_fn=activation_fn,
-        up_first=up_first,
-        gate_bound=gate_bound,
-        up_bound=up_bound,
-        gate_alpha=gate_alpha,
-        up_bias=up_bias,
-        input_softcap=input_softcap,
+        **act_kw,
     )
 
 
@@ -626,43 +532,35 @@ def reference_for_weights(
     prepared: PreparedActivation | None = None,
     out: torch.Tensor | None = None,
     accumulate: bool = False,
+    on_cpu: bool = True,
 ) -> torch.Tensor:
-    ref_input = x.cpu() if prepared is None else prepared.data.cpu()
-    prepared_scale = None if (prepared is None or prepared.scale is None) else prepared.scale.cpu()
-    logical_dtype = None if prepared is None else prepared.logical_dtype
+    def _dev(t: torch.Tensor | None) -> torch.Tensor | None:
+        return None if t is None else (t.cpu() if on_cpu else t)
+
+    ref_input = x if prepared is None else prepared.data
+    prepared_scale = None if prepared is None else _dev(prepared.scale)
+    out_arg = None if out is None else (out.detach().cpu().clone() if on_cpu else out)
     return moe_reference.moe_ffn_reference(
-        ref_input,
-        topk_ids.cpu(),
-        topk_weights.cpu(),
-        weights.gate_up_qdata.cpu(),
-        None if weights.gate_up_scale is None else weights.gate_up_scale.cpu(),
-        weights.down_qdata.cpu(),
-        None if weights.down_scale is None else weights.down_scale.cpu(),
-        None if expert_to_slot is None else expert_to_slot.cpu(),
+        ref_input.cpu() if on_cpu else ref_input,
+        topk_ids.cpu() if on_cpu else topk_ids,
+        topk_weights.cpu() if on_cpu else topk_weights,
+        weights.gate_up_qdata.cpu() if on_cpu else weights.gate_up_qdata,
+        _dev(weights.gate_up_scale),
+        weights.down_qdata.cpu() if on_cpu else weights.down_qdata,
+        _dev(weights.down_scale),
+        _dev(expert_to_slot),
         prepared_scale,
-        None if out is None else out.detach().cpu().clone(),
+        out_arg,
         accumulate=accumulate,
         group_size=weights.group_size,
         activation_fn=weights.activation_fn,
         up_first=weights.up_first,
-        gate_up_block_scales=(
-            None if weights.gate_up_block_scales is None else weights.gate_up_block_scales.cpu()
-        ),
-        down_block_scales=(
-            None if weights.down_block_scales is None else weights.down_block_scales.cpu()
-        ),
-        gate_up_row_offsets=(
-            None if weights.gate_up_row_offsets is None else weights.gate_up_row_offsets.cpu()
-        ),
-        down_row_offsets=(
-            None if weights.down_row_offsets is None else weights.down_row_offsets.cpu()
-        ),
-        gate_up_slot_offsets=(
-            None if weights.gate_up_slot_offsets is None else weights.gate_up_slot_offsets.cpu()
-        ),
-        down_slot_offsets=(
-            None if weights.down_slot_offsets is None else weights.down_slot_offsets.cpu()
-        ),
+        gate_up_block_scales=_dev(weights.gate_up_block_scales),
+        down_block_scales=_dev(weights.down_block_scales),
+        gate_up_row_offsets=_dev(weights.gate_up_row_offsets),
+        down_row_offsets=_dev(weights.down_row_offsets),
+        gate_up_slot_offsets=_dev(weights.gate_up_slot_offsets),
+        down_slot_offsets=_dev(weights.down_slot_offsets),
         gate_up_block_size=weights.gate_up_block_size,
         down_block_size=weights.down_block_size,
         gate_bound=weights.gate_bound,
@@ -670,49 +568,27 @@ def reference_for_weights(
         gate_alpha=weights.gate_alpha,
         up_bias=weights.up_bias,
         input_softcap=weights.input_softcap,
-        logical_dtype=logical_dtype,
+        logical_dtype=None if prepared is None else prepared.logical_dtype,
     )
 
 
-def oracle_slot_output(
-    x_row: torch.Tensor,
-    weights: MoEFixture,
-    slot: int,
-) -> torch.Tensor:
+def oracle_slot_output(x_row: torch.Tensor, weights: MoEFixture, slot: int) -> torch.Tensor:
+    down_t: ConvRotTrellisTensor | None = None
+    down_qdata: torch.Tensor | None = None
+    down_scale: torch.Tensor | None = None
     if weights.weight_format == "convrot_trellis":
-        assert weights.gate_up_block_scales is not None
-        assert weights.down_block_scales is not None
-        assert weights.gate_up_row_offsets is not None
-        assert weights.down_row_offsets is not None
-        assert weights.gate_up_slot_offsets is not None
-        assert weights.down_slot_offsets is not None
-        up_stream = weights.gate_up_qdata[int(weights.gate_up_slot_offsets[slot].item()) :].cpu()
-        dn_stream = weights.down_qdata[int(weights.down_slot_offsets[slot].item()) :].cpu()
-        up_t = ConvRotTrellisTensor.from_quantized(
-            up_stream,
-            weights.gate_up_block_scales[slot].cpu(),
-            weights.gate_up_scale[slot].cpu(),
-            weights.gate_up_row_offsets[slot].cpu(),
-            block_size=weights.gate_up_block_size,
-            group_size=weights.group_size,
-            logical_dtype=weights.logical_dtype,
-        )
-        down_t = ConvRotTrellisTensor.from_quantized(
-            dn_stream,
-            weights.down_block_scales[slot].cpu(),
-            weights.down_scale[slot].cpu(),
-            weights.down_row_offsets[slot].cpu(),
-            block_size=weights.down_block_size,
-            group_size=weights.group_size,
-            logical_dtype=weights.logical_dtype,
-        )
-        mid = F.linear(x_row.float(), up_t.dequantize(torch.float32))
+        up_t = _trellis_slot_tensor(weights.gate_up, slot, on_cpu=True)
+        down_t = _trellis_slot_tensor(weights.down, slot, on_cpu=True)
+        mid = F.linear(x_row.float(), up_t.dequantize(_FP32))
     else:
+        assert weights.gate_up_scale is not None
+        assert weights.down_scale is not None
         up_qdata = weights.gate_up_qdata[slot].cpu()
         up_scale = weights.gate_up_scale[slot].cpu().unsqueeze(-1)
         down_qdata = weights.down_qdata[slot].cpu()
         down_scale = weights.down_scale[slot].cpu().unsqueeze(-1)
         mid = int8_reference.linear(x_row, up_qdata, up_scale, weights.group_size, None).float()
+
     if moe_reference.is_gated_activation(weights.activation_fn):
         first, second = mid.chunk(2, dim=-1)
         up, gate = (first, second) if weights.up_first else (second, first)
@@ -732,10 +608,13 @@ def oracle_slot_output(
             activated = pos * pos
         else:
             activated = F.gelu(values, approximate="tanh")
+
     if weights.weight_format == "convrot_int8":
+        assert down_qdata is not None
+        assert down_scale is not None
         return int8_reference.linear(activated, down_qdata, down_scale, weights.group_size, None)[0]
-    activated_q = activated.to(weights.logical_dtype)
-    return F.linear(activated_q.float(), down_t.dequantize(torch.float32))[0]
+    assert down_t is not None
+    return F.linear(activated.to(weights.logical_dtype).float(), down_t.dequantize(_FP32))[0]
 
 
 def independent_moe_oracle(
@@ -749,23 +628,18 @@ def independent_moe_oracle(
     accumulate: bool = False,
 ) -> torch.Tensor:
     """Compose public ConvRot per-expert projections independently from moe.reference."""
-    x_cpu = x.detach().cpu()
-    ids_cpu = topk_ids.detach().cpu()
-    wts_cpu = topk_weights.detach().cpu()
+    x_cpu, ids_cpu, wts_cpu = x.detach().cpu(), topk_ids.detach().cpu(), topk_weights.detach().cpu()
     slot_map = None if expert_to_slot is None else expert_to_slot.detach().cpu()
-    rows = x_cpu.shape[:-1].numel()
-    hidden_size = weights.hidden_size
-    top_k = ids_cpu.shape[-1]
+    rows, hidden_size, top_k = x_cpu.shape[:-1].numel(), weights.hidden_size, ids_cpu.shape[-1]
     result = torch.zeros_like(x_cpu, memory_format=torch.contiguous_format)
     if out is not None and accumulate:
         result.copy_(out.detach().cpu().clone())
     x_2d = x_cpu.reshape(rows, hidden_size)
-    ids_2d = ids_cpu.reshape(rows, top_k)
-    wts_2d = wts_cpu.reshape(rows, top_k)
+    ids_2d, wts_2d = ids_cpu.reshape(rows, top_k), wts_cpu.reshape(rows, top_k)
     out_2d = result.view(rows, hidden_size)
 
     for row in range(rows):
-        acc = torch.zeros((hidden_size,), dtype=torch.float32)
+        acc = torch.zeros((hidden_size,), dtype=_FP32)
         had_hit = False
         for k_idx in range(top_k):
             expert = int(ids_2d[row, k_idx].item())
@@ -790,7 +664,7 @@ def assert_matches_reference(
     actual: torch.Tensor,
     expected: torch.Tensor,
     *,
-    weight_format: MoEFormat,
+    weight_format: AllMoEFormat,
     dtype: torch.dtype,
 ) -> None:
     expected_dev = expected.to(actual.device)
@@ -800,16 +674,44 @@ def assert_matches_reference(
         denom = expected_dev.float().norm().clamp_min(1e-6)
         rel_l2 = (actual.float() - expected_dev.float()).norm() / denom
         assert float(rel_l2) < 0.015
-        rtol = 1e-2 if dtype is torch.float32 else (2e-2 if dtype is torch.float16 else 4e-2)
-        atol = 1.5e-2 if dtype is torch.float32 else (2e-2 if dtype is torch.float16 else 4e-2)
+        rtol = 1e-2 if dtype is _FP32 else (2e-2 if dtype is _FP16 else 4e-2)
+        atol = 1.5e-2 if dtype is _FP32 else (2e-2 if dtype is _FP16 else 4e-2)
         torch.testing.assert_close(actual, expected_dev, rtol=rtol, atol=atol)
         return
-    if dtype is torch.float32:
+    if dtype is _FP32:
         torch.testing.assert_close(actual, expected_dev, rtol=1e-3, atol=1e-3)
-    elif dtype is torch.float16:
+    elif dtype is _FP16:
         torch.testing.assert_close(actual, expected_dev, rtol=1e-2, atol=1e-2)
     else:
         torch.testing.assert_close(actual, expected_dev, rtol=3.5e-2, atol=2e-2)
+
+
+def _assert_trellis_matches_oracle(
+    actual: torch.Tensor,
+    x: torch.Tensor,
+    weights: MoEFixture,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    *,
+    use_w8a8: bool,
+    expert_to_slot: torch.Tensor | None = None,
+    out_before: torch.Tensor | None = None,
+    accumulate: bool = False,
+) -> None:
+    assert actual.dtype is weights.logical_dtype
+    assert torch.isfinite(actual).all()
+    oracle_w = decode_trellis_moe_weights_to_int8(weights) if use_w8a8 else weights
+    fmt: MoEFormat = "convrot_int8" if use_w8a8 else "convrot_trellis"
+    expected = reference_for_weights(
+        x,
+        oracle_w,
+        topk_ids,
+        topk_weights,
+        expert_to_slot=expert_to_slot,
+        out=out_before,
+        accumulate=accumulate,
+    )
+    assert_matches_reference(actual, expected, weight_format=fmt, dtype=weights.logical_dtype)
 
 
 def assert_trellis_prefill_matches_oracle(
@@ -818,39 +720,10 @@ def assert_trellis_prefill_matches_oracle(
     weights: MoEFixture,
     topk_ids: torch.Tensor,
     topk_weights: torch.Tensor,
-    *,
-    expert_to_slot: torch.Tensor | None = None,
-    out_before: torch.Tensor | None = None,
-    accumulate: bool = False,
+    **kw: Any,
 ) -> None:
-    assert actual.dtype is weights.logical_dtype
-    assert torch.isfinite(actual).all()
-    if MOE_GPU_AVAILABLE:
-        int8_oracle_weights = decode_trellis_moe_weights_to_int8(weights)
-        expected_w8a8 = reference_for_weights(
-            x,
-            int8_oracle_weights,
-            topk_ids,
-            topk_weights,
-            expert_to_slot=expert_to_slot,
-            out=out_before,
-            accumulate=accumulate,
-        )
-        assert_matches_reference(
-            actual, expected_w8a8, weight_format="convrot_int8", dtype=weights.logical_dtype
-        )
-        return
-    expected_a16 = reference_for_weights(
-        x,
-        weights,
-        topk_ids,
-        topk_weights,
-        expert_to_slot=expert_to_slot,
-        out=out_before,
-        accumulate=accumulate,
-    )
-    assert_matches_reference(
-        actual, expected_a16, weight_format="convrot_trellis", dtype=weights.logical_dtype
+    _assert_trellis_matches_oracle(
+        actual, x, weights, topk_ids, topk_weights, use_w8a8=MOE_GPU_AVAILABLE, **kw
     )
 
 
@@ -861,49 +734,23 @@ def assert_trellis_decode_matches_oracle(
     topk_ids: torch.Tensor,
     topk_weights: torch.Tensor,
     *,
-    expert_to_slot: torch.Tensor | None = None,
-    out_before: torch.Tensor | None = None,
-    accumulate: bool = False,
     rdna4_device: bool | None = None,
+    **kw: Any,
 ) -> None:
-    use_w8a8 = (
+    use_w8a8 = MOE_GPU_AVAILABLE and (
         (rdna4_available() or sm80_plus_available()) if rdna4_device is None else rdna4_device
     )
-    if use_w8a8 and MOE_GPU_AVAILABLE:
-        assert_trellis_prefill_matches_oracle(
-            actual,
-            x,
-            weights,
-            topk_ids,
-            topk_weights,
-            expert_to_slot=expert_to_slot,
-            out_before=out_before,
-            accumulate=accumulate,
-        )
-        return
-    expected_a16 = reference_for_weights(
-        x,
-        weights,
-        topk_ids,
-        topk_weights,
-        expert_to_slot=expert_to_slot,
-        out=out_before,
-        accumulate=accumulate,
-    )
-    assert_matches_reference(
-        actual, expected_a16, weight_format="convrot_trellis", dtype=weights.logical_dtype
+    _assert_trellis_matches_oracle(
+        actual, x, weights, topk_ids, topk_weights, use_w8a8=use_w8a8, **kw
     )
 
 
 def pack_interleaved_slot_slab(
-    tensors: list[torch.Tensor],
-    *,
-    align_bytes: int = 64,
+    tensors: list[torch.Tensor], *, align_bytes: int = 64
 ) -> tuple[torch.Tensor, list[torch.Tensor]]:
     """Pack slot-major ``[S, ...]`` tensors into one ``[S, record_stride]`` byte slab."""
     assert tensors
-    num_slots = tensors[0].shape[0]
-    device = tensors[0].device
+    num_slots, device = tensors[0].shape[0], tensors[0].device
     offsets: list[int] = []
     record_bytes = 0
     for tensor in tensors:
@@ -918,11 +765,9 @@ def pack_interleaved_slot_slab(
         assert record_bytes % elem_bytes == 0
         assert byte_offset % elem_bytes == 0
         contig = tensor.contiguous()
-        inner_strides = contig.stride()[1:]
-        slot_stride_elems = record_bytes // elem_bytes
         view = slab.view(contig.dtype).as_strided(
             contig.shape,
-            (slot_stride_elems, *inner_strides),
+            (record_bytes // elem_bytes, *contig.stride()[1:]),
             storage_offset=byte_offset // elem_bytes,
         )
         if device.type != "meta":
@@ -947,93 +792,75 @@ def wrap_in_interleaved_slab(weights: MoEFixture) -> tuple[torch.Tensor, MoEFixt
                 weights.down_scale.unsqueeze(-1),
             ]
         )
-        gu_meta = {"group_size": weights.group_size, "dtype": weights.logical_dtype}
-        gu = ConvRotInt8Tensor.from_storage({"qdata": views[0], "scale": views[1]}, gu_meta)
-        dn = ConvRotInt8Tensor.from_storage({"qdata": views[2], "scale": views[3]}, gu_meta)
+        meta = {"group_size": weights.group_size, "dtype": weights.logical_dtype}
+        gu = ConvRotInt8Tensor.from_storage({"qdata": views[0], "scale": views[1]}, meta)
+        dn = ConvRotInt8Tensor.from_storage({"qdata": views[2], "scale": views[3]}, meta)
         return slab, replace(weights, gate_up=gu, down=dn)
-    assert weights.gate_up_block_scales is not None
-    assert weights.down_block_scales is not None
-    assert weights.gate_up_row_offsets is not None
-    assert weights.down_row_offsets is not None
-    assert weights.gate_up_slot_offsets is not None
-    assert weights.down_slot_offsets is not None
 
-    def _slot_2d_from_1d(
-        qdata: torch.Tensor,
-        row_offsets: torch.Tensor,
-        slot_offsets: torch.Tensor,
-        blocks_per_row: int,
-    ) -> torch.Tensor:
-        num_slots = slot_offsets.shape[0]
-        lengths = [
-            int((row_offsets[s, -1] - row_offsets[s, 0]).item()) * blocks_per_row
-            for s in range(num_slots)
-        ]
-        padded = ((max(lengths, default=0) + 3) // 4) * 4
-        out = torch.zeros((num_slots, padded), device=qdata.device, dtype=torch.uint8)
+    assert isinstance(weights.gate_up, ConvRotTrellisTensor)
+    assert isinstance(weights.down, ConvRotTrellisTensor)
+
+    def _slot_2d(proj: ConvRotTrellisTensor) -> torch.Tensor:
+        assert proj.row_offsets is not None
+        assert proj.slot_offsets is not None
+        ro, so, bpr = proj.row_offsets, proj.slot_offsets, proj.block_scales.shape[2]
+        lengths = [int((ro[s, -1] - ro[s, 0]).item()) * bpr for s in range(so.shape[0])]
+        out = torch.zeros(
+            (so.shape[0], ((max(lengths, default=0) + 3) // 4) * 4),
+            device=proj.bitstreams.device,
+            dtype=torch.uint8,
+        )
         for s, length in enumerate(lengths):
-            start = int(slot_offsets[s].item())
-            out[s, :length].copy_(qdata[start : start + length])
+            start = int(so[s].item())
+            out[s, :length].copy_(proj.bitstreams[start : start + length])
         return out
 
-    up_2d = _slot_2d_from_1d(
-        weights.gate_up_qdata,
-        weights.gate_up_row_offsets,
-        weights.gate_up_slot_offsets,
-        weights.gate_up_block_scales.shape[2],
+    gu_src, dn_src = weights.gate_up, weights.down
+    assert gu_src.row_offsets is not None
+    assert dn_src.row_offsets is not None
+    slab, views = pack_interleaved_slot_slab(
+        [
+            _slot_2d(gu_src),
+            gu_src.scale,
+            gu_src.block_scales,
+            _slot_2d(dn_src),
+            dn_src.scale,
+            dn_src.block_scales,
+            gu_src.row_offsets,
+            dn_src.row_offsets,
+        ]
     )
-    dn_2d = _slot_2d_from_1d(
-        weights.down_qdata,
-        weights.down_row_offsets,
-        weights.down_slot_offsets,
-        weights.down_block_scales.shape[2],
-    )
-    fields_list: list[torch.Tensor] = [
-        up_2d,
-        weights.gate_up_scale.unsqueeze(-1),
-        weights.gate_up_block_scales,
-        dn_2d,
-        weights.down_scale.unsqueeze(-1),
-        weights.down_block_scales,
-        weights.gate_up_row_offsets,
-        weights.down_row_offsets,
-    ]
-    slab, views = pack_interleaved_slot_slab(fields_list)
-    num_slots, record_stride = slab.shape
-    base_offsets = torch.arange(num_slots, device=slab.device, dtype=torch.int64) * record_stride
+    base_offs = torch.arange(slab.shape[0], device=slab.device, dtype=torch.int64) * slab.shape[1]
     slab_1d = slab.reshape(-1)
-    gu = ConvRotTrellisTensor.from_storage(
-        {
-            "bitstreams": slab_1d,
-            "scale": views[1],
-            "block_scales": views[2],
-            "row_offsets": views[6],
-            "slot_offsets": base_offsets + views[0].storage_offset(),
-        },
-        {
-            "block_size": weights.gate_up_block_size,
-            "group_size": weights.group_size,
-            "dtype": weights.logical_dtype,
-        },
-    )
-    dn = ConvRotTrellisTensor.from_storage(
-        {
-            "bitstreams": slab_1d,
-            "scale": views[4],
-            "block_scales": views[5],
-            "row_offsets": views[7],
-            "slot_offsets": base_offsets + views[3].storage_offset(),
-        },
-        {
-            "block_size": weights.down_block_size,
-            "group_size": weights.group_size,
-            "dtype": weights.logical_dtype,
-        },
-    )
+
+    def _wrap_trellis(
+        v_q: torch.Tensor,
+        v_sc: torch.Tensor,
+        v_bs: torch.Tensor,
+        v_ro: torch.Tensor,
+        block_size: int,
+    ) -> ConvRotTrellisTensor:
+        return ConvRotTrellisTensor.from_storage(
+            {
+                "bitstreams": slab_1d,
+                "scale": v_sc,
+                "block_scales": v_bs,
+                "row_offsets": v_ro,
+                "slot_offsets": base_offs + v_q.storage_offset(),
+            },
+            {
+                "block_size": block_size,
+                "group_size": weights.group_size,
+                "dtype": weights.logical_dtype,
+            },
+        )
+
+    gu = _wrap_trellis(views[0], views[1], views[2], views[6], weights.gate_up_block_size)
+    dn = _wrap_trellis(views[3], views[4], views[5], views[7], weights.down_block_size)
     return slab, replace(weights, gate_up=gu, down=dn)
 
 
-def repack_trellis_with_gap(
+def _repack_trellis_with_gap(
     qdata: torch.Tensor,
     row_offsets: torch.Tensor,
     slot_offsets: torch.Tensor,
@@ -1059,3 +886,337 @@ def shift_qdata_by_4b(qdata: torch.Tensor) -> torch.Tensor:
     shifted.copy_(qdata)
     assert shifted.data_ptr() % 8 == 4
     return shifted
+
+
+# ---------------------------------------------------------------------------
+# Shared CUDA Trellis & MoE test helpers (used across vendor & neutral suites)
+# ---------------------------------------------------------------------------
+
+
+def make_trellis_weights(
+    num_slots: int,
+    hidden: int,
+    inter: int,
+    *,
+    up_bs: int | None = 256,
+    dn_bs: int | None = None,
+    bpw: float = 4.5,
+    act: ActivationKind = "swiglu",
+    device: str | torch.device = "cuda",
+    **kw: Any,
+) -> MoEFixture:
+    return make_trellis_moe_weights(
+        num_slots,
+        hidden,
+        inter,
+        activation_fn=act,
+        device=device,
+        up_block_size=up_bs,
+        down_block_size=up_bs if dn_bs is None else dn_bs,
+        code_bits=bpw,
+        **kw,
+    )
+
+
+def make_trellis_pair(
+    num_slots: int, hidden: int, inter: int, **kw: Any
+) -> tuple[MoEFixture, MoEFixture]:
+    w = make_trellis_weights(num_slots, hidden, inter, **kw)
+    return w, decode_trellis_moe_weights_to_int8(w)
+
+
+def replace_trellis_proj(
+    tensor: torch.Tensor,
+    *,
+    qdata: torch.Tensor | None = None,
+    block_scales: torch.Tensor | None = None,
+    scale: torch.Tensor | None = None,
+    row_offsets: torch.Tensor | None = None,
+    slot_offsets: torch.Tensor | None = None,
+) -> ConvRotTrellisTensor:
+    assert isinstance(tensor, ConvRotTrellisTensor)
+    return ConvRotTrellisTensor.from_quantized(
+        tensor.bitstreams if qdata is None else qdata,
+        tensor.block_scales if block_scales is None else block_scales,
+        tensor.scale if scale is None else scale,
+        tensor.row_offsets if row_offsets is None else row_offsets,
+        block_size=tensor.block_size,
+        group_size=tensor.group_size,
+        logical_dtype=tensor.dtype,
+        slot_offsets=tensor.slot_offsets if slot_offsets is None else slot_offsets,
+    )
+
+
+def slice_strided_trellis_weights(
+    w: MoEFixture, *, contiguous_slot_offsets: bool = False
+) -> MoEFixture:
+    def _slice(t: torch.Tensor) -> ConvRotTrellisTensor:
+        assert isinstance(t, ConvRotTrellisTensor)
+        assert t.row_offsets is not None
+        assert t.slot_offsets is not None
+        so = t.slot_offsets[::2].contiguous() if contiguous_slot_offsets else t.slot_offsets[::2]
+        return replace_trellis_proj(
+            t,
+            block_scales=t.block_scales[::2],
+            scale=t.scale[::2],
+            row_offsets=t.row_offsets[::2],
+            slot_offsets=so,
+        )
+
+    return replace(w, gate_up=_slice(w.gate_up), down=_slice(w.down))
+
+
+def with_4b_trellis_qdata(
+    w: MoEFixture, *, shift_up: bool = False, shift_down: bool = False
+) -> MoEFixture:
+    return replace(
+        w,
+        gate_up=(
+            replace_trellis_proj(w.gate_up, qdata=shift_qdata_by_4b(w.gate_up_qdata))
+            if shift_up
+            else w.gate_up
+        ),
+        down=(
+            replace_trellis_proj(w.down, qdata=shift_qdata_by_4b(w.down_qdata))
+            if shift_down
+            else w.down
+        ),
+    )
+
+
+def repack_trellis_fixture_with_gap(
+    w_base: MoEFixture, *, gap_bytes: int
+) -> tuple[MoEFixture, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Repack both MoE Trellis projections with ``gap_bytes`` padding between slots."""
+
+    def _repack(t: torch.Tensor) -> tuple[ConvRotTrellisTensor, torch.Tensor, torch.Tensor]:
+        assert isinstance(t, ConvRotTrellisTensor)
+        assert t.row_offsets is not None
+        assert t.slot_offsets is not None
+        q, off = _repack_trellis_with_gap(
+            t.bitstreams,
+            t.row_offsets,
+            t.slot_offsets,
+            t.block_scales.shape[2],
+            gap_bytes=gap_bytes,
+        )
+        return replace_trellis_proj(t, qdata=q, slot_offsets=off), q, off
+
+    gu, up_q, up_off = _repack(w_base.gate_up)
+    dn, dn_q, dn_off = _repack(w_base.down)
+    return replace(w_base, gate_up=gu, down=dn), up_q, up_off, dn_q, dn_off
+
+
+def cuda_i64(data: Any) -> torch.Tensor:
+    return torch.tensor(data, device="cuda", dtype=torch.int64)
+
+
+def arange_ids(top_k: int) -> torch.Tensor:
+    return torch.arange(top_k, device="cuda", dtype=torch.int64).unsqueeze(0)
+
+
+def randint_ids(
+    rows: int, top_k: int, num_slots: int, *, dtype: torch.dtype = torch.int64
+) -> torch.Tensor:
+    return torch.randint(0, num_slots, (rows, top_k), device="cuda", dtype=dtype)
+
+
+def const_wts(rows: int, top_k: int, val: float, dtype: torch.dtype = _BF16) -> torch.Tensor:
+    return torch.full((rows, top_k), val, device="cuda", dtype=dtype)
+
+
+def rand_x(
+    rows: int, hidden: int, dtype: torch.dtype = _BF16, *, scale: float = 0.25
+) -> torch.Tensor:
+    t = torch.randn((rows, hidden), device="cuda", dtype=dtype)
+    return t if scale == 1.0 else t * scale
+
+
+def softmax_wts(rows: int, top_k: int, dtype: torch.dtype = _BF16) -> torch.Tensor:
+    return torch.softmax(torch.randn((rows, top_k), device="cuda", dtype=_FP32), dim=-1).to(dtype)
+
+
+def rand_wts(rows: int, top_k: int, dtype: torch.dtype = _BF16) -> torch.Tensor:
+    return (torch.rand((rows, top_k), device="cuda", dtype=dtype) + 0.1).to(dtype)
+
+
+def run_moe_and_record(
+    x: torch.Tensor | PreparedActivation,
+    w: MoEFixture,
+    ids: torch.Tensor,
+    wts: torch.Tensor,
+    **kwargs: Any,
+) -> tuple[torch.Tensor, list[str]]:
+    return record_triton_launches(lambda: call_moe(x, w, ids, wts, **kwargs))
+
+
+def assert_matches_i8_ref(
+    actual: torch.Tensor,
+    x: torch.Tensor,
+    w_i8: MoEFixture,
+    ids: torch.Tensor,
+    wts: torch.Tensor,
+    *,
+    expert_to_slot: torch.Tensor | None = None,
+    base: torch.Tensor | None = None,
+) -> torch.Tensor:
+    ref = reference_for_weights(x, w_i8, ids, wts, expert_to_slot=expert_to_slot)
+    expected = (
+        ref if base is None else (base.float() + ref.to(device="cuda", dtype=_FP32)).to(x.dtype)
+    )
+    assert_matches_reference(actual, expected, weight_format="convrot_trellis", dtype=x.dtype)
+    return ref
+
+
+def assert_neg_zero_bits(t: torch.Tensor) -> None:
+    assert torch.equal(t.view(torch.uint8), torch.full_like(t, -0.0).view(torch.uint8))
+
+
+def assert_graph_replay(
+    capture_fn: Callable[[], Any], *, before_replay: Callable[[], Any] | None = None
+) -> None:
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        capture_fn()
+    if before_replay is not None:
+        before_replay()
+    graph.replay()
+    torch.cuda.synchronize()
+
+
+def assert_prep_graph_replay(
+    x: torch.Tensor,
+    w: MoEFixture,
+    ids: torch.Tensor,
+    wts: torch.Tensor,
+    expected: torch.Tensor,
+    *,
+    base: torch.Tensor | None = None,
+) -> None:
+    prep = prep_moe(x, w)
+    out_g = torch.full_like(x, 1.0) if base is None else base.clone()
+
+    def _reset() -> None:
+        if base is None:
+            out_g.fill_(1.0)
+        else:
+            out_g.copy_(base)
+
+    # Warm the exact (has_slot_map=False, accumulate=...) specialization before graph capture.
+    call_moe(prep, w, ids, wts, out=out_g, accumulate=base is not None)
+    _reset()
+    assert_graph_replay(
+        lambda: call_moe(prep, w, ids, wts, out=out_g, accumulate=base is not None),
+        before_replay=_reset,
+    )
+    if base is None:
+        assert torch.equal(out_g, expected)
+    else:
+        ref = (base.float() + expected.to(device="cuda", dtype=_FP32)).to(x.dtype)
+        assert_matches_reference(out_g, ref, weight_format="convrot_trellis", dtype=x.dtype)
+
+
+def assert_moe_cuda_graph_patterns(
+    rows: int,
+    hidden: int,
+    run_step: Callable[[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor], Any],
+    check_fn: Callable[[torch.Tensor, torch.Tensor], None],
+    *,
+    expected_fn: Callable[
+        [torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor
+    ]
+    | None = None,
+) -> None:
+    """Capture an accumulate=True MoE step and replay random, skewed, and all-miss slot patterns."""
+    ref_step = run_step if expected_fn is None else expected_fn
+    x_buf = torch.randn((rows, hidden), device="cuda", dtype=_BF16)
+    ids_buf = randint_ids(rows, 2, 4)
+    wts_buf = rand_wts(rows, 2, _BF16)
+    slot_map_buf = cuda_i64([1, 2, -1, 0])
+    out_buf = torch.full((rows, hidden), 0.25, device="cuda", dtype=_BF16)
+
+    for _ in range(2):
+        run_step(x_buf, ids_buf, wts_buf, slot_map_buf, out_buf)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run_step(x_buf, ids_buf, wts_buf, slot_map_buf, out_buf)
+
+    patterns = (
+        (randint_ids(rows, 2, 4), cuda_i64([3, 0, -1, 1])),
+        (torch.zeros((rows, 2), device="cuda", dtype=torch.int64), cuda_i64([2, -1, -1, -1])),
+        (randint_ids(rows, 2, 4), torch.full((4,), -1, device="cuda", dtype=torch.int64)),
+    )
+    for new_ids, new_slots in patterns:
+        x_buf.normal_()
+        ids_buf.copy_(new_ids)
+        slot_map_buf.copy_(new_slots)
+        out_buf.fill_(0.5)
+        expected = ref_step(x_buf, ids_buf, wts_buf, slot_map_buf, out_buf.clone())
+        graph.replay()
+        torch.cuda.synchronize()
+        check_fn(out_buf, expected)
+
+
+def assert_compiled_once(
+    w: MoEFixture,
+    x: torch.Tensor,
+    ids: torch.Tensor,
+    wts: torch.Tensor,
+    expected: torch.Tensor,
+    *,
+    exact: bool = True,
+) -> None:
+    torch.compiler.reset()
+    try:
+        compiled = torch.compile(
+            lambda a, i, wt: call_moe(a, w, i, wt), fullgraph=True, dynamic=True
+        )
+        actual = compiled(x, ids, wts)
+        if exact:
+            assert torch.equal(actual, expected)
+        else:
+            assert_matches_reference(
+                actual, expected, weight_format="convrot_trellis", dtype=x.dtype
+            )
+    finally:
+        torch.compiler.reset()
+
+
+def assert_compile_dynamic(
+    run_fn: Callable[..., torch.Tensor],
+    frame_rows: tuple[int, ...],
+    extra_rows: tuple[int, ...],
+    make_inputs: Callable[[int], tuple[Any, ...]],
+    *,
+    exact: bool = True,
+    rtol: float = 1e-4,
+    atol: float = 1e-4,
+    inplace_arg: int | None = None,
+) -> None:
+    def _check(rows_seq: tuple[int, ...], compiled: Any) -> None:
+        for rows in rows_seq:
+            inp = make_inputs(rows)
+            if inplace_arg is None:
+                actual, expected = compiled(*inp), run_fn(*inp)
+            else:
+                eager_inp = list(inp)
+                eager_inp[inplace_arg] = inp[inplace_arg].clone()
+                actual, expected = compiled(*inp), run_fn(*eager_inp)
+                assert actual is inp[inplace_arg]
+            if exact:
+                assert torch.equal(actual, expected)
+            else:
+                torch.testing.assert_close(actual, expected, rtol=rtol, atol=atol)
+
+    torch.compiler.reset()
+    try:
+        counter = CompileCounterWithBackend("inductor")
+        compiled = torch.compile(run_fn, fullgraph=True, dynamic=True, backend=counter)
+        with torch.inference_mode():
+            _check(frame_rows, compiled)
+            assert counter.frame_count == 1
+            _check(extra_rows, compiled)
+    finally:
+        torch.compiler.reset()
