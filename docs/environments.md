@@ -47,8 +47,7 @@ recoverable OOM error. Attention uses RDNA4 codegen workarounds on Triton 3.9
 
 On-device AMD validation currently covers Linux RX 9070 XT (`gfx1201`) only; offline
 compiler checks for `gfx1200` or Windows do not establish hardware correctness or
-performance. Consult the operator guide and run regressions before relying on unmeasured
-targets.
+performance. Run regressions before relying on unmeasured targets.
 
 ### ROCm regressions
 

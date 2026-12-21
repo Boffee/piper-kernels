@@ -127,11 +127,11 @@ unexpected failures propagate. Passing `--write` updates the target architecture
 declarative `tuning.json` table in place after full invariant validation; default runs
 never modify production policy or enable runtime autotuning. Use nearby shapes when
 judging a policy change; see
-[performance tuning](../docs/dev/accelerators.md#performance-tuning).
+[performance tuning](../docs/development.md#accelerator-testing--tuning-gotchas).
 
 The [ROCm workflow](../.github/workflows/rocm.yml) runs the same small cases and
 saves their records on a provisioned RDNA4 runner. It requires the environment
-described in the development guide; the workflow alone is not hardware evidence.
+described in [environments](../docs/environments.md); the workflow alone is not hardware evidence.
 
 Add a workload to the catalog and its operation adapter, reusing the common
 input, provider, quality, and reporting utilities in `lib/`. Avoid adding

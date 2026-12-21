@@ -51,10 +51,17 @@ class ConvRotInt8Tensor(UpdatableWeightMixin, QuantizedWeight):  # pyright: igno
     ``[out, 3, 3, 3, in]``. All layouts use one scale per output channel.
 
     Convolution execution requires a finite positive FP32 scalar tensor in
-    ``act_per_tensor_scale``, on the weight device. It is checkpoint storage,
-    moved and serialized with the weight. Linear execution uses this scale when
-    present, or dynamic per-row scaling when it is None. 3-D stacked weights use
-    dynamic per-row scaling only and reject ``act_per_tensor_scale``.
+    ``act_per_tensor_scale``, on the weight device (calibrated after activation
+    and rotation; finite-positive values are a caller precondition, not host-scanned).
+    It is checkpoint storage, moved and serialized with the weight. Linear execution
+    uses this scale when present, or dynamic per-row scaling when it is None. 3-D
+    stacked weights use dynamic per-row scaling only and reject ``act_per_tensor_scale``.
+
+    2-D weights also serve as row-only ``F.embedding`` tables on CPU (including
+    ``mmap``) and GPU, and support inference-only GPU in-place ``add_`` / ``addmm_``
+    updates (overwriting ``qdata`` and ``scale`` in place—clone first if storage is
+    shared; repeated merges are lossy; pass uint64 ``rounding_seed`` for reproducible
+    stochastic rounding).
     """
 
     format_id: ClassVar[str] = "convrot_int8"

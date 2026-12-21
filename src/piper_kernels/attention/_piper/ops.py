@@ -239,7 +239,8 @@ class SparsePiperConfig:
     Construct once outside compiled regions and pass to :func:`sparse_piper_attention`
     or :func:`projected_attention` so layers with different per-head keep ratios reuse
     a single ``torch.compile`` graph (guarded only on head count, scalar/zero mode,
-    and routing policy).
+    and routing policy). Runtime sparse profiles mark the op ``cudagraph_unsafe``;
+    use explicit CUDA graphs when fixed and recapture if the profile changes.
     """
 
     _ratio_profile: _SparsePiperRatioProfile
@@ -333,26 +334,36 @@ def sparse_piper_attention(  # noqa: PLR0913 - public sparse attention entry poi
     ``[batch, sequence, heads, head_dim]``.
     Supplying one valid-prefix length per physical K64 block selects
     internally padded storage and returns that same physical layout; padded
-    query outputs are unspecified.
+    query outputs are unspecified (valid lengths in ``[1, 64]`` are a caller
+    precondition, not host-scanned).
     ``sparse_query_blocks`` optionally limits routing to the leading query
     blocks; all later query blocks attend every key block densely. Query heads
     may be an integer multiple of the shared K/V head count. Keep ratios and
     routes belong to query heads; K/V preparation and storage remain shared.
 
-    Experimental fixed-budget forced routing takes contiguous device INT32
-    ``force_block_indices[query_blocks, capacity]`` and
-    ``force_block_counts[query_blocks]``. Each row's active prefix is shared
-    across batches and heads. Counts must lie in [0, capacity]; active block
-    indices must be unique and in [0, sparse_key_blocks). The active count
-    must fit every head's budget from ``config.resolve_head_keep_blocks``.
-    These value requirements are caller preconditions, not runtime
-    tensor-content checks. Forced blocks consume the existing budget; the
-    remainder is selected by score. Index/count contents may change at fixed
-    shapes without recompiling. Compatible projection/output fusions preserve
-    these runtime inputs, including chunked query execution and the
-    independent coarse residual. Optional ``sinks`` (strided 1-D
-    FP16/BF16/FP32 ``[heads]``) folds natural-log attention sinks into the
-    final FP32 epilogue before any optional coarse residual.
+    Experimental forced routing takes device INT32 ``force_block_indices`` and
+    ``force_block_counts`` (caller preconditions—not host-scanned: active block
+    indices must be unique in ``[0, sparse_key_blocks)``; padding entries after
+    the active count are ignored):
+
+    - **Zero-ratio exact routes (``SparsePiperConfig(0.0)``):** bypasses block
+      summaries, scoring, and top-k completely. Accepts 2-D/1-D
+      ``[query_blocks, capacity]`` / ``[query_blocks]`` or 4-D/3-D
+      ``[B_route, H_route, query_blocks, capacity]`` /
+      ``[B_route, H_route, query_blocks]`` (contiguous last dim; size-1 batch/head
+      broadcast and GQA ``query_heads % H_route == 0`` supported; count ``0`` and
+      ``capacity == 0`` valid, yielding ``0.0`` with no dense suffix).
+    - **Positive-ratio fixed-budget forcing (``keep_ratio > 0``):** accepts shared
+      2-D/1-D (or ``[1, 1, ...]``) indices/counts pinning each row's active prefix
+      across batches/heads (counts must fit ``min(capacity, min(budgets))`` from
+      ``config.resolve_head_keep_blocks``) and fills remaining budget by score.
+
+    Index/count contents may change at fixed shapes without recompiling.
+    Compatible projection/output fusions preserve these runtime inputs,
+    including chunked query execution and the independent coarse residual.
+    Optional ``sinks`` (strided 1-D FP16/BF16/FP32 ``[heads]``) folds
+    natural-log attention sinks into the final FP32 epilogue before any
+    optional coarse residual.
     """
     if not isinstance(config, SparsePiperConfig):
         raise TypeError("sparse_piper_attention config must be a SparsePiperConfig instance")

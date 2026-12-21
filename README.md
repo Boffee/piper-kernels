@@ -1,75 +1,61 @@
 # Piper Kernels
 
-Quantized attention, linear, and convolution operators for PyTorch inference.
-Piper Kernels combines compact weight formats and GPU kernels with direct fused
-operators (`projected_attention`, `ffn`, `linear_projections`, `conv3d`) that
-avoid intermediate tensors and repeated preparation.
-Portable PyTorch references define the corresponding numerical operations.
+Quantized attention, linear, MoE, convolution, recurrent, sampling, cache, and single-node
+collective operators for PyTorch inference. Direct fused operators (`projected_attention`,
+`ffn`, `linear_projections`, `conv3d`, `moe_ffn`) avoid intermediate tensors and Inductor FX
+passes; portable PyTorch references (`reference.py`) define numerical parity oracles.
 
-Use the operators directly or install quantized weights in PyTorch modules.
 Applications own model loading, checkpoint naming, and device placement;
 [Piper Loader](https://github.com/Boffee/piper-loader) and
-[Piper Engine](https://github.com/Boffee/piper-engine) build on these operators
-and weight formats.
+[Piper Engine](https://github.com/Boffee/piper-engine) build on these operators and weight
+formats.
 
 ## Supported accelerators
 
-- **Inference** (all operators, attention, MoE, Conv3D, recurrent/norms):
-  **NVIDIA** (`sm80`, `sm86`, `sm89`, `sm120`, `sm121`) and
-  **AMD RDNA4** (`gfx1200`, `gfx1201`) on **Linux** and **64-bit Windows**.
-  Single-node collectives (`piper_kernels.collectives`) are supported on **Linux**
-  across those same GPUs.
+- **Inference** (all operators, attention, MoE, Conv3D, recurrent/norms, slot caches):
+  **NVIDIA** (`sm80`, `sm86`, `sm89`, `sm120`, `sm121`) and **AMD RDNA4** (`gfx1200`,
+  `gfx1201`) on **Linux** and **64-bit Windows**. Single-node collectives
+  (`piper_kernels.collectives`) support **Linux** on those same GPUs.
 - **Checkpoint quantization (`from_hp`):**
-  - `ConvRotInt8Tensor.from_hp`: NVIDIA (`sm80`/`sm86`/`sm89`/`sm120`/`sm121`), AMD RDNA4 (`gfx1200`/`gfx1201`), or CPU.
+  - `ConvRotInt8Tensor.from_hp`: supported NVIDIA or AMD RDNA4 GPUs, or CPU.
   - `ConvRotTrellisTensor.from_hp`: **NVIDIA** (`sm80`/`sm86`/`sm89`/`sm120`/`sm121`,
-    `>= 64 KiB` opt-in shared memory). Checkpoints encoded on NVIDIA run natively on
-    both NVIDIA and AMD RDNA4.
+    `>= 64 KiB` opt-in shared memory). Checkpoints encoded on NVIDIA run natively on both
+    NVIDIA and AMD RDNA4.
 
-CPU and other GPUs are unsupported for GPU compute operators (quantized and GPU-only ops,
-collectives, and slot caches) and raise `ValueError` before mutating caller-owned outputs,
-KV pools, or state. Hardware validation covers NVIDIA (`sm80`/`sm86`/`sm89`/`sm120`) on
-Linux and Windows and AMD RX 9070 XT (`gfx1201`) on Linux; see
-[environments](docs/environments.md) for CUDA/ROCm setup details.
+CPU and other GPUs are unsupported for GPU compute operators and raise `ValueError` before
+mutating caller-owned outputs, KV pools, or state. CPU remains supported for weight
+storage/offload (`ConvRotInt8Tensor.from_hp`, `from_quantized`, `from_storage`, `as_storage`,
+`dequantize`, sharding, slice/concat planning, pinning, row-only `F.embedding` including
+`mmap`), CPU host staging (`TrellisKVPagePool`, `SparseIndexerKeyCache`), layout spec queries
+(`slot_directory_storage_specs`, `host_mailbox_specs`), `merge_attention_lse`,
+`sparse_piper_coarse_residual`, plain unquantized `torch.Tensor` linear/FFN/Conv3D, and
+`meta`/`FakeTensorMode` tracing. Hardware validation covers NVIDIA (`sm80`/`sm86`/`sm89`/`sm120`) on Linux/Windows and AMD RX 9070 XT
+(`gfx1201`) on Linux; see [environments](docs/environments.md).
 
 ## Installation
 
-Requires Python 3.14 or newer, PyTorch 2.15 or newer, and Triton 3.9.
+Requires Python 3.14+, PyTorch 2.15+, and Triton 3.9:
 
 ```bash
 pip install piper-kernels
 ```
 
-The package includes all quantized weight formats (ConvRot INT8 and ConvRot Trellis)
-and requires Triton unconditionally:
-
-- **Linux:** install the CUDA or ROCm PyTorch build and its matching Triton 3.9
-  package first (`triton` on CUDA or `pytorch-triton-rocm` on ROCm).
-- **64-bit Windows:** `pip install piper-kernels` installs Triton 3.9 automatically
-  through [`triton-windows`](https://github.com/triton-lang/triton-windows).
-  Execution needs Windows 10 or 11, a supported GPU with a current driver, and
-  the Visual C++ Redistributable for Visual Studio 2015–2022. For NVIDIA,
-  `triton-windows` bundles the CUDA toolchain and TinyCC; no separate CUDA toolkit
-  or Visual Studio installation is needed. For AMD, use
-  [TheRock's ROCm PyTorch build](https://github.com/ROCm/TheRock/blob/main/RELEASES.md)
-  and its matching GPU device packages; see
+- **Linux:** install the CUDA or ROCm PyTorch build and matching Triton 3.9 first (`triton` on
+  CUDA or `pytorch-triton-rocm` on ROCm).
+- **64-bit Windows:** `pip install piper-kernels` installs Triton 3.9 via
+  [`triton-windows`](https://github.com/triton-lang/triton-windows) (requires Windows 10/11, a
+  current GPU driver, and the Visual C++ 2015–2022 Redistributable; NVIDIA needs no separate
+  CUDA toolkit or Visual Studio). For AMD, use
+  [TheRock's ROCm PyTorch build](https://github.com/ROCm/TheRock/blob/main/RELEASES.md); see
   [AMD validation coverage](docs/environments.md#rocm).
 
-Top-level `piper_kernels` exports the five canonical domain namespaces
-(`attention`, `cache`, `collectives`, `ops`, `weights`, with `weights.trellis`
-under `weights`); import operators, containers, and types directly from their
-owning domain. CPU support is retained for weight storage/offload
-(`ConvRotInt8Tensor.from_hp`, `from_quantized`, `from_storage`, `as_storage`,
-`dequantize`, sharding, row-slice planning, pinning), `TrellisKVPagePool` /
-`trellis_kv_storage_specs` host staging, `slot_directory_storage_specs` /
-`host_mailbox_specs` layout queries, `merge_attention_lse`,
-`sparse_piper_coarse_residual`, row-only quantized `F.embedding` lookups
-(including `mmap` host tables), plain unquantized `torch.Tensor` linear/FFN/Conv3D
-calls, and `meta`/`FakeTensorMode` tracing.
+Top-level `piper_kernels` exports the five domain namespaces (`attention`, `cache`,
+`collectives`, `ops`, `weights`, with `weights.trellis` under `weights`). Import operators and
+types directly from their owning domain.
 
 ## Quick start
 
-This runs dense Piper Attention on a supported GPU (NVIDIA `sm80`/`sm86`/`sm89`/`sm120`/`sm121` or AMD
-RDNA4). Inputs use `[batch, sequence, heads, head_dim]` layout:
+Dense Piper Attention on a supported GPU (`[batch, sequence, heads, head_dim]`):
 
 ```python
 import torch
@@ -86,27 +72,20 @@ with torch.inference_mode():
 print(output.shape)  # torch.Size([1, 128, 2, 64])
 ```
 
-Quantized attention approximates floating-point attention, and fused
-projection/attention operators can change rounding. Measure numerical quality
-and full-operator latency on your workload; see [attention](docs/attention.md)
-for input and backend support.
+Quantized operators approximate floating-point math, and fused paths can change rounding;
+measure numerical quality and end-to-end latency on your workload.
 
-## Guides
+## Guides & references
 
-| Task | Read |
+| Need | Read |
 |---|---|
-| Choose and use dense, KV-decode, or sparse Piper attention | [Attention](docs/attention.md) |
-| Construct, load, run, update, or shard quantized weights; run fused operators | [Weights and quantized operators](docs/weights.md) |
-| Offload MoE experts or paged KV blocks between pinned host RAM and VRAM | [GPU slot caches](docs/cache.md) |
-| Understand implementation boundaries, extend kernels, or run checks | [Development](docs/development.md) |
-| Set up CUDA/ROCm environments, caches, and regressions | [Environments](docs/environments.md) |
-| Measure performance and quality, tune, or inspect generated kernels | [Benchmarks](benchmarks/README.md) |
-
-These docs describe the checked-out revision. Use the matching Git tag for an
-installed release. [ARCHITECTURE.md](ARCHITECTURE.md) summarizes the generated
-layer DAG, features, and `custom_op` manifest; [AGENTS.md](AGENTS.md) gives
-repository instructions for coding agents; [VERSIONING.md](VERSIONING.md) covers
-compatibility and releases, and [CHANGELOG.md](CHANGELOG.md) records changes
-between releases.
+| Public API signatures & `custom_op` schemas | [tests/public_api_snapshot.txt](tests/public_api_snapshot.txt) (detailed contracts live in module & operator docstrings) |
+| Offload slot caches & `HostMailbox` wire protocol | [GPU slot caches](docs/cache.md) |
+| Trellis v4 packed weight wire format & encoder | [Trellis v4 spec](src/piper_kernels/weights/trellis/README.md) |
+| Generated layer DAG, features, `custom_op`s & ratchets | [ARCHITECTURE.md](ARCHITECTURE.md) |
+| Templates, validation contract, gotchas & checks | [Development](docs/development.md) |
+| CUDA / ROCm environments, caches & regressions | [Environments](docs/environments.md) |
+| Benchmarks & offline autotuning | [Benchmarks](benchmarks/README.md) |
+| Agent rules, release policy & history | [AGENTS.md](AGENTS.md) · [VERSIONING.md](VERSIONING.md) · [CHANGELOG.md](CHANGELOG.md) |
 
 Licensed under the [Apache License, Version 2.0](LICENSE).

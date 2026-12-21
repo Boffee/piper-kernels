@@ -251,6 +251,10 @@ class TrellisKVPagePool:
     Token-major packing (``[page_tokens, WPB]``) puts every 4-token page / sparse micro-block
     into contiguous 128-byte-aligned cache lines at ``D=256`` across all ``2..6 bpw``
     rates while keeping all 4 buffers 16-byte aligned for every ``kv_heads >= 1``.
+    Caller-managed arena buffers passed to :meth:`from_tensors` must be dense row-major
+    within each page, have 16-byte-aligned base pointers, storage offsets, and multi-page
+    ``stride(0)`` byte steps (``stride(0) >= page_elements``), and occupy pairwise disjoint
+    per-page byte spans.
     """
 
     key_bitstreams: torch.Tensor

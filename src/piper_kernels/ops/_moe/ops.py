@@ -338,7 +338,12 @@ def moe_ffn(
     :class:`~piper_kernels.weights.ConvRotTrellisTensor` weights (including
     zero-copy byte-slab or paged-arena views built via ``from_storage``).
     ``activation`` is an :class:`Activation` configuration (default
-    ``Activation.swiglu()``).
+    ``Activation.swiglu()``). Negative or out-of-range ``expert_to_slot`` entries
+    skip cleanly on-device; with ``accumulate=True`` into caller-owned ``out``,
+    all-miss rows leave ``out`` intact. Caller-supplied ``out`` must have
+    ``stride(-1) == 1`` with disjoint rows for ``M > 1`` (``out is input`` is
+    supported zero-copy at ``M == 1``) and must not alias weight storage or use
+    negated/conjugated views.
     """
     if not isinstance(accumulate, bool):
         raise TypeError("MoE accumulate must be a bool")

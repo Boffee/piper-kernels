@@ -94,9 +94,20 @@ class ConvRotTrellisTensor(QuantizedWeight):
 
     For 3-D weights, per-slot tensors accept an arbitrary non-overlapping outer
     ``stride(0)`` so interleaved slabs and paged arenas wrap zero-copy via
-    :meth:`from_storage`. Wrapping and inference never issue host readbacks or
-    synchronizations; validate untrusted variable-row ``row_offsets`` once on CPU with
-    :meth:`validate_cpu_slots` (which is O(1) and accepts an empty dict for uniform weights).
+    :meth:`from_storage` (caller preconditions: ``row_offsets[:, 0] == 0``,
+    ``slot_offsets`` and 3-D uniform ``bitstreams.stride(0)`` are 8-byte aligned for
+    ``block_size == 256`` and 4-byte aligned otherwise, and variable-row widths are
+    multiples of ``max(4, block_size // 16)`` in
+    ``[max(4, block_size // 8), 3 * block_size // 4]``). Wrapping and inference never
+    issue host readbacks or synchronizations; validate untrusted variable-row
+    ``row_offsets`` / ``slot_offsets`` once on CPU with :meth:`validate_cpu_slots`
+    (O(1) with ``{}`` for uniform weights). 2-D weights preserve optional
+    ``act_per_tensor_scale`` across transport, sharding, and :meth:`transcode_into`
+    (while direct ``F.linear`` / ``prepare_input`` always runs dynamic W8A8), also
+    support row-only ``F.embedding`` on CPU (including ``mmap``) and GPU, and
+    :meth:`from_hp` requires NVIDIA ``sm80``/``sm86``/``sm89``/``sm120``/``sm121``
+    (``>= 64 KiB`` opt-in SMEM). See ``src/piper_kernels/weights/trellis/README.md``
+    for the frozen wire format.
     """
 
     format_id: ClassVar[str] = "convrot_trellis"
@@ -379,8 +390,9 @@ class ConvRotTrellisTensor(QuantizedWeight):
         """Rotate and Trellis v4 encode a 2-D or 3-D high-precision weight.
 
         ``hp_tensor`` is a float16, bfloat16, or float32 tensor of shape ``[out, in]``
-        or ``[num_slots, out, in]``. Non-empty encoding requires an NVIDIA SM80+ CUDA
-        device (Triton 3.9+) and finite rotated values; ``hp_tensor`` is detached first.
+        or ``[num_slots, out, in]``. Non-empty encoding requires a supported NVIDIA CUDA
+        device (``sm80``/``sm86``/``sm89``/``sm120``/``sm121``, ``>= 64 KiB`` opt-in SMEM,
+        Triton 3.9+) and finite rotated values; ``hp_tensor`` is detached first.
 
         ``group_size`` sets the ConvRot block-Hadamard rotation width (16, 64, or 256).
         ``block_size`` optionally sets the Trellis block width in

@@ -5,10 +5,9 @@ Trellis coding stores a ConvRot INT8 weight in 1 to 6 bits per weight (`2` to `6
 executed directly in memory via `ConvRotTrellisTensor` (`F.linear` / `F.embedding`) and
 `piper_kernels.ops.moe_ffn` (`"convrot_trellis"` 3-D uniform or 1-D variable-row + `slot_offsets`
 expert slabs) or transcoded into `ConvRotInt8Tensor`
-via `ConvRotTrellisTensor.empty_active` / `transcode_into`. This README owns the format
-and its encoder; the
-[weights guide](../../../../docs/weights.md#encode-execute-and-decode-trellis-coded-weights)
-shows the API.
+via `ConvRotTrellisTensor.empty_active` / `transcode_into`. This README owns the frozen wire
+format and encoder; see `piper_kernels.weights.ConvRotTrellisTensor` docstrings for the Python
+API.
 
 Trellis v4 is a **universal single-decoder** 2-D vector trellis (`VECTOR_DIM = 2`,
 `STATE_BITS = 18`) using a parallel 24-bit multiplicative hash
@@ -43,21 +42,24 @@ Trellis weights support two self-describing storage layouts with zero extra meta
   is 64-bit end-to-end with no 2 GiB `int32` table cap and zero offset buffers allocated or loaded.
   `ConvRotTrellisTensor.from_hp` with scalar `code_bits` produces uniform storage natively.
 - **Variable-row (`row_offsets` present):** `bitstreams` is a 1-D `[total_bytes]` row-concatenated
-  buffer paired with `int32` `row_offsets` (and `int64` `slot_offsets` for 3-D). Row `r`'s `in / T`
+  buffer paired with `int32` `row_offsets` (and `int64` `slot_offsets` for 3-D, with
+  `row_offsets[:, 0] == 0`). Row `r`'s `in / T`
   blocks of `width_r = row_offsets[r + 1] - row_offsets[r]` stored bytes (`B_r = 8 · width_r` code
   bits, `wpb_r = width_r / 4` little-endian `uint32` words) sit back-to-back starting at byte
-  `(in / T) · (row_offsets[r] - row_offsets[0])` (plus `slot_offsets[s]` for 3-D). Per-row tensor
+  `(in / T) · (row_offsets[r] - row_offsets[0])` for 2-D or
+  `slot_offsets[s] + (in / T) · row_offsets[s, r]` for 3-D. Per-row tensor
   `code_bits` in `from_hp` produces variable-row storage.
 
 In both layouts, each block has 1 byte of `block_scales` (`BLOCK_OVERHEAD_BITS = 8`, `+0.03125 bpw`
 at `T = 256`), and a checkpoint needs only the block size `T`, the ConvRot group size, and the
 logical dtype alongside its stored tensors.
 
-For variable-row weights, `row_offsets` must be non-negative and non-decreasing, each row width
+For variable-row weights, `row_offsets` must be non-negative and non-decreasing (`row_offsets[:, 0] == 0`
+for 3-D), each row width
 must be a multiple of `max(4, T / 16)` in `[max(4, T / 8), 3·T / 4]` (constant V=2 step width
 `step_bits ∈ [2, 12]`, `0.5 bpw` granularity at `T ∈ {64, 128, 256}`; `step_bits ∈ [4, 12]` for
-`T = 16`), and `(in / T) · (row_offsets[out] - row_offsets[0])` must fit within
-`bitstreams.numel()` (or `bitstreams.numel() - slot_offsets[s]` per slot); these are caller
+`T = 16`), and `(in / T) · (row_offsets[out] - row_offsets[0])` (or `(in / T) · row_offsets[s, out]`)
+must fit within `bitstreams.numel()` (or `bitstreams.numel() - slot_offsets[s]` per slot); these are caller
 preconditions (no host readback or synchronization at decode time). `"convrot_trellis"` MoE slabs
 accept both native 3-D uniform `[num_slots, out, row_bytes]` buffers (contiguous or outer-strided
 1-DMA swap slabs) and 1-D variable-row `[total_bytes]` buffers paired with `row_offsets` and
@@ -87,12 +89,6 @@ circularly modulo `B` (word-wise `fw1 = (fw0 + 1) % wpb`).
      `win = alignbit(W[(fw0 + 1) % wpb], W[fw0], o_{2g} & 31)` where `fw0 = o_{2g} >> 5`:
      `s_{2g} = win & 0x3FFFF`, `s_{2g+1} = (win >> step_bits) & 0x3FFFF`. There is NO 3-word
      (`needs_w2`) path anywhere in Trellis v4.
-   - **4-state 1-window fast path (`1.0–2.0 bpw`):** At `step_bits ∈ {2, 3, 4}` (`bytes ∈ {32, 48, 64}`
-     at `T = 256`), 4 consecutive states (= 8 weights) satisfy `3 · step_bits <= 12 <= 14`, so all
-     4 states extract from ONE 32-bit window (`2` cross-lane shuffles instead of `4`).
-   - **4-state 64-bit window fast path (`1.0–3.0 bpw`):** At `step_bits ∈ {2..6}` (`bytes ∈ {32..96}`
-     at `T = 256`), 4 consecutive states span at most 36 bits from `o_{4t}`, extracting cleanly from
-     one 64-bit `(w1:w0)` pair (`2` cross-lane shuffles).
 3. **Parallel 24-bit multiplicative hash.** Each 18-bit state `s_t` emits two signed
    numerators `(n_{2t}, n_{2t+1}) ∈ [-512, +508]^2`:
    ```text
@@ -121,70 +117,6 @@ circularly modulo `B` (word-wise `fw1 = (fw0 + 1) % wpb`).
 NVIDIA all decode this exact same canonical `int8` value `q_i` (there is no separate
 unrounded FP32 weight path).
 
-## Backend status & implementations
-
-- **Shared Triton (`_decode/kernels.py`, `_decode/dispatch.py`, `ops/_linear/convrot/trellis/dispatch.py`):**
-  Single circular 2-word V=2 L=18 Fix8+Rnd decode kernels (`trellis_decode_int8_kernel`,
-  `trellis_decode_slots_int8_kernel`).
-  Uses `packed32_u24_dot4_2states_4w_int8` on AMD RDNA4,
-  `packed32_dp4a_2states_4w_int8` on NVIDIA CUDA, and portable 64-bit extraction
-  elsewhere. Handles 4-byte-aligned variable-row 1-D linear bitstreams and 1-D
-  `slot_offsets` MoE slabs via direct aligned `uint32` word loads.
-- **AMD RDNA4 (`gfx1200`/`gfx1201`) — Complete & verified on RX 9070 XT:**
-  - *Zero-LDS Gluon wave32 `ds_bpermute_b32` + `v_dot4_i32_i8` W8A8 GEMV*
-    ([`_amd/gemv_int8.py`](_amd/gemv_int8.py)): serves low-`M` linear (`M = 1..8`, or
-    `M = 1..4` for `N >= K` projections) and MoE decode/batched (`avg_m <= 8`,
-    4-byte-aligned 1-D `slot_offsets`). Uses 2-stage software-prefetched K-block
-    pipelining (`unroll_k = 2`), scalar per-row 3-tier dispatch (`block_n = 1`) for
-    `T = 256`: fixed-stride `w128` (`4.0 bpw`), `win64` (`1.0–3.0 bpw`) 4-state fast
-    paths, and clean 64-bit `b64` loads (`3.5` and `4.5–6.0 bpw`; every `T = 256`
-    block width is a multiple of 16 bytes, so `wpb % 4 == 0` is always even with zero
-    odd-word wrap or tail-peeling paths).
-  - *Fused Gluon LDS W8A8 WMMA* ([`_amd/isa.py`](_amd/isa.py)): serves linear `M = 9..512`
-    and MoE prefill `avg_m <= 512` (`block_size ∈ {64, 128, 256}`, 1-D `slot_offsets`)
-    with a single circular 2-word Fix8+Rnd decode tier (no `tier=0/1/2` or `needs_w2`
-    branches).
-- **NVIDIA SM8x & SM12x (`sm80`–`sm89`, `sm120`–`sm121`) — Verified live on RTX 5090 (`sm120`) and offline on `sm80`/`sm86`/`sm89`/`sm121`:**
-  - *Persistent FP16×2 V=2 L=18 Viterbi encoder* ([`_nvidia/viterbi_forward.py`](_nvidia/viterbi_forward.py)):
-    unified SMEM inner-step engine across all `k ∈ [2..12]` (`1.0–6.0 bpw`) with vectorized
-    `u32`/`v2.u32`/`v4.u32` state loads/stores, `i`-outer / `p`-inner decode amortization
-    (`1`, `2`, `4`, `8`, or `16` pairs/CTA selected by batch size), 8-op `dp4a`/`prmt` Fix8+Rnd
-    decode PTX, bit-exact 2-level chunked argmin on pure SMEM `k >= 9`, deterministic
-    tie-breaking fused `fma` argmin and cost-only PTX, and tight backpointers (2-bit packed at
-    `k = 2`, 4-bit at `k ∈ {3, 4}`, `uint16` at `k ∈ {5..8}`, `uint32` at `k >= 9`) — running
-    in pure SMEM whenever `2 * CAP * PAIRS * 4 <= 64 KiB` (covering `L = 18, k >= 8`,
-    small/medium `k ∈ {5, 6, 7}`, and coarse `L ∈ {10, 12}`), or group-parallel SMEM butterfly
-    tiles (`M = 1` warp-local for `k ∈ {5, 6, 7}`; coalesced-gather multi-step `M = 2` for
-    `k = 4`, `M = 3` for `k = 3`, `M = 4` for `k = 2`) with tile-contiguous backpointers and
-    zero-sync GPU `m_b` bucket packing.
-  - *Zero-SMEM Gluon `shfl.sync` + `dp4a.s32.s32` W8A8 GEMV*
-    ([`_nvidia/gemv_w8a8.py`](_nvidia/gemv_w8a8.py),
-    [`ops/_linear/convrot/trellis/_nvidia/kernels/gemv.py`](../../ops/_linear/convrot/trellis/_nvidia/kernels/gemv.py),
-    [`ops/_moe/_nvidia/kernels/gemv_w8a8.py`](../../ops/_moe/_nvidia/kernels/gemv_w8a8.py)): serves linear `M = 1..8`
-    and MoE decode/batched (`m1` and `batched`, 1-D `slot_offsets` aligned to 8 bytes for
-    `block_size = 256` and 4 bytes for `block_size ∈ {64, 128}`). Fuses signed byte-sum and
-    Fix8+Rnd scaling into one `dp4a.s32.s32(mb_x4, h, 128)` per weight (zero FP32, zero
-    per-block bias, zero clamp), uses `shr.u32` + `and.b32` / `shf.r.wrap.b32` without
-    `bfe.u32`, and shares one unified whole-block 2-stage software-prefetched loop for
-    `bs ∈ {128, 256}` across all `1.0–6.0 bpw` rungs (loading consecutive `uint32` pairs per
-    lane via `ld.global.cs.v2.u32` on 8-byte-aligned linear weights and 8-byte-aligned MoE
-    `slot_offsets`, with opt-in grouped `ld.global.cs.u32` (`[$1]`/`[$1+4]`) on the
-    `active_m = 4` branch of dynamic-loop (`bpr >= 3`) 4-row/warp non-Split-K `block_m = 4` MoE
-    `down_proj` to stay in SM12x's 128-reg occupancy tier, and a straight-line unrolled
-    `static_bpr ∈ {1, 2}` short-`K` path inside `_loop_whole` that keeps MoE `bpr ∈ {1, 2}`
-    projections in `32–64` regs on full 64-bit `v2.u32` loads; linear hoists a zero-SMEM scalar CTA-uniform `win64` check to
-    route `1.0–3.0` and `4.0 bpw` CTAs to 2-shuffle 64-bit window decode and `3.5`/`5.0`/`6.0 bpw`
-    CTAs to 4-shuffle decode, while shallow-`K` MoE uses single-path 4-shuffle decode),
-    alongside a 2-stage half-warp paired loop for `bs = 64`.
-  - *Fused Gluon SMEM `async_copy` + `mma_v2` W8A8*
-    ([`_nvidia/gemm_w8a8.py`](_nvidia/gemm_w8a8.py),
-    [`ops/_linear/convrot/trellis/_nvidia/kernels/gemm.py`](../../ops/_linear/convrot/trellis/_nvidia/kernels/gemm.py),
-    [`ops/_moe/_nvidia/kernels/gemm_w8a8.py`](../../ops/_moe/_nvidia/kernels/gemm_w8a8.py)): serves linear `M = 9..256`
-    (`block_size = 256`; `M = 9..128` for `64/128`, with `group_m = 8` L2 tile
-    swizzling) and MoE prefill (`avg_m <= 512`, 4-byte-aligned 1-D `slot_offsets`)
-    with a single circular 2-word Fix8+Rnd decode tier and Ampere `cp.async` activation
-    pipelining feeding `mma.sync.aligned.m16n8k32` (no `needs_w2` tier).
-
 ## Layout limits
 
 | Value | Supported | Why |
@@ -204,17 +136,10 @@ largest power of two in `{16, 32, 64, 128, 256}` that divides it: 256 for most w
 ## Encoding
 
 `ConvRotTrellisTensor.from_hp(weight, group_size=..., code_bits=..., block_size=None)` rotates
-the weight in FP32 and encodes each block. `code_bits` specifies the exact payload code bits per
-weight (excluding each block's 1-byte fixed-point scale, which adds `8 / T` bits per weight:
-`+0.03125 bpw` at `T = 256`) as either a uniform scalar or a per-row tensor (`[out]` for 2-D or
-`[num_slots, out]` for 3-D). Every entry must be an exact rung in `supported_code_bits(T)`:
-- `T ∈ {64, 128, 256}`: `(1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 5.5, 6.0)` (`0.5` steps;
-  on `T = 256`, `bytes_per_block ∈ {32, 48, 64, 80, 96, 112, 128, 144, 160, 176, 192}`, e.g.
-  `4.5` stores 144 code bytes with `step_bits = 9`, `4.0` stores 128 code bytes with
-  `step_bits = 8`, `2.0` stores 64 code bytes with `step_bits = 4`, and `1.0` stores 32 code
-  bytes with `step_bits = 2`).
-- `T = 32`: `(1.0, 2.0, 3.0, 4.0, 5.0, 6.0)` (`1.0` steps).
-- `T = 16`: `(2.0, 4.0, 6.0)` (`2.0` steps; floored at `2.0` to preserve 4-byte block alignment).
+the weight in FP32 and encodes each block. `code_bits` specifies exact payload code bits per
+weight (excluding the 1-byte block scale, `+8 / T` bpw) as a uniform scalar or per-row tensor
+drawn from `supported_code_bits(T)` (`0.5` steps on `T >= 64`, `1.0` on `T = 32`, `2.0` on
+`T = 16`).
 
 When `code_bits` varies across rows, rows are packed into memory-bounded rate-grouped chunks,
 encoded concurrently across per-rate CUDA streams (with lockstep per-column GEMMs under
@@ -241,10 +166,10 @@ Measured across 8 real BF16 layers from MiniMax-H3 DiT (`to_q`, `down`, `gate`, 
 Qwen3-0.6B (`q_proj`, `down_proj`, `gate_proj` incl. kurtosis 6.30), and Gemma3-12B
 (`v_proj`), with exact circular wrap (`T = 256`, `group_size = 256`, data-free MSE):
 
-| Code bpw (v4 total bpw) | 2.00 (2.03) | 2.25 (2.28) | 3.00 (3.03) | 4.00 (4.03) | 6.00 (6.03) |
-|---|---|---|---|---|---|
-| v3 V=1 L=16 UE4M4+4B guard (dB) | 11.54 | 13.01 | 17.46 | 23.40 | 35.20 |
-| **v4 V=2 L=18 Fix8+Rnd guard-free (dB)** | **11.62** (+0.08) | **13.08** (+0.07) | **17.51** (+0.05) | **23.36** (-0.05) | **34.79** (-0.41) |
+| Code bpw (v4 total bpw) | 2.00 (2.03) | 3.00 (3.03) | 4.00 (4.03) | 6.00 (6.03) |
+|---|---|---|---|---|
+| v3 V=1 L=16 UE4M4+4B guard (dB) | 11.54 | 17.46 | 23.40 | 35.20 |
+| **v4 V=2 L=18 Fix8+Rnd guard-free (dB)** | **11.62** (+0.08) | **17.51** (+0.05) | **23.36** (-0.05) | **34.79** (-0.41) |
 
 Dropping the 4-byte wrap guard saves `0.125 bpw` of VRAM on every block, so v4 matches
 or beats v3 across the full 2–6 bpw range at equal VRAM while unifying all paths onto
