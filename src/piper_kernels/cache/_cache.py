@@ -244,6 +244,116 @@ def _reset_s3_scores(policy_tensors: tuple[torch.Tensor, ...], *, num_resident: 
         s3_state[ghost_start:].fill_(-1)
 
 
+def _scatter_amin_clear_(
+    dst: torch.Tensor,
+    safe_idx: torch.Tensor,
+    cur: torch.Tensor,
+    mask: torch.Tensor,
+    fill_value: int | float,
+) -> None:
+    """Clear masked entries to ``fill_value`` via atomic min without clobbering index 0."""
+    dst.scatter_reduce_(
+        0, safe_idx, torch.where(mask, fill_value, cur), reduce="amin", include_self=True
+    )
+
+
+def _pack_kept_i32(vals: torch.Tensor, keep: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Stable-pack ``vals[keep]`` to the front (padded with ``-1``) using fixed-shape ops."""
+    order = torch.argsort((~keep).to(torch.int32), stable=True)
+    packed = vals.index_select(0, order)
+    new_len = keep.sum(dtype=torch.int32)
+    pos = torch.arange(vals.numel(), dtype=torch.int64, device=vals.device)
+    return torch.where(pos < new_len.to(torch.int64), packed, -1), new_len
+
+
+def _invalidate_ewma(
+    ewma: torch.Tensor,
+    ewma_state: torch.Tensor,
+    *,
+    num_resident: int,
+    valid: torch.Tensor,
+    safe_items: torch.Tensor,
+    clear_res: torch.Tensor,
+    res_local: torch.Tensor,
+) -> None:
+    # EWMA scores obey the non-negative invariant (ewma >= 0.0), so amin-clearing to 0.0 is exact.
+    _scatter_amin_clear_(ewma, safe_items, ewma.index_select(0, safe_items), valid, 0.0)
+    if num_resident > 0:
+        min_vacated = torch.where(clear_res, res_local, num_resident).amin().view(1)
+        ewma_state[2:3].copy_(torch.minimum(ewma_state[2:3], min_vacated))
+
+
+def _compact_s3_ring(
+    ring: torch.Tensor,
+    meta_slice: torch.Tensor,
+    slot_to_item: torch.Tensor,
+    any_res: torch.Tensor,
+) -> None:
+    cap = ring.numel()
+    if cap == 0:
+        return
+    dev = ring.device
+    pos = torch.arange(cap, dtype=torch.int64, device=dev)
+    head = meta_slice[0].to(torch.int64)
+    length = meta_slice[2].to(torch.int64)
+    vals = ring.index_select(0, (head + pos) % cap)
+    safe_vals = vals.clamp(min=0, max=slot_to_item.numel() - 1).to(torch.int64)
+    keep = (pos < length) & (vals >= 0) & (slot_to_item.index_select(0, safe_vals) >= 0)
+    new_ring, new_len = _pack_kept_i32(vals, keep)
+    ring.copy_(torch.where(any_res, new_ring, ring))
+    zero_i32 = torch.zeros((), dtype=torch.int32, device=dev)
+    new_meta = torch.stack((zero_i32, torch.remainder(new_len, cap).to(torch.int32), new_len))
+    meta_slice.copy_(torch.where(any_res, new_meta, meta_slice))
+
+
+def _invalidate_s3_fifo(
+    s3_state: torch.Tensor,
+    s3_stamp: torch.Tensor,
+    *,
+    num_items: int,
+    num_resident: int,
+    slot_to_item: torch.Tensor,
+    items_i32: torch.Tensor,
+    valid: torch.Tensor,
+    safe_items: torch.Tensor,
+    clear_res: torch.Tensor,
+) -> None:
+    if num_resident <= 0:
+        return
+    small_cap, main_cap, ghost_cap, rings_len = s3_fifo_ring_layout(num_resident)
+    free_off = S3_FIFO_META_LEN
+    small_off = free_off + num_resident
+    main_off = small_off + small_cap
+    ghost_off = small_off + num_resident
+    gpos_off = free_off + rings_len
+
+    s3_stamp.masked_fill_(slot_to_item < 0, 0)
+
+    if ghost_cap > 0:
+        ghost_ring = s3_state[ghost_off : ghost_off + ghost_cap]
+        gpos = s3_state[gpos_off : gpos_off + num_items]
+        cur_gp = gpos.index_select(0, safe_items)
+        in_ghost = valid & (cur_gp >= 0) & (cur_gp < ghost_cap)
+        safe_gp = torch.where(in_ghost, cur_gp, 0).to(torch.int64)
+        cur_g_item = ghost_ring.index_select(0, safe_gp)
+        _scatter_amin_clear_(
+            ghost_ring, safe_gp, cur_g_item, in_ghost & (cur_g_item == items_i32), -1
+        )
+        _scatter_amin_clear_(gpos, safe_items, cur_gp, in_ghost, -1)
+
+    any_res = clear_res.any()
+    _compact_s3_ring(
+        s3_state[small_off : small_off + small_cap], s3_state[0:3], slot_to_item, any_res
+    )
+    _compact_s3_ring(s3_state[main_off : main_off + main_cap], s3_state[3:6], slot_to_item, any_res)
+
+    free_stack = s3_state[free_off : free_off + num_resident]
+    slots_desc = torch.arange(num_resident - 1, -1, -1, dtype=torch.int32, device=s3_state.device)
+    new_free, new_free_top = _pack_kept_i32(slots_desc, (slot_to_item < 0).flip(0))
+    free_stack.copy_(torch.where(any_res, new_free, free_stack))
+    s3_state[9:10].copy_(torch.where(any_res, new_free_top.view(1), s3_state[9:10]))
+
+
 @dataclass(frozen=True, slots=True)
 class _PolicySpec:
     fields: tuple[str, ...]
@@ -339,23 +449,25 @@ def _normalize_item_tier(
     return torch.tensor(vals, dtype=torch.int32, device=device)
 
 
-def _validate_commit_indices(
+def _validate_index_input(
     raw: Sequence[int] | torch.Tensor,
     *,
     name: str,
     upper: int,
     device: torch.device,
+    operator: str,
+    allow_duplicates: bool = False,
 ) -> torch.Tensor:
     if isinstance(raw, torch.Tensor):
         checked = require_strided(raw, name=name)
-        reject_autograd(checked, operator="SlotDirectory.commit_resident_")
+        reject_autograd(checked, operator=operator)
         if checked.ndim != 1:
             raise ValueError(f"{name} must be 1-D, got shape {tuple(checked.shape)}")
         if checked.dtype not in (torch.int32, torch.int64):
             raise ValueError(f"{name} must have dtype int32 or int64, got {checked.dtype}")
         if checked.device != device:
             raise ValueError(f"{name} must be on {device}, got {checked.device}")
-        return checked.contiguous()
+        return checked
     if isinstance(raw, (str, bytes)) or not isinstance(raw, Sequence):
         raise TypeError(f"{name} must be a 1-D int tensor or sequence of ints")
     seen: set[int] = set()
@@ -365,9 +477,10 @@ def _validate_commit_indices(
             raise TypeError(f"{name}[{idx}] must be an integer, got {type(elem).__name__}")
         if elem < 0 or elem >= upper:
             raise ValueError(f"{name}[{idx}]={elem} out of [0, {upper})")
-        if elem in seen:
-            raise ValueError(f"duplicate entry {elem} in {name}")
-        seen.add(elem)
+        if not allow_duplicates:
+            if elem in seen:
+                raise ValueError(f"duplicate entry {elem} in {name}")
+            seen.add(elem)
         vals.append(elem)
     return torch.tensor(vals, dtype=torch.int64, device=device)
 
@@ -777,6 +890,93 @@ class SlotDirectory:
             directories=owned, device_slabs=(), offsets=named_tensors, is_fake=fake
         )
 
+    def invalidate_(self, items: Sequence[int] | torch.Tensor) -> None:
+        """Invalidate individual logical item IDs and reclaim vacated resident slots in-place.
+
+        Step-boundary operation supported for both ``policy='s3_fifo'`` and ``policy='ewma'``
+        with zero host readbacks. Clears matching resident and scratch mappings owned by this
+        directory, reclaims vacated S3-FIFO slots onto the free stack (compacting Small/Main
+        rings and clearing matching Ghost entries) or lowers the EWMA empty-slot cursor and
+        zeros EWMA scores so recycled IDs start cold. Empty inputs, duplicates, and IDs not
+        currently tracked are safe no-ops; matching :meth:`commit_resident_`, Python sequences
+        validate bounds ``[0, num_items)`` while GPU tensors treat out-of-range sentinels
+        (such as ``-1`` padding) as GPU-side no-ops.
+        """
+        dev = self.device
+        pspec = _POLICY_SPECS[self.policy]
+        items_t = _validate_index_input(
+            items,
+            name="items",
+            upper=self.num_items,
+            device=dev,
+            operator="SlotDirectory.invalidate_",
+            allow_duplicates=True,
+        )
+        dir_tensors = self.directory_tensors()
+        reject_autograd(*dir_tensors, operator="SlotDirectory.invalidate_")
+        if not is_fake_or_compiling((*dir_tensors, items_t)):
+            for name, tensor in zip(pspec.fields, dir_tensors, strict=True):
+                check_tensor_mutability(tensor, name=name)
+        self._check_disjoint_from(("items", items_t))
+        if items_t.shape[0] == 0:
+            return
+
+        items_i64 = items_t.to(torch.int64)
+        items_i32 = items_t.to(torch.int32)
+        valid = (items_i64 >= 0) & (items_i64 < self.num_items)
+        safe_items = torch.where(valid, items_i64, 0)
+        cur_slot = self.item_to_slot.index_select(0, safe_items).to(torch.int64)
+
+        res_end = self.slot_base + self.num_resident
+        in_res = valid & (cur_slot >= self.slot_base) & (cur_slot < res_end)
+        if self.num_resident > 0:
+            res_local = cur_slot - self.slot_base
+            safe_res = torch.where(in_res, res_local, 0)
+            cur_occ = self._slot_to_item.index_select(0, safe_res)
+            clear_res = in_res & (cur_occ == items_i32)
+            _scatter_amin_clear_(self._slot_to_item, safe_res, cur_occ, clear_res, -1)
+        else:
+            res_local = torch.zeros_like(cur_slot)
+            clear_res = torch.zeros_like(valid)
+
+        in_scr = valid & (cur_slot >= res_end) & (cur_slot < res_end + self.num_scratch)
+        if self.num_scratch > 0:
+            safe_scr = torch.where(in_scr, cur_slot - res_end, 0)
+            cur_scr = self._scratch_items.index_select(0, safe_scr)
+            clear_scr = in_scr & (cur_scr == items_i32)
+            _scatter_amin_clear_(self._scratch_items, safe_scr, cur_scr, clear_scr, -1)
+        else:
+            clear_scr = torch.zeros_like(valid)
+
+        _scatter_amin_clear_(
+            self.item_to_slot, safe_items, cur_slot.to(torch.int32), clear_res | clear_scr, -1
+        )
+
+        if self.policy == "ewma":
+            ewma, ewma_state = self._policy_tensors
+            _invalidate_ewma(
+                ewma,
+                ewma_state,
+                num_resident=self.num_resident,
+                valid=valid,
+                safe_items=safe_items,
+                clear_res=clear_res,
+                res_local=res_local,
+            )
+        else:
+            _, s3_state, _, s3_stamp = self._policy_tensors
+            _invalidate_s3_fifo(
+                s3_state,
+                s3_stamp,
+                num_items=self.num_items,
+                num_resident=self.num_resident,
+                slot_to_item=self._slot_to_item,
+                items_i32=items_i32,
+                valid=valid,
+                safe_items=safe_items,
+                clear_res=clear_res,
+            )
+
     def commit_resident_(
         self,
         items: Sequence[int] | torch.Tensor,
@@ -789,9 +989,19 @@ class SlotDirectory:
                 "use initial_resident_items or cache_plan_put_ for policy='s3_fifo'"
             )
         dev = self.device
-        items_t = _validate_commit_indices(items, name="items", upper=self.num_items, device=dev)
-        slots_t = _validate_commit_indices(
-            resident_slots, name="resident_slots", upper=self.num_resident, device=dev
+        items_t = _validate_index_input(
+            items,
+            name="items",
+            upper=self.num_items,
+            device=dev,
+            operator="SlotDirectory.commit_resident_",
+        )
+        slots_t = _validate_index_input(
+            resident_slots,
+            name="resident_slots",
+            upper=self.num_resident,
+            device=dev,
+            operator="SlotDirectory.commit_resident_",
         )
         if items_t.shape[0] != slots_t.shape[0]:
             raise ValueError(

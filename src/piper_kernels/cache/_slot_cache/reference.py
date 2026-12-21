@@ -256,15 +256,10 @@ class _S3RefState:
                 self._ring_push(v, self.small_off, self.small_cap, 0)
         return -1, False
 
-    def _admit_warmup(self, want_main: bool) -> int:
+    def _admit_warmup(self) -> int:
         self.state[9] -= 1
         v = self.state[self.free_off + self.state[9]]
-        if want_main and self.main_cap > 0:
-            if self.state[5] < self.main_cap:
-                self._ring_push(v, self.main_off, self.main_cap, 3)
-            else:
-                self._ring_push(v, self.small_off, self.small_cap, 0)
-        elif self.small_cap > 0:
+        if self.small_cap > 0:
             if self.state[2] < self.small_cap:
                 self._ring_push(v, self.small_off, self.small_cap, 0)
             else:
@@ -293,7 +288,7 @@ class _S3RefState:
 
     def admit_slot(self, want_main: bool) -> tuple[int, bool]:
         if self.state[9] > 0:
-            return self._admit_warmup(want_main), False
+            return self._admit_warmup(), False
         return self._admit_evict(prefer_main=want_main)
 
     def commit_admit(self, e: int) -> tuple[int, int]:

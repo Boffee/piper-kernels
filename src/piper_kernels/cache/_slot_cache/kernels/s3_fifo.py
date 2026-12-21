@@ -395,13 +395,23 @@ def _s3_admit_batch_engine(  # noqa: C901 - fused S3-FIFO admit engine kernel
     b_offs = tl.arange(0, batch_w)
     m_done = 0
 
-    # --- Sub-phase A: Vectorized warmup while free_top > 0 (g_len == 0 invariant) ---
+    # --- Sub-phase A: Vectorized free-slot admission while free_top > 0 ---
     while (m_done < n_admit_lim) & (free_top > 0):
         b_lim = tl.minimum(batch_w, tl.minimum(n_admit_lim - m_done, free_top))
         if small_cap > 0:
             b_lim = tl.minimum(b_lim, (small_cap - s_len) if (s_len < small_cap) else small_cap)
         in_b = b_offs < b_lim
         e_b = tl.load(admit_buf_ptr + m_done + b_offs, mask=in_b, other=0, cache_modifier=cm)
+        if ghost_cap > 0:
+            g_pos_b = tl.load(gpos_ptr + e_b, mask=in_b, other=-1, cache_modifier=cm)
+            is_ghost_b = in_b & (g_pos_b >= 0) & (g_pos_b < ghost_cap)
+            tl.store(
+                ghost_ptr + tl.where(is_ghost_b, g_pos_b, 0),
+                -1,
+                mask=is_ghost_b,
+                cache_modifier=cm,
+            )
+            tl.store(gpos_ptr + e_b, -1, mask=is_ghost_b, cache_modifier=cm)
         v_b = tl.load(free_ptr + (free_top - 1 - b_offs), mask=in_b, other=0, cache_modifier=cm)
         free_top -= b_lim
         if small_cap == 0:

@@ -113,6 +113,7 @@ class SlotDirectory:
   def commit_resident_(self, items: Sequence[int] | torch.Tensor, resident_slots: Sequence[int] | torch.Tensor) -> None
   def copy_scores_from_(self, other: SlotDirectory) -> None
   def directory_tensors(self) -> tuple[torch.Tensor, ...]
+  def invalidate_(self, items: Sequence[int] | torch.Tensor) -> None
   def reset_(self) -> None
   def reset_scores_(self) -> None
   field item_tier: torch.Tensor | None

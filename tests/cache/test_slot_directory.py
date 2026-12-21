@@ -838,3 +838,191 @@ def test_gpu_slot_directory_copy_scores_from_rebalance_continuity() -> None:
     assert int(fp_prom.num_ops.item()) == 1
     assert 2 <= int(fp_prom.dst_slots[0].item()) < new_dir.num_resident  # promoted into tier 1
     assert int(fp_prom.evict_items[0].item()) >= 16
+
+
+def test_slot_directory_invalidate_meta_fake_and_validation() -> None:
+    """Validate invalidate_() on meta/FakeTensorMode and reject invalid inputs before mutation."""
+    for policy in ("ewma", "s3_fifo"):
+        meta_dir = _empty_dir(16, 6, 2, "meta", policy=policy)
+        meta_dir.invalidate_([])
+        meta_dir.invalidate_([0, 3, 3, 15])
+        meta_dir.invalidate_(_meta_int32(0))
+        meta_dir.invalidate_(torch.empty((4,), dtype=torch.int64, device="meta"))
+
+        _expect_error(
+            "1-D int tensor or sequence of ints",
+            lambda d=meta_dir: d.invalidate_("01"),  # type: ignore[arg-type]
+            TypeError,
+        )
+        _expect_error("must be an integer", lambda d=meta_dir: d.invalidate_([True]), TypeError)
+        _expect_error(r"out of \[0, 16\)", lambda d=meta_dir: d.invalidate_([-1]))
+        _expect_error(r"out of \[0, 16\)", lambda d=meta_dir: d.invalidate_([16]))
+        _expect_error("must be 1-D", lambda d=meta_dir: d.invalidate_(_meta_int32(2, 2)))
+        _expect_error(
+            "int32 or int64",
+            lambda d=meta_dir: d.invalidate_(torch.empty((2,), dtype=torch.float32, device="meta")),
+        )
+        _expect_error(
+            "must be on meta",
+            lambda d=meta_dir: d.invalidate_(torch.tensor([0], dtype=torch.int32, device="cpu")),
+        )
+
+        with FakeTensorMode():
+            f_dir = _empty_dir(16, 6, 2, "cuda:0", policy=policy)
+            f_dir.invalidate_([])
+            f_dir.invalidate_([1, 1, 4])
+            f_dir.invalidate_(torch.empty((3,), dtype=torch.int32, device="cuda:0"))
+            f_dir.invalidate_(torch.empty((0,), dtype=torch.int64, device="cuda:0"))
+
+
+@pytest.mark.gpu
+@_GPU
+def test_gpu_ewma_invalidate_reclamation_and_multitier_parity() -> None:
+    """Verify EWMA invalidate_() clears resident/scratch, lowers empty_cursor, and zeros scores."""
+    dev = torch.device("cuda:0")
+    act, ref = _make_dir_pair(
+        24,
+        6,
+        3,
+        dev,
+        slot_base=4,
+        initial_resident_items=[0, 1, 2, 12, 13, 14],
+        tier_resident_counts=(3, 3),
+        item_tier=[0] * 12 + [1] * 12,
+    )
+    for _ in range(3):
+        req = _int32([0, 1, 2, 12, 13, 14], dev)
+        cache_plan_fetch_(req, act, decay=0.95)
+        cache_plan_fetch_reference_(req, ref, decay=0.95)
+    req_scr = _int32([6, 7], dev)
+    cache_plan_fetch_(req_scr, act, promote=False)
+    cache_plan_fetch_reference_(req_scr, ref, promote=False)
+    assert float(act.ewma[1].item()) > 0.0
+    assert float(act.ewma[13].item()) > 0.0
+    assert int(act.directory_tensors()[4][2].item()) == 6
+
+    snap = [t.clone() for t in act.directory_tensors()]
+    act.invalidate_(torch.tensor([-1, 24, 1 << 35], dtype=torch.int64, device=dev))
+    for cur, before in zip(act.directory_tensors(), snap, strict=True):
+        assert torch.equal(cur, before)
+
+    inv_ids = torch.tensor([1, 13, 6, 1, 20, -1, 999], dtype=torch.int64, device=dev)
+    act.invalidate_(inv_ids)
+    ref.invalidate_([1, 13, 6, 20])
+    _assert_dir_parity(act, ref)
+
+    assert int(act.item_to_slot[1].item()) == -1
+    assert int(act.item_to_slot[13].item()) == -1
+    assert int(act.item_to_slot[6].item()) == -1
+    assert int(act.item_to_slot[7].item()) >= act.slot_base + act.num_resident
+    assert act.slot_to_item.cpu().tolist() == [0, -1, 2, 12, -1, 14]
+    assert float(act.ewma[1].item()) == 0.0
+    assert float(act.ewma[13].item()) == 0.0
+    assert float(act.ewma[6].item()) == 0.0
+    assert float(act.ewma[0].item()) > 0.0
+    assert int(act.directory_tensors()[4][2].item()) == 1
+
+    req_refill = _int32([8, 18], dev)
+    fp_act = cache_plan_fetch_(
+        req_refill, act, max_promote=2, hysteresis=1e6, record_evictions=True
+    )
+    fp_ref = cache_plan_fetch_reference_(
+        req_refill, ref, max_promote=2, hysteresis=1e6, record_evictions=True
+    )
+    _assert_fetch_plan_parity(fp_act, fp_ref)
+    _assert_dir_parity(act, ref)
+    assert fp_act.evict_items is not None
+    assert fp_act.dst_slots is not None
+    assert torch.all(fp_act.evict_items == -1)
+    assert sorted(fp_act.dst_slots.cpu().tolist()) == [1, 4]
+
+
+@pytest.mark.gpu
+@_GPU
+def test_gpu_ewma_invalidate_slot_base_and_guards() -> None:
+    """Verify EWMA invalidate_() isolates slot_base and rejects aliasing, autograd, immutability."""
+    dev = torch.device("cuda:0")
+    shared_i2s = torch.full((16,), -1, dtype=torch.int32, device=dev)
+    dir_a = _empty_dir(
+        16, 4, 2, dev, slot_base=0, item_to_slot=shared_i2s, initial_resident_items=[0, 1]
+    )
+    dir_b = _empty_dir(
+        16, 4, 2, dev, slot_base=6, item_to_slot=shared_i2s, initial_resident_items=[8, 9]
+    )
+    dir_a.invalidate_([0, 8])
+    assert int(shared_i2s[0].item()) == -1
+    assert int(shared_i2s[8].item()) == 6
+    assert dir_b.slot_to_item[0].item() == 8
+
+    snap_a = [t.clone() for t in dir_a.directory_tensors()]
+    for aliased in (dir_a.slot_to_item, dir_a.slot_to_item[::2], dir_a.item_to_slot[:4]):
+        _expect_error("must not alias", lambda a=aliased: dir_a.invalidate_(a))
+    for cur, before in zip(dir_a.directory_tensors(), snap_a, strict=True):
+        assert torch.equal(cur, before)
+
+    grad_d = _empty_dir(8, 2, 1, dev, initial_resident_items=[0])
+    grad_d.ewma.requires_grad_(True)
+    _expect_error("autograd", lambda: grad_d.invalidate_([0]), RuntimeError)
+    assert int(grad_d.item_to_slot[0].item()) == 0
+
+    with torch.inference_mode():
+        inf_d = _empty_dir(8, 2, 1, dev, initial_resident_items=[0])
+    _expect_error("Cannot mutate inference", lambda: inf_d.invalidate_([0]), RuntimeError)
+    assert int(inf_d.item_to_slot[0].item()) == 0
+
+
+@pytest.mark.gpu
+@_GPU
+@pytest.mark.parametrize(("num_resident", "num_scratch"), [(0, 3), (4, 0)])
+def test_gpu_ewma_invalidate_edge_capacities(num_resident: int, num_scratch: int) -> None:
+    """Verify EWMA invalidate_() handles num_resident==0 and num_scratch==0 cleanly."""
+    dev = torch.device("cuda:0")
+    act, ref = _make_dir_pair(
+        12,
+        num_resident,
+        num_scratch,
+        dev,
+        initial_resident_items=list(range(num_resident)) if num_resident > 0 else None,
+    )
+    req = _int32([0, 1, 2], dev)
+    cache_plan_fetch_(req, act, max_promote=num_resident)
+    cache_plan_fetch_reference_(req, ref, max_promote=num_resident)
+    act.invalidate_(_int32([0, 2, -1], dev))
+    ref.invalidate_([0, 2])
+    _assert_dir_parity(act, ref)
+    assert int(act.item_to_slot[0].item()) == -1
+    assert int(act.item_to_slot[2].item()) == -1
+    assert float(act.ewma[0].item()) == 0.0
+    assert float(act.ewma[1].item()) > 0.0
+
+
+@pytest.mark.gpu
+@_GPU
+def test_gpu_ewma_invalidate_compile_parity() -> None:
+    """Verify torch.compile(fullgraph=True, dynamic=True) parity for EWMA invalidate_()."""
+    dev = torch.device("cuda:0")
+    act, ref = _make_dir_pair(24, 6, 2, dev, initial_resident_items=[0, 1, 2, 3, 4, 5])
+    for _ in range(3):
+        warm = _int32([0, 1, 2, 3, 4, 5], dev)
+        cache_plan_fetch_(warm, act, decay=0.95)
+        cache_plan_fetch_reference_(warm, ref, decay=0.95)
+
+    @torch.compile(fullgraph=True, dynamic=True)
+    def inv_and_fetch(inv_ids: torch.Tensor, req_ids: torch.Tensor) -> torch.Tensor:
+        act.invalidate_(inv_ids)
+        fp = cache_plan_fetch_(req_ids, act, max_promote=4, hysteresis=1e6, record_evictions=True)
+        assert fp.evict_items is not None
+        return fp.evict_items
+
+    with torch.inference_mode():
+        for inv_l, req_l in (([1, 4, -1], [10, 11]), ([0, 2, 5], [12, 13, 14])):
+            inv_t, req_t = _int32(inv_l, dev), _int32(req_l, dev)
+            ev_act = inv_and_fetch(inv_t, req_t)
+            ref.invalidate_(inv_t)
+            fp_ref = cache_plan_fetch_reference_(
+                req_t, ref, max_promote=4, hysteresis=1e6, record_evictions=True
+            )
+            assert fp_ref.evict_items is not None
+            assert torch.equal(ev_act, fp_ref.evict_items)
+            assert torch.all(ev_act == -1)
+            _assert_dir_parity(act, ref)
