@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import sys
 from collections.abc import Callable, Collection, Sequence
+from dataclasses import replace
 from functools import partial
 from typing import Any, Literal
 
@@ -25,9 +26,12 @@ from _compile_resources import (
 from _nvidia_resources import capture_cuda_spill_stores, register_count
 from triton.backends.compiler import GPUTarget
 
+from piper_kernels._triton.compiler import default_triton_compile
 from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels.ops import Activation
 from piper_kernels.ops._moe import contracts as moe_contracts
 from piper_kernels.ops._moe._amd import backend as amd_backend
+from piper_kernels.ops._moe._amd import tuning as amd_tuning
 from piper_kernels.ops._moe._compile import compile_moe_kernels
 from piper_kernels.ops._moe._nvidia import backend as nv_backend
 from piper_kernels.ops._moe.contracts import max_bucket_tiles, select_bucket_num_warps
@@ -970,12 +974,78 @@ def test_offline_trellis_compile_matrix_zero_spills(
 @pytest.mark.parametrize("block_size", [64, 128, 256])
 def test_offline_rdna4_trellis_moe_gluon_tiers_zero_spills(block_size: int) -> None:
     """Verify RDNA4 Gluon W8A8 compiles zero-spill across all 3 adaptive M-tiers and block sizes."""
-    for rows in (32, 384, 1600) if block_size == 256 else (32, 1600):
+    for rows in (32, 384, 1600) if block_size in (64, 256) else (32, 1600):
         compiled = _trellis(_GFX1201, rows, 2, slots=8, bs=block_size, fns={_K_AMD_GEMM})
         _assert_keys(compiled, _TRELLIS_GLUON_KEYS, {"gather", *_AMD_TRELLIS_GEMV_KEYS})
         assert 0 < compiled["trellis_gluon_w8a8_up"].metadata.shared <= 64 * 1024
         assert 0 < compiled["trellis_gluon_w8a8_down"].metadata.shared <= 64 * 1024
         _assert_amd_trellis_compiled_kernels(compiled, "gfx1201")
+
+
+@REQUIRES_LINUX_HIP
+def test_offline_rdna4_trellis_gluon_sublevel_and_warp_invariants() -> None:
+    """Verify compile-time WMMA warp guards reject redundant N-warps and accept valid sub-levels."""
+    gfx1201_arch = amd_tuning.ARCH_TUNINGS["gfx1201"]
+    accel = AcceleratorTarget.from_compiler_target(_GFX1201)
+
+    def _compile_cfg(
+        cfg: amd_tuning.AmdTrellisGluonConfig, bs: int
+    ) -> triton.compiler.CompiledKernel:
+        be = amd_backend.make_backend(
+            replace(
+                gfx1201_arch,
+                trellis_gluon=amd_tuning.AmdTrellisGluonTuning(
+                    rules=(amd_tuning.AmdTrellisGluonRule(cfg=cfg),)
+                ),
+            )
+        )
+        inp = moe_contracts.MoECompileInputs(
+            target=accel,
+            rows=64,
+            top_k=2,
+            num_slots=8,
+            active_slots_hint=0,
+            logical_elem_bytes=2,
+            hidden_size=256,
+            intermediate_size=256,
+            gate_up_out=512,
+            block_size=bs,
+            activation=Activation.swiglu(),
+            has_slot_map=False,
+            split_k=1,
+            accumulate=False,
+        )
+        cands = be.plan_trellis_gluon_compile(inp, chunk_rows=64)
+        assert cands
+        return cands[0].compile(_GFX1201, _BF16, default_triton_compile)
+
+    # Direct redundant N-warp, under-tiled M, or under-wide N (block_n < 4*num_warps) must fail.
+    for bad_cfg, bs in (
+        (amd_tuning.AmdTrellisGluonConfig(16, 32, 1, 4, block_k=64, num_stages=1), 64),
+        (amd_tuning.AmdTrellisGluonConfig(16, 64, 1, 8, block_k=128, num_stages=1), 256),
+        (amd_tuning.AmdTrellisGluonConfig(16, 64, 2, 4, block_k=128, num_stages=1), 256),
+        (amd_tuning.AmdTrellisGluonConfig(256, 16, 16, 16, block_k=64, num_stages=1), 64),
+        (amd_tuning.AmdTrellisGluonConfig(128, 32, 8, 16, block_k=64, num_stages=1), 64),
+    ):
+        with pytest.raises(triton.compiler.errors.CompilationError):
+            _compile_cfg(bad_cfg, bs)
+
+    # Fallback m16 + previously broken sub-level shapes + 16-warp bn=128 (sub_wm=2) + 4-level
+    # 256x64/256x128 must pass all static_asserts, fit 64 KiB LDS, and emit zero-spill AMDGCN.
+    for good_cfg, bs in (
+        (amd_tuning.AmdTrellisGluonConfig(16, 64, 1, 4, block_k=128, num_stages=2), 256),
+        (amd_tuning.AmdTrellisGluonConfig(16, 64, 1, 4, block_k=64, num_stages=2), 64),
+        (amd_tuning.AmdTrellisGluonConfig(32, 64, 2, 8, block_k=128, num_stages=2), 256),
+        (amd_tuning.AmdTrellisGluonConfig(32, 32, 2, 4, block_k=64, num_stages=1), 64),
+        (amd_tuning.AmdTrellisGluonConfig(64, 32, 4, 8, block_k=128, num_stages=2), 256),
+        (amd_tuning.AmdTrellisGluonConfig(128, 32, 4, 8, block_k=64, num_stages=2), 64),
+        (amd_tuning.AmdTrellisGluonConfig(128, 128, 4, 16, block_k=128, num_stages=1), 256),
+        (amd_tuning.AmdTrellisGluonConfig(256, 64, 4, 8, block_k=128, num_stages=1), 256),
+        (amd_tuning.AmdTrellisGluonConfig(256, 128, 4, 16, block_k=64, num_stages=1), 64),
+    ):
+        ck = _compile_cfg(good_cfg, bs)
+        assert 0 < ck.metadata.shared <= 64 * 1024
+        _assert_amd_trellis_compiled_kernels({"trellis_gluon_w8a8_up": ck}, "gfx1201")
 
 
 @REQUIRES_LINUX_HIP

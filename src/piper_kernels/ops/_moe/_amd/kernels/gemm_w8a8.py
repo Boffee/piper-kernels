@@ -15,6 +15,13 @@ from piper_kernels.weights.trellis._amd.gemm_w8a8 import gemm_w8a8_tile_matmul
 from ...kernels._tile_helpers import _gluon_unpack_2d_tile_pid
 
 
+@gluon.constexpr_function
+def _partial_tile_levels(block_m: int, block_n: int, num_warps: int) -> int:
+    """Count power-of-2 M sub-levels from non-redundant ``min_bm`` up to ``block_m``."""
+    min_bm = max(16, (256 * num_warps) // block_n)
+    return 1 if block_m <= min_bm else (block_m // min_bm).bit_length()
+
+
 @gluon.jit(
     do_not_specialize=[
         "max_tiles",
@@ -91,8 +98,9 @@ def moe_trellis_w8a8_gemm_amd_kernel(
     slot_bscale_ptr = b_scale_ptr + safe_slot * bscale_slot_stride
     slot_rscale_ptr = r_scale_ptr + safe_slot * rscale_slot_stride
 
-    # Uniformly narrow M-tile height on partial tiles so tail experts skip unused A loads/WMMAs.
-    n_levels: gl.constexpr = 3 if block_m >= 64 else (2 if block_m >= 32 else 1)
+    # Narrow M-tile height down to the smallest non-redundant min_bm so partial tail tiles
+    # skip unused A loads and WMMAs without replicating 16-column N-tiles across warps.
+    n_levels: gl.constexpr = _partial_tile_levels(block_m, block_n, num_warps_cfg)
     for lvl in gl.static_range(n_levels):
         if (tile_len > (0 if lvl == 0 else (block_m >> (n_levels - lvl)))) & (
             (lvl == n_levels - 1) | (tile_len <= (block_m >> (n_levels - 1 - lvl)))
@@ -118,7 +126,11 @@ def moe_trellis_w8a8_gemm_amd_kernel(
                 block_m=block_m >> (n_levels - 1 - lvl),
                 block_n=block_n,
                 block_k=block_k,
-                warps_m=min(warps_m, (block_m >> (n_levels - 1 - lvl)) // 16),
+                warps_m=(
+                    warps_m
+                    if lvl == n_levels - 1
+                    else min(warps_m, (block_m >> (n_levels - 1 - lvl)) // 16)
+                ),
                 num_warps_cfg=num_warps_cfg,
                 block_size=block_size,
                 has_bias=False,

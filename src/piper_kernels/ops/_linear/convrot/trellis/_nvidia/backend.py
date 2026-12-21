@@ -18,7 +18,6 @@ from ..contracts import (
     LinearPlanInputs,
     MultiLaunchFn,
     PreparedLinearPlan,
-    UnpreparedLaunchFn,
     default_w8a8_scratch_budget,
     w8a8_chunk_rows,
 )
@@ -290,10 +289,6 @@ class NvidiaBackend:
 
     def _resolve_arch(self, inp: LinearPlanInputs) -> NvidiaArchTuning | None:
         return self._arch if self._arch is not None else resolve_arch_tuning(inp.target)
-
-    def plan_unprepared(self, inp: LinearPlanInputs) -> KernelPlan[UnpreparedLaunchFn] | None:
-        del inp
-        return None
 
     def plan_prepared(self, inp: LinearPlanInputs) -> PreparedLinearPlan:
         arch = self._resolve_arch(inp)

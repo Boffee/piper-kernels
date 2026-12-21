@@ -106,7 +106,6 @@ def fixture_plan_inputs(
         x_ptr_align=align16(fixture.input_qdata.data_ptr()),
         bs_ptr_align=align16(fixture.bitstreams.data_ptr()),
         bs_len_align=align16(stream_bytes),
-        bscale_ptr_align=align16(fixture.block_scales.data_ptr()),
     )
 
 

@@ -187,13 +187,22 @@ def test_rdna4_trellis_policy_contract() -> None:
             gfx1201, rows=rows, out_features=out_f, input_features=in_f, block_size=bs
         )
 
-    # Validate AMD tuning invariants reject invalid WMMA/LDS/GEMV/fused rules or missing catch-alls.
+    # Validate AMD tuning invariants reject invalid WMMA/LDS/GEMV rules or missing catch-alls.
     tbl = amd_tuning.ARCH_TUNINGS["gfx1201"]
     base_rule, catchall_rule = tbl.gemm.rules[0], tbl.gemm.rules[-1]
     wave_catchall = tbl.gemv.rules[-1]
     bad_gemm_rules = (
         replace(base_rule, cfg=replace(base_rule.cfg, num_warps=16, warps_m=2, block_n=64)),
         replace(base_rule, cfg=replace(base_rule.cfg, block_m=16, warps_m=2, num_warps=4)),
+        replace(
+            base_rule, cfg=replace(base_rule.cfg, block_m=16, block_n=32, warps_m=1, num_warps=4)
+        ),
+        replace(
+            base_rule, cfg=replace(base_rule.cfg, block_m=16, block_n=64, warps_m=1, num_warps=8)
+        ),
+        replace(
+            base_rule, cfg=replace(base_rule.cfg, block_m=32, block_n=32, warps_m=2, num_warps=8)
+        ),
         replace(
             base_rule, cfg=replace(base_rule.cfg, block_m=64, block_n=32, warps_m=4, num_warps=16)
         ),
@@ -232,6 +241,11 @@ def test_rdna4_trellis_policy_contract() -> None:
             cfg=amd_tuning.AmdGemvLdsConfig(num_warps=8, rows_per_warp=8),
         ),
         amd_tuning.AmdGemvRule(
+            block_size=256,
+            max_rows=6,
+            cfg=amd_tuning.AmdGemvLdsConfig(num_warps=8, rows_per_warp=1),
+        ),
+        amd_tuning.AmdGemvRule(
             block_size=256, cfg=amd_tuning.AmdGemvWaveConfig(unroll_k=8, max_split_k=1)
         ),
     )
@@ -259,33 +273,6 @@ def test_rdna4_trellis_policy_contract() -> None:
         *(
             ("AmdGemv", replace(tbl, gemv=replace(tbl.gemv, rules=(bad, wave_catchall))))
             for bad in bad_gemv_rules
-        ),
-        (
-            "2-pass ABI",
-            replace(
-                tbl,
-                gemv_fused=replace(
-                    tbl.gemv_fused,
-                    rules=(
-                        amd_tuning.AmdGemvFusedRule(
-                            in_features=4096,
-                            max_rows=4,
-                            cfg=amd_tuning.AmdGemvFusedConfig(num_warps=16, rows_per_warp=2),
-                        ),
-                        *tbl.gemv_fused.rules,
-                    ),
-                ),
-            ),
-        ),
-        (
-            "missing catch-all",
-            replace(
-                tbl,
-                gemv_fused=replace(
-                    tbl.gemv_fused,
-                    rules=tuple(r for r in tbl.gemv_fused.rules if r.in_features != 4096),
-                ),
-            ),
         ),
     ]
     for pattern, bad_tbl in invalid_tables:
@@ -538,7 +525,8 @@ _RDNA4_GLUON_BASE_CASES = (
 
 _RDNA4_GLUON_SPLITK_HIGHCTA_CASES = (
     ("gfx1201-m8-shallow-k-bs256-bf16", "gfx1201", 8, 2048, 512, 256, _BF16, _BF16, False),
-    ("gfx1201-m8-wide-n-bs128-bf16", "gfx1201", 8, 4096, 4096, 128, _BF16, _BF16, False),
+    ("gfx1201-m8-k4096-splitk-bs128-bf16", "gfx1201", 8, 4096, 4096, 128, _BF16, _BF16, True),
+    ("gfx1201-m8-wide-n-bs128-bf16", "gfx1201", 8, 16384, 4096, 128, _BF16, _BF16, False),
     ("gfx1201-m16-splitk-bk256-bf16", "gfx1201", 16, 2048, 14336, 256, _BF16, _BF16, True),
     ("gfx1201-m16-splitk-bk256-fp16-nobias", "gfx1201", 16, 2048, 14336, 256, _FP16, None, True),
     ("gfx1201-m32-splitk-nw8-bk128-bf16", "gfx1201", 32, 2048, 14336, 128, _BF16, _BF16, True),
@@ -860,53 +848,6 @@ def test_trellis_rdna4_int8_gemv_compiles_without_spills(
     )
 
 
-@REQUIRES_LINUX_HIP
-@pytest.mark.parametrize(
-    ("arch", "rows", "out_features", "in_features", "dtype", "bias_dtype"),
-    _id_params(
-        (
-            ("out-proj-m1-bf16", "gfx1201", 1, 2048, 4096, _BF16, None),
-            ("out-proj-m2-bf16-bias", "gfx1201", 2, 2048, 4096, _BF16, _BF16),
-            ("out-proj-m4-bf16-fp32bias", "gfx1201", 4, 2048, 4096, _BF16, _FP32),
-            ("out-proj-m5-bf16", "gfx1201", 5, 2048, 4096, _BF16, None),
-            ("out-proj-m6-bf16-bias", "gfx1201", 6, 2048, 4096, _BF16, _BF16),
-            ("out-proj-m8-bf16-fp32bias", "gfx1201", 8, 2048, 4096, _BF16, _FP32),
-            ("k2048-n4096-m1-fp16", "gfx1201", 1, 4096, 2048, _FP16, _FP16),
-            ("k2048-n6144-m4-fp32", "gfx1201", 4, 6144, 2048, _FP32, _FP32),
-            ("k2048-n6144-m6-bf16", "gfx1201", 6, 6144, 2048, _BF16, _BF16),
-            ("k2048-n1024-m8-fp16", "gfx1201", 8, 1024, 2048, _FP16, _FP16),
-            ("k1024-n2048-m4-bf16", "gfx1201", 4, 2048, 1024, _BF16, None),
-            ("k1024-n2048-m6-bf16", "gfx1201", 6, 2048, 1024, _BF16, _BF16),
-            ("k1024-n2048-m8-bf16", "gfx1201", 8, 2048, 1024, _BF16, None),
-            ("gfx1200-fused-canary", "gfx1200", 4, 2048, 4096, _BF16, _FP32),
-        )
-    ),
-)
-def test_rdna4_fused_rotquant_gemv_offline_compile_zero_spills(
-    arch: str,
-    rows: int,
-    out_features: int,
-    in_features: int,
-    dtype: torch.dtype,
-    bias_dtype: torch.dtype | None,
-) -> None:
-    kernels = _compile_zero_spills(
-        hip_target(arch),
-        rows=rows,
-        out_features=out_features,
-        input_features=in_features,
-        block_size=256,
-        input_dtype=dtype,
-        bias_dtype=bias_dtype,
-        num_sms=32 if arch == "gfx1200" else 64,
-        only_fns={"trellis_fused_rotquant_gemv_amd_kernel"},
-    )
-    assert "gemv_fused" in kernels
-    _assert_instrs(
-        kernels["gemv_fused"].asm["amdgcn"], required=("v_dot4_i32_i8", "ds_bpermute_b32")
-    )
-
-
 _RDNA4_MULTIWARP_CASES = (
     ("splitk-256x8192-m1-bf16", 1, 256, 8192, _BF16, None, 1, "gemv_multiwarp"),
     ("splitk-256x8192-m4-fp32bias", 4, 256, 8192, _BF16, _FP32, 1, "gemv_multiwarp"),
@@ -1025,19 +966,6 @@ def test_rdna4_multiwarp_prepared_gemv_offline_compile_zero_spills_and_fences(
 
 def test_rdna4_gemv_policy_exclusions_and_sku_tiers() -> None:
     target = hip_target()
-    # Fused rotquant exclusions (huge N, M > 8, non-256 bs, unsupported K).
-    for rows, out_f, in_f, bs in (
-        (1, 248320, 2048, 256),
-        (9, 2048, 4096, 256),
-        (1, 2048, 4096, 128),
-        (1, 2048, 512, 256),
-        (1, 2048, 8192, 256),
-    ):
-        ks = _capture_compile_asts(
-            target, rows=rows, out_features=out_f, input_features=in_f, block_size=bs, num_sms=64
-        )
-        assert "gemv_fused" not in ks, (rows, out_f, in_f, bs)
-
     # Multi-warp exclusions.
     for rows, out_f, in_f, bs, num_projs in (
         (9, 2048, 4096, 256, 1),
@@ -1083,13 +1011,14 @@ def test_rdna4_gemv_policy_exclusions_and_sku_tiers() -> None:
     lds_name = "trellis_int8_dot4_lds_gemv_amd_kernel"
     splitk_name = "trellis_int8_dot4_splitk_gemv_amd_kernel"
     for arch, num_wgps, out_f, in_f, expected_name in (
-        ("gfx1200", 16, 512, 4096, lds_name),
-        ("gfx1200", 16, 256, 4096, splitk_name),
-        ("gfx1200", 14, 256, 4096, lds_name),
-        ("gfx1201", 32, 512, 4096, splitk_name),
+        ("gfx1200", 16, 256, 4096, lds_name),
+        ("gfx1200", 16, 128, 4096, splitk_name),
+        ("gfx1200", 14, 128, 4096, lds_name),
+        ("gfx1201", 32, 512, 4096, lds_name),
+        ("gfx1201", 32, 256, 4096, splitk_name),
         ("gfx1201", 32, 2048, 2048, lds_name),
-        ("gfx1201", 32, 512, 2048, splitk_name),
-        ("gfx1201", 28, 512, 2048, lds_name),
+        ("gfx1201", 32, 256, 2048, splitk_name),
+        ("gfx1201", 28, 256, 2048, lds_name),
     ):
         ks = _capture_compile_asts(
             hip_target(arch),
@@ -1112,23 +1041,6 @@ def test_rdna4_gemv_policy_exclusions_and_sku_tiers() -> None:
         )
     }
     assert len(tiled_sigs) == 1, tiled_sigs
-
-    # Universal u8-coalesced bscale loading eliminates bscale_ptr_align fallbacks on Split-K & LDS.
-    gfx1201 = AcceleratorTarget("hip", "gfx1201")
-    for out_f, in_f in ((256, 8192), (2048, 6656)):
-        plan = amd_backend.BACKEND.plan_prepared(
-            LinearPlanInputs(
-                target=gfx1201,
-                rows=1,
-                out_features=out_f,
-                in_features=in_f,
-                block_size=256,
-                num_sms=32,
-                bscale_ptr_align=1,
-            )
-        )
-        assert plan.kernel is not None
-        assert plan.kernel.name == "gemv_multiwarp"
 
 
 _UNIFORM_LINEAR_CASES = (

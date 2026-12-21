@@ -132,8 +132,6 @@ def _single_plan_inputs(
     *,
     block_size: int,
     has_row_offsets: bool,
-    group_size: int = 0,
-    x_ptr_align: int = 16,
 ) -> LinearPlanInputs:
     rows, in_features = x_2d.shape
     out_features = block_scales.shape[0]
@@ -145,13 +143,11 @@ def _single_plan_inputs(
         in_features=in_features,
         block_size=block_size,
         num_sms=device_sm_count(x_2d.device),
-        group_size=group_size,
         stream_bytes=stream_bytes,
         min_stream_bytes=stream_bytes,
-        x_ptr_align=x_ptr_align,
+        x_ptr_align=align16(x_2d.data_ptr()),
         bs_ptr_align=align16(bitstreams.data_ptr()),
         bs_len_align=align16(stream_bytes),
-        bscale_ptr_align=align16(block_scales.data_ptr()),
         has_bias=bias is not None,
         has_row_offsets=has_row_offsets,
     )
@@ -203,7 +199,6 @@ def _linear_w8a8_prepared(  # noqa: PLR0913 - mirrors custom-op tensor signature
                 bias,
                 block_size=block_size,
                 has_row_offsets=row_offsets is not None,
-                x_ptr_align=align16(q_2d.data_ptr()),
             )
         )
         scratch_budget = plan.scratch_budget
@@ -293,56 +288,6 @@ def linear_prepared(  # noqa: PLR0913 - mirrors custom-op tensor signature
     )
 
 
-def _try_fused_unprepared_w8a8(
-    input_2d: torch.Tensor,
-    bitstreams: torch.Tensor,
-    block_scales: torch.Tensor,
-    scale: torch.Tensor,
-    row_offsets: torch.Tensor | None,
-    bias: torch.Tensor | None,
-    *,
-    block_size: int,
-    group_size: int,
-    target: AcceleratorTarget,
-) -> torch.Tensor | None:
-    """Resolve and launch a single-kernel fused rotate+quant+Trellis GEMV when available."""
-    backend = select_backend(target)
-    if (
-        backend is None
-        or input_2d.ndim != 2
-        or not input_2d.is_contiguous()
-        or input_2d.dtype not in _SUPPORTED_OUTPUT_DTYPES
-    ):
-        return None
-    rows, in_features = input_2d.shape
-    out_features = block_scales.shape[0]
-    plan = backend.plan_unprepared(
-        _single_plan_inputs(
-            target,
-            input_2d,
-            bitstreams,
-            block_scales,
-            bias,
-            block_size=block_size,
-            has_row_offsets=row_offsets is not None,
-            group_size=group_size,
-        )
-    )
-    if plan is None or not _is_valid_w8a8_proj(
-        bitstreams,
-        block_scales,
-        scale,
-        row_offsets,
-        bias,
-        in_features=in_features,
-        block_size=block_size,
-    ):
-        return None
-    output = torch.empty((rows, out_features), device=input_2d.device, dtype=input_2d.dtype)
-    plan.launch(input_2d, bitstreams, block_scales, scale, row_offsets, bias, output)
-    return output
-
-
 def _linear_w8a8(
     input: torch.Tensor,  # noqa: A002 - match linear terminology
     bitstreams: torch.Tensor,
@@ -367,19 +312,6 @@ def _linear_w8a8(
     resolved_target = AcceleratorTarget.from_device(input.device) if target is None else target
 
     input_2d = input.reshape(rows, in_features).contiguous()
-    fused_out = _try_fused_unprepared_w8a8(
-        input_2d,
-        bitstreams,
-        block_scales,
-        scale,
-        row_offsets,
-        bias,
-        block_size=block_size,
-        group_size=group_size,
-        target=resolved_target,
-    )
-    if fused_out is not None:
-        return fused_out.reshape(*leading_shape, out_features)
     input_qdata, input_scale = int8_backend.prepare_input(
         input_2d, group_size, target=resolved_target
     )
@@ -556,7 +488,6 @@ def _try_launch_fused_multi_w8a8(
         return False
 
     active_bs = slots.bitstreams[: slots.num_projs]
-    active_bsc = slots.block_scales[: slots.num_projs]
     active_bs_bytes = slots.bs_bytes[: slots.num_projs]
     plan = backend.plan_multi(
         LinearPlanInputs(
@@ -572,9 +503,7 @@ def _try_launch_fused_multi_w8a8(
             x_ptr_align=align16(input_qdata.data_ptr()),
             bs_ptr_align=min(align16(t.data_ptr()) for t in active_bs),
             bs_len_align=min(align16(n) for n in active_bs_bytes),
-            bscale_ptr_align=min(align16(t.data_ptr()) for t in active_bsc),
             has_bias=slots.bias_mask != 0,
-            bias_mask=slots.bias_mask,
             has_row_offsets=slots.has_row_offsets,
         )
     )

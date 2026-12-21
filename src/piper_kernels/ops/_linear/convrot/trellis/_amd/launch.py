@@ -26,7 +26,6 @@ from piper_kernels.weights.trellis._layout import uniform_bpb
 
 from ..contracts import MAX_MULTI_GEMV_PROJS, TrellisMultiGemvOperands
 from .kernels import (
-    trellis_fused_rotquant_gemv_amd_kernel,
     trellis_int8_dot4_gemv_amd_kernel,
     trellis_int8_dot4_lds_gemv_amd_kernel,
     trellis_int8_dot4_multi_gemv_amd_kernel,
@@ -71,16 +70,6 @@ type AmdGemvMultiWarpLaunch = AmdGemvSplitkLaunch | AmdGemvLdsLaunch
 
 
 @dataclass(frozen=True, slots=True)
-class AmdGemvFusedLaunch:
-    """Resolved AMD single-launch ConvRot H4(256) + INT8 quant + Trellis GEMV launch spec."""
-
-    block_m: int
-    num_warps: int
-    rows_per_warp: int
-    grid_n: int
-
-
-@dataclass(frozen=True, slots=True)
 class AmdGemmLaunch:
     """Resolved AMD LDS W8A8 WMMA GEMM launch spec."""
 
@@ -96,9 +85,7 @@ class AmdGemmLaunch:
     accumulator_seed: int = 0
 
 
-type AmdLaunchSpec = (
-    AmdGemvLaunch | AmdGemvSplitkLaunch | AmdGemvLdsLaunch | AmdGemvFusedLaunch | AmdGemmLaunch
-)
+type AmdLaunchSpec = AmdGemvLaunch | AmdGemvSplitkLaunch | AmdGemvLdsLaunch | AmdGemmLaunch
 
 
 def _amd_arg_type(name: str) -> str:
@@ -163,18 +150,6 @@ def _multi_proj_overrides(
         ov[f"roff{i}_ptr"] = opt_ptr(has_row_offsets, "*i32")
         ov[f"out{i}_ptr"] = out_ty
     return ov
-
-
-def _gemv_fused_constexprs(
-    spec: AmdGemvFusedLaunch, *, in_features: int, has_bias: bool, has_row_offsets: bool
-) -> dict[str, object]:
-    return {
-        "in_features": in_features,
-        "block_m": spec.block_m,
-        "nw": spec.num_warps,
-        "has_bias": has_bias,
-        "has_row_offsets": has_row_offsets,
-    }
 
 
 def _gemv_constexprs(
@@ -261,44 +236,6 @@ def _gemm_constexprs(
         "evict_b": spec.evict_b,
         "has_row_offsets": has_row_offsets,
     }
-
-
-def launch_gemv_fused(
-    input_2d: torch.Tensor,
-    bitstreams: torch.Tensor,
-    block_scales: torch.Tensor,
-    scale: torch.Tensor,
-    row_offsets: torch.Tensor | None,
-    bias: torch.Tensor | None,
-    output: torch.Tensor,
-    *,
-    spec: AmdGemvFusedLaunch,
-) -> None:
-    """Launch the single-kernel AMD fused rotate+quant+Trellis GEMV."""
-    rows, in_features = input_2d.shape
-    constexprs = _gemv_fused_constexprs(
-        spec,
-        in_features=in_features,
-        has_bias=bias is not None,
-        has_row_offsets=row_offsets is not None,
-    )
-    with device_context(input_2d.device):
-        trellis_fused_rotquant_gemv_amd_kernel[(spec.grid_n,)](
-            input_2d,
-            bitstreams.view(-1),
-            block_scales,
-            scale.reshape(-1),
-            bias if bias is not None else output,
-            row_offsets,
-            output,
-            rows,
-            block_scales.shape[0],
-            spec.rows_per_warp,
-            uniform_bpb(bitstreams, block_scales, row_offsets),
-            **constexprs,
-            num_warps=spec.num_warps,
-            **lds_only_fence_options(True),
-        )
 
 
 def launch_gemv(
@@ -576,19 +513,7 @@ def compile_spec(
     options: dict[str, object] | None = None
     overrides: dict[str, str | None]
 
-    if isinstance(spec, AmdGemvFusedLaunch):
-        kernel = trellis_fused_rotquant_gemv_amd_kernel
-        constexprs = _gemv_fused_constexprs(
-            spec, in_features=in_features, has_bias=has_bias, has_row_offsets=has_row_offsets
-        )
-        overrides = {
-            "x_ptr": out_ty,
-            "bias_ptr": bias_ty,
-            "row_offsets_ptr": opt_ptr(has_row_offsets, "*i32"),
-            "out_ptr": out_ty,
-        }
-        options = lds_only_fence_options(True)
-    elif isinstance(spec, AmdGemvSplitkLaunch):
+    if isinstance(spec, AmdGemvSplitkLaunch):
         kernel = trellis_int8_dot4_splitk_gemv_amd_kernel
         constexprs = _multiwarp_splitk_constexprs(
             spec, has_bias=has_bias, has_row_offsets=has_row_offsets
@@ -682,7 +607,6 @@ def compile_spec(
 
 __all__ = [
     "AmdGemmLaunch",
-    "AmdGemvFusedLaunch",
     "AmdGemvLaunch",
     "AmdGemvLdsLaunch",
     "AmdGemvMultiWarpLaunch",
@@ -691,7 +615,6 @@ __all__ = [
     "compile_spec",
     "launch_gemm",
     "launch_gemv",
-    "launch_gemv_fused",
     "launch_gemv_multi",
     "launch_gemv_multi_lds",
     "launch_gemv_multiwarp_lds",

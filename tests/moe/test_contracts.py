@@ -1514,8 +1514,8 @@ def test_prefill_chunk_balance_and_rdna4_schedules() -> None:
         (24, 32),
         (25, 128),
         (48, 128),
-        (192, 128),
-        (193, 256),
+        (128, 128),
+        (129, 256),
         (512, 256),
     ]:
         g_plan = _amd_gluon(avg_m)

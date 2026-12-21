@@ -5,6 +5,18 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ## [Unreleased]
 
+### Changed
+
+- `piper_kernels.ops`: fixed the AMD RDNA4 (`gfx1200`/`gfx1201`) Trellis W8A8 WMMA `block_n`
+  warp-grid invariant (`block_n >= max(16 * (num_warps // warps_m), 4 * num_warps)`) and
+  partial-tile sub-level narrowing (`_partial_tile_levels` / `_wmma_warp_bases` + compile-time
+  `gl.static_assert`s) across dense `linear` and `moe_ffn`, lowered dense GEMM
+  `splitk_min_in_features` from `8192` to `4096`, tightened multi-warp Split-K GEMV to
+  `max_n_per_sm <= 8`, and removed the slower single-launch `gemv_fused` / `plan_unprepared`
+  path and dead `M > 4` K-tiled LDS path (re-autotuned `gfx1201` on RX 9070 XT with HIP graphs
+  and 0 VGPR/SGPR spills for up to 1.69× faster `M = 16..128` Trellis W8A8 linear and up to
+  1.15×–1.19× faster MoE prefill).
+
 ## [0.10.1] - 2026-12-20
 
 ### Added

@@ -37,7 +37,6 @@ _BF16, _FP16, _FP32 = torch.bfloat16, torch.float16, torch.float32
 _K_GEMV = "trellis_int8_dot4_gemv_amd_kernel"
 _K_LDS = "trellis_int8_dot4_lds_gemv_amd_kernel"
 _K_SPLITK = "trellis_int8_dot4_splitk_gemv_amd_kernel"
-_K_FUSED = "trellis_fused_rotquant_gemv_amd_kernel"
 _K_MULTI_LDS = "trellis_int8_dot4_multi_lds_gemv_amd_kernel"
 _K_GEMM = "trellis_w8a8_gemm_amd_kernel"
 
@@ -405,6 +404,7 @@ def test_gpu_rdna4_gluon_w8a8_4b_aligned_and_single_block_match_int8(
     "spec",
     _spec_params(
         (
+            ("m16-n4096-k4096-bf16", 16, 4096, 4096, 256, 128, False, _BF16),
             ("m16-n2048-w1-bf16", 16, 2048, 8192, 256, 144, False, _BF16),
             ("m19-n1797-w2-fp16", 19, 1797, 8192, 256, 192, False, _FP16),
             ("m32-n2048-w1-fp32", 32, 2048, 8192, 256, 144, False, _FP32),
@@ -496,93 +496,13 @@ def test_gpu_rdna4_padded_grid_dispatch_and_int8_parity(
         return orig_run(self, *args, grid=grid, **kwargs)
 
     monkeypatch.setattr(triton.runtime.JITFunction, "run", _recording_run)
-    # K in (1024, 2048, 4096) M<=8 uses the fused kernel on F.linear; exercise prepared GEMV there.
-    if expected_k in (_K_GEMV, _K_LDS) and in_f in (1024, 2048, 4096) and rows <= 8:
-        prepared = prepare_input(x, w)
-        actual, launched = record_triton_launches(lambda: linear(prepared, w, bias))
-    else:
-        actual, launched = record_triton_launches(lambda: F.linear(x, w, bias))
+    actual, launched = record_triton_launches(lambda: F.linear(x, w, bias))
     assert expected_k in launched
     if expected_grid_n is not None:
         gemv_grids = [g for name, g in captured_grids if name == expected_k]
         assert gemv_grids
         assert gemv_grids[-1][0] == expected_grid_n
     assert torch.equal(actual, F.linear(x, decoded, bias))
-
-
-@rdna4_mark
-@pytest.mark.parametrize(
-    "spec",
-    _spec_params(
-        (
-            ("out-proj-m1-bf16", 2048, 4096, 1, _BF16),
-            ("out-proj-m2-bf16", 2048, 4096, 2, _BF16),
-            ("out-proj-m3-bf16", 2048, 4096, 3, _BF16),
-            ("out-proj-m4-bf16", 2048, 4096, 4, _BF16),
-            ("out-proj-m5-bf16", 2048, 4096, 5, _BF16),
-            ("out-proj-m6-bf16", 2048, 4096, 6, _BF16),
-            ("out-proj-m7-bf16", 2048, 4096, 7, _BF16),
-            ("out-proj-m8-bf16", 2048, 4096, 8, _BF16),
-            ("odd-n2051-k4096-m1-fp16", 2051, 4096, 1, _FP16),
-            ("odd-n2051-k4096-m4-fp32", 2051, 4096, 4, _FP32),
-            ("odd-n2051-k4096-m6-fp16", 2051, 4096, 6, _FP16),
-            ("tiny-n17-k2048-m4-bf16", 17, 2048, 4, _BF16),
-            ("tiny-n17-k2048-m7-bf16", 17, 2048, 7, _BF16),
-            ("wide-n6144-k2048-m1-bf16", 6144, 2048, 1, _BF16),
-            ("wide-n6144-k2048-m4-fp16", 6144, 2048, 4, _FP16),
-            ("wide-n6144-k2048-m6-bf16", 6144, 2048, 6, _BF16),
-            ("wide-n6144-k2048-m8-fp32", 6144, 2048, 8, _FP32),
-            ("k1024-n2048-m4-bf16", 2048, 1024, 4, _BF16),
-            ("k1024-n2048-m5-bf16", 2048, 1024, 5, _BF16),
-            ("k1024-n2048-m8-fp16", 2048, 1024, 8, _FP16),
-        )
-    ),
-)
-def test_gpu_rdna4_fused_rotquant_gemv_bit_exact_parity(
-    spec: tuple[int, int, int, torch.dtype],
-) -> None:
-    out_f, in_f, rows, dtype = spec
-    w, decoded = _make_var_pair(out_f, in_f, dtype=dtype, seed=1500 + out_f + in_f + rows)
-    torch.manual_seed(1520 + rows)
-    x = torch.randn(rows, in_f, dtype=dtype, device="cuda") * 0.1
-    for bias in _bias_variants(out_f, dtype, scale=0.05):
-        actual, launched = record_triton_launches(lambda b=bias: F.linear(x, w, b))
-        assert launched == [_K_FUSED], launched
-        assert torch.equal(actual, linear(prepare_input(x, w), w, bias))
-        _assert_int8_parity(actual, F.linear(x, decoded, bias), dtype)
-
-
-@rdna4_mark
-def test_gpu_rdna4_fused_rotquant_gemv_edge_cases_compile_and_hip_graph() -> None:
-    out_f, in_f = 2048, 4096
-    w, decoded = _make_var_pair(out_f, in_f, seed=1540)
-    bias = torch.randn(out_f, dtype=_BF16, device="cuda") * 0.05
-
-    # 1. Non-zero row_offsets[0] slice invariance via row_slice_plan.
-    sliced = _slice_trellis_rows(w, 17, 1043)
-    x4 = torch.randn(4, in_f, dtype=_BF16, device="cuda") * 0.1
-    sl_out, sl_launched = record_triton_launches(lambda: F.linear(x4, sliced, bias[17:1043]))
-    assert sl_launched == [_K_FUSED]
-    assert torch.equal(sl_out, F.linear(x4, decoded, bias)[:, 17:1043])
-
-    # 2. Unaligned contiguous input view runs bit-exact directly on the fused kernel.
-    unaligned_x = (torch.randn(in_f + 1, dtype=_BF16, device="cuda") * 0.1)[1:].view(1, in_f)
-    assert unaligned_x.is_contiguous()
-    assert unaligned_x.data_ptr() % 8 != 0
-    un_out, un_launched = record_triton_launches(lambda: F.linear(unaligned_x, w, bias))
-    assert un_launched == [_K_FUSED]
-    assert torch.equal(un_out, F.linear(unaligned_x, decoded, bias))
-
-    # 3. Dynamic compile across M=1..8 (fused) and M=12 (WMMA), plus HIP graph replay M=1,4,6,8.
-    def _fused_lin(t: torch.Tensor) -> torch.Tensor:
-        return F.linear(t, w, bias)
-
-    def _ref_i8(t: torch.Tensor) -> torch.Tensor:
-        return F.linear(t, decoded, bias)
-
-    _assert_dynamic_compile_single_graph(_fused_lin, (2, 6, 8, 12), in_f=in_f)
-    for rows in (1, 4, 6, 8):
-        _assert_hip_graph_replay(_fused_lin, _ref_i8, rows, out_f, in_f, seed_base=1560 + rows * 10)
 
 
 @rdna4_mark
@@ -597,7 +517,7 @@ def test_gpu_rdna4_fused_rotquant_gemv_edge_cases_compile_and_hip_graph() -> Non
             ("wgp-scaled-256x8192-m8-fp32", 256, 8192, 8, _FP32),
             ("wgp-scaled-256x4096-m1-fp16", 256, 4096, 1, _FP16),
             ("wgp-scaled-256x4096-m4-fp32", 256, 4096, 4, _FP32),
-            ("wgp-scaled-512x4096-m1-bf16", 512, 4096, 1, _BF16),
+            ("lds-512x4096-m1-bf16", 512, 4096, 1, _BF16),
             ("wgp-scaled-256x3072-bpw3-bf16", 256, 3072, 1, _BF16),
             ("splitk-odd-n17-k2048-m2", 17, 2048, 2, _BF16),
             ("splitk-128x8192-m3-bf16", 128, 8192, 3, _BF16),
@@ -623,7 +543,7 @@ def test_gpu_rdna4_fused_rotquant_gemv_edge_cases_compile_and_hip_graph() -> Non
             ("lds-bpr21-k5376-m4", 1024, 5376, 4, _BF16),
             ("lds-bpr26-k6656-m1", 4640, 6656, 1, _BF16),
             ("lds-bpr26-odd-n10001-r2-m1", 10001, 6656, 1, _BF16),
-            ("lds-tiled-bpr26-odd-n1029-m6", 1029, 6656, 6, _FP16),
+            ("wave-bpr26-odd-n1029-m6", 1029, 6656, 6, _FP16),
             ("lds-large-n20480-k2560-m1", 20480, 2560, 1, _BF16),
             ("lds-tiled-bpr33-rem1-k8448-m1", 1024, 8448, 1, _BF16),
             ("lds-tiled-bpr49-h2-rem1-k12544-m1", 1024, 12544, 1, _BF16),
@@ -632,7 +552,7 @@ def test_gpu_rdna4_fused_rotquant_gemv_edge_cases_compile_and_hip_graph() -> Non
             ("lds-tiled-bpr64-rem0-k16384-m1", 1024, 16384, 1, _BF16),
             ("lds-tiled-bpr78-odd-n1029-k19968-m1", 1029, 19968, 1, _BF16),
             ("lds-tiled-bpr78-k19968-m4-fp32", 1024, 19968, 4, _FP32),
-            ("lds-tiled-bpr78-k19968-m6", 1024, 19968, 6, _BF16),
+            ("wave-bpr78-k19968-m6", 1024, 19968, 6, _BF16),
             ("splitk-gen-bpr26-n256-m1", 256, 6656, 1, _BF16),
             ("splitk-gen-bpr78-n256-m4", 256, 19968, 4, _BF16),
             ("splitk-gen-bpr78-n256-m8", 256, 19968, 8, _BF16),

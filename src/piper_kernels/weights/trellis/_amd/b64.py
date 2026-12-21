@@ -32,7 +32,7 @@ def load_b64_evict(bs_u32_ptr, word_off):
 
 
 @gluon.jit
-def load_bscales_u32_4(bscale_u32_ptr, base_u32, n_u32: gl.constexpr):
+def _load_bscales_u32_4(bscale_u32_ptr, base_u32, n_u32: gl.constexpr):
     """Bulk-load 1..4 uint32 words (4..16 uint8 block scales) before weight prefetch."""
     w0 = gl.load(bscale_u32_ptr + base_u32)
     w1 = gl.load(bscale_u32_ptr + base_u32 + 1) if n_u32 >= 2 else w0
@@ -85,7 +85,7 @@ def load_bscales_u8_4(ptr, bs_off, n_blks: gl.constexpr, max_off=None):
 def load_bscales_packed(block_scales_ptr, bscale_u32, bs_off, n_blks: gl.constexpr):
     """Load ``1..16`` block scales into 4 packed ``u32`` words (bulk ``u32`` if ``n_blks%4==0``)."""
     if n_blks % 4 == 0:
-        return load_bscales_u32_4(bscale_u32, bs_off >> 2, n_blks // 4)
+        return _load_bscales_u32_4(bscale_u32, bs_off >> 2, n_blks // 4)
     return load_bscales_u8_4(block_scales_ptr, bs_off, n_blks)
 
 
@@ -511,7 +511,6 @@ __all__ = [
     "load_b64_row_meta",
     "load_bscales_packed",
     "load_bscales_u8_4",
-    "load_bscales_u32_4",
     "load_row_base_off",
     "load_row_meta_2d",
     "load_row_offset_span",

@@ -111,7 +111,7 @@ _AMD_TRELLIS_GEMV_SHAPES: tuple[_AmdTrellisGemvShape, ...] = (
 type _AmdTrellisGluonShape = tuple[bool, int]
 
 _AMD_TRELLIS_GLUON_SHAPES: tuple[_AmdTrellisGluonShape, ...] = tuple(
-    (div128, avg_m) for div128 in (True, False) for avg_m in (0, 24, 192, 256)
+    (div128, avg_m) for div128 in (True, False) for avg_m in (0, 24, 128, 256)
 )
 
 _AMD_COOP_DECODE_WORKLOADS: tuple[MoEWorkloadSpec, ...] = tuple(
@@ -546,15 +546,26 @@ def _amd_trellis_gluon_prod(
 
 def _amd_trellis_gluon_workloads(shape: _AmdTrellisGluonShape) -> tuple[MoEWorkloadSpec, ...]:
     div128, avg_m = shape
+    rows = max(16, avg_m) * 4
+    block_size = 256 if div128 else 64
     return (
         MoEWorkloadSpec(
-            rows=max(16, avg_m) * 2,
-            num_slots=4,
+            rows=rows,
+            num_slots=8,
             hidden_size=2048,
             intermediate_size=1024,
             top_k=2,
             weight_kind="convrot_trellis",
-            block_size=256 if div128 else 64,
+            block_size=block_size,
+        ),
+        MoEWorkloadSpec(
+            rows=rows,
+            num_slots=8,
+            hidden_size=4096,
+            intermediate_size=2048,
+            top_k=2,
+            weight_kind="convrot_trellis",
+            block_size=block_size,
         ),
     )
 
@@ -565,7 +576,7 @@ TRELLIS_GLUON = register_stage(
         backends=("hip",),
         description=(
             "Tune AMD RDNA4 Gluon LDS W8A8 WMMA grouped MoE prefill tiles across "
-            "div128/non-div128 and fallback/24/192/256 avg_m tiers."
+            "div128/non-div128 and fallback/24/128/256 avg_m tiers."
         ),
         tuning=amd_tuning,
         rules_field="trellis_gluon",
@@ -577,7 +588,7 @@ TRELLIS_GLUON = register_stage(
                 when=Guard("fallback bucket_block_m=16 tier (avg_m == 0)", lambda _t, s: s[1] == 0),
                 axes={
                     "block_m": 16,
-                    "block_n": (32, 64),
+                    "block_n": (64, 128),
                     ("num_warps", "warps_m"): ((4, 1), (8, 1)),
                     "block_k": (64, 128),
                     "num_stages": (1, 2),
@@ -586,14 +597,6 @@ TRELLIS_GLUON = register_stage(
                     Guard(
                         "block_k matches div128 tier (128 vs 64)",
                         lambda _t, s, c: c.block_k == (128 if s[0] else 64),
-                    ),
-                    Guard(
-                        "WMMA warp grid & 64 KiB LDS budget",
-                        lambda _t, _s, c: (
-                            c.block_n >= max(16, 4 * c.num_warps)
-                            and c.num_stages * (c.block_m + c.block_n) * c.block_k
-                            <= _RDNA4_LDS_CAP_BYTES
-                        ),
                     ),
                 ),
             ),
@@ -617,15 +620,6 @@ TRELLIS_GLUON = register_stage(
                         "block_m <= max(32, avg_m)",
                         lambda _t, s, c: c.block_m <= max(32, s[1]),
                     ),
-                    Guard(
-                        "WMMA warp grid & 64 KiB LDS budget",
-                        lambda _t, _s, c: (
-                            c.block_m >= 16 * c.warps_m
-                            and c.block_n >= max(16, 4 * c.num_warps)
-                            and c.num_stages * (c.block_m + c.block_n) * c.block_k
-                            <= _RDNA4_LDS_CAP_BYTES
-                        ),
-                    ),
                 ),
             ),
         ),
@@ -643,6 +637,7 @@ TRELLIS_GLUON = register_stage(
             spill_avg_m=24,
             seed_spill=860,
         ),
+        use_cuda_graph=True,
     )
 )
 

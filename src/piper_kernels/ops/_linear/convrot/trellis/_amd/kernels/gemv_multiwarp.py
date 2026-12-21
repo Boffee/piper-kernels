@@ -14,7 +14,7 @@ for ``block_size == 256``, ``M = 1..8``, arbitrary ``blocks_per_row >= 3``, and 
   ``x_q`` across ``num_warps * rows_per_warp`` rows per CTA with FIFO-ordered ``block_scales``
   and 3-block cold-DRAM weight prefetching overlapped with the LDS barrier. Uses single-stage
   whole-``x_q`` LDS (``tile_b == 0``) when ``x_q`` fits in ``<= 32 KiB`` and K-tiled streaming
-  LDS (``tile_b in (16, 32)``) for deep-K workloads.
+  LDS (``tile_b in (16, 32)``, ``M <= 4``) for deep-K workloads.
 """
 
 # Gluon JIT kernels and constexpr signatures are not fully modeled by static type checkers.
@@ -75,7 +75,6 @@ def _run_lds_tile_stage(
     block_m: gl.constexpr,
     tile_b: gl.constexpr,
     is_tail: gl.constexpr,
-    fence_step: gl.constexpr,
 ):
     """Stage one ``tile_b`` (16 or 32) LDS chunk and decode 1..2 halves (full or runtime tail)."""
     w0, w1, w2 = ws
@@ -86,7 +85,7 @@ def _run_lds_tile_stage(
     )
     load_xq_smem_m(
         smem_xq, xq_u64, m_safes, w_2d, t_2d, bpr64, tile_b, nw, block_m,
-        kb_start=k_off, n_blks=tile_b, clamp_bpr=is_tail, fence_step=fence_step,
+        kb_start=k_off, n_blks=tile_b, clamp_bpr=is_tail,
     )  # fmt: skip
     gl.barrier()
     w0, w1, w2, accs = decode_lds_half(
@@ -269,11 +268,9 @@ def _run_lds_tiled_cta(
     has_bias: gl.constexpr,
     has_row_offsets: gl.constexpr,
 ):
-    """K-tiled streaming LDS GEMV body for arbitrary runtime ``bpr`` (<=32 KiB LDS, 0 spills)."""
-    smem_m: gl.constexpr = (
-        1 if block_m == 1 else (2 if block_m == 2 else (4 if block_m <= 4 else 8))
-    )
-    fence_step: gl.constexpr = 4 if block_m > 4 else 0
+    """K-tiled streaming LDS GEMV body for arbitrary runtime ``bpr`` (``M<=4``, <=32 KiB LDS)."""
+    gl.static_assert(block_m <= 4)
+    smem_m: gl.constexpr = 1 if block_m == 1 else (2 if block_m == 2 else 4)
 
     bpr64 = bpr.to(gl.int64)
     rok, rsafe, rne, rwpb, rwpb64, rsb, rbase = load_row_meta_2d(
@@ -317,7 +314,7 @@ def _run_lds_tiled_cta(
             smem_xq, xq_u64, bs_u32, bscale_u8_ptr,
             m_safes, w_2d, t_2d, bpr, bpr64, rbase, rwpb64, bs_row_base, max_bs_off,
             c * tile_b, ws, step_a, step_b, accs, z_u8, z_u64,
-            acc_layout, nw, block_m, tile_b, False, fence_step,
+            acc_layout, nw, block_m, tile_b, False,
         )  # fmt: skip
         gl.barrier()
 
@@ -327,7 +324,7 @@ def _run_lds_tiled_cta(
             smem_xq, xq_u64, bs_u32, bscale_u8_ptr,
             m_safes, w_2d, t_2d, bpr, bpr64, rbase, rwpb64, bs_row_base, max_bs_off,
             tail_k, ws, step_a, step_b, accs, z_u8, z_u64,
-            acc_layout, nw, block_m, tile_b, True, fence_step,
+            acc_layout, nw, block_m, tile_b, True,
         )  # fmt: skip
 
     xs = ()

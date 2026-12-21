@@ -298,6 +298,7 @@ def test_gpu_rdna4_trellis_adaptive_m_tiles_bit_exact() -> None:
         ([12, 46, 90, 148], 64),
         ([16, 48, 80, 144], 128),
         ([20, 96, 200, 564], 256),
+        ([20, 96, 200, 564], 64),
     )
     for idx, (counts, bs) in enumerate(cases):
         torch.manual_seed(9890 + idx)

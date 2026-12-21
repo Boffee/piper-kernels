@@ -88,7 +88,6 @@ def compile_trellis_kernels(  # noqa: PLR0913 - public offline compile contract
     compiled: dict[str, triton.compiler.CompiledKernel] = {}
     backend = select_backend(accel)
     if backend is not None:
-        bias_mask = ((1 << num_projs) - 1) if bias_dtype is not None else 0
         inp = LinearPlanInputs(
             target=accel,
             rows=rows,
@@ -96,10 +95,8 @@ def compile_trellis_kernels(  # noqa: PLR0913 - public offline compile contract
             in_features=input_features,
             block_size=block_size,
             num_sms=num_sms,
-            group_size=block_size,
             num_projs=num_projs,
             has_bias=bias_dtype is not None,
-            bias_mask=bias_mask,
             has_row_offsets=has_row_offsets,
         )
         for cand in backend.plan_compile_candidates(inp):
