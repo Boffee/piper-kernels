@@ -7,6 +7,11 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Added
 
+- `piper_kernels.ops`: added `allow_neg_eigval: bool = False` to `gated_delta_net`
+  (`piper_kernels::gated_delta_net`) and `softplus_decay_gates`, fusing `2 * sigmoid(b)` (or
+  `2 * beta` when precomputed) in FP32 across recurrent decode/verify, pending replay, and
+  chunked WY prefill so Householder state transitions `I - beta * k k^T` span negative
+  eigenvalues in `(-1, 1)` for Gated DeltaNet / DeltaProduct without an extra pass.
 - `piper_kernels.attention`: added `ring_kv_attention` (`piper_kernels::ring_kv_attention`), an
   unquantized BF16/FP16 FlashAttention operator over fixed-capacity circular ring KV caches
   (`slot = pos % cache_cap`, arbitrary `cache_cap >= 1`, `head_dim in {64, 128, 256}`) with
@@ -19,6 +24,14 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
   supporting FP32-accumulated bilinear codebook scoring, CUDA/HIP-Graph-safe mixed greedy and
   Philox4x32-10 temperature sampling, and optional `return_probs=True` candidate probabilities
   across NVIDIA (`sm80`–`sm121`) and AMD RDNA4 (`gfx1200`/`gfx1201`).
+
+### Changed
+
+- `piper_kernels.attention`: widened AMD RDNA4 (`gfx1200`/`gfx1201`) `sparse_indexer_topk`
+  parallel radix finalize for large `top_k > 512` (e.g. DSA `top_k = 2048`) to
+  `finalize_reg_cap=4096`, `finalize_block_n=2048`, and `finalize_warps=16` (0 VGPR/SGPR
+  spills, keeping `hist_bits=10`), enabling the single-load in-register finalize path on
+  large-`top_k` workloads (~11–13% faster HIP Graph decode on RX 9070 XT at 32K–262K).
 
 ## [0.10.0] - 2026-12-20
 

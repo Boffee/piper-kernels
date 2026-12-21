@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal
 
 import torch
@@ -294,38 +294,53 @@ def _apply_out_norm_fallback(
     ).to(output_dtype)
 
 
-def _launch_gdn_recurrent(  # noqa: PLR0913, PLR0915 - maps validated operands to gdn_recurrent_kernel
-    query: torch.Tensor,
-    key: torch.Tensor,
-    value: torch.Tensor,
-    g: torch.Tensor | None,
-    beta: torch.Tensor,
-    *,
-    target: AcceleratorTarget,
-    backend: RecurrentBackend,
-    a_log: torch.Tensor | None,
-    dt_bias: torch.Tensor | None,
-    decay_lower_bound: float | None,
-    seq_len: int,
-    scale: float,
-    use_qk_l2norm: bool,
-    l2norm_eps: float,
-    out_norm: Norm | None,
-    state: torch.Tensor | None,
-    state_indices: torch.Tensor | None,
-    pending_key: torch.Tensor | None,
-    pending_value: torch.Tensor | None,
-    pending_g: torch.Tensor | None,
-    pending_beta: torch.Tensor | None,
-    pending_len: torch.Tensor | None,
-    commit: bool,
-    conv_weight: torch.Tensor | None = None,
-    conv_bias: torch.Tensor | None = None,
-    conv_state: torch.Tensor | None = None,
-    conv_state_pos: torch.Tensor | None = None,
-    conv_activation: Literal["silu"] | None = "silu",
-    update_pending: bool = False,
+@dataclass(frozen=True, slots=True)
+class _GdnLaunchSpec:
+    """Normalized 5-D launch bundle shared by recurrent and chunked GDN launchers."""
+
+    query: torch.Tensor
+    key: torch.Tensor
+    value: torch.Tensor
+    g: torch.Tensor | None
+    beta: torch.Tensor
+    target: AcceleratorTarget
+    backend: RecurrentBackend
+    a_log: torch.Tensor | None
+    dt_bias: torch.Tensor | None
+    decay_lower_bound: float | None
+    allow_neg_eigval: bool
+    seq_len: int
+    scale: float
+    use_qk_l2norm: bool
+    l2norm_eps: float
+    out_norm: Norm | None
+    state: torch.Tensor | None
+    state_indices: torch.Tensor | None
+    pending_key: torch.Tensor | None
+    pending_value: torch.Tensor | None
+    pending_g: torch.Tensor | None
+    pending_beta: torch.Tensor | None
+    pending_len: torch.Tensor | None
+    commit: bool
+    conv_weight: torch.Tensor | None
+    conv_bias: torch.Tensor | None
+    conv_state: torch.Tensor | None
+    conv_state_pos: torch.Tensor | None
+    conv_activation: Literal["silu"] | None
+    update_pending: bool
+
+
+def _launch_gdn_recurrent(  # noqa: PLR0915 - maps launch spec to gdn_recurrent_kernel
+    spec: _GdnLaunchSpec,
 ) -> tuple[torch.Tensor, bool]:
+    query, key, value, g, beta = spec.query, spec.key, spec.value, spec.g, spec.beta
+    a_log, dt_bias = spec.a_log, spec.dt_bias
+    seq_len = spec.seq_len
+    state, state_indices = spec.state, spec.state_indices
+    pending_key, pending_value = spec.pending_key, spec.pending_value
+    pending_g, pending_beta, pending_len = spec.pending_g, spec.pending_beta, spec.pending_len
+    conv_weight, conv_bias = spec.conv_weight, spec.conv_bias
+    conv_state, conv_state_pos = spec.conv_state, spec.conv_state_pos
     batch, _, h_k, d_k = query.shape
     n_h = key.shape[3]
     h_v = value.shape[2]
@@ -335,25 +350,25 @@ def _launch_gdn_recurrent(  # noqa: PLR0913, PLR0915 - maps validated operands t
     has_g = g is not None
     fuse_softplus = a_log is not None
     has_dt_bias = fuse_softplus and dt_bias is not None
-    has_decay_lower_bound = has_g and decay_lower_bound is not None
-    decay_lower_bound_val = 0.0 if decay_lower_bound is None else float(decay_lower_bound)
+    has_decay_lower_bound = has_g and spec.decay_lower_bound is not None
+    decay_lower_bound_val = 0.0 if spec.decay_lower_bound is None else float(spec.decay_lower_bound)
     has_state = state is not None and state.shape[0] > 0
     has_conv = conv_weight is not None
     kernel_size = conv_weight.shape[1] if conv_weight is not None else 1
     has_conv_bias = has_conv and conv_bias is not None
-    apply_silu = has_conv and conv_activation == "silu"
+    apply_silu = has_conv and spec.conv_activation == "silu"
     has_conv_state = (
         has_conv and conv_state is not None and kernel_size > 1 and conv_state.shape[0] > 0
     )
     has_state_indices = (has_state or has_conv_state) and state_indices is not None
     has_pending = pending_key is not None and pending_key.shape[1] > 0
-    commit_conv = commit or update_pending
-    do_update_pending = update_pending and has_pending and seq_len > 0
+    commit_conv = spec.commit or spec.update_pending
+    do_update_pending = spec.update_pending and has_pending and seq_len > 0
 
-    want_norm = out_norm is not None and seq_len > 0
+    want_norm = spec.out_norm is not None and seq_len > 0
     block_k = max(16, next_pow2(d_k))
-    rec_plan = backend.plan_gdn_recurrent(
-        target,
+    rec_plan = spec.backend.plan_gdn_recurrent(
+        spec.target,
         GdnRecurrentInputs(
             block_k=block_k,
             d_v=d_v,
@@ -373,7 +388,7 @@ def _launch_gdn_recurrent(  # noqa: PLR0913, PLR0915 - maps validated operands t
     # Preserve FP32 activations until post-pass RMSNorm runs when V is split without coop norm.
     out_dtype = query.dtype if (not want_norm or norm_fused) else torch.float32
     output = torch.empty((batch, seq_len, h_v, d_v), dtype=out_dtype, device=query.device)
-    na = _unpack_out_norm(out_norm, fuse_norm=norm_fused)
+    na = _unpack_out_norm(spec.out_norm, fuse_norm=norm_fused)
 
     if has_conv_state:
         assert conv_state is not None
@@ -448,9 +463,9 @@ def _launch_gdn_recurrent(  # noqa: PLR0913, PLR0915 - maps validated operands t
             pend_cap,
             ab_bar_off,
             norm_bar_off,
-            scale,
+            spec.scale,
             decay_lower_bound_val,
-            l2norm_eps,
+            spec.l2norm_eps,
             na.eps,
             na.weight_offset,
             *query.stride(),
@@ -479,7 +494,8 @@ def _launch_gdn_recurrent(  # noqa: PLR0913, PLR0915 - maps validated operands t
             fuse_softplus=fuse_softplus,
             has_dt_bias=has_dt_bias,
             has_decay_lower_bound=has_decay_lower_bound,
-            use_qk_l2norm=use_qk_l2norm,
+            allow_neg_eigval=spec.allow_neg_eigval,
+            use_qk_l2norm=spec.use_qk_l2norm,
             fuse_norm=fuse_norm,
             fuse_norm_split_v=fuse_norm_split_v,
             has_norm_weight=na.has_weight,
@@ -498,9 +514,9 @@ def _launch_gdn_recurrent(  # noqa: PLR0913, PLR0915 - maps validated operands t
             has_conv_state=has_conv_state,
             pow2_ring=pow2_ring,
             kernel_size=kernel_size,
-            commit_x=commit,
+            commit_x=spec.commit,
             commit_conv=commit_conv,
-            accelerator_backend=target.backend,
+            accelerator_backend=spec.target.backend,
             block_k=block_k,
             block_v=block_v,
             full_v=full_v,
@@ -596,26 +612,10 @@ def _unsqueeze_unit_step(
     )
 
 
-def _launch_gdn_chunked(  # noqa: PLR0913 - orchestrates 5 chunked prefill kernel stages
-    query: torch.Tensor,
-    key: torch.Tensor,
-    value: torch.Tensor,
-    g: torch.Tensor | None,
-    beta: torch.Tensor,
-    *,
-    target: AcceleratorTarget,
-    backend: RecurrentBackend,
-    a_log: torch.Tensor | None,
-    dt_bias: torch.Tensor | None,
-    decay_lower_bound: float | None,
-    scale: float,
-    use_qk_l2norm: bool,
-    l2norm_eps: float,
-    out_norm: Norm | None,
-    state: torch.Tensor | None,
-    state_indices: torch.Tensor | None,
-    commit: bool,
-) -> tuple[torch.Tensor, bool]:
+def _launch_gdn_chunked(spec: _GdnLaunchSpec) -> tuple[torch.Tensor, bool]:
+    query, key, value, g, beta = spec.query, spec.key, spec.value, spec.g, spec.beta
+    a_log, dt_bias = spec.a_log, spec.dt_bias
+    state, state_indices = spec.state, spec.state_indices
     batch, seq_len, h_k, d_k = query.shape
     n_h = key.shape[3]
     h_v = value.shape[2]
@@ -627,8 +627,8 @@ def _launch_gdn_chunked(  # noqa: PLR0913 - orchestrates 5 chunked prefill kerne
     has_g = g is not None
     fuse_softplus = a_log is not None
     has_dt_bias = fuse_softplus and dt_bias is not None
-    has_decay_lower_bound = has_g and decay_lower_bound is not None
-    decay_lower_bound_val = 0.0 if decay_lower_bound is None else float(decay_lower_bound)
+    has_decay_lower_bound = has_g and spec.decay_lower_bound is not None
+    decay_lower_bound_val = 0.0 if spec.decay_lower_bound is None else float(spec.decay_lower_bound)
     has_state = state is not None and state.shape[0] > 0
     has_state_indices = has_state and state_indices is not None
 
@@ -638,15 +638,15 @@ def _launch_gdn_chunked(  # noqa: PLR0913 - orchestrates 5 chunked prefill kerne
     block_k = max(16, next_pow2(d_k))
     scan_has_k2 = is_fp32 and d_k > 64
     scan_slice_k = 64 if scan_has_k2 else block_k
-    plan = backend.plan_gdn_chunk(
-        target,
+    plan = spec.backend.plan_gdn_chunk(
+        spec.target,
         GdnChunkInputs(dtype=_dtype_key(dtype), block_k=block_k, d_v=d_v, n_h=n_h),
     )
-    fuse_norm = out_norm is not None and plan.out_block_v >= d_v
+    fuse_norm = spec.out_norm is not None and plan.out_block_v >= d_v
     # Preserve FP32 activations until post-pass RMSNorm runs when out_block_v < d_v.
-    out_dtype = dtype if (out_norm is None or fuse_norm) else torch.float32
+    out_dtype = dtype if (spec.out_norm is None or fuse_norm) else torch.float32
     output = torch.empty((batch, seq_len, h_v, d_v), dtype=out_dtype, device=device)
-    na = _unpack_out_norm(out_norm, fuse_norm=fuse_norm)
+    na = _unpack_out_norm(spec.out_norm, fuse_norm=fuse_norm)
 
     q_prep, k_prep, g_cum, a_buf, t_buf, w_buf, u_buf, h_buf, v_new_buf = _alloc_gdn_chunk_buffers(
         batch,
@@ -681,12 +681,12 @@ def _launch_gdn_chunked(  # noqa: PLR0913 - orchestrates 5 chunked prefill kerne
             h_k,
             d_k,
             n_h,
-            l2norm_eps,
+            spec.l2norm_eps,
             *query.stride(),
             *key.stride(),
             *q_prep.stride()[:3],
             *k_prep.stride()[:3],
-            use_qk_l2norm=use_qk_l2norm,
+            use_qk_l2norm=spec.use_qk_l2norm,
             block_t=plan.prep_block_t,
             block_k=block_k,
             num_warps=4,
@@ -718,6 +718,7 @@ def _launch_gdn_chunked(  # noqa: PLR0913 - orchestrates 5 chunked prefill kerne
             fuse_softplus=fuse_softplus,
             has_dt_bias=has_dt_bias,
             has_decay_lower_bound=has_decay_lower_bound,
+            allow_neg_eigval=spec.allow_neg_eigval,
             is_fp32=is_fp32,
             chunk_size=GDN_CHUNK_SIZE,
             block_k=block_k,
@@ -757,6 +758,7 @@ def _launch_gdn_chunked(  # noqa: PLR0913 - orchestrates 5 chunked prefill kerne
             *u_buf.stride()[:3],
             has_g=has_g,
             fuse_softplus=fuse_softplus,
+            allow_neg_eigval=spec.allow_neg_eigval,
             is_fp32=is_fp32,
             chunk_size=GDN_CHUNK_SIZE,
             block_d=plan.wy_block_d,
@@ -794,7 +796,7 @@ def _launch_gdn_chunked(  # noqa: PLR0913 - orchestrates 5 chunked prefill kerne
             has_g=has_g,
             has_state=has_state,
             has_state_indices=has_state_indices,
-            commit_x=commit,
+            commit_x=spec.commit,
             is_fp32=is_fp32,
             has_k2=scan_has_k2,
             chunk_size=GDN_CHUNK_SIZE,
@@ -824,7 +826,7 @@ def _launch_gdn_chunked(  # noqa: PLR0913 - orchestrates 5 chunked prefill kerne
             d_v,
             n_h,
             gqa_ratio,
-            scale,
+            spec.scale,
             decay_lower_bound_val,
             na.eps,
             na.weight_offset,
@@ -921,6 +923,7 @@ def launch_gated_delta_net(  # noqa: PLR0913 - validated gated_delta_net operand
     a_log: torch.Tensor | None = None,
     dt_bias: torch.Tensor | None = None,
     decay_lower_bound: float | None = None,
+    allow_neg_eigval: bool = False,
     scale: float,
     use_qk_l2norm: bool,
     l2norm_eps: float,
@@ -964,7 +967,6 @@ def launch_gated_delta_net(  # noqa: PLR0913 - validated gated_delta_net operand
         return torch.empty((batch, 0, h_v, d_v), dtype=query.dtype, device=query.device)
 
     be = select_recurrent_backend(target, backend)
-    out_norm = norm
 
     # Keep indexed pending replay on the fused recurrent path so out-of-range guard
     # slots retain their replayed state in registers while skipping state writeback.
@@ -1012,94 +1014,64 @@ def launch_gated_delta_net(  # noqa: PLR0913 - validated gated_delta_net operand
         key = qkv_conv[:, :, q_dim : q_dim + k_dim].view(key.shape)
         value = qkv_conv[:, :, q_dim + k_dim :].view(value.shape)
 
+    spec = _GdnLaunchSpec(
+        query=query,
+        key=key,
+        value=value,
+        g=g,
+        beta=beta,
+        target=target,
+        backend=be,
+        a_log=a_log,
+        dt_bias=dt_bias,
+        decay_lower_bound=decay_lower_bound,
+        allow_neg_eigval=allow_neg_eigval,
+        seq_len=seq_len,
+        scale=scale,
+        use_qk_l2norm=use_qk_l2norm,
+        l2norm_eps=l2norm_eps,
+        out_norm=norm,
+        state=state,
+        state_indices=state_indices,
+        pending_key=pending_key,
+        pending_value=pending_value,
+        pending_g=pending_g,
+        pending_beta=pending_beta,
+        pending_len=pending_len,
+        commit=commit,
+        conv_weight=conv_weight if fuse_conv else None,
+        conv_bias=conv_bias if fuse_conv else None,
+        conv_state=conv_state if fuse_conv else None,
+        conv_state_pos=conv_state_pos if fuse_conv else None,
+        conv_activation=conv_activation,
+        update_pending=update_pending,
+    )
+
     if use_recurrent:
-        output, norm_fused = _launch_gdn_recurrent(
-            query,
-            key,
-            value,
-            g,
-            beta,
-            target=target,
-            backend=be,
-            a_log=a_log,
-            dt_bias=dt_bias,
-            decay_lower_bound=decay_lower_bound,
-            seq_len=seq_len,
-            scale=scale,
-            use_qk_l2norm=use_qk_l2norm,
-            l2norm_eps=l2norm_eps,
-            out_norm=out_norm,
-            state=state,
-            state_indices=state_indices,
-            pending_key=pending_key,
-            pending_value=pending_value,
-            pending_g=pending_g,
-            pending_beta=pending_beta,
-            pending_len=pending_len,
-            commit=commit,
-            conv_weight=conv_weight if fuse_conv else None,
-            conv_bias=conv_bias if fuse_conv else None,
-            conv_state=conv_state if fuse_conv else None,
-            conv_state_pos=conv_state_pos if fuse_conv else None,
-            conv_activation=conv_activation,
-            update_pending=update_pending,
-        )
+        output, norm_fused = _launch_gdn_recurrent(spec)
     else:
-        chunk_state = state
-        chunk_state_indices = state_indices
-        chunk_commit = commit
+        chunk_spec = spec
         if has_pending:
             if not has_state:
-                chunk_state = torch.zeros(
-                    (batch, h_v, d_k, d_v), dtype=torch.float32, device=query.device
+                chunk_spec = replace(
+                    spec,
+                    state=torch.zeros(
+                        (batch, h_v, d_k, d_v), dtype=torch.float32, device=query.device
+                    ),
+                    state_indices=None,
+                    commit=False,
                 )
-                chunk_state_indices = None
-                chunk_commit = False
             _launch_gdn_recurrent(
-                query,
-                key,
-                value,
-                g,
-                beta,
-                target=target,
-                backend=be,
-                a_log=a_log,
-                dt_bias=dt_bias,
-                decay_lower_bound=decay_lower_bound,
-                seq_len=0,
-                scale=scale,
-                use_qk_l2norm=use_qk_l2norm,
-                l2norm_eps=l2norm_eps,
-                out_norm=None,
-                state=chunk_state,
-                state_indices=chunk_state_indices,
-                pending_key=pending_key,
-                pending_value=pending_value,
-                pending_g=pending_g,
-                pending_beta=pending_beta,
-                pending_len=pending_len,
-                commit=True,
+                replace(
+                    chunk_spec,
+                    seq_len=0,
+                    out_norm=None,
+                    commit=True,
+                    update_pending=False,
+                )
             )
 
-        output, norm_fused = _launch_gdn_chunked(
-            query,
-            key,
-            value,
-            g,
-            beta,
-            target=target,
-            backend=be,
-            a_log=a_log,
-            dt_bias=dt_bias,
-            decay_lower_bound=decay_lower_bound,
-            scale=scale,
-            use_qk_l2norm=use_qk_l2norm,
-            l2norm_eps=l2norm_eps,
-            out_norm=out_norm,
-            state=chunk_state,
-            state_indices=chunk_state_indices,
-            commit=chunk_commit,
-        )
+        output, norm_fused = _launch_gdn_chunked(chunk_spec)
         if update_pending and has_pending:
             assert pending_key is not None
             assert pending_value is not None
@@ -1116,8 +1088,8 @@ def launch_gated_delta_net(  # noqa: PLR0913 - validated gated_delta_net operand
                 seq_len,
             )
 
-    if out_norm is not None and not norm_fused and seq_len > 0:
-        return _apply_out_norm_fallback(output, out_norm, output_dtype=query.dtype)
+    if norm is not None and not norm_fused and seq_len > 0:
+        return _apply_out_norm_fallback(output, norm, output_dtype=query.dtype)
     return output
 
 
@@ -1133,6 +1105,7 @@ def launch_softplus_decay_gates(
     dt_bias: torch.Tensor | None = None,
     *,
     decay_lower_bound: float | None = None,
+    allow_neg_eigval: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Launch fused pure-Triton decay and update gate computation on ``a.device``."""
     if not torch.compiler.is_compiling():
@@ -1179,6 +1152,7 @@ def launch_softplus_decay_gates(
             is_2d_strided=is_2d_strided,
             has_dt_bias=has_dt_bias,
             has_decay_lower_bound=has_decay_lower_bound,
+            allow_neg_eigval=allow_neg_eigval,
             block_h=block_h,
             num_warps=num_warps,
         )

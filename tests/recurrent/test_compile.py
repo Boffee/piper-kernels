@@ -191,6 +191,7 @@ class _RecOpts:
     force_split_v_norm: bool = False
     o_tmp_dtype: str = "*bf16"
     has_decay_lower_bound: bool = False
+    allow_neg_eigval: bool = False
     norm_before_gate: bool = True
 
 
@@ -250,6 +251,7 @@ def _build_rec_spec(
         "fuse_softplus": opts.has_conv or opts.has_rms_norm,
         "has_dt_bias": opts.has_conv or opts.has_rms_norm,
         "has_decay_lower_bound": opts.has_decay_lower_bound,
+        "allow_neg_eigval": opts.allow_neg_eigval,
         "use_qk_l2norm": opts.use_qk_l2norm,
         "fuse_norm": fuse_norm,
         "fuse_norm_split_v": fuse_norm_split_v,
@@ -771,6 +773,7 @@ def _gdn_zero_spill_spec_groups(
         n_h: int = 1,
         norm_before_gate: bool = True,
         has_decay_lower_bound: bool = False,
+        allow_neg_eigval: bool = False,
     ) -> tuple[ASTSource, int, int | None, bool]:
         return _conv_rec_spec(
             _RecOpts(
@@ -783,6 +786,7 @@ def _gdn_zero_spill_spec_groups(
                 has_pending=True,
                 norm_before_gate=norm_before_gate,
                 has_decay_lower_bound=has_decay_lower_bound,
+                allow_neg_eigval=allow_neg_eigval,
             )
         )
 
@@ -872,6 +876,7 @@ def _gdn_zero_spill_spec_groups(
         sched: GdnChunkPlan,
         *,
         has_decay_lower_bound: bool = False,
+        allow_neg_eigval: bool = False,
         n_h: int = 1,
     ) -> tuple[ASTSource, int, int | None, bool]:
         sig, constexprs = _specialize_equal_to_1(
@@ -881,6 +886,7 @@ def _gdn_zero_spill_spec_groups(
                 "fuse_softplus": True,
                 "has_dt_bias": True,
                 "has_decay_lower_bound": has_decay_lower_bound,
+                "allow_neg_eigval": allow_neg_eigval,
                 "is_fp32": False,
                 "chunk_size": 64,
                 "block_k": 128,
@@ -894,12 +900,15 @@ def _gdn_zero_spill_spec_groups(
             sched.lds_only_fences,
         )
 
-    def _wy_spec(sched: GdnChunkPlan, *, n_h: int = 1) -> tuple[ASTSource, int, int | None, bool]:
+    def _wy_spec(
+        sched: GdnChunkPlan, *, allow_neg_eigval: bool = False, n_h: int = 1
+    ) -> tuple[ASTSource, int, int | None, bool]:
         sig, constexprs = _specialize_equal_to_1(
             wy_sig,
             {
                 "has_g": True,
                 "fuse_softplus": True,
+                "allow_neg_eigval": allow_neg_eigval,
                 "is_fp32": False,
                 "chunk_size": 64,
                 "block_d": sched.wy_block_d,
@@ -914,7 +923,7 @@ def _gdn_zero_spill_spec_groups(
         )
 
     def _gate_spec(
-        *, has_decay_lower_bound: bool = False
+        *, has_decay_lower_bound: bool = False, allow_neg_eigval: bool = False
     ) -> tuple[ASTSource, int, int | None, bool]:
         return (
             ASTSource(
@@ -924,6 +933,7 @@ def _gdn_zero_spill_spec_groups(
                     "is_2d_strided": False,
                     "has_dt_bias": True,
                     "has_decay_lower_bound": has_decay_lower_bound,
+                    "allow_neg_eigval": allow_neg_eigval,
                     "block_h": 64,
                 },
             ),
@@ -974,6 +984,7 @@ def _gdn_zero_spill_spec_groups(
             n_h=3,
             norm_before_gate=False,
             has_decay_lower_bound=True,
+            allow_neg_eigval=True,
         ),
         _conv_rec_spec(
             _RecOpts(
@@ -984,6 +995,7 @@ def _gdn_zero_spill_spec_groups(
                 n_h=3,
                 pow2_ring=True,
                 has_decay_lower_bound=True,
+                allow_neg_eigval=True,
                 norm_before_gate=False,
             )
         ),
@@ -999,6 +1011,7 @@ def _gdn_zero_spill_spec_groups(
                 has_pending=True,
                 update_pending=True,
                 has_decay_lower_bound=True,
+                allow_neg_eigval=True,
                 norm_before_gate=False,
             )
         ),
@@ -1052,8 +1065,8 @@ def _gdn_zero_spill_spec_groups(
             )
         ),
         _prep_spec(sched_bf16_v64_dp, n_h=3),
-        _kkt_spec(sched_bf16_v64_dp, has_decay_lower_bound=True, n_h=3),
-        _wy_spec(sched_bf16_v64_dp, n_h=3),
+        _kkt_spec(sched_bf16_v64_dp, has_decay_lower_bound=True, allow_neg_eigval=True, n_h=3),
+        _wy_spec(sched_bf16_v64_dp, allow_neg_eigval=True, n_h=3),
         _scan_spec(sched_bf16_v64_dp, 128, n_h=3),
         _out_spec(
             out_sig,
@@ -1079,7 +1092,7 @@ def _gdn_zero_spill_spec_groups(
             has_decay_lower_bound=True,
             n_h=3,
         ),
-        _gate_spec(has_decay_lower_bound=True),
+        _gate_spec(has_decay_lower_bound=True, allow_neg_eigval=True),
     ]
     if target.backend == "hip":
         sched_d64 = _chunk_plan("bfloat16", 64, 64)

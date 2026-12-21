@@ -2584,3 +2584,132 @@ def test_sparse_indexer_non_current_gpu_device() -> None:
     assert torch.cuda.current_device() == 0
     assert (ids.device, cnt.device) == (dev1, dev1)
     assert torch.equal(cnt, torch.full((1, 4), 6, dtype=torch.int32, device=dev1))
+
+
+@pytest.mark.gpu
+@_REQUIRE_GPU
+def test_sparse_indexer_topk_large_topk_2048_fused_and_bf16_parity() -> None:
+    """Verify exact parity and kernel launch paths for H=4, D=128, top_k=2048 DSA decode."""
+    dev = torch.device("cuda:0")
+    gen = torch.Generator(device=dev).manual_seed(9701)
+    k_blocks, h_idx, d_idx, top_k = 32768, 4, 128, 2048
+
+    # 1. Exact integer INT8 parity on fused score_hist -> filter -> finalize.
+    q_int = torch.randint(-64, 65, (1, 1, h_idx, d_idx), device=dev, generator=gen)
+    q_int[..., 0] = 127
+    k_i8 = torch.randint(-64, 65, (1, k_blocks, d_idx), device=dev, generator=gen).to(_I8)
+    k_sc = torch.ones((1, k_blocks), device=dev, dtype=_FP32)
+    w = torch.rand((1, 1, h_idx), device=dev, dtype=_FP32, generator=gen) + 0.1
+
+    with torch.inference_mode(), capture_triton_launches() as launched:
+        got_ids, got_cnt = sparse_indexer_topk(
+            q_int.to(_BF16),
+            k_i8,
+            top_k,
+            head_weights=w,
+            block_tokens=1,
+            scale=1.0,
+            is_causal=True,
+            query_offset=k_blocks - 1,
+            key_scales=k_sc,
+        )
+    assert "sparse_indexer_score_hist_kernel" in launched, launched
+    assert "sparse_indexer_radix_filter_kernel" in launched, launched
+    assert "sparse_indexer_radix_finalize_kernel" in launched, launched
+
+    ref_ids, ref_cnt = sparse_indexer_topk_reference(
+        q_int.to(_FP32),
+        k_i8.to(_FP32),
+        top_k,
+        head_weights=w,
+        block_tokens=1,
+        scale=1.0,
+        is_causal=True,
+        query_offset=k_blocks - 1,
+    )
+    assert torch.equal(got_cnt, ref_cnt)
+    assert torch.equal(got_ids, ref_ids)
+
+    # 2. BF16 non-fused parallel path (score -> radix_hist -> filter -> finalize) at top_k=2048.
+    q_bf = torch.randn((1, 1, h_idx, d_idx), device=dev, dtype=_BF16, generator=gen)
+    k_bf = torch.randn((1, k_blocks, d_idx), device=dev, dtype=_BF16, generator=gen)
+    with torch.inference_mode(), capture_triton_launches() as bf_launched:
+        bf_ids, bf_cnt = sparse_indexer_topk(
+            q_bf,
+            k_bf,
+            top_k,
+            head_weights=w,
+            block_tokens=1,
+            is_causal=True,
+            query_offset=k_blocks - 1,
+        )
+    assert "sparse_indexer_score_kernel" in bf_launched, bf_launched
+    assert "sparse_indexer_radix_hist_kernel" in bf_launched, bf_launched
+    assert "sparse_indexer_radix_filter_kernel" in bf_launched, bf_launched
+    assert "sparse_indexer_radix_finalize_kernel" in bf_launched, bf_launched
+    bf_ref_ids, bf_ref_cnt = sparse_indexer_topk_reference(
+        q_bf,
+        k_bf,
+        top_k,
+        head_weights=w,
+        block_tokens=1,
+        is_causal=True,
+        query_offset=k_blocks - 1,
+    )
+    _assert_topk_close(
+        bf_ids,
+        bf_cnt,
+        bf_ref_ids,
+        bf_ref_cnt,
+        query=q_bf,
+        key=k_bf,
+        head_weights=w,
+        tol=2e-2,
+    )
+
+
+@pytest.mark.gpu
+@_REQUIRE_GPU
+@pytest.mark.parametrize(
+    ("top_k", "n_tied"),
+    [
+        pytest.param(2048, 2500, id="tk2048-inreg-regcap4096-ncands3500"),
+        pytest.param(2048, 4000, id="tk2048-multitile-blockn2048-ncands5000"),
+        pytest.param(2048, 33000, id="tk2048-overflow-candcap-fallback"),
+        pytest.param(1536, 2000, id="tk1536-nonpow2-inreg-masked-sort"),
+    ],
+)
+def test_sparse_indexer_topk_2048_controlled_tie_branches(top_k: int, n_tied: int) -> None:
+    """Force in-register, multi-tile, cand_cap overflow, and masked-sort tie-breaks (>512)."""
+    dev = torch.device("cuda:0")
+    overflow = n_tied > 4000
+    k_blocks, h_idx, d_idx = (65536 if overflow else 32768), 4, 128
+    n_spikes = 1000
+    q = torch.ones((1, 1, h_idx, d_idx), device=dev, dtype=_BF16)
+    # Background keys score 0.0 (ReLU of negative dot product); spikes score highest;
+    # n_tied keys tie strictly at the rank-top_k boundary (done == 0 -> tie-break by lowest ID).
+    k_i8 = torch.full((1, k_blocks, d_idx), -1, device=dev, dtype=_I8)
+    spike_base = 40000 if overflow else 20000
+    tied_step = 1 if overflow else 2
+    spike_ids = torch.arange(spike_base, spike_base + n_spikes * 3, 3, device=dev, dtype=torch.long)
+    tied_ids = torch.arange(100, 100 + n_tied * tied_step, tied_step, device=dev, dtype=torch.long)
+    k_i8[0, tied_ids, :] = 1
+    k_i8[0, spike_ids, :] = 4
+    k_sc = torch.ones((1, k_blocks), device=dev, dtype=_FP32)
+
+    with torch.inference_mode(), capture_triton_launches() as launched:
+        got_ids, got_cnt = sparse_indexer_topk(
+            q,
+            k_i8,
+            top_k,
+            block_tokens=1,
+            scale=1.0,
+            is_causal=False,
+            key_scales=k_sc,
+        )
+    assert "sparse_indexer_radix_finalize_kernel" in launched, launched
+    expected_ids = (
+        torch.cat((spike_ids, tied_ids[: top_k - n_spikes])).sort().values.to(torch.int32)
+    )
+    assert torch.equal(got_cnt, torch.tensor([[top_k]], dtype=torch.int32, device=dev))
+    assert torch.equal(got_ids[0, 0], expected_ids)

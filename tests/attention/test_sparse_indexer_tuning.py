@@ -339,6 +339,38 @@ def test_amd_production_score_and_radix_plans_across_canonical_gpus() -> None:
         assert long_radix.use_parallel_hist is True
         assert long_radix.num_splits == eff_cus
         assert long_radix.fused_score_hist_splits == eff_cus
+        assert long_radix.finalize_reg_cap == 2048
+        assert long_radix.finalize_block_n == 1024
+        assert long_radix.finalize_warps == 8
+
+        # Large-top_k DSA decode (top_k=2048, K=131072): widens finalize to reg_cap=4096,
+        # block_n=2048, 16 warps (0-spill on RDNA4) while keeping hist_bits=10.
+        for tk, exp_rc, exp_fbn, exp_fw in (
+            (512, 2048, 1024, 8),
+            (513, 4096, 2048, 16),
+            (2048, 4096, 2048, 16),
+        ):
+            p = amd_backend.BACKEND.plan_radix(
+                target,
+                SparseIndexerRadixInputs(max_chunk_rows=1, k_blocks=131072, top_k=tk, q_chunk=1),
+                num_sms=num_wgps,
+            )
+            assert p.use_parallel_hist is True
+            assert p.hist_bits == 10
+            assert p.finalize_reg_cap == exp_rc
+            assert p.finalize_block_n == exp_fbn
+            assert p.finalize_warps == exp_fw
+            assert p.num_splits == eff_cus
+            assert p.fused_score_hist_splits == eff_cus
+
+        # Large top_k on short K <= 4096 stays on 1-CTA radix with single_cta_warps from config.
+        short_large = amd_backend.BACKEND.plan_radix(
+            target,
+            SparseIndexerRadixInputs(max_chunk_rows=1, k_blocks=4096, top_k=2048, q_chunk=1),
+            num_sms=num_wgps,
+        )
+        assert short_large.use_parallel_hist is False
+        assert short_large.single_cta_warps == 8
 
 
 def test_make_backend_overrides_produce_distinct_plans() -> None:
@@ -371,7 +403,12 @@ def test_make_backend_overrides_produce_distinct_plans() -> None:
         replace(
             base_amd,
             score=replace(base_amd.score, swap_grid_key_bytes_threshold=0, block_k=128),
-            radix=replace(base_amd.radix, parallel_max_rows=8, row1_max_splits=32),
+            radix=replace(
+                base_amd.radix,
+                parallel_max_rows=8,
+                row1_max_splits=32,
+                finalize_warps=4,
+            ),
         )
     )
     amd_score_in = SparseIndexerScoreInputs(q_chunk=16, k_blocks=4096, h_idx=4, d_idx=128)
@@ -382,6 +419,9 @@ def test_make_backend_overrides_produce_distinct_plans() -> None:
         amd_backend.BACKEND.plan_radix(gfx1201, amd_radix_in, num_sms=32).use_parallel_hist is True
     )
     assert alt_amd.plan_radix(gfx1201, amd_radix_in, num_sms=32).use_parallel_hist is False
+    amd_fin_in = SparseIndexerRadixInputs(max_chunk_rows=1, k_blocks=32768, top_k=512, q_chunk=1)
+    assert amd_backend.BACKEND.plan_radix(gfx1201, amd_fin_in, num_sms=32).finalize_warps == 8
+    assert alt_amd.plan_radix(gfx1201, amd_fin_in, num_sms=32).finalize_warps == 4
 
 
 def test_validate_tuning_and_unsupported_target_rejection() -> None:

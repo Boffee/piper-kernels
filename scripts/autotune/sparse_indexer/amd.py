@@ -33,6 +33,9 @@ _AMD_RADIX_WORKLOADS: tuple[SparseIndexerWorkloadSpec, ...] = (
         batch=1, seq_q=1, k_blocks=131072, h_idx=4, d_idx=64, top_k=256, is_int8=True
     ),
     SparseIndexerWorkloadSpec(
+        batch=1, seq_q=1, k_blocks=131072, h_idx=4, d_idx=128, top_k=2048, is_int8=True
+    ),
+    SparseIndexerWorkloadSpec(
         batch=1, seq_q=16, k_blocks=16384, h_idx=4, d_idx=64, top_k=256, is_int8=False
     ),
 )
@@ -49,6 +52,7 @@ _AMD_SCORE_SPILL_SPECS = (
 _AMD_RADIX_SPILL_SPECS = (
     _AMD_RADIX_WORKLOADS[0],
     _AMD_RADIX_WORKLOADS[1],
+    _AMD_RADIX_WORKLOADS[3],
     _AMD_RADIX_HIST_SPILL_SPEC,
 )
 

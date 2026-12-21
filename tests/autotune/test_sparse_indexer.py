@@ -157,7 +157,7 @@ def test_sparse_indexer_stage_spill_probes(monkeypatch: pytest.MonkeyPatch) -> N
     empty_i32 = torch.empty((1,), dtype=torch.int32)
 
     probed: list[tuple[str, bool, int]] = []
-    dispatched_shapes: list[tuple[int, int, bool]] = []
+    dispatched_shapes: list[tuple[int, int, int, bool, int, int]] = []
     active_target: list[AcceleratorTarget] = [sm120]
 
     def _capture_dispatch(
@@ -181,7 +181,16 @@ def test_sparse_indexer_stage_spill_probes(monkeypatch: pytest.MonkeyPatch) -> N
             ),
             num_sms=170 if not target.is_amd_hip else 32,
         )
-        dispatched_shapes.append((seq_q, k_blocks, bool(radix_plan.use_pdl)))
+        dispatched_shapes.append(
+            (
+                seq_q,
+                k_blocks,
+                top_k,
+                bool(radix_plan.use_pdl),
+                radix_plan.finalize_reg_cap,
+                radix_plan.finalize_warps,
+            )
+        )
         return empty_i32, empty_i32, empty_i32, empty_i32
 
     monkeypatch.setattr(indexer_harness, "sparse_indexer_topk_dispatch", _capture_dispatch)
@@ -193,13 +202,19 @@ def test_sparse_indexer_stage_spill_probes(monkeypatch: pytest.MonkeyPatch) -> N
     dispatched_shapes.clear()
     assert pdl_harness.spills("use_pdl", False) == 0
     assert probed == [("None", False, 2)]
-    assert dispatched_shapes == [(1, 32768, False), (4, 8192, False)]
+    assert [(s, k, p) for s, k, _, p, _, _ in dispatched_shapes] == [
+        (1, 32768, False),
+        (4, 8192, False),
+    ]
 
     probed.clear()
     dispatched_shapes.clear()
     assert pdl_harness.spills("use_pdl", True) == 0
     assert probed == [("None", False, 2)]
-    assert dispatched_shapes == [(1, 32768, True), (4, 8192, True)]
+    assert [(s, k, p) for s, k, _, p, _, _ in dispatched_shapes] == [
+        (1, 32768, True),
+        (4, 8192, True),
+    ]
 
     active_target[0] = gfx1201
     amd_prod = amd_stages.amd_tuning.ARCH_TUNINGS["gfx1201"]
@@ -212,5 +227,7 @@ def test_sparse_indexer_stage_spill_probes(monkeypatch: pytest.MonkeyPatch) -> N
     amd_radix_harness = amd_stages.RADIX.prepare(cpu, gfx1201)
     assert amd_radix_harness.spills is not None
     probed.clear()
+    dispatched_shapes.clear()
     assert amd_radix_harness.spills("radix", amd_prod.radix) == 0
-    assert probed == [("None", True, 3)]
+    assert probed == [("None", True, 4)]
+    assert (1, 131072, 2048, False, 4096, 16) in dispatched_shapes
