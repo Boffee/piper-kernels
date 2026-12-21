@@ -1728,7 +1728,7 @@ def test_bench_ms_routes_cold_l2_and_unrolled_cuda_graph_modes(
             assert stage.cold_l2 is exp_cold
 
     by_key = {(d.backends[0], d.stage_id): d for d in engine.discover_plugins()}
-    hip_a = ("trellis_linear.gemv", "trellis_linear.gemv_fused", "hyper_connections.m1")
+    hip_a = ("trellis_linear.gemv", "trellis_linear.gemm", "hyper_connections.m1")
     hip_b = (
         "hyper_connections.int8_m1",
         "moe_router.tc",

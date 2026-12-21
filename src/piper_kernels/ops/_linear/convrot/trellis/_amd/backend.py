@@ -17,12 +17,10 @@ from ..contracts import (
     LinearPlanInputs,
     MultiLaunchFn,
     PreparedLinearPlan,
-    UnpreparedLaunchFn,
     default_w8a8_scratch_budget,
 )
 from .launch import (
     AmdGemmLaunch,
-    AmdGemvFusedLaunch,
     AmdGemvLaunch,
     AmdGemvLdsLaunch,
     AmdGemvMultiWarpLaunch,
@@ -31,16 +29,12 @@ from .launch import (
     compile_spec,
     launch_gemm,
     launch_gemv,
-    launch_gemv_fused,
     launch_gemv_multi,
     launch_gemv_multi_lds,
     launch_gemv_multiwarp_lds,
     launch_gemv_multiwarp_splitk,
 )
 from .tuning import (
-    GEMV_FUSED_IN_FEATURES,
-    GEMV_FUSED_MAX_OUT_FEATURES,
-    GEMV_FUSED_MAX_ROWS,
     AmdArchTuning,
     AmdGemvLdsConfig,
     AmdGemvSplitkConfig,
@@ -48,7 +42,6 @@ from .tuning import (
     clamp_lds_warps,
     match_gemm_tile,
     match_gemv_config,
-    match_gemv_fused_config,
     match_gemv_max_rows,
     resolve_arch_tuning,
     resolve_lds_tile_b,
@@ -232,45 +225,6 @@ def _select_gemv_launch(
     )
 
 
-def _select_gemv_fused_launch(
-    arch: AmdArchTuning,
-    inp: LinearPlanInputs,
-    *,
-    group_size: int,
-) -> AmdGemvFusedLaunch | None:
-    if (
-        inp.num_sms <= 0
-        or not 1 <= inp.rows <= GEMV_FUSED_MAX_ROWS
-        or not 1 <= inp.out_features <= GEMV_FUSED_MAX_OUT_FEATURES
-        or inp.block_size != 256
-        or group_size != 256
-        or inp.in_features not in GEMV_FUSED_IN_FEATURES
-        or inp.rows * inp.in_features >= 2**31
-        or inp.rows * inp.out_features >= 2**31
-    ):
-        return None
-    if inp.stream_bytes is not None and (
-        inp.stream_bytes < 4 or inp.stream_bytes % 4 != 0 or (inp.stream_bytes >> 2) >= 2**31
-    ):
-        return None
-
-    cfg = match_gemv_fused_config(
-        arch,
-        in_features=inp.in_features,
-        rows=inp.rows,
-        out_features=inp.out_features,
-        num_sms=inp.num_sms,
-    )
-    cta_n = cfg.num_warps * cfg.rows_per_warp
-    ctas = (inp.out_features + cta_n - 1) // cta_n
-    return AmdGemvFusedLaunch(
-        block_m=inp.rows,
-        num_warps=cfg.num_warps,
-        rows_per_warp=cfg.rows_per_warp,
-        grid_n=dodge_rdna4_wave_cliff(ctas, cfg.num_warps),
-    )
-
-
 def _select_gemm_launch(
     arch: AmdArchTuning,
     inp: LinearPlanInputs,
@@ -380,20 +334,6 @@ class AmdBackend:
     def _resolve_arch(self, inp: LinearPlanInputs) -> AmdArchTuning | None:
         return self._arch if self._arch is not None else resolve_arch_tuning(inp.target)
 
-    def plan_unprepared(self, inp: LinearPlanInputs) -> KernelPlan[UnpreparedLaunchFn] | None:
-        arch = self._resolve_arch(inp)
-        if arch is None:
-            return None
-        spec = _select_gemv_fused_launch(arch, inp, group_size=inp.group_size)
-        if (
-            spec is None
-            or inp.bs_ptr_align < 8
-            or inp.bscale_ptr_align < 4
-            or (inp.min_stream_bytes is not None and inp.min_stream_bytes < 8)
-        ):
-            return None
-        return KernelPlan("gemv_fused", partial(launch_gemv_fused, spec=spec), spec)
-
     def plan_prepared(self, inp: LinearPlanInputs) -> PreparedLinearPlan:
         arch = self._resolve_arch(inp)
         budget = _scratch_budget(arch, inp)
@@ -491,10 +431,6 @@ class AmdBackend:
             )
             if isinstance(wave, AmdGemvLaunch):
                 candidates.append(_cand("gemv", wave))
-
-        rq = _select_gemv_fused_launch(arch, inp, group_size=inp.group_size or inp.block_size)
-        if rq is not None:
-            candidates.append(_cand("gemv_fused", rq))
 
         gemm = _select_gemm_launch(arch, inp)
         if gemm is not None:

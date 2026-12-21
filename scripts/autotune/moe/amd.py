@@ -577,7 +577,7 @@ TRELLIS_GLUON = register_stage(
                 when=Guard("fallback bucket_block_m=16 tier (avg_m == 0)", lambda _t, s: s[1] == 0),
                 axes={
                     "block_m": 16,
-                    "block_n": (32, 64),
+                    "block_n": (64, 128),
                     ("num_warps", "warps_m"): ((4, 1), (8, 1)),
                     "block_k": (64, 128),
                     "num_stages": (1, 2),
@@ -586,14 +586,6 @@ TRELLIS_GLUON = register_stage(
                     Guard(
                         "block_k matches div128 tier (128 vs 64)",
                         lambda _t, s, c: c.block_k == (128 if s[0] else 64),
-                    ),
-                    Guard(
-                        "WMMA warp grid & 64 KiB LDS budget",
-                        lambda _t, _s, c: (
-                            c.block_n >= max(16, 4 * c.num_warps)
-                            and c.num_stages * (c.block_m + c.block_n) * c.block_k
-                            <= _RDNA4_LDS_CAP_BYTES
-                        ),
                     ),
                 ),
             ),
@@ -616,15 +608,6 @@ TRELLIS_GLUON = register_stage(
                     Guard(
                         "block_m <= max(32, avg_m)",
                         lambda _t, s, c: c.block_m <= max(32, s[1]),
-                    ),
-                    Guard(
-                        "WMMA warp grid & 64 KiB LDS budget",
-                        lambda _t, _s, c: (
-                            c.block_m >= 16 * c.warps_m
-                            and c.block_n >= max(16, 4 * c.num_warps)
-                            and c.num_stages * (c.block_m + c.block_n) * c.block_k
-                            <= _RDNA4_LDS_CAP_BYTES
-                        ),
                     ),
                 ),
             ),

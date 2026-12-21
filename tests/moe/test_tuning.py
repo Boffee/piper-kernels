@@ -267,6 +267,27 @@ def test_amd_arch_tuning_invariants_and_rejections() -> None:
     with pytest.raises(ValueError, match="batched_lds"):
         amd_tuning.validate_tuning(bad_lds_gemv, arch="gfx1201")
 
+    # Reject Gluon WMMA configs with redundant N-warps (block_n < 16 * (num_warps // warps_m)).
+    for redundant_cfg in (
+        amd_tuning.AmdTrellisGluonConfig(
+            block_m=16, block_n=32, warps_m=1, num_warps=4, block_k=128, num_stages=2
+        ),
+        amd_tuning.AmdTrellisGluonConfig(
+            block_m=16, block_n=64, warps_m=1, num_warps=8, block_k=128, num_stages=1
+        ),
+        amd_tuning.AmdTrellisGluonConfig(
+            block_m=32, block_n=32, warps_m=2, num_warps=8, block_k=64, num_stages=1
+        ),
+    ):
+        bad_redundant = replace(
+            gfx1201,
+            trellis_gluon=amd_tuning.AmdTrellisGluonTuning(
+                rules=(amd_tuning.AmdTrellisGluonRule(cfg=redundant_cfg),)
+            ),
+        )
+        with pytest.raises(ValueError, match="AmdTrellisGluonConfig"):
+            amd_tuning.validate_tuning(bad_redundant, arch="gfx1201")
+
     # Reject Gluon WMMA config overflowing 64 KiB RDNA4 LDS.
     overflow_cfg = amd_tuning.AmdTrellisGluonConfig(
         block_m=256, block_n=128, warps_m=8, num_warps=16, block_k=128, num_stages=2

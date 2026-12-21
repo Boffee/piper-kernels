@@ -53,14 +53,6 @@ def fence_accs(accs, block_m: gl.constexpr):
 
 
 @gluon.jit
-def _fence_u64(v):
-    """Zero-instruction scheduling barrier bounding simultaneous ``uint64`` loads."""
-    lo = fence_i32(v.to(gl.int32)).to(gl.uint32).to(gl.uint64)
-    hi = fence_i32((v >> 32).to(gl.int32)).to(gl.uint32).to(gl.uint64)
-    return lo | (hi << 32)
-
-
-@gluon.jit
 def load_xq_smem_m(
     smem_xq,
     xq_u64,
@@ -74,7 +66,6 @@ def load_xq_smem_m(
     kb_start=0,
     n_blks: gl.constexpr = 0,
     clamp_bpr: gl.constexpr = False,
-    fence_step: gl.constexpr = 0,
 ):
     """Cooperatively stage ``active_m`` rows of packed ``uint64`` activation blocks into LDS."""
     k_u64 = bpr * 32
@@ -95,8 +86,6 @@ def load_xq_smem_m(
             off_t = (kb_start + xb) * 32 + t_2d.to(gl.int64)
         for mi in gl.static_range(active_m):
             val = gl.load(xq_u64 + m_safes[mi].to(gl.int64) * k_u64 + off_t)
-            if fence_step > 0 and ((mi + 1) % fence_step == 0):
-                val = _fence_u64(val)
             smem_xq.slice(mi * smem_bpr + bp * nw, nw, dim=0).store(val)
 
 

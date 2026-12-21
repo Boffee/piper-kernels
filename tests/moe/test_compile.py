@@ -970,7 +970,7 @@ def test_offline_trellis_compile_matrix_zero_spills(
 @pytest.mark.parametrize("block_size", [64, 128, 256])
 def test_offline_rdna4_trellis_moe_gluon_tiers_zero_spills(block_size: int) -> None:
     """Verify RDNA4 Gluon W8A8 compiles zero-spill across all 3 adaptive M-tiers and block sizes."""
-    for rows in (32, 384, 1600) if block_size == 256 else (32, 1600):
+    for rows in (32, 384, 1600) if block_size in (64, 256) else (32, 1600):
         compiled = _trellis(_GFX1201, rows, 2, slots=8, bs=block_size, fns={_K_AMD_GEMM})
         _assert_keys(compiled, _TRELLIS_GLUON_KEYS, {"gather", *_AMD_TRELLIS_GEMV_KEYS})
         assert 0 < compiled["trellis_gluon_w8a8_up"].metadata.shared <= 64 * 1024

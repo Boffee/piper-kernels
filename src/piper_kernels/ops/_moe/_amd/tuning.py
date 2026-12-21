@@ -307,7 +307,7 @@ def _validate_trellis_gluon(gl: AmdTrellisGluonTuning, *, label: str) -> None:
             or not _is_exact_int(cfg.num_warps)
             or (cfg.num_warps, cfg.warps_m) not in _VALID_WMMA_WARP_SHAPES
             or cfg.block_m < 16 * cfg.warps_m
-            or cfg.block_n < max(16, 4 * cfg.num_warps)
+            or cfg.block_n < max(16 * (cfg.num_warps // cfg.warps_m), 4 * cfg.num_warps)
             or not _is_exact_int(cfg.block_k)
             or cfg.block_k not in (64, 128)
             or not _is_exact_int(cfg.num_stages)

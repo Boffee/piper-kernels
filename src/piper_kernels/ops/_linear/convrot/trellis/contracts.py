@@ -76,18 +76,6 @@ class TrellisMultiGemvOperands:
     uniform_bpbs: tuple[int, ...]
 
 
-type UnpreparedLaunchFn = Callable[
-    [
-        "torch.Tensor",
-        "torch.Tensor",
-        "torch.Tensor",
-        "torch.Tensor",
-        "torch.Tensor | None",
-        "torch.Tensor | None",
-        "torch.Tensor",
-    ],
-    None,
-]
 type PreparedLaunchFn = Callable[
     [
         "torch.Tensor",
@@ -125,16 +113,13 @@ class LinearPlanInputs:
     in_features: int
     block_size: int
     num_sms: int
-    group_size: int = 0
     num_projs: int = 1
     stream_bytes: int | None = None
     min_stream_bytes: int | None = None
     x_ptr_align: int = 16
     bs_ptr_align: int = 16
     bs_len_align: int = 16
-    bscale_ptr_align: int = 16
     has_bias: bool = False
-    bias_mask: int = 0
     has_row_offsets: bool = True
 
 
@@ -167,8 +152,6 @@ class CompileCandidate:
 class TrellisLinearBackend(Protocol):
     """1-shot vendor planner protocol for ConvRot Trellis linear."""
 
-    def plan_unprepared(self, inp: LinearPlanInputs) -> KernelPlan[UnpreparedLaunchFn] | None: ...
-
     def plan_prepared(self, inp: LinearPlanInputs) -> PreparedLinearPlan: ...
 
     def plan_multi(self, inp: LinearPlanInputs) -> KernelPlan[MultiLaunchFn] | None: ...
@@ -194,7 +177,6 @@ __all__ = [
     "PreparedLinearPlan",
     "TrellisLinearBackend",
     "TrellisMultiGemvOperands",
-    "UnpreparedLaunchFn",
     "align16",
     "default_w8a8_scratch_budget",
     "w8a8_chunk_rows",

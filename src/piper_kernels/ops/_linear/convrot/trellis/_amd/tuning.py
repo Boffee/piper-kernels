@@ -14,7 +14,7 @@ from types import MappingProxyType
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels._tuning_io import load_arch_tunings
 
-VENDOR_STAGES: frozenset[str] = frozenset({"gemv_fused"})
+VENDOR_STAGES: frozenset[str] = frozenset()
 
 _VALID_BLOCK_SIZES = (16, 32, 64, 128, 256)
 _RDNA4_LDS_CAP_BYTES = 65_536
@@ -27,9 +27,6 @@ _MULTIWARP_SPLITK_BPW: tuple[int, ...] = (2, 3, 4)
 
 # Shared RDNA4 GEMV kernel ABI limits imported by planner and autotuner.
 GEMV_MULTIWARP_MAX_ROWS = 8
-GEMV_FUSED_MAX_ROWS = 8
-GEMV_FUSED_IN_FEATURES: tuple[int, ...] = (1024, 2048, 4096)
-GEMV_FUSED_MAX_OUT_FEATURES = 16384
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,31 +96,6 @@ class AmdGemvTuning:
 
 
 @dataclass(frozen=True, slots=True)
-class AmdGemvFusedConfig:
-    """Static leaf knobs for AMD single-launch fused ConvRot H4(256) + INT8 quant + GEMV."""
-
-    num_warps: int
-    rows_per_warp: int
-
-
-@dataclass(frozen=True, slots=True)
-class AmdGemvFusedRule:
-    """First-match workload rule for AMD fused rotate+quant+Trellis GEMV."""
-
-    in_features: int
-    cfg: AmdGemvFusedConfig
-    max_rows: int | None = None
-    max_n_per_sm: int | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class AmdGemvFusedTuning:
-    """Rule table for AMD single-launch fused ConvRot + INT8 quant + Trellis GEMV."""
-
-    rules: tuple[AmdGemvFusedRule, ...]
-
-
-@dataclass(frozen=True, slots=True)
 class AmdGemmTileConfig:
     """Static tile leaf knobs for AMD LDS W8A8 WMMA GEMM."""
 
@@ -155,7 +127,7 @@ class AmdGemmTuning:
     use_int8_accumulator_seed: bool = False
     max_rows: int = 512
     splitk_max_rows: int = 32
-    splitk_min_in_features: int = 8192
+    splitk_min_in_features: int = 4096
     splitk_min_blocks_per_row: int = 8
     splitk_target_warps_per_sm: int = 16
     splitk_max: int = 4
@@ -176,7 +148,6 @@ class AmdArchTuning:
     """Complete per-GPU AMD tuning table for ConvRot Trellis linear."""
 
     gemv: AmdGemvTuning
-    gemv_fused: AmdGemvFusedTuning
     gemm: AmdGemmTuning
     scratch: AmdScratchTuning
 
@@ -267,6 +238,10 @@ def _validate_gemv(gv: AmdGemvTuning, label: str) -> None:
                 or rule.block_size != 256
                 or rule.max_rows is None
                 or rule.max_rows > GEMV_MULTIWARP_MAX_ROWS
+                or (
+                    rule.max_rows > 4
+                    and (rule.max_in_features is None or rule.max_in_features > 4096)
+                )
             ):
                 raise ValueError(f"{label}: invalid AmdGemvLdsConfig rule: {rule}")
         elif cfg.unroll_k not in (1, 2, 4) or cfg.max_split_k not in (1, 2, 4, 8):
@@ -280,37 +255,6 @@ def _validate_gemv(gv: AmdGemvTuning, label: str) -> None:
         or last_gv.max_in_features is not None
     ):
         raise ValueError(f"{label}: gemv.rules must end with an unconditional wave catch-all rule")
-
-
-def _validate_gemv_fused(gf: AmdGemvFusedTuning, label: str) -> None:
-    if not gf.rules:
-        raise ValueError(f"{label}: gemv_fused.rules must not be empty")
-    fused_catchalls: set[int] = set()
-    for f_rule in gf.rules:
-        f_cfg = f_rule.cfg
-        if (
-            f_rule.in_features not in GEMV_FUSED_IN_FEATURES
-            or (f_rule.max_rows is not None and not 1 <= f_rule.max_rows <= GEMV_FUSED_MAX_ROWS)
-            or (f_rule.max_n_per_sm is not None and f_rule.max_n_per_sm <= 0)
-            or f_cfg.num_warps not in (16, 32)
-            or f_cfg.rows_per_warp <= 0
-        ):
-            raise ValueError(f"{label}: invalid AmdGemvFusedRule {f_rule}")
-        num_groups = f_rule.in_features // 256
-        if f_cfg.num_warps % num_groups != 0:
-            raise ValueError(f"{label}: gemv_fused num_warps not divisible by groups: {f_rule}")
-        rows_parallel = f_cfg.num_warps // num_groups
-        effective_m = GEMV_FUSED_MAX_ROWS if f_rule.max_rows is None else f_rule.max_rows
-        max_passes = 2 if rows_parallel == 1 else 4
-        if rows_parallel not in (1, 2, 4) or effective_m > max_passes * rows_parallel:
-            raise ValueError(f"{label}: gemv_fused exceeds {max_passes}-pass ABI limit: {f_rule}")
-        if f_rule.max_rows is None and f_rule.max_n_per_sm is None:
-            fused_catchalls.add(f_rule.in_features)
-    missing_fused = set(GEMV_FUSED_IN_FEATURES) - fused_catchalls
-    if missing_fused:
-        raise ValueError(
-            f"{label}: gemv_fused.rules missing catch-all for in_features={sorted(missing_fused)}"
-        )
 
 
 def _validate_gemm(gm: AmdGemmTuning, *, gemv_max_rows: int, label: str) -> None:
@@ -335,7 +279,7 @@ def _validate_gemm(gm: AmdGemmTuning, *, gemv_max_rows: int, label: str) -> None
             or cfg.block_k not in (64, 128)
             or (cfg.num_warps, cfg.warps_m) not in _VALID_WMMA_WARP_SHAPES
             or cfg.block_m < 16 * cfg.warps_m
-            or cfg.block_n < max(16, 4 * cfg.num_warps)
+            or cfg.block_n < max(16 * (cfg.num_warps // cfg.warps_m), 4 * cfg.num_warps)
             or cfg.num_stages not in (1, 2)
             or (rule.div128 is not False and cfg.block_k == 64 and cfg.num_stages > 1)
             or lds_bytes > _RDNA4_LDS_CAP_BYTES
@@ -351,7 +295,6 @@ def validate_tuning(tuning: AmdArchTuning, *, arch: str | None = None) -> None:
     """Validate physical, ABI, and table-completeness invariants for an AMD tuning table."""
     label = arch or "amd"
     _validate_gemv(tuning.gemv, label)
-    _validate_gemv_fused(tuning.gemv_fused, label)
     _validate_gemm(tuning.gemm, gemv_max_rows=tuning.gemv.max_rows, label=label)
     sc = tuning.scratch
     if (
@@ -417,6 +360,7 @@ def _gemv_cfg_eligible(
             and 1 <= rows <= GEMV_MULTIWARP_MAX_ROWS
             and out_features >= 1
             and blocks_per_row >= _MULTIWARP_LDS_MIN_BPR
+            and (rows <= 4 or blocks_per_row <= 16)
         )
     return True
 
@@ -455,26 +399,6 @@ def match_gemv_config(
     return tuning.gemv.rules[-1].cfg
 
 
-def match_gemv_fused_config(
-    tuning: AmdArchTuning,
-    *,
-    in_features: int,
-    rows: int,
-    out_features: int,
-    num_sms: int,
-) -> AmdGemvFusedConfig:
-    """Match the first AMD fused ConvRot+quant+GEMV config for ``(K, rows, N, SMs)``."""
-    sms = max(1, num_sms)
-    for rule in tuning.gemv_fused.rules:
-        if (
-            rule.in_features == in_features
-            and (rule.max_rows is None or rows <= rule.max_rows)
-            and (rule.max_n_per_sm is None or out_features <= rule.max_n_per_sm * sms)
-        ):
-            return rule.cfg
-    return tuning.gemv_fused.rules[-1].cfg
-
-
 def match_gemm_tile(
     tuning: AmdArchTuning,
     *,
@@ -496,9 +420,6 @@ def match_gemm_tile(
 
 __all__ = [
     "ARCH_TUNINGS",
-    "GEMV_FUSED_IN_FEATURES",
-    "GEMV_FUSED_MAX_OUT_FEATURES",
-    "GEMV_FUSED_MAX_ROWS",
     "GEMV_MULTIWARP_MAX_ROWS",
     "TAG_TYPES",
     "TUNING_DATA_PATH",
@@ -508,9 +429,6 @@ __all__ = [
     "AmdGemmTileRule",
     "AmdGemmTuning",
     "AmdGemvConfig",
-    "AmdGemvFusedConfig",
-    "AmdGemvFusedRule",
-    "AmdGemvFusedTuning",
     "AmdGemvLdsConfig",
     "AmdGemvMaxRowsRule",
     "AmdGemvRule",
@@ -521,7 +439,6 @@ __all__ = [
     "clamp_lds_warps",
     "match_gemm_tile",
     "match_gemv_config",
-    "match_gemv_fused_config",
     "match_gemv_max_rows",
     "resolve_arch_tuning",
     "resolve_lds_tile_b",

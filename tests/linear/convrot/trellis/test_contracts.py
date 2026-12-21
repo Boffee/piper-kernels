@@ -723,7 +723,6 @@ def test_uniform_8gib_stream_bounds_route_to_64bit_decode() -> None:
             rows_n,
             256,
             num_sms=128,
-            group_size=256,
             num_projs=num_projs,
             stream_bytes=sb,
             min_stream_bytes=sb,
@@ -736,7 +735,6 @@ def test_uniform_8gib_stream_bounds_route_to_64bit_decode() -> None:
         assert nvidia_backend.BACKEND.plan_prepared(_inp(nv, n)).kernel is None
         assert nvidia_backend.BACKEND.plan_multi(_inp(nv, n, 2)) is None
         assert amd_backend.BACKEND.plan_prepared(_inp(amd, n)).kernel is None
-        assert amd_backend.BACKEND.plan_unprepared(_inp(amd, n)) is None
         assert amd_backend.BACKEND.plan_multi(_inp(amd, n, 2)) is None
 
 

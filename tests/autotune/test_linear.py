@@ -227,13 +227,13 @@ def test_convrot_int8_linear_rule_compression() -> None:
     )
 
 
-def test_amd_gemv_and_fused_rule_builders_preserve_all_winners_without_shadowing() -> None:
-    """Verify build_amd_gemv_rules and build_amd_gemv_fused_rules round-trip every tier cleanly."""
+def test_amd_gemv_rule_builder_preserves_all_winners_without_shadowing() -> None:
+    """Verify build_amd_gemv_rules round-trips every tier cleanly without shadowing."""
     amd_tuning = amd_linear_stages.amd_tuning
     gfx1201 = AcceleratorTarget("hip", "gfx1201")
 
     # 1. Prepared GEMV: distinct winners across (bs, rows, n_per_sm, max_k) must not shadow each
-    #    other, deep-K M=1..6 LDS rules cover multi-proj K>4096 (allow_splitk=False), and
+    #    other, deep-K M=1..4 LDS rules cover multi-proj K>4096 (allow_splitk=False), and
     #    matching wave tiers collapse to catch-all.
     def _pick_gemv(
         _base: object, shape: tuple[int, int, int | None, int | None]
@@ -250,14 +250,14 @@ def test_amd_gemv_and_fused_rule_builders_preserve_all_winners_without_shadowing
                 }[rows]
             fixed_cfgs: dict[tuple[int, int | None, int | None], amd_tuning.AmdGemvConfig] = {
                 (1, None, 2048): amd_tuning.AmdGemvLdsConfig(num_warps=8, rows_per_warp=2),
-                (6, None, None): amd_tuning.AmdGemvLdsConfig(num_warps=16, rows_per_warp=1),
+                (6, None, None): amd_tuning.AmdGemvWaveConfig(unroll_k=4, max_split_k=1),
                 (8, None, None): amd_tuning.AmdGemvWaveConfig(unroll_k=1, max_split_k=1),
                 (4, None, None): amd_tuning.AmdGemvLdsConfig(num_warps=16, rows_per_warp=2),
             }
             if (rows, n_tier, max_k) in fixed_cfgs:
                 return fixed_cfgs[(rows, n_tier, max_k)]
             warps_k = (
-                {16: 16, 192: 8}.get(n_tier, 4)
+                {8: 16, 192: 8}.get(n_tier, 4)
                 if (rows == 1 and max_k is None)
                 else (16 if rows == 8 else 8)
             )
@@ -317,19 +317,6 @@ def test_amd_gemv_and_fused_rule_builders_preserve_all_winners_without_shadowing
     assert gemv_prod_cfg is not None
     _, built_prod = assert_stage_roundtrip(amd_linear_stages.GEMV, gfx1201, gemv_prod_cfg)
     assert built_prod == amd_tuning.ARCH_TUNINGS["gfx1201"].gemv.rules
-
-    # 2. Fused rotquant GEMV: distinct winners across (K, rows, n_per_sm) round-trip cleanly.
-    fused_idx = {s: idx for idx, s in enumerate(amd_linear_stages.GEMV_FUSED.shapes)}
-
-    def _pick_fused(
-        _base: object, shape: tuple[int, int, int | None]
-    ) -> amd_tuning.AmdGemvFusedConfig:
-        k, rows, _ = shape
-        nw = 16 if (k == 1024 or (k == 2048 and rows <= 2) or (k == 4096 and rows == 1)) else 32
-        rpw = (1, 2, 4, 8, 12)[(fused_idx[shape] + rows) % 5]
-        return amd_tuning.AmdGemvFusedConfig(num_warps=nw, rows_per_warp=rpw)
-
-    assert_stage_roundtrip(amd_linear_stages.GEMV_FUSED, gfx1201, _pick_fused)
 
 
 def test_default_int8_parity() -> None:
