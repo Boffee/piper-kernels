@@ -957,6 +957,10 @@ def test_gpu_ewma_invalidate_slot_base_and_guards() -> None:
     snap_a = [t.clone() for t in dir_a.directory_tensors()]
     for aliased in (dir_a.slot_to_item, dir_a.slot_to_item[::2], dir_a.item_to_slot[:4]):
         _expect_error("must not alias", lambda a=aliased: dir_a.invalidate_(a))
+    _expect_error(
+        "must not alias",
+        lambda: dir_a.commit_resident_(dir_a.slot_to_item[::2], _int32([0, 1], dev)),
+    )
     for cur, before in zip(dir_a.directory_tensors(), snap_a, strict=True):
         assert torch.equal(cur, before)
 

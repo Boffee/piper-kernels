@@ -398,13 +398,68 @@ def _s3_admit_batch_engine(  # noqa: C901 - fused S3-FIFO admit engine kernel
     # --- Sub-phase A: Vectorized free-slot admission while free_top > 0 ---
     while (m_done < n_admit_lim) & (free_top > 0):
         b_lim = tl.minimum(batch_w, tl.minimum(n_admit_lim - m_done, free_top))
-        if small_cap > 0:
-            b_lim = tl.minimum(b_lim, (small_cap - s_len) if (s_len < small_cap) else small_cap)
+        if (small_cap > 0) & (s_len >= small_cap):
+            b_lim = tl.minimum(b_lim, small_cap)
         in_b = b_offs < b_lim
         e_b = tl.load(admit_buf_ptr + m_done + b_offs, mask=in_b, other=0, cache_modifier=cm)
+        g_pos_b = tl.load(gpos_ptr + e_b, mask=in_b & (ghost_cap > 0), other=-1, cache_modifier=cm)
+        is_ghost_b = in_b & (g_pos_b >= 0) & (g_pos_b < ghost_cap)
+
+        if small_cap == 0:
+            v_b = tl.load(free_ptr + (free_top - 1 - b_offs), mask=in_b, other=0, cache_modifier=cm)
+            dst_m = _wrap_add(m_tail, b_offs, main_cap)
+            tl.store(main_ptr + dst_m, v_b, mask=in_b, cache_modifier=cm)
+            m_tail = _wrap_add(m_tail, b_lim, main_cap)
+            m_len += b_lim
+        elif s_len < small_cap:
+            s_rem = small_cap - s_len
+            m_rem = main_cap - m_len
+            go_m = is_ghost_b & (m_rem > 0)
+            go_s = in_b & (~go_m)
+            m_rk = tl.cumsum(go_m.to(tl.int32), axis=0)
+            s_rk = tl.cumsum(go_s.to(tl.int32), axis=0)
+            over = (go_m & (m_rk > m_rem)) | (go_s & (s_rk > s_rem))
+            b_lim = tl.min(tl.where(over, b_offs, b_lim), axis=0)
+            in_b = b_offs < b_lim
+            is_ghost_b = is_ghost_b & in_b
+            go_m = go_m & in_b
+            go_s = go_s & in_b
+            v_b = tl.load(free_ptr + (free_top - 1 - b_offs), mask=in_b, other=0, cache_modifier=cm)
+            k_m = tl.sum(go_m.to(tl.int32), axis=0)
+            k_s = b_lim - k_m
+            if k_m > 0:
+                dst_m = _wrap_add(m_tail, tl.where(go_m, m_rk - 1, 0), main_cap)
+                tl.store(main_ptr + dst_m, v_b, mask=go_m, cache_modifier=cm)
+                m_tail = _wrap_add(m_tail, k_m, main_cap)
+                m_len += k_m
+            if k_s > 0:
+                dst_s = _wrap_add(s_tail, tl.where(go_s, s_rk - 1, 0), small_cap)
+                tl.store(small_ptr + dst_s, v_b, mask=go_s, cache_modifier=cm)
+                s_tail = _wrap_add(s_tail, k_s, small_cap)
+                s_len += k_s
+        else:
+            v_b = tl.load(free_ptr + (free_top - 1 - b_offs), mask=in_b, other=0, cache_modifier=cm)
+            go_s = in_b & (~is_ghost_b)
+            sr = tl.cumsum(go_s.to(tl.int32), axis=0) - 1
+            k_s = tl.sum(go_s.to(tl.int32), axis=0)
+            src_s = _wrap_add(s_head, tl.where(go_s, sr, 0), small_cap)
+            old_s = tl.load(small_ptr + src_s, mask=go_s, other=0, cache_modifier=cm)
+            old_pk = tl.load(s3_stamp_ptr + old_s, mask=go_s, other=0, cache_modifier=cm)
+            tl.store(
+                s3_stamp_ptr + old_s, old_pk & (~tl.cast(3, tl.int64)), mask=go_s, cache_modifier=cm
+            )
+            tl.store(small_ptr + src_s, v_b, mask=go_s, cache_modifier=cm)
+            dst_m = _wrap_add(m_tail, b_offs, main_cap)
+            tl.store(
+                main_ptr + dst_m, tl.where(is_ghost_b, v_b, old_s), mask=in_b, cache_modifier=cm
+            )
+            s_head = _wrap_add(s_head, k_s, small_cap)
+            s_tail = s_head
+            m_tail = _wrap_add(m_tail, b_lim, main_cap)
+            m_len += b_lim
+        free_top -= b_lim
+
         if ghost_cap > 0:
-            g_pos_b = tl.load(gpos_ptr + e_b, mask=in_b, other=-1, cache_modifier=cm)
-            is_ghost_b = in_b & (g_pos_b >= 0) & (g_pos_b < ghost_cap)
             tl.store(
                 ghost_ptr + tl.where(is_ghost_b, g_pos_b, 0),
                 -1,
@@ -412,32 +467,6 @@ def _s3_admit_batch_engine(  # noqa: C901 - fused S3-FIFO admit engine kernel
                 cache_modifier=cm,
             )
             tl.store(gpos_ptr + e_b, -1, mask=is_ghost_b, cache_modifier=cm)
-        v_b = tl.load(free_ptr + (free_top - 1 - b_offs), mask=in_b, other=0, cache_modifier=cm)
-        free_top -= b_lim
-        if small_cap == 0:
-            dst_m = _wrap_add(m_tail, b_offs, main_cap)
-            tl.store(main_ptr + dst_m, v_b, mask=in_b, cache_modifier=cm)
-            m_tail = _wrap_add(m_tail, b_lim, main_cap)
-            m_len += b_lim
-        elif s_len < small_cap:
-            dst_s = _wrap_add(s_tail, b_offs, small_cap)
-            tl.store(small_ptr + dst_s, v_b, mask=in_b, cache_modifier=cm)
-            s_tail = _wrap_add(s_tail, b_lim, small_cap)
-            s_len += b_lim
-        else:
-            src_s = _wrap_add(s_head, b_offs, small_cap)
-            old_s = tl.load(small_ptr + src_s, mask=in_b, other=0, cache_modifier=cm)
-            old_pk = tl.load(s3_stamp_ptr + old_s, mask=in_b, other=0, cache_modifier=cm)
-            tl.store(
-                s3_stamp_ptr + old_s, old_pk & (~tl.cast(3, tl.int64)), mask=in_b, cache_modifier=cm
-            )
-            dst_m = _wrap_add(m_tail, b_offs, main_cap)
-            tl.store(main_ptr + dst_m, old_s, mask=in_b, cache_modifier=cm)
-            tl.store(small_ptr + src_s, v_b, mask=in_b, cache_modifier=cm)
-            s_head = _wrap_add(s_head, b_lim, small_cap)
-            s_tail = s_head
-            m_tail = _wrap_add(m_tail, b_lim, main_cap)
-            m_len += b_lim
 
         occ_b = tl.load(slot_to_item_ptr + v_b, mask=in_b, other=-1, cache_modifier=cm)
         _s3_commit_slots_batch(

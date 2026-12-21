@@ -47,6 +47,7 @@ from ._slot_cache.validation import (
     validate_directory_tensor,
     validate_directory_tier_counts,
     validate_host_mailbox_specs_args,
+    validate_id_tensor,
     validate_slot_range_int32,
 )
 
@@ -125,20 +126,49 @@ def _validate_initial_ids(
     return normalized, seen
 
 
-def _clear_slot_owners(
-    item_to_slot: torch.Tensor, owners: torch.Tensor, *, num_items: int, base_slot: int
+def _scatter_amin_clear_(
+    dst: torch.Tensor,
+    safe_idx: torch.Tensor,
+    cur: torch.Tensor,
+    mask: torch.Tensor,
+    fill_value: int | float,
 ) -> None:
+    """Clear masked entries to ``fill_value`` via atomic min without clobbering index 0."""
+    dst.scatter_reduce_(
+        0, safe_idx, torch.where(mask, fill_value, cur), reduce="amin", include_self=True
+    )
+
+
+def _clear_owned_slots_(
+    table: torch.Tensor,
+    slot_i64: torch.Tensor,
+    expected_i32: torch.Tensor,
+    valid: torch.Tensor | None = None,
+    *,
+    base: int = 0,
+) -> torch.Tensor:
+    """Clear ``table[slot - base]`` to ``-1`` where in-range and back-pointer owns ``expected``."""
+    cap = table.numel()
+    if cap == 0:
+        return torch.zeros(slot_i64.shape, dtype=torch.bool, device=slot_i64.device)
+    local = slot_i64 - base
+    in_range = (local >= 0) & (local < cap)
+    if valid is not None:
+        in_range = valid & in_range
+    safe_idx = torch.where(in_range, local, 0)
+    cur = table.index_select(0, safe_idx)
+    cleared = in_range & (cur == expected_i32)
+    _scatter_amin_clear_(table, safe_idx, cur, cleared, -1)
+    return cleared
+
+
+def _clear_slot_owners(item_to_slot: torch.Tensor, owners: torch.Tensor, *, base_slot: int) -> None:
     if owners.numel() == 0:
         return
-    valid = (owners >= 0) & (owners < num_items)
-    safe = torch.where(valid, owners, 0).to(torch.int64)
     expected = (
         torch.arange(owners.numel(), dtype=torch.int32, device=item_to_slot.device) + base_slot
     )
-    cur = item_to_slot.index_select(0, safe)
-    # Atomic min reduction prevents empty slots (mapped to index 0) from overwriting item 0's clear.
-    vals = torch.where(valid & (cur == expected), torch.full_like(cur, -1), cur)
-    item_to_slot.scatter_reduce_(0, safe, vals, reduce="amin", include_self=True)
+    _clear_owned_slots_(item_to_slot, owners.to(torch.int64), expected)
     owners.fill_(-1)
 
 
@@ -244,49 +274,33 @@ def _reset_s3_scores(policy_tensors: tuple[torch.Tensor, ...], *, num_resident: 
         s3_state[ghost_start:].fill_(-1)
 
 
-def _scatter_amin_clear_(
-    dst: torch.Tensor,
-    safe_idx: torch.Tensor,
-    cur: torch.Tensor,
-    mask: torch.Tensor,
-    fill_value: int | float,
-) -> None:
-    """Clear masked entries to ``fill_value`` via atomic min without clobbering index 0."""
-    dst.scatter_reduce_(
-        0, safe_idx, torch.where(mask, fill_value, cur), reduce="amin", include_self=True
-    )
-
-
 def _pack_kept_i32(vals: torch.Tensor, keep: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Stable-pack ``vals[keep]`` to the front (padded with ``-1``) using fixed-shape ops."""
-    order = torch.argsort((~keep).to(torch.int32), stable=True)
-    packed = vals.index_select(0, order)
-    new_len = keep.sum(dtype=torch.int32)
-    pos = torch.arange(vals.numel(), dtype=torch.int64, device=vals.device)
-    return torch.where(pos < new_len.to(torch.int64), packed, -1), new_len
+    """Stable-pack ``vals[keep]`` to the front (padded with ``-1``) in O(N) fixed-shape ops."""
+    n = vals.numel()
+    k_rank = keep.to(torch.int64).cumsum(0)
+    rev_i = torch.arange(n - 1, -1, -1, dtype=torch.int64, device=vals.device)
+    dst = torch.where(keep, k_rank - 1, rev_i + k_rank)
+    out = torch.empty_like(vals)
+    out.scatter_(0, dst, torch.where(keep, vals, -1))
+    return out, k_rank[-1].to(torch.int32)
 
 
-def _invalidate_ewma(
-    ewma: torch.Tensor,
+def _lower_ewma_empty_cursor_(
     ewma_state: torch.Tensor,
+    vacated_mask: torch.Tensor,
+    local_slots: torch.Tensor,
     *,
     num_resident: int,
-    valid: torch.Tensor,
-    safe_items: torch.Tensor,
-    clear_res: torch.Tensor,
-    res_local: torch.Tensor,
 ) -> None:
-    # EWMA scores obey the non-negative invariant (ewma >= 0.0), so amin-clearing to 0.0 is exact.
-    _scatter_amin_clear_(ewma, safe_items, ewma.index_select(0, safe_items), valid, 0.0)
     if num_resident > 0:
-        min_vacated = torch.where(clear_res, res_local, num_resident).amin().view(1)
+        min_vacated = torch.where(vacated_mask, local_slots, num_resident).amin().view(1)
         ewma_state[2:3].copy_(torch.minimum(ewma_state[2:3], min_vacated))
 
 
 def _compact_s3_ring(
     ring: torch.Tensor,
     meta_slice: torch.Tensor,
-    slot_to_item: torch.Tensor,
+    slot_occupied: torch.Tensor,
     any_res: torch.Tensor,
 ) -> None:
     cap = ring.numel()
@@ -297,13 +311,13 @@ def _compact_s3_ring(
     head = meta_slice[0].to(torch.int64)
     length = meta_slice[2].to(torch.int64)
     vals = ring.index_select(0, (head + pos) % cap)
-    safe_vals = vals.clamp(min=0, max=slot_to_item.numel() - 1).to(torch.int64)
-    keep = (pos < length) & (vals >= 0) & (slot_to_item.index_select(0, safe_vals) >= 0)
+    safe_vals = vals.clamp(min=0, max=slot_occupied.numel() - 1).to(torch.int64)
+    keep = (pos < length) & (vals >= 0) & slot_occupied.index_select(0, safe_vals)
     new_ring, new_len = _pack_kept_i32(vals, keep)
-    ring.copy_(torch.where(any_res, new_ring, ring))
+    torch.where(any_res, new_ring, ring, out=ring)
     zero_i32 = torch.zeros((), dtype=torch.int32, device=dev)
     new_meta = torch.stack((zero_i32, torch.remainder(new_len, cap).to(torch.int32), new_len))
-    meta_slice.copy_(torch.where(any_res, new_meta, meta_slice))
+    torch.where(any_res, new_meta, meta_slice, out=meta_slice)
 
 
 def _invalidate_s3_fifo(
@@ -327,31 +341,30 @@ def _invalidate_s3_fifo(
     ghost_off = small_off + num_resident
     gpos_off = free_off + rings_len
 
-    s3_stamp.masked_fill_(slot_to_item < 0, 0)
+    slot_occupied = slot_to_item >= 0
+    s3_stamp.masked_fill_(~slot_occupied, 0)
 
     if ghost_cap > 0:
-        ghost_ring = s3_state[ghost_off : ghost_off + ghost_cap]
         gpos = s3_state[gpos_off : gpos_off + num_items]
         cur_gp = gpos.index_select(0, safe_items)
-        in_ghost = valid & (cur_gp >= 0) & (cur_gp < ghost_cap)
-        safe_gp = torch.where(in_ghost, cur_gp, 0).to(torch.int64)
-        cur_g_item = ghost_ring.index_select(0, safe_gp)
-        _scatter_amin_clear_(
-            ghost_ring, safe_gp, cur_g_item, in_ghost & (cur_g_item == items_i32), -1
+        cleared_gp = _clear_owned_slots_(
+            s3_state[ghost_off : ghost_off + ghost_cap], cur_gp.to(torch.int64), items_i32, valid
         )
-        _scatter_amin_clear_(gpos, safe_items, cur_gp, in_ghost, -1)
+        _scatter_amin_clear_(gpos, safe_items, cur_gp, cleared_gp, -1)
 
     any_res = clear_res.any()
     _compact_s3_ring(
-        s3_state[small_off : small_off + small_cap], s3_state[0:3], slot_to_item, any_res
+        s3_state[small_off : small_off + small_cap], s3_state[0:3], slot_occupied, any_res
     )
-    _compact_s3_ring(s3_state[main_off : main_off + main_cap], s3_state[3:6], slot_to_item, any_res)
+    _compact_s3_ring(
+        s3_state[main_off : main_off + main_cap], s3_state[3:6], slot_occupied, any_res
+    )
 
     free_stack = s3_state[free_off : free_off + num_resident]
     slots_desc = torch.arange(num_resident - 1, -1, -1, dtype=torch.int32, device=s3_state.device)
-    new_free, new_free_top = _pack_kept_i32(slots_desc, (slot_to_item < 0).flip(0))
-    free_stack.copy_(torch.where(any_res, new_free, free_stack))
-    s3_state[9:10].copy_(torch.where(any_res, new_free_top.view(1), s3_state[9:10]))
+    new_free, new_free_top = _pack_kept_i32(slots_desc, (~slot_occupied).flip(0))
+    torch.where(any_res, new_free, free_stack, out=free_stack)
+    torch.where(any_res, new_free_top.view(1), s3_state[9:10], out=s3_state[9:10])
 
 
 @dataclass(frozen=True, slots=True)
@@ -459,14 +472,9 @@ def _validate_index_input(
     allow_duplicates: bool = False,
 ) -> torch.Tensor:
     if isinstance(raw, torch.Tensor):
-        checked = require_strided(raw, name=name)
-        reject_autograd(checked, operator=operator)
+        checked = validate_id_tensor(raw, name=name, operator=operator, device=device)
         if checked.ndim != 1:
             raise ValueError(f"{name} must be 1-D, got shape {tuple(checked.shape)}")
-        if checked.dtype not in (torch.int32, torch.int64):
-            raise ValueError(f"{name} must have dtype int32 or int64, got {checked.dtype}")
-        if checked.device != device:
-            raise ValueError(f"{name} must be on {device}, got {checked.device}")
         return checked
     if isinstance(raw, (str, bytes)) or not isinstance(raw, Sequence):
         raise TypeError(f"{name} must be a 1-D int tensor or sequence of ints")
@@ -810,10 +818,7 @@ class SlotDirectory:
     def clear_scratch_(self) -> None:
         """Clear scratch slot mappings while keeping resident slots and policy state intact."""
         _clear_slot_owners(
-            self.item_to_slot,
-            self._scratch_items,
-            num_items=self.num_items,
-            base_slot=self.slot_base + self.num_resident,
+            self.item_to_slot, self._scratch_items, base_slot=self.slot_base + self.num_resident
         )
         _POLICY_SPECS[self.policy].clear_scratch_hook(self._policy_tensors)
 
@@ -867,12 +872,7 @@ class SlotDirectory:
         """Reset policy state and clear both scratch and resident slot mappings."""
         self.reset_scores_()
         self.clear_scratch_()
-        _clear_slot_owners(
-            self.item_to_slot,
-            self._slot_to_item,
-            num_items=self.num_items,
-            base_slot=self.slot_base,
-        )
+        _clear_slot_owners(self.item_to_slot, self._slot_to_item, base_slot=self.slot_base)
         _POLICY_SPECS[self.policy].reset_empty(self._policy_tensors, self.num_resident)
 
     def _check_disjoint_from(self, *named_tensors: tuple[str, torch.Tensor | None]) -> None:
@@ -921,47 +921,28 @@ class SlotDirectory:
         if items_t.shape[0] == 0:
             return
 
-        items_i64 = items_t.to(torch.int64)
-        items_i32 = items_t.to(torch.int32)
+        items_i64, items_i32 = items_t.to(torch.int64), items_t.to(torch.int32)
         valid = (items_i64 >= 0) & (items_i64 < self.num_items)
         safe_items = torch.where(valid, items_i64, 0)
         cur_slot = self.item_to_slot.index_select(0, safe_items).to(torch.int64)
 
         res_end = self.slot_base + self.num_resident
-        in_res = valid & (cur_slot >= self.slot_base) & (cur_slot < res_end)
-        if self.num_resident > 0:
-            res_local = cur_slot - self.slot_base
-            safe_res = torch.where(in_res, res_local, 0)
-            cur_occ = self._slot_to_item.index_select(0, safe_res)
-            clear_res = in_res & (cur_occ == items_i32)
-            _scatter_amin_clear_(self._slot_to_item, safe_res, cur_occ, clear_res, -1)
-        else:
-            res_local = torch.zeros_like(cur_slot)
-            clear_res = torch.zeros_like(valid)
-
-        in_scr = valid & (cur_slot >= res_end) & (cur_slot < res_end + self.num_scratch)
-        if self.num_scratch > 0:
-            safe_scr = torch.where(in_scr, cur_slot - res_end, 0)
-            cur_scr = self._scratch_items.index_select(0, safe_scr)
-            clear_scr = in_scr & (cur_scr == items_i32)
-            _scatter_amin_clear_(self._scratch_items, safe_scr, cur_scr, clear_scr, -1)
-        else:
-            clear_scr = torch.zeros_like(valid)
-
+        clear_res = _clear_owned_slots_(
+            self._slot_to_item, cur_slot, items_i32, valid, base=self.slot_base
+        )
+        clear_scr = _clear_owned_slots_(
+            self._scratch_items, cur_slot, items_i32, valid, base=res_end
+        )
         _scatter_amin_clear_(
             self.item_to_slot, safe_items, cur_slot.to(torch.int32), clear_res | clear_scr, -1
         )
 
         if self.policy == "ewma":
             ewma, ewma_state = self._policy_tensors
-            _invalidate_ewma(
-                ewma,
-                ewma_state,
-                num_resident=self.num_resident,
-                valid=valid,
-                safe_items=safe_items,
-                clear_res=clear_res,
-                res_local=res_local,
+            # EWMA scores obey ewma >= 0.0, so amin-clearing to 0.0 is exact.
+            _scatter_amin_clear_(ewma, safe_items, ewma.index_select(0, safe_items), valid, 0.0)
+            _lower_ewma_empty_cursor_(
+                ewma_state, clear_res, cur_slot - self.slot_base, num_resident=self.num_resident
             )
         else:
             _, s3_state, _, s3_stamp = self._policy_tensors
@@ -1030,51 +1011,17 @@ class SlotDirectory:
         old_occ = self._slot_to_item.index_select(0, safe_slots)
         old_e_slot = self.item_to_slot.index_select(0, safe_items).to(torch.int64)
 
-        occ_valid = pair_valid & (old_occ >= 0) & (old_occ < self.num_items)
-        safe_occ = torch.where(occ_valid, old_occ, 0).to(torch.int64)
-        cur_occ_slot = self.item_to_slot.index_select(0, safe_occ)
-        self.item_to_slot.scatter_reduce_(
-            0,
-            safe_occ,
-            torch.where(
-                occ_valid & (cur_occ_slot == (slots_i32 + self.slot_base)),
-                torch.full_like(cur_occ_slot, -1),
-                cur_occ_slot,
-            ),
-            reduce="amin",
-            include_self=True,
+        _clear_owned_slots_(
+            self.item_to_slot, old_occ.to(torch.int64), slots_i32 + self.slot_base, pair_valid
         )
-
         res_end = self.slot_base + self.num_resident
-        if self.num_scratch > 0:
-            was_scr = (
-                pair_valid & (old_e_slot >= res_end) & (old_e_slot < res_end + self.num_scratch)
-            )
-            safe_scr = torch.where(was_scr, old_e_slot - res_end, 0)
-            cur_scr = self._scratch_items.index_select(0, safe_scr)
-            self._scratch_items.scatter_reduce_(
-                0,
-                safe_scr,
-                torch.where(
-                    was_scr & (cur_scr == items_i32), torch.full_like(cur_scr, -1), cur_scr
-                ),
-                reduce="amin",
-                include_self=True,
-            )
-
-        was_res = pair_valid & (old_e_slot >= self.slot_base) & (old_e_slot < res_end)
-        old_res_local = old_e_slot - self.slot_base
-        safe_res = torch.where(was_res, old_res_local, 0)
-        cur_res = self._slot_to_item.index_select(0, safe_res)
-        self._slot_to_item.scatter_reduce_(
-            0,
-            safe_res,
-            torch.where(was_res & (cur_res == items_i32), torch.full_like(cur_res, -1), cur_res),
-            reduce="amin",
-            include_self=True,
+        _clear_owned_slots_(self._scratch_items, old_e_slot, items_i32, pair_valid, base=res_end)
+        was_res = _clear_owned_slots_(
+            self._slot_to_item, old_e_slot, items_i32, pair_valid, base=self.slot_base
         )
-        min_vacated = torch.where(was_res, old_res_local, self.num_resident).amin().view(1)
-        ewma_state[2:3].copy_(torch.minimum(ewma_state[2:3], min_vacated))
+        _lower_ewma_empty_cursor_(
+            ewma_state, was_res, old_e_slot - self.slot_base, num_resident=self.num_resident
+        )
 
         # Clear valid targets to -1 before amax-writing so invalid GPU sentinels stay exact no-ops.
         for dst_t, safe_idx, new_vals in (
@@ -1082,18 +1029,11 @@ class SlotDirectory:
             (self.item_to_slot, safe_items, slots_i32 + self.slot_base),
         ):
             cur_t = dst_t.index_select(0, safe_idx)
-            neg_one = torch.full_like(cur_t, -1)
+            _scatter_amin_clear_(dst_t, safe_idx, cur_t, pair_valid, -1)
             dst_t.scatter_reduce_(
                 0,
                 safe_idx,
-                torch.where(pair_valid, neg_one, cur_t),
-                reduce="amin",
-                include_self=True,
-            )
-            dst_t.scatter_reduce_(
-                0,
-                safe_idx,
-                torch.where(pair_valid, new_vals, neg_one),
+                torch.where(pair_valid, new_vals, -1),
                 reduce="amax",
                 include_self=True,
             )
