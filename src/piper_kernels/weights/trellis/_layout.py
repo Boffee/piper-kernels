@@ -72,7 +72,8 @@ CODE_RECIPROCAL = float.fromhex("0x1.bb688ep-8")
 """FP32 value nearest ``1 / CODE_DIVISOR``, exact in FP32."""
 
 
-@dataclass(frozen=True, slots=True)
+# Omit ``slots=True``: Python 3.14 frozen+slots raises TypeError on @property writes.
+@dataclass(frozen=True)
 class TrellisLayout:
     """How each block of a Trellis v4 matrix stores its code bits.
 

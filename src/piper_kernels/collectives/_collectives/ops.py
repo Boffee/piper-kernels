@@ -76,7 +76,8 @@ class CollectiveCapabilities:
     reason: str | None = None
 
 
-@dataclass(frozen=True, slots=True)
+# Omit ``slots=True``: Python 3.14 frozen+slots raises TypeError on @property writes.
+@dataclass(frozen=True)
 class CollectiveMailboxSpecs:
     """Exact byte sizes, alignment, and tensor shapes for caller-allocated mailbox buffers.
 

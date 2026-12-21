@@ -107,7 +107,13 @@ def test_config_is_immutable_copyable_value_object() -> None:
     with pytest.raises(AttributeError):
         config.routing = "mean"  # type: ignore[misc]
     with pytest.raises(AttributeError):
+        config.head_keep_ratios = (1.0,)  # type: ignore[misc]
+    with pytest.raises(AttributeError):
         config._routing = "mean"  # type: ignore[misc]
+    with pytest.raises(AttributeError):
+        config.unknown = 1  # type: ignore[attr-defined]
+    with pytest.raises(AttributeError):
+        del config.routing  # type: ignore[misc]
     with pytest.raises(AttributeError):
         del config._routing  # type: ignore[misc]
 

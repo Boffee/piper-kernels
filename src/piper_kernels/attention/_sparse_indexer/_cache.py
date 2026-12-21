@@ -70,7 +70,8 @@ def sparse_indexer_storage_specs(
     return specs
 
 
-@dataclass(frozen=True, slots=True)
+# Omit ``slots=True``: Python 3.14 frozen+slots raises TypeError on @property writes.
+@dataclass(frozen=True)
 class SparseIndexerKeyCache:
     """Caller-owned persistent cache of compressed block-pooled indexer keys and tail rings.
 

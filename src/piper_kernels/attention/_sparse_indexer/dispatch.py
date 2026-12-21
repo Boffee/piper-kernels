@@ -73,6 +73,22 @@ def select_radix_plan(
     return _resolve_backend(target, backend).plan_radix(target, inputs, num_sms=num_sms)
 
 
+def fused_score_hist_launch_params(
+    h_idx: int,
+    d_idx: int,
+    block_k: int,
+) -> tuple[int, int, int, int, int]:
+    """Return ``(block_h, block_d, d_chunks, num_warps, num_stages)`` for fused score+hist."""
+    block_h = max(16, next_power_of_2(h_idx))
+    d_chunks = 1 if d_idx <= 128 else 4
+    block_d = max(32, next_power_of_2(d_idx)) if d_chunks == 1 else 64
+    # Zero-spill schedule across sm80/86/89/120/121 & gfx1200/1201: D<=128 uses 4w/2s;
+    # D>128 (4x64 chunks) uses 4w/1s at BK=64 and 8w/1s at BK=128.
+    num_warps = 8 if (d_chunks > 1 and block_k > 64) else 4
+    num_stages = 1 if d_chunks > 1 else 2
+    return block_h, block_d, d_chunks, num_warps, num_stages
+
+
 def sparse_indexer_topk_dispatch(  # noqa: PLR0912, PLR0913, PLR0915
     query: torch.Tensor,
     key: torch.Tensor,
@@ -281,14 +297,10 @@ def sparse_indexer_topk_dispatch(  # noqa: PLR0912, PLR0913, PLR0915
                 )
 
             if use_fused_score:
-                fused_bh = max(16, next_power_of_2(h_idx))
-                fused_d_chunks = 1 if d_idx <= 128 else 4
-                fused_bd = max(32, next_power_of_2(d_idx)) if fused_d_chunks == 1 else 64
                 fused_bk = radix_plan.fused_score_hist_block_k
-                # Zero-spill schedule across sm80/86/89/120/121 & gfx1200/1201: D<=128 uses 4w/2s;
-                # D>128 (4x64 chunks) uses 4w/1s at BK=64 and 8w/1s at BK=128.
-                fused_warps = 8 if (fused_d_chunks > 1 and fused_bk > 64) else 4
-                fused_stages = 1 if fused_d_chunks > 1 else 2
+                fused_bh, fused_bd, fused_d_chunks, fused_warps, fused_stages = (
+                    fused_score_hist_launch_params(h_idx, d_idx, fused_bk)
+                )
                 h_arg = hist_buf if hist_buf is not None else out_counts
                 h_stride = hist_buf.stride(0) if hist_buf is not None else 0
                 kernels.sparse_indexer_score_hist_kernel[
@@ -684,6 +696,7 @@ def update_sparse_indexer_keys_dispatch_(  # noqa: PLR0913
 
 
 __all__ = [
+    "fused_score_hist_launch_params",
     "select_radix_plan",
     "select_score_plan",
     "sparse_indexer_topk_dispatch",
