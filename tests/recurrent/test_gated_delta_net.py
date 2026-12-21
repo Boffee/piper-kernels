@@ -3814,6 +3814,7 @@ def test_allow_neg_eigval_opcheck_and_compile(device: str) -> None:
     with torch.inference_mode():
         _gdn_opcheck(
             (q, k, v, a, b),
+            full=True,
             state=st0.clone(),
             a_log=a_log,
             dt_bias=dt_bias,

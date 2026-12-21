@@ -2671,23 +2671,28 @@ def test_sparse_indexer_topk_large_topk_2048_fused_and_bf16_parity() -> None:
 @pytest.mark.gpu
 @_REQUIRE_GPU
 @pytest.mark.parametrize(
-    "n_tied",
+    ("top_k", "n_tied"),
     [
-        pytest.param(2500, id="inreg-regcap4096-ncands3500"),
-        pytest.param(4000, id="multitile-blockn2048-ncands5000"),
+        pytest.param(2048, 2500, id="tk2048-inreg-regcap4096-ncands3500"),
+        pytest.param(2048, 4000, id="tk2048-multitile-blockn2048-ncands5000"),
+        pytest.param(2048, 33000, id="tk2048-overflow-candcap-fallback"),
+        pytest.param(1536, 2000, id="tk1536-nonpow2-inreg-masked-sort"),
     ],
 )
-def test_sparse_indexer_topk_2048_controlled_tie_branches(n_tied: int) -> None:
-    """Force both in-register (<=4096) and multi-tile (>4096) tie-break branches at top_k=2048."""
+def test_sparse_indexer_topk_2048_controlled_tie_branches(top_k: int, n_tied: int) -> None:
+    """Force in-register, multi-tile, cand_cap overflow, and masked-sort tie-breaks (>512)."""
     dev = torch.device("cuda:0")
-    k_blocks, h_idx, d_idx, top_k = 32768, 4, 128, 2048
+    overflow = n_tied > 4000
+    k_blocks, h_idx, d_idx = (65536 if overflow else 32768), 4, 128
     n_spikes = 1000
     q = torch.ones((1, 1, h_idx, d_idx), device=dev, dtype=_BF16)
     # Background keys score 0.0 (ReLU of negative dot product); spikes score highest;
-    # n_tied keys tie strictly at the rank-2048 boundary (done == 0 -> tie-break by lowest ID).
+    # n_tied keys tie strictly at the rank-top_k boundary (done == 0 -> tie-break by lowest ID).
     k_i8 = torch.full((1, k_blocks, d_idx), -1, device=dev, dtype=_I8)
-    spike_ids = torch.arange(20000, 20000 + n_spikes * 3, 3, device=dev, dtype=torch.long)
-    tied_ids = torch.arange(100, 100 + n_tied * 2, 2, device=dev, dtype=torch.long)
+    spike_base = 40000 if overflow else 20000
+    tied_step = 1 if overflow else 2
+    spike_ids = torch.arange(spike_base, spike_base + n_spikes * 3, 3, device=dev, dtype=torch.long)
+    tied_ids = torch.arange(100, 100 + n_tied * tied_step, tied_step, device=dev, dtype=torch.long)
     k_i8[0, tied_ids, :] = 1
     k_i8[0, spike_ids, :] = 4
     k_sc = torch.ones((1, k_blocks), device=dev, dtype=_FP32)
