@@ -351,6 +351,10 @@ def test_ring_kv_convrot_epilogue_compile_zero_spills(
         num_heads_pad=32 if head_dim == 128 else 16,
         compile_fn=_STRICT_COMPILE_FN,
     )
+    if target.backend == "cuda" and target.arch == 120:
+        ptx = compiled.asm["ptx"]
+        assert "griddepcontrol.launch_dependents" in ptx
+        assert "%nctaid.x" not in ptx
     if target.backend == "hip":
         amdgcn = compiled.asm["amdgcn"]
         if use_last_cta:

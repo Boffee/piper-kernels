@@ -366,10 +366,9 @@ def ring_kv_split_reduce_kernel(
     num_heads_pad: tl.constexpr = 1,
     accelerator_backend: tl.constexpr = "cuda",
     pdl_launch_dependents: tl.constexpr = False,
-    pdl_max_grid_x: tl.constexpr = 0,
 ):
     """Merge Split-KV FP32 partials (or 1-split epilogue), fold sinks/gate, and emit outputs."""
-    gdc_launch_dependents(pdl_launch_dependents, pdl_max_grid_x)
+    gdc_launch_dependents(pdl_launch_dependents)
     pid = tl.program_id(0)
     hq = pid % num_q_heads
     bsq = pid // num_q_heads

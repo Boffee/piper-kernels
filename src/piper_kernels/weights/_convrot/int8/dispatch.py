@@ -1079,11 +1079,10 @@ class ConvRotHeadEpiloguePlan:
     num_heads_pad: int
     has_static_scale: bool
     accel_backend: Literal["cuda", "hip"]
-    pdl_max_tokens: int = 0
+    use_pdl: bool = False
 
     def reduce_constexprs(self) -> dict[str, object]:
         """Return ConvRot epilogue constexpr kwargs for a head-per-CTA reduce kernel."""
-        pdl = self.pdl_max_tokens > 0
         return {
             "convrot_h4_groups": self.h4_groups,
             "needs_stride64": self.needs_stride64,
@@ -1091,24 +1090,18 @@ class ConvRotHeadEpiloguePlan:
             "use_last_cta_quant": self.use_last_cta,
             "num_heads_pad": self.num_heads_pad,
             "accelerator_backend": self.accel_backend,
-            "pdl_launch_dependents": pdl,
-            "pdl_max_grid_x": self.pdl_max_tokens * self.q_heads if pdl else 0,
+            "pdl_launch_dependents": self.use_pdl,
         }
 
     def quant_launch_kwargs(self) -> dict[str, object]:
         """Return PDL / AMD LDS-fence launch kwargs for the active parallel quant kernel."""
         if not (self.needs_rot_buf and not self.use_last_cta):
             return {}
-        if self.pdl_max_tokens > 0:
+        if self.use_pdl:
             return {
                 "pdl_wait": True,
                 "pdl_launch_dependents": True,
                 "launch_pdl": True,
-                "pdl_max_grid_x": (
-                    self.pdl_max_tokens
-                    if self.needs_stride64
-                    else self.pdl_max_tokens * self.q_heads
-                ),
             }
         if self.needs_stride64 and self.accel_backend == "hip":
             return lds_only_fence_options(True)
@@ -1127,7 +1120,7 @@ def plan_convrot_head_epilogue(
     use_last_cta: bool | None = None,
     pdl_max_tokens: int | None = None,
 ) -> ConvRotHeadEpiloguePlan:
-    """Resolve fused head-epilogue mode, cross-head stride-64 flag, last-CTA, and PDL cap."""
+    """Resolve fused head-epilogue mode, cross-head stride-64 flag, last-CTA, and PDL."""
     is_hip = target.is_amd_hip
     use_fused, needs_stride64, needs_rot_buf = _convrot_head_flags(
         q_heads=q_heads,
@@ -1135,17 +1128,22 @@ def plan_convrot_head_epilogue(
         group_size=group_size,
         has_input_scale=has_input_scale,
     )
+    total_tokens = batch * seq_q
     # AMD RDNA4 benefits from single-launch last-CTA fusion; NVIDIA prefers parallel quant + PDL.
     resolved_last_cta = (
-        (is_hip and needs_rot_buf and (batch * seq_q <= _DEFAULT_LAST_CTA_MAX_TOKENS))
+        (is_hip and needs_rot_buf and (total_tokens <= _DEFAULT_LAST_CTA_MAX_TOKENS))
         if use_last_cta is None
         else (needs_rot_buf and use_last_cta)
     )
     pdl_cap = _DEFAULT_PDL_MAX_TOKENS if pdl_max_tokens is None else pdl_max_tokens
-    resolved_pdl_tokens = (
-        pdl_cap
-        if (use_fused and (not resolved_last_cta) and _use_pdl(target) and pdl_cap > 0)
-        else 0
+    # Gate PDL on the host and emit unconditional PREEXIT (pdl_max_grid_x=0): on Blackwell SM120,
+    # predicated `@!P0 PREEXIT` stalls overlap on 512-CTA grids and specializes cubins per q_heads.
+    use_pdl = (
+        use_fused
+        and (not resolved_last_cta)
+        and _use_pdl(target)
+        and (pdl_cap > 0)
+        and (total_tokens <= pdl_cap)
     )
     return ConvRotHeadEpiloguePlan(
         use_fused=use_fused,
@@ -1158,7 +1156,7 @@ def plan_convrot_head_epilogue(
         num_heads_pad=triton.next_power_of_2(q_heads) if resolved_last_cta else 1,
         has_static_scale=use_fused and has_input_scale,
         accel_backend="hip" if is_hip else "cuda",
-        pdl_max_tokens=resolved_pdl_tokens,
+        use_pdl=use_pdl,
     )
 
 
