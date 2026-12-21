@@ -22,6 +22,15 @@ from .isa import (
 )
 
 
+@gluon.constexpr_function
+def _wmma_warp_bases(warps_m: int, num_warps: int) -> list[list[int]]:
+    """Build power-of-2 ``(warps_m, num_warps // warps_m)`` RDNA4 WMMA warp bases."""
+    warps_n = num_warps // warps_m
+    return [[1 << i, 0] for i in range(warps_m.bit_length() - 1)] + [
+        [0, 1 << j] for j in range(warps_n.bit_length() - 1)
+    ]
+
+
 @gluon.jit
 def _load_evict(ptr, evict: gl.constexpr):
     return gl.load(ptr, eviction_policy="evict_first") if evict else gl.load(ptr)
@@ -197,8 +206,6 @@ def _w8a8_k_loop(
     """Run coalesced bitstream load + cross-lane decode + K-sliced LDS WMMA loop."""
     use_pair_8w: gl.constexpr = block_k == 128
     b_u32_cols: gl.constexpr = block_k // 4
-    rows_per_thread: gl.constexpr = block_n // (num_warps_cfg * 2)
-    gl.static_assert(rows_per_thread % 2 == 0)
     k_step: gl.constexpr = block_k // 4
     b_load_layout: gl.constexpr = gl.BlockedLayout([1, 1], [2, 16], [num_warps_cfg, 1], [1, 0])
 
@@ -568,30 +575,21 @@ def gemm_w8a8_tile_matmul(
     if tile_len <= 0:
         return
 
+    gl.static_assert((block_m > 0) & ((block_m & (block_m - 1)) == 0))
+    gl.static_assert((block_n > 0) & ((block_n & (block_n - 1)) == 0))
     gl.static_assert((block_k == 64) | (block_k == 128))
     k_chunks: gl.constexpr = block_size // block_k
     gl.static_assert((k_chunks == 1) | (k_chunks == 2) | (k_chunks == 4))
     gl.static_assert((num_stages == 1) | ((num_stages == 2) & (k_chunks <= 2)))
+    gl.static_assert((warps_m > 0) & ((warps_m & (warps_m - 1)) == 0))
+    gl.static_assert((num_warps_cfg > 0) & ((num_warps_cfg & (num_warps_cfg - 1)) == 0))
+    gl.static_assert(num_warps_cfg % warps_m == 0)
+    gl.static_assert(block_m >= 16 * warps_m)
+    gl.static_assert(block_n >= 16 * (num_warps_cfg // warps_m))
+    gl.static_assert(block_n >= 4 * num_warps_cfg)
     b_u32_cols: gl.constexpr = block_k // 4
 
-    if num_warps_cfg == 32:
-        warp_bases: gl.constexpr = (
-            [[1, 0], [2, 0], [4, 0], [8, 0], [0, 1]]
-            if warps_m == 16
-            else [[1, 0], [2, 0], [4, 0], [0, 1], [0, 2]]
-        )
-    elif num_warps_cfg == 16:
-        warp_bases: gl.constexpr = (
-            [[1, 0], [2, 0], [4, 0], [0, 1]] if warps_m == 8 else [[1, 0], [2, 0], [0, 1], [0, 2]]
-        )
-    elif num_warps_cfg == 8:
-        warp_bases: gl.constexpr = (
-            [[1, 0], [2, 0], [0, 1]]
-            if warps_m == 4
-            else ([[1, 0], [0, 1], [0, 2]] if warps_m == 2 else [[0, 1], [0, 2], [0, 4]])
-        )
-    else:
-        warp_bases: gl.constexpr = [[0, 1], [0, 2]] if warps_m == 1 else [[1, 0], [0, 1]]
+    warp_bases: gl.constexpr = _wmma_warp_bases(warps_m, num_warps_cfg)
 
     wmma_layout: gl.constexpr = gl.amd.AMDWMMALayout(
         version=2, transposed=True, warp_bases=warp_bases

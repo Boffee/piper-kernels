@@ -52,12 +52,12 @@
       "rules": [
         {"div128": true, "max_avg_m": 0, "cfg": {"block_m": 16, "block_n": 64, "warps_m": 1, "num_warps": 4, "block_k": 128, "num_stages": 2}},
         {"div128": true, "max_avg_m": 24, "cfg": {"block_m": 32, "block_n": 32, "warps_m": 2, "num_warps": 4, "block_k": 128, "num_stages": 2}},
-        {"div128": true, "max_avg_m": 192, "cfg": {"block_m": 128, "block_n": 64, "warps_m": 4, "num_warps": 8, "block_k": 128, "num_stages": 1}},
-        {"div128": true, "cfg": {"block_m": 256, "block_n": 64, "warps_m": 8, "num_warps": 16, "block_k": 128, "num_stages": 1}},
+        {"div128": true, "max_avg_m": 128, "cfg": {"block_m": 128, "block_n": 64, "warps_m": 4, "num_warps": 8, "block_k": 128, "num_stages": 1}},
+        {"div128": true, "cfg": {"block_m": 256, "block_n": 64, "warps_m": 4, "num_warps": 8, "block_k": 128, "num_stages": 1}},
         {"div128": false, "max_avg_m": 0, "cfg": {"block_m": 16, "block_n": 64, "warps_m": 1, "num_warps": 4, "block_k": 64, "num_stages": 2}},
         {"div128": false, "max_avg_m": 24, "cfg": {"block_m": 32, "block_n": 64, "warps_m": 2, "num_warps": 4, "block_k": 64, "num_stages": 2}},
-        {"div128": false, "max_avg_m": 192, "cfg": {"block_m": 128, "block_n": 64, "warps_m": 4, "num_warps": 8, "block_k": 64, "num_stages": 2}},
-        {"div128": false, "cfg": {"block_m": 256, "block_n": 64, "warps_m": 8, "num_warps": 16, "block_k": 64, "num_stages": 1}}
+        {"div128": false, "max_avg_m": 128, "cfg": {"block_m": 128, "block_n": 64, "warps_m": 4, "num_warps": 8, "block_k": 64, "num_stages": 1}},
+        {"div128": false, "cfg": {"block_m": 256, "block_n": 128, "warps_m": 4, "num_warps": 16, "block_k": 64, "num_stages": 1}}
       ]
     },
     "epilogue": {"weighted_reduce_prefill_warps": 2, "activate_prefill_narrow_warps": 2},
@@ -97,9 +97,10 @@
         "arch": "gfx1201",
         "torch": "2.15.0+rocm10.2.0",
         "triton": "3.9.0",
-        "git": "0126235c",
-        "src_hash": "21ef6bb46f2b",
-        "zero_spill": true
+        "git": "0583fbeb",
+        "src_hash": "370dbf1be017",
+        "zero_spill": true,
+        "cuda_graph": true
       },
       "epilogue": {"source": "autotuned", "gpu": "AMD Radeon RX 9070 XT", "arch": "gfx1201", "torch": "2.15.0+rocm10.2.0", "triton": "3.9.0", "git": "a6f68c68"},
       "trellis_scratch_bytes": {"source": "autotuned", "gpu": "AMD Radeon RX 9070 XT", "arch": "gfx1201", "torch": "2.15.0+rocm10.2.0", "triton": "3.9.0", "git": "a6f68c68"},
@@ -151,14 +152,14 @@
     },
     "trellis_gluon": {
       "rules": [
-        {"div128": true, "max_avg_m": 0, "cfg": {"block_m": 16, "block_n": 64, "warps_m": 1, "num_warps": 4, "block_k": 128}},
+        {"div128": true, "max_avg_m": 0, "cfg": {"block_m": 16, "block_n": 64, "warps_m": 1, "num_warps": 4, "block_k": 128, "num_stages": 2}},
         {"div128": true, "max_avg_m": 24, "cfg": {"block_m": 32, "block_n": 64, "warps_m": 2, "num_warps": 8, "block_k": 128, "num_stages": 2}},
-        {"div128": true, "max_avg_m": 192, "cfg": {"block_m": 128, "block_n": 64, "warps_m": 4, "num_warps": 8, "block_k": 128}},
-        {"div128": true, "cfg": {"block_m": 256, "block_n": 64, "warps_m": 8, "num_warps": 16, "block_k": 128}},
+        {"div128": true, "max_avg_m": 128, "cfg": {"block_m": 128, "block_n": 64, "warps_m": 4, "num_warps": 8, "block_k": 128}},
+        {"div128": true, "cfg": {"block_m": 256, "block_n": 64, "warps_m": 4, "num_warps": 8, "block_k": 128}},
         {"div128": false, "max_avg_m": 0, "cfg": {"block_m": 16, "block_n": 64, "warps_m": 1, "num_warps": 4, "num_stages": 2}},
         {"div128": false, "max_avg_m": 24, "cfg": {"block_m": 32, "block_n": 32, "warps_m": 2, "num_warps": 4}},
-        {"div128": false, "max_avg_m": 192, "cfg": {"block_m": 128, "block_n": 32, "warps_m": 4, "num_warps": 8, "num_stages": 2}},
-        {"div128": false, "cfg": {"block_m": 256, "block_n": 64, "warps_m": 8, "num_warps": 16}}
+        {"div128": false, "max_avg_m": 128, "cfg": {"block_m": 128, "block_n": 64, "warps_m": 4, "num_warps": 8}},
+        {"div128": false, "cfg": {"block_m": 256, "block_n": 128, "warps_m": 4, "num_warps": 16}}
       ]
     },
     "epilogue": {"weighted_reduce_prefill_warps": 4, "activate_prefill_narrow_warps": 2},

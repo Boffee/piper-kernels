@@ -161,7 +161,7 @@ def _amd_gemm_workloads(rows: int, tier: str) -> tuple[tuple[int, int, int], ...
             # Matches the narrow-N (out_features < 4096) div128 rule tier.
             return ((2048, 4096, 256), (2048, 8192, 256), (2048, 4096, 128))
         # Ordered with square (4096, 4096, 256) at anchor index len // 2.
-        # (2048, 8192, 256) exercises M<=32 Split-K alongside square, wide-N, and bs=128.
+        # (2048, 8192, 256) adds narrow-N high-K Split-K alongside square, wide-N, and bs=128.
         return (
             (2048, 8192, 256),
             (8192, 4096, 256),
