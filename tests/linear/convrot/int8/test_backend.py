@@ -65,6 +65,7 @@ def _ensure_convrot_int8_update_ops() -> None:
 )
 def test_select_backend_preserves_supported_targets(monkeypatch, target, platform, expected):
     monkeypatch.setattr(sys, "platform", platform)
+    assert int8_dispatch.supports_linear_target(target) is (expected is not None)
     assert int8_dispatch.select_linear_backend_for_target(target) is expected
     assert int8_dispatch.select_linear_backend(torch.empty(1)) is None
 
@@ -727,20 +728,36 @@ def test_validated_operations_call_the_selected_implementation(operation):
         expected_op(*cpu_tensors, *call_args[len(expected_tensors) :], **call_kwargs)
 
 
-def test_nvidia_launch_alignment_guards_fake_tensor_without_data_ptr_warning(
-    recwarn: pytest.WarningsRecorder,
-) -> None:
-    with FakeTensorMode():
-        aligned = torch.empty((64, 128), dtype=torch.int8, device="cuda")
-        unaligned_cols = torch.empty((64, 24), dtype=torch.int8, device="cuda")
-        non_contig = torch.empty((64, 256), dtype=torch.int8, device="cuda")[:, ::2]
-        assert nvidia_launch.operands_aligned(aligned)
-        assert not nvidia_launch.operands_aligned(unaligned_cols)
-        assert not nvidia_launch.operands_aligned(non_contig)
-        assert nvidia_launch.dp4a_operands_aligned(aligned)
-        assert not nvidia_launch.dp4a_operands_aligned(non_contig)
-    data_ptr_warnings = [w for w in recwarn if "data pointer of FakeTensor" in str(w.message)]
-    assert data_ptr_warnings == []
+def _aligned_int8_2d(rows: int, cols: int, *, device: str = "cpu", offset: int = 0) -> torch.Tensor:
+    numel = rows * cols
+    storage = torch.empty((numel + offset + 16,), dtype=torch.int8, device=device)
+    base = (-storage.data_ptr()) % 16
+    return storage[base + offset : base + offset + numel].view(rows, cols)
+
+
+def test_nvidia_launch_alignment_checks_contiguity_and_pointer_alignment() -> None:
+    aligned = _aligned_int8_2d(64, 128)
+    unaligned_ptr = _aligned_int8_2d(64, 128, offset=1)
+    unaligned_cols = _aligned_int8_2d(64, 24)
+    non_contig = _aligned_int8_2d(64, 256)[:, ::2]
+    assert nvidia_launch.operands_aligned(aligned)
+    assert not nvidia_launch.operands_aligned(unaligned_ptr)
+    assert not nvidia_launch.operands_aligned(unaligned_cols)
+    assert not nvidia_launch.operands_aligned(non_contig)
+    assert not nvidia_launch.dp4a_operands_aligned(aligned)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm GPU")
+def test_nvidia_dp4a_launch_alignment_checks_cuda_operands() -> None:
+    aligned = _aligned_int8_2d(64, 128, device="cuda")
+    unaligned_ptr = _aligned_int8_2d(64, 128, device="cuda", offset=1)
+    non_contig = _aligned_int8_2d(64, 256, device="cuda")[:, ::2]
+    wrong_dtype = aligned.to(torch.uint8)
+    assert nvidia_launch.dp4a_operands_aligned(aligned)
+    assert not nvidia_launch.dp4a_operands_aligned(unaligned_ptr)
+    assert not nvidia_launch.dp4a_operands_aligned(non_contig)
+    assert not nvidia_launch.dp4a_operands_aligned(wrong_dtype)
 
 
 @pytest.mark.gpu

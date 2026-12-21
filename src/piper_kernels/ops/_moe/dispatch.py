@@ -74,9 +74,9 @@ def resolve_gpu_target(
     if device.type != "cuda" or not runtime.supports_device(device):
         return None
     target = AcceleratorTarget.from_device(device)
-    if select_backend(target) is None:
+    if not (target.is_amd_hip or target.is_nvidia_cuda):
         return None
-    return target if int8_backend_mod.select_linear_backend_for_target(target) is not None else None
+    return target if int8_backend_mod.supports_linear_target(target) else None
 
 
 def require_gpu_target(

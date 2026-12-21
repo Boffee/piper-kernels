@@ -39,7 +39,7 @@ def _require_backend_if_real_or_compiling(
     if tensor.device.type == "cuda" and (
         torch.compiler.is_compiling() or not is_fake_or_compiling(non_null)
     ):
-        dispatch.require_linear_backend(tensor)
+        dispatch.require_linear_target(tensor)
 
 
 def _empty_prepared_outputs(

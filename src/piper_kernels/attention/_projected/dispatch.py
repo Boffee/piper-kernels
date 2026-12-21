@@ -265,13 +265,9 @@ def _can_use_dense_fast_path(input: torch.Tensor, plan: ProjectedAttentionPlan) 
     if not _has_common_fast_path_prereqs(plan):
         return False
     target = AcceleratorTarget.from_device(input.device)
-    return (
-        sparse_fusion_backend.select_projection_backend(
-            input, head_dim=plan.head_dim, target=target
-        )
-        is not None
-        and sparse_fusion_backend.select_output_backend(input, target=target) is not None
-    )
+    return sparse_fusion_backend.supports_projection_target(
+        target, head_dim=plan.head_dim
+    ) and sparse_fusion_backend.supports_output_target(target)
 
 
 def _run_dense_slices(
@@ -452,13 +448,9 @@ def _can_use_sparse_fast_path(input: torch.Tensor, plan: ProjectedAttentionPlan)
     ) or not _has_common_fast_path_prereqs(plan):
         return False
     target = AcceleratorTarget.from_device(input.device)
-    return (
-        sparse_fusion_backend.select_projection_backend(
-            input, head_dim=plan.head_dim, target=target
-        )
-        is not None
-        and sparse_fusion_backend.select_output_backend(input, target=target) is not None
-    )
+    return sparse_fusion_backend.supports_projection_target(
+        target, head_dim=plan.head_dim
+    ) and sparse_fusion_backend.supports_output_target(target)
 
 
 def _resolve_coarse_key_blocks(plan: ProjectedAttentionPlan) -> int | None:

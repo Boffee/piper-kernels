@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import torch
 import triton
-from torch._subclasses.fake_tensor import FakeTensor
 from triton.tools.tensor_descriptor import TensorDescriptor
 
 from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
@@ -98,8 +97,7 @@ def default_execution_plan(
             weight_qdata.shape[0],
             stride,
             padding,
-            weight_aligned=isinstance(weight_qdata, FakeTensor)
-            or weight_qdata.data_ptr() % 16 == 0,
+            weight_aligned=weight_qdata.data_ptr() % 16 == 0,
             group_norm=group_norm,
         ),
     )

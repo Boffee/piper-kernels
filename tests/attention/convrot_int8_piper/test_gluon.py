@@ -7,7 +7,6 @@ import torch
 from _accelerators import (
     exact_sm120_available,
     forbid_triton_driver,
-    mock_cuda_target,
     sm8x_available,
 )
 from _triton_inspection import capture_triton_launch_metadata, capture_triton_launches
@@ -136,9 +135,10 @@ def _default_plan(
     operation,
     head_dim,
     rotary_dim=0,
+    target=None,
 ):
     return nv_backend.BACKEND.plan_projection(
-        AcceleratorTarget.from_device(input_qdata.device),
+        AcceleratorTarget.from_device(input_qdata.device) if target is None else target,
         contracts.SparseProjectionInputs(
             operation=operation,
             head_dim=head_dim,
@@ -240,25 +240,24 @@ def _launch(  # noqa: PLR0913
 @pytest.mark.parametrize("operation", ["query", "key", "value"])
 @pytest.mark.parametrize("capability", _CUDA_ARCHS, ids=["sm80", "sm86", "sm89", "sm120"])
 def test_every_target_uses_gluon_only_for_supported_projections(
-    monkeypatch, capability, operation, head_dim, input_features, rotary_dim, supported
+    capability, operation, head_dim, input_features, rotary_dim, supported
 ):
-    mock_cuda_target(monkeypatch, capability)
-    with FakeTensorMode():
-        operands = _operands(
-            "cuda:0", input_features=input_features, head_dim=head_dim, rotary_dim=rotary_dim
-        )
-        plan = _default_plan(
-            operands[0],
-            operands[2],
+    arch_name = f"sm{capability[0]}{capability[1]}"
+    plan = nv_backend.BACKEND.plan_projection(
+        AcceleratorTarget("cuda", arch_name),
+        contracts.SparseProjectionInputs(
             operation=operation,
             head_dim=head_dim,
+            input_features=input_features,
+            heads=3,
             rotary_dim=0 if operation == "value" else rotary_dim,
-        )
+            operands_aligned=True,
+        ),
+    )
     # V has no RoPE, so only its head and input widths matter.
     gluon_eligible = supported or (
         operation == "value" and head_dim == 128 and input_features % 64 == 0
     )
-    arch_name = f"sm{capability[0]}{capability[1]}"
     expected_cfg = nv_tuning.match_projection_rule(
         getattr(nv_tuning.ARCH_TUNINGS[arch_name], operation),
         head_dim=head_dim,
@@ -466,56 +465,71 @@ def test_gluon_projections_match_the_triton_launchers(operation, case):
     _assert_matches(actual, expected, operation)
 
 
+def _align_int8(tensor: torch.Tensor, offset: int = 0) -> torch.Tensor:
+    storage = torch.empty(tensor.numel() + offset + 16, device=tensor.device, dtype=torch.int8)
+    base = (-storage.data_ptr()) % 16
+    return storage[base + offset : base + offset + tensor.numel()].view_as(tensor)
+
+
 @pytest.mark.parametrize("capability", [(8, 9), (12, 0)], ids=["sm89", "sm120"])
 @pytest.mark.parametrize("operand_index", [0, 2], ids=["input", "weight"])
 @pytest.mark.parametrize("offset", [0, 1, 8, 16])
-def test_execution_plan_checks_both_operand_pointer_alignments(
-    monkeypatch, capability, operand_index, offset
-):
-    mock_cuda_target(monkeypatch, capability)
-    with FakeTensorMode():
-        operands = list(_operands("cuda:0", batch=1, heads=1))
-        original = operands[operand_index]
-        storage = torch.empty(original.numel() + offset, device="cuda:0", dtype=torch.int8)
-        operands[operand_index] = storage[offset:].view_as(original)
-        plan = _default_plan(
+def test_execution_plan_checks_both_operand_pointer_alignments(capability, operand_index, offset):
+    target = AcceleratorTarget("cuda", f"sm{capability[0]}{capability[1]}")
+    operands = list(_operands("cpu", batch=1, heads=1))
+    operands[0] = _align_int8(operands[0], offset if operand_index == 0 else 0)
+    operands[2] = _align_int8(operands[2], offset if operand_index == 2 else 0)
+    plan = _default_plan(
+        operands[0],
+        operands[2],
+        operation="query",
+        head_dim=128,
+        rotary_dim=96,
+        target=target,
+    )
+    if capability == (8, 9):
+        assert nv_backend.BACKEND.partial_row_block_size(
             operands[0],
             operands[2],
-            operation="query",
+            operation="key",
             head_dim=128,
             rotary_dim=96,
-        )
-        if capability == (8, 9):
-            assert nv_backend.BACKEND.partial_row_block_size(
-                operands[0], operands[2], operation="key", head_dim=128, rotary_dim=96
-            ) == (128 if offset % 16 == 0 else 64)
+            target=target,
+        ) == (128 if offset % 16 == 0 else 64)
     gluon_kernel = "gluon_tma" if capability == (12, 0) else "gluon_async_copy"
     assert plan.kernel == (gluon_kernel if offset % 16 == 0 else "triton")
 
 
 @pytest.mark.parametrize("capability", [(8, 9), (12, 0)], ids=["sm89", "sm120"])
 @pytest.mark.parametrize("operand_index", [0, 2], ids=["input", "weight"])
-def test_execution_plan_requires_contiguous_operands(monkeypatch, capability, operand_index):
-    mock_cuda_target(monkeypatch, capability)
-    with FakeTensorMode():
-        operands = list(_operands("cuda:0", batch=1, sequence=192, heads=2))
-        operands[0] = operands[0][:, ::2, :] if operand_index == 0 else operands[0]
-        operands[2] = operands[2][::2, :] if operand_index == 2 else operands[2]
-        assert not operands[operand_index].is_contiguous()
-        plan = _default_plan(
-            operands[0],
-            operands[2],
-            operation="query",
-            head_dim=128,
-            rotary_dim=96,
-        )
-        if capability == (8, 9):
-            assert (
-                nv_backend.BACKEND.partial_row_block_size(
-                    operands[0], operands[2], operation="key", head_dim=128, rotary_dim=96
-                )
-                == 64
+def test_execution_plan_requires_contiguous_operands(capability, operand_index):
+    target = AcceleratorTarget("cuda", f"sm{capability[0]}{capability[1]}")
+    operands = list(_operands("cpu", batch=1, sequence=192, heads=2))
+    operands[0] = _align_int8(operands[0])
+    operands[2] = _align_int8(operands[2])
+    operands[0] = operands[0][:, ::2, :] if operand_index == 0 else operands[0]
+    operands[2] = operands[2][::2, :] if operand_index == 2 else operands[2]
+    assert not operands[operand_index].is_contiguous()
+    plan = _default_plan(
+        operands[0],
+        operands[2],
+        operation="query",
+        head_dim=128,
+        rotary_dim=96,
+        target=target,
+    )
+    if capability == (8, 9):
+        assert (
+            nv_backend.BACKEND.partial_row_block_size(
+                operands[0],
+                operands[2],
+                operation="key",
+                head_dim=128,
+                rotary_dim=96,
+                target=target,
             )
+            == 64
+        )
     assert plan.kernel == "triton"
 
 

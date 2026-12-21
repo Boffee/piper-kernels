@@ -12,7 +12,6 @@ import math
 from collections.abc import Sequence
 
 import torch
-from torch._subclasses.fake_tensor import FakeTensor
 
 from piper_kernels._triton.runtime import supports_device
 from piper_kernels._triton.targets import AcceleratorTarget, device_sm_count
@@ -35,10 +34,6 @@ from .contracts import (
 )
 
 _SUPPORTED_OUTPUT_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
-
-
-def _tensor_ptr_align16(tensor: torch.Tensor) -> int:
-    return 16 if isinstance(tensor, FakeTensor) else align16(tensor.data_ptr())
 
 
 def select_backend(target: AcceleratorTarget) -> TrellisLinearBackend | None:
@@ -154,9 +149,9 @@ def _single_plan_inputs(
         stream_bytes=stream_bytes,
         min_stream_bytes=stream_bytes,
         x_ptr_align=x_ptr_align,
-        bs_ptr_align=_tensor_ptr_align16(bitstreams),
+        bs_ptr_align=align16(bitstreams.data_ptr()),
         bs_len_align=align16(stream_bytes),
-        bscale_ptr_align=_tensor_ptr_align16(block_scales),
+        bscale_ptr_align=align16(block_scales.data_ptr()),
         has_bias=bias is not None,
         has_row_offsets=has_row_offsets,
     )
@@ -208,7 +203,7 @@ def _linear_w8a8_prepared(  # noqa: PLR0913 - mirrors custom-op tensor signature
                 bias,
                 block_size=block_size,
                 has_row_offsets=row_offsets is not None,
-                x_ptr_align=_tensor_ptr_align16(q_2d),
+                x_ptr_align=align16(q_2d.data_ptr()),
             )
         )
         scratch_budget = plan.scratch_budget
@@ -574,10 +569,10 @@ def _try_launch_fused_multi_w8a8(
             num_projs=slots.num_projs,
             stream_bytes=slots.total_stream_bytes,
             min_stream_bytes=min(active_bs_bytes),
-            x_ptr_align=_tensor_ptr_align16(input_qdata),
-            bs_ptr_align=min(_tensor_ptr_align16(t) for t in active_bs),
+            x_ptr_align=align16(input_qdata.data_ptr()),
+            bs_ptr_align=min(align16(t.data_ptr()) for t in active_bs),
             bs_len_align=min(align16(n) for n in active_bs_bytes),
-            bscale_ptr_align=min(_tensor_ptr_align16(t) for t in active_bsc),
+            bscale_ptr_align=min(align16(t.data_ptr()) for t in active_bsc),
             has_bias=slots.bias_mask != 0,
             bias_mask=slots.bias_mask,
             has_row_offsets=slots.has_row_offsets,
