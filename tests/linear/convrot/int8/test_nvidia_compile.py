@@ -1,9 +1,14 @@
 """Offline compilation checks for kernels moved behind the NVIDIA implementation."""
 
+from __future__ import annotations
+
+from collections.abc import Callable, Iterable, Sequence
+from typing import Any
+
 import pytest
 import torch
 import triton
-from _compile_matrix import arch_covering_params, select_covering_cases
+from _compile_matrix import arch_cases, arch_covering_params, select_covering_cases
 from _compile_resources import compile_and_assert_zero_spills, cuda_target
 from triton.compiler import ASTSource
 from triton.experimental.gluon import language as gl
@@ -17,241 +22,285 @@ from piper_kernels.ops._linear.convrot.int8._nvidia import kernels as nv_kernels
 from piper_kernels.ops._linear.convrot.int8._nvidia import tuning as nvidia_tuning
 from piper_kernels.weights._convrot.int8 import kernels as kernels_weights
 
-gemv = nv_kernels
-gluon = nv_kernels
-gluon_tma = nv_kernels
+# Consumer SM86/SM89/SM120 cap one block's dynamic shared memory at 99 KiB.
+_SHARED_MEMORY_LIMIT = 99 * 1024
+_TMA_A = f"tensordesc<i8[128,64],{gl.NVMMASharedLayout.get_default_for([128, 64], gl.int8)!r}>"
+_TMA_B = f"tensordesc<i8[256,64],{gl.NVMMASharedLayout.get_default_for([256, 64], gl.int8)!r}>"
 
 
-@pytest.mark.parametrize(
-    ("architecture", "static"),
-    arch_covering_params([(False,), (True,)], primary=120, split=(80, 89)),
+def _fill[V](names: str, val: V) -> dict[str, V]:
+    return dict.fromkeys(names.split(), val)
+
+
+_SWIGLU_SCALARS = _fill("gate_bound up_bound gate_alpha up_bias", "fp32")
+_PREP_SCALARS = {**_SWIGLU_SCALARS, "input_softcap": "fp32"}
+_TMA_BASE_ALIGNED = ("output_ptr", "input_scale_ptr", "weight_scale_ptr", "bias_ptr")
+_SECOND_ALIGNED = ("second_scale_ptr", "second_bias_ptr")
+_RESIDUAL_ALIGNED = (
+    *_TMA_BASE_ALIGNED,
+    "residual_base_ptr",
+    "residual_gate_ptr",
+    "residual_indices_ptr",
+    "residual_reusable_gate_ptr",
 )
-def test_nvidia_preparation_compiles_without_a_device(architecture, static):
-    target = AcceleratorTarget("cuda", f"sm{architecture}")
-    plan = nvidia_backend.BACKEND.select_execution_plan(target, in_features=5376)
-    chunk_count, chunk_size = 3, 2048
-    assert plan.fused_num_warps == chunk_size // 256
-    source = ASTSource(
+_PREP_BASE_CONSTEXPRS: dict[str, object] = {
+    "group_size": 256,
+    "accelerator_backend": "cuda",
+    "up_first": False,
+}
+
+
+def _arch_spec_params[T](
+    cases: Sequence[T],
+    *,
+    primary: int | None = None,
+    split: Sequence[int] = (),
+    canaries: Sequence[tuple[int, T]] = (),
+    id_fn: Callable[[int, T], str] | None = None,
+) -> list[object]:
+    return [
+        pytest.param(a, c, id=None if id_fn is None else id_fn(a, c))
+        for a, c in arch_cases(cases, primary=primary, split=split, canaries=canaries)
+    ]
+
+
+def _div16_attrs(kernel: Any, names: Iterable[str]) -> dict[tuple[int], list[list[object]]]:
+    return {(kernel.arg_names.index(n),): [["tt.divisibility", 16]] for n in names}
+
+
+def _matmul_sig(out: str, b0: str, b1: str) -> dict[str, str]:
+    return {
+        **_fill("input_ptr weight_ptr second_weight_ptr", "*i8"),
+        "output_ptr": out,
+        **_fill("input_scale_ptr weight_scale_ptr second_scale_ptr", "*fp32"),
+        "bias_ptr": b0,
+        "second_bias_ptr": b1,
+        **_fill("m n k output_row_stride", "i32"),
+    }
+
+
+def _residual_tail_sig(out: str) -> dict[str, str]:
+    return {
+        **_fill("residual_base_ptr residual_gate_ptr residual_reusable_gate_ptr", out),
+        "residual_indices_ptr": "*i64",
+        **_fill("residual_row_offset residual_gate_rows residual_reusable_gate_rows", "i32"),
+    }
+
+
+def _residual_constexprs(stride: int, reusable: bool, py_idx: bool) -> dict[str, object]:
+    return {
+        "residual_gate_row_stride": stride,
+        "residual_reusable_gate_row_stride": stride if reusable else 0,
+        "residual_has_reusable_update": reusable,
+        "residual_python_indexing": py_idx,
+    }
+
+
+def _tma_source(
+    kernel: Any,
+    descs: dict[str, str],
+    out: str,
+    bias: str,
+    extra_sig: dict[str, str],
+    aligned: Iterable[str],
+    constexprs: dict[str, object],
+) -> GluonASTSource:
+    sig = {
+        **descs,
+        "output_ptr": out,
+        **_fill("input_scale_ptr weight_scale_ptr", "*fp32"),
+        "bias_ptr": bias,
+        **extra_sig,
+    }
+    return GluonASTSource(kernel, sig, attrs=_div16_attrs(kernel, aligned), constexprs=constexprs)
+
+
+def _rotate_quantize_rows_source(
+    arch: int,
+    *,
+    dtype: str,
+    chunk_size: int,
+    num_chunks: int,
+    group_size: int,
+    activation: str | None,
+    static: bool = False,
+    has_softcap: bool = False,
+) -> ASTSource:
+    sig = {
+        "x_ptr": dtype,
+        "q_ptr": "*i8",
+        "scale_ptr": "*fp32",
+        "row_width": "i32",
+        **({"static_scale_ptr": "*fp32"} if static else {}),
+        **_PREP_SCALARS,
+    }
+    ce: dict[str, object] = {
+        **_PREP_BASE_CONSTEXPRS,
+        "chunk_size": chunk_size,
+        "num_chunks": num_chunks,
+        "group_size": group_size,
+        "activation_fn": activation,
+        "is_clamped": False,
+        "has_affine": False,
+        "has_softcap": has_softcap,
+        "rows": None,
+        "pdl_launch_dependents": arch >= 100,
+        **({} if static else {"static_scale_ptr": None}),
+    }
+    return ASTSource(
         kernels_weights.convrot_int8_rotate_quantize_rows_kernel,
-        {
-            "x_ptr": "*fp16",
-            "q_ptr": "*i8",
-            "scale_ptr": "*fp32",
-            "row_width": "i32",
-            **({"static_scale_ptr": "*fp32"} if static else {}),
-            "gate_bound": "fp32",
-            "up_bound": "fp32",
-            "gate_alpha": "fp32",
-            "up_bias": "fp32",
-            "input_softcap": "fp32",
-        },
-        constexprs={
-            "chunk_size": chunk_size,
-            "num_chunks": chunk_count,
-            "group_size": 256,
-            "activation_fn": "gelu_tanh",
-            "accelerator_backend": "cuda",
-            "up_first": False,
-            "is_clamped": False,
-            "has_affine": False,
-            "has_softcap": False,
-            "rows": None,
-            "pdl_launch_dependents": architecture >= 100,
-            **({} if static else {"static_scale_ptr": None}),
-        },
+        sig,
+        constexprs=ce,
         attrs={(0,): [["tt.divisibility", 16]], (1,): [["tt.divisibility", 16]]},
     )
-    compiled = compile_and_assert_zero_spills(
-        source,
-        cuda_target(architecture),
-        {"num_warps": plan.fused_num_warps},
-    )
+
+
+def _assert_warp32_prep(
+    compiled: triton.compiler.CompiledKernel,
+    arch: int,
+    *,
+    static: bool = False,
+) -> None:
     assert compiled.asm["cubin"]
     assert "shfl.sync.bfly.b32" in compiled.asm["ptx"]
-    assert ("griddepcontrol.launch_dependents" in compiled.asm["ptx"]) is (architecture >= 100)
+    assert ("griddepcontrol.launch_dependents" in compiled.asm["ptx"]) is (arch >= 100)
     assert compiled.metadata.shared <= 64
-
+    assert "sizePerThread = [1], threadsPerWarp = [32]" in compiled.asm["ttgir"]
     if static:
         assert "tt.reduce" not in compiled.asm["ttir"]
 
 
-def _assert_nvidia_split_k_compiles_without_spills(
-    architecture: int,
+def _assert_gemm_zero_spills(
+    arch: int,
+    source: ASTSource | GluonASTSource,
+    options: dict[str, object],
     *,
+    require_tma: bool = False,
+    context: object = "",
+) -> None:
+    compiled = compile_and_assert_zero_spills(source, cuda_target(arch), options, context=context)
+    assert compiled.asm["cubin"]
+    assert "mma.sync" in compiled.asm["ptx"]
+    if require_tma:
+        assert "cp.async.bulk.tensor" in compiled.asm["ptx"]
+    assert compiled.metadata.shared <= _SHARED_MEMORY_LIMIT
+
+
+def _assert_wide_k_prep(
+    kind: str,
+    arch: int,
     dtype: str,
     activation: str | None,
-    static: bool,
-    is_clamped: bool = False,
-    has_affine: bool = False,
+    *,
+    static: bool = False,
+    param: bool = False,
     has_softcap: bool = False,
 ) -> None:
-    signature = {
-        "x_ptr": dtype,
-        **(
-            {"q_out_ptr": "*i8", "scale_out_ptr": "*fp32", "static_scale_ptr": "*fp32"}
-            if static
-            else {"rot_out_ptr": "*fp32", "partial_amax_ptr": "*fp32"}
-        ),
-        "rows": "i32",
-        "row_width": "i32",
-        "num_tiles": "i32",
-        "gate_bound": "fp32",
-        "up_bound": "fp32",
-        "gate_alpha": "fp32",
-        "up_bias": "fp32",
-        "input_softcap": "fp32",
-    }
-    constexprs = {
-        **(
-            {"rot_out_ptr": None, "partial_amax_ptr": None}
-            if static
-            else {"q_out_ptr": None, "scale_out_ptr": None, "static_scale_ptr": None}
-        ),
-        "block_k": 1024,
-        "group_size": 256,
+    ce: dict[str, object] = {
+        **_PREP_BASE_CONSTEXPRS,
         "activation_fn": activation,
-        "accelerator_backend": "cuda",
-        "up_first": False,
-        "has_static_scale": static,
-        "is_clamped": is_clamped,
-        "has_affine": has_affine,
+        "is_clamped": param,
+        "has_affine": param,
         "has_softcap": has_softcap,
         "use_warp32": True,
     }
+    if kind == "split_k":
+        out_sig = (
+            {"q_out_ptr": "*i8", **_fill("scale_out_ptr static_scale_ptr", "*fp32")}
+            if static
+            else _fill("rot_out_ptr partial_amax_ptr", "*fp32")
+        )
+        nulls = _fill(
+            "rot_out_ptr partial_amax_ptr"
+            if static
+            else "q_out_ptr scale_out_ptr static_scale_ptr",
+            None,
+        )
+        k_fn = kernels_weights.convrot_int8_rotate_quantize_split_k_kernel
+        sig = {
+            "x_ptr": dtype,
+            **out_sig,
+            **_fill("rows row_width num_tiles", "i32"),
+            **_PREP_SCALARS,
+        }
+        ce.update({**nulls, "block_k": 1024, "has_static_scale": static})
+        warps = 4
+    else:
+        k_fn = kernels_weights.convrot_int8_rotate_quantize_streaming_rows_kernel
+        sig = {
+            "x_ptr": dtype,
+            "q_out_ptr": "*i8",
+            "scale_out_ptr": "*fp32",
+            **_fill("rows row_width", "i32"),
+            **_PREP_SCALARS,
+        }
+        ce["block_k"] = 2048
+        warps = 8
     compiled = compile_and_assert_zero_spills(
-        ASTSource(
-            kernels_weights.convrot_int8_rotate_quantize_split_k_kernel,
-            signature,
-            constexprs=constexprs,
-        ),
-        cuda_target(architecture),
-        {"num_warps": 4},
+        ASTSource(k_fn, sig, constexprs=ce), cuda_target(arch), {"num_warps": warps}
     )
     assert compiled.asm["cubin"]
-    if static:
+    if kind == "split_k" and static:
         assert "tt.reduce" not in compiled.asm["ttir"]
 
 
-@pytest.mark.parametrize(
-    ("architecture", "dtype", "activation", "static"),
-    arch_covering_params(
-        (
-            ("*bf16", None, False),
-            ("*bf16", None, True),
-            ("*bf16", "swiglu", True),
-            ("*bf16", "swiglu", False),
-            ("*fp16", "gelu_tanh", False),
-            ("*fp16", "gelu_tanh", True),
-        ),
-        primary=120,
-        canaries=[
-            (80, ("*bf16", "swiglu", True)),
-            (89, ("*fp16", "gelu_tanh", False)),
-            (121, ("*bf16", "swiglu", False)),
-        ],
-    ),
+_WIDE_K_SPLITK_CASES = (
+    ("split_k", "*bf16", None, False, False),
+    ("split_k", "*bf16", None, True, False),
+    ("split_k", "*bf16", "swiglu", True, False),
+    ("split_k", "*bf16", "swiglu", False, False),
+    ("split_k", "*fp16", "gelu_tanh", False, False),
+    ("split_k", "*fp16", "gelu_tanh", True, False),
 )
-def test_nvidia_split_k_preparation_compiles_without_spills(
-    architecture, dtype, activation, static
-):
-    _assert_nvidia_split_k_compiles_without_spills(
-        architecture, dtype=dtype, activation=activation, static=static
-    )
+_WIDE_K_STREAM_CASES = (
+    ("streaming", "*bf16", None, False, False),
+    ("streaming", "*bf16", "swiglu", False, False),
+    ("streaming", "*fp16", "gelu_tanh", False, False),
+)
+
+
+@pytest.mark.parametrize(
+    ("architecture", "spec"),
+    [
+        *_arch_spec_params(
+            _WIDE_K_SPLITK_CASES,
+            primary=120,
+            canaries=[
+                (80, _WIDE_K_SPLITK_CASES[2]),
+                (89, _WIDE_K_SPLITK_CASES[4]),
+                (121, _WIDE_K_SPLITK_CASES[3]),
+            ],
+        ),
+        *_arch_spec_params(
+            _WIDE_K_STREAM_CASES,
+            primary=120,
+            canaries=[(80, _WIDE_K_STREAM_CASES[1]), (121, _WIDE_K_STREAM_CASES[1])],
+        ),
+        pytest.param(120, ("split_k", "*bf16", "swiglu", False, True), id="param-splitk"),
+        pytest.param(120, ("streaming", "*bf16", "swiglu", False, True), id="param-streaming"),
+    ],
+)
+def test_nvidia_wide_k_preparation_compiles_without_spills(
+    architecture: int, spec: tuple[str, str, str | None, bool, bool]
+) -> None:
+    kind, dtype, activation, static, param = spec
+    _assert_wide_k_prep(kind, architecture, dtype, activation, static=static, param=param)
 
 
 @pytest.mark.parametrize("architecture", [80, 89, 120])
-def test_nvidia_split_k_quantize_rows_compiles_without_spills(architecture):
-    compiled = compile_and_assert_zero_spills(
-        ASTSource(
-            kernels_weights.convrot_int8_quantize_split_k_rows_kernel,
-            {
-                "rot_ptr": "*fp32",
-                "partial_amax_ptr": "*fp32",
-                "q_out_ptr": "*i8",
-                "scale_out_ptr": "*fp32",
-                "rows": "i32",
-                "row_width": "i32",
-                "num_tiles": "i32",
-            },
-            constexprs={
-                "block_k": 1024,
-                "reduce_block": 256,
-                "accelerator_backend": "cuda",
-            },
-        ),
-        cuda_target(architecture),
-        {"num_warps": 4},
+def test_nvidia_split_k_quantize_rows_compiles_without_spills(architecture: int) -> None:
+    src = ASTSource(
+        kernels_weights.convrot_int8_quantize_split_k_rows_kernel,
+        {
+            **_fill("rot_ptr partial_amax_ptr scale_out_ptr", "*fp32"),
+            "q_out_ptr": "*i8",
+            **_fill("rows row_width num_tiles", "i32"),
+        },
+        constexprs={"block_k": 1024, "reduce_block": 256, "accelerator_backend": "cuda"},
     )
-    assert compiled.asm["cubin"]
-
-
-def _assert_nvidia_streaming_rows_compiles_without_spills(
-    architecture: int,
-    *,
-    dtype: str,
-    activation: str | None,
-    is_clamped: bool = False,
-    has_affine: bool = False,
-    has_softcap: bool = False,
-) -> None:
-    compiled = compile_and_assert_zero_spills(
-        ASTSource(
-            kernels_weights.convrot_int8_rotate_quantize_streaming_rows_kernel,
-            {
-                "x_ptr": dtype,
-                "q_out_ptr": "*i8",
-                "scale_out_ptr": "*fp32",
-                "rows": "i32",
-                "row_width": "i32",
-                "gate_bound": "fp32",
-                "up_bound": "fp32",
-                "gate_alpha": "fp32",
-                "up_bias": "fp32",
-                "input_softcap": "fp32",
-            },
-            constexprs={
-                "block_k": 2048,
-                "group_size": 256,
-                "activation_fn": activation,
-                "accelerator_backend": "cuda",
-                "up_first": False,
-                "is_clamped": is_clamped,
-                "has_affine": has_affine,
-                "has_softcap": has_softcap,
-                "use_warp32": True,
-            },
-        ),
-        cuda_target(architecture),
-        {"num_warps": 8},
-    )
-    assert compiled.asm["cubin"]
-
-
-@pytest.mark.parametrize(
-    ("architecture", "dtype", "activation"),
-    arch_covering_params(
-        (("*bf16", None), ("*bf16", "swiglu"), ("*fp16", "gelu_tanh")),
-        primary=120,
-        canaries=[(80, ("*bf16", "swiglu")), (121, ("*bf16", "swiglu"))],
-    ),
-)
-def test_nvidia_streaming_rows_preparation_compiles_without_spills(architecture, dtype, activation):
-    _assert_nvidia_streaming_rows_compiles_without_spills(
-        architecture, dtype=dtype, activation=activation
-    )
-
-
-@pytest.mark.parametrize("kind", ["split_k", "streaming"])
-def test_nvidia_wide_k_preparation_parameterized_swiglu_compiles_without_spills(kind: str):
-    """Cover clamped + affine SwiGLU wide-K preparation without multiplying the arch matrix."""
-    if kind == "split_k":
-        _assert_nvidia_split_k_compiles_without_spills(
-            120, dtype="*bf16", activation="swiglu", static=False, is_clamped=True, has_affine=True
-        )
-    else:
-        _assert_nvidia_streaming_rows_compiles_without_spills(
-            120, dtype="*bf16", activation="swiglu", is_clamped=True, has_affine=True
-        )
+    assert compile_and_assert_zero_spills(src, cuda_target(architecture), {"num_warps": 4}).asm[
+        "cubin"
+    ]
 
 
 @pytest.mark.parametrize(
@@ -265,187 +314,30 @@ def test_nvidia_wide_k_preparation_parameterized_swiglu_compiles_without_spills(
     ],
 )
 def test_nvidia_preparation_relu2_and_softcap_compile_without_spills(
-    architecture: int,
-    activation: str,
-    has_softcap: bool,
+    architecture: int, activation: str, has_softcap: bool
 ) -> None:
     """Cover fused, split-K, and streaming preparation for relu2 and input_softcap."""
-    target = AcceleratorTarget("cuda", f"sm{architecture}")
-    plan = nvidia_backend.BACKEND.select_execution_plan(target, in_features=5376)
-    source = ASTSource(
-        kernels_weights.convrot_int8_rotate_quantize_rows_kernel,
-        {
-            "x_ptr": "*bf16",
-            "q_ptr": "*i8",
-            "scale_ptr": "*fp32",
-            "row_width": "i32",
-            "gate_bound": "fp32",
-            "up_bound": "fp32",
-            "gate_alpha": "fp32",
-            "up_bias": "fp32",
-            "input_softcap": "fp32",
-        },
-        constexprs={
-            "chunk_size": 2048,
-            "num_chunks": 3,
-            "group_size": 256,
-            "activation_fn": activation,
-            "accelerator_backend": "cuda",
-            "up_first": False,
-            "is_clamped": False,
-            "has_affine": False,
-            "has_softcap": has_softcap,
-            "rows": None,
-            "pdl_launch_dependents": architecture >= 100,
-            "static_scale_ptr": None,
-        },
-        attrs={(0,): [["tt.divisibility", 16]], (1,): [["tt.divisibility", 16]]},
+    plan = nvidia_backend.BACKEND.select_execution_plan(
+        AcceleratorTarget("cuda", f"sm{architecture}"), in_features=5376
+    )
+    src = _rotate_quantize_rows_source(
+        architecture,
+        dtype="*bf16",
+        chunk_size=2048,
+        num_chunks=3,
+        group_size=256,
+        activation=activation,
+        has_softcap=has_softcap,
     )
     compiled = compile_and_assert_zero_spills(
-        source,
-        cuda_target(architecture),
-        {"num_warps": plan.fused_num_warps},
+        src, cuda_target(architecture), {"num_warps": plan.fused_num_warps}
     )
     assert compiled.asm["cubin"]
     if has_softcap:
         assert "tanh.approx.f32" in compiled.asm["ptx"]
-
     if architecture == 120:
-        _assert_nvidia_split_k_compiles_without_spills(
-            architecture,
-            dtype="*bf16",
-            activation=activation,
-            static=False,
-            has_softcap=has_softcap,
-        )
-        _assert_nvidia_streaming_rows_compiles_without_spills(
-            architecture,
-            dtype="*bf16",
-            activation=activation,
-            has_softcap=has_softcap,
-        )
-
-
-@pytest.mark.parametrize(
-    ("architecture", "aligned_nk"),
-    arch_covering_params([(False,), (True,)], primary=120, split=(80, 89)),
-)
-def test_nvidia_paired_projection_compiles_to_matrix_instructions(architecture, aligned_nk):
-    plan = nvidia_backend.BACKEND.select_execution_plan(
-        AcceleratorTarget("cuda", f"sm{architecture}"), in_features=512
-    )
-    compiled = _compile_int8_matmul(
-        plan,
-        architecture,
-        output="*fp16",
-        biases=("*fp16", "*fp32"),
-        paired=True,
-        aligned_m=False,
-        aligned_nk=aligned_nk,
-        group_m=16,
-    )
-    assert "mma.sync" in compiled.asm["ptx"]
-
-
-@pytest.mark.parametrize("aligned_nk", [False, True])
-def test_sm120_baseline_triton_paired_projection_compiles_to_matrix_instructions(aligned_nk):
-    plan = nvidia_backend.BACKEND.baseline_execution_plan(in_features=512)
-    compiled = _compile_int8_matmul(
-        plan,
-        120,
-        output="*fp16",
-        biases=("*fp16", "*fp32"),
-        paired=True,
-        aligned_m=False,
-        aligned_nk=aligned_nk,
-        group_m=16,
-    )
-    assert "mma.sync" in compiled.asm["ptx"]
-
-
-# SM86/SM89 cap one block's dynamic shared memory at 99 KiB; SM80/SM87 allow more.
-_SM8X_SHARED_MEMORY_LIMIT = 99 * 1024
-
-
-# Auto-cover every unique sm80/sm86 baseline GEMM schedule (including (8192, 8192) wide Gluon)
-# across primary [89, 80, 120] with both aligned and unaligned N/K, plus an sm86 SMEM canary.
-_SM80_TUNING = nvidia_tuning.ARCH_TUNINGS["sm80"]
-_SM8X_SHAPES = select_covering_cases(
-    [(r, n) for n in (128, 1024, 8192) for r in (1, 128, 8192)],
-    lambda shape: nvidia_tuning.match_gemm_config(
-        _SM80_TUNING, rows=shape[0], out_features=shape[1]
-    ),
-)
-
-
-def _sm8x_schedule_id(arch: int, case: tuple[object, ...]) -> str:
-    return f"sm{arch}-{case[0]}x{case[1]}-{'aligned' if case[2] else 'unaligned'}"
-
-
-_SM8X_SCHEDULE_COMPILE_CASES = [
-    *arch_covering_params(
-        [(*shape, idx % 3 == 1) for idx, shape in enumerate(_SM8X_SHAPES)],
-        primary=89,
-        canaries=[(89, (*_SM8X_SHAPES[-1], False))],
-        id_fn=_sm8x_schedule_id,
-    ),
-    *arch_covering_params(
-        [(*shape, idx % 3 != 1) for idx, shape in enumerate(_SM8X_SHAPES)],
-        split=(80, 120),
-        both=(-1,),
-        canaries=[(86, (*_SM8X_SHAPES[-1], True))],
-        id_fn=_sm8x_schedule_id,
-    ),
-]
-
-
-def test_sm8x_schedule_compile_matrix_covers_all_sm80_rules() -> None:
-    """Guard that _SM8X_SCHEDULE_COMPILE_CASES hits every unique sm80/sm86 GEMM rule."""
-    expected = {rule.cfg for rule in _SM80_TUNING.gemm.rules}
-    covered = {
-        nvidia_tuning.match_gemm_config(_SM80_TUNING, rows=rows, out_features=out_features)
-        for rows, out_features in _SM8X_SHAPES
-    }
-    assert expected <= covered
-    assert _SM8X_SHAPES[-1] == (8192, 8192)
-
-
-@pytest.mark.parametrize(
-    ("architecture", "rows", "out_features", "aligned"),
-    _SM8X_SCHEDULE_COMPILE_CASES,
-)
-def test_sm8x_schedules_compile_within_consumer_shared_memory(
-    architecture, rows, out_features, aligned
-):
-    plan = nvidia_backend.BACKEND.select_execution_plan(
-        AcceleratorTarget("cuda", "sm80"),
-        in_features=5376,
-        rows=rows,
-        out_features=out_features,
-    )
-    nvidia_backend.BACKEND.validate_execution_plan(plan)
-    compiled = _compile_int8_matmul(
-        plan,
-        architecture,
-        output="*bf16",
-        biases=("*bf16", "*bf16"),
-        paired=False,
-        # SM8x launches branch on ragged M per tile instead of specializing on it.
-        aligned_m=False,
-        aligned_nk=aligned,
-        group_m=plan.gemm_group_m,
-    )
-    assert "mma.sync" in compiled.asm["ptx"]
-    assert compiled.metadata.shared <= _SM8X_SHARED_MEMORY_LIMIT
-
-
-_TMA_A_DESCRIPTOR = (
-    f"tensordesc<i8[128,64],{gl.NVMMASharedLayout.get_default_for([128, 64], gl.int8)!r}>"
-)
-_TMA_B_DESCRIPTOR = (
-    f"tensordesc<i8[256,64],{gl.NVMMASharedLayout.get_default_for([256, 64], gl.int8)!r}>"
-)
-_SM120_SHARED_MEMORY_LIMIT = 99 * 1024
+        for kind in ("split_k", "streaming"):
+            _assert_wide_k_prep(kind, architecture, "*bf16", activation, has_softcap=has_softcap)
 
 
 def _tma_matmul_source(
@@ -456,33 +348,30 @@ def _tma_matmul_source(
     stages: int,
     tail_refills: int,
     group_m: int,
-    divisible_stride: bool,
-):
-    kernel = gluon_tma.int8_tma_gemm_nvidia_kernel
-    signature = {
-        "input_descriptor": _TMA_A_DESCRIPTOR,
-        "weight_descriptor": _TMA_B_DESCRIPTOR,
-        "second_weight_descriptor": _TMA_B_DESCRIPTOR,
-        "output_ptr": output,
-        "input_scale_ptr": "*fp32",
-        "weight_scale_ptr": "*fp32",
-        "bias_ptr": bias,
-        "second_scale_ptr": "*fp32",
-        "second_bias_ptr": "*fp32",
-        "m": "i32",
-        "n": "i32",
-        "output_row_stride": "i32",
-        "full_groups": "i32",
-    }
-    aligned = ["output_ptr", "input_scale_ptr", "weight_scale_ptr", "bias_ptr"]
-    aligned += ["second_scale_ptr", "second_bias_ptr"]
-    if divisible_stride:
-        aligned.append("output_row_stride")
-    return GluonASTSource(
-        kernel,
-        signature,
-        attrs={(kernel.arg_names.index(name),): [["tt.divisibility", 16]] for name in aligned},
-        constexprs={
+    div_stride: bool,
+    second_bias: str = "*fp32",
+) -> GluonASTSource:
+    aligned = [
+        *_TMA_BASE_ALIGNED,
+        *_SECOND_ALIGNED,
+        *(("output_row_stride",) if div_stride else ()),
+    ]
+    return _tma_source(
+        nv_kernels.int8_tma_gemm_nvidia_kernel,
+        {
+            "input_descriptor": _TMA_A,
+            "weight_descriptor": _TMA_B,
+            "second_weight_descriptor": _TMA_B,
+        },
+        output,
+        bias,
+        {
+            "second_scale_ptr": "*fp32",
+            "second_bias_ptr": second_bias,
+            **_fill("m n output_row_stride full_groups", "i32"),
+        },
+        aligned,
+        {
             "stages": stages,
             "tail_refills": tail_refills,
             "group_m": group_m,
@@ -493,533 +382,368 @@ def _tma_matmul_source(
     )
 
 
-def _assert_sm120_tma_zero_spills(source: GluonASTSource) -> None:
-    compiled = compile_and_assert_zero_spills(
-        source,
-        cuda_target(120),
-        {"num_warps": 8},
+def _gemm_source_from_cfg(
+    cfg: nvidia_tuning.NvidiaGemmConfig,
+    *,
+    output: str,
+    biases: tuple[str, str],
+    paired: bool,
+    aligned_m: bool,
+    aligned_nk: bool,
+    group_m_override: int | None = None,
+    triton_ptr_attrs: bool = False,
+) -> tuple[ASTSource | GluonASTSource, dict[str, object]]:
+    gm = cfg.group_m if (cfg.kernel != "triton" or group_m_override is None) else group_m_override
+    if cfg.kernel == "gluon_tma":
+        return _tma_matmul_source(
+            output=output,
+            bias=biases[0],
+            second_bias=biases[1],
+            paired=paired,
+            stages=cfg.num_stages,
+            tail_refills=0,
+            group_m=gm,
+            div_stride=aligned_nk,
+        ), {"num_warps": cfg.num_warps}
+    sig = _matmul_sig(output, biases[0], biases[1])
+    tile: dict[str, object] = {
+        "block_m": cfg.block_m,
+        "block_n": cfg.block_n,
+        "block_k": cfg.block_k,
+        "group_m": gm,
+        "has_bias": True,
+        "paired": paired,
+        "second_has_bias": paired,
+    }
+    if cfg.kernel == "gluon_async_copy":
+        k = nv_kernels.int8_async_copy_gemm_nvidia_kernel
+        return GluonASTSource(
+            k,
+            sig,
+            attrs=_div16_attrs(k, ("input_ptr", "weight_ptr", "second_weight_ptr", "k")),
+            constexprs={
+                **tile,
+                "stages": cfg.num_stages,
+                "warps_m": cfg.block_m // 64,
+                "warps_n": cfg.block_n // 64,
+                "whole_k_tiles": aligned_nk,
+            },
+        ), {"num_warps": cfg.num_warps}
+    attrs: dict[tuple[int], list[list[object]]] = (
+        {(i,): [["tt.divisibility", 16]] for i in (*range(9), 11, *((10,) if aligned_nk else ()))}
+        if triton_ptr_attrs
+        else {}
     )
-    assert compiled.asm["cubin"]
-    assert "cp.async.bulk.tensor" in compiled.asm["ptx"]
+    return ASTSource(
+        kernels.int8_gemm_kernel,
+        sig,
+        attrs=attrs,
+        constexprs={
+            **tile,
+            "aligned_m": aligned_m,
+            "aligned_nk": aligned_nk,
+            "explicit_bias_fma": cfg.explicit_bias_fma,
+            "per_tile_tail": bool(gm) or not cfg.specialize_m,
+            "accumulator_seed": 0,
+        },
+    ), {"num_warps": cfg.num_warps, "num_stages": cfg.num_stages}
+
+
+def _compile_plan_matmul(
+    plan: Any,
+    arch: int,
+    *,
+    output: str,
+    biases: tuple[str, str],
+    paired: bool,
+    aligned_nk: bool,
+    group_m: int,
+) -> triton.compiler.CompiledKernel:
+    cfg = nvidia_tuning.NvidiaGemmConfig(
+        plan.gemm_kernel,
+        plan.gemm_block_m,
+        plan.gemm_block_n,
+        plan.gemm_block_k,
+        plan.gemm_num_warps,
+        plan.gemm_num_stages,
+        plan.gemm_group_m,
+        plan.gemm_specialize_m,
+        plan.gemm_explicit_bias_fma,
+    )
+    source, options = _gemm_source_from_cfg(
+        cfg,
+        output=output,
+        biases=biases,
+        paired=paired,
+        aligned_m=False,
+        aligned_nk=aligned_nk,
+        group_m_override=group_m,
+    )
+    compiled = triton.compile(source, target=cuda_target(arch), options=options)
+    if plan.gemm_kernel == "gluon_tma":
+        assert "cp.async.bulk.tensor" in compiled.asm["ptx"]
+    return compiled
+
+
+@pytest.mark.parametrize(
+    ("architecture", "aligned_nk", "baseline"),
+    [
+        *arch_covering_params([(False, False), (True, False)], primary=120, split=(80, 89)),
+        pytest.param(120, False, True, id="sm120-baseline-unaligned"),
+        pytest.param(120, True, True, id="sm120-baseline-aligned"),
+    ],
+)
+def test_nvidia_paired_projection_compiles_to_matrix_instructions(
+    architecture: int, aligned_nk: bool, baseline: bool
+) -> None:
+    plan = (
+        nvidia_backend.BACKEND.baseline_execution_plan(in_features=512)
+        if baseline
+        else nvidia_backend.BACKEND.select_execution_plan(
+            AcceleratorTarget("cuda", f"sm{architecture}"), in_features=512
+        )
+    )
+    compiled = _compile_plan_matmul(
+        plan,
+        architecture,
+        output="*fp16",
+        biases=("*fp16", "*fp32"),
+        paired=True,
+        aligned_nk=aligned_nk,
+        group_m=16,
+    )
     assert "mma.sync" in compiled.asm["ptx"]
-    assert compiled.metadata.shared <= _SM120_SHARED_MEMORY_LIMIT
 
 
-# Cover fp16/bf16 orthogonally across every (paired, stages, tail_refills) schedule
-# (both share the 16-bit epilogue/SMEM layout) plus representative 32-bit fp32 cases.
+# Auto-cover every unique sm80/sm86 baseline GEMM schedule (including (8192, 8192) wide Gluon).
+_SM80_TUNING = nvidia_tuning.ARCH_TUNINGS["sm80"]
+_SM8X_SHAPES = select_covering_cases(
+    [(r, n) for n in (128, 1024, 8192) for r in (1, 128, 8192)],
+    lambda s: nvidia_tuning.match_gemm_config(_SM80_TUNING, rows=s[0], out_features=s[1]),
+)
+
+
+def _sm8x_id(a: int, c: tuple[int, int, bool]) -> str:
+    return f"sm{a}-{c[0]}x{c[1]}-{'aligned' if c[2] else 'unaligned'}"
+
+
+_SM8X_SCHEDULE_COMPILE_CASES = [
+    *arch_covering_params(
+        [(*s, i % 3 == 1) for i, s in enumerate(_SM8X_SHAPES)],
+        primary=89,
+        canaries=[(89, (*_SM8X_SHAPES[-1], False))],
+        id_fn=_sm8x_id,
+    ),
+    *arch_covering_params(
+        [(*s, i % 3 != 1) for i, s in enumerate(_SM8X_SHAPES)],
+        split=(80, 120),
+        both=(-1,),
+        canaries=[(86, (*_SM8X_SHAPES[-1], True))],
+        id_fn=_sm8x_id,
+    ),
+]
+
+
+def test_sm8x_schedule_compile_matrix_covers_all_sm80_rules() -> None:
+    """Guard that _SM8X_SCHEDULE_COMPILE_CASES hits every unique sm80/sm86 GEMM rule."""
+    expected = {r.cfg for r in _SM80_TUNING.gemm.rules}
+    covered = {
+        nvidia_tuning.match_gemm_config(_SM80_TUNING, rows=r, out_features=n)
+        for r, n in _SM8X_SHAPES
+    }
+    assert expected <= covered
+    assert _SM8X_SHAPES[-1] == (8192, 8192)
+
+
+@pytest.mark.parametrize(
+    ("architecture", "rows", "out_features", "aligned"), _SM8X_SCHEDULE_COMPILE_CASES
+)
+def test_sm8x_schedules_compile_within_consumer_shared_memory(
+    architecture: int, rows: int, out_features: int, aligned: bool
+) -> None:
+    plan = nvidia_backend.BACKEND.select_execution_plan(
+        AcceleratorTarget("cuda", "sm80"), in_features=5376, rows=rows, out_features=out_features
+    )
+    nvidia_backend.BACKEND.validate_execution_plan(plan)
+    compiled = _compile_plan_matmul(
+        plan,
+        architecture,
+        output="*bf16",
+        biases=("*bf16", "*bf16"),
+        paired=False,
+        aligned_nk=aligned,
+        group_m=plan.gemm_group_m,
+    )
+    assert "mma.sync" in compiled.asm["ptx"]
+    assert compiled.metadata.shared <= _SHARED_MEMORY_LIMIT
+
+
 _TMA_SCHEDULES = ((1, 0), (2, 0), (3, 0), (3, 1), (3, 2))
 
 
 @pytest.mark.parametrize(
-    ("output", "paired", "stages", "tail_refills"),
+    "spec",
     [
         *(
-            (("*bf16", "*fp16")[(int(paired) + idx) % 2], paired, stages, tail_refills)
-            for paired in (False, True)
-            for idx, (stages, tail_refills) in enumerate(_TMA_SCHEDULES)
+            (("*bf16", "*fp16")[(int(p) + i) % 2], p, st, tr, True)
+            for p in (False, True)
+            for i, (st, tr) in enumerate(_TMA_SCHEDULES)
         ),
-        ("*fp32", False, 1, 0),
-        ("*fp32", False, 3, 1),
-        ("*fp32", True, 2, 0),
-        ("*fp32", True, 3, 2),
+        ("*fp32", False, 1, 0, True),
+        ("*fp32", False, 3, 1, True),
+        ("*fp32", True, 2, 0, True),
+        ("*fp32", True, 3, 2, True),
+        ("*bf16", False, 3, 1, False),
+        ("*fp16", True, 3, 1, False),
+        ("*fp32", False, 3, 1, False),
+        ("*fp32", True, 3, 1, False),
     ],
 )
 def test_sm120_tma_plain_and_paired_kernels_compile_without_spills(
-    output, paired, stages, tail_refills
-):
-    _assert_sm120_tma_zero_spills(
-        _tma_matmul_source(
-            output=output,
-            bias="*fp32",
-            paired=paired,
-            stages=stages,
-            tail_refills=tail_refills,
-            group_m=16,
-            divisible_stride=True,
-        )
+    spec: tuple[str, bool, int, int, bool],
+) -> None:
+    out, paired, st, tr, div = spec
+    src = _tma_matmul_source(
+        output=out,
+        bias="*fp32",
+        paired=paired,
+        stages=st,
+        tail_refills=tr,
+        group_m=16,
+        div_stride=div,
     )
-
-
-@pytest.mark.parametrize(
-    ("output", "paired"),
-    [("*bf16", False), ("*fp16", True), ("*fp32", False), ("*fp32", True)],
-)
-def test_sm120_tma_ragged_stride_compiles_without_spills(output, paired):
-    _assert_sm120_tma_zero_spills(
-        _tma_matmul_source(
-            output=output,
-            bias="*fp32",
-            paired=paired,
-            stages=3,
-            tail_refills=1,
-            group_m=16,
-            divisible_stride=False,
-        )
-    )
+    _assert_gemm_zero_spills(120, src, {"num_warps": 8}, require_tma=True)
 
 
 def _build_autotuned_nvidia_gemm_rule_cases() -> list[object]:
-    """Cover every unique sm89/sm120 production GEMM rule at tail-masked register pressure,
-    plus aligned_nk=True for one representative rule per kernel kind on each arch."""
+    """Cover every unique sm89/sm120 production GEMM rule at tail pressure + 1 aligned per kind."""
     params: list[object] = []
-    for architecture, arch_key in ((89, "sm89"), (120, "sm120")):
-        unique_cfgs = list(
-            dict.fromkeys(rule.cfg for rule in nvidia_tuning.ARCH_TUNINGS[arch_key].gemm.rules)
-        )
-        seen_aligned_kinds: set[str] = set()
-        for cfg in unique_cfgs:
-            modes: list[bool] = [False]
-            if cfg.kernel not in seen_aligned_kinds:
-                seen_aligned_kinds.add(cfg.kernel)
-                modes.append(True)
-            for aligned_nk in modes:
-                params.append(
-                    pytest.param(
-                        architecture,
-                        arch_key,
-                        cfg,
-                        aligned_nk,
-                        id=(
-                            f"{arch_key}-{cfg.kernel}-{cfg.block_m}x{cfg.block_n}x{cfg.block_k}"
-                            f"-w{cfg.num_warps}-s{cfg.num_stages}-g{cfg.group_m}"
-                            f"{'-specm' if cfg.specialize_m else ''}"
-                            f"{'-fma' if cfg.explicit_bias_fma else ''}"
-                            f"-{'aligned' if aligned_nk else 'tail'}"
-                        ),
-                    )
+    for arch, key in ((89, "sm89"), (120, "sm120")):
+        seen: set[str] = set()
+        for cfg in dict.fromkeys(r.cfg for r in nvidia_tuning.ARCH_TUNINGS[key].gemm.rules):
+            modes = [False, True] if cfg.kernel not in seen else [False]
+            seen.add(cfg.kernel)
+            tags = ("-specm" if cfg.specialize_m else "") + (
+                "-fma" if cfg.explicit_bias_fma else ""
+            )
+            for al in modes:
+                suf = "aligned" if al else "tail"
+                cid = (
+                    f"{key}-{cfg.kernel}-{cfg.block_m}x{cfg.block_n}x{cfg.block_k}"
+                    f"-w{cfg.num_warps}-s{cfg.num_stages}-g{cfg.group_m}{tags}-{suf}"
                 )
+                params.append(pytest.param(arch, key, cfg, al, id=cid))
     return params
 
 
-_AUTOTUNED_NVIDIA_GEMM_RULE_CASES = _build_autotuned_nvidia_gemm_rule_cases()
-
-
 @pytest.mark.parametrize(
-    ("architecture", "arch_key", "cfg", "aligned_nk"),
-    _AUTOTUNED_NVIDIA_GEMM_RULE_CASES,
+    ("architecture", "arch_key", "cfg", "aligned_nk"), _build_autotuned_nvidia_gemm_rule_cases()
 )
 def test_autotuned_nvidia_production_gemm_rules_compile_without_spills(
-    architecture: int,
-    arch_key: str,
-    cfg: nvidia_tuning.NvidiaGemmConfig,
-    aligned_nk: bool,
+    architecture: int, arch_key: str, cfg: nvidia_tuning.NvidiaGemmConfig, aligned_nk: bool
 ) -> None:
     """Verify every autotuned sm89/sm120 production GEMM rule compiles with zero spill stores."""
-    target = cuda_target(architecture)
-    signature = {
-        "input_ptr": "*i8",
-        "weight_ptr": "*i8",
-        "output_ptr": "*bf16",
-        "input_scale_ptr": "*fp32",
-        "weight_scale_ptr": "*fp32",
-        "bias_ptr": "*bf16",
-        "second_weight_ptr": "*i8",
-        "second_scale_ptr": "*fp32",
-        "second_bias_ptr": "*bf16",
-        "m": "i32",
-        "n": "i32",
-        "k": "i32",
-        "output_row_stride": "i32",
-    }
-    ptr_attrs = {(i,): [["tt.divisibility", 16]] for i in (*range(9), 11)}
-    if aligned_nk:
-        ptr_attrs[(10,)] = [["tt.divisibility", 16]]
-    if cfg.kernel == "gluon_tma":
-        source: ASTSource | GluonASTSource = _tma_matmul_source(
-            output="*bf16",
-            bias="*bf16",
-            paired=False,
-            stages=cfg.num_stages,
-            tail_refills=0,
-            group_m=cfg.group_m,
-            divisible_stride=aligned_nk,
-        )
-        options = {"num_warps": cfg.num_warps}
-    elif cfg.kernel == "gluon_async_copy":
-        kernel = gluon.int8_async_copy_gemm_nvidia_kernel
-        aligned = ("input_ptr", "weight_ptr", "second_weight_ptr", "k")
-        source = GluonASTSource(
-            kernel,
-            signature,
-            attrs={(kernel.arg_names.index(n),): [["tt.divisibility", 16]] for n in aligned},
-            constexprs={
-                "block_m": cfg.block_m,
-                "block_n": cfg.block_n,
-                "block_k": cfg.block_k,
-                "stages": cfg.num_stages,
-                "group_m": cfg.group_m,
-                "warps_m": cfg.block_m // 64,
-                "warps_n": cfg.block_n // 64,
-                "whole_k_tiles": aligned_nk,
-                "has_bias": True,
-                "paired": False,
-                "second_has_bias": False,
-            },
-        )
-        options = {"num_warps": cfg.num_warps}
-    else:
-        source = ASTSource(
-            kernels.int8_gemm_kernel,
-            signature,
-            attrs=ptr_attrs,
-            constexprs={
-                "block_m": cfg.block_m,
-                "block_n": cfg.block_n,
-                "block_k": cfg.block_k,
-                "has_bias": True,
-                "paired": False,
-                "second_has_bias": False,
-                "aligned_m": cfg.specialize_m and aligned_nk,
-                "aligned_nk": aligned_nk,
-                "group_m": cfg.group_m,
-                "explicit_bias_fma": cfg.explicit_bias_fma,
-                "per_tile_tail": bool(cfg.group_m) or not cfg.specialize_m,
-                "accumulator_seed": 0,
-            },
-        )
-        options = {"num_warps": cfg.num_warps, "num_stages": cfg.num_stages}
-    compiled = compile_and_assert_zero_spills(
-        source, target, options, context=(arch_key, cfg, aligned_nk)
+    source, options = _gemm_source_from_cfg(
+        cfg,
+        output="*bf16",
+        biases=("*bf16", "*bf16"),
+        paired=False,
+        aligned_m=cfg.specialize_m and aligned_nk,
+        aligned_nk=aligned_nk,
+        triton_ptr_attrs=True,
     )
-    assert compiled.asm["cubin"]
-    assert "mma.sync" in compiled.asm["ptx"]
-    assert compiled.metadata.shared <= _SM8X_SHARED_MEMORY_LIMIT
+    _assert_gemm_zero_spills(architecture, source, options, context=(arch_key, cfg, aligned_nk))
 
 
-def _tma_residual_source(
-    *,
-    output: str,
-    has_bias: bool,
-    reusable: bool,
-    python_indexing: bool,
-    stages: int,
-    tail_refills: int,
-):
-    kernel = gluon_tma.int8_tma_residual_gemm_nvidia_kernel
-    signature = {
-        "input_descriptor": _TMA_A_DESCRIPTOR,
-        "weight_descriptor": _TMA_B_DESCRIPTOR,
-        "output_ptr": output,
-        "input_scale_ptr": "*fp32",
-        "weight_scale_ptr": "*fp32",
-        "bias_ptr": "*fp32" if has_bias else output,
-        "m": "i32",
-        "n": "i32",
-        "full_groups": "i32",
-        "residual_base_ptr": output,
-        "residual_gate_ptr": output,
-        "residual_indices_ptr": "*i64",
-        "residual_reusable_gate_ptr": output,
-        "residual_row_offset": "i32",
-        "residual_gate_rows": "i32",
-        "residual_reusable_gate_rows": "i32",
-    }
-    aligned = (
-        "output_ptr",
-        "input_scale_ptr",
-        "weight_scale_ptr",
-        "bias_ptr",
-        "residual_base_ptr",
-        "residual_gate_ptr",
-        "residual_indices_ptr",
-        "residual_reusable_gate_ptr",
-    )
-    return GluonASTSource(
-        kernel,
-        signature,
-        attrs={(kernel.arg_names.index(name),): [["tt.divisibility", 16]] for name in aligned},
-        constexprs={
-            "stages": stages,
-            "tail_refills": tail_refills,
+@pytest.mark.parametrize(
+    "spec",
+    [
+        *(
+            (("*bf16", "*fp16")[(b + r + p) % 2], b, r, p, 3, 1)
+            for b in (False, True)
+            for r in (False, True)
+            for p in (False, True)
+        ),
+        ("*bf16", True, True, True, 1, 0),
+        ("*fp16", True, True, True, 2, 0),
+        ("*bf16", True, True, True, 3, 0),
+        ("*bf16", True, True, True, 3, 2),
+    ],
+)
+def test_sm120_tma_residual_compiles_without_spills(
+    spec: tuple[str, bool, bool, bool, int, int],
+) -> None:
+    out, has_bias, reusable, py_idx, st, tr = spec
+    src = _tma_source(
+        nv_kernels.int8_tma_residual_gemm_nvidia_kernel,
+        {"input_descriptor": _TMA_A, "weight_descriptor": _TMA_B},
+        out,
+        "*fp32" if has_bias else out,
+        {**_fill("m n full_groups", "i32"), **_residual_tail_sig(out)},
+        _RESIDUAL_ALIGNED,
+        {
+            "stages": st,
+            "tail_refills": tr,
             "group_m": 16,
             "has_bias": has_bias,
-            "residual_gate_row_stride": 5376,
-            "residual_reusable_gate_row_stride": 5376 if reusable else 0,
-            "residual_has_reusable_update": reusable,
-            "residual_python_indexing": python_indexing,
+            **_residual_constexprs(5376, reusable, py_idx),
         },
     )
+    _assert_gemm_zero_spills(120, src, {"num_warps": 8}, require_tma=True)
 
 
-# Cover all 8 (has_bias, reusable, python_indexing) flag combinations with orthogonal
-# fp16/bf16 outputs (bf16 worst-case all-True is also compiled by the schedule test).
 @pytest.mark.parametrize(
-    ("output", "has_bias", "reusable", "python_indexing"),
+    "spec",
     [
-        (("*bf16", "*fp16")[(b + r + p) % 2], b, r, p)
-        for b in (False, True)
-        for r in (False, True)
-        for p in (False, True)
+        pytest.param(("*bf16", (False, False), 3, 1, True, False), id="bf16-no-bias"),
+        pytest.param(("*fp16", (True, False), 3, 1, True, False), id="fp16-up-bias"),
+        pytest.param(("*bf16", (False, True), 3, 1, True, False), id="bf16-gate-bias"),
+        pytest.param(("*fp16", (True, True), 3, 1, True, False), id="fp16-both-biases"),
+        pytest.param(("*bf16", (True, True), 1, 0, True, False), id="bf16-s1-t0"),
+        pytest.param(("*fp16", (True, True), 2, 0, True, False), id="fp16-s2-t0"),
+        pytest.param(("*bf16", (True, True), 3, 0, True, False), id="bf16-s3-t0"),
+        pytest.param(("*bf16", (True, True), 3, 2, True, False), id="bf16-s3-t2"),
+        pytest.param(("*bf16", (True, True), 3, 1, False, False), id="bf16-ragged-stride"),
+        pytest.param(("*bf16", (True, True), 3, 1, True, True), id="param-bf16-aligned-stride"),
+        pytest.param(("*fp16", (True, True), 3, 1, False, True), id="param-fp16-ragged-stride"),
     ],
 )
-def test_sm120_tma_residual_kernel_compiles_without_spills(
-    output, has_bias, reusable, python_indexing
-):
-    _assert_sm120_tma_zero_spills(
-        _tma_residual_source(
-            output=output,
-            has_bias=has_bias,
-            reusable=reusable,
-            python_indexing=python_indexing,
-            stages=3,
-            tail_refills=1,
-        )
-    )
-
-
-@pytest.mark.parametrize(
-    ("output", "stages", "tail_refills"),
-    [("*bf16", 1, 0), ("*fp16", 2, 0), ("*bf16", 3, 0), ("*bf16", 3, 2)],
-)
-def test_sm120_tma_residual_schedules_compile_without_spills(output, stages, tail_refills):
-    _assert_sm120_tma_zero_spills(
-        _tma_residual_source(
-            output=output,
-            has_bias=True,
-            reusable=True,
-            python_indexing=True,
-            stages=stages,
-            tail_refills=tail_refills,
-        )
-    )
-
-
-def _tma_swiglu_source(
-    *,
-    output: str,
-    has_bias: bool,
-    second_has_bias: bool,
-    stages: int,
-    tail_refills: int,
-    divisible_stride: bool,
-    is_clamped: bool = False,
-    has_affine: bool = False,
-):
-    kernel = gluon_tma.int8_tma_swiglu_gemm_nvidia_kernel
-    signature = {
-        "input_descriptor": _TMA_A_DESCRIPTOR,
-        "weight_descriptor": _TMA_A_DESCRIPTOR,
-        "second_weight_descriptor": _TMA_A_DESCRIPTOR,
-        "output_ptr": output,
-        "input_scale_ptr": "*fp32",
-        "weight_scale_ptr": "*fp32",
-        "bias_ptr": "*fp32" if has_bias else output,
-        "second_scale_ptr": "*fp32",
-        "second_bias_ptr": "*fp16" if second_has_bias else output,
-        "m": "i32",
-        "n": "i32",
-        "output_row_stride": "i32",
-        "full_groups": "i32",
-        "gate_bound": "fp32",
-        "up_bound": "fp32",
-        "gate_alpha": "fp32",
-        "up_bias": "fp32",
-    }
-    aligned = [
-        "output_ptr",
-        "input_scale_ptr",
-        "weight_scale_ptr",
-        "bias_ptr",
-        "second_scale_ptr",
-        "second_bias_ptr",
-    ]
-    if divisible_stride:
-        aligned.append("output_row_stride")
-    return GluonASTSource(
-        kernel,
-        signature,
-        attrs={(kernel.arg_names.index(name),): [["tt.divisibility", 16]] for name in aligned},
-        constexprs={
-            "stages": stages,
-            "tail_refills": tail_refills,
+def test_sm120_tma_swiglu_compiles_without_spills(
+    spec: tuple[str, tuple[bool, bool], int, int, bool, bool],
+) -> None:
+    out, (hb, shb), st, tr, div, param = spec
+    aligned = [*_TMA_BASE_ALIGNED, *_SECOND_ALIGNED, *(("output_row_stride",) if div else ())]
+    src = _tma_source(
+        nv_kernels.int8_tma_swiglu_gemm_nvidia_kernel,
+        _fill("input_descriptor weight_descriptor second_weight_descriptor", _TMA_A),
+        out,
+        "*fp32" if hb else out,
+        {
+            "second_scale_ptr": "*fp32",
+            "second_bias_ptr": "*fp16" if shb else out,
+            **_fill("m n output_row_stride full_groups", "i32"),
+            **_SWIGLU_SCALARS,
+        },
+        aligned,
+        {
+            "stages": st,
+            "tail_refills": tr,
             "group_m": 16,
-            "has_bias": has_bias,
-            "second_has_bias": second_has_bias,
-            "is_clamped": is_clamped,
-            "has_affine": has_affine,
+            "has_bias": hb,
+            "second_has_bias": shb,
+            "is_clamped": param,
+            "has_affine": param,
         },
     )
+    _assert_gemm_zero_spills(120, src, {"num_warps": 8}, require_tma=True)
 
 
-@pytest.mark.parametrize(
-    ("output", "biases"),
-    [
-        pytest.param("*bf16", (False, False), id="bf16-no-bias"),
-        pytest.param("*fp16", (True, False), id="fp16-up-bias"),
-        pytest.param("*bf16", (False, True), id="bf16-gate-bias"),
-        pytest.param("*fp16", (True, True), id="fp16-both-biases"),
-    ],
+_SWIGLU_TILE = (
+    nv_kernels.ASYNC_COPY_SWIGLU_BLOCK_N,
+    nv_kernels.ASYNC_COPY_SWIGLU_WARPS_M,
+    nv_kernels.ASYNC_COPY_WARPS_N,
 )
-def test_sm120_tma_swiglu_kernel_compiles_without_spills(output, biases):
-    has_bias, second_has_bias = biases
-    _assert_sm120_tma_zero_spills(
-        _tma_swiglu_source(
-            output=output,
-            has_bias=has_bias,
-            second_has_bias=second_has_bias,
-            stages=3,
-            tail_refills=1,
-            divisible_stride=True,
-        )
-    )
-
-
-@pytest.mark.parametrize(
-    ("output", "stages", "tail_refills"),
-    [("*bf16", 1, 0), ("*fp16", 2, 0), ("*bf16", 3, 0), ("*bf16", 3, 2)],
-)
-def test_sm120_tma_swiglu_schedules_compile_without_spills(output, stages, tail_refills):
-    _assert_sm120_tma_zero_spills(
-        _tma_swiglu_source(
-            output=output,
-            has_bias=True,
-            second_has_bias=True,
-            stages=stages,
-            tail_refills=tail_refills,
-            divisible_stride=True,
-        )
-    )
-
-
-def test_sm120_tma_swiglu_ragged_stride_compiles_without_spills():
-    _assert_sm120_tma_zero_spills(
-        _tma_swiglu_source(
-            output="*bf16",
-            has_bias=True,
-            second_has_bias=True,
-            stages=3,
-            tail_refills=1,
-            divisible_stride=False,
-        )
-    )
-
-
-@pytest.mark.parametrize(
-    ("output", "divisible_stride"),
-    [
-        pytest.param("*bf16", True, id="bf16-aligned-stride"),
-        pytest.param("*fp16", False, id="fp16-ragged-stride"),
-    ],
-)
-def test_sm120_tma_parameterized_swiglu_kernel_compiles_without_spills(output, divisible_stride):
-    _assert_sm120_tma_zero_spills(
-        _tma_swiglu_source(
-            output=output,
-            has_bias=True,
-            second_has_bias=True,
-            stages=3,
-            tail_refills=1,
-            divisible_stride=divisible_stride,
-            is_clamped=True,
-            has_affine=True,
-        )
-    )
-
-
-def _async_copy_swiglu_source(  # noqa: PLR0913 - mirrors kernel constexpr test matrix
-    *,
-    block_m: int,
-    stages: int,
-    output: str,
-    has_bias: bool,
-    second_has_bias: bool,
-    whole_k_tiles: bool,
-    divisible_stride: bool,
-    group_m: int = 8,
-    is_clamped: bool = False,
-    has_affine: bool = False,
-    block_n: int = gluon.ASYNC_COPY_SWIGLU_BLOCK_N,
-    warps_m: int = gluon.ASYNC_COPY_SWIGLU_WARPS_M,
-    warps_n: int = gluon.ASYNC_COPY_WARPS_N,
-):
-    kernel = gluon.int8_async_copy_swiglu_gemm_nvidia_kernel
-    signature = {
-        "input_ptr": "*i8",
-        "weight_ptr": "*i8",
-        "second_weight_ptr": "*i8",
-        "output_ptr": output,
-        "input_scale_ptr": "*fp32",
-        "weight_scale_ptr": "*fp32",
-        "bias_ptr": "*fp32" if has_bias else output,
-        "second_scale_ptr": "*fp32",
-        "second_bias_ptr": "*fp16" if second_has_bias else output,
-        "m": "i32",
-        "n": "i32",
-        "k": "i32",
-        "output_row_stride": "i32",
-        "gate_bound": "fp32",
-        "up_bound": "fp32",
-        "gate_alpha": "fp32",
-        "up_bias": "fp32",
-    }
-    aligned = ["input_ptr", "weight_ptr", "second_weight_ptr", "k"]
-    if divisible_stride:
-        aligned.append("output_row_stride")
-    return GluonASTSource(
-        kernel,
-        signature,
-        attrs={(kernel.arg_names.index(name),): [["tt.divisibility", 16]] for name in aligned},
-        constexprs={
-            "block_m": block_m,
-            "block_k": 64,
-            "stages": stages,
-            "group_m": group_m,
-            "has_bias": has_bias,
-            "second_has_bias": second_has_bias,
-            "whole_k_tiles": whole_k_tiles,
-            "is_clamped": is_clamped,
-            "has_affine": has_affine,
-            "block_n": block_n,
-            "warps_m": warps_m,
-            "warps_n": warps_n,
-        },
-    )
-
-
-def _assert_async_copy_swiglu_zero_spills(architecture: int, source: GluonASTSource) -> None:
-    compiled = compile_and_assert_zero_spills(
-        source,
-        cuda_target(architecture),
-        {"num_warps": gluon.ASYNC_COPY_SWIGLU_NUM_WARPS},
-    )
-    assert compiled.asm["cubin"]
-    assert "mma.sync" in compiled.asm["ptx"]
-    assert compiled.metadata.shared <= _SM8X_SHARED_MEMORY_LIMIT
-
-
-# SM89 covers every (block_m, stages) schedule; SM80 and SM120 split them complementarily,
-# plus an explicit sm86 smoke canary on the worst-case (256, 4) schedule.
-@pytest.mark.parametrize(
-    ("architecture", "block_m", "stages", "output"),
-    arch_covering_params(
-        (
-            (128, 3, "*bf16"),
-            (128, 4, "*fp16"),
-            (256, 3, "*bf16"),
-            (256, 4, "*fp16"),
-        ),
-        primary=89,
-        split=(80, 120),
-        canaries=[(86, (256, 4, "*bf16"))],
-        id_fn=lambda a, c: f"sm{a}-{c[0]}x{c[1]}-{c[2].lstrip('*')}",
-    ),
-)
-def test_async_copy_swiglu_schedules_compile_without_spills(architecture, block_m, stages, output):
-    _assert_async_copy_swiglu_zero_spills(
-        architecture,
-        _async_copy_swiglu_source(
-            block_m=block_m,
-            stages=stages,
-            output=output,
-            has_bias=True,
-            second_has_bias=True,
-            whole_k_tiles=True,
-            divisible_stride=True,
-        ),
-    )
-
-
-_ASYNC_COPY_SWIGLU_VARIANTS = (
+_SWIGLU_VARIANTS = (
     (128, 3, "*bf16", (False, False), True, True),
     (128, 3, "*fp16", (True, False), False, True),
     (128, 3, "*bf16", (False, True), True, False),
@@ -1031,192 +755,101 @@ _ASYNC_COPY_SWIGLU_VARIANTS = (
 )
 
 
-@pytest.mark.parametrize(
-    (
-        "architecture",
-        "block_m",
-        "stages",
-        "output",
-        "biases",
-        "whole_k_tiles",
-        "divisible_stride",
-    ),
-    arch_covering_params(
-        _ASYNC_COPY_SWIGLU_VARIANTS,
-        primary=89,
-        canaries=[
-            (80, _ASYNC_COPY_SWIGLU_VARIANTS[1]),
-            (80, _ASYNC_COPY_SWIGLU_VARIANTS[-1]),
-            (120, _ASYNC_COPY_SWIGLU_VARIANTS[2]),
-            (120, _ASYNC_COPY_SWIGLU_VARIANTS[-1]),
-            (86, _ASYNC_COPY_SWIGLU_VARIANTS[-1]),
-        ],
-    ),
-)
-def test_async_copy_swiglu_variants_compile_without_spills(
-    architecture, block_m, stages, output, biases, whole_k_tiles, divisible_stride
-):
-    has_bias, second_has_bias = biases
-    _assert_async_copy_swiglu_zero_spills(
-        architecture,
-        _async_copy_swiglu_source(
-            block_m=block_m,
-            stages=stages,
-            output=output,
-            has_bias=has_bias,
-            second_has_bias=second_has_bias,
-            whole_k_tiles=whole_k_tiles,
-            divisible_stride=divisible_stride,
-        ),
+def _swiglu_spec(
+    bm: int,
+    st: int,
+    out: str,
+    b: tuple[bool, bool] = (True, True),
+    kt: bool = True,
+    ds: bool = True,
+    gm: int = 8,
+    param: bool = False,
+    tile: tuple[int, int, int] = _SWIGLU_TILE,
+) -> tuple[Any, ...]:
+    return (bm, st, out, b, kt, ds, gm, param, tile)
+
+
+def _build_async_copy_swiglu_cases() -> list[object]:
+    sched = tuple(
+        _swiglu_spec(*r)
+        for r in ((128, 3, "*bf16"), (128, 4, "*fp16"), (256, 3, "*bf16"), (256, 4, "*fp16"))
     )
-
-
-@pytest.mark.parametrize(
-    ("architecture", "block_m", "stages"),
-    arch_covering_params(((128, 3), (256, 4)), primary=89, split=(80, 120)),
-)
-def test_async_copy_swiglu_fp16_tail_ragged_ungrouped_compiles_without_spills(
-    architecture, block_m, stages
-):
-    _assert_async_copy_swiglu_zero_spills(
-        architecture,
-        _async_copy_swiglu_source(
-            block_m=block_m,
-            stages=stages,
-            output="*fp16",
-            has_bias=True,
-            second_has_bias=True,
-            whole_k_tiles=False,
-            divisible_stride=False,
-            group_m=0,
-        ),
+    var = tuple(_swiglu_spec(*v) for v in _SWIGLU_VARIANTS)
+    ung = tuple(
+        _swiglu_spec(bm, st, "*fp16", kt=False, ds=False, gm=0) for bm, st in ((128, 3), (256, 4))
     )
-
-
-_ASYNC_COPY_ARCH_OUTPUT_CASES = [
-    (80, "*fp16"),
-    (89, "*bf16"),
-    (120, "*fp16"),
-    pytest.param(86, "*bf16", id="sm86-canary"),
-]
-
-
-@pytest.mark.parametrize(("architecture", "output"), _ASYNC_COPY_ARCH_OUTPUT_CASES)
-def test_async_copy_parameterized_swiglu_compiles_without_spills(architecture, output):
-    _assert_async_copy_swiglu_zero_spills(
-        architecture,
-        _async_copy_swiglu_source(
-            block_m=128,
-            stages=3,
-            output=output,
-            has_bias=True,
-            second_has_bias=True,
-            whole_k_tiles=True,
-            divisible_stride=True,
-            is_clamped=True,
-            has_affine=True,
+    ao = ((80, "*fp16"), (89, "*bf16"), (120, "*fp16"), (86, "*bf16"))
+    return [
+        *_arch_spec_params(
+            sched,
+            primary=89,
+            split=(80, 120),
+            canaries=[(86, _swiglu_spec(256, 4, "*bf16"))],
+            id_fn=lambda a, c: f"sched-sm{a}-{c[0]}x{c[1]}-{c[2][1:]}",
         ),
-    )
+        *_arch_spec_params(
+            var,
+            primary=89,
+            canaries=[(80, var[1]), (80, var[-1]), (120, var[2]), (120, var[-1]), (86, var[-1])],
+            id_fn=lambda a, c: (
+                f"var-sm{a}-{c[0]}x{c[1]}-{c[2][1:]}-b{int(c[3][0])}{int(c[3][1])}-k{int(c[4])}-s{int(c[5])}"
+            ),
+        ),
+        *_arch_spec_params(
+            ung, primary=89, split=(80, 120), id_fn=lambda a, c: f"ungrouped-sm{a}-{c[0]}x{c[1]}"
+        ),
+        *(
+            pytest.param(a, _swiglu_spec(128, 3, o, param=True), id=f"param-sm{a}-{o[1:]}")
+            for a, o in ao
+        ),
+        *(
+            pytest.param(
+                a, _swiglu_spec(128, 3, o, gm=16, tile=(128, 2, 4)), id=f"wide128-sm{a}-{o[1:]}"
+            )
+            for a, o in ao
+        ),
+    ]
 
 
-def _compile_int8_matmul(
-    plan, architecture, *, output, biases, paired, aligned_m, aligned_nk, group_m
-):
-    """Compile the kernel an NVIDIA plan launches: Gluon for SM8x/SM120 Gluon plans, else Triton.
-
-    ``aligned_m`` and ``group_m`` apply to Triton only; Gluon plans use their own grouping
-    and branch on ragged M at run time.
-    """
-    signature = {
-        "input_ptr": "*i8",
-        "weight_ptr": "*i8",
-        "output_ptr": output,
-        "input_scale_ptr": "*fp32",
-        "weight_scale_ptr": "*fp32",
-        "bias_ptr": biases[0],
-        "second_weight_ptr": "*i8",
-        "second_scale_ptr": "*fp32",
-        "second_bias_ptr": biases[1],
-        "m": "i32",
-        "n": "i32",
-        "k": "i32",
-        "output_row_stride": "i32",
-    }
-    flags = {"has_bias": True, "paired": paired, "second_has_bias": paired}
-    target = cuda_target(architecture)
-    if plan.gemm_kernel == "gluon_tma":
-        source = _tma_matmul_source(
-            output=output,
-            bias=biases[0],
-            paired=paired,
-            stages=plan.gemm_num_stages,
-            tail_refills=0,
-            group_m=plan.gemm_group_m,
-            divisible_stride=aligned_nk,
-        )
-        # Keep biases[1] for mixed bias dtype coverage on second_bias_ptr.
-        source.signature["second_bias_ptr"] = biases[1]
-        compiled = triton.compile(source, target=target, options={"num_warps": plan.gemm_num_warps})
-        assert "cp.async.bulk.tensor" in compiled.asm["ptx"]
-        return compiled
-    if plan.gemm_kernel == "gluon_async_copy":
-        # Runtime specialization marks 16-byte-aligned INT8 operands and K, which the
-        # launcher requires before selecting the Gluon GEMM.
-        kernel = gluon.int8_async_copy_gemm_nvidia_kernel
-        aligned = ("input_ptr", "weight_ptr", "second_weight_ptr", "k")
-        source = GluonASTSource(
-            kernel,
-            signature,
-            attrs={(kernel.arg_names.index(name),): [["tt.divisibility", 16]] for name in aligned},
-            constexprs={
-                "block_m": plan.gemm_block_m,
-                "block_n": plan.gemm_block_n,
-                "block_k": plan.gemm_block_k,
-                "stages": plan.gemm_num_stages,
-                "group_m": plan.gemm_group_m,
-                "warps_m": plan.gemm_block_m // 64,
-                "warps_n": plan.gemm_block_n // 64,
-                "whole_k_tiles": aligned_nk,
-                **flags,
-            },
-        )
-        return triton.compile(source, target=target, options={"num_warps": plan.gemm_num_warps})
-    source = ASTSource(
-        kernels.int8_gemm_kernel,
-        signature,
+@pytest.mark.parametrize(("architecture", "spec"), _build_async_copy_swiglu_cases())
+def test_async_copy_swiglu_compiles_without_spills(
+    architecture: int, spec: tuple[Any, ...]
+) -> None:
+    bm, st, out, (hb, shb), kt, ds, gm, param, (bn, wm, wn) = spec
+    k = nv_kernels.int8_async_copy_swiglu_gemm_nvidia_kernel
+    aligned = [
+        "input_ptr",
+        "weight_ptr",
+        "second_weight_ptr",
+        "k",
+        *(("output_row_stride",) if ds else ()),
+    ]
+    src = GluonASTSource(
+        k,
+        {**_matmul_sig(out, "*fp32" if hb else out, "*fp16" if shb else out), **_SWIGLU_SCALARS},
+        attrs=_div16_attrs(k, aligned),
         constexprs={
-            "block_m": plan.gemm_block_m,
-            "block_n": plan.gemm_block_n,
-            "block_k": plan.gemm_block_k,
-            "aligned_m": aligned_m,
-            "aligned_nk": aligned_nk,
-            "group_m": group_m,
-            "explicit_bias_fma": plan.gemm_explicit_bias_fma,
-            "per_tile_tail": bool(group_m) or not plan.gemm_specialize_m,
-            "accumulator_seed": 0,
-            **flags,
+            "block_m": bm,
+            "block_k": 64,
+            "stages": st,
+            "group_m": gm,
+            "has_bias": hb,
+            "second_has_bias": shb,
+            "whole_k_tiles": kt,
+            "is_clamped": param,
+            "has_affine": param,
+            "block_n": bn,
+            "warps_m": wm,
+            "warps_n": wn,
         },
     )
-    return triton.compile(
-        source,
-        target=target,
-        options={"num_warps": plan.gemm_num_warps, "num_stages": plan.gemm_num_stages},
+    _assert_gemm_zero_spills(
+        architecture, src, {"num_warps": nv_kernels.ASYNC_COPY_SWIGLU_NUM_WARPS}
     )
-
-
-def _splitk_attrs(out_features: int, in_features: int, *, paired: bool) -> dict:
-    matmul_divisible = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
-    if out_features % 16 == 0:
-        matmul_divisible.append(12)
-    if in_features % 16 == 0:
-        matmul_divisible.append(13)
-    if (out_features * (2 if paired else 1)) % 16 == 0:
-        matmul_divisible.append(15)
-    return {(index,): [["tt.divisibility", 16]] for index in matmul_divisible}
 
 
 def _compile_nvidia_splitk_kernel(
-    architecture: int,
+    arch: int,
     *,
     rows: int,
     out_features: int,
@@ -1226,58 +859,50 @@ def _compile_nvidia_splitk_kernel(
     paired: bool = False,
     second_bias_ty: str | None = None,
 ) -> triton.compiler.CompiledKernel:
-    target = cuda_target(architecture)
-    accel_target = AcceleratorTarget.from_compiler_target(target)
+    target = cuda_target(arch)
     plan = nvidia_backend.BACKEND.select_execution_plan(
-        accel_target, in_features=in_features, rows=rows, out_features=out_features
+        AcceleratorTarget.from_compiler_target(target),
+        in_features=in_features,
+        rows=rows,
+        out_features=out_features,
     )
     if plan.gemm_kernel in ("gluon_async_copy", "gluon_tma"):
         plan = nvidia_backend.BACKEND.grouped_triton_plan(plan)
-    has_bias = bias_ty is not None
-    second_has_bias = paired and second_bias_ty is not None
-    second_bias_ptr = (
-        second_bias_ty if second_has_bias and second_bias_ty is not None else output_ty
+    shb = paired and second_bias_ty is not None
+    div = [
+        *range(11),
+        *((12,) if out_features % 16 == 0 else ()),
+        *((13,) if in_features % 16 == 0 else ()),
+        *((15,) if (out_features * (2 if paired else 1)) % 16 == 0 else ()),
+    ]
+    src = ASTSource(
+        kernels.int8_gemm_splitk_kernel,
+        {
+            **_matmul_sig(
+                output_ty,
+                output_ty if bias_ty is None else bias_ty,
+                second_bias_ty if shb and second_bias_ty else output_ty,
+            ),
+            **_fill("partial_ptr done_cnt_ptr", "*i32"),
+            "split_k": "i32",
+        },
+        attrs={(i,): [["tt.divisibility", 16]] for i in div},
+        constexprs={
+            "block_m": plan.gemm_block_m,
+            "block_n": plan.gemm_block_n,
+            "block_k": plan.gemm_block_k,
+            "has_bias": bias_ty is not None,
+            "paired": paired,
+            "second_has_bias": shb,
+            "aligned_nk": out_features % plan.gemm_block_n == 0
+            and in_features % plan.gemm_block_k == 0,
+            "explicit_bias_fma": plan.gemm_explicit_bias_fma,
+            "accelerator_backend": "cuda",
+            "accumulator_seed": 0,
+        },
     )
-    matmul_attrs = _splitk_attrs(out_features, in_features, paired=paired)
     return compile_and_assert_zero_spills(
-        ASTSource(
-            kernels.int8_gemm_splitk_kernel,
-            {
-                "input_ptr": "*i8",
-                "weight_ptr": "*i8",
-                "second_weight_ptr": "*i8",
-                "partial_ptr": "*i32",
-                "done_cnt_ptr": "*i32",
-                "input_scale_ptr": "*fp32",
-                "weight_scale_ptr": "*fp32",
-                "bias_ptr": output_ty if bias_ty is None else bias_ty,
-                "second_scale_ptr": "*fp32",
-                "second_bias_ptr": second_bias_ptr,
-                "output_ptr": output_ty,
-                "m": "i32",
-                "n": "i32",
-                "k": "i32",
-                "split_k": "i32",
-                "output_row_stride": "i32",
-            },
-            attrs=matmul_attrs,
-            constexprs={
-                "block_m": plan.gemm_block_m,
-                "block_n": plan.gemm_block_n,
-                "block_k": plan.gemm_block_k,
-                "has_bias": has_bias,
-                "paired": paired,
-                "second_has_bias": second_has_bias,
-                "aligned_nk": (
-                    out_features % plan.gemm_block_n == 0 and in_features % plan.gemm_block_k == 0
-                ),
-                "explicit_bias_fma": plan.gemm_explicit_bias_fma,
-                "accelerator_backend": "cuda",
-                "accumulator_seed": 0,
-            },
-        ),
-        target,
-        {"num_warps": plan.gemm_num_warps, "num_stages": plan.gemm_num_stages},
+        src, target, {"num_warps": plan.gemm_num_warps, "num_stages": plan.gemm_num_stages}
     )
 
 
@@ -1290,60 +915,38 @@ _SPLITK_CASES = (
 
 
 @pytest.mark.parametrize(
-    ("architecture", "paired", "rows", "out_features", "in_features", "bias_ty", "second_bias_ty"),
-    arch_covering_params(
-        _SPLITK_CASES,
-        primary=120,
-        split=(89, 80),
-        canaries=[(86, _SPLITK_CASES[2])],
-    ),
+    ("architecture", "spec"),
+    [
+        *_arch_spec_params(
+            _SPLITK_CASES, primary=120, split=(89, 80), canaries=[(86, _SPLITK_CASES[2])]
+        ),
+        pytest.param(120, (False, 1, 5120, 5120, None, None), id="sm120-square-decode"),
+    ],
 )
 def test_nvidia_splitk_kernels_compile_within_resources(
-    architecture: int,
-    paired: bool,
-    rows: int,
-    out_features: int,
-    in_features: int,
-    bias_ty: str | None,
-    second_bias_ty: str | None,
+    architecture: int, spec: tuple[bool, int, int, int, str | None, str | None]
 ) -> None:
-    matmul_kernel = _compile_nvidia_splitk_kernel(
+    paired, rows, out_f, in_f, bias_ty, sec_bias_ty = spec
+    compiled = _compile_nvidia_splitk_kernel(
         architecture,
         rows=rows,
-        out_features=out_features,
-        in_features=in_features,
+        out_features=out_f,
+        in_features=in_f,
         bias_ty=bias_ty,
         paired=paired,
-        second_bias_ty=second_bias_ty if paired else None,
+        second_bias_ty=sec_bias_ty if paired else None,
     )
-    matmul_ptx = matmul_kernel.asm["ptx"]
-    assert "mma.sync" in matmul_ptx
-    if out_features % 16 == 0 and in_features % 16 == 0:
-        assert "cp.async" in matmul_ptx
-    assert matmul_kernel.metadata.shared <= 99 * 1024
-
-
-def test_sm120_square_decode_compiles_splitk() -> None:
-    matmul_kernel = _compile_nvidia_splitk_kernel(
-        120,
-        rows=1,
-        out_features=5120,
-        in_features=5120,
-    )
-    matmul_ptx = matmul_kernel.asm["ptx"]
-    assert "mma.sync" in matmul_ptx
-    assert "cp.async" in matmul_ptx
+    ptx = compiled.asm["ptx"]
+    assert "mma.sync" in ptx
+    if out_f % 16 == 0 and in_f % 16 == 0:
+        assert "cp.async" in ptx
+    assert compiled.metadata.shared <= _SHARED_MEMORY_LIMIT
 
 
 @pytest.mark.parametrize("architecture", [87, 90, 100])
 def test_nvidia_splitk_compile_rejects_unsupported_targets(architecture: int) -> None:
     with pytest.raises(ValueError, match="no optimized tuning"):
-        _compile_nvidia_splitk_kernel(
-            architecture,
-            rows=1,
-            out_features=512,
-            in_features=16384,
-        )
+        _compile_nvidia_splitk_kernel(architecture, rows=1, out_features=512, in_features=16384)
 
 
 _MULTI_PROJECTION_CONFIGS = (
@@ -1354,29 +957,25 @@ _MULTI_PROJECTION_CONFIGS = (
 )
 
 
+def _multi_proj_id(a: int, c: tuple[int, int, torch.dtype | None, bool]) -> str:
+    kind = "gemv" if c[0] <= 2 else "matmul"
+    return f"sm{a}-{kind}-m{c[0]}-p{c[1]}{'-bias' if c[2] else ''}{'' if c[3] else '-tail'}"
+
+
 @pytest.mark.parametrize(
-    ("architecture", "rows", "num_projs", "bias_dtype", "aligned_nk"),
-    arch_covering_params(
+    ("architecture", "spec"),
+    _arch_spec_params(
         _MULTI_PROJECTION_CONFIGS,
         primary=120,
         split=(89, 80),
-        canaries=[
-            (86, _MULTI_PROJECTION_CONFIGS[1]),
-            (121, _MULTI_PROJECTION_CONFIGS[2]),
-        ],
-        id_fn=lambda arch, c: (
-            f"sm{arch}-{'gemv' if c[0] <= 2 else 'matmul'}-m{c[0]}-p{c[1]}"
-            f"{'-bias' if c[2] else ''}{'' if c[3] else '-tail'}"
-        ),
+        canaries=[(86, _MULTI_PROJECTION_CONFIGS[1]), (121, _MULTI_PROJECTION_CONFIGS[2])],
+        id_fn=_multi_proj_id,
     ),
 )
 def test_nvidia_multi_projection_compiles_without_spills(
-    architecture: int,
-    rows: int,
-    num_projs: int,
-    bias_dtype: torch.dtype | None,
-    aligned_nk: bool,
+    architecture: int, spec: tuple[int, int, torch.dtype | None, bool]
 ) -> None:
+    rows, num_projs, bias_dtype, aligned_nk = spec
     compiled = int8_compile.compile_int8_multi_kernel(
         cuda_target(architecture),
         rows=rows,
@@ -1390,26 +989,6 @@ def test_nvidia_multi_projection_compiles_without_spills(
         assert "mma.sync" in compiled.asm["ptx"]
 
 
-@pytest.mark.parametrize(("architecture", "output"), _ASYNC_COPY_ARCH_OUTPUT_CASES)
-def test_async_copy_wide_128x128_swiglu_compiles_without_spills(architecture, output):
-    _assert_async_copy_swiglu_zero_spills(
-        architecture,
-        _async_copy_swiglu_source(
-            block_m=128,
-            block_n=128,
-            warps_m=2,
-            warps_n=4,
-            stages=3,
-            group_m=16,
-            output=output,
-            has_bias=True,
-            second_has_bias=True,
-            whole_k_tiles=True,
-            divisible_stride=True,
-        ),
-    )
-
-
 _ASYNC_COPY_RESIDUAL_CASES = (
     (128, 128, 3, 8, False),
     (128, 128, 3, 8, True),
@@ -1421,8 +1000,8 @@ _ASYNC_COPY_RESIDUAL_CASES = (
 
 
 @pytest.mark.parametrize(
-    ("architecture", "block_m", "block_n", "stages", "group_m", "reusable"),
-    arch_covering_params(
+    ("architecture", "spec"),
+    _arch_spec_params(
         _ASYNC_COPY_RESIDUAL_CASES,
         primary=89,
         canaries=[
@@ -1431,60 +1010,39 @@ _ASYNC_COPY_RESIDUAL_CASES = (
             (80, _ASYNC_COPY_RESIDUAL_CASES[5]),
             (86, _ASYNC_COPY_RESIDUAL_CASES[3]),
         ],
-        id_fn=lambda arch, c: f"sm{arch}-{c[0]}x{c[1]}-{'two-update' if c[4] else 'gated'}",
+        id_fn=lambda a, c: f"sm{a}-{c[0]}x{c[1]}-{'two-update' if c[4] else 'gated'}",
     ),
 )
 def test_async_copy_residual_compiles_without_spills(
-    architecture, block_m, block_n, stages, group_m, reusable
-):
-    kernel = gluon.int8_async_copy_residual_gemm_nvidia_kernel
-    warps_m, warps_n = block_m // 64, block_n // 64
-    signature = {
-        "input_ptr": "*i8",
-        "weight_ptr": "*i8",
-        "output_ptr": "*bf16",
-        "input_scale_ptr": "*fp32",
-        "weight_scale_ptr": "*fp32",
-        "bias_ptr": "*fp32",
-        "m": "i32",
-        "n": "i32",
-        "k": "i32",
-        "residual_base_ptr": "*bf16",
-        "residual_gate_ptr": "*bf16",
-        "residual_indices_ptr": "*i64",
-        "residual_reusable_gate_ptr": "*bf16",
-        "residual_row_offset": "i32",
-        "residual_gate_rows": "i32",
-        "residual_reusable_gate_rows": "i32",
-    }
-    aligned = ("input_ptr", "weight_ptr", "k")
-    compiled = compile_and_assert_zero_spills(
-        GluonASTSource(
-            kernel,
-            signature,
-            attrs={(kernel.arg_names.index(name),): [["tt.divisibility", 16]] for name in aligned},
-            constexprs={
-                "block_m": block_m,
-                "block_n": block_n,
-                "block_k": 64,
-                "stages": stages,
-                "group_m": group_m,
-                "warps_m": warps_m,
-                "warps_n": warps_n,
-                "has_bias": True,
-                "whole_k_tiles": True,
-                "residual_gate_row_stride": 4096,
-                "residual_reusable_gate_row_stride": 4096 if reusable else 0,
-                "residual_has_reusable_update": reusable,
-                "residual_python_indexing": True,
-            },
-        ),
-        cuda_target(architecture),
-        {"num_warps": warps_m * warps_n},
+    architecture: int, spec: tuple[int, int, int, int, bool]
+) -> None:
+    bm, bn, st, gm, reusable = spec
+    k = nv_kernels.int8_async_copy_residual_gemm_nvidia_kernel
+    wm, wn = bm // 64, bn // 64
+    src = GluonASTSource(
+        k,
+        {
+            **_fill("input_ptr weight_ptr", "*i8"),
+            "output_ptr": "*bf16",
+            **_fill("input_scale_ptr weight_scale_ptr bias_ptr", "*fp32"),
+            **_fill("m n k", "i32"),
+            **_residual_tail_sig("*bf16"),
+        },
+        attrs=_div16_attrs(k, ("input_ptr", "weight_ptr", "k")),
+        constexprs={
+            "block_m": bm,
+            "block_n": bn,
+            "block_k": 64,
+            "stages": st,
+            "group_m": gm,
+            "warps_m": wm,
+            "warps_n": wn,
+            "has_bias": True,
+            "whole_k_tiles": True,
+            **_residual_constexprs(4096, reusable, True),
+        },
     )
-    assert compiled.asm["cubin"]
-    assert "mma.sync" in compiled.asm["ptx"]
-    assert compiled.metadata.shared <= _SM8X_SHARED_MEMORY_LIMIT
+    _assert_gemm_zero_spills(architecture, src, {"num_warps": wm * wn})
 
 
 @pytest.mark.parametrize(
@@ -1496,33 +1054,29 @@ def test_async_copy_residual_compiles_without_spills(
         canaries=[(86, (False, True)), (121, (False, False))],
     ),
 )
-def test_sm8x_dp4a_gemv_kernels_compile_without_spills(architecture, paired, k_masked):
+def test_sm8x_dp4a_gemv_kernels_compile_without_spills(
+    architecture: int, paired: bool, k_masked: bool
+) -> None:
     target = cuda_target(architecture)
-    kernel = gemv.int8_dp4a_gemv_nvidia_kernel
-    sig = {
-        "x_u32_ptr": "*u32",
-        "w_u32_ptr": "*u32",
-        "output_ptr": "*bf16",
-        "x_scale_ptr": "*fp32",
-        "w_scale_ptr": "*fp32",
-        "bias_ptr": "*fp32",
-        "second_w_u32_ptr": "*u32",
-        "second_scale_ptr": "*fp32",
-        "second_bias_ptr": "*fp16" if paired else "*bf16",
-        "m": "i32",
-        "n": "i32",
-        "k_u32": "i32",
-        "output_row_stride": "i32",
-    }
-    attrs = {
-        (kernel.arg_names.index(name),): [["tt.divisibility", 16]]
-        for name in ("x_u32_ptr", "w_u32_ptr", "second_w_u32_ptr")
-    }
-    compiled = compile_and_assert_zero_spills(
+
+    def assert_dp4a(src: GluonASTSource) -> None:
+        c = compile_and_assert_zero_spills(src, target, {"num_warps": nv_kernels.GEMV_WARPS_N})
+        assert c.asm["cubin"]
+        assert "dp4a.s32.s32" in c.asm["ptx"]
+        assert c.metadata.shared == 0
+
+    k = nv_kernels.int8_dp4a_gemv_nvidia_kernel
+    assert_dp4a(
         GluonASTSource(
-            kernel,
-            sig,
-            attrs=attrs,
+            k,
+            {
+                **_fill("x_u32_ptr w_u32_ptr second_w_u32_ptr", "*u32"),
+                "output_ptr": "*bf16",
+                **_fill("x_scale_ptr w_scale_ptr bias_ptr second_scale_ptr", "*fp32"),
+                "second_bias_ptr": "*fp16" if paired else "*bf16",
+                **_fill("m n k_u32 output_row_stride", "i32"),
+            },
+            attrs=_div16_attrs(k, ("x_u32_ptr", "w_u32_ptr", "second_w_u32_ptr")),
             constexprs={
                 "has_bias": True,
                 "paired": paired,
@@ -1531,64 +1085,30 @@ def test_sm8x_dp4a_gemv_kernels_compile_without_spills(architecture, paired, k_m
                 "k_masked": k_masked,
                 "pdl_wait": architecture >= 120,
             },
-        ),
-        target,
-        {"num_warps": gemv.GEMV_WARPS_N},
+        )
     )
-    assert compiled.asm["cubin"]
-    assert "dp4a.s32.s32" in compiled.asm["ptx"]
-    assert compiled.metadata.shared == 0
-
     if not paired:
-        m_kern = gemv.int8_dp4a_multi_gemv_nvidia_kernel
-        m_sig = {
+        mk = nv_kernels.int8_dp4a_multi_gemv_nvidia_kernel
+        proj_tys = (("w", "*u32"), ("s", "*fp32"), ("b", "*fp32"), ("o", "*bf16"), ("n", "i32"))
+        msig = {
             "x_u32_ptr": "*u32",
             "x_scale_ptr": "*fp32",
-            "w0_ptr": "*u32",
-            "s0_ptr": "*fp32",
-            "b0_ptr": "*fp32",
-            "o0_ptr": "*bf16",
-            "n0": "i32",
-            "w1_ptr": "*u32",
-            "s1_ptr": "*fp32",
-            "b1_ptr": "*fp32",
-            "o1_ptr": "*bf16",
-            "n1": "i32",
-            "w2_ptr": "*u32",
-            "s2_ptr": "*fp32",
-            "b2_ptr": "*fp32",
-            "o2_ptr": "*bf16",
-            "n2": "i32",
-            "w3_ptr": "*u32",
-            "s3_ptr": "*fp32",
-            "b3_ptr": "*fp32",
-            "o3_ptr": "*bf16",
-            "n3": "i32",
-            "m": "i32",
-            "k_u32": "i32",
+            **_fill("m k_u32", "i32"),
+            **{f"{p}{i}{'' if p == 'n' else '_ptr'}": ty for i in range(4) for p, ty in proj_tys},
         }
-        m_attrs = {
-            (m_kern.arg_names.index(name),): [["tt.divisibility", 16]]
-            for name in ("x_u32_ptr", "w0_ptr", "w1_ptr", "w2_ptr", "w3_ptr")
-        }
-        m_compiled = compile_and_assert_zero_spills(
+        assert_dp4a(
             GluonASTSource(
-                m_kern,
-                m_sig,
-                attrs=m_attrs,
+                mk,
+                msig,
+                attrs=_div16_attrs(mk, ("x_u32_ptr", *(f"w{i}_ptr" for i in range(4)))),
                 constexprs={
                     "num_projs": 4,
                     "bias_mask": 0b1011,
                     "k_masked": k_masked,
                     "pdl_wait": architecture >= 120,
                 },
-            ),
-            target,
-            {"num_warps": gemv.GEMV_WARPS_N},
+            )
         )
-        assert m_compiled.asm["cubin"]
-        assert "dp4a.s32.s32" in m_compiled.asm["ptx"]
-        assert m_compiled.metadata.shared == 0
 
 
 _WARP32_ROTATE_QUANTIZE_CONFIGS = (
@@ -1606,142 +1126,96 @@ _WARP32_ROTATE_QUANTIZE_CONFIGS = (
 
 
 @pytest.mark.parametrize(
-    ("architecture", "chunk_size", "num_chunks", "group_size", "dtype", "activation"),
-    arch_covering_params(
-        _WARP32_ROTATE_QUANTIZE_CONFIGS,
-        primary=120,
-        canaries=[
-            (80, _WARP32_ROTATE_QUANTIZE_CONFIGS[0]),
-            (80, _WARP32_ROTATE_QUANTIZE_CONFIGS[-1]),
-            (89, _WARP32_ROTATE_QUANTIZE_CONFIGS[5]),
-            (89, _WARP32_ROTATE_QUANTIZE_CONFIGS[-1]),
-            (86, _WARP32_ROTATE_QUANTIZE_CONFIGS[-1]),
-            (121, _WARP32_ROTATE_QUANTIZE_CONFIGS[-1]),
-        ],
-        id_fn=lambda arch, c: (
-            f"sm{arch}-{c[4] or 'plain'}-{c[1]}x{c[0]}-gs{c[2]}-{c[3].lstrip('*')}"
+    ("architecture", "spec"),
+    [
+        *(
+            pytest.param(
+                a, (2048, 3, 256, "*fp16", "gelu_tanh", st, True), id=f"prep-sm{a}-static{int(st)}"
+            )
+            for a, st in arch_cases((False, True), primary=120, split=(80, 89))
         ),
-    ),
+        *_arch_spec_params(
+            [(*c, False, False) for c in _WARP32_ROTATE_QUANTIZE_CONFIGS],
+            primary=120,
+            canaries=[
+                (a, (*_WARP32_ROTATE_QUANTIZE_CONFIGS[i], False, False))
+                for a, i in ((80, 0), (80, -1), (89, 5), (89, -1), (86, -1), (121, -1))
+            ],
+            id_fn=lambda a, c: f"sm{a}-{c[4] or 'plain'}-{c[1]}x{c[0]}-gs{c[2]}-{c[3][1:]}",
+        ),
+    ],
 )
 def test_nvidia_warp32_rotate_quantize_compiles_without_spills_or_rotation_smem(
-    architecture: int,
-    chunk_size: int,
-    num_chunks: int,
-    group_size: int,
-    dtype: str,
-    activation: str | None,
+    architecture: int, spec: tuple[int, int, int, str, str | None, bool, bool]
 ) -> None:
     """Audit warp32 shfl.sync.bfly.b32 ConvRot inside convrot_int8_rotate_quantize_rows_kernel."""
-    source = ASTSource(
-        kernels_weights.convrot_int8_rotate_quantize_rows_kernel,
-        {
-            "x_ptr": dtype,
-            "q_ptr": "*i8",
-            "scale_ptr": "*fp32",
-            "row_width": "i32",
-            "gate_bound": "fp32",
-            "up_bound": "fp32",
-            "gate_alpha": "fp32",
-            "up_bias": "fp32",
-            "input_softcap": "fp32",
-        },
-        constexprs={
-            "chunk_size": chunk_size,
-            "num_chunks": num_chunks,
-            "group_size": group_size,
-            "activation_fn": activation,
-            "accelerator_backend": "cuda",
-            "static_scale_ptr": None,
-            "up_first": False,
-            "is_clamped": False,
-            "has_affine": False,
-            "has_softcap": False,
-            "rows": None,
-            "pdl_launch_dependents": architecture >= 100,
-        },
-        attrs={(0,): [["tt.divisibility", 16]], (1,): [["tt.divisibility", 16]]},
+    chunk_size, num_chunks, group_size, dtype, activation, static, check_plan = spec
+    if check_plan:
+        plan = nvidia_backend.BACKEND.select_execution_plan(
+            AcceleratorTarget("cuda", f"sm{architecture}"), in_features=5376
+        )
+        assert plan.fused_num_warps == chunk_size // 256
+    src = _rotate_quantize_rows_source(
+        architecture,
+        dtype=dtype,
+        chunk_size=chunk_size,
+        num_chunks=num_chunks,
+        group_size=group_size,
+        activation=activation,
+        static=static,
     )
     compiled = compile_and_assert_zero_spills(
-        source,
-        cuda_target(architecture),
-        {"num_warps": chunk_size // 256},
+        src, cuda_target(architecture), {"num_warps": chunk_size // 256}
     )
-    assert compiled.asm["cubin"]
-    assert "shfl.sync.bfly.b32" in compiled.asm["ptx"]
-    assert ("griddepcontrol.launch_dependents" in compiled.asm["ptx"]) is (architecture >= 100)
-    assert "sizePerThread = [1], threadsPerWarp = [32]" in compiled.asm["ttgir"]
-    assert compiled.metadata.shared <= 64
+    _assert_warp32_prep(compiled, architecture, static=static)
+
+
+def _norm_case(
+    g: int, k: int, dtype: str, true_flags: str, **ov: object
+) -> tuple[int, int, int, str, dict[str, object]]:
+    return (g, k, 256, dtype, {**_fill(true_flags, True), **ov})
 
 
 _WARP32_FUSED_NORM_CASES = (
-    (
-        1,
-        2048,
-        256,
-        "*bf16",
-        {
-            "has_residual": True,
-            "has_rms_norm": True,
-            "has_norm_weight": True,
-            "has_norm_out": True,
-        },
+    _norm_case(1, 2048, "*bf16", "has_residual has_rms_norm has_norm_weight has_norm_out"),
+    _norm_case(
+        1, 4096, "*fp16", "has_residual has_rms_norm has_norm_weight has_norm_weight_offset"
     ),
-    (
-        1,
-        4096,
-        256,
-        "*fp16",
-        {
-            "has_residual": True,
-            "has_rms_norm": True,
-            "has_norm_weight": True,
-            "has_norm_weight_offset": True,
-        },
-    ),
-    (
+    _norm_case(
         32,
         128,
-        256,
         "*bf16",
-        {
-            "has_rms_norm": True,
-            "has_norm_weight": True,
-            "is_grouped_weight": True,
-            "grouped_in_row": True,
-            "has_norm_gate": True,
-        },
+        "has_rms_norm has_norm_weight is_grouped_weight grouped_in_row has_norm_gate",
     ),
-    (
+    _norm_case(
         1,
         4096,
-        256,
         "*bf16",
-        {
-            "has_rms_norm": False,
-            "has_norm_gate": True,
-            "gate_is_sigmoid": True,
-            "gate_broadcast_width": 128,
-            "has_static_scale": True,
-        },
+        "has_norm_gate gate_is_sigmoid has_static_scale",
+        has_rms_norm=False,
+        gate_broadcast_width=128,
     ),
-    (
-        1,
-        2048,
-        256,
-        "*bf16",
-        {
-            "has_residual": True,
-            "has_rms_norm": True,
-            "has_norm_weight": True,
-            "single_pass": False,
-        },
-    ),
+    _norm_case(1, 2048, "*bf16", "has_residual has_rms_norm has_norm_weight", single_pass=False),
 )
+_FUSED_NORM_DEFAULTS: dict[str, object] = {
+    **_fill(
+        "has_residual has_rms_norm has_norm_weight is_grouped_weight grouped_in_row "
+        "has_norm_weight_offset has_norm_gate gate_is_sigmoid has_norm_out "
+        "has_static_scale reciprocal_scale",
+        False,
+    ),
+    "norm_before_gate": True,
+    "single_pass": True,
+    "accelerator_backend": "cuda",
+    "all_row_contiguous": True,
+    "gate_broadcast_width": 1,
+    "use_warp32": True,
+}
 
 
 @pytest.mark.parametrize(
-    ("architecture", "block_g", "block_k", "group_size", "dtype", "flags"),
-    arch_covering_params(
+    ("architecture", "spec"),
+    _arch_spec_params(
         _WARP32_FUSED_NORM_CASES,
         primary=120,
         canaries=[
@@ -1756,84 +1230,39 @@ _WARP32_FUSED_NORM_CASES = (
     ),
 )
 def test_nvidia_warp32_fused_norm_prepare_compiles_without_spills_or_rotation_smem(
-    architecture: int,
-    block_g: int,
-    block_k: int,
-    group_size: int,
-    dtype: str,
-    flags: dict[str, object],
+    architecture: int, spec: tuple[int, int, int, str, dict[str, object]]
 ) -> None:
     """Audit warp32 shfl.sync.bfly.b32 in convrot_int8_rms_norm_rotate_quantize_rows_kernel."""
-    constexprs: dict[str, object] = {
-        "group_size": group_size,
-        "has_residual": False,
-        "has_rms_norm": False,
-        "has_norm_weight": False,
-        "is_grouped_weight": False,
-        "grouped_in_row": False,
-        "has_norm_weight_offset": False,
-        "has_norm_gate": False,
-        "gate_is_sigmoid": False,
-        "norm_before_gate": True,
-        "has_norm_out": False,
-        "has_static_scale": False,
-        "single_pass": True,
-        "block_g": block_g,
-        "block_k": block_k,
-        "accelerator_backend": "cuda",
-        "reciprocal_scale": False,
-        "all_row_contiguous": True,
-        "gate_broadcast_width": 1,
-        "use_warp32": True,
+    bg, bk, gs, dtype, flags = spec
+    ce: dict[str, object] = {
+        **_FUSED_NORM_DEFAULTS,
+        "group_size": gs,
+        "block_g": bg,
+        "block_k": bk,
         "pdl_launch_dependents": architecture >= 100,
         **flags,
     }
-    has_in = bool(constexprs["has_residual"]) and not bool(constexprs["is_grouped_weight"])
-    constexprs.update(
-        {
-            "has_input_norm": has_in,
-            "has_input_norm_weight": has_in,
-        }
-    )
-    source = ASTSource(
+    has_in = bool(ce["has_residual"]) and not bool(ce["is_grouped_weight"])
+    ce.update({"has_input_norm": has_in, "has_input_norm_weight": has_in})
+    src = ASTSource(
         kernels_weights.convrot_int8_rms_norm_rotate_quantize_rows_kernel,
         {
             "x_ptr": dtype,
-            "res_ptr": dtype if constexprs["has_residual"] else "*i8",
-            "w_ptr": dtype,
-            "gate_ptr": dtype,
-            "norm_out_ptr": dtype if constexprs["has_norm_out"] else "*i8",
+            "res_ptr": dtype if ce["has_residual"] else "*i8",
+            **_fill("w_ptr gate_ptr in_w_ptr", dtype),
+            "norm_out_ptr": dtype if ce["has_norm_out"] else "*i8",
             "q_ptr": "*i8",
-            "scale_ptr": "*fp32",
-            "static_scale_ptr": "*fp32",
-            "rows": "i32",
-            "row_width": "i32",
-            "num_groups": "i32",
-            "group_dim": "i32",
-            "sx_row": "i32",
-            "sr_row": "i32",
-            "sw_group": "i32",
-            "sw": "i32",
-            "sg_row": "i32",
-            "sn_row": "i32",
-            "eps": "fp32",
-            "weight_offset": "fp32",
-            "in_w_ptr": dtype,
-            "in_sw": "i32",
-            "in_eps": "fp32",
-            "in_weight_offset": "fp32",
+            **_fill("scale_ptr static_scale_ptr", "*fp32"),
+            **_fill(
+                "rows row_width num_groups group_dim sx_row sr_row sw_group sw sg_row sn_row in_sw",
+                "i32",
+            ),
+            **_fill("eps weight_offset in_eps in_weight_offset", "fp32"),
         },
-        constexprs=constexprs,
+        constexprs=ce,
         attrs={(i,): [["tt.divisibility", 16]] for i in (*range(8), 20)},
     )
-    tile_elems = block_g * block_k
     compiled = compile_and_assert_zero_spills(
-        source,
-        cuda_target(architecture),
-        {"num_warps": tile_elems // 256},
+        src, cuda_target(architecture), {"num_warps": (bg * bk) // 256}
     )
-    assert compiled.asm["cubin"]
-    assert "shfl.sync.bfly.b32" in compiled.asm["ptx"]
-    assert ("griddepcontrol.launch_dependents" in compiled.asm["ptx"]) is (architecture >= 100)
-    assert "sizePerThread = [1], threadsPerWarp = [32]" in compiled.asm["ttgir"]
-    assert compiled.metadata.shared <= 64
+    _assert_warp32_prep(compiled, architecture)
