@@ -1,5 +1,8 @@
 """Tests for shared accelerator gates and hardware-probe test helpers."""
 
+import subprocess
+import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -47,8 +50,8 @@ def test_sm120_gate_distinguishes_rocm_from_cuda(monkeypatch, hip):
     ],
 )
 def test_sm80_plus_gate_checks_capability(monkeypatch, capability, expected):
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     mock_cuda_target(monkeypatch, capability)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     assert sm80_plus_available() is expected
 
 
@@ -101,6 +104,30 @@ def test_forbid_device_probes_and_triton_driver_mock(monkeypatch):
     assert (target.backend, target.arch) == ("cuda", 120)
     with torch.cuda.device(torch.device("cuda:1")):
         pass
+
+
+@pytest.mark.parametrize("helper", ["forbid_device_probes", "mock_cuda_target", "mock_rocm_target"])
+def test_probe_mocks_do_not_poison_dynamo_trace_rules(helper: str) -> None:
+    """Priming trace_rules before mocking torch.cuda.* keeps Dynamo lookup intact in fresh procs."""
+    tests_dir = Path(__file__).resolve().parent
+    script = (
+        f"import sys; sys.path.insert(0, {str(tests_dir)!r}); "
+        "import pytest, torch; "
+        "import _accelerators as acc; "
+        "mp = pytest.MonkeyPatch(); "
+        f"getattr(acc, {helper!r})(mp); "
+        "from torch._subclasses.fake_tensor import FakeTensorMode; "
+        "FakeTensorMode(); "
+        "mp.undo(); "
+        "import torch._dynamo.trace_rules as tr; "
+        "cap = tr.lookup(torch.cuda.get_device_capability).__name__; "
+        "props = tr.lookup(torch.cuda.get_device_properties).__name__; "
+        "assert (cap, props) == ('TorchInGraphFunctionVariable', 'TorchInGraphFunctionVariable')"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script], check=False, capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
 
 
 def test_capture_triton_launches_chains_nests_and_cleans_up_on_error() -> None:

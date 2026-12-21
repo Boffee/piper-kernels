@@ -17,6 +17,12 @@ and **AMD RDNA4 (`gfx1200`/`gfx1201`)** on Linux and 64-bit Windows.
   calibration.
 - No datacenter (`sm90`/`sm100`) or legacy (`sm75`/`gfx9xx`/`gfx11xx`) targets, no CPU
   compute fallbacks (raise `ValueError` before mutating), and no Inductor FX passes.
+- **Zero status-quo bias (end-state clarity > small diffs):** Existing code has zero
+  presumption of being right. Unless a constraint (such as a Triton/PTX/ROCm quirk) is
+  explicitly documented, if code you touch isn't immediately, obviously clean at a glance,
+  treat it as broken design—never rationalize or patch around it. Rewriting is near-free
+  and verified by CI; tear out and replace weak designs cleanly within your task's scope
+  rather than settling for minimal diffs.
 - Pre-1.0: delete superseded code in the same PR; prefer concrete single-owner interfaces
   and one canonical knob per concept—no legacy shims, proxy wrappers, or redundant fallbacks.
 - Structural boundaries (4-layer DAG, 7 public `__init__.py` surfaces, feature fire doors,
@@ -27,6 +33,7 @@ and **AMD RDNA4 (`gfx1200`/`gfx1201`)** on Linux and 64-bit Windows.
 
 Pause and discuss tradeoffs with the user before:
 
+- breaking public API signatures, `custom_op` schemas, or quantized weight storage formats,
 - widening a public or shared `L0`/core interface to accommodate one op's or vendor's quirk,
 - adding a new `custom_op` (when parameterizing an existing one might work) or a dual
   runtime fallback path,

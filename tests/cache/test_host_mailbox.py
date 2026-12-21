@@ -1361,21 +1361,56 @@ def test_host_mailbox_exchange_unsupported_gpu_preserves_version(
 
     mock_cuda_target(monkeypatch, (7, 5))
     for num_ops, f_ids, slots in cases:
-        _expect_error(
-            "unsupported accelerator",
-            lambda n=num_ops, f=f_ids, s=slots: cache_exchange_slabs_(
-                [slab], mb, num_ops=n, fetch_items=f, slots=s
-            ),
-        )
+
+        def _call(
+            n: torch.Tensor = num_ops, f: torch.Tensor = f_ids, s: torch.Tensor = slots
+        ) -> None:
+            cache_exchange_slabs_([slab], mb, num_ops=n, fetch_items=f, slots=s)
+
+        _expect_error("unsupported accelerator", _call)
+        with torch.inference_mode():
+            _expect_error("unsupported accelerator", _call)
         assert [t._version for t in watched] == versions
         for t, snap in zip(watched, snaps, strict=True):
             assert torch.equal(t, snap)
 
     probe = forbid_device_probes(monkeypatch)
-    _expect_error(
-        "num_ops must be on cuda:0, got meta",
-        lambda: cache_exchange_slabs_([slab], mb, num_ops=_meta((1,)), fetch_items=_meta((2,))),
+    mixed_calls: tuple[tuple[str, Callable[[], object]], ...] = (
+        (
+            f"num_ops must be on {slab.device}, got meta",
+            lambda: cache_exchange_slabs_([slab], mb, num_ops=_meta((1,)), fetch_items=_meta((2,))),
+        ),
+        (
+            f"ring_ptr must be on meta, got {mb.device}",
+            lambda: cache_exchange_slabs_(
+                [_meta((4, 128), torch.uint8)],
+                mb,
+                num_ops=_meta((1,)),
+                fetch_items=_meta((2,)),
+            ),
+        ),
     )
+    for pattern, fn in mixed_calls:
+        _expect_error(pattern, fn)
+        with torch.inference_mode():
+            _expect_error(pattern, fn)
+        assert [t._version for t in watched] == versions
+        for t, snap in zip(watched, snaps, strict=True):
+            assert torch.equal(t, snap)
     probe.assert_not_called()
+
+    monkeypatch.undo()
+    with torch.inference_mode():
+        _expect_error(
+            "fetch_items must be a torch.Tensor",
+            lambda: cache_exchange_slabs_(
+                [slab],
+                mb,
+                num_ops=_int32([1]),
+                fetch_items="bad",  # type: ignore[arg-type]
+            ),
+            exc=TypeError,
+        )
+    assert [t._version for t in watched] == versions
     for t, snap in zip(watched, snaps, strict=True):
         assert torch.equal(t, snap)
