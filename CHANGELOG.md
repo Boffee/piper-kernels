@@ -5,6 +5,8 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ## [Unreleased]
 
+## [0.10.1] - 2026-12-20
+
 ### Added
 
 - `piper_kernels.cache` (#821): added `SlotDirectory.invalidate_(items)` for step-boundary,
@@ -3132,7 +3134,8 @@ RDNA4.
 - Initial ConvRot INT8 tensor, reference implementation, Triton backend, and in-place
   low-rank update support.
 
-[Unreleased]: https://github.com/Boffee/piper-kernels/compare/v0.10.0...HEAD
+[Unreleased]: https://github.com/Boffee/piper-kernels/compare/v0.10.1...HEAD
+[0.10.1]: https://github.com/Boffee/piper-kernels/compare/v0.10.0...v0.10.1
 [0.10.0]: https://github.com/Boffee/piper-kernels/compare/v0.10.0rc11...v0.10.0
 [0.10.0rc11]: https://github.com/Boffee/piper-kernels/compare/v0.10.0rc10...v0.10.0rc11
 [0.10.0rc10]: https://github.com/Boffee/piper-kernels/compare/v0.10.0rc9...v0.10.0rc10
