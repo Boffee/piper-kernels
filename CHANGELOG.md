@@ -5,6 +5,16 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ## [Unreleased]
 
+### Added
+
+- `piper_kernels.ops`: added optional `prepare_for=` to `grouped_dynamic_conv1d`
+  (`piper_kernels::grouped_dynamic_conv1d` and `piper_kernels::grouped_dynamic_conv1d_residual_`),
+  fusing ConvRot Hadamard rotation and dynamic/static INT8 activation quantization directly into
+  the conv (+ optional residual + RMSNorm) row kernel (including a 0 B rotation LDS 2-chunk warp32
+  single-pass path for `4096 < channels <= 8192` such as Muse Glimmer 1.5's `H = 6656`,
+  ~1.37–1.49× faster than unfused conv+norm+`prepare_input` on RX 9070 XT) and returning a
+  `PreparedActivation` for 2-D/3-D ConvRot or unquantized downstream weights.
+
 ### Changed
 
 - `piper_kernels.ops`: fixed the AMD RDNA4 (`gfx1200`/`gfx1201`) Trellis W8A8 WMMA `block_n`

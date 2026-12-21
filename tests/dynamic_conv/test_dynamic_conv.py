@@ -5,13 +5,22 @@ from __future__ import annotations
 import pytest
 import torch
 from _accelerators import mock_cuda_target, rdna4_available, sm80_plus_available
+from _trellis_fixtures import make_trellis_2d
 from _triton_inspection import capture_triton_launches
 from torch._dynamo.testing import CompileCounterWithBackend
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.autograd import forward_ad
 
-from piper_kernels.ops import Norm, grouped_dynamic_conv1d, rms_norm
+from piper_kernels.ops import (
+    Norm,
+    PreparedActivation,
+    grouped_dynamic_conv1d,
+    linear,
+    prepare_input,
+    rms_norm,
+)
 from piper_kernels.ops._dynamic_conv.reference import grouped_dynamic_conv1d_reference
+from piper_kernels.weights import ConvRotInt8Tensor
 
 _GPU_REQUIRED_SKIP = pytest.mark.skipif(
     not (sm80_plus_available() or rdna4_available()),
@@ -77,6 +86,21 @@ def test_grouped_dynamic_conv1d_cpu_rejected_without_mutating_residual() -> None
 
     with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
         grouped_dynamic_conv1d(x, base, delta, block_size=16, residual=res)
+    assert torch.equal(res, res_orig)
+
+    w_cpu = torch.randn((32, 64), dtype=torch.bfloat16, device="cpu")
+    ver_before = res._version
+    with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
+        grouped_dynamic_conv1d(x, base, delta, block_size=16, residual=res, prepare_for=w_cpu)
+    assert res._version == ver_before
+    assert torch.equal(res, res_orig)
+
+    # Direct custom_op rejection must also preserve residual._version before ADInplaceOrView.
+    with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
+        torch.ops.piper_kernels.grouped_dynamic_conv1d_residual_(
+            x, base, delta, res, 16, None, None, 0.0, 0, None
+        )
+    assert res._version == ver_before
     assert torch.equal(res, res_orig)
 
 
@@ -165,14 +189,76 @@ def test_grouped_dynamic_conv1d_validation_errors_on_meta() -> None:
             None,
             1.0,
         )
+    with pytest.raises(TypeError, match=r"prepare_for must be a torch\.Tensor"):
+        grouped_dynamic_conv1d(x, base, delta, block_size=16, prepare_for="bad")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="prepare_for weight must be 2-D"):
+        grouped_dynamic_conv1d(
+            x,
+            base,
+            delta,
+            block_size=16,
+            prepare_for=torch.empty((64,), dtype=torch.bfloat16, device="meta"),
+        )
+    with pytest.raises(ValueError, match="prepare_for weight dtype"):
+        grouped_dynamic_conv1d(
+            x,
+            base,
+            delta,
+            block_size=16,
+            prepare_for=torch.empty((32, 64), dtype=torch.float16, device="meta"),
+        )
+    with pytest.raises(ValueError, match="prepare_for weight in_features"):
+        grouped_dynamic_conv1d(
+            x,
+            base,
+            delta,
+            block_size=16,
+            prepare_for=torch.empty((32, 32), dtype=torch.bfloat16, device="meta"),
+        )
+    with pytest.raises(ValueError, match="divisible by convrot_group_size"):
+        torch.ops.piper_kernels.grouped_dynamic_conv1d(
+            x, base, delta, 16, None, None, 0.0, 256, None
+        )
+    with pytest.raises(ValueError, match="convrot_input_scale requires convrot_group_size"):
+        torch.ops.piper_kernels.grouped_dynamic_conv1d(
+            x,
+            base,
+            delta,
+            16,
+            None,
+            None,
+            0.0,
+            0,
+            torch.empty((), dtype=torch.float32, device="meta"),
+        )
+    with pytest.raises(ValueError, match="negated or conjugated"):
+        grouped_dynamic_conv1d(torch._neg_view(x), base, delta, block_size=16)
 
 
 def test_grouped_dynamic_conv1d_rejects_autograd_and_aliasing() -> None:
     x = torch.randn((16, 64), dtype=torch.bfloat16, device="meta", requires_grad=True)
     base = torch.empty((2, 64), dtype=torch.bfloat16, device="meta")
     delta = torch.empty((16, 2, 4), dtype=torch.bfloat16, device="meta")
+    res_grad = torch.empty((16, 64), dtype=torch.bfloat16, device="meta", requires_grad=True)
     with pytest.raises(RuntimeError, match="inference-only"):
         grouped_dynamic_conv1d(x, base, delta, block_size=16)
+    with pytest.raises(RuntimeError, match="inference-only"):
+        torch.ops.piper_kernels.grouped_dynamic_conv1d(
+            x, base, delta, 16, None, None, 0.0, 64, None
+        )
+    with pytest.raises(RuntimeError, match="inference-only"):
+        torch.ops.piper_kernels.grouped_dynamic_conv1d_residual_(
+            torch.empty((16, 64), dtype=torch.bfloat16, device="meta"),
+            base,
+            delta,
+            res_grad,
+            16,
+            None,
+            None,
+            0.0,
+            64,
+            None,
+        )
 
     x_plain = torch.empty((16, 64), dtype=torch.bfloat16, device="meta")
     with forward_ad.dual_level():
@@ -194,6 +280,26 @@ def test_grouped_dynamic_conv1d_rejects_autograd_and_aliasing() -> None:
                 fdelta,
                 block_size=16,
                 residual=torch.empty((1, 64), dtype=torch.bfloat16, device="cuda").expand(16, 64),
+            )
+        w_grad = torch.empty((32, 64), dtype=torch.bfloat16, device="cuda", requires_grad=True)
+        with pytest.raises(RuntimeError, match="inference-only"):
+            grouped_dynamic_conv1d(fx, fbase, fdelta, block_size=16, prepare_for=w_grad)
+        fres_fp32 = torch.empty((16, 64), dtype=torch.float32, device="cuda")
+        fx_fp32 = torch.empty((16, 64), dtype=torch.float32, device="cuda")
+        fbase_fp32 = torch.empty((2, 64), dtype=torch.float32, device="cuda")
+        fdelta_fp32 = torch.empty((16, 2, 4), dtype=torch.float32, device="cuda")
+        with pytest.raises(ValueError, match="residual must be disjoint from convrot_input_scale"):
+            torch.ops.piper_kernels.grouped_dynamic_conv1d_residual_(
+                fx_fp32,
+                fbase_fp32,
+                fdelta_fp32,
+                fres_fp32,
+                16,
+                None,
+                None,
+                0.0,
+                64,
+                fres_fp32[0, 0],
             )
 
 
@@ -240,9 +346,103 @@ def test_grouped_dynamic_conv1d_meta_and_fake_tensor_modes() -> None:
         assert out is not fres
 
 
+def test_grouped_dynamic_conv1d_prepare_for_meta_and_fake_tensor() -> None:
+    for shape, bs in (((32, 128), 16), ((2, 16, 128), None)):
+        x = torch.empty(shape, dtype=torch.bfloat16, device="meta")
+        base = torch.empty((2, 128), dtype=torch.float32, device="meta")
+        delta = torch.empty((*shape[:-1], 2, 8), dtype=torch.bfloat16, device="meta")
+        res = torch.empty_like(x)
+        w = torch.empty((128,), dtype=torch.bfloat16, device="meta")
+        w_meta_i8 = ConvRotInt8Tensor(
+            torch.empty((32, 128), dtype=torch.int8, device="meta"),
+            torch.empty((32, 1), dtype=torch.float32, device="meta"),
+            64,
+            torch.bfloat16,
+        )
+        prep_meta = grouped_dynamic_conv1d(
+            x, base, delta, block_size=bs, residual=res, norm=Norm.rms(w), prepare_for=w_meta_i8
+        )
+        assert isinstance(prep_meta, PreparedActivation)
+        assert prep_meta.format == "convrot_int8"
+        assert prep_meta.data.shape == shape
+        assert prep_meta.data.dtype is torch.int8
+        assert prep_meta.scale is not None
+        assert prep_meta.scale.shape == shape[:-1]
+
+        w_meta_unq = torch.empty((32, 128), dtype=torch.bfloat16, device="meta")
+        prep_meta_unq = grouped_dynamic_conv1d(
+            x, base, delta, block_size=bs, residual=res, prepare_for=w_meta_unq
+        )
+        assert prep_meta_unq.format == "unquantized"
+        assert prep_meta_unq.data.shape == shape
+        assert prep_meta_unq.data is not res
+
+    with FakeTensorMode():
+        fx = torch.empty((32, 6656), dtype=torch.bfloat16, device="cuda")
+        fbase = torch.empty((2, 6656), dtype=torch.bfloat16, device="cuda")
+        fdelta = torch.empty((32, 2, 416), dtype=torch.bfloat16, device="cuda")
+        fres = torch.empty_like(fx)
+        fw = torch.empty((6656,), dtype=torch.bfloat16, device="cuda")
+        w_unq = torch.empty((32, 6656), dtype=torch.bfloat16, device="cuda")
+        p_unq = grouped_dynamic_conv1d(fx, fbase, fdelta, block_size=16, prepare_for=w_unq)
+        assert isinstance(p_unq, PreparedActivation)
+        assert p_unq.format == "unquantized"
+        assert p_unq.data.shape == fx.shape
+
+        w_i8 = ConvRotInt8Tensor(
+            torch.empty((32, 6656), dtype=torch.int8, device="cuda"),
+            torch.empty((32, 1), dtype=torch.float32, device="cuda"),
+            256,
+            torch.bfloat16,
+            act_per_tensor_scale=torch.empty((), dtype=torch.float32, device="cuda"),
+        )
+        p_i8 = grouped_dynamic_conv1d(
+            fx, fbase, fdelta, block_size=16, residual=fres, norm=Norm.rms(fw), prepare_for=w_i8
+        )
+        assert isinstance(p_i8, PreparedActivation)
+        assert p_i8.format == "convrot_int8"
+        assert p_i8.data.shape == fx.shape
+        assert p_i8.data.dtype is torch.int8
+        assert p_i8.scale is not None
+        assert p_i8.scale.shape == (32,)
+        assert p_i8.group_size == 256
+        assert p_i8.input_scale_source is w_i8.act_per_tensor_scale
+
+        w_moe = ConvRotInt8Tensor(
+            torch.empty((4, 32, 6656), dtype=torch.int8, device="cuda"),
+            torch.empty((4, 32, 1), dtype=torch.float32, device="cuda"),
+            64,
+            torch.bfloat16,
+        )
+        p_moe = grouped_dynamic_conv1d(fx, fbase, fdelta, block_size=16, prepare_for=w_moe)
+        assert p_moe.format == "convrot_int8"
+        assert p_moe.group_size == 64
+
+
 # ---------------------------------------------------------------------------
 # GPU numerical parity, layout, epilogue, opcheck, compile, and graph tests
 # ---------------------------------------------------------------------------
+
+
+def _assert_convrot_prepared_close(
+    got: PreparedActivation,
+    ref: PreparedActivation,
+    *,
+    shape: tuple[int, ...],
+    group_size: int,
+) -> None:
+    assert isinstance(got, PreparedActivation)
+    assert got.format == "convrot_int8"
+    assert got.group_size == group_size
+    assert got.data.shape == shape
+    assert got.data.dtype is torch.int8
+    assert got.scale is not None
+    assert ref.scale is not None
+    assert got.scale.shape == shape[:-1]
+    assert got.scale.dtype is torch.float32
+    torch.testing.assert_close(got.scale, ref.scale, atol=1e-4, rtol=1e-4)
+    if got.data.numel() > 0:
+        assert (got.data.to(torch.int16) - ref.data.to(torch.int16)).abs().max().item() <= 1
 
 
 @_GPU_REQUIRED
@@ -298,7 +498,7 @@ def test_grouped_dynamic_conv1d_gpu_matches_reference_all_modes(
     )
     torch.testing.assert_close(y_n, y_n_ref, atol=atol, rtol=rtol)
     if x.numel() > 0:
-        assert launched == ["dynamic_conv1d_norm_kernel"]
+        assert launched == ["dynamic_conv1d_row_kernel"]
 
     # 3. Conv + in-place residual (no norm)
     res_init = (torch.randn(shape, dtype=torch.float32) * 0.3).to(device=device, dtype=dtype)
@@ -329,7 +529,7 @@ def test_grouped_dynamic_conv1d_gpu_matches_reference_all_modes(
     torch.testing.assert_close(res_gpu2, res_ref2, atol=atol, rtol=rtol)
     torch.testing.assert_close(y_rn, y_rn_ref, atol=atol, rtol=rtol)
     if x.numel() > 0:
-        assert launched == ["dynamic_conv1d_norm_kernel"]
+        assert launched == ["dynamic_conv1d_row_kernel"]
 
 
 @_GPU_REQUIRED
@@ -524,34 +724,42 @@ def test_grouped_dynamic_conv1d_opcheck_and_compile() -> None:
 
 
 @_GPU_REQUIRED
-def test_grouped_dynamic_conv1d_gpu_graph_capture_and_replay() -> None:
+@pytest.mark.parametrize(("shape", "use_prepare_for"), [((32, 256), False), ((16, 6656), True)])
+def test_grouped_dynamic_conv1d_gpu_graph_capture_and_replay(
+    shape: tuple[int, ...],
+    use_prepare_for: bool,
+) -> None:
     device = _gpu_device()
     dtype = torch.bfloat16
+    channels = shape[-1]
     x, base, delta = _make_inputs(
-        (32, 256), kernel_size=2, group_size=16, dtype=dtype, device=device, seed=19
+        shape, kernel_size=2, group_size=16, dtype=dtype, device=device, seed=19
     )
-    w = torch.ones((256,), device=device, dtype=dtype)
+    w = torch.ones((channels,), device=device, dtype=dtype)
     res = torch.randn_like(x) * 0.2
     norm_spec = Norm.rms(w, eps=1e-5, weight_offset=0.5)
+    w_lin = (
+        ConvRotInt8Tensor.from_hp(
+            torch.randn((256, channels), device=device, dtype=dtype) * 0.1, group_size=256
+        )
+        if use_prepare_for
+        else None
+    )
 
-    gx = x.clone()
-    gdelta = delta.clone()
-    gres = res.clone()
-    # Warm up Triton compilation outside capture.
+    gx, gdelta, gres = x.clone(), delta.clone(), res.clone()
     _ = grouped_dynamic_conv1d(
-        gx, base, gdelta, block_size=16, residual=gres.clone(), norm=norm_spec
+        gx, base, gdelta, block_size=16, residual=gres.clone(), norm=norm_spec, prepare_for=w_lin
     )
     torch.cuda.synchronize(device)
 
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         gout = grouped_dynamic_conv1d(
-            gx, base, gdelta, block_size=16, residual=gres, norm=norm_spec
+            gx, base, gdelta, block_size=16, residual=gres, norm=norm_spec, prepare_for=w_lin
         )
 
-    # Replay with freshly copied inputs and verify bit-exact match against eager.
     x_new, _, d_new = _make_inputs(
-        (32, 256), kernel_size=2, group_size=16, dtype=dtype, device=device, seed=99
+        shape, kernel_size=2, group_size=16, dtype=dtype, device=device, seed=99
     )
     res_new = torch.randn_like(x_new) * 0.3
     gx.copy_(x_new)
@@ -562,10 +770,18 @@ def test_grouped_dynamic_conv1d_gpu_graph_capture_and_replay() -> None:
 
     res_eager = res_new.clone()
     out_eager = grouped_dynamic_conv1d(
-        x_new, base, d_new, block_size=16, residual=res_eager, norm=norm_spec
+        x_new, base, d_new, block_size=16, residual=res_eager, norm=norm_spec, prepare_for=w_lin
     )
     torch.testing.assert_close(gres, res_eager, atol=0.0, rtol=0.0)
-    torch.testing.assert_close(gout, out_eager, atol=0.0, rtol=0.0)
+    if isinstance(gout, PreparedActivation):
+        assert isinstance(out_eager, PreparedActivation)
+        assert torch.equal(gout.data, out_eager.data)
+        assert gout.scale is not None
+        assert out_eager.scale is not None
+        torch.testing.assert_close(gout.scale, out_eager.scale, atol=0.0, rtol=0.0)
+    else:
+        assert isinstance(out_eager, torch.Tensor)
+        torch.testing.assert_close(gout, out_eager, atol=0.0, rtol=0.0)
 
 
 @_GPU_REQUIRED
@@ -581,9 +797,370 @@ def test_grouped_dynamic_conv1d_unsupported_gpu_preserves_residual_version(
         res = torch.full(shape, 3.5, device=device, dtype=torch.bfloat16)
         cases.append((x, base, delta, res, res.clone(), res._version))
 
+    w_i8 = ConvRotInt8Tensor(
+        torch.empty((32, 64), dtype=torch.int8, device=device),
+        torch.empty((32, 1), dtype=torch.float32, device=device),
+        64,
+        torch.bfloat16,
+    )
     mock_cuda_target(monkeypatch, (7, 5))
     for x, base, delta, res, res_before, ver_before in cases:
         with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
             grouped_dynamic_conv1d(x, base, delta, block_size=8, residual=res)
         assert res._version == ver_before
         assert torch.equal(res, res_before)
+        with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
+            grouped_dynamic_conv1d(x, base, delta, block_size=8, residual=res, prepare_for=w_i8)
+        assert res._version == ver_before
+        assert torch.equal(res, res_before)
+        with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
+            torch.ops.piper_kernels.grouped_dynamic_conv1d_residual_(
+                x, base, delta, res, 8, None, None, 0.0, 64, None, False
+            )
+        assert res._version == ver_before
+        assert torch.equal(res, res_before)
+
+
+def _assert_convrot_prepared_close(
+    got: PreparedActivation,
+    ref: PreparedActivation,
+    *,
+    shape: tuple[int, ...],
+    group_size: int,
+) -> None:
+    assert isinstance(got, PreparedActivation)
+    assert got.format == "convrot_int8"
+    assert got.group_size == group_size
+    assert got.data.shape == shape
+    assert got.data.dtype is torch.int8
+    assert got.scale is not None
+    assert ref.scale is not None
+    assert got.scale.shape == shape[:-1]
+    assert got.scale.dtype is torch.float32
+    torch.testing.assert_close(got.scale, ref.scale, atol=1e-4, rtol=1e-4)
+    if got.data.numel() > 0:
+        assert (got.data.to(torch.int16) - ref.data.to(torch.int16)).abs().max().item() <= 1
+
+
+@_GPU_REQUIRED
+@pytest.mark.parametrize(
+    ("shape", "block_size", "convrot_gs", "dtype", "weight_kind"),
+    [
+        # Non-warp32 single-pass (H=128)
+        ((16, 128), 16, 64, torch.bfloat16, "int8_dyn"),
+        # 1-warp warp32 single-pass (H=256)
+        ((16, 256), 16, 256, torch.bfloat16, "int8_static"),
+        # Qwen4 1-chunk warp32 single-pass (H=4096, bf16 Trellis + fp32 ConvRot INT8)
+        ((24, 4096), 8, 256, torch.bfloat16, "trellis"),
+        ((16, 4096), 16, 256, torch.float32, "int8_dyn"),
+        # Muse Glimmer 1.5 2-chunk warp32 single-pass (H=6656, gs=256/64/16, bf16/fp16)
+        ((16, 6656), 16, 256, torch.bfloat16, "int8_dyn"),
+        ((16, 6656), 16, 64, torch.float16, "int8_static"),
+        ((16, 6656), 16, 16, torch.bfloat16, "int8_dyn"),
+        # Wide two-pass & streaming warp32 (H=10240)
+        ((2, 16, 10240), None, 256, torch.bfloat16, "int8_dyn"),
+        ((16, 10240), 16, 256, torch.float16, "int8_static"),
+        # Empty shape
+        ((0, 256), 16, 256, torch.bfloat16, "int8_dyn"),
+    ],
+)
+def test_grouped_dynamic_conv1d_prepare_for_gpu_parity_all_modes(
+    shape: tuple[int, ...],
+    block_size: int | None,
+    convrot_gs: int,
+    dtype: torch.dtype,
+    weight_kind: str,
+) -> None:
+    device = _gpu_device()
+    channels = shape[-1]
+    x, base, delta = _make_inputs(
+        shape, kernel_size=2, group_size=16, dtype=dtype, device=device, seed=41
+    )
+    w_norm = (torch.randn((channels,), dtype=torch.float32) * 0.2 + 1.0).to(
+        device=device, dtype=dtype
+    )
+    norm_spec = Norm.rms(w_norm, eps=1e-5, weight_offset=0.25)
+
+    g_w = torch.Generator(device="cpu").manual_seed(73)
+    w_hp = (torch.randn((256, channels), generator=g_w, dtype=torch.float32) / (channels**0.5)).to(
+        device=device, dtype=dtype
+    )
+    if weight_kind == "int8_dyn":
+        weight: torch.Tensor = ConvRotInt8Tensor.from_hp(w_hp, group_size=convrot_gs)
+    elif weight_kind == "int8_static":
+        weight = ConvRotInt8Tensor.from_hp(
+            w_hp,
+            group_size=convrot_gs,
+            act_per_tensor_scale=torch.tensor(0.05, dtype=torch.float32, device=device),
+        )
+    else:
+        weight = make_trellis_2d(
+            256,
+            channels,
+            block_size=256,
+            group_size=convrot_gs,
+            dtype=dtype,
+            device=device,
+            code_bits=4.0,
+            seed=73,
+        )
+
+    atol, rtol = _tol(dtype)
+    res_init = (torch.randn(shape, dtype=torch.float32) * 0.3).to(device=device, dtype=dtype)
+    for use_res, use_norm in ((False, False), (False, True), (True, False), (True, True)):
+        res_gpu = res_init.clone() if use_res else None
+        res_ref = res_init.clone() if use_res else None
+        norm_arg = norm_spec if use_norm else None
+
+        with capture_triton_launches() as launched:
+            got = grouped_dynamic_conv1d(
+                x,
+                base,
+                delta,
+                block_size=block_size,
+                residual=res_gpu,
+                norm=norm_arg,
+                prepare_for=weight,
+            )
+        ref = grouped_dynamic_conv1d_reference(
+            x,
+            base,
+            delta,
+            block_size=block_size,
+            residual=res_ref,
+            norm=norm_arg,
+            prepare_for=weight,
+        )
+        _assert_convrot_prepared_close(got, ref, shape=shape, group_size=convrot_gs)
+        if x.numel() > 0:
+            assert launched == ["dynamic_conv1d_row_kernel"]
+        if res_gpu is not None and res_ref is not None:
+            torch.testing.assert_close(res_gpu, res_ref, atol=atol, rtol=rtol)
+        if x.numel() > 0:
+            # End-to-end prepared linear matches FP32 fused reference tightly and unfused pipeline.
+            lin_fused = linear(got, weight)
+            torch.testing.assert_close(lin_fused, linear(ref, weight), atol=2e-2, rtol=2e-2)
+            res_unf = res_init.clone() if use_res else None
+            unf_act = grouped_dynamic_conv1d(
+                x, base, delta, block_size=block_size, residual=res_unf, norm=norm_arg
+            )
+            torch.testing.assert_close(
+                lin_fused, linear(prepare_input(unf_act, weight), weight), atol=5e-2, rtol=3e-2
+            )
+
+
+@_GPU_REQUIRED
+def test_grouped_dynamic_conv1d_prepare_for_unquantized_strided_zero_and_moe() -> None:
+    device = _gpu_device()
+    dtype = torch.bfloat16
+
+    # 1. Unquantized prepare_for with residual (no norm) isolates snapshot from residual mutations.
+    x, base, delta = _make_inputs(
+        (16, 256), kernel_size=2, group_size=16, dtype=dtype, device=device, seed=51
+    )
+    res = torch.randn_like(x) * 0.2
+    w_unq = torch.randn((128, 256), device=device, dtype=dtype) * 0.1
+    prep_unq = grouped_dynamic_conv1d(
+        x, base, delta, block_size=16, residual=res, prepare_for=w_unq
+    )
+    assert prep_unq.format == "unquantized"
+    snap_before = prep_unq.data.clone()
+    res.zero_()
+    assert torch.equal(prep_unq.data, snap_before)
+
+    # 2. Non-collapsible 4-D transposed input + 3-D MoE ConvRot weight + zero-row dynamic scale.
+    x4, b4, d4 = _make_inputs(
+        (2, 3, 8, 256), kernel_size=2, group_size=16, dtype=dtype, device=device, seed=52
+    )
+    x4[:, 0] = 0.0  # all-zero rows exercise dynamic scale clamping to 1e-30 (no NaN)
+    x4_t, d4_t = x4.transpose(0, 1), d4.transpose(0, 1)
+    w_moe = ConvRotInt8Tensor.from_hp(
+        torch.randn((4, 64, 256), device=device, dtype=dtype) * 0.1, group_size=256
+    )
+    got_4d = grouped_dynamic_conv1d(x4_t, b4, d4_t, block_size=4, prepare_for=w_moe)
+    ref_4d = grouped_dynamic_conv1d_reference(x4_t, b4, d4_t, block_size=4, prepare_for=w_moe)
+    _assert_convrot_prepared_close(got_4d, ref_4d, shape=(3, 2, 8, 256), group_size=256)
+    assert got_4d.scale is not None
+    assert torch.isfinite(got_4d.scale).all()
+    assert torch.all(got_4d.scale[0] == 1e-30)
+    assert torch.all(got_4d.data[0] == 0)
+
+    # 3. RDNA4 wave32 cliff-padding guard region (T=128 at H=6656 -> grid_x=129) + non-unit
+    # inner residual stride: extra sentinel rows and interleaved columns must stay untouched.
+    x_cliff, b_cliff, d_cliff = _make_inputs(
+        (128, 6656), kernel_size=2, group_size=16, dtype=dtype, device=device, seed=53
+    )
+    res_arena = torch.full((132, 6656 * 2), 7.25, device=device, dtype=dtype)
+    res_view = res_arena[:128, ::2]
+    res_view.copy_(torch.randn((128, 6656), device=device, dtype=dtype) * 0.2)
+    res_ref = res_view.clone()
+    w_cliff = ConvRotInt8Tensor.from_hp(
+        torch.randn((128, 6656), device=device, dtype=dtype) / (6656**0.5), group_size=256
+    )
+    norm_cliff = Norm.rms(
+        (torch.randn((6656,), device=device, dtype=torch.float32) * 0.2 + 1.0).to(dtype), eps=1e-5
+    )
+    got_cliff = grouped_dynamic_conv1d(
+        x_cliff,
+        b_cliff,
+        d_cliff,
+        block_size=16,
+        residual=res_view,
+        norm=norm_cliff,
+        prepare_for=w_cliff,
+    )
+    ref_cliff = grouped_dynamic_conv1d_reference(
+        x_cliff,
+        b_cliff,
+        d_cliff,
+        block_size=16,
+        residual=res_ref,
+        norm=norm_cliff,
+        prepare_for=w_cliff,
+    )
+    assert torch.all(res_arena[128:] == 7.25)
+    assert torch.all(res_arena[:, 1::2] == 7.25)
+    torch.testing.assert_close(res_view, res_ref, atol=1.6e-2, rtol=1.6e-2)
+    _assert_convrot_prepared_close(got_cliff, ref_cliff, shape=(128, 6656), group_size=256)
+
+
+@_GPU_REQUIRED
+def test_grouped_dynamic_conv1d_prepare_for_opcheck_and_compile() -> None:
+    device = _gpu_device()
+    dtype = torch.bfloat16
+    x, base, delta = _make_inputs(
+        (32, 256), kernel_size=2, group_size=16, dtype=dtype, device=device, seed=61
+    )
+    w_norm = torch.ones((256,), device=device, dtype=dtype)
+    res = torch.randn_like(x) * 0.2
+    static_scale = torch.tensor(0.05, dtype=torch.float32, device=device)
+
+    # 1. opcheck on ConvRot and unquantized dual-store residual modes
+    torch.library.opcheck(
+        torch.ops.piper_kernels.grouped_dynamic_conv1d,
+        (x, base, delta, 16, w_norm, 1e-6, 0.0, 256, None),
+    )
+    torch.library.opcheck(
+        torch.ops.piper_kernels.grouped_dynamic_conv1d_residual_,
+        (x, base, delta, res.clone(), 16, w_norm, 1e-6, 0.0, 256, static_scale, False),
+    )
+    torch.library.opcheck(
+        torch.ops.piper_kernels.grouped_dynamic_conv1d_residual_,
+        (x, base, delta, res.clone(), 16, None, None, 0.0, 0, None, True),
+    )
+
+    # 2. torch.compile(fullgraph=True, dynamic=True) with residual + norm + dynamic ConvRot INT8
+    w_lin = ConvRotInt8Tensor.from_hp(
+        torch.randn((128, 256), device=device, dtype=dtype) * 0.1, group_size=256
+    )
+    norm_spec = Norm.rms(w_norm, eps=1e-5)
+    torch.compiler.reset()
+    counter = CompileCounterWithBackend("inductor")
+
+    def _fused_block(
+        inp: torch.Tensor,
+        b: torch.Tensor,
+        d: torch.Tensor,
+        resid: torch.Tensor,
+        bs: int,
+    ) -> torch.Tensor:
+        prep = grouped_dynamic_conv1d(
+            inp, b, d, block_size=bs, residual=resid, norm=norm_spec, prepare_for=w_lin
+        )
+        return linear(prep, w_lin)
+
+    compiled = torch.compile(_fused_block, backend=counter, fullgraph=True, dynamic=True)
+    with torch.inference_mode():
+        for tokens, bs in ((20, 8), (32, 16), (48, 12)):
+            xi, bi, di = _make_inputs(
+                (tokens, 256), kernel_size=2, group_size=16, dtype=dtype, device=device, seed=tokens
+            )
+            r_comp = torch.randn_like(xi) * 0.2
+            r_eager = r_comp.clone()
+            y_comp = compiled(xi, bi, di, r_comp, bs)
+            y_eager = _fused_block(xi, bi, di, r_eager, bs)
+            torch.testing.assert_close(r_comp, r_eager, atol=0.0, rtol=0.0)
+            torch.testing.assert_close(y_comp, y_eager, atol=0.0, rtol=0.0)
+    assert counter.frame_count == 1
+
+    # 3. torch.compile(fullgraph=True, dynamic=True) unquantized prepare_for + residual must
+    # isolate PreparedActivation.data from later residual mutations (no Inductor reinplace alias).
+    w_unq = torch.randn((128, 256), device=device, dtype=dtype) * 0.1
+    torch.compiler.reset()
+    unq_counter = CompileCounterWithBackend("inductor")
+
+    def _unq_res_block(
+        inp: torch.Tensor, b: torch.Tensor, d: torch.Tensor, resid: torch.Tensor, bs: int
+    ) -> torch.Tensor:
+        return grouped_dynamic_conv1d(
+            inp, b, d, block_size=bs, residual=resid, prepare_for=w_unq
+        ).data
+
+    compiled_unq = torch.compile(_unq_res_block, backend=unq_counter, fullgraph=True, dynamic=True)
+    with torch.inference_mode():
+        for tokens, bs in ((20, 8), (32, 16)):
+            xi, bi, di = _make_inputs(
+                (tokens, 256), kernel_size=2, group_size=16, dtype=dtype, device=device, seed=tokens
+            )
+            r_comp = torch.randn_like(xi) * 0.2
+            r_eager = r_comp.clone()
+            snap_comp = compiled_unq(xi, bi, di, r_comp, bs)
+            snap_eager = grouped_dynamic_conv1d(
+                xi, bi, di, block_size=bs, residual=r_eager, prepare_for=w_unq
+            ).data
+            assert snap_comp.data_ptr() != r_comp.data_ptr()
+            r_comp.zero_()
+            torch.testing.assert_close(snap_comp, snap_eager, atol=0.0, rtol=0.0)
+    assert unq_counter.frame_count == 1
+
+
+@_GPU_REQUIRED
+def test_grouped_dynamic_conv1d_prepare_for_compile_variants() -> None:
+    device = _gpu_device()
+    dtype = torch.bfloat16
+    norm_spec = Norm.rms(torch.ones((256,), device=device, dtype=dtype), eps=1e-5)
+    static_scale = torch.tensor(0.05, dtype=torch.float32, device=device)
+
+    # torch.compile(fullgraph=True, dynamic=True) with static scale, Trellis, and 3-D MoE.
+    w_static = ConvRotInt8Tensor.from_hp(
+        torch.randn((128, 256), device=device, dtype=dtype) / 16.0,
+        group_size=256,
+        act_per_tensor_scale=static_scale,
+    )
+    w_trellis = make_trellis_2d(
+        128, 256, block_size=256, group_size=256, dtype=dtype, device=device, code_bits=4.0, seed=62
+    )
+    w_moe = ConvRotInt8Tensor.from_hp(
+        torch.randn((4, 64, 256), device=device, dtype=dtype) / 16.0, group_size=64
+    )
+    for w_case, run_linear in ((w_static, True), (w_trellis, True), (w_moe, False)):
+        torch.compiler.reset()
+        case_counter = CompileCounterWithBackend("inductor")
+
+        def _case_fn(
+            inp: torch.Tensor,
+            b: torch.Tensor,
+            d: torch.Tensor,
+            bs: int,
+            *,
+            _w: torch.Tensor = w_case,
+            _lin: bool = run_linear,
+        ) -> torch.Tensor:
+            prep = grouped_dynamic_conv1d(inp, b, d, block_size=bs, norm=norm_spec, prepare_for=_w)
+            return linear(prep, _w) if _lin else prep.data
+
+        compiled_case = torch.compile(_case_fn, backend=case_counter, fullgraph=True, dynamic=True)
+        with torch.inference_mode():
+            for tokens, bs in ((20, 8), (32, 16)):
+                xi, bi, di = _make_inputs(
+                    (tokens, 256),
+                    kernel_size=2,
+                    group_size=16,
+                    dtype=dtype,
+                    device=device,
+                    seed=tokens + 7,
+                )
+                torch.testing.assert_close(
+                    compiled_case(xi, bi, di, bs), _case_fn(xi, bi, di, bs), atol=0.0, rtol=0.0
+                )
+        assert case_counter.frame_count == 1

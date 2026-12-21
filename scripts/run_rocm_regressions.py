@@ -26,6 +26,7 @@ _SUITE = (
     "tests/candidate_selector",
     "tests/cache",
     "tests/conv3d",
+    "tests/dynamic_conv",
     "tests/linear/convrot/int8/test_amd.py",
     "tests/linear/convrot/int8/test_residual.py",
     "tests/linear/convrot/int8/test_paired_projection.py",

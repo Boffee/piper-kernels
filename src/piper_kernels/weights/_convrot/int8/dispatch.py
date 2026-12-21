@@ -75,7 +75,7 @@ def _supports_fused_addmm(target: AcceleratorTarget) -> bool:
     return target.is_supported
 
 
-def _use_pdl(target: AcceleratorTarget) -> bool:
+def use_convrot_pdl(target: AcceleratorTarget) -> bool:
     """Return whether ConvRot INT8 prep kernels should emit PDL dependent launches."""
     return _nvidia_use_pdl(target) if target.is_nvidia_cuda else False
 
@@ -135,7 +135,7 @@ def fused_rotate_quantize_input(
             up_first=False if activation is None else activation._up_first,
             **activation_kernel_kwargs(activation),
             rows=rows_arg,
-            pdl_launch_dependents=_use_pdl(resolved),
+            pdl_launch_dependents=use_convrot_pdl(resolved),
             num_warps=launch_warps,
             **lds_only_fence_options(resolved.is_amd_hip),
         )
@@ -567,7 +567,7 @@ def rms_norm_rotate_quantize_input(  # noqa: PLR0913 - public fused norm+prep si
         (not single_pass) and (residual_2d is not None) and (has_rms_norm or input_scale is None)
     )
     compiler_options = lds_only_fence_options(resolved.is_amd_hip and not reloads_residual)
-    pdl_launch_dependents = _use_pdl(resolved)
+    pdl_launch_dependents = use_convrot_pdl(resolved)
 
     with device_context(input_2d.device):
         convrot_int8_rms_norm_rotate_quantize_rows_kernel[(grid_x,)](
@@ -674,7 +674,7 @@ def all_reduce_rms_norm_rotate_quantize_input(  # noqa: PLR0913 - public fused c
     if grid_x != rows:
         use_warp32 = False
         num_warps = _select_fused_norm_warps(block_k)
-    pdl_launch_dependents = _use_pdl(resolved)
+    pdl_launch_dependents = use_convrot_pdl(resolved)
 
     is_vec16 = (input_2d.data_ptr() % 16 == 0) and (row_width_int % vec_elems == 0)
     row_units = row_width_int // vec_elems if is_vec16 else row_width_int
@@ -1141,7 +1141,7 @@ def plan_convrot_head_epilogue(
     use_pdl = (
         use_fused
         and (not resolved_last_cta)
-        and _use_pdl(target)
+        and use_convrot_pdl(target)
         and (pdl_cap > 0)
         and (total_tokens <= pdl_cap)
     )
@@ -1312,4 +1312,5 @@ __all__ = [
     "rms_norm_rotate_quantize_input",
     "rotate_quantize_input",
     "split_rotate_quantize_input",
+    "use_convrot_pdl",
 ]
