@@ -15,6 +15,10 @@ from piper_kernels._validation import (
     tensors_may_overlap,
     validate_finite_float,
 )
+from piper_kernels.weights._convrot._prepare import (
+    validate_convrot_prep_args,
+    validate_prepare_for_weight,
+)
 
 SUPPORTED_DTYPES: tuple[torch.dtype, ...] = (torch.float16, torch.bfloat16, torch.float32)
 
@@ -29,6 +33,7 @@ class ValidatedDynamicConvArgs:
     norm_weight: torch.Tensor | None
     norm_eps: float | None
     norm_weight_offset: float
+    convrot_group_size: int
 
 
 def _validate_kernel_tensors(
@@ -108,6 +113,31 @@ def parse_dynamic_conv_norm(
     return resolved._weight, resolved._eps_value, resolved._weight_offset_value
 
 
+def validate_dynamic_conv_prepare_for(
+    prepare_for: torch.Tensor | None,
+    *,
+    x: torch.Tensor,
+) -> tuple[int, torch.Tensor | None]:
+    """Validate optional 2-D or 3-D downstream ``prepare_for`` weight against ``x``."""
+    if prepare_for is None:
+        return 0, None
+    require_strided(x, name="input", allow_neg_conj=False)
+    if x.ndim < 2:
+        raise ValueError(
+            f"input must have at least 2 dimensions ([..., seq_len, channels]), "
+            f"got shape {tuple(x.shape)}"
+        )
+    return validate_prepare_for_weight(
+        prepare_for,
+        operator="grouped_dynamic_conv1d",
+        device=x.device,
+        dtype=x.dtype,
+        in_features=x.shape[-1],
+        allow_3d=True,
+        input_shape=tuple(x.shape),
+    )
+
+
 def validate_grouped_dynamic_conv1d(  # noqa: PLR0912 - flat custom_op schema validation
     x: torch.Tensor,
     base_kernel: torch.Tensor | None,
@@ -118,6 +148,8 @@ def validate_grouped_dynamic_conv1d(  # noqa: PLR0912 - flat custom_op schema va
     norm_weight: torch.Tensor | None = None,
     norm_eps: float | None = None,
     norm_weight_offset: float = 0.0,
+    convrot_group_size: _Dim = 0,
+    convrot_input_scale: torch.Tensor | None = None,
 ) -> ValidatedDynamicConvArgs:
     """Validate shapes, dtypes, devices, strides, mutability, and aliasing once at the boundary."""
     require_strided(x, name="input", allow_neg_conj=False)
@@ -155,6 +187,17 @@ def validate_grouped_dynamic_conv1d(  # noqa: PLR0912 - flat custom_op schema va
 
     _validate_kernel_tensors(x, base_kernel, delta_kernel)
 
+    if convrot_input_scale is not None:
+        require_strided(convrot_input_scale, name="convrot_input_scale", allow_neg_conj=False)
+    resolved_group_size = validate_convrot_prep_args(
+        convrot_group_size,
+        convrot_input_scale,
+        operator="grouped_dynamic_conv1d",
+        in_features=x.shape[-1],
+        device=x.device,
+        in_features_label="input channels",
+    )
+
     resolved_eps: float | None = None
     resolved_offset = 0.0
     if has_norm or residual is not None:
@@ -183,6 +226,7 @@ def validate_grouped_dynamic_conv1d(  # noqa: PLR0912 - flat custom_op schema va
             ("input", x),
             ("base_kernel", base_kernel),
             ("delta_kernel", delta_kernel),
+            ("convrot_input_scale", convrot_input_scale),
         ):
             if other is not None and (residual is other or tensors_may_overlap(residual, other)):
                 raise ValueError(f"residual must be disjoint from {other_name}")
@@ -192,6 +236,7 @@ def validate_grouped_dynamic_conv1d(  # noqa: PLR0912 - flat custom_op schema va
         norm_weight=norm_weight if has_norm else None,
         norm_eps=resolved_eps,
         norm_weight_offset=resolved_offset,
+        convrot_group_size=resolved_group_size,
     )
 
 
@@ -221,5 +266,6 @@ __all__ = [
     "parse_dynamic_conv_norm",
     "require_supported_dynamic_conv_device",
     "require_supported_dynamic_conv_target",
+    "validate_dynamic_conv_prepare_for",
     "validate_grouped_dynamic_conv1d",
 ]
