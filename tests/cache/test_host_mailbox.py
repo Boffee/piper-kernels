@@ -12,7 +12,12 @@ from typing import Any
 
 import pytest
 import torch
-from _accelerators import rdna4_available, sm80_plus_available
+from _accelerators import (
+    forbid_device_probes,
+    mock_cuda_target,
+    rdna4_available,
+    sm80_plus_available,
+)
 from _triton_inspection import capture_triton_launches
 from torch._subclasses.fake_tensor import FakeTensorMode
 
@@ -1279,3 +1284,98 @@ def test_gpu_exclusive_host_store_deletes_promoted_and_retains_scratch() -> None
             fp_b = cache_plan_fetch_(_int32(batch), directory, record_evictions=True)
             _exec_and_check(req_i, plan=fp_b)
             _check_fetched(fp_b, batch)
+
+
+def test_host_mailbox_mixed_cuda_meta_rejects_without_device_probes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Mixed cuda+meta tensors in HostMailbox / cache_exchange_slabs_ reject without GPU probes."""
+    fake_mode = FakeTensorMode()
+    probe = forbid_device_probes(monkeypatch)
+    specs = host_mailbox_specs(num_slots=2, max_items=16, max_slabs=2)
+    _expect_error(
+        "must be on cuda:0, got meta",
+        lambda: HostMailbox(device="cuda:0", ring_ptr=_meta((1,), torch.int64), specs=specs),
+    )
+
+    with fake_mode:
+        fake_ring = torch.empty((1,), dtype=torch.int64, device="cuda:0")
+        _expect_error(
+            "must be on meta, got cuda:0",
+            lambda: HostMailbox(device="meta", ring_ptr=fake_ring, specs=specs),
+        )
+        _expect_error(
+            "must be on cuda:0, got meta",
+            lambda: HostMailbox(
+                device="cuda:0",
+                ring_ptr=fake_ring,
+                state=_meta(specs.state_shape, specs.state_dtype),
+                specs=specs,
+            ),
+        )
+        mb_cuda = HostMailbox(device="cuda:0", ring_ptr=fake_ring, specs=specs)
+        mb_meta = HostMailbox(device="meta", ring_ptr=_meta((1,), torch.int64), specs=specs)
+        _expect_error(
+            "ring_ptr must be on meta, got cuda:0",
+            lambda: cache_exchange_slabs_(
+                [_meta((4, 128), torch.uint8)],
+                mb_cuda,
+                num_ops=_meta((1,)),
+                fetch_items=_meta((2,)),
+            ),
+        )
+        _expect_error(
+            "ring_ptr must be on cuda:0, got meta",
+            lambda: cache_exchange_slabs_(
+                [torch.empty((4, 128), dtype=torch.uint8, device="cuda:0")],
+                mb_meta,
+                num_ops=torch.empty((1,), dtype=torch.int32, device="cuda:0"),
+                fetch_items=torch.empty((2,), dtype=torch.int32, device="cuda:0"),
+            ),
+        )
+    probe.assert_not_called()
+
+
+@pytest.mark.gpu
+@_GPU
+def test_host_mailbox_exchange_unsupported_gpu_preserves_version(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """cache_exchange_slabs_ rejects sm75 before bumping ._version or mutating slab/mailbox."""
+    specs = host_mailbox_specs(num_slots=2, max_items=16, max_slabs=2)
+    mb = HostMailbox(
+        device=_DEV, ring_ptr=torch.zeros((1,), dtype=torch.int64, device=_DEV), specs=specs
+    )
+    slab = torch.full((4, 128), 0x55, dtype=torch.uint8, device=_DEV)
+    watched = (slab, mb.state, mb.scratch_ptrs)
+    versions = [t._version for t in watched]
+    snaps = [t.clone() for t in watched]
+    cases = (
+        (_int32([2]), _int32([0, 1]), _int32([0, 1])),
+        (
+            _int32([0]),
+            torch.zeros((0,), dtype=torch.int32, device=_DEV),
+            torch.zeros((0,), dtype=torch.int32, device=_DEV),
+        ),
+    )
+
+    mock_cuda_target(monkeypatch, (7, 5))
+    for num_ops, f_ids, slots in cases:
+        _expect_error(
+            "unsupported accelerator",
+            lambda n=num_ops, f=f_ids, s=slots: cache_exchange_slabs_(
+                [slab], mb, num_ops=n, fetch_items=f, slots=s
+            ),
+        )
+        assert [t._version for t in watched] == versions
+        for t, snap in zip(watched, snaps, strict=True):
+            assert torch.equal(t, snap)
+
+    probe = forbid_device_probes(monkeypatch)
+    _expect_error(
+        "num_ops must be on cuda:0, got meta",
+        lambda: cache_exchange_slabs_([slab], mb, num_ops=_meta((1,)), fetch_items=_meta((2,))),
+    )
+    probe.assert_not_called()
+    for t, snap in zip(watched, snaps, strict=True):
+        assert torch.equal(t, snap)

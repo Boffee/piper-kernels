@@ -11,7 +11,7 @@ from piper_kernels._input_activations import (
     PreparedActivation,
     parse_activation,
 )
-from piper_kernels._validation import is_fake_tensor, require_strided
+from piper_kernels._validation import require_strided, tensors_may_overlap
 from piper_kernels.ops._linear._splitk import INT8_MAX_REDUCTION_WIDTH
 from piper_kernels.weights._convrot._rotation import validate_group_size
 from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
@@ -678,62 +678,14 @@ def reject_autograd(ops: MoEOperands) -> None:
         raise RuntimeError("MoE out tensor must not require gradients")
 
 
-def _concrete_int(value: object) -> int | None:
-    if isinstance(value, bool) or not isinstance(value, int):
-        return None
-    return int(value)
-
-
-def _tensor_span_elements(tensor: torch.Tensor) -> int | None:
-    span = 0
-    for size_raw, stride_raw in zip(tensor.shape, tensor.stride(), strict=True):
-        size = _concrete_int(size_raw)
-        stride = _concrete_int(stride_raw)
-        if size is None or stride is None:
-            return None
-        span += (size - 1) * stride
-    return span
-
-
-def _storage_byte_range(tensor: torch.Tensor) -> tuple[int, int] | None:
-    numel = _concrete_int(tensor.numel())
-    storage_offset = _concrete_int(tensor.storage_offset())
-    span = _tensor_span_elements(tensor)
-    if numel in (None, 0) or storage_offset is None or span is None:
-        return None
-    elem_size = tensor.element_size()
-    start = storage_offset * elem_size
-    end = start + (span + 1) * elem_size
-    if is_fake_tensor(tensor):
-        return start, end
-    if tensor.device.type == "meta":
-        return None
-    storage_ptr = tensor.untyped_storage().data_ptr()
-    return None if storage_ptr == 0 else (storage_ptr + start, storage_ptr + end)
-
-
-def tensors_overlap(first: torch.Tensor, second: torch.Tensor) -> bool:
-    """Return True when ``first`` and ``second`` overlap in storage."""
-    if first.device != second.device:
-        return False
-    is_fake = is_fake_tensor(first) or is_fake_tensor(second)
-    if is_fake and first.untyped_storage() is not second.untyped_storage():
-        return False
-    first_range = _storage_byte_range(first)
-    second_range = _storage_byte_range(second)
-    if first_range is None or second_range is None:
-        if is_fake and first.untyped_storage() is second.untyped_storage():
-            return _concrete_int(first.numel()) != 0 and _concrete_int(second.numel()) != 0
-        return False
-    return first_range[0] < second_range[1] and second_range[0] < first_range[1]
-
-
 def reject_weight_aliasing(ops: MoEOperands) -> None:
     """Reject in-place MoE outputs whose storage overlaps any weight tensor."""
     out = ops.out
     assert out is not None
     for weight_tensor in ops.weights.tensors():
-        if weight_tensor is not None and tensors_overlap(out, weight_tensor):
+        if weight_tensor is not None and tensors_may_overlap(
+            out, weight_tensor, conservative_under_compile=True
+        ):
             raise ValueError("MoE out tensor must not alias weight storage")
 
 
@@ -742,7 +694,6 @@ __all__ = [
     "extract_weight_storage",
     "reject_autograd",
     "reject_weight_aliasing",
-    "tensors_overlap",
     "unwrap_prepared_activation",
     "validate_active_slots_hint",
     "validate_convrot_widths",

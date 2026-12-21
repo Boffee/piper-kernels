@@ -207,19 +207,6 @@ class SparseProjectionBackend(Protocol):
         """Resolve ``inputs`` into a complete vendor ``SparseProjectionPlan``."""
         ...
 
-    def partial_row_block_size(
-        self,
-        input_qdata: torch.Tensor,
-        weight_qdata: torch.Tensor,
-        *,
-        operation: Literal["key", "value"],
-        head_dim: int,
-        rotary_dim: int = 0,
-        target: AcceleratorTarget | None = None,
-    ) -> int | None:
-        """Return the aligned row block height for partial K/V launches, or ``None``."""
-        ...
-
     def project_query(
         self,
         operands: SparseQueryOperands,

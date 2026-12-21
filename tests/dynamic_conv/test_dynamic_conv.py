@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 import torch
-from _accelerators import rdna4_available, sm80_plus_available
+from _accelerators import mock_cuda_target, rdna4_available, sm80_plus_available
 from _triton_inspection import capture_triton_launches
 from torch._dynamo.testing import CompileCounterWithBackend
 from torch._subclasses.fake_tensor import FakeTensorMode
@@ -566,3 +566,24 @@ def test_grouped_dynamic_conv1d_gpu_graph_capture_and_replay() -> None:
     )
     torch.testing.assert_close(gres, res_eager, atol=0.0, rtol=0.0)
     torch.testing.assert_close(gout, out_eager, atol=0.0, rtol=0.0)
+
+
+@_GPU_REQUIRED
+def test_grouped_dynamic_conv1d_unsupported_gpu_preserves_residual_version(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    device = _gpu_device()
+    cases = []
+    for shape in ((2, 8, 64), (0, 8, 64)):
+        x, base, delta = _make_inputs(
+            shape, kernel_size=2, group_size=16, dtype=torch.bfloat16, device=device
+        )
+        res = torch.full(shape, 3.5, device=device, dtype=torch.bfloat16)
+        cases.append((x, base, delta, res, res.clone(), res._version))
+
+    mock_cuda_target(monkeypatch, (7, 5))
+    for x, base, delta, res, res_before, ver_before in cases:
+        with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
+            grouped_dynamic_conv1d(x, base, delta, block_size=8, residual=res)
+        assert res._version == ver_before
+        assert torch.equal(res, res_before)

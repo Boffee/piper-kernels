@@ -371,8 +371,6 @@ def spans_overlap(a: tuple[int, int, int] | None, b: tuple[int, int, int] | None
 
 
 def _overlap_storage_identity(tensor: torch.Tensor) -> tuple[object, int] | None:
-    if torch.compiler.is_compiling():
-        return None
     storage = tensor.untyped_storage()
     if isinstance(tensor, FakeTensor) or tensor.device.type == "meta":
         return storage._cdata, 0
@@ -447,15 +445,34 @@ def _periodic_mod_disjoint(
     return rem >= a_len and (period - rem) >= b_len
 
 
-def tensors_may_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
+def tensors_may_overlap(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    *,
+    conservative_under_compile: bool = False,
+) -> bool:
     """Check whether two strided tensors may share overlapping storage bytes.
 
     Exits in O(1) when allocations or bounding boxes are disjoint, and proves
     disjointness for periodic interleaved layouts (such as AoS ``PageCache`` slabs
     and inner-dimension strided arenas) whose bounding boxes overlap.
+
+    When ``conservative_under_compile=True``, falls back to ``_base`` identity under
+    Dynamo tracing and conservatively returns ``True`` when two tensors share storage
+    with symbolic ``SymInt`` geometry.
     """
-    if a.numel() == 0 or b.numel() == 0 or a.device != b.device:
+    if (
+        a.device != b.device
+        or any(isinstance(dim, int) and dim == 0 for dim in a.shape)
+        or any(isinstance(dim, int) and dim == 0 for dim in b.shape)
+    ):
         return False
+    if torch.compiler.is_dynamo_compiling():
+        if not conservative_under_compile:
+            return False
+        base_a = a._base if a._base is not None else a
+        base_b = b._base if b._base is not None else b
+        return base_a is base_b
     a_id = _overlap_storage_identity(a)
     b_id = _overlap_storage_identity(b)
     if a_id is None or b_id is None or a_id[0] != b_id[0]:
@@ -463,18 +480,20 @@ def tensors_may_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
     a_geom = _tensor_byte_geometry(a, a_id[1])
     b_geom = _tensor_byte_geometry(b, b_id[1])
     if a_geom is None or b_geom is None:
-        return False
+        return conservative_under_compile
     a_start, a_end, a_reps = a_geom
     b_start, b_end, b_reps = b_geom
-    if not a_reps or not b_reps:
-        return True
     return (
-        a_end > b_start
-        and b_end > a_start
-        and not any(
-            _periodic_mod_disjoint(a_start, a_len, a_mod, b_start, b_len, b_mod)
-            for a_len, a_mod in a_reps
-            for b_len, b_mod in b_reps
+        not a_reps
+        or not b_reps
+        or (
+            a_end > b_start
+            and b_end > a_start
+            and not any(
+                _periodic_mod_disjoint(a_start, a_len, a_mod, b_start, b_len, b_mod)
+                for a_len, a_mod in a_reps
+                for b_len, b_mod in b_reps
+            )
         )
     )
 

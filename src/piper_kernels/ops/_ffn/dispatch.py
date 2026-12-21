@@ -31,24 +31,6 @@ from .validation import (
 )
 
 
-def _tensors_may_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
-    """Conservatively check whether two strided tensors may share overlapping storage."""
-    if a is b:
-        return True
-    if a.device != b.device:
-        return False
-    if (
-        torch.compiler.is_compiling()
-        or is_fake_tensor(a)
-        or is_fake_tensor(b)
-        or a.device.type == "meta"
-    ):
-        base_a = a._base if a._base is not None else a
-        base_b = b._base if b._base is not None else b
-        return base_a is base_b
-    return tensors_may_overlap(a, b)
-
-
 def _is_aligned_inplace_pair(a: torch.Tensor, b: torch.Tensor) -> bool:
     """Return whether ``a`` and ``b`` address identical elements in contiguous row order."""
     return bool(
@@ -96,7 +78,7 @@ def protect_aliased_operands(
     # (e.g. ``ffn(h, gu, down, residual=h, out=h)`` or ``ffn(h, gu, down, out=h)``) is
     # safe because each chunk reads rows ``[start:stop]`` before writing ``[start:stop]``.
     def _clone_if_overlapping(tensor: torch.Tensor | None) -> torch.Tensor | None:
-        if tensor is not None and _tensors_may_overlap(out, tensor):
+        if tensor is not None and tensors_may_overlap(out, tensor, conservative_under_compile=True):
             return tensor.clone(memory_format=torch.contiguous_format)
         return tensor
 
@@ -105,20 +87,20 @@ def protect_aliased_operands(
     if isinstance(protected_input, PreparedActivation):
         prep_data = protected_input.data
         prep_scale = _clone_if_overlapping(protected_input.scale)
-        if _tensors_may_overlap(out, prep_data) and (
+        if tensors_may_overlap(out, prep_data, conservative_under_compile=True) and (
             pre_copies_residual or not _is_aligned_inplace_pair(out, prep_data)
         ):
             prep_data = prep_data.clone(memory_format=torch.contiguous_format)
         if prep_data is not protected_input.data or prep_scale is not protected_input.scale:
             protected_input = replace(protected_input, data=prep_data, scale=prep_scale)
-    elif _tensors_may_overlap(out, protected_input) and (
+    elif tensors_may_overlap(out, protected_input, conservative_under_compile=True) and (
         pre_copies_residual or not _is_aligned_inplace_pair(out, protected_input)
     ):
         protected_input = protected_input.clone(memory_format=torch.contiguous_format)
     if (
         residual is not None
         and out is not residual
-        and _tensors_may_overlap(out, residual)
+        and tensors_may_overlap(out, residual, conservative_under_compile=True)
         and not _is_aligned_inplace_pair(out, residual)
     ):
         residual = residual.clone(memory_format=torch.contiguous_format)

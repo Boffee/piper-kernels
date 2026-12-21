@@ -220,27 +220,6 @@ def _search_and_refit_blocks(
     return states, final_codes
 
 
-@functools.cache
-def _build_pack_tables(
-    layout: TrellisLayout, device: torch.device
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Cached ``(source_index, shift_amount)`` little-endian bit-packing tables on ``device``."""
-    total = layout.block_bits
-    width = layout.step_bits
-    sources = [0] * total
-    shifts = [0] * total
-    for t in range(layout.num_steps):
-        offset = width * t
-        for i in range(width):
-            position = (offset + STATE_BITS - width + i) % total
-            sources[position] = t
-            shifts[position] = STATE_BITS - width + i
-    return (
-        torch.tensor(sources, device=device).view(-1, 8),
-        torch.tensor(shifts, dtype=torch.int32, device=device).view(-1, 8),
-    )
-
-
 def pack_states_into(
     states: torch.Tensor,
     layout: TrellisLayout,
@@ -271,23 +250,6 @@ def pack_states_into(
             block_bytes_pow2=block_bytes_pow2,
             num_warps=4,
         )
-
-
-def pack_states(states: torch.Tensor, layout: TrellisLayout) -> torch.Tensor:
-    """Guard-free little-endian bitstreams ``[N, code_bytes]`` uint8 from 18-bit ``states``."""
-    code_bytes = layout.code_bytes
-    if states.device.type == "cuda":
-        out = torch.empty((states.shape[0], code_bytes), dtype=torch.uint8, device=states.device)
-        starts = torch.arange(states.shape[0], dtype=torch.int64, device=states.device) * code_bytes
-        pack_states_into(states, layout, out.view(-1), starts)
-        return out
-    source_index, shift_amount = _build_pack_tables(layout, states.device)
-    narrow = states.to(torch.int32)
-    packed = torch.zeros(states.shape[0], code_bytes, dtype=torch.int32, device=states.device)
-    for bit in range(8):
-        value = (narrow[:, source_index[:, bit]] >> shift_amount[:, bit]) & 1
-        packed |= value << bit
-    return packed.to(torch.uint8)
 
 
 def max_encode_chunk_rows(cols: int, *, has_feedback: bool) -> int:
@@ -583,6 +545,5 @@ __all__ = [
     "encode_matrix",
     "encode_variable_matrix",
     "max_encode_chunk_rows",
-    "pack_states",
     "pack_states_into",
 ]

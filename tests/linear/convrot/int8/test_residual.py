@@ -7,6 +7,7 @@ import torch
 from _accelerators import (
     exact_gfx1201_available,
     exact_sm120_available,
+    forbid_triton_driver,
     mock_cuda_target,
     mock_rocm_target,
     sm8x_available,
@@ -17,6 +18,7 @@ from piper_kernels import _residual
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.ops._linear.convrot.int8 import dispatch as int8_dispatch
 from piper_kernels.ops._linear.convrot.int8._amd import backend as amd_backend_mod
+from piper_kernels.ops._linear.convrot.int8.contracts import ResidualOperands
 
 amd_backend = amd_backend_mod.BACKEND
 
@@ -376,17 +378,35 @@ def test_gfx1201_residual_epilogue_selection_boundaries(
         gemm_num_warps=8,
         gemm_num_stages=2,
     )
-    assert (
-        amd_backend.supports_residual_epilogue(
-            target,
-            plan,
-            dtype,
-            rows=rows,
-            in_features=width,
-            out_features=features,
-        )
-        is expected
+    operands = ResidualOperands(
+        input_qdata=torch.empty((rows, width), device="meta", dtype=torch.int8),
+        input_scale=torch.empty((rows,), device="meta", dtype=torch.float32),
+        weight_qdata=torch.empty((features, width), device="meta", dtype=torch.int8),
+        weight_scale=torch.empty((features, 1), device="meta", dtype=torch.float32),
+        bias=None,
+        output=torch.empty((rows, features), device="meta", dtype=dtype),
+        residual_add=_residual.ResidualAdd(
+            torch.empty((rows, features), device="meta", dtype=dtype),
+            torch.empty((1, features), device="meta", dtype=dtype),
+            torch.empty((rows,), device="meta", dtype=torch.int64),
+            False,
+        ),
+        row_offset=0,
     )
+    if expected:
+        with (
+            forbid_triton_driver("accepted residual"),
+            pytest.raises(AssertionError, match="accepted residual"),
+        ):
+            amd_backend.try_launch_prepared_residual(operands, execution_plan=plan, target=target)
+    else:
+        with forbid_triton_driver("rejected residual launched"):
+            assert (
+                amd_backend.try_launch_prepared_residual(
+                    operands, execution_plan=plan, target=target
+                )
+                is False
+            )
 
 
 @pytest.mark.gpu

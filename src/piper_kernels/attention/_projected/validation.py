@@ -9,7 +9,6 @@ import torch
 
 from piper_kernels._input_activations import PreparedActivation
 from piper_kernels._validation import (
-    is_fake_tensor,
     tensors_may_overlap,
     validate_positive_finite_float,
 )
@@ -48,27 +47,12 @@ def _leaf_tensors(tensor: torch.Tensor) -> tuple[torch.Tensor, ...]:
     return (tensor,)
 
 
-def _leaf_tensors_may_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
-    if a is b:
-        return True
-    if a.device != b.device:
-        return False
-    if (
-        torch.compiler.is_compiling()
-        or is_fake_tensor(a)
-        or is_fake_tensor(b)
-        or a.device.type == "meta"
-    ):
-        base_a = a._base if a._base is not None else a
-        base_b = b._base if b._base is not None else b
-        return base_a is base_b
-    return tensors_may_overlap(a, b)
-
-
 def _tensors_may_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
     """Conservatively check whether two strided tensors may share overlapping storage."""
     return any(
-        _leaf_tensors_may_overlap(la, lb) for la in _leaf_tensors(a) for lb in _leaf_tensors(b)
+        tensors_may_overlap(la, lb, conservative_under_compile=True)
+        for la in _leaf_tensors(a)
+        for lb in _leaf_tensors(b)
     )
 
 

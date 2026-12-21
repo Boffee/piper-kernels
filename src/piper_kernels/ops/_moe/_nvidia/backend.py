@@ -143,24 +143,17 @@ def _use_trellis_batched_decode(
     *, rows: int, top_k: int, expected_slots: int, up_block_size: int, down_block_size: int
 ) -> bool:
     num_pairs = rows * top_k
-    if rows <= 1 or num_pairs > BUCKET_MAX_PAIRS:
+    if (
+        rows <= 1
+        or num_pairs > BUCKET_MAX_PAIRS
+        or up_block_size not in _W8A8_GEMV_BLOCK_SIZES
+        or down_block_size not in _W8A8_GEMV_BLOCK_SIZES
+    ):
         return False
     slots = max(1, expected_slots)
-    if rows <= BATCH_MAX_ROWS:
-        if (
-            up_block_size in _W8A8_GEMV_BLOCK_SIZES
-            and down_block_size in _W8A8_GEMV_BLOCK_SIZES
-            and num_pairs <= slots * TRELLIS_GLUON_W8A8_MAX_AVG_M
-        ):
-            return num_pairs <= 2 * slots
+    if rows <= BATCH_MAX_ROWS and num_pairs > slots * TRELLIS_GLUON_W8A8_MAX_AVG_M:
         return True
-    if (
-        rows <= 32
-        and up_block_size in _W8A8_GEMV_BLOCK_SIZES
-        and down_block_size in _W8A8_GEMV_BLOCK_SIZES
-    ):
-        return num_pairs <= 2 * slots
-    return num_pairs <= slots
+    return num_pairs <= (2 * slots if rows <= 32 else slots)
 
 
 def _select_trellis_gemv_launch(
@@ -168,12 +161,11 @@ def _select_trellis_gemv_launch(
     *,
     batched: bool,
     num_pairs: int,
-    expected_slots: int,
     logical_dtype_supported: bool,
     out_features: int,
     in_features: int,
     block_size: int,
-    rows: int | None = None,
+    rows: int,
     is_down: bool = False,
 ) -> NvidiaTrellisGemvLaunch | None:
     if (
@@ -202,12 +194,11 @@ def _select_trellis_gemv_launch(
         else:
             fused_up_reg = cfg.fused_maxnreg
     else:
-        sparse_bm2 = (
-            rows <= TRELLIS_GEMV_SPARSE_BLOCK_M
-            if rows is not None
-            else num_pairs <= max(1, expected_slots)
+        bm = (
+            TRELLIS_GEMV_SPARSE_BLOCK_M
+            if rows <= TRELLIS_GEMV_SPARSE_BLOCK_M
+            else TRELLIS_GEMV_BATCH_BLOCK_M
         )
-        bm = TRELLIS_GEMV_SPARSE_BLOCK_M if sparse_bm2 else TRELLIS_GEMV_BATCH_BLOCK_M
     return NvidiaTrellisGemvLaunch(
         block_m=bm,
         block_k=_W8A8_GEMV_BLOCK_K,
@@ -254,7 +245,6 @@ def _resolve_trellis_decode_specs(
             arch,
             batched=batched,
             num_pairs=num_pairs,
-            expected_slots=expected_slots,
             logical_dtype_supported=inp.logical_dtype_supported,
             out_features=out_f,
             in_features=in_f,
@@ -354,73 +344,6 @@ class NvidiaMoEBackend:
 
     def trellis_qdata_alignment(self, block_size: int) -> tuple[int, int, bool]:
         return (8, 8, True) if block_size == 256 else (4, 4, False)
-
-    def use_trellis_w8a8_batched_decode(
-        self,
-        *,
-        rows: int,
-        top_k: int,
-        expected_slots: int,
-        up_block_size: int,
-        down_block_size: int,
-    ) -> bool:
-        """Return True when NVIDIA Trellis should use bucketed W8A8 GEMV over Gluon prefill."""
-        return _use_trellis_batched_decode(
-            rows=rows,
-            top_k=top_k,
-            expected_slots=expected_slots,
-            up_block_size=up_block_size,
-            down_block_size=down_block_size,
-        )
-
-    def select_trellis_w8a8_gemv_launch(
-        self,
-        target: AcceleratorTarget,
-        *,
-        batched: bool,
-        num_pairs: int,
-        expected_slots: int,
-        out_features: int,
-        in_features: int,
-        block_size: int,
-        rows: int | None = None,
-        is_down: bool = False,
-        logical_dtype_supported: bool = True,
-    ) -> NvidiaTrellisGemvLaunch | None:
-        """Select NVIDIA zero-SMEM Gluon ``dp4a`` W8A8 MoE GEMV launch spec when eligible."""
-        arch = self._resolve_arch(target)
-        if arch is None:
-            return None
-        return _select_trellis_gemv_launch(
-            arch,
-            batched=batched,
-            num_pairs=num_pairs,
-            expected_slots=expected_slots,
-            logical_dtype_supported=logical_dtype_supported,
-            out_features=out_features,
-            in_features=in_features,
-            block_size=block_size,
-            rows=rows,
-            is_down=is_down,
-        )
-
-    def resolve_trellis_gluon_launch(
-        self,
-        target: AcceleratorTarget,
-        *,
-        avg_m: int,
-        block_size: int,
-        bucket_block_m: int | None = None,
-    ) -> NvidiaTrellisGluonLaunch | None:
-        """Resolve NVIDIA Gluon SMEM W8A8 grouped prefill launch spec for ``(avg_m, bs)``."""
-        arch = self._resolve_arch(target)
-        return (
-            None
-            if arch is None
-            else _resolve_trellis_gluon_launch(
-                arch, avg_m=avg_m, block_size=block_size, bucket_block_m=bucket_block_m
-            )
-        )
 
     def plan_int8_prefill(self, inp: Int8PrefillInputs) -> Int8PrefillPlan:
         arch = self._resolve_arch(inp.target)

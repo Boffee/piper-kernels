@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+import traceback
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -11,6 +12,7 @@ import torch
 from _accelerators import (
     ensure_convrot_int8_linear_ops,
     exact_gfx1201_available,
+    forbid_triton_driver,
     mock_rocm_target,
     mock_triton_driver,
 )
@@ -27,6 +29,7 @@ from piper_kernels.ops._linear.convrot.int8 import dispatch as int8_dispatch
 from piper_kernels.ops._linear.convrot.int8 import reference
 from piper_kernels.ops._linear.convrot.int8._amd import backend as amd_backend_mod
 from piper_kernels.ops._linear.convrot.int8._amd import tuning as amd_tuning
+from piper_kernels.ops._linear.convrot.int8.contracts import GemmOperands
 from piper_kernels.weights import ConvRotInt8Tensor
 
 amd_backend = amd_backend_mod.BACKEND
@@ -222,14 +225,15 @@ def test_rdna4_preparation_matmul_and_seed_policies() -> None:
         assert (p.gemm_block_m, p.gemm_group_m) == (128, 8)
     assert sel(t0, in_features=5376, rows=32, out_features=5376) == sel(t0, in_features=5376)
 
-    seed = amd_backend.gemm_accumulator_seed(t1, 4096, 64)
+    a1, a0 = amd_tuning.ARCH_TUNINGS["gfx1201"], amd_tuning.ARCH_TUNINGS["gfx1200"]
+    seed = amd_tuning.accumulator_seed(a1, 4096, 64)
     last_safe = (2**31 - 1 - seed) // (128 * 128)
     assert seed > 0
     assert (
-        amd_backend.gemm_accumulator_seed(t1, 4096, 63),
-        amd_backend.gemm_accumulator_seed(t1, last_safe, 64),
-        amd_backend.gemm_accumulator_seed(t1, last_safe + 1, 64),
-        amd_backend.gemm_accumulator_seed(t0, 4096, 64),
+        amd_tuning.accumulator_seed(a1, 4096, 63),
+        amd_tuning.accumulator_seed(a1, last_safe, 64),
+        amd_tuning.accumulator_seed(a1, last_safe + 1, 64),
+        amd_tuning.accumulator_seed(a0, 4096, 64),
     ) == (0, seed, 0, 0)
 
 
@@ -237,9 +241,11 @@ def test_gfx1201_paired_and_swiglu_selection_boundaries() -> None:
     sel = amd_backend.select_execution_plan
     for arch, dt, r, n, k, stride, custom_n128, exp in (
         ("gfx1201", _BF16, 4096, 14336, 5376, 28672, False, True),
+        ("gfx1201", _FP32, 4096, 14336, 5376, 28672, False, True),
         ("gfx1201", _BF16, 2816, 16384, 6144, 32768, False, True),
         ("gfx1201", _BF16, 20480, 8192, 2048, 16384, False, True),
         ("gfx1201", _BF16, 20480, 14336, 5376, 28672, False, True),
+        ("gfx1201", _BF16, 40960, 14336, 5376, 28672, False, False),
         ("gfx1201", _FP32, 20480, 14336, 5376, 28672, False, False),
         ("gfx1200", _BF16, 4096, 14336, 5376, 28672, False, False),
         ("gfx1201", _BF16, 4096, 6144, 8192, 12288, False, False),
@@ -251,12 +257,33 @@ def test_gfx1201_paired_and_swiglu_selection_boundaries() -> None:
         t = AcceleratorTarget("hip", arch)
         p = sel(t, in_features=k, rows=r, out_features=n)
         p = replace(p, gemm_block_n=128) if custom_n128 else p
-        assert (
-            amd_backend.supports_paired_gemm(
-                t, p, dt, rows=r, in_features=k, out_features=n, output_row_stride=stride
-            )
-            is exp
+        w = torch.empty((n, k), device="meta", dtype=torch.int8)
+        ws = torch.empty((n, 1), device="meta", dtype=_FP32)
+        operands = GemmOperands(
+            input_qdata=torch.empty((r, k), device="meta", dtype=torch.int8),
+            input_scale=torch.empty((r,), device="meta", dtype=_FP32),
+            weight_qdata=w,
+            weight_scale=ws,
+            bias=None,
+            output=torch.empty((r, stride), device="meta", dtype=dt),
+            second_weight=w,
+            second_scale=ws,
+            second_bias=None,
+            paired=True,
         )
+        with (
+            forbid_triton_driver("paired dispatch"),
+            pytest.raises(AssertionError, match="paired dispatch") as exc_info,
+        ):
+            amd_backend.launch_prepared_linear(
+                operands, logical_dtype=dt, execution_plan=p, target=t
+            )
+        frames = [frame.name for frame in traceback.extract_tb(exc_info.value.__traceback__)]
+        assert ("launch_paired_gemm" in frames) is exp
+        assert ("launch_shared_gemm" in frames) is (not exp)
+        assert amd_backend.supports_swiglu_epilogue(
+            t, p, dt, in_features=k, out_features=n, rows=r, output_row_stride=stride
+        ) is (exp and dt is not _FP32)
 
     swiglu_cases: tuple[tuple[str, torch.dtype, int | None, int, int, bool], ...] = (
         ("gfx1201", _BF16, None, 14336, 5376, True),

@@ -6,6 +6,7 @@ from typing import Literal
 
 import pytest
 import torch
+from _accelerators import mock_cuda_target
 from _oracles import standard_dtype_tolerance
 from torch._dynamo.testing import CompileCounterWithBackend
 from torch.nn import functional as F  # noqa: N812
@@ -384,6 +385,28 @@ def test_causal_conv1d_validation_meta_and_cpu_rejection() -> None:
     assert meta_y.device.type == "meta"
     assert meta_y.shape == (2, 7, 64)
     assert meta_y.dtype is torch.bfloat16
+
+
+@pytest.mark.gpu
+@_gpu
+def test_causal_conv1d_unsupported_gpu_preserves_state_version(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    w = torch.randn((64, 4), device="cuda", dtype=torch.bfloat16)
+    cases = []
+    for batch, state_rows, use_idx in ((2, 2, False), (0, 0, False), (0, 2, True)):
+        x = torch.randn((batch, 4, 64), device="cuda", dtype=torch.bfloat16)
+        state = torch.full((state_rows, 4, 64), 2.5, device="cuda", dtype=torch.bfloat16)
+        pos = torch.zeros((batch,), device="cuda", dtype=torch.int32)
+        idx = torch.zeros((batch,), device="cuda", dtype=torch.int32) if use_idx else None
+        cases.append((x, state, pos, idx, state.clone(), state._version))
+
+    mock_cuda_target(monkeypatch, (7, 5))
+    for x, state, pos, idx, state_before, ver_before in cases:
+        with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
+            causal_conv1d(x, w, conv_state=state, conv_state_pos=pos, state_indices=idx)
+        assert state._version == ver_before
+        assert torch.equal(state, state_before)
 
 
 @pytest.mark.parametrize("device", _DEVICES)

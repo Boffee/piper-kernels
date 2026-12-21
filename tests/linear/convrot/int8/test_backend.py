@@ -256,7 +256,9 @@ def test_gpu_nvidia_gluon_and_grouped_triton_dispatch(paired):
 
     for group_m in (0, 16):
         triton_plan = replace(
-            nvidia_backend_mod.BACKEND.baseline_execution_plan(in_features=k),
+            nvidia_backend_mod.BACKEND.grouped_triton_plan(
+                nvidia_backend_mod.BACKEND.select_execution_plan(sm89, in_features=k)
+            ),
             gemm_group_m=group_m,
             triton_specialize_m=False,
             triton_explicit_bias_fma=True,

@@ -2,6 +2,9 @@
 
 import pytest
 import torch
+from _accelerators import forbid_device_probes, forbid_triton_driver
+from torch._subclasses.fake_tensor import FakeTensorMode
+from torch.nn import functional as F  # noqa: N812
 
 from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor
 from piper_kernels.weights.trellis import TrellisLayout
@@ -425,3 +428,40 @@ def test_trellis_validates_group_size_dtype_divisibility_and_layout_before_alloc
             block_size=256,
             group_size=256,
         )
+
+
+def test_trellis_embedding_fake_tensor_mode_avoids_device_probes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_mode = FakeTensorMode()
+    probe = forbid_device_probes(monkeypatch)
+    with forbid_triton_driver() as triton_guard, fake_mode:
+        block_scales = torch.empty((3, 2), dtype=torch.uint8, device="cuda")
+        scale = torch.empty((3,), dtype=torch.float32, device="cuda")
+        var_weight = ConvRotTrellisTensor.from_quantized(
+            torch.empty((3 * 2 * _LAYOUT.bytes_per_block,), dtype=torch.uint8, device="cuda"),
+            block_scales,
+            scale,
+            torch.empty((4,), dtype=torch.int32, device="cuda"),
+            block_size=_LAYOUT.block_size,
+            group_size=64,
+            logical_dtype=torch.bfloat16,
+        )
+        uni_weight = ConvRotTrellisTensor.from_quantized(
+            torch.empty((3, 2 * _LAYOUT.bytes_per_block), dtype=torch.uint8, device="cuda"),
+            block_scales,
+            scale,
+            block_size=_LAYOUT.block_size,
+            group_size=64,
+            logical_dtype=torch.bfloat16,
+        )
+        idx = torch.empty((2, 3), dtype=torch.int64, device="cuda")
+        for weight in (var_weight, uni_weight):
+            out = F.embedding(idx, weight)
+            assert (out.shape, out.dtype, out.device.type) == (
+                (2, 3, 2 * _LAYOUT.block_size),
+                torch.bfloat16,
+                "cuda",
+            )
+    probe.assert_not_called()
+    triton_guard.assert_not_called()

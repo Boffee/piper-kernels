@@ -480,11 +480,25 @@ def test_amd_policy_and_gluon_eligibility_contracts():
             (q_in, w128, "value", 128, 0, 128),
             (q_in, w64o, "key", 64, 0, triton_bm),
         ):
-            kw = {"rotary_dim": rot} if rot else {}
+            aligned = amd_backend.check_operands_aligned(
+                q_t,
+                w_t,
+                storage_sequence_length=((q_t.shape[1] + 63) // 64) * 64,
+                rotary_dim=rot,
+                head_dim=d,
+            )
             assert (
-                backend.partial_row_block_size(
-                    q_t, w_t, operation=op, head_dim=d, target=rdna4, **kw
-                )
+                backend.plan_projection(
+                    rdna4,
+                    contracts.SparseProjectionInputs(
+                        operation=op,
+                        head_dim=d,
+                        input_features=q_t.shape[2],
+                        heads=w_t.shape[0] // d,
+                        rotary_dim=rot,
+                        operands_aligned=aligned,
+                    ),
+                ).block_m
                 == exp_bm
             )
 

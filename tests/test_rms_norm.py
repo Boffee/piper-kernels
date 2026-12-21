@@ -9,6 +9,7 @@ from typing import Any
 
 import pytest
 import torch
+from _accelerators import mock_cuda_target, mock_triton_driver
 from _oracles import standard_dtype_tolerance
 from _triton_inspection import capture_triton_launches
 from torch._dynamo.testing import CompileCounterWithBackend
@@ -901,3 +902,21 @@ def test_norm_op_rejections_across_all_operators() -> None:
         lambda: hc_prepare(hc_x, hc_dw, hc_uw, norm=Norm.rms(w_q)),
     ):
         _expect_err(r"unquantized torch\.Tensor", fn, TypeError)
+
+
+@pytest.mark.gpu
+@_gpu
+def test_rms_norm_empty_tensor_rejects_unsupported_gpu(monkeypatch: pytest.MonkeyPatch) -> None:
+    weight = torch.randn(64, device="cuda", dtype=_BF16)
+    x_empty = torch.empty((0, 64), device="cuda", dtype=_BF16)
+    res_empty = torch.zeros((0, 64), device="cuda", dtype=_BF16)
+    res_ver = res_empty._version
+
+    mock_cuda_target(monkeypatch, (7, 5))
+    mock_triton_driver(monkeypatch, backend="cuda", arch=75, device_index=x_empty.device.index or 0)
+    _expect_err("requires a supported CUDA or ROCm GPU", lambda: rms_norm(x_empty, weight))
+    _expect_err(
+        "requires a supported CUDA or ROCm GPU",
+        lambda: rms_norm(x_empty, weight, residual=res_empty),
+    )
+    assert res_empty._version == res_ver

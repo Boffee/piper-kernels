@@ -17,7 +17,7 @@ from piper_kernels._input_activations import (
     validate_activation_op_args,
 )
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels._validation import is_fake_or_compiling
+from piper_kernels._validation import is_fake_or_compiling, tensors_may_overlap
 from piper_kernels.weights._dispatch import QuantizedWeight
 
 from . import dispatch, validation
@@ -101,16 +101,20 @@ def _run_moe_ffn(ops: MoEOperands) -> torch.Tensor:
     prepared_scale = ops.prepared_scale
 
     if out is not None:
-        if validation.tensors_overlap(out, topk_ids):
+        if tensors_may_overlap(out, topk_ids, conservative_under_compile=True):
             topk_ids = topk_ids.clone()
-        if validation.tensors_overlap(out, topk_weights):
+        if tensors_may_overlap(out, topk_weights, conservative_under_compile=True):
             topk_weights = topk_weights.clone()
-        if expert_to_slot is not None and validation.tensors_overlap(out, expert_to_slot):
+        if expert_to_slot is not None and tensors_may_overlap(
+            out, expert_to_slot, conservative_under_compile=True
+        ):
             expert_to_slot = expert_to_slot.clone()
-        if prepared_scale is not None and validation.tensors_overlap(out, prepared_scale):
+        if prepared_scale is not None and tensors_may_overlap(
+            out, prepared_scale, conservative_under_compile=True
+        ):
             prepared_scale = prepared_scale.clone()
-        if (rows > 1 or prepared_scale is not None) and validation.tensors_overlap(
-            out, resolved_input
+        if (rows > 1 or prepared_scale is not None) and tensors_may_overlap(
+            out, resolved_input, conservative_under_compile=True
         ):
             resolved_input = resolved_input.clone()
 

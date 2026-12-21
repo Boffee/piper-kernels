@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 import torch
 import triton
+from _accelerators import mock_cuda_target
 from _triton_inspection import record_triton_launches
 from torch._dynamo.testing import CompileCounterWithBackend
 
@@ -3915,3 +3916,29 @@ def test_softplus_decay_gates_allow_neg_eigval(device: str) -> None:
     assert b_ag1.grad is not None
     assert b_ag2.grad is not None
     torch.testing.assert_close(b_ag2.grad, b_ag1.grad * 2.0, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.gpu
+@_gpu
+def test_gdn_and_empty_gates_unsupported_gpu_preserve_state_version(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cases = []
+    for batch in (2, 0):
+        inp = _make_inputs(batch, 4, 2, 4, 64, 64, device="cuda", dtype=torch.bfloat16)
+        state = torch.full((batch, 4, 64, 64), 1.5, device="cuda", dtype=torch.float32)
+        cases.append((inp, state, state.clone(), state._version))
+    a0 = torch.zeros((0, 4), device="cuda", dtype=torch.bfloat16)
+    b0 = torch.zeros((0, 4), device="cuda", dtype=torch.bfloat16)
+    a_log = torch.zeros((4,), device="cuda", dtype=torch.float32)
+    dt_bias = torch.zeros((4,), device="cuda", dtype=torch.float32)
+
+    mock_cuda_target(monkeypatch, (7, 5))
+    for inp, state, state_before, ver_before in cases:
+        with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
+            gated_delta_net(*inp, state=state)
+        assert state._version == ver_before
+        assert torch.equal(state, state_before)
+
+    with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
+        softplus_decay_gates(a0, b0, a_log, dt_bias)

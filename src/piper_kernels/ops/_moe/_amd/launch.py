@@ -67,6 +67,7 @@ class AmdTrellisGemvLaunch:
     coop_grid_pad_ctas: int = 4
     is_down: bool = False
     batched: bool = False
+    grid_n: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,6 +75,7 @@ class AmdTrellisUpSwigluLaunch:
     """Resolved AMD RDNA4 fused 4-warp ``bs=256`` ``up_proj`` + SwiGLU launch spec."""
 
     coop_grid_pad_ctas: int = 4
+    grid_n: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -135,6 +137,17 @@ def resolve_trellis_down_fused_coop_grid_n(out_features: int, *, pad_ctas: int =
     )
 
 
+def batched_launch_dims(
+    kind: str, num_warps: int, block_n: int, *, is_splitk: bool = False
+) -> tuple[int, int, int]:
+    """Return ``(mode, num_warps, block_n)`` for batched RDNA4 Trellis GEMV."""
+    if kind == "batched_short" and not is_splitk:
+        return _MODE_SHORT, BATCHED_SHORT_WARPS, BATCHED_SHORT_WARPS * BATCHED_SHORT_ROWS_PER_WARP
+    if kind == "batched_lds" and not is_splitk:
+        return _MODE_LDS, num_warps, block_n
+    return _MODE_GENERAL, 4, 4
+
+
 def _batched_opts(
     spec: AmdTrellisGemvLaunch,
     bs: int,
@@ -143,17 +156,8 @@ def _batched_opts(
     *,
     has_row_offsets: bool = True,
 ) -> tuple[dict[str, object], dict[str, object], int, int, int]:
-    if spec.kind == "batched_short" and not is_splitk:
-        mode, bpr_c, nw, bn = (
-            _MODE_SHORT,
-            bpr,
-            BATCHED_SHORT_WARPS,
-            BATCHED_SHORT_WARPS * BATCHED_SHORT_ROWS_PER_WARP,
-        )
-    elif spec.kind == "batched_lds" and not is_splitk:
-        mode, bpr_c, nw, bn = _MODE_LDS, bpr, spec.num_warps, spec.block_n
-    else:
-        mode, bpr_c, nw, bn = _MODE_GENERAL, 0, 4, 4
+    mode, nw, bn = batched_launch_dims(spec.kind, spec.num_warps, spec.block_n, is_splitk=is_splitk)
+    bpr_c = 0 if mode == _MODE_GENERAL else bpr
     const: dict[str, object] = {
         "mode": mode,
         "block_size": bs,
@@ -311,8 +315,12 @@ def _launch_trellis_batched(
         need_c = need_c or bscales.stride(0) % 4 != 0 or bscales.data_ptr() % 4 != 0
     if need_c:
         bscales = bscales.contiguous()
-    grid_n = resolve_trellis_batched_grid_n(
-        operands.out_features, bn, grid_tiles, nw, pad_ctas=spec.coop_grid_pad_ctas
+    grid_n = (
+        spec.grid_n
+        if (not is_splitk and spec.grid_n > 0)
+        else resolve_trellis_batched_grid_n(
+            operands.out_features, bn, grid_tiles, nw, pad_ctas=spec.coop_grid_pad_ctas
+        )
     )
     grid = (grid_n, grid_tiles, operands.split_k) if is_splitk else (grid_n, grid_tiles)
     dev = x_q.device
@@ -355,6 +363,7 @@ def _launch_m1_up_lds(
     out_features: int,
     rpw: int,
     pad_ctas: int,
+    grid_n: int = 0,
 ) -> None:
     r, w = operands.routing, operands.weight
     if min(out_features, r.num_pairs, operands.num_slots) <= 0:
@@ -363,8 +372,12 @@ def _launch_m1_up_lds(
     x_q, bscales = _prepare_m1_up_lds_inputs(operands.x_q, w.block_scales, bpr)
     grid_y = min(r.num_pairs, MAX_GRID_Y)
     grid_z = triton.cdiv(r.num_pairs, grid_y)
-    grid_n = resolve_trellis_up_swiglu_grid_n(
-        out_features, grid_y * grid_z, cta_n=M1_UP_LDS_WARPS * rpw, pad_ctas=pad_ctas
+    resolved_grid_n = (
+        grid_n
+        if grid_n > 0
+        else resolve_trellis_up_swiglu_grid_n(
+            out_features, grid_y * grid_z, cta_n=M1_UP_LDS_WARPS * rpw, pad_ctas=pad_ctas
+        )
     )
     if isinstance(operands, TrellisUpSwigluOperands):
         act = operands.activation
@@ -382,7 +395,7 @@ def _launch_m1_up_lds(
         const, opts = _up_lds_opts(bpr, rpw, r.has_slot_map, has_row_offsets=meta.has_row_offsets)
         act_args = (0.0, 0.0, 1.0, 0.0)
     with device_context(x_q.device):
-        moe_trellis_int8_dot4_up_lds_amd_kernel[(grid_n, grid_y, grid_z)](
+        moe_trellis_int8_dot4_up_lds_amd_kernel[(resolved_grid_n, grid_y, grid_z)](
             x_q.view(torch.uint32), operands.x_scale.reshape(-1), w.qdata, bscales,
             w.row_scale, w.row_offsets, w.slot_offsets, r.topk_ids_flat,
             r.expert_to_slot, operands.output, out_features, meta.bs_bytes,
@@ -419,6 +432,7 @@ def launch_trellis_proj(operands: TrellisProjLaunchOperands, *, spec: AmdTrellis
                 out_features=operands.out_features,
                 rpw=spec.block_n // M1_UP_LDS_WARPS,
                 pad_ctas=spec.coop_grid_pad_ctas,
+                grid_n=spec.grid_n,
             )
             return
         grid_tiles = r.num_pairs
@@ -462,7 +476,12 @@ def launch_trellis_up_swiglu(
     w = operands.weight
     meta = resolve_trellis_3d_slot_meta(w.qdata, w.block_scales, w.row_offsets)
     _launch_m1_up_lds(
-        operands, meta, out_features=operands.inter_size, rpw=1, pad_ctas=spec.coop_grid_pad_ctas
+        operands,
+        meta,
+        out_features=operands.inter_size,
+        rpw=1,
+        pad_ctas=spec.coop_grid_pad_ctas,
+        grid_n=spec.grid_n,
     )
 
 
@@ -713,6 +732,7 @@ __all__ = [
     "AmdTrellisGemvLaunch",
     "AmdTrellisGluonLaunch",
     "AmdTrellisUpSwigluLaunch",
+    "batched_launch_dims",
     "compile_trellis_down_fused",
     "compile_trellis_gemv",
     "compile_trellis_gluon",

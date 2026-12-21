@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import asdict, dataclass, fields
+from dataclasses import dataclass, fields
 from typing import TYPE_CHECKING, Protocol
 
 from piper_kernels._input_activations import Activation
@@ -91,15 +91,6 @@ class LinearExecutionPlan:
         return (
             self.gemm_kernel in ("gluon_async_copy", "gluon_tma") or self.triton_explicit_bias_fma
         )
-
-    def as_dict(self) -> dict[str, int | bool | str]:
-        """Report effective execution choices, omitting inactive Triton options."""
-        choices = asdict(self)
-        del choices["triton_specialize_m"], choices["triton_explicit_bias_fma"]
-        return choices | {
-            "gemm_specialize_m": self.gemm_specialize_m,
-            "gemm_explicit_bias_fma": self.gemm_explicit_bias_fma,
-        }
 
 
 @dataclass(frozen=True, slots=True)

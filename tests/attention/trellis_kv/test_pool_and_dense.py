@@ -8,6 +8,7 @@ from typing import Any
 
 import pytest
 import torch
+from _accelerators import mock_cuda_target
 from _triton_inspection import record_triton_launches
 from torch._dynamo.testing import CompileCounterWithBackend
 from torch._subclasses.fake_tensor import FakeTensorMode
@@ -1333,3 +1334,35 @@ def test_trellis_freeze_small_n_cuda_graph_and_compile() -> None:
         _compiled_freeze(k_raw.clone(), v_raw.clone(), pids.clone())
         assert counter.frame_count == 1
         _assert_pools_equal(p_comp, p_ref)
+
+
+@pytest.mark.gpu
+@REQUIRE_TRELLIS_KV_GPU
+def test_trellis_freeze_unsupported_gpu_preserves_pool_version(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dev = torch.device("cuda")
+    pool = TrellisKVPagePool.empty(2, 2, 128, device=dev)
+    _fill_sentinels(pool)
+    versions = [buf._version for buf in pool.buffers()]
+    snaps = [buf.clone() for buf in pool.buffers()]
+    cases = (
+        (
+            torch.randn(1, 64, 2, 128, device=dev, dtype=_BF16),
+            torch.randn(1, 64, 2, 128, device=dev, dtype=_BF16),
+            _i32([0], dev),
+        ),
+        (
+            torch.zeros((0, 64, 2, 128), device=dev, dtype=_BF16),
+            torch.zeros((0, 64, 2, 128), device=dev, dtype=_BF16),
+            torch.zeros((0,), dtype=_I32, device=dev),
+        ),
+    )
+
+    mock_cuda_target(monkeypatch, (7, 5))
+    for k_in, v_in, pids in cases:
+        with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
+            freeze_trellis_kv_pages_(k_in, v_in, pool, pids)
+        assert [buf._version for buf in pool.buffers()] == versions
+        for buf, snap in zip(pool.buffers(), snaps, strict=True):
+            assert torch.equal(buf, snap)

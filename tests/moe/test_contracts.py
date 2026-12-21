@@ -13,6 +13,7 @@ import torch
 from _accelerators import forbid_triton_driver
 from torch._dynamo.testing import CompileCounter
 from torch._subclasses.fake_tensor import FakeTensorMode
+from torch.fx.experimental.symbolic_shapes import ShapeEnv
 from torch.nn import functional as F  # noqa: N812
 
 from piper_kernels._input_activations import (
@@ -20,6 +21,7 @@ from piper_kernels._input_activations import (
     validate_activation_op_args,
 )
 from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._validation import tensors_may_overlap
 from piper_kernels.ops import Activation, PreparedActivation, moe_ffn, prepare_input
 from piper_kernels.ops._moe import contracts as moe_contracts
 from piper_kernels.ops._moe import reference as moe_reference
@@ -495,16 +497,35 @@ def test_overlapping_out_and_weight_aliasing_rejected_before_mutation() -> None:
         call_moe(x1, w_int8, ids1[:, :0], wts3[:1, :0], out=aliased_scale[:1])
     assert torch.equal(aliased_scale, torch.ones((2, 64), dtype=_FP32))
 
-    @torch.compile(fullgraph=True, backend="aot_eager")
-    def compiled_weight_alias(inp: torch.Tensor) -> torch.Tensor:
-        return call_moe(inp, w_int8, ids1, wts3[:1], out=aliased_scale[1:])
+    for dynamic in (False, True):
 
-    try:
-        with pytest.raises(Exception, match="alias weight storage"):
-            compiled_weight_alias(x1)
-    finally:
-        torch._dynamo.reset()
+        @torch.compile(fullgraph=True, dynamic=dynamic, backend="aot_eager")
+        def compiled_weight_alias(inp: torch.Tensor) -> torch.Tensor:
+            return call_moe(inp, w_int8, ids1, wts3[:1], out=aliased_scale[1:])
+
+        try:
+            with pytest.raises(Exception, match="alias weight storage"):
+                compiled_weight_alias(x1)
+        finally:
+            torch._dynamo.reset()
     assert torch.equal(aliased_scale, torch.ones((2, 64), dtype=_FP32))
+
+    # Shared L0 overlap checks: symbolic empty slices never false-positive, while
+    # shared-storage symbolic tensors respect conservative_under_compile.
+    shape_env = ShapeEnv()
+    with FakeTensorMode(shape_env=shape_env):
+        sym = shape_env.create_unbacked_symint()
+        sym_buf = torch.empty((4, sym), device="meta")
+        assert not tensors_may_overlap(sym_buf[:0], sym_buf, conservative_under_compile=True)
+        assert tensors_may_overlap(sym_buf, sym_buf.detach(), conservative_under_compile=True)
+        assert not tensors_may_overlap(sym_buf, sym_buf.detach(), conservative_under_compile=False)
+        concrete_buf = torch.empty((4, 8), device="meta")
+        assert not tensors_may_overlap(
+            concrete_buf[:2], concrete_buf[2:], conservative_under_compile=True
+        )
+        assert tensors_may_overlap(
+            concrete_buf, concrete_buf.detach(), conservative_under_compile=True
+        )
 
     tr_w = _trellis_weights(2, 128, 128, seed=154)
     buf = torch.ones((4096,), dtype=torch.uint8)
@@ -1249,6 +1270,11 @@ def _expected_fused_down_plan(arch: int, bs: int, top_k: int) -> tuple[bool, int
     return True, 0, (128 if (arch == 80 and bs == 256) else None)
 
 
+def _bound_spec(fn: object) -> Any:
+    assert isinstance(fn, partial)
+    return fn.keywords["spec"]
+
+
 def test_nvidia_trellis_schedule_policies() -> None:
     """Verify NVIDIA Trellis M=1, batched, fused-up, fused-down coop, and Gluon policies."""
     nv_be = nv_backend.BACKEND
@@ -1262,45 +1288,51 @@ def test_nvidia_trellis_schedule_policies() -> None:
         (False, 64): (4, 4),
     }
     batched_cases = (
-        (8, 32, 128, None, 2),
-        (16, 32, 256, None, 2),
-        (32, 32, 64, None, 2),
-        (16, 128, 256, 2, 2),
-        (33, 32, 256, None, 4),
-        (64, 32, 128, None, 4),
-        (16, 128, 64, 4, 4),
-        (16, 128, 256, 4, 4),
+        (2, 4, 32, 128, 2),
+        (2, 8, 32, 256, 2),
+        (2, 8, 32, 64, 2),
+        (2, 8, 128, 256, 2),
+        (3, 8, 32, 256, 4),
+        (4, 8, 32, 256, 4),
+        (8, 8, 32, 128, 4),
+        (4, 4, 128, 64, 4),
+        (4, 4, 128, 256, 4),
     )
 
-    def _gemv(target: AcceleratorTarget, **kw: Any) -> Any:
-        kw.setdefault("out_features", 512)
-        return nv_be.select_trellis_w8a8_gemv_launch(target, in_features=512, **kw)
-
-    def _plan_trellis(target: AcceleratorTarget, rows: int, bs: int, act_fn: str) -> Any:
-        out_f = 512 if act_fn == "swiglu" else 256
-        return nv_be.plan_trellis_moe(
+    def _plan_decode(
+        target: AcceleratorTarget,
+        rows: int,
+        bs: int,
+        act_fn: str = "swiglu",
+        *,
+        top_k: int = 8,
+        num_slots: int = 16,
+    ) -> moe_contracts.TrellisDecodePlan:
+        plan = nv_be.plan_trellis_moe(
             moe_contracts.TrellisMoEPlanInputs(
                 target=target,
                 rows=rows,
-                top_k=8,
-                num_slots=16,
+                top_k=top_k,
+                num_slots=num_slots,
                 active_slots_hint=0,
                 logical_dtype_supported=True,
                 logical_elem_bytes=2,
                 hidden_size=512,
                 intermediate_size=256,
-                gate_up_out=out_f,
+                gate_up_out=512 if act_fn == "swiglu" else 256,
                 up_block_size=bs,
                 down_block_size=bs,
                 activation_fn=act_fn,
             )
         )
+        assert plan.kind == "w8a8_decode"
+        assert plan.decode_plan is not None
+        return plan.decode_plan
 
     for arch in (80, 86, 89, 120, 121):
         target, is_sm12x = AcceleratorTarget("cuda", f"sm{arch}"), arch in (120, 121)
         for bs in (64, 128, 256):
-            m1 = _gemv(target, batched=False, num_pairs=4, expected_slots=32, block_size=bs)
-            assert m1 is not None
+            m1 = _bound_spec(_plan_decode(target, 1, bs, top_k=4, num_slots=32).launch_up)
             exp_m1 = (
                 (1, 4 if bs == 256 else 2, 2, 128)
                 if is_sm12x
@@ -1314,70 +1346,59 @@ def test_nvidia_trellis_schedule_policies() -> None:
             assert (m1.block_m, m1.num_warps, m1.rows_per_warp, m1.maxnreg) == exp_m1
 
             for tk in (2, 3, 6, 8, 9):
-                dn = _gemv(
-                    target,
-                    batched=False,
-                    num_pairs=tk,
-                    expected_slots=max(8, tk),
-                    block_size=bs,
-                    rows=1,
-                    is_down=True,
-                )
-                assert dn is not None
+                dp = _plan_decode(target, 1, bs, top_k=tk, num_slots=max(8, tk))
+                dn, fused_dn = _bound_spec(dp.launch_down), _bound_spec(dp.launch_fused_down)
+                exp_fd = _expected_fused_down_plan(arch, bs, tk)
                 assert (
                     dn.fused_down_has_full,
                     dn.fused_down_tail_mode,
                     dn.fused_down_maxnreg,
-                ) == _expected_fused_down_plan(arch, bs, tk)
+                ) == exp_fd
+                assert (fused_dn.has_full, fused_dn.tail_mode, fused_dn.maxnreg) == exp_fd
 
             for avg_m in (16, 32, 64, 128):
-                g_sched = nv_be.resolve_trellis_gluon_launch(target, avg_m=avg_m, block_size=bs)
-                assert g_sched is not None
+                g_plan = nv_be.plan_trellis_gluon_prefill(
+                    moe_contracts.TrellisGluonPrefillInputs(
+                        target=target,
+                        chunk_rows=avg_m,
+                        top_k=1,
+                        num_slots=1,
+                        active_slots_hint=0,
+                        fallback_block_m=16,
+                        hidden_size=512,
+                        intermediate_size=512,
+                        gate_up_out=1024,
+                        up_block_size=bs,
+                        down_block_size=bs,
+                    )
+                )
+                assert g_plan is not None
+                assert g_plan.up_plan is not None
                 exp_mr = (
                     (128 if (bs == 256 or avg_m in (16, 64)) else None)
                     if is_sm12x
                     else (128 if (arch == 89 and bs == 256) else None)
                 )
-                assert g_sched.maxnreg == exp_mr
+                assert _bound_spec(g_plan.up_plan.launch).maxnreg == exp_mr
 
             for act_fn in ("swiglu", "gelu_tanh"):
-                out_f = 512 if act_fn == "swiglu" else 256
                 for rows in (1, 2):
-                    plan = _plan_trellis(target, rows, bs, act_fn)
-                    assert plan.kind == "w8a8_decode"
-                    assert plan.decode_plan is not None
+                    dp = _plan_decode(target, rows, bs, act_fn)
                     expect_fused = (rows == 1) and (act_fn == "swiglu")
-                    assert plan.decode_plan.use_fused_up_swiglu is expect_fused
-                    nv_up = _gemv(
-                        target,
-                        batched=(rows > 1),
-                        num_pairs=rows * 8,
-                        expected_slots=16,
-                        out_features=out_f,
-                        block_size=bs,
-                        rows=rows,
-                        is_down=False,
+                    assert dp.use_fused_up_swiglu is expect_fused
+                    assert _bound_spec(dp.launch_up).fused_up_maxnreg == (
+                        64 if (rows == 1 and arch >= 120) else None
                     )
-                    assert nv_up is not None
-                    assert nv_up.fused_up_maxnreg == (64 if (rows == 1 and arch >= 120) else None)
                     if expect_fused:
-                        assert isinstance(plan.decode_plan.launch_fused_up, partial)
-                        assert plan.decode_plan.launch_fused_up.keywords["spec"].maxnreg == (
+                        assert _bound_spec(dp.launch_fused_up).maxnreg == (
                             64 if arch >= 120 else None
                         )
 
-        for num_pairs, expected_slots, bs, rows, exp_bm in batched_cases:
-            for is_down in (False, True):
-                b = _gemv(
-                    target,
-                    batched=True,
-                    num_pairs=num_pairs,
-                    expected_slots=expected_slots,
-                    block_size=bs,
-                    rows=rows,
-                    is_down=is_down,
-                )
-                assert b is not None
+        for rows, top_k, num_slots, bs, exp_bm in batched_cases:
+            dp = _plan_decode(target, rows, bs, top_k=top_k, num_slots=num_slots)
+            assert dp.batched is True
+            for is_down, launch_fn in ((False, dp.launch_up), (True, dp.launch_down)):
+                b = _bound_spec(launch_fn)
                 nw, rpw = sm12x_nw_rpw[(is_down, bs)] if is_sm12x else (4, 4 if is_down else 2)
                 assert (b.block_m, b.num_warps, b.rows_per_warp, b.maxnreg) == (
                     exp_bm,
@@ -1468,6 +1489,26 @@ def test_prefill_chunk_balance_and_rdna4_schedules() -> None:
             == expected
         )
 
+    def _amd_gluon(
+        avg_m: int, *, fallback_block_m: int = 16, down_eligible: bool = True
+    ) -> moe_contracts.TrellisGluonPrefillPlan | None:
+        return amd_be.plan_trellis_gluon_prefill(
+            sched.TrellisGluonPrefillInputs(
+                target=gfx1201,
+                chunk_rows=avg_m,
+                top_k=1,
+                num_slots=1,
+                active_slots_hint=0,
+                fallback_block_m=fallback_block_m,
+                hidden_size=512,
+                intermediate_size=512,
+                gate_up_out=1024,
+                up_block_size=256,
+                down_block_size=256,
+                down_eligible=down_eligible,
+            )
+        )
+
     for avg_m, exp_bm in [
         (8, 32),
         (24, 32),
@@ -1477,19 +1518,20 @@ def test_prefill_chunk_balance_and_rdna4_schedules() -> None:
         (193, 256),
         (512, 256),
     ]:
-        g_sched = amd_be.resolve_trellis_gluon_launch(gfx1201, avg_m=avg_m, block_size=256)
-        assert g_sched is not None
-        assert g_sched.block_m == exp_bm
-    assert amd_be.resolve_trellis_gluon_launch(gfx1201, avg_m=513, block_size=256) is None
-    fb_sched = amd_be.resolve_trellis_gluon_launch(
-        gfx1201, avg_m=16, block_size=256, bucket_block_m=16
-    )
-    assert fb_sched is not None
-    assert fb_sched.block_m == 16
-    assert (
-        amd_be.resolve_trellis_gluon_launch(gfx1201, avg_m=32, block_size=256, bucket_block_m=64)
-        is None
-    )
+        g_plan = _amd_gluon(avg_m)
+        assert g_plan is not None
+        assert g_plan.up_plan is not None
+        assert (g_plan.bucket_block_m, g_plan.up_plan.block_m) == (exp_bm, exp_bm)
+    g_over = _amd_gluon(513)
+    assert g_over is not None
+    assert (g_over.up_plan, g_over.down_plan) == (None, None)
+    fb_plan = _amd_gluon(16, fallback_block_m=16, down_eligible=False)
+    assert fb_plan is not None
+    assert fb_plan.up_plan is not None
+    assert (fb_plan.bucket_block_m, fb_plan.up_plan.block_m, fb_plan.down_plan) == (16, 16, None)
+    no_fb_plan = _amd_gluon(32, fallback_block_m=64, down_eligible=False)
+    assert no_fb_plan is not None
+    assert (no_fb_plan.up_plan, no_fb_plan.down_plan) == (None, None)
     for target, chunk_rows, exp_bm in ((gfx1201, 24, 16), (gfx1201, 32, 32), (gfx1200, 32, 128)):
         inputs = sched.Int8PrefillInputs(
             target=target, chunk_rows=chunk_rows, top_k=2, num_slots=1, active_slots_hint=0
