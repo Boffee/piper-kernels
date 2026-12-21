@@ -121,104 +121,33 @@ def _eval_conv_and_residual_tile(
 
 
 @triton.jit
-def _apply_norm_weight_tile(
+def _norm_and_rotate_tile(
     vals,
+    inv_rms,
     w_ptr,
-    offs_c,
-    stride_w,
-    c_mask,
-    norm_weight_offset,
-    has_norm_weight: tl.constexpr,
-):
-    """Apply optional ``(weight + offset)`` RMSNorm scaling and zero masked tail lanes."""
-    if has_norm_weight:
-        w_vals = tl.load(w_ptr + offs_c * stride_w, mask=c_mask, other=0.0).to(tl.float32)
-        vals = vals * (w_vals + norm_weight_offset)
-    return tl.where(c_mask, vals, 0.0)
-
-
-@triton.jit
-def _resolve_int8_scale(
-    row_amax,
-    static_scale_ptr,
-    has_static_scale: tl.constexpr,
-    recip_scale: tl.constexpr,
-):
-    """Resolve static or clamped dynamic per-row INT8 quantization scale."""
-    if has_static_scale:
-        return tl.load(static_scale_ptr).to(tl.float32)
-    return tl.maximum(int8_scale_from_max(row_amax, recip_scale), 1e-30)
-
-
-@triton.jit
-def _eval_row_chunk(
-    x_row,
-    base_ptr,
-    d_row,
-    r_row,
-    o_row,
-    w_ptr,
-    stride_xs,
-    stride_bk,
-    stride_dk,
-    stride_dg,
-    stride_rc,
-    stride_w,
-    pos,
     offs_c_i32,
     eff_channels,
-    kernel_size,
-    group_size,
+    stride_w,
     norm_weight_offset,
     block_c: tl.constexpr,
-    static_k: tl.constexpr,
-    group_shift: tl.constexpr,
-    has_base: tl.constexpr,
-    has_residual: tl.constexpr,
     has_norm: tl.constexpr,
     has_norm_weight: tl.constexpr,
-    store_out: tl.constexpr,
     do_rotate: tl.constexpr,
     convrot_group_size: tl.constexpr,
     use_warp32: tl.constexpr,
     accelerator_backend: tl.constexpr,
 ):
-    """Evaluate one row chunk's conv (+ residual), sum_sq, and optional norm-weight + ConvRot."""
-    vals = _eval_conv_and_residual_tile(
-        x_row,
-        base_ptr,
-        d_row,
-        r_row,
-        o_row,
-        stride_xs,
-        stride_bk,
-        stride_dk,
-        stride_dg,
-        stride_rc,
-        pos,
-        offs_c_i32,
-        eff_channels,
-        kernel_size,
-        group_size,
-        block_c=block_c,
-        static_k=static_k,
-        group_shift=group_shift,
-        has_base=has_base,
-        has_residual=has_residual,
-        store_out=store_out,
-    )
-    chunk_sq = tl.sum(vals * vals, axis=0) if has_norm else tl.full((), 0.0, dtype=tl.float32)
-    if do_rotate:
-        if has_norm:
-            vals = _apply_norm_weight_tile(
-                vals,
-                w_ptr,
-                offs_c_i32.to(tl.int64),
-                stride_w,
-                offs_c_i32 < eff_channels,
-                norm_weight_offset,
-                has_norm_weight=has_norm_weight,
+    """Apply optional RMSNorm scaling and optional normalized ConvRot H4 rotation to one tile."""
+    c_mask = offs_c_i32 < eff_channels
+    if has_norm:
+        vals = vals * inv_rms
+        if has_norm_weight:
+            w_vals = tl.load(w_ptr + offs_c_i32.to(tl.int64) * stride_w, mask=c_mask, other=0.0).to(
+                tl.float32
             )
+            vals = vals * (w_vals + norm_weight_offset)
+        vals = tl.where(c_mask, vals, 0.0)
+    if do_rotate:
         vals = rotate_hadamard_groups(
             vals,
             block_c,
@@ -227,7 +156,44 @@ def _eval_row_chunk(
             use_warp32=use_warp32,
             accelerator_backend=accelerator_backend,
         )
-    return vals, chunk_sq
+    return vals
+
+
+@triton.jit
+def _resolve_and_store_int8_scale(
+    amax_vec,
+    amax_mult,
+    scale_ptr,
+    pid_tok,
+    static_scale_ptr,
+    is_convrot: tl.constexpr,
+    has_static_scale: tl.constexpr,
+    recip_scale: tl.constexpr,
+):
+    """Resolve and store the per-row INT8 quantization scale (or return ``1.0``)."""
+    if not is_convrot:
+        return tl.full((), 1.0, dtype=tl.float32)
+    if has_static_scale:
+        scale = tl.load(static_scale_ptr).to(tl.float32)
+    else:
+        row_amax = tl.max(amax_vec, axis=0) * amax_mult
+        scale = tl.maximum(int8_scale_from_max(row_amax, recip_scale), 1e-30)
+    tl.store(scale_ptr + pid_tok, scale)
+    return scale
+
+
+@triton.jit
+def _store_row_tile(
+    o_row,
+    offs_i32,
+    eff_channels,
+    vals,
+    scale,
+    is_convrot: tl.constexpr,
+):
+    """Quantize (when ConvRot) or cast and store one channel tile to ``o_row``."""
+    out_vals = round_to_int8(vals / scale) if is_convrot else vals.to(o_row.dtype.element_ty)
+    tl.store(o_row + offs_i32.to(tl.int64), out_vals, mask=offs_i32 < eff_channels)
 
 
 @triton.jit
@@ -362,119 +328,119 @@ def dynamic_conv1d_row_kernel(
     o_row = out_ptr + pid_tok * tl.cast(eff_channels, tl.int64)
     recip_scale: tl.constexpr = accelerator_backend == "hip"
     is_convrot: tl.constexpr = convrot_group_size > 0
-    base_offs_i32 = tl.arange(0, block_c)
+    base_offs = tl.arange(0, block_c)
 
     if single_pass:
-        mask0 = base_offs_i32 < eff_channels
-        offs0 = base_offs_i32.to(tl.int64)
-        # Under ConvRot, Hadamard linearity lets each chunk rotate before applying inv_rms,
-        # enabling the 0 B rotation LDS 2-chunk warp32 path for 4096 < channels <= 8192.
-        v0, sq0 = _eval_row_chunk(
+        v0 = _eval_conv_and_residual_tile(
             x_row,
             base_ptr,
             d_row,
             r_row,
             o_row,
-            w_ptr,
             stride_xs,
             stride_bk,
             stride_dk,
             stride_dg,
             stride_rc,
-            stride_w,
             pos,
-            base_offs_i32,
+            base_offs,
             eff_channels,
             kernel_size,
             group_size,
-            norm_weight_offset,
             block_c=block_c,
             static_k=static_k,
             group_shift=group_shift,
             has_base=has_base,
             has_residual=has_residual,
-            has_norm=has_norm,
-            has_norm_weight=has_norm_weight,
             store_out=False,
-            do_rotate=is_convrot,
-            convrot_group_size=convrot_group_size,
-            use_warp32=use_warp32,
-            accelerator_backend=accelerator_backend,
         )
-        if not is_convrot:
-            if has_norm:
-                inv_rms = tl.rsqrt(sq0 / tl.cast(eff_channels, tl.float32) + norm_eps)
-                v0 = _apply_norm_weight_tile(
-                    v0 * inv_rms,
-                    w_ptr,
-                    offs0,
-                    stride_w,
-                    mask0,
-                    norm_weight_offset,
-                    has_norm_weight=has_norm_weight,
-                )
-            tl.store(o_row + offs0, v0.to(o_row.dtype.element_ty), mask=mask0)
-            return
-
+        offs1 = block_c + base_offs
         if num_chunks == 2:
-            offs1_i32 = block_c + base_offs_i32
-            mask1 = offs1_i32 < eff_channels
-            offs1 = offs1_i32.to(tl.int64)
-            v1, sq1 = _eval_row_chunk(
+            v1 = _eval_conv_and_residual_tile(
                 x_row,
                 base_ptr,
                 d_row,
                 r_row,
                 o_row,
-                w_ptr,
                 stride_xs,
                 stride_bk,
                 stride_dk,
                 stride_dg,
                 stride_rc,
-                stride_w,
                 pos,
-                offs1_i32,
+                offs1,
                 eff_channels,
                 kernel_size,
                 group_size,
-                norm_weight_offset,
                 block_c=block_c,
                 static_k=static_k,
                 group_shift=group_shift,
                 has_base=has_base,
                 has_residual=has_residual,
+                store_out=False,
+            )
+            sq_vec = (v0 * v0 + v1 * v1) if has_norm else v0
+        else:
+            v1 = v0
+            sq_vec = (v0 * v0) if has_norm else v0
+
+        inv_rms = (
+            tl.rsqrt(tl.sum(sq_vec, axis=0) / tl.cast(eff_channels, tl.float32) + norm_eps)
+            if has_norm
+            else tl.full((), 1.0, dtype=tl.float32)
+        )
+        v0 = _norm_and_rotate_tile(
+            v0,
+            inv_rms,
+            w_ptr,
+            base_offs,
+            eff_channels,
+            stride_w,
+            norm_weight_offset,
+            block_c=block_c,
+            has_norm=has_norm,
+            has_norm_weight=has_norm_weight,
+            do_rotate=is_convrot,
+            convrot_group_size=convrot_group_size,
+            use_warp32=use_warp32,
+            accelerator_backend=accelerator_backend,
+        )
+        if num_chunks == 2:
+            v1 = _norm_and_rotate_tile(
+                v1,
+                inv_rms,
+                w_ptr,
+                offs1,
+                eff_channels,
+                stride_w,
+                norm_weight_offset,
+                block_c=block_c,
                 has_norm=has_norm,
                 has_norm_weight=has_norm_weight,
-                store_out=False,
-                do_rotate=True,
+                do_rotate=is_convrot,
                 convrot_group_size=convrot_group_size,
                 use_warp32=use_warp32,
                 accelerator_backend=accelerator_backend,
             )
-            if has_norm:
-                inv_rms = tl.rsqrt((sq0 + sq1) / tl.cast(eff_channels, tl.float32) + norm_eps)
-                v0 = v0 * inv_rms
-                v1 = v1 * inv_rms
-            row_amax = (
-                tl.full((), 0.0, dtype=tl.float32)
-                if has_static_scale
-                else tl.maximum(tl.max(tl.abs(v0), axis=0), tl.max(tl.abs(v1), axis=0))
-            )
-            scale = _resolve_int8_scale(row_amax, static_scale_ptr, has_static_scale, recip_scale)
-            tl.store(o_row + offs0, round_to_int8(v0 / scale), mask=mask0)
-            tl.store(o_row + offs1, round_to_int8(v1 / scale), mask=mask1)
-        else:
-            if has_norm:
-                v0 = v0 * tl.rsqrt(sq0 / tl.cast(eff_channels, tl.float32) + norm_eps)
-            row_amax = (
-                tl.full((), 0.0, dtype=tl.float32)
-                if has_static_scale
-                else tl.max(tl.abs(v0), axis=0)
-            )
-            scale = _resolve_int8_scale(row_amax, static_scale_ptr, has_static_scale, recip_scale)
-            tl.store(o_row + offs0, round_to_int8(v0 / scale), mask=mask0)
-        tl.store(scale_ptr + pid_tok, scale)
+
+        amax_vec = (
+            (tl.maximum(tl.abs(v0), tl.abs(v1)) if num_chunks == 2 else tl.abs(v0))
+            if (is_convrot and not has_static_scale)
+            else v0
+        )
+        scale = _resolve_and_store_int8_scale(
+            amax_vec,
+            tl.full((), 1.0, dtype=tl.float32),
+            scale_ptr,
+            pid_tok,
+            static_scale_ptr,
+            is_convrot=is_convrot,
+            has_static_scale=has_static_scale,
+            recip_scale=recip_scale,
+        )
+        _store_row_tile(o_row, base_offs, eff_channels, v0, scale, is_convrot=is_convrot)
+        if num_chunks == 2:
+            _store_row_tile(o_row, offs1, eff_channels, v1, scale, is_convrot=is_convrot)
         return
 
     needs_first_pass: tl.constexpr = has_norm or (is_convrot and not has_static_scale)
@@ -483,59 +449,71 @@ def dynamic_conv1d_row_kernel(
     cache_conv_in_out: tl.constexpr = (not has_residual) and (not is_convrot)
     pass1_rotate: tl.constexpr = is_convrot and not has_static_scale
 
-    sum_sq = tl.full((), 0.0, dtype=tl.float32)
-    row_amax = tl.full((), 0.0, dtype=tl.float32)
+    sum_sq_vec = tl.zeros([block_c], dtype=tl.float32)
+    amax_vec = tl.zeros([block_c], dtype=tl.float32)
     if needs_first_pass:
         for c_start in range(0, eff_channels, block_c):
-            vals, chunk_sq = _eval_row_chunk(
+            offs_i32 = c_start + base_offs
+            vals = _eval_conv_and_residual_tile(
                 x_row,
                 base_ptr,
                 d_row,
                 r_row,
                 o_row,
-                w_ptr,
                 stride_xs,
                 stride_bk,
                 stride_dk,
                 stride_dg,
                 stride_rc,
-                stride_w,
                 pos,
-                c_start + base_offs_i32,
+                offs_i32,
                 eff_channels,
                 kernel_size,
                 group_size,
-                norm_weight_offset,
                 block_c=block_c,
                 static_k=static_k,
                 group_shift=group_shift,
                 has_base=has_base,
                 has_residual=has_residual,
-                has_norm=has_norm,
-                has_norm_weight=has_norm_weight,
                 store_out=cache_conv_in_out,
-                do_rotate=pass1_rotate,
-                convrot_group_size=convrot_group_size,
-                use_warp32=use_warp32,
-                accelerator_backend=accelerator_backend,
             )
             if has_norm:
-                sum_sq += chunk_sq
+                sum_sq_vec += vals * vals
             if pass1_rotate:
-                row_amax = tl.maximum(row_amax, tl.max(tl.abs(vals), axis=0))
+                # Hadamard linearity lets Pass 1 measure pre-inv_rms rotated maxima once per row.
+                rot = _norm_and_rotate_tile(
+                    vals,
+                    tl.full((), 1.0, dtype=tl.float32),
+                    w_ptr,
+                    offs_i32,
+                    eff_channels,
+                    stride_w,
+                    norm_weight_offset,
+                    block_c=block_c,
+                    has_norm=has_norm,
+                    has_norm_weight=has_norm_weight,
+                    do_rotate=True,
+                    convrot_group_size=convrot_group_size,
+                    use_warp32=use_warp32,
+                    accelerator_backend=accelerator_backend,
+                )
+                amax_vec = tl.maximum(amax_vec, tl.abs(rot))
 
     inv_rms = (
-        tl.rsqrt(sum_sq / tl.cast(eff_channels, tl.float32) + norm_eps)
+        tl.rsqrt(tl.sum(sum_sq_vec, axis=0) / tl.cast(eff_channels, tl.float32) + norm_eps)
         if has_norm
         else tl.full((), 1.0, dtype=tl.float32)
     )
-    if is_convrot:
-        scale = _resolve_int8_scale(
-            row_amax * inv_rms, static_scale_ptr, has_static_scale, recip_scale
-        )
-        tl.store(scale_ptr + pid_tok, scale)
-    else:
-        scale = tl.full((), 1.0, dtype=tl.float32)
+    scale = _resolve_and_store_int8_scale(
+        amax_vec,
+        inv_rms,
+        scale_ptr,
+        pid_tok,
+        static_scale_ptr,
+        is_convrot=is_convrot,
+        has_static_scale=has_static_scale,
+        recip_scale=recip_scale,
+    )
 
     reloads_global: tl.constexpr = needs_first_pass and (has_residual or cache_conv_in_out)
     if reloads_global:
@@ -544,9 +522,9 @@ def dynamic_conv1d_row_kernel(
         tl.debug_barrier()
 
     for c_start in range(0, eff_channels, block_c):
-        offs_c_i32 = c_start + base_offs_i32
-        c_mask = offs_c_i32 < eff_channels
-        offs_c = offs_c_i32.to(tl.int64)
+        offs_i32 = c_start + base_offs
+        c_mask = offs_i32 < eff_channels
+        offs_c = offs_i32.to(tl.int64)
         if reloads_global:
             src_ptrs = (r_row + offs_c * stride_rc) if has_residual else (o_row + offs_c)
             vals = tl.load(src_ptrs, mask=c_mask, other=0.0).to(tl.float32)
@@ -563,7 +541,7 @@ def dynamic_conv1d_row_kernel(
                 stride_dg,
                 stride_rc,
                 pos,
-                offs_c_i32,
+                offs_i32,
                 eff_channels,
                 kernel_size,
                 group_size,
@@ -574,28 +552,23 @@ def dynamic_conv1d_row_kernel(
                 has_residual=has_residual,
                 store_out=False,
             )
-        if has_norm:
-            vals = _apply_norm_weight_tile(
-                vals * inv_rms,
-                w_ptr,
-                offs_c,
-                stride_w,
-                c_mask,
-                norm_weight_offset,
-                has_norm_weight=has_norm_weight,
-            )
-        if is_convrot:
-            rot = rotate_hadamard_groups(
-                vals,
-                block_c,
-                convrot_group_size,
-                normalize=True,
-                use_warp32=use_warp32,
-                accelerator_backend=accelerator_backend,
-            )
-            tl.store(o_row + offs_c, round_to_int8(rot / scale), mask=c_mask)
-        else:
-            tl.store(o_row + offs_c, vals.to(o_row.dtype.element_ty), mask=c_mask)
+        vals = _norm_and_rotate_tile(
+            vals,
+            inv_rms,
+            w_ptr,
+            offs_i32,
+            eff_channels,
+            stride_w,
+            norm_weight_offset,
+            block_c=block_c,
+            has_norm=has_norm,
+            has_norm_weight=has_norm_weight,
+            do_rotate=is_convrot,
+            convrot_group_size=convrot_group_size,
+            use_warp32=use_warp32,
+            accelerator_backend=accelerator_backend,
+        )
+        _store_row_tile(o_row, offs_i32, eff_channels, vals, scale, is_convrot=is_convrot)
 
 
 __all__ = [

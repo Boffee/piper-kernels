@@ -79,12 +79,7 @@ def grouped_dynamic_conv1d_reference(
     num_groups = delta_kernel.shape[-1]
     group_size = channels // num_groups
 
-    convrot_group_size = 0
-    convrot_input_scale: torch.Tensor | None = None
-    if prepare_for is not None:
-        convrot_group_size, convrot_input_scale = validate_dynamic_conv_prepare_for(
-            prepare_for, x=x
-        )
+    convrot_group_size, convrot_input_scale = validate_dynamic_conv_prepare_for(prepare_for, x=x)
 
     def _finalize(out: torch.Tensor) -> torch.Tensor | PreparedActivation:
         if prepare_for is None:

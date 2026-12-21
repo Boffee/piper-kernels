@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
-from contextlib import nullcontext
 from dataclasses import dataclass
-from typing import NoReturn, cast, overload
+from typing import Any, NoReturn, cast, overload
 
 import torch
 
@@ -23,15 +22,14 @@ from .validation import (
     validate_grouped_dynamic_conv1d,
 )
 
-_PREVALIDATED_DYNAMIC_CONV: PrevalidationSlot[tuple[ValidatedDynamicConvArgs, bool]] = (
-    PrevalidationSlot("piper_grouped_dynamic_conv1d_validated_state")
+_PREVALIDATED_DYNAMIC_CONV: PrevalidationSlot[ValidatedDynamicConvArgs] = PrevalidationSlot(
+    "piper_grouped_dynamic_conv1d_validated_state"
 )
-_RESIDUAL_OP_DEFAULTS: tuple[object, ...] = (None, None, None, 0.0, 0, None, False)
 
 
 @dataclass(frozen=True, slots=True)
 class _OpCall:
-    """Flat validated-op arguments shared across stateless, residual, fake, and autograd hooks."""
+    """Validated-op arguments shared across stateless, residual, fake, and autograd hooks."""
 
     x: torch.Tensor
     base_kernel: torch.Tensor | None
@@ -57,21 +55,9 @@ class _OpCall:
         )
 
     @classmethod
-    def from_residual_args(cls, args: tuple[object, ...]) -> _OpCall:
-        p = (*args, *_RESIDUAL_OP_DEFAULTS[len(args) - 4 :])
-        return cls(
-            x=cast(torch.Tensor, p[0]),
-            base_kernel=cast(torch.Tensor | None, p[1]),
-            delta_kernel=cast(torch.Tensor, p[2]),
-            residual=cast(torch.Tensor, p[3]),
-            block_size=cast(int | None, p[4]),
-            norm_weight=cast(torch.Tensor | None, p[5]),
-            norm_eps=cast(float | None, p[6]),
-            norm_weight_offset=cast(float, p[7]),
-            convrot_group_size=cast(int, p[8]),
-            convrot_input_scale=cast(torch.Tensor | None, p[9]),
-            return_output=cast(bool, p[10]),
-        )
+    def from_args(cls, args: tuple[object, ...], *, has_residual: bool) -> _OpCall:
+        flat: tuple[Any, ...] = args if has_residual else (*args[:3], None, *args[3:])
+        return cls(*flat)
 
 
 def _reject_dynamic_conv_neg_or_conj_views(*_args: object, **_kwargs: object) -> NoReturn:
@@ -82,8 +68,7 @@ def _validate_call(
     call: _OpCall,
     *,
     consume_prevalidated: bool = False,
-    check_target: bool = False,
-) -> tuple[ValidatedDynamicConvArgs, bool]:
+) -> ValidatedDynamicConvArgs:
     tensors = call.tensors
     if consume_prevalidated:
         cached = _PREVALIDATED_DYNAMIC_CONV.consume(tensors)
@@ -103,18 +88,13 @@ def _validate_call(
         convrot_input_scale=call.convrot_input_scale,
     )
     require_supported_dynamic_conv_device(call.x.device, operator="grouped_dynamic_conv1d")
-    target_checked = (
-        check_target and call.x.device.type == "cuda" and not is_fake_or_compiling(tensors)
-    )
-    if target_checked:
+    if call.x.device.type == "cuda" and not is_fake_or_compiling(tensors):
         require_supported_dynamic_conv_target(call.x.device, operator="grouped_dynamic_conv1d")
-    return validated, target_checked
+    return validated
 
 
 def _run_op(call: _OpCall) -> tuple[torch.Tensor, torch.Tensor]:
-    validated, target_checked = _validate_call(call, consume_prevalidated=True)
-    if not target_checked:
-        require_supported_dynamic_conv_target(call.x.device, operator="grouped_dynamic_conv1d")
+    validated = _validate_call(call, consume_prevalidated=True)
     assert isinstance(validated.resolved_block_size, int)
     return dispatch.launch_grouped_dynamic_conv1d(
         call.x,
@@ -132,7 +112,7 @@ def _run_op(call: _OpCall) -> tuple[torch.Tensor, torch.Tensor]:
 
 
 def _fake_op(call: _OpCall) -> tuple[torch.Tensor, torch.Tensor]:
-    validated, _ = _validate_call(call)
+    validated = _validate_call(call)
     if validated.convrot_group_size > 0:
         return (
             torch.empty(call.x.shape, dtype=torch.int8, device=call.x.device),
@@ -178,31 +158,8 @@ def _grouped_dynamic_conv1d_op(
 
 
 @_grouped_dynamic_conv1d_op.register_fake
-def _grouped_dynamic_conv1d_fake(
-    input: torch.Tensor,  # noqa: A002 - match custom_op schema
-    base_kernel: torch.Tensor | None,
-    delta_kernel: torch.Tensor,
-    block_size: int | None = None,
-    norm_weight: torch.Tensor | None = None,
-    norm_eps: float | None = None,
-    norm_weight_offset: float = 0.0,
-    convrot_group_size: int = 0,
-    convrot_input_scale: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    return _fake_op(
-        _OpCall(
-            input,
-            base_kernel,
-            delta_kernel,
-            None,
-            block_size,
-            norm_weight,
-            norm_eps,
-            norm_weight_offset,
-            convrot_group_size,
-            convrot_input_scale,
-        )
-    )
+def _grouped_dynamic_conv1d_fake(*args: object) -> tuple[torch.Tensor, torch.Tensor]:
+    return _fake_op(_OpCall.from_args(args, has_residual=False))
 
 
 @torch.library.custom_op(
@@ -239,34 +196,8 @@ def _grouped_dynamic_conv1d_residual_op(  # noqa: PLR0913, PLR0917 - flat custom
 
 
 @_grouped_dynamic_conv1d_residual_op.register_fake
-def _grouped_dynamic_conv1d_residual_fake(  # noqa: PLR0913, PLR0917 - mirrors custom_op schema
-    input: torch.Tensor,  # noqa: A002 - match custom_op schema
-    base_kernel: torch.Tensor | None,
-    delta_kernel: torch.Tensor,
-    residual: torch.Tensor,
-    block_size: int | None = None,
-    norm_weight: torch.Tensor | None = None,
-    norm_eps: float | None = None,
-    norm_weight_offset: float = 0.0,
-    convrot_group_size: int = 0,
-    convrot_input_scale: torch.Tensor | None = None,
-    return_output: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    return _fake_op(
-        _OpCall(
-            input,
-            base_kernel,
-            delta_kernel,
-            residual,
-            block_size,
-            norm_weight,
-            norm_eps,
-            norm_weight_offset,
-            convrot_group_size,
-            convrot_input_scale,
-            return_output,
-        )
-    )
+def _grouped_dynamic_conv1d_residual_fake(*args: object) -> tuple[torch.Tensor, torch.Tensor]:
+    return _fake_op(_OpCall.from_args(args, has_residual=True))
 
 
 @torch.library.impl("piper_kernels::grouped_dynamic_conv1d", "Autograd")
@@ -283,18 +214,18 @@ def _grouped_dynamic_conv1d_autograd(*args: object) -> tuple[torch.Tensor, torch
 
 @torch.library.impl("piper_kernels::grouped_dynamic_conv1d_residual_", "Autograd")
 def _grouped_dynamic_conv1d_residual_autograd(*args: object) -> tuple[torch.Tensor, torch.Tensor]:
-    call = _OpCall.from_residual_args(args)
-    tensors = call.tensors
-    cached = _PREVALIDATED_DYNAMIC_CONV.consume(tensors)
-    if cached is None:
-        reject_autograd(*tensors, operator="grouped_dynamic_conv1d")
-        if not is_fake_or_compiling(tensors):
+    call = _OpCall.from_args(args, has_residual=True)
+    state: ValidatedDynamicConvArgs | None = None
+    if not _PREVALIDATED_DYNAMIC_CONV.matches(call.tensors):
+        if is_fake_or_compiling(call.tensors):
+            reject_autograd(*call.tensors, operator="grouped_dynamic_conv1d")
+        else:
             # Validate direct eager calls above ADInplaceOrView so rejections keep ._version.
-            cached = _validate_call(call, check_target=True)
-    bind_ctx = (
-        _PREVALIDATED_DYNAMIC_CONV.bind(tensors, cached) if cached is not None else nullcontext()
-    )
-    with bind_ctx, torch._C._AutoDispatchBelowAutograd():
+            state = _validate_call(call)
+    with (
+        _PREVALIDATED_DYNAMIC_CONV.bind(call.tensors, state),
+        torch._C._AutoDispatchBelowAutograd(),
+    ):
         return cast(
             tuple[torch.Tensor, torch.Tensor],
             torch.ops.piper_kernels.grouped_dynamic_conv1d_residual_.default(*args),
@@ -425,9 +356,14 @@ def grouped_dynamic_conv1d(
         norm_weight_offset,
         convrot_group_size,
         convrot_input_scale,
-        return_output=prepare_for is not None and convrot_group_size == 0 and norm_eps is None,
+        return_output=(
+            residual is not None
+            and prepare_for is not None
+            and convrot_group_size == 0
+            and norm_eps is None
+        ),
     )
-    state = _validate_call(call, check_target=residual is not None)
+    state = _validate_call(call)
     with _PREVALIDATED_DYNAMIC_CONV.bind(call.tensors, state):
         if residual is None:
             out, qscale = _grouped_dynamic_conv1d_op(

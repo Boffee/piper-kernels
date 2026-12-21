@@ -25,7 +25,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 type _ConvCase = tuple[int, int, int, bool, bool, bool]
-type _PrepCase = tuple[int, int, int, torch.dtype, bool, bool, int, bool]
+type _PrepCase = tuple[int, int, int, torch.dtype, bool, bool, bool, int, bool]
 
 _DTYPE_TAGS = {torch.bfloat16: "bf16", torch.float16: "fp16", torch.float32: "fp32"}
 
@@ -42,12 +42,13 @@ def _case_id(target: GPUTarget, case: _ConvCase) -> str:
 
 
 def _prep_case_id(target: GPUTarget, case: _PrepCase) -> str:
-    channels, k, grp, dtype, has_res, has_norm, convrot_gs, static_scale = case
+    channels, k, grp, dtype, has_base, has_res, has_norm, convrot_gs, static_scale = case
     mode = "rn" if (has_res and has_norm) else ("n" if has_norm else ("r" if has_res else "c"))
+    base_tag = "" if has_base else "-nobase"
     scale_tag = "st" if static_scale else "dyn"
     return (
         f"{target.backend}-{target.arch}-c{channels}-k{k}-g{grp}-{_DTYPE_TAGS[dtype]}"
-        f"-{mode}-gs{convrot_gs}-{scale_tag}"
+        f"-{mode}{base_tag}-gs{convrot_gs}-{scale_tag}"
     )
 
 
@@ -74,20 +75,21 @@ _CORE_MODES: tuple[_ConvCase, ...] = (
 )
 
 # Cover fused ConvRot INT8 prepare_for across: non-warp32 (H=128), 1-warp warp32 (H=256),
-# Qwen4 1-chunk warp32 (H=4096, dynamic + static), Muse Glimmer 1.5 2-chunk warp32 (H=6656,
-# gs=16/64/256, dynamic + static, residual/norm combos), and wide 2-pass / streaming (H=10240).
+# Qwen4 1-chunk warp32 (H=4096, dynamic + static + K=4/nobase), Muse Glimmer 1.5 2-chunk warp32
+# (H=6656, gs=16/64/256, dynamic + streaming static, residual/norm combos), and wide 2-pass /
+# streaming (H=10240).
 _PREP_MODES: tuple[_PrepCase, ...] = (
-    (128, 2, 16, torch.bfloat16, True, True, 64, False),
-    (256, 2, 16, torch.bfloat16, True, True, 256, False),
-    (4096, 2, 16, torch.bfloat16, True, True, 256, False),
-    (4096, 2, 16, torch.float16, False, False, 64, True),
-    (4096, 2, 16, torch.float32, True, True, 256, False),
-    (6656, 2, 16, torch.bfloat16, True, True, 256, False),
-    (6656, 2, 16, torch.float16, False, True, 16, False),
-    (6656, 2, 16, torch.bfloat16, True, False, 64, True),
-    (10240, 2, 16, torch.bfloat16, True, True, 256, False),
-    (10240, 2, 16, torch.bfloat16, False, True, 256, False),
-    (10240, 2, 16, torch.bfloat16, True, False, 256, True),
+    (128, 2, 16, torch.bfloat16, True, True, True, 64, False),
+    (256, 2, 16, torch.bfloat16, True, True, True, 256, False),
+    (4096, 2, 16, torch.bfloat16, True, True, True, 256, False),
+    (4096, 4, 16, torch.float16, False, False, False, 64, True),
+    (4096, 2, 16, torch.float32, True, True, True, 256, False),
+    (6656, 2, 16, torch.bfloat16, True, True, True, 256, False),
+    (6656, 2, 16, torch.float16, True, False, True, 16, False),
+    (6656, 2, 16, torch.bfloat16, True, True, False, 64, True),
+    (10240, 2, 16, torch.bfloat16, True, True, True, 256, False),
+    (10240, 2, 16, torch.bfloat16, True, False, True, 256, False),
+    (10240, 2, 16, torch.bfloat16, True, True, False, 256, True),
 )
 
 _COMPILE_CASES = [
@@ -197,6 +199,7 @@ def test_grouped_dynamic_conv1d_compile_zero_spills(
         "kernel_size",
         "group_size",
         "dtype",
+        "has_base",
         "has_residual",
         "has_norm",
         "convrot_group_size",
@@ -210,6 +213,7 @@ def test_grouped_dynamic_conv1d_prepare_for_compile_zero_spills(
     kernel_size: int,
     group_size: int,
     dtype: torch.dtype,
+    has_base: bool,
     has_residual: bool,
     has_norm: bool,
     convrot_group_size: int,
@@ -221,7 +225,7 @@ def test_grouped_dynamic_conv1d_prepare_for_compile_zero_spills(
         kernel_size=kernel_size,
         group_size=group_size,
         dtype=dtype,
-        has_base=True,
+        has_base=has_base,
         has_residual=has_residual,
         has_norm=has_norm,
         has_norm_weight=True,
@@ -235,6 +239,11 @@ def test_grouped_dynamic_conv1d_prepare_for_compile_zero_spills(
         assert_warp32_lane_layout(
             compiled, expected_instr=expected_instr, num_warps=compiled.metadata.num_warps
         )
+        if not has_residual:
+            # Verify 0 B rotation SMEM/LDS (at most 64 B for 16-warp scalar reductions).
+            # Offline compile leaves stride_rc unspecialized (so has_residual emits an 8 KB
+            # residual-store convert_layout); contiguous runtime residual specializes to 64 B.
+            assert compiled.metadata.shared <= 64
 
     needs_first_pass = has_norm or not has_static_scale
     reloads_residual = channels > 8192 and needs_first_pass and has_residual
@@ -242,8 +251,7 @@ def test_grouped_dynamic_conv1d_prepare_for_compile_zero_spills(
         ptx = compiled.asm["ptx"]
         if reloads_residual:
             assert "bar.sync" in ptx
-        if target.arch in (120, 121):
-            assert "griddepcontrol.launch_dependents" in ptx
+        assert ("griddepcontrol.launch_dependents" in ptx) is (target.arch in (120, 121))
     else:
         amdgcn = compiled.asm["amdgcn"]
         if reloads_residual:

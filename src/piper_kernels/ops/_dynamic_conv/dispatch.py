@@ -39,11 +39,20 @@ def _select_tiled_schedule(channels: int) -> tuple[int, int]:
     return block_c, 2
 
 
-def _select_row_schedule(channels: int, convrot_group_size: int = 0) -> tuple[bool, int, int, int]:
+def _select_row_schedule(
+    channels: int,
+    *,
+    has_norm: bool,
+    convrot_group_size: int = 0,
+    has_static_scale: bool = False,
+) -> tuple[bool, int, int, int]:
     """Return ``(single_pass, num_chunks, block_c, default_num_warps)``."""
     if channels > _SINGLE_PASS_MAX_CHANNELS:
         return False, 1, _TWO_PASS_BLOCK_C, _TWO_PASS_NUM_WARPS
     if convrot_group_size > 0 and channels > _WARP32_MAX_CHUNK:
+        # Static-scale without norm needs no row reduction: stream in 1 pass at half the regs.
+        if not has_norm and has_static_scale:
+            return False, 1, _WARP32_MAX_CHUNK, 16
         # 2-chunk warp32 single-pass keeps H=4097..8192 (e.g. H=6656) at 0B rotation LDS & 0 spills.
         return True, 2, _WARP32_MAX_CHUNK, 16
     block_c = max(16, convrot_group_size, triton.next_power_of_2(channels))
@@ -58,18 +67,33 @@ def _select_row_schedule(channels: int, convrot_group_size: int = 0) -> tuple[bo
     return True, 1, block_c, num_warps
 
 
-def _resolve_row_launch(
+def _group_shift_for(group_size: int) -> int:
+    if group_size > 0 and (group_size & (group_size - 1)) == 0:
+        return group_size.bit_length() - 1
+    return -1
+
+
+def _plan_row_kernel(  # noqa: PLR0913 - shared launch and offline-compile planner
     target: AcceleratorTarget,
     total_tokens: int,
     channels: int,
     *,
+    kernel_size: int,
+    group_size: int,
+    has_base: bool,
     has_residual: bool,
     has_norm: bool,
+    has_norm_weight: bool,
     convrot_group_size: int,
     has_static_scale: bool,
-) -> tuple[bool, int, int, bool, int, int, bool, dict[str, object]]:
-    """Resolve ``(single_pass, num_chunks, block_c, use_warp32, warps, grid_x, pdl, opts)``."""
-    single_pass, num_chunks, block_c, num_warps = _select_row_schedule(channels, convrot_group_size)
+) -> tuple[int, int, dict[str, object], dict[str, object]]:
+    """Return ``(grid_x, num_warps, constexprs, compiler_options)`` for the fused row kernel."""
+    single_pass, num_chunks, block_c, num_warps = _select_row_schedule(
+        channels,
+        has_norm=has_norm,
+        convrot_group_size=convrot_group_size,
+        has_static_scale=has_static_scale,
+    )
     if convrot_group_size > 0:
         use_warp32, num_warps, grid_x_raw = warp32_launch_config(
             target, total_tokens, block_c, convrot_group_size, default_num_warps=num_warps
@@ -82,23 +106,23 @@ def _resolve_row_launch(
         (not single_pass) and needs_first_pass and (has_residual or convrot_group_size == 0)
     )
     compiler_options = lds_only_fence_options(target.is_amd_hip and not reloads_global)
-    use_pdl = convrot_group_size > 0 and use_convrot_pdl(target)
-    return (
-        single_pass,
-        num_chunks,
-        block_c,
-        use_warp32,
-        num_warps,
-        grid_x,
-        use_pdl,
-        compiler_options,
-    )
-
-
-def _group_shift_for(group_size: int) -> int:
-    if group_size > 0 and (group_size & (group_size - 1)) == 0:
-        return group_size.bit_length() - 1
-    return -1
+    constexprs: dict[str, object] = {
+        "block_c": block_c,
+        "static_k": kernel_size if kernel_size <= _MAX_STATIC_K else 0,
+        "group_shift": _group_shift_for(group_size),
+        "has_base": has_base,
+        "has_residual": has_residual,
+        "has_norm": has_norm,
+        "has_norm_weight": has_norm and has_norm_weight,
+        "single_pass": single_pass,
+        "num_chunks": num_chunks,
+        "convrot_group_size": convrot_group_size,
+        "has_static_scale": convrot_group_size > 0 and has_static_scale,
+        "use_warp32": use_warp32,
+        "accelerator_backend": target.backend,
+        "pdl_launch_dependents": convrot_group_size > 0 and use_convrot_pdl(target),
+    }
+    return grid_x, num_warps, constexprs, compiler_options
 
 
 def _try_view_3d(t: torch.Tensor | None, *, trailing_dims: int) -> torch.Tensor | None:
@@ -196,12 +220,6 @@ def _launch_3d(  # noqa: PLR0913 - validated 3-D kernel launch arguments
         stride_rs,
         stride_rc,
     )
-    common_kwargs = {
-        "static_k": kernel_size if kernel_size <= _MAX_STATIC_K else 0,
-        "group_shift": _group_shift_for(group_size),
-        "has_base": base_kernel is not None,
-        "has_residual": residual is not None,
-    }
 
     with device_context(x.device):
         if norm_eps is None and convrot_group_size == 0:
@@ -216,31 +234,27 @@ def _launch_3d(  # noqa: PLR0913 - validated 3-D kernel launch arguments
                 *common_strides,
                 num_c_tiles,
                 block_c=block_c,
-                **common_kwargs,
+                static_k=kernel_size if kernel_size <= _MAX_STATIC_K else 0,
+                group_shift=_group_shift_for(group_size),
+                has_base=base_kernel is not None,
+                has_residual=residual is not None,
                 store_out=out is not None,
                 num_warps=num_warps,
             )
             return
 
-        has_norm = norm_eps is not None
-        has_static_scale = convrot_group_size > 0 and convrot_input_scale is not None
-        (
-            single_pass,
-            num_chunks,
-            block_c,
-            use_warp32,
-            num_warps,
-            grid_x,
-            use_pdl,
-            compiler_options,
-        ) = _resolve_row_launch(
+        grid_x, num_warps, constexprs, compiler_options = _plan_row_kernel(
             target,
             total_tokens,
             channels,
+            kernel_size=kernel_size,
+            group_size=group_size,
+            has_base=base_kernel is not None,
             has_residual=residual is not None,
-            has_norm=has_norm,
+            has_norm=norm_eps is not None,
+            has_norm_weight=norm_weight is not None,
             convrot_group_size=convrot_group_size,
-            has_static_scale=has_static_scale,
+            has_static_scale=convrot_input_scale is not None,
         )
         assert out is not None
         scale_arg = qscale if qscale is not None else out
@@ -259,17 +273,7 @@ def _launch_3d(  # noqa: PLR0913 - validated 3-D kernel launch arguments
             int(norm_weight.stride(0)) if norm_weight is not None else 0,
             float(norm_eps) if norm_eps is not None else 0.0,
             float(norm_weight_offset),
-            block_c=block_c,
-            **common_kwargs,
-            has_norm=has_norm,
-            has_norm_weight=has_norm and norm_weight is not None,
-            single_pass=single_pass,
-            num_chunks=num_chunks,
-            convrot_group_size=convrot_group_size,
-            has_static_scale=has_static_scale,
-            use_warp32=use_warp32,
-            accelerator_backend=target.backend,
-            pdl_launch_dependents=use_pdl,
+            **constexprs,
             num_warps=num_warps,
             **compiler_options,
         )
@@ -346,19 +350,16 @@ def compile_dynamic_conv1d_kernel(  # noqa: PLR0913 - offline compile probe para
 ) -> triton.compiler.CompiledKernel:
     """Offline-compile the active grouped dynamic conv1d kernel for ``target``."""
     ptr_ty = TRITON_FLOAT_POINTER_TYPES[dtype]
-    common_constexprs: dict[str, object] = {
-        "static_k": kernel_size if kernel_size <= _MAX_STATIC_K else 0,
-        "group_shift": _group_shift_for(group_size),
-        "has_base": has_base,
-        "has_residual": has_residual,
-    }
     if not has_norm and convrot_group_size == 0:
         block_c, num_warps = _select_tiled_schedule(channels)
         src = build_kernel_source(
             dynamic_conv1d_kernel,
             constexprs={
-                **common_constexprs,
                 "block_c": block_c,
+                "static_k": kernel_size if kernel_size <= _MAX_STATIC_K else 0,
+                "group_shift": _group_shift_for(group_size),
+                "has_base": has_base,
+                "has_residual": has_residual,
                 "store_out": (not has_residual) or return_output,
             },
             overrides={
@@ -373,34 +374,24 @@ def compile_dynamic_conv1d_kernel(  # noqa: PLR0913 - offline compile probe para
         return compile_fn(src, target, {"num_warps": num_warps})
 
     accel = AcceleratorTarget.from_compiler_target(target)
-    single_pass, num_chunks, block_c, use_warp32, num_warps, _, use_pdl, compiler_options = (
-        _resolve_row_launch(
-            accel,
-            16,
-            channels,
-            has_residual=has_residual,
-            has_norm=has_norm,
-            convrot_group_size=convrot_group_size,
-            has_static_scale=has_static_scale,
-        )
+    _, num_warps, constexprs, compiler_options = _plan_row_kernel(
+        accel,
+        16,
+        channels,
+        kernel_size=kernel_size,
+        group_size=group_size,
+        has_base=has_base,
+        has_residual=has_residual,
+        has_norm=has_norm,
+        has_norm_weight=has_norm_weight,
+        convrot_group_size=convrot_group_size,
+        has_static_scale=has_static_scale,
     )
     out_ptr_ty = "*i8" if convrot_group_size > 0 else ptr_ty
     scale_ptr_ty = "*fp32" if convrot_group_size > 0 else out_ptr_ty
     src = build_kernel_source(
         dynamic_conv1d_row_kernel,
-        constexprs={
-            **common_constexprs,
-            "block_c": block_c,
-            "has_norm": has_norm,
-            "has_norm_weight": has_norm and has_norm_weight,
-            "single_pass": single_pass,
-            "num_chunks": num_chunks,
-            "convrot_group_size": convrot_group_size,
-            "has_static_scale": convrot_group_size > 0 and has_static_scale,
-            "use_warp32": use_warp32,
-            "accelerator_backend": accel.backend,
-            "pdl_launch_dependents": use_pdl,
-        },
+        constexprs=constexprs,
         overrides={
             "x_ptr": ptr_ty,
             "base_ptr": ptr_ty,

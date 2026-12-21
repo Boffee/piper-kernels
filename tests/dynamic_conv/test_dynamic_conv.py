@@ -424,27 +424,6 @@ def test_grouped_dynamic_conv1d_prepare_for_meta_and_fake_tensor() -> None:
 # ---------------------------------------------------------------------------
 
 
-def _assert_convrot_prepared_close(
-    got: PreparedActivation,
-    ref: PreparedActivation,
-    *,
-    shape: tuple[int, ...],
-    group_size: int,
-) -> None:
-    assert isinstance(got, PreparedActivation)
-    assert got.format == "convrot_int8"
-    assert got.group_size == group_size
-    assert got.data.shape == shape
-    assert got.data.dtype is torch.int8
-    assert got.scale is not None
-    assert ref.scale is not None
-    assert got.scale.shape == shape[:-1]
-    assert got.scale.dtype is torch.float32
-    torch.testing.assert_close(got.scale, ref.scale, atol=1e-4, rtol=1e-4)
-    if got.data.numel() > 0:
-        assert (got.data.to(torch.int16) - ref.data.to(torch.int16)).abs().max().item() <= 1
-
-
 @_GPU_REQUIRED
 @pytest.mark.parametrize(
     ("shape", "block_size", "kernel_size", "group_size", "dtype"),
@@ -954,19 +933,33 @@ def test_grouped_dynamic_conv1d_prepare_for_unquantized_strided_zero_and_moe() -
     device = _gpu_device()
     dtype = torch.bfloat16
 
-    # 1. Unquantized prepare_for with residual (no norm) isolates snapshot from residual mutations.
+    # 1. Unquantized prepare_for matches reference across all 4 modes and isolates residual views.
     x, base, delta = _make_inputs(
         (16, 256), kernel_size=2, group_size=16, dtype=dtype, device=device, seed=51
     )
-    res = torch.randn_like(x) * 0.2
-    w_unq = torch.randn((128, 256), device=device, dtype=dtype) * 0.1
-    prep_unq = grouped_dynamic_conv1d(
-        x, base, delta, block_size=16, residual=res, prepare_for=w_unq
+    res_init = torch.randn_like(x) * 0.2
+    w_norm_unq = (torch.randn((256,), dtype=torch.float32) * 0.2 + 1.0).to(
+        device=device, dtype=dtype
     )
-    assert prep_unq.format == "unquantized"
-    snap_before = prep_unq.data.clone()
-    res.zero_()
-    assert torch.equal(prep_unq.data, snap_before)
+    norm_unq = Norm.rms(w_norm_unq, eps=1e-5, weight_offset=0.25)
+    w_unq = torch.randn((128, 256), device=device, dtype=dtype) * 0.1
+    for use_res, use_norm in ((False, False), (False, True), (True, False), (True, True)):
+        res_u = res_init.clone() if use_res else None
+        res_u_ref = res_init.clone() if use_res else None
+        norm_arg = norm_unq if use_norm else None
+        prep_unq = grouped_dynamic_conv1d(
+            x, base, delta, block_size=16, residual=res_u, norm=norm_arg, prepare_for=w_unq
+        )
+        prep_unq_ref = grouped_dynamic_conv1d_reference(
+            x, base, delta, block_size=16, residual=res_u_ref, norm=norm_arg, prepare_for=w_unq
+        )
+        assert prep_unq.format == "unquantized"
+        torch.testing.assert_close(prep_unq.data, prep_unq_ref.data, atol=1.6e-2, rtol=1.6e-2)
+        if res_u is not None and res_u_ref is not None:
+            torch.testing.assert_close(res_u, res_u_ref, atol=1.6e-2, rtol=1.6e-2)
+            snap_before = prep_unq.data.clone()
+            res_u.zero_()
+            assert torch.equal(prep_unq.data, snap_before)
 
     # 2. Non-collapsible 4-D transposed input + 3-D MoE ConvRot weight + zero-row dynamic scale.
     x4, b4, d4 = _make_inputs(
@@ -985,7 +978,13 @@ def test_grouped_dynamic_conv1d_prepare_for_unquantized_strided_zero_and_moe() -
     assert torch.all(got_4d.scale[0] == 1e-30)
     assert torch.all(got_4d.data[0] == 0)
 
-    # 3. RDNA4 wave32 cliff-padding guard region (T=128 at H=6656 -> grid_x=129) + non-unit
+
+@_GPU_REQUIRED
+def test_grouped_dynamic_conv1d_prepare_for_cliff_guard_and_extreme_fp32() -> None:
+    device = _gpu_device()
+    dtype = torch.bfloat16
+
+    # 1. RDNA4 wave32 cliff-padding guard region (T=128 at H=6656 -> grid_x=129) + non-unit
     # inner residual stride: extra sentinel rows and interleaved columns must stay untouched.
     x_cliff, b_cliff, d_cliff = _make_inputs(
         (128, 6656), kernel_size=2, group_size=16, dtype=dtype, device=device, seed=53
@@ -1023,6 +1022,27 @@ def test_grouped_dynamic_conv1d_prepare_for_unquantized_strided_zero_and_moe() -
     torch.testing.assert_close(res_view, res_ref, atol=1.6e-2, rtol=1.6e-2)
     _assert_convrot_prepared_close(got_cliff, ref_cliff, shape=(128, 6656), group_size=256)
 
+    # 2. Single-pass (1-chunk & 2-chunk) applies inv_rms before norm_weight + rotation, so
+    # extreme FP32 magnitudes (x~1e15, w~1e25) stay finite rather than overflowing vals * w.
+    for channels in (256, 6656):
+        x_big = torch.full((4, channels), 1e15, device=device, dtype=torch.float32)
+        b_big = torch.ones((2, channels), device=device, dtype=torch.float32)
+        d_big = torch.zeros((4, 2, channels // 16), device=device, dtype=torch.float32)
+        wn_big = torch.full((channels,), 1e25, device=device, dtype=torch.float32)
+        w_big = ConvRotInt8Tensor.from_hp(
+            torch.randn((64, channels), device=device, dtype=torch.float32) * 0.01,
+            group_size=256,
+        )
+        got_big = grouped_dynamic_conv1d(
+            x_big, b_big, d_big, block_size=4, norm=Norm.rms(wn_big), prepare_for=w_big
+        )
+        ref_big = grouped_dynamic_conv1d_reference(
+            x_big, b_big, d_big, block_size=4, norm=Norm.rms(wn_big), prepare_for=w_big
+        )
+        assert got_big.scale is not None
+        assert torch.isfinite(got_big.scale).all()
+        _assert_convrot_prepared_close(got_big, ref_big, shape=(4, channels), group_size=256)
+
 
 @_GPU_REQUIRED
 def test_grouped_dynamic_conv1d_prepare_for_opcheck_and_compile() -> None:
@@ -1049,39 +1069,72 @@ def test_grouped_dynamic_conv1d_prepare_for_opcheck_and_compile() -> None:
         (x, base, delta, res.clone(), 16, None, None, 0.0, 0, None, True),
     )
 
-    # 2. torch.compile(fullgraph=True, dynamic=True) with residual + norm + dynamic ConvRot INT8
+    # 2. torch.compile(fullgraph=True, dynamic=True) across dynamic ConvRot INT8 (1-chunk &
+    # 2-chunk H=6656 with residual), static-scale, Trellis, and 3-D MoE weights.
     w_lin = ConvRotInt8Tensor.from_hp(
         torch.randn((128, 256), device=device, dtype=dtype) * 0.1, group_size=256
     )
-    norm_spec = Norm.rms(w_norm, eps=1e-5)
-    torch.compiler.reset()
-    counter = CompileCounterWithBackend("inductor")
+    w_static = ConvRotInt8Tensor.from_hp(
+        torch.randn((128, 256), device=device, dtype=dtype) / 16.0,
+        group_size=256,
+        act_per_tensor_scale=static_scale,
+    )
+    w_trellis = make_trellis_2d(
+        128, 256, block_size=256, group_size=256, dtype=dtype, device=device, code_bits=4.0, seed=62
+    )
+    w_moe = ConvRotInt8Tensor.from_hp(
+        torch.randn((4, 64, 256), device=device, dtype=dtype) / 16.0, group_size=64
+    )
+    w_6656 = ConvRotInt8Tensor.from_hp(
+        torch.randn((128, 6656), device=device, dtype=dtype) / (6656**0.5), group_size=256
+    )
+    norm_256 = Norm.rms(w_norm, eps=1e-5)
+    norm_6656 = Norm.rms(torch.ones((6656,), device=device, dtype=dtype), eps=1e-5)
+    for channels, w_case, norm_case, use_res, run_linear in (
+        (256, w_lin, norm_256, True, True),
+        (6656, w_6656, norm_6656, True, True),
+        (256, w_static, norm_256, False, True),
+        (256, w_trellis, norm_256, False, True),
+        (256, w_moe, norm_256, False, False),
+    ):
+        torch.compiler.reset()
+        counter = CompileCounterWithBackend("inductor")
 
-    def _fused_block(
-        inp: torch.Tensor,
-        b: torch.Tensor,
-        d: torch.Tensor,
-        resid: torch.Tensor,
-        bs: int,
-    ) -> torch.Tensor:
-        prep = grouped_dynamic_conv1d(
-            inp, b, d, block_size=bs, residual=resid, norm=norm_spec, prepare_for=w_lin
-        )
-        return linear(prep, w_lin)
-
-    compiled = torch.compile(_fused_block, backend=counter, fullgraph=True, dynamic=True)
-    with torch.inference_mode():
-        for tokens, bs in ((20, 8), (32, 16), (48, 12)):
-            xi, bi, di = _make_inputs(
-                (tokens, 256), kernel_size=2, group_size=16, dtype=dtype, device=device, seed=tokens
+        def _fused_block(
+            inp: torch.Tensor,
+            b: torch.Tensor,
+            d: torch.Tensor,
+            resid: torch.Tensor | None,
+            bs: int,
+            *,
+            _w: torch.Tensor = w_case,
+            _norm: Norm = norm_case,
+            _lin: bool = run_linear,
+        ) -> torch.Tensor:
+            prep = grouped_dynamic_conv1d(
+                inp, b, d, block_size=bs, residual=resid, norm=_norm, prepare_for=_w
             )
-            r_comp = torch.randn_like(xi) * 0.2
-            r_eager = r_comp.clone()
-            y_comp = compiled(xi, bi, di, r_comp, bs)
-            y_eager = _fused_block(xi, bi, di, r_eager, bs)
-            torch.testing.assert_close(r_comp, r_eager, atol=0.0, rtol=0.0)
-            torch.testing.assert_close(y_comp, y_eager, atol=0.0, rtol=0.0)
-    assert counter.frame_count == 1
+            return linear(prep, _w) if _lin else prep.data
+
+        compiled = torch.compile(_fused_block, backend=counter, fullgraph=True, dynamic=True)
+        with torch.inference_mode():
+            for tokens, bs in ((20, 8), (32, 16), (48, 12)):
+                xi, bi, di = _make_inputs(
+                    (tokens, channels),
+                    kernel_size=2,
+                    group_size=16,
+                    dtype=dtype,
+                    device=device,
+                    seed=tokens + channels,
+                )
+                r_comp = torch.randn_like(xi) * 0.2 if use_res else None
+                r_eager = r_comp.clone() if r_comp is not None else None
+                y_comp = compiled(xi, bi, di, r_comp, bs)
+                y_eager = _fused_block(xi, bi, di, r_eager, bs)
+                if r_comp is not None and r_eager is not None:
+                    torch.testing.assert_close(r_comp, r_eager, atol=0.0, rtol=0.0)
+                torch.testing.assert_close(y_comp, y_eager, atol=0.0, rtol=0.0)
+        assert counter.frame_count == 1
 
     # 3. torch.compile(fullgraph=True, dynamic=True) unquantized prepare_for + residual must
     # isolate PreparedActivation.data from later residual mutations (no Inductor reinplace alias).
@@ -1112,55 +1165,3 @@ def test_grouped_dynamic_conv1d_prepare_for_opcheck_and_compile() -> None:
             r_comp.zero_()
             torch.testing.assert_close(snap_comp, snap_eager, atol=0.0, rtol=0.0)
     assert unq_counter.frame_count == 1
-
-
-@_GPU_REQUIRED
-def test_grouped_dynamic_conv1d_prepare_for_compile_variants() -> None:
-    device = _gpu_device()
-    dtype = torch.bfloat16
-    norm_spec = Norm.rms(torch.ones((256,), device=device, dtype=dtype), eps=1e-5)
-    static_scale = torch.tensor(0.05, dtype=torch.float32, device=device)
-
-    # torch.compile(fullgraph=True, dynamic=True) with static scale, Trellis, and 3-D MoE.
-    w_static = ConvRotInt8Tensor.from_hp(
-        torch.randn((128, 256), device=device, dtype=dtype) / 16.0,
-        group_size=256,
-        act_per_tensor_scale=static_scale,
-    )
-    w_trellis = make_trellis_2d(
-        128, 256, block_size=256, group_size=256, dtype=dtype, device=device, code_bits=4.0, seed=62
-    )
-    w_moe = ConvRotInt8Tensor.from_hp(
-        torch.randn((4, 64, 256), device=device, dtype=dtype) / 16.0, group_size=64
-    )
-    for w_case, run_linear in ((w_static, True), (w_trellis, True), (w_moe, False)):
-        torch.compiler.reset()
-        case_counter = CompileCounterWithBackend("inductor")
-
-        def _case_fn(
-            inp: torch.Tensor,
-            b: torch.Tensor,
-            d: torch.Tensor,
-            bs: int,
-            *,
-            _w: torch.Tensor = w_case,
-            _lin: bool = run_linear,
-        ) -> torch.Tensor:
-            prep = grouped_dynamic_conv1d(inp, b, d, block_size=bs, norm=norm_spec, prepare_for=_w)
-            return linear(prep, _w) if _lin else prep.data
-
-        compiled_case = torch.compile(_case_fn, backend=case_counter, fullgraph=True, dynamic=True)
-        with torch.inference_mode():
-            for tokens, bs in ((20, 8), (32, 16)):
-                xi, bi, di = _make_inputs(
-                    (tokens, 256),
-                    kernel_size=2,
-                    group_size=16,
-                    dtype=dtype,
-                    device=device,
-                    seed=tokens + 7,
-                )
-                torch.testing.assert_close(
-                    compiled_case(xi, bi, di, bs), _case_fn(xi, bi, di, bs), atol=0.0, rtol=0.0
-                )
-        assert case_counter.frame_count == 1
