@@ -6,9 +6,7 @@ from dataclasses import dataclass
 
 import torch
 
-from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels._validation import (
-    is_fake_or_compiling,
     reject_autograd,
     require_strided,
     validate_nonnegative_int,
@@ -156,8 +154,6 @@ def validate_ring_kv_attention_inputs(  # noqa: PLR0913, PLR0917 - matches custo
     return_lse: bool,
     convrot_group_size: int = 0,
     convrot_input_scale: torch.Tensor | None = None,
-    *,
-    check_target: bool = True,
 ) -> ValidatedRingKVAttention:
     """Validate ``ring_kv_attention`` metadata and return normalized scalar controls."""
     tensors = (
@@ -250,12 +246,7 @@ def validate_ring_kv_attention_inputs(  # noqa: PLR0913, PLR0917 - matches custo
     wr = decode_op_window_bound(_OP, window_right, "window_right")
     eff_left, eff_right, _ = normalize_window_bounds(is_causal, wl, wr)
 
-    if dev.type not in ("cuda", "meta") or (
-        check_target
-        and dev.type == "cuda"
-        and not is_fake_or_compiling(tensors)
-        and not AcceleratorTarget.from_device(dev).is_supported
-    ):
+    if dev.type not in ("cuda", "meta"):
         raise ValueError(
             f"{_OP} requires a supported NVIDIA (sm80/sm86/sm89/sm120/sm121) or "
             f"AMD RDNA4 (gfx1200/gfx1201) GPU, got {dev}"

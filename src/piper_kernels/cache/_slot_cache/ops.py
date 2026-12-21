@@ -15,12 +15,13 @@ from . import dispatch
 from .validation import (
     INT32_MAX,
     INT32_MIN,
-    is_fake_or_compiling,
+    is_symbolic_or_meta,
     reject_autograd,
     require_bool,
     require_int_in_range,
     require_positive_aligned_bytes,
     require_strided,
+    require_supported_device,
     validate_build_wave_map_inputs,
     validate_directory_plan_inputs,
     validate_directory_tensor,
@@ -62,15 +63,27 @@ def _reject_neg_or_conj(*_args: object, **_kwargs: object) -> NoReturn:
     raise ValueError("piper_kernels.cache operators must not use negated or conjugated views")
 
 
-def _make_autograd_guard(op_default: Callable[..., object], operator: str) -> Callable[..., object]:
+def _make_autograd_guard(
+    op_default: Callable[..., object],
+    operator: str,
+    *,
+    device_arg_idx: int,
+) -> Callable[..., object]:
     def _guard(*args: object) -> object:
-        if torch.is_grad_enabled():
-            for arg in args:
-                items = arg if isinstance(arg, (list, tuple)) else (arg,)
-                if any(isinstance(x, torch.Tensor) and x.requires_grad for x in items):
-                    raise RuntimeError(
-                        f"{operator} does not support autograd; wrap calls in inference_mode()"
-                    )
+        tensors = tuple(
+            x
+            for arg in args
+            for x in (arg if isinstance(arg, (list, tuple)) else (arg,))
+            if isinstance(x, torch.Tensor)
+        )
+        reject_autograd(*tensors, operator=operator)
+        if not is_symbolic_or_meta(tensors) and device_arg_idx < len(args):
+            raw = args[device_arg_idx]
+            first = raw[0] if isinstance(raw, (list, tuple)) and raw else raw
+            if isinstance(first, torch.Tensor):
+                if first.device.type != "cuda":
+                    raise ValueError(f"{operator} requires a CUDA or ROCm GPU, got {first.device}")
+                require_supported_device(first.device, operator=operator)
         with torch._C._AutoDispatchBelowAutograd():
             return op_default(*args)
 
@@ -531,39 +544,47 @@ _cache_exchange_slabs_op = torch.library.custom_op(
 _cache_exchange_slabs_op.register_fake(_cache_exchange_slabs_impl)
 
 
-for _op_name, _op_default, _pub_name in (
+for _op_name, _op_default, _pub_name, _device_arg_idx in (
     (
         "piper_kernels::cache_build_wave_map_",
         torch.ops.piper_kernels.cache_build_wave_map_.default,
         "cache_build_wave_map_",
+        2,
     ),
     (
         "piper_kernels::cache_exchange_slabs_",
         torch.ops.piper_kernels.cache_exchange_slabs_.default,
         "cache_exchange_slabs_",
+        0,
     ),
     (
         "piper_kernels::cache_plan_fetch_",
         torch.ops.piper_kernels.cache_plan_fetch_.default,
         "cache_plan_fetch_",
+        1,
     ),
     (
         "piper_kernels::cache_plan_s3_fifo_fetch_",
         torch.ops.piper_kernels.cache_plan_s3_fifo_fetch_.default,
         "cache_plan_fetch_",
+        1,
     ),
     (
         "piper_kernels::cache_plan_s3_fifo_put_",
         torch.ops.piper_kernels.cache_plan_s3_fifo_put_.default,
         "cache_plan_put_",
+        1,
     ),
     (
         "piper_kernels::cache_plan_waves_",
         torch.ops.piper_kernels.cache_plan_waves_.default,
         "cache_plan_waves_",
+        1,
     ),
 ):
-    torch.library.impl(_op_name, "Autograd")(_make_autograd_guard(_op_default, _pub_name))
+    torch.library.impl(_op_name, "Autograd")(
+        _make_autograd_guard(_op_default, _pub_name, device_arg_idx=_device_arg_idx)
+    )
     for _view_key in ("Negative", "Conjugate"):
         torch.library.impl(_op_name, _view_key)(_reject_neg_or_conj)
 
@@ -645,7 +666,7 @@ def cache_plan_fetch_(  # noqa: PLR0913 - public front door with optional caller
         )
 
     checked_ids = require_strided(requested_ids, name="requested_ids")
-    fake = is_fake_or_compiling(
+    fake = is_symbolic_or_meta(
         (
             checked_ids,
             resolved_dir.item_to_slot,
@@ -653,7 +674,8 @@ def cache_plan_fetch_(  # noqa: PLR0913 - public front door with optional caller
             out_dst_slots,
             out_evict_items,
             out_num_ops,
-        )
+        ),
+        device=resolved_dir.device,
     )
     off, cnt = validate_item_subrange(
         item_offset, item_count, num_items=resolved_dir.num_items, is_fake=fake
@@ -750,7 +772,7 @@ def cache_plan_put_(
     if resolved_dir.policy != "s3_fifo":
         raise ValueError(f"cache_plan_put_ requires policy='s3_fifo', got {resolved_dir.policy!r}")
     checked_ids = require_strided(item_ids, name="item_ids")
-    fake = is_fake_or_compiling(
+    fake = is_symbolic_or_meta(
         (
             checked_ids,
             resolved_dir.item_to_slot,
@@ -758,7 +780,8 @@ def cache_plan_put_(
             out_dst_slots,
             out_evict_items,
             out_num_ops,
-        )
+        ),
+        device=resolved_dir.device,
     )
     off, cnt = validate_item_subrange(
         item_offset, item_count, num_items=resolved_dir.num_items, is_fake=fake
@@ -819,8 +842,9 @@ def cache_plan_waves_(
     if resolved_dir.policy != "ewma":
         raise ValueError(f"cache_plan_waves_ requires policy='ewma', got {resolved_dir.policy!r}")
     checked_ids = require_strided(requested_ids, name="requested_ids")
-    fake = is_fake_or_compiling(
-        (checked_ids, resolved_dir.item_to_slot, out_fetch_items, out_num_ops)
+    fake = is_symbolic_or_meta(
+        (checked_ids, resolved_dir.item_to_slot, out_fetch_items, out_num_ops),
+        device=resolved_dir.device,
     )
     off, cnt = validate_item_subrange(
         item_offset, item_count, num_items=resolved_dir.num_items, is_fake=fake
@@ -884,7 +908,7 @@ def cache_build_wave_map_(
         )
     else:
         reject_autograd(out, operator=operator)
-        fake = is_fake_or_compiling((out, resolved_dir.item_to_slot))
+        fake = is_symbolic_or_meta((out, resolved_dir.item_to_slot), device=resolved_dir.device)
         wave_to_slot = validate_directory_tensor(
             out,
             name="out",

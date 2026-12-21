@@ -7,7 +7,6 @@ from dataclasses import dataclass
 from typing import cast
 
 import torch
-from torch._guards import detect_fake_mode
 
 from piper_kernels._input_activations import PreparedActivation
 from piper_kernels._residual import (
@@ -19,6 +18,7 @@ from piper_kernels._residual import (
     validate_residual_add,
 )
 from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._validation import in_fake_mode
 from piper_kernels.attention._piper import dispatch as dense_attn_dispatch
 from piper_kernels.attention._piper.validation import slice_force_blocks_for_heads
 from piper_kernels.ops._linear.convrot.int8 import ops as int8_linear_ops
@@ -704,7 +704,7 @@ def dispatch_projected_attention(
         plan.sparse.config is None
         and plan.attention == "piper"
         and ref_tensor.device.type != "meta"
-        and (torch.compiler.is_compiling() or detect_fake_mode((ref_tensor,)) is None)
+        and (torch.compiler.is_compiling() or not in_fake_mode((ref_tensor,)))
     ):
         target = AcceleratorTarget.from_device(ref_tensor.device)
         if not dense_attn_dispatch.supports_target(target):

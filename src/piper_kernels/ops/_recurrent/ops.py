@@ -7,7 +7,12 @@ from typing import Literal
 import torch
 
 from piper_kernels._rms_norm.validation import Norm, NormGateType, validate_norm_instance
-from piper_kernels._validation import PrevalidationSlot, is_fake_or_compiling, reject_autograd
+from piper_kernels._validation import (
+    PrevalidationSlot,
+    in_fake_mode,
+    is_fake_or_compiling,
+    reject_autograd,
+)
 
 from . import dispatch
 from .reference import softplus_decay_gates_reference
@@ -15,20 +20,21 @@ from .validation import (
     GdnOpArgs,
     ValidatedGdnArgs,
     require_supported_recurrent_device,
+    require_supported_recurrent_target,
     validate_causal_conv1d,
     validate_gated_delta_net,
     validate_softplus_decay_gates,
 )
 
-_PREVALIDATED_CONV1D: PrevalidationSlot[torch.Tensor] = PrevalidationSlot(
+_PREVALIDATED_CONV1D: PrevalidationSlot[tuple[torch.Tensor, bool]] = PrevalidationSlot(
     "piper_causal_conv1d_validated_state"
 )
-_PREVALIDATED_GDN: PrevalidationSlot[ValidatedGdnArgs] = PrevalidationSlot(
+_PREVALIDATED_GDN: PrevalidationSlot[tuple[ValidatedGdnArgs, bool]] = PrevalidationSlot(
     "piper_gated_delta_net_validated_state"
 )
 
 
-def _validate_conv1d_call(  # noqa: PLR0913 - mirrors causal_conv1d custom_op schema
+def _validate_conv1d_call(
     x: torch.Tensor,
     weight: torch.Tensor,
     bias: torch.Tensor | None,
@@ -39,14 +45,14 @@ def _validate_conv1d_call(  # noqa: PLR0913 - mirrors causal_conv1d custom_op sc
     conv_state_pos: torch.Tensor | None,
     state_indices: torch.Tensor | None,
     commit: bool,
-    check_target: bool | None = None,
     consume_prevalidated: bool = False,
 ) -> tuple[torch.Tensor, tuple[torch.Tensor | None, ...], bool]:
     tensors = (x, weight, bias, conv_state, conv_state_pos, state_indices)
     if consume_prevalidated:
-        weight_2d = _PREVALIDATED_CONV1D.consume(tensors)
-        if weight_2d is not None:
-            return weight_2d, tensors, False
+        cached = _PREVALIDATED_CONV1D.consume(tensors)
+        if cached is not None:
+            weight_2d, target_checked = cached
+            return weight_2d, tensors, target_checked
     reject_autograd(*tensors, operator="causal_conv1d")
     weight_2d, _ = validate_causal_conv1d(
         x,
@@ -59,15 +65,8 @@ def _validate_conv1d_call(  # noqa: PLR0913 - mirrors causal_conv1d custom_op sc
         state_indices,
         commit,
     )
-    fake_or_compiling = (
-        is_fake_or_compiling(tensors) if check_target is None else (not check_target)
-    )
-    require_supported_recurrent_device(
-        x.device,
-        operator="causal_conv1d",
-        check_target=not fake_or_compiling,
-    )
-    return weight_2d, tensors, fake_or_compiling
+    require_supported_recurrent_device(x.device, operator="causal_conv1d")
+    return weight_2d, tensors, False
 
 
 @torch.library.custom_op("piper_kernels::causal_conv1d", mutates_args=("conv_state",))
@@ -83,7 +82,7 @@ def _causal_conv1d_op(
     commit: bool,
 ) -> torch.Tensor:
     x = input
-    weight_2d, _, _ = _validate_conv1d_call(
+    weight_2d, _, target_checked = _validate_conv1d_call(
         x,
         weight,
         bias,
@@ -95,9 +94,8 @@ def _causal_conv1d_op(
         commit=commit,
         consume_prevalidated=True,
     )
-
-    if x.device.type == "meta":
-        return torch.empty(x.shape, dtype=x.dtype, device=x.device)
+    if not target_checked:
+        require_supported_recurrent_target(x.device, operator="causal_conv1d")
 
     act: Literal["silu"] | None = "silu" if activation == "silu" else None
     return dispatch.launch_causal_conv1d(
@@ -136,7 +134,6 @@ def _causal_conv1d_fake(
         conv_state_pos=conv_state_pos,
         state_indices=state_indices,
         commit=commit,
-        check_target=False,
     )
     return torch.empty(x.shape, dtype=x.dtype, device=x.device)
 
@@ -195,7 +192,7 @@ def causal_conv1d(
         Accumulates in FP32 and never issues host readbacks or synchronizations.
     """
     x = input
-    weight_2d, tensors, fake_or_compiling = _validate_conv1d_call(
+    weight_2d, tensors, _ = _validate_conv1d_call(
         x,
         weight,
         bias,
@@ -206,7 +203,13 @@ def causal_conv1d(
         state_indices=state_indices,
         commit=commit,
     )
-    with _PREVALIDATED_CONV1D.bind(tensors, None if fake_or_compiling else weight_2d):
+    target_checked = (
+        conv_state is not None and x.device.type == "cuda" and not is_fake_or_compiling(tensors)
+    )
+    if target_checked:
+        # Validate target before ADInplaceOrView bumps conv_state._version on unsupported GPUs.
+        require_supported_recurrent_target(x.device, operator="causal_conv1d")
+    with _PREVALIDATED_CONV1D.bind(tensors, (weight_2d, target_checked)):
         return torch.ops.piper_kernels.causal_conv1d.default(
             x,
             weight,
@@ -223,25 +226,18 @@ def causal_conv1d(
 def _validate_gdn_call(
     args: GdnOpArgs,
     *,
-    check_target: bool | None = None,
     consume_prevalidated: bool = False,
 ) -> tuple[ValidatedGdnArgs, tuple[torch.Tensor | None, ...], bool]:
     tensors = args.tensors
     if consume_prevalidated:
-        validated = _PREVALIDATED_GDN.consume(tensors)
-        if validated is not None:
-            return validated, tensors, False
+        cached = _PREVALIDATED_GDN.consume(tensors)
+        if cached is not None:
+            validated, target_checked = cached
+            return validated, tensors, target_checked
     reject_autograd(*tensors, operator="gated_delta_net")
     validated = validate_gated_delta_net(args)
-    fake_or_compiling = (
-        is_fake_or_compiling(tensors) if check_target is None else (not check_target)
-    )
-    require_supported_recurrent_device(
-        args.query.device,
-        operator="gated_delta_net",
-        check_target=not fake_or_compiling,
-    )
-    return validated, tensors, fake_or_compiling
+    require_supported_recurrent_device(args.query.device, operator="gated_delta_net")
+    return validated, tensors, False
 
 
 @torch.library.custom_op(
@@ -290,7 +286,7 @@ def _gated_delta_net_op(  # noqa: PLR0913, PLR0917 - PyTorch custom_op schema re
     decay_lower_bound: float | None = None,
     allow_neg_eigval: bool = False,
 ) -> torch.Tensor:
-    validated, _, _ = _validate_gdn_call(
+    validated, _, target_checked = _validate_gdn_call(
         GdnOpArgs(
             query=query,
             key=key,
@@ -328,13 +324,10 @@ def _gated_delta_net_op(  # noqa: PLR0913, PLR0917 - PyTorch custom_op schema re
         ),
         consume_prevalidated=True,
     )
+    if not target_checked:
+        require_supported_recurrent_target(query.device, operator="gated_delta_net")
 
-    batch, seq_len, _h_k, d_k = query.shape
-    h_v = value.shape[2]
-    d_v = value.shape[-1]
-    if query.device.type == "meta":
-        return torch.empty((batch, seq_len, h_v, d_v), dtype=query.dtype, device=query.device)
-
+    d_k = query.shape[-1]
     resolved_scale = (d_k**-0.5) if validated.scale is None else validated.scale
     gate_type: NormGateType = "silu" if norm_gate_type == "silu" else "sigmoid"
     conv_act: Literal["silu"] | None = "silu" if conv_activation == "silu" else None
@@ -456,7 +449,6 @@ def _gated_delta_net_fake(  # noqa: PLR0913, PLR0917 - mirrors custom_op schema
             decay_lower_bound=decay_lower_bound,
             allow_neg_eigval=allow_neg_eigval,
         ),
-        check_target=False,
     )
     return torch.empty(
         (query.shape[0], query.shape[1], value.shape[2], value.shape[-1]),
@@ -666,7 +658,7 @@ def gated_delta_net(  # noqa: PLR0913 - unified decode/prefill/MTP operator sign
         decay_lower_bound=decay_lower_bound,
         allow_neg_eigval=allow_neg_eigval,
     )
-    validated, tensors, fake_or_compiling = _validate_gdn_call(args)
+    validated, tensors, _ = _validate_gdn_call(args)
     op_args = args._replace(
         scale=validated.scale,
         l2norm_eps=validated.l2norm_eps,
@@ -674,7 +666,17 @@ def gated_delta_net(  # noqa: PLR0913 - unified decode/prefill/MTP operator sign
         norm_weight_offset=validated.norm_weight_offset,
         decay_lower_bound=validated.decay_lower_bound,
     )
-    with _PREVALIDATED_GDN.bind(tensors, None if fake_or_compiling else validated):
+    has_mutated = any(
+        t is not None
+        for t in (state, conv_state, pending_key, pending_value, pending_g, pending_beta)
+    )
+    target_checked = (
+        has_mutated and query.device.type == "cuda" and not is_fake_or_compiling(tensors)
+    )
+    if target_checked:
+        # Validate target before ADInplaceOrView bumps mutated state ._version on unsupported GPUs.
+        require_supported_recurrent_target(query.device, operator="gated_delta_net")
+    with _PREVALIDATED_GDN.bind(tensors, (validated, target_checked)):
         return torch.ops.piper_kernels.gated_delta_net.default(*op_args)
 
 
@@ -707,15 +709,11 @@ def softplus_decay_gates(
     )
     all_tensors = tuple(t for t in (a, b, a_log, dt_bias) if t is not None)
     needs_grad = torch.is_grad_enabled() and any(t.requires_grad for t in all_tensors)
+    require_supported_recurrent_device(a.device, operator="softplus_decay_gates")
     is_compiling = torch.compiler.is_compiling()
-    is_standalone_fake = (not is_compiling) and is_fake_or_compiling(all_tensors)
-    require_supported_recurrent_device(
-        a.device,
-        operator="softplus_decay_gates",
-        check_target=(
-            not is_compiling and not is_standalone_fake and not needs_grad and a.numel() > 0
-        ),
-    )
+    is_standalone_fake = (not is_compiling) and in_fake_mode(all_tensors)
+    if a.device.type == "cuda" and not is_compiling and not is_standalone_fake and not needs_grad:
+        require_supported_recurrent_target(a.device, operator="softplus_decay_gates")
     if (a.device.type == "meta" or a.numel() == 0) and not needs_grad:
         return (
             torch.empty(a.shape, dtype=torch.float32, device=a.device),

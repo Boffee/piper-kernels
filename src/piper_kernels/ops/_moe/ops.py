@@ -9,7 +9,6 @@ from dataclasses import replace
 from typing import cast
 
 import torch
-from torch._guards import detect_fake_mode
 
 from piper_kernels._input_activations import (
     DEFAULT_SWIGLU_ACTIVATION,
@@ -17,28 +16,32 @@ from piper_kernels._input_activations import (
     PreparedActivation,
     validate_activation_op_args,
 )
+from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._validation import is_fake_or_compiling
 from piper_kernels.weights._dispatch import QuantizedWeight
 
 from . import dispatch, validation
 from .contracts import MoEOperands, MoEWeightKind, MoEWeightOperands
 
 _PREVALIDATED_STATE: ContextVar[
-    tuple[tuple[object, ...], tuple[MoEWeightKind, int, int]] | None
+    tuple[tuple[object, ...], tuple[MoEWeightKind, int, int, AcceleratorTarget | None]] | None
 ] = ContextVar("piper_moe_prevalidated_state", default=None)
 
 
 def _is_eager_execution(ops: MoEOperands) -> bool:
     tensors = (ops.input,) if ops.out is None else (ops.input, ops.out)
-    return not torch.compiler.is_compiling() and detect_fake_mode(tensors) is None
+    return not is_fake_or_compiling(tensors)
 
 
-def _validate_before_mutating(ops: MoEOperands) -> tuple[MoEWeightKind, int, int]:
+def _validate_before_mutating(
+    ops: MoEOperands,
+) -> tuple[MoEWeightKind, int, int, AcceleratorTarget | None]:
     validated = validation.validate_op_operands(ops)
-    if ops.input.device.type != "meta":
-        validation.reject_weight_aliasing(ops)
-        if _is_eager_execution(ops):
-            dispatch.require_gpu_target(ops.input.device, validated[0])
-    return validated
+    if ops.input.device.type == "meta":
+        return (*validated, None)
+    validation.reject_weight_aliasing(ops)
+    target = dispatch.require_gpu_target(ops.input.device, validated[0])
+    return (*validated, target)
 
 
 @contextmanager
@@ -51,7 +54,9 @@ def _prevalidated_inplace(ops: MoEOperands) -> Generator[None]:
         _PREVALIDATED_STATE.reset(token)
 
 
-def _consume_prevalidated(ops: MoEOperands) -> tuple[MoEWeightKind, int, int] | None:
+def _consume_prevalidated(
+    ops: MoEOperands,
+) -> tuple[MoEWeightKind, int, int, AcceleratorTarget | None] | None:
     entry = _PREVALIDATED_STATE.get()
     if entry is None:
         return None
@@ -63,17 +68,20 @@ def _consume_prevalidated(ops: MoEOperands) -> tuple[MoEWeightKind, int, int] | 
 
 
 def _run_moe_ffn(ops: MoEOperands) -> torch.Tensor:
-    is_eager = _is_eager_execution(ops)
-    is_concrete = is_eager and ops.input.device.type != "meta"
-    prevalidated = _consume_prevalidated(ops) if (ops.out is not None and is_eager) else None
+    prevalidated = _consume_prevalidated(ops) if ops.out is not None else None
     if prevalidated is not None:
-        weight_format, num_slots, rows = prevalidated
+        weight_format, num_slots, rows, cached_target = prevalidated
     else:
         weight_format, num_slots, rows = validation.validate_op_operands(ops)
-        if is_concrete and ops.out is not None:
+        if ops.out is not None:
             validation.reject_weight_aliasing(ops)
+        cached_target = None
 
-    target = dispatch.require_gpu_target(ops.input.device, weight_format)
+    target = (
+        dispatch.require_gpu_target(ops.input.device, weight_format)
+        if cached_target is None
+        else cached_target
+    )
 
     out = ops.out
     out_dtype = ops.input.dtype if ops.logical_dtype is None else ops.logical_dtype
@@ -92,7 +100,7 @@ def _run_moe_ffn(ops: MoEOperands) -> torch.Tensor:
     expert_to_slot = None if ops.expert_to_slot is None else ops.expert_to_slot.contiguous()
     prepared_scale = ops.prepared_scale
 
-    if out is not None and is_concrete:
+    if out is not None:
         if validation.tensors_overlap(out, topk_ids):
             topk_ids = topk_ids.clone()
         if validation.tensors_overlap(out, topk_weights):

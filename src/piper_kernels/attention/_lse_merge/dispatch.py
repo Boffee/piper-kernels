@@ -10,11 +10,11 @@ from typing import Any, Protocol
 
 import torch
 import triton
-from torch._guards import detect_fake_mode
 from triton.compiler import ASTSource
 
 from piper_kernels._triton import runtime
 from piper_kernels._triton.runtime import device_context
+from piper_kernels._validation import in_fake_mode
 
 from .kernels import (
     MAX_MERGE_WAVES,
@@ -289,13 +289,17 @@ def run_merge_attention_lse(
     )
     needs_grad = torch.is_grad_enabled() and any(t.requires_grad for t in all_inputs)
     is_compiling = torch.compiler.is_compiling()
-    is_standalone_fake = (not is_compiling) and (detect_fake_mode(all_inputs) is not None)
     triton_ok = (
         (ref_device.type == "cuda")
         and (not needs_grad)
         and (acc_dtype is torch.float32)
-        and (not is_standalone_fake)
-        and (is_compiling or not any(t.is_neg() or t.is_conj() for t in all_inputs))
+        and (
+            is_compiling
+            or (
+                not in_fake_mode(all_inputs)
+                and not any(t.is_neg() or t.is_conj() for t in all_inputs)
+            )
+        )
     )
     if triton_ok and (is_compiling or runtime.supports_device(ref_device)):
         if is_compiling:

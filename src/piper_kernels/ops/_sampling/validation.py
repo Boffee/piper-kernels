@@ -554,28 +554,30 @@ def validate_speculative_verify(  # noqa: PLR0913
     )
 
 
-def supports_sampling_target(device: torch.device) -> bool:
-    """Return True when ``device``'s accelerator target supports native sampling kernels."""
-    return device.type == "cuda" and AcceleratorTarget.from_device(device).is_supported
-
-
 def require_supported_sampling_device(
     device: torch.device,
     *,
     operator: str,
-    check_target: bool,
 ) -> None:
-    """Reject CPU and unsupported GPU targets before launching or mutating."""
-    if device.type not in ("cuda", "meta") or (
-        check_target and device.type == "cuda" and not supports_sampling_target(device)
-    ):
+    """Reject non-GPU/non-meta devices using pure metadata (zero hardware probe)."""
+    if device.type not in ("cuda", "meta"):
+        raise ValueError(f"{operator} requires a supported CUDA or ROCm GPU, got {device}")
+
+
+def require_supported_sampling_target(
+    device: torch.device,
+    *,
+    operator: str,
+) -> None:
+    """Reject CPU and unsupported GPU targets before launching sampling kernels."""
+    if device.type != "cuda" or not AcceleratorTarget.from_device(device).is_supported:
         raise ValueError(f"{operator} requires a supported CUDA or ROCm GPU, got {device}")
 
 
 __all__ = [
     "SamplingControls",
     "require_supported_sampling_device",
-    "supports_sampling_target",
+    "require_supported_sampling_target",
     "validate_sampling_controls",
     "validate_speculative_verify",
     "validate_top_k_top_p_sample",

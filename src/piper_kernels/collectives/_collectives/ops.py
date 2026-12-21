@@ -11,11 +11,10 @@ from dataclasses import dataclass, replace
 from typing import Literal
 
 import torch
-from torch._subclasses.fake_tensor import FakeTensor
 
 from piper_kernels._rms_norm.validation import Norm
 from piper_kernels._triton.grid import can_fuse_all_reduce_rows
-from piper_kernels._validation import INT64_MAX, require_int_in_range
+from piper_kernels._validation import INT64_MAX, is_fake_tensor, require_int_in_range
 
 from .dispatch import (
     MailboxLaunchContext,
@@ -377,11 +376,8 @@ class CollectiveMailbox:
         return bool(counts and counts.get(id(self), 0) > 0)
 
     def _is_fake_or_meta(self) -> bool:
-        return (
-            self._device.type == "meta"
-            or isinstance(self._state, FakeTensor)
-            or isinstance(self._data_ptrs, FakeTensor)
-            or isinstance(self._flag_ptrs, FakeTensor)
+        return self._device.type == "meta" or any(
+            is_fake_tensor(t) for t in (self._state, self._data_ptrs, self._flag_ptrs)
         )
 
     def _launch_context(self, *, timeout_ns: int, warmup_only: bool) -> MailboxLaunchContext:
@@ -536,7 +532,7 @@ def all_reduce(
         return out_tensor if out_tensor is not None else torch.empty_like(inp)
 
     warmup_only = mb._is_warmup_only()
-    if warmup_only and (mb._is_fake_or_meta() or isinstance(inp, FakeTensor)):
+    if warmup_only and (mb._is_fake_or_meta() or is_fake_tensor(inp)):
         return out_tensor if out_tensor is not None else torch.empty_like(inp)
 
     ctx = mb._launch_context(timeout_ns=resolved_timeout, warmup_only=warmup_only)
@@ -641,7 +637,7 @@ def reduce_scatter(
         return result
 
     warmup_only = mb._is_warmup_only()
-    if warmup_only and (mb._is_fake_or_meta() or isinstance(inp, FakeTensor)):
+    if warmup_only and (mb._is_fake_or_meta() or is_fake_tensor(inp)):
         return result
 
     ctx = mb._launch_context(timeout_ns=resolved_timeout, warmup_only=warmup_only)
@@ -712,7 +708,7 @@ def all_gather(
         return result
 
     warmup_only = mb._is_warmup_only()
-    if warmup_only and (mb._is_fake_or_meta() or isinstance(inp, FakeTensor)):
+    if warmup_only and (mb._is_fake_or_meta() or is_fake_tensor(inp)):
         return result
 
     ctx = mb._launch_context(timeout_ns=resolved_timeout, warmup_only=warmup_only)

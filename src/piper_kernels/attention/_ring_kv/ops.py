@@ -7,6 +7,7 @@ from typing import Literal, NoReturn, cast, overload
 import torch
 
 from piper_kernels._input_activations import PreparedActivation
+from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels._validation import reject_autograd
 from piper_kernels.weights._convrot._prepare import (
     validate_head_prepare_for,
@@ -55,11 +56,11 @@ def _ring_kv_attention_op(  # noqa: PLR0913, PLR0917 - flat custom_op schema
         return_lse,
         convrot_group_size,
         convrot_input_scale,
-        check_target=True,
     )
-    if query.device.type == "meta":
-        return dispatch.alloc_outputs(
-            query, return_lse=return_lse, is_convrot=convrot_group_size > 0
+    if not AcceleratorTarget.from_device(query.device).is_supported:
+        raise ValueError(
+            "ring_kv_attention requires a supported NVIDIA (sm80/sm86/sm89/sm120/sm121) or "
+            f"AMD RDNA4 (gfx1200/gfx1201) GPU, got {query.device}"
         )
     return dispatch.launch_ring_kv_attention(
         query,
@@ -113,7 +114,6 @@ def _ring_kv_attention_fake(  # noqa: PLR0913, PLR0917 - mirrors custom_op schem
         return_lse,
         convrot_group_size,
         convrot_input_scale,
-        check_target=False,
     )
     return dispatch.alloc_outputs(query, return_lse=return_lse, is_convrot=convrot_group_size > 0)
 

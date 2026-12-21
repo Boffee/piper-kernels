@@ -15,8 +15,8 @@ from contextvars import ContextVar
 from typing import cast
 
 import torch
-from torch._guards import detect_fake_mode
-from torch._subclasses.fake_tensor import FakeTensor
+from torch._guards import detect_fake_mode  # noqa: TID251 - canonical FakeTensor boundary
+from torch._subclasses.fake_tensor import FakeTensor  # noqa: TID251 - canonical FakeTensor boundary
 from torch.autograd import forward_ad
 
 _CONCRETE_ADDRESS_SPACE = object()
@@ -243,14 +243,22 @@ def reject_autograd(*tensors: torch.Tensor | None, operator: str) -> None:
         )
 
 
-def is_fake_or_compiling(tensors: Sequence[torch.Tensor | None]) -> bool:
-    """Return whether execution is under Dynamo compilation or FakeTensor tracing."""
-    if torch.compiler.is_compiling():
-        return True
+def is_fake_tensor(tensor: torch.Tensor) -> bool:
+    """Return whether ``tensor`` is a PyTorch ``FakeTensor``."""
+    return isinstance(tensor, FakeTensor)
+
+
+def in_fake_mode(tensors: Sequence[torch.Tensor | None] = ()) -> bool:
+    """Return whether ``tensors`` include a ``FakeTensor`` or ``FakeTensorMode`` is active."""
     non_null = [t for t in tensors if isinstance(t, torch.Tensor)]
-    return bool(non_null) and (
-        any(isinstance(t, FakeTensor) for t in non_null) or detect_fake_mode(non_null) is not None
+    return any(isinstance(t, FakeTensor) for t in non_null) or (
+        detect_fake_mode(non_null) is not None
     )
+
+
+def is_fake_or_compiling(tensors: Sequence[torch.Tensor | None] = ()) -> bool:
+    """Return whether execution is under Dynamo compilation or ``FakeTensorMode``."""
+    return torch.compiler.is_compiling() or in_fake_mode(tensors)
 
 
 def _tensor_id_key(tensors: Sequence[torch.Tensor | None]) -> tuple[int, ...]:
@@ -477,7 +485,9 @@ __all__ = [
     "check_tensor_mutability",
     "decode_compile_float",
     "encode_compile_float",
+    "in_fake_mode",
     "is_fake_or_compiling",
+    "is_fake_tensor",
     "reject_autograd",
     "require_int_in_range",
     "require_strided",

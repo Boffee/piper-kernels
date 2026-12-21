@@ -7,9 +7,6 @@ from dataclasses import dataclass
 from typing import Literal, overload
 
 import torch
-from torch._guards import detect_fake_mode
-
-from piper_kernels._triton.targets import AcceleratorTarget
 
 from . import dispatch
 from ._budget import (
@@ -86,6 +83,10 @@ def _triton_piper_attention_fake(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     validate_op_window_bound(window_left, "window_left")
     validate_op_window_bound(window_right, "window_right")
+    if query.device.type not in ("cuda", "meta"):
+        raise ValueError(
+            f"Piper Attention requires a supported CUDA or ROCm GPU, got {query.device}"
+        )
     out = torch.empty_like(query, memory_format=torch.contiguous_format)
     lse = (
         torch.empty(query.shape[:3], device=query.device, dtype=torch.float32)
@@ -203,21 +204,10 @@ def piper_attention(
         sinks,
         return_lse,
     )
-    if query.device.type != "meta":
-        is_compiling = torch.compiler.is_compiling()
-        fake_inputs = (query, key, value) if sinks is None else (query, key, value, sinks)
-        is_standalone_fake = (not is_compiling) and (detect_fake_mode(fake_inputs) is not None)
-        if is_standalone_fake:
-            if query.device.type != "cuda":
-                raise ValueError(
-                    f"Piper Attention requires a supported CUDA or ROCm GPU, got {query.device}"
-                )
-        else:
-            target = AcceleratorTarget.from_device(query.device)
-            if not dispatch.supports_target(target):
-                raise ValueError(
-                    f"Piper Attention requires a supported CUDA or ROCm GPU, got {query.device}"
-                )
+    if query.device.type not in ("cuda", "meta"):
+        raise ValueError(
+            f"Piper Attention requires a supported CUDA or ROCm GPU, got {query.device}"
+        )
     output, lse = _triton_piper_attention(
         query,
         key,

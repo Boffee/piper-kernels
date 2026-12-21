@@ -7,12 +7,11 @@ from typing import Any
 
 import torch
 
-from piper_kernels._validation import PrevalidationSlot, is_fake_or_compiling
+from piper_kernels._validation import PrevalidationSlot
 from piper_kernels.weights._convrot.trellis.tensor import ConvRotTrellisTensor
 
 from . import dispatch as trellis_dispatch
 from .validation import (
-    require_supported_trellis_device,
     validate_linear_dispatch_args,
     validate_multi_args,
     validate_trellis_linear_op,
@@ -54,7 +53,6 @@ def linear(
     if cached_dtype is not None:
         resolved_dtype = cached_dtype
     else:
-        symbolic = is_fake_or_compiling(non_null)
         resolved_dtype = validate_trellis_linear_op(
             input,
             bitstreams,
@@ -66,11 +64,8 @@ def linear(
             group_size,
             input_scale,
             logical_dtype,
-            symbolic=symbolic,
-            check_target=not symbolic,
+            symbolic=False,
         )
-    if input.device.type == "meta":
-        return input.new_empty((*input.shape[:-1], block_scales.shape[0]), dtype=resolved_dtype)
     if input_scale is not None:
         return trellis_dispatch.linear_prepared(
             input,
@@ -120,7 +115,6 @@ def _linear_fake(
         input_scale,
         logical_dtype,
         symbolic=True,
-        check_target=False,
     )
     return input.new_empty((*input.shape[:-1], block_scales.shape[0]), dtype=resolved_dtype)
 
@@ -142,7 +136,6 @@ def linear_projections(
         input, input_scale, *bitstreams, *block_scales, *scales, *row_offsets, *biases
     )
     if _PREVALIDATED_TRELLIS_MULTI.consume(non_null) is None:
-        symbolic = is_fake_or_compiling(non_null)
         validate_multi_args(
             input,
             input_scale,
@@ -153,14 +146,8 @@ def linear_projections(
             biases,
             block_size,
             logical_dtype,
-            symbolic=symbolic,
-            check_target=not symbolic,
+            symbolic=False,
         )
-    leading = input.shape[:-1]
-    if input.device.type == "meta":
-        return [
-            input.new_empty((*leading, bsc.shape[0]), dtype=logical_dtype) for bsc in block_scales
-        ]
     return trellis_dispatch.linear_prepared_multi(
         input,
         input_scale,
@@ -197,7 +184,6 @@ def _linear_projections_fake(
         block_size,
         logical_dtype,
         symbolic=True,
-        check_target=False,
     )
     leading = input.shape[:-1]
     return [input.new_empty((*leading, bsc.shape[0]), dtype=logical_dtype) for bsc in block_scales]
@@ -218,9 +204,6 @@ def run_prepared_linear(
         weight.row_offsets,
         canonical_bias,
         input_scale,
-    )
-    require_supported_trellis_device(
-        input_qdata.device, check_target=not is_fake_or_compiling(non_null)
     )
     with _PREVALIDATED_TRELLIS_LINEAR.bind(non_null, weight.dtype):
         return linear(
@@ -253,9 +236,6 @@ def run_linear_projections(
     row_offsets = [w.row_offsets for w in weights]
     non_null = _non_null(
         input_qdata, input_scale, *bitstreams, *block_scales, *scales, *row_offsets, *biases
-    )
-    require_supported_trellis_device(
-        input_qdata.device, check_target=not is_fake_or_compiling(non_null)
     )
     with _PREVALIDATED_TRELLIS_MULTI.bind(non_null, True):
         return linear_projections(

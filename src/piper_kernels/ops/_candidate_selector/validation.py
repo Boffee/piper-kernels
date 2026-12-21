@@ -206,17 +206,23 @@ def require_supported_candidate_selector_device(
     device: torch.device,
     *,
     operator: str,
-    check_target: bool = True,
 ) -> None:
-    """Raise ``ValueError`` when ``device`` cannot run the native GPU selector kernel."""
-    if device.type == "meta":
-        return
+    """Reject non-GPU/non-meta devices using pure metadata (zero hardware probe)."""
+    if device.type not in ("cuda", "meta"):
+        raise ValueError(f"{operator} requires a CUDA/ROCm GPU device, got {device}")
+
+
+def require_supported_candidate_selector_target(
+    device: torch.device,
+    *,
+    operator: str,
+) -> None:
+    """Reject CPU and unsupported GPU targets before launching the native selector kernel."""
     if device.type != "cuda":
         raise ValueError(f"{operator} requires a CUDA/ROCm GPU device, got {device}")
-    if check_target and not AcceleratorTarget.from_device(device).is_supported:
-        raise ValueError(
-            f"{operator} is not supported on GPU target {AcceleratorTarget.from_device(device)}"
-        )
+    target = AcceleratorTarget.from_device(device)
+    if not target.is_supported:
+        raise ValueError(f"{operator} is not supported on GPU target {target}")
 
 
 __all__ = [
@@ -225,5 +231,6 @@ __all__ = [
     "SUPPORTED_INT_DTYPES",
     "SelectorControls",
     "require_supported_candidate_selector_device",
+    "require_supported_candidate_selector_target",
     "validate_candidate_selector",
 ]

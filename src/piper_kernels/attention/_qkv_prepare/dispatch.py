@@ -239,6 +239,16 @@ def launch_prepare_attention_qkv(  # noqa: PLR0915 - flat stride unpacking for k
         )
 
 
+def require_qkv_prepare_target(device: torch.device) -> AcceleratorTarget:
+    """Validate that ``device`` is a supported NVIDIA or AMD RDNA4 GPU for ``qkv_prepare``."""
+    target = AcceleratorTarget.from_device(device)
+    if not (target.is_supported and supports_device(device)):
+        raise ValueError(
+            f"prepare_attention_qkv requires an NVIDIA SM8x/SM12x or AMD RDNA4 GPU, got {device}"
+        )
+    return target
+
+
 def prepare_attention_qkv_dispatch(  # noqa: PLR0913 - mirrors validated custom_op tensor surface
     query: torch.Tensor | None,
     key: torch.Tensor | None,
@@ -254,17 +264,14 @@ def prepare_attention_qkv_dispatch(  # noqa: PLR0913 - mirrors validated custom_
     slot_indices: torch.Tensor | None,
     paged: bool,
     return_k: bool,
+    target: AcceleratorTarget | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Allocate outputs, resolve the vendor plan, and launch ``qkv_prepare_kernel``."""
     primary = query if query is not None else key
     assert primary is not None
     batch, seq_len, _, head_dim = primary.shape
     device = primary.device
-    target = AcceleratorTarget.from_device(device)
-    if not (target.is_supported and supports_device(device)):
-        raise ValueError(
-            f"prepare_attention_qkv requires an NVIDIA SM8x/SM12x or AMD RDNA4 GPU, got {device}"
-        )
+    resolved_target = require_qkv_prepare_target(device) if target is None else target
     dtype = primary.dtype
     has_key = key is not None
     q_heads = query.shape[2] if query is not None else 0
@@ -287,7 +294,7 @@ def prepare_attention_qkv_dispatch(  # noqa: PLR0913 - mirrors validated custom_
     has_value_cache = value is not None and v_cache is not None
     total_heads = q_heads + (kv_heads if has_key else 0) + (kv_heads if has_value_cache else 0)
     plan = select_plan(
-        target,
+        resolved_target,
         total_tokens=total_tokens,
         total_heads=total_heads,
         head_dim=head_dim,
@@ -317,5 +324,6 @@ def prepare_attention_qkv_dispatch(  # noqa: PLR0913 - mirrors validated custom_
 __all__ = [
     "launch_prepare_attention_qkv",
     "prepare_attention_qkv_dispatch",
+    "require_qkv_prepare_target",
     "select_plan",
 ]

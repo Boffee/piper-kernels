@@ -5,14 +5,13 @@ from __future__ import annotations
 import math
 
 import torch
-from torch._subclasses.fake_tensor import FakeTensor
 
 from piper_kernels._input_activations import (
     Activation,
     PreparedActivation,
     parse_activation,
 )
-from piper_kernels._validation import require_strided
+from piper_kernels._validation import is_fake_tensor, require_strided
 from piper_kernels.ops._linear._splitk import INT8_MAX_REDUCTION_WIDTH
 from piper_kernels.weights._convrot._rotation import validate_group_size
 from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
@@ -705,7 +704,7 @@ def _storage_byte_range(tensor: torch.Tensor) -> tuple[int, int] | None:
     elem_size = tensor.element_size()
     start = storage_offset * elem_size
     end = start + (span + 1) * elem_size
-    if isinstance(tensor, FakeTensor):
+    if is_fake_tensor(tensor):
         return start, end
     if tensor.device.type == "meta":
         return None
@@ -717,7 +716,7 @@ def tensors_overlap(first: torch.Tensor, second: torch.Tensor) -> bool:
     """Return True when ``first`` and ``second`` overlap in storage."""
     if first.device != second.device:
         return False
-    is_fake = isinstance(first, FakeTensor) or isinstance(second, FakeTensor)
+    is_fake = is_fake_tensor(first) or is_fake_tensor(second)
     if is_fake and first.untyped_storage() is not second.untyped_storage():
         return False
     first_range = _storage_byte_range(first)

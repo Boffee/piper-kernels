@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
-from torch._subclasses.fake_tensor import FakeTensor
+
+from piper_kernels._validation import is_fake_tensor
 
 if TYPE_CHECKING:
     from torch._dynamo.comptime import ComptimeContext
     from torch._dynamo.symbolic_convert import InstructionTranslatorBase
-    from torch._guards import Source
 
 
 def _same_storage_metadata(left: torch.Tensor, right: torch.Tensor) -> bool:
@@ -38,15 +38,15 @@ def _same_storage_eager(left: torch.Tensor, right: torch.Tensor) -> bool:
 def _collect_input_sources(
     node: torch.fx.Node,
     tx: InstructionTranslatorBase,
-) -> list[Source] | None:
-    by_fake: dict[int, Source] = {
+) -> list[Any] | None:
+    by_fake: dict[int, Any] = {
         id(graph_arg.fake_tensor): graph_arg.source
         for graph_arg in tx.output.graphargs
         if graph_arg.fake_tensor is not None and graph_arg.source is not None
     }
     seen: set[torch.fx.Node] = set()
     stack = [node]
-    sources: list[Source] = []
+    sources: list[Any] = []
     while stack:
         current = stack.pop()
         if current in seen:
@@ -139,8 +139,8 @@ def same_tensor_storage(left: torch.Tensor | None, right: torch.Tensor | None) -
     if (
         left.device.type == "meta"
         or right.device.type == "meta"
-        or isinstance(left, FakeTensor)
-        or isinstance(right, FakeTensor)
+        or is_fake_tensor(left)
+        or is_fake_tensor(right)
     ):
         return _same_storage_id(left, right)
     return _same_storage_eager(left, right)

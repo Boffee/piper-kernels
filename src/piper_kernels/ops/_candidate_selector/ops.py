@@ -6,12 +6,13 @@ from typing import Literal, overload
 
 import torch
 
-from piper_kernels._validation import PrevalidationSlot, is_fake_or_compiling, reject_autograd
+from piper_kernels._validation import PrevalidationSlot, reject_autograd
 
 from . import dispatch
 from .validation import (
     SelectorControls,
     require_supported_candidate_selector_device,
+    require_supported_candidate_selector_target,
     validate_candidate_selector,
 )
 
@@ -36,7 +37,6 @@ def _validate_call(  # noqa: PLR0913 - mirrors public candidate_selector surface
     seed: int | torch.Tensor,
     pos: int | torch.Tensor,
     return_probs: bool,
-    check_target: bool | None = None,
     consume_prevalidated: bool = False,
 ) -> tuple[SelectorControls, tuple[torch.Tensor, ...]]:
     tensors = tuple(
@@ -74,7 +74,6 @@ def _validate_call(  # noqa: PLR0913 - mirrors public candidate_selector surface
     require_supported_candidate_selector_device(
         candidate_ids.device,
         operator="candidate_selector",
-        check_target=(not is_fake_or_compiling(tensors)) if check_target is None else check_target,
     )
     return controls, tensors
 
@@ -108,8 +107,10 @@ def _candidate_selector_op(  # noqa: PLR0913, PLR0917 - flat custom_op schema
         return_probs=return_probs,
         consume_prevalidated=True,
     )
-    if candidate_ids.device.type == "meta":
-        return dispatch.alloc_outputs(candidate_ids, return_probs=return_probs)
+    require_supported_candidate_selector_target(
+        candidate_ids.device,
+        operator="candidate_selector",
+    )
     return dispatch.launch_candidate_selector(
         candidate_ids,
         unary_logits,
@@ -149,7 +150,6 @@ def _candidate_selector_fake(  # noqa: PLR0913, PLR0917 - mirrors custom_op sche
         seed=_pick(seed, seed_tensor),
         pos=_pick(pos, pos_tensor),
         return_probs=return_probs,
-        check_target=False,
     )
     return dispatch.alloc_outputs(candidate_ids, return_probs=return_probs)
 

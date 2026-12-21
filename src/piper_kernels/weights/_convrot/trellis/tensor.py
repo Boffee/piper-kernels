@@ -6,10 +6,9 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import Any, ClassVar, Self, cast
 
 import torch
-from torch._guards import detect_fake_mode
-from torch._subclasses.fake_tensor import FakeTensor
 
 from piper_kernels._triton import runtime
+from piper_kernels._validation import in_fake_mode, is_fake_or_compiling, is_fake_tensor
 from piper_kernels.weights._convrot._quantization import (
     SUPPORTED_LOGICAL_DTYPES,
     dequantize_weight,
@@ -447,10 +446,8 @@ class ConvRotTrellisTensor(QuantizedWeight):
         row_indices: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Decode all rows (``row_indices=None``) or only the indexed rows into INT8."""
-        use_triton = (
-            runtime.supports_device(self.device)
-            and not isinstance(self.bitstreams, FakeTensor)
-            and detect_fake_mode() is None
+        use_triton = not is_fake_or_compiling((self.bitstreams,)) and runtime.supports_device(
+            self.device
         )
         if use_triton:
             values = torch.empty((n_rows, in_features), device=self.device, dtype=torch.int8)
@@ -514,12 +511,7 @@ class ConvRotTrellisTensor(QuantizedWeight):
             num_slots = 0
             rows, in_features = self._validate_2d_storage()
             empty_shape = rows == 0 or in_features == 0
-        if (
-            self.device.type == "meta"
-            or empty_shape
-            or isinstance(self.bitstreams, FakeTensor)
-            or detect_fake_mode() is not None
-        ):
+        if self.device.type == "meta" or empty_shape or in_fake_mode((self.bitstreams,)):
             return self.bitstreams.new_empty(self.shape, dtype=output_dtype)
 
         if self.ndim == 3:
@@ -644,7 +636,7 @@ class ConvRotTrellisTensor(QuantizedWeight):
         if (
             cpu_slots is None
             and self.row_offsets.device.type == "cpu"
-            and not isinstance(self.row_offsets, FakeTensor)
+            and not is_fake_tensor(self.row_offsets)
         ):
             return {"row_offsets": self.row_offsets}, ("row_offsets",)
         return cpu_slots, ("row_offsets",)

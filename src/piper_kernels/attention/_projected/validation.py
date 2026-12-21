@@ -6,10 +6,13 @@ from dataclasses import dataclass
 from typing import Literal, TypeGuard, cast
 
 import torch
-from torch._subclasses.fake_tensor import FakeTensor
 
 from piper_kernels._input_activations import PreparedActivation
-from piper_kernels._validation import tensors_may_overlap, validate_positive_finite_float
+from piper_kernels._validation import (
+    is_fake_tensor,
+    tensors_may_overlap,
+    validate_positive_finite_float,
+)
 from piper_kernels.attention._piper import SparsePiperConfig
 from piper_kernels.attention._piper.validation import (
     validate_block_lengths,
@@ -52,8 +55,8 @@ def _leaf_tensors_may_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
         return False
     if (
         torch.compiler.is_compiling()
-        or isinstance(a, FakeTensor)
-        or isinstance(b, FakeTensor)
+        or is_fake_tensor(a)
+        or is_fake_tensor(b)
         or a.device.type == "meta"
     ):
         base_a = a._base if a._base is not None else a

@@ -6,9 +6,8 @@ from collections.abc import Mapping, Sequence
 from typing import Any, Protocol, Self, cast
 
 import torch
-from torch._guards import detect_fake_mode
-from torch._subclasses.fake_tensor import FakeTensor
 
+from piper_kernels._validation import in_fake_mode, is_fake_tensor
 from piper_kernels.weights._convrot._quantization import merge_act_per_tensor_scales
 from piper_kernels.weights._dispatch import (
     ConcatSlotSpan,
@@ -88,7 +87,7 @@ def _read_row_offsets_cpu(
     bitstream_bytes: int,
     end: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    if row_offsets.device.type == "meta" or isinstance(row_offsets, FakeTensor):
+    if row_offsets.device.type == "meta" or is_fake_tensor(row_offsets):
         raise NotImplementedError(
             "ConvRot Trellis variable-row byte ranges require materialized row_offsets"
         )
@@ -303,11 +302,7 @@ def _fetch_tensors_cpu(
 
 
 def _is_unmaterialized_weights(weights: Sequence[_TrellisWeightLike]) -> bool:
-    return (
-        weights[0].device.type == "meta"
-        or detect_fake_mode() is not None
-        or any(isinstance(w.bitstreams, FakeTensor) for w in weights)
-    )
+    return weights[0].device.type == "meta" or in_fake_mode([w.bitstreams for w in weights])
 
 
 def _varrow_row_entry(

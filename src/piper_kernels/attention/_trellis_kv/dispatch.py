@@ -211,6 +211,8 @@ def freeze_trellis_kv_pages_dispatch(
         else backend
     )
     num_new_pages, page_tokens, kv_heads, head_dim = key.shape
+    if num_new_pages == 0 or key_bitstreams.shape[0] == 0:
+        return
     total_tokens = num_new_pages * kv_heads * page_tokens
     if key_bpw == value_bpw:
         _encode_pages(

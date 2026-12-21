@@ -9,9 +9,6 @@ from dataclasses import dataclass, replace
 
 import torch
 import triton
-from torch._guards import detect_fake_mode
-from torch._subclasses.fake_tensor import FakeTensor
-from torch._subclasses.fake_tensor import is_fake as _is_fake_tensor
 from torch.nn import functional as F  # noqa: N812
 
 from piper_kernels._input_activations import (
@@ -29,6 +26,8 @@ from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels._validation import (
     INT64_MAX,
     check_tensor_mutability,
+    in_fake_mode,
+    is_fake_or_compiling,
     reject_autograd,
     require_int_in_range,
     require_strided,
@@ -368,10 +367,6 @@ def _autocast_disabled(device: torch.device) -> AbstractContextManager[object]:
     return nullcontext()
 
 
-def _in_fake_mode() -> bool:
-    return detect_fake_mode() is not None
-
-
 def _as_2d_view(
     tensor: torch.Tensor,
     rows: int | torch.SymInt,
@@ -600,7 +595,7 @@ def _try_fused_convrot_int8_collective(
 ) -> PreparedActivation | None:
     if (
         input.device.type != "cuda"
-        or _in_fake_mode()
+        or in_fake_mode((input,))
         or isinstance(rows, torch.SymInt)
         or isinstance(in_features, torch.SymInt)
         or (norm_spec is not None and norm_spec.weight is not None and norm_spec.weight.ndim == 2)
@@ -614,7 +609,7 @@ def _try_fused_convrot_int8_collective(
         return None
     mb = collective_spec.mailbox
     warmup_only = mb._is_warmup_only()
-    if warmup_only and (mb._is_fake_or_meta() or isinstance(input, FakeTensor)):
+    if warmup_only and mb._is_fake_or_meta():
         return PreparedActivation(
             format="convrot_int8",
             data=input.new_empty((*leading_shape, in_features), dtype=torch.int8),
@@ -713,7 +708,7 @@ def _try_fused_convrot_int8_norm(
     norm_spec: NormSpec,
 ) -> PreparedActivation | None:
     is_compiling = torch.compiler.is_compiling()
-    is_standalone_fake = (not is_compiling) and _in_fake_mode()
+    is_standalone_fake = (not is_compiling) and in_fake_mode((input,))
     flatten_groups = norm_spec.flatten_groups
     grouped_ok = True
     if norm_spec.weight is not None and norm_spec.weight.ndim == 2:
@@ -935,15 +930,9 @@ def _prepare_stacked_unquantized_input(
     norm_spec: NormSpec | None,
     collective_spec: CollectiveSpec | None,
 ) -> PreparedActivation:
-    is_fake = (
-        _in_fake_mode()
-        or isinstance(converted_input, FakeTensor)
-        or _is_fake_tensor(converted_input)
-    )
     if converted_input.device.type not in ("cuda", "meta") or (
         converted_input.device.type == "cuda"
-        and not torch.compiler.is_compiling()
-        and not is_fake
+        and not is_fake_or_compiling((converted_input,))
         and not runtime.supports_device(converted_input.device)
     ):
         raise ValueError(
@@ -1064,10 +1053,7 @@ def require_quantized_linear_device(
     """Validate that a quantized linear projection runs on a supported GPU or meta device."""
     if device_tensor.device.type not in ("cuda", "meta"):
         raise ValueError(f"{subject} a supported CUDA or ROCm GPU, got {device_tensor.device}")
-    if device_tensor.device.type == "cuda" and (
-        torch.compiler.is_compiling()
-        or not (isinstance(device_tensor, FakeTensor) or _is_fake_tensor(device_tensor))
-    ):
+    if device_tensor.device.type == "cuda" and not is_fake_or_compiling((device_tensor,)):
         int8_backend.require_linear_target(device_tensor)
 
 

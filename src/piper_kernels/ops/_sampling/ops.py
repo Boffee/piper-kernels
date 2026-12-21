@@ -7,12 +7,13 @@ from typing import Literal, overload
 
 import torch
 
-from piper_kernels._validation import PrevalidationSlot, is_fake_or_compiling, reject_autograd
+from piper_kernels._validation import PrevalidationSlot, reject_autograd
 
 from . import dispatch
 from .validation import (
     SamplingControls,
     require_supported_sampling_device,
+    require_supported_sampling_target,
     validate_speculative_verify,
     validate_top_k_top_p_sample,
     validate_vocab_topk,
@@ -101,7 +102,6 @@ def _validate_sample(
     state_indices: torch.Tensor | None,
     token_bitmask: torch.Tensor | None,
     return_probs: bool = False,
-    check_target: bool | None,
 ) -> tuple[SamplingControls, tuple[torch.Tensor, ...]]:
     tensors = (
         *_only_tensors(logits, seen_mask, token_counts, state_indices, token_bitmask),
@@ -127,11 +127,7 @@ def _validate_sample(
         logit_scale=raw.logit_scale,
         logit_softcap=raw.logit_softcap,
     )
-    require_supported_sampling_device(
-        logits.device,
-        operator="top_k_top_p_sample",
-        check_target=(not is_fake_or_compiling(tensors)) if check_target is None else check_target,
-    )
+    require_supported_sampling_device(logits.device, operator="top_k_top_p_sample")
     return controls, tensors
 
 
@@ -141,16 +137,11 @@ def _validate_topk(
     *,
     logit_scale: float | None,
     logit_softcap: float | None,
-    check_target: bool | None,
 ) -> tuple[tuple[int, float | None, float | None], tuple[torch.Tensor, ...]]:
     tensors = (logits,)
     reject_autograd(*tensors, operator="vocab_topk")
     validated = validate_vocab_topk(logits, k, logit_scale=logit_scale, logit_softcap=logit_softcap)
-    require_supported_sampling_device(
-        logits.device,
-        operator="vocab_topk",
-        check_target=(not is_fake_or_compiling(tensors)) if check_target is None else check_target,
-    )
+    require_supported_sampling_device(logits.device, operator="vocab_topk")
     return validated, tensors
 
 
@@ -167,7 +158,6 @@ def _validate_verify(  # noqa: PLR0913 - mirrors public speculative_verify surfa
     state_indices: torch.Tensor | None,
     token_bitmask: torch.Tensor | None,
     block_verification: bool,
-    check_target: bool | None,
 ) -> tuple[SamplingControls, tuple[torch.Tensor, ...]]:
     tensors = (
         *_only_tensors(
@@ -207,11 +197,7 @@ def _validate_verify(  # noqa: PLR0913 - mirrors public speculative_verify surfa
         logit_scale=raw.logit_scale,
         logit_softcap=raw.logit_softcap,
     )
-    require_supported_sampling_device(
-        target_logits.device,
-        operator="speculative_verify",
-        check_target=(not is_fake_or_compiling(tensors)) if check_target is None else check_target,
-    )
+    require_supported_sampling_device(target_logits.device, operator="speculative_verify")
     return controls, tensors
 
 
@@ -269,10 +255,8 @@ def _top_k_top_p_sample_op(  # noqa: PLR0913, PLR0917
             token_counts=token_counts,
             state_indices=state_indices,
             token_bitmask=token_bitmask,
-            check_target=None,
         )
-    if logits.device.type == "meta":
-        return _alloc_sample_outputs(logits)
+    require_supported_sampling_target(logits.device, operator="top_k_top_p_sample")
     return dispatch.launch_top_k_top_p_sample(
         logits,
         controls,
@@ -331,7 +315,6 @@ def _top_k_top_p_sample_fake(  # noqa: PLR0913, PLR0917
         token_counts=token_counts,
         state_indices=state_indices,
         token_bitmask=token_bitmask,
-        check_target=False,
     )
     return _alloc_sample_outputs(logits)
 
@@ -350,11 +333,9 @@ def _vocab_topk_op(
             k,
             logit_scale=logit_scale,
             logit_softcap=logit_softcap,
-            check_target=None,
         )
+    require_supported_sampling_target(logits.device, operator="vocab_topk")
     validated_k, validated_scale, validated_softcap = validated
-    if logits.device.type == "meta":
-        return _alloc_topk_outputs(logits, validated_k)
     return dispatch.launch_vocab_topk(
         logits,
         validated_k,
@@ -375,7 +356,6 @@ def _vocab_topk_fake(
         k,
         logit_scale=logit_scale,
         logit_softcap=logit_softcap,
-        check_target=False,
     )
     return _alloc_topk_outputs(logits, validated_k)
 
@@ -454,10 +434,8 @@ def _speculative_verify_op(  # noqa: PLR0913, PLR0917
             state_indices=state_indices,
             token_bitmask=token_bitmask,
             block_verification=block_verification,
-            check_target=None,
         )
-    if target_logits.device.type == "meta":
-        return _alloc_verify_outputs(draft_tokens)
+    require_supported_sampling_target(target_logits.device, operator="speculative_verify")
     return dispatch.launch_speculative_verify(
         target_logits,
         draft_tokens,
@@ -531,7 +509,6 @@ def _speculative_verify_fake(  # noqa: PLR0913, PLR0917
         state_indices=state_indices,
         token_bitmask=token_bitmask,
         block_verification=block_verification,
-        check_target=False,
     )
     return _alloc_verify_outputs(draft_tokens)
 
@@ -667,7 +644,6 @@ def top_k_top_p_sample(  # noqa: PLR0913
         state_indices=state_indices,
         token_bitmask=token_bitmask,
         return_probs=return_probs,
-        check_target=None,
     )
     with _PREVALIDATED_SAMPLE.bind(tensors, controls):
         token_ids, token_probs = _top_k_top_p_sample_op(
@@ -709,7 +685,6 @@ def vocab_topk(
         k,
         logit_scale=logit_scale,
         logit_softcap=logit_softcap,
-        check_target=None,
     )
     validated_k, validated_scale, validated_softcap = validated
     with _PREVALIDATED_TOPK.bind(tensors, validated):
@@ -788,7 +763,6 @@ def speculative_verify(  # noqa: PLR0913
         state_indices=state_indices,
         token_bitmask=token_bitmask,
         block_verification=block_verification,
-        check_target=None,
     )
     with _PREVALIDATED_VERIFY.bind(tensors, controls):
         return _speculative_verify_op(

@@ -6,8 +6,6 @@ import math
 from dataclasses import replace
 
 import torch
-from torch._guards import detect_fake_mode
-from torch._subclasses.fake_tensor import FakeTensor
 
 from piper_kernels._input_activations import Activation, PreparedActivation
 from piper_kernels._residual import (
@@ -17,8 +15,7 @@ from piper_kernels._residual import (
     prepare_residual_target,
     validate_residual_add,
 )
-from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels._validation import tensors_may_overlap
+from piper_kernels._validation import is_fake_or_compiling, is_fake_tensor, tensors_may_overlap
 from piper_kernels.ops._linear.convrot.int8 import dispatch as int8_backend
 from piper_kernels.ops._linear.ops import linear, prepare_input
 from piper_kernels.weights._dispatch import QuantizedWeight
@@ -42,8 +39,8 @@ def _tensors_may_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
         return False
     if (
         torch.compiler.is_compiling()
-        or isinstance(a, FakeTensor)
-        or isinstance(b, FakeTensor)
+        or is_fake_tensor(a)
+        or is_fake_tensor(b)
         or a.device.type == "meta"
     ):
         base_a = a._base if a._base is not None else a
@@ -141,13 +138,9 @@ def require_quantized_ffn_backend(
     down_weight: torch.Tensor,
 ) -> None:
     """Ensure a supported ConvRot linear backend exists when executing quantized FFN on GPU."""
-    is_compiling = torch.compiler.is_compiling()
     if (
         device_tensor.device.type == "cuda"
-        and (
-            is_compiling
-            or (not isinstance(device_tensor, FakeTensor) and detect_fake_mode() is None)
-        )
+        and not is_fake_or_compiling((device_tensor,))
         and (
             is_convrot_int8(gate_up_weight)
             or is_convrot_int8(down_weight)
@@ -164,11 +157,11 @@ def can_use_convrot_int8_fast_path(
     down_weight: torch.Tensor,
 ) -> bool:
     """Return whether both FFN weights can execute via the bounded ConvRot INT8 fast path."""
-    if not (is_convrot_int8(gate_up_weight) and is_convrot_int8(down_weight)):
-        return False
-    if device_tensor.device.type != "cuda":
-        return False
-    return int8_backend.supports_linear_target(AcceleratorTarget.from_device(device_tensor.device))
+    return (
+        device_tensor.device.type == "cuda"
+        and is_convrot_int8(gate_up_weight)
+        and is_convrot_int8(down_weight)
+    )
 
 
 def _resolve_output_tensor(
@@ -560,7 +553,7 @@ def run_generic_ffn(  # noqa: PLR0913
         isinstance(spec.rows, int)
         and spec.rows > resolved_chunk
         and spec.device.type != "meta"
-        and not isinstance(ref_tensor, FakeTensor)
+        and not is_fake_tensor(ref_tensor)
         and (not is_compiling or chunk_rows is not None)
     )
     if not should_chunk:

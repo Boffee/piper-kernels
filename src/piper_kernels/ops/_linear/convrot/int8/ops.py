@@ -8,7 +8,7 @@ from typing import Any
 import torch
 
 from piper_kernels._input_activations import Activation, activation_width
-from piper_kernels._validation import PrevalidationSlot, is_fake_or_compiling
+from piper_kernels._validation import PrevalidationSlot
 from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
 
 from . import dispatch
@@ -30,16 +30,6 @@ _PREVALIDATED_INT8_PREPARED: PrevalidationSlot[bool] = PrevalidationSlot(
 _PREVALIDATED_INT8_MULTI: PrevalidationSlot[bool] = PrevalidationSlot(
     "convrot_int8_linear_multi_validated"
 )
-
-
-def _require_backend_if_real_or_compiling(
-    tensor: torch.Tensor,
-    non_null: Sequence[torch.Tensor],
-) -> None:
-    if tensor.device.type == "cuda" and (
-        torch.compiler.is_compiling() or not is_fake_or_compiling(non_null)
-    ):
-        dispatch.require_linear_target(tensor)
 
 
 def _empty_prepared_outputs(
@@ -85,10 +75,8 @@ def convrot_int8_linear(
             bias,
             group_size,
             input_scale,
-            symbolic=is_fake_or_compiling(non_null),
+            symbolic=False,
         )
-    if input.device.type == "meta":
-        return input.new_empty((*input.shape[:-1], weight_scale.shape[0]))
     return dispatch.require_linear_backend(input).linear(
         input,
         weight_qdata,
@@ -130,7 +118,6 @@ def prepare_input(
     act_params: Sequence[float] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Dispatch the stable prepare_input operation to a supported implementation."""
-    non_null = (input, input_scale) if input_scale is not None else (input,)
     act = validate_prepare_input_op(
         input,
         group_size,
@@ -138,10 +125,8 @@ def prepare_input(
         input_scale,
         up_first=up_first,
         act_params=act_params,
-        symbolic=is_fake_or_compiling(non_null),
+        symbolic=False,
     )
-    if input.device.type == "meta":
-        return _empty_prepared_outputs(input, act)
     return dispatch.require_linear_backend(input).prepare_input(
         input,
         group_size,
@@ -192,12 +177,7 @@ def linear_prepared(
             weight_scale,
             bias,
             logical_dtype,
-            symbolic=is_fake_or_compiling(non_null),
-        )
-    if input_qdata.device.type == "meta":
-        return input_qdata.new_empty(
-            (*input_qdata.shape[:-1], weight_qdata.shape[0]),
-            dtype=logical_dtype,
+            symbolic=False,
         )
     return dispatch.require_linear_backend(input_qdata).linear_prepared(
         input_qdata, input_scale, weight_qdata, weight_scale, bias, logical_dtype
@@ -253,10 +233,8 @@ def linear_projections(
             weight_scales,
             biases,
             logical_dtype,
-            symbolic=is_fake_or_compiling(non_null),
+            symbolic=False,
         )
-    if input_qdata.device.type == "meta":
-        return _empty_multi_outputs(input_qdata, weight_qdata, logical_dtype)
     return dispatch.require_linear_backend(input_qdata).linear_prepared_multi(
         input_qdata,
         input_scale,
@@ -302,7 +280,6 @@ def run_prepared_linear(
         for t in (input_qdata, input_scale, weight_qdata, weight_scale, canonical_bias)
         if t is not None
     )
-    _require_backend_if_real_or_compiling(input_qdata, non_null)
     with _PREVALIDATED_INT8_PREPARED.bind(non_null, True):
         return linear_prepared(
             input_qdata,
@@ -330,7 +307,6 @@ def run_linear_projections(
         *weight_scales,
         *(b for b in biases if b is not None),
     )
-    _require_backend_if_real_or_compiling(input_qdata, non_null)
     with _PREVALIDATED_INT8_MULTI.bind(non_null, True):
         return linear_projections(
             input_qdata,
@@ -375,7 +351,6 @@ def linear(
             f"ConvRot INT8 linear requires a supported CUDA or ROCm GPU, got {input.device}"
         )
     non_null = tuple(t for t in (input, qdata, scale, bias, input_scale) if t is not None)
-    _require_backend_if_real_or_compiling(input, non_null)
     with _PREVALIDATED_INT8_LINEAR.bind(non_null, True):
         return convrot_int8_linear(
             input,

@@ -49,9 +49,6 @@ def unquantized_linear_projections(
     """Execute sibling floating-point linear projections via fused small-batch GEMV or BLAS."""
     reject_autograd(input, *weights, *biases, operator="linear_projections")
     validate_multi_linear(input, weights, biases)
-    leading = input.shape[:-1]
-    if input.device.type == "meta":
-        return [input.new_empty((*leading, w.shape[0])) for w in weights]
     return dispatch.dispatch_unquantized_linear_projections(input, weights, biases)
 
 
