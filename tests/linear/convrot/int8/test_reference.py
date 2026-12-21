@@ -521,8 +521,13 @@ def test_activation_value_object_contracts() -> None:
         assert pickle.loads(pickle.dumps(act)) == act
         assert copy.copy(act) == act
         assert copy.deepcopy(act) == act
-    with pytest.raises(FrozenInstanceError):
-        sw_default._name = "relu2"  # type: ignore[misc]
+    for fn, args in (
+        (setattr, (sw_default, "name", "relu2")),
+        (setattr, (sw_default, "_name", "relu2")),
+        (delattr, (sw_default, "name")),
+    ):
+        with pytest.raises(FrozenInstanceError):
+            fn(*args)
 
     # Public ops reject raw string activations (and ffn/moe_ffn also reject None).
     x = torch.randn(2, 16)

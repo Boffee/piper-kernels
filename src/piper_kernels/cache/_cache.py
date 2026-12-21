@@ -562,7 +562,8 @@ def _resolve_empty_device(
     return dev
 
 
-@dataclass(frozen=True, slots=True, init=False)
+# Omit ``slots=True``: Python 3.14 frozen+slots raises TypeError on @property writes.
+@dataclass(frozen=True, init=False)
 class SlotDirectory:
     """Host-less GPU slot-residency directory handle supporting ``'ewma'`` and ``'s3_fifo'``.
 

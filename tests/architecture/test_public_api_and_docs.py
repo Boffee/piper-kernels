@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import dataclasses
 import difflib
 import importlib
 import importlib.util
@@ -146,6 +147,9 @@ def _render_class_api(name: str, cls: type) -> list[str]:
     out = [f"class {name}{base_str}:"]
     annotations = {k: v for k, v in inspect.get_annotations(cls).items() if not k.startswith("_")}
     members: list[str] = [f"  field {k}: {_format_annotation(v)}" for k, v in annotations.items()]
+    dc_fields = (
+        {f.name for f in dataclasses.fields(cls)} if dataclasses.is_dataclass(cls) else frozenset()
+    )
 
     for mname, raw in cls.__dict__.items():
         if mname.startswith("_") and mname not in _PUBLIC_DUNDERS:
@@ -160,6 +164,8 @@ def _render_class_api(name: str, cls: type) -> list[str]:
                     ret = f" -> {_format_annotation(sig.return_annotation)}"
             rw = "property(rw)" if raw.fset is not None else "property"
             members.append(f"  {rw} {mname}{ret}")
+        elif mname in dc_fields:
+            continue
         elif isinstance(raw, (staticmethod, classmethod)):
             members.append(f"  {type(raw).__name__} {mname}{_format_signature(raw.__func__)}")
         elif inspect.isfunction(raw) or inspect.ismethoddescriptor(raw) or inspect.isbuiltin(raw):
@@ -325,6 +331,57 @@ def test_public_api_signatures_are_self_contained() -> None:
         )
     assert not private_type_leaks, f"Private type leaks: {private_type_leaks}"
     assert not unexported_type_refs, f"Unexported type refs: {unexported_type_refs}"
+
+
+def test_public_frozen_dataclasses_reject_property_mutation_with_attribute_error() -> None:
+    """Ensure frozen public dataclasses raise AttributeError (not TypeError) on property writes.
+
+    Guards against Python 3.14 ``dataclasses(frozen=True, slots=True)`` leaving a stale
+    pre-slot class cell in generated ``__setattr__``/``__delattr__``.
+    """
+    checked = 0
+    violations: list[str] = []
+    for init_rel in sorted(PUBLIC_PACKAGE_INITS):
+        if init_rel == "src/piper_kernels/__init__.py":
+            continue
+        pkg_name = ".".join(Path(init_rel).relative_to("src").parts[:-1])
+        mod = importlib.import_module(pkg_name)
+        for sym in sorted(mod.__all__):
+            cls = getattr(mod, sym)
+            params = getattr(cls, "__dataclass_params__", None)
+            if not (
+                inspect.isclass(cls) and dataclasses.is_dataclass(cls) and params and params.frozen
+            ):
+                continue
+            props = sorted(
+                {
+                    k
+                    for base in cls.__mro__
+                    for k, v in base.__dict__.items()
+                    if not k.startswith("_") and isinstance(v, property) and v.fset is None
+                }
+            )
+            if not props:
+                continue
+            checked += 1
+            dummy = object.__new__(cls)
+            for prop in props:
+                for op_name, fn, args in (
+                    (f"{pkg_name}.{sym}.{prop} = ...", setattr, (dummy, prop, None)),
+                    (f"del {pkg_name}.{sym}.{prop}", delattr, (dummy, prop)),
+                ):
+                    try:
+                        fn(*args)
+                    except AttributeError:
+                        pass
+                    except Exception as exc:
+                        violations.append(f"{op_name} raised {type(exc).__name__}: {exc}")
+                    else:
+                        violations.append(f"{op_name} did not raise AttributeError")
+    assert checked > 0, "Expected at least one public frozen dataclass with read-only @property"
+    assert not violations, "Broken public frozen dataclass @property immutability:\n" + "\n".join(
+        violations
+    )
 
 
 def test_versioning_md_lists_all_public_packages() -> None:

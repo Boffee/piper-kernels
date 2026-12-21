@@ -149,7 +149,8 @@ def _validate_and_normalize(
     return format_id, runtime_meta, json_meta
 
 
-@dataclass(frozen=True, slots=True)
+# Omit ``slots=True``: Python 3.14 frozen+slots raises TypeError on @property writes.
+@dataclass(frozen=True)
 class WeightMetadataSpec:
     """Validated, hashable single-weight metadata bridging JSON leaves and ``from_storage``."""
 

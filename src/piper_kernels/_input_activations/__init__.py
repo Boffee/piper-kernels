@@ -57,7 +57,8 @@ class PreparedActivation:
     input_scale_source: torch.Tensor | None = None
 
 
-@dataclass(frozen=True, slots=True, init=False, repr=False)
+# Omit ``slots=True``: Python 3.14 frozen+slots raises TypeError on @property writes.
+@dataclass(frozen=True, init=False, repr=False)
 class Activation:
     """Immutable activation configuration for linear, FFN, and MoE operators.
 

@@ -222,7 +222,10 @@ def piper_attention(
     return (output, lse) if return_lse else output
 
 
-@dataclass(frozen=True, slots=True, init=False, repr=False)
+# Omit ``slots=True``: Python 3.14 ``dataclasses`` binds the pre-slot class cell in
+# frozen ``__setattr__``/``__delattr__``, so mutating ``@property`` or unknown attrs
+# raises ``TypeError`` instead of ``FrozenInstanceError`` when combined with ``slots=True``.
+@dataclass(frozen=True, init=False, repr=False)
 class SparsePiperConfig:
     """Immutable per-head keep-ratio and routing configuration for sparse Piper Attention.
 

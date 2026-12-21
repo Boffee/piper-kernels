@@ -236,7 +236,8 @@ def _validate_trellis_pool_tensors(  # noqa: PLR0912
     return num_pages, kv_heads, page_tokens, key_bpw, value_bpw
 
 
-@dataclass(frozen=True, slots=True)
+# Omit ``slots=True``: Python 3.14 frozen+slots raises TypeError on @property writes.
+@dataclass(frozen=True)
 class TrellisKVPagePool:
     """Uncentered circular tail-biting token-major paged Trellis V=1 L=11 KV pool (2-6 bpw).
 
