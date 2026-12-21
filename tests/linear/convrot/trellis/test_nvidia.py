@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable, Iterable, Sequence
+from contextlib import nullcontext
+from typing import Any
 
 import pytest
 import torch
@@ -12,7 +15,7 @@ from _accelerators import (
     rdna4_available,
     sm80_plus_available,
 )
-from _trellis_fixtures import decode_trellis_to_int8, make_trellis_2d_components
+from _trellis_fixtures import decode_trellis_to_int8
 from _triton_inspection import capture_triton_launches, record_triton_launches
 from torch._dynamo.testing import CompileCounterWithBackend
 from torch.nn import functional as F  # noqa: N812
@@ -21,7 +24,7 @@ from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.ops import GraphWorkspace, Norm, linear, linear_projections, prepare_input
 from piper_kernels.ops._linear.convrot.trellis import reference as trellis_reference
 from piper_kernels.ops._linear.convrot.trellis._nvidia import tuning as nvidia_tuning
-from piper_kernels.weights import ConvRotTrellisTensor
+from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor
 
 from ._helpers import (
     assert_gpu_small_batch_matches,
@@ -38,6 +41,119 @@ from ._helpers import (
 )
 
 pytestmark = [pytest.mark.gpu, gpu_mark]
+_BF16, _FP16, _FP32 = torch.bfloat16, torch.float16, torch.float32
+_GEMM_KERNEL = "trellis_w8a8_gemm_nvidia_kernel"
+_GEMV_KERNEL = "trellis_dp4a_w8a8_gemv_nvidia_kernel"
+
+
+def _spec_params(rows: Iterable[tuple[Any, ...]]) -> list[object]:
+    return [pytest.param(row[1:], id=row[0]) for row in rows]
+
+
+def _gpu_weight(
+    out_f: int,
+    in_f: int,
+    *,
+    bs: int = 256,
+    gs: int = 256,
+    dtype: torch.dtype = _BF16,
+    bpb: int | None = None,
+    var: bool = False,
+    device: str = "cuda",
+    seed: int = 101,
+) -> ConvRotTrellisTensor:
+    return make_weight(
+        out_f,
+        in_f,
+        block_size=bs,
+        group_size=gs,
+        dtype=dtype,
+        device=device,
+        bytes_per_block=bpb,
+        row_widths=variable_row_widths(out_f, bs) if var else None,
+        seed=seed,
+    )
+
+
+def _decode_int8(w: ConvRotTrellisTensor) -> ConvRotInt8Tensor:
+    return decode_trellis_to_int8(
+        w.bitstreams,
+        w.block_scales,
+        w.scale,
+        w.row_offsets,
+        block_size=w.block_size,
+        group_size=w.group_size,
+        logical_dtype=w.dtype,
+    )
+
+
+def _cpu_trellis_ref(
+    x: torch.Tensor, w: ConvRotTrellisTensor, bias: torch.Tensor | None
+) -> torch.Tensor:
+    assert w.row_offsets is not None
+    return trellis_reference.linear_w8a8(
+        x.cpu(),
+        w.bitstreams.cpu(),
+        w.block_scales.cpu(),
+        w.scale.cpu(),
+        w.row_offsets.cpu(),
+        None if bias is None else bias.cpu(),
+        w.block_size,
+        w.group_size,
+    )
+
+
+def _make_gpu_trellis_and_int8(
+    out_f: int,
+    in_f: int,
+    *,
+    bs: int,
+    gs: int,
+    dtype: torch.dtype = _BF16,
+    bpb: int | None = None,
+    row_widths: list[int] | None = None,
+    extreme_scales: bool = False,
+    seed: int = 101,
+) -> tuple[
+    ConvRotTrellisTensor,
+    ConvRotInt8Tensor,
+    tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+]:
+    bs_t, sc, scale, off = make_trellis_inputs(
+        out_f, in_f, block_size=bs, bytes_per_block=bpb, row_widths=row_widths, seed=seed
+    )
+    if extreme_scales:
+        sc[0, 0], sc[-1, -1] = 0, 255
+    gpu = (bs_t.cuda(), sc.cuda(), scale.cuda(), off.cuda())
+    return (
+        ConvRotTrellisTensor.from_quantized(
+            *gpu, block_size=bs, group_size=gs, logical_dtype=dtype
+        ),
+        decode_trellis_to_int8(*gpu, block_size=bs, group_size=gs, logical_dtype=dtype),
+        (bs_t, sc, scale, off),
+    )
+
+
+def _slice_trellis_rows(
+    w: ConvRotTrellisTensor, start: int, end: int, cpu_row_offsets: torch.Tensor
+) -> ConvRotTrellisTensor:
+    plan = w.row_slice_plan(start, end, cpu_slots={"row_offsets": cpu_row_offsets})
+    tensors, _ = w.as_storage()
+    slots = {
+        name: (
+            tensors[name]
+            if span is None
+            else tensors[name]
+            .reshape(-1)
+            .narrow(0, span.offset, math.prod(span.shape))
+            .view(span.shape)
+        )
+        for name, span in plan.slots.items()
+    }
+    sliced = ConvRotTrellisTensor.from_storage(slots, plan.metadata)
+    assert sliced.row_offsets is not None
+    assert int(sliced.row_offsets[0].item()) > 0
+    return sliced
 
 
 def _assert_nvidia_splitk_launch(
@@ -54,8 +170,7 @@ def _assert_nvidia_splitk_launch(
 ) -> None:
     if not exact_sm120_available():
         return
-    plan_fn = plan_nvidia_gemm if gemm else plan_nvidia_gemv
-    planned = plan_fn(
+    planned = (plan_nvidia_gemm if gemm else plan_nvidia_gemv)(
         AcceleratorTarget.from_device(device),
         int(torch.cuda.get_device_properties(device).multi_processor_count),
         rows,
@@ -64,245 +179,191 @@ def _assert_nvidia_splitk_launch(
         block_size=block_size,
         stream_bytes=stream_bytes,
     )
-    planned_sk = planned is not None and planned.split_k > 1
-    assert not require_splitk or planned_sk
+    assert not require_splitk or (planned is not None and planned.split_k > 1)
     assert "int8_splitk_reduce_kernel" not in launched
+
+
+def _assert_close_or_eq(got: torch.Tensor, exp: torch.Tensor, *, exact: bool) -> None:
+    if exact:
+        assert torch.equal(got, exp)
+    else:
+        torch.testing.assert_close(got, exp, rtol=1e-2, atol=1e-2)
+
+
+def _assert_dynamic_compile_single_graph(
+    w: ConvRotTrellisTensor,
+    ref_w: ConvRotInt8Tensor | ConvRotTrellisTensor,
+    bias: torch.Tensor,
+    row_counts: Sequence[int],
+    *,
+    in_f: int,
+    exact: bool = True,
+    input_scale: float = 0.05,
+) -> None:
+    torch.compiler.reset()
+    try:
+        counter = CompileCounterWithBackend("inductor")
+        compiled = torch.compile(
+            lambda inp: F.linear(inp, w, bias), backend=counter, fullgraph=True, dynamic=True
+        )
+        for rows in row_counts:
+            x = torch.randn(rows, in_f, dtype=_BF16, device="cuda") * input_scale
+            torch._dynamo.mark_dynamic(x, 0)
+            _assert_close_or_eq(compiled(x), F.linear(x, ref_w, bias), exact=exact)
+        assert counter.frame_count == 1
+        x1 = torch.randn(1, in_f, dtype=_BF16, device="cuda") * input_scale
+        _assert_close_or_eq(compiled(x1), F.linear(x1, ref_w, bias), exact=exact)
+    finally:
+        torch.compiler.reset()
+
+
+def _assert_cuda_graph_linear_replay(
+    w: ConvRotTrellisTensor,
+    ref_w: ConvRotInt8Tensor | ConvRotTrellisTensor,
+    bias: torch.Tensor,
+    rows: int,
+    in_f: int,
+    *,
+    seed_base: int,
+    steps: int = 1,
+    exact: bool = True,
+    input_scale: float = 0.05,
+    on_warmup: Callable[[list[str]], None] | None = None,
+) -> None:
+    static_x = torch.randn(rows, in_f, dtype=_BF16, device="cuda") * input_scale
+    static_out = torch.full((rows, w.shape[0]), float("nan"), dtype=_BF16, device="cuda")
+    if on_warmup is not None:
+        on_warmup(record_triton_launches(lambda: F.linear(static_x, w, bias))[1])
+    else:
+        F.linear(static_x, w, bias)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        static_out.copy_(F.linear(static_x, w, bias))
+    for step in range(steps):
+        torch.manual_seed(seed_base + step)
+        static_x.copy_(torch.randn(rows, in_f, dtype=_BF16, device="cuda") * input_scale)
+        graph.replay()
+        _assert_close_or_eq(static_out, F.linear(static_x, ref_w, bias), exact=exact)
+
+
+def _assert_misaligned_bitstream_rejected(
+    out_f: int, in_f: int, *, bs: int, gs: int, bpb: int, seed: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    bs_t, sc, scale, off = make_trellis_inputs(
+        out_f, in_f, block_size=bs, bytes_per_block=bpb, seed=seed
+    )
+    raw = torch.zeros(bs_t.numel() + 16, dtype=torch.uint8, device="cuda")
+    with pytest.raises(ValueError, match="storage offset must be 4-byte aligned"):
+        ConvRotTrellisTensor.from_quantized(
+            raw[1 : 1 + bs_t.numel()],
+            sc.cuda(),
+            scale.cuda(),
+            off.cuda(),
+            block_size=bs,
+            group_size=gs,
+            logical_dtype=_BF16,
+        )
+    return bs_t, sc, scale, off
 
 
 @pytest.mark.parametrize("variable_rows", [False, True], ids=["uniform", "variable"])
 @pytest.mark.parametrize("block_size", [256, 128], ids=["bs256", "bs128"])
 def test_gpu_dequantize_matches_cpu_reference(variable_rows: bool, block_size: int) -> None:
-    out_features, in_features = 16, block_size * 4
-    row_widths = variable_row_widths(out_features, block_size) if variable_rows else None
-    bitstreams, block_scales, scale, offsets = make_trellis_inputs(
-        out_features, in_features, block_size=block_size, row_widths=row_widths, seed=303
+    row_widths = variable_row_widths(16, block_size) if variable_rows else None
+    w_t, w_i8, cpu_parts = _make_gpu_trellis_and_int8(
+        16, block_size * 4, bs=block_size, gs=16, row_widths=row_widths, seed=303
     )
-    gpu_bs = bitstreams.cuda()
-    gpu_sc = block_scales.cuda()
-    gpu_scale = scale.cuda()
-    gpu_offsets = offsets.cuda()
-
-    w_trellis = ConvRotTrellisTensor.from_quantized(
-        gpu_bs, gpu_sc, gpu_scale, gpu_offsets, block_size=block_size, group_size=16
-    )
-    w_cpu = ConvRotTrellisTensor.from_quantized(
-        bitstreams, block_scales, scale, offsets, block_size=block_size, group_size=16
+    w_cpu = ConvRotTrellisTensor.from_quantized(*cpu_parts, block_size=block_size, group_size=16)
+    torch.testing.assert_close(
+        w_t.dequantize(_FP32).cpu(), w_cpu.dequantize(_FP32), rtol=1e-5, atol=1e-5
     )
     torch.testing.assert_close(
-        w_trellis.dequantize(torch.float32).cpu(),
-        w_cpu.dequantize(torch.float32),
-        rtol=1e-5,
-        atol=1e-5,
+        w_t.t().dequantize(_FP32).cpu(), w_cpu.t().dequantize(_FP32), rtol=1e-5, atol=1e-5
     )
-    torch.testing.assert_close(
-        w_trellis.t().dequantize(torch.float32).cpu(),
-        w_cpu.t().dequantize(torch.float32),
-        rtol=1e-5,
-        atol=1e-5,
-    )
-    w_int8 = decode_trellis_to_int8(
-        gpu_bs, gpu_sc, gpu_scale, gpu_offsets, block_size=block_size, group_size=16
-    )
-    torch.testing.assert_close(
-        w_trellis.dequantize(torch.float32),
-        w_int8.dequantize(torch.float32),
-        rtol=0,
-        atol=0,
-    )
+    torch.testing.assert_close(w_t.dequantize(_FP32), w_i8.dequantize(_FP32), rtol=0, atol=0)
 
 
 @pytest.mark.parametrize(
-    ("dtype", "rows", "use_bias"),
+    "spec",
     [
-        (torch.bfloat16, 1, False),
-        (torch.float16, 1, True),
-        (torch.float32, 2, False),
-        (torch.bfloat16, 2, True),
-        (torch.float16, 3, False),
-        (torch.float32, 3, True),
-        (torch.bfloat16, 4, True),
-        (torch.float16, 4, False),
+        (77, _BF16, 1, None, 400),
+        (77, _FP16, 1, _FP32, 400),
+        (77, _FP32, 2, None, 400),
+        (77, _BF16, 2, _FP32, 400),
+        (77, _FP16, 3, None, 400),
+        (77, _FP32, 3, _FP32, 400),
+        (77, _BF16, 4, _FP32, 400),
+        (77, _FP16, 4, None, 400),
+        (128, _BF16, 1, _BF16, 420),
+        (128, _FP16, 2, _FP16, 420),
+        (128, _FP32, 3, _FP32, 420),
+        (128, _BF16, 4, _BF16, 420),
+        (128, _FP16, 1, _FP16, 420),
+        (128, _FP32, 4, _FP32, 420),
     ],
 )
 def test_gpu_small_batch_w8a8_gemv_matches_reference(
-    dtype: torch.dtype, rows: int, use_bias: bool
+    spec: tuple[int, torch.dtype, int, torch.dtype | None, int],
 ) -> None:
-    out_features, in_features = 77, 512  # unaligned N tail
-    weight = make_weight(
-        out_features,
-        in_features,
-        block_size=256,
-        group_size=256,
-        dtype=dtype,
-        device="cuda",
-        bytes_per_block=144,
-        seed=400 + rows,
-    )
-    torch.manual_seed(400 + rows)
-    x = torch.randn(rows, in_features, dtype=dtype, device="cuda") * 0.1
-    bias = torch.randn(out_features, dtype=torch.float32, device="cuda") if use_bias else None
-
-    assert_gpu_small_batch_matches(x, weight, bias)
+    out_f, dtype, rows, bias_dt, seed_base = spec
+    w = _gpu_weight(out_f, 512, dtype=dtype, bpb=144, seed=seed_base + rows)
+    torch.manual_seed(seed_base + rows)
+    x = torch.randn(rows, 512, dtype=dtype, device="cuda") * 0.1
+    bias = None if bias_dt is None else torch.randn(out_f, dtype=bias_dt, device="cuda")
+    assert_gpu_small_batch_matches(x, w, bias)
 
 
 @pytest.mark.parametrize(
-    ("dtype", "rows"),
-    [
-        (torch.bfloat16, 1),
-        (torch.float16, 2),
-        (torch.float32, 3),
-        (torch.bfloat16, 4),
-        (torch.float16, 1),
-        (torch.float32, 4),
-    ],
-)
-def test_gpu_sm120_aligned_w8a8_gemv_matches_reference(dtype: torch.dtype, rows: int) -> None:
-    out_features, in_features = 128, 512
-    weight = make_weight(
-        out_features,
-        in_features,
-        block_size=256,
-        group_size=256,
-        dtype=dtype,
-        device="cuda",
-        bytes_per_block=144,
-        seed=420 + rows,
-    )
-    torch.manual_seed(420 + rows)
-    x = torch.randn(rows, in_features, dtype=dtype, device="cuda") * 0.1
-    bias = torch.randn(out_features, dtype=dtype, device="cuda")
-
-    assert_gpu_small_batch_matches(x, weight, bias)
-
-
-@pytest.mark.parametrize(
-    (
-        "out_features",
-        "in_features",
-        "block_size",
-        "group_size",
-        "bytes_per_block",
-        "variable_rows",
-        "rows",
+    "spec",
+    _spec_params(
+        (
+            ("aligned-m1-2.0bpw", 256, 512, 256, 256, 64, False, 1),
+            ("aligned-m4-2.0bpw", 256, 512, 256, 256, 64, False, 4),
+            ("aligned-m1-6.0bpw", 256, 512, 256, 256, 192, False, 1),
+            ("aligned-m4-6.0bpw", 256, 512, 256, 256, 192, False, 4),
+            ("aligned-m4-bs128-var", 192, 2688, 128, 16, None, True, 4),
+            ("aligned-m4-bs256-var-large-n", 4101, 256, 256, 64, None, True, 4),
+            ("aligned-m4-splitk-n64-k65536", 64, 65536, 256, 256, 144, False, 4),
+            ("strided-2.0bpw", 128, 512, 256, 256, 64, False, None),
+            ("strided-3.5bpw-tail", 301, 512, 256, 64, 112, False, None),
+            ("strided-5.5bpw", 128, 512, 256, 256, 176, False, None),
+            ("strided-bs128-variable", 96, 2688, 128, 16, None, True, None),
+            ("strided-bs16-4bpw", 64, 64, 16, 16, 8, False, None),
+            ("strided-bs16", 64, 64, 16, 16, 12, False, None),
+            ("strided-splitk-n64-k65536", 64, 65536, 256, 256, 144, False, None),
+        )
     ),
-    [
-        (256, 512, 256, 256, 64, False, 1),
-        (256, 512, 256, 256, 64, False, 4),
-        (256, 512, 256, 256, 192, False, 1),
-        (256, 512, 256, 256, 192, False, 4),
-        (192, 2688, 128, 16, None, True, 4),
-        (4101, 256, 256, 64, None, True, 4),
-        (64, 65536, 256, 256, 144, False, 4),
-    ],
-    ids=[
-        "m1-2.0bpw",
-        "m4-2.0bpw",
-        "m1-6.0bpw",
-        "m4-6.0bpw",
-        "m4-bs128-var-aligned",
-        "m4-bs256-var-large-n",
-        "m4-splitk-n64-k65536",
-    ],
 )
-def test_gpu_sm120_aligned_w8a8_rates_var_and_splitk(
-    out_features: int,
-    in_features: int,
-    block_size: int,
-    group_size: int,
-    bytes_per_block: int | None,
-    variable_rows: bool,
-    rows: int,
+def test_gpu_gemv_rates_var_nonpow2_and_splitk(
+    spec: tuple[int, int, int, int, int | None, bool, int | None],
 ) -> None:
-    row_widths = variable_row_widths(out_features, block_size) if variable_rows else None
-    weight = make_weight(
-        out_features,
-        in_features,
-        block_size=block_size,
-        group_size=group_size,
-        dtype=torch.bfloat16,
-        device="cuda",
-        bytes_per_block=bytes_per_block,
-        row_widths=row_widths,
-        seed=520 + rows,
+    out_f, in_f, bs, gs, bpb, var_rows, rows = spec
+    w = _gpu_weight(
+        out_f, in_f, bs=bs, gs=gs, bpb=bpb, var=var_rows, seed=501 if rows is None else 520 + rows
     )
-    assert weight.bitstreams.numel() % 4 == 0
-    torch.manual_seed(520 + rows)
-    x = torch.randn(rows, in_features, dtype=torch.bfloat16, device="cuda") * 0.05
-    bias = torch.randn(out_features, dtype=torch.bfloat16, device="cuda")
-
-    assert_gpu_small_batch_matches(x, weight, bias)
-
-
-@pytest.mark.parametrize(
-    ("out_features", "in_features", "block_size", "group_size", "bytes_per_block", "variable_rows"),
-    [
-        (128, 512, 256, 256, 64, False),  # 2.0 code bpw
-        (301, 512, 256, 64, 112, False),  # 3.5 code bpw + N tail
-        (128, 512, 256, 256, 176, False),  # 5.5 code bpw
-        (96, 2688, 128, 16, None, True),  # bs=128 + variable-row
-        (64, 64, 16, 16, 8, False),  # minimal block_size=16 at 4.0 code bpw
-        (64, 64, 16, 16, 12, False),  # minimal block_size=16
-        (64, 65536, 256, 256, 144, False),  # triggers Split-K > 1 (> 2 MiB, low N)
-    ],
-    ids=[
-        "2.0bpw",
-        "3.5bpw-tail",
-        "5.5bpw",
-        "bs128-variable",
-        "bs16-4bpw",
-        "bs16",
-        "splitk-n64-k65536",
-    ],
-)
-def test_gpu_gemv_variants_rates_nonpow2_and_splitk(
-    out_features: int,
-    in_features: int,
-    block_size: int,
-    group_size: int,
-    bytes_per_block: int | None,
-    variable_rows: bool,
-) -> None:
-    row_widths = variable_row_widths(out_features, block_size) if variable_rows else None
-    weight = make_weight(
-        out_features,
-        in_features,
-        block_size=block_size,
-        group_size=group_size,
-        dtype=torch.bfloat16,
-        device="cuda",
-        bytes_per_block=bytes_per_block,
-        row_widths=row_widths,
-        seed=501,
-    )
+    if rows is not None:
+        assert w.bitstreams.numel() % 4 == 0
+        torch.manual_seed(520 + rows)
+        assert_gpu_small_batch_matches(
+            torch.randn(rows, in_f, dtype=_BF16, device="cuda") * 0.05,
+            w,
+            torch.randn(out_f, dtype=_BF16, device="cuda"),
+        )
+        return
     torch.manual_seed(502)
-    x_full = torch.randn(4, 2 * in_features, dtype=torch.bfloat16, device="cuda")[..., ::2] * 0.05
-    bias = torch.randn(out_features, dtype=torch.bfloat16, device="cuda")
-
-    biases = (bias, None) if in_features >= 65536 else (bias,)
-    for active_bias in biases:
-        for x in (x_full[0], x_full.view(2, 2, in_features)):
-            assert_gpu_small_batch_matches(x, weight, active_bias)
+    x_full = torch.randn(4, 2 * in_f, dtype=_BF16, device="cuda")[..., ::2] * 0.05
+    bias = torch.randn(out_f, dtype=_BF16, device="cuda")
+    for active_bias in (bias, None) if in_f >= 65536 else (bias,):
+        for x in (x_full[0], x_full.view(2, 2, in_f)):
+            assert_gpu_small_batch_matches(x, w, active_bias)
 
 
 def test_gpu_xmul4_false_tail_and_splitk_odd_n() -> None:
-    rtol, atol = tolerance(torch.bfloat16)
-
-    # Rejection of unaligned GPU bitstreams + odd N=77 at small block_size=16.
-    bs_x, sc_x, scale_x, off_x = make_trellis_inputs(
-        77, 256, block_size=16, bytes_per_block=12, seed=540
+    rtol, atol = tolerance(_BF16)
+    bs_x, sc_x, scale_x, off_x = _assert_misaligned_bitstream_rejected(
+        77, 256, bs=16, gs=16, bpb=12, seed=540
     )
-    padded = torch.empty(bs_x.numel() + 4, dtype=torch.uint8, device="cuda")
-    bs_unaligned = padded[1 : 1 + bs_x.numel()]
-    with pytest.raises(ValueError, match="storage offset must be 4-byte aligned"):
-        ConvRotTrellisTensor.from_quantized(
-            bs_unaligned,
-            sc_x.cuda(),
-            scale_x.cuda(),
-            off_x.cuda(),
-            block_size=16,
-            group_size=16,
-            logical_dtype=torch.bfloat16,
-        )
     w_odd = ConvRotTrellisTensor.from_quantized(
         bs_x.cuda(),
         sc_x.cuda(),
@@ -310,782 +371,362 @@ def test_gpu_xmul4_false_tail_and_splitk_odd_n() -> None:
         off_x.cuda(),
         block_size=16,
         group_size=16,
-        logical_dtype=torch.bfloat16,
+        logical_dtype=_BF16,
     )
-    bias_x = torch.randn(77, dtype=torch.bfloat16, device="cuda")
+    bias_x = torch.randn(77, dtype=_BF16, device="cuda")
     for rows in (1, 4):
         torch.manual_seed(541 + rows)
-        x = torch.randn(rows, 256, dtype=torch.bfloat16, device="cuda") * 0.1
-        assert_gpu_small_batch_matches(x, w_odd, bias_x)
+        assert_gpu_small_batch_matches(
+            torch.randn(rows, 256, dtype=_BF16, device="cuda") * 0.1, w_odd, bias_x
+        )
 
-    # Odd out_features=77 across small-batch cutoffs with minimal aligned blocks.
-    w_tail = make_weight(
-        77,
-        16,
-        block_size=16,
-        group_size=16,
-        bytes_per_block=12,
-        dtype=torch.bfloat16,
-        device="cuda",
-        seed=545,
-    )
+    w_tail = _gpu_weight(77, 16, bs=16, gs=16, bpb=12, seed=545)
     assert w_tail.bitstreams.numel() % 4 == 0
-    bias_tail = torch.randn(77, dtype=torch.bfloat16, device="cuda")
+    bias_tail = torch.randn(77, dtype=_BF16, device="cuda")
     for rows in (1, 4, 8):
         torch.manual_seed(546 + rows)
-        x = torch.randn(rows, 16, dtype=torch.bfloat16, device="cuda") * 0.1
-        actual = F.linear(x, w_tail, bias_tail)
-        expected = trellis_reference.linear_w8a8(
-            x.cpu(),
-            w_tail.bitstreams.cpu(),
-            w_tail.block_scales.cpu(),
-            w_tail.scale.cpu(),
-            w_tail.row_offsets.cpu(),
-            bias_tail.cpu(),
-            16,
-            16,
-        )
+        x = torch.randn(rows, 16, dtype=_BF16, device="cuda") * 0.1
         torch.testing.assert_close(
-            actual.cpu(), expected, rtol=max(rtol, 2e-2), atol=max(atol, 5e-3)
+            F.linear(x, w_tail, bias_tail).cpu(),
+            _cpu_trellis_ref(x, w_tail, bias_tail),
+            rtol=max(rtol, 2e-2),
+            atol=max(atol, 5e-3),
         )
 
-    # M=8, odd out_features=65, deep K=65536 (exercises Split-K > 1).
-    w_sk = make_weight(
-        65,
-        65536,
-        block_size=256,
-        group_size=256,
-        bytes_per_block=144,
-        dtype=torch.bfloat16,
-        device="cuda",
-        seed=550,
-    )
+    w_sk = _gpu_weight(65, 65536, bpb=144, seed=550)
     torch.manual_seed(551)
-    x_sk = torch.randn(8, 65536, dtype=torch.bfloat16, device="cuda") * 0.05
-    bias_sk = torch.randn(65, dtype=torch.bfloat16, device="cuda")
+    x_sk, bias_sk = (
+        torch.randn(8, 65536, dtype=_BF16, device="cuda") * 0.05,
+        torch.randn(65, dtype=_BF16, device="cuda"),
+    )
     if convrot_int8_w8a8_available(x_sk.device):
-        w_sk_int8 = decode_trellis_to_int8(
-            w_sk.bitstreams,
-            w_sk.block_scales,
-            w_sk.scale,
-            w_sk.row_offsets,
-            block_size=256,
-            group_size=256,
-            logical_dtype=torch.bfloat16,
+        assert torch.equal(
+            F.linear(x_sk, w_sk, bias_sk), F.linear(x_sk, _decode_int8(w_sk), bias_sk)
         )
-        assert torch.equal(F.linear(x_sk, w_sk, bias_sk), F.linear(x_sk, w_sk_int8, bias_sk))
 
 
 @convrot_int8_mark
 @pytest.mark.parametrize(
     ("rows", "variable_rows", "dtype"),
     [
-        (5, False, torch.bfloat16),
-        (5, True, torch.float16),
-        (8, False, torch.float32),
-        (8, True, torch.bfloat16),
-        (9, False, torch.float16),
-        (9, True, torch.float32),
-        (16, False, torch.bfloat16),
-        (16, True, torch.float16),
-        (32, False, torch.float32),
-        (64, True, torch.bfloat16),
+        (5, False, _BF16),
+        (5, True, _FP16),
+        (8, False, _FP32),
+        (8, True, _BF16),
+        (9, False, _FP16),
+        (9, True, _FP32),
+        (16, False, _BF16),
+        (16, True, _FP16),
+        (32, False, _FP32),
+        (64, True, _BF16),
     ],
 )
 def test_gpu_large_batch_w8a8_prefill_matches_int8(
     rows: int, variable_rows: bool, dtype: torch.dtype
 ) -> None:
-    block_size, out_features, in_features, group_size = (
-        (128, 160, 384, 16) if variable_rows else (256, 320, 512, 256)
-    )
-    row_widths = variable_row_widths(out_features, block_size) if variable_rows else None
-    bitstreams, block_scales, scale, offsets = make_trellis_inputs(
-        out_features, in_features, block_size=block_size, row_widths=row_widths, seed=600 + rows
-    )
-    gpu_bs = bitstreams.cuda()
-    gpu_sc = block_scales.cuda()
-    gpu_scale = scale.cuda()
-    gpu_offsets = offsets.cuda()
-
-    w_trellis = ConvRotTrellisTensor.from_quantized(
-        gpu_bs,
-        gpu_sc,
-        gpu_scale,
-        gpu_offsets,
-        block_size=block_size,
-        group_size=group_size,
-        logical_dtype=dtype,
-    )
-    w_int8 = decode_trellis_to_int8(
-        gpu_bs,
-        gpu_sc,
-        gpu_scale,
-        gpu_offsets,
-        block_size=block_size,
-        group_size=group_size,
-        logical_dtype=dtype,
+    bs, out_f, in_f, gs = (128, 160, 384, 16) if variable_rows else (256, 320, 512, 256)
+    w_t, w_i8, _ = _make_gpu_trellis_and_int8(
+        out_f,
+        in_f,
+        bs=bs,
+        gs=gs,
+        dtype=dtype,
+        row_widths=variable_row_widths(out_f, bs) if variable_rows else None,
+        seed=600 + rows,
     )
     torch.manual_seed(600 + rows)
-    x = torch.randn(rows, in_features, dtype=dtype, device="cuda") * 0.1
-    bias_tensor = torch.randn(out_features, dtype=torch.float32, device="cuda")
-
+    x, bias = (
+        torch.randn(rows, in_f, dtype=dtype, device="cuda") * 0.1,
+        torch.randn(out_f, dtype=_FP32, device="cuda"),
+    )
     rtol, atol = tolerance(dtype)
-    for active_bias in (None, bias_tensor):
-        actual = F.linear(x, w_trellis, active_bias)
-        expected_int8 = F.linear(x, w_int8, active_bias)
-        assert torch.equal(actual, expected_int8)
-
-        expected_ref = trellis_reference.linear_w8a8(
-            x.cpu(),
-            bitstreams,
-            block_scales,
-            scale,
-            offsets,
-            None if active_bias is None else active_bias.cpu(),
-            block_size,
-            group_size,
-        )
-        # Dynamic INT8 activation quantization can flip +/-0.5 ties between GPU and CPU FWHT.
+    for active_bias in (None, bias):
+        actual = F.linear(x, w_t, active_bias)
+        assert torch.equal(actual, F.linear(x, w_i8, active_bias))
         torch.testing.assert_close(
-            actual.cpu(), expected_ref, rtol=max(rtol, 2e-2), atol=max(atol, 5e-3)
+            actual.cpu(),
+            _cpu_trellis_ref(x, w_t, active_bias),
+            rtol=max(rtol, 2e-2),
+            atol=max(atol, 5e-3),
         )
 
 
 @convrot_int8_mark
 @pytest.mark.parametrize(
-    ("rows", "out_features", "in_features"),
-    [
-        (16, 9000, 4096),
-        (1024, 9000, 4096),
-        (256, 4096, 8448),
-        (512, 8192, 8192),
-    ],
-    ids=["m16-32mib", "m1024-64mib", "m256-widek", "m512-64mib-sm120"],
+    "spec",
+    _spec_params(
+        (
+            ("m16-32mib", 16, 9000, 4096),
+            ("m1024-64mib", 1024, 9000, 4096),
+            ("m256-widek", 256, 4096, 8448),
+            ("m512-64mib-sm120", 512, 8192, 8192),
+        )
+    ),
 )
 @pytest.mark.parametrize("variable_rows", [False, True], ids=["uniform", "variable"])
 def test_gpu_large_batch_w8a8_multi_chunk_matches_int8(
-    rows: int, out_features: int, in_features: int, variable_rows: bool
+    spec: tuple[int, int, int], variable_rows: bool
 ) -> None:
-    # Exercises both 32 MiB multi-chunk and 64 MiB single-chunk scratch budgets across targets.
-    block_size, group_size = 256, 256
-    row_widths = variable_row_widths(out_features, block_size) if variable_rows else None
-    bitstreams, block_scales, scale, offsets = make_trellis_inputs(
-        out_features, in_features, block_size=block_size, row_widths=row_widths, seed=707 + rows
-    )
-    gpu_bs = bitstreams.cuda()
-    gpu_sc = block_scales.cuda()
-    gpu_scale = scale.cuda()
-    gpu_offsets = offsets.cuda()
-
-    w_trellis = ConvRotTrellisTensor.from_quantized(
-        gpu_bs,
-        gpu_sc,
-        gpu_scale,
-        gpu_offsets,
-        block_size=block_size,
-        group_size=group_size,
-    )
-    w_int8 = decode_trellis_to_int8(
-        gpu_bs,
-        gpu_sc,
-        gpu_scale,
-        gpu_offsets,
-        block_size=block_size,
-        group_size=group_size,
+    rows, out_f, in_f = spec
+    w_t, w_i8, _ = _make_gpu_trellis_and_int8(
+        out_f,
+        in_f,
+        bs=256,
+        gs=256,
+        row_widths=variable_row_widths(out_f, 256) if variable_rows else None,
+        seed=707 + rows,
     )
     torch.manual_seed(708 + rows)
-    x = torch.randn(rows, in_features, dtype=torch.bfloat16, device="cuda") * 0.05
-    bias = torch.randn(out_features, dtype=torch.bfloat16, device="cuda")
+    x, bias = (
+        torch.randn(rows, in_f, dtype=_BF16, device="cuda") * 0.05,
+        torch.randn(out_f, dtype=_BF16, device="cuda"),
+    )
+    assert torch.equal(F.linear(x, w_t, bias), F.linear(x, w_i8, bias))
 
-    actual = F.linear(x, w_trellis, bias)
-    expected = F.linear(x, w_int8, bias)
-    assert torch.equal(actual, expected)
 
-
-@sm80_plus_mark
-@pytest.mark.parametrize(
-    (
-        "rows",
-        "out_features",
-        "in_features",
-        "block_size",
-        "bytes_per_block",
-        "variable_rows",
-        "dtype",
-        "splitk",
-    ),
-    [
-        (9, 77, 64, 64, 48, False, torch.bfloat16, False),
-        (9, 77, 128, 64, 40, False, torch.bfloat16, False),
-        (16, 77, 192, 64, 40, False, torch.bfloat16, False),
-        (9, 77, 128, 128, 96, False, torch.bfloat16, False),
-        (16, 65, 512, 128, 96, False, torch.float16, False),
-        (32, 129, 768, 256, 144, False, torch.bfloat16, False),
-        (9, 77, 256, 256, 144, False, torch.bfloat16, False),
-        (33, 65, 768, 256, 192, False, torch.float16, False),
-        (64, 129, 512, 128, 72, False, torch.bfloat16, False),
-        (65, 14336, 4096, 256, 144, False, torch.bfloat16, False),
-        (128, 14336, 4096, 128, 96, False, torch.float16, False),
-        (192, 4096, 4096, 64, 40, False, torch.bfloat16, False),
-        (192, 4096, 4096, 128, 96, False, torch.bfloat16, False),
-        (192, 4096, 4096, 256, 144, False, torch.bfloat16, False),
-        (256, 2048, 4096, 256, 192, False, torch.float16, True),
-        # Split-K: blocks_per_row=17 w/ split_k=8 tests empty tails; M=64/96/128 exercise Split-K.
-        (16, 1024, 4352, 256, 144, False, torch.bfloat16, True),
-        (64, 14336, 4096, 256, 144, False, torch.bfloat16, True),
-        (96, 2048, 8448, 256, 144, False, torch.bfloat16, True),
-        (128, 4096, 4096, 64, 40, False, torch.bfloat16, True),
-        # Variable-row SM120 across all 3 block sizes, unsplit & Split-K, M=9..256.
-        (9, 77, 192, 64, None, True, torch.bfloat16, False),
-        (16, 65, 512, 128, None, True, torch.float16, False),
-        (32, 129, 768, 256, None, True, torch.bfloat16, False),
-        (64, 14336, 4096, 256, None, True, torch.bfloat16, True),
-        (128, 4096, 4096, 128, None, True, torch.float16, True),
-        (256, 2048, 4096, 256, None, True, torch.bfloat16, True),
-    ],
-    ids=[
-        "m9-oddn-bs64-1blk-w2-bf16",
-        "m9-oddn-bs64-2blk-bf16",
-        "m16-oddn-bs64-bf16",
-        "m9-oddn-bs128-1blk-w2-bf16",
-        "m16-oddn-bs128-w2-fp16",
-        "m32-oddn-bs256-bf16",
-        "m9-oddn-bs256-1blk-bf16",
-        "m33-oddn-bs256-6bpw-fp16",
-        "m64-oddn-bs128-bf16",
-        "m65-14336x4096-bs256",
-        "m128-14336x4096-bs128-w2",
-        "m192-4096x4096-bs64-multi-mtile",
-        "m192-4096x4096-bs128-multi-mtile",
-        "m192-4096x4096-bs256-multi-mtile",
-        "m256-bs256-w2-multi-mtile-splitk",
-        "m16-1024x4352-splitk-empty-tails",
-        "m64-14336x4096-splitk",
-        "m96-2048x8448-splitk",
-        "m128-4096x4096-bs64-splitk",
-        "m9-oddn-bs64-var-bf16",
-        "m16-oddn-bs128-var-fp16",
-        "m32-oddn-bs256-var-bf16",
-        "m64-14336x4096-bs256-var-splitk",
-        "m128-4096x4096-bs128-var-splitk",
-        "m256-2048x4096-bs256-var-splitk",
-    ],
-)
-def test_gpu_sm120_gluon_w8a8_launches_and_matches_int8(
-    rows: int,
-    out_features: int,
-    in_features: int,
-    block_size: int,
-    bytes_per_block: int | None,
-    variable_rows: bool,
-    dtype: torch.dtype,
-    splitk: bool,
+def _run_sm80_trellis_kernel_case(
+    spec: tuple[int, int, int, int, int | None, bool, torch.dtype, bool], *, gemm: bool
 ) -> None:
-    group_size = 256 if block_size == 256 else 64
-    row_widths = variable_row_widths(out_features, block_size) if variable_rows else None
-    bitstreams, block_scales, scale, row_offsets = make_trellis_inputs(
-        out_features,
-        in_features,
-        block_size=block_size,
-        bytes_per_block=bytes_per_block,
+    rows, out_f, in_f, bs, bpb, var_rows, dtype, splitk = spec
+    row_widths = (
+        variable_row_widths(out_f, bs, max_bytes=None if gemm else bpb) if var_rows else None
+    )
+    w_seed = (900 if gemm else 970) + rows + bs + int(splitk) + int(var_rows) * (17 if gemm else 31)
+    w_t, w_i8, (_, _, _, row_offsets) = _make_gpu_trellis_and_int8(
+        out_f,
+        in_f,
+        bs=bs,
+        gs=256 if bs == 256 else 64,
+        dtype=dtype,
+        bpb=bpb if gemm or not var_rows else None,
         row_widths=row_widths,
-        seed=900 + rows + block_size + int(splitk) + int(variable_rows) * 17,
+        extreme_scales=True,
+        seed=w_seed,
     )
-    block_scales[0, 0] = 0
-    block_scales[-1, -1] = 255
-    gpu_bs = bitstreams.cuda()
-    gpu_sc = block_scales.cuda()
-    gpu_scale = scale.cuda()
-    gpu_offsets = row_offsets.cuda()
-    w_trellis = ConvRotTrellisTensor.from_quantized(
-        gpu_bs,
-        gpu_sc,
-        gpu_scale,
-        gpu_offsets,
-        block_size=block_size,
-        group_size=group_size,
-        logical_dtype=dtype,
-    )
-    w_int8 = decode_trellis_to_int8(
-        gpu_bs,
-        gpu_sc,
-        gpu_scale,
-        gpu_offsets,
-        block_size=block_size,
-        group_size=group_size,
-        logical_dtype=dtype,
-    )
-    torch.manual_seed(910 + rows)
-    x = torch.randn(rows, in_features, dtype=dtype, device="cuda") * 0.05
+    torch.manual_seed(910 + rows if gemm else 980 + rows + bs)
+    x = torch.randn(rows, in_f, dtype=dtype, device="cuda") * 0.05
+    b_scale = 1.0 if gemm else 0.05
     biases: list[torch.Tensor | None] = [
         None,
-        torch.randn(out_features, dtype=dtype, device="cuda"),
+        torch.randn(out_f, dtype=dtype, device="cuda") * b_scale,
     ]
-    if dtype is not torch.float32:
-        biases.append(torch.randn(out_features, dtype=torch.float32, device="cuda"))
+    if dtype is not _FP32:
+        biases.append(torch.randn(out_f, dtype=_FP32, device="cuda") * b_scale)
 
-    nv_arch = nvidia_tuning.resolve_arch_tuning(AcceleratorTarget.from_device(x.device))
-    assert nv_arch is not None
-    expect_gluon = rows <= nvidia_tuning.gemm_max_rows(
-        nv_arch, out_features=out_features, in_features=in_features
-    )
-    for active_bias in biases:
-        actual, launched = record_triton_launches(lambda b=active_bias: F.linear(x, w_trellis, b))
-        assert ("trellis_w8a8_gemm_nvidia_kernel" in launched) is expect_gluon
+    kname = _GEMM_KERNEL if gemm else _GEMV_KERNEL
+    expect_k = True
+    if gemm:
+        nv_arch = nvidia_tuning.resolve_arch_tuning(AcceleratorTarget.from_device(x.device))
+        assert nv_arch is not None
+        expect_k = rows <= nvidia_tuning.gemm_max_rows(
+            nv_arch, out_features=out_f, in_features=in_f
+        )
+
+    for b in biases:
+        actual, launched = record_triton_launches(lambda b_=b: F.linear(x, w_t, b_))
+        assert (kname in launched) is expect_k
         _assert_nvidia_splitk_launch(
             launched,
             x.device,
             rows,
-            out_features=out_features,
-            in_features=in_features,
-            block_size=block_size,
-            stream_bytes=int(gpu_bs.numel()),
+            out_features=out_f,
+            in_features=in_f,
+            block_size=bs,
+            stream_bytes=int(w_t.bitstreams.numel()),
             require_splitk=splitk,
-            gemm=True,
+            gemm=gemm,
         )
-        assert torch.equal(actual, F.linear(x, w_int8, active_bias))
+        assert torch.equal(actual, F.linear(x, w_i8, b))
 
-    if variable_rows and rows == 32 and block_size == 256 and not splitk:
-        # Exercise slice-invariant non-zero row_offsets[0] on SM120 Gluon SMEM W8A8.
-        assert row_offsets is not None
-        plan = w_trellis.row_slice_plan(13, 91, cpu_slots={"row_offsets": row_offsets})
-        tensors, _ = w_trellis.as_storage()
-        sliced_slots = {
-            name: (
-                tensors[name]
-                if span is None
-                else tensors[name]
-                .reshape(-1)
-                .narrow(0, span.offset, math.prod(span.shape))
-                .view(span.shape)
-            )
-            for name, span in plan.slots.items()
-        }
-        sliced = ConvRotTrellisTensor.from_storage(sliced_slots, plan.metadata)
-        assert sliced.row_offsets is not None
-        assert int(sliced.row_offsets[0].item()) > 0
-        bias_slice = biases[1]
-        assert bias_slice is not None
-        sliced_out, sliced_launched = record_triton_launches(
-            lambda: F.linear(x, sliced, bias_slice[13:91])
-        )
-        assert "trellis_w8a8_gemm_nvidia_kernel" in sliced_launched
-        assert torch.equal(sliced_out, F.linear(x, w_int8, bias_slice)[:, 13:91])
+    if gemm and var_rows and rows == 32 and bs == 256 and not splitk:
+        start, end, b_slice = 13, 91, biases[1]
+    elif not gemm and var_rows and rows == 1 and bs == 256 and not splitk and out_f >= 64:
+        start, end, b_slice = 13, 59, biases[-1]
+    else:
+        return
+    assert b_slice is not None
+    sliced = _slice_trellis_rows(w_t, start, end, row_offsets)
+    sliced_out, sliced_launched = record_triton_launches(
+        lambda: F.linear(x, sliced, b_slice[start:end])
+    )
+    assert kname in sliced_launched
+    assert torch.equal(sliced_out, F.linear(x, w_i8, b_slice)[:, start:end])
+
+
+_SM80_GEMM_CASES = (
+    ("m9-oddn-bs64-1blk-w2-bf16", 9, 77, 64, 64, 48, False, _BF16, False),
+    ("m9-oddn-bs64-2blk-bf16", 9, 77, 128, 64, 40, False, _BF16, False),
+    ("m16-oddn-bs64-bf16", 16, 77, 192, 64, 40, False, _BF16, False),
+    ("m9-oddn-bs128-1blk-w2-bf16", 9, 77, 128, 128, 96, False, _BF16, False),
+    ("m16-oddn-bs128-w2-fp16", 16, 65, 512, 128, 96, False, _FP16, False),
+    ("m32-oddn-bs256-bf16", 32, 129, 768, 256, 144, False, _BF16, False),
+    ("m9-oddn-bs256-1blk-bf16", 9, 77, 256, 256, 144, False, _BF16, False),
+    ("m33-oddn-bs256-6bpw-fp16", 33, 65, 768, 256, 192, False, _FP16, False),
+    ("m64-oddn-bs128-bf16", 64, 129, 512, 128, 72, False, _BF16, False),
+    ("m65-14336x4096-bs256", 65, 14336, 4096, 256, 144, False, _BF16, False),
+    ("m128-14336x4096-bs128-w2", 128, 14336, 4096, 128, 96, False, _FP16, False),
+    ("m192-4096x4096-bs64-multi-mtile", 192, 4096, 4096, 64, 40, False, _BF16, False),
+    ("m192-4096x4096-bs128-multi-mtile", 192, 4096, 4096, 128, 96, False, _BF16, False),
+    ("m192-4096x4096-bs256-multi-mtile", 192, 4096, 4096, 256, 144, False, _BF16, False),
+    ("m256-bs256-w2-multi-mtile-splitk", 256, 2048, 4096, 256, 192, False, _FP16, True),
+    ("m16-1024x4352-splitk-empty-tails", 16, 1024, 4352, 256, 144, False, _BF16, True),
+    ("m64-14336x4096-splitk", 64, 14336, 4096, 256, 144, False, _BF16, True),
+    ("m96-2048x8448-splitk", 96, 2048, 8448, 256, 144, False, _BF16, True),
+    ("m128-4096x4096-bs64-splitk", 128, 4096, 4096, 64, 40, False, _BF16, True),
+    ("m9-oddn-bs64-var-bf16", 9, 77, 192, 64, None, True, _BF16, False),
+    ("m16-oddn-bs128-var-fp16", 16, 65, 512, 128, None, True, _FP16, False),
+    ("m32-oddn-bs256-var-bf16", 32, 129, 768, 256, None, True, _BF16, False),
+    ("m64-14336x4096-bs256-var-splitk", 64, 14336, 4096, 256, None, True, _BF16, True),
+    ("m128-4096x4096-bs128-var-splitk", 128, 4096, 4096, 128, None, True, _FP16, True),
+    ("m256-2048x4096-bs256-var-splitk", 256, 2048, 4096, 256, None, True, _BF16, True),
+)
+
+_SM80_GEMV_CASES = (
+    ("m1-oddn-bs64-1blk-bf16", 1, 77, 64, 64, 40, False, _BF16, False),
+    ("m2-oddn-bs64-5blk-w2-fp16", 2, 77, 320, 64, 48, False, _FP16, False),
+    ("m8-bs64-w2-warps_k2-bf16", 8, 1024, 16384, 64, 48, False, _BF16, False),
+    ("m1-oddn-bs128-fp32", 1, 77, 384, 128, 72, False, _FP32, False),
+    ("m5-bs128-w2-warps_k2-fp16", 5, 1024, 4096, 128, 96, False, _FP16, False),
+    ("m1-oddn-bs256-bf16", 1, 65, 512, 256, 144, False, _BF16, False),
+    ("m1-bs256-onewin-64", 1, 28672, 1024, 256, 64, False, _BF16, False),
+    ("m4-bs256-wholeblk-80-warps_k4", 4, 1024, 8192, 256, 80, False, _BF16, False),
+    ("m1-oddn-bs256-wholeblk-80-5blk", 1, 2049, 1280, 256, 80, False, _BF16, False),
+    ("m1-bs256-warps_k2-2048x4096-unsplit", 1, 2048, 4096, 256, 128, False, _BF16, False),
+    ("m1-bs256-warps_n2-4096x4096-unsplit", 1, 4096, 4096, 256, 128, False, _BF16, False),
+    ("m4-bs256-wholeblk-128-warps_k4", 4, 1024, 8192, 256, 128, False, _FP16, False),
+    ("m3-bs256-warps_k4-fp16", 3, 1024, 8192, 256, 144, False, _FP16, False),
+    ("m4-bs256-w2-warps_k4-fp32", 4, 1024, 8192, 256, 192, False, _FP32, False),
+    ("m8-256x4352-splitk-empty-tails", 8, 256, 4352, 256, 144, False, _BF16, True),
+    ("m1-oddn-bs64-var", 1, 77, 512, 64, None, True, _BF16, False),
+    ("m4-bs64-var-warps_k4", 4, 1024, 4096, 64, None, True, _FP16, False),
+    ("m1-n2049-bs128-var", 1, 2049, 512, 128, None, True, _BF16, False),
+    ("m8-bs128-var-warps_k2", 8, 1024, 4096, 128, None, True, _FP16, False),
+    ("m1-oddn-bs256-var", 1, 77, 512, 256, None, True, _BF16, False),
+    ("m1-oddn-bs256-var-wholeblk-5blk", 1, 77, 1280, 256, 128, True, _BF16, False),
+    ("m1-bs256-var-256x8192-warps_k8", 1, 256, 8192, 256, None, True, _BF16, False),
+    ("m1-bs256-var-64x16384-warps_k16", 1, 64, 16384, 256, None, True, _BF16, False),
+    ("m1-bs256-var-256x7168-nonpow2k", 1, 256, 7168, 256, None, True, _BF16, False),
+    ("m1-bs256-var-1blk", 1, 77, 256, 256, None, True, _BF16, False),
+    ("m1-bs256-var-3blk-odd", 1, 77, 768, 256, None, True, _BF16, False),
+    ("m2-bs256-var-5blk-odd", 2, 77, 1280, 256, None, True, _FP16, False),
+    ("m2-bs256-var-64x65536-warps_k8-splitk", 2, 64, 65536, 256, None, True, _BF16, True),
+    ("m2-bs256-var-4096x2048-warps_n2", 2, 4096, 2048, 256, None, True, _BF16, False),
+    ("m4-bs256-var-wholeblk-warps_k4", 4, 1024, 8192, 256, 128, True, _FP16, False),
+    ("m8-bs256-var-splitk-empty-tails", 8, 256, 4352, 256, None, True, _BF16, True),
+)
+
+
+@sm80_plus_mark
+@pytest.mark.parametrize("spec", _spec_params(_SM80_GEMM_CASES))
+def test_gpu_sm120_gluon_w8a8_launches_and_matches_int8(
+    spec: tuple[int, int, int, int, int | None, bool, torch.dtype, bool],
+) -> None:
+    _run_sm80_trellis_kernel_case(spec, gemm=True)
+
+
+@sm80_plus_mark
+@pytest.mark.parametrize("spec", _spec_params(_SM80_GEMV_CASES))
+def test_gpu_sm120_w8a8_gemv_launches_and_matches_int8(
+    spec: tuple[int, int, int, int, int | None, bool, torch.dtype, bool],
+) -> None:
+    _run_sm80_trellis_kernel_case(spec, gemm=False)
+
+
+def _fb(
+    cid: str,
+    shape: tuple[int, int, int, int],
+    forbidden: str,
+    *,
+    gs: int = 256,
+    bpb: int | None = None,
+    var: bool = False,
+    bias: bool = False,
+    req: str | None = None,
+) -> object:
+    return pytest.param((*shape, gs, bpb, var, bias, forbidden, req), id=cid)
 
 
 @sm80_plus_mark
 @pytest.mark.parametrize(
-    ("rows", "out_features", "in_features", "block_size", "group_size", "bpb", "use_var"),
+    "spec",
     [
-        (16, 160, 512, 32, 16, None, True),
-        (16, 128, 512, 32, 16, None, False),
-        (257, 2048, 8448, 256, 256, 144, False),
-        (257, 2048, 8448, 256, 256, None, True),
-        (257, 4096, 4096, 64, 64, 40, False),
-        (257, 4096, 4096, 128, 64, 96, False),
-    ],
-    ids=[
-        "m16-bs32-variable",
-        "m16-bs32",
-        "m257-over-max",
-        "m257-over-max-variable",
-        "m257-bs64",
-        "m257-bs128",
+        _fb("gemm-m16-bs32-variable", (16, 160, 512, 32), _GEMM_KERNEL, gs=16, var=True),
+        _fb("gemm-m16-bs32", (16, 128, 512, 32), _GEMM_KERNEL, gs=16),
+        _fb("gemm-m257-over-max", (257, 2048, 8448, 256), _GEMM_KERNEL, bpb=144),
+        _fb("gemm-m257-over-max-var", (257, 2048, 8448, 256), _GEMM_KERNEL, var=True),
+        _fb("gemm-m257-bs64", (257, 4096, 4096, 64), _GEMM_KERNEL, gs=64, bpb=40),
+        _fb("gemm-m257-bs128", (257, 4096, 4096, 128), _GEMM_KERNEL, gs=64, bpb=96),
+        _fb("gemv-variable-bs32", (2, 64, 512, 32), _GEMV_KERNEL, gs=16, var=True, bias=True),
+        _fb("gemv-bs32", (2, 64, 512, 32), _GEMV_KERNEL, gs=16, bias=True),
+        _fb("gemv-m9-handoff", (9, 64, 512, 256), _GEMV_KERNEL, bpb=144, req=_GEMM_KERNEL),
     ],
 )
-def test_gpu_sm120_gluon_w8a8_ineligible_fallbacks(
-    rows: int,
-    out_features: int,
-    in_features: int,
-    block_size: int,
-    group_size: int,
-    bpb: int | None,
-    use_var: bool,
+def test_gpu_sm120_ineligible_fallbacks(
+    spec: tuple[int, int, int, int, int, int | None, bool, bool, str, str | None],
 ) -> None:
-    row_widths = variable_row_widths(out_features, block_size) if use_var else None
-    w_fb = make_weight(
-        out_features,
-        in_features,
-        block_size=block_size,
-        group_size=group_size,
-        bytes_per_block=bpb,
-        row_widths=row_widths,
-        device="cuda",
-        seed=930 + rows + block_size,
-    )
-    x_fb = torch.randn(rows, in_features, dtype=torch.bfloat16, device="cuda") * 0.05
-    out_fb, launched_fb = record_triton_launches(lambda: F.linear(x_fb, w_fb))
-    assert "trellis_w8a8_gemm_nvidia_kernel" not in launched_fb
-    w_fb_i8 = decode_trellis_to_int8(
-        w_fb.bitstreams,
-        w_fb.block_scales,
-        w_fb.scale,
-        w_fb.row_offsets,
-        block_size=block_size,
-        group_size=group_size,
-        logical_dtype=torch.bfloat16,
-    )
-    assert torch.equal(out_fb, F.linear(x_fb, w_fb_i8))
+    rows, out_f, in_f, bs, gs, bpb, use_var, use_bias, forbidden, required = spec
+    w = _gpu_weight(out_f, in_f, bs=bs, gs=gs, bpb=bpb, var=use_var, seed=930 + rows + bs)
+    x = torch.randn(rows, in_f, dtype=_BF16, device="cuda") * 0.05
+    bias = torch.randn(out_f, dtype=_BF16, device="cuda") * 0.05 if use_bias else None
+    out, launched = record_triton_launches(lambda: F.linear(x, w, bias))
+    assert forbidden not in launched
+    if required is not None:
+        assert required in launched
+    assert torch.equal(out, F.linear(x, _decode_int8(w), bias))
 
 
 @sm80_plus_mark
 def test_gpu_sm120_gluon_w8a8_compile_and_cuda_graph() -> None:
-    w_dyn = make_weight(
-        2048, 8448, block_size=256, group_size=256, bytes_per_block=144, device="cuda", seed=940
+    w_dyn = _gpu_weight(2048, 8448, bpb=144, seed=940)
+    w_dyn_i8, bias_dyn = _decode_int8(w_dyn), torch.randn(2048, dtype=_BF16, device="cuda")
+    _assert_dynamic_compile_single_graph(
+        w_dyn, w_dyn_i8, bias_dyn, (3, 4, 5, 8, 9, 16, 32, 64, 96, 128, 192, 256), in_f=8448
     )
-    w_dyn_i8 = decode_trellis_to_int8(
-        w_dyn.bitstreams,
-        w_dyn.block_scales,
-        w_dyn.scale,
-        w_dyn.row_offsets,
-        block_size=256,
-        group_size=256,
-        logical_dtype=torch.bfloat16,
-    )
-    bias_dyn = torch.randn(2048, dtype=torch.bfloat16, device="cuda")
-    torch.compiler.reset()
-    counter = CompileCounterWithBackend("inductor")
-    compiled_fn = torch.compile(
-        lambda inp: F.linear(inp, w_dyn, bias_dyn),
-        backend=counter,
-        fullgraph=True,
-        dynamic=True,
-    )
-    for rows in (3, 4, 5, 8, 9, 16, 32, 64, 96, 128, 192, 256):
-        x_d = torch.randn(rows, 8448, dtype=torch.bfloat16, device="cuda") * 0.05
-        torch._dynamo.mark_dynamic(x_d, 0)
-        actual_d = compiled_fn(x_d)
-        assert torch.equal(actual_d, F.linear(x_d, w_dyn_i8, bias_dyn))
-    assert counter.frame_count == 1
-
-    x1 = torch.randn(1, 8448, dtype=torch.bfloat16, device="cuda") * 0.05
-    assert torch.equal(compiled_fn(x1), F.linear(x1, w_dyn_i8, bias_dyn))
-
-    for var_rows in (False, True):
-        w_g = (
-            w_dyn
-            if not var_rows
-            else make_weight(
-                2048,
-                8448,
-                block_size=256,
-                group_size=256,
-                row_widths=variable_row_widths(2048, 256),
-                device="cuda",
-                seed=945,
-            )
-        )
-        w_g_i8 = (
-            w_dyn_i8
-            if not var_rows
-            else decode_trellis_to_int8(
-                w_g.bitstreams,
-                w_g.block_scales,
-                w_g.scale,
-                w_g.row_offsets,
-                block_size=256,
-                group_size=256,
-                logical_dtype=torch.bfloat16,
-            )
-        )
+    w_var = _gpu_weight(2048, 8448, var=True, seed=945)
+    for var_rows, (w_g, w_g_i8) in enumerate(((w_dyn, w_dyn_i8), (w_var, _decode_int8(w_var)))):
         for rows in (16, 96, 192):
-            static_x = torch.randn(rows, 8448, dtype=torch.bfloat16, device="cuda") * 0.05
-            static_out = torch.empty(rows, 2048, dtype=torch.bfloat16, device="cuda")
-            F.linear(static_x, w_g, bias_dyn)
-            torch.cuda.synchronize()
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph):
-                static_out.copy_(F.linear(static_x, w_g, bias_dyn))
-            torch.manual_seed(950 + rows + int(var_rows))
-            static_x.copy_(torch.randn(rows, 8448, dtype=torch.bfloat16, device="cuda") * 0.05)
-            graph.replay()
-            assert torch.equal(static_out, F.linear(static_x, w_g_i8, bias_dyn))
+            _assert_cuda_graph_linear_replay(
+                w_g, w_g_i8, bias_dyn, rows, 8448, seed_base=950 + rows + var_rows
+            )
 
 
 @sm80_plus_mark
 def test_gpu_sm120_misaligned_bitstream_rejected() -> None:
-    bitstreams, block_scales, scale, offsets = make_trellis_inputs(
-        4096, 4096, block_size=256, bytes_per_block=144, seed=960
-    )
-    raw = torch.empty(bitstreams.numel() + 16, dtype=torch.uint8, device="cuda")
-    misaligned_bs = raw[1 : 1 + bitstreams.numel()]
-    with pytest.raises(ValueError, match="storage offset must be 4-byte aligned"):
-        ConvRotTrellisTensor.from_quantized(
-            misaligned_bs,
-            block_scales.cuda(),
-            scale.cuda(),
-            offsets.cuda(),
-            block_size=256,
-            group_size=256,
-            logical_dtype=torch.bfloat16,
-        )
+    _assert_misaligned_bitstream_rejected(4096, 4096, bs=256, gs=256, bpb=144, seed=960)
 
 
-@sm80_plus_mark
-@pytest.mark.parametrize(
-    (
-        "rows",
-        "out_features",
-        "in_features",
-        "block_size",
-        "bytes_per_block",
-        "variable_rows",
-        "dtype",
-        "splitk",
-    ),
-    [
-        (1, 77, 64, 64, 40, False, torch.bfloat16, False),
-        (2, 77, 320, 64, 48, False, torch.float16, False),
-        (8, 1024, 16384, 64, 48, False, torch.bfloat16, False),
-        (1, 77, 384, 128, 72, False, torch.float32, False),
-        (5, 1024, 4096, 128, 96, False, torch.float16, False),
-        (1, 65, 512, 256, 144, False, torch.bfloat16, False),
-        (1, 28672, 1024, 256, 64, False, torch.bfloat16, False),
-        (4, 1024, 8192, 256, 80, False, torch.bfloat16, False),
-        (1, 2049, 1280, 256, 80, False, torch.bfloat16, False),
-        (1, 2048, 4096, 256, 128, False, torch.bfloat16, False),
-        (1, 4096, 4096, 256, 128, False, torch.bfloat16, False),
-        (4, 1024, 8192, 256, 128, False, torch.float16, False),
-        (3, 1024, 8192, 256, 144, False, torch.float16, False),
-        (4, 1024, 8192, 256, 192, False, torch.float32, False),
-        (8, 256, 4352, 256, 144, False, torch.bfloat16, True),
-        # Variable-row SM120 across bs=64/128/256, M=1..8, warps_k, warps_n=2, & Split-K.
-        (1, 77, 512, 64, None, True, torch.bfloat16, False),
-        (4, 1024, 4096, 64, None, True, torch.float16, False),
-        (1, 2049, 512, 128, None, True, torch.bfloat16, False),
-        (8, 1024, 4096, 128, None, True, torch.float16, False),
-        (1, 77, 512, 256, None, True, torch.bfloat16, False),
-        (1, 77, 1280, 256, 128, True, torch.bfloat16, False),
-        (1, 256, 8192, 256, None, True, torch.bfloat16, False),
-        (1, 64, 16384, 256, None, True, torch.bfloat16, False),
-        (1, 256, 7168, 256, None, True, torch.bfloat16, False),
-        (1, 77, 256, 256, None, True, torch.bfloat16, False),
-        (1, 77, 768, 256, None, True, torch.bfloat16, False),
-        (2, 77, 1280, 256, None, True, torch.float16, False),
-        (2, 64, 65536, 256, None, True, torch.bfloat16, True),
-        (2, 4096, 2048, 256, None, True, torch.bfloat16, False),
-        (4, 1024, 8192, 256, 128, True, torch.float16, False),
-        (8, 256, 4352, 256, None, True, torch.bfloat16, True),
-    ],
-    ids=[
-        "m1-oddn-bs64-1blk-bf16",
-        "m2-oddn-bs64-5blk-w2-fp16",
-        "m8-bs64-w2-warps_k2-bf16",
-        "m1-oddn-bs128-fp32",
-        "m5-bs128-w2-warps_k2-fp16",
-        "m1-oddn-bs256-bf16",
-        "m1-bs256-onewin-64",
-        "m4-bs256-wholeblk-80-warps_k4",
-        "m1-oddn-bs256-wholeblk-80-5blk",
-        "m1-bs256-warps_k2-2048x4096-unsplit",
-        "m1-bs256-warps_n2-4096x4096-unsplit",
-        "m4-bs256-wholeblk-128-warps_k4",
-        "m3-bs256-warps_k4-fp16",
-        "m4-bs256-w2-warps_k4-fp32",
-        "m8-256x4352-splitk-empty-tails",
-        "m1-oddn-bs64-var",
-        "m4-bs64-var-warps_k4",
-        "m1-n2049-bs128-var",
-        "m8-bs128-var-warps_k2",
-        "m1-oddn-bs256-var",
-        "m1-oddn-bs256-var-wholeblk-5blk",
-        "m1-bs256-var-256x8192-warps_k8",
-        "m1-bs256-var-64x16384-warps_k16",
-        "m1-bs256-var-256x7168-nonpow2k",
-        "m1-bs256-var-1blk",
-        "m1-bs256-var-3blk-odd",
-        "m2-bs256-var-5blk-odd",
-        "m2-bs256-var-64x65536-warps_k8-splitk",
-        "m2-bs256-var-4096x2048-warps_n2",
-        "m4-bs256-var-wholeblk-warps_k4",
-        "m8-bs256-var-splitk-empty-tails",
-    ],
-)
-def test_gpu_sm120_w8a8_gemv_launches_and_matches_int8(
-    rows: int,
-    out_features: int,
-    in_features: int,
-    block_size: int,
-    bytes_per_block: int | None,
-    variable_rows: bool,
-    dtype: torch.dtype,
-    splitk: bool,
-) -> None:
-    group_size = 256 if block_size == 256 else 64
-    row_widths = (
-        variable_row_widths(out_features, block_size, max_bytes=bytes_per_block)
-        if variable_rows
-        else None
-    )
-    bitstreams, block_scales, scale, row_offsets = make_trellis_inputs(
-        out_features,
-        in_features,
-        block_size=block_size,
-        bytes_per_block=None if variable_rows else bytes_per_block,
-        row_widths=row_widths,
-        seed=970 + rows + block_size + int(splitk) + int(variable_rows) * 31,
-    )
-    block_scales[0, 0] = 0
-    block_scales[-1, -1] = 255
-    gpu_bs = bitstreams.cuda()
-    gpu_sc = block_scales.cuda()
-    gpu_scale = scale.cuda()
-    gpu_offsets = row_offsets.cuda()
-    weight = ConvRotTrellisTensor.from_quantized(
-        gpu_bs,
-        gpu_sc,
-        gpu_scale,
-        gpu_offsets,
-        block_size=block_size,
-        group_size=group_size,
-        logical_dtype=dtype,
-    )
-    w_int8 = decode_trellis_to_int8(
-        gpu_bs,
-        gpu_sc,
-        gpu_scale,
-        gpu_offsets,
-        block_size=block_size,
-        group_size=group_size,
-        logical_dtype=dtype,
-    )
-    torch.manual_seed(980 + rows + block_size)
-    x = torch.randn(rows, in_features, dtype=dtype, device="cuda") * 0.05
-    biases: list[torch.Tensor | None] = [
-        None,
-        torch.randn(out_features, dtype=dtype, device="cuda") * 0.05,
-    ]
-    if dtype is not torch.float32:
-        biases.append(torch.randn(out_features, dtype=torch.float32, device="cuda") * 0.05)
-    for active_bias in biases:
-        actual, launched = record_triton_launches(lambda b=active_bias: F.linear(x, weight, b))
-        assert "trellis_dp4a_w8a8_gemv_nvidia_kernel" in launched
+def _gemv_warmup_checker(
+    w: ConvRotTrellisTensor, rows: int, out_f: int, in_f: int, bs: int, req_sk: bool
+) -> Callable[[list[str]], None]:
+    sb = int(w.bitstreams.numel())
+
+    def check(launched: list[str]) -> None:
+        assert _GEMV_KERNEL in launched
         _assert_nvidia_splitk_launch(
             launched,
-            x.device,
+            w.device,
             rows,
-            out_features=out_features,
-            in_features=in_features,
-            block_size=block_size,
-            stream_bytes=int(gpu_bs.numel()),
-            require_splitk=splitk,
-        )
-        assert torch.equal(actual, F.linear(x, w_int8, active_bias))
-
-    if variable_rows and rows == 1 and block_size == 256 and not splitk and out_features >= 64:
-        # Exercise slice-invariant non-zero row_offsets[0] on SM120 dp4a W8A8 GEMV.
-        assert row_offsets is not None
-        plan = weight.row_slice_plan(13, 59, cpu_slots={"row_offsets": row_offsets})
-        tensors, _ = weight.as_storage()
-        sliced_slots = {
-            name: (
-                tensors[name]
-                if span is None
-                else tensors[name]
-                .reshape(-1)
-                .narrow(0, span.offset, math.prod(span.shape))
-                .view(span.shape)
-            )
-            for name, span in plan.slots.items()
-        }
-        sliced = ConvRotTrellisTensor.from_storage(sliced_slots, plan.metadata)
-        assert sliced.row_offsets is not None
-        assert int(sliced.row_offsets[0].item()) > 0
-        bias_slice = biases[-1]
-        assert bias_slice is not None
-        sliced_out, sliced_launched = record_triton_launches(
-            lambda: F.linear(x, sliced, bias_slice[13:59])
-        )
-        assert "trellis_dp4a_w8a8_gemv_nvidia_kernel" in sliced_launched
-        assert torch.equal(sliced_out, F.linear(x, w_int8, bias_slice)[:, 13:59])
-
-
-@sm80_plus_mark
-def test_gpu_sm120_w8a8_gemv_ineligible_fallbacks() -> None:
-    for label, rows, bs, bpb, dtype, use_var in (
-        ("variable-bs32", 2, 32, None, torch.bfloat16, True),
-        ("bs32", 2, 32, None, torch.bfloat16, False),
-    ):
-        in_features = 512
-        w = make_weight(
-            64,
-            in_features,
+            out_features=out_f,
+            in_features=in_f,
             block_size=bs,
-            group_size=16,
-            dtype=dtype,
-            device="cuda",
-            bytes_per_block=bpb,
-            row_widths=variable_row_widths(64, bs) if use_var else None,
-            seed=1001 + rows + bs,
+            stream_bytes=sb,
+            require_splitk=req_sk,
         )
-        w_int8 = decode_trellis_to_int8(
-            w.bitstreams,
-            w.block_scales,
-            w.scale,
-            w.row_offsets,
-            block_size=bs,
-            group_size=16,
-            logical_dtype=dtype,
-        )
-        x = torch.randn(rows, in_features, dtype=dtype, device="cuda") * 0.05
-        bias = torch.randn(64, dtype=dtype, device="cuda") * 0.05
-        actual, launched = record_triton_launches(lambda w_=w, x_=x, b_=bias: F.linear(x_, w_, b_))
-        assert "trellis_dp4a_w8a8_gemv_nvidia_kernel" not in launched, label
-        assert torch.equal(actual, F.linear(x, w_int8, bias))
 
-    # rows=9 exceeds M <= 8 -> launches Gluon SMEM mma_v2.
-    w_m9 = make_weight(
-        64, 512, block_size=256, group_size=256, bytes_per_block=144, device="cuda", seed=1011
-    )
-    w_m9_i8 = decode_trellis_to_int8(
-        w_m9.bitstreams,
-        w_m9.block_scales,
-        w_m9.scale,
-        w_m9.row_offsets,
-        block_size=256,
-        group_size=256,
-        logical_dtype=torch.bfloat16,
-    )
-    x_m9 = torch.randn(9, 512, dtype=torch.bfloat16, device="cuda") * 0.05
-    actual_w8a8, launched_w8a8 = record_triton_launches(lambda: F.linear(x_m9, w_m9))
-    assert "trellis_dp4a_w8a8_gemv_nvidia_kernel" not in launched_w8a8
-    assert "trellis_w8a8_gemm_nvidia_kernel" in launched_w8a8
-    assert torch.equal(actual_w8a8, F.linear(x_m9, w_m9_i8))
+    return check
 
 
 @sm80_plus_mark
 def test_gpu_sm120_w8a8_gemv_compile_and_cuda_graph() -> None:
-    w_dyn = make_weight(
-        512, 512, block_size=256, group_size=256, bytes_per_block=144, device="cuda", seed=1020
+    w_dyn = _gpu_weight(512, 512, bpb=144, seed=1020)
+    _assert_dynamic_compile_single_graph(
+        w_dyn,
+        _decode_int8(w_dyn),
+        torch.randn(512, dtype=_BF16, device="cuda") * 0.05,
+        (2, 3, 4, 8, 9),
+        in_f=512,
     )
-    w_dyn_i8 = decode_trellis_to_int8(
-        w_dyn.bitstreams,
-        w_dyn.block_scales,
-        w_dyn.scale,
-        w_dyn.row_offsets,
-        block_size=256,
-        group_size=256,
-        logical_dtype=torch.bfloat16,
-    )
-    bias_dyn = torch.randn(512, dtype=torch.bfloat16, device="cuda") * 0.05
-    torch.compiler.reset()
-    counter = CompileCounterWithBackend("inductor")
-    compiled_fn = torch.compile(
-        lambda inp: F.linear(inp, w_dyn, bias_dyn),
-        backend=counter,
-        fullgraph=True,
-        dynamic=True,
-    )
-    for rows in (2, 3, 4, 8, 9):
-        x_d = torch.randn(rows, 512, dtype=torch.bfloat16, device="cuda") * 0.05
-        torch._dynamo.mark_dynamic(x_d, 0)
-        assert torch.equal(compiled_fn(x_d), F.linear(x_d, w_dyn_i8, bias_dyn))
-    assert counter.frame_count == 1
 
-    x1 = torch.randn(1, 512, dtype=torch.bfloat16, device="cuda") * 0.05
-    assert torch.equal(compiled_fn(x1), F.linear(x1, w_dyn_i8, bias_dyn))
-
-    # CUDA Graph capture/replay across warps_k (single-launch), warps_n=2, non-pow2 K, & Split-K.
     for out_f, in_f, bs, bpb, var_rows, expect_sk in (
         (512, 512, 256, 144, False, False),
         (256, 8192, 256, None, True, False),
@@ -1097,224 +738,131 @@ def test_gpu_sm120_w8a8_gemv_compile_and_cuda_graph() -> None:
         (1024, 8192, 256, None, True, False),
         (64, 65536, 256, None, True, True),
     ):
-        w_g = make_weight(
-            out_f,
-            in_f,
-            block_size=bs,
-            group_size=256,
-            bytes_per_block=bpb,
-            row_widths=variable_row_widths(out_f, bs) if var_rows else None,
-            device="cuda",
-            seed=1030 + out_f + int(var_rows),
+        w_g = _gpu_weight(
+            out_f, in_f, bs=bs, bpb=bpb, var=var_rows, seed=1030 + out_f + int(var_rows)
         )
-        w_g_i8 = decode_trellis_to_int8(
-            w_g.bitstreams,
-            w_g.block_scales,
-            w_g.scale,
-            w_g.row_offsets,
-            block_size=bs,
-            group_size=256,
-            logical_dtype=torch.bfloat16,
-        )
-        bias_g = torch.randn(out_f, dtype=torch.bfloat16, device="cuda") * 0.05
+        w_g_i8, bias_g = _decode_int8(w_g), torch.randn(out_f, dtype=_BF16, device="cuda") * 0.05
         for rows in (1, 4, 8):
-            static_x = torch.randn(rows, in_f, dtype=torch.bfloat16, device="cuda") * 0.05
-            static_out = torch.empty(rows, out_f, dtype=torch.bfloat16, device="cuda")
-            _, launched = record_triton_launches(
-                lambda x_=static_x, w_=w_g, b_=bias_g: F.linear(x_, w_, b_)
-            )
-            assert "trellis_dp4a_w8a8_gemv_nvidia_kernel" in launched
-            _assert_nvidia_splitk_launch(
-                launched,
-                static_x.device,
+            _assert_cuda_graph_linear_replay(
+                w_g,
+                w_g_i8,
+                bias_g,
                 rows,
-                out_features=out_f,
-                in_features=in_f,
-                block_size=bs,
-                stream_bytes=int(w_g.bitstreams.numel()),
-                require_splitk=expect_sk and rows >= 4,
+                in_f,
+                seed_base=1040 + out_f + rows + int(var_rows),
+                on_warmup=_gemv_warmup_checker(w_g, rows, out_f, in_f, bs, expect_sk and rows >= 4),
             )
-            torch.cuda.synchronize()
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph):
-                static_out.copy_(F.linear(static_x, w_g, bias_g))
-            torch.manual_seed(1040 + out_f + rows + int(var_rows))
-            static_x.copy_(torch.randn(rows, in_f, dtype=torch.bfloat16, device="cuda") * 0.05)
-            graph.replay()
-            assert torch.equal(static_out, F.linear(static_x, w_g_i8, bias_g))
 
     # Multi-projection GEMV exercises intra-CTA warps_k (low total_n) and warps_n=2 (med total_n).
     for ns, in_f in (((256, 256, 256), 4096), ((2048, 2048), 2048)):
-        ws = [
-            make_weight(
-                out_f,
-                in_f,
-                block_size=256,
-                group_size=256,
-                row_widths=variable_row_widths(out_f, 256),
-                device="cuda",
-                seed=1060 + idx * 17 + out_f,
-            )
-            for idx, out_f in enumerate(ns)
-        ]
-        bs_list = [torch.randn(out_f, dtype=torch.bfloat16, device="cuda") * 0.05 for out_f in ns]
-        x_multi = torch.randn(1, in_f, dtype=torch.bfloat16, device="cuda") * 0.05
-        prep = prepare_input(x_multi, ws[0])
-        specs = list(zip(ws, bs_list, strict=True))
-        outs, multi_launched = record_triton_launches(
-            lambda x_=x_multi, s_=specs: linear_projections(x_, s_)
-        )
-        assert "trellis_dp4a_w8a8_multi_gemv_nvidia_kernel" in multi_launched
-        for out_actual, w_i, b_i in zip(outs, ws, bs_list, strict=True):
-            assert torch.equal(out_actual, linear(prep, w_i, bias=b_i))
+        ws = [_gpu_weight(nf, in_f, var=True, seed=1060 + i * 17 + nf) for i, nf in enumerate(ns)]
+        bs_list = [torch.randn(nf, dtype=_BF16, device="cuda") * 0.05 for nf in ns]
+        x_m = torch.randn(1, in_f, dtype=_BF16, device="cuda") * 0.05
+        prep, specs = prepare_input(x_m, ws[0]), list(zip(ws, bs_list, strict=True))
+        outs, launched = record_triton_launches(lambda x_=x_m, s_=specs: linear_projections(x_, s_))
+        assert "trellis_dp4a_w8a8_multi_gemv_nvidia_kernel" in launched
+        for out_a, w_i, b_i in zip(outs, ws, bs_list, strict=True):
+            assert torch.equal(out_a, linear(prep, w_i, bias=b_i))
 
-        # Capture fused RMSNorm prepare_input -> multi_gemv inside a CUDA Graph (exercises PDL).
-        nw_multi = torch.randn(in_f, dtype=torch.bfloat16, device="cuda") * 0.5 + 1.0
-        static_xm = x_multi.clone()
-        _ = linear_projections(static_xm, specs, norm=Norm.rms(nw_multi))
+        norm, static_xm = (
+            Norm.rms(torch.randn(in_f, dtype=_BF16, device="cuda") * 0.5 + 1.0),
+            x_m.clone(),
+        )
+        _ = linear_projections(static_xm, specs, norm=norm)
         torch.cuda.synchronize()
         mg = torch.cuda.CUDAGraph()
         with torch.cuda.graph(mg):
-            cg_outs = linear_projections(static_xm, specs, norm=Norm.rms(nw_multi))
+            cg_outs = linear_projections(static_xm, specs, norm=norm)
         torch.manual_seed(1070 + in_f + sum(ns))
-        static_xm.copy_(torch.randn(1, in_f, dtype=torch.bfloat16, device="cuda") * 0.05)
+        static_xm.copy_(torch.randn(1, in_f, dtype=_BF16, device="cuda") * 0.05)
         mg.replay()
         torch.cuda.synchronize()
-        ref_prep = prepare_input(static_xm, ws[0], norm=Norm.rms(nw_multi))
+        ref_prep = prepare_input(static_xm, ws[0], norm=norm)
         for cg_out, w_i, b_i in zip(cg_outs, ws, bs_list, strict=True):
             assert torch.equal(cg_out, linear(ref_prep, w_i, bias=b_i))
 
 
 @pytest.mark.parametrize("use_explicit_pool", [False, True], ids=["unpooled", "pooled"])
 @pytest.mark.parametrize(
-    ("rows", "out_features", "in_features", "block_size"),
-    [
-        pytest.param(1, 128, 32768, 128, id="gemv-m1-sk"),
-        pytest.param(4, 128, 32768, 128, id="gemv-m4-sk"),
-        pytest.param(32, 1024, 16384, 256, id="gemm-m32-sk"),
-    ],
+    "spec",
+    _spec_params(
+        (
+            ("gemv-m1-sk", 1, 128, 32768, 128),
+            ("gemv-m4-sk", 4, 128, 32768, 128),
+            ("gemm-m32-sk", 32, 1024, 16384, 256),
+        )
+    ),
 )
 def test_gpu_trellis_splitk_single_launch_graph_replay(
-    use_explicit_pool: bool,
-    rows: int,
-    out_features: int,
-    in_features: int,
-    block_size: int,
+    use_explicit_pool: bool, spec: tuple[int, int, int, int]
 ) -> None:
     """Verify fused Trellis Split-K GEMV/GEMM matches INT8 across CUDA/HIP Graph replays."""
     if not (rdna4_available() or sm80_plus_available()):
         pytest.skip("requires RDNA4 or SM80+ GPU")
-    bitstreams, block_scales, scale, offsets = make_trellis_2d_components(
-        out_features,
-        in_features,
-        block_size=block_size,
-        seed=910 + rows + out_features,
-    )
-    gpu_bs = bitstreams.cuda()
-    gpu_sc = block_scales.cuda()
-    gpu_scale = scale.cuda()
-    gpu_offsets = offsets.cuda()
-    w_trellis = ConvRotTrellisTensor.from_quantized(
-        gpu_bs,
-        gpu_sc,
-        gpu_scale,
-        gpu_offsets,
-        block_size=block_size,
-        group_size=256,
-        logical_dtype=torch.bfloat16,
-    )
-    w_int8 = decode_trellis_to_int8(
-        gpu_bs,
-        gpu_sc,
-        gpu_scale,
-        gpu_offsets,
-        block_size=block_size,
-        group_size=256,
-        logical_dtype=torch.bfloat16,
-    )
+    rows, out_f, in_f, bs = spec
+    w_t, w_i8, _ = _make_gpu_trellis_and_int8(out_f, in_f, bs=bs, gs=256, seed=910 + rows + out_f)
     torch.manual_seed(920 + rows)
-    x = torch.randn(rows, in_features, dtype=torch.bfloat16, device="cuda") * 0.05
-    bias = torch.randn(out_features, dtype=torch.bfloat16, device="cuda") * 0.05
-    x_buf = x.clone()
+    x_buf, bias = (
+        (torch.randn(rows, in_f, dtype=_BF16, device="cuda") * 0.05).clone(),
+        torch.randn(out_f, dtype=_BF16, device="cuda") * 0.05,
+    )
 
-    # Warm up compilation and verify single-launch fused Split-K (no separate reduce kernel).
-    _ = F.linear(x_buf, w_trellis, bias)
+    _ = F.linear(x_buf, w_t, bias)
     with capture_triton_launches() as launched:
-        eager_out = F.linear(x_buf, w_trellis, bias)
+        eager_out = F.linear(x_buf, w_t, bias)
     if rdna4_available():
-        expected_kernel = (
+        assert (
             "trellis_int8_dot4_gemv_amd_kernel" if rows <= 8 else "trellis_w8a8_gemm_amd_kernel"
-        )
-        assert expected_kernel in launched
+        ) in launched
     elif sm80_plus_available():
-        expected_kernel = (
-            "trellis_dp4a_w8a8_gemv_nvidia_kernel"
-            if rows <= 8
-            else "trellis_w8a8_gemm_nvidia_kernel"
-        )
-        assert expected_kernel in launched
+        assert (_GEMV_KERNEL if rows <= 8 else _GEMM_KERNEL) in launched
     assert "int8_splitk_reduce_kernel" not in launched
-    expected_0 = F.linear(x_buf, w_int8, bias)
-    torch.testing.assert_close(eager_out, expected_0, rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(eager_out, F.linear(x_buf, w_i8, bias), rtol=1e-2, atol=1e-2)
 
     graph = torch.cuda.CUDAGraph()
-    out_buf: torch.Tensor
-    workspace: GraphWorkspace | None = None
-    if use_explicit_pool:
-        workspace = GraphWorkspace(x_buf.device)
-        with workspace, torch.cuda.graph(graph):
-            out_buf = F.linear(x_buf, w_trellis, bias)
-    else:
-        with torch.cuda.graph(graph):
-            out_buf = F.linear(x_buf, w_trellis, bias)
-
+    # Keep the explicit GraphWorkspace alive across graph.replay() calls.
+    workspace = GraphWorkspace(x_buf.device) if use_explicit_pool else nullcontext()
+    with workspace, torch.cuda.graph(graph):
+        out_buf = F.linear(x_buf, w_t, bias)
     for step in range(4):
-        x_next = torch.randn(rows, in_features, dtype=torch.bfloat16, device="cuda") * 0.05
-        x_buf.copy_(x_next)
+        x_buf.copy_(torch.randn(rows, in_f, dtype=_BF16, device="cuda") * 0.05)
         graph.replay()
-        expected = F.linear(x_buf, w_int8, bias)
         torch.testing.assert_close(
-            out_buf, expected, rtol=1e-2, atol=1e-2, msg=f"graph replay mismatch at step {step}"
+            out_buf, F.linear(x_buf, w_i8, bias), rtol=1e-2, atol=1e-2, msg=f"step {step}"
         )
 
 
 def test_gpu_truncated_variable_bounds_clamp_safely() -> None:
-    # Truncated 4-byte-aligned variable-row bitstreams must clamp safely without device fault.
     for num_bytes in (0, 4):
         trunc = ConvRotTrellisTensor.from_quantized(
             torch.zeros(num_bytes, dtype=torch.uint8, device="cuda"),
             torch.zeros(1, 1, dtype=torch.uint8, device="cuda"),
-            torch.ones(1, 1, dtype=torch.float32, device="cuda"),
+            torch.ones(1, 1, dtype=_FP32, device="cuda"),
             torch.tensor([0, 8], dtype=torch.int32, device="cuda"),
             block_size=16,
             group_size=16,
         )
         for rows in (1, 16):
-            out = F.linear(torch.ones(rows, 16, dtype=torch.bfloat16, device="cuda"), trunc)
-            assert out.shape == (rows, 1)
+            assert F.linear(torch.ones(rows, 16, dtype=_BF16, device="cuda"), trunc).shape == (
+                rows,
+                1,
+            )
             torch.cuda.synchronize()
 
 
 @pytest.mark.parametrize("variable_rows", [False, True], ids=["uniform", "variable"])
 def test_gpu_pin_memory_h2d_copy_and_direct_zero_k(variable_rows: bool) -> None:
     row_widths = variable_row_widths(16, 128) if variable_rows else None
-    cpu_w = make_weight(
-        16,
-        256,
-        block_size=128,
-        group_size=64,
-        dtype=torch.bfloat16,
-        row_widths=row_widths,
-        seed=820,
-    )
-    pinned = cpu_w.pin_memory()
+    pinned = make_weight(
+        16, 256, block_size=128, group_size=64, dtype=_BF16, row_widths=row_widths, seed=820
+    ).pin_memory()
     assert pinned.is_pinned() is True
     gpu_dst = make_weight(
         16,
         256,
         block_size=128,
         group_size=64,
-        dtype=torch.bfloat16,
+        dtype=_BF16,
         device="cuda",
         row_widths=list(reversed(row_widths)) if row_widths is not None else None,
         seed=821,
@@ -1332,187 +880,95 @@ def test_gpu_pin_memory_h2d_copy_and_direct_zero_k(variable_rows: bool) -> None:
         assert pinned.row_offsets is not None
         assert torch.equal(gpu_dst.row_offsets.cpu(), pinned.row_offsets)
     torch.testing.assert_close(
-        gpu_dst.dequantize(torch.float32).cpu(),
-        pinned.dequantize(torch.float32),
-        rtol=1e-6,
-        atol=1e-6,
+        gpu_dst.dequantize(_FP32).cpu(), pinned.dequantize(_FP32), rtol=1e-6, atol=1e-6
     )
 
-    # Direct custom-op entrypoints must handle K == 0 cleanly without ZeroDivisionError.
     if not variable_rows:
-        empty_w = make_weight(8, 0, block_size=128, group_size=64, device="cuda", seed=822)
-        bias = torch.randn(8, dtype=torch.float32, device="cuda")
+        empty_w = _gpu_weight(8, 0, bs=128, gs=64, seed=822)
+        bias = torch.randn(8, dtype=_FP32, device="cuda")
         for rows in (1, 16):
-            x = torch.empty(rows, 0, dtype=torch.bfloat16, device="cuda")
-            assert torch.equal(
-                torch.ops.piper_kernels.convrot_trellis_linear.default(
+            x = torch.zeros(rows, 0, dtype=_BF16, device="cuda")
+            for active_bias, expected in (
+                (None, torch.zeros(rows, 8, dtype=_BF16, device="cuda")),
+                (bias, bias.to(_BF16).expand(rows, 8)),
+            ):
+                actual = torch.ops.piper_kernels.convrot_trellis_linear.default(
                     x,
                     empty_w.bitstreams,
                     empty_w.block_scales,
                     empty_w.scale,
                     empty_w.row_offsets,
-                    None,
+                    active_bias,
                     empty_w.block_size,
                     empty_w.group_size,
-                ),
-                torch.zeros(rows, 8, dtype=torch.bfloat16, device="cuda"),
-            )
-            assert torch.equal(
-                torch.ops.piper_kernels.convrot_trellis_linear.default(
-                    x,
-                    empty_w.bitstreams,
-                    empty_w.block_scales,
-                    empty_w.scale,
-                    empty_w.row_offsets,
-                    bias,
-                    empty_w.block_size,
-                    empty_w.group_size,
-                ),
-                bias.to(torch.bfloat16).expand(rows, 8),
-            )
+                )
+                assert torch.equal(actual, expected)
 
 
 @pytest.mark.parametrize("variable_rows", [False, True], ids=["uniform", "variable"])
 def test_gpu_torch_compile_dynamic_single_graph(variable_rows: bool) -> None:
-    out_features, in_features, block_size, group_size = 128, 512, 256, 256
-    row_widths = variable_row_widths(out_features, block_size) if variable_rows else None
-    weight = make_weight(
-        out_features,
-        in_features,
-        block_size=block_size,
-        group_size=group_size,
-        dtype=torch.bfloat16,
-        device="cuda",
-        row_widths=row_widths,
-        seed=901,
+    w = _gpu_weight(128, 512, var=variable_rows, seed=901)
+    _assert_dynamic_compile_single_graph(
+        w,
+        w,
+        torch.randn(128, dtype=_BF16, device="cuda"),
+        (3, 4, 5, 8, 9, 16, 32),
+        in_f=512,
+        exact=False,
+        input_scale=0.1,
     )
-    bias = torch.randn(out_features, dtype=torch.bfloat16, device="cuda")
-
-    torch.compiler.reset()
-    counter = CompileCounterWithBackend("inductor")
-    compiled = torch.compile(
-        lambda inp: F.linear(inp, weight, bias),
-        backend=counter,
-        fullgraph=True,
-        dynamic=True,
-    )
-    for rows in (3, 4, 5, 8, 9, 16, 32):
-        x = torch.randn(rows, in_features, dtype=torch.bfloat16, device="cuda") * 0.1
-        torch._dynamo.mark_dynamic(x, 0)
-        actual = compiled(x)
-        expected = F.linear(x, weight, bias)
-        torch.testing.assert_close(actual, expected, rtol=1e-2, atol=1e-2)
-    assert counter.frame_count == 1
-
-    # Also verify M=1 under dynamic compilation.
-    x1 = torch.randn(1, in_features, dtype=torch.bfloat16, device="cuda") * 0.1
-    torch.testing.assert_close(compiled(x1), F.linear(x1, weight, bias), rtol=1e-2, atol=1e-2)
 
 
 @pytest.mark.parametrize(
-    ("variable_rows", "rows"),
-    [
-        pytest.param(False, 1, id="uniform-gemv-m1"),
-        pytest.param(True, 1, id="variable-gemv-m1"),
-        pytest.param(False, 4, id="uniform-gemv-m4"),
-        pytest.param(True, 32, id="variable-prefill-m32"),
-        pytest.param(False, 64, id="uniform-prefill-m64"),
-        pytest.param(True, 128, id="variable-prefill-m128"),
-    ],
+    "spec",
+    _spec_params(
+        (
+            ("uniform-gemv-m1", False, 1),
+            ("variable-gemv-m1", True, 1),
+            ("uniform-gemv-m4", False, 4),
+            ("variable-prefill-m32", True, 32),
+            ("uniform-prefill-m64", False, 64),
+            ("variable-prefill-m128", True, 128),
+        )
+    ),
 )
-def test_gpu_cuda_graph_capture_and_replay(variable_rows: bool, rows: int) -> None:
-    out_features, in_features, block_size, group_size = 128, 512, 256, 256
-    row_widths = variable_row_widths(out_features, block_size) if variable_rows else None
-    weight = make_weight(
-        out_features,
-        in_features,
-        block_size=block_size,
-        group_size=group_size,
-        dtype=torch.bfloat16,
-        device="cuda",
-        row_widths=row_widths,
-        seed=950 + rows,
+def test_gpu_cuda_graph_capture_and_replay(spec: tuple[bool, int]) -> None:
+    var, rows = spec
+    w = _gpu_weight(128, 512, var=var, seed=950 + rows)
+    _assert_cuda_graph_linear_replay(
+        w,
+        w,
+        torch.randn(128, dtype=_BF16, device="cuda"),
+        rows,
+        512,
+        seed_base=960,
+        steps=2,
+        exact=False,
+        input_scale=0.1,
     )
-    bias = torch.randn(out_features, dtype=torch.bfloat16, device="cuda")
-    static_x = torch.randn(rows, in_features, dtype=torch.bfloat16, device="cuda") * 0.1
-    static_out = torch.empty(rows, out_features, dtype=torch.bfloat16, device="cuda")
-
-    # Warmup before capture
-    F.linear(static_x, weight, bias)
-    torch.cuda.synchronize()
-
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        static_out.copy_(F.linear(static_x, weight, bias))
-
-    for step in range(2):
-        torch.manual_seed(960 + step)
-        static_x.copy_(torch.randn(rows, in_features, dtype=torch.bfloat16, device="cuda") * 0.1)
-        graph.replay()
-        expected = F.linear(static_x, weight, bias)
-        torch.testing.assert_close(static_out, expected, rtol=1e-2, atol=1e-2)
 
 
 @multi_gpu_mark
 def test_gpu_executes_cleanly_on_non_current_device() -> None:
     torch.cuda.set_device(0)
-    weight = make_weight(
-        96,
-        512,
-        block_size=256,
-        group_size=256,
-        dtype=torch.bfloat16,
-        device="cuda:1",
-        row_widths=variable_row_widths(96, 256),
-        seed=990,
-    )
-    bias = torch.randn(96, dtype=torch.bfloat16, device="cuda:1")
-    deq = weight.dequantize()
-    assert deq.device == torch.device("cuda:1")
+    w = _gpu_weight(96, 512, var=True, device="cuda:1", seed=990)
+    bias = torch.randn(96, dtype=_BF16, device="cuda:1")
+    assert w.dequantize().device == torch.device("cuda:1")
     assert torch.cuda.current_device() == 0
 
-    has_w8a8 = convrot_int8_w8a8_available(weight.device)
+    rtol, atol = tolerance(_BF16)
     for rows in (1, 16):
-        x = torch.randn(rows, 512, dtype=torch.bfloat16, device="cuda:1") * 0.1
-        out = F.linear(x, weight, bias)
+        x = torch.randn(rows, 512, dtype=_BF16, device="cuda:1") * 0.1
+        out = F.linear(x, w, bias)
         assert out.device == torch.device("cuda:1")
         assert torch.cuda.current_device() == 0
-        assert weight.row_offsets is not None
-        expected = trellis_reference.linear_w8a8(
-            x.cpu(),
-            weight.bitstreams.cpu(),
-            weight.block_scales.cpu(),
-            weight.scale.cpu(),
-            weight.row_offsets.cpu(),
-            bias.cpu(),
-            weight.block_size,
-            weight.group_size,
-        )
-        rtol, atol = tolerance(torch.bfloat16)
-        torch.testing.assert_close(out.cpu(), expected, rtol=rtol, atol=atol)
+        torch.testing.assert_close(out.cpu(), _cpu_trellis_ref(x, w, bias), rtol=rtol, atol=atol)
 
-    if has_w8a8:
-        uniform_weight = make_weight(
-            96,
-            512,
-            block_size=256,
-            group_size=256,
-            dtype=torch.bfloat16,
-            device="cuda:1",
-            seed=991,
-        )
-        uniform_int8 = decode_trellis_to_int8(
-            uniform_weight.bitstreams,
-            uniform_weight.block_scales,
-            uniform_weight.scale,
-            uniform_weight.row_offsets,
-            block_size=256,
-            group_size=256,
-            logical_dtype=torch.bfloat16,
-        )
+    if convrot_int8_w8a8_available(w.device):
+        uniform_w = _gpu_weight(96, 512, device="cuda:1", seed=991)
         torch.manual_seed(992)
-        x_uniform = torch.randn(16, 512, dtype=torch.bfloat16, device="cuda:1") * 0.1
-        out_uniform = F.linear(x_uniform, uniform_weight, bias)
-        assert out_uniform.device == torch.device("cuda:1")
+        x_u = torch.randn(16, 512, dtype=_BF16, device="cuda:1") * 0.1
+        out_u = F.linear(x_u, uniform_w, bias)
+        assert out_u.device == torch.device("cuda:1")
         assert torch.cuda.current_device() == 0
-        assert torch.equal(out_uniform, F.linear(x_uniform, uniform_int8, bias))
+        assert torch.equal(out_u, F.linear(x_u, _decode_int8(uniform_w), bias))

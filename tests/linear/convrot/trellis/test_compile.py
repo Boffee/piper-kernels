@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Collection
+from collections.abc import Collection, Iterable
 from dataclasses import replace
 from typing import Any, cast
 
@@ -27,30 +27,27 @@ from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.ops._linear.convrot.trellis._amd import backend as amd_backend
 from piper_kernels.ops._linear.convrot.trellis._amd import tuning as amd_tuning
 from piper_kernels.ops._linear.convrot.trellis._compile import compile_trellis_kernels
-from piper_kernels.ops._linear.convrot.trellis._nvidia import backend as nvidia_backend
 from piper_kernels.ops._linear.convrot.trellis.contracts import LinearPlanInputs
 
+from ._helpers import plan_nvidia_gemv
 
-def _hip_target_param(arch: str) -> object:
-    return pytest.param(
-        hip_target(arch),
-        marks=REQUIRES_LINUX_HIP,
-        id=f"hip-{arch}",
-    )
+_BF16, _FP16, _FP32 = torch.bfloat16, torch.float16, torch.float32
+_LDS_SIZE_RE = re.compile(r"\.group_segment_fixed_size:\s*(\d+)")
+_BARRIER_SIGNAL_RE = re.compile(r"\bs_barrier_signal\b")
 
 
-_PRIMARY_ISA_TARGETS = [
-    pytest.param(cuda_target(80), id="cuda-80"),
-    pytest.param(cuda_target(120), id="cuda-120"),
-    _hip_target_param("gfx1201"),
-]
+def _target(arch: int | str) -> GPUTarget:
+    return cuda_target(arch) if isinstance(arch, int) else hip_target(arch)
 
-_SECONDARY_ISA_TARGETS = [
-    pytest.param(cuda_target(86), id="cuda-86"),
-    pytest.param(cuda_target(89), id="cuda-89"),
-    pytest.param(cuda_target(121), id="cuda-121"),
-    _hip_target_param("gfx1200"),
-]
+
+def _target_param(arch: int | str, *values: object, cid: str) -> object:
+    target = _target(arch)
+    marks = REQUIRES_LINUX_HIP if target.backend == "hip" else ()
+    return pytest.param(target, *values, marks=marks, id=f"{target.backend}-{target.arch}-{cid}")
+
+
+def _id_params(cases: Iterable[tuple[Any, ...]]) -> list[object]:
+    return [pytest.param(*case[1:], id=case[0]) for case in cases]
 
 
 def _capture_compile_asts(
@@ -60,17 +57,15 @@ def _capture_compile_asts(
     out_features: int,
     input_features: int,
     block_size: int,
-    input_dtype: torch.dtype,
+    input_dtype: torch.dtype = _BF16,
     bias_dtype: torch.dtype | None = None,
-    num_sms: int = 64,
+    num_sms: int = 32,
     num_projs: int = 1,
 ) -> dict[str, ASTSource]:
     """Capture offline Triton/Gluon ASTSources produced by ``compile_trellis_kernels``."""
 
     def _capture_src(
-        src: ASTSource,
-        _target: GPUTarget,
-        _options: dict[str, object],
+        src: ASTSource, _target: GPUTarget, _options: dict[str, object]
     ) -> triton.compiler.CompiledKernel:
         return cast(triton.compiler.CompiledKernel, src)
 
@@ -89,166 +84,122 @@ def _capture_compile_asts(
     return {name: cast(ASTSource, src) for name, src in compiled.items()}
 
 
-def _plan_nvidia_gemv(
-    accel: AcceleratorTarget,
-    num_sms: int,
-    rows: int,
+def _compile_zero_spills(  # noqa: PLR0913 - mirrors compile_trellis_kernels
+    target: GPUTarget,
     *,
+    rows: int,
     out_features: int,
-    in_features: int,
+    input_features: int,
     block_size: int,
-    stream_bytes: int | None = None,
-    has_bias: bool = False,
-) -> Any:
-    plan = nvidia_backend.BACKEND.plan_prepared(
-        LinearPlanInputs(
-            target=accel,
-            rows=rows,
-            out_features=out_features,
-            in_features=in_features,
-            block_size=block_size,
-            num_sms=num_sms,
-            stream_bytes=stream_bytes,
-            min_stream_bytes=stream_bytes,
-            has_bias=has_bias,
-        )
+    input_dtype: torch.dtype = _BF16,
+    bias_dtype: torch.dtype | None = None,
+    num_sms: int = 64,
+    num_projs: int = 1,
+    has_row_offsets: bool = True,
+    only_fns: Collection[str] | None = None,
+) -> dict[str, triton.compiler.CompiledKernel]:
+    compile_fn = (
+        compile_and_assert_zero_spills
+        if only_fns is None
+        else only_compile_fns(only_fns, compile_and_assert_zero_spills)
     )
-    if plan.kernel is None or plan.kernel.name != "gemv":
-        return None
-    assert type(plan.kernel.config).__name__ == "NvidiaGemvLaunch"
-    return plan.kernel.config
+    kernels = compile_trellis_kernels(
+        target,
+        rows=rows,
+        out_features=out_features,
+        input_features=input_features,
+        block_size=block_size,
+        input_dtype=input_dtype,
+        bias_dtype=bias_dtype,
+        num_sms=num_sms,
+        num_projs=num_projs,
+        has_row_offsets=has_row_offsets,
+        compile_fn=compile_fn,
+    )
+    assert kernels
+    assert any(not isinstance(k, SkippedKernel) for k in kernels.values()), (
+        f"only_fns={only_fns!r} matched no kernels in {sorted(kernels)}"
+    )
+    if (
+        target.backend == "hip"
+        and "decode" in kernels
+        and not isinstance(kernels["decode"], SkippedKernel)
+    ):
+        amdgcn = kernels["decode"].asm["amdgcn"]
+        assert ("v_dot4_i32_i8" in amdgcn) == (target.arch in ("gfx1200", "gfx1201"))
+        assert "v_mul_u32_u24" in amdgcn
+    return kernels
+
+
+def _assert_instrs(
+    asm: str, *, required: Collection[str] = (), forbidden: Collection[str] = ()
+) -> None:
+    for instr in required:
+        assert instr in asm, f"missing {instr}"
+    for instr in forbidden:
+        assert instr not in asm, f"unexpected {instr}"
+
+
+def _assert_zero_lds(amdgcn: str) -> None:
+    lds = _LDS_SIZE_RE.search(amdgcn)
+    assert lds is not None
+    assert int(lds.group(1)) == 0
 
 
 def test_rdna4_trellis_policy_contract() -> None:
     for arch in ("gfx1200", "gfx1201"):
         target = hip_target(arch)
-        for block_size in (64, 128, 256):
-            for out_features in (128, 1024, 2048, 4096, 14336):
-                for in_features in (512, 1024, 2048, 4096):
+        for bs in (64, 128, 256):
+            for out_f in (128, 1024, 2048, 4096, 14336):
+                for in_f in (512, 1024, 2048, 4096):
                     for rows in range(1, 17):
-                        kernels = _capture_compile_asts(
+                        ks = _capture_compile_asts(
                             target,
                             rows=rows,
-                            out_features=out_features,
-                            input_features=in_features,
-                            block_size=block_size,
-                            input_dtype=torch.bfloat16,
-                            num_sms=32,
+                            out_features=out_f,
+                            input_features=in_f,
+                            block_size=bs,
                         )
-                        has_gemv = "gemv" in kernels
-                        has_wmma = "gemm" in kernels
-                        assert has_gemv ^ has_wmma, (
-                            f"{arch} bs={block_size} {out_features}x{in_features} M={rows}: "
-                            f"keys={sorted(kernels)}"
+                        assert ("gemv" in ks) ^ ("gemm" in ks), (
+                            f"{arch} bs={bs} {out_f}x{in_f} M={rows}: keys={sorted(ks)}"
                         )
 
     gfx1201 = hip_target()
     # Deep-K bs=256 shapes stay on GEMV through M = 8 (including N >= K) and switch at M = 9.
     for out_f, in_f in ((4096, 4096), (14336, 4096), (5120, 2048), (151936, 2048)):
-        k8 = _capture_compile_asts(
-            gfx1201,
-            rows=8,
-            out_features=out_f,
-            input_features=in_f,
-            block_size=256,
-            input_dtype=torch.bfloat16,
-            num_sms=32,
+        assert "gemv" in _capture_compile_asts(
+            gfx1201, rows=8, out_features=out_f, input_features=in_f, block_size=256
         )
-        k9 = _capture_compile_asts(
-            gfx1201,
-            rows=9,
-            out_features=out_f,
-            input_features=in_f,
-            block_size=256,
-            input_dtype=torch.bfloat16,
-            num_sms=32,
+        assert "gemm" in _capture_compile_asts(
+            gfx1201, rows=9, out_features=out_f, input_features=in_f, block_size=256
         )
-        assert "gemv" in k8
-        assert "gemm" in k9
 
-    # Shallow-K wide-N bs=256 (e.g. shared_dn 2048x512): fast_bpr2 at M=1, GEMV at M=4, WMMA at M=5.
-    k1_shallow = _capture_compile_asts(
-        gfx1201,
-        rows=1,
-        out_features=2048,
-        input_features=512,
-        block_size=256,
-        input_dtype=torch.bfloat16,
-        num_sms=32,
-    )
-    assert "gemv" in k1_shallow
-    fast_bpr2_idx = (k1_shallow["gemv"].fn.arg_names.index("fast_bpr2"),)
-    assert k1_shallow["gemv"].constants[fast_bpr2_idx] is True
-    k4_shallow = _capture_compile_asts(
-        gfx1201,
-        rows=4,
-        out_features=2048,
-        input_features=512,
-        block_size=256,
-        input_dtype=torch.bfloat16,
-        num_sms=32,
-    )
-    assert "gemv" in k4_shallow
-    assert k4_shallow["gemv"].constants[fast_bpr2_idx] is False
-    k5_shallow = _capture_compile_asts(
-        gfx1201,
-        rows=5,
-        out_features=2048,
-        input_features=512,
-        block_size=256,
-        input_dtype=torch.bfloat16,
-        num_sms=32,
-    )
-    assert "gemm" in k5_shallow
-
-    # Wide-N bs=128 hands off to WMMA at M = 5; wide-N bs=64 hands off at M = 2.
-    assert "gemm" in _capture_compile_asts(
-        gfx1201,
-        rows=5,
-        out_features=4096,
-        input_features=14336,
-        block_size=128,
-        input_dtype=torch.bfloat16,
-        num_sms=32,
-    )
-    assert "gemm" in _capture_compile_asts(
-        gfx1201,
-        rows=2,
-        out_features=4096,
-        input_features=4096,
-        block_size=64,
-        input_dtype=torch.bfloat16,
-        num_sms=32,
-    )
-
-    # Validate AMD tuning invariants reject invalid WMMA/LDS tiles or missing catch-all.
-    gfx_table = amd_tuning.ARCH_TUNINGS["gfx1201"]
-    with pytest.raises(ValueError, match="catch-all"):
-        amd_tuning.validate_tuning(
-            replace(gfx_table, gemm=replace(gfx_table.gemm, rules=gfx_table.gemm.rules[:-1])),
-            arch="gfx1201",
+    # Shallow-K wide-N bs=256: fast_bpr2 at M=1, GEMV at M=4, WMMA at M=5; bs=128 M=5, bs=64 M=2.
+    for rows, expect_fast_bpr2 in ((1, True), (4, False)):
+        ks = _capture_compile_asts(
+            gfx1201, rows=rows, out_features=2048, input_features=512, block_size=256
         )
-    with pytest.raises(ValueError, match="gemv"):
-        amd_tuning.validate_tuning(
-            replace(gfx_table, gemv=replace(gfx_table.gemv, wave_grid_pad_offset=-1)),
-            arch="gfx1201",
+        assert "gemv" in ks
+        fast_idx = (ks["gemv"].fn.arg_names.index("fast_bpr2"),)
+        assert ks["gemv"].constants[fast_idx] is expect_fast_bpr2
+    for rows, out_f, in_f, bs in ((5, 2048, 512, 256), (5, 4096, 14336, 128), (2, 4096, 4096, 64)):
+        assert "gemm" in _capture_compile_asts(
+            gfx1201, rows=rows, out_features=out_f, input_features=in_f, block_size=bs
         )
-    base_rule = gfx_table.gemm.rules[0]
-    catchall_rule = gfx_table.gemm.rules[-1]
-    for bad_rule in (
-        # Illegal WMMA warp shape (16 warps only supports warps_m in {4, 8}).
+
+    # Validate AMD tuning invariants reject invalid WMMA/LDS/GEMV/fused rules or missing catch-alls.
+    tbl = amd_tuning.ARCH_TUNINGS["gfx1201"]
+    base_rule, catchall_rule = tbl.gemm.rules[0], tbl.gemm.rules[-1]
+    wave_catchall = tbl.gemv.rules[-1]
+    bad_gemm_rules = (
         replace(base_rule, cfg=replace(base_rule.cfg, num_warps=16, warps_m=2, block_n=64)),
-        # WMMA M-warp minimum: block_m < 16 * warps_m.
         replace(base_rule, cfg=replace(base_rule.cfg, block_m=16, warps_m=2, num_warps=4)),
-        # Hard rows_per_thread >= 2 static_assert: block_n < 4 * num_warps.
         replace(
             base_rule, cfg=replace(base_rule.cfg, block_m=64, block_n=32, warps_m=4, num_warps=16)
         ),
-        # Catch-all with block_k=64 and num_stages=2 violates k_chunks<=2 at block_size=256.
         replace(
             catchall_rule, cfg=replace(catchall_rule.cfg, block_m=128, block_n=128, num_stages=2)
         ),
-        # RDNA4 64 KiB LDS overflow: 2 * (256 + 64) * 128 = 81,920 > 65,536.
         replace(
             base_rule,
             cfg=replace(
@@ -261,26 +212,8 @@ def test_rdna4_trellis_policy_contract() -> None:
                 num_stages=2,
             ),
         ),
-    ):
-        bad_rules = (
-            (*gfx_table.gemm.rules[:-1], bad_rule)
-            if bad_rule.max_rows is None
-            else (bad_rule, *gfx_table.gemm.rules[1:])
-        )
-        with pytest.raises(ValueError, match="AmdGemmTileRule"):
-            amd_tuning.validate_tuning(
-                replace(gfx_table, gemm=replace(gfx_table.gemm, rules=bad_rules)),
-                arch="gfx1201",
-            )
-
-    # Validate AMD GEMV & fused-GEMV declarative table invariants.
-    with pytest.raises(ValueError, match="catch-all"):
-        amd_tuning.validate_tuning(
-            replace(gfx_table, gemv=replace(gfx_table.gemv, rules=gfx_table.gemv.rules[:-1])),
-            arch="gfx1201",
-        )
-    wave_catchall = gfx_table.gemv.rules[-1]
-    for bad_gemv_rule in (
+    )
+    bad_gemv_rules = (
         amd_tuning.AmdGemvRule(
             block_size=128, max_rows=1, cfg=amd_tuning.AmdGemvSplitkConfig(warps_k=8)
         ),
@@ -301,45 +234,63 @@ def test_rdna4_trellis_policy_contract() -> None:
         amd_tuning.AmdGemvRule(
             block_size=256, cfg=amd_tuning.AmdGemvWaveConfig(unroll_k=8, max_split_k=1)
         ),
-    ):
-        with pytest.raises(ValueError, match="AmdGemv"):
-            amd_tuning.validate_tuning(
+    )
+    invalid_tables = [
+        ("catch-all", replace(tbl, gemm=replace(tbl.gemm, rules=tbl.gemm.rules[:-1]))),
+        ("gemv", replace(tbl, gemv=replace(tbl.gemv, wave_grid_pad_offset=-1))),
+        ("catch-all", replace(tbl, gemv=replace(tbl.gemv, rules=tbl.gemv.rules[:-1]))),
+        *(
+            (
+                "AmdGemmTileRule",
                 replace(
-                    gfx_table,
-                    gemv=replace(gfx_table.gemv, rules=(bad_gemv_rule, wave_catchall)),
+                    tbl,
+                    gemm=replace(
+                        tbl.gemm,
+                        rules=(
+                            (*tbl.gemm.rules[:-1], bad)
+                            if bad.max_rows is None
+                            else (bad, *tbl.gemm.rules[1:])
+                        ),
+                    ),
                 ),
-                arch="gfx1201",
             )
-    # Fused rotquant GEMV: enforce 2-pass ABI limit (K=4096 M=4 requires 32 warps) and K catch-alls.
-    with pytest.raises(ValueError, match="2-pass ABI"):
-        amd_tuning.validate_tuning(
+            for bad in bad_gemm_rules
+        ),
+        *(
+            ("AmdGemv", replace(tbl, gemv=replace(tbl.gemv, rules=(bad, wave_catchall))))
+            for bad in bad_gemv_rules
+        ),
+        (
+            "2-pass ABI",
             replace(
-                gfx_table,
+                tbl,
                 gemv_fused=replace(
-                    gfx_table.gemv_fused,
+                    tbl.gemv_fused,
                     rules=(
                         amd_tuning.AmdGemvFusedRule(
                             in_features=4096,
                             max_rows=4,
                             cfg=amd_tuning.AmdGemvFusedConfig(num_warps=16, rows_per_warp=2),
                         ),
-                        *gfx_table.gemv_fused.rules,
+                        *tbl.gemv_fused.rules,
                     ),
                 ),
             ),
-            arch="gfx1201",
-        )
-    with pytest.raises(ValueError, match="missing catch-all"):
-        amd_tuning.validate_tuning(
+        ),
+        (
+            "missing catch-all",
             replace(
-                gfx_table,
+                tbl,
                 gemv_fused=replace(
-                    gfx_table.gemv_fused,
-                    rules=tuple(r for r in gfx_table.gemv_fused.rules if r.in_features != 4096),
+                    tbl.gemv_fused,
+                    rules=tuple(r for r in tbl.gemv_fused.rules if r.in_features != 4096),
                 ),
             ),
-            arch="gfx1201",
-        )
+        ),
+    ]
+    for pattern, bad_tbl in invalid_tables:
+        with pytest.raises(ValueError, match=pattern):
+            amd_tuning.validate_tuning(bad_tbl, arch="gfx1201")
 
     # AMD 1-shot plan_prepared resolves wave-cliff-padded grid_n for GEMV directly.
     amd_plan = amd_backend.BACKEND.plan_prepared(
@@ -375,27 +326,53 @@ def test_rdna4_trellis_policy_contract() -> None:
 # Offline multi-target compile and register-spill checks
 # ---------------------------------------------------------------------------
 
+_PRIMARY_W8A8_CASES = (
+    ("m1-bs256", 1, 4096, 4096, 256, _BF16, None, 64, None),
+    ("m4-bs128", 4, 4096, 2688, 128, _BF16, _BF16, 64, None),
+    ("m8-fp16-bias", 8, 4096, 4096, 256, _FP16, _FP16, 64, None),
+    ("m1-splitk-nobias", 1, 64, 65536, 256, _BF16, None, 64, None),
+)
 
-def _compile_and_assert_zero_spills(  # noqa: PLR0913 - mirrors compile_trellis_kernels
+
+@pytest.mark.parametrize(
+    (
+        "target",
+        "rows",
+        "out_features",
+        "input_features",
+        "block_size",
+        "input_dtype",
+        "bias_dtype",
+        "num_sms",
+        "expected_key",
+    ),
+    [
+        *(
+            _target_param(arch, *case[1:], cid=case[0])
+            for arch in (120, "gfx1201")
+            for case in _PRIMARY_W8A8_CASES
+        ),
+        _target_param(80, *_PRIMARY_W8A8_CASES[0][1:], cid=_PRIMARY_W8A8_CASES[0][0]),
+        _target_param(80, *_PRIMARY_W8A8_CASES[2][1:], cid=_PRIMARY_W8A8_CASES[2][0]),
+        *(
+            _target_param(arch, 8, 64, 65536, 128, _BF16, _BF16, 64, None, cid="secondary")
+            for arch in (86, 89, 121, "gfx1200")
+        ),
+        _target_param(89, 17, 64, 256, 256, _BF16, _BF16, 58, "gemm", cid="sm89-gemm"),
+    ],
+)
+def test_trellis_w8a8_compiles_without_spills(
     target: GPUTarget,
-    *,
     rows: int,
     out_features: int,
     input_features: int,
     block_size: int,
     input_dtype: torch.dtype,
-    bias_dtype: torch.dtype | None = None,
-    num_sms: int = 64,
-    num_projs: int = 1,
-    has_row_offsets: bool = True,
-    only_fns: Collection[str] | None = None,
-) -> dict[str, triton.compiler.CompiledKernel]:
-    compile_fn = (
-        compile_and_assert_zero_spills
-        if only_fns is None
-        else only_compile_fns(only_fns, compile_and_assert_zero_spills)
-    )
-    kernels = compile_trellis_kernels(
+    bias_dtype: torch.dtype | None,
+    num_sms: int,
+    expected_key: str | None,
+) -> None:
+    kernels = _compile_zero_spills(
         target,
         rows=rows,
         out_features=out_features,
@@ -404,156 +381,31 @@ def _compile_and_assert_zero_spills(  # noqa: PLR0913 - mirrors compile_trellis_
         input_dtype=input_dtype,
         bias_dtype=bias_dtype,
         num_sms=num_sms,
-        num_projs=num_projs,
-        has_row_offsets=has_row_offsets,
-        compile_fn=compile_fn,
     )
-    assert kernels
-    assert any(not isinstance(k, SkippedKernel) for k in kernels.values()), (
-        f"only_fns={only_fns!r} matched no kernels in {sorted(kernels)}"
-    )
-    if (
-        target.backend == "hip"
-        and "decode" in kernels
-        and not isinstance(kernels["decode"], SkippedKernel)
-    ):
-        amdgcn = kernels["decode"].asm["amdgcn"]
-        is_rdna4 = target.arch in ("gfx1200", "gfx1201")
-        assert ("v_dot4_i32_i8" in amdgcn) == is_rdna4
-        assert "v_mul_u32_u24" in amdgcn
-    return kernels
+    if expected_key is not None:
+        assert expected_key in kernels
 
 
-@pytest.mark.parametrize(
-    ("target", "rows", "out_features", "input_features", "block_size", "input_dtype", "bias_dtype"),
-    [
-        *(
-            pytest.param(
-                target,
-                rows,
-                out_f,
-                in_f,
-                bs,
-                in_dt,
-                b_dt,
-                marks=REQUIRES_LINUX_HIP if target.backend == "hip" else (),
-                id=f"{target.backend}-{target.arch}-{cid}",
-            )
-            for target in (cuda_target(120), hip_target("gfx1201"))
-            for cid, rows, out_f, in_f, bs, in_dt, b_dt in (
-                ("m1-bs256", 1, 4096, 4096, 256, torch.bfloat16, None),
-                ("m4-bs128", 4, 4096, 2688, 128, torch.bfloat16, torch.bfloat16),
-                ("m8-fp16-bias", 8, 4096, 4096, 256, torch.float16, torch.float16),
-                ("m1-splitk-nobias", 1, 64, 65536, 256, torch.bfloat16, None),
-            )
-        ),
-        pytest.param(
-            cuda_target(80), 1, 4096, 4096, 256, torch.bfloat16, None, id="cuda-80-m1-bs256"
-        ),
-        pytest.param(
-            cuda_target(80),
-            8,
-            4096,
-            4096,
-            256,
-            torch.float16,
-            torch.float16,
-            id="cuda-80-m8-fp16-bias",
-        ),
-    ],
+_MULTI_GEMV_CASES = (
+    ("m1-bs128-p4-nobias", 1, 4096, 128, 4, None),
+    ("m4-bs128-p3-bias", 4, 4096, 128, 3, _BF16),
+    ("m8-bs256-p2-fp32bias", 8, 4096, 256, 2, _FP32),
 )
-def test_trellis_w8a8_compiles_without_spills_primary_targets(
-    target: GPUTarget,
-    rows: int,
-    out_features: int,
-    input_features: int,
-    block_size: int,
-    input_dtype: torch.dtype,
-    bias_dtype: torch.dtype | None,
-) -> None:
-    _compile_and_assert_zero_spills(
-        target,
-        rows=rows,
-        out_features=out_features,
-        input_features=input_features,
-        block_size=block_size,
-        input_dtype=input_dtype,
-        bias_dtype=bias_dtype,
-        num_sms=64,
-    )
-
-
-@pytest.mark.parametrize("target", _SECONDARY_ISA_TARGETS)
-def test_trellis_w8a8_compiles_without_spills_secondary_targets(target: GPUTarget) -> None:
-    _compile_and_assert_zero_spills(
-        target,
-        rows=8,
-        out_features=64,
-        input_features=65536,
-        block_size=128,
-        input_dtype=torch.bfloat16,
-        bias_dtype=torch.bfloat16,
-        num_sms=64,
-    )
-
-
-def test_trellis_sm89_gemm_compiles_without_spills() -> None:
-    kernels = _compile_and_assert_zero_spills(
-        cuda_target(89),
-        rows=17,
-        out_features=64,
-        input_features=256,
-        block_size=256,
-        input_dtype=torch.bfloat16,
-        bias_dtype=torch.bfloat16,
-        num_sms=58,
-    )
-    assert "gemm" in kernels
 
 
 @pytest.mark.parametrize(
     ("target", "rows", "out_features", "block_size", "num_projs", "bias_dtype"),
     [
         *(
-            pytest.param(
-                target,
-                rows,
-                out_f,
-                bs,
-                num_projs,
-                b_dt,
-                marks=REQUIRES_LINUX_HIP if target.backend == "hip" else (),
-                id=f"{target.backend}-{target.arch}-{cid}",
-            )
-            for target in (cuda_target(120), hip_target("gfx1201"))
-            for cid, rows, out_f, bs, num_projs, b_dt in (
-                ("m1-bs128-p4-nobias", 1, 4096, 128, 4, None),
-                ("m4-bs128-p3-bias", 4, 4096, 128, 3, torch.bfloat16),
-                ("m8-bs256-p2-fp32bias", 8, 4096, 256, 2, torch.float32),
-            )
+            _target_param(arch, *case[1:], cid=case[0])
+            for arch in (120, "gfx1201")
+            for case in _MULTI_GEMV_CASES
         ),
-        pytest.param(cuda_target(80), 1, 4096, 128, 4, None, id="cuda-80-m1-bs128-p4-nobias"),
-        pytest.param(
-            cuda_target(80), 8, 4096, 256, 2, torch.float32, id="cuda-80-m8-bs256-p2-fp32bias"
-        ),
-        pytest.param(
-            cuda_target(86), 4, 4096, 128, 3, torch.bfloat16, id="cuda-86-m4-bs128-p3-bias"
-        ),
-        pytest.param(
-            cuda_target(89), 4, 4096, 128, 3, torch.bfloat16, id="cuda-89-m4-bs128-p3-bias"
-        ),
-        pytest.param(
-            cuda_target(121), 4, 4096, 128, 3, torch.bfloat16, id="cuda-121-m4-bs128-p3-bias"
-        ),
-        pytest.param(
-            hip_target("gfx1200"),
-            4,
-            4096,
-            128,
-            3,
-            torch.bfloat16,
-            marks=REQUIRES_LINUX_HIP,
-            id="hip-gfx1200-m4-bs128-p3-bias",
+        _target_param(80, *_MULTI_GEMV_CASES[0][1:], cid=_MULTI_GEMV_CASES[0][0]),
+        _target_param(80, *_MULTI_GEMV_CASES[2][1:], cid=_MULTI_GEMV_CASES[2][0]),
+        *(
+            _target_param(arch, *_MULTI_GEMV_CASES[1][1:], cid=_MULTI_GEMV_CASES[1][0])
+            for arch in (86, 89, 121, "gfx1200")
         ),
     ],
 )
@@ -565,13 +417,12 @@ def test_trellis_multi_gemv_compiles_without_spills(
     num_projs: int,
     bias_dtype: torch.dtype | None,
 ) -> None:
-    kernels = _compile_and_assert_zero_spills(
+    kernels = _compile_zero_spills(
         target,
         rows=rows,
         out_features=out_features,
         input_features=2048,
         block_size=block_size,
-        input_dtype=torch.bfloat16,
         bias_dtype=bias_dtype,
         num_sms=64,
         num_projs=num_projs,
@@ -580,721 +431,124 @@ def test_trellis_multi_gemv_compiles_without_spills(
             "trellis_int8_dot4_multi_gemv_amd_kernel",
         },
     )
-    expected_key = "gemv_multi"
-    assert expected_key in kernels
+    assert "gemv_multi" in kernels
     if target.backend == "cuda":
-        assert ("griddepcontrol.wait" in kernels[expected_key].asm["ptx"]) is (
+        assert ("griddepcontrol.wait" in kernels["gemv_multi"].asm["ptx"]) is (
             int(target.arch) >= 100
         )
 
 
 @pytest.mark.parametrize(
-    (
-        "rows",
-        "out_features",
-        "input_features",
-        "block_size",
-        "expected_key",
+    ("rows", "out_features", "input_features", "block_size", "expected_key"),
+    _id_params(
+        (
+            ("m1-14336x4096-u2", 1, 14336, 4096, 256, "gemv"),
+            ("m1-512x4096-no-splitk", 1, 512, 4096, 256, "gemv"),
+            ("m1-1024x4096-w8a8-splitk", 1, 1024, 4096, 256, "gemv"),
+            ("m2-4096x4096-u2-splitk", 2, 4096, 4096, 256, "gemv"),
+            ("m1-4096x4096-splitk", 1, 4096, 4096, 256, "gemv"),
+            ("m4-2688-bs128", 4, 4096, 2688, 128, "gemv"),
+            ("m8-4096x14336-splitk", 8, 4096, 14336, 256, "gemv"),
+            ("m8-64x65536-splitk", 8, 64, 65536, 256, "gemv"),
+            ("m1-bs128-splitk", 1, 4096, 4096, 128, "gemv"),
+            ("m4-bs64", 4, 1024, 512, 64, "gemv"),
+            ("m17-gluon-w8a8", 17, 64, 256, 128, "gemm"),
+            ("m1-odd-n", 1, 77, 512, 256, "gemv"),
+            ("m1-bs16-decode", 1, 256, 256, 16, "decode"),
+            ("m1-bs32-decode", 1, 64, 512, 32, "decode"),
+        )
     ),
-    [
-        (1, 14336, 4096, 256, "gemv"),
-        (1, 512, 4096, 256, "gemv"),
-        (1, 1024, 4096, 256, "gemv"),
-        (2, 4096, 4096, 256, "gemv"),
-        (1, 4096, 4096, 256, "gemv"),
-        (4, 4096, 2688, 128, "gemv"),
-        (8, 4096, 14336, 256, "gemv"),
-        (8, 64, 65536, 256, "gemv"),
-        (1, 4096, 4096, 128, "gemv"),
-        (4, 1024, 512, 64, "gemv"),
-        (17, 64, 256, 128, "gemm"),
-        (1, 77, 512, 256, "gemv"),
-        (1, 256, 256, 16, "decode"),
-        (1, 64, 512, 32, "decode"),
-    ],
-    ids=[
-        "m1-14336x4096-u2",
-        "m1-512x4096-no-splitk",
-        "m1-1024x4096-w8a8-splitk",
-        "m2-4096x4096-u2-splitk",
-        "m1-4096x4096-splitk",
-        "m4-2688-bs128",
-        "m8-4096x14336-splitk",
-        "m8-64x65536-splitk",
-        "m1-bs128-splitk",
-        "m4-bs64",
-        "m17-gluon-w8a8",
-        "m1-odd-n",
-        "m1-bs16-decode",
-        "m1-bs32-decode",
-    ],
 )
 def test_trellis_sm120_regimes_compile_without_spills(
-    rows: int,
-    out_features: int,
-    input_features: int,
-    block_size: int,
-    expected_key: str,
+    rows: int, out_features: int, input_features: int, block_size: int, expected_key: str
 ) -> None:
-    kernels = _compile_and_assert_zero_spills(
+    kernels = _compile_zero_spills(
         cuda_target(120),
         rows=rows,
         out_features=out_features,
         input_features=input_features,
         block_size=block_size,
-        input_dtype=torch.bfloat16,
-        bias_dtype=torch.bfloat16,
+        bias_dtype=_BF16,
         num_sms=170,
     )
     assert expected_key in kernels
-    ptx = kernels[expected_key].asm["ptx"]
-    assert "dp4a.s32.s32" in ptx
-    assert "dp4a.s32.u32" not in ptx
+    _assert_instrs(
+        kernels[expected_key].asm["ptx"], required=("dp4a.s32.s32",), forbidden=("dp4a.s32.u32",)
+    )
 
 
 @REQUIRES_LINUX_HIP
 @pytest.mark.parametrize(
-    (
-        "rows",
-        "out_features",
-        "input_features",
-        "block_size",
-        "expected_key",
+    ("rows", "out_features", "input_features", "block_size", "expected_key"),
+    _id_params(
+        (
+            ("m1-14336x4096", 1, 14336, 4096, 256, "gemv"),
+            ("m2-4096x4096-bn2", 2, 4096, 4096, 256, "gemv"),
+            ("m4-2688-bs128", 4, 4096, 2688, 128, "gemv"),
+            ("m8-4096x4096-bs256", 8, 4096, 4096, 256, "gemv"),
+            ("m8-14336x4096-bs256", 8, 14336, 4096, 256, "gemv"),
+            ("m8-4096x14336-bn2", 8, 4096, 14336, 256, "gemv"),
+            ("m8-64x65536-bs128-splitk", 8, 64, 65536, 128, "gemv"),
+            ("m4-odd-n-bs32", 4, 77, 512, 32, "gemv"),
+            ("m16-odd-n-bs32-decode", 16, 77, 128, 32, "decode"),
+        )
     ),
-    [
-        (1, 14336, 4096, 256, "gemv"),
-        (2, 4096, 4096, 256, "gemv"),
-        (4, 4096, 2688, 128, "gemv"),
-        (8, 4096, 4096, 256, "gemv"),
-        (8, 14336, 4096, 256, "gemv"),
-        (8, 4096, 14336, 256, "gemv"),
-        (8, 64, 65536, 128, "gemv"),
-        (4, 77, 512, 32, "gemv"),
-        (16, 77, 128, 32, "decode"),
-    ],
-    ids=[
-        "m1-14336x4096",
-        "m2-4096x4096-bn2",
-        "m4-2688-bs128",
-        "m8-4096x4096-bs256",
-        "m8-14336x4096-bs256",
-        "m8-4096x14336-bn2",
-        "m8-64x65536-bs128-splitk",
-        "m4-odd-n-bs32",
-        "m16-odd-n-bs32-decode",
-    ],
 )
 def test_trellis_rdna4_regimes_compile_without_spills(
-    rows: int,
-    out_features: int,
-    input_features: int,
-    block_size: int,
-    expected_key: str,
+    rows: int, out_features: int, input_features: int, block_size: int, expected_key: str
 ) -> None:
-    kernels = _compile_and_assert_zero_spills(
+    kernels = _compile_zero_spills(
         hip_target(),
         rows=rows,
         out_features=out_features,
         input_features=input_features,
         block_size=block_size,
-        input_dtype=torch.bfloat16,
-        bias_dtype=torch.bfloat16,
+        bias_dtype=_BF16,
         num_sms=32,
         only_fns={"trellis_int8_dot4_gemv_amd_kernel", "trellis_decode_int8_kernel"},
     )
     assert expected_key in kernels
     amdgcn = kernels[expected_key].asm["amdgcn"]
-    assert "v_dot4_i32_i8" in amdgcn
-    assert "v_dot4_u32_u8" not in amdgcn
-    assert "v_mul_u32_u24" in amdgcn
-    lds = re.search(r"\.group_segment_fixed_size:\s*(\d+)", amdgcn)
-    assert lds is not None
-    assert int(lds.group(1)) == 0
+    _assert_instrs(
+        amdgcn, required=("v_dot4_i32_i8", "v_mul_u32_u24"), forbidden=("v_dot4_u32_u8",)
+    )
+    _assert_zero_lds(amdgcn)
 
 
-@REQUIRES_LINUX_HIP
-@pytest.mark.parametrize(
-    ("arch", "rows", "block_size", "input_dtype", "bias_dtype"),
-    [
-        pytest.param("gfx1201", 9, 64, torch.bfloat16, None, id="gfx1201-m9-bs64-bf16-nobias"),
-        pytest.param("gfx1201", 16, 128, torch.float16, torch.float16, id="gfx1201-m16-bs128-fp16"),
-        pytest.param("gfx1201", 16, 256, torch.bfloat16, None, id="gfx1201-m16-bs256-bf16-nobias"),
-        pytest.param("gfx1201", 24, 64, torch.float32, torch.float32, id="gfx1201-m24-bs64-fp32"),
-        pytest.param(
-            "gfx1201", 32, 256, torch.bfloat16, torch.float32, id="gfx1201-m32-bs256-bf16-fp32bias"
-        ),
-        pytest.param("gfx1201", 32, 256, torch.float16, torch.float16, id="gfx1201-m32-bs256-fp16"),
-        pytest.param("gfx1201", 48, 256, torch.float16, None, id="gfx1201-m48-bs256-fp16-nobias"),
-        pytest.param(
-            "gfx1201", 64, 128, torch.bfloat16, torch.bfloat16, id="gfx1201-m64-bs128-bf16"
-        ),
-        pytest.param(
-            "gfx1201", 128, 256, torch.bfloat16, torch.bfloat16, id="gfx1201-m128-bs256-bf16"
-        ),
-        pytest.param(
-            "gfx1201", 256, 64, torch.bfloat16, torch.bfloat16, id="gfx1201-m256-bs64-bf16"
-        ),
-        pytest.param("gfx1201", 256, 128, torch.float16, None, id="gfx1201-m256-bs128-fp16-nobias"),
-        pytest.param(
-            "gfx1201", 256, 256, torch.bfloat16, None, id="gfx1201-m256-bs256-bf16-nobias"
-        ),
-        pytest.param(
-            "gfx1201", 384, 256, torch.bfloat16, torch.bfloat16, id="gfx1201-m384-bs256-bf16"
-        ),
-        pytest.param("gfx1201", 384, 64, torch.float16, None, id="gfx1201-m384-bs64-fp16-nobias"),
-        pytest.param(
-            "gfx1201", 512, 128, torch.bfloat16, torch.bfloat16, id="gfx1201-m512-bs128-bf16"
-        ),
-        pytest.param(
-            "gfx1201", 512, 256, torch.bfloat16, torch.bfloat16, id="gfx1201-m512-bs256-bf16"
-        ),
-        pytest.param("gfx1201", 512, 64, torch.float16, None, id="gfx1201-m512-bs64-fp16-nobias"),
-        pytest.param(
-            "gfx1200", 64, 128, torch.bfloat16, torch.bfloat16, id="gfx1200-m64-bs128-canary"
-        ),
-    ],
+_RDNA4_GLUON_BASE_CASES = (
+    ("gfx1201-m9-bs64-bf16-nobias", "gfx1201", 9, 64, _BF16, None),
+    ("gfx1201-m16-bs128-fp16", "gfx1201", 16, 128, _FP16, _FP16),
+    ("gfx1201-m16-bs256-bf16-nobias", "gfx1201", 16, 256, _BF16, None),
+    ("gfx1201-m24-bs64-fp32", "gfx1201", 24, 64, _FP32, _FP32),
+    ("gfx1201-m32-bs256-bf16-fp32bias", "gfx1201", 32, 256, _BF16, _FP32),
+    ("gfx1201-m32-bs256-fp16", "gfx1201", 32, 256, _FP16, _FP16),
+    ("gfx1201-m48-bs256-fp16-nobias", "gfx1201", 48, 256, _FP16, None),
+    ("gfx1201-m64-bs128-bf16", "gfx1201", 64, 128, _BF16, _BF16),
+    ("gfx1201-m128-bs256-bf16", "gfx1201", 128, 256, _BF16, _BF16),
+    ("gfx1201-m256-bs64-bf16", "gfx1201", 256, 64, _BF16, _BF16),
+    ("gfx1201-m256-bs128-fp16-nobias", "gfx1201", 256, 128, _FP16, None),
+    ("gfx1201-m256-bs256-bf16-nobias", "gfx1201", 256, 256, _BF16, None),
+    ("gfx1201-m384-bs256-bf16", "gfx1201", 384, 256, _BF16, _BF16),
+    ("gfx1201-m384-bs64-fp16-nobias", "gfx1201", 384, 64, _FP16, None),
+    ("gfx1201-m512-bs128-bf16", "gfx1201", 512, 128, _BF16, _BF16),
+    ("gfx1201-m512-bs256-bf16", "gfx1201", 512, 256, _BF16, _BF16),
+    ("gfx1201-m512-bs64-fp16-nobias", "gfx1201", 512, 64, _FP16, None),
+    ("gfx1200-m64-bs128-canary", "gfx1200", 64, 128, _BF16, _BF16),
 )
-def test_trellis_rdna4_gluon_w8a8_compiles_without_spills(
-    arch: str,
-    rows: int,
-    block_size: int,
-    input_dtype: torch.dtype,
-    bias_dtype: torch.dtype | None,
-) -> None:
-    kernels = _compile_and_assert_zero_spills(
-        hip_target(arch),
-        rows=rows,
-        out_features=128,
-        input_features=block_size * 4,
-        block_size=block_size,
-        input_dtype=input_dtype,
-        bias_dtype=bias_dtype,
-        num_sms=32,
-    )
-    assert "gemm" in kernels
-    amdgcn = assert_amdgcn_clean(
-        kernels["gemm"], max_sgpr_spills=0, check_lds_only_fences=True, context=f"{arch} gemm"
-    )
-    assert "v_wmma_i32_16x16x16_iu8" in amdgcn
-    assert "v_mul_u32_u24" in amdgcn
-    assert "v_dot4_i32_i8" in amdgcn
-    assert "v_dot4_u32_u8" not in amdgcn
-    assert "v_perm_b32" in amdgcn
-    assert "v_alignbit_b32" in amdgcn
-    assert "v_rndne_f32" not in amdgcn
 
-
-@REQUIRES_LINUX_HIP
-@pytest.mark.parametrize(
-    (
-        "arch",
-        "rows",
-        "out_features",
-        "input_features",
-        "block_size",
-        "input_dtype",
-        "bias_dtype",
-        "expect_gluon_splitk",
-    ),
-    [
-        pytest.param(
-            "gfx1201",
-            8,
-            2048,
-            512,
-            256,
-            torch.bfloat16,
-            torch.bfloat16,
-            False,
-            id="gfx1201-m8-shallow-k-bs256-bf16",
-        ),
-        pytest.param(
-            "gfx1201",
-            8,
-            4096,
-            4096,
-            128,
-            torch.bfloat16,
-            torch.bfloat16,
-            False,
-            id="gfx1201-m8-wide-n-bs128-bf16",
-        ),
-        pytest.param(
-            "gfx1201",
-            16,
-            2048,
-            14336,
-            256,
-            torch.bfloat16,
-            torch.bfloat16,
-            True,
-            id="gfx1201-m16-splitk-bk256-bf16",
-        ),
-        pytest.param(
-            "gfx1201",
-            16,
-            2048,
-            14336,
-            256,
-            torch.float16,
-            None,
-            True,
-            id="gfx1201-m16-splitk-bk256-fp16-nobias",
-        ),
-        pytest.param(
-            "gfx1201",
-            32,
-            2048,
-            14336,
-            128,
-            torch.bfloat16,
-            torch.bfloat16,
-            True,
-            id="gfx1201-m32-splitk-nw8-bk128-bf16",
-        ),
-        pytest.param(
-            "gfx1201",
-            32,
-            2048,
-            14336,
-            256,
-            torch.float32,
-            torch.float32,
-            True,
-            id="gfx1201-m32-splitk-bk256-fp32",
-        ),
-        pytest.param(
-            "gfx1201",
-            256,
-            8192,
-            4096,
-            256,
-            torch.bfloat16,
-            torch.bfloat16,
-            False,
-            id="gfx1201-m256-highcta-bf16",
-        ),
-        pytest.param(
-            "gfx1201",
-            384,
-            4096,
-            4096,
-            256,
-            torch.bfloat16,
-            torch.bfloat16,
-            False,
-            id="gfx1201-m384-highcta-bf16",
-        ),
-        pytest.param(
-            "gfx1201",
-            512,
-            2048,
-            4096,
-            256,
-            torch.bfloat16,
-            torch.bfloat16,
-            False,
-            id="gfx1201-m512-smalln-bf16",
-        ),
-        pytest.param(
-            "gfx1201",
-            512,
-            8192,
-            4096,
-            256,
-            torch.bfloat16,
-            torch.bfloat16,
-            False,
-            id="gfx1201-m512-highcta-bf16",
-        ),
-        pytest.param(
-            "gfx1200",
-            16,
-            2048,
-            14336,
-            256,
-            torch.bfloat16,
-            torch.bfloat16,
-            True,
-            id="gfx1200-m16-splitk-canary",
-        ),
-    ],
+_RDNA4_GLUON_SPLITK_HIGHCTA_CASES = (
+    ("gfx1201-m8-shallow-k-bs256-bf16", "gfx1201", 8, 2048, 512, 256, _BF16, _BF16, False),
+    ("gfx1201-m8-wide-n-bs128-bf16", "gfx1201", 8, 4096, 4096, 128, _BF16, _BF16, False),
+    ("gfx1201-m16-splitk-bk256-bf16", "gfx1201", 16, 2048, 14336, 256, _BF16, _BF16, True),
+    ("gfx1201-m16-splitk-bk256-fp16-nobias", "gfx1201", 16, 2048, 14336, 256, _FP16, None, True),
+    ("gfx1201-m32-splitk-nw8-bk128-bf16", "gfx1201", 32, 2048, 14336, 128, _BF16, _BF16, True),
+    ("gfx1201-m32-splitk-bk256-fp32", "gfx1201", 32, 2048, 14336, 256, _FP32, _FP32, True),
+    ("gfx1201-m256-highcta-bf16", "gfx1201", 256, 8192, 4096, 256, _BF16, _BF16, False),
+    ("gfx1201-m384-highcta-bf16", "gfx1201", 384, 4096, 4096, 256, _BF16, _BF16, False),
+    ("gfx1201-m512-smalln-bf16", "gfx1201", 512, 2048, 4096, 256, _BF16, _BF16, False),
+    ("gfx1201-m512-highcta-bf16", "gfx1201", 512, 8192, 4096, 256, _BF16, _BF16, False),
+    ("gfx1200-m16-splitk-canary", "gfx1200", 16, 2048, 14336, 256, _BF16, _BF16, True),
 )
-def test_trellis_rdna4_gluon_w8a8_splitk_and_highcta_compile_without_spills(
-    arch: str,
-    rows: int,
-    out_features: int,
-    input_features: int,
-    block_size: int,
-    input_dtype: torch.dtype,
-    bias_dtype: torch.dtype | None,
-    expect_gluon_splitk: bool,
-) -> None:
-    kernels = _compile_and_assert_zero_spills(
-        hip_target(arch),
-        rows=rows,
-        out_features=out_features,
-        input_features=input_features,
-        block_size=block_size,
-        input_dtype=input_dtype,
-        bias_dtype=bias_dtype,
-        num_sms=32,
-    )
-    assert "gemm" in kernels
-    assert "gemm_reduce" not in kernels
-    assert_amdgcn_clean(
-        kernels["gemm"],
-        max_sgpr_spills=0,
-        check_lds_only_fences=True,
-        context=f"{arch} gemm",
-    )
-    gluon_asm = kernels["gemm"].asm["amdgcn"]
-    for instr in (
-        "v_wmma_i32_16x16x16_iu8",
-        "v_mul_u32_u24",
-        "v_dot4_i32_i8",
-        "v_alignbit_b32",
-    ):
-        assert instr in gluon_asm
-    assert ("global_atomic_add_u32" in gluon_asm) is expect_gluon_splitk
-    assert ("global_atomic_swap_b32" in gluon_asm) is expect_gluon_splitk
-    assert ("s_wait_storecnt 0x0" in gluon_asm) is expect_gluon_splitk
-    assert "v_dot4_u32_u8" not in gluon_asm
-    assert "v_rndne_f32" not in gluon_asm
-
-
-@pytest.mark.parametrize(
-    ("target", "rows", "block_size"),
-    [
-        pytest.param(hip_target(), 4, 256, marks=REQUIRES_LINUX_HIP, id="rdna4-m4"),
-        pytest.param(hip_target(), 513, 256, marks=REQUIRES_LINUX_HIP, id="rdna4-m513"),
-        pytest.param(hip_target(), 16, 32, marks=REQUIRES_LINUX_HIP, id="rdna4-bs32"),
-        pytest.param(cuda_target(120), 8, 256, id="sm120-m8"),
-        pytest.param(cuda_target(120), 257, 256, id="sm120-m257"),
-        pytest.param(cuda_target(120), 16, 32, id="sm120-bs32"),
-        pytest.param(cuda_target(120), 257, 64, id="sm120-m257-bs64"),
-        pytest.param(cuda_target(120), 257, 128, id="sm120-m257-bs128"),
-    ],
-)
-def test_trellis_gluon_w8a8_excludes_ineligible_configs(
-    target: GPUTarget,
-    rows: int,
-    block_size: int,
-) -> None:
-    kernels = _capture_compile_asts(
-        target,
-        rows=rows,
-        out_features=128,
-        input_features=block_size * 4,
-        block_size=block_size,
-        input_dtype=torch.bfloat16,
-        bias_dtype=torch.bfloat16,
-        num_sms=170 if target.backend == "cuda" else 64,
-    )
-    assert "gemm" not in kernels
-    assert "gemm_reduce" not in kernels
-
-
-@pytest.mark.parametrize(
-    "spec",
-    [
-        pytest.param(
-            (120, 9, 4096, 4096, 256, torch.bfloat16, None, True),
-            id="sm120-m9-bs256-splitk",
-        ),
-        pytest.param(
-            (120, 16, 128, 256, 64, torch.float16, torch.float16, False),
-            id="sm120-m16-bs64-unsplit-fp16",
-        ),
-        pytest.param(
-            (120, 32, 4096, 14336, 256, torch.bfloat16, torch.float32, True),
-            id="sm120-m32-bs256-splitk-fp32bias",
-        ),
-        pytest.param(
-            (120, 24, 128, 384, 128, torch.float32, torch.float32, False),
-            id="sm120-m24-bs128-unsplit-fp32",
-        ),
-        pytest.param(
-            (120, 48, 256, 768, 64, torch.float16, None, False),
-            id="sm120-m48-bs64-unsplit-fp16",
-        ),
-        pytest.param(
-            (120, 64, 5120, 14336, 256, torch.bfloat16, torch.bfloat16, True),
-            id="sm120-m64-bs256-splitk",
-        ),
-        pytest.param(
-            (120, 96, 4096, 14336, 256, torch.bfloat16, torch.float32, True),
-            id="sm120-m96-bs256-splitk",
-        ),
-        pytest.param(
-            (120, 128, 14336, 4096, 128, torch.float16, None, False),
-            id="sm120-m128-bs128-unsplit",
-        ),
-        pytest.param(
-            (120, 256, 14336, 4096, 64, torch.bfloat16, None, False),
-            id="sm120-m256-bs64-unsplit",
-        ),
-        pytest.param(
-            (120, 256, 14336, 4096, 128, torch.float16, None, False),
-            id="sm120-m256-bs128-unsplit",
-        ),
-        pytest.param(
-            (120, 256, 14336, 4096, 256, torch.float16, None, False),
-            id="sm120-m256-bs256-unsplit",
-        ),
-        # SM80/SM86/SM89/SM121 canaries covering Split-K and unsplit codegen.
-        pytest.param(
-            (80, 64, 5120, 14336, 256, torch.bfloat16, torch.bfloat16, True),
-            id="sm80-m64-bs256-splitk-canary",
-        ),
-        pytest.param(
-            (80, 256, 14336, 4096, 256, torch.bfloat16, torch.bfloat16, False),
-            id="sm80-m256-bs256-unsplit-canary",
-        ),
-        pytest.param(
-            (86, 64, 5120, 14336, 256, torch.bfloat16, torch.bfloat16, True),
-            id="sm86-m64-bs256-splitk-canary",
-        ),
-        pytest.param(
-            (89, 128, 14336, 4096, 128, torch.bfloat16, None, True),
-            id="sm89-m128-bs128-splitk-canary",
-        ),
-        pytest.param(
-            (120, 256, 2048, 16384, 256, torch.bfloat16, torch.bfloat16, True),
-            id="sm120-m256-bs256-splitk-tall-tile",
-        ),
-        pytest.param(
-            (121, 64, 5120, 14336, 256, torch.bfloat16, torch.bfloat16, True),
-            id="sm121-m64-bs256-splitk-canary",
-        ),
-    ],
-)
-def test_trellis_sm12x_gluon_w8a8_compiles_without_spills(
-    spec: tuple[int, int, int, int, int, torch.dtype, torch.dtype | None, bool],
-) -> None:
-    (
-        arch,
-        rows,
-        out_features,
-        input_features,
-        block_size,
-        input_dtype,
-        bias_dtype,
-        expect_gluon_splitk,
-    ) = spec
-    kernels = _compile_and_assert_zero_spills(
-        cuda_target(arch),
-        rows=rows,
-        out_features=out_features,
-        input_features=input_features,
-        block_size=block_size,
-        input_dtype=input_dtype,
-        bias_dtype=bias_dtype,
-        num_sms=170,
-    )
-    assert "gemm" in kernels
-    assert "gemm_reduce" not in kernels
-    ptx = kernels["gemm"].asm["ptx"]
-    assert ("atom.global.gpu.acq_rel.add" in ptx) is expect_gluon_splitk
-    assert ("atom.global.gpu.relaxed.exch" in ptx) is expect_gluon_splitk
-    assert "mma.sync.aligned" in ptx
-    assert "shfl.sync.idx.b32" in ptx
-    assert "dp4a.s32.s32" in ptx
-    assert "dp4a.s32.u32" not in ptx
-    assert "prmt.b32" in ptx
-    assert "cvt.rni.s32.f32" not in ptx
-    assert "shf.r.wrap.b32" in ptx
-    assert "cp.async" in ptx
-
-
-@pytest.mark.parametrize(
-    "spec",
-    [
-        pytest.param(
-            (120, 1, 512, 256, 64, torch.bfloat16, None, False, 2),
-            id="sm120-m1-bs64-warps_k2-nobias",
-        ),
-        pytest.param(
-            (120, 2, 14336, 4096, 64, torch.float16, torch.bfloat16, False, 1),
-            id="sm120-m2-bs64-fp16",
-        ),
-        pytest.param(
-            (120, 4, 1024, 16384, 64, torch.bfloat16, torch.float32, False, 4),
-            id="sm120-m4-bs64-warps_k4-fp32bias",
-        ),
-        pytest.param(
-            (120, 8, 1024, 4096, 64, torch.float32, torch.float32, False, 2),
-            id="sm120-m8-bs64-fp32-warps_k2",
-        ),
-        pytest.param(
-            (120, 1, 14336, 4096, 128, torch.bfloat16, torch.bfloat16, False, 1),
-            id="sm120-m1-bs128-unsplit-bf16",
-        ),
-        pytest.param(
-            (120, 3, 1024, 4096, 128, torch.float16, torch.float16, False, 4),
-            id="sm120-m3-bs128-warps_k4-fp16",
-        ),
-        pytest.param(
-            (120, 5, 77, 1024, 128, torch.bfloat16, None, False, 4),
-            id="sm120-m5-bs128-oddn-warps_k4",
-        ),
-        pytest.param(
-            (120, 1, 14336, 4096, 256, torch.bfloat16, None, False, 1),
-            id="sm120-m1-bs256-unsplit-nobias",
-        ),
-        pytest.param(
-            (120, 1, 14336, 4096, 256, torch.bfloat16, torch.bfloat16, False, 1),
-            id="sm120-m1-bs256-unsplit-bias",
-        ),
-        pytest.param(
-            (120, 1, 2048, 4096, 256, torch.bfloat16, None, False, 2),
-            id="sm120-m1-bs256-warps_k2-outproj",
-        ),
-        pytest.param(
-            (120, 1, 4096, 4096, 256, torch.bfloat16, None, False, 1),
-            id="sm120-m1-bs256-warps_n2-medn",
-        ),
-        pytest.param(
-            (120, 1, 14336, 8192, 256, torch.bfloat16, None, False, 1),
-            id="sm120-m1-bs256-warps_n2-rpw2-wide",
-        ),
-        pytest.param(
-            (120, 4, 14336, 4096, 256, torch.bfloat16, None, False, 1),
-            id="sm120-m4-bs256-warps_n2-rpw2-wide",
-        ),
-        pytest.param(
-            (120, 1, 256, 8192, 256, torch.bfloat16, None, False, 8),
-            id="sm120-m1-bs256-warps_k8-tinyn",
-        ),
-        pytest.param(
-            (120, 1, 64, 16384, 256, torch.bfloat16, None, False, 16),
-            id="sm120-m1-bs256-warps_k16-tinyn",
-        ),
-        pytest.param(
-            (120, 1, 256, 7168, 256, torch.bfloat16, None, False, 4),
-            id="sm120-m1-bs256-warps_k4-nonpow2k",
-        ),
-        pytest.param(
-            (120, 1, 64, 65536, 256, torch.bfloat16, None, False, 16),
-            id="sm120-m1-bs256-warps_k16-unsplit",
-        ),
-        pytest.param(
-            (120, 2, 64, 65536, 256, torch.bfloat16, None, True, 8),
-            id="sm120-m2-bs256-warps_k8-splitk",
-        ),
-        pytest.param(
-            (120, 4, 256, 32768, 256, torch.bfloat16, torch.bfloat16, True, 8),
-            id="sm120-m4-bs256-warps_k8-splitk-bias-maxnreg64",
-        ),
-        pytest.param(
-            (120, 8, 256, 16384, 128, torch.bfloat16, torch.bfloat16, True, 4),
-            id="sm120-m8-bs128-splitk-bias-maxnreg96",
-        ),
-        pytest.param(
-            (120, 2, 1024, 8192, 256, torch.float16, torch.float16, False, 4),
-            id="sm120-m2-bs256-warps_k4-fp16",
-        ),
-        pytest.param(
-            (120, 4, 1024, 8192, 256, torch.float32, torch.float32, False, 4),
-            id="sm120-m4-bs256-warps_k4-fp32",
-        ),
-        pytest.param(
-            (120, 8, 1024, 8192, 256, torch.bfloat16, torch.float32, False, 2),
-            id="sm120-m8-bs256-warps_k2",
-        ),
-        pytest.param(
-            (120, 8, 77, 512, 256, torch.bfloat16, torch.bfloat16, False, 1),
-            id="sm120-m8-bs256-oddn-bf16",
-        ),
-        # SM80/SM86/SM89/SM121 canaries covering zero-spill warps_k, warps_n=2, and Split-K GEMV.
-        pytest.param(
-            (80, 1, 256, 8192, 256, torch.bfloat16, torch.bfloat16, False, 8),
-            id="sm80-m1-bs256-warps_k8-canary",
-        ),
-        pytest.param(
-            (80, 4, 64, 65536, 256, torch.bfloat16, torch.bfloat16, True, 16),
-            id="sm80-m4-bs256-warps_k16-splitk-canary",
-        ),
-        pytest.param(
-            (86, 8, 256, 8192, 256, torch.bfloat16, None, False, 4),
-            id="sm86-m8-bs256-warps_k4-canary",
-        ),
-        pytest.param(
-            (89, 8, 1024, 4096, 128, torch.bfloat16, torch.bfloat16, False, 2),
-            id="sm89-m8-bs128-warps_k2-canary",
-        ),
-        pytest.param(
-            (121, 1, 256, 8192, 256, torch.bfloat16, torch.bfloat16, False, 8),
-            id="sm121-m1-bs256-warps_k8-canary",
-        ),
-    ],
-)
-def test_trellis_sm12x_w8a8_gemv_compiles_without_spills(
-    spec: tuple[int, int, int, int, int, torch.dtype, torch.dtype | None, bool, int],
-) -> None:
-    (
-        arch,
-        rows,
-        out_features,
-        input_features,
-        block_size,
-        input_dtype,
-        bias_dtype,
-        expect_splitk_canary,
-        expect_warps_k_canary,
-    ) = spec
-    planned = _plan_nvidia_gemv(
-        AcceleratorTarget("cuda", f"sm{arch}"),
-        170,
-        rows,
-        out_features=out_features,
-        in_features=input_features,
-        block_size=block_size,
-        has_bias=bias_dtype is not None,
-    )
-    assert planned is not None
-    if expect_splitk_canary:
-        assert planned.split_k > 1
-    if expect_warps_k_canary == 1 and out_features >= 12288:
-        assert planned.warps_k == 1
-    elif expect_warps_k_canary >= 8:
-        assert planned.warps_k >= 8
-
-    kernels = _compile_and_assert_zero_spills(
-        cuda_target(arch),
-        rows=rows,
-        out_features=out_features,
-        input_features=input_features,
-        block_size=block_size,
-        input_dtype=input_dtype,
-        bias_dtype=bias_dtype,
-        num_sms=170,
-    )
-    assert "gemv" in kernels
-    assert "gemv_fp16" not in kernels
-    assert "gemv_reduce" not in kernels
-    ptx = kernels["gemv"].asm["ptx"]
-    is_splitk = planned.split_k > 1
-    assert ("atom.global.gpu.acq_rel.add" in ptx) is is_splitk
-    assert ("atom.global.gpu.relaxed.exch" in ptx) is is_splitk
-    if planned.warps_k == 1 and not is_splitk:
-        assert kernels["gemv"].metadata.shared == 0
-        assert ".shared" not in ptx
-        assert "bar.sync" not in ptx
-    else:
-        if planned.warps_k > 1 and not is_splitk:
-            assert kernels["gemv"].metadata.shared == 4 * planned.warps_k * planned.rows_per_warp
-        assert "bar.sync" in ptx
-    assert "shfl.sync.idx.b32" in ptx
-    assert "dp4a.s32.s32" in ptx
-    assert "dp4a.s32.u32" not in ptx
-    assert "prmt.b32" in ptx
-    assert "cvt.rni.s32.f32" not in ptx
-    assert "shf.r.wrap.b32" in ptx
-    assert ("griddepcontrol.wait" in ptx) is (arch >= 100)
-    if block_size == 256:
-        assert "ld.global.cs.v2.u32" in ptx
-        assert "ld.global.cs.u32" not in ptx
 
 
 @REQUIRES_LINUX_HIP
@@ -1310,101 +564,267 @@ def test_trellis_sm12x_w8a8_gemv_compiles_without_spills(
         "expect_splitk",
     ),
     [
-        pytest.param(
-            "gfx1201", 1, 512, 512, 256, torch.bfloat16, torch.bfloat16, False, id="m1-bs256-bf16"
+        *(
+            pytest.param(arch, rows, 128, bs * 4, bs, in_dt, b_dt, None, id=cid)
+            for cid, arch, rows, bs, in_dt, b_dt in _RDNA4_GLUON_BASE_CASES
         ),
-        pytest.param(
-            "gfx1201",
-            2,
-            129,
-            256,
-            16,
-            torch.float16,
-            None,
-            False,
-            id="m2-oddn-bs16-fp16-nobias",
-        ),
-        pytest.param(
-            "gfx1201",
-            3,
-            256,
-            512,
-            64,
-            torch.bfloat16,
-            torch.float32,
-            False,
-            id="m3-bs64-bf16-fp32bias",
-        ),
-        pytest.param(
-            "gfx1201", 4, 256, 384, 128, torch.float16, torch.float16, False, id="m4-bs128-fp16"
-        ),
-        pytest.param(
-            "gfx1201",
-            4,
-            256,
-            2688,
-            128,
-            torch.bfloat16,
-            torch.bfloat16,
-            False,
-            id="m4-2688-bs128-bf16",
-        ),
-        pytest.param(
-            "gfx1201",
-            2,
-            77,
-            512,
-            32,
-            torch.float32,
-            None,
-            False,
-            id="m2-oddn-bs32-fp32-nobias",
-        ),
-        pytest.param(
-            "gfx1201",
-            4,
-            8192,
-            512,
-            256,
-            torch.bfloat16,
-            torch.bfloat16,
-            False,
-            id="m4-n8192-bs256-nw2-bf16",
-        ),
-        pytest.param(
-            "gfx1201",
-            8,
-            512,
-            1024,
-            256,
-            torch.bfloat16,
-            torch.bfloat16,
-            False,
-            id="m8-n512-k1024-bs256-nw2-bf16",
-        ),
-        pytest.param(
-            "gfx1201",
-            4,
-            65,
-            65536,
-            256,
-            torch.bfloat16,
-            torch.float32,
-            True,
-            id="m4-n65-k65536-splitk",
-        ),
-        pytest.param(
-            "gfx1200",
-            4,
-            65,
-            65536,
-            256,
-            torch.bfloat16,
-            torch.float32,
-            True,
-            id="gfx1200-splitk-canary",
-        ),
+        *_id_params(_RDNA4_GLUON_SPLITK_HIGHCTA_CASES),
     ],
+)
+def test_trellis_rdna4_gluon_w8a8_compiles_without_spills(
+    arch: str,
+    rows: int,
+    out_features: int,
+    input_features: int,
+    block_size: int,
+    input_dtype: torch.dtype,
+    bias_dtype: torch.dtype | None,
+    expect_splitk: bool | None,
+) -> None:
+    kernels = _compile_zero_spills(
+        hip_target(arch),
+        rows=rows,
+        out_features=out_features,
+        input_features=input_features,
+        block_size=block_size,
+        input_dtype=input_dtype,
+        bias_dtype=bias_dtype,
+        num_sms=32,
+    )
+    assert "gemm" in kernels
+    amdgcn = assert_amdgcn_clean(
+        kernels["gemm"], max_sgpr_spills=0, check_lds_only_fences=True, context=f"{arch} gemm"
+    )
+    required = [
+        "v_wmma_i32_16x16x16_iu8",
+        "v_mul_u32_u24",
+        "v_dot4_i32_i8",
+        "v_alignbit_b32",
+    ]
+    if expect_splitk is None:
+        required.append("v_perm_b32")
+    else:
+        assert "gemm_reduce" not in kernels
+        for instr in ("global_atomic_add_u32", "global_atomic_swap_b32", "s_wait_storecnt 0x0"):
+            assert (instr in amdgcn) is expect_splitk
+    _assert_instrs(amdgcn, required=required, forbidden=("v_dot4_u32_u8", "v_rndne_f32"))
+
+
+@pytest.mark.parametrize(
+    ("target", "rows", "block_size", "excluded_key"),
+    [
+        _target_param("gfx1201", 4, 256, "gemm", cid="gemm-m4"),
+        _target_param("gfx1201", 513, 256, "gemm", cid="gemm-m513"),
+        _target_param("gfx1201", 16, 32, "gemm", cid="gemm-bs32"),
+        _target_param(120, 8, 256, "gemm", cid="gemm-m8"),
+        _target_param(120, 257, 256, "gemm", cid="gemm-m257"),
+        _target_param(120, 16, 32, "gemm", cid="gemm-bs32"),
+        _target_param(120, 257, 64, "gemm", cid="gemm-m257-bs64"),
+        _target_param(120, 257, 128, "gemm", cid="gemm-m257-bs128"),
+        _target_param("gfx1201", 9, 256, "gemv", cid="gemv-m9"),
+        _target_param(120, 2, 32, "gemv", cid="gemv-bs32"),
+        _target_param(120, 9, 256, "gemv", cid="gemv-m9"),
+    ],
+)
+def test_trellis_excludes_ineligible_configs(
+    target: GPUTarget, rows: int, block_size: int, excluded_key: str
+) -> None:
+    kernels = _capture_compile_asts(
+        target,
+        rows=rows,
+        out_features=128,
+        input_features=block_size * 4,
+        block_size=block_size,
+        bias_dtype=_BF16,
+        num_sms=170 if target.backend == "cuda" else 64,
+    )
+    assert excluded_key not in kernels
+    assert f"{excluded_key}_reduce" not in kernels
+
+
+_SM12X_GLUON_CASES = (
+    ("sm120-m9-bs256-splitk", 120, 9, 4096, 4096, 256, _BF16, None, True),
+    ("sm120-m16-bs64-unsplit-fp16", 120, 16, 128, 256, 64, _FP16, _FP16, False),
+    ("sm120-m32-bs256-splitk-fp32bias", 120, 32, 4096, 14336, 256, _BF16, _FP32, True),
+    ("sm120-m24-bs128-unsplit-fp32", 120, 24, 128, 384, 128, _FP32, _FP32, False),
+    ("sm120-m48-bs64-unsplit-fp16", 120, 48, 256, 768, 64, _FP16, None, False),
+    ("sm120-m64-bs256-splitk", 120, 64, 5120, 14336, 256, _BF16, _BF16, True),
+    ("sm120-m96-bs256-splitk", 120, 96, 4096, 14336, 256, _BF16, _FP32, True),
+    ("sm120-m128-bs128-unsplit", 120, 128, 14336, 4096, 128, _FP16, None, False),
+    ("sm120-m256-bs64-unsplit", 120, 256, 14336, 4096, 64, _BF16, None, False),
+    ("sm120-m256-bs128-unsplit", 120, 256, 14336, 4096, 128, _FP16, None, False),
+    ("sm120-m256-bs256-unsplit", 120, 256, 14336, 4096, 256, _FP16, None, False),
+    ("sm80-m64-bs256-splitk-canary", 80, 64, 5120, 14336, 256, _BF16, _BF16, True),
+    ("sm80-m256-bs256-unsplit-canary", 80, 256, 14336, 4096, 256, _BF16, _BF16, False),
+    ("sm86-m64-bs256-splitk-canary", 86, 64, 5120, 14336, 256, _BF16, _BF16, True),
+    ("sm89-m128-bs128-splitk-canary", 89, 128, 14336, 4096, 128, _BF16, None, True),
+    ("sm120-m256-bs256-splitk-tall-tile", 120, 256, 2048, 16384, 256, _BF16, _BF16, True),
+    ("sm121-m64-bs256-splitk-canary", 121, 64, 5120, 14336, 256, _BF16, _BF16, True),
+)
+
+
+@pytest.mark.parametrize(
+    "spec", [pytest.param(case[1:], id=case[0]) for case in _SM12X_GLUON_CASES]
+)
+def test_trellis_sm12x_gluon_w8a8_compiles_without_spills(
+    spec: tuple[int, int, int, int, int, torch.dtype, torch.dtype | None, bool],
+) -> None:
+    arch, rows, out_f, in_f, bs, in_dt, b_dt, expect_splitk = spec
+    kernels = _compile_zero_spills(
+        cuda_target(arch),
+        rows=rows,
+        out_features=out_f,
+        input_features=in_f,
+        block_size=bs,
+        input_dtype=in_dt,
+        bias_dtype=b_dt,
+        num_sms=170,
+    )
+    assert "gemm" in kernels
+    assert "gemm_reduce" not in kernels
+    ptx = kernels["gemm"].asm["ptx"]
+    assert ("atom.global.gpu.acq_rel.add" in ptx) is expect_splitk
+    assert ("atom.global.gpu.relaxed.exch" in ptx) is expect_splitk
+    _assert_instrs(
+        ptx,
+        required=(
+            "mma.sync.aligned",
+            "shfl.sync.idx.b32",
+            "dp4a.s32.s32",
+            "prmt.b32",
+            "shf.r.wrap.b32",
+            "cp.async",
+        ),
+        forbidden=("dp4a.s32.u32", "cvt.rni.s32.f32"),
+    )
+
+
+_SM12X_GEMV_CASES = (
+    ("sm120-m1-bs64-warps_k2-nobias", 120, 1, 512, 256, 64, _BF16, None, False, 2),
+    ("sm120-m2-bs64-fp16", 120, 2, 14336, 4096, 64, _FP16, _BF16, False, 1),
+    ("sm120-m4-bs64-warps_k4-fp32bias", 120, 4, 1024, 16384, 64, _BF16, _FP32, False, 4),
+    ("sm120-m8-bs64-fp32-warps_k2", 120, 8, 1024, 4096, 64, _FP32, _FP32, False, 2),
+    ("sm120-m1-bs128-unsplit-bf16", 120, 1, 14336, 4096, 128, _BF16, _BF16, False, 1),
+    ("sm120-m3-bs128-warps_k4-fp16", 120, 3, 1024, 4096, 128, _FP16, _FP16, False, 4),
+    ("sm120-m5-bs128-oddn-warps_k4", 120, 5, 77, 1024, 128, _BF16, None, False, 4),
+    ("sm120-m1-bs256-unsplit-nobias", 120, 1, 14336, 4096, 256, _BF16, None, False, 1),
+    ("sm120-m1-bs256-unsplit-bias", 120, 1, 14336, 4096, 256, _BF16, _BF16, False, 1),
+    ("sm120-m1-bs256-warps_k2-outproj", 120, 1, 2048, 4096, 256, _BF16, None, False, 2),
+    ("sm120-m1-bs256-warps_n2-medn", 120, 1, 4096, 4096, 256, _BF16, None, False, 1),
+    ("sm120-m1-bs256-warps_n2-rpw2-wide", 120, 1, 14336, 8192, 256, _BF16, None, False, 1),
+    ("sm120-m4-bs256-warps_n2-rpw2-wide", 120, 4, 14336, 4096, 256, _BF16, None, False, 1),
+    ("sm120-m1-bs256-warps_k8-tinyn", 120, 1, 256, 8192, 256, _BF16, None, False, 8),
+    ("sm120-m1-bs256-warps_k16-tinyn", 120, 1, 64, 16384, 256, _BF16, None, False, 16),
+    ("sm120-m1-bs256-warps_k4-nonpow2k", 120, 1, 256, 7168, 256, _BF16, None, False, 4),
+    ("sm120-m1-bs256-warps_k16-unsplit", 120, 1, 64, 65536, 256, _BF16, None, False, 16),
+    ("sm120-m2-bs256-warps_k8-splitk", 120, 2, 64, 65536, 256, _BF16, None, True, 8),
+    (
+        "sm120-m4-bs256-warps_k8-splitk-bias-maxnreg64",
+        120,
+        4,
+        256,
+        32768,
+        256,
+        _BF16,
+        _BF16,
+        True,
+        8,
+    ),
+    ("sm120-m8-bs128-splitk-bias-maxnreg96", 120, 8, 256, 16384, 128, _BF16, _BF16, True, 4),
+    ("sm120-m2-bs256-warps_k4-fp16", 120, 2, 1024, 8192, 256, _FP16, _FP16, False, 4),
+    ("sm120-m4-bs256-warps_k4-fp32", 120, 4, 1024, 8192, 256, _FP32, _FP32, False, 4),
+    ("sm120-m8-bs256-warps_k2", 120, 8, 1024, 8192, 256, _BF16, _FP32, False, 2),
+    ("sm120-m8-bs256-oddn-bf16", 120, 8, 77, 512, 256, _BF16, _BF16, False, 1),
+    ("sm80-m1-bs256-warps_k8-canary", 80, 1, 256, 8192, 256, _BF16, _BF16, False, 8),
+    ("sm80-m4-bs256-warps_k16-splitk-canary", 80, 4, 64, 65536, 256, _BF16, _BF16, True, 16),
+    ("sm86-m8-bs256-warps_k4-canary", 86, 8, 256, 8192, 256, _BF16, None, False, 4),
+    ("sm89-m8-bs128-warps_k2-canary", 89, 8, 1024, 4096, 128, _BF16, _BF16, False, 2),
+    ("sm121-m1-bs256-warps_k8-canary", 121, 1, 256, 8192, 256, _BF16, _BF16, False, 8),
+)
+
+
+@pytest.mark.parametrize("spec", [pytest.param(case[1:], id=case[0]) for case in _SM12X_GEMV_CASES])
+def test_trellis_sm12x_w8a8_gemv_compiles_without_spills(
+    spec: tuple[int, int, int, int, int, torch.dtype, torch.dtype | None, bool, int],
+) -> None:
+    arch, rows, out_f, in_f, bs, in_dt, b_dt, expect_sk, expect_wk = spec
+    planned = plan_nvidia_gemv(
+        AcceleratorTarget("cuda", f"sm{arch}"),
+        170,
+        rows,
+        out_features=out_f,
+        in_features=in_f,
+        block_size=bs,
+        has_bias=b_dt is not None,
+    )
+    assert planned is not None
+    if expect_sk:
+        assert planned.split_k > 1
+    if expect_wk == 1 and out_f >= 12288:
+        assert planned.warps_k == 1
+    elif expect_wk >= 8:
+        assert planned.warps_k >= 8
+
+    kernels = _compile_zero_spills(
+        cuda_target(arch),
+        rows=rows,
+        out_features=out_f,
+        input_features=in_f,
+        block_size=bs,
+        input_dtype=in_dt,
+        bias_dtype=b_dt,
+        num_sms=170,
+    )
+    assert "gemv" in kernels
+    assert "gemv_fp16" not in kernels
+    assert "gemv_reduce" not in kernels
+    ptx = kernels["gemv"].asm["ptx"]
+    is_splitk = planned.split_k > 1
+    assert ("atom.global.gpu.acq_rel.add" in ptx) is is_splitk
+    assert ("atom.global.gpu.relaxed.exch" in ptx) is is_splitk
+    if planned.warps_k == 1 and not is_splitk:
+        assert kernels["gemv"].metadata.shared == 0
+        _assert_instrs(ptx, forbidden=(".shared", "bar.sync"))
+    else:
+        if planned.warps_k > 1 and not is_splitk:
+            assert kernels["gemv"].metadata.shared == 4 * planned.warps_k * planned.rows_per_warp
+        assert "bar.sync" in ptx
+    _assert_instrs(
+        ptx,
+        required=("shfl.sync.idx.b32", "dp4a.s32.s32", "prmt.b32", "shf.r.wrap.b32"),
+        forbidden=("dp4a.s32.u32", "cvt.rni.s32.f32"),
+    )
+    assert ("griddepcontrol.wait" in ptx) is (arch >= 100)
+    if bs == 256:
+        _assert_instrs(ptx, required=("ld.global.cs.v2.u32",), forbidden=("ld.global.cs.u32",))
+
+
+@REQUIRES_LINUX_HIP
+@pytest.mark.parametrize(
+    (
+        "arch",
+        "rows",
+        "out_features",
+        "input_features",
+        "block_size",
+        "input_dtype",
+        "bias_dtype",
+        "expect_splitk",
+    ),
+    _id_params(
+        (
+            ("m1-bs256-bf16", "gfx1201", 1, 512, 512, 256, _BF16, _BF16, False),
+            ("m2-oddn-bs16-fp16-nobias", "gfx1201", 2, 129, 256, 16, _FP16, None, False),
+            ("m3-bs64-bf16-fp32bias", "gfx1201", 3, 256, 512, 64, _BF16, _FP32, False),
+            ("m4-bs128-fp16", "gfx1201", 4, 256, 384, 128, _FP16, _FP16, False),
+            ("m4-2688-bs128-bf16", "gfx1201", 4, 256, 2688, 128, _BF16, _BF16, False),
+            ("m2-oddn-bs32-fp32-nobias", "gfx1201", 2, 77, 512, 32, _FP32, None, False),
+            ("m4-n8192-bs256-nw2-bf16", "gfx1201", 4, 8192, 512, 256, _BF16, _BF16, False),
+            ("m8-n512-k1024-bs256-nw2-bf16", "gfx1201", 8, 512, 1024, 256, _BF16, _BF16, False),
+            ("m4-n65-k65536-splitk", "gfx1201", 4, 65, 65536, 256, _BF16, _FP32, True),
+            ("gfx1200-splitk-canary", "gfx1200", 4, 65, 65536, 256, _BF16, _FP32, True),
+        )
+    ),
 )
 def test_trellis_rdna4_int8_gemv_compiles_without_spills(
     arch: str,
@@ -1416,7 +836,7 @@ def test_trellis_rdna4_int8_gemv_compiles_without_spills(
     bias_dtype: torch.dtype | None,
     expect_splitk: bool,
 ) -> None:
-    kernels = _compile_and_assert_zero_spills(
+    kernels = _compile_zero_spills(
         hip_target(arch),
         rows=rows,
         out_features=out_features,
@@ -1430,94 +850,37 @@ def test_trellis_rdna4_int8_gemv_compiles_without_spills(
     assert "gemv" in kernels
     assert "gemv_reduce" not in kernels
     amdgcn = assert_amdgcn_clean(kernels["gemv"], max_sgpr_spills=0, context=f"{arch} gemv")
-    lds = re.search(r"\.group_segment_fixed_size:\s*(\d+)", amdgcn)
-    assert lds is not None
-    assert int(lds.group(1)) == 0
-    assert ("global_atomic_add_u32" in amdgcn) == expect_splitk
-    assert ("global_atomic_swap_b32" in amdgcn) == expect_splitk
-    assert ("s_wait_storecnt 0x0" in amdgcn) == expect_splitk
-    assert "v_dot4_i32_i8" in amdgcn
-    assert "v_dot4_u32_u8" not in amdgcn
-    assert "ds_bpermute_b32" in amdgcn
-    assert "v_mul_u32_u24" in amdgcn
-    assert "v_perm_b32" in amdgcn
-    assert "v_rndne_f32" not in amdgcn
-
-
-@pytest.mark.parametrize(
-    ("target", "rows", "input_dtype", "block_size"),
-    [
-        pytest.param(
-            hip_target(),
-            9,
-            torch.bfloat16,
-            256,
-            marks=REQUIRES_LINUX_HIP,
-            id="rdna4-m9",
-        ),
-        pytest.param(cuda_target(120), 2, torch.bfloat16, 32, id="sm120-bs32"),
-        pytest.param(cuda_target(120), 9, torch.bfloat16, 256, id="sm120-m9"),
-    ],
-)
-def test_trellis_gemv_excludes_ineligible_configs(
-    target: GPUTarget,
-    rows: int,
-    input_dtype: torch.dtype,
-    block_size: int,
-) -> None:
-    kernels = _capture_compile_asts(
-        target,
-        rows=rows,
-        out_features=128,
-        input_features=block_size * 4,
-        block_size=block_size,
-        input_dtype=input_dtype,
-        bias_dtype=input_dtype,
-        num_sms=170 if target.backend == "cuda" else 64,
+    _assert_zero_lds(amdgcn)
+    for instr in ("global_atomic_add_u32", "global_atomic_swap_b32", "s_wait_storecnt 0x0"):
+        assert (instr in amdgcn) == expect_splitk
+    _assert_instrs(
+        amdgcn,
+        required=("v_dot4_i32_i8", "ds_bpermute_b32", "v_mul_u32_u24", "v_perm_b32"),
+        forbidden=("v_dot4_u32_u8", "v_rndne_f32"),
     )
-    assert "gemv" not in kernels
-    assert "gemv_reduce" not in kernels
 
 
 @REQUIRES_LINUX_HIP
 @pytest.mark.parametrize(
     ("arch", "rows", "out_features", "in_features", "dtype", "bias_dtype"),
-    [
-        pytest.param("gfx1201", 1, 2048, 4096, torch.bfloat16, None, id="out-proj-m1-bf16"),
-        pytest.param(
-            "gfx1201", 2, 2048, 4096, torch.bfloat16, torch.bfloat16, id="out-proj-m2-bf16-bias"
-        ),
-        pytest.param(
-            "gfx1201", 4, 2048, 4096, torch.bfloat16, torch.float32, id="out-proj-m4-bf16-fp32bias"
-        ),
-        pytest.param("gfx1201", 5, 2048, 4096, torch.bfloat16, None, id="out-proj-m5-bf16"),
-        pytest.param(
-            "gfx1201", 6, 2048, 4096, torch.bfloat16, torch.bfloat16, id="out-proj-m6-bf16-bias"
-        ),
-        pytest.param(
-            "gfx1201", 8, 2048, 4096, torch.bfloat16, torch.float32, id="out-proj-m8-bf16-fp32bias"
-        ),
-        pytest.param(
-            "gfx1201", 1, 4096, 2048, torch.float16, torch.float16, id="k2048-n4096-m1-fp16"
-        ),
-        pytest.param(
-            "gfx1201", 4, 6144, 2048, torch.float32, torch.float32, id="k2048-n6144-m4-fp32"
-        ),
-        pytest.param(
-            "gfx1201", 6, 6144, 2048, torch.bfloat16, torch.bfloat16, id="k2048-n6144-m6-bf16"
-        ),
-        pytest.param(
-            "gfx1201", 8, 1024, 2048, torch.float16, torch.float16, id="k2048-n1024-m8-fp16"
-        ),
-        pytest.param("gfx1201", 4, 2048, 1024, torch.bfloat16, None, id="k1024-n2048-m4-bf16"),
-        pytest.param(
-            "gfx1201", 6, 2048, 1024, torch.bfloat16, torch.bfloat16, id="k1024-n2048-m6-bf16"
-        ),
-        pytest.param("gfx1201", 8, 2048, 1024, torch.bfloat16, None, id="k1024-n2048-m8-bf16"),
-        pytest.param(
-            "gfx1200", 4, 2048, 4096, torch.bfloat16, torch.float32, id="gfx1200-fused-canary"
-        ),
-    ],
+    _id_params(
+        (
+            ("out-proj-m1-bf16", "gfx1201", 1, 2048, 4096, _BF16, None),
+            ("out-proj-m2-bf16-bias", "gfx1201", 2, 2048, 4096, _BF16, _BF16),
+            ("out-proj-m4-bf16-fp32bias", "gfx1201", 4, 2048, 4096, _BF16, _FP32),
+            ("out-proj-m5-bf16", "gfx1201", 5, 2048, 4096, _BF16, None),
+            ("out-proj-m6-bf16-bias", "gfx1201", 6, 2048, 4096, _BF16, _BF16),
+            ("out-proj-m8-bf16-fp32bias", "gfx1201", 8, 2048, 4096, _BF16, _FP32),
+            ("k2048-n4096-m1-fp16", "gfx1201", 1, 4096, 2048, _FP16, _FP16),
+            ("k2048-n6144-m4-fp32", "gfx1201", 4, 6144, 2048, _FP32, _FP32),
+            ("k2048-n6144-m6-bf16", "gfx1201", 6, 6144, 2048, _BF16, _BF16),
+            ("k2048-n1024-m8-fp16", "gfx1201", 8, 1024, 2048, _FP16, _FP16),
+            ("k1024-n2048-m4-bf16", "gfx1201", 4, 2048, 1024, _BF16, None),
+            ("k1024-n2048-m6-bf16", "gfx1201", 6, 2048, 1024, _BF16, _BF16),
+            ("k1024-n2048-m8-bf16", "gfx1201", 8, 2048, 1024, _BF16, None),
+            ("gfx1200-fused-canary", "gfx1200", 4, 2048, 4096, _BF16, _FP32),
+        )
+    ),
 )
 def test_rdna4_fused_rotquant_gemv_offline_compile_zero_spills(
     arch: str,
@@ -1527,9 +890,8 @@ def test_rdna4_fused_rotquant_gemv_offline_compile_zero_spills(
     dtype: torch.dtype,
     bias_dtype: torch.dtype | None,
 ) -> None:
-    target = hip_target(arch)
-    kernels = _compile_and_assert_zero_spills(
-        target,
+    kernels = _compile_zero_spills(
+        hip_target(arch),
         rows=rows,
         out_features=out_features,
         input_features=in_features,
@@ -1540,203 +902,53 @@ def test_rdna4_fused_rotquant_gemv_offline_compile_zero_spills(
         only_fns={"trellis_fused_rotquant_gemv_amd_kernel"},
     )
     assert "gemv_fused" in kernels
-    amdgcn = kernels["gemv_fused"].asm["amdgcn"]
-    assert "v_dot4_i32_i8" in amdgcn
-    assert "ds_bpermute_b32" in amdgcn
+    _assert_instrs(
+        kernels["gemv_fused"].asm["amdgcn"], required=("v_dot4_i32_i8", "ds_bpermute_b32")
+    )
 
 
-def test_rdna4_fused_rotquant_gemv_policy_exclusions() -> None:
-    target = hip_target()
-    # Huge N (lm_head), M > 8, non-256 block_size, and unsupported K fall back to prepared GEMV.
-    for rows, out_f, in_f, bs in (
-        (1, 248320, 2048, 256),
-        (9, 2048, 4096, 256),
-        (1, 2048, 4096, 128),
-        (1, 2048, 512, 256),
-        (1, 2048, 8192, 256),
-    ):
-        kernels = _capture_compile_asts(
-            target,
-            rows=rows,
-            out_features=out_f,
-            input_features=in_f,
-            block_size=bs,
-            input_dtype=torch.bfloat16,
-            num_sms=64,
-        )
-        assert "gemv_fused" not in kernels, (rows, out_f, in_f, bs)
-
-
-_RDNA4_MULTIWARP_CASES: list[
-    tuple[str, int, int, int, torch.dtype, torch.dtype | None, int, str]
-] = [
-    ("splitk-256x8192-m1-bf16", 1, 256, 8192, torch.bfloat16, None, 1, "gemv_multiwarp"),
-    (
-        "splitk-256x8192-m4-fp32bias",
-        4,
-        256,
-        8192,
-        torch.bfloat16,
-        torch.float32,
-        1,
-        "gemv_multiwarp",
-    ),
-    ("splitk-256x8192-m6-bf16", 6, 256, 8192, torch.bfloat16, torch.bfloat16, 1, "gemv_multiwarp"),
-    (
-        "splitk-256x8192-m8-fp32bias",
-        8,
-        256,
-        8192,
-        torch.bfloat16,
-        torch.float32,
-        1,
-        "gemv_multiwarp",
-    ),
-    (
-        "splitk-256x4096-m1-fp16bias",
-        1,
-        256,
-        4096,
-        torch.float16,
-        torch.float16,
-        1,
-        "gemv_multiwarp",
-    ),
-    ("splitk-256x3072-bpw3-m1", 1, 256, 3072, torch.bfloat16, None, 1, "gemv_multiwarp"),
-    (
-        "splitk-256x16384-wk16-m1",
-        1,
-        256,
-        16384,
-        torch.bfloat16,
-        torch.bfloat16,
-        1,
-        "gemv_multiwarp",
-    ),
-    ("lds-r1-2048x4096-m1", 1, 2048, 4096, torch.bfloat16, None, 1, "gemv_multiwarp"),
-    (
-        "lds-r1-2048x4096-m4-fp32bias",
-        4,
-        2048,
-        4096,
-        torch.bfloat16,
-        torch.float32,
-        1,
-        "gemv_multiwarp",
-    ),
-    ("lds-r1-2048x4096-m5", 5, 2048, 4096, torch.bfloat16, None, 1, "gemv_multiwarp"),
-    (
-        "lds-r1-2048x4096-m6-bias",
-        6,
-        2048,
-        4096,
-        torch.bfloat16,
-        torch.bfloat16,
-        1,
-        "gemv_multiwarp",
-    ),
-    (
-        "lds-r1-2048x4096-m8-fp32bias",
-        8,
-        2048,
-        4096,
-        torch.bfloat16,
-        torch.float32,
-        1,
-        "gemv_multiwarp",
-    ),
-    ("lds-r1-2048x1024-nw4-fp16", 1, 2048, 1024, torch.float16, torch.float16, 1, "gemv_multiwarp"),
-    ("lds-r1-2048x3072-bpr12-m1", 1, 2048, 3072, torch.bfloat16, None, 1, "gemv_multiwarp"),
-    (
-        "lds-r2-4096x4096-m1-bias",
-        1,
-        4096,
-        4096,
-        torch.bfloat16,
-        torch.bfloat16,
-        1,
-        "gemv_multiwarp",
-    ),
-    ("lds-r2-8192x2048-m1-fp32", 1, 8192, 2048, torch.float32, torch.float32, 1, "gemv_multiwarp"),
-    ("lds-r2-2048x8192-bpr32-m1", 1, 2048, 8192, torch.bfloat16, None, 1, "gemv_multiwarp"),
-    (
-        "lds-r2-2048x6144-bpr24-m1",
-        1,
-        2048,
-        6144,
-        torch.bfloat16,
-        torch.bfloat16,
-        1,
-        "gemv_multiwarp",
-    ),
-    ("lds-bpr3-k768-m1", 1, 2048, 768, torch.bfloat16, None, 1, "gemv_multiwarp"),
-    ("lds-bpr15-k3840-m8", 8, 4096, 3840, torch.float16, torch.float32, 1, "gemv_multiwarp"),
-    ("lds-bpr26-odd-n517-m4", 4, 517, 6656, torch.bfloat16, torch.bfloat16, 1, "gemv_multiwarp"),
-    ("lds-bpr26-n39936-m4", 4, 39936, 6656, torch.bfloat16, torch.bfloat16, 1, "gemv_multiwarp"),
-    ("lds-bpr26-n202752-m1", 1, 202752, 6656, torch.bfloat16, None, 1, "gemv_multiwarp"),
-    ("lds-tiled-bpr51-h2-k13056-m1", 1, 4096, 13056, torch.bfloat16, None, 1, "gemv_multiwarp"),
-    (
-        "lds-tiled-bpr56-k14336-m4",
-        4,
-        4096,
-        14336,
-        torch.bfloat16,
-        torch.bfloat16,
-        1,
-        "gemv_multiwarp",
-    ),
-    ("lds-tiled-bpr78-k19968-m1", 1, 6656, 19968, torch.bfloat16, None, 1, "gemv_multiwarp"),
-    (
-        "lds-tiled-bpr78-k19968-m4",
-        4,
-        6656,
-        19968,
-        torch.bfloat16,
-        torch.float32,
-        1,
-        "gemv_multiwarp",
-    ),
-    (
-        "lds-tiled-bpr78-odd-n517-m4",
-        4,
-        517,
-        19968,
-        torch.float16,
-        torch.float16,
-        1,
-        "gemv_multiwarp",
-    ),
-    ("splitk-gen-bpr26-m1", 1, 256, 6656, torch.bfloat16, None, 1, "gemv_multiwarp"),
-    ("splitk-gen-bpr78-m4", 4, 256, 19968, torch.bfloat16, torch.float32, 1, "gemv_multiwarp"),
-    ("splitk-gen-bpr78-m8", 8, 256, 19968, torch.bfloat16, None, 1, "gemv_multiwarp"),
-    ("multi-lds-r1-qsa-qkv-m1", 1, 5120, 2048, torch.bfloat16, None, 3, "gemv_multi_lds"),
-    ("multi-lds-r2-gdn-in-m1", 1, 10240, 2048, torch.bfloat16, torch.bfloat16, 3, "gemv_multi_lds"),
-    (
-        "multi-lds-r2-qkvg-fp16-fp32bias",
-        1,
-        9216,
-        2048,
-        torch.float16,
-        torch.float32,
-        4,
-        "gemv_multi_lds",
-    ),
-    ("multi-lds-r1-dual-m4", 4, 4096, 4096, torch.bfloat16, None, 2, "gemv_multi_lds"),
-    ("multi-lds-r1-qsa-qkv-m6", 6, 5120, 2048, torch.bfloat16, torch.bfloat16, 3, "gemv_multi_lds"),
-    ("multi-lds-r1-dual-m8", 8, 4096, 4096, torch.bfloat16, None, 2, "gemv_multi_lds"),
-    (
-        "multi-lds-n39936-bpr26-m1",
-        1,
-        39936,
-        6656,
-        torch.bfloat16,
-        torch.bfloat16,
-        2,
-        "gemv_multi_lds",
-    ),
-    ("multi-lds-n39936-bpr26-m4", 4, 39936, 6656, torch.bfloat16, None, 2, "gemv_multi_lds"),
-    ("multi-lds-tiled-bpr78-m1", 1, 13312, 19968, torch.bfloat16, None, 2, "gemv_multi_lds"),
-]
+_RDNA4_MULTIWARP_CASES = (
+    ("splitk-256x8192-m1-bf16", 1, 256, 8192, _BF16, None, 1, "gemv_multiwarp"),
+    ("splitk-256x8192-m4-fp32bias", 4, 256, 8192, _BF16, _FP32, 1, "gemv_multiwarp"),
+    ("splitk-256x8192-m6-bf16", 6, 256, 8192, _BF16, _BF16, 1, "gemv_multiwarp"),
+    ("splitk-256x8192-m8-fp32bias", 8, 256, 8192, _BF16, _FP32, 1, "gemv_multiwarp"),
+    ("splitk-256x4096-m1-fp16bias", 1, 256, 4096, _FP16, _FP16, 1, "gemv_multiwarp"),
+    ("splitk-256x3072-bpw3-m1", 1, 256, 3072, _BF16, None, 1, "gemv_multiwarp"),
+    ("splitk-256x16384-wk16-m1", 1, 256, 16384, _BF16, _BF16, 1, "gemv_multiwarp"),
+    ("lds-r1-2048x4096-m1", 1, 2048, 4096, _BF16, None, 1, "gemv_multiwarp"),
+    ("lds-r1-2048x4096-m4-fp32bias", 4, 2048, 4096, _BF16, _FP32, 1, "gemv_multiwarp"),
+    ("lds-r1-2048x4096-m5", 5, 2048, 4096, _BF16, None, 1, "gemv_multiwarp"),
+    ("lds-r1-2048x4096-m6-bias", 6, 2048, 4096, _BF16, _BF16, 1, "gemv_multiwarp"),
+    ("lds-r1-2048x4096-m8-fp32bias", 8, 2048, 4096, _BF16, _FP32, 1, "gemv_multiwarp"),
+    ("lds-r1-2048x1024-nw4-fp16", 1, 2048, 1024, _FP16, _FP16, 1, "gemv_multiwarp"),
+    ("lds-r1-2048x3072-bpr12-m1", 1, 2048, 3072, _BF16, None, 1, "gemv_multiwarp"),
+    ("lds-r2-4096x4096-m1-bias", 1, 4096, 4096, _BF16, _BF16, 1, "gemv_multiwarp"),
+    ("lds-r2-8192x2048-m1-fp32", 1, 8192, 2048, _FP32, _FP32, 1, "gemv_multiwarp"),
+    ("lds-r2-2048x8192-bpr32-m1", 1, 2048, 8192, _BF16, None, 1, "gemv_multiwarp"),
+    ("lds-r2-2048x6144-bpr24-m1", 1, 2048, 6144, _BF16, _BF16, 1, "gemv_multiwarp"),
+    ("lds-bpr3-k768-m1", 1, 2048, 768, _BF16, None, 1, "gemv_multiwarp"),
+    ("lds-bpr15-k3840-m8", 8, 4096, 3840, _FP16, _FP32, 1, "gemv_multiwarp"),
+    ("lds-bpr26-odd-n517-m4", 4, 517, 6656, _BF16, _BF16, 1, "gemv_multiwarp"),
+    ("lds-bpr26-n39936-m4", 4, 39936, 6656, _BF16, _BF16, 1, "gemv_multiwarp"),
+    ("lds-bpr26-n202752-m1", 1, 202752, 6656, _BF16, None, 1, "gemv_multiwarp"),
+    ("lds-tiled-bpr51-h2-k13056-m1", 1, 4096, 13056, _BF16, None, 1, "gemv_multiwarp"),
+    ("lds-tiled-bpr56-k14336-m4", 4, 4096, 14336, _BF16, _BF16, 1, "gemv_multiwarp"),
+    ("lds-tiled-bpr78-k19968-m1", 1, 6656, 19968, _BF16, None, 1, "gemv_multiwarp"),
+    ("lds-tiled-bpr78-k19968-m4", 4, 6656, 19968, _BF16, _FP32, 1, "gemv_multiwarp"),
+    ("lds-tiled-bpr78-odd-n517-m4", 4, 517, 19968, _FP16, _FP16, 1, "gemv_multiwarp"),
+    ("splitk-gen-bpr26-m1", 1, 256, 6656, _BF16, None, 1, "gemv_multiwarp"),
+    ("splitk-gen-bpr78-m4", 4, 256, 19968, _BF16, _FP32, 1, "gemv_multiwarp"),
+    ("splitk-gen-bpr78-m8", 8, 256, 19968, _BF16, None, 1, "gemv_multiwarp"),
+    ("multi-lds-r1-qsa-qkv-m1", 1, 5120, 2048, _BF16, None, 3, "gemv_multi_lds"),
+    ("multi-lds-r2-gdn-in-m1", 1, 10240, 2048, _BF16, _BF16, 3, "gemv_multi_lds"),
+    ("multi-lds-r2-qkvg-fp16-fp32bias", 1, 9216, 2048, _FP16, _FP32, 4, "gemv_multi_lds"),
+    ("multi-lds-r1-dual-m4", 4, 4096, 4096, _BF16, None, 2, "gemv_multi_lds"),
+    ("multi-lds-r1-qsa-qkv-m6", 6, 5120, 2048, _BF16, _BF16, 3, "gemv_multi_lds"),
+    ("multi-lds-r1-dual-m8", 8, 4096, 4096, _BF16, None, 2, "gemv_multi_lds"),
+    ("multi-lds-n39936-bpr26-m1", 1, 39936, 6656, _BF16, _BF16, 2, "gemv_multi_lds"),
+    ("multi-lds-n39936-bpr26-m4", 4, 39936, 6656, _BF16, None, 2, "gemv_multi_lds"),
+    ("multi-lds-tiled-bpr78-m1", 1, 13312, 19968, _BF16, None, 2, "gemv_multi_lds"),
+)
 
 
 @REQUIRES_LINUX_HIP
@@ -1757,33 +969,17 @@ _RDNA4_MULTIWARP_CASES: list[
             for case in _RDNA4_MULTIWARP_CASES
         ),
         pytest.param(
-            "gfx1200",
-            1,
-            256,
-            8192,
-            torch.bfloat16,
-            None,
-            1,
-            "gemv_multiwarp",
-            id="gfx1200-splitk-canary",
+            "gfx1200", 1, 256, 8192, _BF16, None, 1, "gemv_multiwarp", id="gfx1200-splitk-canary"
         ),
         pytest.param(
-            "gfx1200",
-            4,
-            2048,
-            4096,
-            torch.bfloat16,
-            torch.float32,
-            1,
-            "gemv_multiwarp",
-            id="gfx1200-lds-canary",
+            "gfx1200", 4, 2048, 4096, _BF16, _FP32, 1, "gemv_multiwarp", id="gfx1200-lds-canary"
         ),
         pytest.param(
             "gfx1200",
             1,
             5120,
             2048,
-            torch.bfloat16,
+            _BF16,
             None,
             3,
             "gemv_multi_lds",
@@ -1801,9 +997,8 @@ def test_rdna4_multiwarp_prepared_gemv_offline_compile_zero_spills_and_fences(
     num_projs: int,
     expected_key: str,
 ) -> None:
-    target = hip_target(arch)
-    kernels = _compile_and_assert_zero_spills(
-        target,
+    kernels = _compile_zero_spills(
+        hip_target(arch),
         rows=rows,
         out_features=out_features,
         input_features=in_features,
@@ -1823,13 +1018,27 @@ def test_rdna4_multiwarp_prepared_gemv_offline_compile_zero_spills_and_fences(
     assert "v_dot4_i32_i8" in amdgcn
     assert_lds_only_fences(amdgcn, context=f"{arch} {expected_key}")
     # Guard against compiler-inserted redundant LDS barriers (1 for whole-LDS/Split-K, 3 for tiled).
-    assert len(re.findall(r"\bs_barrier_signal\b", amdgcn)) <= 3, (
+    assert len(_BARRIER_SIGNAL_RE.findall(amdgcn)) <= 3, (
         f"redundant s_barrier_signal in {arch} {expected_key} ({rows}x{out_features}x{in_features})"
     )
 
 
-def test_rdna4_multiwarp_prepared_gemv_policy_exclusions() -> None:
+def test_rdna4_gemv_policy_exclusions_and_sku_tiers() -> None:
     target = hip_target()
+    # Fused rotquant exclusions (huge N, M > 8, non-256 bs, unsupported K).
+    for rows, out_f, in_f, bs in (
+        (1, 248320, 2048, 256),
+        (9, 2048, 4096, 256),
+        (1, 2048, 4096, 128),
+        (1, 2048, 512, 256),
+        (1, 2048, 8192, 256),
+    ):
+        ks = _capture_compile_asts(
+            target, rows=rows, out_features=out_f, input_features=in_f, block_size=bs, num_sms=64
+        )
+        assert "gemv_fused" not in ks, (rows, out_f, in_f, bs)
+
+    # Multi-warp exclusions.
     for rows, out_f, in_f, bs, num_projs in (
         (9, 2048, 4096, 256, 1),
         (1, 2048, 4096, 128, 1),
@@ -1839,20 +1048,18 @@ def test_rdna4_multiwarp_prepared_gemv_policy_exclusions() -> None:
         (8, 4640, 6656, 256, 1),
         (8, 6656, 19968, 256, 2),
     ):
-        kernels = _capture_compile_asts(
+        ks = _capture_compile_asts(
             target,
             rows=rows,
             out_features=out_f,
             input_features=in_f,
             block_size=bs,
-            input_dtype=torch.bfloat16,
-            num_sms=32,
             num_projs=num_projs,
         )
-        assert "gemv_multiwarp" not in kernels, (rows, out_f, in_f, bs, num_projs)
-        assert "gemv_multi_lds" not in kernels, (rows, out_f, in_f, bs, num_projs)
+        assert "gemv_multiwarp" not in ks, (rows, out_f, in_f, bs, num_projs)
+        assert "gemv_multi_lds" not in ks, (rows, out_f, in_f, bs, num_projs)
 
-    # Large N > 16384, arbitrary bpr >= 3, and deep-K M <= 4 now plan multi-warp LDS cleanly.
+    # Large N > 16384, arbitrary bpr >= 3, and deep-K M <= 4 plan multi-warp LDS cleanly.
     for rows, out_f, in_f, num_projs, expected_key in (
         (1, 248320, 2048, 1, "gemv_multiwarp"),
         (1, 202752, 6656, 1, "gemv_multiwarp"),
@@ -1862,25 +1069,27 @@ def test_rdna4_multiwarp_prepared_gemv_policy_exclusions() -> None:
         (1, 39936, 6656, 2, "gemv_multi_lds"),
         (4, 13312, 19968, 2, "gemv_multi_lds"),
     ):
-        kernels = _capture_compile_asts(
+        ks = _capture_compile_asts(
             target,
             rows=rows,
             out_features=out_f,
             input_features=in_f,
             block_size=256,
-            input_dtype=torch.bfloat16,
-            num_sms=32,
             num_projs=num_projs,
         )
-        assert expected_key in kernels, (rows, out_f, in_f, num_projs)
+        assert expected_key in ks, (rows, out_f, in_f, num_projs)
 
     # Multi-warp N/SM rule tiers scale with WGP count across RDNA4 SKUs.
+    lds_name = "trellis_int8_dot4_lds_gemv_amd_kernel"
+    splitk_name = "trellis_int8_dot4_splitk_gemv_amd_kernel"
     for arch, num_wgps, out_f, in_f, expected_name in (
-        ("gfx1200", 16, 512, 4096, "trellis_int8_dot4_lds_gemv_amd_kernel"),
-        ("gfx1200", 16, 256, 4096, "trellis_int8_dot4_splitk_gemv_amd_kernel"),
-        ("gfx1200", 14, 256, 4096, "trellis_int8_dot4_lds_gemv_amd_kernel"),
-        ("gfx1201", 32, 512, 4096, "trellis_int8_dot4_splitk_gemv_amd_kernel"),
-        ("gfx1201", 32, 2048, 2048, "trellis_int8_dot4_lds_gemv_amd_kernel"),
+        ("gfx1200", 16, 512, 4096, lds_name),
+        ("gfx1200", 16, 256, 4096, splitk_name),
+        ("gfx1200", 14, 256, 4096, lds_name),
+        ("gfx1201", 32, 512, 4096, splitk_name),
+        ("gfx1201", 32, 2048, 2048, lds_name),
+        ("gfx1201", 32, 512, 2048, splitk_name),
+        ("gfx1201", 28, 512, 2048, lds_name),
     ):
         ks = _capture_compile_asts(
             hip_target(arch),
@@ -1888,42 +1097,17 @@ def test_rdna4_multiwarp_prepared_gemv_policy_exclusions() -> None:
             out_features=out_f,
             input_features=in_f,
             block_size=256,
-            input_dtype=torch.bfloat16,
-            num_sms=num_wgps,
-        )
-        assert ks["gemv_multiwarp"].fn.__name__ == expected_name
-    # Verify gfx1201 declarative N/SM boundary shifts with WGP count on M=1 K=2048 (n_per_sm=16).
-    for num_wgps, expected_name in (
-        (32, "trellis_int8_dot4_splitk_gemv_amd_kernel"),
-        (28, "trellis_int8_dot4_lds_gemv_amd_kernel"),
-    ):
-        ks = _capture_compile_asts(
-            hip_target(),
-            rows=1,
-            out_features=512,
-            input_features=2048,
-            block_size=256,
-            input_dtype=torch.bfloat16,
             num_sms=num_wgps,
         )
         assert ks["gemv_multiwarp"].fn.__name__ == expected_name
 
     # Tiled LDS shares one compiled specialization across arbitrary K (zero rem_b / bscale_mode).
     tiled_sigs = {
-        (
-            ks["gemv_multiwarp"].fn.__name__,
-            tuple(sorted(ks["gemv_multiwarp"].constants.items())),
-        )
+        (ks["gemv_multiwarp"].fn.__name__, tuple(sorted(ks["gemv_multiwarp"].constants.items())))
         for out_f, in_f in ((6656, 13056), (6656, 16384), (6657, 19968))
         for ks in (
             _capture_compile_asts(
-                target,
-                rows=1,
-                out_features=out_f,
-                input_features=in_f,
-                block_size=256,
-                input_dtype=torch.bfloat16,
-                num_sms=32,
+                target, rows=1, out_features=out_f, input_features=in_f, block_size=256
             ),
         )
     }
@@ -1947,7 +1131,7 @@ def test_rdna4_multiwarp_prepared_gemv_policy_exclusions() -> None:
         assert plan.kernel.name == "gemv_multiwarp"
 
 
-_UNIFORM_LINEAR_CASES = [
+_UNIFORM_LINEAR_CASES = (
     ("m1-bs256-uniform", 1, 4096, 4096, 256, 1),
     ("m1-narrow-bs256-uniform", 1, 512, 4096, 256, 1),
     ("m4-bs128-uniform", 4, 4096, 2688, 128, 1),
@@ -1956,28 +1140,19 @@ _UNIFORM_LINEAR_CASES = [
     ("m32-gemm-uniform", 32, 4096, 2048, 256, 1),
     ("m16-bs32-decode-uniform", 16, 128, 256, 32, 1),
     ("m4-multi3-uniform", 4, 2048, 2048, 256, 3),
-]
+)
 
 
 @pytest.mark.parametrize(
     ("target", "rows", "out_features", "input_features", "block_size", "num_projs"),
     [
         *(
-            pytest.param(
-                target,
-                *case[1:],
-                marks=REQUIRES_LINUX_HIP if target.backend == "hip" else (),
-                id=f"{target.backend}-{target.arch}-{case[0]}",
-            )
-            for target in (cuda_target(120), hip_target("gfx1201"))
+            _target_param(arch, *case[1:], cid=case[0])
+            for arch in (120, "gfx1201")
             for case in _UNIFORM_LINEAR_CASES
         ),
         *(
-            pytest.param(
-                cuda_target(80),
-                *_UNIFORM_LINEAR_CASES[idx][1:],
-                id=f"cuda-80-{_UNIFORM_LINEAR_CASES[idx][0]}",
-            )
+            _target_param(80, *_UNIFORM_LINEAR_CASES[idx][1:], cid=_UNIFORM_LINEAR_CASES[idx][0])
             for idx in (0, 5, 7)
         ),
     ],
@@ -1991,25 +1166,22 @@ def test_trellis_uniform_linear_compiles_without_spills(
     num_projs: int,
 ) -> None:
     """Verify native ``row_offsets=None`` single- and multi-proj kernels compile spill-free."""
-    kernels = _compile_and_assert_zero_spills(
+    assert _compile_zero_spills(
         target,
         rows=rows,
         out_features=out_features,
         input_features=input_features,
         block_size=block_size,
-        input_dtype=torch.bfloat16,
-        bias_dtype=torch.bfloat16,
+        bias_dtype=_BF16,
         num_sms=32 if target.backend == "hip" else 64,
         num_projs=num_projs,
         has_row_offsets=False,
     )
-    assert kernels
 
 
 @pytest.mark.gpu
 @pytest.mark.skipif(
-    not (torch.cuda.is_available() and torch.version.hip is None),
-    reason="requires NVIDIA CUDA GPU",
+    not (torch.cuda.is_available() and torch.version.hip is None), reason="requires NVIDIA CUDA GPU"
 )
 def test_gpu_nvidia_gemv_guards_8gib_word_offset_wrap() -> None:
     """Verify NVIDIA GEMV rejects rows reaching >=8 GiB instead of wrapping int32 word offsets."""
@@ -2021,15 +1193,15 @@ def test_gpu_nvidia_gemv_guards_8gib_word_offset_wrap() -> None:
     bpr = 16
     bs = torch.randint(0, 256, (1024,), dtype=torch.uint8, generator=gen).cuda()
     b_scale = torch.full((4, bpr), 32, dtype=torch.uint8, device="cuda")
-    r_scale = torch.ones(4, dtype=torch.float32, device="cuda")
+    r_scale = torch.ones(4, dtype=_FP32, device="cuda")
     x_q = torch.randint(-64, 64, (1, bpr * 256), dtype=torch.int8, generator=gen).cuda()
-    x_sc = torch.ones(1, dtype=torch.float32, device="cuda")
+    x_sc = torch.ones(1, dtype=_FP32, device="cuda")
     # Row 0 sits at 0..1024 B (valid); rows 2..3 reach 2**33 B and 2**33+1024 B (>= 2**31 words)
     # inside a >8 GiB arena and must be safely masked to 0 rather than wrapping int32 negative.
     roff = torch.tensor(
         [0, 64, (1 << 29) - 64, 1 << 29, (1 << 29) + 64], dtype=torch.int32, device="cuda"
     )
-    out = torch.full((1, 4), 123.0, dtype=torch.bfloat16, device="cuda")
+    out = torch.full((1, 4), 123.0, dtype=_BF16, device="cuda")
     trellis_dp4a_w8a8_gemv_nvidia_kernel[(1,)](
         x_q.view(-1).view(torch.uint32),
         x_sc,
@@ -2059,6 +1231,4 @@ def test_gpu_nvidia_gemv_guards_8gib_word_offset_wrap() -> None:
         num_warps=4,
     )
     torch.cuda.synchronize()
-    # Row 0 decodes valid data; rows 1 (width > 192), 2 (end == 2**33), and 3 (start == 2**33)
-    # must produce exact 0 without out-of-bounds memory faults.
     assert out[0, 1:].tolist() == [0.0, 0.0, 0.0]
