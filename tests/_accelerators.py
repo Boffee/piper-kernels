@@ -157,10 +157,23 @@ def rocm_fences_only_lds() -> bool:
     return bool(rocm_lds_only_fence_options())
 
 
+def _prime_dynamo_trace_rules() -> None:
+    """Populate Dynamo's rule map before monkeypatching ``torch.cuda.*`` callables.
+
+    ``torch._dynamo.trace_rules`` caches ``torch.cuda.*`` callables by identity on first
+    rule-map build; if populated while those attributes are mocked, the originals are
+    permanently misclassified for the process.
+    """
+    from torch._dynamo import trace_rules  # noqa: PLC0415
+
+    trace_rules.get_torch_obj_rule_map()
+
+
 def mock_cuda_target(
     monkeypatch: pytest.MonkeyPatch, capability: tuple[int, int] = (12, 0)
 ) -> Mock:
     """Stub PyTorch's CUDA capability probe and device guard for FakeTensor / CPU tests."""
+    _prime_dynamo_trace_rules()
     probe = Mock(return_value=capability)
     monkeypatch.setattr(torch.version, "hip", None)
     monkeypatch.setattr(torch.cuda, "device", lambda _device=None: nullcontext())
@@ -170,6 +183,7 @@ def mock_cuda_target(
 
 def mock_rocm_target(monkeypatch: pytest.MonkeyPatch, architecture: str | None = "gfx1201") -> Mock:
     """Stub PyTorch's HIP properties probe and device guard for FakeTensor / CPU tests."""
+    _prime_dynamo_trace_rules()
     if isinstance(architecture, str) and architecture.startswith("gfx"):
         digits = architecture.removeprefix("gfx")
         if len(digits) >= 3 and digits[:-2].isdigit() and digits[-2].isdigit():
@@ -193,6 +207,7 @@ def forbid_device_probes(
     monkeypatch: pytest.MonkeyPatch, message: str = "unexpected hardware probe"
 ) -> Mock:
     """Fail if code probes PyTorch's CUDA/ROCm device capability or properties."""
+    _prime_dynamo_trace_rules()
     probe = Mock(side_effect=AssertionError(message))
     monkeypatch.setattr(torch.cuda, "get_device_capability", probe)
     monkeypatch.setattr(torch.cuda, "get_device_properties", probe)

@@ -1132,15 +1132,65 @@ def test_slot_directory_planners_unsupported_gpu_preserve_version(
     )
     for fn in calls:
         _expect_error("unsupported accelerator", fn)
+        with torch.inference_mode():
+            _expect_error("unsupported accelerator", fn)
         assert [t._version for t in watched] == versions
         for t, snap in zip(watched, snaps, strict=True):
             assert torch.equal(t, snap)
 
     probe = forbid_device_probes(monkeypatch)
-    _expect_error(
-        f"requested_ids must be on {ewma_dir.device}, got meta",
-        lambda: cache_plan_fetch_(_meta_int32(4), ewma_dir),
+    meta_wp = ExchangePlan(num_ops=_meta_int32(1), fetch_items=_meta_int32(2))
+    mixed_calls: tuple[tuple[str, Callable[[], object]], ...] = (
+        (
+            f"requested_ids must be on {ewma_dir.device}, got meta",
+            lambda: cache_plan_fetch_(_meta_int32(4), ewma_dir, **fetch_out),
+        ),
+        (
+            f"requested_ids must be on {s3_dir.device}, got meta",
+            lambda: cache_plan_fetch_(_meta_int32(4), s3_dir, **fetch_out),
+        ),
+        (
+            f"item_ids must be on {s3_dir.device}, got meta",
+            lambda: cache_plan_put_(_meta_int32(4), s3_dir, **put_out),
+        ),
+        (
+            f"requested_ids must be on {ewma_dir.device}, got meta",
+            lambda: cache_plan_waves_(_meta_int32(4), ewma_dir, **wave_out),
+        ),
+        (
+            f"fetch_items must be on {ewma_dir.device}, got meta",
+            lambda: cache_build_wave_map_(meta_wp, ewma_dir, wave=0, out=wmap_out),
+        ),
     )
+    for pattern, fn in mixed_calls:
+        _expect_error(pattern, fn)
+        with torch.inference_mode():
+            _expect_error(pattern, fn)
+        assert [t._version for t in watched] == versions
+        for t, snap in zip(watched, snaps, strict=True):
+            assert torch.equal(t, snap)
+    # Direct custom_op omitting defaulted double_buffer also prevalidates above ADInplaceOrView.
+    _expect_error(
+        f"fetch_items must be on {wmap_out.device}, got meta",
+        lambda: torch.ops.piper_kernels.cache_build_wave_map_.default(
+            _meta_int32(2), _meta_int32(1), wmap_out, 4, 2, 0, 0
+        ),
+    )
+    assert [t._version for t in watched] == versions
     probe.assert_not_called()
+
+    monkeypatch.undo()
+    with torch.inference_mode():
+        _expect_error(
+            "fetch_items must be a torch.Tensor",
+            lambda: cache_build_wave_map_(
+                ExchangePlan(num_ops=_int32([1], dev), fetch_items="bad"),  # type: ignore[arg-type]
+                ewma_dir,
+                wave=0,
+                out=wmap_out,
+            ),
+            exc=TypeError,
+        )
+    assert [t._version for t in watched] == versions
     for t, snap in zip(watched, snaps, strict=True):
         assert torch.equal(t, snap)

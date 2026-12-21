@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import inspect
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import NoReturn
+from typing import NoReturn, cast
 
 import torch
 
-from piper_kernels._validation import INT64_MAX
+from piper_kernels._validation import INT64_MAX, PrevalidationSlot, is_fake_or_compiling
 
 from .._cache import HostMailbox, SlotDirectory
 from . import dispatch
@@ -21,7 +22,6 @@ from .validation import (
     require_int_in_range,
     require_positive_aligned_bytes,
     require_strided,
-    require_supported_device,
     validate_build_wave_map_inputs,
     validate_directory_plan_inputs,
     validate_directory_tensor,
@@ -63,31 +63,62 @@ def _reject_neg_or_conj(*_args: object, **_kwargs: object) -> NoReturn:
     raise ValueError("piper_kernels.cache operators must not use negated or conjugated views")
 
 
-def _make_autograd_guard(
-    op_default: Callable[..., object],
-    operator: str,
-    *,
-    device_arg_idx: int,
-) -> Callable[..., object]:
-    def _guard(*args: object) -> object:
-        tensors = tuple(
-            x
-            for arg in args
-            for x in (arg if isinstance(arg, (list, tuple)) else (arg,))
-            if isinstance(x, torch.Tensor)
-        )
-        reject_autograd(*tensors, operator=operator)
-        if not is_symbolic_or_meta(tensors) and device_arg_idx < len(args):
-            raw = args[device_arg_idx]
-            first = raw[0] if isinstance(raw, (list, tuple)) and raw else raw
-            if isinstance(first, torch.Tensor):
-                if first.device.type != "cuda":
-                    raise ValueError(f"{operator} requires a CUDA or ROCm GPU, got {first.device}")
-                require_supported_device(first.device, operator=operator)
-        with torch._C._AutoDispatchBelowAutograd():
-            return op_default(*args)
+def _flatten_tensors(args: Sequence[object]) -> tuple[torch.Tensor, ...]:
+    return tuple(
+        x
+        for arg in args
+        for x in (arg if isinstance(arg, (list, tuple)) else (arg,))
+        if isinstance(x, torch.Tensor)
+    )
 
-    return _guard
+
+class _GuardedCacheOp[T, R]:
+    """Prevalidate eager calls once above ``ADInplaceOrView`` so rejections keep ``._version``."""
+
+    __slots__ = ("_extra", "_op_default", "_operator", "_param_names", "_validate", "slot")
+
+    def __init__(
+        self,
+        op_name: str,
+        op_default: Callable[..., object],
+        impl: Callable[..., R],
+        operator: str,
+        validate: Callable[..., T],
+        *,
+        fixed_kwargs: dict[str, object] | None = None,
+    ) -> None:
+        self._op_default = op_default
+        self._operator = operator
+        self._param_names = tuple(inspect.signature(impl).parameters)
+        self._validate = validate
+        self._extra = fixed_kwargs or {}
+        self.slot: PrevalidationSlot[T] = PrevalidationSlot(f"{op_name}_validated_state")
+        torch.library.impl(op_name, "Autograd")(self._autograd_guard)
+        for view_key in ("Negative", "Conjugate"):
+            torch.library.impl(op_name, view_key)(_reject_neg_or_conj)
+
+    def _prevalidate_eager(
+        self, args: tuple[object, ...]
+    ) -> tuple[tuple[torch.Tensor, ...], T | None]:
+        tensors = _flatten_tensors(args)
+        reject_autograd(*tensors, operator=self._operator)
+        if is_fake_or_compiling(tensors):
+            return tensors, None
+        bound = dict(zip(self._param_names, args, strict=False))
+        return tensors, self._validate(**self._extra, **bound)
+
+    def _autograd_guard(self, *args: object) -> R:
+        tensors, validated = self._prevalidate_eager(args)
+        with self.slot.bind(tensors, validated), torch._C._AutoDispatchBelowAutograd():
+            return cast(R, self._op_default(*args))
+
+    def call(self, *args: object) -> R:
+        # InferenceMode skips the Autograd key; prevalidate eager calls once above ADInplaceOrView.
+        if not torch.compiler.is_compiling() and torch.is_inference_mode_enabled():
+            tensors, validated = self._prevalidate_eager(args)
+            with self.slot.bind(tensors, validated):
+                return cast(R, self._op_default(*args))
+        return cast(R, self._op_default(*args))
 
 
 def _cache_plan_fetch_impl(  # noqa: PLR0913, PLR0917 - flat custom_op schema required by torch.library
@@ -111,27 +142,47 @@ def _cache_plan_fetch_impl(  # noqa: PLR0913, PLR0917 - flat custom_op schema re
     decay: float,
     hysteresis: float,
 ) -> torch.Tensor:
-    req, off, cnt, resolved_decay, resolved_hyst, fake = validate_directory_plan_inputs(
-        operator="cache_plan_fetch_",
-        requested_ids=requested_ids,
-        item_to_slot=item_to_slot,
-        slot_to_item=slot_to_item,
-        scratch_items=scratch_items,
-        ewma=ewma,
-        ewma_state=ewma_state,
-        item_tier=item_tier,
-        tier_ranges=tier_ranges,
-        out_fetch_items=out_fetch_items,
-        out_dst_slots=out_dst_slots,
-        out_evict_items=out_evict_items,
-        out_num_ops=out_num_ops,
-        slot_base=slot_base,
-        item_offset=item_offset,
-        item_count=item_count,
-        promote=promote,
-        max_promote=max_promote,
-        decay=decay,
-        hysteresis=hysteresis,
+    cached = _PLAN_FETCH_GUARD.slot.consume(
+        (
+            requested_ids,
+            item_to_slot,
+            slot_to_item,
+            scratch_items,
+            ewma,
+            ewma_state,
+            item_tier,
+            tier_ranges,
+            out_fetch_items,
+            out_dst_slots,
+            out_evict_items,
+            out_num_ops,
+        )
+    )
+    req, off, cnt, resolved_decay, resolved_hyst, fake = (
+        validate_directory_plan_inputs(
+            operator="cache_plan_fetch_",
+            requested_ids=requested_ids,
+            item_to_slot=item_to_slot,
+            slot_to_item=slot_to_item,
+            scratch_items=scratch_items,
+            ewma=ewma,
+            ewma_state=ewma_state,
+            item_tier=item_tier,
+            tier_ranges=tier_ranges,
+            out_fetch_items=out_fetch_items,
+            out_dst_slots=out_dst_slots,
+            out_evict_items=out_evict_items,
+            out_num_ops=out_num_ops,
+            slot_base=slot_base,
+            item_offset=item_offset,
+            item_count=item_count,
+            promote=promote,
+            max_promote=max_promote,
+            decay=decay,
+            hysteresis=hysteresis,
+        )
+        if cached is None
+        else cached
     )
     if fake:
         return torch.empty(req.shape, dtype=torch.int32, device=item_to_slot.device)
@@ -197,24 +248,44 @@ def _cache_plan_s3_fifo_fetch_impl(  # noqa: PLR0913, PLR0917 - flat custom_op s
     promote: bool,
     max_promote: int,
 ) -> torch.Tensor:
-    req, off, cnt, fake = validate_s3_fifo_plan_fetch_inputs(
-        requested_ids=requested_ids,
-        item_to_slot=item_to_slot,
-        slot_to_item=slot_to_item,
-        scratch_items=scratch_items,
-        step=step,
-        s3_state=s3_state,
-        s3_flags=s3_flags,
-        s3_stamp=s3_stamp,
-        out_fetch_items=out_fetch_items,
-        out_dst_slots=out_dst_slots,
-        out_evict_items=out_evict_items,
-        out_num_ops=out_num_ops,
-        slot_base=slot_base,
-        item_offset=item_offset,
-        item_count=item_count,
-        promote=promote,
-        max_promote=max_promote,
+    cached = _S3_FETCH_GUARD.slot.consume(
+        (
+            requested_ids,
+            item_to_slot,
+            slot_to_item,
+            scratch_items,
+            step,
+            s3_state,
+            s3_flags,
+            s3_stamp,
+            out_fetch_items,
+            out_dst_slots,
+            out_evict_items,
+            out_num_ops,
+        )
+    )
+    req, off, cnt, fake = (
+        validate_s3_fifo_plan_fetch_inputs(
+            requested_ids=requested_ids,
+            item_to_slot=item_to_slot,
+            slot_to_item=slot_to_item,
+            scratch_items=scratch_items,
+            step=step,
+            s3_state=s3_state,
+            s3_flags=s3_flags,
+            s3_stamp=s3_stamp,
+            out_fetch_items=out_fetch_items,
+            out_dst_slots=out_dst_slots,
+            out_evict_items=out_evict_items,
+            out_num_ops=out_num_ops,
+            slot_base=slot_base,
+            item_offset=item_offset,
+            item_count=item_count,
+            promote=promote,
+            max_promote=max_promote,
+        )
+        if cached is None
+        else cached
     )
     if fake:
         return torch.empty(req.shape, dtype=torch.int32, device=item_to_slot.device)
@@ -279,23 +350,43 @@ def _cache_plan_s3_fifo_put_impl(  # noqa: PLR0913, PLR0917 - flat custom_op sch
     item_count: int,
     admit: bool,
 ) -> torch.Tensor:
-    ids, off, cnt, fake = validate_s3_fifo_plan_put_inputs(
-        item_ids=item_ids,
-        item_to_slot=item_to_slot,
-        slot_to_item=slot_to_item,
-        scratch_items=scratch_items,
-        step=step,
-        s3_state=s3_state,
-        s3_flags=s3_flags,
-        s3_stamp=s3_stamp,
-        out_src_indices=out_src_indices,
-        out_dst_slots=out_dst_slots,
-        out_evict_items=out_evict_items,
-        out_num_ops=out_num_ops,
-        slot_base=slot_base,
-        item_offset=item_offset,
-        item_count=item_count,
-        admit=admit,
+    cached = _S3_PUT_GUARD.slot.consume(
+        (
+            item_ids,
+            item_to_slot,
+            slot_to_item,
+            scratch_items,
+            step,
+            s3_state,
+            s3_flags,
+            s3_stamp,
+            out_src_indices,
+            out_dst_slots,
+            out_evict_items,
+            out_num_ops,
+        )
+    )
+    ids, off, cnt, fake = (
+        validate_s3_fifo_plan_put_inputs(
+            item_ids=item_ids,
+            item_to_slot=item_to_slot,
+            slot_to_item=slot_to_item,
+            scratch_items=scratch_items,
+            step=step,
+            s3_state=s3_state,
+            s3_flags=s3_flags,
+            s3_stamp=s3_stamp,
+            out_src_indices=out_src_indices,
+            out_dst_slots=out_dst_slots,
+            out_evict_items=out_evict_items,
+            out_num_ops=out_num_ops,
+            slot_base=slot_base,
+            item_offset=item_offset,
+            item_count=item_count,
+            admit=admit,
+        )
+        if cached is None
+        else cached
     )
     if fake:
         return torch.empty(ids.shape, dtype=torch.int32, device=item_to_slot.device)
@@ -358,23 +449,39 @@ def _cache_plan_waves_impl(  # noqa: PLR0913, PLR0917 - flat custom_op schema re
     update_stats: bool,
     decay: float,
 ) -> None:
-    req, off, cnt, resolved_decay, _, fake = validate_directory_plan_inputs(
-        operator="cache_plan_waves_",
-        requested_ids=requested_ids,
-        item_to_slot=item_to_slot,
-        scratch_items=scratch_items,
-        ewma=ewma,
-        ewma_state=ewma_state,
-        item_tier=item_tier,
-        out_fetch_items=out_fetch_items,
-        out_num_ops=out_num_ops,
-        num_resident=num_resident,
-        slot_base=slot_base,
-        num_tiers=num_tiers,
-        item_offset=item_offset,
-        item_count=item_count,
-        update_stats=update_stats,
-        decay=decay,
+    cached = _PLAN_WAVES_GUARD.slot.consume(
+        (
+            requested_ids,
+            item_to_slot,
+            scratch_items,
+            ewma,
+            ewma_state,
+            item_tier,
+            out_fetch_items,
+            out_num_ops,
+        )
+    )
+    req, off, cnt, resolved_decay, _, fake = (
+        validate_directory_plan_inputs(
+            operator="cache_plan_waves_",
+            requested_ids=requested_ids,
+            item_to_slot=item_to_slot,
+            scratch_items=scratch_items,
+            ewma=ewma,
+            ewma_state=ewma_state,
+            item_tier=item_tier,
+            out_fetch_items=out_fetch_items,
+            out_num_ops=out_num_ops,
+            num_resident=num_resident,
+            slot_base=slot_base,
+            num_tiers=num_tiers,
+            item_offset=item_offset,
+            item_count=item_count,
+            update_stats=update_stats,
+            decay=decay,
+        )
+        if cached is None
+        else cached
     )
     if fake:
         return
@@ -423,16 +530,22 @@ def _cache_build_wave_map_impl(
     wave: int,
     double_buffer: bool = False,
 ) -> None:
-    if validate_build_wave_map_inputs(
-        fetch_items=fetch_items,
-        num_ops=num_ops,
-        wave_to_slot=wave_to_slot,
-        num_resident=num_resident,
-        num_scratch=num_scratch,
-        slot_base=slot_base,
-        wave=wave,
-        double_buffer=double_buffer,
-    ):
+    cached = _WAVE_MAP_GUARD.slot.consume((fetch_items, num_ops, wave_to_slot))
+    fake = (
+        validate_build_wave_map_inputs(
+            fetch_items=fetch_items,
+            num_ops=num_ops,
+            wave_to_slot=wave_to_slot,
+            num_resident=num_resident,
+            num_scratch=num_scratch,
+            slot_base=slot_base,
+            wave=wave,
+            double_buffer=double_buffer,
+        )
+        if cached is None
+        else cached
+    )
+    if fake:
         return
     dispatch.launch_build_wave_map(
         miss_items=fetch_items,
@@ -479,6 +592,24 @@ def _cache_exchange_slabs_impl(  # noqa: PLR0913, PLR0917 - flat custom_op schem
     timeout_ns: int,
     num_resident: int = 0,
 ) -> None:
+    cached = _EXCHANGE_GUARD.slot.consume(
+        _flatten_tensors(
+            (
+                slabs,
+                ring_ptr,
+                mailbox_state,
+                scratch_ptrs,
+                put_sources,
+                slot_offsets,
+                item_bytes,
+                fetch_items,
+                evict_items,
+                slots,
+                src_indices,
+                num_ops,
+            )
+        )
+    )
     operands, num_vram_slots, plan_cap, num_ib, num_put_rows, resolved_slice_len, fake = (
         validate_exchange_slabs_inputs(
             slabs=slabs,
@@ -505,6 +636,8 @@ def _cache_exchange_slabs_impl(  # noqa: PLR0913, PLR0917 - flat custom_op schem
             timeout_ns=timeout_ns,
             num_resident=num_resident,
         )
+        if cached is None
+        else cached
     )
     if fake:
         return
@@ -544,49 +677,50 @@ _cache_exchange_slabs_op = torch.library.custom_op(
 _cache_exchange_slabs_op.register_fake(_cache_exchange_slabs_impl)
 
 
-for _op_name, _op_default, _pub_name, _device_arg_idx in (
-    (
-        "piper_kernels::cache_build_wave_map_",
-        torch.ops.piper_kernels.cache_build_wave_map_.default,
-        "cache_build_wave_map_",
-        2,
-    ),
-    (
-        "piper_kernels::cache_exchange_slabs_",
-        torch.ops.piper_kernels.cache_exchange_slabs_.default,
-        "cache_exchange_slabs_",
-        0,
-    ),
-    (
-        "piper_kernels::cache_plan_fetch_",
-        torch.ops.piper_kernels.cache_plan_fetch_.default,
-        "cache_plan_fetch_",
-        1,
-    ),
-    (
-        "piper_kernels::cache_plan_s3_fifo_fetch_",
-        torch.ops.piper_kernels.cache_plan_s3_fifo_fetch_.default,
-        "cache_plan_fetch_",
-        1,
-    ),
-    (
-        "piper_kernels::cache_plan_s3_fifo_put_",
-        torch.ops.piper_kernels.cache_plan_s3_fifo_put_.default,
-        "cache_plan_put_",
-        1,
-    ),
-    (
-        "piper_kernels::cache_plan_waves_",
-        torch.ops.piper_kernels.cache_plan_waves_.default,
-        "cache_plan_waves_",
-        1,
-    ),
-):
-    torch.library.impl(_op_name, "Autograd")(
-        _make_autograd_guard(_op_default, _pub_name, device_arg_idx=_device_arg_idx)
-    )
-    for _view_key in ("Negative", "Conjugate"):
-        torch.library.impl(_op_name, _view_key)(_reject_neg_or_conj)
+_WAVE_MAP_GUARD = _GuardedCacheOp(
+    "piper_kernels::cache_build_wave_map_",
+    torch.ops.piper_kernels.cache_build_wave_map_.default,
+    _cache_build_wave_map_impl,
+    "cache_build_wave_map_",
+    validate_build_wave_map_inputs,
+)
+_EXCHANGE_GUARD = _GuardedCacheOp(
+    "piper_kernels::cache_exchange_slabs_",
+    torch.ops.piper_kernels.cache_exchange_slabs_.default,
+    _cache_exchange_slabs_impl,
+    "cache_exchange_slabs_",
+    validate_exchange_slabs_inputs,
+)
+_PLAN_FETCH_GUARD = _GuardedCacheOp(
+    "piper_kernels::cache_plan_fetch_",
+    torch.ops.piper_kernels.cache_plan_fetch_.default,
+    _cache_plan_fetch_impl,
+    "cache_plan_fetch_",
+    validate_directory_plan_inputs,
+    fixed_kwargs={"operator": "cache_plan_fetch_"},
+)
+_S3_FETCH_GUARD = _GuardedCacheOp(
+    "piper_kernels::cache_plan_s3_fifo_fetch_",
+    torch.ops.piper_kernels.cache_plan_s3_fifo_fetch_.default,
+    _cache_plan_s3_fifo_fetch_impl,
+    "cache_plan_fetch_",
+    validate_s3_fifo_plan_fetch_inputs,
+)
+_S3_PUT_GUARD = _GuardedCacheOp(
+    "piper_kernels::cache_plan_s3_fifo_put_",
+    torch.ops.piper_kernels.cache_plan_s3_fifo_put_.default,
+    _cache_plan_s3_fifo_put_impl,
+    "cache_plan_put_",
+    validate_s3_fifo_plan_put_inputs,
+)
+_PLAN_WAVES_GUARD = _GuardedCacheOp(
+    "piper_kernels::cache_plan_waves_",
+    torch.ops.piper_kernels.cache_plan_waves_.default,
+    _cache_plan_waves_impl,
+    "cache_plan_waves_",
+    validate_directory_plan_inputs,
+    fixed_kwargs={"operator": "cache_plan_waves_"},
+)
 
 
 def _require_sequence_arg(value: object, *, name: str, operator: str) -> list[object]:
@@ -709,7 +843,7 @@ def cache_plan_fetch_(  # noqa: PLR0913 - public front door with optional caller
     evict_items = bufs[2] if want_evict else None
 
     if resolved_dir.policy == "ewma":
-        slot_ids = torch.ops.piper_kernels.cache_plan_fetch_.default(
+        slot_ids = _PLAN_FETCH_GUARD.call(
             checked_ids,
             *resolved_dir.directory_tensors(),
             resolved_dir.item_tier,
@@ -727,7 +861,7 @@ def cache_plan_fetch_(  # noqa: PLR0913 - public front door with optional caller
             _DEFAULT_EWMA_HYSTERESIS if hysteresis is None else hysteresis,
         )
     else:
-        slot_ids = torch.ops.piper_kernels.cache_plan_s3_fifo_fetch_.default(
+        slot_ids = _S3_FETCH_GUARD.call(
             checked_ids,
             *resolved_dir.directory_tensors(),
             fetch_items,
@@ -799,7 +933,7 @@ def cache_plan_put_(
         ),
         out_num_ops=out_num_ops,
     )
-    slot_ids = torch.ops.piper_kernels.cache_plan_s3_fifo_put_.default(
+    slot_ids = _S3_PUT_GUARD.call(
         checked_ids,
         *resolved_dir.directory_tensors(),
         src_indices,
@@ -863,7 +997,7 @@ def cache_plan_waves_(
         out_num_ops=out_num_ops,
     )
     ewma, ewma_state = resolved_dir._policy_tensors
-    torch.ops.piper_kernels.cache_plan_waves_.default(
+    _PLAN_WAVES_GUARD.call(
         checked_ids,
         resolved_dir.item_to_slot,
         resolved_dir._scratch_items,
@@ -918,7 +1052,7 @@ def cache_build_wave_map_(
             check_mutable=not fake,
         )
         resolved_dir._check_disjoint_from(("out", wave_to_slot))
-    torch.ops.piper_kernels.cache_build_wave_map_.default(
+    _WAVE_MAP_GUARD.call(
         plan.fetch_items,
         plan.num_ops,
         wave_to_slot,
@@ -1053,7 +1187,7 @@ def cache_exchange_slabs_(  # noqa: PLR0913 - public bidirectional HostMailbox e
         else validate_int_in_range(num_resident, name="num_resident", minimum=0, maximum=INT32_MAX)
     )
 
-    torch.ops.piper_kernels.cache_exchange_slabs_.default(
+    _EXCHANGE_GUARD.call(
         slab_list,
         mailbox.ring_ptr,
         mailbox.state,

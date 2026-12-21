@@ -503,12 +503,13 @@ def _validate_1d_i32_tensor(
     minimum: int = 0,
     check_mutable: bool = False,
 ) -> int | torch.SymInt:
-    if tensor.ndim != 1:
-        raise ValueError(f"{name} must be 1-D int32, got shape {tuple(tensor.shape)}")
-    length = tensor.shape[0]
+    checked = require_strided(tensor, name=name)
+    if checked.ndim != 1:
+        raise ValueError(f"{name} must be 1-D int32, got shape {tuple(checked.shape)}")
+    length = checked.shape[0]
     validate_int_in_range(length, name=f"{name}.shape[0]", minimum=minimum, maximum=INT32_MAX)
     validate_directory_tensor(
-        tensor,
+        checked,
         name=name,
         device=device,
         dtype=torch.int32,
@@ -909,7 +910,7 @@ def validate_build_wave_map_inputs(
     num_scratch: int,
     slot_base: int,
     wave: int,
-    double_buffer: bool,
+    double_buffer: bool = False,
 ) -> bool:
     """Validate all inputs for ``piper_kernels::cache_build_wave_map_``."""
     operator = "cache_build_wave_map_"
