@@ -16,6 +16,7 @@ from .._planning import (
 )
 from ..contracts import (
     BATCH_BLOCK_M,
+    MAX_GRID_Y,
     TRELLIS_GEMV_BATCH_BLOCK_M,
     TRELLIS_GEMV_SPARSE_BLOCK_M,
     TRELLIS_GLUON_W8A8_MAX_AVG_M,
@@ -36,6 +37,7 @@ from ..contracts import (
     TrellisMoEPlanInputs,
     cdiv,
     expected_bucket_tiles,
+    max_bucket_tiles,
     plan_paired_trellis_gluon_prefill,
     plan_paired_trellis_gluon_specs,
     resolve_quantized_moe_regime,
@@ -46,6 +48,7 @@ from .launch import (
     AmdTrellisGemvLaunch,
     AmdTrellisGluonLaunch,
     AmdTrellisUpSwigluLaunch,
+    batched_launch_dims,
     compile_trellis_down_fused,
     compile_trellis_gemv,
     compile_trellis_gluon,
@@ -150,15 +153,32 @@ def _select_trellis_gemv_launch(
         bm = TRELLIS_GEMV_BATCH_BLOCK_M
     else:
         bm = _TRELLIS_GEMV_WIDE_BLOCK_M
+    block_n = cfg.num_warps * cfg.rows_per_warp
+    pad_ctas = arch.coop_decode.coop_grid_pad_ctas
+    if batched and cfg.kind != "1w" and num_pairs > 0 and inp.num_slots > 0:
+        grid_tiles = max_bucket_tiles(num_pairs, inp.num_slots, bm)
+        _, eff_nw, eff_bn = batched_launch_dims(cfg.kind, cfg.num_warps, block_n)
+        grid_n = resolve_trellis_batched_grid_n(
+            out_features, eff_bn, grid_tiles, eff_nw, pad_ctas=pad_ctas
+        )
+    elif not batched and cfg.kind == "m1_up_lds" and num_pairs > 0:
+        grid_y = min(num_pairs, MAX_GRID_Y)
+        grid_z = cdiv(num_pairs, grid_y)
+        grid_n = resolve_trellis_up_swiglu_grid_n(
+            out_features, grid_y * grid_z, cta_n=block_n, pad_ctas=pad_ctas
+        )
+    else:
+        grid_n = 0
     return AmdTrellisGemvLaunch(
         block_m=bm,
-        block_n=cfg.num_warps * cfg.rows_per_warp,
+        block_n=block_n,
         num_warps=cfg.num_warps,
         unroll_k=cfg.unroll_k,
         kind=cfg.kind,
-        coop_grid_pad_ctas=arch.coop_decode.coop_grid_pad_ctas,
+        coop_grid_pad_ctas=pad_ctas,
         is_down=is_down,
         batched=batched,
+        grid_n=grid_n,
     )
 
 
@@ -211,7 +231,24 @@ def _resolve_trellis_decode_specs(
         and inp.top_k >= cd.fused_down_coop_min_top_k
         and 1 <= (inp.intermediate_size // inp.down_block_size) <= cd.fused_down_coop_max_bpr
     )
-    fused_up = AmdTrellisUpSwigluLaunch(cd.coop_grid_pad_ctas) if use_fused_up else None
+    if use_fused_up:
+        num_pairs = chunk_rows * inp.top_k
+        grid_y = min(num_pairs, MAX_GRID_Y)
+        fused_up_grid_n = (
+            resolve_trellis_up_swiglu_grid_n(
+                inp.intermediate_size,
+                grid_y * cdiv(num_pairs, grid_y),
+                cta_n=M1_UP_LDS_WARPS,
+                pad_ctas=cd.coop_grid_pad_ctas,
+            )
+            if grid_y > 0
+            else 0
+        )
+        fused_up: AmdTrellisUpSwigluLaunch | None = AmdTrellisUpSwigluLaunch(
+            cd.coop_grid_pad_ctas, fused_up_grid_n
+        )
+    else:
+        fused_up = None
     fused_dn = (
         None
         if eff_batched
@@ -260,10 +297,6 @@ class AmdMoEBackend:
     def _resolve_arch(self, target: AcceleratorTarget) -> AmdArchTuning | None:
         return self._arch if self._arch is not None else resolve_arch_tuning(target)
 
-    def _pad_ctas(self, target: AcceleratorTarget) -> int:
-        arch = self._resolve_arch(target)
-        return 4 if arch is None else arch.coop_decode.coop_grid_pad_ctas
-
     def use_pdl(self, target: AcceleratorTarget) -> bool:
         del target
         return False
@@ -292,64 +325,6 @@ class AmdMoEBackend:
     def trellis_qdata_alignment(self, block_size: int) -> tuple[int, int, bool]:
         del block_size
         return 4, 8, False
-
-    def use_trellis_down_fused_coop(
-        self, target: AcceleratorTarget, *, top_k: int, block_size: int, blocks_per_row: int
-    ) -> bool:
-        """Return True when cooperative 4-warp x 4-row ``down_fused`` beats the 1-warp kernel."""
-        arch = self._resolve_arch(target)
-        if arch is None:
-            return False
-        cd = arch.coop_decode
-        return (
-            block_size == 256
-            and top_k >= cd.fused_down_coop_min_top_k
-            and 1 <= blocks_per_row <= cd.fused_down_coop_max_bpr
-        )
-
-    def resolve_trellis_up_swiglu_grid_n(
-        self,
-        target: AcceleratorTarget,
-        inter_size: int,
-        num_pairs: int,
-        *,
-        cta_n: int = M1_UP_LDS_WARPS,
-    ) -> int:
-        """Resolve 4-warp LDS ``up_proj`` ``grid_x`` dodging gfx1201's 2048-wave cliffs."""
-        return resolve_trellis_up_swiglu_grid_n(
-            inter_size, num_pairs, cta_n=cta_n, pad_ctas=self._pad_ctas(target)
-        )
-
-    def resolve_trellis_batched_grid_n(
-        self,
-        target: AcceleratorTarget,
-        out_features: int,
-        block_n: int,
-        grid_tiles: int,
-        num_warps: int,
-    ) -> int:
-        """Resolve batched multi-warp ``grid_x`` dodging gfx1201's 2048-wave cliffs."""
-        return resolve_trellis_batched_grid_n(
-            out_features, block_n, grid_tiles, num_warps, pad_ctas=self._pad_ctas(target)
-        )
-
-    def resolve_trellis_gluon_launch(
-        self,
-        target: AcceleratorTarget,
-        *,
-        avg_m: int,
-        block_size: int,
-        bucket_block_m: int | None = None,
-    ) -> AmdTrellisGluonLaunch | None:
-        """Resolve RDNA4 Gluon LDS W8A8 MoE tile launch spec for ``(avg_m, block_size)``."""
-        arch = self._resolve_arch(target)
-        return (
-            None
-            if arch is None
-            else _resolve_trellis_gluon_launch(
-                arch, avg_m=avg_m, block_size=block_size, bucket_block_m=bucket_block_m
-            )
-        )
 
     def plan_int8_prefill(self, inp: Int8PrefillInputs) -> Int8PrefillPlan:
         arch = self._resolve_arch(inp.target)

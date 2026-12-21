@@ -128,13 +128,6 @@ class AmdBackend:
         resolved = resolve_arch_tuning(target)
         return None if resolved is None else (resolved if self._arch is None else self._arch)
 
-    def gemm_accumulator_seed(
-        self, target: AcceleratorTarget, in_features: int, output_tiles: int
-    ) -> int:
-        """Return the ``0x155555`` zero-crossing seed for long INT8 reductions when enabled."""
-        arch = self._resolve_arch(target)
-        return 0 if arch is None else accumulator_seed(arch, in_features, output_tiles)
-
     def select_execution_plan(
         self,
         target: AcceleratorTarget,
@@ -165,27 +158,6 @@ class AmdBackend:
             gemm_group_m=cfg.group_m,
         )
 
-    def supports_paired_gemm(
-        self,
-        target: AcceleratorTarget,
-        plan: LinearExecutionPlan,
-        logical_dtype: torch.dtype,
-        *,
-        rows: int,
-        in_features: int,
-        out_features: int,
-        output_row_stride: int,
-    ) -> bool:
-        """Select the shared-activation dual-accumulator GEMM on enabled RDNA4 GPUs."""
-        return _supports_paired_tile(
-            self._resolve_arch(target),
-            plan,
-            rows=rows,
-            in_features=in_features,
-            out_features=out_features,
-            output_row_bytes=logical_dtype.itemsize * output_row_stride,
-        )
-
     def supports_swiglu_epilogue(
         self,
         target: AcceleratorTarget,
@@ -208,26 +180,6 @@ class AmdBackend:
             in_features=in_features,
             out_features=out_features,
             output_row_bytes=logical_dtype.itemsize * stride,
-        )
-
-    def supports_residual_epilogue(
-        self,
-        target: AcceleratorTarget,
-        plan: LinearExecutionPlan,
-        logical_dtype: torch.dtype,
-        *,
-        rows: int,
-        in_features: int,
-        out_features: int,
-    ) -> bool:
-        """Return whether aligned RDNA4 16-bit GEMMs fuse the residual epilogue."""
-        return _supports_residual_tile(
-            self._resolve_arch(target),
-            plan,
-            logical_dtype,
-            rows=rows,
-            in_features=in_features,
-            out_features=out_features,
         )
 
     def launch_prepared_linear(

@@ -468,19 +468,12 @@ def _capture_moe_plan_signature(
         dp = planned.plan.decode_plan
         active_up = _bound_spec(dp.launch_fused_up if dp.use_fused_up_swiglu else dp.launch_up)
         active_dn = _bound_spec(dp.launch_fused_down if dp.use_fused_down else dp.launch_down)
-        extra: list[Any] = [active_up, active_dn, dp.use_pdl]
-        if backend.is_amd_hip:
-            extra.append(
-                backend.resolve_trellis_up_swiglu_grid_n(
-                    target, planned.intermediate, planned.rows * planned.top_k
-                )
-            )
         return (
             "trellis_decode",
             planned.plan.chunk_rows,
             dp.batched,
             dp.use_fused_down,
-            tuple(extra),
+            (active_up, active_dn, dp.use_pdl),
         )
     if planned.kind == "trellis_prefill":
         gluon = planned.gluon

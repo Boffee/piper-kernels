@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 import torch
+from _accelerators import mock_cuda_target
 from _oracles import standard_dtype_tolerance
 from _triton_inspection import capture_triton_launches, record_triton_launches
 from torch._dynamo.backends.common import aot_autograd
@@ -2455,3 +2456,34 @@ def test_hc_prepare_forward_ad_preserves_jvp_and_direct_gpu_empty() -> None:
     _expect_err(
         "inference-only", partial(op, gx.to(_BF16).requires_grad_(True), ewd, ewu), RuntimeError
     )
+
+
+@pytest.mark.gpu
+@_gpu
+def test_hyper_connections_empty_tensors_reject_unsupported_gpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    g, h, rank = 4, 64, 16
+    flat = g * h
+    x0 = torch.empty((0, g, h), device="cuda", dtype=_BF16)
+    wd = torch.randn((rank, flat), device="cuda", dtype=_BF16)
+    wu = torch.randn((flat, rank), device="cuda", dtype=_BF16)
+    mhc_w = torch.randn((g * (g + 2), flat), device="cuda", dtype=_FP32)
+    gate0 = torch.empty((0, g, h), device="cuda", dtype=_BF16)
+    h_pre = torch.full((g,), 0.25, device="cuda", dtype=_FP32)
+    br0 = torch.empty((0, h), device="cuda", dtype=_BF16)
+    h_res0 = torch.empty((0, g, g), device="cuda", dtype=_FP32)
+    h_post0 = torch.empty((0, g), device="cuda", dtype=_FP32)
+    out0 = torch.zeros((0, g, h), device="cuda", dtype=_BF16)
+    out_ver = out0._version
+
+    mock_cuda_target(monkeypatch, (7, 5))
+    for fn in (
+        partial(hc_prepare, x0, wd, wu),
+        partial(mhc_prepare, x0, mhc_w),
+        partial(hc_gate_mix, gate0, x0),
+        partial(stream_combine, x0, h_pre),
+        partial(stream_step, x0, br0, h_res0, h_post0, out=out0),
+    ):
+        _expect_err("requires a supported CUDA or ROCm GPU", fn)
+    assert out0._version == out_ver

@@ -7,7 +7,12 @@ from typing import Any
 
 import pytest
 import torch
-from _accelerators import rdna4_available, sm80_plus_available
+from _accelerators import (
+    forbid_device_probes,
+    mock_cuda_target,
+    rdna4_available,
+    sm80_plus_available,
+)
 from _triton_inspection import capture_triton_launches
 from torch._subclasses.fake_tensor import FakeTensorMode
 
@@ -1030,3 +1035,112 @@ def test_gpu_ewma_invalidate_compile_parity() -> None:
             assert torch.equal(ev_act, fp_ref.evict_items)
             assert torch.all(ev_act == -1)
             _assert_dir_parity(act, ref)
+
+
+def test_slot_directory_mixed_cuda_meta_rejects_without_device_probes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Mixed cuda+meta tensors in SlotDirectory / cache_plan_fetch_ reject without GPU probes."""
+    fake_mode = FakeTensorMode()
+    probe = forbid_device_probes(monkeypatch)
+    _expect_error(
+        "must be on cuda:0, got meta",
+        lambda: SlotDirectory.empty(
+            num_items=16,
+            num_resident=4,
+            device="cuda:0",
+            tier_resident_counts=(2, 2),
+            item_tier=_meta_int32(16),
+        ),
+    )
+
+    with fake_mode:
+        fake_dir = _empty_dir(16, 4, 2, "cuda:0")
+        meta_dir = _empty_dir(16, 4, 2, "meta")
+        specs = slot_directory_storage_specs(num_items=16, num_resident=4, num_scratch=2)
+        mixed_ts = {
+            k: torch.empty(sh, dtype=dt, device="meta" if k == "slot_to_item" else "cuda:0")
+            for k, (sh, dt) in specs.tensors.items()
+        }
+        _expect_error(
+            "must be on cuda:0, got meta",
+            lambda: SlotDirectory.from_tensors(
+                tensors=mixed_ts, num_items=16, num_resident=4, num_scratch=2
+            ),
+        )
+        _expect_error(
+            "must be on cuda:0, got meta",
+            lambda: cache_plan_fetch_(_meta_int32(4), fake_dir),
+        )
+        _expect_error(
+            "must be on meta, got cuda:0",
+            lambda: cache_plan_fetch_(
+                torch.empty((4,), dtype=torch.int32, device="cuda:0"), meta_dir
+            ),
+        )
+    probe.assert_not_called()
+
+
+@pytest.mark.gpu
+@_GPU
+def test_slot_directory_planners_unsupported_gpu_preserve_version(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """All SlotDirectory in-place planners reject sm75 before bumping ._version or mutating."""
+    dev = torch.device("cuda")
+    ewma_dir = _empty_dir(16, 4, 2, dev, initial_resident_items=[0, 1])
+    s3_dir = _empty_dir(16, 4, 2, dev, policy="s3_fifo", initial_resident_items=[0, 1])
+    req_ne, req_e = _int32([0, 5, 6], dev), torch.zeros((0,), dtype=torch.int32, device=dev)
+
+    def _buf(n: int) -> torch.Tensor:
+        return torch.full((n,), 0x77, dtype=torch.int32, device=dev)
+
+    fetch_out = _fetch_out_buffers(dev, 4, fill=0x77)
+    put_out = {
+        "out_src_indices": _buf(4),
+        "out_dst_slots": _buf(4),
+        "out_evict_items": _buf(4),
+        "out_num_ops": _buf(1),
+    }
+    wave_out = {"out_fetch_items": _buf(4), "out_num_ops": _buf(1)}
+    wmap_out = _buf(16)
+    wp_ne = ExchangePlan(num_ops=_int32([2], dev), fetch_items=_int32([5, 6], dev))
+    wp_e = ExchangePlan(
+        num_ops=_int32([0], dev), fetch_items=torch.zeros((0,), dtype=torch.int32, device=dev)
+    )
+    watched = (
+        *ewma_dir.directory_tensors(),
+        *s3_dir.directory_tensors(),
+        *fetch_out.values(),
+        *put_out.values(),
+        *wave_out.values(),
+        wmap_out,
+    )
+    versions = [t._version for t in watched]
+    snaps = [t.clone() for t in watched]
+
+    mock_cuda_target(monkeypatch, (7, 5))
+    calls: tuple[Callable[[], object], ...] = (
+        *(lambda r=r: cache_plan_fetch_(r, ewma_dir, **fetch_out) for r in (req_ne, req_e)),
+        *(lambda r=r: cache_plan_fetch_(r, s3_dir, **fetch_out) for r in (req_ne, req_e)),
+        *(lambda r=r: cache_plan_put_(r, s3_dir, **put_out) for r in (req_ne, req_e)),
+        *(lambda r=r: cache_plan_waves_(r, ewma_dir, **wave_out) for r in (req_ne, req_e)),
+        *(
+            lambda wp=wp: cache_build_wave_map_(wp, ewma_dir, wave=0, out=wmap_out)
+            for wp in (wp_ne, wp_e)
+        ),
+    )
+    for fn in calls:
+        _expect_error("unsupported accelerator", fn)
+        assert [t._version for t in watched] == versions
+        for t, snap in zip(watched, snaps, strict=True):
+            assert torch.equal(t, snap)
+
+    probe = forbid_device_probes(monkeypatch)
+    _expect_error(
+        f"requested_ids must be on {ewma_dir.device}, got meta",
+        lambda: cache_plan_fetch_(_meta_int32(4), ewma_dir),
+    )
+    probe.assert_not_called()
+    for t, snap in zip(watched, snaps, strict=True):
+        assert torch.equal(t, snap)

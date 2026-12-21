@@ -13,9 +13,6 @@ from pathlib import Path
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels._tuning_io import load_arch_tunings
 
-FUSED_NUM_WARPS_VALUES = (1, 2, 4, 8, 16)
-ROTATION_NUM_WARPS_VALUES = (1, 2, 4, 8)
-QUANTIZATION_NUM_WARPS_VALUES = (1, 2, 4, 8)
 GEMM_BLOCK_M_VALUES = (16, 32, 64, 128)
 GEMM_BLOCK_N_VALUES = (16, 32, 64, 128, 256)
 GEMM_BLOCK_K_VALUES = (32, 64, 128)
@@ -95,18 +92,6 @@ class NvidiaArchTuning:
     multi_gemm: NvidiaMultiGemmTuning
     use_pdl: bool = False
 
-
-BASELINE_GEMM_CONFIG = NvidiaGemmConfig(
-    kernel="triton",
-    block_m=128,
-    block_n=256,
-    block_k=128,
-    num_warps=8,
-    num_stages=3,
-    group_m=16,
-    specialize_m=True,
-    explicit_bias_fma=False,
-)
 
 GROUPED_TRITON_FALLBACK = NvidiaGemmConfig(
     kernel="triton",
@@ -265,8 +250,6 @@ def match_gemm_config(
 __all__ = [
     "ARCH_TUNINGS",
     "ASYNC_COPY_VALID_TILES",
-    "BASELINE_GEMM_CONFIG",
-    "FUSED_NUM_WARPS_VALUES",
     "GEMM_BLOCK_K_VALUES",
     "GEMM_BLOCK_M_VALUES",
     "GEMM_BLOCK_N_VALUES",
@@ -275,8 +258,6 @@ __all__ = [
     "GEMM_NUM_STAGES_VALUES",
     "GEMM_NUM_WARPS_VALUES",
     "GROUPED_TRITON_FALLBACK",
-    "QUANTIZATION_NUM_WARPS_VALUES",
-    "ROTATION_NUM_WARPS_VALUES",
     "TUNING_DATA_PATH",
     "VENDOR_STAGES",
     "NvidiaArchTuning",

@@ -24,26 +24,16 @@ from ..contracts import (
 from . import launch
 from .launch import NvidiaGemmLaunch
 from .tuning import (
-    BASELINE_GEMM_CONFIG,
-    FUSED_NUM_WARPS_VALUES,
     GROUPED_TRITON_FALLBACK,
-    QUANTIZATION_NUM_WARPS_VALUES,
-    ROTATION_NUM_WARPS_VALUES,
     NvidiaArchTuning,
     NvidiaGemmConfig,
     NvidiaGemvTuning,
     match_gemm_config,
     resolve_arch_tuning,
-    validate_gemm_config,
 )
 
 if TYPE_CHECKING:
     import torch
-
-
-def _choices(values: tuple[int, ...]) -> str:
-    *leading, last = values
-    return f"{', '.join(map(str, leading))}, or {last}"
 
 
 def _is_fp16_or_bf16(dtype: torch.dtype) -> bool:
@@ -144,60 +134,9 @@ class NvidiaBackend:
         return _gemm_config_to_plan(in_features, cfg, allow_dp4a_gemv=allow_gemv)
 
     @staticmethod
-    def validate_execution_plan(
-        plan: LinearExecutionPlan, *, arch: str | None = None
-    ) -> LinearExecutionPlan:
-        """Validate NVIDIA preparation warp limits and GEMM kernel capabilities for ``plan``."""
-        if plan.fused_num_warps not in FUSED_NUM_WARPS_VALUES:
-            raise ValueError(
-                f"ConvRot fused preparation num_warps must be {_choices(FUSED_NUM_WARPS_VALUES)}"
-            )
-        if plan.rotation_num_warps not in ROTATION_NUM_WARPS_VALUES:
-            raise ValueError(
-                f"ConvRot split rotation num_warps must be {_choices(ROTATION_NUM_WARPS_VALUES)}"
-            )
-        if plan.quantization_num_warps not in QUANTIZATION_NUM_WARPS_VALUES:
-            raise ValueError(
-                "ConvRot split quantization num_warps must be "
-                f"{_choices(QUANTIZATION_NUM_WARPS_VALUES)}"
-            )
-        validate_gemm_config(
-            NvidiaGemmConfig(
-                kernel=plan.gemm_kernel,
-                block_m=plan.gemm_block_m,
-                block_n=plan.gemm_block_n,
-                block_k=plan.gemm_block_k,
-                num_warps=plan.gemm_num_warps,
-                num_stages=plan.gemm_num_stages,
-                group_m=plan.gemm_group_m,
-                specialize_m=plan.triton_specialize_m,
-                explicit_bias_fma=plan.triton_explicit_bias_fma,
-            ),
-            arch=arch,
-        )
-        return plan
-
-    @staticmethod
-    def baseline_execution_plan(*, in_features: int) -> LinearExecutionPlan:
-        """Build the historical fixed schedule for explicit benchmark comparisons."""
-        return _gemm_config_to_plan(in_features, BASELINE_GEMM_CONFIG)
-
-    @staticmethod
     def grouped_triton_plan(plan: LinearExecutionPlan) -> LinearExecutionPlan:
         """Keep preparation while selecting the rounding-compatible alignment fallback."""
         return _replace_gemm_config(plan, GROUPED_TRITON_FALLBACK)
-
-    def supports_residual_epilogue(
-        self,
-        target: AcceleratorTarget,
-        plan: LinearExecutionPlan,
-        logical_dtype: torch.dtype,
-    ) -> bool:
-        """Return whether ``plan`` fuses the 16-bit residual epilogue on ``target``."""
-        if not _is_fp16_or_bf16(logical_dtype):
-            return False
-        arch = self._resolve_arch(target)
-        return arch is not None and plan.gemm_kernel in arch.gemm.residual_kernels
 
     def supports_swiglu_epilogue(
         self,

@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 import torch
-from _accelerators import rdna4_available, sm8x_available, sm12x_available
+from _accelerators import mock_cuda_target, rdna4_available, sm8x_available, sm12x_available
 from _triton_inspection import record_triton_launches
 from torch._dynamo.testing import CompileCounterWithBackend
 from torch._subclasses.fake_tensor import FakeTensorMode
@@ -1477,3 +1477,31 @@ def test_qkv_prepare_validate_tuning_rejects_invalid_tables() -> None:
         nvidia_backend.BACKEND.select_plan(cpu, total_tokens=1, total_heads=8, head_dim=64)
     with pytest.raises(ValueError, match="AMD RDNA4"):
         amd_backend.BACKEND.select_plan(cpu, total_tokens=1, total_heads=8, head_dim=64)
+
+
+@_REQUIRE_GPU
+@pytest.mark.gpu
+def test_prepare_attention_qkv_unsupported_gpu_preserves_cache_version(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    device = torch.device("cuda")
+    cos, sin = _make_cos_sin((2, 64), dtype=torch.bfloat16, device=device)
+    cases = []
+    for batch in (1, 0):
+        q = torch.randn((batch, 2, 4, 64), dtype=torch.bfloat16, device=device)
+        k = torch.randn((batch, 2, 2, 64), dtype=torch.bfloat16, device=device)
+        v = torch.randn((batch, 2, 2, 64), dtype=torch.bfloat16, device=device)
+        kc = torch.full((batch, 8, 2, 64), 7.5, dtype=torch.bfloat16, device=device)
+        vc = torch.full((batch, 8, 2, 64), -3.25, dtype=torch.bfloat16, device=device)
+        slots = torch.zeros((batch, 2), dtype=torch.int32, device=device)
+        cases.append((q, k, v, kc, vc, slots, kc.clone(), vc.clone(), kc._version, vc._version))
+
+    mock_cuda_target(monkeypatch, (7, 5))
+    for q, k, v, kc, vc, slots, kc_before, vc_before, kc_ver, vc_ver in cases:
+        with pytest.raises(ValueError, match="NVIDIA SM8x/SM12x or AMD RDNA4 GPU"):
+            prepare_attention_qkv(
+                q, k, cos=cos, sin=sin, value=v, k_cache=kc, v_cache=vc, slot_indices=slots
+            )
+        assert (kc._version, vc._version) == (kc_ver, vc_ver)
+        assert torch.equal(kc, kc_before)
+        assert torch.equal(vc, vc_before)

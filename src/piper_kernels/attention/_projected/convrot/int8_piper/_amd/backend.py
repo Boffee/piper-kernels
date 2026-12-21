@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING
 
 from piper_kernels._triton.amd_compiler_workarounds import LDS_ONLY_FENCE_ATTRS
 from piper_kernels._triton.targets import AcceleratorTarget
@@ -199,26 +199,6 @@ class AmdSparseProjectionBackend:
             ),
         )
         return self._plan_for_arch(arch, inputs)
-
-    def partial_row_block_size(
-        self,
-        input_qdata: torch.Tensor,
-        weight_qdata: torch.Tensor,
-        *,
-        operation: Literal["key", "value"],
-        head_dim: int,
-        rotary_dim: int = 0,
-        target: AcceleratorTarget | None = None,
-    ) -> int:
-        """Return RDNA4's row block height for partial K/V launches."""
-        return self._resolve_plan(
-            input_qdata,
-            weight_qdata,
-            operation=operation,
-            head_dim=head_dim,
-            rotary_dim=rotary_dim,
-            target=target,
-        ).block_m
 
     def project_query(
         self,

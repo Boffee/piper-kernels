@@ -111,9 +111,7 @@ def _compile_proj(
         aligned_nk=aligned_nk,
         group_m=group_m,
         per_tile_tail=bool(group_m),
-        accumulator_seed=amd_backend.gemm_accumulator_seed(
-            AcceleratorTarget("hip", arch), 8192, 64
-        ),
+        accumulator_seed=amd_tuning.accumulator_seed(amd_tuning.ARCH_TUNINGS[arch], 8192, 64),
     )
     return triton.compile(
         src,
@@ -272,7 +270,7 @@ def test_amd_paired_projection_compiles_to_matrix_instructions(arch: str, aligne
         aligned_nk=aligned_nk,
         group_m=plan.gemm_group_m,
         per_tile_tail=bool(plan.gemm_group_m),
-        accumulator_seed=amd_backend.gemm_accumulator_seed(target, 8_192, 64),
+        accumulator_seed=amd_tuning.accumulator_seed(amd_tuning.ARCH_TUNINGS[arch], 8_192, 64),
     )
     compiled = triton.compile(
         src,
@@ -355,9 +353,7 @@ def test_gfx1201_production_gemm_rules_compile_without_spills(
         aligned_nk=aligned_nk,
         group_m=cfg.group_m,
         per_tile_tail=False if full_vgpr else bool(cfg.group_m),
-        accumulator_seed=amd_backend.gemm_accumulator_seed(
-            AcceleratorTarget("hip", "gfx1201"), 4096, 64
-        ),
+        accumulator_seed=amd_tuning.accumulator_seed(amd_tuning.ARCH_TUNINGS["gfx1201"], 4096, 64),
         attrs=ptr_attrs,
     )
     compiled = compile_and_assert_zero_spills(
@@ -612,7 +608,7 @@ def test_amd_splitk_kernels_compile_to_matrix_instructions(
     plan = amd_backend.select_execution_plan(
         target, in_features=in_f, rows=rows, out_features=out_f
     )
-    seed = amd_backend.gemm_accumulator_seed(target, seed_k, 64) if seed_k else 0
+    seed = amd_tuning.accumulator_seed(amd_tuning.ARCH_TUNINGS[arch], seed_k, 64) if seed_k else 0
     if seed_k == 8192:
         assert seed > 0
     b2_on = paired and b2_ty is not None

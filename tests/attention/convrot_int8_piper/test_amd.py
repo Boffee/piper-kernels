@@ -151,7 +151,13 @@ def _amd_plan(
             input_features=input_qdata.shape[2],
             heads=weight_qdata.shape[0] // head_dim,
             rotary_dim=rotary_dim,
-            operands_aligned=True,
+            operands_aligned=amd_backend.check_operands_aligned(
+                input_qdata,
+                weight_qdata,
+                storage_sequence_length=_padded_sequence_length(input_qdata.shape[1]),
+                rotary_dim=rotary_dim,
+                head_dim=head_dim,
+            ),
         ),
     )
 
@@ -752,20 +758,12 @@ def test_amd_gluon_public_window_bias_and_partial_kv_contracts(head_dim, heads, 
     kv_angles = torch.rand((seq_kv, rotary_dim), device="cuda") * (2 * torch.pi)
     k_cos, k_sin = kv_angles.cos(), kv_angles.sin()
     assert (
-        amd_backend.BACKEND.partial_row_block_size(
+        _amd_plan(
             qk_data, weights[1], operation="key", head_dim=head_dim, rotary_dim=rotary_dim
-        )
+        ).block_m
         == 128
     )
-    assert (
-        amd_backend.BACKEND.partial_row_block_size(
-            qk_data,
-            weights[2],
-            operation="value",
-            head_dim=head_dim,
-        )
-        == 128
-    )
+    assert _amd_plan(qk_data, weights[2], operation="value", head_dim=head_dim).block_m == 128
 
     k_full = _filled_outputs("key", "cuda", batch=1, heads=heads, storage=seq_kv, head_dim=head_dim)
     k_split = _filled_outputs(

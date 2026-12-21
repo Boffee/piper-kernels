@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Sequence
+from dataclasses import replace
 from typing import Any
 
 import pytest
@@ -496,12 +497,25 @@ def _compile_plan_matmul(
 def test_nvidia_paired_projection_compiles_to_matrix_instructions(
     architecture: int, aligned_nk: bool, baseline: bool
 ) -> None:
+    selected = nvidia_backend.BACKEND.select_execution_plan(
+        AcceleratorTarget("cuda", f"sm{architecture}"), in_features=512
+    )
     plan = (
-        nvidia_backend.BACKEND.baseline_execution_plan(in_features=512)
-        if baseline
-        else nvidia_backend.BACKEND.select_execution_plan(
-            AcceleratorTarget("cuda", f"sm{architecture}"), in_features=512
+        replace(
+            selected,
+            gemm_kernel="triton",
+            gemm_block_m=128,
+            gemm_block_n=256,
+            gemm_block_k=128,
+            gemm_num_warps=8,
+            gemm_num_stages=3,
+            gemm_group_m=16,
+            triton_specialize_m=True,
+            triton_explicit_bias_fma=False,
+            allow_dp4a_gemv=False,
         )
+        if baseline
+        else selected
     )
     compiled = _compile_plan_matmul(
         plan,
@@ -564,7 +578,10 @@ def test_sm8x_schedules_compile_within_consumer_shared_memory(
     plan = nvidia_backend.BACKEND.select_execution_plan(
         AcceleratorTarget("cuda", "sm80"), in_features=5376, rows=rows, out_features=out_features
     )
-    nvidia_backend.BACKEND.validate_execution_plan(plan)
+    nvidia_tuning.validate_gemm_config(
+        nvidia_tuning.match_gemm_config(_SM80_TUNING, rows=rows, out_features=out_features),
+        arch="sm80",
+    )
     compiled = _compile_plan_matmul(
         plan,
         architecture,

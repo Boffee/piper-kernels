@@ -1507,26 +1507,33 @@ def test_nvidia_m1_fused_down_tail_coop_schedule_and_offline_zero_spills(
 @pytest.mark.parametrize("arch", [80, 89, 120])
 def test_nvidia_trellis_midbatch_avgm_dispatch_and_offline_zero_spills(arch: int) -> None:
     if arch == 120:
-        use_batched = nv_backend.BACKEND.use_trellis_w8a8_batched_decode
-        for rows, top_k, slots, bs, exp in (
+        sm120_t = AcceleratorTarget.from_compiler_target(_SM120)
+        for rows, top_k, slots, bs, exp_batched in (
             (1, 8, 256, 256, False),
             (16, 2, 16, 256, True),
             (16, 8, 4, 256, False),
-            (16, 8, 4, 32, True),
+            (16, 64, 1, 256, True),
+            (16, 8, 4, 32, False),
             (2, 513, 1024, 256, False),
             (200, 8, 2048, 256, False),
             *((r, 8, 256, bs, r <= 32) for bs in (64, 128, 256) for r in (24, 32, 33)),
+            (33, 4, 256, 256, True),
         ):
-            assert (
-                use_batched(
-                    rows=rows,
-                    top_k=top_k,
-                    expected_slots=slots,
-                    up_block_size=bs,
-                    down_block_size=bs,
-                )
-                is exp
+            plan = _plan_trellis_moe(
+                nv_backend.BACKEND,
+                sm120_t,
+                rows=rows,
+                top_k=top_k,
+                num_slots=slots,
+                shape=(512, 512),
+                block_size=bs,
             )
+            is_batched = (
+                plan.kind == "w8a8_decode"
+                and plan.decode_plan is not None
+                and plan.decode_plan.batched
+            )
+            assert is_batched is exp_batched
 
     gt = cuda_target(arch)
     for rows, num_slots in {
@@ -1738,7 +1745,6 @@ def test_nvidia_m1_fused_up_swiglu_schedule_and_offline_zero_spills(
 
 def test_offline_rdna4_trellis_policy_and_wave_cliff_dodger() -> None:
     """Verify pure-Python RDNA4 Trellis decode/batched/coop/rpw policies and wave-cliff dodgers."""
-    amd_be = amd_backend.BACKEND
     targets = tuple(AcceleratorTarget.from_compiler_target(t) for t in (_GFX1200, _GFX1201))
     gfx1201_t = targets[1]
 
@@ -1759,12 +1765,8 @@ def test_offline_rdna4_trellis_policy_and_wave_cliff_dodger() -> None:
                 gfx1201_t, rows=1, top_k=top_k, num_slots=16, shape=(2048, inter_b), block_size=bs
             )
             assert dp.use_fused_down is True
-            assert (
-                amd_be.use_trellis_down_fused_coop(
-                    gfx1201_t, top_k=top_k, block_size=bs, blocks_per_row=inter_b // bs
-                )
-                is expect_coop
-            )
+            assert isinstance(dp.launch_fused_down, partial)
+            assert dp.launch_fused_down.keywords["spec"].use_coop is expect_coop
 
     # 2. Fused up_proj+SwiGLU, 1-input m1_up_lds rpw, & batched multi-warp policy on gfx1200/1201.
     up_cases: tuple[
@@ -1842,28 +1844,67 @@ def test_offline_rdna4_trellis_policy_and_wave_cliff_dodger() -> None:
                     exp_dn,
                 )
 
-    # 3. 1-D (up_swiglu) and 2-D (batched) wave-cliff dodgers avoid [2033..2048] mod 2048.
-    for cta_n in (4, 8, 16):
-        for inter_size, num_pairs in ((512, 6), (512, 8), (512, 9), (512, 10), (256, 8), (2048, 1)):
-            gn = amd_be.resolve_trellis_up_swiglu_grid_n(
-                gfx1201_t, inter_size, num_pairs, cta_n=cta_n
-            )
-            _assert_avoids_rdna4_wave_cliff(
-                gn,
-                triton.cdiv(inter_size, cta_n),
-                (gn * 4 * num_pairs, gn * 4),
-                f"I={inter_size} P={num_pairs}",
-            )
-    for out_f, bn, tiles, nw in (
-        (1024, 8, 18, 8),
-        (1024, 8, 27, 8),
-        (512, 8, 18, 8),
-        (512, 8, 72, 8),
-        (2048, 16, 18, 4),
-        (2048, 16, 36, 4),
-        (2048, 16, 72, 4),
+    # 3. 1-D (up_swiglu/m1_up_lds) and 2-D (batched) wave-cliff dodgers avoid [2033..2048] mod 2048.
+    for inter_size, num_pairs in ((512, 6), (512, 8), (512, 9), (512, 10), (256, 8), (2048, 1)):
+        dp, _, _ = _plan_amd_decode(
+            gfx1201_t,
+            rows=1,
+            top_k=num_pairs,
+            num_slots=16,
+            shape=(2048, inter_size),
+            block_size=256,
+            activation_fn="swiglu",
+        )
+        assert isinstance(dp.launch_fused_up, partial)
+        gn = dp.launch_fused_up.keywords["spec"].grid_n
+        _assert_avoids_rdna4_wave_cliff(
+            gn,
+            triton.cdiv(inter_size, 4),
+            (gn * 4 * num_pairs, gn * 4),
+            f"swiglu I={inter_size} P={num_pairs}",
+        )
+    for inter_size, num_pairs, exp_cta_n in (
+        (256, 2, 4),
+        (256, 8, 8),
+        (512, 6, 8),
+        (2048, 1, 8),
+        (512, 8, 16),
+        (512, 9, 16),
+        (512, 10, 16),
+        (2048, 2, 16),
     ):
-        gn = amd_be.resolve_trellis_batched_grid_n(gfx1201_t, out_f, bn, tiles, nw)
+        _, up_s, _ = _plan_amd_decode(
+            gfx1201_t,
+            rows=1,
+            top_k=num_pairs,
+            num_slots=16,
+            shape=(2048, inter_size),
+            block_size=256,
+            activation_fn="relu2",
+        )
+        assert (up_s.kind, up_s.block_n) == ("m1_up_lds", exp_cta_n)
+        gn = up_s.grid_n
+        _assert_avoids_rdna4_wave_cliff(
+            gn,
+            triton.cdiv(inter_size, exp_cta_n),
+            (gn * 4 * num_pairs, gn * 4),
+            f"m1_up_lds cta_n={exp_cta_n} I={inter_size} P={num_pairs}",
+        )
+    for rows, top_k, slots, shape, is_down, out_f, bn, tiles, nw in (
+        (2, 9, 18, (2048, 512), False, 1024, 8, 18, 8),
+        (3, 9, 27, (2048, 512), False, 1024, 8, 27, 8),
+        (2, 9, 18, (2048, 256), False, 512, 8, 18, 8),
+        (8, 9, 72, (2048, 256), False, 512, 8, 72, 8),
+        (2, 9, 18, (2048, 512), True, 2048, 16, 18, 4),
+        (4, 9, 36, (2048, 512), True, 2048, 16, 36, 4),
+        (8, 9, 72, (2048, 512), True, 2048, 16, 72, 4),
+    ):
+        _, up_s, dn_s = _plan_amd_decode(
+            gfx1201_t, rows=rows, top_k=top_k, num_slots=slots, shape=shape, block_size=256
+        )
+        spec = dn_s if is_down else up_s
+        assert (spec.block_n, spec.num_warps) == (bn, nw)
+        gn = spec.grid_n
         _assert_avoids_rdna4_wave_cliff(
             gn,
             triton.cdiv(out_f, bn),

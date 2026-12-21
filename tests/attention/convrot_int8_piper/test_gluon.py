@@ -12,7 +12,6 @@ from _accelerators import (
 from _triton_inspection import capture_triton_launch_metadata, capture_triton_launches
 from torch._subclasses.fake_tensor import FakeTensorMode
 
-from piper_kernels._triton._nvidia import tma as gluon_tma
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention._projected.convrot.int8_piper import (
     contracts,
@@ -145,11 +144,7 @@ def _default_plan(
             input_features=input_qdata.shape[2],
             heads=weight_qdata.shape[0] // head_dim,
             rotary_dim=rotary_dim,
-            operands_aligned=(
-                gluon_tma.async_copy_operands_aligned(input_qdata, weight_qdata)
-                and input_qdata.is_contiguous()
-                and weight_qdata.is_contiguous()
-            ),
+            operands_aligned=nv_backend.check_operands_aligned(input_qdata, weight_qdata),
         ),
     )
 
@@ -488,14 +483,14 @@ def test_execution_plan_checks_both_operand_pointer_alignments(capability, opera
         target=target,
     )
     if capability == (8, 9):
-        assert nv_backend.BACKEND.partial_row_block_size(
+        assert _default_plan(
             operands[0],
             operands[2],
             operation="key",
             head_dim=128,
             rotary_dim=96,
             target=target,
-        ) == (128 if offset % 16 == 0 else 64)
+        ).block_m == (128 if offset % 16 == 0 else 64)
     gluon_kernel = "gluon_tma" if capability == (12, 0) else "gluon_async_copy"
     assert plan.kernel == (gluon_kernel if offset % 16 == 0 else "triton")
 
@@ -520,14 +515,14 @@ def test_execution_plan_requires_contiguous_operands(capability, operand_index):
     )
     if capability == (8, 9):
         assert (
-            nv_backend.BACKEND.partial_row_block_size(
+            _default_plan(
                 operands[0],
                 operands[2],
                 operation="key",
                 head_dim=128,
                 rotary_dim=96,
                 target=target,
-            )
+            ).block_m
             == 64
         )
     assert plan.kernel == "triton"
@@ -706,9 +701,13 @@ def test_gluon_partial_row_block_launches_match_full_and_preserve_guards(
     bias = torch.randn(heads * 128, device="cuda").bfloat16()
     execution_plan = _gluon_plan(kernel)
     assert (
-        nv_backend.BACKEND.partial_row_block_size(
-            operands[0], operands[2], operation=operation, head_dim=128, rotary_dim=96
-        )
+        _default_plan(
+            operands[0],
+            operands[2],
+            operation=operation,
+            head_dim=128,
+            rotary_dim=0 if operation == "value" else 96,
+        ).block_m
         == 128
     )
 

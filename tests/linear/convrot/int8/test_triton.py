@@ -137,7 +137,19 @@ def _rand_prepared(
 
 
 def _baseline_plan(k: int, *, grouped: bool = False) -> Any:
-    plan = nvidia_backend.BACKEND.baseline_execution_plan(in_features=k)
+    plan = replace(
+        _select_plan(_SM120, in_features=k),
+        gemm_kernel="triton",
+        gemm_block_m=128,
+        gemm_block_n=256,
+        gemm_block_k=128,
+        gemm_num_warps=8,
+        gemm_num_stages=3,
+        gemm_group_m=16,
+        triton_specialize_m=True,
+        triton_explicit_bias_fma=False,
+        allow_dp4a_gemv=False,
+    )
     return nvidia_backend.BACKEND.grouped_triton_plan(plan) if grouped else plan
 
 

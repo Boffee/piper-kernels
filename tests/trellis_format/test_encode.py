@@ -21,7 +21,6 @@ from piper_kernels.weights.trellis import (
 )
 from piper_kernels.weights.trellis._encoder.dispatch import (
     encode_matrix,
-    pack_states,
     pack_states_into,
 )
 from piper_kernels.weights.trellis._reference import compute_states
@@ -163,7 +162,16 @@ def _correlated_hessian(
 def test_pack_states_inverts_the_decoder_windows(layout: TrellisLayout) -> None:
     gen = torch.Generator().manual_seed(0)
     bits = torch.randint(0, 256, (5, layout.bytes_per_block), dtype=torch.uint8, generator=gen)
-    assert torch.equal(pack_states(compute_states(bits, layout), layout), bits)
+    states = compute_states(bits, layout)
+    # Reassemble the circular little-endian bitstream from each 18-bit state's top step_bits bits.
+    total, width = layout.block_bits, layout.step_bits
+    unpacked = torch.empty((5, total), dtype=torch.int64)
+    for t in range(layout.num_steps):
+        for i in range(width):
+            pos = (width * t + 18 - width + i) % total
+            unpacked[:, pos] = (states[:, t] >> (18 - width + i)) & 1
+    repacked = (unpacked.view(5, -1, 8) << torch.arange(8)).sum(-1).to(torch.uint8)
+    assert torch.equal(repacked, bits)
 
 
 @pytest.mark.gpu
@@ -714,9 +722,12 @@ def test_gpu_pack_states_matches_cpu_and_scatter_layouts(layout: TrellisLayout) 
         0, 256, (n_rows * bpr, layout.bytes_per_block), dtype=torch.uint8, generator=gen
     )
     states_gpu = compute_states(bits, layout).cuda()
-    assert torch.equal(pack_states(states_gpu, layout).cpu(), bits)
-
     bpb = layout.bytes_per_block
+    contiguous = torch.empty((n_rows * bpr, bpb), dtype=torch.uint8, device="cuda")
+    contiguous_starts = torch.arange(n_rows * bpr, dtype=torch.int64, device="cuda") * bpb
+    pack_states_into(states_gpu, layout, contiguous.view(-1), contiguous_starts)
+    assert torch.equal(contiguous.cpu(), bits)
+
     row_stride = bpr * bpb + 16
     row_starts = torch.arange(n_rows, dtype=torch.int64, device="cuda") * row_stride + 8
     flat_all = torch.zeros((n_rows * row_stride + 32,), dtype=torch.uint8, device="cuda")
