@@ -17,6 +17,7 @@ from piper_kernels._residual import (
     prepare_residual_target,
     validate_residual_add,
 )
+from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels._validation import tensors_may_overlap
 from piper_kernels.ops._linear.convrot.int8 import dispatch as int8_backend
 from piper_kernels.ops._linear.ops import linear, prepare_input
@@ -154,7 +155,7 @@ def require_quantized_ffn_backend(
             or is_convrot_trellis(down_weight)
         )
     ):
-        int8_backend.require_linear_backend(device_tensor)
+        int8_backend.require_linear_target(device_tensor)
 
 
 def can_use_convrot_int8_fast_path(
@@ -167,7 +168,7 @@ def can_use_convrot_int8_fast_path(
         return False
     if device_tensor.device.type != "cuda":
         return False
-    return int8_backend.select_linear_backend(device_tensor) is not None
+    return int8_backend.supports_linear_target(AcceleratorTarget.from_device(device_tensor.device))
 
 
 def _resolve_output_tensor(

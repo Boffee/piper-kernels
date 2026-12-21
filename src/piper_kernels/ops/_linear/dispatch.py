@@ -1068,7 +1068,7 @@ def require_quantized_linear_device(
         torch.compiler.is_compiling()
         or not (isinstance(device_tensor, FakeTensor) or _is_fake_tensor(device_tensor))
     ):
-        int8_backend.require_linear_backend(device_tensor)
+        int8_backend.require_linear_target(device_tensor)
 
 
 def _execute_convrot_int8_prepared(

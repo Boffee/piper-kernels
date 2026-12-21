@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import torch
-from torch._subclasses.fake_tensor import is_fake
 
 from piper_kernels._triton.runtime import device_context
 
@@ -26,8 +25,7 @@ _COPY_ALIGNMENT = 16
 def _validate_copy_storage(*tensors: torch.Tensor) -> None:
     """Check the alignment required by pointer-based 16-byte ``cp.async`` copies."""
     if any(
-        not tensor.is_contiguous() or (not is_fake(tensor) and tensor.data_ptr() % _COPY_ALIGNMENT)
-        for tensor in tensors
+        not tensor.is_contiguous() or tensor.data_ptr() % _COPY_ALIGNMENT != 0 for tensor in tensors
     ):
         raise ValueError("cp.async sparse Piper requires contiguous 16-byte-aligned Q/K/V storage")
 
@@ -35,9 +33,7 @@ def _validate_copy_storage(*tensors: torch.Tensor) -> None:
 def _output_is_vector_aligned(output: torch.Tensor, strides: tuple[int, int, int]) -> bool:
     """Return whether ``output`` supports 2-element vectorized stores on every row/head."""
     vec_bytes = 8 if output.dtype is torch.float32 else 4
-    return (is_fake(output) or output.data_ptr() % vec_bytes == 0) and all(
-        s % 2 == 0 for s in strides
-    )
+    return output.data_ptr() % vec_bytes == 0 and all(s % 2 == 0 for s in strides)
 
 
 def launch_attention(

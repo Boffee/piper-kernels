@@ -139,6 +139,12 @@ def test_projection_selection_uses_operand_target_and_keeps_support_closed(
         operand = torch.empty((1,), device="cpu" if backend == "cpu" else "cuda:0")
         _mock_target(monkeypatch, backend, arch, platform=platform)
         assert (
+            dispatch.supports_projection_target(
+                AcceleratorTarget.from_device(operand.device), head_dim=head_dim
+            )
+            is supported
+        )
+        assert (
             dispatch.select_projection_backend(operand, head_dim=head_dim) is not None
         ) is supported
 
@@ -273,6 +279,7 @@ def test_output_backend_selection_matches_linear_support(monkeypatch, platform, 
     monkeypatch.setattr(sys, "platform", platform)
     forbid_device_probes(monkeypatch, "explicit target probed hardware")
     operand = torch.empty(1)
+    assert dispatch.supports_output_target(target) is supported
     selected = dispatch.select_output_backend(operand, target=target)
     if supported:
         expected = linear_dispatch.select_linear_backend(operand, target=target)

@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from functools import cache
 
 import torch
 import triton.language as tl
@@ -35,20 +34,6 @@ def _require_mailbox_primitives() -> None:
         )
 
 
-@cache
-def _get_nvidia_backend() -> SlotCacheBackend:
-    from ._nvidia.backend import BACKEND  # noqa: PLC0415
-
-    return BACKEND
-
-
-@cache
-def _get_amd_backend() -> SlotCacheBackend:
-    from ._amd.backend import BACKEND  # noqa: PLC0415
-
-    return BACKEND
-
-
 def _select_backend(
     target: AcceleratorTarget,
     backend: SlotCacheBackend | None = None,
@@ -56,9 +41,13 @@ def _select_backend(
     if backend is not None:
         return backend
     if target.is_nvidia_cuda:
-        return _get_nvidia_backend()
+        from ._nvidia.backend import BACKEND as NVIDIA_BACKEND  # noqa: PLC0415
+
+        return NVIDIA_BACKEND
     if target.is_amd_hip:
-        return _get_amd_backend()
+        from ._amd.backend import BACKEND as AMD_BACKEND  # noqa: PLC0415
+
+        return AMD_BACKEND
     raise ValueError(f"SlotDirectory has no native backend for {target}")
 
 

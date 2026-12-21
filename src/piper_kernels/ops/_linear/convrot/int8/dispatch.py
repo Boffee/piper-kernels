@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
-from functools import cache
 from typing import Protocol
 
 import torch
@@ -796,18 +795,38 @@ class LinearBackend:
         return apply_residual_add(projection, residual_add, row_offset)
 
 
-@cache
+_BACKENDS: dict[str, LinearBackend] = {}
+
+
 def _get_nvidia_backend() -> LinearBackend:
-    from ._nvidia.backend import BACKEND  # noqa: PLC0415
+    backend = _BACKENDS.get("cuda")
+    if backend is None:
+        from ._nvidia.backend import BACKEND  # noqa: PLC0415
 
-    return LinearBackend(BACKEND)
+        backend = LinearBackend(BACKEND)
+        _BACKENDS["cuda"] = backend
+    return backend
 
 
-@cache
 def _get_amd_backend() -> LinearBackend:
-    from ._amd.backend import BACKEND  # noqa: PLC0415
+    backend = _BACKENDS.get("hip")
+    if backend is None:
+        from ._amd.backend import BACKEND  # noqa: PLC0415
 
-    return LinearBackend(BACKEND)
+        backend = LinearBackend(BACKEND)
+        _BACKENDS["hip"] = backend
+    return backend
+
+
+def supports_linear_target(target: AcceleratorTarget) -> bool:
+    """Return whether ``target`` has a supported ConvRot INT8 linear backend."""
+    return _resolve_nvidia_tuning(target) is not None or _resolve_amd_tuning(target) is not None
+
+
+def require_linear_target(input: torch.Tensor) -> None:  # noqa: A002
+    """Raise ``ValueError`` if ``input.device`` lacks a supported ConvRot INT8 backend."""
+    if not supports_linear_target(AcceleratorTarget.from_device(input.device)):
+        raise ValueError(f"ConvRot INT8 optimized linear is unavailable on {input.device}")
 
 
 def select_linear_backend_for_target(target: AcceleratorTarget) -> LinearBackend | None:
@@ -838,6 +857,8 @@ def require_linear_backend(input: torch.Tensor) -> LinearBackend:  # noqa: A002
 __all__ = [
     "LinearBackend",
     "require_linear_backend",
+    "require_linear_target",
     "select_linear_backend",
     "select_linear_backend_for_target",
+    "supports_linear_target",
 ]

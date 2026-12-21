@@ -85,28 +85,18 @@ def _stride_if(tensor: torch.Tensor | None, dim: int, active: bool) -> int:
     return tensor.stride(dim) if (tensor is not None and active) else 0
 
 
-@cache
-def _get_nvidia_backend() -> TrellisKVBackend:
-    from ._nvidia.backend import BACKEND  # noqa: PLC0415
-
-    return BACKEND
-
-
-@cache
-def _get_amd_backend() -> TrellisKVBackend:
-    from ._amd.backend import BACKEND  # noqa: PLC0415
-
-    return BACKEND
-
-
 def _resolve_backend(device: torch.device, *, op_name: str) -> TrellisKVBackend:
     """Resolve the active vendor backend through its single ``backend.py`` front door."""
     if device.type == "cuda" and supports_device(device):
         target = AcceleratorTarget.from_device(device)
         if _resolve_nvidia_tuning(target) is not None:
-            return _get_nvidia_backend()
+            from ._nvidia.backend import BACKEND as NVIDIA_BACKEND  # noqa: PLC0415
+
+            return NVIDIA_BACKEND
         if _resolve_amd_tuning(target) is not None:
-            return _get_amd_backend()
+            from ._amd.backend import BACKEND as AMD_BACKEND  # noqa: PLC0415
+
+            return AMD_BACKEND
     raise ValueError(f"{op_name} requires a supported CUDA or ROCm GPU, got {device}")
 
 

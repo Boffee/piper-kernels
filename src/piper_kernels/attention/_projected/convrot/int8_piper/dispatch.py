@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from functools import cache, partial
+from functools import partial
 
 import torch
 
@@ -13,6 +13,7 @@ from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention._piper import dispatch as attention_backend
 from piper_kernels.attention._piper._budget import _SparsePiperRatioProfile
 from piper_kernels.attention._piper.contracts import (
+    SUPPORTED_HEAD_DIMS,
     TILE_ROWS,
     DenseLaunchInputs,
     validate_routing_mode,
@@ -100,18 +101,24 @@ class _GateProjection:
             )
 
 
-@cache
-def _get_nvidia_backend() -> SparseProjectionBackend:
-    from ._nvidia.backend import BACKEND  # noqa: PLC0415
+def supports_projection_target(
+    target: AcceleratorTarget,
+    *,
+    head_dim: int = 128,
+) -> bool:
+    """Return whether ``target`` supports fused ConvRot INT8 sparse Q/K/V projections."""
+    return head_dim in HEAD_DIM_VALUES and (
+        resolve_nvidia_tuning(target) is not None or resolve_amd_tuning(target) is not None
+    )
 
-    return BACKEND
 
-
-@cache
-def _get_amd_backend() -> SparseProjectionBackend:
-    from ._amd.backend import BACKEND  # noqa: PLC0415
-
-    return BACKEND
+def supports_output_target(target: AcceleratorTarget) -> bool:
+    """Return whether ``target`` supports ConvRot INT8 chunked attention output."""
+    return (
+        (resolve_nvidia_tuning(target) is not None or resolve_amd_tuning(target) is not None)
+        and attention_backend.supports_target(target)
+        and linear_backend.supports_linear_target(target)
+    )
 
 
 def _select_vendor_projection_backend(
@@ -119,9 +126,13 @@ def _select_vendor_projection_backend(
 ) -> SparseProjectionBackend | None:
     """Resolve the lazy vendor projection backend door for ``target``."""
     if resolve_nvidia_tuning(target) is not None:
-        return _get_nvidia_backend()
+        from ._nvidia.backend import BACKEND as NVIDIA_BACKEND  # noqa: PLC0415
+
+        return NVIDIA_BACKEND
     if resolve_amd_tuning(target) is not None:
-        return _get_amd_backend()
+        from ._amd.backend import BACKEND as AMD_BACKEND  # noqa: PLC0415
+
+        return AMD_BACKEND
     return None
 
 
@@ -157,11 +168,10 @@ def select_output_backend(
 ) -> LinearBackend | None:
     """Select the validated chunked attention-to-output integration on this device."""
     resolved = AcceleratorTarget.from_device(input.device) if target is None else target
-    if resolve_nvidia_tuning(resolved) is None and resolve_amd_tuning(resolved) is None:
+    head_dim = input.shape[-1] if input.ndim == 4 else 128
+    if head_dim not in SUPPORTED_HEAD_DIMS or not supports_output_target(resolved):
         return None
-    if attention_backend.select_attention_backend(input, target=resolved) is None:
-        return None
-    return linear_backend.select_linear_backend(input, target=resolved)
+    return linear_backend.select_linear_backend_for_target(resolved)
 
 
 def require_output_backend(input: torch.Tensor) -> LinearBackend:  # noqa: A002
@@ -802,4 +812,6 @@ __all__ = [
     "run_projected_query_attention_residual_add",
     "select_output_backend",
     "select_projection_backend",
+    "supports_output_target",
+    "supports_projection_target",
 ]

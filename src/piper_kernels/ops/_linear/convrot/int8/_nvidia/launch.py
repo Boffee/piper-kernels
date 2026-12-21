@@ -9,7 +9,6 @@ from dataclasses import dataclass
 
 import torch
 import triton
-from torch._subclasses.fake_tensor import FakeTensor
 
 from piper_kernels._input_activations import DEFAULT_SWIGLU_ACTIVATION
 from piper_kernels._triton._nvidia.tma import build_matrix_descriptor
@@ -73,7 +72,7 @@ def operands_aligned(*operands: torch.Tensor) -> bool:
         and operand.is_contiguous()
         and operand.shape[1] > 0
         and operand.shape[1] % 16 == 0
-        and (isinstance(operand, FakeTensor) or operand.data_ptr() % 16 == 0)
+        and operand.data_ptr() % 16 == 0
         for operand in operands
     )
 
@@ -84,7 +83,7 @@ def dp4a_operands_aligned(*operands: torch.Tensor) -> bool:
         operand.device.type == "cuda"
         and operand.dtype is torch.int8
         and operand.is_contiguous()
-        and (isinstance(operand, FakeTensor) or operand.data_ptr() % 16 == 0)
+        and operand.data_ptr() % 16 == 0
         for operand in operands
     )
 

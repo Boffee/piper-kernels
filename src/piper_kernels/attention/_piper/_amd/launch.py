@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import torch
-from torch._subclasses.fake_tensor import is_fake
 
 from piper_kernels._triton.amd_compiler_workarounds import (
     LDS_ONLY_FENCE_ATTRS,
@@ -62,7 +61,7 @@ def _is_output_aligned_16b(
         and (output.shape[0] == 1 or (resolved[0] * elem_bytes) % 16 == 0)
         and (output.shape[1] == 1 or (resolved[1] * elem_bytes) % 16 == 0)
         and (resolved[2] * elem_bytes) % 16 == 0
-        and (is_fake(output) or output.data_ptr() % 16 == 0)
+        and output.data_ptr() % 16 == 0
     )
 
 
@@ -72,7 +71,7 @@ def _is_aligned_16b(tensor: torch.Tensor) -> bool:
     return (
         (8 * element_bytes) % 16 == 0
         and tensor.stride(3) == 1
-        and (is_fake(tensor) or tensor.data_ptr() % 16 == 0)
+        and tensor.data_ptr() % 16 == 0
         and all((stride * element_bytes) % 16 == 0 for stride in tensor.stride()[:3])
     )
 
