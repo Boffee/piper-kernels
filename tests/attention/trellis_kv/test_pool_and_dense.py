@@ -1347,26 +1347,27 @@ def test_trellis_freeze_small_n_cuda_graph_and_compile() -> None:
 def test_trellis_long_context_high_split_k_parity_and_compile(head_dim: int) -> None:
     """Verify high Split-KV (>32, non-mult-64) parity, fused tail, ConvRot, and dynamic compile."""
     dev = torch.device("cuda")
-    # Prime page count (256+1 -> 514 decode_m0 tiles) keeps eff_split_k % 64 != 0 across all
-    # supported AMD WGP (28/32) and NVIDIA SM (24..170) counts.
+    # Prime page count (256+1 -> 514 decode_m0 tiles) with kv_heads=1 (16:1 GQA) keeps
+    # eff_split_k > 32 and eff_split_k % 64 != 0 across all AMD WGP (16..32) and NVIDIA SM
+    # (10..170) counts.
     num_pages = 257
     # Allocate 1 extra pool slot so pt.shape[1] (257) != pool.num_pages (258) under dynamic compile.
     pool, raw_k, _ = _make_frozen_pool(
-        num_pages + 1, 2, head_dim, device=dev, page_ids=num_pages, seed=910 + head_dim
+        num_pages + 1, 1, head_dim, device=dev, page_ids=num_pages, seed=910 + head_dim
     )
     pt = torch.arange(num_pages, dtype=_I32, device=dev).unsqueeze(0)
     npages = _i32([num_pages], dev)
     # Sample across all 257 pages so peaks span every block_s=64 reduction chunk.
-    q = make_peaky_query(raw_k[::16], 1, 32, 1, seed=920 + head_dim)
+    q = make_peaky_query(raw_k[::16], 1, 16, 1, seed=920 + head_dim)
     gate = torch.randn_like(q)
     gen = torch.Generator(device=dev).manual_seed(930 + head_dim)
-    tk, tv = _rand_tail(1, 32, 2, head_dim, dev, gen=gen)
+    tk, tv = _rand_tail(1, 32, 1, head_dim, dev, gen=gen)
     tlen = _i32([19], dev)
 
     plan_inp = _cs.make_attention_inputs(
         AttentionInputs,
-        q_heads=32,
-        kv_heads=2,
+        q_heads=16,
+        kv_heads=1,
         head_dim=head_dim,
         max_pages=num_pages,
         tail_cap=32,
@@ -1401,7 +1402,7 @@ def test_trellis_long_context_high_split_k_parity_and_compile(head_dim: int) -> 
     )
 
     # Verify ConvRot INT8 epilogue at wide Split-KV (AMD last-CTA + fused tail; NVIDIA 2-stage).
-    w_hp = torch.randn((128, 32 * head_dim), dtype=_BF16, device=dev, generator=gen) * 0.05
+    w_hp = torch.randn((128, 16 * head_dim), dtype=_BF16, device=dev, generator=gen) * 0.05
     w_cr = ConvRotInt8Tensor.from_hp(w_hp, group_size=256)
     prep_fused = trellis_attention(
         q,
