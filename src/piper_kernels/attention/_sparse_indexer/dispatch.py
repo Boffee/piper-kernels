@@ -9,6 +9,7 @@ import torch
 import triton
 
 from piper_kernels._rms_norm.validation import Norm
+from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
 from piper_kernels._triton.runtime import device_context, supports_device
 from piper_kernels._triton.targets import AcceleratorTarget, device_sm_count
 
@@ -186,7 +187,12 @@ def sparse_indexer_topk_dispatch(  # noqa: PLR0912, PLR0913, PLR0915
     if q_chunk_size > block_q:
         q_chunk_size = (q_chunk_size // block_q) * block_q
 
-    u_buf = torch.empty((batch, q_chunk_size, k_blocks), dtype=torch.uint32, device=device)
+    # Pad row stride to 16 uint32 (64B) so score_kernel avoids SGPR spills on non-div16
+    # k_blocks and preserves 64B row alignment across rows (<= 60 B/row overhead).
+    u_stride_k = ((k_blocks + 15) // 16) * 16
+    u_buf = torch.empty((batch, q_chunk_size, u_stride_k), dtype=torch.uint32, device=device)[
+        ..., :k_blocks
+    ]
 
     has_weights = head_weights is not None
     w_buf = head_weights if head_weights is not None else query
@@ -208,19 +214,21 @@ def sparse_indexer_topk_dispatch(  # noqa: PLR0912, PLR0913, PLR0915
         backend=backend,
     )
 
-    top_k_pad = max(16, next_power_of_2(top_k))
     clear_hist = seq_q > q_chunk_size
     use_pdl = radix_plan.use_pdl and not clear_hist
     pdl_opts: dict[str, object] = {"launch_pdl": True} if use_pdl else {}
+    lds_opts = lds_only_fence_options(target.is_amd_hip)
 
-    # Fused INT8 decode score + inline Q quant (+ post-loop Pass-0 hist when parallel).
+    # Fused INT8 decode score + inline Q quant (+ optional post-loop Pass-0 hist when parallel).
     use_fused_score = (
         is_int8_keys
         and radix_plan.fused_score_hist_splits > 0
         and h_idx <= radix_plan.fused_score_hist_max_h
         and d_idx <= 256
     )
-    use_fused_hist = use_fused_score and radix_plan.use_parallel_hist
+    use_fused_hist = (
+        use_fused_score and radix_plan.use_parallel_hist and radix_plan.fuse_hist_in_score
+    )
     use_pdl_zero_hist = use_pdl and use_fused_hist
 
     hist_buf: torch.Tensor | None = None
@@ -296,6 +304,7 @@ def sparse_indexer_topk_dispatch(  # noqa: PLR0912, PLR0913, PLR0915
                     **pdl_opts,
                 )
 
+            # 1. Score chunk into sortable uint32 scores (and optional fused Pass-0 histogram).
             if use_fused_score:
                 fused_bk = radix_plan.fused_score_hist_block_k
                 fused_bh, fused_bd, fused_d_chunks, fused_warps, fused_stages = (
@@ -354,6 +363,7 @@ def sparse_indexer_topk_dispatch(  # noqa: PLR0912, PLR0913, PLR0915
                     use_pdl=use_pdl,
                     num_warps=fused_warps,
                     num_stages=fused_stages,
+                    **(lds_opts if not use_fused_hist else {}),
                     **pdl_opts,
                 )
             else:
@@ -413,15 +423,12 @@ def sparse_indexer_topk_dispatch(  # noqa: PLR0912, PLR0913, PLR0915
                     use_pdl=use_pdl,
                     num_warps=score_plan.num_warps,
                     num_stages=score_plan.num_stages,
+                    **lds_opts,
                     **pdl_opts,
                 )
 
-            if (
-                radix_plan.use_parallel_hist
-                and hist_buf is not None
-                and cand_u is not None
-                and cand_ids is not None
-            ):
+            # 2. Deterministic radix top-k: single-tile 4x8-bit LDS or parallel LDS radix.
+            if radix_plan.use_parallel_hist and hist_buf is not None:
                 if not use_fused_hist:
                     kernels.sparse_indexer_radix_hist_kernel[(radix_plan.num_splits, cur_rows)](
                         u_buf,
@@ -446,42 +453,56 @@ def sparse_indexer_topk_dispatch(  # noqa: PLR0912, PLR0913, PLR0915
                         block_n=radix_plan.block_n,
                         use_pdl=use_pdl,
                         num_warps=radix_plan.hist_warps,
+                        **lds_opts,
                         **pdl_opts,
                     )
-                kernels.sparse_indexer_radix_filter_kernel[(radix_plan.num_splits, cur_rows)](
-                    u_buf,
-                    q_off_buf,
-                    nkb_buf,
-                    hist_buf,
-                    cand_u,
-                    cand_ids,
-                    u_buf.stride(0),
-                    u_buf.stride(1),
-                    hist_buf.stride(0),
-                    cand_u.stride(0),
-                    q_start,
-                    query_offset_scalar,
-                    cur_q,
-                    k_blocks,
-                    top_k,
-                    radix_plan.num_splits,
-                    radix_plan.cand_cap,
-                    block_tokens,
-                    window_left,
-                    eff_right,
-                    has_q_offsets=has_q_off,
-                    has_num_key_blocks=has_nkb,
-                    hist_bits=radix_plan.hist_bits,
-                    block_n=radix_plan.block_n,
-                    use_pdl=use_pdl,
-                    num_warps=radix_plan.filter_warps,
-                    **pdl_opts,
-                )
+                if cand_u is not None and cand_ids is not None:
+                    kernels.sparse_indexer_radix_filter_kernel[(radix_plan.num_splits, cur_rows)](
+                        u_buf,
+                        q_off_buf,
+                        nkb_buf,
+                        hist_buf,
+                        cand_u,
+                        cand_ids,
+                        u_buf.stride(0),
+                        u_buf.stride(1),
+                        hist_buf.stride(0),
+                        cand_u.stride(0),
+                        q_start,
+                        query_offset_scalar,
+                        cur_q,
+                        k_blocks,
+                        top_k,
+                        radix_plan.num_splits,
+                        radix_plan.cand_cap,
+                        block_tokens,
+                        window_left,
+                        eff_right,
+                        has_q_offsets=has_q_off,
+                        has_num_key_blocks=has_nkb,
+                        hist_bits=radix_plan.hist_bits,
+                        block_n=radix_plan.block_n,
+                        use_pdl=use_pdl,
+                        num_warps=radix_plan.filter_warps,
+                        **lds_opts,
+                        **pdl_opts,
+                    )
+                    has_cand_workspace = True
+                    cand_u_arg = cand_u
+                    cand_ids_arg = cand_ids
+                    cand_stride = cand_u.stride(0)
+                    top_k_pad = max(16, next_power_of_2(top_k))
+                else:
+                    has_cand_workspace = False
+                    cand_u_arg = u_buf
+                    cand_ids_arg = out_ids
+                    cand_stride = 0
+                    top_k_pad = 16
                 kernels.sparse_indexer_radix_finalize_kernel[(cur_rows,)](
                     u_buf,
                     hist_buf,
-                    cand_u,
-                    cand_ids,
+                    cand_u_arg,
+                    cand_ids_arg,
                     q_off_buf,
                     nkb_buf,
                     out_ids,
@@ -491,7 +512,7 @@ def sparse_indexer_topk_dispatch(  # noqa: PLR0912, PLR0913, PLR0915
                     u_buf.stride(0),
                     u_buf.stride(1),
                     hist_buf.stride(0),
-                    cand_u.stride(0),
+                    cand_stride,
                     out_ids.stride(0),
                     out_ids.stride(1),
                     out_counts.stride(0),
@@ -512,19 +533,15 @@ def sparse_indexer_topk_dispatch(  # noqa: PLR0912, PLR0913, PLR0915
                     block_n=radix_plan.finalize_block_n,
                     reg_cap=radix_plan.finalize_reg_cap,
                     top_k_pad=top_k_pad,
+                    has_cand_workspace=has_cand_workspace,
                     clear_hist=clear_hist,
                     use_pdl=use_pdl,
                     num_warps=radix_plan.finalize_warps,
                     **pdl_opts,
                 )
             else:
-                cu_1cta = cand_u if cand_u is not None else u_buf
-                ci_1cta = cand_ids if cand_ids is not None else out_ids
-                stride_cand_1cta = cand_u.stride(0) if cand_u is not None else 0
-                kernels.sparse_indexer_radix_1cta_kernel[(cur_rows,)](
+                kernels.sparse_indexer_radix_single_tile_kernel[(cur_rows,)](
                     u_buf,
-                    cu_1cta,
-                    ci_1cta,
                     q_off_buf,
                     nkb_buf,
                     out_ids,
@@ -533,7 +550,6 @@ def sparse_indexer_topk_dispatch(  # noqa: PLR0912, PLR0913, PLR0915
                     out_tail_lens,
                     u_buf.stride(0),
                     u_buf.stride(1),
-                    stride_cand_1cta,
                     out_ids.stride(0),
                     out_ids.stride(1),
                     out_counts.stride(0),
@@ -543,19 +559,16 @@ def sparse_indexer_topk_dispatch(  # noqa: PLR0912, PLR0913, PLR0915
                     cur_q,
                     k_blocks,
                     top_k,
-                    radix_plan.cand_cap,
                     block_tokens,
                     window_left,
                     eff_right,
                     has_q_offsets=has_q_off,
                     has_num_key_blocks=has_nkb,
                     store_open_tail=return_open_tail,
-                    hist_bits=radix_plan.hist_bits,
-                    block_n=radix_plan.single_cta_block_n,
-                    reg_cap=radix_plan.single_cta_reg_cap,
-                    single_tile_8bit=k_blocks <= radix_plan.single_cta_block_n,
+                    block_n=radix_plan.block_n,
                     use_pdl=use_pdl,
-                    num_warps=radix_plan.single_cta_warps,
+                    num_warps=radix_plan.single_tile_warps,
+                    **lds_opts,
                     **pdl_opts,
                 )
 

@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from .contracts import SINGLE_TILE_MAX_K
-
 SCORE_BLOCK_K_VALUES: tuple[int, ...] = (64, 128)
 SCORE_STAGE_VALUES: tuple[int, ...] = (1, 2, 3, 4)
 WARP_COUNTS: tuple[int, ...] = (4, 8)
 RADIX_BLOCK_N_VALUES: tuple[int, ...] = (1024, 2048)
+# Cap transient candidate workspace (cand_u + cand_ids = 8 bytes/entry) to 32 MiB across vendors.
+CAND_WORKSPACE_MAX_BYTES = 32 * 1024 * 1024
 
 
 def next_power_of_2(n: int) -> int:
@@ -51,32 +51,18 @@ def resolve_score_block_d(
     return max_bd if d_idx >= max_bd else max(16, next_power_of_2(d_idx))
 
 
-def resolve_single_cta_block_n(
-    k_blocks: int,
-    *,
-    max_single_tile_k: int = SINGLE_TILE_MAX_K,
-) -> int:
-    """Return ``BLOCK_N`` for 1-CTA radix (full row up to ``max_single_tile_k``, else 2048)."""
-    if k_blocks <= max_single_tile_k:
-        return max(256, next_power_of_2(k_blocks))
-    return 2048
+def resolve_single_tile_block_n(k_blocks: int) -> int:
+    """Return power-of-two ``BLOCK_N`` (256..16384) covering ``k_blocks`` in one tile."""
+    return max(256, next_power_of_2(k_blocks))
 
 
-def resolve_single_cta_cand_cap(
-    max_chunk_rows: int,
-    k_blocks: int,
-    top_k: int,
-    *,
-    max_bytes: int,
-    max_single_tile_k: int = SINGLE_TILE_MAX_K,
-) -> int:
-    """Resolve bounded per-row candidate capacity for 2-pass 1-CTA radix (0 when single-tile)."""
-    if k_blocks <= max_single_tile_k:
-        return 0
-    mem_cap = max_bytes // (8 * max(1, max_chunk_rows))
-    desired_cap = max(4096, 4 * top_k)
-    cand_cap = min(k_blocks, desired_cap, mem_cap)
-    return 0 if cand_cap < top_k else cand_cap
+def resolve_single_tile_warps(block_n: int) -> int:
+    """Return zero-spill warp count for single-tile 4x8-bit LDS radix."""
+    if block_n >= 8192:
+        return 16
+    if block_n > 2048:
+        return 8
+    return 4
 
 
 def resolve_parallel_cand_cap(
@@ -85,7 +71,7 @@ def resolve_parallel_cand_cap(
     top_k: int,
     *,
     topk_mult: int,
-    max_bytes: int,
+    max_bytes: int = CAND_WORKSPACE_MAX_BYTES,
 ) -> int:
     """Resolve bounded per-row candidate workspace capacity for parallel radix."""
     mem_cap = max_bytes // (8 * max(1, rows))
@@ -119,6 +105,7 @@ def validate_int_bounds(
 
 
 __all__ = [
+    "CAND_WORKSPACE_MAX_BYTES",
     "RADIX_BLOCK_N_VALUES",
     "SCORE_BLOCK_K_VALUES",
     "SCORE_STAGE_VALUES",
@@ -128,8 +115,8 @@ __all__ = [
     "resolve_parallel_cand_cap",
     "resolve_qh_tiling",
     "resolve_score_block_d",
-    "resolve_single_cta_block_n",
-    "resolve_single_cta_cand_cap",
+    "resolve_single_tile_block_n",
+    "resolve_single_tile_warps",
     "validate_int_bounds",
     "validate_int_choice",
 ]

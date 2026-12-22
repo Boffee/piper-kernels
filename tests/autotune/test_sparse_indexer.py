@@ -134,10 +134,10 @@ def test_sparse_indexer_autotune_stages_distinguish_all_candidates(
 
         expected_counts = {
             id(nv_stages.SCORE): 96,
-            id(nv_stages.RADIX): 576,
+            id(nv_stages.RADIX): 288,
             id(nv_stages.USE_PDL): 2 if target.supports_pdl else 1,
             id(amd_stages.SCORE): 64,
-            id(amd_stages.RADIX): 320,
+            id(amd_stages.RADIX): 80,
         }
         for stage_defn in stages:
             assert_stage_distinguishes_all_candidates(
@@ -222,7 +222,7 @@ def test_sparse_indexer_stage_spill_probes(monkeypatch: pytest.MonkeyPatch) -> N
     assert amd_score_harness.spills is not None
     probed.clear()
     assert amd_score_harness.spills("score", amd_prod.score) == 0
-    assert probed == [("None", True, 3)]
+    assert probed == [("None", True, 4)]
 
     amd_radix_harness = amd_stages.RADIX.prepare(cpu, gfx1201)
     assert amd_radix_harness.spills is not None
@@ -231,3 +231,4 @@ def test_sparse_indexer_stage_spill_probes(monkeypatch: pytest.MonkeyPatch) -> N
     assert amd_radix_harness.spills("radix", amd_prod.radix) == 0
     assert probed == [("None", True, 4)]
     assert (1, 131072, 2048, False, 4096, 16) in dispatched_shapes
+    assert (64, 131072, 2048, False, 4096, 16) in dispatched_shapes

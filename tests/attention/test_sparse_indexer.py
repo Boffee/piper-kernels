@@ -2713,3 +2713,278 @@ def test_sparse_indexer_topk_2048_controlled_tie_branches(top_k: int, n_tied: in
     )
     assert torch.equal(got_cnt, torch.tensor([[top_k]], dtype=torch.int32, device=dev))
     assert torch.equal(got_ids[0, 0], expected_ids)
+
+
+@pytest.mark.gpu
+@_REQUIRE_GPU
+@pytest.mark.parametrize(
+    "n_zeros",
+    [
+        pytest.param(2200, id="inreg-zero-tie"),
+        pytest.param(6000, id="over-regcap-under-candcap-zero-tie"),
+    ],
+)
+def test_sparse_indexer_topk_finalize_zero_bin_tie_fast_exit_parity(n_zeros: int) -> None:
+    """Verify exact ascending tie-break parity on zero_bin ties inside and above reg_cap."""
+    dev = torch.device("cuda:0")
+    k_blocks, h_idx, d_idx, top_k = 32768, 4, 128, 2048
+    n_pos_spikes = 600
+    # Signed negative head weights make positive dots negative, leaving exact 0.0 ReLU scores as
+    # the winning tie bin unless overridden by a positive-weighted head.
+    q = torch.empty((1, 1, h_idx, d_idx), device=dev, dtype=_BF16)
+    w = torch.tensor([[[1.0, -1.0, -1.0, -1.0]]], device=dev, dtype=_FP32)
+    k_i8 = torch.empty((1, k_blocks, d_idx), device=dev, dtype=_I8)
+    zero_ids = torch.arange(50, 50 + n_zeros * 3, 3, device=dev, dtype=torch.long)
+    # Place strictly positive spikes AFTER all zero ties to prove ordered emit never truncates them.
+    spike_ids = torch.arange(25000, 25000 + n_pos_spikes * 5, 5, device=dev, dtype=torch.long)
+    q[0, 0, 0, :64] = 2.0
+    q[0, 0, 0, 64:] = -2.0
+    q[0, 0, 1:, :64] = -2.0
+    q[0, 0, 1:, 64:] = 2.0
+    k_i8[0, :, :64] = -1  # head 0 dot < 0, heads 1..3 dot > 0 -> negative score
+    k_i8[0, :, 64:] = 1
+    k_i8[0, zero_ids, :64] = -1
+    k_i8[0, zero_ids, 64:] = -1  # dot == 0 on all heads -> exact +0.0 score
+    k_i8[0, spike_ids, :64] = 2
+    k_i8[0, spike_ids, 64:] = -2  # head 0 dot > 0, heads 1..3 dot < 0 -> strictly positive score
+    k_sc = torch.ones((1, k_blocks), device=dev, dtype=_FP32)
+
+    with torch.inference_mode(), capture_triton_launches() as launched:
+        got_ids, got_cnt = sparse_indexer_topk(
+            q,
+            k_i8,
+            top_k,
+            head_weights=w,
+            block_tokens=1,
+            scale=1.0,
+            is_causal=False,
+            key_scales=k_sc,
+        )
+    assert "sparse_indexer_radix_finalize_kernel" in launched, launched
+    expected_ids = (
+        torch.cat((spike_ids, zero_ids[: top_k - n_pos_spikes])).sort().values.to(torch.int32)
+    )
+    assert torch.equal(got_cnt, torch.tensor([[top_k]], dtype=torch.int32, device=dev))
+    assert torch.equal(got_ids[0, 0], expected_ids)
+
+
+@pytest.mark.gpu
+@_REQUIRE_GPU
+def test_sparse_indexer_topk_single_tile_8192_and_prefill_64_parity() -> None:
+    """Verify LDS-atomic single-tile K=8192 (with open tail/causal) and Q=64 parallel prefill."""
+    dev = torch.device("cuda:0")
+    gen = torch.Generator(device=dev).manual_seed(9802)
+
+    # 1. Single-tile 8-bit at K=8192 with causal bounds, window_left, open tail, and boundary ties.
+    # Use exact integer Q with amax=127 so dynamic Q INT8 quantization is lossless -> bit-exact IDs.
+    q8 = torch.randint(-32, 33, (2, 4, 4, 128), device=dev, generator=gen)
+    q8[..., 0] = 127
+    k8 = torch.randint(-32, 33, (2, 8192, 128), device=dev, dtype=_I8, generator=gen)
+    # Force many identical scores inside batch 1's active window [3190, 8190) so the 16-warp
+    # single-tile done == 0 (eq_rank <= rem) tie-break path is directly verified bit-exact.
+    k8[1, 3200:7200] = k8[1, 3200]
+    ks8 = torch.ones((2, 8192), device=dev, dtype=_FP32)
+    w8 = torch.randn((2, 4, 4), device=dev, dtype=_FP32, generator=gen)
+    q_off8 = torch.tensor([100, 8190 * 4 + 2], device=dev, dtype=torch.int32)
+    with torch.inference_mode(), capture_triton_launches() as launched8:
+        ids8, cnt8, ts8, tl8 = sparse_indexer_topk(
+            q8.to(_BF16),
+            k8,
+            2048,
+            head_weights=w8,
+            block_tokens=4,
+            scale=1.0,
+            is_causal=True,
+            window_left=20000,
+            query_offset=q_off8,
+            return_open_tail=True,
+            key_scales=ks8,
+        )
+    assert "sparse_indexer_radix_single_tile_kernel" in launched8, launched8
+    ref_ids8, ref_cnt8, ref_ts8, ref_tl8 = sparse_indexer_topk_reference(
+        q8.to(_FP32),
+        k8.to(_FP32),
+        2048,
+        head_weights=w8,
+        block_tokens=4,
+        scale=1.0,
+        is_causal=True,
+        window_left=20000,
+        query_offset=q_off8,
+        return_open_tail=True,
+    )
+    assert torch.equal(cnt8, ref_cnt8)
+    assert torch.equal(ts8, ref_ts8)
+    assert torch.equal(tl8, ref_tl8)
+    assert torch.equal(ids8, ref_ids8)
+
+    # 2. Prefill Q=32 (q_subs=2) with non-div16 K=32771 and Q=64 (q_subs=4) with K=32768.
+    for seq_q, k_len in ((32, 32771), (64, 32768)):
+        qp = torch.randint(-32, 33, (1, seq_q, 4, 128), device=dev, generator=gen)
+        qp[..., 0] = 127
+        kp = torch.randint(-32, 33, (1, k_len, 128), device=dev, generator=gen).to(_I8)
+        ksp = torch.ones((1, k_len), device=dev, dtype=_FP32)
+        wp = torch.randn((1, seq_q, 4), device=dev, dtype=_FP32, generator=gen)
+        with torch.inference_mode(), capture_triton_launches() as launched_p:
+            ids_p, cnt_p = sparse_indexer_topk(
+                qp.to(_BF16),
+                kp,
+                2048,
+                head_weights=wp,
+                block_tokens=1,
+                scale=1.0,
+                is_causal=True,
+                query_offset=k_len - seq_q,
+                key_scales=ksp,
+            )
+        assert "sparse_indexer_score_kernel" in launched_p, launched_p
+        assert "sparse_indexer_radix_hist_kernel" in launched_p, launched_p
+        ref_ids_p, ref_cnt_p = sparse_indexer_topk_reference(
+            qp.to(_FP32),
+            kp.to(_FP32),
+            2048,
+            head_weights=wp,
+            block_tokens=1,
+            scale=1.0,
+            is_causal=True,
+            query_offset=k_len - seq_q,
+        )
+        assert torch.equal(cnt_p, ref_cnt_p)
+        assert torch.equal(ids_p, ref_ids_p)
+
+
+@pytest.mark.gpu
+@_REQUIRE_GPU
+def test_sparse_indexer_topk_single_tile_16384_two_chunk_parity() -> None:
+    """Verify 2-half block_n=16384 single-tile LDS radix across ties, tails, and non-div16 K."""
+    dev = torch.device("cuda:0")
+    gen = torch.Generator(device=dev).manual_seed(9816)
+
+    # 1. K=16384 with short row (batch 0: visible <= top_k) and heavy ties spanning the 8192 half
+    # boundary (batch 1: tests n_eq0/eq_rank1 and n_take0/slot1).
+    q16 = torch.randint(-32, 33, (2, 4, 4, 128), device=dev, generator=gen)
+    q16[..., 0] = 127
+    k16 = torch.randint(-32, 33, (2, 16384, 128), device=dev, dtype=_I8, generator=gen)
+    k16[1, 6000:12000] = k16[1, 6000]
+    ks16 = torch.ones((2, 16384), device=dev, dtype=_FP32)
+    w16 = torch.randn((2, 4, 4), device=dev, dtype=_FP32, generator=gen)
+    q_off16 = torch.tensor([2500 * 4 + 1, 16380 * 4 + 3], device=dev, dtype=torch.int32)
+    with torch.inference_mode(), capture_triton_launches() as launched16:
+        ids16, cnt16, ts16, tl16 = sparse_indexer_topk(
+            q16.to(_BF16),
+            k16,
+            3072,
+            head_weights=w16,
+            block_tokens=4,
+            scale=1.0,
+            is_causal=True,
+            window_left=50000,
+            query_offset=q_off16,
+            return_open_tail=True,
+            key_scales=ks16,
+        )
+    assert "sparse_indexer_radix_single_tile_kernel" in launched16, launched16
+    ref_ids16, ref_cnt16, ref_ts16, ref_tl16 = sparse_indexer_topk_reference(
+        q16.to(_FP32),
+        k16.to(_FP32),
+        3072,
+        head_weights=w16,
+        block_tokens=4,
+        scale=1.0,
+        is_causal=True,
+        window_left=50000,
+        query_offset=q_off16,
+        return_open_tail=True,
+    )
+    assert torch.equal(cnt16, ref_cnt16)
+    assert torch.equal(ts16, ref_ts16)
+    assert torch.equal(tl16, ref_tl16)
+    assert torch.equal(ids16, ref_ids16)
+
+    # 2. Non-div16 K=12291 decode (PDL on sm120+, second half masked by idx1 < k_blocks).
+    q_nd = torch.randint(-32, 33, (1, 1, 4, 128), device=dev, generator=gen)
+    q_nd[..., 0] = 127
+    k_nd = torch.randint(-32, 33, (1, 12291, 128), device=dev, dtype=_I8, generator=gen)
+    ks_nd = torch.ones((1, 12291), device=dev, dtype=_FP32)
+    with torch.inference_mode(), capture_triton_launches() as launched_nd:
+        ids_nd, cnt_nd = sparse_indexer_topk(
+            q_nd.to(_BF16), k_nd, 2048, is_causal=False, scale=1.0, key_scales=ks_nd
+        )
+    assert "sparse_indexer_radix_single_tile_kernel" in launched_nd, launched_nd
+    ref_ids_nd, ref_cnt_nd = sparse_indexer_topk_reference(
+        q_nd.to(_FP32), k_nd.to(_FP32), 2048, is_causal=False, scale=1.0
+    )
+    assert torch.equal(cnt_nd, ref_cnt_nd)
+    assert torch.equal(ids_nd, ref_ids_nd)
+
+    # 3. Second-half short-row emit (top_k=9000 > 8192 with visible=8500: covers idx1_short valid
+    # IDs [8192..8499] and -1 padding [8500..8999] in the second 8192-element half).
+    q_sr = torch.randint(-32, 33, (1, 1, 4, 128), device=dev, generator=gen)
+    k_sr = torch.randint(-32, 33, (1, 16384, 128), device=dev, dtype=_I8, generator=gen)
+    ks_sr = torch.ones((1, 16384), device=dev, dtype=_FP32)
+    with torch.inference_mode(), capture_triton_launches() as launched_sr:
+        ids_sr, cnt_sr = sparse_indexer_topk(
+            q_sr.to(_BF16),
+            k_sr,
+            9000,
+            is_causal=True,
+            query_offset=8500,
+            scale=1.0,
+            key_scales=ks_sr,
+        )
+    assert "sparse_indexer_radix_single_tile_kernel" in launched_sr, launched_sr
+    ref_ids_sr, ref_cnt_sr = sparse_indexer_topk_reference(
+        q_sr.to(_FP32), k_sr.to(_FP32), 9000, is_causal=True, query_offset=8500, scale=1.0
+    )
+    assert torch.equal(cnt_sr, ref_cnt_sr)
+    assert torch.equal(ids_sr, ref_ids_sr)
+
+
+@pytest.mark.gpu
+@_REQUIRE_GPU
+def test_sparse_indexer_topk_over_2048_no_cand_workspace_parity() -> None:
+    """Verify top_k > 2048 (no-cand-workspace finalize) parity, ties, and CUDA/HIP Graph replay."""
+    dev = torch.device("cuda:0")
+    gen = torch.Generator(device=dev).manual_seed(9832)
+
+    # 1. Q=1 INT8 decode with top_k=3072 at K=20000 (sm120+ PDL: finalize waits before hist load).
+    q1 = torch.randint(-32, 33, (1, 1, 4, 128), device=dev, generator=gen)
+    q1[..., 0] = 127
+    k1 = torch.randint(-32, 33, (1, 20000, 128), device=dev, dtype=_I8, generator=gen)
+    k1[0, 5000:11000] = k1[0, 5000]
+    ks1 = torch.ones((1, 20000), device=dev, dtype=_FP32)
+    with torch.inference_mode(), capture_triton_launches() as launched1:
+        ids1, cnt1 = sparse_indexer_topk(
+            q1.to(_BF16), k1, 3072, is_causal=False, scale=1.0, key_scales=ks1
+        )
+    assert "sparse_indexer_radix_finalize_kernel" in launched1, launched1
+    assert "sparse_indexer_radix_filter_kernel" not in launched1, launched1
+    ref_ids1, ref_cnt1 = sparse_indexer_topk_reference(
+        q1.to(_FP32), k1.to(_FP32), 3072, is_causal=False, scale=1.0
+    )
+    assert torch.equal(cnt1, ref_cnt1)
+    assert torch.equal(ids1, ref_ids1)
+
+    # Verify mutated-input CUDA/HIP Graph replay on the PDL no-cand-workspace finalize path.
+    _assert_topk_cudagraph_replay(
+        q1.to(_BF16), k1, 3072, gen=gen, is_causal=False, scale=1.0, key_scales=ks1
+    )
+
+    # 2. Q=4 BF16 with top_k=4096 at K=32768 covering distinct scores, exact cut, and zero ties.
+    k_bf = torch.zeros((1, 32768, 128), device=dev, dtype=_FP32)
+    k_bf[0, :, 0] = torch.rand((32768,), device=dev, generator=gen) * 10.0 + 0.1
+    k_bf[0, torch.arange(3, 3 + 4096 * 7, 7, device=dev), 1] = 100.0  # exact n_cands == top_k
+    k_bf[0, [50, 999, 15000, 31000], 2] = 50.0  # all-zero winning tie bin
+    k_bf[0, 100:8000, 3] = 5.0  # non-zero tie bin
+    k_bf[0, [10, 12000, 29000], 3] = 20.0
+    q_bf = torch.zeros((1, 4, 4, 128), device=dev, dtype=_FP32)
+    for r in range(4):
+        q_bf[0, r, 0, r] = 1.0
+    with torch.inference_mode(), capture_triton_launches() as launched2:
+        ids2, cnt2 = sparse_indexer_topk(q_bf, k_bf, 4096, is_causal=False, scale=1.0)
+    assert "sparse_indexer_radix_hist_kernel" in launched2, launched2
+    assert "sparse_indexer_radix_finalize_kernel" in launched2, launched2
+    assert "sparse_indexer_radix_filter_kernel" not in launched2, launched2
+    ref_ids2, ref_cnt2 = sparse_indexer_topk_reference(q_bf, k_bf, 4096, is_causal=False, scale=1.0)
+    assert torch.equal(cnt2, ref_cnt2)
+    assert torch.equal(ids2, ref_ids2)

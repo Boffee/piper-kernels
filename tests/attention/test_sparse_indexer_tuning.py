@@ -37,7 +37,7 @@ _AMD_ARCH_WGPS: tuple[tuple[str, int], ...] = (
 def test_contracts_constants_and_histogram_stride() -> None:
     """Verify ABI constants and histogram stride helper."""
     assert PARALLEL_HIST_MAX_TOP_K == 2048
-    assert SINGLE_TILE_MAX_K == 4096
+    assert SINGLE_TILE_MAX_K == 8192
     assert hist_workspace_stride(10) == 1026
     assert hist_workspace_stride(11) == 2050
 
@@ -186,30 +186,47 @@ def test_nvidia_production_radix_and_pdl_plans_across_canonical_gpus() -> None:
         target = AcceleratorTarget("cuda", arch)
         expect_pdl = arch in ("sm120", "sm121")
 
-        # Small-row decode up to K=8192 uses single-tile 1-CTA 16-warp radix, zero workspace.
+        # Small-row decode up to K=8192 uses single-tile 16-warp LDS radix, zero workspace.
         short_plan = nv_backend.BACKEND.plan_radix(
             target,
             SparseIndexerRadixInputs(max_chunk_rows=1, k_blocks=8192, top_k=256, q_chunk=1),
             num_sms=num_sms,
         )
         assert short_plan == SparseIndexerRadixPlan(
-            use_parallel_hist=False,
             num_splits=1,
             cand_cap=0,
-            block_n=1024,
+            block_n=8192,
             finalize_block_n=2048,
             finalize_reg_cap=2048,
             hist_warps=8,
             filter_warps=8,
             finalize_warps=8,
-            single_cta_block_n=8192,
-            single_cta_reg_cap=2048,
-            single_cta_warps=16,
+            single_tile_warps=16,
             hist_bits=10,
             fused_score_hist_splits=min(64, max(1, num_sms)),
             fused_score_hist_max_h=64,
             fused_score_hist_block_k=128,
             use_pdl=expect_pdl,
+        )
+        assert short_plan.use_parallel_hist is False
+
+        # K=16384 uses 2-half single-tile for top_k>512 & prefill; Q=1 tk<=512 stays fused parallel.
+        q1_16k_tk512 = nv_backend.BACKEND.plan_radix(
+            target,
+            SparseIndexerRadixInputs(max_chunk_rows=1, k_blocks=16384, top_k=512, q_chunk=1),
+            num_sms=num_sms,
+        )
+        assert q1_16k_tk512.use_parallel_hist is True
+        q1_16k_tk2048 = nv_backend.BACKEND.plan_radix(
+            target,
+            SparseIndexerRadixInputs(max_chunk_rows=1, k_blocks=16384, top_k=2048, q_chunk=1),
+            num_sms=num_sms,
+        )
+        assert q1_16k_tk2048.use_parallel_hist is False
+        assert (q1_16k_tk2048.block_n, q1_16k_tk2048.single_tile_warps, q1_16k_tk2048.cand_cap) == (
+            16384,
+            16,
+            0,
         )
 
         # Long DSA decode (top_k=2048, K=131072): parallel 11-bit hist + fused score+hist + PDL.
@@ -226,24 +243,44 @@ def test_nvidia_production_radix_and_pdl_plans_across_canonical_gpus() -> None:
         assert dsa_plan.fused_score_hist_max_h == 64
         assert dsa_plan.fused_score_hist_block_k == 128
 
-        # High-row prefill disables PDL even on sm120/sm121 and disables Q=1 fusion.
-        prefill_plan = nv_backend.BACKEND.plan_radix(
+        # High-row prefill K=16384 uses 2-half single-tile (0 workspace); K=32768 uses parallel.
+        prefill_16k = nv_backend.BACKEND.plan_radix(
             target,
             SparseIndexerRadixInputs(max_chunk_rows=64, k_blocks=16384, top_k=256, q_chunk=64),
             num_sms=num_sms,
         )
-        assert prefill_plan.use_parallel_hist is False
-        assert prefill_plan.use_pdl is False
-        assert prefill_plan.fused_score_hist_splits == 0
-        assert prefill_plan.filter_warps == 4
-        assert prefill_plan.finalize_warps == 4
-        assert prefill_plan.single_cta_block_n == 2048
-        assert prefill_plan.single_cta_warps == 4
-        assert prefill_plan.cand_cap == 4096
+        assert prefill_16k.use_parallel_hist is False
+        assert prefill_16k.use_pdl is False
+        assert prefill_16k.fused_score_hist_splits == 0
+        assert (prefill_16k.block_n, prefill_16k.single_tile_warps, prefill_16k.cand_cap) == (
+            16384,
+            16,
+            0,
+        )
+
+        prefill_32k = nv_backend.BACKEND.plan_radix(
+            target,
+            SparseIndexerRadixInputs(max_chunk_rows=64, k_blocks=32768, top_k=256, q_chunk=64),
+            num_sms=num_sms,
+        )
+        assert prefill_32k.use_parallel_hist is True
+        assert prefill_32k.num_splits >= 4
+        assert prefill_32k.filter_warps == 4
+        assert prefill_32k.finalize_warps == 4
+        assert prefill_32k.cand_cap == 16384
+
+        # Large top_k > 2048 with K > 16384 runs parallel hist + finalize without cand workspace.
+        large_tk = nv_backend.BACKEND.plan_radix(
+            target,
+            SparseIndexerRadixInputs(max_chunk_rows=1, k_blocks=32768, top_k=4096, q_chunk=1),
+            num_sms=num_sms,
+        )
+        assert large_tk.use_parallel_hist is True
+        assert large_tk.cand_cap == 0
 
 
 def test_amd_production_score_and_radix_plans_across_canonical_gpus() -> None:
-    """Verify bit-exact AMD RDNA4 score L2 thresholds and CU-scaled radix plans."""
+    """Verify bit-exact AMD RDNA4 score K-reuse/L2 thresholds and LDS-atomic radix plans."""
     for arch, num_wgps in _AMD_ARCH_WGPS:
         target = AcceleratorTarget("hip", arch)
         eff_cus = num_wgps * 2
@@ -276,7 +313,18 @@ def test_amd_production_score_and_radix_plans_across_canonical_gpus() -> None:
         )
         assert above_threshold.swap_grid is True
 
-        # FP32 uses max BLOCK_D=32 (4w on gfx1201, 8w on gfx1200); INT8 uses 4w and 1-byte keys.
+        # INT8 H=4 D=128: small-M uses single D-tile (bd=128, qs=1); Q>=32 derives exact
+        # floor_pow2(Q // 16) q_subs (2 at Q=32, 4 at Q>=64) without wasting masked sub-tiles.
+        for q_chunk, exp_bd, exp_qs in ((4, 128, 1), (16, 64, 1), (32, 128, 2), (64, 128, 4)):
+            p_int8 = amd_backend.BACKEND.plan_score(
+                target,
+                SparseIndexerScoreInputs(
+                    q_chunk=q_chunk, k_blocks=131072, h_idx=4, d_idx=128, is_int8=True
+                ),
+            )
+            assert (p_int8.block_d, p_int8.q_subs) == (exp_bd, exp_qs)
+
+        # FP32 uses max BLOCK_D=32 (4w on gfx1201, 8w on gfx1200); INT8 H=16 uses 4w and 1B keys.
         fp32_plan = amd_backend.BACKEND.plan_score(
             target,
             SparseIndexerScoreInputs(q_chunk=4, k_blocks=1024, h_idx=4, d_idx=128, is_fp32=True),
@@ -294,83 +342,90 @@ def test_amd_production_score_and_radix_plans_across_canonical_gpus() -> None:
         # Exact threshold in 1-byte INT8 keys -> swap_grid=False.
         assert int8_plan.swap_grid is False
 
-        # Short single-tile decode (K <= 4096): 1-CTA 8-warp, fused_bk=64.
+        # Single-tile 4x8-bit up to K=16384 (4096 -> 8w, 8192 -> 16w, 16384 -> 32w, 0 workspace).
         short_radix = amd_backend.BACKEND.plan_radix(
             target,
-            SparseIndexerRadixInputs(max_chunk_rows=1, k_blocks=4096, top_k=128, q_chunk=1),
+            SparseIndexerRadixInputs(max_chunk_rows=1, k_blocks=8192, top_k=2048, q_chunk=1),
             num_sms=num_wgps,
         )
         assert short_radix == SparseIndexerRadixPlan(
-            use_parallel_hist=False,
             num_splits=1,
             cand_cap=0,
-            block_n=2048,
+            block_n=8192,
             finalize_block_n=1024,
-            finalize_reg_cap=2048,
+            finalize_reg_cap=4096,
             hist_warps=4,
             filter_warps=4,
-            finalize_warps=8,
-            single_cta_block_n=4096,
-            single_cta_reg_cap=2048,
-            single_cta_warps=8,
+            finalize_warps=16,
+            single_tile_warps=16,
             hist_bits=10,
             fused_score_hist_splits=eff_cus,
             fused_score_hist_max_h=16,
-            fused_score_hist_block_k=64,
+            fused_score_hist_block_k=128,
+            fuse_hist_in_score=False,
         )
+        assert short_radix.use_parallel_hist is False
+        assert (
+            amd_backend.BACKEND.plan_radix(
+                target,
+                SparseIndexerRadixInputs(max_chunk_rows=1, k_blocks=4096, top_k=128, q_chunk=1),
+                num_sms=num_wgps,
+            ).single_tile_warps
+            == 8
+        )
+        amd_16k = amd_backend.BACKEND.plan_radix(
+            target,
+            SparseIndexerRadixInputs(max_chunk_rows=64, k_blocks=16384, top_k=2048, q_chunk=64),
+            num_sms=num_wgps,
+        )
+        assert amd_16k.use_parallel_hist is False
+        assert (amd_16k.block_n, amd_16k.single_tile_warps, amd_16k.cand_cap) == (16384, 32, 0)
+        amd_large_tk = amd_backend.BACKEND.plan_radix(
+            target,
+            SparseIndexerRadixInputs(max_chunk_rows=1, k_blocks=32768, top_k=4096, q_chunk=1),
+            num_sms=num_wgps,
+        )
+        assert amd_large_tk.use_parallel_hist is True
+        assert amd_large_tk.cand_cap == 0
 
-        # Medium parallel decode (K=32768): capped at 32 fused splits to avoid atomic contention.
+        # Medium parallel decode (K=32768): saturates all CUs in score_hist (no atomics) + 11-bit.
         med_radix = amd_backend.BACKEND.plan_radix(
             target,
             SparseIndexerRadixInputs(max_chunk_rows=1, k_blocks=32768, top_k=256, q_chunk=1),
             num_sms=num_wgps,
         )
         assert med_radix.use_parallel_hist is True
+        assert med_radix.hist_bits == 11
+        assert med_radix.fuse_hist_in_score is False
         assert med_radix.num_splits == 16
-        assert med_radix.fused_score_hist_splits == 32
+        assert med_radix.fused_score_hist_splits == eff_cus
         assert med_radix.fused_score_hist_block_k == 128
 
-        # Long parallel decode (K=131072): saturates all CUs (56 on gfx1200, 64 on gfx1201).
-        long_radix = amd_backend.BACKEND.plan_radix(
-            target,
-            SparseIndexerRadixInputs(max_chunk_rows=1, k_blocks=131072, top_k=256, q_chunk=1),
-            num_sms=num_wgps,
-        )
-        assert long_radix.use_parallel_hist is True
-        assert long_radix.num_splits == eff_cus
-        assert long_radix.fused_score_hist_splits == eff_cus
-        assert long_radix.finalize_reg_cap == 2048
-        assert long_radix.finalize_block_n == 1024
-        assert long_radix.finalize_warps == 8
-
-        # Large-top_k DSA decode (top_k=2048, K=131072): widens finalize to reg_cap=4096,
-        # block_n=2048, 16 warps (0-spill on RDNA4) while keeping hist_bits=10.
-        for tk, exp_rc, exp_fbn, exp_fw in (
-            (512, 2048, 1024, 8),
-            (513, 4096, 2048, 16),
-            (2048, 4096, 2048, 16),
-        ):
+        # Large-top_k DSA decode (top_k=2048, K=131072): 11-bit LDS hist + reg_cap=4096, bn=1024.
+        for tk, exp_rc, exp_fw in ((512, 2048, 8), (513, 4096, 16), (2048, 4096, 16)):
             p = amd_backend.BACKEND.plan_radix(
                 target,
                 SparseIndexerRadixInputs(max_chunk_rows=1, k_blocks=131072, top_k=tk, q_chunk=1),
                 num_sms=num_wgps,
             )
             assert p.use_parallel_hist is True
-            assert p.hist_bits == 10
+            assert p.hist_bits == 11
             assert p.finalize_reg_cap == exp_rc
-            assert p.finalize_block_n == exp_fbn
+            assert p.finalize_block_n == 1024
             assert p.finalize_warps == exp_fw
-            assert p.num_splits == eff_cus
+            assert p.num_splits == 64
             assert p.fused_score_hist_splits == eff_cus
 
-        # Large top_k on short K <= 4096 stays on 1-CTA radix with single_cta_warps from config.
-        short_large = amd_backend.BACKEND.plan_radix(
+        # Large-batch prefill (M=64, K=131072) also stays on parallel LDS-atomic radix.
+        prefill_radix = amd_backend.BACKEND.plan_radix(
             target,
-            SparseIndexerRadixInputs(max_chunk_rows=1, k_blocks=4096, top_k=2048, q_chunk=1),
+            SparseIndexerRadixInputs(max_chunk_rows=64, k_blocks=131072, top_k=2048, q_chunk=64),
             num_sms=num_wgps,
         )
-        assert short_large.use_parallel_hist is False
-        assert short_large.single_cta_warps == 8
+        assert prefill_radix.use_parallel_hist is True
+        assert prefill_radix.hist_bits == 11
+        assert prefill_radix.num_splits == 4
+        assert prefill_radix.fused_score_hist_splits == 0
 
 
 def test_make_backend_overrides_produce_distinct_plans() -> None:
@@ -405,8 +460,8 @@ def test_make_backend_overrides_produce_distinct_plans() -> None:
             score=replace(base_amd.score, swap_grid_key_bytes_threshold=0, block_k=128),
             radix=replace(
                 base_amd.radix,
-                parallel_max_rows=8,
-                row1_max_splits=32,
+                block_n=1024,
+                split_ctas_per_cu=2,
                 finalize_warps=4,
             ),
         )
@@ -414,11 +469,12 @@ def test_make_backend_overrides_produce_distinct_plans() -> None:
     amd_score_in = SparseIndexerScoreInputs(q_chunk=16, k_blocks=4096, h_idx=4, d_idx=128)
     assert amd_backend.BACKEND.plan_score(gfx1201, amd_score_in).swap_grid is False
     assert alt_amd.plan_score(gfx1201, amd_score_in).swap_grid is True
-    amd_radix_in = SparseIndexerRadixInputs(max_chunk_rows=16, k_blocks=16384, top_k=256, q_chunk=1)
-    assert (
-        amd_backend.BACKEND.plan_radix(gfx1201, amd_radix_in, num_sms=32).use_parallel_hist is True
+    assert alt_amd.plan_score(gfx1201, amd_score_in).block_k == 128
+    amd_radix_in = SparseIndexerRadixInputs(
+        max_chunk_rows=16, k_blocks=131072, top_k=256, q_chunk=16
     )
-    assert alt_amd.plan_radix(gfx1201, amd_radix_in, num_sms=32).use_parallel_hist is False
+    assert amd_backend.BACKEND.plan_radix(gfx1201, amd_radix_in, num_sms=32).num_splits == 16
+    assert alt_amd.plan_radix(gfx1201, amd_radix_in, num_sms=32).num_splits == 8
     amd_fin_in = SparseIndexerRadixInputs(max_chunk_rows=1, k_blocks=32768, top_k=512, q_chunk=1)
     assert amd_backend.BACKEND.plan_radix(gfx1201, amd_fin_in, num_sms=32).finalize_warps == 8
     assert alt_amd.plan_radix(gfx1201, amd_fin_in, num_sms=32).finalize_warps == 4
@@ -446,12 +502,9 @@ def test_validate_tuning_and_unsupported_target_rejection() -> None:
             replace(amd_base, score=replace(amd_base.score, swap_grid_key_bytes_threshold=-1)),
             arch="gfx1200",
         )
-    with pytest.raises(ValueError, match="fused_med_max_splits"):
+    with pytest.raises(ValueError, match="split_ctas_per_cu"):
         amd_tuning.validate_tuning(
-            replace(
-                amd_base,
-                radix=replace(amd_base.radix, fused_med_max_splits=64, fused_max_cu_splits=32),
-            ),
+            replace(amd_base, radix=replace(amd_base.radix, split_ctas_per_cu=0)),
             arch="gfx1200",
         )
     with pytest.raises(ValueError, match="Unsupported AMD architecture"):

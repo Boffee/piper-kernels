@@ -4,6 +4,15 @@ from __future__ import annotations
 
 from piper_kernels._triton.targets import AcceleratorTarget
 
+from .._tuning import (
+    floor_power_of_2,
+    next_power_of_2,
+    resolve_parallel_cand_cap,
+    resolve_qh_tiling,
+    resolve_score_block_d,
+    resolve_single_tile_block_n,
+    resolve_single_tile_warps,
+)
 from ..contracts import (
     PARALLEL_HIST_MAX_TOP_K,
     SINGLE_TILE_MAX_K,
@@ -12,21 +21,10 @@ from ..contracts import (
     SparseIndexerScoreInputs,
     SparseIndexerScorePlan,
 )
-from .tuning import (
-    NvidiaArchTuning,
-    floor_power_of_2,
-    next_power_of_2,
-    resolve_arch_tuning,
-    resolve_parallel_cand_cap,
-    resolve_qh_tiling,
-    resolve_score_block_d,
-    resolve_single_cta_block_n,
-    resolve_single_cta_cand_cap,
-)
+from .tuning import NvidiaArchTuning, resolve_arch_tuning
 
-# Cap transient candidate workspace (cand_u + cand_ids = 8 bytes/entry) to 32 MiB so
-# signed and positive-weight DSA (top_k=2048, Q_chunk=128 -> 32K cap/row) avoid overflow.
-_CAND_WORKSPACE_MAX_BYTES = 32 * 1024 * 1024
+# 2-half register-resident single-tile 4x8-bit LDS radix covers K_blocks <= 16384 at 0 spills.
+_NVIDIA_SINGLE_TILE_MAX_K = 16384
 
 
 class NvidiaSparseIndexerBackend:
@@ -155,41 +153,37 @@ class NvidiaSparseIndexerBackend:
 
         small_rows = max_chunk_rows <= 8
         rows = max(1, max_chunk_rows)
-        single_tile_max_k = cfg.small_rows_single_tile_max_k if small_rows else SINGLE_TILE_MAX_K
-        single_cta_bn = resolve_single_cta_block_n(k_blocks, max_single_tile_k=single_tile_max_k)
-        single_tile_8bit = k_blocks <= single_cta_bn
-        single_cta_warps = (
-            16
-            if (single_tile_8bit and single_cta_bn >= 8192)
-            else (8 if (single_tile_8bit and single_cta_bn > 2048) else 4)
-        )
         eff_sms = max(32, num_sms)
 
-        use_parallel = top_k <= PARALLEL_HIST_MAX_TOP_K and (
-            (small_rows and k_blocks >= 16384)
-            or (max_chunk_rows < eff_sms and k_blocks >= 32768)
-            or k_blocks >= 131072
+        # Single-tile 4x8-bit LDS radix covers up to K=16384 (2-half 0-spill schedule) except
+        # Q=1 small-row top_k<=512 decode where fused score+hist parallel wins at K=12K..16K.
+        single_tile_max_k = (
+            SINGLE_TILE_MAX_K
+            if (small_rows and q_chunk == 1 and top_k <= 512)
+            else _NVIDIA_SINGLE_TILE_MAX_K
         )
-        block_n = cfg.small_rows_block_n if (small_rows and k_blocks <= 65536) else 2048
-        num_splits = 1
-        if use_parallel:
-            split_cap = 128 if max_chunk_rows <= 1 else (64 if small_rows else 16)
-            target_ctas = max(128, eff_sms * cfg.split_ctas_per_sm)
-            by_sms = max(2, (target_ctas + rows - 1) // rows)
-            num_splits = min(split_cap, k_blocks // block_n, by_sms)
-
-        is_parallel = num_splits >= 2
         can_fuse_q1 = q_chunk == 1 and small_rows
         fused_bk = cfg.fused_score_hist_block_k
         num_k_tiles = (k_blocks + fused_bk - 1) // fused_bk
 
-        if is_parallel:
-            cand_cap = resolve_parallel_cand_cap(
-                rows,
-                k_blocks,
-                top_k,
-                topk_mult=16,
-                max_bytes=_CAND_WORKSPACE_MAX_BYTES,
+        if k_blocks <= single_tile_max_k:
+            block_n = resolve_single_tile_block_n(k_blocks)
+            num_splits = 1
+            cand_cap = 0
+            per_row_cap = min(128, max(1, eff_sms // rows))
+            fused_splits = min(per_row_cap, max(1, num_k_tiles)) if can_fuse_q1 else 0
+            single_tile_warps = resolve_single_tile_warps(block_n)
+        else:
+            block_n = cfg.small_rows_block_n if (small_rows and k_blocks <= 65536) else 2048
+            split_cap = 128 if max_chunk_rows <= 1 else (64 if small_rows else 16)
+            target_ctas = max(128, eff_sms * cfg.split_ctas_per_sm)
+            min_splits = 2 if small_rows else 4
+            by_sms = max(min_splits, (target_ctas + rows - 1) // rows)
+            num_splits = min(split_cap, k_blocks // block_n, by_sms)
+            cand_cap = (
+                resolve_parallel_cand_cap(rows, k_blocks, top_k, topk_mult=16)
+                if top_k <= PARALLEL_HIST_MAX_TOP_K
+                else 0
             )
             total_target = eff_sms * cfg.fused_wave_mult
             tiles_per_cta = max(1, (num_k_tiles * rows + total_target - 1) // total_target)
@@ -198,30 +192,19 @@ class NvidiaSparseIndexerBackend:
                 if can_fuse_q1
                 else 0
             )
-        else:
-            cand_cap = resolve_single_cta_cand_cap(
-                max_chunk_rows,
-                k_blocks,
-                top_k,
-                max_bytes=_CAND_WORKSPACE_MAX_BYTES,
-                max_single_tile_k=single_tile_max_k,
-            )
-            per_row_cap = min(128, max(1, eff_sms // rows))
-            fused_splits = min(per_row_cap, max(1, num_k_tiles)) if can_fuse_q1 else 0
+            single_tile_warps = 4
 
+        is_parallel = num_splits >= 2
         return SparseIndexerRadixPlan(
-            use_parallel_hist=is_parallel,
-            num_splits=num_splits if is_parallel else 1,
+            num_splits=num_splits,
             cand_cap=cand_cap,
             block_n=block_n,
-            finalize_block_n=2048,
+            finalize_block_n=1024 if (is_parallel and cand_cap == 0) else 2048,
             finalize_reg_cap=4096 if (top_k > 512 or (small_rows and k_blocks >= 32768)) else 2048,
             hist_warps=cfg.hist_warps,
             filter_warps=cfg.small_rows_filter_warps if small_rows else 4,
             finalize_warps=cfg.finalize_warps_large if (top_k > 512 or small_rows) else 4,
-            single_cta_block_n=single_cta_bn,
-            single_cta_reg_cap=2048,
-            single_cta_warps=single_cta_warps,
+            single_tile_warps=single_tile_warps,
             hist_bits=cfg.hist_bits_large_topk if (is_parallel and top_k > 512) else 10,
             fused_score_hist_splits=fused_splits,
             fused_score_hist_max_h=64 if fused_splits > 0 else 0,

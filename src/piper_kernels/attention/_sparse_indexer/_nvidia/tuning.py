@@ -14,13 +14,6 @@ from .._tuning import (
     SCORE_BLOCK_K_VALUES,
     SCORE_STAGE_VALUES,
     WARP_COUNTS,
-    floor_power_of_2,
-    next_power_of_2,
-    resolve_parallel_cand_cap,
-    resolve_qh_tiling,
-    resolve_score_block_d,
-    resolve_single_cta_block_n,
-    resolve_single_cta_cand_cap,
     validate_int_bounds,
     validate_int_choice,
 )
@@ -28,7 +21,6 @@ from .._tuning import (
 _H64_Q_SUBS_VALUES: tuple[int, ...] = (1, 2, 4, 8, 16)
 _H4_Q_SUBS_VALUES: tuple[int, ...] = (1, 2, 4)
 _H16_BLOCK_Q_VALUES: tuple[int, ...] = (4, 8)
-_SINGLE_TILE_MAX_K_VALUES: tuple[int, ...] = (4096, 8192)
 _HIST_BITS_VALUES: tuple[int, ...] = (10, 11)
 
 
@@ -48,7 +40,6 @@ class NvidiaScoreConfig:
 class NvidiaRadixConfig:
     """NVIDIA radix top-k and fused decode score+hist schedule knobs."""
 
-    small_rows_single_tile_max_k: int
     small_rows_block_n: int
     split_ctas_per_sm: int
     fused_wave_mult: int
@@ -93,12 +84,6 @@ def _validate_score_config(cfg: NvidiaScoreConfig, *, label: str) -> None:
 
 
 def _validate_radix_config(cfg: NvidiaRadixConfig, *, label: str) -> None:
-    validate_int_choice(
-        cfg.small_rows_single_tile_max_k,
-        _SINGLE_TILE_MAX_K_VALUES,
-        label=label,
-        field_name="small_rows_single_tile_max_k",
-    )
     validate_int_choice(
         cfg.small_rows_block_n, RADIX_BLOCK_N_VALUES, label=label, field_name="small_rows_block_n"
     )
@@ -158,13 +143,6 @@ __all__ = [
     "NvidiaArchTuning",
     "NvidiaRadixConfig",
     "NvidiaScoreConfig",
-    "floor_power_of_2",
-    "next_power_of_2",
     "resolve_arch_tuning",
-    "resolve_parallel_cand_cap",
-    "resolve_qh_tiling",
-    "resolve_score_block_d",
-    "resolve_single_cta_block_n",
-    "resolve_single_cta_cand_cap",
     "validate_tuning",
 ]

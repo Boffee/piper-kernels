@@ -11,14 +11,14 @@ import triton.language as tl
 
 @triton.jit
 def _as_i64(x):
-    """Promote any Triton scalar or specialized Python int literal (e.g. 1) to int64."""
-    return tl.zeros((), dtype=tl.int64) + x
+    """Promote any Triton/Gluon scalar or specialized Python int literal (e.g. 1) to int64."""
+    return tl.cast(0, tl.int64) + x
 
 
 @triton.jit
 def _as_f32(x):
-    """Promote any Triton scalar or specialized Python int literal (e.g. 1) to float32."""
-    return tl.zeros((), dtype=tl.float32) + x
+    """Promote any Triton/Gluon scalar or specialized Python int literal (e.g. 1) to float32."""
+    return tl.cast(0.0, tl.float32) + x
 
 
 @triton.jit
@@ -43,7 +43,7 @@ def _row_visibility_bounds(
         raw_b_start = tl.where(min_tok > 0, min_tok // block_tokens, 0)
         b_start = tl.minimum(raw_b_start, b_end)
     else:
-        b_start = tl.zeros((), dtype=tl.int64)
+        b_start = tl.cast(0, tl.int64)
 
     visible = tl.maximum(b_end - b_start, 0)
     return b_start, b_end, visible, complete_blocks
@@ -89,6 +89,43 @@ def _load_row_bounds(
 
 
 @triton.jit
+def _load_radix_row(
+    row,
+    q_start,
+    q_offset_scalar,
+    q_chunk,
+    k_blocks,
+    block_tokens,
+    window_left,
+    eff_right,
+    q_offsets_ptr,
+    num_key_blocks_ptr,
+    has_q_offsets: tl.constexpr,
+    has_num_key_blocks: tl.constexpr,
+):
+    """Unpack flattened chunk ``row`` and resolve int64 row indices plus visibility bounds."""
+    pid_b = row // q_chunk
+    q_local = row % q_chunk
+    b_i64 = _as_i64(pid_b)
+    q_loc_i64 = _as_i64(q_local)
+    q_glob_i64 = _as_i64(q_start + q_local)
+    p_q, avail, b_start, b_end, visible, complete_blocks = _load_row_bounds(
+        pid_b,
+        q_glob_i64,
+        q_offsets_ptr,
+        num_key_blocks_ptr,
+        q_offset_scalar,
+        k_blocks,
+        block_tokens,
+        window_left,
+        eff_right,
+        has_q_offsets=has_q_offsets,
+        has_num_key_blocks=has_num_key_blocks,
+    )
+    return b_i64, q_loc_i64, q_glob_i64, p_q, avail, b_start, b_end, visible, complete_blocks
+
+
+@triton.jit
 def _row_open_tail(
     p_q,
     avail_blocks,
@@ -114,5 +151,5 @@ def _row_open_tail(
         tail_len = tl.maximum(raw_tail_end - tail_start, 0)
     else:
         tail_start = avail_blocks * block_tokens_i64
-        tail_len = tl.zeros((), dtype=tl.int64)
+        tail_len = tl.cast(0, tl.int64)
     return tail_start.to(tl.int32), tail_len.to(tl.int32)

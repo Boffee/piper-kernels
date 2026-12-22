@@ -119,7 +119,55 @@ def _load_masked_2d(ptrs, m0, m1, exact_1: tl.constexpr, is_int8: tl.constexpr):
 
 
 @triton.jit
-def sparse_indexer_score_kernel(  # noqa: C901 - multi-mode Triton score kernel
+def _dot_tile(q_tile, k_tile, acc, is_int8: tl.constexpr, use_ieee_dot: tl.constexpr):
+    """Compute or accumulate ``q_tile @ k_tile`` for INT8, IEEE FP32, or BF16/FP16."""
+    if acc is None:
+        if is_int8:
+            return tl.dot(q_tile, k_tile, out_dtype=tl.int32)
+        elif use_ieee_dot:
+            return tl.dot(q_tile, k_tile, out_dtype=tl.float32, input_precision="ieee")
+        else:
+            return tl.dot(q_tile, k_tile, out_dtype=tl.float32)
+    elif is_int8:
+        return tl.dot(q_tile, k_tile, acc, out_dtype=tl.int32)
+    elif use_ieee_dot:
+        return tl.dot(q_tile, k_tile, acc, out_dtype=tl.float32, input_precision="ieee")
+    else:
+        return tl.dot(q_tile, k_tile, acc, out_dtype=tl.float32)
+
+
+@triton.jit
+def _weighted_relu_sum(
+    acc,
+    w_row_base,
+    stride_wh,
+    q_mask0,
+    h0,
+    num_idx_heads,
+    scale,
+    block_q: tl.constexpr,
+    block_h: tl.constexpr,
+    block_k: tl.constexpr,
+    is_int8: tl.constexpr,
+    has_weights: tl.constexpr,
+    exact_h: tl.constexpr,
+):
+    """Apply ReLU, optional head weights/masking, and reduce across ``BLOCK_H`` heads."""
+    pos = tl.maximum(acc, 0).to(tl.float32) if is_int8 else tl.maximum(acc * scale, 0.0)
+    acc_3d = tl.reshape(pos, (block_q, block_h, block_k))
+    h_local = h0 + tl.arange(0, block_h)
+    h_valid = h_local < num_idx_heads
+    if has_weights:
+        w_ptrs = w_row_base + h_local.to(tl.int64)[None, :] * stride_wh
+        w_mask = q_mask0[:, None] if exact_h else (q_mask0[:, None] & h_valid[None, :])
+        acc_3d = acc_3d * tl.load(w_ptrs, mask=w_mask, other=0.0).to(tl.float32)[:, :, None]
+    elif not exact_h:
+        acc_3d = tl.where(h_valid[None, :, None], acc_3d, 0.0)
+    return tl.sum(acc_3d, axis=1)
+
+
+@triton.jit
+def sparse_indexer_score_kernel(
     q_ptr,  # [B, Q, H, D] float, or pre-quantized int8 when IS_INT8
     k_ptr,  # [B, K_blocks, D] float, or int8 when IS_INT8
     k_sc_ptr,  # [B, K_blocks] fp32 when IS_INT8, or dummy
@@ -274,30 +322,25 @@ def sparse_indexer_score_kernel(  # noqa: C901 - multi-mode Triton score kernel
             )
             q_tile = _load_masked_2d(q_ptrs, qh_mask[:, None], d_mask[None, :], exact_d, is_int8)
 
-            if is_int8:
-                acc = tl.dot(q_tile, k_tile, out_dtype=tl.int32)
-            elif use_ieee_dot:
-                acc = tl.dot(q_tile, k_tile, out_dtype=tl.float32, input_precision="ieee")
-            else:
-                acc = tl.dot(q_tile, k_tile, out_dtype=tl.float32)
+            acc = _dot_tile(q_tile, k_tile, None, is_int8, use_ieee_dot)
 
-            pos = tl.maximum(acc, 0).to(tl.float32) if is_int8 else tl.maximum(acc * scale, 0.0)
-            acc_3d = tl.reshape(pos, (block_q, block_h, block_k))
-            h_local = tl.arange(0, block_h)
-            h_valid = h_local < num_idx_heads
-            if has_weights:
-                q_global_w = (q_start + q_local0).to(tl.int64)
-                w_ptrs = (
-                    w_ptr
-                    + b_i64 * stride_wb
-                    + q_global_w[:, None] * stride_wq
-                    + h_local.to(tl.int64)[None, :] * stride_wh
-                )
-                w_mask = q_mask0[:, None] if exact_h else (q_mask0[:, None] & h_valid[None, :])
-                acc_3d = acc_3d * tl.load(w_ptrs, mask=w_mask, other=0.0).to(tl.float32)[:, :, None]
-            elif not exact_h:
-                acc_3d = tl.where(h_valid[None, :, None], acc_3d, 0.0)
-            row_score = tl.sum(acc_3d, axis=1)
+            q_global_w = (q_start + q_local0).to(tl.int64)
+            w_sub_base = w_ptr + b_i64 * stride_wb + q_global_w[:, None] * stride_wq
+            row_score = _weighted_relu_sum(
+                acc,
+                w_sub_base,
+                stride_wh,
+                q_mask0,
+                0,
+                num_idx_heads,
+                scale,
+                block_q=block_q,
+                block_h=block_h,
+                block_k=block_k,
+                is_int8=is_int8,
+                has_weights=has_weights,
+                exact_h=exact_h,
+            )
             if is_int8:
                 row_score = row_score * k_sc[None, :]
 
@@ -371,24 +414,23 @@ def sparse_indexer_score_kernel(  # noqa: C901 - multi-mode Triton score kernel
             k_ptrs = k_base + k_offs0[None, :] * stride_kk + d_offs[:, None]
             q_tile = _load_masked_2d(q_ptrs, qh_mask[:, None], d_mask[None, :], exact_d, is_int8)
             k_tile = _load_masked_2d(k_ptrs, k_mask[None, :], d_mask[:, None], exact_d, is_int8)
-            if is_int8:
-                acc = tl.dot(q_tile, k_tile, acc, out_dtype=tl.int32)
-            elif use_ieee_dot:
-                acc = tl.dot(q_tile, k_tile, acc, out_dtype=tl.float32, input_precision="ieee")
-            else:
-                acc = tl.dot(q_tile, k_tile, acc, out_dtype=tl.float32)
+            acc = _dot_tile(q_tile, k_tile, acc, is_int8=is_int8, use_ieee_dot=use_ieee_dot)
 
-        pos = tl.maximum(acc, 0).to(tl.float32) if is_int8 else tl.maximum(acc * scale, 0.0)
-        acc_3d = tl.reshape(pos, (block_q, block_h, block_k))
-        h_local = tl.arange(0, block_h)
-        h_valid = h_local < num_idx_heads
-        if has_weights:
-            w_ptrs = w_row_base + h_local.to(tl.int64)[None, :] * stride_wh
-            w_mask = q_mask0[:, None] if exact_h else (q_mask0[:, None] & h_valid[None, :])
-            acc_3d = acc_3d * tl.load(w_ptrs, mask=w_mask, other=0.0).to(tl.float32)[:, :, None]
-        elif not exact_h:
-            acc_3d = tl.where(h_valid[None, :, None], acc_3d, 0.0)
-        row_score = tl.sum(acc_3d, axis=1)
+        row_score = _weighted_relu_sum(
+            acc,
+            w_row_base,
+            stride_wh,
+            q_mask0,
+            0,
+            num_idx_heads,
+            scale,
+            block_q=block_q,
+            block_h=block_h,
+            block_k=block_k,
+            is_int8=is_int8,
+            has_weights=has_weights,
+            exact_h=exact_h,
+        )
     else:
         row_score = tl.zeros((block_q, block_k), dtype=tl.float32)
         for h0 in range(0, num_idx_heads, block_h):
@@ -409,26 +451,23 @@ def sparse_indexer_score_kernel(  # noqa: C901 - multi-mode Triton score kernel
                     q_ptrs, qh_mask[:, None], d_mask[None, :], exact_d, is_int8
                 )
                 k_tile = _load_masked_2d(k_ptrs, k_mask[None, :], d_mask[:, None], exact_d, is_int8)
-                if is_int8:
-                    acc = tl.dot(q_tile, k_tile, acc, out_dtype=tl.int32)
-                elif use_ieee_dot:
-                    acc = tl.dot(q_tile, k_tile, acc, out_dtype=tl.float32, input_precision="ieee")
-                else:
-                    acc = tl.dot(q_tile, k_tile, acc, out_dtype=tl.float32)
+                acc = _dot_tile(q_tile, k_tile, acc, is_int8=is_int8, use_ieee_dot=use_ieee_dot)
 
-            pos = tl.maximum(acc, 0).to(tl.float32) if is_int8 else tl.maximum(acc * scale, 0.0)
-            acc_3d = tl.reshape(pos, (block_q, block_h, block_k))
-            h_local = h0 + tl.arange(0, block_h)
-            h_valid = h_local < num_idx_heads
-            if has_weights:
-                w_ptrs = w_row_base + h_local.to(tl.int64)[None, :] * stride_wh
-                w_val = tl.load(w_ptrs, mask=q_mask0[:, None] & h_valid[None, :], other=0.0).to(
-                    tl.float32
-                )
-                acc_3d = acc_3d * w_val[:, :, None]
-            else:
-                acc_3d = tl.where(h_valid[None, :, None], acc_3d, 0.0)
-            row_score += tl.sum(acc_3d, axis=1)
+            row_score += _weighted_relu_sum(
+                acc,
+                w_row_base,
+                stride_wh,
+                q_mask0,
+                h0,
+                num_idx_heads,
+                scale,
+                block_q=block_q,
+                block_h=block_h,
+                block_k=block_k,
+                is_int8=is_int8,
+                has_weights=has_weights,
+                exact_h=False,
+            )
 
     if is_int8:
         k_sc = tl.load(k_sc_ptr + b_i64 * stride_ksb + k_offs0, mask=k_mask, other=0.0).to(
@@ -719,8 +758,8 @@ def sparse_indexer_score_hist_kernel(
         row_id = b_i64 * q_chunk + q_loc_i64
         row_h = hist_ptr + row_id * stride_hist_row
         bins = tl.arange(0, num_bins)
-        tl.atomic_add(row_h + bins, hist, mask=hist != 0)
+        tl.atomic_add(row_h + bins, hist, mask=hist != 0, sem="relaxed")
         if zero_cnt != 0:
-            tl.atomic_add(row_h + num_bins, zero_cnt)
+            tl.atomic_add(row_h + num_bins, zero_cnt, sem="relaxed")
 
     gdc_launch_dependents(use_pdl)

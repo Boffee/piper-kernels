@@ -15,6 +15,9 @@ _AMD_SCORE_WORKLOADS: tuple[SparseIndexerWorkloadSpec, ...] = (
     SparseIndexerWorkloadSpec(batch=1, seq_q=16, k_blocks=24576, h_idx=4, d_idx=128, top_k=64),
     SparseIndexerWorkloadSpec(batch=1, seq_q=16, k_blocks=49152, h_idx=4, d_idx=128, top_k=64),
     SparseIndexerWorkloadSpec(
+        batch=1, seq_q=64, k_blocks=131072, h_idx=4, d_idx=128, top_k=2048, is_int8=True
+    ),
+    SparseIndexerWorkloadSpec(
         batch=1, seq_q=16, k_blocks=4096, h_idx=16, d_idx=128, top_k=64, is_int8=True
     ),
     SparseIndexerWorkloadSpec(
@@ -24,36 +27,35 @@ _AMD_SCORE_WORKLOADS: tuple[SparseIndexerWorkloadSpec, ...] = (
 
 _AMD_RADIX_WORKLOADS: tuple[SparseIndexerWorkloadSpec, ...] = (
     SparseIndexerWorkloadSpec(
-        batch=1, seq_q=1, k_blocks=4096, h_idx=4, d_idx=64, top_k=128, is_int8=True
-    ),
-    SparseIndexerWorkloadSpec(
-        batch=1, seq_q=1, k_blocks=32768, h_idx=4, d_idx=64, top_k=256, is_int8=True
-    ),
-    SparseIndexerWorkloadSpec(
-        batch=1, seq_q=1, k_blocks=131072, h_idx=4, d_idx=64, top_k=256, is_int8=True
+        batch=1, seq_q=1, k_blocks=32768, h_idx=4, d_idx=128, top_k=256, is_int8=True
     ),
     SparseIndexerWorkloadSpec(
         batch=1, seq_q=1, k_blocks=131072, h_idx=4, d_idx=128, top_k=2048, is_int8=True
     ),
     SparseIndexerWorkloadSpec(
-        batch=1, seq_q=16, k_blocks=16384, h_idx=4, d_idx=64, top_k=256, is_int8=False
+        batch=1, seq_q=4, k_blocks=131072, h_idx=4, d_idx=128, top_k=2048, is_int8=True
     ),
-)
-
-_AMD_RADIX_HIST_SPILL_SPEC = SparseIndexerWorkloadSpec(
-    batch=1, seq_q=1, k_blocks=16384, h_idx=4, d_idx=64, top_k=256, is_int8=False
+    SparseIndexerWorkloadSpec(
+        batch=1, seq_q=16, k_blocks=131072, h_idx=4, d_idx=128, top_k=2048, is_int8=True
+    ),
+    SparseIndexerWorkloadSpec(
+        batch=1, seq_q=64, k_blocks=131072, h_idx=4, d_idx=128, top_k=2048, is_int8=True
+    ),
 )
 
 _AMD_SCORE_SPILL_SPECS = (
     _AMD_SCORE_WORKLOADS[0],
     _AMD_SCORE_WORKLOADS[3],
     _AMD_SCORE_WORKLOADS[4],
+    _AMD_SCORE_WORKLOADS[5],
 )
 _AMD_RADIX_SPILL_SPECS = (
+    SparseIndexerWorkloadSpec(
+        batch=1, seq_q=1, k_blocks=16384, h_idx=4, d_idx=128, top_k=2048, is_int8=True
+    ),
     _AMD_RADIX_WORKLOADS[0],
     _AMD_RADIX_WORKLOADS[1],
-    _AMD_RADIX_WORKLOADS[3],
-    _AMD_RADIX_HIST_SPILL_SPEC,
+    _AMD_RADIX_WORKLOADS[4],
 )
 
 SCORE = _AMD.register_field_stage(
@@ -71,11 +73,16 @@ SCORE = _AMD.register_field_stage(
                 "num_warps": (4, 8),
                 "num_stages": (1, 2),
                 "swap_grid_key_bytes_threshold": (0, 4_194_304, 8_388_608, 16_777_216),
-                "fp32_num_warps": Refine((4, 8), coarse=8),
+                "fp32_num_warps": Refine((4, 8), coarse=4),
             },
         ),
     ),
-    spill_key=lambda _s, c: (c.block_k, c.num_warps, c.fp32_num_warps, c.num_stages),
+    spill_key=lambda _s, c: (
+        c.block_k,
+        c.num_warps,
+        c.fp32_num_warps,
+        c.num_stages,
+    ),
     prepare=lambda dev, tgt: build_sparse_indexer_stage_harness(
         dev,
         tgt,
@@ -89,39 +96,34 @@ SCORE = _AMD.register_field_stage(
 RADIX = _AMD.register_field_stage(
     stage_id="sparse_indexer.radix",
     description=(
-        "Tune AMD RDNA4 radix parallel cutoff, CU-scaled split caps, fused score+hist "
-        "block size, and per-stage warp schedules."
+        "Tune AMD RDNA4 parallel LDS-atomic radix block size, CU split multiplier, "
+        "decode score block size, and per-stage warp schedules."
     ),
     patch_field="radix",
     space=(
         CandidateFamily(
             amd_tuning.AmdRadixConfig,
             axes={
-                "parallel_max_rows": (8, 16),
                 "block_n": (1024, 2048),
-                "row1_max_splits": (32, 64),
-                "fused_med_max_splits": (16, 32, 64),
-                "fused_max_cu_splits": (32, 64),
-                "fused_long_block_k": Refine((64, 128), coarse=128),
+                "split_ctas_per_cu": (1, 2, 4, 8),
+                "fused_score_block_k": Refine((64, 128), coarse=128),
                 (
                     "hist_warps",
                     "filter_warps",
                     "finalize_warps",
-                    "single_cta_warps",
                 ): Refine(
-                    ((4, 4, 8, 8), (4, 4, 4, 8), (8, 8, 8, 8), (4, 4, 8, 4)),
-                    coarse=(4, 4, 8, 8),
+                    ((4, 4, 8), (4, 4, 4), (8, 4, 8), (4, 8, 8), (8, 8, 8)),
+                    coarse=(4, 4, 8),
                 ),
             },
         ),
     ),
     spill_key=lambda _s, c: (
         c.block_n,
-        c.fused_long_block_k,
+        c.fused_score_block_k,
         c.hist_warps,
         c.filter_warps,
         c.finalize_warps,
-        c.single_cta_warps,
     ),
     prepare=lambda dev, tgt: build_sparse_indexer_stage_harness(
         dev,
