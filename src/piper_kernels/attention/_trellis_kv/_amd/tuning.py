@@ -40,10 +40,10 @@ AMD_SPARSE_UNION_HASH_CAP_64K = 8192
 AMD_SPARSE_UNION_HASH_MAX_UCAP_64K = 5120
 AMD_SPARSE_UNION_HASH_MAX_DUPS = 32
 AMD_SPARSE_UNION_HASH_WARPS = 16
+AMD_LAST_CTA_MIN_WARPS = 4
 _AMD_CUS_PER_WGP = 2
 _AMD_PREFILL_CU_TILES = 2
 _AMD_PREFILL_FULL_TILES = 4
-_AMD_LAST_CTA_MIN_WARPS = 4
 
 
 # ---------------------------------------------------------------------------
@@ -159,20 +159,8 @@ def resolve_arch_tuning(target: AcceleratorTarget) -> AmdArchTuning | None:
 
 
 # ---------------------------------------------------------------------------
-# AMD reduce selector and WGP-aligned Split-K wave math
+# AMD WGP-aligned Split-K wave math
 # ---------------------------------------------------------------------------
-
-
-def match_reduce_rule(
-    tuning: AmdReduceTuning,
-    *,
-    has_frozen: bool,
-    eff_split_k: int,
-    use_last_cta_quant: bool,
-) -> tuple[int, int]:
-    """Return ``(BLOCK_S, num_warps)`` matching ``eff_split_k`` and ``use_last_cta_quant``."""
-    cfg = match_split_k_rule(tuning.rules, has_frozen=has_frozen, split_k=eff_split_k)
-    return cfg.block_s, max(_AMD_LAST_CTA_MIN_WARPS, cfg.warps) if use_last_cta_quant else cfg.warps
 
 
 def select_split_k(
@@ -262,6 +250,7 @@ def validate_tuning(tuning: AmdArchTuning, *, arch: str | None = None) -> None:
 
 
 __all__ = [
+    "AMD_LAST_CTA_MIN_WARPS",
     "AMD_SPARSE_UNION_HASH_CAP_32K",
     "AMD_SPARSE_UNION_HASH_CAP_64K",
     "AMD_SPARSE_UNION_HASH_MAX_DUPS",
@@ -288,9 +277,9 @@ __all__ = [
     "SparseUnionTuning",
     "TailConfig",
     "clamp_sparse_union",
-    "match_reduce_rule",
     "match_rule",
     "match_sparse_union",
+    "match_split_k_rule",
     "resolve_arch_tuning",
     "select_split_k",
     "validate_tuning",

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Hashable, Mapping
+from collections.abc import Callable, Hashable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any, Literal, Protocol
 
@@ -561,14 +561,24 @@ def run_attn(  # noqa: PLR0913
     return out
 
 
-def make_frozen_spill_probe[CfgT](
+def prepare_frozen_stage[CfgT](
     dev: torch.device,
     target: AcceleratorTarget,
     *,
     make_be: Callable[[int, CfgT], TrellisKVBackend],
+    shapes: Sequence[tuple[int, int]],
+    page_counts_for_m: Callable[[int], Sequence[int]] | None = None,
     include_amd_sgpr: Callable[[CfgT], bool] | None = None,
-) -> Callable[[tuple[int, int], CfgT], int]:
-    """Build worst-case bpw=6 dense & sparse-bt1 windowed spill probes for frozen kernels."""
+) -> StageHarness[tuple[int, int], CfgT]:
+    """Bind short-to-long x bpw=(4, 6) runners and bpw=6 windowed spill probes for frozen KV."""
+    pages_fn: Callable[[int], Sequence[int]] = (
+        (lambda _m: FROZEN_PAGE_COUNTS) if page_counts_for_m is None else page_counts_for_m
+    )
+    max_pages = max(n for _, m in shapes for n in pages_fn(m))
+    pools = {
+        (d, bpw): make_pool(dev, d, max_pages, bpw=bpw) for d in (128, 256) for bpw in FROZEN_BPWS
+    }
+    # Keep separate 2-page pools so spill probes compile the unaligned num_pool_pages path.
     pools_bpw6 = {d: make_pool(dev, d, 2, bpw=6) for d in (128, 256)}
     probe_pages = (
         torch.arange(2, dtype=torch.int32, device=dev).unsqueeze(0),
@@ -580,7 +590,7 @@ def make_frozen_spill_probe[CfgT](
     def spills(shape: tuple[int, int], cfg: CfgT) -> int:
         d = shape[0]
         be = make_be(d, cfg)
-        check_sgpr = True if include_amd_sgpr is None else include_amd_sgpr(cfg)
+        check_sgpr = None if include_amd_sgpr is None else include_amd_sgpr(cfg)
         return all_launched_spills(
             target,
             [
@@ -605,27 +615,9 @@ def make_frozen_spill_probe[CfgT](
             include_amd_sgpr=check_sgpr,
         )
 
-    return spills
-
-
-def prepare_frozen_stage[CfgT](
-    dev: torch.device,
-    *,
-    make_be: Callable[[int, CfgT], TrellisKVBackend],
-    spills_fn: Callable[[tuple[int, int], CfgT], int | None] | None = None,
-    decode_page_counts: tuple[int, ...] = FROZEN_PAGE_COUNTS,
-    prefill_page_counts: tuple[int, ...] = FROZEN_PAGE_COUNTS,
-) -> StageHarness[tuple[int, int], CfgT]:
-    """Bind short-to-long x bpw=(4, 6) geomean runners for frozen paged attention."""
-    max_pages = max((*decode_page_counts, *prefill_page_counts))
-    pools = {
-        (d, bpw): make_pool(dev, d, max_pages, bpw=bpw) for d in (128, 256) for bpw in FROZEN_BPWS
-    }
-
     def runners(shape: tuple[int, int]) -> list[Callable[[CfgT], torch.Tensor]]:
         d, m = shape
         q = make_q(dev, d, m, 100)
-        page_counts = decode_page_counts if m <= 32 else prefill_page_counts
         workloads = [
             (
                 bpw,
@@ -634,7 +626,7 @@ def prepare_frozen_stage[CfgT](
                     torch.tensor([n], dtype=torch.int32, device=dev),
                 ),
             )
-            for n in page_counts
+            for n in pages_fn(m)
             for bpw in FROZEN_BPWS
         ]
         return [
@@ -644,7 +636,7 @@ def prepare_frozen_stage[CfgT](
             for bpw, w in workloads
         ]
 
-    return StageHarness(runners=runners, spills=spills_fn)
+    return StageHarness(runners=runners, spills=spills)
 
 
 def _make_tail_probes(
@@ -859,14 +851,26 @@ def prepare_sparse_union_stage(
     return StageHarness(runners=runners)
 
 
+_DEFAULT_REDUCE_WORKLOADS: tuple[tuple[int, int, int], ...] = (
+    (KV_HEADS, 8, 1),
+    (KV_HEADS, 8, 16),
+)
+
+
 def prepare_reduce_stage(
     dev: torch.device,
     target: AcceleratorTarget,
+    *,
+    workloads_for_split_k: Callable[[int], Sequence[tuple[int, int, int]]] | None = None,
 ) -> StageHarness[int, ReduceConfig]:
     """Bind ``trellis_kv_split_reduce_unrotate_kernel`` across decode/prefill & D=128/256."""
-    is_hip = target.backend == "hip"
-    extra_kw: dict[str, Any] = lds_only_fence_options(True) if is_hip else {}
+    extra_kw: dict[str, Any] = lds_only_fence_options(True) if target.is_amd_hip else {}
     reduce_kernel: Any = trellis_kernels.trellis_kv_split_reduce_unrotate_kernel
+    workloads_fn: Callable[[int], Sequence[tuple[int, int, int]]] = (
+        (lambda _sk: _DEFAULT_REDUCE_WORKLOADS)
+        if workloads_for_split_k is None
+        else workloads_for_split_k
+    )
 
     def _make_runner(
         split_k: int,
@@ -924,18 +928,11 @@ def prepare_reduce_stage(
         return _run
 
     spill_probes = {d: _make_runner(32, 1, d) for d in (128, 256)}
-    # Include seq_q=8 (256 rows) on HIP so warps=8 sees RDNA4's 2048-warp SPI cliff.
-    low_sk_seq_qs = (1, 8, 16) if is_hip else (1, 16)
 
     def runners(split_k: int) -> list[Callable[[ReduceConfig], torch.Tensor]]:
-        if split_k <= 32:
-            return [_make_runner(split_k, seq_q, d) for seq_q in low_sk_seq_qs for d in (128, 256)]
-        high_sk_shapes = (
-            ((1, 1), (2, 1), (2, 2), (2, 4)) if split_k <= 64 else ((1, 1), (2, 1), (2, 2))
-        )
         return [
-            _make_runner(split_k, seq_q, d, kv_heads=kvh, gqa=16)
-            for kvh, seq_q in high_sk_shapes
+            _make_runner(split_k, seq_q, d, kv_heads=kvh, gqa=gqa)
+            for kvh, gqa, seq_q in workloads_fn(split_k)
             for d in (128, 256)
         ]
 
@@ -985,6 +982,51 @@ def make_encoder_runner[CfgT](
     return _run
 
 
+def register_frozen_stage[ArchT, BackendT: TrellisKVBackend, CfgT: Hashable](
+    vendor: VendorPlugin[ArchT, BackendT],
+    *,
+    description: str,
+    shapes: tuple[tuple[int, int], ...],
+    space: tuple[SpaceEntry[Any], ...],
+    spill_key: Callable[[tuple[int, int], CfgT], Hashable],
+    page_counts_for_m: Callable[[int], Sequence[int]] | None = None,
+    include_amd_sgpr: Callable[[CfgT], bool] | None = None,
+    use_cuda_graph: bool = False,
+) -> StageDefinition[tuple[int, int], CfgT]:
+    """Register a vendor ``trellis_kv.frozen`` stage backed by ``vendor.rules_backend``."""
+
+    def _prepare(
+        dev: torch.device, target: AcceleratorTarget
+    ) -> StageHarness[tuple[int, int], CfgT]:
+        make_be = vendor.rules_backend(target, "frozen", lambda d, cfg: Rule(d=d, cfg=cfg))
+        return prepare_frozen_stage(
+            dev,
+            target,
+            make_be=make_be,
+            shapes=shapes,
+            page_counts_for_m=page_counts_for_m,
+            include_amd_sgpr=include_amd_sgpr,
+        )
+
+    return register_stage(
+        StageDefinition(
+            stage_id="trellis_kv.frozen",
+            backends=vendor.backends,
+            description=description,
+            tuning=vendor.tuning,
+            rules_field="frozen",
+            shapes=shapes,
+            space=space,
+            spill_key=spill_key,
+            prod_cfg=lambda arch, s: match_rule(arch.frozen.rules, head_dim=s[0], m=s[1]),
+            build_rules=build_dm_rules,
+            candidate_rule=lambda s, c: Rule(d=s[0], max_m=s[1], cfg=c),
+            prepare=_prepare,
+            use_cuda_graph=use_cuda_graph,
+        )
+    )
+
+
 def register_tail_stage[ArchT, BackendT: TrellisKVBackend](
     vendor: VendorPlugin[ArchT, BackendT],
     *,
@@ -1032,6 +1074,7 @@ def register_reduce_stage[ArchT, BackendT](
     description: str,
     space: tuple[SpaceEntry[ReduceConfig], ...],
     shapes: tuple[int, ...] = REDUCE_SHAPES,
+    workloads_for_split_k: Callable[[int], Sequence[tuple[int, int, int]]] | None = None,
     use_cuda_graph: bool = False,
 ) -> StageDefinition[int, ReduceConfig]:
     """Register a vendor ``trellis_kv.reduce`` stage."""
@@ -1050,7 +1093,9 @@ def register_reduce_stage[ArchT, BackendT](
             ),
             build_rules=build_reduce_rules,
             candidate_rule=lambda sk, c: ReduceRule(max_split_k=sk, cfg=c),
-            prepare=prepare_reduce_stage,
+            prepare=lambda dev, target: prepare_reduce_stage(
+                dev, target, workloads_for_split_k=workloads_for_split_k
+            ),
             use_cuda_graph=use_cuda_graph,
         )
     )
@@ -1118,7 +1163,6 @@ __all__ = [
     "build_sparse_union_rules",
     "build_sparse_union_space",
     "make_encoder_runner",
-    "make_frozen_spill_probe",
     "make_pool",
     "make_q",
     "match_sparse_union_prod",
@@ -1126,6 +1170,7 @@ __all__ = [
     "prepare_reduce_stage",
     "prepare_sparse_union_stage",
     "prepare_tail_stage",
+    "register_frozen_stage",
     "register_reduce_stage",
     "register_sparse_union_stage",
     "register_tail_stage",

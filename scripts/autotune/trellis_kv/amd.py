@@ -9,7 +9,7 @@ import torch
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention._trellis_kv._amd import backend as amd_backend
 from piper_kernels.attention._trellis_kv._amd import tuning as amd_tuning
-from piper_kernels.attention._trellis_kv._tuning import ReduceConfig, Rule, TailConfig
+from piper_kernels.attention._trellis_kv._tuning import ReduceConfig, TailConfig
 from piper_kernels.attention._trellis_kv.dispatch import freeze_trellis_kv_pages_dispatch
 
 from ..engine import (
@@ -21,15 +21,12 @@ from ..engine import (
     VendorPlugin,
     all_launched_spills,
     build_workload_stage_harness,
-    register_stage,
 )
 from ._harness import (
     KV_HEADS,
-    build_dm_rules,
     make_encoder_runner,
-    make_frozen_spill_probe,
     make_pool,
-    prepare_frozen_stage,
+    register_frozen_stage,
     register_reduce_stage,
     register_sparse_union_stage,
     register_tail_stage,
@@ -53,75 +50,58 @@ _AMD_PREFILL_PAGE_COUNTS: tuple[int, ...] = (32, 128, 512)
 _AMD_REDUCE_SHAPES: tuple[int, ...] = (4, 8, 16, 32, 64, 128, 256, 512)
 
 
-def _prepare_frozen(
-    dev: torch.device, target: AcceleratorTarget
-) -> StageHarness[tuple[int, int], amd_tuning.AmdFrozenConfig]:
-    make_be = _AMD.rules_backend(target, "frozen", lambda d, cfg: Rule(d=d, cfg=cfg))
-    spills = make_frozen_spill_probe(
-        dev,
-        target,
-        make_be=make_be,
-        # Guard bpw=6 VGPR/scratch spills on all frozen kernels; prefill_m1 bpw=6 windowed dense
-        # has 0 scratch spills with 1-5 SGPR-to-VGPR lane spills, so enforce SGPR=0 on decode_m0.
-        include_amd_sgpr=lambda cfg: isinstance(cfg, amd_tuning.AmdDecodeM0Config),
-    )
-    return prepare_frozen_stage(
-        dev,
-        make_be=make_be,
-        spills_fn=spills,
-        decode_page_counts=_AMD_DECODE_PAGE_COUNTS,
-        prefill_page_counts=_AMD_PREFILL_PAGE_COUNTS,
-    )
+def _amd_reduce_workloads(split_k: int) -> tuple[tuple[int, int, int], ...]:
+    """Return RDNA4 ``(kv_heads, gqa, seq_q)`` grids covering the 2048-warp SPI cliff & 128K."""
+    if split_k <= 32:
+        return ((KV_HEADS, 8, 1), (KV_HEADS, 8, 8), (KV_HEADS, 8, 16))
+    if split_k <= 64:
+        return ((1, 16, 1), (2, 16, 1), (2, 16, 2), (2, 16, 4))
+    return ((1, 16, 1), (2, 16, 1), (2, 16, 2))
 
 
-FROZEN = register_stage(
-    StageDefinition(
-        stage_id="trellis_kv.frozen",
-        backends=("hip",),
-        description=(
-            "Tune AMD frozen.rules across 2k/8k/32k/128k x bpw=(4,6) under HIP Graph "
-            "with zero-spill checks."
-        ),
-        tuning=amd_tuning,
-        rules_field="frozen",
-        shapes=tuple((d, m) for d in (128, 256) for m in (1, 8, 16, 32, 64, 128, 256)),
-        space=(
-            CandidateFamily(
-                amd_tuning.AmdDecodeM0Config,
-                when=Guard("decode kernel targets small M (<=32)", lambda _t, s: s[1] <= 32),
-                axes={
-                    "bm": 16,
-                    "tile": 32,
-                    "warps": lambda _t, s: (s[0] // 128,),
-                    "ctas_per_wgp": Refine(
-                        (8, 12, 16, 24, 32),
-                        coarse=lambda _t, s, _v: 24 if s[0] == 128 else 12,
-                    ),
-                },
-                where=(
-                    Guard(
-                        "D=256 decode_m0 uses 2 warps/CTA so <=24 CTAs/WGP fills WGP slots",
-                        lambda _t, s, c: s[0] == 128 or c.ctas_per_wgp <= 24,
-                    ),
+FROZEN: StageDefinition[tuple[int, int], amd_tuning.AmdFrozenConfig] = register_frozen_stage(
+    _AMD,
+    description=(
+        "Tune AMD frozen.rules across 2k/8k/32k/128k x bpw=(4,6) under HIP Graph "
+        "with zero-spill checks."
+    ),
+    shapes=tuple((d, m) for d in (128, 256) for m in (1, 8, 16, 32, 64, 128, 256)),
+    space=(
+        CandidateFamily(
+            amd_tuning.AmdDecodeM0Config,
+            when=Guard("decode kernel targets small M (<=32)", lambda _t, s: s[1] <= 32),
+            axes={
+                "bm": 16,
+                "tile": 32,
+                "warps": lambda _t, s: (s[0] // 128,),
+                "ctas_per_wgp": Refine(
+                    (8, 12, 16, 24, 32),
+                    coarse=lambda _t, s, _v: 24 if s[0] == 128 else 12,
+                ),
+            },
+            where=(
+                Guard(
+                    "D=256 decode_m0 uses 2 warps/CTA so <=24 CTAs/WGP fills WGP slots",
+                    lambda _t, s, c: s[0] == 128 or c.ctas_per_wgp <= 24,
                 ),
             ),
-            CandidateFamily(
-                amd_tuning.AmdPrefillM1Config,
-                when=Guard("prefill kernel targets M >= 16", lambda _t, s: s[1] >= 16),
-                axes={
-                    ("bm", "warps"): ((64, 4), (128, 8), (256, 16)),
-                    "tile": 64,
-                    "ctas_per_wgp": Refine((1, 2, 4, 6), coarse=2),
-                },
-            ),
         ),
-        spill_key=lambda s, c: (s[0], type(c), c.bm, c.warps, c.tile),
-        prod_cfg=lambda arch, s: amd_tuning.match_rule(arch.frozen.rules, head_dim=s[0], m=s[1]),
-        build_rules=build_dm_rules,
-        candidate_rule=lambda s, c: Rule(d=s[0], max_m=s[1], cfg=c),
-        prepare=_prepare_frozen,
-        use_cuda_graph=True,
-    )
+        CandidateFamily(
+            amd_tuning.AmdPrefillM1Config,
+            when=Guard("prefill kernel targets M >= 16", lambda _t, s: s[1] >= 16),
+            axes={
+                ("bm", "warps"): ((64, 4), (128, 8), (256, 16)),
+                "tile": 64,
+                "ctas_per_wgp": Refine((1, 2, 4, 6), coarse=2),
+            },
+        ),
+    ),
+    spill_key=lambda s, c: (s[0], type(c), c.bm, c.warps, c.tile),
+    page_counts_for_m=lambda m: _AMD_DECODE_PAGE_COUNTS if m <= 32 else _AMD_PREFILL_PAGE_COUNTS,
+    # Guard bpw=6 VGPR/scratch spills on all frozen kernels; prefill_m1 bpw=6 windowed dense
+    # has 0 scratch spills with up to 11 SGPR-to-VGPR lane spills, so enforce SGPR=0 on decode_m0.
+    include_amd_sgpr=lambda cfg: isinstance(cfg, amd_tuning.AmdDecodeM0Config),
+    use_cuda_graph=True,
 )
 
 
@@ -160,6 +140,7 @@ REDUCE = register_reduce_stage(
         "with zero-spill checks."
     ),
     shapes=_AMD_REDUCE_SHAPES,
+    workloads_for_split_k=_amd_reduce_workloads,
     use_cuda_graph=True,
     space=(
         CandidateFamily(
@@ -167,13 +148,9 @@ REDUCE = register_reduce_stage(
             axes={"block_s": (4, 8, 16, 32, 64), "warps": (1, 2, 4, 8, 16)},
             where=(
                 Guard(
-                    "block_s <= split_k, <=32 FP32 elements/thread at D=256 "
-                    "(block_s <= 4 * warps), and block_s=64 targets split_k > 32",
-                    lambda _t, s, c: (
-                        (c.block_s <= s)
-                        and (c.block_s <= 4 * c.warps)
-                        and (c.block_s < 64 or s > 32)
-                    ),
+                    "block_s <= split_k and <=32 FP32 elements/thread at D=256 "
+                    "(block_s <= 4 * warps)",
+                    lambda _t, s, c: (c.block_s <= s) and (c.block_s <= 4 * c.warps),
                 ),
             ),
         ),

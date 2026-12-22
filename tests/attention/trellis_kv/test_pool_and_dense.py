@@ -23,8 +23,6 @@ from piper_kernels.attention import (
     trellis_attention,
     trellis_kv_storage_specs,
 )
-from piper_kernels.attention._trellis_kv._amd import backend as amd_backend
-from piper_kernels.attention._trellis_kv._nvidia import backend as nvidia_backend
 from piper_kernels.attention._trellis_kv.contracts import AttentionInputs
 from piper_kernels.attention._trellis_kv.reference import (
     decode_trellis_kv_pool,
@@ -1349,37 +1347,39 @@ def test_trellis_freeze_small_n_cuda_graph_and_compile() -> None:
 def test_trellis_long_context_high_split_k_parity_and_compile(head_dim: int) -> None:
     """Verify high Split-KV (>32, non-mult-64) parity, fused tail, ConvRot, and dynamic compile."""
     dev = torch.device("cuda")
-    num_pages = 255  # 16,320 tokens -> 510 decode_m0 tiles, exercises non-multiple-of-64 split_k
-    # Allocate 1 extra pool slot so pt.shape[1] (255) != pool.num_pages (256) under dynamic compile.
+    # Prime page count (256+1 -> 514 decode_m0 tiles) keeps eff_split_k % 64 != 0 across all
+    # supported AMD WGP (28/32) and NVIDIA SM (24..170) counts.
+    num_pages = 257
+    # Allocate 1 extra pool slot so pt.shape[1] (257) != pool.num_pages (258) under dynamic compile.
     pool, raw_k, _ = _make_frozen_pool(
         num_pages + 1, 2, head_dim, device=dev, page_ids=num_pages, seed=910 + head_dim
     )
     pt = torch.arange(num_pages, dtype=_I32, device=dev).unsqueeze(0)
     npages = _i32([num_pages], dev)
-    # Sample across all 255 pages so peaks span every block_s=64 reduction chunk.
+    # Sample across all 257 pages so peaks span every block_s=64 reduction chunk.
     q = make_peaky_query(raw_k[::16], 1, 32, 1, seed=920 + head_dim)
     gate = torch.randn_like(q)
     gen = torch.Generator(device=dev).manual_seed(930 + head_dim)
     tk, tv = _rand_tail(1, 32, 2, head_dim, dev, gen=gen)
     tlen = _i32([19], dev)
 
-    backend = (
-        amd_backend.BACKEND
-        if AcceleratorTarget.from_device(dev).is_amd_hip
-        else nvidia_backend.BACKEND
+    plan_inp = _cs.make_attention_inputs(
+        AttentionInputs,
+        q_heads=32,
+        kv_heads=2,
+        head_dim=head_dim,
+        max_pages=num_pages,
+        tail_cap=32,
+        has_tail=True,
     )
-    plan = backend.plan_attention(
-        dev,
-        _cs.make_attention_inputs(
-            AttentionInputs,
-            q_heads=32,
-            kv_heads=2,
-            head_dim=head_dim,
-            max_pages=num_pages,
-            tail_cap=32,
-            has_tail=True,
-        ),
-    )
+    if AcceleratorTarget.from_device(dev).is_amd_hip:
+        from piper_kernels.attention._trellis_kv._amd.backend import BACKEND  # noqa: PLC0415
+
+        plan = BACKEND.plan_attention(dev, plan_inp)
+    else:
+        from piper_kernels.attention._trellis_kv._nvidia.backend import BACKEND  # noqa: PLC0415
+
+        plan = BACKEND.plan_attention(dev, plan_inp)
     assert plan.eff_split_k > 32
     assert plan.eff_split_k % 64 != 0
     assert plan.frozen_pass is not None
@@ -1400,7 +1400,7 @@ def test_trellis_long_context_high_split_k_parity_and_compile(head_dim: int) -> 
         check_lse_finite=True,
     )
 
-    # Verify ConvRot INT8 fused epilogue (use_last_cta_quant=True) at wide Split-KV + fused tail.
+    # Verify ConvRot INT8 epilogue at wide Split-KV (AMD last-CTA + fused tail; NVIDIA 2-stage).
     w_hp = torch.randn((128, 32 * head_dim), dtype=_BF16, device=dev, generator=gen) * 0.05
     w_cr = ConvRotInt8Tensor.from_hp(w_hp, group_size=256)
     prep_fused = trellis_attention(
@@ -1439,6 +1439,9 @@ def test_trellis_long_context_high_split_k_parity_and_compile(head_dim: int) -> 
     (out_c, lse_c), launches = record_triton_launches(lambda: _compiled_attn(q, pt, npages, gate))
     assert plan.frozen_pass.kernel.__name__ in launches
     assert "trellis_kv_split_reduce_unrotate_kernel" in launches
+    assert ("trellis_kv_split_reduce_stage1_kernel" in launches) == (
+        plan.run_pre_reduce is not None
+    )
     assert torch.equal(out_c, out)
     assert torch.equal(lse_c, lse)
 

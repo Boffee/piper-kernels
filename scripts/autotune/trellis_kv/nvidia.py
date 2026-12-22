@@ -14,7 +14,7 @@ from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention._trellis_kv._nvidia import backend as nv_backend
 from piper_kernels.attention._trellis_kv._nvidia import kernels as nv_kernels
 from piper_kernels.attention._trellis_kv._nvidia import tuning as nv_tuning
-from piper_kernels.attention._trellis_kv._tuning import ReduceConfig, Rule, TailConfig
+from piper_kernels.attention._trellis_kv._tuning import ReduceConfig, TailConfig
 
 from ..engine import (
     PDL_SUPPORT_GUARD,
@@ -34,12 +34,10 @@ from ..engine import (
 )
 from ._harness import (
     KV_HEADS,
-    build_dm_rules,
     build_reduce_rules,
     make_encoder_runner,
-    make_frozen_spill_probe,
     make_pool,
-    prepare_frozen_stage,
+    register_frozen_stage,
     register_reduce_stage,
     register_sparse_union_stage,
     register_tail_stage,
@@ -74,14 +72,6 @@ def _encoder_smem_cap(target: AcceleratorTarget) -> int:
 # ---------------------------------------------------------------------------
 
 
-def _prepare_frozen(
-    dev: torch.device, target: AcceleratorTarget
-) -> StageHarness[tuple[int, int], nv_tuning.NvidiaFrozenConfig]:
-    make_be = _NV.rules_backend(target, "frozen", lambda d, cfg: Rule(d=d, cfg=cfg))
-    spills = make_frozen_spill_probe(dev, target, make_be=make_be)
-    return prepare_frozen_stage(dev, make_be=make_be, spills_fn=spills)
-
-
 _PREFILL_AXES: Mapping[str | tuple[str, ...], Any] = {
     "bm": (64, 128),
     "tile": 64,
@@ -94,60 +84,51 @@ _PREFILL_DERIVE: Mapping[str, Any] = {
 }
 
 
-FROZEN = register_stage(
-    StageDefinition(
-        stage_id="trellis_kv.frozen",
-        backends=("cuda",),
-        description="Tune NVIDIA frozen.rules across 2k/8k/32k x bpw=(4,6) with bpw=6 spills.",
-        tuning=nv_tuning,
-        rules_field="frozen",
-        shapes=tuple((d, m) for d in (128, 256) for m in (1, 8, 16, 32, 64, 128, 256, 512)),
-        space=(
-            CandidateFamily(
-                nv_tuning.NvidiaDecodeM0Config,
-                when=Guard("decode kernel targets small M (<=32)", lambda _t, s: s[1] <= 32),
-                axes={
-                    "bm": 16,
-                    "warps": (2, 4),
-                    "maxnreg": (128, 168, 255),
-                    "pdl": lambda t, _s: (False, True) if t.supports_pdl else (False,),
-                    "ctas": Refine(
-                        (4, 6, 8),
-                        coarse=lambda t, _s, _v: 6 if t.supports_tma else 4,
-                    ),
-                },
-                derive={"tile": lambda _t, s, f: 32 if s[0] == 256 else f["warps"] * 32},
-            ),
-            CandidateFamily(
-                nv_tuning.NvidiaPrefillM1Config,
-                when=Guard("prefill kernel targets M >= 16", lambda _t, s: s[1] >= 16),
-                axes=_PREFILL_AXES,
-                derive=_PREFILL_DERIVE,
-            ),
-            CandidateFamily(
-                nv_tuning.NvidiaPrefillM1WSConfig,
-                when=Guard(
-                    "warp-specialized TMA prefill requires TMA hardware and M >= 16",
-                    lambda t, s: t.supports_tma and s[1] >= 16,
+FROZEN: StageDefinition[tuple[int, int], nv_tuning.NvidiaFrozenConfig] = register_frozen_stage(
+    _NV,
+    description="Tune NVIDIA frozen.rules across 2k/8k/32k x bpw=(4,6) with bpw=6 spills.",
+    shapes=tuple((d, m) for d in (128, 256) for m in (1, 8, 16, 32, 64, 128, 256, 512)),
+    space=(
+        CandidateFamily(
+            nv_tuning.NvidiaDecodeM0Config,
+            when=Guard("decode kernel targets small M (<=32)", lambda _t, s: s[1] <= 32),
+            axes={
+                "bm": 16,
+                "warps": (2, 4),
+                "maxnreg": (128, 168, 255),
+                "pdl": lambda t, _s: (False, True) if t.supports_pdl else (False,),
+                "ctas": Refine(
+                    (4, 6, 8),
+                    coarse=lambda t, _s, _v: 6 if t.supports_tma else 4,
                 ),
-                axes=_PREFILL_AXES,
-                derive=_PREFILL_DERIVE,
+            },
+            derive={"tile": lambda _t, s, f: 32 if s[0] == 256 else f["warps"] * 32},
+        ),
+        CandidateFamily(
+            nv_tuning.NvidiaPrefillM1Config,
+            when=Guard("prefill kernel targets M >= 16", lambda _t, s: s[1] >= 16),
+            axes=_PREFILL_AXES,
+            derive=_PREFILL_DERIVE,
+        ),
+        CandidateFamily(
+            nv_tuning.NvidiaPrefillM1WSConfig,
+            when=Guard(
+                "warp-specialized TMA prefill requires TMA hardware and M >= 16",
+                lambda t, s: t.supports_tma and s[1] >= 16,
             ),
+            axes=_PREFILL_AXES,
+            derive=_PREFILL_DERIVE,
         ),
-        spill_key=lambda s, c: (
-            s[0],
-            type(c),
-            c.bm,
-            c.warps,
-            c.tile,
-            c.maxnreg,
-            getattr(c, "pdl", False),
-        ),
-        prod_cfg=lambda arch, s: nv_tuning.match_rule(arch.frozen.rules, head_dim=s[0], m=s[1]),
-        build_rules=build_dm_rules,
-        candidate_rule=lambda s, c: Rule(d=s[0], max_m=s[1], cfg=c),
-        prepare=_prepare_frozen,
-    )
+    ),
+    spill_key=lambda s, c: (
+        s[0],
+        type(c),
+        c.bm,
+        c.warps,
+        c.tile,
+        c.maxnreg,
+        getattr(c, "pdl", False),
+    ),
 )
 
 

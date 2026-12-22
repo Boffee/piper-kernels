@@ -11,6 +11,8 @@ from piper_kernels.attention._trellis_kv._nvidia import backend as _trellis_kv_n
 from piper_kernels.attention._trellis_kv._nvidia import tuning as _trellis_kv_nv_tuning
 from piper_kernels.attention._trellis_kv.contracts import AttentionInputs
 
+from . import _compile_specs as _cs
+
 _SM80 = AcceleratorTarget(backend="cuda", architecture="sm80")
 _SM86 = AcceleratorTarget(backend="cuda", architecture="sm86")
 _SM89 = AcceleratorTarget(backend="cuda", architecture="sm89")
@@ -680,9 +682,22 @@ def test_trellis_kv_validate_tuning_rejects_invalid_tables() -> None:
             ),
             arch="gfx1201",
         )
-    assert _trellis_kv_amd_tuning.match_reduce_rule(
-        gfx1201.reduce, has_frozen=True, eff_split_k=4, use_last_cta_quant=True
-    ) == (4, 4)
+    amd_be = _trellis_kv_amd_backend.make_backend(gfx1201)
+    small_sk_inp = _cs.make_attention_inputs(
+        AttentionInputs, q_heads=32, kv_heads=2, max_pages=2, has_tail=False
+    )
+    plan_no_rot = amd_be.plan(small_sk_inp, num_wgps=32)
+    plan_last_cta = amd_be.plan(replace(small_sk_inp, needs_rot_buf=True), num_wgps=32)
+    assert (plan_no_rot.eff_split_k, plan_no_rot.reduce_block_s, plan_no_rot.reduce_num_warps) == (
+        4,
+        4,
+        1,
+    )
+    assert (
+        plan_last_cta.use_last_cta_quant,
+        plan_last_cta.reduce_block_s,
+        plan_last_cta.reduce_num_warps,
+    ) == (True, 4, _trellis_kv_amd_tuning.AMD_LAST_CTA_MIN_WARPS)
 
     for bad_rule in (
         _trellis_kv_amd_tuning.SparseUnionRule(per_query=True, min_block_tokens=0, bm=None),
