@@ -269,7 +269,9 @@ def test_amd_radix_hist_and_filter_compile_zero_spills(arch: str, num_wgps: int)
         pytest.param("gfx1201", 32, 256, id="gfx1201-k256"),
         pytest.param("gfx1201", 32, 4096, id="gfx1201-k4096"),
         pytest.param("gfx1201", 32, 8192, id="gfx1201-k8192"),
+        pytest.param("gfx1201", 32, 16384, id="gfx1201-k16384"),
         pytest.param("gfx1200", 28, 8192, id="gfx1200-k8192-smoke"),
+        pytest.param("gfx1200", 28, 16384, id="gfx1200-k16384-smoke"),
     ],
 )
 def test_amd_radix_single_tile_compiles_zero_spills(

@@ -36,9 +36,9 @@ class AmdRadixConfig:
 
     ``finalize_warps`` applies for ``top_k <= 512`` (``finalize_reg_cap=2048``); larger
     ``top_k > 512`` uses the fixed 16-warp ``finalize_reg_cap=4096, block_n=1024`` zero-spill
-    schedule. Single-tile 8-bit covers ``K_blocks <= 8192`` and parallel LDS-atomic 11-bit
-    radix covers all ``K_blocks > 8192`` (skipping filter with ``cand_cap=0`` when
-    ``top_k > 2048``).
+    schedule. Single-tile 4x8-bit LDS radix covers ``K_blocks <= 16384`` (32 warps at 16K) and
+    parallel LDS-atomic 11-bit radix covers all ``K_blocks > 16384`` (skipping filter with
+    ``cand_cap=0`` when ``top_k > 2048``).
     """
 
     block_n: int

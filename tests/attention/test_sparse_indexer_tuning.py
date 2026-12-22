@@ -342,7 +342,7 @@ def test_amd_production_score_and_radix_plans_across_canonical_gpus() -> None:
         # Exact threshold in 1-byte INT8 keys -> swap_grid=False.
         assert int8_plan.swap_grid is False
 
-        # Single-tile 8-bit decode up to K=8192 (4096 -> 8w, 8192 -> 16w, zero workspace).
+        # Single-tile 4x8-bit up to K=16384 (4096 -> 8w, 8192 -> 16w, 16384 -> 32w, 0 workspace).
         short_radix = amd_backend.BACKEND.plan_radix(
             target,
             SparseIndexerRadixInputs(max_chunk_rows=1, k_blocks=8192, top_k=2048, q_chunk=1),
@@ -373,6 +373,13 @@ def test_amd_production_score_and_radix_plans_across_canonical_gpus() -> None:
             ).single_tile_warps
             == 8
         )
+        amd_16k = amd_backend.BACKEND.plan_radix(
+            target,
+            SparseIndexerRadixInputs(max_chunk_rows=64, k_blocks=16384, top_k=2048, q_chunk=64),
+            num_sms=num_wgps,
+        )
+        assert amd_16k.use_parallel_hist is False
+        assert (amd_16k.block_n, amd_16k.single_tile_warps, amd_16k.cand_cap) == (16384, 32, 0)
         amd_large_tk = amd_backend.BACKEND.plan_radix(
             target,
             SparseIndexerRadixInputs(max_chunk_rows=1, k_blocks=32768, top_k=4096, q_chunk=1),

@@ -51,7 +51,7 @@ _AMD_SCORE_SPILL_SPECS = (
 )
 _AMD_RADIX_SPILL_SPECS = (
     SparseIndexerWorkloadSpec(
-        batch=1, seq_q=1, k_blocks=8192, h_idx=4, d_idx=128, top_k=2048, is_int8=True
+        batch=1, seq_q=1, k_blocks=16384, h_idx=4, d_idx=128, top_k=2048, is_int8=True
     ),
     _AMD_RADIX_WORKLOADS[0],
     _AMD_RADIX_WORKLOADS[1],

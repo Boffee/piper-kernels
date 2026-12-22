@@ -2883,8 +2883,7 @@ def test_sparse_indexer_topk_single_tile_16384_two_chunk_parity() -> None:
             return_open_tail=True,
             key_scales=ks16,
         )
-    if torch.version.hip is None:
-        assert "sparse_indexer_radix_single_tile_kernel" in launched16, launched16
+    assert "sparse_indexer_radix_single_tile_kernel" in launched16, launched16
     ref_ids16, ref_cnt16, ref_ts16, ref_tl16 = sparse_indexer_topk_reference(
         q16.to(_FP32),
         k16.to(_FP32),
@@ -2911,8 +2910,7 @@ def test_sparse_indexer_topk_single_tile_16384_two_chunk_parity() -> None:
         ids_nd, cnt_nd = sparse_indexer_topk(
             q_nd.to(_BF16), k_nd, 2048, is_causal=False, scale=1.0, key_scales=ks_nd
         )
-    if torch.version.hip is None:
-        assert "sparse_indexer_radix_single_tile_kernel" in launched_nd, launched_nd
+    assert "sparse_indexer_radix_single_tile_kernel" in launched_nd, launched_nd
     ref_ids_nd, ref_cnt_nd = sparse_indexer_topk_reference(
         q_nd.to(_FP32), k_nd.to(_FP32), 2048, is_causal=False, scale=1.0
     )
@@ -2934,8 +2932,7 @@ def test_sparse_indexer_topk_single_tile_16384_two_chunk_parity() -> None:
             scale=1.0,
             key_scales=ks_sr,
         )
-    if torch.version.hip is None:
-        assert "sparse_indexer_radix_single_tile_kernel" in launched_sr, launched_sr
+    assert "sparse_indexer_radix_single_tile_kernel" in launched_sr, launched_sr
     ref_ids_sr, ref_cnt_sr = sparse_indexer_topk_reference(
         q_sr.to(_FP32), k_sr.to(_FP32), 9000, is_causal=True, query_offset=8500, scale=1.0
     )

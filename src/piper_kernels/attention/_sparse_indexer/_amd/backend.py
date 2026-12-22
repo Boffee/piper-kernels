@@ -15,13 +15,15 @@ from .._tuning import (
 )
 from ..contracts import (
     PARALLEL_HIST_MAX_TOP_K,
-    SINGLE_TILE_MAX_K,
     SparseIndexerRadixInputs,
     SparseIndexerRadixPlan,
     SparseIndexerScoreInputs,
     SparseIndexerScorePlan,
 )
 from .tuning import AmdArchTuning, resolve_arch_tuning
+
+# 2-half register-resident single-tile 4x8-bit LDS radix covers K_blocks <= 16384 at 0 spills (32w).
+_AMD_SINGLE_TILE_MAX_K = 16384
 
 
 class AmdSparseIndexerBackend:
@@ -122,13 +124,14 @@ class AmdSparseIndexerBackend:
         per_row_cu_cap = max(1, eff_cus // rows)
         fused_splits = min(per_row_cu_cap, max(1, num_k_tiles)) if can_fuse_q1 else 0
 
-        # Single-tile 8-bit covers K <= 8192 for all rows; LDS-atomic 11-bit parallel radix covers
-        # all K > 8192 (with cand_cap=0 skipping filter when top_k > PARALLEL_HIST_MAX_TOP_K).
-        if k_blocks <= SINGLE_TILE_MAX_K:
+        # Single-tile 4x8-bit LDS radix covers K <= 16384 for all rows (2-half 32-warp schedule at
+        # block_n=16384 stays 0 VGPR / 0 SGPR spill on RDNA4); parallel 11-bit LDS radix covers
+        # all K > 16384 (with cand_cap=0 skipping filter when top_k > PARALLEL_HIST_MAX_TOP_K).
+        if k_blocks <= _AMD_SINGLE_TILE_MAX_K:
             block_n = resolve_single_tile_block_n(k_blocks)
             num_splits = 1
             cand_cap = 0
-            single_tile_warps = resolve_single_tile_warps(block_n)
+            single_tile_warps = 32 if block_n >= 16384 else resolve_single_tile_warps(block_n)
         else:
             block_n = cfg.block_n
             split_cap = 128 if rows <= 1 else (64 if rows <= 4 else (32 if rows <= 16 else 16))

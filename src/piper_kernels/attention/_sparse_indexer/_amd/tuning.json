@@ -14,8 +14,8 @@
         "arch": "gfx1201",
         "torch": "2.15.0+rocm10.2.0",
         "triton": "3.9.0",
-        "git": "8e163637",
-        "src_hash": "9553b6d7c78e",
+        "git": "f66f6e1e",
+        "src_hash": "9129aa619f06",
         "zero_spill": true,
         "cuda_graph": true
       },
@@ -25,8 +25,8 @@
         "arch": "gfx1201",
         "torch": "2.15.0+rocm10.2.0",
         "triton": "3.9.0",
-        "git": "8e163637",
-        "src_hash": "9553b6d7c78e",
+        "git": "f66f6e1e",
+        "src_hash": "9129aa619f06",
         "zero_spill": true,
         "cuda_graph": true
       }
