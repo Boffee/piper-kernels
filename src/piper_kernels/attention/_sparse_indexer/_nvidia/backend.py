@@ -22,6 +22,7 @@ from .tuning import (
     resolve_score_block_d,
     resolve_single_cta_block_n,
     resolve_single_cta_cand_cap,
+    resolve_single_cta_warps,
 )
 
 # Cap transient candidate workspace (cand_u + cand_ids = 8 bytes/entry) to 32 MiB so
@@ -157,12 +158,7 @@ class NvidiaSparseIndexerBackend:
         rows = max(1, max_chunk_rows)
         single_tile_max_k = cfg.small_rows_single_tile_max_k if small_rows else SINGLE_TILE_MAX_K
         single_cta_bn = resolve_single_cta_block_n(k_blocks, max_single_tile_k=single_tile_max_k)
-        single_tile_8bit = k_blocks <= single_cta_bn
-        single_cta_warps = (
-            16
-            if (single_tile_8bit and single_cta_bn >= 8192)
-            else (8 if (single_tile_8bit and single_cta_bn > 2048) else 4)
-        )
+        single_cta_warps = resolve_single_cta_warps(k_blocks, single_cta_bn)
         eff_sms = max(32, num_sms)
 
         use_parallel = top_k <= PARALLEL_HIST_MAX_TOP_K and (

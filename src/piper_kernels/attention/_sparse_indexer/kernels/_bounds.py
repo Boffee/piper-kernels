@@ -11,14 +11,14 @@ import triton.language as tl
 
 @triton.jit
 def _as_i64(x):
-    """Promote any Triton scalar or specialized Python int literal (e.g. 1) to int64."""
-    return tl.zeros((), dtype=tl.int64) + x
+    """Promote any Triton/Gluon scalar or specialized Python int literal (e.g. 1) to int64."""
+    return tl.cast(0, tl.int64) + x
 
 
 @triton.jit
 def _as_f32(x):
-    """Promote any Triton scalar or specialized Python int literal (e.g. 1) to float32."""
-    return tl.zeros((), dtype=tl.float32) + x
+    """Promote any Triton/Gluon scalar or specialized Python int literal (e.g. 1) to float32."""
+    return tl.cast(0.0, tl.float32) + x
 
 
 @triton.jit
@@ -43,7 +43,7 @@ def _row_visibility_bounds(
         raw_b_start = tl.where(min_tok > 0, min_tok // block_tokens, 0)
         b_start = tl.minimum(raw_b_start, b_end)
     else:
-        b_start = tl.zeros((), dtype=tl.int64)
+        b_start = tl.cast(0, tl.int64)
 
     visible = tl.maximum(b_end - b_start, 0)
     return b_start, b_end, visible, complete_blocks
@@ -114,5 +114,5 @@ def _row_open_tail(
         tail_len = tl.maximum(raw_tail_end - tail_start, 0)
     else:
         tail_start = avail_blocks * block_tokens_i64
-        tail_len = tl.zeros((), dtype=tl.int64)
+        tail_len = tl.cast(0, tl.int64)
     return tail_start.to(tl.int32), tail_len.to(tl.int32)

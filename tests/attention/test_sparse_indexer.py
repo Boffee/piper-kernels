@@ -2713,3 +2713,142 @@ def test_sparse_indexer_topk_2048_controlled_tie_branches(top_k: int, n_tied: in
     )
     assert torch.equal(got_cnt, torch.tensor([[top_k]], dtype=torch.int32, device=dev))
     assert torch.equal(got_ids[0, 0], expected_ids)
+
+
+@pytest.mark.gpu
+@_REQUIRE_GPU
+@pytest.mark.parametrize(
+    "n_zeros",
+    [
+        pytest.param(2200, id="inreg-zero-tie"),
+        pytest.param(6000, id="over-regcap-under-candcap-zero-tie"),
+    ],
+)
+def test_sparse_indexer_topk_finalize_zero_bin_tie_fast_exit_parity(n_zeros: int) -> None:
+    """Verify exact ascending tie-break parity on zero_bin ties inside and above reg_cap."""
+    dev = torch.device("cuda:0")
+    k_blocks, h_idx, d_idx, top_k = 32768, 4, 128, 2048
+    n_pos_spikes = 600
+    # Signed negative head weights make positive dots negative, leaving exact 0.0 ReLU scores as
+    # the winning tie bin unless overridden by a positive-weighted head.
+    q = torch.empty((1, 1, h_idx, d_idx), device=dev, dtype=_BF16)
+    w = torch.tensor([[[1.0, -1.0, -1.0, -1.0]]], device=dev, dtype=_FP32)
+    k_i8 = torch.empty((1, k_blocks, d_idx), device=dev, dtype=_I8)
+    zero_ids = torch.arange(50, 50 + n_zeros * 3, 3, device=dev, dtype=torch.long)
+    # Place strictly positive spikes AFTER all zero ties to prove ordered emit never truncates them.
+    spike_ids = torch.arange(25000, 25000 + n_pos_spikes * 5, 5, device=dev, dtype=torch.long)
+    q[0, 0, 0, :64] = 2.0
+    q[0, 0, 0, 64:] = -2.0
+    q[0, 0, 1:, :64] = -2.0
+    q[0, 0, 1:, 64:] = 2.0
+    k_i8[0, :, :64] = -1  # head 0 dot < 0, heads 1..3 dot > 0 -> negative score
+    k_i8[0, :, 64:] = 1
+    k_i8[0, zero_ids, :64] = -1
+    k_i8[0, zero_ids, 64:] = -1  # dot == 0 on all heads -> exact +0.0 score
+    k_i8[0, spike_ids, :64] = 2
+    k_i8[0, spike_ids, 64:] = -2  # head 0 dot > 0, heads 1..3 dot < 0 -> strictly positive score
+    k_sc = torch.ones((1, k_blocks), device=dev, dtype=_FP32)
+
+    with torch.inference_mode(), capture_triton_launches() as launched:
+        got_ids, got_cnt = sparse_indexer_topk(
+            q,
+            k_i8,
+            top_k,
+            head_weights=w,
+            block_tokens=1,
+            scale=1.0,
+            is_causal=False,
+            key_scales=k_sc,
+        )
+    assert "sparse_indexer_radix_finalize_kernel" in launched, launched
+    expected_ids = (
+        torch.cat((spike_ids, zero_ids[: top_k - n_pos_spikes])).sort().values.to(torch.int32)
+    )
+    assert torch.equal(got_cnt, torch.tensor([[top_k]], dtype=torch.int32, device=dev))
+    assert torch.equal(got_ids[0, 0], expected_ids)
+
+
+@pytest.mark.gpu
+@_REQUIRE_GPU
+def test_sparse_indexer_topk_single_tile_8192_and_prefill_64_parity() -> None:
+    """Verify LDS-atomic single-tile K=8192 (with open tail/causal) and Q=64 parallel prefill."""
+    dev = torch.device("cuda:0")
+    gen = torch.Generator(device=dev).manual_seed(9802)
+
+    # 1. Single-tile 8-bit at K=8192 with causal bounds, window_left, open tail, and boundary ties.
+    # Use exact integer Q with amax=127 so dynamic Q INT8 quantization is lossless -> bit-exact IDs.
+    q8 = torch.randint(-32, 33, (2, 4, 4, 128), device=dev, generator=gen)
+    q8[..., 0] = 127
+    k8 = torch.randint(-32, 33, (2, 8192, 128), device=dev, dtype=_I8, generator=gen)
+    # Force many identical scores inside batch 1's active window [3190, 8190) so the 16-warp
+    # single-tile done == 0 (eq_rank <= rem) tie-break path is directly verified bit-exact.
+    k8[1, 3200:7200] = k8[1, 3200]
+    ks8 = torch.ones((2, 8192), device=dev, dtype=_FP32)
+    w8 = torch.randn((2, 4, 4), device=dev, dtype=_FP32, generator=gen)
+    q_off8 = torch.tensor([100, 8190 * 4 + 2], device=dev, dtype=torch.int32)
+    with torch.inference_mode(), capture_triton_launches() as launched8:
+        ids8, cnt8, ts8, tl8 = sparse_indexer_topk(
+            q8.to(_BF16),
+            k8,
+            2048,
+            head_weights=w8,
+            block_tokens=4,
+            scale=1.0,
+            is_causal=True,
+            window_left=20000,
+            query_offset=q_off8,
+            return_open_tail=True,
+            key_scales=ks8,
+        )
+    assert "sparse_indexer_radix_single_tile_kernel" in launched8, launched8
+    ref_ids8, ref_cnt8, ref_ts8, ref_tl8 = sparse_indexer_topk_reference(
+        q8.to(_FP32),
+        k8.to(_FP32),
+        2048,
+        head_weights=w8,
+        block_tokens=4,
+        scale=1.0,
+        is_causal=True,
+        window_left=20000,
+        query_offset=q_off8,
+        return_open_tail=True,
+    )
+    assert torch.equal(cnt8, ref_cnt8)
+    assert torch.equal(ts8, ref_ts8)
+    assert torch.equal(tl8, ref_tl8)
+    assert torch.equal(ids8, ref_ids8)
+
+    # 2. Prefill Q=32 (q_subs=2) with non-div16 K=32771 and Q=64 (q_subs=4) with K=32768.
+    for seq_q, k_len in ((32, 32771), (64, 32768)):
+        qp = torch.randint(-32, 33, (1, seq_q, 4, 128), device=dev, generator=gen)
+        qp[..., 0] = 127
+        kp = torch.randint(-32, 33, (1, k_len, 128), device=dev, generator=gen).to(_I8)
+        ksp = torch.ones((1, k_len), device=dev, dtype=_FP32)
+        wp = torch.randn((1, seq_q, 4), device=dev, dtype=_FP32, generator=gen)
+        with torch.inference_mode(), capture_triton_launches() as launched_p:
+            ids_p, cnt_p = sparse_indexer_topk(
+                qp.to(_BF16),
+                kp,
+                2048,
+                head_weights=wp,
+                block_tokens=1,
+                scale=1.0,
+                is_causal=True,
+                query_offset=k_len - seq_q,
+                key_scales=ksp,
+            )
+        assert "sparse_indexer_score_kernel" in launched_p, launched_p
+        if torch.version.hip is not None:
+            assert "sparse_indexer_radix_hist_kernel" in launched_p, launched_p
+        ref_ids_p, ref_cnt_p = sparse_indexer_topk_reference(
+            qp.to(_FP32),
+            kp.to(_FP32),
+            2048,
+            head_weights=wp,
+            block_tokens=1,
+            scale=1.0,
+            is_causal=True,
+            query_offset=k_len - seq_q,
+        )
+        assert torch.equal(cnt_p, ref_cnt_p)
+        assert torch.equal(ids_p, ref_ids_p)

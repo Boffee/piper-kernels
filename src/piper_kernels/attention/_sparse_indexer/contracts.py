@@ -83,6 +83,7 @@ class SparseIndexerRadixPlan:
     fused_score_hist_splits: int = 0
     fused_score_hist_max_h: int = 0
     fused_score_hist_block_k: int = 128
+    fuse_hist_in_score: bool = True
     use_pdl: bool = False
 
 

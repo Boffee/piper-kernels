@@ -190,13 +190,13 @@ def _inreg_select_tail_bits(
 
 
 @triton.jit
-def _inreg_select_8bit(u, in_b, target_k, total=None):
+def _inreg_select_8bit(u, in_b, target_k):
     """Resolve all 32 bits purely in registers via 4 x 8-bit (256-bin, 1 KiB LDS) passes."""
     prefix = tl.zeros((), dtype=tl.uint32)
     prefix_mask = tl.zeros((), dtype=tl.uint32)
     rem = target_k.to(tl.int32)
     n_gt = tl.zeros((), dtype=tl.int32)
-    tot = tl.zeros((), dtype=tl.int32) if total is None else total.to(tl.int32)
+    tot = tl.zeros((), dtype=tl.int32)
     done = tl.zeros((), dtype=tl.int32)
 
     for p in tl.static_range(4):
@@ -212,10 +212,9 @@ def _inreg_select_8bit(u, in_b, target_k, total=None):
             shift=24 - 8 * p,
             num_bins=256,
             first_pass=p == 0,
-            use_total=(total is not None) or (p > 0),
+            use_total=p > 0,
         )
-    tie_budget = tl.where(done != 0, 0, target_k - n_gt).to(tl.int32)
-    return prefix, tie_budget, done
+    return prefix
 
 
 @triton.jit
@@ -417,28 +416,6 @@ def sparse_indexer_short_fill_kernel(
 
 
 @triton.jit
-def _radix_1cta_single_tile_8bit(
-    row_u,
-    row_out,
-    aligned_start,
-    b_start,
-    b_end,
-    visible,
-    k_blocks,
-    top_k,
-    block_n: tl.constexpr,
-):
-    """Load one full row (``K_blocks <= BLOCK_N``) once and emit top-k via 4x8-bit passes."""
-    idx = tl.multiple_of(aligned_start + tl.arange(0, block_n), 4)
-    u = tl.load(row_u + idx, mask=idx < k_blocks, other=0)
-    in_b = (idx >= b_start) & (idx < b_end)
-    threshold, tie_budget, done = _inreg_select_8bit(u, in_b, top_k, total=visible)
-    take, _ = _ordered_take_mask(u, in_b, threshold, tie_budget, done, 0)
-    out_slot = tl.cumsum(take.to(tl.int32), axis=0) - 1
-    tl.store(row_out + out_slot, idx.to(tl.int32), mask=take & (out_slot < top_k))
-
-
-@triton.jit
 def sparse_indexer_radix_1cta_kernel(
     u_ptr,  # [B, Q_chunk, K_blocks] uint32
     cand_u_ptr,  # [B * Q_chunk, cand_cap] uint32 (or dummy when cand_cap == 0)
@@ -471,16 +448,13 @@ def sparse_indexer_radix_1cta_kernel(
     hist_bits: tl.constexpr,
     block_n: tl.constexpr,
     reg_cap: tl.constexpr,
-    single_tile_8bit: tl.constexpr = False,
     use_pdl: tl.constexpr = False,
 ):
-    """Single-CTA per-row deterministic radix top-k (single-tile 8-bit or 2-pass 10-bit).
+    """Single-CTA per-row 2-pass deterministic radix top-k for multi-tile rows.
 
-    - When ``SINGLE_TILE_8BIT`` is true (``K_blocks <= BLOCK_N``), loads the entire row once
-      into registers and resolves top-k via 4x8-bit (1 KiB LDS) passes with zero workspace.
-    - Otherwise, Pass 0 builds a ``HIST_BITS``-bit histogram over ``row_u[b_start:b_end]``
-      and Pass 1 compacts surviving ``(u >> TOP_SHIFT) >= win_bin`` entries in ascending
-      ``k_idx`` order so tail-bit resolution and tie-breaking need no ID pass or ``tl.sort``.
+    Pass 0 builds a ``HIST_BITS``-bit histogram over ``row_u[b_start:b_end]`` and Pass 1 compacts
+    surviving ``(u >> TOP_SHIFT) >= win_bin`` entries in ascending ``k_idx`` order so tail-bit
+    resolution and tie-breaking need no ID pass or ``tl.sort``.
     """
     num_bins: tl.constexpr = 1 << hist_bits
     top_shift: tl.constexpr = 32 - hist_bits
@@ -532,11 +506,6 @@ def sparse_indexer_radix_1cta_kernel(
     aligned_start = (b_start // block_n) * block_n
 
     gdc_wait(use_pdl)
-    if single_tile_8bit:
-        _radix_1cta_single_tile_8bit(
-            row_u, row_out, aligned_start, b_start, b_end, visible, k_blocks, top_k, block_n=block_n
-        )
-        return
 
     # Pass 0: top HIST_BITS histogram over [b_start, b_end) with 16-byte aligned loads.
     span = b_end - aligned_start
@@ -565,7 +534,7 @@ def sparse_indexer_radix_1cta_kernel(
         return
 
     if (win_bin == zero_bin) & (zero_cnt == win_count):
-        threshold = tl.full((), 0x80000000, dtype=tl.uint32)
+        threshold = tl.full((), _SORTABLE_ZERO_U32, dtype=tl.uint32)
         tie_budget = (top_k - n_greater).to(tl.int32)
         _emit_ordered_topk(
             row_u,
@@ -668,96 +637,6 @@ def sparse_indexer_radix_1cta_kernel(
 
 
 @triton.jit
-def sparse_indexer_radix_hist_kernel(
-    u_ptr,  # [B, Q_chunk, K_blocks] uint32
-    q_offsets_ptr,  # [B] int32 or dummy
-    num_key_blocks_ptr,  # [B] int32 or dummy
-    hist_ptr,  # [B * Q_chunk, 2^HIST_BITS + 2] int32 (bins + zero_cnt + cursor)
-    stride_ub,
-    stride_uq,
-    stride_hist_row,
-    q_start,
-    q_offset_scalar,
-    q_chunk,
-    k_blocks,
-    top_k,
-    num_splits,
-    block_tokens,
-    window_left,
-    eff_right,
-    has_q_offsets: tl.constexpr,
-    has_num_key_blocks: tl.constexpr,
-    hist_bits: tl.constexpr,
-    block_n: tl.constexpr,
-    use_pdl: tl.constexpr = False,
-):
-    """Stage 1 of parallel 2-pass radix: ``HIST_BITS``-bit global histogram across splits."""
-    num_bins: tl.constexpr = 1 << hist_bits
-    top_shift: tl.constexpr = 32 - hist_bits
-
-    split_id = tl.program_id(0)
-    row = tl.program_id(1)
-    pid_b = row // q_chunk
-    q_local = row % q_chunk
-    q_global = q_start + q_local
-
-    b_i64 = _as_i64(pid_b)
-    q_loc_i64 = _as_i64(q_local)
-    q_glob_i64 = _as_i64(q_global)
-
-    _p_q, _avail, b_start_i64, b_end_i64, visible_i64, _ = _load_row_bounds(
-        pid_b,
-        q_glob_i64,
-        q_offsets_ptr,
-        num_key_blocks_ptr,
-        q_offset_scalar,
-        k_blocks,
-        block_tokens,
-        window_left,
-        eff_right,
-        has_q_offsets=has_q_offsets,
-        has_num_key_blocks=has_num_key_blocks,
-    )
-    visible = visible_i64.to(tl.int32)
-    if visible <= top_k:
-        gdc_wait(use_pdl)
-        gdc_launch_dependents(use_pdl)
-        return
-
-    b_start = b_start_i64.to(tl.int32)
-    b_end = b_end_i64.to(tl.int32)
-    # Partition 0-aligned BLOCK_N tiles across splits so every load is 16-byte aligned.
-    aligned_start = (b_start // block_n) * block_n
-    num_tiles = tl.cdiv(b_end - aligned_start, block_n)
-    tiles_per_split = tl.cdiv(num_tiles, num_splits)
-    t_start = split_id * tiles_per_split
-    t_end = tl.minimum(t_start + tiles_per_split, num_tiles)
-    if t_start >= t_end:
-        gdc_wait(use_pdl)
-        gdc_launch_dependents(use_pdl)
-        return
-
-    row_u = u_ptr + b_i64 * stride_ub + q_loc_i64 * stride_uq
-    hist = tl.zeros((num_bins,), dtype=tl.int32)
-    zero_cnt = tl.zeros((), dtype=tl.int32)
-    gdc_wait(use_pdl)
-    for t in range(t_start, t_end):
-        idx = tl.multiple_of(aligned_start + t * block_n + tl.arange(0, block_n), 4)
-        u = tl.load(row_u + idx, mask=idx < k_blocks, other=0)
-        in_b = (idx >= b_start) & (idx < b_end)
-        digit = (u >> top_shift).to(tl.int32)
-        hist += tl.histogram(digit, num_bins, mask=in_b)
-        zero_cnt += tl.sum((in_b & (u == _SORTABLE_ZERO_U32)).to(tl.int32), axis=0)
-
-    row_h = hist_ptr + row.to(tl.int64) * stride_hist_row
-    bins = tl.arange(0, num_bins)
-    tl.atomic_add(row_h + bins, hist, mask=hist != 0)
-    if zero_cnt != 0:
-        tl.atomic_add(row_h + num_bins, zero_cnt)
-    gdc_launch_dependents(use_pdl)
-
-
-@triton.jit
 def sparse_indexer_radix_filter_kernel(
     u_ptr,  # [B, Q_chunk, K_blocks] uint32
     q_offsets_ptr,  # [B] int32 or dummy
@@ -852,7 +731,7 @@ def sparse_indexer_radix_filter_kernel(
         keep = in_b & ((u >> top_shift) >= win_u32)
         cnt = tl.sum(keep.to(tl.int32), axis=0)
         if cnt > 0:
-            base = tl.atomic_add(cursor_ptr, cnt)
+            base = tl.atomic_add(cursor_ptr, cnt, sem="relaxed")
             slot = base + tl.cumsum(keep.to(tl.int32), axis=0) - 1
             tl.store(out_u + slot, u, mask=keep & (slot < cand_cap))
             tl.store(out_ids + slot, idx.to(tl.int32), mask=keep & (slot < cand_cap))
@@ -953,12 +832,18 @@ def sparse_indexer_radix_finalize_kernel(
         hist, top_k, num_bins=num_bins, total=visible
     )
     n_cands = n_greater + win_count
+    is_all_zero_win = (win_bin == zero_bin) & (zero_cnt == win_count)
 
     # Wait for filter to finish writing cand_u / cand_ids (and stop reading hist_buf).
     gdc_wait(use_pdl)
     if clear_hist:
         # Clear per-row histogram + metadata in place so subsequent Q chunks need no zero_() launch.
         _zero_hist_row(row_h, num_bins=num_bins)
+
+    # Default to the all-zero tie threshold so all three branches skip tail-bit passes on 0.0 ties.
+    threshold = tl.full((), _SORTABLE_ZERO_U32, dtype=tl.uint32)
+    tie_budget = (top_k - n_greater).to(tl.int32)
+    done = tl.zeros((), dtype=tl.int32)
 
     if n_cands <= cand_cap:
         row_cu = cand_u_ptr + row.to(tl.int64) * stride_cand_row
@@ -977,9 +862,10 @@ def sparse_indexer_radix_finalize_kernel(
             c_offs = tl.arange(0, reg_cap)
             c_mask = c_offs < n_cands
             u_c = tl.load(row_cu + c_offs, mask=c_mask, other=0)
-            threshold, tie_budget, done = _inreg_select_tail_bits(
-                u_c, c_mask, top_k, win_bin, n_greater, win_count, hist_bits=hist_bits
-            )
+            if not is_all_zero_win:
+                threshold, tie_budget, done = _inreg_select_tail_bits(
+                    u_c, c_mask, top_k, win_bin, n_greater, win_count, hist_bits=hist_bits
+                )
             if done != 0:
                 take = c_mask & (u_c >= threshold)
                 cid = tl.load(row_ci + c_offs, mask=take, other=0)
@@ -987,23 +873,24 @@ def sparse_indexer_radix_finalize_kernel(
                 cid = tl.load(row_ci + c_offs, mask=c_mask, other=0)
                 is_eq = c_mask & (u_c == threshold)
                 inv_id = (~cid).to(tl.uint32)
-                inv_id_thresh, _, _ = _inreg_select_8bit(inv_id, is_eq, tie_budget)
+                inv_id_thresh = _inreg_select_8bit(inv_id, is_eq, tie_budget)
                 take = c_mask & ((u_c > threshold) | (is_eq & (inv_id >= inv_id_thresh)))
             out_slot = tl.cumsum(take.to(tl.int32), axis=0) - 1
             tl.store(row_out + out_slot, cid, mask=take & (out_slot < top_k))
         else:
-            threshold, tie_budget, done = _radix_select_tail_bits(
-                row_cu,
-                0,
-                n_cands,
-                n_cands,
-                top_k,
-                win_bin,
-                n_greater,
-                win_count,
-                hist_bits=hist_bits,
-                block_n=block_n,
-            )
+            if not is_all_zero_win:
+                threshold, tie_budget, done = _radix_select_tail_bits(
+                    row_cu,
+                    0,
+                    n_cands,
+                    n_cands,
+                    top_k,
+                    win_bin,
+                    n_greater,
+                    win_count,
+                    hist_bits=hist_bits,
+                    block_n=block_n,
+                )
             inv_id_thresh = tl.zeros((), dtype=tl.uint32)
             if done == 0:
                 inv_id_thresh = _radix_select_id_tiebreak(
@@ -1041,11 +928,7 @@ def sparse_indexer_radix_finalize_kernel(
     else:
         # Overflow fallback: scan row_u directly in ascending k_idx order (handles massive ties).
         row_u = u_ptr + b_i64 * stride_ub + q_loc_i64 * stride_uq
-        if (win_bin == zero_bin) & (zero_cnt == win_count):
-            threshold = tl.full((), 0x80000000, dtype=tl.uint32)
-            tie_budget = (top_k - n_greater).to(tl.int32)
-            done = tl.zeros((), dtype=tl.int32)
-        else:
+        if not is_all_zero_win:
             threshold, tie_budget, done = _radix_select_tail_bits(
                 row_u,
                 b_start,

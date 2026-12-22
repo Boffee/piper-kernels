@@ -21,6 +21,7 @@ from .._tuning import (
     resolve_score_block_d,
     resolve_single_cta_block_n,
     resolve_single_cta_cand_cap,
+    resolve_single_cta_warps,
     validate_int_bounds,
     validate_int_choice,
 )
@@ -166,5 +167,6 @@ __all__ = [
     "resolve_score_block_d",
     "resolve_single_cta_block_n",
     "resolve_single_cta_cand_cap",
+    "resolve_single_cta_warps",
     "validate_tuning",
 ]

@@ -14,12 +14,14 @@ from .._tuning import (
     SCORE_BLOCK_K_VALUES,
     SCORE_STAGE_VALUES,
     WARP_COUNTS,
+    floor_power_of_2,
     next_power_of_2,
     resolve_parallel_cand_cap,
     resolve_qh_tiling,
     resolve_score_block_d,
     resolve_single_cta_block_n,
     resolve_single_cta_cand_cap,
+    resolve_single_cta_warps,
     validate_int_bounds,
     validate_int_choice,
 )
@@ -38,22 +40,20 @@ class AmdScoreConfig:
 
 @dataclass(frozen=True, slots=True)
 class AmdRadixConfig:
-    """AMD RDNA4 radix top-k and CU-scaled fused decode score+hist schedule knobs.
+    """AMD RDNA4 radix top-k and CU-scaled decode score schedule knobs.
 
     ``finalize_warps`` applies for ``top_k <= 512`` (``finalize_reg_cap=2048``); larger
-    ``top_k > 512`` uses the fixed 16-warp ``finalize_reg_cap=4096`` zero-spill schedule.
+    ``top_k > 512`` uses the fixed 16-warp ``finalize_reg_cap=4096, block_n=1024`` zero-spill
+    schedule. Single-tile 8-bit covers ``K_blocks <= 8192`` and parallel LDS-atomic 11-bit
+    radix covers all ``K_blocks > 8192`` with ``top_k <= 2048``.
     """
 
-    parallel_max_rows: int
     block_n: int
-    row1_max_splits: int
-    fused_med_max_splits: int
-    fused_max_cu_splits: int
-    fused_long_block_k: int
+    split_ctas_per_cu: int
+    fused_score_block_k: int
     hist_warps: int
     filter_warps: int
     finalize_warps: int
-    single_cta_warps: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,35 +78,24 @@ def _validate_score_config(cfg: AmdScoreConfig, *, label: str) -> None:
 
 
 def _validate_radix_config(cfg: AmdRadixConfig, *, label: str) -> None:
-    validate_int_bounds(
-        cfg.parallel_max_rows, minimum=1, maximum=64, label=label, field_name="parallel_max_rows"
-    )
     validate_int_choice(cfg.block_n, RADIX_BLOCK_N_VALUES, label=label, field_name="block_n")
     validate_int_bounds(
-        cfg.row1_max_splits, minimum=2, maximum=128, label=label, field_name="row1_max_splits"
-    )
-    validate_int_bounds(
-        cfg.fused_max_cu_splits,
+        cfg.split_ctas_per_cu,
         minimum=1,
-        maximum=128,
+        maximum=16,
         label=label,
-        field_name="fused_max_cu_splits",
-    )
-    validate_int_bounds(
-        cfg.fused_med_max_splits,
-        minimum=1,
-        maximum=cfg.fused_max_cu_splits,
-        label=label,
-        field_name="fused_med_max_splits",
+        field_name="split_ctas_per_cu",
     )
     validate_int_choice(
-        cfg.fused_long_block_k, SCORE_BLOCK_K_VALUES, label=label, field_name="fused_long_block_k"
+        cfg.fused_score_block_k,
+        SCORE_BLOCK_K_VALUES,
+        label=label,
+        field_name="fused_score_block_k",
     )
     for field_name, val in (
         ("hist_warps", cfg.hist_warps),
         ("filter_warps", cfg.filter_warps),
         ("finalize_warps", cfg.finalize_warps),
-        ("single_cta_warps", cfg.single_cta_warps),
     ):
         validate_int_choice(val, WARP_COUNTS, label=label, field_name=field_name)
 
@@ -137,6 +126,7 @@ __all__ = [
     "AmdArchTuning",
     "AmdRadixConfig",
     "AmdScoreConfig",
+    "floor_power_of_2",
     "next_power_of_2",
     "resolve_arch_tuning",
     "resolve_parallel_cand_cap",
@@ -144,5 +134,6 @@ __all__ = [
     "resolve_score_block_d",
     "resolve_single_cta_block_n",
     "resolve_single_cta_cand_cap",
+    "resolve_single_cta_warps",
     "validate_tuning",
 ]

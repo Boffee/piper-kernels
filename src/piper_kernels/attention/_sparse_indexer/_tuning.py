@@ -62,6 +62,16 @@ def resolve_single_cta_block_n(
     return 2048
 
 
+def resolve_single_cta_warps(k_blocks: int, single_cta_block_n: int) -> int:
+    """Return zero-spill warp count for 1-CTA radix (16w at 8K, 8w at 4K, 4w otherwise)."""
+    if k_blocks <= single_cta_block_n:
+        if single_cta_block_n >= 8192:
+            return 16
+        if single_cta_block_n > 2048:
+            return 8
+    return 4
+
+
 def resolve_single_cta_cand_cap(
     max_chunk_rows: int,
     k_blocks: int,
@@ -130,6 +140,7 @@ __all__ = [
     "resolve_score_block_d",
     "resolve_single_cta_block_n",
     "resolve_single_cta_cand_cap",
+    "resolve_single_cta_warps",
     "validate_int_bounds",
     "validate_int_choice",
 ]

@@ -2,38 +2,36 @@
   "gfx1200": {
     "provenance": {"source": "manual"},
     "score": {"block_k": 64, "num_warps": 4, "fp32_num_warps": 8, "num_stages": 2, "swap_grid_key_bytes_threshold": 8388608},
-    "radix": {
-      "parallel_max_rows": 16,
-      "block_n": 2048,
-      "row1_max_splits": 64,
-      "fused_med_max_splits": 32,
-      "fused_max_cu_splits": 64,
-      "fused_long_block_k": 128,
-      "hist_warps": 4,
-      "filter_warps": 4,
-      "finalize_warps": 8,
-      "single_cta_warps": 8
-    }
+    "radix": {"block_n": 2048, "split_ctas_per_cu": 4, "fused_score_block_k": 128, "hist_warps": 4, "filter_warps": 4, "finalize_warps": 8}
   },
   "gfx1201": {
     "inherits": "gfx1200",
     "provenance": {
       "source": "manual",
-      "score": {"source": "autotuned", "gpu": "AMD Radeon RX 9070 XT", "arch": "gfx1201", "torch": "2.15.0+rocm10.2.0", "triton": "3.9.0", "git": "b8ac267c"},
-      "radix": {"source": "autotuned", "gpu": "AMD Radeon RX 9070 XT", "arch": "gfx1201", "torch": "2.15.0+rocm10.2.0", "triton": "3.9.0", "git": "b8ac267c"}
+      "score": {
+        "source": "autotuned",
+        "gpu": "AMD Radeon RX 9070 XT",
+        "arch": "gfx1201",
+        "torch": "2.15.0+rocm10.2.0",
+        "triton": "3.9.0",
+        "git": "8e163637",
+        "src_hash": "9553b6d7c78e",
+        "zero_spill": true,
+        "cuda_graph": true
+      },
+      "radix": {
+        "source": "autotuned",
+        "gpu": "AMD Radeon RX 9070 XT",
+        "arch": "gfx1201",
+        "torch": "2.15.0+rocm10.2.0",
+        "triton": "3.9.0",
+        "git": "8e163637",
+        "src_hash": "9553b6d7c78e",
+        "zero_spill": true,
+        "cuda_graph": true
+      }
     },
     "score": {"block_k": 64, "num_warps": 4, "fp32_num_warps": 4, "num_stages": 2, "swap_grid_key_bytes_threshold": 4194304},
-    "radix": {
-      "parallel_max_rows": 16,
-      "block_n": 2048,
-      "row1_max_splits": 64,
-      "fused_med_max_splits": 32,
-      "fused_max_cu_splits": 64,
-      "fused_long_block_k": 128,
-      "hist_warps": 4,
-      "filter_warps": 4,
-      "finalize_warps": 8,
-      "single_cta_warps": 8
-    }
+    "radix": {"block_n": 2048, "split_ctas_per_cu": 4, "fused_score_block_k": 128, "hist_warps": 4, "filter_warps": 4, "finalize_warps": 8}
   }
 }
