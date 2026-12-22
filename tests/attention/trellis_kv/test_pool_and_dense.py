@@ -15,6 +15,7 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.autograd import forward_ad
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
+from piper_kernels._triton.runtime import device_sm_count
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention import (
     TrellisKVPagePool,
@@ -184,6 +185,16 @@ def _make_frozen_pool(
     return pool, raw_k, raw_v
 
 
+def _active_trellis_backend(device: torch.device) -> Any:
+    if AcceleratorTarget.from_device(device).is_amd_hip:
+        from piper_kernels.attention._trellis_kv._amd.backend import BACKEND  # noqa: PLC0415
+
+        return BACKEND
+    from piper_kernels.attention._trellis_kv._nvidia.backend import BACKEND  # noqa: PLC0415
+
+    return BACKEND
+
+
 def _assert_parity(
     q: torch.Tensor,
     pool: TrellisKVPagePool,
@@ -193,6 +204,7 @@ def _assert_parity(
     min_cos: float = 0.9999,
     max_lse_err: float = 0.05,
     min_sqnr: float | None = None,
+    min_head_cos: float | None = None,
     check_lse_finite: bool = False,
     **kwargs: Any,
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -202,6 +214,11 @@ def _assert_parity(
     if check_lse_finite:
         assert torch.isfinite(lse).all()
     assert cosine_sim(out, ref) >= min_cos
+    if min_head_cos is not None:
+        assert (
+            torch.nn.functional.cosine_similarity(out.float(), ref.float(), dim=-1).min().item()
+            >= min_head_cos
+        )
     if min_sqnr is not None:
         assert _sqnr_db(out, ref) >= min_sqnr
     assert (lse - rlse).abs().max().item() <= max_lse_err
@@ -1373,14 +1390,7 @@ def test_trellis_long_context_high_split_k_parity_and_compile(head_dim: int) -> 
         tail_cap=32,
         has_tail=True,
     )
-    if AcceleratorTarget.from_device(dev).is_amd_hip:
-        from piper_kernels.attention._trellis_kv._amd.backend import BACKEND  # noqa: PLC0415
-
-        plan = BACKEND.plan_attention(dev, plan_inp)
-    else:
-        from piper_kernels.attention._trellis_kv._nvidia.backend import BACKEND  # noqa: PLC0415
-
-        plan = BACKEND.plan_attention(dev, plan_inp)
+    plan = _active_trellis_backend(dev).plan_attention(dev, plan_inp)
     assert plan.eff_split_k > 32
     assert plan.eff_split_k % 64 != 0
     assert plan.frozen_pass is not None
@@ -1497,3 +1507,98 @@ def test_trellis_freeze_unsupported_gpu_preserves_pool_version(
         assert [buf._version for buf in pool.buffers()] == versions
         for buf, snap in zip(pool.buffers(), snaps, strict=True):
             assert torch.equal(buf, snap)
+
+
+@pytest.mark.gpu
+@REQUIRE_TRELLIS_KV_GPU
+def test_trellis_decode_pdl_separate_tail_no_temp_aliasing() -> None:
+    """Regression: decode_m0 + separate live_tail under SM12x PDL must not alias q_int8/q_scale."""
+    dev = torch.device("cuda")
+    target = AcceleratorTarget.from_device(dev)
+    num_pages, kv_heads, q_heads, head_dim = 512, 2, 16, 256
+    # Exceed each vendor's fused small-tail cap (16 on NVIDIA, 192 on AMD RDNA4).
+    tail_cap = 256 if target.is_amd_hip else 64
+    pool, raw_k, _ = _make_frozen_pool(num_pages, kv_heads, head_dim, device=dev, seed=940)
+    base_pt = torch.arange(num_pages, dtype=_I32, device=dev)
+    backend, num_sms = _active_trellis_backend(dev), device_sm_count(dev)
+    seen_two_stage: set[bool] = set()
+
+    # Cover both 2-stage (batch=1) and 1-stage (total_rows > SMs // 2) Split-KV reduce on SM12x.
+    for batch in (1, max(3, num_sms // (2 * q_heads) + 1)):
+        pt = base_pt.unsqueeze(0).expand(batch, num_pages).contiguous()
+        npages = _i32([num_pages] * batch, dev)
+        queries = (
+            make_peaky_query(raw_k[::16], batch, q_heads, 1, seed=950 + batch),
+            make_peaky_query(raw_k[8::16], batch, q_heads, 1, seed=960 + batch),
+        )
+        gen = torch.Generator(device=dev).manual_seed(970 + batch)
+        tk, tv = _rand_tail(batch, tail_cap, kv_heads, head_dim, dev, gen=gen)
+        tail_kw: dict[str, Any] = {
+            "tail_key": tk,
+            "tail_value": tv,
+            "tail_len": _i32([19] * batch, dev),
+        }
+
+        plan = backend.plan_attention(
+            dev,
+            _cs.make_attention_inputs(
+                AttentionInputs,
+                batch=batch,
+                q_heads=q_heads,
+                kv_heads=kv_heads,
+                head_dim=head_dim,
+                max_pages=num_pages,
+                tail_cap=tail_cap,
+                has_tail=True,
+            ),
+        )
+        assert plan.frozen_pass is not None
+        assert not plan.use_fused_small_tail
+        seen_two_stage.add(plan.run_pre_reduce is not None)
+        if target.supports_pdl:
+            assert plan.tail_kwargs == {"launch_pdl": True}
+            assert plan.frozen_pass.kwargs["pdl_launch_dependents"] is True
+
+        (out0, lse0), launches = record_triton_launches(
+            lambda q_arg=queries[0], pt_arg=pt, np_arg=npages, kw=tail_kw: _assert_parity(
+                q_arg, pool, pt_arg, np_arg, min_head_cos=0.999, check_lse_finite=True, **kw
+            )
+        )
+        assert {
+            plan.frozen_pass.kernel.__name__,
+            "trellis_kv_live_tail_attn_kernel",
+            "trellis_kv_split_reduce_unrotate_kernel",
+        } <= set(launches)
+        assert ("trellis_kv_split_reduce_stage1_kernel" in launches) == (
+            plan.run_pre_reduce is not None
+        )
+        out1, lse1 = _assert_parity(
+            queries[1], pool, pt, npages, min_head_cos=0.999, check_lse_finite=True, **tail_kw
+        )
+        expected = ((out0.clone(), lse0.clone()), (out1.clone(), lse1.clone()))
+
+        # Alternate queries in eager mode to exercise caching-allocator reuse across PDL.
+        for step in range(24):
+            idx = step & 1
+            out, lse = trellis_attention(queries[idx], pool, pt, npages, return_lse=True, **tail_kw)
+            assert torch.equal(out, expected[idx][0])
+            assert torch.equal(lse, expected[idx][1])
+
+        # Capture and replay under CUDA Graph (graph memory pool bakes temporary addresses).
+        q_buf = queries[0].clone()
+        for _ in range(2):
+            trellis_attention(q_buf, pool, pt, npages, return_lse=True, **tail_kw)
+        torch.cuda.synchronize(dev)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            out_g, lse_g = trellis_attention(q_buf, pool, pt, npages, return_lse=True, **tail_kw)
+        for step in range(16):
+            idx = step & 1
+            q_buf.copy_(queries[idx])
+            graph.replay()
+            torch.cuda.synchronize(dev)
+            assert torch.equal(out_g, expected[idx][0])
+            assert torch.equal(lse_g, expected[idx][1])
+
+    if target.supports_pdl and num_sms >= 2 * q_heads:
+        assert seen_two_stage == {True, False}

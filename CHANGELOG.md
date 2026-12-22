@@ -5,6 +5,14 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ## [Unreleased]
 
+### Fixed
+
+- `piper_kernels.attention`: fixed an NVIDIA SM120/SM121 (`sm120`/`sm121`) Programmatic Dependent
+  Launch (PDL) data-corruption race in `trellis_attention` decode with a separate live tail
+  (`tail_cap > 16`) by keeping `q_int8`/`q_scale` alive past downstream stage allocations so
+  PyTorch's CUDA caching allocator and CUDA Graph pools cannot alias `tail_lse`/`tail_out` onto
+  live `decode_m0` inputs while preserving full PDL overlap latency.
+
 ### Added
 
 - `piper_kernels.ops`: added optional sparse candidate probability support to `speculative_verify`

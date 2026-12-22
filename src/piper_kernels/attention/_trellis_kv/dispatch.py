@@ -562,22 +562,34 @@ def alloc_attention_outputs(
     return final_out, final_lse, final_qscale
 
 
-def _launch_query_prep(
-    ctx: _DispatchContext,
-    q_in: torch.Tensor,
-    qi8: torch.Tensor,
-    qsc: torch.Tensor,
-    q_ctas: int,
-) -> None:
-    """Launch fused signed-RHT INT8 query prep and/or sparse live-tail bitmask packing."""
+def _run_prep_stage(ctx: _DispatchContext) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Run fused signed-RHT INT8 query prep and/or sparse live-tail bitmask packing."""
     plan = ctx.plan
     tm = ctx.tail_mask
+    if not (ctx.has_frozen or tm.active):
+        return None
+    if ctx.has_frozen:
+        q_in = ctx.query
+        q_int8 = torch.empty(
+            (ctx.batch, plan.h_eff_frozen, plan.m_pad, ctx.head_dim),
+            dtype=torch.int8,
+            device=ctx.dev,
+        )
+        q_scale = torch.empty(
+            (ctx.batch, plan.h_eff_frozen, plan.m_pad),
+            dtype=torch.float32,
+            device=ctx.dev,
+        )
+        q_ctas = ctx.batch * plan.h_eff_frozen * plan.m_pad
+    else:
+        q_in = q_int8 = q_scale = ctx.dummy_i32
+        q_ctas = 0
     orig = ctx.orig_route
     with device_context(ctx.dev):
         trellis_kv_prep_query_int8_kernel[(q_ctas + tm.ctas,)](
             q_in,
-            qi8,
-            qsc,
+            q_int8,
+            q_scale,
             _stride_if(q_in, 0, ctx.has_frozen and ctx.batch > 1),
             _stride_if(q_in, 2, ctx.has_frozen and ctx.q_heads > 1),
             _stride_if(q_in, 1, ctx.has_frozen and ctx.seq_q > 1),
@@ -616,31 +628,28 @@ def _launch_query_prep(
             num_warps=1,
             **plan.prep_kwargs,
         )
+    return (q_int8, q_scale) if ctx.has_frozen else None
 
 
 def _run_frozen_stage(
     ctx: _DispatchContext,
+    q_bufs: tuple[torch.Tensor, torch.Tensor],
     pool_bufs: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
     *,
     page_table: torch.Tensor | None,
     tail_len: torch.Tensor | None,
     query_offsets: torch.Tensor | None,
     q_off_scalar: int,
-    eff_frozen_left: int,
-    eff_frozen_right: int,
-    key_bpw: int,
-    value_bpw: int,
+    frozen_window: tuple[int, int],
+    bpw: tuple[int, int],
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Run query prep, optional sparse-union build, and primary/fallback frozen KV passes."""
+    """Run optional sparse-union build and primary/fallback frozen KV passes."""
     plan = ctx.plan
     assert plan.frozen_pass is not None
+    q_int8, q_scale = q_bufs
     key_bitstreams, key_scale, value_bitstreams, value_scale = pool_bufs
-    q_int8 = torch.empty(
-        (ctx.batch, plan.h_eff_frozen, plan.m_pad, ctx.head_dim), dtype=torch.int8, device=ctx.dev
-    )
-    q_scale = torch.empty(
-        (ctx.batch, plan.h_eff_frozen, plan.m_pad), dtype=torch.float32, device=ctx.dev
-    )
+    eff_frozen_left, eff_frozen_right = frozen_window
+    key_bpw, value_bpw = bpw
     out_rot = torch.empty(
         (ctx.batch, plan.h_eff_frozen, plan.eff_split_k, plan.m_out, ctx.head_dim),
         dtype=torch.float32,
@@ -651,7 +660,6 @@ def _run_frozen_stage(
         dtype=torch.float32,
         device=ctx.dev,
     )
-    _launch_query_prep(ctx, ctx.query, q_int8, q_scale, ctx.batch * plan.h_eff_frozen * plan.m_pad)
 
     has_page_table = page_table is not None
     pt_arg = page_table if page_table is not None else ctx.dummy_i32
@@ -1172,29 +1180,36 @@ def run_trellis_kv_attention_dispatch(  # noqa: PLR0913
             plan=plan,
         )
 
-        if has_frozen:
-            frozen_bufs = _run_frozen_stage(
+        q_bufs = _run_prep_stage(ctx)
+        frozen_bufs = (
+            _run_frozen_stage(
                 ctx,
+                q_bufs,
                 (key_bitstreams, key_scale, value_bitstreams, value_scale),
                 page_table=page_table,
                 tail_len=tail_len,
                 query_offsets=query_offsets,
                 q_off_scalar=q_off_scalar_int,
-                eff_frozen_left=sparse_left if is_sparse else frozen_left,
-                eff_frozen_right=sparse_right if is_sparse else frozen_right,
-                key_bpw=key_bpw,
-                value_bpw=value_bpw,
+                frozen_window=(
+                    sparse_left if is_sparse else frozen_left,
+                    sparse_right if is_sparse else frozen_right,
+                ),
+                bpw=(key_bpw, value_bpw),
             )
-        else:
-            if tail_mask.active:
-                _launch_query_prep(ctx, dummy_i32, dummy_i32, dummy_i32, 0)
-            frozen_bufs = (final_out, final_lse)
-
+            if q_bufs is not None
+            else (final_out, final_lse)
+        )
         tail_bufs = (
             _run_separate_tail_stage(ctx, tail)
             if (has_tail and (not plan.use_fused_small_tail))
             else (final_out, final_lse)
         )
+        # Keep q_int8/q_scale alive past separate live_tail allocations: SM12x PDL
+        # overlaps live_tail with decode_m0 without gdc_wait, so releasing them early
+        # allows PyTorch's caching allocator (and CUDA Graph pools) to alias tail_lse/
+        # tail_out onto live decode_m0 inputs. Downstream stage1/reduce either serialize
+        # on the stream or execute gdc_wait before writing any newly allocated buffer.
+        del q_bufs
         _run_reduce_and_epilogue_stage(
             ctx,
             frozen_bufs=frozen_bufs,

@@ -109,6 +109,7 @@ def _build_pdl_kwargs(
     Mapping[str, object],
 ]:
     """Build Programmatic Dependent Launch edge kwargs (empty mappings when disabled)."""
+    decode_pdl_to_tail = use_decode_pdl and launch_separate_tail
     decode_pdl_to_reduce = use_decode_pdl and (not launch_separate_tail) and (not needs_stage1)
     reduce_pdl_wait = (needs_stage1 and pdl_epilogue) or decode_pdl_to_reduce
 
@@ -126,13 +127,13 @@ def _build_pdl_kwargs(
     frozen_kw: Mapping[str, object] = (
         {
             "pdl_wait": True,
-            "pdl_launch_dependents": launch_separate_tail or decode_pdl_to_reduce,
+            "pdl_launch_dependents": decode_pdl_to_tail or decode_pdl_to_reduce,
             "launch_pdl": True,
         }
         if use_decode_pdl
         else EMPTY_KWARGS
     )
-    tail_kw: Mapping[str, object] = {"launch_pdl": True} if use_decode_pdl else EMPTY_KWARGS
+    tail_kw: Mapping[str, object] = {"launch_pdl": True} if decode_pdl_to_tail else EMPTY_KWARGS
     reduce_kw: Mapping[str, object] = (
         {"pdl_wait": True, "launch_pdl": True} if reduce_pdl_wait else EMPTY_KWARGS
     )
