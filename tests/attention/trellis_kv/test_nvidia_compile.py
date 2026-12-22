@@ -1084,7 +1084,7 @@ def test_trellis_kv_nvidia_stage_config_pdl_and_stage1() -> None:
         16,
         4,
     )
-    assert p.tail_kwargs == {"launch_pdl": True}
+    assert p.tail_kwargs == {}
     assert p.prep_kwargs == {
         "pdl_launch_dependents": True,
         "pdl_max_grid_x": 256,
@@ -1105,7 +1105,17 @@ def test_trellis_kv_nvidia_stage_config_pdl_and_stage1() -> None:
         1,
     )
     assert s1.run_pre_reduce is not None
+    assert s1.tail_kwargs == {"launch_pdl": True}
+    assert s1.frozen_pass is not None
+    assert s1.frozen_pass.kwargs["pdl_launch_dependents"] is True
     assert s1.reduce_kwargs == {"pdl_wait": True, "launch_pdl": True}
+
+    sep1 = _plan_nv(120, 170, max_pages=32, tail_cap=32, has_tail=True)
+    assert (sep1.use_fused_small_tail, sep1.run_pre_reduce) == (False, None)
+    assert sep1.tail_kwargs == {"launch_pdl": True}
+    assert sep1.frozen_pass is not None
+    assert sep1.frozen_pass.kwargs["pdl_launch_dependents"] is True
+    assert sep1.reduce_kwargs == {}
 
     sm8 = _plan_nv(89, 80, max_pages=128, **cr)
     assert sm8.eff_split_k == 128
