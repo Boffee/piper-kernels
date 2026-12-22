@@ -14,7 +14,7 @@ from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention._trellis_kv._nvidia import backend as nv_backend
 from piper_kernels.attention._trellis_kv._nvidia import kernels as nv_kernels
 from piper_kernels.attention._trellis_kv._nvidia import tuning as nv_tuning
-from piper_kernels.attention._trellis_kv._tuning import Rule, TailConfig
+from piper_kernels.attention._trellis_kv._tuning import ReduceConfig, Rule, TailConfig
 
 from ..engine import (
     PDL_SUPPORT_GUARD,
@@ -184,7 +184,7 @@ REDUCE = register_reduce_stage(
     description="Tune NVIDIA reduce.rules across decode+prefill and D=128/256 with spills.",
     space=(
         CandidateFamily(
-            nv_tuning.NvidiaReduceConfig,
+            ReduceConfig,
             axes={"block_s": (4, 8, 16, 32), "warps": (1, 2, 4, 8)},
         ),
     ),

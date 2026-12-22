@@ -19,6 +19,14 @@ class TailConfig:
     stages: int
 
 
+@dataclass(frozen=True, slots=True)
+class ReduceConfig:
+    """Split-KV unrotate reduction kernel ``(BLOCK_S, num_warps)`` config."""
+
+    block_s: int
+    warps: int
+
+
 # ---------------------------------------------------------------------------
 # Flat first-match-wins tuning rules and shared containers
 # ---------------------------------------------------------------------------
@@ -34,10 +42,10 @@ class Rule[T]:
 
 
 @dataclass(frozen=True, slots=True)
-class ReduceRule[T]:
+class ReduceRule:
     """Flat first-match-wins Split-KV reduction rule matching ``split_k <= max_split_k``."""
 
-    cfg: T
+    cfg: ReduceConfig
     max_split_k: int | None = None
 
 
@@ -89,12 +97,12 @@ def match_rule[T](rules: tuple[Rule[T], ...], *, head_dim: int, m: int) -> T:
     raise ValueError(f"No tuning rule matched head_dim={head_dim}, m={m}")
 
 
-def match_split_k_rule[T](
-    rules: tuple[ReduceRule[T], ...],
+def match_split_k_rule(
+    rules: tuple[ReduceRule, ...],
     *,
     has_frozen: bool,
     split_k: int,
-) -> T:
+) -> ReduceConfig:
     """Return the first reduction rule matching ``split_k`` (or ``1`` when ``not has_frozen``)."""
     eff_sk = split_k if has_frozen else 1
     for rule in rules:
@@ -243,10 +251,19 @@ def validate_head_dim_rules[T](
     return grouped
 
 
-def validate_reduce_catchall[T](rules: tuple[ReduceRule[T], ...]) -> None:
-    """Validate that ``reduce.rules`` contains a catch-all ``max_split_k=None`` rule."""
+def validate_reduce_rules(
+    rules: tuple[ReduceRule, ...],
+    *,
+    vendor: str,
+    max_warps: int = 32,
+) -> None:
+    """Validate catch-all completeness and physical bounds for shared ``ReduceConfig`` rules."""
     if not any(r.max_split_k is None for r in rules):
         raise ValueError("reduce.rules missing catch-all (max_split_k=None) rule")
+    for r in rules:
+        rc = r.cfg
+        if not is_power_of_2(rc.block_s) or not is_power_of_2(rc.warps) or rc.warps > max_warps:
+            raise ValueError(f"Invalid {vendor} ReduceConfig: {rc}")
 
 
 def validate_tail_rules(rules: tuple[Rule[TailConfig], ...], *, vendor: str) -> None:
@@ -310,6 +327,7 @@ def validate_sparse_union_tuning(
 
 
 __all__ = [
+    "ReduceConfig",
     "ReduceRule",
     "Rule",
     "SparseUnionRule",
@@ -323,7 +341,7 @@ __all__ = [
     "match_sparse_union_bm",
     "match_split_k_rule",
     "validate_head_dim_rules",
-    "validate_reduce_catchall",
+    "validate_reduce_rules",
     "validate_sparse_union_tuning",
     "validate_tail_rules",
     "wave_align_split_k",

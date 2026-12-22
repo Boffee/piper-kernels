@@ -1144,7 +1144,7 @@ def test_declarative_search_space_schema_refine_legality_and_stage_guards() -> N
         space=(engine.FixedCandidate(nv_t.TailConfig(16, 32, 4, 2), reason="base"), dead_fam),
     )
     drift_fam = engine.CandidateFamily(
-        nv_t.NvidiaReduceConfig, axes={"block_s": (4, 8, 16, 32), "warps": (1, 2)}
+        nv_t.ReduceConfig, axes={"block_s": (4, 8, 16, 32), "warps": (1, 2)}
     )
     drift_stage = _make_stage(
         "synthetic.prod_drift",
@@ -1728,7 +1728,13 @@ def test_bench_ms_routes_cold_l2_and_unrolled_cuda_graph_modes(
             assert stage.cold_l2 is exp_cold
 
     by_key = {(d.backends[0], d.stage_id): d for d in engine.discover_plugins()}
-    hip_a = ("trellis_linear.gemv", "trellis_linear.gemm", "hyper_connections.m1")
+    hip_a = (
+        "trellis_linear.gemv",
+        "trellis_linear.gemm",
+        "trellis_kv.frozen",
+        "trellis_kv.reduce",
+        "hyper_connections.m1",
+    )
     hip_b = (
         "hyper_connections.int8_m1",
         "moe_router.tc",

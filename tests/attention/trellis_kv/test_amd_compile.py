@@ -347,8 +347,11 @@ def test_trellis_kv_amd_sparse_union_hash_zero_spills(arch: str, spec: tuple[Any
 
 
 _AUX_CASES = [
-    pytest.param("prefill_m1", (128, 64, 8, True, 4, 4), id="prefill_m1-d128-bt4"),
-    pytest.param("prefill_m1", (256, 128, 16, False, 1, 8), id="prefill_m1-d256-bt1"),
+    pytest.param("prefill_m1", (128, 64, 4, 8, True, 4, 4), id="prefill_m1-d128-bm64-bt4"),
+    pytest.param("prefill_m1", (128, 128, 4, 8, True, 4, 8), id="prefill_m1-d128-bm128-bt4"),
+    pytest.param("prefill_m1", (128, 256, 6, 8, False, 1, 16), id="prefill_m1-d128-bm256-k6-bt1"),
+    pytest.param("prefill_m1", (256, 128, 4, 16, False, 1, 8), id="prefill_m1-d256-bm128-bt1"),
+    pytest.param("prefill_m1", (256, 256, 6, 8, False, 1, 16), id="prefill_m1-d256-bm256-k6-bt1"),
     pytest.param("stage1", (128,), id="stage1-d128"),
     pytest.param("stage1", (256,), id="stage1-d256"),
     *(
@@ -366,15 +369,15 @@ _AUX_CASES = [
 def test_trellis_kv_amd_aux_kernels_zero_spills(kind: str, spec: tuple[Any, ...]) -> None:
     """Verify prefill M1 union, split-KV stage1, and ConvRot quantizers compile spill-free."""
     if kind == "prefill_m1":
-        head_dim, block_m, gqa, sph, bt, nw = spec
+        head_dim, block_m, bpw, gqa, sph, bt, nw = spec
         src: ASTSource | GluonASTSource = GluonASTSource(
             _amd_k.trellis_kv_prefill_m1_amd_kernel,
             _cs.DECODE_SIG,
             constexprs=_cs.decode_constexprs(
                 head_dim=head_dim,
                 block_m=block_m,
-                k_bpw=4,
-                v_bpw=4,
+                k_bpw=bpw,
+                v_bpw=bpw,
                 gqa=gqa,
                 is_sparse=True,
                 sparse_per_head=sph,
@@ -447,8 +450,8 @@ def test_trellis_kv_amd_aux_kernels_zero_spills(kind: str, spec: tuple[Any, ...]
 # Split-Reduce Unrotate (Float & ConvRot) and Viterbi Encoder Matrices
 # ---------------------------------------------------------------------------
 
-# Full 12-mode float reduce matrix at highest-pressure D=256, plus 5 covering D=128 modes
-# spanning all ReduceConfig tiers (BLOCK_S=4/8/16/32 across gfx1200 & gfx1201).
+# Full 14-mode float reduce matrix at highest-pressure D=256, plus 6 covering D=128 modes
+# spanning all ReduceConfig tiers (BLOCK_S=4/8/16/32/64 across gfx1200 & gfx1201).
 _TRELLIS_REDUCE_AMD_MODES = (
     (False, 1, 1, False, 4, 1, False, False, True),
     (False, 1, 1, True, 4, 1, True, False, True),
@@ -459,14 +462,15 @@ _TRELLIS_REDUCE_AMD_MODES = (
     (False, 1, 1, False, 16, 4, True, True, True),
     (False, 1, 1, False, 16, 8, True, True, True),
     (False, 1, 1, False, 32, 8, True, False, True),
-    (False, 1, 1, False, 32, 8, True, True, True),
-    (True, 8, 1, False, 32, 8, False, False, True),
     (True, 64, 8, False, 32, 8, True, True, True),
+    (False, 1, 1, False, 64, 16, True, False, True),
+    (False, 1, 1, False, 64, 16, True, True, True),
+    (True, 64, 8, False, 64, 16, True, True, True),
 )
 _TRELLIS_REDUCE_AMD_CASES = arch_covering_params(
     _TRELLIS_REDUCE_AMD_MODES,
     primary=256,
-    canaries=[(128, _TRELLIS_REDUCE_AMD_MODES[i]) for i in (3, 5, 6, 7, 11)],
+    canaries=[(128, _TRELLIS_REDUCE_AMD_MODES[i]) for i in (3, 5, 6, 7, 10, 12)],
     id_fn=lambda d, c: (
         f"d{d}-bs{c[4]}-nw{c[5]}-fpq{int(c[0])}-flat{int(c[3])}-"
         f"g{int(c[6])}-ft{int(c[7])}-fr{int(c[8])}"
@@ -475,10 +479,14 @@ _TRELLIS_REDUCE_AMD_CASES = arch_covering_params(
 _REDUCE_ALL_CASES = [
     *(pytest.param("gfx1201", (*p.values, 8, 4, None), id=p.id) for p in _TRELLIS_REDUCE_AMD_CASES),
     pytest.param(
-        "gfx1200", (256, False, 1, 1, False, 32, 8, True, True, True, 8, 4, 2), id="gfx1200-d256-ft"
+        "gfx1200",
+        (256, False, 1, 1, False, 64, 16, True, True, True, 8, 4, 2),
+        id="gfx1200-d256-ft",
     ),
     pytest.param(
-        "gfx1201", (256, False, 1, 1, False, 32, 8, True, True, True, 16, 1, 4), id="bt1-d256-ft"
+        "gfx1201",
+        (256, False, 1, 1, False, 64, 16, True, True, True, 16, 1, 4),
+        id="bt1-d256-ft",
     ),
 ]
 
@@ -519,23 +527,24 @@ def test_trellis_kv_amd_reduce_unrotate_zero_spills(arch: str, spec: tuple[Any, 
     )
 
 
-# Full 9-mode ConvRot reduce matrix on D=128 (stride-64 handoff across all tiers), plus 6 D=256
-# covering modes (gs=16/64/256 wave32 H4, bs=16 nw=4, static_scale, tail-only) and gfx1200 smoke.
+# Full 10-mode ConvRot reduce matrix on D=128 (stride-64 handoff across all tiers), plus 7 D=256
+# covering modes (gs=16/64/256 wave32 H4, bs=16/64, static_scale, tail-only) and gfx1200 smoke.
 _TRELLIS_CONVROT_REDUCE_AMD_MODES = (
-    (16, False, 16, 32, 8, False, False, True),
-    (64, False, 16, 32, 8, False, True, True),
+    (16, False, 16, 64, 16, False, False, True),
+    (64, False, 16, 64, 16, False, True, True),
     (256, False, 16, 32, 8, False, False, True),
     (256, False, 32, 32, 8, False, True, True),
     (256, False, 16, 16, 8, False, True, True),
     (256, False, 16, 16, 4, False, True, True),
     (256, False, 16, 8, 4, True, True, True),
-    (256, True, 16, 32, 8, False, True, True),
+    (256, True, 16, 64, 16, False, True, True),
     (256, False, 32, 4, 4, False, True, False),
+    (256, False, 32, 64, 16, False, True, True),
 )
 _TRELLIS_CONVROT_REDUCE_AMD_CASES = arch_covering_params(
     _TRELLIS_CONVROT_REDUCE_AMD_MODES,
     primary=128,
-    canaries=[(256, _TRELLIS_CONVROT_REDUCE_AMD_MODES[i]) for i in (0, 1, 5, 6, 7, 8)],
+    canaries=[(256, _TRELLIS_CONVROT_REDUCE_AMD_MODES[i]) for i in (0, 1, 5, 6, 7, 8, 9)],
     id_fn=lambda d, c: (
         f"d{d}-gs{c[0]}-st{int(c[1])}-hp{c[2]}-bs{c[3]}-nw{c[4]}-"
         f"flat{int(c[5])}-ft{int(c[6])}-fr{int(c[7])}"
@@ -544,7 +553,7 @@ _TRELLIS_CONVROT_REDUCE_AMD_CASES = arch_covering_params(
 _CONVROT_REDUCE_ALL_CASES = [
     *(pytest.param("gfx1201", p.values, id=p.id) for p in _TRELLIS_CONVROT_REDUCE_AMD_CASES),
     pytest.param(
-        "gfx1200", (256, 256, False, 16, 32, 8, False, True, True), id="gfx1200-d256-gs256"
+        "gfx1200", (256, 256, False, 16, 64, 16, False, True, True), id="gfx1200-d256-gs256"
     ),
 ]
 
@@ -669,12 +678,26 @@ def test_trellis_kv_amd_stage_config_and_sparse_union_plans() -> None:
     assert (m1.accel_backend, m1.eff_split_k, m1.reduce_block_s, m1.reduce_num_warps) == (
         "hip",
         32,
-        32,
-        8,
+        16,
+        4,
     )
     assert (m1.use_fused_small_tail, m1.use_last_cta_quant, m1.run_pre_reduce) == (True, True, None)
     assert (m1.prep_kwargs, m1.pdl_epilogue_max_tokens) == ({}, 0)
     assert m1.tail_kwargs == m1.reduce_kwargs == _LDS_FENCE
+
+    # Long-context decode (128K, 32:2 GQA) scales Split-KV >128 and widens 1-stage reduce to 64/16.
+    long_m1 = _plan(q_heads=32, kv_heads=2, max_pages=2048, **convrot_base)
+    assert (
+        long_m1.eff_split_k,
+        long_m1.reduce_block_s,
+        long_m1.reduce_num_warps,
+        long_m1.run_pre_reduce,
+    ) == (373, 64, 16, None)
+
+    # Medium-M verify (seq_q=4, 32:2 GQA -> m=64) uses prefill_m1 bm=64 instead of padding to 256.
+    mtp4 = _plan(seq_q=4, q_heads=32, kv_heads=2, max_pages=2048)
+    assert mtp4.frozen_pass is not None
+    assert mtp4.frozen_pass.block_m == 64
 
     # seq_q<=8 fuses tails up to cap=192; cap>192 & total_tokens>16 switch to separate tail/quant.
     verify_fused = _plan(batch=1, seq_q=4, max_pages=16, tail_cap=192, **convrot_base)
@@ -682,8 +705,8 @@ def test_trellis_kv_amd_stage_config_and_sparse_union_plans() -> None:
 
     batch_plan = _plan(batch=8, seq_q=4, max_pages=4, tail_cap=256, **convrot_base)
     assert (batch_plan.use_fused_small_tail, batch_plan.use_last_cta_quant) == (False, False)
-    assert batch_plan.eff_split_k <= 8
-    assert (batch_plan.reduce_block_s, batch_plan.reduce_num_warps) == (8, 2)
+    assert batch_plan.eff_split_k <= 4
+    assert (batch_plan.reduce_block_s, batch_plan.reduce_num_warps) == (4, 1)
 
     # 1-shot encoder planning resolves grid sizing and warps cleanly on CPU.
     enc_plan = amd_be.plan_encoder_for_wgps(
@@ -736,6 +759,6 @@ def test_trellis_kv_amd_compile_matrices_cover_arch_tunings() -> None:
     for arch_name in ("gfx1200", "gfx1201"):
         reduce_rules = _amd_t.ARCH_TUNINGS[arch_name].reduce.rules
         assert {(r.cfg.block_s, r.cfg.warps) for r in reduce_rules} <= covered_float_reduce
-        assert {(r.cfg.block_s, r.cfg.last_cta_warps) for r in reduce_rules} <= (
+        assert {(r.cfg.block_s, max(4, r.cfg.warps)) for r in reduce_rules} <= (
             covered_convrot_reduce
         )

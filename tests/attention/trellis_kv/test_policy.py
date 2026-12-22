@@ -289,7 +289,7 @@ def test_trellis_kv_amd_split_k_invariants(
     assert arch is not None
     frozen = _trellis_kv_amd_tuning.match_rule(arch.frozen.rules, head_dim=head_dim, m=m_real)
 
-    num_wgps = 32
+    num_wgps = 28 if target.architecture == "gfx1200" else 32
     workspace_bytes = arch.frozen.split_k_workspace_bytes
     for base_ctas, total_tiles in ((2, 1024), (3, 2048), (4, 256), (8, 32), (512, 256)):
         sk = _trellis_kv_amd_tuning.select_split_k(
@@ -354,6 +354,52 @@ def test_trellis_kv_amd_split_k_invariants(
         assert sk_k256 == 32
         assert sk_k512 == 64
 
+        # Single-regime decode Split-KV fills 4K (128 tiles) at 1 tile/split and scales 128K
+        # up to target_ctas / max_splits.
+        bps = 2 * min(m_real, frozen.bm) * head_dim * 4
+        sk_4k = _trellis_kv_amd_tuning.select_split_k(
+            frozen,
+            workspace_bytes=workspace_bytes,
+            base_ctas=2,
+            total_tiles=128,
+            num_wgps=num_wgps,
+            bytes_per_split=bps,
+        )
+        assert sk_4k == 128
+
+        sk_128k = _trellis_kv_amd_tuning.select_split_k(
+            frozen,
+            workspace_bytes=workspace_bytes,
+            base_ctas=2,
+            total_tiles=4096,
+            num_wgps=num_wgps,
+            bytes_per_split=bps,
+        )
+        assert sk_128k >= (256 if head_dim == 128 else 160)
+    else:
+        # Prefill M1 two-regime Split-KV caps 8K (128 tiles) to CU-fill / 4-tile-full splits
+        # and uses floor division so non-multiples of 4 never drop below 4 tiles/split.
+        bps = 2 * min(m_real, frozen.bm) * head_dim * 4
+        sk_prefill_8k = _trellis_kv_amd_tuning.select_split_k(
+            frozen,
+            workspace_bytes=workspace_bytes,
+            base_ctas=2,
+            total_tiles=128,
+            num_wgps=num_wgps,
+            bytes_per_split=bps,
+        )
+        assert 26 <= sk_prefill_8k <= 32
+        assert (128 + sk_prefill_8k - 1) // sk_prefill_8k >= 4
+        sk_non_mult4 = _trellis_kv_amd_tuning.select_split_k(
+            frozen,
+            workspace_bytes=workspace_bytes,
+            base_ctas=num_wgps * 2,
+            total_tiles=5,
+            num_wgps=num_wgps,
+            bytes_per_split=bps,
+        )
+        assert sk_non_mult4 == 1
+
 
 def _assert_amd_per_query_sched(
     sched: tuple[int, int, int, bool] | None,
@@ -384,7 +430,7 @@ def _assert_amd_per_query_sched(
         assert min(group_q, max_ratio) * max_blocks <= max_hash_ucap
         return
     if arch_name == "gfx1201" and head_dim == 128:
-        # On gfx1201 D=128, prefill_m1 uses bm=256 so decode_m0 beats bitonic.
+        # On gfx1201 D=128, per-query decode_m0 beats bitonic sparse union above 64 KB hash cap.
         assert sched is None
         return
     if sched is None:
@@ -603,6 +649,40 @@ def test_trellis_kv_validate_tuning_rejects_invalid_tables() -> None:
                 ),
                 arch="gfx1201",
             )
+
+    with pytest.raises(ValueError, match="ReduceConfig"):
+        _trellis_kv_nv_tuning.validate_tuning(
+            replace(
+                sm120,
+                reduce=replace(
+                    sm120.reduce,
+                    rules=(
+                        _trellis_kv_nv_tuning.ReduceRule(
+                            cfg=_trellis_kv_nv_tuning.ReduceConfig(block_s=32, warps=64)
+                        ),
+                    ),
+                ),
+            ),
+            arch="sm120",
+        )
+    with pytest.raises(ValueError, match="ReduceConfig"):
+        _trellis_kv_amd_tuning.validate_tuning(
+            replace(
+                gfx1201,
+                reduce=replace(
+                    gfx1201.reduce,
+                    rules=(
+                        _trellis_kv_amd_tuning.ReduceRule(
+                            cfg=_trellis_kv_amd_tuning.ReduceConfig(block_s=64, warps=32)
+                        ),
+                    ),
+                ),
+            ),
+            arch="gfx1201",
+        )
+    assert _trellis_kv_amd_tuning.match_reduce_rule(
+        gfx1201.reduce, has_frozen=True, eff_split_k=4, use_last_cta_quant=True
+    ) == (4, 4)
 
     for bad_rule in (
         _trellis_kv_amd_tuning.SparseUnionRule(per_query=True, min_block_tokens=0, bm=None),

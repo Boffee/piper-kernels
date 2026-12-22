@@ -12,10 +12,12 @@ from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention._trellis_kv.contracts import AttentionInputs
 from piper_kernels.weights._convrot.int8.dispatch import convrot_head_needs_rot_buf
 from scripts.autotune import engine
+from scripts.autotune.trellis_kv import _harness as trellis_harness
 from scripts.autotune.trellis_kv import amd as amd_stages
 from scripts.autotune.trellis_kv import nvidia as nv_stages
 
 from ._helpers import (
+    all_stage_candidates,
     assert_stage_distinguishes_all_candidates,
     assert_stage_roundtrip,
     make_fake_triton_spills,
@@ -351,3 +353,143 @@ def test_trellis_kv_amd_vendor_stages_distinguish_all_candidates(
             device=cpu,
             expected_count=21,
         )
+
+
+def test_trellis_kv_amd_frozen_stage_roundtrip_and_probes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify AMD frozen stage round-trip, decode/prefill page splits, and spill probe routing."""
+    cpu = torch.device("cpu")
+    gfx1201 = AcceleratorTarget("hip", "gfx1201")
+
+    assert_stage_roundtrip(amd_stages.FROZEN, gfx1201)
+
+    def _make_tagged_pool(
+        _dev: torch.device, d: int, num_pages: int, *, bpw: int = 4, kv_heads: int = 4
+    ) -> SimpleNamespace:
+        pool = _make_fake_trellis_pool(_dev, d, num_pages, bpw=bpw, kv_heads=kv_heads)
+        pool.bpw = bpw
+        return pool
+
+    runner_calls: list[tuple[int, int]] = []
+    probe_calls: list[tuple[int, bool, int]] = []
+    spill_flags: list[tuple[bool, list[tuple[int, bool, int]]]] = []
+
+    def _fake_run_attn(_q: torch.Tensor, **kwargs: Any) -> torch.Tensor:
+        pages = kwargs["pages"]
+        bpw = int(kwargs["pool"].bpw)
+        if kwargs.get("window", (-1, -1)) == (64, 0):
+            probe_calls.append(
+                (bpw, kwargs.get("sparse") is not None, kwargs.get("block_tokens", 1))
+            )
+        else:
+            runner_calls.append((int(pages[1].item()), bpw))
+        return torch.empty((1,), dtype=torch.bfloat16)
+
+    def _fake_all_launched_spills(
+        _target: AcceleratorTarget, probes: Any, *, include_amd_sgpr: bool = True
+    ) -> int:
+        probe_list = [probes] if callable(probes) else list(probes)
+        probe_calls.clear()
+        for probe in probe_list:
+            probe()
+        spill_flags.append((include_amd_sgpr, list(probe_calls)))
+        return 0
+
+    monkeypatch.setattr(trellis_harness, "make_pool", _make_tagged_pool)
+    monkeypatch.setattr(trellis_harness, "run_attn", _fake_run_attn)
+    monkeypatch.setattr(trellis_harness, "all_launched_spills", _fake_all_launched_spills)
+
+    frozen_harness = amd_stages.FROZEN.prepare(cpu, gfx1201)
+    dec_cfg = amd_stages.amd_tuning.AmdDecodeM0Config(bm=16, warps=1, tile=32, ctas_per_wgp=24)
+    pre_cfg = amd_stages.amd_tuning.AmdPrefillM1Config(bm=64, warps=4, tile=64, ctas_per_wgp=4)
+
+    for fn in frozen_harness.runners((128, 16)):
+        fn(dec_cfg)
+    assert runner_calls == [(n, bpw) for n in (32, 128, 512, 2048) for bpw in (4, 6)]
+
+    runner_calls.clear()
+    for fn in frozen_harness.runners((128, 64)):
+        fn(pre_cfg)
+    assert runner_calls == [(n, bpw) for n in (32, 128, 512) for bpw in (4, 6)]
+
+    assert frozen_harness.spills is not None
+    assert frozen_harness.spills((128, 16), dec_cfg) == 0
+    assert spill_flags == [(True, [(6, False, 1), (6, True, 1)])]
+
+    spill_flags.clear()
+    assert frozen_harness.spills((128, 64), pre_cfg) == 0
+    assert spill_flags == [(False, [(6, False, 1), (6, True, 1)])]
+
+
+def test_trellis_kv_amd_reduce_stage_roundtrip_and_runners(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify AMD reduce stage round-trip, candidate guard, and <=32 / >32 runner grids."""
+    cpu = torch.device("cpu")
+    gfx1201 = AcceleratorTarget("hip", "gfx1201")
+
+    assert_stage_roundtrip(amd_stages.REDUCE, gfx1201)
+
+    cands_4 = all_stage_candidates(amd_stages.REDUCE, gfx1201, 4)
+    cands_32 = all_stage_candidates(amd_stages.REDUCE, gfx1201, 32)
+    cands_64 = all_stage_candidates(amd_stages.REDUCE, gfx1201, 64)
+    assert all(c.block_s <= 4 for c in cands_4)
+    assert all(c.block_s <= 4 * c.warps and c.block_s < 64 for c in cands_32)
+    assert all(c.block_s <= 4 * c.warps for c in cands_64)
+    wide_cfg = amd_stages.amd_tuning.ReduceConfig(block_s=64, warps=16)
+    assert wide_cfg in cands_64
+
+    reduce_launches: list[tuple[int, int, int, int, int]] = []
+
+    class _FakeReduceKernel:
+        def __getitem__(self, grid: tuple[int, ...]) -> Any:
+            def _launch(*args: Any, **kwargs: Any) -> None:
+                reduce_launches.append(
+                    (
+                        grid[0],
+                        int(args[9]),
+                        int(args[10]),
+                        int(kwargs["head_dim"]),
+                        int(kwargs["gqa"]),
+                    )
+                )
+
+            return _launch
+
+    monkeypatch.setattr(
+        trellis_harness.trellis_kernels,
+        "trellis_kv_split_reduce_unrotate_kernel",
+        _FakeReduceKernel(),
+    )
+    reduce_harness = amd_stages.REDUCE.prepare(cpu, gfx1201)
+    small_cfg = amd_stages.amd_tuning.ReduceConfig(block_s=16, warps=4)
+    for fn in reduce_harness.runners(32):
+        fn(small_cfg)
+    assert reduce_launches == [
+        (32, 4, 1, 128, 8),
+        (32, 4, 1, 256, 8),
+        (256, 4, 8, 128, 8),
+        (256, 4, 8, 256, 8),
+        (512, 4, 16, 128, 8),
+        (512, 4, 16, 256, 8),
+    ]
+
+    reduce_launches.clear()
+    for fn in reduce_harness.runners(64):
+        fn(wide_cfg)
+    assert reduce_launches == [
+        (16, 1, 1, 128, 16),
+        (16, 1, 1, 256, 16),
+        (32, 2, 1, 128, 16),
+        (32, 2, 1, 256, 16),
+        (64, 2, 2, 128, 16),
+        (64, 2, 2, 256, 16),
+        (128, 2, 4, 128, 16),
+        (128, 2, 4, 256, 16),
+    ]
+
+    reduce_launches.clear()
+    for fn in reduce_harness.runners(128):
+        fn(wide_cfg)
+    assert len(reduce_launches) == 6

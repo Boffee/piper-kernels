@@ -15,6 +15,7 @@ from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels._tuning_io import load_arch_tunings
 
 from .._tuning import (
+    ReduceConfig,
     ReduceRule,
     Rule,
     SparseUnionRule,
@@ -26,7 +27,7 @@ from .._tuning import (
     match_sparse_union,
     match_split_k_rule,
     validate_head_dim_rules,
-    validate_reduce_catchall,
+    validate_reduce_rules,
     validate_sparse_union_tuning,
     validate_tail_rules,
     wave_align_split_k,
@@ -90,14 +91,6 @@ class NvidiaPrefillM1WSConfig:
 
 
 type NvidiaFrozenConfig = NvidiaDecodeM0Config | NvidiaPrefillM1Config | NvidiaPrefillM1WSConfig
-
-
-@dataclass(frozen=True, slots=True)
-class NvidiaReduceConfig:
-    """NVIDIA Split-KV unrotate reduction kernel ``(BLOCK_S, num_warps)`` config."""
-
-    block_s: int
-    warps: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -168,7 +161,7 @@ class NvidiaReduceTuning:
 
     stage1_min_split_k: int
     stage1_chunk_s: int
-    rules: tuple[ReduceRule[NvidiaReduceConfig], ...]
+    rules: tuple[ReduceRule, ...]
     stage1_warps: int = 4
     stage1_max_rows_div: int = 2
 
@@ -224,16 +217,6 @@ def smem_bytes_for_1pair_bp(bpw: int, head_dim: int, double_buf: bool) -> int:
     ws_words = max((2 if double_buf else 1) * cap, head_dim)
     bp_step_bytes = (cap // 2) if bpw == 2 else (cap if bpw <= 4 else cap * 2)
     return q_bytes + ws_words * 4 + head_dim * bp_step_bytes
-
-
-def match_reduce_rule(
-    tuning: NvidiaReduceTuning,
-    *,
-    has_frozen: bool,
-    reduce_split_k: int,
-) -> NvidiaReduceConfig:
-    """Return the first Split-KV reduction rule matching ``reduce_split_k``."""
-    return match_split_k_rule(tuning.rules, has_frozen=has_frozen, split_k=reduce_split_k)
 
 
 def _validate_encoder_config(cfg: NvidiaEncoderConfig, bpw: int) -> NvidiaEncoderConfig:
@@ -412,10 +395,7 @@ def _validate_nvidia_tail_and_reduce(tail: NvidiaTailTuning, red: NvidiaReduceTu
         or red.stage1_max_rows_div < 1
     ):
         raise ValueError("Invalid NVIDIA NvidiaReduceTuning stage1 parameters")
-    validate_reduce_catchall(red.rules)
-    for r in red.rules:
-        if not is_power_of_2(r.cfg.block_s) or not is_power_of_2(r.cfg.warps):
-            raise ValueError(f"Invalid NVIDIA NvidiaReduceConfig: {r.cfg}")
+    validate_reduce_rules(red.rules, vendor="NVIDIA")
 
 
 def validate_tuning(tuning: NvidiaArchTuning, *, arch: str | None = None) -> None:
@@ -459,9 +439,9 @@ __all__ = [
     "NvidiaFrozenTuning",
     "NvidiaPrefillM1Config",
     "NvidiaPrefillM1WSConfig",
-    "NvidiaReduceConfig",
     "NvidiaReduceTuning",
     "NvidiaTailTuning",
+    "ReduceConfig",
     "ReduceRule",
     "Rule",
     "SparseUnionRule",
@@ -469,9 +449,9 @@ __all__ = [
     "TailConfig",
     "clamp_sparse_union",
     "match_encoder_rule",
-    "match_reduce_rule",
     "match_rule",
     "match_sparse_union",
+    "match_split_k_rule",
     "match_throughput_encoder",
     "resolve_arch_tuning",
     "select_split_k",
