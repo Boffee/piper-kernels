@@ -553,7 +553,7 @@ def _fallback_tile_keep_mask(
     eq_k_seen,
     eq_p_seen,
 ):
-    """Compute exact per-tile survivor mask matching ``reference.py`` tie-breaking."""
+    """Compute exact per-tile survivor weights matching ``reference.py`` tie-breaking."""
     fin = valid & (z > -float("inf"))
     u32 = f32_to_sortable_u32(z)
     in_topk, next_eq_k_seen = _topk_tie_quota_mask(
@@ -594,7 +594,7 @@ def _fallback_tile_keep_mask(
 
     exp_val = tl.where(in_topp, tl.exp(z - global_max), 0.0)
     keep = in_topp & ((exp_val >= min_p) | (offs == top1_id)) if min_p > 0.0 else in_topp
-    return keep, tl.where(keep, exp_val, 0.0), next_eq_k_seen, next_eq_p_seen
+    return tl.where(keep, exp_val, 0.0), next_eq_k_seen, next_eq_p_seen
 
 
 @triton.jit
@@ -665,7 +665,7 @@ def _load_fallback_weight_tile(
             eq_p_seen,
         )
     z = tl.reshape(z_2d, [block_v])
-    _keep, w_tile, eq_k_seen, eq_p_seen = _fallback_tile_keep_mask(
+    w_tile, eq_k_seen, eq_p_seen = _fallback_tile_keep_mask(
         z,
         offs,
         valid,

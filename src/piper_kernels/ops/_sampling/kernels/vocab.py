@@ -340,7 +340,7 @@ def sampling_vocab_reduce_kernel(
         g_sum = tl.cast(0.0, tl.float32)
 
     dp_row_ptr = draft_probs_ptr
-    dpi_row_ptr = draft_prob_indices_ptr
+    dpi_row_ptr = draft_prob_indices_ptr if draft_probs_mode == 2 else draft_probs_ptr
     dt_loaded = tl.cast(-1, tl.int32)
     q_dt_loaded = tl.cast(0.0, tl.float32)
     if is_verify:
@@ -358,19 +358,19 @@ def sampling_vocab_reduce_kernel(
                 res_code = tl.where(is_empty, tl.cast(2, tl.int32), tl.cast(1, tl.int32))
                 tl.store(resolved_ptr + s_i64, res_code)
                 return
-            if draft_probs_mode != 0:
-                dp_row_ptr, dpi_row_ptr = _resolve_draft_prob_row_ptrs(
-                    draft_probs_ptr,
-                    draft_prob_indices_ptr,
-                    b_i64,
-                    j.to(tl.int64),
-                    stride_dp_b,
-                    stride_dp_k,
-                    stride_dpi_b,
-                    stride_dpi_k,
-                    draft_probs_mode=draft_probs_mode,
-                )
+            if draft_probs_mode != 0:  # noqa: SIM102 - keep constexpr guard outer
                 if j < seq_len:
+                    dp_row_ptr, dpi_row_ptr = _resolve_draft_prob_row_ptrs(
+                        draft_probs_ptr,
+                        draft_prob_indices_ptr,
+                        b_i64,
+                        j.to(tl.int64),
+                        stride_dp_b,
+                        stride_dp_k,
+                        stride_dpi_b,
+                        stride_dpi_k,
+                        draft_probs_mode=draft_probs_mode,
+                    )
                     dt_loaded = _load_draft_id_i32(
                         draft_tokens_ptr + b_i64 * stride_dt_b, j, vocab_size
                     )
@@ -732,7 +732,6 @@ def sampling_vocab_top64_kernel(
                         dpi_row_ptr,
                         ids,
                         probs_filt > 0.0,
-                        vocab_size,
                         num_cand,
                         draft_probs_mode=draft_probs_mode,
                         fast_k=fast_k,

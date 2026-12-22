@@ -360,10 +360,11 @@ def _materialize_draft_probs_row(
         return probs
     idx = draft_prob_indices_row[step].to(torch.int64)
     valid = (idx >= 0) & (idx < vocab_size)
-    dense = torch.zeros((vocab_size,), device=probs.device, dtype=torch.float32)
+    # Accumulate in float64 because CUDA float32 scatter_add_ flushes subnormals to zero.
+    dense = torch.zeros((vocab_size,), device=probs.device, dtype=torch.float64)
     if bool(valid.any()):
-        dense.scatter_add_(0, idx[valid], probs[valid])
-    return dense
+        dense.scatter_add_(0, idx[valid], probs[valid].to(torch.float64))
+    return dense.to(torch.float32)
 
 
 def _sample_verify_replacement(

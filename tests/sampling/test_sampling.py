@@ -244,42 +244,34 @@ def test_cpu_autograd_and_validation_contracts() -> None:
         with pytest.raises(ValueError, match=match):
             top_k_top_p_sample(logits, **kw)
 
+    sp16 = torch.empty(2, 3, 16, device="meta")
+    si16 = torch.empty(2, 3, 16, device="meta", dtype=torch.int64)
     for exc, match, kw in (
         (ValueError, "draft_probs", {"draft_probs": torch.empty(2, 2, 64, device="meta")}),
-        (
-            ValueError,
-            "draft_prob_indices requires draft_probs",
-            {"draft_prob_indices": torch.empty(2, 3, 16, device="meta", dtype=torch.int64)},
-        ),
+        (ValueError, "draft_prob_indices requires draft_probs", {"draft_prob_indices": si16}),
         (
             TypeError,
             "draft_prob_indices must be a torch.Tensor",
-            {
-                "draft_probs": torch.empty(2, 3, 16, device="meta"),
-                "draft_prob_indices": [[0]],
-            },
+            {"draft_probs": sp16, "draft_prob_indices": [[0]]},
         ),
         (
             ValueError,
             "draft_prob_indices must be 3-D",
             {
-                "draft_probs": torch.empty(2, 3, 16, device="meta"),
+                "draft_probs": sp16,
                 "draft_prob_indices": torch.empty(2, 3, device="meta", dtype=torch.int64),
             },
         ),
         (
             ValueError,
             "draft_prob_indices must have dtype",
-            {
-                "draft_probs": torch.empty(2, 3, 16, device="meta"),
-                "draft_prob_indices": torch.empty(2, 3, 16, device="meta", dtype=torch.float32),
-            },
+            {"draft_probs": sp16, "draft_prob_indices": sp16},
         ),
         (
             ValueError,
             "draft_prob_indices must have shape",
             {
-                "draft_probs": torch.empty(2, 3, 16, device="meta"),
+                "draft_probs": sp16,
                 "draft_prob_indices": torch.empty(2, 2, 16, device="meta", dtype=torch.int64),
             },
         ),
@@ -287,7 +279,7 @@ def test_cpu_autograd_and_validation_contracts() -> None:
             ValueError,
             "draft_prob_indices must be on meta",
             {
-                "draft_probs": torch.empty(2, 3, 16, device="meta"),
+                "draft_probs": sp16,
                 "draft_prob_indices": torch.empty(2, 3, 16, device="cpu", dtype=torch.int64),
             },
         ),
@@ -302,18 +294,12 @@ def test_cpu_autograd_and_validation_contracts() -> None:
         (
             ValueError,
             "draft_probs must have shape",
-            {
-                "draft_probs": torch.empty(2, 3, 64, device="meta"),
-                "draft_prob_indices": torch.empty(2, 3, 16, device="meta", dtype=torch.int64),
-            },
+            {"draft_probs": torch.empty(2, 3, 64, device="meta"), "draft_prob_indices": si16},
         ),
         (
             ValueError,
             "negated or conjugated",
-            {
-                "draft_probs": torch._neg_view(torch.empty(2, 3, 16, device="meta")),
-                "draft_prob_indices": torch.empty(2, 3, 16, device="meta", dtype=torch.int64),
-            },
+            {"draft_probs": torch._neg_view(sp16), "draft_prob_indices": si16},
         ),
         (ValueError, "valid_len", {"valid_len": torch.empty(3, device="meta", dtype=torch.int32)}),
         (ValueError, "2-D", {"logit_offsets": torch.empty(2, device="meta", dtype=torch.int32)}),
@@ -1694,18 +1680,32 @@ def test_gpu_cudagraph_capture_and_replay() -> None:
 def _scatter_sparse_draft_probs(
     sparse_probs: torch.Tensor, sparse_indices: torch.Tensor, vocab_size: int
 ) -> torch.Tensor:
+    # Accumulate in float64 because CUDA float32 scatter_add_ flushes subnormals to zero.
     dense = torch.zeros(
         (*sparse_probs.shape[:-1], vocab_size),
         device=sparse_probs.device,
-        dtype=torch.float32,
+        dtype=torch.float64,
     )
     idx = sparse_indices.to(torch.int64)
     valid = (idx >= 0) & (idx < vocab_size)
-    probs = sparse_probs.to(torch.float32).clamp_min(0.0)
-    safe_idx = torch.where(valid, idx, 0)
-    safe_probs = torch.where(valid, probs, 0.0)
-    dense.scatter_add_(-1, safe_idx, safe_probs)
-    return dense
+    probs = sparse_probs.to(torch.float32).clamp_min(0.0).to(torch.float64)
+    dense.scatter_add_(-1, torch.where(valid, idx, 0), torch.where(valid, probs, 0.0))
+    return dense.to(torch.float32)
+
+
+def _check_verify_sparse(
+    tlog: torch.Tensor,
+    dt: torch.Tensor,
+    sp: torch.Tensor,
+    si: torch.Tensor,
+    *,
+    dense_dp: torch.Tensor | None = None,
+    **kw: Any,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    out_sp = _check_verify(tlog, dt, sp, draft_prob_indices=si, **kw)
+    dense = _scatter_sparse_draft_probs(sp, si, tlog.shape[-1]) if dense_dp is None else dense_dp
+    _assert_tensors_equal(out_sp, speculative_verify(tlog, dt, dense, **kw))
+    return out_sp
 
 
 @pytest.mark.gpu
@@ -1730,24 +1730,25 @@ def test_gpu_speculative_verify_sparse_parity_launches_and_layouts() -> None:
         dt = si[:, :, 0].to(torch.int64).clone()
         dt[1, 0] = (int(si[1, 0, 0].item()) + 7) % vocab  # draft token absent from sparse support
         dense_dp = _scatter_sparse_draft_probs(sp, si, vocab)
-
         for tlog_case, tk, tp in (
             (tlog_fast, 20, 0.9),
             (tlog_fb, None, 0.95),
             (tlog_fb, 100, 0.98),
         ):
             for block_v in (False, True):
-                kw: dict[str, Any] = {
-                    "temperature": 0.9,
-                    "top_k": tk,
-                    "top_p": tp,
-                    "seed": 41,
-                    "pos": 7,
-                    "block_verification": block_v,
-                }
-                out_sp = _check_verify(tlog_case, dt, sp, draft_prob_indices=si, **kw)
-                out_dense = speculative_verify(tlog_case, dt, dense_dp, **kw)
-                _assert_tensors_equal(out_sp, out_dense)
+                _check_verify_sparse(
+                    tlog_case,
+                    dt,
+                    sp,
+                    si,
+                    dense_dp=dense_dp,
+                    temperature=0.9,
+                    top_k=tk,
+                    top_p=tp,
+                    seed=41,
+                    pos=7,
+                    block_verification=block_v,
+                )
 
     # 2. Launch-count checks: greedy skips fallbacks; K=1 block uses 7 launches; K>1 uses 8.
     tlog_l = torch.randn(4, 5, vocab, device="cuda", dtype=torch.bfloat16)
@@ -1756,12 +1757,7 @@ def test_gpu_speculative_verify_sparse_parity_launches_and_layouts() -> None:
     dt_l = si_l[:, :, 0].clone()
     for block_v in (False, True):
         l_g = _verify_with_launches(
-            tlog_l,
-            dt_l,
-            sp_l,
-            draft_prob_indices=si_l,
-            temperature=0.0,
-            block_verification=block_v,
+            tlog_l, dt_l, sp_l, draft_prob_indices=si_l, temperature=0.0, block_verification=block_v
         )
         assert "sampling_verify_fallback_thresholds_kernel" not in l_g
         assert "sampling_verify_block_residual_fallback_kernel" not in l_g
@@ -1772,7 +1768,6 @@ def test_gpu_speculative_verify_sparse_parity_launches_and_layouts() -> None:
         sp_l[:, :1],
         draft_prob_indices=si_l[:, :1],
         temperature=1.0,
-        top_k=None,
         top_p=0.95,
         seed=17,
         pos=3,
@@ -1780,7 +1775,6 @@ def test_gpu_speculative_verify_sparse_parity_launches_and_layouts() -> None:
     )
     assert "sampling_verify_block_residual_fallback_kernel" not in l_k1
     assert len(l_k1) == 7
-
     l_k4 = _verify_with_launches(
         tlog_l,
         dt_l,
@@ -1796,33 +1790,38 @@ def test_gpu_speculative_verify_sparse_parity_launches_and_layouts() -> None:
     assert "sampling_verify_block_residual_fallback_kernel" in l_k4
     assert len(l_k4) == 8
 
-    # 3. Non-contiguous slices (incl. stride(-1) != 1), subnormal sparse probs, empty batch B=0.
+    # 3. Strided views (copied stride(-1) != 1 & zero-copy stride(-1) == 1), subnormals, B=0.
     sp_big = torch.softmax(torch.randn(4, 6, 32, device="cuda"), dim=-1)
     si_big = torch.randint(0, vocab, (4, 6, 32), device="cuda", dtype=torch.int64)
-    sp_nc, si_nc = sp_big[:, ::2, ::2], si_big[:, ::2, ::2]
-    assert sp_nc.stride(-1) != 1
-    assert si_nc.stride(-1) != 1
     tlog_nc = torch.randn(4, 4, vocab, device="cuda", dtype=torch.bfloat16)
-    _check_verify(
-        tlog_nc,
-        si_nc[:, :, 0].clone(),
-        sp_nc,
-        draft_prob_indices=si_nc,
-        temperature=0.8,
-        top_k=24,
-        seed=5,
-        pos=2,
-        block_verification=True,
-    )
+    sp_copy, si_copy = sp_big[:, ::2, ::2], si_big[:, ::2, ::2]
+    sp_zc, si_zc = sp_big[:, ::2, :16], si_big[:, ::2, :16]
+    assert sp_copy.stride(-1) != 1
+    assert si_copy.stride(-1) != 1
+    assert sp_zc.stride(-1) == 1
+    assert not sp_zc.is_contiguous()
+    assert not si_zc.is_contiguous()
+    for sp_v, si_v in ((sp_copy, si_copy), (sp_zc, si_zc)):
+        _check_verify_sparse(
+            tlog_nc,
+            si_v[:, :, 0].clone(),
+            sp_v,
+            si_v,
+            temperature=0.8,
+            top_k=24,
+            seed=5,
+            pos=2,
+            block_verification=True,
+        )
     sub_tlog = torch.full((32, 2, 8), -1000.0, device="cuda", dtype=torch.float32)
     sub_tlog[:, :, 1], sub_tlog[:, 0, 0] = 0.0, -90.5
     sub_sp = torch.tensor([1e-39, 1.0 - 1e-39], device="cuda").view(1, 1, 2).expand(32, 1, 2)
     sub_si = torch.tensor([0, 1], device="cuda", dtype=torch.int64).view(1, 1, 2).expand(32, 1, 2)
-    _check_verify(
+    _check_verify_sparse(
         sub_tlog,
         torch.zeros((32, 1), device="cuda", dtype=torch.int64),
         sub_sp,
-        draft_prob_indices=sub_si,
+        sub_si,
         temperature=1.0,
         seed=42,
         pos=torch.arange(32, device="cuda", dtype=torch.int64) * 2,
@@ -1842,25 +1841,27 @@ def test_gpu_speculative_verify_sparse_parity_launches_and_layouts() -> None:
 def test_gpu_speculative_verify_sparse_edges_and_fallback() -> None:
     """Verify sparse OOB/duplicate/use_p_fallback/bonus-fallback edge cases."""
     torch.manual_seed(9202)
-    # 1. Adversarial edge cases: OOB / -1 / 1<<32 indices + OOB draft_tokens (no -1==-1 match!),
+    # 1. Adversarial edge cases: OOB / -1 / (1<<32)+3 bit-aliasing indices + OOB draft_tokens,
     # duplicate indices summing, negative probs, mixed resolutions (fast/1-hot/fallback/masked).
     v_edge = 2048
     tlog_e = torch.zeros(4, 5, v_edge, device="cuda", dtype=torch.float32)
-    tlog_e[0, 0] = torch.randn(v_edge, device="cuda") * 2.5  # fast (resolved=1)
+    tlog_e[0, 0, :], tlog_e[0, 0, :4] = -20.0, torch.tensor([20.0, 19.5, 19.0, 18.5], device="cuda")
     tlog_e[0, 1], tlog_e[0, 1, 7] = -20.0, 25.0  # 1-hot (resolved=3)
     tlog_e[0, 2] = torch.randn(v_edge, device="cuda") * 0.02  # fallback (resolved=0)
-    tlog_e[0, 3] = float("-inf")  # all masked (resolved=2)
+    tlog_e[0, 3] = float("-inf")  # also bitmasked off below so resolved=2 even under softcap
     tlog_e[0, 4] = torch.randn(v_edge, device="cuda") * 2.0
     tlog_e[1] = torch.randn(5, v_edge, device="cuda") * 0.02  # all fallback
     tlog_e[2, :, :4] = torch.tensor([20.0, 19.5, 19.0, 18.5], device="cuda")
     tlog_e[2, :, 4:] = -20.0  # fast path with all-zero residual when q >= p
-    tlog_e[3, :4, :] = -20.0
-    tlog_e[3, :4, 5] = 20.0  # all 4 drafts accepted -> bonus step 4 hits fallback on b = B - 1
+    tlog_e[3, :4, :], tlog_e[3, :4, 5] = -20.0, 20.0  # all 4 accepted -> bonus fallback on b=B-1
     tlog_e[3, 4] = torch.randn(v_edge, device="cuda") * 0.02
+    allowed_e = torch.ones((4, 5, v_edge), device="cuda", dtype=torch.bool)
+    allowed_e[0, 3] = False  # all masked after logit_softcap (resolved=2)
+    bm_e = _pack_bool_mask(allowed_e)
 
     dt_e = torch.tensor(
         [
-            [int(tlog_e[0, 0].argmax().item()), 7, 13, 5],
+            [0, 7, 13, 5],
             [-1, 1 << 32, 3, 4],
             [0, 1, 2, 3],
             [5, 5, 5, 5],
@@ -1870,31 +1871,36 @@ def test_gpu_speculative_verify_sparse_edges_and_fallback() -> None:
     )
     si_e = torch.full((4, 4, 12), -1, device="cuda", dtype=torch.int64)
     sp_e = torch.zeros((4, 4, 12), device="cuda", dtype=torch.float32)
-    si_e[0, :, :7] = torch.tensor([7, 7, 13, 13, -1, v_edge, 1 << 32], device="cuda")
-    sp_e[0, :, :7] = torch.tensor([0.3, 0.4, 0.2, 0.2, 5.0, 5.0, 5.0], device="cuda")
-    sp_e[0, 0, 7], si_e[0, 0, 7] = -2.0, int(dt_e[0, 0].item())
-    si_e[1, :, :4] = torch.tensor([-1, 1 << 32, 3, 3], device="cuda")
+    si_e[0, :, :8] = torch.tensor(
+        [7, 7, 13, 13, -1, v_edge, (1 << 32) + 7, -(1 << 32) + 7], device="cuda"
+    )
+    sp_e[0, :, :8] = torch.tensor([0.3, 0.4, 0.2, 0.2, 5.0, 5.0, 5.0, 5.0], device="cuda")
+    sp_e[0, 0, 8], si_e[0, 0, 8] = -2.0, 0
+    si_e[1, :, :4] = torch.tensor([-1, (1 << 32) + 3, 3, 3], device="cuda")
     sp_e[1, :, :4] = torch.tensor([0.9, 0.9, 0.25, 0.25], device="cuda")
     si_e[2, :, :8] = torch.tensor([0, 0, 1, 1, 2, 2, 3, 3], device="cuda")
     sp_e[2, :, :8] = 0.6
     si_e[3, :, 0], sp_e[3, :, 0] = 5, 0.1
-
     dense_e = _scatter_sparse_draft_probs(sp_e, si_e, v_edge)
     for block_v in (False, True):
-        edge_kw: dict[str, Any] = {
-            "valid_len": torch.tensor([4, 3, 4, 4], device="cuda", dtype=torch.int32),
-            "temperature": torch.tensor([1.0, 0.9, 1.0, 1.0], device="cuda"),
-            "top_k": None,
-            "top_p": 0.95,
-            "seed": 37,
-            "pos": 2,
-            "block_verification": block_v,
-            "logit_scale": 0.8,
-            "logit_softcap": 30.0,
-        }
-        out_sp = _check_verify(tlog_e, dt_e, sp_e, draft_prob_indices=si_e, **edge_kw)
+        out_sp = _check_verify_sparse(
+            tlog_e,
+            dt_e,
+            sp_e,
+            si_e,
+            dense_dp=dense_e,
+            valid_len=torch.tensor([4, 3, 4, 4], device="cuda", dtype=torch.int32),
+            temperature=torch.tensor([1.0, 0.9, 1.0, 1.0], device="cuda"),
+            top_p=0.95,
+            token_bitmask=bm_e,
+            seed=37,
+            pos=2,
+            block_verification=block_v,
+            logit_scale=0.8,
+            logit_softcap=30.0,
+        )
+        assert out_sp[1][0].item() <= 3
         assert out_sp[1][3].item() == 4
-        _assert_tensors_equal(out_sp, speculative_verify(tlog_e, dt_e, dense_e, **edge_kw))
 
     # 2. True fallback use_p_fallback (total_w == 0 across all 75 surviving top_k tokens).
     tlog_zero = torch.full((2, 3, 512), -20.0, device="cuda", dtype=torch.float32)
@@ -1904,56 +1910,43 @@ def test_gpu_speculative_verify_sparse_edges_and_fallback() -> None:
     sp_zero = torch.full((2, 2, 80), 0.5, device="cuda", dtype=torch.float32)
     dense_zero = _scatter_sparse_draft_probs(sp_zero, si_zero, 512)
     for block_v in (False, True):
-        zero_kw: dict[str, Any] = {
-            "temperature": 1.0,
-            "top_k": 75,
-            "seed": 19,
-            "pos": 4,
-            "block_verification": block_v,
-        }
-        out_z = _check_verify(tlog_zero, dt_zero, sp_zero, draft_prob_indices=si_zero, **zero_kw)
-        _assert_tensors_equal(out_z, speculative_verify(tlog_zero, dt_zero, dense_zero, **zero_kw))
+        _check_verify_sparse(
+            tlog_zero,
+            dt_zero,
+            sp_zero,
+            si_zero,
+            dense_dp=dense_zero,
+            temperature=1.0,
+            top_k=75,
+            seed=19,
+            pos=4,
+            block_verification=block_v,
+        )
 
 
 @pytest.mark.gpu
 @_gpu
 def test_gpu_speculative_verify_sparse_one_hot_and_ragged() -> None:
-    """Verify sparse 1-hot (dt != top1_id, C > 64 > V) and ragged fast/fallback paths."""
+    """Verify sparse 1-hot (dt != top1_id, C > 64 > V) and ragged+penalties fast/fallback paths."""
     torch.manual_seed(9204)
     # 1. 1-hot (resolved=3) at j>=1 with dt != top1_id and C > 64 > V duplicates/OOB.
     tlog_1h = torch.full((2, 4, 32), -20.0, device="cuda", dtype=torch.float32)
-    tlog_1h[:, :, 3] = 20.0  # sharp 1-hot at top1_id=3 across all steps
+    tlog_1h[:, :, 3] = 20.0
     dt_1h = torch.tensor([[3, 5, 3], [3, 9, 11]], device="cuda", dtype=torch.int64)
     si_1h = torch.full((2, 3, 96), -1, device="cuda", dtype=torch.int64)
     sp_1h = torch.zeros((2, 3, 96), device="cuda", dtype=torch.float32)
-    si_1h[:, :, 0], sp_1h[:, :, 0] = 3, 0.25
-    si_1h[:, :, 70], sp_1h[:, :, 70] = 3, 0.35  # second chunk (>64) duplicate of top1_id
-    si_1h[:, :, 75], sp_1h[:, :, 75] = 32, 0.9  # OOB ignored
-    si_1h[:, :, 80], sp_1h[:, :, 80] = 5, 0.2
-    dense_1h = _scatter_sparse_draft_probs(sp_1h, si_1h, 32)
-    out_1h = _check_verify(
+    for c_idx, tok_id, prob in ((0, 3, 0.25), (70, 3, 0.35), (75, 32, 0.9), (80, 5, 0.2)):
+        si_1h[:, :, c_idx], sp_1h[:, :, c_idx] = tok_id, prob
+    _check_verify_sparse(
         tlog_1h,
         dt_1h,
         sp_1h,
-        draft_prob_indices=si_1h,
+        si_1h,
         temperature=1.0,
         top_k=1,
         seed=23,
         pos=1,
         block_verification=True,
-    )
-    _assert_tensors_equal(
-        out_1h,
-        speculative_verify(
-            tlog_1h,
-            dt_1h,
-            dense_1h,
-            temperature=1.0,
-            top_k=1,
-            seed=23,
-            pos=1,
-            block_verification=True,
-        ),
     )
 
     # 2. Ragged 2-D target_logits + bitmask + token_counts + state_indices + penalties
@@ -1966,27 +1959,32 @@ def test_gpu_speculative_verify_sparse_one_hot_and_ragged() -> None:
     sp_r = torch.softmax(torch.randn(b_r, k_r, c_r, device="cuda"), dim=-1)
     dt_r = si_r[:, :, 0].to(torch.int64)
     dense_r = _scatter_sparse_draft_probs(sp_r, si_r, v_r)
+    base_ragged: dict[str, Any] = {
+        "valid_len": torch.tensor([4, 2, 3], device="cuda", dtype=torch.int32),
+        "logit_offsets": torch.tensor([0, 5, 8], device="cuda", dtype=torch.int32),
+        "temperature": 0.9,
+        "presence_penalty": 0.5,
+        "frequency_penalty": 0.3,
+        "repetition_penalty": 1.15,
+        "token_counts": torch.randint(0, 4, (5, v_r), device="cuda", dtype=torch.int32),
+        "state_indices": torch.tensor([2, -1, 4], device="cuda", dtype=torch.int32),
+        "token_bitmask": _pack_bool_mask(allowed),
+        "seed": 71,
+        "pos": 9,
+        "block_verification": True,
+    }
     for top_k_r, min_p_r, scale_r in ((24, 0.02, 1.0), (None, 0.0, 0.02), (None, 0.95, 1.0)):
-        tlog_cur = ragged_tlog * scale_r if scale_r != 1.0 else ragged_tlog
-        ragged_kw: dict[str, Any] = {
-            "valid_len": torch.tensor([4, 2, 3], device="cuda", dtype=torch.int32),
-            "logit_offsets": torch.tensor([0, 5, 8], device="cuda", dtype=torch.int32),
-            "temperature": 0.9,
-            "top_k": top_k_r,
-            "top_p": 0.92 if min_p_r == 0.0 else 1.0,
-            "min_p": min_p_r,
-            "presence_penalty": 0.5,
-            "frequency_penalty": 0.3,
-            "repetition_penalty": 1.15,
-            "token_counts": torch.randint(0, 4, (5, v_r), device="cuda", dtype=torch.int32),
-            "state_indices": torch.tensor([2, -1, 4], device="cuda", dtype=torch.int32),
-            "token_bitmask": _pack_bool_mask(allowed),
-            "seed": 71,
-            "pos": 9,
-            "block_verification": True,
-        }
-        out_r = _check_verify(tlog_cur, dt_r, sp_r, draft_prob_indices=si_r, **ragged_kw)
-        _assert_tensors_equal(out_r, speculative_verify(tlog_cur, dt_r, dense_r, **ragged_kw))
+        _check_verify_sparse(
+            ragged_tlog * scale_r if scale_r != 1.0 else ragged_tlog,
+            dt_r,
+            sp_r,
+            si_r,
+            dense_dp=dense_r,
+            top_k=top_k_r,
+            top_p=0.92 if min_p_r == 0.0 else 1.0,
+            min_p=min_p_r,
+            **base_ragged,
+        )
 
 
 @pytest.mark.gpu
@@ -1997,19 +1995,16 @@ def test_gpu_speculative_verify_sparse_dflash2_handoff_and_losslessness() -> Non
     # 1. End-to-end DFlash2 zero-glue handoff:
     #    vocab_topk -> candidate_selector(..., return_probs=True) -> speculative_verify(sparse)
     b_df, s_df, k_cand, rank_df, v_df = 4, 8, 32, 64, 4096
-    draft_logits = torch.randn(b_df, s_df, v_df, device="cuda", dtype=torch.bfloat16)
-    unary_logits, cand_ids = vocab_topk(draft_logits, k_cand)
-    hidden_gate = torch.randn(b_df, s_df, rank_df, device="cuda", dtype=torch.bfloat16) * 0.2
-    anchor_ids = torch.randint(0, v_df, (b_df,), device="cuda", dtype=torch.int64)
-    pred_cb = torch.randn(v_df, rank_df, device="cuda", dtype=torch.bfloat16) * 0.2
-    succ_cb = torch.randn(v_df, rank_df, device="cuda", dtype=torch.bfloat16) * 0.2
+    unary_logits, cand_ids = vocab_topk(
+        torch.randn(b_df, s_df, v_df, device="cuda", dtype=torch.bfloat16), k_cand
+    )
     sel_ids, cand_probs = candidate_selector(
         cand_ids,
         unary_logits,
-        hidden_gate,
-        anchor_ids,
-        pred_cb,
-        succ_cb,
+        torch.randn(b_df, s_df, rank_df, device="cuda", dtype=torch.bfloat16) * 0.2,
+        torch.randint(0, v_df, (b_df,), device="cuda", dtype=torch.int64),
+        torch.randn(v_df, rank_df, device="cuda", dtype=torch.bfloat16) * 0.2,
+        torch.randn(v_df, rank_df, device="cuda", dtype=torch.bfloat16) * 0.2,
         temperature=0.8,
         seed=123,
         pos=0,
@@ -2018,19 +2013,18 @@ def test_gpu_speculative_verify_sparse_dflash2_handoff_and_losslessness() -> Non
     target_logits_df = torch.randn(b_df, s_df + 1, v_df, device="cuda", dtype=torch.bfloat16)
     dense_cand_probs = _scatter_sparse_draft_probs(cand_probs, cand_ids, v_df)
     for block_v in (False, True):
-        df_kw: dict[str, Any] = {
-            "temperature": 0.8,
-            "top_k": 32,
-            "top_p": 0.9,
-            "seed": 456,
-            "pos": 10,
-            "block_verification": block_v,
-        }
-        out_df = _check_verify(
-            target_logits_df, sel_ids, cand_probs, draft_prob_indices=cand_ids, **df_kw
-        )
-        _assert_tensors_equal(
-            out_df, speculative_verify(target_logits_df, sel_ids, dense_cand_probs, **df_kw)
+        _check_verify_sparse(
+            target_logits_df,
+            sel_ids,
+            cand_probs,
+            cand_ids,
+            dense_dp=dense_cand_probs,
+            temperature=0.8,
+            top_k=32,
+            top_p=0.9,
+            seed=456,
+            pos=10,
+            block_verification=block_v,
         )
 
     # 2. Monte Carlo losslessness with sparse draft_probs (token-by-token & block verify).
@@ -2059,10 +2053,7 @@ def test_gpu_speculative_verify_sparse_dflash2_handoff_and_losslessness() -> Non
             block_verification=block_v,
         )
         torch.testing.assert_close(
-            torch.bincount(ot_mc[:, 0], minlength=4)[:4].float() / n_mc,
-            p0,
-            atol=0.015,
-            rtol=0.0,
+            torch.bincount(ot_mc[:, 0], minlength=4)[:4].float() / n_mc, p0, atol=0.015, rtol=0.0
         )
         if block_v:
             ext1 = top_k_top_p_sample(

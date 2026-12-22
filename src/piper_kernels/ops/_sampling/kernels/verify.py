@@ -367,7 +367,7 @@ def sampling_verify_fallback_thresholds_kernel(
     eq_p_seen = tl.cast(0, tl.int64)
     total_tiles = tl.cdiv(vocab_size, block_v)
     for tile_idx in range(total_tiles):
-        _keep_2b, w_tile, offs, _valid, eq_k_seen, eq_p_seen = _load_fallback_weight_tile(
+        _tile_nonempty, w_tile, offs, _valid, eq_k_seen, eq_p_seen = _load_fallback_weight_tile(
             logits_row_ptr,
             bitmask_row_ptr,
             state_row_ptr,
