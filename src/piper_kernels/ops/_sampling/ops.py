@@ -151,6 +151,7 @@ def _validate_verify(  # noqa: PLR0913 - mirrors public speculative_verify surfa
     draft_probs: torch.Tensor | None,
     raw: _RawControls,
     *,
+    draft_prob_indices: torch.Tensor | None,
     valid_len: torch.Tensor | None,
     logit_offsets: torch.Tensor | None,
     seen_mask: torch.Tensor | None,
@@ -164,6 +165,7 @@ def _validate_verify(  # noqa: PLR0913 - mirrors public speculative_verify surfa
             target_logits,
             draft_tokens,
             draft_probs,
+            draft_prob_indices,
             valid_len,
             logit_offsets,
             seen_mask,
@@ -178,6 +180,7 @@ def _validate_verify(  # noqa: PLR0913 - mirrors public speculative_verify surfa
         target_logits,
         draft_tokens,
         draft_probs,
+        draft_prob_indices=draft_prob_indices,
         valid_len=valid_len,
         logit_offsets=logit_offsets,
         temperature=raw.temperature,
@@ -392,6 +395,7 @@ def _speculative_verify_op(  # noqa: PLR0913, PLR0917
     block_verification: bool = False,
     logit_scale: float | None = None,
     logit_softcap: float | None = None,
+    draft_prob_indices: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     raw = _RawControls(
         _pick(temperature, temperature_tensor),
@@ -411,6 +415,7 @@ def _speculative_verify_op(  # noqa: PLR0913, PLR0917
             target_logits,
             draft_tokens,
             draft_probs,
+            draft_prob_indices,
             valid_len,
             logit_offsets,
             seen_mask,
@@ -427,6 +432,7 @@ def _speculative_verify_op(  # noqa: PLR0913, PLR0917
             draft_tokens,
             draft_probs,
             raw,
+            draft_prob_indices=draft_prob_indices,
             valid_len=valid_len,
             logit_offsets=logit_offsets,
             seen_mask=seen_mask,
@@ -441,6 +447,7 @@ def _speculative_verify_op(  # noqa: PLR0913, PLR0917
         draft_tokens,
         draft_probs,
         controls,
+        draft_prob_indices=draft_prob_indices,
         valid_len=valid_len,
         logit_offsets=logit_offsets,
         seen_mask=seen_mask,
@@ -483,6 +490,7 @@ def _speculative_verify_fake(  # noqa: PLR0913, PLR0917
     block_verification: bool = False,
     logit_scale: float | None = None,
     logit_softcap: float | None = None,
+    draft_prob_indices: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     raw = _RawControls(
         _pick(temperature, temperature_tensor),
@@ -502,6 +510,7 @@ def _speculative_verify_fake(  # noqa: PLR0913, PLR0917
         draft_tokens,
         draft_probs,
         raw,
+        draft_prob_indices=draft_prob_indices,
         valid_len=valid_len,
         logit_offsets=logit_offsets,
         seen_mask=seen_mask,
@@ -696,6 +705,7 @@ def speculative_verify(  # noqa: PLR0913
     draft_tokens: torch.Tensor,
     draft_probs: torch.Tensor | None = None,
     *,
+    draft_prob_indices: torch.Tensor | None = None,
     valid_len: torch.Tensor | None = None,
     logit_offsets: torch.Tensor | None = None,
     temperature: float | torch.Tensor = 1.0,
@@ -732,11 +742,16 @@ def speculative_verify(  # noqa: PLR0913
 
     When ``draft_probs is None``, uses exact greedy matching for ``temperature <= 0`` and lossless
     Dirac draft verification (``q_j = delta(draft_tokens[b, j])``) for ``temperature > 0``. When
-    ``draft_probs`` (``[B, K, V]``) is provided, runs exact Leviathan/Chen acceptance
-    (``u * q < p``) and residual resampling (``norm(max(0, p - q))``), or lossless Block
-    Verification (Sun et al., NeurIPS 2024 Algorithm 2) when ``block_verification=True``.
-    Intra-round penalties for ``draft_tokens[b, 0 .. j - 1]`` are applied in registers without
-    mutating ``seen_mask`` or ``token_counts``.
+    ``draft_probs`` is provided—either dense ``[B, K, V]`` (``draft_prob_indices is None``) or
+    sparse ``[B, K, C]`` (``C >= 1``) paired with ``draft_prob_indices`` (``int32``/``int64``
+    ``[B, K, C]``, e.g. from ``candidate_selector(..., return_probs=True)`` or ``vocab_topk``)—
+    runs exact Leviathan/Chen acceptance (``u * q < p``) and residual resampling
+    (``norm(max(0, p - q))``), or lossless Block Verification (Sun et al., NeurIPS 2024
+    Algorithm 2) when ``block_verification=True``. In sparse mode, indices outside ``[0, V)`` are
+    ignored as ``0.0``, negative probabilities are clamped to ``0.0``, and duplicate valid indices
+    within a ``(b, j)`` row sum their clamped probabilities (scatter-add semantics). Intra-round
+    penalties for ``draft_tokens[b, 0 .. j - 1]`` are applied in registers without mutating
+    ``seen_mask`` or ``token_counts``.
     """
     raw = _RawControls(
         temperature=temperature,
@@ -756,6 +771,7 @@ def speculative_verify(  # noqa: PLR0913
         draft_tokens,
         draft_probs,
         raw,
+        draft_prob_indices=draft_prob_indices,
         valid_len=valid_len,
         logit_offsets=logit_offsets,
         seen_mask=seen_mask,
@@ -779,6 +795,7 @@ def speculative_verify(  # noqa: PLR0913
             block_verification,
             controls.logit_scale,
             controls.logit_softcap,
+            draft_prob_indices,
         )
 
 

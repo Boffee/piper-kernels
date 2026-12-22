@@ -349,11 +349,30 @@ def vocab_topk_reference(
     )
 
 
+def _materialize_draft_probs_row(
+    draft_probs_row: torch.Tensor,
+    draft_prob_indices_row: torch.Tensor | None,
+    step: int,
+    vocab_size: int,
+) -> torch.Tensor:
+    probs = draft_probs_row[step].to(torch.float32).clamp_min(0.0)
+    if draft_prob_indices_row is None:
+        return probs
+    idx = draft_prob_indices_row[step].to(torch.int64)
+    valid = (idx >= 0) & (idx < vocab_size)
+    # Accumulate in float64 because CUDA float32 scatter_add_ flushes subnormals to zero.
+    dense = torch.zeros((vocab_size,), device=probs.device, dtype=torch.float64)
+    if bool(valid.any()):
+        dense.scatter_add_(0, idx[valid], probs[valid].to(torch.float64))
+    return dense.to(torch.float32)
+
+
 def _sample_verify_replacement(
     *,
     rej_probs: torch.Tensor,
     draft_tokens_row: torch.Tensor,
     draft_probs_row: torch.Tensor | None,
+    draft_prob_indices_row: torch.Tensor | None,
     accepted: int,
     vocab_size: int,
     u_samp: float,
@@ -365,20 +384,30 @@ def _sample_verify_replacement(
         if 0 <= dt_rej < vocab_size:
             residual[dt_rej] = 0.0
     else:
-        q_row = draft_probs_row[accepted].to(torch.float32).clamp_min(0.0)
+        q_row = _materialize_draft_probs_row(
+            draft_probs_row, draft_prob_indices_row, accepted, vocab_size
+        )
         residual = (residual_scale * rej_probs - q_row).clamp_min(0.0)
     dist = residual if float(residual.sum().item()) > 0.0 else rej_probs
     return _sample_cdf_ascending(dist, u_samp)[0]
 
 
 def _draft_token_prob(
-    draft_probs_row: torch.Tensor | None, step: int, dt: int, vocab_size: int
+    draft_probs_row: torch.Tensor | None,
+    draft_prob_indices_row: torch.Tensor | None,
+    step: int,
+    dt: int,
+    vocab_size: int,
 ) -> float:
     if draft_probs_row is None:
         return 1.0
-    if 0 <= dt < vocab_size:
+    if not (0 <= dt < vocab_size):
+        return 0.0
+    if draft_prob_indices_row is None:
         return max(0.0, float(draft_probs_row[step, dt].item()))
-    return 0.0
+    idx = draft_prob_indices_row[step].to(torch.int64)
+    probs = draft_probs_row[step].to(torch.float32).clamp_min(0.0)
+    return float(probs[idx == dt].sum().item())
 
 
 def _block_step_residual_mass(
@@ -386,6 +415,7 @@ def _block_step_residual_mass(
     p_next: torch.Tensor,
     draft_tokens_row: torch.Tensor,
     draft_probs_row: torch.Tensor | None,
+    draft_prob_indices_row: torch.Tensor | None,
     step_next: int,
     vocab_size: int,
     alpha: float,
@@ -396,7 +426,9 @@ def _block_step_residual_mass(
         dt_next = int(draft_tokens_row[step_next].item())
         p_next_dt = float(p_next[dt_next].item()) if 0 <= dt_next < vocab_size else 0.0
         return alpha * (1.0 - p_next_dt)
-    q_next = draft_probs_row[step_next].to(torch.float32).clamp_min(0.0)
+    q_next = _materialize_draft_probs_row(
+        draft_probs_row, draft_prob_indices_row, step_next, vocab_size
+    )
     return float((alpha * p_next - q_next).clamp_min(0.0).sum().item())
 
 
@@ -405,6 +437,7 @@ def _block_verify_accept(
     step_dists: list[tuple[torch.Tensor, int]],
     draft_tokens_row: torch.Tensor,
     draft_probs_row: torch.Tensor | None,
+    draft_prob_indices_row: torch.Tensor | None,
     vocab_size: int,
     seed_b: torch.Tensor,
     pos_b: int,
@@ -419,7 +452,7 @@ def _block_verify_accept(
         p_j = step_dists[j][0]
         dt_j = int(draft_tokens_row[j].item())
         p_val = float(p_j[dt_j].item()) if 0 <= dt_j < vocab_size else 0.0
-        q_val = _draft_token_prob(draft_probs_row, j, dt_j, vocab_size)
+        q_val = _draft_token_prob(draft_probs_row, draft_prob_indices_row, j, dt_j, vocab_size)
         if alpha <= 0.0 or p_val <= 0.0:
             alpha = 0.0
         elif q_val <= 0.0:
@@ -434,6 +467,7 @@ def _block_verify_accept(
                 p_next=step_dists[j + 1][0],
                 draft_tokens_row=draft_tokens_row,
                 draft_probs_row=draft_probs_row,
+                draft_prob_indices_row=draft_prob_indices_row,
                 step_next=j + 1,
                 vocab_size=vocab_size,
                 alpha=alpha,
@@ -463,6 +497,7 @@ def _verify_single_sequence(  # noqa: PLR0913
     target_logits: torch.Tensor,
     draft_tokens: torch.Tensor,
     draft_probs: torch.Tensor | None,
+    draft_prob_indices: torch.Tensor | None,
     logit_offsets: torch.Tensor | None,
     seen_mask: torch.Tensor | None,
     token_counts: torch.Tensor | None,
@@ -484,6 +519,7 @@ def _verify_single_sequence(  # noqa: PLR0913
     pos_b = int(c["pos"][b].item())
     row_base = 0 if logit_offsets is None else int(logit_offsets[b].item())
     dp_row = None if draft_probs is None else draft_probs[b]
+    dpi_row = None if draft_prob_indices is None else draft_prob_indices[b]
 
     def _row_dist(step_j: int) -> tuple[torch.Tensor, int]:
         if logit_offsets is None:
@@ -518,6 +554,7 @@ def _verify_single_sequence(  # noqa: PLR0913
             step_dists=[_row_dist(j) for j in range(seq_len)],
             draft_tokens_row=draft_tokens[b],
             draft_probs_row=dp_row,
+            draft_prob_indices_row=dpi_row,
             vocab_size=vocab_size,
             seed_b=seed_b,
             pos_b=pos_b,
@@ -532,7 +569,7 @@ def _verify_single_sequence(  # noqa: PLR0913
                 ok = argmax_j == dt_j
             else:
                 p_val = float(p_j[dt_j].item()) if 0 <= dt_j < vocab_size else 0.0
-                q_val = _draft_token_prob(dp_row, j, dt_j, vocab_size)
+                q_val = _draft_token_prob(dp_row, dpi_row, j, dt_j, vocab_size)
                 _, u_acc_t = philox4x32_10_uniforms(
                     seed_b, torch.tensor([pos_b + j], device=device, dtype=torch.int64)
                 )
@@ -558,6 +595,7 @@ def _verify_single_sequence(  # noqa: PLR0913
             rej_probs=rej_probs,
             draft_tokens_row=draft_tokens[b],
             draft_probs_row=dp_row,
+            draft_prob_indices_row=dpi_row,
             accepted=accepted,
             vocab_size=vocab_size,
             u_samp=u_samp,
@@ -573,6 +611,7 @@ def speculative_verify_reference(  # noqa: PLR0913
     draft_tokens: torch.Tensor,
     draft_probs: torch.Tensor | None = None,
     *,
+    draft_prob_indices: torch.Tensor | None = None,
     valid_len: torch.Tensor | None = None,
     logit_offsets: torch.Tensor | None = None,
     temperature: float | torch.Tensor = 1.0,
@@ -597,6 +636,7 @@ def speculative_verify_reference(  # noqa: PLR0913
         target_logits,
         draft_tokens,
         draft_probs,
+        draft_prob_indices=draft_prob_indices,
         valid_len=valid_len,
         logit_offsets=logit_offsets,
         temperature=temperature,
@@ -635,6 +675,7 @@ def speculative_verify_reference(  # noqa: PLR0913
             target_logits=target_logits,
             draft_tokens=draft_tokens,
             draft_probs=draft_probs,
+            draft_prob_indices=draft_prob_indices,
             logit_offsets=logit_offsets,
             seen_mask=seen_mask,
             token_counts=token_counts,

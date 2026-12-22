@@ -11,6 +11,7 @@ import triton
 import triton.language as tl
 
 from ._fallback import (
+    _apply_draft_prob_residual_tile,
     _find_exact_thresholds,
     _load_fallback_weight_tile,
     _stream_fallback_cdf_sample,
@@ -21,25 +22,11 @@ from ._primitives import (
     _load_ctrl_i64,
     _load_draft_id_i32,
     _philox_uniform_lanes,
+    _resolve_draft_prob_row_ptrs,
     _resolve_seq_len,
     _resolve_step_context,
     _sample_top64_ascending,
 )
-
-
-@triton.jit
-def _top64_dense_residual_weights(
-    draft_probs_ptr, ids_64, p_64, b_i64, step_i64, stride_dp_b, stride_dp_k, scale
-):
-    """Compute ``max(0, scale * p_64 - max(0, q_64))`` over active top-64 lanes."""
-    active = p_64 > 0.0
-    safe_ids = tl.where(active, ids_64.to(tl.int64), 0)
-    q_64 = tl.load(
-        draft_probs_ptr + b_i64 * stride_dp_b + step_i64 * stride_dp_k + safe_ids,
-        mask=active,
-        other=0.0,
-    ).to(tl.float32)
-    return tl.maximum(scale * p_64 - tl.maximum(q_64, 0.0), 0.0)
 
 
 @triton.jit
@@ -56,31 +43,6 @@ def _load_verify_fallback_state(gmax_ptr, argmax_ptr, fb_i64_ptr, fb_f32_ptr, st
     surv_sum = tl.load(fb_f32_ptr + fb_base + 2)
     inv_surv = (1.0 / surv_sum) if surv_sum > 0.0 else tl.cast(0.0, tl.float32)
     return g_max, top1_id, tau_k_u, tie_quota_k, tau_p_u, mass_gt_p, p_tau_p, inv_surv
-
-
-@triton.jit
-def _load_draft_prob(
-    draft_probs_ptr,
-    b_i64,
-    step_i64,
-    dt,
-    vocab_size,
-    stride_dp_b,
-    stride_dp_k,
-    has_draft_probs: tl.constexpr,
-):
-    """Load non-negative ``draft_probs[b, step, dt]`` (or ``1.0`` for Dirac draft)."""
-    if not has_draft_probs:
-        return tl.cast(1.0, tl.float32)
-    else:
-        dt_ok = (dt >= 0) & (dt < vocab_size)
-        safe_dt = tl.where(dt_ok, dt, 0)
-        q_raw = tl.load(
-            draft_probs_ptr + b_i64 * stride_dp_b + step_i64 * stride_dp_k + safe_dt,
-            mask=dt_ok,
-            other=0.0,
-        ).to(tl.float32)
-        return tl.maximum(q_raw, 0.0)
 
 
 @triton.jit
@@ -118,15 +80,12 @@ def _verify_emit_greedy(
 @triton.jit
 def _verify_leviathan_accept_loop(
     draft_row_ptr,
-    draft_probs_ptr,
+    q_draft_ptr,
     p_draft_ptr,
     out_row_ptr,
     b_i64,
     seq_len,
     num_draft,
-    vocab_size,
-    stride_dp_b,
-    stride_dp_k,
     seed,
     pos,
     has_draft_probs: tl.constexpr,
@@ -139,15 +98,10 @@ def _verify_leviathan_accept_loop(
             j_i64 = j.to(tl.int64)
             dt = tl.load(draft_row_ptr + j_i64).to(tl.int64)
             p_val = tl.load(p_draft_ptr + b_i64 * num_draft + j_i64)
-            q_val = _load_draft_prob(
-                draft_probs_ptr,
-                b_i64,
-                j_i64,
-                dt,
-                vocab_size,
-                stride_dp_b,
-                stride_dp_k,
-                has_draft_probs=has_draft_probs,
+            q_val = (
+                tl.load(q_draft_ptr + b_i64 * num_draft + j_i64)
+                if has_draft_probs
+                else tl.cast(1.0, tl.float32)
             )
             _, u_acc = _philox_uniform_lanes(seed, pos + j_i64)
             if (u_acc * q_val) < p_val:
@@ -160,10 +114,8 @@ def _verify_leviathan_accept_loop(
 
 @triton.jit
 def _verify_block_step_residual_mass(
-    draft_probs_ptr,
-    top_ids_ptr,
     top_probs_ptr,
-    argmax_ptr,
+    top_q_ptr,
     p_draft_ptr,
     resolved_ptr,
     fb_res_mass_ptr,
@@ -171,8 +123,6 @@ def _verify_block_step_residual_mass(
     step_base,
     j_next_i64,
     num_draft,
-    stride_dp_b,
-    stride_dp_k,
     alpha,
     has_draft_probs: tl.constexpr,
     has_fb_res_mass: tl.constexpr,
@@ -194,30 +144,20 @@ def _verify_block_step_residual_mass(
                 return tl.load(fb_res_mass_ptr + s_next)
             return tl.cast(0.0, tl.float32)
         if res_next == 3:
-            ag_next = tl.load(argmax_ptr + s_next).to(tl.int64)
-            q_ag = tl.load(
-                draft_probs_ptr + b_i64 * stride_dp_b + j_next_i64 * stride_dp_k + ag_next
-            ).to(tl.float32)
-            return tl.maximum(alpha - tl.maximum(q_ag, 0.0), 0.0)
+            return tl.maximum(alpha - tl.load(top_q_ptr + s_next * fast_k), 0.0)
         offs_k = tl.arange(0, fast_k)
-        ids_n = tl.load(top_ids_ptr + s_next * fast_k + offs_k)
         p_n = tl.load(top_probs_ptr + s_next * fast_k + offs_k)
-        return tl.sum(
-            _top64_dense_residual_weights(
-                draft_probs_ptr, ids_n, p_n, b_i64, j_next_i64, stride_dp_b, stride_dp_k, alpha
-            ),
-            axis=0,
-        )
+        q_n = tl.load(top_q_ptr + s_next * fast_k + offs_k)
+        return tl.sum(tl.maximum(alpha * p_n - q_n, 0.0), axis=0)
 
 
 @triton.jit
 def _verify_block_accept_loop(
     draft_row_ptr,
-    draft_probs_ptr,
-    top_ids_ptr,
     top_probs_ptr,
-    argmax_ptr,
+    top_q_ptr,
     p_draft_ptr,
+    q_draft_ptr,
     resolved_ptr,
     fb_res_mass_ptr,
     out_row_ptr,
@@ -225,9 +165,6 @@ def _verify_block_accept_loop(
     step_base,
     seq_len,
     num_draft,
-    vocab_size,
-    stride_dp_b,
-    stride_dp_k,
     seed,
     pos,
     has_draft_probs: tl.constexpr,
@@ -244,25 +181,18 @@ def _verify_block_accept_loop(
         tl.store(out_row_ptr + j_i64, dt)
         if alpha > 0.0:
             p_val = tl.load(p_draft_ptr + b_i64 * num_draft + j_i64)
-            q_val = _load_draft_prob(
-                draft_probs_ptr,
-                b_i64,
-                j_i64,
-                dt,
-                vocab_size,
-                stride_dp_b,
-                stride_dp_k,
-                has_draft_probs=has_draft_probs,
+            q_val = (
+                tl.load(q_draft_ptr + b_i64 * num_draft + j_i64)
+                if has_draft_probs
+                else tl.cast(1.0, tl.float32)
             )
             alpha = _block_advance_alpha(alpha, p_val, q_val)
 
             if alpha > 0.0:
                 if j + 1 < seq_len:
                     res_mass = _verify_block_step_residual_mass(
-                        draft_probs_ptr,
-                        top_ids_ptr,
                         top_probs_ptr,
-                        argmax_ptr,
+                        top_q_ptr,
                         p_draft_ptr,
                         resolved_ptr,
                         fb_res_mass_ptr,
@@ -270,8 +200,6 @@ def _verify_block_accept_loop(
                         step_base,
                         j_i64 + 1,
                         num_draft,
-                        stride_dp_b,
-                        stride_dp_k,
                         alpha,
                         has_draft_probs=has_draft_probs,
                         has_fb_res_mass=has_fb_res_mass,
@@ -439,7 +367,7 @@ def sampling_verify_fallback_thresholds_kernel(
     eq_p_seen = tl.cast(0, tl.int64)
     total_tiles = tl.cdiv(vocab_size, block_v)
     for tile_idx in range(total_tiles):
-        _keep_2b, w_tile, offs, _valid, eq_k_seen, eq_p_seen = _load_fallback_weight_tile(
+        _tile_nonempty, w_tile, offs, _valid, eq_k_seen, eq_p_seen = _load_fallback_weight_tile(
             logits_row_ptr,
             bitmask_row_ptr,
             state_row_ptr,
@@ -491,6 +419,7 @@ def sampling_verify_block_residual_fallback_kernel(
     logits_ptr,
     draft_tokens_ptr,
     draft_probs_ptr,
+    draft_prob_indices_ptr,
     valid_len_ptr,
     logit_offsets_ptr,
     bitmask_ptr,
@@ -506,16 +435,20 @@ def sampling_verify_block_residual_fallback_kernel(
     gmax_ptr,
     resolved_ptr,
     p_draft_ptr,
+    q_draft_ptr,
     fb_i64_ptr,
     fb_f32_ptr,
     fb_res_mass_ptr,
     num_draft,
     vocab_size,
+    num_cand,
     stride_tl_b,
     stride_tl_k,
     stride_dt_b,
     stride_dp_b,
     stride_dp_k,
+    stride_dpi_b,
+    stride_dpi_k,
     stride_bm_b,
     stride_bm_k,
     stride_state_row,
@@ -528,6 +461,7 @@ def sampling_verify_block_residual_fallback_kernel(
     rep_default,
     logit_scale,
     logit_softcap,
+    draft_probs_mode: tl.constexpr,
     has_valid_len: tl.constexpr,
     is_ragged: tl.constexpr,
     has_bitmask: tl.constexpr,
@@ -535,7 +469,7 @@ def sampling_verify_block_residual_fallback_kernel(
     has_state_indices: tl.constexpr,
     block_v: tl.constexpr,
 ):
-    """Guarded fallback: exact block-verify residual mass for unresolved dense draft steps."""
+    """Guarded fallback: exact block-verify residual mass for unresolved dense/sparse steps."""
     step_flat = tl.program_id(0)
     s_i64 = step_flat.to(tl.int64)
     if tl.load(resolved_ptr + s_i64) != 0:
@@ -549,23 +483,12 @@ def sampling_verify_block_residual_fallback_kernel(
     if (seq_len < 0) | (j == 0) | (j >= seq_len):
         return
 
-    draft_row_ptr = draft_tokens_ptr + b_i64 * stride_dt_b
     alpha = tl.cast(1.0, tl.float32)
     for t in range(j):
         if alpha > 0.0:
             t_i64 = t.to(tl.int64)
-            dt_t = tl.load(draft_row_ptr + t_i64).to(tl.int64)
             p_t = tl.load(p_draft_ptr + b_i64 * num_draft + t_i64)
-            q_t = _load_draft_prob(
-                draft_probs_ptr,
-                b_i64,
-                t_i64,
-                dt_t,
-                vocab_size,
-                stride_dp_b,
-                stride_dp_k,
-                has_draft_probs=True,
-            )
+            q_t = tl.load(q_draft_ptr + b_i64 * num_draft + t_i64)
             alpha = _block_advance_alpha(alpha, p_t, q_t)
 
     if alpha <= 0.0:
@@ -628,13 +551,23 @@ def sampling_verify_block_residual_fallback_kernel(
         has_state_indices=has_state_indices,
     )
 
-    dp_row_ptr = draft_probs_ptr + b_i64 * stride_dp_b + j_i64 * stride_dp_k
+    dp_row_ptr, dpi_row_ptr = _resolve_draft_prob_row_ptrs(
+        draft_probs_ptr,
+        draft_prob_indices_ptr,
+        b_i64,
+        j_i64,
+        stride_dp_b,
+        stride_dp_k,
+        stride_dpi_b,
+        stride_dpi_k,
+        draft_probs_mode=draft_probs_mode,
+    )
     res_mass = tl.cast(0.0, tl.float32)
     eq_k_seen = tl.cast(0, tl.int64)
     eq_p_seen = tl.cast(0, tl.int64)
     total_tiles = tl.cdiv(vocab_size, block_v)
     for tile_idx in range(total_tiles):
-        _keep, w_raw, offs, valid, eq_k_seen, eq_p_seen = _load_fallback_weight_tile(
+        tile_nonempty, w_raw, offs, valid, eq_k_seen, eq_p_seen = _load_fallback_weight_tile(
             logits_row_ptr,
             bitmask_row_ptr,
             state_row_ptr,
@@ -665,10 +598,24 @@ def sampling_verify_block_residual_fallback_kernel(
             has_intra_round=True,
             block_v=block_v,
         )
-        if tl.max(w_raw) > 0.0:
+        if tile_nonempty:
             p_tile = w_raw * inv_surv
-            q_tile = tl.load(dp_row_ptr + offs.to(tl.int64), mask=valid, other=0.0).to(tl.float32)
-            res_mass += tl.sum(tl.maximum(alpha * p_tile - tl.maximum(q_tile, 0.0), 0.0), axis=0)
+            res_tile = _apply_draft_prob_residual_tile(
+                p_tile,
+                offs,
+                valid,
+                tile_idx,
+                vocab_size,
+                tl.cast(1, tl.int1),
+                dp_row_ptr,
+                dpi_row_ptr,
+                num_cand,
+                alpha,
+                draft_probs_mode=draft_probs_mode,
+                block_v=block_v,
+                use_scale=True,
+            )
+            res_mass += tl.sum(res_tile, axis=0)
 
     tl.store(fb_res_mass_ptr + s_i64, res_mass)
 
@@ -676,15 +623,16 @@ def sampling_verify_block_residual_fallback_kernel(
 @triton.jit
 def sampling_verify_accept_and_sample_kernel(
     draft_tokens_ptr,
-    draft_probs_ptr,
     valid_len_ptr,
     temp_ptr,
     seed_ptr,
     pos_ptr,
     top_ids_ptr,
     top_probs_ptr,
+    top_q_ptr,
     argmax_ptr,
     p_draft_ptr,
+    q_draft_ptr,
     resolved_ptr,
     fb_res_mass_ptr,
     res_scale_ptr,
@@ -695,8 +643,6 @@ def sampling_verify_accept_and_sample_kernel(
     num_draft,
     vocab_size,
     stride_dt_b,
-    stride_dp_b,
-    stride_dp_k,
     ctrl_row_mask,
     temp_default,
     seed_default,
@@ -761,11 +707,10 @@ def sampling_verify_accept_and_sample_kernel(
         if block_verification:
             accepted, alpha_accepted = _verify_block_accept_loop(
                 draft_row_ptr,
-                draft_probs_ptr,
-                top_ids_ptr,
                 top_probs_ptr,
-                argmax_ptr,
+                top_q_ptr,
                 p_draft_ptr,
+                q_draft_ptr,
                 resolved_ptr,
                 fb_res_mass_ptr,
                 out_row_ptr,
@@ -773,9 +718,6 @@ def sampling_verify_accept_and_sample_kernel(
                 step_base,
                 seq_len,
                 num_draft,
-                vocab_size,
-                stride_dp_b,
-                stride_dp_k,
                 seed,
                 pos,
                 has_draft_probs=has_draft_probs,
@@ -785,15 +727,12 @@ def sampling_verify_accept_and_sample_kernel(
         else:
             accepted = _verify_leviathan_accept_loop(
                 draft_row_ptr,
-                draft_probs_ptr,
+                q_draft_ptr,
                 p_draft_ptr,
                 out_row_ptr,
                 b_i64,
                 seq_len,
                 num_draft,
-                vocab_size,
-                stride_dp_b,
-                stride_dp_k,
                 seed,
                 pos,
                 has_draft_probs=has_draft_probs,
@@ -825,16 +764,9 @@ def sampling_verify_accept_and_sample_kernel(
                 w_64 = p_64
             else:
                 if has_draft_probs:
-                    w_res = _top64_dense_residual_weights(
-                        draft_probs_ptr,
-                        ids_64,
-                        p_64,
-                        b_i64,
-                        accepted,
-                        stride_dp_b,
-                        stride_dp_k,
-                        alpha_accepted if block_verification else tl.cast(1.0, tl.float32),
-                    )
+                    q_64 = tl.load(top_q_ptr + s_star * fast_k + offs_k)
+                    scale = alpha_accepted if block_verification else tl.cast(1.0, tl.float32)
+                    w_res = tl.maximum(scale * p_64 - q_64, 0.0)
                 else:
                     dt_rej = _load_draft_id_i32(draft_row_ptr, accepted, vocab_size)
                     w_res = tl.where(ids_64 == dt_rej, 0.0, p_64)
@@ -852,6 +784,7 @@ def sampling_verify_fallback_sample_kernel(
     logits_ptr,
     draft_tokens_ptr,
     draft_probs_ptr,
+    draft_prob_indices_ptr,
     valid_len_ptr,
     logit_offsets_ptr,
     bitmask_ptr,
@@ -876,11 +809,14 @@ def sampling_verify_fallback_sample_kernel(
     next_token_ptr,
     num_draft,
     vocab_size,
+    num_cand,
     stride_tl_b,
     stride_tl_k,
     stride_dt_b,
     stride_dp_b,
     stride_dp_k,
+    stride_dpi_b,
+    stride_dpi_k,
     stride_bm_b,
     stride_bm_k,
     stride_state_row,
@@ -895,7 +831,7 @@ def sampling_verify_fallback_sample_kernel(
     pos_default,
     logit_scale,
     logit_softcap,
-    has_draft_probs: tl.constexpr,
+    draft_probs_mode: tl.constexpr,
     has_valid_len: tl.constexpr,
     is_ragged: tl.constexpr,
     has_bitmask: tl.constexpr,
@@ -974,11 +910,21 @@ def sampling_verify_fallback_sample_kernel(
         has_state_indices=has_state_indices,
     )
 
-    dp_row_ptr = (
-        draft_probs_ptr + b_i64 * stride_dp_b + acc_i64 * stride_dp_k
-        if has_draft_probs
-        else draft_probs_ptr
-    )
+    if draft_probs_mode != 0:
+        dp_row_ptr, dpi_row_ptr = _resolve_draft_prob_row_ptrs(
+            draft_probs_ptr,
+            draft_prob_indices_ptr,
+            b_i64,
+            acc_i64,
+            stride_dp_b,
+            stride_dp_k,
+            stride_dpi_b,
+            stride_dpi_k,
+            draft_probs_mode=draft_probs_mode,
+        )
+    else:
+        dp_row_ptr = logits_row_ptr
+        dpi_row_ptr = logits_row_ptr
     dt_rej = (
         tl.cast(-1, tl.int32)
         if is_bonus
@@ -986,7 +932,7 @@ def sampling_verify_fallback_sample_kernel(
     )
     residual_scale = (
         tl.load(res_scale_ptr + b_i64)
-        if (block_verification and has_draft_probs)
+        if (block_verification and (draft_probs_mode != 0))
         else tl.cast(1.0, tl.float32)
     )
 
@@ -996,7 +942,9 @@ def sampling_verify_fallback_sample_kernel(
         state_row_ptr,
         draft_row_ptr,
         dp_row_ptr,
+        dpi_row_ptr,
         vocab_size,
+        num_cand,
         slot_active,
         accepted,
         dt_rej,
@@ -1020,11 +968,11 @@ def sampling_verify_fallback_sample_kernel(
         u_samp,
         residual_scale,
         is_verify=True,
-        has_draft_probs=has_draft_probs,
+        draft_probs_mode=draft_probs_mode,
         has_bitmask=has_bitmask,
         penalty_state_mode=penalty_state_mode,
         block_v=block_v,
-        use_block_scale=(block_verification and has_draft_probs),
+        use_block_scale=(block_verification and (draft_probs_mode != 0)),
     )
 
     out_row_ptr = out_tokens_ptr + b_i64 * k_plus_1

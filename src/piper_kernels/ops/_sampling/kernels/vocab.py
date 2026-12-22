@@ -18,10 +18,13 @@ from ._primitives import (
     _load_ctrl_f32,
     _load_ctrl_i64,
     _load_draft_id_i32,
+    _load_draft_prob_i32,
     _load_penalized_scaled_tile,
+    _load_top64_draft_probs,
     _merge_chunk_histograms,
     _philox_uniform_lanes,
     _reduce_chunk_max_and_argmax,
+    _resolve_draft_prob_row_ptrs,
     _resolve_seq_len,
     _resolve_step_context,
     _sample_top64_ascending,
@@ -200,6 +203,57 @@ def sampling_vocab_stats_kernel(
 
 
 @triton.jit
+def _emit_verify_reduce_one_hot(
+    draft_tokens_ptr,
+    dp_row_ptr,
+    dpi_row_ptr,
+    p_draft_ptr,
+    top_q_ptr,
+    tau_ptr,
+    resolved_ptr,
+    b_i64,
+    s_i64,
+    j,
+    seq_len,
+    top1_id,
+    dt_loaded,
+    q_dt_loaded,
+    num_draft,
+    vocab_size,
+    num_cand,
+    stride_dt_b,
+    draft_probs_mode: tl.constexpr,
+    fast_k: tl.constexpr,
+):
+    """Emit 1-pass verify early exit when top-1 alone absorbs the filtered distribution."""
+    if j < seq_len:
+        dt = (
+            dt_loaded
+            if draft_probs_mode != 0
+            else _load_draft_id_i32(draft_tokens_ptr + b_i64 * stride_dt_b, j, vocab_size)
+        )
+        p_dt = tl.where(dt == top1_id, tl.cast(1.0, tl.float32), tl.cast(0.0, tl.float32))
+        tl.store(p_draft_ptr + b_i64 * num_draft + j, p_dt)
+        if draft_probs_mode != 0:  # noqa: SIM102 - keep constexpr guard outer
+            if j > 0:
+                q_ag = (
+                    q_dt_loaded
+                    if dt == top1_id
+                    else _load_draft_prob_i32(
+                        dp_row_ptr,
+                        dpi_row_ptr,
+                        top1_id,
+                        num_cand,
+                        draft_probs_mode=draft_probs_mode,
+                    )
+                )
+                tl.store(top_q_ptr + s_i64 * fast_k, q_ag)
+    tl.store(tau_ptr + s_i64, tl.cast(float("inf"), tl.float32))
+    # resolved=3 signals a 1-hot distribution at argmax_ptr[s_i64].
+    tl.store(resolved_ptr + s_i64, tl.cast(3, tl.int32))
+
+
+@triton.jit
 def sampling_vocab_reduce_kernel(
     chunk_max_ptr,
     chunk_sum_ptr,
@@ -207,6 +261,8 @@ def sampling_vocab_reduce_kernel(
     chunk_anchor_ptr,
     chunk_hist_ptr,
     draft_tokens_ptr,
+    draft_probs_ptr,
+    draft_prob_indices_ptr,
     valid_len_ptr,
     temp_ptr,
     topk_ptr,
@@ -216,6 +272,8 @@ def sampling_vocab_reduce_kernel(
     out_probs_ptr,
     argmax_ptr,
     p_draft_ptr,
+    q_draft_ptr,
+    top_q_ptr,
     gmax_ptr,
     gsum_ptr,
     cnt_ptr,
@@ -225,13 +283,19 @@ def sampling_vocab_reduce_kernel(
     num_draft,
     vocab_size,
     num_chunks,
+    num_cand,
     stride_dt_b,
+    stride_dp_b,
+    stride_dp_k,
+    stride_dpi_b,
+    stride_dpi_k,
     ctrl_row_mask,
     temp_default,
     topk_default,
     topp_default,
     minp_default,
     is_verify: tl.constexpr,
+    draft_probs_mode: tl.constexpr,
     has_valid_len: tl.constexpr,
     need_stochastic: tl.constexpr,
     need_sum_exp: tl.constexpr,
@@ -275,6 +339,10 @@ def sampling_vocab_reduce_kernel(
     else:
         g_sum = tl.cast(0.0, tl.float32)
 
+    dp_row_ptr = draft_probs_ptr
+    dpi_row_ptr = draft_prob_indices_ptr if draft_probs_mode == 2 else draft_probs_ptr
+    dt_loaded = tl.cast(-1, tl.int32)
+    q_dt_loaded = tl.cast(0.0, tl.float32)
     if is_verify:
         tl.store(argmax_ptr + s_i64, top1_id)
         if need_stochastic:
@@ -283,11 +351,37 @@ def sampling_vocab_reduce_kernel(
             if is_empty | (temp <= 0.0):
                 if j < seq_len:
                     tl.store(p_draft_ptr + b_i64 * num_draft + j, tl.cast(0.0, tl.float32))
+                    if draft_probs_mode != 0:
+                        tl.store(q_draft_ptr + b_i64 * num_draft + j, tl.cast(0.0, tl.float32))
                 tl.store(tau_ptr + s_i64, tl.cast(float("inf"), tl.float32))
                 # resolved=2 marks an all-masked (-inf) step so verify accept emits token 0 safely.
                 res_code = tl.where(is_empty, tl.cast(2, tl.int32), tl.cast(1, tl.int32))
                 tl.store(resolved_ptr + s_i64, res_code)
                 return
+            if draft_probs_mode != 0:  # noqa: SIM102 - keep constexpr guard outer
+                if j < seq_len:
+                    dp_row_ptr, dpi_row_ptr = _resolve_draft_prob_row_ptrs(
+                        draft_probs_ptr,
+                        draft_prob_indices_ptr,
+                        b_i64,
+                        j.to(tl.int64),
+                        stride_dp_b,
+                        stride_dp_k,
+                        stride_dpi_b,
+                        stride_dpi_k,
+                        draft_probs_mode=draft_probs_mode,
+                    )
+                    dt_loaded = _load_draft_id_i32(
+                        draft_tokens_ptr + b_i64 * stride_dt_b, j, vocab_size
+                    )
+                    q_dt_loaded = _load_draft_prob_i32(
+                        dp_row_ptr,
+                        dpi_row_ptr,
+                        dt_loaded,
+                        num_cand,
+                        draft_probs_mode=draft_probs_mode,
+                    )
+                    tl.store(q_draft_ptr + b_i64 * num_draft + j, q_dt_loaded)
     else:
         temp = _load_ctrl_f32(temp_ptr, b, ctrl_row_mask, 0, temp_default)
         if (g_max == -float("inf")) | (g_sum <= 0.0):
@@ -319,15 +413,28 @@ def sampling_vocab_reduce_kernel(
         min_p_one = (min_p > 0.0) & ((g_sum - 1.0) < (min_p * (1.0 - 1e-4) - 1e-5))
         if (eff_k == 1) | top_p_one | min_p_one:
             if is_verify:
-                if j < seq_len:
-                    dt = _load_draft_id_i32(draft_tokens_ptr + b_i64 * stride_dt_b, j, vocab_size)
-                    p_dt = tl.where(
-                        dt == top1_id, tl.cast(1.0, tl.float32), tl.cast(0.0, tl.float32)
-                    )
-                    tl.store(p_draft_ptr + b_i64 * num_draft + j, p_dt)
-                tl.store(tau_ptr + s_i64, tl.cast(float("inf"), tl.float32))
-                # resolved=3 signals a 1-hot distribution at argmax_ptr[s_i64].
-                tl.store(resolved_ptr + s_i64, tl.cast(3, tl.int32))
+                _emit_verify_reduce_one_hot(
+                    draft_tokens_ptr,
+                    dp_row_ptr,
+                    dpi_row_ptr,
+                    p_draft_ptr,
+                    top_q_ptr,
+                    tau_ptr,
+                    resolved_ptr,
+                    b_i64,
+                    s_i64,
+                    j,
+                    seq_len,
+                    top1_id,
+                    dt_loaded,
+                    q_dt_loaded,
+                    num_draft,
+                    vocab_size,
+                    num_cand,
+                    stride_dt_b,
+                    draft_probs_mode=draft_probs_mode,
+                    fast_k=fast_k,
+                )
             else:
                 tl.store(out_ids_ptr + s_i64, top1_id.to(tl.int64))
                 tl.store(out_probs_ptr + s_i64, tl.cast(1.0, tl.float32))
@@ -513,6 +620,8 @@ def sampling_vocab_top64_kernel(
     cnt_ptr,
     tau_ptr,
     draft_tokens_ptr,
+    draft_probs_ptr,
+    draft_prob_indices_ptr,
     valid_len_ptr,
     topk_ptr,
     topp_ptr,
@@ -525,11 +634,17 @@ def sampling_vocab_top64_kernel(
     out_probs_ptr,
     top_ids_ptr,
     top_probs_ptr,
+    top_q_ptr,
     p_draft_ptr,
     resolved_ptr,
     num_draft,
     vocab_size,
+    num_cand,
     stride_dt_b,
+    stride_dp_b,
+    stride_dp_k,
+    stride_dpi_b,
+    stride_dpi_k,
     ctrl_row_mask,
     topk_default,
     topp_default,
@@ -537,6 +652,7 @@ def sampling_vocab_top64_kernel(
     seed_default,
     pos_default,
     is_verify: tl.constexpr,
+    draft_probs_mode: tl.constexpr,
     has_valid_len: tl.constexpr,
     fast_k: tl.constexpr,
     compact_cap: tl.constexpr,
@@ -599,6 +715,28 @@ def sampling_vocab_top64_kernel(
                 dt = _load_draft_id_i32(draft_tokens_ptr + b_i64 * stride_dt_b, j, vocab_size)
                 p_dt = tl.sum(tl.where((ids == dt) & finite_k, probs_filt, 0.0), axis=0)
                 tl.store(p_draft_ptr + b_i64 * num_draft + j, p_dt)
+                if draft_probs_mode != 0:
+                    dp_row_ptr, dpi_row_ptr = _resolve_draft_prob_row_ptrs(
+                        draft_probs_ptr,
+                        draft_prob_indices_ptr,
+                        b_i64,
+                        j.to(tl.int64),
+                        stride_dp_b,
+                        stride_dp_k,
+                        stride_dpi_b,
+                        stride_dpi_k,
+                        draft_probs_mode=draft_probs_mode,
+                    )
+                    q_64 = _load_top64_draft_probs(
+                        dp_row_ptr,
+                        dpi_row_ptr,
+                        ids,
+                        probs_filt > 0.0,
+                        num_cand,
+                        draft_probs_mode=draft_probs_mode,
+                        fast_k=fast_k,
+                    )
+                    tl.store(top_q_ptr + s_i64 * fast_k + offs_k, q_64)
         else:
             seed = _load_ctrl_i64(seed_ptr, b, ctrl_row_mask, 7, seed_default)
             pos = _load_ctrl_i64(pos_ptr, b, ctrl_row_mask, 8, pos_default)
