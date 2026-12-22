@@ -25,6 +25,13 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels.attention`: raised AMD RDNA4 (`gfx1200`/`gfx1201`) `trellis_attention`
+  `decode_m0` `max_splits` to `512`, widened 1-stage `trellis_kv_split_reduce_unrotate_kernel`
+  to `block_s=64, warps=16` for `split_k > 32` with 0 VGPR/SGPR spills across `D=128`/`D=256`,
+  unified AMD/NVIDIA `ReduceConfig` (deriving AMD's `last_cta_quant` 4-warp floor), fixed a
+  `D=256 bm=256 bpw=6` `prefill_m1` register spill (`q_in_reg`), and unlocked `D=128`
+  `bm=64`/`128` `prefill_m1` tiers (re-autotuned `gfx1201` on RX 9070 XT under HIP Graphs for
+  up to 1.52×–2.00× faster 128K decode/MTP and 1.24× faster 32K decode).
 - `piper_kernels.ops`: fixed the AMD RDNA4 (`gfx1200`/`gfx1201`) Trellis W8A8 WMMA `block_n`
   warp-grid invariant (`block_n >= max(16 * (num_warps // warps_m), 4 * num_warps)`) and
   partial-tile sub-level narrowing (`_partial_tile_levels` / `_wmma_warp_bases` + compile-time

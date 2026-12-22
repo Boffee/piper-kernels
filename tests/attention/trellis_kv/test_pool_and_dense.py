@@ -15,6 +15,7 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.autograd import forward_ad
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
+from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention import (
     TrellisKVPagePool,
     freeze_trellis_kv_pages_,
@@ -22,11 +23,15 @@ from piper_kernels.attention import (
     trellis_attention,
     trellis_kv_storage_specs,
 )
+from piper_kernels.attention._trellis_kv.contracts import AttentionInputs
 from piper_kernels.attention._trellis_kv.reference import (
     decode_trellis_kv_pool,
     trellis_kv_attention_reference,
 )
+from piper_kernels.ops import linear, prepare_input
+from piper_kernels.weights import ConvRotInt8Tensor
 
+from . import _compile_specs as _cs
 from ._helpers import (
     OPCHECK_UTILS,
     REQUIRE_TRELLIS_KV_GPU,
@@ -1334,6 +1339,132 @@ def test_trellis_freeze_small_n_cuda_graph_and_compile() -> None:
         _compiled_freeze(k_raw.clone(), v_raw.clone(), pids.clone())
         assert counter.frame_count == 1
         _assert_pools_equal(p_comp, p_ref)
+
+
+@pytest.mark.gpu
+@REQUIRE_TRELLIS_KV_GPU
+@pytest.mark.parametrize("head_dim", [128, 256])
+def test_trellis_long_context_high_split_k_parity_and_compile(head_dim: int) -> None:
+    """Verify high Split-KV (>32, non-mult-64) parity, fused tail, ConvRot, and dynamic compile."""
+    dev = torch.device("cuda")
+    # Prime page count (256+1 -> 514 decode_m0 tiles) with kv_heads=1 (16:1 GQA) keeps
+    # eff_split_k > 32 and eff_split_k % 64 != 0 across all AMD WGP (16..32) and NVIDIA SM
+    # (10..170) counts.
+    num_pages = 257
+    # Allocate 1 extra pool slot so pt.shape[1] (257) != pool.num_pages (258) under dynamic compile.
+    pool, raw_k, _ = _make_frozen_pool(
+        num_pages + 1, 1, head_dim, device=dev, page_ids=num_pages, seed=910 + head_dim
+    )
+    pt = torch.arange(num_pages, dtype=_I32, device=dev).unsqueeze(0)
+    npages = _i32([num_pages], dev)
+    # Sample across all 257 pages so peaks span every block_s=64 reduction chunk.
+    q = make_peaky_query(raw_k[::16], 1, 16, 1, seed=920 + head_dim)
+    gate = torch.randn_like(q)
+    gen = torch.Generator(device=dev).manual_seed(930 + head_dim)
+    tk, tv = _rand_tail(1, 32, 1, head_dim, dev, gen=gen)
+    tlen = _i32([19], dev)
+
+    plan_inp = _cs.make_attention_inputs(
+        AttentionInputs,
+        q_heads=16,
+        kv_heads=1,
+        head_dim=head_dim,
+        max_pages=num_pages,
+        tail_cap=32,
+        has_tail=True,
+    )
+    if AcceleratorTarget.from_device(dev).is_amd_hip:
+        from piper_kernels.attention._trellis_kv._amd.backend import BACKEND  # noqa: PLC0415
+
+        plan = BACKEND.plan_attention(dev, plan_inp)
+    else:
+        from piper_kernels.attention._trellis_kv._nvidia.backend import BACKEND  # noqa: PLC0415
+
+        plan = BACKEND.plan_attention(dev, plan_inp)
+    assert plan.eff_split_k > 32
+    assert plan.eff_split_k % 64 != 0
+    assert plan.frozen_pass is not None
+    if plan.accel_backend == "hip":
+        assert plan.eff_split_k >= 128
+        assert (plan.reduce_block_s, plan.reduce_num_warps, plan.run_pre_reduce) == (64, 16, None)
+        assert plan.frozen_pass.kernel.__name__ == "trellis_kv_decode_m0_amd_kernel"
+
+    out, lse = _assert_parity(
+        q,
+        pool,
+        pt,
+        npages,
+        tail_key=tk,
+        tail_value=tv,
+        tail_len=tlen,
+        attn_gate=gate,
+        check_lse_finite=True,
+    )
+
+    # Verify ConvRot INT8 epilogue at wide Split-KV (AMD last-CTA + fused tail; NVIDIA 2-stage).
+    w_hp = torch.randn((128, 16 * head_dim), dtype=_BF16, device=dev, generator=gen) * 0.05
+    w_cr = ConvRotInt8Tensor.from_hp(w_hp, group_size=256)
+    prep_fused = trellis_attention(
+        q,
+        pool,
+        pt,
+        npages,
+        tail_key=tk,
+        tail_value=tv,
+        tail_len=tlen,
+        attn_gate=gate,
+        prepare_for=w_cr,
+    )
+    prep_ref = prepare_input(out.flatten(-2), w_cr)
+    assert cosine_sim(linear(prep_fused, w_cr), linear(prep_ref, w_cr)) >= 0.999
+
+    # Confirm wide Split-KV runs cleanly under fullgraph dynamic torch.compile across shapes.
+    counter = CompileCounterWithBackend("eager")
+
+    @torch.compile(backend=counter, fullgraph=True, dynamic=True)
+    def _compiled_attn(
+        q_in: torch.Tensor, pt_in: torch.Tensor, np_in: torch.Tensor, g_in: torch.Tensor
+    ):
+        return trellis_attention(
+            q_in,
+            pool,
+            pt_in,
+            np_in,
+            tail_key=tk,
+            tail_value=tv,
+            tail_len=tlen,
+            attn_gate=g_in,
+            return_lse=True,
+        )
+
+    (out_c, lse_c), launches = record_triton_launches(lambda: _compiled_attn(q, pt, npages, gate))
+    assert plan.frozen_pass.kernel.__name__ in launches
+    assert "trellis_kv_split_reduce_unrotate_kernel" in launches
+    assert ("trellis_kv_split_reduce_stage1_kernel" in launches) == (
+        plan.run_pre_reduce is not None
+    )
+    assert torch.equal(out_c, out)
+    assert torch.equal(lse_c, lse)
+
+    # Dynamic calls varying both npages value (empty upper chunks) and pt width reuse one graph.
+    npages_half = _i32([128], dev)
+    pt_half = torch.arange(128, dtype=_I32, device=dev).unsqueeze(0)
+    for pt_arg in (pt, pt_half):
+        out_c2, lse_c2 = _compiled_attn(q, pt_arg, npages_half, gate)
+        out_e2, lse_e2 = _assert_parity(
+            q,
+            pool,
+            pt_arg,
+            npages_half,
+            tail_key=tk,
+            tail_value=tv,
+            tail_len=tlen,
+            attn_gate=gate,
+            check_lse_finite=True,
+        )
+        assert torch.equal(out_c2, out_e2)
+        assert torch.equal(lse_c2, lse_e2)
+    assert counter.frame_count == 1
 
 
 @pytest.mark.gpu

@@ -15,6 +15,7 @@ from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels._tuning_io import load_arch_tunings
 
 from .._tuning import (
+    ReduceConfig,
     ReduceRule,
     Rule,
     SparseUnionRule,
@@ -26,7 +27,7 @@ from .._tuning import (
     match_sparse_union,
     match_split_k_rule,
     validate_head_dim_rules,
-    validate_reduce_catchall,
+    validate_reduce_rules,
     validate_sparse_union_tuning,
     validate_tail_rules,
     wave_align_split_k,
@@ -39,7 +40,10 @@ AMD_SPARSE_UNION_HASH_CAP_64K = 8192
 AMD_SPARSE_UNION_HASH_MAX_UCAP_64K = 5120
 AMD_SPARSE_UNION_HASH_MAX_DUPS = 32
 AMD_SPARSE_UNION_HASH_WARPS = 16
+AMD_LAST_CTA_MIN_WARPS = 4
 _AMD_CUS_PER_WGP = 2
+_AMD_PREFILL_CU_TILES = 2
+_AMD_PREFILL_FULL_TILES = 4
 
 
 # ---------------------------------------------------------------------------
@@ -55,7 +59,7 @@ class AmdDecodeM0Config:
     warps: int
     tile: int
     ctas_per_wgp: int
-    max_splits: int = 128
+    max_splits: int = 512
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,20 +71,9 @@ class AmdPrefillM1Config:
     tile: int
     ctas_per_wgp: int
     max_splits: int = 64
-    min_tiles_per_cu_split: int = 2
-    min_tiles_per_full_split: int = 4
 
 
 type AmdFrozenConfig = AmdDecodeM0Config | AmdPrefillM1Config
-
-
-@dataclass(frozen=True, slots=True)
-class AmdReduceConfig:
-    """AMD Split-KV unrotate reduction kernel ``(BLOCK_S, num_warps)`` config."""
-
-    block_s: int
-    warps: int
-    last_cta_warps: int
 
 
 # ---------------------------------------------------------------------------
@@ -121,7 +114,7 @@ class AmdTailTuning:
 class AmdReduceTuning:
     """Split-KV reduction unrotate rule table."""
 
-    rules: tuple[ReduceRule[AmdReduceConfig], ...]
+    rules: tuple[ReduceRule, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -166,20 +159,8 @@ def resolve_arch_tuning(target: AcceleratorTarget) -> AmdArchTuning | None:
 
 
 # ---------------------------------------------------------------------------
-# AMD reduce selector and WGP-aligned Split-K wave math
+# AMD WGP-aligned Split-K wave math
 # ---------------------------------------------------------------------------
-
-
-def match_reduce_rule(
-    tuning: AmdReduceTuning,
-    *,
-    has_frozen: bool,
-    eff_split_k: int,
-    use_last_cta_quant: bool,
-) -> tuple[int, int]:
-    """Return ``(BLOCK_S, num_warps)`` matching ``eff_split_k`` and ``use_last_cta_quant``."""
-    cfg = match_split_k_rule(tuning.rules, has_frozen=has_frozen, split_k=eff_split_k)
-    return cfg.block_s, cfg.last_cta_warps if use_last_cta_quant else cfg.warps
 
 
 def select_split_k(
@@ -195,13 +176,13 @@ def select_split_k(
     target_ctas = max(1, num_wgps * frozen.ctas_per_wgp)
     desired_splits: int | None = None
     if isinstance(frozen, AmdPrefillM1Config) and base_ctas > 0:
-        one_per_cu = max(1, num_wgps * _AMD_CUS_PER_WGP)
+        cu_ctas = max(1, num_wgps * _AMD_CUS_PER_WGP)
         splits_for_cu = min(
-            max(1, total_tiles // frozen.min_tiles_per_cu_split),
-            max(1, one_per_cu // base_ctas),
+            max(1, total_tiles // _AMD_PREFILL_CU_TILES),
+            max(1, cu_ctas // base_ctas),
         )
         splits_for_full = min(
-            max(1, total_tiles // frozen.min_tiles_per_full_split),
+            max(1, total_tiles // _AMD_PREFILL_FULL_TILES),
             max(1, target_ctas // base_ctas),
         )
         desired_splits = max(splits_for_cu, splits_for_full)
@@ -232,13 +213,7 @@ def _validate_amd_frozen(tuning: AmdFrozenTuning) -> None:
             if isinstance(cfg, AmdDecodeM0Config):
                 if cfg.bm != 16 or cfg.tile != 32 or cfg.warps != d // 128:
                     raise ValueError(f"Invalid AMD AmdDecodeM0Config for d={d}: {cfg}")
-            elif (
-                cfg.bm not in (64, 128, 256)
-                or cfg.tile != 64
-                or cfg.warps != cfg.bm // 16
-                or cfg.min_tiles_per_cu_split < 1
-                or cfg.min_tiles_per_full_split < 1
-            ):
+            elif cfg.bm not in (64, 128, 256) or cfg.tile != 64 or cfg.warps != cfg.bm // 16:
                 raise ValueError(f"Invalid AMD AmdPrefillM1Config for d={d}: {cfg}")
 
 
@@ -248,15 +223,7 @@ def _validate_amd_tail_and_reduce(tail: AmdTailTuning, reduce: AmdReduceTuning) 
     if tail.ctas_per_wgp < 1 or tail.max_splits < 1:
         raise ValueError("tail.ctas_per_wgp and tail.max_splits must be >= 1")
     validate_tail_rules(tail.rules, vendor="AMD")
-    validate_reduce_catchall(reduce.rules)
-    for r in reduce.rules:
-        rc = r.cfg
-        if (
-            not is_power_of_2(rc.block_s)
-            or not is_power_of_2(rc.warps)
-            or not is_power_of_2(rc.last_cta_warps)
-        ):
-            raise ValueError(f"Invalid AMD AmdReduceConfig: {rc}")
+    validate_reduce_rules(reduce.rules, vendor="AMD", max_warps=16)
 
 
 def validate_tuning(tuning: AmdArchTuning, *, arch: str | None = None) -> None:
@@ -283,6 +250,7 @@ def validate_tuning(tuning: AmdArchTuning, *, arch: str | None = None) -> None:
 
 
 __all__ = [
+    "AMD_LAST_CTA_MIN_WARPS",
     "AMD_SPARSE_UNION_HASH_CAP_32K",
     "AMD_SPARSE_UNION_HASH_CAP_64K",
     "AMD_SPARSE_UNION_HASH_MAX_DUPS",
@@ -300,18 +268,18 @@ __all__ = [
     "AmdFrozenTuning",
     "AmdPrefillM1Config",
     "AmdQuantTuning",
-    "AmdReduceConfig",
     "AmdReduceTuning",
     "AmdTailTuning",
+    "ReduceConfig",
     "ReduceRule",
     "Rule",
     "SparseUnionRule",
     "SparseUnionTuning",
     "TailConfig",
     "clamp_sparse_union",
-    "match_reduce_rule",
     "match_rule",
     "match_sparse_union",
+    "match_split_k_rule",
     "resolve_arch_tuning",
     "select_split_k",
     "validate_tuning",

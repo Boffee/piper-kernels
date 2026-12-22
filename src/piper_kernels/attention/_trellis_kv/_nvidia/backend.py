@@ -45,7 +45,7 @@ from .tuning import (
     NvidiaPrefillM1Config,
     NvidiaPrefillM1WSConfig,
     match_encoder_rule,
-    match_reduce_rule,
+    match_split_k_rule,
     resolve_arch_tuning,
     select_split_k,
 )
@@ -330,10 +330,10 @@ class NvidiaBackend:
         reduce_split_k = (
             cdiv(eff_split_k, arch.reduce.stage1_chunk_s) if needs_stage1 else eff_split_k
         )
-        reduce_cfg = match_reduce_rule(
-            arch.reduce,
+        reduce_cfg = match_split_k_rule(
+            arch.reduce.rules,
             has_frozen=inp.has_frozen,
-            reduce_split_k=reduce_split_k,
+            split_k=reduce_split_k,
         )
 
         prep_kw, frozen_pdl_kw, tail_kw, reduce_kw = _build_pdl_kwargs(

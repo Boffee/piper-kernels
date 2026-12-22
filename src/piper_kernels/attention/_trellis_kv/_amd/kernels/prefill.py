@@ -414,7 +414,9 @@ def trellis_kv_prefill_m1_amd_kernel(  # noqa: C901 - multi-mode Gluon prefill k
     v_lds_off: gl.constexpr = kv_bytes if disjoint_kv else 0
     meta_base_off: gl.constexpr = (kv_bytes * 2) if disjoint_kv else kv_bytes
     smem_words: gl.constexpr = 16384 if (head_dim == 256 and disjoint_kv) else 8192
-    q_in_reg: gl.constexpr = (head_dim == 128) or ((block_m == 256) and (not has_window))
+    q_in_reg: gl.constexpr = (head_dim == 128) or (
+        (block_m == 256) and (not has_window) and (k_bpw == 4) and (v_bpw == 4)
+    )
     use_b128_k4: gl.constexpr = (k_bpw == 4) and (n_kp_per_warp >= 2)
     use_b128_v4: gl.constexpr = (v_bpw == 4) and (n_kp_per_warp >= 2)
     fast_prefetch: gl.constexpr = is_sparse and has_page_table and (not has_sparse_window)

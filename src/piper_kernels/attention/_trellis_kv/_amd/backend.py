@@ -27,6 +27,7 @@ from .kernels import (
 )
 from .launch import AmdEncoderLaunch, launch_viterbi_encode
 from .tuning import (
+    AMD_LAST_CTA_MIN_WARPS,
     AMD_SPARSE_UNION_HASH_CAP_32K,
     AMD_SPARSE_UNION_HASH_CAP_64K,
     AMD_SPARSE_UNION_HASH_MAX_DUPS,
@@ -37,7 +38,7 @@ from .tuning import (
     AmdEncoderTuning,
     AmdFrozenConfig,
     AmdPrefillM1Config,
-    match_reduce_rule,
+    match_split_k_rule,
     resolve_arch_tuning,
     select_split_k,
 )
@@ -236,11 +237,15 @@ class AmdBackend:
         use_last_cta_quant = inp.needs_rot_buf and (
             prep.base.total_tokens <= arch.quant.last_cta_max_tokens
         )
-        reduce_block_s, reduce_num_warps = match_reduce_rule(
-            arch.reduce,
+        reduce_cfg = match_split_k_rule(
+            arch.reduce.rules,
             has_frozen=inp.has_frozen,
-            eff_split_k=eff_split_k,
-            use_last_cta_quant=use_last_cta_quant,
+            split_k=eff_split_k,
+        )
+        reduce_num_warps = (
+            max(AMD_LAST_CTA_MIN_WARPS, reduce_cfg.warps)
+            if use_last_cta_quant
+            else reduce_cfg.warps
         )
         hash_union = (
             (
@@ -260,7 +265,7 @@ class AmdBackend:
                 _frozen_pass(prep.fallback_cfg) if prep.fallback_cfg is not None else None
             ),
             hash_union=hash_union,
-            reduce_block_s=reduce_block_s,
+            reduce_block_s=reduce_cfg.block_s,
             reduce_num_warps=reduce_num_warps,
             use_last_cta_quant=use_last_cta_quant,
             tail_kwargs=_LDS_FENCE_OPTS,
