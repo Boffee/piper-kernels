@@ -39,7 +39,9 @@ from piper_kernels.ops._sampling.kernels import (
     sampling_verify_fallback_sample_kernel,
     sampling_verify_fallback_thresholds_kernel,
     sampling_vocab_compact_kernel,
+    sampling_vocab_reduce_kernel,
     sampling_vocab_stats_kernel,
+    sampling_vocab_top64_kernel,
 )
 
 # Canonical Triton parameter types shared across sampling/topk/verify kernels.
@@ -47,6 +49,7 @@ _PARAM_TYPES: dict[str, str] = {
     "logits_ptr": "*bf16",
     "out_vals_ptr": "*bf16",
     "draft_tokens_ptr": "*i64",
+    "draft_prob_indices_ptr": "*i64",
     "out_ids_ptr": "*i64",
     "out_tokens_ptr": "*i64",
     "next_token_ptr": "*i64",
@@ -70,7 +73,9 @@ _PARAM_TYPES: dict[str, str] = {
     "gmax_ptr": "*fp32",
     "gsum_ptr": "*fp32",
     "top_probs_ptr": "*fp32",
+    "top_q_ptr": "*fp32",
     "p_draft_ptr": "*fp32",
+    "q_draft_ptr": "*fp32",
     "fb_f32_ptr": "*fp32",
     "fb_res_mass_ptr": "*fp32",
     "res_scale_ptr": "*fp32",
@@ -91,6 +96,7 @@ _PARAM_TYPES: dict[str, str] = {
     "vocab_size": "i32",
     "num_chunks": "i32",
     "num_draft": "i32",
+    "num_cand": "i32",
     "k": "i32",
     "ctrl_row_mask": "i32",
     "topk_default": "i64",
@@ -142,6 +148,84 @@ def _build_source(
         else:
             sig[name] = _PARAM_TYPES[name]
     return ASTSource(fn=fn, signature=sig, constexprs=consts)
+
+
+def _verify_reduce_and_top64_cases(
+    reduce_opts: dict[str, object],
+) -> list[tuple[str, ASTSource, dict[str, object]]]:
+    """Build compile cases for verify-mode ``vocab_reduce`` and ``vocab_top64`` (dense & sparse)."""
+    cases: list[tuple[str, ASTSource, dict[str, object]]] = []
+    common_reduce = (
+        "valid_len_ptr",
+        "temp_ptr",
+        "topk_ptr",
+        "topp_ptr",
+        "minp_ptr",
+        "out_ids_ptr",
+        "out_probs_ptr",
+    )
+    common_top64 = (
+        "valid_len_ptr",
+        "topk_ptr",
+        "topp_ptr",
+        "minp_ptr",
+        "seed_ptr",
+        "pos_ptr",
+        "out_ids_ptr",
+        "out_probs_ptr",
+    )
+    for suffix, dp_mode in (("none", 0), ("dense", 1), ("sparse", 2)):
+        extra_none = (
+            ("draft_probs_ptr", "draft_prob_indices_ptr", "q_draft_ptr", "top_q_ptr")
+            if dp_mode == 0
+            else (("draft_prob_indices_ptr",) if dp_mode == 1 else ())
+        )
+        reduce_none = (*common_reduce, *extra_none)
+        top64_none = (
+            *common_top64,
+            *(p for p in extra_none if p != "q_draft_ptr"),
+        )
+        cases.append(
+            (
+                f"vocab_reduce_verify_{suffix}",
+                _build_source(
+                    sampling_vocab_reduce_kernel,
+                    {
+                        "is_verify": True,
+                        "draft_probs_mode": dp_mode,
+                        "has_valid_len": False,
+                        "need_stochastic": True,
+                        "need_sum_exp": True,
+                        "fast_k": FAST_TOP_K,
+                        "compact_cap": COMPACT_CAP,
+                        "hist_bins": HIST_BINS,
+                        "bin_scale": HIST_BIN_SCALE,
+                        "max_chunks": MAX_VOCAB_CHUNKS,
+                        "chunk_tile": REDUCE_CHUNK_TILE,
+                    },
+                    none_ptrs=reduce_none,
+                ),
+                reduce_opts,
+            )
+        )
+        cases.append(
+            (
+                f"vocab_top64_verify_{suffix}",
+                _build_source(
+                    sampling_vocab_top64_kernel,
+                    {
+                        "is_verify": True,
+                        "draft_probs_mode": dp_mode,
+                        "has_valid_len": False,
+                        "fast_k": FAST_TOP_K,
+                        "compact_cap": COMPACT_CAP,
+                    },
+                    none_ptrs=top64_none,
+                ),
+                reduce_opts,
+            )
+        )
+    return cases
 
 
 def _sampling_kernel_cases(
@@ -324,27 +408,39 @@ def _sampling_kernel_cases(
         fallback_opts,
         none_ptrs=(*_COMMON_OPTIONAL_STEP_PTRS, "topk_ptr"),
     )
-    _add_xform(
-        "verify_block_residual_fallback",
-        sampling_verify_block_residual_fallback_kernel,
-        step_consts,
-        fallback_opts,
-        none_ptrs=_COMMON_OPTIONAL_STEP_PTRS,
-    )
+    cases.extend(_verify_reduce_and_top64_cases(reduce_opts))
+
+    for label, dp_mode in (
+        ("verify_block_residual_fallback", 1),
+        ("verify_block_residual_fallback_sparse", 2),
+    ):
+        none_br = (
+            (*_COMMON_OPTIONAL_STEP_PTRS, "draft_prob_indices_ptr")
+            if dp_mode == 1
+            else _COMMON_OPTIONAL_STEP_PTRS
+        )
+        _add_xform(
+            label,
+            sampling_verify_block_residual_fallback_kernel,
+            {**step_consts, "draft_probs_mode": dp_mode},
+            fallback_opts,
+            none_ptrs=none_br,
+        )
 
     for label, need_stoch, has_dp, block_v in (
         ("verify_accept_greedy", False, False, False),
         ("verify_accept_block_dirac", True, False, True),
-        ("verify_accept_block_dense", True, True, True),
+        ("verify_accept_block_draft_probs", True, True, True),
     ):
         none_ptrs: list[str] = ["valid_len_ptr", "temp_ptr", "seed_ptr", "pos_ptr"]
         if not need_stoch:
             none_ptrs.extend(
                 (
-                    "draft_probs_ptr",
                     "top_ids_ptr",
                     "top_probs_ptr",
+                    "top_q_ptr",
                     "p_draft_ptr",
+                    "q_draft_ptr",
                     "resolved_ptr",
                     "fb_res_mass_ptr",
                     "res_scale_ptr",
@@ -352,7 +448,7 @@ def _sampling_kernel_cases(
                 )
             )
         elif not has_dp:
-            none_ptrs.extend(("draft_probs_ptr", "fb_res_mass_ptr", "res_scale_ptr"))
+            none_ptrs.extend(("top_q_ptr", "q_draft_ptr", "fb_res_mass_ptr", "res_scale_ptr"))
         cases.append(
             (
                 label,
@@ -368,24 +464,28 @@ def _sampling_kernel_cases(
                     },
                     none_ptrs=tuple(none_ptrs),
                 ),
-                reduce_opts,
+                {"num_warps": 1},
             )
         )
 
-    for label, has_dp, xform_none in (
-        ("verify_fallback_sample_block_dirac", False, no_xform),
-        ("verify_fallback_sample_block_dense", True, no_xform),
-        ("verify_fallback_sample_block_dense_scale_softcap", True, ()),
+    for label, dp_mode, xform_none in (
+        ("verify_fallback_sample_block_dirac", 0, no_xform),
+        ("verify_fallback_sample_block_dense", 1, no_xform),
+        ("verify_fallback_sample_block_dense_scale_softcap", 1, ()),
+        ("verify_fallback_sample_block_sparse", 2, no_xform),
+        ("verify_fallback_sample_block_sparse_scale_softcap", 2, ()),
     ):
         none_5b = [*_COMMON_OPTIONAL_STEP_PTRS, "seed_ptr", "pos_ptr", *xform_none]
-        if not has_dp:
-            none_5b.extend(("draft_probs_ptr", "res_scale_ptr"))
+        if dp_mode == 0:
+            none_5b.extend(("draft_probs_ptr", "draft_prob_indices_ptr", "res_scale_ptr"))
+        elif dp_mode == 1:
+            none_5b.append("draft_prob_indices_ptr")
         cases.append(
             (
                 label,
                 _build_source(
                     sampling_verify_fallback_sample_kernel,
-                    {**step_consts, "has_draft_probs": has_dp, "block_verification": True},
+                    {**step_consts, "draft_probs_mode": dp_mode, "block_verification": True},
                     none_ptrs=tuple(none_5b),
                 ),
                 fallback_opts,
@@ -396,20 +496,28 @@ def _sampling_kernel_cases(
 
 
 _SM8X_COVERING_LABELS = (
-    # Covers every sampling kernel family on shared sm80/sm89 manual tuning (6 on sm80 + 6 on sm89).
+    # Covers every sampling kernel family on shared sm80/sm89 manual tuning.
     "topk_stats_hist=True_scale_softcap",
     "topk_reduce_k1=False",
     "topk_compact_scale_softcap",
     "topk_top64",
     "topk_fallback_scale_softcap",
     "vocab_stats_scale_softcap",
+    "vocab_reduce_verify_none",
+    "vocab_reduce_verify_dense",
+    "vocab_reduce_verify_sparse",
     "vocab_compact_scale_softcap",
+    "vocab_top64_verify_none",
+    "vocab_top64_verify_dense",
+    "vocab_top64_verify_sparse",
     "sample_fallback_scale_softcap",
     "verify_fallback_thresholds_scale_softcap",
     "verify_block_residual_fallback_scale_softcap",
-    "verify_accept_block_dense",
+    "verify_block_residual_fallback_sparse_scale_softcap",
+    "verify_accept_block_draft_probs",
     "verify_fallback_sample_block_dirac",
     "verify_fallback_sample_block_dense_scale_softcap",
+    "verify_fallback_sample_block_sparse_scale_softcap",
 )
 _ALL_SAMPLING_LABELS = tuple(
     label for label, _, _ in _sampling_kernel_cases(AcceleratorTarget("cuda", "sm120"))
@@ -465,16 +573,18 @@ def test_offline_sampling_amd_compile_zero_spills(label: str) -> None:
         for case_label, source, options in _sampling_kernel_cases(acc_target)
     }
     source, options = cases[label]
-    # Baseline verify_fallback_sample dense on gfx1201 has 2 SGPR spills (4 with block
-    # residual_scale, 6 with both logit_scale + logit_softcap); all other 22 kernels
-    # enforce 0 SGPR spills (and all 24 kernels enforce 0 VGPR / 0 scratch spills).
-    max_sgpr = (
-        6
-        if label == "verify_fallback_sample_block_dense_scale_softcap"
-        else 4
-        if label == "verify_fallback_sample_block_dense"
-        else 0
-    )
+    # Baseline verify_fallback_sample dense on gfx1201 has 4 SGPR spills (6 with both
+    # logit_scale + logit_softcap); sparse adds the per-tile candidate scan across both
+    # streaming CDF passes (22 / 26 SGPR-to-VGPR lane spills, still 0 VGPR / 0 scratch).
+    # All other sampling/verify kernels (including hot-path verify_accept_block_draft_probs
+    # and verify_block_residual_fallback_sparse) enforce 0 SGPR / 0 VGPR / 0 scratch spills.
+    max_sgpr_by_label = {
+        "verify_fallback_sample_block_dense": 4,
+        "verify_fallback_sample_block_dense_scale_softcap": 6,
+        "verify_fallback_sample_block_sparse": 22,
+        "verify_fallback_sample_block_sparse_scale_softcap": 26,
+    }
+    max_sgpr = max_sgpr_by_label.get(label, 0)
     compile_and_assert_zero_spills(
         source,
         target,

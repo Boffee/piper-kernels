@@ -164,6 +164,89 @@ def _load_draft_id_i32(draft_row_ptr, idx, vocab_size):
 
 
 @triton.jit
+def _resolve_draft_prob_row_ptrs(
+    draft_probs_ptr,
+    draft_prob_indices_ptr,
+    b_i64,
+    step_i64,
+    stride_dp_b,
+    stride_dp_k,
+    stride_dpi_b,
+    stride_dpi_k,
+    draft_probs_mode: tl.constexpr,
+):
+    """Resolve ``(dp_row_ptr, dpi_row_ptr)`` for an active dense (1) or sparse (2) row."""
+    dp_row_ptr = draft_probs_ptr + b_i64 * stride_dp_b + step_i64 * stride_dp_k
+    dpi_row_ptr = (
+        draft_prob_indices_ptr + b_i64 * stride_dpi_b + step_i64 * stride_dpi_k
+        if draft_probs_mode == 2
+        else dp_row_ptr
+    )
+    return dp_row_ptr, dpi_row_ptr
+
+
+@triton.jit
+def _load_draft_prob_i32(
+    dp_row_ptr,
+    dpi_row_ptr,
+    tok_i32,
+    num_cand,
+    draft_probs_mode: tl.constexpr,
+    sparse_block: tl.constexpr = 64,
+):
+    """Load non-negative ``q(tok_i32)`` from a dense or sparse row (``0.0`` if ``tok_i32 < 0``)."""
+    if draft_probs_mode == 1:
+        tok_ok = tok_i32 >= 0
+        safe_tok = tl.where(tok_ok, tok_i32.to(tl.int64), 0)
+        q_raw = tl.load(dp_row_ptr + safe_tok, mask=tok_ok, other=0.0).to(tl.float32)
+        return tl.maximum(q_raw, 0.0)
+    else:
+        q_acc = tl.cast(0.0, tl.float32)
+        if tok_i32 >= 0:
+            tok_i64 = tok_i32.to(tl.int64)
+            for c0 in range(0, num_cand, sparse_block):
+                offs_c = c0 + tl.arange(0, sparse_block)
+                c_valid = offs_c < num_cand
+                c_ids = tl.load(dpi_row_ptr + offs_c.to(tl.int64), mask=c_valid, other=-1).to(
+                    tl.int64
+                )
+                c_match = c_valid & (c_ids == tok_i64)
+                c_q = tl.load(dp_row_ptr + offs_c.to(tl.int64), mask=c_match, other=0.0).to(
+                    tl.float32
+                )
+                q_acc += tl.sum(tl.maximum(c_q, 0.0), axis=0)
+        return q_acc
+
+
+@triton.jit
+def _load_top64_draft_probs(
+    dp_row_ptr,
+    dpi_row_ptr,
+    ids_64,
+    active,
+    vocab_size,
+    num_cand,
+    draft_probs_mode: tl.constexpr,
+    fast_k: tl.constexpr,
+):
+    """Load non-negative ``q`` for active top-64 lanes from a dense or sparse row."""
+    if draft_probs_mode == 1:
+        safe_ids = tl.where(active, ids_64.to(tl.int64), 0)
+        return tl.maximum(
+            tl.load(dp_row_ptr + safe_ids, mask=active, other=0.0).to(tl.float32),
+            0.0,
+        )
+    else:
+        q_64 = tl.zeros([fast_k], dtype=tl.float32)
+        for c in range(num_cand):
+            c_id = tl.load(dpi_row_ptr + c).to(tl.int64)
+            c_q = tl.maximum(tl.load(dp_row_ptr + c).to(tl.float32), 0.0)
+            c_ok = (c_id >= 0) & (c_id < vocab_size)
+            q_64 += tl.where(active & c_ok & (ids_64 == c_id.to(tl.int32)), c_q, 0.0)
+        return q_64
+
+
+@triton.jit
 def _resolve_seq_len(valid_len_ptr, b_i64, num_draft, has_valid_len: tl.constexpr):
     """Resolve per-sequence draft length clamped to ``[-1, num_draft]`` before narrowing."""
     if has_valid_len:

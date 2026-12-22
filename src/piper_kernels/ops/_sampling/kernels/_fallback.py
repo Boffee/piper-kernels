@@ -657,7 +657,7 @@ def _load_fallback_weight_tile(
     tile_max = tl.max(z_2d)
     if (tile_max == -float("inf")) | (tile_max < min_keep_f):
         return (
-            tl.zeros([block_v], dtype=tl.int1),
+            tl.cast(0, tl.int1),
             tl.zeros([block_v], dtype=tl.float32),
             offs,
             valid,
@@ -665,7 +665,7 @@ def _load_fallback_weight_tile(
             eq_p_seen,
         )
     z = tl.reshape(z_2d, [block_v])
-    keep, w_tile, eq_k_seen, eq_p_seen = _fallback_tile_keep_mask(
+    _keep, w_tile, eq_k_seen, eq_p_seen = _fallback_tile_keep_mask(
         z,
         offs,
         valid,
@@ -681,7 +681,45 @@ def _load_fallback_weight_tile(
         eq_k_seen,
         eq_p_seen,
     )
-    return keep, w_tile, offs, valid, eq_k_seen, eq_p_seen
+    return tl.max(w_tile) > 0.0, w_tile, offs, valid, eq_k_seen, eq_p_seen
+
+
+@triton.jit
+def _apply_draft_prob_residual_tile(
+    p_tile,
+    offs,
+    valid,
+    tile_idx,
+    vocab_size,
+    tile_nonempty,
+    dp_row_ptr,
+    dpi_row_ptr,
+    num_cand,
+    scale,
+    draft_probs_mode: tl.constexpr,
+    block_v: tl.constexpr,
+    use_scale: tl.constexpr = True,
+):
+    """Compute ``max(0, scale * p_tile - q_tile)`` for one vocab tile (dense or sparse)."""
+    scaled_p = scale * p_tile if use_scale else p_tile
+    if draft_probs_mode == 1:
+        q_tile = tl.load(dp_row_ptr + offs.to(tl.int64), mask=valid, other=0.0).to(tl.float32)
+        return tl.maximum(scaled_p - tl.maximum(q_tile, 0.0), 0.0)
+    else:
+        # Sparse mode (draft_probs_mode == 2): accumulate candidates in [tile_lo, tile_hi).
+        # Skip candidate scan on empty tiles (eff_cand=0) without adding a nested branch.
+        q_tile = tl.zeros([block_v], dtype=tl.float32)
+        # Keep tile_lo/tile_hi in int32 (matching vocab_size/offs); widening to
+        # int64 registers across the loop pushes sm120 into an 8-byte spill.
+        tile_lo = tile_idx * block_v
+        tile_hi = tl.minimum(tile_lo + block_v, vocab_size)
+        eff_cand = tl.where(tile_nonempty, num_cand, 0)
+        for c in range(eff_cand):
+            c_id = tl.load(dpi_row_ptr + c).to(tl.int64)
+            if (c_id >= tile_lo) & (c_id < tile_hi):
+                c_q = tl.maximum(tl.load(dp_row_ptr + c).to(tl.float32), 0.0)
+                q_tile += tl.where(offs == c_id.to(tl.int32), c_q, 0.0)
+        return tl.maximum(scaled_p - q_tile, 0.0)
 
 
 @triton.jit
@@ -689,13 +727,19 @@ def _verify_tile_weights(
     w_raw,
     offs,
     valid,
+    tile_idx,
+    vocab_size,
+    tile_nonempty,
     dp_row_ptr,
+    dpi_row_ptr,
+    num_cand,
     dt_rej,
     inv_surv,
     use_p_only,
     residual_scale,
     is_verify: tl.constexpr,
-    has_draft_probs: tl.constexpr,
+    draft_probs_mode: tl.constexpr,
+    block_v: tl.constexpr,
     use_block_scale: tl.constexpr = False,
 ):
     """Map raw survivor weights to target or verify residual weights for one vocab tile."""
@@ -704,10 +748,22 @@ def _verify_tile_weights(
     p_tile = w_raw * inv_surv
     if use_p_only:
         return p_tile
-    if has_draft_probs:
-        q_tile = tl.load(dp_row_ptr + offs.to(tl.int64), mask=valid, other=0.0).to(tl.float32)
-        scaled_p = residual_scale * p_tile if use_block_scale else p_tile
-        return tl.maximum(scaled_p - tl.maximum(q_tile, 0.0), 0.0)
+    if draft_probs_mode != 0:
+        return _apply_draft_prob_residual_tile(
+            p_tile,
+            offs,
+            valid,
+            tile_idx,
+            vocab_size,
+            tile_nonempty,
+            dp_row_ptr,
+            dpi_row_ptr,
+            num_cand,
+            residual_scale,
+            draft_probs_mode=draft_probs_mode,
+            block_v=block_v,
+            use_scale=use_block_scale,
+        )
     return tl.where(offs == dt_rej, 0.0, p_tile)
 
 
@@ -718,7 +774,9 @@ def _stream_fallback_cdf_sample(
     state_row_ptr,
     draft_row_ptr,
     dp_row_ptr,
+    dpi_row_ptr,
     vocab_size,
+    num_cand,
     slot_active,
     step_j,
     dt_rej,
@@ -742,7 +800,7 @@ def _stream_fallback_cdf_sample(
     u_samp,
     residual_scale,
     is_verify: tl.constexpr,
-    has_draft_probs: tl.constexpr,
+    draft_probs_mode: tl.constexpr,
     has_bitmask: tl.constexpr,
     penalty_state_mode: tl.constexpr,
     block_v: tl.constexpr,
@@ -757,7 +815,7 @@ def _stream_fallback_cdf_sample(
     eq_p_seen = tl.cast(0, tl.int64)
 
     for tile_idx in range(total_tiles):
-        _keep, w_raw, offs, valid, eq_k_seen, eq_p_seen = _load_fallback_weight_tile(
+        tile_nonempty, w_raw, offs, valid, eq_k_seen, eq_p_seen = _load_fallback_weight_tile(
             logits_row_ptr,
             bitmask_row_ptr,
             state_row_ptr,
@@ -792,13 +850,19 @@ def _stream_fallback_cdf_sample(
             w_raw,
             offs,
             valid,
+            tile_idx,
+            vocab_size,
+            tile_nonempty,
             dp_row_ptr,
+            dpi_row_ptr,
+            num_cand,
             dt_rej,
             inv_surv,
             use_p_only,
             residual_scale,
             is_verify=is_verify,
-            has_draft_probs=has_draft_probs,
+            draft_probs_mode=draft_probs_mode,
+            block_v=block_v,
             use_block_scale=use_block_scale,
         )
 
@@ -831,7 +895,7 @@ def _stream_fallback_cdf_sample(
 
     for tile_idx in range(total_tiles):
         if not found:
-            _keep_b, w_raw, offs, valid, eq_k_seen, eq_p_seen = _load_fallback_weight_tile(
+            tile_nonempty, w_raw, offs, valid, eq_k_seen, eq_p_seen = _load_fallback_weight_tile(
                 logits_row_ptr,
                 bitmask_row_ptr,
                 state_row_ptr,
@@ -866,13 +930,19 @@ def _stream_fallback_cdf_sample(
                 w_raw,
                 offs,
                 valid,
+                tile_idx,
+                vocab_size,
+                tile_nonempty,
                 dp_row_ptr,
+                dpi_row_ptr,
+                num_cand,
                 dt_rej,
                 inv_surv,
                 eff_p_only,
                 residual_scale,
                 is_verify=is_verify,
-                has_draft_probs=has_draft_probs,
+                draft_probs_mode=draft_probs_mode,
+                block_v=block_v,
                 use_block_scale=use_block_scale,
             )
 

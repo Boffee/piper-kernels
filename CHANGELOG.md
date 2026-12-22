@@ -7,6 +7,12 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Added
 
+- `piper_kernels.ops`: added optional sparse candidate probability support to `speculative_verify`
+  (`piper_kernels::speculative_verify`) via `draft_prob_indices` (`int32`/`int64[B, K, C]`,
+  `C >= 1`) paired with compact `draft_probs` (`[B, K, C]`), enabling zero-glue handoff from
+  `candidate_selector(..., return_probs=True)` or `vocab_topk` across both Leviathan/Chen and
+  Block Verification (fast top-64 and exact radix fallback paths) without materializing a dense
+  `[B, K, V]` probability buffer.
 - `piper_kernels.ops`: added optional `prepare_for=` to `grouped_dynamic_conv1d`
   (`piper_kernels::grouped_dynamic_conv1d` and `piper_kernels::grouped_dynamic_conv1d_residual_`,
   whose low-level `custom_op` schemas now return `(out, scale)` while public

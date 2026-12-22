@@ -449,6 +449,7 @@ def validate_speculative_verify(  # noqa: PLR0913
     draft_tokens: torch.Tensor,
     draft_probs: torch.Tensor | None,
     *,
+    draft_prob_indices: torch.Tensor | None = None,
     valid_len: torch.Tensor | None,
     logit_offsets: torch.Tensor | None,
     temperature: float | torch.Tensor,
@@ -510,13 +511,35 @@ def validate_speculative_verify(  # noqa: PLR0913
         bitmask_leading = (target_logits.shape[0],)
     require_int_in_range(vocab_size, name="target_logits vocab_size", minimum=1, allow_symint=True)
 
+    expected_dp_last = vocab_size
+    if draft_prob_indices is not None:
+        if draft_probs is None:
+            raise ValueError("draft_prob_indices requires draft_probs")
+        draft_prob_indices = _require_tensor(
+            draft_prob_indices,
+            name="draft_prob_indices",
+            device=device,
+            dtypes=_INT_DTYPES,
+            ndim=3,
+        )
+        if draft_prob_indices.shape[0] != batch_size or draft_prob_indices.shape[1] != num_draft:
+            raise ValueError(
+                f"draft_prob_indices must have shape ({batch_size}, {num_draft}, C), "
+                f"got {tuple(draft_prob_indices.shape)}"
+            )
+        expected_dp_last = require_int_in_range(
+            draft_prob_indices.shape[2],
+            name="draft_prob_indices candidate dimension",
+            minimum=1,
+            allow_symint=True,
+        )
     if draft_probs is not None:
         _require_tensor(
             draft_probs,
             name="draft_probs",
             device=device,
             dtypes=_FLOAT_DTYPES,
-            shapes=((batch_size, num_draft, vocab_size),),
+            shapes=((batch_size, num_draft, expected_dp_last),),
         )
     if valid_len is not None:
         _require_tensor(
