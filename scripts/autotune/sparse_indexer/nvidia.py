@@ -27,7 +27,7 @@ _NV_SCORE_WORKLOADS: tuple[SparseIndexerWorkloadSpec, ...] = (
 
 _NV_RADIX_WORKLOADS: tuple[SparseIndexerWorkloadSpec, ...] = (
     SparseIndexerWorkloadSpec(
-        batch=1, seq_q=1, k_blocks=8192, h_idx=4, d_idx=64, top_k=128, is_int8=True
+        batch=1, seq_q=1, k_blocks=16384, h_idx=4, d_idx=64, top_k=128, is_int8=True
     ),
     SparseIndexerWorkloadSpec(
         batch=1, seq_q=1, k_blocks=32768, h_idx=4, d_idx=128, top_k=256, is_int8=True
@@ -85,7 +85,7 @@ SCORE = _NV.register_field_stage(
 RADIX = _NV.register_field_stage(
     stage_id="sparse_indexer.radix",
     description=(
-        "Tune NVIDIA radix top-k cutoffs, SM split multipliers, fused decode score+hist "
+        "Tune NVIDIA radix top-k SM split multipliers, fused decode score+hist "
         "block size/waves, histogram bits, and parallel stage warps."
     ),
     patch_field="radix",
@@ -93,7 +93,6 @@ RADIX = _NV.register_field_stage(
         CandidateFamily(
             nv_tuning.NvidiaRadixConfig,
             axes={
-                "small_rows_single_tile_max_k": (4096, 8192),
                 "small_rows_block_n": (1024, 2048),
                 "split_ctas_per_sm": (4, 6, 8),
                 "fused_wave_mult": (1, 2, 4),
@@ -111,7 +110,6 @@ RADIX = _NV.register_field_stage(
         ),
     ),
     spill_key=lambda _s, c: (
-        c.small_rows_single_tile_max_k,
         c.small_rows_block_n,
         c.fused_score_hist_block_k,
         c.hist_warps,

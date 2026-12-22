@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from typing import Any
 
@@ -13,6 +14,7 @@ from _compile_resources import (
     hip_target,
 )
 from triton.backends.compiler import GPUTarget
+from triton.compiler import CompiledKernel
 
 from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
 from piper_kernels._triton.compiler import build_kernel_source
@@ -74,9 +76,9 @@ def _compile_zero_spills(
     align_ptrs: bool = False,
     div16_ints: tuple[str, ...] = (),
     is_gluon: bool = False,
-) -> None:
+) -> CompiledKernel:
     is_hip = target.backend == "hip"
-    compile_and_assert_zero_spills(
+    return compile_and_assert_zero_spills(
         build_kernel_source(
             kernel,
             constexprs=dict(constexprs),
@@ -278,21 +280,45 @@ def test_amd_radix_single_tile_compiles_zero_spills(
     """Verify AMD RDNA4 LDS-atomic single-tile 8-bit radix compiles with 0 VGPR/SGPR spills."""
     plan = _amd_radix_plan(arch, num_wgps, top_k=128, k_blocks=k_blocks)
     assert plan.use_parallel_hist is False
-    assert plan.single_cta_block_n == k_blocks
+    assert plan.block_n == k_blocks
     _compile_zero_spills(
         sparse_indexer_radix_single_tile_kernel,
         {
             "has_q_offsets": True,
             "has_num_key_blocks": True,
             "store_open_tail": True,
-            "block_n": plan.single_cta_block_n,
+            "block_n": plan.block_n,
             "use_pdl": False,
         },
         hip_target(arch),
-        {"num_warps": plan.single_cta_warps, **_AMD_LDS_OPTS},
+        {"num_warps": plan.single_tile_warps, **_AMD_LDS_OPTS},
         align_ptrs=True,
         is_gluon=True,
-        context=f"{arch}-radix-1tile-bn{plan.single_cta_block_n}-w{plan.single_cta_warps}",
+        context=f"{arch}-radix-1tile-bn{plan.block_n}-w{plan.single_tile_warps}",
+    )
+
+
+@REQUIRES_LINUX_HIP
+def test_amd_radix_no_cand_finalize_compiles_zero_spills() -> None:
+    """Verify top_k>2048 no-cand-workspace finalize compiles 0-spill on RDNA4."""
+    target = hip_target("gfx1201")
+    _compile_zero_spills(
+        sparse_indexer_radix_finalize_kernel,
+        {
+            "has_q_offsets": True,
+            "has_num_key_blocks": True,
+            "store_open_tail": True,
+            "hist_bits": 11,
+            "block_n": 1024,
+            "reg_cap": 4096,
+            "top_k_pad": 16,
+            "has_cand_workspace": False,
+            "clear_hist": True,
+            "use_pdl": False,
+        },
+        target,
+        {"num_warps": 16},
+        context="gfx1201-finalize-no-cand-workspace",
     )
 
 
@@ -333,6 +359,7 @@ def test_amd_radix_finalize_compiles_zero_spills(
             "block_n": plan.finalize_block_n,
             "reg_cap": plan.finalize_reg_cap,
             "top_k_pad": top_k,
+            "has_cand_workspace": True,
             "clear_hist": clear_hist,
             "use_pdl": False,
         },
@@ -348,7 +375,9 @@ def test_amd_radix_finalize_compiles_zero_spills(
     ("arch", "use_pdl", "hist_bits", "hist_bn", "single_bn", "single_warps"),
     [
         pytest.param(80, False, 11, 2048, 8192, 16, id="sm80-hb11-1tile8k"),
+        pytest.param(80, False, 11, 2048, 16384, 16, id="sm80-hb11-1tile16k"),
         pytest.param(120, True, 11, 2048, 8192, 16, id="sm120-pdl-hb11-1tile8k"),
+        pytest.param(120, True, 11, 2048, 16384, 16, id="sm120-pdl-hb11-1tile16k"),
         pytest.param(120, True, 10, 1024, 4096, 8, id="sm120-pdl-hb10-1tile4k"),
     ],
 )
@@ -360,9 +389,9 @@ def test_nvidia_portable_lds_radix_kernels_compile_zero_spills(
     single_bn: int,
     single_warps: int,
 ) -> None:
-    """Verify portable LDS-atomic radix_hist and single_tile compile cleanly on CUDA targets."""
+    """Verify portable LDS-atomic radix_hist, 1-tile (up to 16K), and no-cand finalize on CUDA."""
     target = cuda_target(arch)
-    _compile_zero_spills(
+    hist_compiled = _compile_zero_spills(
         sparse_indexer_radix_hist_kernel,
         {
             "has_q_offsets": True,
@@ -377,6 +406,21 @@ def test_nvidia_portable_lds_radix_kernels_compile_zero_spills(
         is_gluon=True,
         context=f"sm{arch}-radix-hist-hb{hist_bits}-bn{hist_bn}",
     )
+    # Verify the post-zero barrier is hoisted out of the K-tile inner loop (0 in-loop bar.sync).
+    ptx_lines = hist_compiled.asm["ptx"].splitlines()
+    loop_headers = [
+        (i, m.group(1))
+        for i, line in enumerate(ptx_lines)
+        if "Inner Loop Header" in line and (m := re.match(r"^\s*(\$L__BB\w+):", line)) is not None
+    ]
+    assert loop_headers, f"expected inner K-tile loop header in sm{arch} radix_hist PTX"
+    for hdr_idx, label in loop_headers:
+        backedges = [
+            i for i in range(hdr_idx + 1, len(ptx_lines)) if f"bra \t{label};" in ptx_lines[i]
+        ]
+        assert backedges, f"missing backedge for {label} in sm{arch} radix_hist PTX"
+        loop_body = "\n".join(ptx_lines[hdr_idx : backedges[-1]])
+        assert "bar.sync" not in loop_body, f"unexpected in-loop bar.sync in {label}"
     _compile_zero_spills(
         sparse_indexer_radix_single_tile_kernel,
         {
@@ -392,3 +436,50 @@ def test_nvidia_portable_lds_radix_kernels_compile_zero_spills(
         is_gluon=True,
         context=f"sm{arch}-radix-1tile-bn{single_bn}-w{single_warps}",
     )
+    if single_bn == 16384:
+        _compile_zero_spills(
+            sparse_indexer_radix_finalize_kernel,
+            {
+                "has_q_offsets": True,
+                "has_num_key_blocks": True,
+                "store_open_tail": True,
+                "hist_bits": hist_bits,
+                "block_n": 1024,
+                "reg_cap": 4096,
+                "top_k_pad": 16,
+                "has_cand_workspace": False,
+                "clear_hist": False,
+                "use_pdl": use_pdl,
+            },
+            target,
+            {"num_warps": 8},
+            context=f"sm{arch}-finalize-no-cand-workspace",
+        )
+        block_h, block_d, d_chunks, num_warps, num_stages = fused_score_hist_launch_params(
+            4, 128, 128
+        )
+        score_hist_compiled = _compile_zero_spills(
+            sparse_indexer_score_hist_kernel,
+            {
+                "has_weights": True,
+                "has_q_offsets": True,
+                "has_num_key_blocks": True,
+                "exact_h": block_h == 4,
+                "exact_d": block_d * d_chunks == 128,
+                "hist_bits": hist_bits,
+                "block_h": block_h,
+                "block_k": 128,
+                "block_d": block_d,
+                "d_chunks": d_chunks,
+                "compute_hist": True,
+                "hist_block": 1024,
+                "wait_zero_pdl": use_pdl,
+                "use_pdl": use_pdl,
+            },
+            target,
+            {"num_warps": num_warps, "num_stages": num_stages},
+            context=f"sm{arch}-score-hist-fused-hb{hist_bits}",
+        )
+        score_ptx = score_hist_compiled.asm["ptx"]
+        assert "red.global.gpu.relaxed.add.u32" in score_ptx
+        assert "atom.global.gpu.acq_rel" not in score_ptx

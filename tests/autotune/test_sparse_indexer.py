@@ -134,7 +134,7 @@ def test_sparse_indexer_autotune_stages_distinguish_all_candidates(
 
         expected_counts = {
             id(nv_stages.SCORE): 96,
-            id(nv_stages.RADIX): 576,
+            id(nv_stages.RADIX): 288,
             id(nv_stages.USE_PDL): 2 if target.supports_pdl else 1,
             id(amd_stages.SCORE): 64,
             id(amd_stages.RADIX): 80,

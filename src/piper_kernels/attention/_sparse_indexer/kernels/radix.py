@@ -1,4 +1,4 @@
-"""Deterministic radix top-k selection kernels (short-fill, 2-pass 1-CTA, and parallel)."""
+"""Deterministic radix top-k selection kernels (short-fill, zero-hist, filter, and finalize)."""
 
 # Triton JIT kernels use untyped pointer and constexpr signatures not modeled by static type stubs.
 # pyright: reportArgumentType=false, reportAttributeAccessIssue=false, reportCallIssue=false, reportGeneralTypeIssues=false, reportIndexIssue=false, reportOperatorIssue=false, reportOptionalMemberAccess=false, reportUnboundVariable=false
@@ -10,7 +10,7 @@ import triton.language as tl
 
 from piper_kernels._triton.primitives import gdc_launch_dependents, gdc_wait
 
-from ._bounds import _as_i64, _load_row_bounds, _row_open_tail
+from ._bounds import _as_i64, _load_radix_row, _load_row_bounds, _row_open_tail
 
 _SORTABLE_ZERO_U32 = tl.constexpr(0x80000000)
 
@@ -60,25 +60,6 @@ def _select_histogram_bin(hist, remaining_k, num_bins: tl.constexpr, total=None)
 
 
 @triton.jit
-def _ordered_take_mask(u, in_b, threshold, tie_budget, done, ties_taken):
-    """Compute ascending-order top-k selection mask and updated tie counter."""
-    ties_taken = ties_taken + tl.zeros((), dtype=tl.int32)
-    if done != 0:
-        take = in_b & (u >= threshold)
-    else:
-        is_gt = in_b & (u > threshold)
-        is_eq = in_b & (u == threshold)
-        n_eq = tl.sum(is_eq.to(tl.int32), axis=0)
-        if n_eq > 0:
-            eq_rank = ties_taken + tl.cumsum(is_eq.to(tl.int32), axis=0)
-            take = is_gt | (is_eq & (eq_rank <= tie_budget))
-            ties_taken += n_eq
-        else:
-            take = is_gt
-    return take, ties_taken
-
-
-@triton.jit
 def _emit_short_row(row_out, b_start, visible, top_k, block_n: tl.constexpr):
     """Emit ``[b_start, ..., b_start + visible - 1]`` padded with ``-1`` to ``top_k``."""
     for off in range(0, top_k, block_n):
@@ -100,12 +81,10 @@ def _emit_ordered_topk(
     tie_budget,
     done,
     block_n: tl.constexpr,
-    row_ci=None,
-    has_cand_ids: tl.constexpr = False,
 ):
-    """Scan ordered ``row_u[b_start:b_end]`` (or compacted ``row_ci``) and emit top-k IDs."""
+    """Scan ordered ``row_u[b_start:b_end]`` and emit ascending top-k block IDs."""
     write_pos = 0
-    ties_taken = 0
+    ties_taken = tl.zeros((), dtype=tl.int32)
     aligned_start = (b_start // block_n) * block_n
     span = b_end - aligned_start
     for off in range(0, span, block_n):
@@ -113,17 +92,75 @@ def _emit_ordered_topk(
             k_idx = tl.multiple_of(aligned_start + off + tl.arange(0, block_n), 4)
             u = tl.load(row_u + k_idx, mask=k_idx < row_len, other=0)
             in_b = (k_idx >= b_start) & (k_idx < b_end)
-            take, ties_taken = _ordered_take_mask(u, in_b, threshold, tie_budget, done, ties_taken)
+            if done != 0:
+                take = in_b & (u >= threshold)
+            else:
+                is_gt = in_b & (u > threshold)
+                is_eq = in_b & (u == threshold)
+                n_eq = tl.sum(is_eq.to(tl.int32), axis=0)
+                if n_eq > 0:
+                    eq_rank = ties_taken + tl.cumsum(is_eq.to(tl.int32), axis=0)
+                    take = is_gt | (is_eq & (eq_rank <= tie_budget))
+                    ties_taken += n_eq
+                else:
+                    take = is_gt
             n_take = tl.sum(take.to(tl.int32), axis=0)
             if n_take > 0:
-                ids = (
-                    tl.load(row_ci + k_idx, mask=take, other=0)
-                    if has_cand_ids
-                    else k_idx.to(tl.int32)
-                )
                 out_slot = write_pos + tl.cumsum(take.to(tl.int32), axis=0) - 1
-                tl.store(row_out + out_slot, ids, mask=take & (out_slot < top_k))
+                tl.store(row_out + out_slot, k_idx.to(tl.int32), mask=take & (out_slot < top_k))
                 write_pos += n_take
+
+
+@triton.jit
+def _finalize_ordered_from_u(
+    row_u,
+    row_out,
+    b_start,
+    b_end,
+    k_blocks,
+    top_k,
+    win_bin,
+    n_greater,
+    win_count,
+    is_all_zero_win,
+    hist_bits: tl.constexpr,
+    block_n: tl.constexpr,
+):
+    """Resolve tail bits and emit ascending top-k IDs directly from ``row_u`` (0 cand workspace)."""
+    top_shift: tl.constexpr = 32 - hist_bits
+    if n_greater + win_count == top_k:
+        threshold = win_bin.to(tl.uint32) << top_shift
+        tie_budget = tl.zeros((), dtype=tl.int32)
+        done = tl.full((), 1, dtype=tl.int32)
+    elif is_all_zero_win:
+        threshold = tl.full((), _SORTABLE_ZERO_U32, dtype=tl.uint32)
+        tie_budget = (top_k - n_greater).to(tl.int32)
+        done = tl.zeros((), dtype=tl.int32)
+    else:
+        threshold, tie_budget, done = _radix_select_tail_bits(
+            row_u,
+            b_start,
+            b_end,
+            k_blocks,
+            top_k,
+            win_bin,
+            n_greater,
+            win_count,
+            hist_bits=hist_bits,
+            block_n=block_n,
+        )
+    _emit_ordered_topk(
+        row_u,
+        row_out,
+        b_start,
+        b_end,
+        k_blocks,
+        top_k,
+        threshold,
+        tie_budget,
+        done,
+        block_n=block_n,
+    )
 
 
 @triton.jit
@@ -416,227 +453,6 @@ def sparse_indexer_short_fill_kernel(
 
 
 @triton.jit
-def sparse_indexer_radix_1cta_kernel(
-    u_ptr,  # [B, Q_chunk, K_blocks] uint32
-    cand_u_ptr,  # [B * Q_chunk, cand_cap] uint32 (or dummy when cand_cap == 0)
-    cand_ids_ptr,  # [B * Q_chunk, cand_cap] int32 (or dummy when cand_cap == 0)
-    q_offsets_ptr,  # [B] int32 or dummy
-    num_key_blocks_ptr,  # [B] int32 or dummy
-    out_ids_ptr,  # [B, Q, top_k] int32
-    out_counts_ptr,  # [B, Q] int32
-    out_tail_starts_ptr,  # [B, Q] int32 or dummy
-    out_tail_lens_ptr,  # [B, Q] int32 or dummy
-    stride_ub,
-    stride_uq,
-    stride_cand_row,
-    stride_ob,
-    stride_oq,
-    stride_cb,
-    stride_cq,
-    q_start,
-    q_offset_scalar,
-    q_chunk,
-    k_blocks,
-    top_k,
-    cand_cap,
-    block_tokens,
-    window_left,
-    eff_right,
-    has_q_offsets: tl.constexpr,
-    has_num_key_blocks: tl.constexpr,
-    store_open_tail: tl.constexpr,
-    hist_bits: tl.constexpr,
-    block_n: tl.constexpr,
-    reg_cap: tl.constexpr,
-    use_pdl: tl.constexpr = False,
-):
-    """Single-CTA per-row 2-pass deterministic radix top-k for multi-tile rows.
-
-    Pass 0 builds a ``HIST_BITS``-bit histogram over ``row_u[b_start:b_end]`` and Pass 1 compacts
-    surviving ``(u >> TOP_SHIFT) >= win_bin`` entries in ascending ``k_idx`` order so tail-bit
-    resolution and tie-breaking need no ID pass or ``tl.sort``.
-    """
-    num_bins: tl.constexpr = 1 << hist_bits
-    top_shift: tl.constexpr = 32 - hist_bits
-    zero_bin: tl.constexpr = 1 << (hist_bits - 1)
-
-    row = tl.program_id(0)
-    pid_b = row // q_chunk
-    q_local = row % q_chunk
-    q_global = q_start + q_local
-
-    b_i64 = _as_i64(pid_b)
-    q_loc_i64 = _as_i64(q_local)
-    q_glob_i64 = _as_i64(q_global)
-
-    p_q, avail, b_start_i64, b_end_i64, visible_i64, complete_blocks = _load_row_bounds(
-        pid_b,
-        q_glob_i64,
-        q_offsets_ptr,
-        num_key_blocks_ptr,
-        q_offset_scalar,
-        k_blocks,
-        block_tokens,
-        window_left,
-        eff_right,
-        has_q_offsets=has_q_offsets,
-        has_num_key_blocks=has_num_key_blocks,
-    )
-
-    c_off = b_i64 * stride_cb + q_glob_i64 * stride_cq
-    if store_open_tail:
-        t_start, t_len = _row_open_tail(
-            p_q, avail, complete_blocks, block_tokens, window_left, eff_right
-        )
-        tl.store(out_tail_starts_ptr + c_off, t_start)
-        tl.store(out_tail_lens_ptr + c_off, t_len)
-
-    row_out = out_ids_ptr + b_i64 * stride_ob + q_glob_i64 * stride_oq
-    b_start = b_start_i64.to(tl.int32)
-    b_end = b_end_i64.to(tl.int32)
-    visible = visible_i64.to(tl.int32)
-
-    if visible <= top_k:
-        tl.store(out_counts_ptr + c_off, visible)
-        _emit_short_row(row_out, b_start, visible, top_k, block_n=block_n)
-        return
-
-    tl.store(out_counts_ptr + c_off, top_k)
-    row_u = u_ptr + b_i64 * stride_ub + q_loc_i64 * stride_uq
-    aligned_start = (b_start // block_n) * block_n
-
-    gdc_wait(use_pdl)
-
-    # Pass 0: top HIST_BITS histogram over [b_start, b_end) with 16-byte aligned loads.
-    span = b_end - aligned_start
-    hist0 = tl.zeros((num_bins,), dtype=tl.int32)
-    zero_cnt = tl.zeros((), dtype=tl.int32)
-    for off in range(0, span, block_n):
-        idx = tl.multiple_of(aligned_start + off + tl.arange(0, block_n), 4)
-        u = tl.load(row_u + idx, mask=idx < k_blocks, other=0)
-        in_b = (idx >= b_start) & (idx < b_end)
-        digit = (u >> top_shift).to(tl.int32)
-        hist0 += tl.histogram(digit, num_bins, mask=in_b)
-        zero_cnt += tl.sum((in_b & (u == _SORTABLE_ZERO_U32)).to(tl.int32), axis=0)
-
-    win_bin, n_greater, win_count = _select_histogram_bin(
-        hist0, top_k, num_bins=num_bins, total=visible
-    )
-    n_cands = n_greater + win_count
-    win_u32 = win_bin.to(tl.uint32)
-
-    # Exact fast exits (2 total scans of row_u, zero candidate workspace traffic).
-    if n_cands == top_k:
-        threshold = win_u32 << top_shift
-        _emit_ordered_topk(
-            row_u, row_out, b_start, b_end, k_blocks, top_k, threshold, 0, 1, block_n=block_n
-        )
-        return
-
-    if (win_bin == zero_bin) & (zero_cnt == win_count):
-        threshold = tl.full((), _SORTABLE_ZERO_U32, dtype=tl.uint32)
-        tie_budget = (top_k - n_greater).to(tl.int32)
-        _emit_ordered_topk(
-            row_u,
-            row_out,
-            b_start,
-            b_end,
-            k_blocks,
-            top_k,
-            threshold,
-            tie_budget,
-            0,
-            block_n=block_n,
-        )
-        return
-
-    if n_cands <= cand_cap:
-        row_cu = cand_u_ptr + row.to(tl.int64) * stride_cand_row
-        row_ci = cand_ids_ptr + row.to(tl.int64) * stride_cand_row
-        # Pass 1 (2nd and last full scan of row_u): compact >= win_bin in ascending k_idx order.
-        cand_pos = 0
-        for off in range(0, span, block_n):
-            idx = tl.multiple_of(aligned_start + off + tl.arange(0, block_n), 4)
-            u = tl.load(row_u + idx, mask=idx < k_blocks, other=0)
-            in_b = (idx >= b_start) & (idx < b_end)
-            keep = in_b & ((u >> top_shift) >= win_u32)
-            cnt = tl.sum(keep.to(tl.int32), axis=0)
-            if cnt > 0:
-                slot = cand_pos + tl.cumsum(keep.to(tl.int32), axis=0) - 1
-                m_c = keep & (slot < cand_cap)
-                tl.store(row_cu + slot, u, mask=m_c)
-                tl.store(row_ci + slot, idx.to(tl.int32), mask=m_c)
-                cand_pos += cnt
-
-        tl.debug_barrier()
-        if n_cands <= reg_cap:
-            c_offs = tl.arange(0, reg_cap)
-            c_mask = c_offs < n_cands
-            u_c = tl.load(row_cu + c_offs, mask=c_mask, other=0)
-            threshold, tie_budget, done = _inreg_select_tail_bits(
-                u_c, c_mask, top_k, win_bin, n_greater, win_count, hist_bits=hist_bits
-            )
-            take, _ = _ordered_take_mask(u_c, c_mask, threshold, tie_budget, done, 0)
-            cid = tl.load(row_ci + c_offs, mask=take, other=0)
-            out_slot = tl.cumsum(take.to(tl.int32), axis=0) - 1
-            tl.store(row_out + out_slot, cid, mask=take & (out_slot < top_k))
-            return
-
-        threshold, tie_budget, done = _radix_select_tail_bits(
-            row_cu,
-            0,
-            n_cands,
-            n_cands,
-            top_k,
-            win_bin,
-            n_greater,
-            win_count,
-            hist_bits=hist_bits,
-            block_n=reg_cap,
-        )
-        _emit_ordered_topk(
-            row_cu,
-            row_out,
-            0,
-            n_cands,
-            n_cands,
-            top_k,
-            threshold,
-            tie_budget,
-            done,
-            block_n=reg_cap,
-            row_ci=row_ci,
-            has_cand_ids=True,
-        )
-    else:
-        # Overflow / zero-workspace fallback: resolve tail bits on row_u in ascending order.
-        threshold, tie_budget, done = _radix_select_tail_bits(
-            row_u,
-            b_start,
-            b_end,
-            k_blocks,
-            top_k,
-            win_bin,
-            n_greater,
-            win_count,
-            hist_bits=hist_bits,
-            block_n=block_n,
-        )
-        _emit_ordered_topk(
-            row_u,
-            row_out,
-            b_start,
-            b_end,
-            k_blocks,
-            top_k,
-            threshold,
-            tie_budget,
-            done,
-            block_n=block_n,
-        )
-
-
-@triton.jit
 def sparse_indexer_radix_filter_kernel(
     u_ptr,  # [B, Q_chunk, K_blocks] uint32
     q_offsets_ptr,  # [B] int32 or dummy
@@ -670,26 +486,21 @@ def sparse_indexer_radix_filter_kernel(
 
     split_id = tl.program_id(0)
     row = tl.program_id(1)
-    pid_b = row // q_chunk
-    q_local = row % q_chunk
-    q_global = q_start + q_local
-
-    b_i64 = _as_i64(pid_b)
-    q_loc_i64 = _as_i64(q_local)
-    q_glob_i64 = _as_i64(q_global)
-
-    _p_q, _avail, b_start_i64, b_end_i64, visible_i64, _ = _load_row_bounds(
-        pid_b,
-        q_glob_i64,
-        q_offsets_ptr,
-        num_key_blocks_ptr,
-        q_offset_scalar,
-        k_blocks,
-        block_tokens,
-        window_left,
-        eff_right,
-        has_q_offsets=has_q_offsets,
-        has_num_key_blocks=has_num_key_blocks,
+    b_i64, q_loc_i64, _q_glob_i64, _p_q, _avail, b_start_i64, b_end_i64, visible_i64, _ = (
+        _load_radix_row(
+            row,
+            q_start,
+            q_offset_scalar,
+            q_chunk,
+            k_blocks,
+            block_tokens,
+            window_left,
+            eff_right,
+            q_offsets_ptr,
+            num_key_blocks_ptr,
+            has_q_offsets=has_q_offsets,
+            has_num_key_blocks=has_num_key_blocks,
+        )
     )
     visible = visible_i64.to(tl.int32)
     b_start = b_start_i64.to(tl.int32)
@@ -773,6 +584,7 @@ def sparse_indexer_radix_finalize_kernel(
     block_n: tl.constexpr,
     reg_cap: tl.constexpr,
     top_k_pad: tl.constexpr,
+    has_cand_workspace: tl.constexpr = True,
     clear_hist: tl.constexpr = True,
     use_pdl: tl.constexpr = False,
 ):
@@ -781,24 +593,27 @@ def sparse_indexer_radix_finalize_kernel(
     zero_bin: tl.constexpr = 1 << (hist_bits - 1)
 
     row = tl.program_id(0)
-    pid_b = row // q_chunk
-    q_local = row % q_chunk
-    q_global = q_start + q_local
-
-    b_i64 = _as_i64(pid_b)
-    q_loc_i64 = _as_i64(q_local)
-    q_glob_i64 = _as_i64(q_global)
-
-    p_q, avail, b_start_i64, b_end_i64, visible_i64, complete_blocks = _load_row_bounds(
-        pid_b,
+    (
+        b_i64,
+        q_loc_i64,
         q_glob_i64,
-        q_offsets_ptr,
-        num_key_blocks_ptr,
+        p_q,
+        avail,
+        b_start_i64,
+        b_end_i64,
+        visible_i64,
+        complete_blocks,
+    ) = _load_radix_row(
+        row,
+        q_start,
         q_offset_scalar,
+        q_chunk,
         k_blocks,
         block_tokens,
         window_left,
         eff_right,
+        q_offsets_ptr,
+        num_key_blocks_ptr,
         has_q_offsets=has_q_offsets,
         has_num_key_blocks=has_num_key_blocks,
     )
@@ -823,6 +638,10 @@ def sparse_indexer_radix_finalize_kernel(
 
     tl.store(out_counts_ptr + c_off, top_k)
 
+    if not has_cand_workspace:
+        # Filter was skipped (top_k > PARALLEL_HIST_MAX_TOP_K): wait for score/hist before hist.
+        gdc_wait(use_pdl)
+
     row_h = hist_ptr + row.to(tl.int64) * stride_hist_row
     bins = tl.arange(0, num_bins)
     hist = tl.load(row_h + bins)
@@ -834,18 +653,14 @@ def sparse_indexer_radix_finalize_kernel(
     n_cands = n_greater + win_count
     is_all_zero_win = (win_bin == zero_bin) & (zero_cnt == win_count)
 
-    # Wait for filter to finish writing cand_u / cand_ids (and stop reading hist_buf).
-    gdc_wait(use_pdl)
+    if has_cand_workspace:
+        # Wait for filter to finish writing cand_u / cand_ids (and stop reading hist_buf).
+        gdc_wait(use_pdl)
     if clear_hist:
         # Clear per-row histogram + metadata in place so subsequent Q chunks need no zero_() launch.
         _zero_hist_row(row_h, num_bins=num_bins)
 
-    # Default to the all-zero tie threshold so all three branches skip tail-bit passes on 0.0 ties.
-    threshold = tl.full((), _SORTABLE_ZERO_U32, dtype=tl.uint32)
-    tie_budget = (top_k - n_greater).to(tl.int32)
-    done = tl.zeros((), dtype=tl.int32)
-
-    if n_cands <= cand_cap:
+    if has_cand_workspace and n_cands <= cand_cap:
         row_cu = cand_u_ptr + row.to(tl.int64) * stride_cand_row
         row_ci = cand_ids_ptr + row.to(tl.int64) * stride_cand_row
 
@@ -857,8 +672,13 @@ def sparse_indexer_radix_finalize_kernel(
             tl.store(row_out + s_offs, tl.sort(picked), mask=s_mask)
             return
 
+        # Default to all-zero tie threshold so both paths skip tail-bit passes on 0.0 ties.
+        threshold = tl.full((), _SORTABLE_ZERO_U32, dtype=tl.uint32)
+        tie_budget = (top_k - n_greater).to(tl.int32)
+        done = tl.zeros((), dtype=tl.int32)
+
         if n_cands <= reg_cap:
-            # Fast single-load in-register path (0 memory loads during tail-bit / tie-break passes).
+            # Fast single-load in-register path (0 loads during tail-bit / tie-break passes).
             c_offs = tl.arange(0, reg_cap)
             c_mask = c_offs < n_cands
             u_c = tl.load(row_cu + c_offs, mask=c_mask, other=0)
@@ -925,31 +745,21 @@ def sparse_indexer_radix_finalize_kernel(
         picked = tl.load(row_out + s_offs, mask=s_mask, other=0x7FFFFFFF)
         sorted_ids = tl.sort(picked)
         tl.store(row_out + s_offs, sorted_ids, mask=s_mask)
-    else:
-        # Overflow fallback: scan row_u directly in ascending k_idx order (handles massive ties).
-        row_u = u_ptr + b_i64 * stride_ub + q_loc_i64 * stride_uq
-        if not is_all_zero_win:
-            threshold, tie_budget, done = _radix_select_tail_bits(
-                row_u,
-                b_start,
-                b_end,
-                k_blocks,
-                top_k,
-                win_bin,
-                n_greater,
-                win_count,
-                hist_bits=hist_bits,
-                block_n=block_n,
-            )
-        _emit_ordered_topk(
-            row_u,
-            row_out,
-            b_start,
-            b_end,
-            k_blocks,
-            top_k,
-            threshold,
-            tie_budget,
-            done,
-            block_n=block_n,
-        )
+        return
+
+    # Overflow or no-cand-workspace fallback (top_k > PARALLEL_HIST_MAX_TOP_K): scan row_u in order.
+    row_u = u_ptr + b_i64 * stride_ub + q_loc_i64 * stride_uq
+    _finalize_ordered_from_u(
+        row_u,
+        row_out,
+        b_start,
+        b_end,
+        k_blocks,
+        top_k,
+        win_bin,
+        n_greater,
+        win_count,
+        is_all_zero_win,
+        hist_bits=hist_bits,
+        block_n=block_n,
+    )

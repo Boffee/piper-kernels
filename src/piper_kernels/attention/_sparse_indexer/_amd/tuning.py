@@ -14,14 +14,6 @@ from .._tuning import (
     SCORE_BLOCK_K_VALUES,
     SCORE_STAGE_VALUES,
     WARP_COUNTS,
-    floor_power_of_2,
-    next_power_of_2,
-    resolve_parallel_cand_cap,
-    resolve_qh_tiling,
-    resolve_score_block_d,
-    resolve_single_cta_block_n,
-    resolve_single_cta_cand_cap,
-    resolve_single_cta_warps,
     validate_int_bounds,
     validate_int_choice,
 )
@@ -45,7 +37,8 @@ class AmdRadixConfig:
     ``finalize_warps`` applies for ``top_k <= 512`` (``finalize_reg_cap=2048``); larger
     ``top_k > 512`` uses the fixed 16-warp ``finalize_reg_cap=4096, block_n=1024`` zero-spill
     schedule. Single-tile 8-bit covers ``K_blocks <= 8192`` and parallel LDS-atomic 11-bit
-    radix covers all ``K_blocks > 8192`` with ``top_k <= 2048``.
+    radix covers all ``K_blocks > 8192`` (skipping filter with ``cand_cap=0`` when
+    ``top_k > 2048``).
     """
 
     block_n: int
@@ -126,14 +119,6 @@ __all__ = [
     "AmdArchTuning",
     "AmdRadixConfig",
     "AmdScoreConfig",
-    "floor_power_of_2",
-    "next_power_of_2",
     "resolve_arch_tuning",
-    "resolve_parallel_cand_cap",
-    "resolve_qh_tiling",
-    "resolve_score_block_d",
-    "resolve_single_cta_block_n",
-    "resolve_single_cta_cand_cap",
-    "resolve_single_cta_warps",
     "validate_tuning",
 ]

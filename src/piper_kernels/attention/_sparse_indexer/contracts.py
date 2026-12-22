@@ -11,8 +11,8 @@ SHARED_STAGES: frozenset[str] = frozenset({"score", "radix"})
 
 # Maximum top_k handled by Stage 3 in-register tl.sort on compacted candidates.
 PARALLEL_HIST_MAX_TOP_K = 2048
-# Maximum K_blocks handled by single-tile 4x8-bit in-register radix (zero candidate workspace).
-SINGLE_TILE_MAX_K = 4096
+# Default maximum K_blocks handled by single-tile 4x8-bit LDS radix (0 workspace).
+SINGLE_TILE_MAX_K = 8192
 
 
 def hist_workspace_stride(hist_bits: int) -> int:
@@ -65,9 +65,13 @@ class SparseIndexerScorePlan:
 
 @dataclass(frozen=True, slots=True)
 class SparseIndexerRadixPlan:
-    """Resolved launch plan for sparse indexer radix top-k selection."""
+    """Resolved launch plan for sparse indexer radix top-k selection.
 
-    use_parallel_hist: bool
+    ``num_splits == 1`` selects single-tile 4x8-bit LDS radix (``block_n`` up to 16384,
+    0 workspace); ``num_splits >= 2`` selects parallel LDS-atomic radix (with ``cand_cap == 0``
+    skipping Stage 2 filter for ``top_k > PARALLEL_HIST_MAX_TOP_K``).
+    """
+
     num_splits: int
     cand_cap: int
     block_n: int
@@ -76,15 +80,18 @@ class SparseIndexerRadixPlan:
     hist_warps: int
     filter_warps: int
     finalize_warps: int
-    single_cta_block_n: int
-    single_cta_reg_cap: int
-    single_cta_warps: int
+    single_tile_warps: int
     hist_bits: int = 10
     fused_score_hist_splits: int = 0
     fused_score_hist_max_h: int = 0
     fused_score_hist_block_k: int = 128
     fuse_hist_in_score: bool = True
     use_pdl: bool = False
+
+    @property
+    def use_parallel_hist(self) -> bool:
+        """Return ``True`` when the plan runs parallel histogram + finalize stages."""
+        return self.num_splits >= 2
 
 
 class SparseIndexerBackend(Protocol):

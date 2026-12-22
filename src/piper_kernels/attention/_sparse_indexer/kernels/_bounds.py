@@ -89,6 +89,43 @@ def _load_row_bounds(
 
 
 @triton.jit
+def _load_radix_row(
+    row,
+    q_start,
+    q_offset_scalar,
+    q_chunk,
+    k_blocks,
+    block_tokens,
+    window_left,
+    eff_right,
+    q_offsets_ptr,
+    num_key_blocks_ptr,
+    has_q_offsets: tl.constexpr,
+    has_num_key_blocks: tl.constexpr,
+):
+    """Unpack flattened chunk ``row`` and resolve int64 row indices plus visibility bounds."""
+    pid_b = row // q_chunk
+    q_local = row % q_chunk
+    b_i64 = _as_i64(pid_b)
+    q_loc_i64 = _as_i64(q_local)
+    q_glob_i64 = _as_i64(q_start + q_local)
+    p_q, avail, b_start, b_end, visible, complete_blocks = _load_row_bounds(
+        pid_b,
+        q_glob_i64,
+        q_offsets_ptr,
+        num_key_blocks_ptr,
+        q_offset_scalar,
+        k_blocks,
+        block_tokens,
+        window_left,
+        eff_right,
+        has_q_offsets=has_q_offsets,
+        has_num_key_blocks=has_num_key_blocks,
+    )
+    return b_i64, q_loc_i64, q_glob_i64, p_q, avail, b_start, b_end, visible, complete_blocks
+
+
+@triton.jit
 def _row_open_tail(
     p_q,
     avail_blocks,

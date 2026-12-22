@@ -27,14 +27,19 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 - `piper_kernels.attention`: replaced `sparse_indexer_topk`'s parallel radix histogram and
   single-tile 8-bit paths in place with portable LDS-atomic Gluon kernels
-  (`sparse_indexer_radix_hist_kernel` and `sparse_indexer_radix_single_tile_kernel`, 0 spills
-  across `sm80`–`sm121` and `gfx1200`/`gfx1201`), added the missing `zero_bin` fast exit to
-  `sparse_indexer_radix_finalize_kernel` (fixing signed-weight `0.0` tie stalls), padded
-  transient `u_buf` row strides to 16 elements (eliminating non-div16 `k_blocks` SGPR spills),
-  and simplified AMD RDNA4 planning (single-tile up to `K=8192`, unified 11-bit parallel radix
-  for all `K>8192`, `finalize_block_n=1024` for 0 SGPR spills, derived INT8 `H=4, D=128` K-reuse
-  `q_subs`/`block_d=128`, and HIP `lds_only_fence_options`; re-autotuned `gfx1201` under HIP
-  Graphs for 1.12×–3.63× speedups across 4K–256K decode, MTP, and prefill on RX 9070 XT).
+  (`sparse_indexer_radix_hist_kernel` with hoisted pre-loop barrier and 1-tile/2-half
+  `sparse_indexer_radix_single_tile_kernel` up to `K=16384`, 0 spills across `sm80`–`sm121`
+  and `gfx1200`/`gfx1201`), deleted `sparse_indexer_radix_1cta_kernel` (routing `top_k > 2048`
+  to zero-workspace `sparse_indexer_radix_finalize_kernel`), switched fused
+  `sparse_indexer_score_hist_kernel` global histogram updates to `sem="relaxed"`, added the
+  missing `zero_bin` fast exit to `sparse_indexer_radix_finalize_kernel` (fixing signed-weight
+  `0.0` tie stalls), padded transient `u_buf` row strides to 16 elements (eliminating
+  non-div16 `k_blocks` SGPR spills), and simplified NVIDIA & AMD RDNA4 radix planning (unified
+  `SINGLE_TILE_MAX_K=8192` / NVIDIA 2-half `16K` single-tile, AMD 11-bit parallel radix for
+  all `K>8192`, `finalize_block_n=1024` for 0 SGPR/CUDA spills, derived AMD INT8 `H=4, D=128`
+  K-reuse `q_subs`/`block_d=128`, and HIP `lds_only_fence_options`; re-autotuned `gfx1201`
+  under HIP Graphs for 1.12×–3.63× speedups on RX 9070 XT and `sm120` under CUDA Graphs on
+  RTX 5090).
 - `piper_kernels.attention`: raised AMD RDNA4 (`gfx1200`/`gfx1201`) `trellis_attention`
   `decode_m0` `max_splits` to `512`, widened 1-stage `trellis_kv_split_reduce_unrotate_kernel`
   to `block_s=64, warps=16` for `split_k > 32` with 0 VGPR/SGPR spills across `D=128`/`D=256`,

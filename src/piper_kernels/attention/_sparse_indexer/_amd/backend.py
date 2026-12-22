@@ -4,31 +4,24 @@ from __future__ import annotations
 
 from piper_kernels._triton.targets import AcceleratorTarget
 
+from .._tuning import (
+    floor_power_of_2,
+    next_power_of_2,
+    resolve_parallel_cand_cap,
+    resolve_qh_tiling,
+    resolve_score_block_d,
+    resolve_single_tile_block_n,
+    resolve_single_tile_warps,
+)
 from ..contracts import (
     PARALLEL_HIST_MAX_TOP_K,
+    SINGLE_TILE_MAX_K,
     SparseIndexerRadixInputs,
     SparseIndexerRadixPlan,
     SparseIndexerScoreInputs,
     SparseIndexerScorePlan,
 )
-from .tuning import (
-    AmdArchTuning,
-    floor_power_of_2,
-    next_power_of_2,
-    resolve_arch_tuning,
-    resolve_parallel_cand_cap,
-    resolve_qh_tiling,
-    resolve_score_block_d,
-    resolve_single_cta_block_n,
-    resolve_single_cta_cand_cap,
-    resolve_single_cta_warps,
-)
-
-# Cap transient candidate workspace (cand_u + cand_ids = 8 bytes/entry) to 32 MiB so
-# large-batch prefill (e.g. Q_chunk=64..128, top_k=2048) stays in-workspace without overflow.
-_CAND_WORKSPACE_MAX_BYTES = 32 * 1024 * 1024
-# Single-tile 4x8-bit LDS radix covers all rows up to K_blocks=8192 with 1 KiB LDS and 0 workspace.
-_AMD_SINGLE_TILE_MAX_K = 8192
+from .tuning import AmdArchTuning, resolve_arch_tuning
 
 
 class AmdSparseIndexerBackend:
@@ -123,46 +116,31 @@ class AmdSparseIndexerBackend:
         # = 64 CUs on gfx1201). Scale by 2x so single-row decode saturates all CUs.
         eff_cus = max(32, num_sms * 2)
         rows = max(1, max_chunk_rows)
-        single_cta_bn = resolve_single_cta_block_n(
-            k_blocks, max_single_tile_k=_AMD_SINGLE_TILE_MAX_K
-        )
-        single_tile = k_blocks <= single_cta_bn
-        single_cta_warps = resolve_single_cta_warps(k_blocks, single_cta_bn)
-
-        # Single-tile 8-bit covers K <= 8192 for all rows; LDS-atomic 11-bit parallel radix covers
-        # all K > 8192 with top_k <= 2048 across decode, MTP, and prefill without a row cliff.
-        use_parallel = top_k <= PARALLEL_HIST_MAX_TOP_K and not single_tile
-        block_n = cfg.block_n
-        num_splits = 1
-        if use_parallel:
-            split_cap = 128 if rows <= 1 else (64 if rows <= 4 else (32 if rows <= 16 else 16))
-            target_ctas = eff_cus * cfg.split_ctas_per_cu
-            by_cus = max(2, (target_ctas + rows - 1) // rows)
-            num_splits = min(split_cap, k_blocks // block_n, by_cus)
-
-        is_parallel = num_splits >= 2
         can_fuse_q1 = q_chunk == 1
         fused_bk = cfg.fused_score_block_k
         num_k_tiles = (k_blocks + fused_bk - 1) // fused_bk
         per_row_cu_cap = max(1, eff_cus // rows)
         fused_splits = min(per_row_cu_cap, max(1, num_k_tiles)) if can_fuse_q1 else 0
 
-        if is_parallel:
-            cand_cap = resolve_parallel_cand_cap(
-                rows,
-                k_blocks,
-                top_k,
-                topk_mult=8,
-                max_bytes=_CAND_WORKSPACE_MAX_BYTES,
-            )
+        # Single-tile 8-bit covers K <= 8192 for all rows; LDS-atomic 11-bit parallel radix covers
+        # all K > 8192 (with cand_cap=0 skipping filter when top_k > PARALLEL_HIST_MAX_TOP_K).
+        if k_blocks <= SINGLE_TILE_MAX_K:
+            block_n = resolve_single_tile_block_n(k_blocks)
+            num_splits = 1
+            cand_cap = 0
+            single_tile_warps = resolve_single_tile_warps(block_n)
         else:
-            cand_cap = resolve_single_cta_cand_cap(
-                max_chunk_rows,
-                k_blocks,
-                top_k,
-                max_bytes=_CAND_WORKSPACE_MAX_BYTES,
-                max_single_tile_k=_AMD_SINGLE_TILE_MAX_K,
+            block_n = cfg.block_n
+            split_cap = 128 if rows <= 1 else (64 if rows <= 4 else (32 if rows <= 16 else 16))
+            target_ctas = eff_cus * cfg.split_ctas_per_cu
+            by_cus = max(2, (target_ctas + rows - 1) // rows)
+            num_splits = min(split_cap, k_blocks // block_n, by_cus)
+            cand_cap = (
+                resolve_parallel_cand_cap(rows, k_blocks, top_k, topk_mult=8)
+                if top_k <= PARALLEL_HIST_MAX_TOP_K
+                else 0
             )
+            single_tile_warps = 4
 
         # Large top_k (> 512, e.g. DSA top_k=2048) widens finalize_reg_cap to 4096 with 16 warps
         # and keeps finalize_block_n=1024 so finalize stays 0 VGPR / 0 SGPR spill on RDNA4 even
@@ -172,8 +150,7 @@ class AmdSparseIndexerBackend:
         large_topk = top_k > 512
 
         return SparseIndexerRadixPlan(
-            use_parallel_hist=is_parallel,
-            num_splits=num_splits if is_parallel else 1,
+            num_splits=num_splits,
             cand_cap=cand_cap,
             block_n=block_n,
             finalize_block_n=1024,
@@ -181,10 +158,8 @@ class AmdSparseIndexerBackend:
             hist_warps=cfg.hist_warps,
             filter_warps=cfg.filter_warps,
             finalize_warps=16 if large_topk else cfg.finalize_warps,
-            single_cta_block_n=single_cta_bn,
-            single_cta_reg_cap=2048,
-            single_cta_warps=single_cta_warps,
-            hist_bits=11 if is_parallel else 10,
+            single_tile_warps=single_tile_warps,
+            hist_bits=11 if num_splits >= 2 else 10,
             fused_score_hist_splits=fused_splits,
             fused_score_hist_max_h=16 if fused_splits > 0 else 0,
             fused_score_hist_block_k=fused_bk,
